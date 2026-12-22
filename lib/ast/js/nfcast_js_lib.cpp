@@ -1,0 +1,1225 @@
+// nfcast-js: the built-in objects (Object, Function, Array, the errors, Map, Set, iterators, the globals), the prelude of
+// built-ins written in JavaScript, and State setup (docs/notes/nfcast-js.md).
+#include <algorithm>
+#include <chrono>
+
+#include "nfcast_js_impl.hpp"
+
+namespace nfcast {
+namespace js {
+
+#define FN(name) static NRes name(State& S, const CallArgs& a, void* data)
+#define TRY(x) \
+  do {         \
+    if (!(x)) return NRes::err(); \
+  } while (0)
+
+Object* proto_for(StateImpl& I, const CallArgs& a, Object* dflt) {
+  if (a.new_target.t == T_OBJ) {
+    Value pv = I.get_data(as_obj(a.new_target), I.a_prototype);
+    if (pv.t == T_OBJ) return as_obj(pv);
+  }
+  return dflt;
+}
+
+Function* def_ctor(StateImpl& I, const char* name, NativeFn fn, int length, Object* proto) {
+  Function* f = I.new_native(name, fn, length);
+  I.set_data(f, I.a_prototype, ov(proto), 0);
+  I.set_data(proto, I.a_constructor, ov(f), P_WRITABLE | P_CONFIG);
+  I.set_data(I.global, name, ov(f));
+  return f;
+}
+
+static Value str_of(StateImpl& I, const std::string& s) { return sv(I.new_str_utf8(s)); }
+
+// A relative index argument (negative counts from the end) clamped to [0, len]; DFLT when the argument is undefined.
+static bool rel_arg(StateImpl& I, Value v, double len, double dflt, double& out) {
+  if (v.is_undefined()) {
+    out = dflt;
+    return true;
+  }
+  if (!I.to_integer(v, out)) return false;
+  out = out < 0 ? std::max(len + out, 0.0) : std::min(out, len);
+  return true;
+}
+
+// ---- Object ----
+
+FN(object_ctor) {
+  StateImpl& I = *S.I;
+  if (a[0].is_nullish()) return NRes::ret(ov(I.new_object(proto_for(I, a, I.object_proto))));
+  Object* o;
+  TRY(I.to_object(a[0], o));
+  return NRes::ret(ov(o));
+}
+
+static bool obj_arg(StateImpl& I, Value v, Object*& o, const char* what) {
+  if (v.t != T_OBJ) return I.throw_type("%s called on non-object", what);
+  o = as_obj(v);
+  return true;
+}
+
+// Object.keys (0), values (1), entries (2).
+FN(object_keys) {
+  StateImpl& I = *S.I;
+  Object* o;
+  TRY(I.to_object(a[0], o));
+  int what = static_cast<int>(reinterpret_cast<std::intptr_t>(data));
+  std::vector<Value> keys;
+  I.own_keys(o, keys, true, true, false);
+  Array* r = I.new_array();
+  for (Value k : keys) {
+    if (what == 0) {
+      r->elems.push_back(k);
+      continue;
+    }
+    Value v;
+    TRY(I.get_prop(ov(o), I.key_of(as_str(k)), v) >= 0);
+    if (what == 1) {
+      r->elems.push_back(v);
+    } else {
+      Array* pair = I.new_array(2);
+      pair->elems[0] = k;
+      pair->elems[1] = v;
+      r->elems.push_back(ov(pair));
+    }
+  }
+  return NRes::ret(ov(r));
+}
+
+FN(object_assign) {
+  StateImpl& I = *S.I;
+  Object* t;
+  TRY(I.to_object(a[0], t));
+  for (int i = 1; i < a.argc; i++) {
+    if (a.argv[i].is_nullish()) continue;
+    Object* src;
+    TRY(I.to_object(a.argv[i], src));
+    std::vector<Value> keys;
+    I.own_keys(src, keys, true, true, true);
+    for (Value kv : keys) {
+      Key k;
+      Value v;
+      TRY(I.to_key(kv, k));
+      TRY(I.get_prop(ov(src), k, v) >= 0);
+      TRY(I.put_prop(ov(t), k, v) >= 0);
+    }
+  }
+  return NRes::ret(ov(t));
+}
+
+// Defines K on O from a property descriptor object.
+static bool define_from_desc(StateImpl& I, Object* o, const Key& k, Value desc) {
+  if (desc.t != T_OBJ) return I.throw_type("Property description must be an object: %s", I.inspect(desc, 1).c_str());
+  Value cur;
+  std::uint8_t fl = 0;
+  int have = I.get_own(o, k, cur, &fl);
+  if (!have) fl = 0;
+  Value get, set, value, flag;
+  Object* d = as_obj(desc);
+  bool has_get = I.has_prop(d, I.key_atom(I.a_get)), has_set = I.has_prop(d, I.key_atom(I.a_set));
+  bool has_value = I.has_prop(d, I.key_atom(I.a_value));
+  struct {
+    Str* name;
+    std::uint8_t bit;
+  } attrs[] = {{I.a_enumerable, P_ENUM}, {I.a_configurable, P_CONFIG}, {I.a_writable, P_WRITABLE}};
+  for (auto& at : attrs)
+    if (I.has_prop(d, I.key_atom(at.name))) {
+      if (!I.get(desc, at.name, flag)) return false;
+      fl = I.truthy(flag) ? fl | at.bit : fl & ~at.bit;
+    }
+  if (has_get || has_set) {
+    if (!I.get(desc, I.a_get, get) || !I.get(desc, I.a_set, set)) return false;
+    Accessor* acc;
+    if (have == 2) {
+      acc = static_cast<Accessor*>(cur.p);
+    } else {
+      acc = new Accessor;
+      I.link(acc, G_ACC);
+    }
+    if (has_get) acc->get = get;
+    if (has_set) acc->set = set;
+    return I.define_own(o, k, mk(T_OBJ, acc), (fl & ~P_WRITABLE) | P_ACCESSOR);
+  }
+  if (has_value && !I.get(desc, I.a_value, value)) return false;
+  if (!has_value && have == 1) value = cur;
+  return I.define_own(o, k, value, fl & ~P_ACCESSOR);
+}
+
+FN(object_defineProperty) {
+  StateImpl& I = *S.I;
+  Object* o = nullptr;
+  Key k;
+  TRY(obj_arg(I, a[0], o, "Object.defineProperty"));
+  TRY(I.to_key(a[1], k));
+  TRY(define_from_desc(I, o, k, a[2]));
+  return NRes::ret(a[0]);
+}
+
+static bool define_all(StateImpl& I, Object* o, Value props) {
+  if (props.t != T_OBJ) return I.throw_type("Property descriptors must be an object");
+  std::vector<Value> keys;
+  I.own_keys(as_obj(props), keys, true, true, true);
+  for (Value kv : keys) {
+    Key k;
+    Value d;
+    if (!I.to_key(kv, k) || I.get_prop(props, k, d) < 0 || !define_from_desc(I, o, k, d)) return false;
+  }
+  return true;
+}
+
+FN(object_defineProperties) {
+  StateImpl& I = *S.I;
+  Object* o = nullptr;
+  TRY(obj_arg(I, a[0], o, "Object.defineProperties"));
+  TRY(define_all(I, o, a[1]));
+  return NRes::ret(a[0]);
+}
+
+FN(object_create) {
+  StateImpl& I = *S.I;
+  if (a[0].t != T_OBJ && !a[0].is_null()) {
+    I.throw_type("Object prototype may only be an Object or null: %s", I.inspect(a[0], 1).c_str());
+    return NRes::err();
+  }
+  Object* o = I.new_object(a[0].t == T_OBJ ? as_obj(a[0]) : nullptr);
+  if (!a[1].is_undefined()) TRY(define_all(I, o, a[1]));
+  return NRes::ret(ov(o));
+}
+
+FN(object_getPrototypeOf) {
+  StateImpl& I = *S.I;
+  Object* o = a[0].t == T_OBJ ? as_obj(a[0])->proto : I.proto_of(a[0]);
+  if (a[0].is_nullish()) {
+    I.throw_type("Cannot convert undefined or null to object");
+    return NRes::err();
+  }
+  return NRes::ret(o ? ov(o) : Value::null());
+}
+
+FN(object_setPrototypeOf) {
+  StateImpl& I = *S.I;
+  if (a[0].t == T_OBJ) {
+    if (a[1].t == T_OBJ) {
+      for (Object* p = as_obj(a[1]); p; p = p->proto)
+        if (p == as_obj(a[0])) {
+          I.throw_type("Cyclic __proto__ value");
+          return NRes::err();
+        }
+      as_obj(a[0])->proto = as_obj(a[1]);
+    } else if (a[1].is_null()) {
+      as_obj(a[0])->proto = nullptr;
+    }
+  }
+  return NRes::ret(a[0]);
+}
+
+FN(object_getOwnPropertyNames) {
+  StateImpl& I = *S.I;
+  Object* o;
+  TRY(I.to_object(a[0], o));
+  Array* r = I.new_array();
+  bool symbols = data != nullptr;
+  I.own_keys(o, r->elems, false, !symbols, symbols);
+  return NRes::ret(ov(r));
+}
+
+FN(object_getOwnPropertyDescriptor) {
+  StateImpl& I = *S.I;
+  Object* o;
+  Key k;
+  TRY(I.to_object(a[0], o));
+  TRY(I.to_key(a[1], k));
+  Value v;
+  std::uint8_t fl = 0;
+  int r = I.get_own(o, k, v, &fl);
+  if (!r) return NRes::ret();
+  Object* d = I.new_object();
+  if (r == 2) {
+    I.add_prop(d, I.a_get, static_cast<Accessor*>(v.p)->get, P_ALL);
+    I.add_prop(d, I.a_set, static_cast<Accessor*>(v.p)->set, P_ALL);
+  } else {
+    I.add_prop(d, I.a_value, v, P_ALL);
+    I.add_prop(d, I.a_writable, Value::boolean(fl & P_WRITABLE), P_ALL);
+  }
+  I.add_prop(d, I.a_enumerable, Value::boolean(fl & P_ENUM), P_ALL);
+  I.add_prop(d, I.a_configurable, Value::boolean(fl & P_CONFIG), P_ALL);
+  return NRes::ret(ov(d));
+}
+
+// Object.freeze (data 3), seal (2), preventExtensions (1): array elements stay writable (they have no attributes).
+FN(object_freeze) {
+  StateImpl& I = *S.I;
+  if (a[0].t != T_OBJ) return NRes::ret(a[0]);
+  Object* o = as_obj(a[0]);
+  int level = static_cast<int>(reinterpret_cast<std::intptr_t>(data));
+  if (o->cls == C_FUNCTION && !static_cast<Function*>(o)->materialized) I.materialize(static_cast<Function*>(o));
+  o->extensible = false;
+  if (level >= 2)
+    for (Prop& p : o->props) {
+      p.flags &= ~P_CONFIG;
+      if (level == 3 && !(p.flags & P_ACCESSOR)) p.flags &= ~P_WRITABLE;
+    }
+  return NRes::ret(a[0]);
+}
+
+FN(object_isFrozen) {
+  int level = static_cast<int>(reinterpret_cast<std::intptr_t>(data));
+  if (a[0].t != T_OBJ) return NRes::ret(Value::boolean(level != 0));
+  Object* o = as_obj(a[0]);
+  if (level == 0) return NRes::ret(Value::boolean(o->extensible));
+  bool r = !o->extensible;
+  for (Prop& p : o->props) {
+    if (p.flags & P_CONFIG) r = false;
+    if (level == 3 && !(p.flags & P_ACCESSOR) && (p.flags & P_WRITABLE)) r = false;
+  }
+  return NRes::ret(Value::boolean(r));
+}
+
+FN(object_is) {
+  StateImpl& I = *S.I;
+  Value x = a[0], y = a[1];
+  if (x.t == T_NUM && y.t == T_NUM) {
+    if (x.n != x.n && y.n != y.n) return NRes::ret(Value::boolean(true));
+    if (x.n == 0 && y.n == 0) return NRes::ret(Value::boolean(std::signbit(x.n) == std::signbit(y.n)));
+  }
+  return NRes::ret(Value::boolean(I.strict_equals(x, y)));
+}
+
+FN(object_hasOwnProperty) {
+  StateImpl& I = *S.I;
+  Object* o;
+  Key k;
+  TRY(I.to_key(a[0], k));
+  TRY(I.to_object(a.this_val, o));
+  return NRes::ret(Value::boolean(I.has_own(o, k)));
+}
+
+FN(object_hasOwn) {
+  StateImpl& I = *S.I;
+  Object* o;
+  Key k;
+  TRY(I.to_object(a[0], o));
+  TRY(I.to_key(a[1], k));
+  return NRes::ret(Value::boolean(I.has_own(o, k)));
+}
+
+FN(object_propertyIsEnumerable) {
+  StateImpl& I = *S.I;
+  Object* o;
+  Key k;
+  TRY(I.to_key(a[0], k));
+  TRY(I.to_object(a.this_val, o));
+  Value v;
+  std::uint8_t fl = 0;
+  return NRes::ret(Value::boolean(I.get_own(o, k, v, &fl) && (fl & P_ENUM)));
+}
+
+FN(object_isPrototypeOf) {
+  if (a[0].t != T_OBJ || a.this_val.t != T_OBJ) return NRes::ret(Value::boolean(false));
+  for (Object* p = as_obj(a[0])->proto; p; p = p->proto)
+    if (p == as_obj(a.this_val)) return NRes::ret(Value::boolean(true));
+  return NRes::ret(Value::boolean(false));
+}
+
+FN(object_toString) {
+  StateImpl& I = *S.I;
+  const char* tag = "Object";
+  if (a.this_val.is_undefined()) tag = "Undefined";
+  else if (a.this_val.is_null()) tag = "Null";
+  else if (a.this_val.t == T_STR) tag = "String";
+  else if (a.this_val.t == T_NUM) tag = "Number";
+  else if (a.this_val.t == T_BOOL) tag = "Boolean";
+  else if (a.this_val.t == T_OBJ) {
+    switch (as_obj(a.this_val)->cls) {
+      case C_ARRAY: tag = "Array"; break;
+      case C_ARGUMENTS: tag = "Arguments"; break;
+      case C_FUNCTION: tag = "Function"; break;
+      case C_ERROR: tag = "Error"; break;
+      case C_BOOLEAN: tag = "Boolean"; break;
+      case C_NUMBER: tag = "Number"; break;
+      case C_STRING: tag = "String"; break;
+      default: break;
+    }
+  }
+  return NRes::ret(str_of(I, std::string("[object ") + tag + "]"));
+}
+
+FN(object_valueOf) {
+  StateImpl& I = *S.I;
+  Object* o;
+  TRY(I.to_object(a.this_val, o));
+  return NRes::ret(ov(o));
+}
+
+FN(object_proto_get) {
+  StateImpl& I = *S.I;
+  Object* o = a.this_val.t == T_OBJ ? as_obj(a.this_val)->proto : I.proto_of(a.this_val);
+  return NRes::ret(o ? ov(o) : Value::null());
+}
+
+FN(object_proto_set) {
+  if (a.this_val.t == T_OBJ && (a[0].t == T_OBJ || a[0].is_null())) {
+    for (Object* p = a[0].t == T_OBJ ? as_obj(a[0]) : nullptr; p; p = p->proto)
+      if (p == as_obj(a.this_val)) return S.error("TypeError", "Cyclic __proto__ value");
+    as_obj(a.this_val)->proto = a[0].t == T_OBJ ? as_obj(a[0]) : nullptr;
+  }
+  return NRes::ret();
+}
+
+// ---- Function ----
+
+// Only reached when `call` / `apply` is itself called in an unusual way (do_call handles the ordinary calls in place).
+NRes fn_call(State& S, const CallArgs& a, void*) {
+  Value r;
+  if (!S.I->call(a.this_val, a[0], a.argc > 1 ? a.argv + 1 : nullptr, a.argc > 1 ? a.argc - 1 : 0, r)) return NRes::err();
+  return NRes::ret(r);
+}
+
+NRes fn_apply(State& S, const CallArgs& a, void*) {
+  StateImpl& I = *S.I;
+  std::vector<Value> items;
+  if (!a[1].is_nullish() && !I.iterate(a[1], items)) return NRes::err();
+  Value r;
+  if (!I.call(a.this_val, a[0], items.data(), static_cast<int>(items.size()), r)) return NRes::err();
+  return NRes::ret(r);
+}
+
+FN(function_bind) {
+  StateImpl& I = *S.I;
+  if (!I.is_callable(a.this_val)) return S.error("TypeError", "Bind must be called on a function");
+  Function* target = static_cast<Function*>(as_obj(a.this_val));
+  Function* f = I.new_function(F_BOUND);
+  f->target = target;
+  f->bound_this = a[0];
+  for (int i = 1; i < a.argc; i++) f->bound_args.push_back(a.argv[i]);
+  f->length = std::max(0, target->length - std::max(0, a.argc - 1));
+  f->name = I.new_str(u"bound " + (target->name ? target->name->s : std::u16string()));
+  return NRes::ret(ov(f));
+}
+
+FN(function_toString) {
+  StateImpl& I = *S.I;
+  if (!I.is_callable(a.this_val)) return S.error("TypeError", "Function.prototype.toString requires that 'this' be a Function");
+  Function* f = static_cast<Function*>(as_obj(a.this_val));
+  std::string name = f->name ? utf16_to_utf8(f->name->s) : std::string();
+  return NRes::ret(str_of(I, "function " + name + "() { [" + (f->fkind == F_NATIVE ? "native code" : "code") + "] }"));
+}
+
+// Runs SRC as a script for `eval` and `Function`.
+static bool run_source(StateImpl& I, const std::string& src, const char* filename, Value& out) {
+  FuncProto* p = I.compile(src, filename);
+  if (!p) return false;
+  return I.call(ov(I.new_closure(p)), ov(I.global), nullptr, 0, out);
+}
+
+FN(function_ctor) {
+  StateImpl& I = *S.I;
+  std::string params, body;
+  for (int i = 0; i < a.argc; i++) {
+    std::string s;
+    TRY(S.to_string(a.argv[i], &s));
+    if (i == a.argc - 1) {
+      body = s;
+    } else {
+      if (!params.empty()) params += ",";
+      params += s;
+    }
+  }
+  Value r;
+  TRY(run_source(I, "(function anonymous(" + params + "\n) {\n" + body + "\n})", "<Function>", r));
+  return NRes::ret(r);
+}
+
+// Indirect eval: the code runs against the global object, not the caller's scope.
+FN(global_eval) {
+  StateImpl& I = *S.I;
+  if (a[0].t != T_STR) return NRes::ret(a[0]);
+  Value r;
+  TRY(run_source(I, utf16_to_utf8(as_str(a[0])->s), "<eval>", r));
+  return NRes::ret(r);
+}
+
+FN(function_proto_fn) { return NRes::ret(); }
+
+// ---- Array ----
+
+static Array* arr_this(StateImpl& I, const CallArgs& a, const char* method) {
+  if (a.this_val.t == T_OBJ && (as_obj(a.this_val)->cls == C_ARRAY || as_obj(a.this_val)->cls == C_ARGUMENTS)) return static_cast<Array*>(as_obj(a.this_val));
+  I.throw_type("Array.prototype.%s called on %s, which is not an array", method, I.inspect(a.this_val, 1).c_str());
+  return nullptr;
+}
+
+FN(array_ctor) {
+  StateImpl& I = *S.I;
+  Array* r = I.new_array();
+  r->proto = proto_for(I, a, I.array_proto);
+  if (a.argc == 1 && a.argv[0].t == T_NUM) {
+    TRY(I.set_array_length(r, a.argv[0]));
+  } else {
+    r->elems.assign(a.argv, a.argv + a.argc);
+  }
+  return NRes::ret(ov(r));
+}
+
+FN(array_isArray) { return NRes::ret(Value::boolean(S.I->is_array(a[0]))); }
+
+FN(array_of) {
+  Array* r = S.I->new_array();
+  r->elems.assign(a.argv, a.argv + a.argc);
+  return NRes::ret(ov(r));
+}
+
+FN(array_push) {
+  Array* t = arr_this(*S.I, a, "push");
+  TRY(t);
+  t->elems.insert(t->elems.end(), a.argv, a.argv + a.argc);
+  return NRes::ret(Value::number(static_cast<double>(t->elems.size())));
+}
+
+FN(array_pop) {
+  Array* t = arr_this(*S.I, a, "pop");
+  TRY(t);
+  if (t->elems.empty()) return NRes::ret();
+  Value v = t->elems.back();
+  t->elems.pop_back();
+  return NRes::ret(v.is_uninit() ? Value() : v);
+}
+
+FN(array_shift) {
+  Array* t = arr_this(*S.I, a, "shift");
+  TRY(t);
+  if (t->elems.empty()) return NRes::ret();
+  Value v = t->elems.front();
+  t->elems.erase(t->elems.begin());
+  return NRes::ret(v.is_uninit() ? Value() : v);
+}
+
+FN(array_unshift) {
+  Array* t = arr_this(*S.I, a, "unshift");
+  TRY(t);
+  t->elems.insert(t->elems.begin(), a.argv, a.argv + a.argc);
+  return NRes::ret(Value::number(static_cast<double>(t->elems.size())));
+}
+
+FN(array_slice) {
+  StateImpl& I = *S.I;
+  Array* r = I.new_array();
+  if (a.this_val.t == T_OBJ && (as_obj(a.this_val)->cls == C_ARRAY || as_obj(a.this_val)->cls == C_ARGUMENTS)) {
+    Array* t = static_cast<Array*>(as_obj(a.this_val));
+    double len = static_cast<double>(t->elems.size()), b, e;
+    TRY(rel_arg(I, a[0], len, 0, b));
+    TRY(rel_arg(I, a[1], len, len, e));
+    if (b < e) r->elems.assign(t->elems.begin() + static_cast<std::size_t>(b), t->elems.begin() + static_cast<std::size_t>(e));
+    return NRes::ret(ov(r));
+  }
+  // An array-like: its `length` and indexed properties.
+  Object* o;
+  TRY(I.to_object(a.this_val, o));
+  Value lv;
+  double len, b, e;
+  TRY(I.get(ov(o), I.a_length, lv));
+  TRY(I.to_integer(lv, len));
+  if (len < 0) len = 0;
+  TRY(rel_arg(I, a[0], len, 0, b));
+  TRY(rel_arg(I, a[1], len, len, e));
+  for (double i = b; i < e; i++) {
+    Value v;
+    int have = I.get_prop(ov(o), I.key_index(static_cast<std::uint32_t>(i)), v);
+    TRY(have >= 0);
+    r->elems.push_back(have ? v : Value::uninit());
+  }
+  return NRes::ret(ov(r));
+}
+
+FN(array_splice) {
+  StateImpl& I = *S.I;
+  Array* t = arr_this(I, a, "splice");
+  TRY(t);
+  double len = static_cast<double>(t->elems.size()), b, n;
+  TRY(rel_arg(I, a[0], len, 0, b));
+  if (a.argc == 0) {
+    n = 0;
+  } else if (a.argc == 1) {
+    n = len - b;
+  } else {
+    TRY(I.to_integer(a[1], n));
+    n = std::max(0.0, std::min(n, len - b));
+  }
+  Array* r = I.new_array();
+  auto first = t->elems.begin() + static_cast<std::size_t>(b);
+  r->elems.assign(first, first + static_cast<std::size_t>(n));
+  t->elems.erase(first, first + static_cast<std::size_t>(n));
+  if (a.argc > 2) t->elems.insert(t->elems.begin() + static_cast<std::size_t>(b), a.argv + 2, a.argv + a.argc);
+  return NRes::ret(ov(r));
+}
+
+FN(array_concat) {
+  StateImpl& I = *S.I;
+  Array* r = I.new_array();
+  auto add = [&](Value v) {
+    if (I.is_array(v)) {
+      Array* s = static_cast<Array*>(as_obj(v));
+      r->elems.insert(r->elems.end(), s->elems.begin(), s->elems.end());
+    } else {
+      r->elems.push_back(v);
+    }
+  };
+  add(a.this_val);
+  for (int i = 0; i < a.argc; i++) add(a.argv[i]);
+  return NRes::ret(ov(r));
+}
+
+FN(array_join) {
+  StateImpl& I = *S.I;
+  Array* t = arr_this(I, a, "join");
+  TRY(t);
+  std::u16string sep = u",", r;
+  if (!a[0].is_undefined()) {
+    Str* s;
+    TRY(I.to_str(a[0], s));
+    sep = s->s;
+  }
+  for (std::size_t i = 0; i < t->elems.size(); i++) {
+    if (i) r += sep;
+    Value v = t->elems[i];
+    if (v.is_uninit() || v.is_nullish()) continue;
+    Str* s;
+    TRY(I.to_str(v, s));
+    r += s->s;
+  }
+  return NRes::ret(sv(I.new_str(std::move(r))));
+}
+
+FN(array_reverse) {
+  Array* t = arr_this(*S.I, a, "reverse");
+  TRY(t);
+  std::reverse(t->elems.begin(), t->elems.end());
+  return NRes::ret(a.this_val);
+}
+
+// indexOf (0), lastIndexOf (1), includes (2).
+FN(array_indexOf) {
+  StateImpl& I = *S.I;
+  Array* t = arr_this(I, a, "indexOf");
+  TRY(t);
+  int what = static_cast<int>(reinterpret_cast<std::intptr_t>(data));
+  double len = static_cast<double>(t->elems.size()), from;
+  if (what == 1) {
+    if (a.argc > 1) {
+      TRY(I.to_integer(a[1], from));
+      from = from < 0 ? len + from : std::min(from, len - 1);
+    } else {
+      from = len - 1;
+    }
+    for (double i = from; i >= 0; i--) {
+      Value e = t->elems[static_cast<std::size_t>(i)];
+      if (!e.is_uninit() && I.strict_equals(e, a[0])) return NRes::ret(Value::number(i));
+    }
+    return NRes::ret(Value::number(-1));
+  }
+  TRY(rel_arg(I, a[1], len, 0, from));
+  for (std::size_t i = static_cast<std::size_t>(from); i < t->elems.size(); i++) {
+    Value e = t->elems[i];
+    if (what == 2) {
+      if (I.same_value_zero(e.is_uninit() ? Value() : e, a[0])) return NRes::ret(Value::boolean(true));
+    } else if (!e.is_uninit() && I.strict_equals(e, a[0])) {
+      return NRes::ret(Value::number(static_cast<double>(i)));
+    }
+  }
+  return NRes::ret(what == 2 ? Value::boolean(false) : Value::number(-1));
+}
+
+FN(array_fill) {
+  StateImpl& I = *S.I;
+  Array* t = arr_this(I, a, "fill");
+  TRY(t);
+  double len = static_cast<double>(t->elems.size()), b, e;
+  TRY(rel_arg(I, a[1], len, 0, b));
+  TRY(rel_arg(I, a[2], len, len, e));
+  for (double i = b; i < e; i++) t->elems[static_cast<std::size_t>(i)] = a[0];
+  return NRes::ret(a.this_val);
+}
+
+FN(array_at) {
+  StateImpl& I = *S.I;
+  Array* t = arr_this(I, a, "at");
+  TRY(t);
+  double i;
+  TRY(I.to_integer(a[0], i));
+  if (i < 0) i += static_cast<double>(t->elems.size());
+  if (i < 0 || i >= static_cast<double>(t->elems.size())) return NRes::ret();
+  Value v = t->elems[static_cast<std::size_t>(i)];
+  return NRes::ret(v.is_uninit() ? Value() : v);
+}
+
+FN(array_iter) {
+  StateImpl& I = *S.I;
+  Array* t = arr_this(I, a, "values");
+  TRY(t);
+  return NRes::ret(ov(I.new_iter(IT_ARRAY, static_cast<IterWhat>(reinterpret_cast<std::intptr_t>(data)), a.this_val)));
+}
+
+// ---- iterators ----
+
+FN(iter_next) {
+  StateImpl& I = *S.I;
+  if (a.this_val.t != T_OBJ || as_obj(a.this_val)->cls != C_ITER) return S.error("TypeError", "next called on a value that is not a built-in iterator");
+  Value v;
+  bool done;
+  I.iter_step(static_cast<IterObj*>(as_obj(a.this_val)), v, done);
+  Object* r = I.new_object();
+  I.add_prop(r, I.a_value, v, P_ALL);
+  I.add_prop(r, I.a_done, Value::boolean(done), P_ALL);
+  return NRes::ret(ov(r));
+}
+
+FN(return_this) { return NRes::ret(a.this_val); }
+
+// ---- errors ----
+
+FN(error_ctor) {
+  StateImpl& I = *S.I;
+  Object* e = I.new_error(proto_for(I, a, static_cast<Object*>(data)), nullptr);
+  int pin = S.pin(ov(e));
+  std::string header;
+  bool ok = true;
+  if (!a[0].is_undefined()) {
+    Str* m;
+    ok = I.to_str(a[0], m);
+    if (ok) I.add_prop(e, I.a_message, sv(m), P_WRITABLE | P_CONFIG);
+  }
+  if (ok && a[1].t == T_OBJ && I.has_prop(as_obj(a[1]), I.key_atom(I.a_cause))) {
+    Value c;
+    ok = I.get(a[1], I.a_cause, c);
+    if (ok) I.add_prop(e, I.a_cause, c, P_WRITABLE | P_CONFIG);
+  }
+  Value name;
+  ok = ok && I.get(ov(e), I.a_name, name);
+  S.unpin(pin);
+  TRY(ok);
+  if (name.t == T_STR) header = utf16_to_utf8(as_str(name)->s);
+  Value msg = I.get_data(e, I.a_message);
+  if (msg.t == T_STR && !as_str(msg)->s.empty()) header += ": " + utf16_to_utf8(as_str(msg)->s);
+  I.add_prop(e, I.a_stack, str_of(I, header + I.stack_trace()), P_WRITABLE | P_CONFIG);
+  return NRes::ret(ov(e));
+}
+
+FN(error_toString) {
+  StateImpl& I = *S.I;
+  if (a.this_val.t != T_OBJ) return S.error("TypeError", "Error.prototype.toString called on a non-object");
+  Value name, msg;
+  Str *n = nullptr, *m = I.a_empty;
+  TRY(I.get(a.this_val, I.a_name, name));
+  TRY(I.get(a.this_val, I.a_message, msg));
+  if (name.is_undefined()) n = I.intern_ascii("Error");
+  else TRY(I.to_str(name, n));
+  if (!msg.is_undefined()) TRY(I.to_str(msg, m));
+  if (n->s.empty()) return NRes::ret(sv(m));
+  if (m->s.empty()) return NRes::ret(sv(n));
+  return NRes::ret(sv(I.new_str(n->s + u": " + m->s)));
+}
+
+// ---- Map and Set ----
+
+static Value map_key(Value k) { return k.t == T_NUM && k.n == 0 ? Value::number(0) : k; }
+
+static int map_find(StateImpl& I, MapObj* m, Value k) {
+  auto range = m->index.equal_range(hash_value(k));
+  for (auto it = range.first; it != range.second; ++it)
+    if (I.same_value_zero(m->entries[it->second].k, k)) return static_cast<int>(it->second);
+  return -1;
+}
+
+static void map_put(StateImpl& I, MapObj* m, Value k, Value v) {
+  k = map_key(k);
+  int at = map_find(I, m, k);
+  if (at >= 0) {
+    m->entries[at].v = v;
+    return;
+  }
+  m->index.emplace(hash_value(k), static_cast<std::uint32_t>(m->entries.size()));
+  m->entries.push_back(MapObj::Entry{k, v});
+  m->live++;
+}
+
+static MapObj* map_this(StateImpl& I, const CallArgs& a, Class c) {
+  if (a.this_val.t == T_OBJ && as_obj(a.this_val)->cls == c) return static_cast<MapObj*>(as_obj(a.this_val));
+  I.throw_type("Method %s.prototype called on incompatible receiver %s", c == C_MAP ? "Map" : "Set", I.inspect(a.this_val, 1).c_str());
+  return nullptr;
+}
+
+// Map (data null) and Set (data non-null).
+FN(map_ctor) {
+  StateImpl& I = *S.I;
+  bool is_set = data != nullptr;
+  if (!a.is_construct()) return S.error("TypeError", is_set ? "Constructor Set requires 'new'" : "Constructor Map requires 'new'");
+  MapObj* m = new MapObj;
+  m->cls = is_set ? C_SET : C_MAP;
+  m->proto = proto_for(I, a, is_set ? I.set_proto : I.map_proto);
+  I.link(m, G_OBJ);
+  if (!a[0].is_nullish()) {
+    int pin = S.pin(ov(m));
+    std::vector<Value> items;
+    bool ok = I.iterate(a[0], items);
+    for (std::size_t i = 0; ok && i < items.size(); i++) {
+      if (is_set) {
+        map_put(I, m, items[i], Value());
+        continue;
+      }
+      Value k, v;
+      ok = items[i].t == T_OBJ ? I.get_prop(items[i], I.key_index(0), k) >= 0 && I.get_prop(items[i], I.key_index(1), v) >= 0
+                               : I.throw_type("Iterator value %s is not an entry object", I.inspect(items[i], 1).c_str());
+      if (ok) map_put(I, m, k, v);
+    }
+    S.unpin(pin);
+    TRY(ok);
+  }
+  return NRes::ret(ov(m));
+}
+
+#define MAP_THIS(c)                 \
+  StateImpl& I = *S.I;              \
+  MapObj* m = map_this(I, a, c);    \
+  TRY(m)
+
+FN(map_get) {
+  MAP_THIS(C_MAP);
+  int at = map_find(I, m, map_key(a[0]));
+  return NRes::ret(at >= 0 ? m->entries[at].v : Value());
+}
+
+FN(map_set) {
+  MAP_THIS(C_MAP);
+  map_put(I, m, a[0], a[1]);
+  return NRes::ret(a.this_val);
+}
+
+FN(set_add) {
+  MAP_THIS(C_SET);
+  map_put(I, m, a[0], Value());
+  return NRes::ret(a.this_val);
+}
+
+FN(map_has) {
+  MAP_THIS(data ? C_SET : C_MAP);
+  return NRes::ret(Value::boolean(map_find(I, m, map_key(a[0])) >= 0));
+}
+
+FN(map_delete) {
+  MAP_THIS(data ? C_SET : C_MAP);
+  Value k = map_key(a[0]);
+  int at = map_find(I, m, k);
+  if (at < 0) return NRes::ret(Value::boolean(false));
+  auto range = m->index.equal_range(hash_value(k));
+  for (auto it = range.first; it != range.second; ++it)
+    if (static_cast<int>(it->second) == at) {
+      m->index.erase(it);
+      break;
+    }
+  m->entries[at].k = Value::uninit();  // iterators in flight skip it
+  m->entries[at].v = Value();
+  m->live--;
+  return NRes::ret(Value::boolean(true));
+}
+
+FN(map_clear) {
+  MAP_THIS(data ? C_SET : C_MAP);
+  for (auto& e : m->entries) {
+    e.k = Value::uninit();
+    e.v = Value();
+  }
+  m->index.clear();
+  m->live = 0;
+  return NRes::ret();
+}
+
+FN(map_size) {
+  MAP_THIS(data ? C_SET : C_MAP);
+  return NRes::ret(Value::number(static_cast<double>(m->live)));
+}
+
+// data: the IterWhat, plus 8 for a Set.
+FN(map_iter) {
+  std::intptr_t d = reinterpret_cast<std::intptr_t>(data);
+  MAP_THIS(d & 8 ? C_SET : C_MAP);
+  return NRes::ret(ov(I.new_iter(IT_MAP, static_cast<IterWhat>(d & 7), a.this_val)));
+}
+
+// ---- globals ----
+
+FN(console_log) {
+  StateImpl& I = *S.I;
+  std::string line;
+  for (int i = 0; i < a.argc; i++) {
+    if (i) line += " ";
+    line += I.inspect(a.argv[i], 0);
+  }
+  line += "\n";
+  (data ? S.err : S.out)(line);
+  return NRes::ret();
+}
+
+FN(date_now) {
+  using namespace std::chrono;
+  return NRes::ret(Value::number(static_cast<double>(duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count())));
+}
+
+FN(symbol_ctor) {
+  StateImpl& I = *S.I;
+  if (a.is_construct()) return S.error("TypeError", "Symbol is not a constructor");
+  Str* d = nullptr;
+  if (!a[0].is_undefined()) TRY(I.to_str(a[0], d));
+  return NRes::ret(mk(T_SYM, I.new_symbol(d)));
+}
+
+// The prelude's `def(object, name, function)`: a writable, configurable, non-enumerable method.
+FN(prelude_def) {
+  StateImpl& I = *S.I;
+  Key k;
+  TRY(I.to_key(a[1], k));
+  TRY(I.define_own(as_obj(a[0]), k, a[2], P_WRITABLE | P_CONFIG));
+  return NRes::ret();
+}
+
+// Built-ins that call back into JavaScript are written in JavaScript: their callbacks are ordinary frames, not nested runs.
+static const char kPrelude[] = R"JS((function (def) {
+  'use strict';
+  var AP = Array.prototype;
+  function callable(f) { if (typeof f !== 'function') throw new TypeError(String(f) + ' is not a function'); }
+  def(AP, 'forEach', function forEach(f, t) {
+    var o = Object(this);
+    callable(f);
+    for (var i = 0; i < o.length; i++) if (i in o) f.call(t, o[i], i, o);
+  });
+  def(AP, 'map', function map(f, t) {
+    var o = Object(this);
+    callable(f);
+    var n = o.length, r = new Array(n);
+    for (var i = 0; i < n; i++) if (i in o) r[i] = f.call(t, o[i], i, o);
+    return r;
+  });
+  def(AP, 'filter', function filter(f, t) {
+    var o = Object(this);
+    callable(f);
+    var r = [];
+    for (var i = 0, n = o.length; i < n; i++) if (i in o) { var v = o[i]; if (f.call(t, v, i, o)) r.push(v); }
+    return r;
+  });
+  def(AP, 'some', function some(f, t) {
+    var o = Object(this);
+    callable(f);
+    for (var i = 0, n = o.length; i < n; i++) if (i in o && f.call(t, o[i], i, o)) return true;
+    return false;
+  });
+  def(AP, 'every', function every(f, t) {
+    var o = Object(this);
+    callable(f);
+    for (var i = 0, n = o.length; i < n; i++) if (i in o && !f.call(t, o[i], i, o)) return false;
+    return true;
+  });
+  def(AP, 'find', function find(f, t) {
+    var o = Object(this);
+    callable(f);
+    for (var i = 0, n = o.length; i < n; i++) { var v = o[i]; if (f.call(t, v, i, o)) return v; }
+  });
+  def(AP, 'findIndex', function findIndex(f, t) {
+    var o = Object(this);
+    callable(f);
+    for (var i = 0, n = o.length; i < n; i++) if (f.call(t, o[i], i, o)) return i;
+    return -1;
+  });
+  def(AP, 'findLast', function findLast(f, t) {
+    var o = Object(this);
+    callable(f);
+    for (var i = o.length - 1; i >= 0; i--) { var v = o[i]; if (f.call(t, v, i, o)) return v; }
+  });
+  def(AP, 'findLastIndex', function findLastIndex(f, t) {
+    var o = Object(this);
+    callable(f);
+    for (var i = o.length - 1; i >= 0; i--) if (f.call(t, o[i], i, o)) return i;
+    return -1;
+  });
+  def(AP, 'reduce', function reduce(f, init) {
+    var o = Object(this);
+    callable(f);
+    var i = 0, n = o.length, acc;
+    if (arguments.length > 1) acc = init;
+    else {
+      while (i < n && !(i in o)) i++;
+      if (i >= n) throw new TypeError('Reduce of empty array with no initial value');
+      acc = o[i++];
+    }
+    for (; i < n; i++) if (i in o) acc = f(acc, o[i], i, o);
+    return acc;
+  });
+  def(AP, 'reduceRight', function reduceRight(f, init) {
+    var o = Object(this);
+    callable(f);
+    var i = o.length - 1, acc;
+    if (arguments.length > 1) acc = init;
+    else {
+      while (i >= 0 && !(i in o)) i--;
+      if (i < 0) throw new TypeError('Reduce of empty array with no initial value');
+      acc = o[i--];
+    }
+    for (; i >= 0; i--) if (i in o) acc = f(acc, o[i], i, o);
+    return acc;
+  });
+  function flatten(out, a, depth) {
+    for (var i = 0, n = a.length; i < n; i++) {
+      if (!(i in a)) continue;
+      var v = a[i];
+      if (depth > 0 && Array.isArray(v)) flatten(out, v, depth - 1);
+      else out.push(v);
+    }
+    return out;
+  }
+  def(AP, 'flat', function flat(depth) { return flatten([], this, depth === undefined ? 1 : Math.trunc(depth) || 0); });
+  def(AP, 'flatMap', function flatMap(f, t) { return flatten([], this.map(f, t), 1); });
+  function byString(x, y) {
+    x = String(x); y = String(y);
+    return x < y ? -1 : x > y ? 1 : 0;
+  }
+  // A stable bottom-up merge sort.
+  function msort(a, cmp) {
+    var n = a.length;
+    if (n < 2) return a;
+    var b = new Array(n);
+    for (var w = 1; w < n; w *= 2) {
+      for (var lo = 0; lo < n; lo += 2 * w) {
+        var mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n, i = lo, j = mid, k = lo;
+        while (i < mid && j < hi) b[k++] = cmp(a[j], a[i]) < 0 ? a[j++] : a[i++];
+        while (i < mid) b[k++] = a[i++];
+        while (j < hi) b[k++] = a[j++];
+      }
+      var t = a; a = b; b = t;
+    }
+    return a;
+  }
+  def(AP, 'sort', function sort(cmp) {
+    if (cmp !== undefined) callable(cmp);
+    var o = Object(this);
+    var vals = [], undef = 0, n = o.length, i;
+    for (i = 0; i < n; i++) {
+      if (!(i in o)) continue;
+      var v = o[i];
+      if (v === undefined) undef++; else vals.push(v);
+    }
+    vals = msort(vals, cmp || byString);
+    for (i = 0; i < vals.length; i++) o[i] = vals[i];
+    for (; undef > 0; undef--) o[i++] = undefined;
+    for (; i < n; i++) delete o[i];
+    return o;
+  });
+  def(Array, 'from', function from(src, f, t) {
+    if (src == null) throw new TypeError(String(src) + ' is not iterable');
+    if (f !== undefined) callable(f);
+    var a;
+    if (typeof src[Symbol.iterator] === 'function') a = [...src];
+    else {
+      a = [];
+      for (var i = 0, n = Math.trunc(Number(src.length)) || 0; i < n; i++) a.push(src[i]);
+    }
+    if (f) for (var j = 0; j < a.length; j++) a[j] = f.call(t, a[j], j);
+    return a;
+  });
+  def(Map.prototype, 'forEach', function forEach(f, t) {
+    callable(f);
+    for (var e of this.entries()) f.call(t, e[1], e[0], this);
+  });
+  def(Set.prototype, 'forEach', function forEach(f, t) {
+    callable(f);
+    for (var v of this.values()) f.call(t, v, v, this);
+  });
+  def(Object, 'fromEntries', function fromEntries(entries) {
+    var o = {};
+    for (var e of entries) o[e[0]] = e[1];
+    return o;
+  });
+}))JS";
+
+void StateImpl::init_lib() {
+  struct {
+    Str** slot;
+    const char* text;
+  } names[] = {{&a_length, "length"},         {&a_prototype, "prototype"},       {&a_constructor, "constructor"}, {&a_name, "name"},
+               {&a_message, "message"},       {&a_stack, "stack"},               {&a_toString, "toString"},       {&a_valueOf, "valueOf"},
+               {&a_next, "next"},             {&a_done, "done"},                 {&a_value, "value"},             {&a_get, "get"},
+               {&a_set, "set"},               {&a_enumerable, "enumerable"},     {&a_configurable, "configurable"}, {&a_writable, "writable"},
+               {&a_empty, ""},                {&a_undefined, "undefined"},       {&a_null, "null"},               {&a_true, "true"},
+               {&a_false, "false"},           {&a_object, "object"},             {&a_function, "function"},       {&a_number, "number"},
+               {&a_string, "string"},         {&a_boolean, "boolean"},           {&a_symbol, "symbol"},           {&a_callee, "callee"},
+               {&a_toJSON, "toJSON"},         {&a_proto, "__proto__"},           {&a_index, "index"},             {&a_input, "input"},
+               {&a_cause, "cause"},           {&a_join, "join"}};
+  for (auto& n : names) {
+    *n.slot = intern_ascii(n.text);
+    perm.push_back(*n.slot);
+  }
+  sym_iterator = new_symbol(intern_ascii("Symbol.iterator"));
+  perm.push_back(sym_iterator);
+
+  object_proto = new_object(nullptr);
+  Function* fproto = new_function(F_NATIVE);
+  fproto->proto = object_proto;
+  fproto->native = function_proto_fn;
+  fproto->name = a_empty;
+  function_proto = fproto;
+  array_proto = new_array();
+  array_proto->proto = object_proto;
+  error_proto = new_object();
+  map_proto = new_object();
+  set_proto = new_object();
+  iter_proto = new_object();
+  global = new_object();
+  auto num = [](std::intptr_t n) { return reinterpret_cast<void*>(n); };
+  auto def = [&](Object* o, const char* name, NativeFn fn, int length, void* data = nullptr) {
+    set_data(o, name, ov(new_native(name, fn, length, data)), P_WRITABLE | P_CONFIG);
+  };
+  set_data(global, "globalThis", ov(global));
+  set_data(global, "NaN", Value::number(NAN), 0);
+  set_data(global, "Infinity", Value::number(INFINITY), 0);
+  set_data(global, "undefined", Value(), 0);
+
+  Function* object = def_ctor(*this, "Object", object_ctor, 1, object_proto);
+  def(object, "keys", object_keys, 1, num(0));
+  def(object, "values", object_keys, 1, num(1));
+  def(object, "entries", object_keys, 1, num(2));
+  def(object, "assign", object_assign, 2);
+  def(object, "create", object_create, 2);
+  def(object, "defineProperty", object_defineProperty, 3);
+  def(object, "defineProperties", object_defineProperties, 2);
+  def(object, "getPrototypeOf", object_getPrototypeOf, 1);
+  def(object, "setPrototypeOf", object_setPrototypeOf, 2);
+  def(object, "getOwnPropertyNames", object_getOwnPropertyNames, 1);
+  def(object, "getOwnPropertySymbols", object_getOwnPropertyNames, 1, num(1));
+  def(object, "getOwnPropertyDescriptor", object_getOwnPropertyDescriptor, 2);
+  def(object, "preventExtensions", object_freeze, 1, num(1));
+  def(object, "seal", object_freeze, 1, num(2));
+  def(object, "freeze", object_freeze, 1, num(3));
+  def(object, "isExtensible", object_isFrozen, 1, num(0));
+  def(object, "isSealed", object_isFrozen, 1, num(2));
+  def(object, "isFrozen", object_isFrozen, 1, num(3));
+  def(object, "is", object_is, 2);
+  def(object, "hasOwn", object_hasOwn, 2);
+  def(object_proto, "hasOwnProperty", object_hasOwnProperty, 1);
+  def(object_proto, "propertyIsEnumerable", object_propertyIsEnumerable, 1);
+  def(object_proto, "isPrototypeOf", object_isPrototypeOf, 1);
+  def(object_proto, "toString", object_toString, 0);
+  def(object_proto, "toLocaleString", object_toString, 0);
+  def(object_proto, "valueOf", object_valueOf, 0);
+  {
+    Accessor* acc = new Accessor;
+    link(acc, G_ACC);
+    acc->get = ov(new_native("get __proto__", object_proto_get, 0));
+    acc->set = ov(new_native("set __proto__", object_proto_set, 1));
+    set_data(object_proto, a_proto, mk(T_OBJ, acc), P_ACCESSOR | P_CONFIG);
+  }
+
+  def_ctor(*this, "Function", function_ctor, 1, function_proto);
+  def(function_proto, "call", fn_call, 1);
+  def(function_proto, "apply", fn_apply, 2);
+  def(function_proto, "bind", function_bind, 1);
+  def(function_proto, "toString", function_toString, 0);
+
+  Function* array = def_ctor(*this, "Array", array_ctor, 1, array_proto);
+  def(array, "isArray", array_isArray, 1);
+  def(array, "of", array_of, 0);
+  def(array_proto, "push", array_push, 1);
+  def(array_proto, "pop", array_pop, 0);
+  def(array_proto, "shift", array_shift, 0);
+  def(array_proto, "unshift", array_unshift, 1);
+  def(array_proto, "slice", array_slice, 2);
+  def(array_proto, "splice", array_splice, 2);
+  def(array_proto, "concat", array_concat, 1);
+  def(array_proto, "join", array_join, 1);
+  def(array_proto, "toString", array_join, 0);
+  def(array_proto, "reverse", array_reverse, 0);
+  def(array_proto, "indexOf", array_indexOf, 1, num(0));
+  def(array_proto, "lastIndexOf", array_indexOf, 1, num(1));
+  def(array_proto, "includes", array_indexOf, 1, num(2));
+  def(array_proto, "fill", array_fill, 1);
+  def(array_proto, "at", array_at, 1);
+  def(array_proto, "keys", array_iter, 0, num(IW_KEYS));
+  def(array_proto, "entries", array_iter, 0, num(IW_ENTRIES));
+  Value values = ov(new_native("values", array_iter, 0, num(IW_VALUES)));
+  set_data(array_proto, "values", values);
+  add_prop(array_proto, sym_iterator, values, P_WRITABLE | P_CONFIG);
+
+  def(iter_proto, "next", iter_next, 0);
+  add_prop(iter_proto, sym_iterator, ov(new_native("[Symbol.iterator]", return_this, 0)), P_WRITABLE | P_CONFIG);
+
+  const char* errors[] = {"Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError"};
+  Function* error_ctor_fn = nullptr;
+  for (const char* name : errors) {
+    Object* proto = error_ctor_fn ? new_object(error_proto) : error_proto;
+    Function* f = new_native(name, error_ctor, 1, proto);
+    if (error_ctor_fn) f->proto = error_ctor_fn;
+    else error_ctor_fn = f;
+    set_data(f, a_prototype, ov(proto), 0);
+    set_data(proto, a_constructor, ov(f), P_WRITABLE | P_CONFIG);
+    set_data(proto, a_name, sv(intern_ascii(name)), P_WRITABLE | P_CONFIG);
+    set_data(proto, a_message, sv(a_empty), P_WRITABLE | P_CONFIG);
+    set_data(global, name, ov(f));
+    error_protos.push_back({name, proto});
+  }
+  def(error_proto, "toString", error_toString, 0);
+
+  Function* map = def_ctor(*this, "Map", map_ctor, 0, map_proto);
+  (void)map;
+  def(map_proto, "get", map_get, 1);
+  def(map_proto, "set", map_set, 2);
+  def(map_proto, "has", map_has, 1);
+  def(map_proto, "delete", map_delete, 1);
+  def(map_proto, "clear", map_clear, 0);
+  def(map_proto, "keys", map_iter, 0, num(IW_KEYS));
+  def(map_proto, "values", map_iter, 0, num(IW_VALUES));
+  Value map_entries = ov(new_native("entries", map_iter, 0, num(IW_ENTRIES)));
+  set_data(map_proto, "entries", map_entries);
+  add_prop(map_proto, sym_iterator, map_entries, P_WRITABLE | P_CONFIG);
+  Function* set = new_native("Set", map_ctor, 0, num(1));
+  set_data(set, a_prototype, ov(set_proto), 0);
+  set_data(set_proto, a_constructor, ov(set), P_WRITABLE | P_CONFIG);
+  set_data(global, "Set", ov(set));
+  def(set_proto, "add", set_add, 1);
+  def(set_proto, "has", map_has, 1, num(1));
+  def(set_proto, "delete", map_delete, 1, num(1));
+  def(set_proto, "clear", map_clear, 0, num(1));
+  def(set_proto, "entries", map_iter, 0, num(IW_ENTRIES | 8));
+  Value set_values = ov(new_native("values", map_iter, 0, num(IW_VALUES | 8)));
+  set_data(set_proto, "values", set_values);
+  set_data(set_proto, "keys", set_values);
+  add_prop(set_proto, sym_iterator, set_values, P_WRITABLE | P_CONFIG);
+  for (Object* p : {map_proto, set_proto}) {
+    Accessor* acc = new Accessor;
+    link(acc, G_ACC);
+    acc->get = ov(new_native("size", map_size, 0, p == set_proto ? num(1) : nullptr));
+    set_data(p, intern_ascii("size"), mk(T_OBJ, acc), P_ACCESSOR | P_CONFIG);
+  }
+
+  init_lib_text(*this);
+
+  Function* symbol = def_ctor(*this, "Symbol", symbol_ctor, 0, symbol_proto);
+  set_data(symbol, "iterator", mk(T_SYM, sym_iterator), 0);
+
+  Object* console = new_object();
+  set_data(global, "console", ov(console));
+  for (const char* name : {"log", "info", "debug"}) def(console, name, console_log, 0);
+  for (const char* name : {"error", "warn"}) def(console, name, console_log, 0, num(1));
+  def(global, "print", console_log, 0);
+  def(global, "eval", global_eval, 1);
+  Object* date = new_native("Date", function_proto_fn, 0);
+  set_data(global, "Date", ov(date));
+  def(date, "now", date_now, 0);
+
+  Value installer, ignored;
+  Value def_fn = ov(new_native("def", prelude_def, 3));
+  if (!run_source(*this, kPrelude, "<prelude>", installer) || !call(installer, Value(), &def_fn, 1, ignored)) {
+    Result r = error_result();
+    fprintf(stderr, "nfcast-js: the prelude failed: %s: %s\n%s\n", r.exc_type.c_str(), r.message.c_str(), r.stack.c_str());
+    abort();
+  }
+}
+
+}  // namespace js
+}  // namespace nfcast

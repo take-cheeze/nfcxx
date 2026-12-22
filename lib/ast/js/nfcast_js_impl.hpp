@@ -1,0 +1,420 @@
+// nfcast-js internals (docs/notes/nfcast-js.md): heap objects, code, frames, opcodes, StateImpl.
+#pragma once
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "nfcast_js.hpp"
+
+namespace nfcast {
+namespace js {
+
+enum GcKind : std::uint8_t { G_STR, G_SYM, G_OBJ, G_CELL, G_CODE, G_ACC };
+
+struct GcObj {
+  GcObj* next = nullptr;
+  std::uint8_t gk = G_OBJ;
+  std::uint8_t marked = 0;
+};
+
+struct Str : GcObj {
+  std::u16string s;
+  std::uint32_t hash = 0;
+  bool atom = false;  // interned: property keys are atoms, compared by pointer
+};
+
+struct Symbol : GcObj {
+  Str* desc = nullptr;
+};
+
+struct Cell : GcObj {
+  Value v;
+};
+
+// The getter and setter of an accessor property (each a function or undefined).
+struct Accessor : GcObj {
+  Value get, set;
+};
+
+inline Value mk(Tag t, GcObj* p) {
+  Value v;
+  v.t = t;
+  v.p = p;
+  return v;
+}
+inline Value sv(Str* s) { return mk(T_STR, s); }
+inline Str* as_str(Value v) { return static_cast<Str*>(v.p); }
+
+enum Class : std::uint8_t {
+  C_OBJECT,
+  C_ARRAY,
+  C_ARGUMENTS,
+  C_FUNCTION,
+  C_ERROR,
+  C_BOOLEAN,
+  C_NUMBER,
+  C_STRING,
+  C_SYMBOL,
+  C_MAP,
+  C_SET,
+  C_ITER,
+  C_HOST
+};
+
+enum : std::uint8_t { P_WRITABLE = 1, P_ENUM = 2, P_CONFIG = 4, P_ACCESSOR = 8, P_ALL = 7 };
+
+struct Prop {
+  GcObj* key;  // an atom or a Symbol
+  std::uint8_t flags;
+  Value v;  // the value, or (P_ACCESSOR) an Accessor
+};
+
+struct Object : GcObj {
+  Class cls = C_OBJECT;
+  bool extensible = true;
+  Object* proto = nullptr;
+  std::vector<Prop> props;
+  std::unordered_map<GcObj*, std::uint32_t>* index = nullptr;  // key -> position in props, once there are many
+};
+inline Value ov(Object* o) { return mk(T_OBJ, o); }
+inline Object* as_obj(Value v) { return static_cast<Object*>(v.p); }
+
+// Array and arguments objects: dense elements, a hole is T_UNINIT.
+struct Array : Object {
+  std::vector<Value> elems;
+};
+
+struct Wrapper : Object {  // Boolean, Number, String, Symbol objects
+  Value prim;
+};
+
+struct HostObj : Object {
+  HostClass* hcls = nullptr;
+  void* data = nullptr;
+};
+
+struct MapObj : Object {  // Map and Set (values unused): entries in insertion order, a deleted one has an uninit key
+  struct Entry {
+    Value k, v;
+  };
+  std::vector<Entry> entries;
+  std::unordered_multimap<std::uint64_t, std::uint32_t> index;
+  std::size_t live = 0;
+};
+
+enum IterMode : std::uint8_t { IT_ARRAY, IT_STRING, IT_MAP, IT_KEYS };
+enum IterWhat : std::uint8_t { IW_KEYS, IW_VALUES, IW_ENTRIES };
+
+struct IterObj : Object {
+  IterMode mode = IT_ARRAY;
+  IterWhat what = IW_VALUES;
+  Value target;
+  std::size_t pos = 0;
+  std::vector<Value> keys;  // IT_KEYS: a for-in's snapshot
+};
+
+enum Op : std::uint8_t {
+#define NFCAST_JS_OPS(X)                                                                                                     \
+  X(PUSH_CONST) X(PUSH_INT) X(PUSH_UNDEF) X(PUSH_NULL) X(PUSH_TRUE) X(PUSH_FALSE) X(PUSH_THIS)                              \
+  X(POP) X(DUP) X(DUP2) X(SWAP) X(ROT3) X(ROT4)                                                                              \
+  X(GET_LOCAL) X(GET_CELL) X(SET_LOCAL) X(SET_CELL) X(INIT_LOCAL) X(INIT_CELL) X(INIT_SLOT) X(NEW_CELL) X(FRESH_CELL) X(NOP) \
+  X(GET_UPVAL) X(SET_UPVAL) X(GET_GLOBAL) X(SET_GLOBAL) X(DEF_GLOBAL) X(DECL_GLOBAL) X(TYPEOF_GLOBAL)                       \
+  X(GET_PROP) X(SET_PROP) X(GET_ELEM) X(SET_ELEM) X(GET_METHOD) X(GET_METHOD_ELEM) X(DELETE_PROP) X(DELETE_ELEM)            \
+  X(GET_SUPER) X(GET_SUPER_METHOD)                                                                                           \
+  X(ADD) X(SUB) X(MUL) X(DIV) X(MOD) X(POW) X(BAND) X(BOR) X(BXOR) X(SHL) X(SHR) X(USHR)                                    \
+  X(EQ) X(NE) X(SEQ) X(SNE) X(LT) X(LE) X(GT) X(GE) X(IN) X(INSTANCEOF)                                                      \
+  X(NOT) X(NEG) X(PLUS) X(BNOT) X(TYPEOF) X(INC) X(DEC) X(TONUM) X(TOSTR)                                                    \
+  X(JMP) X(JMP_F) X(JMP_T) X(JMP_F_KEEP) X(JMP_T_KEEP) X(JMP_NN_KEEP) X(OPT_JMP)                                             \
+  X(CALL) X(NEW) X(CALL_SPREAD) X(NEW_SPREAD) X(SUPER_CALL) X(SUPER_CALL_SPREAD) X(RETURN) X(RETURN_UNDEF) X(THROW)          \
+  X(NEW_OBJECT) X(NEW_ARRAY) X(ARRAY_PUSH) X(ARRAY_HOLE) X(ARRAY_SPREAD) X(TO_ARRAY) X(SLICE_FROM)                           \
+  X(INIT_PROP) X(INIT_ELEM) X(DEFINE_MEMBER) X(OBJ_SPREAD) X(SET_PROTO) X(OBJ_REST) X(CHECK_OBJ)                             \
+  X(CLOSURE) X(MAKE_CLASS) X(TRY_PUSH) X(TRY_POP) X(FOR_IN_INIT) X(FOR_IN_NEXT) X(FOR_OF_INIT) X(FOR_OF_NEXT) X(THROW_CONST)
+#define X(n) OP_##n,
+  NFCAST_JS_OPS(X)
+#undef X
+  OP_COUNT
+};
+
+struct Ins {
+  std::uint8_t op;
+  std::int32_t a, b;
+};
+
+enum FuncKind : std::uint8_t { F_NORMAL, F_ARROW, F_METHOD, F_CLASS_BASE, F_CLASS_DERIVED, F_NATIVE, F_BOUND };
+
+struct UpvalDesc {
+  bool from_local;  // the enclosing function's local slot (a cell), else its upvalue
+  int index;
+};
+
+struct FuncProto : GcObj {
+  std::vector<Ins> code;
+  std::vector<int> lines;  // per instruction
+  std::vector<Value> consts;
+  std::vector<FuncProto*> protos;
+  std::vector<UpvalDesc> upvals;
+  std::vector<int> cellvars;  // slots initialized at entry that closures capture: wrapped in cells at entry
+  int nparams = 0;            // positional parameter slots (0..nparams-1)
+  int length = 0;             // the function's `length`
+  int nlocals = 0;
+  int max_stack = 0;
+  int rest_slot = -1, args_slot = -1, self_slot = -1;
+  std::uint8_t fkind = F_NORMAL;
+  bool strict = false;
+  bool is_script = false;
+  Str* name = nullptr;
+  std::shared_ptr<std::string> filename;
+};
+
+struct Function : Object {
+  std::uint8_t fkind = F_NORMAL;
+  bool materialized = false;  // `length`, `name` and `prototype` are made at the first property operation on the function
+  FuncProto* code = nullptr;
+  std::vector<Cell*> upvals;
+  NativeFn native = nullptr;
+  void* data = nullptr;
+  int length = 0;
+  Str* name = nullptr;
+  Value bound_this;        // F_ARROW: the `this` it closed over; F_BOUND: the bound one
+  Object* home = nullptr;  // methods: the object `super` starts from
+  Function* target = nullptr;  // F_BOUND
+  std::vector<Value> bound_args;
+};
+
+// What the caller does with a frame's result.
+enum RetKind : std::uint8_t { R_NORMAL, R_SUPER, R_DISCARD, R_FOROF };
+
+struct Frame {
+  Function* fn;
+  FuncProto* code;
+  const Ins* pc;
+  Value* base;  // the locals; base[-2] is the callee, base[-1] the call's `this` slot
+  Value thisv;
+  Value new_target;
+  RetKind rk;
+  bool construct;  // the result is `this` unless the function returns an object
+  bool entry;      // the bottom frame of a run(): returning from it returns to C
+  int aux;         // R_FOROF: the loop's exit
+};
+
+struct Handler {
+  Frame* frame;
+  const Ins* pc;
+  Value* sp;
+};
+
+// A property key: an array index, or an atom / Symbol.
+struct Key {
+  bool is_index = false;
+  std::uint32_t index = 0;
+  GcObj* atom = nullptr;
+};
+
+struct U16Hash {
+  std::size_t operator()(std::u16string_view s) const {
+    std::uint32_t h = 2166136261u;
+    for (char16_t c : s) h = (h ^ c) * 16777619u;
+    return h;
+  }
+};
+
+struct StateImpl {
+  State& S;
+  explicit StateImpl(State& s) : S(s) {}
+
+  // ---- heap ----
+  GcObj* heap = nullptr;
+  std::size_t nobjs = 0, gc_threshold = 20000;
+  bool gc_pending = false;
+  std::unordered_map<std::u16string_view, Str*, U16Hash> atoms;
+  std::vector<Value> pins;
+  std::vector<int> free_pins;
+  std::vector<GcObj*> mark_stack;
+  std::vector<GcObj*> perm;  // roots for good: the well-known atoms and symbols
+
+  // ---- evaluator ----
+  Value* stack = nullptr;
+  Value* stack_end = nullptr;
+  Value* sp = nullptr;
+  Frame* frames = nullptr;
+  Frame* fp = nullptr;  // the running frame; frames (the sentinel) when none
+  Frame* frames_end = nullptr;
+  std::vector<Handler> handlers;
+  int run_depth = 0;
+  bool has_exc = false;
+  Value exc;
+  std::uint64_t rng = 0x2545f4914f6cdd1dull;  // Math.random
+
+  // ---- intrinsics ----
+  Object *global = nullptr, *object_proto = nullptr, *function_proto = nullptr, *array_proto = nullptr, *error_proto = nullptr,
+         *string_proto = nullptr, *number_proto = nullptr, *boolean_proto = nullptr, *symbol_proto = nullptr,
+         *map_proto = nullptr, *set_proto = nullptr, *iter_proto = nullptr;
+  std::vector<std::pair<std::string, Object*>> error_protos;  // "TypeError" -> TypeError.prototype
+  Symbol* sym_iterator = nullptr;
+  Str *a_length, *a_prototype, *a_constructor, *a_name, *a_message, *a_stack, *a_toString, *a_valueOf, *a_next, *a_done,
+      *a_value, *a_get, *a_set, *a_enumerable, *a_configurable, *a_writable, *a_empty, *a_undefined, *a_null, *a_true,
+      *a_false, *a_object, *a_function, *a_number, *a_string, *a_boolean, *a_symbol, *a_callee, *a_toJSON, *a_proto,
+      *a_index, *a_input, *a_cause, *a_join;
+
+  // ---- nfcast_js_obj.cpp: heap, strings, properties, conversions ----
+  void link(GcObj* o, GcKind k);
+  Str* new_str(std::u16string s);
+  Str* new_str_utf8(std::string_view s);
+  Str* intern(std::u16string_view s);
+  Str* intern_ascii(const char* s);
+  Str* to_atom(Str* s);
+  Symbol* new_symbol(Str* desc);
+  Object* new_object(Object* proto);
+  Object* new_object() { return new_object(object_proto); }
+  Array* new_array(std::size_t n = 0);
+  Function* new_function(std::uint8_t kind);
+  Function* new_native(const char* name, NativeFn fn, int length, void* data = nullptr);
+  Function* new_closure(FuncProto* p);
+  Object* new_error(Object* proto, Str* msg);
+  Wrapper* new_wrapper(Class c, Object* proto, Value prim);
+  IterObj* new_iter(IterMode m, IterWhat w, Value target);
+  void materialize(Function* f);
+  void collect();
+  void mark_value(Value v);
+  void mark_obj(GcObj* o);
+  void free_obj(GcObj* o);
+
+  // Own properties by atom (no index keys, no specials).
+  Prop* find_own(Object* o, GcObj* key);
+  Prop* add_prop(Object* o, GcObj* key, Value v, std::uint8_t flags);
+  void remove_prop(Object* o, GcObj* key);
+  void set_data(Object* o, Str* key, Value v, std::uint8_t flags = P_ALL);  // define or overwrite, for setup code
+  void set_data(Object* o, const char* key, Value v, std::uint8_t flags = P_WRITABLE | P_CONFIG);
+  void def_native(Object* o, const char* name, NativeFn fn, int length);
+  void def_getter(Object* o, const char* name, NativeFn fn);
+  Value get_data(Object* o, Str* key);  // an own data property's value, else undefined (no getters run)
+
+  // Keys.
+  bool to_key(Value v, Key& k);  // false when ToPropertyKey threw
+  Key key_of(Str* s);            // an index when S is a canonical array index
+  Key key_atom(GcObj* a) {
+    Key k;
+    k.atom = a;
+    return k;
+  }
+  Key key_index(std::uint32_t i) {
+    Key k;
+    k.is_index = true;
+    k.index = i;
+    return k;
+  }
+  GcObj* atom_of(const Key& k);  // the atom of an index key ("12")
+  Value key_value(const Key& k);
+
+  // Property operations. `get_own` returns 0 absent, 1 data (OUT), 2 accessor (OUT an Accessor).
+  int get_own(Object* o, const Key& k, Value& out, std::uint8_t* flags = nullptr);
+  // 0 absent (OUT undefined), 1 a value, 2 a getter to call with BASE as `this` (only when GETTER is given; else it is
+  // called here), -1 threw.
+  int get_prop(Value base, const Key& k, Value& out, Value* getter = nullptr);
+  // The same from O up its prototype chain, with RECEIVER as the getter's `this`.
+  int get_from(Object* o, const Key& k, Value receiver, Value& out, Value* getter = nullptr);
+  // 1 stored, 2 a setter to call (only when SETTER is given), -1 threw.
+  int put_prop(Value base, const Key& k, Value v, Value* setter = nullptr);
+  bool get(Value base, GcObj* atom, Value& out) { return get_prop(base, key_atom(atom), out) >= 0; }
+  bool put(Value base, GcObj* atom, Value v) { return put_prop(base, key_atom(atom), v) >= 0; }
+  bool has_prop(Object* o, const Key& k);
+  bool has_own(Object* o, const Key& k);
+  bool delete_prop(Object* o, const Key& k, bool& ok);
+  // Defines or redefines an own property (Object.defineProperty without the validation of the old attributes).
+  bool define_own(Object* o, const Key& k, Value v, std::uint8_t flags);
+  void own_keys(Object* o, std::vector<Value>& out, bool only_enumerable, bool strings, bool symbols);
+  bool set_array_length(Array* a, Value v);
+  Object* proto_of(Value v);  // where the lookup of a primitive's properties starts; null for undefined / null
+
+  // Conversions; a bool result is false when JavaScript threw.
+  bool truthy(Value v);
+  bool to_primitive(Value v, int hint, Value& out);  // hint: 0 default, 1 number, 2 string
+  bool to_number(Value v, double& out);
+  bool to_str(Value v, Str*& out);
+  bool to_object(Value v, Object*& out);
+  bool to_int32(Value v, std::int32_t& out);
+  bool to_integer(Value v, double& out);  // ToIntegerOrInfinity
+  Str* num_to_str(double d);
+  double str_to_num(std::u16string_view s);
+  bool strict_equals(Value a, Value b);
+  bool same_value_zero(Value a, Value b);
+  bool loose_equals(Value a, Value b, bool& out);
+  const char* type_of(Value v);
+  bool is_callable(Value v) { return v.t == T_OBJ && as_obj(v)->cls == C_FUNCTION; }
+  bool is_array(Value v) { return v.t == T_OBJ && as_obj(v)->cls == C_ARRAY; }
+  std::string inspect(Value v, int depth = 0);  // console.log's rendering
+  // Appends what iterating V yields. Arrays, strings, Maps, Sets and their iterators are walked here; other iterables
+  // through their Symbol.iterator protocol.
+  bool iterate(Value v, std::vector<Value>& out);
+  // One step of a built-in iterator: DONE, or OUT.
+  void iter_step(IterObj* it, Value& out, bool& done);
+
+  // Errors: each returns false with the exception pending.
+  bool throw_value(Value v);
+  bool throw_error(const char* type, const char* fmt, ...)
+#if defined(__GNUC__)
+      __attribute__((format(printf, 3, 4)))
+#endif
+      ;
+  bool throw_type(const char* fmt, ...)
+#if defined(__GNUC__)
+      __attribute__((format(printf, 2, 3)))
+#endif
+      ;
+  Object* error_proto_of(std::string_view type);
+  std::string stack_trace();
+  Result error_result();
+
+  // ---- nfcast_js_compile.cpp ----
+  // The script's code, or null with the SyntaxError pending.
+  FuncProto* compile(std::string_view src, std::string_view filename);
+
+  // ---- nfcast_js_vm.cpp ----
+  void ensure_stack();
+  // Calls FN on the C stack (a nested run): false when it threw.
+  bool call(Value fn, Value thisv, const Value* args, int n, Value& out);
+  bool construct(Value fn, const Value* args, int n, Value& out);
+  // The call at the top of the stack ([fn, this, args...]): a native runs at once, a closure gets a frame.
+  bool do_call(int nargs, RetKind rk, bool construct, Value new_target, int aux = 0);
+  bool run();
+  bool instance_of(Value v, Value ctor, bool& out);
+
+  // ---- nfcast_js_lib.cpp ----
+  void init_lib();
+  bool json_stringify(Value v, Value indent, Value& out);
+  bool json_parse(Str* text, Value& out);
+};
+
+// Function.prototype.call and apply: do_call recognizes them and calls their target in place.
+NRes fn_call(State& S, const CallArgs& a, void*);
+NRes fn_apply(State& S, const CallArgs& a, void*);
+
+// nfcast_js_text.cpp: String, Number, Boolean, Symbol, Math and JSON.
+void init_lib_text(StateImpl& I);
+// The prototype of what a constructor native makes: `new.target.prototype` when it is an object (a subclass), else DFLT.
+Object* proto_for(StateImpl& I, const CallArgs& a, Object* dflt);
+// Binds a constructor native and its prototype object to each other and to the global NAME.
+Function* def_ctor(StateImpl& I, const char* name, NativeFn fn, int length, Object* proto);
+
+std::string utf16_to_utf8(std::u16string_view s);
+std::u16string utf8_to_utf16(std::string_view s);
+std::uint64_t hash_value(Value v);  // for Map / Set keys (SameValueZero)
+const char* op_name(int op);
+
+inline bool is_index_num(double d, std::uint32_t& i) {
+  if (d >= 0 && d < 4294967295.0) {
+    i = static_cast<std::uint32_t>(d);
+    return static_cast<double>(i) == d;
+  }
+  return false;
+}
+
+}  // namespace js
+}  // namespace nfcast

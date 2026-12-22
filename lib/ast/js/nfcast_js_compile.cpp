@@ -1,0 +1,1422 @@
+// nfcast-js: the compiler from the syntax tree to bytecode (docs/notes/nfcast-js.md).
+//
+// Every variable of a function has its own local slot. Whether closures capture a variable is only known once the whole
+// function is compiled, so the accesses are emitted as local ones and finish() rewrites those of captured slots to go
+// through a cell. `finally` blocks are compiled inline at each exit of their `try`.
+#include <unordered_map>
+
+#include "nfcast_js_ast.hpp"
+#include "nfcast_js_impl.hpp"
+
+namespace nfcast {
+namespace js {
+
+const char* op_name(int op) {
+  static const char* const names[] = {
+#define X(n) #n,
+      NFCAST_JS_OPS(X)
+#undef X
+  };
+  return op >= 0 && op < OP_COUNT ? names[op] : "?";
+}
+
+namespace {
+
+enum VKind : std::uint8_t { V_VAR, V_LET, V_CONST };
+
+struct VarInfo {
+  int slot;
+  VKind kind;
+};
+
+struct Scope {
+  std::unordered_map<std::u16string, VarInfo> vars;
+  Scope* parent = nullptr;
+};
+
+struct Ctl {
+  enum K { LOOP, SWITCH, LABEL, TRY } k = LOOP;
+  std::vector<std::u16string> labels;
+  std::vector<int> breaks, continues;
+  int stack_slots = 0;      // values the construct keeps on the stack while its body runs
+  Node* finally = nullptr;  // TRY: the block to run on the way out
+};
+
+struct FS {
+  FS* parent = nullptr;
+  FuncProto* p = nullptr;
+  Scope* scope = nullptr;   // innermost
+  Scope* fscope = nullptr;  // the function's own
+  std::vector<Ctl> ctl;
+  std::vector<char> captured, entry;  // per slot: captured by a closure; initialized at entry (not by INIT_SLOT)
+  std::vector<std::vector<int>> opt_jumps;
+  std::unordered_map<GcObj*, int> str_consts;
+  bool is_arrow = false, is_script = false;
+  int result_slot = -1;
+};
+
+struct Ref {
+  enum K { LOCAL, UPVAL, GLOBAL } k = GLOBAL;
+  int idx = 0;
+  VKind kind = V_VAR;
+};
+
+struct Compiler {
+  StateImpl& I;
+  std::shared_ptr<std::string> filename;
+  FS* fs = nullptr;
+  std::vector<std::unique_ptr<Scope>> scopes;
+  std::vector<std::u16string> pending_labels;
+  std::string err;
+  int err_line = 0;
+  int line = 0;
+
+  explicit Compiler(StateImpl& i) : I(i) {}
+
+  void fail(const std::string& m, int at = -1) {
+    if (err.empty()) {
+      err = m;
+      err_line = at < 0 ? line : at;
+    }
+  }
+
+  // ---- emission ----
+
+  int emit(Op op, int a = 0, int b = 0) {
+    fs->p->code.push_back(Ins{static_cast<std::uint8_t>(op), a, b});
+    fs->p->lines.push_back(line);
+    return static_cast<int>(fs->p->code.size()) - 1;
+  }
+  int here() { return static_cast<int>(fs->p->code.size()); }
+  void patch(int at) { fs->p->code[at].a = here(); }
+  void patch_to(const std::vector<int>& js, int target) {
+    for (int j : js) fs->p->code[j].a = target;
+  }
+  int konst(const std::u16string& s) {
+    Str* a = I.intern(s);
+    auto it = fs->str_consts.find(a);
+    if (it != fs->str_consts.end()) return it->second;
+    fs->p->consts.push_back(sv(a));
+    int k = static_cast<int>(fs->p->consts.size()) - 1;
+    fs->str_consts[a] = k;
+    return k;
+  }
+  void push_num(double d) {
+    std::int32_t i = static_cast<std::int32_t>(d);
+    if (d >= -1e9 && d <= 1e9 && static_cast<double>(i) == d && !(d == 0 && std::signbit(d))) {
+      emit(OP_PUSH_INT, i);
+    } else {
+      fs->p->consts.push_back(Value::number(d));
+      emit(OP_PUSH_CONST, static_cast<int>(fs->p->consts.size()) - 1);
+    }
+  }
+  void push_str(const std::u16string& s) { emit(OP_PUSH_CONST, konst(s)); }
+
+  // ---- scopes and variables ----
+
+  int new_slot(FS* f, bool entry) {
+    f->captured.push_back(0);
+    f->entry.push_back(entry);
+    return f->p->nlocals++;
+  }
+  void push_scope() {
+    scopes.emplace_back(new Scope);
+    scopes.back()->parent = fs->scope;
+    fs->scope = scopes.back().get();
+  }
+  void pop_scope() { fs->scope = fs->scope->parent; }
+  bool at_script_top() { return fs->is_script && fs->scope == fs->fscope; }
+
+  // Declares NAME in the current scope (not at the top of a script, whose declarations are properties of the global object).
+  int declare(const std::u16string& name, VKind kind, bool entry) {
+    auto it = fs->scope->vars.find(name);
+    if (it != fs->scope->vars.end()) {
+      it->second.kind = kind;
+      return it->second.slot;
+    }
+    int slot = new_slot(fs, entry);
+    fs->scope->vars[name] = VarInfo{slot, kind};
+    return slot;
+  }
+
+  bool lookup(FS* f, const std::u16string& name, Ref& r) {
+    for (Scope* s = f->scope; s; s = s->parent) {
+      auto it = s->vars.find(name);
+      if (it != s->vars.end()) {
+        r.k = Ref::LOCAL;
+        r.idx = it->second.slot;
+        r.kind = it->second.kind;
+        return true;
+      }
+    }
+    if (!f->is_arrow && !f->is_script && name == u"arguments") {
+      int slot = new_slot(f, true);
+      f->fscope->vars[name] = VarInfo{slot, V_VAR};
+      f->p->args_slot = slot;
+      r.k = Ref::LOCAL;
+      r.idx = slot;
+      r.kind = V_VAR;
+      return true;
+    }
+    if (!f->parent) return false;
+    Ref outer;
+    if (!lookup(f->parent, name, outer)) return false;
+    if (outer.k == Ref::LOCAL) f->parent->captured[outer.idx] = 1;
+    bool from_local = outer.k == Ref::LOCAL;
+    r.k = Ref::UPVAL;
+    r.kind = outer.kind;
+    for (std::size_t i = 0; i < f->p->upvals.size(); i++)
+      if (f->p->upvals[i].from_local == from_local && f->p->upvals[i].index == outer.idx) {
+        r.idx = static_cast<int>(i);
+        return true;
+      }
+    f->p->upvals.push_back(UpvalDesc{from_local, outer.idx});
+    r.idx = static_cast<int>(f->p->upvals.size()) - 1;
+    return true;
+  }
+
+  Ref resolve(const std::u16string& name) {
+    Ref r;
+    if (!lookup(fs, name, r)) r.k = Ref::GLOBAL;
+    return r;
+  }
+
+  void load_ident(const std::u16string& name) {
+    Ref r = resolve(name);
+    int tdz = r.k != Ref::GLOBAL && r.kind != V_VAR ? konst(name) + 1 : 0;  // names the binding in a dead-zone error
+    if (r.k == Ref::LOCAL) emit(OP_GET_LOCAL, r.idx, tdz);
+    else if (r.k == Ref::UPVAL) emit(OP_GET_UPVAL, r.idx, tdz);
+    else if (name == u"undefined") emit(OP_PUSH_UNDEF);
+    else emit(OP_GET_GLOBAL, konst(name));
+  }
+  // Assigns the top of the stack, which stays.
+  void store_ident(const std::u16string& name) {
+    Ref r = resolve(name);
+    if (r.k != Ref::GLOBAL && r.kind == V_CONST) emit(OP_THROW_CONST, konst(name));
+    else if (r.k == Ref::LOCAL) emit(OP_SET_LOCAL, r.idx, r.kind != V_VAR ? konst(name) + 1 : 0);
+    else if (r.k == Ref::UPVAL) emit(OP_SET_UPVAL, r.idx, r.kind != V_VAR ? konst(name) + 1 : 0);
+    else emit(OP_SET_GLOBAL, konst(name));
+  }
+  // Initializes a declared binding from the top of the stack, which is popped.
+  void init_ident(const std::u16string& name) {
+    Ref r = resolve(name);
+    if (r.k == Ref::LOCAL) {
+      emit(OP_INIT_LOCAL, r.idx);
+    } else if (r.k == Ref::UPVAL) {  // a `var` whose name an enclosing function's binding shadows cannot happen: declared first
+      emit(OP_SET_UPVAL, r.idx);
+      emit(OP_POP);
+    } else {
+      emit(OP_DEF_GLOBAL, konst(name));
+    }
+  }
+
+  static void pattern_names(Node* t, std::vector<std::u16string>& out) {
+    if (!t) return;
+    switch (t->t) {
+      case N_IDENT: out.push_back(t->s); break;
+      case N_ASSIGN: pattern_names(t->a, out); break;
+      case N_SPREAD: pattern_names(t->a, out); break;
+      case N_ARRAY:
+        for (Node* e : t->k) pattern_names(e, out);
+        break;
+      case N_OBJECT:
+        for (Node* pr : t->k) pattern_names(pr->b, out);
+        break;
+      default: break;
+    }
+  }
+
+  // The names `var` declares in a statement, without entering functions.
+  static void collect_vars(Node* n, std::vector<std::u16string>& out) {
+    if (!n) return;
+    switch (n->t) {
+      case N_VAR:
+        if (n->op == 'v')
+          for (Node* d : n->k) pattern_names(d->a, out);
+        break;
+      case N_BLOCK:
+      case N_CASE:
+        for (Node* s : n->k) collect_vars(s, out);
+        break;
+      case N_SWITCH:
+        for (Node* c : n->k) collect_vars(c, out);
+        break;
+      case N_IF:
+        collect_vars(n->b, out);
+        collect_vars(n->c, out);
+        break;
+      case N_FOR:
+        collect_vars(n->a, out);
+        collect_vars(n->d, out);
+        break;
+      case N_FORIN:
+      case N_FOROF:
+        collect_vars(n->a, out);
+        collect_vars(n->c, out);
+        break;
+      case N_WHILE:
+      case N_DOWHILE: collect_vars(n->b, out); break;
+      case N_TRY:
+        collect_vars(n->a, out);
+        collect_vars(n->c, out);
+        collect_vars(n->d, out);
+        break;
+      case N_LABELED: collect_vars(n->a, out); break;
+      default: break;
+    }
+  }
+
+  void hoist_vars(const std::vector<Node*>& stmts) {
+    std::vector<std::u16string> names;
+    for (Node* s : stmts) collect_vars(s, names);
+    for (auto& name : names) {
+      if (fs->is_script) emit(OP_DECL_GLOBAL, konst(name));
+      else if (!fs->fscope->vars.count(name)) {
+        int slot = new_slot(fs, true);
+        fs->fscope->vars[name] = VarInfo{slot, V_VAR};
+      }
+    }
+  }
+
+  // The lexical declarations of a block whose scope is the current one: `let`, `const` and `class` start uninitialized,
+  // function declarations are made before the first statement.
+  void block_decls(const std::vector<Node*>& stmts) {
+    bool top = at_script_top();
+    bool flevel = fs->scope == fs->fscope;
+    std::vector<Node*> funcs;
+    for (Node* s : stmts) {
+      if (s->t == N_VAR && s->op != 'v') {
+        if (top) continue;
+        std::vector<std::u16string> names;
+        for (Node* d : s->k) pattern_names(d->a, names);
+        for (auto& name : names) emit(OP_INIT_SLOT, declare(name, s->op == 'c' ? V_CONST : V_LET, false));
+      } else if (s->t == N_CLASSDECL) {
+        if (!top) emit(OP_INIT_SLOT, declare(s->a->s, V_LET, false));
+      } else if (s->t == N_FUNCDECL) {
+        funcs.push_back(s);
+        if (top) continue;
+        if (flevel) {
+          if (!fs->scope->vars.count(s->a->s)) declare(s->a->s, V_VAR, true);
+        } else {
+          emit(OP_INIT_SLOT, declare(s->a->s, V_LET, false));
+        }
+      }
+    }
+    for (Node* s : funcs) {
+      line = s->line;
+      emit(OP_CLOSURE, function(s->a, nullptr, false));
+      init_ident(s->a->s);
+    }
+  }
+
+  // ---- functions ----
+
+  static bool effect(const Ins& in, int& fall, int& jump, bool& jumps, bool& terminal) {
+    jumps = terminal = false;
+    jump = 0;
+    switch (in.op) {
+      case OP_PUSH_CONST: case OP_PUSH_INT: case OP_PUSH_UNDEF: case OP_PUSH_NULL: case OP_PUSH_TRUE: case OP_PUSH_FALSE:
+      case OP_PUSH_THIS: case OP_DUP: case OP_GET_LOCAL: case OP_GET_CELL: case OP_GET_UPVAL: case OP_GET_GLOBAL:
+      case OP_TYPEOF_GLOBAL: case OP_GET_METHOD: case OP_GET_SUPER: case OP_NEW_OBJECT: case OP_CLOSURE:
+        fall = 1;
+        break;
+      case OP_DUP2: case OP_GET_SUPER_METHOD: fall = 2; break;
+      case OP_POP: case OP_INIT_LOCAL: case OP_INIT_CELL: case OP_DEF_GLOBAL: case OP_SET_PROP: case OP_GET_ELEM:
+      case OP_DELETE_ELEM: case OP_ARRAY_PUSH: case OP_ARRAY_SPREAD: case OP_INIT_PROP: case OP_OBJ_SPREAD: case OP_SET_PROTO:
+      case OP_OBJ_REST:
+        fall = -1;
+        break;
+      case OP_SET_ELEM: case OP_INIT_ELEM: case OP_DEFINE_MEMBER: case OP_CALL_SPREAD: case OP_NEW_SPREAD: fall = -2; break;
+      case OP_JMP:
+        jumps = terminal = true;
+        break;
+      case OP_JMP_F: case OP_JMP_T:
+        fall = jump = -1;
+        jumps = true;
+        break;
+      case OP_JMP_F_KEEP: case OP_JMP_T_KEEP: case OP_JMP_NN_KEEP:
+        fall = -1;
+        jumps = true;
+        break;
+      case OP_OPT_JMP:
+        fall = 0;
+        jump = in.b ? -1 : 0;
+        jumps = true;
+        break;
+      case OP_CALL: case OP_NEW: fall = -(in.a + 1); break;
+      case OP_SUPER_CALL: fall = 1 - in.a; break;
+      case OP_RETURN: case OP_RETURN_UNDEF: case OP_THROW: case OP_THROW_CONST: terminal = true; break;
+      case OP_NEW_ARRAY: fall = 1 - in.a; break;
+      case OP_MAKE_CLASS: fall = in.a ? 0 : 1; break;
+      case OP_TRY_PUSH:
+        fall = 0;
+        jump = 1;
+        jumps = true;
+        break;
+      case OP_FOR_IN_NEXT: case OP_FOR_OF_NEXT:
+        fall = 1;
+        jumps = true;
+        break;
+      default:
+        if (in.op >= OP_ADD && in.op <= OP_INSTANCEOF) fall = -1;
+        else fall = 0;
+    }
+    return true;
+  }
+
+  // The deepest the value stack gets, by walking the code; a depth that differs between two ways to an instruction is a
+  // compiler bug and reported as such.
+  void measure(FuncProto* p) {
+    std::vector<int> depth(p->code.size() + 1, -1);
+    std::vector<int> work;
+    depth[0] = 0;
+    work.push_back(0);
+    int deepest = 0;
+    auto reach = [&](int pc, int d) {
+      if (d < 0 || pc < 0 || pc > static_cast<int>(p->code.size())) return fail("internal: bad stack depth in compiled code", p->lines.empty() ? 0 : p->lines[0]);
+      if (depth[pc] == -1) {
+        depth[pc] = d;
+        work.push_back(pc);
+      } else if (depth[pc] != d) {
+        fail("internal: stack depth mismatch at instruction " + std::to_string(pc) + " (" + op_name(p->code[pc < static_cast<int>(p->code.size()) ? pc : 0].op) + ")",
+             pc < static_cast<int>(p->lines.size()) ? p->lines[pc] : 0);
+      }
+    };
+    while (!work.empty() && err.empty()) {
+      int pc = work.back();
+      work.pop_back();
+      if (pc >= static_cast<int>(p->code.size())) continue;
+      int d = depth[pc], fall = 0, jump = 0;
+      bool jumps, terminal;
+      effect(p->code[pc], fall, jump, jumps, terminal);
+      if (d > deepest) deepest = d;
+      if (d + fall > deepest) deepest = d + fall;
+      if (jumps) reach(p->code[pc].a, d + jump);
+      if (!terminal) reach(pc + 1, d + fall);
+    }
+    p->max_stack = deepest + 2;
+  }
+
+  void finish(FS& f) {
+    FuncProto* p = f.p;
+    for (Ins& in : p->code) {
+      switch (in.op) {
+        case OP_GET_LOCAL: if (f.captured[in.a]) in.op = OP_GET_CELL; break;
+        case OP_SET_LOCAL: if (f.captured[in.a]) in.op = OP_SET_CELL; break;
+        case OP_INIT_LOCAL: if (f.captured[in.a]) in.op = OP_INIT_CELL; break;
+        case OP_INIT_SLOT: if (f.captured[in.a]) in.op = OP_NEW_CELL; break;
+        case OP_FRESH_CELL: if (!f.captured[in.a]) in.op = OP_NOP; break;
+        default: break;
+      }
+    }
+    for (int s = 0; s < p->nlocals; s++)
+      if (f.captured[s] && f.entry[s]) p->cellvars.push_back(s);
+    measure(p);
+  }
+
+  FuncProto* new_proto(const std::u16string& name) {
+    FuncProto* p = new FuncProto;
+    I.link(p, G_CODE);
+    p->filename = filename;
+    p->name = I.intern(name);
+    return p;
+  }
+
+  // Compiles a function; returns its index in the enclosing function's protos.
+  int function(Node* fn, const std::u16string* hint, bool is_expr) {
+    FS f;
+    f.parent = fs;
+    f.p = new_proto(!fn->s.empty() ? fn->s : hint ? *hint : std::u16string());
+    FuncProto* p = f.p;
+    fs->p->protos.push_back(p);
+    int index = static_cast<int>(fs->p->protos.size()) - 1;
+    p->fkind = fn->flags & FF_ARROW ? F_ARROW : fn->flags & FF_CLASS_CTOR ? (fn->flags & FF_DERIVED ? F_CLASS_DERIVED : F_CLASS_BASE) : fn->flags & FF_METHOD ? F_METHOD : F_NORMAL;
+    p->strict = fs->p->strict || (fn->flags & FF_STRICT);
+    f.is_arrow = fn->flags & FF_ARROW;
+    int save_line = line;
+    std::vector<std::u16string> save_labels;
+    save_labels.swap(pending_labels);
+    fs = &f;
+    line = fn->line;
+    push_scope();
+    f.fscope = f.scope;
+
+    // Positional parameters take slots 0..nparams-1.
+    bool counting = true;
+    for (Node* pm : fn->k) {
+      if (pm->flags & 1) {
+        counting = false;
+        continue;
+      }
+      new_slot(&f, true);
+      p->nparams++;
+      if (pm->b) counting = false;
+      if (counting) p->length++;
+    }
+    int i = 0;
+    for (Node* pm : fn->k) {
+      if (pm->flags & 1) {
+        if (pm->a->t == N_IDENT) {
+          p->rest_slot = declare(pm->a->s, V_VAR, true);
+        } else {
+          p->rest_slot = new_slot(&f, true);
+        }
+      } else if (pm->a->t == N_IDENT) {
+        f.fscope->vars[pm->a->s] = VarInfo{i, V_VAR};
+      }
+      if (!(pm->flags & 1)) i++;
+    }
+    for (Node* pm : fn->k)
+      if (pm->a->t != N_IDENT) {
+        std::vector<std::u16string> names;
+        pattern_names(pm->a, names);
+        for (auto& name : names) declare(name, V_VAR, true);
+      }
+    if (is_expr && !fn->s.empty() && !(fn->flags & (FF_ARROW | FF_METHOD)) && !f.fscope->vars.count(fn->s)) p->self_slot = declare(fn->s, V_VAR, true);
+    if (!(fn->flags & FF_EXPR_BODY)) hoist_vars(fn->a->k);
+
+    i = 0;
+    for (Node* pm : fn->k) {
+      int slot = pm->flags & 1 ? p->rest_slot : i++;
+      if (pm->b) {
+        emit(OP_GET_LOCAL, slot);
+        emit(OP_PUSH_UNDEF);
+        emit(OP_SEQ);
+        int skip = emit(OP_JMP_F);
+        expr(pm->b, pm->a->t == N_IDENT ? &pm->a->s : nullptr);
+        emit(OP_INIT_LOCAL, slot);
+        patch(skip);
+      }
+      if (pm->a->t != N_IDENT) {
+        emit(OP_GET_LOCAL, slot);
+        destructure(pm->a, 'v');
+      }
+    }
+    if (fn->flags & FF_EXPR_BODY) {
+      expr(fn->a);
+      emit(OP_RETURN);
+    } else {
+      block_decls(fn->a->k);
+      for (Node* s : fn->a->k) statement(s);
+      emit(OP_RETURN_UNDEF);
+    }
+    finish(f);
+    fs = f.parent;
+    line = save_line;
+    pending_labels.swap(save_labels);
+    return index;
+  }
+
+  FuncProto* script(Node* root, bool strict) {
+    FS f;
+    f.p = new_proto(u"");
+    f.p->is_script = true;
+    f.p->strict = strict;
+    f.is_script = true;
+    fs = &f;
+    push_scope();
+    f.fscope = f.scope;
+    f.result_slot = new_slot(&f, true);
+    hoist_vars(root->k);
+    block_decls(root->k);
+    for (Node* s : root->k) statement(s);
+    emit(OP_GET_LOCAL, f.result_slot);
+    emit(OP_RETURN);
+    finish(f);
+    fs = nullptr;
+    return f.p;
+  }
+
+  // ---- statements ----
+
+  void block(Node* b) {
+    push_scope();
+    block_decls(b->k);
+    for (Node* s : b->k) statement(s);
+    pop_scope();
+  }
+
+  // Leaves every construct above the first KEEP: `finally` blocks run, and (POPS) the values loops keep on the stack go.
+  void unwind(std::size_t keep, bool pops) {
+    for (std::size_t i = fs->ctl.size(); i-- > keep;) {
+      if (fs->ctl[i].k == Ctl::TRY) {
+        emit(OP_TRY_POP);
+        if (Node* fin = fs->ctl[i].finally) {
+          std::vector<Ctl> tail(std::make_move_iterator(fs->ctl.begin() + i), std::make_move_iterator(fs->ctl.end()));
+          fs->ctl.resize(i);
+          statement(fin);
+          for (Ctl& c : tail) fs->ctl.push_back(std::move(c));
+        }
+      } else if (pops) {
+        for (int s = 0; s < fs->ctl[i].stack_slots; s++) emit(OP_POP);
+      }
+    }
+  }
+
+  void jump_out(Node* n, bool is_continue) {
+    int target = -1;
+    for (int i = static_cast<int>(fs->ctl.size()) - 1; i >= 0; i--) {
+      Ctl& c = fs->ctl[i];
+      if (c.k == Ctl::TRY) continue;
+      if (n->flags) {
+        bool has = false;
+        for (auto& l : c.labels) has |= l == n->s;
+        if (!has) continue;
+        if (is_continue && c.k != Ctl::LOOP) return fail("Illegal continue statement: '" + utf16_to_utf8(n->s) + "' does not denote an iteration statement", n->line);
+      } else if (c.k == Ctl::LABEL || (is_continue && c.k != Ctl::LOOP)) {
+        continue;
+      }
+      target = i;
+      break;
+    }
+    if (target < 0) return fail(n->flags ? "Undefined label '" + utf16_to_utf8(n->s) + "'" : is_continue ? "Illegal continue statement" : "Illegal break statement", n->line);
+    unwind(target + 1, true);
+    int j = emit(OP_JMP);
+    (is_continue ? fs->ctl[target].continues : fs->ctl[target].breaks).push_back(j);
+  }
+
+  void push_ctl(Ctl::K k, int stack_slots = 0) {
+    Ctl c;
+    c.k = k;
+    c.stack_slots = stack_slots;
+    c.labels.swap(pending_labels);
+    fs->ctl.push_back(std::move(c));
+  }
+  // Ends the innermost construct: its breaks come here, its continues go to CONT.
+  void pop_ctl(int cont = -1) {
+    Ctl c = std::move(fs->ctl.back());
+    fs->ctl.pop_back();
+    patch_to(c.breaks, here());
+    if (cont >= 0) patch_to(c.continues, cont);
+  }
+
+  void statement(Node* n) {
+    if (!err.empty()) return;
+    line = n->line;
+    if (n->t != N_LABELED && n->t != N_FOR && n->t != N_FORIN && n->t != N_FOROF && n->t != N_WHILE && n->t != N_DOWHILE && n->t != N_SWITCH &&
+        !pending_labels.empty()) {
+      // A label on a statement that is not a loop: only `break LABEL` can use it.
+      push_ctl(Ctl::LABEL);
+      statement(n);
+      pop_ctl();
+      return;
+    }
+    switch (n->t) {
+      case N_EMPTY:
+      case N_FUNCDECL: break;
+      case N_EXPR:
+        expr(n->a);
+        if (fs->is_script) emit(OP_INIT_LOCAL, fs->result_slot);
+        else emit(OP_POP);
+        break;
+      case N_VAR:
+        for (Node* d : n->k) {
+          line = d->line;
+          if (d->b) expr(d->b, d->a->t == N_IDENT ? &d->a->s : nullptr);
+          else if (n->op == 'v') continue;
+          else if (n->op == 'c') return fail("Missing initializer in const declaration", d->line);
+          else emit(OP_PUSH_UNDEF);
+          destructure(d->a, n->op);
+        }
+        break;
+      case N_CLASSDECL:
+        class_(n->a, nullptr);
+        init_ident(n->a->s);
+        break;
+      case N_BLOCK: block(n); break;
+      case N_IF: {
+        expr(n->a);
+        int jf = emit(OP_JMP_F);
+        statement(n->b);
+        if (n->c) {
+          int jend = emit(OP_JMP);
+          patch(jf);
+          statement(n->c);
+          patch(jend);
+        } else {
+          patch(jf);
+        }
+        break;
+      }
+      case N_WHILE: {
+        push_ctl(Ctl::LOOP);
+        int top = here();
+        expr(n->a);
+        int jf = emit(OP_JMP_F);
+        statement(n->b);
+        emit(OP_JMP, top);
+        patch(jf);
+        pop_ctl(top);
+        break;
+      }
+      case N_DOWHILE: {
+        push_ctl(Ctl::LOOP);
+        int top = here();
+        statement(n->b);
+        int cont = here();
+        line = n->line;
+        expr(n->a);
+        emit(OP_JMP_T, top);
+        pop_ctl(cont);
+        break;
+      }
+      case N_FOR: {
+        std::vector<std::u16string> labels;
+        labels.swap(pending_labels);
+        push_scope();
+        std::vector<int> fresh;
+        if (n->a && n->a->t == N_VAR) {
+          if (n->a->op != 'v') {
+            std::vector<std::u16string> names;
+            for (Node* d : n->a->k) pattern_names(d->a, names);
+            for (auto& name : names) {
+              int slot = declare(name, n->a->op == 'c' ? V_CONST : V_LET, false);
+              emit(OP_INIT_SLOT, slot);
+              if (n->a->op == 'l') fresh.push_back(slot);
+            }
+          }
+          statement(n->a);
+        } else if (n->a) {
+          expr(n->a);
+          emit(OP_POP);
+        }
+        pending_labels.swap(labels);
+        push_ctl(Ctl::LOOP);
+        int top = here();
+        int jf = -1;
+        if (n->b) {
+          expr(n->b);
+          jf = emit(OP_JMP_F);
+        }
+        statement(n->d);
+        int cont = here();
+        line = n->line;
+        for (int slot : fresh) emit(OP_FRESH_CELL, slot);  // closures made in this iteration keep its bindings
+        if (n->c) {
+          expr(n->c);
+          emit(OP_POP);
+        }
+        emit(OP_JMP, top);
+        if (jf >= 0) patch(jf);
+        pop_ctl(cont);
+        pop_scope();
+        break;
+      }
+      case N_FORIN:
+      case N_FOROF: {
+        std::vector<std::u16string> labels;
+        labels.swap(pending_labels);
+        bool of = n->t == N_FOROF;
+        Node* head = n->a;
+        // `for (var x = init in obj)` is legacy syntax: the initializer runs first.
+        if (head->t == N_VAR && head->k[0]->b) {
+          expr(head->k[0]->b);
+          destructure(head->k[0]->a, 'v');
+        }
+        expr(n->b);
+        emit(of ? OP_FOR_OF_INIT : OP_FOR_IN_INIT);
+        push_scope();
+        std::vector<int> slots;
+        if (head->t == N_VAR && head->op != 'v') {
+          std::vector<std::u16string> names;
+          pattern_names(head->k[0]->a, names);
+          for (auto& name : names) slots.push_back(declare(name, head->op == 'c' ? V_CONST : V_LET, false));
+        }
+        pending_labels.swap(labels);
+        push_ctl(Ctl::LOOP, 1);
+        int top = here();
+        line = n->line;
+        int nx = emit(of ? OP_FOR_OF_NEXT : OP_FOR_IN_NEXT);
+        for (int slot : slots) emit(OP_INIT_SLOT, slot);
+        if (head->t == N_VAR) destructure(head->k[0]->a, head->op);
+        else destructure(head, 0);
+        statement(n->c);
+        emit(OP_JMP, top);
+        patch(nx);
+        pop_ctl(top);
+        emit(OP_POP);
+        pop_scope();
+        break;
+      }
+      case N_BREAK: jump_out(n, false); break;
+      case N_CONTINUE: jump_out(n, true); break;
+      case N_RETURN:
+        if (fs->is_script) return fail("Illegal return statement", n->line);
+        if (n->a) expr(n->a);
+        else emit(OP_PUSH_UNDEF);
+        unwind(0, false);
+        emit(OP_RETURN);
+        break;
+      case N_THROW:
+        expr(n->a);
+        emit(OP_THROW);
+        break;
+      case N_TRY: {
+        int fin_h = -1, catch_h = -1;
+        if (n->d) {
+          fin_h = emit(OP_TRY_PUSH);
+          push_ctl(Ctl::TRY);
+          fs->ctl.back().finally = n->d;
+        }
+        if (n->c) {
+          catch_h = emit(OP_TRY_PUSH);
+          push_ctl(Ctl::TRY);
+        }
+        statement(n->a);
+        if (n->c) {
+          fs->ctl.pop_back();
+          emit(OP_TRY_POP);
+          int jend = emit(OP_JMP);
+          patch(catch_h);
+          push_scope();
+          if (n->b) {
+            std::vector<std::u16string> names;
+            pattern_names(n->b, names);
+            for (auto& name : names) emit(OP_INIT_SLOT, declare(name, V_LET, false));
+            destructure(n->b, 'l');
+          } else {
+            emit(OP_POP);
+          }
+          block_decls(n->c->k);
+          for (Node* s : n->c->k) statement(s);
+          pop_scope();
+          patch(jend);
+        }
+        if (n->d) {
+          fs->ctl.pop_back();
+          emit(OP_TRY_POP);
+          statement(n->d);
+          int jend = emit(OP_JMP);
+          patch(fin_h);
+          statement(n->d);
+          emit(OP_THROW);
+          patch(jend);
+        }
+        break;
+      }
+      case N_SWITCH: {
+        std::vector<std::u16string> labels;
+        labels.swap(pending_labels);
+        expr(n->a);
+        pending_labels.swap(labels);
+        push_ctl(Ctl::SWITCH, 1);
+        push_scope();
+        std::vector<Node*> all;
+        for (Node* c : n->k)
+          for (Node* s : c->k) all.push_back(s);
+        block_decls(all);
+        std::vector<int> jumps(n->k.size(), -1);
+        int dflt = -1;
+        for (std::size_t i = 0; i < n->k.size(); i++) {
+          Node* c = n->k[i];
+          if (!c->a) {
+            dflt = static_cast<int>(i);
+            continue;
+          }
+          line = c->line;
+          emit(OP_DUP);
+          expr(c->a);
+          emit(OP_SEQ);
+          jumps[i] = emit(OP_JMP_T);
+        }
+        int jdef = emit(OP_JMP);
+        if (dflt < 0) fs->ctl.back().breaks.push_back(jdef);
+        for (std::size_t i = 0; i < n->k.size(); i++) {
+          if (static_cast<int>(i) == dflt) patch(jdef);
+          else patch(jumps[i]);
+          for (Node* s : n->k[i]->k) statement(s);
+        }
+        pop_scope();
+        pop_ctl();
+        emit(OP_POP);
+        break;
+      }
+      case N_LABELED:
+        pending_labels.push_back(n->s);
+        statement(n->a);
+        pending_labels.clear();
+        break;
+      default: fail("internal: unexpected statement node", n->line);
+    }
+  }
+
+  // ---- patterns ----
+
+  // Assigns the top of the stack (popped) to TARGET: a declaration's binding (KIND 'v', 'l', 'c') or an assignment's
+  // target (0), either of which may be a pattern.
+  void destructure(Node* t, int kind) {
+    if (!err.empty()) return;
+    switch (t->t) {
+      case N_IDENT:
+        if (kind) {
+          init_ident(t->s);
+        } else {
+          store_ident(t->s);
+          emit(OP_POP);
+        }
+        break;
+      case N_MEMBER:
+        if (kind) return fail("Invalid destructuring target", t->line);
+        expr(t->a);
+        emit(OP_SWAP);
+        emit(OP_SET_PROP, konst(t->s));
+        emit(OP_POP);
+        break;
+      case N_INDEX:
+        if (kind) return fail("Invalid destructuring target", t->line);
+        expr(t->a);
+        expr(t->b);
+        emit(OP_ROT3);
+        emit(OP_ROT3);
+        emit(OP_SET_ELEM);
+        emit(OP_POP);
+        break;
+      case N_ASSIGN: {  // target = default
+        if (t->op != 0) return fail("Invalid destructuring target", t->line);
+        emit(OP_DUP);
+        emit(OP_PUSH_UNDEF);
+        emit(OP_SEQ);
+        int skip = emit(OP_JMP_F);
+        emit(OP_POP);
+        expr(t->b, t->a->t == N_IDENT ? &t->a->s : nullptr);
+        patch(skip);
+        destructure(t->a, kind);
+        break;
+      }
+      case N_OBJECT: {
+        emit(OP_CHECK_OBJ);
+        std::vector<Node*> named;
+        for (Node* pr : t->k) {
+          line = pr->line;
+          if (pr->op == PK_SPREAD) {
+            emit(OP_DUP);
+            for (Node* q : named) {
+              if (q->flags & PF_COMPUTED) expr(q->a);  // evaluated again: only side-effect-free keys are right
+              else push_str(q->a->s);
+            }
+            emit(OP_NEW_ARRAY, static_cast<int>(named.size()));
+            emit(OP_OBJ_REST);
+            destructure(pr->b, kind);
+            continue;
+          }
+          if (pr->op != PK_INIT) return fail("Invalid destructuring target", pr->line);
+          named.push_back(pr);
+          emit(OP_DUP);
+          if (pr->flags & PF_COMPUTED) {
+            expr(pr->a);
+            emit(OP_GET_ELEM);
+          } else {
+            emit(OP_GET_PROP, konst(pr->a->s));
+          }
+          destructure(pr->b, kind);
+        }
+        emit(OP_POP);
+        break;
+      }
+      case N_ARRAY: {
+        emit(OP_TO_ARRAY);
+        for (std::size_t i = 0; i < t->k.size(); i++) {
+          Node* e = t->k[i];
+          if (!e) continue;
+          emit(OP_DUP);
+          if (e->t == N_SPREAD) {
+            emit(OP_SLICE_FROM, static_cast<int>(i));
+            destructure(e->a, kind);
+          } else {
+            emit(OP_PUSH_INT, static_cast<int>(i));
+            emit(OP_GET_ELEM);
+            destructure(e, kind);
+          }
+        }
+        emit(OP_POP);
+        break;
+      }
+      default: fail("Invalid destructuring target", t->line);
+    }
+  }
+
+  // ---- expressions ----
+
+  static Op binary_op(int op) {
+    switch (op) {
+      case O_ADD: return OP_ADD;
+      case O_SUB: return OP_SUB;
+      case O_MUL: return OP_MUL;
+      case O_DIV: return OP_DIV;
+      case O_MOD: return OP_MOD;
+      case O_POW: return OP_POW;
+      case O_BAND: return OP_BAND;
+      case O_BOR: return OP_BOR;
+      case O_BXOR: return OP_BXOR;
+      case O_SHL: return OP_SHL;
+      case O_SHR: return OP_SHR;
+      case O_USHR: return OP_USHR;
+      case O_EQ: return OP_EQ;
+      case O_NE: return OP_NE;
+      case O_SEQ: return OP_SEQ;
+      case O_SNE: return OP_SNE;
+      case O_LT: return OP_LT;
+      case O_LE: return OP_LE;
+      case O_GT: return OP_GT;
+      case O_GE: return OP_GE;
+      case O_IN: return OP_IN;
+      default: return OP_INSTANCEOF;
+    }
+  }
+
+  // Pushes the arguments; true when they are one array (a spread among them).
+  bool arguments(const std::vector<Node*>& args) {
+    bool spread = false;
+    for (Node* a : args) spread |= a->t == N_SPREAD;
+    if (!spread) {
+      for (Node* a : args) expr(a);
+      return false;
+    }
+    emit(OP_NEW_ARRAY, 0);
+    for (Node* a : args) {
+      if (a->t == N_SPREAD) {
+        expr(a->a);
+        emit(OP_ARRAY_SPREAD);
+      } else {
+        expr(a);
+        emit(OP_ARRAY_PUSH);
+      }
+    }
+    return true;
+  }
+
+  void opt_jump(int mode) {
+    if (fs->opt_jumps.empty()) return fail("internal: optional link outside a chain");
+    fs->opt_jumps.back().push_back(emit(OP_OPT_JMP, 0, mode));
+  }
+
+  // What a call's "is not a function" error names.
+  int callee_text(Node* c) {
+    std::u16string s;
+    if (c->t == N_IDENT) s = c->s;
+    else if (c->t == N_MEMBER && c->a->t == N_IDENT) s = c->a->s + u"." + c->s;
+    else if (c->t == N_MEMBER && c->a->t == N_THIS) s = u"this." + c->s;
+    else if (c->t == N_MEMBER) s = u"(intermediate value)." + c->s;
+    else return 0;
+    return konst(s) + 1;
+  }
+
+  void class_(Node* c, const std::u16string* hint) {
+    if (c->a) expr(c->a);
+    std::u16string name = !c->s.empty() ? c->s : hint ? *hint : std::u16string();
+    emit(OP_CLOSURE, function(c->b, &name, false));
+    emit(OP_MAKE_CLASS, c->a ? 1 : 0);
+    for (Node* m : c->k) {
+      line = m->line;
+      if (m->flags & PF_COMPUTED) expr(m->a);
+      else push_str(m->a->s);
+      emit(OP_CLOSURE, function(m->b, m->flags & PF_COMPUTED ? nullptr : &m->a->s, false));
+      emit(OP_DEFINE_MEMBER, m->op == PK_GET ? 1 : m->op == PK_SET ? 2 : 0, 2 | (m->flags & PF_STATIC ? 4 : 0));
+    }
+    emit(OP_POP);
+  }
+
+  void expr(Node* n, const std::u16string* hint = nullptr) {
+    if (!err.empty()) return;
+    line = n->line;
+    switch (n->t) {
+      case N_NUM: push_num(n->num); break;
+      case N_STR: push_str(n->s); break;
+      case N_TEMPLATE:
+        push_str(n->strs[0]);
+        for (std::size_t i = 0; i < n->k.size(); i++) {
+          expr(n->k[i]);
+          emit(OP_TOSTR);
+          emit(OP_ADD);
+          if (!n->strs[i + 1].empty()) {
+            push_str(n->strs[i + 1]);
+            emit(OP_ADD);
+          }
+        }
+        break;
+      case N_IDENT: load_ident(n->s); break;
+      case N_THIS: emit(OP_PUSH_THIS); break;
+      case N_NULL: emit(OP_PUSH_NULL); break;
+      case N_TRUE: emit(OP_PUSH_TRUE); break;
+      case N_FALSE: emit(OP_PUSH_FALSE); break;
+      case N_REGEX: fail("Regular expression literals are not supported", n->line); break;
+      case N_SUPER: fail("'super' keyword unexpected here", n->line); break;
+      case N_ARRAY: {
+        bool plain = true;
+        for (Node* e : n->k) plain &= e && e->t != N_SPREAD;
+        if (plain && n->k.size() < 1000) {
+          for (Node* e : n->k) expr(e);
+          emit(OP_NEW_ARRAY, static_cast<int>(n->k.size()));
+          break;
+        }
+        emit(OP_NEW_ARRAY, 0);
+        for (Node* e : n->k) {
+          if (!e) {
+            emit(OP_ARRAY_HOLE);
+          } else if (e->t == N_SPREAD) {
+            expr(e->a);
+            emit(OP_ARRAY_SPREAD);
+          } else {
+            expr(e);
+            emit(OP_ARRAY_PUSH);
+          }
+        }
+        break;
+      }
+      case N_OBJECT:
+        emit(OP_NEW_OBJECT);
+        for (Node* pr : n->k) {
+          line = pr->line;
+          bool computed = pr->flags & PF_COMPUTED;
+          if (pr->op == PK_SPREAD) {
+            expr(pr->b);
+            emit(OP_OBJ_SPREAD);
+          } else if (pr->op == PK_INIT) {
+            if (computed) {
+              expr(pr->a);
+              expr(pr->b);
+              emit(OP_INIT_ELEM);
+            } else if (pr->a->s == u"__proto__" && !(pr->flags & PF_SHORTHAND)) {
+              expr(pr->b);
+              emit(OP_SET_PROTO);
+            } else {
+              if (pr->b->t == N_ASSIGN && (pr->flags & PF_SHORTHAND)) return fail("Invalid shorthand property initializer", pr->line);
+              expr(pr->b, &pr->a->s);
+              emit(OP_INIT_PROP, konst(pr->a->s));
+            }
+          } else {
+            if (computed) expr(pr->a);
+            else push_str(pr->a->s);
+            emit(OP_CLOSURE, function(pr->b, computed ? nullptr : &pr->a->s, false));
+            emit(OP_DEFINE_MEMBER, pr->op == PK_GET ? 1 : pr->op == PK_SET ? 2 : 0, 1 | 2);
+          }
+        }
+        break;
+      case N_FUNC: emit(OP_CLOSURE, function(n, hint, true)); break;
+      case N_CLASS: class_(n, hint); break;
+      case N_UNARY:
+        switch (n->op) {
+          case O_TYPEOF:
+            if (n->a->t == N_IDENT && resolve(n->a->s).k == Ref::GLOBAL) {
+              emit(OP_TYPEOF_GLOBAL, konst(n->a->s));
+            } else {
+              expr(n->a);
+              emit(OP_TYPEOF);
+            }
+            break;
+          case O_VOID:
+            expr(n->a);
+            emit(OP_POP);
+            emit(OP_PUSH_UNDEF);
+            break;
+          case O_DELETE: {
+            Node* t = n->a->t == N_OPTCHAIN ? n->a->a : n->a;
+            if (t->t == N_MEMBER && t->a->t != N_SUPER) {
+              expr(t->a);
+              emit(OP_DELETE_PROP, konst(t->s));
+            } else if (t->t == N_INDEX) {
+              expr(t->a);
+              expr(t->b);
+              emit(OP_DELETE_ELEM);
+            } else if (t->t == N_IDENT) {
+              emit(OP_PUSH_FALSE);
+            } else {
+              expr(n->a);
+              emit(OP_POP);
+              emit(OP_PUSH_TRUE);
+            }
+            break;
+          }
+          case O_NEG:
+            if (n->a->t == N_NUM) {
+              push_num(-n->a->num);
+            } else {
+              expr(n->a);
+              emit(OP_NEG);
+            }
+            break;
+          default:
+            expr(n->a);
+            emit(n->op == O_NOT ? OP_NOT : n->op == O_PLUS ? OP_PLUS : OP_BNOT);
+        }
+        break;
+      case N_UPDATE: {
+        Op step = n->op == '+' ? OP_INC : OP_DEC;
+        bool prefix = n->flags & 1;
+        Node* t = n->a;
+        if (t->t == N_IDENT) {
+          load_ident(t->s);
+          if (prefix) {
+            emit(step);
+            store_ident(t->s);
+          } else {
+            emit(OP_TONUM);
+            emit(OP_DUP);
+            emit(step);
+            store_ident(t->s);
+            emit(OP_POP);
+          }
+        } else if (t->t == N_MEMBER) {
+          if (t->a->t == N_SUPER) return fail("Assignment to a super property is not supported", n->line);
+          expr(t->a);
+          emit(OP_DUP);
+          emit(OP_GET_PROP, konst(t->s));
+          if (prefix) {
+            emit(step);
+            emit(OP_SET_PROP, konst(t->s));
+          } else {
+            emit(OP_TONUM);
+            emit(OP_DUP);
+            emit(OP_ROT3);
+            emit(step);
+            emit(OP_SET_PROP, konst(t->s));
+            emit(OP_POP);
+          }
+        } else {
+          expr(t->a);
+          expr(t->b);
+          emit(OP_DUP2);
+          emit(OP_GET_ELEM);
+          if (prefix) {
+            emit(step);
+            emit(OP_SET_ELEM);
+          } else {
+            emit(OP_TONUM);
+            emit(OP_DUP);
+            emit(OP_ROT4);
+            emit(step);
+            emit(OP_SET_ELEM);
+            emit(OP_POP);
+          }
+        }
+        break;
+      }
+      case N_BINARY:
+        expr(n->a);
+        expr(n->b);
+        line = n->line;
+        emit(binary_op(n->op));
+        break;
+      case N_LOGICAL: {
+        expr(n->a);
+        int j = emit(n->op == '&' ? OP_JMP_F_KEEP : n->op == '|' ? OP_JMP_T_KEEP : OP_JMP_NN_KEEP);
+        expr(n->b);
+        patch(j);
+        break;
+      }
+      case N_ASSIGN: assignment(n); break;
+      case N_COND: {
+        expr(n->a);
+        int jf = emit(OP_JMP_F);
+        expr(n->b, hint);
+        int jend = emit(OP_JMP);
+        patch(jf);
+        expr(n->c, hint);
+        patch(jend);
+        break;
+      }
+      case N_CALL: {
+        Node* c = n->a;
+        int text = callee_text(c);
+        if (c->t == N_SUPER) {
+          if (fs->p->fkind != F_CLASS_DERIVED) return fail("'super' keyword unexpected here", n->line);
+          bool spread = arguments(n->k);
+          line = n->line;
+          emit(spread ? OP_SUPER_CALL_SPREAD : OP_SUPER_CALL, static_cast<int>(n->k.size()));
+          break;
+        }
+        if (c->t == N_MEMBER && c->a->t == N_SUPER) {
+          emit(OP_GET_SUPER_METHOD, konst(c->s));
+        } else if (c->t == N_MEMBER) {
+          expr(c->a);
+          if (c->flags & 1) opt_jump(0);
+          line = c->line;
+          emit(OP_GET_METHOD, konst(c->s));
+        } else if (c->t == N_INDEX && c->a->t != N_SUPER) {
+          expr(c->a);
+          if (c->flags & 1) opt_jump(0);
+          expr(c->b);
+          emit(OP_GET_METHOD_ELEM);
+        } else {
+          expr(c);
+          emit(OP_PUSH_UNDEF);
+        }
+        if (n->flags & 1) opt_jump(1);
+        bool spread = arguments(n->k);
+        line = n->line;
+        emit(spread ? OP_CALL_SPREAD : OP_CALL, static_cast<int>(n->k.size()), text);
+        break;
+      }
+      case N_NEW: {
+        expr(n->a);
+        emit(OP_PUSH_UNDEF);
+        bool spread = arguments(n->k);
+        line = n->line;
+        emit(spread ? OP_NEW_SPREAD : OP_NEW, static_cast<int>(n->k.size()), callee_text(n->a));
+        break;
+      }
+      case N_MEMBER:
+        if (n->a->t == N_SUPER) {
+          emit(OP_GET_SUPER, konst(n->s));
+          break;
+        }
+        expr(n->a);
+        if (n->flags & 1) opt_jump(0);
+        line = n->line;
+        emit(OP_GET_PROP, konst(n->s));
+        break;
+      case N_INDEX:
+        if (n->a->t == N_SUPER) return fail("Computed super properties are not supported", n->line);
+        expr(n->a);
+        if (n->flags & 1) opt_jump(0);
+        expr(n->b);
+        line = n->line;
+        emit(OP_GET_ELEM);
+        break;
+      case N_SEQ:
+        for (std::size_t i = 0; i < n->k.size(); i++) {
+          expr(n->k[i]);
+          if (i + 1 < n->k.size()) emit(OP_POP);
+        }
+        break;
+      case N_OPTCHAIN: {
+        fs->opt_jumps.emplace_back();
+        expr(n->a);
+        std::vector<int> js = std::move(fs->opt_jumps.back());
+        fs->opt_jumps.pop_back();
+        patch_to(js, here());
+        break;
+      }
+      case N_SPREAD: fail("Unexpected spread", n->line); break;
+      default: fail("internal: unexpected expression node", n->line);
+    }
+  }
+
+  void assignment(Node* n) {
+    Node* t = n->a;
+    int op = n->op;
+    if ((t->t == N_MEMBER || t->t == N_INDEX) && t->a->t == N_SUPER) return fail("Assignment to a super property is not supported", n->line);
+    if (op == 0) {
+      switch (t->t) {
+        case N_IDENT:
+          expr(n->b, &t->s);
+          store_ident(t->s);
+          break;
+        case N_MEMBER:
+          expr(t->a);
+          expr(n->b, &t->s);
+          line = n->line;
+          emit(OP_SET_PROP, konst(t->s));
+          break;
+        case N_INDEX:
+          expr(t->a);
+          expr(t->b);
+          expr(n->b);
+          line = n->line;
+          emit(OP_SET_ELEM);
+          break;
+        default:
+          expr(n->b);
+          emit(OP_DUP);
+          destructure(t, 0);
+      }
+      return;
+    }
+    if (op < 256) {  // &&=, ||=, ??=
+      Op jop = op == '&' ? OP_JMP_F_KEEP : op == '|' ? OP_JMP_T_KEEP : OP_JMP_NN_KEEP;
+      if (t->t == N_IDENT) {
+        load_ident(t->s);
+        int j = emit(jop);
+        expr(n->b, &t->s);
+        store_ident(t->s);
+        patch(j);
+      } else if (t->t == N_MEMBER) {
+        expr(t->a);
+        emit(OP_DUP);
+        emit(OP_GET_PROP, konst(t->s));
+        int j = emit(jop);
+        expr(n->b);
+        emit(OP_SET_PROP, konst(t->s));
+        int jend = emit(OP_JMP);
+        patch(j);
+        emit(OP_SWAP);
+        emit(OP_POP);
+        patch(jend);
+      } else {
+        expr(t->a);
+        expr(t->b);
+        emit(OP_DUP2);
+        emit(OP_GET_ELEM);
+        int j = emit(jop);
+        expr(n->b);
+        emit(OP_SET_ELEM);
+        int jend = emit(OP_JMP);
+        patch(j);
+        emit(OP_ROT3);
+        emit(OP_POP);
+        emit(OP_POP);
+        patch(jend);
+      }
+      return;
+    }
+    Op bop = binary_op(op);
+    if (t->t == N_IDENT) {
+      load_ident(t->s);
+      expr(n->b);
+      line = n->line;
+      emit(bop);
+      store_ident(t->s);
+    } else if (t->t == N_MEMBER) {
+      expr(t->a);
+      emit(OP_DUP);
+      emit(OP_GET_PROP, konst(t->s));
+      expr(n->b);
+      line = n->line;
+      emit(bop);
+      emit(OP_SET_PROP, konst(t->s));
+    } else {
+      expr(t->a);
+      expr(t->b);
+      emit(OP_DUP2);
+      emit(OP_GET_ELEM);
+      expr(n->b);
+      line = n->line;
+      emit(bop);
+      emit(OP_SET_ELEM);
+    }
+  }
+};
+
+}  // namespace
+
+FuncProto* StateImpl::compile(std::string_view src, std::string_view filename) {
+  Ast ast;
+  parse_program(src, ast);
+  std::string name(filename);
+  if (!ast.error.empty()) {
+    throw_error("SyntaxError", "%s (%s:%d)", ast.error.c_str(), name.c_str(), ast.error_line);
+    return nullptr;
+  }
+  Compiler C(*this);
+  C.filename = std::make_shared<std::string>(name);
+  FuncProto* p = C.script(ast.root, ast.strict);
+  if (!C.err.empty()) {
+    throw_error("SyntaxError", "%s (%s:%d)", C.err.c_str(), name.c_str(), C.err_line);
+    return nullptr;
+  }
+  if (getenv("NFCAST_JS_DIS")) {
+    std::vector<FuncProto*> todo{p};
+    while (!todo.empty()) {
+      FuncProto* q = todo.back();
+      todo.pop_back();
+      fprintf(stderr, "== %s (%d locals, stack %d)\n", q->is_script ? "<script>" : utf16_to_utf8(q->name->s).c_str(), q->nlocals, q->max_stack);
+      for (std::size_t i = 0; i < q->code.size(); i++)
+        fprintf(stderr, "%4d  %-16s %d %d\n", static_cast<int>(i), op_name(q->code[i].op), static_cast<int>(q->code[i].a), static_cast<int>(q->code[i].b));
+      for (FuncProto* c : q->protos) todo.push_back(c);
+    }
+  }
+  return p;
+}
+
+}  // namespace js
+}  // namespace nfcast

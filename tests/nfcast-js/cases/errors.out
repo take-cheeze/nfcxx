@@ -1,0 +1,43 @@
+Error msg Error: msg true 0 string Error: msg [object Error] true
+TypeError TypeError: m true true TypeError true TypeError called
+RangeError RangeError: m true true RangeError true RangeError called
+ReferenceError ReferenceError: m true true ReferenceError true ReferenceError called
+SyntaxError SyntaxError: m true true SyntaxError true SyntaxError called
+EvalError EvalError: m true true EvalError true EvalError called
+URIError URIError: m true true URIError true URIError called
+Error Error true 42 why true
+Custom: m 1 name,extra
+TypeError: Cannot read properties of null (reading 'prop')
+TypeError: Cannot read properties of undefined (reading 'prop')
+TypeError: Cannot read properties of undefined (reading 'b')
+TypeError: Cannot set properties of null (setting 'prop')
+TypeError: Cannot set properties of undefined (setting '0')
+ReferenceError: nope is not defined
+ReferenceError: nope is not defined
+TypeError: o.method is not a function
+TypeError: notFn is not a function
+TypeError
+TypeError: obj.a is not a constructor
+TypeError
+TypeError: Assignment to constant variable.
+ReferenceError: Cannot access 'x' before initialization
+TypeError: Cannot use 'in' operator to search for '1' in 5
+TypeError: Right-hand side of 'instanceof' is not an object
+RangeError: Invalid array length
+RangeError: Invalid count value: -1
+RangeError: toFixed() digits argument must be between 0 and 100
+RangeError: toString() radix argument must be between 2 and 36
+TypeError: Cannot convert a Symbol value to a string
+TypeError: Cannot convert a Symbol value to a number
+ReferenceError: Must call super constructor in derived class before accessing 'this' or returning from derived constructor
+TypeError: Object.defineProperty called on non-object
+TypeError: Object prototype may only be an Object or null: 5
+TypeError: Cyclic __proto__ value
+SyntaxError
+undefined: undefined N: M
+TypeError: Cannot convert object to primitive value
+SyntaxError SyntaxError SyntaxError
+RangeError deep true true
+finally,first
+wrapped SyntaxError true
+function N: M Error Error true true

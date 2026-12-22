@@ -1,0 +1,19 @@
+(6, 8) 10 (6, 8) 2 c1 function Point 2 true
+x,y constructor,length,scale,add,toString,computed1 0 true true
+TypeError: Class constructor Point cannot be invoked without 'new'
+(1, 2, 2) 3 true true (0, 0, 0) 2 true false
+base|base init|mid init|leaf ctor leaf>mid>base Leaf 3
+ReferenceError
+ReferenceError
+ReferenceError: Super constructor may only be called once
+true false
+true true MyError(7): boom MyError: boom string
+3 3 true true 1-2-3 2,4,6
+1 dflt 1 true
+anon Anon named Inner
+mixed mid>base
+Shape with area 0; Sq with area 9
+old+new true
+proto hi!
+510 S true
+function A 5
