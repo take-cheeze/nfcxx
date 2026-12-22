@@ -262,6 +262,12 @@ for be in $backends; do
     else
       echo "FAIL $be ast line counts"; cat "$out/lines.err"; fail=1
     fi
+    if (cd tests/ast/counts && NFCAST_COUNT_LINES="$cdir/bytes.cg" NFCXX_BACKEND=$be "$cdir/driver" bytes.lua > "$out/bytes.out") &&
+       python3 -I tests/ast/counts/lines.py bytes "$cdir/bytes.cg"; then
+      echo "ok   $be ast byte counts: the bytes each line of tests/ast/counts/bytes.lua reads and writes, built-ins included"
+    else
+      echo "FAIL $be ast byte counts"; fail=1
+    fi
     if [ -n "${LUA:-}" ] && "$LUA" -v 2>&1 | grep -q '^Lua 5\.4\.9\b'; then
       if (cd tests/ast/counts && "$LUA" ../../lua54bc/dump.lua lines.lua "$cdir/lines.luac" full) &&
          NFCAST_COUNT_LINES="$cdir/lines.bc.cg" NFCXX_BACKEND=$be "$cdir/driver" "$cdir/lines.luac" > "$out/lines.bc.out" &&
@@ -269,6 +275,13 @@ for be in $backends; do
         echo "ok   $be ast bytecode line counts: the instructions of each line of tests/ast/counts/lines.lua"
       else
         echo "FAIL $be ast bytecode line counts"; fail=1
+      fi
+      if (cd tests/ast/counts && "$LUA" ../../lua54bc/dump.lua bytes.lua "$cdir/bytes.luac" full) &&
+         NFCAST_COUNT_LINES="$cdir/bytes.bc.cg" NFCXX_BACKEND=$be "$cdir/driver" "$cdir/bytes.luac" > "$out/bytes.bc.out" &&
+         cmp -s "$out/bytes.out" "$out/bytes.bc.out" && python3 -I tests/ast/counts/lines.py bytes "$cdir/bytes.bc.cg"; then
+        echo "ok   $be ast bytecode byte counts: the same bytes per line as the AST interpreter's"
+      else
+        echo "FAIL $be ast bytecode byte counts"; fail=1
       fi
     fi
   fi

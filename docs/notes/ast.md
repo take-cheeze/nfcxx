@@ -1528,8 +1528,8 @@ compiled in only on request.
 
 ### Counts per line
 
-`NFCAST_COUNT_LINES=FILE` in a count build writes, at exit, how often each source line ran, in callgrind's format (`positions:
-line`, one event, `Ir`), a function per script function. `callgrind_annotate`, KCachegrind and `tools/prof/prof2sql.c` read it, so
+`NFCAST_COUNT_LINES=FILE` in a count build writes, at exit, how often each source line ran and how many bytes it moved, in
+callgrind's format (`positions: line`, the events of a `--profile-ir` file with bytes), a function per script function. `callgrind_annotate`, KCachegrind and `tools/prof/prof2sql.c` read it, so
 `tools/prof/complexity.c` can say how each line grows with the input (docs/notes/profiler-model.md, "Growth with the input size"):
 
 ```
@@ -1544,11 +1544,19 @@ complexity runs.db
   is not one).
 - Run it with the tier and the JIT off (their default): what they run as native code counts nothing. The growth of a line belongs
   to the program, not to the interpreter that runs it.
-- Not counted: the work inside a built-in or a host function (`table.sort`, concatenating strings, `table.insert` shifting
-  elements), so a line that calls one looks cheaper than it is; bytes; the SQLite bytecode machine.
+- Bytes (`Dlb` read, `Dsb` written) are what the script reaches in tables, strings and `string.buffer`/ffi buffers, not what the
+  interpreter's machine code moves: 16 for a table value (a global, a field and a method looked up among them), a string's
+  length. Locals and registers count nothing. A built-in counts the sizes it was given: the elements `table.insert`, `remove`,
+  `move`, `unpack` and `concat` shift or read; `table.sort`'s reads, writes and merge steps (so n log n); the bytes a `string`
+  function or `..` reads and builds; `find`, `match` and `gmatch` the subject up to the match (not what a pattern re-reads when it
+  backtracks).
+- A built-in's bytes go to the line that was running when it was called (of a call spread over lines, that of its last argument).
+- Not counted: a table growing (the rehash), `next`'s search past empty slots, `#`, `print`, host functions, the pieces a
+  metamethod works on by itself (its own lines count), and the SQLite bytecode machine. `Ir` still counts a built-in call as the
+  one node or instruction it is: its work shows in the bytes.
 - The counters are plain adds: two threads running one line at once can lose an update.
-- `tests/ast/counts/lines.lua` with `lines.py` checks both (`tests/ast/run.sh`; the bytecode half needs `LUA`). Cost over a count
-  build without the lines: +12% instructions on a loop of `s = s + i`, +6% on `fib(20)` (cachegrind, gcc back end).
+- `tests/ast/counts/lines.lua` and `bytes.lua` with `lines.py` check both (`tests/ast/run.sh`; the bytecode half needs `LUA`). Cost over a count
+  build without the lines: +31% instructions on a loop of `s = s + i`, +16% on `fib(20)` (cachegrind, gcc back end).
 
 ## Speed
 

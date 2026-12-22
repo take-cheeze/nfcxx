@@ -36,7 +36,7 @@ struct BcBody : Node {
   std::vector<int> linev;          // the source line of each instruction (-1 in a stripped chunk)
   std::vector<BcLocal> locs;       // the named locals, in order of declaration
 #ifdef NFCAST_COUNT_NODES
-  std::vector<std::uint64_t*> counts;  // per instruction, the counter of its line (filled as they run)
+  std::vector<LineCount*> counts;  // per instruction, the counter of its line (filled as they run)
 #endif
   std::vector<std::string> upnames;  // the upvalue names ("?" without debug information)
   std::vector<Node*> names;        // the name nodes of the operands of each instruction (see name_of in exec); created on demand
@@ -602,6 +602,11 @@ Value arith_mm(BcRun& r, const L::Insn& mm, const Value& imm, Node* nreg) {
   [[maybe_unused]] Value*& ftop = r.ftop;
   [[maybe_unused]] Proto* P = r.P;
   const unsigned A = i.A();
+  switch (i.op()) {  // one value read or written (CONCAT and SETLIST count their own)
+    case L::GETTABUP: case L::GETTABLE: case L::GETI: case L::GETFIELD: case L::SELF: count_bytes(sizeof(Value), 0); break;
+    case L::SETTABUP: case L::SETTABLE: case L::SETI: case L::SETFIELD: count_bytes(0, sizeof(Value)); break;
+    default: break;
+  }
   switch (i.op()) {
     case L::GETTABUP: wr(R, A, bc_get(S, cl->up[i.B()]->v, K[i.C()], op_name(r, 0, i.B(), true))); break;
     case L::GETTABLE: wr(R, A, bc_get(S, rd(R, i.B()), rd(R, i.C()), op_name(r, 0, i.B(), false))); break;
@@ -647,6 +652,7 @@ Value arith_mm(BcRun& r, const L::Insn& mm, const Value& imm, Node* nreg) {
       Table* t = rd(R, A).tab();
       // A positional item goes into the array part, a nil included (as the AST's constructor stores it), so that the length
       // of {...} with holes is the one Lua gives: the array part grows to hold the item.
+      count_bytes(0, sizeof(Value) * static_cast<std::size_t>(n));
       for (int j = 1; j <= n; ++j) {
         std::uint32_t idx = static_cast<std::uint32_t>(last + j);
         Value v = rd(R, A + static_cast<unsigned>(j));
@@ -1056,9 +1062,10 @@ int BcBody::exec(Frame& f) {
 #ifdef NFCAST_COUNT_NODES
     {  // one instruction dispatched, counted at its line (State::stats.node_evals counts the AST's nodes only)
       if (counts.size() != insns.size()) counts.resize(insns.size(), nullptr);
-      std::uint64_t*& c = counts[r.pc - 1];
+      LineCount*& c = counts[r.pc - 1];
       if (!c) c = line_count_slot(*P, f.line);
-      ++*c;
+      ++c->n;
+      count_at = c;
     }
 #endif
     int rc;

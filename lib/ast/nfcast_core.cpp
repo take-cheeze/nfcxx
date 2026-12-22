@@ -833,7 +833,7 @@ namespace {
 struct LineCounts {
   std::mutex mu;
   // by (chunk, function, line): a std::map, so that a counter never moves
-  std::map<std::pair<std::pair<std::string, std::string>, int>, std::uint64_t> by_line;
+  std::map<std::pair<std::pair<std::string, std::string>, int>, LineCount> by_line;
   std::string path;
 };
 
@@ -856,17 +856,24 @@ void write_line_counts() {
     std::fprintf(stderr, "nfcast counts: cannot write %s\n", lc.path.c_str());
     return;
   }
-  unsigned long long total = 0;
-  for (const auto& e : lc.by_line) total += e.second;
-  std::fprintf(f, "# callgrind format\nversion: 1\ncreator: nfcast line counts\npart: 1\n\npositions: line\nevents: Ir\n"
-                  "summary: %llu\ntotals: %llu\n\nob=nfcast\n", total, total);
+  unsigned long long n = 0, lb = 0, sb = 0;
+  for (const auto& e : lc.by_line) {
+    n += e.second.n;
+    lb += e.second.lb;
+    sb += e.second.sb;
+  }
+  // the events of a --profile-ir file with NFCXX_PROFILE_IR_BYTES=1; there is no stack or unsized traffic to report
+  std::fprintf(f, "# callgrind format\nversion: 1\ncreator: nfcast line counts\npart: 1\n\npositions: line\n"
+                  "events: Ir Dlb Dsb Slb Ssb Du\nsummary: %llu %llu %llu 0 0 0\ntotals: %llu %llu %llu 0 0 0\n\nob=nfcast\n",
+               n, lb, sb, n, lb, sb);
   const std::pair<std::string, std::string>* last = nullptr;
   for (const auto& e : lc.by_line) {
     if (!last || *last != e.first.first) {
       last = &e.first.first;
       std::fprintf(f, "fl=%s\nfn=%s\n", count_name(last->first).c_str(), count_name(last->second).c_str());
     }
-    std::fprintf(f, "%d %llu\n", e.first.second > 0 ? e.first.second : 0, static_cast<unsigned long long>(e.second));
+    std::fprintf(f, "%d %llu %llu %llu 0 0 0\n", e.first.second > 0 ? e.first.second : 0, static_cast<unsigned long long>(e.second.n),
+                 static_cast<unsigned long long>(e.second.lb), static_cast<unsigned long long>(e.second.sb));
   }
   std::fclose(f);
 }
@@ -886,7 +893,9 @@ LineCounts& line_counts() {
 
 }  // namespace
 
-std::uint64_t* line_count_slot(const Proto& P, int line) {
+thread_local LineCount* count_at = nullptr;
+
+LineCount* line_count_slot(const Proto& P, int line) {
   LineCounts& lc = line_counts();
   std::lock_guard<std::mutex> lk(lc.mu);
   return &lc.by_line[{{P.chunk, P.name}, line}];

@@ -138,7 +138,9 @@ void b_tostring(State& S, Args a, Rets& r, Native&) {
     r.push(a.v[0]);
     return;
   }
-  r.push(S.strv(S.tostring(a.v[0])));
+  auto text = S.tostring(a.v[0]);
+  count_bytes(0, text.size());
+  r.push(S.strv(text));
 }
 
 void b_tonumber(State& S, Args a, Rets& r, Native&) {
@@ -147,7 +149,7 @@ void b_tonumber(State& S, Args a, Rets& r, Native&) {
     Value out;
     if (a.v[0].is_number()) {
       r.push(a.v[0]);
-    } else if (a.v[0].t == T_STR && string_to_number(a.v[0].s()->view(), &out)) {
+    } else if (a.v[0].t == T_STR && (count_bytes(a.v[0].s()->len, 0), true) && string_to_number(a.v[0].s()->view(), &out)) {
       r.push(out);
     } else {
       r.push(Value());
@@ -158,6 +160,7 @@ void b_tonumber(State& S, Args a, Rets& r, Native&) {
   if (a.v[0].t != T_STR) type_err(S, a, 1, "tonumber", "string");
   if (base < 2 || base > 36) S.arg_error(2, "tonumber", "base out of range");
   std::string_view sv = a.v[0].s()->view();
+  count_bytes(sv.size(), 0);
   std::size_t i = 0;
   while (i < sv.size() && std::isspace(static_cast<unsigned char>(sv[i]))) ++i;
   bool neg = false;
@@ -193,6 +196,7 @@ void b_next(State& S, Args a, Rets& r, Native&) {
   Table* t = check_table(S, a, 1, "next");
   Value k = a[1], v;
   if (t->next(S, k, v)) {
+    count_bytes(2 * sizeof(Value), 0);
     r.push(k);
     r.push(v);
   } else {
@@ -213,6 +217,7 @@ void b_ipairs_iter(State& S, Args a, Rets& r, Native&) {
     r.push(Value());
     return;
   }
+  count_bytes(sizeof(Value), 0);
   r.push(Value::integer(i));
   r.push(v);
 }
@@ -243,6 +248,7 @@ void b_pairs(State& S, Args a, Rets& r, Native&) {
 void b_rawget(State& S, Args a, Rets& r, Native&) {
   Table* t = check_table(S, a, 1, "rawget");
   check_any(S, a, 2, "rawget");
+  count_bytes(sizeof(Value), 0);
   r.push(t->get(a.v[1]));
 }
 
@@ -252,6 +258,7 @@ void b_rawset(State& S, Args a, Rets& r, Native&) {
   check_any(S, a, 3, "rawset");
   if (a.v[1].is_nil()) S.rt_error("table index is nil");
   if (a.v[1].t == T_FLT && a.v[1].d != a.v[1].d) S.rt_error("table index is NaN");
+  count_bytes(0, sizeof(Value));
   t->set(S, a.v[1], a.v[2]);
   r.push(a.v[0]);
 }
@@ -467,6 +474,8 @@ void s_sub(State& S, Args a, Rets& r, Native&) {
   String* s = check_str(S, a, 1, "sub");
   std::int64_t i = posrelat_start(check_int(S, a, 2, "sub"), s->len);
   std::int64_t j = getendpos(opt_int(S, a, 3, "sub", -1), s->len);
+  std::uint64_t n = i <= j ? static_cast<std::uint64_t>(j - i + 1) : 0;
+  count_bytes(n, n);
   if (i <= j) r.push(S.strv(std::string_view(s->data() + i - 1, static_cast<std::size_t>(j - i + 1))));
   else r.push(S.strv(""));
 }
@@ -475,6 +484,7 @@ void s_upper(State& S, Args a, Rets& r, Native&) {
   String* s = check_str(S, a, 1, "upper");
   std::string out(s->view());
   for (char& c : out) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  count_bytes(out.size(), out.size());
   r.push(S.strv(out));
 }
 
@@ -482,6 +492,7 @@ void s_lower(State& S, Args a, Rets& r, Native&) {
   String* s = check_str(S, a, 1, "lower");
   std::string out(s->view());
   for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  count_bytes(out.size(), out.size());
   r.push(S.strv(out));
 }
 
@@ -489,6 +500,7 @@ void s_reverse(State& S, Args a, Rets& r, Native&) {
   String* s = check_str(S, a, 1, "reverse");
   std::string out(s->view());
   std::reverse(out.begin(), out.end());
+  count_bytes(out.size(), out.size());
   r.push(S.strv(out));
 }
 
@@ -508,6 +520,7 @@ void s_rep(State& S, Args a, Rets& r, Native&) {
     out.append(s->data(), s->len);
     if (i + 1 < n) out += sep;
   }
+  count_bytes(out.size(), out.size());
   r.push(S.strv(out));
 }
 
@@ -516,6 +529,7 @@ void s_byte(State& S, Args a, Rets& r, Native&) {
   std::int64_t pi = opt_int(S, a, 2, "byte", 1);
   std::int64_t i = posrelat_start(pi, s->len);
   std::int64_t j = getendpos(opt_int(S, a, 3, "byte", pi), s->len);
+  if (i <= j) count_bytes(static_cast<std::uint64_t>(j - i + 1), 0);
   for (std::int64_t k = i; k <= j; ++k) r.push(Value::integer(static_cast<unsigned char>(s->data()[k - 1])));
 }
 
@@ -526,6 +540,7 @@ void s_char(State& S, Args a, Rets& r, Native&) {
     if (static_cast<std::uint64_t>(c) > 255) S.arg_error(i, "char", "value out of range");
     out.push_back(static_cast<char>(c));
   }
+  count_bytes(0, out.size());
   r.push(S.strv(out));
 }
 
@@ -836,6 +851,7 @@ void str_find_aux(State& S, Args a, Rets& r, bool find) {
   }
   if (find && ((a.n >= 4 && a.v[3].truthy()) || no_specials(p, lp))) {
     const char* s2 = mem_find(s + init, ls - static_cast<std::size_t>(init), p, lp);
+    count_bytes(s2 ? static_cast<std::uint64_t>(s2 + lp - (s + init)) : ls - static_cast<std::size_t>(init), 0);
     if (s2) {
       r.push(Value::integer(s2 - s + 1));
       r.push(Value::integer(static_cast<std::int64_t>(s2 - s + static_cast<std::ptrdiff_t>(lp))));
@@ -855,6 +871,7 @@ void str_find_aux(State& S, Args a, Rets& r, bool find) {
       ms.matchdepth = kMaxCCalls;
       const char* e = match(&ms, s1, p);
       if (e != nullptr) {
+        count_bytes(static_cast<std::uint64_t>(e - (s + init)), 0);
         if (find) {
           r.push(Value::integer(s1 - s + 1));
           r.push(Value::integer(e - s));
@@ -865,6 +882,7 @@ void str_find_aux(State& S, Args a, Rets& r, bool find) {
         return;
       }
     } while (s1++ < ms.src_end && !anchor);
+    count_bytes(ls - static_cast<std::size_t>(init), 0);
   }
   r.push(Value());
 }
@@ -886,12 +904,14 @@ void gmatch_iter(State& S, Args, Rets& r, Native& self) {
     const char* e = match(&ms, src, ps->data());
     if (e != nullptr && (e - ss->data()) != last) {
       std::int64_t np = e - ss->data();
+      count_bytes(static_cast<std::uint64_t>(np - pos), 0);
       st->set_int(S, 3, Value::integer(np));
       st->set_int(S, 4, Value::integer(np));
       push_captures(&ms, src, e, r);
       return;
     }
   }
+  if (pos <= static_cast<std::int64_t>(ss->len)) count_bytes(ss->len - static_cast<std::uint64_t>(pos), 0);
   st->set_int(S, 3, Value::integer(static_cast<std::int64_t>(ss->len) + 1));
   r.push(Value());
 }
@@ -997,6 +1017,7 @@ void s_gsub(State& S, Args a, Rets& r, Native&) {
     if (anchor) break;
   }
   b.append(src, static_cast<std::size_t>(ms.src_end - src));
+  count_bytes(srcl, b.size());
   r.push(S.strv(b));
   r.push(Value::integer(n));
 }
@@ -1164,6 +1185,7 @@ void s_format(State& S, Args a, Rets& r, Native&) {
       if (nb > 0) b.append(buff, static_cast<std::size_t>(nb));
     }
   }
+  count_bytes(0, b.size());
   r.push(S.strv(b));
 }
 
@@ -1180,6 +1202,7 @@ std::int64_t len_of(State& S, Args a, int i, const char* fname) {
 
 Value geti(State& S, const Value& t, std::int64_t i) {
   Table* tb = t.tab();
+  count_bytes(sizeof(Value), 0);
   Value v = tb->get_int(i);
   if (v.is_nil() && tb->meta) return index_slow(S, t, Value::integer(i), nullptr);
   return v;
@@ -1187,6 +1210,7 @@ Value geti(State& S, const Value& t, std::int64_t i) {
 
 void seti(State& S, const Value& t, std::int64_t i, const Value& v) {
   Table* tb = t.tab();
+  count_bytes(0, sizeof(Value));
   if (tb->meta) setindex_slow(S, t, Value::integer(i), v, nullptr);
   else tb->set_int(S, i, v);
 }
@@ -1231,6 +1255,7 @@ void t_concat(State& S, Args a, Rets& r, Native&) {
     else S.rt_error(std::string("invalid value (") + State::type_name(v) + ") at index " + std::to_string(i) + " in table for 'concat'");
     if (i != j) b += sep;
   }
+  count_bytes(b.size(), b.size());
   r.push(S.strv(b));
 }
 
@@ -1246,6 +1271,7 @@ void t_unpack(State& S, Args a, Rets& r, Native&) {
 }
 
 void t_pack(State& S, Args a, Rets& r, Native&) {
+  count_bytes(0, sizeof(Value) * static_cast<std::size_t>(a.n + 1));
   Table* t = S.new_table(static_cast<std::uint32_t>(a.n), 1);
   for (int i = 0; i < a.n; ++i) t->set_int(S, i + 1, a.v[i]);
   t->set_str(S, S.str("n"), Value::integer(a.n));
@@ -1294,6 +1320,7 @@ struct Sorter {
     msort(v, tmp, lo, mid);
     msort(v, tmp, mid, hi);
     std::size_t i = lo, j = mid, k = lo;
+    count_bytes(2 * sizeof(Value) * (hi - lo), 2 * sizeof(Value) * (hi - lo));  // into TMP and back
     while (i < mid && j < hi) {
       if (less(v[j], v[i])) tmp[k++] = v[j++];
       else tmp[k++] = v[i++];
@@ -1697,6 +1724,7 @@ void t_clear(State& S, Args a, Rets& r, Native&) {
   Table* t = check_table(S, a, 1, "clear");
   for (std::uint32_t i = 0; i < t->asize; ++i) t->arr[i] = Value();
   for (std::uint32_t i = 0; i < t->hcap; ++i) t->nodes[i].val = Value();  // dead keys, as a removal leaves them
+  count_bytes(0, sizeof(Value) * (static_cast<std::size_t>(t->asize) + t->hcap));
   t->absent = 0;
 }
 
@@ -1824,11 +1852,14 @@ HostMember* FfiBuf::member(State&, String* name) {
       r.push(Value::integer(static_cast<std::int64_t>(reinterpret_cast<std::intptr_t>(b->bytes.data()))));
     }, "address"));
     m["get"].reset(new BufMethod([](State& S, FfiBuf* b, Args a, Rets& r) {
-      r.push(Value::integer(b->bytes[buf_index(S, b, a[0], "get")]));
+      std::size_t i = buf_index(S, b, a[0], "get");
+      count_bytes(1, 0);
+      r.push(Value::integer(b->bytes[i]));
     }, "get"));
     m["set"].reset(new BufMethod([](State& S, FfiBuf* b, Args a, Rets&) {
       std::size_t i = buf_index(S, b, a[0], "set");
       if (a[1].t != T_INT) S.rt_error("set: the byte must be an integer");
+      count_bytes(0, 1);
       b->bytes[i] = static_cast<unsigned char>(a[1].i);
     }, "set"));
     m["string"].reset(new BufMethod([](State& S, FfiBuf* b, Args a, Rets& r) {
@@ -1839,6 +1870,7 @@ HostMember* FfiBuf::member(State&, String* name) {
         if (a[0].t != T_INT || a[0].i < 0 || static_cast<std::uint64_t>(a[0].i) > b->bytes.size()) S.rt_error("string: length out of range");
         len = static_cast<std::size_t>(a[0].i);
       }
+      count_bytes(len, len);
       r.push(S.strv(std::string_view(reinterpret_cast<const char*>(b->bytes.data()), len)));
     }, "string"));
     return m;
