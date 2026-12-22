@@ -6658,8 +6658,23 @@ class LocalLifetime
       end
     end
     result = {}
-    bfs.each { |id| result[id] = incoming[id] if incoming.key?(id) }
+    bfs.each { |id| result[id] = incoming.delete(id) if incoming.key?(id) }
     result
+  end
+
+  # Yield each (id, state) allowing mutation without dup when no other node shares the state hash.
+  def each_mutable_state(incoming)
+    refs = Hash.new(0)
+    incoming.each_value { |s| refs[s.object_id] += 1 }
+    incoming.each do |id, s|
+      oid = s.object_id
+      if refs[oid] > 1
+        refs[oid] -= 1
+        yield id, s.dup
+      else
+        yield id, s
+      end
+    end
   end
 
   # Recover uses from converged provenance first, without shrinking lifetimes.
@@ -6668,20 +6683,21 @@ class LocalLifetime
   def infer_needed_loans(incoming)
     uses = {}
     defs = {}
-    incoming.each do |id, state|
+    each_mutable_state(incoming) do |id, state|
       @record_uses = []
       @record_defs = []
-      transfer(@nodes[id][0], state.dup)
+      transfer(@nodes[id][0], state)
       uses[id] = @record_uses
       defs[id] = @record_defs
     end
     @record_uses = nil
     @record_defs = nil
     @needed = Array.new(@nodes.length) { [] }
+    ids = incoming.keys
     changed = true
     while changed
       changed = false
-      incoming.keys.reverse_each do |id|
+      ids.reverse_each do |id|
         succs = @nodes[id][1] + (@exc[id] || []).map(&:first)
         after = succs.flat_map { |succ| @needed[succ] }.uniq
         before = (uses[id] + (after - defs[id])).uniq
@@ -6700,10 +6716,11 @@ class LocalLifetime
     incoming = solve
     if @infer_loan_ends
       infer_needed_loans(incoming)
+      incoming = nil # free first pass states before second solve allocates
       incoming = solve(true)
     end
     @report = true
-    incoming.each { |id, s| transfer(@nodes[id][0], s.dup) }
+    each_mutable_state(incoming) { |id, s| transfer(@nodes[id][0], s) }
     # A summary that says nothrow must not describe a body that calls a throwing callee.
     diagnostic('contract-may-throw', @name) if @summary && @throws && !@summary[:throws]
     # A result that is only ever external memory is not a pointer into any argument: its summary is (external), tried
