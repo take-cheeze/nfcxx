@@ -1,0 +1,1 @@
+- The profiler's machine probe measures the peak instruction rate and the L1 and L2 bandwidth, and `tools/prof/model` uses them instead of assuming one instruction per cycle and data from DRAM; older records are modelled as before.

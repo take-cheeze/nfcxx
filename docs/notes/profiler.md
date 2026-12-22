@@ -102,7 +102,7 @@ was used (`clock=tsc` or `clock=monotonic`). Measured on one machine only; the f
 Two more chunks, both written at exit with a reserved tid and counted in bytes:
 
 - `tid = 0xFFFFFFFE`: the machine description (`nfcxx_machine_format`). Quick by default: sysfs and cpuid only. Set
-  `NFCXX_PROFILE_BENCH=1` to add the clock and bandwidth measurements (about 0.4 s).
+  `NFCXX_PROFILE_BENCH=1` to add the clock, peak instruction rate and L1, L2 and memory bandwidth measurements (about 0.4 s).
 - `tid = 0xFFFFFFFD`: the allocation totals as `allocs=N alloc_bytes=B frees=F`. Under `--profile` the link wraps
   `malloc`, `calloc`, `realloc` and `free`: `lib/prof/nfcxx_alloc.c` defines them, counts, and forwards to glibc's
   `__libc_malloc` and friends. libc calls malloc through the PLT, so libc's own allocations (fopen's FILE and buffer, strdup)

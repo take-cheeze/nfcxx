@@ -11,7 +11,7 @@ Three kinds of data, kept apart so that each can be reused:
 | Input | Source | Where it is stored |
 | --- | --- | --- |
 | **Program behaviour**: per-site calls, inclusive and exclusive time, timeline | `lib/prof` profile file | SQLite, `runs` and `sites` (done: `tools/prof/prof2sql.c`) |
-| **Machine parameters**: cores, cache sizes and line sizes, ISA flags, clock, measured bandwidth and flop rate | `lib/prof/nfcxx_machine` probe (in progress) | SQLite, `machines` (planned) |
+| **Machine parameters**: cores, cache sizes and line sizes, ISA flags, clock, measured peak instruction rate and L1, L2 and memory bandwidth (flop rate later) | `lib/prof/nfcxx_machine` probe | SQLite, the text in `runs.machine` (a `machines` table is planned) |
 | **Workload counts**: allocations and bytes, compute operations, input sizes | counters (planned); compute operations for C from callgrind | SQLite, `sites` columns (`self_instructions` done) and `size_samples` (planned) |
 
 The model reads the three and writes predictions and diagnoses. It never reads the hardware directly, so a model run on
@@ -123,6 +123,28 @@ compiler.
 4. Amdahl bound from the critical path.
 5. ECM and LogP, when loop counters and the synchronisation probe exist.
 
+## The machine probe (implemented)
+
+`lib/prof/nfcxx_machine.c` (test: `tests/prof/machine.sh`) runs at the start of a profile taken with `NFCXX_PROFILE_BENCH=1`
+and writes its figures into the machine record, the text kept in `runs.machine`. It takes about 0.4 s, most of it the buffer
+larger than the L3.
+
+| Line | What is measured |
+| --- | --- |
+| `clock` | a chain of dependent register adds (latency 1), so adds per ns is the clock in GHz |
+| `peak instr` | instructions per ns, the best of independent adds on eight registers and the same mixed with L1 loads; the loop counter and branch are counted |
+| `L1 bandwidth`, `L2 bandwidth` | reads of a buffer half the cache's size, with the widest vector loads the CPU has (16, 32 or 64 bytes), and with 8-byte loads beside it |
+| `mem bandwidth` | a streaming read of a buffer just larger than the L3, with the widest loads |
+
+All are single-thread and the best of several runs. On x86-64 and aarch64 the timed loops are inline asm, so the figures do
+not depend on how the runtime was compiled (`-O0` included) and nothing is folded or vectorised: a chain of `add $1` is
+folded away by recent Intel cores, so the addend is always a register. Other architectures use C loops, whose figures depend
+on the compiler.
+
+One VM (Xeon model 167, nominally 2.30 GHz, 4 CPUs, other work running): clock 3.8 GHz, peak 21 G instr/s (5.5 per cycle),
+L1 420 to 460 GB/s (64-byte; 88 with 8-byte), L2 160 to 195 (45), memory 11 to 17. The spread is the host's noise; memory
+varies the most. aarch64 loops have been assembled but not run.
+
 ## Roofline from the bytes (implemented)
 
 When the run has a `--profile-ir` file with the byte events (`NFCXX_PROFILE_IR_BYTES=1`, added with `prof2sql`), `model`
@@ -135,11 +157,33 @@ NFCXX_PROFILE_IR=p.cg NFCXX_PROFILE_IR_BYTES=1 ./prog_ir     # built with --prof
 prof2sql p.prof DB p.cg && model DB
 ```
 
-- **The roof is the DRAM's.** The bytes are between registers and memory; the machine record has only the streaming
-  bandwidth of memory. So "memory" is what holds when every byte misses every cache. A cache bandwidth in the probe, or a
-  miss count, would tighten it.
-- **An efficiency above 100% is expected.** The peak assumes one instruction per cycle, and cores retire more; data that
-  stays in a cache also arrives faster than the roof allows. `tests/profile-ir/bytes.c`'s `main` shows 468% on a VM here.
+### Which roof is used when
+
+Nothing records which level of memory a function's bytes came from, so the choice depends on the record.
+
+| Record | `attainable` and `eff` | `bound` |
+| --- | --- | --- |
+| peak and L1 (current probe) | `min(peak, L1 x intensity)`, a ceiling | `compute`, `mem-if-DRAM`, `mem-if-L2` or `memory`; plus a `data` column |
+| clock and memory only (older probe) | `min(clock x 1 IPC, DRAM x intensity)`, the pessimistic case | `compute` or `memory` |
+| no clock or bandwidth | `n/a` | `n/a` |
+
+- `bound` with the cache figures: `compute` means compute-bound even with every byte from memory; `memory` means
+  memory-bound even with every byte from L1; `mem-if-L2` and `mem-if-DRAM` mean memory-bound only if the data comes from
+  that level or farther.
+- `data` is the farthest level whose roof still allows the measured rate: `DRAM`, `L2` or `L1` (`none` without traffic), and
+  `over` when the rate is above every roof. It is a limit, not a measurement: a slow function fed from L1 also reads `DRAM`.
+- L3 is not measured. Data there arrives faster than the DRAM roof, so such a function reads `L2` in `data`.
+
+### What remains approximate
+
+- **`eff` is against the L1 ceiling**, so it is pessimistic (low) for a function whose data does not fit in a cache: a
+  streaming read from memory at full speed shows a few percent. Read it with `data`.
+- **The ceiling assumes the widest loads.** Code that loads 8 bytes at a time cannot reach it; the record has the 8-byte
+  figures, which the model does not use.
+- **The peak is for integer adds and loads.** Divisions, floating-point chains, mispredicted branches and dependent
+  instructions run well below it; a mix with stores could pass it a little.
+- **An older record** keeps the old arithmetic: one instruction per cycle and the DRAM's roof, so its efficiency can pass
+  100%.
 - **Time comes from the other build.** The efficiency needs a site of the same name as the function, and only one function
   of that name; else it is n/a. Static functions (sites named `+0x<offset>`) and C++ functions (a mangled site against a
   demangled function) do not match. The two builds can also differ in what is inlined.
@@ -176,10 +220,10 @@ Limits:
 
 Without the bytes, `tools/prof/model.c` (test: `tests/prof/model.sh`) applies the roofline per site, with proxies because no hardware counters
 exist here: work is callgrind's self instructions (`sites.self_instructions`), traffic is the bytes the site requested from the
-heap (`sites.alloc_bytes`), the peak is the machine record's clock times one instruction per cycle, and the bandwidth is the
-machine record's streaming bandwidth. The clock and bandwidth need a profile taken with `NFCXX_PROFILE_BENCH=1`; without them
-the tool says so. A site with no heap traffic is reported as compute-bound; its efficiency is therefore against the peak.
+heap (`sites.alloc_bytes`), the peak is the machine record's peak instruction rate (an older record: the clock times one
+instruction per cycle), and the bandwidth is the memory's. The cache roofs are not used: allocated bytes do not say where the
+accesses went. These figures need a profile taken with `NFCXX_PROFILE_BENCH=1`; without them the tool says so. A site with no heap traffic is reported as compute-bound; its efficiency is therefore against the peak.
 
 Limits: allocated bytes are not memory traffic (a site can stream a buffer it did not allocate, or allocate and not touch it),
-one instruction per cycle is an assumption, and a short site's self time is dominated by the profiler's own overhead, so its
+a real function seldom reaches the peak rate, and a short site's self time is dominated by the profiler's own overhead, so its
 efficiency is not meaningful. The output is an estimate to rank sites, not a measurement.
