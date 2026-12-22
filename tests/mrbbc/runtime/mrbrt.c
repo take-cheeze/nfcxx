@@ -2268,7 +2268,17 @@ typedef struct IvarCache { const void *owner; const char *name; struct MIvar *no
  * MDef either way (hit_def): the entry itself, or the row's fields filled into the caller's buffer, which is read, never
  * kept (a run's row has no MDef to keep; the caches keep the MHit). */
 typedef struct MHit { MDef *node; int row; } MHit;
-typedef struct MethCache { const void *cls; const char *name; MHit hit; struct MClass *where; unsigned long epoch; } MethCache;
+typedef struct MethCache {
+  const void *cls;
+  const char *name;
+  MHit hit;
+  struct MClass *where;
+  unsigned long epoch;
+#if !MRBBC_SMALL_SYMBOLS
+  unsigned char exact;
+  char key[24];
+#endif
+} MethCache;
 /* entries (powers of two): 4096 each on a hosted target (about 300 KiB of tables), 64 on a microcontroller, whose SRAM
  * (the Wio Terminal's 192 KiB) they would fill; -DMRBBC_LOOKUP_CACHE=entries sets both */
 #ifdef MRBBC_LOOKUP_CACHE
@@ -2869,10 +2879,21 @@ static MHit find_chain_hit(MClass *c, const char *name, MClass **where) {
   MethCache *e = &meth_cache[lookup_slot(c, name, METH_CACHE_SIZE)];
   MClass *at = NULL;
   MHit h;
-  if (e->cls == c && e->name == name && e->epoch == meth_epoch) {
+  if (e->cls == c && e->epoch == meth_epoch &&
+      (e->name == name
+#if !MRBBC_SMALL_SYMBOLS
+       && e->exact
+#endif
+       )) {
     if (where != NULL) *where = e->where;
     return e->hit;
   }
+#if !MRBBC_SMALL_SYMBOLS
+  if (e->cls == c && e->epoch == meth_epoch && !e->exact && e->key[0] == name[0] && strcmp(e->key, name) == 0) {
+    if (where != NULL) *where = e->where;
+    return e->hit;
+  }
+#endif
   h = find_chain_walk(c, name, &at);
   if (cacheable_hit(h, name)) {
     e->cls = c;
@@ -2880,7 +2901,24 @@ static MHit find_chain_hit(MClass *c, const char *name, MClass **where) {
     e->hit = h;
     e->where = at;
     e->epoch = meth_epoch;
+#if !MRBBC_SMALL_SYMBOLS
+    e->exact = 1;
+#endif
   }
+#if !MRBBC_SMALL_SYMBOLS
+  else {
+    size_t nlen = strlen(name);
+    if (nlen < sizeof e->key) {
+      e->cls = c;
+      e->name = name;
+      e->hit = h;
+      e->where = at;
+      e->epoch = meth_epoch;
+      e->exact = 0;
+      memcpy(e->key, name, nlen + 1);
+    }
+  }
+#endif
   if (h.node != NULL && where != NULL) *where = at;
   return h;
 #endif
@@ -3890,7 +3928,16 @@ static MHit find_sdef_cached(MClass *c, const char *name) {
   if (name == NULL) return find_sdef_chain_hit(c, NULL);
   MethCache *e = &meth_cache[lookup_slot(&c->sdefs, name, METH_CACHE_SIZE)];
   MHit h;
-  if (e->cls == &c->sdefs && e->name == name && e->epoch == meth_epoch) return e->hit;
+  if (e->cls == &c->sdefs && e->epoch == meth_epoch &&
+      (e->name == name
+#if !MRBBC_SMALL_SYMBOLS
+       && e->exact
+#endif
+       )) return e->hit;
+#if !MRBBC_SMALL_SYMBOLS
+  if (e->cls == &c->sdefs && e->epoch == meth_epoch && !e->exact && e->key[0] == name[0] && strcmp(e->key, name) == 0)
+    return e->hit;
+#endif
   h = find_sdef_chain_hit(c, name);
   if (cacheable_hit(h, name)) {
     e->cls = &c->sdefs;
@@ -3898,7 +3945,24 @@ static MHit find_sdef_cached(MClass *c, const char *name) {
     e->hit = h;
     e->where = NULL;
     e->epoch = meth_epoch;
+#if !MRBBC_SMALL_SYMBOLS
+    e->exact = 1;
+#endif
   }
+#if !MRBBC_SMALL_SYMBOLS
+  else {
+    size_t nlen = strlen(name);
+    if (nlen < sizeof e->key) {
+      e->cls = &c->sdefs;
+      e->name = name;
+      e->hit = h;
+      e->where = NULL;
+      e->epoch = meth_epoch;
+      e->exact = 0;
+      memcpy(e->key, name, nlen + 1);
+    }
+  }
+#endif
   return h;
 #endif
 }
@@ -9675,7 +9739,11 @@ static int key_eql(const MV *x, const MV *y) {
     case MRBBC_INT: return int_of(x) == int_of(y);
     case MRBBC_FLT: return flt_of(x) == flt_of(y);
     case MRBBC_BIG: return big_cmp_mv(x, y) == 0;
-    case MRBBC_STR: return str_of(x)->len == str_of(y)->len && memcmp(str_of(x)->p, str_of(y)->p, (size_t)str_of(y)->len) == 0;
+    case MRBBC_STR: {
+      const MStr *sx = str_of(x), *sy = str_of(y);
+      if (sx->len != sy->len) return 0;
+      return sx->p == sy->p || sx->len == 0 || memcmp(sx->p, sy->p, (size_t)sx->len) == 0;
+    }
     case MRBBC_NIL: case MRBBC_TRUE: case MRBBC_FALSE: return 1;
     case MRBBC_HASH: {
       /* Hash#eql?: the same keys (in any order), each value eql? to the other's ({a: 1} and {a: 1.0} differ) */

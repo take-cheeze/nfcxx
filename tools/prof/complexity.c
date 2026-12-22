@@ -281,7 +281,7 @@ int main(int argc, char **argv) {
   sqlite3_finalize(st);
 
   read_sizes("ir_lines", counts);
-  if (enough("--profile-ir")) {
+  if (enough("by line (--profile-ir or nfcast counts)")) {
     found = 1;
     st = query("SELECT COUNT(*) FROM ir_lines WHERE run_id IN (%s) AND load_bytes IS NULL;");
     bytes = sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int64(st, 0) == 0;

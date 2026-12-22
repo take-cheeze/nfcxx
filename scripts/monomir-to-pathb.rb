@@ -5208,5 +5208,7 @@ end
   0
 end
 
-rc = main(ARGV)
-exit(rc) if rc != 0
+unless $monomir_preload_only
+  rc = main(ARGV)
+  exit(rc) if rc != 0
+end

@@ -1,4 +1,8 @@
 // nfcast: values, interned strings, tables, the heap and its collector, the State, errors and conversions.
+#include <utility>
+#include <string>
+#include <mutex>
+#include <map>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -820,5 +824,73 @@ std::string State::tostring(const Value& v) {
   std::snprintf(buf, sizeof buf, ": %p", static_cast<void*>(v.o));
   return name + buf;
 }
+
+// ---- the counts per source line of a count build (docs/notes/ast.md, "Counts per line") --------------------------------------
+
+#ifdef NFCAST_COUNT_NODES
+namespace {
+
+struct LineCounts {
+  std::mutex mu;
+  // by (chunk, function, line): a std::map, so that a counter never moves
+  std::map<std::pair<std::pair<std::string, std::string>, int>, std::uint64_t> by_line;
+  std::string path;
+};
+
+LineCounts& line_counts();
+
+// a name as a callgrind file can hold it: one line, and not read as a "(id)" reference
+std::string count_name(const std::string& s) {
+  std::string out = s.empty() || s[0] == '(' ? "?" + s : s;
+  for (char& c : out)
+    if (c == '\n' || c == '\r') c = ' ';
+  return out;
+}
+
+// callgrind's format, a cost line per source line (positions: line), which tools/prof/prof2sql.c imports
+void write_line_counts() {
+  LineCounts& lc = line_counts();
+  std::lock_guard<std::mutex> lk(lc.mu);
+  std::FILE* f = std::fopen(lc.path.c_str(), "w");
+  if (!f) {
+    std::fprintf(stderr, "nfcast counts: cannot write %s\n", lc.path.c_str());
+    return;
+  }
+  unsigned long long total = 0;
+  for (const auto& e : lc.by_line) total += e.second;
+  std::fprintf(f, "# callgrind format\nversion: 1\ncreator: nfcast line counts\npart: 1\n\npositions: line\nevents: Ir\n"
+                  "summary: %llu\ntotals: %llu\n\nob=nfcast\n", total, total);
+  const std::pair<std::string, std::string>* last = nullptr;
+  for (const auto& e : lc.by_line) {
+    if (!last || *last != e.first.first) {
+      last = &e.first.first;
+      std::fprintf(f, "fl=%s\nfn=%s\n", count_name(last->first).c_str(), count_name(last->second).c_str());
+    }
+    std::fprintf(f, "%d %llu\n", e.first.second > 0 ? e.first.second : 0, static_cast<unsigned long long>(e.second));
+  }
+  std::fclose(f);
+}
+
+LineCounts& line_counts() {
+  static LineCounts* lc = [] {
+    LineCounts* c = new LineCounts;  // never destroyed: the exit handler uses it, and the counters are pointed into it
+    const char* p = std::getenv("NFCAST_COUNT_LINES");
+    if (p && *p) {
+      c->path = p;
+      std::atexit(write_line_counts);
+    }
+    return c;
+  }();
+  return *lc;
+}
+
+}  // namespace
+
+std::uint64_t* line_count_slot(const Proto& P, int line) {
+  LineCounts& lc = line_counts();
+  std::lock_guard<std::mutex> lk(lc.mu);
+  return &lc.by_line[{{P.chunk, P.name}, line}];
+}
+#endif
 
 }  // namespace nfcast
