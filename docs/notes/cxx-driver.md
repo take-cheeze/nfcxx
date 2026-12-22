@@ -104,12 +104,21 @@ functions taken from `nfcxx`). The live service is not reachable from the develo
 workflow is the test of the real one. The GitHub Actions cache is 10 GB per repository and is shared with sccache and
 `actions/cache`; the workflows do not set `NFCXX_CACHE_REMOTE` yet.
 
-`-fno-rtti` and `-frtti` (the last one wins) are EDG's `--no_rtti` on both back ends: `typeid` is an error, `__GXX_RTTI` and
-`__cpp_rtti` are undefined, and exceptions still work.
+`-fno-rtti` and `-fno-exceptions` are EDG's `--no_rtti` and `--no_exceptions` on both back ends, and `-frtti` and `-fexceptions`
+undo them (the last one wins). As with GCC, `typeid` or `throw` is then an error and the macros (`__GXX_RTTI`, `__cpp_rtti`;
+`__EXCEPTIONS`, `__cpp_exceptions`) are undefined. Without RTTI exceptions still work.
 
-Refused on the gcc back end (eccp says `unknown option`): `-fno-exceptions`, and every other option not in the table, since each
-of them would change the meaning of the code or is not implemented. Path B ignores such an option: a program built with
-`-fno-exceptions` there still has exceptions, and `__cpp_exceptions` stays defined.
+### Options Path B does not know
+
+The gcc back end refuses every option that is not in the table (eccp says `unknown option`). Path B sorts them
+(`scripts/pathb-options.rb`):
+
+- An option that changes the layout of data or what the program does (`-fshort-enums`, `-fpack-struct`, `-ftrapv`,
+  `-fnon-call-exceptions`, ...) is refused with status 2.
+- A hint for GCC's optimizer or its messages (`-fno-plt`, `-ffast-math`, `-fdiagnostics-color=`, ...) is accepted silently.
+- Any other `-f` or `--` option gets `nfcxx: warning: unknown option NAME ignored`. CMake's `check_cxx_compiler_flag` reads that
+  message as "not supported", so a project leaves the option out. Hardening options such as `-fstack-protector-strong` are in this
+  group: Path B does not add those checks.
 
 ## The rpg-maker-clone desktop target, built with nfcxx as CXX (2026-10-10)
 

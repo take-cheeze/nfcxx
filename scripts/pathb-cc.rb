@@ -244,7 +244,7 @@ while !args.empty?
   when /\A--sanitize=/ then dump_opts << x
   when /\A--dialect=/ then opts << x
   when /\A--diag_/ then opts << x
-  when "--no_rtti" then opts << x   # nfcxx -fno-rtti, for pathb-dump
+  when "--no_rtti", "--no_exceptions" then opts << x   # nfcxx -fno-rtti and -fno-exceptions, for pathb-dump
   when "--set_flag=reflection" then opts << x   # nfcxx -freflection (docs/notes/reflection.md), for pathb-dump
   when /\A--gnu[-_]version=/ then opts << x
   when /\A--ir-opt=/ then passes = x.delete_prefix("--ir-opt="); passes_given = 1

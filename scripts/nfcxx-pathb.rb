@@ -112,6 +112,7 @@ require_relative "nfcxx-objname"
 require_relative "nfcxx-isa-macros"
 require_relative "nfcxx-mrbbc"
 require_relative "pathb-static"
+require_relative "pathb-options"
 
 # A construct the port does not cover (exit 3): the bash may do anything with it, so nothing is guessed.
 class NfcxxUnported < StandardError
@@ -353,6 +354,9 @@ class Plan
     unported("-E with --trace (the bash writes the trace file before its exec)") if @preprocess && trace_file
     preprocess_exec if @preprocess
     checks
+    refused = PathbOptions.refusal(@files)
+    exit_with(refused, 2) if refused
+    PathbOptions.warnings(@files).each { |w| $stderr.puts(w) } # the driver passes these lines on (scripts/nfcxx.rb pathb_plan)
     @pb_pre = @preinc.flat_map { |h| ["-include", h] }
     @pb_flags = pb_flags
     trace_setup
@@ -478,9 +482,9 @@ class Plan
         i += 1
       elsif x == "-"
         @stdin_src = true
-      elsif %w[-pthread -fexceptions -fwrapv -fno-strict-aliasing -pipe -fvisibility-inlines-hidden
+      elsif %w[-pthread -fwrapv -fno-strict-aliasing -pipe -fvisibility-inlines-hidden
                -fPIE -fpie -pie].include?(x) || x.start_with?("-fvisibility=")
-        nil # EDG always lowers exceptions; the others reach only the gcc or EDG link, not pathb-cc
+        nil # these reach only the gcc or EDG link, not pathb-cc
       elsif x.start_with?("-Wl,")
         @files << x
       elsif x.start_with?("-l") && x.size > 2
@@ -495,6 +499,10 @@ class Plan
         @diag << "--no_rtti" unless @diag.include?("--no_rtti")
       elsif x == "-frtti"
         @diag.delete("--no_rtti")
+      elsif x == "-fno-exceptions"
+        @diag << "--no_exceptions" unless @diag.include?("--no_exceptions")
+      elsif x == "-fexceptions"
+        @diag.delete("--no_exceptions")
       elsif x.match?(/\A-g(gdb)?[0-3]?\z/)
         @files << x
         @dbg_g = x # also pathb-cc.rb -g: the object's line table (pb_flags)

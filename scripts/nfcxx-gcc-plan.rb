@@ -653,7 +653,8 @@ class Plan
       elsif a == "-x" then @xlang = nxt; i += 1
       elsif a == "-" then @stdin_src = true
       elsif a == "-pthread" then @pthread = true
-      elsif a == "-fexceptions" || a == "-fwrapv" || a == "-fno-strict-aliasing" || a == "-pipe" then nil
+      elsif a == "-fexceptions" then @diag_opts.delete("--no_exceptions")
+      elsif a == "-fwrapv" || a == "-fno-strict-aliasing" || a == "-pipe" then nil
       elsif a.start_with?("-fvisibility=") || a == "-fvisibility-inlines-hidden" then nil
       elsif a == "-fPIE" || a == "-fpie" then @pie_opts.push("--c_to_obj_option", "-fPIE")
       # section per function or object (CMake builds with --gc-sections): an option of the C compile, which eccp
@@ -669,6 +670,7 @@ class Plan
       elsif a == "-fno-reflection" then @diag_opts.delete("--set_flag=reflection")
       elsif a == "-fno-rtti" then @diag_opts << "--no_rtti" unless @diag_opts.include?("--no_rtti")
       elsif a == "-frtti" then @diag_opts.delete("--no_rtti")
+      elsif a == "-fno-exceptions" then @diag_opts << "--no_exceptions" unless @diag_opts.include?("--no_exceptions")
       elsif a.start_with?("-W") || a == "-w" then nil
       elsif a.start_with?("-m") then @isa_opts << a
       elsif a == "-MD" || a == "-MMD" then @depmode = a

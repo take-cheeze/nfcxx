@@ -113,7 +113,7 @@ module NfcxxMrbbc
                stale: [], status: true, script: "nfcxx-gcc-plan.rb"),
     Helper.new(name: "nfcxx-pathb", var: "NFCXX_PATHB_PLAN_BACKEND",
                build: %w[scripts/driver-state.rb scripts/nfcxx-objname.rb scripts/nfcxx-isa-macros.rb scripts/nfcxx-mrbbc.rb
-                         scripts/pathb-static.rb scripts/nfcxx-pathb.rb scripts/nfcxx-pathb-main.rb], stale: [], status: true, script: "nfcxx-pathb.rb"),
+                         scripts/pathb-static.rb scripts/pathb-options.rb scripts/nfcxx-pathb.rb scripts/nfcxx-pathb-main.rb], stale: [], status: true, script: "nfcxx-pathb.rb"),
     Helper.new(name: "nfcxx-run", var: "NFCXX_RUN_BACKEND", build: %w[scripts/host-sys.rb scripts/trace.rb scripts/nfcxx-run.rb],
                stale: [], status: false, script: "nfcxx-run.rb"),
     Helper.new(name: "pathb-cc", var: "NFCXX_PATHB_CC_BACKEND",

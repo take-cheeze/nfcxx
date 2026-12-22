@@ -326,7 +326,8 @@ def run_loop(args, state, ld_available)
     elsif a == "-pthread" then state.pthread = 1
     # -fopenmp: the link gets libgomp (eccp rejects -fopenmp itself), as nfcxx does (PR #1230)
     elsif a == "-fopenmp" then state.files << "-lgomp"
-    elsif a == "-fexceptions" || a == "-fwrapv" || a == "-fno-strict-aliasing" then nil
+    elsif a == "-fexceptions" then state.diag_opts.delete("--no_exceptions")
+    elsif a == "-fwrapv" || a == "-fno-strict-aliasing" then nil
     elsif starts_with?(a, "-fsanitize=")
       # the UBSan checks, comma-separated; the post-loop stage validates the names and takes Path B
       value = a[11..]
@@ -353,6 +354,8 @@ def run_loop(args, state, ld_available)
     # EDG refuses typeid and dynamic_cast then, and leaves __GXX_RTTI and __cpp_rtti undefined, as GCC does
     elsif a == "-fno-rtti" then state.diag_opts << "--no_rtti" unless state.diag_opts.include?("--no_rtti")
     elsif a == "-frtti" then state.diag_opts.delete("--no_rtti")
+    # try, catch and throw are errors then, and __EXCEPTIONS and __cpp_exceptions are undefined
+    elsif a == "-fno-exceptions" then state.diag_opts << "--no_exceptions" unless state.diag_opts.include?("--no_exceptions")
     elsif starts_with?(a, "-W") || a == "-w" then nil
     elsif a == "-ftree-vectorize" || a == "-fno-tree-vectorize"
       # the loop vectorizer of Path B (pathb-cc.rb --vectorize, --no-vectorize): not a file, not dumped (bash: vec_pb)

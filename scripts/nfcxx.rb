@@ -322,6 +322,7 @@ def pathb_plan(args)
   return Refusal.new(err) if status.exitstatus == 2 && out.strip.empty? && !err.strip.empty?
   return nil unless status.success? && pathb_text?(out)
 
+  err.each_line { |l| $stderr.write(l) if l.start_with?("nfcxx: warning: unknown option ") } # scripts/pathb-options.rb
   out
 end
 

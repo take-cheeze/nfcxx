@@ -296,9 +296,51 @@ elif grep -q typeid <<<"$out"; then ok "-fno-rtti: typeid is an error"
 else bad "-fno-rtti: typeid is an error" "$(head -3 <<<"$out" | tr '\n' ' ')"; fi
 check "-fno-rtti -frtti: the last one wins" \
   sh -c "'$nfcxx' -fno-rtti -frtti '$tmp/src/typeid.cpp' -o '$tmp/rtti' && '$tmp/rtti'"
-# an option that no back end knows is refused, loudly (the gcc backend's eccp; Path B ignores it)
-if NFCXX_BACKEND=gcc "$nfcxx" -fno-exceptions -c "$tmp/src/a.cpp" -o "$tmp/r.o" 2>/dev/null; then bad "-fno-exceptions refused (gcc)" "compiled"
-else ok "-fno-exceptions refused (gcc)"; fi
+# -fno-exceptions, as GCC has it: the macros are undefined, throw is an error, and the library's containers still work
+cat > "$tmp/src/noexc.cpp" <<'EOC'
+#include <functional>
+#include <string>
+#include <vector>
+int live = 0;
+struct T { T() { live++; } ~T() { live--; } };
+int main() {
+#if defined(__EXCEPTIONS) || defined(__cpp_exceptions)
+  return 1;
+#endif
+  { T t; std::vector<std::string> v; for (int i = 0; i < 50; i++) v.push_back(std::to_string(i));
+    std::function<int()> f = [&] { return (int)v.size(); }; if (f() != 50 || v[49] != "49" || live != 1) return 2; }
+  return live;
+}
+EOC
+check "-fno-exceptions: no exception macros, destructors and containers work" \
+  sh -c "'$nfcxx' -fno-exceptions '$tmp/src/noexc.cpp' -o '$tmp/noexc' && '$tmp/noexc'"
+printf 'int main() { try { throw 1; } catch (int) { return 0; } return 1; }\n' > "$tmp/src/throw.cpp"
+if out=$("$nfcxx" -fno-exceptions -c "$tmp/src/throw.cpp" -o "$tmp/r.o" 2>&1); then bad "-fno-exceptions: throw is an error" "compiled"
+elif grep -q "exception" <<<"$out"; then ok "-fno-exceptions: throw is an error"
+else bad "-fno-exceptions: throw is an error" "$(head -3 <<<"$out" | tr '\n' ' ')"; fi
+check "-fno-exceptions -fexceptions: the last one wins" \
+  sh -c "'$nfcxx' -fno-exceptions -fexceptions '$tmp/src/throw.cpp' -o '$tmp/exc' && '$tmp/exc'"
+# options no back end implements (scripts/pathb-options.rb): the gcc back end refuses all of them; Path B refuses those that change the
+# program, and warns once about the others, on both of its routes (the plan, and the body: NFCXX_BACKEND=pathb)
+c10() { rm -f "$tmp/r.o"; out=$("$@" -c "$tmp/src/a.cpp" -o "$tmp/r.o" 2>&1); rc=$?; }
+c10 env NFCXX_BACKEND=gcc "$nfcxx" -fno-such-option
+if [ $rc != 0 ] && grep -q "no-such-option" <<<"$out"; then ok "gcc: an unknown option is refused"; else bad "gcc: an unknown option is refused" "rc $rc: $out"; fi
+if [ "$NFCXX_BACKEND" = pathb ]; then
+  for route in plan body; do
+    if [ $route = plan ]; then r10=(env -u NFCXX_BACKEND "$nfcxx"); else r10=("$nfcxx"); fi
+    for o in -fshort-enums -fpack-struct=1 -ftrapv; do
+      c10 "${r10[@]}" $o
+      if [ $rc = 2 ] && [ ! -e "$tmp/r.o" ] && grep -q -- "$o is not implemented on Path B" <<<"$out"; then ok "pathb ($route): $o is refused"
+      else bad "pathb ($route): $o is refused" "rc $rc: $out"; fi
+    done
+    c10 "${r10[@]}" -fno-such-option --no-such-option
+    if [ $rc = 0 ] && [ "$(grep -c "warning: unknown option .* ignored" <<<"$out")" = 2 ]; then ok "pathb ($route): one warning for each unknown option"
+    else bad "pathb ($route): one warning for each unknown option" "rc $rc: $out"; fi
+    c10 "${r10[@]}" -fno-plt -ffast-math -fno-stack-protector -fdiagnostics-color=always
+    if [ $rc = 0 ] && [ -z "$out" ]; then ok "pathb ($route): hints are accepted silently"
+    else bad "pathb ($route): hints are accepted silently" "rc $rc: $out"; fi
+  done
+fi
 
 # 11. A quoted include resolves -I DIR before the host system directories, as GCC does. The source is outside
 # DIR and includes "error.h", which /usr/include also provides (glibc). The -I copy must win: EXPECT 42, the

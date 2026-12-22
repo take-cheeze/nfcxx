@@ -23,6 +23,7 @@ require_relative "trace"
 require_relative "nfcxx-emit-c"
 require_relative "nfcxx-mrbbc"
 require_relative "pathb-static"
+require_relative "pathb-options"
 
 module NfcxxBody
   ROOT = File.expand_path("..", __dir__)
@@ -914,6 +915,11 @@ module NfcxxBody
   # --- the routes ----------------------------------------------------------------------------------------------------------
 
   def cache_and_routes
+    if v("backend") == "pathb"
+      refused = PathbOptions.refusal(a("files"))
+      fail!(refused, 2) if refused
+      PathbOptions.warnings(a("files")).each { |w| $stderr.puts(w) }
+    end
     if v("backend") == "pathb" && flag?("compile_only") && v("ncpp").to_i > 0
       backend_span("pathb (cached compile)", "pathb") { cache_route_pathb }
     elsif v("backend") == "pathb"
