@@ -10558,7 +10558,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   }
   // to_enum(:m, args, key: value) (and with a size block): the keyword Hash is the last argument of the Enumerator, which its
   // each passes to the method as keywords (mrbbc_to_enum_kw; the runtime calls mrbbc_user_call_kw, which the program then has)
-  if ((name == "to_enum" || name == "enum_for") && !dispatch && k != 0 && n <= 14) {
+  if ((name == "to_enum" || name == "enum_for") && !dispatch && k != 0 && n <= 15) {
     sh.user_call_kw = true;
     const CallArgs ca = emit_call_args(c, "eargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, k);
     if (has_blk) {
@@ -10578,7 +10578,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     emit_unwind_check(c);
     return;
   }
-  if ((name == "to_enum" || name == "enum_for") && !dispatch && !has_blk && k == 0 && n <= 14) {
+  if ((name == "to_enum" || name == "enum_for") && !dispatch && !has_blk && k == 0 && n <= 15) {
     const CallArgs ca = emit_call_args(c, "eargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
     c.line("(eval (call void &\"mrbbc_to_enum\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");
     emit_unwind_check(c);
@@ -21770,7 +21770,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           }
         }
         if ((name == "to_enum" || name == "enum_for") && sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 &&
-            n <= 14) {
+            (n <= 14 || (n == 15 && in.op != mrb::OP_SSENDB))) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, in.op == mrb::OP_SSENDB);
           break;
