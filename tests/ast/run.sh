@@ -17,6 +17,8 @@
 #   - tests/ast/counts/loop.lua  the node-evaluation count (State::stats.node_evals, in a -DNFCAST_COUNT_NODES build) of a known program: 28
 #   - tests/ast/counts/*.lua  the counts per line of that build (NFCAST_COUNT_LINES, lines.py): lines.lua, bytes.lua, grow.lua, and
 #                            sql.lua for the SQL machine (needs SQLite's source: scripts/setup-sqlvm.sh fetches it; skipped without)
+#   - tests/ast/counts/guest.cpp, guest_sql.lua (guest.py)  the bytes a host reports (State::report_bytes), and the SQL machine's
+#                            keys, built-in functions, deletes and trigger sub-programs
 #   NFCXX_BACKEND=pathb|gcc|qbe   (default: pathb and gcc)
 #                            cases/inline_loops.lua ends in a deep recursion (pcall of an infinite one) that the engine cuts at
 #                            State::max_depth = 1500 levels, a depth it sizes for about 1 KB of C++ stack per level: on Path B it needs
@@ -329,6 +331,27 @@ for be in $backends; do
       else
         echo "FAIL $be ast sql counts"; head -10 "$cdir"/sql*.log | grep -v prelinker; fail=1
       fi
+      if [ -x "$cdir/sqldriver" ] &&
+         (cd tests/ast/counts && NFCAST_COUNT_LINES="$cdir/guest_sql.cg" "$cdir/sqldriver" guest_sql.lua > "$out/guest_sql.out") &&
+         python3 -I tests/ast/counts/guest.py sql "$cdir/guest_sql.cg" "$out/guest_sql.out"; then
+        echo "ok   $be ast sql key counts: the keys, built-in functions, deletes and trigger bytes of tests/ast/counts/guest_sql.lua"
+      else
+        echo "FAIL $be ast sql key counts"; fail=1
+      fi
+    fi
+    # The bytes a host reports (State::report_bytes): counted in the count build, nothing in the default one.
+    hobjs=(); for o in "${cobjs[@]}"; do [ "$(basename "$o")" = driver.o ] || hobjs+=("$o"); done
+    dobjs=(); for o in "${drv[@]}"; do [ "$(basename "$o")" = driver.o ] || dobjs+=("$o"); done
+    if NFCXX_BACKEND=$be ./nfcxx -c -O2 -I lib/ast tests/ast/counts/guest.cpp -o "$cdir/guest.o" > "$cdir/guest.o.log" 2>&1 &&
+       NFCXX_BACKEND=$be ./nfcxx "${hobjs[@]}" "$cdir/guest.o" -o "$cdir/guest" > "$cdir/guest.link.log" 2>&1 &&
+       NFCXX_BACKEND=$be ./nfcxx "${dobjs[@]}" "$cdir/guest.o" -o "$out/guest" >> "$cdir/guest.link.log" 2>&1 &&
+       NFCAST_COUNT_LINES="$cdir/guest.cg" "$cdir/guest" > "$out/guest.out" &&
+       python3 -I tests/ast/counts/guest.py host "$cdir/guest.cg" &&
+       NFCAST_COUNT_LINES="$out/guest0.cg" "$out/guest" > "$out/guest0.out" && [ ! -e "$out/guest0.cg" ] &&
+       cmp -s "$out/guest.out" "$out/guest0.out"; then
+      echo "ok   $be ast host byte counts: what natives and host objects report (tests/ast/counts/guest.cpp), nothing in the default build"
+    else
+      echo "FAIL $be ast host byte counts"; head -10 "$cdir"/guest*.log | grep -v prelinker; fail=1
     fi
     # The bytes of the JIT's counters (docs/notes/ast.md, "JIT counts") against the count build's, on one program: exact figures for
     # both. And with the line counts no compiled tier runs, so that the file has the whole program.

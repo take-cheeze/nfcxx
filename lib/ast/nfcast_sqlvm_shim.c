@@ -296,6 +296,7 @@ int nfcsq_step1(sqlite3_stmt *st, struct nfcsq_carry *carry, int pc, int *next) 
   /* OP_Program enters a sub-program (p->aOp and p->aMem become the frame's): nfcsqExec1 runs it to its OP_Halt, which restores this
    * frame, before it returns. Nested triggers nest frames. */
   carry->frame0 = p->pFrame;
+  carry->sub_prev = 0;
   p->pc = pc;
   p->db->nVdbeExec++;
   rc = nfcsqExec1(p, carry);
@@ -409,12 +410,104 @@ void nfcsq_get(sqlite3_stmt *st, int reg, nfcsq_val *out) {
 
 void nfcsq_get_result(sqlite3_stmt *st, int reg, nfcsq_val *out) { plain(&((Vdbe *)st)->aMem[reg], out); }
 
-long long nfcsq_size(sqlite3_stmt *st, int reg) {
-  Mem *m = &((Vdbe *)st)->aMem[reg];
+/* ---- the bytes of a count build (docs/notes/ast.md, "The SQL machine") -------------------------------------------------------- */
+
+/* A value's size: its length (text, blob) or 8 (a number), and 0 for NULL. */
+static u64 value_size(const Mem *m) {
   u16 f = m->flags;
   if (f & MEM_Null) return 0;
-  if (f & (MEM_Str | MEM_Blob)) return (long long)m->n + ((f & MEM_Zero) ? m->u.nZero : 0);
+  if (f & (MEM_Str | MEM_Blob)) return (u64)m->n + ((f & MEM_Zero) ? (u64)m->u.nZero : 0);
   return (f & (MEM_Int | MEM_Real | MEM_IntReal)) ? 8 : 0;
+}
+
+static u64 values_size(const Mem *m, int n) {
+  u64 s = 0;
+  int i;
+  for (i = 0; i < n; ++i) s += value_size(&m[i]);
+  return s;
+}
+
+/* The argument bytes the built-in function F is known to read whole; 0 for every other function (one that may stop early or never
+ * look, and one the application registered). */
+static u64 function_reads(const FuncDef *f, const Mem *a, int n) {
+  const char *z = f->zName;
+  int i;
+  if (!(f->funcFlags & SQLITE_FUNC_BUILTIN) || n < 1) return 0;
+  if (!strcmp(z, "upper") || !strcmp(z, "lower") || !strcmp(z, "hex") || !strcmp(z, "quote") || !strcmp(z, "concat") ||
+      !strcmp(z, "sum") || !strcmp(z, "total") || !strcmp(z, "avg"))
+    return values_size(a, n);
+  if (!strcmp(z, "group_concat") || !strcmp(z, "string_agg")) return value_size(a);  /* not the separator */
+  if (!strcmp(z, "concat_ws")) return (a->flags & MEM_Null) ? 0 : values_size(a + 1, n - 1);
+  if (!strcmp(z, "replace")) {  /* the subject; a NULL argument reads nothing */
+    for (i = 0; i < n; ++i)
+      if (a[i].flags & MEM_Null) return 0;
+    return value_size(a);
+  }
+  if (!strcmp(z, "length")) return (a->flags & MEM_Str) ? value_size(a) : 0;  /* characters are counted; a blob's size is known */
+  return 0;
+}
+
+static void count_op(Vdbe *p, const VdbeOp *op, int after, u64 *lb, u64 *sb) {
+  Mem *r = p->aMem;
+  if (after) {
+    switch (op->opcode) {
+      /* OPFLAG_TYPEOFARG (with OPFLAG_LENGTHARG, octet_length): only the type or the byte count is wanted, not the content */
+      case OP_Column: if (!(op->p5 & OPFLAG_TYPEOFARG)) *lb += value_size(&r[op->p3]); break;
+      case OP_RowData: case OP_SorterData: case OP_Rowid: case OP_IdxRowid: *lb += value_size(&r[op->p2]); break;
+      case OP_Insert: *sb += value_size(&r[op->p2]) + value_size(&r[op->p3]); break;  /* the record and the rowid */
+      case OP_IdxInsert: case OP_SorterInsert: *sb += value_size(&r[op->p2]); break;
+      default: break;
+    }
+    return;
+  }
+  switch (op->opcode) {
+    case OP_SeekRowid: case OP_NotExists: case OP_SorterCompare: *lb += value_size(&r[op->p3]); break;
+    case OP_SeekGE: case OP_SeekGT: case OP_SeekLE: case OP_SeekLT: case OP_IdxGE: case OP_IdxGT: case OP_IdxLE: case OP_IdxLT:
+      *lb += values_size(&r[op->p3], op->p4.i);
+      break;
+    case OP_IfNoHope:  /* does not search when an earlier row matched this far */
+      if (p->apCsr[op->p1]->seekHit >= op->p4.i) break;
+      /* fall through */
+    case OP_Found: case OP_NotFound: case OP_NoConflict:  /* P4 0: the key is a record */
+      *lb += op->p4.i > 0 ? values_size(&r[op->p3], op->p4.i) : value_size(&r[op->p3]);
+      break;
+    case OP_IdxDelete: *lb += values_size(&r[op->p2], op->p5); break;  /* the key of the entry to remove */
+    case OP_Delete: {  /* the row under the cursor: its record, and its rowid in a table that has one */
+      VdbeCursor *cur = p->apCsr[op->p1];
+      if ((op->p2 & OPFLAG_ISNOOP) || cur->eCurType != CURTYPE_BTREE || cur->uc.pCursor->eState != CURSOR_VALID) break;
+      *sb += (u64)sqlite3BtreePayloadSize(cur->uc.pCursor) + (cur->isTable ? 8 : 0);
+      break;
+    }
+    case OP_Function: case OP_PureFunc: {
+      sqlite3_context *ctx = op->p4.pCtx;
+      *lb += function_reads(ctx->pFunc, &r[op->p2], ctx->argc);
+      break;
+    }
+    case OP_AggStep: case OP_AggStep1: case OP_AggInverse:  /* AggStep turns into AggStep1 and its P4 into a context */
+      *lb += function_reads(op->p4type == P4_FUNCCTX ? op->p4.pCtx->pFunc : op->p4.pFunc, &r[op->p2], op->p5);
+      break;
+    default: break;
+  }
+}
+
+void nfcsq_count(sqlite3_stmt *st, int pc, int after, struct nfcsq_carry *carry) {
+  Vdbe *p = (Vdbe *)st;
+  u64 lb = 0, sb = 0;
+  count_op(p, &p->aOp[pc], after, &lb, &sb);
+  carry->lb += lb;
+  carry->sb += sb;
+}
+
+/* The next instruction of a sub-program, about to run: what the one before read or wrote (none of those leaves the frame), and
+ * what this one is given. */
+void nfcsq_count_sub(void *vdbe, const void *op, struct nfcsq_carry *carry) {
+  Vdbe *p = (Vdbe *)vdbe;
+  u64 lb = 0, sb = 0;
+  if (carry->sub_prev) count_op(p, (const VdbeOp *)carry->sub_prev, 1, &lb, &sb);
+  count_op(p, (const VdbeOp *)op, 0, &lb, &sb);
+  carry->sub_prev = op;
+  carry->lb += lb;
+  carry->sb += sb;
 }
 
 void nfcsq_value(sqlite3_value *v, nfcsq_val *out) { plain((Mem *)v, out); }

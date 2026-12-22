@@ -921,4 +921,8 @@ LineCount* line_count_slot(const std::string& file, const std::string& function,
 LineCount* line_count_slot(const Proto& P, int line) { return line_count_slot(P.chunk, P.name, line); }
 #endif
 
+void State::report_bytes(std::uint64_t read, std::uint64_t written) {
+  if (cur) count_bytes(read, written);
+}
+
 }  // namespace nfcast

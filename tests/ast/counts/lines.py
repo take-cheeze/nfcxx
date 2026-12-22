@@ -106,6 +106,9 @@ SQL_BYTES = {
     ("Insert", COPY, 13): (100, 0, 100 * 20),
     ("Column", COPY, 17): (100, 1000, 0),
     ("Insert", COPY, 20): (100, 0, 100 * 20),
+    # the trigger's sub-program, 100 times: it reads c and the rowid of v's row, and writes a record of 2 bytes (c = 1) or 3, and
+    # the rowid
+    ("Program", COPY, 21): (100 + 1600, 100 * 16, (2 + 8) + 99 * (3 + 8)),
 }
 
 

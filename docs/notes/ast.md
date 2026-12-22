@@ -1290,7 +1290,7 @@ An error halts the program as `abort_due_to_error` does. A statement whose schem
 
 **SQL functions in the script.** `sql_create_function` (`db:func`) registers a script function with SQLite. SQLite calls it through a trampoline when it runs a statement itself. The machine calls it directly, with the registers as its arguments (`script_calls`).
 
-**Triggers and foreign-key actions.** `OP_Program` runs a sub-program in a new frame of SQLite's (`VdbeFrame`: `p->aOp` and `p->aMem` become the frame's). The machine runs it whole with SQLite's code. While `p->pFrame` is not the frame the call started in, the copy goes on without asking the machine, until the frame's `OP_Halt` restores the program's frame. Frames work as they do in `sqlite3VdbeExec`, nested triggers included. Before `OP_Program`, every dirty register is written back, because the sub-program reads the program's registers through `OP_Param`. After it, every register is stale. Its instructions are counted in `sub_steps`.
+**Triggers and foreign-key actions.** `OP_Program` runs a sub-program in a new frame of SQLite's (`VdbeFrame`: `p->aOp` and `p->aMem` become the frame's). The machine runs it whole with SQLite's code. While `p->pFrame` is not the frame the call started in, the copy goes on without asking the machine, until the frame's `OP_Halt` restores the program's frame. Frames work as they do in `sqlite3VdbeExec`, nested triggers included. Before `OP_Program`, every dirty register is written back, because the sub-program reads the program's registers through `OP_Param`. After it, every register is stale. Its instructions are counted in `sub_steps`. A count build sets `nfcsq_carry::sub`, which the copy calls before each of them, for their bytes.
 
 **Refused.** These are refused at load time with `refused: ...`:
 
@@ -1585,11 +1585,22 @@ complexity runs.db
   itself reads and writes is not known.
 - A built-in's bytes go to the line that was running when it was called (of a call spread over lines, that of its last argument);
   an iterator's to the line of its `for`.
-- Not counted: `#`, `print`, the lookups probing a hash table, host functions and host objects registered by the embedding program
-  (the engine cannot tell what they read: a string passed to one may never be looked at), the pieces a metamethod works on by
-  itself (its own lines count). `Ir` still counts a built-in call as the one node or instruction it is: its work shows in the
+- Native functions and host objects of the embedding program count what they report: `State::report_bytes(read, written)`
+  (`nfcast.hpp`), charged as a built-in's bytes are, to the line that called the native or used the object (also after it called
+  back into the script). The engine cannot tell what they read (a string passed to one may never be looked at), so it guesses
+  nothing for them. The call does nothing in a build without `NFCAST_COUNT_NODES`, and when no script is running.
+
+  ```cpp
+  void consume(State& S, Args a, Rets&, Native&) {  // reads its string whole
+    if (a.n > 0 && a.v[0].t == T_STR) S.report_bytes(a.v[0].s()->len, 0);
+  }
+  ```
+
+- Not counted: `#`, `print`, the lookups probing a hash table, what a native or a host object does not report, the pieces a
+  metamethod works on by itself (its own lines count). `Ir` still counts a built-in call as the one node or instruction it is: its work shows in the
   bytes.
 - The counters are plain adds: two threads running one line at once can lose an update.
+- `tests/ast/counts/guest.cpp` with `guest.py` checks what a host reports.
 - `tests/ast/counts/lines.lua`, `bytes.lua` and `grow.lua` with `lines.py` check both (`tests/ast/run.sh`; the bytecode half needs `LUA`). Cost over a count
   build without the lines: +31% instructions on a loop of `s = s + i`, +16% on `fib(20)` (cachegrind, gcc back end).
 
@@ -1632,23 +1643,40 @@ A statement run on nfcast ("SQLite bytecode" below) has no source lines, so its 
   rows of two runs do not match. A schema change that prepares a statement again can put another instruction at an address: it
   then has a row of its own, or shares one with the old program's same opcode.
 - `Ir` is the instructions dispatched, whether nfcast or SQLite's code ran them. The instructions of a trigger's or a foreign key
-  action's sub-program are those of the `Program` that entered it. So a statement's lines add up to
+  action's sub-program are those of the `Program` that entered it, and so are their bytes. So a statement's lines add up to
   `native + generic + sub_steps` of `sql.stats`.
-- Bytes are column and record data, with the size of a value its length (text, blob) or 8 (a number), and 0 for NULL:
+- Bytes are column, record and key data, with the size of a value its length (text, blob) or 8 (a number), and 0 for NULL. They are
+  what an instruction is given or hands back, not what SQLite's b-tree or sorter touches to do it:
 
 | Instruction | Read | Written |
 | --- | --- | --- |
 | `Column` | the value (not for `typeof` and `octet_length`, which do not read it) | |
 | `Rowid`, `IdxRowid` | 8 | |
 | `RowData`, `SorterData` | the record | |
+| `SeekRowid`, `NotExists` | the rowid | |
+| `SeekGE`, `SeekGT`, `SeekLE`, `SeekLT`, `IdxGE`, `IdxGT`, `IdxLE`, `IdxLT` | the key's values | |
+| `Found`, `NotFound`, `NoConflict`, `IfNoHope` (when it searches) | the key's values, or the record that is the key | |
+| `SorterCompare` | the record it is given | |
+| `Function`, `PureFunc`, `AggStep`, `AggInverse` | the arguments, for the built-ins below | |
+| `IdxDelete` | the key's values | |
+| `Delete` | | the record removed, and its rowid (not for a `WITHOUT ROWID` table or an index) |
 | `Insert` | | the record and the rowid |
 | `IdxInsert`, `SorterInsert` | | the record |
 | `ResultRow` | | the values handed out (and what the array of rows copies as it grows) |
 
-- Registers are free, as locals are: `MakeRecord`, `Concat` and the arithmetic count none. Not counted either: what the b-tree
-  reads to seek and to skip columns, the sorter's merges, aggregates, built-in SQL functions, `Delete`, what a sub-program
-  reads and writes, and statements SQLite runs itself (`exec`, and the `sqlite3_step` that `db:rows` falls back to).
-- `tests/ast/counts/sql.lua` checks every instruction with bytes, and the sums (`tests/ast/run.sh`).
+- Built-in functions whose reading is known count their arguments: `upper`, `lower`, `hex`, `quote`, `concat`, `sum`, `total`,
+  `avg` all of them; `group_concat` and `string_agg` the value, not the separator; `concat_ws` the values; `replace` the subject;
+  `length` a text (a blob's size is known without reading it). Their results go to registers and count where they leave
+  (`ResultRow`, `Insert`). Every other function counts nothing: one that stops early (`substr`, `trim`, `instr`, `like`, `glob`,
+  `min`, `max`), one that does not look (`count`, `typeof`), the rest (`printf`, JSON, date functions), and functions the
+  application registered (a script function's own lines count).
+- Registers are free, as locals are: `MakeRecord`, `Concat`, the arithmetic and the comparisons count none. Not counted either,
+  because no size can be had without guessing: what the b-tree reads to find a key (a seek is O(log n), its count here is the key)
+  and to skip columns, the comparisons of a sort and its merges, the entries `SeekScan` steps over, the Bloom filters (`Filter`,
+  `FilterAdd`, which do not read a text), the running state of an aggregate and its result, `DELETE` of a whole table (`Clear`),
+  virtual tables, and statements SQLite runs itself (`exec`, and the `sqlite3_step` that `db:rows` falls back to).
+- `tests/ast/counts/sql.lua` (`lines.py`) and `guest_sql.lua` (`guest.py`) check every instruction with bytes
+  (`tests/ast/run.sh`).
 
 #### What a count build costs
 
