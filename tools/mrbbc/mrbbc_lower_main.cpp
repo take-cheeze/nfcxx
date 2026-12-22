@@ -10,8 +10,9 @@
 // emitter, scripts/pathb-c-emit.rb).
 //
 // --prune-uncalled[=strict] leaves out the bodies of the methods nothing can
-// call (mrb_lower.hpp, LowerOptions); --keep-name and --keep-names=FILE (one
-// name a line) add names the natives or the runtime call by name.
+// call (mrb_lower.hpp, LowerOptions); it is the default when an --entry-point
+// is given (--no-prune-uncalled turns it off). --keep-name and --keep-names=FILE
+// (one name a line) add names the natives or the runtime call by name.
 //
 // --module=METHOD_BASE,BLOCK_BASE lowers an open-world module, one of several
 // loaded into one runtime (nfcast-rb's World; LowerOptions::module_mode);
@@ -323,6 +324,7 @@ int main(int argc, char** argv) {
   bool usage = false, report = false, owners_only = false, report_facts = false,
        list_gems = false, unused_gems = false, without_unused = false;
   std::string dump_layer;
+  bool no_prune = false;  // --no-prune-uncalled
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--value=8" || arg == "--value=4" || arg == "--value=16") {
@@ -338,7 +340,9 @@ int main(int argc, char** argv) {
     } else if (arg == "--no-closed-consts") {
       options.closed_consts = false;
     } else if (arg == "--static-const") {
-      options.static_const = true;
+      options.static_const = true;  // (the default; kept so existing command lines still work)
+    } else if (arg == "--no-static-const") {
+      options.static_const = false;
     } else if (arg.rfind("--static-const-only=", 0) == 0) {
       options.static_const_only = arg.substr(20);
     } else if (arg.rfind("--static-const-list=", 0) == 0) {
@@ -473,6 +477,8 @@ int main(int argc, char** argv) {
       without_unused = true;
     } else if (arg.compare(0, 13, "--dump-layer=") == 0) {
       dump_layer = arg.substr(13);
+    } else if (arg == "--no-prune-uncalled") {
+      no_prune = true;
     } else if (arg == "--prune-uncalled" || arg == "--prune-uncalled=strict") {
       options.prune_uncalled = true;
       options.prune_strict = arg != "--prune-uncalled";
@@ -582,12 +588,15 @@ int main(int argc, char** argv) {
   if (!dump_layer.empty() && !usage)
     return dump_gem_layer(dump_layer);
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--static-const] [--static-const-only=FILE] [--static-const-list=FILE] [--static-const-report] [--call-error-bytes=N] [--no-live-roots] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--no-direct-static-sends] [--no-closed-consts] [--no-recv-guards] [--no-static-mixins] [--recv-guards-in=FILE] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-inline-calls] [--no-def-rom] [--no-const-rom] [--no-rt-direct] [--no-mul-inline] [--ivar-slot-hints] [--no-accessor-slot-hints] [--def-rows3] [--sym-ids|--strip-symtab|--sym-names|--no-sym-names|--no-symtab] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module-natives=FILE] [--native-owners=FILE] [--typed-natives=FILE] [--untyped-natives=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]] [--entry-point=OWNER#METHOD[/ARGC] ...] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all|--report-owners] [--world-methods=FILE] program.rite\n"
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-static-const] [--static-const-only=FILE] [--static-const-list=FILE] [--static-const-report] [--call-error-bytes=N] [--no-live-roots] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--no-direct-static-sends] [--no-closed-consts] [--no-recv-guards] [--no-static-mixins] [--recv-guards-in=FILE] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-inline-calls] [--no-def-rom] [--no-const-rom] [--no-rt-direct] [--no-mul-inline] [--ivar-slot-hints] [--no-accessor-slot-hints] [--def-rows3] [--sym-ids|--strip-symtab|--sym-names|--no-sym-names|--no-symtab] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module-natives=FILE] [--native-owners=FILE] [--typed-natives=FILE] [--untyped-natives=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]|--no-prune-uncalled] [--entry-point=OWNER#METHOD[/ARGC] ...] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all|--report-owners] [--world-methods=FILE] program.rite\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] (--unused-gems | --without-unused-gems --list-gems) program.rite\n"
                  "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0], argv[0]);
     return 2;
   }
+  // Entry points name the program's roots, so the bodies nothing can call from them are pruned unless --no-prune-uncalled.
+  if (no_prune) options.prune_uncalled = false;
+  else if (!options.entry_points.empty()) options.prune_uncalled = true;
   std::ifstream in(path, std::ios::binary);
   if (!in) {
     std::fprintf(stderr, "%s: cannot open\n", path);

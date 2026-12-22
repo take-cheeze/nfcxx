@@ -305,7 +305,7 @@ build() {
   local flags=$LOWER_FLAGS
   [ -f "${rb%.rb}.flags" ] && flags="$flags $(cat "${rb%.rb}.flags")"
   # a moving collector (MRBBC_GC_MMTK) keeps no global that holds an object: the constant slots and closed constants are left out
-  case "$RT_CFLAGS" in *MRBBC_GC_MMTK=1*) flags="$(printf '%s\n' "$flags" | sed -E 's/--(static-const|closed-consts)( |$)//g; s/--(static-const-only|closed-native|closed-host)=[^ ]*//g') --no-closed-consts" ;; esac
+  case "$RT_CFLAGS" in *MRBBC_GC_MMTK=1*) flags="$(printf '%s\n' "$flags" | sed -E 's/--(static-const|closed-consts)( |$)//g; s/--(static-const-only|closed-native|closed-host)=[^ ]*//g') --no-closed-consts --no-static-const" ;; esac
   # shellcheck disable=SC2086
   "$work/lower" --value="$VALUE" --pointer="$POINTER" $flags "$work/$base.rite" > "$work/$base.ir" 2> "$work/$base.err" \
     || { echo "lowering: $(cat "$work/$base.err")"; return 1; }
@@ -806,6 +806,12 @@ if mrbc -o "$work/entry.rite" "$dir/embed/entry_points.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --prune-uncalled $RC_COUNTS \
     '--entry-point=Game#frame/0' '--entry-point=Game#change_frame' "$work/entry.rite" > "$work/entry.ir" 2> "$work/entry.err" &&
   grep -q '1 method bodies of 1 names left out' "$work/entry.err" &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch $RC_COUNTS \
+    '--entry-point=Game#frame/0' '--entry-point=Game#change_frame' "$work/entry.rite" 2> "$work/entry-default.err" > /dev/null &&
+  grep -q '1 method bodies of 1 names left out' "$work/entry-default.err" &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --no-prune-uncalled $RC_COUNTS \
+    '--entry-point=Game#frame/0' '--entry-point=Game#change_frame' "$work/entry.rite" 2> "$work/entry-keep.err" > /dev/null &&
+  ! grep -q 'left out' "$work/entry-keep.err" &&
   awk '/^\(function / { entry = ($2 == "\"mrbbc_entry_Game_frame\"") }
        entry && /call int &"mrbbc_find_any"/ { lookup = 1 }
        entry && /call void &"mrb_m[0-9]+"/ { direct = 1 }

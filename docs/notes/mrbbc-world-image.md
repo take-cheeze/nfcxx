@@ -234,3 +234,6 @@ in under a second, where the list of numbers took 12 s.
   out as the heap itself, with static data for read-only objects, would start faster still.
 - Fibers, Time values, open files and the default generator's state could be restored one by one, as their state is
   plain. They are refused for now.
+
+A program that takes or restores an image must be lowered with `--no-closed-consts` and `--no-static-const`: a restored
+image does not run the constant definitions that fill those globals and slots.

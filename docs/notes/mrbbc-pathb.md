@@ -4620,7 +4620,7 @@ and for a constant only when the value is the node's; anything else takes the he
 fit runs as before. A change to a static entry (a redefinition, a visibility change, `private_constant`, a set of the
 constant) copies the static nodes in front of it to the heap first. `--no-def-rom` and `--no-const-rom` turn them off.
 
-### Constant slots (STATIC_CONST, `--static-const`)
+### Constant slots (STATIC_CONST, on by default; `--no-static-const`)
 
 A constant the program defines at a place the lowering knows (a CLASS, MODULE or SETCONST in the main program, a class body or a
 block; `const_resolve`) is read from a slot of its own, `mrbbc_getconst_ds`, when the lexical crefs (innermost first) or the
@@ -4631,7 +4631,8 @@ slot of `A::B` when the receiver is the constant of a class or module the progra
 constant an ancestor may give and a core constant stay on the constant cache, and so does every `A::B` in a program that calls
 `private_constant` (which makes it raise). A program that calls `const_set`, `remove_const`, `const_get`, `autoload` or `eval`, or
 defines `const_missing`, has no slots. The slots are no roots (the class's constant list keeps the value), so a moving collector
-(`MRBBC_GC_MMTK`) and the 16-byte layout have none.
+(`MRBBC_GC_MMTK`, which needs `--no-static-const`) and the 16-byte layout have none; neither has `--strip-symtab`, the lowerer's
+own default (bc2cpp passes `--sym-names`).
 `--static-const-only=FILE` limits the slots to the constants it names (a RAM-bound target's hot ones); `--static-const-list=FILE`
 and `-DMRBBC_CSLOT_PROFILE` (read counts per slot) make that list; `--static-const-report` counts the GETCONST sites by kind.
 
