@@ -247,6 +247,27 @@ a triple loop, `malloc`/`free`; sizes 1000 to 32000):
   (the time is wall time) and reads `none`. No wrong class was seen, only `none`. `tests/prof/complexity.sh` therefore
   checks the rules on a database written by hand and no real time.
 
+**Other rules tried, and why the fit is unchanged.** A second program (two constant functions, 200 binary searches, linear,
+`qsort`, insertion sort, a triple loop; sizes 1000 to 32000) was run for 100 sweeps idle and 30 under 8 busy loops, and each
+rule was scored on 2000 draws of five runs a size. A verdict is wrong when it names a class (one or two) without the
+source's; the table leaves out `none`.
+
+| Rule | idle: exact / wrong | busy: exact / wrong |
+| --- | --- | --- |
+| least of the runs, 2% floor (the tool) | 71% / 17% | 32% / 15% |
+| median | 65% / 19% | 32% / 18% |
+| mean of the two least | 71% / 20% | 35% / 17% |
+| least, floor from the runs' spread | 73% / 16% | 40% / 15% |
+| least, 5% floor | 75% / 16% | 41% / 15% |
+
+Most of the wrong verdicts are two functions (`main`, and `malloc`/`free` of one size) whose time did grow with the size,
+though their source suggests one class: it is the inputs run that are described. The two higher floors score better on this
+program only because it has nothing that grows slowly. On `a + bn` with the idle run's noise, growing 10% over the 32x
+range, the share of confident `1` verdicts is 1% with the 2% floor, 12% with the spread's and 87% with 5% (growing 5%: 22%,
+41%, 99%). Either change trades a doubtful verdict for a confident wrong one, so neither was made. Under load, raising the
+`none` limit with the spread did give fewer `none` (37% to 23%) but names a class for times that are mostly preemption; it
+was not taken either. A busy machine is fixed by an idle one, not by the fit.
+
 Limits:
 
 - It describes the inputs run, not the worst case, and needs at least 4 sizes; under a range of 8x it warns.
