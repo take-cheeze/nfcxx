@@ -17,6 +17,7 @@ below, on the gcc backend.
 | `-fvisibility=*`, `-fvisibility-inlines-hidden` | ignored, as `nfcc` ignores them (`docs/notes/realworld.md`). They change the exports of a `-shared` object; that is the one place this could matter |
 | `-fPIC`, `-fPIE`, `-pie`, `-rdynamic` | passed to the C compile and the link |
 | `-pthread` | passed to the C compile and the link |
+| `-static` | passed to the C compile and the link (eccp itself rejected it). A link takes `scripts/static-libs.rb`'s libraries: a `libgcc_s.a` script for `libgcc_eh`, and a copy of `libstdc++.a` with the symbols EDG's runtime and the EH shim also define made weak, so theirs take precedence as in a dynamic link and the program's own duplicate definitions stay an error. Test: `tests/cxx-driver/run.sh` (Linux) |
 | `-isystem DIR`, `-isystemDIR` | a system include directory, after the host's own |
 | `-iquote DIR`, `-iquoteDIR` | searched as `-IDIR`, so also for `<...>` includes (gcc searches it for `"..."` only). Before, DIR was taken as an input file ("is a directory"). Test: `tests/cxx-driver/run.sh` |
 | `-idirafter DIR`, `-idirafterDIR` | as `-isystem DIR`: after the `-I` directories. Before, DIR was taken as an input file. Test: `tests/cxx-driver/run.sh` |

@@ -52,6 +52,32 @@ if "$nfcxx" "$tmp/src/wl.cpp" "$tmp/src/a.cpp" -Wl,--whole-archive -o "$tmp/wl_r
 else
   ok "-Wl,--whole-archive is refused"
 fi
+# -static with C++ sources (gcc backend: eccp does not know the option). The program throws, catches and uses typeid, which
+# EDG's runtime and the EH shim define as libstdc++ also does; the program's own duplicate definitions stay an error.
+if [ "$(uname -s)" = Linux ]; then
+  cat > "$tmp/src/st.cpp" <<'EOC'
+#include <iostream>
+#include <stdexcept>
+#include <typeinfo>
+int main() {
+  try { throw std::runtime_error("boom"); }
+  catch (const std::exception &e) {
+    std::cout << e.what() << std::endl;
+    return typeid(e) == typeid(std::runtime_error) ? 0 : 1;
+  }
+  return 2;
+}
+EOC
+  if out=$("$nfcxx" -static "$tmp/src/st.cpp" -o "$tmp/st" 2>&1); then
+    if ! readelf -dW "$tmp/st" | grep -q NEEDED && [ "$("$tmp/st")" = boom ]; then ok "-static links a C++ program statically"
+    else bad "-static links a C++ program statically" "$(readelf -dW "$tmp/st" | grep NEEDED | tr '\n' ' ')"; fi
+  else bad "-static links a C++ program statically" "$(head -3 <<<"$out" | tr '\n' ' ')"; fi
+  cp "$tmp/src/st.cpp" "$tmp/src/st2.cpp"
+  if out=$("$nfcxx" -static "$tmp/src/st.cpp" "$tmp/src/st2.cpp" -o "$tmp/st_dup" 2>&1); then
+    bad "-static: two definitions of main are an error" "the link succeeded"
+  elif grep -q "multiple definition" <<<"$out"; then ok "-static: two definitions of main are an error"
+  else bad "-static: two definitions of main are an error" "$(head -3 <<<"$out" | tr '\n' ' ')"; fi
+fi
 # find_package(Torch)'s form: -Wl,--no-as-needed,LIB -Wl,--as-needed keeps LIB in DT_NEEDED although the program does
 # not reference it (one --no-as-needed for the whole link; the library stays an input in place). ELF only.
 if [ "$(uname -s)" != Darwin ]; then
