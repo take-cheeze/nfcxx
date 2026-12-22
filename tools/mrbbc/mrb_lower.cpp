@@ -4683,13 +4683,13 @@ const mrb::Irep *sclass_home(const Shared &sh, const mrb::Irep &irep, Kind kind)
 // class body (not a `class << obj` one) whose arguments are not literal symbols (attr_names), or in a block, whose self is a
 // class when it runs in a class body or a class method (mrbbc_attr_dyn raises NoMethodError for any other self). Such a
 // call defines run-time accessors (Shared::dyn_reader, dyn_writer).
-bool dyn_attr_site(const Shared &sh, const mrb::Irep &irep, Kind kind, const std::vector<mrb::Insn> &insns, std::size_t i) {
+bool dyn_attr_site(const Shared &, const mrb::Irep &irep, Kind kind, const std::vector<mrb::Insn> &insns, std::size_t i) {
   const mrb::Insn &in = insns[i];
   if (in.op != mrb::OP_SSEND || (in.args[2] >> 4) != 0) return false;
   const std::string &name = sym_at(irep, in.args[1], in.pc);
   if (name != "attr_reader" && name != "attr_writer" && name != "attr_accessor") return false;
   if (kind == Kind::Block) return true;
-  return kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0 && attr_names(irep, insns, i).empty();
+  return kind == Kind::Class && attr_names(irep, insns, i).empty();  // (a `class <<` body's: its singleton class)
 }
 
 // alias_method with two literal names (a Symbol or a String on the same lines as the call, as attr_names reads them):
@@ -21633,7 +21633,14 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             throw std::runtime_error("malformed: a run-time accessor without its body (pc " + std::to_string(in.pc) + ")");
           const CallArgs ca = emit_call_args(c, "attrargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           const std::string mode = kind == Kind::Class ? "$\"visibility\"" : "(const long 0)";
-          c.line("(eval (call void &\"mrbbc_attr_dyn\" " + c.reg(x[0]) + " " + c.reg(0) + " " + ca.argv + " " + ca.argc +
+          std::string on = c.reg(0);
+          if (kind == Kind::Class && sh.sclass_bodies.count(&irep) != 0) {  // of the body's self's singleton class
+            const std::string slot = "attrsc" + std::to_string(in.pc);
+            c.add_slot(slot, kV());
+            on = "$\"" + slot + "\"";
+            c.line("(eval (call void &\"mrbbc_singleton_class\" " + on + " " + c.reg(0) + "))");
+          }
+          c.line("(eval (call void &\"mrbbc_attr_dyn\" " + c.reg(x[0]) + " " + on + " " + ca.argv + " " + ca.argc +
                  " (const int " + num(which) + ") (const int " + num(sh.dyn_reader) + ") (const int " + num(sh.dyn_writer) +
                  ") " + mode + " @\"mrbbc_dyn_shadow\"))");
           shadow_name.on = false;
@@ -23493,6 +23500,16 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       const mrb::Insn &in = insns[i];
       if (calls.count(i) != 0 || !sclass_self_op(in.op)) continue;
       if (kind == Kind::Class && sclass_singleton_call(sh, irep, insns, i)) continue;  // a call on the singleton class (below)
+      // attr_* of names known at run time: mrbbc_attr_dyn on the singleton class (see the SSEND case)
+      if (kind == Kind::Class && in.op == mrb::OP_SSEND && sh.defined.count(sym_at(irep, in.args[1], in.pc)) == 0 &&
+          dyn_attr_site(sh, irep, kind, insns, i))
+        continue;
+      // class_eval and module_eval with no block are of a String, which raises whatever self is (excon's and Faraday's request
+      // methods)
+      if (in.op == mrb::OP_SSEND) {
+        const std::string &en = sym_at(irep, in.args[1], in.pc);
+        if ((en == "class_eval" || en == "module_eval") && sh.defined.count(en) == 0) continue;
+      }
       // define_method on self: a singleton method of the object (see the SSEND case)
       if ((in.op == mrb::OP_SSENDB || in.op == mrb::OP_SSEND) && sh.defined.count("define_method") == 0 &&
           sym_at(irep, in.args[1], in.pc) == "define_method")
