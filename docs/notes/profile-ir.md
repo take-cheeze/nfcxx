@@ -143,6 +143,41 @@ The counts on these runs (0.98 to 9.7 billion Ir) agree with callgrind's but for
 aligned loop head; `fib` agrees exactly. Callgrind still counts what `--profile-ir` cannot: libc and every other uncompiled
 object, exact inclusive costs, and cache or branch simulation when asked.
 
+### Cost of the byte events
+
+`NFCXX_PROFILE_IR_BYTES=1` changes what the program writes, not what it runs: the variable is read at start-up and used when
+the file is written. Kernel times in seconds (`--profile-ir`, clone, tls), best of 15 runs with the median in brackets, the
+variants taken in turn. Measured later than the tables above, on a 4-vCPU VM that was running other builds (load 4 to 8), so
+compare within a row only: medians are up to 8% above the best run here (up to 16% for `bytes` on k_bulk), and differences
+under about 3% between best runs are noise. `k_calls` is `fib(37)`; `k_bulk` is a loop of 16-byte `memcpy` calls of a size
+not known at compile time (81.9 million calls).
+
+| kernel | no --profile-ir | built with it, off | counting | counting, BYTES=1 |
+| --- | ---: | ---: | ---: | ---: |
+| k_int | 0.416 (0.424) | 0.411 (0.421) | 0.415 (0.421) | 0.416 (0.436) |
+| k_float | 0.055 (0.057) | 0.053 (0.055) | 0.066 (0.069) | 0.067 (0.069) |
+| k_branchy | 0.359 (0.387) | 0.359 (0.369) | 0.455 (0.478) | 0.456 (0.471) |
+| k_calls | 0.148 (0.153) | 0.151 (0.155) | 0.166 (0.173) | 0.170 (0.176) |
+| k_bulk | 0.118 (0.123) | 0.118 (0.126) | 0.168 (0.176) | 0.172 (0.192) |
+
+Instructions for the whole run (`valgrind --tool=cachegrind --cache-sim=no`; no run-to-run noise to speak of), millions:
+
+| kernel | no --profile-ir | built with it, off | counting | counting, BYTES=1 |
+| --- | ---: | ---: | ---: | ---: |
+| k_int | 4326.63 | 4326.66 | 4525.59 | 4525.66 |
+| k_float | 985.18 | 985.23 | 1151.51 | 1151.61 |
+| k_branchy | 9668.02 | 9668.08 | 10653.47 | 10653.54 |
+| k_calls | 1172.91 | 1329.29 | 1722.28 | 1722.34 |
+| k_bulk | 2868.10 | 2868.22 | 3116.25 | 3116.33 |
+
+The byte events add 70,000 to 100,000 instructions per run, the writing of the longer file at exit.
+
+What byte counting does add at run time is the counter of a bulk call, an add of `%rdx` before each direct `memcpy`,
+`memmove`, `mempcpy` or `memset`. It runs whenever the block counters do, with or without the variable. On k_bulk, built once
+more with that counter left out of the rewriter: one instruction per call (3116 against 3034 million) and 0.134 to 0.178 s
+(best of 25), about half a nanosecond a call. This is close to the worst case: short copies in a tight loop, with the counter
+carried from one iteration to the next through memory.
+
 The modes (`--profile-ir=MODE`):
 
 - **always**: the update alone; it counts whether a file is written or not. 1.0x to 2.5x. The cost is the update's
