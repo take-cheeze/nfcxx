@@ -1,0 +1,60 @@
+// The command qbe-as (see qbe-as.h).
+#include "qbe-as.h"
+#include <cstdio>
+#include <cstdlib>
+
+int main(int argc, char **argv) {
+	Asm as;
+	std::string out = "a.out";
+	for (int i = 1; i < argc; i++) {
+		std::string a = argv[i];
+		if (a == "-o" && i + 1 < argc)
+			out = argv[++i];
+		else if (a == "--64")
+			;
+		else if (a == "--noexecstack")
+			as.noexecstack = true;
+		else if (a == "-mrelax-relocations=no" || a == "-mrelax-relocations=yes")
+			as.relax_relocs = a.back() == 's';
+		else if (a == "--help") {
+			puts("usage: qbe-as [--64] [--noexecstack] [-mrelax-relocations=yes|no] -o FILE.o FILE.s");
+			puts("Exit status 3: something in FILE.s or the options is not supported.");
+			return 0;
+		} else if ((a.size() > 1 && a[0] == '-') || !as.input.empty()) {
+			fprintf(stderr, "qbe-as: argument not supported: %s\n", a.c_str());
+			return 3;
+		} else
+			as.input = a;
+	}
+	if (as.input.empty()) {
+		fprintf(stderr, "qbe-as: no input file\n");
+		return 1;
+	}
+	FILE *f = as.input == "-" ? stdin : fopen(as.input.c_str(), "rb");
+	if (!f) {
+		perror(as.input.c_str());
+		return 1;
+	}
+	std::string src;
+	char buf[1 << 16];
+	for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;)
+		src.append(buf, n);
+	if (ferror(f)) {
+		perror(as.input.c_str());
+		return 1;
+	}
+	std::string obj;
+	if (!as.assemble(src, obj)) {
+		fprintf(stderr, "%s\n", obj.c_str());
+		return 3;
+	}
+	f = fopen(out.c_str(), "wb");
+	bool ok = f && fwrite(obj.data(), 1, obj.size(), f) == obj.size();
+	if (f && fclose(f) != 0)
+		ok = false;
+	if (!ok) {
+		perror(out.c_str());
+		return 1;
+	}
+	_Exit(0); // the tables need no freeing
+}

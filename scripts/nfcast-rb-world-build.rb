@@ -8,6 +8,7 @@
 require 'fileutils'
 require 'shellwords'
 require_relative '../bc2cpp/tools/script_world/mrbbc_build'
+require_relative 'nfcast-rb-build'
 
 module NfcastRbWorldBuild
   module_function
@@ -22,6 +23,7 @@ module NfcastRbWorldBuild
     onig_inc, onig_lib = cap.call(File.join(ROOT, 'tests/mrbbc/runtime/naraku.sh')).lines.map(&:chomp)
     cflags = ['-std=c99', '-O2', '-DMRBBC_VALUE=8', '-DMRBBC_GC_CONSERVATIVE=1', "-I#{onig_inc}"]
     objects = MrbbcRuntimeCache.runtime_objects(cc, cflags)
+    NfcastRbBuild.build_assembler(cap)
     src = File.join(ROOT, 'lib/ast/rb')
     runtime = File.join(ROOT, 'tests/mrbbc/runtime')
     FileUtils.mkdir_p(File.dirname(out))

@@ -562,6 +562,8 @@ jobs:
             - "scripts/mrb.rb"
             - "lib/ast/rb/**"
             - "tests/nfcast-rb/**"
+            - "tools/qbe-as/**"
+            - "scripts/qbe-as.rb"
             - "scripts/nfcast-rb-build.rb"
             - "scripts/mrbbc-world-dump.rb"
             - "scripts/mrbbc-world-image.rb"
@@ -762,6 +764,7 @@ jobs:
             run: |
               tests/pathb-qbe/run.sh
               tests/pathb-eh-tables/run.sh --all
+              tests/qbe-as/run.sh
               tests/pathb-debug/run.sh
               tests/vectorize/run.sh
               tests/vectorize/packed.sh

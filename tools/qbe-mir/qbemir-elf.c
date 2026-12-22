@@ -499,7 +499,46 @@ readall(const char *path, size_t *n)
 	return b;
 }
 
-/* cc -c of the text: the object's bytes, or 0 with the assembler's first message in err */
+/* The text's object from tools/qbe-as, in process, or 0: the caller runs cc. QBEMIR_AS=gas turns it off. The library is
+   its own shared object, loaded when there is asm to assemble, so that hosts link no C++ (QBEMIR_AS_LIB: where
+   scripts/setup-qbe-mir.sh put it; not on a target it does not assemble for). */
+#ifdef QBEMIR_AS_LIB
+#include "../qbe-as/libqbe-as.h"
+
+static QbeAsObject ownas;
+
+static void
+ownas_open(void)
+{
+	const char *as = getenv("QBEMIR_AS");
+	void *h;
+
+	if (as && strcmp(as, "gas") == 0)
+		return;
+	if ((h = dlopen(QBEMIR_AS_LIB, RTLD_NOW | RTLD_LOCAL)))
+		ownas = (QbeAsObject)dlsym(h, "qbe_as_object");
+}
+
+static unsigned char *
+own_assemble(const char *text, size_t len, size_t *n)
+{
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
+	const char *dbg = getenv("QBEMIR_AS_DEBUG");
+	char why[512] = "libqbe-as.so is not loaded";
+	unsigned char *b;
+
+	pthread_once(&once, ownas_open);
+	b = ownas ? ownas(text, len, "inline asm", n, why, sizeof why) : 0;
+	if (dbg && *dbg == '1')
+		fprintf(stderr, "qbemir: inline asm: %s%s\n", b ? "qbe-as" : "cc: ", b ? "" : why);
+	return b;
+}
+#else
+static unsigned char *own_assemble(const char *text, size_t len, size_t *n) { (void)text, (void)len, (void)n; return 0; }
+#endif
+
+/* the text's object: the cache's, qbe-as's (made as fast as a file is read, so not kept), or cc -c's; or 0 with the
+   assembler's first message in err */
 static unsigned char *
 assemble(const char *text, size_t len, const char *cachedir, uint64_t h, size_t *n, char *err, size_t nerr)
 {
@@ -515,6 +554,8 @@ assemble(const char *text, size_t len, const char *cachedir, uint64_t h, size_t 
 		if ((b = readall(keep, n)))
 			return b;
 	}
+	if ((b = own_assemble(text, len, n)))
+		return b;
 	if (!dir && !(dir = getenv("TMPDIR")))
 		dir = "/tmp";
 	snprintf(src, sizeof src, "%s/qbemir-asm-XXXXXX.s", dir);
