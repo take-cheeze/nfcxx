@@ -811,6 +811,8 @@ module MrbcRb
 
     def compile(program)
       stmts = program.statements.body
+      @top_statements = {}.compare_by_identity
+      stmts.each { |st| @top_statements[st] = true }
       ann_body(stmts)
       set_locals(program.locals)
       value_reg = generate(stmts, val: true)
@@ -822,6 +824,8 @@ module MrbcRb
     # The top-level program of several files compiled as one (MrbcRb.compile_files): +units+ are the files in order, each
     # with its statements; +zero_nodes+ are the nodes the fork stamps with line 0.
     def compile_units(units, locals, zero_nodes)
+      @top_statements = {}.compare_by_identity
+      units.each { |u| u.stmts.each { |st| @top_statements[st] = true } }
       @unit_starts = {}.compare_by_identity
       units.each { |u| @unit_starts[u.stmts.first] = u unless u.stmts.empty? }
       @zero_nodes = zero_nodes
@@ -1406,6 +1410,8 @@ module MrbcRb
         last ? value_in_register(node) : nil
       when Prism::AliasMethodNode
         alias_statement(node, last: last)
+      when Prism::AliasGlobalVariableNode
+        gvar_alias_statement(node, last: last)
       when Prism::UndefNode
         undef_statement(node, last: last)
       when Prism::SymbolNode
@@ -5265,6 +5271,23 @@ module MrbcRb
       b = sym_index(static_symbol(node.old_name))
       @line = 0 if @zero_nodes&.key?(node)
       emit(:ALIAS, a, b)
+      nil_value(last)
+    end
+
+    # Extended: `alias $new $old` (English.rb) as a file's own statement is a marker call mrbbc_lower reads: the closed
+    # world renames $new to $old in the whole program. mruby has no such alias, and one in a method, a block or a condition
+    # would not hold for the whole program.
+    def gvar_alias_statement(node, last:)
+      raise Unsupported, 'node AliasGlobalVariableNode' unless extended? && @top_statements&.key?(node)
+
+      a = @sp
+      [node.new_name, node.old_name].each_with_index do |n, i|
+        raise Unsupported, 'alias of a numbered reference' if n.is_a?(Prism::NumberedReferenceReadNode)
+
+        emit(:LOADSYM, a + 1 + i, sym_index(n.name))
+      end
+      @nregs = [@nregs, a + 4].max
+      emit(:SSEND, a, sym_index(:__mrbbc_alias_gvar__), 2)
       nil_value(last)
     end
 

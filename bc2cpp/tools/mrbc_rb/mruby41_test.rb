@@ -155,5 +155,17 @@ if (bin = ENV.fetch('MRUBY41', '')) != ''
   end
 end
 
+# `alias $new $old` is mrbc_rb's extension only as a file's own statement: mrbc_lower renames the whole program
+alias_ok = lambda do |src|
+  on.call(src)
+  true
+rescue MrbcRb::Unsupported
+  false
+end
+check.call(alias_ok.call("alias $a $b\n"), 'top-level global alias')
+["def f\n  alias $a $b\nend\n", "alias $a $b if true\n", "[1].each { alias $a $b }\n"].each do |src|
+  check.call(!alias_ok.call(src), "global alias not at the top: #{src.inspect}")
+end
+
 puts "mrbc_rb mruby41: #{checks} checks, #{failures} failures"
 exit(failures.zero? ? 0 : 1)

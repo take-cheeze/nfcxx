@@ -3509,7 +3509,13 @@ bool method_missing_forwards(const Shared &sh, unsigned n) { return n != 15 && s
 // A global variable the runtime keeps for the program ($name, with a plain identifier after the $): not one of the special
 // globals of mruby ($_, $DEBUG, $VERBOSE, ...) or the host's ($stdin, $stdout, $stderr, $0, $PROGRAM_NAME).
 // $-w is $VERBOSE and $> is $stdout (CRuby's other names of them).
-std::string canonical_global(const std::string &s) { return s == "$-w" ? "$VERBOSE" : s == "$>" ? "$stdout" : s; }
+std::map<std::string, std::string> g_gvar_aliases;  // `alias $new $old` of the whole program (kGvarAlias): new to old
+const char *const kGvarAlias = "__mrbbc_alias_gvar__";  // the marker call mrbc_rb emits for one
+std::string canonical_global(const std::string &s) {
+  const auto it = g_gvar_aliases.find(s);
+  const std::string &n = it == g_gvar_aliases.end() ? s : it->second;
+  return n == "$-w" ? "$VERBOSE" : n == "$>" ? "$stdout" : n;
+}
 
 // $1, $2, ... $13: the capture's number, or -10 (no numbered reference).
 int numbered_group(const std::string &s) {
@@ -4157,6 +4163,38 @@ const std::string &sym_at(const mrb::Irep &irep, std::uint32_t i, std::size_t pc
                              std::to_string(irep.syms.size()));
   }
   return irep.syms[i];
+}
+
+// g_gvar_aliases of every marker in the program, chains followed; a name aliased to two globals is refused.
+void collect_gvar_aliases(const mrb::Irep &root) {
+  g_gvar_aliases.clear();
+  std::map<std::string, std::string> direct;
+  std::vector<const mrb::Irep *> todo{&root};
+  while (!todo.empty()) {
+    const mrb::Irep *irep = todo.back();
+    todo.pop_back();
+    for (std::size_t r = 0; r < irep->reps.size(); ++r) todo.push_back(&irep->reps[r]);
+    const std::vector<mrb::Insn> insns = decode_lowered(*irep);
+    for (std::size_t i = 2; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      if (in.op != mrb::OP_SSEND || in.args[2] != 2 || sym_at(*irep, in.args[1], in.pc) != kGvarAlias ||
+          insns[i - 2].op != mrb::OP_LOADSYM || insns[i - 1].op != mrb::OP_LOADSYM)
+        continue;
+      const std::string name = sym_at(*irep, insns[i - 2].args[1], insns[i - 2].pc);
+      const std::string old = sym_at(*irep, insns[i - 1].args[1], insns[i - 1].pc);
+      const auto put = direct.emplace(name, old);
+      if (!put.second && put.first->second != old) throw Refused("refused: " + name + " is aliased to two global variables");
+    }
+  }
+  for (const auto &a : direct) {
+    std::string old = a.second;
+    std::set<std::string> seen{a.first};
+    for (auto it = direct.find(old); it != direct.end(); it = direct.find(old)) {
+      if (!seen.insert(old).second) throw Refused("refused: global variables aliased in a cycle (" + a.first + ")");
+      old = it->second;
+    }
+    g_gvar_aliases[a.first] = old;
+  }
 }
 
 // The child irep an operand names (a TDEF's body or a BLOCK's), checked against the irep.
@@ -8209,6 +8247,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   g_loads_code = false;
   g_class_chain.clear();
   g_subclass_unknown = false;
+  collect_gvar_aliases(root);
   if (g_module_mode) return;
   static const std::set<std::string> rebinding = {
       "eval",       "instance_eval", "class_eval", "module_eval", "class_exec", "module_exec", "instance_exec", "const_set",
@@ -21386,6 +21425,12 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // global_variables, Kernel's: the globals set so far (defined?($x) is global_variables.include?(:$x))
         if (name == "global_variables" && in.op == mrb::OP_SSEND0 && sh.defined.count(name) == 0) {
           c.line("(eval (call void &\"mrbbc_global_variables\" " + c.reg(x[0]) + "))");
+          break;
+        }
+        if (name == kGvarAlias) {  // the alias is collect_gvar_aliases's renaming: the call does nothing
+          if (kind != Kind::Main || g_module_mode)
+            throw Refused("refused: alias of a global variable outside the main program (pc " + std::to_string(in.pc) + ")");
+          store_tag(c, c.reg(x[0]), kTagNil);
           break;
         }
         if (name == "block_given?" && n == 0 && in.op != mrb::OP_SSENDB && sh.defined.count(name) == 0) {
