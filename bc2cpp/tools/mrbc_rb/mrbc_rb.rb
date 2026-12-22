@@ -1808,7 +1808,7 @@ module MrbcRb
       if value
         if lp.reg
           raise Unsupported, 'break value outside the loop statement level' unless @sp == lp.reg
-          raise Unsupported, 'break value' unless simple?(value) || call_node?(value)
+          raise Unsupported, 'break value' unless simple?(value) || call_node?(value) || operand?(value)
 
           value_into(value, lp.reg)
         else
@@ -3596,6 +3596,14 @@ module MrbcRb
     end
 
     def value_into(node, dst)
+      if node.is_a?(Prism::StatementsNode) # several statements in an interpolation: all but the last for their effect
+        node.body[0...-1].each do |s|
+          statement(s, last: false)
+          @sp = dst
+        end
+        return value_into(unparen(node.body.last), dst)
+      end
+
       node = unparen(node)
       enter(node)
       case node
@@ -3732,7 +3740,7 @@ module MrbcRb
       when Prism::SuperNode, Prism::ForwardingSuperNode
         result = super_statement(node, last: true)
         emit(:MOVE, dst, result) unless result == dst
-      when Prism::BreakNode, Prism::NextNode, Prism::ReturnNode, Prism::RedoNode
+      when Prism::BreakNode, Prism::NextNode, Prism::ReturnNode, Prism::RedoNode, Prism::RetryNode
         # A jump as a value (`x || next`): the fork pushes its (never used) value in the register the jump was generated at.
         raise Unsupported, 'jump as a value away from its register' unless statement(node, last: true) == dst
       else raise Unsupported, "value #{node.class.name.split('::').last}"
@@ -3795,8 +3803,7 @@ module MrbcRb
           when Prism::EmbeddedVariableNode then parts.last[1] << part.location.slice.b
           when Prism::EmbeddedStatementsNode
             body = part.statements&.body || []
-            raise Unsupported, 'interpolation with several statements' if body.size > 1
-            parts << [:expr, body[0] && unparen(body[0])] << [:lit, ''.b]
+            parts << [:expr, body.size > 1 ? part.statements : body[0] && unparen(body[0])] << [:lit, ''.b]
           else raise Unsupported, "interpolated part #{part.class.name.split('::').last}"
           end
         end
@@ -3868,9 +3875,8 @@ module MrbcRb
           line_interp = true
           continued_line = false
           body = part.statements&.body || []
-          raise Unsupported, 'interpolation with several statements' if body.size > 1
           flush.call(true)
-          e = body[0] && unparen(body[0])
+          e = body.size > 1 ? part.statements : body[0] && unparen(body[0])
           # An empty heredoc in a heredoc body has the value nil in the fork's parser, but only the first heredoc of a line: the
           # ones after it on the same line are empty strings (verified with mrbc -v).
           nested_heredocs(e).each do |h|
@@ -3969,6 +3975,8 @@ module MrbcRb
     # An interpolated expression the register stack covers: the operands of calls, the logic operators and the conditionals
     # (an empty interpolation is nil).
     def interpolation_operand?(node)
+      return interpolation_operand?(unparen(node.body.last)) if node.is_a?(Prism::StatementsNode)
+
       node.nil? || operand?(node) || [Prism::OrNode, Prism::AndNode, Prism::IfNode, Prism::UnlessNode].include?(node.class)
     end
 
@@ -3985,7 +3993,13 @@ module MrbcRb
       end
       saved = @sp
       @sp = dst
-      if node.nil?
+      if node.is_a?(Prism::StatementsNode) # `"#{a; b}"`: a for its effect, b the value
+        node.body[0...-1].each do |s|
+          statement(s, last: false)
+          @sp = dst
+        end
+        interpolation_into(unparen(node.body.last), dst)
+      elsif node.nil?
         emit(:LOADNIL, dst)
       elsif node.is_a?(Prism::IfNode) || node.is_a?(Prism::UnlessNode)
         r = statement(node, last: true)
@@ -4011,7 +4025,7 @@ module MrbcRb
           @line_moved = true if @line != v.location.start_line
           @line = v.location.start_line
         end
-        statement(v, last: false)
+        (v.is_a?(Prism::StatementsNode) ? v.body : [v]).each { |s| statement(s, last: false) }
       end
     end
 
@@ -4021,13 +4035,7 @@ module MrbcRb
         next unless part.is_a?(Prism::EmbeddedStatementsNode)
 
         body = part.statements&.body || []
-        raise Unsupported, 'interpolation with several statements' if body.size > 1
-        next if body.empty?
-
-        v = unparen(body[0])
-        raise Unsupported, 'interpolation operand' unless interpolation_operand?(v)
-
-        statement(v, last: false)
+        body.each { |s| statement(unparen(s), last: false) }
       end
     end
 
@@ -4279,10 +4287,11 @@ module MrbcRb
         when Prism::EmbeddedVariableNode then segments.last << part.location.slice.b # `#@a` is plain text to the fork
         when Prism::EmbeddedStatementsNode
           body = part.statements&.body || []
-          raise Unsupported, 'interpolation operand' unless body.size == 1 && (SIMPLE_VALUES.include?(body[0].class) ||
-                                                                                (regex && operand?(body[0])))
+          value = body.size > 1 ? part.statements : body[0]
+          last = body.last
+          raise Unsupported, 'interpolation operand' unless last && (SIMPLE_VALUES.include?(last.class) || (regex && operand?(last)))
 
-          values << body[0]
+          values << value
           segments << ''.b
         else raise Unsupported, "interpolated part #{part.class.name.split('::').last}"
         end
@@ -4635,8 +4644,7 @@ module MrbcRb
           when Prism::EmbeddedVariableNode then parts.last[1] << part.location.slice.b # `#@a` is plain text to the fork
           when Prism::EmbeddedStatementsNode
             body = part.statements&.body || []
-            raise Unsupported, 'interpolation with several statements' if body.size > 1
-            parts << [:expr, body[0] && unparen(body[0])] << [:lit, ''.b]
+            parts << [:expr, body.size > 1 ? part.statements : body[0] && unparen(body[0])] << [:lit, ''.b]
           else raise Unsupported, "symbol list part #{part.class.name.split('::').last}"
           end
         end
@@ -4753,6 +4761,7 @@ module MrbcRb
       rest = params&.rest
       rest = nil if rest.is_a?(Prism::ImplicitRestNode) # `|a,|` adds nothing
       keyword_rest = params&.keyword_rest
+      keyword_rest = nil if keyword_rest.is_a?(Prism::NoKeywordsParameterNode) # `**nil`
       block = params&.block
       forwarding = keyword_rest.is_a?(Prism::ForwardingParameterNode)
       raise Unsupported, 'rest parameter' unless rest.nil? || rest.is_a?(Prism::RestParameterNode)
@@ -5165,7 +5174,8 @@ module MrbcRb
     # The names a `def` may have: plain names, predicates and bangs, setters and the operators.
     DEF_OPERATORS = %i[== != === =~ !~ [] []= + - * / % ** << >> & | ^ ~ ! < <= > >= <=> +@ -@ !@ ~@ `].freeze
     def def_name_ok?(name)
-      name.to_s.match?(/\A[A-Za-z_]\w*[?!=]?\z/) || DEF_OPERATORS.include?(name)
+      # an identifier may hold non-ASCII characters (`def self.❨╯°□°❩╯︵┻━┻`)
+      name.to_s.match?(/\A(?:[A-Za-z_]|[^\x00-\x7f])(?:\w|[^\x00-\x7f])*[?!=]?\z/) || DEF_OPERATORS.include?(name)
     end
 
     # ---- alias, undef, the special variables, __FILE__ and __LINE__, defined? ----

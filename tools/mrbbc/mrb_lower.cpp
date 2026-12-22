@@ -3406,7 +3406,9 @@ void emit_setiv(Ctx &c, const std::string &ic, const std::string &self, const st
 
 // A symbol that prints as :NAME with no quotes: an identifier, optionally ending in ?, ! or =.
 bool plain_symbol(const std::string &s) {
-  auto alpha = [](char ch) { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'; };
+  auto alpha = [](char ch) {  // (a non-ASCII byte is part of an identifier, as in CRuby)
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || static_cast<unsigned char>(ch) >= 0x80;
+  };
   auto digit = [](char ch) { return ch >= '0' && ch <= '9'; };
   if (s.empty() || !alpha(s[0])) return false;
   std::size_t i = 1;
