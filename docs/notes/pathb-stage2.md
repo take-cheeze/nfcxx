@@ -351,7 +351,7 @@ contract  ::= (contract "SYMBOL" (at "FILE" LINE) (name "N") (params "BINDERS") 
                                                            the comment: SYMBOL is its symbol. FILE holds one (contract (at "FILE" LINE) ...)
                                                            per line (scripts/antt-contracts.rb --ir=FILE); with no function below LINE the line
                                                            becomes (unsupported contract N: no function is defined below FILE:LINE)
-PARAM     ::= (sret %N TYPE) | (param %N "NAME" TYPE) | (param %N "NAME" (byval TYPE)) | (ellipsis)
+PARAM     ::= (sret %N TYPE) | (param %N "NAME" TYPE) | (param %N "NAME" (byval TYPE)) | (param %N "NAME" (byval TYPE SIZE ALIGN)) | (ellipsis)
             | (param %N "NAME" (ptr TYPE) (noalias-ro))    a `const T *__restrict__` of a CUDA device unit
                                                            (NFCXX_IR_RESTRICT=1): the PTX emitter reads it with ld.global.nc
 SLOT      ::= (slot "NAME" TYPE BYTES ALIGN)

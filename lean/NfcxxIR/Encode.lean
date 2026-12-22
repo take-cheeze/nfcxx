@@ -138,7 +138,11 @@ open SExp
 def encParam : Param → SExp
   | Param.sret n t => list [atom "sret", atom ("%" ++ toString n), encTy t]
   | Param.named n nm t => list [atom "param", atom ("%" ++ toString n), quoteName nm, encTy t]
-  | Param.byval n nm t => list [atom "param", atom ("%" ++ toString n), quoteName nm, list [atom "byval", encTy t]]
+  | Param.byval n nm t sz =>
+    let extra := match sz with
+      | some (s, a) => [atom (toString s), atom (toString a)]
+      | none => []
+    list [atom "param", atom ("%" ++ toString n), quoteName nm, list ([atom "byval", encTy t] ++ extra)]
   | Param.ellipsis => list [atom "ellipsis"]
 
 def encSlot (s : Slot) : SExp :=
