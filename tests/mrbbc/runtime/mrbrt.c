@@ -28832,7 +28832,9 @@ static size_t mmtk_los;
 /* Whether the sweep frees something of an object of kind (free_object): only those are on the list under MMTk. A
    String or an Array frees only a heap buffer, so it joins the list when it gets one (gc_grow), not when it is made:
    most stay inline. */
+static int list_all_objects; /* mrbbc_list_all_objects: a plain object goes on the list too, for gc_each_object */
 static int mmtk_kind_frees(uint8_t kind) {
+  if (kind == GC_OBJ && list_all_objects) return 1;
   switch (kind) {
     case GC_FOREIGN: case GC_HASH: case GC_BIG: case GC_CLS: case GC_REGEX: case GC_MATCH:
       return 1;
@@ -37566,6 +37568,12 @@ static void each_object_cb(GCHdr *h, void *ctx) {
   } else {
     e->n++;
   }
+}
+
+void mrbbc_list_all_objects(void) {
+#if MRBBC_GC_MMTK
+  list_all_objects = 1;
+#endif
 }
 
 void mrbbc_each_object(MV *dst, const MV *recv, const MV *mod, long argc, const MV *blk) {

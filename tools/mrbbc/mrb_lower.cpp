@@ -26558,6 +26558,17 @@ void forbid_dynamic_mixins(Shared &sh) {
   text.insert(body, "  (eval (call void &\"mrbbc_static_mixins\"))\n");
 }
 
+// A program that calls ObjectSpace.each_object: the runtime's walk needs every object listed (under MMTk only the ones its
+// sweep frees something of are), so mrb_irep_0 says so before it allocates.
+void list_all_objects(Shared &sh) {
+  std::string &text = sh.functions;
+  std::size_t body = text.find("(function \"mrb_irep_0\" ");
+  if (body == std::string::npos) throw std::runtime_error("each_object: the module has no mrb_irep_0");
+  body = text.find('\n', body) + 1;
+  while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
+  text.insert(body, "  (eval (call void &\"mrbbc_list_all_objects\"))\n");
+}
+
 void static_names_table(Shared &sh) {
   for (const std::string &name : sh.defined) symbol_data(sh, name);  // a def's name is a static name too
   for (const auto &named : sh.methods_named) symbol_data(sh, named.first);
@@ -27463,6 +27474,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (g_static_dyn_sends && !g_no_sym_names && sh.functions.find("&\"mrbbc_find_dyn\"") != std::string::npos)
     static_names_table(sh);
   if (sh.static_mixins) forbid_dynamic_mixins(sh);
+  // ObjectSpace.each_object: every object goes on the runtime's list from the start (mrbbc_list_all_objects)
+  if (sh.functions.find("&\"mrbbc_each_object\"") != std::string::npos) list_all_objects(sh);
   if (!sh.sym_id_items.empty()) number_sym_ids(sh);
   if (!options.sym_map.empty()) {
     std::ofstream out(options.sym_map);
