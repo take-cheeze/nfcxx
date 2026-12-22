@@ -47,7 +47,7 @@ bool StateImpl::call(Value fn, Value thisv, const Value* args, int n, Value& out
   return true;
 }
 
-bool StateImpl::construct(Value fn, const Value* args, int n, Value& out) {
+bool StateImpl::construct(Value fn, const Value* args, int n, Value& out, Value new_target) {
   ensure_stack();
   if (!is_callable(fn)) return throw_type("%s is not a constructor", inspect(fn, 1).c_str());
   if (sp + n + 10 > stack_end) return stack_overflow(*this);
@@ -56,7 +56,7 @@ bool StateImpl::construct(Value fn, const Value* args, int n, Value& out) {
   *sp++ = Value();
   for (int i = 0; i < n; i++) *sp++ = args[i];
   Frame* before = fp;
-  if (!do_call(n, R_NORMAL, true, fn)) {
+  if (!do_call(n, R_NORMAL, true, new_target.is_uninit() ? fn : new_target)) {
     sp = save;
     return false;
   }
@@ -152,6 +152,7 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
     return do_call(nargs, rk, false, Value(), aux);
   }
   if (fn->fkind == F_NATIVE) {
+    if (construct && !fn->ctor) return throw_type("%s is not a constructor", fn->name && !fn->name->s.empty() ? utf16_to_utf8(fn->name->s).c_str() : "function");
     CallArgs a;
     a.this_val = construct ? Value() : argv[-1];
     a.argv = argv;
@@ -188,6 +189,7 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
     }
   } else if (kind == F_ARROW) {
     thisv = fn->bound_this;
+    if (!fn->bound_args.empty()) new_target = fn->bound_args[0];  // new.target is the enclosing function's
   } else {
     thisv = argv[-1];
     if (!p->strict && thisv.t != T_OBJ) {  // sloppy code sees the global object, or the primitive boxed
@@ -227,7 +229,7 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
   f->pc = p->code.data();
   f->base = argv;
   f->thisv = thisv;
-  f->new_target = construct ? new_target : Value();
+  f->new_target = construct || kind == F_ARROW ? new_target : Value();
   f->rk = rk;
   f->construct = construct;
   f->entry = false;
@@ -235,7 +237,19 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
   return true;
 }
 
-bool StateImpl::instance_of(Value v, Value ctor, bool& out) {
+bool StateImpl::instance_of(Value v, Value ctor, bool& out, bool ordinary) {
+  if (!ordinary && ctor.t == T_OBJ) {
+    Value h;
+    if (!get(ctor, sym_hasInstance, h)) return false;
+    Prop* dflt = find_own(function_proto, sym_hasInstance);
+    if (!h.is_nullish() && !(dflt && h.t == T_OBJ && dflt->v.p == h.p)) {
+      if (!is_callable(h)) return throw_type("Symbol.hasInstance is not a function");
+      Value r;
+      if (!call(h, ctor, &v, 1, r)) return false;
+      out = truthy(r);
+      return true;
+    }
+  }
   if (!is_callable(ctor)) return throw_type("Right-hand side of 'instanceof' is not %s", ctor.t == T_OBJ ? "callable" : "an object");
   Function* f = static_cast<Function*>(as_obj(ctor));
   while (f->fkind == F_BOUND) f = f->target;
@@ -511,7 +525,15 @@ reload:
         Prop* p = find_own(global, name);
         if (p && !(p->flags & P_ACCESSOR)) {
           if (p->flags & P_WRITABLE) p->v = sp[-1];
+          else if (code->strict) {
+            throw_type("Cannot assign to read only property '%s' of object", utf16_to_utf8(name->s).c_str());
+            goto do_throw;
+          }
         } else {
+          if (code->strict && !has_prop(global, key_atom(name))) {
+            throw_error("ReferenceError", "%s is not defined", utf16_to_utf8(name->s).c_str());
+            goto do_throw;
+          }
           CHECK(put_prop(ov(global), key_atom(name), sp[-1]) >= 0);
         }
         break;
@@ -574,6 +596,7 @@ reload:
       }
       case OP_SET_PROP: {
         Value b = sp[-2], v = sp[-1], setter;
+        strict_put = code->strict;
         int r = put_prop(b, key_atom(as_str(code->consts[in.a])), v, &setter);
         CHECK(r >= 0);
         sp[-2] = v;
@@ -592,7 +615,7 @@ reload:
         if (b.t == T_OBJ && kv.t == T_NUM && as_obj(b)->cls == C_ARRAY) {
           Array* a = static_cast<Array*>(as_obj(b));
           std::uint32_t i;
-          if (is_index_num(kv.n, i) && i < a->elems.size()) {
+          if (is_index_num(kv.n, i) && i < a->elems.size() && !a->elems[i].is_uninit() && !a->frozen) {
             a->elems[i] = v;
             sp[-3] = v;
             sp -= 2;
@@ -605,6 +628,7 @@ reload:
         }
         Key k;
         CHECK(to_key(kv, k));
+        strict_put = code->strict;
         int r = put_prop(b, k, v, &setter);
         CHECK(r >= 0);
         sp[-3] = v;
@@ -656,6 +680,10 @@ reload:
         }
         bool ok = true;
         if (b.t == T_OBJ) CHECK(delete_prop(as_obj(b), k, ok));
+        if (!ok && code->strict) {
+          throw_type("Cannot delete property '%s' of %s", inspect(key_value(k), 0).c_str(), inspect(b, 1).c_str());
+          goto do_throw;
+        }
         sp[-1] = Value::boolean(ok);
         break;
       }
@@ -672,6 +700,76 @@ reload:
         if (in.op == OP_GET_SUPER_METHOD) *sp++ = f->thisv;
         break;
       }
+
+      case OP_GET_SUPER_ELEM: {
+        Object* home = f->fn->home;
+        if (f->thisv.is_uninit()) {
+          tdz(*this, code, 0);
+          goto do_throw;
+        }
+        Key k;
+        CHECK(to_key(sp[-1], k));
+        Value out;
+        if (home && home->proto) CHECK(get_from(home->proto, k, f->thisv, out) >= 0);
+        sp[-1] = out;
+        break;
+      }
+      case OP_SET_SUPER:
+      case OP_SET_SUPER_ELEM: {
+        // [value] or [key, value]: a setter found from the home object's prototype runs on `this`; else `this` gets the value
+        Object* home = f->fn->home;
+        if (f->thisv.is_uninit()) {
+          tdz(*this, code, 0);
+          goto do_throw;
+        }
+        Key k;
+        Value v = sp[-1];
+        if (in.op == OP_SET_SUPER) k = key_atom(as_str(code->consts[in.a]));
+        else CHECK(to_key(sp[-2], k));
+        bool done = false;
+        for (Object* p = home ? home->proto : nullptr; p && !done; p = p->proto) {
+          Value cur;
+          std::uint8_t fl = 0;
+          int have = get_own(p, k, cur, &fl);
+          if (!have) continue;
+          done = true;
+          if (have == 2) {
+            Value fn = static_cast<Accessor*>(cur.p)->set, ignored;
+            if (is_callable(fn)) CHECK(call(fn, f->thisv, &v, 1, ignored));
+            else if (code->strict) {
+              throw_type("Cannot set a super property which has only a getter");
+              goto do_throw;
+            }
+          } else if (!(fl & P_WRITABLE)) {
+            if (code->strict) {
+              throw_type("Cannot assign to a read only super property");
+              goto do_throw;
+            }
+          } else {
+            done = false;
+            break;
+          }
+        }
+        if (!done) {
+          if (f->thisv.t == T_OBJ) {
+            Value cur;
+            std::uint8_t fl = 0;
+            int have = get_own(as_obj(f->thisv), k, cur, &fl);
+            if (have == 1 && (fl & P_WRITABLE)) CHECK(define_own(as_obj(f->thisv), k, v, fl));
+            else if (!have) CHECK(define_own(as_obj(f->thisv), k, v, P_ALL));
+            else if (code->strict) {
+              throw_type("Cannot assign to a read only property through super");
+              goto do_throw;
+            }
+          }
+        }
+        if (in.op == OP_SET_SUPER_ELEM) {
+          sp[-2] = v;
+          sp--;
+        }
+        break;
+      }
+      case OP_PUSH_NEW_TARGET: *sp++ = f->new_target; break;
 
       // ---- operators ----
       case OP_ADD:
@@ -1013,6 +1111,7 @@ reload:
         if (p->fkind == F_ARROW) {
           fn->bound_this = f->thisv;
           fn->home = f->fn->home;
+          if (!f->new_target.is_undefined()) fn->bound_args.push_back(f->new_target);
         }
         *sp++ = ov(fn);
         break;

@@ -18,10 +18,12 @@ struct Token {
   TK t = TK_EOF;
   int line = 0;
   bool nl = false;  // a line terminator came before this token
+  bool escaped = false;  // TK_ID written with a \u escape: never a keyword
   std::string text;  // TK_ID: the name (UTF-8); TK_PUNCT: the punctuator; TK_REGEX: the flags
   std::u16string str;  // TK_STR: the value; TK_REGEX: the pattern
   double num = 0;
   std::vector<std::u16string> strs;                // TK_TEMPLATE: the text parts
+  std::vector<std::u16string> raws;                // TK_TEMPLATE: the same as written (for a tag)
   std::vector<std::pair<std::string, int>> exprs;  // TK_TEMPLATE: each substitution's source and line
 };
 
@@ -278,8 +280,24 @@ struct Lexer {
       } else if (id_start(c) || c == '\\') {
         t.t = TK_ID;
         while (i < src.size() && (id_part(static_cast<unsigned char>(src[i])) || src[i] == '\\')) {
-          if (src[i] == '\\') return fail("Unicode escapes in identifiers are not supported");
+          if (src[i] == '\\') {
+            if (at(i + 1) != 'u') return fail("Invalid Unicode escape sequence");
+            i++;
+            std::u16string one;
+            escape(one);
+            if (!err.empty()) return;
+            t.text += utf16_to_utf8(one);
+            t.escaped = true;
+            continue;
+          }
           t.text.push_back(src[i++]);
+        }
+        if (t.escaped) {
+          static const char* const kw[] = {"break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "export",
+                                           "extends", "finally", "for", "function", "if", "import", "in", "instanceof", "new", "return", "super", "switch",
+                                           "this", "throw", "try", "typeof", "var", "void", "while", "with", "null", "true", "false", "enum"};
+          for (const char* k : kw)
+            if (t.text == k) return fail("Keyword must not contain escaped characters");
         }
       } else if (c == '"' || c == '\'') {
         t.t = TK_STR;
@@ -303,7 +321,16 @@ struct Lexer {
         t.t = TK_TEMPLATE;
         i++;
         std::u16string cur;
-        std::size_t b = i;
+        std::size_t b = i, raw0 = i;
+        auto raw = [&](std::size_t end) {
+          std::u16string r = utf8_to_utf16(src.substr(raw0, end - raw0));
+          for (std::size_t k = 0; k < r.size(); k++)  // CR LF and CR read as LF in the raw text too
+            if (r[k] == '\r') {
+              if (k + 1 < r.size() && r[k + 1] == '\n') r.erase(k, 1);
+              else r[k] = '\n';
+            }
+          t.raws.push_back(r);
+        };
         for (;;) {
           if (i >= src.size()) return fail("Unterminated template literal");
           char d = src[i];
@@ -316,6 +343,7 @@ struct Lexer {
           } else if (d == '$' && at(i + 1) == '{') {
             cur += utf8_to_utf16(src.substr(b, i - b));
             t.strs.push_back(cur);
+            raw(i);
             cur.clear();
             i += 2;
             std::size_t e = skip_substitution();
@@ -323,7 +351,7 @@ struct Lexer {
             for (std::size_t k = i; k < e && k < src.size(); k++)
               if (src[k] == '\n') line++;
             i = e + 1;
-            b = i;
+            b = raw0 = i;
           } else {
             if (d == '\n') line++;
             i++;
@@ -331,6 +359,7 @@ struct Lexer {
         }
         cur += utf8_to_utf16(src.substr(b, i - b));
         t.strs.push_back(cur);
+        raw(i);
         i++;
       } else if (c == '/' && regex_allowed()) {
         t.t = TK_REGEX;
@@ -390,7 +419,7 @@ struct Parser {
     if (p + 1 < toks.size()) p++;
   }
   bool is(const char* punct) { return tok().t == TK_PUNCT && tok().text == punct; }
-  bool is_kw(const char* kw) { return tok().t == TK_ID && tok().text == kw; }
+  bool is_kw(const char* kw) { return tok().t == TK_ID && !tok().escaped && tok().text == kw; }
   bool peek_is(const char* punct, std::size_t n = 1) { return peek(n).t == TK_PUNCT && peek(n).text == punct; }
   bool eat(const char* punct) {
     if (!is(punct)) return false;
@@ -506,7 +535,7 @@ struct Parser {
         next();
         return mk(N_EMPTY, line);
       }
-    } else if (t.t == TK_ID) {
+    } else if (t.t == TK_ID && !t.escaped) {
       const std::string& w = t.text;
       if (w == "var" || w == "const" || (w == "let" && (peek().t == TK_ID || peek_is("[") || peek_is("{")))) {
         Node* v = var_decl();
@@ -1108,8 +1137,10 @@ struct Parser {
         arguments(n);
         e = n;
       } else if (tok().t == TK_TEMPLATE) {
-        fail("Tagged templates are not supported");
-        break;
+        Node* n = mk(N_TAGGED, line);
+        n->a = e;
+        n->b = primary();
+        e = n;
       } else {
         break;
       }
@@ -1126,7 +1157,10 @@ struct Parser {
     Node* n = mk(N_NEW);
     next();
     if (is(".")) {
-      fail("new.target is not supported");
+      next();
+      if (!is_kw("target")) unexpected();
+      next();
+      n->t = N_NEWTARGET;
       return n;
     }
     Node* callee = is_kw("new") ? new_() : primary();
@@ -1159,6 +1193,7 @@ struct Parser {
       case TK_TEMPLATE: {
         Node* n = mk(N_TEMPLATE);
         n->strs = t.strs;
+        n->strs.insert(n->strs.end(), t.raws.begin(), t.raws.end());
         std::vector<std::pair<std::string, int>> exprs = t.exprs;
         next();
         for (auto& e : exprs) {

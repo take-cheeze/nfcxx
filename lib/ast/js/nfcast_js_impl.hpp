@@ -89,6 +89,9 @@ inline Object* as_obj(Value v) { return static_cast<Object*>(v.p); }
 // Array and arguments objects: dense elements, a hole is T_UNINIT.
 struct Array : Object {
   std::vector<Value> elems;
+  bool sparse = false;  // some index properties are in `props`: accessors, or data with attributes
+  bool frozen = false;  // Object.freeze: the elements and the length are read-only
+  bool sealed = false;  // Object.seal: the elements cannot be deleted
 };
 
 struct Wrapper : Object {  // Boolean, Number, String, Symbol objects
@@ -127,7 +130,7 @@ enum Op : std::uint8_t {
   X(GET_LOCAL) X(GET_CELL) X(SET_LOCAL) X(SET_CELL) X(INIT_LOCAL) X(INIT_CELL) X(INIT_SLOT) X(NEW_CELL) X(FRESH_CELL) X(NOP) \
   X(GET_UPVAL) X(SET_UPVAL) X(GET_GLOBAL) X(SET_GLOBAL) X(DEF_GLOBAL) X(DECL_GLOBAL) X(TYPEOF_GLOBAL)                       \
   X(GET_PROP) X(SET_PROP) X(GET_ELEM) X(SET_ELEM) X(GET_METHOD) X(GET_METHOD_ELEM) X(DELETE_PROP) X(DELETE_ELEM)            \
-  X(GET_SUPER) X(GET_SUPER_METHOD)                                                                                           \
+  X(GET_SUPER) X(GET_SUPER_METHOD) X(GET_SUPER_ELEM) X(SET_SUPER) X(SET_SUPER_ELEM) X(PUSH_NEW_TARGET) \
   X(ADD) X(SUB) X(MUL) X(DIV) X(MOD) X(POW) X(BAND) X(BOR) X(BXOR) X(SHL) X(SHR) X(USHR)                                    \
   X(EQ) X(NE) X(SEQ) X(SNE) X(LT) X(LE) X(GT) X(GE) X(IN) X(INSTANCEOF)                                                      \
   X(NOT) X(NEG) X(PLUS) X(BNOT) X(TYPEOF) X(INC) X(DEC) X(TONUM) X(TOSTR)                                                    \
@@ -175,6 +178,7 @@ struct FuncProto : GcObj {
 
 struct Function : Object {
   std::uint8_t fkind = F_NORMAL;
+  bool ctor = true;           // F_NATIVE: `new` may call it
   bool materialized = false;  // `length`, `name` and `prototype` are made at the first property operation on the function
   FuncProto* code = nullptr;
   std::vector<Cell*> upvals;
@@ -251,13 +255,18 @@ struct StateImpl {
   bool has_exc = false;
   Value exc;
   std::uint64_t rng = 0x2545f4914f6cdd1dull;  // Math.random
+  bool object_proto_indexed = false;  // Object.prototype or Array.prototype got an index property: holes may inherit
+  bool strict_put = false;  // set by strict code for one put_prop: a write that cannot be made throws
 
   // ---- intrinsics ----
   Object *global = nullptr, *object_proto = nullptr, *function_proto = nullptr, *array_proto = nullptr, *error_proto = nullptr,
          *string_proto = nullptr, *number_proto = nullptr, *boolean_proto = nullptr, *symbol_proto = nullptr,
          *map_proto = nullptr, *set_proto = nullptr, *iter_proto = nullptr;
   std::vector<std::pair<std::string, Object*>> error_protos;  // "TypeError" -> TypeError.prototype
-  Symbol* sym_iterator = nullptr;
+  Symbol *sym_iterator = nullptr, *sym_asyncIterator = nullptr, *sym_hasInstance = nullptr, *sym_toPrimitive = nullptr,
+         *sym_toStringTag = nullptr, *sym_species = nullptr, *sym_isConcatSpreadable = nullptr, *sym_unscopables = nullptr;
+  std::vector<std::pair<Str*, Symbol*>> sym_registry;  // Symbol.for
+  Object* generics = nullptr;  // the prelude's array methods for receivers that are not arrays
   Str *a_length, *a_prototype, *a_constructor, *a_name, *a_message, *a_stack, *a_toString, *a_valueOf, *a_next, *a_done,
       *a_value, *a_get, *a_set, *a_enumerable, *a_configurable, *a_writable, *a_empty, *a_undefined, *a_null, *a_true,
       *a_false, *a_object, *a_function, *a_number, *a_string, *a_boolean, *a_symbol, *a_callee, *a_toJSON, *a_proto,
@@ -380,11 +389,12 @@ struct StateImpl {
   void ensure_stack();
   // Calls FN on the C stack (a nested run): false when it threw.
   bool call(Value fn, Value thisv, const Value* args, int n, Value& out);
-  bool construct(Value fn, const Value* args, int n, Value& out);
+  bool construct(Value fn, const Value* args, int n, Value& out, Value new_target = Value::uninit());
   // The call at the top of the stack ([fn, this, args...]): a native runs at once, a closure gets a frame.
   bool do_call(int nargs, RetKind rk, bool construct, Value new_target, int aux = 0);
   bool run();
-  bool instance_of(Value v, Value ctor, bool& out);
+  // ORDINARY skips a Symbol.hasInstance method (it is what the default one runs).
+  bool instance_of(Value v, Value ctor, bool& out, bool ordinary = false);
 
   // ---- nfcast_js_lib.cpp ----
   void init_lib();
@@ -396,6 +406,11 @@ struct StateImpl {
 NRes fn_call(State& S, const CallArgs& a, void*);
 NRes fn_apply(State& S, const CallArgs& a, void*);
 
+// nfcast_js_more.cpp: Reflect, the symbol registry and well-known symbols, the URI functions.
+void init_lib_more(StateImpl& I);
+// Defines K on O from a property descriptor object. A change the object refuses throws a TypeError, or with REJECTED
+// given sets it and returns true.
+bool define_from_desc(StateImpl& I, Object* o, const Key& k, Value desc, bool* rejected);
 // nfcast_js_text.cpp: String, Number, Boolean, Symbol, Math and JSON.
 void init_lib_text(StateImpl& I);
 // The prototype of what a constructor native makes: `new.target.prototype` when it is an object (a subclass), else DFLT.

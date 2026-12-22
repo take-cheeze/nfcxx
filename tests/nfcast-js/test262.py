@@ -8,7 +8,7 @@ DRIVER is the built tests/nfcast-js/driver (NFCAST_JS_KEEP=dir tests/nfcast-js/r
 the share passing per directory; --out writes each file's verdict. A test that needs a host hook the driver has not
 ($262: realms, agents, detaching buffers) is listed apart, as not measurable. Not part of run.sh: test262 is not vendored.
 """
-import argparse, collections, json, os, re, subprocess, sys, tempfile
+import argparse, collections, json, os, re, resource, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 META = re.compile(r'/\*---(.*?)---\*/', re.S)
@@ -32,6 +32,10 @@ def meta_of(src):
         t = re.search(r'type:\s*(\w+)', neg.group(1))
         negative = t.group(1) if t else 'Error'
     return {'includes': items('includes'), 'flags': items('flags'), 'features': items('features'), 'negative': negative}
+
+
+def limit_memory():
+    resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))  # a test that allocates without end fails, not the machine
 
 
 def run_one(args):
@@ -58,7 +62,7 @@ def run_one(args):
         with os.fdopen(fd, 'w', encoding='utf-8', errors='surrogatepass') as f:
             f.write(text)
         try:
-            p = subprocess.run([driver, name], capture_output=True, timeout=timeout)
+            p = subprocess.run([driver, name], capture_output=True, timeout=timeout, preexec_fn=limit_memory)
         except subprocess.TimeoutExpired:
             return rel, 'fail', 'timeout'
         finally:

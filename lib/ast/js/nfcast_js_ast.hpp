@@ -30,6 +30,8 @@ enum NodeType : unsigned char {
   N_SEQ,       // k
   N_SPREAD,    // ...a
   N_OPTCHAIN,  // a: a chain holding an optional link: a null link makes the whole chain undefined
+  N_NEWTARGET, // new.target
+  N_TAGGED,    // a: the tag; b: N_TEMPLATE (strs: the cooked strings, then the raw ones)
   // statements
   N_VAR,       // op: 'v' (var), 'l' (let), 'c' (const); k: N_DECL
   N_DECL,      // a: target; b: init

@@ -144,6 +144,7 @@ Function* StateImpl::new_native(const char* name, NativeFn fn, int length, void*
   f->data = data;
   f->length = length;
   f->name = intern(utf8_to_utf16(name));
+  f->ctor = false;
   return f;
 }
 
@@ -245,6 +246,11 @@ void StateImpl::collect() {
                      number_proto, boolean_proto, symbol_proto,   map_proto,   set_proto,   iter_proto};
   for (Object* o : roots) mark_obj(o);
   for (auto& e : error_protos) mark_obj(e.second);
+  for (auto& e : sym_registry) {
+    mark_obj(e.first);
+    mark_obj(e.second);
+  }
+  mark_obj(generics);
   for (Value* p = stack; p && p < sp; p++) mark_value(*p);
   for (Frame* f = frames ? frames + 1 : nullptr; f && f <= fp; f++) {
     mark_obj(f->fn);
@@ -481,10 +487,10 @@ int StateImpl::get_own(Object* o, const Key& k, Value& out, std::uint8_t* flags)
       Array* a = static_cast<Array*>(o);
       if (k.index < a->elems.size() && !a->elems[k.index].is_uninit()) {
         out = a->elems[k.index];
-        if (flags) *flags = P_ALL;
+        if (flags) *flags = a->frozen ? P_ENUM : a->sealed ? P_ENUM | P_WRITABLE : P_ALL;
         return 1;
       }
-      return 0;
+      if (!a->sparse) return 0;
     }
     if (o->cls == C_STRING) {
       Str* s = as_str(static_cast<Wrapper*>(o)->prim);
@@ -497,7 +503,7 @@ int StateImpl::get_own(Object* o, const Key& k, Value& out, std::uint8_t* flags)
   } else if (k.atom == a_length) {
     if (o->cls == C_ARRAY) {
       out = Value::number(static_cast<double>(static_cast<Array*>(o)->elems.size()));
-      if (flags) *flags = P_WRITABLE;
+      if (flags) *flags = static_cast<Array*>(o)->frozen ? 0 : P_WRITABLE;
       return 1;
     }
     if (o->cls == C_STRING) {
@@ -600,7 +606,16 @@ static bool store_elem(StateImpl& I, Array* a, std::uint32_t i, Value v) {
   return true;
 }
 
+// A write that cannot be made: an error in strict code, nothing in sloppy code.
+static int refused(StateImpl& I, bool strict, const char* fmt, const Key& k) {
+  if (!strict) return 1;
+  I.throw_type(fmt, key_text(I, k).c_str());
+  return -1;
+}
+
 int StateImpl::put_prop(Value base, const Key& k, Value v, Value* setter) {
+  bool strict = strict_put;
+  strict_put = false;
   if (base.t != T_OBJ) {
     Object* o = proto_of(base);
     if (!o) {
@@ -612,23 +627,39 @@ int StateImpl::put_prop(Value base, const Key& k, Value v, Value* setter) {
       Prop* p = find_own(o, atom);
       if (p && (p->flags & P_ACCESSOR)) {
         Accessor* acc = static_cast<Accessor*>(p->v.p);
-        if (acc->set.is_undefined()) return 1;
+        if (acc->set.is_undefined()) return refused(*this, strict, "Cannot set property %s which has only a getter", k);
         Value fn = acc->set, ignored;
         return call(fn, base, &v, 1, ignored) ? 1 : -1;
       }
     }
-    return 1;  // a property set on a primitive is dropped
+    return refused(*this, strict, "Cannot create property '%s' on a primitive value", k);
   }
   Object* o = as_obj(base);
-  if (k.is_index && has_elems(o)) return store_elem(*this, static_cast<Array*>(o), k.index, v) ? 1 : -1;
-  if (!k.is_index && k.atom == a_length && o->cls == C_ARRAY) return set_array_length(static_cast<Array*>(o), v) ? 1 : -1;
+  if (has_elems(o)) {
+    Array* a = static_cast<Array*>(o);
+    if (k.is_index && !a->sparse) {
+      bool fresh = k.index >= a->elems.size() || a->elems[k.index].is_uninit();
+      if (a->frozen) return refused(*this, strict, "Cannot assign to read only property '%s' of object", k);
+      // A hole reads through the prototype chain: an inherited setter or read-only property decides the write.
+      bool plain = !fresh || !a->proto || ((a->proto == array_proto || a->proto == object_proto) && !static_cast<Array*>(array_proto)->sparse && !object_proto_indexed);
+      if (plain) {
+        if (fresh && !a->extensible) return refused(*this, strict, "Cannot add property %s, object is not extensible", k);
+        return store_elem(*this, a, k.index, v) ? 1 : -1;
+      }
+    } else if (!k.is_index && k.atom == a_length && o->cls == C_ARRAY) {
+      if (a->frozen) return refused(*this, strict, "Cannot assign to read only property '%s' of object", k);
+      return set_array_length(a, v) ? 1 : -1;
+    }
+  }
   GcObj* atom = k.is_index ? atom_of(k) : k.atom;
   for (Object* p = o; p; p = p->proto) {
-    Prop* pr = find_own(p, atom);
-    if (!pr) continue;
-    if (pr->flags & P_ACCESSOR) {
-      Accessor* acc = static_cast<Accessor*>(pr->v.p);
-      if (acc->set.is_undefined()) return 1;
+    Value cur;
+    std::uint8_t fl = 0;
+    int have = get_own(p, k, cur, &fl);
+    if (!have) continue;
+    if (have == 2) {
+      Accessor* acc = static_cast<Accessor*>(cur.p);
+      if (acc->set.is_undefined()) return refused(*this, strict, "Cannot set property %s which has only a getter", k);
       if (setter) {
         *setter = acc->set;
         return 2;
@@ -636,14 +667,28 @@ int StateImpl::put_prop(Value base, const Key& k, Value v, Value* setter) {
       Value fn = acc->set, ignored;
       return call(fn, base, &v, 1, ignored) ? 1 : -1;
     }
-    if (!(pr->flags & P_WRITABLE)) return 1;  // as sloppy code: a write to a read-only property is dropped
+    if (!(fl & P_WRITABLE)) return refused(*this, strict, "Cannot assign to read only property '%s' of object", k);
     if (p == o) {
-      pr->v = v;
-      return 1;
+      if (k.is_index && has_elems(o)) {
+        Array* a = static_cast<Array*>(o);
+        if (k.index < a->elems.size() && !a->elems[k.index].is_uninit()) {
+          a->elems[k.index] = v;
+          return 1;
+        }
+      }
+      Prop* pr = find_own(o, atom);
+      if (pr) {
+        pr->v = v;
+        return 1;
+      }
+      return 1;  // a String object's characters and length: not writable, caught above
     }
     break;
   }
-  if (o->extensible) add_prop(o, atom, v, P_ALL);
+  if (!o->extensible) return refused(*this, strict, "Cannot add property %s, object is not extensible", k);
+  if (k.is_index && has_elems(o)) return store_elem(*this, static_cast<Array*>(o), k.index, v) ? 1 : -1;
+  if (k.is_index && (o == object_proto || o == array_proto)) object_proto_indexed = true;
+  add_prop(o, atom, v, P_ALL);
   return 1;
 }
 
@@ -662,13 +707,27 @@ bool StateImpl::delete_prop(Object* o, const Key& k, bool& ok) {
   ok = true;
   if (k.is_index && has_elems(o)) {
     Array* a = static_cast<Array*>(o);
-    if (k.index < a->elems.size()) a->elems[k.index] = Value::uninit();
-    return true;
+    if (k.index < a->elems.size() && !a->elems[k.index].is_uninit()) {
+      if (a->frozen || (!a->extensible && a->sealed)) {
+        ok = false;
+        return true;
+      }
+      a->elems[k.index] = Value::uninit();
+      return true;
+    }
+    if (!a->sparse) return true;
   }
   GcObj* atom = k.is_index ? atom_of(k) : k.atom;
   if (o->cls == C_ARRAY && atom == a_length) {
     ok = false;
     return true;
+  }
+  if (o->cls == C_STRING) {
+    Value ignored;
+    if (get_own(o, k, ignored) && !find_own(o, atom)) {
+      ok = false;
+      return true;
+    }
   }
   Prop* p = find_own(o, atom);
   if (!p) return true;
@@ -682,10 +741,24 @@ bool StateImpl::delete_prop(Object* o, const Key& k, bool& ok) {
 
 bool StateImpl::define_own(Object* o, const Key& k, Value v, std::uint8_t flags) {
   if (k.is_index && has_elems(o)) {
-    if (flags & P_ACCESSOR) return throw_type("nfcast-js has no accessor elements on arrays");
-    return store_elem(*this, static_cast<Array*>(o), k.index, v);
+    Array* a = static_cast<Array*>(o);
+    if (flags == P_ALL && !a->sparse) return store_elem(*this, a, k.index, v);
+    // An element with attributes, or an accessor: kept as a property, with a hole in its place among the elements.
+    if (k.index >= a->elems.size()) {
+      if (!store_elem(*this, a, k.index, Value::uninit())) return false;
+    } else {
+      a->elems[k.index] = Value::uninit();
+    }
+    if (flags == P_ALL) {
+      remove_prop(a, atom_of(k));
+      a->elems[k.index] = v;
+      return true;
+    }
+    a->sparse = true;
+  } else if (!k.is_index && k.atom == a_length && o->cls == C_ARRAY) {
+    return set_array_length(static_cast<Array*>(o), v);
   }
-  if (!k.is_index && k.atom == a_length && o->cls == C_ARRAY) return set_array_length(static_cast<Array*>(o), v);
+  if (k.is_index && (o == object_proto || o == array_proto)) object_proto_indexed = true;
   GcObj* atom = k.is_index ? atom_of(k) : k.atom;
   Prop* p = find_own(o, atom);
   if (p) {
@@ -756,6 +829,15 @@ bool StateImpl::truthy(Value v) {
 bool StateImpl::to_primitive(Value v, int hint, Value& out) {
   if (v.t != T_OBJ) {
     out = v;
+    return true;
+  }
+  Value exotic;
+  if (!get(v, sym_toPrimitive, exotic)) return false;
+  if (!exotic.is_nullish()) {
+    if (!is_callable(exotic)) return throw_type("Symbol.toPrimitive is not a function");
+    Value h = sv(hint == 1 ? a_number : hint == 2 ? a_string : intern_ascii("default"));
+    if (!call(exotic, v, &h, 1, out)) return false;
+    if (out.t == T_OBJ) return throw_type("Cannot convert object to primitive value");
     return true;
   }
   Str* order[2] = {hint == 2 ? a_toString : a_valueOf, hint == 2 ? a_valueOf : a_toString};
@@ -1305,7 +1387,9 @@ Value State::array(const std::vector<Value>& items) {
   return ov(a);
 }
 Value State::native(std::string_view name, NativeFn fn, void* data, int length) {
-  return ov(I->new_native(std::string(name).c_str(), fn, length, data));
+  Function* f = I->new_native(std::string(name).c_str(), fn, length, data);
+  f->ctor = true;  // a host's native may be a constructor: it sees CallArgs::new_target
+  return ov(f);
 }
 Value State::host_object(HostClass* cls, void* data) {
   HostObj* h = new HostObj;

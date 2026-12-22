@@ -317,12 +317,12 @@ struct Compiler {
     switch (in.op) {
       case OP_PUSH_CONST: case OP_PUSH_INT: case OP_PUSH_UNDEF: case OP_PUSH_NULL: case OP_PUSH_TRUE: case OP_PUSH_FALSE:
       case OP_PUSH_THIS: case OP_DUP: case OP_GET_LOCAL: case OP_GET_CELL: case OP_GET_UPVAL: case OP_GET_GLOBAL:
-      case OP_TYPEOF_GLOBAL: case OP_GET_METHOD: case OP_GET_SUPER: case OP_NEW_OBJECT: case OP_CLOSURE:
+      case OP_TYPEOF_GLOBAL: case OP_GET_METHOD: case OP_GET_SUPER: case OP_NEW_OBJECT: case OP_CLOSURE: case OP_PUSH_NEW_TARGET:
         fall = 1;
         break;
       case OP_DUP2: case OP_GET_SUPER_METHOD: fall = 2; break;
       case OP_POP: case OP_INIT_LOCAL: case OP_INIT_CELL: case OP_DEF_GLOBAL: case OP_SET_PROP: case OP_GET_ELEM:
-      case OP_DELETE_ELEM: case OP_ARRAY_PUSH: case OP_ARRAY_SPREAD: case OP_INIT_PROP: case OP_OBJ_SPREAD: case OP_SET_PROTO:
+      case OP_DELETE_ELEM: case OP_SET_SUPER_ELEM: case OP_ARRAY_PUSH: case OP_ARRAY_SPREAD: case OP_INIT_PROP: case OP_OBJ_SPREAD: case OP_SET_PROTO:
       case OP_OBJ_REST:
         fall = -1;
         break;
@@ -1227,6 +1227,10 @@ struct Compiler {
         }
         if (c->t == N_MEMBER && c->a->t == N_SUPER) {
           emit(OP_GET_SUPER_METHOD, konst(c->s));
+        } else if (c->t == N_INDEX && c->a->t == N_SUPER) {
+          expr(c->b);
+          emit(OP_GET_SUPER_ELEM);
+          emit(OP_PUSH_THIS);
         } else if (c->t == N_MEMBER) {
           expr(c->a);
           if (c->flags & 1) opt_jump(0);
@@ -1266,7 +1270,11 @@ struct Compiler {
         emit(OP_GET_PROP, konst(n->s));
         break;
       case N_INDEX:
-        if (n->a->t == N_SUPER) return fail("Computed super properties are not supported", n->line);
+        if (n->a->t == N_SUPER) {
+          expr(n->b);
+          emit(OP_GET_SUPER_ELEM);
+          break;
+        }
         expr(n->a);
         if (n->flags & 1) opt_jump(0);
         expr(n->b);
@@ -1287,6 +1295,40 @@ struct Compiler {
         patch_to(js, here());
         break;
       }
+      case N_NEWTARGET: emit(OP_PUSH_NEW_TARGET); break;
+      case N_TAGGED: {
+        Node* c = n->a;
+        if (c->t == N_MEMBER && c->a->t == N_SUPER) {
+          emit(OP_GET_SUPER_METHOD, konst(c->s));
+        } else if (c->t == N_MEMBER) {
+          expr(c->a);
+          emit(OP_GET_METHOD, konst(c->s));
+        } else if (c->t == N_INDEX && c->a->t != N_SUPER) {
+          expr(c->a);
+          expr(c->b);
+          emit(OP_GET_METHOD_ELEM);
+        } else {
+          expr(c);
+          emit(OP_PUSH_UNDEF);
+        }
+        // The template object is made once per site: the frozen cooked strings, with the raw ones as `raw`.
+        std::size_t count = n->b->k.size() + 1;
+        Array* cooked = I.new_array();
+        Array* raw = I.new_array();
+        for (std::size_t i = 0; i < count; i++) {
+          cooked->elems.push_back(sv(I.intern(n->b->strs[i])));
+          raw->elems.push_back(sv(I.intern(n->b->strs[count + i])));
+        }
+        cooked->frozen = raw->frozen = true;
+        cooked->extensible = raw->extensible = false;
+        I.add_prop(cooked, I.intern_ascii("raw"), ov(raw), 0);
+        fs->p->consts.push_back(ov(cooked));
+        emit(OP_PUSH_CONST, static_cast<int>(fs->p->consts.size()) - 1);
+        for (Node* e : n->b->k) expr(e);
+        line = n->line;
+        emit(OP_CALL, static_cast<int>(n->b->k.size()) + 1, callee_text(c));
+        break;
+      }
       case N_SPREAD: fail("Unexpected spread", n->line); break;
       default: fail("internal: unexpected expression node", n->line);
     }
@@ -1295,7 +1337,18 @@ struct Compiler {
   void assignment(Node* n) {
     Node* t = n->a;
     int op = n->op;
-    if ((t->t == N_MEMBER || t->t == N_INDEX) && t->a->t == N_SUPER) return fail("Assignment to a super property is not supported", n->line);
+    if ((t->t == N_MEMBER || t->t == N_INDEX) && t->a->t == N_SUPER) {
+      if (op != 0) return fail("Compound assignment to a super property is not supported", n->line);
+      if (t->t == N_MEMBER) {
+        expr(n->b);
+        emit(OP_SET_SUPER, konst(t->s));
+      } else {
+        expr(t->b);
+        expr(n->b);
+        emit(OP_SET_SUPER_ELEM);
+      }
+      return;
+    }
     if (op == 0) {
       switch (t->t) {
         case N_IDENT:
