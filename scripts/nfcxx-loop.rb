@@ -340,7 +340,7 @@ def run_loop(args, state, ld_available)
       state.pie_opts << "--c_to_obj_option" << "-fPIE"
     elsif a == "-pie"
       state.pie_opts << "--c_to_obj_option" << "-pie"
-    elsif a == "-flto" || starts_with?(a, "-flto=") || a == "-fno-lto"
+    elsif a == "-flto" || starts_with?(a, "-flto=") || a == "-fno-lto" || a == "-ffat-lto-objects" || a == "-fno-fat-lto-objects"
       nil # link-time optimization: the driver exported it as NFCXX_LTO (scripts/nfcxx.rb), which scripts/gcc-cc.rb reads
     elsif a == "-ffunction-sections" || a == "-fdata-sections"
       # a section per function or object (CMake builds with --gc-sections): an option of the C compile of the gcc

@@ -15,6 +15,8 @@ require_relative "pathb-lto-merge"
 module PathbLtoStub
   module_function
 
+  NEEDS_FLTO = "__nfcxx_slim_object_link_with_flto"
+
   def sym(quoted)
     quoted   # the IR quotes names as the assembler does
   end
@@ -130,7 +132,10 @@ module PathbLtoStub
       text << "\t.weak #{sym(name)}\n" if weak_decl[name]
       text << "\tmovq #{sym(name)}@#{thread[name] ? "gottpoff" : "GOTPCREL"}(%rip), %rax\n"
     end
-    s << "\t.text\n" << text << "\tret\n" unless text.empty?
+    # A slim object linked as it is would give a program of empty functions. This symbol, which nothing defines, makes such
+    # a link fail by name; scripts/pathb-lto.rb defines it for the one link it runs on the slim objects themselves.
+    text << "\tmovq #{NEEDS_FLTO}@GOTPCREL(%rip), %rax\n"
+    s << "\t.text\n" << text << "\tret\n"
     s << "\t.data\n" << data unless data.empty?
     s << "\t.section .tdata,\"awT\",@progbits\n" << tdata unless tdata.empty?
     s << "\t.section .note.GNU-stack,\"\",@progbits\n"

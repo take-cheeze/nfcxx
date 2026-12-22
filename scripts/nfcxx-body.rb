@@ -1036,6 +1036,7 @@ module NfcxxBody
     out, err, st = capture(*program_cmd("pathb-lto.rb"), "--dir=#{File.join(tmp, "lto")}", "--", *list, env: @env)
     $stderr.write(err)
     trace_end(t, "link-time optimization", "pathb")
+    raise Exit.new(1) if st == 1   # a slim object (-fno-fat-lto-objects) whose IR did not compile: no code to link
     st == 0 && !out.empty? ? out.split("\n") : list
   end
 

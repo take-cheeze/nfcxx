@@ -656,7 +656,7 @@ class Plan
       elsif a == "-fPIE" || a == "-fpie" then @pie_opts.push("--c_to_obj_option", "-fPIE")
       # section per function or object (CMake builds with --gc-sections): an option of the C compile, which eccp
       # does not know
-      elsif a == "-flto" || a.start_with?("-flto=") || a == "-fno-lto" then nil # NFCXX_LTO (scripts/nfcxx.rb, scripts/gcc-cc.rb)
+      elsif a == "-flto" || a.start_with?("-flto=") || a == "-fno-lto" || a == "-ffat-lto-objects" || a == "-fno-fat-lto-objects" then nil # NFCXX_LTO (scripts/nfcxx.rb, scripts/gcc-cc.rb)
       elsif a == "-ffunction-sections" || a == "-fdata-sections" then @pie_opts.push("--c_to_obj_option", a)
       elsif a == "-pie" then @pie_opts.push("--c_to_obj_option", "-pie")
       elsif a.start_with?("-Wl,") then @files << a

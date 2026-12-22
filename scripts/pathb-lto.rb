@@ -14,7 +14,8 @@
 #     ones the trace names: objects, archives, shared libraries, the C library and the start files.
 # Everything else is printed as given. When the merge refuses, or the merged module does not compile, the command is the one
 # given and a message on standard error says why: the objects are complete objects.
-# Exit status: 0, or 2 for a usage error. NFCXX_LTO_VERBOSE=1: what was merged, left and made internal, on standard error.
+# Exit status: 0; 1 when a slim object's IR did not compile (it has no code, so there is no link to fall back to); 2 for a
+# usage error. NFCXX_LTO_VERBOSE=1: what was merged, left and made internal, on standard error.
 # NFCXX_LTO_INTERNALIZE=0: no definition is made internal. NFCXX_LTO_KEEP=DIR: the merged IR and assembly are kept there.
 require "rbconfig"
 require "open3"
@@ -163,8 +164,8 @@ module PathbLto
     nil
   end
 
-  # Run the link once into DIR with a map and --trace. Returns [files the linker read, {archive => [member, ...]}], or nil when
-  # that link fails (the real link then reports why).
+  # Run the link once into DIR with a map and --trace. Returns [files the linker read, {archive => [member, ...]}, {path of a
+  # file taken as an archive member => true}], or nil when that link fails (the real link then reports why).
   def trace_link(cmd, dir)
     map = File.join(dir, "trace.map")
     out_at = cmd.index("-o")
@@ -172,7 +173,8 @@ module PathbLto
     if out_at then probe[out_at + 1] = File.join(dir, "trace.out")
     else probe.push("-o", File.join(dir, "trace.out"))
     end
-    text, st = Open3.capture2e(*probe, "-Wl,--trace", "-Wl,-Map=#{map}")
+    # (--defsym: the symbol that keeps a slim object from being linked as it is, scripts/pathb-lto-stub.rb)
+    text, st = Open3.capture2e(*probe, "-Wl,--trace", "-Wl,-Map=#{map}", "-Wl,--defsym=__nfcxx_slim_object_link_with_flto=0")
     return nil unless st.success? && File.file?(map)
     files = {}
     text.each_line do |l|
@@ -185,7 +187,13 @@ module PathbLto
       next unless File.file?(ar)
       (taken[real(ar)] ||= {})[member] = true
     end
-    [files.keys, taken.transform_values(&:keys)]
+    # a thin archive's member is listed by its own path, in the first section of the map
+    included = {}
+    File.binread(map)[/^Archive member included.*?\n\n(.*?)\n\n/m, 1].to_s.each_line do |l|
+      path = l[/\A\S+/]
+      included[real(path)] = true if path && File.file?(path)
+    end
+    [files.keys, taken.transform_values(&:keys), included]
   rescue SystemCallError
     nil
   end
@@ -258,7 +266,7 @@ module PathbLto
 
     traced = trace_link(cmd, dir)
     note("the link with a map did not succeed: archives are not looked into and nothing is made internal") unless traced
-    files, taken = traced || [[], {}]
+    files, taken, included = traced || [[], {}, {}]
     # the archive members this link takes that carry IR
     by_archive = {}
     cmd.each_with_index { |a, i| by_archive[real(a)] ||= i if archives.include?(i) }
@@ -269,6 +277,11 @@ module PathbLto
       next unless found.size == 1 && !by_archive.key?(found[0])
       by_archive[found[0]] = i
       archives << i
+    end
+    by_archive.each_key do |ar|
+      next unless File.binread(ar, 8) == "!<thin>\n"
+      names = (ar_members(ar) || []).map(&:first).select { |m| included[real(File.expand_path(m, File.dirname(ar)))] }
+      taken[ar] = names unless names.empty?
     end
     tables = {}
     taken.each do |ar, members|
@@ -310,7 +323,10 @@ module PathbLto
         skip = {}
         own = {}
         set.each do |u|
-          if u.member then (skip[u.member[0]] ||= {})[File.basename(u.member[1])] = true
+          if u.member
+            (skip[u.member[0]] ||= {})[File.basename(u.member[1])] = true
+            # (a thin archive's member is a file of the trace itself)
+            own[real(File.expand_path(u.member[1], File.dirname(u.member[0])))] = true if tables[u.member[0]].any? { |e| e[1].nil? }
           else own[u.owner[0]] = true
           end
         end
@@ -396,7 +412,7 @@ module PathbLto
         note(u.joined ? "#{u.label}: merged" : "#{u.label}: #{u.slim ? "compiled alone" : "left as it is"} (#{u.why})")
       end
     end
-    return cmd if failed
+    return nil if failed   # a slim unit has no code: there is nothing to link in its place
 
     all = groups.values.flatten
     # a file whose units are all in the link by other objects now is gone from the command
@@ -443,7 +459,9 @@ module PathbLto
       warn("usage: pathb-lto.rb --dir=TMP [--] LINK-COMMAND...")
       return 2
     end
-    rewrite(args, dir).each { |a| $stdout.write(a, "\n") }
+    out = rewrite(args, dir)
+    return 1 unless out
+    out.each { |a| $stdout.write(a, "\n") }
     0
   end
 end

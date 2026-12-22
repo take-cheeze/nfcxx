@@ -165,6 +165,7 @@ def run_command(env, argv, out: nil)
      argv.any? { |a| a.end_with?(".o", ".a") }
     lto_dir = Dir.mktmpdir("nfcxx-lto")
     text, st = Open3.capture2(env, RbConfig.ruby, File.join(__dir__, "pathb-lto.rb"), "--dir=#{lto_dir}", "--", *argv)
+    return 1 if st.exitstatus == 1   # a slim object (-fno-fat-lto-objects) whose IR did not compile: no code to link
     argv = text.split("\n") if st.success? && !text.empty?
   end
   pid = Process.spawn(env, [argv[0], argv[0]], *argv[1..], **opts)

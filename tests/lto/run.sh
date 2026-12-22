@@ -8,7 +8,8 @@
 #     Also: the objects link without -flto, -fno-lto, units with other code options, an archive (its members that the link
 #     takes are merged, the others are not), definitions made internal in a program and not with -rdynamic or when another
 #     file names them, -g, AddressSanitizer and GNU vector helpers, and a merged module that does not compile (the link then
-#     takes the objects as they are).
+#     takes the objects as they are). Slim objects (-fno-fat-lto-objects), an object joined by ld -r, a thin archive.
+#   - the gcc backend: nfcxx and nfcc -flto give gcc's own link-time optimization.
 cd "$(dirname "$0")/../.."
 root=$PWD
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
@@ -104,6 +105,33 @@ if out=$("$nfcc" -O2 -flto -c "$s/c1.c" -o c1.o 2>&1 && "$nfcc" -O2 -flto -c "$s
      grep -q 'libc2.a(c2.o): merged' <<<"$out" && [ "$(calls c-l main twice)" = 0 ]; then
     ok "C: the same archive through -l"
   else bad "C: an archive through -l" "$out"; fi
+  # an object that ld -r joined from two units, and a thin archive (its member is a file of its own)
+  if ld -r c1.o c2.o -o c12.o && out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto c12.o c3.o -o c-r 2>&1) && [ "$(./c-r)" = "c1 8 101 7" ] &&
+     grep -q 'c12.o\[2\]: merged' <<<"$out" && [ "$(calls c-r main twice)" = 0 ]; then ok "C: an object joined by ld -r has its two units merged"
+  else bad "C: an ld -r object" "$out"; fi
+  if rm -f thin.a && ar rcsT thin.a c2.o && out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto c1.o c3.o thin.a -o c-thin 2>&1) && [ "$(./c-thin)" = "c1 8 101 7" ] &&
+     grep -q 'thin.a(c2.o): merged' <<<"$out" && [ "$(calls c-thin main twice)" = 0 ]; then ok "C: a thin archive's member is merged"
+  else bad "C: a thin archive" "$out"; fi
+  # slim objects (-fno-fat-lto-objects): the IR and the unit's symbols, no code; the link compiles them, merged or alone
+  if out=$("$nfcc" -O2 -flto -fno-fat-lto-objects -c "$s/c1.c" -o s1.o 2>&1 && "$nfcc" -O2 -flto -fno-fat-lto-objects -c "$s/c2.c" -o s2.o 2>&1) &&
+     has_ir s1.o && nm s1.o | grep -q ' T main$' && nm s1.o | grep -q ' U twice$' && [ "$(size s1.o | awk 'NR == 2 { print $1 }')" -lt 64 ]; then
+    ok "C: -fno-fat-lto-objects writes the IR and the unit's symbols, and no code"
+    if out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto s1.o s2.o c3.o -o c-slim 2>&1) && [ "$(./c-slim)" = "c1 8 101 7" ] && grep -q 's2.o: merged' <<<"$out" &&
+       [ "$(calls c-slim main twice)" = 0 ] && cmp -s c-slim c-lto; then ok "C: slim objects link to the program the fat ones give"
+    else bad "C: slim objects" "$out"; fi
+    if "$nfcc" -O2 -flto -fno-fat-lto-objects -fPIC -c "$s/c2.c" -o s2p.o 2>/dev/null && out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto s1.o s2p.o c3.o -o c-slim1 2>&1) &&
+       [ "$(./c-slim1)" = "c1 8 101 7" ] && grep -q 's2p.o: compiled alone' <<<"$out"; then ok "C: a slim object that cannot be merged is compiled alone at the link"
+    else bad "C: a slim object alone" "$out"; fi
+    if rm -f libs2.a && ar rcs libs2.a s2.o && out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto s1.o c3.o libs2.a -o c-slima 2>&1) && [ "$(./c-slima)" = "c1 8 101 7" ] &&
+       grep -q 'libs2.a(s2.o): merged' <<<"$out"; then ok "C: a slim object in an archive"
+    else bad "C: a slim object in an archive" "$out"; fi
+    if out=$("$nfcc" s1.o s2.o c3.o -o c-slimn 2>&1); then bad "C: slim objects linked without -flto" "the link succeeded"
+    elif grep -q '__nfcxx_slim_object_link_with_flto' <<<"$out"; then ok "C: slim objects do not link without -flto"
+    else bad "C: slim objects linked without -flto" "$out"; fi
+    if out=$(NFCXX_PATHB_CC=false "$nfcc" -flto s1.o s2.o c3.o -o c-slimf 2>&1); then bad "C: slim objects whose IR does not compile" "the link succeeded"
+    elif grep -q 'the object has no code' <<<"$out"; then ok "C: slim objects whose IR does not compile: the link fails and says why"
+    else bad "C: slim objects whose IR does not compile" "$out"; fi
+  else bad "C: -fno-fat-lto-objects" "$out $(nm s1.o 2>&1 | head -5)"; fi
   if out=$(NFCXX_PATHB_CC=false "$nfcc" -flto c1.o c2.o c3.o -o c-fb 2>&1) && [ "$(./c-fb)" = "c1 8 101 7" ] && grep -q 'did not compile' <<<"$out"; then
     ok "C: a merged module that does not compile: a message, and the link of the objects as they are"
   else bad "C: the fallback" "$out"; fi
@@ -163,6 +191,11 @@ if [ -x "$root/build/edg/bin/eccp" ] && ! cc --version 2>/dev/null | grep -qi cl
       ok "gcc backend: -fno-lto links the same objects by their own code"
     else bad "gcc backend: -fno-lto link" "$out"; fi
   else bad "gcc backend: -flto compile" "$out"; fi
+  # nfcc: the C is gcc's own, and so is the option
+  if out=$("$nfcc" -O2 -flto -c "$s/c1.c" -o gc1.o 2>&1 && "$nfcc" -O2 -flto -c "$s/c2.c" -o gc2.o 2>&1 && "$nfcc" -O2 -c "$s/c3.c" -o gc3.o 2>&1) &&
+     readelf -SW gc1.o | grep -q '\.gnu\.lto_' && out=$("$nfcc" -flto gc1.o gc2.o gc3.o -o gc-lto 2>&1) && [ "$(./gc-lto)" = "c1 8 101 7" ] &&
+     ! nm gc-lto | grep -q ' T twice$'; then ok "gcc backend: nfcc -flto is gcc's link-time optimization"
+  else bad "gcc backend: nfcc -flto" "$out"; fi
 else
   echo "skip the gcc backend: no eccp, or cc is clang"
 fi

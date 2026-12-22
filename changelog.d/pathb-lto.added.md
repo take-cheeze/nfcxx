@@ -8,3 +8,6 @@
   units with GNU vector helpers carry their IR too. `--freestanding` links take the step as well.
 - gcc backend: `nfcxx --backend=gcc -flto` is gcc's link-time optimization of the generated C (it failed with "eccp: unknown
   option: -flto"): the objects carry gcc's intermediate code with the COMDAT symbols weak, and the link gets `-flto=auto`.
+- Path B `-flto`: `-fno-fat-lto-objects` writes slim objects, the unit's IR and symbols and no code, in about a tenth of a
+  compile's time; the link compiles them (and fails by name when it is not a `-flto` link). An object that `ld -r` joined
+  from several units and a thin archive's members are merged too. `nfcc -flto` on the gcc backend is gcc's own.
