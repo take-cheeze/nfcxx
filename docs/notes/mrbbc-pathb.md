@@ -4629,7 +4629,7 @@ that holds no value (not yet defined, or false) takes the lookup, so a NameError
 slot of `A::B` when the receiver is the constant of a class or module the program defines only by `class`/`module`
 (`mcnst_static_def`). A name some site defines at a place the lowering does not know (`A::B = v`, a `class << x` body), a
 constant an ancestor may give and a core constant stay on the constant cache, and so does every `A::B` in a program that calls
-`private_constant` (which makes it raise). A program that calls `const_set`, `remove_const`, `const_get`, `autoload` or `eval`, or
+`private_constant` (which makes it raise). A program that calls `const_set`, `remove_const`, `const_get` or `autoload`, or
 defines `const_missing`, has no slots. The slots are no roots (the class's constant list keeps the value), so a moving collector
 (`MRBBC_GC_MMTK`, which needs `--no-static-const`) and the 16-byte layout have none; neither has `--strip-symtab`, the lowerer's
 own default (bc2cpp passes `--sym-names`).
@@ -4650,7 +4650,7 @@ that calls `private_constant`. A core or host constant that exists at the start 
 (`--closed-native=FILE`, "NAME" or "NAME PATH" such as `Rect RGSS::Rect`; the members of those and of the program's classes the
 program does not define are too); the host's constants set before the entry runs (`--closed-host=FILE`) are read once at the start
 of `RPG2k#initialize`. A constant of a `class << x` body is `Outer::<<::NAME` and read in its scopes. A program that calls
-`const_set`, `remove_const`, `const_get`, `autoload` or `eval`, or defines `const_missing`, has no closed constants.
+`const_set`, `remove_const`, `const_get` or `autoload`, or defines `const_missing`, has no closed constants.
 `--static-const-report` counts the reads by outcome and lists the
 names that stay lookups. Not valid where a read before an `include` or a definition in a method must raise.
 
@@ -5409,7 +5409,8 @@ paths make it about ten times faster (CRuby with its JIT off runs about 60):
   epoch then and a pointer to the runtime's epoch. An ivar node stays on its list until a collection frees it, and every
   collection bumps the epoch, which the cell must match. In the word layouts a read checks the cell in the lowered code
   itself (`emit_getiv`: self's word, a nonzero epoch equal to the runtime's, then the node's value) and calls only on a
-  miss; `mrbrt.c` checks at compile time the offsets that code assumes.
+  miss; `mrbrt.c` checks at compile time the offsets that code assumes. A miss first tries the slot the last object had the
+  name in (`ivar_ic_slot`), which holds when the object's own class has that name there.
 - Each method send site that looks a program method up by name (`mrbbc_find`, `mrbbc_find_send`, `mrbbc_find_any`) has an
   inline cache too (`mrbbc_find_ic`, a 48-byte cell): the receiver it was filled for, and for an object with no
   singleton methods or extended modules its class, with the method found, under the method epoch. A hit checks the

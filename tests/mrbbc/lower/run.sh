@@ -915,6 +915,41 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ include_nested_ambiguous == $MRBBC_LOWER
   fi
 fi
 
+# --module-natives: a send on the constant module calls the host's entry, also where the escape plan watches an argument (seek's
+# parameters) and with a literal alias_method in the program; not when the program gives the module a method of the name.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ module_natives == $MRBBC_LOWER_ONLY ]]; then
+  echo "Mod seek mod_seek 2" > "$work/module_natives.txt"
+  cat > "$work/module_natives.rb" <<'RUBY'
+module Mod
+  class List
+    def initialize(s)
+      @s = s
+    end
+
+    def seek(codes)
+      Mod.seek(@s, codes)
+    end
+
+    def one
+      1
+    end
+    alias_method :uno, :one
+  end
+end
+Mod::List.new("a").seek([1])
+RUBY
+  { cat "$work/module_natives.rb"; printf 'module Mod\n  def self.seek(a, b)\n    2\n  end\nend\n'; } > "$work/module_natives_own.rb"
+  for want in "module_natives yes" "module_natives_own no"; do
+    name=${want% *}
+    mrbc -o "$work/$name.rite" "$work/$name.rb" > /dev/null 2>&1
+    got=$("$work/lower" --value="$VALUE" --native-method=seek --module-natives="$work/module_natives.txt" "$work/$name.rite" 2> /dev/null | grep -q 'nfcx_modfn_mod_seek' && echo yes || echo no)
+    if [ "$got" != "${want#* }" ]; then
+      echo "FAIL $name: calls the host's entry: $got (${want#* } expected)"
+      fail=1
+    fi
+  done
+fi
+
 # A constant the program assigns (M2 = M) named as an ancestor (include M2, class K2 < B) makes the ancestors unknown: the
 # name of the ancestor is not the name of the module it holds, so the ancestor check by name cannot see it (the census's
 # ancestors_unknown=1). Without that, a read of X through the ancestors binds the top-level X (const_alias_ancestor.rb).

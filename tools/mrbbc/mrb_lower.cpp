@@ -5304,8 +5304,11 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     }
     // an alias_method of two names on a receiver that is not a pattern (mrbbc_mod_op: a singleton class value's): the new name is
     // known at run time, so a call of a name no def has is looked up at run time (as singleton_alias_dyn's are)
-    if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND) && in.args[2] == 2 && sym_at(irep, in.args[1], in.pc) == "alias_method")
-      sh.singleton_alias_dyn = sh.dyn_names = true;
+    // (two literal names on self are in sh.aliases, above)
+    if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND) && in.args[2] == 2 && sym_at(irep, in.args[1], in.pc) == "alias_method") {
+      std::string fresh, old;
+      if (!alias_method_names(irep, insns, i, fresh, old)) sh.singleton_alias_dyn = sh.dyn_names = true;
+    }
     // Struct.new of literal member names: each member is a reader and a writer, accessors of method numbers fixed here
     // (the call defines them, see lower_send)
     int scl = -1;
@@ -5916,8 +5919,11 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
   if (ids.empty() && !sh.singleton_alias_dyn) return false;
   std::sort(ids.begin(), ids.end());
   ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  // the new of a class not proved may run any initialize of the program: past a few, their branches at every such site are
+  // most of a large program's code, and the dispatcher searches the same numbers
+  const bool many_inits = name == "initialize" && ids.size() > 16 && pb == nullptr && va == nullptr && !g_module_mode;
     // (an alias_method of names known at run time may make any number the name's: the number found is called as it is)
-    if ((g_shared_dispatch && ids.size() > 1) || sh.singleton_alias_dyn) {
+    if ((g_shared_dispatch && ids.size() > 1) || sh.singleton_alias_dyn || many_inits) {
       sh.user_call_kw = true;
       const std::string ok = c.fresh();
       c.line("(let " + ok + " bool (lt.s int (const int -1) " + id + "))");
@@ -7059,7 +7065,8 @@ struct ConstCensus {
 
 // STATIC_CONST: a slot (mrbbc_getconst_ds) for each constant the Lexical and Top reads of the program's bodies resolve to, in the
 // order they are first read. Off for a program that can change a constant other than by a CLASS, MODULE, SETCONST or SETMCNST
-// site, or hand a lookup to a hook (const_missing).
+// site, or hand a lookup to a hook (const_missing). An eval of a String is no such change: it raises (mrbbc_eval_string) or is
+// the program's or the host's own method (MV::JS.eval).
 // the slot of constant `def`, made at its first use (-1: none: the list --static-const-only names does not have it, or the slots are full)
 int cslot_make(Shared &sh, const std::string &def) {
   const auto it = sh.cslot_id.find(def);
@@ -7074,7 +7081,7 @@ int cslot_make(Shared &sh, const std::string &def) {
 void static_const_prepare(Shared &sh, const mrb::Irep &root) {
   sh.cslot_id.clear();
   if (!g_static_const || g_module_mode || g_strip_symtab || !word_layout()) return;
-  static const std::set<std::string> banned = {"const_set", "remove_const", "const_missing", "autoload", "const_get", "eval"};
+  static const std::set<std::string> banned = {"const_set", "remove_const", "const_missing", "autoload", "const_get"};
   for (const char *hook : {"const_missing", "remove_const", "const_set"}) {
     if (sh.defined.count(hook) != 0 || sh.in_class.count(hook) != 0 || sh.top.count(hook) != 0) {
       std::fprintf(stderr, "static_const: off (the program defines %s)\n", hook);
@@ -7293,7 +7300,7 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
   sh.super_of.clear();
   sh.incs_of.clear();
   if (g_module_mode || !word_layout() || g_rc_counts) return;
-  static const std::set<std::string> banned = {"const_set", "remove_const", "const_missing", "autoload", "const_get", "eval"};
+  static const std::set<std::string> banned = {"const_set", "remove_const", "const_missing", "autoload", "const_get"};
   for (const char *hook : {"const_missing", "remove_const", "const_set"}) {
     if (sh.defined.count(hook) != 0 || sh.in_class.count(hook) != 0 || sh.top.count(hook) != 0) {
       std::fprintf(stderr, "closed_consts: off (the program defines %s)\n", hook);
@@ -7905,7 +7912,8 @@ bool file_io_read(const std::string &name) {
 //  - the name has no other definition: methods_named, a run-time attr (dyn_*) and define_method (dm_id) give one number;
 //  - no class or module of the same last name may be a subclass or include point (direct_no_subclass): a superclass
 //    expression that is not a constant disables the rule, and so does any Class.new with an argument;
-//  - no alias of the name (direct_no_bind), and the program has no refinement, prepend, extend, eval or method removal
+//  - no alias of the name (direct_no_bind: ALIAS, or alias_method of two literal names), and the program has no other
+//    alias_method, refinement, prepend, extend, eval or method removal
 //    (direct_disabled), so the lookup from self (its class or the class's instances) reaches the method first.
 // The receiver of a self call in a method is an instance of its class: nothing else can be between it and the method.
 std::string last_name_segment(const std::string &scope) {
@@ -7916,7 +7924,7 @@ std::string last_name_segment(const std::string &scope) {
 void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
   static const std::set<std::string> disabling = {"refine",   "using",        "prepend",     "extend",       "eval",
                                                   "instance_eval", "class_eval", "module_eval", "remove_method",
-                                                  "undef_method",  "alias_method", "singleton_class"};
+                                                  "undef_method",  "singleton_class"};
   // The String eval forms lower to mrbbc_eval_string, which raises NotImplementedError, so they never redefine a method;
   // they cannot invalidate the table proof. Only a block form runs code, so the disabling set applies to those.
   auto raising_eval = [&sh](const mrb::Insn &in, const std::string &name) {
@@ -7925,7 +7933,7 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
            sh.defined.count(name) == 0;
   };
   std::vector<const mrb::Irep *> todo{&root};
-  bool class_const = false, new_with_arg = false;
+  bool class_const = false, new_with_arg = false, alias_method_def = false, alias_method_call = false;
   while (!todo.empty()) {
     const mrb::Irep *irep = todo.back();
     todo.pop_back();
@@ -7995,6 +8003,9 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
         case mrb::OP_UNDEF:
           sh.direct_disabled = true;
           break;
+        case mrb::OP_TDEF: case mrb::OP_SDEF: case mrb::OP_DEF:
+          alias_method_def = alias_method_def || sym_at(*irep, in.args.at(1), in.pc) == "alias_method";
+          break;
         case mrb::OP_SETCONST: case mrb::OP_SETMCNST: {
           // a constant bound to another class (C = D): a subclass through C is a subclass of D, so D's name is poisoned
           for (std::size_t j = i; j-- > 0 && i - j <= 6;) {
@@ -8014,6 +8025,15 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
           const bool zero = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0;
           const unsigned n = zero ? 0 : (in.args[2] & 0x0f), k = zero ? 0 : (in.args[2] >> 4);
           if (disabling.count(name) != 0 && !raising_eval(in, name)) sh.direct_disabled = true;
+          if (name == "alias_method") {
+            // two literal names on self are an ALIAS (collect lists them in sh.aliases); any other form names no alias here
+            alias_method_call = true;
+            std::string fresh, old;
+            if (in.op == mrb::OP_SSEND && n == 2 && k == 0 && alias_method_names(*irep, insns, i, fresh, old))
+              sh.direct_no_bind.insert(fresh);
+            else
+              sh.direct_disabled = true;
+          }
           // a send of a name known only at run time may be an extend, a prepend or an alias_method (concurrent-ruby's ReInclude)
           // (an explicit receiver and a name with an argument: `mod.send(method, module)`)
           if ((name == "send" || name == "__send__" || name == "public_send") && (in.op == mrb::OP_SEND || in.op == mrb::OP_SENDB)) {
@@ -8065,6 +8085,7 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
     }
   }
   if (class_const && new_with_arg) sh.direct_disabled = true;  // Class.new(superclass): a subclass of any class
+  if (alias_method_def && alias_method_call) sh.direct_disabled = true;  // the program's own alias_method may alias any names
 }
 
 // Receiver-class facts (type_facts): the sites the program proves to hold a class's instance or class object. The proofs:
@@ -8215,7 +8236,13 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
         const bool blockless_raising_eval = !(in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB) &&
             (name == "eval" || name == "instance_eval" || name == "class_eval" || name == "module_eval") &&
             sh.defined.count(name) == 0;
-        if (rebinding.count(name) != 0 && !blockless_raising_eval && !static_dyn_computed(*irep, insns, i, name)) return;
+        // alias_method of two literal names on self is an ALIAS, which the facts read from sh.aliases
+        std::string fresh, old;
+        const bool plain_alias = name == "alias_method" && in.op == mrb::OP_SSEND && sh.defined.count(name) == 0 &&
+                                 alias_method_names(*irep, insns, i, fresh, old);
+        if (rebinding.count(name) != 0 && !blockless_raising_eval && !plain_alias &&
+            !static_dyn_computed(*irep, insns, i, name))
+          return;
       }
       if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) {
         const std::string name = sym_at(*irep, in.args[1], in.pc);
@@ -10296,12 +10323,13 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.typed_pc = SIZE_MAX;
   }
   // MODULE_SINGLETON and RECV_GUARD: only the plain explicit-receiver call, at a site with nothing else to set up
-  const bool plain_recv = mode == SendMode::kDirect && !has_blk && k == 0 && n < 15 && c.vcall == nullptr &&
-                          !esc_has_site(c) && !stk_has_site(c) && !c.fret_meth && !c.fret_acc &&
+  const bool plain_site = mode == SendMode::kDirect && !has_blk && k == 0 && n < 15 && c.vcall == nullptr &&
+                          !stk_has_site(c) && !c.fret_meth && !c.fret_acc &&
                           // (a specialized site may hold Float arguments unboxed, which only the dispatched branches take)
                           (c.spec_name != name || std::count(c.spec_tys.begin(), c.spec_tys.end(), kTyFlt) == 0) &&
                           c.recv_pc != in.pc && !c.no_recv_guard && (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) &&
                           (c.kind == Kind::Method || c.kind == Kind::Block);
+  const bool plain_recv = plain_site && !esc_has_site(c);
   if (mode == SendMode::kDirect && !has_blk && k == 0 && name == "freeze" && n == 0 && !g_module_mode &&
       (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) &&
       (c.send_fact == kTyArr || c.send_fact == kTyStr || c.send_fact == kTyHsh) && core_freeze_ok(sh) &&
@@ -10325,7 +10353,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   }
   // MODULE_NATIVE: a native module function on the constant module, whose C entry does the call when its arguments have the
   // types it takes (else it gives 0 and the send dispatches). The program must not give the module a method of the name.
-  if (plain_recv && ty_is_mod(c.send_fact) && g_module_natives != nullptr && !g_module_mode && !g_chain_unknown_global &&
+  // (An escape site is one too: its flags are clear before the send, and only a method known to keep nothing sets them.)
+  if (plain_site && ty_is_mod(c.send_fact) && g_module_natives != nullptr && !g_module_mode && !g_chain_unknown_global &&
       bindable_name(sh, name, true) && g_binding.foreign_singletons.count(name) == 0) {
     const std::string &owner = g_fact_classes.at(static_cast<std::size_t>(c.send_fact - kTyModBase));
     const ModuleNative *row = nullptr;
@@ -11493,9 +11522,25 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (regex) {
     // =~, ===, match? and match of R[a] with R[a+1] (mrbbc_regex_send). === of a program object runs its ==, so the unwind
-    // check follows it, as the reflection's does
+    // check follows it, as the reflection's does.
+    // Two small integers (a case of event codes) are equal when their words are; not where code size matters (--no-ic)
+    std::string done;
+    if (rx_which == kRxEqq && word_layout() && !g_no_ic) {
+      done = done_label(c);
+      const std::string w = wty(), va = load_word(c, c.reg(a)), vb = load_word(c, c.reg(a + 1)), both = c.fresh(), r = c.fresh();
+      c.line("(let " + both + " " + w + " (and " + w + " " + va + " " + vb + "))");
+      c.line("(if " + word_is_int(c, both) + " (then");
+      c.line("(let " + r + " bool (eq " + w + " " + va + " " + vb + "))");
+      c.line("(if " + r + " (then");
+      store_tag(c, c.reg(a), kTagTrue);
+      c.line(") (else");
+      store_tag(c, c.reg(a), kTagFalse);
+      c.line("))");
+      c.line("(goto " + done + ")))");
+    }
     emit_call_checked(c, "mrbbc_regex_send", c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const int " +
            num(rx_which) + ")");
+    if (!done.empty()) c.line("(label " + done + ")");
   } else if (regex_at) {
     c.line("(eval (call void &\"mrbbc_regex_send_at\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) + " (const int " +
            num(name == "match" ? kRxMatch : kRxMatchP) + ")))");
@@ -12378,6 +12423,7 @@ void call_facts_prepare(const Shared &sh, const mrb::Irep &root) {
   g_cf_body_of.clear();
   if (g_module_mode) return;
   Shared scratch;
+  scratch.static_mixins = sh.static_mixins;
   direct_static_prepare(scratch, root);
   if (scratch.direct_disabled || !sh.sclass_bodies.empty() || !sh.singleton_calls.empty() ||
       !sh.singleton_class_sites.empty() || !sh.singleton_alias_sites.empty() || sh.singleton_alias_dyn ||
@@ -14023,7 +14069,7 @@ struct RomVal {
 // defines once is that definition's value (rom_def_at).
 bool rom_consts_stable(Shared &sh) {
   if (sh.rom_consts_ok >= 0) return sh.rom_consts_ok != 0;
-  static const std::set<std::string> banned = {"const_set", "remove_const", "const_missing", "autoload", "const_get", "eval"};
+  static const std::set<std::string> banned = {"const_set", "remove_const", "const_missing", "autoload", "const_get"};
   bool ok = sh.root != nullptr && !g_module_mode && !sh.private_constants;
   for (const char *hook : {"const_missing", "remove_const", "const_set"})
     if (sh.defined.count(hook) != 0 || sh.in_class.count(hook) != 0 || sh.top.count(hook) != 0) ok = false;
@@ -14687,6 +14733,7 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
   }
 
   Shared scratch;
+  scratch.static_mixins = sh.static_mixins;
   direct_static_prepare(scratch, root);
 
   for (int iter = 0; iter < 3; ++iter) {

@@ -6648,7 +6648,14 @@ void mrbbc_getiv(MV *dst, const MV *self, const char *name) {
  * and the ivar epoch then. Anything that frees or moves a variable (a collection, a removal, a list that grows, a spill)
  * bumps the epoch, so an entry never names a freed or moved one, nor a freed object whose memory came back as another
  * object. */
-typedef struct IvarIC { MV self; MV *node; long epoch; const long *eptr; } IvarIC;
+typedef struct IvarIC {
+  MV self;
+  MV *node;
+  long epoch;
+  const long *eptr;
+  int lkey;       /* the variable's key (ivar_ic_lkey) and slot + 1 (0: no slot) in the layout of the last object that had */
+  unsigned slot1; /* one: another object is tried there first (ivar_ic_slot, which tests its own class's layout) */
+} IvarIC;
 typedef char ivar_ic_fits[sizeof(IvarIC) <= MRBBC_IVAR_IC_BYTES ? 1 : -1];
 /* In the word layouts the lowering reads a cell itself (mrb_lower.cpp's emit_getiv): a hit is self's word at offset 0, a
  * nonzero epoch equal to *eptr, and the value at node. These are the offsets it assumes (pointer size P, word size W: node
@@ -6672,6 +6679,33 @@ static void ivar_ic_fill(IvarIC *ic, const MV *self, MV *v) {
   ic->epoch = (long)ivar_epoch;
   ic->eptr = (const long *)&ivar_epoch;
 }
+/* what names slot j of c's layout: a symbol, or for a ROM layout -1 - its table index, which needs no search for an alias */
+static inline long ivar_ic_lkey(const MClass *c, long j) {
+  return c->ivl_rom ? -1 - ivl_key(c, j) : ((const long *)c->ivl)[j];
+}
+/* ivar_ic_fill of the variable a lookup by name found, and its slot */
+static void ivar_ic_learn(IvarIC *ic, const MV *self, MV *v) {
+  ivar_ic_fill(ic, self, v);
+  if (tag_of(self) == MRBBC_OBJ) {
+    const MObj *o = obj_of(self);
+    const uintptr_t off = (uintptr_t)v - (uintptr_t)o->slot; /* (wraps past every slot when v is on a list) */
+    if (off < o->nslot * sizeof(IvSlot)) {
+      const long j = (long)(off / sizeof(IvSlot)), key = ivar_ic_lkey(o->cls, j);
+      if (key <= INT_MAX) {
+        ic->lkey = (int)key;
+        ic->slot1 = (unsigned)j + 1;
+      }
+    }
+  }
+}
+/* self's variable at the cell's slot, or NULL: its class's layout has another name there, or the variable is not set */
+static inline MV *ivar_ic_slot(const IvarIC *ic, const MV *self) {
+  MObj *o;
+  if (ic->slot1 == 0 || tag_of(self) != MRBBC_OBJ) return NULL;
+  o = obj_of(self);
+  if (ic->slot1 > o->nslot || ivar_ic_lkey(o->cls, (long)ic->slot1 - 1) != ic->lkey) return NULL;
+  return iv_unset(&o->slot[ic->slot1 - 1].val) ? NULL : &o->slot[ic->slot1 - 1].val;
+}
 
 void mrbbc_getiv_ic(MV *dst, const MV *self, const char *name, void *cell) {
   IvarIC *ic = cell;
@@ -6680,8 +6714,13 @@ void mrbbc_getiv_ic(MV *dst, const MV *self, const char *name, void *cell) {
     rc_fput(dst, *ivar_val(ic->node));
     return;
   }
-  if ((v = ivar_ref(self, name)) != NULL) {
+  if ((v = ivar_ic_slot(ic, self)) != NULL) {
     ivar_ic_fill(ic, self, v);
+    rc_fput(dst, *ivar_val(v));
+    return;
+  }
+  if ((v = ivar_ref(self, name)) != NULL) {
+    ivar_ic_learn(ic, self, v);
     rc_fput(dst, *ivar_val(v));
     return;
   }
@@ -6696,8 +6735,10 @@ void mrbbc_getiv_ic_give(MV *dst, const MV *self, const char *name, void *cell) 
   MV *v = NULL;
   if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self)) {
     v = ic->node;
-  } else if ((v = ivar_ref(self, name)) != NULL) {
+  } else if ((v = ivar_ic_slot(ic, self)) != NULL) {
     ivar_ic_fill(ic, self, v);
+  } else if ((v = ivar_ref(self, name)) != NULL) {
+    ivar_ic_learn(ic, self, v);
   }
   if (v != NULL && v->w == MRBBC_W_FLTIV) {
     mrbbc_fret_give(*ivar_d(v));
@@ -6716,8 +6757,13 @@ void mrbbc_setiv_ic(const MV *self, const char *name, const MV *val, void *cell)
     return;
   }
   check_mutable(self);
+  if ((v = ivar_ic_slot(ic, self)) != NULL) {
+    ivar_ic_fill(ic, self, v);
+    rc_set_item(v, *val);
+    return;
+  }
   mrbbc_setiv(self, name, val);
-  if ((v = ivar_ref(self, name)) != NULL) ivar_ic_fill(ic, self, v);
+  if ((v = ivar_ref(self, name)) != NULL) ivar_ic_learn(ic, self, v);
 }
 
 /* self.@name = the Float d, kept unboxed in the variable (the lowering's SETIV of a Float an operator left in a double): the
@@ -6774,8 +6820,13 @@ void mrbbc_getiv_ic_i(MV *dst, const MV *self, int sym, void *cell) {
     rc_fput(dst, *ivar_val(ic->node));
     return;
   }
-  if ((v = ivar_ref_i(self, sym)) != NULL) {
+  if ((v = ivar_ic_slot(ic, self)) != NULL) {
     ivar_ic_fill(ic, self, v);
+    rc_fput(dst, *ivar_val(v));
+    return;
+  }
+  if ((v = ivar_ref_i(self, sym)) != NULL) {
+    ivar_ic_learn(ic, self, v);
     rc_fput(dst, *ivar_val(v));
     return;
   }
@@ -6792,8 +6843,10 @@ void mrbbc_getiv_ic_give_i(MV *dst, const MV *self, int sym, void *cell) {
   }
   if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self)) {
     v = ic->node;
-  } else if ((v = ivar_ref_i(self, sym)) != NULL) {
+  } else if ((v = ivar_ic_slot(ic, self)) != NULL) {
     ivar_ic_fill(ic, self, v);
+  } else if ((v = ivar_ref_i(self, sym)) != NULL) {
+    ivar_ic_learn(ic, self, v);
   }
   if (v != NULL && v->w == MRBBC_W_FLTIV) {
     mrbbc_fret_give(*ivar_d(v));
@@ -6815,8 +6868,13 @@ void mrbbc_setiv_ic_i(const MV *self, int sym, const MV *val, void *cell) {
     return;
   }
   check_mutable(self);
+  if ((v = ivar_ic_slot(ic, self)) != NULL) {
+    ivar_ic_fill(ic, self, v);
+    rc_set_item(v, *val);
+    return;
+  }
   ivar_set(self, symtab != NULL && sym < symtab_n ? sym_at(sym) : NULL, sym_static_id(sym), val);
-  if ((v = ivar_ref_i(self, sym)) != NULL) ivar_ic_fill(ic, self, v);
+  if ((v = ivar_ref_i(self, sym)) != NULL) ivar_ic_learn(ic, self, v);
 }
 
 void mrbbc_setiv_flt_i(const MV *self, int sym, double d, void *cell) {
@@ -16825,6 +16883,19 @@ int mrbbc_find_ic(int finder, const MV *recv, const char *name, long argc, long 
 }
 
 int mrbbc_find_ic_self(const MV *self, const MV *recv, const char *name, long argc, long kw, void *cell) {
+  SendIC *ic = cell;
+  /* (fast is set here only for a public method: any caller may call it) */
+  if (ic->fast && ic->epoch == meth_epoch && ic->checked == IC_CALL(argc, kw)) {
+    if (!same_value(&ic->recv, recv)) {
+      const MObj *o;
+      if (tag_of(recv) != MRBBC_OBJ) return find_ic_from(1, self, recv, name, argc, kw, cell);
+      o = obj_of(recv);
+      if (ic->cls != o->cls || obj_sdefs(o) != NULL || obj_ext(o) != NULL) return find_ic_from(1, self, recv, name, argc, kw, cell);
+      ic->recv = *recv;
+    }
+    pending_alias_owner = NULL;
+    return ic->fid;
+  }
   return find_ic_from(1, self, recv, name, argc, kw, cell);
 }
 
