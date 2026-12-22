@@ -169,6 +169,7 @@ output is compared with CRuby (`tests/mrbbc/discourse/README.md` lists the cases
 | `mrbbc_discourse_batch10.rb` | `final_destination/connector.rb`, `topic_retriever.rb`, `json_api_kit/version_change/declarations.rb` (anonymous `**` forwarding, block passing), `json_api_kit/resource.rb` (a shared resource cache, `Class.new(KeyError)`; with Socket/Addrinfo, redis, embedding and declaration-class stand-ins and empty included modules) |
 | `mrbbc_discourse_batch11.rb` | `plugin/metadata.rb` and `auth/result.rb` (`attr_accessor(*FIELDS)` of a constant, two of the generated accessors overridden, `public_send` of a computed writer name, `retry`, `defined?(@ivar)`; with JSON.load_file, ActiveSupport methods, user, group and name-suggester stand-ins) |
 | `mrbbc_discourse_batch12.rb` | `discourse_connect_base.rb` (`attr_accessor(*ACCESSORS)`, `public_send` of computed names, signed payloads, heredoc errors), `has_errors.rb` with `post_action_result.rb` (`raise Rollback.new, message`), `rake_helpers.rb` (format strings, `ENV`); with Base64, CGI, Rack query, HMAC, errors and Rails.env stand-ins |
+| `mrbbc_discourse_batch13.rb` | `validators/emoji_picker_pinned_groups`, `integer_setting`, `stripped_length`, `censored_words` validators, `distributed_memoizer.rb`, `embed_mode_handler.rb`, `rate_limiter/limit_exceeded.rb`, `request_tracker/rate_limiters/base.rb` (with I18n, Emoji, ActiveModel::EachValidator, WordWatcher, redis, DistributedMutex and Request stand-ins) |
 
 The other tests (`mrbbc_discourse.rb`, `_email`, `_parts`, `_auth`, `_referrer`, `_site`, `_host`) extract single methods with
 Prism and replace their Rails dependencies with named fixtures. That is 163 whole files; most of them are among the 223 that lower cleanly.
@@ -303,6 +304,8 @@ Runtime and lowering gaps met while compiling whole files. Fixed ones are listed
   refused (`tests/mrbbc/lower/raise_object_message.rb`).
 - Note: reopening a core exception class (`class StandardError`) is refused ("reopening a core class StandardError is not lowered
   yet"); the batch-12 fixture defines `blank?` on Object instead.
+- Note: reopening a constant assigned `Struct.new(...)` with `class Name` does not reach the same class (`def self.x` there is not
+  found on it); the batch-13 fixture writes a plain class. Not looked into.
 
 ## Build time of the dynamic-name paths
 

@@ -235,6 +235,14 @@
     "discourse_connect_base.rb": "042b62c26ba4800976e75d540a429d66625fe66c3f7bee69188193ae9648d66b",
     "has_errors.rb": "54fba9291e223739e1227a2b336c3ec5d91847ae73d0a68a1e7af4a71920ec9b",
     "post_action_result.rb": "4d10301a7724de21003b3d575312d2a0ed001864654cec043d98b936fdba8ab5",
-    "rake_helpers.rb": "f844e0609204296022b514f88ace5fa6eabb6df2df74e772a70838fce49c3f7c"
+    "rake_helpers.rb": "f844e0609204296022b514f88ace5fa6eabb6df2df74e772a70838fce49c3f7c",
+    "validators/emoji_picker_pinned_groups_validator.rb": "022d3b2729c883492a22c86884c38a0fc58a41b9cae87eefbb2b5633bf9aff65",
+    "validators/integer_setting_validator.rb": "4ff921c3cff1959b3b24fdd9f5ae27da87e4633e0ae9e89ced11313202c517b7",
+    "validators/stripped_length_validator.rb": "c54c0291aaf73d67d8b918adf24892ea34c56c6a304f0323c65d716fb87c5251",
+    "validators/censored_words_validator.rb": "c9ddf18f23130ad55f14b75a9e7020354d53becfe84a855345d9a20394fe588b",
+    "distributed_memoizer.rb": "67f054f3f31ed0dee896bda2cfd4bcf08dfbb5d202209a0f8e1334edc53b62fd",
+    "embed_mode_handler.rb": "23a45b88849ee68a72f5b23a53c08e9c28ca279c9cff2b6e0ceab11ca44d0185",
+    "rate_limiter/limit_exceeded.rb": "bc3c8f9028aa91bee460b35a9bc28c65f5d49700c9c1ea891badaca029649f17",
+    "request_tracker/rate_limiters/base.rb": "48d6aed8959edaea16202b35ee1081e3d5389bf0e986a0cbc287453a87fcf657"
   }
 }

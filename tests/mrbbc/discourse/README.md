@@ -786,3 +786,10 @@ name-suggester classes. `Auth::Result` found that equal Hashes were distinct key
 `bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch12.rb` compiles `discourse_connect_base.rb`, `has_errors.rb`, `post_action_result.rb`
 and `rake_helpers.rb` whole (six groups, 36 checks) against CRuby. `batch12_fixtures.rb` supplies durations, Rack's query codec,
 Base64, CGI, an HMAC stand-in, ActiveModel::Errors and Rails.env. It found that `raise object, message` was a TypeError.
+
+## Batch 13
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch13.rb` compiles four validators (emoji picker pinned groups, integer setting,
+stripped length, censored words), `distributed_memoizer.rb`, `embed_mode_handler.rb`, `rate_limiter/limit_exceeded.rb` and
+`request_tracker/rate_limiters/base.rb` whole (eight groups, 48 checks) against CRuby, with the stand-ins of `batch13_fixtures.rb`.
+The four validators are left out of `mrbbc_discourse_validators.rb`'s count.
