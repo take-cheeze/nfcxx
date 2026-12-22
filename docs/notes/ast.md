@@ -1055,16 +1055,16 @@ call of a global function reads. Locals, upvalues and registers count nothing. N
 which instructions make an access, and each ran as often as its segment. An access the code leaves to the interpreter (a deopt:
 a store that grows the table, a nil, an element of another kind) is added when it leaves, so those figures too are the
 interpreter's. `tests/ast/counts/jitbytes.lua` checks both against exact figures: after the takeover the JIT's bytes of a line
-are the count build's for the same iterations. What is not there: the iterations before the takeover (`loop_threshold` of them,
-run by the interpreter), the functions the loops call, loops the JIT refuses, and the rest of an iteration (and of the loop)
-that the interpreter finishes after a call returned another kind of value. The `NFCXX_PROFILE_IR` path has no bytes for the
+are the count build's for the same iterations. What this file does not have: the iterations before the takeover (`loop_threshold`
+of them, run by the interpreter), the functions the loops call, loops the JIT refuses, the rest of an iteration (and of the loop)
+that the interpreter finishes after a call returned another kind of value, and what a table growing copies. For the whole run
+in one file, use a count build with `NFCAST_COUNT_LINES` as well ("Counts per line", "With the JIT"). The `NFCXX_PROFILE_IR` path has no bytes for the
 loops: the byte events of that runtime are machine bytes, and the two are not mixed.
 
 **The C tier stays out of a count run.** The C++ it generates counts nothing, so what it took over would be missing from the
-file. While the JIT counts (`NFCAST_JIT_COUNT`, `NFCXX_PROFILE_IR` or `count::enable`, with the JIT on), it compiles no
+file (why it does not count: "Counts per line", "The C tier"). While the JIT counts (`NFCAST_JIT_COUNT`, `NFCXX_PROFILE_IR` or `count::enable`, with the JIT on), it compiles no
 function and no loop and the loops do not tier up ("JIT tier-up"), so the counts go on for as long as a loop runs. Loops the
-JIT refuses stay interpreted. Counting in the C tier was not done: there is no instruction count to give it (the C++ compiler
-decides what each line becomes), and nothing of the cache would change.
+JIT refuses stay interpreted. 
 
 **How.** The code is generated as before; then it is laid out again with an update before each segment, a straight run of the code
 entered only at its first instruction: the entry, every jump target, the instruction after every conditional jump, jump and return.
@@ -1564,9 +1564,9 @@ complexity runs.db
 - The unit depends on the interpreter, so do not mix or compare the two. The AST interpreter counts node evaluations (the lines
   add up to `node_evals`). The bytecode interpreter counts instructions dispatched (an `MMBIN` that the arithmetic before it skips
   is not one).
-- What the C tier and the JIT run as native code counts nothing, so while `NFCAST_COUNT_LINES` is set neither takes work over
-  (whatever `NFCAST_TIER` and `--jit` say): the file holds the whole run. The growth of a line belongs to the program, not to
-  the interpreter that runs it. For the loops' machine instructions, see "JIT counts".
+- What the C tier and the JIT run as native code counts nothing by itself, so while `NFCAST_COUNT_LINES` is set neither takes
+  work over (whatever `NFCAST_TIER` and `--jit` say): the file holds the whole run. The growth of a line belongs to the program,
+  not to the interpreter that runs it. The one exception is the JIT with `NFCAST_JIT_COUNT` set too, below.
 - Bytes (`Dlb` read, `Dsb` written) are what the script reaches in tables, strings and `string.buffer`/ffi buffers, not what the
   interpreter's machine code moves: 16 for a table value (a global, a field and a method looked up among them), a string's
   length. Locals and registers count nothing. A built-in counts the sizes it was given: the elements `table.insert`, `remove`,
@@ -1592,6 +1592,35 @@ complexity runs.db
 - The counters are plain adds: two threads running one line at once can lose an update.
 - `tests/ast/counts/lines.lua`, `bytes.lua` and `grow.lua` with `lines.py` check both (`tests/ast/run.sh`; the bytecode half needs `LUA`). Cost over a count
   build without the lines: +31% instructions on a loop of `s = s + i`, +16% on `fib(20)` (cachegrind, gcc back end).
+
+#### With the JIT
+
+A count build with both `NFCAST_COUNT_LINES` and `NFCAST_JIT_COUNT` set (and the JIT on: `--jit`, the tier on) is a merged run:
+the JIT takes loops over, and the `NFCAST_COUNT_LINES` file still describes the whole run.
+
+- `Dlb` and `Dsb` are each line's bytes, the same as in a run with no tier: the loops' own accesses are added to the lines the
+  interpreter counted. What the machine code leaves to the interpreter is counted by the interpreter alone, table growth
+  included, and what both would count is taken off once (the accesses of a unit made before the code left it, those of a
+  statement before a call that returned another kind, the global a call reads).
+- `Ir` is what the interpreter did: the iterations before the takeover, loops the JIT refuses, called functions, the parts left
+  to it. It is not the whole run's. Calls from machine code are not inlined, so a callee's node evaluations can differ from a
+  run with no JIT.
+- The loops' machine instructions are a separate event, `Mi` (the `Ir` of the `NFCAST_JIT_COUNT` file). `Ir` counts node
+  evaluations and `Mi` instructions: they are never added. `prof2sql` stores `Mi` as `ir_lines.jit_instructions`, and
+  `complexity` fits it in a table of its own, saying that `instructions` is the interpreter's part only.
+- A loop is left to the interpreter, and so counted whole there, when the merged run could not tell which accesses the code had
+  made at one of its exits: after the second operand of `and` or `or`, or a `?:` whose two values access different things, with
+  an exit later in the same condition or statement. Such a loop runs as machine code in a run that is not merged.
+- The `NFCAST_JIT_COUNT` file is still written, and is the loops only.
+- `tests/ast/counts/merged.lua` with `merged.py`, and `jitbytes.lua`, check the bytes against the run with no tier line by line.
+
+#### The C tier
+
+The C tier has no counts, and stays off in a count run. There is no instruction count to give its code (the C++ compiler decides
+what each line becomes), and its bytes would need the accounting of every access written a second time in the code generator:
+for whole functions as well as loops, with its inlining, and undone when a compiled run is abandoned and replayed by the
+interpreter. A count run's figures for bytes are already exact without it, since the growth of a line belongs to the program. No
+count code is generated, so no cache key was needed: a count run compiles nothing.
 
 #### The SQL machine
 

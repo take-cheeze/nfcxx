@@ -26,6 +26,9 @@
 //
 // The cost when it is off: prof_register reads NFCAST_JIT_PROFILE once and returns; Code::~Code tests one pointer. Nothing is installed.
 #include "nfcast_jitprof.hpp"
+#ifdef NFCAST_COUNT_NODES
+#include "nfcast_impl.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -675,6 +678,8 @@ struct CountRec {
   std::vector<std::uint64_t> kept;   // their copy once it is freed
   bool freed = false;
   std::map<int, std::pair<std::uint64_t, std::uint64_t>> redo;  // per line: the bytes of the deopted units (count_redo)
+  std::map<int, std::pair<std::uint64_t, std::uint64_t>> replayed;  // per line: counted by the code and again by the interpreter
+  std::string function;
   IrDesc desc{};
   bool in_ir = false;
   std::string str;
@@ -746,6 +751,41 @@ std::string callee_name(std::uintptr_t fn) {
 
 }  // namespace
 
+#ifdef NFCAST_COUNT_NODES
+namespace {
+// The loops of a merged run, added to the line counts as they are written (at exit): per line, the machine instructions, and the
+// bytes of the code's own accesses less those the interpreter's runs of a part of it counted themselves (the deopted units, the
+// statements after a call, the global a call reads).
+void add_to_line_counts() {
+  CountBook& bk = count_book();
+  std::lock_guard<std::mutex> lk(bk.mu);
+  for (const auto& rp : bk.recs) {
+    const CountRec& r = *rp;
+    const std::uint64_t* cnt = r.counts();
+    std::map<int, LineCount> per;
+    for (const Code::CountInsn& in : r.insns) {
+      std::uint64_t n = cnt[in.seg];
+      if (!n) continue;
+      LineCount& l = per[in.line];
+      l.mi += n;
+      l.lb += (in.lb - in.dup_lb) * n;
+      l.sb += in.sb * n;
+    }
+    for (const auto& e : r.replayed) {
+      per[e.first].lb -= e.second.first;
+      per[e.first].sb -= e.second.second;
+    }
+    for (const auto& e : per) {
+      LineCount* s = line_count_slot(r.chunk, r.function, e.first);
+      s->mi += e.second.mi;
+      s->lb += e.second.lb;
+      s->sb += e.second.sb;
+    }
+  }
+}
+}  // namespace
+#endif
+
 void count_register(Code& c) {
   if (!c.counts) return;
   CountBook& bk = count_book();
@@ -753,11 +793,11 @@ void count_register(Code& c) {
   std::unique_ptr<CountRec> r(new CountRec);
   r->name = c.name;
   r->symbol = c.symbol;
-  // the chunk: the symbol is "nfcast_jit:<chunk>:<line>:<kind>"
-  std::string sym = c.symbol;
-  std::size_t a = sym.find(':'), z = sym.rfind(':');
-  z = z == std::string::npos || z == 0 ? z : sym.rfind(':', z - 1);
-  r->chunk = a != std::string::npos && z != std::string::npos && z > a ? sym.substr(a + 1, z - a - 1) : std::string("?");
+  r->function = c.function;
+  r->chunk = c.chunk.empty() ? std::string("?") : c.chunk;
+#ifdef NFCAST_COUNT_NODES
+  if (count::merged()) line_counts_extra = add_to_line_counts;
+#endif
   r->insns = c.count_insns;
   r->calls = c.count_calls;
   for (const Code::CountCall& k : c.count_calls) r->callees.push_back(k.callee_name ? k.callee_name : callee_name(k.callee));
@@ -812,7 +852,30 @@ void count_redo(const Code& c, int line, std::uint32_t lb, std::uint32_t sb) {
   e.second += sb;
 }
 
+void count_replayed(const Code& c, const std::vector<Code::LineBytes>& seen) {
+  CountBook& bk = count_book();
+  std::lock_guard<std::mutex> lk(bk.mu);
+  for (const Code::LineBytes& l : seen) {
+    auto& e = static_cast<CountRec*>(c.count_rec)->replayed[l.line];
+    e.first += l.lb;
+    e.second += l.sb;
+  }
+}
+
 namespace count {
+
+bool merged() {
+#ifdef NFCAST_COUNT_NODES
+  static const bool on = [] {
+    const char* lines = std::getenv("NFCAST_COUNT_LINES");
+    const char* jit = std::getenv("NFCAST_JIT_COUNT");
+    return lines && *lines && jit && *jit && std::strcmp(jit, "0") != 0;
+  }();
+  return on;
+#else
+  return false;
+#endif
+}
 
 bool enabled() {
   CountBook& bk = count_book();
@@ -961,6 +1024,7 @@ void reset() {
     if (r->freed && !r->in_ir) continue;  // a record given to the --profile-ir runtime stays: it holds its descriptor
     if (r->live) std::memset(r->live, 0, 8 * r->nseg);
     r->redo.clear();
+    r->replayed.clear();
     keep.push_back(std::move(r));
   }
   bk.recs.swap(keep);

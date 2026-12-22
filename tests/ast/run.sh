@@ -23,6 +23,8 @@
 #                            the stack of the frames of the SSA route (docs/notes/pathb-ssa-qbe.md, "Frames"), not gcc's
 #   - tests/ast/counts/jitbytes.lua  the bytes per line of the JIT's counters and of the count build, exact; no tier takes work
 #                            over in either count run
+#   - tests/ast/counts/merged.lua, jitbytes.lua  a merged count run (NFCAST_COUNT_LINES and NFCAST_JIT_COUNT, merged.py): the line
+#                            file's bytes are those of a run with no tier, and its Mi the JIT file's instructions
 #   - tests/ast/jit.cpp      the machine-code tier for loops (docs/notes/ast.md, "JIT") against the interpreter, with its counters;
 #                            the driver cases also run once with the tier on and --jit (the seventh configuration)
 #   - tests/ast/profile/jit_hot.lua  the driver's --jit-profile report (the sampling profiler of the loops, nfcast_jitprof.hpp) names
@@ -340,6 +342,31 @@ for be in $backends; do
       echo "ok   $be ast jit byte counts: the JIT's bytes per line of tests/ast/counts/jitbytes.lua are the interpreter's, no tier taking work over"
     else
       echo "FAIL $be ast jit byte counts"; cat "$out/jitbytes.err" "$out/jitbytes.jit.err" 2>/dev/null; fail=1
+    fi
+    # A merged count run (docs/notes/ast.md, "Counts per line", "With the JIT"): the JIT takes the loops over, and the line file
+    # still has every line's bytes.
+    if jb NFCAST_COUNT_LINES="$cdir/jitbytes.m.cg" NFCAST_JIT_COUNT="$out/jitbytes.mj.cg" "$cdir/driver" --stats --jit jitbytes.lua > "$out/jitbytes.m.out" 2> "$out/jitbytes.m.err" &&
+       cmp -s "$out/jitbytes.out" "$out/jitbytes.m.out" && grep -q " compiles=0 " "$out/jitbytes.m.err" && grep -q "jit_compiled=6 " "$out/jitbytes.m.err" &&
+       python3 -I tests/ast/counts/lines.py jitinterp "$cdir/jitbytes.m.cg" &&
+       jb NFCAST_COUNT_LINES="$cdir/merged.i.cg" "$cdir/driver" merged.lua > "$out/merged.i.out" 2> "$out/merged.i.err" &&
+       jb NFCAST_COUNT_LINES="$cdir/merged.cg" NFCAST_JIT_COUNT="$out/merged.j.cg" "$cdir/driver" --stats --jit merged.lua > "$out/merged.out" 2> "$out/merged.err" &&
+       cmp -s "$out/merged.i.out" "$out/merged.out" && grep -q " compiles=0 " "$out/merged.err" && grep -q "jit_compiled=6 " "$out/merged.err" &&
+       jb NFCAST_JIT_COUNT="$out/merged.plain.cg" "$out/driver" --jit merged.lua > "$out/merged.plain.out" 2> "$out/merged.plain.err" &&
+       python3 -I tests/ast/counts/merged.py "$cdir/merged.i.cg" "$cdir/merged.cg" "$out/merged.plain.cg"; then
+      echo "ok   $be ast merged counts: the line counts beside the JIT have the bytes of a run with no tier, and the loops' instructions as Mi"
+    else
+      echo "FAIL $be ast merged counts"; cat "$out/jitbytes.m.err" "$out/merged.err" 2>/dev/null; fail=1
+    fi
+    # tools/prof/prof2sql.c on that file (needs SQLite's library)
+    rm -f "$out/merged.db"
+    if printf '#include <sqlite3.h>\nint main(void) { return 0; }\n' | gcc -x c - -lsqlite3 -o "$out/has_sqlite" 2>/dev/null; then
+      if gcc -std=c11 -O2 -Wall -Wextra -Werror tools/prof/prof2sql.c -lsqlite3 -o "$out/prof2sql" &&
+         "$out/prof2sql" "$cdir/merged.cg" "$out/merged.db" --size 1000 > /dev/null &&
+         python3 -I tests/ast/counts/merged.py db "$cdir/merged.cg" "$out/merged.db"; then
+        echo "ok   $be ast merged counts in prof2sql: node evaluations and machine instructions in columns of their own"
+      else
+        echo "FAIL $be ast merged counts in prof2sql"; fail=1
+      fi
     fi
   fi
   [ $cnt_ok = 1 ] && echo "ok   $be ast node counts: tests/ast/counts/loop.lua makes 28 node evaluations in the count build (-DNFCAST_COUNT_NODES), 0 in the default build"

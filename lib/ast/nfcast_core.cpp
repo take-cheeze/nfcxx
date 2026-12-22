@@ -858,30 +858,38 @@ std::string count_name(const std::string& s) {
 // callgrind's format, a cost line per source line (positions: line), which tools/prof/prof2sql.c imports
 void write_line_counts() {
   LineCounts& lc = line_counts();
+  if (line_counts_extra) line_counts_extra();  // the JIT's loops of a merged run (it takes lc.mu itself)
   std::lock_guard<std::mutex> lk(lc.mu);
   std::FILE* f = std::fopen(lc.path.c_str(), "w");
   if (!f) {
     std::fprintf(stderr, "nfcast counts: cannot write %s\n", lc.path.c_str());
     return;
   }
-  unsigned long long n = 0, lb = 0, sb = 0;
+  unsigned long long n = 0, lb = 0, sb = 0, mi = 0;
   for (const auto& e : lc.by_line) {
     n += e.second.n;
     lb += e.second.lb;
     sb += e.second.sb;
+    mi += e.second.mi;
   }
+  const bool merged = line_counts_extra != nullptr;  // the file then has a column of machine instructions, Mi
   // the events of a --profile-ir file with NFCXX_PROFILE_IR_BYTES=1; there is no stack or unsized traffic to report
+  auto cost = [merged](unsigned long long ir, unsigned long long l, unsigned long long s, unsigned long long m) {
+    std::string r = std::to_string(ir) + " " + std::to_string(l) + " " + std::to_string(s) + " 0 0 0";
+    if (merged) r += " " + std::to_string(m);
+    return r;
+  };
+  std::string all = cost(n, lb, sb, mi);
   std::fprintf(f, "# callgrind format\nversion: 1\ncreator: nfcast line counts\npart: 1\n\npositions: line\n"
-                  "events: Ir Dlb Dsb Slb Ssb Du\nsummary: %llu %llu %llu 0 0 0\ntotals: %llu %llu %llu 0 0 0\n\nob=nfcast\n",
-               n, lb, sb, n, lb, sb);
+                  "events: Ir Dlb Dsb Slb Ssb Du%s\nsummary: %s\ntotals: %s\n\nob=nfcast\n",
+               merged ? " Mi" : "", all.c_str(), all.c_str());
   const std::pair<std::string, std::string>* last = nullptr;
   for (const auto& e : lc.by_line) {
     if (!last || *last != e.first.first) {
       last = &e.first.first;
       std::fprintf(f, "fl=%s\nfn=%s\n", count_name(last->first).c_str(), count_name(last->second).c_str());
     }
-    std::fprintf(f, "%d %llu %llu %llu 0 0 0\n", e.first.second > 0 ? e.first.second : 0, static_cast<unsigned long long>(e.second.n),
-                 static_cast<unsigned long long>(e.second.lb), static_cast<unsigned long long>(e.second.sb));
+    std::fprintf(f, "%d %s\n", e.first.second > 0 ? e.first.second : 0, cost(e.second.n, e.second.lb, e.second.sb, e.second.mi).c_str());
   }
   std::fclose(f);
 }
@@ -902,6 +910,7 @@ LineCounts& line_counts() {
 }  // namespace
 
 thread_local LineCount* count_at = nullptr;
+void (*line_counts_extra)() = nullptr;
 
 LineCount* line_count_slot(const std::string& file, const std::string& function, int line) {
   LineCounts& lc = line_counts();

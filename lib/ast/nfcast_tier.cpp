@@ -3307,7 +3307,8 @@ int osr_run(State& S, Frame& f, Version* v, const TierLoopState& st) {
   return 2;
 }
 
-// A count build writing its line counts (NFCAST_COUNT_LINES): compiled code counts nothing there, so no tier takes work over.
+// A count build writing its line counts (NFCAST_COUNT_LINES): compiled code counts nothing there, so no tier takes work over (but
+// the JIT with NFCAST_JIT_COUNT, whose counts are added to the file: tier_loop).
 bool counting_lines() {
 #ifdef NFCAST_COUNT_NODES
   static const bool on = [] {
@@ -3487,7 +3488,9 @@ int tier_osr(State& S, Frame& f, Node* loop, TierLoop* tl, TierLoopState& st, bo
 int tier_loop(Frame& f, Node* loop, TierLoop*& hook, TierLoopState& st, bool edge) {
   State& S = *f.S;
   TierState* T = S.tier;
-  if (T->opt.mode == TierOptions::Off || (!T->opt.osr && !T->opt.jit) || f.inlined || counting_lines()) return 0;
+  if (T->opt.mode == TierOptions::Off || (!T->opt.osr && !T->opt.jit) || f.inlined) return 0;
+  // With line counts no tier takes work over, but for the JIT in a merged run (jit::count::merged), whose figures join them.
+  if (counting_lines() && !(T->opt.jit && jit::count::merged())) return 0;
   TierLoop* tl = hook;
   if (!tl) {
     Proto* p = f.cl->proto;

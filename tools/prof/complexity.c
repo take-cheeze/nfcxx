@@ -8,6 +8,8 @@
  * within TIME_NOISE of each other as alike. One run a size is not enough for times, and the output says so.
  * Each quantity is fitted as y = a + b g(n) for g = 1, log n, n, n log n, n^2 and n^3:
  *   per source line and for the whole program (ir_lines, from --profile-ir): instructions, and bytes loaded and stored
+ *   per source line of loops in machine code (ir_lines.jit_instructions, a merged nfcast count run): machine instructions.
+ *     The other column then counts the interpreter's own work only; the two units are not added
  *   per site (sites, from --profile): exclusive time and allocated bytes
  * The fit is least squares on the relative error, so that the large sizes do not outweigh the small ones; a is what does not
  * grow (start-up, set-up). The answer is the simplest g whose error is close to the best one's:
@@ -233,6 +235,17 @@ static void read_sizes(const char *from, double *counts) {
   sqlite3_finalize(st);
 }
 
+/* whether a run fitted here has lines with machine instructions (the column is missing from a database of an older layout) */
+static int has_jit_instructions(void) {
+  sqlite3_stmt *st = NULL;
+  int have = 0;
+  char *sql = sqlite3_mprintf("SELECT 1 FROM ir_lines WHERE run_id IN (%s) AND jit_instructions > 0 LIMIT 1;", run_list);
+  if (sql != NULL && sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK) have = sqlite3_step(st) == SQLITE_ROW;
+  sqlite3_finalize(st);
+  sqlite3_free(sql);
+  return have;
+}
+
 static int enough(const char *what) {
   if (nsizes == 0) return 0;
   if (nsizes < MIN_SIZES) {
@@ -304,11 +317,26 @@ int main(int argc, char **argv) {
                        " FROM ir_lines l JOIN runs r USING (run_id) WHERE l.run_id IN (%s) GROUP BY k, r.input_size ORDER BY k;");
     collect(&lines, st, counts, 0);
     order_by = 0;
+    if (has_jit_instructions())
+      printf("  some lines ran in machine code (nfcast's JIT): \"instructions\" counts the interpreter's part only\n");
     print_table(&total, "", line_names, NOISE, 1);
     print_table(&lines, "line", line_names, NOISE, top);
     if (bytes) { /* a line can move far more than its instructions show: a bulk copy */
       order_by = 1;
       print_table(&lines, "line, by bytes", line_names, NOISE, top);
+    }
+    if (has_jit_instructions()) {
+      static const char *const jit_names[2] = {"machine instr", "bytes"};
+      table jit = {0};
+      st = query(bytes ? "SELECT l.file || ':' || l.line || ' ' || l.function AS k, r.input_size, SUM(l.jit_instructions),"
+                         " SUM(l.load_bytes + l.store_bytes) FROM ir_lines l JOIN runs r USING (run_id)"
+                         " WHERE l.run_id IN (%s) AND l.jit_instructions > 0 GROUP BY k, r.input_size ORDER BY k;"
+                       : "SELECT l.file || ':' || l.line || ' ' || l.function AS k, r.input_size, SUM(l.jit_instructions), 0"
+                         " FROM ir_lines l JOIN runs r USING (run_id)"
+                         " WHERE l.run_id IN (%s) AND l.jit_instructions > 0 GROUP BY k, r.input_size ORDER BY k;");
+      collect(&jit, st, counts, 0);
+      order_by = 0;
+      print_table(&jit, "line, in machine code", jit_names, NOISE, top);
     }
   }
   read_sizes("sites", counts);

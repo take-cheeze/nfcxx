@@ -138,7 +138,10 @@ inline Proto* owner_proto(Frame& f) {
 #ifdef NFCAST_COUNT_NODES
 struct LineCount {
   std::uint64_t n = 0, lb = 0, sb = 0;
+  std::uint64_t mi = 0;  // machine instructions of the JIT's loops, in a merged run (jit::count::merged)
 };
+// Set when a merged run has loops to add: called once, before the counts are written.
+extern void (*line_counts_extra)();
 LineCount* line_count_slot(const Proto& P, int line);
 LineCount* line_count_slot(const std::string& file, const std::string& function, int line);  // the SQL machine's (nfcast_sqlvm.cpp)
 extern thread_local LineCount* count_at;  // the line now running, which a built-in's bytes are charged to
