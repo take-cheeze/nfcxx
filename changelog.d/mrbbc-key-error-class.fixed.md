@@ -1,0 +1,1 @@
+- mrbbc: `KeyError` is a class (an `IndexError`), so `rescue KeyError` and `raise KeyError` work; `Hash#fetch` already raised it by name.

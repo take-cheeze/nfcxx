@@ -163,6 +163,9 @@ output is compared with CRuby (`tests/mrbbc/discourse/README.md` lists the cases
 | `mrbbc_discourse_batch4.rb` | `xml_cleaner.rb`, `email/poller.rb`, `admin_dashboard/reports/resolved_report.rb`, `seed_data/admin_dashboard_sections.rb`, `json_api_kit/adapter/definition.rb`, `theme_store/directory_importer.rb` (with an in-memory dashboard table, the importer base and FileUtils stand-ins; the driver prepares a scratch directory) |
 | `mrbbc_discourse_batch5.rb` | `json_api_kit/adapters/active_record/pagination/direction.rb` and its `ascending`/`descending`, `pagination/nulls.rb` and its `first`/`last`/`undeclared` (with an Adapter base-class stand-in; value equality, `hash` keys, the `case` factories and their ArgumentError) |
 | `mrbbc_discourse_batch6.rb` | `seed_data/admin_dashboard_reports.rb`, `admin_dashboard/reports/mounter.rb`, `email_templates_finder.rb`, `reviewable/editable_fields.rb`, `sidekiq_logster_reporter.rb` (with an in-memory report table, SiteSetting, registry, Discourse errors, Reviewable's Collection/Item, a Logster recorder, and a small Enumerable stand-in) |
+| `mrbbc_discourse_batch7.rb` | the JSON:API ActiveRecord adapter's `pagination/paginator.rb` (`Forwards`, `Backwards`), `empty_page.rb`, `around.rb`, `row.rb`, `order/position.rb`, `page/window.rb`, `page/per_owner.rb`, `page/requested/{after,before,first,around}.rb`, `query/collection.rb` (with an Order, Cursor and Window over a plain Array, the Query and Requested bases, limits and anchors: next/previous cursors forwards and backwards, a probe window, the cursor and segment errors) |
+| `mrbbc_discourse_batch8.rb` | `migration/base_dropper.rb`, `column_dropper.rb`, `table_dropper.rb` (their `<<~SQL` heredocs with `$rcr$` and interpolation, byte for byte, against a DB that records the SQL), `badge_posts_view_manager.rb`, `admin_dashboard/reports/layout_updater.rb`, `stylesheet/manager/scss_checker.rb` (against a recording relation chain), `validators/pop3_polling_enabled_setting_validator.rb` (`rescue *CONST`, `begin/rescue/else` memoized; the reference gets an empty `net/pop`) |
+| `mrbbc_discourse_batch9.rb` | `onebox/normalizer.rb` (a private `method_missing` and `respond_to_missing?`, `end_with?(*suffixes)`), `highlight_js.rb` (a `rescue Errno::ENOENT` in a `filter_map` block, a heredoc, a class-level cache; against a scratch directory of language files), `faker/discourse.rb` (with HTMLEntities, Sanitize, Onebox::Helpers, Faker::Base stand-ins; the reference gets an empty `faker.rb`) |
 
 The other tests (`mrbbc_discourse.rb`, `_email`, `_parts`, `_auth`, `_referrer`, `_site`, `_host`) extract single methods with
 Prism and replace their Rails dependencies with named fixtures. That is 163 whole files; most of them are among the 223 that lower cleanly.
@@ -271,6 +274,24 @@ Runtime and lowering gaps met while compiling whole files. Fixed ones are listed
 - Note: the runtime does not give a program's class `Enumerable#map` / `count` / `first`: a world compiles mruby's `mrblib/enum.rb`
   (a program that includes Enumerable without it gets NoMethodError). The batch-6 fixtures carry a three-method stand-in.
 - Not run here: `service/base/step.rb`, `only_if_step.rb` and `transaction_step.rb` (the step uses `it`; Ruby 3.4 reference).
+- Fixed: `KeyError` is a class of the runtime (an IndexError): `Hash#fetch` raised it by name but a program's `rescue KeyError` or
+  `raise KeyError` was a NameError (`Order#compatible_with?` rescues it). The message of `fetch` stays the pinned mruby's
+  ("Key not found: :a"; CRuby's is "key not found: :a") (`tests/mrbbc/lower/key_error_class.rb`). `StopIteration` is the same
+  kind of gap (raised by name, no constant); not changed here, since the runtime looks it up as a program-defined class.
+- Not run here: the pagination files that use `it`, `delegate` or `define_method` (`cursor.rb`, `keyset.rb`, `keyset/key.rb`,
+  `order.rb`, `order/segment*.rb`, `predicate.rb`, `predicate/term.rb`, `scan.rb`, `window.rb`, `numbered_rows.rb`, `page_per_owner.rb`,
+  `page/requested.rb`); the batch-7 fixtures stand in for them.
+- Note: a fixture that calls `respond_to?(:to_a)` on a builtin is refused (`respond_to? of a builtin method is not lowered yet`); the
+  batch-8 relation fixture matches with `case` on Hash and Array instead. No runtime gap was found by batch 8.
+- Fixed: under GC stress (`MRBBC_GC_THRESHOLD=1`) a host error (`Errno::ENOENT` of `File.read`, `File.size`, `Dir.children`, ...)
+  was not rescued by any clause: `host_class` made the new `Errno::X` class with `gc_alloc` and only then asked for `SystemCallError`
+  (`builtin_cls` may allocate), so a collection freed the unregistered class. The superclass is looked up first now. Batch 9's
+  `highlight` group (a `rescue Errno::ENOENT` in a block, run with stress GC) is the regression guard.
+- Open: `attr_accessor(*FIELDS)` with a constant Array of symbols (`plugin/metadata.rb`): the names are known only at run time, so a
+  call site of a builtin-named accessor (`metadata.name`) is already bound to the builtin and the runtime refuses the late definition
+  ("attr_accessor of 'name', a name the lowering calls as a builtin, is not lowered yet"). A fix would resolve a splatted constant of
+  literal symbols to attr names in the lowering (a new closed-world static rule: needs a test with the constant reassigned or built at
+  run time, which must stay on the dynamic path). Not done.
 
 ## Build time of the dynamic-name paths
 
