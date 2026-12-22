@@ -1,0 +1,217 @@
+// qbe-as: the x86-64 ELF assembler for the assembly QBE (amd64_sysv) and Path B write. What it accepts it assembles as
+// GNU as does; anything else it refuses (exit status 3), for the caller to hand to another assembler.
+#pragma once
+#include <cstdint>
+#include <deque>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+[[noreturn]] void refuse(const std::string &msg); // prefixed with file:line; exit status 3
+
+struct Section;
+
+struct Sym;
+struct Value { // add - sub + c
+	Sym *add = nullptr, *sub = nullptr;
+	int64_t c = 0;
+	bool constant() const { return !add && !sub; }
+};
+
+struct Sym {
+	std::string_view name; // empty: a position the assembler marked itself
+	Section *sec = nullptr;
+	uint64_t off = 0;  // in the section's bytes, without its variable parts
+	uint32_t frag = 0; // how many of the section's variable parts come before it
+	int64_t plus = 0;  // an alias: past the label it names
+	Value equ;         // .set
+	Value size;
+	uint8_t type = 0, visibility = 0;
+	bool has_equ = false, has_size = false, abs = false, resolving = false;
+	bool global = false, weak = false, local = false, unique = false, common = false;
+	bool section_sym = false, in_reloc = false, tls = false;
+	uint64_t common_size = 0, common_align = 0;
+	int index = 0; // in .symtab
+	int group = 0; // the group section of a signature that nothing else defines
+	bool temp() const { return name.empty() || (name.size() > 1 && name[0] == '.' && name[1] == 'L'); }
+	bool ifunc() const { return type == 10; }
+};
+
+enum RType : uint8_t {
+	R_64 = 1, R_PC32 = 2, R_PLT32 = 4, R_GOTPCREL = 9, R_32 = 10, R_32S = 11, R_16 = 12, R_PC16 = 13, R_8 = 14,
+	R_PC8 = 15, R_DTPOFF64 = 17, R_TPOFF64 = 18, R_TLSGD = 19, R_TLSLD = 20, R_DTPOFF32 = 21, R_GOTTPOFF = 22,
+	R_TPOFF32 = 23, R_PC64 = 24, R_GOTPCRELX = 41, R_REX_GOTPCRELX = 42,
+	// a jump: PLT32 or PC32 is chosen when the symbols are known; a call that becomes PLT32 (another is a PC32)
+	R_BRANCH = 200, R_CALL = 201,
+};
+
+struct Fixup {
+	uint64_t off;
+	uint32_t frag;
+	int line;
+	Value v;
+	uint8_t size, type;
+	bool pcrel;
+};
+
+// A part of a section whose size relaxation finds; `off` bytes of the section's fixed bytes come before it.
+struct Frag {
+	enum Kind : uint8_t { Align, Jmp, Jcc, Uleb, Sleb } kind;
+	uint8_t cc = 0;     // Jcc
+	uint8_t p2 = 0;     // Align
+	bool code = false;  // Align: fill with nops
+	bool after_data = false; // Align: the last thing before it is data, not an instruction
+	uint8_t fill = 0;
+	bool wide = false;  // a branch in its 32-bit form
+	uint32_t max = 0;   // Align: at most this much, 0: any
+	uint32_t region = 0;
+	int line = 0;
+	uint64_t off = 0, size = 0;
+	Value v;
+};
+
+struct Reloc {
+	uint64_t off;
+	uint32_t type;
+	Sym *sym;
+	int64_t addend;
+};
+
+struct Section {
+	std::string name, group;
+	uint32_t type = 1, entsize = 0;
+	uint64_t flags = 0;
+	uint64_t align = 1;
+	std::vector<uint8_t> data; // the fixed bytes
+	uint64_t nobits_size = 0;
+	std::vector<Frag> frags;
+	std::vector<uint64_t> before; // the size of the first N variable parts
+	std::vector<Fixup> fixups;
+	std::vector<Reloc> relocs;
+	std::vector<uint8_t> out;
+	Sym *sym = nullptr;
+	int index = 0;
+	bool after_data = false;
+	bool nobits() const { return type == 8; }
+	bool exec() const { return flags & 4; }
+	uint64_t here() const { return nobits() ? nobits_size : data.size(); }
+	uint64_t size() const { return here() + (before.empty() ? 0 : before.back()); }
+};
+
+struct CfiInsn {
+	int op; // DW_CFA_*, or one of dwarf.cpp's
+	int64_t a = 0, b = 0;
+	Sym *at = nullptr; // advance_loc
+	std::string raw;   // .cfi_escape
+};
+
+struct Fde {
+	Sym *start = nullptr, *end = nullptr;
+	std::vector<CfiInsn> insns;
+	int per_enc = 0xff, lsda_enc = 0xff;
+	Value per, lsda;
+	Sym *last = nullptr;
+	int64_t cfa_offset = 8;
+	std::vector<int64_t> saved; // .cfi_remember_state
+	int line = 0;
+};
+
+struct LineEntry {
+	Sym *at;
+	unsigned file, line, column, isa, discriminator, flags;
+};
+
+struct Asm {
+	// options
+	std::string input, comp_dir;
+	bool relax_relocs = true, noexecstack = false;
+
+	const char *p = nullptr; // the cursor
+	int line = 1;
+	std::deque<Sym> syms; // in creation order
+	std::unordered_map<std::string_view, Sym *> symtab;
+	std::deque<std::string> names; // the text of names that are not in the source as such
+	std::deque<Section> sections;
+	std::unordered_map<std::string, Section *> by_name;
+	Section *cur = nullptr, *prev = nullptr, *text = nullptr, *data = nullptr, *bss = nullptr;
+	std::vector<std::pair<Section *, Section *>> stack;
+	std::unordered_map<int64_t, std::pair<Sym *, Sym *>> numbered; // 1: the last definition, and the next one
+	bool gnu_osabi = false;
+	std::vector<std::string_view> file_syms;
+
+	std::deque<Fde> fdes;
+	Fde *fde = nullptr;
+	Section *fde_sec = nullptr;
+
+	struct LineFile {
+		std::string name;
+		int dir = 0;
+		bool used = false;
+	};
+	std::vector<std::string> dirs;
+	std::vector<LineFile> files;
+	std::vector<std::pair<Section *, std::vector<LineEntry>>> lines;
+	bool loc_pending = false;
+	LineEntry loc = {nullptr, 1, 1, 0, 0, 0, 1};
+
+	// parse.cpp
+	void run(const char *src);
+	void ws();
+	bool eat(char c) {
+		ws();
+		if (*p != c)
+			return false;
+		p++;
+		return true;
+	}
+	bool at_end() {
+		ws();
+		return *p == '\n' || *p == ';' || *p == '#' || !*p;
+	}
+	void expect(char c);
+	std::string_view name(); // a symbol's or section's, quotes removed; empty if there is none
+	std::string string();
+	std::string_view word();
+	Value expr(uint8_t *rel = nullptr); // rel: the @suffix, as an RType
+	int64_t constant();
+	void directive(std::string_view d);
+	void section_directive(bool push);
+	void label(Sym *s);
+	void assign(Sym *s); // NAME = expression
+
+	Sym *sym(std::string_view name);
+	Sym *mark(); // a symbol at the current position
+	Section *section(const std::string &name, const std::string &group, uint32_t type, uint64_t flags, uint32_t entsize);
+	void change(Section *s);
+	void align(uint64_t bytes, int fill, uint32_t max);
+	void byte(int v) { cur->data.push_back((uint8_t)v); }
+	void emit(uint64_t v, int n) {
+		uint8_t b[8];
+		for (int i = 0; i < n; i++)
+			b[i] = (uint8_t)(v >> (8 * i));
+		cur->data.insert(cur->data.end(), b, b + n);
+	}
+	void fixup(const Value &v, int size, RType type, bool pcrel = false); // and its place
+	void data_value(const Value &v, int size, uint8_t rel = 0);
+
+	// x86.cpp
+	void instruction(std::string_view name);
+
+	// dwarf.cpp
+	void cfi_directive(std::string_view d);
+	void file_directive();
+	void loc_directive();
+	void line_insn(); // a pending .loc is of the code that comes now
+	void write_frames();
+	void write_lines();
+
+	// object.cpp
+	void finish();
+	uint64_t addr(const Sym *s) const { return s->off + s->sec->before[s->frag] + (uint64_t)s->plus; }
+	Value settle(Value v) const; // once addresses are known
+	void write(const std::string &path);
+};
+
+void put_uleb(std::vector<uint8_t> &out, uint64_t v);
+void put_sleb(std::vector<uint8_t> &out, int64_t v);

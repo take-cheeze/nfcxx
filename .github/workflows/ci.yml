@@ -762,6 +762,7 @@ jobs:
             run: |
               tests/pathb-qbe/run.sh
               tests/pathb-eh-tables/run.sh --all
+              tests/qbe-as/run.sh
               tests/pathb-debug/run.sh
               tests/vectorize/run.sh
               tests/vectorize/packed.sh
