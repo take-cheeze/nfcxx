@@ -3472,12 +3472,14 @@ class LocalLifetime
         next if a == :top || b == :top || (a.nil? && b.nil?)
         a ||= b
         b ||= a
-        pre = "guard#{v}:#{flag}"
-        merged[pre] = ['on']
+        pre = "guard#{v}:#{flag}".freeze
+        pre_c = "#{pre}:".freeze
+        merged[pre] = ['on'].freeze
         mg << pre
         (a.keys | b.keys).each do |k|
-          merged[pre + ':' + k] = join_values(k, a[k] || ['unknown'], b[k] || ['unknown'])
-          mg << pre + ':' + k
+          pk = pre_c + k
+          merged[pk] = join_values(k, a[k] || UNKNOWN_VAL, b[k] || UNKNOWN_VAL)
+          mg << pk
         end
       end
     end
@@ -6492,12 +6494,27 @@ class LocalLifetime
     state
   end
 
+  UNKNOWN_VAL = ['unknown'].freeze
+
   def join_states(old, edge)
-    merged = edge.dup
+    return old if old.equal?(edge)
+    merged = nil
     # Missing register definitions cannot acquire provenance from just
     # one predecessor. Slot entries exist on every path.
-    old.each { |k, a| merged[k] = join_values(k, a, edge[k] || ['unknown']) }
-    edge.each { |k, b| merged[k] = join_values(k, ['unknown'], b) unless old.key?(k) }
+    old.each do |k, a|
+      j = join_values(k, a, edge[k] || UNKNOWN_VAL)
+      unless j.equal?(a)
+        merged ||= old.dup
+        merged[k] = j
+      end
+    end
+    edge.each do |k, b|
+      next if old.key?(k)
+      merged ||= old.dup
+      merged[k] = join_values(k, UNKNOWN_VAL, b)
+    end
+    return merged || old if @guard_flags.empty? && @success_calls.empty?
+    merged ||= old.dup
     guard_shadow_join(old, edge, merged) unless @guard_flags.empty?
     join_implies(old, edge, merged) unless @success_calls.empty?
     merged
@@ -6507,11 +6524,15 @@ class LocalLifetime
   # the edge passed on unchanged: those need no sorting or widening again (a large function, such as a loop over
   # iterators, has hundreds of entries joined at every edge).
   def join_values(k, a, b)
+    return a if a.equal?(b)
     return a if a.length == 1 && b.length == 1 && a[0] == b[0]
-    return a if a.frozen? && (a.equal?(b) || a == b)
+    return a if a.frozen? && a == b
     return a if a.frozen? && b.all? { |v| a.include?(v) } # a join's result already holds b: sorted, widened
+    if a.length == 1 && b.length == 1 && !k.start_with?('value:', 'pointer:')
+      return (a[0] < b[0] ? [a[0], b[0]] : [b[0], a[0]]).freeze
+    end
     values = (a + b).uniq.sort
-    values = widen(values) if k.start_with?('value:') || k.start_with?('pointer:')
+    values = widen(values) if k.start_with?('value:', 'pointer:')
     values.freeze
   end
 
