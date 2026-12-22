@@ -323,6 +323,7 @@ class Plan
     @depmode = nil
     @ir_opt = nil
     @vec_pb = nil # -ftree-vectorize / -fno-tree-vectorize (the last): pathb-cc.rb --vectorize / --no-vectorize
+    @section_opts = [] # -ffunction-sections, -fdata-sections: pathb-cc.rb takes the same
     @vec_assoc = false # -fassociative-math (the last): pathb-cc.rb --vectorize-assoc
     @dialect = "g++"
     @dialect_asked = false
@@ -494,6 +495,8 @@ class Plan
         @dbg_g = x # also pathb-cc.rb -g: the object's line table (pb_flags)
       elsif x.start_with?("-W") || x == "-w"
         nil # warnings do not change the object code
+      elsif x == "-ffunction-sections" || x == "-fdata-sections"
+        @section_opts << x
       elsif x == "-ftree-vectorize" || x == "-fno-tree-vectorize"
         @vec_pb = x == "-ftree-vectorize" ? "--vectorize" : "--no-vectorize"
       elsif x == "-fassociative-math" || x == "-fno-associative-math"
@@ -649,6 +652,7 @@ class Plan
     f << "-g" if @dbg_g && !%w[-g0 -ggdb0].include?(@dbg_g) # -g (the last, unless -g0): the line table
     f << @vec_pb if @vec_pb
     f << "--vectorize-assoc" if @vec_assoc
+    f.concat(@section_opts)
     f.concat(@diag)
     f << "--dialect=clang" if @dialect == "clang" && @dialect_asked
     if @freestanding

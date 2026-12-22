@@ -89,6 +89,19 @@ if [ "$NFCXX_BACKEND" = gcc ] && [ "$(uname -s)" != Darwin ] && [ -s "$tmp/sec.o
   n=$(objdump -h "$tmp/sec.o" | grep -cE '\.text\._Z7sec_(foo|bar)i')
   [ "$n" -eq 2 ] && ok "-ffunction-sections: one section per function" || bad "-ffunction-sections" "$n sections, want 2"
 fi
+if [ "$NFCXX_BACKEND" != gcc ] && [ "$(uname -s)" = Linux ]; then
+  # Path B: the dead functions refer to a symbol nothing defines, one of them from a try block (its exception table goes with it)
+  cat > "$tmp/src/gcsec.cpp" <<'EOF'
+#include <stdexcept>
+int missing(int);
+int dead(int x) { return missing(x); }
+int dead_eh(int x) { try { return missing(x); } catch (const std::runtime_error &) { return 1; } }
+int live(int x) { if (x > 100) throw std::runtime_error("big"); return x + x; }
+int main() { try { if (live(4) != 8) return 1; live(101); } catch (const std::exception &) { return 0; } return 2; }
+EOF
+  check "Path B: -ffunction-sections with --gc-sections drops dead functions" sh -c "'$nfcxx' --backend=pathb -O2 -ffunction-sections \
+    -fdata-sections '$tmp/src/gcsec.cpp' -Wl,--gc-sections -o '$tmp/gcsec' && '$tmp/gcsec'"
+fi
 # -m ISA options: gcc's macros for them (__AVX2__, ...) are the front end's, on both backends, and gcc compiles the
 # generated C with them, so an intrinsic of that ISA expands (-mlzcnt with _lzcnt_u32 and no target attribute)
 if [ "$(uname -m)" = x86_64 ]; then

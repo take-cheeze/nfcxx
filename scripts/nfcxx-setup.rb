@@ -335,6 +335,9 @@ module NfcxxSetup
     pb.("--asan") if flag.("asan") && backend == "pathb"
     pb.("--pic") if flag.("pic")
     pb.("--vectorize-assoc") if flag.("vec_assoc") && backend == "pathb"
+    # -ffunction-sections, -fdata-sections: pathb-cc.rb takes the same options (the gcc backend has them from the loop)
+    sections = opts.fetch("section_opts", "").split("\x1f", -1).reject(&:empty?)
+    pb.(*sections) if backend == "pathb" && !sections.empty?
     diag = opts.fetch("diag_opts", "").split("\x1f", -1).reject(&:empty?)
     pb.(*diag) unless diag.empty?
     pb.("--dialect=clang") if backend == "pathb" && opts.fetch("dialect", "") == "clang" && !opts.fetch("dialect_asked", "").empty?

@@ -158,7 +158,7 @@ EXIT_PARTIAL = 3
 EXIT_NOFP = 5   # --no-fp: the code QBE wrote uses SSE or x87 (nfcc's -mno-sse; scripts/pathb-cc.rb does not retry this one)
 
 def usage_exit
-  warn "usage: pathb-ssa-build [-o OUT.s] [--qbe=PATH] [--no-opt] [--no-fp] [--no-unwind] [--vectorize] [--vectorize-assoc] [--avx2] [--trap-checks] [--no-pie] [--safe | --asan] [--pic] [--debug-lines] [--target=i386|i386_regparm3] [--m16] [--il=OUT.ssa [--il-only]] FILE.ir"
+  warn "usage: pathb-ssa-build [-o OUT.s] [--qbe=PATH] [--no-opt] [--no-fp] [--no-unwind] [--vectorize] [--vectorize-assoc] [--avx2] [--function-sections] [--data-sections] [--trap-checks] [--no-pie] [--safe | --asan] [--pic] [--debug-lines] [--target=i386|i386_regparm3] [--m16] [--il=OUT.ssa [--il-only]] FILE.ir"
   exit EXIT_USAGE
 end
 
@@ -169,6 +169,8 @@ end
 
 $qbe_path = nil
 $qbe_flags = []   # --no-fp (qbe -n) and --no-unwind (qbe -U): nfcc's -mno-sse and -fno-asynchronous-unwind-tables
+$function_sections = false   # --function-sections, --data-sections: see with_sections
+$data_sections = false
 $il_path = nil
 $il_only = false   # --il-only: write the IL (--il) and stop, no QBE and no assembly (lib/eval's qbemir route, docs/notes/eval.md)
 $target32 = nil   # --target=i386 or i386_regparm3: the 32-bit QBE target the (32-bit) IR is emitted for
@@ -697,16 +699,58 @@ def collect_symbol_refs(x, out)
   end
 end
 
+# -ffunction-sections and -fdata-sections: the IL with a section of its own for each function (.text.NAME) or object (.data.NAME,
+# .bss.NAME when it is all zeros, .tdata.NAME and .tbss.NAME when it is thread-local), as gcc names them, so that ld's --gc-sections
+# can drop it. A definition that has a section already (__attribute__((section))) keeps it. The assembler takes the type of a
+# .bss.* and a .tbss.* section (nobits) from its name.
+SECTION_DEF = /^((?:export )?)((?:thread )?)((?:export )?)(function (?:[^$\n]* )?|data )\$("[^"\n]+"|[^\s(=]+)([^\n]*)$/
+
+def with_sections(il, functions, data)
+  il.gsub(SECTION_DEF) do |line|
+    m = Regexp.last_match
+    fn = m[4].start_with?("function")
+    next line unless fn ? functions : data
+
+    if fn
+      base, flags = ".text", "ax"
+    else
+      zeros = m[6].match?(/\{ z \d+(?:, z \d+)* \}\s*\z/)
+      thread = !m[2].empty?
+      base = (thread ? ".t" : ".") + (zeros ? "bss" : "data")
+      flags = thread ? "awT" : "aw"
+    end
+    "#{m[1]}#{m[2]}#{m[3]}section \"#{base}.#{m[5].delete('"')}\" \"#{flags}\" #{m[4]}$#{m[5]}#{m[6]}"
+  end
+end
+
+# The tables QBE writes after a function (a switch's jump table, the unwinder's call-site table) in one section for the whole unit,
+# each moved to a section of the function's own (.data.rel.ro.NAME, .gcc_except_table.NAME, as gcc's): a table refers to its
+# function, so one table in use would otherwise keep every function that has one.
+def with_table_sections(asm)
+  fn = nil
+  asm.each_line.map do |line|
+    if (m = line.match(/\A\.section "?\.text\.([^",\n]+)"?,/))
+      fn = m[1]
+    elsif line.start_with?(".section ", ".text", ".data", ".bss")
+      fn = nil
+    elsif fn && (m = line.match(/\A\t\.section (\.data\.rel\.ro|\.gcc_except_table),(.*)\n\z/))
+      next "\t.section \"#{m[1]}.#{fn}\",#{m[2]}\n"
+    end
+    line
+  end.join
+end
+
 # The assembly of the QBE IL text, or nil with the QBE error text in `err`. QBE reads the IL from its standard input (no
 # temporary file: the native build of this script has no Dir.mktmpdir).
 def assemble(il)
+  il = with_sections(il, $function_sections, $data_sections) if $function_sections || $data_sections
   File.write(ENV["PATHB_SSA_KEEP_QBE"], il) unless ENV["PATHB_SSA_KEEP_QBE"].to_s.empty?   # debugging: the QBE input
   qbe_args = ENV.key?("PATHB_QBE_TARGET") && !$target32 ? ["-t", qbe_target] : []
   qbe_args += $qbe_flags
   asm, err, st = Open3.capture3(qbe_binary, *qbe_args, "-", stdin_data: il)
   return [nil, err] unless st.success?
 
-  [asm, nil]
+  [$function_sections ? with_table_sections(asm) : asm, nil]
 end
 
 # The functions as the emitter takes them: the optimized ones (what reading PathbEgraph.optimize_forms's text gives), or with
@@ -777,6 +821,8 @@ while args.first&.start_with?("-") && args.first != "-"
   when "--vectorize" then $qbe_flags << "-V"
   when "--vectorize-assoc" then $qbe_flags << "-F"
   when "--avx2" then $qbe_flags << "-Y"
+  when "--function-sections" then $function_sections = true
+  when "--data-sections" then $data_sections = true
   when "--safe" then safe = true
   when "--asan" then asan = true
   when "--profile" then prof = true   # the profiler hooks (docs/notes/profiler.md, "Path B")
