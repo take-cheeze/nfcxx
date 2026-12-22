@@ -444,6 +444,9 @@ functions of the sljit bench (360 KB; `tests/qbe-mir/sljit/bench.c`, eager). Ins
 | of which QBE's parser | 137M | 26M | 162M | 28M |
 | translate, time | 32 ms | 18 ms | 20 ms | 9.5 ms |
 
+The pinned `3rd/qbe` (`010391d9`) does not have the parser changes below: it reads with `fgetc` and clears the tables
+again, so the "after" columns hold only with that branch merged.
+
 The parser (the fork's branch `qbemir-parse-speed` of `3rd/qbe`; QBE's output is unchanged, see
 `docs/notes/pathb-qbe-parser-performance.md`):
 - **Table clears.** The temps' and blocks' hash tables (64 KB each) were cleared after every function: 128 KB of
@@ -653,14 +656,27 @@ entry.
 
 **Atomics.** `xadd` and `cmpxchg` call qbemir's helpers (`qbemir.xadd.w`, `qbemir.cas.l`, ...), as MIR's code does.
 
-**Code.** There is one pass over the blocks in QBE's order. Every temporary has an 8-byte frame slot. The heaviest
-integer temporaries, by use counts weighted 10x per loop, live in sljit's saved registers instead. A loop is a back
-edge to an earlier block in that order. Float temporaries live in FR4..FR14 when used more than twice as much as the
-calls around them, and are spilled around calls, since SysV has no callee-saved xmm registers. Loads and extensions go
-through a scratch register and are stored at full width. A compare that feeds the `jnz` right after it is fused. Phi
-copies go on the edges: for `jnz`, the taken side's copies go in an out-of-line stub. A block whose phis read each
-other's targets goes through staging slots. `jtab` is a compare chain. Aggregate copies go through a 64-byte buffer,
-or `memmove` above that.
+**Code.** There is one pass over the blocks in QBE's order. Every temporary has an 8-byte frame slot, or a register
+(below). Loads, stores and extensions work on registers directly; without one they go through a scratch register and
+are stored at full width. A compare that feeds the `jnz` right after it is fused, and leaves no value when nothing else
+reads it. Phi copies go on the edges: for `jnz`, the taken side's copies go in an out-of-line stub, unless there are
+none. The copies of an edge are one parallel copy: ordered so that no source is overwritten before it is read, a cycle
+broken through a scratch register (staging slots only for a `jtab`'s targets and past 32 phis). `jtab` is a compare
+chain. Aggregate copies go through a 64-byte buffer, or `memmove` above that.
+
+**Registers.** `regalloc` is a linear scan over the blocks in the order they are laid out:
+- Each temporary has one interval, from its definition to its last use, extended over every loop it is live into. Phis
+  and copies are joined with their sources where the intervals do not meet, so most of an edge's copies disappear.
+- An interval with no call inside may take a scratch register (R3-R6), any other one of the saved registers. When
+  none is free, the interval that weighs least (uses, 10x per loop) stays in its slot. Float temporaries live in
+  FR4..FR14, and are saved around the calls inside their interval, since SysV has no callee-saved xmm registers.
+- The out-of-line calls (tier-up, landing pads) save the scratch registers that are live there.
+- The IL need not be SSA. A temporary defined several times, or read where its definition does not dominate, gets
+  an interval that covers all of its positions and the loops around them, and is not joined.
+- The tables of one function come from a block of memory kept for the next, so a small function costs no `malloc`.
+
+`QBEMIR_SLJIT_NOREG=1` keeps every temporary in its slot. `tests/qbe-mir/il/regalloc.ssa` and random IL
+(`tests/qbe-mir/sljit/fuzz.rb`, from `sljit.sh`) check it against MIR's results.
 
 **Linking.** MIR imports each sljit function as `qbemir.mem.<address>`, which `resolve()` answers. sljit code refers to
 a symbol through a rewritable jump (calls) or a patchable constant (addresses); with tiering, a call by name loads a
@@ -718,6 +734,18 @@ Kernel run times, in ms (each kernel's unit of 5 functions takes about 0.4 ms to
 
 sljit's code is in the range of MIR `-O0`'s (0.9-1.4x), and 1.3-5x slower than `-O2` on loops. Before registers it was
 2-4x slower than `-O0`.
+
+With the linear scan (the heaviest temporaries had the saved registers for the whole function before), sljit's code
+alone (`QBEMIR_TIERUP=0`), on another VM, best of the runs:
+
+| | before | linear scan |
+|---|---:|---:|
+| `kdot(20000)` | 37.9 ms | 10.8 ms |
+| `kmatmul(100)` | 20.6 ms | 11.9 ms |
+| `kcollatz(300)` | 80.0 ms | 73.0 ms |
+| `kfib(32)` | 13.4 ms | 10.6 ms |
+| making the 500 functions' code | 5.2-5.8 ms | 4.0-4.5 ms |
+| making the code of Path B's C++ (91 units) | 12.4 ms | 11.8 ms |
 
 Path B's C++ (the 83 cases, the sums of qbemir-run's `--time` over them; the inline asm cases' assembler is about 90 ms
 of each link):

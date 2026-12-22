@@ -104,6 +104,18 @@ interpreter takes it. Its compiled tier:
 
   `qbe` took twice that before `scripts/setup-qbe.sh` built it with `-O2`. Loading `qbe-as`'s object in the host without `ld` (as qbemir
   does for inline asm) would save at most the last column, about 1 ms of it `ld`'s own work and the rest starting it, so it is not done.
+- **The text between the stages** (IR text, QBE's IL, assembly) costs about a quarter of the compile, so a binary form of all
+  three saves less than that (it is written and read too). Measured with timers in the emitter and in QBE, ms:
+
+  | | `fib` | 300 methods |
+  | --- | ---: | ---: |
+  | IR read by the emitter (tokens, forms) | 6.2 | 1,560 |
+  | IL joined and written (each line's formatting is in the translation, not counted) | 1.4 | 390 |
+  | IL parsed by `qbe` | 4.4 | 1,080 |
+  | assembly printed by `qbe` | 0.6 | 150 |
+  | assembly read by `qbe-as` (at most) | 1.5 | 200 |
+  | text, of the whole | 14 of 48 | 3,400 of 13,700 |
+  | the emitter's translation, QBE's passes | 19 + 11.6 | 6,200 + 3,870 |
 - **The modes** (`NFCAST_RB_TIER`):
   - `background` (the default). A program whose entry is cached runs compiled from its start. Otherwise it starts
     interpreted. After `NFCAST_RB_TIER_AFTER` interpreted calls of module functions (default 2000) it starts the compile
