@@ -1,0 +1,1 @@
+{ global: qbe_as_object; local: *; };

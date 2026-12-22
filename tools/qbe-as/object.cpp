@@ -442,7 +442,7 @@ static_assert(sizeof(ElfSym) == 24 && sizeof(ElfRela) == 24, "ELF layout");
 
 } // namespace
 
-void Asm::write(const std::string &path) {
+std::string Asm::write() {
 	std::vector<Shdr> sh(1);
 	Strtab shstr, str;
 	line = 0;
@@ -651,13 +651,5 @@ void Asm::write(const std::string &path) {
 	le(sh.size(), 2);
 	le(sh.size() - 1, 2);
 	body.replace(0, 64, out);
-
-	FILE *f = fopen(path.c_str(), "wb");
-	bool ok = f && fwrite(body.data(), 1, body.size(), f) == body.size();
-	if (f && fclose(f) != 0)
-		ok = false;
-	if (!ok) {
-		perror(path.c_str());
-		exit(1);
-	}
+	return body;
 }

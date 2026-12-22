@@ -7,12 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 
-static Asm *the_asm;
-
-[[noreturn]] void refuse(const std::string &msg) {
-	fprintf(stderr, "%s:%d: %s\n", the_asm->input.c_str(), the_asm->line, msg.c_str());
-	exit(3);
-}
+void refuse(const std::string &msg) { throw Refusal{msg}; }
 
 namespace {
 
@@ -788,7 +783,6 @@ void Asm::directive(std::string_view d) {
 }
 
 void Asm::run(const char *src) {
-	the_asm = this;
 	p = src;
 	symtab.reserve(4096);
 	text = cur = section(".text", "", 1, 6, 0);
@@ -856,54 +850,16 @@ void Asm::run(const char *src) {
 		refuse("missing .cfi_endproc");
 }
 
-// ---- the command ----
-
-int main(int argc, char **argv) {
-	Asm as;
-	std::string out = "a.out";
-	the_asm = &as;
-	for (int i = 1; i < argc; i++) {
-		std::string a = argv[i];
-		if (a == "-o" && i + 1 < argc)
-			out = argv[++i];
-		else if (a == "--64")
-			;
-		else if (a == "--noexecstack")
-			as.noexecstack = true;
-		else if (a == "-mrelax-relocations=no" || a == "-mrelax-relocations=yes")
-			as.relax_relocs = a.back() == 's';
-		else if (a == "--help") {
-			puts("usage: qbe-as [--64] [--noexecstack] [-mrelax-relocations=yes|no] -o FILE.o FILE.s");
-			puts("Exit status 3: something in FILE.s or the options is not supported.");
-			return 0;
-		} else if ((a.size() > 1 && a[0] == '-') || !as.input.empty()) {
-			fprintf(stderr, "qbe-as: argument not supported: %s\n", a.c_str());
-			return 3;
-		} else
-			as.input = a;
+bool Asm::assemble(const std::string &src, std::string &out) {
+	try {
+		if (memchr(src.data(), 0, src.size()))
+			refuse("a NUL byte in the source");
+		run(src.c_str());
+		finish();
+		out = write();
+		return true;
+	} catch (const Refusal &r) {
+		out = input + ":" + std::to_string(line) + ": " + r.msg;
+		return false;
 	}
-	if (as.input.empty()) {
-		fprintf(stderr, "qbe-as: no input file\n");
-		return 1;
-	}
-	FILE *f = as.input == "-" ? stdin : fopen(as.input.c_str(), "rb");
-	if (!f) {
-		perror(as.input.c_str());
-		return 1;
-	}
-	std::string src;
-	char buf[1 << 16];
-	for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;)
-		src.append(buf, n);
-	if (ferror(f)) {
-		perror(as.input.c_str());
-		return 1;
-	}
-	if (memchr(src.data(), 0, src.size()))
-		refuse("a NUL byte in the source");
-	as.run(src.c_str());
-	as.finish();
-	as.write(out);
-	fflush(stdout);
-	_Exit(0); // the tables need no freeing
 }

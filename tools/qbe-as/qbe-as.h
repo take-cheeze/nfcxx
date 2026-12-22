@@ -1,5 +1,6 @@
 // qbe-as: the x86-64 ELF assembler for the assembly QBE (amd64_sysv) and Path B write. What it accepts it assembles as
-// GNU as does; anything else it refuses (exit status 3), for the caller to hand to another assembler.
+// GNU as does; anything else it refuses, for the caller to hand to another assembler. The command is main.cpp (a refusal
+// is exit status 3), the library lib.cpp (libqbe-as.h).
 #pragma once
 #include <cstdint>
 #include <deque>
@@ -8,7 +9,10 @@
 #include <unordered_map>
 #include <vector>
 
-[[noreturn]] void refuse(const std::string &msg); // prefixed with file:line; exit status 3
+struct Refusal {
+	std::string msg;
+};
+[[noreturn]] void refuse(const std::string &msg); // throws a Refusal; Asm::assemble adds file:line
 
 struct Section;
 
@@ -156,6 +160,8 @@ struct Asm {
 	LineEntry loc = {nullptr, 1, 1, 0, 0, 0, 1};
 
 	// parse.cpp
+	// The object of SRC, whose text must outlive the call. False: refused, with the reason in out.
+	bool assemble(const std::string &src, std::string &out);
 	void run(const char *src);
 	void ws();
 	bool eat(char c) {
@@ -210,7 +216,7 @@ struct Asm {
 	void finish();
 	uint64_t addr(const Sym *s) const { return s->off + s->sec->before[s->frag] + (uint64_t)s->plus; }
 	Value settle(Value v) const; // once addresses are known
-	void write(const std::string &path);
+	std::string write(); // the object file
 };
 
 void put_uleb(std::vector<uint8_t> &out, uint64_t v);

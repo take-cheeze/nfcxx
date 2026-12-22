@@ -3,7 +3,7 @@
 // calls the module back through mrbbc_user_call and mrbbc_user_yield, defined here: they forward to the module's own
 // (interpreted or compiled).
 //
-// The compiled tier: the same IR compiled (pathb-qbe-emit, QBE, cc -shared) into a shared object kept in a cache directory
+// The compiled tier: the same IR compiled (pathb-qbe-emit, QBE, qbe-as and ld) into a shared object kept in a cache directory
 // under the digest of the IR and of the tools. A run whose object is in the cache runs compiled from its start. Otherwise the
 // program starts interpreted; after NFCAST_RB_TIER_AFTER interpreted calls of module functions it starts the compile in a
 // detached process, and when the object appears the module's functions run compiled from their next call; a call already
@@ -15,7 +15,7 @@
 //   NFCAST_RB_TIER_AFTER=N  the interpreted calls and loop back-edges before a background compile starts (default 2000;
 //                          0: at once)
 //   NFCAST_RB_CACHE=DIR    the cache (default ${XDG_CACHE_HOME:-~/.cache}/nfcast-rb), made 0700
-//   NFCAST_RB_EMIT, QBE, CC  the tools of the compile (defaults: the repository's build/mrbbc-scripts/pathb-qbe-emit, or
+//   NFCAST_RB_EMIT, QBE, NFCAST_RB_AS, CC  the tools of the compile (defaults: the repository's build/mrbbc-scripts/pathb-qbe-emit, or
 //                          scripts/pathb-qbe-emit.rb on scripts/mrb.rb when that is not built, build/qbe/qbe, and cc)
 //   NFCAST_RB_SO=PATH      run the module's functions from the shared object PATH where it defines them (no cache)
 //   NFCAST_RB_SO_AFTER=N   with NFCAST_RB_SO: switch to it after N interpreted calls, not at the start (a test of the mixed

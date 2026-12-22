@@ -59,7 +59,7 @@ def own_assembler?(target, asopt, s_path, out, err)
   return false unless target == "amd64_sysv"
 
   exe = File.join(ROOT, "build", "qbe-as", "qbe-as")
-  srcs = %w[qbe-as.h parse.cpp x86.cpp object.cpp dwarf.cpp].map { |f| File.join(ROOT, "tools", "qbe-as", f) }
+  srcs = %w[qbe-as.h main.cpp parse.cpp x86.cpp object.cpp dwarf.cpp].map { |f| File.join(ROOT, "tools", "qbe-as", f) }
   unless File.file?(exe) && srcs.none? { |f| File.mtime(f) > File.mtime(exe) }
     run!(RUBY, File.join(ROOT, "scripts", "qbe-as.rb"), "--quiet")
   end

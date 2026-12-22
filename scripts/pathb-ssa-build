@@ -725,7 +725,7 @@ end
 
 # The text of an (asm-decl HEX) form: its hex digits as bytes, one line (a line ends with a newline for the assembler).
 def text_of_asm_decl(f)
-  text = [f[1].to_s].pack("H*")
+  text = [f[1].to_s].pack("H*").chomp("\0") # (the string literal's end)
   text.end_with?("\n") ? text : text + "\n"
 end
 

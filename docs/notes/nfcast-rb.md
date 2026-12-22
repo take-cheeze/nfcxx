@@ -78,15 +78,18 @@ inputs beside it) runs `nfcast-rb [--check] [--progname=NAME] PROGRAM.ir [ARGS..
 `$0` (and the name its uncaught errors start with) in place of the IR's path. `--check` only loads the IR and says whether the
 interpreter takes it. Its compiled tier:
 
-- **The cache.** An entry is a shared object named by a 128-bit digest of the IR text, the emitter, QBE, the C compiler
-  and the host executable. The default directory is `${XDG_CACHE_HOME:-~/.cache}/nfcast-rb` (`NFCAST_RB_CACHE`). It is
+- **The cache.** An entry is a shared object named by a 128-bit digest of the IR text, the emitter, QBE, the assembler,
+  the C compiler and the host executable. The default directory is `${XDG_CACHE_HOME:-~/.cache}/nfcast-rb` (`NFCAST_RB_CACHE`). It is
   made 0700, and one that another user could write to is refused: the program then runs interpreted. An entry is written
   under a temporary name and renamed into place, so a reader sees a whole object or none.
 - **The compile** is the compiled program's own back end:
   - `pathb-qbe-emit` (the native `build/mrbbc-scripts/pathb-qbe-emit`, or `scripts/pathb-qbe-emit.rb` on `scripts/mrb.rb`
     when that is not built);
   - then `qbe`;
-  - then `cc -shared -Wl,-Bsymbolic`. QBE's code is not position-independent; `-Bsymbolic` binds the object's references
+  - then, on x86-64 Linux, `qbe-as` (`docs/notes/pathb-qbe-as.md`; `scripts/nfcast-rb-build.rb` builds it) and `ld -shared
+    -Bsymbolic`: 7 ms where `cc -shared` takes 18 for a small program (65 KB of assembly), 24 ms for 84 with 1.5 MB. `cc -shared
+    -Wl,-Bsymbolic` does both when `qbe-as` is not built or refuses the file, when `CC` is set, with `NFCAST_RB_AS=cc`, and on
+    other hosts. QBE's code is not position-independent; `-Bsymbolic` binds the object's references
     to its own functions inside it, so the link accepts the PC-relative references.
 
   The object calls the runtime in the host, which exports it.

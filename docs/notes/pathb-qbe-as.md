@@ -1,6 +1,6 @@
 # The x86-64 assembler for QBE's output
 
-`tools/qbe-as` assembles what QBE (`amd64_sysv`) and Path B write into an x86-64 ELF object. It is opt-in:
+`tools/qbe-as` assembles what QBE (`amd64_sysv`) and Path B write into an x86-64 ELF object. Path B's driver uses it when asked:
 
 ```
 NFCXX_PATHB_AS=qbe-as ./nfcxx a.cpp -o a
@@ -9,6 +9,20 @@ NFCXX_PATHB_AS=qbe-as ./nfcxx a.cpp -o a
 `scripts/pathb-cc.rb` then builds it on first use (`scripts/qbe-as.rb`, into `build/qbe-as`) and runs it in place of
 `cc -c`. Unset or `gas` keeps GNU as. It is used for x86-64 Linux objects only: `--i386`, `--target=mingw64`, `--target=csky`
 and the other hosts keep their assemblers. The linker is still the toolchain's.
+
+Two in-process compilers use it by default on x86-64, with `cc` for what it refuses:
+
+- qbemir's inline asm (`docs/notes/qbe-mir.md`, "Inline asm"), through the library below; `QBEMIR_AS=gas` turns it off;
+- nfcast-rb's compiled tier (`docs/notes/nfcast-rb.md`, "The compile"): `qbe-as` and `ld -shared` in place of
+  `cc -shared`; `NFCAST_RB_AS=cc` turns it off.
+
+The sljit and MIR tiers and nfcast's loop JIT keep their own encoders: they write code into memory without going through text.
+
+## The library
+
+`build/qbe-as/libqbe-as.so` (`scripts/qbe-as.rb --lib`; `tools/qbe-as/libqbe-as.h`) has one function, `qbe_as_object`: text in,
+the object's bytes or the reason of a refusal out. It keeps no state, so any number of threads may call it. Its C++ runtime is
+linked in and hidden, and a C host `dlopen`s it without linking C++.
 
 ## The contract
 
@@ -43,5 +57,5 @@ either; not starting the `cc` driver saves another 1.5 ms.
 ## Tests
 
 `tests/qbe-as/run.sh` compares objects with GNU as's for its cases, every padding length, random sources, QBE's tests and Path
-B's output, checks what must be refused, and runs a program built with it. `scripts/qbe-as-check.rb FILE.s...` compares the two
+B's output, checks what must be refused and the library (`lib.c`, 8 threads), and runs a program built with it. `scripts/qbe-as-check.rb FILE.s...` compares the two
 assemblers on any source; `scripts/qbe-as-fuzz.rb DIR [COUNT] [SEED]` writes random ones.

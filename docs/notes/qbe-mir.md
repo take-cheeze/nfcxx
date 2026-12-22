@@ -4,7 +4,7 @@
 in the calling process, with [MIR](https://github.com/vnmakarov/mir). There is no `.s` file, assembler, linker,
 `dlopen` or child process. It is the first step towards a low-overhead JIT for nfcxx: `lib/eval` can use it (opt-in, see
 "nfceval" below); `lib/ffi` and the numeric tier of `lib/ast` run the whole `nfcxx -shared` pipeline and then `dlopen` the
-result. Inline asm is assembled by a child `cc` (see "Inline asm").
+result. Inline asm is assembled by `tools/qbe-as` in process, or a child `cc` (see "Inline asm").
 
 ```
 scripts/setup-qbe-mir.sh        # build/qbe-mir/libqbemir.a, libqbemir.so, qbemir-run and libnfcxxld.so (MIR: the submodule 3rd/mir)
@@ -116,8 +116,9 @@ of the IL (one per helper, and one per file-scope `asm`), which `scripts/pathb-s
 qbemir (`undefined symbol __pathb_asm_...`).
 
 Now `qbemir_add_il` gathers the decoded texts of every unit (each distinct text once: two units with the same asm have
-the same weak helper), and `qbemir_link`, before MIR links, has the system's assembler make an object of them
-(`${CC:-cc} -c -x assembler`, one child process per context) and loads that object in process (`qbemir-elf.c`): the
+the same weak helper), and `qbemir_link`, before MIR links, has an assembler make an object of them
+(on x86-64 `tools/qbe-as` in process, `build/qbe-mir/libqbe-as.so`; for what it refuses, without that library, with
+`QBEMIR_AS=gas` and on other targets `${CC:-cc} -c -x assembler`, one child process per context) and loads that object in process (`qbemir-elf.c`): the
 sections copied into a mapping, the code part made read and execute, the relocations applied. The object's undefined
 symbols are looked up as an asm operand means them: the IL's definitions, local ones too (`"m"(static_var)`,
 `"i"(&x)`), then the process (`dlsym`). The IL's calls of the helpers then resolve to the object's symbols, and so do
@@ -132,7 +133,9 @@ symbols are looked up as an asm operand means them: the IL's definitions, local 
   terminator, relocated (its PC-relative references to the code), and registered with `__register_frame` (and removed
   by `__deregister_frame` in `qbemir_free`), so an exception thrown from an asm helper's callee unwinds through a helper
   that keeps no frame pointer (`tests/qbe-mir/cases/asm_cfi_eh.cpp`: aborted before), and gdb gets the same FDEs.
-- **Cost.** Assembling costs about 6 ms (one `cc -c`); with a code cache (`qbemir_cache`) the object is kept in its
+- **Cost.** With qbe-as, a unit with inline asm links in 0.4-0.5 ms, where one `cc -c` makes it 5-6 ms; its object is not kept in
+  the code cache. `QBEMIR_AS_DEBUG=1` prints which assembler ran, and why qbe-as did not; `tests/qbe-mir/asm.sh` checks each
+  way. With `cc` and a code cache (`qbemir_cache`) the object is kept in its
   directory as `asm-HASH.o` (a hash of the text) and the next run only loads it (0.2 ms). Units without asm pay nothing.
 
 All of `tests/c/inline_asm_*.c` (basic forms, fixed registers, clobbers, flag outputs, memory operands on statics and

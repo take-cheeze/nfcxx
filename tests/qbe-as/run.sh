@@ -64,6 +64,19 @@ L
 "$bin" --32 -o "$work/r.o" tests/qbe-as/cases/dwarf.s 2> /dev/null; [ $? -eq 3 ] || { echo "FAIL --32 is not refused"; fail=1; }
 echo "ok refusals: $refused sources"
 
+# the library: the command's objects, from a C host and 8 threads
+if lib=$(ruby scripts/qbe-as.rb --lib) && "${CC:-cc}" -O1 -Wall -o "$work/lib" tests/qbe-as/lib.c -ldl -lpthread; then
+  args=()
+  for s in tests/qbe-as/cases/*.s; do
+    o=$work/lib.$(basename "$s").o
+    "$bin" -o "$o" "$s" && args+=("$s" "$o")
+  done
+  if [ ${#args[@]} -gt 0 ] && "$work/lib" "$lib" "${args[@]}"; then echo "ok library"; else echo "FAIL library"; fail=1; fi
+  [ "$(nm -D --defined-only "$lib" | awk '{print $3}')" = qbe_as_object ] || { echo "FAIL the library exports more than qbe_as_object"; fail=1; }
+else
+  echo "FAIL library: not built"; fail=1
+fi
+
 if [ -x build/qbe/qbe ]; then
   for f in 3rd/qbe/test/*.ssa; do
     build/qbe/qbe -t amd64_sysv "$f" > "$work/qbe/$(basename "$f").s" 2> /dev/null || rm -f "$work/qbe/$(basename "$f").s"
@@ -101,6 +114,9 @@ C
     cmp <(objdump -srd "$work/$t.gas.o" | tail -n +3) <(objdump -srd "$work/$t.qbe-as.o" | tail -n +3) || { echo "FAIL $t: the objects differ"; fail=1; }
   done
   "${CXX:-g++}" "$work/a.qbe-as.o" -o "$work/a" && [ "$("$work/a")" = "$(printf 'big 3\nbig 4\n3 5 4.5')" ] || { echo "FAIL the program"; fail=1; }
+  # file-scope asm is taken too (its text has no NUL)
+  printf '__asm__(".globl fs\\nfs: ret\\n");\nvoid fs(void);\nint g(void) { fs(); return 1; }\n' > "$work/fs.c"
+  scripts/pathb-cc.rb --keep="$work/fs" -c "$work/fs.c" -o "$work/fs.o" && "$bin" -o "$work/fs2.o" "$work"/fs/*.s || { echo "FAIL file-scope asm"; fail=1; }
   NFCXX_PATHB_AS=other scripts/pathb-cc.rb -c "$work/a.cc" -o "$work/o.o" 2> /dev/null && { echo "FAIL an unknown NFCXX_PATHB_AS is taken"; fail=1; }
   [ $fail = 0 ] && echo "ok driver"
 fi
