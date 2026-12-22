@@ -67,9 +67,13 @@ Occurrence counts by text match, so they are approximate: comments and strings a
 written its manifest) compiles every Ruby file the production boot loads as one closed program and lowers it with `--report-all`.
 Measured 2026-12-22 with Ruby 4.0.6 (the lockfile names 4.0.7):
 
-- 8,698 files (about 1.1 million lines) in the list; 35 do not compile (21 of them "too many parameters" in the Ruby emitter).
-- 121 refusals in 69 of 146,475 functions; the largest kinds are a global the lowering lacks (26), a `return` in a block inside a
-  lambda (20) and builtin-named calls with no program method (16 + 12).
+- 8,698 files (about 1.1 million lines) in the list; 1 does not compile (`English.rb`, which aliases global variables).
+- 80 refusals in 47 of 162,923 functions; the largest kinds are a `return` in a block inside a lambda (20), a block passed to a
+  builtin, mostly `ObjectSpace.each_object` (12), and `alias` outside a class body (10).
+
+The first measurement had 35 files that did not compile and 121 refusals in 69 of 146,475 functions. The emitter forms the gems
+needed are behind `mrbc_rb --mruby41` (`tests/bc2cpp/mrbbc_gem_forms.rb`); the lowering gained numbered captures past `$9`,
+`$-w`, `$>`, reads of `$,` and `$\`, and a program method named `send` called with nothing.
 
 **What this does not show.** It is the lowering's up-front refusals only. No binary was built and the boot was not run: the
 43 native extensions are left out, the boot's eval-generated compilations (12,991 above) are not reproduced, closed constants are
