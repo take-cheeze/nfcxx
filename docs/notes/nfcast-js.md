@@ -172,12 +172,13 @@ compiled to WebAssembly, the kind of engine this is, at 40 to 67 times Node's ti
 
 | Program | Style | nfcast-js | quickjs-ng | Node 22 |
 | --- | --- | --- | --- | --- |
-| `int_kernel.js` | ChaCha20 and SHA-256 over one typed array, as C compiled to JavaScript writes them | 2.77 s | 1.68 s | 0.06 s |
-| `class_tables.js` | classes, typed arrays, small loops of table lookups (matrices over GF(256)) | 0.74 s | 0.50 s | 0.05 s |
-| `objects.js` | MV-style sprites and battlers, a parser built from closures, strings | 2.35 s | 1.70 s | 0.17 s |
+| `int_kernel.js` | ChaCha20 and SHA-256 over one typed array, as C compiled to JavaScript writes them | 2.76 s | 1.71 s | 0.06 s |
+| `class_tables.js` | classes, typed arrays, small loops of table lookups (matrices over GF(256)) | 0.70 s | 0.47 s | 0.05 s |
+| `objects.js` | MV-style sprites and battlers, a parser built from closures, strings | 2.22 s | 1.66 s | 0.16 s |
 
 Native x86-64, `-O2`, the whole process (Node's start is about 0.04 s of its time). Before the short cuts below the
-first column read 8.44 s, 1.00 s and 3.05 s.
+first column read 8.44 s, 1.00 s and 3.05 s. On test262 they change no file's verdict (`test262.py --out` before and
+after, compared file by file).
 
 What the evaluator does to get there, each with the general path behind it (`tests/nfcast-js/cases/fast_paths.js` runs
 the programs that break what each one assumes):
