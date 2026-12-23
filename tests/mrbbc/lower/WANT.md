@@ -94,3 +94,4 @@ obj_noescape_meta is CRuby's value (the pinned mruby has no send, public_send or
 string_new_binary is CRuby's value (String.new's ASCII-8BIT result and its encoding: and capacity: keywords).
 string_index_utf8_each_line is CRuby's value, printed as the driver prints bytes (the pinned mruby counts bytes).
 string_slice_bang_utf8 is CRuby's value, printed as the driver prints bytes (the pinned mruby counts bytes).
+struct_to_a is CRuby's value (the pinned mruby has no Struct).

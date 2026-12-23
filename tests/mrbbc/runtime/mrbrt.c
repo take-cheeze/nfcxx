@@ -9453,8 +9453,24 @@ void mrbbc_ary_push(MV *ary, const MV *v) {
 }
 
 
+/* The member values of a Struct or Data instance, in order, as a new Array (Struct#to_a, deconstruct). The members are
+ * read without a call, so only the Array is allocated. */
+static MV member_values(const MV *recv) {
+  const MV src = *recv;
+  const MClass *cls = obj_of(&src)->cls;
+  MV out = new_ary_value(cls_xr(cls)->nsmembers), v;
+  long i;
+  for (i = 0; i < cls_xr(cls)->nsmembers; i++) {
+    v = nil_value();
+    mrbbc_getiv(&v, &src, cls_xr(cls)->smembers[i]);
+    mrbbc_ary_push(&out, &v);
+  }
+  return out;
+}
+
 /* A splat (vm.c's mrb_ary_splat): an array is copied, nil is the empty array, and any other value is the array of itself,
- * except that an instance of a program class with a to_a of its own gives that. dst may be v. */
+ * except that an instance of a program class with a to_a of its own gives that and a Struct its members (Struct#to_a).
+ * dst may be v. */
 void mrbbc_splat(MV *dst, const MV *v) {
   MV src = *v, out;
   int id = tag_of(&src) == MRBBC_OBJ ? user_method(&src, "to_a", 0) : -1;
@@ -9475,7 +9491,9 @@ void mrbbc_splat(MV *dst, const MV *v) {
   } else if (tag_of(&src) == MRBBC_RANGE || tag_of(&src) == MRBBC_HASH || enumobj_value(&src) || (is_set(&src) && id < 0)) {
     /* a Range's or a Hash's (a Set's too: `except(*SET)`) (or a to_enum Enumerator's) to_a (a new Array): `[*0..4096]`, as vm.c's splat calls to_a */
     mrbbc_send0(&out, &src, MRBBC_M_TO_A);
-  } else if (id >= 0) {
+  } else if (id < 0 && tag_of(&src) == MRBBC_OBJ && obj_of(&src)->cls->is_struct) {
+    out = member_values(&src);
+} else if (id >= 0) {
     MV r;
     int pm;
     call_user(&r, id, &src, NULL);
@@ -14496,6 +14514,10 @@ static void send0_full(MV *dst, const MV *recv, int m) {
           mrbbc_raise("NotImplementedError", "Range#to_a over more than 2**24 values is not lowered yet");
         r = new_ary_value(to >= from ? (long)(to - from + 1) : 0);
         for (k = from; k <= to; k++) rc_push_item(&ary_of(&r)->items[ary_of(&r)->len++], int_value(k));
+        break;
+      }
+      if (tag_of(recv) == MRBBC_OBJ && obj_of(recv)->cls->is_struct) {
+        r = member_values(recv);
         break;
       }
       if (tag_of(recv) != MRBBC_HASH) mrbbc_raise("NotImplementedError", "to_a is lowered for an Array, a Hash and an Integer Range only");
@@ -36529,16 +36551,7 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
         return;
       }
       if (tag_of(recv) == MRBBC_OBJ && (obj_of(recv)->cls->is_struct || obj_of(recv)->cls->is_data)) {
-        const MClass *cls = obj_of(recv)->cls;
-        MV out = nil_value(), v;
-        long i;
-        mrbbc_ary_new(&out, cls_xr(cls)->nsmembers);
-        for (i = 0; i < cls_xr(cls)->nsmembers; i++) {
-          v = nil_value();
-          mrbbc_getiv(&v, recv, cls_xr(cls)->smembers[i]);
-          mrbbc_ary_push(&out, &v);
-        }
-        rc_fput(dst, out);
+        rc_fput(dst, member_values(recv));
         return;
       }
       no_method("deconstruct", recv);
