@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# scripts/pathb-ir-flat.rb (the IR as flat arrays) against scripts/pathb-ir-opt.rb: --prune-unused writes the same bytes for each IR
-# file of the test suites, for the forms below and for the arguments' files. PATHB_IR_FLAT_BIN names a compiled helper to run
+# scripts/pathb-ir-flat.rb (the IR as flat arrays) against scripts/pathb-ir-opt.rb: --prune-unused, alone and with --inline, writes
+# the same bytes for each IR file of the test suites, for the forms below and for the arguments' files. Exit status 3 of
+# pathb-ir-flat.rb (a part of the inliner it does not have) is counted, and checked for the files made here. PATHB_IR_FLAT_BIN names a compiled helper to run
 # instead of the script.
 #
 #   tests/pathb-ir-flat/run.sh [FILE.ir ...]
@@ -41,26 +42,87 @@ cat > "$work/forms.ir" <<'IR'
 (function "twice" (ret void) (static) (body))
 (function "twice" (ret void) (body))
 IR
+# what the inliner does with: a source location (no node, but its names count), always-inline, sections, asm labels, a callee that
+# reads its frame, noinline with an empty body, a weak attr, a const result with early returns (in a loop too), an argument that is
+# a form (in a statement and in a landing pad), a register that is first named in a pad, a call through a parameter, a by-value
+# parameter, a struct result, recursion, and a copy of a copy
+cat > "$work/inline.ir" <<'IR'
+(function "leaf" (ret int) (params (param %0 "a" int)) (static) (slot "x" int 4 4) (loc "f.c" 3 (at &"never")) (store int $"x" %0) (let %1 int (load int $"x")) (return (add int %1 (const int 1))))
+(function "twice" (ret int) (params (param %0 "a" int)) (weak) (let %1 int (call int &"leaf" %0)) (let %2 int (call int &"leaf" %1)) (loc "f.c" 4) (return %2))
+(function "always" (ret int) (params (param %0 "a" int)) (always-inline) (weak) (if (lt.s int %0 (const int 3)) (then (eval (call int &"twice" %0)) (goto "out"))) (label "out") (return %0))
+(function "in_section" (ret void) (params) (static) (section "init") (eval (call int &"leaf" (const int 7))) (eval (call void &"ext")) (return))
+(function "same_section" (ret void) (params) (section "init") (eval (call void &"in_section")) (eval (call void &"in_section")) (return))
+(function "asm_goto" (ret int) (params (param %0 "a" int)) (weak) (asm-block "jmp %l[out]" (label "out") (opnd in %0)) (goto "out") (label "out") (return (const int 0)))
+(function "asm_imm" (ret void) (params (param %0 "a" int)) (static) (asm-block "nop" (opnd immv %0)) (return))
+(function "frame" (ret long) (params) (static) (return (frameaddr 0)))
+(function "stub" (ret void) (params (param %0 "p" (ptr void))) (static) (noinline) (slot "p" (ptr void) 8 8) (store (ptr void) $"p" %0) (return))
+(function "kept_noinline" (ret void) (params) (static) (noinline) (eval (call void &"ext")) (return))
+(function "weak_attr" (ret void) (params) (weak attr) (return))
+(function "early" (ret (const int)) (params (param %0 "n" int)) (static) (slot "i" int 4 4) (if (eq int %0 (const int 0)) (then (return (const int 9)))) (loop (body (let %1 int (load int $"i")) (switch %1 (case 1 (return %1))) (if (lt.s int %0 %1) (then (return %0)))) (step (store int $"i" %0))) (return))
+(function "early_void" (ret void) (params (param %0 "n" int)) (static) (if %0 (then (return))) (loop (body (if %0 (then (return)))) (step)) (eval (call void &"ext")))
+(function "through" (ret void) (params (param %0 "f" (ptr (func void)))) (static) (eval (call void %0)) (return))
+(function "by_value" (ret int) (params (param %0 "s" (byval (struct "S") 12 4))) (static) (let %1 (ptr int) (offset %0 4)) (let %2 int (load int %1)) (return %2))
+(function "make" (ret void) (params (sret %0 (struct "S")) (param %1 "v" int)) (static) (store int %0 %1) (return))
+(function "hidden" (ret void) (params (param %0 "r" (ptr int) (hidden-result))) (static) (store int %0 (const int 1)) (return))
+(function "wrong_type" (ret long) (params) (static) (return (const long 1)))
+(function "self" (ret int) (params (param %0 "n" int)) (static) (let %1 int (call int &"self" %0)) (return %1))
+(function "catches" (ret int) (params (param %0 "v" int)) (static) (slot "eh.exc" (ptr void) 8 8) (slot "eh.sel" long 8 8) (slot "r" int 4 4) (eh-types @"_ZTIi" "0") (eh-state 1) (eval (call void &"ext")) (eh-state 0) (goto "end") (label "end") (let %1 int (load int $"r")) (return %1) (eh-pad 1 1 (1 2) (eh-state 0) (let %2 (ptr void) (load (ptr void) $"eh.exc")) (store int $"r" %0) (if (eq long (eh-tid 1) %1) (then (goto "end"))) (eh-resume %2)) (eh-pad 2 0 () (let %3 (ptr void) (load (ptr void) $"eh.exc")) (eval (call int &"leaf" %0)) (eh-resume %3)))
+(function "never_throws" (ret void) (params) (static) (eh-noexcept) (eval (call void &"ext")) (return))
+(function "quiet" (ret void) (params) (static) (eh-noexcept) (eval (call void &"free" (null))) (return))
+(function "main" (ret int) (params) (slot "s" (struct "S") 12 4) (eh-types @"_ZTIl")
+ (let %0 int (call int &"twice" (const int 5))) (let %1 int (call int &"always" %0)) (eval (call void &"in_section"))
+ (let %2 int (call int &"asm_goto" %1)) (eval (call void &"asm_imm" (const int 4))) (let %3 long (call long &"frame"))
+ (eval (call void &"stub" (addr 0 (ptr void) @"g"))) (eval (call void &"kept_noinline")) (eval (call void &"weak_attr"))
+ (let %4 int (call int &"early" (add int %2 (const int 2)))) (eval (call int &"early" %4)) (eval (call void &"early_void" %4))
+ (eval (call void &"through" &"stub")) (eval (call void &"through" &"never_throws"))
+ (let %5 int (call int &"by_value" (byval (struct "S") $"s"))) (eval (call int &"by_value" (byval (struct "S") %3)))
+ (eval (call void &"make" (sret (struct "S") $"s") %5)) (eval (call void &"make" $"s" %5)) (eval (call int &"wrong_type"))
+ (let %6 int (call int &"self" %5)) (eval (call int &"leaf")) (eval (call int &"missing" %6))
+ (loop (body (block (let %7 int (call int &"catches" (const int 8))) (let %8 int (call int &"catches" %7)))) (step (eval (call void &"never_throws"))))
+ (eval (call void &"quiet")) (eval (call void &"hidden" $"s")) (eval (call int &"leaf" %6)) (return %6))
+(global "g" int 4 4 (init (zero 0 4)))
+IR
+# parts of the inliner that are not there
+printf '(function "f" (ret void) (params) (eh-spec 1) (return))\n' > "$work/unsupported.ir"
 printf '' > "$work/empty.ir"
-files=("$work/forms.ir" "$work/empty.ir" "$@")
+files=("$work/forms.ir" "$work/inline.ir" "$work/unsupported.ir" "$work/empty.ir" "$@")
 while IFS= read -r f; do files+=("$f"); done < <(find tests -name '*.ir' -type f | sort)
 flat=(ruby scripts/pathb-ir-flat.rb)
 [ -n "${PATHB_IR_FLAT_BIN:-}" ] && flat=("$PATHB_IR_FLAT_BIN")
 jobs=$(nproc 2> /dev/null || echo 4)
-check() {
-  local i=$1 f=$2
-  if ! ruby scripts/pathb-ir-opt.rb --prune-unused "$f" > "$work/$i.want" 2> "$work/$i.err"; then
+compare() {  # I FILE OPTIONS...: one line, the outcome
+  local i=$1 f=$2 rc
+  shift 2
+  if ! ruby scripts/pathb-ir-opt.rb "$@" "$f" > "$work/$i.want" 2> "$work/$i.err"; then
     # an input pathb-ir-opt.rb refuses must be refused here too
-    if "${flat[@]}" --prune-unused "$f" > /dev/null 2>&1; then echo "FAIL $f: pathb-ir-opt.rb refuses it"; else echo "refused"; fi
+    if "${flat[@]}" "$@" "$f" > /dev/null 2>&1; then echo "FAIL $f ($*): pathb-ir-opt.rb refuses it"; else echo "refused"; fi
     return
   fi
-  if ! "${flat[@]}" --prune-unused "$f" > "$work/$i.got" 2> "$work/$i.err"; then
-    echo "FAIL $f: $(head -n 2 "$work/$i.err")"
+  "${flat[@]}" "$@" "$f" > "$work/$i.got" 2> "$work/$i.err"
+  rc=$?
+  if [ $rc = 3 ]; then
+    case $f in
+      */unsupported.ir | tests/*) echo "not supported" ;;
+      *) echo "FAIL $f ($*): $(head -n 1 "$work/$i.err")" ;;
+    esac
+  elif [ $rc != 0 ]; then
+    echo "FAIL $f ($*): $(head -n 2 "$work/$i.err")"
   elif ! cmp -s "$work/$i.want" "$work/$i.got"; then
-    echo "FAIL $f: the output differs: $(cmp "$work/$i.want" "$work/$i.got" 2>&1)"
+    echo "FAIL $f ($*): the output differs: $(cmp "$work/$i.want" "$work/$i.got" 2>&1)"
   else
     echo "ok"
   fi
+}
+check() {
+  case $2 in */forms.ir) ;; *) compare "$1.i" "$2" --prune-unused --inline --scope-facts --max-caller=30000 ;; esac   # as the driver has it
+  case $2 in
+    tests/* | */forms.ir) ;;   # (forms.ir: functions with no params, which the inliner does not take)
+    *)
+      compare "$1.a" "$2" --prune-unused --inline --max-callee=0 --max-growth=0 --tiers=
+      compare "$1.b" "$2" --prune-unused --inline --max-growth=1.0 --max-callee=40 --max-tiny=0 --max-depth=2
+      ;;
+  esac
+  compare "$1" "$2" --prune-unused
 }
 n=0
 for f in "${files[@]}"; do
@@ -75,4 +137,7 @@ if grep -q '^FAIL' "$work"/*.res; then
   exit 1
 fi
 grep -q 'function "unused"' "$work/0.got" && { echo "FAIL: an unused function was kept"; exit 1; }
+# the hand-written callees are inlined
+grep -q '"r.i[0-9]*"' "$work/1.a.got" && grep -q 'eh-resume-outer' "$work/1.a.got" && grep -q '"done.i' "$work/1.a.got" ||
+  { echo "FAIL: inline.ir was not inlined"; exit 1; }
 echo "pathb-ir-flat: $n files, the same output as pathb-ir-opt.rb"
