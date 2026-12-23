@@ -17025,6 +17025,27 @@ static __attribute__((noinline)) int ic_hit(SendIC *ic, int finder, const MV *ca
 /* (the receiver the cell was filled for is checked first, by its value: in the same method epoch neither its class, nor its
  * singleton methods, nor its extended modules have changed, since a def or an extend bumps the epoch) */
 /* mrbbc_find_ic, with the caller's self for finder 1 (NULL: none) */
+/* KEPT_MISS: a cell that keeps a miss for a core class itself (find_ic_from; not a subclass of it) has the receiver's tag
+ * plus one in row, so the next plain value of that tag takes its builtin without the class of the value. */
+static inline int plain_core_tag(const MV *v) {
+  const int t = tag_of(v);
+  switch (t) {
+    case MRBBC_STR: return str_of(v)->sub ? -1 : t;
+    case MRBBC_ARY: return ary_cls(v) != NULL ? -1 : t;
+    case MRBBC_HASH: return hash_of(v)->cls != NULL ? -1 : t;
+    case MRBBC_INT:
+    case MRBBC_FLT:
+    case MRBBC_SYM:
+    case MRBBC_NIL:
+    case MRBBC_TRUE:
+    case MRBBC_FALSE: return t;
+    default: return -1;
+  }
+}
+static inline int ic_kept_miss(const SendIC *ic, const MV *recv) {
+  return ic->def == NULL && ic->row != 0 && ic->epoch == meth_epoch && plain_core_tag(recv) + 1 == ic->row;
+}
+
 static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, const MV *recv, const char *name, long argc,
                                                   long kw, void *cell) {
   SendIC *ic = cell;
@@ -17088,6 +17109,7 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
     if (c != NULL) {
       ic->cls = c;
       ic->def = NULL;
+      ic->row = plain_core_tag(recv) + 1; /* KEPT_MISS; 0 for a subclass's instance or another tag */
       ic->epoch = meth_epoch;
       ic->recv = nil_value();
       ic->fast = 0;
@@ -17100,6 +17122,7 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
  * registers saved, so it is apart from find_ic_from, which it calls for anything else. */
 int mrbbc_find_ic(int finder, const MV *recv, const char *name, long argc, long kw, void *cell) {
   SendIC *ic = cell;
+  if (ic_kept_miss(ic, recv)) return -1;
   /* fast: a method whose call sets no pending value but the cleared alias owner (def_plain), so its row is not read */
   if (ic->epoch == meth_epoch && ic->def != NULL && same_value(&ic->recv, recv) && ic->checked == IC_CALL(argc, kw) && ic->fast &&
       finder != 1) {
@@ -17111,6 +17134,7 @@ int mrbbc_find_ic(int finder, const MV *recv, const char *name, long argc, long 
 
 int mrbbc_find_ic_self(const MV *self, const MV *recv, const char *name, long argc, long kw, void *cell) {
   SendIC *ic = cell;
+  if (ic_kept_miss(ic, recv)) return -1;
   /* (fast is set here only for a public method: any caller may call it) */
   if (ic->fast && ic->epoch == meth_epoch && ic->checked == IC_CALL(argc, kw)) {
     if (!same_value(&ic->recv, recv)) {
