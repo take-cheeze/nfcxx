@@ -4748,6 +4748,7 @@ static const char *name_prefix(const char *cname, const char *p, size_t n) {
 
 /* A class or module by its full name a[0..an), followed by "::" b[0..bn) when b is not NULL: the joined name is matched in
  * place, so a lookup takes no buffer of the C stack (a constant walk nests them). */
+static MClass *find_renamed(const char *a, size_t an);
 static MClass *find_joined(const char *a, size_t an, const char *b, size_t bn) {
   MClass *c;
   for (c = class_registry; c != NULL; c = c->next) {
@@ -4757,7 +4758,7 @@ static MClass *find_joined(const char *a, size_t an, const char *b, size_t bn) {
     if (r != NULL && b != NULL) r = r[0] == ':' && r[1] == ':' ? name_prefix(r + 2, b, bn) : NULL;
     if (r != NULL && *r == '\0') return c;
   }
-  return NULL;
+  return b == NULL ? find_renamed(a, an) : NULL;
 }
 
 /* a class or module by its full name (A::B for a nested one) */
@@ -5758,6 +5759,23 @@ static MClass *scope_class(const char *path, size_t n) {
   c = cls_of(&k->val);
   if (cut == NULL) return c;
   return find_joined(c->name, strlen(c->name), cut + 2, (size_t)(end - cut - 2));
+}
+
+/* find_joined's miss: a[0..an) is no class's full name, but its first part may be a top-level constant that holds a class of
+ * another name (`Bitmap = RGSS::Bitmap`). A body `class Bitmap` reopens that class (define_type), and its lexical scope is
+ * written "Bitmap", so the scope's class is the constant's, and the rest of the path is looked up under that class's own
+ * name. */
+static MClass *find_renamed(const char *a, size_t an) {
+  const char *cut = find_in(a, an, "::");
+  const size_t first = cut != NULL ? (size_t)(cut - a) : an;
+  const MConst *k = const_find_in_n(object_cls()->consts, a, first);
+  MClass *c;
+  if (k == NULL || tag_of(&k->val) != MRBBC_CLS) return NULL;
+  c = cls_of(&k->val);
+  /* (a class of the constant's own name was the registry's to find) */
+  if (c->anon || (strlen(c->name) == first && memcmp(c->name, a, first) == 0)) return NULL;
+  if (cut == NULL) return c;
+  return find_joined(c->name, strlen(c->name), cut + 2, an - first - 2);
 }
 
 /* SETCONST in a block: a constant of the block's lexical scope (scope, as mrbbc_getconst_lex takes it), as CRuby's cref. */
