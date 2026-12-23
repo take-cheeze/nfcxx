@@ -31,24 +31,35 @@ module PathbLto
   SECTION = ".nfcxx.lto"
   MAGIC_RE = /\Anfcxx-lto (1s?) /
   # options that take the next argument, which is then not an input file
-  WITH_ARG = %w[-o -L -l -T -u -e -z -x -B -I -isystem -include -Xlinker -MF -MT -MQ --param -aux-info].freeze
+  WITH_ARG = %w[-o -L -l -T -u -e -z -x -B -I -isystem -include -Xlinker -MF -MT -MQ --param -aux-info -m].freeze
   # link options under which a definition nothing else names can be made internal: they do not export the program's symbols
   # and do not name symbols themselves. Any other option turns that step off.
   PLAIN = %w[-pthread -pie -no-pie -static -static-pie -static-libgcc -static-libstdc++ -s -w -g -pipe -m64 -nostartfiles].freeze
   PLAIN_RE = /\A(?:-[LlOgWf]|-std=|-march=|-mtune=|-D|-I)/
   PLAIN_WL = /\A(?:--gc-sections|--no-gc-sections|--as-needed|--no-as-needed|-O\d|--build-id(?:=.*)?|-rpath(?:=.*)?|-rpath-link(?:=.*)?|--enable-new-dtags|--disable-new-dtags|--start-group|--end-group|-z|relro|norelro|now|lazy|noexecstack|defs|--no-undefined|--hash-style=.*|--icf=.*|--strip-all|--strip-debug|-s|-S|--threads(?:=.*)?|--no-threads|--fatal-warnings|--no-fatal-warnings|--color-diagnostics(?:=.*)?|--sort-common|--warn-common|-Bstatic|-Bdynamic|--push-state|--pop-state|-(?:static|dy|dn))\z/
 
-  # The bytes of section NAME of the ELF64 little-endian relocatable file whose content is DATA, or nil
+  # The bytes of section NAME of the little-endian ELF file whose content is DATA (ELF64, or ELF32 for the i386 target), or nil
   def elf_section(data, name)
-    return nil unless data && data.bytesize >= 64 && data.start_with?("\x7fELF".b) && data.getbyte(4) == 2 && data.getbyte(5) == 1
-    shoff = data[40, 8].unpack1("Q<")
-    shentsize, shnum, shstrndx = data[58, 6].unpack("S<S<S<")
-    return nil if shoff == 0 || shentsize != 64 || shnum == 0 || shstrndx >= shnum || shoff + 64 * shnum > data.bytesize
-    entry = ->(i) { data[shoff + 64 * i, 64].unpack("L<L<Q<Q<Q<Q<") }   # name, type, flags, addr, offset, size
-    _, _, _, _, stroff, strsize = entry.(shstrndx)
+    return nil unless data && data.bytesize >= 52 && data.start_with?("\x7fELF".b) && data.getbyte(5) == 1
+    if data.getbyte(4) == 2
+      return nil if data.bytesize < 64
+      shoff = data[40, 8].unpack1("Q<")
+      shentsize, shnum, shstrndx = data[58, 6].unpack("S<S<S<")
+      want = 64
+      entry = ->(i) { data[shoff + 64 * i, 64].unpack("L<L<Q<Q<Q<Q<").values_at(0, 4, 5) }   # name, offset, size
+    elsif data.getbyte(4) == 1
+      shoff = data[32, 4].unpack1("L<")
+      shentsize, shnum, shstrndx = data[46, 6].unpack("S<S<S<")
+      want = 40
+      entry = ->(i) { data[shoff + 40 * i, 40].unpack("L<L<L<L<L<L<").values_at(0, 4, 5) }
+    else
+      return nil
+    end
+    return nil if shoff == 0 || shentsize != want || shnum == 0 || shstrndx >= shnum || shoff + want * shnum > data.bytesize
+    _, stroff, strsize = entry.(shstrndx)
     names = data[stroff, strsize].to_s
     shnum.times do |i|
-      nameoff, _type, _flags, _addr, off, size = entry.(i)
+      nameoff, off, size = entry.(i)
       return data[off, size] if names[nameoff, name.bytesize + 1] == "#{name}\0"
     end
     nil
@@ -146,13 +157,19 @@ module PathbLto
     out
   end
 
+  def raw_linker?(cmd)
+    File.basename(cmd[0]) =~ /\A(?:.*-)?ld(?:\.\w+)?\z/ ? true : false
+  end
+
   # Why no definition may be made internal for this command, or nil
   def export_reason(cmd)
     return "NFCXX_LTO_INTERNALIZE=0" if ENV["NFCXX_LTO_INTERNALIZE"] == "0"
+    raw = raw_linker?(cmd)   # ld itself: its options are not behind -Wl,
     skip = true
     cmd.each do |a|
       if skip then skip = false
-      elsif a == "-o" || a == "-L" || a == "-l" || a == "-z" then skip = true
+      elsif a == "-o" || a == "-L" || a == "-l" || a == "-z" || (raw && a == "-m") then skip = true
+      elsif raw && a.start_with?("-") && (a =~ PLAIN_WL || a =~ /\A-[Ll]./ || a == "-nostdlib") then nil
       elsif !a.start_with?("-") || PLAIN.include?(a) then nil
       elsif a.start_with?("-Wl,")
         bad = a.split(",").drop(1).find { |w| w !~ PLAIN_WL && !w.include?("/") && w !~ /\A\$ORIGIN/ }
@@ -174,7 +191,11 @@ module PathbLto
     else probe.push("-o", File.join(dir, "trace.out"))
     end
     # (--defsym: the symbol that keeps a slim object from being linked as it is, scripts/pathb-lto-stub.rb)
-    text, st = Open3.capture2e(*probe, "-Wl,--trace", "-Wl,-Map=#{map}", "-Wl,--defsym=__nfcxx_slim_object_link_with_flto=0")
+    # A command that is the linker itself (ld -m elf_i386 ..., the 32-bit x86 target's free-standing links) takes the options
+    # as they are; a compiler driver passes them on.
+    opts = ["--trace", "-Map=#{map}", "--defsym=__nfcxx_slim_object_link_with_flto=0"]
+    opts = opts.map { |o| "-Wl,#{o}" } unless raw_linker?(cmd)
+    text, st = Open3.capture2e(*probe, *opts)
     return nil unless st.success? && File.file?(map)
     files = {}
     text.each_line do |l|

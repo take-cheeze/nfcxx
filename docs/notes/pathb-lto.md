@@ -152,17 +152,24 @@ on macOS (the weak attribute is what ld64 merges by).
 
 ## What is not done
 
-- **Other targets.** The IR travels in a section of an x86-64 ELF object, and the link step runs where a driver links with
-  `cc`: the hosted links of nfcxx and nfcc and the `--freestanding` link. Not done: i386 (`pathb-cc.rb --i386` has no
-  driver link to hook), MinGW (`--target=mingw64`, COFF), C-SKY (`scripts/nfcxx-csky.rb`, its own link) and Mach-O. A
-  compile for those stores no IR and says so only with `NFCXX_LTO_VERBOSE=1`. Neither a MinGW nor a C-SKY toolchain was at
-  hand to test with.
-- **Line numbers of inlined code.** With `-g`, the statements of a function inlined from another unit carry no line of
-  their own, as inside one unit.
+- **Other targets.** The IR travels in a section of an ELF object for x86-64 or for the 32-bit x86 target, and the link
+  step runs where a driver links with `cc`: the hosted links of nfcxx and nfcc and the `--freestanding` link. The 32-bit
+  target has no driver link (its programs are free-standing, linked by `ld`), so there the step is run on the linker's
+  own command, `scripts/pathb-lto.rb --dir=TMP -- ld -m elf_i386 -o prog rt.o a.o b.o`, which prints the command to run
+  (`tests/lto/run.sh`); its objects are always fat. Not done: MinGW (`--target=mingw64`: COFF objects, no driver link
+  either, and the harness has to be set up with MinGW installed), C-SKY (`scripts/nfcxx-csky.rb`, its own link, no
+  toolchain at hand) and Mach-O (no macOS host at hand). A compile for those stores no IR and says so only with
+  `NFCXX_LTO_VERBOSE=1`.
+- **`.cu` host units** store no IR: the host half of a CUDA unit is tied to its device image.
+- **Line numbers of inlined code.** With `-g`, the statements of a function inlined from another file carry no line of
+  their own. The IR has them (`(loc "FILE" LINE)`); the QBE fork's `dbgfile` is a directive between functions, so a
+  function has one file and the emitter drops the locations of any other (`asan_dbgloc` in `scripts/pathb-ssa-qbe.rb`).
+  The same holds inside one unit for code inlined from a header. It needs a `dbgloc` with a file in the fork (`3rd/qbe`).
 - **Partitions.** The merged module is one `pathb-cc.rb` run: its IR passes are serial, and only the e-graph pass of its SSA
   stage runs on several cores.
-- **Slim by default for one command.** `nfcxx -flto a.cpp b.cpp -o prog` compiles its temporary objects fat unless
-  `-fno-fat-lto-objects` is given, because a unit that the back end refuses must still fall back to gcc.
+- **Partitions of the code generation.** After the IR passes the module could be cut into parts for the SSA stage and QBE,
+  one process each (the internal names that cross a cut made hidden symbols, the parts joined with `ld -r`). That stage
+  is 10 of the link's 47 s here, so the most it can give on 4 cores is about 7 s; not built.
 - **`-shared`.** A Path B link of a shared object merges its objects like a program's. A call of an exported function from
   another unit of the library may then be inlined, so a definition that interposes it at load time does not reach that
   call: what the inliner already does inside one unit.
@@ -187,7 +194,13 @@ At the link, a slim unit that joins a module is compiled with it. One that does 
 unit the merge leaves out, a merged module that does not compile) is compiled alone, several at a time. When a slim
 unit's IR does not compile, the link fails with the reason: there is no object to fall back to. That is the cost of the
 option: a unit that Path B refuses in its back end is found at the link, where the driver no longer builds the program
-again with gcc. `-ffat-lto-objects` is the default.
+again with gcc. `-ffat-lto-objects` is the default for a `-c` compile.
+
+A command that compiles and links (`nfcxx -flto a.cpp b.cpp -o prog`, the same with nfcc) makes its temporary objects slim
+without being asked, unless the command or the environment chose: nobody else sees them. There the cost above does not
+apply. When the link cannot generate a temporary's code, nfcxx does what it does when a compile fails (the program is
+built again with gcc, or the status ends the driver with `--backend=pathb`), and nfcc compiles the sources again as
+ordinary objects, where a refused unit takes the per-file fallback, and links those.
 
 Not slim, whatever the option: a compile that keeps its assembly (`-S`), and the units for which no IR is stored.
 
@@ -235,6 +248,12 @@ three sets of options. These changes are in every Path B compile, not only in a 
 Outside the passes: the SSA stage of the merged module shares its e-graph pass out among forked workers
 (`scripts/pathb-ssa-parallel.rb`, `NFCXX_SSA_JOBS`; 13 s to 10.5 s, the same assembly), and the merge runs once, not
 twice, when every unit joins. A unit's compile stays serial: a build runs many of them at once.
+
+Where the Ruby has no YJIT, the IR passes of the merged module run as their native helper (the mrbbc build of
+`scripts/pathb-ir-opt.rb`, when it is built and fresh), for a module of up to 16 MiB of IR
+(`NFCXX_IR_OPT_MRBBC_LTO_MAX`): 16 s against 27 s under CRuby 3.3 on this module and 15 s under YJIT, the same IR, at
+1.2 GB of memory against 280 MB. That takes about 12 s off the link of the table's Ruby 3.3 row (measured later, on a
+busier machine: 44 to 49 s against 56 to 63 s).
 
 `tests/multi-tu` (`main.cpp a.cpp b.cpp c.cpp`): `.text` 74,529 B plain, 61,946 B with `-flto`; `tests/multi-tu/run.sh` passes
 with `NFCXX_LTO=1` in the environment.

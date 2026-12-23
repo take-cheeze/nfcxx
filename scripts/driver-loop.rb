@@ -923,8 +923,8 @@ def compile_mode(state, env)
   end
 end
 
-# The link path: compile the sources, keep the other inputs in command-line order, then link with the backend's link.
-def link_mode(state, env)
+# The objects of a link, in command-line order: the sources compiled to temporaries, the other inputs as they are.
+def link_objects(state, env)
   objs = []
   state.inputs.each do |entry|
     kind, src = entry.split(":", 2)
@@ -937,6 +937,15 @@ def link_mode(state, env)
       objs << obj
     end
   end
+  objs
+end
+
+# The link path: compile the sources, keep the other inputs in command-line order, then link with the backend's link.
+def link_mode(state, env)
+  # -flto: the objects of the sources on a link's command line are its own temporaries, so the real driver compiles them
+  # slim (docs/notes/pathb-lto.md, "Slim objects") unless the command or the environment chose; see the link below
+  auto_slim = $nfcc_effects && $nfcc_effects.respond_to?(:lto_slim_auto) && $nfcc_effects.lto_slim_auto(state)
+  objs = link_objects(state, env)
   out = state.sawout == 1 ? state.out : "a.out"
   if state.backend == "pathb"
     if env.os == "Darwin"
@@ -950,7 +959,17 @@ def link_mode(state, env)
     link = [env.host, *objs, *state.ld, "-o", out, lazy_value(env.ldrt), "-L#{edg}/lib", "-lC", *cxx_libs, "-lm", *atomic]
     # -flto (docs/notes/pathb-lto.md): the objects that carry IR become one object, in the real driver only (the oracle prints
     # the link as written)
-    link = $nfcc_effects.lto_link(link, env) if $nfcc_effects && $nfcc_effects.respond_to?(:lto_link)
+    if $nfcc_effects && $nfcc_effects.respond_to?(:lto_link)
+      begin
+        link = $nfcc_effects.lto_link(link, env)
+      rescue PathbExit
+        raise unless auto_slim
+        # a slim temporary whose code the back end refused: the sources are compiled again as without the option, where
+        # a refused unit takes the fallback of any compile, and the link is the same command over the new objects
+        $nfcc_effects.lto_slim_off
+        link = $nfcc_effects.lto_link(link[0, 1] + link_objects(state, env) + link.drop(1 + objs.size), env)
+      end
+    end
     run_cmd(link)
   elsif state.backend == "cil"
     qcc = "#{env.root}/scripts/cil-cc.rb"

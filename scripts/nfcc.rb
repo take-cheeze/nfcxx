@@ -168,6 +168,19 @@ class NfccEffects
     raise PathbExit.new(1)
   end
 
+  # -flto on Path B with sources on a link's command line: their temporaries are slim unless the command or the environment
+  # chose (driver-loop.rb, link_mode). Returns whether this set the mode.
+  def lto_slim_auto(state)
+    return false unless ENV["NFCXX_LTO"] == "1" && ENV["NFCXX_LTO_SLIM"].to_s.empty? && state.backend == "pathb" &&
+                        state.inputs.any? { |e| e.start_with?("c:") }
+    ENV["NFCXX_LTO_SLIM"] = "1"
+    true
+  end
+
+  def lto_slim_off
+    ENV["NFCXX_LTO_SLIM"] = "0"
+  end
+
   # -flto on the gcc backend (docs/notes/pathb-lto.md, "The gcc backend"): the C is gcc's to compile, so the option is gcc's
   # own. A compile gets -flto (with the object's code too unless -fno-fat-lto-objects was given), a link -flto=auto, and
   # -fno-lto at a link takes the objects' own code. Added here, to the command as it runs, because the option loop keeps the

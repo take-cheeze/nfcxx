@@ -975,6 +975,15 @@ module NfcxxBody
       end
     end
     common_pb = pb_flags + ["-std=c++#{v("std").delete_prefix("--c++")}", *a("cflags"), *pb_pre, *a("cuda_opts")]
+    # -flto with sources on the link's command line: their objects are this command's own temporaries, so they are slim
+    # (docs/notes/pathb-lto.md, "Slim objects": the front end's time only) unless the command or the environment chose.
+    # A unit whose code the back end refuses is then found at the link, which falls back as a refused compile does
+    # (lto_link). Not with --cosmo, whose link does not take the link-time step.
+    if (@env["NFCXX_LTO"] || ENV["NFCXX_LTO"]) == "1" && (@env["NFCXX_LTO_SLIM"] || ENV["NFCXX_LTO_SLIM"]).to_s.empty? &&
+       !ptus.empty? && !flag?("cosmo")
+      @env = @env.to_h.merge("NFCXX_LTO_SLIM" => "1")
+      @lto_slim_auto = ptus[0][0]
+    end
     if ptus.size <= 1
       ptus.each do |f, o|
         t = trace_start
@@ -1036,7 +1045,10 @@ module NfcxxBody
     out, err, st = capture(*program_cmd("pathb-lto.rb"), "--dir=#{File.join(tmp, "lto")}", "--", *list, env: @env)
     $stderr.write(err)
     trace_end(t, "link-time optimization", "pathb")
-    raise Exit.new(1) if st == 1   # a slim object (-fno-fat-lto-objects) whose IR did not compile: no code to link
+    # a slim object whose IR did not compile has no code to link. This command's own slim temporaries: as when the compile
+    # of a source fails (the program is built again with gcc, or the status ends the driver). -fno-fat-lto-objects: status 1.
+    fail_fallback(@lto_slim_auto, 3) if st == 1 && @lto_slim_auto
+    raise Exit.new(1) if st == 1
     st == 0 && !out.empty? ? out.split("\n") : list
   end
 

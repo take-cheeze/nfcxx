@@ -11,3 +11,6 @@
 - Path B `-flto`: `-fno-fat-lto-objects` writes slim objects, the unit's IR and symbols and no code, in about a tenth of a
   compile's time; the link compiles them (and fails by name when it is not a `-flto` link). An object that `ld -r` joined
   from several units and a thin archive's members are merged too. `nfcc -flto` on the gcc backend is gcc's own.
+- Path B `-flto`: a command that compiles and links makes its temporary objects slim by itself; ELF32 objects of the 32-bit
+  x86 target carry their IR, and `scripts/pathb-lto.rb` takes a plain `ld` command; where the Ruby has no YJIT the merged
+  module's IR passes run as their native helper.

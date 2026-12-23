@@ -87,6 +87,10 @@ if out=$("$nfcc" -O2 -flto -c "$s/c1.c" -o c1.o 2>&1 && "$nfcc" -O2 -flto -c "$s
   if out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -O2 -flto "$s/c1.c" "$s/c2.c" c3.o -o c-one 2>&1) && [ "$(./c-one)" = "c1 8 101 7" ] && [ "$(calls c-one main twice)" = 0 ]; then
     ok "C: sources and an object in one -flto command"
   else bad "C: one command" "$out"; fi
+  # ... whose temporaries are slim; when their code cannot be generated at the link, the sources are compiled again
+  if out=$(NFCXX_PATHB_CC=false NFCXX_LTO_VERBOSE=1 "$nfcc" -O2 -flto "$s/c1.c" "$s/c2.c" c3.o -o c-onef 2>&1) && [ "$(./c-onef)" = "c1 8 101 7" ] &&
+     grep -q 'the object has no code' <<<"$out"; then ok "C: one command: slim temporaries, compiled again as ordinary objects when the link cannot generate their code"
+  else bad "C: one command, the fallback" "$out"; fi
   # -fno-lto after -flto; a unit with other code options stays its own object; an archive member is not looked into
   "$nfcc" -O2 -flto -fno-lto -c "$s/c2.c" -o c2n.o 2>/dev/null && ! has_ir c2n.o && ok "C: -fno-lto, given last, wins" || bad "C: -fno-lto"
   if "$nfcc" -O2 -flto -fPIC -c "$s/c2.c" -o c2p.o 2>/dev/null && out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto c1.o c2p.o c3.o -o c-pic 2>&1) &&
@@ -141,6 +145,19 @@ if out=$("$nfcc" -O2 -flto -c "$s/c1.c" -o c1.o 2>&1 && "$nfcc" -O2 -flto -c "$s
     ok "C: -g -flto keeps the line table of each unit"
   else bad "C: -g -flto" "$out"; fi
 else bad "C: compile" "$out"; fi
+
+# the 32-bit x86 target (scripts/pathb-cc.rb --i386): ELF32 objects carry the IR too. No driver links them (the programs are
+# free-standing, linked by ld), so the link step is run on the ld command itself.
+printf 'void pb_putu(unsigned long v);\nint twice(int);\nstatic int helper(int x) { return x + 1; }\nint pb_main(void) { pb_putu(twice(helper(20))); return twice(4) == 8 ? 0 : 1; }\n' > i1.c
+printf 'static int helper(int x) { return x * 7; }\nint twice(int x) { return helper(x) - 5 * x; }\n' > i2.c
+if gcc -m32 -ffreestanding -fno-pic -fno-pie -fno-stack-protector -fno-asynchronous-unwind-tables -O1 -fno-builtin -c "$root/tests/pathb-i386/rt.c" -o irt.o 2>/dev/null; then
+  if out=$("$root/scripts/pathb-cc.rb" --i386 --lto i1.c -o i1.o 2>&1 && "$root/scripts/pathb-cc.rb" --i386 --lto i2.c -o i2.o 2>&1) && has_ir i1.o &&
+     out=$(NFCXX_LTO_VERBOSE=1 ruby "$root/scripts/pathb-lto.rb" --dir="$tmp/ilto" -- ld -m elf_i386 -o i.exe irt.o i1.o i2.o 2>&1 >i.cmd) &&
+     grep -q 'i2.o: merged' <<<"$out" && grep -q 'definitions made internal' <<<"$out" && xargs -d '\n' -a i.cmd env && [ "$(calls i.exe pb_main twice)" = 0 ]; then
+    ok "i386: ELF32 objects are merged for an ld command, twice() inlined"
+    if ./i.exe >i.out 2>/dev/null; [ "$(cat i.out)" = 42 ]; then ok "i386: the program runs"; else echo "skip the i386 run: this host does not run 32-bit programs"; fi
+  else bad "i386: -flto" "$out"; fi
+else echo "skip i386: no gcc -m32"; fi
 
 # C++
 if out=$("$nfcxx" -std=c++17 -flto -c "$s/x1.cpp" -o x1.o 2>&1 && "$nfcxx" -std=c++17 -flto -c "$s/x2.cpp" -o x2.o 2>&1); then

@@ -182,6 +182,12 @@ end
 def ir_opt_cmd(size)
   ruby = [RUBY, File.join(ROOT, "scripts", "pathb-ir-opt.rb")]
   forced = ENV["NFCXX_PATHB_IR_OPT_BACKEND"] == "mrbbc"
+  # The merged module of a link (--lto-ir) is large, and it is one run: where the Ruby has no YJIT, the helper is the faster
+  # of the two (an 11.7 MB module: 29 s under CRuby 3.3, 16 s native, 15 s under YJIT), with four times the memory (1.2 GB
+  # against 280 MB for that module), so only up to NFCXX_IR_OPT_MRBBC_LTO_MAX bytes of IR (default 16 MiB). With YJIT the
+  # script enables it itself.
+  forced ||= LTO[:ir] && ENV["NFCXX_PATHB_IR_OPT_BACKEND"].to_s.empty? && size <= mrbbc_max("NFCXX_IR_OPT_MRBBC_LTO_MAX", 16 * 1024 * 1024) &&
+             !system(RUBY, "-e", "exit(defined?(RubyVM::YJIT) ? 0 : 1)", out: File::NULL, err: File::NULL)
   return ruby unless forced || size <= mrbbc_max("NFCXX_IR_OPT_MRBBC_MAX", 2560 * 1024)
   exe = NfcxxMrbbc.exe("pathb-ir-opt")
   exe ? [exe] : ruby
@@ -771,7 +777,8 @@ end
 # --lto: the IR as the front end wrote it (before the passes) joins the object, with the unit's GNU vector helpers when it has any
 if LTO[:on] && !LTO[:ir]
   why = LTO[:off] ? "not with #{LTO[:off]}" : nil
-  why ||= "ELF on x86-64 Linux only" unless uname_s == "Linux" && qbe_target == "amd64_sysv" && i386 == 0
+  # (ELF: x86-64, and the 32-bit x86 target's objects, which objcopy and the link step read as well)
+  why ||= "ELF on x86 Linux only" unless uname_s == "Linux" && qbe_target == "amd64_sysv"
   why ||= "the IR was given (PATHB_IR)" unless ENV["PATHB_IR"].to_s.empty?
   if why.nil?
     why = lto_embed(raw == 1 ? "#{ir}.raw" : ir, out, tmp, lto_extra(safe_on, asan_on, prof_on, src, ld_trap), vec_obj)
