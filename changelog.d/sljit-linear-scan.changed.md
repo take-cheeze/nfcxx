@@ -1,0 +1,1 @@
+- qbemir's sljit tier allocates registers by linear scan: its loops run up to 3.5x faster, and making the code takes no longer than before.

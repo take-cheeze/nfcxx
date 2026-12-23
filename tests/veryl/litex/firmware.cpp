@@ -3,6 +3,9 @@
 extern "C" {
 #include <generated/csr.h>
 #include <generated/mem.h>
+#include <generated/soc.h>
+#include <irq.h>
+#include <system.h>
 }
 
 template <class T> static void copy(volatile T *to, const volatile T *from, int count) {
@@ -32,6 +35,19 @@ static int run(Kernel k) {
     cycles = k.cycles();
     return status;
 }
+#define DMA(K, P, F) K##_dma_##P##_##F##_write
+static uint32_t place(int, const void *data, int) { return (uint32_t)data; } // it is in the SoC's memory already
+static void fetch(void *, uint32_t, int) { flush_cpu_dcache(); }             // which the kernel changed behind the cache
+static volatile int events;
+static void done() {
+    matmul_ev_pending_write(1);
+    events = events + 1;
+}
+static bool event() {
+    bool raised = events == 1;
+    events = 0;
+    return raised;
+}
 static void report(const char *what, int n) { printf("%s %d\n", what, n); }
 #include "check.h"
 
@@ -46,6 +62,9 @@ void hellocpp(void) {
     timer0_reload_write(~0u);
     timer0_load_write(~0u);
     timer0_en_write(1);
+    irq_attach(MATMUL_INTERRUPT, done);
+    matmul_ev_enable_write(1);
+    irq_setmask(irq_getmask() | 1 << MATMUL_INTERRUPT);
     bool ok = check_all(200);
     uint32_t t0 = now();
     matmul(a, b, sw);
@@ -57,6 +76,22 @@ void hellocpp(void) {
     load(hw, MATMUL_C_BASE, sizeof hw);
     uint32_t t3 = now();
     ok = ok && same(hw, sw);
+    // The same with the kernel's copies, waiting for its interrupt.
+    clear(hw);
+    event(); // of that run
+    uint32_t t4 = now();
+    matmul_dma_a_base_write((uint32_t)a), matmul_dma_a_load_write(sizeof a);
+    matmul_dma_b_base_write((uint32_t)b), matmul_dma_b_load_write(sizeof b);
+    matmul_dma_c_base_write((uint32_t)hw), matmul_dma_c_store_write(sizeof hw);
+    uint32_t t5 = now();
+    matmul_start_write(1);
+    while (events == 0) {}
+    uint32_t t6 = now();
+    flush_cpu_dcache();
+    uint32_t t7 = now();
+    ok = ok && event() && matmul_status_read() == 1 && same(hw, sw);
+    printf("matmul 8x8 with the kernel's copies: %lu cycles from start to after the interrupt, %lu to set 6 registers before, "
+           "%lu to flush the cache after\n", (unsigned long)(t5 - t6), (unsigned long)(t4 - t5), (unsigned long)(t6 - t7));
     printf("matmul 8x8: CPU %lu cycles (%lu the first time), kernel %lu, with the copies %lu\n", (unsigned long)(t1 - t2),
            (unsigned long)(t0 - t1), (unsigned long)cycles, (unsigned long)(t2 - t3));
     printf("%s\nEND\n", ok ? "TEST PASSED" : "TEST FAILED");

@@ -35,7 +35,38 @@ tests/veryl/hls/run.sh                             # simulation against the host
   4r to 4r+3). What cannot be decided when it is compiled is checked when it runs: a group that crosses rows raises `o_error`, although the
   C++ is valid. Stores have to fill the row. What one iteration adds to a running sum is added up as a tree first, with
   a register after every two additions. Both options are off by default.
+- A pipelined loop that is all another loop does, between parts that only compute, is flattened into it: the nest is one
+  pipeline and does not drain between the outer loop's iterations. What followed the inner loop is done in its last
+  iteration; a load or store there happens only then. The inner loop has to run at least once each time, which the
+  generator must be able to see (`for (k = 0; k < i; k++)` does not when `i` starts at 0), and what follows it may not
+  touch a memory the inner loop uses. Several loads from one memory there, such as a search, are in successive stages;
+  the inner loop then has to run a known number of times, at least as many as those stages span. A nest that does not
+  come out as a pipeline is left as it was. `--no-flatten` turns this off.
 - A scalar parameter is an input. `i_start` starts a call, `o_done` and `o_result` end it.
+
+## The floor
+
+The first line of the output says how many cycles a run takes at least: the generator runs the function's control flow
+(`--assume=n=64` gives a scalar argument a value for this) and counts the accesses to each memory. A port serves one row a
+cycle, so the memory with the most gives the floor. It is a floor for this way of scheduling: every load and store of the
+program is an access, and no value is kept from one to the next. There is none if a branch depends on loaded data.
+
+`tests/veryl/hls/run.sh` prints it next to the cycles and fails if `dot`, `fir`, `matmul`, `matvec`, `axpy` or `rank` is
+more than 16 cycles above its own. With the default options:
+
+| Kernel | Floor | Cycles | Without flattening |
+| --- | --- | --- | --- |
+| `dot` | 64 | 70 | 70 |
+| `fir` | 904 | 910 | 1290 |
+| `matmul` | 512 | 518 | 914 |
+| `matvec` (4 products a cycle) | 16 | 23 | 74 |
+| `rank` (a sum, then a search of 6 loads) | 64 | 74 | 106 |
+| `prefix` (the inner loop may not run) | 120 | 215 | 215 |
+| `rowsum` (stores to the memory it reads) | 64 | 90 | 90 |
+| `mix` (prefix sum in place) | 820 | 1021 | 1021 |
+
+What is left: a nest whose inner loop can run zero times, one that reads and writes one memory, and a search behind an
+inner loop of fewer iterations than it has steps (ONNX layers of few inputs with `--lanes`).
 
 ## Accepted subset
 
@@ -48,7 +79,8 @@ indexed from a pointer parameter. Everything else is refused with exit 3, among 
 `tests/veryl/hls`, `--depth=64`. Cycles are from Verilator (`clip` and `pipe` depend on the data: the last trial).
 "Unpipelined" is `--no-pipeline`. Cells are from Yosys `synth_gowin` `stat` of the pipelined module alone. MHz is from
 `nextpnr` with a block RAM on each port, in a throwaway harness that is not in the repository. All of it is with
-`--mult-registers=0`; the default has more cycles for `dot`, `fir` and `matmul` (below).
+`--mult-registers=0 --no-flatten`; flattened, `fir` takes 908 cycles and `matmul` 516 (cells and MHz were not measured
+again).
 
 | Kernel | Cycles unpipelined | Cycles | Flip-flops | LUTs | ALU | MULT18X18 | MHz |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -133,13 +165,13 @@ and `numpy` Python packages; `PYTHON=` names the interpreter):
 
 | layers | cycles |
 | --- | --- |
-| 64 to 16 | 1396 |
-| 64 to 32 to 10 | 3341 |
-| 784 to 32 to 10 | 26381 |
+| 64 to 16 | 1038 |
+| 64 to 32 to 10 | 2395 |
+| 784 to 32 to 10 | 25435 |
 
 The last has the sizes of a digit classifier but random weights. With every RAM in block RAM (and a harness that only
 loads them) it takes 17 of the Tang Nano 20K's 46 block RAMs, 3 multipliers and about 2100 LUT4, and places and routes
-at 112 MHz, so 26381 cycles would be about 1 ms at the board's 27 MHz. The tool also reports hold-time violations; the
+at 112 MHz (measured before the loops were flattened), so 25435 cycles would be about 1 ms at the board's 27 MHz. The tool also reports hold-time violations; the
 ten worst, which are all it lists, start at the harness's load register.
 
 `--lanes=2|4|8` computes that many products a cycle. `x`, `w<i>` and `h<i>` are then that many elements wide, the inputs of every
@@ -148,13 +180,15 @@ to onnxruntime:
 
 | Layers | Products a cycle | Cycles | MHz | Time |
 | --- | --- | --- | --- | --- |
-| 64 to 16 | 1 | 1396 | 81 | 17.2 us |
-| 64 to 16 | 8 | 532 | 81 | 6.6 us |
-| 784 to 32 to 10 | 1 | 26381 | 72 | 366 us |
-| 784 to 32 to 10 | 4 | 7367 | 72 | 102 us |
+| 64 to 16 | 1 | 1038 | 72 | 14.4 us |
+| 64 to 16 | 8 | 144 | 72 | 2.0 us |
+| 784 to 32 to 10 | 1 | 25435 | 72 | 353 us |
+| 784 to 32 to 10 | 4 | 6381 | 72 | 88.6 us |
 
-In simulation the last takes 4233 cycles with 8. The two-layer models miss 81 MHz in nextpnr's estimate (77). Of the 33
-cycles an output of the first layer takes with 8, only 8 start products; the rest fills and drains the pipeline and searches.
+The floors of the first two are 1024 and 128 cycles. The search of an output now runs under the products of the next one;
+before, the 64 to 16 layer took 1396 and 532 cycles at 81 MHz. Flattened, the models miss 81 MHz in nextpnr's estimate
+(79.8 to 80.7 for the layer), so these ran at 72. In simulation the last model takes 3355 cycles with 8: its second layer
+has 4 iterations of 8 inputs for 8 search steps, and is not flattened.
 
 ## Aliasing
 

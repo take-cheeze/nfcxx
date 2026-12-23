@@ -38,3 +38,14 @@ g:	ret
 	.skip 200
 2:	nop
 3:	.sleb128 1b-2b
+	# local commons are behind everything else in .bss, whenever that comes
+	.bss
+bss1:	.zero 3
+	.local lcom1
+	.comm lcom1,20,8
+	.local lcom2
+	.comm lcom2,5,1
+	.bss
+bss2:	.zero 4
+	.data
+	.quad bss1, bss2, lcom1, lcom2
