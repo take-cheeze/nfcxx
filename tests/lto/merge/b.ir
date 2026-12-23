@@ -11,6 +11,7 @@
 (function "helper"
   (ret int)
   (params (param %0 "x" int))
+  (noinline)
   (static)
   (let %1 int (load int @"table"))
   (let %2 int (wmul int %0 %1))
@@ -19,6 +20,7 @@
 (function "only_here"
   (ret int)
   (params)
+  (noinline)
   (static)
   (return (const int 3)))
 

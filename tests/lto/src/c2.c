@@ -3,7 +3,9 @@ int counter = 3;
 static int helper(int x) { return x * 7; }
 static const char *name(void) { return "c2"; }
 static int table[3] = { 4, 5, 6 };
-static int outside(int x) { return x - 1000; }      /* not the outside() that c1.c calls */
+/* not the outside() that c1.c calls. noinline: the attribute stands before the linkage in the IR, where the merge once
+   missed that the function is internal */
+__attribute__((noinline)) static int outside(int x) { return x - 1000; }
 int pick(void) { return 2; }
 int twice(int x) {
   counter = table[0] + (name()[1] - '2') + 3;        /* 7 */
