@@ -1,0 +1,215 @@
+#!/usr/bin/env ruby
+# Path B: the C of scripts/pathb-c-emit.rb as many files instead of one, written (and compiled) in parallel. For a program
+# whose C is too large for an optimizing compiler to take whole (docs/notes/mrbbc-pathb.md, "Splitting the C").
+#
+#   scripts/pathb-c-split.rb [--jobs=N] [--chunk-bytes=N] [--cc="CC FLAGS"] [--big-bytes=N] [--big-cc="CC FLAGS"] FILE.ir DIR
+#
+# DIR (made if missing; it must be empty) gets cNNNN.c, each holding a run of functions of about --chunk-bytes of IR (2 MB)
+# and the declarations they need, and data.c, which defines the cells and tables that the files share. A function of
+# --big-bytes of IR or more (1 MB) has a file of its own, bigNNNN.c: an optimizer's time and memory grow faster than its size.
+# With --cc each file is compiled by that command (`-c FILE.c -o FILE.o` added), a bigNNNN.c by --big-cc when given, --jobs
+# at a time (the number of processors); DIR/objects.txt lists the objects, a response file for the link.
+#
+# The files are the --stream C: the same function bodies. What is static there and used across files is a hidden symbol here:
+#   cells (the inline caches) and tables  defined once, in data.c
+#   strings                               a literal in each file that uses one (the linker merges equal ones)
+#
+# Exit status: as pathb-c-emit.rb's (3: refused, 1: an error or a failed compile).
+require "etc"
+require "fileutils"
+require "shellwords"
+
+# pathb-c-emit.rb's definitions, without the two lines that run it
+emitter = File.join(__dir__, "pathb-c-emit.rb")
+emitter_tail = "rc = main(ARGV)\nexit(rc) if rc != 0\n"
+emitter_source = File.read(emitter, encoding: "UTF-8")
+abort "error: #{emitter} no longer ends with its tail" unless emitter_source.end_with?(emitter_tail)
+eval(emitter_source.delete_suffix(emitter_tail), TOPLEVEL_BINDING, emitter)
+
+class CSplit < CEmit
+  HIDDEN = '__attribute__((visibility("hidden")))'.freeze
+
+  # forms: the top-level forms but the functions; signatures: the functions' headers. Neither is kept.
+  def initialize(forms, signatures, shims: false, modfn: false)
+    super()
+    self.stream_shims = shims
+    self.stream_modfn = modfn
+    module_head(forms + signatures) { nil }
+    @tails = {}
+    @aliases = []
+    module_data(forms.reject { |f| f[0] == "data" || f[0] == "global" }, [], [])
+    @head = @out.join("\n")
+    @macros = {}   # C name => its #define
+    @externs = {}  # C name => its declaration
+    @defs = []     # data.c's definitions, in the IR's order
+    forms.each { |f| add_item(f) if f[0] == "data" || f[0] == "global" }
+    @fn_names = @fns.to_h { |name, _| [name, prototype(name) + ";"] }
+  end
+
+  # One file: bodies (the functions' C) after what they name.
+  def file(bodies)
+    names = {}
+    bodies.each { |b| b.scan(/\b(?:[dg]_\w+|[A-Za-z_]\w*(?=\())|(?<=&)[A-Za-z_]\w*/) { |n| names[n] = true } }
+    # (a function whose address is passed is named without a call)
+    bodies.each { |b| b.scan(/\b(?:mrb|nfcx)\w*/) { |n| names[n] = true } }
+    used = names.keys
+    [@head, *used.filter_map { |n| @macros[n] }, *used.filter_map { |n| @externs[n] }, *used.filter_map { |n| @fn_names[n] }, "",
+     *bodies].join("\n") + "\n"
+  end
+
+  def data_file
+    text = @defs.join("\n")
+    used = {}
+    text.scan(/\bd_\w+/) { |n| used[n] = true }
+    [@head, *used.keys.filter_map { |n| @macros[n] }, *@externs.values, "", text].join("\n") + "\n"
+  end
+
+  private
+
+  def add_item(f)
+    text = f[0] == "data" ? emit_data(f) : emit_global(f)
+    if text.start_with?("#define ")
+      @macros[text[/\A#define (\w+)/, 1]] = text
+      return
+    end
+    # `static TYPE NAME...;` or `static TYPE NAME... = INIT;`, a record's after its struct and size check
+    at = text.rindex(/^static /) or raise Refused, "#{f[1]}: no static definition"
+    types = text[0, at]
+    decl = text[at + 7, text.length]
+    head = decl.include?(" = ") ? decl[0, decl.index(" = ")] : decl.chomp(";")
+    name = head[/(\w+)(?:\[\d+\])*(?: __attribute__\(\(used\)\))?\z/, 1] or raise Refused, "#{f[1]}: no name in #{head}"
+    # (a cell's type is a union of its own in each file; the size and the alignment are the same)
+    @externs[name] = "#{types}extern #{HIDDEN} #{head.sub(" __attribute__((used))", "")};"
+    # (data.c has the extern declaration, whose anonymous union would be another type than the definition's)
+    if decl.start_with?("union ")
+      tag = "union #{name}_u"
+      @externs[name] = @externs[name].sub("union ", tag + " ")
+      decl = decl.sub(/\Aunion \{.*\}/, tag)
+    end
+    @defs << decl
+  end
+end
+
+# The byte ranges of the top-level forms: [offset, length, first line].
+def top_ranges(path)
+  ranges = []
+  File.open(path, "rb") do |file|
+    at = 0
+    file.each_line do |line|
+      ranges << [at, 0, line] if line.start_with?("(") || ranges.empty?
+      ranges.last[1] += line.bytesize
+      at += line.bytesize
+    end
+  end
+  ranges
+end
+
+def split_main(argv)
+  opts = { "jobs" => Etc.nprocessors.to_s, "chunk-bytes" => "2000000", "big-bytes" => "1000000", "cc" => nil, "big-cc" => nil }
+  argv = argv.reject do |a|
+    m = a.match(/\A--([a-z-]+)=(.*)\z/m)
+    next false unless m && opts.key?(m[1])
+    opts[m[1]] = m[2]
+    true
+  end
+  if argv.length != 2 || argv.any? { |a| a.start_with?("--") }
+    warn "usage: pathb-c-split.rb [--jobs=N] [--chunk-bytes=N] [--cc=CMD] [--big-bytes=N] [--big-cc=CMD] FILE.ir DIR"
+    return 1
+  end
+  path, dir = argv
+  FileUtils.mkdir_p(dir)
+  unless Dir.empty?(dir)
+    warn "error: #{dir} is not empty"
+    return 1
+  end
+  forms = []
+  signatures = []
+  fns = []
+  File.open(path, "rb") do |file|
+    top_ranges(path).each do |at, length, line|
+      if line.start_with?("(function ")
+        signatures << parse_forms(tokenize(line.chomp + ")"))[0]
+        fns << [at, length]
+      else
+        file.seek(at)
+        parse_forms(tokenize(file.read(length))).each { |f| forms << f }
+      end
+    end
+  end
+  raise BadIR, "the input is not an (ir-module ...) IR text" if forms.empty?
+  text = File.binread(path) if File.size(path) < 1 << 20
+  emit = CSplit.new(forms, signatures, shims: text ? text.include?("nfcx_shim_") : grep?(path, "nfcx_shim_"),
+                                       modfn: text ? text.include?("nfcx_modfn_") : grep?(path, "nfcx_modfn_"))
+  text = forms = signatures = nil
+
+  # the files, the ones that take longest first: [name, functions]
+  big, rest = fns.partition { |_, length| length >= opts["big-bytes"].to_i }
+  files = big.sort_by { |_, length| -length }.each_with_index.map { |f, i| [format("big%04d", i), [f]] }
+  files << ["data", nil]
+  size = 0
+  rest.slice_when do |a, b|
+    size += a[1]
+    (size + b[1] > opts["chunk-bytes"].to_i).tap { |cut| size = 0 if cut }
+  end.each_with_index { |run, i| files << [format("c%04d", i), run] }
+
+  # (the tables stay shared with the workers' processes)
+  Process.respond_to?(:warmup) ? Process.warmup : GC.start
+  running = {}
+  failed = nil
+  queue = files.dup
+  until (queue.empty? || failed) && running.empty?
+    while !failed && !queue.empty? && running.length < [opts["jobs"].to_i, 1].max
+      name, run = queue.shift
+      pid = fork do
+        exit!(split_file(emit, path, File.join(dir, name), run, (name.start_with?("big") && opts["big-cc"]) || opts["cc"]))
+      end
+      running[pid] = name
+    end
+    pid, status = Process.wait2
+    name = running.delete(pid)
+    failed ||= status.exitstatus || 1 unless status.success?
+    warn "error: #{name}.c failed" unless status.success?
+  end
+  return failed if failed
+  File.write(File.join(dir, "objects.txt"), files.map { |name, _| File.join(dir, name) + ".o\n" }.join) if opts["cc"]
+  0
+end
+
+def grep?(path, word)
+  File.foreach(path, mode: "rb") { |line| return true if line.include?(word) }
+  false
+end
+
+# Writes one file and compiles it; the exit status.
+def split_file(emit, path, base, run, cc)
+  if run
+    bodies = File.open(path, "rb") do |file|
+      run.flat_map do |at, length|
+        file.seek(at)
+        parse_forms(tokenize(file.read(length))).map { |f| emit.emit_function(f) }
+      end
+    end
+    File.binwrite(base + ".c", emit.file(bodies))
+  else
+    File.binwrite(base + ".c", emit.data_file)
+  end
+  return 0 if cc.nil?
+  system("#{cc} -c #{Shellwords.escape(base)}.c -o #{Shellwords.escape(base)}.o") ? 0 : 1
+rescue Refused => e
+  warn "refused: #{e.message}"
+  3
+rescue BadIR => e
+  warn "error: #{e.message}"
+  1
+end
+
+begin
+  rc = split_main(ARGV)
+rescue Refused => e
+  warn "refused: #{e.message}"
+  rc = 3
+rescue BadIR => e
+  warn "error: #{e.message}"
+  rc = 1
+end
+exit(rc)

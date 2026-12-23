@@ -1,0 +1,1 @@
+- mrbbc (`mrbc_rb --mruby41`): `alias $new $old` of global variables (English.rb) as a file's own statement.

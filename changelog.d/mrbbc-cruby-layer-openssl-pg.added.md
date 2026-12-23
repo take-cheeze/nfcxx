@@ -1,0 +1,1 @@
+The mrbbc CRuby C API layer builds `openssl`, `pg`, `rinku`, `smarter_json` and `ed25519` unmodified, and a literal passed to `rb_eval_string` is compiled with the program. `mrbbc-cx-ext.rb --prepare` builds a set of extensions for a larger program, optionally from the gems installed in a bundle.
