@@ -1278,6 +1278,7 @@ void mrbbc_str_new_cmp(MV *dst, const char *p, long n, const MV *lhs);
  * register, gets a new String of them when a is not a String (its == runs then, mrbbc_binop) */
 void mrbbc_eq_strlit(MV *a, MV *rhs, const char *p, long n);
 void mrbbc_eq_fstrlit(MV *a, MV *rhs, const char *p, long n);
+int mrbbc_case_str(const MV *v, const char *p, long n); /* 1 or 0: the literal === v; -1: v is an object, the caller sends */
 void mrbbc_fstr_lit(MV *dst, MV *cell, const char *p, long n);
 void mrbbc_str_append(MV *s, const char *p, long n);
 
