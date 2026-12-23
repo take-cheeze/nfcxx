@@ -214,6 +214,7 @@ void StateImpl::free_obj(GcObj* o) {
     case G_SYM: delete static_cast<Symbol*>(o); break;
     case G_CELL: delete static_cast<Cell*>(o); break;
     case G_ACC: delete static_cast<Accessor*>(o); break;
+    case G_BIGINT: delete static_cast<BigIntObj*>(o); break;
     case G_CODE: delete static_cast<FuncProto*>(o); break;
     default: {
       Object* b = static_cast<Object*>(o);
@@ -227,6 +228,7 @@ void StateImpl::free_obj(GcObj* o) {
         case C_NUMBER:
         case C_STRING:
         case C_SYMBOL:
+        case C_BIGINT:
         case C_DATE: delete static_cast<Wrapper*>(b); break;
         case C_MAP:
         case C_SET: delete static_cast<MapObj*>(b); break;
@@ -255,7 +257,7 @@ void StateImpl::collect() {
   gc_pending = false;
   for (GcObj* o : perm) mark_obj(o);
   Object* roots[] = {global,       object_proto,  function_proto, array_proto, error_proto, string_proto,
-                     number_proto, boolean_proto, symbol_proto,   map_proto,   set_proto,   iter_proto};
+                     number_proto, boolean_proto, symbol_proto, bigint_proto,   map_proto,   set_proto,   iter_proto};
   for (Object* o : roots) mark_obj(o);
   for (auto& e : error_protos) mark_obj(e.second);
   for (auto& e : sym_registry) {
@@ -289,6 +291,7 @@ void StateImpl::collect() {
     mark_stack.pop_back();
     switch (o->gk) {
       case G_SYM: mark_obj(static_cast<Symbol*>(o)->desc); break;
+      case G_BIGINT: break;
       case G_CELL: mark_value(static_cast<Cell*>(o)->v); break;
       case G_ACC:
         mark_value(static_cast<Accessor*>(o)->get);
@@ -330,6 +333,7 @@ void StateImpl::collect() {
           case C_NUMBER:
           case C_STRING:
           case C_SYMBOL:
+          case C_BIGINT:
           case C_DATE: mark_value(static_cast<Wrapper*>(b)->prim); break;
           case C_MAP:
           case C_SET:
@@ -499,6 +503,7 @@ bool StateImpl::to_key(Value v, Key& k) {
       k = Key();
       k.atom = v.p;
       return true;
+    case T_BIGINT: k = key_of(bigint_to_str(v, 10)); return true;
     case T_OBJ: {
       Value p;
       if (!to_primitive(v, 2, p)) return false;
@@ -552,7 +557,7 @@ int StateImpl::get_own(Object* o, const Key& k, Value& out, std::uint8_t* flags)
     }
     if (o->cls == C_TYPEDARRAY) {  // its indices are its elements and nothing else
       if (flags) *flags = P_ALL;
-      return ta_get_index(o, k.index, out) ? 1 : 0;
+      return ta_get_index(*this, o, k.index, out) ? 1 : 0;
     }
   } else if (k.atom == a_length) {
     if (o->cls == C_ARRAY) {
@@ -580,6 +585,7 @@ Object* StateImpl::proto_of(Value v) {
     case T_NUM: return number_proto;
     case T_BOOL: return boolean_proto;
     case T_SYM: return symbol_proto;
+    case T_BIGINT: return bigint_proto;
     default: return nullptr;
   }
 }
@@ -962,6 +968,7 @@ bool StateImpl::truthy(Value v) {
     case T_STR: return !as_str(v)->s.empty();
     case T_OBJ:
     case T_SYM: return true;
+    case T_BIGINT: return bigint_truthy(v);
     default: return false;
   }
 }
@@ -1090,6 +1097,7 @@ bool StateImpl::to_number(Value v, double& out) {
     case T_BOOL: out = v.b; return true;
     case T_STR: out = str_to_num(as_str(v)->s); return true;
     case T_SYM: return throw_type("Cannot convert a Symbol value to a number");
+    case T_BIGINT: return throw_type("Cannot convert a BigInt value to a number");
     default: {
       Value p;
       if (!to_primitive(v, 1, p)) return false;
@@ -1106,6 +1114,7 @@ bool StateImpl::to_str(Value v, Str*& out) {
     case T_NULL: out = a_null; return true;
     case T_BOOL: out = v.b ? a_true : a_false; return true;
     case T_SYM: return throw_type("Cannot convert a Symbol value to a string");
+    case T_BIGINT: out = bigint_to_str(v, 10); return true;
     default: {
       Value p;
       if (!to_primitive(v, 2, p)) return false;
@@ -1121,6 +1130,7 @@ bool StateImpl::to_object(Value v, Object*& out) {
     case T_NUM: out = new_wrapper(C_NUMBER, number_proto, v); return true;
     case T_BOOL: out = new_wrapper(C_BOOLEAN, boolean_proto, v); return true;
     case T_SYM: out = new_wrapper(C_SYMBOL, symbol_proto, v); return true;
+    case T_BIGINT: out = new_wrapper(C_BIGINT, bigint_proto, v); return true;
     default: return throw_type("Cannot convert undefined or null to object");
   }
 }
@@ -1157,6 +1167,7 @@ bool StateImpl::strict_equals(Value a, Value b) {
     case T_STR: return a.p == b.p || as_str(a)->s == as_str(b)->s;
     case T_OBJ:
     case T_SYM: return a.p == b.p;
+    case T_BIGINT: return bigint_compare(a, b) == 0;
     default: return true;
   }
 }
@@ -1182,6 +1193,17 @@ bool StateImpl::loose_equals(Value a, Value b, bool& out) {
     }
     if (a.t == T_BOOL) a = Value::number(a.b);
     else if (b.t == T_BOOL) b = Value::number(b.b);
+    else if (a.t == T_BIGINT && b.t == T_NUM) {
+      out = bigint_compare(a, b) == 0;
+      return true;
+    } else if (a.t == T_NUM && b.t == T_BIGINT) {
+      out = bigint_compare(b, a) == 0;
+      return true;
+    } else if ((a.t == T_BIGINT && b.t == T_STR) || (a.t == T_STR && b.t == T_BIGINT)) {
+      Value parsed;
+      out = bigint_from_text(as_str(a.t == T_STR ? a : b)->s, parsed) && bigint_compare(a.t == T_STR ? b : a, parsed) == 0;
+      return true;
+    }
     else if (a.t == T_NUM && b.t == T_STR) b = Value::number(str_to_num(as_str(b)->s));
     else if (a.t == T_STR && b.t == T_NUM) a = Value::number(str_to_num(as_str(a)->s));
     else if (a.t == T_OBJ && b.t != T_OBJ) {
@@ -1203,6 +1225,7 @@ const char* StateImpl::type_of(Value v) {
     case T_NUM: return "number";
     case T_STR: return "string";
     case T_SYM: return "symbol";
+    case T_BIGINT: return "bigint";
     default: return as_obj(v)->cls == C_FUNCTION ? "function" : "object";
   }
 }
@@ -1228,6 +1251,11 @@ std::uint64_t hash_value(Value v) {
     case T_BOOL: return v.b ? 3 : 2;
     case T_OBJ:
     case T_SYM: return reinterpret_cast<std::uintptr_t>(v.p) * 0x9e3779b97f4a7c15ull;
+    case T_BIGINT: {
+      std::uint64_t h = static_cast<BigIntObj*>(v.p)->neg ? 7 : 11;
+      for (std::uint32_t limb : static_cast<BigIntObj*>(v.p)->d) h = (h ^ limb) * 0x9e3779b97f4a7c15ull;
+      return h;
+    }
     default: return v.t;
   }
 }
@@ -1242,6 +1270,7 @@ std::string StateImpl::inspect(Value v, int depth) {
       Symbol* y = static_cast<Symbol*>(v.p);
       return "Symbol(" + (y->desc ? utf16_to_utf8(y->desc->s) : std::string()) + ")";
     }
+    case T_BIGINT: return utf16_to_utf8(bigint_to_str(v, 10)->s) + "n";
     case T_OBJ: break;
     default: {
       Str* s;
@@ -1338,7 +1367,7 @@ void StateImpl::iter_step(IterObj* it, Value& out, bool& done) {
       if (it->pos >= ta_length(t)) break;
       std::size_t i = it->pos++;
       Value v;
-      ta_get_index(t, static_cast<std::uint32_t>(i), v);
+      ta_get_index(*this, t, static_cast<std::uint32_t>(i), v);
       if (it->what == IW_KEYS) {
         out = Value::number(static_cast<double>(i));
       } else if (it->what == IW_VALUES) {

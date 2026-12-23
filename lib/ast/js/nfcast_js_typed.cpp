@@ -20,8 +20,9 @@ static const struct {
   const char* name;
   int size;
 } kKinds[] = {{"Int8Array", 1},   {"Uint8Array", 1},   {"Uint8ClampedArray", 1}, {"Int16Array", 2},  {"Uint16Array", 2},
-              {"Int32Array", 4},  {"Uint32Array", 4},  {"Float32Array", 4},      {"Float64Array", 8}, {"Float16Array", 2}};
-enum { K_I8, K_U8, K_U8C, K_I16, K_U16, K_I32, K_U32, K_F32, K_F64, K_F16, K_COUNT };
+              {"Int32Array", 4},  {"Uint32Array", 4},  {"Float32Array", 4},      {"Float64Array", 8}, {"Float16Array", 2},
+              {"BigInt64Array", 8}, {"BigUint64Array", 8}};
+enum { K_I8, K_U8, K_U8C, K_I16, K_U16, K_I32, K_U32, K_F32, K_F64, K_F16, K_I64, K_U64, K_COUNT };  // the last two hold BigInts
 
 static double f16_to_double(std::uint16_t h) {
   int sign = h >> 15, exp = (h >> 10) & 31, frac = h & 1023;
@@ -148,15 +149,35 @@ static void store(std::uint8_t* p, int kind, double d) {
   }
 }
 
-bool ta_get_index(Object* o, std::uint32_t i, Value& out) {
+// An element of a BigInt64Array or BigUint64Array, read and written as a BigInt.
+static Value load_big(StateImpl& I, const std::uint8_t* p, int kind) {
+  std::uint64_t bits;
+  Value out;
+  memcpy(&bits, p, 8);
+  I.bigint_from_i64(static_cast<std::int64_t>(bits), kind == K_I64, out);
+  return out;
+}
+
+bool ta_get_index(StateImpl& I, Object* o, std::uint32_t i, Value& out) {
   TypedArrayObj* t = static_cast<TypedArrayObj*>(o);
   if (i >= ta_length(o)) return false;
+  if (t->kind >= K_I64) {
+    out = load_big(I, t->buf->bytes.data() + t->offset + static_cast<std::size_t>(i) * 8, t->kind);
+    return true;
+  }
   out = Value::number(load(t->buf->bytes.data() + t->offset + static_cast<std::size_t>(i) * kKinds[t->kind].size, t->kind));
   return true;
 }
 
 bool ta_put_index(StateImpl& I, Object* o, std::uint32_t i, Value v) {
   TypedArrayObj* t = static_cast<TypedArrayObj*>(o);
+  if (t->kind >= K_I64) {
+    Value big;
+    if (!I.to_bigint(v, big)) return false;
+    std::uint64_t bits = I.bigint_to_u64(big);
+    if (i < ta_length(o)) memcpy(t->buf->bytes.data() + t->offset + static_cast<std::size_t>(i) * 8, &bits, 8);
+    return true;
+  }
   double d;
   if (!I.to_number(v, d)) return false;  // the conversion comes first: it may detach or shrink the buffer
   if (i < ta_length(o)) store(t->buf->bytes.data() + t->offset + static_cast<std::size_t>(i) * kKinds[t->kind].size, t->kind, d);
@@ -365,7 +386,7 @@ FN(typed_ctor) {
     std::size_t n = ta_length(t);
     for (std::size_t i = 0; i < n; i++) {
       Value v;
-      ta_get_index(t, static_cast<std::uint32_t>(i), v);
+      ta_get_index(I, t, static_cast<std::uint32_t>(i), v);
       values.push_back(v);
     }
   } else {
@@ -433,12 +454,13 @@ FN(typed_validate) {
 // The prelude's taInfo(x): [is a typed array, its default constructor, whether it tracks its buffer's length].
 FN(typed_info) {
   StateImpl& I = *S.I;
-  Array* r = I.new_array(3);
+  Array* r = I.new_array(4);
   r->elems[0] = Value::boolean(is_typed(a[0]));
   if (is_typed(a[0])) {
     TypedArrayObj* t = static_cast<TypedArrayObj*>(as_obj(a[0]));
     r->elems[1] = I.get_data(I.global, I.intern_ascii(kKinds[t->kind].name));
     r->elems[2] = Value::boolean(t->length < 0);
+    r->elems[3] = Value::boolean(t->kind >= K_I64);
   }
   return NRes::ret(ov(r));
 }
@@ -515,7 +537,9 @@ FN(dataview_access) {
   bool set = which(data) & 16;
   double at, value = 0;
   TRY(to_index(I, a[0], at, "offset"));
-  if (set) TRY(I.to_number(a[1], value));
+  Value big;
+  if (set && kind >= K_I64) TRY(I.to_bigint(a[1], big));
+  else if (set) TRY(I.to_number(a[1], value));
   bool little = I.truthy(a[set ? 2 : 1]);
   std::size_t len;
   TRY(view_length(I, v, len));
@@ -525,13 +549,19 @@ FN(dataview_access) {
   const std::uint16_t probe = 1;
   bool host_little = *reinterpret_cast<const std::uint8_t*>(&probe) == 1;
   if (set) {
-    store(tmp, kind, value);
+    if (kind >= K_I64) {
+      std::uint64_t bits = I.bigint_to_u64(big);
+      memcpy(tmp, &bits, 8);
+    } else {
+      store(tmp, kind, value);
+    }
     if (little != host_little) std::reverse(tmp, tmp + es);
     memcpy(p, tmp, es);
     return NRes::ret();
   }
   memcpy(tmp, p, es);
   if (little != host_little) std::reverse(tmp, tmp + es);
+  if (kind >= K_I64) return NRes::ret(load_big(I, tmp, kind));
   return NRes::ret(Value::number(load(tmp, kind)));
 }
 
@@ -620,7 +650,8 @@ void init_lib_typed(StateImpl& I) {
   struct {
     const char* name;
     int kind;
-  } access[] = {{"Int8", K_I8}, {"Uint8", K_U8}, {"Int16", K_I16}, {"Uint16", K_U16}, {"Int32", K_I32}, {"Uint32", K_U32}, {"Float32", K_F32}, {"Float64", K_F64}, {"Float16", K_F16}};
+  } access[] = {{"Int8", K_I8}, {"Uint8", K_U8}, {"Int16", K_I16}, {"Uint16", K_U16}, {"Int32", K_I32}, {"Uint32", K_U32}, {"Float32", K_F32}, {"Float64", K_F64}, {"Float16", K_F16},
+                {"BigInt64", K_I64}, {"BigUint64", K_U64}};
   for (auto& x : access) {
     def(I.dataview_proto, (std::string("get") + x.name).c_str(), dataview_access, 1, num(x.kind));
     def(I.dataview_proto, (std::string("set") + x.name).c_str(), dataview_access, 2, num(x.kind | 16));

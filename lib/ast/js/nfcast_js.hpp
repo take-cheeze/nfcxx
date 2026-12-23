@@ -21,7 +21,7 @@ struct State;
 struct StateImpl;
 
 // T_UNINIT is internal (a binding in its temporal dead zone, an array hole); a script never sees it.
-enum Tag : std::uint8_t { T_UNINIT = 0, T_UNDEF, T_NULL, T_BOOL, T_NUM, T_STR, T_SYM, T_OBJ, T_CELL };
+enum Tag : std::uint8_t { T_UNINIT = 0, T_UNDEF, T_NULL, T_BOOL, T_NUM, T_STR, T_SYM, T_OBJ, T_CELL, T_BIGINT };
 
 struct Value {
   Tag t;

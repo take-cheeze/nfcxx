@@ -519,11 +519,25 @@ bool add_slow(StateImpl& I) {
     if (!I.to_str(a, x) || !I.to_str(b, y)) return false;
     I.sp[-2] = y->s.empty() ? sv(x) : x->s.empty() ? sv(y) : sv(I.new_str(x->s + y->s));
   } else {
-    double x, y;
-    if (!I.to_number(a, x) || !I.to_number(b, y)) return false;
-    I.sp[-2] = Value::number(x + y);
+    Value x, y;
+    if (!I.to_numeric(a, x) || !I.to_numeric(b, y)) return false;
+    if (x.t == T_BIGINT || y.t == T_BIGINT) {
+      if (x.t != y.t) return I.throw_type("Cannot mix BigInt and other types, use explicit conversions");
+      if (!I.bigint_binary(OP_ADD, x, y, x)) return false;
+      I.sp[-2] = x;
+    } else {
+      I.sp[-2] = Value::number(x.n + y.n);
+    }
   }
   I.sp--;
+  return true;
+}
+
+// The operands as numerics; true when both are BigInts (a mix is a TypeError).
+bool numerics(StateImpl& I, Value& x, Value& y, bool& big) {
+  if (!I.to_numeric(I.sp[-2], x) || !I.to_numeric(I.sp[-1], y)) return false;
+  big = x.t == T_BIGINT;
+  if ((x.t == T_BIGINT) != (y.t == T_BIGINT)) return I.throw_type("Cannot mix BigInt and other types, use explicit conversions");
   return true;
 }
 
@@ -535,8 +549,16 @@ double js_pow(double a, double b) {
 }
 
 bool arith(StateImpl& I, int op) {
-  double x, y;
-  if (!I.to_number(I.sp[-2], x) || !I.to_number(I.sp[-1], y)) return false;
+  Value xv, yv;
+  bool big;
+  if (!numerics(I, xv, yv, big)) return false;
+  if (big) {
+    if (!I.bigint_binary(op, xv, yv, xv)) return false;
+    I.sp[-2] = xv;
+    I.sp--;
+    return true;
+  }
+  double x = xv.n, y = yv.n;
   double r;
   switch (op) {
     case OP_SUB: r = x - y; break;
@@ -551,8 +573,17 @@ bool arith(StateImpl& I, int op) {
 }
 
 bool bitop(StateImpl& I, int op) {
+  Value xv, yv;
+  bool big;
+  if (!numerics(I, xv, yv, big)) return false;
+  if (big) {
+    if (!I.bigint_binary(op, xv, yv, xv)) return false;
+    I.sp[-2] = xv;
+    I.sp--;
+    return true;
+  }
   std::int32_t x, y;
-  if (!I.to_int32(I.sp[-2], x) || !I.to_int32(I.sp[-1], y)) return false;
+  if (!I.to_int32(xv, x) || !I.to_int32(yv, y)) return false;
   double r;
   switch (op) {
     case OP_BAND: r = x & y; break;
@@ -574,6 +605,19 @@ bool compare(StateImpl& I, int op) {
   if (a.t == T_STR && b.t == T_STR) {
     int c = as_str(a)->s.compare(as_str(b)->s);
     r = op == OP_LT ? c < 0 : op == OP_LE ? c <= 0 : op == OP_GT ? c > 0 : c >= 0;
+  } else if (a.t == T_BIGINT || b.t == T_BIGINT) {
+    // A string against a BigInt is read as a BigInt; one that is not, or a NaN, compares as undefined (false).
+    Value x = a, y = b;
+    int c = 2;
+    bool ok = true;
+    if (a.t == T_STR) ok = I.bigint_from_text(as_str(a)->s, x);
+    else if (b.t == T_STR) ok = I.bigint_from_text(as_str(b)->s, y);
+    if (ok) {
+      if (!I.to_numeric(x, x) || !I.to_numeric(y, y)) return false;
+      if (x.t == T_BIGINT) c = I.bigint_compare(x, y);
+      else if ((c = I.bigint_compare(y, x)) != 2) c = -c;
+    }
+    r = c != 2 && (op == OP_LT ? c < 0 : op == OP_LE ? c <= 0 : op == OP_GT ? c > 0 : c >= 0);
   } else {
     double x, y;
     if (!I.to_number(a, x) || !I.to_number(b, y)) return false;
@@ -591,6 +635,7 @@ Str* type_atom(StateImpl& I, Value v) {
     case T_NUM: return I.a_number;
     case T_STR: return I.a_string;
     case T_SYM: return I.a_symbol;
+    case T_BIGINT: return I.intern_ascii("bigint");
     case T_OBJ: return as_obj(v)->cls == C_FUNCTION ? I.a_function : I.a_object;
     default: return I.a_object;
   }
@@ -827,7 +872,7 @@ reload:
         if (b.t == T_OBJ && kv.t == T_NUM && as_obj(b)->cls == C_TYPEDARRAY) {
           std::uint32_t i;
           if (is_index_num(kv.n, i)) {
-            if (!ta_get_index(as_obj(b), i, out)) out = Value();
+            if (!ta_get_index(*this, as_obj(b), i, out)) out = Value();
             sp[-2] = out;
             sp--;
             break;
@@ -1121,14 +1166,33 @@ reload:
       case OP_DEC:
       case OP_TONUM: {
         double d;
-        if (sp[-1].t == T_NUM) d = sp[-1].n;
-        else CHECK(to_number(sp[-1], d));
+        if (sp[-1].t == T_NUM) {
+          d = sp[-1].n;
+        } else if (in.op == OP_PLUS) {
+          CHECK(to_number(sp[-1], d));
+        } else {
+          Value nv;
+          CHECK(to_numeric(sp[-1], nv));
+          if (nv.t == T_BIGINT) {
+            if (in.op != OP_TONUM) CHECK(bigint_unary(in.op, nv, nv));
+            sp[-1] = nv;
+            break;
+          }
+          d = nv.n;
+        }
         sp[-1] = Value::number(in.op == OP_NEG ? -d : in.op == OP_INC ? d + 1 : in.op == OP_DEC ? d - 1 : d);
         break;
       }
       case OP_BNOT: {
         std::int32_t i;
-        CHECK(to_int32(sp[-1], i));
+        Value nv;
+        CHECK(to_numeric(sp[-1], nv));
+        if (nv.t == T_BIGINT) {
+          CHECK(bigint_unary(OP_BNOT, nv, nv));
+          sp[-1] = nv;
+          break;
+        }
+        CHECK(to_int32(nv, i));
         sp[-1] = Value::number(~i);
         break;
       }

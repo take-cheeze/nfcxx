@@ -16,7 +16,7 @@
 namespace nfcast {
 namespace js {
 
-enum GcKind : std::uint8_t { G_STR, G_SYM, G_OBJ, G_CELL, G_CODE, G_ACC };
+enum GcKind : std::uint8_t { G_STR, G_SYM, G_OBJ, G_CELL, G_CODE, G_ACC, G_BIGINT };
 
 struct GcObj {
   GcObj* next = nullptr;
@@ -73,6 +73,7 @@ enum Class : std::uint8_t {
   C_TYPEDARRAY,
   C_DATAVIEW,
   C_HOST,
+  C_BIGINT,
   C_PROXY  // a proxy whose target is not callable (a callable one is C_FUNCTION)
 };
 
@@ -103,7 +104,13 @@ struct Array : Object {
   bool sealed = false;  // Object.seal: the elements cannot be deleted
 };
 
-struct Wrapper : Object {  // Boolean, Number, String, Symbol objects
+// A BigInt value (nfcast_js_bigint.cpp): the magnitude in 32-bit limbs, least significant first.
+struct BigIntObj : GcObj {
+  bool neg = false;
+  std::vector<std::uint32_t> d;
+};
+
+struct Wrapper : Object {  // Boolean, Number, String, Symbol, BigInt objects
   Value prim;
 };
 
@@ -255,7 +262,7 @@ struct DataViewObj : Object {
 
 // nfcast_js_typed.cpp: a typed array's length now (0 when detached or out of bounds) and its elements.
 std::size_t ta_length(Object* o);
-bool ta_get_index(Object* o, std::uint32_t i, Value& out);  // false: no such element
+bool ta_get_index(StateImpl& I, Object* o, std::uint32_t i, Value& out);  // false: no such element
 bool ta_put_index(StateImpl& I, Object* o, std::uint32_t i, Value v);  // false: the conversion threw
 void init_lib_typed(StateImpl& I);
 
@@ -360,7 +367,7 @@ struct StateImpl {
 
   // ---- intrinsics ----
   Object *global = nullptr, *object_proto = nullptr, *function_proto = nullptr, *array_proto = nullptr, *error_proto = nullptr,
-         *string_proto = nullptr, *number_proto = nullptr, *boolean_proto = nullptr, *symbol_proto = nullptr,
+         *string_proto = nullptr, *number_proto = nullptr, *boolean_proto = nullptr, *symbol_proto = nullptr, *bigint_proto = nullptr,
          *map_proto = nullptr, *set_proto = nullptr, *iter_proto = nullptr;
   std::vector<std::pair<std::string, Object*>> error_protos;  // "TypeError" -> TypeError.prototype
   Symbol *sym_iterator = nullptr, *sym_asyncIterator = nullptr, *sym_hasInstance = nullptr, *sym_toPrimitive = nullptr,
@@ -449,6 +456,20 @@ struct StateImpl {
   int px_set(Object* o, const Key& k, Value v, Value receiver);  // 1 written, 0 refused, -1 threw
   bool get_proto(Object* o, Object*& out);
   bool is_array_deep(Value v, bool& out);  // IsArray: through proxies
+  // BigInt (nfcast_js_bigint.cpp).
+  bool bigint_from_text(const std::u16string& text, Value& out);  // false: not a BigInt's text (nothing is thrown)
+  bool bigint_from_double(double d, Value& out);                  // D is an integer
+  bool bigint_from_i64(std::int64_t v, bool is_signed, Value& out);
+  std::uint64_t bigint_to_u64(Value v);  // modulo 2^64
+  Str* bigint_to_str(Value v, int radix);
+  double bigint_to_double(Value v);
+  bool bigint_truthy(Value v);
+  int bigint_compare(Value a, Value b);  // A a BigInt, B a BigInt or a Number: -1, 0, 1, or 2 for NaN
+  bool bigint_binary(int op, Value a, Value b, Value& out);
+  bool bigint_unary(int op, Value v, Value& out);
+  bool bigint_wrap(Value v, double bits, bool is_signed, Value& out);
+  bool to_numeric(Value v, Value& out);  // a Number or a BigInt
+  bool to_bigint(Value v, Value& out);
   bool has_own(Object* o, const Key& k);
   bool delete_prop(Object* o, const Key& k, bool& ok);
   // Defines or redefines an own property (Object.defineProperty without the validation of the old attributes).
@@ -552,6 +573,7 @@ bool define_from_desc(StateImpl& I, Object* o, const Key& k, Value desc, bool* r
 // nfcast_js_date.cpp: Date.
 void init_lib_date(StateImpl& I);
 void init_lib_proxy(StateImpl& I);
+void init_lib_bigint(StateImpl& I);
 // nfcast_js_regex.cpp: RegExp (after the generics object exists).
 void init_lib_regex(StateImpl& I);
 // nfcast_js_text.cpp: String, Number, Boolean, Symbol, Math and JSON.

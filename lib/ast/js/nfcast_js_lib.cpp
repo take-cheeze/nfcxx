@@ -1796,7 +1796,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     some(f, t) { var n = taLen(this); callable(f); for (var i = 0; i < n; i++) if (f.call(t, this[i], i, this)) return true; return false; },
     fill(value, start, end) {
       var n = taLen(this);
-      value = Number(value);
+      value = G.taInfo(this)[3] ? G.toBigInt(value) : Number(value);
       var from = rel(start, n, 0), to = rel(end, n, n);
       to = Math.min(to, taLen(this));
       for (var i = from; i < to; i++) this[i] = value;
@@ -3277,6 +3277,7 @@ void StateImpl::init_lib() {
   add_prop(async_generator_proto, sym_toStringTag, sv(intern_ascii("AsyncGenerator")), P_CONFIG);
   Value prelude_args[3] = {ov(new_native("def", prelude_def, 3)), ov(generics), ov(new_native("enqueue", prelude_enqueue, 1))};
   init_lib_proxy(*this);
+  init_lib_bigint(*this);
   if (!run_source(*this, kPrelude, "<prelude>", installer) || !call(installer, Value(), prelude_args, 3, ignored)) {
     Result r = error_result();
     fprintf(stderr, "nfcast-js: the prelude failed: %s: %s\n%s\n", r.exc_type.c_str(), r.message.c_str(), r.stack.c_str());

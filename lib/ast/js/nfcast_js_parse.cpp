@@ -20,6 +20,7 @@ struct Token {
   int pos = -1, end = -1;  // bytes in the source
   bool nl = false;  // a line terminator came before this token
   bool escaped = false;  // TK_ID written with a \u escape (never a keyword), TK_STR with any escape
+  bool big = false;      // TK_NUM: a BigInt literal, its digits (with any 0x / 0o / 0b prefix) in text
   bool legacy = false;   // a legacy octal number (017, 08) or a string with an octal escape: not in strict code
   std::string text;  // TK_ID: the name (UTF-8); TK_PUNCT: the punctuator; TK_REGEX: the flags
   std::u16string str;  // TK_STR: the value; TK_REGEX: the pattern
@@ -254,7 +255,16 @@ struct Lexer {
       t.num = octal ? static_cast<double>(strtoull(s.c_str(), nullptr, 8)) : strtod(s.c_str(), nullptr);
       t.legacy = s.size() > 1 && s[0] == '0' && s[1] >= '0' && s[1] <= '9';
     }
-    if (at(i) == 'n') return fail("BigInt literals are not supported");
+    if (at(i) == 'n') {
+      std::string digits;
+      for (std::size_t q = b; q < i; q++)
+        if (src[q] != '_') digits.push_back(src[q]);
+      bool prefix = digits.size() > 1 && digits[0] == '0' && !(digits[1] >= '0' && digits[1] <= '9');
+      if (digits.find_first_of(prefix ? "." : ".eE") != std::string::npos || (!prefix && digits.size() > 1 && digits[0] == '0')) return fail("Invalid BigInt literal");
+      t.big = true;
+      t.text = digits;
+      i++;
+    }
     if (id_start(static_cast<unsigned char>(at(i)))) return fail("Identifier directly after number");
     // A numeric separator stands between two digits, and not in a number with a leading zero.
     std::string_view raw = src.substr(b, i - b);
@@ -1142,6 +1152,7 @@ struct Parser {
     } else if (t.t == TK_NUM) {
       Node* k = mk(N_NUM);
       k->num = t.num;
+      if (t.big) k->flags = 1, k->s = utf8_to_utf16(t.text);
       prop->a = k;
       prop->flags |= PF_COMPUTED;
       next();
@@ -1687,6 +1698,7 @@ struct Parser {
         if (strict && t.legacy) fail("Octal literals are not allowed in strict mode.");
         Node* n = mk(N_NUM);
         n->num = t.num;
+        if (t.big) n->flags = 1, n->s = utf8_to_utf16(t.text);
         next();
         return n;
       }

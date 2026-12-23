@@ -1699,7 +1699,16 @@ struct Compiler {
     if (!err.empty()) return;
     line = n->line;
     switch (n->t) {
-      case N_NUM: push_num(n->num); break;
+      case N_NUM:
+        if (n->flags & 1) {  // a BigInt literal
+          Value big;
+          if (!I.bigint_from_text(n->s, big)) return fail("Invalid BigInt literal", n->line);
+          fs->p->consts.push_back(big);
+          emit(OP_PUSH_CONST, static_cast<int>(fs->p->consts.size()) - 1);
+          break;
+        }
+        push_num(n->num);
+        break;
       case N_STR: push_str(n->s); break;
       case N_TEMPLATE:
         push_str(n->strs[0]);
@@ -1827,7 +1836,7 @@ struct Compiler {
             break;
           }
           case O_NEG:
-            if (n->a->t == N_NUM) {
+            if (n->a->t == N_NUM && !(n->a->flags & 1)) {
               push_num(-n->a->num);
             } else {
               expr(n->a);

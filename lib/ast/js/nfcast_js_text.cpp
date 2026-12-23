@@ -338,7 +338,11 @@ static bool this_prim(StateImpl& I, const CallArgs& a, Tag t, Class c, Value& ou
 FN(number_ctor) {
   StateImpl& I = *S.I;
   double d = 0;
-  if (a.argc > 0) TRY(I.to_number(a.argv[0], d));
+  if (a.argc > 0) {
+    Value nv;
+    TRY(I.to_numeric(a.argv[0], nv));
+    d = nv.t == T_BIGINT ? I.bigint_to_double(nv) : nv.n;
+  }
   if (!a.is_construct()) return NRes::ret(Value::number(d));
   return NRes::ret(ov(I.new_wrapper(C_NUMBER, proto_for(I, a, I.number_proto), Value::number(d))));
 }
@@ -719,6 +723,7 @@ struct JsonOut {
       case T_NULL: out += u"null"; return true;
       case T_BOOL: out += v.b ? u"true" : u"false"; return true;
       case T_NUM: out += std::isfinite(v.n) ? I.num_to_str(v.n)->s : std::u16string(u"null"); return true;
+      case T_BIGINT: return I.throw_type("Do not know how to serialize a BigInt");
       case T_STR: quote(as_str(v)->s); return true;
       case T_OBJ: break;
       default: wrote = false; return true;
