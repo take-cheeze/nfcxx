@@ -103,11 +103,19 @@ the simulation's SoC and 785 with its copies; on the board that SoC does not boo
 The SDRAM's pins have no timing constraints in LiteX's SoC with these tools. One of five builds here did not pass the BIOS's
 memory test, and the same netlist placed with another seed did: `SEED=N` for `run.sh`, which says so when it happens.
 
-Not solved: the SoC with the flattened `matmul` does not boot on the board. Two builds of it (nextpnr seeds 1 and 2) stopped
-printing in the middle of the BIOS's start, in three loads out of three, and each time the board's USB serial port answered
-nothing afterwards, for any design, until the board was plugged in again. The same SoC with the kernel as it was before
-flattening boots, the flattened kernel alone runs on the board at 81 MHz, and the SoC passes in Verilator. nextpnr's
-estimate is 107 to 112 MHz for the 48 MHz clock. What differs has not been found.
+Not solved: the SoC with the flattened `matmul` and its copier does not boot on the board. Two builds of it (nextpnr
+seeds 1 and 2) stopped printing in the middle of the BIOS's start, in three loads out of three, and each time the board's
+USB serial port answered nothing afterwards, for any design, until the board was plugged in again. What is known:
+
+- The same SoC boots with the kernel as it was before flattening, and with the flattened kernel but no copier. The
+  flattened kernel alone runs on the board at 81 MHz.
+- It is not the logic: in Verilator, LiteX's BIOS on the VexRiscv starts and reaches its prompt with the flattened kernel
+  and the copier in the SoC, with the same output as with the old kernel.
+- Those builds were placed blind. nextpnr 0.11.1 has timing for LUT4 only, and more than half of the LUTs that LiteX's
+  Yosys script leaves are smaller, so its 107 to 114 MHz said nothing. With them as LUT4 (`scripts/veryl-lut4.v`, which
+  `run.sh` now puts into LiteX's script) the same netlists place at 70 to 77 MHz for the 48 MHz clock.
+- A SoC built that way has not been loaded: whether it boots is not known. nextpnr could not be made to give the timing
+  of the layouts that failed.
 
 LiteX was the git version of 2026-12-22. It calls the tools `yosys` and `nextpnr-himbaechel`; the script gives YoWASP's those names.
 The firmware's C++ can also come from nfcxx: `--freestanding --emit-c --target=linux_riscv32` and a RISC-V GCC for the C. Path B has
