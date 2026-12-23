@@ -5965,6 +5965,27 @@ void keep_listed_method_names(Shared &sh, const mrb::Irep &root) {
   }
 }
 
+// --no-sym-names: a name made at run time meets the program's symbols by its string. A program with a run-time accessor
+// (dyn_reader, dyn_writer: the method's name and its instance variable's are run-time values) keeps every symbol's string;
+// one that lists instance variables (`instance_variables`) keeps theirs. Only strings are added, as above.
+void keep_runtime_names(Shared &sh, const mrb::Irep &root) {
+  std::function<bool(const mrb::Irep &)> lists = [&](const mrb::Irep &irep) {
+    for (const std::string &sym : irep.syms)
+      if (sym == "instance_variables") return true;
+    for (const auto &child : irep.reps)
+      if (lists(child)) return true;
+    return false;
+  };
+  const bool all = sh.dyn_reader >= 0 || sh.dyn_writer >= 0;
+  if (!all && !lists(root)) return;
+  for (const auto &entry : sh.sym_ids) {
+    const std::string &name = entry.first;
+    if (!all && (name.size() < 2 || name[0] != '@' || name[1] == '@')) continue;
+    symbol_data(sh, name);
+    sh.str_sym_names.insert(name);
+  }
+}
+
 void static_names_table(Shared &sh) {
   for (const std::string &name : sh.defined) symbol_data(sh, name);  // a def's name is a static name too
   for (const auto &named : sh.methods_named) symbol_data(sh, named.first);
@@ -6901,6 +6922,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   // ObjectSpace.each_object: every object goes on the runtime's list from the start (mrbbc_list_all_objects)
   if (sh.functions.find("&\"mrbbc_each_object\"") != std::string::npos) list_all_objects(sh);
   if (g_strip_symtab && g_no_sym_names) keep_listed_method_names(sh, module.root);
+  if (g_strip_symtab && g_no_sym_names) keep_runtime_names(sh, module.root);
   if (!sh.sym_id_items.empty()) number_sym_ids(sh);
   if (!options.sym_map.empty()) {
     std::ofstream out(options.sym_map);

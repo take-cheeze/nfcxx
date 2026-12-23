@@ -3938,7 +3938,11 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   accessor of the name exists; `send` of a name value tries the accessors last (`mrbbc_dyn_attr_find`). A program without
   such a call keeps the closed world: those calls stay refused. The calls the lowering runs as builtins never look at the
   program's methods, so their names (`mrbbc_dyn_shadow`) are refused at run time for a run-time accessor
-  (NotImplementedError when the attr_* runs). Other forms (`define_method`, a run-time accessor of a `class << obj` body, a
+  (NotImplementedError when the attr_* runs). An attr_* of an explicit receiver (`K.attr_reader(:a)`, `mrbbc_mod_op`) and a
+  literal send of one (`K.send(:attr_reader, :a)`) are run-time accessors too. The accessor's method and its instance
+  variable are names of run-time values, so under `--no-sym-names` a program with one keeps every symbol's string, and a
+  program that calls `instance_variables` keeps its instance variables' (`keep_runtime_names`;
+  `attr_explicit_receiver.rb`). Other forms (`define_method`, a run-time accessor of a `class << obj` body, a
   reader called with arguments) are refused.
 - `EXEC a b`: runs class body b with self R[a] and R[a] = its value (`mrb_k<N>`, called directly: the child is static).
 - `TDEF` in a class body defines the method on that class (`mrbbc_def_in` with self), at the top level on Object

@@ -230,9 +230,11 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     }
     // an attr_reader, attr_writer or attr_accessor of an explicit receiver (a singleton class value's: mrbbc_mod_op): the run-time
     // reader and writer bodies it needs
+    // (a literal send of one is that call: call_shape)
     if (in.op == mrb::OP_SEND && (in.args[2] >> 4) == 0 && (in.args[2] & 0x0f) >= 1 && (in.args[2] & 0x0f) != 15) {
-      const std::string &call = sym_at(irep, in.args[1], in.pc);
-      if (call == "attr_reader" || call == "attr_writer" || call == "attr_accessor") {
+      const CallShape acs = call_shape(irep, insns, i);
+      const std::string &call = acs.name;
+      if (acs.n >= 1 && (call == "attr_reader" || call == "attr_writer" || call == "attr_accessor")) {
         sh.dyn_any_scope = true;
         if (call != "attr_writer" && sh.dyn_reader < 0) {
           sh.dyn_reader = next_method_id(sh);
