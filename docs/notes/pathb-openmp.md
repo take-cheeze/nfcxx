@@ -77,6 +77,10 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   destroyed at its end.
 - `tile` makes loops over the tiles (`ir_omp_tiles`), which a loop directive, a `taskloop` or another `tile` before it takes; `unroll partial(N)` before a loop is a
   tile of one loop, and any other `unroll` leaves the loop as it is.
+- A template's variant is named in the body of each instance, as a hidden call with the function's parameters (`nfcxx_omp_name_variants`), so
+  `v<T>` is instantiated and means what it does there. A line with a function whose variant is not known is refused (`ir_omp_unvaried`).
+- `begin declare variant`: when the selector cannot match, the tokens up to the end are left out. Else each function defined there gets a
+  name of its own (`nfcxx_omp_between_lines`), and is a variant of the function with the old name and its type.
 - `dispatch` adds its construct to the selectors for its own call only, not for calls in the arguments; `novariants` and `nocontext` turn the
   choice or that off. `adjust_args` changes nothing on the host.
 - `metadirective` is replaced by the directive it chooses in the front end (`nfcxx_omp_choose`). Selectors: `device={kind, arch}`,
@@ -87,6 +91,8 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
 - The predefined allocators of `allocate` all give the memory that the variable has anyway, with the alignment asked for. With an
   allocator of the program's in the clause, a private copy is memory from `GOMP_alloc`, given back with `GOMP_free` at the end of the
   construct. On a task the copy is made in the task, from the one in its data.
+  The directive with one makes a local variable such memory from there on (`ir_omp_allocate_var`). It is freed on each way out of the
+  variable's scope, as for the attribute `cleanup`, but not when an exception ends the scope.
 - `error` is a message of the compiler, or of libgomp with `at(execution)`. (The default backend then still builds the program with gcc, see
   below; `--backend=pathb` stops.)
 - `simd` runs the loop as it is written: it does not ask for vector code.
@@ -99,10 +105,12 @@ An unsupported directive or clause is `(unsupported openmp "...")` in the IR, so
 backend, where the pragmas have no effect, and the message says so. `nfcc` gives the unit to gcc with `-fopenmp`.
 
 - `interop` (GCC 13's `omp.h` has no types for it).
-- `declare variant` for a template, with `append_args`, with a variant of another type, or with a selector that is not
-  understood (unless it cannot match on the host), and `begin declare variant`. A call through a pointer or a virtual call chooses none.
+- `declare variant` with `append_args`, with a variant of another type, or with a selector that is not understood (unless it cannot match on
+  the host); `begin declare variant` around a template or an operator, or a function that has no base outside of it. A call through a pointer
+  or a virtual call chooses no variant.
 - `metadirective` with a selector that is not known (on arm64 also `isa`); one with a condition that is not constant and no statement after it.
-- The `allocate` directive with an allocator that is not predefined, and outside of a function with an `align` that is not a number.
+- The `allocate` directive with an allocator that is not predefined for a variable that is static, a reference, an array of variable length or
+  an object of a class with a constructor, destructor or copy operation; outside of a function an `align` that is not a number.
 - `reduction(inscan, ...)` on `distribute`, with `ordered`, and with an array section, and `linear` of a class iterator: GCC refuses them too.
 - `tile` and `unroll` under a loop with `ordered(n)` or `inscan`, and `tile` of more loops than the `tile` under it makes over its tiles.
 - `novariants` and `nocontext` with something other than a number, in a file with variants.

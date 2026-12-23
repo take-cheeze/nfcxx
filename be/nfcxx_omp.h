@@ -2669,7 +2669,7 @@ static int ir_omp_is_loop(const char *text)
 }
 
 /* declare variant(TO) match(SELECTOR) before the declaration of a function: its calls where the selector matches call TO. */
-typedef struct ir_omp_variant { a_routine_ptr base, to; char *match; struct ir_omp_variant *next; } ir_omp_variant;
+typedef struct ir_omp_variant { a_routine_ptr base, to; char *match; nfcxx_omp_text *line; struct ir_omp_variant *next; } ir_omp_variant;
 static ir_omp_variant *ir_omp_variants;
 static char *ir_omp_traits;              /* "|parallel|for|": the constructs around the code being lowered, in its function */
 
@@ -2682,6 +2682,24 @@ static char *ir_omp_undispatched(char *t)
   return ir_fmt("%.*s%s", (int)(p - t), t, p + 9);
 }
 static int ir_omp_dispatching;           /* the next call is the one of a `dispatch` construct: 1, or 2 with novariants */
+
+/* Is there a function whose calls could need the variant of line t, which is not among ir_omp_variants? (An instance of a template that
+   nothing uses, and the template itself, have no calls.) */
+static int ir_omp_unvaried(nfcxx_omp_text *t)
+{
+  nfcxx_omp_varied *x;
+  ir_omp_variant *v;
+  int seen = 0;
+  for (x = *nfcxx_omp_varieds(); x != NULL; x = x->next) {
+    a_routine_ptr r = (a_routine_ptr)x->routine;
+    if (x->seq != t->seq) continue;
+    seen = 1;
+    if (r->is_prototype_instantiation || (r->assoc_template != NULL && !r->source_corresp.referenced)) continue;
+    for (v = ir_omp_variants; v != NULL && !(v->line == t && v->base == r); v = v->next) ;
+    if (v == NULL) return 1;
+  }
+  return !seen && !t->generic;
+}
 
 /* The function that a call of r calls here. */
 static a_routine_ptr ir_omp_variant_of(a_routine_ptr r)
@@ -2737,6 +2755,7 @@ static void ir_omp_routine_in(a_scope_ptr scope)
   for (r = scope->routines; r != NULL; r = r->next) {
     const char *w = ir_omp_written(r);
     if (r == base || w == NULL || strcmp(w, ir_omp_routine_name) != 0) continue;
+    if (base == NULL) { ir_omp_routine_found = r; ir_omp_routine_n++; continue; }
     if (cxx && (r->type == NULL || base->type == NULL || !identical_types(r->type, base->type) || r->is_template_function != base->is_template_function)) continue;
     ir_omp_routine_found = r;
     ir_omp_routine_n++;
@@ -2766,6 +2785,24 @@ static a_routine_ptr ir_omp_routine(const char *name, a_routine_ptr base)
   return ir_omp_routine_nn == 1 ? ir_omp_routine_near : ir_omp_routine_n == 1 ? ir_omp_routine_found : NULL;
 }
 
+/* The function called in e that name (N::f<T>) means: not one that makes an argument. */
+static a_routine_ptr ir_omp_callee_named(an_expr_node_ptr e, char *name)
+{
+  a_routine_ptr r = NULL;
+  an_expr_node_ptr p;
+  char *t = strchr(name, '<');
+  const char *q, *w;
+  if (t != NULL) *t = '\0';
+  while ((q = strstr(name, "::")) != NULL) name = (char *)q + 2;
+  if (e == NULL) return NULL;
+  if (e->kind == enk_object_lifetime) return ir_omp_callee_named(e->variant.object_lifetime.expr, name);
+  if (e->kind == enk_routine) return (w = ir_omp_written(e->variant.routine.ptr)) != NULL && strcmp(w, name) == 0 ? e->variant.routine.ptr : NULL;
+  if (e->kind != enk_operation) return NULL;
+  for (p = e->variant.operation.operands; p != NULL && r == NULL; p = p->next) r = ir_omp_callee_named(p, name);
+  return r;
+}
+
+#define ir_omp_any_construct "|target|teams|parallel|for|simd|dispatch|target|teams|parallel|for|simd|dispatch|"
 /* The variants that the directives of a scope declare. */
 static void ir_omp_variants_in(a_scope_ptr scope)
 {
@@ -2777,7 +2814,8 @@ static void ir_omp_variants_in(a_scope_ptr scope)
     ir_omp_variant *v;
     a_routine_ptr to;
     const char *m;
-    char *traits;
+    nfcxx_omp_hidden *h;
+    char *traits, *match;
     long score;
     if (p->pragma_text == NULL || strncmp(p->pragma_text, "omp", 3) != 0 || p->entity.kind != (an_il_entry_kind)iek_routine || p->entity.ptr == NULL) continue;
     o = ir_omp_parse(p->pragma_text, 0);
@@ -2787,12 +2825,20 @@ static void ir_omp_variants_in(a_scope_ptr scope)
     m = m != NULL ? strchr(m, '(') : NULL;
     if (t == NULL || m == NULL || c->a >= c->b || ir_omp_find(o, "append_args") != NULL) continue;      /* adjust_args: a device pointer of the host is the pointer */
     if (nfcxx_omp_matches(nfcxx_omp_trim(m + 1, nfcxx_omp_upto(m + 1, "", 0)), &traits, &score, NULL, "|", NULL) < 0) continue;
-    if ((to = ir_omp_routine(ir_omp_text(o, "", c->a, c->b), (a_routine_ptr)p->entity.ptr)) == NULL) continue;
+    match = nfcxx_omp_trim(m + 1, nfcxx_omp_upto(m + 1, "", 0));
+    {
+      char *key = ir_fmt("DV:%lu", (unsigned long)p->position.seq);
+      for (h = *nfcxx_omp_hiddens(); h != NULL && !(h->routine == (void *)p->entity.ptr && strcmp(h->key, key) == 0); h = h->next) ;
+      to = h != NULL ? ir_omp_callee_named(((a_statement_ptr)h->stmt)->expr, ir_omp_text(o, "", c->a, c->b)) : strchr(ir_omp_text(o, "", c->a, c->b), '<') != NULL ? NULL
+           : ir_omp_routine(ir_omp_text(o, "", c->a, c->b), (a_routine_ptr)p->entity.ptr);
+    }
+    if (to == NULL || to->type == NULL || (C_dialect == C_dialect_cplusplus && !identical_types(to->type, ((a_routine_ptr)p->entity.ptr)->type))) continue;      /* ir_omp_unvaried */
     v = (ir_omp_variant *)calloc(1, sizeof *v);
     if (v == NULL) abort();
     v->base = (a_routine_ptr)p->entity.ptr;
     v->to = to;
-    v->match = t->text;       /* until ir_omp_module has seen the line */
+    v->match = match;
+    v->line = t;
     v->next = ir_omp_variants;
     ir_omp_variants = v;
   }
@@ -3722,6 +3768,55 @@ static void ir_omp_do(a_statement_ptr s, a_pragma_ptr *p, int n, int d)
   ir_omp_traits = traits;
 }
 
+/* `allocate` with an allocator of the program's for the local variable at the tokens [a, e): from the directive on, the variable is memory
+   from libgomp, which is given back where its scope ends (ir_cu_run; not when an exception ends it). s: the statement after the directive. */
+typedef struct ir_omp_allocd { a_variable_ptr mark; char *slot, *al; struct ir_omp_allocd *next; } ir_omp_allocd;
+static ir_omp_allocd *ir_omp_allocds;
+static int ir_omp_allocd_free(a_variable_ptr v, int d)
+{
+  ir_omp_allocd *r;
+  int was = ir_depth;
+  for (r = ir_omp_allocds; r != NULL && r->mark != v; r = r->next) ;
+  if (r == NULL) return 0;
+  ir_depth = d;
+  ir_omp_call("GOMP_free", ir_fmt("%s %s", ir_let("(ptr void)", ir_fmt("(i2p (ptr void) %s)", ir_omp_u(r->slot))), ir_omp_u(r->al)));
+  ir_depth = was;
+  return 1;
+}
+
+static void ir_omp_allocate_var(ir_omp_dir *o, int a, int e, char *al, a_statement_ptr s)
+{
+  char *name = ir_omp_text(o, "", a, e), *was, *pt, *p;
+  a_variable_ptr v = e == a + 1 ? ir_omp_var(o->tok[a]) : NULL, x;
+  a_type_ptr ul = integer_type((an_integer_kind)ik_unsigned_long);
+  ir_omp_allocd *r;
+  a_statement_ptr t;
+  int n;
+  for (x = (ir_omp_scopes != NULL ? ir_omp_scopes->scope : ir_cur_scope)->nonstatic_variables; x != NULL && x != v; x = x->next) ;
+  if (v == NULL || x == NULL || v->is_parameter) { ir_omp_refuse(o, ir_fmt("`%s` is not a variable of the block that the directive is in", name)); return; }
+  if (v->is_vla || ir_type_is_variable(v->type) || ir_is_ref_type(v->type) || ir_omp_copied_by_code(ir_omp_elem(v->type))) {
+    ir_omp_refuse(o, ir_fmt("`%s`, a reference, an array of variable length or an object that is made or copied by code", name));
+    return;
+  }
+  if ((r = (ir_omp_allocd *)calloc(1, sizeof *r)) == NULL || (r->mark = (a_variable_ptr)calloc(1, sizeof *r->mark)) == NULL) abort();
+  n = ir_omp_slot_index(v);
+  was = ir_slots.e[n].op;
+  pt = ir_omp_ptr(v->type);
+  p = ir_let("(ptr void)", ir_fmt("(call (ptr void) &\"GOMP_alloc\" (const unsigned_long %llu) (const unsigned_long %llu) %s)",
+                                  (unsigned long long)alignment_of_variable(v), ir_size_of(v->type), al));
+  r->slot = ir_temp(ul).s;
+  r->al = ir_temp(ul).s;
+  ir_emit(ir_fmt("(store unsigned_long %s %s)", r->slot, ir_let("unsigned_long", ir_fmt("(p2i unsigned_long %s)", p))));
+  ir_emit(ir_fmt("(store unsigned_long %s %s)", r->al, al));
+  r->next = ir_omp_allocds;
+  ir_omp_allocds = r;
+  ir_slots.e[n].op = ir_let(pt, ir_fmt("(bitcast %s %s)", pt, p));
+  ir_omp_assign(v->type, ir_slots.e[n].op, was);        /* what it was initialized with */
+  ir_cu_push(r->mark);
+  n = ir_cu_n;
+  for (t = s; t != NULL; t = t->next) ir_cu_scan(t, &n);       /* the labels after it are inside of its scope */
+}
+
 /* Directive o on statement s, which has the n directives p after it. */
 static void ir_omp_dir_do(ir_omp_dir *o, a_statement_ptr s, a_pragma_ptr *p, int n)
 {
@@ -3934,11 +4029,14 @@ static void ir_omp_dir_do(ir_omp_dir *o, a_statement_ptr s, a_pragma_ptr *p, int
     int a, e;
     ir_omp_only(o, "|()|allocator|align|");
     if (o->bad) return;
-    if (c != NULL && (c->a + 1 != c->b || !ir_omp_allocator(o->tok[c->a]))) ir_omp_refuse(o, "an allocator that is not predefined");
+    int own = c != NULL && (c->a + 1 != c->b || !ir_omp_allocator(o->tok[c->a]));      /* an allocator of the program's */
+    char *al = NULL;
+    if (own) al = ir_cv("unsigned_long", ir_omp_value(o, c->a, c->b));
     if (l == NULL) ir_omp_refuse(o, "no list");
     for (a = l != NULL ? l->a : 0; l != NULL && a < l->b && !o->bad; a = e + 1) {
       for (e = a; e < l->b && strcmp(o->tok[e], ",") != 0; e++) ;
       if (ir_omp_hid_expr(ir_omp_text(o, "L:", a, e)) == NULL) ir_omp_refuse(o, ir_fmt("the alignment of `%s`", ir_omp_text(o, "", a, e)));
+      else if (own) ir_omp_allocate_var(o, a, e, al, s);
     }
     if (!o->bad) ir_omp_plain(s, p, n, d);
   } else if (IS("depobj")) {
@@ -4016,6 +4114,23 @@ static void ir_omp_module(void)
   if (!ir_omp) return;
   ir_buf_begin(&ir_out_funcs);
   ir_omp_each_scope(il_header.primary_scope, ir_omp_variants_in);
+  {
+    nfcxx_omp_between *b;
+    for (b = *nfcxx_omp_betweens(); b != NULL; b = b->next) {      /* the functions defined between `begin declare variant` and its end */
+      ir_omp_variant *v = (ir_omp_variant *)calloc(1, sizeof *v);
+      if (v == NULL) abort();
+      ir_omp_routine_name = b->fresh;
+      ir_omp_routine_base = ir_omp_routine_found = NULL;
+      ir_omp_routine_n = 0;
+      ir_omp_each_scope(il_header.primary_scope, ir_omp_routine_in);
+      v->to = ir_omp_routine_found;
+      v->base = ir_omp_routine_n == 1 ? ir_omp_routine(b->base, v->to) : NULL;
+      if (v->base == NULL) { ir_omp_refuse(ir_omp_parse("omp begin declare variant", 0), ir_fmt("no function `%s` of this type outside of it", b->base)); break; }
+      v->match = b->match;
+      v->next = ir_omp_variants;
+      ir_omp_variants = v;
+    }
+  }
   for (t = *nfcxx_omp_list(); t != NULL; t = t->next) {
     ir_omp_dir *o = ir_omp_parse(t->text, 0);
     if (strcmp(o->name, "cancel parallel") == 0) ir_omp_cancels = 1;
@@ -4028,15 +4143,12 @@ static void ir_omp_module(void)
       const char *m = strstr(t->text, "match");
       char *traits;
       long score;
-      ir_omp_variant *v;
       m = m != NULL ? strchr(m, '(') : NULL;
-      for (v = ir_omp_variants; v != NULL && v->match != t->text; v = v->next) ;
-      if (v != NULL) v->match = nfcxx_omp_trim(m + 1, nfcxx_omp_upto(m + 1, "", 0));
-      else if (m == NULL || nfcxx_omp_matches(nfcxx_omp_trim(m + 1, nfcxx_omp_upto(m + 1, "", 0)), &traits, &score, NULL, NULL, NULL) != 0)
+      if (ir_omp_unvaried(t) && (m == NULL || nfcxx_omp_matches(nfcxx_omp_trim(m + 1, nfcxx_omp_upto(m + 1, "", 0)), &traits, &score, NULL, ir_omp_any_construct, NULL) != 0))
         ir_omp_refuse(o, ir_fmt("a variant that the program may have to call here, and that is not found or not supported: `%s`", ir_omp_text(o, "", ir_omp_find(o, "variant")->a, ir_omp_find(o, "variant")->b)));
     }
     if (strcmp(o->name, "allocate") == 0 && !t->local && (c == NULL || ir_omp_find(o, "align") != NULL)) ir_omp_refuse(o, "`align` outside of a function that is not a number, or for what is not a variable of the file");
-    if (strcmp(o->name, "allocate") == 0 && (c = ir_omp_find(o, "allocator")) != NULL && (c->a + 1 != c->b || !ir_omp_allocator(o->tok[c->a]))) ir_omp_refuse(o, "an allocator that is not predefined");
+    if (strcmp(o->name, "allocate") == 0 && t->local != 1 && (c = ir_omp_find(o, "allocator")) != NULL && (c->a + 1 != c->b || !ir_omp_allocator(o->tok[c->a]))) ir_omp_refuse(o, "an allocator that is not predefined");
     if (strcmp(o->name, "threadprivate") != 0 || c == NULL || t->local) continue;
     for (a = c->a; a < c->b; a += 2) {
       a_variable_ptr v = ir_omp_in_list(il_header.primary_scope->variables, o->tok[a]);

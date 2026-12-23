@@ -23,3 +23,4 @@ omp atomic|atomic
 omp no_such_directive|no_such_directive
 omp begin metadirective when(user={condition(1)}: parallel)|not supported
 omp parallel for collapse(3)|collapse
+omp allocate(f) allocator(s)|the alignment of
