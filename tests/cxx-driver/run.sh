@@ -342,9 +342,16 @@ int c_layout(void) { struct F f; f.f = 7; return sizeof(enum A) * 1000 + sizeof(
 EOC
 for o in -fshort-enums -fpack-struct -fpack-struct=2 -funsigned-bitfields -fno-char8_t "-fshort-enums -fno-short-enums"; do
   gcc ${o/-fno-char8_t/} -c "$tmp/src/layout_c.c" -o "$tmp/layout_c.o" && g++ -std=c++20 $o "$tmp/src/layout.cpp" "$tmp/layout_c.o" -o "$tmp/layout_g"
-  if out=$("$nfcxx" -std=c++20 $o "$tmp/src/layout.cpp" "$tmp/src/layout_c.c" -o "$tmp/layout" 2>&1) && [ "$("$tmp/layout")" = "$("$tmp/layout_g")" ]; then
+  want=$("$tmp/layout_g")
+  out=$("$nfcxx" -std=c++20 $o "$tmp/src/layout.cpp" "$tmp/src/layout_c.c" -o "$tmp/layout" 2>&1) && got=$("$tmp/layout") || got="no program"
+  if [ "$o" = -funsigned-bitfields ] && g++ --version 2>/dev/null | grep -qi clang; then
+    # clang (macOS's g++) ignores this option with a warning: the C++ bit-fields are GCC's 7 and 31. The C source's value is left
+    # out, because the gcc back end gives C files to that clang.
+    want=${want/ -1 -1 / 7 31 }; want=${want% *}; got=${got% *}
+  fi
+  if [ "$got" = "$want" ]; then
     ok "$o: the values g++ gives"
-  else bad "$o: the values g++ gives" "$("$tmp/layout") instead of $("$tmp/layout_g") $(head -3 <<<"$out")"; fi
+  else bad "$o: the values g++ gives" "$got instead of $want $(head -3 <<<"$out")"; fi
   rm -f "$tmp/layout"
 done
 # options no back end implements (scripts/pathb-options.rb): the gcc back end refuses all of them; Path B refuses those that change the
