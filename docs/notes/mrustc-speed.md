@@ -694,3 +694,30 @@ What Ruby still costs in such an edit: the worker's own stages 70 to 100 ms for 
 edited function is `main`, which is real lowering), against about 60 ms in a session, where the memo saves the scans of
 the dump; and the cache helper's start before the frontend, about 30 ms.
 
+## Compiling the Ruby stages
+
+The SSA step has had an mrbbc build since before this work; the translator has one on request
+(`scripts/setup-mrbbc-scripts.rb --script=monomir-to-pathb`, `MRB_SCRIPT_LIST`). Tried for the translator, on the dump of
+`speed.rs -O`, nine alternated runs each:
+
+- As it was, the build no longer compiled (the assembly cache's hooks had no stub in `scripts/monomir-no-cache.rb`, and
+  the forked lowering used `fork`, pipes and `Marshal`), and once it did it took 373 to 422 ms against CRuby's 207 to
+  232 ms. A fifth of its time was the compiling of regular expressions: the runtime compiled a pattern at every
+  evaluation of a literal, and of a pattern built from the same strings.
+- The runtime now keeps the compiled patterns by source and options (`regex_compile` in `tests/mrbbc/runtime/mrbrt.c`,
+  1,024 patterns, a Regexp past that owning its own; `tests/mrbbc/lower/regexp_pattern_cache.rb`). The translator built
+  with mrbbc: 149 to 196 ms (median 172) against CRuby's 186 to 340 (median 272) in one process and 162 to 234 (median
+  197) in four. The compiled SSA step, which every first build runs, gained too: 353 to 401 ms for the module whole
+  where it took 437 ms, about 110 ms on the four parts where it took 130 to 154, the assembly byte for byte the same.
+- In a whole build the compiled translator did not win: seven alternated builds with no cache directory gave 388 to 527
+  ms with it and 381 to 432 ms with CRuby in four processes, so the driver keeps CRuby. It also has no cache hooks, so
+  a build with a cache directory could not use it, and it refuses 6 of the 40 fixtures with forms the runtime lacks (a
+  splat of more than 16 arguments, a Symbol block call, a MatchData index that is not an Integer; one, a range
+  assignment, is rewritten in the translator). `tests/mrustc/run-parts.sh` compares its IR and parts with CRuby's where
+  it runs: 34 the same.
+
+The forked lowering is now a file of its own that the driver loads (`scripts/monomir-parallel.rb`), so the translator
+compiles again, and the parts are divided by size and then by index, so any Ruby writes the same ones.
+
+A first build with a new cache directory after this: 511 to 588 ms (rustc: about 200 ms).
+

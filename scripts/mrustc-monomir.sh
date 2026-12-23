@@ -375,6 +375,7 @@ compile_backend() {
   if [ "${NFCXX_SSA_JOBS:-4}" -gt 1 ] 2>/dev/null && ssa_compiled && tool_path ld; then
     part_ld=$REPLY
     part_count=${NFCXX_SSA_JOBS:-4}
+    translate+=(-r"$root/scripts/monomir-parallel.rb")
   fi
   MONOMIR_PARTS=$part_count MRUSTC_MONOMIR_VECTORIZE=$vectorize MRUSTC_MONOMIR_BSF=$scan "${translate[@]}" "${entry[@]}" "$root/scripts/monomir-to-pathb.rb" ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" ||
     { backend_failed "monomir-to-pathb failed"; return; }

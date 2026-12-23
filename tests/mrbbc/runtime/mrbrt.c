@@ -12180,11 +12180,41 @@ static void regex_compile(MRegex *rx, const char *src, long len, long flags) {
   mrbbc_raise("NotImplementedError", "Regexp is not in this build of the runtime (MRBBC_NO_REGEXP)");
 }
 #else
+/* The compiled patterns by source and options: a literal in a loop, or a pattern built from the same strings again, is a
+ * new Regexp at each evaluation, and compiling it cost more than the match it was made for (the translator of
+ * scripts/monomir-to-pathb.rb spent a fifth of its time there). A compiled pattern holds no match state, so the Regexps
+ * of one source share it; the table keeps what it has (RX_CACHE_MAX patterns, then a pattern is its Regexp's own). */
+#define RX_CACHE_SLOTS 2048
+#define RX_CACHE_MAX 1024
+static struct { OnigRegex re; char *src; long len; long flags; } rx_cache[RX_CACHE_SLOTS];
+static long rx_cache_count;
+static unsigned long rx_cache_slot(const char *src, long len, long flags) {
+  unsigned long h = 1469598103934665603UL ^ (unsigned long)flags;
+  long i;
+  for (i = 0; i < len; i++) h = (h ^ (unsigned char)src[i]) * 1099511628211UL;
+  return h & (RX_CACHE_SLOTS - 1);
+}
+
 static void regex_compile(MRegex *rx, const char *src, long len, long flags) {
   OnigErrorInfo einfo;
   OnigRegex re = NULL;
   int status;
   char *copy;
+  unsigned long slot = rx_cache_slot(src, len, flags);
+  while (rx_cache[slot].re != NULL) {
+    if (rx_cache[slot].len == len && rx_cache[slot].flags == flags && memcmp(rx_cache[slot].src, src, (size_t)len) == 0) {
+      copy = alloc((size_t)len + 1);
+      if (len > 0) memcpy(copy, src, (size_t)len);
+      copy[len] = '\0';
+      rx->re = rx_cache[slot].re;
+      rx->src = copy;
+      rx->srclen = len;
+      rx->flags = (int)flags;
+      rx->shared = 1;
+      return;
+    }
+    slot = (slot + 1) & (RX_CACHE_SLOTS - 1);
+  }
   status = onig_new(&re, (const OnigUChar *)src, (const OnigUChar *)src + len, (OnigOptionType)(flags & ~(long)RX_NOENC),
                     (flags & RX_NOENC) ? ONIG_ENCODING_ASCII : ONIG_ENCODING_UTF8, ONIG_SYNTAX_RUBY, &einfo);
   if (status != ONIG_NORMAL) {
@@ -12202,6 +12232,20 @@ static void regex_compile(MRegex *rx, const char *src, long len, long flags) {
   rx->src = copy;
   rx->srclen = len;
   rx->flags = (int)flags;
+  rx->shared = 0;
+  if (rx_cache_count < RX_CACHE_MAX) {
+    char *key = malloc((size_t)len + 1);
+    if (key != NULL) {
+      if (len > 0) memcpy(key, src, (size_t)len);
+      key[len] = '\0';
+      rx_cache[slot].re = re;
+      rx_cache[slot].src = key;
+      rx_cache[slot].len = len;
+      rx_cache[slot].flags = flags;
+      rx_cache_count++;
+      rx->shared = 1;
+    }
+  }
 }
 #endif
 
@@ -31004,7 +31048,7 @@ static void free_object(GCHdr *h) {
       break;
     case GC_REGEX:
 #if !MRBBC_NO_REGEXP
-      if (((MRegex *)p)->re != NULL) onig_free(((MRegex *)p)->re);
+      if (((MRegex *)p)->re != NULL && !((MRegex *)p)->shared) onig_free(((MRegex *)p)->re);
 #endif
       free(((MRegex *)p)->src);
       break;

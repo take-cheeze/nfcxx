@@ -5096,8 +5096,8 @@ lower_one = lambda do |fn|
                 stmts.concat(low[0])
               end
               if m[4]
-                added = stmts[before..-1] || []
-                stmts[before..-1] = ["(if %#{r} (then #{added.join(' ')}))"]
+                added = stmts.pop(stmts.size - before)   # (taken off, not assigned over a range: mrbbc's runtime has no such []=)
+                stmts << "(if %#{r} (then #{added.join(' ')}))"
               end
             end
           end
@@ -5141,8 +5141,8 @@ lower_one = lambda do |fn|
               addr, regi = place_addr(slot, types, locals, params, param_reg, stmts, regi)
               regi = MonomirStd.before_drop(pb_sym(glue), addr, stmts, regi) if $borrow
               stmts << call_glue.call(glue, addr)
-              added = stmts[before..-1] || []
-              stmts[before..-1] = ["(if %#{r} (then #{added.join(' ')}))"]
+              added = stmts.pop(stmts.size - before)   # (taken off, not assigned over a range: mrbbc's runtime has no such []=)
+              stmts << "(if %#{r} (then #{added.join(' ')}))"
             end
           else
             emit_drop.call
@@ -5444,67 +5444,17 @@ lower_one = lambda do |fn|
 end
 
 # The functions are lowered one after another, or, in a first build (MONOMIR_PARTS, with no entry to restore), in that
-# many processes: each child lowers its share and sends back, for each function, the lines it added and the array
+# many processes (scripts/monomir-parallel.rb, which the driver loads: CRuby's): each child lowers its share and sends back, for each function, the lines it added and the array
 # types it noted, and the parent puts them in the functions' order. A function's text does not depend on the
 # functions before it (a literal's data is named by its bytes and written where it is first used, so a second copy
 # is dropped), so the module is the one the single process writes. If a child fails, the functions are lowered here.
 lower_jobs = ENV["MONOMIR_PARTS"].to_i
 bodies = functions.each_index.select { |i| functions[i][:body] }
 lowered_apart = false
-if lower_jobs >= 2 && bodies.size >= 2 * lower_jobs && Process.respond_to?(:fork) &&
+if lower_jobs >= 2 && bodies.size >= 2 * lower_jobs && defined?(MonomirParallel) &&
    src.bytesize >= (ENV["MONOMIR_PARTS_MIN"] || 100_000).to_i &&
    !$borrow && !$lib && !$linkage && !leaves && !(asm_cache && asm_cache.restores?)
-  bins = Array.new(lower_jobs) { [] }
-  sizes = Array.new(lower_jobs, 0)
-  bodies.sort_by { |i| -functions[i][:body].bytesize }.each do |i|
-    g = sizes.index(sizes.min)
-    bins[g] << i
-    sizes[g] += functions[i][:body].bytesize
-  end
-  children = bins.map do |bin|
-    reader, writer = IO.pipe
-    pid = fork do
-      reader.close
-      out = bin.sort.map do |i|
-        base = lines.size
-        arrays = $array_types.size
-        lower_one.call(functions[i])
-        [i, lines[base..], $array_types.keys[arrays..]]
-      end
-      writer.binmode
-      writer.write(Marshal.dump([out, $unknown_intrinsics, asm_cache && asm_cache.states, lowered && lowered.counts]))
-      writer.close
-      exit!(0)
-    end
-    writer.close
-    [reader, pid]
-  end
-  results = children.map do |reader, pid|
-    data = reader.binmode.read
-    reader.close
-    Process.wait(pid)
-    $?.success? && !data.empty? ? Marshal.load(data) : nil
-  end
-  if results.all?
-    seen = {}
-    results.flat_map(&:first).sort_by(&:first).each do |_, added, arrays|
-      added.each do |l|
-        if l.start_with?("(data \"strlit_", "(data \"bytelit_")
-          next if seen[l]
-
-          seen[l] = true
-        end
-        lines << l
-      end
-      arrays.each { |ty| $array_types[ty] = true }
-    end
-    results.each do |_, unknown, states, counts|
-      ($unknown_intrinsics ||= {}).merge!(unknown) if unknown
-      asm_cache.merge_states(states) if asm_cache && states
-      lowered.add_counts(counts) if lowered && counts
-    end
-    lowered_apart = true
-  end
+  lowered_apart = MonomirParallel.lower(functions, bodies, lower_jobs, lower_one, lines, asm_cache, lowered)
 end
 functions.each { |fn| lower_one.call(fn) } unless lowered_apart
 
@@ -5680,7 +5630,7 @@ def monomir_write_parts(lines, outpath, count)
   fns = defs.select { |name, i| live[name] && lines[i].start_with?("(function ") }.map { |_, i| i }
   bins = Array.new(count) { [] }
   sizes = Array.new(count, 0)
-  fns.sort_by { |i| -lines[i].bytesize }.each do |i|
+  fns.sort_by { |i| [-lines[i].bytesize, i] }.each do |i|   # (by the index too: the same parts from any Ruby)
     g = sizes.index(sizes.min)
     bins[g] << i
     sizes[g] += lines[i].bytesize
