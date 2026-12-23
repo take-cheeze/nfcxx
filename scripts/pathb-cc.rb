@@ -12,7 +12,7 @@
 #   --safe-pointers, --asan, --sanitize=LIST, --ir-opt=LIST, --ir-opt-max=BYTES, --emitter=ssa|mruby, --i386, --regparm=3,
 #   --m16, --target=mingw64 (Windows x64), --pic, --no-pie, --long-double=trap, --trap-checks, --no-fp, --as-opt=OPT, --vectorize-assoc, --no-unwind, --vectorize (default on amd64 Linux with the SSA emitter), --no-vectorize, --avx2.
 # Exit status: 0 done; 3 the IR has a node, type or marker the emitter refuses (reason on stderr); anything else failed.
-# NFCXX_PATHB_AS=qbe-as assembles x86-64, arm64 and riscv64 Linux objects with tools/qbe-as (docs/notes/pathb-qbe-as.md).
+# x86-64, i386 and arm64 Linux objects are assembled by tools/qbe-as (docs/notes/pathb-qbe-as.md); NFCXX_PATHB_AS=gas: by GNU as.
 # Needs the Path B harness (scripts/setup-pathb.sh; PATHB_CPFE, PATHB_BASE) and build/qbe/qbe (QBE).
 require "fileutils"
 require "open3"
@@ -49,19 +49,38 @@ def csky_assembler(prefix)
   File.join(ROOT, "build", "csky", "csky-as")
 end
 
-# NFCXX_PATHB_AS=qbe-as: assemble x86-64, arm64 and riscv64 ELF with tools/qbe-as, whose objects are GNU as's. False when that is not asked for
-# or it refuses the file (status 3), which "cc -c" then assembles. ERR: a file for its messages.
+# The parts of tools/qbe-as (a list: the compiled helper has no Dir.glob)
+QBE_AS_SOURCES = %w[base.h qbe-as.h x86-encode.h main.cpp parse.cpp x86.cpp arm64.cpp riscv64.cpp object.cpp dwarf.cpp].freeze
+
+# The path of tools/qbe-as's executable, built first when a source is newer, or nil when it cannot be had (no C++ compiler, a
+# tree that cannot be written). A failed build is not tried again until a source changes (build/qbe-as/qbe-as.failed). It is always
+# a build of the host's c++ for this machine: CXX may be a cross compiler, or nfcxx, which would come back here.
+def qbe_as_executable
+  exe = File.join(ROOT, "build", "qbe-as", "qbe-as")
+  srcs = QBE_AS_SOURCES.map { |f| File.join(ROOT, "tools", "qbe-as", f) }.select { |f| File.file?(f) }
+  fresh = ->(path) { File.file?(path) && srcs.none? { |f| File.mtime(f) > File.mtime(path) } }
+  return exe if fresh.call(exe)
+  return nil if srcs.empty? || fresh.call("#{exe}.failed")
+
+  build = [RUBY, File.join(ROOT, "scripts", "qbe-as.rb"), "--quiet"]
+  system({ "CXX" => "c++" }, *build, err: File::NULL) && fresh.call(exe) ? exe : nil
+end
+
+# Assembles x86-64, i386 and arm64 ELF with tools/qbe-as, whose objects are GNU as's. False when it does not take the file (status
+# 3), which "cc -c" then assembles. NFCXX_PATHB_AS: "gas" never uses it; "qbe-as" also uses it for riscv64, where cc's objects differ
+# (compressed instructions, relaxation), and makes it an error when it cannot be built. ERR: a file for its messages.
 def own_assembler?(target, asopt, s_path, out, err)
   as = ENV["NFCXX_PATHB_AS"].to_s
-  return false if as.empty? || as == "gas"
+  return false if as == "gas"
 
-  die("pathb-cc: NFCXX_PATHB_AS=#{as}: qbe-as or gas") unless as == "qbe-as"
-  arch = { "amd64_sysv" => "x86_64", "i386" => "i386", "arm64" => "arm64", "rv64" => "riscv64" }[target] or return false
+  die("pathb-cc: NFCXX_PATHB_AS=#{as}: qbe-as or gas") unless as.empty? || as == "qbe-as"
+  arch = { "amd64_sysv" => "x86_64", "i386" => "i386", "arm64" => "arm64", "rv64" => "riscv64" }[target]
+  return false if arch.nil? || (arch == "riscv64" && as.empty?)
 
-  exe = File.join(ROOT, "build", "qbe-as", "qbe-as")
-  srcs = %w[qbe-as.h main.cpp parse.cpp x86.cpp arm64.cpp riscv64.cpp object.cpp dwarf.cpp].map { |f| File.join(ROOT, "tools", "qbe-as", f) }
-  unless File.file?(exe) && srcs.none? { |f| File.mtime(f) > File.mtime(exe) }
-    run!(RUBY, File.join(ROOT, "scripts", "qbe-as.rb"), "--quiet")
+  exe = qbe_as_executable
+  if exe.nil?
+    die("pathb-cc: tools/qbe-as cannot be built (scripts/qbe-as.rb)") unless as.empty?
+    return false
   end
   rc = status_of(exe, "--arch=#{arch}", *asopt, "-o", out, s_path, err: err)
   return true if rc == 0
