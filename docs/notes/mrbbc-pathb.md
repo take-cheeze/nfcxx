@@ -5873,7 +5873,8 @@ of the binary. `mrbbc_lower --compact` (`bc2cpp --mrbbc-compact`) makes a site a
   through `mrbbc_user_call_kw`, `method_missing`, NoMethodError, and the unwind flag as one result. The site keeps its builtins
   for the receivers no program method is for (the result -1). A splat, a `**h`, and a call bound to one method keep their form.
 - an instance variable is `mrbbc_getiv_ic` or `mrbbc_setiv_ic`;
-- `--no-enter-inline`, `--no-send-ic-inline`, `--no-inline-calls`, `--no-flt-inline` and `--no-mul-inline` are implied.
+- `--no-enter-inline`, `--no-send-ic-inline`, `--no-inline-calls`, `--no-flt-inline`, `--no-mul-inline` and
+  `--no-ivar-direct` are implied.
 
 It is on by default from 20000 bodies (`kCompactIreps`), and `--no-compact` turns it off. It assumes nothing about the program:
 the lookup is the one every other site uses. A block record, an array or an object whose place depends on the method found goes

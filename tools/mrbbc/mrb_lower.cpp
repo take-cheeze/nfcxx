@@ -27343,7 +27343,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_compact = !options.module_mode && (options.compact < 0 ? irep_count(module.root) >= kCompactIreps : options.compact != 0);
   if (g_compact) {
     options.no_enter_inline = options.no_send_ic_inline = options.no_inline_calls = true;
-    options.no_flt_inline = options.no_mul_inline = true;
+    options.no_flt_inline = options.no_mul_inline = options.no_ivar_direct = true;
   }
   if (options.value_bytes != 16 && options.value_bytes != 8 && options.value_bytes != 4) {
     throw std::runtime_error("the value layout is 16, 8 or 4 bytes");
