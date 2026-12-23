@@ -5024,10 +5024,10 @@ void hint_const_attr_names(Shared &sh) {
 }
 
 // The rest of the lowering, in the order it is defined: one translation unit, so a part sees everything above it.
-#include "mrb_lower_passes.inc"
-#include "mrb_lower_send.inc"
-#include "mrb_lower_plans.inc"
-#include "mrb_lower_insn.inc"
+#include "mrb_lower_passes.hpp"
+#include "mrb_lower_send.hpp"
+#include "mrb_lower_plans.hpp"
+#include "mrb_lower_insn.hpp"
 
 // --prune-uncalled (LowerOptions::prune_uncalled): the method bodies whose name nothing can call. A pruned def still
 // defines its method (respond_to?, method_defined? and the visibility calls see it), but its body is a NoMethodError
