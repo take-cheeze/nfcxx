@@ -32,7 +32,9 @@ of the text. The same way it gets the functions that make, copy, assign and dest
 declared at the start of the unit (`nfcxx_omp_prelude`).
 
 - `declare reduction` becomes two functions per type, `__nfcxx_omp_comb_OP` and `__nfcxx_omp_init_OP`, declared where the directive stands.
-  In C++ overload resolution picks one; in C the lowering picks it by the type.
+  In C++ overload resolution picks one; in C the lowering picks it by the type. One in a block is a local struct with the two as static
+  functions in C++, and in C a statement expression where the clause is.
+- In C++ `threadprivate` makes the variable `thread_local`, so each thread makes its object at the first use.
 - An item that is no variable of the function (a capture, a member, a structured binding) gets one in the lowering. While its private copy is
   in use, each expression of the program that means the object means the copy.
 - A parameter of a class with a copy constructor is the address of an object (`ir_omp_isref`), so it is treated as a reference.
@@ -50,13 +52,39 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
 - Directives: `parallel`, `for`, `simd`, `loop`, `sections`, `single`, `master`, `masked`, `scope`, `critical`, `atomic`, `barrier`, `flush`, `ordered`
   (also with `depend(source)` and `depend(sink: ...)`), `task`, `taskloop`, `taskgroup`, `taskwait`, `taskyield`, `cancel`, `cancellation point`,
   `teams`, `distribute`, `target` and its `data`, `enter data`, `exit data` and `update` forms, `threadprivate`, `declare reduction`,
-  `declare target`, `nothing`, and the combined forms.
+  `declare target`, `declare mapper`, `declare variant`, `depobj`, `scan`, `tile`, `unroll`, `metadirective`, `dispatch`, `allocate`, `error`, `assume`, `nothing`,
+  and the combined forms.
 - Clauses: `private`, `firstprivate`, `lastprivate`, `shared`, `default`, `reduction` (`+ - * & | ^ && || min max` and the program's own, on scalars,
-  objects and arrays), `copyin`, `copyprivate`, `schedule`, `collapse`, `ordered`, `nowait`, `num_threads`, `if`, and for tasks `depend` (array
-  sections too), `in_reduction`, `final`, `untied`, `mergeable`, `priority`, `grainsize`, `num_tasks`.
+  objects, arrays and array sections; also `task` and `inscan`), `copyin`, `copyprivate`, `schedule`, `collapse` (over class iterators and
+  ranges too), `linear`, `ordered`, `nowait`, `num_threads`, `if`, `allocate`, and for tasks `depend` (every kind, array sections, and iterators), `in_reduction`, `final`, `untied`, `mergeable`, `priority`, `grainsize`, `num_tasks`.
 - `target` regions run on the host, through libgomp's fallback: nothing is offloaded, and `map` moves nothing. A scalar that no clause names is
   `firstprivate` in the region.
-- `cancel` works when `OMP_CANCELLATION=true`, as with GCC.
+- `cancel` works when `OMP_CANCELLATION=true`, as with GCC. The jump runs the destructors of the objects it leaves: the cleanups of the
+  exception regions between the directive and the construct's end (`ir_omp_unwind`). With `-fno-exceptions` there are no regions; the
+  destructor calls are then the ones that the front end put at the ends of the blocks around the directive, after the statement that holds
+  it (`ir_omp_unwind_blocks`). A temporary is destroyed there only when a statement before that one names it.
+- `depend(iterator(...), ...)`: the front end writes the code that counts the items and fills libgomp's array, a statement expression with
+  the iterators as loops (`nfcxx_omp_depend_iterators`). The array is `malloc`'s, freed after the call that takes it.
+- `declare variant(F) match(...)` before a function, also one of a namespace or a class: a direct call of the function calls `F` where the
+  selector matches (`ir_omp_variant_of`, in `ir_call`); the one with the highest score wins. `construct` selectors are matched against the
+  constructs that are around the call in its function. In C++ `F` is the function with that name and the type of the base function; among
+  several, the one that the name means where the directive stands, found by the encoded names (`ir_omp_routine`).
+- A task copies the objects of classes that no clause names and that are not shared, as `firstprivate` would. In a lambda that holds
+  for what it captured, by copy or by reference, unless a parallel region of the lambda is around the task (`ir_omp_implicit_firsts`).
+- A loop with `reduction(inscan, ...)` that is shared out runs twice: the part of the body that adds to the variables, each iteration into an
+  element of a buffer, then the running totals by one thread, then the part that reads them (`ir_omp_scan_for`).
+- `tile` makes loops over the tiles (`ir_omp_tiles`), which a loop directive before it shares out; `unroll partial(N)` before a loop is a
+  tile of one loop, and any other `unroll` leaves the loop as it is.
+- `metadirective` is replaced by the directive it chooses in the front end (`nfcxx_omp_choose`). Selectors: `device={kind, arch}`,
+  `implementation={vendor}` (`gnu`), `construct={...}` (the constructs around the statement in its function, which the front end tracks
+  while it reads statements: `nfcxx_omp_guard`) and `user={condition}`. With a condition that is not constant the statement is written
+  once for each directive that can be chosen, `if (C1) { S } else if (C2) { S } else { S }`, before it is parsed
+  (`nfcxx_omp_rewrite_meta`); so a label or a static variable in it is one per copy.
+- The predefined allocators of `allocate` all give the memory that the variable has anyway, with the alignment asked for. With an
+  allocator of the program's in the clause, a private copy is memory from `GOMP_alloc`, given back with `GOMP_free` at the end of the
+  construct.
+- `error` is a message of the compiler, or of libgomp with `at(execution)`. (The default backend then still builds the program with gcc, see
+  below; `--backend=pathb` stops.)
 - `simd` runs the loop as it is written: it does not ask for vector code.
 - An `atomic` on 1, 2, 4 or 8 bytes is a compare-exchange loop (`__atomic_*_N`); a larger scalar uses libgomp's lock.
 
@@ -66,14 +94,16 @@ An unsupported directive or clause is `(unsupported openmp "...")` in the IR, so
 (`scripts/pathb-omp.rb` stops at one that is not in a function). With the default backend `nfcxx` then builds the program with the gcc
 backend, where the pragmas have no effect, and the message says so. `nfcc` gives the unit to gcc with `-fopenmp`.
 
-- `tile`, `unroll`, `scan`, `dispatch`, `error`, `metadirective`, `interop`, `depobj`, `allocate`, `declare mapper`.
-- `reduction(task, ...)`, `reduction(inscan, ...)`, `depend(mutexinoutset: ...)`, and array sections in a clause that copies or reduces.
-- `cancel` where an object with a destructor is alive between it and the construct it ends.
-- A `task` or `taskloop` that takes a copy of an object of a class without naming it in `firstprivate`.
-- `firstprivate` on a task for what a lambda captured or a member: copy it to a local variable first.
-- `collapse` over class iterators or range-based loops, and `lastprivate` or `linear` of a class iterator.
-- `threadprivate` on a variable that is initialized or destroyed by code, or that is a member of a namespace or class.
-- `declare reduction` in a block or in a class template.
+- `interop` (GCC 13's `omp.h` has no types for it), and `begin metadirective`.
+- `declare variant` for a template, with `adjust_args` or `append_args`, with a variant of another type, or with a selector that is not
+  understood (unless it cannot match on the host), and `begin declare variant`. A call through a pointer or a virtual call chooses none.
+- `metadirective` with an `isa` or another selector that is not known; one with a condition that is not constant and no statement after it.
+- The `allocate` directive with an allocator that is not predefined, and outside of a function with an `align` that is not a number; the
+  clause with such an allocator, or with `align`, on a task.
+- `reduction(inscan, ...)` where the block that `scan` divides declares an object of a class, with an array section, or on `distribute`; `tile` and
+  `unroll` under `taskloop` or `distribute parallel for`, under each other, and with `ordered` or `inscan`.
+- `linear` of a class iterator.
+- `threadprivate` after the definition of an object whose constant initial value holds its own address (`std::string`); GCC refuses it too.
 
 ## Tests
 
