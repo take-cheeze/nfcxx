@@ -4236,6 +4236,16 @@ def emit_module(text, do_prune = true, ld_trap = false)
   mod.weakrefs = weak_refs(forms)
   forms.drop(1).each { |f| declare_abi_type(mod, f) if head_of(f) == "abi-type" }
   all_forms.drop(1).each { |f| mod.funcs[pstr(f[1])] = true if head_of(f) == "function" }
+  emit_module_head(mod, forms)
+  forms.drop(1).each { |f| emit_top_form(mod, f) }
+  emit_module_tail(mod, forms)
+  QBE_HEADER + mod.out.join("\n") + "\n"
+end
+
+QBE_HEADER = "# QBE IL generated from the nfcxx Path B IR by scripts/pathb-qbe-emit.py\n"
+
+# The globals of FORMS, declared, and their data items.
+def emit_module_head(mod, forms)
   forms.drop(1).each do |f|   # the globals that stay: a dropped one (unreferenced) may have a type this emitter refuses
     next if head_of(f) != "global"
     mod.globals[pstr(f[1])] = parse_type(f[2])
@@ -4254,7 +4264,10 @@ def emit_module(text, do_prune = true, ld_trap = false)
   # Strings first: a string data item may be referenced from a global initializer.
   forms.drop(1).each { |f| emit_string(mod, f) if head_of(f) == "data" }
   forms.drop(1).each { |f| emit_global(mod, f) if head_of(f) == "global" }
-  forms.drop(1).each do |f|
+end
+
+# A top-level form's code: a function's, an asm-decl's or an alias's.
+def emit_top_form(mod, f)
     h = head_of(f)
     if h == "function"
       begin
@@ -4272,7 +4285,9 @@ def emit_module(text, do_prune = true, ld_trap = false)
           h != "sycl-kernel-attr"   # a SYCL kernel's attributes, for the SPIR-V emitter
       raise Refused, "top-level form (#{h || "None"} ...)"
     end
-  end
+end
+
+def emit_module_tail(mod, forms)
   emit_x87_thunks(mod, forms)
   sp_globals_ctor(mod) if $safe
   emit_startup_tables(mod)
@@ -4284,7 +4299,72 @@ def emit_module(text, do_prune = true, ld_trap = false)
   end
   mod.weakrefs.each_key { |n| mod.out << (WEAK_MARK + qsym(n)) }
   mod.asmhelpers.each_key { |n| mod.out << (ASM_MARK + n) }
-  "# QBE IL generated from the nfcxx Path B IR by scripts/pathb-qbe-emit.py\n" + mod.out.join("\n") + "\n"
+end
+
+# --stream: the same module from a file too large to hold as forms (a closed world's IR is gigabytes). A top-level form starts
+# at a line that begins "(". The first pass keeps every form but the functions, of which it keeps the name; the second parses
+# and emits one function at a time and writes its lines. As --no-prune, and refused with x87 thunks.
+def each_top_text(path)
+  chunk = []
+  File.open(path, "rb") do |file|
+    file.each_line do |line|
+      if line.start_with?("(") && !chunk.empty?
+        yield chunk.join
+        chunk = []
+      end
+      chunk << line
+    end
+  end
+  yield chunk.join unless chunk.empty?
+end
+
+def stream_form(text)
+  parse_forms(tokenize(universal_newlines(text)))
+end
+
+def stream_flush(mod, out)
+  return if mod.out.empty?
+  out.write(mod.out.join("\n") + "\n")
+  mod.out.clear
+end
+
+def emit_stream(path, out)
+  forms = []
+  defined = {}
+  each_top_text(path) do |text|
+    if text.start_with?("(function ")
+      name_at = text.index("\"")
+      raise BadIR, "function form without a name" unless name_at
+      name, = read_string(text, name_at)
+      defined[IRStr.new(name).to_s] = true
+    else
+      stream_form(text).each { |f| forms << f }
+    end
+  end
+  raise BadIR, "the input is not an (ir-module ...) IR text" if forms.empty? || head_of(forms[0]) != "ir-module"
+  check_layout(forms[0])
+  semantic_layouts = BorrowLayouts.new(forms, BadIR, Refused)
+  BorrowCallEffects.new(forms, semantic_layouts, BadIR, Refused)
+  raise Refused, "--stream with x87 thunks" if forms.any? { |f| head_of(f) == "x87-thunk" }
+  mod = Module_.new
+  weak = weak_refs(forms)
+  defined.each_key { |n| weak.delete(n) }
+  mod.weakrefs = weak
+  forms.drop(1).each { |f| declare_abi_type(mod, f) if head_of(f) == "abi-type" }
+  defined.each_key { |n| mod.funcs[n] = true }
+  emit_module_head(mod, forms)
+  out.write(QBE_HEADER)
+  stream_flush(mod, out)
+  first = true
+  each_top_text(path) do |text|
+    stream_form(text).each do |f|
+      emit_top_form(mod, f) unless first
+      first = false
+    end
+    stream_flush(mod, out)
+  end
+  emit_module_tail(mod, forms)
+  stream_flush(mod, out)
 end
 
 def die(msg, code)
@@ -4303,6 +4383,11 @@ def main(argv)
   ld_trap = false
   if !args.empty? && args[0] == "--no-prune"
     do_prune = false
+    args = args.drop(1)
+  end
+  stream = false
+  if !args.empty? && args[0] == "--stream"
+    stream = true
     args = args.drop(1)
   end
   if !args.empty? && args[0] == "--long-double=trap"
@@ -4352,6 +4437,17 @@ def main(argv)
   end
   if args.length > 1
     return die("usage: pathb-qbe-emit.py [--no-prune] [--long-double=trap] [FILE.ir | -]  |  --append-weak IL.ssa ASM.s\n", 1)
+  end
+  if stream
+    return die("usage: --stream FILE.ir\n", 1) if args.length != 1 || args[0] == "-" || ld_trap
+    begin
+      emit_stream(args[0], $stdout)
+    rescue Refused => e
+      return die("refused: #{e.message}\n", 3)
+    rescue BadIR => e
+      return die("error: #{e.message}\n", 1)
+    end
+    return 0
   end
   if args.empty? || args[0] == "-"
     src = universal_newlines($stdin.read)
