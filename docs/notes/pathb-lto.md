@@ -175,7 +175,10 @@ symbols and the same output.
 
 The same cut is the back half of an ordinary compile (`scripts/pathb-cc.rb`, no `-flto` needed): when a unit's functions
 are 1 MiB of IR text or more after the passes (`NFCXX_PARTS_MIN_IR`, 0 for never), `pathb-cc.rb` hands the module to
-`pathb-lto.rb --parts=OPT.ir --obj=OBJ`, which splits it, compiles the parts and joins them. A build runs several compiles
+`pathb-lto.rb --parts=OPT.ir --obj=OBJ`, which splits it, compiles the parts and joins them. The passes write the parts
+themselves (`pathb-ir-flat.rb --parts=N`, the same files as the splitter's; then `--cut=N` tells `pathb-lto.rb` that they
+are there), so the module is not written, read and cut as text. The splitter is for what `pathb-ir-flat.rb` does not take
+and for a link's module. A build runs several compiles
 at once, so a unit gets fewer parts than a link's module (twice the processors, at most 8). Not on the other targets, with
 the sanitizers or the profilers, or when the assembly is kept (`-S`); when a part does not compile, the unit is compiled
 whole.

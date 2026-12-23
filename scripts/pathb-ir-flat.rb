@@ -6,7 +6,10 @@
 #
 #   scripts/pathb-ir-flat.rb [--prune-unused] [--strip-leaf-eh] [--inline] [--hoist-pure] [--shrink-eh-frames] [--scope-facts]
 #                            [--max-depth=N] [--max-callee=N] [--max-caller=N] [--big-caller=N] [--max-growth=F] [--max-tiny=N] [--tiers=A,B]
-#                            [--nothrow-extern=NAME,NAME] [--drop-imported=FILE] [--unit-budgets=FILE] [--report] [FILE.ir | -]
+#                            [--nothrow-extern=NAME,NAME] [--drop-imported=FILE] [--unit-budgets=FILE] [--report]
+#                            [--parts=N [--min=BYTES] [--min-total=BYTES] --prefix=PATH] [FILE.ir | -]
+#
+# --parts: the module as parts that are compiled side by side (FlatSplit), or on standard output when it is not cut.
 #
 # Exit status 3: the module or an option needs a part of pathb-ir-opt.rb that is not here (dynamic exception specifications, device
 # modules, policies); nothing is written.
@@ -3022,7 +3025,7 @@ end
 
 FLAT_USAGE = "usage: pathb-ir-flat.rb [--prune-unused] [--strip-leaf-eh] [--inline] [--hoist-pure] [--shrink-eh-frames] [--merge-functions] " \
              "[--scope-facts] [--max-depth=N] [--max-callee=N] [--max-caller=N] [--big-caller=N] [--max-growth=F] [--max-tiny=N] [--tiers=A,B] " \
-             "[--nothrow-extern=NAME,NAME] [--report] [FILE.ir | -]\n"
+             "[--nothrow-extern=NAME,NAME] [--drop-imported=FILE] [--unit-budgets=FILE] [--report] [--parts=N [--min=BYTES] [--min-total=BYTES] --prefix=PATH] [FILE.ir | -]\n"
 
 # --merge-functions: the calls of a copy of a function (an inline function or a template's instance, or a static function) that is
 # the same as another but for the types its pointers point to go to that other one, as vector<A*>::push_back's to vector<B*>'s. The
@@ -3290,6 +3293,247 @@ class FlatMerge < FlatPass
   end
 end
 
+# --parts=N --prefix=PATH: the module is written as parts that are compiled side by side, the files that
+# scripts/pathb-lto-split.rb (whose comments say what a part is) makes of the module's text, without that text.
+class FlatSplit
+  # the least IR text of a part (pathb-lto-split.rb's MIN_PART)
+  MIN_PART = 200_000
+
+  attr_accessor :parts, :min, :least, :prefix
+
+  def initialize(ir)
+    @ir = ir
+    @parts = 0
+    @min = MIN_PART
+    @least = 0
+    @prefix = nil
+  end
+
+  # The bytes of the text of the nodes [i, stop) of f, each with the space or the parenthesis that follows it.
+  def text_size(f, i, stop)
+    op = f.op
+    span = f.span
+    names = @ir.names
+    size = 0
+    while i < stop
+      a = op[i]
+      if a.nil? then size -= 1    # (a form with no head has no space after its parenthesis)
+      elsif a.is_a?(Symbol) then size += a.name.bytesize
+      elsif a >= 0 then size += names[a].bytesize
+      else
+        k = -a - 1
+        size += 2
+        while k > 9
+          k /= 10
+          size += 1
+        end
+      end
+      size += span[i] == 0 ? 1 : 3    # a space; "(", ")" and a space
+      i += 1
+    end
+    size
+  end
+
+  # The bytes of the function f's line without the source locations of -g, which must not move the cuts. (A location that is the
+  # last of its form keeps the space before it.)
+  def function_size(f)
+    op = f.op
+    span = f.span
+    n = op.length
+    size = text_size(f, 0, n)    # (its last space is the line's end)
+    ends = []    # the ends of the forms around i
+    i = 0
+    while i < n
+      ends.pop while ends.length > 0 && ends[-1] <= i
+      if span[i] == 3 && op[i] == :loc
+        size -= text_size(f, i, i + 3)
+        size += 1 if ends.length > 0 && ends[-1] == i + 3
+      end
+      ends << i + span[i] if span[i] != 0
+      i += 1
+    end
+    size
+  end
+
+  # Whether the form f has a child (word) among those after its k-th.
+  def marked?(f, word, k)
+    f.children(0, k).any? { |i| f.form?(i, word) }
+  end
+
+  # Whether another part's use of the definition f needs its symbol made global.
+  def internal?(f)
+    case f.op[0]
+    when :data then true
+    when :global then marked?(f, :static, 1) && !marked?(f, :weak, 1)
+    when :function
+      after = false
+      seen = 0
+      f.children(0, 1).each do |i|
+        if after
+          return true if f.form?(i, :static)
+          return false if f.span[i] == 0 || f.op[i] == :slot || f.op[i] == :weak
+          seen += 1
+          return false if seen == 16
+        elsif f.form?(i, :params) then after = true
+        end
+      end
+      false
+    else false
+    end
+  end
+
+  # An object or a string as a declaration of it, or nil.
+  def declaration(f)
+    op = f.op
+    span = f.span
+    words = f.op[0] == :data ? [:string] : [:static, :weak, :thread, :init, :unsupported]
+    at = f.children(0, 1).find { |i| span[i] != 0 && words.include?(op[i]) && (op[i] != :unsupported || op[i + 1] == :init) }
+    return nil if at.nil?
+
+    # (a form's text up to a child: that of a form that ends there)
+    cut = [at]
+    cut.concat(span[1, at - 1])
+    text = @ir.show(+"", FlatForm.new([:global].concat(op[1, at - 1]), cut))
+    text = text.byteslice(0, text.bytesize - 1)
+    return text << " 1 1 (extern))\n" if op[0] == :data
+
+    text << (marked?(f, :thread, 1) ? " (thread) (extern))\n" : " (extern))\n")
+  end
+
+  # Writes the parts of forms, and what the caller joins their objects with (PATH<K>.globalize, PATH.localize). Returns their number,
+  # or 0 with nothing written: a small module, or a form that pathb-lto-split.rb does not know either.
+  def run(forms)
+    return 0 unless forms.length > 0 && forms[0].op[0] == :"ir-module"
+
+    syms = @ir.syms
+    kinds = @ir.kinds
+    sizes = []
+    total = 0
+    forms.each_with_index do |f, i|
+      case f.op[0]
+      when :function
+        sizes << function_size(f)
+        total += sizes[-1]
+      when :global, :data, :declare, :"abi-type", :"x87-thunk", :alias, :contract then nil
+      else return 0 if i > 0
+      end
+    end
+    n = [@parts, total / [@min, 1].max, sizes.length].min
+    return 0 if total < @least || n < 2
+
+    # the functions, in order, to parts of about total / n bytes
+    part_of = {}
+    share = total.to_f / n
+    k = 0
+    filled = 0
+    at = 0
+    forms.each do |f|
+      next unless f.op[0] == :function
+
+      if filled >= share && k < n - 1
+        k += 1
+        filled = 0
+      end
+      s = syms[f.op[1]]
+      part_of[s] = k if part_of[s].nil?
+      filled += sizes[at]
+      at += 1
+    end
+    out = []
+    n.times { out << [] }
+    common = []
+    objects = {}    # the number of a name -> its definition (global or data), all in part 0
+    forms.each_with_index do |f, i|
+      next if i == 0
+
+      case f.op[0]
+      when :function then out[part_of[syms[f.op[1]]]] << f
+      when :"abi-type", :declare then common << f
+      when :global, :data
+        if f.op[0] == :global && marked?(f, :extern, 1) then common << f
+        else
+          s = syms[f.op[1]]
+          objects[s] = f if objects[s].nil?
+          out[0] << f
+        end
+      when :"x87-thunk"
+        quoted = f.op.select { |a| a.is_a?(Integer) && a >= 0 && kinds[a] == FlatIR::STRING }
+        if f.op[1] == :entry
+          name = @ir.unquoted(quoted[0])
+          out[part_of[syms[quoted[0]]] || part_of[@ir.number_of("__nfcxx_ldr_" + name)] || 0] << f
+        else common << f
+        end
+      when :alias
+        quoted = f.op.select { |a| a.is_a?(Integer) && a >= 0 && kinds[a] == FlatIR::STRING }
+        out[(quoted.length > 1 ? part_of[syms[quoted[1]]] : nil) || 0] << f
+      else out[0] << f
+      end
+    end
+    # what each part names: the numbers of the names, in the order of their first use
+    marks = []
+    named = []
+    out.each do |list|
+      mark = []
+      order = []
+      list.each do |f|
+        f.op.each do |a|
+          next unless a.is_a?(Integer) && a >= 0
+
+          kind = kinds[a]
+          next unless kind == FlatIR::FUNC || kind == FlatIR::GLOBAL || kind == FlatIR::EH_TOP
+
+          s = syms[a]
+          next if mark[s]
+
+          mark[s] = true
+          order << s
+        end
+      end
+      marks << mark
+      named << order
+    end
+    decls = {}
+    named.each_with_index do |order, p|
+      next if p == 0
+
+      order.each do |s|
+        f = objects[s]
+        next if f.nil? || decls[s]
+
+        decls[s] = declaration(f)
+        return 0 if decls[s].nil?
+      end
+    end
+    localize = +""
+    local = {}
+    n.times do |p|
+      globalize = +""
+      text = @ir.show(+"", forms[0]) << "\n"
+      common.each { |f| @ir.show(text, f) << "\n" }
+      named[p].each { |s| text << decls[s] if decls[s] } if p > 0
+      text << "\n"
+      File.open("#{@prefix}#{p}.ir", "wb") do |io|
+        io.write(text)
+        out[p].each do |f|
+          io.write(@ir.show(+"", f) << "\n")
+          next unless internal?(f)
+
+          s = syms[f.op[1]]
+          next unless (0...n).any? { |q| q != p && marks[q][s] }
+
+          name = @ir.texts[s]
+          globalize << name << "\n"
+          localize << name << "\n" unless local[s]
+          local[s] = true
+        end
+      end
+      File.write("#{@prefix}#{p}.globalize", globalize)
+    end
+    File.write("#{@prefix}.localize", localize)
+    n
+  end
+end
+
 def flat_main(argv)
   file = nil
   prune = false
@@ -3302,6 +3546,7 @@ def flat_main(argv)
   dropped = nil   # --drop-imported: the number of a name -> true
   ir = FlatIR.new
   pass = FlatInline.new(ir)
+  split = FlatSplit.new(ir)
   argv.each do |a|
     if a == "--prune-unused" then prune = true
     elsif a == "--inline" then inline = true
@@ -3329,6 +3574,10 @@ def flat_main(argv)
         pass.units[ir.number_of(l[(t + 1)..-1])] = l[0, t].to_i + 1 if t
       end
     elsif a == "--report" then report = true
+    elsif a.start_with?("--parts=") then split.parts = a[8..-1].to_i
+    elsif a.start_with?("--min=") then split.min = a[6..-1].to_i
+    elsif a.start_with?("--min-total=") then split.least = a[12..-1].to_i
+    elsif a.start_with?("--prefix=") then split.prefix = a[9..-1]
     elsif a.start_with?("--max-depth=") then pass.max_depth = a[12..-1].to_i
     elsif a.start_with?("--max-callee=") then pass.max_callee = a[13..-1].to_i
     elsif a.start_with?("--max-caller=") then pass.max_caller = a[13..-1].to_i
@@ -3377,6 +3626,13 @@ def flat_main(argv)
   rescue FlatUnsupported => e
     $stderr.write("pathb-ir-flat: not supported here: #{e.message}\n")
     return 3
+  end
+  if split.parts > 1 && split.prefix
+    n = split.run(forms)
+    if n > 1
+      File.write("#{split.prefix}.count", "#{n}\n")
+      return 0
+    end
   end
   forms.each_with_index do |f, i|
     forms[i] = nil     # (written, it is garbage)

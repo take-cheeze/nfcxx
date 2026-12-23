@@ -199,6 +199,28 @@ def mrbbc_max(var, default)
   ENV[var].to_s.empty? ? default : ENV[var].to_i
 end
 
+# How many parts the code of a large unit is generated in, side by side (scripts/pathb-lto.rb --parts), or 0 on one processor. A
+# build runs several compiles at once: fewer parts than a link's module gets.
+def unit_parts
+  return 0 if ENV["NFCXX_LTO_PARTITIONS"] == "0"
+
+  jobs = ENV["NFCXX_LTO_JOBS"].to_i
+  if ENV["NFCXX_LTO_JOBS"].to_s.empty?
+    # (the processors this process may use, as Etc.nprocessors, which a compiled build does not have)
+    line = File.file?("/proc/self/status") ? File.read("/proc/self/status").split("\n").find { |l| l.start_with?("Cpus_allowed:") } : nil
+    line.to_s.delete_prefix("Cpus_allowed:").each_byte do |b|
+      d = b >= 97 ? b - 87 : b - 48    # (a hexadecimal digit; the commas and the tab are below "0")
+      while d > 0
+        jobs += d % 2
+        d /= 2
+      end
+    end
+  end
+  return 0 if jobs < 2
+
+  ENV["NFCXX_LTO_PARTITIONS"].to_s.empty? ? [2 * jobs, 8].min : ENV["NFCXX_LTO_PARTITIONS"].to_i
+end
+
 # The command of the IR passes on flat arrays (scripts/pathb-ir-flat.rb, docs/notes/pathb-ir-flat.md) for an IR of SIZE bytes: the
 # same output as pathb-ir-opt.rb in less time and memory, or status 3 for what it does not have. Its compiled helper at any size,
 # else CRuby on the script; nil, for ir_opt_cmd's alone, when NFCXX_PATHB_IR_OPT_BACKEND asks for that one, or when only that
@@ -673,6 +695,20 @@ if LTO[:on] && LTO[:slim] && !LTO[:ir] && !LTO[:off] && keep.empty? && ENV["PATH
   exit 0 if lto_slim_object(ir, out, tmp, lto_extra(safe_on, asan_on, prof_on, src, ld_trap), vec_obj)
 end
 
+# the host's uname -s and -m, read once
+uname_s = Open3.capture2("uname", "-s")[0].chomp
+uname_m = Open3.capture2("uname", "-m")[0].chomp
+# Whether the code of a large unit is generated in parts, and the least function text of such a unit (see "A large unit" below)
+parts_min = mrbbc_max("NFCXX_PARTS_MIN_IR", 1024 * 1024)
+in_parts = parts_min > 0 && emitter == "ssa" && (!LTO[:ir] || File.exist?("#{LTO[:ir]}.imported")) && !LTO[:part] && csky == 0 && mingw == 0 && i386 == 0 &&
+           ENV["NFCXX_PATHB_IL"] != "1" && keep.empty? && ir_count.nil? && asan_on == 0 && safe_on == 0 && prof_on == 0 &&
+           ENV["NFCXX_GCC"].to_s.empty? && qbe_target == "amd64_sysv" && uname_s == "Linux"
+cut = 0   # the number of parts that the IR passes wrote themselves (tmp/parts/u.p0.ir ...), in place of the module
+cutter = []   # the options that asked the passes for them
+flat = nil
+merge = nil
+irpasses = nil
+
 # The IR-to-IR passes (scripts/pathb-ir-flat.rb, and scripts/pathb-ir-opt.rb for what that does not take): inline and hoist-pure (memoised pure calls in loops) by default; IR over
 # --ir-opt-max is not optimized
 raw = 0
@@ -724,7 +760,16 @@ elsif !passes.empty? && passes != "none" && passes != "off" && ENV["PATHB_IR"].t
     # NFCXX_MERGE_FUNCTIONS=0 turns it off.
     merge = passes.include?("inline") && emitter == "ssa" && asan_on == 0 && safe_on == 0 && prof_on == 0 &&
             ENV["NFCXX_MERGE_FUNCTIONS"] != "0" ? ["--merge-functions"] : []
-    st = flat ? status_of(*flat, *merge, *irpasses, ir, out: opt_ir, err: opt_err) : 3
+    # a unit that can be large enough is cut by the passes themselves, as they have it read (the module is not written then)
+    if flat && in_parts && LTO[:emit].nil? && size >= parts_min / 4 && (parts = unit_parts) > 1
+      FileUtils.mkdir_p(File.join(tmp, "parts"))
+      cutter = ["--parts=#{parts}", "--min-total=#{parts_min}", "--prefix=#{File.join(tmp, "parts", "u.p")}"]
+      cutter << "--min=#{ENV["NFCXX_LTO_PART_MIN"]}" unless ENV["NFCXX_LTO_PART_MIN"].to_s.empty?
+    end
+    st = flat ? status_of(*flat, *merge, *irpasses, *cutter, ir, out: opt_ir, err: opt_err) : 3
+    counted = File.join(tmp, "parts", "u.p.count")
+    cut = File.read(counted).to_i if st.zero? && !cutter.empty? && File.file?(counted)
+    cutter = [] unless st.zero?
     unless st.zero?   # a part it does not have, or a helper out of memory: the passes on nested arrays decide
       cmd = ir_opt_cmd(size)
       st = status_of(*cmd, *irpasses, ir, out: opt_ir, err: opt_err)
@@ -758,9 +803,6 @@ ldopt << "--no-fp" if nofp != 0
 ldopt << "--no-unwind" if nounwind != 0
 # The loop vectorizer is on by default where its QBE pass exists: the SSA emitter on amd64 Linux (amd64_sysv only).
 # --no-vectorize (driver: -fno-tree-vectorize) turns it off.
-# the host's uname -s and -m, read once
-uname_s = Open3.capture2("uname", "-s")[0].chomp
-uname_m = Open3.capture2("uname", "-m")[0].chomp
 if vectorize.nil?
   vectorize = emitter == "ssa" && uname_s == "Linux" && uname_m == "x86_64" ? 1 : 0
 end
@@ -812,10 +854,6 @@ if il_only
 end
 il_opts = il_only ? ["--il=#{out}", "--il-only"] : []
 ssa_args = ["--qbe=#{qbe}", "-o", s_path, *il_opts, *i386opt, *pic, *nopie, *ldopt, *safe, *asan, *prof, *prof_cxx, *debug, ir]
-# The SSA route's budget grows with the IR it is given: QBE with the default loop vectorizer takes about 23 s per MB of IL (a
-# 17 MB unit, one large function of Lean's generated C, took 390 s), and the budget allows 40 s per MB, so a loaded machine still
-# fits. Only the default limit grows; an explicit --timeout or NFCXX_PATHB_TIMEOUT stands for every stage.
-ssa_timeout = timeout_given || timeout_s == "0" ? timeout_s : [timeout_s.to_i, (File.size(ir) / 25_000.0).ceil].max.to_s
 # A large unit: its code is generated in parts, side by side (docs/notes/pathb-lto.md, "Partitions"; scripts/pathb-lto.rb
 # --parts), as a link's merged module is. On sqlite3.c, 30 MB of IR after the passes, the SSA stage and QBE are two thirds of
 # the compile on one processor. From NFCXX_PARTS_MIN_IR bytes of function text after the passes (default 1 MiB; 0: never; the
@@ -824,12 +862,20 @@ ssa_timeout = timeout_given || timeout_s == "0" ? timeout_s : [timeout_s.to_i, (
 # goes on as below.
 # (A unit of a -flto=thin link, --lto-ir with its .imported list, is a unit like any other here; a merged module is cut
 # by the link step itself.)
-if emitter == "ssa" && (!LTO[:ir] || File.exist?("#{LTO[:ir]}.imported")) && !LTO[:part] && csky == 0 && mingw == 0 && i386 == 0 && !il_only && keep.empty? && ir_count.nil? &&
-   asan_on == 0 && safe_on == 0 && prof_on == 0 && ENV["NFCXX_GCC"].to_s.empty? && qbe_target == "amd64_sysv" && uname_s == "Linux" &&
-   mrbbc_max("NFCXX_PARTS_MIN_IR", 1024 * 1024) > 0 && File.size(ir) >= mrbbc_max("NFCXX_PARTS_MIN_IR", 1024 * 1024)
-  LTO[:parted] = system(RUBY, File.join(ROOT, "scripts", "pathb-lto.rb"), "--parts=#{ir}", "--obj=#{out}", "--dir=#{File.join(tmp, "parts")}",
+if in_parts && (cut > 1 || (cutter.empty? && File.size(ir) >= parts_min))
+  LTO[:parted] = system(RUBY, File.join(ROOT, "scripts", "pathb-lto.rb"), "--parts=#{ir}", "--obj=#{out}", "--dir=#{File.join(tmp, "parts")}", *(cut > 1 ? ["--cut=#{cut}"] : []),
                         "--", *(LTO[:flags] + lto_extra(safe_on, asan_on, prof_on, src, ld_trap)).uniq) == true
 end
+if cut > 1 && !LTO[:parted]   # a part did not compile: the unit whole, whose IR the passes have not written yet
+  unless status_of(*flat, *merge, *irpasses, "#{ir}.raw", out: ir, err: File::NULL).zero?
+    FileUtils.cp("#{ir}.raw", ir)
+    warn("pathb-cc: #{src}: the IR passes refused the unit, not optimized")
+  end
+end
+# The SSA route's budget grows with the IR it is given: QBE with the default loop vectorizer takes about 23 s per MB of IL (a
+# 17 MB unit, one large function of Lean's generated C, took 390 s), and the budget allows 40 s per MB, so a loaded machine still
+# fits. Only the default limit grows; an explicit --timeout or NFCXX_PATHB_TIMEOUT stands for every stage.
+ssa_timeout = timeout_given || timeout_s == "0" ? timeout_s : [timeout_s.to_i, (File.size(ir) / 25_000.0).ceil].max.to_s
 if emitter == "ssa" && !LTO[:parted]
   rc = ssa_build_status(ssa_timeout, ssa_args, emit_err, File.size(ir))
   if rc != 0 && rc != 124 && rc != 5 && raw == 1   # the optimized IR is refused: emit the unoptimized one

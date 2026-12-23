@@ -82,6 +82,31 @@ cat > "$work/inline.ir" <<'IR'
  (eval (call void &"quiet")) (eval (call void &"hidden" $"s")) (eval (call int &"leaf" %6)) (return %6))
 (global "g" int 4 4 (init (zero 0 4)))
 IR
+# what --parts cuts: names of each kind and linkage used across parts, objects that need a declaration there (thread-local, weak, in a
+# section, with an initializer that is not supported), an alias, an entry thunk, -g's locations in the middle and at the end of a form
+cat > "$work/parts.ir" <<'IR'
+(ir-module "m" (layout (pointer 8)))
+(abi-type "S" 8 4)
+(declare "ext" (weak))
+(global "g_static" int 4 4 (static) (init (zero 0 4)))
+(global "g_tls" int 4 4 (static) (thread) (init (zero 0 4)))
+(global "g_weak" (array 2 int) 8 4 (weak) (init (addr 0 (ptr void) &"f3")))
+(global "g_attr" int 4 4 (weak attr) (init (zero 0 4)))
+(global "g_sect" int 4 4 (section "s (static)") (init (zero 0 4)))
+(global "g_bad" int 4 4 (unsupported init "x"))
+(global "g_ext" int 4 4 (extern))
+(global "g_here" int 4 4 (static) (init (zero 0 4)))
+(data "text" (const (array 13 (const char))) (string "@\"g_bad\" (weak"))
+(function "f0" (ret int) (params (param %0 "a" int)) (static) (loc "f.c" 3) (store int @"g_here" %0) (eval (call int &"f3" %0)) (return %0))
+(function "f1" (ret int) (params) (noinline) (static) (let %12 int (load int @"g_static")) (loc "a \"b\".c" 12) (eval (call int &"f0" %12)) (return %12))
+(function "f2" (ret int) (params) (weak) (block (let %0 int (load int @"g_tls")) (loc "f.c" 4)) (eval (call int &"f1")) (store int @"g_weak" %0) (return %0))
+(function "f3" (ret int) (params (param %0 "a" int)) (static) (slot "x" int 4 4) (eval (call int &"f3" @"text")) (store int @"g_sect" (load int @"g_attr")) (return %0))
+(function "f4" (ret int) (params) (eval (call long_double &"ld")) (eval (call int &"f2")) (eval (call int &"f3" @"g_bad")) (store int @"g_ext" (load int @"__curr_eh_stack_entry")) (return (const int -1)))
+(function "ld" (ret long_double) (static) (params) (eval (call void &"ext" @"text")) (return))
+(x87-thunk entry "ld" long_double)
+(x87-thunk call "other" long_double)
+(alias "f4_too" "f4" alias)
+IR
 # parts of the inliner that are not there
 printf '(function "f" (ret void) (params) (eh-spec 1) (return))\n' > "$work/unsupported.ir"
 printf '' > "$work/empty.ir"
@@ -176,4 +201,39 @@ cmp -s "$work/lines.got" "$work/merge.got" || { echo "FAIL: --merge-functions de
 grep -q '^(function "get_B"' "$work/merge.got" && { echo "FAIL: get_B is still there"; exit 1; }
 grep '^(function "main"' "$work/merge.got" | grep -q '@"where" &"taken_B"' && grep -q '^(function "taken_B"' "$work/merge.got" ||
   { echo "FAIL: an address changed"; exit 1; }
+# --parts=N: the files that scripts/pathb-lto-split.rb makes of the module that is written without it
+cut() {  # I FILE N MIN MINTOTAL: one line, the outcome
+  local d=$work/parts$1 f=$2 a b g
+  mkdir "$d"
+  "${flat[@]}" --prune-unused "$f" > "$d/whole" 2> /dev/null || { echo "refused"; return; }
+  a=$(ruby scripts/pathb-lto-split.rb --parts="$3" --min="$4" --min-total="$5" --prefix="$d/a" "$d/whole" 2> /dev/null) || a=0
+  "${flat[@]}" --prune-unused --parts="$3" --min="$4" --min-total="$5" --prefix="$d/b" "$f" > "$d/out" 2> /dev/null || { echo "FAIL $f: --parts"; return; }
+  b=$(cat "$d/b.count" 2> /dev/null || echo 0)
+  if [ "$a" != "$b" ]; then echo "FAIL $f: $b parts, not $a"; return; fi
+  if [ "$b" = 0 ]; then
+    if cmp -s "$d/whole" "$d/out"; then echo "one module"; else echo "FAIL $f: --parts changed the module"; fi
+    return
+  fi
+  [ -s "$d/out" ] && { echo "FAIL $f: the parts and the module"; return; }
+  for g in "$d"/a*; do
+    cmp -s "$g" "$d/b${g#"$d/a"}" || { echo "FAIL $f: part ${g#"$d/a"} differs"; return; }
+  done
+  echo "parts"
+}
+i=0
+for f in "$work/parts.ir" "$work/forms.ir" "$work/empty.ir" tests/pathb-ir/*.ir; do
+  while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do wait -n; done
+  { cut "$i" "$f" 3 1 0; [ "$i" != 0 ] || { cut a "$f" 9 1 0; cut b "$f" 3 200 0; cut c "$f" 3 1 100000; }; } > "$work/$i.cut" &
+  i=$((i + 1))
+done
+wait
+cat "$work"/*.cut | sort | uniq -c
+if grep '^FAIL' "$work"/*.cut || [ "$(sed -n 1,2p "$work/0.cut" | sort -u)" != parts ] || [ "$(tail -n 1 "$work/0.cut")" != "one module" ]; then
+  echo "pathb-ir-flat: --parts: FAILED"
+  exit 1
+fi
+grep -q '^(x87-thunk entry' "$work"/parts0/b[012].ir || { echo "FAIL: parts.ir has no entry thunk left"; exit 1; }
+# (parts of one or two functions: f2 uses g_tls of the first part, and only f0, in it, uses g_here)
+grep -qx g_tls "$work/partsa/b0.globalize" && grep -q '^(global "g_tls" int 4 4 (thread) (extern))$' "$work"/partsa/b[1-5].ir &&
+  grep -qx f3 "$work/partsa/b.localize" && ! grep -q g_here "$work/partsa/b.localize" || { echo "FAIL: the names across parts"; exit 1; }
 echo "pathb-ir-flat: $n files, the same output as pathb-ir-opt.rb"

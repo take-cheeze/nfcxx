@@ -145,6 +145,26 @@ if out=$("$nfcc" -O2 -flto -c "$s/c1.c" -o c1.o 2>&1 && "$nfcc" -O2 -flto -c "$s
      [ "$(nm -g --defined-only c-part | awk '{print $3}' | sort)" = "$(nm -g --defined-only c-whole | awk '{print $3}' | sort)" ] &&
      nm c-part | grep -q ' [tdb] .*\.lto[01]$'; then ok "C: the module's code generated in parts: the same program and the same external symbols"
   else bad "C: code generation in parts" "$out"; fi
+  # an ordinary compile in parts (NFCXX_PARTS_MIN_IR): the IR passes write the parts, and the code is that of a module cut by
+  # pathb-lto-split.rb (--ir-opt=none: no passes); when a part does not compile, the object is that of the unit in one piece
+  cat > big.c <<'C'
+#include <stdio.h>
+static int n = 3;
+static const char *name(int i) { return i > 1 ? "many" : "one"; }
+__attribute__((noinline)) static int f(int a) { return a * n; }
+__attribute__((noinline)) int g(int a) { n++; return f(a) + 1; }
+int main(void) { int a = g(4); int b = f(2); printf("%d %d %s\n", a, b, name(a)); return 0; }
+C
+  if out=$(NFCXX_PARTS_MIN_IR=1 NFCXX_LTO_PART_MIN=1 NFCXX_LTO_PARTITIONS=3 NFCXX_LTO_JOBS=2 NFCXX_LTO_VERBOSE=1 "$nfcc" -O2 -c big.c -o big-part.o 2>&1) &&
+     ! grep -q "one piece" <<<"$out" && "$nfcc" big-part.o -o big-part 2>/dev/null && [ "$(./big-part)" = "17 8 many" ] &&
+     NFCXX_LTO_PARTITIONS=0 "$nfcc" -O2 -c big.c -o big-whole.o 2>/dev/null && ! cmp -s big-part.o big-whole.o &&
+     [ "$(nm big-part.o | awk '$2 != "r" { print $2, $3 }' | sort)" = "$(nm big-whole.o | awk '$2 != "r" { print $2, $3 }' | sort)" ]; then
+    ok "C: a unit compiled in parts: the same program and symbols"
+  else bad "C: a unit compiled in parts" "$out"; fi
+  if out=$(NFCXX_PATHB_CC=/bin/false NFCXX_PARTS_MIN_IR=1 NFCXX_LTO_PART_MIN=1 NFCXX_LTO_PARTITIONS=3 NFCXX_LTO_JOBS=2 NFCXX_LTO_VERBOSE=1 \
+           "$nfcc" -O2 -c big.c -o big-fail.o 2>&1) && grep -q "one piece (part" <<<"$out" && cmp big-fail.o big-whole.o; then
+    ok "C: a unit whose parts do not compile is compiled whole"
+  else bad "C: a unit whose parts do not compile" "$out"; fi
   # an object that ld -r joined from two units, and a thin archive (its member is a file of its own)
   if ld -r c1.o c2.o -o c12.o && out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto c12.o c3.o -o c-r 2>&1) && [ "$(./c-r)" = "c1 8 101 7" ] &&
      grep -q 'c12.o\[2\]: merged' <<<"$out" && [ "$(calls c-r main twice)" = 0 ]; then ok "C: an object joined by ld -r has its two units merged"

@@ -60,6 +60,19 @@ the callers the same, so they are compared again, until nothing changes. Equal s
 | `--merge-functions` | 20.6 MB | 630 KB | 18.0 s |
 | both | 20.8 MB | 632 KB | 17.1 s |
 
+## Parts
+
+With `--parts=N --prefix=PATH` the output is the parts of a large unit (`pathb-lto.md`, "Partitions"), the files that
+`pathb-lto-split.rb` makes of the module's text; `PATH.count` is their number. A module that is not cut goes to standard output
+as before, with no `PATH.count`. Seconds, for the default 8 parts on 4 processors:
+
+| | Passes | Splitter | Passes with `--parts` | Whole compile before | after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `nfcast_nodes.cpp` | 2.3 | 0.84 | 2.5 | 6.9 | 6.1 |
+| `sqlite3.c` | 3.0 | 1.0 | 3.5 | 14.8 | 14.1 |
+
+(The whole compiles also have the parts' `pathb-cc` as its compiled helper: 5 ms to start for each part instead of 70.)
+
 ## What it does not take
 
 Exit status 3, with nothing written: dynamic exception specifications (`eh-spec`, C++14), device modules, `--inline-policy`,

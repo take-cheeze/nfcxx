@@ -25,6 +25,7 @@ require "fileutils"
 require "etc"
 require "digest"
 require_relative "pathb-nothrow"
+require_relative "nfcxx-mrbbc"
 
 module PathbLto
   module_function
@@ -306,6 +307,14 @@ module PathbLto
     ENV["NFCXX_PATHB_CC"].to_s.empty? ? [RbConfig.ruby, File.join(ROOT, "scripts", "pathb-cc.rb")] : [ENV["NFCXX_PATHB_CC"]]
   end
 
+  # The command of a part's compile: the compiled helper where it is built, which starts in a tenth of Ruby's time
+  def part_cc
+    exe = ENV["NFCXX_PATHB_CC"].to_s.empty? ? NfcxxMrbbc.exe("pathb-cc") : nil
+    exe ? [exe] : pathb_cc
+  rescue NfcxxMrbbc::Unavailable
+    pathb_cc
+  end
+
   # Compile the IR module FILE with the code options FLAGS to OBJ. Returns nil, or the first line of what went wrong.
   def compile_ir(file, flags, obj)
     keep = ENV["NFCXX_LTO_KEEP"].to_s.empty? ? [] : ["--keep=#{ENV["NFCXX_LTO_KEEP"]}"]
@@ -336,21 +345,26 @@ module PathbLto
 
   # The code of the module OPT (IR after the passes) to OBJ, in parts: the number of parts, or why not (a String).
   # FL: the code options. Also the back half of an ordinary compile of a large unit (scripts/pathb-cc.rb, --parts below).
-  def parts_of(opt, fl, obj, prefix, jobs, min_total = 0)
+  # CUT: the number of parts that the IR passes wrote already (scripts/pathb-ir-flat.rb --parts), in place of OPT.
+  def parts_of(opt, fl, obj, prefix, jobs, min_total = 0, cut = 0)
     # (NFCXX_RUBY_YJIT: the parts' compiles ask whether the Ruby has YJIT, scripts/pathb-cc.rb ruby_yjit?)
     env = { "NFCXX_LTO" => "0", "NFCXX_RUBY_YJIT" => ENV["NFCXX_RUBY_YJIT"] || (defined?(RubyVM::YJIT) ? "1" : "0") }
-    # more parts than processors: the time of a part grows faster than its size, and a part waits for the others only once
-    want = (ENV["NFCXX_LTO_PARTITIONS"] || [3 * jobs, 16].min).to_i
-    least = ENV["NFCXX_LTO_PART_MIN"].to_s.empty? ? [] : ["--min=#{ENV["NFCXX_LTO_PART_MIN"]}"]   # (the tests cut small modules)
-    least << "--min-total=#{min_total}" if min_total > 0
-    out, st = Open3.capture2(RbConfig.ruby, File.join(ROOT, "scripts", "pathb-lto-split.rb"), "--parts=#{want}", *least, "--prefix=#{prefix}.p", opt)
-    n = out.to_i
-    return "a small module" unless st.success? && n >= 2
+    n = cut
+    if n < 2
+      # more parts than processors: the time of a part grows faster than its size, and a part waits for the others only once
+      want = (ENV["NFCXX_LTO_PARTITIONS"] || [3 * jobs, 16].min).to_i
+      least = ENV["NFCXX_LTO_PART_MIN"].to_s.empty? ? [] : ["--min=#{ENV["NFCXX_LTO_PART_MIN"]}"]   # (the tests cut small modules)
+      least << "--min-total=#{min_total}" if min_total > 0
+      out, st = Open3.capture2(RbConfig.ruby, File.join(ROOT, "scripts", "pathb-lto-split.rb"), "--parts=#{want}", *least, "--prefix=#{prefix}.p", opt)
+      n = out.to_i
+      return "a small module" unless st.success? && n >= 2
+    end
     part = ->(k) { "#{prefix}.p#{k}" }
     done = Array.new(n)
+    cc = part_cc
     compile = lambda do |k|
       Thread.new do
-        _o, e, s = Open3.capture3(env, *pathb_cc, "--lto-ir=#{part.(k)}.ir", *fl, "--ir-opt=none", "--lto-part=#{part.(k)}", "-o", "#{part.(k)}.o")
+        _o, e, s = Open3.capture3(env, *cc, "--lto-ir=#{part.(k)}.ir", *fl, "--ir-opt=none", "--lto-part=#{part.(k)}", "-o", "#{part.(k)}.o")
         done[k] = s.success? && File.file?("#{part.(k)}.o") ? :ok : "part #{k}: #{e.lines.first.to_s.chomp}"
       end
     end
@@ -772,13 +786,14 @@ module PathbLto
 
   def main(argv)
     args = argv.dup
-    # --parts=OPT.ir --obj=OBJ --dir=TMP -- CODE-OPTION...: OPT.ir, a module after the IR passes, compiled to OBJ in parts
-    # (parts_of). Status 0 done; 3 not done this way (the reason on standard error with NFCXX_LTO_VERBOSE=1), and the caller
+    # --parts=OPT.ir --obj=OBJ --dir=TMP [--cut=N] -- CODE-OPTION...: OPT.ir, a module after the IR passes, compiled to OBJ in
+    # parts (parts_of); --cut=N: the passes wrote its N parts already, TMP/u.pK.ir, and OPT.ir is not read. Status 0 done; 3 not done this way (the reason on standard error with NFCXX_LTO_VERBOSE=1), and the caller
     # compiles the module whole.
     if args[0].to_s.start_with?("--parts=")
       opt = args.shift.delete_prefix("--parts=")
       obj = args.shift.to_s.delete_prefix("--obj=")
       dir = args.shift.to_s.delete_prefix("--dir=")
+      cut = args[0].to_s.start_with?("--cut=") ? args.shift.delete_prefix("--cut=").to_i : 0
       args.shift if args[0] == "--"
       jobs = (ENV["NFCXX_LTO_JOBS"] || Etc.nprocessors).to_i
       return 3 if jobs < 2 || ENV["NFCXX_LTO_PARTITIONS"] == "0"
@@ -787,7 +802,7 @@ module PathbLto
       ENV["NFCXX_LTO_PARTITIONS"] ||= [2 * jobs, 8].min.to_s
       # The least IR text of a unit that is cut (the functions' text without -g's locations, which the splitter measures)
       least = ENV["NFCXX_PARTS_MIN_IR"].to_s.empty? ? 1024 * 1024 : ENV["NFCXX_PARTS_MIN_IR"].to_i
-      why = parts_of(opt, args, obj, File.join(dir, "u"), jobs, least)
+      why = parts_of(opt, args, obj, File.join(dir, "u"), jobs, least, cut)
       return 0 if why.is_a?(Integer)
       warn("pathb-lto: the unit's code is generated in one piece (#{why})") if ENV["NFCXX_LTO_VERBOSE"] == "1"
       return 3
