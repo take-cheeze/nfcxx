@@ -12344,6 +12344,12 @@ static long regex_search(const MRegex *rx, const MV *s, long start, OnigRegion *
 /* A MatchData of the subject s (a String) and the groups of region: it keeps a copy of the subject's bytes. */
 /* The named groups of re as region matched them (MMatch.names), or NULL when re names none. A name of several groups
  * is the last of them that matched, as CRuby's (onig_name_to_backref_number with the region). */
+#if MRBBC_NO_REGEXP
+static char *match_names(OnigRegex re, const OnigRegion *region) {
+  (void)re, (void)region;
+  return NULL;
+}
+#else
 typedef struct { Buf b; OnigRegion *region; } MatchNames;
 static int match_names_each(const OnigUChar *name, const OnigUChar *end, int ngroups, int *groups, OnigRegex re, void *arg) {
   MatchNames *mn = arg;
@@ -12372,6 +12378,7 @@ static char *match_names(OnigRegex re, const OnigRegion *region) {
   buf_release(&mn.b);
   return out;
 }
+#endif
 /* the group that the name (len bytes) is in m, or -1 */
 static long match_named_group(const MMatch *m, const char *name, size_t len) {
   const char *p = m->names;
@@ -35592,7 +35599,13 @@ void mrbbc_pathname_send(MV *dst, MV *argv, long argc, const char *name) {
   mrbbc_gc_leave(&frame);
 }
 
-#define MRBBC_SPLAT_MAX 256   /* (the elements a splat spreads on the stack: blocks.except(*names) of a function's blocks) */
+/* the elements a splat spreads on the stack (blocks.except(*names) of a function's blocks): 16 off a hosted target, whose
+ * stack is a microcontroller's */
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
+#define MRBBC_SPLAT_MAX 256
+#else
+#define MRBBC_SPLAT_MAX 16
+#endif
 void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int which) {
 #ifdef MRBBC_USED_SEND_MORE
   BUILTIN_USED(MRBBC_USED_SEND_MORE, "mrbbc_send_more", which);
@@ -35606,7 +35619,7 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
     const MV *splat = &args[0];
     if (tag_of(splat) != MRBBC_ARY) mrbbc_raise("NotImplementedError", "a splat of this kind is not lowered yet");
     nargs = ary_of(splat)->len;
-    if (nargs > MRBBC_SPLAT_MAX) mrbbc_raise("NotImplementedError", "a splat of more than 256 arguments is not lowered yet");
+    if (nargs > MRBBC_SPLAT_MAX) mrbbc_raise("NotImplementedError", "a splat of this many arguments is not lowered yet");
     for (i = 0; i < nargs; i++) rc_push_item(&spread[i], ary_of(splat)->items[i]);  /* (an unregistered C array: counted, as a default proc may change the Array) */
     args = spread;
   }
