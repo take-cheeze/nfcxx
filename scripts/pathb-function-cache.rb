@@ -260,6 +260,9 @@ end
 # holds. After QBE the module's assembly is cut at QBE's `end function` and `end data` comments: each lowered function
 # is stored, and the text of each restored one is appended.
 #
+# An entry lists no other function's key: the text depends on a callee only through the translator's rewrites (which
+# are in the function's own key) and the exception tables' analysis (functions with tables are not stored).
+#
 # An entry is one function's text with what only it brings: the string and byte literals and the address cells it
 # refers to (named by their content or their target, so two copies are the same) and its floating point constants.
 # QBE's labels are numbered through the module, so they are renamed by the key. Every other symbol the text names is a
@@ -375,15 +378,17 @@ class PathbAsmCache
     qbe_asm.split("\n\n").each do |block|
       if block.match?(%r{^/\* end function \S+ \*/\z})
         # (the label, not the comment's name: QBE escapes a `$` in the label only)
+        # (and in one spelling: a `$` of a hashed name is `_x24_` in some of QBE's lines and itself in others, which
+        # the driver makes the same at the end)
         m = block.match(/^([^\s":]+):$/)
-        functions[m[1]] = block if m
+        functions[m[1].gsub("$", "_x24_")] = block if m
       elsif block.end_with?("/* end data */")
-        block.scan(/^"?([^\s":]+)"?:$/) { |label,| data[label] = block }
+        block.scan(/^"?([^\s":]+)"?:$/) { |label,| data[label.gsub("$", "_x24_")] = block }
       elsif (m = block.match(/^(\.Lfp\d+):$/))
         floats[m[1]] = block.sub(%r{\A/\* floating point constants \*/\n}, "")
       end
     end
-    weak = tail.scan(/^\.weak (\S+)$/).flatten.to_h { |n| [n, true] }
+    weak = tail.scan(/^\.weak (\S+)$/).flatten.to_h { |n| [n.gsub("$", "_x24_"), true] }
     tail_labels = tail.scan(/^([A-Za-z_.$][\w.$]*):$/).flatten.to_h { |n| [n, true] }
     store(functions, data, floats, weak, tail_labels)
     [functions, data, weak, tail_labels]
@@ -395,18 +400,25 @@ class PathbAsmCache
     plans = {}
     @lowered.each do |sym|
       text = functions[sym]
-      unless text && text.match?(/\A\.text\n\.balign \d+\n(?:\.globl #{Regexp.escape(sym)}\n)?#{Regexp.escape(sym)}:\n/)
+      unless text && text.match?(/\A\.text\n\.balign \d+\n(?:\.globl \S+\n)?\S+:\n/)
         @skipped << "#{@names[sym]}: #{text ? 'section' : 'not emitted'}"
         next
       end
 
+      # Exception tables are the one place the emitter reads a fact of another function's body (which callees let no
+      # exception out, QBE's ehnothrow), and their labels are outside the function's text: such a function is not
+      # stored. The Rust route writes none (a panic is not an unwind through tables).
+      if text.match?(/\.cfi_(?:personality|lsda)|gcc_except_table/)
+        @skipped << "#{@names[sym]}: exception tables"
+        next
+      end
       why = nil
       plan = { calls: [], refs: [], data: {}, floats: [] }
       work = text.scan(TOKEN).uniq
       seen = {}
       ok = true
       until work.empty?
-        t = work.pop
+        t = work.pop.gsub("$", "_x24_")
         next if seen[t] || t == sym
 
         seen[t] = true
@@ -437,43 +449,16 @@ class PathbAsmCache
       plans[sym] = plan if ok
       @skipped << "#{@names[sym]}: #{why}" unless ok
     end
-    # the functions each one reaches: a function without a key anywhere below makes it one that is not stored
-    reach = {}
-    visit = lambda do |sym, path|
-      return reach[sym] if reach.key?(sym)
-      return nil if path[sym]
-
-      if (entry = @restored[sym])
-        return reach[sym] = entry.deps.merge(sym => @keys[sym])
-      end
-      return reach[sym] = { sym => @keys[sym] } if @fixed[sym] && functions.key?(sym)
-
-      plan = plans[sym]
-      return reach[sym] = false unless plan && @keys[sym]
-
-      path[sym] = true
-      all = { sym => @keys[sym] }
-      cyclic = false
-      plan[:calls].each do |callee|
-        sub = visit.call(callee, path)
-        if sub.nil? then cyclic = true
-        elsif sub == false then all = false
-        else all.merge!(sub)
-        end
-        break unless all
-      end
-      path.delete(sym)
-      # (a cycle's members are stored by none of them: the set a member reaches is not known until the cycle closes)
-      all = false if cyclic
-      reach[sym] = all
-    end
     FileUtils.mkdir_p(@dir)
     plans.each do |sym, plan|
-      deps = visit.call(sym, {})
-      unless deps
-        @skipped << "#{@names[sym]}: calls a function with no entry, or itself"
+      # A function it names is one the translator writes in every module of the version: lowered or restored (a key)
+      # or fixed. The 128-bit helpers, written only when a user of one is lowered, have no key.
+      missing = plan[:calls].find { |callee| !@keys[callee] }
+      if missing || !@keys[sym]
+        @skipped << "#{@names[sym]}: names #{missing}, which has no key"
         next
       end
+      deps = {}
 
       path = File.join(@dir, @keys[sym])
       next if File.file?(path)

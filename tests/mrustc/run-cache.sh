@@ -178,9 +178,10 @@ use std::hint::black_box;
 static TABLE: [u32; 3] = [1, $4, 3];
 #[inline(never)] fn table(n: usize) -> u32 { let mut s = 0; for i in 0..n { s += TABLE[i % 3]; } s }
 #[inline(never)] fn half(x: f64, n: u32) -> f64 { let mut a = x; for _ in 0..n { a = a * 0.5 + 0.25; } a }
+#[inline(never)] fn fib(n: u32) -> u32 { if n < 2 { n } else { fib(n - 1).wrapping_add(fib(n - 2)) } }
 fn main() {
-    println!("{} {} {} {} {}", caller(black_box(1), black_box(5)), other(black_box(2), black_box(9)),
-             text(black_box(3)), table(black_box(7)), half(black_box(3.0), black_box(4)));
+    println!("{} {} {} {} {} {}", caller(black_box(1), black_box(5)), other(black_box(2), black_box(9)),
+             text(black_box(3)), table(black_box(7)), half(black_box(3.0), black_box(4)), fib(black_box(15)));
 }
 EOF
 }
@@ -199,11 +200,12 @@ asm_source 1 6 lit 2
 asm_check
 grep -Eq '^mrustc-asm-emit restored=[1-9]' cache.log || { cat cache.log; exit 1; }
 other_hits=$(asm_hits)
-# an edit of a callee: its caller is lowered again too (an entry holds while every function it reaches has its key)
+# an edit of a callee: its caller is restored and calls the new one (an entry depends on no other function's body,
+# and a recursive function has one)
 asm_source 2 6 lit 2
 asm_check
 leaf_hits=$(asm_hits)
-[ "$leaf_hits" -lt "$other_hits" ] || { echo "the caller of an edited function was restored ($leaf_hits, $other_hits)"; exit 1; }
+[ "$leaf_hits" = "$other_hits" ] || { echo "an edited callee changed what was restored ($leaf_hits, $other_hits)"; exit 1; }
 # a literal, then a static's initializer: the version covers the statics, so nothing is restored
 asm_source 2 6 LIT 2
 asm_check

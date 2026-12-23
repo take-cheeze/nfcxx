@@ -85,9 +85,9 @@ end
 #
 # The key of a function is the digest of its MIR after the whole-module rewrites, under a version that covers the
 # toolchain and options (mir-context), the types, every function header, the drop plans and forwarders (the context of
-# MonomirFunctionCache) and the statics with their initializers. An entry also lists the key of every function its text
-# refers to, directly or through those: a function is restored only when each still has that key, since the emitter
-# reads facts of a callee's body (whether it can unwind).
+# MonomirFunctionCache) and the statics with their initializers. A callee's body is not in it: the text depends on one
+# only through those rewrites, and through the exception tables' analysis, which is why the SSA step stores no function
+# that has tables. (An entry's `deps` line can name functions that must still have their key; none is written now.)
 class MonomirAsmCache
   FORMAT = "asm-1"
 

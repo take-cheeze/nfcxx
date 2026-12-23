@@ -400,17 +400,20 @@ What an entry's key covers:
   function header, the drop plans and forwarders (the context of the translator's own function cache), and the statics
   with their initializers. A change to any of these restores nothing.
 - The function's MIR after the whole-module rewrites, which is where the translator's inlining and specialization show.
-- The key of every function the stored text refers to, directly or through those. The emitter reads one fact of a
-  callee's body, whether it can unwind, so an entry holds only while each function it reaches is as it was. The list is
-  taken from the assembly when the entry is written, not from the MIR: a drop glue call is not named there.
+- Not a callee's body. A function's text depends on a callee in two ways only: the translator's inlining and
+  specialization, which are in the function's own MIR by then, and the exception tables' analysis (which callees let no
+  exception out, QBE's `ehnothrow`), which the emitter does for a function that has tables. A function with tables is
+  not stored, and the Rust route writes none. So an edited callee leaves its callers' entries in use, and a recursive
+  function has one. (The first version listed the key of every function an entry reached, and lowered `main` again at
+  every edit, since it reaches all of them.)
 
 What an entry holds besides the function's text: the string and byte literals and the address cells it refers to (named
 by their content or their target, so a second copy is dropped by its label) and its floating point constants. QBE numbers
 its labels through the module, so `.LbbN` and `.LfpN` are renamed by the key. Every other symbol the text names is one
 that each module of the version defines (a static, the allocator shims, another function) or a library's. A function is
 not stored when its text names any other local symbol, a helper of the module's tail other than `pathb_check`, a 128-bit
-helper or a TypeId object (which the translator writes only when it lowers a user of one), a function with no key, or
-when it is in a call cycle. `mrustc-asm-skip NAME: reason` lines in the cache log name them.
+helper or a TypeId object (which the translator writes only when it lowers a user of one) or a function with no key, or
+when it has exception tables. `mrustc-asm-skip NAME: reason` lines in the cache log name them.
 
 Three things keep a build with restored functions whole. The statics and functions that only restored text refers to
 are roots of the SSA step's prune. The translator restores only under a version the SSA step has stored under before
@@ -430,7 +433,7 @@ starts, reads the data and builds the module context (about 150 ms).
 
 Tests: `tests/mrustc/run-cache.sh` (an edit of one function, of a callee, of a static, a damaged entry, the switch) and
 `tests/mrustc/run-asm-cache.sh`, which builds every fixture with no cache, with every entry restored and with half of
-them removed, and compares the programs' output (40 programs, 1,482 restored functions).
+them removed, and compares the programs' output (40 programs, 1,924 restored functions).
 
 ### After a first build, and the cache helper
 
@@ -459,4 +462,9 @@ A session edit, from a trace: the frontend 83 ms, the backend worker 225 ms (the
 about 145 with 17 of QBE), `as` 7 ms, the link 74 ms, and about 50 ms of the driver's own commands. Turning the
 collector off in either Ruby step does not help (the time goes to page faults instead; measured both standalone and in
 the session's forked worker).
+
+An edit of a leaf function (`mix` in `tests/mrustc/speed.rs`) lowers that function alone, 45 of 46 stored functions being
+restored: 404 to 460 ms in the standalone driver, against 467 to 544 ms while entries listed their callees. A symbol
+with a `$` (a cut name's hash) is `_x24_` in some of QBE's lines and itself in others; the cache compares names in one
+spelling, without which `main` and the functions with such names were never stored.
 
