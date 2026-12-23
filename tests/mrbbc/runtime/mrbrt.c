@@ -338,6 +338,7 @@ static int set_eq(const MV *a, const MV *b);
 static int set_binop(int op, MV *dst, const MV *a, const MV *b);
 static void set_inspect(Buf *b, const MV *v);
 static int set_send0(MV *dst, const MV *recv, int m);
+static MHash *set_table(const MV *set);
 static int set_member(const MV *set, const MV *v);
 static int set_put(const MV *set, const MV *v);
 static int set_drop(const MV *set, const MV *v);
@@ -10108,6 +10109,20 @@ static uint64_t str_key_code(const char *p, size_t n) {
   }
   return c;
 }
+static int key_code(const MV *x, uint64_t *out, int depth);
+/* the code of an Array of the n items, before the class is mixed in */
+static int key_code_items(const MV *items, long n, uint64_t *out, int depth) {
+  uint64_t c = (uint64_t)n;
+  long i;
+  for (i = 0; i < n; i++) {
+    uint64_t e;
+    if (!key_code(&items[i], &e, depth + 1)) return 0;
+    c = mix64(c * 31 + e);
+  }
+  *out = c;
+  return 1;
+}
+static uint64_t key_code_mix(uint64_t c, int t) { return mix64(c + (uint64_t)t * UINT64_C(0x9E3779B97F4A7C15)); }
 static int key_code(const MV *x, uint64_t *out, int depth) {
   int t = tag_of(x);
   uint64_t c;
@@ -10125,19 +10140,12 @@ static int key_code(const MV *x, uint64_t *out, int depth) {
     }
     case MRBBC_ARY: {
       const MAry *a = ary_of(x);
-      long i;
-      if (depth >= 8) return 0;
-      c = (uint64_t)a->len;
-      for (i = 0; i < a->len; i++) {
-        uint64_t e;
-        if (!key_code(&a->items[i], &e, depth + 1)) return 0;
-        c = mix64(c * 31 + e);
-      }
+      if (depth >= 8 || !key_code_items(a->items, a->len, &c, depth)) return 0;
       break;
     }
     default: return 0;
   }
-  *out = mix64(c + (uint64_t)t * UINT64_C(0x9E3779B97F4A7C15));
+  *out = key_code_mix(c, t);
   return 1;
 }
 
@@ -14035,6 +14043,11 @@ void mrbbc_vals_aref(MV *dst, const MV *src, long n, const MV *idx) {
   mrbbc_gc_leave(&frame);
 }
 
+/* the length of a literal in a packed table (its first 4 bytes, low byte first) */
+static long lit_len(const unsigned char *t) {
+  return (long)((unsigned long)t[0] | (unsigned long)t[1] << 8 | (unsigned long)t[2] << 16 | (unsigned long)t[3] << 24);
+}
+
 /* `[src[0], ..., src[n-1]].include?(arg)` of a literal array that does not escape: mrbbc_str_one's loop for an Array (an
  * item == to the argument, in order, value_eq), with no array made. An item's == may be the program's, which runs with the
  * items and the argument in the caller's registers or slots. dst may be one of the sources: it is written last. */
@@ -14056,7 +14069,7 @@ void mrbbc_strs_include(MV *dst, const MV *arg, const char *tab, long n) {
   if (is_str(arg)) {
     const MStr *s = str_of(arg);
     for (k = 0; k < n && !hit; k++) {
-      const long len = (long)((unsigned long)t[0] | (unsigned long)t[1] << 8 | (unsigned long)t[2] << 16 | (unsigned long)t[3] << 24);
+      const long len = lit_len(t);
       t += 4;
       hit = s->len == len && (len == 0 || (s->p[0] == (char)t[0] && memcmp(s->p, t, (size_t)len) == 0));
       t += len;
@@ -14066,7 +14079,7 @@ void mrbbc_strs_include(MV *dst, const MV *arg, const char *tab, long n) {
     MV roots[1];
     mrbbc_gc_enter(&frame, roots, 1);
     for (k = 0; k < n && !hit; k++) {
-      const long len = (long)((unsigned long)t[0] | (unsigned long)t[1] << 8 | (unsigned long)t[2] << 16 | (unsigned long)t[3] << 24);
+      const long len = lit_len(t);
       t += 4;
       mrbbc_str_new(&roots[0], (const char *)t, len);
       hit = value_eq(&roots[0], arg);
@@ -14075,6 +14088,128 @@ void mrbbc_strs_include(MV *dst, const MV *arg, const char *tab, long n) {
     mrbbc_gc_leave(&frame);
   }
   rc_fput(dst, bool_value(hit));
+}
+
+/* Literal arrays that are only an operand (mrbrt.h, ARY_OPERAND). */
+/* a receiver whose core == of an Array is false (the lowering checks that the program gives none of their classes a ==) */
+static int never_eq_ary(const MV *a) {
+  switch (tag_of(a)) {
+    case MRBBC_NIL: case MRBBC_TRUE: case MRBBC_FALSE: case MRBBC_INT: case MRBBC_SYM: return 1;
+    case MRBBC_STR: return !str_of(a)->sub;
+    default: return 0;
+  }
+}
+/* *a == the array of the n values at src: value_eq's comparison of two Arrays. An item's == may be the program's and change
+ * the Array, so its length and items are read again at each step, as there. */
+int mrbbc_vals_eq(MV *a, const MV *src, long n, int neg) {
+  const MAry *x = plain_ary(a);
+  int eq = 0;
+  if (x != NULL && ary_cls(a) == NULL) {
+    long k;
+    eq = x->len == n;
+    for (k = 0; eq && k < n && k < x->len; k++) eq = value_eq(&x->items[k], &src[k]);
+  } else if (!never_eq_ary(a)) {
+    return -1;
+  }
+  rc_fput(a, bool_value(eq != neg));
+  return eq != neg;
+}
+int mrbbc_strs_eq(MV *a, const char *tab, long n, int neg) {
+  const unsigned char *t = (const unsigned char *)tab;
+  const MAry *x = plain_ary(a);
+  int eq = 0;
+  if (x != NULL && ary_cls(a) == NULL) {
+    long k;
+    eq = x->len == n;
+    for (k = 0; eq && k < n && k < x->len; k++) {
+      const long len = lit_len(t);
+      const MV *v = &x->items[k];
+      t += 4;
+      if (is_str(v)) {
+        const MStr *s = str_of(v);
+        eq = s->len == len && (len == 0 || (s->p[0] == (char)t[0] && memcmp(s->p, t, (size_t)len) == 0));
+      } else {
+        /* an item of another class: its == of the literal's String */
+        MrbbcGCFrame frame;
+        MV roots[1];
+        mrbbc_gc_enter(&frame, roots, 1);
+        mrbbc_str_new(&roots[0], (const char *)t, len);
+        eq = value_eq(&x->items[k], &roots[0]);
+        mrbbc_gc_leave(&frame);
+      }
+      t += len;
+    }
+  } else if (!never_eq_ary(a)) {
+    return -1;
+  }
+  rc_fput(a, bool_value(eq != neg));
+  return eq != neg;
+}
+void mrbbc_strs_ary(MV *dst, const char *tab, long n, int frozen) {
+  const unsigned char *t = (const unsigned char *)tab;
+  MrbbcGCFrame frame;
+  MV roots[2];
+  long k;
+  mrbbc_gc_enter(&frame, roots, 2);
+  mrbbc_ary_new(&roots[0], n);
+  for (k = 0; k < n; k++) {
+    const long len = lit_len(t);
+    t += 4;
+    if (frozen) mrbbc_str_new_frozen(&roots[1], (const char *)t, len);
+    else mrbbc_str_new(&roots[1], (const char *)t, len);
+    mrbbc_ary_push(&roots[0], &roots[1]);
+    t += len;
+  }
+  rc_fput(dst, roots[0]);
+  mrbbc_gc_leave(&frame);
+}
+/* the key x of a Hash is eql? to the array of the n values at src (key_eql of two Arrays) */
+static int key_eql_vals(const MV *x, const MV *src, long n) {
+  long i;
+  int eq;
+  if (tag_of(x) != MRBBC_ARY || ary_of(x)->len != n) return 0;
+  for (i = 0, eq = 1; eq && i < n && i < ary_of(x)->len; i++) eq = key_eql(&ary_of(x)->items[i], &src[i]);
+  return eq;
+}
+/* hash_index of the array of the n values at src: the same code (key_code's of an Array) and the same comparisons */
+static long hash_index_vals(MHash *h, const MV *src, long n) {
+  long k;
+  if (h->fl.ident) return -1; /* a new array is no key's object */
+  if (h->len >= HASH_INDEX_MIN && hash_index_sync(h)) {
+    uint64_t c;
+    size_t m = (size_t)h->idx_cap - 1, i;
+    if (!key_code_items(src, n, &c, 0)) return -1;
+    c = key_code_mix(c, MRBBC_ARY);
+    for (i = (size_t)c & m; idx_at(h, i) != 0; i = (i + 1) & m) {
+      k = (long)idx_at(h, i) - 1;
+      if (key_eql_vals(&h->keys[k], src, n)) return k;
+    }
+    return -1;
+  }
+  for (k = 0; k < h->len; k++)
+    if (key_eql_vals(&h->keys[k], src, n)) return k;
+  return -1;
+}
+/* *a = (*a)[the array] of a Hash (not of a program's subclass): the value, or nil when there is no default. A missing key of
+ * a Hash with a default is left to the caller: a default proc gets the array, and may keep it. */
+int mrbbc_vals_key_aref(MV *a, const MV *src, long n) {
+  MHash *h;
+  long k;
+  if (tag_of(a) != MRBBC_HASH || hash_of(a)->cls != NULL) return -1;
+  h = hash_of(a);
+  k = hash_index_vals(h, src, n);
+  if (k < 0 && (h->fl.has_dflt || tag_of(&h->dflt) == MRBBC_BLK)) return -1;
+  rc_fput(a, k < 0 ? nil_value() : h->vals[k]);
+  return 1;
+}
+/* *a = (*a).key?(the array) of a Hash, or (include: include? and member?) of a Hash or a Set */
+int mrbbc_vals_key_p(MV *a, const MV *src, long n, int include) {
+  MHash *h;
+  if (tag_of(a) == MRBBC_HASH && hash_of(a)->cls == NULL) h = hash_of(a);
+  else if (include && is_set(a) && obj_of(a)->cls == bcls[BC_SET]) h = set_table(a);
+  else return -1;
+  rc_fput(a, bool_value(hash_index_vals(h, src, n) >= 0));
+  return 1;
 }
 
 /* dup and clone of an object with an allocator (mrbrt.h, mrbbc_set_dup_alloc_hook) */

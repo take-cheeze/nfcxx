@@ -1891,6 +1891,26 @@ pattern, no jump lands on the call or the `GETIDX`, no protected region starts t
 exit (`plain_pc`, `pend_leave`). A literal run of the main program or a class body (`mrbbc_lit_run`) stops before such an
 array. The run's own `ARRAY` also makes one allocation (`mrbbc_ary_lit`).
 
+**Literal arrays that are only an operand** (ARY_OPERAND, `ary_operand` in `lower_irep`). The array is a temporary and the
+instruction right after it is `x == [a, b]`, `x != [a, b]`, `h[[a, b]]`, or a blockless `key?`, `has_key?`, `include?` or
+`member?` with the array as its one argument. The `ARRAY` emits nothing, so the items stay in their registers, and the
+operator first calls a function that reads them there:
+
+- `mrbbc_vals_eq` compares an Array's items with them, in order, as `value_eq` does for two Arrays. A nil, a boolean, an
+  Integer, a Symbol or a String is not equal to an array. A list of String literals is the packed table of ARY_INCLUDE
+  (`mrbbc_strs_eq`), and its `STRING`s make nothing.
+- `mrbbc_vals_key_aref` and `mrbbc_vals_key_p` look the key up in a Hash or a Set with the hash code and the comparisons
+  that an Array key has (`key_code_items`, `key_eql`).
+
+When the function returns -1, the array is made and the ordinary code of the instruction runs. That is the case for a
+program's object, an instance of a subclass, an Array of unboxed Floats, and a missing key of a Hash with a default (the
+default proc gets the array and may keep it). `h[[a, b]] = v` and the second array of `h[[a, b]] ||= v` are always made,
+because the Hash keeps them.
+
+This is a closed-world rule: `ary_operand_core` requires that no core class, module, singleton, alias, `define_method`,
+gem or native method of the program defines the name, and `--module` turns it off. A def of the name in a class of the
+program does not, as its instances take the ordinary code.
+
 mrbc never builds an array to destructure a literal. `a, b = x, y` and `a, b = [x, y]` compile to plain moves, so there
 is nothing to fuse there.
 

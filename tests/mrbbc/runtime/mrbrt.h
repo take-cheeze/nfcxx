@@ -1004,6 +1004,16 @@ void mrbbc_vals_include(MV *dst, const MV *src, long n, const MV *arg);
 /* the same for a literal array of n String literals, none of which is made: tab holds each one as its length (4 bytes, low
  * byte first) and its bytes, one after the other */
 void mrbbc_strs_include(MV *dst, const MV *arg, const char *tab, long n);
+/* A literal array that is only the right operand of an operator or the argument of a lookup, and is not made (the lowering's
+ * ARY_OPERAND): its n items are at src, or String literals in a packed table (tab, as mrbbc_strs_include's). Each answers for
+ * the receivers whose method is the core's: the answer goes to *a, the receiver's register, and 1 or 0 is returned (for ==
+ * and !=, the answer itself). -1: another receiver; nothing was done, and the caller makes the array and goes on as usual. */
+int mrbbc_vals_eq(MV *a, const MV *src, long n, int neg);
+int mrbbc_strs_eq(MV *a, const char *tab, long n, int neg);
+int mrbbc_vals_key_aref(MV *a, const MV *src, long n);
+int mrbbc_vals_key_p(MV *a, const MV *src, long n, int include);
+/* dst = the array of the n String literals of a packed table, frozen Strings when frozen */
+void mrbbc_strs_ary(MV *dst, const char *tab, long n, int frozen);
 void mrbbc_aref_spread(MV *r, long n);
 void mrbbc_vargs_ask(long pos, const MV *items, long n);
 long mrbbc_vargs_take(void);
