@@ -179,7 +179,7 @@ static void test_natives() {
   if (bytes && size == 8) memcpy(&second, bytes + 4, 4);
   CHECK(bpe == 4 && second == 1.5f, "buffer_bytes of a typed array (%d, %g)", bpe, second);
   CHECK(S.buffer_bytes(S.object(), &size) == nullptr && size == 0, "buffer_bytes of other values");
-  CHECK(run(S, "import x from 'y'").find("!SyntaxError: Modules are not supported") == 0, "what is not supported says so");
+  CHECK(run(S, "import x from 'y'").find("!SyntaxError: Cannot use import statement outside a module") == 0, "an import in a script");
   CHECK(run(S, "String(2n ** 64n - 1n)") == "18446744073709551615", "a BigInt");
   CHECK(run(S, "function* g() { yield 1; yield* [2, 3] } [...g()].join()") == "1,2,3", "a generator");
   // Promise jobs run before exec returns; a native is called from one.

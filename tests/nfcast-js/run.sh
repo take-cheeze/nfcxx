@@ -4,14 +4,19 @@
 #   - driver.cpp runs every tests/nfcast-js/cases/*.js; its stdout must equal the .out next to it, which Node.js wrote
 #     (tests/nfcast-js/regen.sh). Each program runs twice: as is, and collecting at every safe point (NFCAST_JS_GC_STRESS=1),
 #     which must not change the output
+#   - the same for tests/nfcast-js/modules/main.mjs, run as a module
 #   - host.cpp checks the host API: natives, host objects, calls into JavaScript and back, errors, pinned values
 #   NFCAST_JS_SANITIZE=1   builds with -fsanitize=address,undefined
+#   NFCAST_JS_NARAKU=0     builds without naraku's Unicode tables even when 3rd/naraku is there (no \p{...})
 #   NFCAST_JS_FLAGS="..."  extra compiler flags, e.g. -m32
 #   NFCAST_JS_KEEP=DIR     leaves the built driver and host test in DIR
 cd "$(dirname "$0")/../.."
 CXX=${CXX:-c++}
 flags=(-std=c++17 -O2 -g -Wall -Wextra -Wno-unused-parameter -I lib/ast/js)
 read -ra extra <<< "${NFCAST_JS_FLAGS:-}"; flags+=("${extra[@]}")
+# \p{...} in regular expressions takes naraku's Unicode tables: built in when the submodule is checked out.
+naraku=3rd/naraku/src/encoding/charset/generated/char_prop_range_unicode.h
+[ -f "$naraku" ] && [ "${NFCAST_JS_NARAKU:-1}" = 1 ] && flags+=(-DNFCAST_JS_NARAKU -I 3rd/naraku)
 [ "${NFCAST_JS_SANITIZE:-0}" = 1 ] && flags+=(-O1 -fsanitize=address,undefined -fno-omit-frame-pointer)
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 objs=(); pids=()
@@ -41,6 +46,24 @@ for js in tests/nfcast-js/cases/*.js; do
   n=$((n + 1))
 done
 [ $fail = 0 ] && echo "ok   nfcast-js: $n programs equal to Node.js (plain, and with a collection at every safe point)"
+if [ -f "$naraku" ] && [ "${NFCAST_JS_NARAKU:-1}" = 1 ]; then  # with naraku's tables: the property escapes
+  if ! (cd tests/nfcast-js/unicode && "$tmp/driver" property_escapes.js > "$tmp/unicode.out" 2> "$tmp/unicode.err") ||
+     ! cmp -s "$tmp/unicode.out" tests/nfcast-js/unicode/property_escapes.out; then
+    echo "FAIL nfcast-js unicode property escapes"; diff tests/nfcast-js/unicode/property_escapes.out "$tmp/unicode.out" | head -10
+    head -5 "$tmp/unicode.err"; fail=1
+  else
+    echo "ok   nfcast-js: \\p{...} with naraku's Unicode tables"
+  fi
+fi
+for stress in 0 1; do  # modules: main.mjs and what it imports
+  if ! (cd tests/nfcast-js/modules && NFCAST_JS_GC_STRESS=$stress "$tmp/driver" /dev/null --module main.mjs > "$tmp/modules.$stress.out" 2> "$tmp/modules.$stress.err") ||
+     ! cmp -s "$tmp/modules.$stress.out" tests/nfcast-js/modules/main.out; then
+    echo "FAIL nfcast-js modules (gc stress $stress)"; diff tests/nfcast-js/modules/main.out "$tmp/modules.$stress.out" | head -10
+    head -5 "$tmp/modules.$stress.err"; fail=1
+  else
+    echo "ok   nfcast-js modules (gc stress $stress)"
+  fi
+done
 for stress in 0 1; do
   if NFCAST_JS_GC_STRESS=$stress "$tmp/host" > "$tmp/host.$stress.out" 2>&1; then
     echo "ok   nfcast-js host (gc stress $stress): $(tail -1 "$tmp/host.$stress.out")"

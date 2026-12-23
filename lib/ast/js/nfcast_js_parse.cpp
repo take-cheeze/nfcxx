@@ -41,6 +41,7 @@ static void push_cp(std::u16string& s, std::uint32_t cp) {
 }
 
 struct Lexer {
+  bool module = false;  // module code has no HTML-like comments
   std::string_view src;
   std::size_t i = 0;
   int line = 1;
@@ -310,7 +311,7 @@ struct Lexer {
         }
         if (cp == 0x180e || cp == 0) return fail("Invalid or unexpected token");
       }
-      if ((c == '/' && at(i + 1) == '/') || (c == '<' && src.compare(i, 4, "<!--") == 0) || (c == '-' && src.compare(i, 3, "-->") == 0 && (nl || toks.empty()))) {
+      if ((c == '/' && at(i + 1) == '/') || (!module && ((c == '<' && src.compare(i, 4, "<!--") == 0) || (c == '-' && src.compare(i, 3, "-->") == 0 && (nl || toks.empty()))))) {
         // Annex B: <!-- and a line-leading --> start comments too. The comment ends at any line terminator.
         while (i < src.size() && src[i] != '\n' && src[i] != '\r' && !(static_cast<unsigned char>(src[i]) == 0xe2 && src.compare(i, 2, "\xe2\x80") == 0 && (static_cast<unsigned char>(at(i + 2)) | 1) == 0xa9)) i++;
         continue;
@@ -480,6 +481,8 @@ struct Parser {
   bool no_in = false;  // inside a for statement's head: `in` is not an operator
   int ctx = 0;         // FF_GENERATOR: `yield` is an operator here; FF_ASYNC: `await` is
   bool strict = false;
+  bool module = false;        // parsing a module
+  int arrow_depth = 0;        // with fn_depth 0: whether an await is the module's own
   int fn_depth = 0;           // inside a function that is not an arrow: new.target is allowed
   bool in_params = false;     // a generator's or async function's parameters: no yield / await expressions
   bool no_arguments = false;  // a class field initializer or static block: `arguments` is not allowed
@@ -589,6 +592,7 @@ struct Parser {
 
   // Checks a name about to be bound or referenced against what the context reserves.
   void check_name(const std::string& w, bool binding) {
+    if (module && w == "await") fail("'await' is reserved in a module");
     if (strict && (strict_reserved(w) || (binding && (w == "eval" || w == "arguments")))) fail("Unexpected strict mode reserved word or eval / arguments '" + w + "'");
     else if ((ctx & FF_GENERATOR) && w == "yield") fail("'yield' is reserved inside a generator");
     else if ((ctx & FF_ASYNC) && w == "await") fail("'await' is reserved inside an async function");
@@ -686,10 +690,247 @@ struct Parser {
     b->k.push_back(t);
   }
 
+  // ---- modules ----
+
+  int request(const std::u16string& specifier) {
+    for (std::size_t i = 0; i < ast.requests.size(); i++)
+      if (ast.requests[i] == specifier) return static_cast<int>(i);
+    ast.requests.push_back(specifier);
+    return static_cast<int>(ast.requests.size()) - 1;
+  }
+  // After `from`: the module specifier, and import attributes, which are read and not used.
+  int from_clause() {
+    if (tok().t != TK_STR) {
+      unexpected();
+      return 0;
+    }
+    int r = request(tok().str);
+    next();
+    if (is_kw("with") && !tok().nl && peek_is("{")) {
+      next();
+      next();
+      std::vector<std::u16string> keys;
+      while (more("}")) {
+        if (tok().t != TK_ID && tok().t != TK_STR) unexpected();
+        std::u16string key = tok().t == TK_STR ? tok().str : utf8_to_utf16(tok().text);
+        for (auto& k : keys)
+          if (k == key) fail("Duplicate import attribute");
+        keys.push_back(key);
+        next();
+        expect(":");
+        if (tok().t != TK_STR) unexpected();
+        next();
+        if (!eat(",")) break;
+      }
+      expect("}");
+    }
+    return r;
+  }
+  // An exported or imported name: an identifier (any word) or a string.
+  bool module_name(std::u16string& out, bool& was_string) {
+    was_string = tok().t == TK_STR;
+    if (tok().t == TK_STR) {
+      out = tok().str;
+      for (std::size_t i = 0; i < out.size(); i++) {  // a lone surrogate is not a name
+        bool hi = out[i] >= 0xD800 && out[i] <= 0xDBFF, lo = out[i] >= 0xDC00 && out[i] <= 0xDFFF;
+        if (hi && i + 1 < out.size() && out[i + 1] >= 0xDC00 && out[i + 1] <= 0xDFFF) i++;
+        else if (hi || lo) fail("Module export name must be well-formed Unicode");
+      }
+    } else if (tok().t == TK_ID && tok().text[0] != '#') {
+      out = utf8_to_utf16(tok().text);
+    } else {
+      unexpected();
+      return false;
+    }
+    next();
+    return true;
+  }
+  Node* import_decl() {
+    int at = tok().line;
+    next();
+    Node* none = mk(N_EMPTY, at);
+    if (tok().t == TK_STR) {
+      from_clause();
+      semicolon();
+      return none;
+    }
+    std::vector<ModuleImport> got;
+    auto add = [&](const std::string& local, const std::u16string& name) {
+      ModuleImport m;
+      m.local = utf8_to_utf16(local);
+      m.name = name;
+      m.line = at;
+      for (auto& o : got)
+        if (o.local == m.local) fail("Identifier '" + local + "' has already been declared");
+      got.push_back(m);
+    };
+    bool more_after = true;
+    if (tok().t == TK_ID && !is("{") && !is("*")) {
+      add(binding_name(), u"default");
+      more_after = eat(",");
+    }
+    if (more_after) {
+      if (eat("*")) {
+        if (!eat_kw("as")) unexpected();
+        add(binding_name(), u"*");
+      } else if (eat("{")) {
+        while (more("}")) {
+          std::u16string name;
+          bool str = false;
+          Token first = tok();
+          if (!module_name(name, str)) break;
+          if (eat_kw("as")) {
+            add(binding_name(), name);
+          } else {
+            if (str || first.escaped || reserved(first.text)) unexpected();
+            check_name(first.text, true);
+            add(first.text, name);
+          }
+          if (!eat(",")) break;
+        }
+        expect("}");
+      } else {
+        unexpected();
+      }
+    }
+    if (!eat_kw("from")) unexpected();
+    int r = from_clause();
+    semicolon();
+    for (auto& m : got) {
+      m.request = r;
+      ast.imports.push_back(m);
+    }
+    return none;
+  }
+  void add_export(const std::u16string& exported, const std::u16string& local, const std::u16string& name, int req, int at) {
+    if (!exported.empty())
+      for (auto& e : ast.exports)
+        if (e.exported == exported) fail("Duplicate export of '" + utf16_to_utf8(exported) + "'");
+    ModuleExport e;
+    e.exported = exported;
+    e.local = local;
+    e.name = name;
+    e.request = req;
+    e.line = at;
+    ast.exports.push_back(e);
+  }
+  Node* export_decl() {
+    int at = tok().line;
+    next();
+    if (eat("*")) {
+      std::u16string as;
+      bool str = false;
+      bool named = eat_kw("as") && module_name(as, str);
+      if (!eat_kw("from")) unexpected();
+      int r = from_clause();
+      semicolon();
+      add_export(named ? as : u"", u"", u"*", r, at);
+      return mk(N_EMPTY, at);
+    }
+    if (eat("{")) {
+      struct Spec {
+        std::u16string local, exported;
+        bool local_is_string, bad_local;
+      };
+      std::vector<Spec> specs;
+      while (more("}")) {
+        Spec s;
+        bool str = false;
+        Token first = tok();
+        if (!module_name(s.local, s.local_is_string)) break;
+        s.bad_local = first.t == TK_ID && (reserved(first.text) || strict_reserved(first.text) || first.text == "await");
+        s.exported = s.local;
+        if (eat_kw("as") && !module_name(s.exported, str)) break;
+        specs.push_back(s);
+        if (!eat(",")) break;
+      }
+      expect("}");
+      if (eat_kw("from")) {
+        int r = from_clause();
+        for (auto& s : specs) add_export(s.exported, u"", s.local, r, at);
+      } else {
+        for (auto& s : specs) {
+          if (s.local_is_string || s.bad_local) fail("Unexpected export of '" + utf16_to_utf8(s.local) + "'");
+          add_export(s.exported, s.local, u"", -1, at);
+        }
+      }
+      semicolon();
+      return mk(N_EMPTY, at);
+    }
+    if (eat_kw("default")) {
+      bool async_fn = is_kw("async") && peek().t == TK_ID && peek().text == "function" && !peek().nl;
+      if (is_kw("function") || async_fn) {
+        Node* n = mk(N_FUNCDECL, at);
+        if (async_fn) next();
+        next();
+        n->a = function(async_fn ? FF_ASYNC : 0, false);
+        if (n->a->s.empty()) n->a->s = u"%default";
+        add_export(u"default", n->a->s, u"", -1, at);
+        return n;
+      }
+      Node* v = mk(N_VAR, at);
+      Node* d = mk(N_DECL, at);
+      if (is_kw("class")) {
+        Node* c = class_(false);
+        if (!c->s.empty()) {  // a class declaration under its own name
+          Node* n = mk(N_CLASSDECL, at);
+          n->a = c;
+          add_export(u"default", c->s, u"", -1, at);
+          return n;
+        }
+        v->op = 'l';
+        d->b = c;
+      } else {
+        v->op = 'c';
+        bool save = no_in;
+        no_in = false;
+        d->b = assign();
+        no_in = save;
+        semicolon();
+      }
+      d->a = ident("%default", at);
+      v->k.push_back(d);
+      add_export(u"default", u"%default", u"", -1, at);
+      return v;
+    }
+    // export of a declaration: its names
+    Node* s = statement();
+    std::vector<std::u16string> names;
+    if (s->t == N_VAR) {
+      for (Node* d : s->k) binding_names(d->a, names);
+    } else if (s->t == N_FUNCDECL || s->t == N_CLASSDECL) {
+      names.push_back(s->a->s);
+    } else if (!failed()) {
+      fail("Unexpected token after export");
+    }
+    for (auto& name : names) add_export(name, name, u"", -1, at);
+    return s;
+  }
+  // The identifiers a binding pattern declares.
+  static void binding_names(Node* t, std::vector<std::u16string>& out) {
+    if (!t) return;
+    switch (t->t) {
+      case N_IDENT: out.push_back(t->s); break;
+      case N_ASSIGN: binding_names(t->a, out); break;
+      case N_SPREAD: binding_names(t->a, out); break;
+      case N_ARRAY:
+        for (Node* e : t->k) binding_names(e, out);
+        break;
+      case N_OBJECT:
+        for (Node* pr : t->k) binding_names(pr->b, out);
+        break;
+      default: break;
+    }
+  }
+
   Node* program() {
     Node* b = mk(N_BLOCK);
     strict = strict || use_strict_ahead(0);
-    while (!failed() && !eof()) b->k.push_back(statement());
+    while (!failed() && !eof()) {
+      if (module && tok().t == TK_ID && !tok().escaped && tok().text == "import" && !peek_is("(") && !peek_is(".")) b->k.push_back(import_decl());
+      else if (module && tok().t == TK_ID && !tok().escaped && tok().text == "export") b->k.push_back(export_decl());
+      else b->k.push_back(statement());
+    }
     if (using_kind && !failed()) fail("Using declarations are not allowed at the top level of a script");
     ast.strict = strict;
     return b;
@@ -876,11 +1117,11 @@ struct Parser {
         return mk(N_EMPTY, line);
       }
       if (w == "import" && !peek_is("(") && !peek_is(".")) {
-        fail("Modules are not supported (import)");
+        fail(module ? "An import declaration can only be used at the top level of a module" : "Cannot use import statement outside a module");
         return mk(N_EMPTY);
       }
       if (w == "export") {
-        fail("Modules are not supported (export)");
+        fail(module ? "An export declaration can only be used at the top level of a module" : "Unexpected token 'export' outside a module");
         return mk(N_EMPTY);
       }
       if (w == "with") {
@@ -936,6 +1177,7 @@ struct Parser {
     int line = tok().line;
     next();
     bool await = (ctx & FF_ASYNC) && eat_kw("await");
+    if (await && module && !fn_depth && !arrow_depth) ast.has_tla = true;
     expect("(");
     Node* init = nullptr;
     bool save = no_in;
@@ -1343,6 +1585,7 @@ struct Parser {
     if (tok().nl) fail("Unexpected line terminator before =>");
     expect("=>");
     fn->flags |= FF_ARROW;
+    arrow_depth++;
     int save_ctx = ctx;
     bool save_strict = strict;
     ctx = fn->flags & FF_ASYNC;
@@ -1359,6 +1602,7 @@ struct Parser {
     params_check(fn, directive);
     ctx = save_ctx;
     strict = save_strict;
+    arrow_depth--;
     span_end(fn);
     return fn;
   }
@@ -1546,6 +1790,7 @@ struct Parser {
     }
     if ((ctx & FF_ASYNC) && is_kw("await")) {
       if (in_params) fail("Illegal await-expression in formal parameters of async function");
+      if (module && !fn_depth && !arrow_depth) ast.has_tla = true;
       Node* n = mk(N_AWAIT);
       next();
       n->a = unary();
@@ -1680,6 +1925,7 @@ struct Parser {
       n->t = N_NEWTARGET;
       return n;
     }
+    if (is_kw("import")) fail("Cannot use new with import");
     Node* callee = is_kw("new") ? new_() : primary();
     n->a = suffixes(callee, false);
     if (is("(")) arguments(n);
@@ -1747,6 +1993,28 @@ struct Parser {
       }
       case TK_ID: {
         const std::string& w = t.text;
+        if (w == "import" && !t.escaped && (peek_is("(") || peek_is("."))) {
+          int at = t.line;
+          next();
+          if (eat(".")) {
+            if (!is_kw("meta")) unexpected();
+            if (!module) fail("Cannot use 'import.meta' outside a module");
+            next();
+            return ident("%meta", at);
+          }
+          next();
+          bool save = no_in;
+          no_in = false;
+          std::vector<Node*> args;
+          args.push_back(assign());
+          if (eat(",") && !is(")")) {
+            args.push_back(assign());  // the options: evaluated, not used
+            eat(",");
+          }
+          no_in = save;
+          expect(")");
+          return helper_call("dynImport", args, 2);
+        }
         if (t.escaped && reserved(w)) {
           fail("Keyword must not contain escaped characters");
           return mk(N_EMPTY);
@@ -1888,6 +2156,7 @@ struct Parser {
 void parse_program(std::string_view src, Ast& ast, const ParseContext& where) {
   Lexer lx;
   lx.src = src;
+  lx.module = where.module;
   lx.run();
   if (!lx.err.empty()) {
     ast.error = lx.err;
@@ -1895,7 +2164,10 @@ void parse_program(std::string_view src, Ast& ast, const ParseContext& where) {
     return;
   }
   Parser P(ast, std::move(lx.toks));
-  P.strict = where.strict;
+  P.strict = where.strict || where.module;
+  P.module = where.module;
+  if (where.module) P.ctx = FF_ASYNC;  // await is an operator at a module's top level
+  ast.is_module = where.module;
   P.fn_depth = where.in_function ? 1 : 0;
   P.super_prop = where.super_prop;
   ast.root = P.program();

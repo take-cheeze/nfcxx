@@ -73,10 +73,29 @@ std::uint32_t canon(std::uint32_t c) {
 bool is_word(std::uint32_t c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
 bool is_line_end(std::uint32_t c) { return c == '\n' || c == '\r' || c == 0x2028 || c == 0x2029; }
 
+// The ranges are sorted and disjoint once the expression is compiled (normalize_classes).
 bool in_ranges(const RClass& k, std::uint32_t c) {
-  for (auto& r : k.ranges)
-    if (c >= r.first && c <= r.second) return true;
+  std::size_t lo = 0, hi = k.ranges.size();
+  while (lo < hi) {
+    std::size_t mid = (lo + hi) / 2;
+    if (c < k.ranges[mid].first) hi = mid;
+    else if (c > k.ranges[mid].second) lo = mid + 1;
+    else return true;
+  }
   return false;
+}
+
+void normalize_class(RClass& k) {
+  std::sort(k.ranges.begin(), k.ranges.end());
+  std::size_t w = 0;
+  for (std::size_t r = 0; r < k.ranges.size(); r++) {
+    if (w && k.ranges[r].first <= k.ranges[w - 1].second + 1 && k.ranges[w - 1].second != 0xffffffffu) {
+      if (k.ranges[r].second > k.ranges[w - 1].second) k.ranges[w - 1].second = k.ranges[r].second;
+    } else {
+      k.ranges[w++] = k.ranges[r];
+    }
+  }
+  k.ranges.resize(w);
 }
 
 bool class_has(const RClass& k, std::uint32_t c, bool icase) {
@@ -159,6 +178,48 @@ struct RCompiler {
     }
     i += digits;
     out = v;
+    return true;
+  }
+
+  // After \p or \P: {Name} or {Name=Value}, whose code points (or the others, for \P) join the class.
+  bool property(RClass& k, bool negate) {
+    if (at(i) != '{') {
+      fail("Invalid property name");
+      return false;
+    }
+    std::size_t end = i + 1;
+    std::string name;
+    while (end < s.size() && s[end] != '}') {
+      if (s[end] >= 0x80) {
+      fail("Invalid property name");
+      return false;
+    }
+      name.push_back(static_cast<char>(s[end++]));
+    }
+    if (end >= s.size()) {
+      fail("Invalid property name");
+      return false;
+    }
+    i = end + 1;
+    if (!unicode_tables()) {
+      fail("Unicode property escapes need the Unicode tables (NFCAST_JS_NARAKU)");
+      return false;
+    }
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> set;
+    if (!unicode_property(name, set)) {
+      fail("Invalid property name");
+      return false;
+    }
+    if (!negate) {
+      for (auto& r : set) k.ranges.push_back(r);
+    } else {
+      std::uint32_t from = 0;
+      for (auto& r : set) {
+        if (r.first > from) k.ranges.push_back({from, r.first - 1});
+        from = r.second + 1;
+      }
+      if (from <= 0x10ffff) k.ranges.push_back({from, 0x10ffff});
+    }
     return true;
   }
 
@@ -360,8 +421,10 @@ struct RCompiler {
       return true;
     }
     if (u && (c == 'p' || c == 'P')) {
-      fail("Unicode property escapes are not supported");
-      return false;
+      i++;
+      if (!property(k, c == 'P')) return false;
+      set = true;
+      return true;
     }
     if (!char_escape(out, true)) {
       out = read_cp();
@@ -510,7 +573,10 @@ struct RCompiler {
         i = end + 1;
         emit(R_BACKREF, g);
       } else if ((e == 'p' || e == 'P') && u) {
-        return fail("Unicode property escapes are not supported");
+        i++;
+        P.classes.emplace_back();
+        if (!property(P.classes.back(), e == 'P')) return;
+        emit(R_CLASS, static_cast<int>(P.classes.size()) - 1);
       } else if (e >= '1' && e <= '9') {
         std::size_t save = i;
         double n = 0;
@@ -839,6 +905,7 @@ RegexProg* regex_compile(const std::u16string& pattern, const std::u16string& fl
     err = "Invalid regular expression: /" + utf16_to_utf8(pattern) + "/: " + C.err;
     return nullptr;
   }
+  for (RClass& k : p->classes) normalize_class(k);
   return p.release();
 }
 

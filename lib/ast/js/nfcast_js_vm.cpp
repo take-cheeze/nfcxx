@@ -792,7 +792,7 @@ reload:
       }
       case OP_SET_UPVAL: {
         Cell* c = f->fn->upvals[in.a];
-        if (c->v.is_uninit()) {
+        if (in.b >= 0 && c->v.is_uninit()) {  // b -1: the binding's initialization (a module's variable)
           tdz(*this, code, in.b);
           goto do_throw;
         }
@@ -2037,6 +2037,7 @@ State::State() : I(new StateImpl(*this)) {
 }
 
 State::~State() {
+  I->free_modules();
   I->atoms.clear();
   for (GcObj* o = I->heap; o;) {
     GcObj* next = o->next;

@@ -206,8 +206,20 @@ struct FuncProto : GcObj {
   std::vector<EvalSite> eval_sites;
   Str* name = nullptr;
   std::shared_ptr<std::string> filename;
+  std::shared_ptr<std::string> referrer;  // the file an import() in this code is relative to (an eval's code: its caller's)
   std::shared_ptr<std::string> source;  // with src_pos / src_end, the function's text for toString
   int src_pos = -1, src_end = -1;
+};
+
+struct Ast;
+struct Module;
+
+// A compiled module: its variables live in cells that the two functions (and the modules importing them) share.
+struct ModuleCode {
+  FuncProto* init = nullptr;          // makes the top-level function declarations, when the module is linked
+  FuncProto* body = nullptr;          // the rest, when it is evaluated
+  std::vector<std::u16string> names;  // the variables, by the slot the functions' upvalues name
+  std::vector<std::uint8_t> kinds;    // 0 starts undefined, 1 uninitialized, 2 an import, 3 import.meta
 };
 
 struct Function : Object {
@@ -526,6 +538,10 @@ struct StateImpl {
   // ---- nfcast_js_compile.cpp ----
   // The script's code, or null with the SyntaxError pending.
   FuncProto* compile(std::string_view src, std::string_view filename);
+  std::vector<Module*> modules;  // every module loaded (nfcast_js_module.cpp), kept for the State's life
+  void mark_modules();
+  void free_modules();
+  bool compile_module(std::string_view src, std::string_view filename, Ast& ast, ModuleCode& out);
   // The code of a direct eval at SITE of CALLER: a function whose upvalues are the site's variables, in the site's order.
   FuncProto* compile_eval(std::string_view src, FuncProto* caller, const FuncProto::EvalSite& site);
 
@@ -574,6 +590,10 @@ bool define_from_desc(StateImpl& I, Object* o, const Key& k, Value desc, bool* r
 void init_lib_date(StateImpl& I);
 void init_lib_proxy(StateImpl& I);
 void init_lib_bigint(StateImpl& I);
+void init_lib_module(StateImpl& I);
+// nfcast_js_unicode.cpp: the data of \p{...}, present when built with naraku's tables.
+bool unicode_tables();
+bool unicode_property(const std::string& name, std::vector<std::pair<std::uint32_t, std::uint32_t>>& out);
 // nfcast_js_regex.cpp: RegExp (after the generics object exists).
 void init_lib_regex(StateImpl& I);
 // nfcast_js_text.cpp: String, Number, Boolean, Symbol, Math and JSON.

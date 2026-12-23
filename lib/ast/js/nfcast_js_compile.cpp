@@ -54,6 +54,7 @@ struct FS {
   std::vector<std::vector<int>> opt_jumps;
   std::unordered_map<GcObj*, int> str_consts;
   bool is_arrow = false, is_script = false;
+  bool is_module = false;  // a module's body: its top-level declarations are the module's cells
   bool in_params = false;  // compiling the parameters' defaults
   bool is_eval = false;  // the code of a direct eval: a name its caller has is the caller's, not a new variable
   bool in_function = false;  // an eval's environment: the calling code was inside a function
@@ -70,6 +71,7 @@ struct Ref {
 struct Compiler {
   StateImpl& I;
   std::shared_ptr<std::string> filename;
+  std::shared_ptr<std::string> referrer;  // when not the file itself
   std::shared_ptr<std::string> source;  // kept for Function.prototype.toString; not for the prelude, whose functions read as native
   FS* fs = nullptr;
   std::vector<std::unique_ptr<Scope>> scopes;
@@ -134,6 +136,7 @@ struct Compiler {
   }
   void pop_scope() { fs->scope = fs->scope->parent; }
   bool at_script_top() { return fs->is_script && fs->scope == fs->fscope; }
+  bool at_module_top() { return fs->is_module && fs->scope == fs->fscope; }
 
   // Declares NAME in the current scope (not at the top of a script, whose declarations are properties of the global object).
   int declare(const std::u16string& name, VKind kind, bool entry) {
@@ -309,7 +312,7 @@ struct Compiler {
     if (r.k == Ref::LOCAL) {
       emit(OP_INIT_LOCAL, r.idx);
     } else if (r.k == Ref::UPVAL) {  // a `var` whose name an enclosing function's binding shadows cannot happen: declared first
-      emit(OP_SET_UPVAL, r.idx);
+      emit(OP_SET_UPVAL, r.idx, -1);
       emit(OP_POP);
     } else {
       emit(OP_DEF_GLOBAL, konst(name));
@@ -520,7 +523,8 @@ struct Compiler {
   }
 
   void block_decls(const std::vector<Node*>& stmts, const std::vector<std::u16string>* extra = nullptr) {
-    bool top = at_script_top();
+    bool module_top = at_module_top();
+    bool top = at_script_top() || module_top;
     bool flevel = fs->scope == fs->fscope;
     check_decls(stmts, flevel, extra ? *extra : flevel ? fs->params : std::vector<std::u16string>());
     std::vector<Node*> funcs;
@@ -533,6 +537,7 @@ struct Compiler {
       } else if (s->t == N_CLASSDECL) {
         if (!top) emit(OP_INIT_SLOT, declare(s->a->s, V_LET, false));
       } else if (s->t == N_FUNCDECL) {
+        if (module_top) continue;  // made by the module's init function
         funcs.push_back(s);
         if (top) continue;
         Ref outer;
@@ -679,6 +684,7 @@ struct Compiler {
     FuncProto* p = new FuncProto;
     I.link(p, G_CODE);
     p->filename = filename;
+    p->referrer = referrer ? referrer : filename;
     p->name = I.intern(name);
     return p;
   }
@@ -687,7 +693,7 @@ struct Compiler {
   int function(Node* fn, const std::u16string* hint, bool is_expr) {
     FS f;
     f.parent = fs;
-    f.p = new_proto(!fn->s.empty() ? fn->s : hint ? *hint : std::u16string());
+    f.p = new_proto(fn->s == u"%default" ? std::u16string(u"default") : !fn->s.empty() ? fn->s : hint ? *hint : std::u16string());
     FuncProto* p = f.p;
     if (source && fn->src_pos >= 0 && fn->src_end <= static_cast<int>(source->size())) p->source = source, p->src_pos = fn->src_pos, p->src_end = fn->src_end;
     fs->p->protos.push_back(p);
@@ -896,6 +902,91 @@ struct Compiler {
     return f.p;
   }
 
+  // A module: ENV holds one slot per module-level variable (imports included); the two functions reach them as
+  // upvalues, which the linker fills with the module's cells.
+  bool module(Node* root, const Ast& ast, ModuleCode& out) {
+    FS env;
+    env.p = new_proto(u"");
+    env.is_arrow = true;
+    fs = &env;
+    push_scope();
+    env.fscope = env.scope;
+    auto add = [&](const std::u16string& name, VKind kind, std::uint8_t what) {
+      if (env.scope->vars.count(name)) return false;
+      int slot = new_slot(&env, true);
+      env.scope->vars[name] = VarInfo{slot, kind};
+      out.names.push_back(name);
+      out.kinds.push_back(what);
+      return true;
+    };
+    std::vector<std::u16string> imported;
+    for (auto& m : ast.imports) {
+      if (!add(m.local, V_CONST, 2)) fail("Identifier '" + utf16_to_utf8(m.local) + "' has already been declared", m.line);
+      imported.push_back(m.local);
+    }
+    std::vector<std::u16string> vars;
+    for (Node* s : root->k) {
+      collect_vars(s, vars);
+      if (s->t == N_FUNCDECL) vars.push_back(s->a->s);
+    }
+    for (auto& name : vars) {
+      for (auto& i : imported)
+        if (i == name) fail("Identifier '" + utf16_to_utf8(name) + "' has already been declared", root->line);
+      add(name, V_VAR, 0);
+    }
+    for (Node* s : root->k) {
+      std::vector<std::u16string> names;
+      if (s->t == N_VAR && s->op != 'v') {
+        for (Node* d : s->k) pattern_names(d->a, names);
+      } else if (s->t == N_CLASSDECL) {
+        names.push_back(s->a->s);
+      }
+      for (auto& name : names) add(name, s->t == N_VAR && s->op == 'c' ? V_CONST : V_LET, 1);
+    }
+    add(u"%meta", V_VAR, 3);
+    for (auto& e : ast.exports)
+      if (e.request < 0 && !env.scope->vars.count(e.local)) fail("Export '" + utf16_to_utf8(e.local) + "' is not defined in module", e.line);
+    if (!err.empty()) return false;
+
+    FS init;
+    init.parent = &env;
+    init.p = new_proto(u"");
+    init.p->strict = true;
+    init.is_arrow = true;  // no `arguments` of its own
+    fs = &init;
+    push_scope();
+    init.fscope = init.scope;
+    for (Node* s : root->k)
+      if (s->t == N_FUNCDECL) {
+        line = s->line;
+        emit(OP_CLOSURE, function(s->a, nullptr, false));
+        init_ident(s->a->s);
+      }
+    emit(OP_RETURN_UNDEF);
+    finish(init);
+
+    FS f;
+    f.parent = &env;
+    f.p = new_proto(u"");
+    f.p->strict = true;
+    f.p->is_async = ast.has_tla;
+    f.is_arrow = true;
+    f.is_eval = true;  // its declarations are found in ENV, not made anew
+    f.is_module = true;
+    fs = &f;
+    push_scope();
+    f.fscope = f.scope;
+    hoist_vars(root->k);
+    block_decls(root->k, &imported);
+    for (Node* s : root->k) statement(s);
+    emit(OP_RETURN_UNDEF);
+    finish(f);
+    fs = nullptr;
+    out.init = init.p;
+    out.body = f.p;
+    return err.empty();
+  }
+
   FuncProto* script(Node* root, bool strict) {
     FS f;
     f.p = new_proto(u"");
@@ -1014,7 +1105,8 @@ struct Compiler {
         for (Node* d : n->k) {
           line = d->line;
           if (n->op != 'v' && d->a->t == N_IDENT && d->a->s == u"let") return fail("let is disallowed as a lexically bound name", d->line);
-          if (d->b) expr(d->b, d->a->t == N_IDENT ? &d->a->s : nullptr);
+          static const std::u16string kDefault = u"default";  // export default (anonymous): named so
+          if (d->b) expr(d->b, d->a->t != N_IDENT ? nullptr : d->a->s == u"%default" ? &kDefault : &d->a->s);
           else if (n->op == 'v') continue;
           else if (n->op == 'c') return fail("Missing initializer in const declaration", d->line);
           else emit(OP_PUSH_UNDEF);
@@ -2035,6 +2127,18 @@ struct Compiler {
       }
       case N_NEWTARGET: emit(OP_PUSH_NEW_TARGET); break;
       case N_HELPERCALL: {
+        if (n->flags & 2) {  // import(specifier): the importing file is the referrer
+          emit(OP_GET_HELPER, konst(n->s));
+          emit(OP_PUSH_UNDEF);
+          expr(n->k[0]);
+          if (n->k.size() > 1) {
+            expr(n->k[1]);
+            emit(OP_POP);
+          }
+          push_str(utf8_to_utf16(referrer ? *referrer : filename ? *filename : std::string()));
+          emit(OP_CALL, 2);
+          break;
+        }
         emit(OP_GET_HELPER, konst(n->s));
         emit(OP_PUSH_UNDEF);
         for (Node* arg : n->k) expr(arg);
@@ -2287,6 +2391,7 @@ FuncProto* StateImpl::compile_eval(std::string_view src, FuncProto* caller, cons
   }
   Compiler C(*this);
   C.filename = std::make_shared<std::string>("<eval>");
+  C.referrer = caller->referrer;
   C.source = std::make_shared<std::string>(src);
   FuncProto* p = C.eval_code(ast.root, ast.strict, caller, site);
   if (!C.err.empty()) {
@@ -2294,6 +2399,19 @@ FuncProto* StateImpl::compile_eval(std::string_view src, FuncProto* caller, cons
     return nullptr;
   }
   return p;
+}
+
+bool StateImpl::compile_module(std::string_view src, std::string_view filename, Ast& ast, ModuleCode& out) {
+  ParseContext where;
+  where.module = true;
+  parse_program(src, ast, where);
+  std::string name(filename);
+  if (!ast.error.empty()) return throw_error("SyntaxError", "%s (%s:%d)", ast.error.c_str(), name.c_str(), ast.error_line);
+  Compiler C(*this);
+  C.filename = std::make_shared<std::string>(name);
+  C.source = std::make_shared<std::string>(src);
+  if (!C.module(ast.root, ast, out)) return throw_error("SyntaxError", "%s (%s:%d)", C.err.c_str(), name.c_str(), C.err_line);
+  return true;
 }
 
 FuncProto* StateImpl::compile(std::string_view src, std::string_view filename) {

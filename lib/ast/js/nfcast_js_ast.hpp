@@ -75,8 +75,26 @@ struct Node {
   std::vector<std::u16string> strs;  // N_TEMPLATE: the text between the substitutions (k)
 };
 
+// A module's imports and exports (nfcast_js_module.cpp links them).
+struct ModuleImport {
+  std::u16string local, name;  // name "*": the module's namespace
+  int request = 0;             // index in Ast::requests
+  int line = 0;
+};
+struct ModuleExport {
+  std::u16string exported;  // empty: export * from
+  std::u16string local;     // a binding of this module, or
+  std::u16string name;      // the name in module REQUEST ("*": its namespace)
+  int request = -1;
+  int line = 0;
+};
+
 struct Ast {
   std::vector<std::unique_ptr<Node>> nodes;
+  bool is_module = false, has_tla = false;  // has_tla: the module's body awaits at its top level
+  std::vector<std::u16string> requests;
+  std::vector<ModuleImport> imports;
+  std::vector<ModuleExport> exports;
   Node* root = nullptr;  // N_BLOCK
   bool strict = false;
   std::string error;  // empty when the parse worked
@@ -88,6 +106,7 @@ struct ParseContext {
   bool strict = false;      // the code around a direct eval is strict
   bool in_function = false; // new.target is allowed
   bool super_prop = false;  // super.x is allowed
+  bool module = false;      // module code: strict, import and export declarations, await at the top level
 };
 
 void parse_program(std::string_view src, Ast& ast, const ParseContext& where = ParseContext());

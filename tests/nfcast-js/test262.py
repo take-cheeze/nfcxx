@@ -47,22 +47,22 @@ def run_one(args):
     rel = os.path.relpath(path, os.path.join(root, 'test'))
     if re.search(r'\$262\.(createRealm|agent|IsHTMLDDA|AbstractModuleSource)', src) or 'CanBlockIsFalse' in flags or 'CanBlockIsTrue' in flags:
         return rel, 'unmeasurable', '$262'  # the driver's $262 has no other realms or agents
-    if 'module' in flags:
-        return rel, 'fail', 'module'
+    module = 'module' in flags
     harness = []
     if 'raw' not in flags:
         names = ['assert.js', 'sta.js'] + (['doneprintHandle.js'] if 'async' in flags else []) + meta['includes']
         for n in names:
             with open(os.path.join(root, 'harness', n), encoding='utf-8') as f:
                 harness.append(f.read())
-    modes = [False] if 'noStrict' in flags or 'raw' in flags else [True] if 'onlyStrict' in flags else [False, True]
+    modes = [False] if 'noStrict' in flags or 'raw' in flags or module else [True] if 'onlyStrict' in flags else [False, True]
     for strict in modes:
-        text = ('"use strict";\n' if strict else '') + '\n'.join(harness) + '\n' + src
+        # A module test: the harness as a script, then the file itself as a module (its imports are relative to it).
+        text = ('"use strict";\n' if strict else '') + '\n'.join(harness) + '\n' + ('' if module else src)
         fd, name = tempfile.mkstemp(suffix='.js', dir=tmpdir)
         with os.fdopen(fd, 'w', encoding='utf-8', errors='surrogatepass') as f:
             f.write(text)
         try:
-            p = subprocess.run([driver, name], capture_output=True, timeout=timeout, preexec_fn=limit_memory)
+            p = subprocess.run([driver, name] + (['--module', path] if module else ['--as', path]), capture_output=True, timeout=timeout, preexec_fn=limit_memory)
         except subprocess.TimeoutExpired:
             return rel, 'fail', 'timeout'
         finally:

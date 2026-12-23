@@ -21,7 +21,7 @@ nfcast::js::Result r = S.exec("[1, 2, 3].map(x => add(x, 10)).join()", "main.js"
 ```
 
 **Not a QuickJS replacement yet**: see "What is missing" and "The way to mruby-mvjs" below. On test262 (revision
-`2d7b22ad5277`, each file in sloppy and strict mode) it passes 40,629 of 54,110 files (75.1%), where the quickjs-ng that
+`2d7b22ad5277`, each file in sloppy and strict mode) it passes 42,063 of 54,110 files (77.7%, with naraku's tables built in), where the quickjs-ng that
 rpg-maker-clone pins passes 83.2%; `tests/nfcast-js/test262.py` measures it.
 
 ## Layout
@@ -41,6 +41,8 @@ rpg-maker-clone pins passes 83.2%; `tests/nfcast-js/test262.py` measures it.
 | `nfcast_js_typed.cpp` | ArrayBuffer, the typed arrays, DataView |
 | `nfcast_js_date.cpp` | Date |
 | `nfcast_js_proxy.cpp` | Proxy: where the object model hands an operation to a handler's trap |
+| `nfcast_js_unicode.cpp`, `nfcast_js_unicode_names.inc` | the code points of `\p{...}`: naraku's tables, under the names ECMA-262 allows |
+| `nfcast_js_module.cpp` | modules: loading through the host, linking imports to the exporters' cells, namespace objects |
 | `nfcast_js_bigint.cpp` | BigInt: the arithmetic on 32-bit limbs, the conversions, the `BigInt` function |
 
 Tests: `tests/nfcast-js/run.sh` (below). `NFCAST_JS_DIS=1` prints the bytecode of every compiled function on stderr.
@@ -114,12 +116,28 @@ the caller's `this`. Any other callee is an ordinary call (an indirect eval runs
 A `with` statement keeps its object in a hidden variable; inside it, a name that is not declared nearer is compiled to a
 test of the object (and of its `Symbol.unscopables`) before the ordinary access.
 
+### Modules
+
+A module compiles to two functions over one set of **cells**, one per module-level variable: `init` makes the
+top-level function declarations when the module is linked (so a cycle can call them before either body ran), `body` is
+the rest, an async function when it awaits at the top level. An import is not a copy: the linker puts the exporting
+module's own cell in the importer's function, which is what makes the binding live. The order of evaluation, with
+top-level `await`, is the specification's algorithm written in the prelude (`modEvaluate`); a namespace object is a
+Proxy over the cells. The host gives the sources through `State::module_loader`, and modules stay loaded for the
+State's life.
+
 ### Regular expressions
 
 A pattern is compiled to a small program for a backtracking matcher with an explicit backtrack stack (only a lookaround
 nests a run), so a long match does not use the C stack. A lookbehind is compiled right to left. `RegExp.prototype.exec` and
 the flag getters are native; `test`, `flags`, `toString` and the `Symbol.match` / `matchAll` / `replace` / `search` /
 `split` methods are the specification's algorithms in the prelude, and the String methods dispatch to them.
+
+`\p{...}` takes its code points from **naraku** (`3rd/naraku`, Unicode 18): `-DNFCAST_JS_NARAKU -I 3rd/naraku` compiles
+naraku's generated range tables into `nfcast_js_unicode.cpp`, and without the define a property escape is a
+`SyntaxError` saying so (rpg-maker-clone checks nfcxx out without naraku). Only the tables are used, not naraku's
+matcher, whose syntax is Ruby's. A class's ranges are sorted and merged when the expression is compiled, so membership
+is a binary search.
 
 ## Values and the heap
 
@@ -142,6 +160,7 @@ run (JavaScript called from C) does not collect. A host that keeps a value acros
   host natives), object and array literals (shorthand, computed keys, methods, accessors, spread, `__proto__`), template
   literals and tagged templates, regular expression literals, destructuring (declarations, parameters, assignments,
   defaults, rest), spread calls, every operator including `**`, `??`, `?.` and the logical assignments, `new.target`,
+  modules (`import` / `export` with live bindings and cycles, top-level `await`, `import()`, `import.meta`),
   `for` / `for-in` / `for-of` / `while` / `do`, labels, `switch`, `try` / `catch` / `finally`, `with`, direct `eval`, `using` and
   `await using` declarations, automatic semicolon insertion,
   sloppy and strict code (a write that cannot be made throws in strict code).
@@ -158,9 +177,11 @@ run (JavaScript called from C) does not collect. A host that keeps a value acros
 
 Each of these is a `SyntaxError` naming it, or an absent global, not a silent difference:
 
-- Modules (`import` / `export`, dynamic `import()`).
+- In modules: import attributes are read and ignored (no JSON, text or bytes modules), and there is no `import defer`
+  or `import source`.
 - Atomics, Temporal, Intl, `String.prototype.normalize`.
-- In regular expressions: Unicode property escapes (`\p{...}`), the `v` flag, inline modifiers, duplicate group names.
+- In regular expressions: the `v` flag, inline modifiers, duplicate group names. Unicode property escapes (`\p{...}`)
+  are there only in a build with naraku's tables (below); `Bidi_Mirrored` and `Changes_When_NFKC_Casefolded` never.
 - Some early errors: the common ones are checked (redeclarations, strict-mode names and literals, parameter lists,
   class member rules, labels, misplaced `super` / `new.target` / `yield` / `await`), the rarer ones are not, so some
   code the specification rejects at parse time is accepted.
@@ -203,7 +224,7 @@ And these differ from the specification on purpose or for now:
 | `JS_IsException`, `JS_GetException` | `Result::status`, `exc_type`, `message`, `stack`; `take_error` after a failed `get` / `set` |
 | `JS_DupValue` / `JS_FreeValue` (reference counts) | nothing per value; `pin` / `Ref` for what the host keeps across a run |
 | `JS_GetArrayBuffer`, `JS_GetTypedArrayBuffer`, `JS_NewArrayBufferCopy` | `buffer_bytes` (the bytes of a buffer or view, and its element size), `array_buffer` |
-| `JS_Eval(..., JS_EVAL_TYPE_MODULE)`, `JS_SetModuleLoaderFunc` | not yet (modules) |
+| `JS_Eval(..., JS_EVAL_TYPE_MODULE)`, `JS_SetModuleLoaderFunc` | `exec_module(specifier)`, `module_loader` (source and cache name for a specifier and its referrer) |
 | `JS_ExecutePendingJob` | `exec` and `call` drain the job queue before they return; `run_jobs` |
 
 A host object (`State::host_object` with a `HostClass`) carries a data pointer with `trace` and `finalize` hooks; its
@@ -212,13 +233,12 @@ properties are ordinary ones.
 ## The way to mruby-mvjs
 
 Regular expressions, typed arrays with the host's view of their bytes, promises with `async` / `await`, generators, Date
-and direct `eval` over the caller's scope (damage formulas read locals such as `a`, `b`, `v`) are in. What the engine's own shims and the MV / MZ runtime still need, in order:
+and direct `eval` over the caller's scope (damage formulas read locals such as `a`, `b`, `v`) are in. Modules are in too. What is left:
 
-1. Modules for MZ's loader.
-2. A build of `mruby-mvjs` against nfcast-js behind a switch, compared frame by frame with the QuickJS build. No MV or MZ
+1. A build of `mruby-mvjs` against nfcast-js behind a switch, compared frame by frame with the QuickJS build. No MV or MZ
    core script has been run on nfcast-js yet.
 
-For test262 the largest remaining groups are modules and Unicode property escapes; the
+For test262 what remains is a long tail (the `v` flag, Atomics, the newer import forms, typed-array corners); the
 14% of the suite that is Temporal and Intl is out of scope (QuickJS does not pass it either).
 
 ## Tests
@@ -231,11 +251,13 @@ For test262 the largest remaining groups are modules and Unicode property escape
   their closing, generators, promises and async functions, async generators, regular expressions, typed arrays, JSON,
   errors, and the idioms of MV's `rpg_*.js` (`mv_style.js`). Each program runs twice: as is, and with a collection at every
   safe point;
+- runs `tests/nfcast-js/modules/main.mjs` as a module (a cycle, re-exports, a namespace, top-level `await`, `import()`),
+  and, when naraku's tables are built in, `tests/nfcast-js/unicode/property_escapes.js`;
 - runs `host.cpp`: natives and their errors, values both ways, the host calling JavaScript and a native calling back, native
   superclasses, host objects, pinned values, promise jobs, buffers shared with the host, the limits.
 
 `tests/nfcast-js/test262.py DRIVER TEST262_DIR` scores the driver on a test262 checkout (not vendored, so not part of
-`run.sh`): every file in sloppy and strict mode, a summary per directory and each file's verdict.
+`run.sh`): every file in sloppy and strict mode (a module once, as a module), a summary per directory and each file's verdict.
 
 `NFCAST_JS_SANITIZE=1` builds with ASan and UBSan; `NFCAST_JS_FLAGS=-m32` checks 32-bit pointers, and
-`NFCAST_JS_FLAGS="-fno-exceptions -fno-rtti"` the embedded targets' flags (`.github/workflows/nfcast-js.yml` runs all four).
+`NFCAST_JS_FLAGS="-fno-exceptions -fno-rtti"` the embedded targets' flags (`.github/workflows/nfcast-js.yml` runs all four, and once more with naraku checked out).

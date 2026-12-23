@@ -136,6 +136,12 @@ struct State {
   // must be pinned: a collection may run.
   Result exec(std::string_view src, std::string_view filename = "<script>");
   Result call(Value fn, Value this_val, const std::vector<Value>& args);
+  // Loads, links and evaluates the module SPECIFIER names (as imported from REFERRER) and what it imports, through
+  // module_loader; jobs run before it returns. An error is the module's, or the first of a failed load.
+  Result exec_module(const std::string& specifier, const std::string& referrer = "");
+  // Gives the source of a module and the NAME it is cached under (the referrer of its own imports); false when there is
+  // none. Without a loader every import fails.
+  std::function<bool(const std::string& specifier, const std::string& referrer, std::string& name, std::string& source)> module_loader;
   Result construct(Value fn, const std::vector<Value>& args);
   // Runs the promise jobs that are queued (exec and call do it before they return).
   void run_jobs();

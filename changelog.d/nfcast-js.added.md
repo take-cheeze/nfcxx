@@ -5,4 +5,4 @@
   members, generators, `async` / `await`, async generators, destructuring, templates, regular expressions (a backtracking
   matcher of its own), Promise, typed arrays and DataView, Map / Set / Symbol / Reflect / JSON, a host API for natives, host
   objects, buffers and pinned values. Not yet: modules, Proxy, BigInt, the rarer early errors; the weak collections hold their keys strongly. `tests/nfcast-js/run.sh` compares 23 programs with Node.js 22 and checks the host API (also
-  32-bit and under the sanitizers); `tests/nfcast-js/test262.py` scores it on test262: 40,629 of 54,110 files (75.1%).
+  32-bit and under the sanitizers); `tests/nfcast-js/test262.py` scores it on test262: 42,063 of 54,110 files (77.7%).

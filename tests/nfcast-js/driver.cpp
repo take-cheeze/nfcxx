@@ -8,10 +8,26 @@
 
 #include "nfcast_js.hpp"
 
+static bool read_file(const std::string& path, std::string& out) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return false;
+  std::stringstream ss;
+  ss << in.rdbuf();
+  out = ss.str();
+  return true;
+}
+
+// FILE.js [--as NAME] [--module PATH]: runs FILE.js as a script under NAME (what its import() calls are relative to),
+// then PATH as a module. A module specifier is a path relative to the importing file.
 int main(int argc, char** argv) {
   if (argc < 2) {
-    fprintf(stderr, "usage: %s FILE.js\n", argv[0]);
+    fprintf(stderr, "usage: %s FILE.js [--as NAME] [--module PATH]\n", argv[0]);
     return 2;
+  }
+  std::string as = argv[1], module;
+  for (int i = 2; i + 1 < argc; i += 2) {
+    if (std::string(argv[i]) == "--as") as = argv[i + 1];
+    else if (std::string(argv[i]) == "--module") module = argv[i + 1];
   }
   std::ifstream in(argv[1], std::ios::binary);
   if (!in) {
@@ -42,7 +58,17 @@ int main(int argc, char** argv) {
   S.set(host, "gc", S.native("gc", [](State&, const CallArgs&, void*) { return NRes::ret(); }));
   const char* stress = getenv("NFCAST_JS_GC_STRESS");
   S.gc_stress = stress && *stress == '1';
-  nfcast::js::Result r = S.exec(ss.str(), argv[1]);
+  S.module_loader = [](const std::string& specifier, const std::string& referrer, std::string& name, std::string& source) {
+    std::string dir = referrer.substr(0, referrer.rfind('/') == std::string::npos ? 0 : referrer.rfind('/') + 1);
+    std::string path = specifier.empty() || specifier[0] == '/' ? specifier : dir + specifier;
+    char* real = realpath(path.c_str(), nullptr);
+    if (!real) return false;
+    name = real;
+    free(real);
+    return read_file(name, source);
+  };
+  nfcast::js::Result r = S.exec(ss.str(), as);
+  if (r.status != nfcast::js::Result::Error && !module.empty()) r = S.exec_module(module);
   fflush(stdout);
   if (r.status == nfcast::js::Result::Error) {
     fprintf(stderr, "Uncaught %s%s%s\n%s\n", r.exc_type.c_str(), r.exc_type.empty() ? "" : ": ", r.message.c_str(), r.stack.c_str());

@@ -286,6 +286,7 @@ void StateImpl::collect() {
   mark_obj(typed_proto);
   mark_obj(dataview_proto);
   for (Object* o : typed_protos) mark_obj(o);
+  mark_modules();
   while (!mark_stack.empty()) {
     GcObj* o = mark_stack.back();
     mark_stack.pop_back();

@@ -2976,6 +2976,134 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     return { proxy: p, revoke: [() => { G.pxRevoke(p); }][0] };
   } }.revocable);
 
+  // ---- Modules: namespace objects, the order of evaluation (with top-level await), import() ----
+  G.makeNamespace = function (names, get) {
+    var target = Object.create(null);
+    for (var i = 0; i < names.length; i++) Object.defineProperty(target, names[i], { value: undefined, writable: true, enumerable: true, configurable: false });
+    Object.defineProperty(target, Symbol.toStringTag, { value: 'Module' });
+    Object.preventExtensions(target);
+    function has(k) { return typeof k === 'string' && names.indexOf(k) >= 0; }
+    return new Proxy(target, {
+      get: function (t, k) { return has(k) ? get(k) : t[k]; },
+      getOwnPropertyDescriptor: function (t, k) {
+        if (!has(k)) return Reflect.getOwnPropertyDescriptor(t, k);
+        return { value: get(k), writable: true, enumerable: true, configurable: false };
+      },
+      set: function () { return false; },
+      defineProperty: function (t, k, d) {
+        if (typeof k === 'symbol') return Reflect.defineProperty(t, k, d);
+        if (!has(k)) return false;
+        var cur = get(k);
+        if (d.configurable === true || d.enumerable === false || 'get' in d || 'set' in d || d.writable === false) return false;
+        return 'value' in d ? Object.is(d.value, cur) : true;
+      },
+      deleteProperty: function (t, k) { return typeof k === 'symbol' ? Reflect.deleteProperty(t, k) : !has(k); }
+    });
+  };
+  // A module record (made by modLoad) is { deps, async, run, ns }; the fields below are the specification's
+  // (InnerModuleEvaluation and the async module execution steps). A status of undefined is "linked".
+  var asyncOrder = 0;
+  function modInner(m, stack, index) {
+    if (m.status === 'evaluating-async' || m.status === 'evaluated') { if (m.hasError) throw m.error; return index; }
+    if (m.status === 'evaluating') return index;
+    m.status = 'evaluating';
+    m.dfsIndex = m.dfsAncestor = index++;
+    m.pending = 0;
+    m.asyncParents = [];
+    stack.push(m);
+    for (var i = 0; i < m.deps.length; i++) {
+      var req = m.deps[i];
+      index = modInner(req, stack, index);
+      if (req.status === 'evaluating') { if (req.dfsAncestor < m.dfsAncestor) m.dfsAncestor = req.dfsAncestor; }
+      else { req = req.cycleRoot; if (req.hasError) throw req.error; }
+      if (typeof req.order === 'number') { m.pending++; req.asyncParents.push(m); }
+    }
+    if (m.pending > 0 || m.async) {
+      m.order = asyncOrder++;
+      if (m.pending === 0) modRunAsync(m);
+    } else {
+      m.run();
+    }
+    if (m.dfsAncestor === m.dfsIndex) {
+      for (;;) {
+        var done = stack.pop();
+        done.status = done.order === undefined ? 'evaluated' : 'evaluating-async';
+        done.cycleRoot = m;
+        if (done === m) break;
+      }
+    }
+    return index;
+  }
+  function modRunAsync(m) {
+    var p;
+    try { p = Promise.resolve(m.run()); } catch (e) { p = Promise.reject(e); }
+    p.then(function () { modFulfilled(m); }, function (e) { modRejected(m, e); });
+  }
+  function modGather(m, list) {
+    for (var i = 0; i < m.asyncParents.length; i++) {
+      var p = m.asyncParents[i];
+      if (list.indexOf(p) >= 0 || p.cycleRoot.hasError) continue;
+      if (--p.pending === 0) { list.push(p); if (!p.async) modGather(p, list); }
+    }
+  }
+  function modFulfilled(m) {
+    if (m.status === 'evaluated') return;
+    m.order = 'done';
+    m.status = 'evaluated';
+    if (m.cap) m.cap[1](undefined);
+    var list = [];
+    modGather(m, list);
+    list.sort(function (x, y) { return x.order - y.order; });
+    for (var i = 0; i < list.length; i++) {
+      var p = list[i];
+      if (p.status === 'evaluated') continue;
+      if (p.async) { modRunAsync(p); continue; }
+      try { p.run(); } catch (e) { modRejected(p, e); continue; }
+      p.order = 'done';
+      p.status = 'evaluated';
+      if (p.cap) p.cap[1](undefined);
+    }
+  }
+  function modRejected(m, e) {
+    if (m.status === 'evaluated') return;
+    m.hasError = true;
+    m.error = e;
+    m.status = 'evaluated';
+    m.order = 'done';
+    for (var i = 0; i < m.asyncParents.length; i++) modRejected(m.asyncParents[i], e);
+    if (m.cap) m.cap[2](e);
+  }
+  // Evaluates a linked module and what it imports: a promise for its completion.
+  G.modEvaluate = function (m) {
+    if (m.status === 'evaluating-async' || m.status === 'evaluated') m = m.cycleRoot;
+    if (m.cap) return m.cap[0];
+    var stack = [], cap = G.promiseCap();
+    m.cap = cap;
+    try {
+      modInner(m, stack, 0);
+    } catch (e) {
+      for (var i = 0; i < stack.length; i++) { stack[i].status = 'evaluated'; stack[i].hasError = true; stack[i].error = e; stack[i].cycleRoot = stack[i]; }
+      cap[2](e);
+      return cap[0];
+    }
+    if (m.order === undefined) cap[1](undefined);
+    return cap[0];
+  };
+  G.modMain = function (spec, referrer) {
+    var st = { failed: false, error: undefined };
+    G.modEvaluate(G.modLoad(spec, referrer)).then(undefined, function (e) { st.failed = true; st.error = e; });
+    return st;
+  };
+  G.dynImport = function (spec, referrer) {
+    var cap = G.promiseCap();
+    try { spec = String(spec); } catch (e) { cap[2](e); return cap[0]; }
+    Promise.resolve().then(function () {
+      var m = G.modLoad(spec, referrer);
+      return G.modEvaluate(m).then(function () { return m.ns(); });
+    }).then(cap[1], cap[2]);
+    return cap[0];
+  };
+
   // Iterator.prototype is %IteratorPrototype%; its constructor and toStringTag are accessors (web compatibility).
   Object.defineProperty(Iterator, 'prototype', { writable: false });
   function weirdAccessor(key, value, what) {
@@ -3278,6 +3406,7 @@ void StateImpl::init_lib() {
   Value prelude_args[3] = {ov(new_native("def", prelude_def, 3)), ov(generics), ov(new_native("enqueue", prelude_enqueue, 1))};
   init_lib_proxy(*this);
   init_lib_bigint(*this);
+  init_lib_module(*this);
   if (!run_source(*this, kPrelude, "<prelude>", installer) || !call(installer, Value(), prelude_args, 3, ignored)) {
     Result r = error_result();
     fprintf(stderr, "nfcast-js: the prelude failed: %s: %s\n%s\n", r.exc_type.c_str(), r.message.c_str(), r.stack.c_str());

@@ -40,3 +40,7 @@ jobs:
           NFCAST_JS_FLAGS=-m32 tests/nfcast-js/run.sh
       - name: AddressSanitizer and UndefinedBehaviorSanitizer
         run: NFCAST_JS_SANITIZE=1 tests/nfcast-js/run.sh
+      - name: With naraku's Unicode tables (the property escapes of regular expressions)
+        run: |
+          git submodule update --init --depth 1 3rd/naraku
+          tests/nfcast-js/run.sh
