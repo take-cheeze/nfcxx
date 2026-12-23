@@ -17,7 +17,8 @@ compiler is `build/mruby-tool/out/host/mrbc/bin/mrbc`, built by the same ninja r
 | `tools/mrbbc/mrb_opcodes.inc` | The opcode table: `OPCODE(name, format)` for the 119 opcodes of `include/mruby/ops.h`, in enum order. |
 | `tools/mrbbc/mrb_rite.hpp`, `mrb_rite.cpp` | The RITE 04.00 reader (`read_module`) and the instruction decoder (`decode_iseq`). |
 | `tools/mrbbc/mrbbc_dump.cpp` | Prints the ireps, pools, symbols, locals and instructions of a RITE file. |
-| `tools/mrbbc/mrb_lower.hpp`, `mrb_lower.cpp` | The lowering of the root irep to IR text. |
+| `tools/mrbbc/mrb_lower.hpp`, `mrb_lower.cpp` | The lowering of the root irep to IR text. `mrb_lower.cpp` is one translation unit that includes its four parts in place: `mrb_lower_passes.hpp` (the whole-program passes), `mrb_lower_send.hpp` (the lowering of a send), `mrb_lower_plans.hpp` (the facts and plans of one function) and `mrb_lower_insn.hpp` (`lower_insn` and `lower_irep`). |
+| `tools/common/pathb_text.hpp` | The string escape of IR text (`ir_escape`), shared with the other producers. |
 | `tools/mrbbc/mrbbc_lower_main.cpp` | `mrbbc_lower program.rite > program.ir`. |
 | `tests/mrbbc/runtime/mrbrt.{h,c}`, `driver.c` | The runtime: the tagged value, heap strings, arrays and symbols, the operators, indexing, the SEND0 methods, the classes and objects of the program, the blocks and breaks, the inspect printer, error exits, the program's entry point. |
 | `tests/mrbbc/corpus/*.rb` | Programs for the reader suite. |
@@ -1705,7 +1706,7 @@ The collector marks every register of every registered frame, so a register the 
 object alive until the register is written: a large Array in a local that the rest of the method does not use survives
 every collection of a long loop after it, and in `a = build; t += a.size; b = build` the first result is still reachable
 while the second is built. MMC (miura1729's mruby compiler) gives its collector a per-call-site table of the live slots
-(gctab). mrbbc instead stores nil into the dead registers (`live_clears` in `mrb_lower.cpp`), which needs no change to the
+(gctab). mrbbc instead stores nil into the dead registers (`live_clears` in `mrb_lower_plans.hpp`), which needs no change to the
 runtime, the frame record or the marker:
 
 - Liveness is computed per instruction over the bytecode CFG (backward, to a fixed point): `reg_use` lists the registers
@@ -1774,7 +1775,7 @@ give `nil`, a Symbol or `0`.
 
 #### Type facts
 
-The JIT's guards recorded once, ahead of time (`type_facts` in `mrb_lower.cpp`). A forward dataflow over each function's
+The JIT's guards recorded once, ahead of time (`type_facts` in `mrb_lower_plans.hpp`). A forward dataflow over each function's
 bytecode, iterated to a fixpoint, gives for each instruction the registers whose kind of value is proved on every path
 that reaches it: a small integer (the layout's unboxed one), an Integer (small, boxed or a Bignum) or a Float. At a join
 two facts meet: a small integer and an Integer give an Integer, other different kinds give nothing. Unlike KnownInts, the
@@ -1834,9 +1835,9 @@ MMC generates each method once per tuple of argument types. mrbbc lowered each m
 body nothing was known of a parameter: every operator on one tested for a small integer and a Float at run time, and
 Mandelbrot's `2.0 * x / size` was not proved a Float because `size` is a parameter. Now a method can also have
 specialized entries, `mrb_m<n>_t<k>`. Each is the same body lowered again, with the type facts of its parameters seeded.
-A call site whose arguments' facts are proved calls the matching entry. The code is in `mrb_lower.cpp` (`spec_site`,
-`spec_call`, `spec_body`, `spec_hot`, `spec_useful`, `spec_loops`, `spec_lower_entries`, and the `seed` of
-`type_facts`).
+A call site whose arguments' facts are proved calls the matching entry. The code is in `mrb_lower_plans.hpp` (`spec_site`,
+`spec_call`, `spec_body`, `spec_hot`, `spec_useful`, `spec_loops`, and the `seed` of
+`type_facts`) and `mrb_lower.cpp` (`spec_lower_entries`).
 
 **The facts.** At a `SEND` or `SSEND` with 1 to 14 positional arguments and no keywords, the type facts give the kinds of
 `R[a+1] .. R[a+n]` (a small integer, an Integer or a Float; `spec_site`). An entry seeds them as the facts of `R1 .. Rn`
@@ -1915,7 +1916,7 @@ Not done:
 
 An entry `mrb_m<n>_t<k>` whose fact for a parameter is a Float now takes the double, not a box, and keeps the parameter
 as an unboxed Float local (`flt_local`). A caller that holds the argument unboxed passes the raw double and makes no box.
-The code is in `mrb_lower.cpp`: `spec_farg_param`, `spec_farg_pure`, `spec_farg_site`, `spec_farg_prelude`,
+The code is in `mrb_lower_plans.hpp`: `spec_farg_param`, `spec_farg_pure`, `spec_farg_site`, `spec_farg_prelude`,
 `spec_farg_call`, `spec_farg_fallback`, `spec_farg_take`, `spec_farg_materialize` and `spec_farg_leave`. Each hooks
 in with a line or two: in `lower_irep`, its `unboxed_reader`, its `materialize` and the `SEND`; in
 `emit_method_branches`; and in `root_frame`.
@@ -1961,7 +1962,7 @@ Redefinition, `define_method`, `send`, `method_missing` and `super` all reach th
 **Cheaper calls.**
 
 - The send cache's inline hit (`emit_find_ic`) read stale offsets after `SendIC` gained `argc1` and `kw`, so it never
-  hit, and every send called `mrbbc_find_ic`. The offsets are fixed, and `mrbrt.c` asserts the layout (`send_ic_layout`).
+  hit, and every send called `mrbbc_find_ic`. The offsets are fixed, and `mrbrt.c` asserts the layout (`send_ic_offsets`).
 - `spec_call` takes an entry only for a send with no keywords and with the body's count of required parameters. An
   entry therefore binds its frame without testing the count or the keyword flag, and without the
   `mrbbc_method_enter_bind` path (`spec_bind` in `root_frame`).
@@ -2372,8 +2373,8 @@ Not done (calls with a receiver and parameters passed on are in the next section
 
 #### Array arguments passed on and calls with a receiver
 
-The previous section's request now also comes from two more places. The code is in `mrb_lower.cpp` (`vargs_sites`,
-`vargs_pass`, `vargs_pass_check`, `vargs_passed_args`, `emit_vargs_make`, `vargs_send_begin`, `vargs_send_end`) and in
+The previous section's request now also comes from two more places. The code is in `mrb_lower_plans.hpp` (`vargs_sites`,
+`vargs_pass`, `vargs_pass_check`, `vargs_passed_args`, `vargs_send_begin`, `vargs_send_end`), `mrb_lower_passes.hpp` (`emit_vargs_make`) and in
 `mrbrt.c` (`mrbbc_vargs_pass`, `mrbbc_vargs_make`).
 
 **Calls with a receiver.** `vargs_sites` takes a blockless `SEND` as it takes an `SSEND`: `obj.dist([i, 1], [2, i])`,
@@ -2430,7 +2431,7 @@ passing above.
 
 `f = ->(x) { x * k }; t += f.(i)` in a loop body made a new Proc (a `Clo` of about 300 bytes, zeroed) on every round.
 The Proc of the previous round is dead by then, and the site now remakes it in place. The code is `clo_reuse_sites` in
-`mrb_lower.cpp` and `mrbbc_clo_recycle` in `mrbrt.c`.
+`mrb_lower_plans.hpp` and `mrbbc_clo_recycle` in `mrbrt.c`.
 
 **The proof** (`clo_reuse_sites`, per function). A `LAMBDA` site qualifies when it writes a local L and every read of L
 in the function is `MOVE t L` to a temporary t that is the receiver of a blockless `SEND` of `call`, `lambda?`, `arity`
@@ -2475,7 +2476,7 @@ Not done:
 MMC allocates an object that does not leave its frame on the stack. mrbbc cannot do that, because the open world may
 still see the object: `object_id`, `dup`, `freeze`, `instance_variable_get`, a redefined method, `method_missing`.
 Instead it **reuses** an instance once the lowering has proved it dead, and it checks at run time everything the
-lowering cannot prove. The code is in `mrb_lower.cpp` (`simple_init`, `esc_flow`, `esc_prepare`, `esc_plan`,
+lowering cannot prove. The code is in `mrb_lower_plans.hpp` (`simple_init`, `esc_flow`, `esc_prepare`, `esc_plan`,
 `esc_send_hook`, `esc_new_fast`, `esc_sinit_data`) and in `mrbrt.c` (`mrbbc_new_simple`, `mrbbc_obj_dead`,
 `mrbbc_esc_ret`, `mrbbc_esc_take`, `mrbbc_esc_epoch`, `mrbbc_esc_bump`).
 
@@ -2560,7 +2561,7 @@ The pools of "Objects that do not escape" reuse a dead instance, but each `C.new
 `new_simple` and gives an instance at a new address each time, so the inline caches of the instance variables and of the
 sends (keyed by the object's address) miss at nearly every read. A `new` whose instance does not leave the method is now
 made in a slot of the method's C frame (MMC's stack allocation), and it moves to the heap at the first use that might keep
-it. The code is in `mrb_lower.cpp` (`stk_sealed_of`, `stk_safe`, `stk_prepare`, `stk_plan`, `stk_pre`, `stk_send_hook`,
+it. The code is in `mrb_lower_plans.hpp` (`stk_sealed_of`, `stk_safe`, `stk_prepare`, `stk_plan`, `stk_pre`, `stk_send_hook`,
 `stk_post`, `stk_new_rec`) and in `mrbrt.c` (`mrbbc_new_stack`, `mrbbc_new_stack_flt`, `mrbbc_stk_escape`,
 `mrbbc_stk_fix`, `mrbbc_stk_counter`).
 
@@ -2676,7 +2677,7 @@ Not done:
 so "Objects kept on the stack" could not keep it (its sites are news of the frame itself), and the pools reused it at a new
 address each time, so the inline caches missed. MMC bump-allocates such objects in the frame of the caller one or two levels
 up. mrbbc now lets the caller hand its slot down: the callee's last new fills the caller's slot. The code is in
-`mrb_lower.cpp` (`sret_body_news`, `sret_prepare`, `sret_target`, `sret_site`, `sret_setup`, `sret_ask`, and three lines in
+`mrb_lower_plans.hpp` (`sret_body_news`, `sret_prepare`, `sret_target`, `sret_site`, `sret_setup`, `sret_ask`, and three lines in
 `stk_prepare`, `stk_plan` and `stk_new_rec`) and in `mrbrt.c` (`mrbbc_sret_ask`, `mrbbc_sret_take`, and
 `mrbbc_new_stack` with a NULL slot).
 
@@ -2739,7 +2740,7 @@ A *sealed* body ("Objects kept on the stack") could pass a parameter only to an 
 r` with `def dist2(o) = dx(o) * dx(o) + ...` let it out, and its caller made heap objects. A sealed body may now pass a
 parameter on to a guarded call, at any position (self and the arguments), when some method of the call's name keeps it: an
 accessor when it is only the receiver, or a body sealed at every position the call passes one at. The code is in
-`mrb_lower.cpp` (`stk_deep_bad`, `stk_deep_sealed`, `stk_deep_callees`, and two lines of `stk_plan`).
+`mrb_lower_plans.hpp` (`stk_deep_bad`, `stk_deep_sealed`, `stk_deep_callees`, and two lines of `stk_plan`).
 
 - The sealed positions are a greatest fixpoint (`stk_deep_sealed`): every analyzed body starts sealed at all its parameters,
   and `stk_sealed_of` drops a position when a call passes it to a name no method of which keeps it (`stk_deep_bad`), until
@@ -2770,7 +2771,7 @@ callee that returns another producer's result, and the news of blocks and of the
 
 `def +(o) = V.new(@x + o.x, @y + o.y)` called as `a + b` is `ADD`, whose slow path was the runtime's: `mrbbc_binop` found
 the method (`obj_op`, `user_method`) and called it, so `esc_flow` counted the operator as a use that lets both operands out,
-and its result was a heap object. The code is in `mrb_lower.cpp` (`opsend_name`, `opsend_prepare`, `opsend_esc_call`,
+and its result was a heap object. The code is in `mrb_lower_plans.hpp` and `mrb_lower.cpp` (`opsend_name`, `opsend_prepare`, `opsend_esc_call`,
 `opsend_begin`, `opsend_call`, and a line each in `esc_prepare`, `esc_flow`, `call_binop` and the operators' case) and in
 `mrbrt.c` (`mrbbc_find_op`).
 
@@ -2924,7 +2925,7 @@ frozen bit. On the bench programs (valgrind, layout 8), the pairs-and-minimums l
 
 The JIT's varargs idea (miura1729's survey: "a `*args` that holds one element is kept in a register, and `OP_ENTER` is
 rewritten"), made static. `mrbbc_bind` makes a new Array for a method's `*a` at every call. For a body that only indexes
-the rest, asks its size or passes it on in a splat call, `vrest_plan` (`mrb_lower.cpp`) leaves the Array out:
+the rest, asks its size or passes it on in a splat call, `vrest_plan` (`mrb_lower_plans.hpp`) leaves the Array out:
 
 - `mrbbc_vrest_bind` binds the parameters as `mrbbc_bind` does, but puts the Integer count of the rest arguments into
   R(rest). It copies the elements into extra registers of the frame, past the irep's registers: `ext + 1 .. ext + n`,
@@ -3000,7 +3001,7 @@ A literal block given to a builtin iterator made a closure (a `Clo` of the colle
 the frame of its maker on the heap (`c.heap`), and ran through the yield path at each step: the runtime's iterator,
 `mrbbc_yield`, the `mrbbc_user_yield` dispatcher and its `mrbbc_blk_id`, `_frame`, `_home`, `_disp` and `_args` calls.
 The survey's "pooled non-escaping LAMBDAs" (Plan item 3) is done for the case that dominates block code, a block that only a
-builtin iterator yields (`iter_inline` in `mrb_lower.cpp`):
+builtin iterator yields (`iter_inline` in `mrb_lower_plans.hpp`):
 
 - **A site** (`iter_inline_sites`) is a `SENDB` of `each`, `map` or `collect` with no argument, `times`, or `upto` or
   `downto` with one, with no keywords, whose block register (a temporary) the instruction just before writes with a
@@ -3071,7 +3072,7 @@ Not done:
 #### Nested blocks and more builtin iterators
 
 The loops of "Blocks that do not escape" now take blocks made by blocks, and eleven more builtins (`iter_kind_of`,
-`iter_inline_sites` and `emit_iter_inline` in `mrb_lower.cpp`, `mrbbc_it_*` in `mrbrt.c`):
+`iter_inline_sites` and `emit_iter_inline` in `mrb_lower_plans.hpp`, `mrbbc_it_*` in `mrbrt.c`):
 
 - **Blocks made by blocks.** A site may be in a block (`a.each { |x| b.each { |y| ... } }`, `n.times { |i| n.times { |j|
   ... } }`): the creator is a method, the main program or a block that is not a lambda's or a define_method's body and
@@ -3140,7 +3141,7 @@ Not done:
 #### Map frames on the stack, Hash and Range loops
 
 Two gaps of "Nested blocks and more builtin iterators" are closed (`iter_open_frame`, `emit_iter_closure` in
-`mrb_lower.cpp`; `mrbbc_clo_open`, `mrbbc_gc_leave_open`, `frame_close`, `it_src_begin`, `it_src_next` and `it_keep` in
+`mrb_lower_plans.hpp`; `mrbbc_clo_open`, `mrbbc_gc_leave_open`, `frame_close`, `it_src_begin`, `it_src_next` and `it_keep` in
 `mrbrt.c`).
 
 **Map frames on the stack** (`iter_open_frame`). A method or the main program whose only closures are the blocks of
@@ -3226,8 +3227,8 @@ Not done:
 `b.each { |x| s += x }` of a program's `def each; ...; yield @a[i]; ...; end` made a closure on the heap at each `BLOCK`
 (a `Clo` of about 500 bytes, `mrbbc_block` and `mrbbc_clo_own_top`), and each `yield` went through `mrbbc_yield`, the
 `mrbbc_user_yield` dispatcher and its `mrbbc_blk_id`, `_frame`, `_home`, `_disp` and `_args` calls. The code is in
-`mrb_lower.cpp` (`pblk_body`, `pblk_sites`, `pblk_prepare`, `pblk_block`, `pblk_prelude`, `pblk_call`, `pblk_fallback`,
-`pblk_entry_prologue`, `pblk_push`, `pblk_direct`, `pblk_lower_entries`) and in `mrbrt.c` (`mrbbc_block_rec`,
+`mrb_lower_plans.hpp` (`pblk_body`, `pblk_sites`, `pblk_prepare`, `pblk_block`, `pblk_prelude`, `pblk_call`, `pblk_fallback`,
+`pblk_entry_prologue`, `pblk_push`, `pblk_direct`), `mrb_lower.cpp` (`pblk_lower_entries`) and in `mrbrt.c` (`mrbbc_block_rec`,
 `mrbbc_blk_promote`, `mrbbc_blk_fwd_safe`).
 
 **The callee** (`pblk_body`). A method body keeps no reference to its block when:
@@ -3255,7 +3256,7 @@ in a method or the main program with no catch table. The block must be one the d
 (`ids`) are those of the name (`methods_named`, aliases included) that `pblk_body` accepts.
 
 **The record** (`mrbbc_block_rec`). The `BLOCK` of a site makes the closure in a slot of the caller's C frame that is
-not a root (`Ctx::raw_slots`, `kBlkRecBytes` = `MRBBC_BLK_REC_BYTES`, 640 bytes): a collector header and a `Clo`,
+not a root (`Ctx::raw_slots`, `blk_rec_bytes` = `MRBBC_BLK_REC_BYTES`, 640 bytes): a collector header and a `Clo`,
 cleared and filled as `mrbbc_block` fills one. The header has the closure's kind and is marked once and for all, and it
 is on no list of the collector, so a mark of the value stops at it and no sweep frees it. That is safe because the record
 holds nothing the caller does not root: its self is the caller's R(0) and its frame and home are the caller's frame. It
@@ -3466,7 +3467,7 @@ into an Array, and a Float item of an Array read by a value read and then by an 
 ##### Wider Float returns
 
 "Floats across calls" gave a method's unboxed Float to a caller only from a RETURN that came right after the operator,
-in a body without a catch table. `flt_ret_wide` (`mrb_lower.cpp`) takes three more shapes, and `flt_ret` asks it when its
+in a body without a catch table. `flt_ret_wide` (`mrb_lower_plans.hpp`) takes three more shapes, and `flt_ret` asks it when its
 own pass finds none:
 
 - **Joins.** `if c then x * 2.0 + y else y * 2.0 + x end`, a ternary or a `case` as the method's value compile to a
@@ -3572,7 +3573,7 @@ after it, so nothing more is known of its operands there. A loop whose operands 
 them, therefore tests them on every iteration, and its counter is an Integer, not a small integer, since its `+` may
 overflow. MMC narrows a variable's type on each branch of a test (branch refinement) and the JIT compiles a trace from the
 types it saw, with a side exit when a guard fails. mrbbc now does both for one shape of loop, once per loop entry
-(`ver_loops` in `mrb_lower.cpp`):
+(`ver_loops` in `mrb_lower_plans.hpp`):
 
 - **The copies.** A qualifying loop gets two more copies of its instructions, appended to the function's past the end of
   the iseq (new pcs, labels of their own). A jump of a copy out of the loop (its exit, a `break`) goes to the original code.
@@ -3642,7 +3643,7 @@ Not done:
 #### Runs of arithmetic versioned on their operands' types
 
 Two of the gaps "Loops versioned on their operands' types" leaves are closed with its own machinery (`ver_regions`,
-`ver_version`, `ver_type_test` and `ver_reads` in `mrb_lower.cpp`, after `ver_loops`): facts from an operator's test
+`ver_version`, `ver_type_test` and `ver_reads` in `mrb_lower_plans.hpp`, after `ver_loops`): facts from an operator's test
 outside a versioned loop, and branch refinement on a type test. A third is a second guess for a loop.
 
 **Regions.** Outside a versioned loop, `x * x + y * y + x * y` tests `x` and `y` at each operator, and the `+` that adds
@@ -3735,7 +3736,7 @@ Not done:
 Four of the gaps that "Floats across calls", "Float items of Arrays" and "Wider Float returns" left, in the layouts where
 the lowered code reads Floats (`flt_inline`). `float_blk_results.rb` covers them all.
 
-- **Float block results** (`flt_blk`, `emit_flt_iter_loop`, `mrb_lower.cpp`). A block that an inline loop of `sum`,
+- **Float block results** (`flt_blk`, `emit_flt_iter_loop`, `mrb_lower_plans.hpp`). A block that an inline loop of `sum`,
   `inject` (with or without a value) or `map` runs (`iter_inline_sites` of its creator), with no catch table, whose RETURN
   comes right after a `+ - * /` (or returns a local such a result is moved into) takes a request on entry, as a method of
   `flt_ret` does (`root_frame`: `mrbbc_fret_take`), and gives its Float unboxed at that RETURN (`emit_fret_give`). The site
@@ -3822,8 +3823,8 @@ Not done:
 Three items left over by "Rest parameters that do not escape", "Array arguments passed on and calls with a receiver",
 "Map frames on the stack, Hash and Range loops" and "Float items of Arrays".
 
-**A rest parameter passed whole** (`vrest_pass_site`, `vrest_pass_sites`, `vrest_pass_ask`, `vrest_pass_make` in
-`mrb_lower.cpp`; `mrbbc_vrest_ask` in `mrbrt.c`). `def f(*a) = dist(a)`, where `dist` only indexes its parameter
+**A rest parameter passed whole** (`vrest_pass_site`, `vrest_pass_sites` in `mrb_lower_plans.hpp`, `vrest_pass_ask`, `vrest_pass_make` in
+`mrb_lower_passes.hpp`; `mrbbc_vrest_ask` in `mrbrt.c`). `def f(*a) = dist(a)`, where `dist` only indexes its parameter
 (`vargs_body`), made the Array at the `MOVE` of R(rest) (a `force` of `vrest_plan`). That `MOVE d R(rest)` is now one
 more use that keeps the count: d is argument pos of a blockless `SEND` or `SSEND` of 1 to 14 positional arguments and no
 keywords, a few instructions later (no jump lands on them, they leave d alone and do not read R(rest)), and some method
@@ -3846,7 +3847,7 @@ makes one, and keeps as asked only the methods that take every fused position.
 that do not escape"): the callee binds the vector of the frame's registers with `mrbbc_vrest_bind`.
 
 **Map frames of blocks** (`iter_open_chain`, `iter_open_block`, `iter_open_whole`, `iter_open_below` in
-`mrb_lower.cpp`; `mrbbc_clo_open_nested`, `frame_record`, `clo_open_frame` in `mrbrt.c`). A block with a `map`,
+`mrb_lower_plans.hpp`; `mrbbc_clo_open_nested`, `frame_record`, `clo_open_frame` in `mrbrt.c`). A block with a `map`,
 `select` or `reject` site had its frame on the heap, and so was never run directly by its creator's loop. Its frame now
 stays on the stack under the conditions of a method's (`iter_open_frame`: every closure it makes is a site's block, and
 the blocks of those three kinds make no closure), when the block is made in a method or the main program at any depth
@@ -3918,7 +3919,7 @@ Not done:
 Three more of the gaps of "Float block results and Float readers", in the layouts where the lowered code reads Floats
 (`flt_inline`). `float_rescue_locals.rb`, `float_upvar_locals.rb` and `float_ary_sum.rb` cover them.
 
-- **Float locals of a function with a rescue** (`flt_catch_mode`, `flt_catch_pairs`, `flt_region_edge`, `mrb_lower.cpp`).
+- **Float locals of a function with a rescue** (`flt_catch_mode`, `flt_catch_pairs`, `mrb_lower_plans.hpp`; `flt_region_edge`, `mrb_lower_insn.hpp`).
   A function whose catch table is one rescue (no ensure, not nested, mixed or hosted: one protected region, with its
   handler in the function's own code) keeps unboxed Float locals as one with no catch table does. The region is a function
   of its own, so each function has its own pair (double and flag) of each such local, made at its start; `flt_local` is
@@ -3987,7 +3988,7 @@ Not done:
 
 ### Opcodes
 
-Lowered (`mrb_lower.cpp`):
+Lowered (`mrb_lower_insn.hpp`):
 
 | Group | Opcodes |
 | --- | --- |
@@ -4466,7 +4467,7 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   `mrbbc_prepend`, and `mrbbc_send_prepend` for an explicit receiver, which is Array#prepend for anything but a class or
   module) records the modules on the class (`MClass.pres`), the arguments from the last to the first as `include` does, so
   the first is nearest the front and a later prepend comes before the earlier ones. The lookup (`find_chain`,
-  `find_in_pres_sym`) visits a class's prepends (the last prepended first, each after its own prepends and before the modules
+  `find_in_pres_hit`) visits a class's prepends (the last prepended first, each after its own prepends and before the modules
   it includes) before its own methods; a module included or prepended elsewhere brings its prepends along (`find_in_incs`,
   `find_in_module`, `mro_expand`). `ancestors` (`mro_of`: the prepends, the class, its includes, per class), `is_a?`,
   `===`, `Module#include?` and the cyclic check see them (`has_ancestor`). A `super` in a prepended module's method goes on
@@ -4578,7 +4579,7 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   (`mrbbc_const_get`, a path such as `A::B`) take a name value on any receiver. `respond_to?` of a name the program does not
   define is false; of a builtin name it is refused (NotImplementedError at run time).
 - The pinned mruby build has no `send`, `public_send` or `instance_variable_*` (no mruby-metaprog), so their value tests carry
-  a `.want` file (see tests/mrbbc/lower/run.sh) instead of a run of that build.
+  a `.want` file (see tests/mrbbc/lower/WANT.md) instead of a run of that build.
 - `new` (`SEND0` or `SEND` of a class): `mrbbc_alloc` makes the instance (an object of the class, its ivars empty), its
   `initialize` runs with the arguments (`mrbbc_find_init`: when the class has none, no argument is allowed and the
   message is mruby's ArgumentError), and the instance is the value. `new` with a splat (`APU.new(conf, cpu, *spec)`) builds
@@ -4797,10 +4798,10 @@ output, `.want`).
   called with, which the body's frame does not carry) and in a lambda that must be strict.
 - `BLKCALL a b` (yield with b arguments in R[a+1..a+b]): argv[0] is the closure's self and the arguments follow; the
   block number picks the function, as the method number does for a self call.
-- The block's prologue takes its required and optional parameters from the arguments the yield gave (`mrbbc_block_arg`:
+- The block's prologue takes its required and optional parameters from the arguments the yield gave (`mrbbc_bind`:
   argv[i] for i up to argc, nil past it, so a proc takes what it is given). With two or more parameters (required and
   optional together), a yield of one array argument is splatted instead, and the count is the array's length
-  (`mrbbc_block_argc`), as mruby does for a block. The count then chooses the optional parameters' defaults, by the same
+  (also `mrbbc_bind`), as mruby does for a block. The count then chooses the optional parameters' defaults, by the same
   dispatch on ENTER as a method's.
 - `BREAK a` in a block (`mrbbc_break`, home = `%3`, the frame that made the block): the call that the block was passed to
   returns R[a]. The call is the `SENDB` or `SSENDB` in the frame that executed the `BLOCK`, and it is the only call on the
@@ -5795,7 +5796,7 @@ the error leaves the program) cover these; their order is CRuby's and the pinned
 ### Nested rescue
 
 A method, the main program or a block whose catch table has several `rescue` (type 0) handlers is lowered with one protected
-region per handler (`nested_regions` in mrb_lower.cpp). The regions nest as their ranges do: a region inside another is run by the
+region per handler (`nested_regions` in mrb_lower_plans.hpp). The regions nest as their ranges do: a region inside another is run by the
 outer region's own function, with its own record, and its handler (in the outer region's clause, or in the body of the
 outer region) reads the shared error record (word 64 of each record; word 88 in a block, whose words 40 to 80 are its argc,
 frame, home, disp, retval and rethome). An exit from a nested region goes out through the trampolines of its parent.
@@ -6162,7 +6163,7 @@ backend, a two-file program, the default and the `MRBBC_BACKTRACE=1` output).
   refused" is read as the first.
 
 - Measurement (`tests/mrbbc/lower/measure.sh`): one row per value program with the IR bytes, the `.text` bytes of the
-  program's object, the peak RSS and the runtime's malloc bytes (total and peak, `runtime/count_alloc.c`, linked with
+  program's object, the peak RSS and the runtime's malloc bytes (total and peak, `tests/mrbbc/runtime/count_alloc.c`, linked with
   `--wrap`). `LOWER_FLAGS` and `RT_FLAGS` select a variant. The `gc_*.rb` programs allocate in loops (string building,
   array churn, objects, blocks) and `int_big.rb` crosses the small-integer ranges of the word layouts.
 
