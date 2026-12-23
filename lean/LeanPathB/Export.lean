@@ -1056,7 +1056,9 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       else if kind == some ``instDecidableEqNat || kind == some ``instDecidableEqBool || kind == some ``instDecidableEqChar then
         return #[s!"(eq {d} {sa} {sb})"]
       else
-        throwError s!"refused: BEq from a DecidableEq instance ({kind.getD `unknown}; only String, Nat, Bool, Char, Int) not lowered yet"
+        let si ← useSlot inst "DecidableEq instance"
+        notNat
+        return #[s!"(extern {d} \"leanrt_beq_via\" {si} {sa} {sb})"]
     | _ => throwError "refused: malformed instBEqOfDecidableEq application not lowered yet"
   else if n == ``BEq.beq || n == ``bne then
     match fvarArgs with
@@ -1078,9 +1080,12 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
             notNat
             pure #[s!"(extern {t} \"leanrt_float_beq\" {sa} {sb})"]
           else
+            -- An instance this function cannot name. A real one (a derived `DecidableEq`) is a closure to call. One
+            -- that was a constant where it was bound (`instDecidableEqNat`, hoisted out of a lambda that was then
+            -- lifted) was never a value: the runtime tells the two apart, and compares numbers and strings itself.
             let si ← useSlot inst s!"{n} instance"
             notNat
-            pure #[s!"(apply {t} {si} {sa} {sb})"]
+            pure #[s!"(extern {t} \"leanrt_beq_via\" {si} {sa} {sb})"]
       if n == ``bne then
         let one ← freshSlot
         let d ← slotOf fvar
@@ -1629,15 +1634,13 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
     match args.toList with
     | [.erased, .fvar inst, .fvar a, .fvar b] => do
       let t ← get
-      let helper ←
-        if t.strAppends.contains inst then pure "leanrt_string_append"
-        else if t.listAppends.contains inst then pure "leanrt_list_append"
-        else throwError "refused: non-String/List HAppend (++) not lowered yet"
       let sa ← useSlot a "append lhs"
       let sb ← useSlot b "append rhs"
       let d ← slotOf fvar
       notNat
-      return #[s!"(extern {d} \"{helper}\" {sa} {sb})"]
+      if t.strAppends.contains inst then return #[s!"(extern {d} \"leanrt_string_append\" {sa} {sb})"]
+      if t.listAppends.contains inst then return #[s!"(extern {d} \"leanrt_list_append\" {sa} {sb})"]
+      throwError "refused: non-String/List HAppend (++) not lowered yet"
     | _ => throwError "refused: malformed HAppend application not lowered yet"
   else if n == ``String.length || n == ``String.utf8ByteSize then
     match fvarArgs with
@@ -2527,15 +2530,93 @@ private def isStateMBindType : Expr → Bool
       isStateMProd maRet && isStateMProd contRet && isStateMProd ret
   | _ => false
 
+/-- True when `t` is the type `Bind.bind` of `Except ε` has once a function is lifted out of a `do` block and its
+monad arrives as parameters: `lcErased → lcErased → Except ε lcErased → (lcErased → Except ε lcErased) → Except ε lcErased`.
+In the function it was lifted from, the bind was a constant and is lowered directly (`exceptBinds`); here only the
+type says what the parameter is. -/
+private def isExceptBindType : Expr → Bool
+  | .forallE _ (.const ``lcErased _)
+      (.forallE _ (.const ``lcErased _)
+        (.forallE _ ma
+          (.forallE _ (.forallE _ (.const ``lcErased _) contRet _) ret _) _) _) _ =>
+      ma.getAppFn.isConstOf ``Except && contRet.getAppFn.isConstOf ``Except && ret.getAppFn.isConstOf ``Except
+  | _ => false
+
+/-- The same for `Pure.pure` of `Except ε`: `lcErased → lcErased → Except ε lcErased`. -/
+private def isExceptPureType : Expr → Bool
+  | .forallE _ (.const ``lcErased _) (.forallE _ (.const ``lcErased _) ret _) _ => ret.getAppFn.isConstOf ``Except
+  | _ => false
+
+/--
+Which instance each parameter of a function is, where every call passes the same one (`instParams`).
+
+An instance bound outside a lambda is hoisted, and when the lambda is lifted it reaches it as a parameter. In the
+caller it was a constant (`instMulNat`), which is never a value at run time: an operation on it is lowered directly.
+In the lifted function nothing says which constant it was, so its call sites are asked.
+-/
+private partial def instArgs (env : Std.HashMap FVarId Name) (out : Array (Name × Nat × Name)) :
+    Code → Array (Name × Nat × Name)
+  | .let decl k =>
+    match decl.value with
+    | .const n _ args =>
+      let out := Id.run do
+        let mut o := out
+        for h : i in [0:args.size] do
+          if let .fvar f := args[i] then
+            if let some c := env[f]? then o := o.push (n, i, c)
+        return o
+      -- Any constant without arguments: an instance is one, and what else is one is only ever looked up where an
+      -- instance is expected. The decision procedures are named as the instances they are.
+      let n' := if n == ``Nat.decEq then ``instDecidableEqNat else if n == ``String.decEq then ``instDecidableEqString else n
+      let env := if args.isEmpty then env.insert decl.fvarId n' else env
+      instArgs env out k
+    | _ => instArgs env out k
+  | .fun d k | .jp d k => instArgs env (instArgs env out d.value) k
+  | .cases c => c.alts.foldl (fun o alt =>
+      match alt with
+      | .alt _ _ k => instArgs env o k
+      | .default k => instArgs env o k) out
+  | _ => out
+
+/-- A few rounds are a fixpoint here: an instance goes down one lifted lambda a round. A parameter that different
+calls give different instances is left unknown. -/
+private def instParams (decls : Array Decl) : Std.HashMap (Name × Nat) (Option Name) := Id.run do
+  let mut table : Std.HashMap (Name × Nat) (Option Name) := {}
+  for _ in [0:6] do
+    for d in decls do
+      let mut env : Std.HashMap FVarId Name := {}
+      for h : i in [0:d.params.size] do
+        if let some (some c) := table[(d.name, i)]? then env := env.insert d.params[i].fvarId c
+      for (callee, i, c) in instArgs env #[] d.value do
+        match table[(callee, i)]? with
+        | none => table := table.insert (callee, i) (some c)
+        | some (some c') => if c' != c then table := table.insert (callee, i) none
+        | some none => pure ()
+  return table
+
 /-- Lower one compiled `Decl` to a `(fun ...)` form. `calls` resolves unit
 references (including synthetic IO wrappers) to dump indices and arities. -/
-private def emitFun (calls : Name → Option (Nat × Nat)) (d : Decl) : ExportM String := do
+private def emitFun (calls : Name → Option (Nat × Nat)) (known : Nat → Option Name) (d : Decl) : ExportM String := do
   -- Params take slots 0..P-1 in order, INCLUDING erased ones: LCNF call args
   -- align 1:1 with params (the C backend requires equal sizes too), and erased
   -- positions simply never get meaningful values. Value arguments therefore map
   -- positionally: arg[i] fills slot[i] when it is a `.fvar`.
-  for p in d.params do
+  for h : pi in [0:d.params.size] do
+    let p := d.params[pi]
     let _ ← slotOf p.fvarId
+    if let some n := known pi then
+      -- The instance every call passes here (`instParams`): as if it were bound in this function.
+      if n == ``instAddNat || n == ``instMulNat || n == ``instSubNat || n == ``Nat.instDiv || n == ``Nat.instMod then
+        modify fun s => { s with natInsts := s.natInsts.insert p.fvarId }
+      if n == ``String.instAppend then
+        modify fun s => { s with strAppends := s.strAppends.insert p.fvarId }
+      if n == ``List.instAppend then
+        modify fun s => { s with listAppends := s.listAppends.insert p.fvarId }
+      modify fun s => { s with instNames := s.instNames.insert p.fvarId n, constNames := s.constNames.insert p.fvarId n }
+    if isExceptBindType p.type then
+      modify fun s => { s with exceptBinds := s.exceptBinds.insert p.fvarId }
+    else if isExceptPureType p.type then
+      modify fun s => { s with exceptPures := s.exceptPures.insert p.fvarId }
     if p.type.getAppFn.isConstOf ``MonadExcept || p.type.getAppFn.isConstOf ``MonadExceptOf then
       modify fun s => { s with exceptMonadExcepts := s.exceptMonadExcepts.insert p.fvarId }
     else if p.type.getAppFn.isConstOf ``MonadState || p.type.getAppFn.isConstOf ``MonadStateOf then
@@ -2892,6 +2973,7 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
     callsMap := callsMap.insert wn (wrapBase + allWrappers.size + ci, wa)
     ci := ci + 1
   let calls (n : Name) : Option (Nat × Nat) := callsMap[n]?
+  let instTable := instParams (order.filterMap (unit.decls[·]?))
   let mut forms := #[s!"(lcnf {leanPathBToolchain})"]
   for m in order do
     if m == `__entry_io then
@@ -2912,7 +2994,7 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
     | none => throwError s!"refused: internal error (missing {m})"
     | some d =>
       try
-        let r ← (emitFun calls d).run {}
+        let r ← (emitFun calls (fun i => (instTable[(d.name, i)]?).join) d).run {}
         forms := forms.push r.1
       catch e =>
         throwError "in {m}: {e.toMessageData}"

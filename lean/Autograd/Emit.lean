@@ -1,4 +1,4 @@
-import Autograd.Text
+import Autograd.Onnx
 
 /-!
 The gradient as ONNX nodes.
@@ -294,11 +294,6 @@ def tableMask : List (Option Nat) → List String → List String
   | some _ :: r, acc => tableMask r ("1" :: acc)
   | none :: r, acc => tableMask r ("0" :: acc)
 
-def tableFull : List (Option Nat) → Bool
-  | [] => true
-  | some _ :: r => tableFull r
-  | none :: _ => false
-
 def emptyLists : Nat → Array (List Nat) → Array (List Nat)
   | 0, a => a
   | n + 1, a => emptyLists n (a.push [])
@@ -564,8 +559,15 @@ def checkDeclared (p : Parsed) : List (List String) → Except String Parsed
 def analyze (text : String) : Except String Diff :=
   match parseLines
       { names := #[], shapes := #[], nin := 0, ops := #[], index := emptyIndex nameBuckets (Array.mkEmpty nameBuckets),
-        syms := #[], monos := #[], out := none, pfx := "grad_", consts := [], aliases := [], emit := none, wants := [], declared := [] }
+        syms := #[], monos := #[], out := none, pfx := "grad_", consts := [], aliases := [], emit := none, wants := [], declared := [],
+        ox := { tens := emptyTens nameBuckets (Array.mkEmpty nameBuckets), ints := [], nodes := [], fresh := "pvin_",
+                count := 0, prelude := [] } }
       (text.splitOn "\n") with
+  | .error e => .error e
+  | .ok pRead =>
+  -- An ONNX slice (`onnx` lines; or nothing at all but an output, which is then its own input) becomes the program
+  -- first.
+  match (if pRead.ox.nodes.isEmpty && pRead.names.size > 0 then .ok pRead else translateAll pRead) with
   | .error e => .error e
   | .ok p0 =>
   match checkDeclared p0 p0.declared with
@@ -698,31 +700,33 @@ def emitItems (c : EmCtx) : Em → List (Nat × Op) → Except String Em
     | .error x => .error x
     | .ok e1 => emitItems c e1 r
 
-def wantedIds (p : Parsed) : List String → List Nat → Except String (List Nat)
-  | [], acc => .ok acc.reverse
+/-- The inputs the wanted names are; a name the program does not read gets no gradient. -/
+def wantedIds (p : Parsed) : List String → List (String × Option Nat) → List (String × Option Nat)
+  | [], acc => acc.reverse
   | w :: ws, acc =>
     match lookupName p w with
-    | some j => if j < p.nin then wantedIds p ws (j :: acc) else .error ("wanted tensor " ++ w ++ " is not an input")
-    | none => .error ("unknown tensor " ++ w)
+    | some j => wantedIds p ws ((w, if j < p.nin then some j else none) :: acc)
+    | none => wantedIds p ws ((w, none) :: acc)
 
-def adjValues (adj : Nat → Option Nat) : List Nat → List Nat → List Nat
+def adjValues (adj : Nat → Option Nat) : List (String × Option Nat) → List Nat → List Nat
   | [], acc => acc
-  | j :: js, acc =>
+  | (_, some j) :: js, acc =>
     match adj j with
     | some a => adjValues adj js (a :: acc)
     | none => adjValues adj js acc
+  | (_, none) :: js, acc => adjValues adj js acc
 
-def gradOut (p : Parsed) (nm : Nat → String) (adj : Nat → Option Nat) : List Nat → List String → List String
+def gradOut (nm : Nat → String) (adj : Nat → Option Nat) : List (String × Option Nat) → List String → List String
   | [], acc => acc.reverse
-  | j :: js, acc =>
-    gradOut p nm adj js
-      (("grad " ++ p.names.getD j "" ++ " " ++ (match adj j with | some a => nm a | none => "-")) :: acc)
+  | (w, some j) :: js, acc =>
+    gradOut nm adj js (("grad " ++ w ++ " " ++ (match adj j with | some a => nm a | none => "-")) :: acc)
+  | (w, none) :: js, acc => gradOut nm adj js (("grad " ++ w ++ " -") :: acc)
 
 /-- The gradients the program `want`s, as ONNX nodes; `seed` names the tensor that holds the adjoint of the output. -/
 def emitOnnx (d : Diff) (seed : String) : Except String (List String) :=
   let p := d.p
   let N := d.N
-  match wantedIds p p.wants [] with
+  match (Except.ok (wantedIds p p.wants []) : Except String (List (String × Option Nat))) with
   | .error x => .error x
   | .ok wanted =>
     let total := N + 1 + d.code.length
@@ -747,7 +751,7 @@ def emitOnnx (d : Diff) (seed : String) : Except String (List String) :=
     | .ok e1 =>
       match emitItems c e1 items with
       | .error x => .error x
-      | .ok e2 => .ok (e2.out.reverse ++ gradOut p nm d.st.adj wanted [])
+      | .ok e2 => .ok (p.ox.prelude.reverse ++ e2.out.reverse ++ gradOut nm d.st.adj wanted [])
 
 /-- Read a forward program and print the instructions of its gradient: in the format of `Text.lean`, or, when the
 program has an `emit` line, as ONNX nodes. -/

@@ -753,3 +753,33 @@ A shape may name a size only known when the program runs: `input x N 16`, and pr
   or against `5`, does not broadcast. A program that would work when they happen to coincide is refused.
 
 `cases/sym_*.txt` are an MLP, an attention block with an `N*L` reshape and a convolution with a symbolic batch.
+
+## The ONNX slice in, ONNX nodes out (2026-12-23)
+
+The library used to speak a format of its own in both directions, and its caller (onnxsim's `proved_grad.py`) did
+the rest: 900 lines turning ONNX nodes into the program, 600 turning the answer into ONNX nodes. A second caller
+(C++) would have had to do both again. Both now happen here, in the unproved glue beside the proof:
+
+- **`lean/Autograd/Onnx.lean`** reads the slice as it is -- `tensor` (shapes), `ints` (integer constants), `onnx`
+  (nodes with their attributes) -- and makes the program: attributes and their defaults, negative axes, `Reshape`'s 0
+  and -1, index tables for slices, pads, gathers, permutations, concatenations and splits (kept axes for a symbolic
+  batch), windows over three or more axes as a table and a product, an embedding lookup as a product with a one-hot
+  matrix. Tensors it needs in the caller's graph (that one-hot matrix) are nodes the answer starts with.
+- **`lean/Autograd/Emit.lean`** writes the answer as `init` / `node` / `grad` lines, for the wanted gradients only,
+  inside what a gradient graph is allowed (no `Expand`, `Sign` or `Shape`).
+
+A caller serializes the slice and writes down what comes back: onnxsim's bridge went from 2020 lines to 540.
+`cases/onnx_*.txt` are slices as onnxsim's tests send them.
+
+The frontend needed three things for code written with `do` over `Except` in large functions:
+
+- **Instances that reach a lifted lambda as parameters.** An instance bound outside a lambda is hoisted; when the
+  lambda is lifted it becomes a parameter, and in the caller it was a constant that is never a value at run time.
+  `instParams` (Export.lean) finds, from the call sites, which constant each such parameter is, and the function is
+  lowered as if it had bound it. `Except`'s `bind` and `pure` arriving the same way are recognized by their type
+  (`isExceptBindType`), as `StateM`'s already were.
+- **Equality through an instance nobody can name** goes to `leanrt_beq_via`: a derived `DecidableEq` is a closure
+  and is called; one that was a constant has no value, and then numbers and strings are compared as what they are.
+  Before, this path called whatever arrived, which for a constant instance was not a closure.
+- A lambda shared by two functions (`prNode._lam_0` referenced from `prInit`) is refused; the two were given a named
+  helper instead.

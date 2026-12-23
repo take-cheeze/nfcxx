@@ -176,6 +176,26 @@ def bshapeRev : Shape → Shape → Option Shape
     | none => none
     | some r => if x = y then some (x :: r) else if x = 1 then some (y :: r) else if y = 1 then some (x :: r) else none
 
+/-- A signed number, as an ONNX attribute or an integer constant has them: whether it is negative, and its size. -/
+abbrev Z := Bool × Nat
+
+/--
+An ONNX slice as the caller hands it over (`Onnx.lean` turns it into the program): the shapes it has, the values of
+its integer constants, its nodes, and what the translation adds to the caller's graph.
+-/
+structure OnnxSide where
+  /-- `tensor NAME DIM...`: shapes by name, in hash buckets. -/
+  tens : Array (List (String × List String))
+  /-- `ints NAME DIMS V...`: integer (or boolean) constants, with their shape. -/
+  ints : List (String × List Nat × List Z)
+  /-- `onnx OP NOUT NIN NAME... ATTR...`, newest first. -/
+  nodes : List (List String)
+  /-- The prefix of the names of tensors the translation adds to the caller's graph, and how many there are. -/
+  fresh : String
+  count : Nat
+  /-- The nodes and initializers that define those tensors, newest first. -/
+  prelude : List String
+
 /-- The shape two shapes broadcast to, aligned at their last axes. -/
 def bshape (a b : Shape) : Option Shape :=
   match bshapeRev a.reverse b.reverse with
@@ -210,6 +230,7 @@ structure Parsed where
   wants : List String
   /-- `declare NAME DIM...`: a shape the caller has for a value, checked against the one worked out here. -/
   declared : List (List String)
+  ox : OnnxSide
 
 /--
 Whether a value is one the caller's graph does not have: one the rewriting here added (no name), or one the caller
@@ -347,11 +368,11 @@ def isAdded (name : String) : Bool := name == "" || name.startsWith "?"
 def addOp (p : Parsed) (name : String) (op : Op) : Parsed :=
   -- Taken apart first: an array is extended in place only when nothing else holds it, and `p` would.
   match p with
-  | { names, shapes, nin, ops, index, syms, monos, out, pfx, consts, aliases, emit, wants, declared } =>
+  | { names, shapes, nin, ops, index, syms, monos, out, pfx, consts, aliases, emit, wants, declared, ox } =>
     let s := shapeOf (shpOf shapes) op
     let i := names.size
     { names := names.push name, shapes := shapes.push s, nin := nin, ops := ops.push op,
-      index := indexName index name i, syms := syms, monos := monos, out := out, pfx := pfx, consts := consts, aliases := aliases, emit := emit, wants := wants, declared := declared }
+      index := indexName index name i, syms := syms, monos := monos, out := out, pfx := pfx, consts := consts, aliases := aliases, emit := emit, wants := wants, declared := declared, ox := ox }
 
 /-- Value `a` at shape `s`: itself, or a new `expand` of it. -/
 def toShape (p : Parsed) (a : Nat) (s : Shape) : Parsed × Nat :=
@@ -371,10 +392,10 @@ def addHidden (p : Parsed) (op : Op) : Parsed × Nat :=
 /-- Give the last value its name. -/
 def renameLast (p : Parsed) (name : String) : Parsed :=
   match p with
-  | { names, shapes, nin, ops, index, syms, monos, out, pfx, consts, aliases, emit, wants, declared } =>
+  | { names, shapes, nin, ops, index, syms, monos, out, pfx, consts, aliases, emit, wants, declared, ox } =>
     let i := names.size - 1
     { names := names.set! i name, shapes := shapes, nin := nin, ops := ops, index := indexName index name i,
-      syms := syms, monos := monos, out := out, pfx := pfx, consts := consts, aliases := aliases, emit := emit, wants := wants, declared := declared }
+      syms := syms, monos := monos, out := out, pfx := pfx, consts := consts, aliases := aliases, emit := emit, wants := wants, declared := declared, ox := ox }
 
 /-- The number of the constant described by `desc`. -/
 def constId (p : Parsed) (desc : String) : Parsed × Nat :=
@@ -926,6 +947,25 @@ def addNode (p : Parsed) (name opName : String) (args : List Nat) : Except Strin
     | _, _ => throw ("no gradient rule for " ++ opName ++ " with " ++ toString args.length ++ " operands")
   | _ => throw ("bad operator " ++ opName)
 
+/-- A signed integer; one too long for a machine word is a very large one (an "until the end" in a `Slice`). -/
+def zParse (w : String) : Option Z :=
+  let neg := w.startsWith "-"
+  let digits := if neg then w.drop 1 else w
+  match digits.toNat? with
+  | none => none
+  | some n => if digits.length > 15 then some (neg, 1000000000000000) else some (neg, n)
+
+def emptyTens : Nat → Array (List (String × List String)) → Array (List (String × List String))
+  | 0, a => a
+  | n + 1, a => emptyTens n (a.push [])
+
+def zParseAll : List String → List Z → Option (List Z)
+  | [], acc => some acc.reverse
+  | w :: ws, acc =>
+    match zParse w with
+    | some z => zParseAll ws (z :: acc)
+    | none => none
+
 def parseLine (p : Parsed) (line : String) : Except String Parsed :=
   match (line.splitOn " ").filter (fun w => w != "") with
   | [] => pure p
@@ -938,10 +978,10 @@ def parseLine (p : Parsed) (line : String) : Except String Parsed :=
       | .error e => .error e
       | .ok (p, s) =>
         match p with
-        | { names, shapes, nin, ops, index, syms, monos, out, pfx, consts, aliases, emit, wants, declared } =>
+        | { names, shapes, nin, ops, index, syms, monos, out, pfx, consts, aliases, emit, wants, declared, ox } =>
           let i := names.size
           .ok { names := names.push name, shapes := shapes.push s, nin := nin + 1, ops := ops,
-                index := indexName index name i, syms := syms, monos := monos, out := out, pfx := pfx, consts := consts, aliases := aliases, emit := emit, wants := wants, declared := declared }
+                index := indexName index name i, syms := syms, monos := monos, out := out, pfx := pfx, consts := consts, aliases := aliases, emit := emit, wants := wants, declared := declared, ox := ox }
   | "node" :: name :: opName :: args =>
     if (lookupName p name).isSome then throw ("tensor " ++ name ++ " is defined twice")
     else do
@@ -952,6 +992,16 @@ def parseLine (p : Parsed) (line : String) : Except String Parsed :=
   | ["emit", s] => pure { p with emit := some s }
   | "want" :: names => pure { p with wants := p.wants ++ names }
   | "declare" :: words => pure { p with declared := words :: p.declared }
+  | "tensor" :: name :: dims =>
+    let h := nameHash name
+    let old := p.ox.tens.getD h []
+    pure { p with ox := { p.ox with tens := p.ox.tens.set! h ((name, dims) :: old) } }
+  | "ints" :: name :: dims :: vals =>
+    match parseDims (if dims == "s" then [] else dims.splitOn ","), zParseAll vals [] with
+    | .ok ds, some vs => pure { p with ox := { p.ox with ints := (name, ds, vs) :: p.ox.ints } }
+    | _, _ => throw ("bad line: " ++ line)
+  | "onnx" :: words => pure { p with ox := { p.ox with nodes := words :: p.ox.nodes } }
+  | ["fresh", f] => pure { p with ox := { p.ox with fresh := f } }
   | w :: _ => if w.startsWith "#" then pure p else throw ("bad line: " ++ line)
 
 def parseLines (p : Parsed) : List String → Except String Parsed
