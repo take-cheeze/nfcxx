@@ -108,3 +108,4 @@ method_name_at_runtime and respond_to_literal_names are CRuby's value (the pinne
 method_defined_visibility and meta_query are CRuby's value (the pinned mruby's `method_defined?` counts a private method).
 respond_to_alias_runtime_name (the pinned mruby counts a private method in `respond_to?`), respond_to_unbound_runtime_name (it has no `instance_method`) and respond_to_alias_method_runtime_name are CRuby's value.
 remove_method_runtime_name, undef_method_runtime_name, alias_method_runtime_name, visibility_runtime_name, module_function_runtime_name and define_method_runtime_name are CRuby's run.
+send_remove_method_bound, send_alias_method_bound, send_visibility_bound and send_visibility_runtime_name are CRuby's run.
