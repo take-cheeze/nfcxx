@@ -1483,8 +1483,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           } else {
             // in a block: the block of the method its chain of blocks starts in (vm.c reads the method's env), which the
             // method's ENTER copied to its block slot in its frame, the block's home (%4); none for a block of the main
-            // program or a class body. A define_method body's own (CRuby's is the method it was made in, the lowering
-            // refuses it), and a strict lambda's (it keeps no frame of its creator), are refused.
+            // program or a class body. A strict lambda's is refused (it keeps no frame of its creator); a define_method
+            // body is not one for this test, so its block_given? is its home method's, as CRuby's is.
             auto it = sh.block_method.find(&irep);
             for (const mrb::Irep *b = &irep; b != nullptr;) {
               if (sh.lambda_bodies.count(b) != 0 && sh.dm_bodies.count(b) == 0 && lambda_is_strict(*b)) refuse_method(name, "in a lambda is not lowered yet");
