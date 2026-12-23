@@ -63,6 +63,7 @@ enum Class : std::uint8_t {
   C_NUMBER,
   C_STRING,
   C_SYMBOL,
+  C_DATE,
   C_MAP,
   C_SET,
   C_ITER,
@@ -149,7 +150,7 @@ enum Op : std::uint8_t {
   X(CLOSURE) X(MAKE_CLASS) X(TRY_PUSH) X(TRY_POP) X(FOR_IN_INIT) X(FOR_IN_NEXT) X(FOR_OF_INIT) X(FOR_OF_NEXT) X(THROW_CONST) \
   X(GET_PRIVATE) X(SET_PRIVATE) X(GET_PRIVATE_METHOD) X(HAS_PRIVATE) X(DEFINE_PRIVATE) X(NEW_PRIVATE) X(INIT_FIELDS) X(SET_FIELDS) \
   X(STATIC_FIELD) X(STATIC_BLOCK) X(SET_HOME) X(TO_PROPKEY) X(YIELD) X(DELEGATE) X(GET_HELPER) X(CHECK_ITER_RESULT) \
-  X(ITER_OPEN) X(ITER_STEP) X(ITER_REST) X(ITER_DONE) X(ITER_CLOSE) X(NEW_REGEX)
+  X(ITER_OPEN) X(ITER_STEP) X(ITER_REST) X(ITER_DONE) X(ITER_CLOSE) X(NEW_REGEX) X(GEN_START)
 #define X(n) OP_##n,
   NFCAST_JS_OPS(X)
 #undef X
@@ -352,6 +353,7 @@ struct StateImpl {
   std::vector<std::pair<Str*, Symbol*>> sym_registry;  // Symbol.for
   Object *generator_proto = nullptr, *async_generator_proto = nullptr, *regexp_proto = nullptr;
   Symbol* sym_match = nullptr;
+  Object* date_proto = nullptr;
   Object *arraybuffer_proto = nullptr, *typed_proto = nullptr, *dataview_proto = nullptr;
   std::vector<Object*> typed_protos;
   std::vector<Value> jobs;  // the promise job queue
@@ -522,6 +524,8 @@ void init_lib_more(StateImpl& I);
 // Defines K on O from a property descriptor object. A change the object refuses throws a TypeError, or with REJECTED
 // given sets it and returns true.
 bool define_from_desc(StateImpl& I, Object* o, const Key& k, Value desc, bool* rejected);
+// nfcast_js_date.cpp: Date.
+void init_lib_date(StateImpl& I);
 // nfcast_js_regex.cpp: RegExp (after the generics object exists).
 void init_lib_regex(StateImpl& I);
 // nfcast_js_text.cpp: String, Number, Boolean, Symbol, Math and JSON.

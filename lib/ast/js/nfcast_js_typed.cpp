@@ -620,6 +620,14 @@ Value State::array_buffer(const void* bytes, std::size_t size) {
   return ov(b);
 }
 
+bool State::detach_buffer(Value v) {
+  if (!is_buffer(v)) return false;
+  ArrayBufferObj* b = static_cast<ArrayBufferObj*>(as_obj(v));
+  std::vector<std::uint8_t>().swap(b->bytes);
+  b->detached = true;
+  return true;
+}
+
 std::uint8_t* State::buffer_bytes(Value v, std::size_t* size, int* bytes_per_element) {
   if (bytes_per_element) *bytes_per_element = 1;
   if (is_buffer(v)) {

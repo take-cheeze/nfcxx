@@ -225,7 +225,8 @@ void StateImpl::free_obj(GcObj* o) {
         case C_BOOLEAN:
         case C_NUMBER:
         case C_STRING:
-        case C_SYMBOL: delete static_cast<Wrapper*>(b); break;
+        case C_SYMBOL:
+        case C_DATE: delete static_cast<Wrapper*>(b); break;
         case C_MAP:
         case C_SET: delete static_cast<MapObj*>(b); break;
         case C_ITER: delete static_cast<IterObj*>(b); break;
@@ -275,6 +276,7 @@ void StateImpl::collect() {
   mark_obj(generator_proto);
   mark_obj(async_generator_proto);
   mark_obj(regexp_proto);
+  mark_obj(date_proto);
   mark_obj(arraybuffer_proto);
   mark_obj(typed_proto);
   mark_obj(dataview_proto);
@@ -323,7 +325,8 @@ void StateImpl::collect() {
           case C_BOOLEAN:
           case C_NUMBER:
           case C_STRING:
-          case C_SYMBOL: mark_value(static_cast<Wrapper*>(b)->prim); break;
+          case C_SYMBOL:
+          case C_DATE: mark_value(static_cast<Wrapper*>(b)->prim); break;
           case C_MAP:
           case C_SET:
             for (auto& e : static_cast<MapObj*>(b)->entries) {

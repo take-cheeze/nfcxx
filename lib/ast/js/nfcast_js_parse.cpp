@@ -326,7 +326,7 @@ struct Lexer {
       if ((c >= '0' && c <= '9') || (c == '.' && at(i + 1) >= '0' && at(i + 1) <= '9')) {
         t.t = TK_NUM;
         number(t);
-      } else if (id_start(c) || c == '\\' || (c == '#' && id_start(static_cast<unsigned char>(at(i + 1))))) {
+      } else if (id_start(c) || c == '\\' || (c == '#' && (id_start(static_cast<unsigned char>(at(i + 1))) || at(i + 1) == '\\'))) {
         t.t = TK_ID;
         if (c == '#') t.text.push_back(src[i++]);
         while (i < src.size() && ((id_part(static_cast<unsigned char>(src[i])) && id_cp(i)) || src[i] == '\\')) {

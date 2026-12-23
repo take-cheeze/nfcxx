@@ -386,6 +386,8 @@ FN(object_toString) {
       case C_ARGUMENTS: tag = "Arguments"; break;
       case C_FUNCTION: tag = "Function"; break;
       case C_ERROR: tag = "Error"; break;
+      case C_DATE: tag = "Date"; break;
+      case C_REGEXP: tag = "RegExp"; break;
       case C_BOOLEAN: tag = "Boolean"; break;
       case C_NUMBER: tag = "Number"; break;
       case C_STRING: tag = "String"; break;
@@ -928,11 +930,6 @@ FN(console_log) {
   line += "\n";
   (data ? S.err : S.out)(line);
   return NRes::ret();
-}
-
-FN(date_now) {
-  using namespace std::chrono;
-  return NRes::ret(Value::number(static_cast<double>(duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count())));
 }
 
 FN(symbol_ctor) {
@@ -1826,6 +1823,270 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     for (var k = 0; k < arguments.length; k++) r[k] = arguments[k];
     return r;
   } }.of);
+  // ---- weak collections: they hold their keys strongly (nfcast-js's collector has no weak references) ----
+  function weakKey(k) { return isObj(k) || (typeof k === 'symbol' && Symbol.keyFor(k) === undefined); }
+  function weakFail(k, what) { throw new TypeError('Invalid value used ' + what + ': ' + (typeof k === 'symbol' ? k.toString() : String(k))); }
+  class WeakMap {
+    #m = new Map();
+    constructor(iterable) {
+      if (iterable !== undefined && iterable !== null) {
+        var adder = this.set;
+        callable(adder);
+        for (var e of iterable) { if (!isObj(e)) throw new TypeError('Iterator value ' + String(e) + ' is not an entry object'); adder.call(this, e[0], e[1]); }
+      }
+    }
+    get(k) { return this.#m.get(k); }
+    set(k, v) { var m = this.#m; if (!weakKey(k)) weakFail(k, 'as weak map key'); m.set(k, v); return this; }
+    has(k) { return this.#m.has(k); }
+    delete(k) { return this.#m.delete(k); }
+    getOrInsert(k, v) { var m = this.#m; if (!weakKey(k)) weakFail(k, 'as weak map key'); if (m.has(k)) return m.get(k); m.set(k, v); return v; }
+    getOrInsertComputed(k, f) {
+      var m = this.#m;
+      if (!weakKey(k)) weakFail(k, 'as weak map key');
+      callable(f);
+      if (m.has(k)) return m.get(k);
+      var v = f(k);
+      m.set(k, v);
+      return v;
+    }
+  }
+  class WeakSet {
+    #s = new Set();
+    constructor(iterable) {
+      if (iterable !== undefined && iterable !== null) {
+        var adder = this.add;
+        callable(adder);
+        for (var v of iterable) adder.call(this, v);
+      }
+    }
+    add(v) { var s = this.#s; if (!weakKey(v)) weakFail(v, 'in weak set'); s.add(v); return this; }
+    has(v) { return this.#s.has(v); }
+    delete(v) { return this.#s.delete(v); }
+  }
+  class WeakRef {
+    #target;
+    constructor(target) { if (!weakKey(target)) weakFail(target, 'as WeakRef target'); this.#target = target; }
+    deref() { return this.#target; }
+  }
+  class FinalizationRegistry {
+    #cleanup;
+    constructor(cleanup) { callable(cleanup); this.#cleanup = cleanup; }
+    register(target, held, token) {
+      this.#cleanup;
+      if (!weakKey(target)) weakFail(target, 'as FinalizationRegistry target');
+      if (target === held) throw new TypeError('The held value must not be the target');
+      if (token !== undefined && !weakKey(token)) weakFail(token, 'as unregister token');
+    }
+    unregister(token) { this.#cleanup; if (!weakKey(token)) weakFail(token, 'as unregister token'); return false; }
+    cleanupSome(f) { this.#cleanup; if (f !== undefined) callable(f); }
+  }
+  [[WeakMap, 'WeakMap'], [WeakSet, 'WeakSet'], [WeakRef, 'WeakRef'], [FinalizationRegistry, 'FinalizationRegistry']].map(function (c) {
+    Object.defineProperty(c[0].prototype, Symbol.toStringTag, { value: c[1], configurable: true });
+    def(globalThis, c[1], c[0]);
+  });
+
+  // ---- Iterator and the iterator helpers ----
+  var IP = G.IteratorPrototype;
+  function iterDirect(o) {
+    if (!isObj(o)) throw new TypeError(String(o) + ' is not an object');
+    return { it: o, next: o.next };
+  }
+  function iterClose(it) { var r = it.return; if (r !== undefined && r !== null) r.call(it); }
+  function step(d) { var r = d.next.call(d.it); if (!isObj(r)) throw new TypeError('Iterator result ' + String(r) + ' is not an object'); return r; }
+  function Iterator() { if (new.target === undefined || new.target === Iterator) throw new TypeError('Abstract class Iterator not directly constructable'); }
+  Iterator.prototype = IP;
+  var iteratorStatics = {
+    from(o) {
+      var m, it;
+      if (typeof o === 'string') { it = o[Symbol.iterator](); }
+      else {
+        if (!isObj(o)) throw new TypeError(String(o) + ' is not an object');
+        m = o[Symbol.iterator];
+        if (m === undefined || m === null) it = o;
+        else { it = m.call(o); if (!isObj(it)) throw new TypeError('Result of the Symbol.iterator method is not an object'); }
+      }
+      if (IP.isPrototypeOf(it)) return it;
+      return new Wrap(it, it.next);
+    },
+    concat(...items) {
+      var parts = [];
+      for (var i = 0; i < items.length; i++) {
+        var o = items[i];
+        if (!isObj(o)) throw new TypeError(String(o) + ' is not an object');
+        var m = o[Symbol.iterator];
+        callable(m);
+        parts.push({ o: o, m: m });
+      }
+      return new Helper(null, (function* () {
+        for (var k = 0; k < parts.length; k++) {
+          var it = parts[k].m.call(parts[k].o);
+          if (!isObj(it)) throw new TypeError('Result of the Symbol.iterator method is not an object');
+          var d = { it: it, next: it.next }, done = false;
+          try {
+            for (;;) { var r = step(d); if (r.done) { done = true; break; } yield r.value; }
+          } finally { if (!done) iterClose(it); }
+        }
+      })());
+    }
+  };
+  def(Iterator, 'from', iteratorStatics.from);
+  def(Iterator, 'concat', iteratorStatics.concat);
+  // Iterator.from's wrapper of an object that does not inherit %IteratorPrototype%.
+  class Wrap extends Iterator {
+    #it; #next;
+    constructor(it, next) { super(); this.#it = it; this.#next = next; }
+    next() { return this.#next.call(this.#it); }
+    return() { var it = this.#it, r = it.return; if (r === undefined) return { value: undefined, done: true }; return r.call(it); }
+  }
+  delete Wrap.prototype.constructor;
+  // An iterator helper: a generator over the underlying iterator, which a return() before the first next() closes.
+  class Helper extends Iterator {
+    #gen; #under; #started = false; #running = false;
+    constructor(under, gen) { super(); this.#under = under; this.#gen = gen; }
+    next() {
+      var g = this.#gen;
+      this.#started = true;
+      return g.next();
+    }
+    return() {
+      var g = this.#gen;
+      if (!this.#started) {
+        this.#started = true;
+        g.return();
+        if (this.#under) iterClose(this.#under);
+        return { value: undefined, done: true };
+      }
+      return g.return();
+    }
+  }
+  delete Helper.prototype.constructor;
+  Object.defineProperty(Helper.prototype, Symbol.toStringTag, { value: 'Iterator Helper', configurable: true });
+  function helper(d, body) {
+    return new Helper(d.it, (function* () {
+      var done = false;
+      try { yield* body(function () { var r = step(d); if (r.done) done = true; return r; }); done = true; }
+      catch (e) { if (!done) { done = true; try { iterClose(d.it); } catch (ignored) {} } throw e; }
+      finally { if (!done) iterClose(d.it); }
+    })());
+  }
+  function closing(it, f) { try { return f(); } catch (e) { try { iterClose(it); } catch (ignored) {} throw e; } }
+  function count(it, n) {
+    var v = closing(it, function () { var x = Number(n); if (x !== x) throw new RangeError(String(n) + ' must be positive'); x = Math.trunc(x); if (x < 0) throw new RangeError(String(n) + ' must be positive'); return x; });
+    return v;
+  }
+  function fnArg(it, f) { if (typeof f !== 'function') { try { iterClose(it); } catch (ignored) {} throw new TypeError(String(f) + ' is not a function'); } }
+  function thisIter(o) { if (!isObj(o)) throw new TypeError('Iterator helper called on a non-object'); return o; }
+  var ipMethods = {
+    map(f) {
+      thisIter(this); fnArg(this, f);
+      var d = iterDirect(this);
+      return helper(d, function* (next) { for (var i = 0; ; i++) { var r = next(); if (r.done) return; yield f(r.value, i); } });
+    },
+    filter(f) {
+      thisIter(this); fnArg(this, f);
+      var d = iterDirect(this);
+      return helper(d, function* (next) { for (var i = 0; ; i++) { var r = next(); if (r.done) return; var v = r.value; if (f(v, i)) yield v; } });
+    },
+    take(n) {
+      thisIter(this);
+      var limit = count(this, n), d = iterDirect(this);
+      return helper(d, function* (next) { for (var left = limit; left > 0; left--) { var r = next(); if (r.done) return; yield r.value; } iterClose(d.it); });
+    },
+    drop(n) {
+      thisIter(this);
+      var limit = count(this, n), d = iterDirect(this);
+      return helper(d, function* (next) {
+        for (var left = limit; left > 0; left--) { if (next().done) return; }
+        for (;;) { var r = next(); if (r.done) return; yield r.value; }
+      });
+    },
+    flatMap(f) {
+      thisIter(this); fnArg(this, f);
+      var d = iterDirect(this);
+      return helper(d, function* (next) {
+        for (var i = 0; ; i++) {
+          var r = next();
+          if (r.done) return;
+          var inner = f(r.value, i);
+          if (!isObj(inner)) throw new TypeError(String(inner) + ' is not an object');
+          var m = inner[Symbol.iterator], it;
+          if (m === undefined || m === null) it = inner;
+          else { it = m.call(inner); if (!isObj(it)) throw new TypeError('Result of the Symbol.iterator method is not an object'); }
+          var di = { it: it, next: it.next }, innerDone = false;
+          try { for (;;) { var ir = step(di); if (ir.done) { innerDone = true; break; } yield ir.value; } }
+          finally { if (!innerDone) iterClose(it); }
+        }
+      });
+    },
+    reduce(f, init) {
+      thisIter(this); fnArg(this, f);
+      var d = iterDirect(this), acc, i = 0, r;
+      if (arguments.length > 1) acc = init;
+      else { r = step(d); if (r.done) throw new TypeError('Reduce of a done iterator with no initial value'); acc = r.value; i = 1; }
+      for (;; i++) { r = step(d); if (r.done) return acc; var v = r.value, k = i; acc = closing(d.it, function () { return f(acc, v, k); }); }
+    },
+    toArray() { thisIter(this); var d = iterDirect(this), out = []; for (;;) { var r = step(d); if (r.done) return out; out.push(r.value); } },
+    forEach(f) {
+      thisIter(this); fnArg(this, f);
+      var d = iterDirect(this);
+      for (var i = 0; ; i++) { var r = step(d); if (r.done) return; var v = r.value, k = i; closing(d.it, function () { f(v, k); }); }
+    },
+    some(f) {
+      thisIter(this); fnArg(this, f);
+      var d = iterDirect(this);
+      for (var i = 0; ; i++) { var r = step(d); if (r.done) return false; var v = r.value, k = i; if (closing(d.it, function () { return f(v, k); })) { iterClose(d.it); return true; } }
+    },
+    every(f) {
+      thisIter(this); fnArg(this, f);
+      var d = iterDirect(this);
+      for (var i = 0; ; i++) { var r = step(d); if (r.done) return true; var v = r.value, k = i; if (!closing(d.it, function () { return f(v, k); })) { iterClose(d.it); return false; } }
+    },
+    find(f) {
+      thisIter(this); fnArg(this, f);
+      var d = iterDirect(this);
+      for (var i = 0; ; i++) { var r = step(d); if (r.done) return undefined; var v = r.value, k = i; if (closing(d.it, function () { return f(v, k); })) { iterClose(d.it); return v; } }
+    }
+  };
+  for (var ipName in ipMethods) def(IP, ipName, ipMethods[ipName]);
+  // Iterator.prototype is %IteratorPrototype%; its constructor and toStringTag are accessors (web compatibility).
+  Object.defineProperty(Iterator, 'prototype', { writable: false });
+  function weirdAccessor(key, value, what) {
+    Object.defineProperty(IP, key, { configurable: true, enumerable: false,
+      get: function () { return value; },
+      set: function (v) {
+        if (!isObj(this)) throw new TypeError(what + ' setter called on a non-object');
+        if (this === IP) throw new TypeError('Cannot assign to ' + what + ' of the iterator prototype');
+        if (Object.prototype.hasOwnProperty.call(this, key)) this[key] = v;
+        else Object.defineProperty(this, key, { value: v, writable: true, enumerable: true, configurable: true });
+      } });
+  }
+  weirdAccessor('constructor', Iterator, 'constructor');
+  weirdAccessor(Symbol.toStringTag, 'Iterator', 'Symbol.toStringTag');
+  def(globalThis, 'Iterator', Iterator);
+
+  def(Array, 'fromAsync', { async fromAsync(items, f, t) {
+    var C = this, mapping = f !== undefined, out, i = 0, v;
+    if (mapping) callable(f);
+    var am = items[Symbol.asyncIterator], sm = am === undefined || am === null ? items[Symbol.iterator] : undefined;
+    if ((am !== undefined && am !== null) || (sm !== undefined && sm !== null)) {
+      out = typeof C === 'function' && C !== Array ? new C() : [];
+      for await (v of (am !== undefined && am !== null ? { [Symbol.asyncIterator]() { return am.call(items); } } : { [Symbol.iterator]() { return sm.call(items); } })) {
+        if (mapping) v = await f.call(t, v, i);
+        Object.defineProperty(out, i++, { value: v, writable: true, enumerable: true, configurable: true });
+      }
+      out.length = i;
+      return out;
+    }
+    var like = Object(items), n = toLen(like.length);
+    out = typeof C === 'function' && C !== Array ? new C(n) : new Array(n);
+    for (; i < n; i++) {
+      v = await like[i];
+      if (mapping) v = await f.call(t, v, i);
+      Object.defineProperty(out, i, { value: v, writable: true, enumerable: true, configurable: true });
+    }
+    out.length = n;
+    return out;
+  } }.fromAsync);
   // What `for await` walks: the object's async iterator, or its sync one with each value awaited.
   G.asyncIter = function (obj) {
     var m = obj[Symbol.asyncIterator];
@@ -1973,8 +2234,10 @@ void StateImpl::init_lib() {
   set_data(array_proto, "values", values);
   add_prop(array_proto, sym_iterator, values, P_WRITABLE | P_CONFIG);
 
+  Object* iterator_proto = new_object();  // %IteratorPrototype%: the built-in iterators and the generators inherit it
+  iter_proto->proto = iterator_proto;
   def(iter_proto, "next", iter_next_fn, 0);
-  add_prop(iter_proto, sym_iterator, ov(new_native("[Symbol.iterator]", return_this, 0)), P_WRITABLE | P_CONFIG);
+  add_prop(iterator_proto, sym_iterator, ov(new_native("[Symbol.iterator]", return_this, 0)), P_WRITABLE | P_CONFIG);
 
   const char* errors[] = {"Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError"};
   Function* error_ctor_fn = nullptr;
@@ -2037,17 +2300,15 @@ void StateImpl::init_lib() {
   for (const char* name : {"error", "warn"}) def(console, name, console_log, 0, num(1));
   def(global, "print", console_log, 0);
   def(global, "eval", global_eval, 1);
-  Function* date = new_native("Date", function_proto_fn, 0);
-  date->ctor = true;
-  set_data(global, "Date", ov(date));
-  def(date, "now", date_now, 0);
+  init_lib_date(*this);
 
   init_lib_more(*this);
   generics = new_object(nullptr);
   init_lib_regex(*this);
   init_lib_typed(*this);
   Value installer, ignored;
-  generator_proto = new_object(iter_proto);
+  generator_proto = new_object(iter_proto->proto);
+  set_data(generics, "IteratorPrototype", ov(iter_proto->proto));
   def(generator_proto, "next", gen_resume, 1, num(0));
   def(generator_proto, "throw", gen_resume, 1, num(1));
   def(generator_proto, "return", gen_resume, 1, num(2));

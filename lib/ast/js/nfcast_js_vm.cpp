@@ -254,17 +254,20 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
     g->fn = fn;
     g->thisv = thisv;
     g->new_target = f->new_target;
-    g->stack.assign(argv - 2, sp);
-    g->pc = 0;
-    fp--;
-    sp = argv - 2;
     if (p->is_generator) {
+      // The frame runs on through the parameters' defaults and patterns; GEN_START then hands the generator back.
       g->is_async = g->agen = p->is_async;
       if (g->agen) g->proto = async_generator_proto;
       Value pv = get_data(fn, a_prototype);
       if (pv.t == T_OBJ) g->proto = as_obj(pv);
-      return deliver(*this, ov(g), rk, aux);
+      g->state = G_RUNNING;
+      f->gen = g;
+      return true;
     }
+    g->stack.assign(argv - 2, sp);
+    g->pc = 0;
+    fp--;
+    sp = argv - 2;
     // An async function: it runs now, up to its first await; the caller gets the promise of its result.
     g->is_async = true;
     *sp++ = ov(g);  // rooted while JavaScript runs below
@@ -1234,6 +1237,24 @@ reload:
           return true;
         }
         CHECK(deliver(*this, rv, rk, aux));
+        goto reload;
+      }
+      case OP_GEN_START: {
+        GenObj* g = f->gen;
+        g->pc = static_cast<int>(pc - code->code.data());
+        g->stack.assign(f->base - 2, sp);
+        g->state = G_START;
+        RetKind rk = f->rk;
+        int aux = f->aux;
+        bool was_entry = f->entry;
+        sp = f->base - 2;
+        fp--;
+        if (was_entry) {
+          *sp++ = ov(g);
+          run_depth--;
+          return true;
+        }
+        CHECK(deliver(*this, ov(g), rk, aux));
         goto reload;
       }
       case OP_YIELD: {

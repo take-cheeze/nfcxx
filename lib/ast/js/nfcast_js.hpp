@@ -152,6 +152,8 @@ struct State {
   // The bytes an ArrayBuffer, typed array or DataView covers now (null for other values and detached buffers). They stay
   // where they are until JavaScript runs again (a resize may move them).
   std::uint8_t* buffer_bytes(Value v, std::size_t* size, int* bytes_per_element = nullptr);
+  // Detaches an ArrayBuffer (its bytes are freed, its views become empty); false when V is not one.
+  bool detach_buffer(Value v);
   Value host_object(HostClass* cls, void* data);
   void* host_data(Value v);  // null when V is not a host object
   HostClass* host_class(Value v);

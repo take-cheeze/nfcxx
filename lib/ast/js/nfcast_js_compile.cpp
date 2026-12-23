@@ -556,6 +556,7 @@ struct Compiler {
         destructure(pm->a, 'v');
       }
     }
+    if (p->is_generator) emit(OP_GEN_START);  // the parameters are bound by the call; the body waits for next()
     if (fn->flags & FF_EXPR_BODY) {
       expr(fn->a);
       emit(OP_RETURN);

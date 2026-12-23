@@ -6,7 +6,7 @@ and in strict mode (unless its flags say otherwise) and passes only when every r
 
 DRIVER is the built tests/nfcast-js/driver (NFCAST_JS_KEEP=dir tests/nfcast-js/run.sh leaves one in dir). The summary lists
 the share passing per directory; --out writes each file's verdict. A test that needs a host hook the driver has not
-($262: realms, agents, detaching buffers) is listed apart, as not measurable. Not part of run.sh: test262 is not vendored.
+($262.createRealm, $262.agent) is listed apart, as not measurable. Not part of run.sh: test262 is not vendored.
 """
 import argparse, collections, json, os, re, resource, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -45,8 +45,8 @@ def run_one(args):
     meta = meta_of(src)
     flags = meta['flags']
     rel = os.path.relpath(path, os.path.join(root, 'test'))
-    if '$262' in src:
-        return rel, 'unmeasurable', '$262'
+    if re.search(r'\$262\.(createRealm|agent|IsHTMLDDA|AbstractModuleSource)', src) or 'CanBlockIsFalse' in flags or 'CanBlockIsTrue' in flags:
+        return rel, 'unmeasurable', '$262'  # the driver's $262 has no other realms or agents
     if 'module' in flags:
         return rel, 'fail', 'module'
     harness = []

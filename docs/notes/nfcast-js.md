@@ -21,7 +21,7 @@ nfcast::js::Result r = S.exec("[1, 2, 3].map(x => add(x, 10)).join()", "main.js"
 ```
 
 **Not a QuickJS replacement yet**: see "What is missing" and "The way to mruby-mvjs" below. On test262 (revision
-`2d7b22ad5277`, each file in sloppy and strict mode) it passes 32,097 of 54,110 files (59.3%), where the quickjs-ng that
+`2d7b22ad5277`, each file in sloppy and strict mode) it passes 35,482 of 54,110 files (65.6%), where the quickjs-ng that
 rpg-maker-clone pins passes 83.2%; `tests/nfcast-js/test262.py` measures it.
 
 ## Layout
@@ -39,6 +39,7 @@ rpg-maker-clone pins passes 83.2%; `tests/nfcast-js/test262.py` measures it.
 | `nfcast_js_more.cpp` | Reflect, the symbol registry and the well-known symbols, the URI functions |
 | `nfcast_js_regex.cpp` | the regular expression compiler and matcher, RegExp objects |
 | `nfcast_js_typed.cpp` | ArrayBuffer, the typed arrays, DataView |
+| `nfcast_js_date.cpp` | Date |
 
 Tests: `tests/nfcast-js/run.sh` (below). `NFCAST_JS_DIS=1` prints the bytecode of every compiled function on stderr.
 
@@ -133,17 +134,16 @@ run (JavaScript called from C) does not collect. A host that keeps a value acros
   sloppy and strict code (a write that cannot be made throws in strict code).
 - **Built-ins**: Object, Function (call, apply, bind, the `Function` constructor), Array, String, Number, Boolean, Symbol
   (the registry and the well-known symbols `iterator`, `asyncIterator`, `hasInstance`, `toPrimitive`, `toStringTag`,
-  `species`), Math, JSON, Map, Set, Promise, RegExp, ArrayBuffer (resizable too), the typed arrays, DataView, Reflect, the
-  iteration protocol, Error and its subtypes (`cause`, `stack`, AggregateError), the URI functions, `parseInt`,
-  `parseFloat`, `isNaN`, `isFinite`, `globalThis`, `console`, `queueMicrotask`, `Date.now()`, indirect `eval`.
+  `species`), Math, JSON, Map, Set, Promise, RegExp, Date, ArrayBuffer (resizable too), the typed arrays, DataView, Reflect,
+  Iterator and the iterator helpers, WeakMap / WeakSet / WeakRef / FinalizationRegistry (see below), the iteration protocol, Error and its subtypes (`cause`, `stack`, AggregateError), the URI functions, `parseInt`,
+  `parseFloat`, `isNaN`, `isFinite`, `globalThis`, `console`, `queueMicrotask`, indirect `eval`.
 
 ## What is missing
 
 Each of these is a `SyntaxError` naming it, or an absent global, not a silent difference:
 
 - Modules (`import` / `export`, dynamic `import()`), `with`, BigInt, `using` declarations.
-- Date (beyond `Date.now()`), WeakMap / WeakSet / WeakRef, Proxy, Iterator helpers, Atomics and SharedArrayBuffer,
-  Temporal, Intl.
+- Proxy, Atomics and SharedArrayBuffer, Temporal, Intl.
 - In regular expressions: Unicode property escapes (`\p{...}`), the `v` flag, inline modifiers, duplicate group names.
 - Direct `eval` seeing the caller's local variables: `eval` always runs against the globals.
 - Some early errors: the common ones are checked (redeclarations, strict-mode names and literals, parameter lists,
@@ -164,7 +164,10 @@ And these differ from the specification on purpose or for now:
 - `JSON.parse` takes no reviver and `JSON.stringify` no replacer.
 - `Math.random` is a fixed-seed xorshift: the host seeds `StateImpl::rng` when it wants another sequence.
 - `console.log` renders objects in its own compact form, not Node's.
-- The matchAll iterators are kept alive by a map (there are no weak maps yet).
+- The weak collections hold their keys strongly (the collector has no weak references): a WeakMap entry lives as long
+  as the map, a WeakRef never clears, a FinalizationRegistry never calls back. The matchAll iterators are kept alive by a
+  map for the same reason.
+- Date has no time zone database: local time is UTC and `getTimezoneOffset()` is 0.
 
 ## The host API, next to the QuickJS calls mruby-mvjs makes
 
@@ -193,11 +196,11 @@ Regular expressions, typed arrays with the host's view of their bytes, promises 
 in. What the engine's own shims and the MV / MZ runtime still need, in order:
 
 1. Direct `eval` over the caller's scope (damage formulas and script commands read locals such as `a`, `b`, `v`).
-2. Date, WeakMap, and modules for MZ's loader.
+2. Modules for MZ's loader.
 3. A build of `mruby-mvjs` against nfcast-js behind a switch, compared frame by frame with the QuickJS build. No MV or MZ
    core script has been run on nfcast-js yet.
 
-For test262 the largest remaining groups are the early errors, Proxy, the Iterator helpers, BigInt, modules and Date; the
+For test262 the largest remaining groups are BigInt, modules, the rarer early errors, Proxy and `with`; the
 14% of the suite that is Temporal and Intl is out of scope (QuickJS does not pass it either).
 
 ## Tests
