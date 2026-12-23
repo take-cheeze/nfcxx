@@ -5807,6 +5807,143 @@ void list_all_objects(Shared &sh) {
   text.insert(body, "  (eval (call void &\"mrbbc_list_all_objects\"))\n");
 }
 
+// The nearest instruction before the call insns[idx] that sets R[reg] (literal_name's search), or null.
+const mrb::Insn *operand_setter(const std::vector<mrb::Insn> &insns, std::size_t idx, unsigned reg) {
+  for (std::size_t j = idx; j-- > 0;) {
+    const mrb::Insn &w = insns[j];
+    if (!is_jump_op(w.op) && !ext_prefix(w) && !w.args.empty() && w.args[0] == reg) return &w;
+  }
+  return nullptr;
+}
+
+// Whether R[reg] at the call insns[idx] is the value of a def or of a declaration (`private def m`, `private attr_reader
+// :a`): a name that call's own operands spell, not one the program computed.
+bool declared_name(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx, unsigned reg) {
+  static const std::set<std::string> kDeclaring = {"attr",          "attr_reader", "attr_writer", "attr_accessor",
+                                                   "define_method", "alias_method", "private",     "public",
+                                                   "protected",     "module_function"};
+  const mrb::Insn *w = operand_setter(insns, idx, reg);
+  if (w == nullptr) return false;
+  if (w->op == mrb::OP_DEF || w->op == mrb::OP_TDEF || w->op == mrb::OP_SDEF) return true;
+  return is_send(w->op) && kDeclaring.count(sym_at(irep, w->args.at(1), w->pc)) != 0;
+}
+
+// The methods that look a method up by a name operand: the ones that test it (respond_to?, ...) and, in kChanging, the
+// declarations that change it (their name operands: alias_method's is its second, define_method's its first, which
+// replaces the def of that name).
+const std::set<std::string> kTesting = {
+    "respond_to?", "method_defined?", "public_method_defined?", "private_method_defined?", "protected_method_defined?",
+    "instance_method", "public_instance_method", "method", "public_method"};
+const std::set<std::string> kChanging = {"remove_method", "undef_method", "alias_method", "private", "public",
+                                         "protected", "module_function", "private_class_method", "define_method"};
+
+// The names a program gives a kTesting method (`alias can? respond_to?`, `alias_method :can?, :respond_to?`), added to
+// `testing`: a call of one tests a name as the method's own does. False when such an alias has a computed name.
+bool testing_aliases(const mrb::Irep &irep, std::set<std::string> &testing) {
+  bool named = false;
+  for (const std::string &sym : irep.syms) named = named || kTesting.count(sym) != 0;
+  for (const mrb::Pool &p : irep.pool) named = named || (p.kind == mrb::Pool::Kind::Str && kTesting.count(p.s) != 0);
+  if (named) {
+    const std::vector<mrb::Insn> insns = decode_lowered(irep);
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      std::string name, old;
+      if (in.op == mrb::OP_ALIAS) {
+        if (kTesting.count(sym_at(irep, in.args.at(1), in.pc)) != 0) testing.insert(sym_at(irep, in.args.at(0), in.pc));
+      } else if (is_send(in.op) && in.op != mrb::OP_SEND0 && in.op != mrb::OP_SSEND0 && (in.args.at(2) & 0x0f) == 2 &&
+                 sym_at(irep, in.args.at(1), in.pc) == "alias_method" &&
+                 literal_name(irep, insns, i, in.args[0] + 2, old) && kTesting.count(old) != 0) {
+        if (!literal_name(irep, insns, i, in.args[0] + 1, name)) return false;
+        testing.insert(name);
+      }
+    }
+  }
+  for (const auto &child : irep.reps)
+    if (!testing_aliases(child, testing)) return false;
+  return true;
+}
+
+// Whether some call that looks a method up by name takes a name that is not a literal (literal_name, the rule a send's
+// name follows). A call of a `testing` method (kTesting and its aliases) counts; so do a send of one by a literal name,
+// whatever its operand, and `instance_method` of one, whose UnboundMethod is called with any name. A kChanging
+// declaration counts as a plain call (define_method as a literal send too) unless its name operands are literals or
+// another declaration's value (declared_name).
+// The literal operands go to `literals`: a String one is matched as a computed name is.
+bool looks_up_computed_name(const mrb::Irep &irep, const std::set<std::string> &testing, std::set<std::string> &literals) {
+  bool named = false;
+  for (const std::string &sym : irep.syms) named = named || testing.count(sym) != 0 || kChanging.count(sym) != 0;
+  for (const mrb::Pool &p : irep.pool)
+    named = named || (p.kind == mrb::Pool::Kind::Str && (testing.count(p.s) != 0 || kChanging.count(p.s) != 0));
+  if (named) {
+    const std::vector<mrb::Insn> insns = decode_lowered(irep);
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      if (!is_send(in.op)) continue;
+      // a kChanging call's literal operand: a String keeps its name (a Symbol literal's is kept as any Symbol value's is)
+      const auto keep_string = [&](unsigned reg, const std::string &name) {
+        const mrb::Insn *w = operand_setter(insns, i, reg);
+        if (w != nullptr && (w->op == mrb::OP_STRING || w->op == mrb::OP_FSTRING)) literals.insert(name);
+      };
+      const std::string &call = sym_at(irep, in.args.at(1), in.pc);
+      const unsigned n = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0 ? 0 : (in.args.at(2) & 0x0f);
+      const bool sends = call == "send" || call == "__send__" || call == "public_send";
+      std::string lit;
+      if (n == 0) continue;
+      if (kChanging.count(call) != 0) {
+        if (n == 15) return true;
+        for (unsigned k = call == "alias_method" ? 2 : 1; k <= (call == "define_method" ? 1 : n); ++k) {
+          if (literal_name(irep, insns, i, in.args[0] + k, lit)) keep_string(in.args[0] + k, lit);
+          else if (!declared_name(irep, insns, i, in.args[0] + k)) return true;
+        }
+        continue;
+      }
+      if (!sends && testing.count(call) == 0) continue;
+      if (n == 15 || !literal_name(irep, insns, i, in.args[0] + 1, lit)) {
+        if (!sends) return true;
+      } else if (sends && testing.count(lit) != 0) {
+        return true;
+      } else if (sends && lit == "define_method" && n >= 2) {
+        if (!literal_name(irep, insns, i, in.args[0] + 2, lit)) return true;
+        keep_string(in.args[0] + 2, lit);
+      } else if (!sends) {
+        if ((call == "instance_method" || call == "public_instance_method") && testing.count(lit) != 0) return true;
+        literals.insert(lit);
+      }
+    }
+  }
+  for (const auto &child : irep.reps)
+    if (looks_up_computed_name(child, testing, literals)) return true;
+  return false;
+}
+
+// --no-sym-names keeps no string for a name the program only defs: its symbol is an index. A program that can list its
+// methods (a send or a symbol of one of these names in any irep; a send by a computed name of none is refused at run time)
+// prints those symbols, and one that looks a method up by a computed name (looks_up_computed_name) matches a string
+// against them, so its method names keep their strings (str_sym_names); a literal name so looked up keeps its own. Only
+// strings are added: no binding reads their absence.
+void keep_listed_method_names(Shared &sh, const mrb::Irep &root) {
+  static const std::set<std::string> kListing = {
+      "instance_methods", "public_instance_methods", "private_instance_methods", "protected_instance_methods",
+      "methods", "public_methods", "private_methods", "protected_methods", "singleton_methods"};
+  std::function<bool(const mrb::Irep &)> lists = [&](const mrb::Irep &irep) {
+    for (const std::string &sym : irep.syms)
+      if (kListing.count(sym) != 0) return true;
+    for (const auto &child : irep.reps)
+      if (lists(child)) return true;
+    return false;
+  };
+  std::set<std::string> literals;
+  std::set<std::string> testing = kTesting;
+  const bool all = lists(root) || !testing_aliases(root, testing) || looks_up_computed_name(root, testing, literals);
+  for (const auto &entry : sh.sym_ids) {
+    const std::string &name = entry.first;
+    if (sh.defined.count(name) == 0 && sh.methods_named.count(name) == 0) continue;
+    if (!all && literals.count(name) == 0) continue;
+    symbol_data(sh, name);
+    sh.str_sym_names.insert(name);
+  }
+}
+
 void static_names_table(Shared &sh) {
   for (const std::string &name : sh.defined) symbol_data(sh, name);  // a def's name is a static name too
   for (const auto &named : sh.methods_named) symbol_data(sh, named.first);
@@ -6734,6 +6871,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (sh.static_mixins) forbid_dynamic_mixins(sh);
   // ObjectSpace.each_object: every object goes on the runtime's list from the start (mrbbc_list_all_objects)
   if (sh.functions.find("&\"mrbbc_each_object\"") != std::string::npos) list_all_objects(sh);
+  if (g_strip_symtab && g_no_sym_names) keep_listed_method_names(sh, module.root);
   if (!sh.sym_id_items.empty()) number_sym_ids(sh);
   if (!options.sym_map.empty()) {
     std::ofstream out(options.sym_map);

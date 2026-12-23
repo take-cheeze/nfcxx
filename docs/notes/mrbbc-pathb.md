@@ -905,9 +905,16 @@ in all three value layouts with and without GC stress. It also reports build tim
 ### Byte-oriented String character iteration
 
 String#each_char with an explicit block yields fresh one-byte Strings and returns the receiver, matching the
-pinned mruby build without UTF-8 mode. It supports binary bytes, frozen receivers, live receiver growth/shrinkage,
-block next/break/method return, and user-method overrides. Blockless enumeration and extra arguments remain refused.
+pinned mruby build without UTF-8 mode (`"aéb".each_char { }` runs its block four times, CRuby three). It supports
+binary bytes, frozen receivers, live receiver growth/shrinkage, block next/break/method return, and user-method
+overrides. Extra arguments are refused, and so is `chars` with a block.
 The iterator roots its receiver, closure and yielded String while the block allocates.
+
+A blockless `each_char` is an Enumerator. Its `to_a`, `first` and `with_index` give whole UTF-8 characters, as `chars`
+does (`"aéb".each_char.to_a.size` and `"aéb".chars.size` are 3, the `é` one two-byte String); a block run through it
+still gets bytes (`each_char.map { }` runs four times), and its `size` is nil (CRuby: 3). `reverse` keeps a
+character's bytes together too. `each_byte` and `bytes` are CRuby's. `size`, `length` and `[]` count bytes (see
+"Deviations": "Strings are bytes"). On ASCII and on binary (non-UTF-8) input an unmutated receiver gives CRuby's results.
 
 `tests/bc2cpp/mrbbc_each_char.rb` compares 90 unchanged binary inputs and the SSA `all_digits?` method with CRuby
 (ASCII-8BIT input) in all layouts with normal/stress GC, plus wrong-block/receiver and refusal cases. Mutation
@@ -1237,7 +1244,11 @@ return). EXCEPT, RESCUE and RAISEIF read the recorded error; the uncaught protoc
 unchanged when no handler is active. See "Nested rescue" for several handlers.
 
 An exception object is an instance of its class with the message in a hidden ivar: `e.message` is the String, or the class
-name when there is none. The core exception classes (StandardError, ArgumentError, NoMethodError, ...) are made on first use
+name when there is none. `Klass.new`, `Klass.new(nil)`, `Klass.exception` (the class
+method, which is `new` of the same arguments) and `raise Klass` keep no message (nil), so `Klass.new == Klass.new("Klass")`
+is false, as CRuby's. `==` of two exceptions is CRuby's: the same object, or the same class, message
+and backtrace (nil for both until raised; a program's own `==` dispatches first); `eql?` and `hash` stay identity.
+The core exception classes (StandardError, ArgumentError, NoMethodError, ...) are made on first use
 and kept outside the class registry, so `class ArgumentError` still refuses. `raise` of an exception object re-raises it.
 Re-raising preserves identity and instance variables through rescue and ensure, including under GC.
 `Kernel#loop` catches `StopIteration` subclasses and returns the exception's `result`; the Ruby sources must supply that class and accessor.
@@ -1260,7 +1271,7 @@ numbers fixed by the lowering, as attr_accessor's are), and `new` takes the memb
 many is ArgumentError "struct size differs"). Not lowered: a keyword_init and computed member names (NotImplementedError
 "Struct.new with member names the program computes is not lowered yet" at run time, when the lowering has not refused a
 member's call first) and keyword arguments to `new` (NotImplementedError). A block, inspect, equality, `eql?`, `hash`, to_h
-without a block, members, `deconstruct`, `dup` and subclassing are lowered; see "Class.new and Struct.new blocks". `File.open(path[, "r" | "rb"]) { |io| ... }` reads the file whole and yields a File whose
+without a block, members, `deconstruct`, `deconstruct_keys`, `to_a` (and a splat, `a, b = *s`, which spreads the members), `dup`, subclassing and an `initialize` of the program that calls `super` (Struct#initialize: the arguments are the members, as `new`'s) are lowered; see "Class.new and Struct.new blocks". `File.open(path[, "r" | "rb"]) { |io| ... }` reads the file whole and yields a File whose
 `read` returns the content once; after the block, `read` raises IOError.
 `File#path` returns the original path before and after close; `::File` resolves the hosted class. Without a block,
 `File.open(path[, "r" | "rb"])` is that File itself, open: `read` gives the rest of the content, and `read(length)` at most
@@ -1321,13 +1332,13 @@ target). CRuby 4.0.6 gave the same text for the targets UTF-16LE, EUC-JP and US-
 `tests/bc2cpp/mrbbc_rescue.rb` compares four methods of one rescue clause (a rescued error, a return inside the region, a
 value from a local, an error no clause lists) with CRuby, in the three layouts with default/stress GC. The response-file and driver-options worlds run natively (their run scripts' `SCRIPT_WORLD_BACKEND=mrbbc`
 branch, 16 and 54 cases), and both are in `worlds-mrbbc.list`. An `ensure` is lowered (see "Ensure jumps",
-"Ensure with rescues" and "Several ensures"), and so is a `retry` inside a block. Not done: exception `inspect` (it is
-the default `#<Foo:0x...>`, not `#<Foo: message>`),
+"Ensure with rescues" and "Several ensures"), and so is a `retry` inside a block. An exception's `inspect` is CRuby 3.3's:
+`#<Foo: message>` of its `to_s`, `Foo` alone when that is empty, and `#<Foo:"a\nb">` when it has a newline (a program's
+own `inspect` dispatches first). Not done:
 backtraces beyond `Exception#backtrace`'s stand-in (see "Mruby core builtins of the Discourse census"), the `Exception` API
 beyond `message`, `backtrace`, `exception`, `cause`, `set_backtrace`, `backtrace_locations` and `full_message`, and Struct
 beyond the above: `[]`, `[]=`, `each`, `each_pair`, `size`, `values`, `values_at`, `dig`, `select` and `to_h` with a block
-are NoMethodError, `to_a` is NotImplementedError and `a, b = *s` does not spread the members, `deconstruct_keys` gives every
-member whatever its argument, and an `initialize` of the program that calls `super` with the members is ArgumentError.
+are NoMethodError.
 
 ## The RITE 04.00 format (as mruby 4.0.0 writes and reads it)
 
@@ -3756,7 +3767,7 @@ as a class block (`mrbbc_class_exec`). CRuby 4.0's Data:
   constant names). A self call of `members`, `with` or `to_h` in a program that defines none of them is the receiver's call
   on self.
 - super in a method of a Data or Struct class (or a subclass of one) reaches the builtin `to_h`, `inspect`, `to_s`, `==`,
-  `eql?`, `hash` or `members` (`super_lookup` records it, `mrbbc_super_builtin` runs it: `def to_h = super.merge(...)`).
+  `eql?`, `hash` or `members`, and a Struct's `initialize` (`super_lookup` records it, `mrbbc_super_builtin` runs it: `def to_h = super.merge(...)`).
 
 `data_define.rb` (CRuby's run: the pinned mruby has no Data) covers these, with a class method and a private method of
 the block, a nested and an anonymous class, a subclass of a Data class and of a Struct class.
@@ -4095,7 +4106,8 @@ nil does not get a user method), so `1 == obj` is false, as mruby's Integer#== i
 - Pattern matching (case/in, `in`, `=>`): `MATCHERR` raises NoMatchingPatternError "pattern not matched" (mruby's class,
   under StandardError, and message) unless its register is truthy (`mrbbc_matcherr`). An array pattern's `deconstruct` is
   an Array itself or a Struct's or Data's member values (CRuby's; mruby 4.1's Struct has none), a hash pattern's
-  `deconstruct_keys` a Hash itself or a Struct's or Data's `to_h`, and mruby 4.1's codegen's internal `__pat_values(keys)`
+  `deconstruct_keys` a Hash itself or a Struct's or Data's members of the keys asked for (CRuby's: the keys up to the first
+  that names no member, `{}` for more keys than members, every member for nil), and mruby 4.1's codegen's internal `__pat_values(keys)`
   (the values, or false when a key is missing) and `__except(keys)` (the Hash without them, a `**rest`) are lowered
   (`mrbbc_core_extra`). As in mruby, an array pattern sends `deconstruct` to any subject (CRuby tests `respond_to?`
   first), so a subject without one raises NoMethodError rather than failing the clause.
@@ -4529,12 +4541,15 @@ The builtins optcarrot's ROM loading, PPU and option parsing use (`optcarrot_bui
 Builtins the Discourse census named most among the refused mruby core methods, on the receivers they have in mruby (any
 other receiver is NoMethodError at run time, as with every builtin here; a name the program defines dispatches first):
 
-- `Exception#backtrace`: an Array of Strings. Every exception object the runtime makes is a raised one (`mrbbc_rescue_class`;
-  `Exception.new` is not lowered), and the runtime keeps no source locations, so the Array has one String, the program's
+- `Exception#backtrace`: an Array of Strings, or nil for an exception from `new` that was not raised yet. The runtime
+  keeps no source locations, so a raised exception's Array has one String, the program's
   name: the stand-in for "file:line" that an uncaught error prints too (a deviation, below).
-- `Exception#exception`: the exception itself without an argument or with itself; with a String message, a clone of it
+- `Exception#exception`: the exception itself without an argument or with itself; with a String message or nil, a clone of it
   (its instance variables, and so its backtrace) with that message, as CRuby's `exc_exception` (the pinned mruby's clone has
-  no backtrace). A class receiver (`ArgumentError.exception`) is the construction that is not lowered (NotImplementedError).
+  no backtrace). A class receiver (`ArgumentError.exception`, `Klass.exception("msg")`) is `new` of the same arguments,
+  through the class's own `initialize` when it has one (tests/mrbbc/lower/exception_class_exception.rb), of up to 14
+  positional arguments; a splat or keywords at the call are not lowered. An instance's `exception` of two or more is
+  ArgumentError, as CRuby's.
 - `reverse_each` without a block, of an Array or a Hash: an Array of the elements (a Hash's `[key, value]` pairs) from the
   last to the first, which the chained call takes (`versions.reverse_each.detect { ... }`), as the other blockless
   iterators here give the Enumerator's `to_a`; a Range's raises NotImplementedError.
@@ -4650,6 +4665,24 @@ them, so their tests have CRuby `.want` files):
   `mrbbc_respond_to`): as CRuby's, a private or protected method of the program answers true only with a truthy
   include_all (the pinned mruby counts them either way). A builtin name is still the run-time NotImplementedError of
   `mrbbc_reflect`.
+  The name may be one the program builds at run time. The lowerer's default (`--no-sym-names`) keeps no string for a name
+  the program only defs, so a program keeps every method name's string when it lists its methods (`instance_methods`,
+  `methods` and their kin) or passes a name that is not a literal to `respond_to?`, `method_defined?` (and its
+  public/private/protected forms), `instance_method`, `public_instance_method` or `method`; a String literal there keeps
+  that one name. A name the program gives one of these with `alias` or `alias_method` counts as the method does, and so
+  does `instance_method(:respond_to?)` (the UnboundMethod is called with any name). A tested method reached by a send
+  whose own name is computed (`obj.send(m, name)`) is not seen: a def-only method answers there as one without a name
+  (false). The declarations that look a method up by name count the same way when called plainly with a name operand
+  that is neither a literal nor another declaration's value (`private def m`): `remove_method`, `undef_method`,
+  `alias_method` (its old name), `private`, `public`, `protected`, `module_function`, `private_class_method`, and
+  `define_method` (its name replaces the def of that name; as `send(:define_method, name)` too). Sent by a literal name
+  (`send(:remove_method, name)`, `send(:private, name)`) the others are not counted: a def-only name is a NameError
+  there. Other programs' symbol tables hold no such strings.
+- `method_defined?(name)` and `method_defined?(name, inherit)` of a class or module (`mrbbc_mod_query`): as CRuby's, true
+  for a public or protected instance method only (the pinned mruby counts a private one too), whether the method is the
+  class's own, inherited, an included module's, an `attr_*` or a `define_method` one; one made private later (`private
+  :name`) or removed by `undef_method` is none, and a falsy `inherit` looks at the class itself. A method of a builtin
+  class (`String.method_defined?(:upcase)`) is still answered false, apart from Object's own, which every class has.
 - `Integer(x[, base], exception: flag)` and `Float(x, exception: flag)` (self calls; `mrbbc_kernel_conv_kw`): the one keyword
   is `exception`, true or false (CRuby's `unknown keyword: :k` and `expected true or false as exception: v` otherwise);
   false gives nil for a value that does not convert (an invalid String, nil, a value of no conversion, NaN or an
@@ -5467,7 +5500,8 @@ backend, a two-file program, the default and the `MRBBC_BACKTRACE=1` output).
   Classes are never collected (the class table is a root), and neither are symbols (interned names are retained for the process lifetime).
 - **Strings are bytes.** This build of mruby has no UTF-8 character handling: `size`, `length` and `[]` count bytes
   (`"é".size` is 2), and `inspect` escapes the bytes of a non-ASCII character as `\xHH`. The runtime does the same
-  (`chars` and `reverse` keep the bytes of a UTF-8 character together).
+  (`chars`, a blockless `each_char`'s `to_a` and `reverse` keep the bytes of a UTF-8 character together; `each_char` with a
+  block yields bytes).
 - **Collection forms.** A blockless iterator is not always an Enumerator: `reverse_each`, `each_slice(n)` and
   `Integer#step` give the Array of the values (the Enumerator's `to_a`), and others (`select`, `upto`) are refused. The lowered `<<` builtin covers
   Array, String and Integer receivers (an Integer's is the shift). String append checks its argument
@@ -5488,9 +5522,9 @@ backend, a two-file program, the default and the `MRBBC_BACKTRACE=1` output).
   `Exception#backtrace_locations` give one stand-in frame (the program's name, line 0, `<main>`) whatever the depth, and
   `instance_methods` lists the program's methods only (see "CRuby core builtins of the Discourse census"). The default
   random generator is seeded from the clock, not from the system's entropy.
-- **Recursion.** An array that contains itself inspects as `[...]`, as mruby does. `==` of two such arrays terminates
-  (see "Operators, to_s and inspect"). A Hash has no such guard: `inspect` of one that contains itself overflows the
-  stack, and one reached again through an Array is printed once more before the Array's `[...]`.
+- **Recursion.** An array that contains itself inspects as `[...]`, as mruby does, and a Hash reached again while it is
+  being inspected (as a value, as a key, or through an Array) as `{...}`. `==` of two such arrays terminates (see
+  "Operators, to_s and inspect").
 
 ## Tests
 

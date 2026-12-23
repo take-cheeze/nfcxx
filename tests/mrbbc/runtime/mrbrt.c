@@ -4281,6 +4281,11 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
     super_builtin_name = name;
     return -1;
   }
+  /* Struct#initialize, which sets the members from the arguments (struct_init): mrbbc_super_builtin runs it */
+  if (tag_of(self) == MRBBC_OBJ && obj_of(self)->cls->is_struct && kind == OWNER_INSTANCE && strcmp(name, "initialize") == 0) {
+    super_builtin_name = name;
+    return -1;
+  }
   /* Module#append_features(base) (`super` in ActiveSupport::Concern's): mrbbc_super_builtin includes the module */
   if (tag_of(self) == MRBBC_CLS && cls_of(self)->is_module && strcmp(name, "append_features") == 0 && argc == 1 && kw == 0) {
     super_builtin_name = name;
@@ -4553,14 +4558,8 @@ static void exception_init(const MV *obj, const MV *arg, long argc, long kw) {
     mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
   mrbbc_gc_enter(&frame, roots, 2);
   rc_fput(&roots[0], *obj);
-  if (given == 0) {
-    const char *name = obj_of(obj)->cls->name;
-    mrbbc_str_new(&roots[1], name, (long)strlen(name));
-  } else if (tag_of(arg) == MRBBC_NIL) {
-    mrbbc_str_new(&roots[1], "", 0);
-  } else {
-    rc_fput(&roots[1], *arg);
-  }
+  /* no message, or nil: mesg stays nil, and exc_message gives the class's name */
+  rc_fput(&roots[1], given == 0 ? nil_value() : *arg);
   mrbbc_setiv(&roots[0], "mesg", &roots[1]);
   {
     MV t = bool_value(1);
@@ -8091,6 +8090,24 @@ static int exc_unraised(const MV *exc) {
   return tag_of(&v) == MRBBC_TRUE;
 }
 
+/* An exception's message: its mesg, or its class's name when it has none (Klass.new, Klass.new(nil), raise Klass: the
+ * mesg stays nil, which exc_eq tells from a message that is the name). exc_message_cstr is its bytes, for the error record. */
+static const MV *exc_mesg(const MV *exc) {
+  MV *v = ivar_ref(exc, "mesg");
+  return v != NULL && tag_of(ivar_val(v)) == MRBBC_STR ? ivar_val(v) : NULL;
+}
+
+static const char *exc_message_cstr(const MV *exc) {
+  const MV *m = exc_mesg(exc);
+  return m != NULL ? str_of(m)->p : obj_of(exc)->cls->name;
+}
+
+static MV exc_message(const MV *exc) {
+  const MV *m = exc_mesg(exc);
+  const char *name = obj_of(exc)->cls->name;
+  return m != NULL ? *m : new_str_value(name, (long)strlen(name));
+}
+
 static void exc_mark_raised(const MV *exc) {
   if (tag_of(exc) == MRBBC_OBJ && ivar_defined(exc, "unraised")) {
     MV f = bool_value(0);
@@ -8182,8 +8199,9 @@ void mrbbc_raise_cause(const MV *first, long n, const MV *second, const MV *key,
   /* not reached: mrbbc_raise_call reads explicit_cause through raise_new */
 }
 
-/* A raise of class c with the String message msg: the exception object is made here, its message the String itself, so the
- * message keeps its encoding and all its bytes (the error record's copy is a NUL-terminated C string of at most 255). */
+/* A raise of class c with the String message msg, or nil for none: the exception object is made here, its message the
+ * String itself, so the message keeps its encoding and all its bytes (the error record's copy is a NUL-terminated C string
+ * of at most 255). */
 static void raise_with_message(MClass *c, const MV *msg) __attribute__((noreturn));
 static void raise_with_message(MClass *c, const MV *msg) {
   MV roots[2];
@@ -8192,7 +8210,7 @@ static void raise_with_message(MClass *c, const MV *msg) {
   rc_fput(&roots[1], *msg);
   set_obj(&roots[0], MRBBC_OBJ, obj_new(c));
   mrbbc_setiv(&roots[0], "mesg", &roots[1]);
-  raise_new(c->name, str_of(&roots[1])->p, &roots[0]);
+  raise_new(c->name, exc_message_cstr(&roots[0]), &roots[0]);
 }
 
 /* Class raises use the default exception protocol; custom construction and formatting hooks must not be skipped. */
@@ -8202,9 +8220,7 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
     /* a bare raise re-raises $! (the exception of the rescue clause that is running), else it is RuntimeError */
     errinfo_setup();
     if (tag_of(&errinfo_cur) == MRBBC_OBJ && exception_class(obj_of(&errinfo_cur)->cls)) {
-      MV message;
-      mrbbc_getiv(&message, &errinfo_cur, "mesg");
-      raise_record(obj_of(&errinfo_cur)->cls->name, tag_of(&message) == MRBBC_STR ? str_of(&message)->p : "", &errinfo_cur);
+      raise_record(obj_of(&errinfo_cur)->cls->name, exc_message_cstr(&errinfo_cur), &errinfo_cur);
     }
     mrbbc_raise("RuntimeError", "");
   }
@@ -8213,11 +8229,8 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
     raise_with_message(core_class("RuntimeError"), first);
   }
   /* raise of a rescued exception object (rescue => e; raise e): raised again with its class and its message */
-  if (tag_of(first) == MRBBC_OBJ && n == 1 && exception_class(obj_of(first)->cls)) {
-    MV message;
-    mrbbc_getiv(&message, first, "mesg");
-    raise_new(obj_of(first)->cls->name, tag_of(&message) == MRBBC_STR ? str_of(&message)->p : "", first);
-  }
+  if (tag_of(first) == MRBBC_OBJ && n == 1 && exception_class(obj_of(first)->cls))
+    raise_new(obj_of(first)->cls->name, exc_message_cstr(first), first);
   /* raise object, message: object.exception(message), a clone of the object carrying the message (the object keeps its own) */
   if (tag_of(first) == MRBBC_OBJ && n == 2 && exception_class(obj_of(first)->cls)) {
     MClass *c = obj_of(first)->cls;
@@ -8226,12 +8239,13 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
     if (find_chain(c, "exception", NULL, &buf) != NULL || find_chain(c, "to_s", NULL, &buf) != NULL ||
         find_chain(c, "message", NULL, &buf) != NULL)
       mrbbc_raise("NotImplementedError", "custom exception construction/formatting is not lowered yet");
-    if (tag_of(second) != MRBBC_STR) mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
+    if (tag_of(second) != MRBBC_STR && tag_of(second) != MRBBC_NIL)
+      mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
     mrbbc_gc_enter(&frame, r, 2);
     rc_fput(&r[0], *second);
     mrbbc_send0(&r[1], first, MRBBC_M_CLONE);
     mrbbc_setiv(&r[1], "mesg", &r[0]);
-    raise_new(c->name, str_of(&r[0])->p, &r[1]);
+    raise_new(c->name, exc_message_cstr(&r[1]), &r[1]);
   }
   if (tag_of(first) != MRBBC_CLS || cls_of(first)->is_module)
     mrbbc_raise("TypeError", "exception class/object expected");
@@ -8245,7 +8259,7 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
       /* raise Klass[, message] of a class with its own initialize (`def initialize(detail = "...") = super`): the instance
        * made by Klass.new([message]) through that initialize, raised with its message (the class's name without one).
        * r[1] is the instance and r[2] the message after it, as initialize's argument vector. */
-      MV r[4], message;
+      MV r[4];
       MrbbcGCFrame frame;
       int id;
       const long argc = n == 2 ? 1 : 0;
@@ -8255,14 +8269,15 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
       mrbbc_alloc(&r[1], first);
       id = mrbbc_find_init(&r[1], argc, 0);
       if (id >= 0) mrbbc_user_call(id, &r[3], &r[1], &r[0], argc);
-      mrbbc_getiv(&message, &r[1], "mesg");
-      raise_new(c->name, tag_of(&message) == MRBBC_STR ? str_of(&message)->p : c->name, &r[1]);
+      raise_new(c->name, exc_message_cstr(&r[1]), &r[1]);
     }
     if (n == 2 && tag_of(second) != MRBBC_STR && tag_of(second) != MRBBC_NIL)
       mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
-    /* without a message (raise Klass, raise Klass, nil) the message is the class's name, as Exception#to_s gives it */
-    if (n == 2 && tag_of(second) == MRBBC_STR) raise_with_message(c, second);
-    mrbbc_raise(c->name, c->name);
+    {
+      /* without a message (raise Klass, raise Klass, nil) the exception has none, as Klass.new's */
+      const MV none = nil_value();
+      raise_with_message(c, n == 2 ? second : &none);
+    }
   }
   {
     /* the instance is rooted in r (find_init allocates, and a collection in it must not free the instance); r[2] is the
@@ -8615,6 +8630,29 @@ static void struct_inspect(Buf *b, const MV *v) {
   buf_char(b, '>');
 }
 
+/* Exception#inspect, as CRuby 3.3's exc_inspect: of the exception's to_s (the program's when it has one), the class's
+ * name when that is empty, #<Class:"to_s"> (the String's inspect) when it has a newline, else #<Class: to_s> */
+static void exc_inspect(Buf *b, const MV *v) {
+  const char *cn = obj_of(v)->cls->name;
+  MV s = to_s_string(v);
+  int mark = gc_protect(&s);
+  if (str_of(&s)->len == 0) {
+    buf_str(b, cn);
+  } else {
+    buf_str(b, "#<");
+    buf_str(b, cn);
+    if (memchr(str_of(&s)->p, '\n', (size_t)str_of(&s)->len) != NULL) {
+      buf_char(b, ':');
+      inspect_value(b, &s);
+    } else {
+      buf_str(b, ": ");
+      buf_put(b, str_of(&s)->p, (size_t)str_of(&s)->len);
+    }
+    buf_char(b, '>');
+  }
+  gc_unprotect(mark);
+}
+
 /* Data#inspect (and to_s): #<data Name a=1, b="x"> (no name for a class no constant names yet) */
 /* mruby's Kernel#to_s of an object (mrb_any_to_s): #<Class:0x...> */
 static void obj_any_to_s(Buf *b, const MV *v) {
@@ -8775,6 +8813,10 @@ RT_SHARED void inspect_value(Buf *b, const MV *v) {
         data_inspect(b, v);
         break;
       }
+      if (id < 0 && exception_class(obj_of(v)->cls)) {
+        exc_inspect(b, v);
+        break;
+      }
       if (id < 0) {
         obj_default_inspect(b, v);
         break;
@@ -8819,11 +8861,22 @@ RT_SHARED void inspect_value(Buf *b, const MV *v) {
       /* mruby 4's form: `{k: 1, "s" => 2}` (a symbol key is written as its name and a colon) */
       const MHash *h = hash_of(v);
       long k;
+      int i, seen = 0, pushed;
       if (h->len == 0) {
         buf_str(b, "{}");
         break;
       }
+      /* a Hash in itself is {...}: the list is the Array case's (an MHash is marked by its header as an MAry is) */
+      for (i = 0; i < inspect_depth; i++) {
+        if (inspecting[i] == (const MAry *)(const void *)h) seen = 1;
+      }
+      if (seen) {
+        buf_str(b, "{...}");
+        break;
+      }
       buf_char(b, '{');
+      pushed = inspect_depth < INSPECT_DEPTH;
+      if (pushed) inspecting[inspect_depth++] = (const MAry *)(const void *)h;
       for (k = 0; k < h->len; k++) {
         if (k) buf_str(b, ", ");
         if (tag_of(&h->keys[k]) == MRBBC_SYM) {
@@ -8835,6 +8888,7 @@ RT_SHARED void inspect_value(Buf *b, const MV *v) {
         }
         inspect_value(b, &h->vals[k]);
       }
+      if (pushed) inspect_depth--;
       buf_char(b, '}');
       break;
     }
@@ -9094,6 +9148,24 @@ static void rat_to_r(MV *dst, const MV *v, int allow_nil);
 static void rat_parts(const MV *v, MV *num, MV *den);
 static void pathname_new(MV *dst, const MV *arg);
 
+static void exc_backtrace(MV *dst, const MV *recv);
+/* Exception#==: the same class, mesg and backtrace (CRuby's exc_equal; two unraised exceptions have nil backtraces) */
+static int exc_eq(const MV *a, const MV *b) {
+  MV x = nil_value(), y = nil_value(), bt[2];
+  MrbbcGCFrame frame;
+  int eq;
+  if (tag_of(b) != MRBBC_OBJ || obj_of(b)->cls != obj_of(a)->cls) return 0;
+  mrbbc_getiv(&x, a, "mesg");
+  mrbbc_getiv(&y, b, "mesg");
+  if (!value_eq(&x, &y)) return 0;
+  mrbbc_gc_enter(&frame, bt, 2);
+  exc_backtrace(&bt[0], a);
+  exc_backtrace(&bt[1], b);
+  eq = value_eq(&bt[0], &bt[1]);
+  mrbbc_gc_leave(&frame);
+  return eq;
+}
+
 RT_SHARED int value_eq(const MV *a, const MV *b) {
   if (is_str(a) && is_str(b)) {
     /* two Strings (the MRBBC_STR case below, ahead of the other tests): an include? of a list of words */
@@ -9116,6 +9188,7 @@ RT_SHARED int value_eq(const MV *a, const MV *b) {
     }
     if (id < 0 && is_set(a)) return set_eq(a, b);
     if (id < 0 && is_rational(a)) return rat_eq(a, b);
+    if (id < 0 && exception_class(obj_of(a)->cls)) return exc_eq(a, b);
     if (id < 0 && is_pathname(a)) {
       MV pa, pb;
       if (!is_pathname(b)) return 0;
@@ -9562,8 +9635,24 @@ void mrbbc_ary_push(MV *ary, const MV *v) {
 }
 
 
+/* The member values of a Struct or Data instance, in order, as a new Array (Struct#to_a, deconstruct). The members are
+ * read without a call, so only the Array is allocated. */
+static MV member_values(const MV *recv) {
+  const MV src = *recv;
+  const MClass *cls = obj_of(&src)->cls;
+  MV out = new_ary_value(cls_xr(cls)->nsmembers), v;
+  long i;
+  for (i = 0; i < cls_xr(cls)->nsmembers; i++) {
+    v = nil_value();
+    mrbbc_getiv(&v, &src, cls_xr(cls)->smembers[i]);
+    mrbbc_ary_push(&out, &v);
+  }
+  return out;
+}
+
 /* A splat (vm.c's mrb_ary_splat): an array is copied, nil is the empty array, and any other value is the array of itself,
- * except that an instance of a program class with a to_a of its own gives that. dst may be v. */
+ * except that an instance of a program class with a to_a of its own gives that and a Struct its members (Struct#to_a).
+ * dst may be v. */
 void mrbbc_splat(MV *dst, const MV *v) {
   MV src = *v, out;
   int id = tag_of(&src) == MRBBC_OBJ ? user_method(&src, "to_a", 0) : -1;
@@ -9584,7 +9673,9 @@ void mrbbc_splat(MV *dst, const MV *v) {
   } else if (tag_of(&src) == MRBBC_RANGE || tag_of(&src) == MRBBC_HASH || enumobj_value(&src) || (is_set(&src) && id < 0)) {
     /* a Range's or a Hash's (a Set's too: `except(*SET)`) (or a to_enum Enumerator's) to_a (a new Array): `[*0..4096]`, as vm.c's splat calls to_a */
     mrbbc_send0(&out, &src, MRBBC_M_TO_A);
-  } else if (id >= 0) {
+  } else if (id < 0 && tag_of(&src) == MRBBC_OBJ && obj_of(&src)->cls->is_struct) {
+    out = member_values(&src);
+} else if (id >= 0) {
     MV r;
     int pm;
     call_user(&r, id, &src, NULL);
@@ -14211,8 +14302,7 @@ static void send0_full(MV *dst, const MV *recv, int m) {
           }
           if (id < 0 && exception_value(recv)) {
             /* Exception#to_s: the mesg, or the class's name without one */
-            mrbbc_getiv(&r, recv, "mesg");
-            if (tag_of(&r) == MRBBC_NIL) r = new_str_value(obj_of(recv)->cls->name, (long)strlen(obj_of(recv)->cls->name));
+            r = exc_message(recv);
             break;
           }
           if (id < 0) {
@@ -14276,14 +14366,9 @@ static void send0_full(MV *dst, const MV *recv, int m) {
       /* the mesg, else the class's name (raise Klass, Klass.new). A program's to_s is not called: CRuby's message calls it,
        * mruby's does not, and the lowering does not choose between them here */
       if (tag_of(recv) != MRBBC_OBJ) no_method("message", recv);
-      {
-        /* dst may be recv's own register: the class is read before the mesg replaces it (an initialize that never
-         * calls super leaves no mesg) */
-        const int exc = exception_value(recv);
-        const char *cn = obj_of(recv)->cls->name;
-        mrbbc_getiv(dst, recv, "mesg");
-        if (tag_of(dst) == MRBBC_NIL && exc) rc_fput(dst, new_str_value(cn, (long)strlen(cn)));
-      }
+      /* (an initialize that never calls super leaves no mesg) */
+      if (exception_value(recv)) rc_fput(dst, exc_message(recv));
+      else mrbbc_getiv(dst, recv, "mesg");
       return;
     case MRBBC_M_SIZE:
     case MRBBC_M_LENGTH:
@@ -14610,6 +14695,10 @@ static void send0_full(MV *dst, const MV *recv, int m) {
           mrbbc_raise("NotImplementedError", "Range#to_a over more than 2**24 values is not lowered yet");
         r = new_ary_value(to >= from ? (long)(to - from + 1) : 0);
         for (k = from; k <= to; k++) rc_push_item(&ary_of(&r)->items[ary_of(&r)->len++], int_value(k));
+        break;
+      }
+      if (tag_of(recv) == MRBBC_OBJ && obj_of(recv)->cls->is_struct) {
+        r = member_values(recv);
         break;
       }
       if (tag_of(recv) != MRBBC_HASH) mrbbc_raise("NotImplementedError", "to_a is lowered for an Array, a Hash and an Integer Range only");
@@ -15504,7 +15593,8 @@ void mrbbc_str_grapheme_clusters(MV *dst, const MV *recv) {
 }
 
 /* method_defined? and const_defined? (lower_send's mod_query): whether the class or module has the instance method
- * (any visibility, as mruby answers it), or the constant (the inherit flag counts, when given; a name that is no
+ * (a public or protected one, as CRuby answers it; private_, protected_ and public_method_defined? take one visibility), or
+ * the constant (the inherit flag counts, when given; a name that is no
  * constant is a NameError). */
 int mrbbc_const_defined(const char *name);
 static int object_method_name(const char *name);
@@ -15547,7 +15637,8 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
     const int undefined = (d = scl_find(&owner, name, &buf)) != NULL && d->id < 0;
     if (undefined) d = NULL;
     if (which == MRBBC_S_METHOD_DEFINED) {
-      rc_fput(dst, bool_value(d != NULL || (!undefined && name != NULL && (object_method_name(name) || builtin_name(name)))));
+      if (d != NULL) rc_fput(dst, bool_value(d->visibility != 1));
+      else rc_fput(dst, bool_value(!undefined && name != NULL && (object_method_name(name) ? !kernel_function_name(name) : builtin_name(name))));
     } else {
       const int want = which == MRBBC_S_PRIVATE_METHOD_DEFINED ? 1 : which == MRBBC_S_PROTECTED_METHOD_DEFINED ? 2 : 0;
       if (d == NULL && !undefined && name != NULL && object_method_name(name)) rc_fput(dst, bool_value(kernel_function_name(name) == (want == 1) && want != 2));
@@ -15558,17 +15649,15 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
   /* method_defined?(name, false) and the visibility forms with the inherit flag false: the methods of the class itself (its own
    * defs, not its ancestors' or Object's builtins: IPAddr.method_defined?(:as_json, false)) */
   const int own_only = n == 2 && which != MRBBC_S_CONST_DEFINED && !mrbbc_truthy_ptr(second);
-  if (which == MRBBC_S_METHOD_DEFINED) {
-    rc_fput(dst, bool_value((own_only ? find_def(c->defs, name, &buf) : find_chain(c, name, NULL, &buf)) != NULL));
-    return;
-  }
   if (which != MRBBC_S_CONST_DEFINED) {
-    /* private_, protected_ and public_method_defined?: an instance method of that visibility */
+    /* the instance method's visibility (0 public, 1 private, 2 protected; -1 for none). Object's and Kernel's builtins, which
+     * a class inherits and a module does not: Kernel's functions are private, the rest public */
     const MDef *d = own_only ? find_def(c->defs, name, &buf) : find_chain(c, name, NULL, &buf);
-    const int want = which == MRBBC_S_PRIVATE_METHOD_DEFINED ? 1 : which == MRBBC_S_PROTECTED_METHOD_DEFINED ? 2 : 0;
-    /* Object's and Kernel's builtins: Kernel's functions are private, the rest public */
-    if (d == NULL && !own_only && name != NULL && object_method_name(name)) rc_fput(dst, bool_value(kernel_function_name(name) == (want == 1) && want != 2));
-    else rc_fput(dst, bool_value(d != NULL && (int)d->visibility == want));
+    int vis = -1;
+    if (d != NULL) vis = d->id < 0 ? -1 : (int)d->visibility; /* (an undef_method entry is no method) */
+    else if (!own_only && !c->is_module && name != NULL && object_method_name(name)) vis = kernel_function_name(name) ? 1 : 0;
+    if (which == MRBBC_S_METHOD_DEFINED) rc_fput(dst, bool_value(vis == 0 || vis == 2));
+    else rc_fput(dst, bool_value(vis == (which == MRBBC_S_PRIVATE_METHOD_DEFINED ? 1 : which == MRBBC_S_PROTECTED_METHOD_DEFINED ? 2 : 0)));
     return;
   }
   if (!(name[0] >= 'A' && name[0] <= 'Z')) {
@@ -24279,6 +24368,55 @@ static void data_to_h(MV *dst, const MV *recv) {
   mrbbc_gc_leave(&frame);
 }
 
+/* The member a deconstruct_keys key names (CRuby's rb_struct_pos): a Symbol or a String its name, a number its index
+ * (a negative one from the end); -1 for none. Any other key is CRuby's TypeError. */
+static long member_pos(const MClass *c, const MV *key) {
+  long n = cls_xr(c)->nsmembers, i;
+  if (tag_of(key) == MRBBC_SYM || tag_of(key) == MRBBC_STR) {
+    const char *p = tag_of(key) == MRBBC_SYM ? sym_of(key) : str_of(key)->p;
+    size_t len = tag_of(key) == MRBBC_SYM ? strlen(p) : (size_t)str_of(key)->len;
+    for (i = 0; i < n; i++) {
+      const char *m = member_name(c, i);
+      if (strlen(m) == len && memcmp(m, p, len) == 0) return i;
+    }
+    return -1;
+  }
+  if (tag_of(key) == MRBBC_INT || (tag_of(key) == MRBBC_FLT && fabs(flt_of(key)) < 9e18)) {
+    int64_t k = tag_of(key) == MRBBC_INT ? int_of(key) : (int64_t)flt_of(key);
+    if (k < 0) k += n;
+    return k >= 0 && k < n ? (long)k : -1;
+  }
+  if (tag_of(key) == MRBBC_NIL) mrbbc_raise("TypeError", "no implicit conversion from nil to integer");
+  {
+    char msg[160];
+    snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", type_text(key));
+    mrbbc_raise("TypeError", msg);
+  }
+  return -1;
+}
+
+/* deconstruct_keys(keys) of a Struct or Data instance, keys an Array: {key: value} of the keys up to the first that names no
+ * member, and {} for more keys than members (CRuby's rb_struct_deconstruct_keys) */
+static void data_keys_h(MV *dst, const MV *recv, const MV *keys) {
+  MClass *c = obj_of(recv)->cls;
+  MV roots[5];
+  MrbbcGCFrame frame;
+  long i, pos;
+  mrbbc_gc_enter(&frame, roots, 5);
+  rc_fput(&roots[0], *recv);
+  rc_fput(&roots[1], *keys);
+  mrbbc_hash_new(&roots[2], 0);
+  for (i = 0; ary_of(&roots[1])->len <= cls_xr(c)->nsmembers && i < ary_of(&roots[1])->len; i++) {
+    rc_fput(&roots[3], ary_of(&roots[1])->items[i]);
+    if ((pos = member_pos(c, &roots[3])) < 0) break;
+    rc_fput(&roots[4], nil_value());
+    mrbbc_getiv(&roots[4], &roots[0], cls_xr(c)->smembers[pos]);
+    mrbbc_hash_set(&roots[2], &roots[3], &roots[4]);
+  }
+  rc_fput(dst, roots[2]);
+  mrbbc_gc_leave(&frame);
+}
+
 /* Data#with(**kwargs): the receiver itself with no keywords, else a new instance of its class with the receiver's members
  * and the keywords' values (the same checks as new's); positional arguments are an ArgumentError */
 void mrbbc_data_with(MV *dst, MV *argv, long argc, long kw) {
@@ -24479,6 +24617,11 @@ void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw) {
     rc_fput(dst, nil_value());
     return;
   }
+  if (strcmp(name, "initialize") == 0 && tag_of(&argv[0]) == MRBBC_OBJ && obj_of(&argv[0])->cls->is_struct) {
+    struct_init(&argv[0], argc, kw);
+    rc_fput(dst, nil_value());
+    return;
+  }
   if (strcmp(name, "initialize") == 0) {
     exception_init(&argv[0], &argv[1], argc, kw);
     rc_fput(dst, argv[0]);
@@ -24493,11 +24636,7 @@ void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw) {
   if ((strcmp(name, "message") == 0 || strcmp(name, "to_s") == 0) && !obj_of(&argv[0])->cls->is_data &&
       !obj_of(&argv[0])->cls->is_struct) {
     /* an exception's message: its mesg, or its class's name without one (CRuby's Exception#to_s) */
-    mrbbc_getiv(dst, &argv[0], "mesg");
-    if (tag_of(dst) == MRBBC_NIL) {
-      const char *cn = obj_of(&argv[0])->cls->name;
-      rc_fput(dst, new_str_value(cn, (long)strlen(cn)));
-    }
+    rc_fput(dst, exc_message(&argv[0]));
   } else if (strcmp(name, "to_h") == 0) {
     data_to_h(dst, &argv[0]);
   } else if (strcmp(name, "members") == 0) {
@@ -36065,6 +36204,27 @@ static void core_keep(MV *dst, const MV *recv, const MV *blk, int which) {
   mrbbc_gc_leave(&frame);
 }
 
+/* Exception#backtrace: the runtime keeps no locations, so a raised exception's backtrace is one String, the program's
+ * name: the stand-in for "file:line" that an uncaught error prints too */
+static void exc_backtrace(MV *dst, const MV *recv) {
+  MV line;
+  int mark;
+  if (tag_of(recv) != MRBBC_OBJ || !exception_class(obj_of(recv)->cls)) no_method("backtrace", recv);
+  if (ivar_defined(recv, "bt")) {  /* set_backtrace's */
+    mrbbc_getiv(dst, recv, "bt");
+    return;
+  }
+  if (exc_unraised(recv)) {  /* Exception.new, not raised yet: nil */
+    rc_fput(dst, nil_value());
+    return;
+  }
+  line = new_str_value(mrbbc_progname, (long)strlen(mrbbc_progname));
+  mark = gc_protect(&line);
+  rc_fput(dst, new_ary_value(1));
+  mrbbc_ary_push(dst, &line);
+  gc_unprotect(mark);
+}
+
 /* The census's builtins of mruby core, by code (enum mrbbc_core_more; args are R[a+1] on, nargs their count, blk the block
  * or nil): Exception#backtrace and exception, reverse_each without a block, Comparable#clamp, Integer#truncate and
  * Float#truncate with digits, and select!, keep_if and filter! of an Array or a Hash with a block. */
@@ -36077,33 +36237,28 @@ void mrbbc_core_more(MV *dst, const MV *recv, const MV *blk, const MV *args, lon
     return;
   }
   switch (which) {
-    case MRBBC_CM_BACKTRACE: {
-      /* Exception#backtrace: every exception object the runtime makes is a raised one (mrbbc_rescue_class; Exception.new
-       * is not lowered), and the runtime keeps no locations, so the backtrace is one String, the program's name: the
-       * stand-in for "file:line" that an uncaught error prints too */
-      MV line;
-      int mark;
-      if (tag_of(recv) != MRBBC_OBJ || !exception_class(obj_of(recv)->cls)) no_method("backtrace", recv);
-      if (ivar_defined(recv, "bt")) {  /* set_backtrace's */
-        mrbbc_getiv(dst, recv, "bt");
-        return;
-      }
-      if (exc_unraised(recv)) {  /* Exception.new, not raised yet: nil */
-        rc_fput(dst, nil_value());
-        return;
-      }
-      line = new_str_value(mrbbc_progname, (long)strlen(mrbbc_progname));
-      mark = gc_protect(&line);
-      rc_fput(dst, new_ary_value(1));
-      mrbbc_ary_push(dst, &line);
-      gc_unprotect(mark);
+    case MRBBC_CM_BACKTRACE:
+      exc_backtrace(dst, recv);
       return;
-    }
     case MRBBC_CM_EXCEPTION: {
       /* Exception#exception: itself without an argument (or with itself); with a message, a clone whose message it is
        * (exc_exception) */
-      if (tag_of(recv) == MRBBC_CLS && exception_class(cls_of(recv)))
-        mrbbc_raise("NotImplementedError", "exception object construction is not lowered yet");
+      if (tag_of(recv) == MRBBC_CLS && exception_class(cls_of(recv))) {
+        /* Klass.exception(*args) is Klass.new(*args): r[1] is the instance and r[2] on the arguments after it, as
+         * initialize's argument vector (r[0] its block, none; r[16] its result). The lowerer passes at most 14. */
+        MV r[17];
+        MrbbcGCFrame frame;
+        long i;
+        int id;
+        mrbbc_gc_enter(&frame, r, 17);
+        for (i = 0; i < nargs && i < 14; i++) rc_fput(&r[2 + i], args[i]);
+        mrbbc_alloc(&r[1], recv);
+        id = mrbbc_find_init(&r[1], nargs, 0);
+        if (id >= 0) mrbbc_user_call(id, &r[16], &r[1], &r[0], nargs);
+        rc_fput(dst, r[1]);
+        mrbbc_gc_leave(&frame);
+        return;
+      }
       if (tag_of(recv) != MRBBC_OBJ || !exception_class(obj_of(recv)->cls)) no_method("exception", recv);
       if (nargs > 1) {
         char msg[96];
@@ -36114,7 +36269,8 @@ void mrbbc_core_more(MV *dst, const MV *recv, const MV *blk, const MV *args, lon
         rc_fput(dst, *recv);
         return;
       }
-      if (tag_of(&args[0]) != MRBBC_STR) mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
+      if (tag_of(&args[0]) != MRBBC_STR && tag_of(&args[0]) != MRBBC_NIL)
+        mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
       {
         MV roots[2];
         MrbbcGCFrame frame;
@@ -36539,7 +36695,7 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
       arity_range(nargs, 0, 0);
       mrbbc_gc_enter(&frame, roots, 2);
       mrbbc_core_more(&roots[0], recv, blk, args, 0, MRBBC_CM_BACKTRACE);
-      mrbbc_getiv(&roots[1], recv, "mesg");
+      rc_fput(&roots[1], exc_message(recv));
       if (tag_of(&roots[0]) == MRBBC_ARY && ary_of(&roots[0])->len > 0 && tag_of(&ary_of(&roots[0])->items[0]) == MRBBC_STR) {
         const MStr *l = str_of(&ary_of(&roots[0])->items[0]);
         buf_put(&o, l->p, (size_t)l->len);
@@ -36807,22 +36963,13 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
         return;
       }
       if (tag_of(recv) == MRBBC_OBJ && (obj_of(recv)->cls->is_struct || obj_of(recv)->cls->is_data)) {
-        const MClass *cls = obj_of(recv)->cls;
-        MV out = nil_value(), v;
-        long i;
-        mrbbc_ary_new(&out, cls_xr(cls)->nsmembers);
-        for (i = 0; i < cls_xr(cls)->nsmembers; i++) {
-          v = nil_value();
-          mrbbc_getiv(&v, recv, cls_xr(cls)->smembers[i]);
-          mrbbc_ary_push(&out, &v);
-        }
-        rc_fput(dst, out);
+        rc_fput(dst, member_values(recv));
         return;
       }
       no_method("deconstruct", recv);
       return;
     case MRBBC_CX_DECONSTRUCT_KEYS:
-      /* Hash#deconstruct_keys is self; a Struct's or Data's the Hash of its members (to_h; the keys asked for are a hint) */
+      /* Hash#deconstruct_keys is self; a Struct's or Data's the Hash of the members asked for (to_h for nil) */
       if (tag_of(recv) == MRBBC_HASH) {
         rc_fput(dst, *recv);
         return;
@@ -36832,7 +36979,8 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
           snprintf(buf, sizeof buf, "wrong argument type %s (expected Array or nil)", class_name(&args[0]));
           mrbbc_raise("TypeError", buf);
         }
-        data_to_h(dst, recv);
+        if (tag_of(&args[0]) == MRBBC_ARY) data_keys_h(dst, recv, &args[0]);
+        else data_to_h(dst, recv);
         return;
       }
       no_method("deconstruct_keys", recv);
