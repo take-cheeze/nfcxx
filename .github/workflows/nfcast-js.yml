@@ -8,11 +8,13 @@ on:
     paths:
       - 'lib/ast/js/**'
       - 'tests/nfcast-js/**'
+      - 'tools/nfcast-js-aot/**'
       - '.github/workflows/nfcast-js.yml'
   pull_request:
     paths:
       - 'lib/ast/js/**'
       - 'tests/nfcast-js/**'
+      - 'tools/nfcast-js-aot/**'
       - '.github/workflows/nfcast-js.yml'
   workflow_dispatch:
 
@@ -33,11 +35,13 @@ jobs:
         run: tests/nfcast-js/run.sh
       - name: Without exceptions or RTTI (the embedded targets' flags)
         run: NFCAST_JS_FLAGS="-fno-exceptions -fno-rtti" tests/nfcast-js/run.sh
+      - name: Lowered to C++ by tools/nfcast-js-aot
+        run: NFCAST_JS_AOT=1 tests/nfcast-js/run.sh
       - name: 32-bit
         run: |
           sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || true
           sudo apt-get install -y --no-install-recommends g++-multilib
-          NFCAST_JS_FLAGS=-m32 tests/nfcast-js/run.sh
+          NFCAST_JS_FLAGS=-m32 NFCAST_JS_AOT=1 tests/nfcast-js/run.sh
       - name: AddressSanitizer and UndefinedBehaviorSanitizer
         run: NFCAST_JS_SANITIZE=1 tests/nfcast-js/run.sh
       - name: With naraku's Unicode tables (the property escapes of regular expressions)

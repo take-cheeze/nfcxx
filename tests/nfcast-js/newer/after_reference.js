@@ -29,3 +29,11 @@ var conversions = 0, onceKey = { toString: function () { conversions++; return '
 holder[onceKey] += 1; holder[onceKey]++; show(holder.p, conversions);
 var dup = /(?:(?<y>\d{4})-(?<m>\d\d)|(?<m>\d\d)\/(?<y>\d{4}))/; show(JSON.stringify(dup.exec('12/2026').groups), JSON.stringify(dup.exec('2026-12').groups), /(?:(?<x>a)|(?<x>b))\k<x>/.test('bb'), '2026-12'.replace(dup, '$<m>.$<y>'));
 try { new RegExp('(?<x>a)(?<x>b)'); show('ok'); } catch (x) { show(x.constructor.name); }
+
+// A later script's let hides a global that functions have read and written already (the last one added, and one before it).
+globalThis.hidden1 = 1; globalThis.hidden2 = 1;
+function readHidden() { return [hidden1, hidden2].join(); }
+function writeHidden(v) { hidden1 = v; hidden2 = v; }
+readHidden(); writeHidden(1); readHidden();
+$262.evalScript("let hidden1 = 2, hidden2 = 2;");
+console.log(readHidden()); writeHidden(3); console.log(readHidden(), globalThis.hidden1, globalThis.hidden2);
