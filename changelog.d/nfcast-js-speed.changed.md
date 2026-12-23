@@ -10,5 +10,6 @@
   `AsyncFunction` / `AsyncGeneratorFunction`, `arguments.callee`, the `import.defer(x)` and `import.source(x)` calls;
   `Error.prototype.stack` is an accessor, and accessors and computed-key methods have their specified names. test262:
   More early errors (a lexical declaration where only a statement may stand, strict `eval` / `arguments` and
-  `import.meta` as destructuring targets, a unary operator before `**`). test262: 43,095 of 54,110 files (79.6%, from
-  77.7%).
+  `import.meta` as destructuring targets, a unary operator before `**`, private names outside a class), regular
+  expression modifiers (`(?i:...)`), array methods that follow `Symbol.species` and `Symbol.isConcatSpreadable`. test262:
+  43,437 of 54,110 files (80.3%, from 77.7%).

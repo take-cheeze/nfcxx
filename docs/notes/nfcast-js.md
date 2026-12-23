@@ -21,7 +21,7 @@ nfcast::js::Result r = S.exec("[1, 2, 3].map(x => add(x, 10)).join()", "main.js"
 ```
 
 **Not a QuickJS replacement yet**: see "What is missing" and "The way to mruby-mvjs" below. On test262 (revision
-`2d7b22ad5277`, each file in sloppy and strict mode) it passes 43,095 of 54,110 files (79.6%, with naraku's tables built in), where the quickjs-ng that
+`2d7b22ad5277`, each file in sloppy and strict mode) it passes 43,437 of 54,110 files (80.3%, with naraku's tables built in), where the quickjs-ng that
 rpg-maker-clone pins passes 83.2%; `tests/nfcast-js/test262.py` measures it.
 
 ## Layout
@@ -207,7 +207,7 @@ Each of these is a `SyntaxError` naming it, or an absent global, not a silent di
   or `import source` declaration. The calls parse: `import.defer(x)` loads as `import(x)` does, and `import.source(x)`
   rejects (a JavaScript module has no source object).
 - Temporal, Intl, `Atomics.waitAsync`, `String.prototype.normalize`.
-- In regular expressions: the `v` flag, inline modifiers, duplicate group names. Unicode property escapes (`\p{...}`)
+- In regular expressions: the `v` flag, duplicate group names. Unicode property escapes (`\p{...}`)
   are there only in a build with naraku's tables (below); `Bidi_Mirrored` and `Changes_When_NFKC_Casefolded` never.
 - Some early errors: the common ones are checked (redeclarations, strict-mode names and literals, parameter lists,
   class member rules, labels, misplaced `super` / `new.target` / `yield` / `await`), the rarer ones are not, so some
@@ -224,8 +224,8 @@ And these differ from the specification on purpose or for now:
   stays local to the evaluated code (in global code it becomes a global, as specified).
 - An arrow function closes over the value `this` has when it is made: one made before `super()` returns does not see the
   object, and `super()` cannot be called from an arrow.
-- Array species (`Symbol.species` on the result of `map`, `filter`...) is not consulted; a non-writable array `length` is
-  approximated by freezing the array.
+- Array species (`Symbol.species`) is consulted by `map`, `filter` and `concat` only (not by `slice`, `splice`, `flat`); a
+  non-writable array `length` is approximated by freezing the array.
 - `toUpperCase` / `toLowerCase` and case-insensitive matching cover ASCII, Latin-1, Latin Extended-A, basic Greek and
   Cyrillic and the fullwidth forms only; `localeCompare` compares code units.
 - `JSON.stringify` with a replacer writes integer-like keys first, whatever order the replacer array gives.
@@ -265,7 +265,7 @@ and direct `eval` over the caller's scope (damage formulas read locals such as `
 1. rpg-maker-clone builds `mruby-mvjs` against nfcast-js behind a switch (`RPGMAKER_MVJS_ENGINE=nfcast`) and its gem
    tests pass there; a game's core scripts compared frame by frame with the QuickJS build have not been run yet.
 
-For test262 what remains is a long tail (the `v` flag and inline modifiers, `Atomics.wait` with agents, the import
+For test262 what remains is a long tail (the `v` flag, `Atomics.wait` with agents, the import
 declarations with a phase, other realms, typed-array corners); the 14% of the suite that is Temporal and Intl is out of
 scope (QuickJS does not pass it either).
 
