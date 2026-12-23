@@ -1,12 +1,23 @@
-diff --git a/amd64/emit.c b/amd64/emit.c
-index 7a5b4c6..6d378ec 100644
+--- a/all.h
++++ b/all.h
+@@ -473,0 +474,3 @@
++	char guard; /* a local lives in memory (qbe -G strong); once the frame is laid out: it has a guard word */
++	int locs; /* the slots of the locals, before spill.c adds its own */
++	int up; /* guarded: how far the locals move up, over the spilled registers */
+@@ -536,0 +540,3 @@
++extern int stackguard;
++int guardframe(Fn *);
++int guardslot(Fn *, int);
 --- a/amd64/emit.c
 +++ b/amd64/emit.c
-@@ -106,0 +107 @@ static struct {
+@@ -106,0 +107 @@
 +	{ Ovecaddq, Kd, "+paddq %1, %=" },
-@@ -201,0 +203 @@ static struct {
+@@ -201,0 +203 @@
 +	{ Oxbsf,    Ki, "bsf%k %0, %=" },
-@@ -601,0 +604,9 @@ emitins(Ins i, E *e)
+@@ -247 +249 @@
+-	s = rsval(r);
++	s = guardslot(e->fn, rsval(r));
+@@ -601,0 +604,9 @@
 +	case Ovecsubk:
 +	case Ovecandk:
 +		if (!req(i.to, i.arg[0]))
@@ -16,7 +27,7 @@ index 7a5b4c6..6d378ec 100644
 +			i.op == Ovecsubk ? "psubq" : "pand", T.asloc,
 +			stashbits(val, 16), regtoa(i.to.val, SLong));
 +		break;
-@@ -714,0 +726,9 @@ emitins(Ins i, E *e)
+@@ -714,0 +726,9 @@
 +			/* Keep the sign flip off the floating-point dependency chain.
 +			 * As for division, save the right operand before replacing it. */
 +			if (KBASE(i.cls) && !T.windows) {
@@ -26,11 +37,37 @@ index 7a5b4c6..6d378ec 100644
 +				emitf("sub%k %1, %=", &i, e);
 +				break;
 +			}
-diff --git a/amd64/isel.c b/amd64/isel.c
-index 8983e74..2571940 100644
+@@ -992 +1012 @@
+-	int *r, c, o, n, lbl, unw;
++	int *r, c, o, n, lbl, unw, guard;
+@@ -1005 +1025,5 @@
+-	if (!fn->leaf || fn->vararg || fn->dynalloc || nofp) {
++	/* The stack guard (-G): the 16 bytes above every slot (slot offsets count from the top) hold the thread's guard
++	   word, %fs:40 in glibc and musl. An overflow of a local that reaches the saved %rbp and the return address
++	   changes it first. */
++	guard = guardframe(fn);
++	if (!fn->leaf || fn->vararg || fn->dynalloc || nofp || guard) {
+@@ -1014,0 +1039,2 @@
++	if (guard)	/* %r11: no argument and no result is in it */
++		fprintf(f, "\tmovq %%fs:40, %%r11\n\tmovq %%r11, %d(%%rbp)\n", fn->vararg ? -184 : -8);
+@@ -1050 +1076 @@
+-		last = b->tail && b->jmp.type == Jret0 && b->nins && b->ins[b->nins-1].op == Ocall
++		last = !guard && b->tail && b->jmp.type == Jret0 && b->nins && b->ins[b->nins-1].op == Ocall
+@@ -1067,0 +1094,11 @@
++			if (guard)
++				fprintf(f,
++					"\tmovq %d(%%rbp), %%r11\n"
++					"\tsubq %%fs:40, %%r11\n"
++					"\tje %ssg%d\n"
++					"\tandq $-16, %%rsp\n"
++					"\tcallq __stack_chk_fail%s\n"
++					"\tud2\n"
++					"%ssg%d:\n",
++					fn->vararg ? -184 : -8, T.asloc, id0+b->id,
++					pic ? "@plt" : "", T.asloc, id0+b->id);
 --- a/amd64/isel.c
 +++ b/amd64/isel.c
-@@ -288,0 +289,8 @@ sel(Ins i, Num *tn, Fn *fn)
+@@ -288,0 +289,8 @@
 +	case Oxbsf:
 +		if (rtype(i.arg[0]) != RCon)
 +			goto Emit;
@@ -39,28 +76,125 @@ index 8983e74..2571940 100644
 +		emit(Ocopy, k, r0, i.arg[0], R);
 +		fixarg(&curi->arg[0], k, curi, fn);
 +		break;
-@@ -485,0 +494,4 @@ Emit:
+@@ -485,0 +494,4 @@
 +	case Ovecsubk:
 +	case Ovecandk:
 +		emiti(i); /* arg[1] is emitted from the aligned constant pool */
 +		break;
-@@ -528,0 +541 @@ Emit:
+@@ -528,0 +541 @@
 +	case Ovecaddq:
-diff --git a/ops.h b/ops.h
-index 168e8d3..ff958a5 100644
+@@ -1151,0 +1165,2 @@
++	fn->locs = fn->slot;	/* before spill.c adds its slots */
++	fn->guard = fn->locs > 0 || fn->dynalloc;
+--- a/arm64/emit.c
++++ b/arm64/emit.c
+@@ -155 +155 @@
+-	s = rsval(r);
++	s = guardslot(e->fn, rsval(r));
+@@ -658,0 +659,27 @@
++/* The stack guard (-G): the C library's __stack_chk_guard, kept in the 16 bytes above the slots and below the saved
++ * registers. Neither x16 nor x17 holds an argument or a result. */
++static void
++guardword(E *e, char *op)
++{
++	uint64_t o;
++
++	o = 16 + e->padding + 4*(uint64_t)(e->fn->slot - 4);
++	if (o <= 32760)
++		fprintf(e->f, "\t%s\tx17, [x29, %"PRIu64"]\n", op, o);
++	else
++		fprintf(e->f,
++			"\tmov\tx16, #%"PRIu64"\n"
++			"\tmovk\tx16, #%"PRIu64", lsl #16\n"
++			"\t%s\tx17, [x29, x16]\n",
++			o & 0xFFFF, o >> 16, op);
++}
++
++static void
++guardload(E *e, char *r)
++{
++	fprintf(e->f,
++		"\tadrp\tx16, :got:__stack_chk_guard\n"
++		"\tldr\tx16, [x16, #:got_lo12:__stack_chk_guard]\n"
++		"\tldr\t%s, [x16]\n", r);
++}
++
+@@ -733,0 +761 @@
++	guardframe(fn);
+@@ -780,0 +809,4 @@
++	if (fn->guard) {
++		guardload(e, "x17");
++		guardword(e, "str");
++	}
+@@ -818,0 +851,11 @@
++			if (fn->guard) {
++				guardword(e, "ldr");
++				guardload(e, "x16");
++				fprintf(e->f,
++					"\tcmp\tx17, x16\n"
++					"\tb.eq\t%ssg%d\n"
++					"\tbl\t__stack_chk_fail\n"
++					"\tbrk\t#1000\n"
++					"%ssg%d:\n",
++					T.asloc, id0+b->id, T.asloc, id0+b->id);
++			}
+--- a/arm64/isel.c
++++ b/arm64/isel.c
+@@ -308,0 +309,2 @@
++	fn->locs = fn->slot;	/* before spill.c adds its slots */
++	fn->guard = fn->locs > 0 || fn->dynalloc;
+--- a/main.c
++++ b/main.c
+@@ -10,0 +11,27 @@
++int stackguard;	/* -G strong|all: a guard word above the locals, checked before each return (amd64_sysv, arm64) */
++
++/* The frame of a function with a guard word, from the bottom: the spilled registers, the locals, the guard (16 bytes).
++ * Spill.c puts its slots above the locals, where the overflow of a local would change a spilled pointer first: they change
++ * places. The locals keep their distance from a 16-byte boundary above them, as isel aligned them. Returns whether FN has
++ * one; guardslot gives the new place of a slot (the saved registers' slots, above the guard, stay). */
++int
++guardframe(Fn *fn)
++{
++	int pad;
++
++	fn->guard = !T.apple && (stackguard == 2 || (stackguard == 1 && fn->guard));
++	if (fn->guard) {
++		pad = -fn->locs & 3;
++		fn->up = fn->slot - fn->locs + pad;
++		fn->slot += pad + 4;
++	}
++	return fn->guard;
++}
++
++int
++guardslot(Fn *fn, int s)
++{
++	if (!fn->up || s < 0 || s >= fn->slot)	/* (0 too where guardframe has not run: the Windows target) */
++		return s;
++	return s < fn->locs ? s + fn->up : s - fn->locs;
++}
+@@ -172 +199 @@
+-	while ((c = getopt(ac, av, "hd:m:no:pt:UAVFRYC")) != -1)
++	while ((c = getopt(ac, av, "hd:m:no:pt:UAVFRYCG:")) != -1)
+@@ -189,0 +217,7 @@
++			break;
++		case 'G':
++			if (strcmp(optarg, "strong") != 0 && strcmp(optarg, "all") != 0) {
++				fprintf(stderr, "unknown option -G %s\n", optarg);
++				exit(1);
++			}
++			stackguard = strcmp(optarg, "all") == 0 ? 2 : 1;
 --- a/ops.h
 +++ b/ops.h
-@@ -46,0 +47 @@ O(shl,     T(w,l,e,e, w,w,e,e), F(1,1,0,0,0,0,0,0,0,0)) X(1,1,0) V(1)
+@@ -46,0 +47 @@
 +O(xbsf,    T(w,l,e,e, x,x,x,x), F(0,0,0,0,0,0,0,0,0,0)) X(1,0,0) V(0)  /* amd64: bit scan forward, nonzero operand */
-@@ -285,0 +287,3 @@ O(vecgtw, T(e,e,e,d, e,e,e,d), F(0,0,0,0,0,0,0,0,0,0)) X(0,0,0) V(0)   /* pcmpgt
+@@ -285,0 +287,3 @@
 +O(vecaddq, T(e,e,e,d, e,e,e,d), F(0,0,0,1,0,0,0,0,0,0)) X(0,0,1) V(0)
 +O(vecsubk, T(e,e,e,d, e,e,e,l), F(0,0,0,0,0,0,0,0,0,0)) X(0,0,1) V(0)
 +O(vecandk, T(e,e,e,d, e,e,e,l), F(0,0,0,0,0,0,0,0,0,0)) X(0,0,1) V(0)
-diff --git a/vec.c b/vec.c
-index 16b8ad5..bd4f5ea 100644
 --- a/vec.c
 +++ b/vec.c
-@@ -197,0 +198,9 @@ isinv(Fn *fn, Loop *lp, Ref r, int k)
+@@ -197,0 +198,9 @@
 +/* Inlined loops can use a symbol directly in place of a pointer
 + * parameter. Only admit these bases for read-only loops below. */
 +static int
@@ -70,40 +204,40 @@ index 16b8ad5..bd4f5ea 100644
 +		(rtype(r) == RCon && fn->con[r.val].type == CAddr);
 +}
 +
-@@ -345 +354 @@ classify(Fn *fn, Loop *lp, Ins *ins, struct Stats *st)
+@@ -345 +354 @@
 -		if (isidx(lp, a0) && isinv(fn, lp, a1, Kl)) {
 +		if (isidx(lp, a0) && isbase(fn, lp, a1)) {
-@@ -349 +358 @@ classify(Fn *fn, Loop *lp, Ins *ins, struct Stats *st)
+@@ -349 +358 @@
 -		} else if (isidx(lp, a1) && isinv(fn, lp, a0, Kl)) {
 +		} else if (isidx(lp, a1) && isbase(fn, lp, a0)) {
-@@ -388 +397 @@ classify(Fn *fn, Loop *lp, Ins *ins, struct Stats *st)
+@@ -388 +397 @@
 -	if (ins->op == Oloadsw && ins->cls == Kw) {
 +	if ((ins->op == Oloadsw || ins->op == Oloaduw) && ins->cls == Kw) {
-@@ -490 +499,3 @@ classify(Fn *fn, Loop *lp, Ins *ins, struct Stats *st)
+@@ -490 +499,3 @@
 -		else if (isinv(fn, lp, a[j], k) || (rtype(a[j]) == RCon && conint(fn, a[j], &c)))
 +		else if (isinv(fn, lp, a[j], k) ||
 +		         (k == Kw && isinv(fn, lp, a[j], Kl)) || /* broadcast the low word */
 +		         (rtype(a[j]) == RCon && conint(fn, a[j], &c)))
-@@ -939,0 +951,4 @@ findloop(Fn *fn, Blk *H, Loop *lp)
+@@ -939,0 +951,4 @@
 +	if (lp->nst)
 +		for (k=0; k<(uint)lp->nbref; k++)
 +			if (rtype(lp->bref[k]) == RCon)
 +				return rej(__LINE__);
-@@ -1513,0 +1529 @@ build(Fn *fn, Loop *lp)
+@@ -1513,0 +1529 @@
 +			case Oloaduw:
-@@ -1537 +1553 @@ build(Fn *fn, Loop *lp)
+@@ -1537 +1553 @@
 -				push(ins->op == Oloadsw && lp->vf == 2 ? Ovecload8 : Ovecload, Kd, t, cloneref(lp, ins->arg[0]), R);
 +				push(ins->cls == Kw && lp->vf == 2 ? Ovecload8 : Ovecload, Kd, t, cloneref(lp, ins->arg[0]), R);
-@@ -2388,0 +2405,5 @@ chkaff(Fn *fn, Blk *h, Blk *b, Ref iv, Ref r, int depth)
+@@ -2388,0 +2405,5 @@
 +	if (rtype(r) == RCon && fn->con[r.val].type == CAddr) {
 +		a.ok = 1;
 +		a.base = r;
 +		return a;
 +	}
-@@ -2409 +2430 @@ chkaff(Fn *fn, Blk *h, Blk *b, Ref iv, Ref r, int depth)
+@@ -2409 +2430 @@
 -		if (!x.ok || !y.ok || !req(y.base, R) || (i->op == Oadd && !req(x.base, R) && !req(y.base, R)))
 +		if (!x.ok || !y.ok || (!req(y.base, R) && (i->op == Osub || !req(x.base, R))))
-@@ -2598,0 +2620,157 @@ vecchk(Fn *fn)
+@@ -2598,0 +2620,157 @@
 +/* SLP for a run of stores of base + k*step at adjacent addresses.
 + * Only consume private address and value adds, with no intervening
 + * memory operation. Keep any odd tail and the original store order. */
@@ -261,9 +395,9 @@ index 16b8ad5..bd4f5ea 100644
 +	}
 +}
 +
-@@ -2672,0 +2851,5 @@ vec(Fn *fn)
+@@ -2671,0 +2850,5 @@
++	}
 +	if (!strcmp(T.name, "amd64_sysv")) {
 +		filluse(fn);
 +		for (n=0; n<fn->nblk; n++)
 +			packedblock(fn, fn->rpo[n]);
-+	}

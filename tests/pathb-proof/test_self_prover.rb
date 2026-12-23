@@ -116,4 +116,20 @@ check_ob(
   "refuted"
 )
 
+
+# 6. Counterexample self-verification
+v_ok = PathbProof::SelfProver.verify_lia_counterexample(
+  [SBinOp.new("sge", x, SBVVal.new(0, 32), 1)],
+  SBinOp.new("sgt", x, SBVVal.new(0, 32), 1),
+  {"x" => "0"}
+)
+v_bad = PathbProof::SelfProver.verify_lia_counterexample(
+  [SBinOp.new("sge", x, SBVVal.new(0, 32), 1)],
+  SBinOp.new("sgt", x, SBVVal.new(0, 32), 1),
+  {"x" => "5"}
+)
+raise "verify_lia_counterexample valid failed: #{v_ok}" unless v_ok == :valid
+raise "verify_lia_counterexample invalid failed: #{v_bad}" unless v_bad == :invalid
+puts "pass verify_lia_counterexample (valid & invalid caught)"
+
 puts "self_prover unit tests: all passed"

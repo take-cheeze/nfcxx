@@ -195,7 +195,9 @@ EOF
     else bad "pathb: -m32 is gcc's, the object is ELF32" "no 32-bit object"; fi
   fi
   rejects "-fsanitize=address" "fsanitize" -fsanitize=address -c util.c -o rej.o
-  rejects "-fopenmp" "fopenmp" -fopenmp -c util.c -o rej.o
+  if [ $b = pathb ] && [ "$(uname -s)" = Linux ]; then   # what it compiles: tests/pathb-omp
+    if "$nfcc" -fopenmp -c util.c -o omp.o 2>/dev/null; then ok "pathb: -fopenmp is accepted"; else bad "pathb: -fopenmp is accepted" "the compile failed"; fi
+  else rejects "-fopenmp" "fopenmp" -fopenmp -c util.c -o rej.o; fi
   if [ $b = pathb ]; then
     # Path B hands -ffast-math to gcc, which honours it: x != x is folded to 0 for a NaN (IEEE gives 1). -funsigned-char is
     # honoured by Path B, see 7b.

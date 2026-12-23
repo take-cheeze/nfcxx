@@ -190,6 +190,19 @@ before, the 64 to 16 layer took 1396 and 532 cycles at 81 MHz. Flattened, the mo
 (79.8 to 80.7 for the layer), so these ran at 72. In simulation the last model takes 3355 cycles with 8: its second layer
 has 4 iterations of 8 inputs for 8 search steps, and is not flattened.
 
+`tests/veryl/onnx/mnist_model.py` trains such a model (784 to 32 to 10, no biases, a few seconds in numpy) on MNIST and
+quantizes it to int8; `MNIST=DIR tests/veryl/board/run.sh` runs it. It gets 9698 of the 10000 test images right in float32
+and 9696 in int8. On the board at 72 MHz, all 10000 give what onnxruntime gives, so 9696 are right:
+
+| Products a cycle | Cycles | Time an image |
+| --- | --- | --- |
+| 1 | 25435 | 353 us |
+| 4 | 6381 | 88.6 us |
+| 8 | 3355 | 46.6 us |
+
+The time is the kernel's alone. 10000 images took about 5 minutes, with the build, nearly all of it the UART.
+(1 and 4 were run on 200 images each, 196 right.)
+
 ## Aliasing
 
 Each pointer parameter has its own RAM, so two arguments that point into the same array in C++ do not behave the same here.

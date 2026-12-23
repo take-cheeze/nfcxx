@@ -45,7 +45,15 @@ fi
 
 # LiteX calls the open tools by these names.
 mkdir "$tmp/bin"
-ln -s "$root/build/veryl/venv/bin/yowasp-yosys" "$tmp/bin/yosys"
+# nextpnr 0.11.1 has timing for LUT4 only, and more than half of the LUTs LiteX's script leaves are smaller: it would
+# place them without regard to their paths and report 110 MHz for a SoC that is at 75. scripts/veryl-lut4.v makes them LUT4.
+cat >"$tmp/bin/yosys" <<EOF
+#!/bin/sh
+for script; do :; done
+sed -i "s|^write_json|techmap -map $root/scripts/veryl-lut4.v\nopt_clean\nwrite_json|" "\$script"
+exec "$root/build/veryl/venv/bin/yowasp-yosys" "\$@"
+EOF
+chmod +x "$tmp/bin/yosys"
 ln -s "$root/build/veryl/venv/bin/yowasp-nextpnr-himbaechel-gowin" "$tmp/bin/nextpnr-himbaechel"
 ln -s "$root/build/veryl/venv/bin/gowin_pack" "$tmp/bin/gowin_pack"
 PATH=$tmp/bin:$(dirname "$(command -v "$python")"):$PATH

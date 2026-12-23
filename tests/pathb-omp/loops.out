@@ -1,0 +1,32 @@
+static ok
+static chunk ok
+dynamic ok
+dynamic chunk ok
+guided ok
+runtime ok
+auto ok
+down -1
+down ok
+step 1001 994
+step ok
+step down 0
+step down ok
+swapped ok
+le ok
+ne ok
+unsigned ok
+int min ok
+long ok
+short ok
+char ok
+pointer ok
+pointer down ok
+collapse 2 ok
+collapse 3 20
+collapse 3 ok
+empty ok
+empty dynamic ok
+continue ok
+first and last private 105
+nowait ok
+simd 999000 12 4

@@ -377,6 +377,7 @@ S.enable_tier(t);          // t.mode = nfcast::TierOptions::Async: compile in th
 For the test drivers the environment does the same when the `State` is created: `NFCAST_TIER=sync|async|0`,
 `NFCAST_TIER_THRESHOLD=n` (calls and loop iterations; the tests use 1), `NFCAST_TIER_CACHE=dir`, `NFCAST_TIER_RT=dir` (where
 `nfcast_tier_rt.h` is, if not next to `nfcast_tier.cpp`), `NFCAST_TIER_DEBUG=1` (what it compiles, loads and refuses, on stderr),
+`NFCAST_TIER_COUNT=1` (take part in a count run: "Counts per line", "The C tier"),
 `NFCAST_TIER_PROFILE=1` (the compiled functions call the profiler runtime on entry and exit, the shared objects depend on
 `libnfcxx_prof.so` (built once into the cache from `lib/prof`), the compiles use the gcc back end, and the cache key includes the flag;
 `NFCXX_PROFILE` names the file the records go to. The process has one runtime, so a run that compiles several units writes one profile
@@ -1056,16 +1057,16 @@ call of a global function reads. Locals, upvalues and registers count nothing. N
 which instructions make an access, and each ran as often as its segment. An access the code leaves to the interpreter (a deopt:
 a store that grows the table, a nil, an element of another kind) is added when it leaves, so those figures too are the
 interpreter's. `tests/ast/counts/jitbytes.lua` checks both against exact figures: after the takeover the JIT's bytes of a line
-are the count build's for the same iterations. What is not there: the iterations before the takeover (`loop_threshold` of them,
-run by the interpreter), the functions the loops call, loops the JIT refuses, and the rest of an iteration (and of the loop)
-that the interpreter finishes after a call returned another kind of value. The `NFCXX_PROFILE_IR` path has no bytes for the
+are the count build's for the same iterations. What this file does not have: the iterations before the takeover (`loop_threshold`
+of them, run by the interpreter), the functions the loops call, loops the JIT refuses, the rest of an iteration (and of the loop)
+that the interpreter finishes after a call returned another kind of value, and what a table growing copies. For the whole run
+in one file, use a count build with `NFCAST_COUNT_LINES` as well ("Counts per line", "With the JIT"). The `NFCXX_PROFILE_IR` path has no bytes for the
 loops: the byte events of that runtime are machine bytes, and the two are not mixed.
 
-**The C tier stays out of a count run.** The C++ it generates counts nothing, so what it took over would be missing from the
-file. While the JIT counts (`NFCAST_JIT_COUNT`, `NFCXX_PROFILE_IR` or `count::enable`, with the JIT on), it compiles no
+**The C tier stays out of a count run.** What it took over would be missing from this file, which is of the JIT's loops (it can take
+part in the counts per line: "Counts per line", "The C tier"). While the JIT counts (`NFCAST_JIT_COUNT`, `NFCXX_PROFILE_IR` or `count::enable`, with the JIT on), it compiles no
 function and no loop and the loops do not tier up ("JIT tier-up"), so the counts go on for as long as a loop runs. Loops the
-JIT refuses stay interpreted. Counting in the C tier was not done: there is no instruction count to give it (the C++ compiler
-decides what each line becomes), and nothing of the cache would change.
+JIT refuses stay interpreted. 
 
 **How.** The code is generated as before; then it is laid out again with an update before each segment, a straight run of the code
 entered only at its first instruction: the entry, every jump target, the instruction after every conditional jump, jump and return.
@@ -1291,7 +1292,7 @@ An error halts the program as `abort_due_to_error` does. A statement whose schem
 
 **SQL functions in the script.** `sql_create_function` (`db:func`) registers a script function with SQLite. SQLite calls it through a trampoline when it runs a statement itself. The machine calls it directly, with the registers as its arguments (`script_calls`).
 
-**Triggers and foreign-key actions.** `OP_Program` runs a sub-program in a new frame of SQLite's (`VdbeFrame`: `p->aOp` and `p->aMem` become the frame's). The machine runs it whole with SQLite's code. While `p->pFrame` is not the frame the call started in, the copy goes on without asking the machine, until the frame's `OP_Halt` restores the program's frame. Frames work as they do in `sqlite3VdbeExec`, nested triggers included. Before `OP_Program`, every dirty register is written back, because the sub-program reads the program's registers through `OP_Param`. After it, every register is stale. Its instructions are counted in `sub_steps`.
+**Triggers and foreign-key actions.** `OP_Program` runs a sub-program in a new frame of SQLite's (`VdbeFrame`: `p->aOp` and `p->aMem` become the frame's). The machine runs it whole with SQLite's code. While `p->pFrame` is not the frame the call started in, the copy goes on without asking the machine, until the frame's `OP_Halt` restores the program's frame. Frames work as they do in `sqlite3VdbeExec`, nested triggers included. Before `OP_Program`, every dirty register is written back, because the sub-program reads the program's registers through `OP_Param`. After it, every register is stale. Its instructions are counted in `sub_steps`. A count build sets `nfcsq_carry::sub`, which the copy calls before each of them, for their bytes.
 
 **Refused.** These are refused at load time with `refused: ...`:
 
@@ -1565,9 +1566,10 @@ complexity runs.db
 - The unit depends on the interpreter, so do not mix or compare the two. The AST interpreter counts node evaluations (the lines
   add up to `node_evals`). The bytecode interpreter counts instructions dispatched (an `MMBIN` that the arithmetic before it skips
   is not one).
-- What the C tier and the JIT run as native code counts nothing, so while `NFCAST_COUNT_LINES` is set neither takes work over
-  (whatever `NFCAST_TIER` and `--jit` say): the file holds the whole run. The growth of a line belongs to the program, not to
-  the interpreter that runs it. For the loops' machine instructions, see "JIT counts".
+- What the C tier and the JIT run as native code counts nothing by itself, so while `NFCAST_COUNT_LINES` is set neither takes
+  work over (whatever `NFCAST_TIER` and `--jit` say): the file holds the whole run. The growth of a line belongs to the program,
+  not to the interpreter that runs it. Each can be asked to take part, with code that counts: the JIT by `NFCAST_JIT_COUNT`, the C
+  tier by `NFCAST_TIER_COUNT=1`, both below.
 - Bytes (`Dlb` read, `Dsb` written) are what the script reaches in tables, strings and `string.buffer`/ffi buffers, not what the
   interpreter's machine code moves: 16 for a table value (a global, a field and a method looked up among them), a string's
   length. Locals and registers count nothing. A built-in counts the sizes it was given: the elements `table.insert`, `remove`,
@@ -1586,13 +1588,83 @@ complexity runs.db
   itself reads and writes is not known.
 - A built-in's bytes go to the line that was running when it was called (of a call spread over lines, that of its last argument);
   an iterator's to the line of its `for`.
-- Not counted: `#`, `print`, the lookups probing a hash table, host functions and host objects registered by the embedding program
-  (the engine cannot tell what they read: a string passed to one may never be looked at), the pieces a metamethod works on by
-  itself (its own lines count). `Ir` still counts a built-in call as the one node or instruction it is: its work shows in the
+- Native functions and host objects of the embedding program count what they report: `State::report_bytes(read, written)`
+  (`nfcast.hpp`), charged as a built-in's bytes are, to the line that called the native or used the object (also after it called
+  back into the script). The engine cannot tell what they read (a string passed to one may never be looked at), so it guesses
+  nothing for them. The call does nothing in a build without `NFCAST_COUNT_NODES`, and when no script is running.
+
+  ```cpp
+  void consume(State& S, Args a, Rets&, Native&) {  // reads its string whole
+    if (a.n > 0 && a.v[0].t == T_STR) S.report_bytes(a.v[0].s()->len, 0);
+  }
+  ```
+
+- Not counted: `#`, `print`, the lookups probing a hash table, what a native or a host object does not report, the pieces a
+  metamethod works on by itself (its own lines count). `Ir` still counts a built-in call as the one node or instruction it is: its work shows in the
   bytes.
+- `tests/ast/counts/stores.lua` with `stores.py` checks the stores of globals (`X = 1`, `function f() end`) and of assignments
+  with several targets (`t.a, t.b = 1, 2`): the same figures from both interpreters.
 - The counters are plain adds: two threads running one line at once can lose an update.
+- `tests/ast/counts/guest.cpp` with `guest.py` checks what a host reports.
 - `tests/ast/counts/lines.lua`, `bytes.lua` and `grow.lua` with `lines.py` check both (`tests/ast/run.sh`; the bytecode half needs `LUA`). Cost over a count
   build without the lines: +31% instructions on a loop of `s = s + i`, +16% on `fib(20)` (cachegrind, gcc back end).
+
+#### With the JIT
+
+A count build with both `NFCAST_COUNT_LINES` and `NFCAST_JIT_COUNT` set (and the JIT on: `--jit`, the tier on) is a merged run:
+the JIT takes loops over, and the `NFCAST_COUNT_LINES` file still describes the whole run.
+
+- `Dlb` and `Dsb` are each line's bytes, the same as in a run with no tier: the loops' own accesses are added to the lines the
+  interpreter counted. What the machine code leaves to the interpreter is counted by the interpreter alone, table growth
+  included, and what both would count is taken off once (the accesses of a unit made before the code left it, those of a
+  statement before a call that returned another kind, the global a call reads).
+- `Ir` is what the interpreter did: the iterations before the takeover, loops the JIT refuses, called functions, the parts left
+  to it. It is not the whole run's. Calls from machine code are not inlined, so a callee's node evaluations can differ from a
+  run with no JIT.
+- The loops' machine instructions are a separate event, `Mi` (the `Ir` of the `NFCAST_JIT_COUNT` file). `Ir` counts node
+  evaluations and `Mi` instructions: they are never added. `prof2sql` stores `Mi` as `ir_lines.jit_instructions`, and
+  `complexity` fits it in a table of its own, saying that `instructions` is the interpreter's part only.
+- A loop is left to the interpreter, and so counted whole there, when the merged run could not tell which accesses the code had
+  made at one of its exits: after the second operand of `and` or `or`, or a `?:` whose two values access different things, with
+  an exit later in the same condition or statement. Such a loop runs as machine code in a run that is not merged.
+- The `NFCAST_JIT_COUNT` file is still written, and is the loops only.
+- `tests/ast/counts/merged.lua` with `merged.py`, and `jitbytes.lua`, check the bytes against the run with no tier line by line.
+
+#### The C tier
+
+The C tier stays off in a count run unless it is asked in: `NFCAST_TIER_COUNT=1` beside `NFCAST_COUNT_LINES`, in a count build, with
+the tier on (`NFCAST_TIER=sync` or `async`). The point is speed, not other figures: `for i = 1, n do if i % 3 == 0 then s = s + K else
+s = s + 1 end end` took 0.7 to 0.9 s for 200 million iterations, where the interpreter took 0.73 s for 20 million (the same compiled
+code without counts: 0.11 to 0.14 s; gcc back end, one run each).
+
+- `Dlb` and `Dsb` are each line's bytes, exactly those of a run with no tier. A kernel has no tables, strings or global stores, so all
+  it can move is the globals it reads: 16 for a value and 16 for the function a call names. Locals and upvalues are free, compiled
+  or not. There is no `Dsb` to count.
+- `Ir` stays the interpreter's node evaluations and leaves out what ran compiled; the file says so in a `desc:` line, which
+  `callgrind_annotate` prints. There is no instruction count per line to give (the C++ compiler decides what each line becomes).
+- `Ci` is the compiled code's own unit, an event of its own: an iteration of a loop, at the loop's line, and an entry of a function
+  (a tail call is one), at its first line. It is never added to `Ir`. `prof2sql` stores it as `ir_lines.tier_passes`, and `complexity`
+  fits it in a table of its own.
+- How it is counted. The lowering gives every global read, loop and function a **count site**, and one helper of the generator
+  (`Gen::tick`) writes `++cx->fv[k].i` where the program evaluates it, on words that follow the unit's free variables in the
+  array the engine fills at entry. A read with a site is an operand with a side effect to the generator, which already keeps
+  those in order, in their branch, and never drops them. The engine zeroes the words at entry (`bind`) and adds them to the lines
+  only when the run has ended (`commit`, where the assigned upvalues are written back).
+- **An abandoned run** therefore leaves nothing, and the interpreter that redoes the call, or goes on with the loop from the
+  iteration it was taken over at, counts it once. A `return` or `break` out of a loop that was taken over ends the run like any other.
+  Callees are functions of the same unit with sites of their own, charged to their own lines, whether the interpreter would have
+  inlined them or not.
+- **What it refuses**: a function or loop that calls a native with a tier signature. What a native reports (`State::report_bytes`) goes
+  to the line the interpreter ran last, which depends on how its nodes have specialized, and a native that ends the process would
+  lose the counts of the run it was called from. It stays interpreted, and `tier_state` / `tier_loops` say `... a native, in a count run`.
+  With natives out, a compiled run ends only by returning or by being abandoned. Loops that touch tables are not kernels in any run, so a
+  table's growth is always counted by the interpreter.
+- The cache key of a count run differs (also for a unit with no site), so no shared object is common to count runs and others.
+  Without the switch the generated text and the keys are what they were.
+- With `NFCAST_JIT_COUNT` and `--jit` as well, the JIT has the loops it accepts and the C tier the functions and the other loops; the file
+  has `Mi` and `Ci`. There is no tier-up. `NFCAST_JIT_COUNT` without `NFCAST_COUNT_LINES` still keeps the C tier out: its file is of the
+  JIT's loops only.
+- `tests/ast/counts/tier.lua` with `tier.py`, and `guest.cpp`, check the figures (`tests/ast/run.sh`).
 
 #### The SQL machine
 
@@ -1604,23 +1676,72 @@ A statement run on nfcast ("SQLite bytecode" below) has no source lines, so its 
   rows of two runs do not match. A schema change that prepares a statement again can put another instruction at an address: it
   then has a row of its own, or shares one with the old program's same opcode.
 - `Ir` is the instructions dispatched, whether nfcast or SQLite's code ran them. The instructions of a trigger's or a foreign key
-  action's sub-program are those of the `Program` that entered it. So a statement's lines add up to
+  action's sub-program are those of the `Program` that entered it, and so are their bytes. So a statement's lines add up to
   `native + generic + sub_steps` of `sql.stats`.
-- Bytes are column and record data, with the size of a value its length (text, blob) or 8 (a number), and 0 for NULL:
+- Bytes are column, record and key data, with the size of a value its length (text, blob) or 8 (a number), and 0 for NULL. They are
+  what an instruction is given or hands back, not what SQLite's b-tree or sorter touches to do it:
 
 | Instruction | Read | Written |
 | --- | --- | --- |
 | `Column` | the value (not for `typeof` and `octet_length`, which do not read it) | |
 | `Rowid`, `IdxRowid` | 8 | |
 | `RowData`, `SorterData` | the record | |
+| `SeekRowid`, `NotExists` | the rowid | |
+| `SeekGE`, `SeekGT`, `SeekLE`, `SeekLT`, `IdxGE`, `IdxGT`, `IdxLE`, `IdxLT` | the key's values | |
+| `Found`, `NotFound`, `NoConflict`, `IfNoHope` (when it searches) | the key's values, or the record that is the key | |
+| `SorterCompare` | the record it is given | |
+| `Function`, `PureFunc`, `AggStep`, `AggInverse` | the arguments, for the built-ins below | |
+| `IdxDelete` | the key's values | |
+| `Delete` | | the record removed, and its rowid (not for a `WITHOUT ROWID` table or an index) |
 | `Insert` | | the record and the rowid |
 | `IdxInsert`, `SorterInsert` | | the record |
 | `ResultRow` | | the values handed out (and what the array of rows copies as it grows) |
 
-- Registers are free, as locals are: `MakeRecord`, `Concat` and the arithmetic count none. Not counted either: what the b-tree
-  reads to seek and to skip columns, the sorter's merges, aggregates, built-in SQL functions, `Delete`, what a sub-program
-  reads and writes, and statements SQLite runs itself (`exec`, and the `sqlite3_step` that `db:rows` falls back to).
-- `tests/ast/counts/sql.lua` checks every instruction with bytes, and the sums (`tests/ast/run.sh`).
+- Built-in functions whose reading is known count their arguments: `upper`, `lower`, `hex`, `quote`, `concat`, `sum`, `total`,
+  `avg` all of them; `group_concat` and `string_agg` the value, not the separator; `concat_ws` the values; `replace` the subject;
+  `length` a text (a blob's size is known without reading it). Their results go to registers and count where they leave
+  (`ResultRow`, `Insert`). Every other function counts nothing: one that stops early (`substr`, `trim`, `instr`, `like`, `glob`,
+  `min`, `max`), one that does not look (`count`, `typeof`), the rest (`printf`, JSON, date functions), and functions the
+  application registered (a script function's own lines count).
+- Registers are free, as locals are: `MakeRecord`, `Concat`, the arithmetic and the comparisons count none. Not counted either,
+  because no size can be had without guessing: what the b-tree reads to find a key (a seek is O(log n), its count here is the key)
+  and to skip columns, the comparisons of a sort and its merges, the entries `SeekScan` steps over, the Bloom filters (`Filter`,
+  `FilterAdd`, which do not read a text), the running state of an aggregate and its result, `DELETE` of a whole table (`Clear`),
+  virtual tables, and statements SQLite runs itself (`exec`, and the `sqlite3_step` that `db:rows` falls back to).
+- `tests/ast/counts/sql.lua` (`lines.py`) and `guest_sql.lua` (`guest.py`) check every instruction with bytes
+  (`tests/ast/run.sh`).
+
+#### What a count build costs
+
+Measured at commit `fbb55383` (nfcxx gcc back end, `-O2`), the default build against the same sources with
+`-DNFCAST_COUNT_NODES`; the tier and the JIT off (their default). Instructions are cachegrind's (`--cache-sim=no`). Wall time is
+the best of runs made while other builds loaded the 4-CPU VM (load 9 to 12 for most): 22 runs of the default build and 44 of the
+count build, half of those with `NFCAST_COUNT_LINES` set. Trust the instructions; the times only show the order of size.
+
+| Program | default | count build | instructions | default, wall | count build, wall (best; median) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `accum` | 714.4 M | 924.5 M | +29.4% | 49 ms | +18%; +17% |
+| `fib` | 456.5 M | 567.3 M | +24.3% | 30 ms | +31%; +23% |
+| `getters` | 1650.9 M | 1948.2 M | +18.0% | 108 ms | +18%; +20% |
+| `helpers` | 1728.5 M | 2095.8 M | +21.2% | 103 ms | +29%; +18% |
+| `integrate` | 851.4 M | 1062.2 M | +24.8% | 48 ms | +34%; +25% |
+| `intloop` | 916.7 M | 1159.9 M | +26.5% | 57 ms | +36%; +28% |
+| `mandel` | 235.4 M | 297.2 M | +26.3% | 17 ms | +22%; +35% |
+| `osr` | 1357.4 M | 1734.3 M | +27.8% | 92 ms | +25%; +27% |
+| `tables` | 2014.7 M | 2796.4 M | +38.8% | 174 ms | +26%; +26% |
+| `strings` | 812.0 M | 882.4 M | +8.7% | 69 ms | +12%; +10% |
+| `sort` | 785.9 M | 1289.8 M | +64.1% | 70 ms | +36%; +43% |
+| SQL machine | 4397.2 M | 5896.0 M | +34.1% | 266 ms | +31%; +30% |
+
+- The first eight are `tests/ast/bench/*.lua` with smaller sizes (`fib(27)`, and loop counts cut 10 to 15 times). `tables`
+  appends to and rewrites an array of 400,000, walks a 100,000-key hash with `pairs` and updates two fields; `strings` builds
+  60,000 pieces and runs `concat`, `gmatch`, `format`, `find`, `upper`, `sub` and `gsub`; `sort` sorts 100,000 integers, then
+  3,000 `table.insert`/`remove` at the front of 1,000. The SQL one inserts 30,000 rows and runs four `SELECT`s five times
+  (a filtered aggregate, one returning rows, a `GROUP BY` and a recursive CTE).
+- A count build always counts, per line and with bytes: `NFCAST_COUNT_LINES` only adds writing the file at exit (under 0.05% of
+  the instructions here). So node counts alone cost the same as lines and bytes.
+- The bytecode interpreter was not measured (it needs a Lua to dump the chunks).
+- The "+3.1%" of `intloop` under "Stats" is of the node counter alone, before the per-line counts were added.
 
 ## Speed
 

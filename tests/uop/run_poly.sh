@@ -85,14 +85,14 @@ run_with() {
       obj="$objdir/$(printf '%s' "$f" | tr '/' '_').o"
       objs+=("$obj")
       while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.05; done
-      (NFCXX_BACKEND=$be "${cc[@]}" -c "${defs[@]}" "${incs[@]}" "$f" -o "$obj" > "$obj.log" 2>&1 || rm -f "$obj") &
+      (NFCXX_BACKEND=$be "${cc[@]}" -c "${defs[@]}" "${incs[@]}" "$f" -o "$obj" > "$obj.log" 2>&1 && touch "$obj.ok") &
       pids+=($!)
     done
     cbad=0
-    # a compile's result is its object: bash can lose the status of a job the `jobs` poll above already saw end ("wait: pid
-    # ... is not a child of this shell", 127), so the status of wait is not used
+    # a compile that succeeded leaves OBJ.ok (one that is killed may leave part of an object): bash can lose the status of a
+    # job the `jobs` poll above already saw end ("wait: pid ... is not a child of this shell", 127), so wait's is not used
     for p in "${pids[@]}"; do wait "$p" 2>/dev/null; done
-    for o in "${objs[@]}"; do [ -s "$o" ] || cbad=1; done
+    for o in "${objs[@]}"; do [ -f "$o.ok" ] || cbad=1; done
     if [ "$cbad" = 1 ]; then
       echo "FAIL $label uop/test_poly (build)"; cat "$objdir"/*.log | grep -v 'prelinker' | head -40; fail=1; return
     elif ! out=$(NFCXX_BACKEND=$be "${cc[@]}" "${objs[@]}" "${libs[@]}" "${extra[@]}" -o "$tmp/$label/test_poly" 2>&1); then

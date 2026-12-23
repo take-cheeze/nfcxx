@@ -325,6 +325,10 @@ def pathb_option(state, arg)
     nil
   elsif PATHB_PBF_FLAGS.include?(arg) || PATHB_TRIVIAL.include?(arg)
     state.pbf << arg
+  elsif arg == "-fopenmp" && RUBY_PLATFORM =~ /(x86_64|aarch64)-linux/
+    # compiled by Path B (scripts/pathb-omp.rb), and by gcc where a unit goes there; the link needs libgomp
+    state.pbf << "--openmp"
+    state.ld << arg
   elsif arg == "-fshort-wchar"
     state.pbf << arg
     state.wchar16 = 1

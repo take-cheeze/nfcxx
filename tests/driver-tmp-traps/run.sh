@@ -26,6 +26,10 @@ if [ -n "$o" ]; then : > "$o"; fi
 exit 0
 EOF
 chmod +x "$edg/bin/eccp"
+# The EH shim that links name, built once by the stub (an empty file) in a directory of this test's: in build/ehshim it would
+# stay as the checkout's shim.
+shim="$work/ehshim"
+EDG_BUILD="$edg" NFCXX_EHSHIM_DIR="$shim" NFCXX_STUB_LOG=/dev/null ruby "$repo/scripts/ehshim.rb" > /dev/null
 
 # a fresh source tree for one case: the inputs every case uses
 newdir() {  # newdir NAME: a work directory with the inputs; prints its path
@@ -42,7 +46,7 @@ newdir() {  # newdir NAME: a work directory with the inputs; prints its path
 
 # normalize: placeholders for the random names of mktemp and Ruby's mktmpdir, and for numbers (pids, timestamps)
 norm() {  # norm < text: the case directory (CASE_DIR), its TMPDIR (CASE_T), the work directory and the repository
-  sed -E -e "s#$CASE_DIR#<CASE>#g" -e "s#$CASE_T#<T>#g" -e "s#$work#<WORK>#g" -e "s#$repo#<REPO>#g" \
+  sed -E -e "s#$shim#<REPO>/build/ehshim#g" -e "s#$CASE_DIR#<CASE>#g" -e "s#$CASE_T#<T>#g" -e "s#$work#<WORK>#g" -e "s#$repo#<REPO>#g" \
     -e 's#(nfcxx-[a-z]+|tmp|cudatmp|ctmp|ptmp|modplan)[^/ ]*#\1.<R>#g' -e 's#/cu/[A-Za-z0-9]+/#/cu/<H>/#g' \
     -e 's#[0-9]{3,}#N#g'
 }
@@ -59,7 +63,7 @@ run_case() {
   if [ -n "${CASE_SETUP:-}" ]; then (cd "$d" && eval "$CASE_SETUP"); fi
   local st
   (cd "$d" && env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$d/home" TMPDIR="$T" RUBY=ruby \
-      EDG_BUILD="$edg" EDG_BASE="$d/no-edg-base" NFCXX_BACKEND=gcc NFCXX_STUB_LOG="$log" "${envs[@]}" \
+      EDG_BUILD="$edg" EDG_BASE="$d/no-edg-base" NFCXX_EHSHIM_DIR="$shim" NFCXX_BACKEND=gcc NFCXX_STUB_LOG="$log" "${envs[@]}" \
       "$repo/nfcxx" "$@" > "$out" 2> "$err")
   st=$?
   {

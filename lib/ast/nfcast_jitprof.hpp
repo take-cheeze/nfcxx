@@ -16,6 +16,8 @@
 #include <utility>
 #include <vector>
 
+#include "nfcast_jit.hpp"
+
 namespace nfcast {
 namespace jit {
 
@@ -33,6 +35,8 @@ void count_register(Code& c);
 void count_unregister(Code& c);
 // Bytes that the interpreter's run of a deopted unit reads and writes and the code had not counted (Code::Site::redo_lb, redo_sb).
 void count_redo(const Code& c, int line, std::uint32_t lb, std::uint32_t sb);
+// Bytes the code counted that the interpreter's run of a unit now counts again (Code::Site::seen), for a merged run.
+void count_replayed(const Code& c, const std::vector<Code::LineBytes>& seen);
 
 // Exact counts of the loops' instructions (docs/notes/ast.md, "JIT counts"): a counter per straight run of the machine code, so each
 // instruction's count is known, and with the encoder's lines the instructions retired (Ir) per Lua line, as callgrind would count them
@@ -47,6 +51,11 @@ namespace count {
 
 // True when the loops compiled now get counters: the environment asked for them (read once), or enable() did.
 bool enabled();
+
+// A merged count run: a count build (-DNFCAST_COUNT_NODES) with both NFCAST_COUNT_LINES and NFCAST_JIT_COUNT set. The JIT takes
+// loops over beside the line counts, and the NFCAST_COUNT_LINES file has the whole run: the interpreter's figures, the loops'
+// bytes added to their lines, and their machine instructions as a separate event, Mi.
+bool merged();
 
 // Counting on for the loops compiled from now on; the file is written at exit when PATH is not empty. For the tests.
 void enable(const std::string& path);

@@ -1,0 +1,1 @@
+- CI runs the profiler's tests (`tests/prof/*.sh`, `tests/profile-ir`, `tests/nfcgrind`), which no job ran before.
