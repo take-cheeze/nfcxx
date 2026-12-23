@@ -96,3 +96,4 @@ string_index_utf8_each_line is CRuby's value, printed as the driver prints bytes
 string_slice_bang_utf8 is CRuby's value, printed as the driver prints bytes (the pinned mruby counts bytes).
 struct_to_a is CRuby's value (the pinned mruby has no Struct).
 struct_deconstruct_keys is CRuby's value (the pinned mruby has no Struct).
+struct_init_super is CRuby's value (the pinned mruby has no Struct).

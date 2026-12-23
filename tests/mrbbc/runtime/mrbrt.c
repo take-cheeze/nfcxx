@@ -4259,6 +4259,11 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
     super_builtin_name = name;
     return -1;
   }
+  /* Struct#initialize, which sets the members from the arguments (struct_init): mrbbc_super_builtin runs it */
+  if (tag_of(self) == MRBBC_OBJ && obj_of(self)->cls->is_struct && kind == OWNER_INSTANCE && strcmp(name, "initialize") == 0) {
+    super_builtin_name = name;
+    return -1;
+  }
   /* Module#append_features(base) (`super` in ActiveSupport::Concern's): mrbbc_super_builtin includes the module */
   if (tag_of(self) == MRBBC_CLS && cls_of(self)->is_module && strcmp(name, "append_features") == 0 && argc == 1 && kw == 0) {
     super_builtin_name = name;
@@ -24360,6 +24365,11 @@ void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw) {
       return;
     }
     hash_init(&argv[0], &argv[1], argc, kw);
+    rc_fput(dst, nil_value());
+    return;
+  }
+  if (strcmp(name, "initialize") == 0 && tag_of(&argv[0]) == MRBBC_OBJ && obj_of(&argv[0])->cls->is_struct) {
+    struct_init(&argv[0], argc, kw);
     rc_fput(dst, nil_value());
     return;
   }
