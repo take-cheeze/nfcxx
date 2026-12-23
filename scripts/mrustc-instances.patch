@@ -167,7 +167,7 @@ index 6ac4813c..819fe36c 100644
 +extern void ConvertHIR_BindInstances(const ::HIR::Crate& crate, const ::std::vector<CachedFunction*>& fcns);
  extern void ConvertHIR_ResolveUFCS_SortImpls(::HIR::Crate& crate);
 diff --git a/src/mir/optimise.cpp b/src/mir/optimise.cpp
-index 67c0e14b..523a5fe2 100644
+index 67c0e14b..fd764601 100644
 --- a/src/mir/optimise.cpp
 +++ b/src/mir/optimise.cpp
 @@ -16,2 +16,5 @@
@@ -187,7 +187,7 @@ index 67c0e14b..523a5fe2 100644
 +            if( !callee_first_request(*it->second) )
 +                return nullptr;
              if( it->second->monomorphised.code ) {
-@@ -6364,2 +6372,221 @@ void MIR_OptimiseCrate(::HIR::Crate& crate, bool do_minimal_optimisation)
+@@ -6364,2 +6372,266 @@ void MIR_OptimiseCrate(::HIR::Crate& crate, bool do_minimal_optimisation)
  
 +// --------------------------------------------------------------------
 +// (nfcxx) Callee-first inlining, with a cache of library instances
@@ -210,6 +210,38 @@ index 67c0e14b..523a5fe2 100644
 +#include <hir_conv/main_bindings.hpp>
 +#include <trans/main_bindings.hpp>
 +namespace {
++    // The file's size and a hash of its bytes, kept beside it: a file that was cut short or damaged is not read
++    // (the metadata reader stops the compiler on input it does not expect).
++    ::std::string instance_file_sum(const ::std::string& path)
++    {
++        FILE* f = fopen(path.c_str(), "rb");
++        if( !f )
++            return "";
++        uint64_t h = 0xcbf29ce484222325ull, n = 0;
++        unsigned char buf[65536];
++        size_t got;
++        while( (got = fread(buf, 1, sizeof buf, f)) > 0 )
++        {
++            for(size_t i = 0; i < got; i ++)
++                h = (h ^ buf[i]) * 0x100000001b3ull;
++            n += got;
++        }
++        fclose(f);
++        return FMT(n << " " << h);
++    }
++    ::std::string read_small_file(const ::std::string& path)
++    {
++        ::std::string rv;
++        if( FILE* f = fopen(path.c_str(), "rb") )
++        {
++            char buf[128];
++            size_t got = fread(buf, 1, sizeof buf, f);
++            rv.assign(buf, got);
++            fclose(f);
++        }
++        return rv;
++    }
++
 +    struct CalleeFirst
 +    {
 +        struct Info {
@@ -342,9 +374,19 @@ index 67c0e14b..523a5fe2 100644
 +                return ;
 +            auto tmp = cache_path + ".tmp" + ::std::to_string(getpid());
 +            try {
++                // (the sum is removed first: between the two renames the file is one that is not read)
++                remove((cache_path + ".sum").c_str());
 +                HIR_SerialiseInstances(tmp, ents);
-+                if( rename(tmp.c_str(), cache_path.c_str()) != 0 )
++                auto sum = instance_file_sum(tmp);
++                if( rename(tmp.c_str(), cache_path.c_str()) != 0 ) {
 +                    remove(tmp.c_str());
++                }
++                else if( FILE* f = fopen((tmp + ".sum").c_str(), "wb") ) {
++                    fwrite(sum.data(), 1, sum.size(), f);
++                    fclose(f);
++                    if( rename((tmp + ".sum").c_str(), (cache_path + ".sum").c_str()) != 0 )
++                        remove((tmp + ".sum").c_str());
++                }
 +            }
 +            catch(...) {
 +                remove(tmp.c_str());
@@ -369,6 +411,9 @@ index 67c0e14b..523a5fe2 100644
 +            if( const char* p = getenv("MRUSTC_INSTANCE_CACHE") )
 +            {
 +                cf.cache_path = p;
++                auto sum = instance_file_sum(cf.cache_path);
++                bool whole = !sum.empty() && sum == read_small_file(cf.cache_path + ".sum");
++                if( whole )
 +                for(auto& e : HIR_DeserialiseInstances(cf.cache_path))
 +                    cf.cache.insert(::std::make_pair( ::std::move(e.first), ::std::move(e.second) ));
 +                ::std::vector<CachedFunction*> loaded;
@@ -409,7 +454,7 @@ index 67c0e14b..523a5fe2 100644
 +}
 +
  void MIR_OptimiseCrate_Inlining(const ::HIR::Crate& crate, TransList& list, bool post_save, bool do_inline)
-@@ -6422,2 +6649,8 @@ void MIR_OptimiseCrate_Inlining(const ::HIR::Crate& crate, TransList& list, bool
+@@ -6422,2 +6694,8 @@ void MIR_OptimiseCrate_Inlining(const ::HIR::Crate& crate, TransList& list, bool
  
 +    if( Trans_Monomorphise_Lazy(list) )
 +    {

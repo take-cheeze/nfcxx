@@ -41,5 +41,25 @@ for round in 1 2; do
     pass=$((pass + 1))
   done
 done
+# A cache file that was cut short, changed or left without its sum is not read (the compiler builds the instances
+# and writes the file again), and the dump is the same.
+name=${names[0]}
+src=$root/tests/mrustc/$name.rs
+compile "$src" "$name.mir" MRUSTC_INSTANCE_CACHE="$tmp/damaged"
+cp "$tmp/damaged" "$tmp/whole"
+for how in short changed unsummed; do
+  cp "$tmp/whole" "$tmp/damaged"
+  case $how in
+    short) head -c $(( $(wc -c <"$tmp/whole") / 2 )) "$tmp/whole" >"$tmp/damaged" ;;
+    changed) printf "x" | dd of="$tmp/damaged" bs=1 seek=$(( $(wc -c <"$tmp/whole") / 2 )) conv=notrunc 2>/dev/null ;;
+    unsummed) rm -f "$tmp/damaged.sum" ;;
+  esac
+  if ! compile "$src" "$name.mir" MRUSTC_INSTANCE_CACHE="$tmp/damaged" MRUSTC_INSTANCE_STATS=1 ||
+     ! cmp -s "$name.mir" "$name.ref" || ! grep -q ' cached=0 ' "$tmp/err"; then
+    echo "FAIL $name: a cache file that is $how"; fail=$((fail + 1))
+  fi
+  compile "$src" "$name.mir" MRUSTC_INSTANCE_CACHE="$tmp/damaged" MRUSTC_INSTANCE_STATS=1 && grep -q ' cached=[1-9]' "$tmp/err" ||
+    { echo "FAIL $name: the cache was not written again after one that is $how"; fail=$((fail + 1)); }
+done
 echo "instances: pass $pass fail $fail, $cached cached instances used"
 [ $fail -eq 0 ] && [ $cached -gt 0 ]

@@ -598,6 +598,9 @@ changes the order for the monomir back end (the C back end, which builds the sta
   items, the dump) see its MIR as if it had been computed. The file holds the instances of the last build that added
   one.
 
+The file's size and a hash of its bytes are kept beside it (`.sum`), and a file that does not match is not read: the
+metadata reader stops the compiler on input it does not expect, which a file cut short or changed would be.
+
 The snapshot compiler names the file (`MRUSTC_INSTANCE_CACHE`) after the image it starts from, with a hash of the
 compiler and of the options, and removes the files of an image it has to prepare again; `NFCXX_MRUSTC_INSTANCES=0`
 turns the cache off, `MRUSTC_INLINE_ORDER=list` gives mrustc's loop back, and `MRUSTC_INSTANCE_STATS=1` prints what the

@@ -520,7 +520,8 @@ void instance_cache(const char* image, bool restored, const Stamp& exe, uint64_t
         if (DIR* d = opendir(dir.c_str())) {
             while (const dirent* e = readdir(d)) {
                 const std::string name = e->d_name;
-                if (name.size() > base.size() + 5 && !name.compare(0, base.size() + 1, base + ".") && has_suffix(name.c_str(), ".inst"))
+                if (name.size() > base.size() + 5 && !name.compare(0, base.size() + 1, base + ".") &&
+                    (has_suffix(name.c_str(), ".inst") || has_suffix(name.c_str(), ".inst.sum")))
                     unlink((dir + "/" + name).c_str());
             }
             closedir(d);
