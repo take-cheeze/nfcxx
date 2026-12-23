@@ -61,3 +61,44 @@ The expected benefit is less runner work and queue pressure. No new elapsed-time
 speedup is claimed before observing hosted runs. General compiler builds now
 wait for the existing selector, so its own queue time can affect those builds;
 this is the tradeoff for selecting coverage before allocating the matrices.
+
+## The mrbbc job's cross-target legs
+
+Measured on 2026-12-23 (05:00-10:00 UTC, 239 runs): the runners were saturated the whole time, a job waited a median of
+17 minutes for one (53 at the 90th percentile), and the eight legs of the `mrbbc` job took about a third of the CI
+workflow's runner minutes. Its value 8 leg ran 35-59 minutes against a 60 minute limit.
+
+The job's matrix is now generated like the `test` job's: `scripts/ci-scope.rb` writes the entries of
+`.github/ci-mrbbc-matrix.yml` that apply to the run as the `mrbbc_matrix` output. An entry marked `cross` is a leg for
+another target or collector (32-bit Arm, the four Cortex-M4 legs, MMTk). A pull request starts those only when a path
+of the `mrbbc_cross` filter changed: the lowerer, the runtime and the fixtures (`tools/mrbbc`, `tests/mrbbc`), mrbc_rb,
+the C emitter, Naraku, the MMTk binding and the Lua runtime's MMTk test, and the matrix file. Changes that reach the job
+through its wider filter alone (the workflow, QBE and its assembler, the mruby tool, nfcast-rb, the world tools, the
+Gemfile) run the host legs, which exercise those inputs; the cross legs would run the same host tools and add the target
+only. Pushes to main and manual runs start every leg, and so does a run whose filter or comparison is unavailable.
+
+The full Cortex-M4 suites are for main. Their 513 fixtures each compile a trimmed runtime (about 5 s a fixture), four
+legs of 13-20 minutes that were about 15% of the workflow's runner minutes in the sample. The entries are marked
+`main_only`, and no pull request starts them. In their place a pull request inside the cross filter runs one leg marked
+`pr_only`, the Cortex-M4 smoke leg: the 43 fixtures that depend on the target most (`fiber_*`, `gc_*`, `rterr_fiber*`,
+`rterr_int*`: the fibers' context switch, the collector's stack scan, the 32-bit integer paths), about 4 minutes of
+tests. A change that breaks another fixture on the Cortex-M4 alone is found by the push to main, not by its pull request.
+
+| Run | Host legs | MMTk, 32-bit Arm | Cortex-M4 |
+| --- | --- | --- | --- |
+| PR with a path of `mrbbc_cross` | Run | Run | Smoke leg |
+| PR with other paths of the `mrbbc` filter only | Run | Left out | Left out |
+| Push to main, manual run, no comparison | Run | Run | Four full legs |
+
+The gate checks these legs as it does the `test` job's: with the job selected, every name in `mrbbc_matrix` must have
+run as `mrbbc <name>` and concluded `success`, and a run without its job list fails. A leg that the selection left out
+is not in the output and is not expected. `tests/ci/scope_check.rb` requires the cross filter to lie inside the mrbbc
+filter, the `main_only` and `pr_only` entries to be cross ones, each target with `main_only` entries to have a `pr_only`
+one, every suite but MMTk's to run in a host leg, and the value layouts, GC stress and the default layout to be
+lowered in host legs.
+
+The value 8 suites are three legs (reader and runtime; lowering, GC stress, C and nfcast-rb; native programs, native
+gems and CRuby extensions) and the value 4 and 16 suites two (runtime; lowering), so the slowest leg is a runtime suite
+of about 20 minutes: that suite is bound by one test binary (the native gem test under forced collection with
+`MRBBC_RC`), which more legs would not shorten. A pull request inside the cross filter has 8 legs, as before (three of them
+short), one outside it has 5, and a push to main has 11.
