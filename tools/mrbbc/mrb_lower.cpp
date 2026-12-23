@@ -3881,8 +3881,7 @@ bool time_method(const std::string &name, unsigned n, unsigned k) {
     return false;
   }
   if (n == 1) {
-    return name == "eql?" || name == "localtime" || name == "getlocal" || name == "iso8601" || name == "xmlschema" || name == "strftime" ||
-           name == "floor" || name == "ceil";
+    return name == "eql?" || name == "localtime" || name == "getlocal" || name == "iso8601" || name == "xmlschema" || name == "strftime";
   }
   return false;
 }
@@ -6071,24 +6070,65 @@ void keep_listed_method_names(Shared &sh, const mrb::Irep &root) {
   }
 }
 
+// The instance variable names a program looks up by name (instance_variable_get, _set, _defined? and remove_instance_variable,
+// as a plain call or a literal send): a literal's goes to `literals`. True when they may be any: `instance_variables`, a name
+// that is not a literal, or one of these methods used as a Symbol value.
+bool looks_up_any_ivar(const mrb::Irep &irep, std::set<std::string> &literals) {
+  static const std::set<std::string> kIvarCalls = {"instance_variable_get", "instance_variable_set", "instance_variable_defined?",
+                                                   "remove_instance_variable"};
+  bool named = false;
+  const auto note = [&](const std::string &name) { named = named || kIvarCalls.count(name) != 0; };
+  for (const std::string &sym : irep.syms) {
+    if (sym == "instance_variables") return true;
+    note(sym);
+  }
+  for (const mrb::Pool &p : irep.pool)
+    if (p.kind == mrb::Pool::Kind::Str) note(p.s);
+  if (named) {
+    const std::vector<mrb::Insn> insns = decode_lowered(irep);
+    std::size_t values = 0, sent = 0;  // the names as values, and the literal sends that take one
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      if ((in.op == mrb::OP_LOADSYM && kIvarCalls.count(sym_at(irep, in.args.at(1), in.pc)) != 0) ||
+          ((in.op == mrb::OP_STRING || in.op == mrb::OP_FSTRING || in.op == mrb::OP_SYMBOL) &&
+           pool_at(irep, in.args.at(1), in.pc).kind == mrb::Pool::Kind::Str &&
+           kIvarCalls.count(pool_at(irep, in.args.at(1), in.pc).s) != 0))
+        ++values;
+      if (!is_send(in.op)) continue;
+      const CallShape cs = call_shape(irep, insns, i);
+      if (kIvarCalls.count(cs.name) == 0) continue;
+      if (kIvarCalls.count(sym_at(irep, in.args.at(1), in.pc)) == 0) ++sent;
+      std::string lit;
+      if (cs.n == 0) continue;
+      if (cs.n == 15 || !literal_name(irep, insns, i, cs.base + 1, lit)) return true;
+      literals.insert(lit);
+    }
+    if (values > sent) return true;
+  }
+  for (const auto &child : irep.reps)
+    if (looks_up_any_ivar(child, literals)) return true;
+  return false;
+}
+
 // --no-sym-names: a name made at run time meets the program's symbols by its string. A program with a run-time accessor
-// (dyn_reader, dyn_writer: the method's name and its instance variable's are run-time values) keeps every symbol's string;
-// one that lists instance variables (`instance_variables`) keeps theirs. Only strings are added, as above.
+// (dyn_reader, dyn_writer: the method's name and its instance variable's are run-time values) or a singleton alias of a
+// computed name keeps every symbol's string; one with a define_method of a computed name keeps the names it may define
+// (dm_names); one that looks up instance variables by a computed name keeps theirs (looks_up_any_ivar). Only strings are
+// added, as above.
 void keep_runtime_names(Shared &sh, const mrb::Irep &root) {
-  std::function<bool(const mrb::Irep &)> lists = [&](const mrb::Irep &irep) {
-    for (const std::string &sym : irep.syms)
-      if (sym == "instance_variables") return true;
-    for (const auto &child : irep.reps)
-      if (lists(child)) return true;
-    return false;
+  const bool all = sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || sh.singleton_alias_dyn;
+  std::set<std::string> literals;
+  const bool ivars = all || looks_up_any_ivar(root, literals);
+  const auto kept = [&](const std::string &name) {
+    if (all) return true;
+    if (name.size() >= 2 && name[0] == '@' && name[1] != '@') return ivars || literals.count(name) != 0;
+    return sh.dm_dynamic && std::any_of(sh.dm_names.begin(), sh.dm_names.end(),
+                                        [&](const auto &dm) { return glob_match(dm.second, name); });
   };
-  const bool all = sh.dyn_reader >= 0 || sh.dyn_writer >= 0;
-  if (!all && !lists(root)) return;
   for (const auto &entry : sh.sym_ids) {
-    const std::string &name = entry.first;
-    if (!all && (name.size() < 2 || name[0] != '@' || name[1] == '@')) continue;
-    symbol_data(sh, name);
-    sh.str_sym_names.insert(name);
+    if (!kept(entry.first)) continue;
+    symbol_data(sh, entry.first);
+    sh.str_sym_names.insert(entry.first);
   }
 }
 

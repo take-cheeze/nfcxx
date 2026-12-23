@@ -656,7 +656,7 @@ void mrbbc_blk_param(MV *dst);
 /* recv.call(args) { ... } for a name the program does not define: the block value recv is yielded and handed blk (its &b). */
 void mrbbc_call_any_blk(MV *ret, const MV *recv, MV *argv, long argc, const MV *blk);
 /* A `->` lambda made as a block (it reads its creator's frame): the lambda's arity, as mrbbc_lambda's (max -1 for a rest). */
-void mrbbc_lambda_arity(const MV *blk, long min, long max);
+void mrbbc_lambda_arity(const MV *blk, long min, long max, long kd);
 void mrbbc_blk_args(MV *argv, const MV *blk);
 void mrbbc_blk_load(MV *dst, const MV *blk);
 void mrbbc_blk_given(MV *dst, const MV *blk);
@@ -1366,6 +1366,7 @@ void mrbbc_exit_bang(MV *dst, const MV *status, long argc);
 void mrbbc_int_to_s_base(MV *dst, const MV *recv, const MV *base);
 /* Float#floor (no argument): the Integer at or below the receiver */
 void mrbbc_floor(MV *dst, const MV *recv);
+void mrbbc_floor_digits(MV *dst, const MV *recv, const MV *digits, int which);
 /* Integer#divmod(other): [floored quotient, floored remainder] */
 void mrbbc_divmod(MV *dst, const MV *recv, const MV *other);
 /* Array#sort_by with a block: the elements in the order of the block values */
