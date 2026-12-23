@@ -18,14 +18,15 @@ read -ra extra <<< "${NFCAST_PY_FLAGS:-}"; flags+=("${extra[@]}")
 [ "${NFCAST_PY_SANITIZE:-0}" = 1 ] && flags+=(-O1 -fsanitize=address,undefined -fno-omit-frame-pointer)
 read -ra runner <<< "${NFCAST_PY_RUN:-}"; exe=${NFCAST_PY_EXE:-}
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-objs=(); pids=()
+. tests/ast/jobs.sh
+objs=()
 jobs=$(nproc 2>/dev/null || echo 4); [ "$jobs" -gt 4 ] && jobs=4
 for f in lib/ast/py/*.cpp tests/nfcast-py/driver.cpp tests/nfcast-py/host.cpp; do
   o=$tmp/$(basename "$f" .cpp).o; objs+=("$o")
   while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.05; done
-  ("$CXX" "${flags[@]}" -c "$f" -o "$o" > "$o.log" 2>&1) & pids+=($!)
+  job "$o" "$CXX" "${flags[@]}" -c "$f" -o "$o"
 done
-for p in "${pids[@]}"; do wait "$p" || fail=1; done
+jobs_ok "${objs[@]}" || fail=1
 if [ $fail = 1 ]; then echo "FAIL nfcast-py (build)"; cat "$tmp"/*.log | head -40; exit 1; fi
 engine=(); for o in "${objs[@]}"; do case $(basename "$o") in driver.o|host.o) ;; *) engine+=("$o") ;; esac; done
 "$CXX" "${flags[@]}" "${engine[@]}" "$tmp/driver.o" -o "$tmp/driver$exe" && "$CXX" "${flags[@]}" "${engine[@]}" "$tmp/host.o" -o "$tmp/host$exe" ||
