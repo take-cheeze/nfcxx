@@ -84,6 +84,8 @@ Str* StateImpl::new_str(std::u16string s) {
   Str* r = new Str;
   r->s = std::move(s);
   link(r, G_STR);
+  str_bytes += r->s.size() * sizeof(char16_t);
+  if (str_bytes > (64u << 20)) gc_pending = true;
   return r;
 }
 
@@ -397,6 +399,7 @@ void StateImpl::collect() {
     }
   }
   nobjs = live;
+  str_bytes = 0;
   gc_threshold = std::max<std::size_t>(20000, live * 2);
   S.stats.collections++;
   S.stats.frees += freed;
