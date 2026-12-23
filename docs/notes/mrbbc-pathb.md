@@ -1238,7 +1238,9 @@ return). EXCEPT, RESCUE and RAISEIF read the recorded error; the uncaught protoc
 unchanged when no handler is active. See "Nested rescue" for several handlers.
 
 An exception object is an instance of its class with the message in a hidden ivar: `e.message` is the String, or the class
-name when there is none. The core exception classes (StandardError, ArgumentError, NoMethodError, ...) are made on first use
+name when there is none. `Klass.new(nil)` is `Klass.new`: the message is the class name,
+as CRuby's.
+The core exception classes (StandardError, ArgumentError, NoMethodError, ...) are made on first use
 and kept outside the class registry, so `class ArgumentError` still refuses. `raise` of an exception object re-raises it.
 Re-raising preserves identity and instance variables through rescue and ensure, including under GC.
 `Kernel#loop` catches `StopIteration` subclasses and returns the exception's `result`; the Ruby sources must supply that class and accessor.

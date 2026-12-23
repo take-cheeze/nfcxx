@@ -4531,11 +4531,9 @@ static void exception_init(const MV *obj, const MV *arg, long argc, long kw) {
     mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
   mrbbc_gc_enter(&frame, roots, 2);
   rc_fput(&roots[0], *obj);
-  if (given == 0) {
+  if (given == 0 || tag_of(arg) == MRBBC_NIL) {  /* no message, or nil: the class's name (Exception#to_s) */
     const char *name = obj_of(obj)->cls->name;
     mrbbc_str_new(&roots[1], name, (long)strlen(name));
-  } else if (tag_of(arg) == MRBBC_NIL) {
-    mrbbc_str_new(&roots[1], "", 0);
   } else {
     rc_fput(&roots[1], *arg);
   }
