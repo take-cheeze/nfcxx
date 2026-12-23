@@ -672,10 +672,11 @@ if !passes.empty? && passes != "none" && passes != "off" && ENV["PATHB_IR"].to_s
     opt_err = File.join(tmp, "#{n}.opt.err")
     flat = ir_flat_cmd(size)
     # Functions that are the same but for the types their pointers point to (a vector of A* and one of B*) become one: a pass of
-    # pathb-ir-flat.rb only, so what goes to pathb-ir-opt.rb keeps the copies. Not where a function's name says more than where to
-    # jump: -g (a debugger or a trace would name another instance), --profile, and the checks of --asan and --safe-pointers.
+    # pathb-ir-flat.rb only, so what goes to pathb-ir-opt.rb keeps the copies. With -g too, as -g must
+    # not change the code (a debugger or a trace can then name another instance, as with gcc's -fipa-icf). Not where a function's name
+    # says more than where to jump: --profile, and the checks of --asan and --safe-pointers.
     # NFCXX_MERGE_FUNCTIONS=0 turns it off.
-    merge = passes.include?("inline") && emitter == "ssa" && asan_on == 0 && safe_on == 0 && prof_on == 0 && debug_on == 0 &&
+    merge = passes.include?("inline") && emitter == "ssa" && asan_on == 0 && safe_on == 0 && prof_on == 0 &&
             ENV["NFCXX_MERGE_FUNCTIONS"] != "0" ? ["--merge-functions"] : []
     st = flat ? status_of(*flat, *merge, *irpasses, ir, out: opt_ir, err: opt_err) : 3
     unless st.zero?   # a part it does not have, or a helper out of memory: the passes on nested arrays decide
