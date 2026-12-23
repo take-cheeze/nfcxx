@@ -263,4 +263,5 @@ if [ "$emscripten" = 1 ]; then
   echo "Path B cpfe built for the browser: $out/cmake/bin/cpfe.js, cpfe.wasm (base dir: $base)"
 else
   echo "Path B cpfe built: $out/cmake/bin/cpfe (base dir: $base)"
+  ruby "$root/scripts/qbe-as.rb" --quiet || echo "setup-pathb: tools/qbe-as not built: cc assembles" >&2   # else on the first compile
 fi

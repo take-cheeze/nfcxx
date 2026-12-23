@@ -7,7 +7,6 @@
 #include <cstdlib>
 #include <cstring>
 
-void refuse(const std::string &msg) { throw Refusal{msg}; }
 
 namespace {
 
