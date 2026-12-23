@@ -4652,8 +4652,11 @@ them, so their tests have CRuby `.want` files):
 - `method_defined?(name)` and `method_defined?(name, inherit)` of a class or module (`mrbbc_mod_query`): as CRuby's, true
   for a public or protected instance method only (the pinned mruby counts a private one too), whether the method is the
   class's own, inherited, an included module's, an `attr_*` or a `define_method` one; one made private later (`private
-  :name`) or removed by `undef_method` is none, and a falsy `inherit` looks at the class itself. A method of a builtin
-  class (`String.method_defined?(:upcase)`) is still answered false, apart from Object's own, which every class has.
+  :name`) or removed by `undef_method` is none, and a falsy `inherit` looks at the class itself. The builtin methods of
+  String, Array and Hash (and of their subclasses) answer from the tables `respond_to?` of their instances reads; the
+  runtime has no such table for another builtin class or module, whose methods are still answered false
+  (`Comparable.method_defined?(:between?)`), apart from Object's own, which every class has. A class's singleton class
+  has `new` and `allocate` as public methods and the hooks as private ones. `method_defined_core.rb`.
 - `Integer(x[, base], exception: flag)` and `Float(x, exception: flag)` (self calls; `mrbbc_kernel_conv_kw`): the one keyword
   is `exception`, true or false (CRuby's `unknown keyword: :k` and `expected true or false as exception: v` otherwise);
   false gives nil for a value that does not convert (an invalid String, nil, a value of no conversion, NaN or an

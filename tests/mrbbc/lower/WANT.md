@@ -115,3 +115,4 @@ send_decl_runtime_name and send_decl_binding are CRuby's run.
 alias_builtin_arity is CRuby's value (the pinned mruby's `respond_to?` counts a private method).
 attr_value is CRuby's value (the pinned mruby's attr_reader gives nil).
 inject_builtin_name is CRuby's run.
+method_defined_core is CRuby's value (the pinned mruby's `method_defined?` counts a private method).

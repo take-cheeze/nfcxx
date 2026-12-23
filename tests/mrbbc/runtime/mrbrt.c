@@ -15586,6 +15586,7 @@ static int kernel_function_name(const char *key) {
   return 0;
 }
 
+static int core_public_method(MClass *c, const char *name, int own_only);
 void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *second, int which) {
   MDef buf;
   const char *name;
@@ -15615,6 +15616,9 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
     } else {
       const int want = which == MRBBC_S_PRIVATE_METHOD_DEFINED ? 1 : which == MRBBC_S_PROTECTED_METHOD_DEFINED ? 2 : 0;
       if (d == NULL && !undefined && name != NULL && object_method_name(name)) rc_fput(dst, bool_value(kernel_function_name(name) == (want == 1) && want != 2));
+      /* a class's own builtins (module_builtin_name): new and allocate are public, the hooks and the copy methods private */
+      else if (d == NULL && !undefined && name != NULL && tag_of(&owner) == MRBBC_CLS && module_builtin_name(name))
+        rc_fput(dst, bool_value(want == (strcmp(name, "new") == 0 || strcmp(name, "allocate") == 0 ? 0 : 1)));
       else rc_fput(dst, bool_value(d != NULL && (int)d->visibility == want));
     }
     return;
@@ -15628,6 +15632,7 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
     const MDef *d = own_only ? find_def(c->defs, name, &buf) : find_chain(c, name, NULL, &buf);
     int vis = -1;
     if (d != NULL) vis = d->id < 0 ? -1 : (int)d->visibility; /* (an undef_method entry is no method) */
+    else if (name != NULL && core_public_method(c, name, own_only)) vis = 0;
     else if (!own_only && !c->is_module && name != NULL && object_method_name(name)) vis = kernel_function_name(name) ? 1 : 0;
     if (which == MRBBC_S_METHOD_DEFINED) rc_fput(dst, bool_value(vis == 0 || vis == 2));
     else rc_fput(dst, bool_value(vis == (which == MRBBC_S_PRIVATE_METHOD_DEFINED ? 1 : which == MRBBC_S_PROTECTED_METHOD_DEFINED ? 2 : 0)));
@@ -20099,6 +20104,17 @@ static const char *const respond_str[] = {
 static int in_name_table(const char *const *table, const char *key) {
   for (; *table != NULL; table++)
     if (strcmp(*table, key) == 0) return 1;
+  return 0;
+}
+
+/* Whether name is a public instance method of Array, Hash or String that c is or inherits from (method_defined? of the
+ * class: the tables respond_to? of its instances reads; the other core classes have none). own_only: c itself. */
+static int core_public_method(MClass *c, const char *name, int own_only) {
+  for (; c != NULL; c = own_only ? NULL : c->super) {
+    if (c == builtin_cls(BC_ARRAY)) return in_name_table(respond_ary, name);
+    if (c == builtin_cls(BC_HASH)) return in_name_table(respond_hash, name);
+    if (c == builtin_cls(BC_STRING)) return in_name_table(respond_str, name);
+  }
   return 0;
 }
 
