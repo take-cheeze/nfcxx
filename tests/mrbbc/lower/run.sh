@@ -866,6 +866,41 @@ else
   fail=1
 fi
 
+# CASE_LIT: the `when` of a Symbol literal is tested in place, with no call of === (mrbbc_regex_send), and one of a String
+# literal asks mrbbc_case_str first. A program that defines === or == where such a literal's class could take it, --no-ic and
+# --module keep the call (case_literal_*.rb run such programs).
+if [ "$VALUE" != 16 ]; then
+  printf 'def f(v)\n  case v\n  when :a then 1\n  when nil then 2\n  end\nend\nf(:a)\n' > "$work/caselit.rb"
+  printf 'def f(v)\n  case v\n  when "a" then 1\n  end\nend\nf("a")\n' > "$work/caselit_str.rb"
+  { printf 'class Own\n  def ==(o) = true\nend\n'; cat "$work/caselit.rb"; } > "$work/caselit_own.rb"
+  { printf 'class Symbol\n  def ===(o) = true\nend\n'; cat "$work/caselit.rb"; } > "$work/caselit_sym.rb"
+  { printf 'module Kernel\n  def ==(o) = true\nend\n'; cat "$work/caselit.rb"; } > "$work/caselit_mod.rb"
+  { printf 'def ==(o) = true\n'; cat "$work/caselit.rb"; } > "$work/caselit_top.rb"
+  caselit_ir() {  # NAME [flags]: the IR of caselit programs
+    local name=$1
+    shift
+    "$MRBC" -o "$work/$name.rite" "$work/$name.rb" > /dev/null 2>&1 &&
+      "$work/lower" --value="$VALUE" --pointer="$POINTER" "$@" "$work/$name.rite" 2> /dev/null
+  }
+  for name in caselit caselit_own; do
+    if ! caselit_ir $name > "$work/caselit.ir" || grep -q '&"mrbbc_regex_send' "$work/caselit.ir"; then
+      echo "FAIL case literal: $name still calls ==="
+      fail=1
+    fi
+  done
+  if ! caselit_ir caselit_str | grep -q '&"mrbbc_case_str"'; then
+    echo "FAIL case literal: a String literal is not tested in place"
+    fail=1
+  fi
+  for form in caselit_sym caselit_mod caselit_top "caselit --no-ic" "caselit --module=100,100"; do
+    # shellcheck disable=SC2086
+    if ! caselit_ir $form | grep -q '&"mrbbc_regex_send'; then
+      echo "FAIL case literal: $form does not call ==="
+      fail=1
+    fi
+  done
+fi
+
 # --prune-uncalled leaves out the functions of the pruned bodies and their blocks (prune_uncalled: the 8 bodies and the
 # blocks of unused_helper and top_dead); --prune-uncalled=strict prunes nothing where a send's name is computed.
 # shellcheck disable=SC2086

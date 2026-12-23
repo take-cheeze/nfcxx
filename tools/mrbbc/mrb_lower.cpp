@@ -592,6 +592,8 @@ struct Shared {
   // the symbols and strings of the literal runs (lit_run), by their index in the module's table mrbbc_litnames
   std::vector<std::string> lit_names;
   std::map<std::string, int> lit_index;
+  std::map<std::string, std::string> sym_cells;  // SYM_IC: a Symbol literal's name -> the cell of its word (sym_word)
+  std::set<std::string> sym_cells_made;          // the names whose cell is in the data
   std::map<std::string, std::string> strings;    // a string literal's bytes -> its data item (string_data)
   std::set<int> heap_blocks;                     // the blocks whose frame is on the heap: the dispatcher enters them with their closure
   // define_method and define_singleton_method (mrbbc_define_method): every method they make is the one method number dm_id
@@ -612,6 +614,7 @@ struct Shared {
   std::vector<std::tuple<const mrb::Irep *, std::size_t, const mrb::Irep *, std::string>> dm_candidates;
   std::vector<std::pair<std::string, std::string>> dm_name_candidates;  // (the method's name, define_method or the singleton one)
   bool dm_dynamic = false;
+  int case_eq_core = -1;  // case_eq_is_core's answer (-1: not asked yet)
   // some class has BasicObject as its superclass: its instances answer no Object/Kernel method (mrbbc_mm_wanted), so a call of one
   // is guarded too (their method_missing's)
   bool basic_object = false;
@@ -9358,6 +9361,136 @@ bool name_is_builtin_only(const Shared &sh, const std::string &name) {
     if (acc.second.first == name) return false;
   }
   return true;
+}
+
+// CASE_LIT: the === and the == of a Symbol, String, Integer, nil, true or false are the core's, so the test of a `when` of
+// such a literal needs no lookup. A closed-world rule. Every def of either name must be an instance method of a class body
+// (not of a module, a singleton or a block, whose receivers the lowering does not follow) other than a core class's, and
+// nothing may give the name another way (an alias, a native, define_method, a name made at run time).
+bool case_eq_is_core(Shared &sh) {
+  if (sh.case_eq_core >= 0) return sh.case_eq_core != 0;
+  static const std::set<std::string> core = {"BasicObject", "Object", "Kernel", "Comparable", "Symbol", "String", "Numeric",
+                                             "Integer", "NilClass", "TrueClass", "FalseClass"};
+  bool ok = !g_module_mode && !sh.dm_dynamic && !sh.dyn_names && !sh.singleton_alias_dyn;
+  for (const char *const name : {"==", "==="}) {
+    ok = ok && sh.native_names.count(name) == 0 && sh.top.count(name) == 0;
+    for (const auto &al : sh.aliases) ok = ok && al.first != name;
+    for (const auto &dm : sh.dm_names) ok = ok && !glob_match(dm.second, name);
+    for (const auto &dm : sh.dm_name_candidates) ok = ok && dm.first != name;
+    bool found = false;
+    for (const auto &[body, mname] : sh.method_names) {
+      if (mname != name) continue;
+      found = true;
+      const auto cls = sh.method_class.find(body);
+      const auto lx = sh.lexical.find(body);
+      if (cls == sh.method_class.end() || lx == sh.lexical.end() || sh.singleton_bodies.count(body) != 0 ||
+          sh.sclass_bodies.count(cls->second) != 0 || sh.module_bodies.count(cls->second) != 0) {
+        ok = false;
+        continue;
+      }
+      const std::size_t cut = lx->second.rfind("::");
+      ok = ok && !lx->second.empty() && core.count(cut == std::string::npos ? lx->second : lx->second.substr(cut + 2)) == 0;
+    }
+    if (!found && sh.defined.count(name) != 0) ok = false;  // (a name given some other way)
+  }
+  sh.case_eq_core = ok ? 1 : 0;
+  return ok;
+}
+
+// The literal of a `when` that CASE_LIT tests in place.
+enum CaseLit : int { kCaseNone = 0, kCaseSym, kCaseWord, kCaseInt, kCaseStr };
+struct CaseLitSite {
+  int kind = kCaseNone;
+  std::size_t send = SIZE_MAX;  // the index of the ===
+  std::size_t skip_end = 0;     // the instructions before this index are left out
+  std::string cmp;              // the bool register of the answer
+  std::string got;              // a String literal: mrbbc_case_str's answer
+  long long value = 0;          // an Integer literal
+  std::string done;             // the label past the ===
+};
+
+bool loadi_value(const mrb::Insn &in, long long &v);
+
+int case_lit_kind(const mrb::Irep &irep, const mrb::Insn &in) {
+  long long v = 0;
+  if (in.op == mrb::OP_LOADSYM) return kCaseSym;
+  if (in.op == mrb::OP_LOADNIL || in.op == mrb::OP_LOADTRUE || in.op == mrb::OP_LOADFALSE) return kCaseWord;
+  if ((in.op == mrb::OP_STRING || in.op == mrb::OP_FSTRING) &&
+      pool_at(irep, in.args.at(1), in.pc).kind == mrb::Pool::Kind::Str)
+    return kCaseStr;
+  return loadi_value(in, v) ? kCaseInt : kCaseNone;
+}
+
+// SYM_IC: the word of a Symbol literal, kept in a cell of the name's (a zeroed word: false, so no Symbol) once the runtime has
+// given it: a Symbol's word never changes. tmp: the address the runtime writes it to.
+std::string sym_word(Ctx &c, Shared &sh, const std::string &name, const std::string &tmp) {
+  const auto it = sh.sym_cells.emplace(name, "mrbbc_symic" + std::to_string(sh.sym_cells.size())).first;
+  const std::string bytes = std::to_string(g_value_bytes), w = wty(), cell = "@\"" + it->second + "\"";
+  if (sh.sym_cells_made.insert(name).second)
+    sh.data << "(global \"" << it->second << "\" (array " << bytes << " char) " << bytes << " " << bytes
+            << " (static) (init (zero 0 " << bytes << ")))\n";
+  const std::string cp = c.fresh(), v = c.fresh(), z = c.fresh();
+  c.line("(let " + cp + " (ptr " + w + ") (offset " + cell + " 0))");
+  c.line("(let " + v + " " + w + " (load " + w + " " + cp + "))");
+  c.line("(let " + z + " bool (eq " + w + " " + v + " " + wconst(0) + "))");
+  c.line("(if " + z + " (then");
+  c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + tmp + " " + sym_str_arg(sh, name) + "))");
+  c.line("(set " + v + " " + load_word(c, tmp) + ")");
+  c.line("(store " + w + " " + cp + " " + v + ")))");
+  return v;
+}
+
+// CASE_LIT: R[a] and cmp get the bool register r.
+void case_give(Ctx &c, const std::string &r, const std::string &dst, const std::string &cmp) {
+  c.line("(if " + r + " (then");
+  store_tag(c, dst, kTagTrue);
+  c.line(") (else");
+  store_tag(c, dst, kTagFalse);
+  c.line("))");
+  c.line("(set " + cmp + " " + r + ")");
+}
+
+// R[a] = (the Symbol, nil, true or false that `in` loads into R[a]) === the value at `subject`: the same word.
+void emit_case_word(Ctx &c, Shared &sh, const mrb::Irep &irep, const mrb::Insn &in, const std::string &subject,
+                    const std::string &cmp) {
+  const std::string dst = c.reg(in.args.at(0));
+  std::string lit;
+  if (in.op == mrb::OP_LOADSYM) {
+    std::string name = sym_at(irep, in.args.at(1), in.pc);
+    for (std::size_t z = name.find('\0'); z != std::string::npos; z = name.find('\0', z + 2)) name.replace(z, 1, "\xC0\x80");
+    lit = sym_word(c, sh, name, dst);
+  } else {
+    lit = wconst(word_of_tag(in.op == mrb::OP_LOADNIL ? kTagNil : in.op == mrb::OP_LOADTRUE ? kTagTrue : kTagFalse));
+  }
+  const std::string v = load_word(c, subject), r = c.fresh();
+  c.line("(let " + r + " bool (eq " + wty() + " " + v + " " + lit + "))");
+  case_give(c, r, dst, cmp);
+}
+
+// The int register of mrbbc_case_str(subject, the String literal that `in` makes): 1, 0, or -1 for the call.
+std::string emit_case_str(Ctx &c, Shared &sh, const mrb::Irep &irep, const mrb::Insn &in, const std::string &subject) {
+  const std::string &bytes = pool_at(irep, in.args.at(1), in.pc).s;
+  const std::string got = c.fresh();
+  c.line("(let " + got + " int (call int &\"mrbbc_case_str\" " + subject + " @\"" + string_data(sh, bytes) + "\" (const long " +
+         num(static_cast<long long>(bytes.size())) + ")))");
+  return got;
+}
+
+// At the === of an Integer or a String literal: the answer when the subject (R[a+1]) decides it, and a jump past the call.
+void emit_case_answer(Ctx &c, const CaseLitSite &site, const std::string &dst, const std::string &subject) {
+  const std::string known = site.kind == kCaseStr ? c.fresh() : std::string(), r = c.fresh();
+  if (site.kind == kCaseStr) {
+    c.line("(let " + known + " bool (le.s int (const int 0) " + site.got + "))");
+    c.line("(if " + known + " (then");
+    c.line("(let " + r + " bool (ne int " + site.got + " (const int 0)))");
+  } else {
+    const std::string w = wty(), v = load_word(c, subject);
+    c.line("(if " + word_is_int(c, v) + " (then");
+    c.line("(let " + r + " bool (eq " + w + " " + v + " " +
+           wconst(static_cast<long long>(static_cast<unsigned long long>(site.value) << 1) | 1) + "))");
+  }
+  case_give(c, r, dst, site.cmp);
+  c.line("(goto " + site.done + ")))");
 }
 
 // EXACT_CORE_ARMS (bc2cpp exact_core_arms): push or << on a kTyArr receiver (an ARRAY literal, exactly Array in a closed
@@ -19830,7 +19963,32 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
   auto &xclause_at = std::get<108>(plans);
   auto &lit_words = std::get<109>(plans);
   auto &const_rom = std::get<110>(plans);
+  auto &case_site = std::get<111>(plans);
     const mrb::Insn &in = insns[idx];
+    // CASE_LIT: the kind of the literal of a `when` at i (its load, a MOVE of the subject and the send of ===, one straight run
+    // of the same function or region), or kCaseNone
+    auto case_lit = [&](std::size_t i) -> int {
+      if (!word_layout() || g_no_ic || i + 2 >= insns.size()) return kCaseNone;
+      const mrb::Insn &ld = insns[i], &mv = insns[i + 1], &sd = insns[i + 2];
+      if (mv.op != mrb::OP_MOVE || sd.op != mrb::OP_SEND || sd.args.at(2) != 1) return kCaseNone;
+      const int k = case_lit_kind(irep, ld);
+      if (k == kCaseNone) return k;
+      const std::uint32_t a = sd.args.at(0);
+      if (ld.args.at(0) != a || mv.args.at(0) != a + 1 || mv.args.at(1) >= a || a < irep.nlocals) return kCaseNone;
+      if (sym_at(irep, sd.args.at(1), sd.pc) != "===" || !case_eq_is_core(sh)) return kCaseNone;
+      // a register that is held as an unboxed Float is not read here
+      for (const std::uint32_t r : {mv.args.at(1), a, a + 1}) {
+        if (unboxed.count(r) != 0 || flt_local.count(r) != 0) return kCaseNone;
+      }
+      for (std::size_t j = i + 1; j <= i + 2; ++j) {
+        const std::size_t pc = insns[j].pc;
+        if (landing.count(pc) != 0 || region_at(pc) != region_at(ld.pc) || pc == pend_leave) return kCaseNone;
+        for (const Region *r : regions) {
+          if (r->begin == pc) return kCaseNone;
+        }
+      }
+      return k;
+    };
     const auto &blk_holds = block_registers(blk_flow, in.pc).must;
     sh.unknown_const_recv = unknown_const_recv(sh, irep, insns, idx) ? in.pc : SIZE_MAX;
     sh.host_const_maybe.clear();
@@ -20109,10 +20267,44 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                          ? freeze_fold_answer(sh, irep, in, tyf[idx]) : -1;
     const bool fold_skip = fold >= 0 && unboxed.count(x[0]) == 0 && flt_local.count(x[0]) == 0;
     if (fold_skip) store_tag(c, c.reg(x[0]), fold != 0 ? kTagTrue : kTagFalse);
+    // CASE_LIT: the `when` of a literal (case_lit). For a Symbol, nil, true or false the subject's word decides: the test is
+    // made here, ahead of the literal's load, and the load, the MOVE of the subject and the === are left out. For an Integer
+    // the test is made at the ===, for a String here and answered there (case_site.got), with no String made; the subjects it
+    // does not decide (a Float, a Bignum, an object) go on to the call. What the escape analysis puts around the three
+    // instructions stays in every case.
+    if (!lit_skip && !fold_skip && idx >= def_run_end && case_site.send == SIZE_MAX) {
+      const int when = case_lit(idx);
+      if (when != kCaseNone) {
+        case_site = CaseLitSite{};
+        case_site.kind = when;
+        case_site.send = idx + 2;
+        case_site.cmp = c.fresh();
+        c.line("(let " + case_site.cmp + " bool (const bool 0))");
+        if (when == kCaseSym || when == kCaseWord) {
+          case_site.skip_end = idx + 3;
+          emit_case_word(c, sh, irep, in, c.reg(insns[idx + 1].args[1]), case_site.cmp);
+        } else if (when == kCaseStr) {
+          case_site.got = emit_case_str(c, sh, irep, in, c.reg(insns[idx + 1].args[1]));
+        } else {
+          loadi_value(in, case_site.value);
+        }
+      }
+    }
+    const bool case_skip = idx < case_site.skip_end;
+    const bool case_str_load = case_site.send == idx + 2 && case_site.kind == kCaseStr;
+    if (case_str_load) {
+      const std::string slow = c.fresh();
+      c.line("(let " + slow + " bool (lt.s int " + case_site.got + " (const int 0)))");
+      c.line("(if " + slow + " (then");
+    }
+    if (idx == case_site.send && !case_skip) {
+      case_site.done = done_label(c);
+      emit_case_answer(c, case_site, c.reg(x[0]), c.reg(x[0] + 1));
+    }
     const std::streamoff vmark = c.body.tellp();  // where a fused call's fallback goes (emit_vargs_fallback)
     bool vtaken = false;
     pblk_enter(c, in.pc);  // a literal block given to a program method (pblk_sites)
-    if (!lit_skip && !fold_skip) switch (in.op) {
+    if (!lit_skip && !fold_skip && !case_skip) switch (in.op) {
       case mrb::OP_NOP: break;
       case mrb::OP_ENTER:
         if ((kind == Kind::Method || kind == Kind::Block) && in.pc == 0) {
@@ -20207,6 +20399,12 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // (an overlong NUL, which no valid UTF-8 name holds): the symbol is one of its own, equal only to itself. Its to_s and
         // inspect show those bytes.
         for (std::size_t z = name.find('\0'); z != std::string::npos; z = name.find('\0', z + 2)) name.replace(z, 1, "\xC0\x80");
+        if (word_layout() && !g_no_ic) {
+          const std::string v = sym_word(c, sh, name, c.reg(x[0])), p = c.fresh();
+          c.line("(let " + p + " (ptr " + wty() + ") (offset " + c.reg(x[0]) + " 0))");
+          c.line("(store " + wty() + " " + p + " " + v + ")");
+          break;
+        }
         c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, name) + "))");
         break;
       }
@@ -20319,6 +20517,27 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           set_cmp_from(c, cmp, c.reg(x[0]));
           break;
         }
+        // SYM_EQ: x == :name with the Symbol loaded just before: the same word is equal, any other small integer or Symbol is
+        // not; the rest (an object, whose == may be the program's) goes on below. Core's == only (case_eq_is_core).
+        std::string sym_done;
+        if (op == kOpEq && word_layout() && !g_no_ic && idx > 0 && insns[idx - 1].op == mrb::OP_LOADSYM &&
+            insns[idx - 1].args.at(0) == x[0] + 1 && landing.count(in.pc) == 0 && unboxed.empty() && flt_local.count(x[0]) == 0 &&
+            case_eq_is_core(sh)) {
+          sym_done = done_label(c);
+          const std::string w = wty(), va = load_word(c, c.reg(x[0])), vb = load_word(c, c.reg(x[0] + 1)), r = c.fresh(),
+                            m = c.fresh(), imm = c.fresh();
+          c.line("(let " + r + " bool (eq " + w + " " + va + " " + vb + "))");
+          c.line("(if " + r + " (then");
+          store_tag(c, c.reg(x[0]), kTagTrue);
+          if (!cmp.empty()) c.line("(set " + cmp + " (const bool 1))");
+          c.line("(goto " + sym_done + ")))");
+          // a small integer has the low bit, a Symbol the two low bits 10: every heap object and constant has 00
+          c.line("(let " + m + " " + w + " (and " + w + " " + va + " " + wconst(3) + "))");
+          c.line("(let " + imm + " bool (ne " + w + " " + m + " " + wconst(0) + "))");
+          c.line("(if " + imm + " (then");
+          store_tag(c, c.reg(x[0]), kTagFalse);
+          c.line("(goto " + sym_done + ")))");
+        }
         opsend_begin(c, in);  // (an operator method's call on the slow path: opsend_call)
         // Unboxed Floats: this operator's result stays a double for its reader; an operand that one left unboxed
         // (not when the type facts prove both operands Integers: the result is no Float)
@@ -20347,6 +20566,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         }
         c.op_send = 0;
         if (!done_u.empty()) c.line("(label " + done_u + ")");
+        if (!sym_done.empty()) c.line("(label " + sym_done + ")");
         unboxed.erase(x[0]);
         unboxed.erase(x[0] + 1);
         if (unbox) unboxed[x[0]] = Unboxed{c.pend_d, c.pend_flag};
@@ -23236,6 +23456,26 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
     spec_farg_fallback(c, vmark);  // and unboxed arguments no branch took (Float arguments passed unboxed)
     pblk_fallback(c, vmark);  // and a site's call (pblk_sites)
     stk_post(c, in.pc, vmark);  // and a call that may be passed a stack object (stk_plan)
+    if (case_str_load) c.line("))");
+    if (idx == case_site.send) {
+      // CASE_LIT: the end of the ===; the conditional jump after it tests case_cmp (Fused)
+      case_site.send = SIZE_MAX;
+      if (!case_skip) {
+        set_cmp_from(c, case_site.cmp, c.reg(x[0]));
+        c.line("(label " + case_site.done + ")");
+      }
+      if (idx + 1 < insns.size()) {
+        const mrb::Insn &nx = insns[idx + 1];
+        bool ok = (nx.op == mrb::OP_JMPIF || nx.op == mrb::OP_JMPNOT) && nx.args.at(0) == x[0] &&
+                  landing.count(nx.pc) == 0 && region_at(nx.pc) == here && nx.pc != pend_leave;
+        for (const Region *r : regions) ok = ok && r->begin != nx.pc;
+        if (ok) {
+          fused_pc = nx.pc;
+          fused_var = case_site.cmp;
+          fused_ctx = &c;
+        }
+      }
+    }
     if (oc.esc != nullptr && esc.post.count(idx) != 0) c.body << esc.post.at(idx);
     if (fret_here) {
       c.fret_name.clear();
@@ -24556,6 +24796,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // a STRING left to the EQ right after it (the comparison of a String with the literal, mrbbc_eq_strlit): the EQ's index
   // and the literal's data item and length
   std::size_t strlit_eq_idx = SIZE_MAX;
+  CaseLitSite case_site;  // the `when` of a literal whose === is being lowered (CASE_LIT)
   std::string strlit_item;
   std::size_t strlit_len = 0;
   bool strlit_frozen = false;  // the STRING is a FSTRING (mrbbc_eq_fstrlit)
@@ -25210,7 +25451,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     return idx;
   };
   // the plans lower_insn reads, tied once (lower_insn binds them in this order)
-  auto plans = std::tie(ary_fuse, base_exit_ok, blk_flow, clause_end, clause_starts_at, clo_reuse, def_run, def_run_end, dm_body, elided_pc, emit_direct_self_def, emit_pending_exit, emit_pops, emit_protect, emit_protect_nested, emit_return, ends, ens, ensure, ensure_at, ensure_end, ensure_errinfo_unknown, ensure_pops, ensure_raise, esc, far_getidx, farg_at, farg_src, fidx_site, float_operator, float_unbox, flt_local, flt_region_edge, flt_rfret, flt_rret, flt_switch, fname, fnew_site, fparams, fpin, frame_regs, fret_fold, fret_fold_emit, fret_site, fset_move, fused_ctx, fused_pc, fused_var, getiv_site, hc, host, insns, irep, iter_blocks, iter_sites, kind, known, landing, lit_code, lit_run_end, live_nil, loads, make_run_stops, materialize, mixed, mname, move_unbox, mret_arefs, mret_site, nest, ntok, oc, opt, pend_leave, pend_leave_check, pend_targets, pops, pr, pvf_expose_reads, pvf_held_until, pvf_own, pvf_return, pvf_upvar, reg2, reg_overwritten, region_at, regions, rescue, rt, run_stops, self_copy, sh, single, starts, strlit_eq_idx, strlit_frozen, strlit_item, strlit_len, two, two_pcs, ty_of, tyf, unboxed, unknown_rt, ver, vr_failed, vrest, vsites, xclause_at, lit_words, const_rom);
+  auto plans = std::tie(ary_fuse, base_exit_ok, blk_flow, clause_end, clause_starts_at, clo_reuse, def_run, def_run_end, dm_body, elided_pc, emit_direct_self_def, emit_pending_exit, emit_pops, emit_protect, emit_protect_nested, emit_return, ends, ens, ensure, ensure_at, ensure_end, ensure_errinfo_unknown, ensure_pops, ensure_raise, esc, far_getidx, farg_at, farg_src, fidx_site, float_operator, float_unbox, flt_local, flt_region_edge, flt_rfret, flt_rret, flt_switch, fname, fnew_site, fparams, fpin, frame_regs, fret_fold, fret_fold_emit, fret_site, fset_move, fused_ctx, fused_pc, fused_var, getiv_site, hc, host, insns, irep, iter_blocks, iter_sites, kind, known, landing, lit_code, lit_run_end, live_nil, loads, make_run_stops, materialize, mixed, mname, move_unbox, mret_arefs, mret_site, nest, ntok, oc, opt, pend_leave, pend_leave_check, pend_targets, pops, pr, pvf_expose_reads, pvf_held_until, pvf_own, pvf_return, pvf_upvar, reg2, reg_overwritten, region_at, regions, rescue, rt, run_stops, self_copy, sh, single, starts, strlit_eq_idx, strlit_frozen, strlit_item, strlit_len, two, two_pcs, ty_of, tyf, unboxed, unknown_rt, ver, vr_failed, vrest, vsites, xclause_at, lit_words, const_rom, case_site);
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     if (vrest.on) idx = vrest_step(idx);
     lower_insn(plans, idx);
