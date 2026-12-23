@@ -513,6 +513,10 @@ void mrbbc_setiv(const MV *self, const char *name, const MV *v);
  * owns (it holds the ivar list and the node the last lookup found there, while no collection has run since). name is the
  * site's own name string. */
 #define MRBBC_IVAR_IC_BYTES 48
+/* IVAR_DIRECT: the class the last mrbbc_ivl_static (or _k) gave its layout takes the family number fam of that layout.
+ * _k: the layout was _k's and the program's sites name their variables by symbol table index, as it does. */
+void mrbbc_ivl_family(const MV *cls, int fam);
+void mrbbc_ivl_family_k(const MV *cls, int fam);
 void mrbbc_getiv_ic(MV *dst, const MV *self, const char *name, void *ic);
 void mrbbc_setiv_ic(const MV *self, const char *name, const MV *v, void *ic);
 /* the data of the foreign object of domain that self's variable name holds, or NULL: with n (a power of two) such cells,

@@ -6355,9 +6355,44 @@ static MClass *ivl_static_class(const MV *cls) {
   }
   return c;
 }
+/* IVAR_DIRECT: the class the last mrbbc_ivl_static gave its layout (NULL: it kept the one it had) */
+static MClass *ivl_static_last;
+static int ivl_static_keys; /* (it was mrbbc_ivl_static_k's) */
+/* The lowered code reads an object's slots itself where a word and a pointer are 8 bytes, at these offsets (mrb_lower.cpp's
+ * ivar_direct_guard): a runtime laid out otherwise gives no class a family, so every guard fails. */
+#if UINTPTR_MAX > 0xffffffffu
+#define IVL_DIRECT_OK                                                                                                    \
+  (sizeof(void *) == 8 && sizeof(MV) == 8 && offsetof(MObj, cls) == 0 && offsetof(MObj, nslot) == 16 &&                 \
+   offsetof(MObj, slot) == 24 && sizeof(IvSlot) == 16 && offsetof(IvSlot, val) == 0 && offsetof(MClass, ivl_fam) == 68 && \
+   GC_OBJ == 5)
+#endif
+static void ivl_family(const MV *cls, int fam, int by_id) {
+#ifdef IVL_DIRECT_OK
+  if (IVL_DIRECT_OK && tag_of(cls) == MRBBC_CLS && cls_of(cls) == ivl_static_last) {
+    MClass *c = cls_of(cls);
+    long j;
+    /* a slot is the variable a site names by name only if the name finds the layout's symbol (not so without the symbols'
+     * names); an index is the key of a layout of keys */
+    for (j = by_id && ivl_static_keys ? c->ivl_n : 0; j < c->ivl_n; j++) {
+      const long sym = ivl_sym(c, j);
+      const char *name = sym_name(sym);
+      if (name == NULL || intern_lookup(name) != sym) break;
+    }
+    if (j == c->ivl_n) c->ivl_fam = fam;
+  }
+#else
+  (void)cls;
+  (void)fam;
+  (void)by_id;
+#endif
+  ivl_static_last = NULL;
+}
+void mrbbc_ivl_family(const MV *cls, int fam) { ivl_family(cls, fam, 0); }
+void mrbbc_ivl_family_k(const MV *cls, int fam) { ivl_family(cls, fam, 1); }
 void mrbbc_ivl_static(const MV *cls, const char *const *names, long n) {
   MClass *c = ivl_static_class(cls);
   long *l, j;
+  ivl_static_last = NULL;
   if (c == NULL || n <= 0) return;
   if (n > IVL_MAX) n = IVL_MAX;
   l = malloc((size_t)(n + 3) / 4 * 4 * sizeof *l); /* (ivl_slot's growth by 4) */
@@ -6365,14 +6400,19 @@ void mrbbc_ivl_static(const MV *cls, const char *const *names, long n) {
   for (j = 0; j < n; j++) l[j] = intern(names[j]);
   c->ivl = l;
   c->ivl_n = (uint8_t)n;
+  ivl_static_last = c;
+  ivl_static_keys = 0;
 }
 #if !MRBBC_NO_SYMTAB
 /* (--sym-ids: keys are the names' two-byte indexes in the module's symbol table; with its ROM index they are the layout) */
 void mrbbc_ivl_static_k(const MV *cls, const unsigned char *keys, long n) {
   MClass *c = ivl_static_class(cls);
   long *l, j;
+  ivl_static_last = NULL;
   if (c == NULL || n <= 0) return;
   if (n > IVL_MAX) n = IVL_MAX;
+  ivl_static_last = c;
+  ivl_static_keys = 1;
   if (symtab_sorted != NULL || symtab == NULL) {
     c->ivl = keys;
     c->ivl_n = (uint8_t)n;
