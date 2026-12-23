@@ -24696,8 +24696,10 @@ static void data_to_h(MV *dst, const MV *recv) {
 static long member_pos(const MClass *c, const MV *key) {
   long n = cls_xr(c)->nsmembers, i;
   if (tag_of(key) == MRBBC_SYM || tag_of(key) == MRBBC_STR) {
-    const char *p = tag_of(key) == MRBBC_SYM ? sym_of(key) : str_of(key)->p;
-    size_t len = tag_of(key) == MRBBC_SYM ? strlen(p) : (size_t)str_of(key)->len;
+    int sym = tag_of(key) == MRBBC_SYM;
+    const MStr *str = sym ? NULL : str_of(key);
+    const char *p = sym ? sym_of(key) : str->p;
+    size_t len = sym ? strlen(p) : (size_t)str->len;
     for (i = 0; i < n; i++) {
       const char *m = member_name(c, i);
       if (strlen(m) == len && memcmp(m, p, len) == 0) return i;
