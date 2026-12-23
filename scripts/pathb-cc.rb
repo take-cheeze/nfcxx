@@ -102,7 +102,7 @@ end
 # the section .nfcxx.lto (SHF_EXCLUDE: the link drops it), so the object is complete and links as any other. --lto-ir=FILE: the
 # input is an IR module (the units of a link merged by scripts/pathb-lto-merge.rb) and the IR passes run on it.
 # A constant, not top-level locals (see csky_assembler).
-LTO = { on: false, ir: nil, flags: [], off: nil, slim: false, emit: nil, part: nil }
+LTO = { on: false, ir: nil, flags: [], off: nil, slim: false, emit: nil, part: nil, parted: false }
 
 # The options of this compile that the compile of the merged module must repeat: what changes the code, not what the front end
 # reads. Units merge only when these are the same (so a unit with --asan merges with the other --asan units only). An option
@@ -200,14 +200,25 @@ end
 # it is about 10% slower than CRuby with a heap 8 times CRuby's (docs/notes/mrbbc-pathb-speed.md, "pathb-ssa-build and the
 # size cutoffs"). NFCXX_PATHB_IR_OPT_BACKEND=ruby always runs CRuby; =mrbbc always the helper, whatever the size (and
 # refuses when it is not built and fresh).
+# The largest merged module (bytes of IR) whose passes run as the native helper: NFCXX_IR_OPT_MRBBC_LTO_MAX, else what
+# keeps the helper's memory (about 80 bytes for a byte of IR, counted as 120) within a quarter of MemAvailable, and
+# 16 MiB where /proc/meminfo does not say.
+def lto_helper_max
+  return ENV["NFCXX_IR_OPT_MRBBC_LTO_MAX"].to_i unless ENV["NFCXX_IR_OPT_MRBBC_LTO_MAX"].to_s.empty?
+  line = File.file?("/proc/meminfo") ? File.readlines("/proc/meminfo").find { |l| l.start_with?("MemAvailable:") } : nil
+  kb = line ? line.split[1].to_i : 0
+  kb > 0 ? kb * 1024 / 480 : 16 * 1024 * 1024
+end
+
 def ir_opt_cmd(size)
   ruby = [RUBY, File.join(ROOT, "scripts", "pathb-ir-opt.rb")]
   forced = ENV["NFCXX_PATHB_IR_OPT_BACKEND"] == "mrbbc"
   # The merged module of a link (--lto-ir) is large, and it is one run: where the Ruby has no YJIT, the helper is the faster
-  # of the two (an 11.7 MB module: 29 s under CRuby 3.3, 16 s native, 15 s under YJIT), with four times the memory (1.2 GB
-  # against 280 MB for that module), so only up to NFCXX_IR_OPT_MRBBC_LTO_MAX bytes of IR (default 16 MiB). With YJIT the
-  # script enables it itself.
-  forced ||= LTO[:ir] && ENV["NFCXX_PATHB_IR_OPT_BACKEND"].to_s.empty? && size <= mrbbc_max("NFCXX_IR_OPT_MRBBC_LTO_MAX", 16 * 1024 * 1024) &&
+  # of the two (an 11.7 MB module: 29 s under CRuby 3.3, 16 s native, 15 s under YJIT; SQLite's 29 MB: 46 s and 24 s), with
+  # three to four times the memory, about 80 bytes for a byte of IR (1.2 GB against 280 MB, 2.3 GB against 730 MB). So it is
+  # used while that is a quarter of the memory the machine has free (lto_helper_max), or up to
+  # NFCXX_IR_OPT_MRBBC_LTO_MAX bytes of IR when that is set. With YJIT the script enables it itself.
+  forced ||= LTO[:ir] && ENV["NFCXX_PATHB_IR_OPT_BACKEND"].to_s.empty? && size <= lto_helper_max &&
              !system(RUBY, "-e", "exit(defined?(RubyVM::YJIT) ? 0 : 1)", out: File::NULL, err: File::NULL)
   return ruby unless forced || size <= mrbbc_max("NFCXX_IR_OPT_MRBBC_MAX", 2560 * 1024)
   exe = NfcxxMrbbc.exe("pathb-ir-opt")
@@ -703,7 +714,19 @@ ssa_args = ["--qbe=#{qbe}", "-o", s_path, *il_opts, *i386opt, *pic, *nopie, *ldo
 # 17 MB unit, one large function of Lean's generated C, took 390 s), and the budget allows 40 s per MB, so a loaded machine still
 # fits. Only the default limit grows; an explicit --timeout or NFCXX_PATHB_TIMEOUT stands for every stage.
 ssa_timeout = timeout_given || timeout_s == "0" ? timeout_s : [timeout_s.to_i, (File.size(ir) / 25_000.0).ceil].max.to_s
-if emitter == "ssa"
+# A large unit: its code is generated in parts, side by side (docs/notes/pathb-lto.md, "Partitions"; scripts/pathb-lto.rb
+# --parts), as a link's merged module is. On sqlite3.c, 30 MB of IR after the passes, the SSA stage and QBE are two thirds of
+# the compile on one processor. From NFCXX_PARTS_MIN_IR bytes of function text after the passes (default 1 MiB; 0: never; the
+# splitter measures it without -g's locations, so the file's size here is only the first test), x86-64 Linux, and not where
+# the code or the output is not per function (the sanitizers, the profilers, a kept assembly). When it is not done, the unit
+# goes on as below.
+if emitter == "ssa" && !LTO[:ir] && csky == 0 && mingw == 0 && i386 == 0 && !il_only && keep.empty? && ir_count.nil? &&
+   asan_on == 0 && safe_on == 0 && prof_on == 0 && ENV["NFCXX_GCC"].to_s.empty? && qbe_target == "amd64_sysv" && uname_s == "Linux" &&
+   mrbbc_max("NFCXX_PARTS_MIN_IR", 1024 * 1024) > 0 && File.size(ir) >= mrbbc_max("NFCXX_PARTS_MIN_IR", 1024 * 1024)
+  LTO[:parted] = system(RUBY, File.join(ROOT, "scripts", "pathb-lto.rb"), "--parts=#{ir}", "--obj=#{out}", "--dir=#{File.join(tmp, "parts")}",
+                        "--", *(LTO[:flags] + lto_extra(safe_on, asan_on, prof_on, src, ld_trap)).uniq) == true
+end
+if emitter == "ssa" && !LTO[:parted]
   rc = ssa_build_status(ssa_timeout, ssa_args, emit_err, File.size(ir))
   if rc != 0 && rc != 124 && rc != 5 && raw == 1   # the optimized IR is refused: emit the unoptimized one
     warn("pathb-cc: #{src}: the optimized IR is refused (#{first_line(emit_err)}), using the unoptimized IR")
@@ -773,7 +796,9 @@ unless keep.empty?
   FileUtils.cp(ssa, keep) if File.file?(ssa)
 end
 
-if csky == 1
+if LTO[:parted]
+  nil   # the parts' objects are joined already
+elsif csky == 1
   # NFCXX_CSKY_MERGER: QBE's tools/csky-outline.py, which shares repeated instruction runs (exceptions unwind as before)
   merger = ENV["NFCXX_CSKY_MERGER"].to_s
   unless merger.empty?

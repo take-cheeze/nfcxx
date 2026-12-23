@@ -166,6 +166,23 @@ bounds it is one function, `main` with everything inlined into it, 3.6 MB of IR 
 (0.07%: padding between the parts, and one constant cell per part where the module had one), with the same external
 symbols and the same output.
 
+### A large unit's compile, too
+
+The same cut is the back half of an ordinary compile (`scripts/pathb-cc.rb`, no `-flto` needed): when a unit's functions
+are 1 MiB of IR text or more after the passes (`NFCXX_PARTS_MIN_IR`, 0 for never), `pathb-cc.rb` hands the module to
+`pathb-lto.rb --parts=OPT.ir --obj=OBJ`, which splits it, compiles the parts and joins them. A build runs several compiles
+at once, so a unit gets fewer parts than a link's module (twice the processors, at most 8). Not on the other targets, with
+the sanitizers or the profilers, or when the assembly is kept (`-S`); when a part does not compile, the unit is compiled
+whole.
+
+The splitter measures a function without the `(loc ...)` statements of `-g`, for the cuts and for the decision to cut at
+all: the code must be the same with and without `-g` (`tests/pathb-debug/run.sh` failed on two programs while it was
+measured with them).
+
+`sqlite3.c` (30 MB of IR after the passes) spends 1.5 s in the front end, about 40 s in the IR passes and 97 s in the
+SSA stage and QBE on one processor; in parts that last stage is about 25 s. The two units of SQLite's shell compile in
+95 s instead of 175 s, with the same symbols, the same output for the workload, and a `.text` 0.13% larger.
+
 ## The gcc backend
 
 With `--backend=gcc` (and for a program that Path B does not build, which the driver builds again with gcc) `-flto` is
@@ -314,8 +331,29 @@ For scale, gcc 13 at `-O2` on the same sources: Lua's `.text` is 261,559 B and t
 to gcc is the back end's, not the link's: on the benchmarks that run in the interpreter's loop (`fib`, the Mandelbrot)
 Path B is 6 and 11 times slower with or without `-flto`.
 
+After the changes of "Compile and link time on these programs" below, on the same machine: the two units of SQLite compile
+in 95 s (175 s), and its `-flto` link takes 65 s (99 s) with the same binary; Lua's units are too small to change (24.9 s,
+and 11.3 s for the link).
+
 The SQLite link found a bug that the small tests had not: a static function with `(noinline)` before its `(static)` was
 read as external by the merge (fixed, with a fixture and `outside()` of `tests/lto/src/c2.c`).
+
+### Compile and link time on these programs
+
+Measured on SQLite, where a unit is large:
+
+- **A large unit's code in parts** ("A large unit's compile, too" above): 175 s to 95 s for the two units.
+- **The native helper for a merged module by the memory at hand.** Its cap was 16 MiB of IR; SQLite's merged module is
+  29 MB, where the helper takes 24 s against CRuby's 46 s, at 2.3 GB against 730 MB. It is now used while about 120 bytes
+  for a byte of IR is within a quarter of `MemAvailable` (`lto_helper_max` in `scripts/pathb-cc.rb`;
+  `NFCXX_IR_OPT_MRBBC_LTO_MAX` sets it). The link: 92 s to 65 s.
+- **The IR passes on C.** `--strip-leaf-eh` computed the module's throwing functions and walked every function's calls
+  before it looked for an EH frame, which a C function never has: now only a function with a frame is looked at, and a
+  module without one skips the pass. `--hoist-pure` leaves a function that calls no pure function as it is, without its
+  state and its rewrite. 42.6 s to 38.2 s of CPU on `sqlite3.c`, the same IR and report.
+
+What is left of a compile of `sqlite3.c` (about 70 s): the IR passes, 40 s on one processor, of which the inliner is 15 s,
+the three prunes 5 s and reading the 20 MB of IR 3 s.
 
 ### Where the link's time went
 
