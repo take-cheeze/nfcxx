@@ -4664,6 +4664,19 @@ its last name. Only the class itself is taken to exist at the start: `Object::It
 program's own, defined later, so a member read through a core constant keeps its rule (the member rule above is for
 `--closed-native`'s names). In `scripts/pathb-ssa-build`, 295 of 373 reads that stayed lookups became globals.
 
+CORE_FIRST (`--no-core-first` turns it off): a send with an explicit receiver of a name the program defines looks the
+method up before the builtin runs, so one `def size` anywhere made every `x.size` a lookup. Where no definition of the
+name can be on a core value's chain, the lowered code tests the receiver's kind byte first: an Array, String, Hash or
+closure takes the arm lowered as if the program defined no such method (the builtin, inline where it has an inline
+form), and any other receiver the lookup as before. The names are `size`, `length`, `empty?`, `first`, `last` (no
+argument), `include?`, `key?` (one), `push` and `call`, without a block, keywords or a splat. Every definition of the name
+must be an instance method of a program class whose chain is known and has no core class but Object, a method of a module
+while the program never calls `include`, or a member of a `Struct.new` class. A top-level def is Object's and refuses, as
+do an alias of the name, a native of it, a run-time definition, another object's singleton method, and a program that
+`direct_static_prepare` disables (prepend, extend, refinements, eval, method removal). The rule stays off a send whose
+arguments or result another rule keeps out of their registers. `tests/mrbbc/lower/core_first.rb` has the static path and
+`core_first_shadow.rb` a subclass of Array, a reopened String, a module included in Hash and a top-level def.
+
 ISA_INLINE (`--no-isa-inline` turns it off): `x.is_a?(Array)`, `x.kind_of?(String)` and `x.is_a?(Hash)`, where the
 argument is the `GETCONST` just before the send and resolves to the core class (no definition of the name the read could
 see), in a closed program with a word layout as wide as a pointer. The lowered code reads the receiver's word and, for a

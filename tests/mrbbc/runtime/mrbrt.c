@@ -2232,6 +2232,7 @@ void mrbbc_def_in_mode_i(const MV *cls, int name, int id, long min, long max, in
   }
 }
 void mrbbc_getglobal_i(MV *dst, int name) { mrbbc_getglobal(dst, sym_at(name)); }
+void mrbbc_getglobal_plain_i(MV *dst, int name) { mrbbc_getglobal_plain(dst, sym_at(name)); }
 #endif
 
 /* Object, the root class: made on first use (a root of the collector), so that under the 4-byte layout its address is the
@@ -6648,7 +6649,16 @@ void mrbbc_getiv(MV *dst, const MV *self, const char *name) {
  * and the ivar epoch then. Anything that frees or moves a variable (a collection, a removal, a list that grows, a spill)
  * bumps the epoch, so an entry never names a freed or moved one, nor a freed object whose memory came back as another
  * object. */
+/* sym1 and slot1 (where the cell has room for them): the name's symbol and its slot in the layout of the class it was last
+ * found in, each plus one (0: not known). A read of the same variable in another object of the class is then no lookup
+ * of the name: the slot is checked against that object's class (ivar_ic_find). */
+#if MRBBC_VALUE == 8 && UINTPTR_MAX > 0xffffffffu
+#define IVAR_IC_NAMED 1
+typedef struct IvarIC { MV self; MV *node; long epoch; const long *eptr; int sym1, slot1; } IvarIC;
+#else
+#define IVAR_IC_NAMED 0
 typedef struct IvarIC { MV self; MV *node; long epoch; const long *eptr; } IvarIC;
+#endif
 typedef char ivar_ic_fits[sizeof(IvarIC) <= MRBBC_IVAR_IC_BYTES ? 1 : -1];
 /* In the word layouts the lowering reads a cell itself (mrb_lower.cpp's emit_getiv): a hit is self's word at offset 0, a
  * nonzero epoch equal to *eptr, and the value at node. These are the offsets it assumes (pointer size P, word size W: node
@@ -6673,6 +6683,38 @@ static void ivar_ic_fill(IvarIC *ic, const MV *self, MV *v) {
   ic->eptr = (const long *)&ivar_epoch;
 }
 
+/* ivar_ref for a cell's site: the cell's symbol and slot stand in for the lookup of the name where they are known */
+static MV *ivar_ic_find(IvarIC *ic, const MV *self, const char *name) {
+#if IVAR_IC_NAMED
+  if (tag_of(self) == MRBBC_OBJ) {
+    MObj *o = obj_of(self);
+    long sym, j;
+    if (ic->sym1 == 0) {
+      MV *v = obj_ivar_find(o, name, &sym, &j);
+      if (sym >= 0 && sym < INT_MAX) {
+        ic->sym1 = (int)sym + 1;
+        ic->slot1 = j >= 0 && j < INT_MAX ? (int)j + 1 : 0;
+      }
+      return v;
+    }
+    sym = ic->sym1 - 1;
+    j = -1;
+    if (o->nslot > 0) {
+      j = ic->slot1 - 1;
+      /* the slot is this class's for the symbol, or it is looked up in the class's layout */
+      if (j < 0 || o->cls == NULL || j >= (long)o->cls->ivl_n || ivl_sym(o->cls, j) != sym) {
+        j = ivl_find(o->cls, sym);
+        ic->slot1 = j >= 0 && j < INT_MAX ? (int)j + 1 : 0;
+      }
+    }
+    return obj_ivar_at(o, j, sym);
+  }
+#else
+  (void)ic;
+#endif
+  return ivar_ref(self, name);
+}
+
 void mrbbc_getiv_ic(MV *dst, const MV *self, const char *name, void *cell) {
   IvarIC *ic = cell;
   MV *v;
@@ -6680,7 +6722,7 @@ void mrbbc_getiv_ic(MV *dst, const MV *self, const char *name, void *cell) {
     rc_fput(dst, *ivar_val(ic->node));
     return;
   }
-  if ((v = ivar_ref(self, name)) != NULL) {
+  if ((v = ivar_ic_find(ic, self, name)) != NULL) {
     ivar_ic_fill(ic, self, v);
     rc_fput(dst, *ivar_val(v));
     return;
@@ -12024,6 +12066,13 @@ static void regex_send_full(MV *dst, const MV *recv, const MV *arg, int which, l
 void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which) {
   if (which == MRBBC_RX_EQQ && tag_of(recv) == MRBBC_CLS) {
     mrbbc_reflect(dst, arg, recv, MRBBC_R_IS_A);
+    return;
+  }
+  /* a String's === of a String (a `when "text"` of a case, the other common form): the bytes, as mrbbc_eq_fstrlit compares
+   * them; an instance of a program subclass, and every other pair, goes the long way */
+  if (which == MRBBC_RX_EQQ && is_str(recv) && is_str(arg) && !str_of(recv)->sub && !str_of(arg)->sub) {
+    const MStr *x = str_of(recv), *y = str_of(arg);
+    rc_fput(dst, bool_value(x->len == y->len && (x->len == 0 || x->p == y->p || memcmp(x->p, y->p, (size_t)x->len) == 0)));
     return;
   }
   regex_send_full(dst, recv, arg, which, 0);
@@ -25918,6 +25967,13 @@ static int host_constant(MV *dst, const char *name) {
 /* A global: the program's ($name, nil until set), $0, or a standard stream. $stdin, $stdout and $stderr are the streams
  * (host_stream) until the program sets them (`$stderr = Tee.new($stderr)`): then the value it set, which is any value, as
  * mruby's are. */
+/* a global of the program whose name the lowering knows is none of the runtime's own ($stdout, $0, $/ and the others
+ * mrbbc_getglobal answers, mrb_lower.cpp's plain_global): the variable, or nil while it is unset */
+void mrbbc_getglobal_plain(MV *dst, const char *name) {
+  MIvar *g = gvar_find(name);
+  rc_fput(dst, g != NULL ? g->val : nil_value());
+}
+
 void mrbbc_getglobal(MV *dst, const char *name) {
   int fd;
   MIvar *g;

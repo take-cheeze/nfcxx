@@ -467,6 +467,19 @@ by name.
   every lookup. Those keys now have codes that follow `key_eql`. It does not show in this helper, whose keys are Strings
   and Arrays, but 20,000 inserts and lookups by instance and by Struct value went from 51.8 s to 0.04 s.
 
+A second round on the same input, 2,991 M to 2,856 M instructions (16% below the start):
+
+- CORE_FIRST: explicit-receiver sends that went through the lookup fell from 850,269 to 383,305 a run. `f.call` on a
+  closure was 246,465 of them and `x.size` on an Array 174,518, each because the program defines a method of the name
+  somewhere else. The rest are readers of Struct members and attributes on program objects.
+- `when "text"`: a String's `===` of a String compared through `regex_send_full` and `mrbbc_binop` (432,381 times). It is
+  now a comparison of the bytes in `mrbbc_regex_send`.
+- A program global was read through `mrbbc_getglobal`, which tests the name against the runtime's own globals first
+  (seven `strcmp` calls, 251,469 reads of one global). The lowering knows a plain name and calls `mrbbc_getglobal_plain`.
+- An instance variable site's cache is keyed by the object, so reading `@op` of one object after another missed every
+  time and looked the name up in the symbol table (284,365 of 286,557 reads). The cell now keeps the name's symbol and
+  its slot in the last class's layout, checked against each object's class.
+
 What the profile shows next, by inclusive instructions: Hash indexing through `mrbbc_getidx` (7%, about 390
 instructions a call with the key's code and comparison), `mrbbc_binop` (4%), `mrbbc_regex_send` (3.9%, half of it
 `when SomeClass`), `mrbbc_hash_has_key` (3.9%), self sends through an inline cache (`mrbbc_find_ic_self`, 3.6%, 850,269

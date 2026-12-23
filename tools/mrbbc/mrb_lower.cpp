@@ -553,6 +553,7 @@ struct Shared {
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::string> def_site;
   std::map<std::string, int> def_count;
   bool private_constants = false;  // the program calls private_constant: an A::B read must check it
+  bool include_calls = false;      // direct_static_prepare: the program calls include (a module may join a core class's chain)
   bool closed_world_consts = false;  // closed_const_prepare ran to its end: no const_set, remove_const, const_get, autoload or eval
   std::set<std::string> def_nonclass;  // the constants a SETCONST defines (a CLASS or MODULE only gives a name one class)
   // closed_const_prepare: what each constant the program defines turns into at its reads (an immediate, or a global the definition
@@ -873,6 +874,8 @@ struct Ctx {
   int recv_m = -1;                 // the method number that send binds to with no lookup
   int send_fact = 0;               // the facts' kind of the current send's explicit receiver (recv_direct_prepare)
   bool no_recv_guard = false;      // RECV_GUARD: lowering the fallback of a guarded send
+  // CORE_FIRST: lowering the arm of a core receiver (no program method of the name is looked up), or the other arm
+  bool core_first = false, core_first_rest = false;
   // RECV_GUARD_TABLE: the arms of the send being lowered, which its shared-dispatch call takes through a thunk (guard_thunk)
   std::vector<std::pair<int, std::vector<std::string>>> guard_arms;
   std::size_t new_pc = SIZE_MAX;   // the new whose class the facts prove (recv_direct_prepare): its initialize is bound to new_m
@@ -1016,6 +1019,7 @@ std::set<std::pair<const mrb::Irep *, std::size_t>> g_direct_sites;  // the send
 bool g_no_flt_inline = false;
 bool g_isa_inline = true;   // ISA_INLINE (emit_isa_core)
 bool g_core_consts = true;  // CORE_CONSTS (closed_const_prepare)
+bool g_core_first = true;   // CORE_FIRST (core_first_send)
 // ENTER_INLINE (root_frame): a word-layout method with only required parameters binds its common call in its prologue.
 bool g_enter_inline = true;
 // SEND_IC_INLINE (emit_find_ic): a send site takes its inline cache's hit in place
@@ -1822,7 +1826,7 @@ void emit_ary_size(Ctx &c, const std::string &dst, const std::string &recv, cons
 // `done`, when r holds a value the kind byte or the word decides: an Array, String or Hash (an instance of a program
 // subclass has the kind too) is of C when its kind is C's, and a small Integer is of none. Any other receiver falls
 // through to the caller's runtime call (an instance may be a BasicObject, which has no is_a?).
-constexpr int kGcStr = 1, kGcHash = 3;
+constexpr int kGcStr = 1, kGcHash = 3, kGcClo = 10;
 void emit_isa_core(Ctx &c, const std::string &r, int kind, const std::string &done) {
   const std::string wt = wty(), w = load_word(c, r);
   std::string m = c.fresh(), al = c.fresh(), nz = c.fresh(), pp = c.fresh(), p = c.fresh(), kp = c.fresh(), k = c.fresh();
@@ -8054,6 +8058,9 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
     }
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
+      if ((in.op == mrb::OP_SSEND || in.op == mrb::OP_SEND || in.op == mrb::OP_SSENDB || in.op == mrb::OP_SENDB) &&
+          sym_at(*irep, in.args[1], in.pc) == "include")
+        sh.include_calls = true;
       if (in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSEND) {
         const std::string name = sym_at(*irep, in.args[1], in.pc);
         const unsigned n = in.op == mrb::OP_SSEND0 ? 0 : (in.args[2] & 0x0f);
@@ -10447,8 +10454,107 @@ void guard_rows_data(Shared &sh) {
   add_data(sh, "mrbbc_garms", sh.guard_rows);
 }
 
+// CORE_FIRST: whether a send of name with an explicit receiver may run the builtin with no lookup when the receiver is an
+// Array, a String, a Hash or a closure. The program defines the name (else there is no lookup to skip), and a lookup from
+// such a value could find none of those definitions: its chain is the core class, a program subclass of one, the core
+// modules, Object, Kernel and BasicObject, plus what the program mixes in. So every definition must be an instance method
+// of a class the program defines whose own chain is known and has no core class but Object (not a subclass of Array, not a
+// reopened String), or of a module while the program never calls include. direct_static_prepare's proof rules out
+// prepend, extend, refinements, eval and method removal, and no alias, run-time definition, native or other object's
+// singleton method may answer the name. A top-level def is Object's and reaches every value, so it refuses. A member of
+// a Struct.new class is its instances' alone.
+// The names are builtins whose lowering with these counts is the common path (no refusal that the lookup would avoid).
+bool core_first_send(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk) {
+  if (!g_core_first || !g_direct_static_sends || g_module_mode || !word_layout() || g_value_bytes != g_pointer_bytes) return false;
+  if (k != 0 || n == 15 || has_blk) return false;
+  const bool zero = name == "size" || name == "length" || name == "empty?" || name == "first" || name == "last";
+  const bool one = name == "include?" || name == "key?";
+  if (!(zero && n == 0) && !(one && n == 1) && !(name == "push" && n >= 1) && name != "call") return false;
+  if (sh.defined.count(name) == 0 || sh.native_names.count(name) != 0 || sh.top.count(name) != 0) return false;
+  if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || sh.direct_no_bind.count(name) != 0 ||
+      g_binding.foreign_singletons.count(name) != 0 || g_chain_unknown_global)
+    return false;
+  for (const auto &al : sh.aliases) {
+    if (al.first == name || al.second == name) return false;
+  }
+  const auto named = sh.methods_named.find(name);
+  if (named == sh.methods_named.end() || named->second.empty()) return false;
+  for (const int m : named->second) {
+    if (sh.accessors.count(m) != 0) {
+      if (sh.acc_owners.count(m) == 0) {
+        // a member of a Struct.new class: its instances are program objects, never a core value
+        bool member = false;
+        for (const auto &site : sh.struct_sites)
+          for (const auto &mem : site.second) member = member || std::get<1>(mem) == m || std::get<2>(mem) == m;
+        if (!member) return false;
+        continue;
+      }
+    } else if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.methods[static_cast<std::size_t>(m)] == nullptr ||
+               sh.instance_defs.count(sh.methods[static_cast<std::size_t>(m)]) == 0) {
+      return false;
+    }
+    std::string home = method_home_raw(sh, m);
+    for (char &ch : home) {
+      if (ch == '|') ch = ':';
+    }
+    if (home.empty() || home == "?" || kCoreSuper.count(home) != 0 || home == "Kernel" || home == "Comparable" ||
+        home == "Enumerable")
+      return false;
+    bool module = false;
+    for (const mrb::Irep *mb : sh.module_bodies) module = module || body_cref(sh, mb) == home;
+    if (module) {
+      if (sh.include_calls) return false;
+      continue;
+    }
+    std::vector<std::string> chain;
+    if (!class_chain(sh, home, chain)) return false;
+    for (const std::string &scope : chain) {
+      if (scope != "Object" && scope != "BasicObject" && kCoreSuper.count(scope) != 0) return false;
+    }
+  }
+  return true;
+}
+
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
+  // (not at a send whose arguments or result another rule keeps out of their registers: a literal Array argument left
+  // virtual for the callee, an escape or stack site, a Float or accessor return)
+  if (!c.core_first && !c.core_first_rest && mode == SendMode::kDirect && c.typed_pc != in.pc && c.recv_pc != in.pc &&
+      c.vcall == nullptr && !esc_has_site(c) && !stk_has_site(c) && !c.fret_meth && !c.fret_acc && c.spec_name != name &&
+      (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && core_first_send(sh, name, n, k, has_blk)) {
+    // the receiver's kind byte: an Array, String, Hash or closure takes the builtin's arm
+    const std::string r = c.reg(a), wt = wty(), w = load_word(c, r), done = done_label(c);
+    std::string m = c.fresh(), al = c.fresh(), nz = c.fresh(), pp = c.fresh(), p = c.fresh(), kp = c.fresh(), kd = c.fresh(), is = c.fresh();
+    c.line("(let " + is + " bool (const bool 0))");
+    c.line("(let " + m + " " + wt + " (and " + wt + " " + w + " " + wconst(7) + "))");
+    c.line("(let " + al + " bool (eq " + wt + " " + m + " " + wconst(0) + "))");
+    c.line("(let " + nz + " bool (ne " + wt + " " + w + " " + wconst(0) + "))");
+    c.line("(if " + al + " (then (if " + nz + " (then");
+    c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + r + " 0))");
+    c.line("(let " + p + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
+    c.line("(let " + kp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kKindBeforeObject) + "))");
+    c.line("(let " + kd + " unsigned_char (load unsigned_char " + kp + "))");
+    for (int kind : {kGcStr, kGcAry, kGcHash, kGcClo}) {
+      const std::string e = c.fresh();
+      c.line("(let " + e + " bool (eq unsigned_char " + kd + " (const unsigned_char " + num(kind) + ")))");
+      c.line("(if " + e + " (then (set " + is + " (const bool 1))))");
+    }
+    c.line("))))");
+    const bool guard = c.no_recv_guard;
+    c.line("(if " + is + " (then");
+    c.core_first = true;
+    c.no_recv_guard = true;
+    lower_send(c, sh, in, name, a, n, k, has_blk, mode, sfx + "c", closed_blk);
+    c.core_first = false;
+    c.no_recv_guard = guard;
+    c.line("(goto " + done + ")");
+    c.line("))");
+    c.core_first_rest = true;
+    lower_send(c, sh, in, name, a, n, k, has_blk, mode, sfx + "r", closed_blk);
+    c.core_first_rest = false;
+    c.line("(label " + done + ")");
+    return;
+  }
   struct ArmsScope {
     Ctx &c;
     std::vector<std::pair<int, std::vector<std::string>>> saved;
@@ -10594,6 +10700,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   bool native = sh.native_names.count(name) != 0;
   // (a name only a run-time accessor may answer dispatches too, see below)
   bool dispatch = sh.defined.count(name) != 0 || native;
+  if (c.core_first) dispatch = native = false;  // (CORE_FIRST's arm: the receiver is a core value no program method answers)
   // File.basename(path) and File.extname(path) on the constant File: the host's (mrbbc_send_more) also when the program
   // defines a method of the name (a top-level basename, private on every object): File's singleton method comes first
   if (dispatch && !native && !has_blk && n == 1 && k == 0 && mode == SendMode::kDirect && sh.host_const_recv == "File" &&
@@ -22844,7 +22951,9 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
             name != "$LOAD_PATH" && name != "$:" && name != "$LOADED_FEATURES" && name != "$\"" && name != "$/" &&
             name != "$-0")
           throw Refused("refused: global '" + name + "' is not lowered yet (pc " + std::to_string(in.pc) + ")");
-        c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getglobal") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, name) + "))");
+        // a name that is none of the runtime's own globals reads its variable with none of their tests
+        c.line("(eval (call void &\"" + sym_str_fn(plain_global(name) && name != "$DEBUG" ? "mrbbc_getglobal_plain" : "mrbbc_getglobal") +
+               "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, name) + "))");
         break;
       }
       case mrb::OP_SETGV: {
@@ -26444,6 +26553,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_no_flt_inline = options.no_flt_inline;
   g_isa_inline = !options.no_isa_inline;
   g_core_consts = !options.no_core_consts;
+  g_core_first = !options.no_core_first;
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
   g_inline_calls = !options.no_inline_calls;
@@ -26567,6 +26677,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_no_flt_inline = options.no_flt_inline;
   g_isa_inline = !options.no_isa_inline;
   g_core_consts = !options.no_core_consts;
+  g_core_first = !options.no_core_first;
   g_sym_ids = options.sym_ids && !options.module_mode;
   g_strip_symtab = options.strip_symtab && !options.module_mode;
   g_no_sym_names = options.no_sym_names && !options.module_mode;
@@ -27208,6 +27319,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_no_flt_inline = options.no_flt_inline;
   g_isa_inline = !options.no_isa_inline;
   g_core_consts = !options.no_core_consts;
+  g_core_first = !options.no_core_first;
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
   g_inline_calls = !options.no_inline_calls;
