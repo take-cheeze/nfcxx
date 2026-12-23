@@ -1329,11 +1329,13 @@ VALUE rb_check_funcall(VALUE recv, ID mid, int argc, const VALUE *argv) {
   if (!rb_respond_to(recv, mid)) return Qundef;
   return rb_funcallv(recv, mid, argc, argv);
 }
+/* ex is not read: a method of any visibility is bound (method_defined?'s answer, or private_method_defined?'s) */
 int rb_method_boundp(VALUE klass, ID id, int ex) {
   (void)ex;
   MV dst, recv = mv(klass), name = mv(rb_id2sym(id)), nil;
   mrbbc_set_nil(&nil);
   mrbbc_mod_query(&dst, &recv, &name, 1, &nil, MRBBC_S_METHOD_DEFINED);
+  if (!RTEST(val(dst))) mrbbc_mod_query(&dst, &recv, &name, 1, &nil, MRBBC_S_PRIVATE_METHOD_DEFINED);
   return RTEST(val(dst));
 }
 

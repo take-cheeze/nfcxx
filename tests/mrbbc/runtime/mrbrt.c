@@ -15556,7 +15556,8 @@ void mrbbc_str_grapheme_clusters(MV *dst, const MV *recv) {
 }
 
 /* method_defined? and const_defined? (lower_send's mod_query): whether the class or module has the instance method
- * (any visibility, as mruby answers it), or the constant (the inherit flag counts, when given; a name that is no
+ * (a public or protected one, as CRuby answers it; private_, protected_ and public_method_defined? take one visibility), or
+ * the constant (the inherit flag counts, when given; a name that is no
  * constant is a NameError). */
 int mrbbc_const_defined(const char *name);
 static int object_method_name(const char *name);
@@ -15599,7 +15600,8 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
     const int undefined = (d = scl_find(&owner, name, &buf)) != NULL && d->id < 0;
     if (undefined) d = NULL;
     if (which == MRBBC_S_METHOD_DEFINED) {
-      rc_fput(dst, bool_value(d != NULL || (!undefined && name != NULL && (object_method_name(name) || builtin_name(name)))));
+      if (d != NULL) rc_fput(dst, bool_value(d->visibility != 1));
+      else rc_fput(dst, bool_value(!undefined && name != NULL && (object_method_name(name) ? !kernel_function_name(name) : builtin_name(name))));
     } else {
       const int want = which == MRBBC_S_PRIVATE_METHOD_DEFINED ? 1 : which == MRBBC_S_PROTECTED_METHOD_DEFINED ? 2 : 0;
       if (d == NULL && !undefined && name != NULL && object_method_name(name)) rc_fput(dst, bool_value(kernel_function_name(name) == (want == 1) && want != 2));
@@ -15610,17 +15612,15 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
   /* method_defined?(name, false) and the visibility forms with the inherit flag false: the methods of the class itself (its own
    * defs, not its ancestors' or Object's builtins: IPAddr.method_defined?(:as_json, false)) */
   const int own_only = n == 2 && which != MRBBC_S_CONST_DEFINED && !mrbbc_truthy_ptr(second);
-  if (which == MRBBC_S_METHOD_DEFINED) {
-    rc_fput(dst, bool_value((own_only ? find_def(c->defs, name, &buf) : find_chain(c, name, NULL, &buf)) != NULL));
-    return;
-  }
   if (which != MRBBC_S_CONST_DEFINED) {
-    /* private_, protected_ and public_method_defined?: an instance method of that visibility */
+    /* the instance method's visibility (0 public, 1 private, 2 protected; -1 for none). Object's and Kernel's builtins, which
+     * a class inherits and a module does not: Kernel's functions are private, the rest public */
     const MDef *d = own_only ? find_def(c->defs, name, &buf) : find_chain(c, name, NULL, &buf);
-    const int want = which == MRBBC_S_PRIVATE_METHOD_DEFINED ? 1 : which == MRBBC_S_PROTECTED_METHOD_DEFINED ? 2 : 0;
-    /* Object's and Kernel's builtins: Kernel's functions are private, the rest public */
-    if (d == NULL && !own_only && name != NULL && object_method_name(name)) rc_fput(dst, bool_value(kernel_function_name(name) == (want == 1) && want != 2));
-    else rc_fput(dst, bool_value(d != NULL && (int)d->visibility == want));
+    int vis = -1;
+    if (d != NULL) vis = d->id < 0 ? -1 : (int)d->visibility; /* (an undef_method entry is no method) */
+    else if (!own_only && !c->is_module && name != NULL && object_method_name(name)) vis = kernel_function_name(name) ? 1 : 0;
+    if (which == MRBBC_S_METHOD_DEFINED) rc_fput(dst, bool_value(vis == 0 || vis == 2));
+    else rc_fput(dst, bool_value(vis == (which == MRBBC_S_PRIVATE_METHOD_DEFINED ? 1 : which == MRBBC_S_PROTECTED_METHOD_DEFINED ? 2 : 0)));
     return;
   }
   if (!(name[0] >= 'A' && name[0] <= 'Z')) {
