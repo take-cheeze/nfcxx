@@ -144,7 +144,6 @@
 (function "_ZTH1a"
   (ret void)
   (params)
-  (weak)
   (eval (call void &"__tls_init"))
   (return))
 
@@ -158,7 +157,6 @@
 (function "_ZTH3arr"
   (ret void)
   (params)
-  (weak)
   (eval (call void &"__tls_init"))
   (return))
 
@@ -172,7 +170,6 @@
 (function "_ZTH1b"
   (ret void)
   (params)
-  (weak)
   (eval (call void &"__tls_init"))
   (return))
 
@@ -186,7 +183,6 @@
 (function "_ZTHN6Holder2smE"
   (ret void)
   (params)
-  (weak)
   (eval (call void &"__tls_init"))
   (return))
 
@@ -265,7 +261,6 @@
 (function "_ZTHN6Holder3smiE"
   (ret void)
   (params)
-  (weak)
   (eval (call void &"__tls_init"))
   (return))
 

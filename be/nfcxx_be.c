@@ -119,6 +119,12 @@ void nf_put_unqualified_type(a_type_ptr type)
         fputs("(array 16 unsigned_char)", nf_out);
         break;
       }
+      /* IR mode, long of 4 bytes and pointers of 8 (Windows x64): `long` is an int, and the IR's own `long` is 64 bits (be/nfcxx_ir.c, ir_win64) */
+      if (nf_ld_blob && targ_sizeof_long == 4 && targ_sizeof_pointer == 8 &&
+          (type->variant.integer.int_kind == ik_long || type->variant.integer.int_kind == ik_unsigned_long)) {
+        fputs(type->variant.integer.int_kind == ik_long ? "int" : "unsigned_int", nf_out);
+        break;
+      }
       nf_put_atom(is_bool_type(type) ? "bool" : int_type_name(type));
       break;
     case tk_float:

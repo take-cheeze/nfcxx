@@ -86,10 +86,10 @@ interpreter takes it. Its compiled tier:
   - `pathb-qbe-emit` (the native `build/mrbbc-scripts/pathb-qbe-emit`, or `scripts/pathb-qbe-emit.rb` on `scripts/mrb.rb`
     when that is not built);
   - then `qbe`;
-  - then, on x86-64 Linux, `qbe-as` (`docs/notes/pathb-qbe-as.md`; `scripts/nfcast-rb-build.rb` builds it) and `ld -shared
+  - then, on x86-64 and arm64 Linux, `qbe-as` (`docs/notes/pathb-qbe-as.md`; `scripts/nfcast-rb-build.rb` builds it) and `ld -shared
     -Bsymbolic`: 7 ms where `cc -shared` takes 18 for a small program (65 KB of assembly), 24 ms for 84 with 1.5 MB. `cc -shared
     -Wl,-Bsymbolic` does both when `qbe-as` is not built or refuses the file, when `CC` is set, with `NFCAST_RB_AS=cc`, and on
-    other hosts (on arm64 Linux `NFCAST_RB_AS` can name a `qbe-as`). QBE's code is not position-independent; `-Bsymbolic` binds the object's references
+    other hosts. QBE's code is not position-independent; `-Bsymbolic` binds the object's references
     to its own functions inside it, so the link accepts the PC-relative references.
 
   The object calls the runtime in the host, which exports it.

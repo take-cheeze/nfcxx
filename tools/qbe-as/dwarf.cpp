@@ -2,6 +2,7 @@
 // once the code's addresses are known, so they hold plain bytes and relocations only.
 #include "qbe-as.h"
 
+#include <algorithm>
 #include <climits>
 #include <cstdlib>
 #include <cstring>
@@ -48,6 +49,7 @@ int cfi_register(Asm &as) {
 
 void Asm::cfi_directive(std::string_view d) {
 	d.remove_prefix(5);
+	const bool macho = format == Format::MACHO;
 	if (arch == Arch::RISCV64) // gas leaves most of the table to the linker
 		refuse("directive not supported: .cfi_" + std::string(d));
 	if (d == "startproc") {
@@ -73,7 +75,7 @@ void Asm::cfi_directive(std::string_view d) {
 			v = expr();
 			if (!v.add || v.sub)
 				refuse("symbol expected");
-			if ((enc & 0x1f) != 0x1b) // pcrel sdata4, the form QBE writes
+			if (macho ? enc != (d == "lsda" ? 0x10 : 0x9b) : (enc & 0x1f) != 0x1b) // pcrel sdata4, the form QBE writes
 				refuse("pointer encoding not supported");
 		}
 		(d == "lsda" ? fde->lsda_enc : fde->per_enc) = (int)enc;
@@ -331,6 +333,150 @@ void Asm::write_frames() {
 		for (size_t i = cie->n; i < f.insns.size(); i++)
 			w.insn(f.insns[i]);
 		w.end(p, !--left);
+	}
+}
+
+// Of __TEXT,__eh_frame and __LD,__compact_unwind on arm64
+
+// The unwinder's own form of a frame, or that of one that needs the table.
+static uint32_t compact_frame(const Fde &f) {
+	const uint32_t table = 0x03000000, frameless = 0x02000000, frame = 0x04000000;
+	if (!f.insns.empty() && f.per.add && f.per.add->name != "___gxx_personality_v0" && f.per.add->name != "___objc_personality_v0")
+		return table;
+	std::vector<const CfiInsn *> n;
+	for (const CfiInsn &i : f.insns)
+		if (i.op != ADVANCE)
+			n.push_back(&i);
+	uint32_t e = 0;
+	int64_t stack = 0, at = 0;
+	bool fp = false;
+	for (size_t k = 0; k < n.size(); k++) {
+		const CfiInsn &i = *n[k], *j = k + 1 < n.size() ? n[k + 1] : nullptr;
+		if (i.op == 0x0c) { // the frame pointer, then where x30 and x29 are
+			if (i.a != 29 || k + 2 >= n.size() || j->op != OFFSET || n[k + 2]->op != OFFSET || j->a != 30 || n[k + 2]->a != 29 || n[k + 2]->b + 8 != j->b)
+				return table;
+			at = n[k + 2]->b;
+			e |= frame;
+			fp = true;
+			k += 2;
+		} else if (i.op == 0x0e) {
+			if (stack)
+				return table;
+			stack = i.a < 0 ? -i.a : i.a;
+		} else if (i.op == OFFSET) { // pairs, one below the other
+			if (!j || (at && i.b != at - 8) || j->op != OFFSET || j->b != i.b - 8)
+				return table;
+			at = j->b;
+			k++;
+			uint32_t bit;
+			if (i.a >= 19 && i.a <= 27 && i.a % 2)
+				bit = 1u << (i.a - 19) / 2;
+			else if (i.a >= 72 && i.a <= 78 && i.a % 2 == 0)
+				bit = 0x100u << (i.a - 72) / 2;
+			else
+				return table;
+			if (j->a != i.a + 1 || (e & 0xf1f) >= bit)
+				return table;
+			e |= bit;
+		} else
+			return table;
+	}
+	if (fp)
+		return e;
+	return stack > 65520 ? table : e | frameless | (uint32_t)(stack / 16) << 12;
+}
+
+void Asm::write_macho_frames() {
+	if (fdes.empty())
+		return;
+	const uint32_t table = 0x03000000;
+	auto pointer = [&](Sym *s) {
+		Value v;
+		v.add = s;
+		fixup(v, 8, R_64);
+	};
+	std::vector<uint32_t> form;
+	std::vector<const Fde *> left;
+	cur = macho_section("__LD,__compact_unwind", 0x02000000);
+	cur->align = 8;
+	for (const Fde &f : fdes) {
+		line = f.line;
+		if ((f.lsda_enc != 0xff) != (f.per_enc != 0xff))
+			refuse(".cfi_lsda without .cfi_personality");
+		if (f.lsda.c || f.per.c)
+			refuse("symbol expected");
+		uint32_t e = compact_frame(f);
+		if (e == table)
+			left.push_back(&f);
+		const bool own = e != table;
+		pointer(f.start);
+		emit(addr(f.end) - addr(f.start), 4);
+		emit(e | (own && f.lsda.add ? 0x40000000 : 0), 4);
+		if (own && f.per.add)
+			pointer(f.per.add);
+		else
+			emit(0, 8);
+		if (own && f.lsda.add)
+			pointer(f.lsda.add);
+		else
+			emit(0, 8);
+	}
+	if (left.empty())
+		return;
+	cur = macho_section("__TEXT,__eh_frame", 0x6800000b);
+	cur->align = 8;
+	Frames w{*this, 1};
+	auto name = [](const Fde *f) { return f->per.add ? f->per.add->name : std::string_view(); };
+	std::stable_sort(left.begin(), left.end(), [&](const Fde *a, const Fde *b) { return name(a) < name(b); });
+	size_t cie = 0;
+	const auto pad = [&](size_t p, size_t to) {
+		std::vector<uint8_t> &d = cur->data;
+		while (d.size() % to)
+			d.push_back(0);
+		const uint32_t n = (uint32_t)(d.size() - p - 4);
+		for (size_t i = 0; i < 4; i++)
+			d[p + i] = (uint8_t)(n >> (8 * i));
+	};
+	auto here = [&](Sym *s) { // relative to its place
+		Value v;
+		v.add = s;
+		v.sub = mark();
+		return v;
+	};
+	for (size_t k = 0; k < left.size(); k++) {
+		const Fde &f = *left[k];
+		line = f.line;
+		if (!k || name(&f) != name(left[k - 1])) {
+			cie = w.begin();
+			emit(0, 4);
+			byte(1);
+			for (const char *c = f.per.add ? "zPLR" : "zR"; *c; c++)
+				byte(*c);
+			byte(0);
+			uleb(*this, 1);
+			sleb(*this, -8);
+			byte(30);
+			uleb(*this, f.per.add ? 7 : 1);
+			if (f.per.add) {
+				byte(f.per_enc);
+				fixup(here(f.per.add), 4, R_GOT_HERE);
+				byte(f.lsda_enc);
+			}
+			byte(0x10); // pcrel
+			w.insn({0x0c, 31, 0, nullptr, {}});
+			pad(cie, 4);
+		}
+		size_t p = w.begin();
+		emit(p + 4 - cie, 4);
+		fixup(here(f.start), 8, R_64);
+		emit(addr(f.end) - addr(f.start), 8);
+		uleb(*this, f.lsda.add ? 8 : 0);
+		if (f.lsda.add)
+			fixup(here(f.lsda.add), 8, R_64);
+		w.at = addr(f.start);
+		for (const CfiInsn &i : f.insns)
+			w.insn(i);
+		pad(p, 8);
 	}
 }
 

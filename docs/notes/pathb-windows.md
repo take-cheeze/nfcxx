@@ -1,14 +1,18 @@
 # Path B for Windows x64 (MinGW-w64)
 
 Path B compiles C and C++ for Windows x64 with `scripts/pathb-cc.rb --target=mingw64`. The output is a COFF object for
-MinGW-w64's toolchain: `x86_64-w64-mingw32-as` assembles it and `x86_64-w64-mingw32-g++` links it, with MinGW's C runtime
+MinGW-w64's toolchain: `tools/qbe-as` assembles it (or `x86_64-w64-mingw32-as`, for what it refuses; `docs/notes/pathb-qbe-as.md`) and `x86_64-w64-mingw32-g++` links it, with MinGW's C runtime
 and libstdc++. Programs run on Windows, or under Wine. `tests/poly/win32.sh` builds the nfcpoly Win32 test host this way (the
 host, the library and Lua; see "Tests" below).
 
 ```sh
 scripts/pathb-cc.rb --target=mingw64 -std=c++17 -I lib/poly prog.cpp -o prog.o
-x86_64-w64-mingw32-g++ prog.o -static -o prog.exe
+x86_64-w64-mingw32-g++ prog.o -static -o prog.exe "$(scripts/pathb-ldrt.rb --target=mingw64)" -latomic
 ```
+
+The archive that `scripts/pathb-ldrt.rb --target=mingw64` builds (once, into `build/pathb-ldrt-mingw64`) and names has the runtime
+helpers of `be/nfcxx_ldrt.c` (`long double`, `__int128`, `_Float128`) and EDG's for variable-length arrays and complex numbers. A
+program that uses none of these links without it. Without `-static` the program uses MinGW's DLLs.
 
 It needs the Path B harness built with MinGW-w64 installed (`scripts/setup-pathb.sh` writes the target's predefined-macro table
 then; without it `pathb-dump` refuses the target) and QBE (`scripts/setup-qbe.sh`).
@@ -16,7 +20,7 @@ then; without it `pathb-dump` refuses the target) and QBE (`scripts/setup-qbe.sh
 ## The pieces
 
 **Front end (EDG).** `mingw64` is a target configuration of its own
-(`3rd/edg/cmake/macro-conf/support/target/mingw64/base.cmakedef`, configuration #8 of the linux-x86_64 platform). It is the host
+(`3rd/edg/cmake/macro-conf/support/target/mingw64/base.cmakedef`, configuration #9 of the linux-x86_64 platform). It is the host
 x86-64 configuration with Windows' data model, as MinGW-w64's gcc has it:
 
 - LLP64: `long` is 4 bytes. `size_t`, `ptrdiff_t` and the C++ ABI's offset types are `long long`.
@@ -24,6 +28,8 @@ x86-64 configuration with Windows' data model, as MinGW-w64's gcc has it:
 - Bit-fields are allocated as MSVC does (gcc's `-mms-bitfields`, MinGW's default).
 - `long double` is x87, 16 bytes, 16-aligned.
 - `va_list` is a `char*`. `src/sys_predef.c` gives an x86-64 target its SysV structure only when `long` is not 4 bytes.
+- The 8-byte `__atomic_*_8` / `__sync_*_8` built-ins, which EDG's table declares with `unsigned long`, take `unsigned long long`
+  (`src/sys_predef.c`), and `offset_flags` of `__base_class_type_info` is `long long` (`src/lower_eh.c`), as in libstdc++'s `<cxxabi.h>`.
 
 A layout probe compiled by both (scalars, `long`/`double` structures, MS bit-fields, unions, `wchar_t`, `max_align_t`) agrees with
 MinGW gcc's static assertions.
@@ -39,23 +45,43 @@ took its Linux branch.
 `__attribute__((x))`, as gcc's built-in does, and defines `__INTMAX_C` / `__UINTMAX_C`.
 
 **IR (`be/nfcxx_ir.c`).** `va_list` is a pointer (`NFCXX_IR_VALIST_PTR=1`, as on i386): `va_copy` copies 8 bytes, and `va_arg`
-reads 8-byte slots. An aggregate of 1, 2, 4 or 8 bytes is in its slot; any other size is passed by reference.
+reads 8-byte slots. An aggregate of 1, 2, 4 or 8 bytes is in its slot; any other size is passed by reference, and so are
+`long double`, `__int128` and `_Float128`.
 
-**SSA route (`scripts/pathb-ssa-build`).** An IR whose first line has `(long 4)` and `(pointer 8)` is LLP64. `long` is read as
-`int`, and the QBE target must be `amd64_win` (`PATHB_QBE_TARGET`, set by `pathb-cc.rb`).
+- The program's `long` is printed as `int` (`be/nfcxx_be.c`), so `long` in an IR text is a 64-bit integer, as on the LP64 targets.
+- A `long double` result, complex or not, goes through the hidden pointer, like a structure of its size: no x87 thunks.
+- `fpclassify` gives MinGW's `FP_*` values. The classification built-ins on a `long double` call glibc's names, which the archive has.
+- A COMDAT constant is marked `(rodata)`. libstdc++ has its copies in `.rdata$SYM`, and GNU ld rejects a copy in `.data$SYM`.
+- `std::type_info::operator==` is local to the unit. libstdc++.a defines it as an ordinary symbol, and from C++23 the header
+  defines it inline; the COMDAT copy clashes (MinGW gcc 13 has the same link error at `-O0`).
+
+**SSA route (`scripts/pathb-ssa-build`).** An IR whose first line has `(long 4)` and `(pointer 8)` is LLP64, and the QBE target must be `amd64_win` (`PATHB_QBE_TARGET`, set by `pathb-cc.rb`).
 
 - **Weak definitions** (inline functions, template instances, their local statics, the assembly helpers) are COMDAT sections,
-  `.text$SYM` / `.data$SYM` / `.bss$SYM` with `.linkonce discard`, as MinGW gcc emits them (`win_comdat!`). A PE `.weak`
+  `.text$SYM` / `.data$SYM` / `.rdata$SYM` / `.bss$SYM` with `.linkonce discard`, as MinGW gcc emits them (`win_comdat!`). A PE `.weak`
   definition is a weak external with a default (`.weak.SYM.ANCHOR`). GNU ld resolved those wrongly against libstdc++'s COMDAT
   copies of the same functions: `std::string`'s constructor overflowed the stack, and `std::vector` crashed in the demangler.
   The unwind data of a function in a COMDAT section goes into sections associated with it (gas does this).
+- **`__attribute__((weak))` definitions** are PE weak externals, as gcc writes them, so that a strong definition in another object
+  replaces them. Each has a section of its own: gas adds the offset of a weak symbol in its section to a reference twice, which is
+  harmless at offset 0. (gcc avoids it for functions with `.def`; its weak data at another offset is read from the wrong address.)
+- **Extern data** is read through a cell `.refptr.SYM`, a COMDAT constant with the object's address (`win_refptrs`, and QBE's
+  `emit.c` for `copy extern`): the object can be a DLL's (`std::cout` of libstdc++-6.dll).
+- **Thread-local variables** are emulated, as in MinGW's gcc: `__emutls_v.SYM` (size, alignment, index, initial value) and
+  `__emutls_t.SYM` (the initial value, when it is not zero), and `__emutls_get_address` of libgcc for the address.
+- **Inline assembly helpers** (`Qbe.asm_block`) take the block in `%rcx`, save `%rsi` and `%rdi` too, and leave 32 bytes of shadow space.
+- **Aliases** are `.globl` (or `.weak`) and `.set`. An `ifunc` is refused: PE has no such symbol.
 - **Start-up functions** go into `.ctors` / `.dtors` (priority P: `.ctors.(65535-P)`), which MinGW's CRT runs. It does not run
   `.init_array`.
 - `.type` / `.size` are not written (PE has neither). The `check` helper takes its argument in `%ecx` and gives `abort` its
-  32-byte shadow space. Thread-local variables are refused (no TLS model yet).
+  32-byte shadow space.
+- The GNU vector helpers (`docs/notes/pathb-vectors.md`) are compiled by MinGW's g++, as COMDAT functions.
 
 **QBE (`3rd/qbe`, `amd64_win`).** QBE's Windows x64 ABI (`amd64/winabi.c`) is extended to what Path B emits:
 
+- Every stack argument has a slot of 8 bytes, and a floating-point one is read into an SSE register.
+- A copy passed by reference is 16-aligned when it has 16 bytes or more.
+- `__int128` (the type `:__nfcxx_i128`) is returned in `%xmm0`, as gcc does.
 - `ehptr` / `ehsel` in a landing pad are `%rax` / `%rdx`.
 - Jump tables (`jtab`) are written in the function's own section, after its code, so that a COMDAT function keeps its tables.
 - The prologue and epilogue keep the Windows x64 conventions, with SEH unwind information:
@@ -83,9 +109,16 @@ under Wine, and both pass all 55 checks: the Win32 calls through `win32_call` an
 thrown by host functions and caught across the script engine. `WIN32_COMPILERS=gcc` or `pathb` selects one. i686 is built by
 gcc only (Path B's i386 target is Linux's).
 
-Checked by hand, besides the test: C (`printf` with varargs, doubles, `long`), structures passed and returned between Path B and
-gcc code (8, 12 and 16 bytes, mixed int/float arguments), `std::string`, `std::vector`, and `try`/`catch` across frames.
+`tests/pathb-windows/run.sh` runs the Linux corpora (`tests/pathb-qbe/cases`, `tests/pathb-qbe/multi`, `tests/cases`) for Windows
+under Wine: 217 programs. 188 give their `EXPECT` status. 13 do not, and give the same status as MinGW's g++ (a `long` of 4 bytes, no
+null weak references). 13 are not for this target: g++ does not build them. 3 are in `known.txt` with the reason. The counts are the
+same with `qbe-as` and with gas, and linked with `-static` and with MinGW's DLLs (`--shared`). The `multi` cases have units compiled by
+gcc for the other side of the calling convention. Nothing was run on Windows itself, only under Wine 9.
 
-Not done: i686 Windows, thread-local variables, the loop vectorizer (its QBE pass is `amd64_sysv` only), `-g` line tables
-(no CodeView or DWARF for PE), symbol aliases (`.set` with an ELF `.type`), and the nfcxx driver (`nfcxx --target=...`). Only
-`pathb-cc.rb` takes the target.
+`.github/workflows/pathb-windows.yml` runs it both ways, and `tests/poly/win32.sh`, on changes to Path B and to the submodule pins.
+It sets `PATHB_WINDOWS_REQUIRE=1`, which makes a missing tool or front-end target a failure and not a SKIP: a pin bump that
+drops the target's commits has happened, and nothing noticed.
+
+Not done: i686 Windows, the loop vectorizer (its QBE pass is `amd64_sysv` only), `-g` line tables (no CodeView or DWARF for PE), and
+the nfcxx driver (`nfcxx --target=...`). Only `pathb-cc.rb` takes the target. GNU vectors in a signature are passed between Path B units
+only. A function with calls saves `%xmm6`-`%xmm14` whether it uses them or not: QBE treats every SSE register as the caller's.

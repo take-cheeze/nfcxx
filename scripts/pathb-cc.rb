@@ -51,7 +51,7 @@ def csky_assembler(prefix)
 end
 
 # The parts of tools/qbe-as (a list: the compiled helper has no Dir.glob)
-QBE_AS_SOURCES = %w[base.h qbe-as.h x86-encode.h main.cpp parse.cpp x86.cpp arm64.cpp riscv64.cpp object.cpp dwarf.cpp].freeze
+QBE_AS_SOURCES = %w[base.h qbe-as.h x86-encode.h x86-avx512.h arm64-encode.h riscv64-encode.h main.cpp parse.cpp macro.cpp x86.cpp arm64.cpp sve.cpp coff.cpp macho.cpp riscv64.cpp object.cpp dwarf.cpp].freeze
 
 # The path of tools/qbe-as's executable, built first when a source is newer, or nil when it cannot be had (no C++ compiler, a
 # tree that cannot be written). A failed build is not tried again until a source changes (build/qbe-as/qbe-as.failed). It is always
@@ -67,23 +67,29 @@ def qbe_as_executable
   system({ "CXX" => "c++" }, *build, err: File::NULL) && fresh.call(exe) ? exe : nil
 end
 
-# Assembles x86-64, i386 and arm64 ELF with tools/qbe-as, whose objects are GNU as's. False when it does not take the file (status
-# 3), which "cc -c" then assembles. NFCXX_PATHB_AS: "gas" never uses it; "qbe-as" also uses it for riscv64, where cc's objects differ
-# (compressed instructions, relaxation), and makes it an error when it cannot be built. ERR: a file for its messages.
+# Assembles x86-64, i386 (--m16 too), arm64 and riscv64 ELF with tools/qbe-as, whose objects are those of "cc -c", Windows x64 COFF, as MinGW's as,
+# and Mach-O for macOS 11 and later, as clang's (MACOSX_DEPLOYMENT_TARGET leaves it to "cc -c", which knows it).
+# False when it does not take the file (status 3), which "cc -c" (or MinGW's as) then assembles. NFCXX_PATHB_AS: "gas" never uses it; "qbe-as" makes it an error when it cannot be
+# built. ERR: a file for its messages.
 def own_assembler?(target, asopt, s_path, out, err)
   as = ENV["NFCXX_PATHB_AS"].to_s
   return false if as == "gas"
 
   die("pathb-cc: NFCXX_PATHB_AS=#{as}: qbe-as or gas") unless as.empty? || as == "qbe-as"
-  arch = { "amd64_sysv" => "x86_64", "i386" => "i386", "arm64" => "arm64", "rv64" => "riscv64" }[target]
-  return false if arch.nil? || (arch == "riscv64" && as.empty?)
+  arch = { "amd64_sysv" => "x86_64", "i386" => "i386", "arm64" => "arm64", "rv64" => "riscv64", "amd64_win" => "x86_64",
+           "amd64_apple" => "x86_64", "arm64_apple" => "arm64" }[target]
+  return false if arch.nil?
+
+  apple = target.end_with?("_apple")
+  return false if apple && !ENV["MACOSX_DEPLOYMENT_TARGET"].to_s.empty?
 
   exe = qbe_as_executable
   if exe.nil?
     die("pathb-cc: tools/qbe-as cannot be built (scripts/qbe-as.rb)") unless as.empty?
     return false
   end
-  rc = status_of(exe, "--arch=#{arch}", *asopt, "-o", out, s_path, err: err)
+  format = target == "amd64_win" ? "coff" : apple ? "macho" : "elf"
+  rc = status_of(exe, "--arch=#{arch}", "--format=#{format}", *asopt, "-o", out, s_path, err: err)
   return true if rc == 0
   return false if rc == 3
 
@@ -452,7 +458,7 @@ if mingw == 1
   die("pathb-cc: --target=mingw64 is a 64-bit target, not --i386") if i386 == 1
   dump_opts << "--target=mingw64"
   qbe_target = "amd64_win"
-  ENV["PATHB_QBE_TARGET"] = qbe_target
+  i386opt = ["--target=amd64_win"]
   vectorize = 0
   pic = []
   nopie = []
@@ -514,7 +520,7 @@ elsif ENV["PATHB_IR"].to_s.empty?
     warn("pathb-cc: #{src}: the front end ran over #{timeout_s} s (--timeout) and was stopped") if frc == 124
     exit frc unless frc == 0
     if File.size?(vec_list)
-      vec_obj, vec_why = PathbVecHelpers.build(vec_list, tmp, csky == 1 ? "#{csky_prefix}g++" : "c++")
+      vec_obj, vec_why = PathbVecHelpers.build(vec_list, tmp, csky == 1 ? "#{csky_prefix}g++" : mingw == 1 ? "x86_64-w64-mingw32-g++" : "c++")
       if vec_why
         warn("pathb-cc: #{src}: #{vec_why}")
         unless keep.empty?
@@ -808,11 +814,15 @@ elsif csky == 1
   end
   run!(csky_assembler(csky_prefix), "-mcpu=#{csky_cpu}", *asopt, "-o", out, s_path)
 elsif mingw == 1
-  run!(ENV["NFCXX_MINGW_AS"].to_s.empty? ? "x86_64-w64-mingw32-as" : ENV["NFCXX_MINGW_AS"], *asopt, "-o", out, s_path)
+  # NFCXX_MINGW_AS: another assembler with GNU as's command line
+  other = ENV["NFCXX_MINGW_AS"].to_s
+  unless other.empty? && own_assembler?("amd64_win", asopt, s_path, out, File.join(tmp, "#{n}.as"))
+    run!(other.empty? ? "x86_64-w64-mingw32-as" : other, *asopt, "-o", out, s_path)
+  end
 elsif !ENV["NFCXX_GCC"].to_s.empty?
   # cosmocc does not take assembly input; the QBE output is x86_64 ELF, as gcc-cc does (--cosmo)
   run!("as", *asopt, "-o", out, s_path)
-elsif m16 == 0 && own_assembler?(cc32.empty? ? qbe_target : "i386", asopt, s_path, out, File.join(tmp, "#{n}.as"))
+elsif own_assembler?(cc32.empty? ? qbe_target : "i386", asopt, s_path, out, File.join(tmp, "#{n}.as"))
   # done
 else
   asw = asopt.map { |x| "-Wa,#{x}" }
@@ -821,11 +831,10 @@ end
 
 # the vector helpers join the object (a relocatable link)
 if vec_obj
-  die("pathb-cc: #{src}: the GNU vector helpers are not built for --target=mingw64", 3) if mingw == 1
   joined = File.join(tmp, "#{n}.joined.o")
   # (the helpers carry no DSP attribute, which ld refuses to mix: see scripts/nfcxx-csky.rb)
   mix = csky == 1 && csky_cpu.end_with?("803e", "803ef") ? ["--no-warn-mismatch"] : []
-  run!(csky == 1 ? "#{csky_prefix}ld" : "ld", *mix, "-r", "-o", joined, out, vec_obj)
+  run!(csky == 1 ? "#{csky_prefix}ld" : mingw == 1 ? "x86_64-w64-mingw32-ld" : "ld", *mix, "-r", "-o", joined, out, vec_obj)
   FileUtils.mv(joined, out)
   FileUtils.cp([vec_list, File.join(tmp, "vh.cc")], keep) unless keep.empty?
 end
