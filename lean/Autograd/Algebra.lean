@@ -926,4 +926,59 @@ theorem dot_put (bs : Shape) (n : Nat) (tb : List (Option Nat)) (h : tableOk n t
     dot (bs ++ [n]) g (tput bs tb x) = dot (bs ++ [tb.length]) (ttake bs tb g) x := by
   rw [dot_comm, ← dot_take bs n tb h, dot_comm]
 
+/-! ## Dropping the ends of an axis, and padding with zeros
+
+`tdrop1 b a` leaves out the first `b` places of the first axis; how many it leaves out at the end is in the shape of
+the result. `tpad1 b n g` puts the `n` places of `g` after `b` zeros, and zeros after them. There is no table, so the
+size of the axis may be one that is only known when the program runs.
+-/
+
+def tdrop1 (b : Nat) (a : T R) : T R := fun ix =>
+  match ix with
+  | i :: r => a ((b + i) :: r)
+  | [] => 0
+
+def tpad1 (b n : Nat) (g : T R) : T R := fun ix =>
+  match ix with
+  | i :: r => if b ≤ i ∧ i < b + n then g ((i - b) :: r) else 0
+  | [] => 0
+
+theorem dot_drop1 (b n e : Nat) (post : Shape) (g x : T R) :
+    dot (n :: post) g (tdrop1 b x) = dot ((b + n + e) :: post) (tpad1 b n g) x := by
+  have zero : ∀ i, ¬ (b ≤ i ∧ i < b + n) →
+      sumOver post (fun r => tpad1 b n g (i :: r) * x (i :: r)) = 0 := by
+    intro i hi
+    have : (fun r => tpad1 b n g (i :: r) * x (i :: r)) = fun _ => (0 : R) := by
+      funext r
+      simp only [tpad1]
+      rw [if_neg hi, rzero_mul]
+    rw [this, sumOver_zero]
+  show sum n (fun i => sumOver post (fun r => g (i :: r) * x ((b + i) :: r)))
+    = sum (b + n + e) (fun i => sumOver post (fun r => tpad1 b n g (i :: r) * x (i :: r)))
+  rw [sum_append, sum_append]
+  have h1 : sum b (fun i => sumOver post (fun r => tpad1 b n g (i :: r) * x (i :: r))) = 0 := by
+    rw [sum_congr (g := fun _ => (0 : R)) (fun i hi => zero i (fun h => absurd h.1 (Nat.not_le_of_lt hi))), sum_zero]
+  have h3 : sum e (fun k => sumOver post (fun r => tpad1 b n g ((b + n + k) :: r) * x ((b + n + k) :: r))) = 0 := by
+    rw [sum_congr (g := fun _ => (0 : R)) (fun i _ => zero (b + n + i) (fun h => absurd h.2 (Nat.not_lt_of_le (Nat.le_add_right _ _)))), sum_zero]
+  rw [h1, h3, radd_zero, rzero_add]
+  apply sum_congr
+  intro i hi
+  have hc : b ≤ b + i ∧ b + i < b + n := ⟨Nat.le_add_right _ _, Nat.add_lt_add_left hi b⟩
+  have hs : b + i - b = i := Nat.add_sub_cancel_left b i
+  congr 1
+  funext r
+  simp only [tpad1]
+  rw [if_pos hc, hs]
+
+def tdrop (bs : Shape) (b : Nat) (a : T R) : T R := tbatch1 (tdrop1 b) bs a
+def tpad (bs : Shape) (b n : Nat) (g : T R) : T R := tbatch1 (tpad1 b n) bs g
+
+theorem dot_drop (bs : Shape) (b n e : Nat) (post : Shape) (g x : T R) :
+    dot (bs ++ n :: post) g (tdrop bs b x) = dot (bs ++ (b + n + e) :: post) (tpad bs b n g) x :=
+  dot_batch1 (tdrop1 b) (tpad1 b n) (n :: post) ((b + n + e) :: post) (dot_drop1 b n e post) bs g x
+
+theorem dot_pad (bs : Shape) (b n e : Nat) (post : Shape) (g x : T R) :
+    dot (bs ++ (b + n + e) :: post) g (tpad bs b n x) = dot (bs ++ n :: post) (tdrop bs b g) x := by
+  rw [dot_comm, ← dot_drop bs b n e post, dot_comm]
+
 end Nfcxx.Autograd

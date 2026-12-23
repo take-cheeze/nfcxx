@@ -22,6 +22,11 @@ colon:
     Expand:D1,D2,...            broadcast to that shape
     SumTo:D1,D2,...             sum down to that shape (`ReduceSum` over leading axes, and, keeping the axis, over
                                 each axis where the target has size 1)
+    Crop:A,B,E                  axis A without its first B and last E places; the size of the axis may be symbolic, and
+                                the one that is left is written `L-1` (as `L+1` is, both also accepted in a shape)
+    PadZeros:A,B,E              B zeros before and E after the places of axis A
+    Pick:A,END,K,OUT            place K of axis A, counted from the end when END is 1; the axis is taken out when OUT is
+                                1 and has size 1 otherwise
     Gemm, Gemm:tA, Gemm:tB, Gemm:tAtB     A' · B' (+ C), with `transA` / `transB`; `alpha` and `beta` are 1
     ReduceSum:K,A1,A2,...       sum over those axes; K is `keepdims` (0 or 1)
     ReduceMean:K,A1,A2,...      the same sum times the constant 1/n
@@ -134,6 +139,8 @@ def shapeOf (shp : Nat → Shape) : Op → Shape
   | .reshape _ s' _ => s'
   | .take bs _ tb _ => bs ++ [tb.length]
   | .put bs n _ _ => bs ++ [n]
+  | .drop bs _ n _ _ post _ => bs ++ n :: post
+  | .pad bs m _ _ _ post _ => bs ++ m :: post
   | .rmax sa _ _ => sa
   | .rmaxsel _ t _ _ => t
   | .abs a | .erf _ a | .softplus a | .scale _ a | .shift _ a => shp a
@@ -319,6 +326,54 @@ def internSym (p : Parsed) (name : String) : Parsed × Nat :=
     let i := p.syms.size
     ({ p with syms := p.syms.push name }, i)
 
+/-- A size that is another one plus or less a number (`L-1`, `L+2`), as the other and the two numbers; any other name
+is itself, plus 0 less 0. -/
+def atomOf (w : String) : String × Nat × Nat :=
+  let less := w.splitOn "-"
+  match less.reverse with
+  | k :: r :: rs =>
+    match k.toNat? with
+    | some n => ("-".intercalate (r :: rs).reverse, 0, n)
+    | none => (w, 0, 0)
+  | _ =>
+    let more := w.splitOn "+"
+    match more.reverse with
+    | k :: r :: rs =>
+      match k.toNat? with
+      | some n => ("+".intercalate (r :: rs).reverse, n, 0)
+      | none => (w, 0, 0)
+    | _ => (w, 0, 0)
+
+def atomText (base : String) (plus minus : Nat) : String :=
+  if plus = minus then base
+  else if plus > minus then base ++ "+" ++ toString (plus - minus)
+  else base ++ "-" ++ toString (minus - plus)
+
+/-- The size `t` plus and less a number, where that is a number or one name again. -/
+def shiftText (t : String) (plus minus : Nat) : Option String :=
+  if plus = minus then some t
+  else
+    match t.toNat? with
+    | some n => if n + plus ≥ minus then some (toString (n + plus - minus)) else none
+    | none =>
+      if (t.splitOn "*").length = 1 then
+        let (u, a, b) := atomOf t
+        some (atomText u (a + plus) (b + minus))
+      else none
+
+/-- The number of a size; one that is another plus or less a number comes after the other, so that `shiftOf` finds it. -/
+def internAtom (p : Parsed) (w : String) : Parsed × Nat :=
+  let (u, plus, minus) := atomOf w
+  let (p1, i) := internSym p u
+  if plus = minus then (p1, i) else internSym p1 (atomText u plus minus)
+
+/-- What size `x` is besides itself, for the shape check (`Symbolic.lean`'s `Shift`). -/
+def shiftOf (syms : Array String) (x : Nat) : Nat × Nat × Nat :=
+  let (u, plus, minus) := atomOf (syms.getD x "")
+  match findSym syms.toList u 0 with
+  | some i => if plus = minus then (x, 0, 0) else (i, plus, minus)
+  | none => (x, 0, 0)
+
 def substOf : List (String × String) → String → Option String
   | [], _ => none
   | (a, b) :: r, w => if a == w then some b else substOf r w
@@ -330,7 +385,7 @@ def rawFactors (p : Parsed) : List String → Mono → Parsed × Mono
     match w.toNat? with
     | some n => rawFactors p ws (acc.1 * n, acc.2)
     | none =>
-      let (p1, i) := internSym p w
+      let (p1, i) := internAtom p w
       rawFactors p1 ws (acc.1, i :: acc.2)
 
 /-- The factors of one dimension (`8`, `N`, `8*N*L` split at `*`), multiplied into `acc`. -/
@@ -342,12 +397,16 @@ def parseFactors (p : Parsed) : List String → Mono → Except String (Parsed �
     | none =>
       if w == "" || w.startsWith "-" || w.startsWith "?" then .error ("bad dimension " ++ w)
       else
-        match substOf p.subst w with
+        let (u, plus, minus) := atomOf w
+        match substOf p.subst u with
         | some r =>
-          let (p1, acc1) := rawFactors p (r.splitOn "*") acc
-          parseFactors p1 ws acc1
+          match shiftText r plus minus with
+          | some r1 =>
+            let (p1, acc1) := rawFactors p (r1.splitOn "*") acc
+            parseFactors p1 ws acc1
+          | none => .error ("refused: the size " ++ w ++ " where " ++ u ++ " is " ++ r)
         | none =>
-          let (p1, i) := internSym p w
+          let (p1, i) := internAtom p w
           parseFactors p1 ws (acc.1, i :: acc.2)
 
 def parseDim (p : Parsed) (w : String) : Except String (Parsed × Nat) :=
@@ -424,6 +483,20 @@ def addOp (p : Parsed) (name : String) (op : Op) : Parsed :=
     { names := names.push name, shapes := shapes.push s, nin := nin, ops := ops.push op,
       index := indexName index name i, syms := syms, monos := monos, out := out, pfx := pfx, consts := consts, aliases := aliases, emit := emit, wants := wants, declared := declared, ox := ox, subst := subst }
 
+/-- The code of dimension `d` plus and less a number. -/
+def shiftDim (p : Parsed) (d plus minus : Nat) : Except String (Parsed × Nat) :=
+  if !isSym d then
+    if d + plus ≥ minus then .ok (p, d + plus - minus) else .error "refused: more left out of an axis than it has"
+  else
+    match monoOf p d with
+    | (1, [x]) =>
+      match shiftText (p.syms.getD x "?") plus minus with
+      | some t =>
+        let (p1, i) := internAtom p t
+        .ok (internMono p1 (1, [i]))
+      | none => .error "refused: part of an axis whose size is a product"
+    | _ => .error "refused: part of an axis whose size is a product"
+
 /-- Value `a` at shape `s`: itself, or a new `expand` of it. -/
 def toShape (p : Parsed) (a : Nat) (s : Shape) : Parsed × Nat :=
   let sa := shpOf p.shapes a
@@ -489,6 +562,43 @@ def addBinary (p : Parsed) (name : String) (mk : Nat → Nat → Op) (a b : Nat)
     let (p2, b1) := toShape p1 b s
     pure (addOp p2 name (mk a1 b1))
 
+/-- `a` without the first `b` and the last `e` places of `axis`. -/
+def addCrop (p : Parsed) (name : String) (axis b e a : Nat) : Except String Parsed :=
+  let s := shpOf p.shapes a
+  if axis ≥ s.length then .error "refused: the axis is out of range"
+  else if b + e = 0 then .ok (addOp p name (.ident a))
+  else
+    let m := s.getD axis 0
+    match shiftDim p m 0 (b + e) with
+    | .error x => .error x
+    | .ok (p1, n) => .ok (addOp p1 name (.drop (s.take axis) m n b e (s.drop (axis + 1)) a))
+
+/-- `a` with `b` zeros before and `e` after its places along `axis`. -/
+def addPadZeros (p : Parsed) (name : String) (axis b e a : Nat) : Except String Parsed :=
+  let s := shpOf p.shapes a
+  if axis ≥ s.length then .error "refused: the axis is out of range"
+  else if b + e = 0 then .ok (addOp p name (.ident a))
+  else
+    let n := s.getD axis 0
+    match shiftDim p n (b + e) 0 with
+    | .error x => .error x
+    | .ok (p1, m) => .ok (addOp p1 name (.pad (s.take axis) m n b e (s.drop (axis + 1)) a))
+
+/-- `ones`, a vector of ones, with its first (or last, `atEnd`) `k` places set to zero. -/
+def hiddenTail (p : Parsed) (ones : Nat) (atEnd : Bool) (k : Nat) : Except String (Parsed × Nat) :=
+  if k = 0 then .ok (p, ones)
+  else
+    let b := if atEnd then 0 else k
+    let e := if atEnd then k else 0
+    match addCrop p "" 0 b e ones with
+    | .error x => .error x
+    | .ok p1 =>
+      match addPadZeros p1 "" 0 b e (p1.names.size - 1) with
+      | .error x => .error x
+      | .ok p2 =>
+        let i := p2.names.size - 1
+        .ok (p2, i)
+
 /-- A hidden elementwise instruction of two operands; its value's number comes back. -/
 def hiddenBinary (p : Parsed) (mk : Nat → Nat → Op) (a b : Nat) : Except String (Parsed × Nat) := do
   let p1 ← addBinary p "" mk a b
@@ -504,6 +614,26 @@ def hiddenReduce (p : Parsed) (mean : Bool) (axes : List Nat) (a : Nat) : Except
       let (p2, c) := addConst p1 ("recip:" ++ monoText p1.syms (axesMono p1 s axes 0).norm)
       hiddenBinary p2 .mul r c
     else pure (p1, r)
+
+/--
+Place `k` of `axis`, counted from the start or (`atEnd`) from the end, where the size of the axis may not be known;
+the axis is kept with size 1, or taken out. The place is singled out by a vector that is 1 there and 0 elsewhere, the
+difference of two vectors of ones with `k` and `k + 1` places cleared, and the axis is summed: there is no number for
+how much to pad on the other side, so this is not a crop.
+-/
+def addPick (p : Parsed) (name : String) (axis : Nat) (atEnd : Bool) (k : Nat) (takeOut : Bool) (a : Nat) :
+    Except String Parsed := do
+  let s := shpOf p.shapes a
+  if axis ≥ s.length then throw "refused: the axis is out of range"
+  let (p1, ones) := addHidden p (.ones [s.getD axis 0])
+  let (p2, from0) ← hiddenTail p1 ones atEnd k
+  let (p3, from1) ← hiddenTail p2 ones atEnd (k + 1)
+  let (p4, one) := addHidden p3 (.sub from0 from1)
+  let after := s.length - 1 - axis
+  let (p5, sel) := if after = 0 then (p4, one) else addHidden p4 (.unsqueeze (false :: List.replicate after true) one)
+  let (p6, m) ← hiddenBinary p5 .mul a sel
+  let (p7, r) ← hiddenReduce p6 false [axis] m
+  if takeOut then pure (addOp p7 name (.squeeze (maskAxes s.length [axis] 0) r)) else pure (addOp p7 name (.ident r))
 
 /-- `(x - mean) / sqrt (var + eps)`, as a hidden value; `mean` and `var` broadcast against `x`. -/
 def hiddenNormalize (p : Parsed) (eps : String) (x mean var : Nat) : Except String (Parsed × Nat) := do
@@ -908,6 +1038,18 @@ def addNode (p : Parsed) (name opName : String) (args : List Nat) : Except Strin
       | [kh, kw, sh, sw] => addPool p name isMax [kh, kw, sh, sw, 0, 0, 0, 0, 1, 1, 1] x
       | [kh, kw, sh, sw, pt, pl, pb, pr] => addPool p name isMax [kh, kw, sh, sw, pt, pl, pb, pr, 1, 1, 1] x
       | a => addPool p name isMax a x
+    | "Crop", [a] => do
+      match ← parseDims (attr.splitOn ",") with
+      | [axis, b, e] => addCrop p name axis b e a
+      | _ => throw ("bad attributes of " ++ opName)
+    | "PadZeros", [a] => do
+      match ← parseDims (attr.splitOn ",") with
+      | [axis, b, e] => addPadZeros p name axis b e a
+      | _ => throw ("bad attributes of " ++ opName)
+    | "Pick", [a] => do
+      match ← parseDims (attr.splitOn ",") with
+      | [axis, atEnd, k, takeOut] => addPick p name axis (atEnd = 1) k (takeOut = 1) a
+      | _ => throw ("bad attributes of " ++ opName)
     | "Squeeze", [a] => do
       let axes ← parseDims ((attr.splitOn ",").filter (fun w => w != ""))
       pure (addOp p name (.squeeze (maskAxes (shp a).length axes 0) a))
@@ -1150,6 +1292,10 @@ def opLine (consts : List String) (dn : Nat → String) (shp : Nat → Shape) (n
   | .reshape s s' a => reshapeLine dn nm out a s s'
   | .take _ n tb a => "take " ++ nm out ++ " " ++ nm a ++ " " ++ dn n ++ tableText tb
   | .put _ n tb a => "put " ++ nm out ++ " " ++ nm a ++ " " ++ dn n ++ tableText tb
+  | .drop bs _ _ b e _ a =>
+    "crop " ++ nm out ++ " " ++ nm a ++ " " ++ toString bs.length ++ " " ++ toString b ++ " " ++ toString e
+  | .pad bs _ _ b e _ a =>
+    "pad " ++ nm out ++ " " ++ nm a ++ " " ++ toString bs.length ++ " " ++ toString b ++ " " ++ toString e
   | .rmax sa t a =>
     "rmax " ++ nm out ++ " " ++ nm a ++ " 0" ++ dimsText dn sa ++ " /" ++ dimsText dn t
   | .rmaxsel sa t a y =>

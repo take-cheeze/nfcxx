@@ -496,6 +496,17 @@ def emitOp (c : EmCtx) (e : Em) (k : Nat) (op : Op) : Except String Em :=
   | .logsoftmax sa t a => .ok (e.node "LogSoftmax" out [nm a] ("axis=" ++ toString (firstDiff sa t 0)))
   | .take _ _ tb a => .ok (emTake e out (nm a) tb)
   | .put _ n tb a => .ok (emPut e out (nm a) n tb)
+  | .drop bs _ _ b l _ a =>
+    let (e1, starts) := e.vector [toString b]
+    let (e2, ends) := e1.vector [if l = 0 then "9223372036854775807" else "-" ++ toString l]
+    let (e3, axes) := e2.vector [toString bs.length]
+    .ok (e3.node "Slice" out [nm a, starts, ends, axes] "")
+  | .pad bs _ _ b l post a =>
+    let zerosBefore := replicateStr bs.length "0" []
+    let zerosAfter := replicateStr post.length "0" []
+    let (e1, pads) :=
+      e.vector (zerosBefore ++ toString b :: zerosAfter ++ zerosBefore ++ toString l :: zerosAfter)
+    .ok (e1.node "Pad" out [nm a, pads] "")
   | .rmax sa t a =>
     let axes := reducedAxes sa t 0 []
     if axes.isEmpty then .ok (e.node "Identity" out [nm a] "")
@@ -593,7 +604,7 @@ def analyzeOnce (lines : List String) (subst : List (String × String)) : Except
       | some out =>
         if p.names.any (fun n => n.startsWith p.pfx) then
           .error ("a tensor name starts with the prefix " ++ p.pfx)
-        else if !(wfProgS symBase (fun n => p.monos.getD (n - symBase) (0, [])) shp ops p.nin) then
+        else if !(wfProgS symBase (fun n => p.monos.getD (n - symBase) (0, [])) (shiftOf p.syms) shp ops p.nin) then
           .error "refused: an operand's shape does not fit its node"
         else
           let st := backward shp p.nin ops out
@@ -605,18 +616,38 @@ def hasLine : List String → String → Bool
   | [], _ => false
   | l :: ls, w => if l == w then true else hasLine ls w
 
-def hasWord : List String → String → Bool
-  | [], _ => false
-  | l :: ls, w => if l == w then true else hasWord ls w
-
-def replaceWord : List String → String → String → List String → List String
-  | [], _, _, acc => acc.reverse
-  | w :: ws, v, t, acc => replaceWord ws v t ((if w == v then t else w) :: acc)
+/-- The factors `ws` with the size `v` read as `t` (and `v-1` as `t` less 1). -/
+def replaceSize : List String → String → String → List String → Option (List String)
+  | [], _, _, acc => some acc.reverse
+  | w :: ws, v, t, acc =>
+    let (u, plus, minus) := atomOf w
+    if u == v then
+      match shiftText t plus minus with
+      | some t1 => replaceSize ws v t (t1 :: acc)
+      | none => none
+    else replaceSize ws v t (w :: acc)
 
 /-- `subst` with `v` read as `t` from here on, in the right-hand sides it already has too. -/
-def bindSize : List (String × String) → String → String → List (String × String) → List (String × String)
-  | [], v, t, acc => (v, t) :: acc.reverse
-  | (a, r) :: rest, v, t, acc => bindSize rest v t ((a, "*".intercalate (replaceWord (r.splitOn "*") v t [])) :: acc)
+def bindSize : List (String × String) → String → String → List (String × String) → Option (List (String × String))
+  | [], v, t, acc => some ((v, t) :: acc.reverse)
+  | (a, r) :: rest, v, t, acc =>
+    match replaceSize (r.splitOn "*") v t [] with
+    | some ws => bindSize rest v t ((a, "*".intercalate ws) :: acc)
+    | none => none
+
+/-- Whether size `v` is one of the factors, itself or plus or less a number. -/
+def hasSize : List String → String → Bool
+  | [], _ => false
+  | w :: ws, v => if (atomOf w).1 == v then true else hasSize ws v
+
+/-- `v` (one name, perhaps plus or less a number) made equal to `t`, when `t` does not mention it. -/
+def solveOne (subst : List (String × String)) (v t : String) : Option (List (String × String)) :=
+  let (u, plus, minus) := atomOf v
+  if hasSize (t.splitOn "*") u then none
+  else
+    match shiftText t minus plus with
+    | some t1 => bindSize subst u t1 []
+    | none => none
 
 def isSizeName (w : String) : Bool :=
   match w.toNat? with
@@ -629,9 +660,10 @@ from here on. A symbol gives way to a number, and of two symbols the second to t
 product against another, has no such reading and stays refused.
 -/
 def solveSizes (subst : List (String × String)) (ta tb : String) : Option (List (String × String)) :=
-  if isSizeName tb && !(hasWord (ta.splitOn "*") tb) then some (bindSize subst tb ta [])
-  else if isSizeName ta && !(hasWord (tb.splitOn "*") ta) then some (bindSize subst ta tb [])
-  else none
+  let first := if isSizeName tb then solveOne subst tb ta else none
+  match first with
+  | some s => some s
+  | none => if isSizeName ta then solveOne subst ta tb else none
 
 /--
 Read, check and differentiate; where two sizes that must agree are not known to, and the program has a `unify` line,

@@ -799,6 +799,22 @@ product, a declared shape against the worked-out one, the kept axes of a `Concat
 of two symbols the second to the first; `N` against `2*N`, or one product against another, has no such reading and
 stays refused. Cases: `unify_*.txt`, `err_unify_*.txt`.
 
-Not done, and why: sums of sizes (`N+1`). Every op that makes one -- `Concat`, `Pad`, a convolution's output --
-has a gradient that is an index table along that axis, which needs numbers; so a sum could be written down and
-still not used. That needs gradients without tables (`Slice`/`Pad`/`ConvTranspose` in the emitted graph) first.
+## The ends of an axis whose size is not known (2026-12-23)
+
+`logits[:, :-1]` with a symbolic length was refused: the gradient of a slice was an index table, which needs numbers.
+Two instructions now do without one, `drop` (leave out the first `b` and last `e` places of an axis) and its adjoint
+`pad` (zeros in their place). `dot_drop1` is the whole argument, one sum split in three, and it asks nothing of the
+size. They are printed as ONNX `Slice` and `Pad` with constant bounds, and used along a symbolic axis only: a slice
+of a known size still goes through a table, so no static answer changed.
+
+- **Sizes.** What is left of `L` is written `L-1`, also accepted in a shape. In the shape check a size is another one
+  plus and less a number (`Shift`, `moreBy`), and `backward_correct_sym` holds for the runs in which it is
+  (`ShiftsHold`: `L` is at least 1). No polynomials: a sum of two unknown sizes still cannot be written.
+- **One place** (`x[:, 0]`, `x[:, -1]`, `Pick`): how much to pad on the far side is not a number, so the place is
+  singled out by a vector that is 1 there, the difference of two padded vectors of ones, and the axis is summed.
+- **Names that say nothing.** Shape inference makes a name up for such a size (`unk__0`). A name no input of the slice
+  has is read as what the program works out there (`translateOpen`); a name an input has is a claim, and is checked.
+- **Still refused:** more than one place from one end (`x[:, -3:]`), steps, a `Concat` along the axis, and windows.
+
+Cases: `sym_next_token`, `sym_pick_first_last`, `sym_pad_slice`, `sym_made_up_name`, `unify_shifted`,
+`err_sym_slice_fixed`.

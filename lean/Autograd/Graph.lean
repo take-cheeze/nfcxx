@@ -64,6 +64,13 @@ inductive Op where
   | take (bs : Shape) (n : Nat) (tb : List (Option Nat)) (a : Nat)
   /-- The adjoint of `take`: entry `j` of the source is added into entry `tb[j]` of the result. -/
   | put (bs : Shape) (n : Nat) (tb : List (Option Nat)) (a : Nat)
+  /--
+  Leave out the first `b` and the last `e` places of the axis after `bs`, of size `m`; `n` are left (`Slice`). No
+  table, so `m` and `n` may be sizes only known when the program runs.
+  -/
+  | drop (bs : Shape) (m n b e : Nat) (post : Shape) (a : Nat)
+  /-- The adjoint of `drop`: `b` zeros before and `e` after the `n` places of that axis (`Pad`). -/
+  | pad (bs : Shape) (m n b e : Nat) (post : Shape) (a : Nat)
   /-- The maximum along the axes where `sa` is 1 and `t` is not; those axes are kept. -/
   | rmax (sa t : Shape) (a : Nat)
   /-- Where `a` attains that maximum: 1 there, 0 elsewhere. `y` is the value holding the maximum. -/
@@ -83,7 +90,8 @@ def Op.args : Op → List Nat
   | .add a b | .sub a b | .mul a b | .div a b | .matmul _ a b | .bmatmul _ _ _ _ a b | .rmaxsel _ _ a b => [a, b]
   | .neg a | .ident a | .exp a | .tanh a | .sigmoid a | .relu a | .sign a | .transpose a | .recip a | .sqrt a | .log a
   | .expand _ _ _ a | .sumTo _ _ _ a | .squeeze _ a | .unsqueeze _ a | .softmax _ _ a | .logsoftmax _ _ a
-  | .btranspose _ _ _ a | .reshape _ _ a | .take _ _ _ a | .put _ _ _ a | .rmax _ _ a | .abs a | .erf _ a | .softplus a
+  | .btranspose _ _ _ a | .reshape _ _ a | .take _ _ _ a | .put _ _ _ a
+  | .drop _ _ _ _ _ _ a | .pad _ _ _ _ _ _ a | .rmax _ _ a | .abs a | .erf _ a | .softplus a
   | .scale _ a | .shift _ a => [a]
   | .ones _ | .konst _ _ => []
 
@@ -144,6 +152,8 @@ def evalOp (F : Fns R) (env : Nat → T R) : Op → T R
   | .reshape s s' a => treshape s s' (env a)
   | .take bs _ tb a => ttake bs tb (env a)
   | .put bs _ tb a => tput bs tb (env a)
+  | .drop bs _ _ b _ _ a => tdrop bs b (env a)
+  | .pad bs _ n b _ _ a => tpad bs b n (env a)
   | .rmax sa t a => F.rmax sa t (env a)
   | .rmaxsel sa t a _ => F.rmaxsel sa t (env a)
   | .abs a => tmap F.abs (env a)
@@ -200,6 +210,8 @@ def tanOp (F : Fns R) (env denv : Nat → T R) : Op → T R
   | .reshape s s' a => treshape s s' (denv a)
   | .take bs _ tb a => ttake bs tb (denv a)
   | .put bs _ tb a => tput bs tb (denv a)
+  | .drop bs _ _ b _ _ a => tdrop bs b (denv a)
+  | .pad bs _ n b _ _ a => tpad bs b n (denv a)
   | .rmax sa t a => tsumTo [] sa t (tmul (F.rmaxsel sa t (env a)) (denv a))
   | .rmaxsel _ _ _ _ => tzero
   | .abs a => tmul (tmap F.sign (env a)) (denv a)
@@ -249,6 +261,10 @@ def opOk (shp : Nat → Shape) (n : Nat) : Op → Bool
     decide (a < n) && decide (shp a = bs ++ [k]) && decide (shp n = bs ++ [tb.length]) && tableOk k tb
   | .put bs k tb a =>
     decide (a < n) && decide (shp a = bs ++ [tb.length]) && decide (shp n = bs ++ [k]) && tableOk k tb
+  | .drop bs m k b e post a =>
+    decide (a < n) && decide (shp a = bs ++ m :: post) && decide (shp n = bs ++ k :: post) && decide (m = b + k + e)
+  | .pad bs m k b e post a =>
+    decide (a < n) && decide (shp a = bs ++ k :: post) && decide (shp n = bs ++ m :: post) && decide (m = b + k + e)
   | .matmul k a b =>
     decide (a < n) && decide (b < n) &&
       (match shp n with
@@ -481,6 +497,12 @@ def vjp (shp : Nat → Shape) (k : Nat) (st : St) (g : Nat) : Op → St
     accum st1 a st.next
   | .put bs n tb a =>
     let st1 := push st (.take bs n tb g)
+    accum st1 a st.next
+  | .drop bs m n b e post a =>
+    let st1 := push st (.pad bs m n b e post g)
+    accum st1 a st.next
+  | .pad bs m n b e post a =>
+    let st1 := push st (.drop bs m n b e post g)
     accum st1 a st.next
   | .rmax sa t a =>
     let st1 := push st (.rmaxsel sa t a k)
