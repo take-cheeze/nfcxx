@@ -130,8 +130,9 @@ State's life.
 
 A pattern is compiled to a small program for a backtracking matcher with an explicit backtrack stack (only a lookaround
 nests a run), so a long match does not use the C stack. A lookbehind is compiled right to left. `RegExp.prototype.exec` and
-the flag getters are native; `test`, `flags`, `toString` and the `Symbol.match` / `matchAll` / `replace` / `search` /
-`split` methods are the specification's algorithms in the prelude, and the String methods dispatch to them.
+`test` and the flag getters are native; `flags`, `toString` and the `Symbol.match` / `matchAll` / `replace` / `search` /
+`split` methods are the specification's algorithms in the prelude (with a native way for the usual case, `PRISTINE`
+below), and the String methods dispatch to them.
 
 `\p{...}` takes its code points from **naraku** (`3rd/naraku`, Unicode 18): `-DNFCAST_JS_NARAKU -I 3rd/naraku` compiles
 naraku's generated tables into `nfcast_js_unicode.cpp` (with them come the strings of `\p{RGI_Emoji}` and the like, the case
@@ -174,7 +175,9 @@ A plain switch-dispatched interpreter, with these shortcuts (each named in the s
   formula evaluated again is only run.
 - `REGEX_CACHE`: one compiled program per pattern and flags, so a literal in a loop is compiled once; `FIRST_SET`: a
   search skips the positions where the pattern cannot start; `PRISTINE`: for a RegExp object nobody has changed,
-  `match` and `replace` collect their matches in one native call.
+  `match`, `replace`, `split`, `search` and `test` run in one native call each. `SPAN`: a loop over one character
+  (`\d+`, `[^>]*`, `.*?`) is one instruction that scans ahead and gives characters back by position, not at all when what
+  follows can never match one of them.
 
 On 18 micro-benchmarks (calls, loops, properties, arrays, strings, JSON, regular expressions, typed arrays, `eval`) it is
 1.1 times slower than the quickjs-ng that rpg-maker-clone pins as a geometric mean, and 1.3 times leaving out the repeated

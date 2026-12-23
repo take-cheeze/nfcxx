@@ -5,6 +5,7 @@
 #     (tests/nfcast-js/regen.sh). Each program runs twice: as is, and collecting at every safe point (NFCAST_JS_GC_STRESS=1),
 #     which must not change the output
 #   - the same for tests/nfcast-js/modules/main.mjs, run as a module
+#   - tests/nfcast-js/once/*.js: the same comparison, run once (too long to collect at every safe point)
 #   - the same for tests/nfcast-js/newer/after_reference.js: built-ins that Node.js does not have yet, its output checked by hand
 #   - host.cpp checks the host API: natives, host objects, calls into JavaScript and back, errors, pinned values
 #   NFCAST_JS_SANITIZE=1   builds with -fsanitize=address,undefined
@@ -62,6 +63,11 @@ if [ -f "$naraku" ] && [ "${NFCAST_JS_NARAKU:-1}" = 1 ]; then  # what needs nara
     fi
   done
 fi
+for js in tests/nfcast-js/once/*.js; do  # large tables of cases, equal to Node.js too, without the collecting run
+  name=$(basename "$js" .js)
+  if "$tmp/driver" "$js" 2>&1 | cmp -s - "tests/nfcast-js/once/$name.out"; then echo "ok   nfcast-js $name"
+  else echo "FAIL nfcast-js $name"; "$tmp/driver" "$js" 2>&1 | diff "tests/nfcast-js/once/$name.out" - | head -10; fail=1; fi
+done
 for stress in 0 1; do  # built-ins the reference Node.js does not have yet: an output checked by hand
   if ! (cd tests/nfcast-js/newer && NFCAST_JS_GC_STRESS=$stress "$tmp/driver" after_reference.js > "$tmp/newer.$stress.out" 2> "$tmp/newer.$stress.err") ||
      ! cmp -s "$tmp/newer.$stress.out" tests/nfcast-js/newer/after_reference.out; then

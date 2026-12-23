@@ -270,7 +270,10 @@ void StateImpl::free_obj(GcObj* o) {
     case G_CELL: delete static_cast<Cell*>(o); break;
     case G_ACC: delete static_cast<Accessor*>(o); break;
     case G_BIGINT: delete static_cast<BigIntObj*>(o); break;
-    case G_CODE: delete static_cast<FuncProto*>(o); break;
+    case G_CODE:
+      for (auto& e : static_cast<FuncProto*>(o)->regexes) regex_free(e.second);
+      delete static_cast<FuncProto*>(o);
+      break;
     default: {
       Object* b = static_cast<Object*>(o);
       delete b->index;

@@ -268,6 +268,7 @@ struct UpvalDesc {
   int index;
 };
 
+struct RegexProg;
 struct FuncProto : GcObj {
   std::vector<Ins> code;
   std::vector<int> lines;  // per instruction
@@ -295,6 +296,7 @@ struct FuncProto : GcObj {
     std::vector<int> param_names;  // a site in a parameter's default: the names a `var` of the eval may not take
   };
   std::vector<EvalSite> eval_sites;
+  std::unordered_map<int, RegexProg*> regexes;  // by instruction: the programs of the regular expression literals that ran
   Str* name = nullptr;
   std::shared_ptr<std::string> filename;
   std::shared_ptr<std::string> referrer;  // the file an import() in this code is relative to (an eval's code: its caller's)
@@ -345,8 +347,7 @@ void regex_free(RegexProg* p);
 int regex_groups(const RegexProg* p);  // with group 0
 const std::vector<std::pair<std::u16string, int>>& regex_names(const RegexProg* p);
 // A match starting exactly at AT: CAPS gets each group's start and end (-1: it did not take part).
-bool regex_match(const RegexProg* p, const std::u16string& s, std::size_t at, std::vector<int>& caps);
-bool regex_search(const RegexProg* p, const std::u16string& s, std::size_t from, bool sticky, std::vector<int>& caps);
+bool regex_search(RegexProg* p, const std::u16string& s, std::size_t from, bool sticky, std::vector<int>& caps);
 
 struct ArrayBufferObj : Object {
   std::vector<std::uint8_t> bytes;
@@ -537,7 +538,12 @@ struct StateImpl {
   std::unordered_map<std::u16string, RegexProg*> regex_cache;
   RegexProg* regex_cached(const std::u16string& pattern, const std::u16string& flags, std::string& err);
   void regex_cache_clear();
-  std::vector<std::pair<Str*, GcObj*>> rx_orig;  // see PRISTINE (nfcast_js_regex.cpp)
+  struct RxWatch {
+    Str* key;
+    GcObj* fn;
+    std::uint32_t at;  // where the property is in RegExp.prototype's list
+  };
+  std::vector<RxWatch> rx_orig;  // see PRISTINE (nfcast_js_regex.cpp)
   Function* new_function(std::uint8_t kind);
   Function* new_native(const char* name, NativeFn fn, int length, void* data = nullptr);
   Function* new_closure(FuncProto* p);
@@ -692,7 +698,7 @@ struct StateImpl {
   void run_jobs();
   RegexObj* new_regex(Object* proto);
   // A regular expression literal's value (false with the SyntaxError pending).
-  bool regex_literal(Str* pattern, Str* flags, Value& out);
+  bool regex_literal(Str* pattern, Str* flags, RegexProg*& known, Value& out);
   Value iter_result(Value v, bool done);
   // ORDINARY skips a Symbol.hasInstance method (it is what the default one runs).
   bool instance_of(Value v, Value ctor, bool& out, bool ordinary = false);
