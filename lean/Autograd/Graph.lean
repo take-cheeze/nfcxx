@@ -268,19 +268,37 @@ def wfProg (shp : Nat → Shape) : List Op → Nat → Bool
 /--
 The state of the backward sweep: `code` is the instructions emitted so far, `next` the number of the next value they
 define, and `adj j` the value holding the adjoint of value `j` accumulated so far (`none`: zero).
+
+The adjoints are kept as a list of (value, adjoint) pairs, the newest first, and `adj` looks a value up in it
+(`tabGet`). A function `Nat → Option Nat` updated with `upd` says the same thing (`setAdj_adj`), but as compiled code
+it is a chain of closures as long as the number of updates, and a lookup then needs a stack frame per update: too
+deep for a WebAssembly host once a graph has a few thousand nodes. The lookup of a list is a loop.
 -/
+def tabGet : List (Nat × Nat) → Nat → Option Nat
+  | [], _ => none
+  | (k, v) :: r, j => if j = k then some v else tabGet r j
+
 structure St where
   next : Nat
   code : List Op
-  adj : Nat → Option Nat
+  tab : List (Nat × Nat)
+
+/-- The value holding the adjoint of value `j`, if there is one yet. -/
+def St.adj (st : St) (j : Nat) : Option Nat := tabGet st.tab j
 
 /-- Emit one instruction. It defines value `st.next`. -/
 def push (st : St) (op : Op) : St :=
-  { next := st.next + 1, code := st.code ++ [op], adj := st.adj }
+  { next := st.next + 1, code := st.code ++ [op], tab := st.tab }
 
 /-- Make value `v` the adjoint of value `a`. -/
 def setAdj (st : St) (a v : Nat) : St :=
-  { next := st.next, code := st.code, adj := upd st.adj a (some v) }
+  { next := st.next, code := st.code, tab := (a, v) :: st.tab }
+
+theorem push_adj (st : St) (op : Op) : (push st op).adj = st.adj := rfl
+
+theorem setAdj_adj (st : St) (a v : Nat) : (setAdj st a v).adj = upd st.adj a (some v) := by
+  funext j
+  simp only [St.adj, setAdj, tabGet, upd]
 
 /-- Add value `c` to the adjoint of value `a`. -/
 def accum (st : St) (a c : Nat) : St :=
@@ -443,12 +461,50 @@ def bwd (shp : Nat → Shape) : List Op → Nat → St → St
   | op :: ops, n, st => stepBack shp n op (bwd shp ops (n + 1) st)
 
 /--
+`bwd` as a loop: over the program reversed, `k` one more than the number of the value the first instruction of the
+list defines. `bwd` itself returns through one stack frame per instruction, which a long program cannot afford where
+the stack is small (WebAssembly); `bwd_eq_bwdTR` below proves the two equal, and its `@[csimp]` makes compiled code
+run this one. What is proved about `bwd` is thereby proved about the code that runs.
+-/
+def bwdLoop (shp : Nat → Shape) : List Op → Nat → St → St
+  | [], _, st => st
+  | op :: rops, k, st => bwdLoop shp rops (k - 1) (stepBack shp (k - 1) op st)
+
+def bwdTR (shp : Nat → Shape) (ops : List Op) (n : Nat) (st : St) : St :=
+  bwdLoop shp ops.reverse (n + ops.length) st
+
+theorem bwdLoop_append (shp : Nat → Shape) (xs ys : List Op) (k : Nat) (st : St) :
+    bwdLoop shp (xs ++ ys) k st = bwdLoop shp ys (k - xs.length) (bwdLoop shp xs k st) := by
+  induction xs generalizing k st with
+  | nil => rfl
+  | cons x xs ih =>
+    show bwdLoop shp (xs ++ ys) (k - 1) _ = bwdLoop shp ys (k - (xs.length + 1)) (bwdLoop shp xs (k - 1) _)
+    rw [ih, Nat.sub_sub, Nat.add_comm 1]
+
+theorem bwd_eq_bwdLoop (shp : Nat → Shape) (ops : List Op) (n : Nat) (st : St) :
+    bwd shp ops n st = bwdLoop shp ops.reverse (n + ops.length) st := by
+  induction ops generalizing n with
+  | nil => rfl
+  | cons op ops ih =>
+    show stepBack shp n op (bwd shp ops (n + 1) st) = bwdLoop shp (op :: ops).reverse (n + (ops.length + 1)) st
+    rw [ih, List.reverse_cons, bwdLoop_append, List.length_reverse]
+    have e1 : n + (ops.length + 1) = n + 1 + ops.length := by
+      rw [Nat.add_assoc, Nat.add_comm ops.length 1]
+    have e2 : n + 1 + ops.length - ops.length = n + 1 := Nat.add_sub_cancel _ _
+    rw [e1, e2]
+    rfl
+
+@[csimp] theorem bwd_eq_bwdTR : @bwd = @bwdTR := by
+  funext shp ops n st
+  exact bwd_eq_bwdLoop shp ops n st
+
+/--
 Differentiate value `out` of the program `ops` over `nin` inputs. With `N = nin + ops.length`, value `N` is the seed
 (the adjoint of `out`, supplied by the caller), the emitted `code` defines the values from `N + 1` on, and `adj j` is
 the value holding the gradient of input `j`.
 -/
 def backward (shp : Nat → Shape) (nin : Nat) (ops : List Op) (out : Nat) : St :=
   let N := nin + ops.length
-  bwd shp ops nin { next := N + 1, code := [], adj := upd (fun _ => none) out (some N) }
+  bwd shp ops nin { next := N + 1, code := [], tab := [(out, N)] }
 
 end Nfcxx.Autograd

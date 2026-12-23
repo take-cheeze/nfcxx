@@ -686,5 +686,26 @@ start in the container this was written in). It has not been compiled for macOS:
 Linux, but that is all that can be said. `tests/lean-pathb/autograd/run.sh` does the native builds always, the
 Windows cross-build when `x86_64-w64-mingw32-gcc` is there, and the wasm32 run when `WASI_SDK_PATH` and node are.
 
-Without a thread the call's depth is the caller's stack. The lowered code recurses where the Lean source does (a
-`List.map` is one frame per element), so a WebAssembly host should give the module a large stack.
+### Depth without a thread
+
+Without a thread the call's depth is the caller's stack, and in WebAssembly that is the engine's call stack, about a
+megabyte and not ours to enlarge. The first run of the proved autograd inside Pyodide (Emscripten side module,
+loaded with `ctypes`) answered the 20 small cases and then took the interpreter down with "Maximum call stack size
+exceeded" on a CNN with 96x96 feature maps; natively that case needed between 4 and 8 MB. Four causes, each fixed at
+its source:
+
+- **`@[csimp]` was not applied.** The LCNF pipeline of Lean 4.14 does not apply it (the old code generator does), so
+  the exporter compiled the structurally recursive `List.map`: a frame per element. `Export.lean` now sends a call of
+  a constant with a `@[csimp]` replacement to the replacement (`csimpDecls`; `LEAN_PATHB_NOCSIMP=1` turns it off).
+  This is for every Lean program, not the autograd alone. The big CNN went from over 4 MB to under 128 kB.
+- **A function updated n times is n closures.** The adjoints were a `Nat → Option Nat` updated with `upd`; a lookup
+  then walks the chain with a frame per update. They are a list now (`St.tab`, `tabGet`), and `setAdj_adj` says the
+  lookup is the same function, so the proofs changed in three lines.
+- **`bwd` is a fold from the right.** `bwdLoop` is the same sweep over the reversed program, `bwd_eq_bwdTR` proves it
+  equal and is `@[csimp]`, so the compiled code is the loop while `backward_correct` stays a statement about `bwd`.
+- **The unproved walks of `Text.lean`** (`parseLines`, `parseTable`, `codeLines`, ...) built their results as
+  `x :: recursive call`; they use an accumulator now.
+
+`tests/lean-pathb/autograd/run.sh` holds the build without threads to a 256 kB stack for every case, a chain of 3000
+nodes and a table of 50000 entries. What is left is not depth but time: the adjoint lookup and `code ++ [op]` are
+linear, so a chain of 20000 nodes takes 85 s.

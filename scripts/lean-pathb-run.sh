@@ -50,8 +50,15 @@ if [ -z "$qbe" ] || [ ! -x "$qbe" ]; then
   exit 1
 fi
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/lean-pathb-run-XXXXXX")
-trap 'rm -rf "$work"' EXIT
+# LEANPATHB_WORK=DIR keeps the intermediate files (out.lcnf, out.ir, ...) there: function K of the lowered module is
+# the K-th `(fun NAME` of out.lcnf, counting from 0, which is how a `leanf_K` in a backtrace gets its Lean name.
+if [ -n "${LEANPATHB_WORK:-}" ]; then
+  work=$LEANPATHB_WORK
+  mkdir -p "$work"
+else
+  work=$(mktemp -d "${TMPDIR:-/tmp}/lean-pathb-run-XXXXXX")
+  trap 'rm -rf "$work"' EXIT
+fi
 
 if [ "${LEANPATHB_SKIP_LAKE:-0}" != 1 ]; then
   (cd "$root/lean" && lake build LeanPathB >/dev/null)

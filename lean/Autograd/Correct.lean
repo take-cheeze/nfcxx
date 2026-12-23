@@ -254,7 +254,7 @@ theorem setAdj_wf {st : St} (h : WfSt c st) {a v : Nat} (hv : v < st.next) : WfS
   next_eq := h.next_eq
   adj_lt := by
     intro j x hj
-    simp only [setAdj] at hj
+    rw [setAdj_adj] at hj
     show x < st.next
     by_cases hja : j = a
     · rw [hja, upd_same] at hj
@@ -269,10 +269,10 @@ theorem setAdj_A (st : St) (a v : Nat) : A c (setAdj st a v) = upd (A c st) a (B
   funext j
   by_cases hja : j = a
   · rw [hja, upd_same]
-    simp only [A, setAdj, upd_same]
+    simp only [A, setAdj_adj, upd_same]
     rfl
   · rw [upd_ne _ _ hja]
-    simp only [A, setAdj, upd_ne _ _ hja]
+    simp only [A, setAdj_adj, upd_ne _ _ hja]
     rfl
 
 theorem accum_step {st : St} (h : WfSt c st) {a cv k : Nat} (hc : cv < st.next) (ha : a < k) :
@@ -967,7 +967,7 @@ theorem backward_correct (F : Fns R) (shp : Nat → Shape) (nin : Nat) (ops : Li
     { F := F, shp := shp, N := nin + ops.length, E := run F ops nin env,
       D := runT F ops nin env denv, seed := seed }
   let st0 : St :=
-    { next := nin + ops.length + 1, code := [], adj := upd (fun _ => none) out (some (nin + ops.length)) }
+    { next := nin + ops.length + 1, code := [], tab := [(out, nin + ops.length)] }
   have w0 : WfSt c st0 := by
     refine ⟨rfl, ?_⟩
     intro j a hj

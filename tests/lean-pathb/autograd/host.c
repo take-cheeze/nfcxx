@@ -11,7 +11,7 @@ int main(int argc, char **argv) {
   for (int i = 1; i < argc; i++) {
     FILE *f = fopen(argv[i], "rb");
     if (!f) { perror(argv[i]); return 2; }
-    static char buf[1 << 16];
+    static char buf[1 << 22];
     size_t n = fread(buf, 1, sizeof buf, f);
     fclose(f);
     size_t len = 0;

@@ -226,14 +226,15 @@ def addConst (p : Parsed) (desc : String) : Parsed × Nat :=
   | some i => addHidden p (.konst i [])
   | none => addHidden { p with consts := p.consts ++ [desc] } (.konst p.consts.length [])
 
-def parseDims : List String → Except String Shape
-  | [] => pure []
-  | d :: ds =>
+/- Loops, with the result collected in reverse: a table has an entry per element of a tensor. -/
+def parseDimsAux : List String → Shape → Except String Shape
+  | [], acc => .ok acc.reverse
+  | d :: ds, acc =>
     match d.toNat? with
-    | some n => do
-      let rest ← parseDims ds
-      pure (n :: rest)
-    | none => throw ("bad dimension " ++ d)
+    | some n => parseDimsAux ds (n :: acc)
+    | none => .error ("bad dimension " ++ d)
+
+def parseDims (ds : List String) : Except String Shape := parseDimsAux ds []
 
 def lookupAll (names : List String) : List String → Except String (List Nat)
   | [] => pure []
@@ -488,18 +489,16 @@ def addReduceExtreme (p : Parsed) (name : String) (isMax keep : Bool) (axes : Li
       pure { p4 with aliases := (m, q, false) :: (q, p4.names.length - 1, true) :: p4.aliases }
 
 /-- An index table: numbers, with `-` where there is no index. -/
-def parseTable : List String → Except String (List (Option Nat))
-  | [] => pure []
-  | w :: ws =>
-    if w == "-" then do
-      let rest ← parseTable ws
-      pure (none :: rest)
+def parseTableAux : List String → List (Option Nat) → Except String (List (Option Nat))
+  | [], acc => .ok acc.reverse
+  | w :: ws, acc =>
+    if w == "-" then parseTableAux ws (none :: acc)
     else
       match w.toNat? with
-      | some n => do
-        let rest ← parseTable ws
-        pure (some n :: rest)
-      | none => throw ("bad table entry " ++ w)
+      | some n => parseTableAux ws (some n :: acc)
+      | none => .error ("bad table entry " ++ w)
+
+def parseTable (ws : List String) : Except String (List (Option Nat)) := parseTableAux ws []
 
 /-- `A' · B'`, with the transposes `Gemm` asks for. -/
 def addGemmProduct (p : Parsed) (name : String) (tA tB : Bool) (a b : Nat) : Except String Parsed :=
@@ -754,9 +753,11 @@ def parseLine (p : Parsed) (line : String) : Except String Parsed :=
 
 def parseLines (p : Parsed) : List String → Except String Parsed
   | [] => pure p
-  | l :: ls => do
-    let p' ← parseLine p l
-    parseLines p' ls
+  | l :: ls =>
+    -- A match, not a bind: the call of itself is then the last thing done, and compiles to a loop.
+    match parseLine p l with
+    | .error e => .error e
+    | .ok p' => parseLines p' ls
 
 def dimsText (s : Shape) : String :=
   s.foldl (fun acc d => acc ++ " " ++ toString d) ""
@@ -840,9 +841,18 @@ def opLine (consts : List String) (shp : Nat → Shape) (nm : Nat → String) (o
   | .scale kid a => "scale " ++ nm out ++ " " ++ nm a ++ " " ++ consts.getD kid "?"
   | .shift kid a => "shift " ++ nm out ++ " " ++ nm a ++ " " ++ consts.getD kid "?"
 
-def codeLines (consts : List String) (shp : Nat → Shape) (nm : Nat → String) : List Op → Nat → List String
-  | [], _ => []
-  | op :: ops, n => opLine consts shp nm n op :: codeLines consts shp nm ops (n + 1)
+/-
+The walks over a whole program below collect into an accumulator and reverse it at the end, so that each compiles to
+a loop: written the direct way (`line :: rest of the walk`) they hold one stack frame per instruction, and a program
+of a few thousand instructions is then too deep for a host with a small stack (WebAssembly).
+-/
+def codeLinesAux (consts : List String) (shp : Nat → Shape) (nm : Nat → String) :
+    List Op → Nat → List String → List String
+  | [], _, acc => acc.reverse
+  | op :: ops, n, acc => codeLinesAux consts shp nm ops (n + 1) (opLine consts shp nm n op :: acc)
+
+def codeLines (consts : List String) (shp : Nat → Shape) (nm : Nat → String) (ops : List Op) (n : Nat) : List String :=
+  codeLinesAux consts shp nm ops n []
 
 /-- The shapes of the values `ops` define, after those in `shapes`. -/
 def codeShapes : List Shape → List Op → List Shape
@@ -850,9 +860,8 @@ def codeShapes : List Shape → List Op → List Shape
   | shapes, op :: ops => codeShapes (shapes ++ [shapeOf (shpOf shapes) op]) ops
 
 /-- Every value the instructions read. -/
-def readBy : List Op → List Nat
-  | [] => []
-  | op :: ops => op.args ++ readBy ops
+def readBy (ops : List Op) : List Nat :=
+  (ops.foldl (fun acc op => op.args.reverse ++ acc) []).reverse
 
 /--
 The added forward values (those without a name) the gradient needs, as lines. `ops` is the forward program reversed,
@@ -882,21 +891,28 @@ def hiddenNeed (p : Parsed) : List Op → Nat → List Nat → List Nat
       | none => hiddenNeed p ops (n - 1) (op.args ++ need)
     else hiddenNeed p ops (n - 1) need
 
-def gradLines (p : Parsed) (N : Nat) (adj : Nat → Option Nat) : List String → Nat → List String
-  | [], _ => []
-  | name :: names, j =>
+def gradLinesAux (p : Parsed) (N : Nat) (adj : Nat → Option Nat) : List String → Nat → List String → List String
+  | [], _, acc => acc.reverse
+  | name :: names, j, acc =>
     if j < p.nin then
-      (match adj j with
-       | some a => "grad " ++ name ++ " " ++ valName p N a
-       | none => "grad " ++ name ++ " -") :: gradLines p N adj names (j + 1)
-    else []
+      gradLinesAux p N adj names (j + 1)
+        ((match adj j with
+          | some a => "grad " ++ name ++ " " ++ valName p N a
+          | none => "grad " ++ name ++ " -") :: acc)
+    else acc.reverse
+
+def gradLines (p : Parsed) (N : Nat) (adj : Nat → Option Nat) (names : List String) (j : Nat) : List String :=
+  gradLinesAux p N adj names j []
 
 /-- The shape of each named node (the values from number `nin` on), for the caller to check its own against. -/
-def shapeLines (nin : Nat) : List String → List Shape → Nat → List String
-  | name :: names, s :: shapes, j =>
-    if j < nin || isAdded name then shapeLines nin names shapes (j + 1)
-    else ("shape " ++ name ++ dimsText s) :: shapeLines nin names shapes (j + 1)
-  | _, _, _ => []
+def shapeLinesAux (nin : Nat) : List String → List Shape → Nat → List String → List String
+  | name :: names, s :: shapes, j, acc =>
+    if j < nin || isAdded name then shapeLinesAux nin names shapes (j + 1) acc
+    else shapeLinesAux nin names shapes (j + 1) (("shape " ++ name ++ dimsText s) :: acc)
+  | _, _, _, acc => acc.reverse
+
+def shapeLines (nin : Nat) (names : List String) (shapes : List Shape) (j : Nat) : List String :=
+  shapeLinesAux nin names shapes j []
 
 /-- Read a forward program and print the instructions of its gradient. -/
 def differentiate (text : String) : Except String (List String) := do

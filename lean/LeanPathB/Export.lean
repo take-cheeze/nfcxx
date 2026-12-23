@@ -48,6 +48,7 @@ Lowering map (verified against `ppDecl'` on 4.14.0):
   box is only a fallback, so usage-based inference is sound by construction.
 -/
 import Lean.Compiler.LCNF.Main
+import Lean.Compiler.CSimpAttr
 import Lean.CoreM
 import Lean.Elab.Command
 
@@ -2695,6 +2696,31 @@ private def specializeBatch (keep : Array Name) (decls : Array Decl) : Array Dec
       if next.size == cur.size && all.size == cur.size then next else loop fuel next byKey'
   loop 8 decls {}
 
+/-- Calls of a constant with a `@[csimp]` replacement go to the replacement (`List.map` to `List.mapTR`), as Lean's
+own code generator has them. The LCNF pipeline of this toolchain does not apply the attribute, so without this the
+structurally recursive originals are compiled, one stack frame per list element: a list of 10^5 elements then needs
+megabytes of stack, which a WebAssembly host does not have. A replacement has the type of what it replaces, so the
+arguments stay as they are. -/
+private partial def csimpCode (m : Name → Option Name) : Code → Code
+  | .let d k =>
+    let d := match d.value with
+      | .const n us args => match m n with
+        | some n' => { d with value := .const n' us args }
+        | none => d
+      | _ => d
+    .let d (csimpCode m k)
+  | .fun d k => .fun { d with value := csimpCode m d.value } (csimpCode m k)
+  | .jp d k => .jp { d with value := csimpCode m d.value } (csimpCode m k)
+  | .cases c => .cases { c with alts := c.alts.map fun
+      | .alt ctor ps k => .alt ctor ps (csimpCode m k)
+      | .default k => .default (csimpCode m k) }
+  | c => c
+
+private def csimpDecls (decls : Array Decl) : CoreM (Array Decl) := do
+  if (← IO.getEnv "LEAN_PATHB_NOCSIMP").isSome then return decls
+  let map := (Lean.Compiler.CSimp.ext.getState (← getEnv)).map
+  return decls.map fun d => { d with value := csimpCode (fun n => map.find? n) d.value }
+
 /-- Compile declarations that take instance arguments, keeping those as ordinary parameters.
 
 `LCNF.compile` returns nothing for such a declaration: `toMono` deletes it as a template the specializer has used up.
@@ -2758,7 +2784,7 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
         fresh := fresh.push n
     todo := []
     if fresh.isEmpty then break
-    let raw ← LCNF.compile fresh
+    let raw ← csimpDecls (← LCNF.compile fresh)
     let mut rawNames : Std.HashSet Name := {}
     for d in raw do
       cache := cache.insert d.name d
@@ -2780,7 +2806,7 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
         -- (`Inhabited`) is not specialized anywhere. Compile it with its instances as parameters. A definition of
         -- this module gets the second export first, and this only if that still leaves it generic.
         if generic && (attempt != 0 || ((← getEnv).getModuleIdxFor? n).isSome) then
-          let kept ← try compileKeepInst #[n] catch _ => pure #[]
+          let kept ← try csimpDecls (← compileKeepInst #[n]) catch _ => pure #[]
           if kept.any (·.name == n) then
             decls := decls ++ kept
             continue

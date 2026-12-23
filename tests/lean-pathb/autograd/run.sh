@@ -34,6 +34,16 @@ case "$axioms" in
   *) echo "FAIL: backward_correct depends on unexpected axioms: $axioms"; fail=1 ;;
 esac
 
+# The compiled sweep is `bwdTR`, by the `@[csimp]` theorem that it equals the `bwd` the proof is about: that theorem
+# is checked the same way.
+printf 'import Autograd\n#print axioms Nfcxx.Autograd.bwd_eq_bwdTR\n' > "$work/Axioms2.lean"
+axioms=$(cd "$root/lean" && lake env lean "$work/Axioms2.lean" 2>&1)
+case "$axioms" in
+  *sorryAx*|*error*) echo "FAIL: bwd_eq_bwdTR: $axioms"; fail=1 ;;
+  *"depends on axioms: [propext, Quot.sound]"*|*"depends on axioms: [propext]"*|*"does not depend on any axioms"*) ;;
+  *) echo "FAIL: bwd_eq_bwdTR depends on unexpected axioms: $axioms"; fail=1 ;;
+esac
+
 export LEANPATHB_SKIP_LAKE=1
 self="$work/onnx_autograd"
 lib="$work/libonnx_autograd.so"
@@ -110,6 +120,33 @@ else
       echo "FAIL: the portable build ($variant) answers differently from the QBE build"; fail=1
     fi
   done
+  # Depth. Without a thread of its own the call runs on the host's stack, and a WebAssembly host has about a
+  # megabyte: the build must do every case, a chain of 3000 nodes and a table of 50000 entries in 256 kB. What it
+  # takes: `@[csimp]` replacements honoured by the exporter (List.map as a loop), the adjoints in a list, `bwd`
+  # compiled as its proved loop form, and the walks of Text.lean written with accumulators.
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$work" <<'PY'
+import sys
+lines = ["input x 4 4"]
+prev = "x"
+for i in range(3000):
+    lines.append("node t%d %s %s" % (i, "Tanh" if i % 2 else "Neg", prev))
+    prev = "t%d" % i
+open(sys.argv[1] + "/deep_chain.txt", "w").write("\n".join(lines + ["output " + prev, ""]))
+n = 50000
+table = ",".join("-" if i % 7 == 0 else str((i * 7919) % n) for i in range(n))
+open(sys.argv[1] + "/deep_table.txt", "w").write("input x %d\nnode t Index:%d|%s x\nnode u Tanh t\noutput u\n" % (n, n, table))
+PY
+    if [ "$( (ulimit -s 256; "$work/host-nothreads" $all_cases 2>&1) )" != "$want_all" ]; then
+      echo "FAIL: the build without threads does not do the cases in a 256 kB stack"; fail=1
+    fi
+    for f in deep_chain deep_table; do
+      if [ "$( (ulimit -s 256; "$work/host-nothreads" "$work/$f.txt" 2>&1) | md5sum)" != "$("$work/host" "$work/$f.txt" 2>&1 | md5sum)" ]; then
+        echo "FAIL: $f needs more than a 256 kB stack, or answers differently, in the build without threads"; fail=1
+      fi
+    done
+    [ "$fail" = 0 ] && echo "ok: the build without threads does the cases, 3000 nodes and a 50000-entry table in a 256 kB stack"
+  fi
   # Windows, when a cross compiler is here: the bundle has to compile and link to a DLL that needs the system only.
   if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
     if ! CC=x86_64-w64-mingw32-gcc CFLAGS="-Werror=implicit-function-declaration" LDFLAGS=-static \
