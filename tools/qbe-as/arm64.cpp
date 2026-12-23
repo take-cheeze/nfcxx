@@ -177,6 +177,7 @@ struct Modifier {
 } const modifiers[] = {
 	{"lo12", A_ADD_LO12, A_LD8_LO12}, {"got", 0, 0}, {"got_lo12", 0, A_GOT_LO12}, {"tprel_hi12", A_TPREL_HI12, 0},
 	{"tprel_lo12", A_TPREL_LO12, 0}, {"tprel_lo12_nc", A_TPREL_LO12_NC, 0}, {"gottprel", 0, 0}, {"gottprel_lo12", 0, A_GOTTPREL_LO12},
+	{"@pageoff", A_ADD_LO12, A_LD8_LO12}, {"@gotpageoff", 0, A_GOT_LO12}, {"@tlvppageoff", 0, R_TLVP_LO12}, // Mach-O's
 };
 
 struct Encoder {
@@ -193,6 +194,8 @@ struct Encoder {
 		bool hash = as.eat('#');
 		as.ws();
 		if (*as.p == ':') {
+			if (as.format == Format::MACHO)
+				refuse("a relocation of ELF");
 			as.p++;
 			std::string_view m = as.name();
 			if (*as.p != ':')
@@ -221,6 +224,21 @@ struct Encoder {
 			refuse("operand not supported");
 		x.k = IMM;
 		x.v = as.constant();
+	}
+
+	bool mach_symbol(Op &x, const char *from) { // sym@pageoff, whose name was read from there
+		if (as.format != Format::MACHO || *as.p != '@')
+			return false;
+		as.p = from;
+		uint8_t rel = 0;
+		x.sym = as.expr(&rel);
+		const char *n = rel == A_ADD_LO12 ? "@pageoff" : rel == A_GOT_LO12 ? "@gotpageoff" : rel == R_TLVP_LO12 ? "@tlvppageoff" : nullptr;
+		if (!n || !x.sym.add || x.sym.sub)
+			bad();
+		for (const Modifier &d : modifiers)
+			if (!strcmp(d.n, n))
+				x.mod = (uint8_t)(1 + (&d - modifiers));
+		return true;
 	}
 
 	bool at_immediate() {
@@ -262,7 +280,17 @@ struct Encoder {
 					bad();
 			} else {
 				Op i;
-				if (!parse_register(as.name(), i) || (i.k != X && i.k != W && i.k != XZR && i.k != WZR))
+				as.ws();
+				const char *from = as.p;
+				std::string_view w = as.name();
+				if (mach_symbol(x, from)) {
+					x.has_imm = true;
+					as.expect(']');
+					if (*as.p == '!')
+						bad();
+					return;
+				}
+				if (!parse_register(w, i) || (i.k != X && i.k != W && i.k != XZR && i.k != WZR))
 					refuse("index register expected");
 				x.index = i.k == W || i.k == WZR ? W : X;
 				x.ri = i.r;
@@ -342,9 +370,14 @@ struct Encoder {
 				immediate(x);
 				continue;
 			}
+			const char *from = as.p;
 			std::string_view w = as.name();
 			if (w.empty())
 				refuse("operand not supported");
+			if (mach_symbol(x, from)) {
+				x.k = SYMBOL;
+				continue;
+			}
 			if (parse_register(w, x)) {
 				if (x.k == LANE) {
 					if (*as.p != '[')
@@ -612,6 +645,7 @@ struct Encoder {
 		const Op &t = o[0], &m = o[1];
 		if (count < 2 || m.k != MEM)
 			bad();
+		predictable(t, m, m.pre || count == 3);
 		uint32_t w = (uint32_t)(size & 3) << 30 | (uint32_t)v << 26 | 0x38000000 | opc << 22 | rn(m) | t.r;
 		if (count == 3) { // post-index
 			if (unscaled || o[2].k != IMM || m.has_imm || m.index != NONE || m.pre || o[2].v < -256 || o[2].v > 255)
@@ -657,10 +691,20 @@ struct Encoder {
 		word(w | ((uint32_t)m.v & 0x1ff) << 12);
 	}
 
+	// what the architecture leaves open, which clang refuses
+	void predictable(const Op &t, const Op &m, bool writeback) {
+		if (as.clang() && writeback && zr(t) && t.r == m.r && m.r != 31)
+			refuse("the base register is written back and is an operand");
+	}
+
 	void pair(bool load) {
 		const Op &t = o[0], &m = o[2];
 		if (count < 3 || m.k != MEM || m.index != NONE || m.mod)
 			bad();
+		predictable(t, m, m.pre || count == 4);
+		predictable(o[1], m, m.pre || count == 4);
+		if (as.clang() && load && t.r == o[1].r)
+			refuse("one register loaded twice");
 		int size;
 		uint32_t w = 0;
 		if (zr(t) && zr(o[1]) && wide(t) == wide(o[1])) {
@@ -1049,6 +1093,8 @@ void Encoder::literal(uint32_t w, int size) {
 	as.ws();
 	if (*as.p != '=')
 		return branch(w | rd(), A_LIT19);
+	if (as.format == Format::MACHO)
+		refuse("literal not supported");
 	as.p++;
 	as.ws();
 	const char *from = as.p;
@@ -1124,6 +1170,13 @@ void Encoder::run() {
 			if (!type || !o[1].sym.add || o[1].sym.sub)
 				bad();
 			return word(0x90000000 | rd(), o[1].sym, type, true);
+		}
+		if (as.format == Format::MACHO && n == "adrp") {
+			uint8_t rel = 0;
+			o[1].sym = as.expr(&rel);
+			if ((rel != A_PAGE21 && rel != A_GOT_PAGE && rel != R_TLVP_PAGE) || !o[1].sym.add || o[1].sym.sub)
+				bad();
+			return word(0x90000000 | rd(), o[1].sym, rel, true);
 		}
 		return branch((n == "adr" ? 0x10000000 : 0x90000000) | rd(), type);
 	}
@@ -1427,6 +1480,8 @@ int arm64_dwarf_register(std::string_view n) {
 }
 
 void Asm::map(char state) {
+	if (format == Format::MACHO)
+		return;
 	if (cur->mapping == state)
 		return;
 	if (!cur->mapping && state == 'x' && (cur->here() || !cur->frags.empty()))
@@ -1463,13 +1518,18 @@ void Asm::drop_mappings() {
 void Asm::risc_place() {
 	if (cur->nobits())
 		refuse("code in a section with no contents");
+	if (format == Format::MACHO) {
+		if (!cur->exec())
+			refuse("code in a section that is not code");
+		cur->macho |= 0x400;
+	}
 	if (arch == Arch::RISCV64 && !cur->exec())
 		refuse("code in a section that is not code");
 	line_insn();
 	map('x');
 	if ((cur->here() - cur->code_base) % (rvc ? 2 : 4))
 		refuse("instruction at an address that is not aligned");
-	if (cur->align < 4 && arch == Arch::ARM64)
+	if (cur->align < 4 && arch == Arch::ARM64 && format != Format::MACHO)
 		cur->align = 4;
 }
 

@@ -46,6 +46,10 @@ struct qbeas::Sym {
 	int index = 0; // in .symtab
 	int group = 0; // the group section of a signature that nothing else defines
 	uint16_t coff_type = 0;
+	Sym *atom = nullptr; // Mach-O: what the linker moves it with
+	uint16_t desc = 0;   // the same
+	bool private_extern = false, named = false;
+	bool between = false; // between two atoms: clang's is the one or the other
 	uint8_t coff_class = 0;
 	bool local_name = false; // by the format's rule
 	bool temp() const { return name.empty() || local_name; }
@@ -105,6 +109,9 @@ struct Section {
 	bool after_data = false;
 	char mapping = 0;       // arm64, riscv64: what the last mapping symbol says, 'x' or 'd'
 	bool said_arch = false; // riscv64: the first $x names the architecture
+	uint32_t macho = 0;   // Mach-O: its type and attributes
+	uint64_t address = 0; // the same
+	std::vector<Sym *> atoms, last_labels; // the same; last_labels: those at one place that are in no atom's name
 	uint8_t comdat = 0; // COFF: the kind of selection
 	uint64_t code_base = 0; // arm64, riscv64: where the fixed bytes were last known to be 4-aligned
 	bool nobits() const { return type == 8; }
@@ -249,6 +256,7 @@ struct Asm {
 	void assign(Sym *s); // NAME = expression
 
 	Sym *sym(std::string_view name);
+	void place_atom(Sym *s);
 	Sym *mark(); // a symbol at the current position
 	Section *section(const std::string &name, const std::string &group, uint32_t type, uint64_t flags, uint32_t entsize);
 	void change(Section *s);
@@ -268,6 +276,7 @@ struct Asm {
 	void instruction(std::string_view name);
 	void branch(uint8_t op, bool call, int cc, Value v, uint8_t rel);
 	bool i386() const { return elf32(); }
+	bool clang() const { return format == Format::MACHO; }
 	static constexpr bool numeric_rip = false;
 	size_t place() const { return cur->data.size(); }
 
@@ -317,7 +326,18 @@ struct Asm {
 	void coff_reloc(Section &s, uint64_t at, Value v, int size, uint8_t type);
 	std::string write_coff();
 
+	// macho.cpp
+	bool subsections = false;    // .subsections_via_symbols
+	uint32_t macos = 11 << 16; // the oldest one it is for
+	Section *macho_section(const std::string &name, uint32_t flags);
+	const Sym *atom_at(const Section &s, uint32_t frag, uint64_t off) const;
+	bool macho_directive(std::string_view d);
+	void macho_layout();
+	void macho_reloc(Section &s, uint64_t at, Value v, int size, uint8_t type, bool pcrel);
+	std::string write_macho();
+
 	// dwarf.cpp
+	void write_macho_frames();
 	void cfi_directive(std::string_view d);
 	void file_directive();
 	void loc_directive();

@@ -268,6 +268,10 @@ void Asm::branch(uint8_t op, bool call, int cc, Value v, uint8_t rel) {
 	for (int k = 0; d->has_equ && d->equ.add && k < 100; k++)
 		d = d->equ.add;
 	bool defined = d->sec || d->has_equ || d->common;
+	if (format == Format::MACHO) {
+		v.c -= 4;
+		return fixup(v, 4, R_CALL, true);
+	}
 	if (elf32()) {
 		if (rel && defined)
 			refuse("@plt of a symbol defined here");
@@ -282,6 +286,11 @@ void Asm::branch(uint8_t op, bool call, int cc, Value v, uint8_t rel) {
 void Asm::instruction(std::string_view name) {
 	if (cur->nobits())
 		refuse("code in a section with no contents");
+	if (format == Format::MACHO) {
+		if (!cur->exec())
+			refuse("code in a section that is not code");
+		cur->macho |= 0x400;
+	}
 	line_insn();
 	cur->after_data = false;
 	TextEncoder e(*this, name);

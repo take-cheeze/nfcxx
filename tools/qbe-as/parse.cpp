@@ -34,7 +34,7 @@ Sym *Asm::sym(std::string_view n) {
 	if (r.second) {
 		syms.emplace_back();
 		syms.back().name = n;
-		syms.back().local_name = (n.size() > 1 && n[0] == '.' && n[1] == 'L') || (format != Format::ELF && !n.empty() && n[0] == 'L');
+		syms.back().local_name = (n.size() > 1 && n[0] == '.' && n[1] == 'L' && format != Format::MACHO) || (format != Format::ELF && !n.empty() && n[0] == 'L');
 		r.first->second = &syms.back();
 	}
 	return r.first->second;
@@ -46,6 +46,7 @@ Sym *Asm::mark() {
 	s->sec = cur;
 	s->off = cur->here();
 	s->frag = (uint32_t)cur->frags.size();
+	place_atom(s);
 	return s;
 }
 
@@ -57,6 +58,23 @@ void Asm::label(Sym *s) {
 	s->sec = cur;
 	s->off = cur->here();
 	s->frag = (uint32_t)cur->frags.size();
+	place_atom(s);
+}
+
+void Asm::place_atom(Sym *s) {
+	if (format != Format::MACHO)
+		return;
+	std::vector<Sym *> &l = cur->last_labels;
+	if (!l.empty() && (l[0]->off != s->off || l[0]->frag != s->frag))
+		l.clear();
+	if (!s->temp()) {
+		for (Sym *x : l)
+			x->between = true;
+		l.clear();
+		cur->atoms.push_back(s);
+	} else
+		l.push_back(s);
+	s->atom = cur->atoms.empty() ? nullptr : cur->atoms.back();
 }
 
 Section *Asm::section(const std::string &n, const std::string &group, uint32_t type, uint64_t flags, uint32_t entsize) {
@@ -154,6 +172,8 @@ void Asm::data_value(const Value &v, int size, uint8_t rel) {
 		map('d');
 	if (arch == Arch::RISCV64 && (rel || (size < 4 && v.add && !v.sub)))
 		refuse("relocation not supported in data");
+	if (rel == R_GOT_HERE && size == 4)
+		return fixup(v, size, R_GOT_HERE);
 	if (elf32() && (rel || (size == 8 && !v.constant())))
 		refuse("relocation not supported in data");
 	if (rel) {
@@ -178,6 +198,11 @@ void Asm::ws() {
 	for (;;) {
 		while (*p == ' ' || *p == '\t' || *p == '\r')
 			p++;
+		if (*p == ';' && format == Format::MACHO && arch == Arch::ARM64) { // a comment there
+			while (*p && *p != '\n')
+				p++;
+			return;
+		}
 		if (*p != '/')
 			return;
 		if (p[1] == '/' && arch == Arch::ARM64) {
@@ -320,6 +345,8 @@ struct Parser {
 			refuse("expression expected");
 		v.add = as.sym(n);
 		if (*as.p == '@') {
+			if (as.format == Format::MACHO)
+				return macho(v);
 			if (as.format != Format::ELF)
 				refuse("relocation not supported");
 			if (as.arch == Arch::ARM64)
@@ -348,6 +375,27 @@ struct Parser {
 			return v.add->equ;
 		v.add->used = true;
 		return v;
+	}
+
+	Value macho(Value v) {
+		as.p++;
+		std::string s;
+		for (; in_name(*as.p); as.p++)
+			s += (char)(*as.p | 0x20);
+		static const struct {
+			const char *n;
+			uint8_t r;
+			Arch arch;
+		} rels[] = {{"gotpcrel", R_GOTPCREL, Arch::X86_64}, {"tlvp", R_TLVP, Arch::X86_64}, {"page", A_PAGE21, Arch::ARM64}, {"pageoff", A_ADD_LO12, Arch::ARM64},
+		            {"gotpage", A_GOT_PAGE, Arch::ARM64}, {"gotpageoff", A_GOT_LO12, Arch::ARM64}, {"tlvppage", R_TLVP_PAGE, Arch::ARM64},
+		            {"tlvppageoff", R_TLVP_LO12, Arch::ARM64}, {"got", R_GOT_HERE, Arch::ARM64}};
+		for (auto &r : rels)
+			if (s == r.n && as.arch == r.arch && rel && !*rel) {
+				*rel = r.r;
+				v.add->used = true;
+				return v;
+			}
+		refuse("relocation not supported: @" + s);
 	}
 
 	Value number() {
@@ -449,6 +497,9 @@ struct Parser {
 				b.c = (int64_t)(0 - (uint64_t)b.c);
 			}
 			const bool code_moves = as.arch == Arch::RISCV64; // (the linker subtracts)
+			for (const Sym *x : {a.sub, b.sub}) // (clang has rules of its own for these)
+				if (x && as.clang() && (x->has_equ || (!x->sec && (a.add == x || b.add == x))))
+					refuse("difference of symbols not supported");
 			if (a.add && a.add == b.sub && !code_moves)
 				a.add = b.sub = nullptr;
 			if (a.sub && a.sub == b.add && !code_moves)
@@ -460,7 +511,7 @@ struct Parser {
 			if (b.sub)
 				a.sub = b.sub;
 			a.c = (int64_t)((uint64_t)a.c + (uint64_t)b.c);
-			if (a.add && a.sub && !code_moves && fixed(a.add) && fixed(a.sub) && a.add->sec == a.sub->sec && a.add->frag == a.sub->frag) {
+			if (a.add && a.sub && !code_moves && !(rel && *rel) && a.add->atom == a.sub->atom && fixed(a.add) && fixed(a.sub) && a.add->sec == a.sub->sec && a.add->frag == a.sub->frag) {
 				a.c += (int64_t)(a.add->off - a.sub->off);
 				a.add = a.sub = nullptr;
 			}
@@ -669,6 +720,8 @@ void Asm::assign(Sym *s) {
 
 void Asm::directive(std::string_view d) {
 	if (format == Format::COFF && coff_directive(d))
+		return;
+	if (format == Format::MACHO && macho_directive(d))
 		return;
 	if (d.substr(0, 5) == ".cfi_" && format == Format::COFF)
 		refuse("directive not supported: " + str(d));
@@ -949,9 +1002,13 @@ void Asm::run(const char *src) {
 	p = src;
 	rvc &= arch == Arch::RISCV64;
 	symtab.reserve(4096);
-	text = cur = section(".text", "", 1, 6, 0);
-	data = section(".data", "", 1, 3, 0);
-	bss = section(".bss", "", 8, 3, 0);
+	if (format == Format::MACHO)
+		text = cur = macho_section("__TEXT,__text", 0x80000000);
+	else {
+		text = cur = section(".text", "", 1, 6, 0);
+		data = section(".data", "", 1, 3, 0);
+		bss = section(".bss", "", 8, 3, 0);
+	}
 	if (arch == Arch::RISCV64)
 		text->align = rvc ? 2 : 4;
 	if (format == Format::COFF)

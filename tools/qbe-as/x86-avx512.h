@@ -618,6 +618,8 @@ template <class Out> struct VectorEncoder {
 			if (rm.mem() || (len != 64 && !(i.flags & F_SCALAR)) || !(i.flags & (uint32_t)(rounding == 4 ? F_SAE : F_ROUND)))
 				bad();
 		}
+		if (three && !evex)
+			e.uncommuted(i.map, o[1], rm);
 		if (i.shape == V_VM)
 			put(i.ext, r.num, rm, len, d, evex, size, i.op);
 		else
@@ -801,6 +803,8 @@ template <class Out> bool vector_instruction(Encoder<Out> &e, bool evex, int rou
 		evex = !(i.flags & (F_VEX | F_ONLYVEX));
 	else if (evex && (i.flags & F_ONLYVEX))
 		e.bad();
+	if ((evex || k) && e.as.clang())
+		refuse("AVX-512 for macOS"); // (where clang's choices differ)
 	VectorEncoder<Out>{e, i, rounding}.run(evex);
 	return true;
 }

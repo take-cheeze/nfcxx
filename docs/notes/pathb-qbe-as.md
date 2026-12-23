@@ -1,8 +1,8 @@
 # The assembler for QBE's output
 
 `tools/qbe-as` assembles what QBE (`amd64_sysv`, `i386`, `arm64`, `rv64`) and Path B write into an x86-64, i386, arm64 or riscv64 ELF object
-(`--arch=x86_64`, `--arch=i386`, `--arch=arm64`, `--arch=riscv64`; the host's by default), or an x86-64 COFF object for Windows
-(`--arch=x86_64 --format=coff`).
+(`--arch=x86_64`, `--arch=i386`, `--arch=arm64`, `--arch=riscv64`; the host's by default), an x86-64 COFF object for Windows
+(`--arch=x86_64 --format=coff`), or a Mach-O object for macOS (`--format=macho`, x86-64 and arm64).
 
 It is Path B's assembler for x86-64, arm64 (`PATHB_QBE_TARGET=arm64`, or an arm64 host), riscv64 (`rv64`) and `--i386` Linux objects: `scripts/pathb-cc.rb`
 runs it in place of `cc -c`. `scripts/setup-pathb.sh` builds it (`scripts/qbe-as.rb`, into `build/qbe-as`), else the first compile
@@ -70,6 +70,12 @@ For Windows (`coff.cpp`) the reference is MinGW's `as` 2.41. It takes `.section`
 `.pdata` and `.xdata`), `.secrel32`, `.rva`, `.comm` and `.lcomm`. Not: `.weak`, `.cfi_*`, `.loc`, debug sections, `@` operands, and a
 reference to a place inside another COMDAT section (GNU as adds the offset twice).
 
+For macOS (`macho.cpp`) the reference is the assembler in LLVM's clang 18, for macOS 11. It takes what QBE's Apple targets write: sections with their types,
+`@PAGE`, `@PAGEOFF`, `@GOTPAGE`, `@TLVPPAGE` and `@GOTPCREL` operands, `.subsections_via_symbols`, `.weak_definition`, `.comm`, `.zerofill`, and on
+arm64 `.cfi_*`, as compact unwind entries and `__eh_frame`. Not: ELF directives, `.cfi_*` on x86-64 (QBE has no exceptions there), `.loc`, literal
+pools, AVX-512, and an AVX form whose operands clang exchanges. `pathb-cc.rb` leaves the unit to `cc -c` when `MACOSX_DEPLOYMENT_TARGET` is set, as
+the object names the version. No such object has run on a Mac yet: they are the same as clang's, and `ld64.lld` links them to the same files.
+
 On every architecture it takes `.macro`, `.rept`, `.irp`, `.irpc`, `.exitm`, `.purgem` and the `.if` family (`macro.cpp`). Not: `.altmacro`,
 `.error`, `.ifeqs`, a `'` or a name with a dot in a macro, blanks beside an operator in a macro's argument, and `.exitm` in a `.rept`.
 
@@ -123,6 +129,10 @@ The parts for one architecture are `x86.cpp` and `x86-encode.h` (both x86 ones),
   resolved, unlike ELF's, and other references become the section's symbol and an offset, unless the target is undefined, common or in
   a COMDAT section. `/` begins a comment only at the start of a statement, sections are padded to their alignment, and the alignment of a
   `.comm` goes to the linker through `.drectve`.
+- Mach-O: only `L...` is a local name; `.L...` is a symbol. The linker moves atoms (what is between two symbols), so a local label
+  becomes its atom and an offset. In a section of literals or initializers, which has no atoms, it becomes an address, or a symbol once
+  a reference with an offset names it (and later references then name it too: `in_reloc`). A local label just before a symbol is refused: clang
+  gives it to the one or the other. arm64 has a symbol `ltmpN` at the start of each section. An alias has the flags of what it names.
 
 ## Speed
 
@@ -133,6 +143,6 @@ either; not starting the `cc` driver saves another 1.5 ms.
 
 `tests/qbe-as/run.sh` compares objects with GNU as's (for arm64 and riscv64: `aarch64-linux-gnu-as` and `riscv64-linux-gnu-as` on another host) for its cases, every padding length, random sources, QBE's tests and Path
 B's output, checks what must be refused, the library (`lib.c`, 8 threads), the encoder without text (`encode.cpp`: every mnemonic with random
-operands), random statements of AVX-512, LSE and SVE, right and wrong (`lines.rb`: it must take what GNU as takes, less some of SVE), random macros (`macros.rb`), random Windows sources (`coff.rb`, against `x86_64-w64-mingw32-as` when it is installed) and when the driver uses and builds it, and runs programs built with it (the arm64 and riscv64 ones under
+operands), random statements of AVX-512, LSE and SVE, right and wrong (`lines.rb`: it must take what GNU as takes, less some of SVE), random macros (`macros.rb`), random Windows sources (`coff.rb`, against `x86_64-w64-mingw32-as` when it is installed) random macOS sources (`macho.rb`, against clang 18 when it is installed), and when the driver uses and builds it, and runs programs built with it (the arm64 and riscv64 ones under
 qemu-user). `scripts/qbe-as-check.rb FILE.s...` compares the two
-assemblers on any source; `scripts/qbe-as-fuzz.rb DIR [COUNT] [SEED]` writes random ones. Both take `--arch=`; the first also `--arch=mingw64`.
+assemblers on any source; `scripts/qbe-as-fuzz.rb DIR [COUNT] [SEED]` writes random ones. Both take `--arch=`; the first also `--arch=mingw64`, `macos-arm64` and `macos-x86_64`.

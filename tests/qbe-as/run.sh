@@ -1,9 +1,10 @@
 #!/bin/bash
-# tools/qbe-as, the x86-64 (Linux and Windows), i386, arm64 and riscv64 assembler: its objects against GNU as's (scripts/qbe-as-check.rb) for the sources in cases/
+# tools/qbe-as, the x86-64 (Linux, Windows and macOS), i386, arm64 and riscv64 assembler: its objects against GNU as's (scripts/qbe-as-check.rb) for the sources in cases/
 # and cases-*/, code paddings of every length, random sources, QBE's own tests and Path B's output; what it must refuse; the
 # library; the encoder without text (encode.cpp); and the driver, which uses it unless NFCXX_PATHB_AS=gas. Path B's output and the driver need the Path B harness (scripts/setup-pathb.sh) and
 # build/qbe. The x86 parts need an x86-64 host, the arm64 part an arm64 one or aarch64-linux-gnu-as (and for the program that
-# is run, aarch64-linux-gnu-gcc and qemu-aarch64), and the riscv64 part the same for riscv64.
+# is run, aarch64-linux-gnu-gcc and qemu-aarch64), and the riscv64 part the same for riscv64. The macOS part needs LLVM's clang 18, for any host
+# (another version may choose other encodings).
 #   tests/qbe-as/run.sh   (QBE_AS_FUZZ: random sources, default 1000; QBE_AS_SEED; JOBS)
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$repo" || exit 1
@@ -38,8 +39,8 @@ refuses() { # ARCH [OPTION], sources on stdin: what is not certain is refused wi
 lines() { # KIND AS [--subset]: random statements, right and wrong
   local out
   [ -x "$work/lines" ] || "${CXX:-g++}" -std=c++20 -O1 -Wall tests/qbe-as/lines.cpp $(ls tools/qbe-as/*.cpp | grep -v '/main\.cpp$\|/lib\.cpp$') -o "$work/lines" || { fail=1; return; }
-  if out=$(tests/qbe-as/lines.rb "$1" "$2" "$bin" "$work/lines" "$seed" $((n * 100)) ${3-}); then echo "ok $1 statements: $(tail -n 1 <<< "$out")"
-  else echo "FAIL $1 statements"; head -n 20 <<< "$out"; fail=1; fi
+  if out=$(tests/qbe-as/lines.rb "$1" "$2" "$bin" "$work/lines" "$seed" $((n * 100)) ${3-}); then echo "ok ${1%%:*} statements: $(tail -n 1 <<< "$out")"
+  else echo "FAIL ${1%%:*} statements"; head -n 20 <<< "$out"; fail=1; fi
 }
 macros() { # ARCH: random programs of macros and conditionals; what they are made of varies, so a refusal is no failure
   tests/qbe-as/macros.rb "$work/macros" $((n / 2)) "$seed"
@@ -228,6 +229,65 @@ L
     check "QBE's tests for mingw64" --arch=mingw64 "$work"/qbe-amd64_win/*.s
   fi
 }
+macos_tests() { # ARCH: Mach-O, against clang's assembler
+  local a=$1 f t=arm64_apple cases="agg_union eh_basic tls_dyn alias_attr"
+  if [ "$a" = arm64 ]; then
+    fuzz arm64
+    # (statements without a symbol: one that no file defines is an error, or none, by its name)
+    cat "$work"/fuzz-arm64/*/*.s | grep -E '^\s+[a-z]' | grep -vE '[:"=]|\.L|\b(wk|ext|hid|loc|glob)' > "$work/lines.txt"
+  else
+    t=amd64_apple cases="hosted_cstdio pure_call_store_loop" # (QBE has no exceptions there)
+    "${CXX:-g++}" -std=c++17 -O1 tests/qbe-as/encode.cpp -o "$work/encode" && "$work/encode" "$work/enc.bin" "$work/enc.s" > /dev/null && grep -v '^\s*\.' "$work/enc.s" > "$work/lines.txt"
+  fi
+  check "macos $a cases" --arch=macos-$a tests/qbe-as/cases-macos-$a/*.s
+  lines "macos-$a:$work/lines.txt" clang --subset
+  tests/qbe-as/macho.rb $a "$work/macho" "$n" "$seed"
+  check "macos $a random sources" --arch=macos-$a --allow-refused "$work/macho"/*.s
+  if [ -x build/qbe/qbe ]; then
+    qbe_tests $t
+    check "QBE's tests for macos $a" --arch=macos-$a "$work/qbe-$t"/*.s
+  fi
+  if [ -x build/qbe/qbe ] && [ -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ]; then
+    for f in $cases; do
+      PATHB_QBE_TARGET=$t NFCXX_PATHB_AS=qbe-as scripts/pathb-cc.rb --keep="$work/pathb/$f" -c "tests/pathb-qbe/cases/$f.cpp" -o "$work/$f.o" 2> "$work/pathb.err" &&
+        [ "$(od -An -tx4 -N4 "$work/$f.o")" = " feedfacf" ] || { echo "FAIL macos $a driver: $f"; head -n 3 "$work/pathb.err"; fail=1; }
+    done
+    check "Path B for macos $a" --arch=macos-$a "$work"/pathb/*/*.s
+  fi
+}
+macos_arm64_tests() {
+  macos_tests arm64
+  refuses arm64 --format=macho <<'L'
+\t.type _f, %function
+\t.section .rodata,"a"
+\t.section __TEXT,__foo,unknown_type
+\t.section __TEXT,__text\n\t.section __TEXT,__text,cstring_literals
+\tldr x0, =5
+\tadd x0, x0, :lo12:_f
+\tadrp x0, _f
+\tldp x0, x0, [x1]
+\tstr x1, [x1], #8
+\t.quad _a-_b
+\tbl Lnone
+\tadrp x0, _f@gotpage+8
+\t.weak _f
+_f:\t.cfi_startproc\n\tret
+L
+}
+macos_x86_64_tests() {
+  macos_tests x86_64
+  refuses x86_64 --format=macho <<'L'
+\t.size _f, 1
+\t.section .text
+_f:\t.cfi_startproc\n\tret\n\t.cfi_endproc
+\tcallq _f@PLT
+\tvaddps %zmm1, %zmm2, %zmm3
+\tvaddps %ymm9, %ymm1, %ymm2
+\t.set _a, _b
+\t.previous
+L
+  "$bin" --arch=riscv64 --format=macho -o "$work/r.o" tests/qbe-as/cases-macos-arm64/aliases.s 2> /dev/null; [ $? -eq 3 ] || { echo "FAIL Mach-O for riscv64 is not refused"; fail=1; }
+}
 i386_tests() {
   check "i386 cases" --arch=i386 tests/qbe-as/cases-i386/*.s tests/qbe-as/cases-any/*.s
   lines avx512-i386 as
@@ -359,6 +419,8 @@ parts=()
 [ $x86 = 1 ] && part i386
 mingw=0; gas x86_64-w64-mingw32-as && mingw=1
 [ $mingw = 1 ] && part mingw64 || echo "qbe-as: no MinGW GNU as: that part is skipped"
+macos=0; clang --version 2> /dev/null | grep -q '^\(Ubuntu \|Debian \)\?clang version 18\.' && macos=1
+[ $macos = 1 ] && { part macos_arm64; part macos_x86_64; } || echo "qbe-as: no clang 18: the macOS part is skipped"
 for i in "${parts[@]}"; do
   wait "${i#*:}" || fail=1
   cat "$work/${i%:*}.log"

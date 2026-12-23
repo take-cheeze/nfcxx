@@ -15,8 +15,12 @@ int main(int argc, char **argv) {
 	if (argc != 3)
 		return 2;
 	std::string line, out, arch = argv[1];
+	const bool macos = arch.substr(0, 6) == "macos-";
+	if (macos)
+		arch = arch.substr(6);
 	while (std::getline(std::cin, line)) {
 		Asm as;
+		as.format = macos ? Format::MACHO : Format::ELF;
 		as.arch = arch == "i386" ? Arch::I386 : arch == "arm64" ? Arch::ARM64 : arch == "riscv64" ? Arch::RISCV64 : Arch::X86_64;
 		std::cout << as.assemble(argv[2] + ("\t" + line) + "\n", out) << "\n";
 	}

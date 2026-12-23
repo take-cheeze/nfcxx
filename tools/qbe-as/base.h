@@ -23,6 +23,7 @@ enum RType : uint8_t {
 	R_PC8 = 15, R_DTPOFF64 = 17, R_TPOFF64 = 18, R_TLSGD = 19, R_TLSLD = 20, R_DTPOFF32 = 21, R_GOTTPOFF = 22,
 	R_TPOFF32 = 23, R_PC64 = 24, R_GOTPCRELX = 41, R_REX_GOTPCRELX = 42,
 	R_RVA = 90, R_SECREL = 91, // COFF's
+	R_TLVP = 92, R_TLVP_PAGE = 93, R_TLVP_LO12 = 94, R_GOT_HERE = 95, // Mach-O's; the last: sym@GOT-.
 	// a jump: PLT32 or PC32 is chosen when the symbols are known; a call that becomes PLT32 (another is a PC32)
 	R_BRANCH = 200, R_CALL = 201,
 	// arm64: fields of an instruction (arm64.cpp has their ELF types)

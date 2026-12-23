@@ -4,15 +4,16 @@
 # Tries many random statements, right and wrong, against GNU as: qbe-as must take exactly those that it takes without an error or
 # a warning (--subset: only some of them), and all of them together must give the same code.
 # Usage: tests/qbe-as/lines.rb KIND AS QBE-AS LINES SEED COUNT [--subset]     (LINES: lines.cpp, built)
-#   KIND: avx512, avx512-i386, atomics and sve (arm64)
+#   KIND: avx512, avx512-i386, atomics and sve (arm64), or macos-x86_64:FILE and macos-arm64:FILE for the lines of FILE against clang
 require "tmpdir"
 subset = !ARGV.delete("--subset").nil?
 kind, as, qbe_as, tool, seed, count = ARGV
 abort "usage: lines.rb KIND AS QBE-AS LINES SEED COUNT" unless count
 srand(seed.to_i)
-arch = { "avx512" => "x86_64", "avx512-i386" => "i386", "atomics" => "arm64", "sve" => "arm64" }.fetch(kind)
+arch = { "avx512" => "x86_64", "avx512-i386" => "i386", "atomics" => "arm64", "sve" => "arm64" }.fetch(kind.sub(/:.*/m, "")) { |k| k }
+macos = arch.start_with?("macos-")
 prefix = { "atomics" => "\t.arch armv8.1-a\n", "sve" => "\t.arch armv8-a+sve\n" }.fetch(kind, "")
-opts = { "x86_64" => ["--64"], "i386" => ["--32"], "arm64" => [] }.fetch(arch)
+opts = { "x86_64" => ["--64"], "i386" => ["--32"], "arm64" => [] }.fetch(arch) { ["-target", "#{arch == "macos-arm64" ? "arm64" : "x86_64"}-apple-macos11", "-ferror-limit=0", "-c"] }
 
 def avx512(names, i386)
   register = ->(c) { "%#{c}mm#{i386 ? rand(8) : [rand(8), rand(8..15), rand(16..31)].sample}" }
@@ -139,7 +140,7 @@ def sve
 end
 
 names = IO.popen([tool, "names"], &:readlines).map(&:chomp)
-lines = Array.new(count.to_i) { kind == "atomics" ? atomics : kind == "sve" ? sve : avx512(names, arch == "i386") }.uniq
+lines = macos ? File.readlines(kind.split(":", 2)[1], chomp: true).map(&:strip).uniq.sample(count.to_i) : Array.new(count.to_i) { kind == "atomics" ? atomics : kind == "sve" ? sve : avx512(names, arch == "i386") }.uniq
 ours = IO.popen([tool, arch, prefix], "r+") do |p|
   writer = Thread.new { p.puts(lines); p.close_write }
   p.readlines(chomp: true).tap { writer.join }
@@ -150,7 +151,7 @@ Dir.mktmpdir do |d|
   File.write("#{d}/all.s", source.(lines))
   errors = IO.popen([as, *opts, "-o", "#{d}/all.o", "#{d}/all.s", err: [:child, :out]], &:read)
   wrong = {}
-  errors.scan(/all\.s:(\d+): ((?:Error|Warning).*)/) { wrong[$1.to_i - 1 - prefix.count("\n")] ||= $2 }
+  errors.scan(/all\.s:(\d+):(?:\d+:)? ((?:error|warning).*)/i) { wrong[$1.to_i - 1 - prefix.count("\n")] ||= $2 }
   # (GNU as has no check of the two sizes here)
   lines.each_with_index { |l, i| wrong[i] ||= "bad" if l.match?(/\Avcvttps2dq %([xy])mm\d+, %(?!\1)[xy]mm|\Avcvtu?si2s[sd](?:l %r(?!\d+d)|q %(?:e|r\d+d))/) }
   over, under, both = [], [], []
@@ -160,7 +161,8 @@ Dir.mktmpdir do |d|
   bytes = lambda do |ls|
     File.write("#{d}/a.s", source.(ls))
     system(as, *opts, "-o", "#{d}/g.o", "#{d}/a.s", exception: true)
-    system(qbe_as, "--arch=#{arch}", "-o", "#{d}/q.o", "#{d}/a.s", exception: true)
+    system(qbe_as, "--arch=#{arch.delete_prefix("macos-")}", *(macos ? ["--format=macho"] : []), "-o", "#{d}/q.o", "#{d}/a.s", exception: true)
+    next %w[g q].map { |o| b = File.binread("#{d}/#{o}.o"); b[b[152, 4].unpack1("V"), b[144, 8].unpack1("Q<")] } if macos # (its first section)
     %w[g q].map { |o| system(as.sub(/as\z/, "objcopy"), "-O", "binary", "-j", ".text", "#{d}/#{o}.o", "#{d}/#{o}.bin", exception: true); File.binread("#{d}/#{o}.bin") }
   end
   code = bytes.(both.map { |i| lines[i] })

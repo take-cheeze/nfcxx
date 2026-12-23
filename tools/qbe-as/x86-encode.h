@@ -378,7 +378,7 @@ inline const Table &table() {
 }
 
 // Writes one instruction to an OUT, which has: byte(v); emit(v, n), little endian; place(), the number of bytes so far;
-// fixup(v, size, type, pcrel), a field with a relocation; branch(op, call, cc, v, rel), one to a symbol; i386();
+// fixup(v, size, type, pcrel), a field with a relocation; branch(op, call, cc, v, rel), one to a symbol; i386(); clang();
 // relax_relocs; and numeric_rip, whether a constant in d(%rip) is taken, as the field itself: from the end of the instruction.
 template <class Out> struct Encoder {
 	Out &as;
@@ -488,6 +488,8 @@ template <class Out> struct Encoder {
 				t = !relaxed_got || !as.relax_relocs ? R_GOTPCREL : rex ? R_REX_GOTPCRELX : R_GOTPCRELX;
 			else if ((rel == R_GOTTPOFF && relaxed_got && rex) || ((rel == R_TLSGD || rel == R_TLSLD) && is_lea))
 				t = (RType)rel;
+			else if (rel == R_TLVP)
+				t = R_TLVP;
 			else if (rel)
 				refuse("relocation not supported in an address");
 			v.c -= 4 + trailing;
@@ -615,6 +617,12 @@ template <class Out> struct Encoder {
 		modrm(reg.num, rm, trailing);
 	}
 
+	// clang exchanges the sources of some instructions here, for the prefix of two bytes
+	void uncommuted(int map, const Op &vvvv, const Op &rm) {
+		if (as.clang() && map == 1 && rm.kind == Op::Reg && rm.num >= 8 && vvvv.num < 8)
+			refuse("the order of the registers is not known: " + std::string(name));
+	}
+
 	static bool vector(const Op &o, Class c) { return o.is(c) || o.mem(); }
 
 	void vex_instruction(const Insn &i) {
@@ -640,6 +648,8 @@ template <class Out> struct Encoder {
 				bad();
 			if (o[0].mem() && ((i.pfx == 0x66 && i.op == 0x5a) || (i.op == 0xe6 && i.pfx != 0xf3)))
 				bad(); // vcvtpd2ps, vcvtpd2dq and vcvttpd2dq of memory need a size
+			if (!unary)
+				uncommuted(i.map, o[1], o[0]);
 			vex(i.pfx, i.map, c == YMM, i.op, o[k - 1], unary ? 0 : o[1].num, o[0], false, has_imm);
 			break;
 		}
@@ -956,7 +966,7 @@ template <class Out> struct Encoder {
 					return;
 				}
 			}
-			bool swap = a.mem();
+			bool swap = a.mem() || (as.clang() && b.gpr()); // (which of two registers is first is the assembler's choice)
 			emit(s, 0, 0, s > 1 ? 0x87 : 0x86, swap ? &b : &a, 0, swap ? a : b);
 			return;
 		}
@@ -1199,6 +1209,7 @@ struct Bytes { // an Encoder's OUT: x86-64 code with no symbols
 	std::vector<uint8_t> &b;
 	static constexpr bool relax_relocs = false, numeric_rip = true;
 	static constexpr bool i386() { return false; }
+	static constexpr bool clang() { return false; }
 	void byte(int v) { b.push_back((uint8_t)v); }
 	void emit(uint64_t v, int n) {
 		for (int i = 0; i < n; i++)

@@ -91,7 +91,10 @@ Value Asm::settle(Value v, bool fold) const {
 
 // ---- relaxation ----
 
-static bool relaxes(const Section *s, const Value &v) {
+static bool relaxes(const Asm &as, const Section *s, const Frag &f, uint32_t i) {
+	const Value &v = f.v;
+	if (as.format == Format::MACHO)
+		return v.add && v.add->sec == s && !v.sub && v.add->atom == as.atom_at(*s, i, f.off);
 	return v.add && !v.sub && v.add->sec == s && !v.add->weak && !v.add->ifunc() && !v.add->unique;
 }
 
@@ -116,7 +119,8 @@ static size_t leb_size(const Frag &f, int64_t n) {
 // A branch of riscv64: compressed, or not, or a conditional one's inverse over a jump. A jump that does not reach is the linker's.
 static uint64_t riscv_size(const Section &s, const Frag &f, uint64_t at, int64_t target) {
 	const bool jump = f.kind == Frag::RvJump;
-	if (!relaxes(&s, f.v))
+	const Value &v = f.v;
+	if (!v.add || v.sub || v.add->sec != &s || v.add->weak || v.add->ifunc() || v.add->unique)
 		return jump ? 4 : 8;
 	const uint64_t x = (uint64_t)(target + f.v.c - (int64_t)at), reach = jump ? 2048 : 256;
 	return f.rvc && x + reach < 2 * reach ? 2 : jump || x + 4096 < 8192 ? 4 : f.rvc ? 6 : 8;
@@ -177,7 +181,7 @@ static bool relax(Asm &as, Section &s) {
 	}
 }
 
-static void start_relax(Section &s) {
+static void start_relax(Asm &as, Section &s) {
 	uint64_t sum = 0;
 	uint32_t region = 0;
 	s.before.reserve(s.frags.size() + 1);
@@ -194,7 +198,7 @@ static void start_relax(Section &s) {
 			break;
 		case Frag::Jmp:
 		case Frag::Jcc:
-			f.wide = !relaxes(&s, f.v);
+			f.wide = !relaxes(as, &s, f, (uint32_t)i);
 			f.size = !f.wide ? 2 : f.kind == Frag::Jmp ? 5 : 6;
 			break;
 		case Frag::RvBranch:
@@ -220,7 +224,9 @@ static void start_relax(Section &s) {
 
 // ---- the bytes of the variable parts ----
 
-static void nops(Arch arch, std::vector<uint8_t> &out, uint64_t n, bool after_data) {
+static void nops(const Asm &as, std::vector<uint8_t> &out, uint64_t n, bool after_data) {
+	const Arch arch = as.arch;
+	const bool macho = as.format == Format::MACHO;
 	if (arch == Arch::RISCV64) {
 		if (n % 4)
 			refuse("alignment after data in code");
@@ -258,12 +264,12 @@ static void nops(Arch arch, std::vector<uint8_t> &out, uint64_t n, bool after_da
 		{0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00},
 		{0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00},
 	};
-	if (n && after_data) { // the data may be the start of an instruction, which the padding must not become part of
+	if (n && after_data && !macho) { // the data may be the start of an instruction, which the padding must not become part of
 		out.push_back(0x90);
 		n--;
 	}
-	const size_t longest = arch == Arch::I386 ? 8 : 11;
-	if (n / longest > (arch == Arch::I386 ? 2 : 7)) { // a jump over the rest
+	const size_t longest = arch == Arch::I386 ? 8 : macho ? 10 : 11;
+	if (!macho && n / longest > (arch == Arch::I386 ? 2 : 7)) { // a jump over the rest
 		if (n - 2 < 128) {
 			out.push_back(0xeb);
 			out.push_back((uint8_t)(n -= 2));
@@ -362,6 +368,8 @@ static bool format_coff(const Asm &as) { return as.format == Format::COFF; }
 static void apply(Asm &as, Section &s, uint64_t at, Value v, int size, uint8_t type, bool pcrel) {
 	if (as.arch == Arch::RISCV64)
 		return riscv_apply(as, s, at, v, size, type);
+	if (as.format == Format::MACHO)
+		return as.macho_reloc(s, at, v, size, type, pcrel);
 	auto fits = [&](int64_t x) {
 		if (size == 8)
 			return true;
@@ -481,7 +489,7 @@ static void convert(Asm &as, Section &s) {
 		switch (f.kind) {
 		case Frag::Align:
 			if (f.code)
-				nops(as.arch, out, f.size, f.after_data);
+				nops(as, out, f.size, f.after_data);
 			else
 				out.insert(out.end(), f.size, f.fill);
 			break;
@@ -568,14 +576,14 @@ void Asm::finish() {
 			}
 	join_parts();
 	for (Section &s : sections)
-		start_relax(s);
+		start_relax(*this, s);
 	for (bool again = true; again;) {
 		again = false;
 		for (Section &s : sections)
 			if (!s.frags.empty())
 				again |= relax(*this, s);
 	}
-	if (!x86())
+	if (!x86() && format != Format::MACHO)
 		drop_mappings();
 	if (arch == Arch::RISCV64) { // the vendor "riscv" says of the file: Tag_RISCV_arch
 		if (by_name.count(".riscv.attributes"))
@@ -598,13 +606,20 @@ void Asm::finish() {
 			emit(0x0b0a0108, 4); // Tag_RISCV_priv_spec 1, Tag_RISCV_priv_spec_minor 11
 	}
 	// the tables made from the code: their contents need no relaxation, as the addresses are known now
-	write_frames();
-	write_lines();
+	if (format == Format::MACHO)
+		write_macho_frames();
+	else {
+		write_frames();
+		write_lines();
+	}
 	if (noexecstack && !by_name.count(".note.GNU-stack"))
 		section(".note.GNU-stack", "", 1, 0, 0);
-	for (Section &s : sections) {
+	for (Section &s : sections)
 		if (s.before.empty())
 			s.before.push_back(0);
+	if (format == Format::MACHO)
+		macho_layout();
+	for (Section &s : sections) {
 		line = 0;
 		if ((s.flags & 0x10) && s.entsize && s.size() % s.entsize)
 			refuse("a part of an entry at the end of " + s.name);
@@ -662,6 +677,8 @@ static_assert(sizeof(ElfSym32) == 16 && sizeof(ElfRel32) == 8, "ELF layout");
 std::string Asm::write() {
 	if (format == Format::COFF)
 		return write_coff();
+	if (format == Format::MACHO)
+		return write_macho();
 	std::vector<Shdr> sh(1);
 	Strtab shstr, str;
 	line = 0;
