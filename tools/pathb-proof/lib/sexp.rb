@@ -18,6 +18,11 @@ module PathbProof
   module Sexp
     def self.read_string(text, pos)
       pos += 1
+      q = text.index('"', pos)
+      if q
+        slice = text.byteslice(pos, q - pos)
+        return [slice, q + 1] unless slice.include?('\\')
+      end
       out = +""
       n = text.bytesize
       while pos < n
