@@ -49,7 +49,27 @@ x86::encode(bytes, movq, {x86::mem(3, 16), x86::r64(0)});          // movq 16(%r
 
 The operands are in AT&T order, the bytes are those GNU as chooses (the shortest form), and a form without an encoding throws
 `qbeas::Refusal`. It has no symbols: `rip(d)` takes the displacement as a number, and jumps to labels are the generator's (their sizes are
-part of its layout). `lib/ast/nfcast_jit.cpp` is the user. The other architectures have no such header yet.
+part of its layout). `lib/ast/nfcast_jit.cpp` is the user.
+
+`arm64-encode.h` and `riscv64-encode.h` are the same for those, and `arm64.cpp` and `riscv64.cpp` read text into them. Nothing in the
+tree generates code with them yet. Their operands are in the order of the text:
+
+```
+namespace a64 = qbeas::arm64;
+a64::encode(bytes, "stp", {a64::x(29), a64::x(30), a64::pre(31, -16)});            // stp x29, x30, [sp, #-16]!
+a64::encode(bytes, "ldr", {a64::d(0), a64::mem(1, a64::w(2), a64::SXTW, 3)});       // ldr d0, [x1, w2, sxtw #3]
+a64::encode(bytes, "csel", {a64::x(0), a64::x(1), a64::x(2), a64::name("lt")});
+a64::encode(bytes, "cbz", {a64::w(0), a64::imm(12)});                              // 12 bytes on
+
+namespace rv = qbeas::riscv64;
+static const rv::Mnemonic li("li"), ld("ld");                                      // looked up once
+rv::encode(bytes, li, {rv::x(10), rv::imm(0x123456789)});                          // the instructions GNU as expands it to
+rv::encode(bytes, ld, {rv::x(10), rv::mem(2, 8)}, true);                           // compressed where GNU as does
+```
+
+A branch ends in its distance in bytes. All arm64 instructions take 4 bytes, and so do riscv64 branches (never compressed), so a forward one can
+be encoded with 0 and again when the distance is known. arm64 takes the general, FP, Advanced SIMD, LSE and CRC instructions of the
+assembler, not SVE. An instruction takes about 15 ns on riscv64 and 70 to 110 ns on arm64, which finds the name each time.
 
 ## The contract
 
@@ -147,7 +167,7 @@ either; not starting the `cc` driver saves another 1.5 ms.
 ## Tests
 
 `tests/qbe-as/run.sh` compares objects with GNU as's (for arm64 and riscv64: `aarch64-linux-gnu-as` and `riscv64-linux-gnu-as` on another host) for its cases, every padding length, random sources, QBE's tests and Path
-B's output, checks what must be refused, the library (`lib.c`, 8 threads), the encoder without text (`encode.cpp`: every mnemonic with random
+B's output, checks what must be refused, the library (`lib.c`, 8 threads), the encoder without text (`encode-x86.cpp`, `encode-arm64.cpp`, `encode-riscv64.cpp`: every mnemonic with random
 operands), random statements of AVX-512, LSE and SVE, right and wrong (`lines.rb`: it must take what GNU as takes, less some of SVE), random macros (`macros.rb`), random Windows sources (`coff.rb`, against `x86_64-w64-mingw32-as` when it is installed) random macOS sources (`macho.rb`, against clang 18 when it is installed), and when the driver uses and builds it, and runs programs built with it (the arm64 and riscv64 ones under
 qemu-user). `scripts/qbe-as-check.rb FILE.s...` compares the two
 assemblers on any source; `scripts/qbe-as-fuzz.rb DIR [COUNT] [SEED]` writes random ones. Both take `--arch=`; the first also `--arch=mingw64`, `macos-arm64` and `macos-x86_64`.

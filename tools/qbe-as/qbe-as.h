@@ -298,6 +298,7 @@ struct Asm {
 	bool sve_instruction(std::string_view name); // sve.cpp
 	void risc_place();           // the place of an instruction, here
 	void risc_word(uint32_t v);  // an instruction
+	void risc_field(uint32_t w, const Value &v, uint8_t type, bool pcrel); // one with a relocation
 	void map(char state);        // a mapping symbol here, when the kind of contents changes
 	void drop_mappings();        // those that gas drops: nothing follows them
 
@@ -364,7 +365,6 @@ const char *riscv_arch(bool rvc);
 uint32_t riscv_reloc(uint8_t type);
 bool riscv_relaxable(uint8_t type); // the linker may change the instruction
 uint32_t riscv_branch(int64_t x), riscv_jal(int64_t x), riscv_cbranch(int64_t x), riscv_cj(int64_t x); // the bits of a displacement
-uint32_t riscv_compress(uint32_t insn, std::string_view name); // the 16-bit form GNU as uses for this mnemonic, or 0
 
 void put_uleb(std::vector<uint8_t> &out, uint64_t v);
 void put_sleb(std::vector<uint8_t> &out, int64_t v);

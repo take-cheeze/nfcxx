@@ -1,7 +1,7 @@
 #!/bin/bash
 # tools/qbe-as, the x86-64 (Linux, Windows and macOS), i386, arm64 and riscv64 assembler: its objects against GNU as's (scripts/qbe-as-check.rb) for the sources in cases/
 # and cases-*/, code paddings of every length, random sources, QBE's own tests and Path B's output; what it must refuse; the
-# library; the encoder without text (encode.cpp); and the driver, which uses it unless NFCXX_PATHB_AS=gas. Path B's output and the driver need the Path B harness (scripts/setup-pathb.sh) and
+# library; the encoder without text (encode-*.cpp); and the driver, which uses it unless NFCXX_PATHB_AS=gas. Path B's output and the driver need the Path B harness (scripts/setup-pathb.sh) and
 # build/qbe. The x86 parts need an x86-64 host, the arm64 part an arm64 one or aarch64-linux-gnu-as (and for the program that
 # is run, aarch64-linux-gnu-gcc and qemu-aarch64), and the riscv64 part the same for riscv64. The macOS part needs LLVM's clang 18, for any host
 # (another version may choose other encodings).
@@ -56,12 +56,12 @@ qbe_tests() { # TARGET: what QBE makes of its tests, in $work/qbe-TARGET (it abo
     build/qbe/qbe -t "$1" "$f" > "$work/qbe-$1/$(basename "$f").s" 2> /dev/null || rm -f "$work/qbe-$1/$(basename "$f").s"
   done; } 2> /dev/null
 }
-encoder() { # x86-encode.h without text gives the bytes GNU as gives the same instructions
-  local out
-  if out=$("${CXX:-g++}" -std=c++17 -O1 -Wall -Wextra tests/qbe-as/encode.cpp -o "$work/encode" && "$work/encode" "$work/enc.bin" "$work/enc.s") &&
-     as "$work/enc.s" -o "$work/enc.o" && objcopy -O binary -j .text "$work/enc.o" "$work/enc.gas" && cmp "$work/enc.bin" "$work/enc.gas"; then
-    echo "ok encoder: $out"
-  else echo "FAIL encoder"; fail=1; fi
+encoder() { # ARCH AS OBJCOPY [OPTION...]: ARCH-encode.h without text gives the bytes GNU as gives the same instructions
+  local out a=$1 as=$2 objcopy=$3 e=$work/enc-$1; shift 3
+  if out=$("${CXX:-g++}" -std=c++17 -O1 -Wall -Wextra "tests/qbe-as/encode-$a.cpp" -o "$e" && "$e" "$e.bin" "$e.s") &&
+     "$as" "$@" "$e.s" -o "$e.o" 2> "$e.err" && "$objcopy" -O binary -j .text "$e.o" "$e.gas" && cmp "$e.bin" "$e.gas"; then
+    echo "ok $a encoder: $out"
+  else echo "FAIL $a encoder: $out"; grep Error "$e.err" | head; fail=1; fi
 }
 driver_builds() { # pathb-cc.rb in a tree of its own, where it has to build the assembler
   local t=$work/tree c=scripts/pathb-cc.rb i pids=() ok=1
@@ -148,6 +148,7 @@ arm64_tests() {
   check "arm64 cases" --arch=arm64 tests/qbe-as/cases-arm64/*.s tests/qbe-as/cases-any/*.s
   lines atomics "${cross}as"
   lines sve "${cross}as" --subset
+  encoder arm64 "${cross}as" "${cross}objcopy"
   fuzz arm64
   check "arm64 random sources" --arch=arm64 "$work"/fuzz-arm64/*/*.s
   refuses arm64 <<'L'
@@ -164,6 +165,7 @@ arm64_tests() {
 \tldp x29, x30, [sp], 512
 \tldr w0, [x1, x2, lsl #3]
 \tmovk w0, 1, lsl 32
+\tprfm 24, [x0, x1]
 \tldadd w0, w1, [x2]
 \tcrc32b w0, w1, w2
 \tadd z0.b, z1.b, z2.b
@@ -236,7 +238,7 @@ macos_tests() { # ARCH: Mach-O, against clang's assembler
     cat "$work"/fuzz-arm64/*/*.s | grep -E '^\s+[a-z]' | grep -vE '[:"=]|\.L|\b(wk|ext|hid|loc|glob)' > "$work/lines.txt"
   else
     t=amd64_apple cases="hosted_cstdio pure_call_store_loop" # (QBE has no exceptions there)
-    "${CXX:-g++}" -std=c++17 -O1 tests/qbe-as/encode.cpp -o "$work/encode" && "$work/encode" "$work/enc.bin" "$work/enc.s" > /dev/null && grep -v '^\s*\.' "$work/enc.s" > "$work/lines.txt"
+    "${CXX:-g++}" -std=c++17 -O1 tests/qbe-as/encode-x86.cpp -o "$work/encode" && "$work/encode" "$work/enc.bin" "$work/enc.s" > /dev/null && grep -v '^\s*\.' "$work/enc.s" > "$work/lines.txt"
   fi
   check "macos $a cases" --arch=macos-$a tests/qbe-as/cases-macos-$a/*.s
   lines "macos-$a:$work/lines.txt" clang --subset
@@ -374,6 +376,9 @@ compressed() { # every mnemonic that may have a compressed form, with registers 
     puts "nop", "ret", "ebreak"'
 }
 riscv64_tests() {
+  local c=riscv64-linux-gnu-
+  [ "$host" != riscv64 ] || c=
+  encoder riscv64 "${c}as" "${c}objcopy" -march=rv64gc -mno-relax
   check "riscv64 cases" --arch=riscv64 tests/qbe-as/cases-riscv64/*.s tests/qbe-as/cases-any/*.s
   check "riscv64 cases without compressed instructions" --arch=riscv64 --as-opt=-mno-relax --allow-refused tests/qbe-as/cases-riscv64/*.s
   fuzz riscv64
@@ -525,7 +530,7 @@ x:\tmovl %fs:x@tpoff, %eax
 L
 "$bin" --32 -o "$work/r.o" tests/qbe-as/cases/dwarf.s 2> /dev/null; [ $? -eq 3 ] || { echo "FAIL --32 is not refused"; fail=1; }
 
-encoder
+encoder x86 as objcopy
 library tests/qbe-as/cases/*.s
 
 if [ -x build/qbe/qbe ]; then
