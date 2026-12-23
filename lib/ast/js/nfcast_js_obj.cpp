@@ -221,6 +221,7 @@ void StateImpl::free_obj(GcObj* o) {
       switch (b->cls) {
         case C_ARRAY:
         case C_ARGUMENTS: delete static_cast<Array*>(b); break;
+        case C_PROXY:
         case C_FUNCTION: delete static_cast<Function*>(b); break;
         case C_BOOLEAN:
         case C_NUMBER:
@@ -312,6 +313,7 @@ void StateImpl::collect() {
           case C_ARGUMENTS:
             for (Value& v : static_cast<Array*>(b)->elems) mark_value(v);
             break;
+          case C_PROXY:
           case C_FUNCTION: {
             Function* f = static_cast<Function*>(b);
             mark_obj(f->code);
@@ -529,6 +531,7 @@ Value StateImpl::key_value(const Key& k) {
 static inline bool has_elems(Object* o) { return o->cls == C_ARRAY || o->cls == C_ARGUMENTS; }
 
 int StateImpl::get_own(Object* o, const Key& k, Value& out, std::uint8_t* flags) {
+  if (o->is_proxy) return px_get_own(o, k, out, flags);
   if (k.is_index) {
     if (has_elems(o)) {
       Array* a = static_cast<Array*>(o);
@@ -618,6 +621,10 @@ int StateImpl::get_prop(Value base, const Key& k, Value& out, Value* getter) {
 
 int StateImpl::get_from(Object* o, const Key& k, Value receiver, Value& out, Value* getter) {
   for (; o; o = o->proto) {
+    if (o->is_proxy) {
+      Value extra[2] = {key_value(k), receiver};
+      return px_call(o, "pxGet", extra, 2, out) ? 1 : -1;
+    }
     int r = get_own(o, k, out);
     if (r == 1) return 1;
     if (r == 0 && k.is_index && o->cls == C_TYPEDARRAY) break;  // an index a typed array has not is not looked up further
@@ -665,6 +672,12 @@ static int refused(StateImpl& I, bool strict, const char* fmt, const Key& k) {
   return -1;
 }
 
+int StateImpl::px_set(Object* o, const Key& k, Value v, Value receiver) {
+  Value extra[3] = {key_value(k), v, receiver}, r;
+  if (!px_call(o, "pxSet", extra, 3, r)) return -1;
+  return truthy(r) ? 1 : 0;
+}
+
 int StateImpl::put_prop(Value base, const Key& k, Value v, Value* setter) {
   bool strict = strict_put;
   strict_put = false;
@@ -687,6 +700,10 @@ int StateImpl::put_prop(Value base, const Key& k, Value v, Value* setter) {
     return refused(*this, strict, "Cannot create property '%s' on a primitive value", k);
   }
   Object* o = as_obj(base);
+  if (o->is_proxy) {
+    int r = px_set(o, k, v, base);
+    return r ? r : refused(*this, strict, "'set' on proxy: trap returned falsish for property '%s'", k);
+  }
   if (k.is_index && o->cls == C_TYPEDARRAY) return ta_put_index(*this, o, k.index, v) ? 1 : -1;
   if (has_elems(o)) {
     Array* a = static_cast<Array*>(o);
@@ -706,6 +723,10 @@ int StateImpl::put_prop(Value base, const Key& k, Value v, Value* setter) {
   }
   GcObj* atom = k.is_index ? atom_of(k) : k.atom;
   for (Object* p = o; p; p = p->proto) {
+    if (p->is_proxy) {
+      int r = px_set(p, k, v, base);
+      return r ? r : refused(*this, strict, "'set' on proxy: trap returned falsish for property '%s'", k);
+    }
     Value cur;
     std::uint8_t fl = 0;
     int have = get_own(p, k, cur, &fl);
@@ -750,16 +771,27 @@ bool StateImpl::has_own(Object* o, const Key& k) {
   return get_own(o, k, v) != 0;
 }
 
-bool StateImpl::has_prop(Object* o, const Key& k) {
+int StateImpl::has_prop3(Object* o, const Key& k) {
   for (; o; o = o->proto) {
-    if (has_own(o, k)) return true;
-    if (k.is_index && o->cls == C_TYPEDARRAY) return false;
+    if (o->is_proxy) {
+      Value kv = key_value(k), r;
+      if (!px_call(o, "pxHas", &kv, 1, r)) return -1;
+      return truthy(r);
+    }
+    if (has_own(o, k)) return 1;
+    if (k.is_index && o->cls == C_TYPEDARRAY) return 0;
   }
-  return false;
+  return 0;
 }
 
 bool StateImpl::delete_prop(Object* o, const Key& k, bool& ok) {
   ok = true;
+  if (o->is_proxy) {
+    Value kv = key_value(k), r;
+    if (!px_call(o, "pxDelete", &kv, 1, r)) return false;
+    ok = truthy(r);
+    return true;
+  }
   if (k.is_index && o->cls == C_TYPEDARRAY) {
     ok = k.index >= ta_length(o);
     return true;
@@ -799,6 +831,21 @@ bool StateImpl::delete_prop(Object* o, const Key& k, bool& ok) {
 }
 
 bool StateImpl::define_own(Object* o, const Key& k, Value v, std::uint8_t flags) {
+  if (o->is_proxy) {
+    Object* d = new_object();
+    Value extra[2] = {key_value(k), ov(d)}, r;
+    if (flags & P_ACCESSOR) {
+      add_prop(d, a_get, static_cast<Accessor*>(v.p)->get, P_ALL);
+      add_prop(d, a_set, static_cast<Accessor*>(v.p)->set, P_ALL);
+    } else {
+      add_prop(d, a_value, v, P_ALL);
+      add_prop(d, a_writable, Value::boolean(flags & P_WRITABLE), P_ALL);
+    }
+    add_prop(d, a_enumerable, Value::boolean(flags & P_ENUM), P_ALL);
+    add_prop(d, a_configurable, Value::boolean(flags & P_CONFIG), P_ALL);
+    if (!px_call(o, "pxDefine", extra, 2, r)) return false;
+    return truthy(r) || throw_type("'defineProperty' on proxy: trap returned falsish");
+  }
   if (k.is_index && o->cls == C_TYPEDARRAY) {
     if (k.index >= ta_length(o)) return throw_type("Invalid typed array index");
     if ((flags & P_ACCESSOR) || (flags & P_ALL) != P_ALL) return throw_type("Cannot redefine a typed array element");
@@ -834,7 +881,30 @@ bool StateImpl::define_own(Object* o, const Key& k, Value v, std::uint8_t flags)
   return true;
 }
 
-void StateImpl::own_keys(Object* o, std::vector<Value>& out, bool only_enumerable, bool strings, bool symbols) {
+bool StateImpl::own_keys(Object* o, std::vector<Value>& out, bool only_enumerable, bool strings, bool symbols) {
+  if (o->is_proxy) {
+    Value r;
+    if (!px_call(o, "pxKeys", nullptr, 0, r)) return false;
+    std::vector<Value> keys = static_cast<Array*>(as_obj(r))->elems;  // the helper returns a fresh array
+    std::size_t base = out.size();
+    out.push_back(r);  // kept alive while the descriptors below are asked for
+    for (Value kv : keys) {
+      if (kv.t == T_STR ? !strings : !symbols) continue;
+      if (kv.t == T_STR) kv = sv(intern(as_str(kv)->s));
+      if (only_enumerable) {
+        Key k;
+        Value v;
+        std::uint8_t fl = 0;
+        if (!to_key(kv, k)) return false;
+        int have = get_own(o, k, v, &fl);
+        if (have < 0) return false;
+        if (!have || !(fl & P_ENUM)) continue;
+      }
+      out.push_back(kv);
+    }
+    out.erase(out.begin() + static_cast<std::ptrdiff_t>(base));
+    return true;
+  }
   if (o->cls == C_FUNCTION && !static_cast<Function*>(o)->materialized) materialize(static_cast<Function*>(o));
   if (strings) {
     char buf[16];
@@ -880,6 +950,7 @@ void StateImpl::own_keys(Object* o, std::vector<Value>& out, bool only_enumerabl
   if (symbols)
     for (Prop& p : o->props)
       if (p.key->gk == G_SYM && !static_cast<Symbol*>(p.key)->priv && !(only_enumerable && !(p.flags & P_ENUM))) out.push_back(mk(T_SYM, p.key));
+  return true;
 }
 
 // ---- conversions ----

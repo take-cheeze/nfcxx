@@ -68,7 +68,7 @@ FN(object_keys) {
   TRY(I.to_object(a[0], o));
   int what = static_cast<int>(reinterpret_cast<std::intptr_t>(data));
   std::vector<Value> keys;
-  I.own_keys(o, keys, true, true, false);
+  TRY(I.own_keys(o, keys, true, true, false));
   Array* r = I.new_array();
   for (Value k : keys) {
     if (what == 0) {
@@ -98,7 +98,7 @@ FN(object_assign) {
     Object* src;
     TRY(I.to_object(a.argv[i], src));
     std::vector<Value> keys;
-    I.own_keys(src, keys, true, true, true);
+    TRY(I.own_keys(src, keys, true, true, true));
     for (Value kv : keys) {
       Key k;
       Value v;
@@ -114,6 +114,17 @@ FN(object_assign) {
 bool define_from_desc(StateImpl& I, Object* o, const Key& k, Value desc, bool* rejected) {
   if (rejected) *rejected = false;
   if (desc.t != T_OBJ) return I.throw_type("Property description must be an object: %s", I.inspect(desc, 1).c_str());
+  if (o->is_proxy) {
+    Value extra[2] = {I.key_value(k), desc}, r;
+    if (!I.px_call(o, "pxDefine", extra, 2, r)) return false;
+    if (I.truthy(r)) return true;
+    if (!rejected) return I.throw_type("'defineProperty' on proxy: trap returned falsish for property %s", I.inspect(I.key_value(k), 0).c_str());
+    *rejected = true;
+    return true;
+  }
+  if (as_obj(desc)->is_proxy) {  // read once, through its traps, into a plain object
+    if (!I.call(I.get_data(I.generics, I.intern_ascii("toDesc")), Value(), &desc, 1, desc)) return false;
+  }
   Value cur;
   std::uint8_t fl = 0;
   int have = I.get_own(o, k, cur, &fl);
@@ -199,7 +210,7 @@ FN(object_defineProperty) {
 static bool define_all(StateImpl& I, Object* o, Value props) {
   if (props.t != T_OBJ) return I.throw_type("Property descriptors must be an object");
   std::vector<Value> keys;
-  I.own_keys(as_obj(props), keys, true, true, true);
+  if (!I.own_keys(as_obj(props), keys, true, true, true)) return false;
   for (Value kv : keys) {
     Key k;
     Value d;
@@ -229,19 +240,26 @@ FN(object_create) {
 
 FN(object_getPrototypeOf) {
   StateImpl& I = *S.I;
-  Object* o = a[0].t == T_OBJ ? as_obj(a[0])->proto : I.proto_of(a[0]);
+  Object* o = a[0].t == T_OBJ ? nullptr : I.proto_of(a[0]);
   if (a[0].is_nullish()) {
     I.throw_type("Cannot convert undefined or null to object");
     return NRes::err();
   }
+  if (a[0].t == T_OBJ) TRY(I.get_proto(as_obj(a[0]), o));
   return NRes::ret(o ? ov(o) : Value::null());
 }
 
 FN(object_setPrototypeOf) {
   StateImpl& I = *S.I;
+  if (a[0].t == T_OBJ && as_obj(a[0])->is_proxy && (a[1].t == T_OBJ || a[1].is_null())) {
+    Value r, pv = a[1];
+    TRY(I.px_call(as_obj(a[0]), "pxSetProto", &pv, 1, r));
+    if (!I.truthy(r)) return S.error("TypeError", "'setPrototypeOf' on proxy: trap returned falsish");
+    return NRes::ret(a[0]);
+  }
   if (a[0].t == T_OBJ) {
     if (a[1].t == T_OBJ) {
-      for (Object* p = as_obj(a[1]); p; p = p->proto)
+      for (Object* p = as_obj(a[1]); p && !p->is_proxy; p = p->proto)
         if (p == as_obj(a[0])) {
           I.throw_type("Cyclic __proto__ value");
           return NRes::err();
@@ -260,7 +278,7 @@ FN(object_getOwnPropertyNames) {
   TRY(I.to_object(a[0], o));
   Array* r = I.new_array();
   bool symbols = data != nullptr;
-  I.own_keys(o, r->elems, false, !symbols, symbols);
+  TRY(I.own_keys(o, r->elems, false, !symbols, symbols));
   return NRes::ret(ov(r));
 }
 
@@ -273,6 +291,7 @@ FN(object_getOwnPropertyDescriptor) {
   Value v;
   std::uint8_t fl = 0;
   int r = I.get_own(o, k, v, &fl);
+  if (r < 0) return NRes::err();
   if (!r) return NRes::ret();
   Object* d = I.new_object();
   if (r == 2) {
@@ -293,6 +312,11 @@ FN(object_freeze) {
   if (a[0].t != T_OBJ) return NRes::ret(a[0]);
   Object* o = as_obj(a[0]);
   int level = static_cast<int>(reinterpret_cast<std::intptr_t>(data));
+  if (o->is_proxy) {
+    Value args[2] = {a[0], Value::number(level)}, r;
+    TRY(I.call(I.get_data(I.generics, I.intern_ascii("pxFreeze")), Value(), args, 2, r));
+    return NRes::ret(a[0]);
+  }
   if (o->cls == C_FUNCTION && !static_cast<Function*>(o)->materialized) I.materialize(static_cast<Function*>(o));
   o->extensible = false;
   if (o->cls == C_ARRAY || o->cls == C_ARGUMENTS) {
@@ -311,6 +335,12 @@ FN(object_isFrozen) {
   int level = static_cast<int>(reinterpret_cast<std::intptr_t>(data));
   if (a[0].t != T_OBJ) return NRes::ret(Value::boolean(level != 0));
   Object* o = as_obj(a[0]);
+  if (o->is_proxy) {
+    StateImpl& I = *S.I;
+    Value args[2] = {a[0], Value::number(level)}, r;
+    TRY(I.call(I.get_data(I.generics, I.intern_ascii("pxIsFrozen")), Value(), args, 2, r));
+    return NRes::ret(r);
+  }
   if (level == 0) return NRes::ret(Value::boolean(o->extensible));
   bool r = !o->extensible;
   if (o->cls == C_ARRAY || o->cls == C_ARGUMENTS) {
@@ -343,7 +373,10 @@ FN(object_hasOwnProperty) {
   Key k;
   TRY(I.to_key(a[0], k));
   TRY(I.to_object(a.this_val, o));
-  return NRes::ret(Value::boolean(I.has_own(o, k)));
+  Value own;
+  int have = I.get_own(o, k, own);
+  if (have < 0) return NRes::err();
+  return NRes::ret(Value::boolean(have != 0));
 }
 
 FN(object_hasOwn) {
@@ -352,7 +385,10 @@ FN(object_hasOwn) {
   Key k;
   TRY(I.to_object(a[0], o));
   TRY(I.to_key(a[1], k));
-  return NRes::ret(Value::boolean(I.has_own(o, k)));
+  Value own;
+  int have = I.get_own(o, k, own);
+  if (have < 0) return NRes::err();
+  return NRes::ret(Value::boolean(have != 0));
 }
 
 FN(object_propertyIsEnumerable) {
@@ -363,13 +399,19 @@ FN(object_propertyIsEnumerable) {
   TRY(I.to_object(a.this_val, o));
   Value v;
   std::uint8_t fl = 0;
-  return NRes::ret(Value::boolean(I.get_own(o, k, v, &fl) && (fl & P_ENUM)));
+  int have = I.get_own(o, k, v, &fl);
+  if (have < 0) return NRes::err();
+  return NRes::ret(Value::boolean(have && (fl & P_ENUM)));
 }
 
 FN(object_isPrototypeOf) {
   if (a[0].t != T_OBJ || a.this_val.t != T_OBJ) return NRes::ret(Value::boolean(false));
-  for (Object* p = as_obj(a[0])->proto; p; p = p->proto)
+  Object* p = nullptr;
+  TRY(S.I->get_proto(as_obj(a[0]), p));
+  while (p) {
     if (p == as_obj(a.this_val)) return NRes::ret(Value::boolean(true));
+    TRY(S.I->get_proto(p, p));
+  }
   return NRes::ret(Value::boolean(false));
 }
 
@@ -384,6 +426,12 @@ FN(object_toString) {
   else if (a.this_val.t == T_OBJ) {
     switch (as_obj(a.this_val)->cls) {
       case C_ARRAY: tag = "Array"; break;
+      case C_PROXY: {
+        bool arr = false;
+        TRY(I.is_array_deep(a.this_val, arr));
+        if (arr) tag = "Array";
+        break;
+      }
       case C_ARGUMENTS: tag = "Arguments"; break;
       case C_FUNCTION: tag = "Function"; break;
       case C_ERROR: tag = "Error"; break;
@@ -412,13 +460,20 @@ FN(object_valueOf) {
 
 FN(object_proto_get) {
   StateImpl& I = *S.I;
-  Object* o = a.this_val.t == T_OBJ ? as_obj(a.this_val)->proto : I.proto_of(a.this_val);
+  Object* o = a.this_val.t == T_OBJ ? nullptr : I.proto_of(a.this_val);
+  if (a.this_val.t == T_OBJ) TRY(I.get_proto(as_obj(a.this_val), o));
   return NRes::ret(o ? ov(o) : Value::null());
 }
 
 FN(object_proto_set) {
+  if (a.this_val.t == T_OBJ && as_obj(a.this_val)->is_proxy && (a[0].t == T_OBJ || a[0].is_null())) {
+    Value r, pv = a[0];
+    TRY(S.I->px_call(as_obj(a.this_val), "pxSetProto", &pv, 1, r));
+    if (!S.I->truthy(r)) return S.error("TypeError", "'setPrototypeOf' on proxy: trap returned falsish");
+    return NRes::ret();
+  }
   if (a.this_val.t == T_OBJ && (a[0].t == T_OBJ || a[0].is_null())) {
-    for (Object* p = a[0].t == T_OBJ ? as_obj(a[0]) : nullptr; p; p = p->proto)
+    for (Object* p = a[0].t == T_OBJ ? as_obj(a[0]) : nullptr; p && !p->is_proxy; p = p->proto)
       if (p == as_obj(a.this_val)) return S.error("TypeError", "Cyclic __proto__ value");
     as_obj(a.this_val)->proto = a[0].t == T_OBJ ? as_obj(a[0]) : nullptr;
   }
@@ -540,7 +595,11 @@ FN(array_ctor) {
   return NRes::ret(ov(r));
 }
 
-FN(array_isArray) { return NRes::ret(Value::boolean(S.I->is_array(a[0]))); }
+FN(array_isArray) {
+  bool arr = false;
+  TRY(S.I->is_array_deep(a[0], arr));
+  return NRes::ret(Value::boolean(arr));
+}
 
 FN(array_of) {
   Array* r = S.I->new_array();
@@ -733,6 +792,12 @@ FN(array_at) {
 
 FN(array_iter) {
   StateImpl& I = *S.I;
+  if (a.this_val.t == T_OBJ && as_obj(a.this_val)->cls != C_ARRAY && as_obj(a.this_val)->cls != C_ARGUMENTS) {
+    // An array-like that is not an array (a proxy of one, say): walked through its properties by the prelude.
+    Value args[2] = {a.this_val, Value::number(static_cast<double>(reinterpret_cast<std::intptr_t>(data)))}, r;
+    TRY(I.call(I.get_data(I.generics, I.intern_ascii("arrayIter")), Value(), args, 2, r));
+    return NRes::ret(r);
+  }
   Array* t = arr_this(I, a, "values");
   TRY(t);
   return NRes::ret(ov(I.new_iter(IT_ARRAY, static_cast<IterWhat>(reinterpret_cast<std::intptr_t>(data)), a.this_val)));
@@ -2682,6 +2747,235 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     return nativeStringify(prop({ '': value }, ''), undefined, space);
   } }.stringify);
 
+  // ---- Proxy: the traps and their invariants (the native object model calls these with the target and the handler) ----
+  function trapOf(h, name) { var t = h[name]; if (t === undefined || t === null) return undefined; callable(t); return t; }
+  function sameDesc(a, b) {
+    return Object.is(a.value, b.value) && a.get === b.get && a.set === b.set && a.writable === b.writable && a.enumerable === b.enumerable && a.configurable === b.configurable;
+  }
+  // Whether DESC may be applied over CUR on an object that is (not) EXT: ValidateAndApplyPropertyDescriptor without the apply.
+  function compatible(ext, desc, cur) {
+    if (cur === undefined) return ext;
+    if (!cur.configurable) {
+      if (desc.configurable === true) return false;
+      if ('enumerable' in desc && desc.enumerable !== cur.enumerable) return false;
+      var accDesc = 'get' in desc || 'set' in desc, dataDesc = 'value' in desc || 'writable' in desc, accCur = 'get' in cur;
+      if (!accDesc && !dataDesc) return true;
+      if (accDesc !== accCur) return false;
+      if (accCur) {
+        if ('get' in desc && desc.get !== cur.get) return false;
+        if ('set' in desc && desc.set !== cur.set) return false;
+      } else if (!cur.writable) {
+        if (desc.writable === true) return false;
+        if ('value' in desc && !Object.is(desc.value, cur.value)) return false;
+      }
+    }
+    return true;
+  }
+  function toDesc(o) {
+    if (!isObj(o)) throw new TypeError('Property description must be an object');
+    var d = {};
+    if ('enumerable' in o) d.enumerable = !!o.enumerable;
+    if ('configurable' in o) d.configurable = !!o.configurable;
+    if ('value' in o) d.value = o.value;
+    if ('writable' in o) d.writable = !!o.writable;
+    if ('get' in o) { var g = o.get; if (g !== undefined && typeof g !== 'function') throw new TypeError('Getter must be a function'); d.get = g; }
+    if ('set' in o) { var s = o.set; if (s !== undefined && typeof s !== 'function') throw new TypeError('Setter must be a function'); d.set = s; }
+    if (('get' in d || 'set' in d) && ('value' in d || 'writable' in d)) throw new TypeError('Invalid property descriptor. Cannot both specify accessors and a value or writable attribute');
+    return d;
+  }
+  function complete(d) {
+    if ('get' in d || 'set' in d) { if (!('get' in d)) d.get = undefined; if (!('set' in d)) d.set = undefined; }
+    else { if (!('value' in d)) d.value = undefined; if (!('writable' in d)) d.writable = false; }
+    if (!('enumerable' in d)) d.enumerable = false;
+    if (!('configurable' in d)) d.configurable = false;
+    return d;
+  }
+  G.pxGet = function (t, h, k, r) {
+    var trap = trapOf(h, 'get');
+    if (trap === undefined) return Reflect.get(t, k, r);
+    var v = trap.call(h, t, k, r), d = Reflect.getOwnPropertyDescriptor(t, k);
+    if (d !== undefined && !d.configurable) {
+      if ('value' in d && !d.writable && !Object.is(v, d.value)) throw new TypeError("'get' on proxy: the value differs from the target's read-only, non-configurable property");
+      if (!('value' in d) && d.get === undefined && v !== undefined) throw new TypeError("'get' on proxy: the target's non-configurable accessor has no getter");
+    }
+    return v;
+  };
+  G.pxSet = function (t, h, k, v, r) {
+    var trap = trapOf(h, 'set');
+    if (trap === undefined) return Reflect.set(t, k, v, r);
+    if (!trap.call(h, t, k, v, r)) return false;
+    var d = Reflect.getOwnPropertyDescriptor(t, k);
+    if (d !== undefined && !d.configurable) {
+      if ('value' in d && !d.writable && !Object.is(v, d.value)) throw new TypeError("'set' on proxy: the target's property is read-only and non-configurable");
+      if (!('value' in d) && d.set === undefined) throw new TypeError("'set' on proxy: the target's non-configurable accessor has no setter");
+    }
+    return true;
+  };
+  G.pxHas = function (t, h, k) {
+    var trap = trapOf(h, 'has');
+    if (trap === undefined) return Reflect.has(t, k);
+    var r = !!trap.call(h, t, k);
+    if (!r) {
+      var d = Reflect.getOwnPropertyDescriptor(t, k);
+      if (d !== undefined && (!d.configurable || !Reflect.isExtensible(t))) throw new TypeError("'has' on proxy: the target's property cannot be reported as absent");
+    }
+    return r;
+  };
+  G.pxDelete = function (t, h, k) {
+    var trap = trapOf(h, 'deleteProperty');
+    if (trap === undefined) return Reflect.deleteProperty(t, k);
+    if (!trap.call(h, t, k)) return false;
+    var d = Reflect.getOwnPropertyDescriptor(t, k);
+    if (d === undefined) return true;
+    if (!d.configurable) throw new TypeError("'deleteProperty' on proxy: the target's property is non-configurable");
+    if (!Reflect.isExtensible(t)) throw new TypeError("'deleteProperty' on proxy: the target is not extensible");
+    return true;
+  };
+  G.pxGetOwn = function (t, h, k) {
+    var trap = trapOf(h, 'getOwnPropertyDescriptor');
+    if (trap === undefined) return Reflect.getOwnPropertyDescriptor(t, k);
+    var r = trap.call(h, t, k), d = Reflect.getOwnPropertyDescriptor(t, k);
+    if (r !== undefined && !isObj(r)) throw new TypeError("'getOwnPropertyDescriptor' on proxy: the trap returned neither an object nor undefined");
+    if (r === undefined) {
+      if (d === undefined) return undefined;
+      if (!d.configurable || !Reflect.isExtensible(t)) throw new TypeError("'getOwnPropertyDescriptor' on proxy: the target's property cannot be reported as absent");
+      return undefined;
+    }
+    var ext = Reflect.isExtensible(t), res = complete(toDesc(r));
+    if (!compatible(ext, res, d)) throw new TypeError("'getOwnPropertyDescriptor' on proxy: the descriptor is incompatible with the target's property");
+    if (!res.configurable) {
+      if (d === undefined || d.configurable) throw new TypeError("'getOwnPropertyDescriptor' on proxy: a configurable or absent property was reported as non-configurable");
+      if ('writable' in res && !res.writable && d.writable) throw new TypeError("'getOwnPropertyDescriptor' on proxy: a writable property was reported as non-configurable and read-only");
+    }
+    return res;
+  };
+  G.pxDefine = function (t, h, k, desc) {
+    var trap = trapOf(h, 'defineProperty');
+    if (trap === undefined) return Reflect.defineProperty(t, k, desc);
+    var given = toDesc(desc), shown = {};
+    for (var f in given) shown[f] = given[f];
+    if (!trap.call(h, t, k, shown)) return false;
+    var d = Reflect.getOwnPropertyDescriptor(t, k), ext = Reflect.isExtensible(t), nonConfig = given.configurable === false;
+    if (d === undefined) {
+      if (!ext) throw new TypeError("'defineProperty' on proxy: the target is not extensible");
+      if (nonConfig) throw new TypeError("'defineProperty' on proxy: a non-configurable property that the target lacks was defined");
+    } else {
+      if (!compatible(ext, given, d)) throw new TypeError("'defineProperty' on proxy: the descriptor is incompatible with the target's property");
+      if (nonConfig && d.configurable) throw new TypeError("'defineProperty' on proxy: the target's property is configurable");
+      if ('value' in d && !d.configurable && d.writable && given.writable === false) throw new TypeError("'defineProperty' on proxy: the target's property is writable");
+    }
+    return true;
+  };
+  G.pxKeys = function (t, h) {
+    var trap = trapOf(h, 'ownKeys');
+    if (trap === undefined) return Reflect.ownKeys(t);
+    var r = trap.call(h, t);
+    if (!isObj(r)) throw new TypeError("'ownKeys' on proxy: the trap did not return an object");
+    var keys = [], n = toLen(r.length);
+    for (var i = 0; i < n; i++) {
+      var k = r[i];
+      if (typeof k !== 'string' && typeof k !== 'symbol') throw new TypeError("'ownKeys' on proxy: a key is neither a string nor a symbol");
+      if (keys.indexOf(k) >= 0) throw new TypeError("'ownKeys' on proxy: the trap returned a duplicate key");
+      keys.push(k);
+    }
+    var ext = Reflect.isExtensible(t), own = Reflect.ownKeys(t), fixed = [], loose = [];
+    for (var j = 0; j < own.length; j++) {
+      var d = Reflect.getOwnPropertyDescriptor(t, own[j]);
+      (d !== undefined && !d.configurable ? fixed : loose).push(own[j]);
+    }
+    if (ext && fixed.length === 0) return keys;
+    var left = keys.slice();
+    function take(list) {
+      for (var x = 0; x < list.length; x++) {
+        var at = left.indexOf(list[x]);
+        if (at < 0) throw new TypeError("'ownKeys' on proxy: the result lacks a key of the target");
+        left.splice(at, 1);
+      }
+    }
+    take(fixed);
+    if (ext) return keys;
+    take(loose);
+    if (left.length) throw new TypeError("'ownKeys' on proxy: the result has a key the non-extensible target lacks");
+    return keys;
+  };
+  G.pxGetProto = function (t, h) {
+    var trap = trapOf(h, 'getPrototypeOf');
+    if (trap === undefined) return Reflect.getPrototypeOf(t);
+    var p = trap.call(h, t);
+    if (p !== null && !isObj(p)) throw new TypeError("'getPrototypeOf' on proxy: the trap returned neither an object nor null");
+    if (Reflect.isExtensible(t)) return p;
+    if (p !== Reflect.getPrototypeOf(t)) throw new TypeError("'getPrototypeOf' on proxy: the non-extensible target has another prototype");
+    return p;
+  };
+  G.pxSetProto = function (t, h, p) {
+    var trap = trapOf(h, 'setPrototypeOf');
+    if (trap === undefined) return Reflect.setPrototypeOf(t, p);
+    if (!trap.call(h, t, p)) return false;
+    if (Reflect.isExtensible(t)) return true;
+    if (p !== Reflect.getPrototypeOf(t)) throw new TypeError("'setPrototypeOf' on proxy: the non-extensible target has another prototype");
+    return true;
+  };
+  G.pxIsExt = function (t, h) {
+    var trap = trapOf(h, 'isExtensible');
+    if (trap === undefined) return Reflect.isExtensible(t);
+    var r = !!trap.call(h, t);
+    if (r !== Reflect.isExtensible(t)) throw new TypeError("'isExtensible' on proxy: the result differs from the target's");
+    return r;
+  };
+  G.pxPrevent = function (t, h) {
+    var trap = trapOf(h, 'preventExtensions');
+    if (trap === undefined) return Reflect.preventExtensions(t);
+    var r = !!trap.call(h, t);
+    if (r && Reflect.isExtensible(t)) throw new TypeError("'preventExtensions' on proxy: the target is still extensible");
+    return r;
+  };
+  G.pxApply = function (t, h, self, args) {
+    var trap = trapOf(h, 'apply');
+    if (trap === undefined) return Reflect.apply(t, self, args);
+    return trap.call(h, t, self, args);
+  };
+  G.pxConstruct = function (t, h, args, nt) {
+    var trap = trapOf(h, 'construct');
+    if (trap === undefined) return Reflect.construct(t, args, nt);
+    var o = trap.call(h, t, args, nt);
+    if (!isObj(o)) throw new TypeError("'construct' on proxy: the trap did not return an object");
+    return o;
+  };
+
+  G.toDesc = toDesc;
+  G.arrayIter = function (o, what) {
+    return (function* () {
+      for (var i = 0; i < toLen(o.length); i++) yield what === 0 ? i : what === 1 ? o[i] : [i, o[i]];
+    })();
+  };
+  // Object.preventExtensions (1), seal (2) and freeze (3) of a proxy, through its traps.
+  G.pxFreeze = function (o, level) {
+    if (!Reflect.preventExtensions(o)) throw new TypeError("'preventExtensions' on proxy: trap returned falsish");
+    if (level < 2) return;
+    var keys = Reflect.ownKeys(o);
+    for (var i = 0; i < keys.length; i++) {
+      var d = { configurable: false };
+      if (level === 3) { var cur = Reflect.getOwnPropertyDescriptor(o, keys[i]); if (cur === undefined) continue; if ('value' in cur) d.writable = false; }
+      if (!Reflect.defineProperty(o, keys[i], d)) throw new TypeError("'defineProperty' on proxy: trap returned falsish");
+    }
+  };
+  // Object.isExtensible (0), isSealed (2), isFrozen (3).
+  G.pxIsFrozen = function (o, level) {
+    var ext = Reflect.isExtensible(o);
+    if (level === 0) return ext;
+    if (ext) return false;
+    var keys = Reflect.ownKeys(o);
+    for (var i = 0; i < keys.length; i++) {
+      var d = Reflect.getOwnPropertyDescriptor(o, keys[i]);
+      if (d !== undefined && (d.configurable || (level === 3 && 'value' in d && d.writable))) return false;
+    }
+    return true;
+  };
+  def(Proxy, 'revocable', { revocable(target, handler) {
+    var p = new Proxy(target, handler);
+    return { proxy: p, revoke: [() => { G.pxRevoke(p); }][0] };
+  } }.revocable);
+
   // Iterator.prototype is %IteratorPrototype%; its constructor and toStringTag are accessors (web compatibility).
   Object.defineProperty(Iterator, 'prototype', { writable: false });
   function weirdAccessor(key, value, what) {
@@ -2982,6 +3276,7 @@ void StateImpl::init_lib() {
   add_prop(async_generator_proto, sym_asyncIterator, ov(new_native("[Symbol.asyncIterator]", return_this, 0)), P_WRITABLE | P_CONFIG);
   add_prop(async_generator_proto, sym_toStringTag, sv(intern_ascii("AsyncGenerator")), P_CONFIG);
   Value prelude_args[3] = {ov(new_native("def", prelude_def, 3)), ov(generics), ov(new_native("enqueue", prelude_enqueue, 1))};
+  init_lib_proxy(*this);
   if (!run_source(*this, kPrelude, "<prelude>", installer) || !call(installer, Value(), prelude_args, 3, ignored)) {
     Result r = error_result();
     fprintf(stderr, "nfcast-js: the prelude failed: %s: %s\n%s\n", r.exc_type.c_str(), r.message.c_str(), r.stack.c_str());

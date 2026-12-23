@@ -496,11 +496,15 @@ bool StateImpl::instance_of(Value v, Value ctor, bool& out, bool ordinary) {
   Value pv;
   if (!get(ov(f), a_prototype, pv)) return false;
   if (pv.t != T_OBJ) return throw_type("Function has non-object prototype in instanceof check");
-  for (Object* o = as_obj(v)->proto; o; o = o->proto)
+  Object* o = nullptr;
+  if (!get_proto(as_obj(v), o)) return false;
+  while (o) {
     if (o == as_obj(pv)) {
       out = true;
       break;
     }
+    if (!get_proto(o, o)) return false;
+  }
   return true;
 }
 
@@ -1097,7 +1101,9 @@ reload:
         }
         Key k;
         CHECK(to_key(sp[-2], k));
-        sp[-2] = Value::boolean(has_prop(as_obj(sp[-1]), k));
+        int has = has_prop3(as_obj(sp[-1]), k);
+        CHECK(has >= 0);
+        sp[-2] = Value::boolean(has != 0);
         sp--;
         break;
       }
@@ -1363,7 +1369,9 @@ reload:
         // [with object] -> whether a name looked up there is its property (and not listed in its Symbol.unscopables)
         Value w = sp[-1];
         Key k = key_atom(as_str(code->consts[in.a]));
-        bool has = has_prop(as_obj(w), k);
+        int found = has_prop3(as_obj(w), k);
+        CHECK(found >= 0);
+        bool has = found != 0;
         if (has) {
           Value un, hidden;
           CHECK(get(w, sym_unscopables, un));
@@ -1573,7 +1581,7 @@ reload:
         }
         if (srcv.t == T_OBJ) {
           std::vector<Value> keys;
-          own_keys(as_obj(srcv), keys, true, true, true);
+          CHECK(own_keys(as_obj(srcv), keys, true, true, true));
           for (Value kv : keys) {
             Key k;
             CHECK(to_key(kv, k));
@@ -1826,9 +1834,9 @@ reload:
           CHECK(to_object(sp[-1], o));
           it->target = ov(o);
           std::vector<Value> seen;
-          for (Object* q = o; q; q = q->proto) {
+          for (Object* q = o; q;) {
             std::size_t before = it->keys.size();
-            own_keys(q, it->keys, true, true, false);
+            CHECK(own_keys(q, it->keys, true, true, false));
             if (q != o) {  // an inherited name an earlier object already gave is dropped
               std::size_t w = before;
               for (std::size_t i = before; i < it->keys.size(); i++) {
@@ -1838,6 +1846,7 @@ reload:
               }
               it->keys.resize(w);
             }
+            CHECK(get_proto(q, q));
           }
         } else {
           it->target = ov(it);

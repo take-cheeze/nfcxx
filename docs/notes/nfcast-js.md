@@ -21,7 +21,7 @@ nfcast::js::Result r = S.exec("[1, 2, 3].map(x => add(x, 10)).join()", "main.js"
 ```
 
 **Not a QuickJS replacement yet**: see "What is missing" and "The way to mruby-mvjs" below. On test262 (revision
-`2d7b22ad5277`, each file in sloppy and strict mode) it passes 38,629 of 54,110 files (71.4%), where the quickjs-ng that
+`2d7b22ad5277`, each file in sloppy and strict mode) it passes 39,334 of 54,110 files (72.7%), where the quickjs-ng that
 rpg-maker-clone pins passes 83.2%; `tests/nfcast-js/test262.py` measures it.
 
 ## Layout
@@ -40,6 +40,7 @@ rpg-maker-clone pins passes 83.2%; `tests/nfcast-js/test262.py` measures it.
 | `nfcast_js_regex.cpp` | the regular expression compiler and matcher, RegExp objects |
 | `nfcast_js_typed.cpp` | ArrayBuffer, the typed arrays, DataView |
 | `nfcast_js_date.cpp` | Date |
+| `nfcast_js_proxy.cpp` | Proxy: where the object model hands an operation to a handler's trap |
 
 Tests: `tests/nfcast-js/run.sh` (below). `NFCAST_JS_DIS=1` prints the bytecode of every compiled function on stderr.
 
@@ -147,7 +148,7 @@ run (JavaScript called from C) does not collect. A host that keeps a value acros
   (the registry and the well-known symbols `iterator`, `asyncIterator`, `hasInstance`, `toPrimitive`, `toStringTag`,
   `species`, `dispose`, `asyncDispose`), Math, JSON, Map, Set (with the set-algebra methods), Promise, RegExp, Date,
   ArrayBuffer (resizable too), SharedArrayBuffer (one thread: no Atomics), the typed arrays, DataView, Reflect,
-  DisposableStack / AsyncDisposableStack / SuppressedError,
+  DisposableStack / AsyncDisposableStack / SuppressedError, Proxy (every trap, with its invariants),
   Iterator and the iterator helpers, WeakMap / WeakSet / WeakRef / FinalizationRegistry (see below), the iteration protocol, Error and its subtypes (`cause`, `stack`, AggregateError), the URI functions, `parseInt`,
   `parseFloat`, `isNaN`, `isFinite`, `globalThis`, `console`, `queueMicrotask`.
 
@@ -156,7 +157,7 @@ run (JavaScript called from C) does not collect. A host that keeps a value acros
 Each of these is a `SyntaxError` naming it, or an absent global, not a silent difference:
 
 - Modules (`import` / `export`, dynamic `import()`), BigInt.
-- Proxy, Atomics, Temporal, Intl, `String.prototype.normalize`.
+- Atomics, Temporal, Intl, `String.prototype.normalize`.
 - In regular expressions: Unicode property escapes (`\p{...}`), the `v` flag, inline modifiers, duplicate group names.
 - Some early errors: the common ones are checked (redeclarations, strict-mode names and literals, parameter lists,
   class member rules, labels, misplaced `super` / `new.target` / `yield` / `await`), the rarer ones are not, so some
@@ -215,7 +216,7 @@ and direct `eval` over the caller's scope (damage formulas read locals such as `
 2. A build of `mruby-mvjs` against nfcast-js behind a switch, compared frame by frame with the QuickJS build. No MV or MZ
    core script has been run on nfcast-js yet.
 
-For test262 the largest remaining groups are BigInt, modules, Proxy and Unicode property escapes; the
+For test262 the largest remaining groups are BigInt, modules and Unicode property escapes; the
 14% of the suite that is Temporal and Intl is out of scope (QuickJS does not pass it either).
 
 ## Tests

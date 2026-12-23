@@ -72,7 +72,8 @@ enum Class : std::uint8_t {
   C_ARRAYBUFFER,
   C_TYPEDARRAY,
   C_DATAVIEW,
-  C_HOST
+  C_HOST,
+  C_PROXY  // a proxy whose target is not callable (a callable one is C_FUNCTION)
 };
 
 enum : std::uint8_t { P_WRITABLE = 1, P_ENUM = 2, P_CONFIG = 4, P_ACCESSOR = 8, P_ALL = 7 };
@@ -86,6 +87,7 @@ struct Prop {
 struct Object : GcObj {
   Class cls = C_OBJECT;
   bool extensible = true;
+  bool is_proxy = false;  // a Function made by `new Proxy` (nfcast_js_proxy.cpp)
   Object* proto = nullptr;
   std::vector<Prop> props;
   std::unordered_map<GcObj*, std::uint32_t>* index = nullptr;  // key -> position in props, once there are many
@@ -439,12 +441,19 @@ struct StateImpl {
   int put_prop(Value base, const Key& k, Value v, Value* setter = nullptr);
   bool get(Value base, GcObj* atom, Value& out) { return get_prop(base, key_atom(atom), out) >= 0; }
   bool put(Value base, GcObj* atom, Value v) { return put_prop(base, key_atom(atom), v) >= 0; }
-  bool has_prop(Object* o, const Key& k);
+  bool has_prop(Object* o, const Key& k) { return has_prop3(o, k) > 0; }
+  int has_prop3(Object* o, const Key& k);  // -1: a proxy's trap threw
+  // Proxy: the prelude's HELPER called with the proxy's target, its handler and EXTRA.
+  bool px_call(Object* proxy, const char* helper, const Value* extra, int n, Value& out);
+  int px_get_own(Object* o, const Key& k, Value& out, std::uint8_t* flags);
+  int px_set(Object* o, const Key& k, Value v, Value receiver);  // 1 written, 0 refused, -1 threw
+  bool get_proto(Object* o, Object*& out);
+  bool is_array_deep(Value v, bool& out);  // IsArray: through proxies
   bool has_own(Object* o, const Key& k);
   bool delete_prop(Object* o, const Key& k, bool& ok);
   // Defines or redefines an own property (Object.defineProperty without the validation of the old attributes).
   bool define_own(Object* o, const Key& k, Value v, std::uint8_t flags);
-  void own_keys(Object* o, std::vector<Value>& out, bool only_enumerable, bool strings, bool symbols);
+  bool own_keys(Object* o, std::vector<Value>& out, bool only_enumerable, bool strings, bool symbols);  // false: a proxy's trap threw
   bool set_array_length(Array* a, Value v);
   Object* proto_of(Value v);  // where the lookup of a primitive's properties starts; null for undefined / null
 
@@ -542,6 +551,7 @@ void init_lib_more(StateImpl& I);
 bool define_from_desc(StateImpl& I, Object* o, const Key& k, Value desc, bool* rejected);
 // nfcast_js_date.cpp: Date.
 void init_lib_date(StateImpl& I);
+void init_lib_proxy(StateImpl& I);
 // nfcast_js_regex.cpp: RegExp (after the generics object exists).
 void init_lib_regex(StateImpl& I);
 // nfcast_js_text.cpp: String, Number, Boolean, Symbol, Math and JSON.

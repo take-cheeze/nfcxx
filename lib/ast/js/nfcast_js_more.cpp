@@ -110,6 +110,11 @@ FN(reflect_set) {
   Value v, cur;
   std::uint8_t fl = 0;
   for (Object* p = o; p; p = p->proto) {
+    if (p->is_proxy) {
+      int r = I.px_set(p, k, a[2], a.argc > 3 ? a.argv[3] : a[0]);
+      if (r < 0) return NRes::err();
+      return NRes::ret(Value::boolean(r != 0));
+    }
     int have = I.get_own(p, k, cur, &fl);
     if (!have) continue;
     if (have == 2) {
@@ -125,7 +130,18 @@ FN(reflect_set) {
   if (recv.t != T_OBJ) return NRes::ret(Value::boolean(false));
   Object* r = as_obj(recv);
   int have = I.get_own(r, k, cur, &fl);
+  if (have < 0) return NRes::err();
   if (have == 2 || (have == 1 && !(fl & P_WRITABLE))) return NRes::ret(Value::boolean(false));
+  if (r->is_proxy) {  // the receiver's own defineProperty trap decides
+    Object* d = I.new_object();
+    I.add_prop(d, I.a_value, a[2], P_ALL);
+    if (!have) {
+      for (Str* name : {I.a_writable, I.a_enumerable, I.a_configurable}) I.add_prop(d, name, Value::boolean(true), P_ALL);
+    }
+    Value extra[2] = {I.key_value(k), ov(d)}, ok;
+    TRY(I.px_call(r, "pxDefine", extra, 2, ok));
+    return NRes::ret(Value::boolean(I.truthy(ok)));
+  }
   if (!have && !r->extensible) return NRes::ret(Value::boolean(false));
   TRY(I.define_own(r, k, a[2], have ? fl : static_cast<std::uint8_t>(P_ALL)));
   return NRes::ret(Value::boolean(true));
@@ -137,7 +153,9 @@ FN(reflect_has) {
   Key k;
   TRY(target(I, a, o, "has"));
   TRY(I.to_key(a[1], k));
-  return NRes::ret(Value::boolean(I.has_prop(o, k)));
+  int has = I.has_prop3(o, k);
+  if (has < 0) return NRes::err();
+  return NRes::ret(Value::boolean(has != 0));
 }
 
 FN(reflect_ownKeys) {
@@ -145,7 +163,7 @@ FN(reflect_ownKeys) {
   Object* o = nullptr;
   TRY(target(I, a, o, "ownKeys"));
   Array* r = I.new_array();
-  I.own_keys(o, r->elems, false, true, true);
+  TRY(I.own_keys(o, r->elems, false, true, true));
   return NRes::ret(ov(r));
 }
 
@@ -154,6 +172,12 @@ FN(reflect_misc) {
   StateImpl& I = *S.I;
   Object* o = nullptr;
   TRY(target(I, a, o, "getPrototypeOf"));
+  if (o->is_proxy) {
+    static const char* const helpers[] = {"pxGetProto", "pxIsExt", "pxPrevent"};
+    Value r;
+    TRY(I.px_call(o, helpers[which(data)], nullptr, 0, r));
+    return NRes::ret(r);
+  }
   switch (which(data)) {
     case 0: return NRes::ret(o->proto ? ov(o->proto) : Value::null());
     case 1: return NRes::ret(Value::boolean(o->extensible));
@@ -167,9 +191,14 @@ FN(reflect_setPrototypeOf) {
   TRY(target(I, a, o, "setPrototypeOf"));
   if (a[1].t != T_OBJ && !a[1].is_null()) return S.error("TypeError", "Object prototype may only be an Object or null");
   Object* p = a[1].t == T_OBJ ? as_obj(a[1]) : nullptr;
+  if (o->is_proxy) {
+    Value r, pv = a[1];
+    TRY(I.px_call(o, "pxSetProto", &pv, 1, r));
+    return NRes::ret(Value::boolean(I.truthy(r)));
+  }
   if (p == o->proto) return NRes::ret(Value::boolean(true));
   if (!o->extensible) return NRes::ret(Value::boolean(false));
-  for (Object* q = p; q; q = q->proto)
+  for (Object* q = p; q && !q->is_proxy; q = q->proto)
     if (q == o) return NRes::ret(Value::boolean(false));
   o->proto = p;
   return NRes::ret(Value::boolean(true));
