@@ -3,6 +3,8 @@
 # and the same values. A module for the Ruby scripts; the bash scripts call its command line (see the end of this file).
 # tests/host-sys/run.sh is the differential test.
 require "open3"
+require "tmpdir"
+require "fileutils"
 
 # The C and C++ compilers when NFCXX_CC and NFCXX_CXX are not set: a cross target's (scripts/pathb-dump.rb), else gcc and g++.
 # Globals and not the environment, which a compiled build cannot change.
@@ -11,6 +13,20 @@ $host_sys_cxx = "g++"
 
 module HostSys
   module_function
+
+  # Yields the EDG options of a front-end run that instantiates the templates a C++ file uses. cpfe lists them for EDG's
+  # prelinker, by default in <stem>.ti in its working directory. Nothing here reads the list, but EDG wants a regular file, so it
+  # goes to a private temporary directory: the base directory may be read-only, and two files of one name may compile at once.
+  # Only Path B's front end: libclang-edg's and the layout one (EDG's C++ back-end configuration) write no list and refuse the option.
+  def used_templates
+    # (mktmpdir and an ensure, not its block form: the compiled helpers take this form)
+    dir = Dir.mktmpdir("cpfe-ti")
+    begin
+      yield ["-tused", "--template_info_file=#{File.expand_path(dir)}/used.ti"]
+    ensure
+      FileUtils.rm_rf(dir)
+    end
+  end
 
   # abs_path PATH: the absolute path of PATH, which need not exist (what realpath -m does)
   # a directory that exists without search permission is not entered (bash's cd fails), so the path is returned as it is

@@ -1,0 +1,13 @@
+sum 496536
+reductions -3 997 -1.5 1495.5 248268 fffff ffffffe0 fffffc3c 1 1 -1000
+factorial 1307674368000
+array 5 2 3 14
+private 1 2 1 2 14204
+single 11 4 master 1 sections 1 1 1 seen 4
+parallel sections 2 3
+threadprivate 88 7
+orphaned 200
+nested 15 2
+if 31
+global 3
+f8 136

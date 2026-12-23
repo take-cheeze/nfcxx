@@ -44,6 +44,8 @@ for be in $backends; do
       tag="$be-$mode-$prog"
       tags+=("$tag")
       while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.05; done
+      # (a failure until the job has written its result: a job that is killed must not go unnoticed)
+      echo "FAIL $be $mode $prog: the job ended without a result" > "$tmp/$tag.msg"; touch "$tmp/$tag.fail"
       (
         want=tests/angelscript/$prog.expected.txt; [ $prog = game ] && want=tests/angelscript/expected.txt
         bin=$tmp/$tag
@@ -53,7 +55,7 @@ for be in $backends; do
           { echo "FAIL $be $mode $prog: compile"; grep -m10 -A3 ' error' <<<"$out" || head -10 <<<"$out"; } > "$bin.msg"
           touch "$bin.fail"
         elif "$bin" >"$bin.out" 2>&1 && diff -u "$want" "$bin.out" >"$bin.diff"; then
-          echo "ok   $be $mode angelscript $prog ($ver)" > "$bin.msg"
+          echo "ok   $be $mode angelscript $prog ($ver)" > "$bin.msg"; rm "$bin.fail"
         else
           { echo "FAIL $be $mode $prog: output"; head -30 "$bin.diff" "$bin.out"; } > "$bin.msg"
           touch "$bin.fail"

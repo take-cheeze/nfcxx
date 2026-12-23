@@ -192,6 +192,16 @@ unless File.file?(static_stub)
   File.write("#{static_stub}.#{Process.pid}", "INPUT ( -lgcc_eh )\n")
   File.rename("#{static_stub}.#{Process.pid}", static_stub)
 end
+# -static-libstdc++: the same for -lstdc++, in a directory of its own (libgcc_s stays shared unless -static-libgcc asks too)
+static_cxx = "#{out}/static-cxx/libstdc++.a"
+unless File.file?(static_cxx)
+  system_cxx = Open3.capture2(cc_bin, "-print-file-name=libstdc++.a")[0].chomp
+  if system_cxx.start_with?("/") # the bare name: this compiler has none
+    FileUtils.mkdir_p("#{out}/static-cxx")
+    File.write("#{static_cxx}.#{Process.pid}", "INPUT ( #{system_cxx} )\n")
+    File.rename("#{static_cxx}.#{Process.pid}", static_cxx)
+  end
+end
 
 cpfe = env("PATHB_CPFE") || "#{root}/build/pathb/cmake/bin/cpfe"
 darwin = Open3.capture2("uname", "-s")[0].chomp == "Darwin"

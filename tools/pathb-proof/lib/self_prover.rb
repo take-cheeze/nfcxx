@@ -1570,7 +1570,99 @@ module PathbProof
           ce[vname] = model[vname].to_s
         end
       end
+      if verify_lia_counterexample(path_cond, condition, ce) == :invalid
+        return ["unknown", {}]
+      end
       ["refuted", ce]
+    end
+
+    # ── Independent concrete counterexample evaluator ──
+    # Returns true/false/Integer when the expression can be evaluated exactly under `env`,
+    # or nil when an expression uses arrays, FP, or an unbound variable.
+    def self.eval_ce(expr, env)
+      return expr.value if expr.is_a?(SymExpr::SBoolVal)
+      return expr.value if expr.is_a?(SymExpr::SBVVal)
+      if expr.is_a?(SymExpr::SVar)
+        return nil unless env.key?(expr.name)
+        return env[expr.name]
+      end
+      if expr.is_a?(SymExpr::SUnOp)
+        v = eval_ce(expr.operand, env)
+        return nil if v.nil?
+        case expr.op
+        when "not" then return !v
+        when "to_bool" then return v != 0
+        when "neg" then return -v
+        when "sext", "zext", "trunc" then return v
+        end
+        return nil
+      end
+      if expr.is_a?(SymExpr::SBinOp)
+        l = eval_ce(expr.lhs, env)
+        r = eval_ce(expr.rhs, env)
+        return nil if l.nil? || r.nil?
+        case expr.op
+        when "and" then return l && r
+        when "or" then return l || r
+        when "implies" then return !l || r
+        when "eq" then return l == r
+        when "ne" then return l != r
+        when "slt", "ult" then return l < r
+        when "sle", "ule" then return l <= r
+        when "sgt", "ugt" then return l > r
+        when "sge", "uge" then return l >= r
+        when "add" then return l + r
+        when "sub" then return l - r
+        when "mul" then return l * r
+        when "sdiv"
+          return nil if r == 0
+          q = l.abs / r.abs
+          return (l < 0) ^ (r < 0) ? -q : q
+        when "srem"
+          return nil if r == 0
+          q = l.abs / r.abs
+          q = -q if (l < 0) ^ (r < 0)
+          return l - q * r
+        when "udiv"
+          return nil if r <= 0 || l < 0
+          return l.div(r)
+        when "urem"
+          return nil if r <= 0 || l < 0
+          return l % r
+        end
+        return nil
+      end
+      if expr.is_a?(SymExpr::SIte)
+        c = eval_ce(expr.cond, env)
+        return nil if c.nil?
+        return eval_ce(c ? expr.then_v : expr.else_v, env)
+      end
+      nil
+    end
+
+    # Checks that a reported LIA counterexample truly satisfies all path conditions
+    # and falsifies the goal. Returns :valid, :invalid, or :skip.
+    def self.verify_lia_counterexample(path_cond, condition, ce)
+      env = {}
+      ce.each do |k, v|
+        if v == "true"
+          env[k] = true
+        elsif v == "false"
+          env[k] = false
+        elsif v =~ /\A-?\d+\z/
+          env[k] = v.to_i
+        else
+          return :skip
+        end
+      end
+      path_cond.each do |pc|
+        pv = eval_ce(pc, env)
+        return :skip if pv.nil?
+        return :invalid unless pv
+      end
+      cv = eval_ce(condition, env)
+      return :skip if cv.nil?
+      cv ? :invalid : :valid
     end
 
     # ── Batch entry point (drop-in replacement for LeanProver.solve_obligations_lean) ──

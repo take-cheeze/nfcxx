@@ -17,6 +17,8 @@ below, on the gcc backend.
 | `-fvisibility=*`, `-fvisibility-inlines-hidden` | ignored, as `nfcc` ignores them (`docs/notes/realworld.md`). They change the exports of a `-shared` object; that is the one place this could matter |
 | `-fPIC`, `-fPIE`, `-pie`, `-rdynamic` | passed to the C compile and the link |
 | `-pthread` | passed to the C compile and the link |
+| `-static`, `-static-pie`, `-static-libgcc`, `-static-libstdc++` | eccp knows none of them, so they are passed to the C compiler that links (`-static` also to the compile). The links of both back ends name `-lstdc++` and `-lgcc_s`, so the C compiler's own handling is not enough: a `-L` of a directory that holds only the static form comes first. gcc back end (`scripts/static-libs.rb`): a `libgcc_s.a` script for `libgcc_eh`, and a copy of `libstdc++.a` with the symbols EDG's runtime and the EH shim also define made weak, so theirs take precedence as in a dynamic link and the program's own duplicate definitions stay an error. Path B (`scripts/pathb-static.rb`, `scripts/pathb-ldrt.rb`): scripts for `libgcc_eh` and the system's `libstdc++.a`. Test: `tests/cxx-driver/run.sh` (Linux) |
+| `-no-pie`, `-shared-libgcc`, `-nostartfiles`, `-nodefaultlibs`, `-nostdlib`, `-nolibc` | passed to the link, dropped for a `-c`. The driver's own link still names libstdc++, libgcc_s, libpthread and libm under `-nostdlib` and `-nodefaultlibs`; only what the C compiler adds itself (the C library, the startup files) goes away. Test: `tests/cxx-driver/run.sh` (Linux) |
 | `-isystem DIR`, `-isystemDIR` | a system include directory, after the host's own |
 | `-iquote DIR`, `-iquoteDIR` | searched as `-IDIR`, so also for `<...>` includes (gcc searches it for `"..."` only). Before, DIR was taken as an input file ("is a directory"). Test: `tests/cxx-driver/run.sh` |
 | `-idirafter DIR`, `-idirafterDIR` | as `-isystem DIR`: after the `-I` directories. Before, DIR was taken as an input file. Test: `tests/cxx-driver/run.sh` |
@@ -102,8 +104,30 @@ functions taken from `nfcxx`). The live service is not reachable from the develo
 workflow is the test of the real one. The GitHub Actions cache is 10 GB per repository and is shared with sccache and
 `actions/cache`; the workflows do not set `NFCXX_CACHE_REMOTE` yet.
 
-Refused (eccp says `unknown option`): `-fno-rtti`, `-fno-exceptions`, and every other option not in the table, since
-each of them would change the meaning of the code or is not implemented.
+### Options that change the language, the layout or the checks
+
+`scripts/pathb-options.rb` holds them. In each group the last option wins, and an opposite form undoes it.
+
+| option | back ends | what happens |
+| --- | --- | --- |
+| `-fno-rtti`, `-fno-exceptions` | both | EDG's `--no_rtti`, `--no_exceptions`: `typeid` or `throw` is an error and the macros (`__GXX_RTTI`, `__cpp_rtti`; `__EXCEPTIONS`, `__cpp_exceptions`) are undefined. Without RTTI exceptions still work |
+| `-fshort-enums`, `-fpack-struct[=N]`, `-funsigned-bitfields`, `-fno-char8_t` | both | EDG's switches; the sizes, offsets and values are g++'s (a `.c` input gets the first three too; where the system C compiler is clang, the gcc back end's C files keep signed bit-fields, with clang's warning). As with GCC, a program built so does not share affected types with libraries built without them |
+| `-ftrapv` | Path B | signed `+ - *` and unary `-` abort on overflow (the checks of `-fsanitize=signed-integer-overflow`, without the report) |
+| `-ftrivial-auto-var-init=zero`, `=pattern` | Path B | a local without an initializer starts as zero bytes, or as `0xFE` bytes (padding too; a `bool` is false) unless it is `__attribute__((uninitialized))` |
+| `-fstack-protector`, `-strong`, `-all` | Path B, x86-64 and arm64 Linux | a guard word above the locals (`%fs:40`; on arm64 `__stack_chk_guard`), checked before the function returns; a changed one calls `__stack_chk_fail`. The first two guard every function that keeps a local in memory; `-all` guards all. The frame is ordered as GCC's, from the bottom: spilled registers, scalars, structs and unions, arrays, character arrays, the guard. So an array's overflow reaches the guard before a pointer; an array inside a struct can still change the members after it and the locals above. QBE's `-G` (`scripts/qbe-amd64.patch`) |
+
+### Options Path B does not know
+
+The gcc back end refuses every option that is not in the table (eccp says `unknown option`). Path B sorts them
+(`scripts/pathb-options.rb`):
+
+- An option that changes the layout of data or what the program does (`-fnon-call-exceptions`,
+  `-fshort-double`, `-fabi-version=`, ...) is refused with status 2.
+- A hint for GCC's optimizer or its messages (`-fno-plt`, `-ffast-math`, `-fdiagnostics-color=`, ...) is accepted silently.
+- Any other `-f` or `--` option gets `nfcxx: warning: unknown option NAME ignored`. CMake's `check_cxx_compiler_flag` reads that
+  message as "not supported", so a project leaves the option out. On a host other than x86-64 or arm64 Linux, `-fopenmp` (the
+  pragmas have no effect there) and the stack protector's options get a warning too.
+- `-fopenmp` compiles the pragmas on x86-64 and arm64 Linux: `docs/notes/pathb-openmp.md`.
 
 ## The rpg-maker-clone desktop target, built with nfcxx as CXX (2026-10-10)
 

@@ -682,6 +682,7 @@ struct MethodInline : MethodBase {
     count_node(f, *this);
     CountScope keep;
     Value o = obj_->eval(f);
+    count_bytes_at(*this, sizeof(Value), 0);  // the method looked up, as in MethodBase::run
     Value r;
     if (o.t != T_TAB) {
       Rets rr;

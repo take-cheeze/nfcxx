@@ -42,6 +42,7 @@ eccp:
 -- files
 trace.json
 -- trace names
+      1 "name":"gcc"
       1 "name":"host C++ headers"
       1 "name":"nfcxx"
       1 "name":"trace_end"

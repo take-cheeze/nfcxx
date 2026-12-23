@@ -1,0 +1,2 @@
+- Path B at `-O2` no longer computes a wrong address in a loop that counts an array index down by adding a negative constant.
+- Path B reads the result of a 2-byte atomic compare-exchange from its low byte only, so a failed exchange is no longer taken for a success.

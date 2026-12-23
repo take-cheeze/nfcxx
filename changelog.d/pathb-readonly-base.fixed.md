@@ -1,0 +1,1 @@
+- Path B compiles C++ templates when its build directory is not writable (an install owned by another user). The front end wrote its list of used templates there.
