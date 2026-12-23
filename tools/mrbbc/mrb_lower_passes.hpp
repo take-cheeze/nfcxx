@@ -230,9 +230,11 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     }
     // an attr_reader, attr_writer or attr_accessor of an explicit receiver (a singleton class value's: mrbbc_mod_op): the run-time
     // reader and writer bodies it needs
+    // (a literal send of one is that call: call_shape)
     if (in.op == mrb::OP_SEND && (in.args[2] >> 4) == 0 && (in.args[2] & 0x0f) >= 1 && (in.args[2] & 0x0f) != 15) {
-      const std::string &call = sym_at(irep, in.args[1], in.pc);
-      if (call == "attr_reader" || call == "attr_writer" || call == "attr_accessor") {
+      const CallShape acs = call_shape(irep, insns, i);
+      const std::string &call = acs.name;
+      if (acs.n >= 1 && (call == "attr_reader" || call == "attr_writer" || call == "attr_accessor")) {
         sh.dyn_any_scope = true;
         if (call != "attr_writer" && sh.dyn_reader < 0) {
           sh.dyn_reader = next_method_id(sh);
@@ -2603,6 +2605,28 @@ bool is_load_or_move(int op) {
   }
 }
 
+// Whether the value of the blockless iterator call at idx (each, each_with_index, each_entry, map) must be an Enumerator, not
+// the Array that stands for it: the next instruction that uses its register copies it to a local (`e = xs.each`) or is a
+// call of next, peek, rewind or with_object on it, or a with_index or each_with_index without a block (the fused
+// `map.with_index { }` is taken before). A chained block call (`xs.each_with_index.map { }`) keeps the Array.
+bool kept_enum_site(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx) {
+  const std::uint32_t r = insns[idx].args[0];
+  for (std::size_t j = idx + 1; j < insns.size() && j <= idx + 4; ++j) {
+    const mrb::Insn &nx = insns[j];
+    if (nx.args.empty()) return false;
+    if (nx.op == mrb::OP_MOVE && nx.args[1] == r) return nx.args[0] < irep.nlocals;
+    if ((nx.op == mrb::OP_BLOCK || is_load_or_move(nx.op)) && nx.args[0] != r) continue;
+    if ((nx.op == mrb::OP_SEND0 || nx.op == mrb::OP_SEND || nx.op == mrb::OP_SENDB) && nx.args.size() >= 2 && nx.args[0] == r) {
+      const std::string nn = sym_at(irep, nx.args[1], nx.pc);
+      if (sh.defined.count(nn) != 0) return false;
+      if (nn == "next" || nn == "peek" || nn == "rewind" || nn == "with_object") return true;
+      return (nn == "with_index" || nn == "each_with_index") && nx.op != mrb::OP_SENDB;
+    }
+    return false;
+  }
+  return false;
+}
+
 // Whether the receiver register of the call at insns[idx] is self: the nearest instruction before the call that sets it is a
 // LOADSELF, and no jump from outside that range lands in it. The arguments between (a call, a ternary) use higher registers.
 // A private method may be called on self (`self.value = n + 1`, Ruby 2.7 and later).
@@ -3239,7 +3263,8 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
         const std::string name = sym_at(*irep, in.args[1], in.pc);
         static const std::set<std::string> visibility = {"private", "protected", "public", "module_function",
                                                          "private_class_method", "public_class_method"};
-        if (visibility.count(name) != 0) g_visibility_used = true;
+        // (a literal send of one is that call: call_shape)
+        if (visibility.count(name) != 0 || visibility.count(call_shape(*irep, insns, i).name) != 0) g_visibility_used = true;
         // A plain eval/instance_eval/class_eval/module_eval with no block and the program not defining eval compiles to
         // mrbbc_eval_string, a guaranteed NotImplementedError: it rebinds nothing. Only a block form can.
         const bool blockless_raising_eval = !(in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB) &&

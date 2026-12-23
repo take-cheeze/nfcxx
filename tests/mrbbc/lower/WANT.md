@@ -122,3 +122,14 @@ compact_sends is CRuby's run (the pinned mruby refuses a protected method with a
 string_subclass_bang and data_instance_method are CRuby's run (a String subclass's own methods, a Hash's default proc in
 gsub, and Data are not in the pinned mruby).
 arity_error_messages, define_method_static, send_ic_counts and rterr/new_optional_arity, rest_post_arity, arg_shape_rest_arity, kw_kd_noargs, kw_opt_count, kw_positional_arity, opt_new_many, opt_too_few, opt_too_many, prm_arity_post, vrest_arity, kw_missing, kw_unknown and vrest_kwarg are CRuby's run (the pinned mruby's arity error names the required count only, and its keyword errors name the keyword without the colon); rterr/zsuper_kw_missing is the pinned mruby's error (CRuby raises none) in that wording.
+exception_object_message and rterr/exception_object_message are CRuby's run.
+arity_error_keywords and rterr/arity_required_keywords are CRuby's run (the pinned mruby's arity error names the required count only).
+missing_keywords and rterr/kw_missing_all are CRuby's run (the pinned mruby names the first missing keyword only, without the colon).
+alias_builtin_redefined is CRuby's run.
+attr_explicit_receiver is CRuby's run.
+metadef_receiver is CRuby's run.
+alias_builtin_zero and rterr/visibility_type, visibility_type_nil, visibility_type_module and visibility_type_true are CRuby's run (the pinned mruby's TypeError of a visibility name is `wrong argument type Integer (expected Symbol)`).
+kernel_lambda_strict is CRuby's run.
+enum_kept_collection is CRuby's run (the program defines StopIteration itself).
+core_method_lists is CRuby's run.
+sym_name_builtins is CRuby's run.
