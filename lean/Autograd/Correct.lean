@@ -75,7 +75,8 @@ theorem args_lt {shp : Nat → Shape} {n : Nat} {op : Op} (h : opOk shp n op = t
     cases hx with
     | inl e => rw [e]; exact h.1.1
     | inr e => rw [e]; exact h.1.2
-  | neg a | ident a | exp a | tanh a | sigmoid a | relu a | sign a | transpose a | recip a | sqrt a | log a =>
+  | neg a | ident a | exp a | tanh a | sigmoid a | relu a | sign a | transpose a | recip a | sqrt a | log a
+  | abs a | erf _ a | softplus a | scale _ a | shift _ a =>
     simp only [opOk, Bool.and_eq_true, decide_eq_true_eq] at h
     simp only [Op.args, List.mem_cons, List.mem_singleton, List.not_mem_nil, or_false] at hx
     rw [hx]; exact h.1
@@ -817,6 +818,87 @@ theorem vjp_spec {st : St} (h : WfSt c st) {g k : Nat} {op : Op} (hg : g < st.ne
     have e := dot_sumTo [] sa t hb (B c st g) (tmul (c.F.rmaxsel sa t (c.E a)) (c.D a))
     rw [List.nil_append] at e
     rw [hsn, hsa, e, dot_mul_left]
+  | abs a =>
+    simp only [opOk, Bool.and_eq_true, decide_eq_true_eq] at hok
+    obtain ⟨ha, hsa⟩ := hok
+    simp only [vjp]
+    have w1 := push_wf c h (.sign a)
+    have v1 : B c (push st (.sign a)) st.next = tmap c.F.sign (c.E a) := by
+      rw [push_val c h]; simp only [evalOp]; rw [B_fwd c st (Nat.lt_trans ha hk)]
+    have w2 := push_wf c w1 (.mul g st.next)
+    have v2 : B c (push (push st (.sign a)) (.mul g st.next)) (push st (.sign a)).next = tmul (B c st g) (tmap c.F.sign (c.E a)) := by
+      rw [push_val c w1]; simp only [evalOp]; rw [v1, push_keep c h _ hg]
+    obtain ⟨wf, _, _, sf⟩ := accum_step c w2 (a := a) (cv := (push st (.sign a)).next) (k := k) (Nat.lt_succ_self _) ha
+    refine ⟨wf, ?_⟩
+    rw [sf, push_A c w1, push_A c h, v2, hD]
+    simp only [tanOp, evalOp]
+    rw [dot_mul_left, hsa]
+  | erf kid a =>
+    simp only [opOk, Bool.and_eq_true, decide_eq_true_eq] at hok
+    obtain ⟨ha, hsa⟩ := hok
+    simp only [vjp]
+    have w1 := push_wf c h (.mul a a)
+    have v1 : B c (push st (.mul a a)) st.next = tmul (c.E a) (c.E a) := by
+      rw [push_val c h]; simp only [evalOp]; rw [B_fwd c st (Nat.lt_trans ha hk)]
+    have w2 := push_wf c w1 (.neg st.next)
+    have v2 : B c (push (push st (.mul a a)) (.neg st.next)) (push st (.mul a a)).next = tneg (tmul (c.E a) (c.E a)) := by
+      rw [push_val c w1]; simp only [evalOp]; rw [v1]
+    have w3 := push_wf c w2 (.exp (push st (.mul a a)).next)
+    have v3 : B c (push (push (push st (.mul a a)) (.neg st.next)) (.exp (push st (.mul a a)).next)) (push (push st (.mul a a)) (.neg st.next)).next = tmap c.F.exp (tneg (tmul (c.E a) (c.E a))) := by
+      rw [push_val c w2]; simp only [evalOp]; rw [v2]
+    have w4 := push_wf c w3 (.scale kid (push (push st (.mul a a)) (.neg st.next)).next)
+    have v4 : B c (push (push (push (push st (.mul a a)) (.neg st.next)) (.exp (push st (.mul a a)).next)) (.scale kid (push (push st (.mul a a)) (.neg st.next)).next)) (push (push (push st (.mul a a)) (.neg st.next)) (.exp (push st (.mul a a)).next)).next = tscale (c.F.konst kid) (tmap c.F.exp (tneg (tmul (c.E a) (c.E a)))) := by
+      rw [push_val c w3]; simp only [evalOp]; rw [v3]
+    have w5 := push_wf c w4 (.mul g (push (push (push st (.mul a a)) (.neg st.next)) (.exp (push st (.mul a a)).next)).next)
+    have v5 : B c (push (push (push (push (push st (.mul a a)) (.neg st.next)) (.exp (push st (.mul a a)).next)) (.scale kid (push (push st (.mul a a)) (.neg st.next)).next)) (.mul g (push (push (push st (.mul a a)) (.neg st.next)) (.exp (push st (.mul a a)).next)).next)) (push (push (push (push st (.mul a a)) (.neg st.next)) (.exp (push st (.mul a a)).next)) (.scale kid (push (push st (.mul a a)) (.neg st.next)).next)).next = tmul (B c st g) (tscale (c.F.konst kid) (tmap c.F.exp (tneg (tmul (c.E a) (c.E a))))) := by
+      rw [push_val c w4]; simp only [evalOp]; rw [v4, push_keep c w3 _ (Nat.lt_succ_of_lt (Nat.lt_succ_of_lt (Nat.lt_succ_of_lt hg))), push_keep c w2 _ (Nat.lt_succ_of_lt (Nat.lt_succ_of_lt hg)), push_keep c w1 _ (Nat.lt_succ_of_lt hg), push_keep c h _ hg]
+    obtain ⟨wf, _, _, sf⟩ := accum_step c w5 (a := a) (cv := (push (push (push (push st (.mul a a)) (.neg st.next)) (.exp (push st (.mul a a)).next)) (.scale kid (push (push st (.mul a a)) (.neg st.next)).next)).next) (k := k) (Nat.lt_succ_self _) ha
+    refine ⟨wf, ?_⟩
+    rw [sf, push_A c w4, push_A c w3, push_A c w2, push_A c w1, push_A c h, v5, hD]
+    simp only [tanOp, evalOp]
+    rw [dot_mul_left, hsa]
+  | softplus a =>
+    simp only [opOk, Bool.and_eq_true, decide_eq_true_eq] at hok
+    obtain ⟨ha, hsa⟩ := hok
+    simp only [vjp]
+    have w1 := push_wf c h (.neg k)
+    have v1 : B c (push st (.neg k)) st.next = tneg (c.E k) := by
+      rw [push_val c h]; simp only [evalOp]; rw [B_fwd c st hk]
+    have w2 := push_wf c w1 (.exp st.next)
+    have v2 : B c (push (push st (.neg k)) (.exp st.next)) (push st (.neg k)).next = tmap c.F.exp (tneg (c.E k)) := by
+      rw [push_val c w1]; simp only [evalOp]; rw [v1]
+    have w3 := push_wf c w2 (.mul g (push st (.neg k)).next)
+    have v3 : B c (push (push (push st (.neg k)) (.exp st.next)) (.mul g (push st (.neg k)).next)) (push (push st (.neg k)) (.exp st.next)).next = tmul (B c st g) (tmap c.F.exp (tneg (c.E k))) := by
+      rw [push_val c w2]; simp only [evalOp]; rw [v2, push_keep c w1 _ (Nat.lt_succ_of_lt hg), push_keep c h _ hg]
+    have w4 := push_wf c w3 (.sub g (push (push st (.neg k)) (.exp st.next)).next)
+    have v4 : B c (push (push (push (push st (.neg k)) (.exp st.next)) (.mul g (push st (.neg k)).next)) (.sub g (push (push st (.neg k)) (.exp st.next)).next)) (push (push (push st (.neg k)) (.exp st.next)) (.mul g (push st (.neg k)).next)).next = tadd (B c st g) (tneg (tmul (B c st g) (tmap c.F.exp (tneg (c.E k))))) := by
+      rw [push_val c w3]; simp only [evalOp]; rw [v3, push_keep c w2 _ (Nat.lt_succ_of_lt (Nat.lt_succ_of_lt hg)), push_keep c w1 _ (Nat.lt_succ_of_lt hg), push_keep c h _ hg]
+    obtain ⟨wf, _, _, sf⟩ := accum_step c w4 (a := a) (cv := (push (push (push st (.neg k)) (.exp st.next)) (.mul g (push st (.neg k)).next)).next) (k := k) (Nat.lt_succ_self _) ha
+    refine ⟨wf, ?_⟩
+    rw [sf, push_A c w3, push_A c w2, push_A c w1, push_A c h, v4, hD, hE]
+    simp only [tanOp, evalOp]
+    rw [dot_one_minus, hsa]
+  | scale kid a =>
+    simp only [opOk, Bool.and_eq_true, decide_eq_true_eq] at hok
+    obtain ⟨ha, hsa⟩ := hok
+    simp only [vjp]
+    have w1 := push_wf c h (.scale kid g)
+    have v1 : B c (push st (.scale kid g)) st.next = tscale (c.F.konst kid) (B c st g) := by
+      rw [push_val c h]; simp only [evalOp]
+    obtain ⟨wf, _, _, sf⟩ := accum_step c w1 (a := a) (cv := st.next) (k := k) (Nat.lt_succ_self _) ha
+    refine ⟨wf, ?_⟩
+    rw [sf, push_A c h, v1, hD]
+    simp only [tanOp, evalOp]
+    rw [dot_scale, hsa]
+  | shift kid a =>
+    simp only [opOk, Bool.and_eq_true, decide_eq_true_eq] at hok
+    obtain ⟨ha, hsa⟩ := hok
+    simp only [vjp]
+    obtain ⟨w1, _, _, s1⟩ := accum_step c h (a := a) (cv := g) (k := k) hg ha
+    refine ⟨w1, ?_⟩
+    rw [s1, hD]
+    simp only [tanOp]
+    rw [hsa]
 
 /-! ## The whole sweep -/
 

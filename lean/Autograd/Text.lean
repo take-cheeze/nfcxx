@@ -6,7 +6,8 @@ The text interface of `onnx_autograd`: a forward program in, the instructions of
 Input, one item per line (`#` starts a comment line):
 
     input NAME DIM...           a tensor the gradient is taken against, with its shape
-    node NAME OP ARG...         NAME = OP(ARG...); OP is an ONNX operator name
+    node NAME OP ARG...         NAME = OP(ARG...); OP is an ONNX operator name. A NAME starting with `?` is a tensor
+                                the caller's graph does not have (a step of the caller's own rewriting)
     output NAME                 the tensor to differentiate
     prefix P                    the prefix of the names of emitted tensors (default `grad_`)
 
@@ -30,8 +31,17 @@ colon:
     Reshape:D1,D2,...           the same entries in that shape
     Conv:KH,KW,SH,SW,DH,DW,PT,PL,PB,PR   operands X (N, C, H, W), W (CO, C, KH, KW) and (optionally) the bias;
                                 kernel, strides, dilations, and the padding at the top, left, bottom and right
-    AveragePool:KH,KW,SH,SW,PT,PL,PB,PR   the mean over each window, padding counted
-    MaxPool:KH,KW,SH,SW         the maximum over each window, without padding
+    AveragePool:KH,KW,SH,SW[,PT,PL,PB,PR[,DH,DW,C]]   the mean over each window; C says whether the padding counts
+    MaxPool:KH,KW,SH,SW[,PT,PL,PB,PR[,DH,DW,C]]       the maximum over each window; padding never wins
+    Index:D1,D2,...|J0,J1,...   a result of shape D whose entry k (row-major) is entry J[k] of the operand (row-major),
+                                or 0 where J[k] is `-`: a slice, a pad, a gather, a permutation of the axes
+    LeakyRelu:ALPHA  Elu:ALPHA  PRelu (operands X, slope)   Abs  Erf  Softplus
+    Max, Min                    of two operands, which broadcast
+    Clip:lo, Clip:hi, Clip:lohi operands X and the bounds named
+    ReduceMax:K,A1,...  ReduceMin:K,A1,...
+    Where                       operands C, X, Y, with C already cast to 0 and 1
+
+`Conv` takes an eleventh number, the group count.
 
 `MatMul` also takes operands with leading batch axes, which broadcast. Axes are counted from 0.
 
@@ -47,11 +57,14 @@ Output:
                                 leading axes, and over each axis i with D[i] = 1, which is kept
     reshape NAME SRC DIM...     NAME = SRC with axes of size 1 removed or inserted, which gives that shape
     const NAME VALUE            a scalar constant: `recip:N` is 1/N, `float:TEXT` is the number TEXT
+    scale NAME SRC VALUE        NAME = SRC times that constant; `shift` adds it
     take NAME SRC N J...        along the last axis, of size N: entry j of NAME is entry J[j] of SRC, or 0 where
                                 J[j] is `-` (`Gather`, then a mask)
     put NAME SRC N J...         along the last axis: NAME has size N there, and entry j of SRC is added into entry
                                 J[j] of NAME
-    maxsel NAME SRC MAX         1 where SRC equals MAX (which broadcasts against it), 0 elsewhere
+    maxsel NAME SRC MAX P D... / E...   where SRC (of shape E) equals MAX (of shape D, its maximum along the axes
+                                with D[i] = 1): 1 divided by the number of such places along those axes, so that a
+                                tie shares the adjoint; 0 elsewhere
     swaplast NAME SRC RANK      NAME = SRC, of that rank, with its last two axes swapped (`Transpose`)
     grad INPUT NAME             the gradient of INPUT is tensor NAME; `-` when the output does not depend on it
 
@@ -110,6 +123,7 @@ def shapeOf (shp : Nat → Shape) : Op → Shape
   | .put bs n _ _ => bs ++ [n]
   | .rmax sa _ _ => sa
   | .rmaxsel _ t _ _ => t
+  | .abs a | .erf _ a | .softplus a | .scale _ a | .shift _ a => shp a
 
 /-- `s` with each axis listed in `axes` set to 1; `i` is the number of the first axis of `s`. -/
 def setAxes1 : Shape → List Nat → Nat → Shape
@@ -169,10 +183,17 @@ structure Parsed where
   /-- The constants, by number: what each one is (`recip:12`, `float:1e-05`). -/
   consts : List String
   /--
-  Added values that are a reshape of a named one, as (added value, named value): the added value is printed as that
-  reshape, so that the caller's own tensor is read and nothing is computed twice.
+  Added values that are a reshape of another value (or of its negation), as (added value, other value, negated): the
+  added value is printed as that reshape, so that the caller's own tensor is read and nothing is computed twice.
   -/
-  aliases : List (Nat × Nat)
+  aliases : List (Nat × Nat × Bool)
+
+/--
+Whether a value is one the caller's graph does not have: one the rewriting here added (no name), or one the caller
+itself introduced while rewriting (a name starting with `?`). Such a value is printed, when the gradient reads it,
+as a node named with the prefix.
+-/
+def isAdded (name : String) : Bool := name == "" || name.startsWith "?"
 
 /-- Append an instruction; its value gets the name `name` and the next number. -/
 def addOp (p : Parsed) (name : String) (op : Op) : Parsed :=
@@ -192,6 +213,12 @@ def addHidden (p : Parsed) (op : Op) : Parsed × Nat := (addOp p "" op, p.names.
 /-- Give the last value its name. -/
 def renameLast (p : Parsed) (name : String) : Parsed :=
   { p with names := p.names.take (p.names.length - 1) ++ [name] }
+
+/-- The number of the constant described by `desc`. -/
+def constId (p : Parsed) (desc : String) : Parsed × Nat :=
+  match findName p.consts desc 0 with
+  | some i => (p, i)
+  | none => ({ p with consts := p.consts ++ [desc] }, p.consts.length)
 
 /-- A scalar constant described by `desc`, as a new value. -/
 def addConst (p : Parsed) (desc : String) : Parsed × Nat :=
@@ -269,13 +296,18 @@ def channelParam (p : Parsed) (rank : Nat) (a : Nat) : Parsed × Nat :=
 
 Entry `(u * kw + v) * (P * Q) + (p * Q + q)` is the input position that kernel offset `(u, v)` reads for output position
 `(p, q)`: row `p * sh + u * dh - pt`, column `q * sw + v * dw - pl`, as `row * W + column`. -/
+def windowEntry (H W kw sh sw dh dw pt pl Q : Nat) (k r : Nat) : Option Nat :=
+  let row := (r / Q) * sh + (k / kw) * dh
+  let col := (r % Q) * sw + (k % kw) * dw
+  if row ≥ pt && row - pt < H && col ≥ pl && col - pl < W then some ((row - pt) * W + (col - pl)) else none
+
 def windowTable (H W kw sh sw dh dw pt pl P Q : Nat) (count : Nat) : List (Option Nat) :=
-  (List.range count).map fun j =>
-    let k := j / (P * Q)
-    let r := j % (P * Q)
-    let row := (r / Q) * sh + (k / kw) * dh
-    let col := (r % Q) * sw + (k % kw) * dw
-    if row ≥ pt && row - pt < H && col ≥ pl && col - pl < W then some ((row - pt) * W + (col - pl)) else none
+  (List.range count).map fun j => windowEntry H W kw sh sw dh dw pt pl Q (j / (P * Q)) (j % (P * Q))
+
+/-- Whether every window reads at least one place of the input. -/
+def windowsReal (H W kh kw sh sw dh dw pt pl P Q : Nat) : Bool :=
+  (List.range (P * Q)).all fun r =>
+    (List.range (kh * kw)).any fun k => (windowEntry H W kw sh sw dh dw pt pl Q k r).isSome
 
 /-- The number of window positions along an axis of size `n`. -/
 def outSize (n k s d before after : Nat) : Option Nat :=
@@ -290,6 +322,9 @@ def hiddenWindows (p : Parsed) (x kh kw sh sw dh dw pt pl pb pr : Nat) :
   | [n, c, h, w] =>
     match outSize h kh sh dh pt pb, outSize w kw sw dw pl pr with
     | some P, some Q =>
+      if !(windowsReal h w kh kw sh sw dh dw pt pl P Q) then
+        throw "refused: a window lies entirely in the padding"
+      else
       let (p1, x1) := addHidden p (.reshape [n, c, h, w] [n, c, h * w] x)
       let (p2, x2) := addHidden p1
         (.take [n, c] (h * w) (windowTable h w kw sh sw dh dw pt pl P Q (kh * kw * P * Q)) x1)
@@ -297,37 +332,90 @@ def hiddenWindows (p : Parsed) (x kh kw sh sw dh dw pt pl pb pr : Nat) :
     | _, _ => throw "refused: the kernel does not fit the input"
   | _ => throw "refused: only inputs of shape (N, C, H, W) have a rule for Conv and the pools"
 
-def addConv (p : Parsed) (name : String) (a : List Nat) (x w : Nat) (bias : Option Nat) : Except String Parsed :=
+/-- A value of shape (N, C, L) as one of shape (N, C, 1, L); `true` says it was. Other values are left alone. -/
+def liftSpatial (p : Parsed) (x : Nat) : Parsed × Nat × Bool :=
+  match shpOf p.shapes x with
+  | [n, c, l] =>
+    let (p1, x1) := addHidden p (.reshape [n, c, l] [n, c, 1, l] x)
+    (p1, x1, true)
+  | _ => (p, x, false)
+
+/-- The shape of the result: (N, C, P, Q), or (N, C, Q) when the input had one spatial axis. -/
+def spatialOut (one : Bool) (n c P Q : Nat) : Shape := if one then [n, c, Q] else [n, c, P, Q]
+
+def addConv4 (p : Parsed) (name : String) (one : Bool) (a : List Nat) (x w : Nat) (bias : Option Nat) :
+    Except String Parsed :=
   match a, shpOf p.shapes x, shpOf p.shapes w with
-  | [kh, kw, sh, sw, dh, dw, pt, pl, pb, pr], [n, c, _, _], [co, ci, wh, ww] =>
-    if ci != c || wh != kh || ww != kw then throw "refused: the weight of Conv does not fit (groups are not covered)"
+  | [kh, kw, sh, sw, dh, dw, pt, pl, pb, pr, g], [n, c, _, _], [co, ci, wh, ww] =>
+    if g == 0 || c % g != 0 || co % g != 0 || ci * g != c || wh != kh || ww != kw then
+      throw "refused: the weight of Conv does not fit its input and group count"
     else do
+      -- With `g` groups, group `i` of the output channels reads group `i` of the input channels: one matrix
+      -- product per sample and group, over (channels of the group) * (kernel positions).
+      let k := ci * (kh * kw)
       let (p2, x2, P, Q) ← hiddenWindows p x kh kw sh sw dh dw pt pl pb pr
-      let (p3, x3) := addHidden p2 (.reshape [n, c, kh * kw * P * Q] [n, c * (kh * kw), P * Q] x2)
-      let (p4, w1) := addHidden p3 (.reshape [co, ci, wh, ww] [co, c * (kh * kw)] w)
-      let (p5, w2) := toShape p4 w1 [n, co, c * (kh * kw)]
-      let (p6, y) := addHidden p5 (.bmatmul [n] co (c * (kh * kw)) (P * Q) w2 x3)
+      let (p3, x3) := addHidden p2 (.reshape [n, c, kh * kw * P * Q] [n, g, k, P * Q] x2)
+      let (p4, w1) := addHidden p3 (.reshape [co, ci, wh, ww] [g, co / g, k] w)
+      let (p5, w2) := toShape p4 w1 [n, g, co / g, k]
+      let (p6, y) := addHidden p5 (.bmatmul [n, g] (co / g) k (P * Q) w2 x3)
       match bias with
-      | none => pure (addOp p6 name (.reshape [n, co, P * Q] [n, co, P, Q] y))
+      | none => pure (addOp p6 name (.reshape [n, g, co / g, P * Q] (spatialOut one n co P Q) y))
       | some b =>
-        let (p7, y1) := addHidden p6 (.reshape [n, co, P * Q] [n, co, P, Q] y)
-        let (p8, b1) := addHidden p7 (.unsqueeze [false, true, true] b)
+        let (p7, y1) := addHidden p6 (.reshape [n, g, co / g, P * Q] (spatialOut one n co P Q) y)
+        let (p8, b1) := addHidden p7 (.unsqueeze (if one then [false, true] else [false, true, true]) b)
         addBinary p8 name .add y1 b1
   | _, _, _ => throw "bad attributes or operands of Conv"
 
-def addPool (p : Parsed) (name : String) (isMax : Bool) (a : List Nat) (x : Nat) : Except String Parsed :=
+/-- `Conv` over two spatial axes, or over one: then input and weight get a first spatial axis of size 1. -/
+def addConv (p : Parsed) (name : String) (a : List Nat) (x w : Nat) (bias : Option Nat) : Except String Parsed :=
+  let (p1, x1, one) := liftSpatial p x
+  let (p2, w1, _) := liftSpatial p1 w
+  addConv4 p2 name one a x1 w1 bias
+
+def addPool4 (p : Parsed) (name : String) (one isMax : Bool) (a : List Nat) (x : Nat) : Except String Parsed :=
   match a, shpOf p.shapes x with
-  | [kh, kw, sh, sw, pt, pl, pb, pr], [n, c, _, _] => do
-    let (p2, x2, P, Q) ← hiddenWindows p x kh kw sh sw 1 1 pt pl pb pr
-    let (p3, x3) := addHidden p2 (.reshape [n, c, kh * kw * P * Q] [n, c, kh * kw, P * Q] x2)
+  | [kh, kw, sh, sw, pt, pl, pb, pr, dh, dw, countPad], [n, c, h, w] => do
+    let (p2, x2, P, Q) ← hiddenWindows p x kh kw sh sw dh dw pt pl pb pr
     if isMax then
-      let (p4, m) := addHidden p3 (.rmax [n, c, 1, P * Q] [n, c, kh * kw, P * Q] x3)
-      let p5 := addOp p4 name (.reshape [n, c, 1, P * Q] [n, c, P, Q] m)
-      pure { p5 with aliases := (m, p5.names.length - 1) :: p5.aliases }
+      -- Padding must never be the maximum: the padded places get the most negative float instead of 0. They are
+      -- where the same table, read from a tensor of ones, gives 0.
+      let (p3, x3) ←
+        if pt + pl + pb + pr == 0 then pure (p2, x2)
+        else do
+          let (q1, o) := addHidden p2 (.ones [1, 1, h * w])
+          let (q2, v) := addHidden q1
+            (.take [1, 1] (h * w) (windowTable h w kw sh sw dh dw pt pl P Q (kh * kw * P * Q)) o)
+          let (q3, minus) := constId q2 "float:-1"
+          let (q4, v1) := addHidden q3 (.shift minus v)
+          let (q5, big) := constId q4 "float:3.4028234663852886e+38"
+          let (q6, pen) := addHidden q5 (.scale big v1)
+          hiddenBinary q6 .add x2 pen
+      let (p4, x4) := addHidden p3 (.reshape [n, c, kh * kw * P * Q] [n, c, kh * kw, P * Q] x3)
+      let (p5, m) := addHidden p4 (.rmax [n, c, 1, P * Q] [n, c, kh * kw, P * Q] x4)
+      let p6 := addOp p5 name (.reshape [n, c, 1, P * Q] (spatialOut one n c P Q) m)
+      pure { p6 with aliases := (m, p6.names.length - 1, false) :: p6.aliases }
     else
-      let (p4, m) ← hiddenReduce p3 true [2] x3
-      pure (addOp p4 name (.reshape [n, c, 1, P * Q] [n, c, P, Q] m))
+      let (p3, x3) := addHidden p2 (.reshape [n, c, kh * kw * P * Q] [n, c, kh * kw, P * Q] x2)
+      if countPad != 0 || pt + pl + pb + pr == 0 then
+        let (p4, m) ← hiddenReduce p3 true [2] x3
+        pure (addOp p4 name (.reshape [n, c, 1, P * Q] (spatialOut one n c P Q) m))
+      else
+        -- The padding is left out of the count: each window's sum is divided by the number of its places that lie
+        -- inside the input, which is what the same table reads from a tensor of ones, summed over the window.
+        let (p4, sm) ← hiddenReduce p3 false [2] x3
+        let (p5, o) := addHidden p4 (.ones [1, 1, h * w])
+        let (p6, v) := addHidden p5
+          (.take [1, 1] (h * w) (windowTable h w kw sh sw dh dw pt pl P Q (kh * kw * P * Q)) o)
+        let (p7, v2) := addHidden p6 (.reshape [1, 1, kh * kw * P * Q] [1, 1, kh * kw, P * Q] v)
+        let (p8, cnt) ← hiddenReduce p7 false [2] v2
+        let (p9, rc) := addHidden p8 (.recip cnt)
+        let (p10, y) ← hiddenBinary p9 .mul sm rc
+        pure (addOp p10 name (.reshape [n, c, 1, P * Q] (spatialOut one n c P Q) y))
   | _, _ => throw "bad attributes or operands of a pool"
+
+def addPool (p : Parsed) (name : String) (isMax : Bool) (a : List Nat) (x : Nat) : Except String Parsed :=
+  let (p1, x1, one) := liftSpatial p x
+  addPool4 p1 name one isMax a x1
 
 /-- The matrix product, with leading batch axes that broadcast. -/
 def addMatMul (p : Parsed) (name : String) (a b : Nat) : Except String Parsed :=
@@ -345,6 +433,73 @@ def addMatMul (p : Parsed) (name : String) (a b : Nat) : Except String Parsed :=
         let (p2, b1) := toShape p1 b (bs ++ mb)
         pure (addOp p2 name (.bmatmul bs m k c a1 b1))
     | _, _, _ => throw "refused: the batch axes of the operands of MatMul do not broadcast"
+
+/-- `relu x` and `relu (-x)`, as hidden values: the positive and the negative part of `x`. -/
+def hiddenParts (p : Parsed) (x : Nat) : Parsed × Nat × Nat :=
+  let (p1, r) := addHidden p (.relu x)
+  let (p2, nx) := addHidden p1 (.neg x)
+  let (p3, rn) := addHidden p2 (.relu nx)
+  (p3, r, rn)
+
+/--
+`max a b = (a + b + |a - b|) / 2` or `min a b = (a + b - |a - b|) / 2`, as a hidden value; the operands broadcast.
+With `abs' = sign` (0 at 0) a tie gives each operand half of the adjoint.
+-/
+def hiddenExtreme (p : Parsed) (isMax : Bool) (a b : Nat) : Except String (Parsed × Nat) := do
+  let (p1, d) ← hiddenBinary p .sub a b
+  let (p2, ad) := addHidden p1 (.abs d)
+  let (p3, sm) ← hiddenBinary p2 .add a b
+  let (p4, t) ← if isMax then hiddenBinary p3 .add sm ad else hiddenBinary p3 .sub sm ad
+  let (p5, half) := constId p4 "float:0.5"
+  pure (addHidden p5 (.scale half t))
+
+/--
+`x` kept above `lo` (`lo + relu (x - lo)`) or below `hi` (`hi - relu (hi - x)`), as a hidden value. With `relu' = 0` at
+0, an `x` exactly on the bound passes no adjoint: the gradient of a clip is 1 strictly inside the bounds only.
+-/
+def hiddenBound (p : Parsed) (isLower : Bool) (x bound : Nat) : Except String (Parsed × Nat) := do
+  let (p1, d) ← if isLower then hiddenBinary p .sub x bound else hiddenBinary p .sub bound x
+  let (p2, r) := addHidden p1 (.relu d)
+  if isLower then hiddenBinary p2 .add bound r else hiddenBinary p2 .sub bound r
+
+/-- The maximum (or minimum) of `a` over `axes`; with `keep = false` the axes are removed. -/
+def addReduceExtreme (p : Parsed) (name : String) (isMax keep : Bool) (axes : List Nat) (a : Nat) :
+    Except String Parsed :=
+  let s := shpOf p.shapes a
+  if axes.any (fun x => x ≥ s.length) then throw "refused: a reduction axis is out of range"
+  else
+    let sa := setAxes1 s axes 0
+    let mask := maskAxes s.length axes 0
+    -- The value the maximum is taken of: `a`, or `-a` for a minimum.
+    let (p1, src) := if isMax then (p, a) else addHidden p (.neg a)
+    let (p2, m) := addHidden p1 (.rmax sa s src)
+    -- `m` is hidden; what follows gives it back from the named result, so the gradient reads that.
+    match isMax, keep with
+    | true, true => pure (renameLast p2 name)
+    | true, false =>
+      let p3 := addOp p2 name (.squeeze mask m)
+      pure { p3 with aliases := (m, p3.names.length - 1, false) :: p3.aliases }
+    | false, true =>
+      let p3 := addOp p2 name (.neg m)
+      pure { p3 with aliases := (m, p3.names.length - 1, true) :: p3.aliases }
+    | false, false =>
+      let (p3, q) := addHidden p2 (.squeeze mask m)
+      let p4 := addOp p3 name (.neg q)
+      pure { p4 with aliases := (m, q, false) :: (q, p4.names.length - 1, true) :: p4.aliases }
+
+/-- An index table: numbers, with `-` where there is no index. -/
+def parseTable : List String → Except String (List (Option Nat))
+  | [] => pure []
+  | w :: ws =>
+    if w == "-" then do
+      let rest ← parseTable ws
+      pure (none :: rest)
+    else
+      match w.toNat? with
+      | some n => do
+        let rest ← parseTable ws
+        pure (some n :: rest)
+      | none => throw ("bad table entry " ++ w)
 
 /-- `A' · B'`, with the transposes `Gemm` asks for. -/
 def addGemmProduct (p : Parsed) (name : String) (tA tB : Bool) (a b : Nat) : Except String Parsed :=
@@ -370,6 +525,27 @@ def addNode (p : Parsed) (name opName : String) (args : List Nat) : Except Strin
     | "Sigmoid", [a] => pure (addOp p name (.sigmoid a))
     | "Relu", [a] => pure (addOp p name (.relu a))
     | "Sign", [a] => pure (addOp p name (.sign a))
+    | "Abs", [a] => pure (addOp p name (.abs a))
+    | "Softplus", [a] => pure (addOp p name (.softplus a))
+    | "Erf", [a] =>
+      let (p1, kid) := constId p "float:1.1283791670955126"
+      pure (addOp p1 name (.erf kid a))
+    | "PRelu", [x, slope] => do
+      -- slope * x where x is negative, x elsewhere: relu x - slope * relu (-x)
+      let (p1, r, rn) := hiddenParts p x
+      let (p2, m) ← hiddenBinary p1 .mul slope rn
+      addBinary p2 name .sub r m
+    | "Max", [a, b] => do
+      let (p1, _) ← hiddenExtreme p true a b
+      pure (renameLast p1 name)
+    | "Min", [a, b] => do
+      let (p1, _) ← hiddenExtreme p false a b
+      pure (renameLast p1 name)
+    | "Where", [cnd, x, y] => do
+      -- y + c * (x - y), with c the condition as 0 and 1
+      let (p1, d) ← hiddenBinary p .sub x y
+      let (p2, m) ← hiddenBinary p1 .mul cnd d
+      addBinary p2 name .add y m
     | "Reciprocal", [a] => pure (addOp p name (.recip a))
     | "Sqrt", [a] => pure (addOp p name (.sqrt a))
     | "Log", [a] => pure (addOp p name (.log a))
@@ -404,22 +580,66 @@ def addNode (p : Parsed) (name opName : String) (args : List Nat) : Except Strin
           pure (addOp p1 name (.squeeze (maskAxes (shp a).length axes 0) r))
         else pure (renameLast p1 name)
       | [] => throw ("bad attributes of " ++ opName)
+    | "LeakyRelu", [x] =>
+      -- alpha * x where x is negative, x elsewhere: relu x - alpha * relu (-x)
+      let (p1, r, rn) := hiddenParts p x
+      let (p2, kid) := constId p1 ("float:" ++ attr)
+      let (p3, sc) := addHidden p2 (.scale kid rn)
+      pure (addOp p3 name (.sub r sc))
+    | "Elu", [x] =>
+      -- alpha * (exp x - 1) where x is negative, x elsewhere: relu x + alpha * (exp (-relu (-x)) - 1)
+      let (p1, r, rn) := hiddenParts p x
+      let (p2, nn) := addHidden p1 (.neg rn)
+      let (p3, e) := addHidden p2 (.exp nn)
+      let (p4, minus) := constId p3 "float:-1"
+      let (p5, e1) := addHidden p4 (.shift minus e)
+      let (p6, kid) := constId p5 ("float:" ++ attr)
+      let (p7, sc) := addHidden p6 (.scale kid e1)
+      pure (addOp p7 name (.add r sc))
+    | "Clip", x :: bounds => do
+      match attr, bounds with
+      | "lo", [lo] => do
+        let (p1, _) ← hiddenBound p true x lo
+        pure (renameLast p1 name)
+      | "hi", [hi] => do
+        let (p1, _) ← hiddenBound p false x hi
+        pure (renameLast p1 name)
+      | "lohi", [lo, hi] => do
+        let (p1, m) ← hiddenBound p true x lo
+        let (p2, _) ← hiddenBound p1 false m hi
+        pure (renameLast p2 name)
+      | _, _ => throw ("bad attributes of " ++ opName)
+    | "ReduceMax", [a] | "ReduceMin", [a] => do
+      match ← parseDims ((attr.splitOn ",").filter (fun w => w != "")) with
+      | keep :: axes => addReduceExtreme p name (base == "ReduceMax") (keep != 0) axes a
+      | [] => throw ("bad attributes of " ++ opName)
+    | "Index", [a] =>
+      match attr.splitOn "|" with
+      | [dimsText', tableText'] => do
+        let dims ← parseDims ((dimsText'.splitOn ",").filter (fun w => w != ""))
+        let tb ← parseTable ((tableText'.splitOn ",").filter (fun w => w != ""))
+        let s := shp a
+        let (p1, x1) := addHidden p (.reshape s [prod s] a)
+        let (p2, x2) := addHidden p1 (.take [] (prod s) tb x1)
+        pure (addOp p2 name (.reshape [tb.length] dims x2))
+      | _ => throw ("bad attributes of " ++ opName)
     | "Reshape", [a] => do
       let s' ← parseDims ((attr.splitOn ",").filter (fun w => w != ""))
       pure (addOp p name (.reshape (shp a) s' a))
     | "Conv", [x, w] => do
       let a ← parseDims ((attr.splitOn ",").filter (fun w => w != ""))
-      addConv p name a x w none
+      addConv p name (if a.length == 10 then a ++ [1] else a) x w none
     | "Conv", [x, w, b] => do
       let a ← parseDims ((attr.splitOn ",").filter (fun w => w != ""))
-      addConv p name a x w (some b)
-    | "AveragePool", [x] => do
-      let a ← parseDims ((attr.splitOn ",").filter (fun w => w != ""))
-      addPool p name false a x
-    | "MaxPool", [x] => do
+      addConv p name (if a.length == 10 then a ++ [1] else a) x w (some b)
+    | "AveragePool", [x] | "MaxPool", [x] => do
+      -- kernel, strides, then optionally the padding, then optionally the dilations and whether an average
+      -- counts the padding
+      let isMax := base == "MaxPool"
       match ← parseDims ((attr.splitOn ",").filter (fun w => w != "")) with
-      | [kh, kw, sh, sw] => addPool p name true [kh, kw, sh, sw, 0, 0, 0, 0] x
-      | _ => throw ("bad attributes of " ++ opName)
+      | [kh, kw, sh, sw] => addPool p name isMax [kh, kw, sh, sw, 0, 0, 0, 0, 1, 1, 1] x
+      | [kh, kw, sh, sw, pt, pl, pb, pr] => addPool p name isMax [kh, kw, sh, sw, pt, pl, pb, pr, 1, 1, 1] x
+      | a => addPool p name isMax a x
     | "Squeeze", [a] => do
       let axes ← parseDims ((attr.splitOn ",").filter (fun w => w != ""))
       pure (addOp p name (.squeeze (maskAxes (shp a).length axes 0) a))
@@ -483,15 +703,33 @@ def addNode (p : Parsed) (name opName : String) (args : List Nat) : Except Strin
         let (p6, y) ← hiddenBinary p5 .mul n sc
         addBinary p6 name .add y bi
     | "Gemm", a :: b :: rest =>
-      let tA := attr == "tA" || attr == "tAtB"
-      let tB := attr == "tB" || attr == "tAtB"
-      if !(tA || tB) then throw ("bad Gemm attributes " ++ attr)
-      else
+      -- FLAGS or FLAGS;ALPHA;BETA: alpha * (A' · B') + beta * C
+      let parts := attr.splitOn ";"
+      let flags := parts.getD 0 ""
+      let alpha := parts.getD 1 "1.0"
+      let beta := parts.getD 2 "1.0"
+      let tA := flags == "tA" || flags == "tAtB"
+      let tB := flags == "tB" || flags == "tAtB"
+      let alphaOne := alpha == "1.0"
+      let betaOne := beta == "1.0"
+      if !(tA || tB || flags == "") then throw ("bad Gemm attributes " ++ attr)
+      else do
+        let p1 ← addGemmProduct p "" tA tB a b
+        let m := p1.names.length - 1
+        let (p2, m1) :=
+          if alphaOne then (p1, m)
+          else
+            let (q, kid) := constId p1 ("float:" ++ alpha)
+            addHidden q (.scale kid m)
         match rest with
-        | [] => addGemmProduct p name tA tB a b
-        | [c] => do
-          let p1 ← addGemmProduct p "" tA tB a b
-          addBinary p1 name .add (p1.names.length - 1) c
+        | [] => pure (addOp p2 name (.ident m1))
+        | [c] =>
+          let (p3, c1) :=
+            if betaOne then (p2, c)
+            else
+              let (q, kid) := constId p2 ("float:" ++ beta)
+              addHidden q (.scale kid c)
+          addBinary p3 name .add m1 c1
         | _ => throw "Gemm takes two or three operands"
     | _, _ => throw ("no gradient rule for " ++ opName ++ " with " ++ toString args.length ++ " operands")
   | _ => throw ("bad operator " ++ opName)
@@ -530,7 +768,7 @@ get the prefix.
 def valName (p : Parsed) (N : Nat) (j : Nat) : String :=
   if j < N then
     let n := p.names.getD j ""
-    if n == "" then p.pfx ++ "h" ++ toString j else n
+    if isAdded n then p.pfx ++ "h" ++ toString j else n
   else if j = N then p.pfx ++ "seed"
   else p.pfx ++ toString (j - N - 1)
 
@@ -541,9 +779,19 @@ def tableText (tb : List (Option Nat)) : String :=
     | none => acc ++ " -") ""
 
 /-- The named value an added value is a reshape of, if any. -/
-def aliasOf : List (Nat × Nat) → Nat → Option Nat
+def aliasOf : List (Nat × Nat × Bool) → Nat → Option (Nat × Bool)
   | [], _ => none
-  | (h, o) :: rest, n => if h == n then some o else aliasOf rest n
+  | (h, o, neg) :: rest, n => if h == n then some (o, neg) else aliasOf rest n
+
+/--
+The value `n` can be read back from, when that does not go in a circle: the other value has to be one of the caller's
+own tensors, or itself be read back from another.
+-/
+def usableAlias (p : Parsed) (n : Nat) : Option (Nat × Bool) :=
+  match aliasOf p.aliases n with
+  | some (o, neg) =>
+    if isAdded (p.names.getD o "") && (aliasOf p.aliases o).isNone then none else some (o, neg)
+  | none => none
 
 /-- The first axis where the two shapes differ, numbered from `i`. -/
 def firstDiff : Shape → Shape → Nat → Nat
@@ -584,7 +832,13 @@ def opLine (consts : List String) (shp : Nat → Shape) (nm : Nat → String) (o
   | .put _ n tb a => "put " ++ nm out ++ " " ++ nm a ++ " " ++ toString n ++ tableText tb
   | .rmax sa t a =>
     "rmax " ++ nm out ++ " " ++ nm a ++ " 0" ++ dimsText sa ++ " /" ++ dimsText t
-  | .rmaxsel _ _ a y => "maxsel " ++ nm out ++ " " ++ nm a ++ " " ++ nm y
+  | .rmaxsel sa t a y =>
+    "maxsel " ++ nm out ++ " " ++ nm a ++ " " ++ nm y ++ " 0" ++ dimsText sa ++ " /" ++ dimsText t
+  | .abs a => "node " ++ nm out ++ " Abs " ++ nm a
+  | .erf _ a => "node " ++ nm out ++ " Erf " ++ nm a
+  | .softplus a => "node " ++ nm out ++ " Softplus " ++ nm a
+  | .scale kid a => "scale " ++ nm out ++ " " ++ nm a ++ " " ++ consts.getD kid "?"
+  | .shift kid a => "shift " ++ nm out ++ " " ++ nm a ++ " " ++ consts.getD kid "?"
 
 def codeLines (consts : List String) (shp : Nat → Shape) (nm : Nat → String) : List Op → Nat → List String
   | [], _ => []
@@ -607,13 +861,26 @@ The added forward values (those without a name) the gradient needs, as lines. `o
 def hiddenLines (p : Parsed) (shp : Nat → Shape) (nm : Nat → String) : List Op → Nat → List Nat → List String → List String
   | [], _, _, acc => acc
   | op :: ops, n, need, acc =>
-    if (p.names.getD n "") == "" && need.contains n then
-      match aliasOf p.aliases n with
-      | some o =>
+    if isAdded (p.names.getD n "") && need.contains n then
+      match usableAlias p n with
+      | some (o, false) =>
         -- Read the caller's own tensor instead of computing this value again.
-        hiddenLines p shp nm ops (n - 1) need (("reshape " ++ nm n ++ " " ++ nm o ++ dimsText (shp n)) :: acc)
+        hiddenLines p shp nm ops (n - 1) (o :: need)
+          (("reshape " ++ nm n ++ " " ++ nm o ++ dimsText (shp n)) :: acc)
+      | some (o, true) =>
+        hiddenLines p shp nm ops (n - 1) (o :: need) (("node " ++ nm n ++ " Neg " ++ nm o) :: acc)
       | none => hiddenLines p shp nm ops (n - 1) (op.args ++ need) (opLine p.consts shp nm n op :: acc)
     else hiddenLines p shp nm ops (n - 1) need acc
+
+/-- The values `hiddenLines` would read, given `need`: the same walk, keeping the set. -/
+def hiddenNeed (p : Parsed) : List Op → Nat → List Nat → List Nat
+  | [], _, need => need
+  | op :: ops, n, need =>
+    if isAdded (p.names.getD n "") && need.contains n then
+      match usableAlias p n with
+      | some (o, _) => hiddenNeed p ops (n - 1) (o :: need)
+      | none => hiddenNeed p ops (n - 1) (op.args ++ need)
+    else hiddenNeed p ops (n - 1) need
 
 def gradLines (p : Parsed) (N : Nat) (adj : Nat → Option Nat) : List String → Nat → List String
   | [], _ => []
@@ -627,7 +894,7 @@ def gradLines (p : Parsed) (N : Nat) (adj : Nat → Option Nat) : List String �
 /-- The shape of each named node (the values from number `nin` on), for the caller to check its own against. -/
 def shapeLines (nin : Nat) : List String → List Shape → Nat → List String
   | name :: names, s :: shapes, j =>
-    if j < nin || name == "" then shapeLines nin names shapes (j + 1)
+    if j < nin || isAdded name then shapeLines nin names shapes (j + 1)
     else ("shape " ++ name ++ dimsText s) :: shapeLines nin names shapes (j + 1)
   | _, _, _ => []
 
@@ -653,8 +920,12 @@ def differentiate (text : String) : Except String (List String) := do
         let nm := valName p N
         -- The shape of every value: the forward ones, the seed, the emitted ones.
         let all := shpOf (codeShapes (p.shapes ++ [shp out]) st.code)
+        -- An added value can be read back from a later one (`aliases`), which a walk from the last value down meets
+        -- too early: walk again with what the earlier walks found, as deep as such chains go.
+        let rev := p.ops.reverse
+        let need := hiddenNeed p rev (N - 1) (hiddenNeed p rev (N - 1) (hiddenNeed p rev (N - 1) (readBy st.code)))
         pure (("seed " ++ nm N ++ dimsText (shp out)) ::
-          (shapeLines p.nin p.names p.shapes 0 ++ hiddenLines p all nm p.ops.reverse (N - 1) (readBy st.code) [] ++ codeLines p.consts all nm st.code (N + 1) ++
+          (shapeLines p.nin p.names p.shapes 0 ++ hiddenLines p all nm rev (N - 1) need [] ++ codeLines p.consts all nm st.code (N + 1) ++
             gradLines p N st.adj p.names 0))
 
 /--

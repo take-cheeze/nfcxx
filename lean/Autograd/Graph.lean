@@ -68,6 +68,14 @@ inductive Op where
   | rmax (sa t : Shape) (a : Nat)
   /-- Where `a` attains that maximum: 1 there, 0 elsewhere. `y` is the value holding the maximum. -/
   | rmaxsel (sa t : Shape) (a y : Nat)
+  | abs (a : Nat)
+  /-- `Erf`; `kid` names the constant `2 / sqrt pi` of its derivative. -/
+  | erf (kid : Nat) (a : Nat)
+  | softplus (a : Nat)
+  /-- Every entry times the `kid`-th constant. -/
+  | scale (kid : Nat) (a : Nat)
+  /-- Every entry plus the `kid`-th constant. -/
+  | shift (kid : Nat) (a : Nat)
   deriving Repr, DecidableEq, Inhabited
 
 /-- The values an instruction reads. -/
@@ -75,7 +83,8 @@ def Op.args : Op → List Nat
   | .add a b | .sub a b | .mul a b | .div a b | .matmul _ a b | .bmatmul _ _ _ _ a b | .rmaxsel _ _ a b => [a, b]
   | .neg a | .ident a | .exp a | .tanh a | .sigmoid a | .relu a | .sign a | .transpose a | .recip a | .sqrt a | .log a
   | .expand _ _ _ a | .sumTo _ _ _ a | .squeeze _ a | .unsqueeze _ a | .softmax _ _ a | .logsoftmax _ _ a
-  | .btranspose _ _ _ a | .reshape _ _ a | .take _ _ _ a | .put _ _ _ a | .rmax _ _ a => [a]
+  | .btranspose _ _ _ a | .reshape _ _ a | .take _ _ _ a | .put _ _ _ a | .rmax _ _ a | .abs a | .erf _ a | .softplus a
+  | .scale _ a | .shift _ a => [a]
   | .ones _ | .konst _ _ => []
 
 /-- `env` with value `n` set to `v`. -/
@@ -97,6 +106,9 @@ structure Fns (R : Type) where
   logsoftmax : Shape → Shape → T R → T R
   rmax : Shape → Shape → T R → T R
   rmaxsel : Shape → Shape → T R → T R
+  abs : R → R
+  erf : R → R
+  softplus : R → R
 
 section Semantics
 variable {R : Type} [CRing R]
@@ -134,6 +146,11 @@ def evalOp (F : Fns R) (env : Nat → T R) : Op → T R
   | .put bs _ tb a => tput bs tb (env a)
   | .rmax sa t a => F.rmax sa t (env a)
   | .rmaxsel sa t a _ => F.rmaxsel sa t (env a)
+  | .abs a => tmap F.abs (env a)
+  | .erf _ a => tmap F.erf (env a)
+  | .softplus a => tmap F.softplus (env a)
+  | .scale kid a => tscale (F.konst kid) (env a)
+  | .shift kid a => fun ix => env a ix + F.konst kid
 
 /--
 The tangent of an instruction: the change of its value, to first order, when its operands change by `denv`.
@@ -143,7 +160,8 @@ the usual choice at the kink), `sign' = 0`, `recip' = -recip²`, `sqrt' = recip 
 quotient rule for `a / b = a * recip b`. For `y = softmax x` along an axis, `dy = y * (dx - Σ (y * dx))`, the sum taken
 along that axis; for `y = logsoftmax x`, `dy = dx - Σ (exp y * dx)`. The tangent of a maximum is the sum of the
 tangents where it is attained (`rmaxsel`, itself with tangent zero): the derivative wherever the maximum is attained
-once, and a choice where it is not, as for `relu` at 0.
+once, and a choice where it is not, as for `relu` at 0. `abs' = sign`, `erf' = c * exp (-x²)` with `c` the constant
+the instruction names (`2 / sqrt pi`), and `softplus' = 1 - exp (-softplus)`, which is the sigmoid.
 -/
 def tanOp (F : Fns R) (env denv : Nat → T R) : Op → T R
   | .add a b => tadd (denv a) (denv b)
@@ -184,6 +202,11 @@ def tanOp (F : Fns R) (env denv : Nat → T R) : Op → T R
   | .put bs _ tb a => tput bs tb (denv a)
   | .rmax sa t a => tsumTo [] sa t (tmul (F.rmaxsel sa t (env a)) (denv a))
   | .rmaxsel _ _ _ _ => tzero
+  | .abs a => tmul (tmap F.sign (env a)) (denv a)
+  | .erf kid a => tmul (tscale (F.konst kid) (tmap F.exp (tneg (tmul (env a) (env a))))) (denv a)
+  | .softplus a => tmul (tadd tones (tneg (tmap F.exp (tneg (tmap F.softplus (env a)))))) (denv a)
+  | .scale kid a => tscale (F.konst kid) (denv a)
+  | .shift _ a => denv a
 
 /-- Run a program: instruction `i` defines value `n + i`. -/
 def run (F : Fns R) : List Op → Nat → (Nat → T R) → (Nat → T R)
@@ -202,7 +225,8 @@ end Semantics
 def opOk (shp : Nat → Shape) (n : Nat) : Op → Bool
   | .add a b | .sub a b | .mul a b | .div a b =>
     decide (a < n) && decide (b < n) && decide (shp a = shp n) && decide (shp b = shp n)
-  | .neg a | .ident a | .exp a | .tanh a | .sigmoid a | .relu a | .sign a | .recip a | .sqrt a | .log a =>
+  | .neg a | .ident a | .exp a | .tanh a | .sigmoid a | .relu a | .sign a | .recip a | .sqrt a | .log a
+  | .abs a | .erf _ a | .softplus a | .scale _ a | .shift _ a =>
     decide (a < n) && decide (shp a = shp n)
   | .expand pre sa t a =>
     decide (a < n) && decide (shp a = sa) && decide (shp n = pre ++ t) && bokA sa t
@@ -385,6 +409,27 @@ def vjp (shp : Nat → Shape) (k : Nat) (st : St) (g : Nat) : Op → St
     let st3 := push st2 (.mul st1.next st.next)
     accum st3 a st2.next
   | .rmaxsel _ _ _ _ => st
+  | .abs a =>
+    let st1 := push st (.sign a)
+    let st2 := push st1 (.mul g st.next)
+    accum st2 a st1.next
+  | .erf kid a =>
+    let st1 := push st (.mul a a)
+    let st2 := push st1 (.neg st.next)
+    let st3 := push st2 (.exp st1.next)
+    let st4 := push st3 (.scale kid st2.next)
+    let st5 := push st4 (.mul g st3.next)
+    accum st5 a st4.next
+  | .softplus a =>
+    let st1 := push st (.neg k)
+    let st2 := push st1 (.exp st.next)
+    let st3 := push st2 (.mul g st1.next)
+    let st4 := push st3 (.sub g st2.next)
+    accum st4 a st3.next
+  | .scale kid a =>
+    let st1 := push st (.scale kid g)
+    accum st1 a st.next
+  | .shift _ a => accum st a g
 
 /-- Handle the instruction defining value `n`, if anything depends on it. -/
 def stepBack (shp : Nat → Shape) (n : Nat) (op : Op) (st : St) : St :=

@@ -325,6 +325,19 @@ theorem dot_sigmoid (s : Shape) (g y d : T R) :
     simp only [tmul, tadd, tneg, tones]
     rw [← rmul_assoc, ← rmul_assoc, rmul_add, rmul_one, rmul_neg])
 
+/-- Every entry times the scalar `c`. -/
+def tscale (c : R) (a : T R) : T R := fun ix => c * a ix
+
+theorem dot_scale (s : Shape) (c : R) (g x : T R) : dot s g (tscale c x) = dot s (tscale c g) x :=
+  dot_congr s (fun ix => by simp only [tscale]; rw [rmul_left_comm, rmul_assoc])
+
+/-- `g * ((1 - e) * d) = (g - g * e) * d`. -/
+theorem dot_one_minus (s : Shape) (g e d : T R) :
+    dot s g (tmul (tadd tones (tneg e)) d) = dot s (tadd g (tneg (tmul g e))) d :=
+  dot_congr s (fun ix => by
+    simp only [tmul, tadd, tneg, tones]
+    rw [← rmul_assoc, rmul_add, rmul_one, rmul_neg])
+
 theorem dot_comm (s : Shape) (a b : T R) : dot s a b = dot s b a :=
   dot_congr s (fun ix => rmul_comm _ _)
 
