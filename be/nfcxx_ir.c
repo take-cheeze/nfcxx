@@ -3034,6 +3034,14 @@ static const char *ir_string_data(a_constant_ptr c)
   return op;
 }
 
+/* The address of an object of static storage in the code of a function: its own, or where an OpenMP construct has a copy of it
+   (`&g[2]` is a constant of the front end's, which names the object). */
+static const char *ir_static_op(a_variable_ptr v)
+{
+  const char *op = ir_tab_find(&ir_slots, v);
+  return op != NULL ? op : ir_global_op(v);
+}
+
 /* An address constant of type t. */
 static ir_val ir_address_const(a_constant_ptr c, a_type_ptr t)
 {
@@ -3054,7 +3062,7 @@ static ir_val ir_address_const(a_constant_ptr c, a_type_ptr t)
       break;
     }
     case abk_variable:
-      base = ir_global_op(c->variant.address.variant.variable);
+      base = ir_static_op(c->variant.address.variant.variable);
       break;
     case abk_constant:
       if (c->variant.address.variant.constant->kind == ck_string) {
@@ -8521,7 +8529,7 @@ static int ir_asm_sym_const(an_expr_node_ptr e, const char **base, long long *of
   if (e->kind == enk_constant && e->variant.constant.ptr->kind == ck_address) {
     c = e->variant.constant.ptr;
     *off = (long long)c->variant.address.offset;
-    if (c->variant.address.kind == abk_variable) { *base = ir_global_op(c->variant.address.variant.variable); return 1; }
+    if (c->variant.address.kind == abk_variable) { *base = ir_static_op(c->variant.address.variant.variable); return 1; }
     if (c->variant.address.kind == abk_routine) {
       sym = ir_rout_addr(c->variant.address.variant.routine, &why);
       if (sym == NULL) return 0;

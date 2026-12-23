@@ -81,7 +81,7 @@ argv.each do |a|
   when "-c"
     compile = true
     args << a
-  when /\.c\z/
+  when /\A[^-].*\.c\z/   # not -IDIR.c
     csrc = a
     src = File.file?(a) ? File.binread(a) : nil
     filter = src && (

@@ -413,6 +413,50 @@ inline nfcxx_omp_op *nfcxx_omp_new_op(char *name, char *owner, const char *line,
   return o;
 }
 
+/* text with each word `word` made to: what the directive calls omp_priv is the object itself, whose address the program may keep. */
+inline char *nfcxx_omp_renamed(const char *text, const char *word, const char *to)
+{
+  nfcxx_omp_str b = { NULL, 0, 0 };
+  size_t n = strlen(word);
+  const char *p = text != NULL ? text : "";
+  nfcxx_omp_add(&b, "", 0);
+  while (*p != '\0') {
+    const char *a = p;
+    if (*p == '"' || *p == '\'') {
+      for (p++; *p != '\0' && *p != *a; p++) if (*p == '\\' && p[1] != '\0') p++;
+      if (*p != '\0') p++;
+    } else if (*p == '_' || (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9')) {
+      while (*p == '_' || (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9')) p++;
+      if ((size_t)(p - a) == n && strncmp(a, word, n) == 0) { nfcxx_omp_add(&b, to, strlen(to)); continue; }
+    } else p++;
+    nfcxx_omp_add(&b, a, (size_t)(p - a));
+  }
+  return b.s;
+}
+/* C++: what follows omp_priv in `omp_priv = X`, `omp_priv(X)` or `omp_priv{X}`, as the initializer of a new-expression. */
+inline char *nfcxx_omp_cxx_init(const char *init)
+{
+  const char *p = strstr(init, "omp_priv");
+  p = p != NULL ? p + 8 + strspn(p + 8, " \t") : "()";
+  if (*p != '=') return nfcxx_omp_cat(p, (char *)NULL);
+  p += 1 + strspn(p + 1, " \t");
+  return *p == '{' ? nfcxx_omp_cat(p, (char *)NULL) : nfcxx_omp_cat("(", p, ")", (char *)NULL);
+}
+/* C: the initializer of a reduction as statements over the pointers p, and q to the original. type: of the object. */
+inline char *nfcxx_omp_c_init(const char *init, const char *type, const char *p, const char *q)
+{
+  char *at = nfcxx_omp_cat("(*", p, ")", (char *)NULL), *orig = nfcxx_omp_cat("(*", q, ")", (char *)NULL), *t;
+  if (init == NULL) return nfcxx_omp_cat("__builtin_memset(", p, ", 0, sizeof ", at, ");", (char *)NULL);
+  if (nfcxx_omp_init_assigns(init)) {
+    const char *e = strchr(init, '=');
+    e = e != NULL ? e + 1 + strspn(e + 1, " \t") : "0";
+    t = nfcxx_omp_renamed(nfcxx_omp_renamed(e, "omp_priv", at), "omp_orig", orig);
+    return *e == '{' ? nfcxx_omp_cat("{ __typeof__(", type, ") __init = ", t, "; ", at, " = __init; }", (char *)NULL) : nfcxx_omp_cat(at, " = ", t, ";", (char *)NULL);
+  }
+  t = nfcxx_omp_renamed(nfcxx_omp_renamed(init, "omp_priv", at), "omp_orig", orig);
+  return nfcxx_omp_cat("__builtin_memset(", p, ", 0, sizeof ", at, "); (void)(", t, ");", (char *)NULL);
+}
+
 /* `omp declare reduction(OP : TYPE, ... : COMBINER) initializer(...)` as functions of the program: the text of
    __nfcxx_omp_comb_OP(omp_out, omp_in) and __nfcxx_omp_init_OP(new object, omp_orig) for each type; or NULL for another line. In C, which
    has no overloads, the names end in a number, and be/nfcxx_omp.h finds the one for a type by its parameter. */
@@ -429,15 +473,13 @@ inline char *nfcxx_omp_reduction_text(const char *line, int c)
     type = nfcxx_omp_trim(t, q);
     if (c) sprintf(num, "__%d", serial++);
     if (c) {
-      set = assign ? nfcxx_omp_cat("__typeof__(*__p) ", init, "; *__p = omp_priv;", (char *)NULL)
-            : init != NULL ? nfcxx_omp_cat("__typeof__(*__p) omp_priv = {0}; (void)(", init, "); *__p = omp_priv;", (char *)NULL)
-            : nfcxx_omp_cat("__typeof__(*__p) omp_priv = {0}; *__p = omp_priv;", (char *)NULL);
+      char *cc = nfcxx_omp_renamed(nfcxx_omp_renamed(comb, "omp_out", "(*__p)"), "omp_in", "(*__q)");
       out = nfcxx_omp_cat(out, "static __attribute__((used)) void __nfcxx_omp_comb_", op, num, "(__typeof__(", type, ") *__p, __typeof__(", type,
-                          ") *__q) { __typeof__(*__p) omp_out = *__p; __typeof__(*__p) omp_in = *__q; ", comb, "; (void)omp_in; *__p = omp_out; }\n",
+                          ") *__q) { (void)(", cc, "); (void)__p; (void)__q; }\n",
                           "static __attribute__((used)) void __nfcxx_omp_init_", op, num, "(__typeof__(", type, ") *__p, __typeof__(", type,
-                          ") *__q) { __typeof__(*__p) omp_orig = *__q; ", set, " (void)omp_orig; }\n", (char *)NULL);
+                          ") *__q) { ", nfcxx_omp_c_init(init, type, "__p", "__q"), " (void)__q; }\n", (char *)NULL);
     } else {
-      set = assign ? nfcxx_omp_cat("__nfcxx_omp_type ", init, "; ::new (::__nfcxx_omp::at<0>(__p)) __nfcxx_omp_type(omp_priv);", (char *)NULL)
+      set = assign ? nfcxx_omp_cat("__nfcxx_omp_type &omp_priv = *(__nfcxx_omp_type *)__p; (void)omp_priv; ::new (::__nfcxx_omp::at<0>(__p)) __nfcxx_omp_type", nfcxx_omp_cxx_init(init), ";", (char *)NULL)
             : init != NULL ? nfcxx_omp_cat("::new (::__nfcxx_omp::at<0>(__p)) __nfcxx_omp_type; __nfcxx_omp_type &omp_priv = *(__nfcxx_omp_type *)__p; (void)(", init, ");", (char *)NULL)
             : nfcxx_omp_cat("::new (::__nfcxx_omp::at<0>(__p)) __nfcxx_omp_type();", (char *)NULL);
       out = nfcxx_omp_cat(out, "static inline __attribute__((unused)) void __nfcxx_omp_comb_", op, "(", type, " &omp_out, ", type, " &omp_in) { (void)omp_in; (void)(", comb, "); }\n",
@@ -817,15 +859,13 @@ static void nfcxx_omp_block_reduction(const char *op, const char *item, const ch
   if (o == NULL) return;
   o = nfcxx_omp_block_op(name, nfcxx_omp_item_type(nfcxx_omp_hide("", nfcxx_omp_cat("&(", text, ")", (char *)NULL))), &type);
   if (o != NULL) {
-    char *head;
-    int assigns;
+    char *head, *tname;
     (void)nfcxx_omp_reduction_parts(o->line, &oname, &types, &comb, &init);
-    assigns = nfcxx_omp_init_assigns(init);
+    tname = type;
     type = nfcxx_omp_cat("__typeof__(", type, ") ", (char *)NULL);
-    head = nfcxx_omp_cat("({ ", type, "*__nfcxx_omp_p, *__nfcxx_omp_q; (void)&__nfcxx_omp_p; (void)&__nfcxx_omp_q; ", type, (char *)NULL);
-    c = nfcxx_omp_cat(head, "omp_out = *__nfcxx_omp_p, omp_in = *__nfcxx_omp_q; ", comb, "; (void)omp_in; *__nfcxx_omp_p = omp_out; (void)0; })", (char *)NULL);
-    i = nfcxx_omp_cat(head, "omp_orig = *__nfcxx_omp_q; ", type, assigns ? init : "omp_priv = {0}", "; ", init != NULL && !assigns ? init : "",
-                      "; (void)omp_orig; *__nfcxx_omp_p = omp_priv; (void)0; })", (char *)NULL);
+    head = nfcxx_omp_cat("({ ", type, "*__nfcxx_omp_p, *__nfcxx_omp_q; (void)&__nfcxx_omp_p; (void)&__nfcxx_omp_q; ", (char *)NULL);
+    c = nfcxx_omp_cat(head, "(void)(", nfcxx_omp_renamed(nfcxx_omp_renamed(comb, "omp_out", "(*__nfcxx_omp_p)"), "omp_in", "(*__nfcxx_omp_q)"), "); (void)0; })", (char *)NULL);
+    i = nfcxx_omp_cat(head, nfcxx_omp_c_init(init, tname, "__nfcxx_omp_p", "__nfcxx_omp_q"), " (void)0; })", (char *)NULL);
   }
   (void)nfcxx_omp_hide(ckey, c);      /* `0`: not the one of a block before */
   (void)nfcxx_omp_hide(ikey, i);
@@ -836,7 +876,7 @@ static void nfcxx_omp_item_as(const char *clause, const char *op, const char *it
 {
   static const struct { const char *clause, *fns[4]; } needs[] = {
     { "private", { "dflt", "dtor", NULL } }, { "firstprivate", { "copy", "asgn", "dtor", NULL } }, { "lastprivate", { "dflt", "asgn", "dtor", NULL } },
-    { "copyin", { "asgn", NULL } }, { "copyprivate", { "asgn", NULL } }, { "reduction", { "dtor", NULL } }, { "inscan", { "copy", "asgn", "dtor", NULL } }, { "in_reduction", { "dtor", NULL } },
+    { "copyin", { "asgn", NULL } }, { "copyprivate", { "asgn", NULL } }, { "reduction", { "dtor", NULL } }, { "inscan", { "copy", "asgn", "dtor", NULL } }, { "in_reduction", { "dtor", NULL } }, { "task_reduction", { "dtor", NULL } },
     { NULL, { NULL } } };
   a_type_ptr t;
   an_expr_node_ptr e;
@@ -1250,7 +1290,7 @@ static void nfcxx_omp_clauses(const char *p, nfcxx_omp_text *line)
     b = nfcxx_omp_upto(p, "", 0);
     if (*b != ')') return;
     p = b + 1;
-    if (nfcxx_omp_in(w, "|private|firstprivate|lastprivate|copyin|copyprivate|reduction|in_reduction|")) {
+    if (nfcxx_omp_in(w, "|private|firstprivate|lastprivate|copyin|copyprivate|reduction|in_reduction|task_reduction|")) {
       if (strstr(w, "reduction") != NULL) {
         q = nfcxx_omp_upto(a, ",:", 0);
         if (*q == ',' && *nfcxx_omp_upto(a, ":", 0) == ':') { if (strcmp(nfcxx_omp_trim(a, q), "inscan") == 0) w = nfcxx_omp_cat("inscan", (char *)NULL); a = q + 1; q = nfcxx_omp_upto(a, ":", 0); }     /* reduction(default, +: ...) */
