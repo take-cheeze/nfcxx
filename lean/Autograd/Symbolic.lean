@@ -53,8 +53,8 @@ def Op.mapDims (f : Nat → Nat) : Op → Op
   | .reshape s s' a => .reshape (s.map f) (s'.map f) a
   | .take bs n tb a => .take (bs.map f) (f n) tb a
   | .put bs n tb a => .put (bs.map f) (f n) tb a
-  | .drop bs m n b e post a => .drop (bs.map f) (f m) (f n) b e (post.map f) a
-  | .pad bs m n b e post a => .pad (bs.map f) (f m) (f n) b e (post.map f) a
+  | .drop bs m n b e post a => .drop (bs.map f) (f m) (f n) (f b) (f e) (post.map f) a
+  | .pad bs m n b e post a => .pad (bs.map f) (f m) (f n) (f b) (f e) (post.map f) a
   | .rmax sa t a => .rmax (sa.map f) (t.map f) a
   | .rmaxsel sa t a y => .rmaxsel (sa.map f) (t.map f) a y
   | .abs a => .abs a
@@ -112,10 +112,10 @@ theorem push_take (st : St) (bs : Shape) (n : Nat) (tb : List (Option Nat)) (a :
 theorem push_put (st : St) (bs : Shape) (n : Nat) (tb : List (Option Nat)) (a : Nat) :
     push (st.mapDims f) (.put (bs.map f) (f n) tb a) = (push st (.put bs n tb a)).mapDims f := rfl
 theorem push_drop (st : St) (bs : Shape) (m n b e : Nat) (post : Shape) (a : Nat) :
-    push (st.mapDims f) (.drop (bs.map f) (f m) (f n) b e (post.map f) a)
+    push (st.mapDims f) (.drop (bs.map f) (f m) (f n) (f b) (f e) (post.map f) a)
       = (push st (.drop bs m n b e post a)).mapDims f := rfl
 theorem push_pad (st : St) (bs : Shape) (m n b e : Nat) (post : Shape) (a : Nat) :
-    push (st.mapDims f) (.pad (bs.map f) (f m) (f n) b e (post.map f) a)
+    push (st.mapDims f) (.pad (bs.map f) (f m) (f n) (f b) (f e) (post.map f) a)
       = (push st (.pad bs m n b e post a)).mapDims f := rfl
 theorem push_rmaxsel (st : St) (sa t : Shape) (a y : Nat) :
     push (st.mapDims f) (.rmaxsel (sa.map f) (t.map f) a y) = (push st (.rmaxsel sa t a y)).mapDims f := rfl
@@ -288,6 +288,34 @@ theorem moreBy_sound {B : Nat} {mono : Nat → Mono} {sh : Nat → Shift} {ρ : 
       omega
     · cases h
 
+/-- Whether code `m` is the sum of codes `b`, `n` and `e`, at most one of which is not a number. -/
+def addsUp (B : Nat) (mono : Nat → Mono) (sh : Nat → Shift) (m b n e : Nat) : Bool :=
+  if b < B ∧ e < B then moreBy B mono sh m n (b + e)
+  else if b < B ∧ n < B then moreBy B mono sh m e (b + n)
+  else if n < B ∧ e < B then moreBy B mono sh m b (n + e)
+  else false
+
+theorem addsUp_sound {B : Nat} {mono : Nat → Mono} {sh : Nat → Shift} {ρ : Nat → Nat} (hρ : ShiftsHold sh ρ)
+    {m b n e : Nat} (h : addsUp B mono sh m b n e = true) :
+    codeVal B mono ρ m = codeVal B mono ρ b + codeVal B mono ρ n + codeVal B mono ρ e := by
+  unfold addsUp at h
+  by_cases h1 : b < B ∧ e < B
+  · rw [if_pos h1] at h
+    rw [moreBy_sound hρ h, codeVal_lit mono ρ h1.1, codeVal_lit mono ρ h1.2]
+    omega
+  · rw [if_neg h1] at h
+    by_cases h2 : b < B ∧ n < B
+    · rw [if_pos h2] at h
+      rw [moreBy_sound hρ h, codeVal_lit mono ρ h2.1, codeVal_lit mono ρ h2.2]
+      omega
+    · rw [if_neg h2] at h
+      by_cases h3 : n < B ∧ e < B
+      · rw [if_pos h3] at h
+        rw [moreBy_sound hρ h, codeVal_lit mono ρ h3.1, codeVal_lit mono ρ h3.2]
+        omega
+      · rw [if_neg h3] at h
+        cases h
+
 /--
 The shape check of one instruction of a coded program. Everything `opOk` asks that is an equality of shapes is asked
 of the codes; the arithmetic is asked of the monomials, or, for the ends left out or padded, of the shifts; and an
@@ -301,10 +329,10 @@ def opOkS (B : Nat) (mono : Nat → Mono) (sh : Nat → Shift) (shp : Nat → Sh
   | .put bs k tb a => opOk shp n (.put bs k tb a) && decide (k < B) && decide (tb.length < B)
   | .drop bs m k b e post a =>
     decide (a < n) && decide (shp a = bs ++ m :: post) && decide (shp n = bs ++ k :: post) &&
-      moreBy B mono sh m k (b + e)
+      addsUp B mono sh m b k e
   | .pad bs m k b e post a =>
     decide (a < n) && decide (shp a = bs ++ k :: post) && decide (shp n = bs ++ m :: post) &&
-      moreBy B mono sh m k (b + e)
+      addsUp B mono sh m b k e
   | op => opOk shp n op
 
 def wfProgS (B : Nat) (mono : Nat → Mono) (sh : Nat → Shift) (shp : Nat → Shape) : List Op → Nat → Bool
@@ -411,8 +439,7 @@ theorem opOkS_sound (hB : 1 < B) (hρ : ShiftsHold sh ρ) (shp : Nat → Shape) 
     refine ⟨⟨⟨h.1.1.1, ?_⟩, ?_⟩, ?_⟩
     · rw [h.1.1.2, List.map_append]; rfl
     · rw [h.1.2, List.map_append]; rfl
-    · have := moreBy_sound hρ h.2
-      omega
+    · exact addsUp_sound hρ h.2
   | matmul k a b =>
     simp only [opOkS, opOk, Bool.and_eq_true, decide_eq_true_eq] at h
     simp only [Op.mapDims, opOk, Bool.and_eq_true, decide_eq_true_eq]

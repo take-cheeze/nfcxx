@@ -719,25 +719,53 @@ def sliceMaps (tail : Shape) (keep : Nat) :
     else sliceMaps tail keep ss es as sts (setAxis axes (a - keep) (sliceAxis (tail.getD (a - keep) 0) s e st))
   | _, _, _, _, axes => .ok axes
 
+def setAt : Shape → Nat → Nat → Shape
+  | [], _, _ => []
+  | _ :: ds, 0, x => x :: ds
+  | d :: ds, i + 1, x => d :: setAt ds i x
+
 /-- The end of a slice that means "to the end of the axis", whatever its size. -/
 def isOpenEnd (z : Z) : Bool := !z.1 && z.2 ≥ 2147483647
 
 /--
-What a slice with step 1 is along an axis whose size is not known: the places left out at both ends, or one place.
-Everything else has a size left out at one end that no number says.
+What a slice with step 1 is along an axis whose size is not known. Each end is counted from one end of the axis or the
+other; a place counted from the start is taken to be one the axis has.
 -/
 def openSliceWord (axis : Nat) (start stop : Z) : Except String String :=
-  let a := toString axis
-  let one := fun (atEnd : String) (k : Nat) => "Pick:" ++ a ++ "," ++ atEnd ++ "," ++ toString k ++ ",0"
-  let fixed := "Slice of a fixed number of places (more than one) along a symbolic axis"
+  let crop := fun (b n e : String) => "Crop:" ++ toString axis ++ "," ++ b ++ "," ++ n ++ "," ++ e
+  let empty := "Slice that leaves nothing of an axis"
   if start.1 then
-    if isOpenEnd stop then (if start.2 = 1 then .ok (one "1" 0) else .error fixed)
-    else if stop.1 && stop.2 + 1 = start.2 then .ok (one "1" stop.2)
-    else .error fixed
-  else if isOpenEnd stop then .ok ("Crop:" ++ a ++ "," ++ toString start.2 ++ ",0")
-  else if stop.1 then .ok ("Crop:" ++ a ++ "," ++ toString start.2 ++ "," ++ toString stop.2)
-  else if stop.2 = start.2 + 1 then .ok (one "0" start.2)
-  else .error fixed
+    if isOpenEnd stop then .ok (crop "*" (toString start.2) "0")
+    else if stop.1 then
+      if stop.2 < start.2 then .ok (crop "*" (toString (start.2 - stop.2)) (toString stop.2)) else .error empty
+    else .error "Slice from the end of a symbolic axis to a place counted from its start"
+  else if isOpenEnd stop then .ok (crop (toString start.2) "*" "0")
+  else if stop.1 then .ok (crop (toString start.2) "*" (toString stop.2))
+  else if start.2 < stop.2 then .ok (crop (toString start.2) (toString (stop.2 - start.2)) "*")
+  else .error empty
+
+/-- The word that cuts places `lo` up to `hi` out of an axis, all counted from the start or all (`atEnd`, where place 1
+is the last) from the end. -/
+def windowCrop (axis : Nat) (atEnd : Bool) (lo hi : Nat) : String :=
+  let n := toString (hi - lo + 1)
+  if atEnd then "Crop:" ++ toString axis ++ ",*," ++ n ++ "," ++ toString (lo - 1)
+  else "Crop:" ++ toString axis ++ "," ++ toString lo ++ "," ++ n ++ ",*"
+
+/-- Whether all the places are counted from the same end as the first, and the least and greatest of them. -/
+def placeSpan : List Z → Option (Bool × Nat × Nat)
+  | [] => none
+  | z :: zs => placeSpanMore z.1 zs z.2 z.2
+where
+  placeSpanMore (atEnd : Bool) : List Z → Nat → Nat → Option (Bool × Nat × Nat)
+    | [], lo, hi => some (atEnd, lo, hi)
+    | z :: zs, lo, hi =>
+      if z.1 == atEnd then placeSpanMore atEnd zs (if z.2 < lo then z.2 else lo) (if z.2 > hi then z.2 else hi)
+      else none
+
+/-- The places within the window `windowCrop` cuts out. -/
+def shiftPlaces (atEnd : Bool) (lo hi : Nat) : List Z → List Z → List Z
+  | [], acc => acc.reverse
+  | z :: zs, acc => shiftPlaces atEnd lo hi zs ((false, if atEnd then hi - z.2 else z.2 - lo) :: acc)
 
 /-- The words of a slice of a shape with symbolic sizes, one for each axis it changes. -/
 def sliceWords (source : Shape) : List Z → List Z → List Nat → List Z → List String → Except String (List String)
@@ -754,7 +782,8 @@ def sliceWords (source : Shape) : List Z → List Z → List Nat → List Z → 
         | some b :: r =>
           let left := size - b - (r.length + 1)
           sliceWords source ss es as sts
-            (if b + left = 0 then acc else ("Crop:" ++ toString a ++ "," ++ toString b ++ "," ++ toString left) :: acc)
+            (if b + left = 0 then acc
+              else ("Crop:" ++ toString a ++ "," ++ toString b ++ ",*," ++ toString left) :: acc)
         | _ => .error "Slice that leaves nothing of an axis"
   | _, _, _, _, acc => .ok acc.reverse
 
@@ -909,13 +938,28 @@ def singleItems (p : Parsed) (n : ONode) : Except String (Parsed × List Item) :
     let size := source.getD axis 0
     let (idims, ivals) ← intsOf p (arg n 1) "Gather's indices"
     if isSym size then
-      match ivals with
-      | [z] =>
-        if idims.length > 1 then throw "Gather along a symbolic axis with indices of rank above 1"
-        let place := if z.1 then "1," ++ toString (z.2 - 1) else "0," ++ toString z.2
-        return (p, [wordItem (out0 n)
-          ("Pick:" ++ toString axis ++ "," ++ place ++ "," ++ (if idims.isEmpty then "1" else "0")) [arg n 0]])
-      | _ => throw "Gather of more than one place along a symbolic axis"
+      -- The stretch of the axis the places are in, which is of a known size; then the places in it.
+      match placeSpan ivals with
+      | none => throw "Gather along a symbolic axis of places counted from both ends"
+      | some (atEnd, lo, hi) =>
+        let word := windowCrop axis atEnd lo hi
+        match ivals, idims with
+        | [_], [] =>
+          return (chainItems p (out0 n) (arg n 0) [word, "Squeeze:" ++ toString axis] [])
+        | [_], [_] => return (p, [wordItem (out0 n) word [arg n 0]])
+        | _, _ =>
+          let source := setAt source axis (hi - lo + 1)
+          let keep := keepOf source 0 0
+          if axis < keep then throw "Gather of several places along an axis before a symbolic one"
+          let tail := source.drop keep
+          match gatherAxis (hi - lo + 1) (shiftPlaces atEnd lo hi ivals []) [] with
+          | none => throw "Gather with an index out of range"
+          | some m =>
+            let maps := setAxis (idAxes tail (stridesOf tail) []) (axis - keep) m
+            let dims := tail.take (axis - keep) ++ idims ++ tail.drop (axis - keep + 1)
+            let (p, t) := freshTemp p
+            return (p, [wordItem t word [arg n 0],
+              { name := out0 n, word := "", args := [t], table := some (keep, dims, sepTable maps) }])
     let keep := keepOf source 0 0
     if axis < keep then throw "Gather along a symbolic axis"
     let tail := source.drop keep
@@ -1067,7 +1111,7 @@ def concatItems (p : Parsed) (n : ONode) : Except String (Parsed × List Item) :
     | some a => pure a
     | none => throw "Concat: its axis does not fit its operands"
   let keep := sources.foldl (fun k s => let k2 := keepOf s 0 0; if k2 > k then k2 else k) 0
-  if keep > 0 && axis < keep then throw "Concat along or across a symbolic axis"
+  if keep > 0 && axis < keep then return (p, [wordItem (out0 n) ("ConcatOpen:" ++ toString axis) n.ins])
   match keptClash sources (first.take keep) keep with
   | some (x, y) => throw (clash p x y "Concat along or across a symbolic axis")
   | none => pure ()
@@ -1097,6 +1141,15 @@ def concatItems (p : Parsed) (n : ONode) : Except String (Parsed × List Item) :
     let (p, adds) := sums p firstPart.name rest []
     pure (p, parts ++ adds)
 
+/-- A split of a known size before a symbolic axis: no table, a part of the axis for each output. -/
+def splitCrops (axis : Nat) (source : String) : List String → List Nat → Nat → List Item → List Item
+  | name :: names, size :: rest, offset, acc =>
+    splitCrops axis source names rest (offset + size)
+      (if name == "" then acc
+       else wordItem name ("Crop:" ++ toString axis ++ "," ++ toString offset ++ "," ++ toString size ++ ",*") [source]
+        :: acc)
+  | _, _, _, acc => acc.reverse
+
 def splitItems (p : Parsed) (n : ONode) : Except String (Parsed × List Item) := do
   attrsOk "Split" ["axis", "split", "num_outputs"] n.attrs
   let (p, source) ← tensShape p (arg n 0)
@@ -1105,9 +1158,9 @@ def splitItems (p : Parsed) (n : ONode) : Except String (Parsed × List Item) :=
     | some a => pure a
     | none => throw "Split: its axis does not fit its operand"
   let keep := keepOf source 0 0
-  if axis < keep then throw "Split along a symbolic axis"
+  let along := source.getD axis 0
+  if isSym along then throw "Split along a symbolic axis"
   let tail := source.drop keep
-  let along := tail.getD (axis - keep) 0
   let sizes ←
     if has n 1 then do
       let zs ← intsArg p n 1 "Split's sizes"
@@ -1122,6 +1175,7 @@ def splitItems (p : Parsed) (n : ONode) : Except String (Parsed × List Item) :=
         let size := ceilDiv along count
         pure (List.replicate (count - 1) size ++ [along - size * (count - 1)])
   if sumNat sizes != along || sizes.length != n.outs.length then throw "Split into sizes that do not fit"
+  if axis < keep then return (p, splitCrops axis (arg n 0) n.outs sizes 0 [])
   let rec pieces : List String → List Nat → Nat → List Item → List Item
     | name :: names, size :: rest, offset, acc =>
       if name == "" then pieces names rest (offset + size) acc

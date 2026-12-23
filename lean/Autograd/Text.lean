@@ -22,11 +22,11 @@ colon:
     Expand:D1,D2,...            broadcast to that shape
     SumTo:D1,D2,...             sum down to that shape (`ReduceSum` over leading axes, and, keeping the axis, over
                                 each axis where the target has size 1)
-    Crop:A,B,E                  axis A without its first B and last E places; the size of the axis may be symbolic, and
-                                the one that is left is written `L-1` (as `L+1` is, both also accepted in a shape)
+    Crop:A,B,N,E                part of axis A: B places left out before it, N in it, E left out after it. One of the
+                                three is `*` and worked out; the size of the axis may be symbolic, and then so is that
+                                one, written `L-1` (as `L+1` is, both also accepted in a shape)
     PadZeros:A,B,E              B zeros before and E after the places of axis A
-    Pick:A,END,K,OUT            place K of axis A, counted from the end when END is 1; the axis is taken out when OUT is
-                                1 and has size 1 otherwise
+    ConcatOpen:A                the operands one after the other along axis A; the size of one of them may be symbolic
     Gemm, Gemm:tA, Gemm:tB, Gemm:tAtB     A' · B' (+ C), with `transA` / `transB`; `alpha` and `beta` are 1
     ReduceSum:K,A1,A2,...       sum over those axes; K is `keepdims` (0 or 1)
     ReduceMean:K,A1,A2,...      the same sum times the constant 1/n
@@ -562,42 +562,108 @@ def addBinary (p : Parsed) (name : String) (mk : Nat → Nat → Op) (a b : Nat)
     let (p2, b1) := toShape p1 b s
     pure (addOp p2 name (mk a1 b1))
 
-/-- `a` without the first `b` and the last `e` places of `axis`. -/
-def addCrop (p : Parsed) (name : String) (axis b e a : Nat) : Except String Parsed :=
+/-- `d` less two sizes of which at most one is not a number: that one may be all there is besides a number. -/
+def lessSize (p : Parsed) (m x y : Nat) : Except String (Parsed × Nat) :=
+  if isSym x || isSym y then .error "refused: a part of an axis between two sizes that are not known"
+  else shiftDim p m 0 (x + y)
+
+/--
+Part of `axis` of `a`: `b` places are left out before it, `n` are in it and `e` left out after it. One of the three is
+worked out from the size of the axis (`none`), which may be symbolic, and so may be that one.
+-/
+def addCrop (p : Parsed) (name : String) (axis : Nat) (b n e : Option Nat) (a : Nat) : Except String Parsed :=
   let s := shpOf p.shapes a
   if axis ≥ s.length then .error "refused: the axis is out of range"
-  else if b + e = 0 then .ok (addOp p name (.ident a))
   else
     let m := s.getD axis 0
-    match shiftDim p m 0 (b + e) with
-    | .error x => .error x
-    | .ok (p1, n) => .ok (addOp p1 name (.drop (s.take axis) m n b e (s.drop (axis + 1)) a))
+    let add := fun (p1 : Parsed) (b n e : Nat) => addOp p1 name (.drop (s.take axis) m n b e (s.drop (axis + 1)) a)
+    match b, n, e with
+    | some b, none, some e =>
+      if b = 0 && e = 0 then .ok (addOp p name (.ident a))
+      else
+        match lessSize p m b e with
+        | .error x => .error x
+        | .ok (p1, n) => .ok (add p1 b n e)
+    | some b, some n, none =>
+      match lessSize p m b n with
+      | .error x => .error x
+      | .ok (p1, e) => .ok (add p1 b n e)
+    | none, some n, some e =>
+      match lessSize p m n e with
+      | .error x => .error x
+      | .ok (p1, b) => .ok (add p1 b n e)
+    | _, _, _ => .error "bad attributes of Crop"
 
-/-- `a` with `b` zeros before and `e` after its places along `axis`. -/
+/-- `a` with `b` zeros before and `e` after its places along `axis`; at most one of the two sizes, and of the size of
+the axis, is not a number. -/
 def addPadZeros (p : Parsed) (name : String) (axis b e a : Nat) : Except String Parsed :=
   let s := shpOf p.shapes a
   if axis ≥ s.length then .error "refused: the axis is out of range"
-  else if b + e = 0 then .ok (addOp p name (.ident a))
+  else if b = 0 && e = 0 then .ok (addOp p name (.ident a))
   else
     let n := s.getD axis 0
-    match shiftDim p n (b + e) 0 with
-    | .error x => .error x
-    | .ok (p1, m) => .ok (addOp p1 name (.pad (s.take axis) m n b e (s.drop (axis + 1)) a))
-
-/-- `ones`, a vector of ones, with its first (or last, `atEnd`) `k` places set to zero. -/
-def hiddenTail (p : Parsed) (ones : Nat) (atEnd : Bool) (k : Nat) : Except String (Parsed × Nat) :=
-  if k = 0 then .ok (p, ones)
-  else
-    let b := if atEnd then 0 else k
-    let e := if atEnd then k else 0
-    match addCrop p "" 0 b e ones with
-    | .error x => .error x
-    | .ok p1 =>
-      match addPadZeros p1 "" 0 b e (p1.names.size - 1) with
+    let sum :=
+      if isSym b then (if isSym n || isSym e then none else some (b, n + e))
+      else if isSym e then (if isSym n then none else some (e, b + n))
+      else some (n, b + e)
+    match sum with
+    | none => .error "refused: more than one size along an axis that is not known"
+    | some (x, more) =>
+      match shiftDim p x more 0 with
       | .error x => .error x
-      | .ok p2 =>
-        let i := p2.names.size - 1
-        .ok (p2, i)
+      | .ok (p1, m) => .ok (addOp p1 name (.pad (s.take axis) m n b e (s.drop (axis + 1)) a))
+
+/-- The sum of two sizes of which at most one is not a number. -/
+def addSizes2 (p : Parsed) (x y : Nat) : Except String (Parsed × Nat) :=
+  if isSym y then (if isSym x then .error "refused: a Concat of two operands of unknown size" else shiftDim p y x 0)
+  else shiftDim p x y 0
+
+def sumSizes : Parsed → List Nat → Nat → Except String (Parsed × Nat)
+  | p, [], acc => .ok (p, acc)
+  | p, d :: ds, acc =>
+    match addSizes2 p acc d with
+    | .error e => .error e
+    | .ok (p1, t) => sumSizes p1 ds t
+
+/-- `Concat` where a size is not known: each operand with zeros in the place of the others, and their sum. -/
+def concatPieces (axis : Nat) (first : Shape) : Parsed → List Nat → Nat → List Nat → Except String (Parsed × List Nat)
+  | p, [], _, acc => .ok (p, acc.reverse)
+  | p, a :: as, before, acc =>
+    let s := shpOf p.shapes a
+    if s.length ≠ first.length then .error "Concat of operands of different ranks"
+    else
+      match shapeClash (setAxes1 s [axis] 0) (setAxes1 first [axis] 0) with
+      | some (x, y) => .error (clash p x y "Concat of operands whose other axes differ")
+      | none =>
+        match sumSizes p (as.map (fun i => (shpOf p.shapes i).getD axis 0)) 0 with
+        | .error e => .error e
+        | .ok (p1, after) =>
+          match addPadZeros p1 "" axis before after a with
+          | .error e => .error e
+          | .ok p2 =>
+            let i := p2.names.size - 1
+            match addSizes2 p2 before (s.getD axis 0) with
+            | .error e => .error e
+            | .ok (p3, next) => concatPieces axis first p3 as next (i :: acc)
+
+def sumAll : Parsed → String → Nat → List Nat → Parsed
+  | p, name, a, [] => addOp p name (.ident a)
+  | p, name, a, [b] => addOp p name (.add a b)
+  | p, name, a, b :: bs =>
+    let i := p.names.size
+    sumAll (addOp p "" (.add a b)) name i bs
+
+def addConcatOpen (p : Parsed) (name : String) (axis : Nat) (as : List Nat) : Except String Parsed :=
+  match as with
+  | [] => .error "Concat of nothing"
+  | a :: _ =>
+    let first := shpOf p.shapes a
+    if axis ≥ first.length then .error "refused: the axis is out of range"
+    else
+      match concatPieces axis first p as 0 [] with
+      | .error e => .error e
+      | .ok (p1, x :: xs) => .ok (sumAll p1 name x xs)
+      | .ok (_, []) => .error "Concat of nothing"
 
 /-- A hidden elementwise instruction of two operands; its value's number comes back. -/
 def hiddenBinary (p : Parsed) (mk : Nat → Nat → Op) (a b : Nat) : Except String (Parsed × Nat) := do
@@ -614,26 +680,6 @@ def hiddenReduce (p : Parsed) (mean : Bool) (axes : List Nat) (a : Nat) : Except
       let (p2, c) := addConst p1 ("recip:" ++ monoText p1.syms (axesMono p1 s axes 0).norm)
       hiddenBinary p2 .mul r c
     else pure (p1, r)
-
-/--
-Place `k` of `axis`, counted from the start or (`atEnd`) from the end, where the size of the axis may not be known;
-the axis is kept with size 1, or taken out. The place is singled out by a vector that is 1 there and 0 elsewhere, the
-difference of two vectors of ones with `k` and `k + 1` places cleared, and the axis is summed: there is no number for
-how much to pad on the other side, so this is not a crop.
--/
-def addPick (p : Parsed) (name : String) (axis : Nat) (atEnd : Bool) (k : Nat) (takeOut : Bool) (a : Nat) :
-    Except String Parsed := do
-  let s := shpOf p.shapes a
-  if axis ≥ s.length then throw "refused: the axis is out of range"
-  let (p1, ones) := addHidden p (.ones [s.getD axis 0])
-  let (p2, from0) ← hiddenTail p1 ones atEnd k
-  let (p3, from1) ← hiddenTail p2 ones atEnd (k + 1)
-  let (p4, one) := addHidden p3 (.sub from0 from1)
-  let after := s.length - 1 - axis
-  let (p5, sel) := if after = 0 then (p4, one) else addHidden p4 (.unsqueeze (false :: List.replicate after true) one)
-  let (p6, m) ← hiddenBinary p5 .mul a sel
-  let (p7, r) ← hiddenReduce p6 false [axis] m
-  if takeOut then pure (addOp p7 name (.squeeze (maskAxes s.length [axis] 0) r)) else pure (addOp p7 name (.ident r))
 
 /-- `(x - mean) / sqrt (var + eps)`, as a hidden value; `mean` and `var` broadcast against `x`. -/
 def hiddenNormalize (p : Parsed) (eps : String) (x mean var : Nat) : Except String (Parsed × Nat) := do
@@ -1038,18 +1084,21 @@ def addNode (p : Parsed) (name opName : String) (args : List Nat) : Except Strin
       | [kh, kw, sh, sw] => addPool p name isMax [kh, kw, sh, sw, 0, 0, 0, 0, 1, 1, 1] x
       | [kh, kw, sh, sw, pt, pl, pb, pr] => addPool p name isMax [kh, kw, sh, sw, pt, pl, pb, pr, 1, 1, 1] x
       | a => addPool p name isMax a x
-    | "Crop", [a] => do
-      match ← parseDims (attr.splitOn ",") with
-      | [axis, b, e] => addCrop p name axis b e a
+    | "Crop", [a] =>
+      match attr.splitOn "," with
+      | [axis, b, n, e] =>
+        match axis.toNat? with
+        | some axis => addCrop p name axis b.toNat? n.toNat? e.toNat? a
+        | none => throw ("bad attributes of " ++ opName)
       | _ => throw ("bad attributes of " ++ opName)
     | "PadZeros", [a] => do
       match ← parseDims (attr.splitOn ",") with
       | [axis, b, e] => addPadZeros p name axis b e a
       | _ => throw ("bad attributes of " ++ opName)
-    | "Pick", [a] => do
-      match ← parseDims (attr.splitOn ",") with
-      | [axis, atEnd, k, takeOut] => addPick p name axis (atEnd = 1) k (takeOut = 1) a
-      | _ => throw ("bad attributes of " ++ opName)
+    | "ConcatOpen", as =>
+      match attr.toNat? with
+      | some axis => addConcatOpen p name axis as
+      | none => throw ("bad attributes of " ++ opName)
     | "Squeeze", [a] => do
       let axes ← parseDims ((attr.splitOn ",").filter (fun w => w != ""))
       pure (addOp p name (.squeeze (maskAxes (shp a).length axes 0) a))
@@ -1293,9 +1342,9 @@ def opLine (consts : List String) (dn : Nat → String) (shp : Nat → Shape) (n
   | .take _ n tb a => "take " ++ nm out ++ " " ++ nm a ++ " " ++ dn n ++ tableText tb
   | .put _ n tb a => "put " ++ nm out ++ " " ++ nm a ++ " " ++ dn n ++ tableText tb
   | .drop bs _ _ b e _ a =>
-    "crop " ++ nm out ++ " " ++ nm a ++ " " ++ toString bs.length ++ " " ++ toString b ++ " " ++ toString e
+    "crop " ++ nm out ++ " " ++ nm a ++ " " ++ toString bs.length ++ " " ++ dn b ++ " " ++ dn e
   | .pad bs _ _ b e _ a =>
-    "pad " ++ nm out ++ " " ++ nm a ++ " " ++ toString bs.length ++ " " ++ toString b ++ " " ++ toString e
+    "pad " ++ nm out ++ " " ++ nm a ++ " " ++ toString bs.length ++ " " ++ dn b ++ " " ++ dn e
   | .rmax sa t a =>
     "rmax " ++ nm out ++ " " ++ nm a ++ " 0" ++ dimsText dn sa ++ " /" ++ dimsText dn t
   | .rmaxsel sa t a y =>

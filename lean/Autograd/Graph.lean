@@ -66,7 +66,7 @@ inductive Op where
   | put (bs : Shape) (n : Nat) (tb : List (Option Nat)) (a : Nat)
   /--
   Leave out the first `b` and the last `e` places of the axis after `bs`, of size `m`; `n` are left (`Slice`). No
-  table, so `m` and `n` may be sizes only known when the program runs.
+  table, so any of these may be a size only known when the program runs.
   -/
   | drop (bs : Shape) (m n b e : Nat) (post : Shape) (a : Nat)
   /-- The adjoint of `drop`: `b` zeros before and `e` after the `n` places of that axis (`Pad`). -/
