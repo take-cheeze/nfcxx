@@ -4628,6 +4628,11 @@ them, so their tests have CRuby `.want` files):
   `mrbbc_respond_to`): as CRuby's, a private or protected method of the program answers true only with a truthy
   include_all (the pinned mruby counts them either way). A builtin name is still the run-time NotImplementedError of
   `mrbbc_reflect`.
+  The name may be one the program builds at run time. The lowerer's default (`--no-sym-names`) keeps no string for a name
+  the program only defs, so a program keeps every method name's string when it lists its methods (`instance_methods`,
+  `methods` and their kin) or passes a name that is not a literal to `respond_to?`, `method_defined?` (and its
+  public/private/protected forms), `instance_method`, `public_instance_method` or `method`; a String literal there keeps
+  that one name. Other programs' symbol tables hold no such strings.
 - `Integer(x[, base], exception: flag)` and `Float(x, exception: flag)` (self calls; `mrbbc_kernel_conv_kw`): the one keyword
   is `exception`, true or false (CRuby's `unknown keyword: :k` and `expected true or false as exception: v` otherwise);
   false gives nil for a value that does not convert (an invalid String, nil, a value of no conversion, NaN or an
