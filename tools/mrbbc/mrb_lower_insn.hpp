@@ -903,7 +903,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           throw Refused("refused: UNDEF outside a class body or the main program (pc " + std::to_string(in.pc) + ")");
         const std::string name = sym_at(irep, x[0], in.pc);
         const int singleton = sh.sclass_bodies.count(&irep) != 0 ? 1 : 0;
-        c.line("(eval (call void &\"mrbbc_undef\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" (const int " +
+        c.line("(eval (call void &\"mrbbc_undef\" " + c.reg(0) + " " + sym_cstr(sh, name) + " (const int " +
                num(singleton) + ")))");
         break;
       }
@@ -4740,6 +4740,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       case mrb::OP_LOADSYM: {
         const std::string &name = sym_at(irep, y[1], d.pc);
         if (name.find('\0') != std::string::npos) return false;
+        // (the run makes the Symbol from its string, so the name keeps it: a method of that name has the same Symbol)
+        if (g_no_sym_names) sh.str_sym_names.insert(name);
         const int k = lit_name(sh, symbol_data(sh, name));
         if (k > 0xffff) return false;
         code += static_cast<char>(MRBBC_LIT_SYM_);
