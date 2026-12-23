@@ -653,7 +653,7 @@ static void builtin_dropped(const char *dispatcher, int code) {
     if (!macro(code)) builtin_dropped(dispatcher, code); \
   } while (0)
 
-/* BY_NAME: a builtin that only its name reaches (a send, an alias, an inject or a Symbol block of a name known at run time).
+/* BY_NAME: a builtin that only its name reaches (a send, an alias, an inject, a super or a Symbol block of a name known at run time).
  * The header of scripts/mrbbc-used-builtins.rb has MRBBC_USED_BY_NAME_<ID> for each: whether the program has the name as a
  * symbol. The name of one it has not is refused, so the compiler drops the builtin's call. */
 #ifdef MRBBC_USED_BY_NAME
@@ -15734,8 +15734,9 @@ static int kernel_function_name(const char *key) {
 
 /* CORE_LISTS: the header of scripts/mrbbc-used-builtins.rb has MRBBC_CORE_METHODS_CUT, the table with only the names the
  * program has as symbols. A name of the program's own (a Symbol block's, an inject's, a send's that the lowering wrote) is
- * looked up there; only what asks by a name made at run time (respond_to?, method_defined?, instance_methods, a send of a
- * computed name) reads the whole table, so a program without those links the cut one alone. */
+ * looked up there, and respond_to?'s (without the script's --literal-respond-to, a program with one has no cut table);
+ * only what asks by a name made at run time (method_defined?, instance_methods, a send of a computed name) reads the whole
+ * table, so a program without those links the cut one alone. */
 #ifdef MRBBC_CORE_METHODS_CUT
 static const char mrbbc_core_methods_cut[] = MRBBC_CORE_METHODS_CUT;
 #define CORE_LISTS_CUT mrbbc_core_methods_cut
@@ -20398,16 +20399,28 @@ static int core_class_listed(const char *lists, const MClass *c) {
   return core_row(lists, c, &row);
 }
 
+/* the lists respond_to?(name) of a core value reads (key: name as text) */
+static const char *respond_lists(const MV *name, const char *key) {
+#if defined(MRBBC_CORE_METHODS_CUT) && defined(MRBBC_LITERAL_RESPOND_TO)
+  if (tag_of(name) == MRBBC_SYM ? !sym_static_p(sym_index(name)) : sym_static_find(key) < 0) by_name_dropped(key);
+#else
+  (void)name;
+  (void)key;
+#endif
+  return CORE_LISTS_CUT;
+}
+
 /* An Array, a Hash or a String (an instance of a subclass too): whether CRuby's class has the public method and Object has
  * not (respond_to? of such a value; Object's own names are object_method_name's). */
-static int core_value_method(const MV *v, const char *key) {
+static int core_value_method(const MV *v, const MV *name, const char *key) {
   MClass *c = tag_of(v) == MRBBC_ARY ? builtin_cls(BC_ARRAY) : tag_of(v) == MRBBC_HASH ? builtin_cls(BC_HASH)
             : tag_of(v) == MRBBC_STR ? builtin_cls(BC_STRING) : NULL;
-  return c != NULL && core_public_method(mrbbc_core_methods, c, key, 0) && !core_object_method(mrbbc_core_methods, key);
+  const char *lists = c != NULL ? respond_lists(name, key) : NULL;
+  return c != NULL && core_public_method(lists, c, key, 0) && !core_object_method(lists, key);
 }
 
 /* is_a?, instance_of? and respond_to? of any value (which). Inlined into reflect_kind and reflect_respond, so a program
- * without respond_to? links only the other half (and not the whole mrbbc_core_methods, which respond_to? reads). */
+ * without respond_to? links only the other half (and not the method lists, which respond_to? reads). */
 static inline __attribute__((always_inline)) void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
   MDef buf;
   MV roots[2];
@@ -20477,7 +20490,7 @@ static inline __attribute__((always_inline)) void reflect_full(MV *dst, const MV
       /* found */
     } else if (gem_nlayers != 0 && gem_removed_dyn(&roots[0], key)) {
       /* a builtin of a gem the build leaves out: false */
-    } else if (find_chain(from, "respond_to_missing?", &where, &buf) != NULL && !core_value_method(&roots[0], key)) {
+    } else if (find_chain(from, "respond_to_missing?", &where, &buf) != NULL && !core_value_method(&roots[0], &roots[1], key)) {
       /* (a method of the core class a subclass instance has is not left to the hook: respond_to? asks it only for the others)
        * the program's respond_to_missing?(name as a Symbol, include_all) answers (respond_all: respond_to?'s second
        * argument, false without one) */
@@ -20551,15 +20564,15 @@ static inline __attribute__((always_inline)) void reflect_full(MV *dst, const MV
      * (defined?(puts)) answers them */
     /* an Array, a Hash or a String: CRuby's own public names (select and others are public there, private on Object); any
      * other name is Object's (below) or false */
-    else if (core_value_method(&roots[0], key))
+    else if (core_value_method(&roots[0], &roots[1], key))
       ans = 1;
     else if (object_method_name(key)) {
       const int priv = kernel_function_name(key);
       ans = !priv || (respond_all_on && tag_of(&respond_all) != MRBBC_NIL && tag_of(&respond_all) != MRBBC_FALSE);
     }
     /* a value of a core class with a line in mrbbc_core_methods: CRuby's names for it */
-    else if (from != object_cls() && core_class_listed(mrbbc_core_methods, from))
-      ans = core_public_method(mrbbc_core_methods, from, key, 0);
+    else if (from != object_cls() && core_class_listed(CORE_LISTS_CUT, from))
+      ans = core_public_method(respond_lists(&roots[1], key), from, key, 0);
     else if (builtin_name(key) && !plain_program_object(&roots[0]) && tag_of(&roots[0]) != MRBBC_ARY &&
              tag_of(&roots[0]) != MRBBC_HASH && tag_of(&roots[0]) != MRBBC_STR)
       mrbbc_raise("NotImplementedError", "respond_to? of a builtin method is not lowered yet");
@@ -24937,8 +24950,9 @@ void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw) {
     class_new_dyn(dst, argv, argc, kw);
     return;
   }
-  if (strcmp(name, "instance_methods") == 0 || strcmp(name, "public_instance_methods") == 0 ||
-      strcmp(name, "private_instance_methods") == 0) {
+  if (BY_NAME(name, INSTANCE_METHODS, "instance_methods") ||
+      BY_NAME(name, PUBLIC_INSTANCE_METHODS, "public_instance_methods") ||
+      BY_NAME(name, PRIVATE_INSTANCE_METHODS, "private_instance_methods")) {
     mrbbc_core_extra(dst, &argv[0], NULL, &argv[1], argc,
                      name[0] == 'i' ? MRBBC_CX_INSTANCE_METHODS : name[1] == 'u' ? MRBBC_CX_PUBLIC_INSTANCE_METHODS :
                                                                                    MRBBC_CX_PRIVATE_INSTANCE_METHODS);
