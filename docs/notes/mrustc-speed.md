@@ -571,3 +571,48 @@ after its optimiser (its default is `final`): the dump is the same and the front
 bug there is a wrong program where it was a failed build; the driver does not set it. A build with it set gets its own
 snapshot image (265 MB each; the key is every `MRUSTC_` variable), and a first run under a new value rebuilds the image.
 
+## An incremental frontend: callee-first inlining and the instance cache
+
+Most of what the frontend does at each build it has done before: 73 of the 87 functions it monomorphises for
+`tests/mrustc/speed.rs` are instances of library generics whose paths name nothing of the program. mrustc monomorphised,
+optimised and inlined each of them again at every build, and those phases are about half of its time.
+
+They could not be kept as they were, because mrustc's inlining pass (`MIR_OptimiseCrate_Inlining`) visits the functions
+in the list's order, again and again until none inlines: what a function inlines depends on where its callees stand in
+that order and on how far each has got, so an instance's result depends on the whole program. `scripts/mrustc-instances.patch`
+changes the order for the monomir back end (the C back end, which builds the standard library, keeps the loop):
+
+- Callee first. A function is optimised when it is first needed, after every function it calls: the inliner's lookup
+  of a callee (`get_called_mir`) first brings the callee to its final form (`CalleeFirst::ensure` in `mir/optimise.cpp`).
+  A function is then a function of its own MIR and its callees' final forms. A callee that is being optimised further
+  up the stack (a call cycle) is not inlined, and every function that reached it is marked: its form depends on which
+  member of the cycle was entered first.
+- Monomorphised on demand. `Trans_Monomorphise_List` leaves the functions to the inliner
+  (`Trans_Monomorphise_ListFunction`), so an instance that is not needed as MIR is not made.
+- The instance cache. An instance whose path names nothing of the crate being compiled, that is not marked, and whose
+  MIR does not name the crate after all (a static made by constant evaluation is the crate's, and numbered in the
+  program's order) is the same in every program. After the first inlining phase the instances of the build are written
+  to a file as crate metadata is (`HIR_SerialiseInstances`); the next build reads them
+  (`HIR_DeserialiseInstances`, with the types bound as a loaded crate's are, `ConvertHIR_BindInstances`) and neither
+  monomorphises nor optimises an instance it finds. The later phases (the second inlining phase, the cleanup of unused
+  items, the dump) see its MIR as if it had been computed. The file holds the instances of the last build that added
+  one.
+
+The snapshot compiler names the file (`MRUSTC_INSTANCE_CACHE`) after the image it starts from, with a hash of the
+compiler and of the options, and removes the files of an image it has to prepare again; `NFCXX_MRUSTC_INSTANCES=0`
+turns the cache off, `MRUSTC_INLINE_ORDER=list` gives mrustc's loop back, and `MRUSTC_INSTANCE_STATS=1` prints what the
+cache did (`mrustc-instances functions=87 pure=73 cached=73 cyclic=0 kept=73`).
+
+The dump is the same with and without the cache: `tests/mrustc/run-instances.sh` compiles each fixture with the cache
+off, and then twice in each of two passes over all of them with one cache file, so that a program finds the instances
+of the program before it and then its own; the 44 fixtures' dumps are byte for byte the same (6,515 cached instances
+used), and `tests/mrustc/run-snapshot.sh` compares the snapshot compiler, cache on, with the plain one. The callee-first
+order itself changes the MIR (241,002 bytes to 240,986 for `speed.rs`); the 42 programs of `run-monomir.sh` pass and
+the benchmark's kernels take what they took (10.7, 0.83 and 9.7 ms).
+
+The frontend's CPU time for `speed.rs -O`, 25 runs each, twice: mrustc's loop 78 to 93 ms, callee first 78 to 79 ms,
+callee first with the instances cached 59 to 66 ms. A session edit of a leaf function, ten edits each, alternated: 217
+and 221 ms with the cache, 261 and 242 ms without (rustc: about 200 to 214 ms in the same hour). Still done at every
+build for every instance: the second inlining phase's visit, the re-enumeration that drops unused items, and the dump's
+formatting.
+

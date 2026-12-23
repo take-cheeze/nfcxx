@@ -1,0 +1,557 @@
+diff --git a/src/hir/deserialise.cpp b/src/hir/deserialise.cpp
+index de124f6d..e563c220 100644
+--- a/src/hir/deserialise.cpp
++++ b/src/hir/deserialise.cpp
+@@ -51,2 +51,3 @@ namespace {
+ 
++        void set_crate_name(RcString n) { m_crate_name = n; }
+         RcString read_istring() { return m_in.read_istring(); }
+@@ -1877 +1878,33 @@ RcString HIR_Deserialise_JustName(const ::std::string& filename)
+ 
++// (nfcxx) The instance cache of the callee-first inliner: see HIR_SerialiseInstances. An unreadable file is an empty cache.
++#include <trans/trans_list.hpp>
++::std::vector< ::std::pair< ::std::string, CachedFunction> > HIR_DeserialiseInstances(const ::std::string& filename)
++{
++    ::std::vector< ::std::pair< ::std::string, CachedFunction> >   rv;
++    try
++    {
++        ::HIR::serialise::Reader    in{ filename };
++        HirDeserialiser  d { in };
++        // (no stored path is of the crate being compiled: an instance that names it is not stored)
++        d.set_crate_name(RcString::new_interned("#nfcxx-instance-cache"));
++        size_t n = d.deserialise_count();
++        rv.reserve(n);
++        for(size_t i = 0; i < n; i ++)
++        {
++            auto name = d.read_string();
++            CachedFunction  cf;
++            cf.ret_ty = d.deserialise_type();
++            size_t n_args = d.deserialise_count();
++            for(size_t j = 0; j < n_args; j ++)
++                cf.arg_tys.push_back(::std::make_pair( ::HIR::Pattern{}, d.deserialise_type() ));
++            cf.code = d.deserialise_mir();
++            rv.push_back(::std::make_pair( ::std::move(name), ::std::move(cf) ));
++        }
++    }
++    catch(...)
++    {
++        rv.clear();
++    }
++    return rv;
++}
++
+diff --git a/src/hir/main_bindings.hpp b/src/hir/main_bindings.hpp
+index 84215fbe..c5340bdf 100644
+--- a/src/hir/main_bindings.hpp
++++ b/src/hir/main_bindings.hpp
+@@ -12,2 +12,4 @@
+ #include <string>
++#include <vector>
++#include <utility>
+ 
+@@ -21,2 +23,6 @@ extern ::HIR::CratePtr  LowerHIR_FromAST(::AST::Crate crate);
+ extern void HIR_Serialise(const ::std::string& filename, const ::HIR::Crate& crate);
++// (nfcxx) the instance cache of the callee-first inliner
++struct CachedFunction;
++extern void HIR_SerialiseInstances(const ::std::string& filename, const ::std::vector< ::std::pair< ::std::string, const CachedFunction*> >& ents);
++extern ::std::vector< ::std::pair< ::std::string, CachedFunction> > HIR_DeserialiseInstances(const ::std::string& filename);
+ 
+diff --git a/src/hir/serialise.cpp b/src/hir/serialise.cpp
+index aba0da77..86ecea40 100644
+--- a/src/hir/serialise.cpp
++++ b/src/hir/serialise.cpp
+@@ -1506 +1506,26 @@ void HIR_Serialise(const ::std::string& filename, const ::HIR::Crate& crate)
+ 
++// (nfcxx) The instance cache of the callee-first inliner (mir/optimise.cpp): monomorphised and optimised library
++// functions, by their printed path. Written like a crate's metadata: once to count the strings, then to the file.
++#include <trans/trans_list.hpp>
++void HIR_SerialiseInstances(const ::std::string& filename, const ::std::vector< ::std::pair< ::std::string, const CachedFunction*> >& ents)
++{
++    ::HIR::serialise::Writer    out;
++    HirSerialiser  s { out };
++    auto body = [&]() {
++        out.write_count(ents.size());
++        for(const auto& e : ents)
++        {
++            out.write_string(e.first);
++            s.serialise_type(e.second->ret_ty);
++            out.write_count(e.second->arg_tys.size());
++            for(const auto& a : e.second->arg_tys)
++                s.serialise_type(a.second);
++            s.serialise(*e.second->code);
++        }
++        };
++    body();
++    s.clear();
++    out.open(filename);
++    body();
++}
++
+diff --git a/src/hir_conv/bind.cpp b/src/hir_conv/bind.cpp
+index 0903a408..e889394a 100644
+--- a/src/hir_conv/bind.cpp
++++ b/src/hir_conv/bind.cpp
+@@ -1385,2 +1385,60 @@ namespace {
+ 
++// (nfcxx) The instance cache of the callee-first inliner (mir/optimise.cpp): the types and paths of MIR that was read
++// back from its file are bound to their definitions, as those of a loaded crate's MIR are, in the same two passes.
++#include <trans/trans_list.hpp>
++namespace {
++    template<typename V>
++    void bind_instance(V& v, CachedFunction& cf)
++    {
++        v.visit_type(cf.ret_ty);
++        for(auto& a : cf.arg_tys)
++            v.visit_type(a.second);
++        auto& mir = *cf.code;
++        for(auto& ty : mir.locals)
++            v.visit_type(ty);
++        struct MirVisitor: public ::MIR::visit::VisitorMut
++        {
++            V& upper_visitor;
++            MirVisitor(V& upper_visitor):
++                upper_visitor(upper_visitor)
++            {
++            }
++            void visit_type(::HIR::TypeRef& t) override {
++                upper_visitor.visit_type(t);
++            }
++            void visit_path(::HIR::Path& p) override {
++                upper_visitor.visit_path(p, ::HIR::Visitor::PathContext::VALUE);
++            }
++            bool visit_lvalue(::MIR::LValue& lv, ::MIR::visit::ValUsage u) override {
++                if( lv.m_root.is_Static() ) {
++                    upper_visitor.visit_path(lv.m_root.as_Static(), ::HIR::Visitor::PathContext::VALUE);
++                }
++                return false;
++            }
++        };
++        MirVisitor  mv(v);
++        for(auto& block : mir.blocks)
++        {
++            for(auto& stmt : block.statements)
++            {
++                mv.visit_stmt(stmt);
++            }
++            mv.visit_terminator(block.terminator);
++        }
++    }
++}
++void ConvertHIR_BindInstances(const ::HIR::Crate& crate, const ::std::vector<CachedFunction*>& fcns)
++{
++    {
++        Visitor exp { crate };
++        for(auto* cf : fcns)
++            bind_instance(exp, *cf);
++    }
++    {
++        Visitor_Post v { crate };
++        for(auto* cf : fcns)
++            bind_instance(v, *cf);
++    }
++}
++
+ void ConvertHIR_Bind(::HIR::Crate& crate)
+diff --git a/src/hir_conv/main_bindings.hpp b/src/hir_conv/main_bindings.hpp
+index 6ac4813c..819fe36c 100644
+--- a/src/hir_conv/main_bindings.hpp
++++ b/src/hir_conv/main_bindings.hpp
+@@ -8,2 +8,3 @@
+ #pragma once
++#include <vector>
+ 
+@@ -28,2 +29,5 @@ extern void ConvertHIR_ExpandAliases_Self(::HIR::Crate& crate);
+ extern void ConvertHIR_Bind(::HIR::Crate& crate);
++// (nfcxx) the instance cache of the callee-first inliner
++struct CachedFunction;
++extern void ConvertHIR_BindInstances(const ::HIR::Crate& crate, const ::std::vector<CachedFunction*>& fcns);
+ extern void ConvertHIR_ResolveUFCS_SortImpls(::HIR::Crate& crate);
+diff --git a/src/mir/optimise.cpp b/src/mir/optimise.cpp
+index 67c0e14b..523a5fe2 100644
+--- a/src/mir/optimise.cpp
++++ b/src/mir/optimise.cpp
+@@ -16,2 +16,5 @@
+ #include <algorithm>
++#include <sstream>
++#include <cstdio>
++#include <unistd.h>
+ #include <cmath>
+@@ -37,2 +40,5 @@ bool MIR_Optimise_BlockSimplify(::MIR::TypeResolve& state, ::MIR::Function& fcn)
+ bool MIR_Optimise_Inlining(::MIR::TypeResolve& state, ::MIR::Function& fcn, bool minimal, const TransList* list=nullptr);
++// (nfcxx) The callee-first inliner (at the end of this file): a function the inliner looks at is brought to its final
++// form first. False: the function is being optimised further up the stack (a call cycle), and is not inlined.
++static bool callee_first_request(const TransList_Function& ent);
+ bool MIR_Optimise_SplitAggregates(::MIR::TypeResolve& state, ::MIR::Function& fcn);
+@@ -750,2 +756,4 @@ namespace
+                 *inline_hint = hir_fcn.m_markings.inline_type;
++            if( !callee_first_request(*it->second) )
++                return nullptr;
+             if( it->second->monomorphised.code ) {
+@@ -6364,2 +6372,221 @@ void MIR_OptimiseCrate(::HIR::Crate& crate, bool do_minimal_optimisation)
+ 
++// --------------------------------------------------------------------
++// (nfcxx) Callee-first inlining, with a cache of library instances
++//
++// The loop below this visits the functions in the list's order, again and again until none inlines, so what a
++// function inlines depends on where its callees stand in that order. Here a function is optimised when it is first
++// needed, after every function it calls: the inliner asks for a callee (callee_first_request, from get_called_mir)
++// and the callee is brought to its final form before its MIR is read. A function is then a function of its own MIR
++// and its callees' final forms, whatever else the program holds.
++//
++// That makes an instance of a library generic whose path names nothing of the crate being compiled the same in every
++// program, and so it is kept (MRUSTC_INSTANCE_CACHE names the file): its monomorphised, optimised MIR as it is after
++// the first inlining phase, serialised as crate metadata is. A cached instance is neither monomorphised nor
++// optimised; the phases after this one see its MIR as if it had been.
++// Not kept: an instance in a call cycle or that calls into one (its form depends on which member was reached
++// first), and one whose MIR names the crate after all (a static made by constant evaluation).
++// MRUSTC_INLINE_ORDER=list gives the loop below.
++// --------------------------------------------------------------------
++#include <hir/main_bindings.hpp>
++#include <hir_conv/main_bindings.hpp>
++#include <trans/main_bindings.hpp>
++namespace {
++    struct CalleeFirst
++    {
++        struct Info {
++            unsigned char state = 0;    // 0: not visited in this phase, 1: being optimised, 2: final
++            bool tainted = false;       // in a call cycle, or calls a function that is
++            bool pure = false;          // an instance whose path names nothing of this crate
++            bool cached = false;        // its MIR came from the cache
++        };
++        const ::HIR::Crate* crate = nullptr;
++        TransList*  list = nullptr;
++        ::StaticTraitResolve*   resolve = nullptr;
++        ::std::unique_ptr< ::StaticTraitResolve>  mono_resolve;
++        bool    do_inline = false;
++        bool    first_phase = true;
++        ::std::map<const TransList_Function*, Info>   info;
++        ::std::vector<const TransList_Function*>  stack;
++        ::std::string   crate_marker;
++        ::std::string   cache_path;
++        ::std::map< ::std::string, CachedFunction>    cache;
++
++        bool ensure(TransList_Function& ent)
++        {
++            auto& inf = info[&ent];
++            if( inf.state == 2 )
++                return true;
++            if( inf.state == 1 )
++                return false;
++            inf.state = 1;
++            auto& hir_fcn = *const_cast< ::HIR::Function*>(ent.ptr);
++            ::std::string s = FMT(*ent.path);
++            if( !ent.monomorphised.code && hir_fcn.m_code.m_mir && Trans_Monomorphise_Needed(ent) )
++            {
++                inf.pure = first_phase && s.find(crate_marker) == ::std::string::npos;
++                if( inf.pure )
++                {
++                    auto it = cache.find(s);
++                    if( it != cache.end() )
++                    {
++                        ent.monomorphised = ::std::move(it->second);
++                        cache.erase(it);
++                        inf.cached = true;
++                        inf.state = 2;
++                        return true;
++                    }
++                }
++                Trans_Monomorphise_ListFunction(*mono_resolve, ent);
++            }
++            stack.push_back(&ent);
++            ::HIR::ItemPath ip(s);
++            auto& mono_fcn = ent.monomorphised;
++            if( mono_fcn.code )
++            {
++                for(unsigned n = 0; n < 5; n ++)
++                {
++                    bool did = do_inline && MIR_OptimiseInline(*resolve, ip, *mono_fcn.code, mono_fcn.arg_tys, mono_fcn.ret_ty, *list);
++                    MIR_Cleanup(*resolve, ip, *mono_fcn.code, mono_fcn.arg_tys, mono_fcn.ret_ty);
++                    if( !did )
++                        break;
++                }
++            }
++            else if( hir_fcn.m_code )
++            {
++                auto& mir = hir_fcn.m_code.get_mir_or_error_mut(Span());
++                for(unsigned n = 0; n < 5; n ++)
++                {
++                    bool did = do_inline && MIR_OptimiseInline(*resolve, ip, mir, hir_fcn.m_args, hir_fcn.m_return, *list);
++                    mir.trans_enum_state = ::MIR::EnumCachePtr();   // Clear MIR enum cache
++                    MIR_Cleanup(*resolve, ip, mir, hir_fcn.m_args, hir_fcn.m_return);
++                    if( !did )
++                        break;
++                }
++            }
++            else
++            {
++                // Extern, no optimisations
++            }
++            stack.pop_back();
++            inf.state = 2;
++            return true;
++        }
++
++        void save()
++        {
++            if( cache_path.empty() )
++                return ;
++            ::std::vector< ::std::pair< ::std::string, const CachedFunction*> >    ents;
++            bool any_new = false;
++            for(auto& fcn_ent : list->m_functions)
++            {
++                auto it = info.find(&*fcn_ent.second);
++                if( it == info.end() || !it->second.pure || it->second.tainted || !fcn_ent.second->monomorphised.code )
++                    continue ;
++                if( !it->second.cached )
++                {
++                    // An instance's own text says whether it names the crate after all
++                    ::std::stringstream ss;
++                    MIR_Dump_Fcn(ss, *fcn_ent.second->monomorphised.code);
++                    ss << fcn_ent.second->monomorphised.ret_ty;
++                    for(const auto& a : fcn_ent.second->monomorphised.arg_tys)
++                        ss << a.second;
++                    auto text = ss.str();
++                    if( text.find(crate_marker) != ::std::string::npos || text.find("::\"\"::") != ::std::string::npos )
++                        continue ;
++                    any_new = true;
++                }
++                ents.push_back(::std::make_pair( FMT(fcn_ent.first), &fcn_ent.second->monomorphised ));
++            }
++            if( const char* stats = getenv("MRUSTC_INSTANCE_STATS") )
++            {
++                // (for the tests and for measuring: what the cache did in this build)
++                unsigned n_fn = 0, n_pure = 0, n_cached = 0, n_tainted = 0;
++                for(auto& fcn_ent : list->m_functions)
++                {
++                    auto it = info.find(&*fcn_ent.second);
++                    if( it == info.end() || !fcn_ent.second->monomorphised.code )
++                        continue ;
++                    n_fn ++;
++                    if( it->second.pure ) n_pure ++;
++                    if( it->second.cached ) n_cached ++;
++                    if( it->second.pure && it->second.tainted ) {
++                        n_tainted ++;
++                        if( stats[0] == '2' ) ::std::cerr << "instance in a cycle: " << fcn_ent.first << ::std::endl;
++                    }
++                }
++                ::std::cerr << "mrustc-instances functions=" << n_fn << " pure=" << n_pure << " cached=" << n_cached
++                    << " cyclic=" << n_tainted << " kept=" << ents.size() << ::std::endl;
++            }
++            // (the file holds the instances of this build: one that was not used is dropped when another is added)
++            if( !any_new )
++                return ;
++            auto tmp = cache_path + ".tmp" + ::std::to_string(getpid());
++            try {
++                HIR_SerialiseInstances(tmp, ents);
++                if( rename(tmp.c_str(), cache_path.c_str()) != 0 )
++                    remove(tmp.c_str());
++            }
++            catch(...) {
++                remove(tmp.c_str());
++            }
++        }
++    };
++    CalleeFirst*    g_callee_first = nullptr;
++
++    void callee_first_run(const ::HIR::Crate& crate, ::StaticTraitResolve& resolve, TransList& list, bool post_save, bool do_inline)
++    {
++        static CalleeFirst  cf;
++        cf.crate = &crate;
++        cf.list = &list;
++        cf.resolve = &resolve;
++        cf.do_inline = do_inline;
++        cf.first_phase = !post_save;
++        if( !cf.mono_resolve )
++            cf.mono_resolve.reset(new ::StaticTraitResolve(crate));
++        if( !post_save )
++        {
++            cf.crate_marker = FMT("\"" << crate.m_crate_name << "\"");
++            if( const char* p = getenv("MRUSTC_INSTANCE_CACHE") )
++            {
++                cf.cache_path = p;
++                for(auto& e : HIR_DeserialiseInstances(cf.cache_path))
++                    cf.cache.insert(::std::make_pair( ::std::move(e.first), ::std::move(e.second) ));
++                ::std::vector<CachedFunction*> loaded;
++                for(auto& e : cf.cache)
++                    loaded.push_back(&e.second);
++                ConvertHIR_BindInstances(crate, loaded);
++            }
++        }
++        for(auto& e : cf.info)
++            e.second.state = 0;
++
++        g_callee_first = &cf;
++        for(auto& fcn_ent : list.m_functions)
++            cf.ensure(*fcn_ent.second);
++        g_callee_first = nullptr;
++
++        if( !post_save )
++        {
++            cf.save();
++            cf.cache.clear();
++        }
++    }
++}
++static bool callee_first_request(const TransList_Function& ent_c)
++{
++    auto* cf = g_callee_first;
++    if( !cf )
++        return true;
++    auto& ent = const_cast<TransList_Function&>(ent_c);
++    bool done = cf->ensure(ent);
++    if( !cf->stack.empty() )
++    {
++        auto& caller = cf->info[cf->stack.back()];
++        if( !done || cf->info[&ent].tainted )
++            caller.tainted = true;
++    }
++    return done;
++}
++
+ void MIR_OptimiseCrate_Inlining(const ::HIR::Crate& crate, TransList& list, bool post_save, bool do_inline)
+@@ -6422,2 +6649,8 @@ void MIR_OptimiseCrate_Inlining(const ::HIR::Crate& crate, TransList& list, bool
+ 
++    if( Trans_Monomorphise_Lazy(list) )
++    {
++        callee_first_run(crate, resolve, list, post_save, do_inline);
++        return ;
++    }
++
+     const size_t  MAX_ITERATIONS = 5; // TODO: Tune this.
+diff --git a/src/trans/main_bindings.hpp b/src/trans/main_bindings.hpp
+index e5fd4c6b..eca958f5 100644
+--- a/src/trans/main_bindings.hpp
++++ b/src/trans/main_bindings.hpp
+@@ -47,2 +47,8 @@ extern void Trans_AutoImpls(::HIR::Crate& crate, TransList& trans_list);
+ extern void Trans_Monomorphise_List(const ::HIR::Crate& crate, TransList& list);
++// (nfcxx) the callee-first inliner's lazy monomorphisation
++struct TransList_Function;
++class StaticTraitResolve;
++extern bool Trans_Monomorphise_Lazy(const TransList& list);
++extern bool Trans_Monomorphise_Needed(const TransList_Function& ent);
++extern void Trans_Monomorphise_ListFunction(::StaticTraitResolve& resolve, TransList_Function& ent);
+ 
+diff --git a/src/trans/monomorphise.cpp b/src/trans/monomorphise.cpp
+index 0cd0f4a7..568ed097 100644
+--- a/src/trans/monomorphise.cpp
++++ b/src/trans/monomorphise.cpp
+@@ -8,2 +8,6 @@
+ #include "monomorphise.hpp"
++#include "trans_list.hpp"
++#include "main_bindings.hpp"
++#include <cstring>
++#include <cstdlib>
+ #include "hir_typeck/static.hpp"
+@@ -102,2 +106,60 @@ namespace {
+ /// Monomorphise all functions in a TransList
++bool Trans_Monomorphise_Lazy(const TransList& list)
++{
++    static int lazy = -1;
++    if( lazy < 0 ) {
++        const char* order = getenv("MRUSTC_INLINE_ORDER");
++        lazy = (order && strcmp(order, "list") == 0) ? 0 : 1;
++    }
++    return list.m_monomir && lazy;
++}
++bool Trans_Monomorphise_Needed(const TransList_Function& ent)
++{
++    const auto& fcn = *ent.ptr;
++    // Trait methods (which are the only case where `Self` can exist in the argument list at this stage) always need to be monomorphised.
++    bool is_method = ( fcn.m_args.size() > 0 && visit_ty_with(fcn.m_args[0].second, [&](const auto& x){return x == ::HIR::TypeRef::new_self();}) );
++    return ent.pp.has_types() || is_method;
++}
++void Trans_Monomorphise_ListFunction(::StaticTraitResolve& resolve, TransList_Function& ent)
++{
++    const auto& fcn = *ent.ptr;
++    if( Trans_Monomorphise_Needed(ent) )
++    {
++        const auto& path = *ent.path;
++        const auto& pp = ent.pp;
++        TRACE_FUNCTION_FR("FUNCTION " << path, "FUNCTION " << path);
++        ASSERT_BUG(Span(), fcn.m_code.m_mir, "No code for " << path);
++
++        // TODO: Get the item params too
++        if( ent.pp.pp_impl.has_params() ) {
++            assert(pp.gdef_impl);
++        }
++        resolve.set_both_generics_raw(pp.gdef_impl, &fcn.m_params);
++
++        auto mir = Trans_Monomorphise(resolve, ent.pp, fcn.m_code.m_mir);
++
++        // TODO: Should these be moved to their own pass? Potentially not, the extra pass should just be an inlining optimise pass
++        auto ret_type = pp.monomorph(resolve, fcn.m_return);
++        ::HIR::Function::args_t args;
++        for(const auto& a : fcn.m_args)
++            args.push_back(::std::make_pair( ::HIR::Pattern{}, pp.monomorph(resolve, a.second) ));
++
++        //::std::string s = FMT(path);
++        ::HIR::ItemPath ip(path);
++        MIR_Validate(resolve, ip, *mir, args, ret_type);
++        MIR_Cleanup(resolve, ip, *mir, args, ret_type);
++        MIR_Optimise(resolve, ip, *mir, args, ret_type, /*do_inline*/false);
++        MIR_Validate(resolve, ip, *mir, args, ret_type);
++
++        ent.monomorphised.ret_ty = ::std::move(ret_type);
++        ent.monomorphised.arg_tys = ::std::move(args);
++        ent.monomorphised.code = ::std::move(mir);
++        resolve.clear_both_generics();
++    }
++    else
++    {
++        DEBUG("Non-generic: FUNCTION " << *ent.path);
++    }
++}
++
+ void Trans_Monomorphise_List(const ::HIR::Crate& crate, TransList& list)
+@@ -217,45 +279,10 @@ void Trans_Monomorphise_List(const ::HIR::Crate& crate, TransList& list)
+ 
+-    for(auto& fcn_ent : list.m_functions)
++    // (nfcxx) With the callee-first inliner each function is monomorphised when the inliner first needs it
++    // (Trans_Monomorphise_ListFunction, from MIR_OptimiseCrate_Inlining), or not at all when its optimised
++    // MIR comes from the instance cache.
++    if( !Trans_Monomorphise_Lazy(list) )
+     {
+-        const auto& fcn = *fcn_ent.second->ptr;
+-        // Trait methods (which are the only case where `Self` can exist in the argument list at this stage) always need to be monomorphised.
+-        bool is_method = ( fcn.m_args.size() > 0 && visit_ty_with(fcn.m_args[0].second, [&](const auto& x){return x == ::HIR::TypeRef::new_self();}) );
+-        bool monomorph_needed = fcn_ent.second->pp.has_types() || is_method;
+-
+-        if( monomorph_needed )
+-        {
+-            const auto& path = fcn_ent.first;
+-            const auto& pp = fcn_ent.second->pp;
+-            TRACE_FUNCTION_FR("FUNCTION " << path, "FUNCTION " << path);
+-            ASSERT_BUG(Span(), fcn.m_code.m_mir, "No code for " << path);
+-
+-            // TODO: Get the item params too
+-            if( fcn_ent.second->pp.pp_impl.has_params() ) {
+-                assert(pp.gdef_impl);
+-            }
+-            resolve.set_both_generics_raw(pp.gdef_impl, &fcn.m_params);
+-
+-            auto mir = Trans_Monomorphise(resolve, fcn_ent.second->pp, fcn.m_code.m_mir);
+-
+-            // TODO: Should these be moved to their own pass? Potentially not, the extra pass should just be an inlining optimise pass
+-            auto ret_type = pp.monomorph(resolve, fcn.m_return);
+-            ::HIR::Function::args_t args;
+-            for(const auto& a : fcn.m_args)
+-                args.push_back(::std::make_pair( ::HIR::Pattern{}, pp.monomorph(resolve, a.second) ));
+-
+-            //::std::string s = FMT(path);
+-            ::HIR::ItemPath ip(path);
+-            MIR_Validate(resolve, ip, *mir, args, ret_type);
+-            MIR_Cleanup(resolve, ip, *mir, args, ret_type);
+-            MIR_Optimise(resolve, ip, *mir, args, ret_type, /*do_inline*/false);
+-            MIR_Validate(resolve, ip, *mir, args, ret_type);
+-
+-            fcn_ent.second->monomorphised.ret_ty = ::std::move(ret_type);
+-            fcn_ent.second->monomorphised.arg_tys = ::std::move(args);
+-            fcn_ent.second->monomorphised.code = ::std::move(mir);
+-            resolve.clear_both_generics();
+-        }
+-        else
++        for(auto& fcn_ent : list.m_functions)
+         {
+-            DEBUG("Non-generic: FUNCTION " << fcn_ent.first);
++            Trans_Monomorphise_ListFunction(resolve, *fcn_ent.second);
+         }

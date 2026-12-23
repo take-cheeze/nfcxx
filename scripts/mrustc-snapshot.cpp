@@ -25,6 +25,8 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <dirent.h>
+#include <unistd.h>
 #include <functional>
 #include <map>
 #include <set>
@@ -479,8 +481,10 @@ Request classify(int argc, char** argv)
 // Variables the driver sets for its own tools. mrustc does not read them.
 bool driver_variable(const char* entry)
 {
+    // (and the three of the callee-first inliner, which the compiler reads after the image is in place)
     for (const char* name : {"MRUSTC=", "MRUSTC_STD=", "MRUSTC_AS=", "MRUSTC_PARTIAL_LD=", "MRUSTC_NFCC_KEEP=",
-                             "MRUSTC_MONOMIR_OWN=", "MRUSTC_MONOMIR_VECTORIZE=", "MRUSTC_MONOMIR_BSF="})
+                             "MRUSTC_MONOMIR_OWN=", "MRUSTC_MONOMIR_VECTORIZE=", "MRUSTC_MONOMIR_BSF=",
+                             "MRUSTC_INSTANCE_CACHE=", "MRUSTC_INSTANCE_STATS=", "MRUSTC_INLINE_ORDER="})
         if (!strncmp(entry, name, strlen(name)))
             return true;
     return false;
@@ -497,6 +501,42 @@ uint64_t key_hash(const Request& req)
         if (!strncmp(*e, "MRUSTC_", 7) && !driver_variable(*e))
             h = mix_str(h, *e);
     return h;
+}
+
+// The instance cache of the callee-first inliner (mrustc's mir/optimise.cpp reads MRUSTC_INSTANCE_CACHE): the
+// optimised MIR of the library instances the last build used. It holds for one image, one compiler and one set of
+// options, so the file is named after the image with a hash of the other two, and the files of an image that had to
+// be prepared again are removed. NFCXX_MRUSTC_INSTANCES=0 turns it off; a path given by the caller is kept.
+void instance_cache(const char* image, bool restored, const Stamp& exe, uint64_t entry, int argc, char** argv)
+{
+    const char* off = getenv("NFCXX_MRUSTC_INSTANCES");
+    if (getenv("MRUSTC_INSTANCE_CACHE") || (off && !strcmp(off, "0")))
+        return;
+    const char* slash = strrchr(image, '/');
+    if (!slash)
+        return;
+    const std::string dir(image, slash - image), base(slash + 1);
+    if (!restored) {
+        if (DIR* d = opendir(dir.c_str())) {
+            while (const dirent* e = readdir(d)) {
+                const std::string name = e->d_name;
+                if (name.size() > base.size() + 5 && !name.compare(0, base.size() + 1, base + ".") && has_suffix(name.c_str(), ".inst"))
+                    unlink((dir + "/" + name).c_str());
+            }
+            closedir(d);
+        }
+    }
+    uint64_t h = mix(entry, &exe, sizeof exe);
+    for (int i = 1; i < argc; i++) {
+        // (not the source and the output: the instances are the libraries')
+        if (!strcmp(argv[i], "-o")) { i++; continue; }
+        if (has_suffix(argv[i], ".rs"))
+            continue;
+        h = mix_str(h, argv[i]);
+    }
+    char name[32];
+    snprintf(name, sizeof name, ".%016llx.inst", (unsigned long long)h);
+    setenv("MRUSTC_INSTANCE_CACHE", (std::string(image) + name).c_str(), 1);
 }
 
 bool image_path(const Request& req, uint64_t key, char* out, size_t cap, const char* suffix)
@@ -836,6 +876,7 @@ extern "C" int __wrap_main(int argc, char** argv)
             }
         }
         pass = Pass::Compile;
+        instance_cache(path, restored, exe, entry, argc, argv);
     } else {
         report("direct", "-");
     }

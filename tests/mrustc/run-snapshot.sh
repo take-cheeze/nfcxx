@@ -51,7 +51,9 @@ for case in "hello" "hashing" "speed -O" "nested_drop -O"; do
   same "$case ($first)" "$first" "$src" "$@"
   same "$case (again)" restored "$src" "$@"
 done
-[ "$(ls "$tmp/images" | wc -l)" = 1 ] || fail "one image for one configuration"
+[ "$(ls "$tmp/images" | grep -c "\.image$")" = 1 ] || fail "one image for one configuration"
+# (beside it, the instance cache of each set of options the image was used with)
+ls "$tmp/images" | grep -q "\.inst$" || fail "an instance cache beside the image"
 
 # A crate named on the command line could replace one of the library graph, so only core is bound ahead.
 # That is another image.
@@ -63,7 +65,7 @@ EOF
 compile mrustc "$std" "$tmp/ref" extern.rs --extern "getopts=$getopts"
 same "extern crate (prepared)" prepared extern.rs --extern "getopts=$getopts"
 same "extern crate (restored)" restored extern.rs --extern "getopts=$getopts"
-[ "$(ls "$tmp/images" | wc -l)" = 2 ] || fail "a second image for --extern"
+[ "$(ls "$tmp/images" | grep -c "\.image$")" = 2 ] || fail "a second image for --extern"
 
 # Diagnostics and the exit status of a rejected program are the ordinary compiler's.
 echo 'fn main() { let x: u32 = "a"; println!("{}", x) }' >bad.rs
