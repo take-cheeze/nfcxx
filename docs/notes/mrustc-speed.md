@@ -484,9 +484,10 @@ there is no state and every piece below is the plain computation.
   result is `String#scan`'s; a pattern that matches the empty string is scanned plainly. The translator's ten scans of
   the whole dump go through it (`memo_scan`, the `MONOMIR_RE_*` patterns).
 - `MonomirMemo.fetch`: a value computed from one piece of the dump, by the piece's text. A type record's parse (by its
-  name and body), a function body's function-valued variables and indexed static copies, and the `(abi-type ...)` lines
-  of all the types with what computing them leaves in `$abi_table` and `$array_types` (by the list of type records,
-  when every type is the dump's own).
+  name and body) and the whole table of them (by the list of records), a function body's function-valued variables and
+  indexed static copies, the `(abi-type ...)` lines of all the types with what computing them leaves in `$abi_table`
+  and `$array_types`, and the fat reference types of the `let` statements and parameter lists (the last two by the list
+  of type records, when every type is the dump's own).
 - `scripts/pathb-read-memo.rb`: the IR's top-level forms that are where they were in the last text are the last
   build's forms, and only the text between them is read. The worker learns with the reader itself, one form at a time,
   so the atoms are the reader's own.

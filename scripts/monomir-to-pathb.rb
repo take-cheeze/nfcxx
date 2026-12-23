@@ -2779,10 +2779,16 @@ end
 
 # The type records (`type NAME { SIZE n, ALIGN n; off = ty; ... }`) of TEXT, added to TYPES.
 def parse_type_records(text, types)
-memo_scan(text, MONOMIR_RE_TYPE).each do |name, body|
-  # (by the name too: two types with one body are two records, which later steps change apart)
-  types[name.strip] = memo_fetch(:type_record, "#{name}\0#{body}") { parse_type_record(body) }
+records = memo_scan(text, MONOMIR_RE_TYPE)
+# (the whole table by the list of records, and a record by its name and body: two types with one body are two records)
+table = memo_fetch(:type_table, records) do
+  out = {}
+  records.each do |name, body|
+    out[name.strip] = memo_fetch(:type_record, "#{name}\0#{body}") { parse_type_record(body) }
+  end
+  out
 end
+types.merge!(table)
 end
 
 def parse_type_record(body)
@@ -4351,6 +4357,25 @@ def abi_type_lines(types)
   [out, $abi_table.dup, $array_types.dup]
 end
 
+# The fat reference types of the dump's `let` statements and parameter lists, into $fat_types (empty before). They
+# are the same while the type records and the two scans are (types_key: the records, or nil when a type is another
+# crate's).
+def note_fat_types(src, types, types_key)
+  lets = memo_scan(src, MONOMIR_RE_LET_REF)
+  params = memo_scan(src, MONOMIR_RE_FN_PARAMS)
+  unless types_key
+    lets.each { |m| note_fat(m[0], types) }
+    params.each { |m| m[0].split(",").each { |p| note_fat(p.strip, types) } }
+    return
+  end
+  found = memo_fetch(:fat_types, [types_key, lets, params]) do
+    lets.each { |m| note_fat(m[0], types) }
+    params.each { |m| m[0].split(",").each { |p| note_fat(p.strip, types) } }
+    $fat_types.keys
+  end
+  found.each { |ty| $fat_types[ty] = true }
+end
+
 # The names of other crates' statics that the dump reads by field or index.
 def foreign_static_names(src, statics_types)
   memo_scan(src, MONOMIR_RE_FOREIGN).flatten.uniq.reject { |n| statics_types[n] }
@@ -4358,19 +4383,22 @@ end
 
 def monomir_learn(src)
   MonomirMemo.learn(src) do
-    [MONOMIR_RE_FN_PATH, MONOMIR_RE_FN_EXTERN, MONOMIR_RE_LET_REF,
-     MONOMIR_RE_FN_PARAMS, MONOMIR_RE_FN_LINE].each { |re| memo_scan(src, re) }
+    [MONOMIR_RE_FN_PATH, MONOMIR_RE_FN_EXTERN, MONOMIR_RE_FN_LINE].each { |re| memo_scan(src, re) }
     types = {}
     parse_type_records(src, types)
     statics_types = {}
     memo_scan(src, MONOMIR_RE_STATIC).each { |name, ty, _| statics_types[name.strip] = ty.strip }
     memo_scan(src, MONOMIR_RE_FN_TYPED).each { |m| fn_value_paths(m[0]) }
     memo_scan(src, MONOMIR_RE_FN_BODY).each { |_, body| fn_index_copies(body) }
-    if foreign_static_names(src, statics_types).empty?
+    own = foreign_static_names(src, statics_types).empty?
+    records = own ? memo_scan(src, MONOMIR_RE_TYPE) : nil
+    if own
       $abi_table = {}
       $array_types = {}
-      memo_fetch(:abi_type_lines, memo_scan(src, MONOMIR_RE_TYPE)) { abi_type_lines(types) }
+      memo_fetch(:abi_type_lines, records) { abi_type_lines(types) }
     end
+    $fat_types = {}
+    note_fat_types(src, types, records)
   end
 end
 
@@ -4515,8 +4543,7 @@ lines << "(abi-type \"u128\" 16 8 (leaf 0 l) (leaf 8 l))"
 
 $fat_types = {}
 
-memo_scan(src, MONOMIR_RE_LET_REF).each { |m| note_fat(m[0], types) }
-memo_scan(src, MONOMIR_RE_FN_PARAMS).each { |m| m[0].split(",").each { |p| note_fat(p.strip, types) } }
+note_fat_types(src, types, abi_key)
 $fat_types.each_key do |ft|
   lines << "(abi-type #{ft.inspect} 16 8 (leaf 0 l) (leaf 8 l))"
 end
