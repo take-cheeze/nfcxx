@@ -1,0 +1,46 @@
+name: nfcast-js
+
+# nfcast-js (lib/ast/js, docs/notes/nfcast-js.md): plain C++17 built with the host compiler. tests/nfcast-js/run.sh compares
+# its programs with the outputs Node.js wrote (committed, so no Node here) and checks the host API.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'lib/ast/js/**'
+      - 'tests/nfcast-js/**'
+      - '.github/workflows/nfcast-js.yml'
+  pull_request:
+    paths:
+      - 'lib/ast/js/**'
+      - 'tests/nfcast-js/**'
+      - '.github/workflows/nfcast-js.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  nfcast-js:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Programs against Node.js's output, and the host API
+        run: tests/nfcast-js/run.sh
+      - name: Without exceptions or RTTI (the embedded targets' flags)
+        run: NFCAST_JS_FLAGS="-fno-exceptions -fno-rtti" tests/nfcast-js/run.sh
+      - name: 32-bit
+        run: |
+          sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || true
+          sudo apt-get install -y --no-install-recommends g++-multilib
+          NFCAST_JS_FLAGS=-m32 tests/nfcast-js/run.sh
+      - name: AddressSanitizer and UndefinedBehaviorSanitizer
+        run: NFCAST_JS_SANITIZE=1 tests/nfcast-js/run.sh
+      - name: With naraku's Unicode tables (the property escapes of regular expressions)
+        run: |
+          git submodule update --init --depth 1 3rd/naraku
+          tests/nfcast-js/run.sh

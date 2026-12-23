@@ -14,6 +14,7 @@
 // script, and the function declarations. A closure variable of kind GLOBAL_REF (3) in a function names one of those globals.
 // Any other closure variable is a capture of a local, and is refused.
 #include "qjs_lower.hpp"
+#include "../common/pathb_text.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -33,6 +34,8 @@
 namespace qjs {
 
 namespace {
+
+using pathb_text::ir_escape;
 
 constexpr int kTagUndef = 0, kTagInt = 1, kTagBool = 2, kTagNull = 3, kTagUninit = 4;
 constexpr int kJvBytes = 16;
@@ -63,24 +66,6 @@ bool valid_ident(const std::string &s) {
     if (!(alpha || (k > 0 && digit))) return false;
   }
   return true;
-}
-
-// Escapes a string for an IR (string "...") literal.
-std::string ir_escape(const std::string &s) {
-  std::string out;
-  char buf[8];
-  for (unsigned char ch : s) {
-    if (ch == '"' || ch == '\\') {
-      out += '\\';
-      out += static_cast<char>(ch);
-    } else if (ch >= 0x20 && ch < 0x7f) {
-      out += static_cast<char>(ch);
-    } else {
-      std::snprintf(buf, sizeof buf, "\\%03o", ch);
-      out += buf;
-    }
-  }
-  return out;
 }
 
 // Refusal names for the opcodes that are not lowered, by the construct they belong to. The name is for the message only.

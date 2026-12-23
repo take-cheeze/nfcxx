@@ -102,6 +102,30 @@ if stale "$build/driver.o" "$src"/runtime/driver.c "$src"/runtime/phprt.h; then
   mv "$build/driver.o.tmp.$$" "$build/driver.o"
 fi
 
+# The assembler: tools/qbe-as, built here when it is not there or old, and cc for what it does not take (status 3), for another
+# host, and with NFCXX_PATHB_AS=gas. The objects are the same with both. A build that failed is not tried until a source changes.
+as_exe=
+case "$(uname -s) $(uname -m)" in
+  "Linux x86_64" | "Linux aarch64")
+    if [ "${NFCXX_PATHB_AS:-}" != gas ]; then
+      as_exe=$root/build/qbe-as/qbe-as as_srcs=("$root"/tools/qbe-as/*.cpp "$root"/tools/qbe-as/*.h)
+      if stale "$as_exe" "${as_srcs[@]}"; then
+        ! stale "$as_exe.failed" "${as_srcs[@]}" || CXX=c++ ruby "$root/scripts/qbe-as.rb" --quiet 2> /dev/null || true
+        ! stale "$as_exe" "${as_srcs[@]}" || as_exe=
+      fi
+    fi ;;
+esac
+assemble() { # OBJECT SOURCE
+  local rc=0
+  if [ -n "$as_exe" ]; then
+    "$as_exe" -o "$1" "$2" 2> "$1.why" || rc=$?
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then cat "$1.why" >&2; fi
+    rm -f "$1.why"
+    [ "$rc" -eq 3 ] || return "$rc"
+  fi
+  cc -c -x assembler -o "$1" "$2"
+}
+
 # The classes written in PHP (runtime/spl.php, runtime/reflection.php, runtime/date.php), each compiled once to $build/NAME.o: the
 # driver runs them before the program.
 preludes=(spl reflection date dom random mysqli fileinfo gd curl)
@@ -111,7 +135,7 @@ for p in "${preludes[@]}"; do
     "$build/php_lower" --defer-missing --id "$p" "$src/runtime/$p.php" > "$build/$p.ir.tmp.$$"
     "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$build/$p.ir.tmp.$$" > "$build/$p.ssa.tmp.$$"
     "$root/build/qbe/qbe" -o "$build/$p.s.tmp.$$" "$build/$p.ssa.tmp.$$"
-    cc -c -x assembler -o "$build/$p.o.tmp.$$" "$build/$p.s.tmp.$$"
+    assemble "$build/$p.o.tmp.$$" "$build/$p.s.tmp.$$"
     rm -f "$build/$p.ir.tmp.$$" "$build/$p.ssa.tmp.$$" "$build/$p.s.tmp.$$"
     mv "$build/$p.o.tmp.$$" "$build/$p.o"
   fi
@@ -165,7 +189,7 @@ toolkey=
 if [ -n "$cache" ]; then
   mkdir -p "$cache"
   toolkey=$({ sha1sum "$build/php_lower" "$src/php_ast_dump.php" "$root/scripts/pathb-qbe-emit.rb" "$root/build/qbe/qbe" \
-    "$root/scripts/php-build.sh"; echo "$lower_flags"; "${PHP:-php}" -r 'echo PHP_VERSION, " ", phpversion("ast");'; } |
+    "$root/scripts/php-build.sh" ${as_exe:+"$as_exe"}; echo "$lower_flags"; "${PHP:-php}" -r 'echo PHP_VERSION, " ", phpversion("ast");'; } |
     sha1sum | cut -c1-40)
 fi
 
@@ -195,7 +219,7 @@ compile_one() {
       # dependency, which QBE's choice of register can put on a loop's critical path): zeroed first, as C compilers do
       sed -E 's/^([[:space:]]*)(cvtsi2s[sd][lq]?) (.+), (%xmm[0-9]+)$/\1xorps \4, \4\n\1\2 \3, \4/' \
         "$work/$n.s.tmp" > "$work/$n.s" &&
-      cc -c -x assembler -o "$work/$n.o" "$work/$n.s"; } 2>> "$work/$n.err" || st=1
+      assemble "$work/$n.o" "$work/$n.s"; } 2>> "$work/$n.err" || st=1
     if [ "$st" -eq 0 ] && [ -n "$cache" ] && [ "$key" != - ]; then
       cp "$work/$n.o" "$cache/$key.o.tmp.$$" && mv -f "$cache/$key.o.tmp.$$" "$cache/$key.o"
     fi
@@ -203,8 +227,8 @@ compile_one() {
   fi
   echo "$st" > "$work/$n.status"
 }
-export -f compile_one
-export build root work lower_flags emit_exe emit_script cache keep
+export -f compile_one assemble
+export as_exe build root work lower_flags emit_exe emit_script cache keep
 xargs -P "$jobs" -d '\n' -n 1 bash -c 'IFS=$(printf "\t") read -r n id key f <<< "$1"; compile_one "$n" "$id" "$key" "$f"' _ < "$todo"
 
 # files.c: the compiled files by path (phprt_files_init) and the entry (phprt_entry).

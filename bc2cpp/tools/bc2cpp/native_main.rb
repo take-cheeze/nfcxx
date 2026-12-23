@@ -5,16 +5,9 @@
 # RITE or slot bytecode through mrbbc_lower / slot lowerers and Open3.capture3.
 
 module Bc2cppNative
-  CPP_INPUTS = %w[BC2CPP_BUILD_GEMS NATIVE_SRCS FOREIGN_RUBY_SRCS BC2CPP_LINKED_NATIVE_SRCS BC2CPP_LINKED_RUBY_SRCS
-                  ONLY_OWNERS OTHER_OWNERS BC2CPP_TYPE_FACTS].freeze
-  FORMATS = {
-    'ruby' => '.rb', 'rite' => '.mrb', 'lua54' => '.luac', 'squirrel' => '.cnut',
-    'mpy' => '.mpy', 'quickjs' => '.qjsbc', 'yarv' => '.yarb'
-  }.freeze
-  LOWERERS = {
-    'lua54' => 'lua54_lower', 'squirrel' => 'sq_lower',
-    'mpy' => 'mpy_lower', 'quickjs' => 'qjs_lower', 'yarv' => 'yarvbc_lower'
-  }.freeze
+  CPP_INPUTS = Bc2cppFormats::CPP_INPUTS
+  FORMATS = Bc2cppFormats::FORMATS
+  LOWERERS = Bc2cppFormats::LOWERERS
   BANNER = 'Usage: bc2cpp [options] file [file.rb ...]'
 
   def self.set_once(options, key, value, flag)
@@ -34,6 +27,7 @@ module Bc2cppNative
     puts '  --mrbbc-native=NAME     Declare a native method name.'
     puts '  --mrbbc-no-ic           Disable inline caches.'
     puts '  --mrbbc-shared-dispatch Use shared dispatch.'
+    puts '  --mrbbc-[no-]compact    Smaller, slower code (default: only for a very large program).'
     puts '  -h, --help              Show this help.'
   end
 
@@ -70,6 +64,10 @@ module Bc2cppNative
         mrbbc[:no_ic] = true
       elsif arg == '--mrbbc-shared-dispatch'
         mrbbc[:shared_dispatch] = true
+      elsif arg == '--mrbbc-compact'
+        mrbbc[:compact] = '--compact'
+      elsif arg == '--mrbbc-no-compact'
+        mrbbc[:compact] = '--no-compact'
       elsif arg.start_with?('--input=') || arg == '--input'
         v = take_val.call('--input', arg.include?('=') ? arg.split('=', 2)[1] : nil)
         raise "invalid argument: --input=#{v}" unless FORMATS.key?(v)
@@ -194,6 +192,7 @@ module Bc2cppNative
     lower_args << '--no-ic' if options[:no_ic]
     lower_args << '--rc-counts' if ENV.fetch('RT_CFLAGS', '').match?(/MRBBC_RC_VERIFY|MRBBC_RC=1/)
     lower_args << '--shared-dispatch' if options[:shared_dispatch]
+    lower_args << options[:compact] if options[:compact]
     exports.each { |name| lower_args << "--export-i64=#{name}" }
     natives.each { |name| lower_args << "--native-method=#{name}" }
     lower_args << "--gems=#{ENV['BC2CPP_MRBBC_GEMS']}" if ENV.key?('BC2CPP_MRBBC_GEMS')

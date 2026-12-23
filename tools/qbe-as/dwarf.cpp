@@ -2,6 +2,7 @@
 // once the code's addresses are known, so they hold plain bytes and relocations only.
 #include "qbe-as.h"
 
+#include <algorithm>
 #include <climits>
 #include <cstdlib>
 #include <cstring>
@@ -14,6 +15,13 @@ enum { ADVANCE = 0x40, OFFSET = 0x80, RESTORE = 0xc0, RAW = 0x100 };
 
 int cfi_register(Asm &as) {
 	as.ws();
+	if (as.arch == Arch::ARM64 && !(*as.p >= '0' && *as.p <= '9')) {
+		std::string_view n = as.name();
+		int r = arm64_dwarf_register(n);
+		if (r < 0)
+			refuse("register not supported: " + std::string(n));
+		return r;
+	}
 	if (*as.p != '%') {
 		int64_t n = as.constant();
 		if (n < 0 || n > 200)
@@ -24,9 +32,16 @@ int cfi_register(Asm &as) {
 	std::string_view r = as.word();
 	static const char *regs[] = {"rax", "rdx", "rcx", "rbx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12",
 	                             "r13", "r14", "r15", "rip"};
-	for (int i = 0; i < 17; i++)
-		if (r == regs[i])
-			return i;
+	static const char *regs32[] = {"eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "eip"};
+	if (as.arch == Arch::I386) {
+		for (int i = 0; i < 9; i++)
+			if (r == regs32[i])
+				return i;
+	} else {
+		for (int i = 0; i < 17; i++)
+			if (r == regs[i])
+				return i;
+	}
 	refuse("register not supported: " + std::string(r));
 }
 
@@ -34,12 +49,16 @@ int cfi_register(Asm &as) {
 
 void Asm::cfi_directive(std::string_view d) {
 	d.remove_prefix(5);
+	const bool macho = format == Format::MACHO;
+	if (arch == Arch::RISCV64) // gas leaves most of the table to the linker
+		refuse("directive not supported: .cfi_" + std::string(d));
 	if (d == "startproc") {
 		if (fde)
 			refuse("nested .cfi_startproc");
 		if (!at_end())
 			refuse(".cfi_startproc with an argument");
 		fdes.emplace_back();
+		fdes.back().cfa_offset = arch == Arch::ARM64 ? 0 : address_size();
 		fde = &fdes.back();
 		fde->start = fde->last = mark();
 		fde->line = line;
@@ -56,7 +75,7 @@ void Asm::cfi_directive(std::string_view d) {
 			v = expr();
 			if (!v.add || v.sub)
 				refuse("symbol expected");
-			if ((enc & 0x1f) != 0x1b) // pcrel sdata4, the form QBE writes
+			if (macho ? enc != (d == "lsda" ? 0x10 : 0x9b) : (enc & 0x1f) != 0x1b) // pcrel sdata4, the form QBE writes
 				refuse("pointer encoding not supported");
 		}
 		(d == "lsda" ? fde->lsda_enc : fde->per_enc) = (int)enc;
@@ -119,7 +138,7 @@ void Asm::cfi_directive(std::string_view d) {
 		while (eat(','));
 	} else
 		refuse("directive not supported: .cfi_" + std::string(d));
-	if ((i.op == OFFSET && i.b % 8) || ((i.op == 0x0c || i.op == 0x0e) && (i.op == 0x0c ? i.b : i.a) < 0))
+	if ((i.op == OFFSET && i.b % address_size()) || ((i.op == 0x0c || i.op == 0x0e) && (i.op == 0x0c ? i.b : i.a) < 0))
 		refuse("offset not supported in .cfi_" + std::string(d));
 	if (fde->last->off != cur->here() || fde->last->frag != cur->frags.size()) {
 		CfiInsn a;
@@ -148,6 +167,7 @@ bool initial(const CfiInsn &i, const CfiInsn *j) {
 
 struct Frames {
 	Asm &as;
+	uint64_t code_align;
 	uint64_t at = 0; // the address of the last advance
 
 	void insn(const CfiInsn &i) {
@@ -157,6 +177,9 @@ struct Frames {
 			at += n;
 			if (!n)
 				return;
+			if (n % code_align)
+				refuse("unaligned code in .cfi_startproc");
+			n /= code_align;
 			if (n < 0x40)
 				as.byte(ADVANCE | (int)n);
 			else if (n < 0x100) {
@@ -176,7 +199,7 @@ struct Frames {
 				as.byte(c);
 			return;
 		case OFFSET: {
-			int64_t n = i.b / -8;
+			int64_t n = i.b / -as.address_size();
 			if (n < 0) {
 				as.byte(0x11);
 				uleb(as, (uint64_t)i.a);
@@ -216,7 +239,7 @@ struct Frames {
 	}
 	void end(size_t p, bool last) {
 		std::vector<uint8_t> &d = as.cur->data;
-		while (d.size() % (last ? 8 : 4))
+		while (d.size() % (last ? (size_t)as.address_size() : 4))
 			d.push_back(0);
 		uint32_t n = (uint32_t)(d.size() - p - 4);
 		for (int i = 0; i < 4; i++)
@@ -240,8 +263,9 @@ void Asm::write_frames() {
 	if (by_name.count(".eh_frame"))
 		refuse("both .cfi_startproc and an .eh_frame section");
 	cur = section(".eh_frame", "", 1, 2, 0);
-	cur->align = 8;
-	Frames w{*this};
+	cur->align = (uint64_t)address_size();
+	bool arm64 = arch == Arch::ARM64;
+	Frames w{*this, arm64 ? 4u : 1u};
 	std::vector<Cie> cies;
 	size_t left = fdes.size();
 	for (const Fde &f : fdes) {
@@ -271,9 +295,9 @@ void Asm::write_frames() {
 				byte('L');
 			byte('R');
 			byte(0);
-			uleb(*this, 1);  // code alignment
-			sleb(*this, -8); // data alignment
-			byte(16);        // return column
+			uleb(*this, w.code_align);
+			sleb(*this, -address_size()); // data alignment
+			byte(arm64 ? 30 : elf32() ? 8 : 16); // return column
 			uleb(*this, 1 + (f.lsda_enc != 0xff) + (f.per_enc != 0xff ? 5 : 0));
 			if (f.per_enc != 0xff) {
 				byte(f.per_enc);
@@ -282,10 +306,16 @@ void Asm::write_frames() {
 			if (f.lsda_enc != 0xff)
 				byte(f.lsda_enc);
 			byte(0x1b); // pcrel sdata4
-			w.insn({0x0c, 7, 8, nullptr, {}});
-			w.insn({OFFSET, 16, -8, nullptr, {}});
+			if (arm64)
+				w.insn({0x0c, 31, 0, nullptr, {}});
+			else {
+				w.insn({0x0c, elf32() ? 4 : 7, address_size(), nullptr, {}});
+				w.insn({OFFSET, elf32() ? 8 : 16, -address_size(), nullptr, {}});
+			}
 			for (size_t i = 0; i < x.n; i++)
 				w.insn(f.insns[i]);
+			if (arm64)
+				map('d'); // (as gas: at the padding of the first CIE, not before it)
 			w.end(p, false);
 			cies.push_back(x);
 			cie = &cies.back();
@@ -306,11 +336,155 @@ void Asm::write_frames() {
 	}
 }
 
+// Of __TEXT,__eh_frame and __LD,__compact_unwind on arm64
+
+// The unwinder's own form of a frame, or that of one that needs the table.
+static uint32_t compact_frame(const Fde &f) {
+	const uint32_t table = 0x03000000, frameless = 0x02000000, frame = 0x04000000;
+	if (!f.insns.empty() && f.per.add && f.per.add->name != "___gxx_personality_v0" && f.per.add->name != "___objc_personality_v0")
+		return table;
+	std::vector<const CfiInsn *> n;
+	for (const CfiInsn &i : f.insns)
+		if (i.op != ADVANCE)
+			n.push_back(&i);
+	uint32_t e = 0;
+	int64_t stack = 0, at = 0;
+	bool fp = false;
+	for (size_t k = 0; k < n.size(); k++) {
+		const CfiInsn &i = *n[k], *j = k + 1 < n.size() ? n[k + 1] : nullptr;
+		if (i.op == 0x0c) { // the frame pointer, then where x30 and x29 are
+			if (i.a != 29 || k + 2 >= n.size() || j->op != OFFSET || n[k + 2]->op != OFFSET || j->a != 30 || n[k + 2]->a != 29 || n[k + 2]->b + 8 != j->b)
+				return table;
+			at = n[k + 2]->b;
+			e |= frame;
+			fp = true;
+			k += 2;
+		} else if (i.op == 0x0e) {
+			if (stack)
+				return table;
+			stack = i.a < 0 ? -i.a : i.a;
+		} else if (i.op == OFFSET) { // pairs, one below the other
+			if (!j || (at && i.b != at - 8) || j->op != OFFSET || j->b != i.b - 8)
+				return table;
+			at = j->b;
+			k++;
+			uint32_t bit;
+			if (i.a >= 19 && i.a <= 27 && i.a % 2)
+				bit = 1u << (i.a - 19) / 2;
+			else if (i.a >= 72 && i.a <= 78 && i.a % 2 == 0)
+				bit = 0x100u << (i.a - 72) / 2;
+			else
+				return table;
+			if (j->a != i.a + 1 || (e & 0xf1f) >= bit)
+				return table;
+			e |= bit;
+		} else
+			return table;
+	}
+	if (fp)
+		return e;
+	return stack > 65520 ? table : e | frameless | (uint32_t)(stack / 16) << 12;
+}
+
+void Asm::write_macho_frames() {
+	if (fdes.empty())
+		return;
+	const uint32_t table = 0x03000000;
+	auto pointer = [&](Sym *s) {
+		Value v;
+		v.add = s;
+		fixup(v, 8, R_64);
+	};
+	std::vector<uint32_t> form;
+	std::vector<const Fde *> left;
+	cur = macho_section("__LD,__compact_unwind", 0x02000000);
+	cur->align = 8;
+	for (const Fde &f : fdes) {
+		line = f.line;
+		if ((f.lsda_enc != 0xff) != (f.per_enc != 0xff))
+			refuse(".cfi_lsda without .cfi_personality");
+		if (f.lsda.c || f.per.c)
+			refuse("symbol expected");
+		uint32_t e = compact_frame(f);
+		if (e == table)
+			left.push_back(&f);
+		const bool own = e != table;
+		pointer(f.start);
+		emit(addr(f.end) - addr(f.start), 4);
+		emit(e | (own && f.lsda.add ? 0x40000000 : 0), 4);
+		if (own && f.per.add)
+			pointer(f.per.add);
+		else
+			emit(0, 8);
+		if (own && f.lsda.add)
+			pointer(f.lsda.add);
+		else
+			emit(0, 8);
+	}
+	if (left.empty())
+		return;
+	cur = macho_section("__TEXT,__eh_frame", 0x6800000b);
+	cur->align = 8;
+	Frames w{*this, 1};
+	auto name = [](const Fde *f) { return f->per.add ? f->per.add->name : std::string_view(); };
+	std::stable_sort(left.begin(), left.end(), [&](const Fde *a, const Fde *b) { return name(a) < name(b); });
+	size_t cie = 0;
+	const auto pad = [&](size_t p, size_t to) {
+		std::vector<uint8_t> &d = cur->data;
+		while (d.size() % to)
+			d.push_back(0);
+		const uint32_t n = (uint32_t)(d.size() - p - 4);
+		for (size_t i = 0; i < 4; i++)
+			d[p + i] = (uint8_t)(n >> (8 * i));
+	};
+	auto here = [&](Sym *s) { // relative to its place
+		Value v;
+		v.add = s;
+		v.sub = mark();
+		return v;
+	};
+	for (size_t k = 0; k < left.size(); k++) {
+		const Fde &f = *left[k];
+		line = f.line;
+		if (!k || name(&f) != name(left[k - 1])) {
+			cie = w.begin();
+			emit(0, 4);
+			byte(1);
+			for (const char *c = f.per.add ? "zPLR" : "zR"; *c; c++)
+				byte(*c);
+			byte(0);
+			uleb(*this, 1);
+			sleb(*this, -8);
+			byte(30);
+			uleb(*this, f.per.add ? 7 : 1);
+			if (f.per.add) {
+				byte(f.per_enc);
+				fixup(here(f.per.add), 4, R_GOT_HERE);
+				byte(f.lsda_enc);
+			}
+			byte(0x10); // pcrel
+			w.insn({0x0c, 31, 0, nullptr, {}});
+			pad(cie, 4);
+		}
+		size_t p = w.begin();
+		emit(p + 4 - cie, 4);
+		fixup(here(f.start), 8, R_64);
+		emit(addr(f.end) - addr(f.start), 8);
+		uleb(*this, f.lsda.add ? 8 : 0);
+		if (f.lsda.add)
+			fixup(here(f.lsda.add), 8, R_64);
+		w.at = addr(f.start);
+		for (const CfiInsn &i : f.insns)
+			w.insn(i);
+		pad(p, 8);
+	}
+}
+
 // ---- line tables ----
 
 static std::string cwd() {
 	const char *p = getenv("PWD");
-	struct stat a, b;
+	struct stat a = {}, b = {};
 	if (p && p[0] == '/' && !stat(p, &a) && !stat(".", &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev)
 		return p;
 	std::vector<char> buf(1 << 16);
@@ -357,6 +531,8 @@ void Asm::file_directive() {
 }
 
 void Asm::loc_directive() {
+	if (arch == Arch::RISCV64)
+		refuse("directive not supported: .loc");
 	if (loc_pending)
 		line_insn();
 	auto number = [&]() {
@@ -506,12 +682,14 @@ void Asm::write_lines() {
 	if (lines.empty())
 		return; // files, but no code of theirs
 
+	const int word = address_size();
 	const int version = 3; // gas's default for a source without .file 0 or md5
 	Section *line_sec = cur = section(".debug_line", "", 1, 0, 0);
 	size_t total = begin_length(*this);
 	emit(version, 2);
 	size_t header = begin_length(*this);
-	byte(1); // minimum instruction length
+	const uint64_t min_insn = arch == Arch::ARM64 ? 4 : 1;
+	byte((int)min_insn); // minimum instruction length
 	byte(1); // is_stmt
 	byte(-5);
 	byte(14);
@@ -564,52 +742,54 @@ void Asm::write_lines() {
 			uint64_t at = addr(e.at);
 			if (first) {
 				byte(0);
-				byte(9);
+				byte(1 + word);
 				byte(2); // set_address
-				refer(*this, e.at, 0, 8);
+				refer(*this, e.at, 0, word);
 				advance(*this, delta, 0);
 			} else
-				advance(*this, delta, at - last);
+				advance(*this, delta, (at - last) / min_insn);
+			if ((at - last) % min_insn)
+				refuse("unaligned code with .loc");
 			first = false;
 			ln = e.line;
 			last = at;
 		}
-		advance(*this, END_SEQUENCE, seg.first->size() - last);
+		advance(*this, END_SEQUENCE, (seg.first->size() - last) / min_insn);
 	}
 	end_length(*this, total);
 
 	// gas's stub unit for a source that brings only .loc
 	Section *info = section(".debug_info", "", 1, 0, 0), *abbrev = section(".debug_abbrev", "", 1, 0, 0);
 	Section *aranges = section(".debug_aranges", "", 1, 0, 0), *strs = section(".debug_str", "", 1, 0x30, 1);
-	aranges->align = 16;
+	aranges->align = 2 * (uint64_t)word;
 	bool one = lines.size() == 1;
 	Section *ranges = nullptr;
 	if (!one) {
 		cur = ranges = section(".debug_ranges", "", 1, 0, 0);
-		cur->align = 16;
-		emit(~(uint64_t)0, 8);
-		emit(0, 8);
+		cur->align = 2 * (uint64_t)word;
+		emit(~(uint64_t)0, word);
+		emit(0, word);
 		for (auto &seg : lines) {
-			refer(*this, seg.first->sym, 0, 8);
-			refer(*this, seg.first->sym, (int64_t)seg.first->size(), 8);
+			refer(*this, seg.first->sym, 0, word);
+			refer(*this, seg.first->sym, (int64_t)seg.first->size(), word);
 		}
-		emit(0, 8);
-		emit(0, 8);
+		emit(0, word);
+		emit(0, word);
 	}
 
 	cur = aranges;
 	size_t len = begin_length(*this);
 	emit(2, 2);
 	refer(*this, info->sym, 0, 4);
-	byte(8);
+	byte(word);
 	byte(0);
 	emit(0, 4);
 	for (auto &seg : lines) {
-		refer(*this, seg.first->sym, 0, 8);
-		emit(seg.first->size(), 8);
+		refer(*this, seg.first->sym, 0, word);
+		emit(seg.first->size(), word);
 	}
-	emit(0, 8);
-	emit(0, 8);
+	emit(0, word);
+	emit(0, word);
 	end_length(*this, len);
 
 	std::vector<std::pair<Sym *, int64_t>> functions;
@@ -618,8 +798,8 @@ void Asm::write_lines() {
 		if (s.type != 2 || !s.has_size || !s.sec)
 			continue;
 		Value v = settle(s.size);
-		if (!v.constant() || !v.c)
-			continue;
+		if (!v.constant() || (!v.c && !(s.size.add && s.size.sub && s.size.add->frag != s.size.sub->frag)))
+			continue; // (an empty one with an alignment in it was not known to be empty when gas read its .size)
 		functions.push_back({&s, v.c});
 		external |= s.global && !s.weak; // weak is not "external" to gas
 	}
@@ -679,12 +859,12 @@ void Asm::write_lines() {
 	len = begin_length(*this);
 	emit(version, 2);
 	refer(*this, abbrev->sym, 0, 4);
-	byte(8);
+	byte(word);
 	uleb(*this, 1);
 	refer(*this, line_sec->sym, 0, 4);
 	if (one) {
-		refer(*this, lines[0].first->sym, 0, 8);
-		refer(*this, lines[0].first->sym, (int64_t)lines[0].first->size(), 8);
+		refer(*this, lines[0].first->sym, 0, word);
+		refer(*this, lines[0].first->sym, (int64_t)lines[0].first->size(), word);
 	} else
 		refer(*this, ranges->sym, 0, 4);
 	refer(*this, strs->sym, unit, 4);
@@ -704,8 +884,8 @@ void Asm::write_lines() {
 				if (external)
 					byte(s->global && !s->weak);
 				uleb(*this, tag);
-				refer(*this, s, 0, 8);
-				refer(*this, s, functions[i].second, 8);
+				refer(*this, s, 0, word);
+				refer(*this, s, functions[i].second, word);
 			}
 			if (tag == cur->data.size())
 				break;

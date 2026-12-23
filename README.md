@@ -58,6 +58,7 @@ tests/poly/win32meta-check.sh   # checks that table against MinGW-w64's headers 
 POLY_PROGRAMS=sql tests/poly/run.sh # SQL run by nfcast's SQLite bytecode machine from Ruby, Lua, Python, JavaScript, Go and ast (docs/notes/poly.md, "SQL")
 tests/ast/run.sh          # nfcast (lib/ast): the self-specializing AST interpreter with inlining of small functions and a tier for hot numeric kernels, checked against a real Lua 5.4, with the LuaJIT 3.0 syntax (both backends; docs/notes/ast.md, docs/notes/luajit.md)
 tests/nfcast-py/run.sh    # nfcast-py (lib/ast/py): a Python subset on heap frames whose calls a host function can suspend and resume, checked against CPython 3.14 and through its host API (docs/notes/nfcast-py.md)
+tests/nfcast-js/run.sh    # nfcast-js (lib/ast/js): a JavaScript subset on heap frames for rpg-maker-clone's MV / MZ engine, checked against Node.js 22 and through its host API (docs/notes/nfcast-js.md)
 tests/nfcast-cmake/run.sh # nfcast-cmake (lib/ast/cmake): the CMake language with a dependency graph (concurrent processes, inferred from their paths), layered variables and shared properties, checked against CMake 3.28 (docs/notes/nfcast-cmake.md)
 scripts/sycl-build.rb prog.cpp -o prog  # SYCL 2020 subset (lib/sycl): kernels to WGSL, run through WebGPU; --cpu for plain loops (docs/notes/sycl-webgpu.md)
 tests/sycl/run.sh         # SYCL programs on the host path and on WebGPU (Chromium/SwiftShader through Playwright), traps and refusals
@@ -71,6 +72,9 @@ scripts/setup-pathb.sh    # Path B harness (own back end on EDG's IL); then test
 ./nfcxx -fdump-record-layouts x.cpp -o x # clang/gcc/MSVC class layout dumps (docs/notes/layout-dump.md); tests/layout/run.sh
 ./nfcxx -c a.cpp -o a.o; ./nfcxx a.o b.o -o x # separate compilation (docs/notes/multi-tu.md)
 tests/multi-tu/run.sh     # several translation units sharing libstdc++ templates (both backends)
+./nfcxx -O2 -flto -c a.cpp -o a.o; ./nfcxx -flto a.o b.o -o x # link-time optimization on Path B: the objects carry their IR, the link compiles them as one module (docs/notes/pathb-lto.md)
+./nfcxx -O2 -flto -fno-fat-lto-objects -c a.cpp -o a.o # a slim object: the IR and the unit's symbols, no code (a tenth of the compile); only a -flto link can use it
+tests/lto/run.sh          # -flto: the IR merge on fixtures, C and C++ programs inlined across units, objects without IR, the fallbacks
 tests/ehshim/run.sh       # exceptions thrown by libstdc++ and std::exception_ptr (lib/ehshim, docs/notes/eh-shim.md)
 scripts/setup-sqlite.sh    # SQLite 3.54.1 built with nfcc into build/sqlite (docs/notes/sqlite.md)
 tests/sqlite/run.sh       # lib/sqlcache (a TTL key-value cache on SQLite) built with nfcxx on both backends

@@ -6,18 +6,38 @@
 int main(int argc, char **argv) {
 	Asm as;
 	std::string out = "a.out";
+	as.rvc = true;
 	for (int i = 1; i < argc; i++) {
 		std::string a = argv[i];
 		if (a == "-o" && i + 1 < argc)
 			out = argv[++i];
 		else if (a == "--64")
-			;
+			as.arch = Arch::X86_64;
+		else if (a == "--32")
+			as.arch = Arch::I386;
+		else if (a == "--arch=x86_64")
+			as.arch = Arch::X86_64;
+		else if (a == "--arch=i386")
+			as.arch = Arch::I386;
+		else if (a == "--arch=arm64")
+			as.arch = Arch::ARM64;
+		else if (a == "--arch=riscv64")
+			as.arch = Arch::RISCV64;
+		else if (a == "--format=elf")
+			as.format = Format::ELF;
+		else if (a == "--format=coff")
+			as.format = Format::COFF;
+		else if (a == "--format=macho")
+			as.format = Format::MACHO;
+		else if (a == "-mno-relax" || a == "-mrelax")
+			as.rvc = a == "-mrelax";
 		else if (a == "--noexecstack")
 			as.noexecstack = true;
 		else if (a == "-mrelax-relocations=no" || a == "-mrelax-relocations=yes")
 			as.relax_relocs = a.back() == 's';
 		else if (a == "--help") {
-			puts("usage: qbe-as [--64] [--noexecstack] [-mrelax-relocations=yes|no] -o FILE.o FILE.s");
+			puts("usage: qbe-as [--arch=x86_64|i386|arm64|riscv64] [--format=elf|coff|macho] [--noexecstack] [-mrelax-relocations=yes|no] [-mno-relax] -o FILE.o FILE.s");
+			puts("-mno-relax: riscv64 without compressed instructions and linker relaxation");
 			puts("Exit status 3: something in FILE.s or the options is not supported.");
 			return 0;
 		} else if ((a.size() > 1 && a[0] == '-') || !as.input.empty()) {
@@ -25,6 +45,14 @@ int main(int argc, char **argv) {
 			return 3;
 		} else
 			as.input = a;
+	}
+	if (as.format == Format::COFF && (as.arch != Arch::X86_64 || as.noexecstack)) {
+		fprintf(stderr, "qbe-as: COFF objects are for x86_64 only, and have no --noexecstack\n");
+		return 3;
+	}
+	if (as.format == Format::MACHO && ((as.arch != Arch::X86_64 && as.arch != Arch::ARM64) || as.noexecstack)) {
+		fprintf(stderr, "qbe-as: Mach-O objects are for x86_64 and arm64 only, and have no --noexecstack\n");
+		return 3;
 	}
 	if (as.input.empty()) {
 		fprintf(stderr, "qbe-as: no input file\n");

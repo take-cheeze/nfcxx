@@ -10,9 +10,10 @@
 # variable as a fallback, and the flag wins when both are given.
 #   --keep=DIR, --timeout=SEC (NFCXX_PATHB_TIMEOUT, default 300; 0: no limit; a stage over it is stopped with status 124),
 #   --safe-pointers, --asan, --sanitize=LIST, --ir-opt=LIST, --ir-opt-max=BYTES, --emitter=ssa|mruby, --i386, --regparm=3,
+#   --lto (NFCXX_LTO=1), --lto-slim (NFCXX_LTO_SLIM=1), --lto-ir=FILE (link-time optimization, docs/notes/pathb-lto.md),
 #   --m16, --target=mingw64 (Windows x64), --pic, --no-pie, --long-double=trap, --trap-checks, --no-fp, --as-opt=OPT, --vectorize-assoc, --no-unwind, --vectorize (default on amd64 Linux with the SSA emitter), --no-vectorize, --avx2.
 # Exit status: 0 done; 3 the IR has a node, type or marker the emitter refuses (reason on stderr); anything else failed.
-# NFCXX_PATHB_AS=qbe-as assembles x86-64 Linux objects with tools/qbe-as (docs/notes/pathb-qbe-as.md).
+# x86-64, i386 and arm64 Linux objects are assembled by tools/qbe-as (docs/notes/pathb-qbe-as.md); NFCXX_PATHB_AS=gas: by GNU as.
 # Needs the Path B harness (scripts/setup-pathb.sh; PATHB_CPFE, PATHB_BASE) and build/qbe/qbe (QBE).
 require "fileutils"
 require "open3"
@@ -49,21 +50,46 @@ def csky_assembler(prefix)
   File.join(ROOT, "build", "csky", "csky-as")
 end
 
-# NFCXX_PATHB_AS=qbe-as: assemble x86-64 ELF with tools/qbe-as, whose objects are GNU as's. False when that is not asked for
-# or it refuses the file (status 3), which "cc -c" then assembles. ERR: a file for its messages.
+# The parts of tools/qbe-as (a list: the compiled helper has no Dir.glob)
+QBE_AS_SOURCES = %w[base.h qbe-as.h x86-encode.h x86-avx512.h arm64-encode.h riscv64-encode.h main.cpp parse.cpp macro.cpp x86.cpp arm64.cpp sve.cpp coff.cpp macho.cpp riscv64.cpp object.cpp dwarf.cpp].freeze
+
+# The path of tools/qbe-as's executable, built first when a source is newer, or nil when it cannot be had (no C++ compiler, a
+# tree that cannot be written). A failed build is not tried again until a source changes (build/qbe-as/qbe-as.failed). It is always
+# a build of the host's c++ for this machine: CXX may be a cross compiler, or nfcxx, which would come back here.
+def qbe_as_executable
+  exe = File.join(ROOT, "build", "qbe-as", "qbe-as")
+  srcs = QBE_AS_SOURCES.map { |f| File.join(ROOT, "tools", "qbe-as", f) }.select { |f| File.file?(f) }
+  fresh = ->(path) { File.file?(path) && srcs.none? { |f| File.mtime(f) > File.mtime(path) } }
+  return exe if fresh.call(exe)
+  return nil if srcs.empty? || fresh.call("#{exe}.failed")
+
+  build = [RUBY, File.join(ROOT, "scripts", "qbe-as.rb"), "--quiet"]
+  system({ "CXX" => "c++" }, *build, err: File::NULL) && fresh.call(exe) ? exe : nil
+end
+
+# Assembles x86-64, i386 (--m16 too), arm64 and riscv64 ELF with tools/qbe-as, whose objects are those of "cc -c", Windows x64 COFF, as MinGW's as,
+# and Mach-O for macOS 11 and later, as clang's (MACOSX_DEPLOYMENT_TARGET leaves it to "cc -c", which knows it).
+# False when it does not take the file (status 3), which "cc -c" (or MinGW's as) then assembles. NFCXX_PATHB_AS: "gas" never uses it; "qbe-as" makes it an error when it cannot be
+# built. ERR: a file for its messages.
 def own_assembler?(target, asopt, s_path, out, err)
   as = ENV["NFCXX_PATHB_AS"].to_s
-  return false if as.empty? || as == "gas"
+  return false if as == "gas"
 
-  die("pathb-cc: NFCXX_PATHB_AS=#{as}: qbe-as or gas") unless as == "qbe-as"
-  return false unless target == "amd64_sysv"
+  die("pathb-cc: NFCXX_PATHB_AS=#{as}: qbe-as or gas") unless as.empty? || as == "qbe-as"
+  arch = { "amd64_sysv" => "x86_64", "i386" => "i386", "arm64" => "arm64", "rv64" => "riscv64", "amd64_win" => "x86_64",
+           "amd64_apple" => "x86_64", "arm64_apple" => "arm64" }[target]
+  return false if arch.nil?
 
-  exe = File.join(ROOT, "build", "qbe-as", "qbe-as")
-  srcs = %w[qbe-as.h main.cpp parse.cpp x86.cpp object.cpp dwarf.cpp].map { |f| File.join(ROOT, "tools", "qbe-as", f) }
-  unless File.file?(exe) && srcs.none? { |f| File.mtime(f) > File.mtime(exe) }
-    run!(RUBY, File.join(ROOT, "scripts", "qbe-as.rb"), "--quiet")
+  apple = target.end_with?("_apple")
+  return false if apple && !ENV["MACOSX_DEPLOYMENT_TARGET"].to_s.empty?
+
+  exe = qbe_as_executable
+  if exe.nil?
+    die("pathb-cc: tools/qbe-as cannot be built (scripts/qbe-as.rb)") unless as.empty?
+    return false
   end
-  rc = status_of(exe, *asopt, "-o", out, s_path, err: err)
+  format = target == "amd64_win" ? "coff" : apple ? "macho" : "elf"
+  rc = status_of(exe, "--arch=#{arch}", "--format=#{format}", *asopt, "-o", out, s_path, err: err)
   return true if rc == 0
   return false if rc == 3
 
@@ -76,6 +102,84 @@ def status_of(*cmd, **io)
   return 0 if system(*cmd, **io)
 
   $?.exitstatus || (128 + ($?.termsig || 0))
+end
+
+# Link-time optimization (docs/notes/pathb-lto.md). --lto: the object also carries the unit's IR, as the front end wrote it, in
+# the section .nfcxx.lto (SHF_EXCLUDE: the link drops it), so the object is complete and links as any other. --lto-ir=FILE: the
+# input is an IR module (the units of a link merged by scripts/pathb-lto-merge.rb) and the IR passes run on it.
+# A constant, not top-level locals (see csky_assembler).
+LTO = { on: false, ir: nil, flags: [], off: nil, slim: false, emit: nil, part: nil, parted: false }
+
+# The options of this compile that the compile of the merged module must repeat: what changes the code, not what the front end
+# reads. Units merge only when these are the same (so a unit with --asan merges with the other --asan units only). An option
+# under which the IR is not stored sets LTO[:off] to it: the other targets have no section to carry the IR, and a .cu host
+# unit belongs to its device unit.
+LTO_SAME = ["--no-pie", "--i386", "--target=linux_i686", "--regparm=3", "--m16", "--pic", "--long-double=trap", "--trap-checks",
+            "--no-fp", "--no-unwind", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "-ffunction-sections",
+            "-fno-function-sections", "-fdata-sections", "-fno-data-sections", "-nostdinc", "-ffreestanding", "--asan",
+            "--safe-pointers", "--profile"].freeze
+LTO_SAME_PREFIX = ["--ir-opt=", "--ir-opt-max=", "--emitter=", "--as-opt=", "--timeout=", "--profile-ir"].freeze
+LTO_OFF = ["--target=mingw64", "--target=csky", "--cuda", "--borrow-gate", "--proof-gate"].freeze
+def lto_scan(args)
+  LTO[:on] = true if ENV["NFCXX_LTO"] == "1"   # the drivers' -flto
+  LTO[:slim] = true if ENV["NFCXX_LTO_SLIM"] == "1"   # the drivers' -fno-fat-lto-objects
+  args.each do |x|
+    if x == "--lto" then LTO[:on] = true
+    elsif x.start_with?("--lto-emit-ir=") then LTO[:emit] = x.delete_prefix("--lto-emit-ir=")
+    elsif x.start_with?("--lto-part=") then LTO[:part] = x.delete_prefix("--lto-part=")
+    elsif x == "--lto-slim" then LTO[:slim] = true
+    elsif x == "--lto-fat" then LTO[:slim] = false
+    elsif x.start_with?("--lto-ir=") then LTO[:ir] = x.delete_prefix("--lto-ir=")
+    elsif LTO_SAME.include?(x) || LTO_SAME_PREFIX.any? { |p| x.start_with?(p) } then LTO[:flags] << x
+    elsif x == "--lto-c" then LTO[:c] = true   # the merged module of C units (--profile: no exit hook on unwind)
+    elsif LTO_OFF.include?(x) then LTO[:off] ||= x
+    elsif x =~ /\A-g(gdb)?[0-3]?\z/ then LTO[:flags] << x   # the IR's (loc "FILE" LINE) statements name their file
+    end
+  end
+end
+
+# The stored form of a unit: gzip of a line "nfcxx-lto KIND OPTIONS" and the IR. KIND is 1 for an object that also has the
+# unit's code and 1s for a slim one. Returns the file, or nil.
+def lto_payload(ir_path, tmp, extra, kind)
+  payload = File.join(tmp, "lto.payload")
+  File.binwrite(payload, "nfcxx-lto #{kind} #{(LTO[:flags] + extra).uniq.join("\x1f")}\n" + File.binread(ir_path))
+  system("gzip", "-1", "-n", "-f", payload) ? "#{payload}.gz" : nil
+end
+
+# The code options of a unit that came from the environment or the source's kind (lto_embed's EXTRA)
+def lto_extra(safe_on, asan_on, prof_on, src, ld_trap)
+  extra = []
+  extra << "--safe-pointers" if safe_on == 1
+  extra << "--asan" if asan_on == 1
+  extra << "--lto-c" if prof_on == 1 && File.extname(src) == ".c"
+  extra << "--long-double=trap" if ld_trap == 1
+  extra
+end
+
+# --lto-slim (-fno-fat-lto-objects): OUT is an object with the unit's IR and symbols and no code (scripts/pathb-lto-stub.rb);
+# the link compiles it, merged with the other units or alone. So this compile is the front end's time only, about a tenth
+# of a unit's. Returns whether OUT was written; when not, the caller goes on to the ordinary object with the IR in it.
+def lto_slim_object(ir_path, out, tmp, extra, vec)
+  payload = lto_payload(ir_path, tmp, extra, "1s")
+  return false unless payload
+  stub = File.join(tmp, "lto.stub.s")
+  helpers = vec ? ["--helpers=#{vec}"] : []
+  return false unless system(RUBY, File.join(ROOT, "scripts", "pathb-lto-stub.rb"), "-o", stub, "--payload=#{payload}", *helpers, ir_path)
+  system("cc", "-c", "-o", out, stub)
+end
+
+# Store the IR in the object OUT. Returns nil, or why it is not stored (the object stays a plain object).
+# EXTRA: code options that came from the environment or the source's kind. VEC: the unit's GNU vector helpers (a native
+# object, weak hidden functions the IR calls), or nil: they are stored too (.nfcxx.lto.vh), and the link adds them to the
+# merged module's object.
+def lto_embed(ir_path, out, tmp, extra, vec)
+  return "objcopy is not on PATH" if ENV["PATH"].to_s.split(":").none? { |d| File.executable?(File.join(d, "objcopy")) }
+  payload = lto_payload(ir_path, tmp, extra, "1")
+  return "gzip failed" unless payload
+  payload = payload.delete_suffix(".gz")
+  add = ["--add-section", ".nfcxx.lto=#{payload}.gz", "--set-section-flags", ".nfcxx.lto=exclude,readonly"]
+  add.push("--add-section", ".nfcxx.lto.vh=#{vec}", "--set-section-flags", ".nfcxx.lto.vh=exclude,readonly") if vec
+  system("objcopy", *add, out) ? nil : "objcopy failed"
 end
 
 # the first line of a file (empty when there is none): head -1
@@ -102,9 +206,26 @@ end
 # it is about 10% slower than CRuby with a heap 8 times CRuby's (docs/notes/mrbbc-pathb-speed.md, "pathb-ssa-build and the
 # size cutoffs"). NFCXX_PATHB_IR_OPT_BACKEND=ruby always runs CRuby; =mrbbc always the helper, whatever the size (and
 # refuses when it is not built and fresh).
+# The largest merged module (bytes of IR) whose passes run as the native helper: NFCXX_IR_OPT_MRBBC_LTO_MAX, else what
+# keeps the helper's memory (about 80 bytes for a byte of IR, counted as 120) within a quarter of MemAvailable, and
+# 16 MiB where /proc/meminfo does not say.
+def lto_helper_max
+  return ENV["NFCXX_IR_OPT_MRBBC_LTO_MAX"].to_i unless ENV["NFCXX_IR_OPT_MRBBC_LTO_MAX"].to_s.empty?
+  line = File.file?("/proc/meminfo") ? File.readlines("/proc/meminfo").find { |l| l.start_with?("MemAvailable:") } : nil
+  kb = line ? line.split[1].to_i : 0
+  kb > 0 ? kb * 1024 / 480 : 16 * 1024 * 1024
+end
+
 def ir_opt_cmd(size)
   ruby = [RUBY, File.join(ROOT, "scripts", "pathb-ir-opt.rb")]
   forced = ENV["NFCXX_PATHB_IR_OPT_BACKEND"] == "mrbbc"
+  # The merged module of a link (--lto-ir) is large, and it is one run: where the Ruby has no YJIT, the helper is the faster
+  # of the two (an 11.7 MB module: 29 s under CRuby 3.3, 16 s native, 15 s under YJIT; SQLite's 29 MB: 46 s and 24 s), with
+  # three to four times the memory, about 80 bytes for a byte of IR (1.2 GB against 280 MB, 2.3 GB against 730 MB). So it is
+  # used while that is a quarter of the memory the machine has free (lto_helper_max), or up to
+  # NFCXX_IR_OPT_MRBBC_LTO_MAX bytes of IR when that is set. With YJIT the script enables it itself.
+  forced ||= LTO[:ir] && ENV["NFCXX_PATHB_IR_OPT_BACKEND"].to_s.empty? && size <= lto_helper_max &&
+             !system(RUBY, "-e", "exit(defined?(RubyVM::YJIT) ? 0 : 1)", out: File::NULL, err: File::NULL)
   return ruby unless forced || size <= mrbbc_max("NFCXX_IR_OPT_MRBBC_MAX", 2560 * 1024)
   exe = NfcxxMrbbc.exe("pathb-ir-opt")
   exe ? [exe] : ruby
@@ -148,6 +269,10 @@ end
 # always runs the script; =mrbbc always the helper, whatever the size.
 def ssa_build_status(timeout_s, args, err, size)
   script = [File.join(ROOT, "scripts", "pathb-ssa-build")]
+  # The merged module of a link (--lto-ir) is the one compile of that link, so it may use the machine's processors: the
+  # e-graph pass of its functions is shared out among forked workers (scripts/pathb-ssa-parallel.rb, NFCXX_SSA_JOBS; the
+  # output is the serial one's). A unit's compile stays serial: a build runs many of them at once.
+  script = [RUBY, "-r", File.join(ROOT, "scripts", "pathb-ssa-parallel.rb"), *script] if LTO[:ir] && !LTO[:part] && ENV["NFCXX_SSA_JOBS"] != "1"
   forced = ENV["NFCXX_PATHB_SSA_BUILD_BACKEND"] == "mrbbc"
   exe = begin
     NfcxxMrbbc.exe("pathb-ssa-build") if forced || size <= mrbbc_max("NFCXX_SSA_BUILD_MRBBC_MAX", 1024 * 1024)
@@ -211,6 +336,7 @@ debug_on = 0   # -g: a line table (the IR's (loc ...) statements become QBE's db
 ir_count = nil # --profile-ir[=MODE][,STORAGE]: block counters for Ir per line (scripts/pathb-ircount.rb, docs/notes/profile-ir.md)
 ir_storage = nil # where the counters live: tls (the default without --pic), global (with --pic), atomic
 
+lto_scan(ARGV)
 args = ARGV.dup
 while !args.empty?
   x = args.shift
@@ -270,6 +396,7 @@ while !args.empty?
   when "-isystem", "-idirafter" then opts.push(x, args.shift.to_s)
   when /\A-isystem./, /\A-idirafter./ then opts << x
   when /\A--keep=/ then keep = x.delete_prefix("--keep=")
+  when "--lto", "--lto-c", "--lto-slim", "--lto-fat", /\A--lto-ir=/, /\A--lto-emit-ir=/, /\A--lto-part=/ then nil   # lto_scan
   when /\A--timeout=/ then timeout_s = x.delete_prefix("--timeout="); timeout_given = true
   when "-I", "-D", "-U" then opts << "#{x}#{args.shift}"
   when "--modules" then opts << "--modules"
@@ -283,6 +410,7 @@ while !args.empty?
   else src = x
   end
 end
+src = LTO[:ir] if src.empty? && LTO[:ir]
 die("pathb-cc: no input file") if src.empty?
 
 # The 32-bit x86 target: the front end reads it as EDG's linux_i686, QBE's i386 or i386_regparm3, and a 32-bit object
@@ -330,7 +458,7 @@ if mingw == 1
   die("pathb-cc: --target=mingw64 is a 64-bit target, not --i386") if i386 == 1
   dump_opts << "--target=mingw64"
   qbe_target = "amd64_win"
-  ENV["PATHB_QBE_TARGET"] = qbe_target
+  i386opt = ["--target=amd64_win"]
   vectorize = 0
   pic = []
   nopie = []
@@ -349,7 +477,7 @@ if safe_on == 1
 end
 prof = prof_on == 1 ? ["--profile"] : []
 # --profile of a C++ unit (any source but a .c file): the SSA route gives the profiled functions their exit hook on unwind
-prof_cxx = prof_on == 1 && File.extname(src) != ".c" ? ["--cxx"] : []
+prof_cxx = prof_on == 1 && File.extname(src) != ".c" && !LTO[:c] ? ["--cxx"] : []
 asan = []
 if asan_on == 1
   asan = ["--asan"]
@@ -383,14 +511,16 @@ if proof_gate == 1 || proof_on == 1
   opts.push("-include", contract_hdr) if File.file?(contract_hdr)
 end
 
-if ENV["PATHB_IR"].to_s.empty?
+if LTO[:ir]
+  FileUtils.cp(LTO[:ir], ir)   # the merged module of a link: no front end, then the passes as on a unit
+elsif ENV["PATHB_IR"].to_s.empty?
   dump_opts << "--ir-noinline" if emitter == "ssa"   # the SSA route's inliner honours noinline
   if proof_gate == 0
     frc = tmo_status(timeout_s, vec_env, *dump_cmd, "--ir", *dump_opts, *opts, src, out: ir)
     warn("pathb-cc: #{src}: the front end ran over #{timeout_s} s (--timeout) and was stopped") if frc == 124
     exit frc unless frc == 0
     if File.size?(vec_list)
-      vec_obj, vec_why = PathbVecHelpers.build(vec_list, tmp, csky == 1 ? "#{csky_prefix}g++" : "c++")
+      vec_obj, vec_why = PathbVecHelpers.build(vec_list, tmp, csky == 1 ? "#{csky_prefix}g++" : mingw == 1 ? "x86_64-w64-mingw32-g++" : "c++")
       if vec_why
         warn("pathb-cc: #{src}: #{vec_why}")
         unless keep.empty?
@@ -471,6 +601,13 @@ if uchar == 1
   File.write(ir, text)
 end
 
+# --lto --lto-slim: the object is the IR and the unit's symbols, and the compile ends here. Where the IR cannot be stored (the
+# cases of --lto below), or the caller wants the assembly kept, the unit is compiled as usual.
+if LTO[:on] && LTO[:slim] && !LTO[:ir] && !LTO[:off] && keep.empty? && ENV["PATHB_IR"].to_s.empty? && ENV["NFCXX_PATHB_IL"] != "1" &&
+   qbe_target == "amd64_sysv" && i386 == 0 && RUBY_PLATFORM.include?("linux")
+  exit 0 if lto_slim_object(ir, out, tmp, lto_extra(safe_on, asan_on, prof_on, src, ld_trap), vec_obj)
+end
+
 # The IR-to-IR passes (scripts/pathb-ir-opt.rb): inline and hoist-pure (memoised pure calls in loops) by default; IR over
 # --ir-opt-max is not optimized
 raw = 0
@@ -515,7 +652,17 @@ if !passes.empty? && passes != "none" && passes != "off" && ENV["PATHB_IR"].to_s
   end
 end
 
+# --lto-emit-ir=FILE (with --lto-ir): the module after the IR passes is the output, and the compile ends here. The link step
+# cuts it into parts (scripts/pathb-lto-split.rb) and compiles each with --lto-ir=PART --ir-opt=none --lto-part=PREFIX.
+if LTO[:emit]
+  FileUtils.cp(ir, LTO[:emit])
+  exit 0
+end
+
 ldopt = ld_trap == 0 ? [] : ["--long-double=trap"]
+# --lto-part=PREFIX: a part of a module. The emitter keeps every definition (another part may name it), and its nothrow
+# analysis is the whole module's (pathb-ssa-build --nothrow-exchange).
+ldopt.push("--no-prune", "--nothrow-exchange=#{LTO[:part]}") if LTO[:part]
 ldopt << "--no-fp" if nofp != 0
 ldopt << "--no-unwind" if nounwind != 0
 # The loop vectorizer is on by default where its QBE pass exists: the SSA emitter on amd64 Linux (amd64_sysv only).
@@ -573,7 +720,19 @@ ssa_args = ["--qbe=#{qbe}", "-o", s_path, *il_opts, *i386opt, *pic, *nopie, *ldo
 # 17 MB unit, one large function of Lean's generated C, took 390 s), and the budget allows 40 s per MB, so a loaded machine still
 # fits. Only the default limit grows; an explicit --timeout or NFCXX_PATHB_TIMEOUT stands for every stage.
 ssa_timeout = timeout_given || timeout_s == "0" ? timeout_s : [timeout_s.to_i, (File.size(ir) / 25_000.0).ceil].max.to_s
-if emitter == "ssa"
+# A large unit: its code is generated in parts, side by side (docs/notes/pathb-lto.md, "Partitions"; scripts/pathb-lto.rb
+# --parts), as a link's merged module is. On sqlite3.c, 30 MB of IR after the passes, the SSA stage and QBE are two thirds of
+# the compile on one processor. From NFCXX_PARTS_MIN_IR bytes of function text after the passes (default 1 MiB; 0: never; the
+# splitter measures it without -g's locations, so the file's size here is only the first test), x86-64 Linux, and not where
+# the code or the output is not per function (the sanitizers, the profilers, a kept assembly). When it is not done, the unit
+# goes on as below.
+if emitter == "ssa" && !LTO[:ir] && csky == 0 && mingw == 0 && i386 == 0 && !il_only && keep.empty? && ir_count.nil? &&
+   asan_on == 0 && safe_on == 0 && prof_on == 0 && ENV["NFCXX_GCC"].to_s.empty? && qbe_target == "amd64_sysv" && uname_s == "Linux" &&
+   mrbbc_max("NFCXX_PARTS_MIN_IR", 1024 * 1024) > 0 && File.size(ir) >= mrbbc_max("NFCXX_PARTS_MIN_IR", 1024 * 1024)
+  LTO[:parted] = system(RUBY, File.join(ROOT, "scripts", "pathb-lto.rb"), "--parts=#{ir}", "--obj=#{out}", "--dir=#{File.join(tmp, "parts")}",
+                        "--", *(LTO[:flags] + lto_extra(safe_on, asan_on, prof_on, src, ld_trap)).uniq) == true
+end
+if emitter == "ssa" && !LTO[:parted]
   rc = ssa_build_status(ssa_timeout, ssa_args, emit_err, File.size(ir))
   if rc != 0 && rc != 124 && rc != 5 && raw == 1   # the optimized IR is refused: emit the unoptimized one
     warn("pathb-cc: #{src}: the optimized IR is refused (#{first_line(emit_err)}), using the unoptimized IR")
@@ -643,7 +802,9 @@ unless keep.empty?
   FileUtils.cp(ssa, keep) if File.file?(ssa)
 end
 
-if csky == 1
+if LTO[:parted]
+  nil   # the parts' objects are joined already
+elsif csky == 1
   # NFCXX_CSKY_MERGER: QBE's tools/csky-outline.py, which shares repeated instruction runs (exceptions unwind as before)
   merger = ENV["NFCXX_CSKY_MERGER"].to_s
   unless merger.empty?
@@ -653,11 +814,15 @@ if csky == 1
   end
   run!(csky_assembler(csky_prefix), "-mcpu=#{csky_cpu}", *asopt, "-o", out, s_path)
 elsif mingw == 1
-  run!(ENV["NFCXX_MINGW_AS"].to_s.empty? ? "x86_64-w64-mingw32-as" : ENV["NFCXX_MINGW_AS"], *asopt, "-o", out, s_path)
+  # NFCXX_MINGW_AS: another assembler with GNU as's command line
+  other = ENV["NFCXX_MINGW_AS"].to_s
+  unless other.empty? && own_assembler?("amd64_win", asopt, s_path, out, File.join(tmp, "#{n}.as"))
+    run!(other.empty? ? "x86_64-w64-mingw32-as" : other, *asopt, "-o", out, s_path)
+  end
 elsif !ENV["NFCXX_GCC"].to_s.empty?
   # cosmocc does not take assembly input; the QBE output is x86_64 ELF, as gcc-cc does (--cosmo)
   run!("as", *asopt, "-o", out, s_path)
-elsif cc32.empty? && own_assembler?(qbe_target, asopt, s_path, out, File.join(tmp, "#{n}.as"))
+elsif own_assembler?(cc32.empty? ? qbe_target : "i386", asopt, s_path, out, File.join(tmp, "#{n}.as"))
   # done
 else
   asw = asopt.map { |x| "-Wa,#{x}" }
@@ -666,11 +831,23 @@ end
 
 # the vector helpers join the object (a relocatable link)
 if vec_obj
-  die("pathb-cc: #{src}: the GNU vector helpers are not built for --target=mingw64", 3) if mingw == 1
   joined = File.join(tmp, "#{n}.joined.o")
   # (the helpers carry no DSP attribute, which ld refuses to mix: see scripts/nfcxx-csky.rb)
   mix = csky == 1 && csky_cpu.end_with?("803e", "803ef") ? ["--no-warn-mismatch"] : []
-  run!(csky == 1 ? "#{csky_prefix}ld" : "ld", *mix, "-r", "-o", joined, out, vec_obj)
+  run!(csky == 1 ? "#{csky_prefix}ld" : mingw == 1 ? "x86_64-w64-mingw32-ld" : "ld", *mix, "-r", "-o", joined, out, vec_obj)
   FileUtils.mv(joined, out)
   FileUtils.cp([vec_list, File.join(tmp, "vh.cc")], keep) unless keep.empty?
+end
+
+# --lto: the IR as the front end wrote it (before the passes) joins the object, with the unit's GNU vector helpers when it has any
+if LTO[:on] && !LTO[:ir]
+  why = LTO[:off] ? "not with #{LTO[:off]}" : nil
+  # (ELF: x86-64, and the 32-bit x86 target's objects, which objcopy and the link step read as well)
+  why ||= "ELF on x86 Linux only" unless uname_s == "Linux" && qbe_target == "amd64_sysv"
+  why ||= "the IR was given (PATHB_IR)" unless ENV["PATHB_IR"].to_s.empty?
+  if why.nil?
+    why = lto_embed(raw == 1 ? "#{ir}.raw" : ir, out, tmp, lto_extra(safe_on, asan_on, prof_on, src, ld_trap), vec_obj)
+  end
+  # (said only when asked: -flto in a build's flags is not a mistake on a target that has no section for the IR)
+  warn("pathb-cc: #{src}: -flto: the IR is not stored (#{why}); the object links as without -flto") if why && ENV["NFCXX_LTO_VERBOSE"] == "1"
 end

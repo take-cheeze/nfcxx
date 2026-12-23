@@ -1,0 +1,1 @@
+- mrbbc: `Array#combination(n)` with or without a block, `each_with_object(key: v) { }` and `lambda(&:name)`.

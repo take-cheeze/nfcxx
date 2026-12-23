@@ -61,6 +61,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "mrb_gems.hpp"
@@ -240,7 +241,7 @@ bool read_untyped_natives(const std::string& file,
     error = file + ": cannot open";
     return false;
   }
-  std::set<std::pair<std::string, std::string>> seen;
+  std::set<std::tuple<std::string, std::string, int>> seen;
   for (std::string line; std::getline(in, line);) {
     if (line.empty() || line[0] == '#')
       continue;
@@ -307,8 +308,9 @@ bool read_untyped_natives(const std::string& file,
         return false;
       }
     }
-    if (!seen.insert({u.owner, u.method}).second) {
-      error = file + ": " + u.owner + "#" + u.method + " is declared twice";
+    if (!seen.insert({u.owner, u.method, u.arity}).second) {
+      error = file + ": " + u.owner + "#" + u.method + " (arity " + cols[3] +
+              ") is declared twice";
       return false;
     }
     out.push_back(std::move(u));
@@ -448,12 +450,18 @@ int main(int argc, char** argv) {
       options.no_rt_direct = true;
     } else if (arg == "--no-mul-inline") {
       options.no_mul_inline = true;
+    } else if (arg == "--compact") {
+      options.compact = 1;
+    } else if (arg == "--no-compact") {
+      options.compact = 0;
     } else if (arg == "--def-rows3") {
       options.def_rows3 = true;
     } else if (arg.rfind("--sym-map=", 0) == 0) {
       options.sym_map = arg.substr(10);
     } else if (arg == "--ivar-slot-hints") {
       options.ivar_slot_hints = true;
+    } else if (arg == "--no-ivar-direct") {
+      options.no_ivar_direct = true;
     } else if (arg == "--no-accessor-slot-hints") {
       options.no_accessor_slot_hints = true;
     } else if (arg == "--source-positions") {
@@ -565,7 +573,7 @@ int main(int argc, char** argv) {
       int mb = -1, bb = -1;
       char tail = 0;
       if (std::sscanf(arg.c_str() + 9, "%d,%d%c", &mb, &bb, &tail) != 2 ||
-          mb < 0 || bb < 0 || mb >= 16384) {
+          mb < 0 || bb < 0 || mb >= (1 << 20)) {
         usage = true;
       } else {
         options.module_mode = true;
@@ -596,7 +604,7 @@ int main(int argc, char** argv) {
   if (!dump_layer.empty() && !usage)
     return dump_gem_layer(dump_layer);
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-static-const] [--static-const-only=FILE] [--static-const-list=FILE] [--static-const-report] [--call-error-bytes=N] [--no-live-roots] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--no-direct-static-sends] [--no-closed-consts] [--no-recv-guards] [--no-static-mixins] [--recv-guards-in=FILE] [--no-flt-inline] [--no-isa-inline] [--no-core-consts] [--no-core-first] [--no-top-direct] [--no-enter-inline] [--no-send-ic-inline] [--no-inline-calls] [--no-def-rom] [--no-const-rom] [--no-rt-direct] [--no-mul-inline] [--ivar-slot-hints] [--no-accessor-slot-hints] [--def-rows3] [--sym-ids|--strip-symtab|--sym-names|--no-sym-names|--no-symtab] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module-natives=FILE] [--native-owners=FILE] [--typed-natives=FILE] [--untyped-natives=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]|--no-prune-uncalled] [--entry-point=OWNER#METHOD[/ARGC] ...] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all|--report-owners] [--world-methods=FILE] program.rite\n"
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-static-const] [--static-const-only=FILE] [--static-const-list=FILE] [--static-const-report] [--call-error-bytes=N] [--no-live-roots] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--no-direct-static-sends] [--no-closed-consts] [--no-recv-guards] [--no-static-mixins] [--recv-guards-in=FILE] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-inline-calls] [--no-def-rom] [--no-const-rom] [--no-rt-direct] [--no-mul-inline] [--compact|--no-compact] [--ivar-slot-hints] [--no-ivar-direct] [--no-isa-inline] [--no-core-consts] [--no-core-first] [--no-top-direct] [--no-accessor-slot-hints] [--def-rows3] [--sym-ids|--strip-symtab|--sym-names|--no-sym-names|--no-symtab] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module-natives=FILE] [--native-owners=FILE] [--typed-natives=FILE] [--untyped-natives=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]|--no-prune-uncalled] [--entry-point=OWNER#METHOD[/ARGC] ...] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all|--report-owners] [--world-methods=FILE] program.rite\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] (--unused-gems | --without-unused-gems --list-gems) program.rite\n"
                  "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0], argv[0]);
@@ -615,6 +623,7 @@ int main(int argc, char** argv) {
   try {
     mrb::Module m = mrb::read_module(bytes.data(), bytes.size());
     mrbbc::kernel_calls_as_self_calls(m);
+    mrbbc::scope_object_singleton_constants(m);
     if (unused_gems || without_unused) {
       std::string why;
       const std::vector<std::string> out = mrbbc::unused_gems(m, options, &why);

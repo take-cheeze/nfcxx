@@ -1,0 +1,1 @@
+- mrbbc lowers instance and class variables in the `class << self` body of a class.

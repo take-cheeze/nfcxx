@@ -60,13 +60,54 @@ while (matmul_status_read() == 0) {}          // 1: finished, 2: o_error
 memcpy(c, (void *)MATMUL_C_BASE, sizeof c);
 ```
 
-A bus access to a kernel's RAMs while it runs is answered with a bus error. There is no interrupt and no DMA: the CPU polls and copies.
+A bus access to a kernel's RAMs while it runs is answered with a bus error. Each kernel has LiteX's event registers and, in a
+SoC with interrupts, the interrupt `MATMUL_INTERRUPT`, raised when the status leaves 0.
 
-`tests/veryl/litex/run.sh` checks it over the bus in Verilator, and with `TTY=` on the board. There LiteX's own SoC for the Tang
-Nano 20K (VexRiscv at 48 MHz, 8 MiB SDRAM, BIOS) with `matmul`, `pipe` and `dot` in it builds with Yosys, nextpnr and Apycula in about
-12 minutes (without the kernels 7). It takes 48% of the LUTs, 26 of 46 block RAMs and 8 of 48 multipliers; LiteX alone 31%, 26 and
-4. Firmware built by GCC runs 200 random trials of each right. An 8x8 `matmul` is 915 cycles in the kernel, 3200 with the copies, and
-6696 on the CPU.
+With `add_kernel(soc, "matmul.veryl", dma=True)` the kernel also copies by itself, as a master of the SoC's bus:
+
+```
+matmul_dma_a_base_write((uint32_t)a), matmul_dma_a_load_write(sizeof a);     // once: these registers keep their values
+matmul_dma_b_base_write((uint32_t)b), matmul_dma_b_load_write(sizeof b);
+matmul_dma_c_base_write((uint32_t)c), matmul_dma_c_store_write(sizeof c);
+matmul_ev_enable_write(1);
+irq_attach(MATMUL_INTERRUPT, done);                                         // done() writes 1 to matmul_ev_pending
+irq_setmask(irq_getmask() | 1 << MATMUL_INTERRUPT);
+
+matmul_start_write(1);              // copies a and b in, runs, copies c out, interrupts
+...                                 // the CPU is free until then
+flush_cpu_dcache();                 // c changed behind the CPU's data cache
+```
+
+- The arrays have to start at a multiple of 4. A length that is not a multiple of 4 is stored exactly, and loaded up to the next one.
+- After `o_error` nothing is stored. A bus error in a copy ends the run with status 3.
+- The registers can only be written.
+- A word takes 2 cycles on a bus whose memory answers in one.
+- In the simulation's SoC the copier of `matmul` is about 530 LUT4 and 200 flip-flops, so it is an option of each kernel.
+
+`tests/veryl/litex/run.sh` checks all of it over the bus in Verilator, and with `TTY=` on the board. There LiteX's own SoC for the
+Tang Nano 20K (VexRiscv at 48 MHz, 8 MiB SDRAM, BIOS) with `matmul` (and its copier), `pipe` and `dot` in it builds with Yosys,
+nextpnr and Apycula in about 7 minutes. It takes 49% of the LUTs, 26 of 46 block RAMs and 8 of 48 multipliers; LiteX alone 31%, 26
+and 4. Firmware built by GCC runs 200 random trials of each right. An 8x8 `matmul`, in cycles of the 48 MHz clock:
+
+| | Cycles |
+| --- | --- |
+| on the CPU | 6636 |
+| the kernel alone | 915 |
+| the kernel, the CPU copying 512 bytes | 2660 to 3060, with where the compiler puts the loops |
+| the kernel copying, from `start` to the end of the interrupt | 1439 |
+| the cache flush after that | 141 |
+
+These are from before loop nests were flattened ([veryl-hls.md](veryl-hls.md)). Since then `matmul` takes 519 cycles in
+the simulation's SoC and 785 with its copies; on the board that SoC does not boot (below).
+
+The SDRAM's pins have no timing constraints in LiteX's SoC with these tools. One of five builds here did not pass the BIOS's
+memory test, and the same netlist placed with another seed did: `SEED=N` for `run.sh`, which says so when it happens.
+
+Not solved: the SoC with the flattened `matmul` does not boot on the board. Two builds of it (nextpnr seeds 1 and 2) stopped
+printing in the middle of the BIOS's start, in three loads out of three, and each time the board's USB serial port answered
+nothing afterwards, for any design, until the board was plugged in again. The same SoC with the kernel as it was before
+flattening boots, the flattened kernel alone runs on the board at 81 MHz, and the SoC passes in Verilator. nextpnr's
+estimate is 107 to 112 MHz for the 48 MHz clock. What differs has not been found.
 
 LiteX was the git version of 2026-12-22. It calls the tools `yosys` and `nextpnr-himbaechel`; the script gives YoWASP's those names.
 The firmware's C++ can also come from nfcxx: `--freestanding --emit-c --target=linux_riscv32` and a RISC-V GCC for the C. Path B has

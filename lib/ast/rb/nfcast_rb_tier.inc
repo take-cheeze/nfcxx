@@ -2,8 +2,8 @@
 // (nfcast_rb_world.cpp): the module's IR through pathb-qbe-emit, QBE, qbe-as and ld (or cc -shared) into a shared object that
 // use_compiled loads, kept in a cache directory under the digest of the IR, the tools and the runtime it links against.
 //   NFCAST_RB_CACHE=DIR  (default ${XDG_CACHE_HOME:-~/.cache}/nfcast-rb), NFCAST_RB_EMIT, QBE, CC, NFCAST_RB_VERBOSE
-//   NFCAST_RB_AS=FILE    qbe-as (default: the repository's build/qbe-as/qbe-as on x86-64 Linux, when it is built and CC is not
-//                        set); cc: assemble and link with $CC. What qbe-as refuses goes to $CC too.
+//   NFCAST_RB_AS=FILE    qbe-as (default: the repository's build/qbe-as/qbe-as on x86-64 and arm64 Linux, when it is built and
+//                        CC is not set); cc: assemble and link with $CC. What qbe-as refuses goes to $CC too.
 #ifndef NFCAST_RB_ROOT
 #define NFCAST_RB_ROOT "."
 #endif
@@ -77,10 +77,10 @@ bool tier_setup(Tier& t, const std::string& ir_text, const std::string& runtime)
   t.qbe = env_or("QBE", NFCAST_RB_ROOT "/build/qbe/qbe");
   t.cc = env_or("CC", "cc");
   t.as.clear();
-#if defined(__x86_64__) && defined(__linux__)
+#if (defined(__x86_64__) || defined(__aarch64__)) && defined(__linux__)
   t.as = env_or("NFCAST_RB_AS", *env_or("CC", "") ? "cc" : NFCAST_RB_ROOT "/build/qbe-as/qbe-as");
-  if (t.as == "cc" || access(t.as.c_str(), X_OK) != 0) t.as.clear();
 #endif
+  if (t.as == "cc" || (!t.as.empty() && access(t.as.c_str(), X_OK) != 0)) t.as.clear();
   t.after = std::strtoull(env_or("NFCAST_RB_TIER_AFTER", "2000"), nullptr, 10);
   // the entry's name: the IR, the tools that compile it and the runtime it links against (this executable)
   // (the first line names the module after the file it was lowered from, a temporary one: not part of the key)

@@ -28,6 +28,9 @@ for be in $backends; do
   export NFCXX_BACKEND=$be
   build "$be one command" "$tmp/one-$be" "${srcs[@]}"
   build "$be string pair" "$tmp/pair-$be" $d/pair_a.cpp $d/pair_b.cpp
+  # an extern thread_local of class type: the unit that defines it keeps its _ZTH function, which only the other unit calls
+  # (tests/pathb-qbe checks the same program without the IR passes, which prune)
+  build "$be extern thread_local" "$tmp/tls-extern-$be" tests/pathb-qbe/multi/tls_dyn_extern/[ab].cpp
   # extern thread_local without an init function in the defining unit: its _ZTH is a weak reference (QBE as gcc), with
   # the definitions from nfcxx and from g++, and the uses from g++ against nfcxx's definitions.
   build "$be thread_local across units" "$tmp/tls-$be" $d/tls_use.cpp $d/tls_def.cpp

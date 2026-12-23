@@ -12,6 +12,8 @@
 // opcodes lower to nothing.
 #include "lua54_lower.hpp"
 
+#include "../common/pathb_text.hpp"
+
 #include <cstdint>
 #include <cstdio>
 #include <map>
@@ -24,6 +26,13 @@
 namespace lua54 {
 
 namespace {
+
+using pathb_text::ir_escape;
+using pathb_text::load_tag;
+using pathb_text::load_value;
+using pathb_text::store_tag;
+using pathb_text::store_value;
+using pathb_text::tag_is;
 
 // lobject.h variants: type | variant << 4.
 constexpr int kTagNil = 0x00, kTagFalse = 0x01, kTagTrue = 0x11, kTagInt = 0x03, kTagFloat = 0x13;
@@ -277,39 +286,6 @@ std::string reg(Ctx &c, unsigned i) {
   return r;
 }
 
-std::string load_tag(Ctx &c, const std::string &lv) {
-  std::string p = c.fresh(), t = c.fresh();
-  c.line("(let " + p + " (ptr unsigned_char) (offset " + lv + " 0))");
-  c.line("(let " + t + " unsigned_char (load unsigned_char " + p + "))");
-  return t;
-}
-
-// A bool register: the tag register `tag_reg` equals `tag`.
-std::string tag_is(Ctx &c, const std::string &tag_reg, int tag) {
-  std::string b = c.fresh();
-  c.line("(let " + b + " bool (eq unsigned_char " + tag_reg + " (const unsigned_char " + std::to_string(tag) + ")))");
-  return b;
-}
-
-std::string load_value(Ctx &c, const std::string &lv, const std::string &type) {
-  std::string p = c.fresh(), v = c.fresh();
-  c.line("(let " + p + " (ptr " + type + ") (offset " + lv + " 8))");
-  c.line("(let " + v + " " + type + " (load " + type + " " + p + "))");
-  return v;
-}
-
-void store_tag(Ctx &c, const std::string &dst, int tag) {
-  std::string tp = c.fresh();
-  c.line("(let " + tp + " (ptr unsigned_char) (offset " + dst + " 0))");
-  c.line("(store unsigned_char " + tp + " (const unsigned_char " + std::to_string(tag) + "))");
-}
-
-void store_value(Ctx &c, const std::string &dst, const std::string &type, const std::string &value) {
-  std::string vp = c.fresh();
-  c.line("(let " + vp + " (ptr " + type + ") (offset " + dst + " 8))");
-  c.line("(store " + type + " " + vp + " " + value + ")");
-}
-
 void store_int(Ctx &c, const std::string &dst, const std::string &value) {
   store_tag(c, dst, kTagInt);
   store_value(c, dst, "long", value);
@@ -318,24 +294,6 @@ void store_int(Ctx &c, const std::string &dst, const std::string &value) {
 void store_float(Ctx &c, const std::string &dst, const std::string &value) {
   store_tag(c, dst, kTagFloat);
   store_value(c, dst, "double", value);
-}
-
-// The bytes of a string as IR string text: printable ASCII as it is, the rest as octal escapes.
-std::string ir_escape(const std::string &s) {
-  std::string out;
-  char buf[8];
-  for (unsigned char ch : s) {
-    if (ch == '"' || ch == '\\') {
-      out += '\\';
-      out += static_cast<char>(ch);
-    } else if (ch >= 0x20 && ch < 0x7f) {
-      out += static_cast<char>(ch);
-    } else {
-      std::snprintf(buf, sizeof buf, "\\%03o", ch);
-      out += buf;
-    }
-  }
-  return out;
 }
 
 std::string fmt_double(double d) {

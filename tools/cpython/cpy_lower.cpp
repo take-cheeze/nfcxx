@@ -16,6 +16,7 @@
 // The .pyc's marshal data is embedded (pyblob_SYM): the runtime reads the code objects from it with libpython's marshal, so
 // the constants, names and code objects that functions carry are CPython's.
 #include "cpy_lower.hpp"
+#include "../common/pathb_text.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -31,6 +32,8 @@ namespace cpy {
 
 namespace {
 
+using pathb_text::ir_escape;
+
 [[noreturn]] void refuse(const std::string &what) { throw std::runtime_error("refused: " + what); }
 
 // The opcode of a name, or -1.
@@ -39,25 +42,6 @@ int opnum(const char *name) {
     if (kCpyOps[i].name && std::string(kCpyOps[i].name) == name) return i;
   }
   return -1;
-}
-
-// Escapes bytes for an IR (string "...") literal.
-std::string ir_escape(const std::string &s) {
-  std::string out;
-  out.reserve(s.size());
-  char buf[8];
-  for (unsigned char ch : s) {
-    if (ch == '"' || ch == '\\') {
-      out += '\\';
-      out += static_cast<char>(ch);
-    } else if (ch >= 0x20 && ch < 0x7f) {
-      out += static_cast<char>(ch);
-    } else {
-      std::snprintf(buf, sizeof buf, "\\%03o", ch);
-      out += buf;
-    }
-  }
-  return out;
 }
 
 // One instruction: `start` is the first code unit (an EXTENDED_ARG prefix, if any), `op_off` the opcode's unit, and `next`

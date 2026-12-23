@@ -348,9 +348,8 @@ int mrbbc_find_shared(long finder, const MV *self, const MV *recv, const char *n
 int mrbbc_find_init(const MV *obj, long argc, long kw);
 /* SUPER: the method of the superclass of the class method number `method` is defined in, called on self (the name is
  * the one the TDEF gave). home identifies the defining invocation, also for a SUPER in its block; an alias uses that
- * invocation's installing class. It returns -1 for the builtin initialize, which mrbbc_super_nil answers with nil. */
+ * invocation's installing class. It returns -1 for the builtin initialize, which mrbbc_super_builtin answers with nil. */
 int mrbbc_find_super(const MV *self, int method, const char *name, long argc, long kw, const MV *home);
-void mrbbc_super_nil(MV *dst);
 void mrbbc_no_super(void) __attribute__((noreturn));
 
 /* A call of the program's method number id from the runtime (the operators, to_s and inspect of an instance of a program
@@ -359,11 +358,12 @@ void mrbbc_user_call(int id, MV *ret, MV *argv, MV *blk, long argc);
 /* A call no method answered in a program that defines method_missing: the receiver's method_missing(:name, *argv[1..argc]),
  * or NoMethodError */
 void mrbbc_method_missing(MV *ret, const MV *argv, MV *blk, long argc, const char *name);
+void mrbbc_method_missing_kw(MV *ret, const MV *argv, MV *blk, long argc, long kw, const char *name);
 /* Native methods (a C function a native gem registers, see mruby_compat): their ids start at MRBBC_NATIVE_ID_BASE, above the
  * program's method numbers. The lowered mrbbc_user_call hands an id it does not know to mrbbc_native_user_call, which calls the
  * hook the gem installed. The hook returns 0 when it has no body for the id. A program has fewer methods than the base (the
  * lowerer refuses one that does not). */
-#define MRBBC_NATIVE_ID_BASE 16384
+#define MRBBC_NATIVE_ID_BASE (1 << 20)
 /* The runtime's own methods of its host objects (a File read whole: mrbrt.c's FILE_READ_IO), above every native id. */
 #define MRBBC_FILE_IO_ID_BASE (1 << 28)
 /* An alias of a builtin method (mrbbc_alias): the id is this + an index of the runtime's table of the old names. */
@@ -411,6 +411,7 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc);
  * data is kept (marked) with the block; mrbbc_cblock_data reads it. lambda makes it a lambda (Proc#lambda?), of any arity. */
 typedef void (*MrbbcCBlockFn)(MV *ret, const MV *blk, MV *argv, long argc, const MV *passed);
 void mrbbc_cblock(MV *dst, MrbbcCBlockFn fn, const MV *data, int lambda);
+void mrbbc_sym_lambda(MV *dst, const MV *sym);
 void mrbbc_cblock_data(MV *dst, const MV *blk);
 void mrbbc_call_any(MV *ret, const MV *recv, MV *argv, long argc);
 /* recv.method(name) and method(name) (Kernel#method): a Method value, a block value (MRBBC_BLK, class Method) that keeps the
@@ -423,6 +424,11 @@ void mrbbc_method_unbind(MV *dst, const MV *m);
 void mrbbc_method_bind(MV *dst, const MV *um, const MV *obj);
 void mrbbc_method_bind_call(MV *dst, MV *argv, long argc, long kw);
 void mrbbc_method_bind_call_blk(MV *dst, MV *argv, long argc, const MV *blk, long kw);
+void mrbbc_combination(MV *dst, const MV *recv, const MV *num, const MV *blk);
+void mrbbc_list_all_objects(void);
+/* the socket calls of closed_world_prelude.rb (a host runtime only: MRBBC_LIBUV) */
+void mrbbc_sock(MV *dst, MV *argv, long argc);
+void mrbbc_each_object(MV *dst, const MV *recv, const MV *mod, long argc, const MV *blk);
 void mrbbc_to_enum(MV *ret, MV *argv, long argc);
 void mrbbc_to_enum_kw(MV *ret, MV *argv, long argc);
 void mrbbc_to_enum_kw_size(MV *ret, MV *argv, long argc, const MV *blk);
@@ -433,6 +439,11 @@ void mrbbc_enum_map(MV *ret, MV *argv, long argc, const MV *blk);
 /* a builtin call of a name the program does not define, in a program with method_missing: 1 when the receiver's method_missing answers */
 int mrbbc_mm_wanted(const MV *recv, const char *name);
 int mrbbc_mm_wanted_self(const MV *recv, const char *name);
+int mrbbc_mm_try(MV *argv, MV *blk, long argc, const char *name);
+int mrbbc_mm_try_self(MV *argv, MV *blk, long argc, const char *name);
+int mrbbc_send_ic(long meta, const MV *self, MV *argv, const char *name, void *cell);
+int mrbbc_send_ic_blk(long meta, const MV *self, MV *ret, MV *argv, MV *blk, const char *name, void *cell);
+int mrbbc_id_in(int id, const char *tbl, long n);
 /* send(name, ...) of a name known only at run time (no program method of it): 1 when the runtime's tables answered */
 int mrbbc_send_zero_dyn(MV *ret, const MV *recv, const MV *name);
 int mrbbc_send1_dyn(MV *dst, const MV *recv, const MV *name, const MV *arg);
@@ -511,9 +522,20 @@ void mrbbc_setiv(const MV *self, const char *name, const MV *v);
 /* The same at a site of the lowered code with an inline cache, ic: a zeroed static cell of MRBBC_IVAR_IC_BYTES the site
  * owns (it holds the ivar list and the node the last lookup found there, while no collection has run since). name is the
  * site's own name string. */
+#if MRBBC_VALUE == 16
+#define MRBBC_IVAR_IC_BYTES 56
+#else
 #define MRBBC_IVAR_IC_BYTES 48
+#endif
+/* IVAR_DIRECT: the class the last mrbbc_ivl_static (or _k) gave its layout takes the family number fam of that layout.
+ * _k: the layout was _k's and the program's sites name their variables by symbol table index, as it does. */
+void mrbbc_ivl_family(const MV *cls, int fam);
+void mrbbc_ivl_family_k(const MV *cls, int fam);
 void mrbbc_getiv_ic(MV *dst, const MV *self, const char *name, void *ic);
 void mrbbc_setiv_ic(const MV *self, const char *name, const MV *v, void *ic);
+/* the data of the foreign object of domain that self's variable name holds, or NULL: with n (a power of two) such cells,
+ * one chosen by self's class */
+void *mrbbc_ivar_foreign(const MV *self, const char *name, const void *domain, void *cells, unsigned n);
 void mrbbc_getiv_ic_i(MV *dst, const MV *self, int sym, void *ic);
 void mrbbc_setiv_ic_i(const MV *self, int sym, const MV *v, void *ic);
 /* mrbbc_find (finder 0), mrbbc_find_send (1) or mrbbc_find_any (2) at a send site with an inline cache, ic: a zeroed static
@@ -585,6 +607,7 @@ void mrbbc_hash_lit(MV *dst, MV *tmp, const MV *pairs, long n);
 /* HASHCAT (`**h`): the pairs of a hash set into hash; any other value is a TypeError. mrbbc_kw_flag is the keyword flag of a
  * `**h` call: 1 when the hash has a key, 2 when it is empty. */
 void mrbbc_hash_cat(MV *hash, const MV *src);
+void mrbbc_hash_set_default(const MV *hash, const MV *value);
 /* HASHCAT of a program that defines to_hash: an object with a program to_hash is converted with it (CRuby's `**obj`). */
 void mrbbc_hash_cat_conv(MV *hash, const MV *src);
 long mrbbc_kw_flag(const MV *h);
@@ -1234,7 +1257,6 @@ void mrbbc_global_variables(MV *dst);
 void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val);
 /* CLASS (is_module 0) and MODULE (1) in a `class << self` body: a class of the singleton class of the class target */
 void mrbbc_class_singleton(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target, long is_module);
-void mrbbc_remove_const(MV *dst, const MV *recv, const MV *name);
 void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc);
 void mrbbc_const_decl_splat(MV *dst, const MV *recv, const MV *ary, int which);
 void mrbbc_deprecate_constant(MV *dst, const MV *recv, const MV *argv, long argc);
@@ -1258,6 +1280,7 @@ void mrbbc_str_new_cmp(MV *dst, const char *p, long n, const MV *lhs);
  * register, gets a new String of them when a is not a String (its == runs then, mrbbc_binop) */
 void mrbbc_eq_strlit(MV *a, MV *rhs, const char *p, long n);
 void mrbbc_eq_fstrlit(MV *a, MV *rhs, const char *p, long n);
+int mrbbc_case_str(const MV *v, const char *p, long n); /* 1 or 0: the literal === v; -1: v is an object, the caller sends */
 void mrbbc_fstr_lit(MV *dst, MV *cell, const char *p, long n);
 void mrbbc_str_append(MV *s, const char *p, long n);
 
@@ -1306,7 +1329,6 @@ void mrbbc_any(MV *dst, const MV *recv);
 void mrbbc_blk_call(MV *dst, MV *argv, long argc);
 void mrbbc_blk_call_blk(MV *dst, MV *argv, long argc, const MV *blk);
 void mrbbc_hash_fetch_blk(MV *dst, const MV *recv, const MV *key, const MV *blk);
-void mrbbc_hash_fetch_dflt(MV *dst, const MV *recv, const MV *key, const MV *dflt);
 /* Integer#upto (up != 0) and Integer#downto: the block gets each integer from the receiver to the limit; the result is the receiver */
 void mrbbc_int_step(MV *dst, const MV *recv, const MV *limit, const MV *blk, int up);
 /* Array#pack and String#unpack / unpack1 for the directives "f", "e", "E" (floats), "C" and "C*" (bytes), "U" and "U*"
@@ -1348,6 +1370,7 @@ enum {
   MRBBC_IT_SELECT = 6, MRBBC_IT_REJECT = 7, MRBBC_IT_INJECT_INIT = 8, MRBBC_IT_INJECT = 9, MRBBC_IT_SUM = 10, MRBBC_IT_COUNT = 11,
   MRBBC_IT_ANY = 12, MRBBC_IT_ALL = 13, MRBBC_IT_EACH_WITH_OBJECT = 14, MRBBC_IT_STEP1 = 15, MRBBC_IT_STEP2 = 16,
   MRBBC_IT_EACH_PAIR = 17, MRBBC_IT_EACH_KEY = 18, MRBBC_IT_EACH_VALUE = 19, MRBBC_IT_HASH_EACH = 20, MRBBC_IT_RANGE_EACH = 21,
+  MRBBC_IT_EACH_INDEX = 22,
   MRBBC_IT_PAIRS2 = 256, MRBBC_IT_SLOTS = 10
 };
 long mrbbc_it_begin(MV *st, const MV *recv, const MV *args, const MV *self, int kind);
@@ -1418,9 +1441,8 @@ void mrbbc_find_index_blk(MV *dst, const MV *recv, const MV *blk);
  * arguments (nargs, at most one), kw the keyword pairs (nkw pairs, key then value). The result is the receiver. */
 void mrbbc_each_line(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, const MV *kw, long nkw);
 void mrbbc_hash_delete_blk(MV *dst, const MV *recv, const MV *key, const MV *blk);
-/* Class.new(superclass): 1 when recv is the class Class (so new makes a class), else 0; and the new anonymous class (named
- * by its first constant assignment) with that superclass (Object for Class.new without one) */
-int mrbbc_is_class_new(const MV *recv);
+/* Class.new(superclass): the kind of a new call (mrbbc_new_kind, 1 when new makes a class); and the new anonymous class
+ * (named by its first constant assignment) with that superclass (Object for Class.new without one) */
 int mrbbc_new_kind(const MV *recv, long argc);
 void mrbbc_array_new(MV *dst, long argc, const MV *size, const MV *val);
 void mrbbc_hash_new_dflt(MV *dst, const MV *cls, const MV *val);

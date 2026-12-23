@@ -1,0 +1,32 @@
+fin
+[{"value":1,"done":false},{"value":20,"done":false},{"value":15,"done":true},{"done":true}]
+fin
+{"value":7,"done":true} {"done":true}
+fin
+boom
+got undefined
+got undefined
+1,2,ret,10,20 5
+got sent
+{"value":2,"done":false}
+0,1,1,2,3,5,8,13,21,34
+1,2 s
+2,4,6
+[{"value":"cleanup","done":false},{"value":"r","done":true},{"done":true}]
+function true [object Generator] true
+start 1
+sync end
+after 1
+caught rej
+afin
+finally
+s
+TypeError
+fast
+[{"status":"rejected","reason":1},{"status":"fulfilled","value":2}]
+any 9
+m 5
+resolved 4
+all 1,2,3
+c x
+sleepy 3

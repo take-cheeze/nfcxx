@@ -381,6 +381,22 @@ ruby scripts/mrbbc-eval-units.rb generate units.json -o units.rb       # MRBBC_E
   order of the program's anonymous classes (a boot that makes them in another order misses, safely); `discover --interp` of
   an anonymous class also needs the program to behave the same when the first rounds' evals answer nil.
 
+### The units of the recorded Discourse boot
+
+`scripts/mrbbc-eval-units.rb manifest build/discourse-discovery/manifest.json -o units.json` takes the strings from the
+discovery's manifest instead of a run: 9473 units of the boot's 11932 distinct (class, string) pairs, in seconds. A string's
+constants and class variables belong to the class it is evaluated in, which a unit's block is not in, so
+`scripts/eval_unit_scope.rb` spells them out (`FROZEN_EMPTY_ARRAY` to `::ActiveRecord::QueryMethods::FROZEN_EMPTY_ARRAY`, `@@x` to
+`class_variable_get`), from the constants the world's sources define and the boot's ancestors. Left out, and still a
+NotImplementedError when reached: strings of an anonymous class (1593: ActiveSupport's code generator, dry-initializer), those
+that define a class, module or constant (746, mostly `rss`), and those of files the world leaves out (120). A constant that only
+`const_set` or an extension defines is not in the sources: its name is left as it is, and is found at the top level or is a
+NameError.
+
+With them, a build of the first 700 files of the world passes `i18n`, ActiveSupport's `SafeBuffer` and notifications and `psych`, and stops
+at `OpenSSL::PKey::PKeyError`: `openssl/pkey.rb` runs before `openssl.rb`, whose `require 'openssl.so'` starts the extension. The
+source list needs each extension at the place the boot loaded it.
+
 ### Baking the evals at build time (world image)
 
 The evals need not run at start-up. The boot runs once, at build time, in `nfcast-rb` with the units in the program; the

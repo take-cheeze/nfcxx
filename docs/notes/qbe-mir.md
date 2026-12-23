@@ -117,7 +117,7 @@ qbemir (`undefined symbol __pathb_asm_...`).
 
 Now `qbemir_add_il` gathers the decoded texts of every unit (each distinct text once: two units with the same asm have
 the same weak helper), and `qbemir_link`, before MIR links, has an assembler make an object of them
-(on x86-64 `tools/qbe-as` in process, `build/qbe-mir/libqbe-as.so`; for what it refuses, without that library, with
+(on x86-64, arm64 and riscv64 `tools/qbe-as` in process, `build/qbe-mir/libqbe-as.so`; for what it refuses, without that library, with
 `QBEMIR_AS=gas` and on other targets `${CC:-cc} -c -x assembler`, one child process per context) and loads that object in process (`qbemir-elf.c`): the
 sections copied into a mapping, the code part made read and execute, the relocations applied. The object's undefined
 symbols are looked up as an asm operand means them: the IL's definitions, local ones too (`"m"(static_var)`,
@@ -444,7 +444,8 @@ functions of the sljit bench (360 KB; `tests/qbe-mir/sljit/bench.c`, eager). Ins
 | of which QBE's parser | 137M | 26M | 162M | 28M |
 | translate, time | 32 ms | 18 ms | 20 ms | 9.5 ms |
 
-The parser (the fork's branch `qbemir-parse-speed` of `3rd/qbe`; QBE's output is unchanged, see
+The parser (written on the fork's branch `qbemir-parse-speed`; the pin was without it for a while, and has it again since
+`114af96`; QBE's output is unchanged, see
 `docs/notes/pathb-qbe-parser-performance.md`):
 - **Table clears.** The temps' and blocks' hash tables (64 KB each) were cleared after every function: 128 KB of
   `memset` per function, whatever its size, 32% of the whole translation. Entries now carry the function's generation,
@@ -653,14 +654,27 @@ entry.
 
 **Atomics.** `xadd` and `cmpxchg` call qbemir's helpers (`qbemir.xadd.w`, `qbemir.cas.l`, ...), as MIR's code does.
 
-**Code.** There is one pass over the blocks in QBE's order. Every temporary has an 8-byte frame slot. The heaviest
-integer temporaries, by use counts weighted 10x per loop, live in sljit's saved registers instead. A loop is a back
-edge to an earlier block in that order. Float temporaries live in FR4..FR14 when used more than twice as much as the
-calls around them, and are spilled around calls, since SysV has no callee-saved xmm registers. Loads and extensions go
-through a scratch register and are stored at full width. A compare that feeds the `jnz` right after it is fused. Phi
-copies go on the edges: for `jnz`, the taken side's copies go in an out-of-line stub. A block whose phis read each
-other's targets goes through staging slots. `jtab` is a compare chain. Aggregate copies go through a 64-byte buffer,
-or `memmove` above that.
+**Code.** There is one pass over the blocks in QBE's order. Every temporary has an 8-byte frame slot, or a register
+(below). Loads, stores and extensions work on registers directly; without one they go through a scratch register and
+are stored at full width. A compare that feeds the `jnz` right after it is fused, and leaves no value when nothing else
+reads it. Phi copies go on the edges: for `jnz`, the taken side's copies go in an out-of-line stub, unless there are
+none. The copies of an edge are one parallel copy: ordered so that no source is overwritten before it is read, a cycle
+broken through a scratch register (staging slots only for a `jtab`'s targets and past 32 phis). `jtab` is a compare
+chain. Aggregate copies go through a 64-byte buffer, or `memmove` above that.
+
+**Registers.** `regalloc` is a linear scan over the blocks in the order they are laid out:
+- Each temporary has one interval, from its definition to its last use, extended over every loop it is live into. Phis
+  and copies are joined with their sources where the intervals do not meet, so most of an edge's copies disappear.
+- An interval with no call inside may take a scratch register (R3-R6), any other one of the saved registers. When
+  none is free, the interval that weighs least (uses, 10x per loop) stays in its slot. Float temporaries live in
+  FR4..FR14, and are saved around the calls inside their interval, since SysV has no callee-saved xmm registers.
+- The out-of-line calls (tier-up, landing pads) save the scratch registers that are live there.
+- The IL need not be SSA. A temporary defined several times, or read where its definition does not dominate, gets
+  an interval that covers all of its positions and the loops around them, and is not joined.
+- The tables of one function come from a block of memory kept for the next, so a small function costs no `malloc`.
+
+`QBEMIR_SLJIT_NOREG=1` keeps every temporary in its slot. `tests/qbe-mir/il/regalloc.ssa` and random IL
+(`tests/qbe-mir/sljit/fuzz.rb`, from `sljit.sh`) check it against MIR's results.
 
 **Linking.** MIR imports each sljit function as `qbemir.mem.<address>`, which `resolve()` answers. sljit code refers to
 a symbol through a rewritable jump (calls) or a patchable constant (addresses); with tiering, a call by name loads a
@@ -718,6 +732,18 @@ Kernel run times, in ms (each kernel's unit of 5 functions takes about 0.4 ms to
 
 sljit's code is in the range of MIR `-O0`'s (0.9-1.4x), and 1.3-5x slower than `-O2` on loops. Before registers it was
 2-4x slower than `-O0`.
+
+With the linear scan (the heaviest temporaries had the saved registers for the whole function before), sljit's code
+alone (`QBEMIR_TIERUP=0`), on another VM, best of the runs:
+
+| | before | linear scan |
+|---|---:|---:|
+| `kdot(20000)` | 37.9 ms | 10.8 ms |
+| `kmatmul(100)` | 20.6 ms | 11.9 ms |
+| `kcollatz(300)` | 80.0 ms | 73.0 ms |
+| `kfib(32)` | 13.4 ms | 10.6 ms |
+| making the 500 functions' code | 5.2-5.8 ms | 4.0-4.5 ms |
+| making the code of Path B's C++ (91 units) | 12.4 ms | 11.8 ms |
 
 Path B's C++ (the 83 cases, the sums of qbemir-run's `--time` over them; the inline asm cases' assembler is about 90 ms
 of each link):
@@ -1059,6 +1085,7 @@ submodule, merged into `nfcxx`:
 - **Tiering:** the stub is `auipc t1, 0; ld t1, 16(t1); jr t1` and the 8-byte target (24 bytes, each stub at a 16-byte
   boundary, the cache flushed after writing it); a call through the stub's cell loads its target word at 16;
   tierhot keeps ft0-ft11 and fa0-fa7 around the call.
+- **Inline asm:** assembled in process by `tools/qbe-as` as on x86-64; one with `.cfi_*` goes to `cc`.
 - **Exceptions:** the test after a call with a landing pad reads this thread's flag at `tp + off` (`lui`, `add tp`,
   `ld`; TLS variant I: initial-exec data at one offset from tp in every thread, 0 included).
 - **Frame records** (`__pathb_retaddr`, `__pathb_frameaddr` callers): in s0, MIR's frame pointer, which is sljit's
@@ -1121,7 +1148,7 @@ AArch64 Linux, LP64 with AAPCS64, tried under qemu-user (`qemu-aarch64`) with Ub
 - **Code cache:** ABS64, SELF64 and MOVW64 (`qarch_relsize`, `qarch_patchcall`: the four `movz`/`movk` immediates).
   The whole image loads as on x86-64, sljit's and tiered code included.
 - **GDB:** `EM_AARCH64` objects; MIR's prologue for GDB ends at `mov x29, sp` after the `str x29`.
-- **Inline asm:** `R_AARCH64_ABS64`/`32`, `PREL64`/`32`, `CALL26`/`JUMP26` (through a 16-byte stub `ldr x16, 8;
+- **Inline asm:** assembled in process by `tools/qbe-as` as on x86-64. `R_AARCH64_ABS64`/`32`, `PREL64`/`32`, `CALL26`/`JUMP26` (through a 16-byte stub `ldr x16, 8;
   br x16` when out of reach), `CONDBR19`, `TSTBR14`, `LD_PREL_LO19`, `ADR_PREL_LO21`, `ADR_PREL_PG_HI21` with the
   `ADD_ABS_LO12_NC` and `LDST*_ABS_LO12_NC` ones, `MOVW_UABS_G0..G3`, and the GOT ones (`ADR_GOT_PAGE`,
   `LD64_GOT_LO12_NC`) through slots of their own.
@@ -1161,6 +1188,7 @@ AArch64 Linux, LP64 with AAPCS64, tried under qemu-user (`qemu-aarch64`) with Ub
 | `sljit.sh --cases` | 96 and 96 (`--eager`) passed; 94 with every function sljit's (`vararg1`, `vararg2` left to MIR: `tests/qbe-mir/sljit/refused-aarch64`); `frame_chain.ssa` with some functions MIR's ok; exceptions (and dynamic allocs) ok, also from the code cache; the kernels agree with MIR; `cases.sh --sljit` as `cases.sh` |
 | `tierup.sh` | ok (QBE's tests at 1 and 2, kernels, exceptions, landing pads; 1, 5 and 100 threads; in the background too) |
 | `cases.sh` (Path B's arm64 IL) | 71 ok, 6 failed, 1 skipped, 1 x86-only (`cpu_supports`): x86-64's 5 known failures (nfcxx's step) and `eh_exception_ptr` (below); the frame and return address cases pass |
+| `asm.sh` | 8 passed, 0 failed |
 | `lex-boundary.sh` | ok |
 
 **Not done:**

@@ -591,6 +591,16 @@ VALUE rb_proc_call(VALUE proc, VALUE args);
 VALUE rb_proc_call_with_block(VALUE proc, int argc, const VALUE *argv, VALUE passed);
 VALUE rb_obj_is_proc(VALUE v);
 VALUE rb_obj_is_method(VALUE v);
+#define NUM2TIMET(v) ((time_t)NUM2LL(v))
+#define TIMET2NUM(v) LL2NUM((long long)(v))
+VALUE rb_call_super_kw(int argc, const VALUE *argv, int kw_splat);
+VALUE rb_mod_ancestors(VALUE mod);
+VALUE rb_obj_method(VALUE obj, VALUE mid);
+void rb_gc_adjust_memory_usage(ssize_t diff);
+enum { RUBY_IO_READABLE = 1, RUBY_IO_PRIORITY = 2, RUBY_IO_WRITABLE = 4 };
+#define RUBY_IO_TIMEOUT_DEFAULT Qnil
+VALUE rb_io_wait(VALUE io, VALUE events, VALUE timeout);
+extern VALUE rb_mWaitReadable, rb_mWaitWritable, rb_eIOTimeoutError;
 #define RB_BLOCK_CALL_FUNC_ARGLIST(yielded_arg, callback_arg) VALUE yielded_arg, VALUE callback_arg, int argc, const VALUE *argv, VALUE blockarg
 typedef VALUE rb_block_call_func(RB_BLOCK_CALL_FUNC_ARGLIST(yielded_arg, callback_arg));
 typedef rb_block_call_func *rb_block_call_func_t;
@@ -647,6 +657,10 @@ void rb_exc_raise(VALUE exc) __attribute__((noreturn));
 void rb_fatal(const char *fmt, ...) __attribute__((noreturn));
 void rb_bug(const char *fmt, ...) __attribute__((noreturn));
 void rb_notimplement(void) __attribute__((noreturn));
+VALUE rb_syserr_new(int err, const char *msg);
+int rb_during_gc(void);
+void rb_io_check_readable(VALUE io);
+void rb_io_check_writable(VALUE io);
 void rb_sys_fail(const char *msg) __attribute__((noreturn));
 void rb_sys_fail_str(VALUE msg) __attribute__((noreturn));
 void rb_syserr_fail(int err, const char *msg) __attribute__((noreturn));
@@ -872,6 +886,7 @@ void rb_hash_foreach(VALUE hash, int (*func)(VALUE key, VALUE val, VALUE arg), V
 #define RHASH_EMPTY_P(h) (RHASH_SIZE(h) == 0)
 #define RHASH_TBL(h) rb_cx_no_tbl(h)
 #define RHASH_IFNONE(h) rb_cx_hash_ifnone(h)
+#define RHASH_SET_IFNONE(h, v) rb_hash_set_ifnone((h), (v))
 VALUE rb_cx_hash_ifnone(VALUE h);
 void *rb_cx_no_tbl(VALUE h) __attribute__((noreturn));
 

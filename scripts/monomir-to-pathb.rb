@@ -4295,11 +4295,12 @@ MONOMIR_RE_FN_EXTERN = /^fn ([^\n]+?) = ([^\n]*?);\n/
 MONOMIR_RE_LET_REF = /^\tlet \S+: (&[^\n;]+);$/
 MONOMIR_RE_FN_PARAMS = /^fn \S+?\((.*?)\)\s*:/
 MONOMIR_RE_FN_LINE = /^fn .+$/
+MONOMIR_RE_FN_SIG = /^fn ([^\s(:]+)\(([^\n]*?)\)/
 
 # A character that no match of the pattern contains except as its last, and after which the pattern matches as at the
 # start of a text: the scan then covers the changed region alone, however far apart the matches are (MonomirMemo.scan).
 MONOMIR_BREAKERS = { MONOMIR_RE_FOREIGN => ";", MONOMIR_RE_FN_EXTERN => "\n", MONOMIR_RE_LET_REF => "\n",
-                     MONOMIR_RE_FN_LINE => "\n" }.freeze
+                     MONOMIR_RE_FN_LINE => "\n", MONOMIR_RE_FN_SIG => "\n" }.freeze
 
 def memo_scan(src, re)
   defined?(MonomirMemo) ? MonomirMemo.scan(src, re, MONOMIR_BREAKERS[re]) : src.scan(re)
@@ -4383,7 +4384,7 @@ end
 
 def monomir_learn(src)
   MonomirMemo.learn(src) do
-    [MONOMIR_RE_FN_PATH, MONOMIR_RE_FN_EXTERN, MONOMIR_RE_FN_LINE].each { |re| memo_scan(src, re) }
+    [MONOMIR_RE_FN_PATH, MONOMIR_RE_FN_EXTERN, MONOMIR_RE_FN_LINE, MONOMIR_RE_FN_SIG].each { |re| memo_scan(src, re) }
     types = {}
     parse_type_records(src, types)
     statics_types = {}
@@ -4617,8 +4618,11 @@ drop_plans = MonomirDrops.plans(functions, types) unless $borrow
 MonomirAlloc.prune(drop_plans, functions) unless $borrow
 forwarders = MonomirScalarize.forwarding_arms(functions, types) unless $borrow
 if defined?(MonomirFunctionCache) && !$borrow && !$lib && !$linkage
-  lowered = MonomirFunctionCache.open(input, [types, $statics_names, $statics_types,
-    $extern_map, fn_path_map, iterator_paths, drop_plans, forwarders, memo_scan(src, MONOMIR_RE_FN_LINE)])
+  fn_sigs = {}
+  memo_scan(src, MONOMIR_RE_FN_SIG).each { |n, p| fn_sigs[n] = p }
+  lowered = MonomirFunctionCache.open(input, [types, $statics_names, $statics_types],
+    { extern_map: $extern_map, fn_path_map: fn_path_map, iterator_paths: iterator_paths,
+      drop_plans: drop_plans, forwarders: forwarders, fn_sigs: fn_sigs })
 end
 leaves = RustLeafCache.new(File.dirname(input)) if defined?(RustLeafCache) && !$borrow && !$lib && !$linkage
 # The assembly cache (MonomirAsmCache): a function whose entry holds is left out of the IR. Its key is sound where the

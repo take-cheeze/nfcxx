@@ -1,0 +1,17 @@
+12 "H" undefined "o" "" 101 NaN "d" 72
+4 8 8 -1 true true true true true
+"World" "Wor" "" "el" "He" "Wor" "World" "HELLO, WORLD" "hello, world"
+"pad" "pad  " "  pad" "x" "ababab" "" "   x" "xaba" "00012"
+a,b,,c a,b a,b,c abc   a,b
+"a+b-c" "a+b+c" "a[b$]c" "aB13c" "bbb"
+"ab1null" 1 0 true true "a12" "3a"
+"Hi" 2 1 3 "tab\there" "q\"uo'te" "it's" "linecontinued"
+7 "本" "語テ" 3 26085 7 "トスキテ語本日"
+4 3 128512 55357 "a|😀|b"
+"hello world!" "3 + 3 = 6" "nested inner 6 done" "multi\nline" "brace 1 and ${escaped} ` tick" ""
+"1,2" "[object Object]" "null undefined true" "ab" true
+"H.É.L.L.O." "àé" 7
+"string" "object" 3 "abcd" "0,1" "abc" "x"
+"a" 3 true true true true
+24 "345" "75" 2.5 NaN true true false
+"a%20b"

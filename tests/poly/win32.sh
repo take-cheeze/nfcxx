@@ -16,11 +16,19 @@
 # (apt-get install g++-mingw-w64-x86-64-posix g++-mingw-w64-i686-posix wine64).
 cd "$(dirname "$0")/../.."
 archs=${WIN32_ARCHS:-"x86_64 i686"}
-wine=${WINE:-wine}
-command -v "$wine" >/dev/null || { echo "SKIP poly win32: $wine not found (apt-get install wine64)"; exit 0; }
+# skip WHY: nothing can run. PATHB_WINDOWS_REQUIRE=1 (CI): a missing tool is a failure instead.
+require=0; [ "${PATHB_WINDOWS_REQUIRE:-0}" = 1 ] && require=1
+skip() {
+  [ $require = 1 ] && { echo "FAIL poly win32: $1 (PATHB_WINDOWS_REQUIRE=1)"; exit 1; }
+  echo "SKIP poly win32: $1"; exit 0
+}
+# Ubuntu's wine64 package without wine has no command on PATH
+wine=${WINE:-}
+for w in wine wine64 /usr/lib/wine/wine64; do [ -n "$wine" ] || ! command -v "$w" >/dev/null || wine=$w; done
+command -v "${wine:=wine}" >/dev/null || skip "$wine not found (apt-get install wine64)"
 if [ ! -f build/poly-lua/src/lua.h ]; then
   if [ ! -x build/edg/bin/eccp ] || ! NFCXX_BACKEND=gcc scripts/setup-poly-lua.sh >/dev/null 2>&1 || [ ! -f build/poly-lua/src/lua.h ]; then
-    echo "SKIP poly win32: no Lua source (scripts/setup-poly-lua.sh fetches it from GitHub)"; exit 0
+    skip "no Lua source (scripts/setup-poly-lua.sh fetches it from GitHub)"
   fi
 fi
 src=build/poly-lua/src
@@ -71,7 +79,7 @@ for arch in $archs; do
   command -v $cxx >/dev/null || cxx=$arch-w64-mingw32-g++
   command -v $cc >/dev/null || cc=$arch-w64-mingw32-gcc
   if ! command -v $cxx >/dev/null || ! command -v $cc >/dev/null; then
-    echo "SKIP poly win32 $arch: $arch-w64-mingw32-g++ not found (apt-get install g++-mingw-w64-${arch/_/-}-posix)"; continue
+    echo "SKIP poly win32 $arch: $arch-w64-mingw32-g++ not found (apt-get install g++-mingw-w64-${arch/_/-}-posix)"; fail=$((fail | require)); continue
   fi
   for comp in $compilers; do
     obj=$tmp/$arch-$comp; mkdir -p "$obj"; objs=(); bad=0; tag=$arch
@@ -94,7 +102,7 @@ for arch in $archs; do
         if [ "$arch" != x86_64 ]; then continue; fi
         if [ ! -x build/pathb/cmake/bin/cpfe ] || [ ! -x build/qbe/qbe ] || [ ! -f build/pathb/edg-base/lib_mingw64/predefined_macros.txt ]; then
           echo "SKIP poly win32 $tag: no Path B harness for mingw64 (scripts/setup-pathb.sh with MinGW-w64 installed, scripts/setup-qbe.sh)"
-          continue
+          fail=$((fail | require)); continue
         fi
         if [ $bad = 0 ] && ! pathb_build "$obj"; then bad=1; fi
         if [ $bad = 0 ]; then

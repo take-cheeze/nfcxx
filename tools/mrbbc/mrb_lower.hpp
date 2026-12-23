@@ -182,10 +182,16 @@ struct LowerOptions {
   bool no_rt_direct = false;
   // --no-mul-inline: an Integer * goes to the runtime too; its inline path (four range checks) is the longest of the operators.
   bool no_mul_inline = false;
+  // --compact, --no-compact: the sites are runtime calls instead of inline fast paths (COMPACT in mrb_lower.cpp): a much
+  // smaller output, slower code. -1: on for a program of 20000 bodies or more.
+  int compact = -1;
   // --ivar-slot-hints (with --no-ic --sym-ids): an ivar site in a method of a class passes the name's slot in the class's
   // layout (mrbbc_getiv_s): no scan of the layout, for one more argument at each site (flash). Attribute accessors of a class
   // (attr_reader, attr_writer) pass theirs the same way (accessor_slot).
   bool ivar_slot_hints = false;
+  // --no-ivar-direct: no IVAR_DIRECT (a body's instance variable sites read the slots of self once a guard at its entry has
+  // found self's class in the family of the body's class): every site takes its inline cache
+  bool no_ivar_direct = false;
   // --no-accessor-slot-hints: accessors take the name lookup under --ivar-slot-hints too. Equal accessor bodies of different
   // slots cannot be merged, so this trades a few percent fewer accessor instructions for flash.
   bool no_accessor_slot_hints = false;
@@ -234,6 +240,10 @@ struct LowerOptions {
 // last written by a GETCONST of Kernel in straight-line code, the program never makes or assigns the constant Kernel,
 // and no def, singleton def or alias of the program has the name. Returns the number of calls rewritten.
 std::size_t kernel_calls_as_self_calls(mrb::Module &module);
+
+// Renames the constants of each `class << OBJ` body of an object the enclosing body made (`OBJ = Object.new`) to names of
+// the site's own, which the lowering keeps as Object's: the body, its defs and its blocks read them as before.
+void scope_object_singleton_constants(mrb::Module &module);
 
 // The gems of the build (options.gems, gems_set, without_gems) the module can leave out: taken out together (with the
 // gems that depend on them, which are listed too), they hide no method or class the program can name, so its lowering is

@@ -2,7 +2,7 @@
 # frozen_string_literal: true
 
 # Builds bc2cpp as a self-AOT native executable through mrbbc:
-# mrbc_rb + pure-Ruby Prism + Bc2cppNative (bc2cpp/tools/bc2cpp/native_main.rb),
+# mrbc_rb + pure-Ruby Prism + Bc2cppNative (bc2cpp/tools/bc2cpp/formats.rb and native_main.rb),
 # lowered by mrbbc_lower, assembled by QBE, and linked with the mrbbc runtime + libuv + Prism C parser.
 require 'fileutils'
 require 'optparse'
@@ -16,7 +16,8 @@ module Bc2cppNativeBuild
   def self.build(output: File.join(ROOT, 'build/bc2cpp-native/bc2cpp'), keep: nil)
     Dir.mktmpdir('bc2cpp-native-entry') do |dir|
       entry = File.join(dir, 'bc2cpp_native_entry.rb')
-      File.write(entry, "BC2CPP_DEFAULT_ROOT = #{ROOT.inspect}.freeze\n" + File.read(File.join(HERE, 'native_main.rb')))
+      File.write(entry, "BC2CPP_DEFAULT_ROOT = #{ROOT.inspect}.freeze\n" +
+                        %w[formats.rb native_main.rb].map { |f| File.read(File.join(HERE, f)) }.join)
       MrbcRbNative.build(output: output, keep: keep, main: entry)
     end
   end

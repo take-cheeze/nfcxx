@@ -194,6 +194,20 @@ static int ir_is_aggregate(a_type_ptr t)
   return s->kind == tk_class || s->kind == tk_struct || s->kind == tk_union || s->kind == tk_array;
 }
 
+/* Windows x64 (pathb-dump --target=mingw64, docs/notes/pathb-windows.md): LLP64. The program's `long` prints as `int` (nf_put_unqualified_type
+   in be/nfcxx_be.c), so the `long` this file writes is a 64-bit integer there as on the LP64 targets. */
+static int ir_win64(void)
+{
+  return targ_sizeof_long == 4 && targ_sizeof_pointer == 8;
+}
+
+/* The type of a 64-bit integer (of the size of a register): `long`, or `long long` on Windows x64. */
+static a_type_ptr ir_i64_type(int is_unsigned)
+{
+  if (ir_win64()) return integer_type(is_unsigned ? ik_unsigned_long_long : ik_long_long);
+  return integer_type(is_unsigned ? ik_unsigned_long : ik_long);
+}
+
 static int ir_is_void(a_type_ptr t)
 {
   return t != NULL && skip_typerefs(t)->kind == tk_void;
@@ -281,6 +295,7 @@ static int ir_is_complex_x87(a_type_ptr t)
    st(1)), 0 for any other type. */
 static int ir_x87_kind(a_type_ptr t)
 {
+  if (ir_win64()) return 0; /* Windows x64: a result of 16 or 32 bytes goes through the hidden pointer, like any struct */
   return ir_x87_mem(t) ? 1 : ir_is_complex_x87(t) ? 2 : 0;
 }
 
@@ -326,10 +341,10 @@ static int ir_is_memval(a_type_ptr t)
 }
 
 /* A value that the C calling convention returns as a struct (in registers or through a hidden pointer): an
-   aggregate or a 128-bit integer. Not a long double (its result goes through the x87 thunks). */
+   aggregate or a 128-bit integer. Not a long double (its result goes through the x87 thunks), except on Windows x64. */
 static int ir_is_cabi_agg(a_type_ptr t)
 {
-  return ir_is_aggregate(t) || ir_is_i128(t);
+  return ir_is_aggregate(t) || ir_is_i128(t) || (ir_win64() && ir_is_x87(t));
 }
 
 static int ir_is_integer(a_type_ptr t)
@@ -2961,7 +2976,7 @@ static ir_val ir_x87_const(a_constant_ptr c, a_type_ptr t)
 {
   unsigned long long lo, hi;
   ir_val tmp = ir_temp(t);
-  ir_val up = ir_subobject(tmp.s, 8, integer_type(ik_unsigned_long), 0);
+  ir_val up = ir_subobject(tmp.s, 8, ir_i64_type(1), 0);
   ir_x87_bytes(c, &lo, &hi);
   ir_emit(ir_fmt("(store unsigned_long %s (const unsigned_long %llu))", tmp.s, lo));
   ir_emit(ir_fmt("(store unsigned_long %s (const unsigned_long %llu))", up.s, hi));
@@ -3294,7 +3309,7 @@ static char *ir_i128_ret(const char *rty, const char *name, const char *args)
 static ir_val ir_i128_lit(a_type_ptr t, unsigned long long lo, unsigned long long hi)
 {
   ir_val tmp = ir_temp(t);
-  ir_val up = ir_subobject(tmp.s, 8, integer_type(ik_unsigned_long), 0);
+  ir_val up = ir_subobject(tmp.s, 8, ir_i64_type(1), 0);
   ir_emit(ir_fmt("(store unsigned_long %s (const unsigned_long %llu))", tmp.s, lo));
   ir_emit(ir_fmt("(store unsigned_long %s (const unsigned_long %llu))", up.s, hi));
   return ir_mk_value(tmp.s, t);
@@ -3706,7 +3721,7 @@ static ir_val ir_lval_op(an_expr_node_ptr e)
       ir_note(0, k, 1);
       base = a0->is_lvalue ? ir_lval(a0) : ir_rval(a0);
       idx = ir_rval(a1);
-      if (ir_is_i128(idx.t)) idx = ir_mk_value(ir_i128_count(idx), integer_type(ik_long));
+      if (ir_is_i128(idx.t)) idx = ir_mk_value(ir_i128_count(idx), ir_i64_type(0));
       ir_emit(ir_fmt("(bounds %s %llu)", idx.s, ir_size_of(a0->type) / ir_size_of(e->type)));
       return ir_elem_addr(base.s, idx.s, e->type, vol || base.vol);
     }
@@ -3717,7 +3732,7 @@ static ir_val ir_lval_op(an_expr_node_ptr e)
       if (ir_is_aggregate(a0->type)) base = ir_lval(a0);
       else base = ir_rval(a0);
       idx = ir_rval(a1);
-      if (ir_is_i128(idx.t)) idx = ir_mk_value(ir_i128_count(idx), integer_type(ik_long));
+      if (ir_is_i128(idx.t)) idx = ir_mk_value(ir_i128_count(idx), ir_i64_type(0));
       /* A subscript of array_to_pointer(array N) is checked against N. Pointers carry no length. */
       if (a0->kind == enk_operation && a0->variant.operation.kind == eok_array_to_pointer) {
         an_expr_node_ptr arr = ir_operand(a0, 0);
@@ -4160,6 +4175,10 @@ static ir_val ir_rval_op(an_expr_node_ptr e)
       return ir_mk_void();
     }
     case eok_va_arg:
+      if (ir_win64() && ir_is_obj16(e->type)) { /* the slot holds the address of the caller's copy, as for a struct of this size */
+        ir_val o = ir_vaarg_aggregate(e, ir_valist_addr(a0));
+        return ir_mk_value(o.s, e->type);
+      }
       if (ir_is_i128(e->type)) return ir_gap(e->type, "op va_arg (__int128)", 0, (int)k);
       if (ir_is_f128(e->type)) return ir_gap(e->type, "op va_arg (_Float128): the argument is an SSE register in the C convention", 0, (int)k);
       if (ir_is_x87(e->type)) { /* 16 bytes in the overflow area: a helper reads them with the C compiler's va_arg */
@@ -4280,7 +4299,7 @@ static ir_val ir_rval_op(an_expr_node_ptr e)
         p = i;
         i = t;
       }
-      if (ir_is_i128(i.t)) i = ir_mk_value(ir_i128_count(i), integer_type(ik_long));
+      if (ir_is_i128(i.t)) i = ir_mk_value(ir_i128_count(i), ir_i64_type(0));
       idx = i.s;
       a_type_ptr elem = skip_typerefs(e->type)->variant.pointer.type;
       ir_note(0, k, 1);
@@ -4449,7 +4468,7 @@ static ir_val ir_assign(an_expr_node_ptr e, int want_addr)
       ir_note(0, k, 1);
       return want_addr ? lhs : ir_mk_value(lhs.s, lhs.t);
     }
-    if ((base == eok_padd || base == eok_psubtract) && ir_is_i128(rhs.t)) rhs = ir_mk_value(ir_i128_count(rhs), integer_type(ik_long));
+    if ((base == eok_padd || base == eok_psubtract) && ir_is_i128(rhs.t)) rhs = ir_mk_value(ir_i128_count(rhs), ir_i64_type(0));
     if (base == eok_padd || base == eok_psubtract) {
       char *idx = rhs.s;
       a_type_ptr elem = skip_typerefs(lhs.t)->variant.pointer.type;
@@ -4785,14 +4804,16 @@ static int ir_bit_generic(an_expr_node_ptr e, const char *name, ir_val *out)
 #define IR_LIBM_TYPED(base, single) ((single) ? base "f" : base)
 #endif
 
-/* The result of fpclassify: c holds the host libm's FP_* class. The five class arguments (nan, inf, normal, subnormal, zero)
-   are the program's own values, so when they are not the host's, each class maps to its argument. */
+/* The result of fpclassify: c holds the target libm's FP_* class. The five class arguments (nan, inf, normal, subnormal, zero)
+   are the program's own values, so when they are not the C library's, each class maps to its argument. */
 static char *ir_fpclass_map(an_expr_node_ptr e, char *c)
 {
 #ifdef __APPLE__
   static const long long host[5] = { 1, 2, 4, 5, 3 };
 #else
-  static const long long host[5] = { 0, 1, 4, 3, 2 };
+  static const long long elf[5] = { 0, 1, 4, 3, 2 };
+  static const long long mingw[5] = { 0x100, 0x500, 0x400, 0x4400, 0x4000 };
+  const long long *host = ir_win64() ? mingw : elf;
 #endif
   const char *it = "int";
   long long cv;
@@ -6779,7 +6800,7 @@ static int ir_zero_bytes(const char *base, unsigned long long off, unsigned long
   while (left > 0) {
     unsigned long long w = (wmax >= 8 && o % 8 == 0 && left >= 8) ? 8 : (wmax >= 4 && o % 4 == 0 && left >= 4) ? 4
                            : (wmax >= 2 && o % 2 == 0 && left >= 2) ? 2 : 1;
-    a_type_ptr it = integer_type(w == 8 ? ik_unsigned_long : w == 4 ? ik_unsigned_int : w == 2 ? ik_unsigned_short : ik_unsigned_char);
+    a_type_ptr it = w == 8 ? ir_i64_type(1) : integer_type(w == 4 ? ik_unsigned_int : w == 2 ? ik_unsigned_short : ik_unsigned_char);
     ir_val sub = ir_subobject(base, o, it, 0);
     ir_store(it, sub.s, ir_zero(it), 0);
     o += w;
@@ -7918,6 +7939,27 @@ static void ir_global_init(a_variable_ptr var)
   }
 }
 
+/* Is var a constant that gcc puts in read-only data: const, initialized with a constant, no mutable member? Its COMDAT section on
+   Windows is .rdata$SYM, and GNU ld rejects a copy of the symbol in a .data$SYM section of another object. */
+static int ir_var_is_rodata(a_variable_ptr var)
+{
+  an_init_kind kind;
+  an_initializer_ptr init;
+  a_type_ptr t = var->type;
+  int is_const = 0;
+  get_variable_initializer(var, (a_scope_ptr)NULL, &kind, &init);
+  if (kind != (an_init_kind)initk_static) return 0;
+  for (;;) {
+    if (get_type_qualifiers(t) & TQ_VOLATILE) return 0;
+    if (get_type_qualifiers(t) & TQ_CONST) is_const = 1;
+    t = skip_typerefs(t);
+    if (t->kind != tk_array) break;
+    t = t->variant.array.element_type;
+  }
+  if ((t->kind == tk_class || t->kind == tk_struct || t->kind == tk_union) && t->variant.class_struct_union.any_mutable_member) return 0;
+  return is_const;
+}
+
 /* Print the (global ...) entry of var into the module output. The entry is built in its own buffer, because
    printing the initializer can print other globals (address constants) and string data first. */
 static void ir_global_print(a_variable_ptr var, const char *name)
@@ -7934,6 +7976,7 @@ static void ir_global_print(a_variable_ptr var, const char *name)
   if (var->storage_class == sc_static) fputs(" (static)", nf_out);
   else if (var->comdat_group != NULL) fputs(" (weak)", nf_out); /* EDG: COMDAT, which c_gen_be.c writes as __weak__ */
   else if (var->is_weak || ir_force_weak) fputs(var->storage_class == sc_extern ? " (weak)" : " (weak attr)", nf_out); /* __attribute__((weak)): declaration / definition */
+  if (ir_win64() && var->comdat_group != NULL && var->storage_class != sc_static && ir_var_is_rodata(var)) fputs(" (rodata)", nf_out);
   if (ir_var_is_thread(var)) fputs(" (thread)", nf_out); /* __thread / thread_local: one copy per thread */
 #if GNU_EXTENSIONS_ALLOWED || MICROSOFT_EXTENSIONS_ALLOWED
   /* __attribute__((section("S"))): the global goes into section S, read-only (ro) when it is const. */
@@ -9796,7 +9839,7 @@ static void ir_function(a_routine_ptr rout)
     ir_sret = ir_newreg();
     ir_abi_note(ret);
     fprintf(nf_out, " (sret %s ", ir_sret);
-    if (ir_is_i128(ret) || ir_is_sseobj(ret)) fputs(ir_abi_ty(ret), nf_out);
+    if (ir_is_i128(ret) || ir_is_sseobj(ret) || (ir_win64() && ir_x87_mem(ret))) fputs(ir_abi_ty(ret), nf_out);
     else nf_put_type(ret);
     fputc(')', nf_out);
   }
@@ -10004,6 +10047,9 @@ static void ir_function(a_routine_ptr rout)
   /* An explicit instantiation (template void f<16>(...);) is the one definition the program has for that instance: a
      strong symbol that is a root of pruning, as a plain function is. Its implicit instances in other units stay weak. */
   else if (rout->explicit_instantiation) ;
+  /* Windows x64: libstdc++.a defines std::type_info::operator== as an ordinary symbol, which GNU ld rejects next to the COMDAT copy
+     that C++23's inline definition makes (as with MinGW gcc 13 at -O0; later headers say always_inline). It is local to the unit. */
+  else if (ir_win64() && ir_rout_sym(rout) != NULL && strcmp(ir_rout_sym(rout), "_ZNKSt9type_infoeqERKS_") == 0) fputs("\n  (static)", nf_out);
   else if (rout->use_comdat || rout->suppress_inline_body) fputs("\n  (weak)", nf_out); /* EDG: COMDAT (inline, template), written as __weak__ by c_gen_be.c */
   /* An implicit instance of a function template is one of the copies of its COMDAT group: weak, as the C back end writes it.
      EDG does not always flag these as COMDAT. */
@@ -10070,7 +10116,14 @@ static void ir_function(a_routine_ptr rout)
 static void ir_tls_init_alias(a_routine_ptr rout, a_scope_ptr scope)
 {
   a_routine_ptr r, tls_init = NULL;
+  a_variable_ptr v;
+  int comdat = rout->use_comdat, weak = rout->is_weak;
   if (rout->storage_class == sc_extern) return;
+  for (v = scope->variables; v != NULL; v = v->next) {
+    if (!ir_var_is_thread(v) || v->init_routine.thread.init_routine != rout) continue;
+    if (v->comdat_group != NULL) comdat = 1;
+    weak = v->is_weak;
+  }
   for (r = scope->routines; r != NULL; r = r->next) {
     if (r->is_tls_init_routine && r->function_def_number != NULL_function_def_number) tls_init = r;
   }
@@ -10079,7 +10132,11 @@ static void ir_tls_init_alias(a_routine_ptr rout, a_scope_ptr scope)
   nf_put_quoted_name(ir_rout_name(rout));
   fputs("\n  (ret void)\n  (params)", nf_out);
   if (rout->storage_class == sc_static) fputs("\n  (static)", nf_out);
-  else if (rout->is_weak || rout->use_comdat) fputs("\n  (weak)", nf_out);
+  /* An inline or template variable: every unit that uses it defines the routine. Otherwise this unit alone defines it, for the
+     units that declare the variable extern (their weak reference would stay null): an ordinary symbol, as gcc's, though EDG
+     marks it weak (it is weak only when the variable is). */
+  else if (comdat) fputs("\n  (weak)", nf_out);
+  else if (weak) fputs("\n  (weak attr)", nf_out);
   if (tls_init != NULL) fprintf(nf_out, "\n  (eval (call void &\"%s\"))", ir_rout_name(tls_init));
   fputs("\n  (return))\n", nf_out);
   ir_buf_end(&ir_out_funcs);

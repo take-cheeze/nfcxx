@@ -1,0 +1,1 @@
+- mrbbc has `ObjectSpace.each_object` of a program or gem class or module (with or without a block); a builtin class or no argument raises NotImplementedError.

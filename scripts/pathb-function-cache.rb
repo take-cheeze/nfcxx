@@ -35,6 +35,7 @@ class PathbFunctionCache
     @paths = {}
     @hits = {}
     @cached = {}
+    @summaries = {}
     @original = {}
     FileUtils.mkdir_p(dir)
     reduced = text.gsub(FUNCTION) do |body|
@@ -45,9 +46,13 @@ class PathbFunctionCache
       next body unless pair
 
       @cached[name] = pair.last
-      sx(pair.first)
+      @summaries[name] = pair.first
+      "(function #{name})"
     end
-    yield reduced
+    forms = yield reduced
+    return forms if @summaries.empty? || !forms.is_a?(Array)
+
+    forms.map { |f| head(f) == "function" && @summaries[f[1].raw] || f }
   rescue SystemCallError
     yield text
   end
@@ -208,13 +213,15 @@ module PathbCachedEmission
                     :none
                   end
     local_nothrow = syms.select { |n| nothrow.key?(n) || nothrow.key?(Qbe.symbol(%("#{n}"))) }
-    extra_link = ctx[:link].reject { |k, _| k == :funcs || k == :asm_texts || k == :ubfiles }
-    Digest::SHA256.hexdigest(Marshal.dump([form, local_refs, local_funcs, local_nothrow, extra_link, ctx[:abi]]))
+    Digest::SHA256.hexdigest(Marshal.dump([form, local_refs, local_funcs, local_nothrow, @extra_link_digest, @abi_digest]))
   end
 
   def emission_directory(ctx)
     inputs = [@emission_version, module_has_data, got_extern, pic, no_pie, trap_checks, xadd, cmpxchg, jtab]
     version = Digest::SHA256.hexdigest(Marshal.dump(inputs))
+    @abi_digest = Digest::SHA256.digest(Marshal.dump(ctx[:abi]))
+    extra_link = ctx[:link].reject { |k, _| k == :funcs || k == :asm_texts || k == :ubfiles }
+    @extra_link_digest = Digest::SHA256.digest(Marshal.dump(extra_link))
     dir = File.join(ENV.fetch("NFCXX_CACHE"), "mrustc", "emission", version)
     FileUtils.mkdir_p(dir)
     dir

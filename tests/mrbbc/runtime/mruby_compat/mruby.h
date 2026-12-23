@@ -122,14 +122,20 @@ static inline mrb_value mrb_symbol_value(mrb_sym s) { mrb_value v; mrbbc_sym(&v,
 /* SYM_MEMO: the id of a runtime symbol, by its runtime index (the table only grows, so an index names one symbol for the
  * run). nfcx_intern compares every presym name, and natives convert the same few symbols over and over (Hash keys, fields). */
 struct nfcx_sym_memo { long index; mrb_sym sym; };
-inline nfcx_sym_memo nfcx_sym_memos[32];
+/* (two entries a set: a native that takes two symbols of one set a frame would otherwise find neither) */
+inline nfcx_sym_memo nfcx_sym_memos[32][2];
+inline unsigned char nfcx_sym_memo_next[32];
 inline mrb_sym mrb_symbol(mrb_value v) {
   long i = mrbbc_sym_index(&v);
-  nfcx_sym_memo &m = nfcx_sym_memos[(unsigned long)i & 31];
-  if (m.sym != 0 && m.index == i) return m.sym;
+  const unsigned set = (unsigned)((unsigned long)i * 2654435761ul >> 16) & 31;
+  nfcx_sym_memo *m = nfcx_sym_memos[set];
+  if (m[0].sym != 0 && m[0].index == i) return m[0].sym;
+  if (m[1].sym != 0 && m[1].index == i) return m[1].sym;
   mrb_sym s = nfcx_intern(mrbbc_sym_name(i));
-  m.index = i;
-  m.sym = s;
+  m += nfcx_sym_memo_next[set];
+  nfcx_sym_memo_next[set] ^= 1;
+  m->index = i;
+  m->sym = s;
   return s;
 }
 static inline int mrb_symbol_p(mrb_value v) { return mrbbc_tag(&v) == MRBBC_SYM; }
@@ -273,10 +279,8 @@ static inline RClass *mrb_class_real(RClass *c) { return c; }
  * object's own variable */
 static inline mrb_value nfcx_iv_get(mrb_state *M, mrb_value obj, const char *name);
 static inline void nfcx_iv_set(mrb_state *M, mrb_value obj, const char *name, mrb_value v);
-static inline mrb_value mrb_iv_get(mrb_state *M, mrb_value obj, mrb_sym sym) { return nfcx_iv_get(M, obj, nfcx_sym_name(sym)); }
-static inline void mrb_iv_set(mrb_state *M, mrb_value obj, mrb_sym sym, mrb_value v) {
-  nfcx_iv_set(M, obj, nfcx_sym_name(sym), v);
-}
+static inline mrb_value mrb_iv_get(mrb_state *M, mrb_value obj, mrb_sym sym);
+static inline void mrb_iv_set(mrb_state *M, mrb_value obj, mrb_sym sym, mrb_value v);
 
 /* an object of class c (the type is mruby's MRB_TT_OBJECT) */
 inline RObject *mrb_obj_alloc(mrb_state *M, int type, RClass *c) {
@@ -445,8 +449,8 @@ static inline mrb_value mrb_iv_get(mrb_state *M, RObject *obj, mrb_sym sym) { re
 static inline mrb_value mrb_obj_iv_get(mrb_state *M, RObject *obj, mrb_sym sym) { return mrb_iv_get(M, obj->v, sym); }
 static inline mrb_value mrb_obj_value(const RObject *o) { return o->v; }
 static inline int mrb_obj_respond_to_sym(mrb_state *M, mrb_value obj, mrb_sym sym) { (void)M; return mrbbc_responds(&obj, nfcx_sym_name(sym)); }
-/* whether c's instances have the method: a program or native method of c or an ancestor (method_defined?'s answer); a
- * builtin class has none */
+/* whether c's instances have the method: a program or native method of c or an ancestor, of any visibility (mruby's
+ * answer: method_defined?'s or private_method_defined?'s); a builtin class has Object's only */
 static inline int mrb_obj_respond_to(mrb_state *M, RClass *c, mrb_sym sym) {
   mrb_value cv, name, ans;
   (void)M;
@@ -455,6 +459,7 @@ static inline int mrb_obj_respond_to(mrb_state *M, RClass *c, mrb_sym sym) {
   if (mrbbc_tag(&cv) != MRBBC_CLS) return 0;
   mrbbc_sym(&name, nfcx_sym_name(sym));
   mrbbc_mod_query(&ans, &cv, &name, 1, &name, MRBBC_S_METHOD_DEFINED);
+  if (mrbbc_tag(&ans) != MRBBC_TRUE) mrbbc_mod_query(&ans, &cv, &name, 1, &name, MRBBC_S_PRIVATE_METHOD_DEFINED);
   return mrbbc_tag(&ans) == MRBBC_TRUE;
 }
 static inline mrb_value mrb_class_path(mrb_state *M, RClass *c) { return mrb_str_new(M, c->name, (mrb_int)strlen(c->name)); }

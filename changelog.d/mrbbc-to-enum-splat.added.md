@@ -1,0 +1,1 @@
+- mrbbc lowers `to_enum` and `enum_for` with a splat of arguments (`to_enum(__callee__, key, *args, **kwargs)`).

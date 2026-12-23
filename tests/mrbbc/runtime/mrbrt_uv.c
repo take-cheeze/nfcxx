@@ -747,3 +747,83 @@ int mrbbc_uv_exec(const MrbbcUvChildOpts *opts) { (void)opts; return UV_ENOSYS; 
 int mrbbc_uv_dup(int fd) { (void)fd; return UV_ENOSYS; }
 int mrbbc_uv_dup2(int oldfd, int newfd) { (void)oldfd; (void)newfd; return UV_ENOSYS; }
 #endif
+
+#include <netdb.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <stdio.h>
+#include <sys/socket.h>
+
+int mrbbc_uv_resolve(const char *host, char ips[MRBBC_UV_ADDRS][MRBBC_UV_ADDR]) {
+  struct addrinfo hints, *list, *a;
+  int n = 0;
+  memset(&hints, 0, sizeof hints);
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  if (getaddrinfo(host, NULL, &hints, &list) != 0) return -1;
+  for (a = list; a != NULL && n < MRBBC_UV_ADDRS; a = a->ai_next)
+    if (getnameinfo(a->ai_addr, a->ai_addrlen, ips[n], MRBBC_UV_ADDR, NULL, 0, NI_NUMERICHOST) == 0) n++;
+  freeaddrinfo(list);
+  return n;
+}
+
+int mrbbc_uv_wait(int fd, int writing, double timeout) {
+  struct pollfd p;
+  int r, ms = timeout < 0 ? -1 : timeout > 2000000 ? 2000000000 : (int)(timeout * 1000 + 0.999);
+  p.fd = fd;
+  p.events = writing ? POLLOUT : POLLIN;
+  do r = poll(&p, 1, ms);
+  while (r < 0 && errno == EINTR);
+  return r < 0 ? -errno : r > 0;
+}
+
+int mrbbc_uv_tcp_connect(const char *ip, int port, double timeout) {
+  struct addrinfo hints, *a;
+  char service[16];
+  int fd, err = 0, r;
+  socklen_t len = sizeof err;
+  memset(&hints, 0, sizeof hints);
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = AI_NUMERICHOST;
+  snprintf(service, sizeof service, "%d", port);
+  if (getaddrinfo(ip, service, &hints, &a) != 0) return -EINVAL;
+  fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+  if (fd < 0 || fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0)
+    err = errno;
+  else if (connect(fd, a->ai_addr, a->ai_addrlen) < 0) {
+    if (errno != EINPROGRESS) {
+      err = errno;
+    } else {
+      r = mrbbc_uv_wait(fd, 1, timeout);
+      if (r <= 0) err = r == 0 ? ETIMEDOUT : -r;
+      else if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0) err = errno;
+    }
+  }
+  freeaddrinfo(a);
+  if (err == 0) return fd;
+  if (fd >= 0) close(fd);
+  return -err;
+}
+
+long mrbbc_uv_recv(int fd, char *data, long size) {
+  ssize_t n;
+  do n = recv(fd, data, (size_t)size, 0);
+  while (n < 0 && errno == EINTR);
+  return n < 0 ? -(errno == EWOULDBLOCK ? EAGAIN : errno) : (long)n;
+}
+
+long mrbbc_uv_send(int fd, const char *data, long size) {
+  ssize_t n;
+#ifdef MSG_NOSIGNAL
+  int flags = MSG_NOSIGNAL; /* a closed peer is EPIPE, not a signal */
+#else
+  int flags = 0;
+#endif
+  do n = send(fd, data, (size_t)size, flags);
+  while (n < 0 && errno == EINTR);
+  return n < 0 ? -(errno == EWOULDBLOCK ? EAGAIN : errno) : (long)n;
+}
+
+int mrbbc_uv_setsockopt(int fd, int level, int option, int value) {
+  return setsockopt(fd, level, option, &value, sizeof value) == 0 ? 0 : -errno;
+}

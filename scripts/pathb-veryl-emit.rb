@@ -13,8 +13,15 @@
 # most N, and --lanes=ARRAY=N makes the port of ARRAY N elements wide (N a power of two that divides its depth). A pipeline
 # can then use up to N elements an iteration if they are in one row, elements r*N to r*N+N-1, and at a constant distance
 # from each other. A group that is not in one row raises o_error, as an index outside the array does.
+# A pipelined loop that is all another loop does between two pure parts becomes one loop with it (--no-flatten: not), so
+# that a nest runs one innermost iteration a cycle without draining in between: what followed the inner loop is done in
+# its last iteration, and a load or store there only then. Several accesses to one memory there are in different stages of
+# the pipeline; the inner loop then has to run a known number of times that is more than the stages between them.
+# The first line of the output has a floor for the cycles of a run: every load and store takes its memory's port for a
+# cycle, so the memory with the most rows accessed gives it. It is counted by running the function's control flow, with
+# --assume=ARG=N,... for scalar arguments; there is none if a branch depends on anything else.
 #   scripts/pathb-veryl-emit.rb --top=NAME --depth=N[,ARRAY=N...] [--module=NAME] [--no-pipeline] [--mult-registers=N]
-#     [--unroll=N] [--lanes=ARRAY=N,...] FILE.ir > kernel.veryl
+#     [--unroll=N] [--lanes=ARRAY=N,...] [--no-flatten] [--assume=ARG=N,...] FILE.ir > kernel.veryl
 require "rbconfig"
 
 def refuse(why)
@@ -26,11 +33,12 @@ opts = {}
 file = nil
 ARGV.each do |arg|
   if arg == "--no-pipeline" then opts["no-pipeline"] = true
-  elsif arg =~ /\A--(top|depth|module|mult-registers|unroll|lanes)=(.+)\z/ then opts[$1] = $2
+  elsif arg == "--no-flatten" then opts["no-flatten"] = true
+  elsif arg =~ /\A--(top|depth|module|mult-registers|unroll|lanes|assume|keep)=(.+)\z/ then opts[$1] = $2
   else file = arg
   end
 end
-abort "usage: pathb-veryl-emit.rb --top=NAME --depth=N [--module=NAME] [--no-pipeline] [--mult-registers=0|1|2] [--unroll=N] [--lanes=ARRAY=N,...] FILE.ir" unless file && opts["top"] && opts["depth"]
+abort "usage: pathb-veryl-emit.rb --top=NAME --depth=N [--module=NAME] [--no-pipeline] [--mult-registers=0|1|2] [--unroll=N] [--lanes=ARRAY=N,...] [--no-flatten] [--assume=ARG=N,...] FILE.ir" unless file && opts["top"] && opts["depth"]
 mult_registers = Integer(opts.fetch("mult-registers", "2"))
 abort "--mult-registers is 0, 1 or 2" unless (0..2).cover?(mult_registers)
 default_depth = nil
@@ -44,6 +52,8 @@ abort "--depth must be at least 2" if [default_depth, *depth_of.values].compact.
 lanes_of = opts.fetch("lanes", "").split(",").to_h { |part| part =~ /\A(\w+)=(\d+)\z/ ? [$1, $2.to_i] : abort("--lanes is ARRAY=N,...") }
 abort "--lanes: a power of two, at least 2" unless lanes_of.values.all? { |n| n >= 2 && n & (n - 1) == 0 }
 unroll = Integer(opts.fetch("unroll", "0"))
+assumed = opts.fetch("assume", "").split(",").to_h { |part| part =~ /\A(\w+)=(-?\d+)\z/ ? [$1, $2.to_i] : abort("--assume is ARG=N,...") }
+kept = opts.fetch("keep", "").split(",") # --keep=LABEL,..., which this script gives itself: loops not to flatten
 
 text = IO.popen([RbConfig.ruby, "#{__dir__}/pathb-ssa.rb", file], &:read)
 abort "pathb-veryl-emit: pathb-ssa.rb failed" unless $?.success?
@@ -167,9 +177,9 @@ constant = ->(o) { o.is_a?(Array) && o[0] == "const" }
 number_of = ->(o) { o[2] == "true" ? 1 : o[2] == "false" ? 0 : Integer(o[2]) }
 substitute = ->(x, env) { x.is_a?(Array) ? x.map { |y| substitute.call(y, env) } : env.fetch(x, x) }
 
-# --unroll: a loop whose condition is known in every iteration becomes its iterations one after another.
+# The floor: run the function with every loaded value unknown and count the accesses to each memory.
 FOLD = { "wadd" => :+, "wsub" => :-, "wmul" => :*, "and" => :&, "or" => :|, "xor" => :^, "eq" => :==, "ne" => :!=,
-         "lt.s" => :<, "lt.u" => :<, "le.s" => :<=, "le.u" => :<= }.freeze
+         "lt.s" => :<, "lt.u" => :<, "le.s" => :<=, "le.u" => :<=, "cshl" => :<<, "cshr" => :>> }.freeze
 # The value of a "let", if that takes no hardware: a constant or another value.
 fold = lambda do |type, rv|
   next rv if rv.is_a?(String) || constant.call(rv)
@@ -185,10 +195,80 @@ fold = lambda do |type, rv|
   elsif op == "wadd" && constant.call(a) && number_of.call(a) == 0 then b
   elsif op == "iconv" && constant.call(a) then as_type.call(number_of.call(a))
   elsif FOLD[op] && constant.call(a) && constant.call(b)
-    v = number_of.call(a).send(FOLD[op], number_of.call(b))
+    x, y = number_of.call(a), number_of.call(b)
+    w = int_type.call(rv[1])[0]
+    x, y = x & ((1 << w) - 1), y & ((1 << w) - 1) if op.end_with?(".u")
+    next if op.start_with?("csh") && !(0...w).cover?(y) # not this script's to decide
+    v = x.send(FOLD[op], y)
     as_type.call(v == true ? 1 : v == false ? 0 : v)
   end
 end
+floor = begin
+  known = scalars.to_h { |name, _| ["i_#{name}", assumed[name]] }
+  env = values.to_h { |reg, (name, _)| [reg, known[name]] }
+  based = pointers.keys.to_h { |reg| [reg, reg] }
+  counts = Hash.new(0)
+  wrap = lambda do |type, v|
+    next (v == true || (v != false && v != 0)) ? 1 : 0 if strip.call(type) == "bool"
+    v = v == true ? 1 : v == false ? 0 : v
+    w, signed = int_type.call(type)
+    v &= (1 << w) - 1
+    signed && v[w - 1] == 1 ? v - (1 << w) : v
+  end
+  value = ->(o) { constant.call(o) ? number_of.call(o) : env[o] }
+  at = blocks.keys.first
+  from = nil
+  steps = 0
+  catch(:unknown) do
+    loop do
+      instrs = blocks.fetch(at)
+      throw :unknown if (steps += instrs.size) > 5_000_000
+      instrs.select { |i| i[0] == "phi" }.map { |i| [i, value.call(i.drop(3).find { |x| x[0] == from }[1])] }.each do |i, v|
+        env[i[1]] = v && wrap.call(i[2], v)
+      end
+      instrs.each do |i|
+        case i[0]
+        when "let"
+          type, rv = i[2], i[3]
+          op, of, a, b = rv.is_a?(Array) ? rv : nil
+          if strip.call(type).is_a?(Array) # a pointer
+            based[i[1]] = based[rv.is_a?(String) ? rv : rv[op == "index" ? 1 : 2]]
+            next
+          end
+          if op == "load"
+            throw :unknown unless based[a]
+            counts[based[a]] += 1
+            next env[i[1]] = nil
+          end
+          x, y = value.call(rv.is_a?(String) || op == "const" ? rv : a), (value.call(b) if b)
+          unsigned = ->(v) { v & ((1 << int_type.call(of)[0]) - 1) }
+          result = if rv.is_a?(String) || op == "const" || op == "iconv" then x
+                   elsif op == "select" then (c = value.call(rv[1])) && value.call(c == 1 ? rv[2] : rv[3])
+                   elsif x.nil? || (b && y.nil?) then nil
+                   elsif op == "not" then ~x
+                   elsif op == "wneg" then -x
+                   elsif op.end_with?(".u") then unsigned.call(x).send(FOLD.fetch(op), unsigned.call(y))
+                   elsif FOLD[op] then x.send(FOLD[op], y)
+                   end
+          env[i[1]] = result.nil? ? nil : wrap.call(type, result)
+        when "store"
+          throw :unknown unless based[i[2]]
+          counts[based[i[2]]] += 1
+        when "br" then from, at = at, i[1]
+        when "condbr"
+          c = value.call(i[1])
+          throw :unknown if c.nil?
+          from, at = at, i[c == 1 ? 2 : 3]
+        when "ret"
+          rows = counts.map { |reg, n| [pointers[reg][0], n, (n + lanes[pointers[reg][0]] - 1) / lanes[pointers[reg][0]]] }
+          throw :unknown, rows.max_by { |_, _, cycles| cycles } || ["", 0, 0]
+        end
+      end
+    end
+  end
+end
+
+# --unroll: a loop whose condition is known in every iteration becomes its iterations one after another.
 copies = 0
 if unroll > 0
   pred_count = count_preds.call
@@ -272,6 +352,186 @@ if unroll > 0
       blocks[at][place, 1] = [*added, ["let", total, phi[2], [*let[3][0, 2], phi[1], terms[0]]]]
     end
   end
+end
+
+# Flattening. The loop at `head` is all that the loop at `outer` does, between parts that only compute (and store, after
+# it), and runs at least once each time. Then `outer` becomes the one loop: an iteration is an inner one, and when that was
+# the inner loop's last it also does what followed it, steps the outer values and starts the inner ones again.
+flattened = []
+guard_of = {} # load => the value that says whether its iteration does it
+period = {}   # such a value => it holds in one iteration of this many, if that is known
+unless opts["no-pipeline"] || opts["no-flatten"]
+  based = pointers.keys.to_h { |reg| [reg, reg] }
+  blocks.each_value { |instrs| instrs.each { |i| based[i[1]] = based[i[3][1]] if i[0] == "let" && i[3][0] == "index" } }
+  marker = ->(i) { %w[loc likely unlikely].include?(i[0]) }
+  pure = ->(i) { marker.call(i) || (i[0] == "let" && i[3][0] != "load") }
+  step = lambda do
+    pred_count = count_preds.call
+    preds = Hash.new { |h, k| h[k] = [] }
+    blocks.each_key { |l| successors.call(l).each { |to| preds[to] << l } }
+    straight = ->(l) { pred_count[l] == 1 && blocks[l].last[0] == "br" && blocks[l].none? { |i| i[0] == "phi" } }
+    path_from = lambda do |l, stop|
+      path = []
+      while l != stop && straight.call(l) && !path.include?(l)
+        path << l
+        l = blocks[l].last[1]
+      end
+      [path, l]
+    end
+    blocks.keys.any? do |head|
+      chain, exit_to, negate = loop_at.call(head, pred_count)
+      next false unless chain
+      after, outer = path_from.call(exit_to, head)
+      oterm = blocks[outer].last
+      next false if after.empty? || outer == head || oterm[0] != "condbr" || oterm[2] == oterm[3] || kept.include?(outer)
+      before = [oterm[2], oterm[3]].map { |to| path_from.call(to, head) }.find { |_, to| to == head }&.first
+      next false unless before
+      entry, latch = before.last || outer, after.last
+      next false unless preds[head].sort == [entry, chain.last].sort && preds[outer].include?(latch)
+      ophis, olets = blocks[outer][0...-1].partition { |i| i[0] == "phi" }
+      iphis, ilets = blocks[head][0...-1].partition { |i| i[0] == "phi" }
+      pre, body, post = [before, chain, after].map { |ls| ls.flat_map { |l| blocks[l][0...-1] } }
+      next false unless (olets + ilets + pre).all?(&pure)
+      next false unless iphis.all? { |i| i.size == 5 } && ophis.all? { |i| i.drop(3).count { |x| x[0] == latch } == 1 }
+      inits = iphis.to_h { |i| [i[1], i.drop(3).find { |x| x[0] == entry }[1]] }
+      carried = ophis.map { |i| i[1] } # an inner value may start as one of the outer loop's
+      next false unless inits.values.all? { |o| constant.call(o) || carried.include?(o) }
+      # What is known in the outer loop's body: a counter from a constant up to a constant is between them.
+      made = (olets + after.flat_map { |l| blocks[l] }).select { |i| i[0] == "let" }.to_h { |i| [i[1], i[3]] }
+      between = ophis.filter_map do |i|
+        from = i.drop(3).reject { |x| x[0] == latch }.map { |x| x[1] }
+        to, test = made[i.drop(3).find { |x| x[0] == latch }[1]], made[oterm[1]]
+        next unless from.all?(&constant) && to.is_a?(Array) && to[0] == "wadd" && to[2] == i[1] && constant.call(to[3]) && number_of.call(to[3]) > 0
+        next unless test.is_a?(Array) && test[0] == "lt.s" && test[2] == i[1] && constant.call(test[3]) && oterm[2] == (before.first || head)
+        [i[1], [from.map(&number_of).min, number_of.call(test[3]) - 1]]
+      end.to_h
+      range = ->(o) { constant.call(o) ? [number_of.call(o)] * 2 : between[o] }
+      decide = lambda do |type, rv|
+        known = fold.call(type, rv)
+        next known if known
+        if rv[0] == "select" && constant.call(rv[1]) then rv[number_of.call(rv[1]) == 1 ? 2 : 3]
+        elsif %w[lt.s le.s].include?(rv[0]) && (a = range.call(rv[2])) && (b = range.call(rv[3]))
+          strict = rv[0] == "lt.s"
+          if strict ? a[1] < b[0] : a[1] <= b[0] then ["const", "bool", "true"]
+          elsif strict ? a[0] >= b[1] : a[0] > b[1] then ["const", "bool", "false"]
+          end
+        end
+      end
+      env = inits.dup
+      ilets.each do |i|
+        next if marker.call(i)
+        known = decide.call(i[2], substitute.call(i[3], env))
+        env[i[1]] = known if known
+      end
+      first = substitute.call(blocks[head].last[1], env)
+      next false unless constant.call(first) && (number_of.call(first) == 1) != negate
+      touched = ->(instrs) { instrs.filter_map { |i| i[0] == "store" ? based[i[2]] || :other : (based[i[3][2]] || :other if i[0] == "let" && i[3][0] == "load") } }
+      next false unless (touched.call(post) & [*touched.call(body), :other]).empty?
+      # How often the inner loop runs, if that is the same each time.
+      nexts = iphis.to_h { |i| [i[1], i.drop(3).find { |x| x[0] == chain.last }[1]] }
+      now = inits.select { |_, o| constant.call(o) }
+      trips = (0..100_000).each do |count|
+        env = now.dup
+        learn = ->(i) { (known = decide.call(i[2], substitute.call(i[3], env))) && env[i[1]] = known unless i[0] != "let" }
+        ilets.each(&learn)
+        test = substitute.call(blocks[head].last[1], env)
+        break unless constant.call(test)
+        break count if (number_of.call(test) == 1) == negate
+        body.each(&learn)
+        now = nexts.transform_values { |o| substitute.call(o, env) }.select { |_, o| constant.call(o) }
+      end
+      trips = nil unless trips.is_a?(Integer)
+      serial = post.any? { |i| i[0] == "let" && i[3][0] == "load" } || touched.call(post).uniq.size != touched.call(post).size
+      next false if serial && (trips.nil? || touched.call(post).tally.values.max > trips)
+
+      fresh = ->() { "%f#{copies += 1}" }
+      # If the inner loop is a flattened one whose condition reads only values that change when `rarely` holds (in the
+      # last iteration of a loop inside it), the condition holds until then: it is tested on what they change to, at
+      # the same time as `rarely` and not after it.
+      header = ilets.reject(&marker).to_h { |i| [i[1], i[3]] }
+      read = lambda do |o|
+        next [] unless o.is_a?(String)
+        header.key?(o) ? header[o].flatten.flat_map { |x| read.call(x) }.uniq : (nexts.key?(o) ? [o] : [])
+      end
+      counters = read.call(blocks[head].last[1])
+      made = body.select { |i| i[0] == "let" }.to_h { |i| [i[1], i[3]] }
+      changes = counters.map { |o| (rv = made[nexts[o]]).is_a?(Array) && rv[0] == "select" && rv[3] == o ? rv : nil }
+      rarely = changes.all? && changes.map { |rv| rv[1] }.uniq.size == 1 ? changes[0][1] : nil
+      env = nexts.dup
+      counters.zip(changes) { |o, rv| env[o] = rv[2] } if rarely
+      # The inner condition holds in an iteration that runs, and so does each `p < K` that it is the "and" of. Then p + c
+      # does not wrap around, and a comparison of it is one of p, which does not wait for the addition.
+      holds = lambda do |o|
+        rv = header[o]
+        next [] unless rv.is_a?(Array)
+        if rv[0] == "lt.s" && constant.call(rv[3]) then [[rv[2], number_of.call(rv[3])]]
+        elsif rv[0] == "and" then holds.call(rv[2]) + holds.call(rv[3])
+        elsif rv[0] == "select" && constant.call(off = header.fetch(rv[3], rv[3])) && number_of.call(off) == 0
+          holds.call(rv[1]) + holds.call(rv[2])
+        else []
+        end
+      end
+      below = negate ? {} : holds.call(blocks[head].last[1]).to_h
+      everywhere = blocks.values.flatten(1).select { |i| i[0] == "let" }.to_h { |i| [i[1], i[3]] }
+      sooner = lambda do |rv|
+        next rv unless %w[lt.s le.s].include?(rv[0]) && rv[2].is_a?(String)
+        sum = everywhere[rv[2]]
+        next rv unless sum.is_a?(Array) && sum[0] == "wadd" && constant.call(sum[3]) && strip.call(sum[1]) == "int" && strip.call(rv[1]) == "int"
+        from, by = sum[2], number_of.call(sum[3])
+        next rv unless below.key?(from) && by > 0 && below[from] + by < 2**31
+        if constant.call(rv[3]) && number_of.call(rv[3]) - by > -2**31 then [rv[0], rv[1], from, ["const", "int", (number_of.call(rv[3]) - by).to_s]]
+        elsif rv[0] == "le.s" && by == 1 then ["lt.s", rv[1], from, rv[3]]
+        else rv
+        end
+      end
+      again = ilets.reject(&marker).map do |i| # the inner header after this iteration
+        rv = sooner.call(substitute.call(i[3], env))
+        ["let", env[i[1]] = fresh.call, i[2], rv]
+      end
+      going = substitute.call(blocks[head].last[1], env)
+      last = fresh.call
+      stops = negate ? going : ["not", "bool", going]
+      if rarely
+        again << ["let", (stops_now = fresh.call), "bool", stops]
+        stops = ["and", "bool", rarely, stops_now]
+      end
+      again << ["let", last, "bool", stops]
+      period[last] = trips
+      # Before the loops were one, what followed the inner loop read its values from registers. Loads there that wait for
+      # each other make a long path, so they get such a register again.
+      if serial
+        nexts.each do |o, to|
+          next unless to.is_a?(String) && post.flatten.include?(o)
+          from = env.fetch(o, to)
+          again << ["let", env[o] = fresh.call, iphis.find { |i| i[1] == o }[2], from]
+          sums << env[o]
+        end
+      end
+      post = post.map do |i|
+        next i if marker.call(i)
+        guard_of[i[1]] = last if i[0] == "let" && i[3][0] == "load"
+        i[0] == "store" ? [*substitute.call(i, env), last] : substitute.call(i, env)
+      end
+      label = "f#{copies}"
+      stepped = ophis.map do |i|
+        to = substitute.call(i.drop(3).find { |x| x[0] == latch }[1], env)
+        ["let", fresh.call, i[2], ["select", last, to, i[1]]]
+      end
+      to_of = ophis.zip(stepped).to_h { |i, to| [i[1], to[3][2]] }
+      restarted = iphis.map { |i| ["let", fresh.call, i[2], ["select", last, to_of.fetch(inits[i[1]], inits[i[1]]), nexts[i[1]]]] }
+      started = ->(i, p) { constant.call(inits[i[1]]) ? inits[i[1]] : ophis.find { |o| o[1] == inits[i[1]] }.drop(3).find { |x| x[0] == p }[1] }
+      blocks[outer] = [
+        *ophis.zip(stepped).map { |i, to| [*i.take(3), *i.drop(3).map { |x| x[0] == latch ? [label, to[1]] : x }] },
+        *iphis.zip(restarted).map { |i, to| [*i.take(3), *(preds[outer] - [latch]).map { |p| [p, started.call(i, p)] }, [label, to[1]]] },
+        *olets, ["condbr", oterm[1], *oterm.drop(2).map { |to| to == (before.first || head) ? label : to }]
+      ]
+      [*before, head, *chain, *after].each { |l| blocks.delete(l) }
+      blocks[label] = [*pre, *ilets, *body, *again, *post, *stepped, *restarted, ["br", outer]]
+      flattened << outer
+      true
+    end
+  end
+  nil while step.call
 end
 
 registers = [] # [name, width]: phi values and the value each load last read
@@ -436,14 +696,16 @@ blocks.each do |head, instrs|
     addr = i[0] == "store" ? i[2] : (loads.key?(i[1]) && i[0] == "let" ? i[3][2] : nil)
     next unless addr
     base, idx = pointer_of.call(addr)
-    { instr: i, base: base, idx: idx, data: (i[3] if i[0] == "store") }
+    { instr: i, base: base, idx: idx, data: (i[3] if i[0] == "store"), guard: i[0] == "store" ? i[4] : guard_of[i[1]] }
   end
   next if accesses.any? { |x| x[:base].nil? }
   # Several accesses to one memory are one access if they can only be in the same row: `group` has all of them with their
   # distance from the lowest one, which stands for them.
   columns = {}
-  accesses = accesses.group_by { |x| x[:base] }.map do |base, group|
-    next group[0] if group.size == 1
+  accesses = accesses.group_by { |x| x[:base] }.flat_map do |base, group|
+    next [group[0]] if group.size == 1
+    # one after another, in the one iteration of several that has them
+    next group.each { |x| x[:serial] = period[x[:guard]] } if group.all? { |x| x[:guard] && x[:guard] == group[0][:guard] } && period[group[0][:guard]]
     n = lanes[pointers[base][0]]
     from_first = group.map { |x| distance.call(group[0][:idx], x[:idx]) }
     break unless from_first.all?
@@ -451,12 +713,12 @@ blocks.each do |head, instrs|
     span = from_lowest.max
     break if span >= n
     if group[0][:data] # a whole row, each element once
-      break unless group.all? { |x| x[:data] } && from_lowest.sort == [*0...n]
+      break unless group.all? { |x| x[:data] } && from_lowest.sort == [*0...n] && group.map { |x| x[:guard] }.uniq.size == 1
     else
       break if group.any? { |x| x[:data] }
       group.zip(from_lowest) { |x, d| columns[x[:instr][1]] = d } if span == n - 1
     end
-    group[from_lowest.index(0)].merge(group: group.zip(from_lowest), span: span)
+    [group[from_lowest.index(0)].merge(group: group.zip(from_lowest), span: span)]
   end
   next unless accesses
   # `local` is the first stage that can use a value. A product is computed in the stage before that, from operands that
@@ -468,7 +730,7 @@ blocks.each do |head, instrs|
     all.each { |i| local[i[1]] = 0 if i[0] == "phi" || (i[0] == "let" && !addresses.key?(i[1])) }
     extra = products.to_h { |o| [o, count] }
     sums.each { |o| extra[o] = 1 if local.key?(o) && count > 0 }
-    settled = (0..8).any? do
+    settled = (0..64).any? do
       before = local.dup
       all.each do |i|
         case i[0]
@@ -491,8 +753,24 @@ blocks.each do |head, instrs|
   inside = local.keys - header.filter_map { |i| i[1] if i[0] == "phi" }
   outside = blocks.reject { |l, _| l == head || chain.include?(l) }.values.flatten
   next unless (inside & outside).empty?
+  # A load that shares its port is asked for as late as what reads it allows, so that the ones of an iteration are close.
   accesses.each do |x|
-    x[:stage] = [x, *x[:group]&.map(&:first)].map { |y| [of.call(y[:idx]), y[:data] ? of.call(y[:data]) : 0].max }.max
+    reg = x[:instr][1]
+    next unless x[:serial] && !x[:data]
+    readers = all.select { |i| i[0] != "loc" && i.flatten.drop(2).include?(reg) }
+    next unless readers.all? { |i| i[0] == "let" && defs.key?(i[1]) }
+    local[reg] = [local[reg], readers.map { |i| local.fetch(i[1], 0) }.min.to_i].max
+  end
+  accesses.each do |x|
+    x[:stage] = [x, *x[:group]&.map(&:first)].map { |y| [of.call(y[:idx]), y[:data] ? of.call(y[:data]) : 0, of.call(y[:guard])].max }.max
+    x[:stage] = [x[:stage], local[x[:instr][1]] - 1].max if x[:serial] && !x[:data]
+  end
+  # A guarded load's data is one stage after it is asked for, so the guard may not be later than that; accesses that share
+  # a port may not meet there, in this iteration or with the next that has them.
+  next if accesses.any? { |x| x[:guard] && !x[:data] && !x[:group] && x[:stage] != local[x[:instr][1]] - 1 }
+  next unless accesses.select { |x| x[:serial] }.group_by { |x| x[:base] }.all? do |_, group|
+    at = group.map { |x| x[:stage] }
+    at.uniq.size == at.size && at.max - at.min < group[0][:serial]
   end
   stages = (local.values + accesses.map { |x| x[:stage] }).max.to_i + 1
   stage.merge!(local)
@@ -501,6 +779,12 @@ blocks.each do |head, instrs|
   local.each_key { |o| owner[o] = head }
   pipelines[head] = { last: chain.last, exit: exit_to, phis: header.select { |i| i[0] == "phi" }, stages: stages,
                       accesses: accesses, cond: term[1], negate: negate, id: pipelines.size }
+end
+
+# A flattened loop that is no pipeline would be slower than the loops it was made of: again, without that one.
+failed = flattened.select { |head| blocks.key?(head) && !pipelines.key?(head) }
+unless failed.empty?
+  exec(RbConfig.ruby, __FILE__, *ARGV.reject { |arg| arg.start_with?("--keep=") }, "--keep=#{(kept + failed).join(',')}")
 end
 
 blocks.each_value do |instrs|
@@ -634,12 +918,14 @@ walk = lambda do |block, k, busy, fresh, seen, branches|
   when "phi", "loc", "likely", "unlikely" then walk.call(block, k + 1, busy, fresh, seen, branches)
   when "let"
     next walk.call(block, k + 1, busy, fresh, seen, branches) unless i[3][0] == "load"
+    refuse "a load of some iterations outside a pipeline" if guard_of[i[1]]
     base, idx = pointer_of.call(i[3][2])
     next stop.call(k) if busy.include?(base) || waits.call(idx)
     access.call(base, idx, [], columns_of.call(pointers[base][0], [[i[1], idx]]), ->(_) { walk.call(block, k + 1, busy + [base], fresh + [i[1]], seen, branches) })
   when "store"
     base, idx = pointer_of.call(i[2])
     refuse "store to something other than a pointer parameter" unless base
+    refuse "a store of some iterations outside a pipeline" if i[4]
     next stop.call(k) if busy.include?(base) || waits.call(idx, i[3])
     index = resize.call(idx, 32)
     name = pointers[base][0]
@@ -683,16 +969,17 @@ pipeline_state = lambda do |head|
       port, (ew, _) = pointers[x[:base]]
       row, outside = at_row.call(port, x[:idx], x.fetch(:span, 0))
       lines = ["o_#{port}_addr = #{row};"]
+      wanted = x[:guard] ? " && #{operand.call(x[:guard])}" : "" # a store that only some iterations do
       if x[:data] && x[:group]
         elements = x[:group].sort_by { |_, d| -d }.map { |y, _| resize.call(y[:data], ew) }
-        lines += ["o_#{port}_wdata = {#{elements.join(', ')}};", "o_#{port}_we = if #{outside} ? 0 : #{literal.call(lanes[port], -1)};"]
+        lines += ["o_#{port}_wdata = {#{elements.join(', ')}};", "o_#{port}_we = if !(#{outside})#{wanted} ? #{literal.call(lanes[port], -1)} : 0;"]
       elsif x[:data]
-        lines += write.call(port, ew, x[:idx], x[:data], "#{resize.call(x[:idx], 32)} <: 32'd#{depths[port]}")
+        lines += write.call(port, ew, x[:idx], x[:data], "#{resize.call(x[:idx], 32)} <: 32'd#{depths[port]}#{wanted}")
       else
         ff.concat(columns_of.call(port, (x[:group] || [[x]]).map { |y, _| [y[:instr][1], y[:idx]] }))
       end
-      comb.push("if #{active.call(x[:stage])} {", *lines, "}")
-      errors.push("if #{active.call(x[:stage])} && #{outside} {", "o_error = 1;", "st = 0;", "}")
+      comb.push("if #{active.call(x[:stage])}#{wanted if x[:serial]} {", *lines, "}")
+      errors.push("if #{active.call(x[:stage])} && #{outside}#{wanted} {", "o_error = 1;", "st = 0;", "}")
     end
   end
   pl[:phis].each do |phi|
@@ -775,7 +1062,10 @@ pointers.each_value do |n, (w, _)|
   ports += ["o_#{n}_addr: output logic<#{abits[n]}>", "i_#{n}_rdata: input logic<#{w * lanes[n]}>",
             "o_#{n}_we: output logic#{"<#{lanes[n]}>" if lanes[n] > 1}", "o_#{n}_wdata: output logic<#{w * lanes[n]}>"]
 end
-out = +"// Generated by scripts/pathb-veryl-emit.rb from #{opts['top']}: #{states.size} states.\nmodule #{name} (\n"
+bound = if floor.nil? then "no floor for its cycles, a branch depends on data"
+        else "at least #{floor[2]} cycles#{", #{floor[1]} accesses to #{floor[0]}" if floor[1] > 0}"
+        end
+out = +"// Generated by scripts/pathb-veryl-emit.rb from #{opts['top']}: #{states.size} states, #{bound}.\nmodule #{name} (\n"
 ports.each { |p| out << "    #{p},\n" }
 out << ") {\n    var st: logic<#{sbits}>;\n"
 (registers + wires).each { |n, w| out << "    var #{n}: logic<#{w}>;\n" }

@@ -16,7 +16,18 @@
 // nfcffi (docs/notes/poly.md, "Callbacks"; Decls::source is the text that compile takes). The ABI is x86-64 System V; on
 // another target every call is an Error.
 #pragma once
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#else
 #include <dlfcn.h>
+#endif
 
 #include <cctype>
 #include <cstdint>
@@ -174,8 +185,8 @@ class Decls {
     ++pos_;
     return true;
   }
-  std::string near() const { return pos_ < toks_.size() ? "near '" + toks_[pos_].s + "'" : "at the end"; }
-  [[noreturn]] void fail(const std::string& what) const { throw Error("ffi.cdef: " + what + " " + near()); }
+  std::string near_token() const { return pos_ < toks_.size() ? "near '" + toks_[pos_].s + "'" : "at the end"; }
+  [[noreturn]] void fail(const std::string& what) const { throw Error("ffi.cdef: " + what + " " + near_token()); }
   void expect(const char* s) {
     if (!accept(s)) fail(std::string("expected '") + s + "'");
   }
@@ -375,8 +386,12 @@ class Lib {
  public:
   Lib() : h_(nullptr), own_(false), name_("C") {}
   // NAME is a path ("/usr/lib/libz.so.1", "./libx.so"), or a short name tried as given, then as libNAME.so and libNAME.so.6
-  // (ffi.load("m") finds libm.so.6).
+  // (ffi.load("m") finds libm.so.6). On Windows LoadLibrary's rules apply ("user32", "user32.dll").
   explicit Lib(const std::string& name) : h_(nullptr), own_(true), name_(name) {
+#if defined(_WIN32)
+    h_ = reinterpret_cast<void*>(LoadLibraryA(name.c_str()));
+    if (!h_) throw Error("ffi.load: cannot load '" + name + "': error " + std::to_string(GetLastError()));
+#else
     std::vector<std::string> tries{name};
     if (name.find('/') == std::string::npos && name.find(".so") == std::string::npos) {
       tries.push_back("lib" + name + ".so");
@@ -390,17 +405,34 @@ class Lib {
       if (err.empty() && e) err = e;
     }
     throw Error("ffi.load: cannot load '" + name + "': " + err);
+#endif
   }
   Lib(const Lib&) = delete;
   Lib& operator=(const Lib&) = delete;
   ~Lib() {
+#if defined(_WIN32)
+    if (own_ && h_) FreeLibrary(reinterpret_cast<HMODULE>(h_));
+#else
     if (own_ && h_) dlclose(h_);
+#endif
   }
   // The address of NAME, or null.
   void* find(const std::string& name) const {
+#if defined(_WIN32)
+    if (own_) return reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>(h_), name.c_str()));
+    // no RTLD_DEFAULT: the program's module and the DLLs it has loaded, in the order of loading
+    HMODULE mods[1024];
+    DWORD bytes = 0;
+    if (!K32EnumProcessModules(GetCurrentProcess(), mods, sizeof mods, &bytes)) return nullptr;
+    const std::size_t n = bytes < sizeof mods ? bytes / sizeof mods[0] : 1024;
+    for (std::size_t i = 0; i < n; i++)
+      if (void* p = reinterpret_cast<void*>(GetProcAddress(mods[i], name.c_str()))) return p;
+    return nullptr;
+#else
     dlerror();
     void* p = dlsym(own_ ? h_ : RTLD_DEFAULT, name.c_str());
     return dlerror() ? nullptr : p;
+#endif
   }
   void* sym(const std::string& name) const {
     void* p = find(name);

@@ -12,6 +12,8 @@
  * each call. Every call this layer makes into Ruby (a method, a block) checks it after, and jumps out to the innermost
  * boundary of this layer (cx_unwind): the hook, which returns to the runtime with the unwind still pending, or the body of
  * an rb_protect, rb_ensure or rb_rescue, which ends the body there (an ensure function then runs, as under CRuby). */
+#include <errno.h>
+#include <poll.h>
 #include <setjmp.h>
 #include <stdio.h>
 #include <errno.h>
@@ -322,6 +324,7 @@ VALUE rb_cObject, rb_cBasicObject, rb_cModule, rb_cClass, rb_cString, rb_cArray,
     rb_cTime, rb_cIO, rb_cFile, rb_cStruct, rb_cComplex, rb_cRational, rb_cEncoding, rb_cMethod, rb_cRandom, rb_cThread,
     rb_cData;
 VALUE rb_mKernel, rb_mComparable, rb_mEnumerable, rb_mMath, rb_mProcess, rb_mErrno, rb_mGC;
+VALUE rb_mWaitReadable, rb_mWaitWritable, rb_eIOTimeoutError;
 VALUE rb_eException, rb_eStandardError, rb_eRuntimeError, rb_eArgError, rb_eTypeError, rb_eNameError, rb_eNoMethodError,
     rb_eIndexError, rb_eKeyError, rb_eRangeError, rb_eIOError, rb_eEOFError, rb_eNotImpError, rb_eNoMemError,
     rb_eFrozenError, rb_eZeroDivError, rb_eFloatDomainError, rb_eEncodingError, rb_eEncCompatError, rb_eStopIteration,
@@ -396,6 +399,11 @@ void rb_cx_init(void) {
   CXC(rb_eSysStackError, "SystemStackError");
 #undef CXC
   if (NIL_P(rb_eNotImpError)) rb_eNotImpError = rb_eRuntimeError;
+  /* (the prelude's, when the program has it) */
+  rb_mWaitReadable = cx_const_or_nil("IO::WaitReadable");
+  rb_mWaitWritable = cx_const_or_nil("IO::WaitWritable");
+  rb_eIOTimeoutError = cx_const_or_nil("IO::TimeoutError");
+  if (NIL_P(rb_eIOTimeoutError)) rb_eIOTimeoutError = rb_eIOError;
   /* the standard streams are values of the runtime's host I/O only under MRBBC_LIBUV=1; without it they stay nil */
   rb_stdout = rb_stderr = rb_stdin = Qnil;
   rb_fs = rb_output_fs = rb_output_rs = Qnil;
@@ -1100,6 +1108,8 @@ static void cx_def(VALUE target, int singleton, const char *name, VALUE (*fn)(vo
 }
 static void cx_set_visibility(VALUE klass, const char *name, int visibility) {
   MV dst, self = mv(klass), mode, argv[2];
+  /* the runtime has no private singleton methods by this route: a method of a singleton class stays public */
+  if (cx_attached(klass) != Qundef) return;
   mrbbc_set_nil(&mode);
   argv[0] = self;
   mrbbc_sym(&argv[1], cx_persist(name));
@@ -1329,11 +1339,13 @@ VALUE rb_check_funcall(VALUE recv, ID mid, int argc, const VALUE *argv) {
   if (!rb_respond_to(recv, mid)) return Qundef;
   return rb_funcallv(recv, mid, argc, argv);
 }
+/* ex is not read: a method of any visibility is bound (method_defined?'s answer, or private_method_defined?'s) */
 int rb_method_boundp(VALUE klass, ID id, int ex) {
   (void)ex;
   MV dst, recv = mv(klass), name = mv(rb_id2sym(id)), nil;
   mrbbc_set_nil(&nil);
   mrbbc_mod_query(&dst, &recv, &name, 1, &nil, MRBBC_S_METHOD_DEFINED);
+  if (!RTEST(val(dst))) mrbbc_mod_query(&dst, &recv, &name, 1, &nil, MRBBC_S_PRIVATE_METHOD_DEFINED);
   return RTEST(val(dst));
 }
 
@@ -1724,6 +1736,7 @@ static int cx_builtin(VALUE recv, const char *name, int argc, const VALUE *argv,
  * function that raised before its call is dropped by the next call outside that frame */
 static VALUE cx_pass_blk = Qnil;
 static void *cx_pass_sp;
+static VALUE cx_require_value(VALUE feature) { return rb_require(StringValueCStr(feature)); }
 static VALUE cx_call(VALUE recv, ID mid, int argc, const VALUE *argv, VALUE blk) {
   const char *name = rb_id2name(mid);
   if (!NIL_P(cx_pass_blk)) {
@@ -1743,6 +1756,8 @@ static VALUE cx_call(VALUE recv, ID mid, int argc, const VALUE *argv, VALUE blk)
     cx_check_unwind();
     return val(ret);
   }
+  /* Kernel#require, private, so C calls it on any receiver (openssl's: on nil) */
+  if (argc == 1 && strcmp(name, "require") == 0) return cx_require_value(argv[0]);
   VALUE out;
   if (NIL_P(blk) && cx_builtin(recv, name, argc, argv, &out)) {
     cx_check_unwind();
@@ -1800,6 +1815,32 @@ VALUE rb_call_super(int argc, const VALUE *argv) {
   (void)argc;
   (void)argv;
   rb_raise(rb_eNotImpError, "rb_call_super is not supported by the mrbbc CRuby layer");
+}
+VALUE rb_call_super_kw(int argc, const VALUE *argv, int kw_splat) {
+  (void)kw_splat;
+  return rb_call_super(argc, argv);
+}
+/* (every name is taken as a Symbol that exists: the callers only choose between a Symbol and a String of the same name) */
+VALUE rb_check_symbol_cstr(const char *ptr, long len, rb_encoding *enc) {
+  (void)enc;
+  return rb_id2sym(rb_intern2(ptr, len));
+}
+VALUE rb_mod_ancestors(VALUE mod) { return rb_funcall(mod, rb_intern("ancestors"), 0); }
+VALUE rb_obj_method(VALUE obj, VALUE mid) { return rb_funcall(obj, rb_intern("method"), 1, mid); }
+void rb_gc_adjust_memory_usage(ssize_t diff) { (void)diff; }
+int rb_locale_encindex(void) { return rb_utf8_encindex(); }
+/* IO#wait on the descriptor: the events that are ready, or false when the timeout (nil: none) passes first */
+VALUE rb_io_wait(VALUE io, VALUE events, VALUE timeout) {
+  int wanted = NUM2INT(events), ms = -1, n;
+  struct pollfd p = {rb_io_descriptor(io), 0, 0};
+  if (wanted & RUBY_IO_READABLE) p.events |= POLLIN;
+  if (wanted & RUBY_IO_PRIORITY) p.events |= POLLPRI;
+  if (wanted & RUBY_IO_WRITABLE) p.events |= POLLOUT;
+  if (!NIL_P(timeout)) ms = (int)(NUM2DBL(timeout) * 1000);
+  do n = poll(&p, 1, ms);
+  while (n < 0 && errno == EINTR);
+  if (n < 0) rb_raise(rb_eIOError, "poll: %s", strerror(errno));
+  return n == 0 ? Qfalse : events;
 }
 VALUE rb_current_receiver(void) {
   cx_frame *f = cx_top();
@@ -1989,9 +2030,22 @@ void rb_throw_obj(VALUE tag, VALUE v) {
 }
 void rb_throw(const char *tag, VALUE v) { rb_throw_obj(rb_id2sym(rb_intern(tag)), v); }
 VALUE rb_each(VALUE obj) { return rb_funcall_passing_block(obj, rb_intern("each"), 0, NULL); }
+/* The literals the extensions evaluate are compiled with the program (gen_send.rb's __nfcx_cruby_eval); any other source
+ * would need a compiler at run time */
 VALUE rb_eval_string(const char *src) {
-  (void)src;
-  rb_raise(rb_eNotImpError, "rb_eval_string needs a compiler at run time; a closed mrbbc program has none");
+  MV main, ret, none;
+  mrbbc_main_object(&main);
+  int id = mrbbc_find_any(&main, "__nfcx_cruby_eval", 1, 0);
+  if (id >= 0) {
+    MV vec[2];
+    vec[0] = main;
+    vec[1] = mv(rb_str_new_cstr(src));
+    none = mv(Qnil);
+    mrbbc_user_call(id, &ret, vec, &none, 1);
+    cx_check_unwind();
+    if (val(ret) != rb_id2sym(rb_intern("__nfcx_cruby_nosend__"))) return val(ret);
+  }
+  rb_raise(rb_eNotImpError, "rb_eval_string of a source that is not a literal of the extension: a closed mrbbc program has no compiler");
 }
 
 /* ---- arguments ---- */
@@ -2262,7 +2316,8 @@ static const char *cx_errno_name(int e) {
     default: return NULL;
   }
 }
-void rb_syserr_fail(int err, const char *msg) {
+/* Errno::X for the number (SystemCallError when the program has no such class), with strerror's message */
+VALUE rb_syserr_new(int err, const char *msg) {
   const char *n = cx_errno_name(err);
   char cls[64];
   VALUE k = Qnil;
@@ -2271,9 +2326,15 @@ void rb_syserr_fail(int err, const char *msg) {
     if (mrbbc_const_defined(cls)) k = cx_const_or_nil(cls);
   }
   if (NIL_P(k)) k = NIL_P(rb_eSystemCallError) ? rb_eRuntimeError : rb_eSystemCallError;
-  if (msg) rb_raise(k, "%s - %s", strerror(err), msg);
-  rb_raise(k, "%s", strerror(err));
+  VALUE text = rb_str_new_cstr(strerror(err));
+  if (msg) { rb_str_cat2(text, " - "); rb_str_cat2(text, msg); }
+  return rb_exc_new_str(k, text);
 }
+void rb_syserr_fail(int err, const char *msg) { rb_exc_raise(rb_syserr_new(err, msg)); }
+int rb_during_gc(void) { return 0; }
+/* (the descriptor's open mode is the runtime's to check; a closed IO raises here) */
+void rb_io_check_readable(VALUE io) { (void)rb_io_descriptor(io); }
+void rb_io_check_writable(VALUE io) { (void)rb_io_descriptor(io); }
 void rb_sys_fail(const char *msg) { rb_syserr_fail(errno, msg); }
 void rb_sys_fail_str(VALUE msg) { rb_syserr_fail(errno, NIL_P(msg) ? NULL : StringValueCStr(msg)); }
 void rb_syserr_fail_str(int err, VALUE msg) { rb_syserr_fail(err, NIL_P(msg) ? NULL : StringValueCStr(msg)); }
@@ -2921,10 +2982,11 @@ void *rb_cx_no_tbl(VALUE h) {
   (void)h;
   rb_raise(rb_eNotImpError, "RHASH_TBL (a Hash's st_table) has no form in the mrbbc runtime");
 }
-/* the runtime has no Hash#default=: a Hash's default value is given by Hash.new only */
 VALUE rb_hash_set_ifnone(VALUE hash, VALUE ifnone) {
-  (void)hash; (void)ifnone;
-  rb_raise(rb_eNotImpError, "Hash#default= is not in the mrbbc runtime");
+  cx_need_hash(hash);
+  MV h = mv(hash), d = mv(ifnone);
+  mrbbc_hash_set_default(&h, &d);
+  return ifnone;
 }
 void rb_hash_bulk_insert(long argc, const VALUE *argv, VALUE hash) {
   for (long i = 0; i + 1 < argc; i += 2) rb_hash_aset(hash, argv[i], argv[i + 1]);

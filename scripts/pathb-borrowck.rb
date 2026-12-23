@@ -16,9 +16,7 @@ class IRStr
   end
 
   def to_s
-    s = "".b
-    @codes.each { |c| s << (c & 255).chr }
-    s
+    @str ||= @codes.pack('C*')
   end
 end
 
@@ -32,15 +30,33 @@ class IRSym
   end
 end
 
+LPAREN = '('.freeze
+RPAREN = ')'.freeze
+SIGIL_DOLLAR = '$'.freeze
+SIGIL_AT = '@'.freeze
+SIGIL_AMP = '&'.freeze
+SPACE_BYTE = Array.new(256, false).tap do |a|
+  (9..13).each { |c| a[c] = true }
+  (28..32).each { |c| a[c] = true }
+  a[0x85] = true
+  a[0xa0] = true
+end.freeze
+
 # str.isspace() for a latin-1 character
 def space_byte?(c)
-  (c >= 9 && c <= 13) || (c >= 28 && c <= 32) || c == 0x85 || c == 0xa0
+  SPACE_BYTE[c]
 end
 
 def read_string(text, i)
-  out = []
   i += 1
   n = text.bytesize
+  # Fast path: most IR strings have no escapes; never scan past the closing quote.
+  q = text.index('"', i)
+  if q
+    slice = text.byteslice(i, q - i)
+    return [slice.bytes, q + 1] unless slice.include?('\\')
+  end
+  out = []
   while true
     raise BadIR, "unterminated string in IR" if i >= n
     c = text.getbyte(i)
@@ -78,24 +94,29 @@ def tokenize(text)
   toks = []
   i = 0
   n = text.bytesize
+  sp = SPACE_BYTE
   while i < n
     c = text.getbyte(i)
-    if space_byte?(c)
+    if sp[c]
       i += 1
-    elsif c == 40 || c == 41
-      toks << c.chr
+    elsif c == 40
+      toks << LPAREN
+      i += 1
+    elsif c == 41
+      toks << RPAREN
       i += 1
     elsif c == 34
       s, i = read_string(text, i)
       toks << IRStr.new(s)
     elsif (c == 36 || c == 64 || c == 38) && i + 1 < n && text.getbyte(i + 1) == 34
       s, i = read_string(text, i + 1)
-      toks << IRSym.new(c.chr, IRStr.new(s).to_s)
+      sig = c == 36 ? SIGIL_DOLLAR : (c == 64 ? SIGIL_AT : SIGIL_AMP)
+      toks << IRSym.new(sig, s.pack('C*'))
     else
-      j = i
+      j = i + 1
       while j < n
         d = text.getbyte(j)
-        break if space_byte?(d) || d == 40 || d == 41 || d == 34
+        break if sp[d] || d == 40 || d == 41 || d == 34
         j += 1
       end
       toks << text.byteslice(i, j - i)
@@ -109,9 +130,9 @@ end
 def parse_forms(toks)
   stack = [[]]
   toks.each do |t|
-    if t.is_a?(String) && t == "("
+    if t.equal?(LPAREN)
       stack << []
-    elsif t.is_a?(String) && t == ")"
+    elsif t.equal?(RPAREN)
       raise BadIR, "unbalanced ')' in IR" if stack.length == 1
       done = stack.pop
       stack[-1] << done
@@ -2996,16 +3017,16 @@ class LocalLifetime
   def forget_pointer_values(root, off, width, state)
     # Every caller is a write that may reach these bytes, which may end a string in them (see strz_key).
     drop_str_windows(root, off, width, state)
-    prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
-    state.keys.each do |key|
+    prefix = ((@ptr_prefixes ||= {})[root] ||= "pointer:#{@slot_info[root][0]}:".freeze)
+    state.each_key do |key|
       next unless key.start_with?(prefix)
       parts = key.split(':')
-      state[key] = ['unknown'] if overlaps(off, width, parts[2].to_i, parts[3].to_i)
+      state[key] = UNKNOWN_VAL if overlaps(off, width, parts[2].to_i, parts[3].to_i)
     end
     # A plain pointer member the summary reaches has no entry while it holds the pointer on entry (its held region's loan): a write
     # that may reach it leaves it unknown, as one with an entry is.
     @pheld.each_key do |k|
-      state[pointer_key(root, k[1], 8)] ||= ['unknown'] if k[0] == root && overlaps(off, width, k[1], 8)
+      state[pointer_key(root, k[1], 8)] ||= UNKNOWN_VAL if k[0] == root && overlaps(off, width, k[1], 8)
     end
   end
 
@@ -3013,15 +3034,15 @@ class LocalLifetime
   # strz:SLOT:OFF holds N. It is a must fact. A join with a state that lacks it holds two values, which no check
   # accepts, and any write that may reach a byte of the window removes it.
   def strz_key(root, off)
+    @has_strz = true
     'strz:' + @slot_info[root][0].to_s + ':' + off.to_s
   end
 
   def drop_str_windows(root, off, width, state)
-    prefix = 'strz:' + @slot_info[root][0].to_s + ':'
-    state.keys.each do |k|
-      next unless k.start_with?(prefix)
-      v = state[k]
-      state.delete(k) if v.length != 1 || overlaps(off, width, k.split(':')[2].to_i, v[0].to_i)
+    return unless @has_strz
+    prefix = ((@strz_prefixes ||= {})[root] ||= "strz:#{@slot_info[root][0]}:".freeze)
+    state.delete_if do |k, v|
+      k.start_with?(prefix) && (v.length != 1 || overlaps(off, width, k.split(':')[2].to_i, v[0].to_i))
     end
   end
 
@@ -3411,14 +3432,49 @@ class LocalLifetime
     { state: state, objs: nil, guards: nil }
   end
 
+  def guard_slot_set
+    if @guard_slot_set_len != @guard_flags.length
+      set = {}
+      @guard_flags.each_value { |roots| roots.each { |root| set[@slot_info[root][0].to_s] = true } }
+      @guard_slot_set = set
+      @guard_slot_set_len = @guard_flags.length
+      @guard_flag_drops = {}
+    end
+    @guard_slot_set
+  end
+
   def guard_built(gi)
     return gi if gi[:objs]
-    slots = []
-    @guard_flags.each_value { |roots| roots.each { |root| slots << @slot_info[root][0].to_s } }
-    slots.uniq!
-    keys = gi[:state].keys
-    gi[:guards] = keys.grep(/\Aguard/)
-    gi[:objs] = slots.empty? ? [] : keys.grep(Regexp.new('\A(?:byte|pointer|strz):(?:' + slots.join('|') + '):'))
+    slot_set = guard_slot_set
+    has_slots = !slot_set.empty?
+    guards = []
+    by_flag = {}
+    objs = []
+    by_slot = {}
+    gi[:state].each_key do |k|
+      if k.start_with?('guard')
+        guards << k
+        # Keys are "guardV:FLAG" or "guardV:FLAG:OBJ"; FLAG may start with "succ:" (contains a colon).
+        start = k[7, 5] == 'succ:' ? 12 : 7
+        c2 = k.index(':', start)
+        fl = c2 ? k[7...c2] : k[7..-1]
+        (by_flag[fl] ||= []) << k
+      elsif has_slots && k.start_with?('byte:', 'pointer:', 'strz:')
+        c1 = k.index(':')
+        c2 = c1 ? k.index(':', c1 + 1) : nil
+        if c2
+          sl = k[(c1 + 1)...c2]
+          if slot_set[sl]
+            objs << k
+            (by_slot[sl] ||= []) << k
+          end
+        end
+      end
+    end
+    gi[:guards] = guards
+    gi[:by_flag] = by_flag
+    gi[:objs] = objs
+    gi[:by_slot] = by_slot
     gi
   end
 
@@ -3427,9 +3483,26 @@ class LocalLifetime
   def guard_object_keys(flag, state, gi = nil)
     return @success_keys[flag] || [] if flag.start_with?('succ:')
     roots = @guard_flags[flag]
-    pre = roots.flat_map { |root| ['byte:' + @slot_info[root][0].to_s + ':', 'pointer:' + @slot_info[root][0].to_s + ':', 'strz:' + @slot_info[root][0].to_s + ':'] }
-    drops = @drops.select { |_, d| roots.include?(d[:root]) }.keys.map { |id| drop_key(id) }
-    (gi ? guard_built(gi)[:objs] : state.keys).select { |k| pre.any? { |p| k.start_with?(p) } } | drops
+    slot_ids = roots.map { |root| @slot_info[root][0].to_s }
+    drops_cache = (@guard_flag_drops ||= {})
+    drops_entry = drops_cache[flag]
+    if drops_entry.nil? || drops_entry[0] != @drops.length
+      drops = @drops.select { |_, d| roots.include?(d[:root]) }.keys.map { |id| drop_key(id) }
+      drops_entry = [@drops.length, drops]
+      drops_cache[flag] = drops_entry
+    end
+    drops = drops_entry[1]
+    if gi
+      by_slot = guard_built(gi)[:by_slot]
+      out = []
+      slot_ids.each do |sl|
+        list = by_slot[sl]
+        out.concat(list) if list
+      end
+      return drops.empty? ? out : (out | drops)
+    end
+    pre = slot_ids.flat_map { |sl| ["byte:#{sl}:", "pointer:#{sl}:", "strz:#{sl}:"] }
+    state.keys.select { |k| pre.any? { |p| k.start_with?(p) } } | drops
   end
 
   # The snapshot of X's entries over a state's paths where F is v: nil when there are none, :top when unknown.
@@ -3444,7 +3517,8 @@ class LocalLifetime
     pre = "#{flag_pre}:".freeze
     plen = pre.length
     h = {}
-    (gi ? guard_built(gi)[:guards] : state.keys).each { |k| h[k[plen..]] = state[k] if k.start_with?(pre) }
+    list = gi ? (guard_built(gi)[:by_flag][flag] || []) : state.keys
+    list.each { |k| h[k[plen..]] = state[k] if k.start_with?(pre) }
     h
   end
 
@@ -6080,11 +6154,15 @@ class LocalLifetime
 
   # Writes of the bytes [OFF, OFF + WIDTH) of a local forget what was known of its integer value.
   def forget_sym(name, off, width, state)
-    prefix = 'sval:' + @slot_info[name][0].to_s + ':'
-    state.keys.each do |k|
-      next unless k.start_with?(prefix)
-      parts = k.split(':')
-      state.delete(k) if overlaps(off, width, parts[2].to_i, parts[3].to_i)
+    return unless @track_syms
+    prefix = ((@sval_prefixes ||= {})[name] ||= "sval:#{@slot_info[name][0]}:".freeze)
+    state.delete_if do |k, _|
+      if k.start_with?(prefix)
+        parts = k.split(':')
+        overlaps(off, width, parts[2].to_i, parts[3].to_i)
+      else
+        false
+      end
     end
   end
 

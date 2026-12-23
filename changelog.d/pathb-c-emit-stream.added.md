@@ -1,0 +1,1 @@
+- pathb-c-emit --stream: emits one function at a time, for an IR too large to hold in memory.

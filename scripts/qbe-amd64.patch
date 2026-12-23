@@ -1,12 +1,12 @@
 diff --git a/amd64/emit.c b/amd64/emit.c
-index 5fe22f1..998d83d 100644
+index 7a5b4c6..6d378ec 100644
 --- a/amd64/emit.c
 +++ b/amd64/emit.c
-@@ -105,0 +106 @@ static struct {
+@@ -106,0 +107 @@ static struct {
 +	{ Ovecaddq, Kd, "+paddq %1, %=" },
-@@ -200,0 +202 @@ static struct {
+@@ -201,0 +203 @@ static struct {
 +	{ Oxbsf,    Ki, "bsf%k %0, %=" },
-@@ -594,0 +597,9 @@ emitins(Ins i, E *e)
+@@ -601,0 +604,9 @@ emitins(Ins i, E *e)
 +	case Ovecsubk:
 +	case Ovecandk:
 +		if (!req(i.to, i.arg[0]))
@@ -16,7 +16,7 @@ index 5fe22f1..998d83d 100644
 +			i.op == Ovecsubk ? "psubq" : "pand", T.asloc,
 +			stashbits(val, 16), regtoa(i.to.val, SLong));
 +		break;
-@@ -707,0 +719,9 @@ emitins(Ins i, E *e)
+@@ -714,0 +726,9 @@ emitins(Ins i, E *e)
 +			/* Keep the sign flip off the floating-point dependency chain.
 +			 * As for division, save the right operand before replacing it. */
 +			if (KBASE(i.cls) && !T.windows) {
@@ -47,7 +47,7 @@ index 8983e74..2571940 100644
 @@ -528,0 +541 @@ Emit:
 +	case Ovecaddq:
 diff --git a/ops.h b/ops.h
-index 71d8795..ca974bf 100644
+index 168e8d3..ff958a5 100644
 --- a/ops.h
 +++ b/ops.h
 @@ -46,0 +47 @@ O(shl,     T(w,l,e,e, w,w,e,e), F(1,1,0,0,0,0,0,0,0,0)) X(1,1,0) V(1)

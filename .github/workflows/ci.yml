@@ -103,7 +103,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/poly-rb
-          key: nfcpoly-rb-${{ runner.os }}-${{ hashFiles('scripts/setup-poly-rb.sh', 'scripts/setup-poly-rb.rb', 'bc2cpp/tools/script_world/mrbbc_runtime_cache.rb', 'tests/mrbbc/runtime/*.c', 'tests/mrbbc/runtime/*.h', 'tests/mrbbc/runtime/*.inc', 'tests/mrbbc/runtime/naraku.sh', 'lib/ast/rb/**', 'tools/mrbbc/**') }}-${{ steps.key.outputs.host }}
+          key: nfcpoly-rb-${{ runner.os }}-${{ hashFiles('scripts/setup-poly-rb.sh', 'scripts/setup-poly-rb.rb', 'bc2cpp/tools/script_world/mrbbc_runtime_cache.rb', 'tests/mrbbc/runtime/*.c', 'tests/mrbbc/runtime/*.h', 'tests/mrbbc/runtime/*.inc', 'tests/mrbbc/runtime/naraku.sh', 'lib/ast/rb/**', 'tools/mrbbc/**', 'tools/common/pathb_text.hpp') }}-${{ steps.key.outputs.host }}
 
       # The Go library (scripts/setup-poly-go.sh: yaegi in a cgo library, built by the host's Go and gcc, shared by both back ends).
       - name: Restore the nfcpoly Go library
@@ -124,7 +124,7 @@ jobs:
             build/sqlite/src
             build/sqlvm/src
             build/sqlvm/${{ matrix.backend }}
-          key: sqlvm-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/setup-sqlvm.sh', 'scripts/setup-sqlite.sh', 'scripts/setup-sqlite.rb', 'lib/ast/nfcast_sqlvm_shim.c', 'lib/ast/nfcast_sqlvm_shim.h', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/pathb-*', 'nfcc', 'be/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
+          key: sqlvm-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/setup-sqlvm.sh', 'scripts/setup-sqlite.sh', 'scripts/setup-sqlite.rb', 'lib/ast/nfcast_sqlvm_shim.c', 'lib/ast/nfcast_sqlvm_shim.h', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/pathb-*', 'nfcc', 'be/**', 'tools/qbe-as/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
 
       # actions/cache restores files with the modification times they were saved with (GNU tar keeps them), which are older
       # than the checkout just made, and the setup scripts rebuild an output that is not newer than its inputs. The key already
@@ -174,7 +174,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/test-bin
-          key: test-bin-${{ matrix.group || matrix.suite }}-${{ runner.os }}-${{ matrix.backend }}-${{ matrix.suite == 'poly' && hashFiles('lib/poly/**', 'lib/ast/**', 'tests/poly/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'tests/mrbbc/runtime/mruby_compat/**', 'tests/mrbbc/runtime/mrbrt.h', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') || hashFiles('lib/uop/**', 'lib/poly/**', 'lib/ast/rb/nfcast_rb_capi.h', 'tests/uop/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'tests/mrbbc/runtime/mruby_compat/**', 'tests/mrbbc/runtime/mrbrt.h', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}-${{ steps.key.outputs.go }}
+          key: test-bin-${{ matrix.group || matrix.suite }}-${{ runner.os }}-${{ matrix.backend }}-${{ matrix.suite == 'poly' && hashFiles('lib/poly/**', 'lib/ast/**', 'tests/poly/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'tests/mrbbc/runtime/mruby_compat/**', 'tests/mrbbc/runtime/mrbrt.h', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'tools/qbe-as/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') || hashFiles('lib/uop/**', 'lib/poly/**', 'lib/ast/rb/nfcast_rb_capi.h', 'tests/uop/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'tests/mrbbc/runtime/mruby_compat/**', 'tests/mrbbc/runtime/mrbrt.h', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'tools/qbe-as/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}-${{ steps.key.outputs.go }}
 
       - name: Restore the AST front end
         if: matrix.ffi
@@ -299,6 +299,7 @@ jobs:
               # QBE's arm64 exception tables (pads reading x0 and x1, the LSDA), against g++: the EH probes (--all adds
               # programs that need x86 inline assembly or the x86 long double, which this target refuses)
               tests/pathb-eh-tables/run.sh
+              tests/qbe-as/run.sh
               if [ "$GCC_BACKEND" = 1 ]; then NFCXX_BACKEND=gcc tests/run.sh; fi
               tests/lib/run.sh
               tests/target/run.sh
@@ -547,6 +548,7 @@ jobs:
             - ".github/workflows/ci.yml"
             mrbbc:
             - "tools/mrbbc/**"
+            - "tools/common/pathb_text.hpp"
             - "tests/mrbbc/**"
             - "bc2cpp/tools/mrbc_rb/**"
             - "tools/mmtk-mrbbc/**"
@@ -555,6 +557,7 @@ jobs:
             - "tests/lua54bc/runtime/**"
             - "bc2cpp/tools/script_world/reference_ruby.rb"
             - "bc2cpp/tools/bc2cpp/backend.rb"
+            - "bc2cpp/tools/bc2cpp/formats.rb"
             - "Gemfile"
             - "Gemfile.lock"
             - "scripts/pathb-qbe-emit.rb"
@@ -593,11 +596,11 @@ jobs:
             - "scripts/bc2cpp"
             - "scripts/setup-slot-bytecode.sh"
             - "tools/common/stack_slots.*"
+            - "tools/common/pathb_text.hpp"
             - "tools/lua54bc/**"
             - "tools/squirrelbc/**"
             - "tools/mpy/**"
             - "tools/quickjs/**"
-            - "tools/yarvbc/**"
             - "bc2cpp/**"
             - "tests/bc2cpp/**"
             - "tools/mrbbc/**"
@@ -752,6 +755,7 @@ jobs:
             run: |
               tests/pathb/run.sh
               tests/pathb-ir/run.sh
+              tests/pathb-ir-flat/run.sh
               tests/pathb-borrow/run.sh
               tests/wasm/run.sh
               NFCXX_WASM_OPT=1 tests/wasm/run.sh
@@ -999,6 +1003,7 @@ jobs:
               ruby tests/mrbbc/discovery/run.rb
               bundle exec tests/mrbbc/lower/run.sh
               MRBBC_GC_THRESHOLD=1 bundle exec tests/mrbbc/lower/run.sh
+              MRBBC_BACKEND=c MRBBC_LOWER_FLAGS=--compact bundle exec tests/mrbbc/lower/run.sh
               MRBBC_BACKEND=c bundle exec tests/mrbbc/lower/run.sh
               bundle exec tests/mrbbc/source_positions/run.sh
               bundle exec tests/mrbbc/rerun/run.sh
@@ -1013,6 +1018,8 @@ jobs:
               MRBBC_BC2CPP_FLAGS="--mrbbc-no-ic --mrbbc-shared-dispatch" tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
               tests/mrbbc/runtime/mruby_compat/test/run_native_gem.sh
               # CRuby C extensions, unmodified, against the CRuby layer: each output must equal CRuby's (this job's Ruby)
+              # (pg and openssl build against the system libpq and libssl)
+              sudo apt-get install -y -qq libpq-dev libssl-dev
               tests/mrbbc/runtime/cruby_compat/test/run.sh
               MRBBC_GC_THRESHOLD=1 tests/mrbbc/runtime/cruby_compat/test/run.sh
           # value 4 runs the suite with the runtime's gem parts compiled apart (docs/notes/mrbbc-pathb.md, "The runtime's gem
@@ -1206,7 +1213,7 @@ jobs:
           path: |
             build/mrbbc/mrbbc_lower
             build/mrbbc/mrbbc_lower.stamp
-          key: mrbbc-lower-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/mrbbc/*', 'scripts/setup-mrbbc.sh') }}
+          key: mrbbc-lower-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/mrbbc/*', 'tools/common/pathb_text.hpp', 'scripts/setup-mrbbc.sh') }}
 
       - name: Restore Naraku
         uses: actions/cache@v6
@@ -1294,6 +1301,8 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch14.rb
           bundle exec ruby tests/bc2cpp/mrbbc_gem_forms.rb
           bundle exec ruby tests/bc2cpp/mrbbc_eval_units.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_eval_scope.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_prelude.rb
           bundle exec ruby tests/bc2cpp/mrbbc_eval_bake.rb
           bundle exec ruby tests/bc2cpp/mrbbc_rescue.rb
           bundle exec ruby tests/bc2cpp/mrbbc_ensure.rb
@@ -1310,6 +1319,10 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_patterns_mm.rb
           bundle exec ruby tests/bc2cpp/mrbbc_string_subclass.rb
           bundle exec ruby tests/bc2cpp/mrbbc_stringio.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_socket.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_qbe_stream.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_c_stream.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_many_symbols.rb
           bundle exec ruby tests/bc2cpp/mrbbc_missing_features.rb
           bundle exec ruby tests/bc2cpp/mrbbc_block_param.rb
           bundle exec ruby tests/bc2cpp/mrbbc_apost.rb

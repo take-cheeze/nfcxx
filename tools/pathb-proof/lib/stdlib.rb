@@ -38,7 +38,10 @@ module PathbProof
       entry("^_ZNK?St(?:3__1)?\\d*(?:vector|array|basic_string)I.*E2at", "std::vector::at", [["throws", "size this ≤ arg1"], ["derives", "this"]], "throws std::out_of_range when out of bounds")
     ].freeze
 
+    @lookup_cache = {}
     def self.lookup(mangled)
+      return @lookup_cache[mangled] if @lookup_cache.key?(mangled)
+
       ENTRIES.each do |ent|
         next unless ent.pattern.match?(mangled)
 
@@ -47,9 +50,11 @@ module PathbProof
           Spec::Clause.new(kind, expr, nil, body, 0, nil, "stdlib", ent.qualifier)
         end
         fs = Spec::FunctionSpec.new(ent.name, [], nil, clauses)
-        return [fs, ent]
+        res = [fs, ent]
+        @lookup_cache[mangled] = res
+        return res
       end
-      nil
+      @lookup_cache[mangled] = nil
     end
   end
 end
