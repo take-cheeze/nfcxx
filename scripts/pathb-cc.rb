@@ -355,7 +355,7 @@ if mingw == 1
   die("pathb-cc: --target=mingw64 is a 64-bit target, not --i386") if i386 == 1
   dump_opts << "--target=mingw64"
   qbe_target = "amd64_win"
-  ENV["PATHB_QBE_TARGET"] = qbe_target
+  i386opt = ["--target=amd64_win"]
   vectorize = 0
   pic = []
   nopie = []
@@ -415,7 +415,7 @@ if ENV["PATHB_IR"].to_s.empty?
     warn("pathb-cc: #{src}: the front end ran over #{timeout_s} s (--timeout) and was stopped") if frc == 124
     exit frc unless frc == 0
     if File.size?(vec_list)
-      vec_obj, vec_why = PathbVecHelpers.build(vec_list, tmp, csky == 1 ? "#{csky_prefix}g++" : "c++")
+      vec_obj, vec_why = PathbVecHelpers.build(vec_list, tmp, csky == 1 ? "#{csky_prefix}g++" : mingw == 1 ? "x86_64-w64-mingw32-g++" : "c++")
       if vec_why
         warn("pathb-cc: #{src}: #{vec_why}")
         unless keep.empty?
@@ -695,11 +695,10 @@ end
 
 # the vector helpers join the object (a relocatable link)
 if vec_obj
-  die("pathb-cc: #{src}: the GNU vector helpers are not built for --target=mingw64", 3) if mingw == 1
   joined = File.join(tmp, "#{n}.joined.o")
   # (the helpers carry no DSP attribute, which ld refuses to mix: see scripts/nfcxx-csky.rb)
   mix = csky == 1 && csky_cpu.end_with?("803e", "803ef") ? ["--no-warn-mismatch"] : []
-  run!(csky == 1 ? "#{csky_prefix}ld" : "ld", *mix, "-r", "-o", joined, out, vec_obj)
+  run!(csky == 1 ? "#{csky_prefix}ld" : mingw == 1 ? "x86_64-w64-mingw32-ld" : "ld", *mix, "-r", "-o", joined, out, vec_obj)
   FileUtils.mv(joined, out)
   FileUtils.cp([vec_list, File.join(tmp, "vh.cc")], keep) unless keep.empty?
 end

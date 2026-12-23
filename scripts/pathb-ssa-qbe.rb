@@ -189,7 +189,8 @@ module Qbe
     # interpose (not static) is read through the GOT or a pointer cell, never as a PC-relative reference, which ld rejects for
     # a symbol of a shared object (R_X86_64_PC32 "can not be used when making a shared object").
     # darwin: the module is for a Darwin target (the builder sets it from the host; a closed script world has no RbConfig).
-    attr_accessor :ptr32, :csky, :hardfp, :regparm3, :xadd, :cmpxchg, :jtab, :safe, :asan, :prof, :darwin, :got_extern, :pic
+    # win64: the QBE target is amd64_win (docs/notes/pathb-windows.md).
+    attr_accessor :ptr32, :csky, :hardfp, :regparm3, :xadd, :cmpxchg, :jtab, :safe, :asan, :prof, :darwin, :got_extern, :pic, :win64
     attr_accessor :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :nothrow, :debug_lines, :cxx
   end
   # --asan, milestone 2: the redzone on each side of a slot that stays in memory (poisoned at the function's entry, unpoisoned
@@ -572,13 +573,33 @@ module Qbe
       parts << "z 1"   # padding: see the safe-pointers section of docs/notes/safe-pointers.md
       Qbe.sp_objects << [symbol(g[1].raw), size]
     end
+    return emutls_data(symbol(g[1].raw), flags, size, align, parts) if Qbe.win64 && flags.include?("thread")
+
     linkage = (flags.include?("thread") ? "thread " : "") + (flags.include?("static") ? "" : "export ")
     marker = flags.include?("weak") ? "# pathb-weak #{symbol(g[1].raw)}\n" : ""
+    marker += "# pathb-weak-attr #{symbol(g[1].raw)}\n" if g.any? { |x| x.is_a?(Array) && x.length == 2 && x[0] == "weak" }
+    marker += "# pathb-rodata #{symbol(g[1].raw)}\n" if flags.include?("rodata")
     if sec
-      sec_flags = sec[2] == "ro" ? "a" : "aw"
+      sec_flags = Qbe.win64 ? (sec[2] == "ro" ? "dr" : "dw") : sec[2] == "ro" ? "a" : "aw"
       linkage += "section " + sec[1].raw + " " + '"' + sec_flags + '"' + " "
     end
     "#{marker}#{linkage}data $#{symbol(g[1].raw)} = align #{align} { #{parts.join(', ')} }"
+  end
+
+  # Windows x64: a thread-local object as MinGW's gcc makes it (emulated TLS, libgcc's __emutls_get_address): the control object
+  # __emutls_v.SYM (size, alignment, the runtime's index, the initial value) and the initial value __emutls_t.SYM, which an
+  # object of zeros has none of. SYM itself is not a symbol of the program, so nothing else can refer to it by mistake.
+  def emutls_data(sym, flags, size, align, parts)
+    linkage = flags.include?("static") ? "" : "export "
+    weak = flags.include?("weak")
+    zero = parts.all? { |x| x.start_with?("z ") }
+    out = +""
+    unless zero
+      out << "# pathb-weak __emutls_t.#{sym}\n# pathb-rodata __emutls_t.#{sym}\n" if weak
+      out << "#{linkage}data $__emutls_t.#{sym} = align #{align} { #{parts.join(", ")} }\n"
+    end
+    out << "# pathb-weak __emutls_v.#{sym}\n" if weak
+    out << "#{linkage}data $__emutls_v.#{sym} = align 8 { l #{size}, l #{align}, l 0, l #{zero ? "0" : "$__emutls_t.#{sym}"} }"
   end
 
   # One function. An SSA register %N is %vN, a parameter %k is %pk, and an object of a slot that was not promoted
@@ -798,6 +819,7 @@ module Qbe
       # (weak attr), __attribute__((weak)) on a definition, is the same: a weak symbol that is also an interface symbol.
       weak = @form.drop(2).any? { |p| p.is_a?(Array) && head(p) == "weak" }
       @lines << "# pathb-weak #{@name}" if weak
+      @lines << "# pathb-weak-attr #{@name}" if weak && @form.drop(2).any? { |p| p.is_a?(Array) && head(p) == "weak" && p.length == 2 }
       # A static function has internal linkage: without `export` the symbol is local to the object (two units with a static
       # inline `read32le` each, TinyCC's, otherwise collide at link time).
       static = @form.drop(2).any? { |p| p.is_a?(Array) && head(p) == "static" }
@@ -1126,7 +1148,15 @@ end
     def tls_address(raw)
       sym = Qbe.symbol(raw)
       t = fresh
-      if Qbe.pic && !Qbe.aarch64 && !Qbe.darwin && !Qbe.ptr32 && sym.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/)
+      if Qbe.win64
+        info = @globals[raw]
+        cell = "$__emutls_v.#{sym}"
+        if info && info[:extern]
+          cell = fresh
+          @lines << "  #{cell} =l copy extern $__emutls_v.#{sym}"
+        end
+        @lines << "  #{t} =l call $__emutls_get_address(l #{cell})"
+      elsif Qbe.pic && !Qbe.aarch64 && !Qbe.darwin && !Qbe.ptr32 && sym.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/)
         helper = "tlsaddr:#{sym}"
         asm_helpers << helper unless asm_helpers.include?(helper)
         @lines << "  #{t} =l call $__pathb_tlsaddr_#{sym}()"
@@ -2038,6 +2068,11 @@ end
           # A weak undefined object is loaded through the GOT in the existing emitter; that is not modelled here.
           # A weak undefined object is read through the GOT (`copy extern`), so an absent definition reads as null.
           raise QbeUnsupported, "a thread-local object on a 32-bit target" if info[:thread] && Qbe.ptr32 && !Qbe.csky
+          if info[:thread] && Qbe.win64
+            return @tls_cache[x.raw] if @tls_cache.key?(x.raw)
+
+            return tls_address(x.raw)
+          end
           if info[:weak] && info[:extern] && !Qbe.ptr32   # the 32-bit targets are not position independent: a direct reference
             t = fresh
             @lines << "  #{t} =l copy extern $#{Qbe.symbol(x.raw)}"
@@ -3883,6 +3918,7 @@ end
       size = int_lit(f[2])
       align = int_lit(f[3])
       tn = ":ty#{abi.size}"
+      tn = ":__nfcxx_i128" if win64 && f[1].raw.delete('"') == "__nfcxx_i128"   # QBE returns it in %xmm0, as gcc does (3rd/qbe, amd64/winabi.c)
       spec = f[4]
       # QBE has no type alignment past 16. A memory-class value (CUDA's long4_32a: 32 bytes, align 32; crossbeam's
       # CachePadded in mrustc's C: align 128) is passed as a pointer to the caller's copy, and this route only loads and
@@ -4436,10 +4472,20 @@ end
     digest = sha1_hex("#{hex}|#{ops.map { |o| [o[:kind], o[:code], o[:size]].join(",") }.join(";")}|#{clobbers.join(",")}|#{labels.join(",")}|#{flat}|#{section}")[0, 12]
     sym = "__pathb_asm_#{digest}"
     body = parts.map { |x| x.is_a?(Array) ? ".L#{sym}_#{x[0]}" : x }.join
-    lines = [section ? ".section #{section},\"ax\",@progbits" : ".text", ".weak #{sym}", ".type #{sym}, @function", "#{sym}:", "\tpushq %rbp", "\tmovq %rsp, %rbp"]
-    ASM_SAVED.each { |r| lines << "\tpushq %#{r}" }
-    # 6 pushes and the return address leave %rsp 8 mod 16: 24 more bytes make it 16-aligned for a call in the template.
-    lines << "\tsubq $24, %rsp" << "\tmovq %rdi, -48(%rbp)" << "\tmovq -48(%rbp), %r11"
+    # Windows x64 (PE): a COMDAT section, no symbol type or size; the block is in %rcx, %rsi and %rdi are the caller's too, and a
+    # call in the template has its 32 bytes of shadow space. (%xmm6-%xmm15 are: QBE saves them in the function that calls this one.)
+    win = Qbe.win64
+    saved = win ? ASM_SAVED + %w[rsi rdi] : ASM_SAVED
+    slot = "-#{8 * saved.size + 8}(%rbp)"
+    lines = if win
+              [".section #{section || ".text"}$#{sym},\"xr\"", ".linkonce discard", ".globl #{sym}", "#{sym}:"]
+            else
+              [section ? ".section #{section},\"ax\",@progbits" : ".text", ".weak #{sym}", ".type #{sym}, @function", "#{sym}:"]
+            end
+    lines << "\tpushq %rbp" << "\tmovq %rsp, %rbp"
+    saved.each { |r| lines << "\tpushq %#{r}" }
+    # 6 pushes (8 on Windows) and the return address leave %rsp 8 mod 16: 24 more bytes make it 16-aligned for a call in the template.
+    lines << "\tsubq $#{win ? 56 : 24}, %rsp" << "\tmovq #{win ? "%rcx" : "%rdi"}, #{slot}" << "\tmovq #{slot}, %r11"
     ops.each_with_index do |o, i|
       if %w[in inout mem].include?(o[:kind])
         lines << (o[:code] == "x" ? "\t#{o[:size] == 4 ? "movss" : "movsd"} #{8 * i}(%r11), %#{regs[i]}" : "\tmovq #{8 * i}(%r11), %#{regs[i]}")
@@ -4455,20 +4501,20 @@ end
       lines << "\tset#{o[:code]} %#{ASM_REGS.fetch(regs[i])[3]}" << "\tmovzbl %#{ASM_REGS.fetch(regs[i])[3]}, %#{ASM_REGS.fetch(regs[i])[1]}"
     end
     lines << ".L#{sym}_exit:" unless labels.empty?
-    lines << "\tmovq -48(%rbp), %r11"
+    lines << "\tmovq #{slot}, %r11"
     ops.each_with_index do |o, i|
       next unless %w[out inout flag gsel].include?(o[:kind])
 
       lines << (o[:code] == "x" ? "\t#{o[:size] == 4 ? "movss" : "movsd"} %#{regs[i]}, #{8 * i}(%r11)" : "\tmovq %#{regs[i]}, #{8 * i}(%r11)")
     end
-    lines << "\tleaq -#{8 * ASM_SAVED.size}(%rbp), %rsp"
-    lines.concat(ASM_SAVED.reverse.map { |r| "\tpopq %#{r}" })
+    lines << "\tleaq -#{8 * saved.size}(%rbp), %rsp"
+    lines.concat(saved.reverse.map { |r| "\tpopq %#{r}" })
     lines << "\tpopq %rbp" << "\tret"
     gi = ops.index { |o| o[:kind] == "gsel" }
     labels.each_with_index do |_, li|
       lines << ".L#{sym}_#{li + 1}:" << "\tmovl $#{li + 1}, %#{ASM_REGS.fetch(regs[gi])[1]}" << "\tjmp .L#{sym}_exit"
     end
-    lines << ".size #{sym}, .-#{sym}"
+    lines << ".size #{sym}, .-#{sym}" unless win
     [sym, lines.join("\n") + "\n"]
   end
 

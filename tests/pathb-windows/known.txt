@@ -1,0 +1,5 @@
+# The programs that neither give their EXPECT status on Windows x64 nor agree with MinGW's g++ (tests/pathb-windows/run.sh):
+# NAME | what happens | why. A program for LP64 can trap here where g++ goes on: Path B checks what the language leaves undefined.
+pathb-qbe/cases/floats        | abort | (long)1e15 is out of the range of a 4-byte long: Path B's checked conversion traps, gcc's gives INT_MIN
+pathb-qbe/cases/longdouble_ops | abort | the same: 18446744073709551615.0L to a 4-byte unsigned long
+pathb-qbe/cases/alias_weakref_ifunc | refused | PE has no indirect functions; gcc refuses it too
