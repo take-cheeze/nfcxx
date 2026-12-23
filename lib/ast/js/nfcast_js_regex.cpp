@@ -2,6 +2,7 @@
 // backtracking matcher with an explicit backtrack stack, so a long match does not recurse on the C stack (only a
 // lookaround nests a run). Then RegExp objects and the natives the prelude's RegExp methods are built on.
 #include <algorithm>
+#include <set>
 
 #include "nfcast_js_impl.hpp"
 
@@ -49,7 +50,8 @@ struct RegexProg {
   int ngroups = 1;  // with group 0
   int nloops = 0;
   std::vector<std::pair<std::u16string, int>> names;
-  bool icase = false, multiline = false, dotall = false, unicode = false;
+  bool icase = false, multiline = false, dotall = false, unicode = false;  // unicode: u or v
+  bool sets = false;  // v
   int refs = 1;  // the objects (and the state's cache) that share the program
   // FIRST_SET: when has_first, a match starts with an ASCII unit of FIRST or, if first_other, with any other unit, and
   // is never empty. anchored: a match starts at position 0 only.
@@ -58,24 +60,6 @@ struct RegexProg {
 };
 
 namespace {
-
-std::uint32_t canon(std::uint32_t c) {
-  if (c < 128) return c >= 'a' && c <= 'z' ? c - 32 : c;
-  if (c == 0xb5) return 0x39c;
-  if (c >= 0xe0 && c <= 0xfe && c != 0xf7) return c - 32;
-  if (c == 0xff) return 0x178;
-  if (c >= 0x100 && c <= 0x17f) {
-    if ((c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17e)) return c & 1 ? c : c - 1;
-    if (c == 0x131 || c == 0x138 || c == 0x149 || c == 0x17f || c == 0x130) return c;
-    return c & 1 ? c - 1 : c;
-  }
-  if (c >= 0x3b1 && c <= 0x3c9 && c != 0x3c2) return c - 32;
-  if (c == 0x3c2) return 0x3a3;
-  if (c >= 0x430 && c <= 0x44f) return c - 32;
-  if (c >= 0x450 && c <= 0x45f) return c - 80;
-  if (c >= 0xff41 && c <= 0xff5a) return c - 32;
-  return c;
-}
 
 bool is_word(std::uint32_t c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
 bool is_line_end(std::uint32_t c) { return c == '\n' || c == '\r' || c == 0x2028 || c == 0x2029; }
@@ -105,20 +89,50 @@ void normalize_class(RClass& k) {
   k.ranges.resize(w);
 }
 
-bool class_has(const RClass& k, std::uint32_t c, bool icase) {
-  bool in = in_ranges(k, c);
-  if (!in && icase) {
-    std::uint32_t u = canon(c);
-    in = in_ranges(k, u);
-    if (!in) {
-      // The characters that fold to the same one as C: the lower-case forms of the tables in canon().
-      std::uint32_t lows[] = {u + 32, u + 1, u + 80, u == 0x39c ? 0xb5u : u, u == 0x178 ? 0xffu : u, u == 0x3a3 ? 0x3c2u : u};
-      for (std::uint32_t l : lows)
-        if (!in && l != u && canon(l) == u) in = in_ranges(k, l);
+// With the i flag a class holds every character equal to one of its own (close_case), so matching looks up C alone.
+bool class_has(const RClass& k, std::uint32_t c) { return in_ranges(k, c) != k.negate; }
+
+// CASE_CLOSED: adds to the (normalized) class the characters regex_canon makes equal to one it has.
+void close_case(RClass& k, bool unicode) {
+  normalize_class(k);
+  if (k.ranges.empty() || (k.ranges.size() == 1 && k.ranges[0].first == 0 && k.ranges[0].second >= 0x10ffff)) return;
+  const auto& pairs = regex_case_pairs(unicode);
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> more;
+  bool ascii = !unicode && k.ranges.back().second < 128;  // without u, ASCII is equal to ASCII only
+  for (std::size_t i = 0; i < pairs.size();) {
+    std::uint32_t c = pairs[i].first;
+    if (ascii && c >= 128) break;
+    std::size_t e = i;
+    bool has = in_ranges(k, c);
+    for (; e < pairs.size() && pairs[e].first == c; e++) has = has || in_ranges(k, pairs[e].second);
+    if (has) {
+      more.push_back({c, c});
+      for (std::size_t q = i; q < e; q++) more.push_back({pairs[q].second, pairs[q].second});
     }
+    i = e;
   }
-  return in != k.negate;
+  k.ranges.insert(k.ranges.end(), more.begin(), more.end());
+  normalize_class(k);
 }
+
+void complement(RClass& k) {
+  normalize_class(k);
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> r;
+  std::uint32_t from = 0;
+  for (auto& x : k.ranges) {
+    if (x.first > from) r.push_back({from, x.first - 1});
+    from = x.second + 1;
+  }
+  if (from <= 0x10ffff) r.push_back({from, 0x10ffff});
+  k.ranges.swap(r);
+}
+
+// What a class with the v flag stands for: characters, and strings of none or several of them.
+struct VSet {
+  RClass chars;
+  std::set<std::u32string> strings;
+  bool may = false;  // MayContainStrings: such a class cannot be negated
+};
 
 struct RCompiler {
   RegexProg& P;
@@ -129,6 +143,12 @@ struct RCompiler {
   std::uint8_t fl = 0;  // the flags in force (RIns::fl)
   std::string err;
   int total_groups = 0;
+  bool bad_name = false;
+  // Where the cursor is among alternatives, as (disjunction, alternative) from the outside in: groups of one name may
+  // stand in different alternatives of a disjunction only (DUPLICATE_NAMES).
+  std::vector<std::pair<int, int>> path;
+  std::vector<std::pair<std::u16string, std::vector<std::pair<int, int>>>> named;
+  int disjunctions = 0;
   int depth = 0;
 
   RCompiler(RegexProg& p, const std::u16string& pat) : P(p), s(pat), u(p.unicode) {}
@@ -142,6 +162,7 @@ struct RCompiler {
   int emit(ROp op, int x = 0, int y = 0) {
     P.code.push_back(RIns{static_cast<std::uint8_t>(op), back, x, y, 0, 0, true, 0, 0});
     P.code.back().fl = fl;
+    if (op == R_CHAR && (fl & F_ICASE)) P.code.back().y = static_cast<std::int32_t>(regex_canon(x, u));
     return static_cast<int>(P.code.size()) - 1;
   }
   int here() { return static_cast<int>(P.code.size()); }
@@ -162,14 +183,92 @@ struct RCompiler {
           total_groups++;
         } else if (at(k + 2) == '<' && at(k + 3) != '=' && at(k + 3) != '!') {
           total_groups++;
-          std::size_t e = s.find(u'>', k + 3);
-          if (e != std::u16string::npos) {
-            std::u16string name = s.substr(k + 3, e - k - 3);
-            P.names.push_back({name, total_groups});
-          }
+          std::size_t e;
+          std::u16string name;
+          if (group_name(k + 3, name, e)) P.names.push_back({name, total_groups});
+          else bad_name = true;  // reported when the group is reached; \\k is a reference from here on
         }
       }
     }
+  }
+
+  void emit_class(RClass& k) {
+    if (fl & F_ICASE) close_case(k, u);
+    else normalize_class(k);
+    P.classes.push_back(std::move(k));
+    emit(R_CLASS, static_cast<int>(P.classes.size()) - 1);
+  }
+
+  // A set of the v flag: its strings from the longest to the shortest, the characters among them, as alternatives.
+  void emit_set(VSet& v) {
+    bool empty = v.strings.erase(std::u32string()) > 0;
+    std::vector<std::u32string> order(v.strings.begin(), v.strings.end());
+    std::stable_sort(order.begin(), order.end(), [](const std::u32string& a, const std::u32string& b) { return a.size() > b.size(); });
+    std::vector<int> ends;
+    for (auto& str : order) {
+      int split = emit(R_JMP, 0, 1);
+      for (std::size_t k = 0; k < str.size(); k++) emit(R_CHAR, static_cast<int>(str[back ? str.size() - 1 - k : k]));
+      ends.push_back(emit(R_JMP));
+      P.code[split].x = here();
+    }
+    int split = empty ? emit(R_JMP, 0, 1) : -1;
+    emit_class(v.chars);
+    if (empty) P.code[split].x = here();
+    for (int e : ends) P.code[e].x = here();
+  }
+
+  // A group's name at K (after the <), up to its >: escapes decoded, each character one an identifier may have there.
+  bool group_name(std::size_t k, std::u16string& name, std::size_t& end) {
+    auto cp = [&](std::uint32_t& c) {
+      c = at(k++);
+      if (c == '\\') {
+        if (at(k) != 'u') return false;
+        k++;
+        auto hex4 = [&](std::uint32_t& v) {
+          v = 0;
+          for (int q = 0; q < 4; q++) {
+            int h = hexv(at(k + q));
+            if (h < 0) return false;
+            v = v * 16 + h;
+          }
+          k += 4;
+          return true;
+        };
+        if (at(k) == '{') {
+          c = 0;
+          std::size_t from = ++k;
+          for (; at(k) != '}'; k++) {
+            int h = hexv(at(k));
+            if (h < 0 || c > 0x10ffff) return false;
+            c = c * 16 + h;
+          }
+          if (k++ == from) return false;
+          return c <= 0x10ffff;
+        }
+        if (!hex4(c)) return false;
+        std::uint32_t lo;
+        if (c >= 0xd800 && c < 0xdc00 && at(k) == '\\' && at(k + 1) == 'u') {
+          k += 2;
+          if (!hex4(lo) || lo < 0xdc00 || lo >= 0xe000) return false;
+          c = 0x10000 + ((c - 0xd800) << 10) + (lo - 0xdc00);
+        }
+        return true;
+      }
+      if (c >= 0xd800 && c < 0xdc00 && at(k) >= 0xdc00 && at(k) < 0xe000) c = 0x10000 + ((c - 0xd800) << 10) + (at(k++) - 0xdc00);
+      return true;
+    };
+    name.clear();
+    while (k < s.size() && s[k] != '>') {
+      std::uint32_t c;
+      if (!cp(c) || !unicode_id(c, name.empty())) return false;
+      if (c >= 0x10000) {
+        name.push_back(static_cast<char16_t>(0xd800 + ((c - 0x10000) >> 10)));
+        c = 0xdc00 + ((c - 0x10000) & 0x3ff);
+      }
+      name.push_back(static_cast<char16_t>(c));
+    }
+    end = k + 1;
+    return k < s.size() && !name.empty();
   }
 
   std::uint32_t read_cp() {
@@ -191,7 +290,8 @@ struct RCompiler {
   }
 
   // After \p or \P: {Name} or {Name=Value}, whose code points (or the others, for \P) join the class.
-  bool property(RClass& k, bool negate) {
+  bool property(VSet& v, bool negate) {
+    RClass& k = v.chars;
     if (at(i) != '{') {
       fail("Invalid property name");
       return false;
@@ -214,10 +314,22 @@ struct RCompiler {
       fail("Unicode property escapes need the Unicode tables (NFCAST_JS_NARAKU)");
       return false;
     }
+    std::vector<std::u32string> strings;
+    if (P.sets && !negate && unicode_string_property(name, strings)) {
+      for (auto& str : strings) v_string(v, str);
+      v.may = true;
+      return true;
+    }
     std::vector<std::pair<std::uint32_t, std::uint32_t>> set;
     if (!unicode_property(name, set)) {
       fail("Invalid property name");
       return false;
+    }
+    if (negate && P.sets && (fl & F_ICASE)) {  // with v the property is folded before it is complemented
+      RClass t;
+      t.ranges = set;
+      close_case(t, u);
+      set.swap(t.ranges);
     }
     if (!negate) {
       for (auto& r : set) k.ranges.push_back(r);
@@ -232,15 +344,17 @@ struct RCompiler {
     return true;
   }
 
-  static void add_class(RClass& k, char16_t kind) {
+  void add_class(RClass& k, char16_t kind) {
     static const std::pair<std::uint32_t, std::uint32_t> digit[] = {{'0', '9'}};
     static const std::pair<std::uint32_t, std::uint32_t> word[] = {{'0', '9'}, {'A', 'Z'}, {'_', '_'}, {'a', 'z'}};
+    static const std::pair<std::uint32_t, std::uint32_t> folded_word[] = {{'0', '9'}, {'A', 'Z'}, {'_', '_'}, {'a', 'z'}, {0x17f, 0x17f}, {0x212a, 0x212a}};
     static const std::pair<std::uint32_t, std::uint32_t> space[] = {{9, 13},         {32, 32},         {0xa0, 0xa0},     {0x1680, 0x1680}, {0x2000, 0x200a}, {0x2028, 0x2029},
                                                                   {0x202f, 0x202f}, {0x205f, 0x205f}, {0x3000, 0x3000}, {0xfeff, 0xfeff}};
     const std::pair<std::uint32_t, std::uint32_t>* set = digit;
     std::size_t n = 1;
     char16_t low = kind | 0x20;
-    if (low == 'w') set = word, n = 4;
+    if (low == 'w' && u && (fl & F_ICASE)) set = folded_word, n = 6;  // WORD_CHARS
+    else if (low == 'w') set = word, n = 4;
     else if (low == 's') set = space, n = 10;
     if (kind == low) {
       for (std::size_t q = 0; q < n; q++) k.ranges.push_back(set[q]);
@@ -349,7 +463,7 @@ struct RCompiler {
         i++;
         return true;
       }
-      if ((c == 'k' && !u && P.names.empty()) || ((c == 'B') && in_class && !u)) {
+      if ((c == 'k' && !u && P.names.empty() && !bad_name) || ((c == 'B') && in_class && !u)) {
         out = c;
         i++;
         return true;
@@ -379,6 +493,11 @@ struct RCompiler {
   }
 
   void char_class() {
+    if (P.sets) {
+      VSet v;
+      if (v_class(v)) emit_set(v);
+      return;
+    }
     RClass k;
     if (at(i) == '^') k.negate = true, i++;
     for (;;) {
@@ -411,8 +530,152 @@ struct RCompiler {
         k.ranges.push_back({lo, lo});
       }
     }
-    P.classes.push_back(k);
-    emit(R_CLASS, static_cast<int>(P.classes.size()) - 1);
+    emit_class(k);
+  }
+
+  // ---- classes with the v flag ----
+
+  // One character of such a class (or of \\q{...}): the characters with a meaning there have to be escaped.
+  bool v_char(std::uint32_t& out) {
+    char16_t c = at(i);
+    if (!more()) return fail("Unterminated character class"), false;
+    if (c == '\\') {
+      i++;
+      char16_t e = at(i);
+      if (e == 'b') out = '\b', i++;
+      else if (e < 128 && e && strchr("&-!#%,:;<=>@`~", e)) out = e, i++;
+      else if (!char_escape(out, false)) fail("Invalid escape");
+      return err.empty();
+    }
+    if (c < 128 && c && strchr("()[]{}/-|", c)) return fail("Invalid character in character class"), false;
+    if (c < 128 && c && c == at(i + 1) && strchr("&!#$%*+,.:;<=>?@^`~", c)) return fail("Invalid set operation in character class"), false;
+    out = read_cp();
+    return true;
+  }
+
+  void v_close(VSet& v) {
+    if (fl & F_ICASE) close_case(v.chars, u);
+    else normalize_class(v.chars);
+  }
+
+  // A string of a set; one of a single character is that character.
+  void v_string(VSet& v, std::u32string str) {
+    if (str.size() == 1) {
+      v.chars.ranges.push_back({str[0], str[0]});
+      return;
+    }
+    v.may = true;
+    if (fl & F_ICASE)
+      for (char32_t& c : str) c = regex_canon(c, true);
+    v.strings.insert(std::move(str));
+  }
+
+  // One operand; SINGLE: a character (C), which may start a range.
+  bool v_operand(VSet& v, bool& single, std::uint32_t& c) {
+    single = false;
+    if (at(i) == '[') {
+      i++;
+      return v_class(v);
+    }
+    if (at(i) == '\\') {
+      char16_t e = at(i + 1);
+      if (e == 'd' || e == 'D' || e == 'w' || e == 'W' || e == 's' || e == 'S') {
+        i += 2;
+        add_class(v.chars, e);
+        return true;
+      }
+      if (e == 'p' || e == 'P') {
+        i += 2;
+        return property(v, e == 'P');
+      }
+      if (e == 'q') {
+        i += 2;
+        if (at(i) != '{') return fail("Invalid escape"), false;
+        i++;
+        std::u32string str;
+        for (;;) {
+          if (at(i) == '|' || at(i) == '}') {
+            v_string(v, str);
+            str.clear();
+            if (s[i++] == '}') return true;
+            continue;
+          }
+          std::uint32_t x;
+          if (!v_char(x)) return false;
+          str.push_back(x);
+        }
+      }
+    }
+    if (!v_char(c)) return false;
+    single = true;
+    return true;
+  }
+
+  // The class after its [: a union of characters, ranges and operands, or operands joined by one of && and --.
+  bool v_class(VSet& v) {
+    if (++depth > 200) return fail("Regular expression too deeply nested"), false;
+    bool negate = at(i) == '^';
+    if (negate) i++;
+    char16_t op = 0;
+    bool unions = false, joined = false;  // a range, or a second member with no operator before it: no operator may follow
+    for (bool first = true; at(i) != ']' || !more(); first = false) {
+      if (!more()) return fail("Unterminated character class"), false;
+      if (!first && (at(i) == '&' || at(i) == '-') && at(i + 1) == at(i)) {
+        if ((op && op != at(i)) || at(i + 2) == '&') return fail("Invalid set operation in character class"), false;
+        op = at(i);
+        i += 2;
+      } else if (op) {
+        return fail("Invalid set operation in character class"), false;
+      }
+      VSet x;
+      bool single;
+      std::uint32_t lo = 0, hi = 0;
+      if (!v_operand(x, single, lo)) return false;
+      if (single && !op && at(i) == '-' && at(i + 1) != '-') {
+        i++;
+        VSet y;
+        if (!v_operand(y, single, hi)) return false;
+        if (!single) return fail("Invalid character class"), false;
+        if (hi < lo) return fail("Range out of order in character class"), false;
+        x.chars.ranges.push_back({lo, hi});
+        single = false;
+        unions = true;
+      } else if (single) {
+        x.chars.ranges.push_back({lo, lo});
+      }
+      if (!op) {
+        if (!first || unions) joined = true;
+        v.chars.ranges.insert(v.chars.ranges.end(), x.chars.ranges.begin(), x.chars.ranges.end());
+        v.strings.insert(x.strings.begin(), x.strings.end());
+        v.may = v.may || x.may;
+        continue;
+      }
+      if (joined) return fail("Invalid set operation in character class"), false;
+      v_close(v);
+      v_close(x);
+      if (op == '-') {
+        // v without x: the complement of (the complement of v, or x)
+        complement(v.chars);
+        v.chars.ranges.insert(v.chars.ranges.end(), x.chars.ranges.begin(), x.chars.ranges.end());
+        complement(v.chars);
+        for (auto& str : x.strings) v.strings.erase(str);
+      } else {
+        complement(v.chars);
+        complement(x.chars);
+        v.chars.ranges.insert(v.chars.ranges.end(), x.chars.ranges.begin(), x.chars.ranges.end());
+        complement(v.chars);
+        for (auto it = v.strings.begin(); it != v.strings.end();) it = x.strings.count(*it) ? std::next(it) : v.strings.erase(it);
+        v.may = v.may && x.may;
+      }
+    }
+    i++;
+    depth--;
+    if (negate) {
+      if (v.may) return fail("Negated character class may contain strings"), false;
+      v_close(v);
+      complement(v.chars);
+    }
+    return true;
   }
 
   // One member of a class: a character (OUT), or a class escape added to K (SET).
@@ -431,7 +694,9 @@ struct RCompiler {
     }
     if (u && (c == 'p' || c == 'P')) {
       i++;
-      if (!property(k, c == 'P')) return false;
+      VSet v;
+      if (!property(v, c == 'P')) return false;
+      k.ranges.insert(k.ranges.end(), v.chars.ranges.begin(), v.chars.ranges.end());
       set = true;
       return true;
     }
@@ -546,18 +811,21 @@ struct RCompiler {
       } else {
         if (at(i) == '?') {
           if (at(i + 1) != '<') return fail("Invalid group");
-          std::size_t e = s.find(u'>', i + 2);
-          if (e == std::u16string::npos || e == i + 2) return fail("Invalid capture group name");
-          for (std::size_t k = i + 2; k < e; k++) {
-            char16_t n = s[k];
-            bool ok = (n >= 'a' && n <= 'z') || (n >= 'A' && n <= 'Z') || n == '_' || n == '$' || n >= 0x80 || (k > i + 2 && n >= '0' && n <= '9') || n == '\\';
-            if (!ok) return fail("Invalid capture group name");
+          std::size_t e;
+          std::u16string name;
+          if (!group_name(i + 2, name, e)) return fail("Invalid capture group name");
+          for (auto& nm : named) {
+            if (nm.first != name) continue;
+            bool apart = false;  // the first place the two paths differ is in one disjunction
+            for (std::size_t q = 0; q < path.size() && q < nm.second.size(); q++)
+              if (path[q] != nm.second[q]) {
+                apart = path[q].first == nm.second[q].first;
+                break;
+              }
+            if (!apart) return fail("Duplicate capture group name");
           }
-          std::u16string name = s.substr(i + 2, e - i - 2);
-          int count = 0;
-          for (auto& nm : P.names) count += nm.first == name;
-          if (count > 1) return fail("Duplicate capture group name");
-          i = e + 1;
+          named.push_back({name, path});
+          i = e;
         }
         int g = P.ngroups++;
         emit(R_SAVE, back ? g * 2 + 1 : g * 2);
@@ -585,24 +853,22 @@ struct RCompiler {
         i++;
         RClass k;
         add_class(k, e);
-        P.classes.push_back(k);
-        emit(R_CLASS, static_cast<int>(P.classes.size()) - 1);
-      } else if (e == 'k' && (u || !P.names.empty())) {
+        emit_class(k);
+      } else if (e == 'k' && (u || !P.names.empty() || bad_name)) {
         if (at(i + 1) != '<') return fail("Invalid named reference");
-        std::size_t end = s.find(u'>', i + 2);
-        if (end == std::u16string::npos) return fail("Invalid named reference");
-        std::u16string name = s.substr(i + 2, end - i - 2);
-        int g = -1;
-        for (auto& nm : P.names)
-          if (nm.first == name) g = nm.second;
-        if (g < 0) return fail("Invalid named capture referenced");
-        i = end + 1;
-        emit(R_BACKREF, g);
+        std::size_t end;
+        std::u16string name;
+        if (!group_name(i + 2, name, end)) return fail("Invalid named reference");
+        bool any = false;
+        for (auto& nm : P.names)  // of several groups with the name at most one took part: the others match nothing
+          if (nm.first == name) any = true, emit(R_BACKREF, nm.second);
+        if (!any) return fail("Invalid named capture referenced");
+        i = end;
       } else if ((e == 'p' || e == 'P') && u) {
         i++;
-        P.classes.emplace_back();
-        if (!property(P.classes.back(), e == 'P')) return;
-        emit(R_CLASS, static_cast<int>(P.classes.size()) - 1);
+        VSet v;
+        if (!property(v, e == 'P')) return;
+        emit_set(v);
       } else if (e >= '1' && e <= '9') {
         std::size_t save = i;
         double n = 0;
@@ -665,9 +931,12 @@ struct RCompiler {
     }
   }
 
-  void disjunction() {
+  void disjunction(int id = -1, int alt = 0) {
     int start = here();
+    if (id < 0) id = disjunctions++;
+    path.push_back({id, alt});
     alternative();
+    path.pop_back();
     if (!err.empty() || at(i) != '|' || !more()) return;
     i++;
     // a|b: a split before the left side (R_JMP with y = 1: go on, with X as the other way), a jump over the right side.
@@ -681,7 +950,7 @@ struct RCompiler {
     }
     int jmp = emit(R_JMP, 0, 0);
     P.code[start].x = here();
-    disjunction();
+    disjunction(id, alt + 1);
     P.code[jmp].x = here();
   }
 };
@@ -710,7 +979,8 @@ struct Matcher {
     if (P.unicode && c >= 0xdc00 && c < 0xe000 && pos > 0 && s[pos - 1] >= 0xd800 && s[pos - 1] < 0xdc00) c = 0x10000 + ((s[--pos] - 0xd800) << 10) + (c - 0xdc00);
     return c;
   }
-  bool word_at(int pos) const { return pos >= 0 && pos < static_cast<int>(s.size()) && is_word(s[pos]); }
+  // WORD_CHARS: \w, and so \b, take in the long s and the Kelvin sign with both u and i
+  bool word_at(int pos, bool folded) const { return pos >= 0 && pos < static_cast<int>(s.size()) && (is_word(s[pos]) || (folded && (s[pos] == 0x17f || s[pos] == 0x212a))); }
   void set_cap(int k, int v) {
     stack.push_back(Undo{1, k, caps[k]});
     caps[k] = v;
@@ -732,7 +1002,7 @@ struct Matcher {
             break;
           }
           std::uint32_t c = in.back ? bwd(pos) : fwd(pos);
-          ok = c == static_cast<std::uint32_t>(in.x) || ((in.fl & F_ICASE) && canon(c) == canon(in.x));
+          ok = c == static_cast<std::uint32_t>(in.x) || ((in.fl & F_ICASE) && regex_canon(c, P.unicode) == static_cast<std::uint32_t>(in.y));
           pc++;
           break;
         }
@@ -752,7 +1022,7 @@ struct Matcher {
             break;
           }
           std::uint32_t c = in.back ? bwd(pos) : fwd(pos);
-          ok = class_has(P.classes[in.x], c, in.fl & F_ICASE);
+          ok = class_has(P.classes[in.x], c);
           pc++;
           break;
         }
@@ -778,7 +1048,7 @@ struct Matcher {
           break;
         case R_WORDB:
         case R_NWORDB:
-          ok = (word_at(pos - 1) != word_at(pos)) == (in.op == R_WORDB);
+          ok = (word_at(pos - 1, P.unicode && (in.fl & F_ICASE)) != word_at(pos, P.unicode && (in.fl & F_ICASE))) == (in.op == R_WORDB);
           pc++;
           break;
         case R_BACKREF: {
@@ -791,9 +1061,15 @@ struct Matcher {
             break;
           }
           int at = in.back ? pos - len : pos;
-          for (int k = 0; k < len && ok; k++) {
-            char16_t x = s[b + k], y = s[at + k];
-            ok = x == y || ((in.fl & F_ICASE) && canon(x) == canon(y));
+          if (!(in.fl & F_ICASE)) {
+            ok = s.compare(b, len, s, at, len) == 0;
+          } else {
+            for (int k = 0, q = at, z = at + len; k < len && ok;) {
+              int from = b + k;
+              std::uint32_t x = fwd(from), y = q < z ? fwd(q) : 0;
+              k = from - b;
+              ok = x == y || regex_canon(x, P.unicode) == regex_canon(y, P.unicode);
+            }
           }
           pos = in.back ? pos - len : pos + len;
           break;
@@ -918,12 +1194,12 @@ static void first_set(RegexProg& p) {
       case R_CHAR:
         if ((in.fl & F_ICASE) || in.x >= 128) other = true;
         for (std::uint32_t c = 0; c < 128; c++)
-          if (c == static_cast<std::uint32_t>(in.x) || ((in.fl & F_ICASE) && canon(c) == canon(in.x))) bits[c >> 6] |= std::uint64_t(1) << (c & 63);
+          if (c == static_cast<std::uint32_t>(in.x) || ((in.fl & F_ICASE) && regex_canon(c, p.unicode) == static_cast<std::uint32_t>(in.y))) bits[c >> 6] |= std::uint64_t(1) << (c & 63);
         break;
       case R_CLASS:
         other = true;
         for (std::uint32_t c = 0; c < 128; c++)
-          if (class_has(p.classes[in.x], c, in.fl & F_ICASE)) bits[c >> 6] |= std::uint64_t(1) << (c & 63);
+          if (class_has(p.classes[in.x], c)) bits[c >> 6] |= std::uint64_t(1) << (c & 63);
         break;
       case R_JMP:
         if (in.y == 1) todo.push_back(pc + 1);
@@ -959,14 +1235,15 @@ RegexProg* regex_compile(const std::u16string& pattern, const std::u16string& fl
     }
     seen[f] = true;
   }
-  if (seen[int('v')]) {
-    err = "The v flag of regular expressions is not supported";
+  if (seen[int('v')] && seen[int('u')]) {
+    err = "Invalid flags supplied to RegExp constructor '" + utf16_to_utf8(flags) + "'";
     return nullptr;
   }
   p->icase = seen[int('i')];
   p->multiline = seen[int('m')];
   p->dotall = seen[int('s')];
-  p->unicode = seen[int('u')];
+  p->sets = seen[int('v')];
+  p->unicode = seen[int('u')] || p->sets;
   RCompiler C(*p, pattern);
   C.fl = static_cast<std::uint8_t>((p->icase ? F_ICASE : 0) | (p->multiline ? F_MULTILINE : 0) | (p->dotall ? F_DOTALL : 0));
   C.prescan();
@@ -983,7 +1260,6 @@ RegexProg* regex_compile(const std::u16string& pattern, const std::u16string& fl
     err = "Invalid regular expression: /" + utf16_to_utf8(pattern) + "/: " + C.err;
     return nullptr;
   }
-  for (RClass& k : p->classes) normalize_class(k);
   first_set(*p);
   return p.release();
 }
@@ -1185,8 +1461,10 @@ static Value exec_result(StateImpl& I, RegexObj* r, Str* str, const std::vector<
     Object* g = I.new_object(nullptr);
     Object* ig = I.new_object(nullptr);
     for (auto& nm : names) {
-      I.set_data(g, I.intern(nm.first), res->elems[nm.second], P_ALL);
-      if (ind) I.set_data(ig, I.intern(nm.first), ind->elems[nm.second], P_ALL);
+      Str* key = I.intern(nm.first);
+      if (caps[nm.second * 2] < 0 && I.find_own(g, key)) continue;  // of groups with one name, the one that took part
+      I.set_data(g, key, res->elems[nm.second], P_ALL);
+      if (ind) I.set_data(ig, key, ind->elems[nm.second], P_ALL);
     }
     groups = ov(g);
     igroups = ov(ig);
@@ -1235,7 +1513,7 @@ FN(regexp_exec_all) {
     if (!mode) break;
     if (caps[0] == caps[1]) {  // an empty match: the next search starts one character on
       std::size_t at = static_cast<std::size_t>(caps[1]);
-      bool pair = r->flags->s.find(u'u') != std::u16string::npos && at + 1 < s.size() && s[at] >= 0xd800 && s[at] < 0xdc00 && s[at + 1] >= 0xdc00 && s[at + 1] < 0xe000;
+      bool pair = r->flags->s.get().find_first_of(u"uv") != std::u16string::npos && at + 1 < s.size() && s[at] >= 0xd800 && s[at] < 0xdc00 && s[at + 1] >= 0xdc00 && s[at + 1] < 0xe000;
       I.strict_put = true;
       TRY(I.put(a[0], a_lastIndex, Value::number(static_cast<double>(at + (pair ? 2 : 1)))));
     }

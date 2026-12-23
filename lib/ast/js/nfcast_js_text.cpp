@@ -158,23 +158,22 @@ FN(string_slice) {
   return NRes::ret(str_of(I, s.substr(static_cast<std::size_t>(b), static_cast<std::size_t>(e - b))));
 }
 
-// ASCII, Latin-1 and the fullwidth forms: nfcast-js carries no Unicode case tables.
-static char16_t to_case(char16_t c, bool upper) {
-  if (upper) {
-    if ((c >= 'a' && c <= 'z') || (c >= 0xe0 && c <= 0xfe && c != 0xf7) || (c >= 0xff41 && c <= 0xff5a)) return c - 0x20;
-  } else {
-    if ((c >= 'A' && c <= 'Z') || (c >= 0xc0 && c <= 0xde && c != 0xd7) || (c >= 0xff21 && c <= 0xff3a)) return c + 0x20;
-  }
-  return c;
-}
-
 FN(string_case) {
   STR_THIS;
-  std::u16string r;
-  for (char16_t c : s) {
-    if (data && c == 0xdf) r += u"SS";
-    else r.push_back(to_case(c, data != nullptr));
+  return NRes::ret(str_of(I, string_to_case(s, data != nullptr)));
+}
+
+FN(string_normalize) {
+  STR_THIS;
+  std::u16string form = u"NFC", r;
+  if (!a[0].is_undefined()) {
+    Str* f;
+    TRY(I.to_str(a[0], f));
+    form = f->s;
   }
+  bool compat = form == u"NFKC" || form == u"NFKD";
+  if (!compat && form != u"NFC" && form != u"NFD") return S.error("RangeError", "The normalization form should be one of NFC, NFD, NFKC, NFKD.");
+  unicode_normalize(s, compat, form.back() == 'C', r);
   return NRes::ret(str_of(I, r));
 }
 
@@ -1074,6 +1073,7 @@ void init_lib_text(StateImpl& I) {
   def(sp, "toUpperCase", string_case, 0, num(1));
   def(sp, "toLocaleLowerCase", string_case, 0);
   def(sp, "toLocaleUpperCase", string_case, 0, num(1));
+  if (unicode_tables()) def(sp, "normalize", string_normalize, 0);
   def(sp, "trim", string_trim, 0, num(3));
   def(sp, "trimStart", string_trim, 0, num(1));
   def(sp, "trimEnd", string_trim, 0, num(2));

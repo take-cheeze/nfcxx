@@ -333,6 +333,7 @@ void StateImpl::collect() {
   if (has_exc) mark_value(exc);
   for (Value& v : pins) mark_value(v);
   for (Value& v : jobs) mark_value(v);
+  mark_obj(lexicals);
   mark_obj(generator_proto);
   mark_obj(async_generator_proto);
   mark_obj(regexp_proto);
@@ -363,6 +364,8 @@ void StateImpl::collect() {
         FuncProto* p = static_cast<FuncProto*>(o);
         for (Value& v : p->consts) mark_value(v);
         for (FuncProto* q : p->protos) mark_obj(q);
+        for (auto& site : p->eval_sites)
+          for (auto& e : site.cache) mark_obj(e.second);
         mark_obj(p->name);
         break;
       }
@@ -740,7 +743,7 @@ bool StateImpl::set_array_length(Array* a, Value v) {
 
 static bool store_elem(StateImpl& I, Array* a, std::uint32_t i, Value v) {
   if (i >= a->elems.size()) {
-    if (i > (1u << 28)) return I.throw_error("RangeError", "Array index %u is past what nfcast-js stores", static_cast<unsigned>(i));
+    if (i > kMaxElems) return I.throw_error("RangeError", "Array index %u is past what nfcast-js stores", static_cast<unsigned>(i));
     a->elems.resize(static_cast<std::size_t>(i) + 1, Value::uninit());
   }
   a->elems[i] = v;
@@ -1609,6 +1612,7 @@ bool StateImpl::iterate(Value v, std::vector<Value>& out) {
     if (!get(r, a_done, d)) return false;
     if (truthy(d)) return true;
     if (!get(r, a_value, x)) return false;
+    if (out.size() >= kMaxElems / 2) return throw_error("RangeError", "Invalid array length");
     out.push_back(x);
   }
 }

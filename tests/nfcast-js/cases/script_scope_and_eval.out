@@ -1,0 +1,47 @@
+false false false true number function 3
+7 TypeError: Assignment to constant variable.
+Cannot access 'later' before initialization ReferenceError
+now false false false
+3 false true
+ok let topLet
+SyntaxError var topConst
+ok let topVar
+SyntaxError function TopClass() {}
+property
+undefined undefined number function undefined true
+undefined undefined
+"1; if (false) 2;" undefined
+"1; do { 2; break; } while (0)" 2
+"1; do { } while (0)" undefined
+"3; for (var i = 0; i < 2; i++) i;" 1
+"4; try { 5 } finally { 6 }" 5
+"1; try { throw 1 } catch (e) { }" undefined
+"7; var x = 8;" 7
+"1; switch (1) { case 1: }" undefined
+"9; { }" 9
+"2; while (false);" undefined
+"1; for (var k in {}) 3;" undefined
+10,42,212,46,414
+1 2 1
+false
+target 1,next,target 2,key,next,return
+return,x
+{"x":1,"y":2,"rest":[3,4],"d":7}
+return
+closed,TypeError
+a,b
+RangeError
+RangeError Invalid array length
+true true 2 false 2,1 2
+it"s "ok} true <0.5>/<1>
+STRASSE ʼN ΑΣ ΑΣΑ İ Ǆ ας ασα σ i̇i ǆ true 3 true 3 1
+RangeError
+false true true true true true false true true
+true false true abc true true false v true
+SyntaxError [a--b&&c]
+SyntaxError [a-z--b]
+SyntaxError [(]
+SyntaxError [&&]
+SyntaxError [^\q{ab}]
+SyntaxError \P{RGI_Emoji}
+x x

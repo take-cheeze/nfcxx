@@ -155,6 +155,7 @@ struct Compiler {
   }
   void pop_scope() { fs->scope = fs->scope->parent; }
   bool at_script_top() { return fs->is_script && fs->scope == fs->fscope; }
+  bool at_lex_top() { return at_script_top() && !fs->is_eval; }  // an eval keeps its let, const and class to itself
   bool at_module_top() { return fs->is_module && fs->scope == fs->fscope; }
 
   // Declares NAME in the current scope (not at the top of a script, whose declarations are properties of the global object).
@@ -170,6 +171,7 @@ struct Compiler {
   }
 
   bool lookup(FS* f, const std::u16string& name, Ref& r) {
+    if (!f) return false;  // around an indirect eval
     for (Scope* s = f->scope; s; s = s->parent) {
       auto it = s->vars.find(name);
       if (it != s->vars.end()) {
@@ -321,7 +323,7 @@ struct Compiler {
     else emit(OP_SET_GLOBAL, konst(name));
   }
   // Initializes a declared binding from the top of the stack, which is popped.
-  void init_ident(const std::u16string& name) {
+  void init_ident(const std::u16string& name, int kind = 'v') {
     if (!withs_for(name).empty()) {  // `var x = v` inside a with: the object's x when it has one
       store_ident(name);
       emit(OP_POP);
@@ -333,8 +335,11 @@ struct Compiler {
     } else if (r.k == Ref::UPVAL) {  // a `var` whose name an enclosing function's binding shadows cannot happen: declared first
       emit(OP_SET_UPVAL, r.idx, -1);
       emit(OP_POP);
+    } else if (kind == 'v') {
+      emit(OP_SET_GLOBAL, konst(name));
+      emit(OP_POP);
     } else {
-      emit(OP_DEF_GLOBAL, konst(name));
+      emit(OP_INIT_LEX, konst(name));  // SCRIPT_LEX
     }
   }
 
@@ -479,15 +484,36 @@ struct Compiler {
   void hoist_vars(const std::vector<Node*>& stmts) {
     std::vector<std::u16string> names;
     for (Node* s : stmts) collect_vars(s, names);
+    std::size_t plain = names.size();
     if (!fs->p->strict) {
       std::vector<std::vector<std::u16string>> outer(1);
       lexical_set(stmts, false, outer.back());
       for (Node* s : stmts) annex_b(s, outer, names);
     }
-    for (auto& name : names) {
+    std::vector<std::pair<std::u16string, int>> lex;
+    if (fs->is_script) {
+      std::vector<int> lines;
+      if (!fs->is_eval) lexical_names(stmts, true, lex, lines);
+      for (auto& l : lex) emit(OP_GDECL, konst(l.first), GD_CHECK_LEX);
+      Ref outer;
+      for (std::size_t k = 0; k < plain; k++)
+        if (!(fs->is_eval && lookup(fs->parent, names[k], outer))) emit(OP_GDECL, konst(names[k]), GD_CHECK_VAR);
+      for (Node* s : stmts)
+        if (s->t == N_FUNCDECL && !(fs->is_eval && lookup(fs->parent, s->a->s, outer))) emit(OP_GDECL, konst(s->a->s), GD_CHECK_FUNC);
+      for (Node* s : stmts) {
+        std::vector<std::u16string> own;
+        if (fs->is_eval) break;
+        if (s->t == N_VAR && s->op != 'v')
+          for (Node* d : s->k) pattern_names(d->a, own);
+        else if (s->t == N_CLASSDECL) own.push_back(s->a->s);
+        for (auto& name : own) emit(OP_GDECL, konst(name), s->t == N_VAR && s->op == 'c' ? GD_CONST : GD_LET);
+      }
+    }
+    for (std::size_t k = 0; k < names.size(); k++) {
+      const std::u16string& name = names[k];
       Ref outer;
       if (fs->is_eval && lookup(fs->parent, name, outer)) continue;
-      if (fs->is_script) emit(OP_DECL_GLOBAL, konst(name));
+      if (fs->is_script) emit(OP_GDECL, konst(name), (k < plain ? GD_VAR : GD_ANNEX_B) + (fs->is_eval ? 1 : 0));
       else if (!fs->fscope->vars.count(name)) {
         int slot = new_slot(fs, true);
         fs->fscope->vars[name] = VarInfo{slot, V_VAR};
@@ -543,18 +569,18 @@ struct Compiler {
 
   void block_decls(const std::vector<Node*>& stmts, const std::vector<std::u16string>* extra = nullptr) {
     bool module_top = at_module_top();
-    bool top = at_script_top() || module_top;
+    bool top = at_script_top() || module_top, lex_top = at_lex_top() || module_top;
     bool flevel = fs->scope == fs->fscope;
     check_decls(stmts, flevel, extra ? *extra : flevel ? fs->params : std::vector<std::u16string>());
     std::vector<Node*> funcs;
     for (Node* s : stmts) {
       if (s->t == N_VAR && s->op != 'v') {
-        if (top) continue;
+        if (lex_top) continue;
         std::vector<std::u16string> names;
         for (Node* d : s->k) pattern_names(d->a, names);
         for (auto& name : names) emit(OP_INIT_SLOT, declare(name, s->op == 'c' ? V_CONST : V_LET, false));
       } else if (s->t == N_CLASSDECL) {
-        if (!top) emit(OP_INIT_SLOT, declare(s->a->s, V_LET, false));
+        if (!lex_top) emit(OP_INIT_SLOT, declare(s->a->s, V_LET, false));
       } else if (s->t == N_FUNCDECL) {
         if (module_top) continue;  // made by the module's init function
         funcs.push_back(s);
@@ -571,7 +597,8 @@ struct Compiler {
     for (Node* s : funcs) {
       line = s->line;
       emit(OP_CLOSURE, function(s->a, nullptr, false));
-      init_ident(s->a->s);
+      if (top && !module_top && resolve(s->a->s).k == Ref::GLOBAL) emit(OP_DEF_GLOBAL, konst(s->a->s), fs->is_eval);
+      else init_ident(s->a->s);
     }
   }
 
@@ -582,7 +609,7 @@ struct Compiler {
     jump = 0;
     switch (in.op) {
       case OP_PUSH_CONST: case OP_PUSH_INT: case OP_PUSH_UNDEF: case OP_PUSH_NULL: case OP_PUSH_TRUE: case OP_PUSH_FALSE:
-      case OP_PUSH_THIS: case OP_DUP: case OP_GET_LOCAL: case OP_GET_CELL: case OP_GET_UPVAL: case OP_GET_GLOBAL:
+      case OP_PUSH_THIS: case OP_DUP: case OP_GET_LOCAL: case OP_GET_CELL: case OP_GET_UPVAL: case OP_GET_GLOBAL: case OP_DELETE_GLOBAL:
       case OP_TYPEOF_GLOBAL: case OP_GET_METHOD: case OP_GET_SUPER: case OP_NEW_OBJECT: case OP_CLOSURE: case OP_PUSH_NEW_TARGET:
         fall = 1;
         break;
@@ -606,7 +633,7 @@ struct Compiler {
         jump = -2;
         jumps = true;
         break;
-      case OP_POP: case OP_INIT_LOCAL: case OP_INIT_CELL: case OP_DEF_GLOBAL: case OP_SET_PROP: case OP_GET_ELEM:
+      case OP_POP: case OP_INIT_LOCAL: case OP_INIT_CELL: case OP_DEF_GLOBAL: case OP_INIT_LEX: case OP_SET_PROP: case OP_GET_ELEM:
       case OP_DELETE_ELEM: case OP_SET_SUPER_ELEM: case OP_ARRAY_PUSH: case OP_ARRAY_SPREAD: case OP_INIT_PROP: case OP_OBJ_SPREAD: case OP_SET_PROTO:
       case OP_OBJ_REST:
         fall = -1;
@@ -703,6 +730,7 @@ struct Compiler {
     for (int s = 0; s < p->nlocals; s++)
       if (f.captured[s] && f.entry[s]) p->cellvars.push_back(s);
     measure(p);
+    p->plain = !p->is_generator && !p->is_async && p->args_slot < 0 && p->rest_slot < 0 && p->self_slot < 0 && p->cellvars.empty();
   }
 
   FuncProto* new_proto(const std::u16string& name) {
@@ -1012,12 +1040,15 @@ struct Compiler {
     return err.empty();
   }
 
-  FuncProto* script(Node* root, bool strict) {
+  // IS_EVAL: the code of an indirect eval, whose let, const and class (and var, in strict code) are its own.
+  FuncProto* script(Node* root, bool strict, bool is_eval) {
     FS f;
     f.p = new_proto(u"");
     f.p->is_script = true;
     f.p->strict = strict;
-    f.is_script = true;
+    f.is_eval = is_eval;
+    f.is_arrow = is_eval;  // no `arguments` of its own
+    f.is_script = !(is_eval && strict);
     fs = &f;
     push_scope();
     f.fscope = f.scope;
@@ -1033,6 +1064,14 @@ struct Compiler {
   }
 
   // ---- statements ----
+
+  // A statement that may end without a value (if, a loop, switch, try, with) has the value undefined then, not the value
+  // of the statement before it: what eval returns.
+  void empty_result() {
+    if (fs->result_slot < 0) return;
+    emit(OP_PUSH_UNDEF);
+    emit(OP_INIT_LOCAL, fs->result_slot);
+  }
 
   void block(Node* b) {
     push_scope();
@@ -1156,11 +1195,12 @@ struct Compiler {
         break;
       case N_CLASSDECL:
         class_(n->a, nullptr);
-        init_ident(n->a->s);
+        init_ident(n->a->s, 'l');
         break;
       case N_BLOCK: block(n); break;
       case N_IF: {
         expr(n->a);
+        empty_result();
         int jf = emit(OP_JMP_F);
         statement(n->b);
         if (n->c) {
@@ -1174,6 +1214,7 @@ struct Compiler {
         break;
       }
       case N_WHILE: {
+        empty_result();
         push_ctl(Ctl::LOOP);
         int top = here();
         expr(n->a);
@@ -1185,6 +1226,7 @@ struct Compiler {
         break;
       }
       case N_DOWHILE: {
+        empty_result();
         push_ctl(Ctl::LOOP);
         int top = here();
         statement(n->b);
@@ -1196,6 +1238,7 @@ struct Compiler {
         break;
       }
       case N_FOR: {
+        empty_result();
         std::vector<std::u16string> labels;
         labels.swap(pending_labels);
         push_scope();
@@ -1244,6 +1287,7 @@ struct Compiler {
       }
       case N_FORIN:
       case N_FOROF: {
+        empty_result();
         std::vector<std::u16string> labels;
         labels.swap(pending_labels);
         bool of = n->t == N_FOROF;
@@ -1345,6 +1389,7 @@ struct Compiler {
         break;
       case N_TRY: {
         int fin_h = -1, catch_h = -1;
+        empty_result();
         if (n->d) {
           fin_h = emit(OP_TRY_PUSH, 0, 1);
           push_ctl(Ctl::TRY);
@@ -1360,6 +1405,7 @@ struct Compiler {
           emit(OP_TRY_POP);
           int jend = emit(OP_JMP);
           patch(catch_h);
+          empty_result();
           push_scope();
           if (n->b) {
             std::vector<std::u16string> names;
@@ -1391,7 +1437,10 @@ struct Compiler {
         if (n->d) {
           fs->ctl.pop_back();
           emit(OP_TRY_POP);
+          int saved = fs->result_slot;  // the block's own value does not count
+          if (saved >= 0) fs->result_slot = new_slot(fs, false);
           statement(n->d);
+          fs->result_slot = saved;
           int jend = emit(OP_JMP);
           patch(fin_h);
           push_ctl(Ctl::HOLD, 1);  // what was thrown stays below: a break or continue in the block drops it
@@ -1403,6 +1452,7 @@ struct Compiler {
         break;
       }
       case N_SWITCH: {
+        empty_result();
         std::vector<std::u16string> labels;
         labels.swap(pending_labels);
         expr(n->a);
@@ -1440,6 +1490,7 @@ struct Compiler {
         break;
       }
       case N_WITH: {
+        empty_result();
         expr(n->a);
         emit(OP_TO_OBJECT);
         push_scope();
@@ -1498,12 +1549,19 @@ struct Compiler {
 
   // Assigns the top of the stack (popped) to TARGET: a declaration's binding (KIND 'v', 'l', 'c') or an assignment's
   // target (0), either of which may be a pattern.
-  void destructure(Node* t, int kind) {
+  // READY: an assignment's member target was evaluated before its value was: [base (, key), value].
+  void destructure(Node* t, int kind, bool ready = false) {
     if (!err.empty()) return;
+    if (ready && t->t != N_ASSIGN) {
+      if (t->t == N_MEMBER) emit(OP_SET_PROP, konst(t->s));
+      else emit(set_op(t));
+      emit(OP_POP);
+      return;
+    }
     switch (t->t) {
       case N_IDENT:
         if (kind) {
-          init_ident(t->s);
+          init_ident(t->s, kind);
         } else {
           store_ident(t->s);
           emit(OP_POP);
@@ -1534,7 +1592,7 @@ struct Compiler {
         emit(OP_POP);
         expr(t->b, t->a->t == N_IDENT ? &t->a->s : nullptr);
         patch(skip);
-        destructure(t->a, kind);
+        destructure(t->a, kind, ready);
         break;
       }
       case N_OBJECT: {
@@ -1574,16 +1632,21 @@ struct Compiler {
         int h = emit(OP_TRY_PUSH, 0, 1);
         for (std::size_t at = 0; at < t->k.size(); at++) {
           Node* e = t->k[at];
-          if (e && e->t == N_SPREAD && (at + 1 != t->k.size() || e->a->t == N_ASSIGN)) return fail(e->a->t == N_ASSIGN ? "Rest element may not have an initializer" : "Rest element must be last element", t->line);
+          if (e && e->t == N_SPREAD && (at + 1 != t->k.size() || (e->flags & 2) || e->a->t == N_ASSIGN)) return fail(e->a->t == N_ASSIGN ? "Rest element may not have an initializer" : "Rest element must be last element", t->line);
           if (!e) {
             emit(OP_ITER_STEP);
             emit(OP_POP);
-          } else if (e->t == N_SPREAD) {
-            emit(OP_ITER_REST);
-            destructure(e->a, kind);
           } else {
-            emit(OP_ITER_STEP);
-            destructure(e, kind);
+            // o.p and o[k] are evaluated before the iterator is stepped
+            Node* target = e->t == N_SPREAD || (e->t == N_ASSIGN && e->op == 0) ? e->a : e;
+            int depth = 0;
+            if (!kind && (target->t == N_MEMBER || target->t == N_INDEX) && target->a->t != N_SUPER) {
+              expr(target->a);
+              depth = 1;
+              if (target->t == N_INDEX) expr(target->b), depth = 2;
+            }
+            emit(e->t == N_SPREAD ? OP_ITER_REST : OP_ITER_STEP, depth);
+            destructure(e->t == N_SPREAD ? e->a : e, kind, depth > 0);
           }
         }
         emit(OP_TRY_POP);
@@ -1956,7 +2019,8 @@ struct Compiler {
                 load_plain(w);
                 emit(OP_DELETE_PROP, konst(name));
               });
-              emit(OP_PUSH_FALSE);
+              if (resolve(name).k == Ref::GLOBAL) emit(OP_DELETE_GLOBAL, konst(name));
+              else emit(OP_PUSH_FALSE);
               patch_to(ends, here());
             } else {
               expr(n->a);
@@ -2432,7 +2496,7 @@ struct Compiler {
 
 }  // namespace
 
-FuncProto* StateImpl::compile_eval(std::string_view src, FuncProto* caller, const FuncProto::EvalSite& site) {
+FuncProto* StateImpl::compile_eval(std::string_view src, FuncProto* caller, const FuncProto::EvalSite& site, bool& keep) {
   Ast ast;
   ParseContext where;
   where.strict = caller->strict;
@@ -2448,6 +2512,7 @@ FuncProto* StateImpl::compile_eval(std::string_view src, FuncProto* caller, cons
   C.referrer = caller->referrer;
   C.source = std::make_shared<std::string>(src);
   FuncProto* p = C.eval_code(ast.root, ast.strict, caller, site);
+  keep = !ast.has_tagged;  // a tagged template's strings array is one per evaluation of the source
   if (!C.err.empty()) {
     throw_error("SyntaxError", "%s (<eval>:%d)", C.err.c_str(), C.err_line);
     return nullptr;
@@ -2468,7 +2533,7 @@ bool StateImpl::compile_module(std::string_view src, std::string_view filename, 
   return true;
 }
 
-FuncProto* StateImpl::compile(std::string_view src, std::string_view filename) {
+FuncProto* StateImpl::compile(std::string_view src, std::string_view filename, bool is_eval) {
   Ast ast;
   parse_program(src, ast);
   std::string name(filename);
@@ -2479,7 +2544,7 @@ FuncProto* StateImpl::compile(std::string_view src, std::string_view filename) {
   Compiler C(*this);
   C.filename = std::make_shared<std::string>(name);
   if (name != "<prelude>") C.source = std::make_shared<std::string>(src);
-  FuncProto* p = C.script(ast.root, ast.strict);
+  FuncProto* p = C.script(ast.root, ast.strict, is_eval);
   if (!C.err.empty()) {
     throw_error("SyntaxError", "%s (%s:%d)", C.err.c_str(), name.c_str(), C.err_line);
     return nullptr;
