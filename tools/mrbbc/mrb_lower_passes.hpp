@@ -2223,8 +2223,9 @@ ClosedRes closed_const(Shared &sh, const mrb::Irep &irep, std::size_t pc, const 
   switch (r.kind) {
     case CKind::Lexical: def = r.def; break;
     case CKind::Top:
-      // a core class the program reopens is read from the start's global, not from the reopening
-      def = g_closed_native.count(name) != 0 ? "\x01native:" + name : r.def;
+      // a core class the program reopens is read from the start's global, not from the reopening; one it assigns
+      // (`String = Mine`) is the program's
+      def = g_closed_native.count(name) != 0 && sh.def_nonclass.count(r.def) == 0 ? "\x01native:" + name : r.def;
       break;
     case CKind::Ancestor: def = closed_ancestor_def(sh, irep, name, none.why); break;
     case CKind::Native:
@@ -2303,7 +2304,7 @@ ClosedRes closed_mcnst(Shared &sh, const mrb::Irep &irep, const std::vector<mrb:
     if (def.empty() && i > 0 && insns[pi].op == mrb::OP_OCLASS && insns[pi].args[0] == insns[i].args[0] && landing.count(insns[i].pc) == 0) {
       const std::string name = sym_at(irep, insns[i].args.at(1), insns[i].pc);
       const auto d = sh.const_defs.find(name);
-      if (g_closed_native.count(name) != 0) def = "\x01native:" + name;
+      if (g_closed_native.count(name) != 0 && sh.def_nonclass.count(name) == 0) def = "\x01native:" + name;
       else if (d != sh.const_defs.end() && d->second.count("?") == 0 && d->second.count(name) != 0) def = name;
     }
   }

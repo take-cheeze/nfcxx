@@ -1,0 +1,1 @@
+- mrbbc: with `--closed-native`, a listed constant that the program assigns (`Integer = Mine`) is read as the program's value.
