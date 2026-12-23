@@ -69,7 +69,7 @@ static void resolve_equ(Asm &as, Sym *s) {
 	s->equ = v;
 }
 
-Value Asm::settle(Value v) const {
+Value Asm::settle(Value v, bool fold) const {
 	for (Sym **e : {&v.add, &v.sub}) {
 		Sym *s = *e;
 		if (!s || !s->has_equ || s->sec)
@@ -82,7 +82,7 @@ Value Asm::settle(Value v) const {
 			*e = s->equ.add;
 		}
 	}
-	if (v.add && v.sub && v.add->sec && v.add->sec == v.sub->sec) {
+	if (fold && v.add && v.sub && v.add->sec && v.add->sec == v.sub->sec) {
 		v.c += (int64_t)(addr(v.add) - addr(v.sub));
 		v.add = v.sub = nullptr;
 	}
@@ -113,6 +113,11 @@ static size_t leb_size(const Frag &f, int64_t n) {
 	return b.size();
 }
 
+// A conditional branch of riscv64, or the inverse one over a jump.
+static uint64_t riscv_size(const Section &s, const Frag &f, uint64_t at, int64_t target) {
+	return relaxes(&s, f.v) && (uint64_t)(target + f.v.c - (int64_t)at + 4096) < 8192 ? 4 : 8;
+}
+
 static bool relax(Asm &as, Section &s) {
 	bool changed = false;
 	size_t n = s.frags.size();
@@ -131,6 +136,7 @@ static bool relax(Asm &as, Section &s) {
 				if (f.max && size > f.max)
 					size = 0;
 				break;
+			case Frag::RvBranch: size = riscv_size(s, f, at, f.v.add->sec ? (int64_t)as.addr(f.v.add) : 0); break;
 			case Frag::Uleb:
 			case Frag::Sleb: size = leb_size(f, number(as, f)); break;
 			case Frag::Jmp:
@@ -170,7 +176,8 @@ static void start_relax(Section &s) {
 	uint64_t sum = 0;
 	uint32_t region = 0;
 	s.before.reserve(s.frags.size() + 1);
-	for (Frag &f : s.frags) {
+	for (size_t i = 0; i < s.frags.size(); i++) {
+		Frag &f = s.frags[i];
 		s.before.push_back(sum);
 		f.region = region;
 		switch (f.kind) {
@@ -185,6 +192,14 @@ static void start_relax(Section &s) {
 			f.wide = !relaxes(&s, f.v);
 			f.size = !f.wide ? 2 : f.kind == Frag::Jmp ? 5 : 6;
 			break;
+		case Frag::RvBranch: { // gas's first guess has the frags to come at 0
+			const Sym *t = f.v.add;
+			int64_t to = 0;
+			if (t->sec == &s)
+				to = (int64_t)(t->frag <= i ? t->off + s.before[t->frag] : t->off - s.frags[t->frag - 1].off) + t->plus;
+			f.size = riscv_size(s, f, f.off + sum, to);
+			break;
+		}
 		default: break;
 		}
 		sum += f.size;
@@ -194,7 +209,31 @@ static void start_relax(Section &s) {
 
 // ---- the bytes of the variable parts ----
 
-static void nops(std::vector<uint8_t> &out, uint64_t n, bool after_data) {
+static void nops(Arch arch, std::vector<uint8_t> &out, uint64_t n, bool after_data) {
+	if (arch == Arch::RISCV64) {
+		if (n % 4)
+			refuse("alignment after data in code");
+		for (; n; n -= 4)
+			out.insert(out.end(), {0x13, 0x00, 0x00, 0x00});
+		return;
+	}
+	if (arch == Arch::ARM64) {
+		if (n % 4)
+			refuse("alignment after data in code");
+		for (; n; n -= 4)
+			out.insert(out.end(), {0x1f, 0x20, 0x03, 0xd5});
+		return;
+	}
+	static const uint8_t pattern32[8][8] = {
+		{0x90},
+		{0x66, 0x90},
+		{0x8d, 0x76, 0x00},
+		{0x8d, 0x74, 0x26, 0x00},
+		{0x2e, 0x8d, 0x74, 0x26, 0x00},
+		{0x8d, 0xb6, 0x00, 0x00, 0x00, 0x00},
+		{0x8d, 0xb4, 0x26, 0x00, 0x00, 0x00, 0x00},
+		{0x2e, 0x8d, 0xb4, 0x26, 0x00, 0x00, 0x00, 0x00},
+	};
 	static const uint8_t pattern[11][11] = {
 		{0x90},
 		{0x66, 0x90},
@@ -212,7 +251,8 @@ static void nops(std::vector<uint8_t> &out, uint64_t n, bool after_data) {
 		out.push_back(0x90);
 		n--;
 	}
-	if (n / 11 > 7) { // a jump over the rest
+	const size_t longest = arch == Arch::I386 ? 8 : 11;
+	if (n / longest > (arch == Arch::I386 ? 2 : 7)) { // a jump over the rest
 		if (n - 2 < 128) {
 			out.push_back(0xeb);
 			out.push_back((uint8_t)(n -= 2));
@@ -224,8 +264,9 @@ static void nops(std::vector<uint8_t> &out, uint64_t n, bool after_data) {
 		}
 	}
 	while (n) {
-		size_t k = std::min<uint64_t>(n, 11);
-		out.insert(out.end(), pattern[k - 1], pattern[k - 1] + k);
+		size_t k = std::min<uint64_t>(n, longest);
+		const uint8_t *b = arch == Arch::I386 ? pattern32[k - 1] : pattern[k - 1];
+		out.insert(out.end(), b, b + k);
 		n -= k;
 	}
 }
@@ -235,8 +276,75 @@ static void store(std::vector<uint8_t> &out, uint64_t at, uint64_t v, int n) {
 		out[at + i] = (uint8_t)(v >> (8 * i));
 }
 
+static uint32_t i386_reloc(uint8_t type) {
+	switch (type) {
+	case R_32: case R_32S: return 1;
+	case R_PC32: return 2;
+	case R_PLT32: return 4;
+	case R_16: return 20;
+	case R_PC16: return 21;
+	case R_8: return 22;
+	case R_PC8: return 23;
+	default: refuse("relocation not supported");
+	}
+}
+
+// riscv64: a linker may move any code, so what refers to code, and most else, is left to it.
+static void riscv_apply(Asm &as, Section &s, uint64_t at, Value v, int size, uint8_t type) {
+	auto relocate = [&](uint32_t t, Sym *x, int64_t add) {
+		if (x->name.empty())
+			x->name = ".L0 "; // as gas names its own
+		x->in_reloc = true;
+		s.relocs.push_back({at, t, x, add});
+	};
+	v = as.settle(v, false);
+	if (v.add && v.sub && v.add->sec && v.add->sec == v.sub->sec && !v.add->sec->exec())
+		v = as.settle(v);
+	const bool data = type < A_FIRST;
+	if (v.sub) {
+		if (!v.add || !v.sub->sec || !data)
+			refuse("difference of symbols not supported");
+		const uint32_t n = size == 1 ? 0 : size == 2 ? 1 : size == 4 ? 2 : 3;
+		relocate(33 + n, v.add, v.c);
+		relocate(37 + n, v.sub, 0);
+		return;
+	}
+	if (!v.add) {
+		if (!data)
+			refuse("a symbol is needed");
+		if (size < 8 && (v.c < -((int64_t)1 << (8 * size - 1)) || v.c >= (int64_t)1 << (8 * size)))
+			refuse("value does not fit");
+		return store(s.out, at, (uint64_t)v.c, size);
+	}
+	if (type >= V_TPREL_HI && type <= V_TPREL_ADD) {
+		if (v.add->sec && !(v.add->sec->flags & 0x400))
+			refuse("thread-local access to " + std::string(v.add->name));
+		if (type == V_TPREL_HI && v.c && v.add->sec && as.addr(v.add))
+			refuse("%tprel_hi of a symbol defined here with an offset"); // gas adds the symbol's own offset twice
+		v.add->tls = true;
+	}
+	if (type == V_JAL || type == V_BRANCH) { // the field has what is known now
+		int64_t x = (v.add->sec ? (int64_t)as.addr(v.add) : 0) + v.c - (int64_t)at;
+		uint32_t bits = type == V_JAL ? riscv_jal(x) : riscv_branch(x);
+		for (int i = 0; i < 4; i++)
+			s.out[at + (uint64_t)i] |= (uint8_t)(bits >> (8 * i));
+	}
+	uint32_t bits = 0; // of the addend
+	switch (type) {
+	case V_HI20: case V_TPREL_HI: bits = ((uint32_t)v.c + 0x800) & 0xfffff000; break;
+	case V_LO12_I: bits = (uint32_t)v.c << 20; break;
+	case V_LO12_S: bits = ((uint32_t)v.c >> 5 & 0x7f) << 25 | ((uint32_t)v.c & 31) << 7; break;
+	default: break;
+	}
+	for (int i = 0; bits && i < 4; i++)
+		s.out[at + (uint64_t)i] |= (uint8_t)(bits >> (8 * i));
+	relocate(riscv_reloc(type), v.add, v.c);
+}
+
 // A field of the section: its value, or a relocation.
 static void apply(Asm &as, Section &s, uint64_t at, Value v, int size, uint8_t type, bool pcrel) {
+	if (as.arch == Arch::RISCV64)
+		return riscv_apply(as, s, at, v, size, type);
 	auto fits = [&](int64_t x) {
 		if (size == 8)
 			return true;
@@ -244,6 +352,7 @@ static void apply(Asm &as, Section &s, uint64_t at, Value v, int size, uint8_t t
 		return x >= -half && x < (pcrel || type == R_32S ? half : 2 * half);
 	};
 	v = as.settle(v);
+	const bool difference = v.sub;
 	if (v.sub) { // x - y, y in this section, is relative to here
 		if (v.sub->sec != &s || pcrel)
 			refuse("difference of symbols in different sections");
@@ -256,6 +365,8 @@ static void apply(Asm &as, Section &s, uint64_t at, Value v, int size, uint8_t t
 		if (!v.add)
 			refuse("a negated symbol");
 	}
+	if (type >= A_FIRST && type <= A_LAST && (v.sub || !v.add))
+		refuse("a symbol is needed");
 	if (!v.add) {
 		if (pcrel || (type != R_64 && type != R_32 && type != R_32S && type != R_16 && type != R_8))
 			refuse("a constant where a symbol is needed");
@@ -267,7 +378,20 @@ static void apply(Asm &as, Section &s, uint64_t at, Value v, int size, uint8_t t
 	Sym *t = v.add;
 	bool forced = t->weak || t->ifunc() || t->unique || !t->sec;
 	bool here = t->sec == &s && !forced;
+	bool arm64 = as.arch == Arch::ARM64;
 	switch (type) {
+	case A_CALL26: case A_JUMP26: case A_CONDBR19: case A_TSTBR14: case A_ADR21:
+		if (here && !t->global) {
+			if (!arm64_field(type, (int64_t)as.addr(t) + v.c - (int64_t)at, &s.out[at]))
+				refuse("branch out of range");
+			return;
+		}
+		break;
+	case A_TPREL_HI12: case A_TPREL_LO12: case A_TPREL_LO12_NC: case A_GOTTPREL_PAGE: case A_GOTTPREL_LO12:
+		if (t->sec && !(t->sec->flags & 0x400))
+			refuse("thread-local access to " + std::string(t->name));
+		t->tls = true;
+		break;
 	case R_BRANCH:
 	case R_CALL:
 		if (here && !(t->global && type == R_CALL)) {
@@ -277,7 +401,10 @@ static void apply(Asm &as, Section &s, uint64_t at, Value v, int size, uint8_t t
 			store(s.out, at, (uint64_t)x, size);
 			return;
 		}
-		type = type == R_CALL || ((forced || t->global) && v.c == -4) ? R_PLT32 : R_PC32;
+		if (as.arch == Arch::I386)
+			type = R_PC32; // (an explicit @plt has its own type)
+		else
+			type = type == R_CALL || ((forced || t->global) && v.c == -4) ? R_PLT32 : R_PC32;
 		break;
 	case R_PC8: case R_PC16: case R_PC32: case R_PC64:
 		if (here && !t->global) {
@@ -296,17 +423,25 @@ static void apply(Asm &as, Section &s, uint64_t at, Value v, int size, uint8_t t
 	default: break;
 	}
 	bool absolute = type == R_64 || type == R_32 || type == R_32S || type == R_16 || type == R_8;
+	bool field = type >= A_FIRST && type <= A_LAST && !t->tls;
 	bool relative = type == R_PC8 || type == R_PC16 || type == R_PC32 || type == R_PC64 || type == R_PLT32;
+	// into a mergeable section gas keeps the symbol when there is an offset, and for what is relative: on i386 not for a call
+	bool keep = as.arch == Arch::I386 && relative && !difference ? v.c != -4 : relative || v.c;
 	// a local symbol becomes its section and an offset, where gas does that
-	if ((absolute || relative) && !forced && !t->global && !t->section_sym && !(t->sec->flags & 0x400) &&
-	    !((t->sec->flags & 0x10) && (relative || v.c)) && !(t->sec != &s && !t->sec->group.empty() && !t->temp())) {
+	if ((absolute || relative || field) && !forced && !t->global && !t->section_sym && !(t->sec->flags & 0x400) &&
+	    !((t->sec->flags & 0x10) && keep) && !(t->sec != &s && !t->sec->group.empty() && !t->temp())) {
 		v.c += (int64_t)as.addr(t);
 		t = t->sec->sym;
 		if (type == R_PLT32)
 			type = R_PC32;
 	}
 	t->in_reloc = true;
-	s.relocs.push_back({at, type, t, v.c});
+	if (as.elf32()) { // the addend is in the field
+		if (t->name == "_GLOBAL_OFFSET_TABLE_")
+			refuse("reference to _GLOBAL_OFFSET_TABLE_");
+		store(s.out, at, (uint64_t)v.c, size);
+	}
+	s.relocs.push_back({at, arm64 ? arm64_reloc(type) : as.elf32() ? i386_reloc(type) : type, t, v.c});
 }
 
 static void convert(Asm &as, Section &s) {
@@ -327,12 +462,23 @@ static void convert(Asm &as, Section &s) {
 		switch (f.kind) {
 		case Frag::Align:
 			if (f.code)
-				nops(out, f.size, f.after_data);
+				nops(as.arch, out, f.size, f.after_data);
 			else
 				out.insert(out.end(), f.size, f.fill);
 			break;
 		case Frag::Uleb: put_uleb(out, (uint64_t)number(as, f)); break;
 		case Frag::Sleb: put_sleb(out, number(as, f)); break;
+		case Frag::RvBranch: {
+			uint32_t w = f.word;
+			if (f.size == 8) // the opposite condition, over a jump
+				w = (w ^ 0x1000) | riscv_branch(8);
+			for (int k = 0; k < 4; k++)
+				out.push_back((uint8_t)(w >> (8 * k)));
+			if (f.size == 8)
+				out.insert(out.end(), {0x6f, 0, 0, 0});
+			wide.push_back(i);
+			break;
+		}
 		case Frag::Jmp:
 		case Frag::Jcc:
 			if (!f.wide) {
@@ -356,6 +502,8 @@ static void convert(Asm &as, Section &s) {
 	auto branch = [&](const Frag &f, size_t i) {
 		as.line = f.line;
 		Value v = f.v;
+		if (f.kind == Frag::RvBranch)
+			return riscv_apply(as, s, f.off + s.before[i] + f.size - 4, v, 4, f.size == 8 ? V_JAL : V_BRANCH);
 		v.c -= 4;
 		apply(as, s, f.off + s.before[i] + f.size - 4, v, 4, R_BRANCH, true);
 	};
@@ -381,6 +529,14 @@ void Asm::finish() {
 			refuse("a symbol with the name of a section: " + std::string(s.name));
 		resolve_equ(*this, &s);
 	}
+	if (arch == Arch::RISCV64) // gas fills code to the section's alignment
+		for (Section &s : sections)
+			if (s.exec() && s.here() + s.frags.size()) {
+				cur = &s;
+				if (s.align == 4 && (s.here() - s.code_base) % 4)
+					refuse("code section that ends in the middle of a word");
+				align(s.align, -1, 0);
+			}
 	for (Section &s : sections)
 		start_relax(s);
 	for (bool again = true; again;) {
@@ -388,6 +544,27 @@ void Asm::finish() {
 		for (Section &s : sections)
 			if (!s.frags.empty())
 				again |= relax(*this, s);
+	}
+	if (!x86())
+		drop_mappings();
+	if (arch == Arch::RISCV64) { // the vendor "riscv" says of the file: Tag_RISCV_arch
+		if (by_name.count(".riscv.attributes"))
+			refuse("a .riscv.attributes section");
+		cur = section(".riscv.attributes", "", 0x70000003, 0, 0);
+		const uint32_t tag = 6 + (uint32_t)strlen(RISCV_ARCH) + 1 + (names_csr ? 4 : 0);
+		byte('A');
+		emit(4 + 6 + tag, 4);
+		for (char c : {'r', 'i', 's', 'c', 'v', '\0', '\1'})
+			byte(c);
+		emit(tag, 4);
+		byte(5);
+		for (const char *c = RISCV_ARCH;; c++) {
+			byte(*c);
+			if (!*c)
+				break;
+		}
+		if (names_csr)
+			emit(0x0b0a0108, 4); // Tag_RISCV_priv_spec 1, Tag_RISCV_priv_spec_minor 11
 	}
 	// the tables made from the code: their contents need no relaxation, as the addresses are known now
 	write_frames();
@@ -428,7 +605,7 @@ struct Shdr {
 	const void *data = nullptr;
 };
 
-struct ElfSym {
+struct ElfSym { // (as in ELF64)
 	uint32_t name;
 	uint8_t info, other;
 	uint16_t shndx;
@@ -438,7 +615,16 @@ struct ElfRela {
 	uint64_t off, info;
 	int64_t addend;
 };
+struct ElfRel32 {
+	uint32_t off, info;
+};
+struct ElfSym32 {
+	uint32_t name, value, size;
+	uint8_t info, other;
+	uint16_t shndx;
+};
 static_assert(sizeof(ElfSym) == 24 && sizeof(ElfRela) == 24, "ELF layout");
+static_assert(sizeof(ElfSym32) == 16 && sizeof(ElfRel32) == 8, "ELF layout");
 
 } // namespace
 
@@ -446,6 +632,8 @@ std::string Asm::write() {
 	std::vector<Shdr> sh(1);
 	Strtab shstr, str;
 	line = 0;
+	const bool e32 = elf32();
+	const uint64_t word = e32 ? 4 : 8;
 
 	// group sections come first
 	std::vector<std::pair<std::string, std::vector<uint32_t>>> groups; // the signature, the contents
@@ -478,14 +666,15 @@ std::string Asm::write() {
 			sh.push_back(h);
 			continue;
 		}
-		h.name = shstr.add(".rela" + s.name) + 5; // the name is the end of that of its relocations
+		const uint32_t prefix = e32 ? 4 : 5;
+		h.name = shstr.add((e32 ? ".rel" : ".rela") + s.name) + prefix; // the name is the end of that of its relocations
 		sh.push_back(h);
 		Shdr r;
-		r.name = h.name - 5;
-		r.type = 4;
+		r.name = h.name - prefix;
+		r.type = e32 ? 9 : 4;
 		r.flags = 0x40 | (g ? 0x200 : 0);
-		r.align = 8;
-		r.entsize = 24;
+		r.align = word;
+		r.entsize = e32 ? 8 : 24;
 		r.info = (uint32_t)s.index;
 		if (g)
 			g->push_back((uint32_t)sh.size());
@@ -507,18 +696,24 @@ std::string Asm::write() {
 	// symbols: locals first
 	std::vector<ElfSym> locals(1), globals;
 	std::vector<Sym *> global_syms;
+	if (!x86()) // gas keeps every section's symbol there
+		for (size_t i : group_section)
+			locals.push_back({0, 3, 0, (uint16_t)i, 0, 0});
 	for (std::string_view f : file_syms)
 		locals.push_back({str.add(f), 4, 0, 0xfff1, 0, 0});
 	for (Sym &s : syms) {
 		if (s.section_sym) {
-			if (s.in_reloc) {
+			if (s.in_reloc || !x86()) {
 				s.index = (int)locals.size();
 				locals.push_back({0, 3, 0, (uint16_t)s.sec->index, 0, 0});
 			}
 			continue;
 		}
-		if (s.temp() && !s.in_reloc)
+		if (s.temp() && !s.in_reloc) {
+			if (s.has_size && !settle(s.size).constant())
+				refuse(".size of " + std::string(s.name) + " is not constant");
 			continue;
+		}
 		if (s.name.empty())
 			refuse("a relocation needs a name for a numbered label");
 		bool defined = s.sec || s.abs || s.common || s.group;
@@ -564,29 +759,46 @@ std::string Asm::write() {
 		h.size = 4 * groups[i].second.size();
 	}
 	std::deque<std::vector<ElfRela>> relas;
+	std::deque<std::vector<ElfRel32>> rels;
 	for (Section &s : sections) {
 		if (s.relocs.empty())
 			continue;
+		Shdr &h = sh[(size_t)s.index + 1];
+		h.link = symtab_index;
+		if (e32) {
+			rels.emplace_back();
+			std::vector<ElfRel32> &r = rels.back();
+			for (const Reloc &x : s.relocs) {
+				if (x.sym->index >= 1 << 24)
+					refuse("too many symbols");
+				r.push_back({(uint32_t)x.off, (uint32_t)x.sym->index << 8 | x.type});
+			}
+			h.data = r.data();
+			h.size = 8 * r.size();
+			continue;
+		}
 		relas.emplace_back();
 		std::vector<ElfRela> &r = relas.back();
 		r.reserve(s.relocs.size());
 		for (const Reloc &x : s.relocs)
 			r.push_back({x.off, (uint64_t)x.sym->index << 32 | x.type, x.addend});
-		Shdr &h = sh[(size_t)s.index + 1];
-		h.link = symtab_index;
 		h.data = r.data();
 		h.size = 24 * r.size();
 	}
+	std::vector<ElfSym32> syms32;
+	if (e32)
+		for (const ElfSym &s : locals)
+			syms32.push_back({s.name, (uint32_t)s.value, (uint32_t)s.size, s.info, s.other, s.shndx});
 	Shdr h;
 	if (locals.size() > 1) {
 		h.name = shstr.add(".symtab");
 		h.type = 2;
-		h.align = 8;
-		h.entsize = 24;
+		h.align = word;
+		h.entsize = e32 ? 16 : 24;
 		h.link = symtab_index + 1;
 		h.info = nlocal;
-		h.data = locals.data();
-		h.size = 24 * locals.size();
+		h.data = e32 ? (const void *)syms32.data() : locals.data();
+		h.size = h.entsize * locals.size();
 		sh.push_back(h);
 		h = Shdr();
 		h.name = shstr.add(".strtab");
@@ -602,8 +814,9 @@ std::string Asm::write() {
 	h.size = shstr.s.size();
 	sh.push_back(h);
 
-	std::string out(64, '\0');
-	size_t total = 64;
+	const size_t ehsize = e32 ? 52 : 64, shsize = e32 ? 40 : 64;
+	std::string out(ehsize, '\0');
+	size_t total = ehsize;
 	for (const Shdr &x : sh)
 		total += x.type == 8 ? 64 : x.size + x.align + 64;
 	out.reserve(total);
@@ -618,38 +831,45 @@ std::string Asm::write() {
 		if (sh[i].type != 8 && sh[i].size)
 			out.append((const char *)sh[i].data, sh[i].size);
 	}
-	out.resize((out.size() + 7) & ~(size_t)7);
+	out.resize((out.size() + word - 1) & ~(size_t)(word - 1));
 	uint64_t shoff = out.size();
+	if (e32 && shoff > INT32_MAX)
+		refuse("the object is too large");
+	const int w = (int)word; // the size of an address, an offset
 	for (const Shdr &x : sh) {
+		if (e32 && x.size > UINT32_MAX)
+			refuse("a section is too large");
 		le(x.name, 4);
 		le(x.type, 4);
-		le(x.flags, 8);
-		le(0, 8);
-		le(x.offset, 8);
-		le(x.size, 8);
+		le(x.flags, w);
+		le(0, w);
+		le(x.offset, w);
+		le(x.size, w);
 		le(x.link, 4);
 		le(x.info, 4);
-		le(x.type ? x.align : 0, 8);
-		le(x.entsize, 8);
+		le(x.type ? x.align : 0, w);
+		le(x.entsize, w);
 	}
 	std::string body;
 	body.swap(out);
 	out.assign("\x7f" "ELF\2\1\1\0\0\0\0\0\0\0\0\0", 16);
+	if (e32)
+		out[4] = 1;
 	if (gnu_osabi)
 		out[7] = 3;
 	le(1, 2);
-	le(62, 2); // EM_X86_64
+	le(arch == Arch::RISCV64 ? 243 : arch == Arch::ARM64 ? 183 : e32 ? 3 : 62, 2); // e_machine
 	le(1, 4);
-	le(0, 8);
-	le(0, 8);
-	le(shoff, 8);
-	le(0, 4);
-	le(64, 2);
+	le(0, w);
+	le(0, w);
+	le(shoff, w);
+	le(arch == Arch::RISCV64 ? 4 : 0, 4); // e_flags: the double-float ABI
+	le(ehsize, 2);
 	le(0, 2);
 	le(0, 2);
-	le(64, 2);
+	le(shsize, 2);
 	le(sh.size(), 2);
 	le(sh.size() - 1, 2);
-	body.replace(0, 64, out);
+	body.replace(0, ehsize, out);
 	return body;
 }
