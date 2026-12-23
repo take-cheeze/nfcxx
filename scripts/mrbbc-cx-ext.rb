@@ -77,7 +77,14 @@ module MrbbcCxExt
     Ext.new(name: 'smarter_json', row: 'smarter_json', features: [['smarter_json/smarter_json', 'smarter_json']], inline: [],
             natives: [], note: 'smarter_json 1.2.6: the C half'),
     Ext.new(name: 'ed25519', row: 'ed25519', features: [%w[ed25519_ref10 ed25519_ref10]], inline: [], natives: [],
-            note: 'ed25519 1.4.0: the ref10 implementation')
+            note: 'ed25519 1.4.0: the ref10 implementation'),
+    Ext.new(name: 'ffi', row: 'ffi', features: [['ffi_c', 'ffi_c'], ['4.0/ffi_c', 'ffi_c']], inline: [],
+            # (AbstractMemory's accessors, whose names its macros put together)
+            natives: %w[int8 uint8 int16 uint16 int32 uint32 int64 uint64 long ulong char uchar short ushort int uint long_long ulong_long
+                        float32 float64 float double pointer].flat_map { |type|
+              %w[put get write read put_array_of get_array_of write_array_of read_array_of].map { |op| "#{op}_#{type}" }
+            },
+            note: 'ffi 1.17.4 against the system libffi: the C half')
   ].freeze
 
   # What a closed program's native feature is when no extension above provides it (the .so files of the AR boot, as

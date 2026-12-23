@@ -1496,11 +1496,13 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (compact) {
     compact_miss = mode == SendMode::kDirect || mode == SendMode::kSelf ? 2 : 3;
   } else if ((mode == SendMode::kDirect || mode == SendMode::kSelf) &&
-             (name == "new" || !core_super_name(sh, name).empty() ||
+             (name == "new" || !core_super_name(sh, name).empty() || (!has_blk && k == 0 && n >= 1 && module_op_name(name)) ||
+              (n == 15 && k == 0 && (name == "class_eval" || name == "module_eval" || name == "class_exec" || name == "module_exec")) ||
               (!has_blk && k == 0 && (host_class_method("File", name, n, k) || host_class_method("Dir", name, n, k) ||
                                       host_class_method("FileUtils", name, n, k))))) {
     // a core method called in a form no builtin call takes ({}.merge(a, b)): its __super__ method, NoMethodError without one
-    // (or a class method of File, Dir or FileUtils on a constant that may be the program's, see host_class_call)
+    // (or a class method of File, Dir or FileUtils on a constant that may be the program's, see host_class_call; or a Module method
+    // of a class in a program that has a method of the name elsewhere, see module_op_call)
     const CallArgs ca = emit_call_args(c, "csargv" + pc, c.reg(a), a, n, k);
     const std::string blk = has_blk ? c.reg(blk_reg) : nil_block(c, "csnil" + pc);
     sh.user_call_kw = true;

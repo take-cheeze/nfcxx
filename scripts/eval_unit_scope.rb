@@ -14,6 +14,20 @@ class ConstantScope
   # a string that a unit cannot run as its class would (it defines a constant or a class): the reason
   class Unsupported < StandardError; end
 
+  # The methods of a source that only defines several, joined by `;` (ActiveSupport's delegate): one source for each
+  # `def ... end`, where the runtime splits it (mrbrt.c's eval_part_end). Any other source is one part.
+  def self.method_parts(code)
+    parts = code.split(/(?<=;)(?=def )/)
+    return [code] if parts.size == 1
+
+    result = Prism.parse(code)
+    defs = result.value.statements.body
+    return [code] unless result.success? && defs.all? { |node| node.is_a?(Prism::DefNode) && node.receiver.nil? }
+
+    parts = parts.map { |part| part.delete_suffix(';') }
+    parts == defs.map(&:slice) ? parts : [code]
+  end
+
   # Whether a string defines a class, a module or a constant (not in a method)
   def self.defines?(code)
     found = lambda do |node|

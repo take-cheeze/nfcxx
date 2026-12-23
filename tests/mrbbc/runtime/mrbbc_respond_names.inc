@@ -249,6 +249,18 @@ static const char *const respond_core_33[] = { /* Time */
     "tv_usec", "usec", "utc", "utc?", "utc_offset", "wday", "wednesday?", "xmlschema",
     "yday", "year", "zone",
     NULL};
+static const char *const respond_core_34[] = { /* Proc */
+    "<<", ">>", "[]", "arity", "binding", "call", "curry", "lambda?",
+    "parameters", "ruby2_keywords", "source_location", "to_proc", "yield",
+    NULL};
+static const char *const respond_core_35[] = { /* Method */
+    "<<", ">>", "[]", "arity", "box", "call", "curry", "name",
+    "original_name", "owner", "parameters", "receiver", "source_location", "super_method", "to_proc", "unbind",
+    NULL};
+static const char *const respond_core_36[] = { /* UnboundMethod */
+    "arity", "bind", "bind_call", "name", "original_name", "owner", "parameters", "source_location",
+    "super_method",
+    NULL};
 static const char *const respond_object[] = { /* Object */
     "!", "!=", "!~", "<=>", "==", "===", "__id__", "__send__",
     "class", "clone", "define_singleton_method", "display", "dup", "enum_for", "eql?", "equal?",
@@ -293,6 +305,9 @@ static const struct { const char *cls; const char *const *names; } respond_core[
     {"File::Stat", respond_core_31},
     {"Dir", respond_core_32},
     {"Time", respond_core_33},
+    {"Proc", respond_core_34},
+    {"Method", respond_core_35},
+    {"UnboundMethod", respond_core_36},
 };
 /* the public singleton methods of core classes and modules that a class or a module of the program's has not */
 static const char *const respond_class_all[] = { /* every core class and module looked at */

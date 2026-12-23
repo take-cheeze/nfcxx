@@ -84,4 +84,35 @@ Dir.mktmpdir('mrbbc-eval-scope') do |dir|
     end
   end
 end
+
+# a string of several methods is a unit for each, which another order or choice of them finds; one without a unit defines none
+{ 'def a = 1' => 1, 'def a; 1; end;def b; 2; end' => 2, 'def a; 1; end;def b; ";def c"; end' => 1, 'def a; 1; end;def self.b; 2; end' => 1,
+  'x;def a; 1; end' => 1, 'def a; 1; end;def b; 2;' => 1 }.each do |code, count|
+  got = ConstantScope.method_parts(code)
+  raise "parts of #{code}: #{got}" unless got.size == count && (count > 1 || got == [code])
+end
+Dir.mktmpdir('mrbbc-eval-parts') do |dir|
+  program = File.join(root, 'tests/mrbbc/eval_scope/parts.rb')
+  code = 'def one(...); :one; end;def two(a); [:two, a]; end;def three; 3; end'
+  units = ConstantScope.method_parts(code).map { |part| { 'kind' => 'class_eval', 'class' => 'Parts', 'anon' => 0, 'code' => part } }
+  File.write(File.join(dir, 'units.json'), JSON.generate(units))
+  unit_rb = File.join(dir, 'units.rb')
+  _, err, st = Open3.capture3(RbConfig.ruby, tool, 'generate', File.join(dir, 'units.json'), '-o', unit_rb)
+  raise "generate: #{err}" unless st.success?
+  expected, err, st = Open3.capture3(RbConfig.ruby, program)
+  raise "reference: #{err}" unless st.success?
+
+  %w[8 4].each do |value|
+    exe = ScriptWorldMrbbcBuild.build(sources: [unit_rb, program], output: File.join(dir, "parts-#{value}"), value: value)
+    [nil, '1'].each do |threshold|
+      out, err, st = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold }, exe)
+      raise "parts layout=#{value} GC=#{threshold.inspect}:\n#{out}#{err}\nwant:\n#{expected}" unless
+        st.success? && err.empty? && out == expected
+      checks += 1
+    end
+    out, err, st = Open3.capture3(exe, 'unseen')
+    raise "parts with an unseen method: #{out}#{err}" unless st.success? && out == "NotImplementedError\nfalse\n"
+    checks += 1
+  end
+end
 puts "eval unit scope: #{checks} checks passed (2 layouts, default/stress GC)"

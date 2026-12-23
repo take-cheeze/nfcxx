@@ -238,6 +238,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     // an attr_* whose names are known only at run time (dyn_attr_site): the run-time reader and writer bodies it needs
     if (dyn_attr_site(sh, irep, kind, insns, i)) {
       if (kind == Kind::Class) sh.dyn_attr_calls.emplace_back(&irep, i);
+      if (kind == Kind::Method) sh.dyn_any_scope = true;  // (self is any class or module)
       const auto scope = sh.lexical.find(&irep);
       if (scope != sh.lexical.end() && !scope->second.empty()) sh.dyn_scopes.insert(scope->second);
       const std::string call = sym_at(irep, in.args[1], in.pc);

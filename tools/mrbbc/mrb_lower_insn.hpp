@@ -1537,7 +1537,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           return false;
         };
         auto self_dispatch_open = [&](const std::string &blk, bool emit_blk_site) -> bool {
-          if (sh.defined.count(name) == 0) return false;
+          if (sh.defined.count(name) == 0 && !(sh.native_names.count(name) != 0 && kernel_fallback_name(name))) return false;
           const CallArgs ca = emit_call_args(c, "sargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           const std::string id = c.fresh();
           if (g_no_ic) {
@@ -1555,6 +1555,30 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           c.line("(if " + missing + " (then");
           return true;
         };
+        // a function of Kernel or a method of Object whose name some class of the program defines (a Random stand-in's rand): self's
+        // own method when the lookup finds one, else the builtin, which the code below lowers as if no class defined the name
+        struct KernelFallback {
+          Ctx &c;
+          Shared &sh;
+          const std::string &name;
+          std::set<std::string>::node_type held;
+          bool shadowed = false, open = false;
+          const int pending = std::uncaught_exceptions();
+          ~KernelFallback() {
+            if (!open) return;
+            if (!held.empty()) sh.defined.insert(std::move(held));
+            if (!shadowed) sh.shadow.erase(name);
+            if (std::uncaught_exceptions() == pending) c.line("))");
+          }
+        } kernel_fallback{c, sh, name, {}};
+        if (kernel_fallback_name(name) && (sh.defined.count(name) != 0 || sh.native_names.count(name) != 0)) {
+          const bool fallback_blk = in.op == mrb::OP_SSENDB;
+          kernel_fallback.shadowed = sh.shadow.count(name) != 0;
+          if (self_dispatch_open(fallback_blk ? c.reg(block_reg(x[0], n, k)) : nil_block(c, "kfnil" + std::to_string(in.pc)), fallback_blk)) {
+            kernel_fallback.open = true;
+            kernel_fallback.held = sh.defined.extract(name);
+          }
+        }
         // class_eval { } and the others on self (Shared::eval_sites), and members, with and to_h of a program that defines
         // none of them (a Data's, or a Struct's: mrbbc_data_members, mrbbc_data_with, mrbbc_ary_to_h): the receiver's call
         // with self copied into R[a]
@@ -1594,7 +1618,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // Native module functions are also called without an explicit receiver from Ruby methods of the module. A native
         // print or puts (Serial.print of the Arduino binding) is reached with a receiver only: a self call of the name stays
         // Kernel#print or puts (below) unless the program defines it.
-        if (sh.native_names.count(name) != 0 &&
+        if (sh.native_names.count(name) != 0 && !kernel_fallback.open &&
             !((name == "puts" || name == "print" || name == "warn") && sh.defined.count(name) == 0)) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, in.op == mrb::OP_SSENDB, SendMode::kSelf);
@@ -1742,13 +1766,14 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           break;
         }
         // the same three with a splat of names, or more than 14 (mrbbc_visibility_splat unpacks the Array)
-        if ((name == "private" || name == "public" || name == "protected") && k == 0 && n == 15 && in.op != mrb::OP_SSENDB &&
-            sh.defined.count(name) == 0) {
+        if ((name == "private" || name == "public" || name == "protected") && k == 0 && n == 15 && in.op != mrb::OP_SSENDB) {
+          const bool sd = self_dispatch_open(nil_block(c, "visnil" + std::to_string(in.pc)), false);
           const bool singleton = sh.sclass_bodies.count(&irep) != 0;
           const bool scope = singleton || kind == Kind::Main || kind == Kind::Class || kind == Kind::Block;
           c.line("(eval (call void &\"mrbbc_visibility_splat\" " + c.reg(x[0]) + " " + c.reg(0) + " " +
                  (scope ? "$\"visibility\"" : "(const long 0)") + " " + c.reg(x[0] + 1) + " (const int " +
                  num(name == "private" ? 1 : name == "protected" ? 2 : 0) + ") (const int " + num(singleton ? 1 : 0) + ")))");
+          if (sd) c.line("))");
           break;
         }
         // private, public or protected in a `class << obj` body (sclass_call): bare sets default visibility, with names
@@ -1799,7 +1824,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // private_constant(names...) of a class or module body (not a `class << obj` one): the named constants of self become
         // private (mrbbc_private_constant; CRuby's, the pinned mruby has none). The value is self.
         // deprecate_constant(names...) too: it only makes CRuby warn on a read, which a closed world does not (mrbbc_deprecate_constant)
-        if ((name == "private_constant" || name == "deprecate_constant" || name == "ruby2_keywords") && kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0 &&
+        if ((name == "private_constant" || name == "deprecate_constant" || name == "ruby2_keywords") && kind != Kind::Main && sh.sclass_bodies.count(&irep) == 0 &&
             k == 0 && n != 15 && in.op != mrb::OP_SSENDB) {
           const CallArgs ca = emit_call_args(c, "pconstargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           if (sh.defined.count(name) != 0) {
@@ -1817,10 +1842,12 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           break;
         }
         // the same with many names (a splat of an Array: the call has more than 14 arguments): mrbbc_const_decl_splat unpacks it
-        if ((name == "private_constant" || name == "deprecate_constant") && kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0 &&
-            k == 0 && n == 15 && in.op != mrb::OP_SSENDB && sh.defined.count(name) == 0) {
+        if ((name == "private_constant" || name == "deprecate_constant") && kind != Kind::Main && sh.sclass_bodies.count(&irep) == 0 &&
+            k == 0 && n == 15 && in.op != mrb::OP_SSENDB) {
+          const bool sd = self_dispatch_open(nil_block(c, "cdnil" + std::to_string(in.pc)), false);
           c.line("(eval (call void &\"mrbbc_const_decl_splat\" " + c.reg(x[0]) + " " + c.reg(0) + " " + c.reg(x[0] + 1) + " (const int " +
                  num(name == "private_constant" ? 0 : 1) + ")))");
+          if (sd) c.line("))");
           break;
         }
         if ((name == "private" || name == "public" || name == "protected") && k == 0 && n != 15) {
@@ -2559,6 +2586,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // method_missing(:name, *args) when nothing answers (lower_send's self call)
         if (sh.defined.count(name) == 0 && method_missing_call(sh, k, in.op == mrb::OP_SSENDB) &&
             !dyn_attr_call(sh, name, n, k, false) && !object_method(name) && !mruby_builtin_name(name)) {
+          shadow_name.on = false;  // (looked up at run time: a computed define_method may give the name)
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, false, SendMode::kSelf);
           break;

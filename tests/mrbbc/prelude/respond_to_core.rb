@@ -24,3 +24,5 @@ p Few.new.respond_to?(:push), Few.new.respond_to?(:pop)
 io = %i[write close path sync= fileno stat read each_line nothing_at_all]
 [$stdout, STDERR, File, Dir, IO, Time, Time.now, Kernel, Struct, Process].each { |v| p io.select { |n| v.respond_to?(n) } }
 p File.respond_to?(:join), Time.respond_to?(:at), Regexp.respond_to?(:escape), Plain.respond_to?(:join), Process.respond_to?(:clock_gettime)
+def own_method = 1
+p [proc {}, method(:own_method), Integer.instance_method(:to_f)].map { |v| %i[empty? call to_proc curry owner bind arity size name].map { |m| v.respond_to?(m) } }

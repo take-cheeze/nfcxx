@@ -572,6 +572,7 @@ typedef struct MClassX {
   MIvar *ivars;         /* its own instance variables (@x in a class method or body) and class variables */
   /* the names autoload(name, path) gave it (mrbbc_autoload_note): priv is private_constant's, for the constant when it is set */
   struct MConst *autoloads;
+  struct MClass *modcls; /* a module made by a program's subclass of Module (`class Mod < Module`): that class, else NULL */
 } MClassX;
 
 typedef struct MClass {

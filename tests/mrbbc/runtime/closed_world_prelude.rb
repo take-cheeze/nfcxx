@@ -910,7 +910,8 @@ module RbConfig
   CONFIG = {
     "host_os" => "linux", "target_os" => "linux", "arch" => "x86_64-linux", "ruby_version" => "4.0.0", "MAJOR" => "4",
     "MINOR" => "0", "TEENY" => "0", "libdir" => "/usr/local/lib", "bindir" => "/usr/local/bin", "EXEEXT" => "",
-    "ruby_install_name" => "ruby", "RUBY_INSTALL_NAME" => "ruby", "DLEXT" => "so"
+    "ruby_install_name" => "ruby", "RUBY_INSTALL_NAME" => "ruby", "DLEXT" => "so",
+    "host_cpu" => "x86_64", "target_cpu" => "x86_64", "RUBY_SO_NAME" => "ruby", "EXECUTABLE_EXTS" => "", "UNICODE_VERSION" => "17.0.0"
   }.freeze
 
   def self.ruby = File.join(CONFIG["bindir"], CONFIG["ruby_install_name"] + CONFIG["EXEEXT"])
@@ -920,6 +921,38 @@ end
 # program (the collector keeps the map's keys), so a map that holds its keys by identity is the same to a program that
 # never lets a key go. Not a collector-aware weak table.
 module ObjectSpace
+  # Finalizers run when the program ends, after its at_exit blocks (this one is the first registered), as CRuby runs those of the
+  # objects still alive then; an object that is collected earlier has its finalizer run then too, not at the collection.
+  @finalizers = {}
+
+  def self.define_finalizer(object, callable = nil, &block)
+    callable ||= block
+    raise ArgumentError, "wrong type argument #{callable.class} (should be callable)" unless callable.respond_to?(:call)
+    raise ArgumentError, "cannot define finalizer for #{object.class}" if
+      Integer === object || Float === object || Symbol === object || object.nil? || object == true || object == false
+    raise FrozenError, "can't modify frozen #{object.class}: #{object.inspect}" if object.frozen?
+
+    (@finalizers[object.object_id] ||= []) << callable
+    [0, callable]
+  end
+
+  def self.undefine_finalizer(object)
+    @finalizers.delete(object.object_id)
+    object
+  end
+
+  def self.__run_finalizers
+    until @finalizers.empty?
+      id, callables = @finalizers.shift
+      callables.each do |callable|
+        callable.call(id)
+      rescue StandardError
+        nil
+      end
+    end
+  end
+  at_exit { ObjectSpace.__run_finalizers }
+
   class WeakMap
     include Enumerable
 
@@ -2098,4 +2131,21 @@ class Class
   def __super__subclasses; me = self; me.__core__subclasses; end
   def __super__superclass; me = self; me.__core__superclass; end
   def __super__allocate; me = self; me.__core__allocate; end
+end
+
+# The functions of Kernel that the runtime has no builtin for
+module Kernel
+  private
+
+  def String(value)
+    return value if value.is_a?(String)
+    if value.respond_to?(:to_str)
+      string = value.to_str
+      return string if string.is_a?(String)
+    end
+    raise TypeError, "can't convert #{value.class} into String" unless value.respond_to?(:to_s)
+    string = value.to_s
+    raise TypeError, "can't convert #{value.class} to String (#{value.class}#to_s gives #{string.class})" unless string.is_a?(String)
+    string
+  end
 end

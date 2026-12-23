@@ -203,12 +203,12 @@ def from_manifest(manifest)
     code = File.read(File.join(base, c.fetch('source')), encoding: Encoding::UTF_8)
     scope.add(code, c['receiver']) if code.match?(DEFINES)
   end
-  units = rows.filter_map do |c|
-    next unless c['kind'] == 'eval'
+  units = rows.flat_map do |c|
+    next [] unless c['kind'] == 'eval'
 
     # forwardable.rb's `eval(string, nil, ...)` makes each delegator's Proc: the unit is its source, run as an expression
     plain = c['receiver_kind'].nil?
-    next unless plain || c['receiver_kind'] == 'module'
+    next [] unless plain || c['receiver_kind'] == 'module'
 
     file = place.(c.fetch('caller'))
     next skip.('its caller is not in the world') unless compiled.key?(file)
@@ -243,22 +243,24 @@ def from_manifest(manifest)
     end
 
     code = File.read(File.join(base, c.fetch('source')), encoding: Encoding::UTF_8)
-    next if seen[[kind, name, code]]
+    # (a string of several methods is a unit for each: mrbrt.c's mrbbc_eval_string finds them in any order)
+    # A delegate.rb string is left whole: FORWARDERS.
+    (code.gsub(FORWARDER, '').empty? ? [code] : ConstantScope.method_parts(code)).filter_map do |part|
+      next if seen[[kind, name, part]]
 
-    seen[[kind, name, code]] = true
-    begin
-      next { 'kind' => kind, 'class' => nil, 'code' => code, 'forwarders' => true } if name.nil? && code.gsub(FORWARDER, '').empty?
+      seen[[kind, name, part]] = true
+      next { 'kind' => kind, 'class' => nil, 'code' => part, 'forwarders' => true } if name.nil? && part.gsub(FORWARDER, '').empty?
 
-      if kind == 'class_eval' && ConstantScope.defines?(code)
-        open, body = scope.define_in(code, name, file, c.fetch('line'))
-        next { 'kind' => kind, 'class' => name, 'anon' => 0, 'code' => code, 'body' => body, 'open' => open }
+      if kind == 'class_eval' && ConstantScope.defines?(part)
+        open, body = scope.define_in(part, name, file, c.fetch('line'))
+        next { 'kind' => kind, 'class' => name, 'anon' => 0, 'code' => part, 'body' => body, 'open' => open }
       end
 
-      { 'kind' => kind, 'class' => name, 'anon' => name ? 0 : nil, 'code' => code, 'body' => scope.rewrite(code, name, file, c.fetch('line')) }
+      { 'kind' => kind, 'class' => name, 'anon' => name ? 0 : nil, 'code' => part, 'body' => scope.rewrite(part, name, file, c.fetch('line')) }
     rescue ConstantScope::Unsupported => e
       skip.(e.message)
     end
-  end
+  end.compact
   [units, left]
 end
 

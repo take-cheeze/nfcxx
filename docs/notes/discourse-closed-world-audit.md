@@ -964,8 +964,22 @@ been rebuilt since.
   (`scripts/mrbbc-respond-names.rb`): ActiveSupport's `delegate ..., as: Integer` writes its methods from the parameter lists.
 - **`module Enumerable`** of the program is included in Array, Hash, Range, Struct, Set and Enumerator; their builtins come first.
 - **ERB.** `ERB#result` of a template without tags is a unit (it reads nothing of the binding), so `discourse_defaults.conf` renders.
-- **How far it goes.** A build of the first 1300 parts runs `config/application.rb` up to ActiveModel's types, and stops at an instance
-  of a subclass of Module (`class AcceptsMultiparameterTime < Module`, whose `initialize` calls `include`).
+- **Subclasses of Module.** Six classes of the world inherit from Module (`AcceptsMultiparameterTime`, `GeneratedAttributeMethods`,
+  ...). `new` of one makes a module that keeps its class (`MClassX.modcls`), where the method lookup after its own singleton methods
+  starts. `inspect`, `hash` and `to_s` that such a class defines are not used by the runtime's own printing and hashing.
+- **Finalizers** run at the end of the program only, never at a collection.
+- **Names that Kernel, a core class and the program share.** ActiveSupport puts `class_eval` on Kernel, `bytes` on Numeric, and many
+  classes (or the OpenSSL extension) have a `rand`. A class value takes Module's builtin before a method of Object or Kernel; a number
+  takes the program's Numeric method when Integer or Float has none of the name; a self call of a Kernel function (`kernel_fallback_name`)
+  asks for self's own method, then runs the builtin.
+- **`super` in a class's own ancestors.** A method of a module that a class or an object extends continues with the next extended module
+  (`initialize_generated_modules` of Active Record), and with a superclass's (`singleton_super`).
+- **`delegate` of a computed list** (`AssociationReflection.public_instance_methods - public_instance_methods`) builds one string of
+  methods in an order that CRuby's method table gives. Each `def ... end` of such a string is a unit of its own
+  (`ConstantScope.method_parts`), so the order need not match; a string with one unknown method defines none of them.
+- **How far it goes.** A build of the first 2400 of 9398 parts loads Active Model, the whole of `ActiveRecord::Base`, net/protocol and the
+  mail gem, and stops in the ffi gem (part 1108), whose extension was not linked then.
 
-Open: `undef_method` of `dup`/`hash` on an object with `method_missing` runs the builtin; `NoMethodError#name`; reopening Fiber or
+Open: `lambda { }` in a program that defines a `lambda` method makes a plain block; `exit` and `abort` cannot be rescued as SystemExit;
+`Kernel#open`, `select`, `pp` and `printf` as functions; `undef_method` of `dup`/`hash` on an object with `method_missing` runs the builtin; `NoMethodError#name`; reopening Fiber or
 Method; UTF-8 in `String#inspect`; the extensions that are not linked (psych, prism, nokogiri, mini_racer, protobuf and others).

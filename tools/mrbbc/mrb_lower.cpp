@@ -3511,6 +3511,16 @@ bool kernel_method_name(const std::string &name) {
   return false;
 }
 
+// The functions of Kernel and methods of Object that a self call reaches as builtins when self's class has no method of the name, though
+// another class of the program has one (KernelFallback). The others test it where they are lowered (self_dispatch_open).
+bool kernel_fallback_name(const std::string &name) {
+  static const std::set<std::string> names = {
+      "Array", "Complex", "Float", "Hash", "Integer", "Rational", "abort", "at_exit", "block_given?", "catch",
+      "exit", "exit!", "lambda", "loop", "putc", "rand", "sleep", "srand", "throw", "trap",
+      "instance_variable_get", "instance_variable_set", "instance_variable_defined?", "instance_variables", "itself", "tap", "then"};
+  return names.count(name) != 0;
+}
+
 // a method every plain object answers (Object's, Kernel's and BasicObject's: mrbbc_object_names), which method_missing never sees
 bool mruby_object_method_name(const std::string &name) {
   return std::binary_search(std::begin(mrbbc_object_names), std::end(mrbbc_object_names), name.c_str(),
@@ -3728,6 +3738,12 @@ bool mod_op_method(const std::string &name, unsigned n, int &op) {
   if (op == kMoSingletonP) return n == 0;
   if (op == kMoAlias) return n == 2;
   return n >= 1;
+}
+
+// The Module methods that the runtime's module_op_call runs for a class or module on which the lookup found no method of the name.
+bool module_op_name(const std::string &name) {
+  return name == "alias_method" || name == "remove_method" || name == "undef_method" || name == "private" || name == "public" ||
+         name == "protected";
 }
 
 // byteslice, index, rindex and find_index (mrbbc_str_idx, by its code), one or two arguments. False for any other name.
@@ -4727,14 +4743,15 @@ const mrb::Irep *sclass_home(const Shared &sh, const mrb::Irep &irep, Kind kind)
 
 // An attr_reader, attr_writer or attr_accessor call (SSEND, no keyword arguments) whose names are known only at run time: in a
 // class body (not a `class << obj` one) whose arguments are not literal symbols (attr_names), or in a block, whose self is a
-// class when it runs in a class body or a class method (mrbbc_attr_dyn raises NoMethodError for any other self). Such a
+// class when it runs in a class body or a class method (mrbbc_attr_dyn raises NoMethodError for any other self), or in a method
+// (a class method, or the initialize of a subclass of Module). Such a
 // call defines run-time accessors (Shared::dyn_reader, dyn_writer).
 bool dyn_attr_site(const Shared &, const mrb::Irep &irep, Kind kind, const std::vector<mrb::Insn> &insns, std::size_t i) {
   const mrb::Insn &in = insns[i];
   if (in.op != mrb::OP_SSEND || (in.args[2] >> 4) != 0) return false;
   const std::string &name = sym_at(irep, in.args[1], in.pc);
   if (name != "attr_reader" && name != "attr_writer" && name != "attr_accessor") return false;
-  if (kind == Kind::Block) return true;
+  if (kind == Kind::Block || kind == Kind::Method) return true;
   return kind == Kind::Class && attr_names(irep, insns, i).empty();  // (a `class <<` body's: its singleton class)
 }
 
