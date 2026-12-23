@@ -303,6 +303,7 @@ jobs:
               if [ "$GCC_BACKEND" = 1 ]; then NFCXX_BACKEND=gcc tests/run.sh; fi
               tests/lib/run.sh
               tests/target/run.sh
+              tests/emit-c-inline/run.sh
               tests/builtins/run.sh
               tests/trace/run.sh
               tests/c/run.sh
