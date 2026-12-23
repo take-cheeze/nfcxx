@@ -2022,7 +2022,8 @@ class LocalLifetime
       end
     end
     f.each { |x| mentions.call(x) }
-    @multi_reborrows = {} # ID => [kind, parents, offset, type], see reborrow_children
+    @reborrow_keeps = {} # ID => the loans that stay needed while a loan of it is, see make_reborrow_children
+    @multi_reborrows = {} # ID => [kind, parents, offset, type, any], see reborrow_children
     scan = lambda do |x|
       @symbols[x.name] = true if x.is_a?(IRSym) && x.sig == '$'
       return unless x.is_a?(Array)
@@ -2105,12 +2106,14 @@ class LocalLifetime
         end
       end
       if bh(x) == 'reborrow'
-        several = bh(x[4]) == 'parents' && x[4].length > 1 && x[4].drop(1).all? { |p| p.is_a?(IRStr) }
-        raise BadIR, 'reborrow form' unless x.length == 6 && bh(x[1]) == 'ptr' && x[2].is_a?(IRStr) && (x[4].is_a?(IRStr) || several) && %w[shared exclusive two-phase].include?(x[3])
+        several = bh(x[4]) == 'parents' && x[4].length > 1 && x[4].drop(1).all? { |p| p.is_a?(IRStr) || p == 'any' }
+        keeps = several && x.length == 7 && bh(x[6]) == 'keeps' && x[6].drop(1).all? { |p| p.is_a?(IRStr) }
+        raise BadIR, 'reborrow form' unless (x.length == 6 || keeps) && bh(x[1]) == 'ptr' && x[2].is_a?(IRStr) && (x[4].is_a?(IRStr) || several) && %w[shared exclusive two-phase].include?(x[3])
         id = bname(x[2])
         raise BadIR, "duplicate loan #{id}" if @loans.key?(id) || @multi_reborrows.key?(id)
         if several
-          @multi_reborrows[id] = [x[3], x[4].drop(1).map { |p| bname(p) }, expression_offset(x[5]), unconst(x[1][1])]
+          @multi_reborrows[id] = [x[3], x[4].drop(1).select { |p| p.is_a?(IRStr) }.map { |p| bname(p) }, expression_offset(x[5]), unconst(x[1][1]), x[4].include?('any')]
+          @reborrow_keeps[id] = x[6].drop(1).map { |p| bname(p) } if keeps
         end
         @loans[id] = [nil, x[3], bname(x[4]), expression_offset(x[5]), unconst(x[1][1]), unconst(x[1][1])] unless several
       end
@@ -2214,7 +2217,7 @@ class LocalLifetime
       break if more.empty?
       more.each do |id|
         loan = @loans.delete(id)
-        @multi_reborrows[id] = [loan[1], [loan[2]], loan[3], loan[4]]
+        @multi_reborrows[id] = [loan[1], [loan[2]], loan[3], loan[4], false]
       end
     end
     loop do
@@ -2227,8 +2230,8 @@ class LocalLifetime
     end
     @ancestors = {}
     @loans.each_key { |id| resolve_loan(id, []) }
-    @reborrow_children = {} # reborrow with several parents => {parent loan => the child loan made of it}
-    @multi_reborrows.each_key { |id| reborrow_children(id, []) }
+    @found_parents = {} # reborrow with `any` parent => the loans its pointer was seen to hold that it does not list
+    make_reborrow_children
     @loans.each_value do |loan|
       raise BadIR, "loan refers to unknown slot #{loan[0]}" unless @slots[loan[0]]
     end
@@ -2557,7 +2560,13 @@ class LocalLifetime
   # NAME, through its own loan (the caller lends that place, see the implicit loans of a call). An exact loaded source
   # is the stored pointer itself: its loan, not a view of it that pointer arithmetic made.
   def into_value?(p, name, at, exact = false)
-    return (exact ? p == 'loan:' + name : storage(p) == name) if at.nil?
+    if at.nil?
+      return storage(p) == name unless exact
+      # The stored pointer itself, or a reborrow of the whole of what it points to from its start.
+      return true if p == 'loan:' + name
+      child = p.start_with?('loan:') ? p[5..-1] : nil
+      return !child.nil? && @loans.key?(child) && @ancestors[child].include?(name) && @loans[child][3] == 0
+    end
     return false if ranged?(p)
     a = address(p)
     a && a[0] == name && a[1] == at && a[2] == name
@@ -2661,10 +2670,50 @@ class LocalLifetime
   # no loan: it is the plain address, and what is reborrowed through it has its parents.
   REBORROW_PARENTS = 16
 
+  def make_reborrow_children
+    (@reborrow_children || {}).each_value do |made|
+      made.each_value do |child|
+        @loans.delete(child)
+        @ancestors.delete(child)
+      end
+    end
+    @reborrow_children = {} # reborrow with several parents => {parent loan => the child loan made of it}
+    @multi_reborrows.each_key { |id| reborrow_children(id, []) }
+    # (keeps "A" ...) after ADDR: the pointer is a call's result, and the callee's signature says it borrows from the
+    # argument that holds A, which may not be the loan the pointer carries (a function that returns `&mut w.r.x` returns a
+    # borrow of what w.r refers to, and *w stays borrowed as long).
+    @kept_loans = {}
+    @reborrow_keeps.each do |id, names|
+      kept = names.flat_map { |n| reborrow_children(n, []) }.flat_map { |n| [n] + @ancestors[n] }.uniq
+      (@reborrow_children[id] || {}).each_value { |child| @kept_loans[child] = kept - [child] }
+    end
+  end
+
+  # (parents "A" ... any): the pointer comes from memory (a reference in a struct), and may hold loans that the form
+  # does not list. The analysis finds them (several_reborrow), they join the list, and it runs again (run). Returns
+  # whether there were any. A child loan of another reborrow is listed as that reborrow.
+  def adopt_found_parents
+    return false if @found_parents.empty?
+    of = {}
+    @reborrow_children.each { |id, made| made.each_value { |child| of[child] = id } }
+    added = false
+    @found_parents.each do |id, loans|
+      loans.each do |p|
+        p = of[p] || p
+        next if @multi_reborrows[id][1].include?(p)
+        @multi_reborrows[id][1] << p
+        added = true
+      end
+    end
+    @found_parents = {}
+    make_reborrow_children if added
+    added
+  end
+
   def reborrow_children(id, visiting)
     return @loans.key?(id) ? [id] : [] unless @multi_reborrows.key?(id)
     return @reborrow_children[id].values if @reborrow_children.key?(id)
-    kind, parents, off, ty = @multi_reborrows[id]
+    kind, parents, off, ty, _any = @multi_reborrows[id]
     found = []
     parents.each do |p|
       next if visiting.include?(p) || p == id
@@ -2712,6 +2761,7 @@ class LocalLifetime
       next unless b.start_with?('loan:') && @loans.key?(b[5..-1])
       @alternatives[b[5..-1]] = true
       @ancestors[b[5..-1]].each { |a| @alternatives[a] = true }
+      (@kept_loans[b[5..-1]] || []).each { |a| @alternatives[a] = true }
     end
     begin
       yield
@@ -4299,7 +4349,7 @@ class LocalLifetime
     # A held region the body writes (an exclusive borrow is a write: a write argument of a call) needs a write mode.
     @held_written[name] = true if (!read || borrowing == "exclusive") && @regions.key?(name)
     # An addr argument's callee takes its address only: an access to its bytes breaks the contract.
-    address_only(name, label) if @addr_regions[name]
+    address_only(name, label) if @addr_regions[name] && !@taking_address
     status = (0...width).flat_map { |i| state[byte_key(name, off + i)] || ['dead'] }.uniq
     diagnostic('use-after-scope', label) if status.include?('dead')
     refuse_destroyed_write(name) if !read && status.include?('dropped')
@@ -4665,16 +4715,26 @@ class LocalLifetime
         base = base_origin(p)
         parent = base.start_with?('loan:') ? base[5..-1] : nil
         child = parent && !ranged?(p) && children[parent]
+        if parent && !child && !ranged?(p) && @multi_reborrows[id][4]
+          list = (@found_parents[id] ||= [])
+          list << parent unless list.include?(parent)
+        end
         a = child && address(p)
         next p unless a && a[1] == @loans[child][3]
         loan = @loans[child]
         record_loan_definition(child)
+        # Making the loan uses the loans it keeps: they must not have ended by then.
+        record_loan_values((@kept_loans[child] || []).map { |k| 'loan:' + k })
         diagnostic('loan-already-active', child) if state['loan:' + child].include?('active')
-        if loan[1] != 'shared' && @loans[parent][1] == 'shared'
+        # The object a loaded source points into (address-only) grants no access; an access through the child is the error.
+        address = @addr_regions[@loans[parent][0]]
+        if loan[1] != 'shared' && @loans[parent][1] == 'shared' && !address
           diagnostic('exclusive-reborrow-of-shared', @regions.values.any? { |r| r[:name] == parent } ? parent + ' (' + child + ')' : child)
         end
         @creating_loan = true
-        access(p, state, true, loan[1], loan[4], loan[5])
+        @taking_address = address
+        access(p, state, true, loan[1], loan[4], loan[5], address)
+        @taking_address = false
         @creating_loan = false
         made << child
         'loan:' + child
@@ -6982,7 +7042,7 @@ class LocalLifetime
         after = succs.flat_map { |succ| @needed[succ] }.uniq
         before = (uses[id] + (after - defs[id])).uniq
         # A child can remain usable only while its ancestor chain remains live.
-        before = before.flat_map { |loan| [loan] + @ancestors[loan] }.uniq.sort
+        before = before.flat_map { |loan| [loan] + @ancestors[loan] + (@kept_loans[loan] || []) }.uniq.sort
         if @needed[id] != before
           @needed[id] = before
           changed = true
@@ -6994,6 +7054,8 @@ class LocalLifetime
   def run
     return if @entry.nil?
     incoming = solve
+    # Each round lists at least one more parent of a reborrow, and there are only so many (adopt_found_parents).
+    incoming = solve while adopt_found_parents
     if @infer_loan_ends
       infer_needed_loans(incoming)
       incoming = nil # free first pass states before second solve allocates
@@ -7389,17 +7451,19 @@ class SummaryInference
   # arguments that diagnostics blame, until the body verifies or a choice runs out.
   # SOURCES: the [argument, offset, const result] ranges the result may point into, or nil; the offset 'owned' is
   # the memory the argument owns. RETURNED collects the [argument, offset] pairs that the candidates' bodies return.
-  # A body's own errors: conflicts that name a reborrow's loan (two `&mut s.x` through one `&mut S`). No mode of an
+  # A body's own errors: conflicts that name a reborrow's loan (two `&mut s.x` through one `&mut S`), or on a local's place. No mode of an
   # argument removes them, where its other diagnostics (a write through a read argument) blame the mode. A candidate
   # whose diagnostics are all of this kind is the function's summary, and the check of the function against it
   # reports them. Without this the search would end at an external argument, which has no region, so no reborrows,
   # and the errors would never be seen.
   def body_errors?(checker)
-    !checker.errors.empty? && checker.errors.all? do |e|
-      _fn, kind, place = e.split(': ', 3)
-      m = kind == 'loan-conflict' && place && place.match(/\(([^()]+)\)\z/)
-      m && checker.reborrow?(m[1])
-    end
+    !checker.errors.empty? && checker.errors.all? { |e| body_error?(checker, e) }
+  end
+
+  def body_error?(checker, error)
+    _fn, kind, place = error.split(': ', 3)
+    m = kind == 'loan-conflict' && place && place.match(/\(([^()]+)\)\z/)
+    m && (checker.reborrow?(m[1]) || !place.start_with?('*%'))
   end
 
   def verified?(checker)
@@ -7550,6 +7614,7 @@ class SummaryInference
         _fn, kind, place = e.split(': ', 3)
         # An into effect's mismatch is narrowed away above once the other diagnostics are gone: it blames no mode.
         next if kind == 'contract-into-mismatch' && !intos.empty?
+        next if body_error?(checker, e) # no mode's doing (there is another error: see verified?)
         reg = place && place.start_with?('*%') ? register_name(place[1..-1]) : nil
         i = reg ? slots.index { |slot| slot[0] == reg } : nil
         return nil unless i

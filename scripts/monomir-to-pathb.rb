@@ -1647,8 +1647,22 @@ def borrow_loan(expr, place, types, locals, params, stmts, regi, param_reg = nil
   ty = local_type(p[:root], locals, params)
   return nil unless ty
   ty = ty.strip
-  if p[:ops].first && p[:ops].first[:k] == :deref && ty.start_with?("&")
+  if p[:ops].first && p[:ops].first[:k] == :deref && ty.start_with?("&") && p[:ops].drop(1).none? { |w| w[:k] == :deref }
     return reborrow_loan(expr, p, ty, types, stmts, regi)
+  end
+  if (at = p[:ops].rindex { |w| w[:k] == :deref }) && at > 0
+    # `&mut (*w.r).f`: the reference is in memory.
+    holder = {root: p[:root], ops: p[:ops][0...at]}
+    prefix = place_text(holder)
+    hty = begin
+      place_type(prefix, types, locals, params)
+    rescue StandardError
+      nil
+    end
+    if hty && hty.strip.start_with?("&")
+      load_from = lambda { |ri| place_addr(prefix, types, locals, params, param_reg, stmts, ri) }
+      return reborrow_loan(expr, {root: nil, ops: p[:ops][at..-1]}, hty.strip, types, stmts, regi, load_from)
+    end
   end
   off = 0
   # A Box<T> of a scalar holds its value in its own place (scripts/monomir-std.rb), so `&*b`, which
@@ -1686,6 +1700,43 @@ def borrow_loan(expr, place, types, locals, params, stmts, regi, param_reg = nil
   ["%#{r}", regi]
 end
 
+# --borrow: a program function's reference result gets a loan of its own, a reborrow of what the pointer
+# holds: (reborrow (ptr T) "R<n>" KIND (parents any) %R (keeps "A" ...)), the loans kept being those of the
+# arguments the signature lets the result borrow from (sig_result_sources). They stay borrowed while the
+# result is used even where the pointer is not into them: `fn g<'b>(w: &'b mut W) -> &'b mut i32 { &mut
+# w.r.x }` returns a borrow of what w.r refers to. FROM is where the call's statements start.
+def reborrow_result(stmts, from, dest, name, args, types, locals, params, regi)
+  return regi unless name && program_item?(name) && dest && dest =~ /\Avar\d+\z/
+  ty = local_type(dest, locals, params).to_s.strip
+  return regi unless ty.start_with?("&") && !MonomirStd.fat_elem(ty, types)
+  sources = sig_result_sources($sig_facts[name], ty, args.size)
+  return regi unless sources && !sources.empty?
+  keeps = sources.flat_map { |i| (n = args[i].to_s[/\A(?:var|arg)\d+\z/]) ? reborrow_parent_set(n) : [] }.uniq
+  return regi if keeps.empty?
+  at = (from...stmts.size).find { |i| stmts[i].match?(/\A\(let %\S+ \(ptr .*\) \(call /) && stmts[i].include?("&\"#{name}\"") }
+  return regi unless at
+  reg = stmts[at][/\A\(let (%\S+) /, 1]
+  pt = rust_type_to_pathb(ty, types)
+  $loan_n += 1
+  kind = ty.match?(/\A&(mut|move)\s/) ? "exclusive" : "shared"
+  new = "%#{regi}"
+  (at + 1...stmts.size).each { |i| stmts[i] = stmts[i].gsub(/#{reg}(?!\d)/) { new } }
+  stmts.insert(at + 1, "(let #{new} #{pt} (reborrow #{pt} \"R#{$loan_n}\" #{kind} (parents any) #{reg} (keeps #{keeps.map(&:inspect).join(' ')})))")
+  regi + 1
+end
+
+# --borrow: the MIR text of the place P (parse_place's reverse).
+def place_text(p)
+  p[:ops].reduce(p[:root]) do |s, w|
+    case w[:k]
+    when :field then "#{s}.#{w[:idx]}"
+    when :downcast then "#{s}@#{w[:idx]}"
+    when :index then "#{s}[#{w[:idx]}]"
+    else "(*#{s})"
+    end
+  end
+end
+
 # --borrow: the id of the loan being made. The one borrow that a reference local is ever assigned
 # (mir_reborrow_parents) has the id that reborrows through the local name as their parent.
 def next_loan_id
@@ -1716,10 +1767,9 @@ end
 # reference local or parameter the form lists the loans it may hold (reborrow_parent_set). A
 # shared reborrow through a `&T` cannot conflict with anything the `&T` allows, and stays a plain
 # address, as does any borrow through another reference. A two-phase receiver's is two-phase.
-def reborrow_loan(expr, p, ty, types, stmts, regi)
+def reborrow_loan(expr, p, ty, types, stmts, regi, load_from = nil)
   parent = $reborrow_parents[p[:root]]
-  several = parent ? nil : reborrow_parent_set(p[:root])
-  return nil unless parent || (several && !several.empty?)
+  several = parent || load_from ? [] : reborrow_parent_set(p[:root])
   mutable = expr.start_with?("&mut ") || expr.start_with?("&move ")
   return nil if !mutable && !ty.match?(/\A&(mut|move)\s/)
   kind = !mutable ? 'shared' : $borrow_dst && $two_phase[$borrow_dst] == expr ? 'two-phase' : 'exclusive'
@@ -1746,12 +1796,14 @@ def reborrow_loan(expr, p, ty, types, stmts, regi)
   return nil if sz == 0 || base_pt == "void"
   pt = rust_type_to_pathb(ty, types)
   return nil if pt == "void"
+  from = "$\"#{p[:root]}\""
+  from, regi = load_from.call(regi) if load_from
   r = regi; regi += 1
-  stmts << "(let %#{r} (ptr #{base_pt}) (load (ptr #{base_pt}) $\"#{p[:root]}\"))"
+  stmts << "(let %#{r} (ptr #{base_pt}) (load (ptr #{base_pt}) #{from}))"
   src = off == 0 ? "%#{r}" : "(offset %#{r} #{off})"
   r2 = regi; regi += 1
   plain = "(let %#{r2} (ptr #{pt}) #{src})"
-  names = parent ? parent.inspect : "(parents #{several.map(&:inspect).join(' ')})"
+  names = parent ? parent.inspect : "(parents #{(several.map(&:inspect) + ["any"]).join(' ')})"
   stmts << "(let %#{r2} (ptr #{pt}) (reborrow (ptr #{pt}) \"#{next_loan_id}\" #{kind} #{names} #{src}))"
   $reborrow_sites << [stmts.last, parent, plain] if parent
   ["%#{r2}", regi]
@@ -1783,10 +1835,11 @@ def sig_split(text)
 end
 
 # --borrow: the indexes of the parameters that a function's reference result may borrow from, by
-# its signature SIG (a `SIG (ARGS) -> RET [where 'x: 'y, ...]` fact): those whose type names a
-# lifetime of the result's type, one that outlives it by a declared bound (transitively), or
-# 'static. nil when the result is not a reference with named lifetimes, or the fact is missing or
-# does not match the function (a generic signature has none).
+# its signature SIG (a `SIG (ARGS) -> RET [where 'x: 'y, ...]` fact): the references whose own lifetime
+# is one of the result's type, one that outlives it by a declared bound (transitively), or 'static. A
+# lifetime further inside a parameter's type (`w: &R<'a>`) is that of what the parameter holds, not of
+# the parameter: the result may outlive the borrow of w. nil when the result is not a reference with
+# named lifetimes, or the fact is missing or does not match the function (a generic signature has none).
 def sig_result_sources(sig, ret, nparams)
   return nil unless sig && ret.strip.start_with?("&")
   m = sig.match(/\A\((.*)\) -> (.*?)(?: where (.*))?\z/m)
@@ -1805,7 +1858,7 @@ def sig_result_sources(sig, ret, nparams)
     ok.concat(more)
   end
   ok << "static"
-  args.each_index.select { |i| (lifetimes.call(args[i]) & ok).any? }
+  args.each_index.select { |i| (l = args[i][/\A&'([A-Za-z0-9_#]+)/, 1]) && ok.include?(l) }
 end
 
 # --borrow: the loans that reborrows through a reference name as their parent, local => id. A
@@ -5104,6 +5157,8 @@ functions.each do |fn|
     term_start = nil
     call_moves = nil
     call_dest = nil
+    from_call = nil
+    call_name = nil
     content.each_line do |ln|
       ln = ln.strip
       next if ln.empty?
@@ -5306,6 +5361,8 @@ functions.each do |fn|
           end
         end
       elsif ln.start_with?("CALL")
+        from_call = stmts.size
+        call_name = ln[/^CALL .+? = (ZR[^\s(]+)\(/, 1]
         regi, call_moves, call_dest = emit_call_stmt(ln, blocks, bn, body, byte_scans, clear_regs, iterator_paths, lines, locals, native_scan, negative_offsets, param_reg, params, pathb_ret, ret, regi, stmts, types, call_moves, call_dest)
       elsif ln == "RETURN"
         params.each_index { |i| stmts.concat(scope_drops.call("arg#{i}")) } if $borrow
@@ -5536,6 +5593,7 @@ functions.each do |fn|
       # A call moves its arguments after reading them, before its goto. Its result is complete there,
       # and owes the drops of its obligations.
       if call_moves
+        regi = reborrow_result(stmts, term_start || from_call, call_dest, call_name, call_moves, types, locals, params, regi)
         at = ((term_start || stmts.size)...stmts.size).find { |i| stmts[i].start_with?("(goto ") } || stmts.size
         stmts.insert(at, *(move_marks(call_moves, types, locals, params) +
                            drop_arm.call(call_dest, drop_ids.call(call_dest), nil)))

@@ -45,13 +45,17 @@ The pipeline is:
      `&mut s.x` through one `&mut S` conflict (E0499), a write to `s.x` while `&s.x` is live is
      E0506, and `g(s)` (mrustc's `&mut (*arg0)`) conflicts with a live reborrow of a field. A shared
      reborrow through a `&T` cannot conflict with anything the `&T` allows and stays a plain address,
-     as does a borrow through a reference loaded from memory: those carry the loans of the pointer they
-     deref and have none of their own.
+     carrying the loans of the pointer it derefs.
    - A borrow through any other reference local or parameter names several parents,
      `(parents "*%0" "V3.1" ...)`: the loans the reference may hold (pathb-borrowck.md, "Reborrows with
      several parents"). They are the parameter's region, the loan of each borrow assigned to it (`"V<n>.<k>"`, or
      `"A<n>.<k>"` for a parameter), those of a reference copied to it, and those of the reference arguments of a
-     call that it is the result of. The checker takes the one the reference holds at that point.
+     call that it is the result of. The checker takes the one the reference holds at that point. The list
+     ends with `any`: the checker adds the loans it finds the reference to hold.
+   - A borrow through a reference in memory (`&mut (*(*arg0).0).0`, `w.r.x` for a field `r: &mut S`) is a reborrow
+     with `(parents any)` of the pointer loaded from there.
+   - A program function's reference result is a reborrow too, `"R<n>"`, that keeps the loans of the arguments the
+     signature lets it borrow from (`(keeps "V4")`; pathb-borrowck.md, "Call results").
    - A `&mut` of a local place is `two-phase` instead of `exclusive` when the dump marks it as an
      autoref (`TWOPHASE varN;`: a method call's receiver, an overloaded `+=`'s left side, or the
      implicit reborrow of a `&mut` call argument, the three borrows rustc makes two-phase), its
@@ -122,8 +126,9 @@ The pipeline is:
    - A `&T` parameter gets `(readonly %N)`, which keeps summary inference to read-only modes. The
      signature's `&` against `&mut` is the information the checker would otherwise not have.
    - A function with a reference result gets `(result-sources %N...)` from its `SIG` fact: the
-     parameters whose type names a lifetime of the result's type, one that outlives it by a declared
-     bound (`'b: 'a`, transitively), or `'static`. Summary inference makes each a source of the
+     references whose own lifetime is one of the result's type, one that outlives it by a declared
+     bound (`'b: 'a`, transitively), or `'static` (not a lifetime further inside a parameter's type: that of
+     `w: &R<'a>` is of what `w` holds). Summary inference makes each a source of the
      result and reports a body that returns a borrow of any other parameter (pathb-borrowck.md,
      "Declared result sources"). A generic signature has no `SIG`, and a result whose lifetime the
      signature does not bind gets no fact; such a function's summary is inferred from its body alone.
@@ -264,7 +269,7 @@ mrustc also rejects some programs itself, and the driver reports those as errors
 ## Results
 
 `tests/mrustc-borrow/cases` has one program per rule, each with rustc 1.99's verdict. The suite
-checks this pipeline's verdict, and compares rustc's when one is installed. All 126 cases agree with rustc.
+checks this pipeline's verdict, and compares rustc's when one is installed. All 147 cases agree with rustc.
 
 | Verdict | Cases |
 | --- | --- |
@@ -317,8 +322,11 @@ As of October 2026:
 - Enums: following which variant a place holds (a switch on the tag refines it), so that a missing
   or doubled drop of a payload is an error as it is for a struct; enums with an `impl Drop`; and a
   fix in mrustc for the missing drop of a partly moved match scrutinee.
-- Reborrows through a reference loaded from memory (`&mut w.r.x` for a field `r: &mut S`). They stay plain
-  addresses, so two of them live at once are accepted (rustc E0499).
+- A function that is passed a `&mut W` it hands on gets a `write` summary, after which the caller no longer knows
+  what `w.r` refers to, so a later use of it is refused. The same goes for by-value structs of references and
+  `&mut &mut S` parameters.
+- A result whose lifetime is one *inside* an argument's type (`fn pick<'a>(w: &R<'a>, o: &'a i32) -> &'a i32 { o }`)
+  keeps borrowed only what the body returns, not what `w` holds, where rustc keeps both.
 - mrustc's MIR validation rejects `r = &mut *r` in a loop as a use of a moved value; rustc accepts it.
 - Drop flags copied from other flags are still trusted (`drop-state-if-live`).
 - Declared `into` effects: a reference stored in a returned struct (`W<'a>`) or pushed into an

@@ -202,6 +202,19 @@ This is sound because of the check where a loan is made: if both could be live o
 was a conflict there. The access still conflicts with every loan the pointer does not hold.
 `tests/pathb-borrow/summaries/reborrow_parents_*.ir` are the cases.
 
+**Pointers from memory.** `any` in the list, `(parents any)` or `(parents "V3" any)`, is for a pointer whose loans the
+producer cannot name: one loaded from a struct member, or a call's result. The analysis finds them. Where the pointer
+holds a loan that is not listed, the loan joins the list, and the analysis runs again until none does. Two
+`&mut w.r.x` for a member `r: &mut S` of an argument are then children of the held region `*%0@8` and conflict. A child of
+an address-only region (a loaded source's object) can be made, since that takes an address only; an access
+through it is still `contract-address-only`.
+
+**Call results.** `(reborrow T "R" KIND (parents any) %r (keeps "V" ...))` also keeps the loans `V` needed while a loan of `R`
+is. A callee's signature may say that its result borrows from an argument though the pointer is not into it:
+a function that returns `&mut w.r.x` from `w: &mut W` returns a pointer into what `w.r` refers to, and `*w` stays borrowed as
+long. Kept loans count as alternatives like ancestors do. They matter to last-use inference only: an explicit `loan-end` ends
+them as before. `tests/pathb-borrow/summaries/reborrow_any_*.ir` are the cases.
+
 ### Two-phase reborrows
 
 A reborrow may also be `two-phase` ("Two-phase loans"): shared until its first use, exclusive from there. It is
