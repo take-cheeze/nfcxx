@@ -12392,6 +12392,20 @@ static long match_named_group(const MMatch *m, const char *name, size_t len) {
   return -1;
 }
 
+/* a group's name given as a Symbol or a String (the caller checked the tag): its bytes and their count. Not inlined:
+ * the collectors that keep a String apart (MRBBC_GC_MMTK) let the compiler follow a Symbol's bits into str_of. */
+static void match_name_of(const MV *v, const char **name, size_t *len) __attribute__((noinline));
+static void match_name_of(const MV *v, const char **name, size_t *len) {
+  if (tag_of(v) == MRBBC_SYM) {
+    *name = sym_of(v);
+    *len = strlen(*name);
+  } else {
+    const MStr *t = str_of(v);
+    *name = t->p;
+    *len = (size_t)t->len;
+  }
+}
+
 static MV new_match(const MV *s, const OnigRegion *region, OnigRegex re) {
   MV str = new_str_enc(str_of(s)->enc, str_of(s)->p, str_of(s)->len);
   MMatch *m;
@@ -13398,8 +13412,9 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
     n = match_of(recv)->n;
     if (tag_of(idx) == MRBBC_SYM || tag_of(idx) == MRBBC_STR) {
       /* a named group (m[:name], m["name"]): IndexError when the pattern has no group of the name, as CRuby's */
-      const char *name = tag_of(idx) == MRBBC_SYM ? sym_of(idx) : str_of(idx)->p;
-      size_t len = tag_of(idx) == MRBBC_SYM ? strlen(name) : (size_t)str_of(idx)->len;
+      const char *name;
+      size_t len;
+      match_name_of(idx, &name, &len);
       i = match_named_group(match_of(recv), name, len);
       if (i < 0) {
         char msg[200];
@@ -34850,8 +34865,9 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
       m = match_of(recv);
       if (tag_of(arg) == MRBBC_SYM || tag_of(arg) == MRBBC_STR) {
         /* a named group (m.begin(:name)): IndexError when the pattern has none of the name, as CRuby's */
-        const char *name = tag_of(arg) == MRBBC_SYM ? sym_of(arg) : str_of(arg)->p;
-        size_t len = tag_of(arg) == MRBBC_SYM ? strlen(name) : (size_t)str_of(arg)->len;
+        const char *name;
+        size_t len;
+        match_name_of(arg, &name, &len);
         idx = match_named_group(m, name, len);
         if (idx < 0) {
           snprintf(msg, sizeof msg, "undefined group name reference: %.*s", (int)(len < 40 ? len : 40), name);
