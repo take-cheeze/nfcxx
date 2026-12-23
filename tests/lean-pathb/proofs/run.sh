@@ -60,6 +60,10 @@ check_entry runNameHashSelfhost 42
 check_entry runArrStrSelfhost 21
 check_entry runHashIterSelfhost 32
 check_entry runStateMSelfhost 46
+check_entry runHeadBang 22
+check_entry runHeadPanic "PANIC at List.head! Init.Data.List.BasicAux:58:12: empty list
+PANIC at List.head! Init.Data.List.BasicAux:58:12: empty list
+5"
 
 for p in "${pids[@]}"; do wait "$p"; done
 fail=0
