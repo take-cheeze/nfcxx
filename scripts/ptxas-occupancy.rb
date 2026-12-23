@@ -96,7 +96,12 @@ end
 
 v = args.dup
 v.insert(0, "-v")
-first, status = Open3.capture2e(ptxas, *v)
+begin
+  first, status = Open3.capture2e(ptxas, *v)
+rescue SystemCallError => e   # no toolkit at CUDA_HOME: the message and status of a shell that finds no such command
+  warn "nfcxx: cannot run ptxas: #{e.message}"
+  exit 127
+end
 fail_with(first, status) unless status.success?
 rep = report(first)
 

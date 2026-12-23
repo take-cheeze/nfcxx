@@ -100,7 +100,8 @@ not check `typeid` or range-for.
 - **Relative `include` symlink dangles on copy.** The base's `include` is a relative link into the submodule. `cp -r`
   copies the link text, so from `build/pathb` it dangles. `setup-pathb.sh` replaces it with an absolute link. (`setup-edg.sh` copied the same
   way when this was written; it now makes the same absolute link, `ln -sfn "$src/include_c++" "$base/include"`.)
-- **cpfe writes `<stem>.ti` into its working directory**, which is the base dir. `pathb-dump` removes it after each run.
+- **cpfe writes `<stem>.ti` into its working directory**, which is the base dir. `pathb-dump` sends it to a
+  private temporary directory instead (`HostSys.used_templates`).
 - **`-N` (`no_il_lowering`) does not give the unlowered C++ IL.** In this EDG `optk_write_unlowered_il` sets
   `suppress_back_end`, so `back_end()` is never called. The unlowered IL is not available without patching EDG's
   option handling in a copy. The design doc's "language-level IL for borrowing checks" therefore needs a further step.

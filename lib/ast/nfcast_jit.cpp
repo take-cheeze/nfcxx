@@ -188,6 +188,7 @@ int finish_call(Frame& f, const Code& c, const Code::Site& s, JitCtx& ctx, const
   CallReplay rp{&f, ctx.cached};
   Node* call = jit_current(s.node);
   jit_set_replay(call, &rp);
+  if (c.count_rec && !s.seen.empty()) count_replayed(c, s.seen);
   bool stop = false;
   try {
     for (Node* n : s.chain) {
@@ -283,6 +284,7 @@ int run(Frame& f, const Code& c, TierLoopState& st, std::uint64_t& bailouts) {
     }
     ++bailouts;
     if (c.count_rec && (s.redo_lb || s.redo_sb)) count_redo(c, s.line, s.redo_lb, s.redo_sb);
+    if (c.count_rec && !s.seen.empty()) count_replayed(c, s.seen);
     if (s.kind == Code::Site::STMT) {
       s.node->exec(f);
       entry = s.entry;
@@ -390,10 +392,12 @@ class Asm {
   // For the counters: the instruction emitted next reads LB and writes SB bytes of guest data (a table element, a global) each time
   // it runs, the sizes the interpreters' line counts use. It changes no code.
   struct Access {
-    std::uint32_t at, lb, sb;
+    std::uint32_t at, lb, sb, dup_lb;
   };
   std::vector<Access> accesses;
-  void access(std::uint32_t lb, std::uint32_t sb) { accesses.push_back(Access{static_cast<std::uint32_t>(b.size()), lb, sb}); }
+  void access(std::uint32_t lb, std::uint32_t sb, std::uint32_t dup_lb = 0) {
+    accesses.push_back(Access{static_cast<std::uint32_t>(b.size()), lb, sb, dup_lb});
+  }
 
   int label() {
     labels_.push_back(-1);
@@ -776,6 +780,7 @@ struct Gen {
     // For the counters: the bytes of the accesses emitted so far (the nested units' too), and per deopt site of this unit the bytes
     // emitted before it.
     std::uint32_t lb = 0, sb = 0;
+    std::size_t log_at = 0;  // where the unit's accesses start in LOG
     struct Deopt {
       std::size_t site;
       std::uint32_t lb, sb;
@@ -798,6 +803,7 @@ struct Gen {
     const std::vector<Node*>* kids;
     std::size_t idx;
     int calls;
+    std::size_t log0 = 0, log_at = 0;  // in LOG: where the block's accesses start, and those of the statement being generated
   };
   std::vector<Level> levels;
   int inner_loops = 0;          // loops entered inside the loop being compiled (their statements are not in the subset for calls)
@@ -842,9 +848,36 @@ struct Gen {
     AtLine& operator=(const AtLine&) = delete;
   };
 
-  // An access of the code emitted next (Asm::access), part of the unit being generated.
-  void access(std::uint32_t lb, std::uint32_t sb) {
-    a.access(lb, sb);
+  // The accesses generated so far, by line, for the sites' Site::seen: those of a block are dropped when it ends, so that what is left
+  // from a unit's or a statement's start on is what has run when the code leaves it. A line of -1: the path cannot be told (a
+  // short-circuited operand, or arms of a conditional expression that differ). BESIDE: a merged count run, which must know them.
+  std::vector<Code::LineBytes> log;
+  const bool beside = count::merged();
+  void push_unit(Unit u) {
+    u.log_at = log.size();
+    units.push_back(std::move(u));
+  }
+  void unsure() { log.push_back(Code::LineBytes{-1, 0, 0}); }
+  bool seen_from(std::size_t from, std::vector<Code::LineBytes>& out) {
+    for (std::size_t i = from; i < log.size(); ++i) {
+      if (log[i].line < 0 && beside) return fail("a table access on a path that the counts of a merged run cannot tell");
+      if (log[i].line >= 0) out.push_back(log[i]);
+    }
+    return true;
+  }
+  static std::map<int, std::pair<std::uint32_t, std::uint32_t>> by_line(const std::vector<Code::LineBytes>& v) {
+    std::map<int, std::pair<std::uint32_t, std::uint32_t>> m;
+    for (const Code::LineBytes& e : v) {
+      m[e.line].first += e.lb;
+      m[e.line].second += e.sb;
+    }
+    return m;
+  }
+
+  // An access of the code emitted next (Asm::access), part of the unit being generated. DUP: the interpreter's helper counts it too.
+  void access(std::uint32_t lb, std::uint32_t sb, bool dup = false) {
+    a.access(lb, sb, dup ? lb : 0);
+    if (!dup) log.push_back(Code::LineBytes{a.lines.empty() ? 0 : a.lines.back().line, lb, sb});
     if (!units.empty()) {
       units.back().lb += lb;
       units.back().sb += sb;
@@ -869,9 +902,12 @@ struct Gen {
   struct ArmBytes {
     std::uint32_t lb0 = 0, sb0 = 0, lb1 = 0, sb1 = 0;
     std::size_t s0 = 0, s1 = 0;
+    std::size_t log0 = 0;
+    std::vector<Code::LineBytes> first;  // the first arm's accesses
   };
   ArmBytes begin_arms() {
     ArmBytes m;
+    m.log0 = log.size();
     if (!units.empty()) {
       m.lb0 = units.back().lb;
       m.sb0 = units.back().sb;
@@ -880,6 +916,8 @@ struct Gen {
     return m;
   }
   void next_arm(ArmBytes& m) {
+    m.first.assign(log.begin() + static_cast<std::ptrdiff_t>(m.log0), log.end());
+    log.resize(m.log0);
     if (units.empty()) return;
     Unit& u = units.back();
     m.lb1 = u.lb;
@@ -889,6 +927,11 @@ struct Gen {
     u.sb = m.sb0;
   }
   void end_arms(const ArmBytes& m) {
+    std::vector<Code::LineBytes> second(log.begin() + static_cast<std::ptrdiff_t>(m.log0), log.end());
+    if (by_line(m.first) != by_line(second)) {
+      log.resize(m.log0);
+      unsure();
+    }
     if (units.empty()) return;
     Unit& u = units.back();
     std::uint32_t lb = std::max(m.lb1, u.lb), sb = std::max(m.sb1, u.sb);
@@ -1443,7 +1486,7 @@ struct Gen {
     a.mov_rr_pub(RDX, RSP);  // the arguments
     a.mov_imm(RCX, m);
     a.mov_imm(R8, code_want | (fmask << 8));
-    if (fv.kind == TierView::K_GLOBAL) access(sizeof(Value), 0);  // the helper reads the function from the globals
+    if (fv.kind == TierView::K_GLOBAL) access(sizeof(Value), 0, true);  // the helper reads the function from the globals
     call_c(reinterpret_cast<std::uintptr_t>(&jit_call_helper));
     if (m > 0) a.release(m);
     if (!units.empty()) units.back().called = true;
@@ -1461,6 +1504,7 @@ struct Gen {
       site.bail_slots.push_back(kv.first);
       site.bail_regs.push_back(kv.second);
     }
+    if (!seen_from(levels.back().log_at, site.seen)) return TY_NONE;
     sites.push_back(site);
     stubs.push_back(a.label());
     int ok = a.label();
@@ -1523,6 +1567,7 @@ struct Gen {
       s.bail_regs.push_back(kv.second);
     }
     s.line = line_stack.empty() ? 0 : line_stack.back();
+    if (!seen_from(u.log_at, s.seen)) return 0;
     u.deopts.push_back(Unit::Deopt{sites.size(), u.lb, u.sb});
     sites.push_back(s);
     stubs.push_back(a.label());
@@ -1590,7 +1635,7 @@ struct Gen {
     u.target = target;
     u.fall = a.label();
     int fall = u.fall;
-    units.push_back(u);
+    push_unit(u);
     bool saved = tab_ok;
     tab_ok = true;
     bool r = branch_(n, jump_if, target);
@@ -1600,11 +1645,19 @@ struct Gen {
     return r;
   }
 
+  // The second operand of `and` and `or`, which may not run.
+  bool branch_rhs(Node* n, bool jump_if, int target) {
+    std::size_t at = log.size();
+    bool r = branch(n, jump_if, target);
+    if (log.size() > at) unsure();
+    return r;
+  }
+
   // A numeric expression that is a unit of its own (the start and the limit of a for loop): its value is in RAX, its type is returned.
   // It raises its errors and reads no table element (a table element read is a deopt that goes on, which this unit cannot).
   int num_unit(Node* n) {
     AtLine at(*this, n);
-    units.push_back(make_unit(n, U_EXPR));
+    push_unit(make_unit(n, U_EXPR));
     bool saved = tab_ok;
     tab_ok = false;
     int t = expr(n);
@@ -1624,18 +1677,18 @@ struct Gen {
       case TierView::K_EQ:
         return compare(v.kids, v.flag ? 1 : 0, jump_if, target);  // CMP_NE, CMP_EQ
       case TierView::K_AND:
-        if (!jump_if) return branch(v.kids[0], false, target) && branch(v.kids[1], false, target);
+        if (!jump_if) return branch(v.kids[0], false, target) && branch_rhs(v.kids[1], false, target);
         {
           int skip = a.label();
-          if (!branch(v.kids[0], false, skip) || !branch(v.kids[1], true, target)) return false;
+          if (!branch(v.kids[0], false, skip) || !branch_rhs(v.kids[1], true, target)) return false;
           a.bind(skip);
           return true;
         }
       case TierView::K_OR:
-        if (jump_if) return branch(v.kids[0], true, target) && branch(v.kids[1], true, target);
+        if (jump_if) return branch(v.kids[0], true, target) && branch_rhs(v.kids[1], true, target);
         {
           int skip = a.label();
-          if (!branch(v.kids[0], true, skip) || !branch(v.kids[1], false, target)) return false;
+          if (!branch(v.kids[0], true, skip) || !branch_rhs(v.kids[1], false, target)) return false;
           a.bind(skip);
           return true;
         }
@@ -1775,20 +1828,22 @@ struct Gen {
     AtLine at(*this, v.kind == TierView::K_BLOCK ? nullptr : n);  // a block has the lines of its statements
     switch (v.kind) {
       case TierView::K_BLOCK:
-        levels.push_back(Level{&v.kids, 0, 0});
+        levels.push_back(Level{&v.kids, 0, 0, log.size(), log.size()});
         for (std::size_t i = 0; i < v.kids.size(); ++i) {
           levels.back().idx = i;
           levels.back().calls = 0;
+          levels.back().log_at = log.size();
           if (!stmt(v.kids[i])) {
             levels.pop_back();
             return false;
           }
         }
+        log.resize(levels.back().log0);  // a block of the loop may not have run (a branch of an if, an inner loop)
         levels.pop_back();
         return true;
       case TierView::K_DECL:
       case TierView::K_ASSIGN: {  // a unit of its own: its stores come after all its operands (a deopt runs the statement again)
-        units.push_back(make_unit(n, U_STMT));
+        push_unit(make_unit(n, U_STMT));
         units.back().cont = a.label();
         bool saved = tab_ok;
         tab_ok = false;  // a table element read into a local is refused (see index_value)
@@ -1800,7 +1855,7 @@ struct Gen {
         return r;
       }
       case TierView::K_SETINDEX: {  // a table store: a unit of its own, and a deopt of it goes on after it (see setindex)
-        units.push_back(make_unit(n, U_STMT));
+        push_unit(make_unit(n, U_STMT));
         units.back().cont = a.label();
         bool saved = tab_ok;
         tab_ok = true;
@@ -1832,7 +1887,7 @@ struct Gen {
       case TierView::K_RETURN:
         return fail("a return inside the loop");
       case TierView::K_CALL: {  // a call whose result is not used: no kind to check
-        units.push_back(make_unit(n, U_STMT));
+        push_unit(make_unit(n, U_STMT));
         int t = call_expr(n, WANT_DISCARD);
         pop_unit();
         return t != TY_NONE;
@@ -2447,6 +2502,7 @@ static void add_counters(const Asm& a, std::size_t page, Counted& out) {
     for (; ai < a.accesses.size() && a.accesses[ai].at <= at; ++ai) {
       ci.lb += a.accesses[ai].lb;
       ci.sb += a.accesses[ai].sb;
+      ci.dup_lb += a.accesses[ai].dup_lb;
     }
     out.insns.push_back(ci);
     // a call of an absolute address: `mov rax, imm64` (48 B8) right before `call rax` (FF D0)
@@ -2480,6 +2536,10 @@ void describe(Code& c, const Gen& g, const Node* loop, int kind, const Frame& f,
   const Proto* p = f.cl ? f.cl->proto : nullptr;
   c.name = std::string(what) + " at " + (p ? p->chunk : std::string("?")) + ":" + std::to_string(loop->line);
   if (p && !p->name.empty()) c.name += " in " + p->name;
+  if (p) {
+    c.chunk = p->chunk;
+    c.function = p->name;
+  }
   c.code_bytes = bytes;
   c.insn_starts = g.a.starts;
   for (const Code::PcLine& pl : g.a.lines)

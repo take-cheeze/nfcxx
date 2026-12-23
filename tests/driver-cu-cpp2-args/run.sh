@@ -4,9 +4,17 @@
 # bash's status, in the bash's order (the .cu preparation, the .cpp2 preparation, the module block, then the setup). Every
 # other command goes to the bash oracle, so its output and status must match the bash too.
 #   bash tests/driver-cu-cpp2-args/run.sh
-here=$(cd "$(dirname "$0")" && pwd -P); repo=$(cd "$here/../.." && pwd -P)
+here=$(cd "$(dirname "$0")" && pwd -P); src=$(cd "$here/../.." && pwd -P)
 pass=0; fail=0
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+# a copy of the repository with a stub cppfront, so that the checks after "cppfront is not built" are reached on every host; the
+# rest of build/ is the checkout's
+repo=$work/root
+mkdir -p "$repo/build" && (cd "$src" && tar --exclude=./build --exclude=./.git --exclude=./.claude --exclude=./3rd -cf - .) | (cd "$repo" && tar -xf -) || exit 1
+ln -s "$src/3rd" "$repo/3rd"
+for f in "$src"/build/*; do case ${f##*/} in cppfront*) ;; *) ln -s "$f" "$repo/build/" ;; esac; done
+printf '#!/bin/sh\necho "cppfront stub: $*" >&2\nexit 1\n' > "$repo/build/cppfront"; chmod +x "$repo/build/cppfront"
+mkdir -p "$repo/build/cppfront-src/include" && : > "$repo/build/cppfront-src/include/cpp2util.h"
 cd "$work" || exit 1
 printf 'int main(){return 0;}\n' > m.cpp
 printf 'export module mm;\nexport int f(){return 1;}\n' > mod.cc

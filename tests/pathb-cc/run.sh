@@ -17,11 +17,17 @@ printf 'struct S { int a; long b; };\nint h(S s) { int v[4] = {1, 2, 3, 4}; retu
 printf 'int uc(void) { char c = 200; return c; }\n' > uchar.cc
 printf 'int bad( {\n' > broken.cc
 
+# The port vectorizes loops by default on x86-64 Linux; the oracle is older than that default, so there it gets the flag. The
+# no-vectorize case drops the port's --no-vectorize, which the oracle does not know, and leaves the oracle at its own default.
+oracle_default=(); [ "$(uname -sm)" != "Linux x86_64" ] || oracle_default=(--vectorize)
+
 # one case: NAME, the environment (VAR=value ... or none) and the arguments
 cases=(
   "plain:|-c plain.cc -o out.o"
   "template:|-c tmpl.cc -o out.o"
   "aggregate:|-c agg.cc -o out.o"
+  "vectorize:|--vectorize -c tmpl.cc -o out.o"
+  "no-vectorize:|--no-vectorize -c tmpl.cc -o out.o"
   "no-ir-opt:|--ir-opt=none -c tmpl.cc -o out.o"
   "ir-opt-inline-explicit:|--ir-opt=inline -c tmpl.cc -o out.o"
   "asan:|--asan -c plain.cc -o out.o"
@@ -42,9 +48,15 @@ for c in "${cases[@]}"; do
     d=$work/$name-$side; mkdir -p "$d"; cp plain.cc tmpl.cc agg.cc uchar.cc broken.cc "$d/"
     if [ "$side" = bash ]; then prog="$sb/scripts/pathb-cc"; else prog="$repo/scripts/pathb-cc.rb"; fi
     if [ "$side" = bash ]; then runner=bash; else runner=ruby; fi
-    (cd "$d" && env -i PATH="$PATH" HOME="$HOME" $envs $runner "$prog" $args > "$d.out" 2> "$d.err"); eval "st_$side=\$?"
+    side_args=$args
+    if [ "$side" = bash ]; then
+      case " $args " in *" --no-vectorize "*) side_args=${args/--no-vectorize /} ;; *) side_args="${oracle_default[*]} $args" ;; esac
+    fi
+    (cd "$d" && env -i PATH="$PATH" HOME="$HOME" $envs $runner "$prog" $side_args > "$d.out" 2> "$d.err"); eval "st_$side=\$?"
   done
   if [ "$st_bash" != "$st_ruby" ]; then fail=$((fail + 1)); echo "FAIL $name: status bash=$st_bash ruby=$st_ruby"; continue; fi
+  case $name in bad-source|no-input) want_fail=1 ;; *) want_fail=0 ;; esac   # any other case that fails on both sides compares nothing
+  if [ $((st_bash != 0)) != $want_fail ]; then fail=$((fail + 1)); echo "FAIL $name: status $st_bash on both sides: $(tail -3 "$work/$name-ruby.err")"; continue; fi
   if [ "$st_bash" != 0 ]; then pass=$((pass + 1)); echo "pass $name (both fail with status $st_bash)"; continue; fi
   objs_b=$(cd "$work/$name-bash" && ls *.o 2>/dev/null | tr '\n' ' '); objs_r=$(cd "$work/$name-ruby" && ls *.o 2>/dev/null | tr '\n' ' ')
   if [ "$objs_b" != "$objs_r" ]; then fail=$((fail + 1)); echo "FAIL $name: objects bash [$objs_b] ruby [$objs_r]"; continue; fi
@@ -57,5 +69,13 @@ for c in "${cases[@]}"; do
   done
   if [ $same = 1 ]; then pass=$((pass + 1)); echo "pass $name ($objs_b)"; else fail=$((fail + 1)); fi
 done
+# the two vectorize cases must not compare the same code
+if [ ${#oracle_default[@]} != 0 ]; then
+  if cmp -s "$work/vectorize-ruby/out.o" "$work/no-vectorize-ruby/out.o"; then
+    fail=$((fail + 1)); echo "FAIL --no-vectorize: the same object as --vectorize"
+  elif ! cmp -s "$work/vectorize-ruby/out.o" "$work/template-ruby/out.o"; then
+    fail=$((fail + 1)); echo "FAIL default: not the object of --vectorize"
+  else pass=$((pass + 1)); echo "pass --vectorize is the default, and --no-vectorize turns it off"; fi
+fi
 echo "passed $pass, failed $fail"
 [ "$fail" = 0 ]

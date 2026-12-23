@@ -106,6 +106,8 @@ launch_eh() {
   local f=$1 mode=$2 my_idx=$idx
   idx=$((idx + 1))
   while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.02; done
+  # (a failure until the job has written its result: a job that is killed must not go unnoticed)
+  echo "1 0 1 0" > "$tmp/res/$my_idx.counts"; echo "FAIL     $f ($mode): the job ended without a result" > "$tmp/res/$my_idx.lines"
   (
     total=0; pass=0; failed=0; skipped=0; lines=()
     run_one "$f" "$mode"

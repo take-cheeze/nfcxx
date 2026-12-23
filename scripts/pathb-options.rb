@@ -1,0 +1,141 @@
+# The options that change what a program means, and the ones Path B does not implement (docs/notes/cxx-driver.md, "Options Path B does not know"). The argument loops
+# (scripts/nfcxx-pathb.rb, scripts/nfcxx-loop.rb) leave an option they do not know in the link's list, where a -c compile never
+# looks at it. verdict says what to do with it:
+#   :ok       it has no effect to miss: a hint for GCC's optimizer, a diagnostics option, or what Path B does anyway
+#   :refuse   it changes the layout of data or what the program does, so an object built without it would be wrong
+#   :ignored  anything else: the compile goes on, with a warning (CMake's flag probes read it as "not supported")
+#
+# front_end: the options that are EDG's own switches, on both back ends (the argument loops call it). flags: the options that
+# scripts/pathb-cc.rb takes, from the link's list.
+module PathbOptions
+  module_function
+
+  # option => [the EDG option it sets or nil, the EDG options it takes back]. The last of a group wins, as with GCC.
+  FRONT_END = {
+    "-fno-rtti" => ["--no_rtti", ["--no_rtti"]], "-frtti" => [nil, ["--no_rtti"]],
+    "-fno-exceptions" => ["--no_exceptions", ["--no_exceptions"]], "-fexceptions" => [nil, ["--no_exceptions"]],
+    "-fshort-enums" => ["--short_enums", ["--short_enums"]], "-fno-short-enums" => [nil, ["--short_enums"]],
+    "-funsigned-bitfields" => ["--unsigned_bit_fields", ["--unsigned_bit_fields"]],
+    "-fno-signed-bitfields" => ["--unsigned_bit_fields", ["--unsigned_bit_fields"]],
+    "-fsigned-bitfields" => [nil, ["--unsigned_bit_fields"]], "-fno-unsigned-bitfields" => [nil, ["--unsigned_bit_fields"]],
+    "-fno-char8_t" => ["--no_char8_t", ["--no_char8_t", "--char8_t"]], "-fchar8_t" => ["--char8_t", ["--no_char8_t", "--char8_t"]],
+    "-fno-pack-struct" => [nil, ["--pack_alignment="]]
+  }.freeze
+
+  # the EDG options that pathb-cc and pathb-dump pass on, those of C++ alone, and GCC's spelling of the ones a C input needs too
+  CXX_ONLY = %w[--no_rtti --no_exceptions --no_char8_t --char8_t].freeze
+  C_SPELLING = { "--short_enums" => "-fshort-enums", "--unsigned_bit_fields" => "-funsigned-bitfields" }.freeze
+
+  # changes DIAG (the EDG options of the compile) for OPTION; false when it is not one of these
+  def front_end(diag, option)
+    if option == "-fpack-struct" || option.start_with?("-fpack-struct=")
+      set = "--pack_alignment=#{option == "-fpack-struct" ? "1" : option.delete_prefix("-fpack-struct=")}"
+      undo = ["--pack_alignment="]
+    elsif FRONT_END.key?(option)
+      set, undo = FRONT_END[option]
+    else
+      return false
+    end
+    diag.reject! { |d| undo.any? { |u| u.end_with?("=") ? d.start_with?(u) : d == u } }
+    diag << set if set
+    true
+  end
+
+  # the options of DIAG that a C input compiled by gcc (the gcc back end's) needs to have the C++ side's layout
+  def c_options(diag)
+    diag.filter_map do |d|
+      d.start_with?("--pack_alignment=") ? "-fpack-struct=#{d.delete_prefix("--pack_alignment=")}" : C_SPELLING[d]
+    end
+  end
+
+  # the stack protector: a guard word between a function's locals and its return address, checked before it returns (qbe -G,
+  # x86-64 and arm64 Linux). -fstack-protector guards what -strong does: every function that keeps a local in memory.
+  STACK_PROTECTOR = { "-fstack-protector" => "strong", "-fstack-protector-strong" => "strong", "-fstack-protector-all" => "all",
+                      "-fno-stack-protector" => nil }.freeze
+  AUTO_INIT = %w[-ftrivial-auto-var-init=zero -ftrivial-auto-var-init=pattern -ftrivial-auto-var-init=uninitialized].freeze
+
+  def stack_protector_host?
+    `uname -s`.chomp == "Linux" && %w[x86_64 aarch64].include?(`uname -m`.chomp)
+  end
+
+  # -fopenmp (docs/notes/pathb-openmp.md): the pragmas are compiled where the host has gcc's libgomp
+  OPENMP = %w[-fopenmp -fno-openmp].freeze
+
+  def openmp?(options)
+    options.reverse.find { |x| OPENMP.include?(x) } == "-fopenmp" && stack_protector_host?
+  end
+
+  # what the message of a build that goes to the gcc backend adds: its C++ front end drops the pragmas
+  def openmp_note(options)
+    openmp?(options) ? "; `#pragma omp` has no effect there" : ""
+  end
+
+  # scripts/pathb-cc.rb's options for the options of the link's list (the last of a group wins)
+  def flags(options)
+    out = []
+    guard = options.reverse.find { |x| STACK_PROTECTOR.key?(x) }
+    out << "--stack-protector=#{STACK_PROTECTOR[guard]}" if guard && STACK_PROTECTOR[guard] && stack_protector_host?
+    init = options.reverse.find { |x| AUTO_INIT.include?(x) }
+    out << init if init
+    trapv = options.reverse.find { |x| x == "-ftrapv" || x == "-fno-trapv" }
+    out << "--overflow=trap" if trapv == "-ftrapv"
+    out << "--openmp" if openmp?(options)
+    out
+  end
+
+  REFUSED = %w[
+    -fshort-double -fnon-call-exceptions -freg-struct-return -fpcc-struct-return -fleading-underscore -fgnu-tm -fopenacc*
+    -fabi-version=* -fsplit-stack -fcall-used-* -fcall-saved-* -ffixed-*
+  ].freeze
+
+  OK = %w[
+    -fPIC -fpic -fPIE -fpie -fno-pic -fno-PIC -fno-pie -fno-PIE -fuse-ld=*
+    -fstrict-aliasing -fstrict-overflow -fno-strict-overflow -fcommon -fno-common -fident -fno-ident -fplt -fno-plt -fbuiltin
+    -fno-builtin -fno-builtin-* -fsemantic-interposition -fno-semantic-interposition -fgnu-unique -fno-gnu-unique
+    -fasynchronous-unwind-tables -fno-asynchronous-unwind-tables -funwind-tables -fno-unwind-tables
+    -fno-stack-clash-protection -fno-stack-check -fcf-protection=none -fno-cf-protection
+    -ffast-math -funsafe-math-optimizations -ffinite-math-only -freciprocal-math -fno-signed-zeros -fsigned-zeros
+    -fmath-errno -fno-math-errno -ftrapping-math -fno-trapping-math -fno-rounding-math -ffp-contract=*
+    -fno-fast-math -fno-finite-math-only -fno-unsafe-math-optimizations
+    -finline* -fno-inline* -fkeep-* -funroll-* -fno-unroll-* -ftree-* -fno-tree-* -fipa-* -fno-ipa-* -fgcse* -fno-gcse*
+    -foptimize-* -fno-optimize-* -fjump-tables -fno-jump-tables -fcrossjumping -fno-crossjumping -freorder-* -fno-reorder-*
+    -fschedule-* -fno-schedule-* -falign-* -fno-align-* -fprefetch-loop-arrays -fmerge-constants -fno-merge-constants
+    -fno-delete-null-pointer-checks -fdelete-null-pointer-checks -fconserve-stack -fstrict-flex-arrays*
+    -flto* -fno-lto -ffat-lto-objects -fno-fat-lto-objects -fuse-linker-plugin -fno-use-linker-plugin -fno-zero-initialized-in-bss
+    -fdiagnostics-* -fno-diagnostics-* -fcolor-diagnostics -fno-color-diagnostics -fansi-escape-codes -fmessage-length=*
+    -fmax-errors=* -fshow-* -fno-show-* -fcaret-diagnostics -fno-caret-diagnostics -ftrack-macro-expansion* -ftemplate-*
+    -fconstexpr-* -fvar-tracking* -fno-var-tracking* -fno-record-gcc-switches -fverbose-asm -fno-verbose-asm
+    -fthreadsafe-statics -fno-threadsafe-statics -fenforce-eh-specs -fno-enforce-eh-specs -fuse-cxa-atexit
+    -fcoroutines -fconcepts* -fsized-deallocation -faligned-new* -fvisibility-* -ftrapv -fno-trapv
+    -fno-short-double -fno-non-call-exceptions -fno-openmp -fno-openmp-simd
+  ].freeze
+
+  def match?(patterns, option)
+    patterns.any? { |p| p.end_with?("*") ? option.start_with?(p.chomp("*")) : option == p }
+  end
+
+  # the options this file decides: -f* and --*. The others in the link's list (-l, -L, -static, -s, ...) are the linker's.
+  def verdict(option)
+    return :ok unless option.start_with?("-f") || option.start_with?("--")
+    return :refuse if match?(REFUSED, option)
+    return :ok if AUTO_INIT.include?(option)
+    return option == "-fno-stack-protector" || stack_protector_host? ? :ok : :ignored if STACK_PROTECTOR.key?(option)
+    return :ok if match?(OK, option) || (option == "-fopenmp" && stack_protector_host?)
+
+    :ignored
+  end
+
+  # the message of the first option that is refused, or nil
+  def refusal(options)
+    bad = options.find { |x| verdict(x) == :refuse }
+    bad && "nfcxx: #{bad} is not implemented on Path B, and the program would differ without it"
+  end
+
+  def warnings(options)
+    options.select { |x| verdict(x) == :ignored }.uniq.map do |x|
+      next "nfcxx: warning: unknown option #{x} ignored" unless x.start_with?("-fopenmp")
+
+      "nfcxx: warning: unknown option #{x} ignored: OpenMP pragmas have no effect, and their code runs on one thread"
+    end
+  end
+end

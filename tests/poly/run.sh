@@ -127,7 +127,9 @@ for be in $backends; do
       # nfcast's IR interpreter (php): EDG's default C++ mode crashes on it, C++17 builds it
       case $f in lib/ast/rb/*) std=(-std=c++17) ;; esac
       # A failure leaves a marker: `wait PID` cannot be trusted for the status, because `jobs` above may already have reaped the job.
-      (NFCXX_BACKEND=$be $drv -c "${std[@]}" "${defs[@]}" "${incs[@]}" "$f" -o "$obj" > "$obj.log" 2>&1 || touch "$obj.failed") &
+      # The marker is there until the compile has succeeded, so a job that is killed counts as failed.
+      touch "$obj.failed"
+      (NFCXX_BACKEND=$be $drv -c "${std[@]}" "${defs[@]}" "${incs[@]}" "$f" -o "$obj" > "$obj.log" 2>&1 && rm "$obj.failed") &
       pids+=($!)
     done
     wait
@@ -153,7 +155,9 @@ for be in $backends; do
   for t in $programs; do
     [ -x "$tmp/$t-$be" ] || continue
     [ -z "${POLY_OUT:-}" ] || { mkdir -p "$POLY_OUT" && cp "$tmp/$t-$be" "$POLY_OUT/$t-$be"; }
-    (if out=$("$tmp/$t-$be" tests/poly/sql 2>&1); then echo 0 > "$tmp/run-$t.rc"; printf '%s\n' "$out" > "$tmp/run-$t.out"; else echo 1 > "$tmp/run-$t.rc"; printf '%s\n' "$out" > "$tmp/run-$t.out"; fi) &
+    # (a failure until the job has written its result: a job that is killed must not go unnoticed)
+    echo "the job ended without a result" > "$tmp/run-$t.out"; echo 1 > "$tmp/run-$t.rc"
+    (if out=$("$tmp/$t-$be" tests/poly/sql 2>&1); then printf '%s\n' "$out" > "$tmp/run-$t.out"; echo 0 > "$tmp/run-$t.rc"; else echo 1 > "$tmp/run-$t.rc"; printf '%s\n' "$out" > "$tmp/run-$t.out"; fi) &
     pids+=($!)
   done
   for p in "${pids[@]}"; do wait "$p" 2>/dev/null || true; done
