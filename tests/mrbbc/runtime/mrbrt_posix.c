@@ -630,3 +630,14 @@ int mrbbc_uv_exec(const MrbbcUvChildOpts *opts) {
   execvp(opts->file, opts->args);
   return -errno;
 }
+
+/* (no sockets on a host without libuv: Emscripten's) */
+int mrbbc_uv_resolve(const char *host, char ips[MRBBC_UV_ADDRS][MRBBC_UV_ADDR]) { (void)host; (void)ips; return -1; }
+int mrbbc_uv_tcp_connect(const char *ip, int port, double timeout) { (void)ip; (void)port; (void)timeout; return -ENOSYS; }
+long mrbbc_uv_recv(int fd, char *data, long size) { (void)fd; (void)data; (void)size; return -ENOSYS; }
+long mrbbc_uv_send(int fd, const char *data, long size) { (void)fd; (void)data; (void)size; return -ENOSYS; }
+int mrbbc_uv_wait(int fd, int writing, double timeout) { (void)fd; (void)writing; (void)timeout; return -ENOSYS; }
+int mrbbc_uv_setsockopt(int fd, int level, int option, int value) {
+  (void)fd; (void)level; (void)option; (void)value;
+  return -ENOSYS;
+}

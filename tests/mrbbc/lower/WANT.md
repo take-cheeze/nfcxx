@@ -7,7 +7,7 @@ for an uncaught error, its last stderr line after the "file:line: " prefix) inst
 program the pinned mruby build cannot run: that build has no send, public_send or instance_variable_get (mruby-metaprog
 is not in its gem set). Each .want is the pinned run of the same file with send and public_send rewritten to __send__ (the
 same result for a public method; send_splat, the splat forms, too), checked by hand where the rewrite does not apply. Two more kinds: a program whose
-value the runtime takes from CRuby where mruby differs or lacks the method (int_invert_big, each_object, to_enum_splat, sclass_ivar, sclass_body_vars, kernel_hash, format_keywords, lambda_block_return, send_own_method, global_aliases, hash_eql_keys, attr_const_names, key_error_class, exception_unraised_backtrace, array_min_by_count, splat_set, regexp_u_flag, ary_splice, format_more,
+value the runtime takes from CRuby where mruby differs or lacks the method (int_invert_big, sclass_object_const_own, sclass_attr_computed, sclass_dyn_attr, module_self_initialize, alias_in_block, method_missing_blocks, builtin_block_forms, each_object, to_enum_splat, sclass_ivar, sclass_body_vars, kernel_hash, format_keywords, lambda_block_return, send_own_method, global_aliases, hash_eql_keys, attr_const_names, key_error_class, exception_unraised_backtrace, array_min_by_count, splat_set, regexp_u_flag, ary_splice, format_more,
 float_to_s, module_function_mode, def_table_runs, def_rom_chain, builtins_qbe, sym_block_more, struct_inspect, pack_hex, respond_b, allocate_class, global_variables_defined, setmcnst_colon3, respond_object_methods, object_inspect_default, remove_const_value, visibility_method_defined, cmp_float_array, range_string, range_generic, module_eval_any_receiver, math_fns, math_two_args, regexp_match_at, sort_by_arrays,
 bool_ops_struct_keys, regex_block_forms, ary_fill, int_bitref, complex_ops, complex_palette, int_shift_floor, obj_opsend
 (its `1 + n` with an object whose coerce returns an N: CRuby's N, where the pinned mruby raises TypeError): CRuby's value;
@@ -108,3 +108,6 @@ method_name_at_runtime and respond_to_literal_names are CRuby's value (the pinne
 method_defined_visibility and meta_query are CRuby's value (the pinned mruby's `method_defined?` counts a private method).
 respond_to_alias_runtime_name (the pinned mruby counts a private method in `respond_to?`), respond_to_unbound_runtime_name (it has no `instance_method`) and respond_to_alias_method_runtime_name are CRuby's value.
 remove_method_runtime_name, undef_method_runtime_name, alias_method_runtime_name, visibility_runtime_name, module_function_runtime_name and define_method_runtime_name are CRuby's run.
+compact_sends is CRuby's run (the pinned mruby refuses a protected method with an explicit receiver). string_sub_hash,
+string_subclass_bang and data_instance_method are CRuby's run (a String subclass's own methods, a Hash's default proc in
+gsub, and Data are not in the pinned mruby).

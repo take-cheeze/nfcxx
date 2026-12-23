@@ -1,0 +1,1 @@
+- mrbbc (`mrbc_rb --mruby41`): `super()` in a `define_method` body passes no arguments, as CRuby does (a bare `super` there stays refused).

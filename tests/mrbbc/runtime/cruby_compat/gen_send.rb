@@ -63,3 +63,19 @@ end
 puts '  end'
 puts '  :__nfcx_cruby_nosend__'
 puts 'end'
+# The sources the extension evaluates by rb_eval_string, when the call's argument is a string literal (one, or adjacent ones):
+# each is compiled here, as the body of a method the layer calls with the same source. Any other source stays an error.
+ESCAPES = { 'n' => "\n", 't' => "\t", '"' => '"', "'" => "'", '\\' => '\\' }.freeze
+evals = sources.flat_map do |path|
+  File.read(path).scan(/\brb_eval_string(?:_protect)?\s*\(\s*((?:"(?:[^"\\\n]|\\.)*"\s*)+)/).map do |(lits)|
+    lits.scan(/"((?:[^"\\\n]|\\.)*)"/).flatten.join.gsub(/\\(.)/) { ESCAPES.fetch($1) }
+  end
+end.uniq
+unless evals.empty?
+  puts 'def __nfcx_cruby_eval(src)'
+  puts '  case src'
+  evals.each { |code| puts "  when #{code.dump}\n    return begin\n#{code}\n    end" }
+  puts '  end'
+  puts '  :__nfcx_cruby_nosend__'
+  puts 'end'
+end

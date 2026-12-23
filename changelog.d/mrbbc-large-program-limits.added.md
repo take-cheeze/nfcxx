@@ -1,0 +1,1 @@
+- mrbbc: programs with more than 16384 methods (the native method ids now start at 1 << 20) or more than 65535 parameter lists.

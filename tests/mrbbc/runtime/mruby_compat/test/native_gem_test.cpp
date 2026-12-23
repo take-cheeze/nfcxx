@@ -388,10 +388,18 @@ static void entry(MV *ret) {
     check(d->flag != 0 && mrb_type(mrb_iv_get(&M, sl, "@flag")) == MRB_TT_TRUE, "a data slot @flag is the struct's bool (BOOL kind)");
     check(DATA_TYPE(sl) == &slots_type, "DATA_TYPE of a Slots is its type");
     mrb_iv_set(&M, sl, "@name", mrb_str_new_cstr(&M, "kept"));
-    /* enough garbage to reuse the memory of anything the collector frees, then a collection and more garbage */
-    for (int i = 0; i < 200000; i++) mrb_str_new_cstr(&M, "garbage garbage garbage");
+    /* enough garbage to reuse the memory of anything the collector frees, then a collection and more garbage (the arena would
+     * keep each string: nothing would be freed, and a collection at every allocation would mark all of them) */
+    const int slots_ai = mrb_gc_arena_save(&M);
+    for (int i = 0; i < 200000; i++) {
+      mrb_str_new_cstr(&M, "garbage garbage garbage");
+      mrb_gc_arena_restore(&M, slots_ai);
+    }
     mrbbc_gc_collect();
-    for (int i = 0; i < 200000; i++) mrb_str_new_cstr(&M, "GARBAGE GARBAGE GARBAGE");
+    for (int i = 0; i < 200000; i++) {
+      mrb_str_new_cstr(&M, "GARBAGE GARBAGE GARBAGE");
+      mrb_gc_arena_restore(&M, slots_ai);
+    }
     mrbbc_gc_collect();
     mrb_value kept = mrb_iv_get(&M, sl, "@name");
     check(RSTRING_LEN(kept) == 4 && memcmp(RSTRING_PTR(kept), "kept", 4) == 0,

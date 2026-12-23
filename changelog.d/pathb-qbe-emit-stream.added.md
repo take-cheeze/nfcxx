@@ -1,0 +1,1 @@
+- `pathb-qbe-emit.rb --stream`: emits an IR file one function at a time, for programs whose IR does not fit in memory.

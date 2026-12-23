@@ -358,11 +358,12 @@ void mrbbc_user_call(int id, MV *ret, MV *argv, MV *blk, long argc);
 /* A call no method answered in a program that defines method_missing: the receiver's method_missing(:name, *argv[1..argc]),
  * or NoMethodError */
 void mrbbc_method_missing(MV *ret, const MV *argv, MV *blk, long argc, const char *name);
+void mrbbc_method_missing_kw(MV *ret, const MV *argv, MV *blk, long argc, long kw, const char *name);
 /* Native methods (a C function a native gem registers, see mruby_compat): their ids start at MRBBC_NATIVE_ID_BASE, above the
  * program's method numbers. The lowered mrbbc_user_call hands an id it does not know to mrbbc_native_user_call, which calls the
  * hook the gem installed. The hook returns 0 when it has no body for the id. A program has fewer methods than the base (the
  * lowerer refuses one that does not). */
-#define MRBBC_NATIVE_ID_BASE 16384
+#define MRBBC_NATIVE_ID_BASE (1 << 20)
 /* The runtime's own methods of its host objects (a File read whole: mrbrt.c's FILE_READ_IO), above every native id. */
 #define MRBBC_FILE_IO_ID_BASE (1 << 28)
 /* An alias of a builtin method (mrbbc_alias): the id is this + an index of the runtime's table of the old names. */
@@ -410,6 +411,7 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc);
  * data is kept (marked) with the block; mrbbc_cblock_data reads it. lambda makes it a lambda (Proc#lambda?), of any arity. */
 typedef void (*MrbbcCBlockFn)(MV *ret, const MV *blk, MV *argv, long argc, const MV *passed);
 void mrbbc_cblock(MV *dst, MrbbcCBlockFn fn, const MV *data, int lambda);
+void mrbbc_sym_lambda(MV *dst, const MV *sym);
 void mrbbc_cblock_data(MV *dst, const MV *blk);
 void mrbbc_call_any(MV *ret, const MV *recv, MV *argv, long argc);
 /* recv.method(name) and method(name) (Kernel#method): a Method value, a block value (MRBBC_BLK, class Method) that keeps the
@@ -422,7 +424,10 @@ void mrbbc_method_unbind(MV *dst, const MV *m);
 void mrbbc_method_bind(MV *dst, const MV *um, const MV *obj);
 void mrbbc_method_bind_call(MV *dst, MV *argv, long argc, long kw);
 void mrbbc_method_bind_call_blk(MV *dst, MV *argv, long argc, const MV *blk, long kw);
+void mrbbc_combination(MV *dst, const MV *recv, const MV *num, const MV *blk);
 void mrbbc_list_all_objects(void);
+/* the socket calls of closed_world_prelude.rb (a host runtime only: MRBBC_LIBUV) */
+void mrbbc_sock(MV *dst, MV *argv, long argc);
 void mrbbc_each_object(MV *dst, const MV *recv, const MV *mod, long argc, const MV *blk);
 void mrbbc_to_enum(MV *ret, MV *argv, long argc);
 void mrbbc_to_enum_kw(MV *ret, MV *argv, long argc);
@@ -434,6 +439,11 @@ void mrbbc_enum_map(MV *ret, MV *argv, long argc, const MV *blk);
 /* a builtin call of a name the program does not define, in a program with method_missing: 1 when the receiver's method_missing answers */
 int mrbbc_mm_wanted(const MV *recv, const char *name);
 int mrbbc_mm_wanted_self(const MV *recv, const char *name);
+int mrbbc_mm_try(MV *argv, MV *blk, long argc, const char *name);
+int mrbbc_mm_try_self(MV *argv, MV *blk, long argc, const char *name);
+int mrbbc_send_ic(long meta, const MV *self, MV *argv, const char *name, void *cell);
+int mrbbc_send_ic_blk(long meta, const MV *self, MV *ret, MV *argv, MV *blk, const char *name, void *cell);
+int mrbbc_id_in(int id, const char *tbl, long n);
 /* send(name, ...) of a name known only at run time (no program method of it): 1 when the runtime's tables answered */
 int mrbbc_send_zero_dyn(MV *ret, const MV *recv, const MV *name);
 int mrbbc_send1_dyn(MV *dst, const MV *recv, const MV *name, const MV *arg);
@@ -596,6 +606,7 @@ void mrbbc_hash_lit(MV *dst, MV *tmp, const MV *pairs, long n);
 /* HASHCAT (`**h`): the pairs of a hash set into hash; any other value is a TypeError. mrbbc_kw_flag is the keyword flag of a
  * `**h` call: 1 when the hash has a key, 2 when it is empty. */
 void mrbbc_hash_cat(MV *hash, const MV *src);
+void mrbbc_hash_set_default(const MV *hash, const MV *value);
 /* HASHCAT of a program that defines to_hash: an object with a program to_hash is converted with it (CRuby's `**obj`). */
 void mrbbc_hash_cat_conv(MV *hash, const MV *src);
 long mrbbc_kw_flag(const MV *h);

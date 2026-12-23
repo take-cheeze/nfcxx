@@ -126,7 +126,15 @@ run_one() {
   fi
   grep -Eq "^require '$init(\.so)?'" "$app" "${inl_files[@]}" && driver_def=("-DCX_INITS=" "-DCX_FEATURES=X($init)" "-DCX_FEATURE_MAP=$fmap")
   cc -std=gnu11 -O1 -Wall -Werror "${cflags[@]}" "${driver_def[@]}" -I"$cx" -c "$cx/driver.c" -o "$w/mrbbc/driver.o"
-  $link "$w/mrbbc/driver.o" "$w/mrbbc/app.o" "${objs[@]}" "$work/cruby_rt.o" "$work/mrbrt.o" "$onig_lib" -lm "${xlibs[@]}" -o "$w/mrbbc/app"
+  # a test with a `host` file needs the runtime's host layer (ENV, files): the runtime built with libuv
+  local rt_obj=$work/mrbrt.o hlibs=()
+  if [ -f "$(dirname "$app")/host" ]; then
+    rt_obj=$work/mrbrt-host.o
+    cc -std=gnu11 -O1 -w "${cflags[@]}" -DMRBBC_LIBUV=1 -I"$onig_inc" -c "$rt/mrbrt.c" -o "$rt_obj"
+    cc -std=gnu11 -O1 -w "${cflags[@]}" -DMRBBC_LIBUV=1 -c "$rt/mrbrt_uv.c" -o "$work/mrbbc_uv.o"
+    hlibs=("$work/mrbbc_uv.o" -luv)
+  fi
+  $link "$w/mrbbc/driver.o" "$w/mrbbc/app.o" "${objs[@]}" "$work/cruby_rt.o" "$rt_obj" "$onig_lib" -lm "${hlibs[@]}" "${xlibs[@]}" -o "$w/mrbbc/app"
   "$w/mrbbc/app" > "$w/out.txt" 2>&1 || true
   if diff -u "$w/expected.txt" "$w/out.txt"; then
     echo "cruby-compat $name: the lowered program with the extension matches CRuby ($(wc -l < "$w/out.txt") lines)"

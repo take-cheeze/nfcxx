@@ -1,0 +1,1 @@
+- mrbbc: a bare `initialize` call in a module body runs the module's own (from an `extend`), as CRuby does.

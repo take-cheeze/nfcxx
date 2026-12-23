@@ -1,0 +1,1 @@
+- mrbbc: `alias` in a block of no method (`prepended do ... end`, `class_eval` of a class another library defines) aliases on the block's self, as its `def`s do.

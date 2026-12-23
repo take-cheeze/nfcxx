@@ -1,0 +1,1 @@
+- mrbbc runtime: TCP client sockets in the closed-world prelude (`Socket.tcp`, `TCPSocket`, `Addrinfo.tcp`); no servers, UDP, Unix sockets or TLS.

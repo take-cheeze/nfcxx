@@ -1,0 +1,69 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# The units of a recorded boot name the constants and class variables of the class a string was evaluated in
+# (scripts/eval_unit_scope.rb). tests/mrbbc/eval_scope/shop.rb's strings, recorded under CRuby as the units test records them,
+# are rewritten, compiled before the program, and must print what CRuby prints. Its last string defines a constant: it is
+# refused as a unit, and the native run raises NotImplementedError for it.
+#
+#   bundle exec ruby tests/bc2cpp/mrbbc_eval_scope.rb
+require 'json'
+require 'open3'
+require 'rbconfig'
+require 'tmpdir'
+require_relative '../../bc2cpp/tools/script_world/mrbbc_build'
+require_relative '../../scripts/eval_unit_scope'
+
+root = File.expand_path('../..', __dir__)
+tool = File.join(root, 'scripts/mrbbc-eval-units.rb')
+program = File.join(root, 'tests/mrbbc/eval_scope/shop.rb')
+expected, err, st = Open3.capture3(RbConfig.ruby, program)
+raise "reference: #{err}" unless st.success?
+
+scope = ConstantScope.new([program], { 'Shop::Item' => %w[Shop::Item Shop::Helper Shop::Base Object] })
+# (a line inside Shop: the scopes around the class_eval call come after the class)
+inside = File.readlines(program).index { |l| l.include?('OUTER = ') } + 1
+{ 'def a = OUTER' => 'def a = ::Shop::OUTER', 'def a = String' => 'def a = String', 'def a = ::LIMIT' => 'def a = ::LIMIT',
+  'def a = "é#{LIMIT}"' => 'def a = "é#{::Shop::Item::LIMIT}"', 'def a = Row::X' => 'def a = ::Shop::Item::Row::X',
+  '@@n = @@m + 1' => '::Shop::Item.class_variable_set(:@@n, (::Shop::Item.class_variable_get(:@@m) + 1))' }.each do |code, want|
+  got = scope.rewrite(code, 'Shop::Item', program, inside)
+  raise "rewrite of #{code}: #{got}, want #{want}" unless got == want
+end
+['X = 1', 'class Y; end', 'module Y; end', 'X ||= 1', '@@n ||= 1', 'def a = __LINE__'].each do |code|
+  scope.rewrite(code, 'Shop::Item', program, inside)
+  raise "rewrite of #{code}: accepted"
+rescue ConstantScope::Unsupported
+  nil
+end
+
+checks = 0
+Dir.mktmpdir('mrbbc-eval-scope') do |dir|
+  units = File.join(dir, 'units.json')
+  _, err, st = Open3.capture3(RbConfig.ruby, tool, 'discover', program, '-o', units)
+  raise "discover: #{err}" unless st.success?
+
+  refused = 0
+  kept = JSON.parse(File.read(units)).select do |u|
+    u['body'] = scope.rewrite(u['code'], u['class'], program, 1)
+  rescue ConstantScope::Unsupported
+    refused += 1
+    false
+  end
+  raise "#{refused} strings refused, want 1" unless refused == 1
+
+  File.write(units, JSON.generate(kept))
+  unit_rb = File.join(dir, 'units.rb')
+  _, err, st = Open3.capture3(RbConfig.ruby, tool, 'generate', units, '-o', unit_rb)
+  raise "generate: #{err}" unless st.success?
+
+  %w[8 4].each do |value|
+    exe = ScriptWorldMrbbcBuild.build(sources: [unit_rb, program], output: File.join(dir, "shop-#{value}"), value: value)
+    [nil, '1'].each do |threshold|
+      out, err, st = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold }, exe)
+      raise "layout=#{value} GC=#{threshold.inspect}:\n#{out}#{err}\nwant:\n#{expected}" unless
+        st.success? && err.empty? && out == expected
+      checks += 1
+    end
+  end
+end
+puts "eval unit scope: #{checks} checks passed (2 layouts, default/stress GC)"
