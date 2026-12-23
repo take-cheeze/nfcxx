@@ -3050,7 +3050,8 @@ void mrbbc_alias(const MV *target, const char *name, const char *old) {
     char msg[512];
     if (builtin_name(old)) {
       /* the new name runs the builtin by its old name on the receiver (ALIAS_BUILTIN) */
-      MDef *e = add_def(&c->defs, name, alias_builtin_id(old), 0, 1, 0);
+      /* (any count: the builtin checks its own, alias_builtin_call) */
+      MDef *e = add_def(&c->defs, name, alias_builtin_id(old), 0, -1, 0);
       e->alias_owner = c;
       return;
     }
@@ -4015,8 +4016,7 @@ void mrbbc_alias_singleton(const MV *target, const char *name, const char *old) 
   if (d == NULL) {
     char msg[600];
     if (builtin_name(old) && tag_of(target) == MRBBC_CLS) {
-      MDef *e = strcmp(old, "new") == 0 ? add_def(list, name, alias_builtin_id(old), 0, -1, 0) : add_def(list, name, alias_builtin_id(old), 0, 1, 0);
-      (void)e;
+      add_def(list, name, alias_builtin_id(old), 0, -1, 0);
       return;
     }
     if (tag_of(target) == MRBBC_CLS) snprintf(msg, sizeof msg, "undefined method '%s' for class #<Class:%s>", old, cls_of(target)->name);
@@ -20306,10 +20306,21 @@ static void class_new_dyn(MV *dst, MV *argv, long argc, long kw) {
   mrbbc_gc_leave(&frame);
 }
 
+/* The builtins of two arguments that run by their name (an alias's call; argv[0] is the receiver): respond_to?(name,
+ * include_all), the accessors' two-argument forms and start_with?/end_with? of two prefixes. 0 for another name. */
+static int send2_dyn(MV *dst, MV *argv, const char *key) {
+  if (strcmp(key, "respond_to?") == 0) mrbbc_respond_to(dst, &argv[0], &argv[1], &argv[2], 2);
+  else if (strcmp(key, "fetch") == 0) mrbbc_acc_fn(dst, &argv[0], &argv[1], 2, MRBBC_A_FETCH);
+  else if (strcmp(key, "[]") == 0 || strcmp(key, "slice") == 0) mrbbc_acc_fn(dst, &argv[0], &argv[1], 2, MRBBC_A_SLICE);
+  else if (strcmp(key, "start_with?") == 0 || strcmp(key, "end_with?") == 0) mrbbc_str_any(dst, argv, 3, key[0] == 's' ? 0 : 1);
+  else return 0;
+  return 1;
+}
+
 static void alias_builtin_call(const char *old, MV *ret, MV *argv, MV *blk, long argc) {
   MV name, recv, arg, out;
   MrbbcGCFrame gc;
-  MV roots[3];
+  MV roots[4];
   int ok = 0;
   if (strcmp(old, "new") == 0 && tag_of(&argv[0]) == MRBBC_CLS) {
     const MV *saved = super_block_given;
@@ -20318,17 +20329,19 @@ static void alias_builtin_call(const char *old, MV *ret, MV *argv, MV *blk, long
     super_block_given = saved;
     return;
   }
-  mrbbc_gc_enter(&gc, roots, 3);
+  mrbbc_gc_enter(&gc, roots, 4);
   rc_fput(&roots[0], argv[0]);
   if (argc > 0) rc_fput(&roots[1], argv[1]);
+  if (argc > 1) rc_fput(&roots[2], argv[2]);
   recv = roots[0];
   arg = roots[1];
   mrbbc_sym(&name, old);
-  rc_fput(&roots[2], name);
-  name = roots[2];
+  rc_fput(&roots[3], name);
+  name = roots[3];
   out = nil_value();
   if (argc == 0) ok = mrbbc_send_zero_dyn(&out, &recv, &name);
   else if (argc == 1) ok = mrbbc_send1_dyn(&out, &recv, &name, &arg);
+  else if (argc == 2) ok = send2_dyn(&out, roots, old);
   if (!ok) {
     char msg[300];
     snprintf(msg, sizeof msg, "the aliased builtin method '%s' with %ld argument(s) is not lowered yet", old, argc);

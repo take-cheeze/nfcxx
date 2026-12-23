@@ -3534,7 +3534,10 @@ including its arity and keyword handling. Later redefinitions of the source leav
 inherited methods, accessors and operator names are supported. Dispatch includes every body an alias can copy, while
 runtime lookup selects the actual definition. As in mruby, an inherited alias starts `super` at the installing class,
 using the original method name; the invocation's root frame records that context, including for `super` inside blocks.
-A missing source raises NameError; aliasing a builtin raises NotImplementedError. `alias` (the ALIAS opcode) outside the
+A missing source raises NameError. An alias of a builtin the program does not define runs the builtin by its name on the
+receiver, with the arguments of the call: any builtin of no argument or of one that a send of a run-time name finds
+(`mrbbc_send_zero_dyn`, `mrbbc_send1_dyn`), and of two `respond_to?`, `fetch`, `[]`/`slice`, `start_with?` and
+`end_with?`; another builtin or count raises NotImplementedError when called (`alias_builtin_arity.rb`). `alias` (the ALIAS opcode) outside the
 main program or a class/module body remains unsupported; `alias_method` of two literal names is lowered in methods and blocks
 too (`alias_method_block.rb`), and one of a computed name lets the send family look up names the program does not define. `alias_*.rb` covers these construction steps.
 
