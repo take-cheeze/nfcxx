@@ -288,36 +288,39 @@ class PathbAsmCache
     @dir = dir
     @keys = {}      # the assembly's name of a function => its key
     @names = {}     # the assembly's name => the IR's
-    @lowered = []
-    @restored = {}  # the assembly's name => its entry
-    @stable = {}    # the statics and fixed globals: every module of the version defines them
-    @fixed = {}     # the functions the translator writes itself
+    @lowered = []       # the functions the translator lowered
+    @defined = []       # the statics it wrote
+    @restored = {}      # a function's name in the assembly => its entry
+    @restored_data = {} # a static's => its entry
+    @stable = {}        # the statics and fixed globals: every module of the version defines them
+    lines.each do |line|
+      state, key, = line.split(" ", 3)
+      @stable[key.gsub("$", "_x24_")] = true if state == "S"
+    end
     lines.each do |line|
       state, key, name = line.split(" ", 3)
-      if state == "S"
-        @stable[key.gsub("$", "_x24_")] = true
-        next
-      end
+      next if state == "S"
+
       sym = name.gsub("$", "_x24_")
       @keys[sym] = key
       @names[sym] = name
-      if state == "R"
-        @restored[sym] = read(key) or raise Fail, "the assembly cache lost the entry of #{name}"
-      elsif state == "F"
-        @fixed[sym] = true
-      else
-        @lowered << sym
+      case state
+      when "R"
+        entry = read(key) or raise Fail, "the assembly cache lost the entry of #{name}"
+        (@stable[sym] ? @restored_data : @restored)[sym] = entry
+      when "D" then @defined << sym
+      else @lowered << sym
       end
     end
   end
 
   def restored?
-    !@restored.empty?
+    !(@restored.empty? && @restored_data.empty?)
   end
 
   # The names (the IR's) that the restored text refers to: what of them the module defines is kept by the prune.
   def roots
-    @restored.each_value.flat_map(&:refs).uniq
+    (@restored.each_value.flat_map(&:refs) + @restored_data.each_value.flat_map(&:refs)).uniq
   end
 
   # The module's own assembly (QBE's) and its tail (the weak marks and helpers): the entries of the lowered functions
@@ -340,12 +343,24 @@ class PathbAsmCache
       end
       need_check ||= entry.text.include?("pathb_check")
     end
+    @restored_data.each do |sym, entry|
+      raise Fail, "the assembly cache restores #{sym}, which the module defines" if data.key?(sym)
+
+      out << entry.text << "\n\n"
+      out << ".weak #{sym}\n" if entry.weak
+      entry.data.each do |label, text|
+        next if seen.key?(label)
+
+        seen[label] = true
+        out << text << "\n\n"
+      end
+    end
     out << helper.call if need_check && !tail_labels.key?("pathb_check")
-    File.write(File.join(@tmp, "asm-done"), "#{@restored.size}\n")
+    File.write(File.join(@tmp, "asm-done"), "#{@restored.size + @restored_data.size}\n")
     log = ENV["NFCXX_CACHE_LOG"]
     unless log.to_s.empty?
       File.open(log, "a") do |f|
-        f.puts "mrustc-asm-emit restored=#{@restored.size} stored=#{@stored}"
+        f.puts "mrustc-asm-emit restored=#{@restored.size} stored=#{@stored} statics=#{@restored_data.size}"
         (@skipped || []).each { |line| f.puts "mrustc-asm-skip #{line}" }
       end
     end
@@ -412,42 +427,20 @@ class PathbAsmCache
         @skipped << "#{@names[sym]}: exception tables"
         next
       end
-      why = nil
-      plan = { calls: [], refs: [], data: {}, floats: [] }
-      work = text.scan(TOKEN).uniq
-      seen = {}
-      ok = true
-      until work.empty?
-        t = work.pop.gsub("$", "_x24_")
-        next if seen[t] || t == sym
-
-        seen[t] = true
-        if t.start_with?(".L")
-          if floats.key?(t) then plan[:floats] << t
-          elsif !t.match?(/\A\.Lbb\d+\z/) then ok = false
-          end
-          why = "label #{t}" unless ok
-        elsif data.key?(t)
-          if t.match?(COPIED)
-            plan[:data][t] = data[t]
-            work.concat(data[t].scan(TOKEN))
-          elsif @stable[t]
-            plan[:refs] << t
-          else
-            ok = false
-            why = "data #{t}"
-          end
-        elsif functions.key?(t) || @restored.key?(t)
-          plan[:calls] << t
-          plan[:refs] << t
-        elsif tail_labels.key?(t) && t != "pathb_check"
-          ok = false
-          why = "helper #{t}"
-        end
-        break unless ok
+      plan, why = plan_for(sym, text, functions, data, floats, tail_labels, nil)
+      plans[sym] = plan if plan
+      @skipped << "#{@names[sym]}: #{why}" unless plan
+    end
+    # A static: its block, with the pieces of its initializer (the data named after it).
+    @defined.each do |sym|
+      text = data[sym]
+      unless text && text.start_with?(".data\n", ".bss\n")
+        @skipped << "#{@names[sym]}: #{text ? 'section' : 'not emitted'}"
+        next
       end
-      plans[sym] = plan if ok
-      @skipped << "#{@names[sym]}: #{why}" unless ok
+      plan, why = plan_for(sym, text, functions, data, floats, tail_labels, "#{sym}_")
+      plans[sym] = plan if plan
+      @skipped << "#{@names[sym]}: #{why}" unless plan
     end
     FileUtils.mkdir_p(@dir)
     plans.each do |sym, plan|
@@ -473,7 +466,7 @@ class PathbAsmCache
       body << "refs " << plan[:refs].map { |r| r.gsub("_x24_", "$") }.join(" ") << "\n"
       body << blocks.size.to_s << "\n"
       blocks.each { |label, text| body << "#{label} #{text.bytesize}\n" << text }
-      body << rename.call(functions[sym])
+      body << rename.call(functions[sym] || data[sym])
       Tempfile.create(".asm", @dir) do |file|
         file.binmode
         file.write(Digest::SHA256.hexdigest(body), "\n", body)
@@ -485,6 +478,40 @@ class PathbAsmCache
     File.write(File.join(@dir, "ok"), "") unless File.file?(File.join(@dir, "ok"))
   rescue SystemCallError
     nil
+  end
+
+  # What the text of a definition names: the data to copy into its entry, the functions and stable globals it refers
+  # to. [plan] or [nil, why it is not stored]. own: the prefix of the local data that is the definition's own.
+  def plan_for(sym, text, functions, data, floats, tail_labels, own)
+    plan = { calls: [], refs: [], data: {}, floats: [] }
+    work = text.scan(TOKEN).uniq
+    seen = {}
+    until work.empty?
+      t = work.pop.gsub("$", "_x24_")
+      next if seen[t] || t == sym
+
+      seen[t] = true
+      if t.start_with?(".L")
+        if floats.key?(t) then plan[:floats] << t
+        elsif !t.match?(/\A\.Lbb\d+\z/) then return [nil, "label #{t}"]
+        end
+      elsif data.key?(t)
+        if t.match?(COPIED) || (own && t.start_with?(own) && !@stable[t])
+          plan[:data][t] = data[t]
+          work.concat(data[t].scan(TOKEN))
+        elsif @stable[t]
+          plan[:refs] << t
+        else
+          return [nil, "data #{t}"]
+        end
+      elsif functions.key?(t) || @restored.key?(t)
+        plan[:calls] << t
+        plan[:refs] << t
+      elsif tail_labels.key?(t) && t != "pathb_check"
+        return [nil, "helper #{t}"]
+      end
+    end
+    [plan]
   end
 
   def read(key)
@@ -578,7 +605,7 @@ module PathbIncrementalBuild
   end
 
   def asm_cache_restores?
-    File.foreach(File.join(ENV["NFCXX_ASM_CACHE"], "asm-keys")).any? { |l| l.start_with?("R ") }
+    File.foreach(File.join(ENV["NFCXX_ASM_CACHE"], "asm-keys")).any? { |l| l.start_with?("R ") }   # (functions and statics)
   rescue SystemCallError
     false
   end

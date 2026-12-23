@@ -129,11 +129,22 @@ class MonomirAsmCache
   # A definition the translator writes itself, the same in every module of this version (the allocator shims, main):
   # the functions get a key by their name, for the entries that call them, and the globals are named as stable.
   def fixed(functions, globals)
-    functions.each do |name|
-      @keys[name] = Digest::SHA256.hexdigest(@version + "fixed " + name)
-      @state[name] = "F"
-    end
+    functions.each { |name| @keys[name] = Digest::SHA256.hexdigest(@version + "fixed " + name) }
     @stable = globals.map { |name| name.gsub("__DOLLAR__", "$") }
+  end
+
+  # A static: its text depends on its record, the types and the names it refers to, all in the version, so under one
+  # version it has one entry. True when the entry holds, and the static's lines are to be left out of the IR.
+  def restore_static(name)
+    name = name.gsub("__DOLLAR__", "$")
+    return false if name.match?(/\s/) || @keys.key?(name)
+
+    @keys[name] = key = Digest::SHA256.hexdigest(@version + "static " + name)
+    @state[name] = "D"
+    return false unless @restore && entry?(key)
+
+    @state[name] = "R"
+    true
   end
 
   # A function lowered here from its header alone (the atomic loads and stores).
@@ -151,6 +162,16 @@ class MonomirAsmCache
     @misses += 1
     return false unless @restore
 
+    return false unless entry?(key)
+
+    @state[name] = "R"
+    @hits += 1
+    @misses -= 1
+    true
+  end
+
+  # An entry that is whole (its checksum) and whose listed functions, if any, still have their keys.
+  def entry?(key)
     path = File.join(@dir, key)
     return false unless File.file?(path)
 
@@ -160,23 +181,17 @@ class MonomirAsmCache
     deps = body[0, body.index("\n") || 0]
     return false unless deps.start_with?("deps")
 
-    ok = deps.split.drop(1).all? do |dep|
+    deps.split.drop(1).all? do |dep|
       sym, want = dep.split("=", 2)
       want && @keys[sym] == want
     end
-    return false unless ok
-
-    @state[name] = "R"
-    @hits += 1
-    @misses -= 1
-    true
   rescue SystemCallError, ArgumentError
     false
   end
 
-  # asm-keys: the directory, then `STATE KEY NAME` for each function with a key that this run lowered (L), left to
-  # its entry (R) or wrote itself (F), and `S NAME` for each static and fixed global, which every module of this
-  # version defines. A lowered function is not listed, and so not stored, when an intrinsic was not translated.
+  # asm-keys: the directory, then `STATE KEY NAME` for each function with a key that this run lowered (L) and each
+  # static it wrote (D), or left to its entry (R, both), and `S NAME` for each static and fixed global, which every
+  # module of this version defines. A lowered function is not listed, and so not stored, when an intrinsic was not translated.
   def finish
     lines = [@dir]
     @state.each { |name, state| lines << "#{state} #{@keys[name]} #{name}" unless state == "L" && $unknown_intrinsics }

@@ -7,6 +7,9 @@ trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 driver=$root/scripts/mrustc-monomir.sh
 unset NFCXX_CACHE NFCXX_CACHE_LOG MRUSTC_NFCC_KEEP MRUSTC_MONOMIR_OWN
+# The first checks are of the translator's and the SSA step's own function caches: with the assembly cache on, an
+# unchanged function reaches neither (it has its own checks below).
+export NFCXX_NO_ASM_CACHE=1
 check() {
   local status=$1 expected=$2
   shift 2
@@ -166,6 +169,7 @@ check hit digests
 : >objects/mrustc/file-digests  # a damaged record is ignored and written again
 check hit digests
 unset NFCXX_QBE
+unset NFCXX_NO_ASM_CACHE
 # The assembly cache: a function whose MIR, and that of everything it calls, is as it was is not lowered again, and its
 # kept assembly is appended. Each build's output is the program's, whatever was restored.
 asm_source() {
@@ -214,7 +218,9 @@ asm_check
 [ "$(asm_hits)" = 0 ] || { echo "a static changed and functions were restored"; cat cache.log; exit 1; }
 asm_source 3 6 LIT 9
 asm_check
-grep -Eq '^mrustc-asm-emit restored=[1-9]' cache.log || { cat cache.log; exit 1; }
+grep -Eq '^mrustc-asm-emit restored=[1-9][0-9]* stored=[0-9]+ statics=[1-9]' cache.log || { cat cache.log; exit 1; }
+# (the statics and the allocator shims have entries too: the SSA step sees the edited function alone)
+grep -q '^mrustc-ssa hits=0 misses=1$' cache.log || { cat cache.log; exit 1; }
 # off: nothing is restored or stored
 asm_source 4 6 LIT 9
 NFCXX_NO_ASM_CACHE=1 asm_check

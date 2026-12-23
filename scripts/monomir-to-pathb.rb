@@ -4290,8 +4290,13 @@ MONOMIR_RE_LET_REF = /^\tlet \S+: (&[^\n;]+);$/
 MONOMIR_RE_FN_PARAMS = /^fn \S+?\((.*?)\)\s*:/
 MONOMIR_RE_FN_LINE = /^fn .+$/
 
+# A character that no match of the pattern contains except as its last, and after which the pattern matches as at the
+# start of a text: the scan then covers the changed region alone, however far apart the matches are (MonomirMemo.scan).
+MONOMIR_BREAKERS = { MONOMIR_RE_FOREIGN => ";", MONOMIR_RE_FN_EXTERN => "\n", MONOMIR_RE_LET_REF => "\n",
+                     MONOMIR_RE_FN_LINE => "\n" }.freeze
+
 def memo_scan(src, re)
-  defined?(MonomirMemo) ? MonomirMemo.scan(src, re) : src.scan(re)
+  defined?(MonomirMemo) ? MonomirMemo.scan(src, re, MONOMIR_BREAKERS[re]) : src.scan(re)
 end
 
 def memo_fetch(kind, key)
@@ -4516,8 +4521,10 @@ $fat_types.each_key do |ft|
   lines << "(abi-type #{ft.inspect} 16 8 (leaf 0 l) (leaf 8 l))"
 end
 
+static_lines = {}   # a static's name => [the index of its first line, the count]: the assembly cache takes them out again
 statics.each do |st|
   sname = pb_sym(st[:name])
+  static_lines[sname] = [lines.size, 0]
   ty = st[:type]
   size, align = type_size_align(ty, types)
   align = 1 if align == 0
@@ -4568,6 +4575,7 @@ statics.each do |st|
     end
   end
   lines << "(global #{sname.inspect} #{pathb_ty} #{size} #{align} #{linkage_attr(sname)} (init #{items.join(' ')}))"
+  static_lines[sname][1] = lines.size - static_lines[sname][0]
 end
 
 # --borrow: the drop glue of the program's enums, which is compiler-generated and switches on the
@@ -4609,6 +4617,12 @@ if asm_cache
                      __rust_alloc_error_handler_should_panic_v2 __rust_alloc_error_handler panic_impl main],
                   statics.map { |st| pb_sym(st[:name]) } +
                   %w[mrustc_panic_target mrustc_panic_value __rust_alloc_error_handler_should_panic __rust_no_alloc_shim_is_unstable])
+  # The statics with an entry leave the IR: nothing was added after their lines, which are in the statics' order.
+  if static_lines.sum { |_, (_, count)| count } == lines.size - static_lines.values.first&.first.to_i
+    static_lines.to_a.reverse_each do |sname, (first, count)|
+      lines.slice!(first, count) if asm_cache.restore_static(sname)
+    end
+  end
 end
 functions.each do |fn|
   header = fn[:header]
@@ -5365,7 +5379,6 @@ end
 
 lowered.report if lowered
 leaves.finish if leaves
-asm_cache.finish if asm_cache
 
 if $borrow
   # Trusted summaries of the standard library functions the program calls (scripts/monomir-std.rb).
@@ -5415,23 +5428,23 @@ unless $lib
   lines << "(global \"mrustc_panic_value\" (ptr void) 8 8 (thread) (init (zero 0 8)))"
   lines << "(global \"__rust_alloc_error_handler_should_panic\" unsigned_char 1 1 (init (zero 0 1)))"
   lines << "(global \"__rust_no_alloc_shim_is_unstable\" unsigned_char 1 1 (init (zero 0 1)))"
-  lines << "(function \"__rust_alloc\" (ret (ptr signed_char)) (params (param %0 \"a0\" unsigned_long) (param %1 \"a1\" unsigned_long)) (let %10 (ptr signed_char) (call (ptr signed_char) &\"__rdl_alloc\" %0 %1)) (return %10))"
-  lines << "(function \"__rust_dealloc\" (ret void) (params (param %0 \"a0\" (ptr signed_char)) (param %1 \"a1\" unsigned_long) (param %2 \"a2\" unsigned_long)) (eval (call void &\"__rdl_dealloc\" %0 %1 %2)) (return))"
-  lines << "(function \"__rust_realloc\" (ret (ptr signed_char)) (params (param %0 \"a0\" (ptr signed_char)) (param %1 \"a1\" unsigned_long) (param %2 \"a2\" unsigned_long) (param %3 \"a3\" unsigned_long)) (let %10 (ptr signed_char) (call (ptr signed_char) &\"__rdl_realloc\" %0 %1 %2 %3)) (return %10))"
-  lines << "(function \"__rust_alloc_zeroed\" (ret (ptr signed_char)) (params (param %0 \"a0\" unsigned_long) (param %1 \"a1\" unsigned_long)) (let %10 (ptr signed_char) (call (ptr signed_char) &\"__rdl_alloc_zeroed\" %0 %1)) (return %10))"
-  lines << "(function \"__rust_no_alloc_shim_is_unstable_v2\" (ret void) (params) (return))"
-  lines << "(function \"__rust_alloc_error_handler_should_panic_v2\" (ret unsigned_char) (params) (return (const unsigned_char 0)))"
-  lines << "(function \"__rust_alloc_error_handler\" (ret void) (params (param %0 \"s\" unsigned_long) (param %1 \"a\" unsigned_long)) (eval (call void &\"abort\")) (return))"
-  lines << "(function \"panic_impl\" (ret unsigned_int) (params (param %0 \"payload\" unsigned_long)) (let %10 unsigned_int (call unsigned_int &\"ZRG2cD8std0_0_09panicking19begin_panic_handler0g\" %0)) (return %10))"
-
-
-  lines << "(function \"main\""
-  lines << "  (ret int)"
-  lines << "  (params)"
-  lines << "  (eval (call void &\"ZRG1cD3bin4main0g\"))"
-  lines << "  (return (const int 0))"
-  lines << ")"
+  # (each is the same in every module of the version: with the assembly cache it has an entry like a lowered function)
+  shims = []
+  shims << "(function \"__rust_alloc\" (ret (ptr signed_char)) (params (param %0 \"a0\" unsigned_long) (param %1 \"a1\" unsigned_long)) (let %10 (ptr signed_char) (call (ptr signed_char) &\"__rdl_alloc\" %0 %1)) (return %10))"
+  shims << "(function \"__rust_dealloc\" (ret void) (params (param %0 \"a0\" (ptr signed_char)) (param %1 \"a1\" unsigned_long) (param %2 \"a2\" unsigned_long)) (eval (call void &\"__rdl_dealloc\" %0 %1 %2)) (return))"
+  shims << "(function \"__rust_realloc\" (ret (ptr signed_char)) (params (param %0 \"a0\" (ptr signed_char)) (param %1 \"a1\" unsigned_long) (param %2 \"a2\" unsigned_long) (param %3 \"a3\" unsigned_long)) (let %10 (ptr signed_char) (call (ptr signed_char) &\"__rdl_realloc\" %0 %1 %2 %3)) (return %10))"
+  shims << "(function \"__rust_alloc_zeroed\" (ret (ptr signed_char)) (params (param %0 \"a0\" unsigned_long) (param %1 \"a1\" unsigned_long)) (let %10 (ptr signed_char) (call (ptr signed_char) &\"__rdl_alloc_zeroed\" %0 %1)) (return %10))"
+  shims << "(function \"__rust_no_alloc_shim_is_unstable_v2\" (ret void) (params) (return))"
+  shims << "(function \"__rust_alloc_error_handler_should_panic_v2\" (ret unsigned_char) (params) (return (const unsigned_char 0)))"
+  shims << "(function \"__rust_alloc_error_handler\" (ret void) (params (param %0 \"s\" unsigned_long) (param %1 \"a\" unsigned_long)) (eval (call void &\"abort\")) (return))"
+  shims << "(function \"panic_impl\" (ret unsigned_int) (params (param %0 \"payload\" unsigned_long)) (let %10 unsigned_int (call unsigned_int &\"ZRG2cD8std0_0_09panicking19begin_panic_handler0g\" %0)) (return %10))"
+  shims << ["(function \"main\"", "  (ret int)", "  (params)", "  (eval (call void &\"ZRG1cD3bin4main0g\"))",
+            "  (return (const int 0))", ")"].join("\n")
+  shims.each do |text|
+    lines << text unless asm_cache && asm_cache.restore(text[/\A\(function "([^"]+)"/, 1])
+  end
 end
+asm_cache.finish if asm_cache
 
 # Every fat pointer type the code names (a struct named "&..." or "*...") needs its abi-type: the scans above only see
 # the ones in `let` statements and parameter lists, not those of call arguments, casts or return types.

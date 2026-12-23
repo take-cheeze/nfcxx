@@ -433,7 +433,7 @@ starts, reads the data and builds the module context (about 150 ms).
 
 Tests: `tests/mrustc/run-cache.sh` (an edit of one function, of a callee, of a static, a damaged entry, the switch) and
 `tests/mrustc/run-asm-cache.sh`, which builds every fixture with no cache, with every entry restored and with half of
-them removed, and compares the programs' output (40 programs, 1,924 restored functions).
+them removed, and compares the programs' output (40 programs, 2,434 restored functions, the fixed shims among them).
 
 ### After a first build, and the cache helper
 
@@ -501,4 +501,29 @@ The worker writes its time for a build to the cache log (`mrustc-backend Nms`). 
 translator's part went from 67 ms to about 45. What the backend still does at every build: the module passes and the
 restore checks of the translator (a digest of each function's MIR), and in the SSA step the prune, the conversion of
 the data, the module context and QBE on the data, besides the edited function itself.
+
+### Statics, the fixed shims, and scans between breakers
+
+After the memo the SSA step still took every static's data and the translator's nine fixed functions (the allocator
+shims, `panic_impl`, `main`) through the reader, the prune, the conversion, the module context and QBE at each build.
+Both now have assembly cache entries, in a session or not:
+
+- A static's entry is its data block with the pieces of its initializer (the data named after it). Its text depends on
+  its record, the types and the names it refers to, which are all in the version, so under one version a static has one
+  entry. The translator writes the statics' lines as before and takes the restored ones out again (they are a run of
+  lines; the order of the rest is as it was). A lowered function that refers to a restored static gets the
+  `(global ... (extern))` declaration the translator writes for another crate's static. A thread-local static or one in
+  a section of its own is not stored.
+- The fixed functions have a key by their name under the version and are stored and restored like lowered ones.
+
+`MonomirMemo.scan` takes a breaker for a pattern whose matches are far apart: a character that no match contains except
+as its last, and after which the pattern matches as at the start of a text (`;` for the foreign-static pattern, a
+newline for the three one-line patterns). Only the text between the breakers around the changed region is scanned;
+without one the scan ran from the last match before the region, which for the foreign-static pattern was the start of
+the dump.
+
+The backend worker's CPU time for a leaf edit of `tests/mrustc/speed.rs -O` (it logs `mrustc-backend Nms cpu=Mms`),
+medians on the host as it was: 108 ms with `NFCXX_SESSION_MEMO=0` and neither of these, 81 ms with the memo, 66 ms with
+these too. The SSA step then sees the module's header and types, four fixed globals and the edited function:
+`mrustc-ssa hits=0 misses=1`.
 

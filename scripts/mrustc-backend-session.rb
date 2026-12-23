@@ -160,6 +160,7 @@ while (fields = read_request($stdin))
     own_args = extra_args[0...sep]
     ssa_flags = extra_args[(sep + 1)..] || []
     started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    cpu = Process.times
     rc = run_forked(err_log) do
       ENV["MRUSTC_MONOMIR_VECTORIZE"] = vec
       ENV["MRUSTC_MONOMIR_BSF"] = BSF_SUPPORTED
@@ -189,7 +190,9 @@ while (fields = read_request($stdin))
     mir_text = MEMO_DIR && rc.zero? ? (File.read(mir_file) rescue nil) : nil
     unless cache_log.empty?
       ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round
-      File.open(cache_log, "a") { |f| f.puts "mrustc-backend #{ms}ms" } rescue nil
+      now = Process.times
+      used = (((now.cutime + now.cstime) - (cpu.cutime + cpu.cstime)) * 1000).round   # (the child's and QBE's)
+      File.open(cache_log, "a") { |f| f.puts "mrustc-backend #{ms}ms cpu=#{used}ms" } rescue nil
     end
     puts rc
     memo_learn(mir_text) if rc.zero?

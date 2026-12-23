@@ -32,10 +32,14 @@ module MonomirMemo
       @diff = nil
     end
 
-    def scan(src, re)
+    # breaker: a character that no match of re contains except as its last one, and after which re matches as it does
+    # at the start of a text (`\n` for a pattern of one line that starts with `^`). With one, only the text between
+    # the breakers around the changed region is scanned, however far apart the matches are; without one the scan
+    # starts at the last match before the region and runs to the first one after it.
+    def scan(src, re, breaker = nil)
       return src.scan(re) unless @state && src.equal?(@current)
 
-      entries = entries_for(src, re)
+      entries = breaker ? entries_between(src, re, breaker) : entries_for(src, re)
       return src.scan(re) unless entries
 
       @next[:scans][re] = entries if @next
@@ -106,6 +110,40 @@ module MonomirMemo
       pre -= 1 while pre.positive? && (b.getbyte(pre) & 0xC0) == 0x80
       suf -= 1 while suf.positive? && (b.getbyte(b.bytesize - suf) & 0xC0) == 0x80
       @diff = [pre, suf]
+    end
+
+    def entries_between(src, re, breaker)
+      old = @state[:src] && @state[:scans][re]
+      return entries_for(src, re) unless old
+
+      pre, suf = diff(src)
+      bytes = src.b
+      # s: after the last breaker that is at least two bytes before the change, so that a match that ends there is one
+      # of the old ones that end before the change; t: after the first breaker of the shared end
+      s = pre >= 2 ? (bytes.rindex(breaker, pre - 2) || -1) + 1 : 0
+      tail = bytes.bytesize - suf
+      t = bytes.index(breaker, [tail, s].max)
+      t = t ? t + 1 : bytes.bytesize
+      shift = bytes.bytesize - @state[:bytes].bytesize
+      out = []
+      i = 0
+      while i < old.size && old[i].e <= s
+        out << old[i]
+        i += 1
+      end
+      window = src.byteslice(s, t - s)
+      pos = 0
+      while window.byteindex(re, pos)
+        md = Regexp.last_match
+        b, e = md.byteoffset(0)
+        return nil if e == b
+
+        out << Entry.new(s + b, s + e, md.size > 1 ? md.captures : md[0])
+        pos = e
+      end
+      i += 1 while i < old.size && old[i].b + shift < t
+      old[i..].each { |entry| out << Entry.new(entry.b + shift, entry.e + shift, entry.value) }
+      out
     end
 
     def entries_for(src, re)
