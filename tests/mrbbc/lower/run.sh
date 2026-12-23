@@ -375,7 +375,8 @@ run_rterr() {
   $RUN "$work/$base" > "$work/$base.out" 2> "$work/$base.stderr"; status=$?
   if [ -f "${rb%.rb}.want" ]; then
     mstatus=1
-    want=$(cat "${rb%.rb}.want")
+    # cut as the got line is, so a .want may hold a whole message with ": " in it ("missing keyword: :k")
+    want=$(tail -n 1 "${rb%.rb}.want" | sed -E 's/.*: //')
   else
     "$MRUBY" "$rb" > "$work/$base.mout" 2> "$work/$base.mstderr"; mstatus=$?
     want=$(tail -n 1 "$work/$base.mstderr" | sed -E 's/.*: //')
