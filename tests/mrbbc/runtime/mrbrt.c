@@ -8983,6 +8983,24 @@ static void rat_to_r(MV *dst, const MV *v, int allow_nil);
 static void rat_parts(const MV *v, MV *num, MV *den);
 static void pathname_new(MV *dst, const MV *arg);
 
+static void exc_backtrace(MV *dst, const MV *recv);
+/* Exception#==: the same class, mesg and backtrace (CRuby's exc_equal; two unraised exceptions have nil backtraces) */
+static int exc_eq(const MV *a, const MV *b) {
+  MV x = nil_value(), y = nil_value(), bt[2];
+  MrbbcGCFrame frame;
+  int eq;
+  if (tag_of(b) != MRBBC_OBJ || obj_of(b)->cls != obj_of(a)->cls) return 0;
+  mrbbc_getiv(&x, a, "mesg");
+  mrbbc_getiv(&y, b, "mesg");
+  if (!value_eq(&x, &y)) return 0;
+  mrbbc_gc_enter(&frame, bt, 2);
+  exc_backtrace(&bt[0], a);
+  exc_backtrace(&bt[1], b);
+  eq = value_eq(&bt[0], &bt[1]);
+  mrbbc_gc_leave(&frame);
+  return eq;
+}
+
 RT_SHARED int value_eq(const MV *a, const MV *b) {
   if (is_str(a) && is_str(b)) {
     /* two Strings (the MRBBC_STR case below, ahead of the other tests): an include? of a list of words */
@@ -9005,6 +9023,7 @@ RT_SHARED int value_eq(const MV *a, const MV *b) {
     }
     if (id < 0 && is_set(a)) return set_eq(a, b);
     if (id < 0 && is_rational(a)) return rat_eq(a, b);
+    if (id < 0 && exception_class(obj_of(a)->cls)) return exc_eq(a, b);
     if (id < 0 && is_pathname(a)) {
       MV pa, pb;
       if (!is_pathname(b)) return 0;
@@ -35785,6 +35804,27 @@ static void core_keep(MV *dst, const MV *recv, const MV *blk, int which) {
   mrbbc_gc_leave(&frame);
 }
 
+/* Exception#backtrace: the runtime keeps no locations, so a raised exception's backtrace is one String, the program's
+ * name: the stand-in for "file:line" that an uncaught error prints too */
+static void exc_backtrace(MV *dst, const MV *recv) {
+  MV line;
+  int mark;
+  if (tag_of(recv) != MRBBC_OBJ || !exception_class(obj_of(recv)->cls)) no_method("backtrace", recv);
+  if (ivar_defined(recv, "bt")) {  /* set_backtrace's */
+    mrbbc_getiv(dst, recv, "bt");
+    return;
+  }
+  if (exc_unraised(recv)) {  /* Exception.new, not raised yet: nil */
+    rc_fput(dst, nil_value());
+    return;
+  }
+  line = new_str_value(mrbbc_progname, (long)strlen(mrbbc_progname));
+  mark = gc_protect(&line);
+  rc_fput(dst, new_ary_value(1));
+  mrbbc_ary_push(dst, &line);
+  gc_unprotect(mark);
+}
+
 /* The census's builtins of mruby core, by code (enum mrbbc_core_more; args are R[a+1] on, nargs their count, blk the block
  * or nil): Exception#backtrace and exception, reverse_each without a block, Comparable#clamp, Integer#truncate and
  * Float#truncate with digits, and select!, keep_if and filter! of an Array or a Hash with a block. */
@@ -35797,28 +35837,9 @@ void mrbbc_core_more(MV *dst, const MV *recv, const MV *blk, const MV *args, lon
     return;
   }
   switch (which) {
-    case MRBBC_CM_BACKTRACE: {
-      /* Exception#backtrace: every exception object the runtime makes is a raised one (mrbbc_rescue_class; Exception.new
-       * is not lowered), and the runtime keeps no locations, so the backtrace is one String, the program's name: the
-       * stand-in for "file:line" that an uncaught error prints too */
-      MV line;
-      int mark;
-      if (tag_of(recv) != MRBBC_OBJ || !exception_class(obj_of(recv)->cls)) no_method("backtrace", recv);
-      if (ivar_defined(recv, "bt")) {  /* set_backtrace's */
-        mrbbc_getiv(dst, recv, "bt");
-        return;
-      }
-      if (exc_unraised(recv)) {  /* Exception.new, not raised yet: nil */
-        rc_fput(dst, nil_value());
-        return;
-      }
-      line = new_str_value(mrbbc_progname, (long)strlen(mrbbc_progname));
-      mark = gc_protect(&line);
-      rc_fput(dst, new_ary_value(1));
-      mrbbc_ary_push(dst, &line);
-      gc_unprotect(mark);
+    case MRBBC_CM_BACKTRACE:
+      exc_backtrace(dst, recv);
       return;
-    }
     case MRBBC_CM_EXCEPTION: {
       /* Exception#exception: itself without an argument (or with itself); with a message, a clone whose message it is
        * (exc_exception) */

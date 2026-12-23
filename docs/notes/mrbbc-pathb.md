@@ -1238,8 +1238,10 @@ return). EXCEPT, RESCUE and RAISEIF read the recorded error; the uncaught protoc
 unchanged when no handler is active. See "Nested rescue" for several handlers.
 
 An exception object is an instance of its class with the message in a hidden ivar: `e.message` is the String, or the class
-name when there is none. `Klass.new(nil)` is `Klass.new`: the message is the class name,
-as CRuby's.
+name when there is none. `Klass.new` and `Klass.new(nil)` store the class name as the
+message, so `Klass.new == Klass.new("Klass")` is true here (CRuby keeps nil and gives false). `==` of two exceptions is
+CRuby's: the same object, or the same class, message and backtrace (nil for both until raised; a program's own `==`
+dispatches first); `eql?` and `hash` stay identity.
 The core exception classes (StandardError, ArgumentError, NoMethodError, ...) are made on first use
 and kept outside the class registry, so `class ArgumentError` still refuses. `raise` of an exception object re-raises it.
 Re-raising preserves identity and instance variables through rescue and ensure, including under GC.
@@ -4489,8 +4491,8 @@ The builtins optcarrot's ROM loading, PPU and option parsing use (`optcarrot_bui
 Builtins the Discourse census named most among the refused mruby core methods, on the receivers they have in mruby (any
 other receiver is NoMethodError at run time, as with every builtin here; a name the program defines dispatches first):
 
-- `Exception#backtrace`: an Array of Strings. Every exception object the runtime makes is a raised one (`mrbbc_rescue_class`;
-  `Exception.new` is not lowered), and the runtime keeps no source locations, so the Array has one String, the program's
+- `Exception#backtrace`: an Array of Strings, or nil for an exception from `new` that was not raised yet. The runtime
+  keeps no source locations, so a raised exception's Array has one String, the program's
   name: the stand-in for "file:line" that an uncaught error prints too (a deviation, below).
 - `Exception#exception`: the exception itself without an argument or with itself; with a String message, a clone of it
   (its instance variables, and so its backtrace) with that message, as CRuby's `exc_exception` (the pinned mruby's clone has
