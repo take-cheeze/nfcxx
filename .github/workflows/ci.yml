@@ -103,7 +103,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/poly-rb
-          key: nfcpoly-rb-${{ runner.os }}-${{ hashFiles('scripts/setup-poly-rb.sh', 'scripts/setup-poly-rb.rb', 'bc2cpp/tools/script_world/mrbbc_runtime_cache.rb', 'tests/mrbbc/runtime/*.c', 'tests/mrbbc/runtime/*.h', 'tests/mrbbc/runtime/*.inc', 'tests/mrbbc/runtime/naraku.sh', 'lib/ast/rb/**', 'tools/mrbbc/**') }}-${{ steps.key.outputs.host }}
+          key: nfcpoly-rb-${{ runner.os }}-${{ hashFiles('scripts/setup-poly-rb.sh', 'scripts/setup-poly-rb.rb', 'bc2cpp/tools/script_world/mrbbc_runtime_cache.rb', 'tests/mrbbc/runtime/*.c', 'tests/mrbbc/runtime/*.h', 'tests/mrbbc/runtime/*.inc', 'tests/mrbbc/runtime/naraku.sh', 'lib/ast/rb/**', 'tools/mrbbc/**', 'tools/common/pathb_text.hpp') }}-${{ steps.key.outputs.host }}
 
       # The Go library (scripts/setup-poly-go.sh: yaegi in a cgo library, built by the host's Go and gcc, shared by both back ends).
       - name: Restore the nfcpoly Go library
@@ -548,6 +548,7 @@ jobs:
             - ".github/workflows/ci.yml"
             mrbbc:
             - "tools/mrbbc/**"
+            - "tools/common/pathb_text.hpp"
             - "tests/mrbbc/**"
             - "bc2cpp/tools/mrbc_rb/**"
             - "tools/mmtk-mrbbc/**"
@@ -556,6 +557,7 @@ jobs:
             - "tests/lua54bc/runtime/**"
             - "bc2cpp/tools/script_world/reference_ruby.rb"
             - "bc2cpp/tools/bc2cpp/backend.rb"
+            - "bc2cpp/tools/bc2cpp/formats.rb"
             - "Gemfile"
             - "Gemfile.lock"
             - "scripts/pathb-qbe-emit.rb"
@@ -594,6 +596,7 @@ jobs:
             - "scripts/bc2cpp"
             - "scripts/setup-slot-bytecode.sh"
             - "tools/common/stack_slots.*"
+            - "tools/common/pathb_text.hpp"
             - "tools/lua54bc/**"
             - "tools/squirrelbc/**"
             - "tools/mpy/**"
@@ -1207,7 +1210,7 @@ jobs:
           path: |
             build/mrbbc/mrbbc_lower
             build/mrbbc/mrbbc_lower.stamp
-          key: mrbbc-lower-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/mrbbc/*', 'scripts/setup-mrbbc.sh') }}
+          key: mrbbc-lower-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/mrbbc/*', 'tools/common/pathb_text.hpp', 'scripts/setup-mrbbc.sh') }}
 
       - name: Restore Naraku
         uses: actions/cache@v6

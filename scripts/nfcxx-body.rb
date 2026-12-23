@@ -975,6 +975,15 @@ module NfcxxBody
       end
     end
     common_pb = pb_flags + ["-std=c++#{v("std").delete_prefix("--c++")}", *a("cflags"), *pb_pre, *a("cuda_opts")]
+    # -flto with sources on the link's command line: their objects are this command's own temporaries, so they are slim
+    # (docs/notes/pathb-lto.md, "Slim objects": the front end's time only) unless the command or the environment chose.
+    # A unit whose code the back end refuses is then found at the link, which falls back as a refused compile does
+    # (lto_link). Not with --cosmo, whose link does not take the link-time step.
+    if (@env["NFCXX_LTO"] || ENV["NFCXX_LTO"]) == "1" && (@env["NFCXX_LTO_SLIM"] || ENV["NFCXX_LTO_SLIM"]).to_s.empty? &&
+       !ptus.empty? && !flag?("cosmo")
+      @env = @env.to_h.merge("NFCXX_LTO_SLIM" => "1")
+      @lto_slim_auto = ptus[0][0]
+    end
     if ptus.size <= 1
       ptus.each do |f, o|
         t = trace_start
@@ -1019,10 +1028,28 @@ module NfcxxBody
       st = cosmo_link(pobjs, plink, ldrt.chomp, sprt, t)
       raise Exit.new(st)
     end
-    st = run_cmd(cc, *a("asan_c"), *@a["ldopts"], *sprt, *@a["cobjs"], *pobjs, *plink, ldrt.chomp, *@a["shim"], *@a["vlart"],
-                 libc_a, *cxx.split, "-lpthread", "-lm", *atomic.split, "-o", v("out"), env: @env)
+    link = lto_link([cc, *a("asan_c"), *@a["ldopts"], *sprt, *@a["cobjs"], *pobjs, *plink, ldrt.chomp, *@a["shim"], *@a["vlart"],
+                     libc_a, *cxx.split, "-lpthread", "-lm", *atomic.split, "-o", v("out")], ptmp)
+    st = run_cmd(*link, env: @env)
     trace_end(t, "link", "pathb")
     raise Exit.new(st)
+  end
+
+  # -flto (NFCXX_LTO=1, docs/notes/pathb-lto.md): the link command, where the objects and archive members that carry their
+  # unit's IR are replaced by one object compiled from the merged module (scripts/pathb-lto.rb). The command as given when
+  # that step fails: the objects are complete objects.
+  def lto_link(list, tmp)
+    return list unless (@env["NFCXX_LTO"] || ENV["NFCXX_LTO"]) == "1" && list.any? { |f| f.end_with?(".o", ".a") }
+
+    t = trace_start
+    out, err, st = capture(*program_cmd("pathb-lto.rb"), "--dir=#{File.join(tmp, "lto")}", "--", *list, env: @env)
+    $stderr.write(err)
+    trace_end(t, "link-time optimization", "pathb")
+    # a slim object whose IR did not compile has no code to link. This command's own slim temporaries: as when the compile
+    # of a source fails (the program is built again with gcc, or the status ends the driver). -fno-fat-lto-objects: status 1.
+    fail_fallback(@lto_slim_auto, 3) if st == 1 && @lto_slim_auto
+    raise Exit.new(1) if st == 1
+    st == 0 && !out.empty? ? out.split("\n") : list
   end
 
   # --cosmo with Path B: cosmocc's x86_64 link (ape.o, crt.o, its linker script and libraries), the ELF fixed up and packaged as APE

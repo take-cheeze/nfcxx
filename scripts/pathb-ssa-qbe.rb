@@ -191,7 +191,7 @@ module Qbe
     # darwin: the module is for a Darwin target (the builder sets it from the host; a closed script world has no RbConfig).
     # win64: the QBE target is amd64_win (docs/notes/pathb-windows.md).
     attr_accessor :ptr32, :csky, :hardfp, :regparm3, :xadd, :cmpxchg, :jtab, :safe, :asan, :prof, :darwin, :got_extern, :pic, :win64
-    attr_accessor :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :nothrow, :debug_lines, :cxx
+    attr_accessor :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :nothrow, :extern_nothrow, :debug_lines, :cxx
   end
   # --asan, milestone 2: the redzone on each side of a slot that stays in memory (poisoned at the function's entry, unpoisoned
   # before its return). 32 bytes, as the qbe backend's (docs/notes/asan.md).
@@ -220,6 +220,10 @@ module Qbe
   self.sp_funcs = []
   self.debug_lines = false   # -g (pathb-cc): the line table of every function, as --asan has it
   self.nothrow = {}   # the callees that let no exception out (module_context, nothrow_callees): symbol => true
+  # Functions this module does not define that are known to let no exception out, by name: the ones the other parts of a
+  # link-time module define, as the analysis of the whole module finds them (pathb-ssa-build --nothrow-exchange,
+  # nothrow_facts)
+  self.extern_nothrow = {}
   self.asan_objects = []   # --asan, milestone 3: [symbol, size rounded up to 8] of each global with a redzone after it
 
   module_function
@@ -4694,7 +4698,7 @@ end
       callees.each_key do |c|
         if defs.key?(c)
           callers[c] << name
-        elsif !PathbNothrow.extern?(c)
+        elsif !PathbNothrow.extern?(c) && !extern_nothrow.key?(c)
           risky = true
         end
       end
@@ -4714,6 +4718,45 @@ end
     out = {}
     defs.each_key { |n| out[symbol(n)] = true unless bad[n] }
     PathbNothrow::EXTERN.each { |n| out[n] = true }
+    extern_nothrow.each_key { |n| out[symbol(n)] = true unless defs.key?(n) }
+    out
+  end
+
+  # What nothrow_callees reads of each function the module defines, for the analysis of a module that is compiled in parts
+  # (scripts/pathb-lto.rb, nothrow_exchange): [name, risky, callees]. risky: an exception may leave it whatever it calls
+  # (not the definition every call reaches, a dynamic exception specification, an indirect call). A noexcept function has
+  # no callees here: nothing leaves it.
+  def nothrow_facts(forms)
+    out = []
+    forms.each do |f|
+      next unless head(f) == "ssa-function"
+
+      name = f[1].raw.delete('"')
+      attrs = f.drop(2).select { |p| p.is_a?(Array) }
+      if attrs.any? { |p| head(p) == "eh-noexcept" }
+        out << [name, false, []]
+        next
+      end
+      fixed = attrs.any? { |p| head(p) == "static" } || attrs.any? { |p| head(p) == "weak" && p.length == 1 } ||
+              !(pic || attrs.any? { |p| head(p) == "weak" })
+      risky = !fixed || attrs.any? { |p| head(p) == "eh-spec" }
+      callees = {}
+      unless risky
+        walk = lambda do |x|
+          next unless x.is_a?(Array)
+          if head(x) == "call"
+            if x[2].is_a?(Ref) && x[2].sigil == "&"
+              callees[x[2].raw.delete('"')] = true
+            else
+              risky = true
+            end
+          end
+          x.each { |y| walk.call(y) }
+        end
+        walk.call(f)
+      end
+      out << [name, risky, risky ? [] : callees.keys]
+    end
     out
   end
 

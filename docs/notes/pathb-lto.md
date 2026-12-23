@@ -1,0 +1,300 @@
+# Path B link-time optimization (`-flto`)
+
+`nfcxx -flto` and `nfcc -flto` on the Path B back end: the inliner and the other IR passes of `scripts/pathb-ir-opt.rb` run on
+all the units of a link at once, not on each unit alone. x86-64 Linux (ELF). Test: `tests/lto/run.sh`. On the gcc backend
+the option is gcc's own link-time optimization ("The gcc backend" below). Before, Path B accepted the option and ignored
+it, and `nfcxx --backend=gcc -flto` failed ("eccp: unknown option: -flto").
+
+    ./nfcxx -O2 -flto -c a.cpp -o a.o        # a.o: the object as without -flto, and the unit's IR in the section .nfcxx.lto
+    ./nfcxx -O2 -flto -c b.cpp -o b.o
+    ./nfcxx -flto a.o b.o -o prog            # a.o and b.o are compiled again as one module, then linked
+    ./nfcxx -O2 -flto a.cpp b.cpp -o prog    # the same in one command
+    NFCXX_LTO_VERBOSE=1 ./nfcxx -flto ...    # says on standard error which objects were merged and why another was not
+
+`-flto=VALUE` is `-flto` (gcc's values choose its partitioning and its jobs; there is one partition here). `-fno-lto` undoes
+it, and the last of the two wins. `NFCXX_LTO=1` is the option's environment fallback, for build systems that cannot change a
+command line.
+
+## What a compile does
+
+`scripts/pathb-cc.rb --lto` (the drivers export `NFCXX_LTO=1`, which is the same) builds the object as always and then adds
+one section to it with `objcopy`: `.nfcxx.lto`, flagged `SHF_EXCLUDE`, so the linker drops it from every program and
+shared object. Its content is gzip of
+
+    nfcxx-lto 1 OPTIONS      one line: the code options of this compile, separated by \x1f
+    the IR text              as the front end wrote it, before the IR passes (after -funsigned-char's renaming)
+
+A unit with GNU vector helpers (`docs/notes/pathb-vectors.md`: a native object of weak hidden functions that the IR calls)
+gets a second section, `.nfcxx.lto.vh`, with that object's bytes; the link puts it next to the merged module's object.
+
+The objects are "fat" in gcc's terms: each is a complete object. A link without `-flto`, a link by another driver, an archive
+and `ld -r` all work on them as on any object, and every way the link-time step can fail ends in the ordinary link of the
+same files.
+
+OPTIONS are the options of `pathb-cc.rb` that change the code and that the compile of the merged module must repeat
+(`LTO_SAME` in the script: `--pic`, `--no-pie`, `-g`, `--ir-opt=`, the vectorizer's, `-ffunction-sections`, `--asan`,
+`--safe-pointers`, `--profile`, `--profile-ir`, ...). The front end's options (`-I`, `-D`, `-std=`, `-fsanitize=undefined`,
+whose checks are IR statements) are not part of it: they are already in the IR. So AddressSanitizer units merge with each
+other and not with plain units, and their module is compiled as they were (no inlining, the checks on every access).
+
+The IR is not stored, with a message, for a `.cu` host unit and for the other targets (`--i386`, `--target=mingw64`,
+`--target=csky`, Mach-O: see "What is not done").
+
+## What a link does
+
+The Path B link of both drivers hands its whole link command to `scripts/pathb-lto.rb` when `-flto` is on the command line.
+That script
+
+1. reads `.nfcxx.lto` from each `.o` argument (its own ELF section reader). An object that `ld -r` joined from several
+   units has one stored unit per input, one gzip member after the other, and each is a unit of the link; the object stays
+   whole unless all of them join (and it is not taken apart when its units have vector helpers);
+2. runs the link once, into its temporary directory, with `-Wl,--trace` and a link map. The trace names every file the
+   linker read (the start files and the C library too), and the map names the archive members it took. When that link
+   fails (an undefined symbol, say), steps 3 and 6 are skipped and the real link reports the error;
+3. reads the IR of the archive members the link took, for an archive named on the command line by its path or by `-lNAME`
+   (its own `ar` reader; a thin archive's members are files of their own, which the map lists by their paths; an archive
+   with two members of one name is not looked into);
+4. groups the units by their OPTIONS line. A group of one is left alone;
+5. merges each group with `scripts/pathb-lto-merge.rb` (below);
+6. for a program, collects with `nm` every symbol that the other files of the trace define or refer to, and merges again
+   with `--internalize` (below);
+7. compiles the merged module with `scripts/pathb-cc.rb --lto-ir=FILE OPTIONS`: no front end, then the same passes and the same
+   route as a unit;
+8. compiles each slim unit that did not join, alone ("Slim objects" below);
+9. prints the link command with the first merged object replaced by the new one (and the vector helpers of the merged
+   units), the other merged objects removed, and each archive that gave members replaced by a copy without them (`ar d`;
+   a new thin archive of the remaining members for a thin one).
+
+Then the driver runs that command. When the merge refuses or the merged module does not compile, the command is the one
+given and a message names the reason.
+
+Only the members the linker took are merged, because taking a member is what decides whether its definitions and its
+static initializers are part of the program: `tests/lto/run.sh` has an archive whose other member defines `main` too.
+
+## The merge
+
+`scripts/pathb-lto-merge.rb -o merged.ir a.ir b.ir ...` works on the text: a line that starts with `(` starts a top-level
+form (the printer indents everything else and escapes newlines in strings), so it needs no parser for the function bodies.
+The grammar is `docs/notes/pathb-stage2.md`, section 6. The units stay in the link's order, each form in its unit's order,
+so static initializers run in the order of the ordinary link.
+
+| In the units | In the merged module |
+| --- | --- |
+| a `(static)` function or object, or a `(data ...)` string, whose name another merged unit also spells (as a definition, `&"f"` or `@"x"`) | renamed `NAME.ltoK` in its unit (K: the unit's index), at the definition and at each reference. A name no other unit spells keeps its name |
+| `(weak)` (COMDAT) definitions of one symbol in several units | the first unit's is kept, as the link keeps one |
+| a strong definition and a `(weak)` or `(weak attr)` one | the strong one; `(weak attr)` over `(weak)` |
+| two strong definitions | no merge at all (exit 3): the ordinary link reports the duplicate |
+| `(global ... (extern))` of an object another unit defines | dropped |
+| `(global ... (extern))` in several units, none defines it | one; `(weak) (extern)` only when every unit that declares it does so weak |
+| `(declare "f" (weak))` | dropped when a unit defines `f` or refers to it without the declaration (the reference is then strong, as the link would resolve it); else one |
+| `(abi-type ...)`, `(x87-thunk call ...)` | once |
+| `(x87-thunk entry "f" ...)` | with the definition of `f` that is kept |
+
+A unit is left out of the merge, and stays the object it was, when
+
+- its `(layout ...)` differs from the first unit's;
+- it has a top-level form the script does not know (a newer front end);
+- one of its `(abi-type ...)` differs from a merged unit's of the same name (two C units with different `struct S`);
+- it needs a rename of a function or object and has an inline asm block (the template may spell the name), or the name
+  belongs to an `(alias ...)` or an x87 thunk.
+
+Why the renaming rule is "another unit spells the name", not "another unit defines it": unit A's `static int f()` and unit
+B's call of an external `f()` that a third object defines would otherwise meet in one module, and B's call would bind to
+A's function. `tests/lto/src/c1.c` and `c2.c` have that case (`outside`).
+
+## Internal definitions
+
+In a program, a function or object of the merged module that nothing else in the link names does not need to be a symbol.
+`pathb-lto-merge.rb --internalize=FILE` marks such a definition `(static)`, strong or COMDAT, and the passes then treat it
+as any internal one: dropped once every call of it is inlined, and inlined whatever its size when it has one call
+(`find_called_once` of `scripts/pathb-ir-opt.rb`).
+
+FILE lists the names that must stay: every symbol, defined or undefined, of every other file the linker read (`nm -g` of the
+objects and archives, `nm -D` of the shared libraries; the members that joined the module are left out). Defined counts as
+much as undefined: a program that defines `malloc` or `operator new` replaces the library's, and the library's own calls
+must still reach it. `main` stays because the start file refers to it.
+
+Nothing is made internal
+
+- with `-shared`, `-r`, `-rdynamic`, or any link option outside a list of options known not to export or name symbols
+  (`PLAIN*` in `scripts/pathb-lto.rb`: a `-Wl,--wrap=`, `-u`, a linker script or a version script turns the step off);
+- for a `(weak attr)` definition (another file may override it), an alias and its target, a function with an x87 entry
+  thunk, and a `(used)` or `(section ...)` definition;
+- when a merged unit has an inline asm block, whose template may spell a name;
+- when the link with the map failed, or `nm` fails on one of the files;
+- with `NFCXX_LTO_INTERNALIZE=0`.
+
+## Partitions
+
+The IR passes need the whole module; what follows them (SSA conversion, the e-graph pass, the QBE emitter, QBE, the
+assembler) works function by function. So the merged module is compiled in three steps (`compile_parts` in
+`scripts/pathb-lto.rb`):
+
+1. `pathb-cc.rb --lto-ir=MODULE --lto-emit-ir=OPT` runs the IR passes and writes the module.
+2. `scripts/pathb-lto-split.rb` cuts its functions, in the module's order, into parts of about the same amount of IR text.
+   Part 0 also has every object and string of the module; the other parts declare the ones they name
+   (`(global ... (extern))`). Nothing else changes: a function keeps its linkage.
+3. Each part is compiled by `pathb-cc.rb --lto-ir=PART --ir-opt=none --lto-part=PREFIX`, all at once, and `ld -r` joins the
+   objects in order.
+
+Three things make a part differ from a module:
+
+- **Internal names that cross a cut.** A `(static)` function or object, or a string, that another part names is a local
+  symbol of its part's object. `objcopy --globalize-symbols` makes it global for the join and `--localize-symbols` makes it
+  local again in the joined object, so the link sees what it would see of the whole module (the test compares the
+  program's external symbols).
+- **Pruning.** The emitter drops a definition nothing in its module reaches, and a definition that only another part names
+  looks like one. The parts are emitted with `pathb-ssa-build --no-prune`; the IR passes have pruned the module already.
+- **The nothrow analysis.** A call of a function from which no exception can leave needs no entry in the exception table,
+  and the emitter finds those functions over the module (`nothrow_callees`). A part alone knows nothing of a callee in
+  another part, and the tables grew by 41% (20,816 B to 29,448 B on the module below; listing only the noexcept functions
+  of the other parts brought back 1,452 B). So the parts exchange facts (`pathb-ssa-build --nothrow-exchange=PREFIX`):
+  after its SSA stage each part writes, for each of its functions, whether an exception may leave it whatever it calls
+  and which functions it calls, and waits; the link step computes the fixed point over all the parts and answers each
+  with the functions that let nothing out. The result is the whole module's analysis: the functions have the same sizes
+  as in the whole compile and the tables are the same size.
+
+There are more parts than processors (three times as many, at most 16; `NFCXX_LTO_PARTITIONS=N`, 0 for none;
+`NFCXX_LTO_JOBS` for the processors), all started at once, because every part must reach the exchange before any goes on,
+and because a part's time grows faster than its size. A module is not cut when its parts would have less than 200 KB of IR
+text each, with one processor, with the sanitizers, the profilers or `--emitter=mruby` (their code is not per function),
+and when a part does not compile: then the module is compiled whole, as before.
+
+On the module of the measurements below (16.8 MB of IR after the passes, 12 parts, 4 processors) the code generation
+goes from 21 s to 7.3 s and the link from 39.8 s to 30.3 s, measured together on a busier machine than the table's. What
+bounds it is one function, `main` with everything inlined into it, 3.6 MB of IR text. The program is 248 bytes larger
+(0.07%: padding between the parts, and one constant cell per part where the module had one), with the same external
+symbols and the same output.
+
+## The gcc backend
+
+With `--backend=gcc` (and for a program that Path B does not build, which the driver builds again with gcc) `-flto` is
+gcc's link-time optimization of EDG's generated C. `scripts/gcc-cc.rb`, the C compiler of that backend, reads `NFCXX_LTO`:
+
+- **Compile.** The usual compile runs first: it stops at the assembly, and `scripts/weak-symbols.rb` appends the `.weak`
+  directives (`docs/notes/multi-tu.md`). gcc's link-time step resolves symbols by what the intermediate code declares, not by
+  those directives, so two units' copies of a member that is strong in the C would be a duplicate definition. A second
+  compile therefore takes the C as EDG wrote it, with one `#pragma weak NAME` in front for every name that got a `.weak`
+  directive, and `-flto -ffat-lto-objects`. Its assembly, with the directives again, is the object. The copy of the C
+  without the COMDAT functions' weak attribute (filter 6 of the script, which lets gcc inline them inside a unit) is not
+  used for it: at link time gcc knows which copy the link keeps and inlines a weak function itself.
+- **Link.** `-flto=auto` is added to the link. `-fno-lto` at the link adds gcc's `-fno-lto`, which takes the objects' own
+  code: gcc's linker plugin otherwise runs the step on any object that carries intermediate code, whatever the options.
+
+The objects are fat here too, so they link by a driver that knows nothing of this. Not for clang as the C compiler, and not
+on macOS (the weak attribute is what ld64 merges by).
+
+`nfcc` with the gcc backend compiles the C with gcc itself, so there the option is simply gcc's: a compile gets `-flto`
+(`-ffat-lto-objects` unless `-fno-fat-lto-objects` was given), a link `-flto=auto`, and `-fno-lto` at a link gcc's
+`-fno-lto`. They are added to the command as it runs (`NfccEffects#gcc_lto`), since the option loop keeps the harmless
+`-f` options away from gcc.
+
+`tests/multi-tu` (`main.cpp a.cpp b.cpp c.cpp`), gcc backend: `.text` 182,792 B plain, 180,976 B with `-flto`;
+`tests/multi-tu/run.sh` passes with `NFCXX_LTO=1 NFCXX_BACKEND=gcc`.
+
+## What is not done
+
+- **Other targets.** The IR travels in a section of an ELF object for x86-64 or for the 32-bit x86 target, and the link
+  step runs where a driver links with `cc`: the hosted links of nfcxx and nfcc and the `--freestanding` link. The 32-bit
+  target has no driver link (its programs are free-standing, linked by `ld`), so there the step is run on the linker's
+  own command, `scripts/pathb-lto.rb --dir=TMP -- ld -m elf_i386 -o prog rt.o a.o b.o`, which prints the command to run
+  (`tests/lto/run.sh`); its objects are always fat. Not done: MinGW (`--target=mingw64`: COFF objects, no driver link
+  either, and the harness has to be set up with MinGW installed), C-SKY (`scripts/nfcxx-csky.rb`, its own link, no
+  toolchain at hand) and Mach-O (no macOS host at hand). A compile for those stores no IR and says so only with
+  `NFCXX_LTO_VERBOSE=1`.
+- **`.cu` host units** store no IR: the host half of a CUDA unit is tied to its device image.
+- **Line numbers of inlined code.** With `-g`, the statements of a function inlined from another file carry no line of
+  their own. The IR has them (`(loc "FILE" LINE)`); the QBE fork's `dbgfile` is a directive between functions, so a
+  function has one file and the emitter drops the locations of any other (`asan_dbgloc` in `scripts/pathb-ssa-qbe.rb`).
+  The same holds inside one unit for code inlined from a header. It needs a `dbgloc` with a file in the fork (`3rd/qbe`).
+- **Partitions.** The merged module is one `pathb-cc.rb` run: its IR passes are serial, and only the e-graph pass of its SSA
+  stage runs on several cores.
+- **Partitions of the IR passes.** The inliner and the other passes run on the whole module in one process; only the code
+  generation after them is cut into parts ("Partitions" above).
+- **`-shared`.** A Path B link of a shared object merges its objects like a program's. A call of an exported function from
+  another unit of the library may then be inlined, so a definition that interposes it at load time does not reach that
+  call: what the inliner already does inside one unit.
+- The inliner's caps (`--max-growth`, `docs/notes/pathb-ir-passes.md`) are per module, so a merged module shares one budget.
+
+## Slim objects (`-fno-fat-lto-objects`)
+
+The front end is about a tenth of a unit's compile (0.7 s of 7.3 s for `tools/qbe-as/parse.cpp`), and with `-flto` the rest
+is done again at the link. `-fno-fat-lto-objects` (with `-flto`; `NFCXX_LTO_SLIM=1`, `pathb-cc.rb --lto-slim`) stops the
+compile after the front end. The object is then written by `scripts/pathb-lto-stub.rb`:
+
+- `.nfcxx.lto` as above, with `nfcxx-lto 1s` on its first line, and the vector helpers' section when the unit has any;
+- the unit's symbols and no code: each external definition is a label of the right kind (function, object, thread-local
+  object), global or weak, and each symbol the unit refers to and does not define is an undefined symbol (its address read
+  through the GOT, in code that never runs), weak where the unit declares it weak. Only what an external definition reaches
+  counts, as `--prune-unused` keeps it. The linker therefore answers the link step's questions (which archive members a
+  link takes, which files name which symbols) as it would for the compiled object, and `nm` and `ar` work on it;
+- an undefined reference to `__nfcxx_slim_object_link_with_flto`, which nothing defines: a link that does not take the
+  link-time step fails by that name instead of giving a program of empty functions. The step defines it for its own trace.
+
+At the link, a slim unit that joins a module is compiled with it. One that does not (no other unit with its options, a
+unit the merge leaves out, a merged module that does not compile) is compiled alone, several at a time. When a slim
+unit's IR does not compile, the link fails with the reason: there is no object to fall back to. That is the cost of the
+option: a unit that Path B refuses in its back end is found at the link, where the driver no longer builds the program
+again with gcc. `-ffat-lto-objects` is the default for a `-c` compile.
+
+A command that compiles and links (`nfcxx -flto a.cpp b.cpp -o prog`, the same with nfcc) makes its temporary objects slim
+without being asked, unless the command or the environment chose: nobody else sees them. There the cost above does not
+apply. When the link cannot generate a temporary's code, nfcxx does what it does when a compile fails (the program is
+built again with gcc, or the status ends the driver with `--backend=pathb`), and nfcc compiles the sources again as
+ordinary objects, where a refused unit takes the per-file fallback, and links those.
+
+Not slim, whatever the option: a compile that keeps its assembly (`-S`), and the units for which no IR is stored.
+
+## Measurements (2026-12-22, x86-64 Linux, 4 cores)
+
+`tools/qbe-as` (five C++ units, libstdc++ heavy), `-O2`. Every `-flto` program below is the same file, byte for byte, as
+the one of its column built any other way, and all of them write the same object for a 480 KB assembly file.
+
+| | plain | `-flto`, `NFCXX_LTO_INTERNALIZE=0` | `-flto` |
+| --- | ---: | ---: | ---: |
+| compile of the five units | 46 s | 46 s (the IR section adds about 80 KB per object) | 46 s |
+| the same, `-fno-fat-lto-objects` | | 6 s | 6 s |
+| link, Ruby 3.3 (no YJIT) | 0.3 s | 32 s | 47 s |
+| link, Ruby 4.0 with YJIT | | 19 s | 30 s |
+| `.text` of the program | 459,641 B | 389,281 B (-15.3%) | 379,805 B (-17.4%) |
+
+The size drops because each COMDAT function is compiled once for the whole program and the pruning sees every unit. The
+run time of this program on a small input does not change (8 to 9 ms either way). No larger program was measured.
+
+Internal definitions (4,148 here, 35 of them strong) make the link half as long again for 2.2% of the module's `.text`:
+every function with one call is then inlined whatever its size, and the functions that take them in are long (147,000 IR
+forms for the longest). Making only the 35 strong definitions internal was worse on both counts (larger than with none).
+The step is on by default for the size, and `NFCXX_LTO_INTERNALIZE=0` is the faster link.
+
+### Where the link's time went
+
+The first version of this link took 159 s on this machine (58 s with no internal definitions). Profiles (the wall time of
+each pass, then `stackprof` in wall mode on `scripts/pathb-ir-opt.rb`) gave, in the order they were fixed:
+
+| Found | Change | IR passes on the module with internal definitions |
+| --- | --- | ---: |
+| 73% of the passes in `--hoist-pure`'s analysis: its sets of written and read roots were Arrays joined with `\|` at every store and load, quadratic in a long function | Hashes, in the order of first insertion | 98 s to 52 s |
+| its per-function fixed point swept every form each round, registers first and stores after, 24 rounds for the longest function | a round reads only the lets and the statements that move an address, both in one sweep after the first round | to 40 s |
+| the analysis computed a state and a summary for every function, though a summary's readers use only its opaque flag unless that is false, and most functions are opaque by a call outside the module | an opaque function has its summary at once, with no state; the others compute their own roots once and are computed again only when a callee's summary changed (`hp_summaries`) | hoist-pure 12 s to 3 s |
+| the passes after the inliner ran on the callees it had copied into every caller (2,319 of 3,999 functions) | they are pruned before those passes too | |
+| three prunes walked every function for its names; the inliner walked each rewritten function for its largest id | names kept while a function is the same object; the id taken from the ids given out | to 25 s |
+| CRuby interprets all of it | YJIT where the Ruby has it (`RubyVM::YJIT.enable`, CRuby only) | 25 s to 12 s |
+
+(The first four rows were measured before the machine was replaced by a slower one and are scaled to it by the 1.5 that
+the unchanged script lost.) What is left in the passes is the inliner (about 60%: copying callees, and a walk of each
+function it visits per round), with no single hot spot. The passes write the same IR as before, byte for byte, for the two
+link-time modules and for the 356 IR files of `tests/pathb-ir`, `tests/pathb-ir-opt` and `tests/mruby/pathb-edge` under
+three sets of options. These changes are in every Path B compile, not only in a link.
+
+Outside the passes: the SSA stage of the merged module shares its e-graph pass out among forked workers
+(`scripts/pathb-ssa-parallel.rb`, `NFCXX_SSA_JOBS`; 13 s to 10.5 s, the same assembly), and the merge runs once, not
+twice, when every unit joins. A unit's compile stays serial: a build runs many of them at once.
+
+Where the Ruby has no YJIT, the IR passes of the merged module run as their native helper (the mrbbc build of
+`scripts/pathb-ir-opt.rb`, when it is built and fresh), for a module of up to 16 MiB of IR
+(`NFCXX_IR_OPT_MRBBC_LTO_MAX`): 16 s against 27 s under CRuby 3.3 on this module and 15 s under YJIT, the same IR, at
+1.2 GB of memory against 280 MB. That takes about 12 s off the link of the table's Ruby 3.3 row (measured later, on a
+busier machine: 44 to 49 s against 56 to 63 s).
+
+`tests/multi-tu` (`main.cpp a.cpp b.cpp c.cpp`): `.text` 74,529 B plain, 61,946 B with `-flto`; `tests/multi-tu/run.sh` passes
+with `NFCXX_LTO=1` in the environment.

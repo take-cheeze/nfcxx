@@ -18,6 +18,7 @@
 #include "mpy_lower.hpp"
 
 #include "../common/stack_slots.hpp"
+#include "../common/pathb_text.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -34,6 +35,8 @@
 namespace mpy {
 
 namespace {
+
+using pathb_text::ir_escape;
 
 // The opcode values, by name (bc0.h).
 unsigned opcode(const char *name) {
@@ -62,23 +65,6 @@ long long int_constant(const std::string &digits) {
     refused("an int constant out of the small-int range is not lowered yet");
   }
   return v;
-}
-
-std::string ir_escape(const std::string &s) {
-  std::string out;
-  char buf[8];
-  for (unsigned char ch : s) {
-    if (ch == '"' || ch == '\\') {
-      out += '\\';
-      out += static_cast<char>(ch);
-    } else if (ch >= 0x20 && ch < 0x7f) {
-      out += static_cast<char>(ch);
-    } else {
-      std::snprintf(buf, sizeof buf, "\\%03o", ch);
-      out += buf;
-    }
-  }
-  return out;
 }
 
 [[noreturn]] void refused(const std::string &what) { throw std::runtime_error("refused: " + what); }
