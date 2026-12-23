@@ -19364,8 +19364,20 @@ int mrbbc_world_start(MV *ret) {
   return 0;
 }
 
+static const char *core_method_list(const MClass *c, int inherited);
+/* Whether the value has no method of the name in CRuby either, for a name the runtime does not run by name: one that the
+ * lists of the value's core class (mrbbc_core_methods) and Object lack, or, for a class without a list, no builtin's name. A class is left out
+ * (Module's private methods, which a send reaches, are in no list), as is a host object. */
+static int core_lacks_method(const MV *recv, const char *name) {
+  MClass *c;
+  if (tag_of(recv) == MRBBC_CLS || tag_of(recv) == MRBBC_FOREIGN || object_method_name(name)) return 0;
+  c = class_of_value(recv);
+  if (c != NULL && c != object_cls() && core_method_list(c, 0) != NULL) return !core_public_method(c, name, 0);
+  return !builtin_name(name);
+}
+
 /* The call of a name that no program method of the receiver answers and no builtin the lowering runs: a top-level def
- * under public_send is private; a builtin name is refused; anything else is mruby's NoMethodError. */
+ * under public_send is private; a builtin name the value's class has is refused; anything else is mruby's NoMethodError. */
 static void send_fail(const MV *recv, const char *key, int pub) __attribute__((noreturn));
 
 static void send_fail(const MV *recv, const char *key, int pub) {
@@ -19374,7 +19386,7 @@ static void send_fail(const MV *recv, const char *key, int pub) {
     const MDef *d = find_def(object_cls()->defs, key, &buf);
     if (d != NULL && d->visibility != 0) visibility_error(recv, key, d->visibility);
   }
-  if (builtin_name(key)) {
+  if (builtin_name(key) && !core_lacks_method(recv, key)) {
     char msg[256];
     snprintf(msg, sizeof msg, "send of the builtin method '%s' is not lowered yet", key);
     mrbbc_raise("NotImplementedError", msg);
@@ -20649,7 +20661,17 @@ static const struct { const char *name; int code; } sym_methods[] = {
   {"message", MRBBC_M_MESSAGE}, {"split", MRBBC_M_SPLIT}, {"succ", MRBBC_M_SUCC}, {"next", MRBBC_M_NEXT},
   {"id2name", MRBBC_M_ID2NAME}, {"encoding", MRBBC_M_ENCODING}, {"to_r", MRBBC_M_TO_R},
   {"numerator", MRBBC_M_NUMERATOR}, {"denominator", MRBBC_M_DENOMINATOR},
-  {"singleton_class?", MRBBC_M_SINGLETON_CLASS_P}, {"peek", MRBBC_M_PEEK}, {"rewind", MRBBC_M_REWIND}, {"each", MRBBC_M_EACH}};
+  {"singleton_class?", MRBBC_M_SINGLETON_CLASS_P}, {"peek", MRBBC_M_PEEK}, {"rewind", MRBBC_M_REWIND}, {"each", MRBBC_M_EACH},
+  {"superclass", MRBBC_M_SUPERCLASS}, {"frozen?", MRBBC_M_FROZEN}, {"object_id", MRBBC_M_OBJECT_ID},
+  {"__id__", MRBBC_M_OBJECT_ID}, {"source", MRBBC_M_SOURCE}, {"captures", MRBBC_M_CAPTURES}, {"pre_match", MRBBC_M_PRE_MATCH},
+  {"post_match", MRBBC_M_POST_MATCH}, {"nonzero?", MRBBC_M_NONZERO_P}, {"entries", MRBBC_M_TO_A}, {"valid_encoding?", MRBBC_M_VALID_ENCODING_P},
+  {"ascii_only?", MRBBC_M_ASCII_ONLY_P}, {"~", MRBBC_M_INVERT}, {"infinite?", MRBBC_M_INFINITE_P}, {"nan?", MRBBC_M_NAN_P},
+  {"clear", MRBBC_M_CLEAR}, {"shift", MRBBC_M_SHIFT}, {"minmax", MRBBC_M_MINMAX}, {"+@", MRBBC_M_UPLUS},
+  {"each_index", MRBBC_M_EACH_INDEX}, {"ancestors", MRBBC_M_ANCESTORS}, {"invert", MRBBC_M_HASH_INVERT},
+  {"uniq!", MRBBC_M_UNIQ_BANG}, {"real", MRBBC_M_REAL}, {"imaginary", MRBBC_M_IMAG}, {"imag", MRBBC_M_IMAG},
+  {"conjugate", MRBBC_M_CONJ}, {"conj", MRBBC_M_CONJ}, {"arg", MRBBC_M_ARG}, {"angle", MRBBC_M_ARG},
+  {"phase", MRBBC_M_ARG}, {"abs2", MRBBC_M_ABS2}, {"rectangular", MRBBC_M_RECT}, {"rect", MRBBC_M_RECT},
+  {"polar", MRBBC_M_POLAR}, {"real?", MRBBC_M_REAL_P}, {"compare_by_identity", MRBBC_M_COMPARE_BY_IDENTITY}, {"sum", MRBBC_M_SUM}};
 /* the case mappings (a String's or a Symbol's) and the strips (a String's), mrbbc_str_mut by code */
 static const struct { const char *name; int which; } sym_case[] = {
   {"upcase", MRBBC_S_UPCASE}, {"downcase", MRBBC_S_DOWNCASE}, {"capitalize", MRBBC_S_CAPITALIZE},
@@ -20689,6 +20711,22 @@ int mrbbc_send1_dyn(MV *dst, const MV *recv, const MV *name, const MV *arg) {
       {"anybits?", MRBBC_S_ANYBITS}, {"allbits?", MRBBC_S_ALLBITS}, {"nobits?", MRBBC_S_NOBITS}};
   static const struct { const char *name; int which; } acc[] = {
       {"fetch", MRBBC_A_FETCH}, {"delete", MRBBC_A_DELETE}, {"[]", MRBBC_A_SLICE}, {"drop", MRBBC_A_DROP}};
+  /* the one-argument forms of mrbbc_send_more, mrbbc_send1_more and mrbbc_regex_send, and the builtins of one entry each
+   * (more and one_more are read by scripts/mrbbc-used-builtins.rb: a trimmed runtime keeps the names the program has) */
+  static const struct { const char *name; int which; } more[] = {
+      {"zip", MRBBC_X_ZIP}, {"dig", MRBBC_X_DIG}, {"values_at", MRBBC_X_VALUES_AT}, {"rotate", MRBBC_X_ROTATE},
+      {"at", MRBBC_X_AT}, {"grep", MRBBC_X_GREP}, {"grep_v", MRBBC_X_GREP_V}, {"intersect?", MRBBC_X_INTERSECT_P},
+      {"product", MRBBC_X_PRODUCT}, {"!~", MRBBC_X_NOT_MATCH}, {"except", MRBBC_X_EXCEPT}, {"slice", MRBBC_X_SLICE}};
+  static const struct { const char *name; int which; } one_more[] = {
+      {"delete_at", MRBBC_S1_DELETE_AT}, {"replace", MRBBC_S1_REPLACE}, {"cover?", MRBBC_S1_COVER}, {"div", MRBBC_S1_DIV},
+      {"pop", MRBBC_S1_POP_N}};
+  static const struct { const char *name; int which; } rx[] = {
+      {"=~", MRBBC_RX_MATCH_OP}, {"===", MRBBC_RX_EQQ}, {"match?", MRBBC_RX_MATCH_P}, {"match", MRBBC_RX_MATCH}};
+  static const struct { const char *name; void (*fn)(MV *, const MV *, const MV *); } direct[] = {
+      {"concat", mrbbc_concat}, {"merge", mrbbc_hash_merge}, {"update", mrbbc_hash_update}, {"merge!", mrbbc_hash_merge_bang},
+      {"divmod", mrbbc_divmod}, {"first", mrbbc_ary_first}, {"last", mrbbc_ary_last}, {"split", mrbbc_str_split},
+      {"scan", mrbbc_str_scan}, {"key", mrbbc_hash_key_of}, {"<<", mrbbc_append}, {"push", mrbbc_push},
+      {"append", mrbbc_push}, {"join", mrbbc_join}};
   char buf[256];
   const char *key = name_cstr(name, buf, sizeof buf);
   size_t t;
@@ -20714,6 +20752,26 @@ int mrbbc_send1_dyn(MV *dst, const MV *recv, const MV *name, const MV *arg) {
       mrbbc_acc_fn(dst, recv, arg, 1, acc[t].which);
       goto done;
     }
+  for (t = 0; t < sizeof more / sizeof more[0]; t++)
+    if (strcmp(key, more[t].name) == 0) {
+      mrbbc_send_more(dst, recv, arg, 1, more[t].which);
+      goto done;
+    }
+  for (t = 0; t < sizeof one_more / sizeof one_more[0]; t++)
+    if (strcmp(key, one_more[t].name) == 0) {
+      mrbbc_send1_more(dst, recv, arg, one_more[t].which);
+      goto done;
+    }
+  for (t = 0; t < sizeof rx / sizeof rx[0]; t++)
+    if (strcmp(key, rx[t].name) == 0) {
+      mrbbc_regex_send(dst, recv, arg, rx[t].which);
+      goto done;
+    }
+  for (t = 0; t < sizeof direct / sizeof direct[0]; t++)
+    if (strcmp(key, direct[t].name) == 0) {
+      direct[t].fn(dst, recv, arg);
+      goto done;
+    }
   if ((strcmp(key, "include") == 0 || strcmp(key, "extend") == 0 || strcmp(key, "prepend") == 0) && !static_mixins &&
       (tag_of(recv) == MRBBC_CLS || (tag_of(recv) == MRBBC_OBJ && key[0] == 'e'))) {
     /* mod.send(:include, M), send(:extend, M) and send(:prepend, M) of a name known at run time (concurrent-ruby's ReInclude) */
@@ -20729,9 +20787,6 @@ int mrbbc_send1_dyn(MV *dst, const MV *recv, const MV *name, const MV *arg) {
   else if (strcmp(key, "is_a?") == 0 || strcmp(key, "kind_of?") == 0) mrbbc_reflect(dst, recv, arg, MRBBC_R_IS_A);
   else if (strcmp(key, "instance_of?") == 0) mrbbc_reflect(dst, recv, arg, MRBBC_R_INSTANCE_OF);
   else if (strcmp(key, "respond_to?") == 0) mrbbc_respond_to(dst, recv, arg, arg, 1);
-  else if (strcmp(key, "<<") == 0) mrbbc_append(dst, recv, arg);
-  else if (strcmp(key, "push") == 0 || strcmp(key, "append") == 0) mrbbc_push(dst, recv, arg);
-  else if (strcmp(key, "join") == 0) mrbbc_join(dst, recv, arg);
   else if (strcmp(key, "key?") == 0 || strcmp(key, "has_key?") == 0 || strcmp(key, "member?") == 0) mrbbc_hash_has_key(dst, recv, arg);
   else if (strcmp(key, "start_with?") == 0 || strcmp(key, "end_with?") == 0) {
     MV argv[2];
@@ -20747,6 +20802,11 @@ int mrbbc_send1_dyn(MV *dst, const MV *recv, const MV *name, const MV *arg) {
   else if (strcmp(key, "any?") == 0) mrbbc_send1_more(dst, recv, arg, MRBBC_S1_ANY_P);
   else if (strcmp(key, "all?") == 0) mrbbc_send1_more(dst, recv, arg, MRBBC_S1_ALL_P);
   else if (strcmp(key, "none?") == 0) mrbbc_send1_more(dst, recv, arg, MRBBC_S1_NONE_P);
+  else if (strcmp(key, "eql?") == 0 || strcmp(key, "union") == 0 || strcmp(key, "difference") == 0 ||
+           strcmp(key, "intersection") == 0) {
+    MV nil = nil_value();
+    mrbbc_set_send(dst, roots, 1, &nil, persist_name(key));
+  }
   else {
     mrbbc_gc_leave(&frame);
     return 0;
@@ -21024,6 +21084,9 @@ static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) {
         return;
       }
     }
+    /* any other builtin of no argument, as a send of a run-time name finds it */
+    if (method < 0 && argc == 1 && name != NULL && mrbbc_send_zero_dyn(ret, &argv[1], sym)) return;
+    if (method < 0 && name != NULL && core_lacks_method(&argv[1], name)) no_method(name, &argv[1]);
     if (method < 0 || argc != 1) mrbbc_raise("NotImplementedError", "this Symbol block call is not lowered yet");
     mrbbc_send0(ret, &argv[1], method);
   }
@@ -39145,7 +39208,7 @@ static void sym_call2(MV *dst, const char *name, const MV *recv, const MV *arg) 
     mrbbc_sym(&sym, persist_name(name));
     if (mrbbc_send1_dyn(dst, recv, &sym, arg)) return;
   }
-  if (tag_of(recv) == MRBBC_OBJ) no_method(name, recv);
+  if (tag_of(recv) == MRBBC_OBJ || core_lacks_method(recv, name)) no_method(name, recv);
   snprintf(msg, sizeof msg, "inject of the method %.64s is not lowered yet", name);
   mrbbc_raise("NotImplementedError", msg);
 }

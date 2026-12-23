@@ -132,6 +132,11 @@ srcs.sort.each do |path|
         used[name] << 'MRBBC_M_CLONE' if fn == 'mrbbc_send_zero_dyn' && symbols.include?('clone')
         table = text[/sym_methods\[\] = \{(.*?)\};/m, 1] or abort "#{path}: no sym_methods table in yield_symbol"
         table.scan(/\{"([^"]+)", (MRBBC_M_\w+)\}/) { |n, c| used[name] << c if symbols.include?(n) }
+      elsif fn == 'mrbbc_send1_dyn' && code =~ /\A(\w+)\[t\]\.which\z/
+        # a by-name table of mrbbc_send1_dyn (a send, an inject or an alias of a name known at run time): the names the
+        # program has as symbols
+        table = text[/\b#{Regexp.last_match(1)}\[\] = \{(.*?)\};/m, 1] or abort "#{path}: no #{Regexp.last_match(1)} table in mrbbc_send1_dyn"
+        table.scan(/\{"([^"]+)", (MRBBC_\w+)\}/) { |n, c| used[name] << c if symbols.include?(n) }
       elsif FORWARDS.include?([name, fn, code])
         next
       else

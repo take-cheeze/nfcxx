@@ -4146,7 +4146,8 @@ are the block's outer locals.
 
 `BLKCALL` and the runtime's array iterators use `mrbbc_yield`; it invokes the module's `mrbbc_user_yield` dispatcher
 for a closure. Symbol blocks such as `map(&:first)` call a program-defined method or a supported zero-argument builtin
-on the first yielded argument. Other dynamic Symbol calls raise `NotImplementedError`. Lowered modules export
+on the first yielded argument. Other dynamic Symbol calls raise `NotImplementedError` (NoMethodError for a name the
+value's core class does not have). Lowered modules export
 both `mrbbc_user_call` and `mrbbc_user_yield`; regenerate saved IR when updating the runtime.
 
 Method objects: `method(:name)` (a self call of a program that does not define `method`) and `recv.method(:name)` (a Symbol
@@ -5030,8 +5031,10 @@ The block-taking builtins rpg-maker-clone's engine uses (CRuby's semantics):
   blockless `reduce(:sym)` and `reduce(init, :sym)` (`mrbbc_send_more`; the operator may be a String too). Without a start
   the first element is the start, and an empty receiver gives nil. A named method is the program's method of an instance,
   else a builtin operator (`+ - * / % ** & | ^ <=> < <= > >= == != >> <<`), else the builtin of one argument a send of a
-  run-time name finds (`mrbbc_send1_dyn`: `respond_to?`, `is_a?`, `key?`, `start_with?`, `drop`, ...;
-  `inject_builtin_name.rb`); another name raises NotImplementedError (NoMethodError for an instance of the program), and a
+  run-time name finds (`mrbbc_send1_dyn`: `respond_to?`, `is_a?`, `key?`, `start_with?`, `drop`, `concat`, `merge`,
+  `===`, `zip`, `divmod`, ...; `inject_builtin_name.rb`, `sym_name_builtins.rb`); another name raises NotImplementedError,
+  or NoMethodError where the value has no such method (an instance of the program, or a core value whose line of
+  `mrbbc_core_methods` lacks the name: `[1, 2].inject(:max)`; a send of a run-time name and a Symbol block likewise), and a
   start that is no Symbol or String is CRuby's TypeError. `reduce_forms.rb`, `rterr/reduce_not_symbol.rb`.
 - `find_index { |x| }` and `find_index(value)` of an Array, a Hash (its pairs) or an Integer Range (`mrbbc_find_index_blk`,
   `mrbbc_str_idx`); `index { }` and `index(value)` of an Array are lowered too. `reduce_forms.rb`.

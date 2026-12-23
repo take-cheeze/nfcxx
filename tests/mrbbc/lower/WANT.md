@@ -125,3 +125,4 @@ arity_error_messages, define_method_static, send_ic_counts and rterr/new_optiona
 kernel_lambda_strict is CRuby's run.
 enum_kept_collection is CRuby's run (the program defines StopIteration itself).
 core_method_lists is CRuby's run.
+sym_name_builtins is CRuby's run.
