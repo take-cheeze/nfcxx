@@ -32,7 +32,9 @@ of the text. The same way it gets the functions that make, copy, assign and dest
 declared at the start of the unit (`nfcxx_omp_prelude`).
 
 - `declare reduction` becomes two functions per type, `__nfcxx_omp_comb_OP` and `__nfcxx_omp_init_OP`, declared where the directive stands.
-  In C++ overload resolution picks one; in C the lowering picks it by the type.
+  In C++ overload resolution picks one; in C the lowering picks it by the type. One in a block is a local struct with the two as static
+  functions in C++, and in C a statement expression where the clause is.
+- In C++ `threadprivate` makes the variable `thread_local`, so each thread makes its object at the first use.
 - An item that is no variable of the function (a capture, a member, a structured binding) gets one in the lowering. While its private copy is
   in use, each expression of the program that means the object means the copy.
 - A parameter of a class with a copy constructor is the address of an object (`ir_omp_isref`), so it is treated as a reference.
@@ -70,10 +72,7 @@ backend, where the pragmas have no effect, and the message says so. `nfcc` gives
 - `reduction(task, ...)`, `reduction(inscan, ...)`, `depend(mutexinoutset: ...)`, and array sections in a clause that copies or reduces.
 - `cancel` where an object with a destructor is alive between it and the construct it ends.
 - A `task` or `taskloop` that takes a copy of an object of a class without naming it in `firstprivate`.
-- `firstprivate` on a task for what a lambda captured or a member: copy it to a local variable first.
 - `collapse` over class iterators or range-based loops, and `lastprivate` or `linear` of a class iterator.
-- `threadprivate` on a variable that is initialized or destroyed by code, or that is a member of a namespace or class.
-- `declare reduction` in a block or in a class template.
 
 ## Tests
 

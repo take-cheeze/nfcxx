@@ -423,6 +423,7 @@ typedef struct ir_omp_copy {
   const char *item;                /* its name in the clause */
   int cls;                         /* its class has operations of its own: the functions the front end instantiated do them */
   char *comb, *init;               /* the functions of a `declare reduction` */
+  an_expr_node_ptr combx, initx;   /* C: the statement expressions of one declared in a block */
   struct ir_omp_copy *prev;
 } ir_omp_copy;
 static ir_omp_copy *ir_omp_copies;     /* the variables that have a copy here, the most recent first */
@@ -460,7 +461,7 @@ static a_type_ptr ir_omp_elem(a_type_ptr t)
 static int ir_omp_is_cls(a_type_ptr e)
 {
   return !C_mode() && (e->kind == tk_struct || e->kind == tk_union || e->kind == tk_class) &&
-         (!is_trivially_copyable_type(e) || type_has_nontrivial_default_constructor(e));
+         (nfcxx_omp_class_marked(e, -1) >= 0 ? nfcxx_omp_class_marked(e, -1) : !is_trivially_copyable_type(e) || type_has_nontrivial_default_constructor(e));
 }
 
 /* Call the class's operation fn (dflt, copy, asgn, dtor) for item's object at dst, from the one at src. */
@@ -504,6 +505,14 @@ static ir_omp_object *ir_omp_object_of(a_variable_ptr v)
   return NULL;
 }
 
+/* The static variable whose address the constant e is, or NULL. */
+static a_variable_ptr ir_omp_address_of(an_expr_node_ptr e)
+{
+  a_constant_ptr c = e->kind == enk_constant ? e->variant.constant.ptr : NULL;
+  if (c == NULL || c->kind != ck_address || c->variant.address.kind != abk_variable || c->variant.address.offset != 0) return NULL;
+  return identical_types(skip_typerefs(skip_typerefs(e->type)->variant.pointer.type), skip_typerefs(c->variant.address.variant.variable->type)) ? c->variant.address.variant.variable : NULL;
+}
+
 static a_variable_ptr ir_omp_item(ir_omp_dir *o, int a, int b)
 {
   char *name = ir_omp_text(o, "", a, b);
@@ -512,6 +521,7 @@ static a_variable_ptr ir_omp_item(ir_omp_dir *o, int a, int b)
   ir_omp_object *x;
   a_type_ptr t;
   if (e == NULL) return b == a + 1 ? ir_omp_var(o->tok[a]) : NULL;
+  if (ir_omp_address_of(e) != NULL) return ir_omp_address_of(e);
   if (e->kind == enk_variable && (!ptr || ir_omp_isref(e->variant.variable.ptr))) return e->variant.variable.ptr;
   if (!ptr && e->kind == enk_operation && e->variant.operation.kind == (an_expr_operator_kind)eok_indirect && ir_operand(e, 0)->kind == enk_variable &&
       ir_omp_isref(ir_operand(e, 0)->variant.variable.ptr)) return ir_operand(e, 0)->variant.variable.ptr;     /* a reference */
@@ -649,6 +659,25 @@ static void ir_omp_combine(ir_omp_dir *o, const char *op, a_type_ptr t, char *ds
 
 static int ir_omp_builtin_op(const char *op) { return nfcxx_omp_op_name(op) != op || strcmp(op, "min") == 0 || strcmp(op, "max") == 0; }
 
+static an_expr_node_ptr ir_omp_block_expr(const char *key)
+{
+  an_expr_node_ptr e = ir_omp_hid_expr(key);
+  while (e != NULL && e->kind == enk_operation) e = ir_operand(e, 0);
+  return e != NULL && e->kind == enk_statement ? e : NULL;
+}
+
+/* Run e with its variables __nfcxx_omp_p and __nfcxx_omp_q at p and q. */
+static void ir_omp_block_run(an_expr_node_ptr e, const char *p, const char *q)
+{
+  a_statement_ptr s = e->variant.statement;
+  a_scope_ptr scope = s->variant.block.extra_info != NULL ? s->variant.block.extra_info->assoc_scope : NULL;
+  a_variable_ptr v;
+  for (v = scope != NULL ? scope->nonstatic_variables : NULL; v != NULL; v = v->next)
+    if (v->source_corresp.name != NULL && strncmp(v->source_corresp.name, "__nfcxx_omp_", 12) == 0)
+      ir_emit(ir_fmt("(store %s %s %s)", ir_valtext(v->type), ir_var_addr(v, v->type, 0).s, v->source_corresp.name[12] == 'p' ? p : q));
+  (void)ir_rval(e);
+}
+
 /* The functions of the program's own reduction c->op for type e, when it has one: in C++ the ones that overload resolution
    found, in C the ones for this type. */
 static void ir_omp_user_reduction(ir_omp_copy *c, a_type_ptr e)
@@ -663,6 +692,9 @@ static void ir_omp_user_reduction(ir_omp_copy *c, a_type_ptr e)
     return;
   }
   if (!nfcxx_omp_declared(c->op)) return;
+  c->combx = ir_omp_block_expr(ir_fmt("bcomb:%s:%s", c->op, c->item));
+  c->initx = ir_omp_block_expr(ir_fmt("binit:%s:%s", c->op, c->item));
+  if (c->combx != NULL) return;
   for (r = il_header.primary_scope->routines; r != NULL; r = r->next) {
     const char *n = r->source_corresp.name, *op = nfcxx_omp_op_name(c->op);
     int comb;
@@ -680,7 +712,10 @@ static void ir_omp_user_reduction(ir_omp_copy *c, a_type_ptr e)
 /* One element: the copy from its start, or into the original. */
 static void ir_omp_reduce_one(ir_omp_dir *o, ir_omp_copy *c, a_type_ptr e, int combine, char *orig, char *copy)
 {
-  if (c->comb != NULL && c->init != NULL) {
+  if (c->combx != NULL && c->initx != NULL) {
+    if (combine) ir_omp_block_run(c->combx, orig, copy);
+    else ir_omp_block_run(c->initx, copy, orig);
+  } else if (c->comb != NULL && c->init != NULL) {
     if (combine) ir_emit(ir_fmt("(eval (call void %s %s %s))", c->comb, orig, copy));
     else ir_emit(ir_fmt("(eval (call void %s %s %s))", c->init, C_mode() ? copy : ir_let("(ptr void)", ir_fmt("(offset %s 0)", copy)), orig));
   } else if (combine) ir_omp_combine(o, c->op, e, orig, copy);
@@ -719,6 +754,8 @@ static void ir_omp_call(const char *name, const char *args)
   ir_emit(ir_fmt("(eval (call void &\"%s\"%s%s))", name, args[0] != '\0' ? " " : "", args));
 }
 
+static char *ir_omp_item_text;           /* of the variable that ir_omp_next_var found last: the front end's functions for it are named so */
+
 /* The variables in the list of tokens [a, b), one by one: NULL at the end or when it is refused. */
 static a_variable_ptr ir_omp_next_var(ir_omp_dir *o, int *a, int b)
 {
@@ -727,6 +764,7 @@ static a_variable_ptr ir_omp_next_var(ir_omp_dir *o, int *a, int b)
   if (o->bad || *a >= b) return NULL;
   for (e = *a; e < b && (depth > 0 || strcmp(o->tok[e], ",") != 0); e++) depth += strchr("([", o->tok[e][0]) != NULL ? 1 : strchr(")]", o->tok[e][0]) != NULL ? -1 : 0;
   v = ir_omp_item(o, *a, e);
+  ir_omp_item_text = ir_omp_text(o, "", *a, e);
   if (v == NULL && e > *a + 1) ir_omp_refuse(o, "an item of a clause's list that is not the name of a variable");
   else if (v == NULL) ir_omp_refuse(o, ir_fmt("`%s` is not a variable of the function or the file", o->tok[*a]));
   *a = e + 1;
@@ -782,6 +820,7 @@ static void ir_omp_data(ir_omp_dir *o, const char *which, ir_omp_copy *mark)
       fresh = n == NULL;
       if (n == NULL) n = ir_omp_privatize(o, v, what);
       if (n == NULL) return;
+      n->item = ir_omp_item_text;
       if (fresh && n->cls && (what == IR_OMP_PRIVATE || what == IR_OMP_LAST)) ir_omp_class_op(o, "dflt", n->item, n->copy, NULL);
       if (what == IR_OMP_LAST && m == mark && (m = ir_omp_first_of(v, n)) != NULL) {
         /* parallel for firstprivate(x) lastprivate(x): starts as the thread's copy, ends in the program's x */
@@ -799,8 +838,8 @@ static void ir_omp_data(ir_omp_dir *o, const char *which, ir_omp_copy *mark)
         a_type_ptr e = ir_omp_elem(n->t);
         n->op = op;
         ir_omp_user_reduction(n, e);
-        if (n->comb == NULL && !ir_omp_builtin_op(op)) { ir_omp_refuse(o, ir_fmt("no `declare reduction(%s ...)` for the type of `%s`", op, n->item)); return; }
-        if (n->comb == NULL && !ir_is_integer(e) && !ir_is_float(e) && !ir_is_fobj(e)) { ir_omp_refuse(o, ir_fmt("reduction of `%s`, which is not arithmetic", v->source_corresp.name)); return; }
+        if (n->comb == NULL && n->combx == NULL && !ir_omp_builtin_op(op)) { ir_omp_refuse(o, ir_fmt("no `declare reduction(%s ...)` for the type of `%s`", op, n->item)); return; }
+        if (n->comb == NULL && n->combx == NULL && !ir_is_integer(e) && !ir_is_float(e) && !ir_is_fobj(e)) { ir_omp_refuse(o, ir_fmt("reduction of `%s`, which is not arithmetic", v->source_corresp.name)); return; }
         ir_omp_reduce(o, n, 0);
       }
     }
@@ -913,6 +952,39 @@ static int ir_omp_declared_target(a_variable_ptr v)
   return 1;
 }
 
+/* The items of a task's `firstprivate`, and their names: what the program wrote. Found before the task's code, where an object that is no
+   variable of the function has its address. */
+#define IR_OMP_FIRSTS 128
+typedef struct ir_omp_firsts { a_variable_ptr v[IR_OMP_FIRSTS]; char *item[IR_OMP_FIRSTS]; int n; } ir_omp_firsts;
+static ir_omp_firsts *ir_omp_first;
+
+static int ir_omp_first_index(a_variable_ptr v)
+{
+  int i;
+  for (i = 0; ir_omp_first != NULL && i < ir_omp_first->n; i++) if (ir_omp_first->v[i] == v) return i;
+  return -1;
+}
+
+static void ir_omp_find_firsts(ir_omp_dir *o, ir_omp_firsts *f)
+{
+  int i;
+  f->n = 0;
+  for (i = 0; i < o->ncl && !o->bad; i++) {
+    int a = o->cl[i].a;
+    a_variable_ptr v;
+    if (strcmp(o->cl[i].name, "firstprivate") != 0) continue;
+    while ((v = ir_omp_next_var(o, &a, o->cl[i].b)) != NULL) {
+      if (f->n == IR_OMP_FIRSTS) { ir_omp_refuse(o, "too many items in `firstprivate`"); return; }
+      if (ir_omp_object_of(v) != NULL) {
+        char *op = (char *)ir_tab_find(&ir_slots, v), *pt = ir_fmt("(ptr %s)", ir_valtext(v->type));
+        ir_slots.e[ir_omp_slot_index(v)].op = ir_let(pt, ir_fmt("(bitcast %s %s)", pt, op));      /* a name of its own */
+      }
+      f->item[f->n] = ir_omp_item_text;
+      f->v[f->n++] = v;
+    }
+  }
+}
+
 enum { IR_OMP_TEAM = 0, IR_OMP_TASK = 1, IR_OMP_TARGET = 2 };    /* a parallel or teams construct; a task or taskloop; target */
 
 static void ir_omp_outer_var(ir_omp_dir *o, a_variable_ptr v, int level, int kind)
@@ -921,7 +993,7 @@ static void ir_omp_outer_var(ir_omp_dir *o, a_variable_ptr v, int level, int kin
   static const char *const mapped[] = { "map", "private", "firstprivate", "shared", "lastprivate", "reduction", "in_reduction", "linear", "is_device_ptr",
                                         "has_device_addr", "copyin", NULL };
   const char *op = ir_tab_find(&ir_slots, v), *mode = "shared", *cp = NULL;
-  int first = kind == IR_OMP_TASK && ir_omp_named(o, "firstprivate", v), isref = ir_omp_isref(v), copy = 0;
+  int fi = kind == IR_OMP_TASK ? ir_omp_first_index(v) : -1, first = fi >= 0, isref = ir_omp_isref(v), copy = 0;
   a_type_ptr rt = isref ? skip_typerefs(v->type)->variant.pointer.type : v->type, e = ir_omp_elem(rt);
   if (op == NULL && (first || kind == IR_OMP_TARGET) && var_has_static_or_thread_storage_duration(v)) op = ir_global_op(v);
   if (op == NULL || (op[0] != '$' && kind == IR_OMP_TEAM)) return;
@@ -938,7 +1010,7 @@ static void ir_omp_outer_var(ir_omp_dir *o, a_variable_ptr v, int level, int kin
            !(var_has_static_or_thread_storage_duration(v) && ir_omp_declared_target(v));
     if (op[0] != '$' && !copy) return;
   }
-  if (kind == IR_OMP_TASK && first && ir_omp_is_cls(e) && !v->is_vla && (cp = ir_omp_fn(ir_fmt("copy:%s", v->source_corresp.name))) != NULL) mode = isref ? "refobject" : "object";
+  if (kind == IR_OMP_TASK && first && ir_omp_is_cls(e) && !v->is_vla && (cp = ir_omp_fn(ir_fmt("copy:%s", ir_omp_first->item[fi]))) != NULL) mode = isref ? "refobject" : "object";
   else if (v->source_corresp.name != NULL && kind != IR_OMP_TEAM) {
     if (!copy) mode = isref ? "copy" : "shared";     /* a reference's own address may be gone when a task runs: it takes the reference */
     else if (!v->is_vla && !C_mode() && (e->kind == tk_struct || e->kind == tk_union || e->kind == tk_class) && !is_trivially_copyable_type(e)) mode = "nocopy";
@@ -974,7 +1046,7 @@ static void ir_omp_outer(ir_omp_dir *o, int kind)
   ir_omp_scope *r;
   ir_omp_copy *c;
   a_variable_ptr v;
-  int i, a;
+  int i;
   int task = kind == IR_OMP_TASK;
   ir_line(ir_depth, "(outer");
   for (r = ir_omp_scopes; r != NULL; r = r->prev) {
@@ -985,10 +1057,9 @@ static void ir_omp_outer(ir_omp_dir *o, int kind)
   /* objects of static storage with a copy here, or that the task takes a copy of */
   for (c = ir_omp_copies; c != NULL; c = c->prev)
     if (var_has_static_or_thread_storage_duration(c->var) && ir_omp_copy_of(c->var) == c) ir_omp_outer_var(o, c->var, 0, kind);
-  for (i = 0; task && i < o->ncl; i++) {
-    if (strcmp(o->cl[i].name, "firstprivate") != 0) continue;
-    for (a = o->cl[i].a; a < o->cl[i].b; a++)
-      if ((v = ir_omp_var(o->tok[a])) != NULL && var_has_static_or_thread_storage_duration(v) && ir_omp_copy_of(v) == NULL) ir_omp_outer_var(o, v, 0, kind);
+  for (i = 0; task && i < ir_omp_first->n; i++) {
+    v = ir_omp_first->v[i];
+    if (ir_omp_object_of(v) != NULL || (var_has_static_or_thread_storage_duration(v) && ir_omp_copy_of(v) == NULL)) ir_omp_outer_var(o, v, 0, kind);
   }
   if (kind == IR_OMP_TARGET) ir_omp_outer_statics(o, il_header.primary_scope);
   ir_close(1);
@@ -1999,18 +2070,37 @@ static int ir_omp_copyin(ir_omp_dir *o, char **from, int inside)
   for (i = 0; i < o->ncl && !o->bad; i++) {
     int a = o->cl[i].a;
     if (strcmp(o->cl[i].name, "copyin") != 0) continue;
-    while ((v = ir_omp_next_var(o, &a, o->cl[i].b)) != NULL) {
-      a_type_ptr e = ir_omp_elem(v->type);
-      if (k == IR_OMP_COPYIN || !(v->decl_modifiers & DM_THREAD) || ir_omp_isref(v)) { ir_omp_refuse(o, ir_fmt("`copyin(%s)`, which is not threadprivate", v->source_corresp.name)); return 0; }
-      if (!inside) from[k] = ir_let("unsigned_long", ir_fmt("(p2i unsigned_long %s)", ir_var_addr(v, v->type, 0).s));
+    while (a < o->cl[i].b) {
+      char *item, *mine, *pt;
+      an_expr_node_ptr at;
+      a_type_ptr t;
+      int e;
+      for (e = a; e < o->cl[i].b && strcmp(o->tok[e], ",") != 0; e++) ;
+      item = ir_omp_text(o, "", a, e);
+      /* C++: the address as the program's code gets it: a thread's object is made at its first use */
+      at = ir_omp_hid_expr(ir_fmt("C:%s", item));
+      if (k == IR_OMP_COPYIN || (at == NULL && ((v = ir_omp_next_var(o, &a, o->cl[i].b)) == NULL || !ir_var_is_thread(v) || ir_omp_isref(v)))) {
+        ir_omp_refuse(o, ir_fmt("`copyin(%s)`, which is not threadprivate", item));
+        return 0;
+      }
+      a = e + 1;
+      if (at != NULL) {
+        while (at->kind == enk_operation && at->variant.operation.kind == (an_expr_operator_kind)eok_cast && ir_is_void(at->type)) at = ir_operand(at, 0);
+        t = skip_typerefs(at->type)->variant.pointer.type;
+        mine = ir_omp_hid_value(at).s;
+      } else {
+        t = v->type;
+        mine = ir_var_addr(v, t, 0).s;
+      }
+      pt = ir_fmt("(ptr %s)", ir_valtext(t));
+      if (!inside) from[k] = ir_let("unsigned_long", ir_fmt("(p2i unsigned_long %s)", mine));
       else {
-        char *mine = ir_var_addr(v, v->type, 0).s, *pt = ir_fmt("(ptr %s)", ir_valtext(v->type));
         d = ir_depth;
         ir_line(d, ir_fmt("(if %s", ir_let("bool", ir_fmt("(ne unsigned_long %s %s)", ir_let("unsigned_long", ir_fmt("(p2i unsigned_long %s)", mine)), from[k]))));
         ir_line(d + 1, "(then");
         ir_depth = d + 2;
-        if (ir_omp_is_cls(e)) ir_omp_class_op(o, "asgn", v->source_corresp.name, mine, ir_let(pt, ir_fmt("(i2p %s %s)", pt, from[k])));
-        else ir_omp_assign(v->type, mine, ir_let(pt, ir_fmt("(i2p %s %s)", pt, from[k])));
+        if (ir_omp_is_cls(ir_omp_elem(t))) ir_omp_class_op(o, "asgn", item, mine, ir_let(pt, ir_fmt("(i2p %s %s)", pt, from[k])));
+        else ir_omp_assign(t, mine, ir_let(pt, ir_fmt("(i2p %s %s)", pt, from[k])));
         ir_close(2);
         ir_depth = d;
       }
@@ -2154,6 +2244,7 @@ static void ir_omp_task(ir_omp_dir *o, a_statement_ptr s, a_pragma_ptr *p, int n
   ir_omp_loop l[IR_OMP_COLLAPSE];
   ir_omp_ctx ctx;
   ir_omp_out out;
+  ir_omp_firsts firsts;
   (void)ir_omp_if(o, loop ? "taskloop" : "task", &ifc);
   dep = ir_omp_depend(o);
   flags = (ir_omp_find(o, "untied") != NULL ? 1 : 0) | (ir_omp_find(o, "mergeable") != NULL ? 4 : 0) | (dep != NULL ? 8 : 0);
@@ -2189,6 +2280,7 @@ static void ir_omp_task(ir_omp_dir *o, a_statement_ptr s, a_pragma_ptr *p, int n
     ir_omp_drop(mark);               /* the tasks have the copies of the loops' variables */
     range = ir_omp_longs("omp.range", 2);
   }
+  ir_omp_find_firsts(o, &firsts);
   if (o->bad) { ir_omp_leave(scopes); return; }
   if (loop) args = ir_fmt("%s %s %s %s %s", fl, num, prio, ir_cv("long", total), range);
   else args = ir_fmt("%s %s %s %s", ifc, fl, dep != NULL ? dep : "(null (ptr void))", prio);
@@ -2197,28 +2289,25 @@ static void ir_omp_task(ir_omp_dir *o, a_statement_ptr s, a_pragma_ptr *p, int n
   ir_omp_push(&ctx, IR_OMP_C_TASKGROUP);
   if (loop) for (i = 0; i < nl; i++) (void)ir_omp_privatize(o, l[i].var, IR_OMP_PRIVATE);
   /* firstprivate(x): x's value is in the task's data (ir_omp_outer), and x is a private variable to what is inside */
-  for (i = 0; i < o->ncl && !o->bad; i++) {
-    int a = o->cl[i].a;
-    a_variable_ptr v;
-    if (strcmp(o->cl[i].name, "firstprivate") != 0) continue;
-    while ((v = ir_omp_next_var(o, &a, o->cl[i].b)) != NULL) {
-      if ((c = (ir_omp_copy *)calloc(1, sizeof *c)) == NULL) abort();
-      c->var = v;
-      c->slot = ir_omp_slot_index(v);
-      c->old = c->orig = c->copy = ir_slots.e[c->slot].op;
-      c->t = v->type;
-      if (ir_omp_isref(v)) {
-        c->t = skip_typerefs(v->type)->variant.pointer.type;
-        c->orig = c->copy = ir_load(ir_mk_addr(c->old, v->type, 0)).s;
-      }
-      c->what = IR_OMP_FIRST;
-      c->item = v->source_corresp.name;
-      c->cls = ir_omp_is_cls(ir_omp_elem(c->t));
-      if (ir_omp_object_of(v) != NULL) { ir_omp_refuse(o, ir_fmt("`firstprivate(%s)`, which is not a variable of the function: copy it to one first", c->item)); break; }
-      c->level = ir_omp_level;
-      c->prev = ir_omp_copies;
-      ir_omp_copies = c;
+  for (i = 0; i < firsts.n; i++) {
+    a_variable_ptr v = firsts.v[i];
+    ir_omp_object *x = ir_omp_object_of(v);
+    if ((c = (ir_omp_copy *)calloc(1, sizeof *c)) == NULL) abort();
+    c->var = v;
+    c->slot = ir_omp_slot_index(v);
+    c->old = c->orig = c->copy = ir_slots.e[c->slot].op;
+    c->t = v->type;
+    if (ir_omp_isref(v)) {
+      c->t = skip_typerefs(v->type)->variant.pointer.type;
+      c->orig = c->copy = ir_load(ir_mk_addr(c->old, v->type, 0)).s;
     }
+    c->what = IR_OMP_FIRST;
+    c->item = firsts.item[i];
+    c->cls = ir_omp_is_cls(ir_omp_elem(c->t));
+    if (x != NULL) { x->on++; ir_omp_nobj++; }
+    c->level = ir_omp_level;
+    c->prev = ir_omp_copies;
+    ir_omp_copies = c;
   }
   if (!o->bad) ir_omp_data(o, loop ? "|private|lastprivate|reduction|in_reduction|" : "|private|in_reduction|", mark);
   if (!o->bad && !loop) ir_omp_plain(s, p, n, d + 2);
@@ -2241,13 +2330,16 @@ static void ir_omp_task(ir_omp_dir *o, a_statement_ptr s, a_pragma_ptr *p, int n
   ir_omp_drop(mark);
   ir_omp_leave(scopes);
   ir_omp_in_teams = teams;
+  ir_omp_first = &firsts;
   ir_omp_shut(o, &out, IR_OMP_TASK);
+  ir_omp_first = NULL;
 }
 
 /* single copyprivate(LIST): the others copy from the thread that ran the statement. */
 static void ir_omp_copyprivate(ir_omp_dir *o, a_statement_ptr s, a_pragma_ptr *p, int n)
 {
   a_variable_ptr v[64];
+  char *item[64];
   ir_omp_copy *mark = ir_omp_copies;
   char *got, *list;
   int i, k = 0, d = ir_depth;
@@ -2257,7 +2349,7 @@ static void ir_omp_copyprivate(ir_omp_dir *o, a_statement_ptr s, a_pragma_ptr *p
     if (strcmp(o->cl[i].name, "copyprivate") != 0) continue;
     while ((x = ir_omp_next_var(o, &a, o->cl[i].b)) != NULL) {
       if (k == 64) ir_omp_refuse(o, "too many items in `copyprivate`");
-      else v[k++] = x;
+      else { item[k] = ir_omp_item_text; v[k++] = x; }
     }
   }
   if (ir_omp_find(o, "nowait") != NULL) ir_omp_refuse(o, "`copyprivate` together with `nowait`");
@@ -2283,7 +2375,7 @@ static void ir_omp_copyprivate(ir_omp_dir *o, a_statement_ptr s, a_pragma_ptr *p
         char *at = ir_let("(ptr long)", ir_fmt("(i2p (ptr long) %s)", ir_o2("wadd", "unsigned_long", got, ir_fmt("(const unsigned_long %d)", 8 * j))));
         char *pt = ir_fmt("(ptr %s)", ir_valtext(t));
         at = ir_let(pt, ir_fmt("(i2p %s %s)", pt, ir_let("long", ir_fmt("(load long %s)", at))));
-        if (ir_omp_is_cls(ir_omp_elem(t))) ir_omp_class_op(o, "asgn", v[j]->source_corresp.name, a, at);
+        if (ir_omp_is_cls(ir_omp_elem(t))) ir_omp_class_op(o, "asgn", item[j], a, at);
         else ir_omp_assign(t, a, at);
       }
     }
@@ -2448,6 +2540,7 @@ static void ir_omp_dir_do(ir_omp_dir *o, a_statement_ptr s, a_pragma_ptr *p, int
   const char *name = o->name, *rest;
   int i, d = ir_depth, across;
 #define IS(w) (strcmp(name, w) == 0)
+  if (IS("declare")) { ir_omp_plain(s, p, n, d); return; }      /* a reduction of the block: the front end has declared it */
   across = IS("ordered") && (ir_omp_find(o, "depend") != NULL || ir_omp_find(o, "doacross") != NULL);
   if (IS("barrier") || IS("taskwait") || IS("taskyield") || IS("flush") || IS("nothing") || IS("threadprivate") || across || strncmp(name, "cancel", 6) == 0 ||
       IS("target update") || IS("target enter data") || IS("target exit data")) {   /* stand-alone: before the statement */
@@ -2639,6 +2732,7 @@ static int ir_omp_stmt(a_statement_ptr s, int d)
 /* threadprivate(LIST), anywhere in the file: the variables have thread storage, as gcc gives them. Before any variable is printed. */
 static int ir_omp_make_threadprivate(ir_omp_dir *o, a_variable_ptr v)
 {
+  if (v->is_thread_local) return 1;      /* C++: the front end did it (nfcxx_omp_thread_vars) */
   if (!C_mode() && (v->init_kind == initk_dynamic || (ir_is_class_type(ir_omp_elem(v->type)) && !is_trivially_copyable_type(ir_omp_elem(v->type))))) {
     ir_omp_refuse(o, ir_fmt("`%s` is initialized or destroyed by code", v->source_corresp.name));
     return 0;
@@ -2660,10 +2754,10 @@ static void ir_omp_module(void)
     ir_omp_dir *o = ir_omp_parse(t->text, 0);
     if (strcmp(o->name, "cancel parallel") == 0) ir_omp_cancels = 1;
     ir_omp_clause *c = ir_omp_find(o, "()");
+    char *parts[4];
     int a;
-    if (t->block) ir_omp_refuse(o, t->block == 1 ? "a reduction declared in a block" : "a reduction declared in a class template");
     if (t->passed && !t->bound) ir_omp_refuse(o, "it is not before a statement or a declaration");
-    if (strcmp(o->name, "declare") == 0 && nfcxx_omp_reduction_text(t->text, C_mode()) == NULL && ir_omp_find(o, "reduction") != NULL) ir_omp_refuse(o, "a reduction with a syntax that is not understood");
+    if (strcmp(o->name, "declare") == 0 && !nfcxx_omp_reduction_parts(t->text, &parts[0], &parts[1], &parts[2], &parts[3]) && ir_omp_find(o, "reduction") != NULL) ir_omp_refuse(o, "a reduction with a syntax that is not understood");
     if (strcmp(o->name, "declare") == 0 && ir_omp_find(o, "mapper") != NULL) ir_omp_refuse(o, "a mapper of the program's own");
     if (strcmp(o->name, "threadprivate") != 0 || c == NULL || t->local) continue;
     for (a = c->a; a < c->b; a += 2) {

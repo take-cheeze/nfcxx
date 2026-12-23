@@ -23,7 +23,7 @@ inline int nfcxx_openmp_on(void)
 typedef struct nfcxx_omp_text {
   unsigned long seq, column;
   char *text;
-  int passed, bound, block;        /* block: a `declare reduction` in a block (1) or a class template (2) */
+  int passed, bound;
   int local;        /* local: a threadprivate in a function (its variables: the hidden statements T:ITEM) */
   struct nfcxx_omp_text *next;
 } nfcxx_omp_text;
@@ -64,11 +64,43 @@ inline int nfcxx_omp_names(const char *id, size_t len)
   return 0;
 }
 
+/* The variables that a `threadprivate` made thread_local. add: this is one. */
+inline int nfcxx_omp_thread_marked(const void *var, int add)
+{
+  static const void **list;
+  static size_t n, cap;
+  size_t i;
+  for (i = 0; i < n; i++) if (list[i] == var) return 1;
+  if (!add) return 0;
+  if (n == cap) {
+    cap = 2 * cap + 16;
+    list = (const void **)realloc((void *)list, cap * sizeof *list);
+    if (list == NULL) abort();
+  }
+  list[n++] = var;
+  return 1;
+}
+
+/* Has a class a constructor, destructor or copy operation of its own? add: 0 or 1 for this one; -1: look it up (-1: not known). Recorded
+   while its symbols are there: those made in a function are gone when the back end runs. */
+inline int nfcxx_omp_class_marked(const void *type, int add)
+{
+  struct mark { const void *type; int cls; struct mark *next; };
+  static struct mark *table[256];
+  struct mark **m = &table[((size_t)type >> 4) % 256];
+  for (; *m != NULL; m = &(*m)->next) if ((*m)->type == type) return (*m)->cls;
+  if (add < 0) return -1;
+  *m = (struct mark *)calloc(1, sizeof **m);
+  if (*m == NULL) abort();
+  (*m)->type = type;
+  return (*m)->cls = add;
+}
+
 /* Statements that the front end puts before a construct for its clauses: `EXPR;`, scanned like the program's own code, so that
    names, templates, lambda captures and overloads mean what they do there. be/nfcxx_omp.h does not run them where they stand: it
    looks one up by its key when it lowers the clause. Keys (the text without spaces):
      E:EXPR            the value of an expression in a clause, (long)(EXPR); I:EXPR: of an if or final, 0 or 1
-     V:ITEM            the address of an item of a list; A:ITEM: of a depend clause
+     V:ITEM            the address of an item of a list; A:ITEM: of a depend clause; C:ITEM: of a thread_local variable in copyin
      dflt: copy: asgn: dtor:ITEM   a call of the helper that does this for the item's class (nfcxx_omp_prelude)
      comb:OP:ITEM init:OP:ITEM     calls of the functions made from a `declare reduction` */
 typedef struct nfcxx_omp_hidden {
@@ -188,7 +220,9 @@ inline char *nfcxx_omp_word(const char **p)
 
 /* ---- declare reduction ---- */
 
-typedef struct nfcxx_omp_op { char *name; struct nfcxx_omp_op *next; } nfcxx_omp_op;
+/* One declared in a block is found only while the block's scope is open. C++: owner is the local struct with its functions. C: line is
+   the directive, whose expressions are scanned where they are used (nfcxx_omp_block_reduction). */
+typedef struct nfcxx_omp_op { char *name, *owner, *line; long scope; struct nfcxx_omp_op *next; } nfcxx_omp_op;
 inline nfcxx_omp_op **nfcxx_omp_ops(void)
 {
   static nfcxx_omp_op *list;
@@ -203,42 +237,64 @@ inline int nfcxx_omp_declared(const char *op)
   return 0;
 }
 
+/* The parts of `omp declare reduction(OP : TYPES : COMBINER) initializer(INIT)`: 1 when the line is one. *init: NULL without one. */
+inline int nfcxx_omp_reduction_parts(const char *p, char **op, char **types, char **comb, char **init)
+{
+  const char *q;
+  char *w;
+  *init = NULL;
+  if (strcmp(nfcxx_omp_word(&p), "omp") != 0 || strcmp(nfcxx_omp_word(&p), "declare") != 0 || strcmp(nfcxx_omp_word(&p), "reduction") != 0) return 0;
+  p += strspn(p, " \t");
+  if (*p++ != '(') return 0;
+  q = nfcxx_omp_upto(p, ":", 0); if (*q != ':') return 0;
+  *op = nfcxx_omp_key(nfcxx_omp_op_name(nfcxx_omp_key("", nfcxx_omp_trim(p, q))), "");
+  p = q + 1; q = nfcxx_omp_upto(p, ":", 1); if (*q != ':') return 0;
+  *types = nfcxx_omp_trim(p, q);
+  p = q + 1; q = nfcxx_omp_upto(p, "", 0); if (*q != ')') return 0;
+  *comb = nfcxx_omp_trim(p, q);
+  p = q + 1;
+  w = nfcxx_omp_word(&p);
+  if (strcmp(w, "initializer") == 0) {
+    p += strspn(p, " \t");
+    if (*p++ != '(') return 0;
+    q = nfcxx_omp_upto(p, "", 0); if (*q != ')') return 0;
+    *init = nfcxx_omp_trim(p, q);
+  } else if (w[0] != '\0') return 0;
+  return 1;
+}
+/* Is INIT `omp_priv = ...`, `omp_priv(...)` or `omp_priv{...}`, and not a call? */
+inline int nfcxx_omp_init_assigns(const char *init)
+{
+  const char *p;
+  if (init == NULL || strncmp(init, "omp_priv", 8) != 0) return 0;
+  p = init + 8 + strspn(init + 8, " \t");
+  return *p != '\0' && strchr("=({", *p) != NULL;
+}
+inline nfcxx_omp_op *nfcxx_omp_new_op(char *name, char *owner, const char *line, long scope)
+{
+  nfcxx_omp_op *o = (nfcxx_omp_op *)calloc(1, sizeof *o);
+  if (o == NULL) abort();
+  o->name = name;
+  o->owner = owner;
+  o->line = nfcxx_omp_cat(line, (char *)NULL);
+  o->scope = scope;
+  o->next = *nfcxx_omp_ops();
+  *nfcxx_omp_ops() = o;
+  return o;
+}
+
 /* `omp declare reduction(OP : TYPE, ... : COMBINER) initializer(...)` as functions of the program: the text of
    __nfcxx_omp_comb_OP(omp_out, omp_in) and __nfcxx_omp_init_OP(new object, omp_orig) for each type; or NULL for another line. In C, which
    has no overloads, the names end in a number, and be/nfcxx_omp.h finds the one for a type by its parameter. */
 inline char *nfcxx_omp_reduction_text(const char *line, int c)
 {
   static int serial;
-  const char *p = line, *q, *t;
-  char *w, *op, *types, *comb, *init = NULL, *out = nfcxx_omp_cat("", (char *)NULL);
-  nfcxx_omp_op *o;
-  w = nfcxx_omp_word(&p); if (strcmp(w, "omp") != 0) return NULL;
-  w = nfcxx_omp_word(&p); if (strcmp(w, "declare") != 0) return NULL;
-  w = nfcxx_omp_word(&p); if (strcmp(w, "reduction") != 0) return NULL;
-  p += strspn(p, " \t");
-  if (*p++ != '(') return NULL;
-  q = nfcxx_omp_upto(p, ":", 0); if (*q != ':') return NULL;
-  op = nfcxx_omp_key(nfcxx_omp_op_name(nfcxx_omp_key("", nfcxx_omp_trim(p, q))), "");
-  p = q + 1; q = nfcxx_omp_upto(p, ":", 1); if (*q != ':') return NULL;
-  types = nfcxx_omp_trim(p, q);
-  p = q + 1; q = nfcxx_omp_upto(p, "", 0); if (*q != ')') return NULL;
-  comb = nfcxx_omp_trim(p, q);
-  p = q + 1;
-  w = nfcxx_omp_word(&p);
-  if (strcmp(w, "initializer") == 0) {
-    p += strspn(p, " \t");
-    if (*p++ != '(') return NULL;
-    q = nfcxx_omp_upto(p, "", 0); if (*q != ')') return NULL;
-    init = nfcxx_omp_trim(p, q);
-  } else if (w[0] != '\0') return NULL;
-  o = (nfcxx_omp_op *)calloc(1, sizeof *o);
-  if (o == NULL) abort();
-  o->name = op;
-  o->next = *nfcxx_omp_ops();
-  *nfcxx_omp_ops() = o;
+  const char *q, *t;
+  char *op, *types, *comb, *init, *out = nfcxx_omp_cat("", (char *)NULL);
+  if (!nfcxx_omp_reduction_parts(line, &op, &types, &comb, &init)) return NULL;
   for (t = types; *t != '\0'; t = *q == ',' ? q + 1 : q) {
     char num[32] = "", *type, *set;
-    int assign = init != NULL && strncmp(init, "omp_priv", 8) == 0 && strspn(init + 8, " \t") < strlen(init + 8) && strchr("=({", init[8 + strspn(init + 8, " \t")]) != NULL;
+    int assign = nfcxx_omp_init_assigns(init);
     q = nfcxx_omp_upto(t, ",", 1);
     type = nfcxx_omp_trim(t, q);
     if (c) sprintf(num, "__%d", serial++);
@@ -263,31 +319,112 @@ inline char *nfcxx_omp_reduction_text(const char *line, int c)
 }
 #endif
 
+#ifdef NFCXX_OMP_CLASSES
+BEGIN_EDG_NAMESPACE
+static int nfcxx_omp_in_function(void)
+{
+  int n;
+  for (n = depth_scope_stack; n > 0; n--) if (scope_stack[n].kind == (a_scope_kind)sck_function) return 1;
+  return 0;
+}
+END_EDG_NAMESPACE
+#endif
+
 #ifdef NFCXX_OMP_PRAGMAS
 BEGIN_EDG_NAMESPACE
+/* The static variable that a name (x, N::x, ::x, S::x) means here, or NULL. */
+static a_variable_ptr nfcxx_omp_static_var(const char *name, a_source_position *pos)
+{
+  a_symbol_ptr sym = NULL;
+  int global = strncmp(name, "::", 2) == 0;
+  if (global) name += 2;
+  for (;;) {
+    a_symbol_locator loc;
+    const char *e = strstr(name, "::");
+    size_t n = e != NULL ? (size_t)(e - name) : strlen(name);
+    clear_locator(&loc, pos);
+    (void)find_symbol(nfcxx_omp_trim(name, name + n), n, &loc);
+    if (sym == NULL) sym = global ? file_scope_id_lookup(NULL, &loc, IDL_NO_OPTIONS) : normal_id_lookup(&loc, IDL_NO_OPTIONS);
+    else if (sym->kind == (a_symbol_kind)sk_namespace) sym = namespace_qualified_id_lookup(&loc, sym->variant.namespace_info.ptr, IDL_NO_OPTIONS);
+    else if (is_type_symbol(sym) && is_class_struct_union_type(type_symbol_type(sym))) sym = class_qualified_id_lookup(&loc, skip_typerefs(type_symbol_type(sym)), IDL_NO_OPTIONS);
+    else return NULL;
+    if (sym != NULL) reduce_projection_symbol_to_fundamental_symbol(sym);
+    if (sym == NULL) return NULL;
+    if (e == NULL) break;
+    name = e + 2;
+  }
+  if (!symbol_is(sym, sk_variable) && !symbol_is(sym, sk_static_data_member)) return NULL;
+  return variable_for_symbol(sym);
+}
+
+/* C++: `threadprivate(LIST)` outside of a function makes the variables thread_local: an object of a class is then made by each thread
+   at its first use. (In C, and for a name not found here, be/nfcxx_omp.h does it, or says why not.) */
+static void nfcxx_omp_thread_vars(a_pending_pragma *ppp)
+{
+  const char *p = ppp->pragma_text, *e;
+  int all = 1;
+  if (C_mode() || strcmp(nfcxx_omp_word(&p), "omp") != 0 || strcmp(nfcxx_omp_word(&p), "threadprivate") != 0) return;
+  if (*(p += strspn(p, " \t")) != '(') return;
+  for (p++; *p != '\0' && *p != ')'; p = *e == ',' ? e + 1 : e) {
+    a_variable_ptr v;
+    e = nfcxx_omp_upto(p, ",", 0);
+    v = nfcxx_omp_static_var(nfcxx_omp_key("", nfcxx_omp_trim(p, e)), &ppp->id_position);
+    if (v != NULL && var_has_static_or_thread_storage_duration(v)) { v->is_thread_local = TRUE; (void)nfcxx_omp_thread_marked(v, 1); }
+    else all = 0;
+  }
+  if (all) nfcxx_omp_note(ppp->id_position.seq, ppp->id_position.column, ppp->pragma_text)->local = 1;
+}
+
+static void nfcxx_omp_tokens(a_token_cache *out, const char *text, a_source_position *pos)
+{
+  insert_string_into_token_stream(nfcxx_omp_cat(text, " __nfcxx_omp_end", (char *)NULL), /*insert_after=*/FALSE, /*p_expand_macros=*/FALSE, /*suspend_caching=*/TRUE, *pos);
+  while (curr_token != tok_identifier || strcmp(locator_for_curr_id.symbol_header->identifier, "__nfcxx_omp_end") != 0) {
+    cache_curr_token(out);
+    (void)get_token_to_be_cached();
+  }
+  (void)get_token_to_be_cached();
+}
+
+/* The functions of the reductions declared so far, by place. A class template is read again for each of its instances, and the front end
+   finds a member's template by the number of its first token: it has to be the same tokens each time. */
+typedef struct nfcxx_omp_made { a_source_position pos; char *line; a_token_cache *tokens; struct nfcxx_omp_made *next; } nfcxx_omp_made;
+static nfcxx_omp_made *nfcxx_omp_mades;
+
 /* A pragma at the start of a declaration or statement: 1 when it was a `declare reduction`, whose functions are declared here now. */
 static int nfcxx_omp_declares(a_pending_pragma *ppp)
 {
-  char *t, *e;
-  int n;
+  nfcxx_omp_made *m;
+  char *t, *op, *types, *comb, *init;
+  a_scope_kind kind = scope_stack_top().kind;
+  int block = depth_innermost_function_scope != NO_SCOPE_NUMBER && kind != (a_scope_kind)sck_class_struct_union, dependent = 0, n;
   if (!nfcxx_openmp_on() || ppp->descr_ptr->kind != (a_pragma_kind)pk_unrecognized || ppp->pragma_text == NULL) return 0;
+  if (depth_innermost_function_scope == NO_SCOPE_NUMBER) nfcxx_omp_thread_vars(ppp);
+  if (block || !nfcxx_omp_reduction_parts(ppp->pragma_text, &op, &types, &comb, &init)) return 0;      /* a block's: nfcxx_omp_prepare */
   t = nfcxx_omp_reduction_text(ppp->pragma_text, C_mode());
-  if (t == NULL) return 0;
-  if (scope_stack_top().kind == (a_scope_kind)sck_class_struct_union) {
+  for (n = 0; t[n] != '\0'; n++) if (t[n] == '\n') t[n] = ' ';
+  (void)nfcxx_omp_new_op(op, NULL, ppp->pragma_text, -1);
+  if (kind == (a_scope_kind)sck_class_struct_union)
     for (n = depth_scope_stack; n > 0; n--)
-      if (scope_stack[n].kind == (a_scope_kind)sck_template_declaration || scope_stack[n].kind == (a_scope_kind)sck_template_instantiation) {
-        nfcxx_omp_note(ppp->id_position.seq, ppp->id_position.column, ppp->pragma_text)->block = 2;
-        return 1;
-      }
+      if (scope_stack[n].kind == (a_scope_kind)sck_template_declaration || scope_stack[n].kind == (a_scope_kind)sck_template_instantiation) dependent = 1;
+  if (dependent) {
+    a_token_cache again;
+    for (m = nfcxx_omp_mades; m != NULL; m = m->next)
+      if (m->pos.seq == ppp->id_position.seq && m->pos.column == ppp->id_position.column && strcmp(m->line, ppp->pragma_text) == 0) break;
+    if (m == NULL) {
+      m = (nfcxx_omp_made *)calloc(1, sizeof *m);
+      if (m == NULL) abort();
+      m->pos = ppp->id_position;
+      m->line = nfcxx_omp_cat(ppp->pragma_text, (char *)NULL);
+      m->tokens = new_fe<a_token_cache>();
+      nfcxx_omp_tokens(m->tokens, t, &m->pos);
+      m->next = nfcxx_omp_mades;
+      nfcxx_omp_mades = m;
+    }
+    for (n = 0; n < (int)m->tokens->length(); n++) again.append_token((*m->tokens)[(size_t)n]);
+    rescan_cached_tokens(&again);
+    return 1;
   }
-  /* a function at a time, the last first, each with a place of its own: the front end tells the members of a class template apart by it */
-  for (n = 0, e = t; *e != '\0'; e++) if (*e == '\n') n++;
-  while (n > 0) {
-    a_source_position pos = ppp->id_position;
-    for (*--e = '\0'; e > t && e[-1] != '\n'; e--) ;
-    pos.column = (unsigned short)(pos.column + --n);
-    insert_string_into_token_stream(nfcxx_omp_cat(e, (char *)NULL), /*insert_after=*/FALSE, /*p_expand_macros=*/FALSE, /*suspend_caching=*/FALSE, pos);
-  }
+  insert_string_into_token_stream(t, /*insert_after=*/FALSE, /*p_expand_macros=*/FALSE, /*suspend_caching=*/FALSE, ppp->id_position);
   return 1;
 }
 END_EDG_NAMESPACE
@@ -323,6 +460,17 @@ static an_expr_node_ptr nfcxx_omp_hide(const char *key, const char *text)
   return nfcxx_omp_hide_tokens(key, NULL);
 }
 
+/* The variable whose address the scanned expression e is, or NULL. */
+static a_variable_ptr nfcxx_omp_item_var(an_expr_node_ptr e)
+{
+  while (e != NULL && (e->kind == enk_operation || e->kind == enk_builtin_operation))
+    e = e->kind == enk_operation ? e->variant.operation.operands : e->variant.builtin_operation.operands;
+  if (e != NULL && e->kind == enk_variable) return e->variant.variable.ptr;
+  if (e != NULL && e->kind == enk_constant && e->variant.constant.ptr->kind == (a_constant_repr_kind)ck_address &&
+      e->variant.constant.ptr->variant.address.kind == (an_address_base_kind)abk_variable) return e->variant.constant.ptr->variant.address.variant.variable;
+  return NULL;
+}
+
 /* The type of the object whose address expression e (V:ITEM) is; its elements' for an array. NULL: not known (in a template). */
 static a_type_ptr nfcxx_omp_item_type(an_expr_node_ptr e)
 {
@@ -336,6 +484,58 @@ static a_type_ptr nfcxx_omp_item_type(an_expr_node_ptr e)
   return t;
 }
 
+/* Is the scope of a reduction declared in a block open here? */
+static int nfcxx_omp_visible(nfcxx_omp_op *o)
+{
+  int n;
+  for (n = depth_scope_stack; o->scope >= 0 && n > 0; n--) if ((long)scope_stack[n].number == o->scope) return 1;
+  return 0;
+}
+
+/* The reduction of a block that op means here for elements of type t (NULL: not known, in a template), or NULL. *type: its type, as written. */
+static nfcxx_omp_op *nfcxx_omp_block_op(const char *op, a_type_ptr t, char **type)
+{
+  nfcxx_omp_op *o;
+  const char *p, *q;
+  for (o = *nfcxx_omp_ops(); o != NULL; o = o->next) {
+    char *name, *types, *comb, *init;
+    if (strcmp(o->name, op) != 0 || !nfcxx_omp_visible(o) || !nfcxx_omp_reduction_parts(o->line, &name, &types, &comb, &init)) continue;
+    for (p = types; *p != '\0'; p = *q == ',' ? q + 1 : q) {
+      a_type_ptr rt;
+      q = nfcxx_omp_upto(p, ",", 1);
+      *type = nfcxx_omp_trim(p, q);
+      rt = nfcxx_omp_item_type(nfcxx_omp_hide("", nfcxx_omp_cat("(__typeof__(", *type, ") *)0", (char *)NULL)));
+      if (t == NULL || rt == NULL || identical_types(make_unqualified_type(rt), make_unqualified_type(t))) return o;
+    }
+  }
+  return NULL;
+}
+
+/* C: a reduction declared in a block, for item: its expressions as statement expressions over two pointers, which the lowering sets. */
+static void nfcxx_omp_block_reduction(const char *op, const char *item)
+{
+  nfcxx_omp_op *o;
+  const char *name = nfcxx_omp_op_name(op);
+  char *ckey = nfcxx_omp_key(nfcxx_omp_cat("bcomb:", op, ":", (char *)NULL), item), *ikey = nfcxx_omp_key(nfcxx_omp_cat("binit:", op, ":", (char *)NULL), item);
+  char *type, *types, *comb, *init, *c = nfcxx_omp_cat("0", (char *)NULL), *i = c, *oname;
+  for (o = *nfcxx_omp_ops(); o != NULL && (strcmp(o->name, name) != 0 || o->scope < 0); o = o->next) ;
+  if (o == NULL) return;
+  o = nfcxx_omp_block_op(name, nfcxx_omp_item_type(nfcxx_omp_hide("", nfcxx_omp_cat("&(", item, ")", (char *)NULL))), &type);
+  if (o != NULL) {
+    char *head;
+    int assigns;
+    (void)nfcxx_omp_reduction_parts(o->line, &oname, &types, &comb, &init);
+    assigns = nfcxx_omp_init_assigns(init);
+    type = nfcxx_omp_cat("__typeof__(", type, ") ", (char *)NULL);
+    head = nfcxx_omp_cat("({ ", type, "*__nfcxx_omp_p, *__nfcxx_omp_q; (void)&__nfcxx_omp_p; (void)&__nfcxx_omp_q; ", type, (char *)NULL);
+    c = nfcxx_omp_cat(head, "omp_out = *__nfcxx_omp_p, omp_in = *__nfcxx_omp_q; ", comb, "; (void)omp_in; *__nfcxx_omp_p = omp_out; (void)0; })", (char *)NULL);
+    i = nfcxx_omp_cat(head, "omp_orig = *__nfcxx_omp_q; ", type, assigns ? init : "omp_priv = {0}", "; ", init != NULL && !assigns ? init : "",
+                      "; (void)omp_orig; *__nfcxx_omp_p = omp_priv; (void)0; })", (char *)NULL);
+  }
+  (void)nfcxx_omp_hide(ckey, c);      /* `0`: not the one of a block before */
+  (void)nfcxx_omp_hide(ikey, i);
+}
+
 static void nfcxx_omp_item(const char *clause, const char *op, const char *item)
 {
   static const struct { const char *clause, *fns[4]; } needs[] = {
@@ -343,10 +543,16 @@ static void nfcxx_omp_item(const char *clause, const char *op, const char *item)
     { "copyin", { "asgn", NULL } }, { "copyprivate", { "asgn", NULL } }, { "reduction", { "dtor", NULL } }, { "in_reduction", { "dtor", NULL } },
     { NULL, { NULL } } };
   a_type_ptr t;
-  nfcxx_omp_text *b;
+  an_expr_node_ptr e;
+  a_variable_ptr v;
   int i, k, cls;
-  if (C_mode()) return;
-  t = nfcxx_omp_item_type(nfcxx_omp_hide(nfcxx_omp_key("V:", item), nfcxx_omp_cat("__builtin_addressof(", item, ")", (char *)NULL)));
+  if (C_mode()) { if (op != NULL) nfcxx_omp_block_reduction(op, item); return; }
+  e = nfcxx_omp_hide(nfcxx_omp_key("V:", item), nfcxx_omp_cat("__builtin_addressof(", item, ")", (char *)NULL));
+  t = nfcxx_omp_item_type(e);
+  if (strcmp(clause, "copyin") == 0 && (v = nfcxx_omp_item_var(e)) != NULL && v->is_thread_local)
+    (void)nfcxx_omp_hide(nfcxx_omp_key("C:", item), nfcxx_omp_cat("__builtin_addressof(", item, ")", (char *)NULL));
+  if (t != NULL && is_class_struct_union_type(t) && !is_template_dependent_type(t))
+    (void)nfcxx_omp_class_marked(t, !is_trivially_copyable_type(t) || type_has_nontrivial_default_constructor(t) ? 1 : 0);
   cls = t == NULL || is_class_struct_union_type(t) || t->kind == (a_type_kind)tk_template_param;
   if (cls)
     for (i = 0; needs[i].clause != NULL; i++)
@@ -357,13 +563,17 @@ static void nfcxx_omp_item(const char *clause, const char *op, const char *item)
         (void)nfcxx_omp_hide(nfcxx_omp_key(nfcxx_omp_cat(f, ":", (char *)NULL), item),
                              nfcxx_omp_cat("::__nfcxx_omp::", f, "((__typeof__(", item, ") *)0", f[0] == 'd' ? ")" : ", (void *)0)", (char *)NULL));
       }
-  for (b = *nfcxx_omp_list(); b != NULL; b = b->next) if (b->block) return;      /* refused */
   if (op != NULL && nfcxx_omp_declared(op)) {
     const char *l = strrchr(op, ':');
     char *scope = l != NULL ? nfcxx_omp_trim(op, l + 1) : nfcxx_omp_cat("", (char *)NULL);
     const char *n = nfcxx_omp_op_name(l != NULL ? l + 1 : op);
     int builtin = n != (l != NULL ? l + 1 : op) || strcmp(n, "min") == 0 || strcmp(n, "max") == 0;
     if (builtin && !cls) return;
+    if (l == NULL) {
+      char *type;
+      nfcxx_omp_op *o = nfcxx_omp_block_op(n, t, &type);
+      if (o != NULL && o->owner != NULL) scope = nfcxx_omp_cat(o->owner, "::", (char *)NULL);
+    }
     (void)nfcxx_omp_hide(nfcxx_omp_key(nfcxx_omp_cat("comb:", op, ":", (char *)NULL), item),
                          nfcxx_omp_cat(scope, "__nfcxx_omp_comb_", n, "(::__nfcxx_omp::elem(", item, "), ::__nfcxx_omp::elem(", item, "))", (char *)NULL));
     (void)nfcxx_omp_hide(nfcxx_omp_key(nfcxx_omp_cat("init:", op, ":", (char *)NULL), item),
@@ -386,12 +596,21 @@ static void nfcxx_omp_clauses(const char *p, nfcxx_omp_text *line)
   if (strcmp(w, "omp") != 0) return;
   {
     const char *q = p;
+    if (strcmp(nfcxx_omp_word(&q), "declare") == 0) return;
+    q = p;
     if (strcmp(nfcxx_omp_word(&q), "threadprivate") == 0) {
       line->local = 1;
       for (q += strspn(q, " \t("); *q != '\0' && *q != ')'; ) {
         const char *e = nfcxx_omp_upto(q, ",", 0);
         char *item = nfcxx_omp_trim(q, e);
-        if (item[0] != '\0') (void)nfcxx_omp_hide(nfcxx_omp_key("T:", item), nfcxx_omp_cat("&", item, (char *)NULL));
+        if (item[0] != '\0') {
+          a_variable_ptr v = nfcxx_omp_item_var(nfcxx_omp_hide(nfcxx_omp_key("T:", item), nfcxx_omp_cat("&", item, (char *)NULL)));
+          if (!C_mode() && v == NULL && is_template_dependent_context()) (*nfcxx_omp_hiddens())->key[0] = 't';      /* not known before an instance */
+          if (!C_mode() && v != NULL && var_has_static_or_thread_storage_duration(v)) {
+            v->is_thread_local = TRUE;
+            (*nfcxx_omp_hiddens())->key[0] = 't';        /* done */
+          }
+        }
         q = *e == ',' ? e + 1 : e;
       }
       return;
@@ -634,18 +853,22 @@ static int nfcxx_omp_rewrite_loop(a_pending_pragma_list *list)
   return 1;
 }
 
-/* The functions of a `declare reduction` cannot be in a block: skip them, and say so (be/nfcxx_omp.h). */
-static void nfcxx_omp_skip_reduction(void)
+static void decl_statement(a_boolean marked_as_gnu_extension, a_boolean *p_okay_in_constexpr_body);
+
+/* A `declare reduction` in a block. C++: its functions are the static ones of a local struct. */
+static void nfcxx_omp_declare_block(const char *line)
 {
-  while (curr_token == tok_static) {
-    nfcxx_omp_text *t;
-    unsigned long seq = pos_curr_token.seq;
-    for (t = *nfcxx_omp_list(); t != NULL; t = t->next)
-      if (t->seq == seq && strstr(t->text, "reduction") != NULL && strstr(t->text, "declare") != NULL) break;
-    if (t == NULL) return;
-    if (t->block == 0) t->block = 1;
-    while (pos_curr_token.seq == seq && curr_token != tok_end_of_source) (void)get_token();
-  }
+  static int serial;
+  char num[32], *op, *types, *comb, *init, *t;
+  nfcxx_omp_op *o;
+  if (!nfcxx_omp_reduction_parts(line, &op, &types, &comb, &init)) return;
+  sprintf(num, "%d", ++serial);
+  o = nfcxx_omp_new_op(op, C_mode() ? NULL : nfcxx_omp_cat("__nfcxx_omp_red_", num, (char *)NULL), line, (long)scope_stack_top().number);
+  if (C_mode()) return;
+  t = nfcxx_omp_cat("struct ", o->owner, " { ", nfcxx_omp_reduction_text(line, 0), "};", (char *)NULL);
+  for (types = t; *types != '\0'; types++) if (*types == '\n') *types = ' ';
+  insert_string_into_token_stream(t, /*insert_after=*/FALSE, /*p_expand_macros=*/FALSE, /*suspend_caching=*/FALSE, pos_curr_token);
+  decl_statement(/*marked_as_gnu_extension=*/FALSE, /*p_okay_in_constexpr_body=*/NULL);
 }
 
 /* At the start of a statement that has directives. */
@@ -656,12 +879,14 @@ static void nfcxx_omp_prepare(void)
   int again = 0;
   nfcxx_omp_move **m;
   if (!nfcxx_openmp_on() || scope_stack_top().in_disambiguation) return;
-  nfcxx_omp_skip_reduction();
   if (curr_token == tok_for)
     for (m = &nfcxx_omp_moved; *m != NULL; m = &(*m)->next)
       if ((*m)->at == curr_token_sequence_number) { kept = (*m)->list; *m = (*m)->next; again = 1; break; }
   if (kept == NULL || kept->is_empty()) return;
   *list = NULL;
+  if (!again)
+    for (a_shared_pending_pragma &spp : *kept)
+      if (spp->descr_ptr->kind == (a_pragma_kind)pk_unrecognized && spp->pragma_text != NULL) nfcxx_omp_declare_block(spp->pragma_text);
   if (!C_mode() && !again && nfcxx_omp_rewrite_loop(kept)) return;
   for (a_shared_pending_pragma &spp : *kept)
     if (spp->descr_ptr->kind == (a_pragma_kind)pk_unrecognized && spp->pragma_text != NULL) nfcxx_omp_clauses(spp->pragma_text, nfcxx_omp_note(spp->id_position.seq, spp->id_position.column, spp->pragma_text));

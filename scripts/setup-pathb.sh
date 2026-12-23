@@ -131,7 +131,7 @@ edit.call("statements.c", [
   [%(#include "func_def.h"\n), %(#include "func_def.h"\n#define NFCXX_OMP_STATEMENTS 1\n#{inc}), 1],
   ["cannot_bind_to_curr_construct();", "nfcxx_omp_bind_stand_alone(TRUE);", 6],
   [/^        \(void\)select_curr_construct_pragmas\(\/\*add_to_list=\*\/FALSE\);\n(?=        if \(struct_stmt_stack_top)/,
-   "        (void)select_curr_construct_pragmas(/*add_to_list=*/FALSE);\n        nfcxx_omp_skip_reduction();\n        nfcxx_omp_bind_stand_alone(FALSE);\n", 1],
+   "        (void)select_curr_construct_pragmas(/*add_to_list=*/FALSE);\n        nfcxx_omp_bind_stand_alone(FALSE);\n", 1],
   # the expressions of a statement's directives are scanned before it
   ["  struct_stmt_stack_top().fallthrough_statement = NULL;\n  switch(curr_token) {\n",
    "  nfcxx_omp_prepare();\n  struct_stmt_stack_top().fallthrough_statement = NULL;\n  switch(curr_token) {\n", 1]])
@@ -142,7 +142,21 @@ edit.call("decls.c", [
    "  } else {\n    if (nfcxx_openmp_on() && !C_mode())\n" \
    "      insert_string_into_token_stream(nfcxx_omp_prelude(cpp11_mode), /*insert_after=*/FALSE, /*p_expand_macros=*/FALSE,\n" \
    "                                      /*suspend_caching=*/TRUE, pos_curr_token);\n" \
-   "    scan_namespace_declaration_list(/*is_top_level=*/TRUE);\n", 1]])
+   "    scan_namespace_declaration_list(/*is_top_level=*/TRUE);\n", 1],
+  # a definition after `threadprivate` of its declaration has no `thread_local`
+  ["    if (variable_ptr->is_thread_local !=\n", "    if (!nfcxx_omp_thread_marked(variable_ptr, 0) && variable_ptr->is_thread_local !=\n", 1],
+  ["      if (var->is_thread_local !=\n", "      if (!nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1]])
+# whether objects of a class are copied by code (nfcxx_omp_class_marked)
+edit.call("class_decl.c", [
+  [%(#include "ms_attrib.h"\n), %(#include "ms_attrib.h"\n#define NFCXX_OMP_CLASSES 1\n#{inc}), 1],
+  ["    wrapup_standard_layout_flag(class_type);\n",
+   "    wrapup_standard_layout_flag(class_type);\n" \
+   "    if (nfcxx_openmp_on() && !C_mode() && nfcxx_omp_in_function() && !is_template_dependent_type(class_type))\n" \
+   "      (void)nfcxx_omp_class_marked(class_type, !is_trivially_copyable_type(class_type) || type_has_nontrivial_default_constructor(class_type) ? 1 : 0);\n", 1]])
+edit.call("templates.c", [
+  [%(#include "layout.h"\n), %(#include "layout.h"\n#{inc}), 1],
+  ["             var->is_thread_local !=\n", "             !nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1],
+  ["        } else if (var->is_thread_local !=\n", "        } else if (!nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1]])
 RB
 
 # 2. Macro config. Same lowering options as linux-gcc-release, but the C back end (and its C++ sibling) off.
