@@ -4996,9 +4996,15 @@ CRuby's where the pinned mruby differs or has no such method):
   fuses the two sends (the blockless one emits nothing when the next instruction past the block literal and loads of
   other registers, with no jump landing between, is that with_index on the same register) into one loop,
   `mrbbc_with_index`, which yields each element (a Hash's pairs, a Range's Integers) and its index plus the offset.
-  `each` gives the receiver, `select` and `reject` of a Hash give a Hash. Any other use of a blockless map is refused;
-  `each_with_index.map { }` is lowered (the blockless `each_with_index` is the Array of pairs).
+  `each` gives the receiver, `select` and `reject` of a Hash give a Hash. Any other use of a blockless map is refused
+  (but a kept one, below); `each_with_index.map { }` is lowered (the blockless `each_with_index` is the Array of pairs).
   `with_index_fused.rb`.
+- A blockless `each`, `each_with_index`, `each_entry` or `map` whose value is kept or stepped is a real Enumerator
+  (`kept_enum_site`: the next use of its register is a copy to a local, `e = xs.each`, or a `next`, `peek`, `rewind` or
+  `with_object` call, or a blockless `with_index` or `each_with_index`). `mrbbc_enum_kept` makes it, as `to_enum(:name)`
+  does, for an Array, a Hash or a Range with no method of the program by that name, with the collection's `size`; any
+  other receiver takes the site's ordinary call. Elsewhere (a chained block call, a returned or passed value) the Array
+  still stands for it, and `next` on that Array is NoMethodError. `enum_kept_collection.rb`.
 - The blockless `each_with_index` (of an Array, a Hash or an Integer Range) is the Array of `[element, index]` pairs, and
   `to_enum(:name)` the Array of the values the method yields, but the Enumerator they stand for yields the element and the
   index as two values. CRuby's Enumerable hands those to a block in two ways: `map`, `flat_map`, `each`, `filter_map`,
@@ -5522,7 +5528,8 @@ backend, a two-file program, the default and the `MRBBC_BACKTRACE=1` output).
   (`chars`, a blockless `each_char`'s `to_a` and `reverse` keep the bytes of a UTF-8 character together; `each_char` with a
   block yields bytes).
 - **Collection forms.** A blockless iterator is not always an Enumerator: `reverse_each`, `each_slice(n)` and
-  `Integer#step` give the Array of the values (the Enumerator's `to_a`), and others (`select`, `upto`) are refused. The lowered `<<` builtin covers
+  `Integer#step` give the Array of the values (the Enumerator's `to_a`), as `each` and `each_with_index` do where the value
+  is not kept in a local or stepped (`kept_enum_site`), and others (`select`, `upto`) are refused. The lowered `<<` builtin covers
   Array, String and Integer receivers (an Integer's is the shift). String append checks its argument
   directly rather than invoking `to_str`, as mruby does.
 - **Fibers.** Stackful, with a fixed stack of `MRBBC_FIBER_STACK` bytes per fiber (see "Fiber"); `Thread.current[]` is

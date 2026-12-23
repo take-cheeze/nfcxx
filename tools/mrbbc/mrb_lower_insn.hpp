@@ -2834,6 +2834,30 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             break;
           }
         }
+        // A blockless each, each_with_index, each_entry or map whose Enumerator is kept in a local or stepped (kept_enum_site):
+        // the Enumerator of to_enum(:name) for an Array, a Hash or a Range (mrbbc_enum_kept; any other receiver, or one with a
+        // method of the program by the name, takes the call below). A map or each_entry the program does not define has no call below.
+        if ((in.op == mrb::OP_SEND0 || (in.op == mrb::OP_SEND && n == 0)) && k == 0 &&
+            (name == "each" || name == "each_with_index" || name == "each_entry" || name == "map") &&
+            kept_enum_site(sh, irep, insns, idx)) {
+          const std::string kept = c.fresh(), isk = c.fresh();
+          c.line("(let " + kept + " long (call long &\"mrbbc_enum_kept\" " + c.reg(x[0]) + " " + sym_cstr(sh, name) + "))");
+          c.line("(let " + isk + " bool (ne long " + kept + " (const long 0)))");
+          if ((name == "map" || name == "each_entry") && sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 && !g_module_mode) {
+            // (any other receiver: to_enum's own refusal)
+            sh.shadow.insert(name);
+            c.line("(if " + isk + " (then) (else");
+            emit_blockless_enum(c, sh, name, x[0], in.pc);
+            c.line("))");
+            emit_unwind_check(c);
+            break;
+          }
+          if (idx + 1 < insns.size()) {
+            c.line("(if " + isk + " (then");
+            emit_unwind_check(c);
+            c.line("(goto " + lbl(insns[idx + 1].pc) + ")))");
+          }
+        }
         // A blockless each_char is an Enumerator in CRuby; it is lowered only where the next call consumes it (all?, map or
         // select of the same register, the chains of the native worlds). Any other use is refused, not approximated. A
         // blockless each_with_index or with_index (no offset) right after it, whose Enumerator the next instruction makes a
