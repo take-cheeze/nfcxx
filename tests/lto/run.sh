@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+# Link-time optimization on Path B (-flto, docs/notes/pathb-lto.md).
+#   - scripts/pathb-lto-merge.rb on IR fixtures (tests/lto/merge): the merged text, the units it leaves out and why, and the
+#     refusal when two units define one strong symbol. Needs only ruby.
+#   - nfcc and nfcxx with -flto on x86-64 Linux with the Path B harness and QBE (skipped elsewhere): a C program whose units
+#     share internal names, next to an object without IR; a C++ program with templates, a local static of an inline function
+#     and an exception across units; each checked to run as without -flto, and the C one to have its cross-unit call inlined.
+#     Also: the objects link without -flto, -fno-lto, units with other code options, an archive (its members that the link
+#     takes are merged, the others are not), definitions made internal in a program and not with -rdynamic or when another
+#     file names them, -g, AddressSanitizer and GNU vector helpers, and a merged module that does not compile (the link then
+#     takes the objects as they are). Slim objects (-fno-fat-lto-objects), an object joined by ld -r, a thin archive.
+#     The merged module's code generated in parts (forced on these small modules).
+#   - the gcc backend: nfcxx and nfcc -flto give gcc's own link-time optimization.
+cd "$(dirname "$0")/../.."
+root=$PWD
+fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1"; [ -n "${2:-}" ] && echo "$2" | head -10; fail=1; }
+d=tests/lto
+merge=scripts/pathb-lto-merge.rb
+
+# --- the merge, on fixtures ---------------------------------------------------------------------------------------------
+out=$(ruby $merge -o "$tmp/ab.ir" $d/merge/a.ir $d/merge/b.ir $d/merge/abi.ir $d/merge/layout.ir $d/merge/asm.ir $d/merge/unknown.ir); rc=$?
+if [ $rc = 0 ] && cmp -s "$tmp/ab.ir" $d/merge/ab.want; then ok "merge: two units (internal names renamed, weak copies kept once, declarations resolved)"
+else bad "merge: two units" "status $rc; $(diff "$tmp/ab.ir" $d/merge/ab.want 2>&1 | head -5)"; fi
+want="merged $d/merge/a.ir
+merged $d/merge/b.ir
+left $d/merge/abi.ir: its (abi-type \"Pair\") differs from another unit's
+left $d/merge/layout.ir: its layout differs from a.ir's
+left $d/merge/asm.ir: an inline asm block next to an internal name that another unit uses
+left $d/merge/unknown.ir: a top-level form (future-form) that the merge does not know"
+[ "$out" = "$want" ] && ok "merge: the units left out, each with its reason" || bad "merge: the units left out" "$out"
+out=$(ruby $merge -o "$tmp/clash.ir" $d/merge/a.ir $d/merge/b.ir $d/merge/clash.ir); rc=$?
+if [ $rc = 3 ] && [ ! -e "$tmp/clash.ir" ] && grep -q '"twice" is defined by more than one unit' <<<"$out"; then
+  ok "merge: two strong definitions of a symbol are refused (the link reports them)"
+else bad "merge: two strong definitions" "status $rc; $out"; fi
+printf 'main\ncounter\n' > "$tmp/named"
+out=$(ruby $merge --internalize="$tmp/named" -o "$tmp/abi.ir" $d/merge/a.ir $d/merge/b.ir); rc=$?
+# twice and tmpl are named by nothing else: internal. main is in the list, overridable's kept copy is b's strong one.
+if [ $rc = 0 ] && [ "$(tail -1 <<<"$out")" = "internal 4" ] && [ "$(grep -A3 '^(function "twice"' "$tmp/abi.ir" | grep -c '^  (static)')" = 1 ] &&
+   [ "$(grep -A3 '^(function "tmpl"' "$tmp/abi.ir" | grep -c '^  (static)')" = 1 ] && ! grep -A3 '^(function "main"' "$tmp/abi.ir" | grep -q '(static)' &&
+   grep -q '^(global "shared_weak" int 4 4 (static) (init' "$tmp/abi.ir" && grep -q '^(global "counter" int 4 4 (init' "$tmp/abi.ir"; then
+  ok "merge: --internalize makes the definitions no other file names internal"
+else bad "merge: --internalize" "status $rc; $out"; fi
+out=$(ruby $merge -o "$tmp/one.ir" $d/merge/a.ir); rc=$?
+[ $rc = 3 ] && ok "merge: one unit is nothing to merge" || bad "merge: one unit" "status $rc; $out"
+
+# --- the drivers --------------------------------------------------------------------------------------------------------
+if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ] || [ ! -x build/qbe/qbe ] || [ ! -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ] ||
+   ! command -v objcopy >/dev/null; then
+  echo "skip the driver tests: x86-64 Linux with the Path B harness, QBE and objcopy"
+  exit $fail
+fi
+export NFCXX_BACKEND=pathb
+unset NFCXX_LTO
+nfcc=$root/nfcc; nfcxx=$root/nfcxx
+has_ir() { readelf -SW "$1" 2>/dev/null | grep -q '\.nfcxx\.lto'; }
+calls() { objdump -d --no-show-raw-insn "$1" | awk -v f="<$2>:" '$2 == f { on = 1; next } on && /^$/ { on = 0 } on' | grep -c "call.*<$3>"; }
+cd "$tmp"
+s=$root/$d/src
+
+# C: the units share internal names; c3.o has no IR
+if out=$("$nfcc" -O2 -flto -c "$s/c1.c" -o c1.o 2>&1 && "$nfcc" -O2 -flto -c "$s/c2.c" -o c2.o 2>&1 && "$nfcc" -O2 -c "$s/c3.c" -o c3.o 2>&1); then
+  has_ir c1.o && has_ir c2.o && ! has_ir c3.o && ok "C: -flto -c stores the IR in the object, a compile without it does not" || bad "C: the IR section"
+  if out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto c1.o c2.o c3.o -o c-lto 2>&1) && run=$(./c-lto) && [ "$run" = "c1 8 101 7" ]; then
+    ok "C: -flto link runs ($run)"
+    grep -q 'c1.o: merged' <<<"$out" && grep -q 'c2.o: merged' <<<"$out" && ! grep -q 'c3.o' <<<"$out" &&
+      ok "C: the two objects with IR are merged, the third is linked as it is" || bad "C: what was merged" "$out"
+    [ "$(calls c-lto main twice)" = 0 ] && ok "C: the call of twice() in the other unit is inlined into main" || bad "C: twice() is still called from main"
+    has_ir c-lto && bad "C: the program carries the IR section" || ok "C: the program does not carry the IR"
+    # twice() and pick() are named by c1.o and c2.o only: internal, and twice() is gone once inlined. outside() is c3.o's.
+    if grep -q 'definitions made internal' <<<"$out" && ! nm c-lto | grep -qE ' [Tt] (twice|pick)$' && nm c-lto | grep -q ' T outside$'; then
+      ok "C: definitions that no other file of the link names are internal (twice() is dropped after inlining)"
+    else bad "C: internal definitions" "$out $(nm c-lto | grep -E ' (twice|pick|outside)$')"; fi
+    if out2=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto -rdynamic c1.o c2.o c3.o -o c-dyn 2>&1) && [ "$(./c-dyn)" = "c1 8 101 7" ] &&
+       grep -q 'no definition is made internal (the link option -rdynamic)' <<<"$out2" && nm -D c-dyn | grep -q ' T twice$'; then
+      ok "C: -rdynamic exports the program's symbols, so nothing is made internal"
+    else bad "C: -rdynamic" "$out2"; fi
+    # c4.o (no IR) calls twice(): it stays external
+    printf 'int twice(int); int four(void) { return twice(2); }\n' > c4.c
+    if "$nfcc" -O2 -c c4.c -o c4.o 2>/dev/null && out2=$("$nfcc" -flto c1.o c2.o c3.o c4.o -o c-ext 2>&1) && [ "$(./c-ext)" = "c1 8 101 7" ] &&
+       nm c-ext | grep -q ' T twice$'; then ok "C: a definition that an object without IR calls stays external"
+    else bad "C: a definition another object names" "$out2"; fi
+  else bad "C: -flto link" "$out ${run:-}"; fi
+  if out=$("$nfcc" c1.o c2.o c3.o -o c-plain 2>&1) && [ "$(./c-plain)" = "c1 8 101 7" ] && [ "$(calls c-plain main twice)" != 0 ]; then
+    ok "C: the same objects link without -flto (complete objects), twice() called"
+  else bad "C: the objects without -flto" "$out"; fi
+  if out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -O2 -flto "$s/c1.c" "$s/c2.c" c3.o -o c-one 2>&1) && [ "$(./c-one)" = "c1 8 101 7" ] && [ "$(calls c-one main twice)" = 0 ]; then
+    ok "C: sources and an object in one -flto command"
+  else bad "C: one command" "$out"; fi
+  # ... whose temporaries are slim; when their code cannot be generated at the link, the sources are compiled again
+  if out=$(NFCXX_PATHB_CC=false NFCXX_LTO_VERBOSE=1 "$nfcc" -O2 -flto "$s/c1.c" "$s/c2.c" c3.o -o c-onef 2>&1) && [ "$(./c-onef)" = "c1 8 101 7" ] &&
+     grep -q 'the object has no code' <<<"$out"; then ok "C: one command: slim temporaries, compiled again as ordinary objects when the link cannot generate their code"
+  else bad "C: one command, the fallback" "$out"; fi
+  # -fno-lto after -flto; a unit with other code options stays its own object; an archive member is not looked into
+  "$nfcc" -O2 -flto -fno-lto -c "$s/c2.c" -o c2n.o 2>/dev/null && ! has_ir c2n.o && ok "C: -fno-lto, given last, wins" || bad "C: -fno-lto"
+  if "$nfcc" -O2 -flto -fPIC -c "$s/c2.c" -o c2p.o 2>/dev/null && out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto c1.o c2p.o c3.o -o c-pic 2>&1) &&
+     [ "$(./c-pic)" = "c1 8 101 7" ] && grep -q 'c2p.o: left as it is (no other object with the same code options' <<<"$out"; then
+    ok "C: an object compiled with other code options (-fPIC) is not merged"
+  else bad "C: other code options" "$out"; fi
+  # an archive: the member the link takes (c2.o) is merged, the one it does not take (unused.o, which defines main too) is not
+  printf 'int main(void) { return 9; }\nint unused_fn(void) { return 1; }\n' > unused.c
+  if "$nfcc" -O2 -flto -c unused.c -o unused.o 2>/dev/null && rm -f libc2.a && ar rcs libc2.a unused.o c2.o &&
+     out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto c1.o c3.o libc2.a -o c-ar 2>&1) && [ "$(./c-ar)" = "c1 8 101 7" ] &&
+     grep -q 'libc2.a(c2.o): merged' <<<"$out" && ! grep -q 'unused.o' <<<"$out" && [ "$(calls c-ar main twice)" = 0 ] &&
+     ! nm c-ar | grep -q unused_fn; then
+    ok "C: the archive member the link takes is merged, the other member is not taken"
+  else bad "C: an archive" "$out"; fi
+  if out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto c1.o c3.o -L. -lc2 -o c-l 2>&1) && [ "$(./c-l)" = "c1 8 101 7" ] &&
+     grep -q 'libc2.a(c2.o): merged' <<<"$out" && [ "$(calls c-l main twice)" = 0 ]; then
+    ok "C: the same archive through -l"
+  else bad "C: an archive through -l" "$out"; fi
+  # the module's code generated in parts (forced: these modules are far below the size that is cut): internal names cross
+  # the cuts and are local again in the program, whose external symbols are the same
+  if out=$(NFCXX_LTO_PART_MIN=1 NFCXX_LTO_PARTITIONS=3 NFCXX_LTO_VERBOSE=1 NFCXX_LTO_INTERNALIZE=0 "$nfcc" -flto c1.o c2.o c3.o -o c-part 2>&1) &&
+     grep -q "the module's code was generated in [23] parts" <<<"$out" && [ "$(./c-part)" = "c1 8 101 7" ] &&
+     NFCXX_LTO_PARTITIONS=0 NFCXX_LTO_INTERNALIZE=0 "$nfcc" -flto c1.o c2.o c3.o -o c-whole 2>/dev/null &&
+     [ "$(nm -g --defined-only c-part | awk '{print $3}' | sort)" = "$(nm -g --defined-only c-whole | awk '{print $3}' | sort)" ] &&
+     nm c-part | grep -q ' [tdb] .*\.lto[01]$'; then ok "C: the module's code generated in parts: the same program and the same external symbols"
+  else bad "C: code generation in parts" "$out"; fi
+  # an object that ld -r joined from two units, and a thin archive (its member is a file of its own)
+  if ld -r c1.o c2.o -o c12.o && out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto c12.o c3.o -o c-r 2>&1) && [ "$(./c-r)" = "c1 8 101 7" ] &&
+     grep -q 'c12.o\[2\]: merged' <<<"$out" && [ "$(calls c-r main twice)" = 0 ]; then ok "C: an object joined by ld -r has its two units merged"
+  else bad "C: an ld -r object" "$out"; fi
+  if rm -f thin.a && ar rcsT thin.a c2.o && out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto c1.o c3.o thin.a -o c-thin 2>&1) && [ "$(./c-thin)" = "c1 8 101 7" ] &&
+     grep -q 'thin.a(c2.o): merged' <<<"$out" && [ "$(calls c-thin main twice)" = 0 ]; then ok "C: a thin archive's member is merged"
+  else bad "C: a thin archive" "$out"; fi
+  # slim objects (-fno-fat-lto-objects): the IR and the unit's symbols, no code; the link compiles them, merged or alone
+  if out=$("$nfcc" -O2 -flto -fno-fat-lto-objects -c "$s/c1.c" -o s1.o 2>&1 && "$nfcc" -O2 -flto -fno-fat-lto-objects -c "$s/c2.c" -o s2.o 2>&1) &&
+     has_ir s1.o && nm s1.o | grep -q ' T main$' && nm s1.o | grep -q ' U twice$' && [ "$(size s1.o | awk 'NR == 2 { print $1 }')" -lt 64 ]; then
+    ok "C: -fno-fat-lto-objects writes the IR and the unit's symbols, and no code"
+    if out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto s1.o s2.o c3.o -o c-slim 2>&1) && [ "$(./c-slim)" = "c1 8 101 7" ] && grep -q 's2.o: merged' <<<"$out" &&
+       [ "$(calls c-slim main twice)" = 0 ] && cmp -s c-slim c-lto; then ok "C: slim objects link to the program the fat ones give"
+    else bad "C: slim objects" "$out"; fi
+    if "$nfcc" -O2 -flto -fno-fat-lto-objects -fPIC -c "$s/c2.c" -o s2p.o 2>/dev/null && out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto s1.o s2p.o c3.o -o c-slim1 2>&1) &&
+       [ "$(./c-slim1)" = "c1 8 101 7" ] && grep -q 's2p.o: compiled alone' <<<"$out"; then ok "C: a slim object that cannot be merged is compiled alone at the link"
+    else bad "C: a slim object alone" "$out"; fi
+    if rm -f libs2.a && ar rcs libs2.a s2.o && out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto s1.o c3.o libs2.a -o c-slima 2>&1) && [ "$(./c-slima)" = "c1 8 101 7" ] &&
+       grep -q 'libs2.a(s2.o): merged' <<<"$out"; then ok "C: a slim object in an archive"
+    else bad "C: a slim object in an archive" "$out"; fi
+    if out=$("$nfcc" s1.o s2.o c3.o -o c-slimn 2>&1); then bad "C: slim objects linked without -flto" "the link succeeded"
+    elif grep -q '__nfcxx_slim_object_link_with_flto' <<<"$out"; then ok "C: slim objects do not link without -flto"
+    else bad "C: slim objects linked without -flto" "$out"; fi
+    if out=$(NFCXX_PATHB_CC=false "$nfcc" -flto s1.o s2.o c3.o -o c-slimf 2>&1); then bad "C: slim objects whose IR does not compile" "the link succeeded"
+    elif grep -q 'the object has no code' <<<"$out"; then ok "C: slim objects whose IR does not compile: the link fails and says why"
+    else bad "C: slim objects whose IR does not compile" "$out"; fi
+  else bad "C: -fno-fat-lto-objects" "$out $(nm s1.o 2>&1 | head -5)"; fi
+  if out=$(NFCXX_PATHB_CC=false "$nfcc" -flto c1.o c2.o c3.o -o c-fb 2>&1) && [ "$(./c-fb)" = "c1 8 101 7" ] && grep -q 'did not compile' <<<"$out"; then
+    ok "C: a merged module that does not compile: a message, and the link of the objects as they are"
+  else bad "C: the fallback" "$out"; fi
+  if out=$("$nfcc" -O2 -g -flto -c "$s/c1.c" -o g1.o 2>&1 && "$nfcc" -O2 -g -flto -c "$s/c2.c" -o g2.o 2>&1 &&
+           NFCXX_LTO_VERBOSE=1 NFCXX_LTO_INTERNALIZE=0 "$nfcc" -g -flto g1.o g2.o c3.o -o c-g 2>&1) && [ "$(./c-g)" = "c1 8 101 7" ] && grep -q 'g2.o: merged' <<<"$out" &&
+     objdump --dwarf=decodedline c-g | grep -q '^c2\.c'; then
+    ok "C: -g -flto keeps the line table of each unit"
+  else bad "C: -g -flto" "$out"; fi
+else bad "C: compile" "$out"; fi
+
+# the 32-bit x86 target (scripts/pathb-cc.rb --i386): ELF32 objects carry the IR too. No driver links them (the programs are
+# free-standing, linked by ld), so the link step is run on the ld command itself.
+printf 'void pb_putu(unsigned long v);\nint twice(int);\nstatic int helper(int x) { return x + 1; }\nint pb_main(void) { pb_putu(twice(helper(20))); return twice(4) == 8 ? 0 : 1; }\n' > i1.c
+printf 'static int helper(int x) { return x * 7; }\nint twice(int x) { return helper(x) - 5 * x; }\n' > i2.c
+if gcc -m32 -ffreestanding -fno-pic -fno-pie -fno-stack-protector -fno-asynchronous-unwind-tables -O1 -fno-builtin -c "$root/tests/pathb-i386/rt.c" -o irt.o 2>/dev/null; then
+  if out=$("$root/scripts/pathb-cc.rb" --i386 --lto i1.c -o i1.o 2>&1 && "$root/scripts/pathb-cc.rb" --i386 --lto i2.c -o i2.o 2>&1) && has_ir i1.o &&
+     out=$(NFCXX_LTO_VERBOSE=1 ruby "$root/scripts/pathb-lto.rb" --dir="$tmp/ilto" -- ld -m elf_i386 -o i.exe irt.o i1.o i2.o 2>&1 >i.cmd) &&
+     grep -q 'i2.o: merged' <<<"$out" && grep -q 'definitions made internal' <<<"$out" && xargs -d '\n' -a i.cmd env && [ "$(calls i.exe pb_main twice)" = 0 ]; then
+    ok "i386: ELF32 objects are merged for an ld command, twice() inlined"
+    if ./i.exe >i.out 2>/dev/null; [ "$(cat i.out)" = 42 ]; then ok "i386: the program runs"; else echo "skip the i386 run: this host does not run 32-bit programs"; fi
+  else bad "i386: -flto" "$out"; fi
+else echo "skip i386: no gcc -m32"; fi
+
+# C++
+if out=$("$nfcxx" -std=c++17 -flto -c "$s/x1.cpp" -o x1.o 2>&1 && "$nfcxx" -std=c++17 -flto -c "$s/x2.cpp" -o x2.o 2>&1); then
+  if out=$(NFCXX_LTO_VERBOSE=1 "$nfcxx" -flto x1.o x2.o -o x-lto 2>&1) && run=$(./x-lto) && [ "$run" = "all checks passed" ] &&
+     grep -q 'x2.o: merged' <<<"$out"; then
+    ok "C++: -flto link of two objects runs"
+    [ "$(calls x-lto main _Z6sum_toi)" = 0 ] && ok "C++: sum_to() of the other unit is inlined into main" || bad "C++: sum_to() is still called from main"
+  else bad "C++: -flto link" "$out ${run:-}"; fi
+  if out=$("$nfcxx" x1.o x2.o -o x-plain 2>&1) && [ "$(./x-plain)" = "all checks passed" ]; then ok "C++: the same objects link without -flto"
+  else bad "C++: the objects without -flto" "$out"; fi
+  if out=$("$nfcxx" -std=c++17 -flto=auto "$s/x1.cpp" "$s/x2.cpp" -o x-one 2>&1) && [ "$(./x-one)" = "all checks passed" ] &&
+     [ "$(calls x-one main _Z6sum_toi)" = 0 ]; then ok "C++: sources in one -flto=auto command"
+  else bad "C++: one command" "$out"; fi
+  # the code generated in parts: an exception crosses a cut, and the nothrow analysis is the whole module's (the exception
+  # tables are no larger than the whole module's by more than the padding of three parts)
+  if out=$(NFCXX_LTO_PART_MIN=1 NFCXX_LTO_PARTITIONS=3 NFCXX_LTO_VERBOSE=1 "$nfcxx" -flto x1.o x2.o -o x-part 2>&1) &&
+     grep -q "the module's code was generated in 3 parts" <<<"$out" && [ "$(./x-part)" = "all checks passed" ]; then
+    ok "C++: the module's code generated in parts"
+    tw=$(size -A x-lto | awk '$1 == ".gcc_except_table" { print $2 }'); tp=$(size -A x-part | awk '$1 == ".gcc_except_table" { print $2 }')
+    [ -n "$tw" ] && [ "$tp" -le $((tw + 64)) ] && ok "C++: the parts' exception tables are the whole module's ($tp against $tw bytes)" ||
+      bad "C++: the parts' exception tables" "$tp against $tw bytes"
+  else bad "C++: code generation in parts" "$out"; fi
+  # AddressSanitizer units merge with each other, and the checks still fire in the merged module
+  printf 'int get(int *p, int i);\nint main(int c, char **v) { int a[4] = {1, 2, 3, 4}; return get(a, c + 1) - 3; }\n' > as1.cpp
+  printf 'int get(int *p, int i) { return p[i]; }\n' > as2.cpp
+  if out=$("$nfcxx" -fsanitize=address -flto -c as1.cpp -o as1.o 2>&1 && "$nfcxx" -fsanitize=address -flto -c as2.cpp -o as2.o 2>&1) && has_ir as1.o; then
+    if out=$(NFCXX_LTO_VERBOSE=1 "$nfcxx" -fsanitize=address -flto as1.o as2.o -o as-lto 2>&1) && grep -q 'as2.o: merged' <<<"$out" && ./as-lto &&
+       ./as-lto 1 2 3 4 5 2>&1 | grep -q 'ERROR: AddressSanitizer'; then ok "C++: -fsanitize=address units are merged and the checks report"
+    else bad "C++: -fsanitize=address with -flto" "$out"; fi
+    if out=$(NFCXX_LTO_VERBOSE=1 "$nfcxx" -flto as1.o x2.o -o /dev/null 2>&1); grep -q 'no other object with the same code options' <<<"$out"; then
+      ok "C++: an AddressSanitizer unit is not merged with a plain one"
+    else bad "C++: AddressSanitizer next to a plain unit" "$out"; fi
+  else echo "skip -fsanitize=address with -flto: ${out:-no IR}" | head -2; fi
+  # GNU vector helpers (a native object per unit) go into the link next to the merged module
+  if out=$("$nfcxx" -O2 -flto -c "$s/v1.cpp" -o v1.o 2>&1 && "$nfcxx" -O2 -flto -c "$s/v2.cpp" -o v2.o 2>&1) && readelf -SW v1.o | grep -q '\.nfcxx\.lto\.vh'; then
+    if out=$(NFCXX_LTO_VERBOSE=1 "$nfcxx" -flto v1.o v2.o -o v-lto 2>&1) && grep -q 'v2.o: merged' <<<"$out" && [ "$(./v-lto)" = 121 ]; then
+      ok "C++: units with GNU vector helpers are merged, the helpers linked"
+    else bad "C++: GNU vector helpers" "$out"; fi
+  else echo "skip the vector helpers with -flto: ${out:-no helpers in this build}" | head -2; fi
+  # a g++ object in the link: it has no IR and shares the inline function's local static with the merged module
+  if g++ -std=c++17 -c "$s/x2.cpp" -o x2g.o 2>/dev/null && "$nfcxx" -std=c++17 -flto -c "$s/c3.c" -o c3x.o 2>/dev/null; then
+    if out=$(NFCXX_LTO_VERBOSE=1 "$nfcxx" -flto x1.o c3x.o x2g.o -o x-mix 2>&1) && [ "$(./x-mix)" = "all checks passed" ]; then
+      ok "C++: -flto objects next to a g++ object"
+    else bad "C++: next to a g++ object" "$out"; fi
+  fi
+else bad "C++: compile" "$out"; fi
+
+# the gcc backend: the objects carry gcc's intermediate code and the link runs gcc's link-time step
+if [ -x "$root/build/edg/bin/eccp" ] && ! cc --version 2>/dev/null | grep -qi clang; then
+  export NFCXX_BACKEND=gcc
+  if out=$("$nfcxx" -std=c++17 -O2 -flto -c "$s/x1.cpp" -o gx1.o 2>&1 && "$nfcxx" -std=c++17 -O2 -flto -c "$s/x2.cpp" -o gx2.o 2>&1) &&
+     readelf -SW gx1.o | grep -q '\.gnu\.lto_'; then
+    if out=$("$nfcxx" -flto gx1.o gx2.o -o gx-lto 2>&1) && [ "$(./gx-lto)" = "all checks passed" ] && ! nm gx-lto | grep -q ' T _Z6sum_toi$'; then
+      ok "gcc backend: -flto objects carry gcc's intermediate code, and the link runs gcc's step (sum_to() is no longer external)"
+    else bad "gcc backend: -flto link" "$out"; fi
+    if out=$("$nfcxx" -flto -fno-lto gx1.o gx2.o -o gx-plain 2>&1) && [ "$(./gx-plain)" = "all checks passed" ] && nm gx-plain | grep -q ' T _Z6sum_toi$'; then
+      ok "gcc backend: -fno-lto links the same objects by their own code"
+    else bad "gcc backend: -fno-lto link" "$out"; fi
+  else bad "gcc backend: -flto compile" "$out"; fi
+  # nfcc: the C is gcc's own, and so is the option
+  if out=$("$nfcc" -O2 -flto -c "$s/c1.c" -o gc1.o 2>&1 && "$nfcc" -O2 -flto -c "$s/c2.c" -o gc2.o 2>&1 && "$nfcc" -O2 -c "$s/c3.c" -o gc3.o 2>&1) &&
+     readelf -SW gc1.o | grep -q '\.gnu\.lto_' && out=$("$nfcc" -flto gc1.o gc2.o gc3.o -o gc-lto 2>&1) && [ "$(./gc-lto)" = "c1 8 101 7" ] &&
+     ! nm gc-lto | grep -q ' T twice$'; then ok "gcc backend: nfcc -flto is gcc's link-time optimization"
+  else bad "gcc backend: nfcc -flto" "$out"; fi
+else
+  echo "skip the gcc backend: no eccp, or cc is clang"
+fi
+exit $fail

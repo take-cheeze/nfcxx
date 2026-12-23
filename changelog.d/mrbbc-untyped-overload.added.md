@@ -1,0 +1,1 @@
+- `mrbbc_lower`: allow multiple `--untyped-natives` rows for the same `(owner, method)` with distinct arities and match `arity` during lookup so overloaded C natives (such as `Bitmap#fill_rect`, `blt`, `draw_text`) can dispatch directly per arity.

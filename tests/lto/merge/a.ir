@@ -1,0 +1,43 @@
+(ir-module "a.c" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+
+(abi-type "Pair" 8 4 (leaf 0 w) (leaf 4 w))
+(global "shared_weak" int 4 4 (weak) (init (scalar 0 int (const int 1))))
+(global "counter" int 4 4 (extern))
+(global "maybe" int 4 4 (weak) (extern))
+(global "table" int 4 4 (static) (init (scalar 0 int (const int 10))))
+(data "const" (const (array 3 (const char))) (string "a&\000"))
+(declare "optional_fn" (weak))
+(declare "other_optional" (weak))
+
+(function "helper"
+  (ret int)
+  (params (param %0 "x" int))
+  (static)
+  (let %1 int (load int @"table"))
+  (let %2 int (wadd int %0 %1))
+  (return %2))
+
+(function "tmpl"
+  (ret int)
+  (params)
+  (weak)
+  (return (const int 1)))
+
+(function "overridable"
+  (ret int)
+  (params)
+  (weak attr)
+  (return (const int 1)))
+
+(function "main"
+  (ret int)
+  (params)
+  (let %0 int (call int &"helper" (const int 1)))
+  (let %1 int (call int &"twice" %0))
+  (let %2 int (load int @"counter"))
+  (let %3 int (call int &"tmpl"))
+  (let %4 (ptr char) (bitcast (ptr char) @"const"))
+  (let %5 int (call int &"overridable"))
+  (eval (call int &"optional_fn"))
+  (eval (call int &"other_optional"))
+  (return %1))
