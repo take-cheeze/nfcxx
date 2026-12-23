@@ -4030,8 +4030,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       c.line("(if " + same + " (then");
       for (unsigned i = 1; i <= static_cast<unsigned>(req); ++i) {
         const std::string sp = c.fresh();
+        // (a word's load and store: the C emitter has no copy statement inside a branch)
         c.line("  (let " + sp + " (ptr unsigned_char) (offset %1 " + num(static_cast<long>(i) * kV()) + "))");
-        c.line("  (copy " + vsize() + " " + c.reg(i) + " " + sp + ")");
+        const std::string w = load_word(c, sp), dp = c.fresh();
+        c.line("  (let " + dp + " (ptr " + wty() + ") (offset " + c.reg(i) + " 0))");
+        c.line("  (store " + wty() + " " + dp + " " + w + ")");
       }
       c.line(") (else");
       c.line("  (let " + full + " long (call long &\"mrbbc_bind\" " + c.reg(1) + " %1 %2 " + kwop + " (const long " +
