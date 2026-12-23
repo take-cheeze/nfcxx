@@ -1,0 +1,1 @@
+Linux mrustc sessions run the snapshot compiler when it is built, so the first build of a session no longer waits for a compiler parent to load the libraries. After a cold build with the compiled SSA helper, the driver fills the function cache in the background for the next edit.

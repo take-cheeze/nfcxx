@@ -1,0 +1,1 @@
+- mrbbc does not build a literal array that is only asked `include?` (`%w[a b].include?(x)`, `[a, :b].include?(x.to_s)`): the items are compared in place, and a list of String literals is a packed static table that allocates nothing (ARY_INCLUDE, a closed-world rule; docs/notes/mrbbc-pathb.md).

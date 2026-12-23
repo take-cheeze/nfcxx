@@ -1,0 +1,1 @@
+[[:assign, :assign, :other], :empty, :label, :other, :one, :symbol, :other, :other, true, false, true, false, ["n1", "l1", "w1", nil, "n2", "w2", "l2", "n1", "l1", "w1", nil, "n2", "w2", "l2", "n1", "l1", "w1", nil, "n2", "w2", "l2"], [[], [1], nil, nil, [2], nil, []], 10, ["a", "b"], nil, IO, String, String]

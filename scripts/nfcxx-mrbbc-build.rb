@@ -20,20 +20,23 @@ module NfcxxMrbbcBuild
     @cc_version = ''
   end
 
-  # The settings of a helper with a large heap (Helper#low_memory), [MRBBC_VALUE, RT_CFLAGS]: 4-byte values, which the runtime has on
-  # x86-64 Linux only among the 64-bit hosts, and a collection once half the live bytes were allocated instead of three times
-  # them. MRBBC_VALUE and RT_CFLAGS win.
-  def low_memory
+  # The settings of HELPER, [MRBBC_VALUE, RT_CFLAGS]: its gc_growth and small_values. Only x86-64 Linux has 4-byte values among the
+  # 64-bit hosts. MRBBC_VALUE and RT_CFLAGS win.
+  def runtime(helper)
     host = RbConfig::CONFIG.values_at('host_os', 'host_cpu')
-    small = host[0].start_with?('linux') && %w[x86_64 amd64].include?(host[1])
-    [ENV.fetch('MRBBC_VALUE', small ? '4' : '8'), "-DMRBBC_GC_GROWTH_PERCENT=50 #{ENV.fetch('RT_CFLAGS', '')}".strip]
+    small = helper.small_values && host[0].start_with?('linux') && %w[x86_64 amd64].include?(host[1])
+    growth = helper.gc_growth ? "-DMRBBC_GC_GROWTH_PERCENT=#{helper.gc_growth} " : ''
+    [ENV.fetch('MRBBC_VALUE', small ? '4' : '8'), "#{growth}#{ENV.fetch('RT_CFLAGS', '')}".strip]
   end
 
-  # [MRBBC_VALUE, RT_CFLAGS] of any other build
+  # The core constants a helper reads once at its start (`x.is_a?(Array)`, `when String`), not at each use. No helper assigns one.
+  CORE_CONSTS = File.join(ROOT, 'scripts/nfcxx-mrbbc-core-consts.txt')
+
+  # [MRBBC_VALUE, RT_CFLAGS] of a build that is no helper's
   def defaults = [ENV.fetch('MRBBC_VALUE', '8'), ENV.fetch('RT_CFLAGS', '')]
 
   # what a build depends on besides its input files: WHAT (lines naming the program) and the toolchain's settings (RUNTIME:
-  # low_memory's or defaults')
+  # runtime's or defaults')
   def settings(what, runtime: defaults)
     [*what, "value #{runtime[0]}", "cc #{cc}", "cc-version #{cc_version}", "rt-cflags #{runtime[1]}",
      "qbe #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.qbe)}",
@@ -53,11 +56,14 @@ module NfcxxMrbbcBuild
 
   # build SOURCES (in load order) into EXE and write its stamp from SETTINGS; INPUTS are further files EXE goes stale against
   # (KEEP: those to list even outside the repository). IR_OUTPUT: where to keep the program's Path B IR, or nil. Returns EXE.
-  # RUNTIME: as settings has it. Aborts (SystemExit) when the build fails.
-  def build(exe, sources:, settings:, return_status: false, inputs: [], keep: [], ir_output: nil, runtime: defaults)
+  # RUNTIME: as settings has it. CORE_CONSTS: the constants' file (CORE_CONSTS for a helper), or nil. Aborts (SystemExit) when the build fails.
+  def build(exe, sources:, settings:, return_status: false, inputs: [], keep: [], ir_output: nil, runtime: defaults,
+            core_consts: nil)
     inputs = inputs.dup
+    inputs << core_consts if core_consts
     built = ScriptWorldMrbbcBuild.build(sources: sources, output: exe, return_status: return_status, inputs: inputs,
-                                        ir_output: ir_output, value: runtime[0], rt_cflags: runtime[1])
+                                        ir_output: ir_output, value: runtime[0], rt_cflags: runtime[1],
+                                        closed_native: core_consts)
     inputs += $LOADED_FEATURES + NfcxxMrbbc::TOOLCHAIN_EXTRA.flat_map { |pattern| Dir.glob(pattern, base: ROOT) }
     NfcxxMrbbc.write_stamp(built, settings, stamp_inputs(inputs, keep: keep))
     built

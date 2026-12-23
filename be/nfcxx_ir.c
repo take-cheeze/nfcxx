@@ -8147,11 +8147,13 @@ static void ir_cu_push(a_variable_ptr v)
 
 /* The calls of the cleanup functions of the variables above count `to`, most recent first (they stay on the stack: the code
    after a jump is still lowered). */
+static int ir_omp_allocd_free(a_variable_ptr v, int d);
 static void ir_cu_run(int to, int d)
 {
   int i;
   for (i = ir_cu_n - 1; i >= to; i--) {
     a_variable_ptr v = ir_cu_vars[i];
+    if (v->cleanup_routine == NULL) { (void)ir_omp_allocd_free(v, d); continue; }      /* memory of an `omp allocate` */
     ir_line(d, ir_fmt("(eval (call void &\"%s\" %s))", ir_rout_name(v->cleanup_routine), ir_var_addr(v, v->type, 0).s));
   }
 }

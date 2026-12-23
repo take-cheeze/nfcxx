@@ -1,8 +1,8 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# mrbbc-used-builtins.rb PROGRAM.ir [RUNTIME_DIR]: the codes of the builtins a lowered program can reach through the
-# runtime's dispatchers, as a header to compile the runtime with (-include). For a dispatcher that every call of the
+# mrbbc-used-builtins.rb [--literal-respond-to] PROGRAM.ir [RUNTIME_DIR]: the codes of the builtins a lowered program can
+# reach through the runtime's dispatchers, as a header to compile the runtime with (-include). For a dispatcher that every call of the
 # program gives a constant code, MRBBC_USED_<NAME>(c) is whether c is one of those codes or of the codes the runtime's own
 # sources (RUNTIME_DIR, default tests/mrbbc/runtime: mrbrt*.c and mruby_compat) pass it; mrbrt.c raises NotImplementedError
 # for any other code, so the compiler drops their cases ("the builtin codes of the program" in mrbrt.c). A dispatcher
@@ -11,6 +11,9 @@
 # By the program's symbols (its symbol table's names: what a name the program wrote can be; a name it makes at run time is
 # not among them): MRBBC_USED_BY_NAME_<ID>, whether it has the name of a builtin that only a name reaches (BY_NAME in the
 # runtime's sources), and MRBBC_CORE_METHODS_CUT, mrbbc_core_methods.inc's table with only those names (CORE_LISTS).
+#
+# --literal-respond-to: the program asks a core value respond_to? only of names it wrote, so the cut table answers; one
+# made at run time (to_sym, a String) raises NotImplementedError. Without it, a program with a respond_to? links the whole table.
 #
 # A runtime call whose code is not a constant must be one this script knows forwards a code the dispatcher was already
 # given (FORWARDS); any other aborts, so a new one is looked at before a build can drop a code it passes.
@@ -72,8 +75,9 @@ def split_args(s, i, sep)
   [args, j + 1]
 end
 
-abort "usage: #{$PROGRAM_NAME} PROGRAM.ir [RUNTIME_DIR]" unless [1, 2].include?(ARGV.size)
-ir = File.read(ARGV[0])
+literal_respond_to = !ARGV.delete('--literal-respond-to').nil?
+abort "usage: #{$PROGRAM_NAME} [--literal-respond-to] PROGRAM.ir [RUNTIME_DIR]" unless [1, 2].include?(ARGV.size)
+ir = File.binread(ARGV[0]) # (split_args reads it a character at a time, which UTF-8 makes slow)
 rt = ARGV[1] || File.expand_path('../tests/mrbbc/runtime', __dir__)
 
 used = Hash.new { |h, k| h[k] = [] }
@@ -206,14 +210,21 @@ puts "#define MRBBC_USED_TIME #{time_used ? 1 : 0}"
 puts '#define MRBBC_USED_BY_NAME 1'
 by_name.sort.each { |id, kept| puts "#define MRBBC_USED_BY_NAME_#{id} #{kept ? 1 : 0}" }
 # mrbbc_core_methods.inc's table, each list cut down to the program's symbols (a class keeps its line and its ancestors).
-# Not for a program that asks by a name made at run time: it links the whole table, which then answers every name.
+# Not for a program that asks by a name that may be made at run time: it links the whole table, which answers every name.
+# With --literal-respond-to, respond_to? is no such question: MRBBC_LITERAL_RESPOND_TO has it refuse a name that is not in
+# the program's symbol table (which the IR must have, --sym-ids).
 respond_code = File.read(File.join(rt, 'mrbrt.h'))[/enum mrbbc_reflection \{(.*?)\}/m, 1].to_s.split(',').map(&:strip).index('MRBBC_R_RESPOND_TO')
-whole = ir =~ /\(call \S+ &"mrbbc_(?:respond_to|mod_query|send_fail_dyn|find_no_name)(?:_u)?" / || by_name['RESPOND_TO'] ||
-        dynamic['mrbbc_reflect'] || used['mrbbc_reflect'].include?(respond_code)
+whole = ir =~ /\(call \S+ &"mrbbc_(?:mod_query|send_fail_dyn|find_no_name)(?:_u)?" / ||
+        (!literal_respond_to && (ir =~ /\(call \S+ &"mrbbc_respond_to(?:_u)?" / || by_name['RESPOND_TO'] ||
+                                 dynamic['mrbbc_reflect'] || used['mrbbc_reflect'].include?(respond_code)))
 lists = File.join(rt, 'mrbbc_core_methods.inc')
 if File.exist?(lists) && !whole
   rows = File.read(lists).scan(/^    "([^"\\ ]+)\\0"\n    "(.*?)\\0"\n    "(.*?)\\0"\n    "(.*?)\\0"$/)
   abort "#{lists}: no lines" if rows.empty?
+  if literal_respond_to
+    abort "#{ARGV[0]}: --literal-respond-to needs the symbol table of --sym-ids" unless ir.include?('&"mrbbc_symtab_init')
+    puts '#define MRBBC_LITERAL_RESPOND_TO 1'
+  end
   cut = ->(names) { (names.split & symbols).map { |n| "#{n} " }.join }
   puts "#define MRBBC_CORE_METHODS_CUT #{rows.map { |cls, own, up, undefined| "\"#{cls}\\0 #{cut.(own)}\\0#{up}\\0 #{cut.(undefined)}\\0\"" }.join(' ')}"
 end

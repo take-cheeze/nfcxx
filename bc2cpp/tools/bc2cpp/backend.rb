@@ -143,6 +143,10 @@ module Bc2cppBackend
     lower_args.concat(ENV.fetch('BC2CPP_MRBBC_WITHOUT_GEMS', '').split(',').reject(&:empty?).map { |g| "--without-gem=#{g}" })
     # BC2CPP_MRBBC_UNUSED_GEMS=1: the gems the program cannot name are taken out too (the lowerer's --without-unused-gems)
     lower_args << '--without-unused-gems' if ENV['BC2CPP_MRBBC_UNUSED_GEMS'] == '1'
+    # BC2CPP_MRBBC_CLOSED_NATIVE=FILE: core constants, one per line, that the program reads once at its start (the lowerer's
+    # --closed-native)
+    core = ENV['BC2CPP_MRBBC_CLOSED_NATIVE'].to_s
+    lower_args << "--closed-native=#{core}" unless core.empty? || rt_cflags.include?('MRBBC_GC_MMTK=1')
     lower_and_emit(lower, lower_args + [bytecode], emit)
   end
 

@@ -249,7 +249,11 @@ enum Op : std::uint8_t {
   X(STATIC_FIELD) X(STATIC_BLOCK) X(SET_HOME) X(TO_PROPKEY) X(YIELD) X(DELEGATE) X(GET_HELPER) X(CHECK_ITER_RESULT) \
   X(ITER_OPEN) X(ITER_STEP) X(ITER_REST) X(ITER_DONE) X(ITER_CLOSE) X(NEW_REGEX) X(GEN_START) X(DIRECT_EVAL) X(HAS_WITH) X(TO_OBJECT) \
   X(ADELEG_CALL) X(ADELEG_END) X(ADELEG_CAUGHT) \
-  X(JF_LT) X(JF_LE) X(JF_GT) X(JF_GE) X(INC_LOCAL) X(INC_CELL) X(TO_KEY) X(GDECL) X(INIT_LEX) X(IS_THROW) X(DELETE_GLOBAL)
+  X(JF_LT) X(JF_LE) X(JF_GT) X(JF_GE) X(INC_LOCAL) X(INC_CELL) X(TO_KEY) X(GDECL) X(INIT_LEX) X(IS_THROW) X(DELETE_GLOBAL)                                                      \
+  /* Fused pairs (Compiler::fuse): the first instruction of a pair, rewritten to do the work of both when that needs no  \
+     more than a look at the operands; the second one stays where it was and is skipped then, and run as it is otherwise. */ \
+  X(PUT_LOCAL) X(GET_LOCAL2) X(LOCAL_PROP) X(LOCAL_METHOD) X(THIS_PROP)                                                      \
+  X(ADD_INT) X(SUB_INT) X(BAND_INT) X(BOR_INT) X(BXOR_INT) X(SHL_INT) X(SHR_INT) X(USHR_INT) X(LT_INT) X(SEQ_INT)
 #define X(n) OP_##n,
   NFCAST_JS_OPS(X)
 #undef X
@@ -456,6 +460,36 @@ struct StateImpl {
 
   // ---- heap ----
   GcObj* heap = nullptr;
+  // The C stack used since the host entered the State (State::max_c_stack). The outermost CEntry is where that was.
+  std::uintptr_t c_origin = 0;
+  static std::uintptr_t c_here() {
+#if defined(__GNUC__) || defined(__clang__)
+    return reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
+#else
+    volatile char probe = 0;
+    return reinterpret_cast<std::uintptr_t>(&probe);
+#endif
+  }
+  std::size_t c_stack_used() const {
+    if (!c_origin) return 0;
+    std::uintptr_t at = c_here();
+    return at > c_origin ? at - c_origin : c_origin - at;
+  }
+  bool c_stack_low() const { return c_stack_used() > S.max_c_stack; }
+  std::size_t c_stack_room() const {
+    std::size_t used = c_stack_used();
+    return used < S.max_c_stack ? S.max_c_stack - used : 1;
+  }
+  struct CEntry {
+    StateImpl& I;
+    bool outermost;
+    explicit CEntry(StateImpl& i) : I(i), outermost(!i.c_origin) {
+      if (outermost) I.c_origin = c_here();
+    }
+    ~CEntry() {
+      if (outermost) I.c_origin = 0;
+    }
+  };
   std::size_t nobjs = 0, gc_threshold = 20000;
   std::size_t str_bytes = 0;  // of the strings made since the last collection: a few large ones are due one too
   bool gc_pending = false;
@@ -558,6 +592,13 @@ struct StateImpl {
 
   // Own properties by atom (no index keys, no specials).
   Prop* find_own(Object* o, GcObj* key);
+  // A typed array's key that is a number's text ("1.5", "-0", "NaN", an index past 2^32) without being a valid index:
+  // an element the array has not and never will, not a property (CanonicalNumericIndexString).
+  bool ta_no_element(Object* o, const Key& k);
+  // OP_GET_PROP / OP_SET_PROP on an object when a look at its properties (and, to read, its prototypes') settles it;
+  // false: the general path. SITE is the instruction, whose `b` remembers where the receiver had the property.
+  bool get_named(Object* o, Str* name, Ins* site, Value& out);
+  bool set_named(Object* o, Str* name, Ins* site, Value v);
   Prop* add_prop(Object* o, GcObj* key, Value v, std::uint8_t flags);
   void remove_prop(Object* o, GcObj* key);
   void set_data(Object* o, Str* key, Value v, std::uint8_t flags = P_ALL);  // define or overwrite, for setup code
@@ -747,6 +788,13 @@ std::string utf16_to_utf8(std::u16string_view s);
 std::u16string utf8_to_utf16(std::string_view s);
 std::uint64_t hash_value(Value v);  // for Map / Set keys (SameValueZero)
 const char* op_name(int op);
+
+// ToInt32 of a number: the value itself when it is in range, else modulo 2^32 (NaN and the infinities give 0).
+std::int32_t num_to_int32_slow(double d);
+inline std::int32_t num_to_int32(double d) {
+  if (d >= -2147483648.0 && d <= 2147483647.0) return static_cast<std::int32_t>(d);
+  return num_to_int32_slow(d);
+}
 
 inline bool is_index_num(double d, std::uint32_t& i) {
   if (d >= 0 && d < 4294967295.0) {

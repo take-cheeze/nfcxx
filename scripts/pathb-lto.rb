@@ -34,9 +34,13 @@ module PathbLto
   MAGIC_RE = /\Anfcxx-lto (1s?) /
   # options that take the next argument, which is then not an input file
   WITH_ARG = %w[-o -L -l -T -u -e -z -x -B -I -isystem -include -Xlinker -MF -MT -MQ --param -aux-info -m].freeze
-  # link options under which a definition nothing else names can be made internal: they do not export the program's symbols
-  # and do not name symbols themselves. Any other option turns that step off.
-  PLAIN = %w[-pthread -pie -no-pie -static -static-pie -static-libgcc -static-libstdc++ -s -w -g -pipe -m64 -nostartfiles].freeze
+  # link options under which a definition nothing else names can be made internal: they do not name symbols, or only to say
+  # which ones the output exports (EXPORT_WL, -shared, -rdynamic), which the dynamic symbols of the trial link show
+  # (exported_symbols). Any other option turns that step off.
+  EXPORT_WL = /\A(?:-E|--(?:no-)?export-dynamic|--export-dynamic-symbol(?:-list)?(?:=.*)?|--version-script(?:=.*)?|--dynamic-list(?:=.*)?|--dynamic-list-data|--dynamic-list-cpp-new|--dynamic-list-cpp-typeinfo|--exclude-libs(?:=.*)?|-Bsymbolic|-Bsymbolic-functions|-soname(?:=.*)?|--soname(?:=.*)?|-h|--no-undefined|--dynamic-linker(?:=.*)?|-I|-Map(?:=.*)?)\z/
+  # ... whose value may be the next word
+  VALUE_WL = %w[--export-dynamic-symbol --export-dynamic-symbol-list --version-script --dynamic-list --exclude-libs -soname --soname -h --dynamic-linker -I -Map -rpath -rpath-link].freeze
+  PLAIN = %w[-shared -rdynamic -pthread -pie -no-pie -static -static-pie -static-libgcc -static-libstdc++ -s -w -g -pipe -m64 -nostartfiles].freeze
   PLAIN_RE = /\A(?:-[LlOgWf]|-std=|-march=|-mtune=|-D|-I)/
   PLAIN_WL = /\A(?:--gc-sections|--no-gc-sections|--as-needed|--no-as-needed|-O\d|--build-id(?:=.*)?|-rpath(?:=.*)?|-rpath-link(?:=.*)?|--enable-new-dtags|--disable-new-dtags|--start-group|--end-group|-z|relro|norelro|now|lazy|noexecstack|defs|--no-undefined|--hash-style=.*|--icf=.*|--strip-all|--strip-debug|-s|-S|--threads(?:=.*)?|--no-threads|--fatal-warnings|--no-fatal-warnings|--color-diagnostics(?:=.*)?|--sort-common|--warn-common|-Bstatic|-Bdynamic|--push-state|--pop-state|-(?:static|dy|dn))\z/
 
@@ -167,19 +171,62 @@ module PathbLto
   def export_reason(cmd)
     return "NFCXX_LTO_INTERNALIZE=0" if ENV["NFCXX_LTO_INTERNALIZE"] == "0"
     raw = raw_linker?(cmd)   # ld itself: its options are not behind -Wl,
+    value = false            # the next linker word is the value of the one before (-Wl,-soname,x.so or -Wl,-soname -Wl,x.so)
+    linker_word = lambda do |w|
+      if value
+        value = false
+        next true
+      end
+      value = VALUE_WL.include?(w)
+      w.match?(PLAIN_WL) || w.match?(EXPORT_WL)
+    end
     skip = true
     cmd.each do |a|
       if skip then skip = false
+      elsif raw && value then value = false
       elsif a == "-o" || a == "-L" || a == "-l" || a == "-z" || (raw && a == "-m") then skip = true
-      elsif raw && a.start_with?("-") && (a =~ PLAIN_WL || a =~ /\A-[Ll]./ || a == "-nostdlib") then nil
+      elsif raw && a.start_with?("-") && (a =~ /\A-[Ll]./ || a == "-nostdlib" || linker_word.(a)) then nil
       elsif !a.start_with?("-") || PLAIN.include?(a) then nil
       elsif a.start_with?("-Wl,")
-        bad = a.split(",").drop(1).find { |w| w !~ PLAIN_WL && !w.include?("/") && w !~ /\A\$ORIGIN/ }
-        return "the link option #{a}" if bad
+        return "the link option #{a}" unless a.split(",").drop(1).all?(&linker_word)
       elsif a =~ PLAIN_RE then nil
       else return "the link option #{a}"
       end
     end
+    nil
+  end
+
+  # After a trial link that failed: whether the link itself is what fails, so that compiling the module for it would only
+  # delay the linker's report. An input file is missing; or the objects do not link as they are (not asked of a slim unit:
+  # its stub refers to all that its IR names, also from code that the compile drops).
+  def link_fails?(cmd, dir, groups)
+    skip = true   # the program
+    cmd.each do |a|
+      if skip then skip = false
+      elsif WITH_ARG.include?(a) then skip = true
+      elsif !a.start_with?("-") && a =~ /\.(?:o|a|so)\z/ && !File.exist?(a) then return true
+      end
+    end
+    return false if groups.values.flatten.any?(&:slim)
+    probe = cmd.dup
+    out_at = probe.index("-o")
+    if out_at then probe[out_at + 1] = File.join(dir, "trace.out")
+    else probe.push("-o", File.join(dir, "trace.out"))
+    end
+    _text, st = Open3.capture2e(*probe)
+    !st.success?
+  rescue SystemCallError
+    false
+  end
+
+  # The names the output of the trial link (trace_link) exports: its dynamic symbols, defined or not. A shared library's
+  # interface, less what a version script makes local; for a program, what -rdynamic or a dynamic list adds and what a
+  # library of the link refers to. nil when nm fails.
+  def exported_symbols(file)
+    text, st = Open3.capture2("nm", "-D", "-P", file, err: File::NULL)
+    return nil unless st.success?
+    text.each_line.to_h { |l| [l[/\A\S+/].to_s.sub(/@.*\z/, ""), true] }
+  rescue SystemCallError
     nil
   end
 
@@ -247,7 +294,7 @@ module PathbLto
   end
 
   def merge_cmd(merged, irs, extra = [])
-    Open3.capture2(RbConfig.ruby, File.join(ROOT, "scripts", "pathb-lto-merge.rb"), *extra, "-o", merged, *irs)
+    Open3.capture2(RbConfig.ruby, File.join(ROOT, "scripts", "pathb-lto-merge.rb"), *extra, "--units=#{merged}.units", "-o", merged, *irs)
   end
 
   # A stored unit of the link. pos: the index in the command of the file it came from; owner: that file ([path] or
@@ -301,12 +348,18 @@ module PathbLto
     return "a small module" unless st.success? && n >= 2
     part = ->(k) { "#{prefix}.p#{k}" }
     done = Array.new(n)
-    workers = n.times.map do |k|
+    compile = lambda do |k|
       Thread.new do
         _o, e, s = Open3.capture3(env, *pathb_cc, "--lto-ir=#{part.(k)}.ir", *fl, "--ir-opt=none", "--lto-part=#{part.(k)}", "-o", "#{part.(k)}.o")
         done[k] = s.success? && File.file?("#{part.(k)}.o") ? :ok : "part #{k}: #{e.lines.first.to_s.chomp}"
       end
     end
+    # NFCXX_LTO_CACHE: a part's facts (below) depend on its IR alone, its code on the answer to them as well, for the names
+    # its IR has. A part whose facts are in the cache waits for the answer before it is known whether its code is too.
+    texts = n.times.map { |k| cache_key("part") ? File.binread("#{part.(k)}.ir") : nil }
+    facts = texts.map { |t| t && cache_key("facts", fl.join("\x1f"), t) }
+    held = n.times.select { |k| cache_get(facts[k], "#{part.(k)}.facts.got") && File.rename("#{part.(k)}.facts.got", "#{part.(k)}.facts") }
+    workers = (n.times.to_a - held).map { |k| compile.(k) }
     # The exception tables' nothrow analysis is the whole module's (nothrow_callees of scripts/pathb-ssa-qbe.rb): every part
     # writes what its functions call and waits; the functions from which no exception can leave are the answer to all.
     good = nil
@@ -322,9 +375,24 @@ module PathbLto
       File.write("#{part.(k)}.good.tmp", good ? good.map { |name| "#{name}\n" }.join : "")
       File.rename("#{part.(k)}.good.tmp", "#{part.(k)}.good")
     end
+    good_set = (good || []).to_h { |name| [name, true] }
+    objs = texts.map do |t|
+      next unless t && good
+      named = t.scan(/"((?:[^"\\]|\\.)*)"/).flatten.uniq.select { |name| good_set[name] }.sort
+      cache_key("code", fl.join("\x1f"), t, named.join("\n"))
+    end
+    hits = held.select { |k| cache_get(objs[k], "#{part.(k)}.o") }
+    hits.each { |k| done[k] = :ok }
+    workers.concat((held - hits).map { |k| compile.(k) })
     workers.each(&:join)
     failed = done.find { |d| d != :ok }
     return failed if failed || good.nil?
+    n.times do |k|
+      next if hits.include?(k)
+      cache_put(facts[k], "#{part.(k)}.facts")
+      cache_put(objs[k], "#{part.(k)}.o")
+    end
+    note("#{hits.size} of #{n} parts are from the cache") if texts[0]
     n.times do |k|
       next unless File.size?("#{part.(k)}.globalize")
       return "objcopy failed" unless system("objcopy", "--globalize-symbols=#{part.(k)}.globalize", "#{part.(k)}.o", err: File::NULL)
@@ -375,8 +443,37 @@ module PathbLto
     files = Dir[File.join(ROOT, "scripts", "pathb-*")] + Dir[File.join(ROOT, "build", "mrbbc-scripts", "*")] +
             [File.join(ROOT, "build", "qbe", "qbe")]
     # (and the settings that change what a compile writes: the inliner's and the passes')
-    env = ENV.select { |k, _| k.start_with?("NFCXX_INLINE", "NFCXX_PATHB", "NFCXX_IR_OPT", "PATHB_") }.sort.map { |k, v| "#{k}=#{v}" }
+    env = ENV.select { |k, _| k.start_with?("NFCXX_", "PATHB_") && !k.start_with?("NFCXX_LTO") && !k.end_with?("_JOBS", "_MRBBC_MAX", "_RUBY_YJIT") }
+    env = env.sort.map { |k, v| "#{k}=#{v}" }
     Digest::SHA256.hexdigest((files.sort.map { |f| File.file?(f) ? "#{f} #{File.size(f)} #{File.mtime(f).to_f}" : f } + env).join("\n"))
+  end
+
+  # NFCXX_LTO_CACHE=DIR: what a link compiled, under the hash of all it was made from (tool_stamp among it). Nothing here
+  # removes old entries; the directory can be deleted at any time.
+  def cache_key(kind, *from)
+    dir = ENV["NFCXX_LTO_CACHE"].to_s
+    return nil if dir.empty?
+    @stamp ||= tool_stamp
+    File.join(dir, Digest::SHA256.hexdigest([kind, @stamp, *from.map { |x| "#{x.bytesize}:#{x}" }].join("\0")))
+  end
+
+  # The entry KEY to FILE; false when there is none
+  def cache_get(key, file)
+    return false unless key && File.file?(key)
+    FileUtils.cp(key, file)
+    true
+  rescue SystemCallError   # (deleted meanwhile)
+    false
+  end
+
+  def cache_put(key, file)
+    return unless key
+    FileUtils.mkdir_p(File.dirname(key))
+    tmp = "#{key}.#{Process.pid}.#{Thread.current.object_id}.tmp"
+    FileUtils.cp(file, tmp)
+    File.rename(tmp, key)
+  rescue SystemCallError => e
+    note("the cache could not be written (#{e.message})")
   end
 
   # -flto=thin (NFCXX_LTO_MODE=thin; docs/notes/pathb-lto.md, "Thin"): the units IRS are not merged. Each is compiled by
@@ -390,8 +487,7 @@ module PathbLto
     report, st = Open3.capture2(RbConfig.ruby, File.join(ROOT, "scripts", "pathb-lto-thin.rb"), "--prefix=#{prefix}.t", *extra, *irs)
     return "the import step failed" unless st.success?
     report.each_line { |l| note("thin: #{l.chomp}") }
-    cache = ENV["NFCXX_LTO_CACHE"].to_s
-    stamp = cache.empty? ? nil : tool_stamp
+    cached = !cache_key("thin").nil?   # (and the stamp is made before the threads start)
     jobs = [(ENV["NFCXX_LTO_JOBS"] || Etc.nprocessors).to_i, 1].max
     n = irs.size
     done = Array.new(n)
@@ -402,20 +498,15 @@ module PathbLto
         while (k = queue.shift)
           ir = "#{prefix}.t#{k}.ir"
           o = "#{prefix}.t#{k}.o"
-          key = [stamp, flags, File.binread(ir), File.binread("#{ir}.imported")]
-          kept = stamp && File.join(cache, "#{Digest::SHA256.hexdigest(key.join("\0"))}.o")
-          if kept && File.file?(kept)
-            FileUtils.cp(kept, o)
+          key = cache_key("thin", flags, File.binread(ir), File.binread("#{ir}.imported"))
+          if cache_get(key, o)
             hits += 1
             done[k] = :ok
             next
           end
           _o, e, s = Open3.capture3({ "NFCXX_LTO" => "0" }, *pathb_cc, "--lto-ir=#{ir}", *fl, "-o", o)
           done[k] = s.success? && File.file?(o) ? :ok : "unit #{k}: #{e.lines.first.to_s.chomp}"
-          next unless kept && done[k] == :ok
-          FileUtils.mkdir_p(cache)
-          FileUtils.cp(o, "#{kept}.#{Process.pid}.tmp")
-          File.rename("#{kept}.#{Process.pid}.tmp", kept)
+          cache_put(key, o) if done[k] == :ok
         end
       end
     end
@@ -427,16 +518,27 @@ module PathbLto
     if File.size?("#{prefix}.t.localize")
       return "objcopy failed" unless system("objcopy", "--localize-symbols=#{prefix}.t.localize", obj, err: File::NULL)
     end
-    note("thin: #{n} units compiled side by side#{stamp ? ", #{hits} from the cache" : ""}")
+    note("thin: #{n} units compiled side by side#{cached ? ", #{hits} from the cache" : ""}")
     nil
   end
 
   # The merged module FILE to OBJ: in parts where that applies, else whole. Returns nil, or what went wrong.
   def compile_module(file, flags, obj)
+    # the whole module, when nothing of it changed (a part is cached by itself, parts_of)
+    units = File.file?("#{file}.units") ? File.binread("#{file}.units") : ""
+    how = %w[NFCXX_LTO_PARTITIONS NFCXX_LTO_PART_MIN NFCXX_LTO_UNIT_BUDGETS NFCXX_LTO_JOBS].map { |v| ENV[v].to_s }.join(" ")
+    key = cache_key("module", flags, how, Etc.nprocessors.to_s, units, File.binread(file))
+    if cache_get(key, obj)
+      note("the module's code is from the cache")
+      return nil
+    end
     why = compile_parts(file, flags, obj, obj.delete_suffix(".o"))
-    return nil unless why
-    note("the module's code is generated in one piece (#{why})")
-    compile_ir(file, flags, obj)
+    if why
+      note("the module's code is generated in one piece (#{why})")
+      why = compile_ir(file, flags, obj)
+    end
+    cache_put(key, obj) if why.nil?
+    why
   end
 
   def rewrite(cmd, dir)
@@ -461,6 +563,10 @@ module PathbLto
     return cmd if groups.empty? && archives.empty? && cmd.none? { |a| a.start_with?("-l") }
 
     traced = trace_link(cmd, dir)
+    if traced.nil? && link_fails?(cmd, dir, groups)
+      note("the link fails without -flto too: nothing is compiled for it")
+      return cmd
+    end
     note("the link with a map did not succeed: archives are not looked into and nothing is made internal") unless traced
     files, taken, included = traced || [[], {}, {}]
     # the archive members this link takes that carry IR
@@ -527,7 +633,9 @@ module PathbLto
           end
         end
         named = named_symbols(files.reject { |f| own[f] } + set.map { |u| helper[u] }.compact, skip)
-        next nil unless named
+        exported = exported_symbols(File.join(dir, "trace.out"))
+        next nil unless named && exported
+        named.merge!(exported)
         list = File.join(dir, "lto#{g}.named")
         File.write(list, named.keys.join("\n") + "\n")
         list
@@ -551,6 +659,7 @@ module PathbLto
       active = units
       merged = File.join(dir, "lto#{g}.ir")
       internal = nil
+      direct = nil
       5.times do
         if active.size < 2
           active.each { |u| u.why ||= "no other object with the same code options to merge it with" }
@@ -578,6 +687,7 @@ module PathbLto
         in_ok.clear
         ok.each { |u| in_ok[u] = true }
         internal = report[/^internal (\d+)/, 1]
+        direct = report[/^virtual (\d+)/, 1]
         if ok.size == active.size
           break
         end
@@ -596,6 +706,7 @@ module PathbLto
           active.each { |u| u.joined = true }
           place[active[0].pos].push(obj, *active.map { |u| helper[u] }.compact)
           note("#{internal} definitions made internal") if internal
+          note("#{direct} virtual calls have one known target") if direct
         end
       end
       # a slim unit that did not join has no code yet: compiled alone, several at a time

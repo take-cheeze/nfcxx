@@ -43,6 +43,7 @@ static void set_up(State& S) {
     return NRes::ret(r.value);
   }));
   S.set(host, "gc", S.native("gc", [](State&, const CallArgs&, void*) { return NRes::ret(); }));
+  if (const char* c_stack = getenv("NFCAST_JS_C_STACK")) S.max_c_stack = static_cast<std::size_t>(atol(c_stack));  // bytes
   const char* stress = getenv("NFCAST_JS_GC_STRESS");
   S.gc_stress = stress && *stress == '1';
   S.module_loader = [](const std::string& specifier, const std::string& referrer, std::string& name, std::string& source) {

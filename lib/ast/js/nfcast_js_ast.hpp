@@ -109,6 +109,7 @@ struct ParseContext {
   bool in_function = false; // new.target is allowed
   bool super_prop = false;  // super.x is allowed
   bool module = false;      // module code: strict, import and export declarations, await at the top level
+  std::size_t c_stack = 0;  // bytes of C stack the parser may recurse on (0: only the count of nested constructs limits it)
 };
 
 void parse_program(std::string_view src, Ast& ast, const ParseContext& where = ParseContext());

@@ -107,7 +107,7 @@ module MonomirInline
       init << "\t\tASSIGN var#{fresh} = =#{args[i]};\n"
       fresh += 1
     end
-    code.scan(/^\tlet (var\d+):/) do |v,|
+    code.scan(/^\tlet (var\d+):/).flatten.each do |v|   # (not `|v,|`: mruby's compiler, which mrbbc builds with, reads that as |v|)
       names[v] = "var#{fresh}"
       fresh += 1
     end

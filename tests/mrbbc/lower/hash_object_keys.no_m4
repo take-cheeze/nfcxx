@@ -1,0 +1,1 @@
+# Thousands of object keys exceed Cortex-M4 192 KiB SRAM (NoMemoryError there).

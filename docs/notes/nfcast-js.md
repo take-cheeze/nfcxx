@@ -72,6 +72,17 @@ What does nest a run on the C stack is JavaScript called **from C**: a host nati
 `valueOf` / a getter reached from inside a helper (`a + obj`, `String(obj)`, `JSON.stringify`'s `toJSON`, a string
 `replace` with a function).
 
+**The C stack has a budget**, `State::max_c_stack` (192 KiB by default, which fits a 256 KiB stack), measured from where
+the host entered the State. Three things recurse on it and each checks it: the parser (which also counts nested
+constructs), the compiler's walk of statements and expressions, and a nested run or a native called from a native (a
+nested array's `join`). Past the budget the program gets a `SyntaxError` ("Too much nesting") or a `RangeError`, where
+it used to end the process: a `valueOf` that recursed 1000 deep, or a sum of 600 terms, overflowed a 256 KiB stack.
+Operator chains do not recurse at all: `a + b + c + ...` and `a && b && ...` lean to the left as deep as they are
+long, and the compiler walks that spine in a loop, so a concatenation of 100,000 strings compiles. What stays bounded
+by the budget is real nesting (about 240 parentheses, 380 blocks, 430 chained conditionals, 190 `else if`s with the
+default) and chains that lean right or go through calls and members. `tests/nfcast-js/deep.py` runs such programs on a
+256 KiB stack.
+
 **Exceptions** use a handler stack: `TRY_PUSH` records the frame, the handler and the stack depth; a throw cuts back to the
 newest handler of the running `run()`. No C++ exception is involved: a helper that throws sets the pending exception and
 returns false. A `finally` block is compiled inline at each exit of its `try` (fall-through, the handler that re-throws, and
@@ -159,15 +170,22 @@ run (JavaScript called from C) does not collect. A host that keeps a value acros
 
 ## Speed
 
-A plain switch-dispatched interpreter, with these shortcuts (each named in the source by the tag given):
+A plain switch-dispatched interpreter, with these shortcuts (each named in the source by the tag given), each with the
+general path behind it (`tests/nfcast-js/cases/fast_paths.js` runs the programs that break what each one assumes):
 
 - `PEEPHOLE`: the compiler merges a comparison with the jump after it, a store with the pop after it, and `i++` / `i--`
   whose value is not used into one instruction each. Arithmetic, bitwise operators and comparisons on two numbers do not
   leave the loop; an instruction is read in place, not copied.
+- `Compiler::fuse`, once a function is complete: the first instruction of the commonest remaining pairs (two `GET_LOCAL`s,
+  `GET_LOCAL` or `PUSH_THIS` then `GET_PROP`, `PUSH_INT` then an operator) becomes one that does the work of both when the
+  operands allow it and skips the second. The second stays where it was, for a jump that lands on it and for the cases the
+  fused one leaves to it, so no offset, line or stack depth changes.
 - `DIRECT_CALL`: in the built-ins written in JavaScript, `f.call(t, ...)` compiles to the call of `f` itself. A for-of
   over a generator takes each yielded value without a result object.
-- `FAST_GET`: a named property read walks ordinary objects' own data properties in the loop, and a store to an existing
-  own property is made in place; `GLOBAL_CACHE`: a global's instruction remembers where its property is. A store to an
+- `FAST_GET`: a named property's instruction remembers in `b` where its object had the property the last time, and
+  otherwise walks ordinary objects' own data properties; a store to an existing own property is made in place.
+  `GLOBAL_CACHE`: the same for a global. The position is used only when the key there is still the name and the property a
+  data property (writable, for a store): a deleted, moved or redefined property is simply not found there. A store to an
   array's hole or just past its end is made in place while no prototype has an indexed property (`PLAIN_PROTOS`).
 - `THREADED`: with GCC and Clang the hot instructions jump straight to the next one's code. `PLAIN_CALL`: a call of a
   function with nothing to set up but its frame is made in the loop.
@@ -180,11 +198,54 @@ A plain switch-dispatched interpreter, with these shortcuts (each named in the s
   follows can never match one of them.
 
 On 18 micro-benchmarks (calls, loops, properties, arrays, strings, JSON, regular expressions, typed arrays, `eval`) it is
-1.1 times slower than the quickjs-ng that rpg-maker-clone pins as a geometric mean, and 1.3 times leaving out the repeated
+1.1 times slower than the quickjs-ng that rpg-maker-clone pins as a geometric mean, and 1.25 times leaving out the repeated
 `eval`, which the cache makes about eight times faster than QuickJS's: level on method calls and float math, ahead on JSON, Map
 and Set, 1.4 to 1.8 times behind on calls, loops, properties and closures, about 2 times on array callbacks, string methods
-and generators, 3 times on regular expressions. Start-up (compiling the built-ins written in JavaScript) costs about 15 ms.
+and generators, 3 times on regular expressions. (Measured before
+the fused pairs and the remembered positions.) Start-up (compiling the built-ins written in JavaScript) costs about 15 ms.
 Not there: inline caches keyed on an object's shape (objects have no shapes), and a collection inside a nested run.
+
+`tests/nfcast-js/bench/run.sh` times three programs, each in one style of JavaScript, against Node.js and any other
+engine named (`NFCAST_JS_BENCH_ENGINES="quickjs-ng=/path/to/qjs"`); every engine must print the same lines. The styles
+are those of "The overhead of running JavaScript in WebAssembly" (00f.net, 2026-12-23), which measures an interpreter
+compiled to WebAssembly, the kind of engine this is, at 40 to 67 times Node's time on integer code:
+
+| Program | Style | nfcast-js | quickjs-ng | Node 22 |
+| --- | --- | --- | --- | --- |
+| `int_kernel.js` | ChaCha20 and SHA-256 over one typed array, as C compiled to JavaScript writes them | 2.8 s | 2.0 s | 0.08 s |
+| `class_tables.js` | classes, typed arrays, small loops of table lookups (matrices over GF(256)) | 0.6 s | 0.7 s | 0.06 s |
+| `objects.js` | MV-style sprites and battlers, a parser built from closures, strings | 2.3 s | 2.0 s | 0.20 s |
+
+Native x86-64, `-O2`, the whole process, on a shared machine where the same binary varies by 15 to 20%.
+
+### Ahead of time (a design, not started)
+
+The article's point is that an interpreter in WebAssembly cannot be made fast enough and a compiler can: its compilers
+run integer code at Node's speed where its interpreters need 40 to 67 times as long. A browser build and a PSP build
+have no JIT to fall back on, so for nfcast-js too the next order of magnitude is a lowering done when the player is
+built. What makes it fit this engine and its consumer:
+
+- **What is closed.** A game ships its own `rpg_*.js` and plugins, so the player does not know the program. But the core
+  scripts of one MV / MZ version are the same files in nearly every game, and a plugin changes them by replacing
+  functions on prototypes, not by editing them. So the unit is the function, not the program: the player is built with
+  the lowered functions of the stock core scripts, keyed by a hash of each function's bytecode and constants (taken in
+  `Compiler::finish`, before `fuse`). A function a game's script compiles to the same bytecode runs lowered; any other
+  (an edited core script, a plugin, a damage formula's `eval`) is interpreted. The guard is the hash, checked once per
+  function when it is compiled; nothing is assumed about the rest of the program, so there is no assumption for a
+  dynamic feature to break.
+- **The shape of the lowered code.** One C++ function per `FuncProto` that runs a frame from `f->pc` until control
+  leaves it (a call, a return, a throw, a `yield`) and tells `run()` which. The frame, the value stack and the handlers
+  stay as they are, so the collector, generators, exceptions and a direct `eval` reading the caller's cells need
+  nothing new, and JavaScript calls still do not recurse on the C stack. `Compiler::measure` already knows the stack
+  depth at every instruction, so stack slots become fixed offsets from the frame's base and the operand shuffling is
+  the C++ compiler's to remove. An instruction the emitter has no code for hands the frame to the evaluator at that
+  `pc`, which makes the emitter something that can grow one instruction at a time.
+- **What to expect.** That removes dispatch and stack traffic, not type checks: an estimate (not a measurement) is 3 to
+  5 times on `int_kernel.js` and much less on `objects.js`, whose time is in property lookup, calls and the collector.
+  Numbers unboxed in C++ locals need the next step, types inferred within a function (a local only ever assigned
+  `x | 0`), each inference with its guard.
+- **What to check it with.** The released JZ of the article miscompiled at `-O3` (`Math.ceil(5 / 2)` gave 2). Every
+  lowered function has the evaluator to be compared with: `tests/nfcast-js/cases` and test262 run both ways.
 
 ## What is supported
 
@@ -282,11 +343,14 @@ scope (QuickJS does not pass it either).
   (`tests/nfcast-js/regen.sh`, each file as a classic script): numbers and their formatting, strings, functions, scopes,
   objects, classes and their fields and private members, control flow, destructuring, arrays, Map / Set / iterators and
   their closing, generators, promises and async functions, async generators, regular expressions, typed arrays, JSON,
-  errors, and the idioms of MV's `rpg_*.js` (`mv_style.js`). Each program runs twice: as is, and with a collection at every
+  errors, the idioms of MV's `rpg_*.js` (`mv_style.js`), and the evaluator's short cuts against the programs that break
+  them (`fast_paths.js`). Each program runs twice: as is, and with a collection at every
   safe point;
 - runs `tests/nfcast-js/modules/main.mjs` as a module (a cycle, re-exports, a namespace, top-level `await`, `import()`),
   `tests/nfcast-js/newer/after_reference.js` (built-ins that Node.js 22 does not have: its output was checked by hand)
   and, when naraku's tables are built in, `tests/nfcast-js/unicode/*.js`;
+- runs `deep.py`: operator chains of 100,000 terms, and nesting and recursion from C 5000 deep, on a 256 KiB C stack:
+  each answers or is refused with an error, none ends the process;
 - runs `host.cpp`: natives and their errors, values both ways, the host calling JavaScript and a native calling back, native
   superclasses, host objects, pinned values, promise jobs, buffers shared with the host, the limits.
 

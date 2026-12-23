@@ -1,0 +1,13 @@
+# The core constants that the driver's compiled helpers read once, at their start (NfcxxMrbbcBuild::CORE_CONSTS; the lowerer's
+# --closed-native). One per line.
+Array
+Hash
+String
+Symbol
+Integer
+Float
+Struct
+StandardError
+Regexp
+Proc
+Range
