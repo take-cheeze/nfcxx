@@ -3539,7 +3539,10 @@ using the original method name; the invocation's root frame records that context
 A missing source raises NameError. An alias of a builtin the program does not define runs the builtin by its name on the
 receiver, with the arguments of the call: any builtin of no argument or of one that a send of a run-time name finds
 (`mrbbc_send_zero_dyn`, `mrbbc_send1_dyn`), and of two `respond_to?`, `fetch`, `[]`/`slice`, `start_with?` and
-`end_with?`; another builtin or count raises NotImplementedError when called (`alias_builtin_arity.rb`). `alias` (the ALIAS opcode) outside the
+`end_with?`; another builtin or count raises NotImplementedError when called (`alias_builtin_arity.rb`). The alias keeps
+the builtin when the program then defines the old name (`alias old_to_s to_s; def to_s; old_to_s; end`): while it runs, the
+runtime's lookups of the program's method of that name on that receiver find none (`alias_skips`), and an alias of such an
+alias is one too (`alias_builtin_redefined.rb`). `alias` (the ALIAS opcode) outside the
 main program or a class/module body remains unsupported; `alias_method` of two literal names is lowered in methods and blocks
 too (`alias_method_block.rb`), and one of a computed name lets the send family look up names the program does not define. `alias_*.rb` covers these construction steps.
 

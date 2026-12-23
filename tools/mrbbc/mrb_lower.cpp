@@ -6338,10 +6338,18 @@ void name_methods(Shared &sh) {
   } while (changed);
   // An alias of a method the program does not define (blank? for empty?: a builtin) is a method of the runtime's (ALIAS_BUILTIN,
   // mrbbc_alias), so a call of its name is looked up at run time and a number outside the program's is a native call.
-  for (const auto &alias : sh.aliases) {
-    if (mruby_builtin_name(alias.second) || (sh.defined.count(alias.second) == 0 && sh.methods_named[alias.second].empty()))
-      sh.native_names.insert(alias.first);
-  }
+  // An alias of such an alias is one too (`alias older old`), in whatever order the scan met them.
+  do {
+    changed = false;
+    for (const auto &alias : sh.aliases) {
+      if (sh.native_names.count(alias.first) == 0 &&
+          (mruby_builtin_name(alias.second) || sh.native_names.count(alias.second) != 0 ||
+           (sh.defined.count(alias.second) == 0 && sh.methods_named[alias.second].empty()))) {
+        sh.native_names.insert(alias.first);
+        changed = true;
+      }
+    }
+  } while (changed);
 }
 
 // The calls of a method's function (mrb_m<N> and its _y and _t<K> entries) pass the count and the keyword flag as one word

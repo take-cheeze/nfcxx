@@ -1901,6 +1901,14 @@ void mrbbc_range_new(MV *dst, const MV *first, const MV *last, int exclude_end) 
 
 
 static int user_method(const MV *recv, const char *name, long argc);
+/* ALIAS_BUILTIN: while the alias of a builtin runs it on a receiver (alias_builtin_call), the runtime's own lookups of the
+ * program's method of that name on that receiver find none: the alias took the builtin, whatever the program has defined
+ * under the name since (`alias old_to_s to_s; def to_s; old_to_s; end`). */
+static const char *alias_skip_name = NULL;
+static const MV *alias_skip_recv = NULL;
+static inline int alias_skips(const MV *recv, const char *name) {
+  return alias_skip_name != NULL && name != NULL && same_value(recv, alias_skip_recv) && strcmp(name, alias_skip_name) == 0;
+}
 static void call_user(MV *ret, int id, const MV *recv, const MV *arg);
 RT_SHARED const char *class_name(const MV *v);
 static void range_step_values(MV *dst, const MV *rv, const MV *by);
@@ -4013,7 +4021,7 @@ static const MDef *find_sdef_chain(MClass *c, const char *name, MDef *buf) { ret
 /* alias (ALIAS) and alias_method (of two literal names) in a `class << obj` body (target is obj): the singleton method old of
  * obj (a class's class methods, inherited ones and those of the modules it extends included, or an object's own) copied
  * under the new name among obj's singleton methods, as mrbbc_alias copies an instance method. A name with no singleton
- * method is mruby's NameError "undefined method 'old' for class #<Class:Foo>" (a builtin's name: NotImplementedError). */
+ * method is mruby's NameError "undefined method 'old' for class #<Class:Foo>" (a builtin's name: ALIAS_BUILTIN). */
 void mrbbc_alias_singleton(const MV *target, const char *name, const char *old) {
   MDef buf, **list = NULL;
   const MDef *d = NULL;
@@ -4029,7 +4037,7 @@ void mrbbc_alias_singleton(const MV *target, const char *name, const char *old) 
   check_mutable(target);
   if (d == NULL) {
     char msg[600];
-    if (builtin_name(old) && tag_of(target) == MRBBC_CLS) {
+    if (builtin_name(old)) {
       add_def(list, name, alias_builtin_id(old), 0, -1, 0);
       return;
     }
@@ -4136,7 +4144,7 @@ static int visible_arity_from(const MDef *d, const MV *caller, const MV *recv, c
 static const MDef *core_override(const MV *recv, const char *name, MDef *buf) {
   MClass *c = class_of_value(recv);
   const MDef *d = NULL;
-  if (c == NULL || c == object_cls()) return NULL;
+  if (c == NULL || c == object_cls() || alias_skips(recv, name)) return NULL;
   /* an instance of a program subclass of Hash (`class Enum < Hash`) or Array: the subclasses' own methods, then the core's */
   if (tag_of(recv) == MRBBC_HASH) {
     for (; c != NULL && c != builtin_cls(BC_HASH) && d == NULL; c = c->super) d = find_def(c->defs, name, buf);
@@ -8340,6 +8348,7 @@ void mrbbc_raise_splat(const MV *args) {
 static int user_method(const MV *recv, const char *name, long argc) {
   MDef buf;
   const MDef *d;
+  if (alias_skips(recv, name)) return -1;
   if (tag_of(recv) == MRBBC_HASH && hash_of(recv)->cls != NULL) {
     /* the subclasses' methods (Hash's builtin of the name precedes Object's) */
     MClass *c;
@@ -20487,6 +20496,8 @@ static void alias_builtin_call(const char *old, MV *ret, MV *argv, MV *blk, long
   MV name, recv, arg, out;
   MrbbcGCFrame gc;
   MV roots[4];
+  const char *outer_name = alias_skip_name;
+  const MV *outer_recv = alias_skip_recv;
   int ok = 0;
   if (strcmp(old, "new") == 0 && tag_of(&argv[0]) == MRBBC_CLS) {
     const MV *saved = super_block_given;
@@ -20505,9 +20516,13 @@ static void alias_builtin_call(const char *old, MV *ret, MV *argv, MV *blk, long
   rc_fput(&roots[3], name);
   name = roots[3];
   out = nil_value();
+  alias_skip_name = old;
+  alias_skip_recv = &roots[0];
   if (argc == 0) ok = mrbbc_send_zero_dyn(&out, &recv, &name);
   else if (argc == 1) ok = mrbbc_send1_dyn(&out, &recv, &name, &arg);
   else if (argc == 2) ok = send2_dyn(&out, roots, old);
+  alias_skip_name = outer_name;
+  alias_skip_recv = outer_recv;
   if (!ok) {
     char msg[300];
     snprintf(msg, sizeof msg, "the aliased builtin method '%s' with %ld argument(s) is not lowered yet", old, argc);
@@ -32495,6 +32510,8 @@ static __attribute__((noinline)) int protect_run(void (*body)(void *), void *dat
   MrbbcGCFrame saved_frame, *previous_gc = gc_top;
   MV saved_value[2];
   MClass *previous_alias_owner = pending_alias_owner;
+  const char *previous_skip_name = alias_skip_name;
+  const MV *previous_skip_recv = alias_skip_recv;
   int previous_protect = protect_n, previous_inspect = inspect_depth, previous_eq = eq_depth;
   int previous_pending = unwind_pending, previous_break = unwind_break;
   MV *previous_home = unwind_home;
@@ -32530,6 +32547,8 @@ static __attribute__((noinline)) int protect_run(void (*body)(void *), void *dat
   /* Frames/protections in abandoned generated functions must never be scanned again. */
   gc_top = previous_gc;
   pending_alias_owner = previous_alias_owner;
+  alias_skip_name = previous_skip_name; /* (a raise left alias_builtin_call without its own restore) */
+  alias_skip_recv = previous_skip_recv;
   protect_n = previous_protect;
   inspect_depth = previous_inspect;
   eq_depth = previous_eq;
