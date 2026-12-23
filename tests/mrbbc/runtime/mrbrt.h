@@ -596,6 +596,7 @@ void mrbbc_ary_elt(MV *dst, const MV *ary, long i);
 void mrbbc_key_p(MV *dst, const MV *kdict, const char *name);
 void mrbbc_karg(MV *dst, const MV *kdict, const char *name);
 void mrbbc_keyend(const MV *kdict);
+void mrbbc_reqkw(const char *table);
 
 /* Hashes (HASH: dst = a new hash of the cap pairs to be set by mrbbc_hash_set; a key that is set again takes the new
  * value). Keys are compared by their value for symbols, integers and strings, and by identity otherwise. */

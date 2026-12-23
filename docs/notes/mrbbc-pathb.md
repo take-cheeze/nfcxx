@@ -3580,7 +3580,11 @@ argument (vm.c's rule, also in the arity count). The arity error is CRuby's: `wr
 M)`, with M the required count, `MIN..MAX` when there are optional parameters and `MIN+` with a rest parameter; N is the
 positional arguments, with the keyword hash when the method takes no keywords (`rterr/kw_positional_arity.rb`,
 `kw_kd_noargs.rb`, `kw_opt_count.rb`, `arity_error_messages.rb`; the pinned mruby names the required count only, so these
-carry a `.want`). CRuby's `; required keyword: k` suffix is not given. A call with keyword arguments
+carry a `.want`). A method with required keywords names them after the count, as CRuby's (`expected 1; required keyword:
+k`, `required keywords: k, j`): the lowerer gives the runtime one string of them for the program's bodies that have some
+(`reqkw_table`, `mrbbc_reqkw`; a program without one carries nothing), which only the error reads
+(`arity_error_keywords.rb`). A lambda with keyword parameters has no count check (its call's keywords are not told from a
+Hash argument), so it reports a missing keyword instead. A call with keyword arguments
 builds the hash from its pairs at R[a+n+1..] (`mrbbc_hash_new`, `mrbbc_hash_set`) and passes it as `argv[n+1]`. A
 missing keyword is `missing keyword: :NAME` (ArgumentError, from KARG: the first one missing, where CRuby lists them all),
 and the keywords the method does not take are `unknown keyword: :NAME` or `unknown keywords: :A, :B` (from KEYEND, after the

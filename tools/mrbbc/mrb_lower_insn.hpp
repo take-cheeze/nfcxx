@@ -4056,6 +4056,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     // the name says whether the frame records hold source positions (mrbrt.h): a runtime of the other kind does not link
     c.line(std::string("(eval (call void &\"") + (g_source_positions ? "mrbbc_main_object_srcpos" : "mrbbc_main_object") +
            "\" " + c.reg(0) + "))");
+    const std::string reqkw = reqkw_table(sh);
+    if (!reqkw.empty()) {
+      add_data(sh, "mrbbc_reqkw_names", reqkw);
+      c.line("(eval (call void &\"mrbbc_reqkw\" @\"mrbbc_reqkw_names\"))");
+    }
     if (!sh.cslot_id.empty()) {
       // STATIC_CONST: the slots of the constants (mrbbc_getconst_ds), zeroed: nothing is defined yet
       const std::string bytes = std::to_string(sh.cslot_id.size() * static_cast<std::size_t>(g_value_bytes));

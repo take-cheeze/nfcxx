@@ -2798,16 +2798,52 @@ static MDef *own_def(MDef **head, const char *name) {
   return d;
 }
 
+/* REQ_KW: the program's bodies with required keywords, "KEY:a,b;" for each (the lowerer's reqkw_table; KEY is twice a
+ * method's number, or twice a block's plus one), which only an argument error reads. One table for each module. */
+static const char *reqkw_tables[8];
+static int reqkw_n;
+void mrbbc_reqkw(const char *table) {
+  if (reqkw_n < 8) reqkw_tables[reqkw_n++] = table;
+}
+
+/* the required keywords of the body, up to their ';', or NULL when it has none */
+static const char *reqkw_find(long key) {
+  int t;
+  for (t = 0; t < reqkw_n; t++) {
+    const char *p = reqkw_tables[t];
+    while (*p != '\0') {
+      char *end;
+      long k = strtol(p, &end, 10);
+      if (k == key) return end + 1;
+      p = strchr(end, ';') + 1;
+    }
+  }
+  return NULL;
+}
+
+static long def_reqkw_key(const MDef *d);
 /* A count outside min..max is CRuby's ArgumentError: `expected N`, `N..M` with optional parameters, `N+` with a rest
- * parameter. The count given is the positional arguments, with the keyword hash when the method takes no keywords; an
- * empty `**h` that check_arity counts (mruby's rule: CRuby raises nothing) is not in it, as in mruby's message. */
+ * parameter, then `; required keyword: k` (`keywords: k, j`) for a method with some. The count given is the positional
+ * arguments, with the keyword hash when the method takes no keywords; an empty `**h` that check_arity counts (mruby's rule:
+ * CRuby raises nothing) is not in it, as in mruby's message. */
 /* (out of line: its message buffer would give every check_arity, a send's hot path, a stack frame and a canary) */
 static void arity_error(const MDef *d, long given) __attribute__((noreturn, noinline));
 static void arity_error(const MDef *d, long given) {
-  char msg[128];
-  if (d->max < 0) snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld+)", given, (long)d->min);
-  else if (d->max == d->min) snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld)", given, (long)d->min);
-  else snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld..%ld)", given, (long)d->min, (long)d->max);
+  char msg[256];
+  const char *kw = d->kd ? reqkw_find(def_reqkw_key(d)) : NULL;
+  int n;
+  if (d->max < 0) n = snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld+", given, (long)d->min);
+  else if (d->max == d->min) n = snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld", given, (long)d->min);
+  else n = snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld..%ld", given, (long)d->min, (long)d->max);
+  if (kw != NULL) {
+    const char *end = strchr(kw, ';');
+    n += snprintf(msg + n, sizeof msg - (size_t)n, "; required keyword%s: ", memchr(kw, ',', (size_t)(end - kw)) != NULL ? "s" : "");
+    for (; kw < end && n < (int)sizeof msg - 4; kw++) {
+      msg[n++] = *kw;
+      if (*kw == ',') msg[n++] = ' ';
+    }
+  }
+  snprintf(msg + n, sizeof msg - (size_t)n, ")");
   mrbbc_raise("ArgumentError", msg);
 }
 
@@ -7304,6 +7340,11 @@ typedef struct Clo {
 } Clo;
 
 static Clo *clo_of(const MV *v) { return (Clo *)ptr_of(v); }
+
+/* reqkw_find's key of the method: its number, or its block's for a define_method body */
+static long def_reqkw_key(const MDef *d) {
+  return d->has_proc && tag_of(&d->proc) == MRBBC_BLK ? 2 * clo_of(&d->proc)->id + 1 : 2 * (long)d->id;
+}
 static void method_copy(Clo *to, const Clo *from);
 
 /* The block mrbbc_blk_enter set for the block function it is about to call (consumed by mrbbc_gc_enter_block). */

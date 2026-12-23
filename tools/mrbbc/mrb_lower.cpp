@@ -3910,6 +3910,39 @@ bool body_params(const mrb::Irep &body, Params &p) {
   return (aspec >> 24) == 0;
 }
 
+// REQ_KW: the required keywords of a body, in the order declared: the KARGs whose key no KEY_P tests first (an optional
+// keyword is KEY_P, its default, then KARG).
+std::vector<std::string> required_keywords(const mrb::Irep &body) {
+  std::vector<std::string> req;
+  std::set<std::string> optional;
+  for (const mrb::Insn &in : decode_lowered(body)) {
+    if (in.op != mrb::OP_KEY_P && in.op != mrb::OP_KARG) continue;
+    const std::string &name = sym_at(body, in.args[1], in.pc);
+    if (in.op == mrb::OP_KEY_P) optional.insert(name);
+    else if (optional.count(name) == 0) req.push_back(name);
+  }
+  return req;
+}
+
+// REQ_KW: the program's bodies with required keywords, for the runtime's argument errors (mrbbc_reqkw): "KEY:a,b;" for each,
+// KEY twice the method's number, or twice the block's plus one. Empty when no body has one: such a program carries nothing.
+std::string reqkw_table(const Shared &sh) {
+  std::string t;
+  for (int blocks = 0; blocks < 2; ++blocks) {
+    std::map<int, const mrb::Irep *> by_id;
+    for (const auto &e : blocks != 0 ? sh.block_ids : sh.method_ids) by_id[e.second] = e.first;
+    for (const auto &e : by_id) {
+      if (sh.pruned.count(e.second) != 0) continue;
+      const std::vector<std::string> req = required_keywords(*e.second);
+      if (req.empty()) continue;
+      t += std::to_string(2 * e.first + blocks) + ":";
+      for (std::size_t i = 0; i < req.size(); ++i) t += (i != 0 ? "," : "") + req[i];
+      t += ";";
+    }
+  }
+  return t;
+}
+
 // arity_takes: whether a method body takes exactly n positional arguments with no keywords (the lookup's arity check passes):
 // the required and optional counts, and no rest only when n is within them. A body with other parameters is not bound.
 bool arity_takes(const mrb::Irep &body, long n) {
