@@ -5052,6 +5052,12 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
     memcpy(full + a + 2, name, m + 1);
     c = find_full(full);
   }
+  /* no class of that full name, but the scope's constant of the name holds one under another name (`Bitmap = RGSS::Bitmap`,
+   * then `class Bitmap`): that class is reopened, as CRuby, which opens what the constant names */
+  if (c == NULL) {
+    const MConst *e = const_find(outer, name);
+    if (e != NULL && tag_of(&e->val) == MRBBC_CLS) c = cls_of(&e->val);
+  }
   if (c != NULL && c->is_module != is_module) {
     char msg[256];
     snprintf(msg, sizeof msg, "%s is not a %s", c->name, is_module ? "module" : "class");
