@@ -643,7 +643,15 @@ end
 # The IR-to-IR passes (scripts/pathb-ir-opt.rb): inline and hoist-pure (memoised pure calls in loops) by default; IR over
 # --ir-opt-max is not optimized
 raw = 0
-if !passes.empty? && passes != "none" && passes != "off" && ENV["PATHB_IR"].to_s.empty?
+# -flto=thin: the unit has copies of other units' functions for the inliner (scripts/pathb-lto-thin.rb), which go after it
+thin_drop = LTO[:ir] && File.size?("#{LTO[:ir]}.imported") ? "--drop-imported=#{LTO[:ir]}.imported" : nil
+if thin_drop && (passes.empty? || passes == "none" || passes == "off")
+  # no passes: the copies go all the same
+  plain_ir = File.join(tmp, "#{n}.plain.ir")
+  if status_of(RUBY, File.join(ROOT, "scripts", "pathb-ir-opt.rb"), thin_drop, ir, out: plain_ir, err: File::NULL).zero?
+    FileUtils.mv(plain_ir, ir)
+  end
+elsif !passes.empty? && passes != "none" && passes != "off" && ENV["PATHB_IR"].to_s.empty?
   size = File.size(ir)
   if size > ir_opt_max.to_i
     warn("pathb-cc: #{src}: IR is #{size} bytes, over --ir-opt-max: not optimized")
@@ -659,7 +667,10 @@ if !passes.empty? && passes != "none" && passes != "off" && ENV["PATHB_IR"].to_s
     # grew from 3.4 MB to 14.9 MB of IR by inlining, and the SSA stage took 128 s on it, against 19 s with the cap. Smaller
     # functions are inlined as before. NFCXX_INLINE_MAX_CALLER=0 turns the cap off.
     irpasses << "--max-caller=#{ENV.fetch("NFCXX_INLINE_MAX_CALLER", "30000")}" if passes.include?("inline")
+    # A caller over this many nodes takes only tiny callees (pathb-ir-opt --big-caller). NFCXX_INLINE_BIG_CALLER=0: no rule.
+    irpasses << "--big-caller=#{ENV.fetch("NFCXX_INLINE_BIG_CALLER", "6000")}" if passes.include?("inline")
     irpasses << "--shrink-eh-frames" if passes.include?("inline")
+    irpasses << thin_drop if thin_drop
     # csky: code is what a microcontroller is short of; the inliner's usual limits grow the engine's C++ by a sixth
     irpasses << "--max-callee=40" << "--max-growth=1.0" if passes.include?("inline") && csky == 1
     # ... or NFCXX_CSKY_INLINE's options instead (a later option wins): a unit built for speed rather than size
@@ -759,7 +770,9 @@ ssa_timeout = timeout_given || timeout_s == "0" ? timeout_s : [timeout_s.to_i, (
 # splitter measures it without -g's locations, so the file's size here is only the first test), x86-64 Linux, and not where
 # the code or the output is not per function (the sanitizers, the profilers, a kept assembly). When it is not done, the unit
 # goes on as below.
-if emitter == "ssa" && !LTO[:ir] && csky == 0 && mingw == 0 && i386 == 0 && !il_only && keep.empty? && ir_count.nil? &&
+# (A unit of a -flto=thin link, --lto-ir with its .imported list, is a unit like any other here; a merged module is cut
+# by the link step itself.)
+if emitter == "ssa" && (!LTO[:ir] || File.exist?("#{LTO[:ir]}.imported")) && !LTO[:part] && csky == 0 && mingw == 0 && i386 == 0 && !il_only && keep.empty? && ir_count.nil? &&
    asan_on == 0 && safe_on == 0 && prof_on == 0 && ENV["NFCXX_GCC"].to_s.empty? && qbe_target == "amd64_sysv" && uname_s == "Linux" &&
    mrbbc_max("NFCXX_PARTS_MIN_IR", 1024 * 1024) > 0 && File.size(ir) >= mrbbc_max("NFCXX_PARTS_MIN_IR", 1024 * 1024)
   LTO[:parted] = system(RUBY, File.join(ROOT, "scripts", "pathb-lto.rb"), "--parts=#{ir}", "--obj=#{out}", "--dir=#{File.join(tmp, "parts")}",

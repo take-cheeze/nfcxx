@@ -125,6 +125,31 @@ if out=$("$nfcc" -O2 -flto -c "$s/c1.c" -o c1.o 2>&1 && "$nfcc" -O2 -flto -c "$s
   if rm -f thin.a && ar rcsT thin.a c2.o && out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto c1.o c3.o thin.a -o c-thin 2>&1) && [ "$(./c-thin)" = "c1 8 101 7" ] &&
      grep -q 'thin.a(c2.o): merged' <<<"$out" && [ "$(calls c-thin main twice)" = 0 ]; then ok "C: a thin archive's member is merged"
   else bad "C: a thin archive" "$out"; fi
+  # -flto=thin: the units are not merged; each is compiled with copies of the other units' small functions it calls
+  if out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto=thin c1.o c2.o c3.o -o c-tn 2>&1) && [ "$(./c-tn)" = "c1 8 101 7" ] &&
+     grep -q 'thin: unit 0: 1 functions imported' <<<"$out" && grep -q 'c2.o: compiled with its imports' <<<"$out" &&
+     [ "$(calls c-tn main twice)" = 0 ] && nm c-tn | grep -q ' T twice$'; then
+    ok "C: -flto=thin inlines across units without merging them"
+  else bad "C: -flto=thin" "$out"; fi
+  # ... the internal names of c2.c that the copy of twice() needs are c2.c's under a name of their own, local in the program,
+  # and c1.c's own static helper() of the same name is another function
+  if [ "$(nm c-tn | grep -c ' t helper\.lto[0-9]*$')" = 1 ] && [ "$(nm c-tn | grep -c ' t helper$')" = 1 ] && ! nm c-tn | grep -q ' [TD] .*\.lto[0-9]'; then
+    ok "C: -flto=thin: what an imported copy names of its unit stays that unit's, and local"
+  else bad "C: -flto=thin, internal names" "$(nm c-tn | grep -E 'helper|lto[0-9]')"; fi
+  # ... NFCXX_LTO_CACHE: a second link takes every unit's object from the cache, and gives the same program
+  rm -rf tcache
+  if NFCXX_LTO_CACHE="$tmp/tcache" "$nfcc" -flto=thin c1.o c2.o c3.o -o c-tn1 2>/dev/null &&
+     out=$(NFCXX_LTO_CACHE="$tmp/tcache" NFCXX_LTO_VERBOSE=1 "$nfcc" -flto=thin c1.o c2.o c3.o -o c-tn2 2>&1) &&
+     grep -q '2 units compiled side by side, 2 from the cache' <<<"$out" && cmp -s c-tn c-tn2 && [ "$(./c-tn2)" = "c1 8 101 7" ]; then
+    ok "C: -flto=thin with a cache compiles nothing the second time"
+  else bad "C: -flto=thin, the cache" "$out"; fi
+  # ... and after a change to one unit, the unit that imports nothing from it comes from the cache
+  { cat "$s/c1.c"; echo 'int added_later(int x) { return x + 1; }'; } > c1x.c
+  if "$nfcc" -O2 -flto -c c1x.c -o c1x.o 2>/dev/null &&
+     out=$(NFCXX_LTO_CACHE="$tmp/tcache" NFCXX_LTO_VERBOSE=1 "$nfcc" -flto=thin c1x.o c2.o c3.o -o c-tn3 2>&1) &&
+     grep -q '2 units compiled side by side, 1 from the cache' <<<"$out" && [ "$(./c-tn3)" = "c1 8 101 7" ]; then
+    ok "C: -flto=thin with a cache compiles only the unit that changed"
+  else bad "C: -flto=thin, the cache after a change" "$out"; fi
   # slim objects (-fno-fat-lto-objects): the IR and the unit's symbols, no code; the link compiles them, merged or alone
   if out=$("$nfcc" -O2 -flto -fno-fat-lto-objects -c "$s/c1.c" -o s1.o 2>&1 && "$nfcc" -O2 -flto -fno-fat-lto-objects -c "$s/c2.c" -o s2.o 2>&1) &&
      has_ir s1.o && nm s1.o | grep -q ' T main$' && nm s1.o | grep -q ' U twice$' && [ "$(size s1.o | awk 'NR == 2 { print $1 }')" -lt 64 ]; then
@@ -132,6 +157,17 @@ if out=$("$nfcc" -O2 -flto -c "$s/c1.c" -o c1.o 2>&1 && "$nfcc" -O2 -flto -c "$s
     if out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto s1.o s2.o c3.o -o c-slim 2>&1) && [ "$(./c-slim)" = "c1 8 101 7" ] && grep -q 's2.o: merged' <<<"$out" &&
        [ "$(calls c-slim main twice)" = 0 ] && cmp -s c-slim c-lto; then ok "C: slim objects link to the program the fat ones give"
     else bad "C: slim objects" "$out"; fi
+    # slim objects, thin, with -g: the lines of c2.c's twice(), inlined into main, are in the program's table
+    if "$nfcc" -O2 -g -flto -fno-fat-lto-objects -c "$s/c1.c" -o sg1.o 2>/dev/null && "$nfcc" -O2 -g -flto -fno-fat-lto-objects -c "$s/c2.c" -o sg2.o 2>/dev/null &&
+       out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -g -flto=thin sg1.o sg2.o c3.o -o c-sgt 2>&1) && [ "$(./c-sgt)" = "c1 8 101 7" ] &&
+       grep -q 'sg2.o: compiled with its imports' <<<"$out" && [ "$(calls c-sgt main twice)" = 0 ] &&
+       objdump --dwarf=decodedline c-sgt | awk '$1 == "c2.c" && $2 ~ /^[0-9]+$/' | grep -q .; then
+      ok "C: slim objects with -g, linked thin: the inlined code keeps its unit's lines"
+    else bad "C: slim objects, -g -flto=thin" "$out"; fi
+    if out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -g -flto sg1.o sg2.o c3.o -o c-sgf 2>&1) && [ "$(./c-sgf)" = "c1 8 101 7" ] && grep -q 'sg2.o: merged' <<<"$out" &&
+       objdump --dwarf=decodedline c-sgf | awk '$1 == "c2.c" && $2 ~ /^[0-9]+$/' | grep -q .; then
+      ok "C: slim objects with -g, merged: the inlined code keeps its unit's lines"
+    else bad "C: slim objects, -g -flto" "$out"; fi
     if "$nfcc" -O2 -flto -fno-fat-lto-objects -fPIC -c "$s/c2.c" -o s2p.o 2>/dev/null && out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto s1.o s2p.o c3.o -o c-slim1 2>&1) &&
        [ "$(./c-slim1)" = "c1 8 101 7" ] && grep -q 's2p.o: compiled alone' <<<"$out"; then ok "C: a slim object that cannot be merged is compiled alone at the link"
     else bad "C: a slim object alone" "$out"; fi
@@ -186,6 +222,11 @@ if out=$("$nfcxx" -std=c++17 -flto -c "$s/x1.cpp" -o x1.o 2>&1 && "$nfcxx" -std=
   if out=$("$nfcxx" -std=c++17 -flto=auto "$s/x1.cpp" "$s/x2.cpp" -o x-one 2>&1) && [ "$(./x-one)" = "all checks passed" ] &&
      [ "$(calls x-one main _Z6sum_toi)" = 0 ]; then ok "C++: sources in one -flto=auto command"
   else bad "C++: one command" "$out"; fi
+  # -flto=thin: exceptions, inline functions and templates of both units, each unit compiled with its imports
+  if out=$(NFCXX_LTO_VERBOSE=1 "$nfcxx" -flto=thin x1.o x2.o -o x-thin 2>&1) && [ "$(./x-thin)" = "all checks passed" ] &&
+     grep -q 'x2.o: compiled with its imports' <<<"$out" && [ "$(calls x-thin main _Z6sum_toi)" = 0 ]; then
+    ok "C++: -flto=thin link of two objects runs, sum_to() inlined into main"
+  else bad "C++: -flto=thin" "$out"; fi
   # the code generated in parts: an exception crosses a cut, and the nothrow analysis is the whole module's (the exception
   # tables are no larger than the whole module's by more than the padding of three parts)
   if out=$(NFCXX_LTO_PART_MIN=1 NFCXX_LTO_PARTITIONS=3 NFCXX_LTO_VERBOSE=1 "$nfcxx" -flto x1.o x2.o -o x-part 2>&1) &&

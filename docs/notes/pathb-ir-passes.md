@@ -58,6 +58,15 @@ The same unit with both caps: 16 MB, 3740 calls inlined, 3.8 s. 0 turns a cap of
 Known gap: after inlining, the SSA emitter (scripts/pathb-ssa-qbe.rb) refuses some functions of that unit ("let of $\"__j\""), so
 `pathb-cc` falls back to the unoptimized IR for it. The pass is therefore not on by default.
 
+`--big-caller=N` (`pathb-cc.rb` passes 6000; `NFCXX_INLINE_BIG_CALLER`, 0 for no rule): a caller over N nodes, its own size
+plus what it has taken in, takes only tiny callees (`--max-tiny`) and those that are always inlined. The back end allocates
+registers a function at a time, and a very large function (an interpreter's loop) got slower with each body copied into it;
+the measurements are in `docs/notes/pathb-lto.md`, "Large callers". A policy (`--inline-policy`) replaces it.
+
+`--drop-imported=FILE` (`-flto=thin`, `scripts/pathb-lto-thin.rb`): the functions FILE names are copies of other units'
+definitions. The inliner does the unit's own calls first, every tier, then the calls of the copies with what is left of the
+budget; the copies are not part of the unit's size, nothing is inlined into them, and they are gone after the pass.
+
 ## A policy per call (`--inline-policy`)
 
 The caps above are one rule for the whole module. `--inline-policy` hands the decision for each call to a policy, so that it can be
