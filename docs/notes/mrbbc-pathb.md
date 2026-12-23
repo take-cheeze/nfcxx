@@ -3575,14 +3575,15 @@ prologue calls `mrbbc_bind(R(1), argv, argc, kw, m1, o, r, m2, kd, strict)`, whi
 ENTER does (missing required ones are nil; the rest is an array of the middle arguments; the post ones are the last m2;
 for a block, one array argument is splatted when it takes two or more) and returns the count of optional parameters given,
 which the jumps choose the defaults by. A keyword hash given to a method without keyword parameters is a positional
-argument (vm.c's rule, also in the arity count). The arity error is `wrong number of arguments (given N, expected M)` with
-M = required + post (vm.c's `argnum_error(m1+m2)`). Its N follows vm.c's `argnum_error`, which reads `ci->n`: a body with
-required parameters only counts the positional arguments (the keyword hash only when there are none), a body with keyword
-parameters counts the positional arguments (the same exception), and any other body (optional, rest or post parameters)
-counts the keyword hash as a positional argument (`rterr/kw_positional_arity.rb`, `kw_kd_noargs.rb`, `kw_opt_count.rb`). A call with keyword arguments
+argument (vm.c's rule, also in the arity count). The arity error is CRuby's: `wrong number of arguments (given N, expected
+M)`, with M the required count, `MIN..MAX` when there are optional parameters and `MIN+` with a rest parameter; N is the
+positional arguments, with the keyword hash when the method takes no keywords (`rterr/kw_positional_arity.rb`,
+`kw_kd_noargs.rb`, `kw_opt_count.rb`, `arity_error_messages.rb`; the pinned mruby names the required count only, so these
+carry a `.want`). CRuby's `; required keyword: k` suffix is not given. A call with keyword arguments
 builds the hash from its pairs at R[a+n+1..] (`mrbbc_hash_new`, `mrbbc_hash_set`) and passes it as `argv[n+1]`. A
-missing keyword is `missing keyword: NAME` (ArgumentError, from KARG), and a keyword the method does not take is
-`unknown keyword: NAME` (from KEYEND, after the body's keywords are taken). A block with keyword parameters gets an empty
+missing keyword is `missing keyword: :NAME` (ArgumentError, from KARG: the first one missing, where CRuby lists them all),
+and the keywords the method does not take are `unknown keyword: :NAME` or `unknown keywords: :A, :B` (from KEYEND, after the
+body's keywords are taken), as CRuby words them. A block with keyword parameters gets an empty
 hash (a yield gives no keywords). Keyword defaults may refer to positional parameters, not to other keywords (mruby 4.0
 says `undefined method`, and the producer refuses such a call: `err/kw_default_kw.rb`).
 
@@ -3601,8 +3602,8 @@ TDEF's flag bit 1; `mrbbc_bind` and `check_arity` take it so), and nothing for t
 Optional parameters (vm.c's `ENTER`, `ci->pc += ...`): after ENTER come n+1 JMPs, the one at index k for k optional
 arguments given (k = argc - required, clamped to 0..n), and the last one jumps past all the defaults. The producer's
 ENTER is a dispatch on argc: it jumps to the JMP of index k, which goes to the default of optional k (the defaults follow
-the JMPs, in order, then the body). An arity error is the count outside required..required+optional, with mruby's message
-that names the required count (`expected 1` for `def f(a, b = 1)`, as vm.c's ENTER gives it).
+the JMPs, in order, then the body). An arity error is the count outside required..required+optional, with CRuby's message
+that names the range (`expected 1..2` for `def f(a, b = 1)`).
 
 Frames: every function keeps its registers in one contiguous slot, `frame`, of 16 bytes per register, and R(i) is the
 register number 4 + i of the IR (the emitter names registers by digits only). The frame's address is what a BLOCK stores
@@ -3623,7 +3624,8 @@ for its closure.
 
 Messages (checked against mruby 4.0.0 by the `rterr/` programs): a self call before its TDEF runs gives
 `undefined method 'NAME' for Object` (NoMethodError); a call with the wrong count gives
-`wrong number of arguments (given N, expected M)` (ArgumentError). Both are raised by the runtime.
+`wrong number of arguments (given N, expected M)` (ArgumentError; CRuby's `M..MAX` and `M+` forms, see "Parameters"). Both
+are raised by the runtime.
 
 Deviation: a self call to an Object or Kernel method that the program also defines (`to_s`, `inspect`, `p`, ...) is
 refused, because before the TDEF runs mruby calls the inherited one. The list of those names is `object_method` in

@@ -2798,21 +2798,16 @@ static MDef *own_def(MDef **head, const char *name) {
   return d;
 }
 
-/* A count outside min..max is mruby's ArgumentError, whose message names the required count only (vm.c's ENTER gives
- * argnum_error(m1+m2)), even when the method has optional parameters. The keyword hash of a call counts as a positional
- * argument when the method has no keyword parameters (vm.c's check_argument_count and ENTER). */
+/* A count outside min..max is CRuby's ArgumentError: `expected N`, `N..M` with optional parameters, `N+` with a rest
+ * parameter. The count given is the positional arguments, with the keyword hash when the method takes no keywords; an
+ * empty `**h` that check_arity counts (mruby's rule: CRuby raises nothing) is not in it, as in mruby's message. */
 /* (out of line: its message buffer would give every check_arity, a send's hot path, a stack frame and a canary) */
-static void arity_error(const MDef *d, long argc, long kw, long count) __attribute__((noreturn, noinline));
-static void arity_error(const MDef *d, long argc, long kw, long count) {
+static void arity_error(const MDef *d, long given) __attribute__((noreturn, noinline));
+static void arity_error(const MDef *d, long given) {
   char msg[128];
-  long given;
-  /* the count mruby's message gives (vm.c's argnum_error reads ci->n): a body of required parameters only (the fast path of
-   * ENTER, where the count is checked before the keyword hash is counted) and a body with keyword parameters give the
-   * positional arguments, and a call of no positional arguments but keywords counts the hash as one; any other body
-   * (optional, rest or post parameters) gives the count with the keyword hash */
-  if (!d->kd && d->max != d->min) given = count;
-  else given = argc + (argc == 0 && kw == 1 ? 1 : 0);
-  snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld)", given, (long)d->min);
+  if (d->max < 0) snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld+)", given, (long)d->min);
+  else if (d->max == d->min) snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld)", given, (long)d->min);
+  else snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld..%ld)", given, (long)d->min, (long)d->max);
   mrbbc_raise("ArgumentError", msg);
 }
 
@@ -2835,7 +2830,7 @@ static int check_arity(const MDef *d, long argc, long kw) {
   long count = argc + (kw == 1 && !d->kd ? 1 : 0);
   if (d->id < 0) return -1; /* an undef's row is no method: the finder's miss, whatever the count */
   if (kw == 2 && !d->kd && d->fast) count = argc + 1;
-  if (count < d->min || (d->max >= 0 && count > d->max)) arity_error(d, argc, kw, count);
+  if (count < d->min || (d->max >= 0 && count > d->max)) arity_error(d, argc + (kw == 1 && !d->kd ? 1 : 0));
   return def_pending(d);
 }
 
@@ -10302,7 +10297,7 @@ void mrbbc_karg(MV *dst, const MV *kdict, const char *name) {
   k = hash_index(h, &key);
   if (k < 0) {
     char msg[160];
-    snprintf(msg, sizeof msg, "missing keyword: %s", name);
+    snprintf(msg, sizeof msg, "missing keyword: :%s", name);
     mrbbc_raise("ArgumentError", msg);
   }
   rc_fput(dst, h->vals[k]);
@@ -10322,9 +10317,17 @@ void mrbbc_keyend(const MV *kdict) {
   hash_check(kdict);
   h = hash_of(kdict);
   if (h->len == 0) return;
-  /* vm.c's KEYEND formats the first key with %v (its to_s): a symbol's name */
-  if (tag_of(&h->keys[0]) == MRBBC_SYM) snprintf(msg, sizeof msg, "unknown keyword: %s", sym_of(&h->keys[0]));
-  else snprintf(msg, sizeof msg, "unknown keyword");
+  /* CRuby's message: every key left over, inspected */
+  {
+    Buf b = BUF_INIT;
+    long k;
+    for (k = 0; k < h->len; k++) {
+      if (k > 0) buf_str(&b, ", ");
+      inspect_value(&b, &h->keys[k]);
+    }
+    snprintf(msg, sizeof msg, "unknown keyword%s: %.*s", h->len > 1 ? "s" : "", (int)(b.n < 130 ? b.n : 130), b.p ? b.p : "");
+    buf_release(&b);
+  }
   mrbbc_raise("ArgumentError", msg);
 }
 
