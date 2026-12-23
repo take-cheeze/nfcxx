@@ -1261,7 +1261,7 @@ numbers fixed by the lowering, as attr_accessor's are), and `new` takes the memb
 many is ArgumentError "struct size differs"). Not lowered: a keyword_init and computed member names (NotImplementedError
 "Struct.new with member names the program computes is not lowered yet" at run time, when the lowering has not refused a
 member's call first) and keyword arguments to `new` (NotImplementedError). A block, inspect, equality, `eql?`, `hash`, to_h
-without a block, members, `deconstruct`, `to_a` (and a splat, `a, b = *s`, which spreads the members), `dup` and subclassing are lowered; see "Class.new and Struct.new blocks". `File.open(path[, "r" | "rb"]) { |io| ... }` reads the file whole and yields a File whose
+without a block, members, `deconstruct`, `deconstruct_keys`, `to_a` (and a splat, `a, b = *s`, which spreads the members), `dup` and subclassing are lowered; see "Class.new and Struct.new blocks". `File.open(path[, "r" | "rb"]) { |io| ... }` reads the file whole and yields a File whose
 `read` returns the content once; after the block, `read` raises IOError.
 `File#path` returns the original path before and after close; `::File` resolves the hosted class. Without a block,
 `File.open(path[, "r" | "rb"])` is that File itself, open: `read` gives the rest of the content, and `read(length)` at most
@@ -1327,8 +1327,7 @@ the default `#<Foo:0x...>`, not `#<Foo: message>`),
 backtraces beyond `Exception#backtrace`'s stand-in (see "Mruby core builtins of the Discourse census"), the `Exception` API
 beyond `message`, `backtrace`, `exception`, `cause`, `set_backtrace`, `backtrace_locations` and `full_message`, and Struct
 beyond the above: `[]`, `[]=`, `each`, `each_pair`, `size`, `values`, `values_at`, `dig`, `select` and `to_h` with a block
-are NoMethodError, `deconstruct_keys` gives every
-member whatever its argument, and an `initialize` of the program that calls `super` with the members is ArgumentError.
+are NoMethodError, and an `initialize` of the program that calls `super` with the members is ArgumentError.
 
 ## The RITE 04.00 format (as mruby 4.0.0 writes and reads it)
 
@@ -4087,7 +4086,8 @@ nil does not get a user method), so `1 == obj` is false, as mruby's Integer#== i
 - Pattern matching (case/in, `in`, `=>`): `MATCHERR` raises NoMatchingPatternError "pattern not matched" (mruby's class,
   under StandardError, and message) unless its register is truthy (`mrbbc_matcherr`). An array pattern's `deconstruct` is
   an Array itself or a Struct's or Data's member values (CRuby's; mruby 4.1's Struct has none), a hash pattern's
-  `deconstruct_keys` a Hash itself or a Struct's or Data's `to_h`, and mruby 4.1's codegen's internal `__pat_values(keys)`
+  `deconstruct_keys` a Hash itself or a Struct's or Data's members of the keys asked for (CRuby's: the keys up to the first
+  that names no member, `{}` for more keys than members, every member for nil), and mruby 4.1's codegen's internal `__pat_values(keys)`
   (the values, or false when a key is missing) and `__except(keys)` (the Hash without them, a `**rest`) are lowered
   (`mrbbc_core_extra`). As in mruby, an array pattern sends `deconstruct` to any subject (CRuby tests `respond_to?`
   first), so a subject without one raises NoMethodError rather than failing the clause.

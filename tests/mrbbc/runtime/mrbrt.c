@@ -24114,6 +24114,55 @@ static void data_to_h(MV *dst, const MV *recv) {
   mrbbc_gc_leave(&frame);
 }
 
+/* The member a deconstruct_keys key names (CRuby's rb_struct_pos): a Symbol or a String its name, a number its index
+ * (a negative one from the end); -1 for none. Any other key is CRuby's TypeError. */
+static long member_pos(const MClass *c, const MV *key) {
+  long n = cls_xr(c)->nsmembers, i;
+  if (tag_of(key) == MRBBC_SYM || tag_of(key) == MRBBC_STR) {
+    const char *p = tag_of(key) == MRBBC_SYM ? sym_of(key) : str_of(key)->p;
+    size_t len = tag_of(key) == MRBBC_SYM ? strlen(p) : (size_t)str_of(key)->len;
+    for (i = 0; i < n; i++) {
+      const char *m = member_name(c, i);
+      if (strlen(m) == len && memcmp(m, p, len) == 0) return i;
+    }
+    return -1;
+  }
+  if (tag_of(key) == MRBBC_INT || (tag_of(key) == MRBBC_FLT && fabs(flt_of(key)) < 9e18)) {
+    int64_t k = tag_of(key) == MRBBC_INT ? int_of(key) : (int64_t)flt_of(key);
+    if (k < 0) k += n;
+    return k >= 0 && k < n ? (long)k : -1;
+  }
+  if (tag_of(key) == MRBBC_NIL) mrbbc_raise("TypeError", "no implicit conversion from nil to integer");
+  {
+    char msg[160];
+    snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", type_text(key));
+    mrbbc_raise("TypeError", msg);
+  }
+  return -1;
+}
+
+/* deconstruct_keys(keys) of a Struct or Data instance, keys an Array: {key: value} of the keys up to the first that names no
+ * member, and {} for more keys than members (CRuby's rb_struct_deconstruct_keys) */
+static void data_keys_h(MV *dst, const MV *recv, const MV *keys) {
+  MClass *c = obj_of(recv)->cls;
+  MV roots[5];
+  MrbbcGCFrame frame;
+  long i, pos;
+  mrbbc_gc_enter(&frame, roots, 5);
+  rc_fput(&roots[0], *recv);
+  rc_fput(&roots[1], *keys);
+  mrbbc_hash_new(&roots[2], 0);
+  for (i = 0; ary_of(&roots[1])->len <= cls_xr(c)->nsmembers && i < ary_of(&roots[1])->len; i++) {
+    rc_fput(&roots[3], ary_of(&roots[1])->items[i]);
+    if ((pos = member_pos(c, &roots[3])) < 0) break;
+    rc_fput(&roots[4], nil_value());
+    mrbbc_getiv(&roots[4], &roots[0], cls_xr(c)->smembers[pos]);
+    mrbbc_hash_set(&roots[2], &roots[3], &roots[4]);
+  }
+  rc_fput(dst, roots[2]);
+  mrbbc_gc_leave(&frame);
+}
+
 /* Data#with(**kwargs): the receiver itself with no keywords, else a new instance of its class with the receiver's members
  * and the keywords' values (the same checks as new's); positional arguments are an ArgumentError */
 void mrbbc_data_with(MV *dst, MV *argv, long argc, long kw) {
@@ -36557,7 +36606,7 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
       no_method("deconstruct", recv);
       return;
     case MRBBC_CX_DECONSTRUCT_KEYS:
-      /* Hash#deconstruct_keys is self; a Struct's or Data's the Hash of its members (to_h; the keys asked for are a hint) */
+      /* Hash#deconstruct_keys is self; a Struct's or Data's the Hash of the members asked for (to_h for nil) */
       if (tag_of(recv) == MRBBC_HASH) {
         rc_fput(dst, *recv);
         return;
@@ -36567,7 +36616,8 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
           snprintf(buf, sizeof buf, "wrong argument type %s (expected Array or nil)", class_name(&args[0]));
           mrbbc_raise("TypeError", buf);
         }
-        data_to_h(dst, recv);
+        if (tag_of(&args[0]) == MRBBC_ARY) data_keys_h(dst, recv, &args[0]);
+        else data_to_h(dst, recv);
         return;
       }
       no_method("deconstruct_keys", recv);
