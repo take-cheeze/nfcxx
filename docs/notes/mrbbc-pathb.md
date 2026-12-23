@@ -3477,7 +3477,7 @@ it. `const_get` and `const_defined?` still see it (as CRuby's do). `private_cons
 ### Method visibility
 
 `private`, `public` and `protected` on self accept zero arguments in the main program or a class/module body, or Symbol
-names for existing program methods. The default is local to that execution of the body: a reopening starts public,
+names for existing program methods, or one Array of such names (`private attr_accessor :a`). The default is local to that execution of the body: a reopening starts public,
 and nested classes have their own defaults. Top-level definitions start private. Named declarations copy inherited
 entries locally without changing the superclass. Aliases retain the source visibility; redefinitions use the current
 default, and singleton definitions remain public (the defs of a `class << obj` body take that body's default, see
@@ -3914,7 +3914,10 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   `METHOD` and `DEF` in any other sequence, and an `SCLASS` followed by neither this nor the `EXEC` of a `class << obj`
   body, are refused.
 - `attr_reader`, `attr_writer` and `attr_accessor` of literal symbols in a class body define one generated method per
-  accessor on the class (`mrbbc_def_in`, 0 or 1 argument), which reads or sets the instance variable; the call gives nil.
+  accessor on the class (`mrbbc_def_in`, 0 or 1 argument), which reads or sets the instance variable. The call's value is
+  CRuby's Array of the names it defines (`attr_accessor :a` gives `[:a, :a=]`; `mrbbc_attr_value`), built only where the
+  value may be read (`private attr_reader :a`, a class body's last expression whose value is used): elsewhere it is nil
+  and costs nothing (`attr_value_dead`). `attr_value.rb`.
 - `attr_reader`, `attr_writer` and `attr_accessor` of names known only at run time (other arguments in a class body, a
   splat among them, or any such call in a block, as optcarrot's `OPTIONS.each_value { |o| o.each { |id, _| attr_reader id } }`)
   are run-time accessors (`mrbbc_attr_dyn`). Every reader is one method number and every writer another

@@ -7904,9 +7904,18 @@ static const char *sym_static_name(const MV *v) {
   return sym_of(v);
 }
 
+/* private, public and protected of one Array are of its elements (CRuby 3.0: `private attr_accessor :a`): the names as
+ * argv[1..*argc], which the Array's items stand for (the caller's argv[1] keeps the Array alive) */
+static MV *visibility_names(MV *argv, long *argc) {
+  if (*argc != 1 || tag_of(&argv[1]) != MRBBC_ARY) return argv;
+  *argc = ary_of(&argv[1])->len;
+  return *argc == 0 ? argv : ary_of(&argv[1])->items - 1;
+}
+
 void mrbbc_visibility_singleton(MV *dst, const MV *self, MV *argv, long argc, int visibility) {
   MDef buf, **list = NULL;
   long i;
+  argv = visibility_names(argv, &argc);
   if (tag_of(self) == MRBBC_CLS) list = &cls_of(self)->sdefs;
   else if (tag_of(self) == MRBBC_OBJ) list = &obj_x(obj_of(self))->sdefs;
   else no_method(visibility == 1 ? "private" : visibility == 2 ? "protected" : "public", self);
@@ -7965,7 +7974,10 @@ void mrbbc_visibility(MV *dst, const MV *self, MV *mode, MV *argv, long argc, in
   if (argc == 0) {
     if (mode == NULL) mrbbc_raise("NotImplementedError", "default visibility outside a class body is not lowered yet");
     *mode = int_value(visibility);
+  } else if (argc == 1 && tag_of(&argv[1]) == MRBBC_ARY && ary_of(&argv[1])->len == 0) {
+    /* (no names: nothing changes, and the mode stays) */
   } else {
+    argv = visibility_names(argv, &argc);
     for (i = 1; i <= argc; i++) {
       const char *name;
       MClass *where = NULL;
@@ -19511,6 +19523,32 @@ void mrbbc_ivar_dyn(MV *dst, const MV *self, const MV *name, const MV *val, int 
  * body's visibility slot (NULL: public). shadow lists the names ("\nname\n") of the calls the lowering runs as builtins
  * without looking at the program's methods: an accessor of one of those names is refused (NotImplementedError), since
  * those calls would not reach it. The value is nil, as mruby's. */
+/* The value of attr_reader, attr_writer and attr_accessor (kind 0, 1, 2) of the names argv[1..argc] (Symbols or Strings):
+ * CRuby's Array of the Symbols of the methods they define, a reader's before its writer's. */
+void mrbbc_attr_value(MV *dst, const MV *argv, long argc, int kind) {
+  MV r[2];
+  MrbbcGCFrame frame;
+  long i;
+  mrbbc_gc_enter(&frame, r, 2);
+  mrbbc_ary_new(&r[0], 0);
+  for (i = 1; i <= argc; i++) {
+    char buf[256], setter[258];
+    const char *name = name_cstr(&argv[i], buf, sizeof buf);
+    if (kind != 1) {
+      if (tag_of(&argv[i]) == MRBBC_SYM) rc_fput(&r[1], argv[i]);
+      else mrbbc_sym(&r[1], persist_name(name));
+      mrbbc_ary_push(&r[0], &r[1]);
+    }
+    if (kind != 0) {
+      snprintf(setter, sizeof setter, "%s=", name);
+      mrbbc_sym(&r[1], persist_name(setter));
+      mrbbc_ary_push(&r[0], &r[1]);
+    }
+  }
+  rc_fput(dst, r[0]);
+  mrbbc_gc_leave(&frame);
+}
+
 static void attr_dyn_impl(MV *dst, const MV *self, const MV *argv, long argc, int kind, int rid, int wid, const MV *mode,
                           const char *shadow, int singleton) {
   static const char *const calls[] = {"attr_reader", "attr_writer", "attr_accessor"};
@@ -19561,7 +19599,7 @@ static void attr_dyn_impl(MV *dst, const MV *self, const MV *argv, long argc, in
       if (mode != NULL) set_def_mode(d, mode);
     }
   }
-  rc_fput(dst, nil_value());
+  mrbbc_attr_value(dst, argv, argc, kind);
 }
 void mrbbc_attr_dyn(MV *dst, const MV *self, const MV *argv, long argc, int kind, int rid, int wid, const MV *mode,
                     const char *shadow) {

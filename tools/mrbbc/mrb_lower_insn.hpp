@@ -1692,11 +1692,23 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           break;
         }
         // attr_reader, attr_writer and attr_accessor of literal symbols in a class body (attr_names): each accessor is a
-        // method of its own (lower_accessor), defined on self as a def is; the call's value is nil, as mruby's
+        // method of its own (lower_accessor), defined on self as a def is; the call's value is attr_value's
         // In a `class << obj` body they are singleton accessors of self, with the body's visibility (see sclass_call).
         auto attr = kind == Kind::Class ? sh.attr_sites.find({&irep, in.pc}) : sh.attr_sites.end();
         if (attr != sh.attr_sites.end()) {
           const bool singleton = sh.sclass_bodies.count(&irep) != 0;
+          // the call's value: nil where nothing reads it, else CRuby's Array of the accessors' names (mrbbc_attr_value makes
+          // them from the name operands, R[base+1..]; a writer's name is made from its string, so the names keep theirs)
+          auto attr_value = [&]() {
+            if (attr_value_dead(sh.root, irep, insns, idx)) {
+              store_tag(c, c.reg(x[0]), kTagNil);
+              return;
+            }
+            const unsigned via_send = name == sym_at(irep, x[1], in.pc) ? 0 : 1;
+            for (const auto &m : attr->second) sym_cstr(sh, std::get<0>(m));
+            c.line("(eval (call void &\"mrbbc_attr_value\" " + c.reg(x[0]) + " " + c.reg(x[0] + via_send) + " (const long " +
+                   num(n - via_send) + ") (const int " + num(name == "attr_reader" ? 0 : name == "attr_writer" ? 1 : 2) + ")))");
+          };
           // the accessors in one table call (def_table), as a run of defs
           std::vector<DefRow> rows;
           for (const auto &m : attr->second) {
@@ -1707,7 +1719,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           for (const DefRow &r : rows) fits = fits && def_row_fits(r);
           if (fits) {
             c.line(def_rows_call(c, sh, singleton ? 1 : 0, rows, "$\"visibility\""));
-            store_tag(c, c.reg(x[0]), kTagNil);
+            attr_value();
             break;
           }
           for (const auto &m : attr->second) {
@@ -1721,12 +1733,12 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             c.line("(eval (call void &\"" + sym_str_fn("mrbbc_def_in_mode") + "\" " + c.reg(0) + " " + sym_str_arg(sh, std::get<0>(m)) + " (const int " +
                    num(std::get<1>(m)) + ") (const long " + arity + ") (const long " + arity + ") (const int 2) $\"visibility\"))");
           }
-          store_tag(c, c.reg(x[0]), kTagNil);
+          attr_value();
           break;
         }
         // attr_reader, attr_writer and attr_accessor of names known at run time (dyn_attr_site): mrbbc_attr_dyn defines each
         // accessor on self with the run-time reader's or writer's number, in a class body with the body's visibility (public
-        // in a block). The call's value is nil.
+        // in a block). The call's value is the Array of the names.
         if (sh.defined.count(name) == 0 && dyn_attr_site(sh, irep, kind, insns, idx)) {
           const int which = name == "attr_reader" ? 0 : name == "attr_writer" ? 1 : 2;
           if ((which != 1 && sh.dyn_reader < 0) || (which != 0 && sh.dyn_writer < 0))

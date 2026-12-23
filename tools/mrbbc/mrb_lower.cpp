@@ -5030,6 +5030,9 @@ void hint_const_attr_names(Shared &sh) {
   }
 }
 
+// ATTR_VALUE: whether nothing reads the value of the attr_* call insns[i] of a class body (defined with prune's Scan).
+bool attr_value_dead(const mrb::Irep *root, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i);
+
 // The rest of the lowering, in the order it is defined: one translation unit, so a part sees everything above it.
 #include "mrb_lower_passes.hpp"
 #include "mrb_lower_send.hpp"
@@ -5118,6 +5121,9 @@ struct Scan {
   // a class body -> its parent and the index of the EXEC that runs it (a RETURN of the body gives the EXEC's value)
   std::map<const mrb::Irep *, std::pair<const mrb::Irep *, std::size_t>> exec_of;
   const mrb::Irep *root = nullptr;
+  // attr_value_dead's question: a visibility call reads its argument (for a def's name it only gives it back), and an alias
+  // or an undef, which reads no register, is passed over
+  bool attr_value = false;
 
   // Whether the value R[a] holds after insns[k - 1] of irep is dead: the next instruction kills it, or returns it from the
   // main program or from a class body whose EXEC's value is dead.
@@ -5132,9 +5138,10 @@ struct Scan {
         !is_send(in.op))
       return dead_after(irep, insns, k + 1, a, depth + 1);
     if (in.op == mrb::OP_SDEF && in.args[0] != a) return dead_after(irep, insns, k + 1, a, depth + 1);
+    if (attr_value && (in.op == mrb::OP_ALIAS || in.op == mrb::OP_UNDEF)) return dead_after(irep, insns, k + 1, a, depth + 1);
     if (in.op == mrb::OP_STOP && &irep == root) return true;
     // `private def x`: the visibility call takes the def's name without calling it, and gives it back
-    if (in.op == mrb::OP_SSEND && in.args.at(0) + 1 == a && (in.args.at(2) & 0xff) == 1) {
+    if (!attr_value && in.op == mrb::OP_SSEND && in.args.at(0) + 1 == a && (in.args.at(2) & 0xff) == 1) {
       static const std::set<std::string> visibility = {"private", "protected", "public", "module_function",
                                                        "private_class_method", "public_class_method"};
       if (visibility.count(sym_at(irep, in.args.at(1), in.pc)) == 0) return false;
@@ -5242,6 +5249,21 @@ struct Scan {
 };
 
 }  // namespace prune
+
+// An attr_* call's value is CRuby's Array of the names it defines, which costs an allocation: the lowering builds it only
+// where the value may be read (`private attr_reader :a`), by Scan::dead_after's walk with a visibility call counted as a
+// read. No root (a pass over a scratch world): read.
+bool attr_value_dead(const mrb::Irep *root, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
+  static prune::Scan scan;
+  if (root == nullptr) return false;
+  if (scan.root != root) {
+    scan = prune::Scan();
+    scan.root = root;
+    scan.attr_value = true;
+    scan.walk(*root);
+  }
+  return scan.dead_after(irep, insns, i + 1, insns[i].args.at(0));
+}
 
 // The method bodies --prune-uncalled leaves out (PRUNE_UNCALLED), or none, with the reason on stderr, when that is unsound.
 std::set<const mrb::Irep *> prune_uncalled_bodies(const mrb::Module &module, const LowerOptions &options) {
