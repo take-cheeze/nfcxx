@@ -2380,8 +2380,8 @@ end
 # The call is out of the flow: a `jnz` to a trap block of its own (the call, then hlt: the helper does not return),
 # and the operation goes on in the block after it. A call in the hot path cost about 40% of token generation.
 # The checks of a function with the same code, in blocks that unwind to the same place, share the trap block of the first: a null
-# check was 17 bytes of code for each, and they were a tenth of a C++ unit's. Not with -g (--debug-lines), where the address of
-# the call names the line that failed.
+# check was 17 bytes of code for each, and they were a tenth of a C++ unit's. With -g too, as -g must not
+# change the code: the line of the call is then the first check's.
     def check_call(cond, code)
       # The 32-bit targets (the kernel's real-mode code) run bare: no runtime to trap into, and gcc makes no such checks. The
       # hardware's own traps (#DE) and shift count masking are the behaviour of the code gcc makes.
@@ -2394,7 +2394,7 @@ end
       ok = "cko#{@temps}"
       shared = (@traps ||= {})
       key = "#{code} #{@pad_line}"
-      if !Qbe.debug_lines && (trap = shared[key])
+      if (trap = shared[key])
         @lines << "  jnz #{cond}, @#{trap}, @#{ok}"
         @lines << "@#{ok}"
         @label = ok
