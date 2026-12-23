@@ -6,7 +6,6 @@
 # Usage: scripts/pathb-dump.rb [--ir] [-std=c++NN | -std=cNN] [-Idir] [-Dmacro] [-Umacro] [--freestanding] file.cpp...
 # The options are those of scripts/pathb-dump (bash), which this ports to Ruby: the same options, the same front-end
 # command line, the same environment settings. Hosted by default, with the host's include directories (scripts/host-sys.rb).
-require "fileutils"
 require "open3"
 require_relative "host-sys"
 
@@ -32,6 +31,7 @@ target = ""
 eh_runtime = false
 cuda_device = !ENV["NFCXX_PATHB_CUDA"].to_s.empty?
 nostdinc = false
+cxx_opts = []   # of C++ only
 isys = []
 idafter = []
 # the front end's environment settings (ENV's, which it inherits, plus these; nil unsets): given to its system call, not
@@ -64,6 +64,10 @@ while i < args.size
   # --nsw: signed + - * that C++ leaves undefined on overflow are nadd, nsub, nmul (be/nfcxx_ir.c ir_nsw; the CUDA device
   # pass gives it, scripts/nfcxx-cuda-device.rb)
   when "--nsw" then env["NFCXX_IR_NSW"] = "1"
+  # --openmp: `#pragma omp` lines are lowered (be/nfcxx_omp.h), and _OPENMP is what g++ -fopenmp has
+  when "--openmp"
+    env["NFCXX_IR_OPENMP"] = "1"
+    user_opts << "-D_OPENMP=201511"
   when "--cuda-device" then cuda_device = true
   when "--freestanding" then hosted = "0"
   when "--eh-runtime" then eh_runtime = true
@@ -86,6 +90,7 @@ while i < args.size
   when "-fsigned-char", "-fno-unsigned-char" then user_opts.push("--signed_chars", "-U__CHAR_UNSIGNED__")
   when "-nostdinc" then nostdinc = true
   when "-ftrivial-auto-var-init=zero" then env["NFCXX_IR_AUTO_INIT"] = "zero"
+  when "-ftrivial-auto-var-init=pattern" then env["NFCXX_IR_AUTO_INIT"] = "pattern"
   when "-ftrivial-auto-var-init=uninitialized" then env["NFCXX_IR_AUTO_INIT"] = nil
   when "-isystem", "-idirafter"
     v = need.("#{arg} needs a directory")
@@ -97,6 +102,8 @@ while i < args.size
                    "-D__WCHAR_MIN__=0", "-D__WCHAR_WIDTH__=16", "-D__SIZEOF_WCHAR_T__=2")
   when "-ffreestanding" then user_opts.push("--diag_suppress=predef_macro_redefined", "-D__STDC_HOSTED__=0")
   when /\A--diag_/ then user_opts << arg
+  when "--no_rtti", "--no_exceptions", "--no_char8_t", "--char8_t" then cxx_opts << arg   # nfcxx -fno-rtti, -fno-exceptions, ...
+  when "--short_enums", "--unsigned_bit_fields", /\A--pack_alignment=/ then user_opts << arg
   # C++26 static reflection in EDG (docs/notes/reflection.md): nfcxx -freflection reaches here as --set_flag=reflection
   when "-freflection", "--set_flag=reflection" then user_opts << "--set_flag=reflection" unless user_opts.include?("--set_flag=reflection")
   when "-include"
@@ -124,6 +131,7 @@ std = (files[0].end_with?(".c") ? "--c17" : "--c++23") if std.empty?
 if std.start_with?("--c++")
   lang = "c++"
   dialect = "--g++"
+  user_opts.concat(cxx_opts)
 else
   lang = "c"
   dialect = "--gcc"
@@ -228,25 +236,18 @@ files.each do |file|
   f = if File.exist?(file) then File.realpath(file)
       else "#{File.realpath(File.dirname(file))}/#{File.basename(file)}" rescue File.expand_path(file)
       end
-  stem = File.basename(f).sub(/\.[^.]*\z/, "")
-  # cpfe writes <stem>.ti into its working directory; remove it afterwards unless it existed before
-  ti = File.join(base, "#{stem}.ti")
-  had_ti = File.exist?(ti)
-  # -tused: instantiate the templates this file uses (C has no templates)
-  tused = lang == "c" ? [] : ["-tused"]
-  cmd = [cpfe, *posix_def, *darwin_opts, "-D__CHAR_BIT__=8", std, dialect, "--wdir", "/", *gnu_opts, *tused, *user_opts,
-         *sys_inc, *target_opts, *cuda_device_opts, *eh_tls, "--sys_include=#{base}/include", f]
-  system(env, *cmd, chdir: base)
-  unless $?.success?
-    status = $?.exitstatus || 1
-    # a signal is no exit status: say so, since the front end printed nothing
-    warn "pathb-dump: the front end crashed (signal #{$?.termsig}) on #{file}" if $?.signaled?
+  run = lambda do |used|
+    cmd = [cpfe, *posix_def, *darwin_opts, "-D__CHAR_BIT__=8", std, dialect, "--wdir", "/", *gnu_opts, *used, *user_opts,
+           *sys_inc, *target_opts, *cuda_device_opts, *eh_tls, "--sys_include=#{base}/include", f]
+    system(env, *cmd, chdir: base)
+    $?
   end
-  # (dumps of one stem at once in one base directory each see no <stem>.ti before and each remove it after: one removes it)
-  begin
-    File.delete(ti) if !had_ti && File.exist?(ti)
-  rescue Errno::ENOENT
-    nil
+  # the templates this file uses are instantiated (C has none)
+  ran = lang == "c" ? run.call([]) : HostSys.used_templates { |used| run.call(used) }
+  unless ran.success?
+    status = ran.exitstatus || 1
+    # a signal is no exit status: say so, since the front end printed nothing
+    warn "pathb-dump: the front end crashed (signal #{ran.termsig}) on #{file}" if ran.signaled?
   end
 end
 exit status

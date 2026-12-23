@@ -1,0 +1,5 @@
+on 1
+for 777 after 4 r 1000000
+parallel 0
+sections 0
+taskgroup 1

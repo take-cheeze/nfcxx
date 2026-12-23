@@ -11,7 +11,7 @@ Three kinds of data, kept apart so that each can be reused:
 | Input | Source | Where it is stored |
 | --- | --- | --- |
 | **Program behaviour**: per-site calls, inclusive and exclusive time, timeline | `lib/prof` profile file | SQLite, `runs` and `sites` (done: `tools/prof/prof2sql.c`) |
-| **Machine parameters**: cores, cache sizes and line sizes, ISA flags, clock, measured peak instruction rate and L1, L2 and memory bandwidth (flop rate later) | `lib/prof/nfcxx_machine` probe | SQLite, the text in `runs.machine` (a `machines` table is planned) |
+| **Machine parameters**: cores, cache sizes and line sizes, ISA flags, clock, measured peak instruction rate and L1, L2, L3 and memory bandwidth (flop rate later) | `lib/prof/nfcxx_machine` probe | SQLite, the text in `runs.machine` (a `machines` table is planned) |
 | **Workload counts**: allocations and bytes, compute operations, input sizes | counters (planned); compute operations for C from callgrind | SQLite, `sites` columns (`self_instructions` done) and `size_samples` (planned) |
 
 The model reads the three and writes predictions and diagnoses. It never reads the hardware directly, so a model run on
@@ -134,6 +134,7 @@ larger than the L3.
 | `clock` | a chain of dependent register adds (latency 1), so adds per ns is the clock in GHz |
 | `peak instr` | instructions per ns, the best of independent adds on eight registers and the same mixed with L1 loads; the loop counter and branch are counted |
 | `L1 bandwidth`, `L2 bandwidth` | reads of a buffer half the cache's size, with the widest vector loads the CPU has (16, 32 or 64 bytes), and with 8-byte loads beside it |
+| `L3 bandwidth` | the same from a buffer four times L2, at most half of L3 |
 | `mem bandwidth` | a streaming read of a buffer just larger than the L3, with the widest loads |
 
 All are single-thread and the best of several runs. On x86-64 and aarch64 the timed loops are inline asm, so the figures do
@@ -142,8 +143,24 @@ folded away by recent Intel cores, so the addend is always a register. Other arc
 on the compiler.
 
 One VM (Xeon model 167, nominally 2.30 GHz, 4 CPUs, other work running): clock 3.8 GHz, peak 21 G instr/s (5.5 per cycle),
-L1 420 to 460 GB/s (64-byte; 88 with 8-byte), L2 160 to 195 (45), memory 11 to 17. The spread is the host's noise; memory
-varies the most. aarch64 loops have been assembled but not run.
+L1 420 to 460 GB/s (64-byte; 88 with 8-byte), L2 160 to 205 (45), L3 23 to 29 (19 to 28), memory 11 to 17. The spread is
+the host's noise; memory varies the most.
+
+**L3 buffer size.** The VM reports a 504 MiB L3, but a sweep of buffer sizes shows one plateau from 4 to 32 MiB (23 to 29
+GB/s) and memory's speed from 128 MiB, so half of the reported L3 would have measured DRAM. Four times L2 (8 MiB here) is
+past L2 and well inside what a core gets. The figure is therefore one core's near-L3 rate, not the whole cache's. It is
+`not measured` when there is no L3, or when half of it is less than twice L2.
+
+**Other builds** (GCC 13, no warnings, `tests/prof/machine.c` passes):
+
+- aarch64: the asm loops run to the end under `qemu-aarch64` (user mode). Its rates are the emulator's, so only that they
+  run is checked there. CI's arm64 job runs `tests/prof/machine.sh` on hardware and prints the figures in its log.
+- 32-bit x86 (`gcc -m32`) has asm loops of its own. Three scratch registers are left beside the loop's operands, and 24 adds
+  on three registers are three dependency chains (three a cycle at most), so the peak loop uses `lea`, which does not read its
+  destination. The 8-byte loads are SSE2's `movq`. On one VM (Xeon, nominally 2.10 GHz), five 32-bit builds against two 64-bit
+  ones: peak 17 to 22 G instr/s (19), L1 361 to 431 GB/s (399 to 402; 8-byte 74 to 94 against 77 to 80), L2 152 to 178 (169 to
+  172). The C loops that it took before gave about 3 G instr/s and 14 GB/s.
+- Other architectures still take the C loops: treat their figures as lower bounds, not roofs.
 
 ## Roofline from the bytes (implemented)
 
@@ -163,16 +180,17 @@ Nothing records which level of memory a function's bytes came from, so the choic
 
 | Record | `attainable` and `eff` | `bound` |
 | --- | --- | --- |
-| peak and L1 (current probe) | `min(peak, L1 x intensity)`, a ceiling | `compute`, `mem-if-DRAM`, `mem-if-L2` or `memory`; plus a `data` column |
+| peak and L1 (current probe) | `min(peak, L1 x intensity)`, a ceiling | `compute`, `mem-if-DRAM`, `mem-if-L3`, `mem-if-L2` or `memory`; plus a `data` column |
 | clock and memory only (older probe) | `min(clock x 1 IPC, DRAM x intensity)`, the pessimistic case | `compute` or `memory` |
 | no clock or bandwidth | `n/a` | `n/a` |
 
 - `bound` with the cache figures: `compute` means compute-bound even with every byte from memory; `memory` means
-  memory-bound even with every byte from L1; `mem-if-L2` and `mem-if-DRAM` mean memory-bound only if the data comes from
-  that level or farther.
-- `data` is the farthest level whose roof still allows the measured rate: `DRAM`, `L2` or `L1` (`none` without traffic), and
+  memory-bound even with every byte from L1; `mem-if-L2`, `mem-if-L3` and `mem-if-DRAM` mean memory-bound only if the data
+  comes from that level or farther.
+- `data` is the farthest level whose roof still allows the measured rate: `DRAM`, `L3`, `L2` or `L1` (`none` without traffic), and
   `over` when the rate is above every roof. It is a limit, not a measurement: a slow function fed from L1 also reads `DRAM`.
-- L3 is not measured. Data there arrives faster than the DRAM roof, so such a function reads `L2` in `data`.
+- A record without the L3 line (an older probe, or an L3 that was not measured) has no L3 roof: data there arrives faster
+  than the DRAM roof, so such a function reads `L2` in `data`, and `mem-if-L3` is not given.
 
 ### What remains approximate
 
@@ -231,6 +249,27 @@ a triple loop, `malloc`/`free`; sizes 1000 to 32000):
 - **A busy machine** (8 busy loops on 4 cores): a function that runs longer than a time slice is interrupted in every run
   (the time is wall time) and reads `none`. No wrong class was seen, only `none`. `tests/prof/complexity.sh` therefore
   checks the rules on a database written by hand and no real time.
+
+**Other rules tried, and why the fit is unchanged.** A second program (two constant functions, 200 binary searches, linear,
+`qsort`, insertion sort, a triple loop; sizes 1000 to 32000) was run for 100 sweeps idle and 30 under 8 busy loops, and each
+rule was scored on 2000 draws of five runs a size. A verdict is wrong when it names a class (one or two) without the
+source's; the table leaves out `none`.
+
+| Rule | idle: exact / wrong | busy: exact / wrong |
+| --- | --- | --- |
+| least of the runs, 2% floor (the tool) | 71% / 17% | 32% / 15% |
+| median | 65% / 19% | 32% / 18% |
+| mean of the two least | 71% / 20% | 35% / 17% |
+| least, floor from the runs' spread | 73% / 16% | 40% / 15% |
+| least, 5% floor | 75% / 16% | 41% / 15% |
+
+Most of the wrong verdicts are two functions (`main`, and `malloc`/`free` of one size) whose time did grow with the size,
+though their source suggests one class: it is the inputs run that are described. The two higher floors score better on this
+program only because it has nothing that grows slowly. On `a + bn` with the idle run's noise, growing 10% over the 32x
+range, the share of confident `1` verdicts is 1% with the 2% floor, 12% with the spread's and 87% with 5% (growing 5%: 22%,
+41%, 99%). Either change trades a doubtful verdict for a confident wrong one, so neither was made. Under load, raising the
+`none` limit with the spread did give fewer `none` (37% to 23%) but names a class for times that are mostly preemption; it
+was not taken either. A busy machine is fixed by an idle one, not by the fit.
 
 Limits:
 

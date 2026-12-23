@@ -444,6 +444,11 @@ struct State {
   Table* metatable_of(const Value& v) const;
   Value metamethod(const Value& v, const char* event);  // nil when none
 
+  // ---- counts (docs/notes/ast.md, "Counts per line") ----
+  // For a native function or a host object of the embedding program: it read READ and wrote WRITTEN bytes of what the script
+  // reaches, charged to the script line that called it. Nothing in a build without NFCAST_COUNT_NODES, or with no script running.
+  void report_bytes(std::uint64_t read, std::uint64_t written);
+
   Stats stats;
   void* userdata = nullptr;  // for the host's use (the nfcpoly backend keeps its Lang here)
 

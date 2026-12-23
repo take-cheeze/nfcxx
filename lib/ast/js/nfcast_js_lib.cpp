@@ -1632,7 +1632,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
         if (!global) break;
         if (String(r[0]) === '') rx.lastIndex = advance(S, toLen(rx.lastIndex), full);
       }
-      var acc = '', next = 0;
+      var acc = [], next = 0;  // the pieces, joined once: appending to a string would copy it for every match
       for (var k = 0; k < results.length; k++) {
         r = results[k];
         var n = toLen(r.length), matched = String(r[0]), pos = Math.max(Math.min(toInt(r.index), S.length), 0), caps = [];
@@ -1646,9 +1646,10 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
           if (named !== undefined) named = Object(named);
           rep = getSubstitution(matched, S, pos, caps, named, replaceValue);
         }
-        if (pos >= next) { acc += S.slice(next, pos) + rep; next = pos + matched.length; }
+        if (pos >= next) { acc.push(S.slice(next, pos), rep); next = pos + matched.length; }
       }
-      return next >= S.length ? acc : acc + S.slice(next);
+      if (next < S.length) acc.push(S.slice(next));
+      return acc.join('');
     },
     search(string) {
       var rx = rxThis(this, '@@search'), S = String(string), previous = rx.lastIndex;

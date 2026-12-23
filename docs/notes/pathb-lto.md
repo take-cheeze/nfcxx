@@ -35,7 +35,7 @@ same files.
 
 OPTIONS are the options of `pathb-cc.rb` that change the code and that the compile of the merged module must repeat
 (`LTO_SAME` in the script: `--pic`, `--no-pie`, `-g`, `--ir-opt=`, the vectorizer's, `-ffunction-sections`, `--asan`,
-`--safe-pointers`, `--profile`, `--profile-ir`, ...). The front end's options (`-I`, `-D`, `-std=`, `-fsanitize=undefined`,
+`--safe-pointers`, `--stack-protector=`, `--profile`, `--profile-ir`, ...). The front end's options (`-I`, `-D`, `-std=`, `-fsanitize=undefined`,
 whose checks are IR statements) are not part of it: they are already in the IR. So AddressSanitizer units merge with each
 other and not with plain units, and their module is compiled as they were (no inlining, the checks on every access).
 

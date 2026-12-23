@@ -1,0 +1,1 @@
+- nfcast line counts: a method call whose callee was inlined did not count the 16 bytes of looking the method up.

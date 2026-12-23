@@ -109,11 +109,11 @@ module NfcxxMrbbc
     # archives (pathb-ldrt, ehshim).
     Helper.new(name: "nfcxx-gcc-plan", var: "NFCXX_GCC_PLAN_BACKEND",
                build: %w[scripts/host-sys.rb scripts/driver-state.rb scripts/ecp-arg.rb scripts/nfcxx-linkargs.rb
-                         scripts/nfcxx-depmode.rb scripts/nfcxx-mrbbc.rb scripts/nfcxx-gcc-plan.rb scripts/nfcxx-gcc-plan-main.rb],
+                         scripts/nfcxx-depmode.rb scripts/nfcxx-mrbbc.rb scripts/pathb-options.rb scripts/nfcxx-gcc-plan.rb scripts/nfcxx-gcc-plan-main.rb],
                stale: [], status: true, script: "nfcxx-gcc-plan.rb"),
     Helper.new(name: "nfcxx-pathb", var: "NFCXX_PATHB_PLAN_BACKEND",
                build: %w[scripts/driver-state.rb scripts/nfcxx-objname.rb scripts/nfcxx-isa-macros.rb scripts/nfcxx-mrbbc.rb
-                         scripts/nfcxx-pathb.rb scripts/nfcxx-pathb-main.rb], stale: [], status: true, script: "nfcxx-pathb.rb"),
+                         scripts/pathb-static.rb scripts/pathb-options.rb scripts/nfcxx-pathb.rb scripts/nfcxx-pathb-main.rb], stale: [], status: true, script: "nfcxx-pathb.rb"),
     Helper.new(name: "nfcxx-run", var: "NFCXX_RUN_BACKEND", build: %w[scripts/host-sys.rb scripts/trace.rb scripts/nfcxx-run.rb],
                stale: [], status: false, script: "nfcxx-run.rb"),
     Helper.new(name: "pathb-cc", var: "NFCXX_PATHB_CC_BACKEND",

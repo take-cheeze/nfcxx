@@ -285,16 +285,121 @@ module PathbProof
       @obligations << Obligation.new(kind, msg, cond, st.path_cond.dup, st.loc, "", @watched.dup, detail, prefer_int)
     end
 
+    def merge_compatible_live(states, base_pc_len, cond_bool = nil)
+      live = []
+      done = []
+      states.each do |st|
+        if st.returned || st.broken || st.continued
+          done << st
+        else
+          live << st
+        end
+      end
+      return states if live.length <= 1
+
+      s0 = live[0]
+      sig0 = [
+        s0.locks, s0.owns, s0.slot_alive, s0.slot_init,
+        s0.resources.transform_values(&:alive), s0.engaged.keys.sort, s0.generations
+      ]
+      all_compat = live[1..].all? do |st|
+        [
+          st.locks, st.owns, st.slot_alive, st.slot_init,
+          st.resources.transform_values(&:alive), st.engaged.keys.sort, st.generations
+        ] == sig0
+      end
+      return states unless all_compat
+
+      merged = s0.clone_state
+      merged.path_cond = s0.path_cond[0...base_pc_len] || []
+      all_edges = {}
+      live.each { |st| st.lock_order_edges.each { |e| all_edges[e] = true } }
+      merged.lock_order_edges = all_edges.keys
+
+      # Merge slots
+      all_slots = {}
+      live.each { |st| st.slots.each_key { |k| all_slots[k] = true } }
+      all_slots.each_key do |k|
+        vals = live.map { |st| st.slots[k] }
+        next if vals.uniq.length <= 1
+
+        ty = vals.compact[0]&.first
+        if live.length == 2 && cond_bool && vals[0] && vals[1] && vals[0][1] && vals[1][1] &&
+           SymExpr.s_is_bool(vals[0][1]) == SymExpr.s_is_bool(vals[1][1]) &&
+           SymExpr.s_is_fp(vals[0][1]) == SymExpr.s_is_fp(vals[1][1])
+          merged.slots[k] = [ty, SymExpr::SIte.new(cond_bool, vals[0][1], vals[1][1])]
+        else
+          merged.slots[k] = [ty, fresh("merge_#{k}", ty)]
+        end
+      end
+
+      # Merge regs
+      common_regs = s0.regs.keys
+      live[1..].each { |st| common_regs &= st.regs.keys }
+      new_regs = {}
+      common_regs.each do |k|
+        vals = live.map { |st| st.regs[k] }
+        if vals.uniq.length <= 1
+          new_regs[k] = vals[0]
+        else
+          ty = vals[0][0]
+          if live.length == 2 && cond_bool &&
+             SymExpr.s_is_bool(vals[0][1]) == SymExpr.s_is_bool(vals[1][1]) &&
+             SymExpr.s_is_fp(vals[0][1]) == SymExpr.s_is_fp(vals[1][1])
+            new_regs[k] = [ty, SymExpr::SIte.new(cond_bool, vals[0][1], vals[1][1])]
+          else
+            new_regs[k] = [ty, fresh("merge_reg_#{k}", ty)]
+          end
+        end
+      end
+      merged.regs = new_regs
+
+      # Merge globals_val
+      all_globs = {}
+      live.each { |st| st.globals_val.each_key { |k| all_globs[k] = true } }
+      all_globs.each_key do |k|
+        vals = live.map { |st| st.globals_val[k] }
+        next if vals.uniq.length <= 1
+
+        ty = vals.compact[0]&.first
+        merged.globals_val[k] = [ty, fresh("merge_g_#{k}", ty)]
+      end
+
+      # Merge sizes & mem_arrays conservatively
+      s0.sizes.each_key do |k|
+        vals = live.map { |st| st.sizes[k] }
+        merged.sizes[k] = fresh("merge_sz_#{k}", Types::IntType.new(64, false)) if vals.uniq.length > 1
+      end
+      s0.mem_arrays.each_key do |k|
+        vals = live.map { |st| st.mem_arrays[k] }
+        merged.mem_arrays[k] = SymExpr::SArrayVar.new("merge_arr_#{k}_#{@fresh_counter += 1}", 32) if vals.uniq.length > 1
+      end
+      s0.scalar_mem.each_key do |k|
+        vals = live.map { |st| st.scalar_mem[k] }
+        merged.scalar_mem.delete(k) if vals.uniq.length > 1
+      end
+      merged.addr_meta = s0.addr_meta.select { |k, v| live.all? { |st| st.addr_meta[k] == v } }
+
+      [merged] + done
+    end
+
     def exec_stmts(stmts, state)
       states = [state]
+      exited = []
       stmts.each do |stmt|
         next_states = []
         states.each do |st|
           if st.returned || st.broken || st.continued
-            next_states << st
+            exited << st
             next
           end
-          next_states.concat(exec_stmt(stmt, st))
+          exec_stmt(stmt, st).each do |ns|
+            if ns.returned || ns.broken || ns.continued
+              exited << ns
+            else
+              next_states << ns
+            end
+          end
         end
         states = next_states
         break if states.empty?
@@ -302,6 +407,7 @@ module PathbProof
           raise UnsupportedConstruct, "path explosion (exceeded 64 active states)"
         end
       end
+      states.concat(exited)
       states
     end
 
@@ -411,13 +517,14 @@ module PathbProof
           cond_bool = to_bool(cond_val)
           then_stmts = stmt[2].is_a?(Array) && stmt[2][0].to_s == "then" ? stmt[2][1..] : []
           else_stmts = stmt.length >= 4 && stmt[3].is_a?(Array) && stmt[3][0].to_s == "else" ? stmt[3][1..] : []
+          base_pc_len = st.path_cond.length
           st_then = st.clone_state
           st_then.path_cond << cond_bool
           out_then = exec_stmts(then_stmts, st_then)
           st_else = st.clone_state
           st_else.path_cond << SymExpr.s_not(cond_bool)
           out_else = exec_stmts(else_stmts, st_else)
-          return out_then + out_else
+          return merge_compatible_live(out_then + out_else, base_pc_len, cond_bool)
         end
         [st]
       when "loop"
@@ -504,7 +611,7 @@ module PathbProof
         res.each { |r| r.broken = false }
         out.concat(res)
       end
-      out
+      merge_compatible_live(out, st.path_cond.length)
     end
 
     def exec_loop(stmt, st)

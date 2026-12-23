@@ -355,8 +355,10 @@ if unroll > 0
 end
 
 # Flattening. The loop at `head` is all that the loop at `outer` does, between parts that only compute (and store, after
-# it), and runs at least once each time. Then `outer` becomes the one loop: an iteration is an inner one, and when that was
-# the inner loop's last it also does what followed it, steps the outer values and starts the inner ones again.
+# it). Then `outer` becomes the one loop: an iteration is an inner one, and when that was the inner loop's last it also
+# does what followed it, steps the outer values and starts the inner ones again. If the inner loop may run no times, or
+# fewer than what follows it needs, the loop has idle iterations: the inner condition guards what an iteration loads,
+# stores and changes.
 flattened = []
 guard_of = {} # load => the value that says whether its iteration does it
 period = {}   # such a value => it holds in one iteration of this many, if that is known
@@ -424,7 +426,7 @@ unless opts["no-pipeline"] || opts["no-flatten"]
         env[i[1]] = known if known
       end
       first = substitute.call(blocks[head].last[1], env)
-      next false unless constant.call(first) && (number_of.call(first) == 1) != negate
+      runs = constant.call(first) && (number_of.call(first) == 1) != negate # at least once each time
       touched = ->(instrs) { instrs.filter_map { |i| i[0] == "store" ? based[i[2]] || :other : (based[i[3][2]] || :other if i[0] == "let" && i[3][0] == "load") } }
       next false unless (touched.call(post) & [*touched.call(body), :other]).empty?
       # How often the inner loop runs, if that is the same each time.
@@ -442,7 +444,9 @@ unless opts["no-pipeline"] || opts["no-flatten"]
       end
       trips = nil unless trips.is_a?(Integer)
       serial = post.any? { |i| i[0] == "let" && i[3][0] == "load" } || touched.call(post).uniq.size != touched.call(post).size
-      next false if serial && (trips.nil? || touched.call(post).tally.values.max > trips)
+      next false if serial && trips.nil?
+      need = serial ? touched.call(post).tally.values.max : 1 # iterations before what follows the loop
+      idle = !runs || (serial && trips < need)
 
       fresh = ->() { "%f#{copies += 1}" }
       # If the inner loop is a flattened one whose condition reads only values that change when `rarely` holds (in the
@@ -456,7 +460,27 @@ unless opts["no-pipeline"] || opts["no-flatten"]
       counters = read.call(blocks[head].last[1])
       made = body.select { |i| i[0] == "let" }.to_h { |i| [i[1], i[3]] }
       changes = counters.map { |o| (rv = made[nexts[o]]).is_a?(Array) && rv[0] == "select" && rv[3] == o ? rv : nil }
-      rarely = changes.all? && changes.map { |rv| rv[1] }.uniq.size == 1 ? changes[0][1] : nil
+      rarely = !idle && changes.all? && changes.map { |rv| rv[1] }.uniq.size == 1 ? changes[0][1] : nil
+      # An idle iteration: `live` says whether it is one of the inner loop's.
+      live_lets = []
+      if idle
+        cond = blocks[head].last[1]
+        live = negate ? fresh.call : cond
+        live_lets << ["let", live, "bool", ["not", "bool", cond]] if negate
+        both = lambda do |guard|
+          next live unless guard
+          body_lets = ["let", fresh.call, "bool", ["and", "bool", guard, live]]
+          live_lets << body_lets
+          body_lets[1]
+        end
+        body = body.map do |i|
+          next [*i.take(4), both.call(i[4])] if i[0] == "store"
+          guard_of[i[1]] = both.call(guard_of[i[1]]) if i[0] == "let" && i[3].is_a?(Array) && i[3][0] == "load"
+          i
+        end
+        kept_values = iphis.map { |i| ["let", fresh.call, i[2], ["select", live, nexts[i[1]], i[1]]] }
+        nexts = iphis.zip(kept_values).to_h { |i, k| [i[1], k[1]] }
+      end
       env = nexts.dup
       counters.zip(changes) { |o, rv| env[o] = rv[2] } if rarely
       # The inner condition holds in an iteration that runs, and so does each `p < K` that it is the "and" of. Then p + c
@@ -471,7 +495,7 @@ unless opts["no-pipeline"] || opts["no-flatten"]
         else []
         end
       end
-      below = negate ? {} : holds.call(blocks[head].last[1]).to_h
+      below = negate || idle ? {} : holds.call(blocks[head].last[1]).to_h
       everywhere = blocks.values.flatten(1).select { |i| i[0] == "let" }.to_h { |i| [i[1], i[3]] }
       sooner = lambda do |rv|
         next rv unless %w[lt.s le.s].include?(rv[0]) && rv[2].is_a?(String)
@@ -495,8 +519,20 @@ unless opts["no-pipeline"] || opts["no-flatten"]
         again << ["let", (stops_now = fresh.call), "bool", stops]
         stops = ["and", "bool", rarely, stops_now]
       end
+      counter = nil
+      if idle && need > 1 # the iterations so far, so that the last is not before the need-th
+        counter = [fresh.call, fresh.call] # in this iteration, in the next
+        again << ["let", (early = fresh.call), "bool", ["lt.s", "int", counter[0], ["const", "int", (need - 1).to_s]]]
+        again << ["let", (late = fresh.call), "bool", ["not", "bool", early]]
+        again << ["let", (stops_now = fresh.call), "bool", stops]
+        again << ["let", (both_done = fresh.call), "bool", ["and", "bool", stops_now, late]]
+        stops = both_done
+        again << ["let", (up = fresh.call), "int", ["wadd", "int", counter[0], ["const", "int", "1"]]]
+        again << ["let", counter[1], "int", ["select", last, ["const", "int", "0"], up]]
+      end
       again << ["let", last, "bool", stops]
-      period[last] = trips
+      again.push(again.delete(again.find { |i| i[1] == counter[1] })) if counter
+      period[last] = idle && trips ? [trips, need].max : trips
       # Before the loops were one, what followed the inner loop read its values from registers. Loads there that wait for
       # each other make a long path, so they get such a register again.
       if serial
@@ -526,7 +562,11 @@ unless opts["no-pipeline"] || opts["no-flatten"]
         *olets, ["condbr", oterm[1], *oterm.drop(2).map { |to| to == (before.first || head) ? label : to }]
       ]
       [*before, head, *chain, *after].each { |l| blocks.delete(l) }
-      blocks[label] = [*pre, *ilets, *body, *again, *post, *stepped, *restarted, ["br", outer]]
+      if counter
+        from = (preds[outer] - [latch]).map { |p| [p, ["const", "int", "0"]] }
+        blocks[outer].unshift(["phi", counter[0], "int", *from, [label, counter[1]]])
+      end
+      blocks[label] = [*pre, *ilets, *live_lets, *body, *kept_values.to_a, *again, *post, *stepped, *restarted, ["br", outer]]
       flattened << outer
       true
     end

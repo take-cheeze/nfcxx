@@ -111,6 +111,8 @@ require_relative "driver-state"
 require_relative "nfcxx-objname"
 require_relative "nfcxx-isa-macros"
 require_relative "nfcxx-mrbbc"
+require_relative "pathb-static"
+require_relative "pathb-options"
 
 # A construct the port does not cover (exit 3): the bash may do anything with it, so nothing is guessed.
 class NfcxxUnported < StandardError
@@ -352,6 +354,10 @@ class Plan
     unported("-E with --trace (the bash writes the trace file before its exec)") if @preprocess && trace_file
     preprocess_exec if @preprocess
     checks
+    compiled = (@srcs + @cfiles).empty? ? [] : @files # a link of objects alone compiles nothing: its options are the linker's
+    refused = PathbOptions.refusal(compiled)
+    exit_with(refused, 2) if refused
+    PathbOptions.warnings(compiled).each { |w| $stderr.puts(w) } # the driver passes these lines on (scripts/nfcxx.rb pathb_plan)
     @pb_pre = @preinc.flat_map { |h| ["-include", h] }
     @pb_flags = pb_flags
     trace_setup
@@ -477,9 +483,9 @@ class Plan
         i += 1
       elsif x == "-"
         @stdin_src = true
-      elsif %w[-pthread -fexceptions -fwrapv -fno-strict-aliasing -pipe -fvisibility-inlines-hidden
+      elsif %w[-pthread -fwrapv -fno-strict-aliasing -pipe -fvisibility-inlines-hidden
                -fPIE -fpie -pie].include?(x) || x.start_with?("-fvisibility=")
-        nil # EDG always lowers exceptions; the others reach only the gcc or EDG link, not pathb-cc
+        nil # these reach only the gcc or EDG link, not pathb-cc
       elsif x.start_with?("-Wl,")
         @files << x
       elsif x.start_with?("-l") && x.size > 2
@@ -490,6 +496,8 @@ class Plan
         @diag << "--set_flag=reflection" unless @diag.include?("--set_flag=reflection")
       elsif x == "-fno-reflection"
         @diag.delete("--set_flag=reflection")
+      elsif PathbOptions.front_end(@diag, x)
+        nil # -fno-rtti, -fno-exceptions, -fshort-enums, -fpack-struct, ...: EDG's own switches
       elsif x.match?(/\A-g(gdb)?[0-3]?\z/)
         @files << x
         @dbg_g = x # also pathb-cc.rb -g: the object's line table (pb_flags)
@@ -629,6 +637,7 @@ class Plan
     argv += ["-x", @xlang] unless @xlang.empty?
     argv += @ppflags
     argv += @cflags
+    argv << "-fopenmp" if PathbOptions.openmp?(@files) # its macro, _OPENMP
     argv += @sysdirs.map { |d| "-isystem#{d}" }
     argv += @preinc.flat_map { |h| ["-include", h] }
     argv += @srcs
@@ -653,6 +662,7 @@ class Plan
     f << @vec_pb if @vec_pb
     f << "--vectorize-assoc" if @vec_assoc
     f.concat(@section_opts)
+    f.concat(PathbOptions.flags(@files))
     f.concat(@diag)
     f << "--dialect=clang" if @dialect == "clang" && @dialect_asked
     if @freestanding
@@ -695,7 +705,7 @@ class Plan
     return if status.zero?
     exit_with("nfcxx: pathb-cc status #{status} on #{source}", status) unless @default_backend
     warn "nfcxx: Path B did not build #{source} (status #{status}); building the program with the gcc backend, which " \
-         "compiles with C semantics (-fwrapv -fno-strict-aliasing)"
+         "compiles with C semantics (-fwrapv -fno-strict-aliasing)#{PathbOptions.openmp_note(@args)}"
     @lines << ["EXEC", "env", "NFCXX_BACKEND=gcc", DRIVER, *@args]
     raise PlanExec
   end
@@ -705,7 +715,7 @@ class Plan
   def check_line(source)
     if @default_backend
       ["CHECK", "gcc", "nfcxx: Path B did not build #{source} (status ",
-       "); building the program with the gcc backend, which compiles with C semantics (-fwrapv -fno-strict-aliasing)",
+       "); building the program with the gcc backend, which compiles with C semantics (-fwrapv -fno-strict-aliasing)#{PathbOptions.openmp_note(@args)}",
        "env", "NFCXX_BACKEND=gcc", DRIVER, *@args]
     else
       ["CHECK", "exit"]
@@ -858,8 +868,8 @@ class Plan
     end
     host_libs = @freestanding ? [] : ["-lstdc++", "-lgcc_s"]
     atomic = @freestanding ? [] : ["-latomic"]
-    argv = ["cc", *asan_c, *ldopts, *static_libs(ldrt), "-o", @out, *sprt, *@c_objs, *rt, *pobjs, *plink, ldrt, *shim, *vla,
-            LIBC, *host_libs, "-lpthread", "-lm", *atomic]
+    argv = ["cc", *asan_c, *ldopts, *PathbStatic.dirs(@files, ldrt), "-o", @out, *sprt, *@c_objs, *rt, *pobjs, *plink, ldrt,
+            *shim, *vla, LIBC, *host_libs, "-lpthread", "-lm", *atomic]
     traced("link", "pathb") { @lines << ["RUN", *argv] }
   end
 
@@ -871,7 +881,7 @@ class Plan
     # the allocation counts (as the gcc route has them, scripts/nfcxx-loop.rb): a dynamic link defines malloc and friends
     # (nfcxx_alloc.c, which forwards to glibc's __libc_*); a -static link cannot (libc.a's malloc.o would clash), so it wraps
     # them (nfcxx_alloc_wrap.c and --wrap, which also reaches libc.a's own calls)
-    static_link = @files.include?("-static")
+    static_link = PathbStatic.full?(@files)
     @files << PROF_WRAP if @profile && static_link && !@files.include?(PROF_WRAP)
     flags = @pb_flags.reject { |f| f == "--profile" || f.start_with?("--profile-ir") }
     prof_rt = PROF_RT.map { |c| c == "nfcxx_alloc.c" && static_link ? "nfcxx_alloc_wrap.c" : c }
@@ -894,11 +904,6 @@ class Plan
     end
   end
 
-  # -static: where -lgcc_s is found (scripts/pathb-ldrt.rb writes it beside its archive)
-  def static_libs(ldrt)
-    @files.include?("-static") ? ["-L#{File.dirname(ldrt)}/static"] : []
-  end
-
   # A link argument as it goes to cc: the CUB archive (scripts/cuda-cub.rb's path, when it has one) goes before the -lcudart it
   # needs, as the other link routes place it. A shared link has no CUB archive.
   def link_option(x)
@@ -916,8 +921,8 @@ class Plan
     cvla = @asan ? [fact_path("asan-vla")] : []
     rt = profile_runtime_objects
     files = @files.flat_map { |x| link_option(x) }
-    argv = ["cc", *asan_c, *ldopts, *static_libs(ldrt), *@c_objs, *rt, *files, *cvla, "-o", @out, ldrt, LIBC, "-lstdc++", "-lm",
-            "-latomic"]
+    argv = ["cc", *asan_c, *ldopts, *PathbStatic.dirs(@files, ldrt), *@c_objs, *rt, *files, *cvla, "-o", @out, ldrt, LIBC,
+            "-lstdc++", "-lm", "-latomic"]
     @lines << ["RUN", *argv]
   end
 end
@@ -976,7 +981,7 @@ class CompilePlan
   def check(file)
     if scalar("default_backend") == "1"
       @lines << ["CHECK", "gcc", "nfcxx: Path B did not build #{file} (status ",
-                 "); building the program with the gcc backend, which compiles with C semantics (-fwrapv -fno-strict-aliasing)",
+                 "); building the program with the gcc backend, which compiles with C semantics (-fwrapv -fno-strict-aliasing)#{PathbOptions.openmp_note(list("nfcxx_argv"))}",
                  "env", "NFCXX_BACKEND=gcc", "#{root}/nfcxx", *list("nfcxx_argv")]
     else
       @lines << ["CHECK", "exit"]

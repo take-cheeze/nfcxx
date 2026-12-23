@@ -64,6 +64,8 @@ for lcnf in ./*.lcnf; do
   base=$(basename "$lcnf" .lcnf)
   if skip_wrap "$base.needs_gmp"; then echo "skip $base (needs GMP)"; continue; fi
   while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.02; done
+  # (a failure until the job has written its result: a job that is killed must not go unnoticed)
+  echo "FAIL $base: the job ended without a result" > "$work/$base.fail"
   (
     if ! msg=$(build "$lcnf" "$base"); then echo "FAIL $base: $msg" > "$work/$base.fail"; exit 0; fi
     got=$("$work/$base.bin" 2>/dev/null); gs=$?
@@ -77,7 +79,7 @@ for lcnf in ./*.lcnf; do
         echo "FAIL $base: memcheck: $(grep -m1 -E 'definitely lost|Invalid|uninitialised' "$work/$base.vg")" > "$work/$base.fail"; exit 0
       fi
     fi
-    : > "$work/$base.ok"
+    rm "$work/$base.fail"; : > "$work/$base.ok"
   ) &
   pids+=($!)
 done
@@ -100,6 +102,8 @@ rpids=()
 for lcnf in rterr/*.lcnf; do
   base=$(basename "$lcnf" .lcnf)
   while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.02; done
+  # (a failure until the job has written its result: a job that is killed must not go unnoticed)
+  echo "FAIL rterr/$base: the job ended without a result" > "$work/rterr_$base.fail"
   (
     if ! msg=$(build "$lcnf" "rterr_$base"); then echo "FAIL rterr/$base: $msg" > "$work/rterr_$base.fail"; exit 0; fi
     got=$("$work/rterr_$base.bin" 2>&1); gs=$?
@@ -107,7 +111,7 @@ for lcnf in rterr/*.lcnf; do
     if [ "$gs" -ne 1 ] || [ -z "$want" ] || [ "${got#*"$want"}" = "$got" ]; then
       echo "FAIL rterr/$base: expected exit 1 with '$want', got exit $gs: '$got'" > "$work/rterr_$base.fail"; exit 0
     fi
-    : > "$work/rterr_$base.ok"
+    rm "$work/rterr_$base.fail"; : > "$work/rterr_$base.ok"
   ) &
   rpids+=($!)
 done

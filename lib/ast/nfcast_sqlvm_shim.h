@@ -29,6 +29,10 @@ struct nfcsq_carry {
   int (*cont)(void *ctx, int pc);
   void *ctx;
   void *frame0; /* the statement's frame when the call started (nfcsq_step1 sets it) */
+  /* The bytes of a count build (docs/notes/ast.md, "The SQL machine"); unused otherwise. */
+  unsigned long long lb, sb; /* loaded and stored, added by nfcsq_count and by sub; the caller takes them */
+  void (*sub)(void *vdbe, const void *op, struct nfcsq_carry *carry); /* before each instruction of a sub-program: nfcsq_count_sub */
+  const void *sub_prev; /* the sub-program instruction sub saw last */
 };
 
 /* A register's value as the C++ side sees it. TEXT and BLOB point into the register (valid until it changes). CLEARED is the NULL
@@ -120,9 +124,11 @@ void nfcsq_get_result(struct sqlite3_stmt *st, int reg, nfcsq_val *out);
 /* Stores V in register REG (text and blobs are copied). */
 void nfcsq_set(struct sqlite3_stmt *st, int reg, const nfcsq_val *v);
 
-/* The bytes of the value in register REG, converting nothing: a text's or a blob's length (zeros of a zero blob included), 8 for a
- * number, 0 for NULL. For the counts of a count build (nfcast_sqlvm.cpp). */
-long long nfcsq_size(struct sqlite3_stmt *st, int reg);
+/* Adds to CARRY the record, column and key bytes of the program's instruction at PC: AFTER 0, before SQLite runs it (what it is
+ * given: the keys, arguments and the row it deletes), its registers written back; AFTER 1, what it read or wrote. */
+void nfcsq_count(struct sqlite3_stmt *st, int pc, int after, struct nfcsq_carry *carry);
+/* The same for the instructions of sub-programs (triggers, foreign key actions): for nfcsq_carry::sub. */
+void nfcsq_count_sub(void *vdbe, const void *op, struct nfcsq_carry *carry);
 
 /* For a function (sqlite3_value*) as an nfcsq_val (EXOTIC never: like nfcsq_get_result). */
 void nfcsq_value(struct sqlite3_value *v, nfcsq_val *out);

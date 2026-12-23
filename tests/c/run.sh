@@ -28,6 +28,8 @@ for b in $backends; do
     [ -n "$want" ] || continue                       # helper source, not a test
     my_idx=$idx; idx=$((idx + 1))
     while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.02; done
+    # (a failure until the job has written its result: a job that is killed must not go unnoticed)
+    echo "FAIL $b $(basename "$f"): the job ended without a result" > "$tmp/res/$my_idx.msg"; echo "0 1 0" > "$tmp/res/$my_idx.counts"
     (
       n=$(basename "$f")
       srcs=$(sed -n 's|^// SOURCES: *||p' "$f" | head -1); [ -n "$srcs" ] || srcs=$n

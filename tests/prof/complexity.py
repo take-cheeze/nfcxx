@@ -82,6 +82,17 @@ CREATE TABLE sites(run_id INTEGER, name TEXT, exclusive_ns INTEGER, alloc_bytes 
     db.execute("DELETE FROM runs WHERE run_id > ?", (len(SIZES),))
     db.execute("DELETE FROM sites WHERE run_id > ? OR name = 'slowed'", (len(SIZES),))
     db.commit()
+    # what nfcast ran as native code is in columns of its own (not in a database of an older layout, as above)
+    assert "interpreter's part only" not in p.stdout, p.stdout
+    db.execute("ALTER TABLE ir_lines ADD COLUMN tier_passes INTEGER")
+    for run_id, n in enumerate(SIZES, 1):
+        db.execute("UPDATE ir_lines SET tier_passes = ? WHERE run_id = ? AND line = 1", (n * n, run_id))
+    db.commit()
+    p = run(tool, path)
+    assert "C tier" in p.stdout and "JIT" not in p.stdout and p.stdout.count("interpreter's part only") == 1, p.stdout
+    title = "line, in compiled code (loop iterations, function entries)"
+    (row,) = [line for line in p.stdout.split(title)[1].splitlines()[1:2]]
+    assert re.match(r"h\.c:1 f\s+n\^2\s+2\.00\s+%d\s" % SIZES[-1] ** 2, row), p.stdout
     # too few sizes, and runs without a size, are refused
     p = run(tool, path, "1", "2", "3")
     assert p.returncode == 1 and "3 sizes, at least 4" in p.stdout, (p.stdout, p.stderr)

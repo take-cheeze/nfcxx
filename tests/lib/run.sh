@@ -22,6 +22,8 @@ for be in $backends; do
   for f in tests/lib/*.cpp; do
     my_idx=$idx; idx=$((idx + 1))
     while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.02; done
+    # (a failure until the job has written its result: a job that is killed must not go unnoticed)
+    echo "FAIL  $be $(basename "$f" .cpp): the job ended without a result" > "$tmp/res/$my_idx.msg"; echo 1 > "$tmp/res/$my_idx.fail"
     (
       name=$(basename "$f" .cpp)
       want=$(sed -n 's,^// EXPECT: *\(-*[0-9]*\).*,\1,p' "$f" | head -1)

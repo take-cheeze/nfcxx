@@ -26,6 +26,7 @@
 #   The facts are the files the bash tests: tests/nfcxx/loop-state.sh gives the port the real ones for the toolkits it uses.
 
 require "shellwords"
+require_relative "pathb-options"
 
 class NfcxxUnported < StandardError
 end
@@ -275,7 +276,7 @@ def run_loop(args, state, ld_available)
       # allocation counts. A dynamic link: nfcxx_alloc.c defines malloc, calloc, realloc and free (forwarding to glibc's
       # __libc_*), and libc's PLT calls reach them. A static link cannot define them (libc.a's malloc.o would clash), so
       # nfcxx_alloc_wrap.c (nfcxx_alloc.c with the __wrap_ names) is linked with --wrap, which also covers libc.a's calls.
-      static_link = args.include?("-static")
+      static_link = args.include?("-static") || args.include?("-static-pie")
       alloc_src = static_link ? "nfcxx_alloc_wrap.c" : "nfcxx_alloc.c"
       [File.join(prof_dir, "nfcxx_prof.c"), File.join(prof_dir, "nfcxx_prof_cyg.c"),
        File.join(prof_dir, "nfcxx_machine.c"), File.join(prof_dir, alloc_src)].each do |src|
@@ -326,7 +327,7 @@ def run_loop(args, state, ld_available)
     elsif a == "-pthread" then state.pthread = 1
     # -fopenmp: the link gets libgomp (eccp rejects -fopenmp itself), as nfcxx does (PR #1230)
     elsif a == "-fopenmp" then state.files << "-lgomp"
-    elsif a == "-fexceptions" || a == "-fwrapv" || a == "-fno-strict-aliasing" then nil
+    elsif a == "-fwrapv" || a == "-fno-strict-aliasing" then nil
     elsif starts_with?(a, "-fsanitize=")
       # the UBSan checks, comma-separated; the post-loop stage validates the names and takes Path B
       value = a[11..]
@@ -352,6 +353,8 @@ def run_loop(args, state, ld_available)
     # -freflection: C++26 static reflection (P2996, P3394 annotations) in EDG (docs/notes/reflection.md); GCC 16's spelling
     elsif a == "-freflection" then state.diag_opts << "--set_flag=reflection" unless state.diag_opts.include?("--set_flag=reflection")
     elsif a == "-fno-reflection" then state.diag_opts.delete("--set_flag=reflection")
+    # -fno-rtti, -fno-exceptions, -fshort-enums, -fpack-struct, ...: EDG's own switches
+    elsif PathbOptions.front_end(state.diag_opts, a) then nil
     elsif starts_with?(a, "-W") || a == "-w" then nil
     elsif a == "-ftree-vectorize" || a == "-fno-tree-vectorize"
       # the loop vectorizer of Path B (pathb-cc.rb --vectorize, --no-vectorize): not a file, not dumped (bash: vec_pb)

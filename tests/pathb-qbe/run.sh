@@ -352,6 +352,8 @@ launch_task() {
   local kind=$1 arg=$2 my_idx=$idx
   idx=$((idx + 1))
   while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.02; done
+  # (a failure until the job has written its result: a job that is killed must not go unnoticed)
+  echo "1 0 0 0 0 0 0 1" > "$tmp/res/$my_idx.counts"; echo "FAIL $arg ($kind): the job ended without a result" > "$tmp/res/$my_idx.lines"
   (
     total=0; built=0; ran=0; match=0; refused=0; failed=0; trapped=0; na=0; lines=()
     if [ "$kind" = multi ]; then run_multi "$arg"; else run_one "$arg" "$kind"; fi

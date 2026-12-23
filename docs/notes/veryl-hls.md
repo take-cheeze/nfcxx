@@ -37,11 +37,11 @@ tests/veryl/hls/run.sh                             # simulation against the host
   a register after every two additions. Both options are off by default.
 - A pipelined loop that is all another loop does, between parts that only compute, is flattened into it: the nest is one
   pipeline and does not drain between the outer loop's iterations. What followed the inner loop is done in its last
-  iteration; a load or store there happens only then. The inner loop has to run at least once each time, which the
-  generator must be able to see (`for (k = 0; k < i; k++)` does not when `i` starts at 0), and what follows it may not
-  touch a memory the inner loop uses. Several loads from one memory there, such as a search, are in successive stages;
-  the inner loop then has to run a known number of times, at least as many as those stages span. A nest that does not
-  come out as a pipeline is left as it was. `--no-flatten` turns this off.
+  iteration; a load or store there happens only then, and it may not touch a memory the inner loop uses. Several loads from
+  one memory there, such as a search, are in successive stages; the inner loop then has to run a known number of times.
+  If it may run no times (`for (k = 0; k < i; k++)` when `i` starts at 0), or fewer times than those stages span, the loop
+  has idle iterations: the inner condition guards what an iteration loads, stores and changes. A nest that does not come
+  out as a pipeline is left as it was. `--no-flatten` turns this off.
 - A scalar parameter is an input. `i_start` starts a call, `o_done` and `o_result` end it.
 
 ## The floor
@@ -51,8 +51,8 @@ The first line of the output says how many cycles a run takes at least: the gene
 cycle, so the memory with the most gives the floor. It is a floor for this way of scheduling: every load and store of the
 program is an access, and no value is kept from one to the next. There is none if a branch depends on loaded data.
 
-`tests/veryl/hls/run.sh` prints it next to the cycles and fails if `dot`, `fir`, `matmul`, `matvec`, `axpy` or `rank` is
-more than 16 cycles above its own. With the default options:
+`tests/veryl/hls/run.sh` prints it next to the cycles and fails if `dot`, `fir`, `matmul`, `matvec`, `axpy`, `rank`,
+`prefix` or `brief` is more than 16 cycles above its own. With the default options:
 
 | Kernel | Floor | Cycles | Without flattening |
 | --- | --- | --- | --- |
@@ -61,12 +61,14 @@ more than 16 cycles above its own. With the default options:
 | `matmul` | 512 | 518 | 914 |
 | `matvec` (4 products a cycle) | 16 | 23 | 74 |
 | `rank` (a sum, then a search of 6 loads) | 64 | 74 | 106 |
-| `prefix` (the inner loop may not run) | 120 | 215 | 215 |
+| `prefix` (the inner loop may not run) | 120 | 127 | 215 |
+| `brief` (2 iterations, then a search of 6 loads) | 192 | 202 | 386 |
 | `rowsum` (stores to the memory it reads) | 64 | 90 | 90 |
 | `mix` (prefix sum in place) | 820 | 1021 | 1021 |
 
-What is left: a nest whose inner loop can run zero times, one that reads and writes one memory, and a search behind an
-inner loop of fewer iterations than it has steps (ONNX layers of few inputs with `--lanes`).
+What is left: a nest that reads and writes one memory (`rowsum`, `mix`). The floor counts the busiest memory only, so it
+is low for loops that run one after the other on different memories: the layers of an ONNX model are such, and the
+classifier's floor with 8 products a cycle is really 3136 for the first layer and 40 for the second.
 
 ## Accepted subset
 
@@ -189,6 +191,36 @@ The floors of the first two are 1024 and 128 cycles. The search of an output now
 before, the 64 to 16 layer took 1396 and 532 cycles at 81 MHz. Flattened, the models miss 81 MHz in nextpnr's estimate
 (79.8 to 80.7 for the layer), so these ran at 72. In simulation the last model takes 3355 cycles with 8: its second layer
 has 4 iterations of 8 inputs for 8 search steps, and is not flattened.
+
+`tests/veryl/onnx/mnist_model.py` trains such a model (784 to 32 to 10, no biases, a few seconds in numpy) on MNIST and
+quantizes it to int8; `MNIST=DIR tests/veryl/board/run.sh` runs it. It gets 9698 of the 10000 test images right in float32
+and 9696 in int8. On the board at 72 MHz, all 10000 give what onnxruntime gives, so 9696 are right:
+
+| Products a cycle | Cycles | Time an image |
+| --- | --- | --- |
+| 1 | 25435 | 353 us |
+| 4 | 6381 | 88.6 us |
+| 8 | 3355 | 46.6 us |
+
+With idle iterations the second layer is flattened too, and 8 take 3247 cycles. All 10000 images give onnxruntime's output
+at 72 MHz (45.1 us). At 81 MHz it depends on the placement: with `veryl-build.rb`'s (nextpnr's default seed) the board
+stopped answering within the first few hundred images, in three runs of three, and with `--seed 2`, placed by hand, all
+10000 were right (40.1 us). Simulation gives all 10000. nextpnr has no timing for the multipliers, so its estimate does not
+tell these apart. The likely path, not yet proven by a fix: the address arithmetic has multiplications by a constant
+(`j * 784`), which Yosys puts into DSP blocks between a counter and a block RAM's address, in one cycle. A nextpnr with
+multiplier delays added rates that design at 71.7 MHz, where 0.11.1 passed it at 81. The kernel before idle iterations passed all 10000 at 81 MHz (3355 cycles, 41.4 us).
+
+The time is the kernel's alone. 10000 images took about 5 minutes, with the build, nearly all of it the UART.
+(1 and 4 were run on 200 images each, 196 right.)
+
+### The reset
+
+The harness's reset is synchronous. With Veryl's default, asynchronous one, the reset is each flip-flop's CLEAR, and nextpnr
+timed paths that go in at CLEAR and out at Q, which only matter while the reset is held. nextpnr's estimates, asynchronous to
+synchronous: `dot` 103 to 139 MHz, `matmul` 92 to 136, `fir` 93 to 117, the classifier with 8 products a cycle 76 to 84.
+Every kernel here passed on the board at 81 MHz with it, the ONNX models and the classifier too (100 to 200 inputs each, the
+classifier with 8 products a cycle all 10000; but see its placement note above). `dot`, `mix`, `fir`, `matmul` and `pipe` also pass at 99 MHz. The MHz in the tables above
+are from before. LiteX's build still has the asynchronous one.
 
 ## Aliasing
 
