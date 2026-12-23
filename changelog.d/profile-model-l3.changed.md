@@ -1,0 +1,1 @@
+- The machine probe (`NFCXX_PROFILE_BENCH=1`) measures L3 bandwidth, and `model` uses it as a roof: a row can be `mem-if-L3`, and `data` can say `L3`. Records without the line are read as before.

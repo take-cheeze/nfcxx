@@ -1,0 +1,111 @@
+# OpenMP on Path B
+
+`-fopenmp` compiles `#pragma omp` in C and C++ on x86-64 and arm64 Linux (`nfcxx`, and `nfcc` on Path B) and links GCC's libgomp.
+`_OPENMP` is 201511 (4.5). On other hosts `nfcxx` warns that the pragmas have no effect, and `nfcc` refuses the option.
+
+## How it works
+
+1. **Front end** (`be/nfcxx_omp_fe.h`, patched into EDG by `scripts/setup-pathb.sh`, section 1c). With `NFCXX_IR_OPENMP=1`
+   (`scripts/pathb-dump.rb --openmp`) an `omp` line stays in the IL as a pragma, macro-expanded and bound to the statement after
+   it. Stand-alone directives (`barrier`, `taskwait`, ...) get an empty statement where no statement follows.
+2. **Lowering** (`be/nfcxx_omp.h`). The clauses are read from the text. Private copies, reductions, worksharing loops, sections and
+   atomics become ordinary IR with calls of `GOMP_*`. Code that other threads run stays in place, marked
+   `(omp-outline KIND (args ...) (body ...) (outer ...) (eh ...))`; `outer` says how each variable from outside is seen.
+3. **Outlining** (`scripts/pathb-omp.rb`, run by `scripts/pathb-cc.rb --openmp` before any other pass). Each marked piece, the
+   innermost first, becomes a static function `NAME._omp_fn.N` that takes a block of addresses and values, and a call of
+   `GOMP_parallel` or `GOMP_task` replaces it. The exception pads and cleanup nodes are divided between the two functions.
+
+An exception that leaves a construct ends the program (`std::terminate`), as with GCC.
+
+Two details of the front end matter in C++:
+
+- The declaration in the head of a `for` or `while` is moved before the loop, into a block without a source position, while the
+  pragma stays with the loop. `ir_omp_inside` finds such a block, so that the declaration is part of the construct. A `break` out of
+  such a loop jumps to a label after it, which is lowered inside the construct too.
+- `x += f()` is `t = f(), x += t`, followed by the destructors of its temporaries. An `atomic` takes that list apart
+  (`ir_omp_comma`).
+
+Clauses are text, and their expressions are the program's. At the start of a statement with directives the front end scans each one as a
+hidden statement, `(void)(EXPR);`, so that names, templates, lambda captures, member access and overloads mean what they do there
+(`nfcxx_omp_prepare`). The lowering keeps such a statement for its clause instead of running it (`ir_omp_hidden`), and finds it by a key made
+of the text. The same way it gets the functions that make, copy, assign and destroy an object of a class: calls of small templates that are
+declared at the start of the unit (`nfcxx_omp_prelude`).
+
+- `declare reduction` becomes two functions per type, `__nfcxx_omp_comb_OP` and `__nfcxx_omp_init_OP`, declared where the directive stands.
+  In C++ overload resolution picks one; in C the lowering picks it by the type. One in a block is a local struct with the two as static
+  functions in C++, and in C a statement expression where the clause is.
+- In C++ `threadprivate` makes the variable `thread_local`, so each thread makes its object at the first use.
+- An item that is no variable of the function (a capture, a member, a structured binding) gets one in the lowering. While its private copy is
+  in use, each expression of the program that means the object means the copy.
+- A parameter of a class with a copy constructor is the address of an object (`ir_omp_isref`), so it is treated as a reference.
+- A task's `firstprivate` object of a class is made by its copy constructor, in the copy function that `scripts/pathb-omp.rb` writes for
+  `GOMP_task`.
+- A range-based `for`, or one whose variable is an object of a class, is written again before it is parsed: a loop over a number, with the
+  program's variable declared inside (`nfcxx_omp_rewrite_loop`). The directives go to that loop by the number of its `for` token.
+
+The lowering holds ids (loop bounds, data addresses) over the statement of a construct. When that has a label, such as an exception
+handler, a definition before it does not dominate what follows. `keep_ids!` in `scripts/pathb-omp.rb` moves such an id to a slot; the
+`(omp-directive)` marks tell it which functions to look at.
+
+## What is supported
+
+- Directives: `parallel`, `for`, `simd`, `loop`, `sections`, `single`, `master`, `masked`, `scope`, `critical`, `atomic`, `barrier`, `flush`, `ordered`
+  (also with `depend(source)` and `depend(sink: ...)`), `task`, `taskloop`, `taskgroup`, `taskwait`, `taskyield`, `cancel`, `cancellation point`,
+  `teams`, `distribute`, `target` and its `data`, `enter data`, `exit data` and `update` forms, `threadprivate`, `declare reduction`,
+  `declare target`, `declare mapper`, `declare variant`, `depobj`, `scan`, `tile`, `unroll`, `metadirective`, `dispatch`, `allocate`, `error`, `assume`, `nothing`,
+  and the combined forms.
+- Clauses: `private`, `firstprivate`, `lastprivate`, `shared`, `default`, `reduction` (`+ - * & | ^ && || min max` and the program's own, on scalars,
+  objects, arrays and array sections; also `task` and `inscan`), `copyin`, `copyprivate`, `schedule`, `collapse` (over class iterators and
+  ranges too), `linear`, `ordered`, `nowait`, `num_threads`, `if`, `allocate`, and for tasks `depend` (every kind, array sections, and iterators), `in_reduction`, `final`, `untied`, `mergeable`, `priority`, `grainsize`, `num_tasks`.
+- `target` regions run on the host, through libgomp's fallback: nothing is offloaded, and `map` moves nothing. A scalar that no clause names is
+  `firstprivate` in the region.
+- `cancel` works when `OMP_CANCELLATION=true`, as with GCC. The jump runs the destructors of the objects it leaves: the cleanups of the
+  exception regions between the directive and the construct's end (`ir_omp_unwind`). With `-fno-exceptions` there are no regions; the
+  destructor calls are then the ones that the front end put at the ends of the blocks around the directive, after the statement that holds
+  it (`ir_omp_unwind_blocks`). A temporary is destroyed there only when a statement before that one names it.
+- `depend(iterator(...), ...)`: the front end writes the code that counts the items and fills libgomp's array, a statement expression with
+  the iterators as loops (`nfcxx_omp_depend_iterators`). The array is `malloc`'s, freed after the call that takes it.
+- `declare variant(F) match(...)` before a function, also one of a namespace or a class: a direct call of the function calls `F` where the
+  selector matches (`ir_omp_variant_of`, in `ir_call`); the one with the highest score wins. `construct` selectors are matched against the
+  constructs that are around the call in its function. In C++ `F` is the function with that name and the type of the base function; among
+  several, the one that the name means where the directive stands, found by the encoded names (`ir_omp_routine`).
+- A task copies the objects of classes that no clause names and that are not shared, as `firstprivate` would. In a lambda that holds
+  for what it captured, by copy or by reference, unless a parallel region of the lambda is around the task (`ir_omp_implicit_firsts`).
+- A loop with `reduction(inscan, ...)` that is shared out runs twice: the part of the body that adds to the variables, each iteration into an
+  element of a buffer, then the running totals by one thread, then the part that reads them (`ir_omp_scan_for`).
+- `tile` makes loops over the tiles (`ir_omp_tiles`), which a loop directive before it shares out; `unroll partial(N)` before a loop is a
+  tile of one loop, and any other `unroll` leaves the loop as it is.
+- `metadirective` is replaced by the directive it chooses in the front end (`nfcxx_omp_choose`). Selectors: `device={kind, arch}`,
+  `implementation={vendor}` (`gnu`), `construct={...}` (the constructs around the statement in its function, which the front end tracks
+  while it reads statements: `nfcxx_omp_guard`) and `user={condition}`. With a condition that is not constant the statement is written
+  once for each directive that can be chosen, `if (C1) { S } else if (C2) { S } else { S }`, before it is parsed
+  (`nfcxx_omp_rewrite_meta`); so a label or a static variable in it is one per copy.
+- The predefined allocators of `allocate` all give the memory that the variable has anyway, with the alignment asked for. With an
+  allocator of the program's in the clause, a private copy is memory from `GOMP_alloc`, given back with `GOMP_free` at the end of the
+  construct.
+- `error` is a message of the compiler, or of libgomp with `at(execution)`. (The default backend then still builds the program with gcc, see
+  below; `--backend=pathb` stops.)
+- `simd` runs the loop as it is written: it does not ask for vector code.
+- An `atomic` on 1, 2, 4 or 8 bytes is a compare-exchange loop (`__atomic_*_N`); a larger scalar uses libgomp's lock.
+
+## What is refused
+
+An unsupported directive or clause is `(unsupported openmp "...")` in the IR, so the unit does not compile: it is never ignored
+(`scripts/pathb-omp.rb` stops at one that is not in a function). With the default backend `nfcxx` then builds the program with the gcc
+backend, where the pragmas have no effect, and the message says so. `nfcc` gives the unit to gcc with `-fopenmp`.
+
+- `interop` (GCC 13's `omp.h` has no types for it), and `begin metadirective`.
+- `declare variant` for a template, with `adjust_args` or `append_args`, with a variant of another type, or with a selector that is not
+  understood (unless it cannot match on the host), and `begin declare variant`. A call through a pointer or a virtual call chooses none.
+- `metadirective` with an `isa` or another selector that is not known; one with a condition that is not constant and no statement after it.
+- The `allocate` directive with an allocator that is not predefined, and outside of a function with an `align` that is not a number; the
+  clause with such an allocator, or with `align`, on a task.
+- `reduction(inscan, ...)` where the block that `scan` divides declares an object of a class, with an array section, or on `distribute`; `tile` and
+  `unroll` under `taskloop` or `distribute parallel for`, under each other, and with `ordered` or `inscan`.
+- `linear` of a class iterator.
+- `threadprivate` after the definition of an object whose constant initial value holds its own address (`std::string`); GCC refuses it too.
+
+## Tests
+
+`tests/pathb-omp/run.sh`: programs compared with GCC's output at `-O0` and `-O2`, with `nfcc`, `-flto`, `-fsanitize=address` and
+`-fno-exceptions`, and the refusals of `refused.txt`.

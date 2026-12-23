@@ -106,6 +106,9 @@ SQL_BYTES = {
     ("Insert", COPY, 13): (100, 0, 100 * 20),
     ("Column", COPY, 17): (100, 1000, 0),
     ("Insert", COPY, 20): (100, 0, 100 * 20),
+    # the trigger's sub-program, 100 times: it reads c and the rowid of v's row, and writes a record of 2 bytes (c = 1) or 3, and
+    # the rowid
+    ("Program", COPY, 21): (100 + 1600, 100 * 16, (2 + 8) + 99 * (3 + 8)),
 }
 
 
@@ -151,6 +154,7 @@ def sql(path, output):
 # times and b[k] 950 times; line 22 reads two elements for 500 values of i and one for the other 500; line 25 reads the global id.
 # Lines 5, 9 and 12 also grow arrays from 4 to 1024 places, copying 4 + 8 + ... + 512 = 1020 values (three arrays on line 5).
 INTERP = {
+    3: (0, 16),  # `function id` stores a global
     5: (3 * 16320, 3 * (16000 + 16320)),
     6: (0, 16),
     7: (0, 16),

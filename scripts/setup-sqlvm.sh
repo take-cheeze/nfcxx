@@ -52,7 +52,8 @@ awk '
     else if (line == "  for(pOp=&aOp[p->pc]; 1; pOp++){") {
       # Between two instructions: inside a sub-program (a trigger: p->pFrame is not the frame the call started in) go on; else go on
       # while the caller (pCarry->cont, nfcast_sqlvm.cpp) says the next instruction is SQLite'"'"'s too (it syncs the registers for it).
-      line = line "\n    if( nfcsqStepped ){\n      if( p->pFrame!=(VdbeFrame*)pCarry->frame0 ){ pCarry->frame_steps++; }\n" \
+      line = line "\n    if( nfcsqStepped ){\n      if( p->pFrame!=(VdbeFrame*)pCarry->frame0 ){\n" \
+                  "        pCarry->frame_steps++; if( pCarry->sub ) pCarry->sub(p, pOp, pCarry);\n      }\n" \
                   "      else if( pCarry->cont==0 || !pCarry->cont(pCarry->ctx, (int)(pOp - aOp)) ){\n" \
                   "        p->pc = (int)(pOp - aOp); rc = NFCSQ_STEPPED_RC; goto vdbe_return;\n      }\n    }\n    nfcsqStepped = 1;"
       ++n_loop

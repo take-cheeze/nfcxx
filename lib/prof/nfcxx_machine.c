@@ -2,7 +2,7 @@
  *
  * The runtime is compiled with whatever optimization the program asked for (-O0 included), so on x86-64 and aarch64 every
  * timed loop is inline asm: the compiler cannot fold, spill or vectorise it, and the numbers do not depend on the flags.
- * Other architectures use C loops with empty asm barriers, compiled at -O2 where the compiler allows it.
+ * x86 (64 and 32 bit) and arm64 have such loops. Others use C loops with empty asm barriers, at -O2 where the compiler allows.
  *
  * Clock estimate: a chain of 10^7 dependent 64-bit register adds. A simple add has a one-cycle latency on x86 and most
  * other cores, so adds / elapsed-ns is the core clock in GHz. The addend is in a register: "add reg, imm" chains are
@@ -11,9 +11,9 @@
  * Peak instruction rate: the best of two loops of independent instructions, one of register adds on eight registers and one
  * that mixes in L1 loads (load ports add to the ALUs on wide cores). Loop counter and branch count as instructions.
  *
- * Bandwidth: reads of a buffer half the L1d size, half the L2 size, and just over the L3 size (256 MB when unknown), eight
- * independent loads per iteration, touched once before timing. L1 and L2 are measured with 8-byte loads and with the widest
- * vector loads the CPU has; memory with the widest. All are single-thread. Each figure is the best of several runs, GB = 1e9.
+ * Bandwidth: reads of a buffer half the L1d size, half the L2 size, four times the L2 size but no more than half the L3 (for
+ * L3), and just over the L3 size (256 MB when unknown), eight independent loads per iteration, touched once before timing.
+ * The caches are measured with 8-byte loads and with the widest vector loads the CPU has; memory with the widest. All are single-thread. Each figure is the best of several runs, GB = 1e9.
  *
  * Define NFCXX_MACHINE_QUICK to make nfcxx_machine_probe() skip the timings. */
 #define _POSIX_C_SOURCE 200809L
@@ -45,7 +45,7 @@
 #define NFCXX_L1_DEFAULT_BYTES ((uint64_t)32 << 10)
 #define NFCXX_L2_DEFAULT_BYTES ((uint64_t)256 << 10)
 
-#if !defined(__x86_64__) && !defined(__aarch64__)
+#if !defined(__x86_64__) && !defined(__aarch64__) && !defined(__i386__)
 /* Sink for the C loops' values so the optimizer cannot drop the work. */
 static volatile uint64_t g_sink;
 #endif
@@ -183,7 +183,7 @@ static uint32_t probe_isa(void) { return 0; }
 static volatile uint64_t g_one = 1;
 
 /* the asm loops need no optimization; the C ones of other architectures ask for it */
-#if defined(__GNUC__) && !defined(__clang__) && !defined(__x86_64__) && !defined(__aarch64__)
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__x86_64__) && !defined(__aarch64__) && !defined(__i386__)
 #define NFCXX_OPT __attribute__((optimize("O2"), noinline))
 #else
 #define NFCXX_OPT __attribute__((noinline))
@@ -236,6 +236,38 @@ static unsigned run_mixed(uint64_t n, uint64_t one, const uint64_t *p) {
              NFCXX_LOAD(24, "x12") NFCXX_ADD("x13") NFCXX_ADD("x14") NFCXX_ADD("x15") NFCXX_ADD("x16"));
   return 24 + 2;
 }
+#elif defined(__i386__)
+/* Three scratch registers are left beside the operands, so 24 adds would be three dependency chains: at most three a cycle.
+ * lea does not read its destination, so its results are independent. No operand needs ebx (the PIC register). */
+#define NFCXX_LEA(r) "lea (%[p],%[p]), %%" r "\n\t"
+#define NFCXX_LEA4 NFCXX_LEA("eax") NFCXX_LEA("ecx") NFCXX_LEA("edx") NFCXX_LEA("eax")
+#define NFCXX_LEA8 NFCXX_LEA4 NFCXX_LEA4
+#define NFCXX_LOAD(off, r) "mov " #off "(%[p]), %%" r "\n\t"
+#define NFCXX_LOOP(body) \
+  __asm__ volatile(".p2align 4\n1:\n\t" body "dec %[n]\n\tjnz 1b\n" : [n] "+r"(count) : [p] "r"(p) \
+                   : "eax", "ecx", "edx", "cc", "memory")
+
+static unsigned run_chain(uint64_t n, uint64_t one, const uint64_t *p) {
+  uint32_t count = (uint32_t)n, addend = (uint32_t)one, x = 0;
+  (void)p;
+  __asm__ volatile(".p2align 4\n1:\n\tadd %[one], %[x]\n\tadd %[one], %[x]\n\tadd %[one], %[x]\n\tadd %[one], %[x]\n\t"
+                   "add %[one], %[x]\n\tadd %[one], %[x]\n\tadd %[one], %[x]\n\tadd %[one], %[x]\n\tdec %[n]\n\tjnz 1b\n"
+                   : [n] "+r"(count), [x] "+r"(x) : [one] "r"(addend) : "cc");
+  return 8 + 2;
+}
+static unsigned run_adds(uint64_t n, uint64_t one, const uint64_t *p) {
+  uint32_t count = (uint32_t)n;
+  (void)one;
+  NFCXX_LOOP(NFCXX_LEA8 NFCXX_LEA8 NFCXX_LEA8);
+  return 24 + 2;
+}
+static unsigned run_mixed(uint64_t n, uint64_t one, const uint64_t *p) {
+  uint32_t count = (uint32_t)n;
+  (void)one;
+  NFCXX_LOOP(NFCXX_LEA8 NFCXX_LOAD(0, "eax") NFCXX_LOAD(8, "ecx") NFCXX_LEA8 NFCXX_LOAD(16, "edx") NFCXX_LOAD(24, "eax")
+             NFCXX_LEA4);
+  return 24 + 2;
+}
 #else
 #define NFCXX_KEEP(v) __asm__ volatile("" : "+r"(v))
 NFCXX_OPT static unsigned run_chain(uint64_t n, uint64_t one, const uint64_t *p) {
@@ -281,7 +313,7 @@ static double loop_rate(nfcxx_loop_fn loop, uint64_t iters, int runs) {
 
 static double measure_clock_ghz(void) {
   double rate = loop_rate(run_chain, NFCXX_CLOCK_ADDS / 8, NFCXX_CLOCK_RUNS);
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__x86_64__) || defined(__aarch64__) || defined(__i386__)
   rate *= 8.0 / 10.0; /* the adds of the chain only: the counter and branch run beside it */
 #endif
   return rate;
@@ -296,15 +328,24 @@ static double measure_peak_gips(void) {
 /* One pass over BYTES (a multiple of 512) at P with WIDTH-byte loads, eight per iteration. */
 NFCXX_OPT static void read_pass(const unsigned char *p, uint64_t bytes, unsigned width) {
   const unsigned char *end = p + bytes;
+#if defined(__x86_64__) || defined(__i386__)
 #if defined(__x86_64__)
+#define NFCXX_PASS_GPR "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10",
+#else
+#define NFCXX_PASS_GPR
+#endif
+#if defined(__SSE__)
+#define NFCXX_PASS_XMM "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+#else /* a 32-bit compile without SSE keeps nothing there, and GCC refuses the names */
+#define NFCXX_PASS_XMM
+#endif
 #define NFCXX_PASS(insn, step, r0, r1, r2, r3, r4, r5, r6, r7, o1, o2, o3, o4, o5, o6, o7)                        \
   __asm__ volatile(".p2align 4\n1:\n\t" insn " (%[p]), %%" r0 "\n\t" insn " " o1 "(%[p]), %%" r1 "\n\t"          \
                    insn " " o2 "(%[p]), %%" r2 "\n\t" insn " " o3 "(%[p]), %%" r3 "\n\t"                         \
                    insn " " o4 "(%[p]), %%" r4 "\n\t" insn " " o5 "(%[p]), %%" r5 "\n\t"                         \
                    insn " " o6 "(%[p]), %%" r6 "\n\t" insn " " o7 "(%[p]), %%" r7 "\n\t"                         \
                    "add $" step ", %[p]\n\tcmp %[end], %[p]\n\tjb 1b\n" : [p] "+r"(p) : [end] "r"(end)           \
-                   : "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", \
-                     "xmm5", "xmm6", "xmm7", "memory")
+                   : NFCXX_PASS_GPR NFCXX_PASS_XMM "cc", "memory")
   if (width == 64)
     NFCXX_PASS("vmovdqu64", "512", "zmm0", "zmm1", "zmm2", "zmm3", "zmm4", "zmm5", "zmm6", "zmm7",
                "64", "128", "192", "256", "320", "384", "448");
@@ -314,8 +355,18 @@ NFCXX_OPT static void read_pass(const unsigned char *p, uint64_t bytes, unsigned
   else if (width == 16)
     NFCXX_PASS("movdqu", "128", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
                "16", "32", "48", "64", "80", "96", "112");
+#if defined(__i386__)
+  else if (width == 8) /* eight-byte loads, as on 64 bits: a 32-bit program's come from SSE2 */
+    NFCXX_PASS("movq", "64", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+               "8", "16", "24", "32", "40", "48", "56");
+  else /* no SSE2 */
+    for (; p < end; p += 16)
+      __asm__ volatile("mov (%[p]), %%eax\n\tmov 4(%[p]), %%ecx\n\tmov 8(%[p]), %%edx\n\tmov 12(%[p]), %%eax"
+                       : : [p] "r"(p) : "eax", "ecx", "edx", "memory");
+#else
   else
     NFCXX_PASS("mov", "64", "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "8", "16", "24", "32", "40", "48", "56");
+#endif
   if (width >= 32) __asm__ volatile("vzeroupper");
 #elif defined(__aarch64__)
   if (width == 16)
@@ -340,9 +391,12 @@ NFCXX_OPT static void read_pass(const unsigned char *p, uint64_t bytes, unsigned
 }
 
 static unsigned vec_width(uint32_t isa) {
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__i386__)
   if (isa & NFCXX_ISA_AVX512F) return 64;
   if (isa & NFCXX_ISA_AVX) return 32;
+#if defined(__i386__)
+  if (!(isa & NFCXX_ISA_SSE2)) return 4;
+#endif
   return 16;
 #elif defined(__aarch64__)
   (void)isa;
@@ -378,14 +432,21 @@ static double measure_bw_gbs(uint64_t bytes, unsigned width, uint64_t total, int
 static void measure_bandwidths(nfcxx_machine *m) {
   uint64_t l1 = m->l1d_size ? m->l1d_size / 2 : NFCXX_L1_DEFAULT_BYTES / 2;
   uint64_t l2 = m->l2_size ? m->l2_size / 2 : NFCXX_L2_DEFAULT_BYTES / 2;
+  /* Not half the L3: a VM can report far more than one core gets (504 MiB against a plateau that ends below 128), and the
+   * L3 is shared. Four times the L2 is past it; a buffer under twice the L2 would partly stay there, so no figure then. */
+  uint64_t l2_full = 2 * l2, l3 = m->l3_size / 2 < 4 * l2_full ? m->l3_size / 2 : 4 * l2_full;
   /* just over the L3: a larger buffer costs page faults and time on machines with a big L3 */
   uint64_t mem = m->l3_size ? m->l3_size + ((uint64_t)1 << 20) : NFCXX_BW_DEFAULT_BYTES;
-  unsigned w = vec_width(m->isa_flags);
+  unsigned w = vec_width(m->isa_flags), narrow = w < 8 ? w : 8;
   m->bw_vec_bytes = w;
-  m->l1_bw8_gbs = measure_bw_gbs(l1, 8, NFCXX_CACHE_BW_BYTES, NFCXX_CACHE_BW_RUNS);
-  m->l2_bw8_gbs = measure_bw_gbs(l2, 8, NFCXX_CACHE_BW_BYTES, NFCXX_CACHE_BW_RUNS);
+  m->l1_bw8_gbs = measure_bw_gbs(l1, narrow, NFCXX_CACHE_BW_BYTES, NFCXX_CACHE_BW_RUNS);
+  m->l2_bw8_gbs = measure_bw_gbs(l2, narrow, NFCXX_CACHE_BW_BYTES, NFCXX_CACHE_BW_RUNS);
   m->l1_bw_gbs = w > 8 ? measure_bw_gbs(l1, w, NFCXX_CACHE_BW_BYTES, NFCXX_CACHE_BW_RUNS) : m->l1_bw8_gbs;
   m->l2_bw_gbs = w > 8 ? measure_bw_gbs(l2, w, NFCXX_CACHE_BW_BYTES, NFCXX_CACHE_BW_RUNS) : m->l2_bw8_gbs;
+  if (m->l3_size && l3 >= 2 * l2_full) {
+    m->l3_bw8_gbs = measure_bw_gbs(l3, narrow, NFCXX_CACHE_BW_BYTES, NFCXX_CACHE_BW_RUNS);
+    m->l3_bw_gbs = w > 8 ? measure_bw_gbs(l3, w, NFCXX_CACHE_BW_BYTES, NFCXX_CACHE_BW_RUNS) : m->l3_bw8_gbs;
+  }
   m->mem_bw_gbs = measure_bw_gbs(mem, w, 0, NFCXX_BW_RUNS);
 }
 #else /* needs GNU asm */
@@ -502,6 +563,7 @@ size_t nfcxx_machine_format(const nfcxx_machine *m, char *buf, size_t cap) {
     outf(&o, "%-14s: not measured\n", "peak instr");
   cache_bw(&o, "L1 bandwidth", m->l1_bw_gbs, m->l1_bw8_gbs, m->bw_vec_bytes);
   cache_bw(&o, "L2 bandwidth", m->l2_bw_gbs, m->l2_bw8_gbs, m->bw_vec_bytes);
+  cache_bw(&o, "L3 bandwidth", m->l3_bw_gbs, m->l3_bw8_gbs, m->bw_vec_bytes);
   if (m->mem_bw_gbs > 0)
     outf(&o, "%-14s: %.2f GB/s (streaming read)\n", "mem bandwidth", m->mem_bw_gbs);
   else

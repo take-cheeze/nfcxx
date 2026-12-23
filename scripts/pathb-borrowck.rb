@@ -3608,12 +3608,18 @@ class LocalLifetime
   end
 
   def join_implies(old, edge, merged)
-    (old.keys | edge.keys).each do |k|
-      next unless k.start_with?('implies:') || k.start_with?('impliesz:')
+    old.each_key do |k|
+      next unless k.start_with?('implies:', 'impliesz:')
       a = old[k]
       b = edge[k]
       r = a == ['#false'] ? b : b == ['#false'] ? a : (a && b ? a & b : nil)
       r.nil? || r.empty? ? merged.delete(k) : merged[k] = r
+    end
+    edge.each_key do |k|
+      next if old.key?(k)
+      next unless k.start_with?('implies:', 'impliesz:')
+      b = edge[k]
+      b.nil? || b.empty? ? merged.delete(k) : merged[k] = b
     end
   end
 

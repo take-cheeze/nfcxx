@@ -5123,6 +5123,9 @@ void hint_const_attr_names(Shared &sh) {
   }
 }
 
+// ATTR_VALUE: whether nothing reads the value of the attr_* call insns[i] of a class body (defined with prune's Scan).
+bool attr_value_dead(const mrb::Irep *root, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i);
+
 // The rest of the lowering, in the order it is defined: one translation unit, so a part sees everything above it.
 #include "mrb_lower_passes.hpp"
 #include "mrb_lower_send.hpp"
@@ -5211,6 +5214,9 @@ struct Scan {
   // a class body -> its parent and the index of the EXEC that runs it (a RETURN of the body gives the EXEC's value)
   std::map<const mrb::Irep *, std::pair<const mrb::Irep *, std::size_t>> exec_of;
   const mrb::Irep *root = nullptr;
+  // attr_value_dead's question: a visibility call reads its argument (for a def's name it only gives it back), and an alias
+  // or an undef, which reads no register, is passed over
+  bool attr_value = false;
 
   // Whether the value R[a] holds after insns[k - 1] of irep is dead: the next instruction kills it, or returns it from the
   // main program or from a class body whose EXEC's value is dead.
@@ -5225,9 +5231,10 @@ struct Scan {
         !is_send(in.op))
       return dead_after(irep, insns, k + 1, a, depth + 1);
     if (in.op == mrb::OP_SDEF && in.args[0] != a) return dead_after(irep, insns, k + 1, a, depth + 1);
+    if (attr_value && (in.op == mrb::OP_ALIAS || in.op == mrb::OP_UNDEF)) return dead_after(irep, insns, k + 1, a, depth + 1);
     if (in.op == mrb::OP_STOP && &irep == root) return true;
     // `private def x`: the visibility call takes the def's name without calling it, and gives it back
-    if (in.op == mrb::OP_SSEND && in.args.at(0) + 1 == a && (in.args.at(2) & 0xff) == 1) {
+    if (!attr_value && in.op == mrb::OP_SSEND && in.args.at(0) + 1 == a && (in.args.at(2) & 0xff) == 1) {
       static const std::set<std::string> visibility = {"private", "protected", "public", "module_function",
                                                        "private_class_method", "public_class_method"};
       if (visibility.count(sym_at(irep, in.args.at(1), in.pc)) == 0) return false;
@@ -5335,6 +5342,21 @@ struct Scan {
 };
 
 }  // namespace prune
+
+// An attr_* call's value is CRuby's Array of the names it defines, which costs an allocation: the lowering builds it only
+// where the value may be read (`private attr_reader :a`), by Scan::dead_after's walk with a visibility call counted as a
+// read. No root (a pass over a scratch world): read.
+bool attr_value_dead(const mrb::Irep *root, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
+  static prune::Scan scan;
+  if (root == nullptr) return false;
+  if (scan.root != root) {
+    scan = prune::Scan();
+    scan.root = root;
+    scan.attr_value = true;
+    scan.walk(*root);
+  }
+  return scan.dead_after(irep, insns, i + 1, insns[i].args.at(0));
+}
 
 // The method bodies --prune-uncalled leaves out (PRUNE_UNCALLED), or none, with the reason on stderr, when that is unsound.
 std::set<const mrb::Irep *> prune_uncalled_bodies(const mrb::Module &module, const LowerOptions &options) {
@@ -5872,8 +5894,8 @@ bool testing_aliases(const mrb::Irep &irep, std::set<std::string> &testing) {
 // Whether some call that looks a method up by name takes a name that is not a literal (literal_name, the rule a send's
 // name follows). A call of a `testing` method (kTesting and its aliases) counts; so do a send of one by a literal name,
 // whatever its operand, and `instance_method` of one, whose UnboundMethod is called with any name. A kChanging
-// declaration counts as a plain call (define_method as a literal send too) unless its name operands are literals or
-// another declaration's value (declared_name).
+// declaration counts, as a plain call or a literal send (call_shape), unless its name operands are literals or another
+// declaration's value (declared_name).
 // The literal operands go to `literals`: a String one is matched as a computed name is.
 bool looks_up_computed_name(const mrb::Irep &irep, const std::set<std::string> &testing, std::set<std::string> &literals) {
   bool named = false;
@@ -5895,11 +5917,13 @@ bool looks_up_computed_name(const mrb::Irep &irep, const std::set<std::string> &
       const bool sends = call == "send" || call == "__send__" || call == "public_send";
       std::string lit;
       if (n == 0) continue;
-      if (kChanging.count(call) != 0) {
-        if (n == 15) return true;
-        for (unsigned k = call == "alias_method" ? 2 : 1; k <= (call == "define_method" ? 1 : n); ++k) {
-          if (literal_name(irep, insns, i, in.args[0] + k, lit)) keep_string(in.args[0] + k, lit);
-          else if (!declared_name(irep, insns, i, in.args[0] + k)) return true;
+      // (a literal send of a declaration is that declaration: call_shape)
+      const CallShape cs = call_shape(irep, insns, i);
+      if (kChanging.count(cs.name) != 0) {
+        if (cs.n == 15) return true;
+        for (unsigned k = cs.name == "alias_method" ? 2 : 1; k <= (cs.name == "define_method" ? 1 : cs.n); ++k) {
+          if (literal_name(irep, insns, i, cs.base + k, lit)) keep_string(cs.base + k, lit);
+          else if (!declared_name(irep, insns, i, cs.base + k)) return true;
         }
         continue;
       }
@@ -5908,9 +5932,6 @@ bool looks_up_computed_name(const mrb::Irep &irep, const std::set<std::string> &
         if (!sends) return true;
       } else if (sends && testing.count(lit) != 0) {
         return true;
-      } else if (sends && lit == "define_method" && n >= 2) {
-        if (!literal_name(irep, insns, i, in.args[0] + 2, lit)) return true;
-        keep_string(in.args[0] + 2, lit);
       } else if (!sends) {
         if ((call == "instance_method" || call == "public_instance_method") && testing.count(lit) != 0) return true;
         literals.insert(lit);

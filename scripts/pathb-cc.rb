@@ -118,7 +118,7 @@ LTO_SAME = ["--no-pie", "--i386", "--target=linux_i686", "--regparm=3", "--m16",
             "--no-fp", "--no-unwind", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "-ffunction-sections",
             "-fno-function-sections", "-fdata-sections", "-fno-data-sections", "-nostdinc", "-ffreestanding", "--asan",
             "--safe-pointers", "--profile"].freeze
-LTO_SAME_PREFIX = ["--ir-opt=", "--ir-opt-max=", "--emitter=", "--as-opt=", "--timeout=", "--profile-ir"].freeze
+LTO_SAME_PREFIX = ["--stack-protector=", "--ir-opt=", "--ir-opt-max=", "--emitter=", "--as-opt=", "--timeout=", "--profile-ir"].freeze
 LTO_OFF = ["--target=mingw64", "--target=csky", "--cuda", "--borrow-gate", "--proof-gate"].freeze
 def lto_scan(args)
   LTO[:on] = true if ENV["NFCXX_LTO"] == "1"   # the drivers' -flto
@@ -186,7 +186,7 @@ end
 def first_line(path)
   return "" unless File.file?(path)
 
-  File.readlines(path, chomp: true).first.to_s
+  File.read(path).split("\n").first.to_s
 end
 
 # basename of the source without its extension: basename "${src%.*}"
@@ -197,6 +197,22 @@ end
 # The largest input (bytes) a compiled helper is given by default: the environment's VAR, else DEFAULT.
 def mrbbc_max(var, default)
   ENV[var].to_s.empty? ? default : ENV[var].to_i
+end
+
+# The command of the IR passes on flat arrays (scripts/pathb-ir-flat.rb, docs/notes/pathb-ir-flat.md) for an IR of SIZE bytes: the
+# same output as pathb-ir-opt.rb in less time and memory, or status 3 for what it does not have. Its compiled helper at any size,
+# else CRuby on the script; nil, for ir_opt_cmd's alone, when NFCXX_PATHB_IR_OPT_BACKEND asks for that one, or when only that
+# one is built and would run. NFCXX_PATHB_IR_FLAT_BACKEND=ruby always runs CRuby; =mrbbc always the helper.
+def ir_flat_cmd(size)
+  return nil unless ["", "auto"].include?(ENV["NFCXX_PATHB_IR_OPT_BACKEND"].to_s)
+
+  exe = NfcxxMrbbc.exe("pathb-ir-flat")
+  return [exe] if exe
+  return nil if ENV["NFCXX_PATHB_IR_FLAT_BACKEND"] != "ruby" && ir_opt_cmd(size).size == 1
+
+  [RUBY, File.join(ROOT, "scripts", "pathb-ir-flat.rb")]
+rescue NfcxxMrbbc::Unavailable => e
+  die(e.message)
 end
 
 # The command of scripts/pathb-ir-opt.rb for an IR of SIZE bytes: its compiled helper (scripts/nfcxx-mrbbc.rb, pathb-ir-opt;
@@ -310,6 +326,7 @@ m16 = 0
 emitter = ENV["NFCXX_PATHB_EMITTER"].to_s.empty? ? "ssa" : ENV["NFCXX_PATHB_EMITTER"]
 nofp = 0
 nounwind = 0
+guard = nil   # --stack-protector=strong|all: qbe -G (x86-64 and arm64 Linux)
 vectorize = nil
 fsections = 0   # -ffunction-sections, -fdata-sections: pathb-ssa-build --function-sections, --data-sections
 dsections = 0
@@ -318,6 +335,7 @@ avx2 = 0
 trapchk = 0
 trapimp = 0
 uchar = 0
+openmp = 0        # --openmp: OpenMP (docs/notes/pathb-openmp.md), hosted x86-64 and arm64 Linux
 borrow_gate = 0   # --borrow-gate
 proof_gate = 0    # --proof-gate (check with pathb-proof and stop)
 proof_on = 0      # --proof (check with pathb-proof before compiling)
@@ -349,6 +367,7 @@ while !args.empty?
   when "--proof-check-nan" then proof_opts << "--check-nan"
   when "--proof-lean-kernel" then proof_opts << "--lean-kernel"
   when /\A--proof-spec=/ then proof_opts << "--spec=#{x.delete_prefix("--proof-spec=")}"
+  when "--openmp" then openmp = 1
   when "--safe-pointers" then safe_on = 1
   when "--asan" then asan_on = 1
   when "--profile-ir" then ir_count = "clone"
@@ -370,6 +389,10 @@ while !args.empty?
   when /\A--sanitize=/ then dump_opts << x
   when /\A--dialect=/ then opts << x
   when /\A--diag_/ then opts << x
+  when "--no_rtti", "--no_exceptions", "--short_enums", "--unsigned_bit_fields", "--no_char8_t", "--char8_t", /\A--pack_alignment=/
+    opts << x   # nfcxx -fno-rtti, -fno-exceptions, -fshort-enums, ... (scripts/pathb-options.rb), for pathb-dump
+  when "--overflow=trap" then dump_opts << x   # nfcxx -ftrapv
+  when /\A--stack-protector=(strong|all)\z/ then guard = Regexp.last_match(1)
   when "--set_flag=reflection" then opts << x   # nfcxx -freflection (docs/notes/reflection.md), for pathb-dump
   when /\A--gnu[-_]version=/ then opts << x
   when /\A--ir-opt=/ then passes = x.delete_prefix("--ir-opt="); passes_given = 1
@@ -392,7 +415,7 @@ while !args.empty?
   when "-fsigned-char", "-fno-unsigned-char" then uchar = 0; opts << x
   when "-nostdinc", "-ffreestanding" then trapimp = 1; opts << x
   when "-fshort-wchar" then opts << x
-  when "-ftrivial-auto-var-init=zero", "-ftrivial-auto-var-init=uninitialized" then dump_opts << x
+  when "-ftrivial-auto-var-init=zero", "-ftrivial-auto-var-init=pattern", "-ftrivial-auto-var-init=uninitialized" then dump_opts << x
   when "-isystem", "-idirafter" then opts.push(x, args.shift.to_s)
   when /\A-isystem./, /\A-idirafter./ then opts << x
   when /\A--keep=/ then keep = x.delete_prefix("--keep=")
@@ -464,6 +487,8 @@ if mingw == 1
   nopie = []
 end
 
+die("pathb-cc: --openmp is for x86-64 and arm64 Linux, not --i386, --target=mingw64 or --target=csky") if openmp == 1 && (i386 == 1 || mingw == 1 || csky == 1)
+
 tmp = Dir.mktmpdir("pathb-cc")
 at_exit { FileUtils.rm_rf(tmp) }
 n = stem_of(src)
@@ -516,9 +541,16 @@ if LTO[:ir]
 elsif ENV["PATHB_IR"].to_s.empty?
   dump_opts << "--ir-noinline" if emitter == "ssa"   # the SSA route's inliner honours noinline
   if proof_gate == 0
-    frc = tmo_status(timeout_s, vec_env, *dump_cmd, "--ir", *dump_opts, *opts, src, out: ir)
+    omp_opt = openmp == 1 ? ["--openmp"] : []
+    frc = tmo_status(timeout_s, vec_env, *dump_cmd, "--ir", *omp_opt, *dump_opts, *opts, src, out: ir)
     warn("pathb-cc: #{src}: the front end ran over #{timeout_s} s (--timeout) and was stopped") if frc == 124
     exit frc unless frc == 0
+    if openmp == 1   # the code that other threads run becomes functions of its own, before anything else reads the IR
+      omp_ir = File.join(tmp, "#{n}.omp.ir")
+      orc = status_of(RUBY, File.join(ROOT, "scripts", "pathb-omp.rb"), ir, out: omp_ir)
+      die("pathb-cc: #{src}: OpenMP: the outlining pass failed (status #{orc})", 1) unless orc == 0
+      FileUtils.mv(omp_ir, ir)
+    end
     if File.size?(vec_list)
       vec_obj, vec_why = PathbVecHelpers.build(vec_list, tmp, csky == 1 ? "#{csky_prefix}g++" : mingw == 1 ? "x86_64-w64-mingw32-g++" : "c++")
       if vec_why
@@ -608,7 +640,7 @@ if LTO[:on] && LTO[:slim] && !LTO[:ir] && !LTO[:off] && keep.empty? && ENV["PATH
   exit 0 if lto_slim_object(ir, out, tmp, lto_extra(safe_on, asan_on, prof_on, src, ld_trap), vec_obj)
 end
 
-# The IR-to-IR passes (scripts/pathb-ir-opt.rb): inline and hoist-pure (memoised pure calls in loops) by default; IR over
+# The IR-to-IR passes (scripts/pathb-ir-flat.rb, and scripts/pathb-ir-opt.rb for what that does not take): inline and hoist-pure (memoised pure calls in loops) by default; IR over
 # --ir-opt-max is not optimized
 raw = 0
 if !passes.empty? && passes != "none" && passes != "off" && ENV["PATHB_IR"].to_s.empty?
@@ -636,11 +668,15 @@ if !passes.empty? && passes != "none" && passes != "off" && ENV["PATHB_IR"].to_s
     FileUtils.cp(ir, raw_ir)
     raw = 1
     opt_ir = File.join(tmp, "#{n}.opt.ir")
-    cmd = ir_opt_cmd(size)
     opt_err = File.join(tmp, "#{n}.opt.err")
-    st = status_of(*cmd, *irpasses, ir, out: opt_ir, err: opt_err)
+    flat = ir_flat_cmd(size)
+    st = flat ? status_of(*flat, *irpasses, ir, out: opt_ir, err: opt_err) : 3
+    unless st.zero?   # a part it does not have, or a helper out of memory: the passes on nested arrays decide
+      cmd = ir_opt_cmd(size)
+      st = status_of(*cmd, *irpasses, ir, out: opt_ir, err: opt_err)
+    end
     # the compiled helper failed (a construct its runtime does not lower): the Ruby script decides, as without the helper
-    if st != 0 && cmd.size == 1 && ENV["NFCXX_PATHB_IR_OPT_BACKEND"] != "mrbbc"
+    if st != 0 && cmd && cmd.size == 1 && ENV["NFCXX_PATHB_IR_OPT_BACKEND"] != "mrbbc"
       st = status_of(RUBY, File.join(ROOT, "scripts", "pathb-ir-opt.rb"), *irpasses, ir, out: opt_ir, err: opt_err)
     end
     if st.zero?
@@ -676,6 +712,10 @@ end
 ldopt << "--vectorize" if vectorize != 0
 die("pathb-cc: --vectorize-assoc needs --vectorize") if assoc != 0 && vectorize == 0
 ldopt << "--vectorize-assoc" if assoc != 0
+if guard
+  die("pathb-cc: --stack-protector needs the SSA emitter on x86-64 or arm64 Linux") unless emitter == "ssa" && %w[amd64_sysv arm64].include?(qbe_target) && i386 == 0 && mingw == 0 && csky == 0
+  ldopt << "--stack-protector=#{guard}"
+end
 die("pathb-cc: --avx2 needs --vectorize") if avx2 != 0 && vectorize == 0
 ldopt << "--avx2" if avx2 != 0
 # ELF only (Mach-O's linker drops by symbol, and csky's QBE target already has a section for each); the mruby emitter has no such mode
@@ -711,6 +751,7 @@ if il_only
   ldopt.delete("--vectorize")   # QBE's own pass: nothing in the IL
   ldopt.delete("--vectorize-assoc")
   ldopt.delete("--avx2")
+  ldopt.delete("--stack-protector=#{guard}")
   ldopt.delete("--function-sections")   # applied to the IL on its way to QBE
   ldopt.delete("--data-sections")
 end

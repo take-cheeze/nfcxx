@@ -107,7 +107,7 @@ eccp:
   -fkeep-static-functions
   --c_to_obj_option
   -fgnu89-inline
-  <TMPDIR>/nfcxx-<T>/tmp.<R>/0.o
+  <TMPDIR>/tmp.<R>/0.o
   <WORK>/run/48/a.cpp
   <WORK>/stub/lib/libC.a
   -o
@@ -118,6 +118,7 @@ trace.json
 -- trace names
       1 "name":"C input: a.c"
       2 "name":"EH shim"
-      3 "name":"host C++ headers"
-      2 "name":"nfcxx"
-      3 "name":"trace_end"
+      3 "name":"gcc"
+      4 "name":"host C++ headers"
+      3 "name":"nfcxx"
+      2 "name":"trace_end"

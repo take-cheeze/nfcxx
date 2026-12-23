@@ -4,7 +4,7 @@
 # a fake EDG build (bin/eccp writes the object named by -o, and the .ti and .ii beside it). Recorded per case: each run's
 # command, environment, status, stdout and stderr, then the sandbox after the runs (every name, and each file's text).
 # Normalized: the sandbox's and the tree's paths (WORK), a cache key (40 hex digits: KEY), the sha256 lines of the body and
-# scripts/ in the key inputs of the cache log (SRCSHA: they change whenever a source changes; the lines after them are not normalized), and the pids of temporary names (PID).
+# scripts/ in the key inputs of the cache log (SRCSHA: they change whenever a source changes; of the lines after them, the compiler versions and the hashes of system headers are normalized too), and the pids of temporary names (PID).
 # The remote tier runs the fake GHA client of tests/nfcxx-cache-io/fake-gha.rb, put in the copy of the tree for the remote cases.
 #   tests/driver-cache-handoff/run.sh            compares each case with tests/driver-cache-handoff/golden/
 #   tests/driver-cache-handoff/run.sh --record   writes the goldens (record them from the tree the goldens are taken from only)
@@ -19,10 +19,15 @@ work=$(realpath "$(mktemp -d)")
 trap 'rm -rf "$work"' EXIT
 pass=0; fail=0
 
-# the tree under test: a copy without .git (the driver's own files, with the build of its tools)
+# the tree under test: a copy without .git and build/ (what is built there, QBE and the compiled helpers, is part of a cache key).
+# The QBE stub is the only build product: its text is hashed.
 tree=$work/tree
 mkdir -p "$tree"
-tar --exclude=.git -C "$repo" -cf - . | tar -C "$tree" -xf -
+tar --exclude=.git --exclude=./build --exclude=./.claude --exclude=./3rd -C "$repo" -cf - . | tar -C "$tree" -xf -
+mkdir -p "$tree/build/qbe" && printf '#!/bin/sh\nexit 0\n' > "$tree/build/qbe/qbe" && chmod +x "$tree/build/qbe/qbe"
+ln -s "$repo/3rd" "$tree/3rd"
+# the build tool the driver makes on first use is made before the cases (its build prints to stderr)
+ruby "$tree/scripts/nfcxx-ensure-tool.rb" "$tree/tools/cuda-rewrite" "$tree/build/cuda-rewrite" >/dev/null 2>&1 || true
 gha_real=$work/gha-real.rb
 cp "$tree/scripts/nfcxx-cache-gha.rb" "$gha_real"
 use_fake_gha() { cp "$repo/tests/nfcxx-cache-io/fake-gha.rb" "$tree/scripts/nfcxx-cache-gha.rb"; }
@@ -43,7 +48,8 @@ EOF
 chmod +x "$edg/bin/eccp"
 
 norm() {  # the normalization of the header comment
-  sed -E -e "s#$work#WORK#g" -e 's/\b[0-9a-f]{40}\b/KEY/g' -e 's/\.(tmp|remote)\.[0-9]+/.\1.PID/g' |
+  sed -E -e "s#$work#WORK#g" -e 's/\b[0-9a-f]{40}\b/KEY/g' -e 's/\.(tmp|remote)\.[0-9]+/.\1.PID/g' \
+      -e 's/^\| (g\+\+|cc) \(.*$/| \1 VERSION/' -e 's/^(\| \/usr\/include\/.*) [0-9a-f]{64}  -$/\1 SHA/' |   # the host's compiler and headers
   awk '/^\| nfcxx-cache-1$/ { n = 0 }   # the first two sha lines of a key input block are the body and scripts/ (SRCSHA)
        /^\| [0-9a-f]+  -$/ && n < 2 { n++; print "| SRCSHA  -"; next }
        { print }'
