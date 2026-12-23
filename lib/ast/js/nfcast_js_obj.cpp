@@ -277,6 +277,7 @@ void StateImpl::collect() {
   mark_obj(async_generator_proto);
   mark_obj(regexp_proto);
   mark_obj(date_proto);
+  mark_obj(eval_fn);
   mark_obj(arraybuffer_proto);
   mark_obj(typed_proto);
   mark_obj(dataview_proto);

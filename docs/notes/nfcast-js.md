@@ -21,7 +21,7 @@ nfcast::js::Result r = S.exec("[1, 2, 3].map(x => add(x, 10)).join()", "main.js"
 ```
 
 **Not a QuickJS replacement yet**: see "What is missing" and "The way to mruby-mvjs" below. On test262 (revision
-`2d7b22ad5277`, each file in sloppy and strict mode) it passes 35,482 of 54,110 files (65.6%), where the quickjs-ng that
+`2d7b22ad5277`, each file in sloppy and strict mode) it passes 35,967 of 54,110 files (66.5%), where the quickjs-ng that
 rpg-maker-clone pins passes 83.2%; `tests/nfcast-js/test262.py` measures it.
 
 ## Layout
@@ -102,6 +102,16 @@ class is evaluated. `#x` is thus an ordinary closure variable (an undeclared one
 is an own property keyed by that symbol, never listed. Instance fields and private methods are installed by a function the
 compiler makes up, run at the start of a base constructor and after `super()` in a derived one.
 
+### Direct eval and with
+
+A call written `eval(...)` records the variables in scope at that point (`FuncProto::EvalSite`), which all become cells.
+When the callee turns out to be the intrinsic `eval`, the string is compiled as a function nested in a made-up one whose
+locals are those variables, so each use is an upvalue bound to the caller's cell, and the function runs as a frame with
+the caller's `this`. Any other callee is an ordinary call (an indirect eval runs against the globals).
+
+A `with` statement keeps its object in a hidden variable; inside it, a name that is not declared nearer is compiled to a
+test of the object (and of its `Symbol.unscopables`) before the ordinary access.
+
 ### Regular expressions
 
 A pattern is compiled to a small program for a backtracking matcher with an explicit backtrack stack (only a lookaround
@@ -130,22 +140,22 @@ run (JavaScript called from C) does not collect. A host that keeps a value acros
   host natives), object and array literals (shorthand, computed keys, methods, accessors, spread, `__proto__`), template
   literals and tagged templates, regular expression literals, destructuring (declarations, parameters, assignments,
   defaults, rest), spread calls, every operator including `**`, `??`, `?.` and the logical assignments, `new.target`,
-  `for` / `for-in` / `for-of` / `while` / `do`, labels, `switch`, `try` / `catch` / `finally`, automatic semicolon insertion,
+  `for` / `for-in` / `for-of` / `while` / `do`, labels, `switch`, `try` / `catch` / `finally`, `with`, direct `eval`, automatic
+  semicolon insertion,
   sloppy and strict code (a write that cannot be made throws in strict code).
 - **Built-ins**: Object, Function (call, apply, bind, the `Function` constructor), Array, String, Number, Boolean, Symbol
   (the registry and the well-known symbols `iterator`, `asyncIterator`, `hasInstance`, `toPrimitive`, `toStringTag`,
   `species`), Math, JSON, Map, Set, Promise, RegExp, Date, ArrayBuffer (resizable too), the typed arrays, DataView, Reflect,
   Iterator and the iterator helpers, WeakMap / WeakSet / WeakRef / FinalizationRegistry (see below), the iteration protocol, Error and its subtypes (`cause`, `stack`, AggregateError), the URI functions, `parseInt`,
-  `parseFloat`, `isNaN`, `isFinite`, `globalThis`, `console`, `queueMicrotask`, indirect `eval`.
+  `parseFloat`, `isNaN`, `isFinite`, `globalThis`, `console`, `queueMicrotask`.
 
 ## What is missing
 
 Each of these is a `SyntaxError` naming it, or an absent global, not a silent difference:
 
-- Modules (`import` / `export`, dynamic `import()`), `with`, BigInt, `using` declarations.
+- Modules (`import` / `export`, dynamic `import()`), BigInt, `using` declarations.
 - Proxy, Atomics and SharedArrayBuffer, Temporal, Intl.
 - In regular expressions: Unicode property escapes (`\p{...}`), the `v` flag, inline modifiers, duplicate group names.
-- Direct `eval` seeing the caller's local variables: `eval` always runs against the globals.
 - Some early errors: the common ones are checked (redeclarations, strict-mode names and literals, parameter lists,
   class member rules, labels, misplaced `super` / `new.target` / `yield` / `await`), the rarer ones are not, so some
   code the specification rejects at parse time is accepted.
@@ -155,6 +165,8 @@ And these differ from the specification on purpose or for now:
 - At the top of a script `let`, `const` and `class` declare properties of the global object like `var` (no dead zone, and
   `const` is assignable there). Inside any block or function they are exact.
 - A function declaration inside a block is scoped to the block (as in strict code).
+- A direct `eval` sees and changes the caller's variables, but a `var` or function it declares anew inside a function
+  stays local to the evaluated code (in global code it becomes a global, as specified).
 - An arrow function closes over the value `this` has when it is made: one made before `super()` returns does not see the
   object, and `super()` cannot be called from an arrow.
 - Array species (`Symbol.species` on the result of `map`, `filter`...) is not consulted; a non-writable array `length` is
@@ -192,15 +204,14 @@ properties are ordinary ones.
 
 ## The way to mruby-mvjs
 
-Regular expressions, typed arrays with the host's view of their bytes, promises with `async` / `await` and generators are
-in. What the engine's own shims and the MV / MZ runtime still need, in order:
+Regular expressions, typed arrays with the host's view of their bytes, promises with `async` / `await`, generators, Date
+and direct `eval` over the caller's scope (damage formulas read locals such as `a`, `b`, `v`) are in. What the engine's own shims and the MV / MZ runtime still need, in order:
 
-1. Direct `eval` over the caller's scope (damage formulas and script commands read locals such as `a`, `b`, `v`).
-2. Modules for MZ's loader.
-3. A build of `mruby-mvjs` against nfcast-js behind a switch, compared frame by frame with the QuickJS build. No MV or MZ
+1. Modules for MZ's loader.
+2. A build of `mruby-mvjs` against nfcast-js behind a switch, compared frame by frame with the QuickJS build. No MV or MZ
    core script has been run on nfcast-js yet.
 
-For test262 the largest remaining groups are BigInt, modules, the rarer early errors, Proxy and `with`; the
+For test262 the largest remaining groups are BigInt, modules, the rarer early errors and Proxy; the
 14% of the suite that is Temporal and Intl is out of scope (QuickJS does not pass it either).
 
 ## Tests

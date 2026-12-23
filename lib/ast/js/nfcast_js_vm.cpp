@@ -1165,6 +1165,36 @@ reload:
         break;
 
       // ---- calls ----
+      case OP_DIRECT_EVAL: {
+        // eval(...) as written: when the callee is the intrinsic eval and the argument a string, the code runs here, in
+        // the caller's scope; any other callee is an ordinary call.
+        int n = in.a;
+        Value callee = sp[-n - 2];
+        if (callee.t == T_OBJ && as_obj(callee) == eval_fn && n >= 1 && sp[-n].t == T_STR) {
+          const FuncProto::EvalSite& site = code->eval_sites[in.b];
+          FuncProto* p = compile_eval(utf16_to_utf8(as_str(sp[-n])->s), code, site);
+          CHECK(p);
+          Function* fn = new_closure(p);
+          for (const UpvalDesc& u : p->upvals) {
+            const UpvalDesc& w = site.where[u.index];
+            fn->upvals.push_back(w.from_local ? static_cast<Cell*>(base[w.index].p) : f->fn->upvals[w.index]);
+          }
+          fn->bound_this = f->thisv;
+          fn->home = f->fn->home;
+          if (!f->new_target.is_undefined()) fn->bound_args.push_back(f->new_target);
+          sp -= n + 2;
+          *sp++ = ov(fn);
+          *sp++ = Value();
+          CHECK(do_call(0, R_NORMAL, false, Value()));
+          goto reload;
+        }
+        if (!is_callable(callee)) {
+          throw_type("eval is not a function");
+          goto do_throw;
+        }
+        CHECK(do_call(n, R_NORMAL, false, Value()));
+        goto reload;
+      }
       case OP_CALL_SPREAD:
       case OP_NEW_SPREAD:
       case OP_CALL:
@@ -1321,6 +1351,28 @@ reload:
         Value r;
         CHECK(regex_literal(as_str(code->consts[in.a]), as_str(code->consts[in.b]), r));
         *sp++ = r;
+        break;
+      }
+      case OP_TO_OBJECT: {
+        Object* o;
+        CHECK(to_object(sp[-1], o));
+        sp[-1] = ov(o);
+        break;
+      }
+      case OP_HAS_WITH: {
+        // [with object] -> whether a name looked up there is its property (and not listed in its Symbol.unscopables)
+        Value w = sp[-1];
+        Key k = key_atom(as_str(code->consts[in.a]));
+        bool has = has_prop(as_obj(w), k);
+        if (has) {
+          Value un, hidden;
+          CHECK(get(w, sym_unscopables, un));
+          if (un.t == T_OBJ) {
+            CHECK(get_prop(un, k, hidden) >= 0);
+            if (truthy(hidden)) has = false;
+          }
+        }
+        sp[-1] = Value::boolean(has);
         break;
       }
       case OP_GET_HELPER: *sp++ = get_data(generics, as_str(code->consts[in.a])); break;

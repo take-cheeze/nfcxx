@@ -620,7 +620,7 @@ struct Parser {
 
   Node* program() {
     Node* b = mk(N_BLOCK);
-    strict = use_strict_ahead(0);
+    strict = strict || use_strict_ahead(0);
     while (!failed() && !eof()) b->k.push_back(statement());
     ast.strict = strict;
     return b;
@@ -793,8 +793,14 @@ struct Parser {
         return mk(N_EMPTY);
       }
       if (w == "with") {
-        fail("with statements are not supported");
-        return mk(N_EMPTY);
+        if (strict) fail("Strict mode code may not include a with statement");
+        Node* n = mk(N_WITH, line);
+        next();
+        expect("(");
+        n->a = expr();
+        expect(")");
+        n->b = embedded(false);
+        return n;
       }
       if (peek_is(":") && !reserved(w)) {
         Node* n = mk(N_LABELED, line);
@@ -1704,7 +1710,7 @@ struct Parser {
 
 }  // namespace
 
-void parse_program(std::string_view src, Ast& ast) {
+void parse_program(std::string_view src, Ast& ast, const ParseContext& where) {
   Lexer lx;
   lx.src = src;
   lx.run();
@@ -1714,6 +1720,9 @@ void parse_program(std::string_view src, Ast& ast) {
     return;
   }
   Parser P(ast, std::move(lx.toks));
+  P.strict = where.strict;
+  P.fn_depth = where.in_function ? 1 : 0;
+  P.super_prop = where.super_prop;
   ast.root = P.program();
 }
 

@@ -337,7 +337,7 @@ FN(date_get) {
 FN(date_set) {
   StateImpl& I = *S.I;
   double t = NAN;
-  Wrapper* self;
+  Wrapper* self = nullptr;
   TRY(this_time(I, a, t, &self));
   int code = which(data);
   if (code == 64) {

@@ -150,7 +150,7 @@ enum Op : std::uint8_t {
   X(CLOSURE) X(MAKE_CLASS) X(TRY_PUSH) X(TRY_POP) X(FOR_IN_INIT) X(FOR_IN_NEXT) X(FOR_OF_INIT) X(FOR_OF_NEXT) X(THROW_CONST) \
   X(GET_PRIVATE) X(SET_PRIVATE) X(GET_PRIVATE_METHOD) X(HAS_PRIVATE) X(DEFINE_PRIVATE) X(NEW_PRIVATE) X(INIT_FIELDS) X(SET_FIELDS) \
   X(STATIC_FIELD) X(STATIC_BLOCK) X(SET_HOME) X(TO_PROPKEY) X(YIELD) X(DELEGATE) X(GET_HELPER) X(CHECK_ITER_RESULT) \
-  X(ITER_OPEN) X(ITER_STEP) X(ITER_REST) X(ITER_DONE) X(ITER_CLOSE) X(NEW_REGEX) X(GEN_START)
+  X(ITER_OPEN) X(ITER_STEP) X(ITER_REST) X(ITER_DONE) X(ITER_CLOSE) X(NEW_REGEX) X(GEN_START) X(DIRECT_EVAL) X(HAS_WITH) X(TO_OBJECT)
 #define X(n) OP_##n,
   NFCAST_JS_OPS(X)
 #undef X
@@ -185,6 +185,14 @@ struct FuncProto : GcObj {
   bool strict = false;
   bool is_script = false;
   bool is_generator = false, is_async = false;
+  // A call written `eval(...)`: the variables in scope there, for the code a direct eval compiles against them.
+  struct EvalSite {
+    std::vector<int> names;        // consts
+    std::vector<UpvalDesc> where;  // each name's cell: a local slot of this function, or one of its upvalues
+    std::vector<std::uint8_t> kinds;
+    bool global_code = false, in_function = false, super_prop = false;
+  };
+  std::vector<EvalSite> eval_sites;
   Str* name = nullptr;
   std::shared_ptr<std::string> filename;
 };
@@ -354,6 +362,7 @@ struct StateImpl {
   Object *generator_proto = nullptr, *async_generator_proto = nullptr, *regexp_proto = nullptr;
   Symbol* sym_match = nullptr;
   Object* date_proto = nullptr;
+  Function* eval_fn = nullptr;  // the intrinsic eval: a call written eval(...) that reaches it is a direct eval
   Object *arraybuffer_proto = nullptr, *typed_proto = nullptr, *dataview_proto = nullptr;
   std::vector<Object*> typed_protos;
   std::vector<Value> jobs;  // the promise job queue
@@ -482,6 +491,8 @@ struct StateImpl {
   // ---- nfcast_js_compile.cpp ----
   // The script's code, or null with the SyntaxError pending.
   FuncProto* compile(std::string_view src, std::string_view filename);
+  // The code of a direct eval at SITE of CALLER: a function whose upvalues are the site's variables, in the site's order.
+  FuncProto* compile_eval(std::string_view src, FuncProto* caller, const FuncProto::EvalSite& site);
 
   // ---- nfcast_js_vm.cpp ----
   void ensure_stack();

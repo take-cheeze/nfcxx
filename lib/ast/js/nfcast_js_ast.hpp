@@ -44,7 +44,8 @@ enum NodeType : unsigned char {
   N_SWITCH,    // a: discriminant; k: N_CASE
   N_CASE,      // a: test (null: default); k: statements
   N_BLOCK, N_EXPR, N_EMPTY,
-  N_LABELED    // s: label; a: statement
+  N_LABELED,   // s: label; a: statement
+  N_WITH       // a: the object; b: the statement
 };
 
 // PK_FIELD: a class field (b: the initializer or null); PK_STATIC_BLOCK: b is the block.
@@ -80,7 +81,14 @@ struct Ast {
   int error_line = 0;
 };
 
-void parse_program(std::string_view src, Ast& ast);
+// Where the program is parsed: a script, or eval code inside a function.
+struct ParseContext {
+  bool strict = false;      // the code around a direct eval is strict
+  bool in_function = false; // new.target is allowed
+  bool super_prop = false;  // super.x is allowed
+};
+
+void parse_program(std::string_view src, Ast& ast, const ParseContext& where = ParseContext());
 
 }  // namespace js
 }  // namespace nfcast

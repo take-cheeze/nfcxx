@@ -32,6 +32,7 @@ struct VarInfo {
 struct Scope {
   std::unordered_map<std::u16string, VarInfo> vars;
   Scope* parent = nullptr;
+  std::u16string with_var;  // the scope of a `with` statement: the hidden variable holding its object
 };
 
 struct Ctl {
@@ -53,6 +54,7 @@ struct FS {
   std::vector<std::vector<int>> opt_jumps;
   std::unordered_map<GcObj*, int> str_consts;
   bool is_arrow = false, is_script = false;
+  bool is_eval = false;  // the code of a direct eval: a name its caller has is the caller's, not a new variable
   std::vector<std::u16string> params;  // the parameters' names: a top-level let / const / class may not repeat one
   int result_slot = -1;
 };
@@ -69,6 +71,7 @@ struct Compiler {
   FS* fs = nullptr;
   std::vector<std::unique_ptr<Scope>> scopes;
   std::vector<std::u16string> pending_labels;
+  int with_count = 0;
   std::string err;
   int err_line = 0;
   int line = 0;
@@ -183,7 +186,54 @@ struct Compiler {
     return r;
   }
 
+  // The `with` objects between here and NAME's declaration, innermost first: each may hold the name instead.
+  std::vector<std::u16string> withs_for(const std::u16string& name) {
+    std::vector<std::u16string> out;
+    if (!with_count || name.empty() || name[0] == '%' || name[0] == '#') return out;
+    for (FS* f = fs; f; f = f->parent)
+      for (Scope* sc = f->scope; sc; sc = sc->parent) {
+        if (!sc->with_var.empty()) out.push_back(sc->with_var);
+        if (sc->vars.count(name)) return out;
+      }
+    return out;
+  }
+
+  // For each `with` object that has NAME (and does not hide it through Symbol.unscopables), FOUND emits what to do with
+  // the object's property; when none has it, the code emitted after this call runs. Returns the jumps to patch after it.
+  template <class F>
+  std::vector<int> with_chain(const std::u16string& name, F found) {
+    std::vector<int> ends;
+    for (auto& w : withs_for(name)) {
+      load_plain(w);
+      emit(OP_HAS_WITH, konst(name));
+      int next = emit(OP_JMP_F);
+      found(w);
+      ends.push_back(emit(OP_JMP));
+      patch(next);
+    }
+    return ends;
+  }
+
   void load_ident(const std::u16string& name) {
+    std::vector<int> ends = with_chain(name, [&](const std::u16string& w) {
+      load_plain(w);
+      emit(OP_GET_PROP, konst(name));
+    });
+    load_plain(name);
+    patch_to(ends, here());
+  }
+  // Assigns the top of the stack, which stays.
+  void store_ident(const std::u16string& name) {
+    std::vector<int> ends = with_chain(name, [&](const std::u16string& w) {
+      load_plain(w);
+      emit(OP_SWAP);
+      emit(OP_SET_PROP, konst(name));
+    });
+    store_plain(name);
+    patch_to(ends, here());
+  }
+
+  void load_plain(const std::u16string& name) {
     Ref r = resolve(name);
     int tdz = r.k != Ref::GLOBAL && r.kind != V_VAR ? konst(name) + 1 : 0;  // names the binding in a dead-zone error
     if (r.k == Ref::LOCAL) emit(OP_GET_LOCAL, r.idx, tdz);
@@ -192,8 +242,7 @@ struct Compiler {
     else if (name[0] == '#') fail("Private field '" + utf16_to_utf8(name) + "' must be declared in an enclosing class");
     else emit(OP_GET_GLOBAL, konst(name));
   }
-  // Assigns the top of the stack, which stays.
-  void store_ident(const std::u16string& name) {
+  void store_plain(const std::u16string& name) {
     Ref r = resolve(name);
     if (r.k != Ref::GLOBAL && r.kind == V_CONST) emit(OP_THROW_CONST, konst(name));
     else if (r.k == Ref::LOCAL) emit(OP_SET_LOCAL, r.idx, r.kind != V_VAR ? konst(name) + 1 : 0);
@@ -202,6 +251,11 @@ struct Compiler {
   }
   // Initializes a declared binding from the top of the stack, which is popped.
   void init_ident(const std::u16string& name) {
+    if (!withs_for(name).empty()) {  // `var x = v` inside a with: the object's x when it has one
+      store_ident(name);
+      emit(OP_POP);
+      return;
+    }
     Ref r = resolve(name);
     if (r.k == Ref::LOCAL) {
       emit(OP_INIT_LOCAL, r.idx);
@@ -273,6 +327,8 @@ struct Compiler {
     std::vector<std::u16string> names;
     for (Node* s : stmts) collect_vars(s, names);
     for (auto& name : names) {
+      Ref outer;
+      if (fs->is_eval && lookup(fs->parent, name, outer)) continue;
       if (fs->is_script) emit(OP_DECL_GLOBAL, konst(name));
       else if (!fs->fscope->vars.count(name)) {
         int slot = new_slot(fs, true);
@@ -341,6 +397,8 @@ struct Compiler {
       } else if (s->t == N_FUNCDECL) {
         funcs.push_back(s);
         if (top) continue;
+        Ref outer;
+        if (flevel && fs->is_eval && lookup(fs->parent, s->a->s, outer)) continue;
         if (flevel) {
           if (!fs->scope->vars.count(s->a->s)) declare(s->a->s, V_VAR, true);
         } else {
@@ -403,7 +461,7 @@ struct Compiler {
         jump = in.b ? -1 : 0;
         jumps = true;
         break;
-      case OP_CALL: case OP_NEW: fall = -(in.a + 1); break;
+      case OP_CALL: case OP_NEW: case OP_DIRECT_EVAL: fall = -(in.a + 1); break;
       case OP_SUPER_CALL: fall = 1 - in.a; break;
       case OP_RETURN: case OP_RETURN_UNDEF: case OP_THROW: case OP_THROW_CONST: terminal = true; break;
       case OP_NEW_ARRAY: fall = 1 - in.a; break;
@@ -572,6 +630,73 @@ struct Compiler {
     return index;
   }
 
+  // Records the variables in scope at a call written eval(...): every one becomes a cell the eval's code can reach.
+  int eval_site() {
+    FuncProto::EvalSite site;
+    std::vector<std::u16string> names;
+    bool in_function = false;
+    for (FS* f = fs; f; f = f->parent) {
+      if (!f->is_script && !f->is_arrow) in_function = true;
+      for (Scope* sc = f->scope; sc; sc = sc->parent)
+        for (auto& v : sc->vars) {
+          bool seen = v.first.empty() || v.first[0] == '%';
+          for (auto& n : names) seen |= n == v.first;
+          if (!seen) names.push_back(v.first);
+        }
+    }
+    names.push_back(u"arguments");
+    for (auto& name : names) {
+      Ref r;
+      if (!lookup(fs, name, r)) continue;
+      if (r.k == Ref::LOCAL) fs->captured[r.idx] = 1;
+      site.names.push_back(konst(name));
+      site.where.push_back(UpvalDesc{r.k == Ref::LOCAL, r.idx});
+      site.kinds.push_back(r.kind);
+    }
+    FS* root = fs;
+    while (root->parent) root = root->parent;
+    site.global_code = fs->is_script || (fs->is_eval && fs->is_script);
+    site.in_function = in_function || root->is_eval;
+    site.super_prop = true;
+    fs->p->eval_sites.push_back(site);
+    return static_cast<int>(fs->p->eval_sites.size()) - 1;
+  }
+
+  // The code of a direct eval: a function nested in a made-up one whose locals are the caller's variables (NAMES), so
+  // each use of one becomes an upvalue whose index into the made-up locals is the variable's place in the site.
+  FuncProto* eval_code(Node* root, bool strict, FuncProto* caller, const FuncProto::EvalSite& site) {
+    FS env;
+    env.p = new_proto(u"");
+    env.is_arrow = true;  // it has no `arguments` of its own: only the caller's, when the site recorded one
+    fs = &env;
+    push_scope();
+    env.fscope = env.scope;
+    for (std::size_t i = 0; i < site.names.size(); i++) {
+      int slot = new_slot(&env, true);
+      env.scope->vars[as_str(caller->consts[site.names[i]])->s] = VarInfo{slot, static_cast<VKind>(site.kinds[i])};
+    }
+    FS f;
+    f.parent = &env;
+    f.p = new_proto(u"");
+    f.p->fkind = F_ARROW;  // `this`, new.target and the home object are the caller's
+    f.p->strict = strict;
+    f.is_arrow = true;
+    f.is_eval = true;
+    f.is_script = site.global_code && !strict;  // new var and function names of sloppy eval in global code are globals
+    fs = &f;
+    push_scope();
+    f.fscope = f.scope;
+    f.result_slot = new_slot(&f, true);
+    hoist_vars(root->k);
+    block_decls(root->k);
+    for (Node* s : root->k) statement(s);
+    emit(OP_GET_LOCAL, f.result_slot);
+    emit(OP_RETURN);
+    finish(f);
+    fs = nullptr;
+    return f.p;
+  }
+
   FuncProto* script(Node* root, bool strict) {
     FS f;
     f.p = new_proto(u"");
@@ -674,7 +799,7 @@ struct Compiler {
       case N_FUNCDECL: break;
       case N_EXPR:
         expr(n->a);
-        if (fs->is_script) emit(OP_INIT_LOCAL, fs->result_slot);
+        if (fs->result_slot >= 0) emit(OP_INIT_LOCAL, fs->result_slot);
         else emit(OP_POP);
         break;
       case N_VAR:
@@ -869,7 +994,7 @@ struct Compiler {
       case N_BREAK: jump_out(n, false); break;
       case N_CONTINUE: jump_out(n, true); break;
       case N_RETURN:
-        if (fs->is_script) return fail("Illegal return statement", n->line);
+        if (fs->is_script || fs->is_eval) return fail("Illegal return statement", n->line);
         if (n->a) expr(n->a);
         else emit(OP_PUSH_UNDEF);
         if (fs->p->is_async && fs->p->is_generator) emit(OP_YIELD, 0, 2);  // an async generator awaits what it returns
@@ -972,6 +1097,18 @@ struct Compiler {
         pop_scope();
         pop_ctl();
         emit(OP_POP);
+        break;
+      }
+      case N_WITH: {
+        expr(n->a);
+        emit(OP_TO_OBJECT);
+        push_scope();
+        std::u16string var = u"%with" + utf8_to_utf16(std::to_string(with_count++));
+        emit(OP_INIT_SLOT, declare(var, V_LET, false));
+        init_ident(var);
+        fs->scope->with_var = var;
+        statement(n->b);
+        pop_scope();
         break;
       }
       case N_LABELED:
@@ -1435,7 +1572,14 @@ struct Compiler {
         switch (n->op) {
           case O_TYPEOF:
             if (n->a->t == N_IDENT && resolve(n->a->s).k == Ref::GLOBAL) {
-              emit(OP_TYPEOF_GLOBAL, konst(n->a->s));
+              const std::u16string& name = n->a->s;
+              std::vector<int> ends = with_chain(name, [&](const std::u16string& w) {
+                load_plain(w);
+                emit(OP_GET_PROP, konst(name));
+                emit(OP_TYPEOF);
+              });
+              emit(OP_TYPEOF_GLOBAL, konst(name));
+              patch_to(ends, here());
             } else {
               expr(n->a);
               emit(OP_TYPEOF);
@@ -1456,7 +1600,13 @@ struct Compiler {
               expr(t->b);
               emit(OP_DELETE_ELEM);
             } else if (t->t == N_IDENT) {
+              const std::u16string& name = t->s;
+              std::vector<int> ends = with_chain(name, [&](const std::u16string& w) {
+                load_plain(w);
+                emit(OP_DELETE_PROP, konst(name));
+              });
               emit(OP_PUSH_FALSE);
+              patch_to(ends, here());
             } else {
               expr(n->a);
               emit(OP_POP);
@@ -1580,6 +1730,15 @@ struct Compiler {
           if (c->flags & 1) opt_jump(0);
           expr(c->b);
           emit(c->flags & 2 ? OP_GET_PRIVATE_METHOD : OP_GET_METHOD_ELEM);
+        } else if (c->t == N_IDENT) {
+          const std::u16string& name = c->s;  // a function found in a with object is called on that object
+          std::vector<int> ends = with_chain(name, [&](const std::u16string& w) {
+            load_plain(w);
+            emit(OP_GET_METHOD, konst(name));
+          });
+          load_plain(name);
+          emit(OP_PUSH_UNDEF);
+          patch_to(ends, here());
         } else {
           expr(c);
           emit(OP_PUSH_UNDEF);
@@ -1587,6 +1746,10 @@ struct Compiler {
         if (n->flags & 1) opt_jump(1);
         bool spread = arguments(n->k);
         line = n->line;
+        if (c->t == N_IDENT && c->s == u"eval" && !spread && !(n->flags & 1)) {
+          emit(OP_DIRECT_EVAL, static_cast<int>(n->k.size()), eval_site());
+          break;
+        }
         emit(spread ? OP_CALL_SPREAD : OP_CALL, static_cast<int>(n->k.size()), text);
         break;
       }
@@ -1818,6 +1981,27 @@ struct Compiler {
 };
 
 }  // namespace
+
+FuncProto* StateImpl::compile_eval(std::string_view src, FuncProto* caller, const FuncProto::EvalSite& site) {
+  Ast ast;
+  ParseContext where;
+  where.strict = caller->strict;
+  where.in_function = site.in_function;
+  where.super_prop = site.super_prop;
+  parse_program(src, ast, where);
+  if (!ast.error.empty()) {
+    throw_error("SyntaxError", "%s (<eval>:%d)", ast.error.c_str(), ast.error_line);
+    return nullptr;
+  }
+  Compiler C(*this);
+  C.filename = std::make_shared<std::string>("<eval>");
+  FuncProto* p = C.eval_code(ast.root, ast.strict, caller, site);
+  if (!C.err.empty()) {
+    throw_error("SyntaxError", "%s (<eval>:%d)", C.err.c_str(), C.err_line);
+    return nullptr;
+  }
+  return p;
+}
 
 FuncProto* StateImpl::compile(std::string_view src, std::string_view filename) {
   Ast ast;

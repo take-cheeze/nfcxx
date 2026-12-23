@@ -2299,7 +2299,8 @@ void StateImpl::init_lib() {
   for (const char* name : {"log", "info", "debug"}) def(console, name, console_log, 0);
   for (const char* name : {"error", "warn"}) def(console, name, console_log, 0, num(1));
   def(global, "print", console_log, 0);
-  def(global, "eval", global_eval, 1);
+  eval_fn = new_native("eval", global_eval, 1);
+  set_data(global, "eval", ov(eval_fn));
   init_lib_date(*this);
 
   init_lib_more(*this);
