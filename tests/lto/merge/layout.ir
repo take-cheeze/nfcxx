@@ -1,0 +1,6 @@
+(ir-module "layout.c" (layout (short 2) (int 4) (long 4) (long_long 8) (pointer 4) (float 4) (double 8) (long_double 12)))
+
+(function "fourth"
+  (ret int)
+  (params)
+  (return (const int 4)))
