@@ -298,6 +298,7 @@ end
 # (the kernel's `static inline bool __fpu_restore_sig(..., bool ia32_fxstate)`, called with false where the code that sets it is
 # compiled out: gcc's constant propagation removes the call of convert_to_fxsr, which this build does not define).
 $inline_once = {}
+$inline_check = RUBY_ENGINE == "ruby" && ENV["PATHB_IR_OPT_CHECK"] == "1"   # (CRuby) inline_pass checks the facts it keeps against walks
 $device_module = false
 
 def count_refs(x, counts)
@@ -1168,6 +1169,37 @@ end
 
 # The list with its call statements expanded (expand_call), at any depth. A list in which nothing is expanded is returned as
 # it is (the same object), so the unchanged parts of a function are shared with its rewritten form, not copied.
+# node_count, node_cost and count_ref_atoms of x in one walk: the count and the cost are added to $piece_count and
+# $piece_cost, the references to refs. (Globals, not a result: no allocation per node.)
+$piece_count = 0
+$piece_cost = 0
+def piece_facts(x, refs)
+  h = x[0]
+  unless h == "loc"   # (a location is no node and costs nothing; it names no function)
+    $piece_count += 1
+    if $inline_cost != :nodes
+      n = NODE_WEIGHT[h]
+      n = 0 if (h == "load" || h == "store") && x[2].is_a?(String) && (x[2][0, 2] == "$\"" || x[2] == "@\"__curr_eh_stack_entry\"")
+      n = 6 if h == "call" && !(x[2].is_a?(String) && x[2][0, 2] == "&\"")   # an indirect call
+      $piece_cost += n
+    end
+  end
+  x.each do |y|
+    if y.is_a?(Array)
+      if h == "loc" then count_ref_atoms(y, refs)
+      else piece_facts(y, refs)
+      end
+    elsif y.is_a?(String) && y.length > 2 && y.start_with?("&\"")
+      refs[y] += 1
+    end
+  end
+end
+
+# The statements that hold no statement: rewrite does not look inside one (most of a function's nodes are their operands and
+# types). A call statement is a let or an eval itself, never something inside one.
+INLINE_LEAF = { "let" => true, "eval" => true, "store" => true, "slot" => true, "life-start" => true, "life-end" => true,
+                "params" => true, "ret" => true, "loc" => true, "return" => true }.freeze
+
 def rewrite(list, fns, st)
   out = nil
   i = 0
@@ -1185,10 +1217,24 @@ def rewrite(list, fns, st)
         # the caller's node_count grows by the copy's nodes less the call's (inline_pass sums it, instead of a walk of the
         # rewritten function)
         if st[:grown]
-          d = -node_count(s)
-          exp[1].each { |y| d += node_count(y) }
-          st[:grown] += d
+          # ... and its cost and its references to functions change by the same pieces (inline_pass keeps both facts of
+          # the rewritten function from them). One walk of the copy gives the three (piece_facts).
+          gone = Hash.new(0)
+          $piece_count = 0
+          $piece_cost = 0
+          piece_facts(s, gone)
+          d = -$piece_count
+          dc = -($inline_cost == :nodes ? $piece_count : $piece_cost)
+          refs = st[:refs]
+          gone.each { |k, v| refs[k] -= v }
+          $piece_count = 0
+          $piece_cost = 0
+          exp[1].each { |y| piece_facts(y, refs) }
+          st[:grown] += d + $piece_count
+          st[:cost_grown] += dc + ($inline_cost == :nodes ? $piece_count : $piece_cost)
         end
+      elsif INLINE_LEAF[h]
+        out << s if out
       else
         r = rewrite(s, fns, st)
         if out
@@ -1342,12 +1388,23 @@ def inline_pass(forms, max_depth, report)
       own_refused = {}
       st = { fn: f, next: ids.fetch(f) { ids[f] = max_id(f) } + 1, k: counter[:k], hoist: [], inlined: 0, caller_size: $inline_max_caller > 0 ? fn_cost(f) : 0, refused: own_refused, rc: reasons,
              ic: infos, attrs: attrs, attr_from: [], over: over, cap: cap, section: section_of(f), deps: [], grown: 0,
+             cost_grown: 0, refs: Hash.new(0),
              ratio: total.to_f / $inline_total0, rnd: rnd, pord: {},
              eh: { types: ehty ? ehty.drop(1) : [], pads: [], spec_pads: [], changed: false, need_slots: false,
                    filtered: f.any? { |x| head(x) == "eh-spec" },
                    next_pad: f.select { |x| head(x) == "eh-pad" }.map { |x| x[1].to_i }.max || 0 } }
       children = rewrite(f.drop(2), fns, st)
-      children = eh_write_back(children, st) if st[:eh][:changed]
+      # what eh_write_back takes out of the function and puts into it, for the facts below: the eh-types form goes and a
+      # new one comes, and the pads of the copies are appended (the slots it adds are in st[:hoist])
+      eh_out = []
+      eh_in = []
+      if st[:eh][:changed]
+        eh_out = children.select { |x| head(x) == "eh-types" }
+        children = eh_write_back(children, st)
+        eh_in << ["eh-types", *st[:eh][:types]] unless st[:eh][:types].empty?
+        eh_in.concat(st[:eh][:pads])
+        eh_in.concat(st[:eh][:spec_pads])
+      end
       own_refused.each { |r, n| refused[r] = (refused[r] || 0) + n }
       if st[:inlined] == 0
         if remember_noops
@@ -1363,10 +1420,47 @@ def inline_pass(forms, max_depth, report)
       forms[i] = ["function", f[1]] + insert_slots(children, st[:hoist])
       # its node_count: the caller's, what the copies added (st[:grown]) and the hoisted slots; a walk when the exception
       # tables were rewritten (eh_write_back)
-      unless st[:eh][:changed]
-        now = before + st[:grown]
-        st[:hoist].each { |h| now += node_count(h) }
-        fn_facts(forms[i])[1][:count] = now
+      # The facts of the rewritten function, from the pieces that changed instead of a walk of it: its node_count is the
+      # caller's, what the copies added (st[:grown]), the hoisted slots and the exception forms (eh_in, eh_out); its cost
+      # the same way, when the old form's is known (node_cost adds up over the nodes as node_count does); and its
+      # references to functions (module_ref_counts): the old form's, less the calls that went, plus what the pieces name.
+      # PATHB_IR_OPT_CHECK=1 compares each with the walk.
+      old_cost = fn_facts(f)[1][:cost]
+      pieces = st[:hoist] + eh_in
+      now = before + st[:grown]
+      pieces.each { |h| now += node_count(h) }
+      eh_out.each { |h| now -= node_count(h) }
+      fn_facts(forms[i])[1][:count] = now
+      if old_cost
+        cost = old_cost + st[:cost_grown]
+        pieces.each { |h| cost += node_cost(h) }
+        eh_out.each { |h| cost -= node_cost(h) }
+        fn_facts(forms[i])[1][:cost] = cost
+      end
+      e = ref_cache[i]
+      if e && e[0].equal?(f)
+        delta = st[:refs]
+        count_ref_atoms(pieces, delta)
+        gone = Hash.new(0)
+        count_ref_atoms(eh_out, gone)
+        gone.each { |k, v| delta[k] -= v }
+        own = e[1].dup
+        delta.each do |k, v|
+          n = own[k] + v
+          if n == 0 then own.delete(k)
+          else own[k] = n
+          end
+        end
+        ref_cache[i] = [forms[i], own]
+      end
+      if $inline_check
+        raise BadIR, "inline_pass: node_count of #{name}: #{now}, a walk gives #{node_count(forms[i])}" unless now == node_count(forms[i])
+        raise BadIR, "inline_pass: cost of #{name}" if old_cost && fn_facts(forms[i])[1][:cost] != node_cost(forms[i])
+        if e && e[0].equal?(f)
+          walked = Hash.new(0)
+          count_ref_atoms(forms[i], walked)
+          raise BadIR, "inline_pass: references of #{name}" unless walked == ref_cache[i][1]
+        end
       end
       total += fn_count(forms[i]) - before - (st[:once_nodes] || 0)
       fns[name] = forms[i]

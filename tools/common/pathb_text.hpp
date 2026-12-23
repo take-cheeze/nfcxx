@@ -1,5 +1,5 @@
-// Path B IR text that the bytecode producers write the same way (tools/mrbbc, tools/yarvbc, tools/lua54bc, tools/quickjs,
-// tools/mpy, tools/cpython): the bytes of a string literal, and the tag and payload of a 16-byte tagged value. Nothing here
+// Path B IR text that the bytecode producers write the same way (tools/mrbbc, tools/lua54bc, tools/quickjs, tools/mpy,
+// tools/cpython): the bytes of a string literal, and the tag and payload of a 16-byte tagged value. Nothing here
 // knows an opcode or a runtime.
 #pragma once
 
@@ -28,7 +28,7 @@ inline std::string ir_escape(const std::string &s) {
   return out;
 }
 
-// A tagged value: a tag byte at offset 0 and an 8-byte payload at offset 8 (Lua's LV, the mrbbc runtime's 16-byte MV).
+// A tagged value: a tag byte at offset 0 and an 8-byte payload at offset 8 (Lua's LV).
 // C is the producer's state of the function it writes: c.fresh() is a new register, c.line(text) one instruction.
 
 // The tag byte of the value at addr, loaded into a fresh register.
