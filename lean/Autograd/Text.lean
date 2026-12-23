@@ -11,6 +11,9 @@ Input, one item per line (`#` starts a comment line):
                                 the caller's graph does not have (a step of the caller's own rewriting)
     output NAME                 the tensor to differentiate
     prefix P                    the prefix of the names of emitted tensors (default `grad_`)
+    unify                       sizes that must agree and are not known to (`N` and `M`, `N` and `5`) are taken to be
+                                equal instead of refusing the program; the answer then starts with a line
+                                `assume A B` for each pair, in the order they were met (`Emit.lean`, `analyzeLoop`)
 
 OP is `Add`, `Sub`, `Mul`, `Div` (the two operands broadcast as in ONNX), `Neg`, `Identity`, `Exp`, `Tanh`, `Sigmoid`,
 `Relu`, `Sign`, `Reciprocal`, `Sqrt`, `Log`, `MatMul` and `Transpose` (matrices), and, with their attributes after a
@@ -231,6 +234,11 @@ structure Parsed where
   /-- `declare NAME DIM...`: a shape the caller has for a value, checked against the one worked out here. -/
   declared : List (List String)
   ox : OnnxSide
+  /--
+  Sizes taken to be equal (`unify`, see `Emit.lean`): a symbol and what is read in its place, a number or a product
+  of other symbols. No right-hand side mentions a symbol that has an entry.
+  -/
+  subst : List (String × String) := []
 
 /--
 Whether a value is one the caller's graph does not have: one the rewriting here added (no name), or one the caller
@@ -311,6 +319,20 @@ def internSym (p : Parsed) (name : String) : Parsed × Nat :=
     let i := p.syms.size
     ({ p with syms := p.syms.push name }, i)
 
+def substOf : List (String × String) → String → Option String
+  | [], _ => none
+  | (a, b) :: r, w => if a == w then some b else substOf r w
+
+/-- The factors of what a symbol is read as (`subst`): numbers and symbols that are read as themselves. -/
+def rawFactors (p : Parsed) : List String → Mono → Parsed × Mono
+  | [], acc => (p, acc)
+  | w :: ws, acc =>
+    match w.toNat? with
+    | some n => rawFactors p ws (acc.1 * n, acc.2)
+    | none =>
+      let (p1, i) := internSym p w
+      rawFactors p1 ws (acc.1, i :: acc.2)
+
 /-- The factors of one dimension (`8`, `N`, `8*N*L` split at `*`), multiplied into `acc`. -/
 def parseFactors (p : Parsed) : List String → Mono → Except String (Parsed × Mono)
   | [], acc => .ok (p, acc)
@@ -320,8 +342,13 @@ def parseFactors (p : Parsed) : List String → Mono → Except String (Parsed �
     | none =>
       if w == "" || w.startsWith "-" || w.startsWith "?" then .error ("bad dimension " ++ w)
       else
-        let (p1, i) := internSym p w
-        parseFactors p1 ws (acc.1, i :: acc.2)
+        match substOf p.subst w with
+        | some r =>
+          let (p1, acc1) := rawFactors p (r.splitOn "*") acc
+          parseFactors p1 ws acc1
+        | none =>
+          let (p1, i) := internSym p w
+          parseFactors p1 ws (acc.1, i :: acc.2)
 
 def parseDim (p : Parsed) (w : String) : Except String (Parsed × Nat) :=
   match parseFactors p (w.splitOn "*") (1, []) with
@@ -352,6 +379,29 @@ def monoText (syms : Array String) (m : Mono) : String :=
 /-- A dimension as it is printed: its number, or its monomial (`8*N`). -/
 def dimName (p : Parsed) (d : Nat) : String := monoText p.syms (monoOf p d)
 
+/--
+A refusal because two sizes that must agree are not known to: the two, then the refusal. Where the caller allows it
+(`unify`), `Emit.lean` takes them to be equal and starts again; otherwise it reports the refusal alone.
+-/
+def clash (p : Parsed) (a b : Nat) (msg : String) : String :=
+  "unify\t" ++ dimName p a ++ "\t" ++ dimName p b ++ "\t" ++ msg
+
+/-- The first two sizes that keep two shapes, reversed, from broadcasting. -/
+def broadcastClash : Shape → Shape → Option (Nat × Nat)
+  | x :: xs, y :: ys => if x = y then broadcastClash xs ys else if x = 1 then broadcastClash xs ys
+      else if y = 1 then broadcastClash xs ys else some (x, y)
+  | _, _ => none
+
+def broadcastError (p : Parsed) (a b : Shape) (msg : String) : String :=
+  match broadcastClash a.reverse b.reverse with
+  | some (x, y) => clash p x y msg
+  | none => msg
+
+/-- The first two sizes in which two shapes of one rank differ. -/
+def shapeClash : Shape → Shape → Option (Nat × Nat)
+  | x :: xs, y :: ys => if x = y then shapeClash xs ys else some (x, y)
+  | _, _ => none
+
 /-- The number of entries along `axes` of a shape, as a monomial. -/
 def axesMono (p : Parsed) : Shape → List Nat → Nat → Mono
   | [], _, _ => (1, [])
@@ -368,11 +418,11 @@ def isAdded (name : String) : Bool := name == "" || name.startsWith "?"
 def addOp (p : Parsed) (name : String) (op : Op) : Parsed :=
   -- Taken apart first: an array is extended in place only when nothing else holds it, and `p` would.
   match p with
-  | { names, shapes, nin, ops, index, syms, monos, out, pfx, consts, aliases, emit, wants, declared, ox } =>
+  | { names, shapes, nin, ops, index, syms, monos, out, pfx, consts, aliases, emit, wants, declared, ox, subst } =>
     let s := shapeOf (shpOf shapes) op
     let i := names.size
     { names := names.push name, shapes := shapes.push s, nin := nin, ops := ops.push op,
-      index := indexName index name i, syms := syms, monos := monos, out := out, pfx := pfx, consts := consts, aliases := aliases, emit := emit, wants := wants, declared := declared, ox := ox }
+      index := indexName index name i, syms := syms, monos := monos, out := out, pfx := pfx, consts := consts, aliases := aliases, emit := emit, wants := wants, declared := declared, ox := ox, subst := subst }
 
 /-- Value `a` at shape `s`: itself, or a new `expand` of it. -/
 def toShape (p : Parsed) (a : Nat) (s : Shape) : Parsed × Nat :=
@@ -392,10 +442,10 @@ def addHidden (p : Parsed) (op : Op) : Parsed × Nat :=
 /-- Give the last value its name. -/
 def renameLast (p : Parsed) (name : String) : Parsed :=
   match p with
-  | { names, shapes, nin, ops, index, syms, monos, out, pfx, consts, aliases, emit, wants, declared, ox } =>
+  | { names, shapes, nin, ops, index, syms, monos, out, pfx, consts, aliases, emit, wants, declared, ox, subst } =>
     let i := names.size - 1
     { names := names.set! i name, shapes := shapes, nin := nin, ops := ops, index := indexName index name i,
-      syms := syms, monos := monos, out := out, pfx := pfx, consts := consts, aliases := aliases, emit := emit, wants := wants, declared := declared, ox := ox }
+      syms := syms, monos := monos, out := out, pfx := pfx, consts := consts, aliases := aliases, emit := emit, wants := wants, declared := declared, ox := ox, subst := subst }
 
 /-- The number of the constant described by `desc`. -/
 def constId (p : Parsed) (desc : String) : Parsed × Nat :=
@@ -431,7 +481,9 @@ def lookupAll (p : Parsed) : List String → Except String (List Nat)
 /-- An elementwise instruction of two operands, which broadcast to a common shape first. -/
 def addBinary (p : Parsed) (name : String) (mk : Nat → Nat → Op) (a b : Nat) : Except String Parsed :=
   match bshape (shpOf p.shapes a) (shpOf p.shapes b) with
-  | none => throw "refused: the shapes of the two operands do not broadcast"
+  | none =>
+    throw (broadcastError p (shpOf p.shapes a) (shpOf p.shapes b)
+      "refused: the shapes of the two operands do not broadcast")
   | some s =>
     let (p1, a1) := toShape p a s
     let (p2, b1) := toShape p1 b s
@@ -613,13 +665,16 @@ def addMatMul (p : Parsed) (name : String) (a b : Nat) : Except String Parsed :=
     let ma := sa.drop (sa.length - 2)
     let mb := sb.drop (sb.length - 2)
     match bshape (sa.take (sa.length - 2)) (sb.take (sb.length - 2)), ma, mb with
-    | some bs, [m, k], [_, c] =>
-      if bs.isEmpty then pure (addOp p name (.matmul k a b))
+    | some bs, [m, k], [r, c] =>
+      if k ≠ r then throw (clash p k r "refused: an operand's shape does not fit its node")
+      else if bs.isEmpty then pure (addOp p name (.matmul k a b))
       else
         let (p1, a1) := toShape p a (bs ++ ma)
         let (p2, b1) := toShape p1 b (bs ++ mb)
         pure (addOp p2 name (.bmatmul bs m k c a1 b1))
-    | _, _, _ => throw "refused: the batch axes of the operands of MatMul do not broadcast"
+    | _, _, _ =>
+      throw (broadcastError p (sa.take (sa.length - 2)) (sb.take (sb.length - 2))
+        "refused: the batch axes of the operands of MatMul do not broadcast")
 
 /-- `relu x` and `relu (-x)`, as hidden values: the positive and the negative part of `x`. -/
 def hiddenParts (p : Parsed) (x : Nat) : Parsed × Nat × Nat :=
@@ -978,10 +1033,10 @@ def parseLine (p : Parsed) (line : String) : Except String Parsed :=
       | .error e => .error e
       | .ok (p, s) =>
         match p with
-        | { names, shapes, nin, ops, index, syms, monos, out, pfx, consts, aliases, emit, wants, declared, ox } =>
+        | { names, shapes, nin, ops, index, syms, monos, out, pfx, consts, aliases, emit, wants, declared, ox, subst } =>
           let i := names.size
           .ok { names := names.push name, shapes := shapes.push s, nin := nin + 1, ops := ops,
-                index := indexName index name i, syms := syms, monos := monos, out := out, pfx := pfx, consts := consts, aliases := aliases, emit := emit, wants := wants, declared := declared, ox := ox }
+                index := indexName index name i, syms := syms, monos := monos, out := out, pfx := pfx, consts := consts, aliases := aliases, emit := emit, wants := wants, declared := declared, ox := ox, subst := subst }
   | "node" :: name :: opName :: args =>
     if (lookupName p name).isSome then throw ("tensor " ++ name ++ " is defined twice")
     else do
@@ -1002,6 +1057,7 @@ def parseLine (p : Parsed) (line : String) : Except String Parsed :=
     | _, _ => throw ("bad line: " ++ line)
   | "onnx" :: words => pure { p with ox := { p.ox with nodes := words :: p.ox.nodes } }
   | ["fresh", f] => pure { p with ox := { p.ox with fresh := f } }
+  | ["unify"] => pure p
   | w :: _ => if w.startsWith "#" then pure p else throw ("bad line: " ++ line)
 
 def parseLines (p : Parsed) : List String → Except String Parsed

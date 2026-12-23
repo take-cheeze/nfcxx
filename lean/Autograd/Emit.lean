@@ -12,6 +12,7 @@ here, once. With an `emit SEED` line in the program, the answer is made of
                                    (the most negative float)
     init NAME ones D1,D2           a float32 tensor of ones
     node OP OUT IN ...|K=V;K=V     a node; attribute values are integers, or lists of them with commas
+    assume A B                     with `unify`: sizes A and B were taken to be equal (B is read as A, or A as B)
     grad INPUT NAME                where the gradient of an input the program `want`s is; `-` when nothing reaches it
 
 and a caller only has to write those down. Only what the wanted gradients depend on is emitted.
@@ -532,6 +533,8 @@ structure Diff where
   code : List Op
   /-- The shape of every value: the forward ones, the seed, the emitted ones. -/
   all : Array Shape
+  /-- The sizes taken to be equal on the way (`unify`), in the order they were met. -/
+  assumed : List (String × String) := []
 
 def anyUnnamed : List String → Bool
   | [] => false
@@ -553,16 +556,22 @@ def checkDeclared (p : Parsed) : List (List String) → Except String Parsed
         | .ok (p1, s) =>
           if natListEq s (shpOf p1.shapes j) then checkDeclared p1 r
           else
-            .error ("refused: the shape given for " ++ name ++ " does not follow from the slice, which gives" ++
-              dimsText (dimName p1) (shpOf p1.shapes j))
+            let msg := "refused: the shape given for " ++ name ++ " does not follow from the slice, which gives" ++
+              dimsText (dimName p1) (shpOf p1.shapes j)
+            if s.length = (shpOf p1.shapes j).length then
+              match shapeClash s (shpOf p1.shapes j) with
+              | some (x, y) => .error (clash p1 x y msg)
+              | none => .error msg
+            else .error msg
 
-def analyze (text : String) : Except String Diff :=
+def analyzeOnce (lines : List String) (subst : List (String × String)) : Except String Diff :=
   match parseLines
       { names := #[], shapes := #[], nin := 0, ops := #[], index := emptyIndex nameBuckets (Array.mkEmpty nameBuckets),
         syms := #[], monos := #[], out := none, pfx := "grad_", consts := [], aliases := [], emit := none, wants := [], declared := [],
         ox := { tens := emptyTens nameBuckets (Array.mkEmpty nameBuckets), ints := [], nodes := [], fresh := "pvin_",
-                count := 0, prelude := [] } }
-      (text.splitOn "\n") with
+                count := 0, prelude := [] },
+        subst := subst }
+      lines with
   | .error e => .error e
   | .ok pRead =>
   -- An ONNX slice (`onnx` lines; or nothing at all but an output, which is then its own input) becomes the program
@@ -591,6 +600,67 @@ def analyze (text : String) : Except String Diff :=
           let code := st.code
           .ok { p := p, N := N, out := out, st := st, code := code,
                 all := codeShapes (p.shapes.push (shp out)) code }
+
+def hasLine : List String → String → Bool
+  | [], _ => false
+  | l :: ls, w => if l == w then true else hasLine ls w
+
+def hasWord : List String → String → Bool
+  | [], _ => false
+  | l :: ls, w => if l == w then true else hasWord ls w
+
+def replaceWord : List String → String → String → List String → List String
+  | [], _, _, acc => acc.reverse
+  | w :: ws, v, t, acc => replaceWord ws v t ((if w == v then t else w) :: acc)
+
+/-- `subst` with `v` read as `t` from here on, in the right-hand sides it already has too. -/
+def bindSize : List (String × String) → String → String → List (String × String) → List (String × String)
+  | [], v, t, acc => (v, t) :: acc.reverse
+  | (a, r) :: rest, v, t, acc => bindSize rest v t ((a, "*".intercalate (replaceWord (r.splitOn "*") v t [])) :: acc)
+
+def isSizeName (w : String) : Bool :=
+  match w.toNat? with
+  | some _ => false
+  | none => (w.splitOn "*").length = 1
+
+/--
+Two sizes that must agree, made equal: one of them is a symbol the other does not mention, and is read as the other
+from here on. A symbol gives way to a number, and of two symbols the second to the first. `N` against `2*N`, or one
+product against another, has no such reading and stays refused.
+-/
+def solveSizes (subst : List (String × String)) (ta tb : String) : Option (List (String × String)) :=
+  if isSizeName tb && !(hasWord (ta.splitOn "*") tb) then some (bindSize subst tb ta [])
+  else if isSizeName ta && !(hasWord (tb.splitOn "*") ta) then some (bindSize subst ta tb [])
+  else none
+
+/--
+Read, check and differentiate; where two sizes that must agree are not known to, and the program has a `unify` line,
+take them to be equal and read it again. What was assumed comes back with the result, for the caller to accept or
+not: the gradient is that of the program for the runs in which the assumptions hold. The proof is unchanged -- it is
+about the program with one name for the two sizes.
+-/
+def analyzeLoop : Nat → List String → Bool → List (String × String) → List (String × String) → Except String Diff
+  | 0, _, _, _, _ => .error "refused: too many sizes had to be taken as equal"
+  | fuel + 1, lines, unify, subst, log =>
+    match analyzeOnce lines subst with
+    | .ok d => .ok { d with assumed := log.reverse }
+    | .error e =>
+      match e.splitOn "\t" with
+      | ["unify", ta, tb, msg] =>
+        if unify then
+          match solveSizes subst ta tb with
+          | some s2 => analyzeLoop fuel lines unify s2 ((ta, tb) :: log)
+          | none => .error msg
+        else .error msg
+      | _ => .error e
+
+def analyze (text : String) : Except String Diff :=
+  let lines := text.splitOn "\n"
+  analyzeLoop 256 lines (hasLine lines "unify") [] []
+
+def assumeLines : List (String × String) → List String → List String
+  | [], acc => acc.reverse
+  | (a, b) :: r, acc => assumeLines r (("assume " ++ a ++ " " ++ b) :: acc)
 
 /-- The answer in the format of `Text.lean`. -/
 def render (d : Diff) : List String :=
@@ -751,7 +821,8 @@ def emitOnnx (d : Diff) (seed : String) : Except String (List String) :=
     | .ok e1 =>
       match emitItems c e1 items with
       | .error x => .error x
-      | .ok e2 => .ok (p.ox.prelude.reverse ++ e2.out.reverse ++ gradOut nm d.st.adj wanted [])
+      | .ok e2 =>
+        .ok (assumeLines d.assumed [] ++ p.ox.prelude.reverse ++ e2.out.reverse ++ gradOut nm d.st.adj wanted [])
 
 /-- Read a forward program and print the instructions of its gradient: in the format of `Text.lean`, or, when the
 program has an `emit` line, as ONNX nodes. -/
@@ -760,7 +831,7 @@ def differentiate (text : String) : Except String (List String) :=
   | .error e => .error e
   | .ok d =>
     match d.p.emit with
-    | none => .ok (render d)
+    | none => .ok (assumeLines d.assumed [] ++ render d)
     | some seed => emitOnnx d seed
 
 /--

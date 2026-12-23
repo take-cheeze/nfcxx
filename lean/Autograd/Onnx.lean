@@ -978,6 +978,14 @@ def singleItems (p : Parsed) (n : ONode) : Except String (Parsed × List Item) :
     wordOnly p n word n.ins
   else throw ("no proved gradient rule for ai.onnx::" ++ op)
 
+/-- The first two sizes in which the kept leading axes of the operands of a `Concat` differ. -/
+def keptClash : List Shape → Shape → Nat → Option (Nat × Nat)
+  | [], _, _ => none
+  | s :: rest, first, keep =>
+    match shapeClash (s.take keep) first with
+    | some c => some c
+    | none => keptClash rest first keep
+
 def concatItems (p : Parsed) (n : ONode) : Except String (Parsed × List Item) := do
   attrsOk "Concat" ["axis"] n.attrs
   let rec shapesOf (p : Parsed) : List String → List Shape → Except String (Parsed × List Shape)
@@ -993,8 +1001,10 @@ def concatItems (p : Parsed) (n : ONode) : Except String (Parsed × List Item) :
     | some a => pure a
     | none => throw "Concat: its axis does not fit its operands"
   let keep := sources.foldl (fun k s => let k2 := keepOf s 0 0; if k2 > k then k2 else k) 0
-  if keep > 0 && (axis < keep || sources.any (fun s => !(natListEq (s.take keep) (first.take keep)))) then
-    throw "Concat along or across a symbolic axis"
+  if keep > 0 && axis < keep then throw "Concat along or across a symbolic axis"
+  match keptClash sources (first.take keep) keep with
+  | some (x, y) => throw (clash p x y "Concat along or across a symbolic axis")
+  | none => pure ()
   let tails := sources.map (fun s => s.drop keep)
   let sizes := tails.map (fun t => t.getD (axis - keep) 0)
   let total := sumNat sizes
@@ -1142,12 +1152,12 @@ def addInputs : Parsed → List String → Except String Parsed
     | .error e => .error e
     | .ok (p1, s) =>
       match p1 with
-      | { names := ns, shapes, nin, ops, index, syms, monos, out, pfx, consts, aliases, emit, wants, declared, ox } =>
+      | { names := ns, shapes, nin, ops, index, syms, monos, out, pfx, consts, aliases, emit, wants, declared, ox, subst } =>
         let i := ns.size
         addInputs { names := ns.push name, shapes := shapes.push s, nin := nin + 1, ops := ops,
                     index := indexName index name i, syms := syms, monos := monos, out := out, pfx := pfx,
                     consts := consts, aliases := aliases, emit := emit, wants := wants, declared := declared,
-                    ox := ox } names
+                    ox := ox, subst := subst } names
 
 def addItems : Parsed → List Item → Except String Parsed
   | p, [] => .ok p

@@ -783,3 +783,22 @@ The frontend needed three things for code written with `do` over `Except` in lar
   Before, this path called whatever arrived, which for a constant instance was not a closure.
 - A lambda shared by two functions (`prNode._lam_0` referenced from `prInit`) is refused; the two were given a named
   helper instead.
+
+## Sizes taken to be equal (2026-12-23)
+
+A slice whose shapes name two sizes that must agree (`[N, 3] + [M, 3]`, a product of `[N, K]` and `[5, 2]`, two
+dimensions ONNX left without a name) was refused: the shape check has to hold for every assignment. With a `unify`
+line the glue takes them to be equal instead and says so: `Text.lean` marks such a refusal with the two sizes
+(`clash`), and `analyzeLoop` (`Emit.lean`) reads one of them as the other from there on and starts again. The answer
+begins with `assume A B` lines, and accepting them is the caller's decision -- two sizes that only broadcast because
+one is 1 at run time are not equal.
+
+The proof is not touched: it is about the program in which the two sizes have one name, and holds for every
+assignment of the names that are left. Covered: broadcasting operands, the inner sizes and batch axes of a matrix
+product, a declared shape against the worked-out one, the kept axes of a `Concat`. A symbol gives way to a number,
+of two symbols the second to the first; `N` against `2*N`, or one product against another, has no such reading and
+stays refused. Cases: `unify_*.txt`, `err_unify_*.txt`.
+
+Not done, and why: sums of sizes (`N+1`). Every op that makes one -- `Concat`, `Pad`, a convolution's output --
+has a gradient that is an index table along that axis, which needs numbers; so a sum could be written down and
+still not used. That needs gradients without tables (`Slice`/`Pad`/`ConvTranspose` in the emitted graph) first.
