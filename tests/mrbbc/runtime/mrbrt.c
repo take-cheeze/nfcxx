@@ -15651,11 +15651,13 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
   const int own_only = n == 2 && which != MRBBC_S_CONST_DEFINED && !mrbbc_truthy_ptr(second);
   if (which != MRBBC_S_CONST_DEFINED) {
     /* the instance method's visibility (0 public, 1 private, 2 protected; -1 for none). Object's and Kernel's builtins, which
-     * a class inherits and a module does not: Kernel's functions are private, the rest public */
+     * a class inherits and a module but Kernel does not: Kernel's functions are private, the rest public */
     const MDef *d = own_only ? find_def(c->defs, name, &buf) : find_chain(c, name, NULL, &buf);
     int vis = -1;
     if (d != NULL) vis = d->id < 0 ? -1 : (int)d->visibility; /* (an undef_method entry is no method) */
-    else if (!own_only && !c->is_module && name != NULL && object_method_name(name)) vis = kernel_function_name(name) ? 1 : 0;
+    /* (Kernel itself has them, with or without its ancestors) */
+    else if ((c == kernel_mod || (!own_only && !c->is_module)) && name != NULL && object_method_name(name))
+      vis = kernel_function_name(name) ? 1 : 0;
     if (which == MRBBC_S_METHOD_DEFINED) rc_fput(dst, bool_value(vis == 0 || vis == 2));
     else rc_fput(dst, bool_value(vis == (which == MRBBC_S_PRIVATE_METHOD_DEFINED ? 1 : which == MRBBC_S_PROTECTED_METHOD_DEFINED ? 2 : 0)));
     return;
