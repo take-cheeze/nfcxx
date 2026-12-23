@@ -269,36 +269,97 @@ def wfProg (shp : Nat → Shape) : List Op → Nat → Bool
 The state of the backward sweep: `code` is the instructions emitted so far, `next` the number of the next value they
 define, and `adj j` the value holding the adjoint of value `j` accumulated so far (`none`: zero).
 
-The adjoints are kept as a list of (value, adjoint) pairs, the newest first, and `adj` looks a value up in it
-(`tabGet`). A function `Nat → Option Nat` updated with `upd` says the same thing (`setAdj_adj`), but as compiled code
-it is a chain of closures as long as the number of updates, and a lookup then needs a stack frame per update: too
-deep for a WebAssembly host once a graph has a few thousand nodes. The lookup of a list is a loop.
+The adjoints are kept in an array indexed by value (`tab`), and `adj` reads it. A function `Nat → Option Nat`
+updated with `upd` says the same thing (`setAdj_adj`), but as compiled code it is a chain of closures as long as the
+number of updates, a lookup needs a stack frame per update (too deep for a WebAssembly host once a graph has a few
+thousand nodes), and a list of pairs is searched from the front for every operand met for the first time: quadratic
+in the size of the graph. The array is read and written in one step.
 -/
-def tabGet : List (Nat × Nat) → Nat → Option Nat
-  | [], _ => none
-  | (k, v) :: r, j => if j = k then some v else tabGet r j
+def tabPad : Nat → Array (Option Nat) → Array (Option Nat)
+  | 0, t => t
+  | n + 1, t => tabPad n (t.push none)
+
+/-- Entry `a` of the table becomes `x`; the table grows first if it is too short (it never is: `initSt`). -/
+def tabSet (t : Array (Option Nat)) (a : Nat) (x : Option Nat) : Array (Option Nat) :=
+  (tabPad (a + 1 - t.size) t).set! a x
+
+theorem tabPad_size (n : Nat) (t : Array (Option Nat)) : (tabPad n t).size = t.size + n := by
+  induction n generalizing t with
+  | zero => rfl
+  | succ n ih =>
+    show (tabPad n (t.push none)).size = t.size + (n + 1)
+    rw [ih, Array.size_push, Nat.add_assoc, Nat.add_comm 1 n]
+
+theorem tabPad_get (n : Nat) (t : Array (Option Nat)) (j : Nat) : (tabPad n t).getD j none = t.getD j none := by
+  induction n generalizing t with
+  | zero => rfl
+  | succ n ih =>
+    show (tabPad n (t.push none)).getD j none = t.getD j none
+    rw [ih, Array.getD_eq_get?, Array.getD_eq_get?, Array.getElem?_push]
+    by_cases h : j = t.size
+    · rw [if_pos h, h, Array.getElem?_eq_none_iff.mpr (Nat.le_refl _)]
+      rfl
+    · rw [if_neg h]
+
+theorem tabSet_get (t : Array (Option Nat)) (a : Nat) (x : Option Nat) (j : Nat) :
+    (tabSet t a x).getD j none = if j = a then x else t.getD j none := by
+  have hsz : a < (tabPad (a + 1 - t.size) t).size := by
+    rw [tabPad_size]; omega
+  have e : tabSet t a x = (tabPad (a + 1 - t.size) t).set ⟨a, hsz⟩ x := by
+    show (tabPad (a + 1 - t.size) t).setD a x = _
+    unfold Array.setD
+    rw [dif_pos hsz]
+  rw [e, Array.getD_eq_get?, Array.get?_set]
+  by_cases h : j = a
+  · rw [if_pos h, if_pos h.symm]
+    rfl
+  · rw [if_neg h, if_neg (fun h' => h h'.symm), ← Array.getD_eq_get?, tabPad_get]
 
 structure St where
   next : Nat
-  code : List Op
-  tab : List (Nat × Nat)
+  /-- The instructions emitted so far, the newest first: `code` is this list reversed. Appending to the end of a
+  list copies it, and the sweep emits an instruction or two for each one it reads. -/
+  rcode : List Op
+  tab : Array (Option Nat)
+
+/-- The instructions emitted so far, in order. -/
+def St.code (st : St) : List Op := st.rcode.reverse
 
 /-- The value holding the adjoint of value `j`, if there is one yet. -/
-def St.adj (st : St) (j : Nat) : Option Nat := tabGet st.tab j
+def St.adj (st : St) (j : Nat) : Option Nat := st.tab.getD j none
 
 /-- Emit one instruction. It defines value `st.next`. -/
 def push (st : St) (op : Op) : St :=
-  { next := st.next + 1, code := st.code ++ [op], tab := st.tab }
+  { next := st.next + 1, rcode := op :: st.rcode, tab := st.tab }
 
-/-- Make value `v` the adjoint of value `a`. -/
+/-- Make value `v` the adjoint of value `a`. The state is taken apart first, so that the table is written in place:
+an array is only when nothing else holds it. -/
 def setAdj (st : St) (a v : Nat) : St :=
-  { next := st.next, code := st.code, tab := (a, v) :: st.tab }
+  match st with
+  | { next, rcode, tab } => { next := next, rcode := rcode, tab := tabSet tab a (some v) }
+
+/-- The state the sweep starts from: nothing emitted, and value `N` (the seed) as the adjoint of `out`. -/
+def initSt (N out : Nat) : St :=
+  { next := N + 1, rcode := [], tab := tabSet (tabPad (N + 1) (Array.mkEmpty (N + 1))) out (some N) }
 
 theorem push_adj (st : St) (op : Op) : (push st op).adj = st.adj := rfl
 
+theorem push_code (st : St) (op : Op) : (push st op).code = st.code ++ [op] := List.reverse_cons _ _
+
 theorem setAdj_adj (st : St) (a v : Nat) : (setAdj st a v).adj = upd st.adj a (some v) := by
   funext j
-  simp only [St.adj, setAdj, tabGet, upd]
+  show (tabSet st.tab a (some v)).getD j none = if j = a then some v else st.tab.getD j none
+  exact tabSet_get _ _ _ _
+
+theorem setAdj_next (st : St) (a v : Nat) : (setAdj st a v).next = st.next := rfl
+
+theorem setAdj_code (st : St) (a v : Nat) : (setAdj st a v).code = st.code := rfl
+
+theorem initSt_adj (N out : Nat) : (initSt N out).adj = upd (fun _ => none) out (some N) := by
+  funext j
+  show (tabSet (tabPad (N + 1) (Array.mkEmpty (N + 1))) out (some N)).getD j none = if j = out then some N else none
+  rw [tabSet_get, tabPad_get]
+  rfl
 
 /-- Add value `c` to the adjoint of value `a`. -/
 def accum (st : St) (a c : Nat) : St :=
@@ -505,6 +566,6 @@ the value holding the gradient of input `j`.
 -/
 def backward (shp : Nat → Shape) (nin : Nat) (ops : List Op) (out : Nat) : St :=
   let N := nin + ops.length
-  bwd shp ops nin { next := N + 1, code := [], tab := [(out, N)] }
+  bwd shp ops nin (initSt N out)
 
 end Nfcxx.Autograd

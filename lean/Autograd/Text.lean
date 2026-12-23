@@ -86,7 +86,7 @@ def findName : List String → String → Nat → Option Nat
   | [], _, _ => none
   | n :: ns, s, i => if n == s then some i else findName ns s (i + 1)
 
-def shpOf (shapes : List Shape) : Nat → Shape := fun j => shapes.getD j []
+def shpOf (shapes : Array Shape) : Nat → Shape := fun j => shapes.getD j []
 
 /-- The shape with an axis of size 1 inserted at each marked place of the mask. -/
 def unsqShape : List Bool → Shape → Shape
@@ -174,10 +174,13 @@ def bshape (a b : Shape) : Option Shape :=
 
 structure Parsed where
   /-- The name of each value; empty for a value the rewriting added. -/
-  names : List String
-  shapes : List Shape
+  names : Array String
+  shapes : Array Shape
   nin : Nat
-  ops : List Op
+  ops : Array Op
+  /-- `names` by hash (`nameHash`): each bucket lists (name, number). Looking a name up in `names` itself is a walk
+  over every value, twice a node. -/
+  index : Array (List (String × Nat))
   out : Option String
   pfx : String
   /-- The constants, by number: what each one is (`recip:12`, `float:1e-05`). -/
@@ -193,11 +196,46 @@ Whether a value is one the caller's graph does not have: one the rewriting here 
 itself introduced while rewriting (a name starting with `?`). Such a value is printed, when the gradient reads it,
 as a node named with the prefix.
 -/
+/-
+The parser's state is arrays, not lists: a program of n nodes reads a shape or a name by number, appends a value and
+looks a name up some ten times a node, and on a list each of those is a walk or a copy of the whole list. That was
+quadratic: 85 s for a chain of 20000 nodes.
+-/
+def nameBuckets : Nat := 4096
+
+def nameHash (s : String) : Nat := s.toList.foldl (fun h c => (h * 31 + c.toNat) % nameBuckets) 7
+
+def emptyIndex : Nat → Array (List (String × Nat)) → Array (List (String × Nat))
+  | 0, a => a
+  | n + 1, a => emptyIndex n (a.push [])
+
+def findPair : List (String × Nat) → String → Option Nat
+  | [], _ => none
+  | (n, i) :: r, s => if n == s then some i else findPair r s
+
+/-- The number of the value named `s`. -/
+def lookupName (p : Parsed) (s : String) : Option Nat := findPair (p.index.getD (nameHash s) []) s
+
+/-- `index` with `name` for value `i`; an added value (no name of its own) is not looked up by name. -/
+def indexName (index : Array (List (String × Nat))) (name : String) (i : Nat) : Array (List (String × Nat)) :=
+  if name == "" then index
+  else
+    let h := nameHash name
+    let bucket := index.getD h []
+    -- The bucket is taken out before it is put back longer, so that the array is not the second holder of it.
+    (index.set! h []).set! h ((name, i) :: bucket)
+
 def isAdded (name : String) : Bool := name == "" || name.startsWith "?"
 
 /-- Append an instruction; its value gets the name `name` and the next number. -/
 def addOp (p : Parsed) (name : String) (op : Op) : Parsed :=
-  { p with names := p.names ++ [name], shapes := p.shapes ++ [shapeOf (shpOf p.shapes) op], ops := p.ops ++ [op] }
+  -- Taken apart first: an array is extended in place only when nothing else holds it, and `p` would.
+  match p with
+  | { names, shapes, nin, ops, index, out, pfx, consts, aliases } =>
+    let s := shapeOf (shpOf shapes) op
+    let i := names.size
+    { names := names.push name, shapes := shapes.push s, nin := nin, ops := ops.push op,
+      index := indexName index name i, out := out, pfx := pfx, consts := consts, aliases := aliases }
 
 /-- Value `a` at shape `s`: itself, or a new `expand` of it. -/
 def toShape (p : Parsed) (a : Nat) (s : Shape) : Parsed × Nat :=
@@ -205,14 +243,22 @@ def toShape (p : Parsed) (a : Nat) (s : Shape) : Parsed × Nat :=
   if sa = s then (p, a)
   else
     let k := s.length - sa.length
-    (addOp p "" (.expand (s.take k) sa (s.drop k) a), p.names.length)
+    -- The number first: read after `addOp`, it would keep `p` alive through it, and its arrays would be copied.
+    let i := p.names.size
+    (addOp p "" (.expand (s.take k) sa (s.drop k) a), i)
 
 /-- Append an instruction without a name; its value's number comes back. -/
-def addHidden (p : Parsed) (op : Op) : Parsed × Nat := (addOp p "" op, p.names.length)
+def addHidden (p : Parsed) (op : Op) : Parsed × Nat :=
+  let i := p.names.size
+  (addOp p "" op, i)
 
 /-- Give the last value its name. -/
 def renameLast (p : Parsed) (name : String) : Parsed :=
-  { p with names := p.names.take (p.names.length - 1) ++ [name] }
+  match p with
+  | { names, shapes, nin, ops, index, out, pfx, consts, aliases } =>
+    let i := names.size - 1
+    { names := names.set! i name, shapes := shapes, nin := nin, ops := ops, index := indexName index name i,
+      out := out, pfx := pfx, consts := consts, aliases := aliases }
 
 /-- The number of the constant described by `desc`. -/
 def constId (p : Parsed) (desc : String) : Parsed × Nat :=
@@ -236,12 +282,12 @@ def parseDimsAux : List String → Shape → Except String Shape
 
 def parseDims (ds : List String) : Except String Shape := parseDimsAux ds []
 
-def lookupAll (names : List String) : List String → Except String (List Nat)
+def lookupAll (p : Parsed) : List String → Except String (List Nat)
   | [] => pure []
   | a :: as =>
-    match findName names a 0 with
+    match lookupName p a with
     | some i => do
-      let rest ← lookupAll names as
+      let rest ← lookupAll p as
       pure (i :: rest)
     | none => throw ("unknown tensor " ++ a)
 
@@ -257,7 +303,7 @@ def addBinary (p : Parsed) (name : String) (mk : Nat → Nat → Op) (a b : Nat)
 /-- A hidden elementwise instruction of two operands; its value's number comes back. -/
 def hiddenBinary (p : Parsed) (mk : Nat → Nat → Op) (a b : Nat) : Except String (Parsed × Nat) := do
   let p1 ← addBinary p "" mk a b
-  pure (p1, p1.names.length - 1)
+  pure (p1, p1.names.size - 1)
 
 /-- The sum (or, with `mean`, the mean) of `a` over `axes`, as a hidden value; the reduced axes are kept. -/
 def hiddenReduce (p : Parsed) (mean : Bool) (axes : List Nat) (a : Nat) : Except String (Parsed × Nat) :=
@@ -394,7 +440,7 @@ def addPool4 (p : Parsed) (name : String) (one isMax : Bool) (a : List Nat) (x :
       let (p4, x4) := addHidden p3 (.reshape [n, c, kh * kw * P * Q] [n, c, kh * kw, P * Q] x3)
       let (p5, m) := addHidden p4 (.rmax [n, c, 1, P * Q] [n, c, kh * kw, P * Q] x4)
       let p6 := addOp p5 name (.reshape [n, c, 1, P * Q] (spatialOut one n c P Q) m)
-      pure { p6 with aliases := (m, p6.names.length - 1, false) :: p6.aliases }
+      pure { p6 with aliases := (m, p6.names.size - 1, false) :: p6.aliases }
     else
       let (p3, x3) := addHidden p2 (.reshape [n, c, kh * kw * P * Q] [n, c, kh * kw, P * Q] x2)
       if countPad != 0 || pt + pl + pb + pr == 0 then
@@ -479,14 +525,14 @@ def addReduceExtreme (p : Parsed) (name : String) (isMax keep : Bool) (axes : Li
     | true, true => pure (renameLast p2 name)
     | true, false =>
       let p3 := addOp p2 name (.squeeze mask m)
-      pure { p3 with aliases := (m, p3.names.length - 1, false) :: p3.aliases }
+      pure { p3 with aliases := (m, p3.names.size - 1, false) :: p3.aliases }
     | false, true =>
       let p3 := addOp p2 name (.neg m)
-      pure { p3 with aliases := (m, p3.names.length - 1, true) :: p3.aliases }
+      pure { p3 with aliases := (m, p3.names.size - 1, true) :: p3.aliases }
     | false, false =>
       let (p3, q) := addHidden p2 (.squeeze mask m)
       let p4 := addOp p3 name (.neg q)
-      pure { p4 with aliases := (m, q, false) :: (q, p4.names.length - 1, true) :: p4.aliases }
+      pure { p4 with aliases := (m, q, false) :: (q, p4.names.size - 1, true) :: p4.aliases }
 
 /-- An index table: numbers, with `-` where there is no index. -/
 def parseTableAux : List String → List (Option Nat) → Except String (List (Option Nat))
@@ -502,8 +548,8 @@ def parseTable (ws : List String) : Except String (List (Option Nat)) := parseTa
 
 /-- `A' · B'`, with the transposes `Gemm` asks for. -/
 def addGemmProduct (p : Parsed) (name : String) (tA tB : Bool) (a b : Nat) : Except String Parsed :=
-  let (p1, a1) := if tA then (addOp p "" (.transpose a), p.names.length) else (p, a)
-  let (p2, b1) := if tB then (addOp p1 "" (.transpose b), p1.names.length) else (p1, b)
+  let (p1, a1) := if tA then addHidden p (.transpose a) else (p, a)
+  let (p2, b1) := if tB then addHidden p1 (.transpose b) else (p1, b)
   match shpOf p2.shapes a1 with
   | [_, k] => pure (addOp p2 name (.matmul k a1 b1))
   | _ => throw "refused: the first operand of the product is not a matrix"
@@ -552,8 +598,9 @@ def addNode (p : Parsed) (name opName : String) (args : List Nat) : Except Strin
     | "MatMul", [a, b] => addMatMul p name a b
     | "Gemm", [a, b] => addGemmProduct p name false false a b
     | "Gemm", [a, b, c] => do
+      let i := p.names.size
       let p1 ← addGemmProduct p "" false false a b
-      addBinary p1 name .add p.names.length c
+      addBinary p1 name .add i c
     | _, _ => throw ("no gradient rule for " ++ opName ++ " with " ++ toString args.length ++ " operands")
   | [base, attr] =>
     match base, args with
@@ -574,9 +621,11 @@ def addNode (p : Parsed) (name opName : String) (args : List Nat) : Except Strin
     | "ReduceSum", [a] | "ReduceMean", [a] => do
       match ← parseDims ((attr.splitOn ",").filter (fun w => w != "")) with
       | keep :: axes =>
+        -- Read from `p` before it is extended (see `toShape`).
+        let rank := (shp a).length
         let (p1, r) ← hiddenReduce p (base == "ReduceMean") axes a
         if keep == 0 then
-          pure (addOp p1 name (.squeeze (maskAxes (shp a).length axes 0) r))
+          pure (addOp p1 name (.squeeze (maskAxes rank axes 0) r))
         else pure (renameLast p1 name)
       | [] => throw ("bad attributes of " ++ opName)
     | "LeakyRelu", [x] =>
@@ -714,7 +763,7 @@ def addNode (p : Parsed) (name opName : String) (args : List Nat) : Except Strin
       if !(tA || tB || flags == "") then throw ("bad Gemm attributes " ++ attr)
       else do
         let p1 ← addGemmProduct p "" tA tB a b
-        let m := p1.names.length - 1
+        let m := p1.names.size - 1
         let (p2, m1) :=
           if alphaOne then (p1, m)
           else
@@ -737,15 +786,22 @@ def parseLine (p : Parsed) (line : String) : Except String Parsed :=
   match (line.splitOn " ").filter (fun w => w != "") with
   | [] => pure p
   | "input" :: name :: dims =>
-    if !p.ops.isEmpty then throw ("input " ++ name ++ " comes after a node")
-    else if (findName p.names name 0).isSome then throw ("tensor " ++ name ++ " is defined twice")
-    else do
-      let s ← parseDims dims
-      pure { p with names := p.names ++ [name], shapes := p.shapes ++ [s], nin := p.nin + 1 }
+    if 0 < p.ops.size then throw ("input " ++ name ++ " comes after a node")
+    else if (lookupName p name).isSome then throw ("tensor " ++ name ++ " is defined twice")
+    else
+      -- A match, not a bind: its continuation would hold `p` while the arrays are extended.
+      match parseDims dims with
+      | .error e => .error e
+      | .ok s =>
+        match p with
+        | { names, shapes, nin, ops, index, out, pfx, consts, aliases } =>
+          let i := names.size
+          .ok { names := names.push name, shapes := shapes.push s, nin := nin + 1, ops := ops,
+                index := indexName index name i, out := out, pfx := pfx, consts := consts, aliases := aliases }
   | "node" :: name :: opName :: args =>
-    if (findName p.names name 0).isSome then throw ("tensor " ++ name ++ " is defined twice")
+    if (lookupName p name).isSome then throw ("tensor " ++ name ++ " is defined twice")
     else do
-      let ids ← lookupAll p.names args
+      let ids ← lookupAll p args
       addNode p name opName ids
   | ["output", name] => pure { p with out := some name }
   | ["prefix", s] => pure { p with pfx := s }
@@ -773,11 +829,14 @@ def valName (p : Parsed) (N : Nat) (j : Nat) : String :=
   else if j = N then p.pfx ++ "seed"
   else p.pfx ++ toString (j - N - 1)
 
-def tableText (tb : List (Option Nat)) : String :=
-  tb.foldl (fun acc e =>
-    match e with
-    | some i => acc ++ " " ++ toString i
-    | none => acc ++ " -") ""
+/- A loop of its own, not a `foldl`: there the text so far reaches the function while the fold still holds it, so
+every append copies it, and a table has an entry per element of a tensor (1.8 s for a 96x96 convolution). -/
+def tableTextAux : List (Option Nat) → String → String
+  | [], acc => acc
+  | some i :: r, acc => tableTextAux r (acc ++ " " ++ toString i)
+  | none :: r, acc => tableTextAux r (acc ++ " -")
+
+def tableText (tb : List (Option Nat)) : String := tableTextAux tb ""
 
 /-- The named value an added value is a reshape of, if any. -/
 def aliasOf : List (Nat × Nat × Bool) → Nat → Option (Nat × Bool)
@@ -855,9 +914,9 @@ def codeLines (consts : List String) (shp : Nat → Shape) (nm : Nat → String)
   codeLinesAux consts shp nm ops n []
 
 /-- The shapes of the values `ops` define, after those in `shapes`. -/
-def codeShapes : List Shape → List Op → List Shape
+def codeShapes : Array Shape → List Op → Array Shape
   | shapes, [] => shapes
-  | shapes, op :: ops => codeShapes (shapes ++ [shapeOf (shpOf shapes) op]) ops
+  | shapes, op :: ops => codeShapes (shapes.push (shapeOf (shpOf shapes) op)) ops
 
 /-- Every value the instructions read. -/
 def readBy (ops : List Op) : List Nat :=
@@ -867,28 +926,38 @@ def readBy (ops : List Op) : List Nat :=
 The added forward values (those without a name) the gradient needs, as lines. `ops` is the forward program reversed,
 `n` the number of its first (that is, the program's last) value, and `need` the values read so far.
 -/
-def hiddenLines (p : Parsed) (shp : Nat → Shape) (nm : Nat → String) : List Op → Nat → List Nat → List String → List String
+def mark (need : Array Bool) (a : Nat) : Array Bool := if a < need.size then need.set! a true else need
+
+def markAll (need : Array Bool) : List Nat → Array Bool
+  | [] => need
+  | a :: as => markAll (mark need a) as
+
+def noMarks : Nat → Array Bool → Array Bool
+  | 0, a => a
+  | n + 1, a => noMarks n (a.push false)
+
+def hiddenLines (p : Parsed) (shp : Nat → Shape) (nm : Nat → String) : List Op → Nat → Array Bool → List String → List String
   | [], _, _, acc => acc
   | op :: ops, n, need, acc =>
-    if isAdded (p.names.getD n "") && need.contains n then
+    if isAdded (p.names.getD n "") && need.getD n false then
       match usableAlias p n with
       | some (o, false) =>
         -- Read the caller's own tensor instead of computing this value again.
-        hiddenLines p shp nm ops (n - 1) (o :: need)
+        hiddenLines p shp nm ops (n - 1) (mark need o)
           (("reshape " ++ nm n ++ " " ++ nm o ++ dimsText (shp n)) :: acc)
       | some (o, true) =>
-        hiddenLines p shp nm ops (n - 1) (o :: need) (("node " ++ nm n ++ " Neg " ++ nm o) :: acc)
-      | none => hiddenLines p shp nm ops (n - 1) (op.args ++ need) (opLine p.consts shp nm n op :: acc)
+        hiddenLines p shp nm ops (n - 1) (mark need o) (("node " ++ nm n ++ " Neg " ++ nm o) :: acc)
+      | none => hiddenLines p shp nm ops (n - 1) (markAll need op.args) (opLine p.consts shp nm n op :: acc)
     else hiddenLines p shp nm ops (n - 1) need acc
 
 /-- The values `hiddenLines` would read, given `need`: the same walk, keeping the set. -/
-def hiddenNeed (p : Parsed) : List Op → Nat → List Nat → List Nat
+def hiddenNeed (p : Parsed) : List Op → Nat → Array Bool → Array Bool
   | [], _, need => need
   | op :: ops, n, need =>
-    if isAdded (p.names.getD n "") && need.contains n then
+    if isAdded (p.names.getD n "") && need.getD n false then
       match usableAlias p n with
-      | some (o, _) => hiddenNeed p ops (n - 1) (o :: need)
-      | none => hiddenNeed p ops (n - 1) (op.args ++ need)
+      | some (o, _) => hiddenNeed p ops (n - 1) (mark need o)
+      | none => hiddenNeed p ops (n - 1) (markAll need op.args)
     else hiddenNeed p ops (n - 1) need
 
 def gradLinesAux (p : Parsed) (N : Nat) (adj : Nat → Option Nat) : List String → Nat → List String → List String
@@ -917,32 +986,36 @@ def shapeLines (nin : Nat) (names : List String) (shapes : List Shape) (j : Nat)
 /-- Read a forward program and print the instructions of its gradient. -/
 def differentiate (text : String) : Except String (List String) := do
   let p ← parseLines
-    { names := [], shapes := [], nin := 0, ops := [], out := none, pfx := "grad_", consts := [], aliases := [] }
+    { names := #[], shapes := #[], nin := 0, ops := #[], index := emptyIndex nameBuckets (Array.mkEmpty nameBuckets),
+      out := none, pfx := "grad_", consts := [], aliases := [] }
     (text.splitOn "\n")
-  let N := p.names.length
+  let N := p.names.size
   let shp := shpOf p.shapes
+  let ops := p.ops.toList
   match p.out with
   | none => throw "no output line"
   | some outName =>
-    match findName p.names outName 0 with
+    match lookupName p outName with
     | none => throw ("unknown output " ++ outName)
     | some out =>
       if p.names.any (fun n => n.startsWith p.pfx) then
         throw ("a tensor name starts with the prefix " ++ p.pfx)
-      else if !(wfProg shp p.ops p.nin) then
+      else if !(wfProg shp ops p.nin) then
         throw "refused: an operand's shape does not fit its node"
       else
-        let st := backward shp p.nin p.ops out
+        let st := backward shp p.nin ops out
+        let code := st.code
         let nm := valName p N
         -- The shape of every value: the forward ones, the seed, the emitted ones.
-        let all := shpOf (codeShapes (p.shapes ++ [shp out]) st.code)
+        let all := shpOf (codeShapes (p.shapes.push (shp out)) code)
         -- An added value can be read back from a later one (`aliases`), which a walk from the last value down meets
         -- too early: walk again with what the earlier walks found, as deep as such chains go.
-        let rev := p.ops.reverse
-        let need := hiddenNeed p rev (N - 1) (hiddenNeed p rev (N - 1) (hiddenNeed p rev (N - 1) (readBy st.code)))
+        let rev := ops.reverse
+        let read := markAll (noMarks N (Array.mkEmpty N)) (readBy code)
+        let need := hiddenNeed p rev (N - 1) (hiddenNeed p rev (N - 1) (hiddenNeed p rev (N - 1) read))
         pure (("seed " ++ nm N ++ dimsText (shp out)) ::
-          (shapeLines p.nin p.names p.shapes 0 ++ hiddenLines p all nm rev (N - 1) need [] ++ codeLines p.consts all nm st.code (N + 1) ++
-            gradLines p N st.adj p.names 0))
+          (shapeLines p.nin p.names.toList p.shapes.toList 0 ++ hiddenLines p all nm rev (N - 1) need [] ++ codeLines p.consts all nm code (N + 1) ++
+            gradLines p N st.adj p.names.toList 0))
 
 /--
 The library entry (`leanrt_call_string`): the gradient of the program in `text`, as the output lines joined by

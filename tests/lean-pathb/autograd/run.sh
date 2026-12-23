@@ -146,6 +146,33 @@ PY
       fi
     done
     [ "$fail" = 0 ] && echo "ok: the build without threads does the cases, 3000 nodes and a 50000-entry table in a 256 kB stack"
+    # Size. The work has to grow with the graph, not with its square: lists that were appended to, searched and
+    # indexed once a node made a chain of 20000 nodes take 85 s. It takes a fraction of a second now (arrays for the
+    # parser's state and the adjoints, the emitted code consed and reversed once); the bound leaves room for a slow
+    # machine and still fails on anything quadratic.
+    python3 - "$work" <<'PY'
+import sys
+lines = ["input x 4 8", "input b 8"]
+prev = skip = "x"
+for i in range(20000):
+    op = ["Tanh", "Add", "Mul", "Sigmoid", "Sub"][i % 5]
+    if op in ("Add", "Mul", "Sub"):
+        lines.append("node r%d %s %s %s" % (i, op, prev, "b" if i % 2 else skip))
+    else:
+        lines.append("node r%d %s %s" % (i, op, prev))
+    prev = "r%d" % i
+    if i % 50 == 0:
+        skip = prev
+open(sys.argv[1] + "/big_graph.txt", "w").write("\n".join(lines + ["output " + prev, ""]))
+PY
+    t0=$(date +%s)
+    big=$("$work/host" "$work/big_graph.txt" 2>&1 | sed -n 2p)
+    t1=$(date +%s)
+    if [ "$big" != ok ] || [ $((t1 - t0)) -gt 20 ]; then
+      echo "FAIL: a graph of 20000 nodes took $((t1 - t0)) s (answer: $big); the bound is 20 s"; fail=1
+    else
+      echo "ok: a graph of 20000 nodes with broadcasts and skip connections in $((t1 - t0)) s"
+    fi
   fi
   # Windows, when a cross compiler is here: the bundle has to compile and link to a DLL that needs the system only.
   if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then

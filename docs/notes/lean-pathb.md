@@ -707,5 +707,27 @@ its source:
   `x :: recursive call`; they use an accumulator now.
 
 `tests/lean-pathb/autograd/run.sh` holds the build without threads to a 256 kB stack for every case, a chain of 3000
-nodes and a table of 50000 entries. What is left is not depth but time: the adjoint lookup and `code ++ [op]` are
-linear, so a chain of 20000 nodes takes 85 s.
+nodes and a table of 50000 entries.
+
+### Size
+
+After depth, time: a chain of 20000 nodes took 85 s, because everything was a list. Measured with gprof on the
+portable C build (`LEANPATHB_WORK=DIR` keeps `out.lcnf`, which names `leanf_K`), the time was in `List.append`, in
+freeing the copies, and in `List.get?`, some ten of each per node. What changed:
+
+- **The parser's state is arrays** (`Parsed.names`, `shapes`, `ops`), with the names also in hash buckets
+  (`index`). The runtime's `Std.HashMap` is an association array, so the buckets are written out in `Text.lean`.
+- **The emitted code is consed** (`St.rcode`, reversed once by `St.code`; `push_code` is the old equation).
+- **The adjoints are an array indexed by value** (`St.tab`, `tabSet`). `tabSet_get` is the law of `upd`, from which
+  `setAdj_adj` and `initSt_adj` follow; nothing else in `Correct.lean` had to change. A list of pairs was searched to
+  its end for every operand met for the first time.
+- **An array is updated in place only when nothing else holds it.** `{ p with names := p.names.push x }` copies,
+  because `p` holds the array while it is pushed to: `addOp` and `setAdj` take the structure apart with a `match`
+  first, and callers read what they need of the old state before extending it (`toShape`). The same for a string: in
+  a `foldl` the text so far is still held by the fold when the function appends to it, so `tableText` is a loop of
+  its own (a 96x96 convolution's tables: 1.8 s before, 0.1 s after).
+
+A gdb breakpoint on the copying branch of `arr_unshare`, run over the 285 distinct programs onnxsim's tests send
+and grouped by caller, is how the copies were found; none is left that happens once per node. Now: 20000 nodes in
+0.3 s, 100000 in 1.5 s, and the output for those 285 programs is byte for byte what it was.
+`tests/lean-pathb/autograd/run.sh` bounds a 20000-node graph with broadcasts and skip connections at 20 s.

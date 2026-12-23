@@ -214,12 +214,14 @@ theorem B_seed (st : St) : B c st c.N = c.seed := by
 
 theorem push_B {st : St} (h : WfSt c st) (op : Op) :
     B c (push st op) = upd (B c st) st.next (evalOp c.F (B c st) op) := by
-  unfold B push
-  simp only
-  rw [run_append, h.next_eq]
+  unfold B
+  rw [push_code, run_append, h.next_eq]
 
 theorem push_wf {st : St} (h : WfSt c st) (op : Op) : WfSt c (push st op) where
-  next_eq := by simp only [push, List.length_append, List.length_singleton, h.next_eq]; omega
+  next_eq := by
+    rw [push_code, List.length_append, List.length_singleton]
+    show st.next + 1 = c.N + 1 + (st.code.length + 1)
+    rw [h.next_eq]; omega
   adj_lt := fun j a hj => Nat.lt_succ_of_lt (h.adj_lt j a hj)
 
 theorem push_keep {st : St} (h : WfSt c st) (op : Op) {x : Nat} (hx : x < st.next) :
@@ -966,22 +968,21 @@ theorem backward_correct (F : Fns R) (shp : Nat → Shape) (nin : Nat) (ops : Li
   let c : Ctx R :=
     { F := F, shp := shp, N := nin + ops.length, E := run F ops nin env,
       D := runT F ops nin env denv, seed := seed }
-  let st0 : St :=
-    { next := nin + ops.length + 1, code := [], tab := [(out, nin + ops.length)] }
+  let st0 : St := initSt (nin + ops.length) out
+  have adj0 : st0.adj = upd (fun _ => (none : Option Nat)) out (some (nin + ops.length)) := initSt_adj _ _
   have w0 : WfSt c st0 := by
     refine ⟨rfl, ?_⟩
     intro j a hj
     show a < nin + ops.length + 1
     by_cases hjo : j = out
     · have e : st0.adj j = some (nin + ops.length) := by
-        rw [hjo]
-        show upd (fun _ => (none : Option Nat)) out (some (nin + ops.length)) out = _
+        rw [hjo, adj0]
         exact upd_same _ _ _
       rw [e] at hj
       cases hj
       exact Nat.lt_succ_self _
     · have e : st0.adj j = none := by
-        show upd (fun _ => (none : Option Nat)) out (some (nin + ops.length)) j = _
+        rw [adj0]
         exact upd_ne _ _ hjo
       rw [e] at hj
       cases hj
@@ -996,13 +997,13 @@ theorem backward_correct (F : Fns R) (shp : Nat → Shape) (nin : Nat) (ops : Li
     · intro j hj
       have e : A c st0 j = tzero := by
         have e' : st0.adj j = none := by
-          show upd (fun _ => (none : Option Nat)) out (some (nin + ops.length)) j = _
+          rw [adj0]
           exact upd_ne _ _ hj
         exact A_none c e'
       rw [e, dot_zero_left]
     · have e : A c st0 out = seed := by
         have e' : st0.adj out = some c.N := by
-          show upd (fun _ => (none : Option Nat)) out (some (nin + ops.length)) out = _
+          rw [adj0]
           exact upd_same _ _ _
         exact (A_some c e').trans (B_seed c st0)
       rw [e, rzero_add]
