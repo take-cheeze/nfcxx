@@ -310,6 +310,21 @@ theorem dot_recip (s : Shape) (g y d : T R) :
     dot s g (tmul (tneg (tmul y y)) d) = dot s (tneg (tmul g (tmul y y))) d :=
   dot_congr s (fun ix => by simp only [tmul, tneg]; rw [rneg_mul, rmul_neg, rneg_mul, ← rmul_assoc])
 
+/-- `g * ((1 - y²) * d) = (g - g * y²) * d`: the adjoint of tanh's tangent, without a tensor of ones. -/
+theorem dot_tanh (s : Shape) (g y d : T R) :
+    dot s g (tmul (tadd tones (tneg (tmul y y))) d) = dot s (tadd g (tneg (tmul g (tmul y y)))) d :=
+  dot_congr s (fun ix => by
+    simp only [tmul, tadd, tneg, tones]
+    rw [← rmul_assoc, rmul_add, rmul_one, rmul_neg])
+
+/-- `g * ((y * (1 - y)) * d) = (g * y - (g * y) * y) * d`: the adjoint of sigmoid's tangent. -/
+theorem dot_sigmoid (s : Shape) (g y d : T R) :
+    dot s g (tmul (tmul y (tadd tones (tneg y))) d)
+      = dot s (tadd (tmul g y) (tneg (tmul (tmul g y) y))) d :=
+  dot_congr s (fun ix => by
+    simp only [tmul, tadd, tneg, tones]
+    rw [← rmul_assoc, ← rmul_assoc, rmul_add, rmul_one, rmul_neg])
+
 theorem dot_comm (s : Shape) (a b : T R) : dot s a b = dot s b a :=
   dot_congr s (fun ix => rmul_comm _ _)
 
@@ -446,5 +461,250 @@ theorem dot_expand (pre sa t : Shape) (h : bokA sa t = true) (g x : T R) :
 theorem dot_sumTo (pre sa t : Shape) (h : bokA sa t = true) (g x : T R) :
     dot sa g (tsumTo pre sa t x) = dot (pre ++ t) (texpand pre sa g) x := by
   rw [dot_comm, ← dot_expand pre sa t h, dot_comm]
+
+/-! ## Negation through sums -/
+
+theorem rneg_add (a b : R) : -(a + b) = -a + -b := by
+  apply Eq.symm
+  apply eq_neg_of_add_eq_zero
+  rw [radd_add_add_comm, radd_neg, radd_neg, radd_zero]
+
+theorem rneg_zero : -(0 : R) = 0 := by
+  apply Eq.symm
+  apply eq_neg_of_add_eq_zero
+  exact radd_zero _
+
+theorem sum_neg (n : Nat) (f : Nat → R) : sum n (fun i => -f i) = -sum n f := by
+  induction n with
+  | zero => simp only [sum]; exact rneg_zero.symm
+  | succ n ih => simp only [sum]; rw [ih, rneg_add]
+
+theorem sumOver_neg (s : Shape) (f : Idx → R) : sumOver s (fun ix => -f ix) = -sumOver s f := by
+  induction s generalizing f with
+  | nil => rfl
+  | cons d ds ih =>
+    simp only [sumOver]
+    rw [← sum_neg]
+    apply sum_congr
+    intro i _
+    exact ih _
+
+/-- `⟨g, -x⟩ = -⟨g, x⟩`. -/
+theorem dot_neg_right (s : Shape) (g x : T R) : dot s g (tneg x) = -dot s g x := by
+  simp only [dot, tneg]
+  rw [← sumOver_neg]
+  congr 1
+  funext ix
+  exact rmul_neg _ _
+
+theorem dot_neg_left (s : Shape) (g x : T R) : dot s (tneg g) x = -dot s g x := by
+  rw [dot_comm, dot_neg_right, dot_comm]
+
+/-! ## Axes of size 1: squeeze and unsqueeze
+
+A mask over the axes of the larger shape says which ones are removed (`true`); each of those has size 1.
+-/
+
+/-- The index of the larger tensor for an index of the smaller one: 0 at each removed axis. -/
+def sqIdx : List Bool → Idx → Idx
+  | true :: m, jx => 0 :: sqIdx m jx
+  | false :: m, j :: jx => j :: sqIdx m jx
+  | _, _ => []
+
+/-- The index of the smaller tensor for an index of the larger one: the removed axes dropped. -/
+def unsqIdx : List Bool → Idx → Idx
+  | true :: m, _ :: ix => unsqIdx m ix
+  | false :: m, i :: ix => i :: unsqIdx m ix
+  | _, _ => []
+
+def tsqueeze (m : List Bool) (a : T R) : T R := fun jx => a (sqIdx m jx)
+def tunsqueeze (m : List Bool) (a : T R) : T R := fun ix => a (unsqIdx m ix)
+
+/-- The shape left when the masked axes of `L` are removed; `none` unless each of them has size 1. -/
+def sqShape : List Bool → Shape → Option Shape
+  | [], [] => some []
+  | true :: m, d :: ds => if d = 1 then sqShape m ds else none
+  | false :: m, d :: ds =>
+    match sqShape m ds with
+    | some r => some (d :: r)
+    | none => none
+  | _, _ => none
+
+theorem dot_squeeze (m : List Bool) (L S : Shape) (h : sqShape m L = some S) (g x : T R) :
+    dot S g (tsqueeze m x) = dot L (tunsqueeze m g) x := by
+  induction m generalizing L S g x with
+  | nil =>
+    cases L with
+    | nil => simp only [sqShape, Option.some.injEq] at h; subst h; rfl
+    | cons d ds => simp [sqShape] at h
+  | cons bit m ih =>
+    cases L with
+    | nil => cases bit <;> simp [sqShape] at h
+    | cons d ds =>
+      cases bit with
+      | true =>
+        simp only [sqShape] at h
+        by_cases hd : d = 1
+        · rw [if_pos hd] at h
+          subst hd
+          have hr : dot (1 :: ds) (tunsqueeze (true :: m) g) x
+              = dot ds (tunsqueeze m g) (fun ix => x (0 :: ix)) := by
+            simp only [dot, sumOver, tunsqueeze, unsqIdx]
+            rw [sum_one]
+          have hl : dot S g (tsqueeze (true :: m) x) = dot S g (tsqueeze m (fun ix => x (0 :: ix))) := by
+            simp only [dot, tsqueeze, sqIdx]
+          rw [hl, hr]
+          exact ih ds S h _ _
+        · rw [if_neg hd] at h
+          cases h
+      | false =>
+        simp only [sqShape] at h
+        cases hs : sqShape m ds with
+        | none => rw [hs] at h; cases h
+        | some r =>
+          rw [hs] at h
+          simp only [Option.some.injEq] at h
+          subst h
+          have hl : dot (d :: r) g (tsqueeze (false :: m) x)
+              = sum d (fun i => dot r (fun jx => g (i :: jx)) (tsqueeze m (fun ix => x (i :: ix)))) := by
+            simp only [dot, sumOver, tsqueeze, sqIdx]
+          have hr : dot (d :: ds) (tunsqueeze (false :: m) g) x
+              = sum d (fun i => dot ds (tunsqueeze m (fun jx => g (i :: jx))) (fun ix => x (i :: ix))) := by
+            simp only [dot, sumOver, tunsqueeze, unsqIdx]
+          rw [hl, hr]
+          apply sum_congr
+          intro i _
+          exact ih ds r hs _ _
+
+theorem dot_unsqueeze (m : List Bool) (L S : Shape) (h : sqShape m L = some S) (g x : T R) :
+    dot L g (tunsqueeze m x) = dot S (tsqueeze m g) x := by
+  rw [dot_comm, ← dot_squeeze m L S h, dot_comm]
+
+/-! ## Matrices with leading batch axes -/
+
+/-- Apply `f` to each pair of slices along the leading axes `bs`. -/
+def tbatch2 (f : T R → T R → T R) : Shape → T R → T R → T R
+  | [], a, b => f a b
+  | _ :: ds, a, b => fun ix =>
+    match ix with
+    | i :: ix' => tbatch2 f ds (fun jx => a (i :: jx)) (fun jx => b (i :: jx)) ix'
+    | [] => 0
+
+/-- Apply `f` to each slice along the leading axes `bs`. -/
+def tbatch1 (f : T R → T R) : Shape → T R → T R
+  | [], a => f a
+  | _ :: ds, a => fun ix =>
+    match ix with
+    | i :: ix' => tbatch1 f ds (fun jx => a (i :: jx)) ix'
+    | [] => 0
+
+/-- The matrix product over the last two axes, for each index of the leading axes `bs`. -/
+def tbmatmul (bs : Shape) (k : Nat) (a b : T R) : T R := tbatch2 (tmatmul k) bs a b
+
+/-- The transpose of the last two axes. -/
+def tbtranspose (bs : Shape) (a : T R) : T R := tbatch1 ttranspose bs a
+
+theorem dot_bmatmul_left (bs : Shape) (m k n : Nat) (g x b : T R) :
+    dot (bs ++ [m, n]) g (tbmatmul bs k x b)
+      = dot (bs ++ [m, k]) (tbmatmul bs n g (tbtranspose bs b)) x := by
+  induction bs generalizing g x b with
+  | nil => exact dot_matmul_left m k n g x b
+  | cons d ds ih =>
+    have hl : dot ((d :: ds) ++ [m, n]) g (tbmatmul (d :: ds) k x b)
+        = sum d (fun i => dot (ds ++ [m, n]) (fun jx => g (i :: jx))
+            (tbmatmul ds k (fun jx => x (i :: jx)) (fun jx => b (i :: jx)))) := by
+      simp only [dot, List.cons_append, sumOver, tbmatmul, tbatch2]
+      rfl
+    have hr : dot ((d :: ds) ++ [m, k]) (tbmatmul (d :: ds) n g (tbtranspose (d :: ds) b)) x
+        = sum d (fun i => dot (ds ++ [m, k])
+            (tbmatmul ds n (fun jx => g (i :: jx)) (tbtranspose ds (fun jx => b (i :: jx))))
+            (fun jx => x (i :: jx))) := by
+      simp only [dot, List.cons_append, sumOver, tbmatmul, tbtranspose, tbatch2, tbatch1]
+      rfl
+    rw [hl, hr]
+    apply sum_congr
+    intro i _
+    exact ih _ _ _
+
+theorem dot_bmatmul_right (bs : Shape) (m k n : Nat) (g a x : T R) :
+    dot (bs ++ [m, n]) g (tbmatmul bs k a x)
+      = dot (bs ++ [k, n]) (tbmatmul bs m (tbtranspose bs a) g) x := by
+  induction bs generalizing g a x with
+  | nil => exact dot_matmul_right m k n g a x
+  | cons d ds ih =>
+    have hl : dot ((d :: ds) ++ [m, n]) g (tbmatmul (d :: ds) k a x)
+        = sum d (fun i => dot (ds ++ [m, n]) (fun jx => g (i :: jx))
+            (tbmatmul ds k (fun jx => a (i :: jx)) (fun jx => x (i :: jx)))) := by
+      simp only [dot, List.cons_append, sumOver, tbmatmul, tbatch2]
+      rfl
+    have hr : dot ((d :: ds) ++ [k, n]) (tbmatmul (d :: ds) m (tbtranspose (d :: ds) a) g) x
+        = sum d (fun i => dot (ds ++ [k, n])
+            (tbmatmul ds m (tbtranspose ds (fun jx => a (i :: jx))) (fun jx => g (i :: jx)))
+            (fun jx => x (i :: jx))) := by
+      simp only [dot, List.cons_append, sumOver, tbmatmul, tbtranspose, tbatch2, tbatch1]
+      rfl
+    rw [hl, hr]
+    apply sum_congr
+    intro i _
+    exact ih _ _ _
+
+theorem dot_btranspose (bs : Shape) (m n : Nat) (g x : T R) :
+    dot (bs ++ [n, m]) g (tbtranspose bs x) = dot (bs ++ [m, n]) (tbtranspose bs g) x := by
+  induction bs generalizing g x with
+  | nil => exact dot_transpose m n g x
+  | cons d ds ih =>
+    have hl : dot ((d :: ds) ++ [n, m]) g (tbtranspose (d :: ds) x)
+        = sum d (fun i => dot (ds ++ [n, m]) (fun jx => g (i :: jx)) (tbtranspose ds (fun jx => x (i :: jx)))) := by
+      simp only [dot, List.cons_append, sumOver, tbtranspose, tbatch1]
+      rfl
+    have hr : dot ((d :: ds) ++ [m, n]) (tbtranspose (d :: ds) g) x
+        = sum d (fun i => dot (ds ++ [m, n]) (tbtranspose ds (fun jx => g (i :: jx))) (fun jx => x (i :: jx))) := by
+      simp only [dot, List.cons_append, sumOver, tbtranspose, tbatch1]
+      rfl
+    rw [hl, hr]
+    apply sum_congr
+    intro i _
+    exact ih _ _
+
+/-! ## Softmax
+
+`y` is the value of the softmax and `E ∘ S` the sum along its axis, broadcast back (`texpand [] sa ∘ tsumTo [] sa t`).
+-/
+
+/-- The Jacobian of softmax, `y * (dx - E (S (y * dx)))`, is symmetric. -/
+theorem dot_softmax (sa t : Shape) (h : bokA sa t = true) (g y dx : T R) :
+    dot t g (tmul y (tadd dx (tneg (texpand [] sa (tsumTo [] sa t (tmul y dx))))))
+      = dot t (tmul y (tadd g (tneg (texpand [] sa (tsumTo [] sa t (tmul g y)))))) dx := by
+  have key : dot t (tmul g y) (texpand [] sa (tsumTo [] sa t (tmul y dx)))
+      = dot t (tmul (texpand [] sa (tsumTo [] sa t (tmul g y))) y) dx := by
+    have e1 := dot_expand [] sa t h (tmul g y) (tsumTo [] sa t (tmul y dx))
+    have e2 := dot_sumTo [] sa t h (tsumTo [] sa t (tmul g y)) (tmul y dx)
+    rw [List.nil_append] at e1 e2
+    rw [e1, e2]
+    exact dot_congr t (fun ix => by simp only [tmul]; rw [rmul_assoc])
+  have hl : dot t g (tmul y (tadd dx (tneg (texpand [] sa (tsumTo [] sa t (tmul y dx))))))
+      = dot t (tmul g y) dx + -dot t (tmul g y) (texpand [] sa (tsumTo [] sa t (tmul y dx))) := by
+    rw [← dot_neg_right, ← dot_add_right]
+    exact dot_congr t (fun ix => by simp only [tmul, tadd, tneg]; rw [rmul_assoc])
+  have hr : dot t (tmul y (tadd g (tneg (texpand [] sa (tsumTo [] sa t (tmul g y)))))) dx
+      = dot t (tmul g y) dx + -dot t (tmul (texpand [] sa (tsumTo [] sa t (tmul g y))) y) dx := by
+    rw [← dot_neg_left, ← dot_add_left]
+    exact dot_congr t (fun ix => by
+      simp only [tmul, tadd, tneg]
+      rw [rmul_add, rmul_neg, rmul_comm (y ix) (g ix), rmul_comm (y ix)])
+  rw [hl, hr, key]
+
+/-- The Jacobian of log-softmax, `dx - E (S (p * dx))` with `p = exp y`, against its transpose `g - E (S g) * p`. -/
+theorem dot_logsoftmax (sa t : Shape) (h : bokA sa t = true) (g p dx : T R) :
+    dot t g (tadd dx (tneg (texpand [] sa (tsumTo [] sa t (tmul p dx)))))
+      = dot t (tadd g (tneg (tmul (texpand [] sa (tsumTo [] sa t g)) p))) dx := by
+  have key : dot t g (texpand [] sa (tsumTo [] sa t (tmul p dx)))
+      = dot t (tmul (texpand [] sa (tsumTo [] sa t g)) p) dx := by
+    have e1 := dot_expand [] sa t h g (tsumTo [] sa t (tmul p dx))
+    have e2 := dot_sumTo [] sa t h (tsumTo [] sa t g) (tmul p dx)
+    rw [List.nil_append] at e1 e2
+    rw [e1, e2]
+    exact dot_congr t (fun ix => by simp only [tmul]; rw [rmul_assoc])
+  rw [dot_add_right, dot_neg_right, dot_add_left, dot_neg_left, key]
 
 end Nfcxx.Autograd

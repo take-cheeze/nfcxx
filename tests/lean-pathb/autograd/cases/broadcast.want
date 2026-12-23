@@ -1,5 +1,5 @@
 seed grad_seed 2 3
-expand grad_h5 s 2 3
+expand grad_h5 s 0 2 1 / 2 3
 node grad_0 Mul grad_seed grad_h5
 node grad_1 Mul grad_seed y
 sumto grad_2 grad_1 0 2 1 / 2 3

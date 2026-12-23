@@ -42,14 +42,28 @@ inductive Op where
   | expand (pre sa t : Shape) (a : Nat)
   /-- Sum a value of shape `pre ++ t` down to the shape `sa` (`ReduceSum` over the broadcast axes). -/
   | sumTo (pre sa t : Shape) (a : Nat)
+  /-- A constant: every entry is the `id`-th constant. Its tangent is zero. -/
+  | konst (id : Nat) (s : Shape)
+  /-- Remove the axes the mask marks (each of size 1). -/
+  | squeeze (m : List Bool) (a : Nat)
+  /-- Insert an axis of size 1 at each place the mask marks. -/
+  | unsqueeze (m : List Bool) (a : Nat)
+  /-- Softmax along the axes where `sa` is 1 and `t` is not. -/
+  | softmax (sa t : Shape) (a : Nat)
+  | logsoftmax (sa t : Shape) (a : Nat)
+  /-- The matrix product over the last two axes, `bs ++ [m, k]` times `bs ++ [k, c]`. -/
+  | bmatmul (bs : Shape) (m k c : Nat) (a b : Nat)
+  /-- The transpose of the last two axes of a value of shape `bs ++ [m, c]`. -/
+  | btranspose (bs : Shape) (m c : Nat) (a : Nat)
   deriving Repr, DecidableEq, Inhabited
 
 /-- The values an instruction reads. -/
 def Op.args : Op → List Nat
-  | .add a b | .sub a b | .mul a b | .div a b | .matmul _ a b => [a, b]
+  | .add a b | .sub a b | .mul a b | .div a b | .matmul _ a b | .bmatmul _ _ _ _ a b => [a, b]
   | .neg a | .ident a | .exp a | .tanh a | .sigmoid a | .relu a | .sign a | .transpose a | .recip a | .sqrt a | .log a
-  | .expand _ _ _ a | .sumTo _ _ _ a => [a]
-  | .ones _ => []
+  | .expand _ _ _ a | .sumTo _ _ _ a | .squeeze _ a | .unsqueeze _ a | .softmax _ _ a | .logsoftmax _ _ a
+  | .btranspose _ _ _ a => [a]
+  | .ones _ | .konst _ _ => []
 
 /-- `env` with value `n` set to `v`. -/
 def upd {α : Type} (env : Nat → α) (n : Nat) (v : α) : Nat → α := fun j => if j = n then v else env j
@@ -64,6 +78,10 @@ structure Fns (R : Type) where
   recip : R → R
   sqrt : R → R
   log : R → R
+  /-- The constants a program names by number (`1/n`, an epsilon). -/
+  konst : Nat → R
+  softmax : Shape → Shape → T R → T R
+  logsoftmax : Shape → Shape → T R → T R
 
 section Semantics
 variable {R : Type} [CRing R]
@@ -89,13 +107,21 @@ def evalOp (F : Fns R) (env : Nat → T R) : Op → T R
   | .log a => tmap F.log (env a)
   | .expand pre sa _ a => texpand pre sa (env a)
   | .sumTo pre sa t a => tsumTo pre sa t (env a)
+  | .konst id _ => fun _ => F.konst id
+  | .squeeze m a => tsqueeze m (env a)
+  | .unsqueeze m a => tunsqueeze m (env a)
+  | .softmax sa t a => F.softmax sa t (env a)
+  | .logsoftmax sa t a => F.logsoftmax sa t (env a)
+  | .bmatmul bs _ k _ a b => tbmatmul bs k (env a) (env b)
+  | .btranspose bs _ _ a => tbtranspose bs (env a)
 
 /--
 The tangent of an instruction: the change of its value, to first order, when its operands change by `denv`.
 This table is the specification of the derivative. `exp' = exp`, `tanh' = 1 - tanh²`,
 `sigmoid' = sigmoid * (1 - sigmoid)`, `relu' = sign ∘ relu` (1 where the input is positive and 0 elsewhere, 0 being
 the usual choice at the kink), `sign' = 0`, `recip' = -recip²`, `sqrt' = recip (2 sqrt)`, `log' = recip`, and the
-quotient rule for `a / b = a * recip b`.
+quotient rule for `a / b = a * recip b`. For `y = softmax x` along an axis, `dy = y * (dx - Σ (y * dx))`, the sum taken
+along that axis; for `y = logsoftmax x`, `dy = dx - Σ (exp y * dx)`.
 -/
 def tanOp (F : Fns R) (env denv : Nat → T R) : Op → T R
   | .add a b => tadd (denv a) (denv b)
@@ -120,6 +146,17 @@ def tanOp (F : Fns R) (env denv : Nat → T R) : Op → T R
   | .log a => tmul (tmap F.recip (env a)) (denv a)
   | .expand pre sa _ a => texpand pre sa (denv a)
   | .sumTo pre sa t a => tsumTo pre sa t (denv a)
+  | .konst _ _ => tzero
+  | .squeeze m a => tsqueeze m (denv a)
+  | .unsqueeze m a => tunsqueeze m (denv a)
+  | .softmax sa t a =>
+    tmul (F.softmax sa t (env a))
+      (tadd (denv a) (tneg (texpand [] sa (tsumTo [] sa t (tmul (F.softmax sa t (env a)) (denv a))))))
+  | .logsoftmax sa t a =>
+    tadd (denv a)
+      (tneg (texpand [] sa (tsumTo [] sa t (tmul (tmap F.exp (F.logsoftmax sa t (env a))) (denv a)))))
+  | .bmatmul bs _ k _ a b => tadd (tbmatmul bs k (denv a) (env b)) (tbmatmul bs k (env a) (denv b))
+  | .btranspose bs _ _ a => tbtranspose bs (denv a)
 
 /-- Run a program: instruction `i` defines value `n + i`. -/
 def run (F : Fns R) : List Op → Nat → (Nat → T R) → (Nat → T R)
@@ -144,7 +181,15 @@ def opOk (shp : Nat → Shape) (n : Nat) : Op → Bool
     decide (a < n) && decide (shp a = sa) && decide (shp n = pre ++ t) && bokA sa t
   | .sumTo pre sa t a =>
     decide (a < n) && decide (shp a = pre ++ t) && decide (shp n = sa) && bokA sa t
-  | .ones s => decide (s = shp n)
+  | .ones s | .konst _ s => decide (s = shp n)
+  | .squeeze m a => decide (a < n) && decide (sqShape m (shp a) = some (shp n))
+  | .unsqueeze m a => decide (a < n) && decide (sqShape m (shp n) = some (shp a))
+  | .softmax sa t a | .logsoftmax sa t a =>
+    decide (a < n) && decide (shp a = t) && decide (shp n = t) && bokA sa t
+  | .bmatmul bs m k c a b =>
+    decide (a < n) && decide (b < n) && decide (shp a = bs ++ [m, k]) && decide (shp b = bs ++ [k, c]) &&
+      decide (shp n = bs ++ [m, c])
+  | .btranspose bs m c a => decide (a < n) && decide (shp a = bs ++ [m, c]) && decide (shp n = bs ++ [c, m])
   | .matmul k a b =>
     decide (a < n) && decide (b < n) &&
       (match shp n with
@@ -208,16 +253,14 @@ def vjp (shp : Nat → Shape) (k : Nat) (st : St) (g : Nat) : Op → St
     accum st1 a st.next
   | .tanh a =>
     let st1 := push st (.mul k k)
-    let st2 := push st1 (.ones (shp k))
-    let st3 := push st2 (.sub st1.next st.next)
-    let st4 := push st3 (.mul g st2.next)
-    accum st4 a st3.next
+    let st2 := push st1 (.mul g st.next)
+    let st3 := push st2 (.sub g st1.next)
+    accum st3 a st2.next
   | .sigmoid a =>
-    let st1 := push st (.ones (shp k))
-    let st2 := push st1 (.sub st.next k)
-    let st3 := push st2 (.mul k st1.next)
-    let st4 := push st3 (.mul g st2.next)
-    accum st4 a st3.next
+    let st1 := push st (.mul g k)
+    let st2 := push st1 (.mul st.next k)
+    let st3 := push st2 (.sub st.next st1.next)
+    accum st3 a st2.next
   | .relu a =>
     let st1 := push st (.sign k)
     let st2 := push st1 (.mul g st.next)
@@ -260,6 +303,37 @@ def vjp (shp : Nat → Shape) (k : Nat) (st : St) (g : Nat) : Op → St
     accum st1 a st.next
   | .sumTo pre sa t a =>
     let st1 := push st (.expand pre sa t g)
+    accum st1 a st.next
+  | .konst _ _ => st
+  | .squeeze m a =>
+    let st1 := push st (.unsqueeze m g)
+    accum st1 a st.next
+  | .unsqueeze m a =>
+    let st1 := push st (.squeeze m g)
+    accum st1 a st.next
+  | .softmax sa t a =>
+    let st1 := push st (.mul g k)
+    let st2 := push st1 (.sumTo [] sa t st.next)
+    let st3 := push st2 (.expand [] sa t st1.next)
+    let st4 := push st3 (.sub g st2.next)
+    let st5 := push st4 (.mul k st3.next)
+    accum st5 a st4.next
+  | .logsoftmax sa t a =>
+    let st1 := push st (.sumTo [] sa t g)
+    let st2 := push st1 (.expand [] sa t st.next)
+    let st3 := push st2 (.exp k)
+    let st4 := push st3 (.mul st1.next st2.next)
+    let st5 := push st4 (.sub g st3.next)
+    accum st5 a st4.next
+  | .bmatmul bs m kk c a b =>
+    let st1 := push st (.btranspose bs kk c b)
+    let st2 := push st1 (.bmatmul bs m c kk g st.next)
+    let st3 := accum st2 a st1.next
+    let st4 := push st3 (.btranspose bs m kk a)
+    let st5 := push st4 (.bmatmul bs kk m c st3.next g)
+    accum st5 b st4.next
+  | .btranspose bs m c a =>
+    let st1 := push st (.btranspose bs c m g)
     accum st1 a st.next
 
 /-- Handle the instruction defining value `n`, if anything depends on it. -/
