@@ -4536,12 +4536,8 @@ static void exception_init(const MV *obj, const MV *arg, long argc, long kw) {
     mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
   mrbbc_gc_enter(&frame, roots, 2);
   rc_fput(&roots[0], *obj);
-  if (given == 0 || tag_of(arg) == MRBBC_NIL) {  /* no message, or nil: the class's name (Exception#to_s) */
-    const char *name = obj_of(obj)->cls->name;
-    mrbbc_str_new(&roots[1], name, (long)strlen(name));
-  } else {
-    rc_fput(&roots[1], *arg);
-  }
+  /* no message, or nil: mesg stays nil, and exc_message gives the class's name */
+  rc_fput(&roots[1], given == 0 ? nil_value() : *arg);
   mrbbc_setiv(&roots[0], "mesg", &roots[1]);
   {
     MV t = bool_value(1);
@@ -8062,6 +8058,24 @@ static int exc_unraised(const MV *exc) {
   return tag_of(&v) == MRBBC_TRUE;
 }
 
+/* An exception's message: its mesg, or its class's name when it has none (Klass.new, Klass.new(nil), raise Klass: the
+ * mesg stays nil, which exc_eq tells from a message that is the name). exc_message_cstr is its bytes, for the error record. */
+static const MV *exc_mesg(const MV *exc) {
+  MV *v = ivar_ref(exc, "mesg");
+  return v != NULL && tag_of(ivar_val(v)) == MRBBC_STR ? ivar_val(v) : NULL;
+}
+
+static const char *exc_message_cstr(const MV *exc) {
+  const MV *m = exc_mesg(exc);
+  return m != NULL ? str_of(m)->p : obj_of(exc)->cls->name;
+}
+
+static MV exc_message(const MV *exc) {
+  const MV *m = exc_mesg(exc);
+  const char *name = obj_of(exc)->cls->name;
+  return m != NULL ? *m : new_str_value(name, (long)strlen(name));
+}
+
 static void exc_mark_raised(const MV *exc) {
   if (tag_of(exc) == MRBBC_OBJ && ivar_defined(exc, "unraised")) {
     MV f = bool_value(0);
@@ -8153,8 +8167,9 @@ void mrbbc_raise_cause(const MV *first, long n, const MV *second, const MV *key,
   /* not reached: mrbbc_raise_call reads explicit_cause through raise_new */
 }
 
-/* A raise of class c with the String message msg: the exception object is made here, its message the String itself, so the
- * message keeps its encoding and all its bytes (the error record's copy is a NUL-terminated C string of at most 255). */
+/* A raise of class c with the String message msg, or nil for none: the exception object is made here, its message the
+ * String itself, so the message keeps its encoding and all its bytes (the error record's copy is a NUL-terminated C string
+ * of at most 255). */
 static void raise_with_message(MClass *c, const MV *msg) __attribute__((noreturn));
 static void raise_with_message(MClass *c, const MV *msg) {
   MV roots[2];
@@ -8163,7 +8178,7 @@ static void raise_with_message(MClass *c, const MV *msg) {
   rc_fput(&roots[1], *msg);
   set_obj(&roots[0], MRBBC_OBJ, obj_new(c));
   mrbbc_setiv(&roots[0], "mesg", &roots[1]);
-  raise_new(c->name, str_of(&roots[1])->p, &roots[0]);
+  raise_new(c->name, exc_message_cstr(&roots[0]), &roots[0]);
 }
 
 /* Class raises use the default exception protocol; custom construction and formatting hooks must not be skipped. */
@@ -8173,9 +8188,7 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
     /* a bare raise re-raises $! (the exception of the rescue clause that is running), else it is RuntimeError */
     errinfo_setup();
     if (tag_of(&errinfo_cur) == MRBBC_OBJ && exception_class(obj_of(&errinfo_cur)->cls)) {
-      MV message;
-      mrbbc_getiv(&message, &errinfo_cur, "mesg");
-      raise_record(obj_of(&errinfo_cur)->cls->name, tag_of(&message) == MRBBC_STR ? str_of(&message)->p : "", &errinfo_cur);
+      raise_record(obj_of(&errinfo_cur)->cls->name, exc_message_cstr(&errinfo_cur), &errinfo_cur);
     }
     mrbbc_raise("RuntimeError", "");
   }
@@ -8184,11 +8197,8 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
     raise_with_message(core_class("RuntimeError"), first);
   }
   /* raise of a rescued exception object (rescue => e; raise e): raised again with its class and its message */
-  if (tag_of(first) == MRBBC_OBJ && n == 1 && exception_class(obj_of(first)->cls)) {
-    MV message;
-    mrbbc_getiv(&message, first, "mesg");
-    raise_new(obj_of(first)->cls->name, tag_of(&message) == MRBBC_STR ? str_of(&message)->p : "", first);
-  }
+  if (tag_of(first) == MRBBC_OBJ && n == 1 && exception_class(obj_of(first)->cls))
+    raise_new(obj_of(first)->cls->name, exc_message_cstr(first), first);
   /* raise object, message: object.exception(message), a clone of the object carrying the message (the object keeps its own) */
   if (tag_of(first) == MRBBC_OBJ && n == 2 && exception_class(obj_of(first)->cls)) {
     MClass *c = obj_of(first)->cls;
@@ -8197,12 +8207,13 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
     if (find_chain(c, "exception", NULL, &buf) != NULL || find_chain(c, "to_s", NULL, &buf) != NULL ||
         find_chain(c, "message", NULL, &buf) != NULL)
       mrbbc_raise("NotImplementedError", "custom exception construction/formatting is not lowered yet");
-    if (tag_of(second) != MRBBC_STR) mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
+    if (tag_of(second) != MRBBC_STR && tag_of(second) != MRBBC_NIL)
+      mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
     mrbbc_gc_enter(&frame, r, 2);
     rc_fput(&r[0], *second);
     mrbbc_send0(&r[1], first, MRBBC_M_CLONE);
     mrbbc_setiv(&r[1], "mesg", &r[0]);
-    raise_new(c->name, str_of(&r[0])->p, &r[1]);
+    raise_new(c->name, exc_message_cstr(&r[1]), &r[1]);
   }
   if (tag_of(first) != MRBBC_CLS || cls_of(first)->is_module)
     mrbbc_raise("TypeError", "exception class/object expected");
@@ -8216,7 +8227,7 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
       /* raise Klass[, message] of a class with its own initialize (`def initialize(detail = "...") = super`): the instance
        * made by Klass.new([message]) through that initialize, raised with its message (the class's name without one).
        * r[1] is the instance and r[2] the message after it, as initialize's argument vector. */
-      MV r[4], message;
+      MV r[4];
       MrbbcGCFrame frame;
       int id;
       const long argc = n == 2 ? 1 : 0;
@@ -8226,14 +8237,15 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
       mrbbc_alloc(&r[1], first);
       id = mrbbc_find_init(&r[1], argc, 0);
       if (id >= 0) mrbbc_user_call(id, &r[3], &r[1], &r[0], argc);
-      mrbbc_getiv(&message, &r[1], "mesg");
-      raise_new(c->name, tag_of(&message) == MRBBC_STR ? str_of(&message)->p : c->name, &r[1]);
+      raise_new(c->name, exc_message_cstr(&r[1]), &r[1]);
     }
     if (n == 2 && tag_of(second) != MRBBC_STR && tag_of(second) != MRBBC_NIL)
       mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
-    /* without a message (raise Klass, raise Klass, nil) the message is the class's name, as Exception#to_s gives it */
-    if (n == 2 && tag_of(second) == MRBBC_STR) raise_with_message(c, second);
-    mrbbc_raise(c->name, c->name);
+    {
+      /* without a message (raise Klass, raise Klass, nil) the exception has none, as Klass.new's */
+      const MV none = nil_value();
+      raise_with_message(c, n == 2 ? second : &none);
+    }
   }
   {
     /* the instance is rooted in r (find_init allocates, and a collection in it must not free the instance); r[2] is the
@@ -8586,6 +8598,29 @@ static void struct_inspect(Buf *b, const MV *v) {
   buf_char(b, '>');
 }
 
+/* Exception#inspect, as CRuby 3.3's exc_inspect: of the exception's to_s (the program's when it has one), the class's
+ * name when that is empty, #<Class:"to_s"> (the String's inspect) when it has a newline, else #<Class: to_s> */
+static void exc_inspect(Buf *b, const MV *v) {
+  const char *cn = obj_of(v)->cls->name;
+  MV s = to_s_string(v);
+  int mark = gc_protect(&s);
+  if (str_of(&s)->len == 0) {
+    buf_str(b, cn);
+  } else {
+    buf_str(b, "#<");
+    buf_str(b, cn);
+    if (memchr(str_of(&s)->p, '\n', (size_t)str_of(&s)->len) != NULL) {
+      buf_char(b, ':');
+      inspect_value(b, &s);
+    } else {
+      buf_str(b, ": ");
+      buf_put(b, str_of(&s)->p, (size_t)str_of(&s)->len);
+    }
+    buf_char(b, '>');
+  }
+  gc_unprotect(mark);
+}
+
 /* Data#inspect (and to_s): #<data Name a=1, b="x"> (no name for a class no constant names yet) */
 /* mruby's Kernel#to_s of an object (mrb_any_to_s): #<Class:0x...> */
 static void obj_any_to_s(Buf *b, const MV *v) {
@@ -8744,6 +8779,10 @@ RT_SHARED void inspect_value(Buf *b, const MV *v) {
       }
       if (id < 0 && obj_of(v)->cls->is_data) {
         data_inspect(b, v);
+        break;
+      }
+      if (id < 0 && exception_class(obj_of(v)->cls)) {
+        exc_inspect(b, v);
         break;
       }
       if (id < 0) {
@@ -14226,8 +14265,7 @@ static void send0_full(MV *dst, const MV *recv, int m) {
           }
           if (id < 0 && exception_value(recv)) {
             /* Exception#to_s: the mesg, or the class's name without one */
-            mrbbc_getiv(&r, recv, "mesg");
-            if (tag_of(&r) == MRBBC_NIL) r = new_str_value(obj_of(recv)->cls->name, (long)strlen(obj_of(recv)->cls->name));
+            r = exc_message(recv);
             break;
           }
           if (id < 0) {
@@ -14291,14 +14329,9 @@ static void send0_full(MV *dst, const MV *recv, int m) {
       /* the mesg, else the class's name (raise Klass, Klass.new). A program's to_s is not called: CRuby's message calls it,
        * mruby's does not, and the lowering does not choose between them here */
       if (tag_of(recv) != MRBBC_OBJ) no_method("message", recv);
-      {
-        /* dst may be recv's own register: the class is read before the mesg replaces it (an initialize that never
-         * calls super leaves no mesg) */
-        const int exc = exception_value(recv);
-        const char *cn = obj_of(recv)->cls->name;
-        mrbbc_getiv(dst, recv, "mesg");
-        if (tag_of(dst) == MRBBC_NIL && exc) rc_fput(dst, new_str_value(cn, (long)strlen(cn)));
-      }
+      /* (an initialize that never calls super leaves no mesg) */
+      if (exception_value(recv)) rc_fput(dst, exc_message(recv));
+      else mrbbc_getiv(dst, recv, "mesg");
       return;
     case MRBBC_M_SIZE:
     case MRBBC_M_LENGTH:
@@ -24493,11 +24526,7 @@ void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw) {
   if ((strcmp(name, "message") == 0 || strcmp(name, "to_s") == 0) && !obj_of(&argv[0])->cls->is_data &&
       !obj_of(&argv[0])->cls->is_struct) {
     /* an exception's message: its mesg, or its class's name without one (CRuby's Exception#to_s) */
-    mrbbc_getiv(dst, &argv[0], "mesg");
-    if (tag_of(dst) == MRBBC_NIL) {
-      const char *cn = obj_of(&argv[0])->cls->name;
-      rc_fput(dst, new_str_value(cn, (long)strlen(cn)));
-    }
+    rc_fput(dst, exc_message(&argv[0]));
   } else if (strcmp(name, "to_h") == 0) {
     data_to_h(dst, &argv[0]);
   } else if (strcmp(name, "members") == 0) {
@@ -36014,17 +36043,17 @@ void mrbbc_core_more(MV *dst, const MV *recv, const MV *blk, const MV *args, lon
       /* Exception#exception: itself without an argument (or with itself); with a message, a clone whose message it is
        * (exc_exception) */
       if (tag_of(recv) == MRBBC_CLS && exception_class(cls_of(recv))) {
-        /* Klass.exception([message]) is Klass.new([message]): r[1] is the instance and r[2] the message after it, as
-         * initialize's argument vector (r[0] its block, none) */
-        MV r[4];
+        /* Klass.exception(*args) is Klass.new(*args): r[1] is the instance and r[2] on the arguments after it, as
+         * initialize's argument vector (r[0] its block, none; r[16] its result). The lowerer passes at most 14. */
+        MV r[17];
         MrbbcGCFrame frame;
+        long i;
         int id;
-        mrbbc_gc_enter(&frame, r, 4);
-        rc_fput(&r[0], nil_value());
-        rc_fput(&r[2], nargs != 0 ? args[0] : nil_value());
+        mrbbc_gc_enter(&frame, r, 17);
+        for (i = 0; i < nargs && i < 14; i++) rc_fput(&r[2 + i], args[i]);
         mrbbc_alloc(&r[1], recv);
         id = mrbbc_find_init(&r[1], nargs, 0);
-        if (id >= 0) mrbbc_user_call(id, &r[3], &r[1], &r[0], nargs);
+        if (id >= 0) mrbbc_user_call(id, &r[16], &r[1], &r[0], nargs);
         rc_fput(dst, r[1]);
         mrbbc_gc_leave(&frame);
         return;
@@ -36039,7 +36068,8 @@ void mrbbc_core_more(MV *dst, const MV *recv, const MV *blk, const MV *args, lon
         rc_fput(dst, *recv);
         return;
       }
-      if (tag_of(&args[0]) != MRBBC_STR) mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
+      if (tag_of(&args[0]) != MRBBC_STR && tag_of(&args[0]) != MRBBC_NIL)
+        mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
       {
         MV roots[2];
         MrbbcGCFrame frame;
@@ -36464,7 +36494,7 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
       arity_range(nargs, 0, 0);
       mrbbc_gc_enter(&frame, roots, 2);
       mrbbc_core_more(&roots[0], recv, blk, args, 0, MRBBC_CM_BACKTRACE);
-      mrbbc_getiv(&roots[1], recv, "mesg");
+      rc_fput(&roots[1], exc_message(recv));
       if (tag_of(&roots[0]) == MRBBC_ARY && ary_of(&roots[0])->len > 0 && tag_of(&ary_of(&roots[0])->items[0]) == MRBBC_STR) {
         const MStr *l = str_of(&ary_of(&roots[0])->items[0]);
         buf_put(&o, l->p, (size_t)l->len);

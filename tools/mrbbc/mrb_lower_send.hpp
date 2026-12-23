@@ -851,11 +851,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
          n != 1 && name == "concat" ? kXConcat : n != 2 && name == "insert" ? kXInsert :
          name == "product" ? kXProduct : n == 0 && name == "reverse!" ? kXReverseBang : -1)
       : (!has_blk && k == 0 && (n == 1 || n == 2) && name == "step") ? kXStep : -1;
-  // Exception#backtrace and exception (of no argument or a message), reverse_each without a block, clamp(min, max) and
+  // Exception#backtrace and exception (of no argument or a message; a class's takes what its initialize does, so the
+  // runtime checks the count by receiver), reverse_each without a block, clamp(min, max) and
   // clamp(range), truncate(digits), and select!, keep_if and filter! with a block (mrbbc_core_more); a block given to the
   // blockless ones is ignored, as mruby's do
   const int core_more = (k == 0)
-      ? (!has_blk && n == 0 && name == "backtrace" ? kCmBacktrace : !has_blk && n <= 1 && name == "exception" ? kCmException :
+      ? (!has_blk && n == 0 && name == "backtrace" ? kCmBacktrace : !has_blk && n <= 14 && name == "exception" ? kCmException :
          !has_blk && n == 0 && name == "reverse_each" ? kCmReverseEach :
          !has_blk && (n == 1 || n == 2) && name == "clamp" ? kCmClamp : !has_blk && n == 1 && name == "truncate" ? kCmTruncate :
          // (a splat of arguments, `select!(*args, &block)`: the runtime raises ArgumentError for a non-empty Array)

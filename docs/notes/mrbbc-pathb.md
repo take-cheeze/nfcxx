@@ -1244,9 +1244,9 @@ return). EXCEPT, RESCUE and RAISEIF read the recorded error; the uncaught protoc
 unchanged when no handler is active. See "Nested rescue" for several handlers.
 
 An exception object is an instance of its class with the message in a hidden ivar: `e.message` is the String, or the class
-name when there is none. `Klass.new`, `Klass.new(nil)` and `Klass.exception` (the class
-method, which is `new` of no argument or one) store the class name as the message, so `Klass.new == Klass.new("Klass")` is
-true here (CRuby keeps nil and gives false). `==` of two exceptions is CRuby's: the same object, or the same class, message
+name when there is none. `Klass.new`, `Klass.new(nil)`, `Klass.exception` (the class
+method, which is `new` of the same arguments) and `raise Klass` keep no message (nil), so `Klass.new == Klass.new("Klass")`
+is false, as CRuby's. `==` of two exceptions is CRuby's: the same object, or the same class, message
 and backtrace (nil for both until raised; a program's own `==` dispatches first); `eql?` and `hash` stay identity.
 The core exception classes (StandardError, ArgumentError, NoMethodError, ...) are made on first use
 and kept outside the class registry, so `class ArgumentError` still refuses. `raise` of an exception object re-raises it.
@@ -1332,8 +1332,9 @@ target). CRuby 4.0.6 gave the same text for the targets UTF-16LE, EUC-JP and US-
 `tests/bc2cpp/mrbbc_rescue.rb` compares four methods of one rescue clause (a rescued error, a return inside the region, a
 value from a local, an error no clause lists) with CRuby, in the three layouts with default/stress GC. The response-file and driver-options worlds run natively (their run scripts' `SCRIPT_WORLD_BACKEND=mrbbc`
 branch, 16 and 54 cases), and both are in `worlds-mrbbc.list`. An `ensure` is lowered (see "Ensure jumps",
-"Ensure with rescues" and "Several ensures"), and so is a `retry` inside a block. Not done: exception `inspect` (it is
-the default `#<Foo:0x...>`, not `#<Foo: message>`),
+"Ensure with rescues" and "Several ensures"), and so is a `retry` inside a block. An exception's `inspect` is CRuby 3.3's:
+`#<Foo: message>` of its `to_s`, `Foo` alone when that is empty, and `#<Foo:"a\nb">` when it has a newline (a program's
+own `inspect` dispatches first). Not done:
 backtraces beyond `Exception#backtrace`'s stand-in (see "Mruby core builtins of the Discourse census"), the `Exception` API
 beyond `message`, `backtrace`, `exception`, `cause`, `set_backtrace`, `backtrace_locations` and `full_message`, and Struct
 beyond the above: `[]`, `[]=`, `each`, `each_pair`, `size`, `values`, `values_at`, `dig`, `select` and `to_h` with a block
@@ -4509,10 +4510,12 @@ other receiver is NoMethodError at run time, as with every builtin here; a name 
 - `Exception#backtrace`: an Array of Strings, or nil for an exception from `new` that was not raised yet. The runtime
   keeps no source locations, so a raised exception's Array has one String, the program's
   name: the stand-in for "file:line" that an uncaught error prints too (a deviation, below).
-- `Exception#exception`: the exception itself without an argument or with itself; with a String message, a clone of it
+- `Exception#exception`: the exception itself without an argument or with itself; with a String message or nil, a clone of it
   (its instance variables, and so its backtrace) with that message, as CRuby's `exc_exception` (the pinned mruby's clone has
   no backtrace). A class receiver (`ArgumentError.exception`, `Klass.exception("msg")`) is `new` of the same arguments,
-  through the class's own `initialize` when it has one (tests/mrbbc/lower/exception_class_exception.rb).
+  through the class's own `initialize` when it has one (tests/mrbbc/lower/exception_class_exception.rb), of up to 14
+  positional arguments; a splat or keywords at the call are not lowered. An instance's `exception` of two or more is
+  ArgumentError, as CRuby's.
 - `reverse_each` without a block, of an Array or a Hash: an Array of the elements (a Hash's `[key, value]` pairs) from the
   last to the first, which the chained call takes (`versions.reverse_each.detect { ... }`), as the other blockless
   iterators here give the Enumerator's `to_a`; a Range's raises NotImplementedError.

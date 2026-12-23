@@ -99,6 +99,9 @@ struct_deconstruct_keys is CRuby's value (the pinned mruby has no Struct).
 struct_init_super is CRuby's value (the pinned mruby has no Struct).
 exception_new and exception_new_nil_message are CRuby's value (an exception made with nil reports its class name);
 exception_equal and exception_class_exception are CRuby's run.
+exception_class_exception_args and exception_class_exception_args_own are CRuby's run.
+exception_inspect is CRuby 3.3's value (the pinned mruby's Exception#inspect is `message (Class)`; a message with a newline prints as the String's inspect, as the reference CRuby 3.3.6 does).
+exception_nil_message_equal is CRuby's value (the pinned mruby's Exception has no `==` of class, message and backtrace).
 hash_inspect_recursive is CRuby's value (Integer keys and no spaces, so the text does not depend on the Hash#inspect form).
 instance_methods_def_only is CRuby's value (the lists are sorted: CRuby's order is its method table's, not the definition order).
 method_name_at_runtime and respond_to_literal_names are CRuby's value (the pinned mruby counts a private method in `respond_to?` and has no `instance_method`).
