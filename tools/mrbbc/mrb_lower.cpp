@@ -36,6 +36,7 @@
 // runtime. The opcodes not handled here are refused by name, as the other producers refuse them.
 #include "mrb_lower.hpp"
 #include "mrb_gems.hpp"
+#include "../common/pathb_text.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -2346,28 +2347,9 @@ bool bigint_value(const mrb::Pool &k, std::int64_t &out) {
   return true;
 }
 
-// The bytes of a string in the IR text form the emitter reads: printable ASCII as it is, \" and \\, and any other byte
-// as three octal digits (the emitter's read_string takes exactly those escapes).
-std::string ir_bytes(const std::string &s) {
-  std::string out;
-  for (unsigned char ch : s) {
-    if (ch == '"' || ch == '\\') {
-      out += '\\';
-      out += static_cast<char>(ch);
-    } else if (ch >= 0x20 && ch < 0x7f) {
-      out += static_cast<char>(ch);
-    } else {
-      char buf[8];
-      std::snprintf(buf, sizeof buf, "\\%03o", static_cast<unsigned>(ch));
-      out += buf;
-    }
-  }
-  return out;
-}
-
 // A data item holding the bytes of s and a NUL: (data "NAME" (const (array N (const char))) (string "...")).
 void add_data(Shared &sh, const std::string &name, const std::string &bytes) {
-  sh.data << "(data \"" << name << "\" (const (array " << bytes.size() + 1 << " (const char))) (string \"" << ir_bytes(bytes)
+  sh.data << "(data \"" << name << "\" (const (array " << bytes.size() + 1 << " (const char))) (string \"" << pathb_text::ir_escape(bytes)
           << "\\000\"))\n";
 }
 
@@ -2409,7 +2391,7 @@ std::string sym_id_register(Shared &sh, const std::string &name) {
 }
 
 // A name argument of a call that has a *_i form (sym_fn): the address of its string, or under --sym-ids its index into
-// mrbbc_symtab. The index is a marker here (\001 never appears in IR text, ir_bytes escapes it); number_sym_ids renumbers
+// mrbbc_symtab. The index is a marker here (\001 never appears in IR text, ir_escape escapes it); number_sym_ids renumbers
 // the markers by use count, so the most used names get the smallest indexes (a 16-bit Thumb movs below 256).
 std::string sym_arg(Shared &sh, const std::string &name) {
   if (g_strip_symtab) {
