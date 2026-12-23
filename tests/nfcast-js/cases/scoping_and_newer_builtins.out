@@ -1,0 +1,35 @@
+undefined
+function 1
+undefined
+function
+number
+c
+function
+ReferenceError
+ReferenceError
+1,1,1 1,2,2 1
+7 5 3
+function
+TypeError
+function f(a, b) { return a + b; }
+class A { m() {} } (a) => a * 2
+get x() { return 1; } function max() { [native code] }
+function anonymous(a,b|) {|return a|}
+4
+{"b":2}
+{"a":1,"b":[1,{"a":2}]}
+{
+ "a": 2,
+ "b": "1970-01-01T00:00:00.000Z",
+ "c": [
+  null,
+  null
+ ]
+}
+TypeError
+1,2,3,4 3 2,3 1,2,4
+true true true
+7 function 
+false 65533 true
+2
+next undefined,next b,return c r true

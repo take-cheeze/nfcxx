@@ -1,0 +1,2177 @@
+// nfcast-js: the lexer and the recursive-descent parser (docs/notes/nfcast-js.md). No exceptions: the first syntax error is
+// recorded in the Ast and the token stream jumps to its end, so every loop in the parser stops.
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+
+#include "nfcast_js_ast.hpp"
+#include "nfcast_js_impl.hpp"
+
+namespace nfcast {
+namespace js {
+
+namespace {
+
+enum TK { TK_EOF, TK_NUM, TK_STR, TK_TEMPLATE, TK_ID, TK_PUNCT, TK_REGEX };
+
+struct Token {
+  TK t = TK_EOF;
+  int line = 0;
+  int pos = -1, end = -1;  // bytes in the source
+  bool nl = false;  // a line terminator came before this token
+  bool escaped = false;  // TK_ID written with a \u escape (never a keyword), TK_STR with any escape
+  bool big = false;      // TK_NUM: a BigInt literal, its digits (with any 0x / 0o / 0b prefix) in text
+  bool legacy = false;   // a legacy octal number (017, 08) or a string with an octal escape: not in strict code
+  std::string text;  // TK_ID: the name (UTF-8); TK_PUNCT: the punctuator; TK_REGEX: the flags
+  std::u16string str;  // TK_STR: the value; TK_REGEX: the pattern
+  double num = 0;
+  std::vector<std::u16string> strs;                // TK_TEMPLATE: the text parts
+  std::vector<std::u16string> raws;                // TK_TEMPLATE: the same as written (for a tag)
+  std::vector<std::pair<std::string, int>> exprs;  // TK_TEMPLATE: each substitution's source and line
+};
+
+static void push_cp(std::u16string& s, std::uint32_t cp) {
+  if (cp >= 0x10000) {
+    cp -= 0x10000;
+    s.push_back(static_cast<char16_t>(0xd800 + (cp >> 10)));
+    s.push_back(static_cast<char16_t>(0xdc00 + (cp & 0x3ff)));
+  } else {
+    s.push_back(static_cast<char16_t>(cp));
+  }
+}
+
+struct Lexer {
+  bool module = false;  // module code has no HTML-like comments
+  std::string_view src;
+  std::size_t i = 0;
+  int line = 1;
+  std::vector<Token> toks;
+  std::string err;
+  int err_line = 0;
+  bool legacy_escape = false;  // the last escape() read a legacy octal escape
+
+  void fail(const std::string& m) {
+    if (err.empty()) {
+      err = m;
+      err_line = line;
+    }
+    i = src.size();
+  }
+  char at(std::size_t k) const { return k < src.size() ? src[k] : '\0'; }
+  static bool id_start(unsigned char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 0x80; }
+  static bool id_part(unsigned char c) { return id_start(c) || (c >= '0' && c <= '9'); }
+  // The code point of the UTF-8 sequence at K (LEN: its bytes); 0 for a broken one.
+  std::uint32_t cp_at(std::size_t k, int& len) const {
+    unsigned char c = src[k];
+    len = c < 0x80 ? 1 : (c & 0xe0) == 0xc0 ? 2 : (c & 0xf0) == 0xe0 ? 3 : (c & 0xf8) == 0xf0 ? 4 : 1;
+    if (len == 1 || k + len > src.size()) return c < 0x80 ? c : 0;
+    std::uint32_t cp = c & (len == 2 ? 0x1f : len == 3 ? 0x0f : 0x07);
+    for (int q = 1; q < len; q++) cp = (cp << 6) | (static_cast<unsigned char>(src[k + q]) & 0x3f);
+    return cp;
+  }
+  static bool is_space_cp(std::uint32_t c) { return c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff; }
+  static bool is_line_cp(std::uint32_t c) { return c == 0x2028 || c == 0x2029; }
+  // A non-ASCII byte at K starts a character of an identifier (not white space, a line terminator or U+180E).
+  bool id_cp(std::size_t k) const {
+    if (static_cast<unsigned char>(src[k]) < 0x80) return true;
+    int len;
+    std::uint32_t c = cp_at(k, len);
+    return !is_space_cp(c) && !is_line_cp(c) && c != 0x180e;
+  }
+  static int hexv(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
+
+  bool regex_allowed() const {
+    if (toks.empty()) return true;
+    const Token& p = toks.back();
+    switch (p.t) {
+      case TK_NUM:
+      case TK_STR:
+      case TK_TEMPLATE:
+      case TK_REGEX: return false;
+      case TK_ID: {
+        static const char* const kw[] = {"return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case", "do", "else"};
+        for (const char* k : kw)
+          if (p.text == k) return true;
+        return false;
+      }
+      default: return p.text != ")" && p.text != "]";
+    }
+  }
+
+  // One escape sequence after the backslash at I; appends to OUT.
+  void escape(std::u16string& out) {
+    char c = at(i++);
+    switch (c) {
+      case 'n': out.push_back('\n'); break;
+      case 't': out.push_back('\t'); break;
+      case 'r': out.push_back('\r'); break;
+      case 'b': out.push_back('\b'); break;
+      case 'f': out.push_back('\f'); break;
+      case 'v': out.push_back('\v'); break;
+      case '0': case '1': case '2': case '3': case '4': case '5': case '6': case '7': {
+        if (c == '0' && !(at(i) >= '0' && at(i) <= '9')) {
+          out.push_back(0);
+          break;
+        }
+        legacy_escape = true;  // Annex B: up to three octal digits, at most 255
+        int v = c - '0';
+        for (int k = 0; k < 2 && at(i) >= '0' && at(i) <= '7' && v * 8 + (at(i) - '0') <= 255; k++) v = v * 8 + (src[i++] - '0');
+        out.push_back(static_cast<char16_t>(v));
+        break;
+      }
+      case '8': case '9':
+        legacy_escape = true;
+        out.push_back(c);
+        break;
+      case '\r':
+        if (at(i) == '\n') i++;
+        line++;
+        break;
+      case '\n': line++; break;
+      case 'x': {
+        int a = hexv(at(i)), b = hexv(at(i + 1));
+        if (a < 0 || b < 0) return fail("Invalid hexadecimal escape sequence");
+        out.push_back(static_cast<char16_t>(a * 16 + b));
+        i += 2;
+        break;
+      }
+      case 'u': {
+        std::uint32_t cp = 0;
+        if (at(i) == '{') {
+          i++;
+          while (at(i) != '}') {
+            int h = hexv(at(i++));
+            if (h < 0 || cp > 0x10ffff) return fail("Invalid Unicode escape sequence");
+            cp = cp * 16 + h;
+          }
+          i++;
+          push_cp(out, cp);
+        } else {
+          for (int k = 0; k < 4; k++) {
+            int h = hexv(at(i++));
+            if (h < 0) return fail("Invalid Unicode escape sequence");
+            cp = cp * 16 + h;
+          }
+          out.push_back(static_cast<char16_t>(cp));
+        }
+        break;
+      }
+      default: {
+        // Any other character stands for itself (a UTF-8 sequence is copied whole).
+        std::size_t b = i - 1, e = i;
+        while (e < src.size() && (static_cast<unsigned char>(src[e]) & 0xc0) == 0x80) e++;
+        out += utf8_to_utf16(src.substr(b, e - b));
+        i = e;
+      }
+    }
+  }
+
+  // The end of a `${ ... }` substitution starting at I (just past the `{`): the index of the matching `}`.
+  std::size_t skip_substitution() {
+    int depth = 0;
+    std::size_t k = i;
+    while (k < src.size()) {
+      char c = src[k];
+      if (c == '\'' || c == '"') {
+        k++;
+        while (k < src.size() && src[k] != c) k += src[k] == '\\' ? 2 : 1;
+        k++;
+      } else if (c == '`') {
+        k++;
+        while (k < src.size() && src[k] != '`') {
+          if (src[k] == '\\') {
+            k += 2;
+          } else if (src[k] == '$' && at(k + 1) == '{') {
+            std::size_t save = i;
+            i = k + 2;
+            k = skip_substitution() + 1;
+            i = save;
+          } else {
+            k++;
+          }
+        }
+        k++;
+      } else if (c == '/' && at(k + 1) == '/') {
+        while (k < src.size() && src[k] != '\n') k++;
+      } else if (c == '/' && at(k + 1) == '*') {
+        k += 2;
+        while (k < src.size() && !(src[k] == '*' && at(k + 1) == '/')) k++;
+        k += 2;
+      } else if (c == '{') {
+        depth++, k++;
+      } else if (c == '}') {
+        if (depth-- == 0) return k;
+        k++;
+      } else {
+        k++;
+      }
+    }
+    fail("Unterminated template literal");
+    return src.size();
+  }
+
+  void number(Token& t) {
+    std::size_t b = i;
+    if (src[i] == '0' && (at(i + 1) == 'x' || at(i + 1) == 'X' || at(i + 1) == 'o' || at(i + 1) == 'O' || at(i + 1) == 'b' || at(i + 1) == 'B')) {
+      int radix = at(i + 1) == 'x' || at(i + 1) == 'X' ? 16 : at(i + 1) == 'o' || at(i + 1) == 'O' ? 8 : 2;
+      i += 2;
+      double v = 0;
+      std::size_t digits = 0;
+      for (;; i++) {
+        if (at(i) == '_') continue;
+        int h = hexv(at(i));
+        if (h < 0 || h >= radix) break;
+        v = v * radix + h;
+        digits++;
+      }
+      if (!digits) return fail("Invalid number");
+      t.num = v;
+    } else {
+      std::string s;
+      auto digits = [&] {
+        while ((at(i) >= '0' && at(i) <= '9') || at(i) == '_') {
+          if (src[i] != '_') s.push_back(src[i]);
+          i++;
+        }
+      };
+      digits();
+      if (at(i) == '.') {
+        s.push_back('.');
+        i++;
+        digits();
+      }
+      if (at(i) == 'e' || at(i) == 'E') {
+        std::size_t save = i;
+        std::string exp = "e";
+        i++;
+        if (at(i) == '+' || at(i) == '-') exp.push_back(src[i++]);
+        if (at(i) >= '0' && at(i) <= '9') {
+          s += exp;
+          digits();
+        } else {
+          i = save;
+        }
+      }
+      bool octal = s.size() > 1 && s[0] == '0' && s.find_first_not_of("01234567") == std::string::npos;  // legacy 017
+      t.num = octal ? static_cast<double>(strtoull(s.c_str(), nullptr, 8)) : strtod(s.c_str(), nullptr);
+      t.legacy = s.size() > 1 && s[0] == '0' && s[1] >= '0' && s[1] <= '9';
+    }
+    if (at(i) == 'n') {
+      std::string digits;
+      for (std::size_t q = b; q < i; q++)
+        if (src[q] != '_') digits.push_back(src[q]);
+      bool prefix = digits.size() > 1 && digits[0] == '0' && !(digits[1] >= '0' && digits[1] <= '9');
+      if (digits.find_first_of(prefix ? "." : ".eE") != std::string::npos || (!prefix && digits.size() > 1 && digits[0] == '0')) return fail("Invalid BigInt literal");
+      t.big = true;
+      t.text = digits;
+      i++;
+    }
+    if (id_start(static_cast<unsigned char>(at(i)))) return fail("Identifier directly after number");
+    // A numeric separator stands between two digits, and not in a number with a leading zero.
+    std::string_view raw = src.substr(b, i - b);
+    bool hex = raw.size() > 1 && (raw[1] == 'x' || raw[1] == 'X');
+    bool prefixed = raw.size() > 1 && raw[0] == '0' && !(raw[1] >= '0' && raw[1] <= '9') && raw[1] != '.' && raw[1] != '_' && raw[1] != 'e' && raw[1] != 'E';
+    for (std::size_t k = 0; k < raw.size(); k++) {
+      if (raw[k] != '_') continue;
+      auto digit = [&](char ch) { return (ch >= '0' && ch <= '9') || (hex && hexv(ch) >= 0); };
+      bool ok = k > 0 && k + 1 < raw.size() && digit(raw[k - 1]) && digit(raw[k + 1]) && !(prefixed && k == 2) && !(raw[0] == '0' && !prefixed && raw.size() > 1 && raw[1] != '.');
+      if (!ok) return fail("Numeric separators are not allowed here");
+    }
+  }
+
+  void run() {
+    static const char* const puncts[] = {">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "?\?=", "=>", "==", "!=",
+                                         "<=",   ">=",  "&&",  "||",  "??",  "?.",  "++",  "--",  "+=",  "-=",  "*=",   "/=", "%=", "&=",
+                                         "|=",   "^=",  "<<",  ">>",  "**",  "{",   "}",   "(",   ")",   "[",   "]",    ";",  ",",  "<",
+                                         ">",    "+",   "-",   "*",   "/",   "%",   "&",   "|",   "^",   "!",   "~",    "?",  ":",  "=",
+                                         "."};
+    bool nl = false;
+    while (i < src.size()) {
+      unsigned char c = src[i];
+      if (c == '\n') {
+        line++, nl = true, i++;
+        continue;
+      }
+      if (c == ' ' || c == '\t' || c == '\v' || c == '\f') {
+        i++;
+        continue;
+      }
+      if (c == '\r') {
+        if (at(i + 1) != '\n') line++;
+        nl = true, i++;
+        continue;
+      }
+      if (c >= 0x80) {  // Unicode white space and line terminators
+        int len;
+        std::uint32_t cp = cp_at(i, len);
+        if (is_space_cp(cp) || is_line_cp(cp)) {
+          if (is_line_cp(cp)) line++, nl = true;
+          i += len;
+          continue;
+        }
+        if (cp == 0x180e || cp == 0) return fail("Invalid or unexpected token");
+      }
+      if ((c == '/' && at(i + 1) == '/') || (!module && ((c == '<' && src.compare(i, 4, "<!--") == 0) || (c == '-' && src.compare(i, 3, "-->") == 0 && (nl || toks.empty()))))) {
+        // Annex B: <!-- and a line-leading --> start comments too. The comment ends at any line terminator.
+        while (i < src.size() && src[i] != '\n' && src[i] != '\r' && !(static_cast<unsigned char>(src[i]) == 0xe2 && src.compare(i, 2, "\xe2\x80") == 0 && (static_cast<unsigned char>(at(i + 2)) | 1) == 0xa9)) i++;
+        continue;
+      }
+      if (c == '/' && at(i + 1) == '*') {
+        i += 2;
+        while (i < src.size() && !(src[i] == '*' && at(i + 1) == '/')) {
+          if (src[i] == '\n' || src[i] == '\r' || (static_cast<unsigned char>(src[i]) == 0xe2 && src.compare(i, 2, "\xe2\x80") == 0 && (static_cast<unsigned char>(at(i + 2)) | 1) == 0xa9)) nl = true;
+          if (src[i] == '\n') line++;
+          i++;
+        }
+        if (i >= src.size()) return fail("Unterminated comment");
+        i += 2;
+        continue;
+      }
+      if (c == '#' && i == 0 && at(1) == '!') {  // a hashbang line
+        while (i < src.size() && src[i] != '\n') i++;
+        continue;
+      }
+      Token t;
+      t.line = line;
+      t.pos = static_cast<int>(i);
+      t.nl = nl;
+      nl = false;
+      if ((c >= '0' && c <= '9') || (c == '.' && at(i + 1) >= '0' && at(i + 1) <= '9')) {
+        t.t = TK_NUM;
+        number(t);
+      } else if (id_start(c) || c == '\\' || (c == '#' && (id_start(static_cast<unsigned char>(at(i + 1))) || at(i + 1) == '\\'))) {
+        t.t = TK_ID;
+        if (c == '#') t.text.push_back(src[i++]);
+        while (i < src.size() && ((id_part(static_cast<unsigned char>(src[i])) && id_cp(i)) || src[i] == '\\')) {
+          if (src[i] == '\\') {
+            if (at(i + 1) != 'u') return fail("Invalid Unicode escape sequence");
+            i++;
+            std::u16string one;
+            escape(one);
+            if (!err.empty()) return;
+            {
+              char16_t ch = one.empty() ? 0 : one[0];
+              bool first = t.text.empty() || t.text == "#";
+              bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || ch == '$' || (!first && ch >= '0' && ch <= '9') ||
+                        (ch >= 0x80 && !is_space_cp(ch) && !is_line_cp(ch) && ch != 0x180e && ch != 0xd7 && ch != 0xf7);
+              if (!ok) return fail("Invalid Unicode escape sequence in an identifier");
+            }
+            t.text += utf16_to_utf8(one);
+            t.escaped = true;
+            continue;
+          }
+          t.text.push_back(src[i++]);
+        }
+      } else if (c == '"' || c == '\'') {
+        t.t = TK_STR;
+        i++;
+        std::size_t b = i;
+        for (;;) {
+          if (i >= src.size() || src[i] == '\n') return fail("Unterminated string");
+          if (src[i] == static_cast<char>(c)) break;
+          if (src[i] == '\\') {
+            t.str += utf8_to_utf16(src.substr(b, i - b));
+            i++;
+            legacy_escape = false;
+            escape(t.str);
+            t.legacy |= legacy_escape;
+            t.escaped = true;
+            b = i;
+          } else {
+            i++;
+          }
+        }
+        t.str += utf8_to_utf16(src.substr(b, i - b));
+        i++;
+      } else if (c == '`') {
+        t.t = TK_TEMPLATE;
+        i++;
+        std::u16string cur;
+        std::size_t b = i, raw0 = i;
+        auto raw = [&](std::size_t end) {
+          std::u16string r = utf8_to_utf16(src.substr(raw0, end - raw0));
+          for (std::size_t k = 0; k < r.size(); k++)  // CR LF and CR read as LF in the raw text too
+            if (r[k] == '\r') {
+              if (k + 1 < r.size() && r[k + 1] == '\n') r.erase(k, 1);
+              else r[k] = '\n';
+            }
+          t.raws.push_back(r);
+        };
+        for (;;) {
+          if (i >= src.size()) return fail("Unterminated template literal");
+          char d = src[i];
+          if (d == '`') break;
+          if (d == '\\') {
+            cur += utf8_to_utf16(src.substr(b, i - b));
+            i++;
+            legacy_escape = false;
+            escape(cur);
+            if (legacy_escape) return fail("Octal escape sequences are not allowed in template strings");
+            b = i;
+          } else if (d == '$' && at(i + 1) == '{') {
+            cur += utf8_to_utf16(src.substr(b, i - b));
+            t.strs.push_back(cur);
+            raw(i);
+            cur.clear();
+            i += 2;
+            std::size_t e = skip_substitution();
+            t.exprs.push_back({std::string(src.substr(i, e > i ? e - i : 0)), line});
+            for (std::size_t k = i; k < e && k < src.size(); k++)
+              if (src[k] == '\n') line++;
+            i = e + 1;
+            b = raw0 = i;
+          } else {
+            if (d == '\n') line++;
+            i++;
+          }
+        }
+        cur += utf8_to_utf16(src.substr(b, i - b));
+        t.strs.push_back(cur);
+        raw(i);
+        i++;
+      } else if (c == '/' && regex_allowed()) {
+        t.t = TK_REGEX;
+        i++;
+        std::size_t b = i;
+        bool in_class = false;
+        for (;;) {
+          if (i >= src.size() || src[i] == '\n' || src[i] == '\r' || (static_cast<unsigned char>(src[i]) == 0xe2 && src.compare(i, 2, "\xe2\x80") == 0 && (static_cast<unsigned char>(at(i + 2)) | 1) == 0xa9))
+            return fail("Unterminated regular expression");
+          if (src[i] == '\\') {
+            i += 2;
+            continue;
+          }
+          if (src[i] == '[') in_class = true;
+          else if (src[i] == ']') in_class = false;
+          else if (src[i] == '/' && !in_class) break;
+          i++;
+        }
+        t.str = utf8_to_utf16(src.substr(b, i - b));
+        i++;
+        while (i < src.size() && id_part(static_cast<unsigned char>(src[i])) && id_cp(i)) t.text.push_back(src[i++]);
+      } else {
+        t.t = TK_PUNCT;
+        for (const char* p : puncts) {
+          std::size_t n = strlen(p);
+          if (src.compare(i, n, p) == 0) {
+            if (n == 2 && p[0] == '?' && p[1] == '.' && at(i + 2) >= '0' && at(i + 2) <= '9') continue;  // a ? .5 : b
+            t.text = p;
+            break;
+          }
+        }
+        if (t.text.empty()) return fail(std::string("Invalid or unexpected token '") + static_cast<char>(c) + "'");
+        i += t.text.size();
+      }
+      if (!err.empty()) return;
+      t.end = static_cast<int>(i);
+      toks.push_back(std::move(t));
+    }
+    Token eof;
+    eof.line = line;
+    eof.nl = true;
+    toks.push_back(eof);
+  }
+};
+
+struct Parser {
+  Ast& ast;
+  std::vector<Token> toks;
+  std::size_t p = 0;
+  int depth = 0;
+  bool no_in = false;  // inside a for statement's head: `in` is not an operator
+  int ctx = 0;         // FF_GENERATOR: `yield` is an operator here; FF_ASYNC: `await` is
+  bool strict = false;
+  bool module = false;        // parsing a module
+  int arrow_depth = 0;        // with fn_depth 0: whether an await is the module's own
+  int fn_depth = 0;           // inside a function that is not an arrow: new.target is allowed
+  bool in_params = false;     // a generator's or async function's parameters: no yield / await expressions
+  bool no_arguments = false;  // a class field initializer or static block: `arguments` is not allowed
+  bool super_prop = false, super_call = false;  // where super.x and super() are allowed
+
+  Parser(Ast& a, std::vector<Token> t) : ast(a), toks(std::move(t)) {}
+
+  Token& tok() { return toks[p]; }
+  Token& peek(std::size_t n = 1) { return toks[p + n < toks.size() ? p + n : toks.size() - 1]; }
+  bool eof() { return tok().t == TK_EOF; }
+  void next() {
+    if (p + 1 < toks.size()) p++;
+  }
+  bool is(const char* punct) { return tok().t == TK_PUNCT && tok().text == punct; }
+  bool is_kw(const char* kw) { return tok().t == TK_ID && !tok().escaped && tok().text == kw; }
+  bool peek_is(const char* punct, std::size_t n = 1) { return peek(n).t == TK_PUNCT && peek(n).text == punct; }
+  bool eat(const char* punct) {
+    if (!is(punct)) return false;
+    next();
+    return true;
+  }
+  bool eat_kw(const char* kw) {
+    if (!is_kw(kw)) return false;
+    next();
+    return true;
+  }
+  void fail(const std::string& m) {
+    if (ast.error.empty()) {
+      ast.error = m;
+      ast.error_line = tok().line;
+    }
+    p = toks.size() - 1;
+  }
+  bool failed() { return !ast.error.empty(); }
+  std::string describe() {
+    Token& t = tok();
+    switch (t.t) {
+      case TK_EOF: return "end of input";
+      case TK_NUM: return "number";
+      case TK_STR: return "string";
+      case TK_TEMPLATE: return "template string";
+      case TK_REGEX: return "regular expression";
+      default: return "token '" + t.text + "'";
+    }
+  }
+  void unexpected() { fail("Unexpected " + describe()); }
+  void expect(const char* punct) {
+    if (!eat(punct)) fail("Unexpected " + describe() + ", expected '" + punct + "'");
+  }
+  // A list goes on: not at its closing punctuator, the end of input or an error.
+  bool more(const char* close) { return !failed() && !eof() && !is(close); }
+  Node* mk(NodeType t, int line = -1) {
+    ast.nodes.emplace_back(new Node);
+    Node* n = ast.nodes.back().get();
+    n->t = t;
+    n->line = line < 0 ? tok().line : line;
+    return n;
+  }
+  Node* ident(const std::string& name, int line) {
+    Node* n = mk(N_IDENT, line);
+    n->s = utf8_to_utf16(name);
+    return n;
+  }
+  struct Depth {
+    Parser& P;
+    explicit Depth(Parser& p) : P(p) {
+      if (++P.depth > 400) P.fail("Too much nesting");
+    }
+    ~Depth() { P.depth--; }
+  };
+
+  static bool strict_reserved(const std::string& s) {
+    static const char* const kw[] = {"implements", "interface", "let", "package", "private", "protected", "public", "static", "yield"};
+    for (const char* k : kw)
+      if (s == k) return true;
+    return false;
+  }
+
+  // The names a binding target (an identifier or a pattern) binds.
+  static void bound_names(Node* t, std::vector<std::u16string>& out) {
+    if (!t) return;
+    switch (t->t) {
+      case N_IDENT: out.push_back(t->s); break;
+      case N_ASSIGN:
+      case N_SPREAD: bound_names(t->a, out); break;
+      case N_ARRAY:
+        for (Node* e : t->k) bound_names(e, out);
+        break;
+      case N_OBJECT:
+        for (Node* pr : t->k) bound_names(pr->b, out);
+        break;
+      default: break;
+    }
+  }
+
+  // The tokens from Q start a directive prologue with "use strict" (Q: just past a function body's `{`, or 0).
+  bool use_strict_ahead(std::size_t q) {
+    for (; q < toks.size() && toks[q].t == TK_STR; q++) {
+      const Token& n = toks[q + 1 < toks.size() ? q + 1 : q];
+      bool ends = n.t == TK_EOF || n.nl || (n.t == TK_PUNCT && (n.text == ";" || n.text == "}"));
+      if (!ends) return false;
+      if (toks[q].str == u"use strict" && !toks[q].escaped) return true;
+      if (n.t == TK_PUNCT && n.text == ";") q++;
+    }
+    return false;
+  }
+
+  // Checks a name about to be bound or referenced against what the context reserves.
+  void check_name(const std::string& w, bool binding) {
+    if (module && w == "await") fail("'await' is reserved in a module");
+    if (strict && (strict_reserved(w) || (binding && (w == "eval" || w == "arguments")))) fail("Unexpected strict mode reserved word or eval / arguments '" + w + "'");
+    else if ((ctx & FF_GENERATOR) && w == "yield") fail("'yield' is reserved inside a generator");
+    else if ((ctx & FF_ASYNC) && w == "await") fail("'await' is reserved inside an async function");
+    else if (no_arguments && w == "arguments" && !binding) fail("'arguments' is not allowed in a class field initializer or static block");
+  }
+
+  static bool reserved(const std::string& s) {
+    static const char* const kw[] = {"break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do",
+                                     "else", "export", "extends", "finally", "for", "function", "if", "import", "in", "instanceof",
+                                     "new", "return", "super", "switch", "this", "throw", "try", "typeof", "var", "void",
+                                     "while", "with", "null", "true", "false", "enum"};
+    for (const char* k : kw)
+      if (s == k) return true;
+    return false;
+  }
+
+  void semicolon() {
+    if (eat(";")) return;
+    if (is("}") || eof() || tok().nl) return;
+    unexpected();
+  }
+
+  std::string binding_name() {
+    if (tok().t != TK_ID || reserved(tok().text) || tok().text[0] == '#') {
+      unexpected();
+      return "_";
+    }
+    std::string s = tok().text;
+    check_name(s, true);
+    next();
+    return s;
+  }
+
+  // ---- statements ----
+
+  // ---- using declarations: consts registered with a per-block stack (%u) that is disposed when the block is left ----
+
+  int using_kind = 0;  // the statement list being parsed has `using` (1) or `await using` (2) declarations
+  bool using_ahead(std::size_t at) {
+    if (at + 1 >= toks.size()) return false;
+    const Token &u = toks[at], &n = toks[at + 1];
+    return u.t == TK_ID && u.text == "using" && !u.escaped && n.t == TK_ID && !n.nl && !reserved(n.text) && n.text != "of";
+  }
+  Node* helper_call(const char* name, std::vector<Node*> args, int flags = 0) {
+    Node* n = mk(N_HELPERCALL);
+    n->s = utf8_to_utf16(name);
+    n->k = std::move(args);
+    n->flags = flags;
+    return n;
+  }
+  // At `using`; an `await` before it was taken by the caller.
+  Node* using_decl(bool await) {
+    Node* v = mk(N_VAR);
+    v->op = 'c';
+    next();
+    do {
+      Node* d = mk(N_DECL);
+      if (is("[") || is("{")) fail("A using declaration may not have a binding pattern");
+      d->a = binding_target();
+      if (d->a->t == N_IDENT && d->a->s == u"let") fail("let is disallowed as a lexically bound name");
+      if (!eat("=")) {
+        fail("Missing initializer in using declaration");
+        break;
+      }
+      d->b = helper_call(await ? "usingAddAsync" : "usingAdd", {ident("%u", d->line), assign()});
+      v->k.push_back(d);
+    } while (!failed() && eat(","));
+    using_kind |= await ? 2 : 1;
+    return v;
+  }
+  // { ... } with using declarations of KIND becomes { const %u = stack; try { ... } catch (%e) { note } finally { dispose } }.
+  void wrap_using(Node* b, int kind) {
+    if (!kind || failed()) return;
+    int at = b->line;
+    Node* decl = mk(N_VAR, at);
+    decl->op = 'c';
+    Node* d = mk(N_DECL, at);
+    d->a = ident("%u", at);
+    d->b = helper_call("usingStack", {});
+    decl->k.push_back(d);
+    Node* t = mk(N_TRY, at);
+    t->a = mk(N_BLOCK, at);
+    t->a->k = std::move(b->k);
+    t->b = ident("%e", at);
+    t->c = mk(N_BLOCK, at);
+    Node* note = mk(N_EXPR, at);
+    note->a = helper_call("usingFail", {ident("%u", at), ident("%e", at)});
+    t->c->k.push_back(note);
+    t->d = mk(N_BLOCK, at);
+    Node* done = mk(N_EXPR, at);
+    done->a = helper_call((kind & 2) ? "usingDoneAsync" : "usingDone", {ident("%u", at)}, (kind & 2) ? 1 : 0);
+    t->d->k.push_back(done);
+    b->k.clear();
+    b->k.push_back(decl);
+    b->k.push_back(t);
+  }
+
+  // ---- modules ----
+
+  int request(const std::u16string& specifier) {
+    for (std::size_t i = 0; i < ast.requests.size(); i++)
+      if (ast.requests[i] == specifier) return static_cast<int>(i);
+    ast.requests.push_back(specifier);
+    return static_cast<int>(ast.requests.size()) - 1;
+  }
+  // After `from`: the module specifier, and import attributes, which are read and not used.
+  int from_clause() {
+    if (tok().t != TK_STR) {
+      unexpected();
+      return 0;
+    }
+    int r = request(tok().str);
+    next();
+    if (is_kw("with") && !tok().nl && peek_is("{")) {
+      next();
+      next();
+      std::vector<std::u16string> keys;
+      while (more("}")) {
+        if (tok().t != TK_ID && tok().t != TK_STR) unexpected();
+        std::u16string key = tok().t == TK_STR ? tok().str : utf8_to_utf16(tok().text);
+        for (auto& k : keys)
+          if (k == key) fail("Duplicate import attribute");
+        keys.push_back(key);
+        next();
+        expect(":");
+        if (tok().t != TK_STR) unexpected();
+        next();
+        if (!eat(",")) break;
+      }
+      expect("}");
+    }
+    return r;
+  }
+  // An exported or imported name: an identifier (any word) or a string.
+  bool module_name(std::u16string& out, bool& was_string) {
+    was_string = tok().t == TK_STR;
+    if (tok().t == TK_STR) {
+      out = tok().str;
+      for (std::size_t i = 0; i < out.size(); i++) {  // a lone surrogate is not a name
+        bool hi = out[i] >= 0xD800 && out[i] <= 0xDBFF, lo = out[i] >= 0xDC00 && out[i] <= 0xDFFF;
+        if (hi && i + 1 < out.size() && out[i + 1] >= 0xDC00 && out[i + 1] <= 0xDFFF) i++;
+        else if (hi || lo) fail("Module export name must be well-formed Unicode");
+      }
+    } else if (tok().t == TK_ID && tok().text[0] != '#') {
+      out = utf8_to_utf16(tok().text);
+    } else {
+      unexpected();
+      return false;
+    }
+    next();
+    return true;
+  }
+  Node* import_decl() {
+    int at = tok().line;
+    next();
+    Node* none = mk(N_EMPTY, at);
+    if (tok().t == TK_STR) {
+      from_clause();
+      semicolon();
+      return none;
+    }
+    std::vector<ModuleImport> got;
+    auto add = [&](const std::string& local, const std::u16string& name) {
+      ModuleImport m;
+      m.local = utf8_to_utf16(local);
+      m.name = name;
+      m.line = at;
+      for (auto& o : got)
+        if (o.local == m.local) fail("Identifier '" + local + "' has already been declared");
+      got.push_back(m);
+    };
+    bool more_after = true;
+    if (tok().t == TK_ID && !is("{") && !is("*")) {
+      add(binding_name(), u"default");
+      more_after = eat(",");
+    }
+    if (more_after) {
+      if (eat("*")) {
+        if (!eat_kw("as")) unexpected();
+        add(binding_name(), u"*");
+      } else if (eat("{")) {
+        while (more("}")) {
+          std::u16string name;
+          bool str = false;
+          Token first = tok();
+          if (!module_name(name, str)) break;
+          if (eat_kw("as")) {
+            add(binding_name(), name);
+          } else {
+            if (str || first.escaped || reserved(first.text)) unexpected();
+            check_name(first.text, true);
+            add(first.text, name);
+          }
+          if (!eat(",")) break;
+        }
+        expect("}");
+      } else {
+        unexpected();
+      }
+    }
+    if (!eat_kw("from")) unexpected();
+    int r = from_clause();
+    semicolon();
+    for (auto& m : got) {
+      m.request = r;
+      ast.imports.push_back(m);
+    }
+    return none;
+  }
+  void add_export(const std::u16string& exported, const std::u16string& local, const std::u16string& name, int req, int at) {
+    if (!exported.empty())
+      for (auto& e : ast.exports)
+        if (e.exported == exported) fail("Duplicate export of '" + utf16_to_utf8(exported) + "'");
+    ModuleExport e;
+    e.exported = exported;
+    e.local = local;
+    e.name = name;
+    e.request = req;
+    e.line = at;
+    ast.exports.push_back(e);
+  }
+  Node* export_decl() {
+    int at = tok().line;
+    next();
+    if (eat("*")) {
+      std::u16string as;
+      bool str = false;
+      bool named = eat_kw("as") && module_name(as, str);
+      if (!eat_kw("from")) unexpected();
+      int r = from_clause();
+      semicolon();
+      add_export(named ? as : u"", u"", u"*", r, at);
+      return mk(N_EMPTY, at);
+    }
+    if (eat("{")) {
+      struct Spec {
+        std::u16string local, exported;
+        bool local_is_string, bad_local;
+      };
+      std::vector<Spec> specs;
+      while (more("}")) {
+        Spec s;
+        bool str = false;
+        Token first = tok();
+        if (!module_name(s.local, s.local_is_string)) break;
+        s.bad_local = first.t == TK_ID && (reserved(first.text) || strict_reserved(first.text) || first.text == "await");
+        s.exported = s.local;
+        if (eat_kw("as") && !module_name(s.exported, str)) break;
+        specs.push_back(s);
+        if (!eat(",")) break;
+      }
+      expect("}");
+      if (eat_kw("from")) {
+        int r = from_clause();
+        for (auto& s : specs) add_export(s.exported, u"", s.local, r, at);
+      } else {
+        for (auto& s : specs) {
+          if (s.local_is_string || s.bad_local) fail("Unexpected export of '" + utf16_to_utf8(s.local) + "'");
+          add_export(s.exported, s.local, u"", -1, at);
+        }
+      }
+      semicolon();
+      return mk(N_EMPTY, at);
+    }
+    if (eat_kw("default")) {
+      bool async_fn = is_kw("async") && peek().t == TK_ID && peek().text == "function" && !peek().nl;
+      if (is_kw("function") || async_fn) {
+        Node* n = mk(N_FUNCDECL, at);
+        if (async_fn) next();
+        next();
+        n->a = function(async_fn ? FF_ASYNC : 0, false);
+        if (n->a->s.empty()) n->a->s = u"%default";
+        add_export(u"default", n->a->s, u"", -1, at);
+        return n;
+      }
+      Node* v = mk(N_VAR, at);
+      Node* d = mk(N_DECL, at);
+      if (is_kw("class")) {
+        Node* c = class_(false);
+        if (!c->s.empty()) {  // a class declaration under its own name
+          Node* n = mk(N_CLASSDECL, at);
+          n->a = c;
+          add_export(u"default", c->s, u"", -1, at);
+          return n;
+        }
+        v->op = 'l';
+        d->b = c;
+      } else {
+        v->op = 'c';
+        bool save = no_in;
+        no_in = false;
+        d->b = assign();
+        no_in = save;
+        semicolon();
+      }
+      d->a = ident("%default", at);
+      v->k.push_back(d);
+      add_export(u"default", u"%default", u"", -1, at);
+      return v;
+    }
+    // export of a declaration: its names
+    Node* s = statement();
+    std::vector<std::u16string> names;
+    if (s->t == N_VAR) {
+      for (Node* d : s->k) binding_names(d->a, names);
+    } else if (s->t == N_FUNCDECL || s->t == N_CLASSDECL) {
+      names.push_back(s->a->s);
+    } else if (!failed()) {
+      fail("Unexpected token after export");
+    }
+    for (auto& name : names) add_export(name, name, u"", -1, at);
+    return s;
+  }
+  // The identifiers a binding pattern declares.
+  static void binding_names(Node* t, std::vector<std::u16string>& out) {
+    if (!t) return;
+    switch (t->t) {
+      case N_IDENT: out.push_back(t->s); break;
+      case N_ASSIGN: binding_names(t->a, out); break;
+      case N_SPREAD: binding_names(t->a, out); break;
+      case N_ARRAY:
+        for (Node* e : t->k) binding_names(e, out);
+        break;
+      case N_OBJECT:
+        for (Node* pr : t->k) binding_names(pr->b, out);
+        break;
+      default: break;
+    }
+  }
+
+  Node* program() {
+    Node* b = mk(N_BLOCK);
+    strict = strict || use_strict_ahead(0);
+    while (!failed() && !eof()) {
+      if (module && tok().t == TK_ID && !tok().escaped && tok().text == "import" && !peek_is("(") && !peek_is(".")) b->k.push_back(import_decl());
+      else if (module && tok().t == TK_ID && !tok().escaped && tok().text == "export") b->k.push_back(export_decl());
+      else b->k.push_back(statement());
+    }
+    if (using_kind && !failed()) fail("Using declarations are not allowed at the top level of a script");
+    ast.strict = strict;
+    return b;
+  }
+
+  // The statement that is the body of an if, a loop or a label: not a lexical declaration.
+  Node* embedded(bool if_body) {
+    if (using_ahead(p) || (is_kw("await") && (ctx & FF_ASYNC) && !peek().nl && using_ahead(p + 1))) fail("Lexical declaration cannot appear in a single-statement context");
+    if (is_kw("class") || is_kw("const") || (is_kw("let") && peek_is("[")) || (is_kw("async") && peek().t == TK_ID && peek().text == "function" && !peek().nl)) {
+      fail("Lexical declaration cannot appear in a single-statement context");
+    } else if (is_kw("function") && (strict || !if_body || peek_is("*"))) {
+      fail("In strict mode code, functions can only be declared at top level or inside a block");
+    }
+    Node* s = statement();
+    if (s->t != N_FUNCDECL) return s;
+    Node* b = mk(N_BLOCK, s->line);  // if (x) function f() {} declares f as a block of its own would
+    b->k.push_back(s);
+    return b;
+  }
+
+  static bool directive(Node* block) {
+    return !block->k.empty() && block->k[0]->t == N_EXPR && block->k[0]->a->t == N_STR && block->k[0]->a->s == u"use strict" &&
+           block->k[0]->a->flags == 1;
+  }
+
+  // WRAP false: the caller looks at the statements first, then calls wrap_using with *KIND.
+  Node* block(bool wrap = true, int* kind = nullptr) {
+    Node* b = mk(N_BLOCK);
+    int outer = using_kind;
+    using_kind = 0;
+    expect("{");
+    while (more("}")) b->k.push_back(statement());
+    expect("}");
+    if (kind) *kind = using_kind;
+    if (wrap) wrap_using(b, using_kind);
+    using_kind = outer;
+    return b;
+  }
+
+  Node* statement() {
+    Depth d(*this);
+    if (failed()) return mk(N_EMPTY);
+    Token& t = tok();
+    int line = t.line;
+    if (t.t == TK_PUNCT) {
+      if (t.text == "{") return block();
+      if (t.text == ";") {
+        next();
+        return mk(N_EMPTY, line);
+      }
+    } else if (t.t == TK_ID && !t.escaped) {
+      const std::string& w = t.text;
+      if (using_ahead(p) || (w == "await" && (ctx & FF_ASYNC) && !peek().nl && using_ahead(p + 1))) {
+        bool await = w == "await";
+        if (await) next();
+        Node* v = using_decl(await);
+        semicolon();
+        return v;
+      }
+      if (w == "var" || w == "const" || (w == "let" && (peek().t == TK_ID || peek_is("[") || peek_is("{")))) {
+        Node* v = var_decl();
+        semicolon();
+        return v;
+      }
+      if (w == "function") {
+        Node* n = mk(N_FUNCDECL, line);
+        next();
+        n->a = function(0, true);
+        return n;
+      }
+      if (w == "async" && peek().t == TK_ID && peek().text == "function" && !peek().nl) {
+        Node* n = mk(N_FUNCDECL, line);
+        next();
+        next();
+        n->a = function(FF_ASYNC, true);
+        return n;
+      }
+      if (w == "class") {
+        Node* n = mk(N_CLASSDECL, line);
+        n->a = class_(true);
+        return n;
+      }
+      if (w == "if") {
+        Node* n = mk(N_IF, line);
+        next();
+        expect("(");
+        n->a = expr();
+        expect(")");
+        n->b = embedded(true);
+        if (eat_kw("else")) n->c = embedded(true);
+        return n;
+      }
+      if (w == "for") return for_();
+      if (w == "while") {
+        Node* n = mk(N_WHILE, line);
+        next();
+        expect("(");
+        n->a = expr();
+        expect(")");
+        n->b = embedded(false);
+        return n;
+      }
+      if (w == "do") {
+        Node* n = mk(N_DOWHILE, line);
+        next();
+        n->b = embedded(false);
+        if (!eat_kw("while")) unexpected();
+        expect("(");
+        n->a = expr();
+        expect(")");
+        eat(";");
+        return n;
+      }
+      if (w == "return") {
+        Node* n = mk(N_RETURN, line);
+        next();
+        if (!is(";") && !is("}") && !eof() && !tok().nl) n->a = expr();
+        semicolon();
+        return n;
+      }
+      if (w == "break" || w == "continue") {
+        Node* n = mk(w == "break" ? N_BREAK : N_CONTINUE, line);
+        next();
+        if (tok().t == TK_ID && !tok().nl && !reserved(tok().text)) {
+          n->s = utf8_to_utf16(tok().text);
+          n->flags = 1;
+          next();
+        }
+        semicolon();
+        return n;
+      }
+      if (w == "throw") {
+        Node* n = mk(N_THROW, line);
+        next();
+        if (tok().nl) fail("Illegal newline after throw");
+        n->a = expr();
+        semicolon();
+        return n;
+      }
+      if (w == "try") {
+        Node* n = mk(N_TRY, line);
+        next();
+        n->a = block();
+        if (eat_kw("catch")) {
+          if (eat("(")) {
+            n->b = binding_target();
+            expect(")");
+          }
+          n->c = block();
+        }
+        if (eat_kw("finally")) n->d = block();
+        if (!n->c && !n->d) fail("Missing catch or finally after try");
+        return n;
+      }
+      if (w == "switch") {
+        Node* n = mk(N_SWITCH, line);
+        next();
+        expect("(");
+        n->a = expr();
+        expect(")");
+        expect("{");
+        int outer_kind = using_kind;
+        using_kind = 0;
+        while (more("}")) {
+          Node* c = mk(N_CASE);
+          if (eat_kw("case")) c->a = expr();
+          else if (!eat_kw("default")) unexpected();
+          else {
+            for (Node* seen : n->k)
+              if (!seen->a) fail("More than one default clause in switch statement");
+          }
+          expect(":");
+          while (more("}") && !is_kw("case") && !is_kw("default")) c->k.push_back(statement());
+          n->k.push_back(c);
+        }
+        if (using_kind) fail("Using declarations are not allowed in a switch case");
+        using_kind = outer_kind;
+        expect("}");
+        return n;
+      }
+      if (w == "debugger") {
+        next();
+        semicolon();
+        return mk(N_EMPTY, line);
+      }
+      if (w == "import" && !peek_is("(") && !peek_is(".")) {
+        fail(module ? "An import declaration can only be used at the top level of a module" : "Cannot use import statement outside a module");
+        return mk(N_EMPTY);
+      }
+      if (w == "export") {
+        fail(module ? "An export declaration can only be used at the top level of a module" : "Unexpected token 'export' outside a module");
+        return mk(N_EMPTY);
+      }
+      if (w == "with") {
+        if (strict) fail("Strict mode code may not include a with statement");
+        Node* n = mk(N_WITH, line);
+        next();
+        expect("(");
+        n->a = expr();
+        expect(")");
+        n->b = embedded(false);
+        return n;
+      }
+      if (peek_is(":") && !reserved(w)) {
+        bool na = no_arguments;
+        no_arguments = false;
+        check_name(w, false);  // yield and await are not labels where they are operators
+        no_arguments = na;
+        Node* n = mk(N_LABELED, line);
+        n->s = utf8_to_utf16(w);
+        next();
+        next();
+        n->a = statement();
+        return n;
+      }
+    }
+    Node* n = mk(N_EXPR, line);
+    n->a = expr();
+    semicolon();
+    return n;
+  }
+
+  Node* binding_target() {
+    if (is("[") || is("{")) return primary();
+    int line = tok().line;
+    return ident(binding_name(), line);
+  }
+
+  // `var`, `let` or `const` and its declarators (no semicolon).
+  Node* var_decl() {
+    Node* v = mk(N_VAR);
+    v->op = tok().text == "var" ? 'v' : tok().text == "let" ? 'l' : 'c';
+    next();
+    do {
+      Node* d = mk(N_DECL);
+      d->a = binding_target();
+      if (eat("=")) d->b = assign();
+      v->k.push_back(d);
+    } while (!failed() && eat(","));
+    return v;
+  }
+
+  Node* for_() {
+    int line = tok().line;
+    next();
+    bool await = (ctx & FF_ASYNC) && eat_kw("await");
+    if (await && module && !fn_depth && !arrow_depth) ast.has_tla = true;
+    expect("(");
+    Node* init = nullptr;
+    bool save = no_in;
+    no_in = true;
+    // for (using x of e) S is for (const %v of e) { using x = %v; S }; for (using x = e; ...) S is { using x = e; for (; ...) S }
+    Node* use = nullptr;
+    int outer_kind = using_kind;
+    if (using_ahead(p) || (is_kw("await") && (ctx & FF_ASYNC) && !peek().nl && using_ahead(p + 1))) {
+      bool aw = is_kw("await");
+      if (aw) next();
+      if (toks[p + 2 < toks.size() ? p + 2 : p].t == TK_ID && toks[p + 2 < toks.size() ? p + 2 : p].text == "of") {
+        next();
+        std::string name = binding_name();
+        using_kind = 0;
+        use = mk(N_VAR, line);
+        use->op = 'c';
+        Node* d = mk(N_DECL, line);
+        d->a = ident(name, line);
+        d->b = helper_call(aw ? "usingAddAsync" : "usingAdd", {ident("%u", line), ident("%v", line)});
+        use->k.push_back(d);
+        use->flags = aw ? 2 : 1;
+        init = mk(N_VAR, line);
+        init->op = 'c';
+        Node* v = mk(N_DECL, line);
+        v->a = ident("%v", line);
+        init->k.push_back(v);
+      } else {
+        using_kind = 0;
+        use = using_decl(aw);
+        use->flags = using_kind;
+        using_kind = 0;
+      }
+    }
+    if (use) {
+    } else if (is(";")) {
+    } else if (is_kw("var") || is_kw("const") || (is_kw("let") && (peek().t == TK_ID || peek_is("[") || peek_is("{")))) {
+      init = var_decl();
+    } else {
+      init = expr();
+    }
+    no_in = save;
+    if (init && (is_kw("of") || is_kw("in"))) {
+      Node* n = mk(is_kw("of") ? N_FOROF : N_FORIN, line);
+      n->flags = await && is_kw("of");
+      next();
+      if (init->t == N_VAR && (init->k.size() != 1 || (init->k[0]->b && n->t == N_FOROF))) fail("Invalid left-hand side in for-loop");
+      n->a = init;
+      n->b = n->t == N_FOROF ? assign() : expr();
+      expect(")");
+      n->c = embedded(false);
+      if (use) {
+        Node* b = mk(N_BLOCK, line);
+        b->k.push_back(use);
+        b->k.push_back(n->c);
+        wrap_using(b, use->flags);
+        n->c = b;
+        using_kind = outer_kind;
+      }
+      return n;
+    }
+    if (use && init) fail("Invalid left-hand side in for-loop");
+    Node* n = mk(N_FOR, line);
+    n->a = init;
+    expect(";");
+    if (!is(";")) n->b = expr();
+    expect(";");
+    if (!is(")")) n->c = expr();
+    expect(")");
+    n->d = embedded(false);
+    if (use) {
+      Node* b = mk(N_BLOCK, line);
+      b->k.push_back(use);
+      b->k.push_back(n);
+      wrap_using(b, use->flags);
+      using_kind = outer_kind;
+      return b;
+    }
+    return n;
+  }
+
+  // ---- functions and classes ----
+
+  void params(Node* fn) {
+    expect("(");
+    while (more(")")) {
+      Node* pm = mk(N_PARAM);
+      if (eat("...")) pm->flags = 1;
+      pm->a = binding_target();
+      if (eat("=")) {
+        if (pm->flags & 1) fail("Rest parameter may not have a default initializer");
+        pm->b = assign();
+      }
+      fn->k.push_back(pm);
+      if (pm->flags & 1) {
+        if (!is(")")) fail("Rest parameter must be last formal parameter");
+        break;
+      }
+      if (!eat(",")) break;
+    }
+    expect(")");
+  }
+
+  // The parameters and the body of a function whose flags are set; the early errors that need both.
+  void fn_rest(Node* fn) {
+    int save_ctx = ctx, save_depth = fn_depth;
+    bool save_strict = strict, save_args = no_arguments, save_sp = super_prop, save_sc = super_call;
+    ctx = fn->flags & (FF_GENERATOR | FF_ASYNC);
+    fn_depth++;
+    no_arguments = false;
+    super_prop = fn->flags & (FF_METHOD | FF_CLASS_CTOR);
+    super_call = (fn->flags & FF_CLASS_CTOR) && (fn->flags & FF_DERIVED);
+    in_params = ctx != 0;
+    params(fn);
+    in_params = false;
+    bool directive = is("{") && use_strict_ahead(p + 1);
+    if (directive) strict = true;
+    body(fn);
+    params_check(fn, directive);
+    ctx = save_ctx;
+    fn_depth = save_depth;
+    strict = save_strict;
+    no_arguments = save_args;
+    super_prop = save_sp;
+    super_call = save_sc;
+  }
+
+  // The early errors of a parameter list, once the body's strictness is known (`strict` is the function's).
+  void params_check(Node* fn, bool directive) {
+    bool simple = true;
+    std::vector<std::u16string> names;
+    for (Node* pm : fn->k) {
+      simple &= pm->a->t == N_IDENT && !pm->b && !(pm->flags & 1);
+      bound_names(pm->a, names);
+    }
+    if (directive && !simple) return fail("Illegal 'use strict' directive in function with non-simple parameter list");
+    bool unique = strict || !simple || (fn->flags & (FF_ARROW | FF_METHOD | FF_CLASS_CTOR));
+    for (std::size_t x = 0; x < names.size(); x++) {
+      std::string n8 = utf16_to_utf8(names[x]);
+      if (strict && (strict_reserved(n8) || n8 == "eval" || n8 == "arguments")) return fail("Unexpected eval or arguments in strict mode");
+      for (std::size_t y = 0; unique && y < x; y++)
+        if (names[x] == names[y]) return fail("Duplicate parameter name not allowed in this context");
+    }
+    if (strict && !fn->s.empty()) {
+      std::string n8 = utf16_to_utf8(fn->s);
+      if (strict_reserved(n8) || n8 == "eval" || n8 == "arguments") fail("Unexpected eval or arguments in strict mode");
+    }
+  }
+
+  void body(Node* fn) {
+    bool save = no_in;
+    no_in = false;
+    int kind = 0;
+    fn->a = block(false, &kind);
+    no_in = save;
+    if (directive(fn->a)) fn->flags |= FF_STRICT;
+    wrap_using(fn->a, kind);
+  }
+
+  // After the `function` keyword.
+  Node* function(int flags, bool need_name) {
+    Node* fn = mk(N_FUNC);
+    fn->flags = flags;
+    std::size_t back = (flags & FF_ASYNC) ? 2 : 1;  // `async function` or `function` came just before
+    if (p >= back) fn->src_pos = toks[p - back].pos;
+    if (eat("*")) fn->flags |= FF_GENERATOR;
+    if (tok().t == TK_ID && !is("(")) fn->s = utf8_to_utf16(binding_name());
+    else if (need_name) unexpected();
+    fn_rest(fn);
+    span_end(fn);
+    return fn;
+  }
+
+  // Ends a function's source text at the token just taken.
+  void span_end(Node* fn) {
+    fn->src_end = p > 0 ? toks[p - 1].end : -1;
+    if (fn->src_end < 0 || failed()) fn->src_pos = -1;
+  }
+
+  // START: the token the member began with (after `static`).
+  Node* method(int flags, std::size_t start) {
+    Node* fn = mk(N_FUNC);
+    fn->flags = flags | FF_METHOD;
+    fn->src_pos = toks[start].pos;
+    fn_rest(fn);
+    span_end(fn);
+    return fn;
+  }
+
+  // A getter takes no parameter, a setter exactly one.
+  void accessor_check(Node* prop) {
+    if (prop->op == PK_GET && !prop->b->k.empty()) fail("Getter must not have any formal parameters");
+    if (prop->op == PK_SET && (prop->b->k.size() != 1 || (prop->b->k[0]->flags & 1))) fail("Setter must have exactly one formal parameter");
+  }
+
+  // The `async` and `*` before a method's name: FF_ASYNC and FF_GENERATOR.
+  int method_prefix() {
+    int flags = 0;
+    if (modifier("async") && !peek().nl) {
+      next();
+      flags |= FF_ASYNC;
+    }
+    if (eat("*")) flags |= FF_GENERATOR;
+    return flags;
+  }
+
+  // A property name of an object literal or class member into PROP (a: key; PF_COMPUTED).
+  void prop_name(Node* prop) {
+    Token& t = tok();
+    if (t.t == TK_ID || t.t == TK_STR) {
+      Node* k = mk(N_STR);
+      k->s = t.t == TK_ID ? utf8_to_utf16(t.text) : t.str;
+      prop->a = k;
+      next();
+    } else if (t.t == TK_NUM) {
+      Node* k = mk(N_NUM);
+      k->num = t.num;
+      if (t.big) k->flags = 1, k->s = utf8_to_utf16(t.text);
+      prop->a = k;
+      prop->flags |= PF_COMPUTED;
+      next();
+    } else if (eat("[")) {
+      bool save = no_in;
+      no_in = false;
+      prop->a = assign();
+      no_in = save;
+      prop->flags |= PF_COMPUTED;
+      expect("]");
+    } else {
+      unexpected();
+      prop->a = mk(N_STR);
+    }
+  }
+
+  // `get` / `set` / `static` / `async` here is a modifier, not the member's own name.
+  bool modifier(const char* kw) {
+    if (!is_kw(kw)) return false;
+    Token& n = peek();
+    return !(n.t == TK_PUNCT && (n.text == "(" || n.text == "," || n.text == ":" || n.text == "}" || n.text == "=" || n.text == ";"));
+  }
+
+  Node* class_(bool need_name) {
+    Node* c = mk(N_CLASS);
+    int class_pos = tok().pos;
+    next();
+    struct Restore {
+      Parser& P;
+      bool strict, args, sp, sc;
+      int depth, ctx;
+      ~Restore() { P.strict = strict, P.no_arguments = args, P.super_prop = sp, P.super_call = sc, P.fn_depth = depth, P.ctx = ctx; }
+    } restore{*this, strict, no_arguments, super_prop, super_call, fn_depth, ctx};
+    strict = true;
+    std::vector<std::pair<std::u16string, int>> privates;  // name -> 1 method or field, 2 getter, 4 setter, +8 static
+    bool have_ctor = false;
+    if (tok().t == TK_ID && !is_kw("extends")) c->s = utf8_to_utf16(binding_name());
+    else if (need_name) unexpected();
+    if (eat_kw("extends")) c->a = lhs();
+    expect("{");
+    while (more("}")) {
+      if (eat(";")) continue;
+      Node* m = mk(N_PROP);
+      if (modifier("static")) {
+        next();
+        m->flags |= PF_STATIC;
+      }
+      if ((m->flags & PF_STATIC) && is("{")) {
+        m->op = PK_STATIC_BLOCK;
+        bool save = no_in, save_args = no_arguments, save_sp = super_prop, save_sc = super_call;
+        int save_ctx = ctx;
+        no_in = false;
+        no_arguments = super_prop = true;
+        super_call = false;
+        ctx = 0;
+        fn_depth++;
+        m->b = block();
+        fn_depth--;
+        no_in = save;
+        no_arguments = save_args;
+        super_prop = save_sp;
+        super_call = save_sc;
+        ctx = save_ctx;
+        c->k.push_back(m);
+        continue;
+      }
+      std::size_t mstart = p;
+      int prefix = method_prefix();
+      m->op = PK_METHOD;
+      if (prefix) {
+      } else if (modifier("get")) m->op = PK_GET, next();
+      else if (modifier("set")) m->op = PK_SET, next();
+      if (tok().t == TK_ID && tok().text[0] == '#') {
+        if (tok().text == "#constructor") fail("Classes may not have a private field named '#constructor'");
+        m->flags |= PF_PRIVATE;
+      }
+      prop_name(m);
+      if (m->flags & PF_PRIVATE) {
+        int kind = (m->op == PK_GET ? 2 : m->op == PK_SET ? 4 : 1) | (m->flags & PF_STATIC ? 8 : 0);
+        for (auto& pn : privates)
+          if (pn.first == m->a->s) {
+            bool pair = ((pn.second | kind) & 7) == 6 && (pn.second & 8) == (kind & 8) && !(pn.second & kind & 6);
+            if (!pair) fail("Identifier '" + utf16_to_utf8(m->a->s) + "' has already been declared");
+            pn.second |= kind;
+            kind = 0;
+          }
+        if (kind) privates.push_back({m->a->s, kind});
+      }
+      if (!is("(")) {
+        if (m->op != PK_METHOD || prefix) {
+          unexpected();
+          break;
+        }
+        m->op = PK_FIELD;
+        if (!(m->flags & (PF_COMPUTED | PF_PRIVATE)) && (m->a->s == u"constructor" || ((m->flags & PF_STATIC) && m->a->s == u"prototype"))) fail("Classes may not have a field named '" + utf16_to_utf8(m->a->s) + "'");
+        if (eat("=")) {
+          bool save = no_in, save_args = no_arguments, save_sp = super_prop, save_sc = super_call;
+          int save_ctx = ctx;
+          no_in = false;
+          no_arguments = super_prop = true;
+          super_call = false;
+          ctx = 0;
+          fn_depth++;
+          m->b = assign();
+          fn_depth--;
+          no_in = save;
+          no_arguments = save_args;
+          super_prop = save_sp;
+          super_call = save_sc;
+          ctx = save_ctx;
+        }
+        semicolon();
+        c->k.push_back(m);
+        continue;
+      }
+      bool is_ctor = m->op == PK_METHOD && !(m->flags & (PF_STATIC | PF_COMPUTED)) && m->a->s == u"constructor";
+      if (is_ctor && prefix) fail("Class constructor may not be a generator or an async method");
+      bool named_ctor = !(m->flags & (PF_STATIC | PF_COMPUTED | PF_PRIVATE)) && m->a->s == u"constructor";
+      if (named_ctor && m->op != PK_METHOD) fail("Class constructor may not be an accessor");
+      if (is_ctor && have_ctor) fail("A class may only have one constructor");
+      have_ctor |= is_ctor;
+      if ((m->flags & PF_STATIC) && !(m->flags & (PF_COMPUTED | PF_PRIVATE)) && m->a->s == u"prototype") fail("Classes may not have a static property named 'prototype'");
+      m->b = method(FF_STRICT | prefix | (is_ctor ? FF_CLASS_CTOR | (c->a ? FF_DERIVED : 0) : 0), mstart);
+      accessor_check(m);
+      if (is_ctor) {
+        m->b->flags &= ~FF_METHOD;
+        m->b->flags |= FF_CLASS_CTOR;
+        c->b = m->b;
+      } else {
+        c->k.push_back(m);
+      }
+    }
+    expect("}");
+    if (!c->b) {
+      // The default constructor: `constructor() {}`, or `constructor(...args) { super(...args); }`.
+      Node* fn = mk(N_FUNC, c->line);
+      fn->flags = FF_CLASS_CTOR | FF_STRICT | (c->a ? FF_DERIVED : 0);
+      fn->a = mk(N_BLOCK, c->line);
+      if (c->a) {
+        Node* pm = mk(N_PARAM, c->line);
+        pm->flags = 1;
+        pm->a = ident("args", c->line);
+        fn->k.push_back(pm);
+        Node* call = mk(N_CALL, c->line);
+        call->a = mk(N_SUPER, c->line);
+        Node* sp = mk(N_SPREAD, c->line);
+        sp->a = ident("args", c->line);
+        call->k.push_back(sp);
+        Node* st = mk(N_EXPR, c->line);
+        st->a = call;
+        fn->a->k.push_back(st);
+      }
+      c->b = fn;
+    }
+    c->b->s = c->s;
+    c->b->src_pos = class_pos;  // a class's text is its constructor's
+    span_end(c->b);
+    return c;
+  }
+
+  // ---- expressions ----
+
+  Node* expr() {
+    Node* e = assign();
+    if (!is(",")) return e;
+    Node* s = mk(N_SEQ, e->line);
+    s->k.push_back(e);
+    while (!failed() && eat(",")) s->k.push_back(assign());
+    return s;
+  }
+
+  // The token after the parenthesis matching the `(` at P is `=>`.
+  bool arrow_ahead() {
+    int depth = 0;
+    for (std::size_t q = p; q < toks.size(); q++) {
+      const Token& t = toks[q];
+      if (t.t == TK_EOF) return false;
+      if (t.t != TK_PUNCT) continue;
+      if (t.text == "(" || t.text == "[" || t.text == "{") depth++;
+      else if (t.text == ")" || t.text == "]" || t.text == "}") {
+        if (--depth == 0) return q + 1 < toks.size() && toks[q + 1].t == TK_PUNCT && toks[q + 1].text == "=>" && !toks[q + 1].nl;
+      }
+    }
+    return false;
+  }
+
+  Node* arrow(Node* fn) {
+    if (tok().nl) fail("Unexpected line terminator before =>");
+    expect("=>");
+    fn->flags |= FF_ARROW;
+    arrow_depth++;
+    int save_ctx = ctx;
+    bool save_strict = strict;
+    ctx = fn->flags & FF_ASYNC;
+    bool directive = is("{") && use_strict_ahead(p + 1);
+    if (is("{")) {
+      if (directive) strict = true;
+      body(fn);
+    } else {
+      bool save = no_in;
+      fn->a = assign();
+      no_in = save;
+      fn->flags |= FF_EXPR_BODY;
+    }
+    params_check(fn, directive);
+    ctx = save_ctx;
+    strict = save_strict;
+    arrow_depth--;
+    span_end(fn);
+    return fn;
+  }
+
+  static int assign_op(const std::string& t) {
+    static const struct {
+      const char* s;
+      int op;
+    } ops[] = {{"=", 0},      {"+=", O_ADD},  {"-=", O_SUB},  {"*=", O_MUL},   {"/=", O_DIV},   {"%=", O_MOD}, {"**=", O_POW}, {"&=", O_BAND},
+               {"|=", O_BOR}, {"^=", O_BXOR}, {"<<=", O_SHL}, {">>=", O_SHR}, {">>>=", O_USHR}, {"&&=", '&'}, {"||=", '|'},   {"?\?=", '?'}};
+    for (auto& o : ops)
+      if (t == o.s) return o.op;
+    return -1;
+  }
+
+  Node* assign() {
+    Depth d(*this);
+    if (failed()) return mk(N_EMPTY);
+    if (tok().t == TK_ID && !reserved(tok().text)) {
+      if (peek_is("=>") && !peek().nl) {
+        Node* fn = mk(N_FUNC);
+        fn->src_pos = tok().pos;
+        Node* pm = mk(N_PARAM);
+        pm->a = ident(tok().text, tok().line);
+        fn->k.push_back(pm);
+        next();
+        return arrow(fn);
+      }
+    }
+    if (is_kw("async") && !peek().nl) {
+      if (peek().t == TK_ID && !reserved(peek().text) && peek_is("=>", 2) && !peek(2).nl) {
+        int start = tok().pos;
+        next();
+        Node* fn = mk(N_FUNC);
+        fn->src_pos = start;
+        fn->flags = FF_ASYNC;
+        Node* pm = mk(N_PARAM);
+        pm->a = ident(tok().text, tok().line);
+        fn->k.push_back(pm);
+        next();
+        return arrow(fn);
+      }
+      if (peek_is("(")) {
+        p++;
+        bool ahead = arrow_ahead();
+        p--;
+        if (ahead) {
+          int start = tok().pos;
+          next();
+          Node* fn = mk(N_FUNC);
+          fn->src_pos = start;
+          fn->flags = FF_ASYNC;
+          int save = ctx;
+          ctx = FF_ASYNC;
+          params(fn);
+          ctx = save;
+          return arrow(fn);
+        }
+      }
+    }
+    if ((ctx & FF_GENERATOR) && is_kw("yield")) {
+      if (in_params) fail("Yield expression not allowed in formal parameter");
+      Node* n = mk(N_YIELD);
+      next();
+      bool operand = !tok().nl && !eof() && !is(")") && !is("]") && !is("}") && !is(",") && !is(";") && !is(":") && !is_kw("in") && !is_kw("of");
+      if (operand) {
+        if (eat("*")) n->flags = 1;
+        n->a = assign();
+      }
+      return n;
+    }
+    if (is("(") && arrow_ahead()) {
+      Node* fn = mk(N_FUNC);
+      fn->src_pos = tok().pos;
+      params(fn);
+      return arrow(fn);
+    }
+    Node* lhs = cond();
+    if (tok().t != TK_PUNCT) return lhs;
+    int op = assign_op(tok().text);
+    if (op < 0) return lhs;
+    if (strict && lhs->t == N_IDENT && (lhs->s == u"eval" || lhs->s == u"arguments")) fail("Unexpected eval or arguments in strict mode");
+    bool pattern = lhs->t == N_OBJECT || lhs->t == N_ARRAY;
+    if (!(lhs->t == N_IDENT || lhs->t == N_MEMBER || lhs->t == N_INDEX || (pattern && op == 0))) {
+      fail("Invalid left-hand side in assignment");
+      return lhs;
+    }
+    Node* n = mk(N_ASSIGN, lhs->line);
+    n->op = op;
+    next();
+    n->a = lhs;
+    n->b = assign();
+    return n;
+  }
+
+  Node* cond() {
+    Node* c = binary(0);
+    if (!is("?")) return c;
+    Node* n = mk(N_COND, c->line);
+    next();
+    n->a = c;
+    bool save = no_in;
+    no_in = false;
+    n->b = assign();
+    no_in = save;
+    expect(":");
+    n->c = assign();
+    return n;
+  }
+
+  // The precedence of the binary operator at the current token (0: none) and its Tok.
+  int binop(int& op) {
+    Token& t = tok();
+    if (t.t == TK_ID) {
+      if (t.text == "instanceof") return op = O_INSTANCEOF, 8;
+      if (t.text == "in" && !no_in) return op = O_IN, 8;
+      return 0;
+    }
+    if (t.t != TK_PUNCT) return 0;
+    static const struct {
+      const char* s;
+      int prec, op;
+    } ops[] = {{"??", 1, '?'},     {"||", 2, '|'},    {"&&", 3, '&'},    {"|", 4, O_BOR},   {"^", 5, O_BXOR},  {"&", 6, O_BAND},
+               {"==", 7, O_EQ},    {"!=", 7, O_NE},   {"===", 7, O_SEQ}, {"!==", 7, O_SNE}, {"<", 8, O_LT},    {">", 8, O_GT},
+               {"<=", 8, O_LE},    {">=", 8, O_GE},   {"<<", 9, O_SHL},  {">>", 9, O_SHR},  {">>>", 9, O_USHR}, {"+", 10, O_ADD},
+               {"-", 10, O_SUB},   {"*", 11, O_MUL},  {"/", 11, O_DIV},  {"%", 11, O_MOD},  {"**", 12, O_POW}};
+    for (auto& o : ops)
+      if (t.text == o.s) return op = o.op, o.prec;
+    return 0;
+  }
+
+  Node* binary(int minprec) {
+    Node* left = unary();
+    for (;;) {
+      int op = 0;
+      int prec = binop(op);
+      if (!prec || prec < minprec || failed()) return left;
+      int line = tok().line;
+      next();
+      Node* right = binary(prec == 12 ? prec : prec + 1);
+      Node* n = mk(op < 256 ? N_LOGICAL : N_BINARY, line);
+      n->op = op;
+      n->a = left;
+      n->b = right;
+      left = n;
+    }
+  }
+
+  Node* unary() {
+    Depth d(*this);
+    if (failed()) return mk(N_EMPTY);
+    Token& t = tok();
+    int op = 0;
+    if (t.t == TK_PUNCT) {
+      if (t.text == "!") op = O_NOT;
+      else if (t.text == "-") op = O_NEG;
+      else if (t.text == "+") op = O_PLUS;
+      else if (t.text == "~") op = O_BNOT;
+      else if (t.text == "++" || t.text == "--") {
+        Node* n = mk(N_UPDATE);
+        n->op = t.text[0];
+        n->flags = 1;
+        next();
+        n->a = unary();
+        if (n->a->t != N_IDENT && n->a->t != N_MEMBER && n->a->t != N_INDEX) fail("Invalid left-hand side expression in prefix operation");
+        if (strict && n->a->t == N_IDENT && (n->a->s == u"eval" || n->a->s == u"arguments")) fail("Unexpected eval or arguments in strict mode");
+        return n;
+      }
+    } else if (t.t == TK_ID) {
+      if (t.text == "typeof") op = O_TYPEOF;
+      else if (t.text == "void") op = O_VOID;
+      else if (t.text == "delete") op = O_DELETE;
+    }
+    if (op) {
+      Node* n = mk(N_UNARY);
+      n->op = op;
+      next();
+      n->a = unary();
+      if (op == O_DELETE) {
+        Node* t = n->a->t == N_OPTCHAIN ? n->a->a : n->a;
+        if (strict && n->a->t == N_IDENT) fail("Delete of an unqualified identifier in strict mode.");
+        if (t->t == N_INDEX && (t->flags & 2)) fail("Private fields can not be deleted");
+      }
+      return n;
+    }
+    if ((ctx & FF_ASYNC) && is_kw("await")) {
+      if (in_params) fail("Illegal await-expression in formal parameters of async function");
+      if (module && !fn_depth && !arrow_depth) ast.has_tla = true;
+      Node* n = mk(N_AWAIT);
+      next();
+      n->a = unary();
+      return n;
+    }
+    Node* e = lhs();
+    if ((is("++") || is("--")) && !tok().nl) {
+      if (e->t != N_IDENT && e->t != N_MEMBER && e->t != N_INDEX) fail("Invalid left-hand side expression in postfix operation");
+      if (strict && e->t == N_IDENT && (e->s == u"eval" || e->s == u"arguments")) fail("Unexpected eval or arguments in strict mode");
+      Node* n = mk(N_UPDATE, e->line);
+      n->op = tok().text[0];
+      next();
+      n->a = e;
+      return n;
+    }
+    return e;
+  }
+
+  void arguments(Node* call) {
+    bool save = no_in;
+    no_in = false;
+    expect("(");
+    while (more(")")) {
+      if (is("...")) {
+        Node* sp = mk(N_SPREAD);
+        next();
+        sp->a = assign();
+        call->k.push_back(sp);
+      } else {
+        call->k.push_back(assign());
+      }
+      if (!eat(",")) break;
+    }
+    expect(")");
+    no_in = save;
+  }
+
+  Node* suffixes(Node* e, bool calls) {
+    bool chain = false;
+    for (;;) {
+      if (failed()) break;
+      int line = tok().line;
+      if (is(".") || is("?.")) {
+        bool opt = is("?.");
+        next();
+        if (opt && (is("(") || is("["))) {
+          if (is("(")) {
+            if (!calls) {
+              fail("Invalid optional chain from new expression");
+              break;
+            }
+            Node* n = mk(N_CALL, line);
+            n->a = e;
+            n->flags = 1;
+            arguments(n);
+            e = n;
+          } else {
+            Node* n = mk(N_INDEX, line);
+            next();
+            n->a = e;
+            n->flags = 1;
+            bool save = no_in;
+            no_in = false;
+            n->b = expr();
+            no_in = save;
+            expect("]");
+            e = n;
+          }
+        } else {
+          if (tok().t != TK_ID) {
+            unexpected();
+            break;
+          }
+          if (tok().text[0] == '#') {
+            Node* n = mk(N_INDEX, line);
+            n->a = e;
+            n->b = ident(tok().text, line);
+            n->flags = 2 | (opt ? 1 : 0);
+            next();
+            e = n;
+            chain |= opt;
+            continue;
+          }
+          Node* n = mk(N_MEMBER, line);
+          n->a = e;
+          n->s = utf8_to_utf16(tok().text);
+          n->flags = opt;
+          next();
+          e = n;
+        }
+        chain |= opt;
+      } else if (is("[")) {
+        Node* n = mk(N_INDEX, line);
+        next();
+        n->a = e;
+        bool save = no_in;
+        no_in = false;
+        n->b = expr();
+        no_in = save;
+        expect("]");
+        e = n;
+      } else if (is("(") && calls) {
+        Node* n = mk(N_CALL, line);
+        n->a = e;
+        arguments(n);
+        e = n;
+      } else if (tok().t == TK_TEMPLATE) {
+        Node* n = mk(N_TAGGED, line);
+        n->a = e;
+        n->b = primary();
+        e = n;
+      } else {
+        break;
+      }
+    }
+    if (chain) {
+      Node* n = mk(N_OPTCHAIN, e->line);
+      n->a = e;
+      return n;
+    }
+    return e;
+  }
+
+  Node* new_() {
+    Node* n = mk(N_NEW);
+    next();
+    if (is(".")) {
+      next();
+      if (!is_kw("target")) unexpected();
+      if (!fn_depth) fail("new.target expression is not allowed here");
+      next();
+      n->t = N_NEWTARGET;
+      return n;
+    }
+    if (is_kw("import")) fail("Cannot use new with import");
+    Node* callee = is_kw("new") ? new_() : primary();
+    n->a = suffixes(callee, false);
+    if (is("(")) arguments(n);
+    return n;
+  }
+
+  Node* lhs() { return suffixes(is_kw("new") ? new_() : primary(), true); }
+
+  Node* primary() {
+    Depth d(*this);
+    if (failed()) return mk(N_EMPTY);
+    Token& t = tok();
+    int line = t.line;
+    switch (t.t) {
+      case TK_NUM: {
+        if (strict && t.legacy) fail("Octal literals are not allowed in strict mode.");
+        Node* n = mk(N_NUM);
+        n->num = t.num;
+        if (t.big) n->flags = 1, n->s = utf8_to_utf16(t.text);
+        next();
+        return n;
+      }
+      case TK_STR: {
+        if (strict && t.legacy) fail("Octal escape sequences are not allowed in strict mode.");
+        Node* n = mk(N_STR);
+        n->s = t.str;
+        n->flags = 1;  // a string literal (a directive when it is a statement)
+        next();
+        return n;
+      }
+      case TK_TEMPLATE: {
+        Node* n = mk(N_TEMPLATE);
+        n->strs = t.strs;
+        n->strs.insert(n->strs.end(), t.raws.begin(), t.raws.end());
+        std::vector<std::pair<std::string, int>> exprs = t.exprs;
+        next();
+        for (auto& e : exprs) {
+          Lexer lx;
+          lx.src = e.first;
+          lx.line = e.second;
+          lx.run();
+          for (auto& st : lx.toks) st.pos = st.end = -1;  // offsets into the substitution, not the source
+          if (!lx.err.empty()) {
+            if (ast.error.empty()) ast.error = lx.err, ast.error_line = lx.err_line;
+            p = toks.size() - 1;
+            break;
+          }
+          Parser sub(ast, std::move(lx.toks));
+          sub.depth = depth;
+          n->k.push_back(sub.expr());
+          if (!sub.failed() && !sub.eof()) sub.unexpected();
+          if (failed()) {
+            p = toks.size() - 1;
+            break;
+          }
+        }
+        return n;
+      }
+      case TK_REGEX: {
+        Node* n = mk(N_REGEX);
+        n->s = t.str;
+        n->strs.push_back(utf8_to_utf16(t.text));
+        next();
+        return n;
+      }
+      case TK_ID: {
+        const std::string& w = t.text;
+        if (w == "import" && !t.escaped && (peek_is("(") || peek_is("."))) {
+          int at = t.line;
+          next();
+          if (eat(".")) {
+            if (!is_kw("meta")) unexpected();
+            if (!module) fail("Cannot use 'import.meta' outside a module");
+            next();
+            return ident("%meta", at);
+          }
+          next();
+          bool save = no_in;
+          no_in = false;
+          std::vector<Node*> args;
+          args.push_back(assign());
+          if (eat(",") && !is(")")) {
+            args.push_back(assign());  // the options: evaluated, not used
+            eat(",");
+          }
+          no_in = save;
+          expect(")");
+          return helper_call("dynImport", args, 2);
+        }
+        if (t.escaped && reserved(w)) {
+          fail("Keyword must not contain escaped characters");
+          return mk(N_EMPTY);
+        }
+        if (w == "this") return next(), mk(N_THIS, line);
+        if (w == "null") return next(), mk(N_NULL, line);
+        if (w == "true") return next(), mk(N_TRUE, line);
+        if (w == "false") return next(), mk(N_FALSE, line);
+        if (w == "super") {
+          next();
+          if (!is("(") && !is(".") && !is("[")) unexpected();
+          if (is("(") ? !super_call : !super_prop) fail("'super' keyword unexpected here");
+          return mk(N_SUPER, line);
+        }
+        if (w == "function") {
+          next();
+          return function(0, false);
+        }
+        if (w == "class") return class_(false);
+        if (w == "async" && !t.escaped && peek().t == TK_ID && peek().text == "function" && !peek().nl) {
+          next();
+          next();
+          return function(FF_ASYNC, false);
+        }
+        if (reserved(w)) {  // also one written with an escape: only a property name may be that
+          unexpected();
+          return mk(N_EMPTY);
+        }
+        check_name(w, false);
+        Node* n = ident(w, line);
+        next();
+        if (w[0] == '#' && !(is_kw("in") && !no_in)) unexpected();
+        return n;
+      }
+      case TK_PUNCT: {
+        if (t.text == "(") {
+          next();
+          bool save = no_in;
+          no_in = false;
+          Node* e = expr();
+          no_in = save;
+          expect(")");
+          // A parenthesized object or array literal is not an assignment pattern.
+          if (e->t == N_OBJECT || e->t == N_ARRAY) {
+            Node* s = mk(N_SEQ, e->line);
+            s->k.push_back(e);
+            return s;
+          }
+          return e;
+        }
+        if (t.text == "[") {
+          Node* n = mk(N_ARRAY);
+          next();
+          bool save = no_in;
+          no_in = false;
+          while (more("]")) {
+            if (is(",")) {
+              next();
+              n->k.push_back(nullptr);
+              continue;
+            }
+            if (is("...")) {
+              Node* sp = mk(N_SPREAD);
+              next();
+              sp->a = assign();
+              n->k.push_back(sp);
+            } else {
+              n->k.push_back(assign());
+            }
+            if (!eat(",")) break;
+          }
+          no_in = save;
+          expect("]");
+          return n;
+        }
+        if (t.text == "{") {
+          Node* n = mk(N_OBJECT);
+          next();
+          bool save = no_in;
+          no_in = false;
+          while (more("}")) {
+            Node* pr = mk(N_PROP);
+            std::size_t mstart = p;
+            if (eat("...")) {
+              pr->op = PK_SPREAD;
+              pr->b = assign();
+            } else if (int prefix = method_prefix()) {
+              pr->op = PK_METHOD;
+              prop_name(pr);
+              pr->b = method(prefix, mstart);
+            } else if (modifier("get") || modifier("set")) {
+              pr->op = is_kw("get") ? PK_GET : PK_SET;
+              next();
+              prop_name(pr);
+              pr->b = method(0, mstart);
+              accessor_check(pr);
+            } else {
+              bool id = tok().t == TK_ID;
+              std::string name = tok().t == TK_ID ? tok().text : std::string();
+              int kline = tok().line;
+              prop_name(pr);
+              if (is("(")) {
+                pr->op = PK_METHOD;
+                pr->b = method(0, mstart);
+              } else if (eat(":")) {
+                pr->b = assign();
+              } else if (id && !name.empty() && !(pr->flags & PF_COMPUTED) && !reserved(name)) {
+                pr->flags |= PF_SHORTHAND;
+                pr->b = ident(name, kline);
+                if (is("=")) {  // `{a = 1}`: only meaningful as a pattern
+                  Node* as = mk(N_ASSIGN, kline);
+                  next();
+                  as->a = pr->b;
+                  as->b = assign();
+                  pr->b = as;
+                }
+              } else {
+                unexpected();
+              }
+            }
+            n->k.push_back(pr);
+            if (!eat(",")) break;
+          }
+          no_in = save;
+          expect("}");
+          return n;
+        }
+        break;
+      }
+      default: break;
+    }
+    unexpected();
+    return mk(N_EMPTY);
+  }
+};
+
+}  // namespace
+
+void parse_program(std::string_view src, Ast& ast, const ParseContext& where) {
+  Lexer lx;
+  lx.src = src;
+  lx.module = where.module;
+  lx.run();
+  if (!lx.err.empty()) {
+    ast.error = lx.err;
+    ast.error_line = lx.err_line;
+    return;
+  }
+  Parser P(ast, std::move(lx.toks));
+  P.strict = where.strict || where.module;
+  P.module = where.module;
+  if (where.module) P.ctx = FF_ASYNC;  // await is an operator at a module's top level
+  ast.is_module = where.module;
+  P.fn_depth = where.in_function ? 1 : 0;
+  P.super_prop = where.super_prop;
+  ast.root = P.program();
+}
+
+}  // namespace js
+}  // namespace nfcast

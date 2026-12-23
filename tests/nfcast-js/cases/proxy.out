@@ -1,0 +1,15 @@
+1 true false
+b,c {"b":2,"c":3} true
+get a,has a,has z,set b,del a,define c,keys,desc b,desc c,get toJSON,keys,desc b,desc c,get b,get c,desc b
+9 7 function object true [object Array]
+{"x":1,"y":{"z":2},"w":3} true true true
+from anything 2
+m
+n
+TypeError
+TypeError
+TypeError
+TypeError
+5 dflt
+1,2,3 q,1 2,3,4
+2 1

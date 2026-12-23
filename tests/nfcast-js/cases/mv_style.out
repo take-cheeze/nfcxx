@@ -1,0 +1,9 @@
+11 42 400 10 true true {"x":1,"y":2,"width":10,"height":40}
+10 2 007 Hero attacks Slime! true true true 0
+0,1,clone,contains,0,1,padZero,format,contains
+Actors.json 5 null function This is a static class
+380 500 false true _hp,_states,_paramPlus,_actorId,_level 21
+1500 380
+0,42,84
+ok,popped
+true true 1500 100 Game_Actor

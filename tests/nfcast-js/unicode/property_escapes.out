@@ -1,0 +1,8 @@
+true false true false true abc123
+true true true false 日本語 false true
+SyntaxError
+SyntaxError
+SyntaxError
+SyntaxError
+SyntaxError
+true _B_ true
