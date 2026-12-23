@@ -151,6 +151,9 @@ void mrbbc_copy_error(MrbbcCallError *dst, const MrbbcCallError *src);
 /* Class variables (mrb_lower.cpp: GETCV, SETCV and defined?(@@x) through class_variable_defined?): self is the class. */
 void mrbbc_getcv(MV *dst, const MV *self, const char *name);
 void mrbbc_setcv(const MV *self, const char *name, const MV *val);
+void mrbbc_getcv_lex(MV *dst, const MV *self, const char *scope, const char *name);
+void mrbbc_setcv_lex(const MV *self, const char *scope, const char *name, const MV *val);
+void mrbbc_cvar_scope(MV *dst, const MV *self, const char *scope);
 void mrbbc_cvar_defined(MV *dst, const MV *scope, const MV *name);
 
 /* The tag of a value (enum mrbbc_tag), for code outside the runtime that tests a value (a boxed integer's is MRBBC_INT). */
@@ -333,6 +336,7 @@ enum { MRBBC_LIT_END, MRBBC_LIT_SYM, MRBBC_LIT_I8, MRBBC_LIT_I32, MRBBC_LIT_NIL,
        MRBBC_LIT_CSLOT /* the constant slot (mrbbc_cslot_set) of the SETCONST before */ };
 void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, MV *tmp);
 void mrbbc_visibility(MV *dst, const MV *self, MV *mode, MV *argv, long argc, int visibility);
+void mrbbc_visibility_splat(MV *dst, const MV *self, MV *mode, const MV *ary, int visibility, int singleton);
 void mrbbc_visibility_singleton(MV *dst, const MV *self, MV *argv, long argc, int visibility);
 void mrbbc_undef(const MV *target, const char *name, int singleton);
 void mrbbc_def_in(const MV *cls, const char *name, int id, long min, long max, int flags);
@@ -493,6 +497,7 @@ void mrbbc_class(MV *dst, const MV *cbase, const MV *super, const char *name, co
  * scope's name makes that full name keeps the string instead of building its own */
 void mrbbc_class_in(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target, const char *full);
 void mrbbc_module_in(MV *dst, const MV *cbase, const char *name, const MV *target, const char *full);
+void mrbbc_class_lex(MV *dst, const MV *cbase, const MV *super, const char *name, const char *scope);
 void mrbbc_module_lex(MV *dst, const MV *cbase, const char *name, const char *scope);
 void mrbbc_native_class(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target);
 /* A superclass must be a class (TypeError otherwise), and a reopened class must have the superclass it was made with. */
@@ -1163,6 +1168,7 @@ void mrbbc_set_bool(MV *dst, int truth);
 void mrbbc_puts(MV *argv, long n);
 /* Kernel#warn of argv[1..n] (argv[0] is self, replaced by $stderr once the program set it): see mrbbc_warn in mrbrt.c. */
 void mrbbc_warn(MV *argv, long n);
+void mrbbc_warn_kw(MV *argv, long n);
 /* Prints a value the way mruby's p prints it (inspect), then a newline. */
 void mrbbc_print(const MV *v);
 
@@ -1258,6 +1264,21 @@ void mrbbc_class_singleton(MV *dst, const MV *cbase, const MV *super, const char
 void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc);
 void mrbbc_const_decl_splat(MV *dst, const MV *recv, const MV *ary, int which);
 void mrbbc_deprecate_constant(MV *dst, const MV *recv, const MV *argv, long argc);
+/* ruby2_keywords (see mrbrt.c): the marks, and what the methods and the splat calls of such a program do */
+/* a call of the runtime's own method (__core__NAME in closed_world_prelude.rb): see mrbrt.c */
+void mrbbc_core_enter(const MV *recv, const char *name);
+void mrbbc_core_leave(void);
+void mrbbc_send_core_dyn(MV *ret, MV *argv, MV *blk, long argc, long kw, const MV *name, int pub);
+void mrbbc_send_core_named(MV *ret, MV *argv, MV *blk, long argc, long kw, const char *name, int pub);
+void mrbbc_send_core(MV *ret, MV *argv, MV *blk, long argc, long kw, const char *name);
+void mrbbc_ruby2_keywords(MV *dst, const MV *recv, const MV *argv, long argc);
+void mrbbc_ruby2_keywords_singleton(MV *dst, const MV *self, const MV *argv, long argc);
+void mrbbc_r2k_hash(MV *dst, const MV *recv, const MV *hash, int ask);
+void mrbbc_r2k_enter(MV *argv, long argc, long kw, long id);
+long mrbbc_r2k_splat(const MV *ary);
+long mrbbc_r2k_vrest(const MV *rx, const MV *ext);
+long mrbbc_r2k_argc(const MV *ary, long kw);
+int mrbbc_call_r2k(MV *dst, MV *argv, long argc, const MV *recv, long kw, const char *bshapes);
 void mrbbc_ruby2_keywords(MV *dst, const MV *recv, const MV *argv, long argc);
 void mrbbc_setconst_object(const char *name, const MV *val);
 int mrbbc_const_defined(const char *name);
@@ -1356,6 +1377,13 @@ void mrbbc_floor(MV *dst, const MV *recv);
 void mrbbc_divmod(MV *dst, const MV *recv, const MV *other);
 /* Array#sort_by with a block: the elements in the order of the block values */
 void mrbbc_ary_sort_by_blk(MV *dst, const MV *recv, const MV *blk);
+void mrbbc_blockless(MV *ret, MV *argv, long argc, const char *name);
+void mrbbc_struct_kwinit(const MV *cls, const MV *flag);
+void mrbbc_struct_new_dyn(MV *dst, MV *argv, long argc, long kw, int rid, int wid, const char *shadow);
+void mrbbc_minmax_n(MV *dst, const MV *recv, const MV *count, int max);
+void mrbbc_sum_init(MV *dst, const MV *recv, const MV *init, const MV *blk);
+void mrbbc_core_named(MV *dst, const MV *recv, const char *name);
+void mrbbc_autoload_note(MV *dst, const MV *recv, const MV *name);
 /* Float#finite? (which 0), nan? (1) and infinite? (2) */
 void mrbbc_flt_pred(MV *dst, const MV *recv, int which);
 /* Integer#times with a block: the block gets each integer below the receiver */
@@ -1523,7 +1551,9 @@ enum mrbbc_core_extra { MRBBC_CX_CAUSE, MRBBC_CX_SET_BACKTRACE, MRBBC_CX_BACKTRA
                         MRBBC_CX_PRIVATE_INSTANCE_METHODS, MRBBC_CX_DECONSTRUCT, MRBBC_CX_DECONSTRUCT_KEYS,
                         MRBBC_CX_PAT_VALUES, MRBBC_CX_EXCEPT, MRBBC_CX_LAST_MATCH,
                         MRBBC_CX_REGEXP_UNION, MRBBC_CX_REGEXP_ESCAPE,
-                        MRBBC_CX_INSTANCE_VARIABLES, MRBBC_CX_REMOVE_CONST, MRBBC_CX_CONSTANTS };
+                        MRBBC_CX_INSTANCE_VARIABLES, MRBBC_CX_REMOVE_CONST, MRBBC_CX_CONSTANTS,
+                        MRBBC_CX_SINGLETON_METHODS, MRBBC_CX_METHODS, MRBBC_CX_PROTECTED_INSTANCE_METHODS, MRBBC_CX_PUBLIC_METHODS,
+                        MRBBC_CX_PRIVATE_METHODS, MRBBC_CX_PROTECTED_METHODS };
 void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
 /* MATCHERR: NoMatchingPatternError "pattern not matched" (mruby 4.1's message) unless v is truthy */
 void mrbbc_matcherr(const MV *v);

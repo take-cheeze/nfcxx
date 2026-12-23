@@ -108,7 +108,8 @@ constexpr int kCxCause = 0, kCxSetBacktrace = 1, kCxBacktraceLocations = 2, kCxF
               kCxPrivateInstanceMethods = 20, kCxDeconstruct = 21, kCxDeconstructKeys = 22,
               kCxPatValues = 23, kCxExcept = 24, kCxLastMatch = 25,
               kCxRegexpUnion = 26, kCxRegexpEscape = 27, kCxInstanceVariables = 28,
-              kCxRemoveConst = 29, kCxConstants = 30;
+              kCxRemoveConst = 29, kCxConstants = 30, kCxSingletonMethods = 31, kCxMethods = 32, kCxProtectedInstanceMethods = 33,
+              kCxPublicMethods = 34, kCxPrivateMethods = 35, kCxProtectedMethods = 36;
 // Kernel#rand and srand, a generator's rand, Random#seed, Array#shuffle, shuffle! and sample (enum mrbbc_random; append only)
 constexpr int kRndKernelRand = 0, kRndRand = 1, kRndSrand = 2, kRndSeed = 3, kRndShuffle = 4, kRndShuffleBang = 5,
               kRndSample = 6, kRndKernelSrand = 7;
@@ -133,6 +134,12 @@ int core_extra_method(const std::string &name, unsigned n) {
   if (n <= 1 && name == "instance_methods") return kCxInstanceMethods;
   if (n <= 1 && name == "public_instance_methods") return kCxPublicInstanceMethods;
   if (n <= 1 && name == "private_instance_methods") return kCxPrivateInstanceMethods;
+  if (n <= 1 && name == "protected_instance_methods") return kCxProtectedInstanceMethods;
+  if (n <= 1 && name == "singleton_methods") return kCxSingletonMethods;
+  if (n <= 1 && name == "methods") return kCxMethods;
+  if (n <= 1 && name == "public_methods") return kCxPublicMethods;
+  if (n <= 1 && name == "private_methods") return kCxPrivateMethods;
+  if (n <= 1 && name == "protected_methods") return kCxProtectedMethods;
   if (n == 0 && name == "lazy") return kCxLazy;
   if (n == 0 && name == "force") return kCxForce;
   // the pattern-matching protocol (an array pattern's deconstruct, a hash pattern's deconstruct_keys) of Array, Hash and
@@ -449,7 +456,7 @@ struct Shared {
   // Class.new(superclass) { ... } and Struct.new(:a, ...) { ... } with a literal block, by their site (class_exec_site), and
   // those blocks (class blocks): the runtime runs one with the new class as self, as CRuby's class_eval of the block does, so
   // a def in it defines a method of the class, and a bare private, protected or public sets its default visibility
-  std::set<std::pair<const mrb::Irep *, std::size_t>> class_exec_sites;
+  std::set<std::pair<const mrb::Irep *, std::size_t>> class_exec_sites, struct_dyn_sites;
   // sends of union, escape and quote whose receiver is the constant Regexp (regexp_class_send): Regexp.union and
   // Regexp.escape (mrbbc_core_extra); any other receiver's (Array#union, CGI.escape) is an ordinary call
   std::set<std::pair<const mrb::Irep *, std::size_t>> regexp_class_sites;
@@ -491,6 +498,7 @@ struct Shared {
   std::map<const mrb::Irep *, std::string> class_super;
   std::set<const mrb::Irep *> mixin_bodies;  // the class bodies that include, prepend or extend (owner_chain_clear)
   std::set<const mrb::Irep *> module_bodies;  // the module bodies (a module is in no superclass chain: may_inherit)
+  std::set<std::string> type_paths;  // the same with SETCONSTs of any value, by full name (collect_type_paths)
   std::set<std::string> type_names;  // the classes and modules the program makes (CLASS, MODULE, and constants of the above)
   // obj.singleton_class.alias_method(new, old) and singleton_class.alias_method(new, old) (singleton_alias_site): the
   // singleton_class calls, which leave obj in their register, and the alias_method calls, an alias among obj's singleton
@@ -1016,6 +1024,9 @@ int g_call_error_bytes = 352;
 bool g_rc_counts = false;  // LowerOptions::rc_counts: a register copy counts the word it stores
 bool g_rc_heap = false;    // LowerOptions::rc_heap_counts (or rc_counts): a heap store of the lowered code counts
 bool g_shared_dispatch = false;
+// the program names ruby2_keywords (or Hash.ruby2_keywords_hash): a method's rest parameter may end in a flagged Hash, which
+// a splat call passes as its keywords (r2k_program)
+bool g_r2k = false;
 bool g_direct_static_sends = true;  // LowerOptions::direct_static_sends (--no-direct-static-sends turns direct_static_target off)
 bool g_visibility_used = false;  // the program names a visibility keyword: explicit calls may hit a private method (type_class_prepare)
 // the program loads code it does not compile in (a call of require, require_relative, load or autoload): a name it defines
@@ -4207,17 +4218,30 @@ bool wide_sdef(const std::vector<mrb::Insn> &insns, std::size_t i) {
 
 // The member names of a Struct.new(:a, :b) call at insns[i] (SEND R[a] :new n): R[a] is the constant Struct, loaded just before
 // the symbols, and each argument R[a+1..a+n] is a Symbol literal loaded right before the call, in order. Empty otherwise.
+// A literal `keyword_init: true` (false, nil) may follow the names: its value is in the register after its key's.
+unsigned block_reg(unsigned a, unsigned n, unsigned k);
 std::vector<std::string> struct_names(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
   const mrb::Insn &in = insns[i];
   if ((in.op != mrb::OP_SEND && in.op != mrb::OP_SENDB) || sym_at(irep, in.args[1], in.pc) != "new") return {};
   const unsigned n = in.args[2] & 0x0f;
-  if ((in.args[2] >> 4) != 0 || n == 0 || n == 15) return {};
+  const unsigned kws = in.args[2] >> 4;
+  if (kws > 1 || n == 0 || n == 15) return {};
   std::vector<std::string> names(n);
   std::size_t j = i;
   // with a literal block (SENDB): the BLOCK into the block register is right before the call
   if (in.op == mrb::OP_SENDB) {
-    if (j == 0 || insns[j - 1].op != mrb::OP_BLOCK || insns[j - 1].args[0] != in.args[0] + n + 1) return {};
+    if (j == 0 || insns[j - 1].op != mrb::OP_BLOCK || insns[j - 1].args[0] != block_reg(in.args[0], n, kws)) return {};
     --j;
+  }
+  if (kws == 1) {
+    if (j > 0 && ext_prefix(insns[j - 1])) --j;
+    if (j < 2) return {};
+    const mrb::Insn &val = insns[--j];
+    if ((val.op != mrb::OP_LOADTRUE && val.op != mrb::OP_LOADFALSE && val.op != mrb::OP_LOADNIL) || val.args[0] != in.args[0] + n + 2) return {};
+    if (ext_prefix(insns[j - 1])) --j;
+    if (j == 0) return {};
+    const mrb::Insn &key = insns[--j];
+    if (key.op != mrb::OP_LOADSYM || key.args[0] != in.args[0] + n + 1 || sym_at(irep, key.args[1], key.pc) != "keyword_init") return {};
   }
   for (unsigned k = n; k > 0; --k) {
     if (j > 0 && ext_prefix(insns[j - 1])) --j;  // a LOADSYM(EXT2) of a symbol past 255, or the call's own prefix
@@ -4238,6 +4262,21 @@ std::vector<std::string> struct_names(const mrb::Irep &irep, const std::vector<m
   const mrb::Insn &recv = insns[--j];
   if (recv.op != mrb::OP_GETCONST || recv.args[0] != in.args[0] || sym_at(irep, recv.args[1], recv.pc) != "Struct") return {};
   return names;
+}
+
+// A Struct.new whose member names are not literal (`Struct.new(*NAMES) { }`, `keyword_init: flag`): R[a] is the constant Struct, set
+// by the last instruction before the call that writes it. The class is made at run time (mrbbc_struct_new_dyn).
+bool struct_dyn_site(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
+  const mrb::Insn &in = insns[i];
+  if ((in.op != mrb::OP_SEND && in.op != mrb::OP_SENDB) || sym_at(irep, in.args[1], in.pc) != "new") return false;
+  if (!struct_names(irep, insns, i).empty()) return false;
+  for (std::size_t j = i; j-- > 0;) {
+    const mrb::Insn &p = insns[j];
+    if (is_jump_op(p.op) || p.op == mrb::OP_RETURN) return false;
+    if (p.args.empty() || p.args[0] != in.args[0]) continue;
+    return p.op == mrb::OP_GETCONST && sym_at(irep, p.args[1], p.pc) == "Struct";
+  }
+  return false;
 }
 
 // The calls on a singleton class that the lowering takes (singleton_alias_site's kind): alias_method(new, old),
@@ -4335,12 +4374,12 @@ std::size_t singleton_alias_site(const mrb::Irep &irep, const std::vector<mrb::I
 // literal members with a literal block (struct_names); nullptr otherwise. The runtime checks the receiver too.
 const mrb::Irep *class_exec_site(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
   const mrb::Insn &in = insns[i];
-  if (in.op != mrb::OP_SENDB || sym_at(irep, in.args[1], in.pc) != "new" || (in.args[2] >> 4) != 0) return nullptr;
-  const unsigned n = in.args[2] & 0x0f;
-  if (i == 0 || insns[i - 1].op != mrb::OP_BLOCK || insns[i - 1].args[0] != in.args[0] + n + 1) return nullptr;
+  if (in.op != mrb::OP_SENDB || sym_at(irep, in.args[1], in.pc) != "new") return nullptr;
+  const unsigned n = in.args[2] & 0x0f, k = in.args[2] >> 4;
+  if (i == 0 || insns[i - 1].op != mrb::OP_BLOCK || insns[i - 1].args[0] != block_reg(in.args[0], n, k)) return nullptr;
   const mrb::Irep *blk = &child_at(irep, insns[i - 1].args[1], insns[i - 1].pc);
-  if (!struct_names(irep, insns, i).empty()) return blk;
-  if (n > 1) return nullptr;
+  if (!struct_names(irep, insns, i).empty() || struct_dyn_site(irep, insns, i)) return blk;
+  if (n > 1 || k != 0) return nullptr;
   for (std::size_t j = i - 1; j-- > 0;) {
     const mrb::Insn &p = insns[j];
     if (is_jump_op(p.op) || p.op == mrb::OP_RETURN) return nullptr;
@@ -4579,8 +4618,7 @@ bool sclass_call(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb:
       in.op == mrb::OP_SSEND && in.args[2] >= 1 && in.args[2] != 15 && (in.args[2] >> 4) == 0)
     return true;
   const bool bare = in.op == mrb::OP_SSEND0 || in.args[2] == 0;
-  return (bare || (in.op == mrb::OP_SSEND && (in.args[2] >> 4) == 0 && (in.args[2] & 0x0f) != 15 &&
-                   sh.defined.count(name) == 0)) &&
+  return (bare || (in.op == mrb::OP_SSEND && (in.args[2] >> 4) == 0 && sh.defined.count(name) == 0)) &&
          (name == "private" || name == "public" || name == "protected");
 }
 
@@ -4794,6 +4832,20 @@ bool literal_string_array(const Shared &sh, const mrb::Irep &irep, const std::ve
   return false;
 }
 
+// Whether an instruction of the body (or a SETUPVAR of a block in it) may write the parameter's register
+bool param_assigned(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, unsigned reg) {
+  for (const mrb::Insn &w : insns) {
+    if (!w.args.empty() && w.op != mrb::OP_ENTER && !is_jump_op(w.op) && w.args[0] == reg) return true;
+  }
+  for (const mrb::Irep *b : irep_tree(irep)) {
+    if (b == &irep) continue;
+    for (const mrb::Insn &w : decode_lowered(*b)) {
+      if (w.op == mrb::OP_SETUPVAR) return true;
+    }
+  }
+  return false;
+}
+
 // If `reg` at `idx` holds parameter `1 <= p <= req` of `irep` (tracing through MOVE with no intervening overwrite), returns `p`, else 0.
 unsigned param_of_reg(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx, unsigned reg) {
   Params params;
@@ -4811,8 +4863,10 @@ unsigned param_of_reg(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns
           break;
         }
       }
-      if (!jumped && r >= 1 && static_cast<long>(r) <= params.req) return r;
-      return 0;
+      if (r < 1 || static_cast<long>(r) > params.req) return 0;
+      // (a jump before it, `define_method(name) if test`, changes nothing of a parameter that nothing assigns)
+      if (jumped && param_assigned(irep, insns, r)) return 0;
+      return r;
     }
     const mrb::Insn &w = insns[j];
     if (w.op == mrb::OP_ENTER && r >= 1 && static_cast<long>(r) <= params.req) return r;
@@ -5347,8 +5401,13 @@ std::set<const mrb::Irep *> prune_uncalled_bodies(const mrb::Module &module, con
   std::set<const mrb::Irep *> reached;
   std::map<std::string, std::vector<const mrb::Irep *>> waiting;  // a name not live yet -> the bodies its defs give
   std::vector<const mrb::Irep *> work{&module.root};
-  auto name_live = [&](const std::string &name) {
+  std::function<void(const std::string &)> name_live = [&](const std::string &name) {
     if (!live.insert(name).second) return;
+    // (a super or an alias of a core method reaches its __super__ method, core_super_aliases)
+    std::string word = name;
+    for (const auto &op : kCoreOperators)
+      if (name == op.first) word = op.second;
+    if (name.rfind("__super__", 0) != 0) name_live("__super__" + word);
     const auto w = waiting.find(name);
     if (w == waiting.end()) return;
     for (const mrb::Irep *body : w->second) work.push_back(body);
@@ -5608,6 +5667,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
   collect(sh, module.root, Kind::Main, true, true, nullptr);
+  core_super_aliases(sh);
   collect_define_methods(sh);
   hint_const_attr_names(sh);
   sh.static_mixins = options.static_mixins;
@@ -5717,6 +5777,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
   collect(sh, module.root, Kind::Main, true, true, nullptr);
+  core_super_aliases(sh);
   collect_define_methods(sh);
   hint_const_attr_names(sh);
   sh.static_mixins = options.static_mixins;
@@ -6531,6 +6592,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
   collect(sh, root, Kind::Main, true, true, nullptr);
+  core_super_aliases(sh);
   collect_define_methods(sh);
   hint_const_attr_names(sh);
   sh.static_mixins = options.static_mixins;
@@ -7081,8 +7143,9 @@ void scope_singleton_constants(mrb::Irep &irep, unsigned &site) {
     if (in.op != mrb::OP_EXEC || in.args[1] >= irep.reps.size()) continue;
     mrb::Irep &body = irep.reps[in.args[1]];
     scope_singleton_constants(body, site);
-    if (i < 2 || insns[i - 1].op != mrb::OP_SCLASS || insns[i - 2].op != mrb::OP_GETCONST ||
-        insns[i - 2].args[0] != in.args[0] || made.count(sym_at(irep, insns[i - 2].args[1], insns[i - 2].pc)) == 0)
+    const std::size_t at = before(insns, i);
+    if (at == 0 || at >= insns.size() || insns[at].op != mrb::OP_SCLASS || insns[at - 1].op != mrb::OP_GETCONST ||
+        insns[at - 1].args[0] != in.args[0] || made.count(sym_at(irep, insns[at - 1].args[1], insns[at - 1].pc)) == 0)
       continue;
     std::map<std::string, std::string> names;
     const std::string mark = "#" + std::to_string(++site);

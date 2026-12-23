@@ -319,6 +319,21 @@ bool owner_chain_clear(const Shared &sh, const mrb::Irep *method, const std::str
   return true;
 }
 
+// whether method is an instance method of a core class whose instances are no objects of the program (Array, String, Integer, ...),
+// or of a subclass of one: a self call may be the builtin
+bool core_self_method(const Shared &sh, const mrb::Irep *method) {
+  static const std::set<std::string> kCore = {"Array", "Hash", "String", "Symbol", "Integer", "Float", "Numeric", "Range", "Proc", "Regexp",
+                                              "MatchData", "Struct", "Data", "Exception", "Time", "Set", "Enumerator", "NilClass", "TrueClass",
+                                              "FalseClass", "Object", "Kernel", "Enumerable", "Comparable", "Method", "Rational", "Complex"};
+  const auto cls = sh.method_class.find(method);
+  if (cls == sh.method_class.end()) return false;
+  const std::string owner = sclass_base(body_cref(sh, cls->second));
+  std::vector<std::string> chain;
+  if (kCore.count(owner) != 0) return true;
+  class_chain(sh, owner, chain);
+  return std::any_of(chain.begin(), chain.end(), [&](const std::string &c) { return c != "Object" && c != "Kernel" && kCore.count(c) != 0; });
+}
+
 bool self_builtin(const std::string &name, unsigned n, bool has_blk = false) {
   SendMode mode = SendMode::kDirect;
   if (send_family(name, mode)) return n >= 1;
@@ -331,8 +346,9 @@ bool self_builtin(const std::string &name, unsigned n, bool has_blk = false) {
   if (name == "message") return n == 0;
   // the class variable reflection, const_set, remove_instance_variable and instance_methods of self (mrbbc_core_extra)
   const int extra = core_extra_method(name, n);
-  if ((extra >= kCxCvarGet && extra <= kCxPublicInstanceMethods) || extra == kCxPrivateInstanceMethods || extra == kCxInstanceVariables ||
-      extra == kCxConstants || extra == kCxSetBacktrace)
+  if ((extra >= kCxCvarGet && extra <= kCxPublicInstanceMethods) || extra == kCxPrivateInstanceMethods || extra == kCxProtectedInstanceMethods || extra == kCxInstanceVariables ||
+      extra == kCxConstants || extra == kCxSetBacktrace || extra == kCxSingletonMethods || extra == kCxMethods ||
+      (extra >= kCxPublicMethods && extra <= kCxProtectedMethods))
     return true;
   int which = 0;
   if (name == "encode" || name == "encode!") return n <= 2;

@@ -111,3 +111,7 @@ remove_method_runtime_name, undef_method_runtime_name, alias_method_runtime_name
 compact_sends is CRuby's run (the pinned mruby refuses a protected method with an explicit receiver). string_sub_hash,
 string_subclass_bang and data_instance_method are CRuby's run (a String subclass's own methods, a Hash's default proc in
 gsub, and Data are not in the pinned mruby).
+singleton_methods is CRuby's run (the pinned mruby lists other names), with the closed world's NotImplementedError for the
+list of a core class's singleton methods. cvar_lexical_scope is CRuby's run (the pinned mruby looks a class variable up from self's class). blockless_filters is
+CRuby's run: the pinned mruby lacks the Enumerators of `filter_map`, `reject` and the others without a block.
+visibility_splat is CRuby's run (the pinned mruby has no private of a computed list and no module_function visibility).

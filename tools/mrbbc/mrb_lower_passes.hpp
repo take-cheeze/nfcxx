@@ -2,7 +2,48 @@
 // function is lowered (collect and the *_prepare family: constants, instance variable layouts, direct and static sends,
 // inlined callees) and the emitters they share.
 
+// The names of the base of the CLASS or MODULE insns[i] when it is a constant chain, `A::B` of `class A::B::C`: GETCONST A and GETMCNST B
+// into R[a], after which only the superclass R[a+1] is loaded. Empty for a class of no base, or another one.
+std::vector<std::string> class_base_chain(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
+  const mrb::Insn &in = insns[i];
+  std::size_t j = before(insns, i);
+  while (j < insns.size() && (insns[j].op == mrb::OP_LOADNIL || insns[j].op == mrb::OP_GETCONST || insns[j].op == mrb::OP_GETMCNST) &&
+         insns[j].args[0] == in.args[0] + 1 && in.op == mrb::OP_CLASS)
+    j = before(insns, j);
+  std::vector<std::string> chain;
+  while (j < insns.size() && insns[j].op == mrb::OP_GETMCNST && insns[j].args[0] == in.args[0]) {
+    chain.insert(chain.begin(), sym_at(irep, insns[j].args[1], insns[j].pc));
+    j = before(insns, j);
+  }
+  if (j >= insns.size() || insns[j].op != mrb::OP_GETCONST || insns[j].args[0] != in.args[0]) return {};
+  chain.insert(chain.begin(), sym_at(irep, insns[j].args[1], insns[j].pc));
+  return chain;
+}
+
+// Shared::type_paths: the constants that the class and module bodies and the top level of the program make, by full name (a base is
+// taken as a constant of the scope the class is written in).
+void collect_type_paths(Shared &sh, const mrb::Irep &irep, const std::string &scope) {
+  const std::vector<mrb::Insn> insns = decode_lowered(irep);
+  std::map<std::uint32_t, std::string> pending;
+  for (std::size_t i = 0; i < insns.size(); ++i) {
+    const mrb::Insn &in = insns[i];
+    if (in.op == mrb::OP_SETCONST) {
+      sh.type_paths.insert((scope.empty() ? "" : scope + "::") + sym_at(irep, in.args[1], in.pc));
+    } else if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) {
+      std::string path = scope.empty() ? "" : scope + "::";
+      for (const std::string &part : class_base_chain(irep, insns, i)) path += part + "::";
+      pending[in.args[0]] = path + sym_at(irep, in.args[1], in.pc);
+      sh.type_paths.insert(pending[in.args[0]]);
+    } else if (in.op == mrb::OP_SCLASS) {
+      pending.erase(in.args[0]);
+    } else if (in.op == mrb::OP_EXEC && pending.count(in.args[0]) != 0) {
+      collect_type_paths(sh, child_at(irep, in.args[1], in.pc), pending[in.args[0]]);
+    }
+  }
+}
+
 void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool home_prog, const mrb::Irep *method) {
+  if (kind == Kind::Main && sh.type_paths.empty()) collect_type_paths(sh, irep, std::string());
   // what each child is: a method body (TDEF), a block body (BLOCK) or a class body (EXEC), and for a block whether its home
   // is not a method (the block is made by the main program, a class body, or a block of one of those)
   const bool child_home_main = kind == Kind::Main || kind == Kind::Class || (kind == Kind::Block && home_main);
@@ -103,24 +144,28 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
         pending_super[in.args[0]] = path;
         if (path == "BasicObject") sh.basic_object = true;
       }
-      // `class A::B` (or `class A::B::C`) at the top level: the base R[a] is a constant chain (GETCONST A, GETMCNST B), after
-      // which only the superclass R[a+1] is loaded. The body's cref is the one class A::B, not A then B: the scope is written
-      // "A|B" (`|` joins the names of one cref; the runtime reads it as `::` and never walks out to A).
-      if (sh.lexical.count(&irep) == 0 || sh.lexical.at(&irep).empty()) {
-        std::string base;
-        std::size_t j = before(insns, i);
-        while (j < insns.size() && (insns[j].op == mrb::OP_LOADNIL || insns[j].op == mrb::OP_GETCONST ||
-                                     insns[j].op == mrb::OP_GETMCNST) && insns[j].args[0] == in.args[0] + 1 && in.op == mrb::OP_CLASS)
-          j = before(insns, j);
-        std::vector<std::string> chain;
-        while (j < insns.size() && insns[j].op == mrb::OP_GETMCNST && insns[j].args[0] == in.args[0]) {
-          chain.push_back(sym_at(irep, insns[j].args[1], insns[j].pc));
-          j = before(insns, j);
+      // `class A::B` (or `class A::B::C`): the base R[a] is a constant chain. The body's cref is the one class A::B, not A then B:
+      // the scope is written "A|B" (`|` joins the names of one cref; the runtime reads it as `::` and never walks out to A). In a
+      // scope M the base is M's own constant A when the program makes one there or nowhere it could be seen from (M::A may be a module
+      // that Zeitwerk makes for a directory): "M::A|B". A base of an outer scope has no such name, and keeps the last one.
+      const std::vector<std::string> chain = class_base_chain(irep, insns, i);
+      if (!chain.empty()) {
+        const auto lx = sh.lexical.find(&irep);
+        std::string outer = lx == sh.lexical.end() ? std::string() : lx->second;
+        for (std::size_t bar = outer.find('|'); bar != std::string::npos; bar = outer.find('|', bar)) outer.replace(bar, 1, "::");
+        bool own = outer.empty() || (outer.find("<<") == std::string::npos && sh.type_paths.count(outer + "::" + chain[0]) != 0);
+        if (!own && outer.find("<<") == std::string::npos) {
+          own = true;
+          for (std::string at = outer; !at.empty() && own;) {
+            const std::size_t cut = at.rfind("::");
+            at = cut == std::string::npos ? std::string() : at.substr(0, cut);
+            own = sh.type_paths.count(at.empty() ? chain[0] : at + "::" + chain[0]) == 0;
+          }
         }
-        if (j < insns.size() && insns[j].op == mrb::OP_GETCONST && insns[j].args[0] == in.args[0]) {
-          base = sym_at(irep, insns[j].args[1], insns[j].pc);
-          for (auto it = chain.rbegin(); it != chain.rend(); ++it) base += "|" + *it;
-          pending_cls[in.args[0]] = base + "|" + pending_cls[in.args[0]];
+        if (own) {
+          std::string base;
+          for (const std::string &part : chain) base += part + "|";
+          pending_cls[in.args[0]] = base + pending_cls[in.args[0]];
         }
       }
     }
@@ -293,7 +338,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) sh.type_names.insert(sym_at(irep, in.args[1], in.pc));
     if (in.op == mrb::OP_SETCONST && i > 0 && insns[i - 1].args.size() > 0 && insns[i - 1].args[0] == in.args[0] &&
         (sh.class_exec_sites.count({&irep, insns[i - 1].pc}) != 0 || sh.data_sites.count({&irep, insns[i - 1].pc}) != 0 ||
-         sh.struct_sites.count({&irep, insns[i - 1].pc}) != 0 ||
+         sh.struct_sites.count({&irep, insns[i - 1].pc}) != 0 || sh.struct_dyn_sites.count({&irep, insns[i - 1].pc}) != 0 ||
          ((insns[i - 1].op == mrb::OP_SEND || insns[i - 1].op == mrb::OP_SEND0) &&
           sym_at(irep, insns[i - 1].args[1], insns[i - 1].pc) == "new" && i > 1 && insns[i - 2].op == mrb::OP_GETCONST &&
           (sym_at(irep, insns[i - 2].args[1], insns[i - 2].pc) == "Class" ||
@@ -301,6 +346,19 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       sh.type_names.insert(sym_at(irep, in.args[1], in.pc));
     if (in.op == mrb::OP_SEND || in.op == mrb::OP_SENDB) {
       const std::vector<std::string> members = struct_names(irep, insns, i);
+      // (member names known at run time: the run-time reader and writer are theirs)
+      if (struct_dyn_site(irep, insns, i)) {
+        sh.struct_dyn_sites.insert({&irep, in.pc});
+        sh.dyn_any_scope = true;
+        if (sh.dyn_reader < 0) {
+          sh.dyn_reader = next_method_id(sh);
+          sh.methods.push_back(nullptr);
+        }
+        if (sh.dyn_writer < 0) {
+          sh.dyn_writer = next_method_id(sh);
+          sh.methods.push_back(nullptr);
+        }
+      }
       if (!members.empty()) {
         auto &site = sh.struct_sites[{&irep, in.pc}];
         for (const std::string &m : members) {
@@ -410,6 +468,9 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
                 else expanded += ch;
               }
               sh.dm_names.emplace_back(cref, std::move(expanded));
+              // (a hint, as hint_const_attr_names': a call of the name looks a method up first, so the run-time name is no
+              // name the lowering calls as a builtin; a name the loop never defines is dispatched as any program name)
+              if (pattern == "\x01") sh.dm_name_candidates.emplace_back(elem, call);
             }
           } else if (kind == Kind::Method) {
             sh.dm_param_sites.push_back({&irep, dm_param, cref, pattern, call});
@@ -457,24 +518,27 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
         sh.classes.push_back(body);
       }
       child_kind[in.args[1]] = std::make_pair(Kind::Class, false);
-      // `class << obj` is SCLASS R[a] then EXEC R[a] of the body: a body run this way defines singleton methods
-      if (i > 0 && insns[i - 1].op == mrb::OP_SCLASS && insns[i - 1].args[0] == in.args[0]) {
+      // `class << obj` is SCLASS R[a] then EXEC R[a] of the body (an EXT before it for child 256 or later): a body run this way
+      // defines singleton methods
+      const std::size_t open_at = before(insns, i);
+      if (open_at < insns.size() && insns[open_at].op == mrb::OP_SCLASS && insns[open_at].args[0] == in.args[0]) {
+        const mrb::Insn *obj = open_at > 0 ? &insns[open_at - 1] : nullptr;  // the instruction that made R[a]
         sh.sclass_bodies.insert(body);
         // `class << self` in a class body: LOADSELF R[a]; SCLASS R[a]; EXEC R[a] (sclass_self)
         // (or `class << Time` in `class Time`: GETCONST of the class's own name, the same class)
-        if (kind == Kind::Class && i > 1 && sh.lexical.count(&irep) != 0 && !sh.lexical.at(&irep).empty() &&
-            sh.sclass_bodies.count(&irep) == 0 && insns[i - 2].args[0] == in.args[0] &&
-            (insns[i - 2].op == mrb::OP_LOADSELF ||
-             (insns[i - 2].op == mrb::OP_GETCONST && sym_at(irep, insns[i - 2].args[1], insns[i - 2].pc) == cref_last(sh.lexical.at(&irep))))) {
+        if (kind == Kind::Class && obj != nullptr && sh.lexical.count(&irep) != 0 && !sh.lexical.at(&irep).empty() &&
+            sh.sclass_bodies.count(&irep) == 0 && !obj->args.empty() && obj->args[0] == in.args[0] &&
+            (obj->op == mrb::OP_LOADSELF ||
+             (obj->op == mrb::OP_GETCONST && sym_at(irep, obj->args[1], obj->pc) == cref_last(sh.lexical.at(&irep))))) {
           sh.sclass_self.insert(body);
           sclass_child.insert(in.args[1]);
-        } else if (kind == Kind::Main && i > 1 && insns[i - 2].op == mrb::OP_GETCONST && insns[i - 2].args[0] == in.args[0] &&
+        } else if (kind == Kind::Main && obj != nullptr && obj->op == mrb::OP_GETCONST && obj->args[0] == in.args[0] &&
                    (sh.lexical.count(&irep) == 0 || sh.lexical.at(&irep).empty())) {
           // `class << Time` at the top level (R[a] = the top-level constant; SCLASS R[a]; EXEC R[a]): self of the body is that
           // class, as in a `class << self` body of it (a constant of its singleton class), scoped as "Time::<<"
           sh.sclass_self.insert(body);
           sclass_child.insert(in.args[1]);
-          sclass_const[in.args[1]] = sym_at(irep, insns[i - 2].args[1], insns[i - 2].pc);
+          sclass_const[in.args[1]] = sym_at(irep, obj->args[1], obj->pc);
         }
       }
     }
@@ -993,16 +1057,28 @@ struct CallArgs {
   std::string argv, argc, kw;
 };
 
-CallArgs vrest_call_args(Ctx &c, const std::string &key, const std::string &self, unsigned a, unsigned k);
+CallArgs vrest_call_args(Ctx &c, const std::string &key, const std::string &self, unsigned a, unsigned k, bool r2k = false);
 
 // in_place: a call of a program method (or a native one) without keywords or a splat takes R[a] .. R[a+n] as its vector, as
 // vm.c's SEND does (a self call puts self in R[a] first, as its SSEND does). The callee binds the vector before it writes
 // *ret (mrbbc_bind; a native hook reads its arguments first, MrbbcNativeHook's contract), and the registers past R[a] are
 // the call's own, dead after it.
 CallArgs emit_call_args(Ctx &c, const std::string &key, const std::string &self, unsigned a, unsigned n, unsigned k,
-                        bool in_place = false) {
-  if (n == 15 && c.vrest_x != 0 && a + 1 == c.vrest_x) return vrest_call_args(c, key, self, a, k);
+                        bool in_place = false, bool passes_kw = false) {
+  const bool r2k = g_r2k && n == 15 && k == 0 && (in_place || passes_kw);
+  if (n == 15 && c.vrest_x != 0 && a + 1 == c.vrest_x) return vrest_call_args(c, key, self, a, k, r2k);
   CallArgs r;
+  if (r2k) {
+    // the last element may be the flagged Hash of a ruby2_keywords method: the call's keywords, where it is in the vector
+    r.kw = c.fresh();
+    c.line("(let " + r.kw + " long (call long &\"mrbbc_r2k_splat\" " + c.reg(a + 1) + "))");
+    r.argv = c.fresh();
+    c.line("(let " + r.argv + " (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_splat_argv\" " + self + " " + c.reg(a + 1) +
+           "))");
+    r.argc = c.fresh();
+    c.line("(let " + r.argc + " long (call long &\"mrbbc_r2k_argc\" " + c.reg(a + 1) + " " + r.kw + "))");
+    return r;
+  }
   if (in_place && n != 15 && k == 0) {
     if (self != c.reg(a)) c.line("(copy " + vsize() + " " + c.reg(a) + " " + self + ")");
     r.kw = kw_flag(c, 0, 0);
@@ -1061,7 +1137,7 @@ void emit_blockless_enum(Ctx &c, Shared &sh, const std::string &name, unsigned a
 // The vector of a forwarding call `f(*a)` of a rest parameter that is not made (vrest_plan): R[a+1] holds the count, the
 // elements are in the frame's extra registers, and mrbbc_vrest_argv makes them the vector (self in the register before them,
 // the keyword hash after them). R[a+1] is read through a name of its own, so the caller can tell that nothing else read it.
-CallArgs vrest_call_args(Ctx &c, const std::string &key, const std::string &self, unsigned a, unsigned k) {
+CallArgs vrest_call_args(Ctx &c, const std::string &key, const std::string &self, unsigned a, unsigned k, bool r2k) {
   c.vrest_used = true;
   CallArgs r;
   const std::string rx = c.fresh(), ext = c.fresh();
@@ -1083,12 +1159,14 @@ CallArgs vrest_call_args(Ctx &c, const std::string &key, const std::string &self
     c.line("(let " + r.argv + " (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_vrest_argv_kw\" " + self + " " + rx + " " +
            ext + " " + kw + "))");
   } else {
-    r.kw = kw_flag(c, 0, 0);
+    r.kw = r2k ? c.fresh() : kw_flag(c, 0, 0);
+    if (r2k) c.line("(let " + r.kw + " long (call long &\"mrbbc_r2k_vrest\" " + rx + " " + ext + "))");
     c.line("(let " + r.argv + " (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_vrest_argv\" " + self + " " + rx + " " +
            ext + "))");
   }
   r.argc = c.fresh();
-  c.line("(let " + r.argc + " long (call long &\"mrbbc_vrest_argc\" " + rx + "))");
+  c.line("(let " + r.argc + " long (call long &\"" + (r2k ? "mrbbc_r2k_argc" : "mrbbc_vrest_argc") + "\" " + rx +
+         (r2k ? " " + r.kw : std::string()) + "))");
   return r;
 }
 
@@ -1572,7 +1650,7 @@ void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, cons
     const std::string obj = "newobj" + tag;
     c.add_slot(obj, kV());
     c.line("(eval (call void &\"mrbbc_alloc_splat\" $\"" + obj + "\" " + c.reg(a) + "))");
-    const CallArgs ca = emit_call_args(c, "newargv" + tag, "$\"" + obj + "\"", a, n, k);
+    const CallArgs ca = emit_call_args(c, "newargv" + tag, "$\"" + obj + "\"", a, n, k, false, true);
     call_init(ca.argv, ca.argc, ca.kw, c.reg(a));
     c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + obj + "\")");
     return;
@@ -1636,6 +1714,98 @@ void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, cons
   const std::string kw = kw_flag(c, k, a + n + 1);
   call_init(vec, "(const long " + num(n) + ")", kw, in_place ? "$\"newret\"" : c.reg(a));
   finish();
+}
+
+// The operators as words, for the __super__ and __core__ names (the same table as core_word's in mrbrt.c)
+const std::vector<std::pair<const char *, const char *>> kCoreOperators = {
+    {"[]", "op_aref"}, {"[]=", "op_aset"}, {"<<", "op_lshift"}, {"+", "op_plus"}, {"-", "op_minus"}, {"*", "op_times"},
+    {"&", "op_and"}, {"|", "op_or"}, {"==", "op_eq"}, {"!=", "op_neq"}, {"===", "op_eqq"}, {"<=>", "op_cmp"}, {"=~", "op_match"},
+    {"<", "op_lt"}, {"<=", "op_le"}, {">", "op_gt"}, {">=", "op_ge"}};
+// A call of __core__NAME (the __super__NAME methods of closed_world_prelude.rb): the runtime's own method NAME, whatever methods of
+// the name the program defines. While the call is lowered the program has no method of the name, by a def or by a run-time
+// definition; the call is no builtin call a later definition would have to reach, so it leaves sh.shadow as it was.
+bool g_in_core_call = false;
+struct CoreCall {
+  Ctx &c;
+  Shared &sh;
+  std::string name;
+  bool on, was_defined = false, was_native = false, was_top = false, was_shadow = false, dyn_names = false, alias_dyn = false;
+  int dm_id = -1, dyn_reader = -1, dyn_writer = -1;
+  decltype(Shared::dm_names) dm_names;
+  std::vector<int> named;
+  static constexpr const char *kPrefix = "__core__";
+  CoreCall(Ctx &ctx, Shared &shared, const std::string &full, const std::string &recv)
+      : c(ctx), sh(shared), name(full), on(full.rfind(kPrefix, 0) == 0) {
+    if (!on) return;
+    g_in_core_call = true;
+    name = full.substr(std::strlen(kPrefix));
+    for (const auto &op : kCoreOperators)
+      if (name == op.second) name = op.first;
+    was_defined = sh.defined.erase(name) != 0;
+    was_native = sh.native_names.erase(name) != 0;
+    was_top = sh.top.erase(name) != 0;
+    was_shadow = sh.shadow.count(name) != 0;
+    named.swap(sh.methods_named[name]);
+    dm_names.swap(sh.dm_names);
+    dyn_names = std::exchange(sh.dyn_names, false);
+    alias_dyn = std::exchange(sh.singleton_alias_dyn, false);
+    dm_id = std::exchange(sh.dm_id, -1);
+    dyn_reader = std::exchange(sh.dyn_reader, -1);
+    dyn_writer = std::exchange(sh.dyn_writer, -1);
+    c.line("(eval (call void &\"mrbbc_core_enter\" " + recv + " " + sym_cstr(sh, name) + "))");
+  }
+  CoreCall(const CoreCall &) = delete;
+  CoreCall &operator=(const CoreCall &) = delete;
+  ~CoreCall() {
+    if (!on) return;
+    g_in_core_call = false;
+    c.line("(eval (call void &\"mrbbc_core_leave\"))");
+    if (was_defined) sh.defined.insert(name);
+    if (was_native) sh.native_names.insert(name);
+    if (was_top) sh.top.insert(name);
+    if (!was_shadow) sh.shadow.erase(name);
+    if (named.empty()) sh.methods_named.erase(name);
+    else sh.methods_named[name].swap(named);
+    dm_names.swap(sh.dm_names);
+    sh.dyn_names = dyn_names;
+    sh.singleton_alias_dyn = alias_dyn;
+    sh.dm_id = dm_id;
+    sh.dyn_reader = dyn_reader;
+    sh.dyn_writer = dyn_writer;
+  }
+};
+
+// The __super__ method of a core method's name, or "" when the program (closed_world_prelude.rb) has none
+std::string core_super_name(const Shared &sh, const std::string &name) {
+  std::string word = name;
+  for (const auto &op : kCoreOperators)
+    if (name == op.first) word = op.second;
+  word = "__super__" + word;
+  return sh.defined.count(word) != 0 ? word : std::string();
+}
+
+// An alias of a core method the program does not define, and a method that calls super, may reach the __super__ method of the name
+// (closed_world_prelude.rb): both are listed as aliases of it, so a call of the name has its body among the ones it may run.
+void core_super_aliases(Shared &sh) {
+  const auto aliases = sh.aliases;
+  std::set<std::pair<std::string, std::string>> added;
+  for (const auto &al : aliases) added.insert({al.first, core_super_name(sh, al.second)});
+  const std::function<bool(const mrb::Irep &)> has_super = [&](const mrb::Irep &irep) {
+    for (const mrb::Insn &in : decode_lowered(irep))
+      if (in.op == mrb::OP_SUPER) return true;
+    for (const mrb::Irep &child : irep.reps)
+      if (has_super(child)) return true;
+    return false;
+  };
+  for (const mrb::Irep *body : sh.methods) {
+    if (body == nullptr) continue;
+    const auto named = sh.method_names.find(body);
+    if (named == sh.method_names.end()) continue;
+    const std::string target = core_super_name(sh, named->second);
+    if (!target.empty() && added.count({named->second, target}) == 0 && has_super(*body)) added.insert({named->second, target});
+  }
+  for (const auto &al : added)
+    if (!al.second.empty()) sh.aliases.push_back(al);
 }
 
 // How a call of a method finds it. kDirect is an explicit receiver's call: a top-level method is private, so the call is
@@ -3055,6 +3225,8 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
                   if (w.args.empty() || w.args[0] != reg) continue;
                   if (w.op == mrb::OP_LOADSYM) {
                     sh.visibility_names.insert(sym_at(*irep, w.args[1], w.pc));
+                    // (a private Class#new is a singleton method the runtime runs, ALIAS_BUILTIN: a call of the name looks it up)
+                    if (sym_at(*irep, w.args[1], w.pc) == "new") sh.native_names.insert("new");
                     found_sym = true;
                   }
                   break;
@@ -3138,6 +3310,16 @@ bool static_dyn_computed(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
   return !literal_name(irep, insns, i, insns[i].args.at(0) + 1, literal);
 }
 
+// Whether the program names ruby2_keywords or Hash.ruby2_keywords_hash (g_r2k), called or sent
+bool r2k_program(const mrb::Irep &root) {
+  for (const mrb::Irep *irep : irep_tree(root)) {
+    for (const auto &s : irep->syms) {
+      if (s == "ruby2_keywords" || s == "ruby2_keywords_hash") return true;
+    }
+  }
+  return false;
+}
+
 void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   g_self_fact.clear();
   g_const_fact.clear();
@@ -3158,6 +3340,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   g_class_chain.clear();
   g_subclass_unknown = false;
   collect_gvar_aliases(root);
+  g_r2k = r2k_program(root);
   if (g_module_mode) return;
   static const std::set<std::string> rebinding = {
       "eval",       "instance_eval", "class_eval", "module_eval", "class_exec", "module_exec", "instance_exec", "const_set",

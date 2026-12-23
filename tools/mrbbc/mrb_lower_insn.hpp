@@ -1410,7 +1410,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             throw Refused("refused: SUPER of no arguments in a define_method body (super or super(), which the bytecode does "
                           "not tell apart here) is not lowered yet (pc " + std::to_string(in.pc) + ")");
           }
-          const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+          const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k, false, true);
           const unsigned blk = block_reg(x[0], n, k);
           const std::string id = c.fresh(), neg = c.fresh();
           c.line("(let " + id + " int (call int &\"mrbbc_dm_super\" " + c.reg(0) + " " + dm_frame(c, sh, irep, dm_body) + " " +
@@ -1438,7 +1438,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // method's parameters, in order), so both take the same path. k = 15 is a splat of keyword arguments (a `**h`).
         const unsigned n = x[1] & 0x0f, k = x[1] >> 4;
         const std::string name = sh.method_names.at(home);
-        const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+        const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k, false, true);
         // the block is after the arguments and the keyword pairs
         const unsigned blk = block_reg(x[0], n, k);
         // the superclass method's number, or -1 for the builtin initialize (BasicObject#initialize, which gives nil)
@@ -1565,9 +1565,12 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           break;
         }
         // block_given? is the Kernel method that reads the frame's block: the frame's own block, or none at the top level
-        // defined?(@@x) is __defined_cvar_scope.class_variable_defined?(:@@x): the scope is self (see GETCV)
+        // defined?(@@x) is __defined_cvar_scope.class_variable_defined?(:@@x): the scope as GETCV's
         if (name == "__defined_cvar_scope" && in.op == mrb::OP_SSEND0 && sh.defined.count(name) == 0) {
-          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          const auto lex = sh.lexical.find(&irep);
+          if (lex == sh.lexical.end() || lex->second.empty()) c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          else
+            c.line("(eval (call void &\"mrbbc_cvar_scope\" " + c.reg(x[0]) + " " + c.reg(0) + " @\"" + symbol_data(sh, lex->second) + "\"))");
           break;
         }
         // global_variables, Kernel's: the globals set so far (defined?($x) is global_variables.include?(:$x))
@@ -1702,6 +1705,16 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           if (sd) c.line("))");
           break;
         }
+        // the same three with a splat of names, or more than 14 (mrbbc_visibility_splat unpacks the Array)
+        if ((name == "private" || name == "public" || name == "protected") && k == 0 && n == 15 && in.op != mrb::OP_SSENDB &&
+            sh.defined.count(name) == 0) {
+          const bool singleton = sh.sclass_bodies.count(&irep) != 0;
+          const bool scope = singleton || kind == Kind::Main || kind == Kind::Class || kind == Kind::Block;
+          c.line("(eval (call void &\"mrbbc_visibility_splat\" " + c.reg(x[0]) + " " + c.reg(0) + " " +
+                 (scope ? "$\"visibility\"" : "(const long 0)") + " " + c.reg(x[0] + 1) + " (const int " +
+                 num(name == "private" ? 1 : name == "protected" ? 2 : 0) + ") (const int " + num(singleton ? 1 : 0) + ")))");
+          break;
+        }
         // private, public or protected in a `class << obj` body (sclass_call): bare sets default visibility, with names
         // sets visibility of singleton methods.
         if (sh.sclass_bodies.count(&irep) != 0 && (name == "private" || name == "public" || name == "protected") &&
@@ -1737,11 +1750,14 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                  "\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
           break;
         }
-        // ruby2_keywords(names...) of a class or module body (also a `class << self` one): it marks the methods CRuby passes a
-        // keyword Hash through; the closed world's calls keep keywords apart already, so it is nil (Module#ruby2_keywords)
+        // ruby2_keywords(names...) of a class or module body (also a `class << self` one): it marks the methods, whose rest
+        // parameter then ends in a flagged Hash for a call with keywords (mrbbc_ruby2_keywords). The value is nil.
         if (name == "ruby2_keywords" && (kind == Kind::Class || kind == Kind::Main || sh.sclass_bodies.count(&irep) != 0) && sh.defined.count(name) == 0 && k == 0 &&
             n != 15 && in.op != mrb::OP_SSENDB) {
-          store_tag(c, c.reg(x[0]), kTagNil);
+          const bool scl = sh.sclass_bodies.count(&irep) != 0;
+          const CallArgs ca = emit_call_args(c, "r2kargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+          c.line("(eval (call void &\"" + std::string(scl ? "mrbbc_ruby2_keywords_singleton" : "mrbbc_ruby2_keywords") + "\" " +
+                 c.reg(x[0]) + " " + c.reg(0) + " " + ca.argv + " " + ca.argc + "))");
           break;
         }
         // private_constant(names...) of a class or module body (not a `class << obj` one): the named constants of self become
@@ -1892,7 +1908,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         }
         // A receiver's print/puts overrides Kernel output only on that receiver; once $stdout is set to a program value,
         // they dispatch to its puts/print (a program method: the unwind check follows).
-        if ((name == "puts" || name == "print" || name == "warn") && k == 0 && n <= 15 && in.op != mrb::OP_SSENDB) {
+        if ((name == "puts" || name == "print" || name == "warn") && (k == 0 || (name == "warn" && k != 15)) && n <= 15 &&
+            in.op != mrb::OP_SSENDB) {
           const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           const bool dispatch = sh.defined.count(name) != 0;
           if (dispatch) {
@@ -1910,7 +1927,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             c.line("(let " + missing + " bool (lt.s int " + id + " (const int 0)))");
             c.line("(if " + missing + " (then");
           }
-          const char *fn = name == "puts" ? "mrbbc_puts" : name == "warn" ? "mrbbc_warn" : "mrbbc_kernel_print";
+          // (warn's uplevel: and category: are a Hash after the arguments: mrbbc_warn_kw)
+          const char *fn = name == "puts" ? "mrbbc_puts" : k != 0 ? "mrbbc_warn_kw" : name == "warn" ? "mrbbc_warn" : "mrbbc_kernel_print";
           c.line("(eval (call void &\"" + std::string(fn) + "\" " + ca.argv + " " + ca.argc + "))");
           emit_unwind_check(c);
           store_tag(c, c.reg(x[0]), kTagNil);
@@ -1937,12 +1955,13 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                  num(name == "rand" ? kRndKernelRand : kRndKernelSrand) + ")))");
           break;
         }
-        // caller and caller_locations of a program that defines neither (mrbbc_core_extra: the runtime's one stand-in frame)
-        if ((name == "caller" || name == "caller_locations") && sh.defined.count(name) == 0 && k == 0 && n <= 2 &&
-            in.op != mrb::OP_SSENDB) {
+        // caller and caller_locations (mrbbc_core_extra: the runtime's one stand-in frame), when self has no method of the name
+        if ((name == "caller" || name == "caller_locations") && k == 0 && n <= 2 && in.op != mrb::OP_SSENDB) {
+          const bool sd = self_dispatch_open(nil_block(c, "sdnil" + std::to_string(in.pc)), false);
           c.line("(eval (call void &\"mrbbc_core_extra\" " + c.reg(x[0]) + " " + c.reg(0) + " " + c.reg(0) + " " +
                  c.reg(n ? x[0] + 1 : x[0]) + " (const long " + num(n) + ") (const int " +
                  num(name == "caller" ? kCxCaller : kCxCallerLocations) + ")))");
+          if (sd) c.line("))");
           break;
         }
         // raise(..., cause: value) of a program that does not define raise (mrbbc_raise_cause): the one keyword pair is the
@@ -2369,7 +2388,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             ((n == 0 && (name == "name" || name == "ancestors" || name == "constants" || name == "superclass" ||
                          name == "instance_variables")) ||
              (n <= 1 && (name == "instance_methods" || name == "public_instance_methods" ||
-                         name == "private_instance_methods")))) {
+                         name == "private_instance_methods" || name == "protected_instance_methods")))) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, false, SendMode::kSelf);
           break;
@@ -2453,7 +2472,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // The same for the public core methods a module's method may call on its self whichever class that is (ActiveSupport's
         // deep_merge! merge!, autoload's name, mattr_reader's singleton_class?): the program defines none, so self's call of
         // one is the core method, and a self with none raises NoMethodError, as CRuby's.
-        const bool core_self_name = name == "merge!" || name == "slice" || name == "name" || name == "singleton_class?";
+        const bool core_self_name = name == "merge!" || name == "slice" || name == "name" || name == "singleton_class?" ||
+                                    name == "__autoload_note";
         // (a builtin's name the program defines for other classes too: the call looks the name up on self at run time, as an
         // explicit call does, and the core method answers when no def of the core class does)
         if ((sh.defined.count(name) == 0 || (mruby_builtin_name(name) && core_class_scope(sh, irep))) && kind != Kind::Main &&
@@ -2570,9 +2590,12 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // a self call that no method of self may answer, in a program that defines method_missing (a proxy's, or a class
         // rooted at BasicObject): the lookup, then self's method_missing (lower_send's dispatch miss), not the lookup's
         // NoMethodError (`def go = size` in a class whose method_missing forwards, another class defining `size`)
-        if (direct_m < 0 && (sh.defined.count("method_missing") != 0 || sh.basic_object) && sh.defined.count(name) != 0 &&
-            name != "method_missing" && name != "respond_to_missing?" && name != "initialize" && name != "new" && k == 0 &&
-            n != 15 && !g_module_mode && sh.native_names.count(name) == 0 && vsites.calls.count(idx) == 0) {
+        // The same in a method of a core class the program reopens (or of a subclass of one): a name another class defines is the
+        // builtin of an Array, a String, ... (`class Array; def second_half = drop(size / 2)` beside a class that defines drop).
+        const bool core_self = !own_class_def && home != nullptr && core_self_method(sh, home);
+        if (direct_m < 0 && (sh.defined.count("method_missing") != 0 || sh.basic_object || core_self) && sh.defined.count(name) != 0 &&
+            name != "method_missing" && name != "respond_to_missing?" && name != "initialize" && name != "new" && (k == 0 || (core_self && in.op != mrb::OP_SSENDB)) &&
+            (n != 15 || core_self) && !g_module_mode && sh.native_names.count(name) == 0 && vsites.calls.count(idx) == 0) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, in.op == mrb::OP_SSENDB, SendMode::kSelf);
           break;
@@ -2695,7 +2718,15 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         const bool has_c = in.op != mrb::OP_SEND0;
         const unsigned n = has_c ? (x[2] & 0x0f) : 0;
         const unsigned k = has_c ? (x[2] >> 4) : 0;
-        const std::string name = method_name(x[1]);
+        const CoreCall core(c, sh, method_name(x[1]), c.reg(x[0]));
+        const std::string &name = core.name;
+        if (core.on && k == 0 && ((name == "[]" && n == 1) || (name == "[]=" && n == 2))) {  // (GETIDX's and SETIDX's calls)
+          if (n == 1) c.line("(eval (call void &\"mrbbc_getidx\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
+          else c.line("(eval (call void &\"mrbbc_setidx\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " " + c.reg(x[0] + 2) + "))");
+          emit_unwind_check(c);
+          if (n == 2) c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(x[0] + 2) + ")");  // (the call's value: the value set)
+          break;
+        }
         emit_gem_guard(c, c.reg(x[0]), name);
         if (!g_module_mode && (kind == Kind::Main || kind == Kind::Class) && k == 0 && n != 15 &&
             in.op != mrb::OP_SENDB && vsites.calls.count(idx) == 0 &&
@@ -2731,6 +2762,20 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         if ((blk_call || any_call) && n == 15) {
           // a splat of arguments (`d.call(*args)`): the vector the runtime builds of the Array's elements
           sh.shadow.insert(name);
+          if (g_r2k && !blk_call) {
+            const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(x[0]), x[0], n, k, false, true);
+            const std::string id = c.fresh(), go = c.fresh();
+            sh.param_shapes = true;
+            sh.user_call_kw = true;
+            c.line("(let " + id + " int (call int &\"mrbbc_call_r2k\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + " " +
+                   c.reg(x[0]) + " " + ca.kw + " @\"mrbbc_blk_shapes\"))");
+            const std::string nb = nil_block(c, "ckrnil" + std::to_string(in.pc));
+            c.line("(let " + go + " bool (lt.s int " + id + " (const int 0)))");
+            c.line("(if " + go + " (then) (else (eval (call void &\"mrbbc_user_call_kw\" " + id + " " + c.reg(x[0]) + " " + ca.argv +
+                   " " + nb + " " + ca.argc + " " + ca.kw + "))))");
+            emit_unwind_check(c);
+            break;
+          }
           const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(x[0]), x[0], n, k);
           c.line("(eval (call void &\"" + std::string(blk_call ? "mrbbc_call_block" : "mrbbc_call_any") + "\" " + c.reg(x[0]) + " " +
                  c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
@@ -2996,12 +3041,16 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
       }
       case mrb::OP_GETCV:
       case mrb::OP_SETCV: {
-        // R[a] = @@Syms[b] (GETCV), or @@Syms[b] = R[a] (SETCV), with self (R(0)) as the scope (mrbbc_getcv, mrbbc_setcv)
+        // R[a] = @@Syms[b] (GETCV), or @@Syms[b] = R[a] (SETCV), in the class or module the
+        // body is written in (its lexical scope), or with self (R(0)) as the scope in none (mrbbc_getcv, mrbbc_setcv)
         const std::string sym = "@\"" + symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\"";
+        const auto lex = sh.lexical.find(&irep);
+        const bool in_class = lex != sh.lexical.end() && !lex->second.empty();
+        const std::string fn = in_class ? "_lex\" " : "\" ", at = in_class ? " @\"" + symbol_data(sh, lex->second) + "\" " : " ";
         if (in.op == mrb::OP_GETCV) {
-          c.line("(eval (call void &\"mrbbc_getcv\" " + c.reg(x[0]) + " " + c.reg(0) + " " + sym + "))");
+          c.line("(eval (call void &\"mrbbc_getcv" + fn + c.reg(x[0]) + " " + c.reg(0) + at + sym + "))");
         } else {
-          c.line("(eval (call void &\"mrbbc_setcv\" " + c.reg(0) + " " + sym + " " + c.reg(x[0]) + "))");
+          c.line("(eval (call void &\"mrbbc_setcv" + fn + c.reg(0) + at + sym + " " + c.reg(x[0]) + "))");
         }
         break;
       }
@@ -3314,8 +3363,19 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
       case mrb::OP_CLASS: {
         // R[a] = the class Syms[b] with superclass R[a+1] (nil: Object). It is defined under the class its cbase R[a] names,
         // else under the class body's own class (self), else at the top level; an existing class of the name is reopened.
+        if (kind == Kind::Block) {
+          // in a block: a class of the block's lexical scope, as MODULE's
+          const auto scope = sh.lexical.find(&irep);
+          const std::string lex = scope == sh.lexical.end() ? std::string() : scope->second;
+          if (lex.find("<<") != std::string::npos)
+            throw Refused("refused: CLASS in a block of a class << body is not lowered yet (pc " + std::to_string(in.pc) + ")");
+          c.line("(eval (call void &\"mrbbc_class_lex\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " @\"" +
+                 symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" @\"" + symbol_data(sh, lex) + "\"))");
+          emit_class_word(c, irep, in.pc, x[0]);
+          break;
+        }
         if (kind != Kind::Main && kind != Kind::Class) {
-          throw Refused("refused: CLASS in a method or a block is not lowered yet (pc " + std::to_string(in.pc) + ")");
+          throw Refused("refused: CLASS in a method is not lowered yet (pc " + std::to_string(in.pc) + ")");
         }
         const std::string target = kind == Kind::Class ? c.reg(0) : c.reg(x[0]);
         if (kind == Kind::Class && sh.sclass_self.count(&irep) != 0) {
@@ -3353,12 +3413,12 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         std::size_t m = idx + 1;
         if (m < insns.size() && ext_prefix(insns[m])) ++m;
         if (m < insns.size() && wide_sdef(insns, m)) break;
-        if (idx + 1 < insns.size() && insns[idx + 1].op != mrb::OP_EXEC) {
+        if (m < insns.size() && insns[m].op != mrb::OP_EXEC) {
           // the body is empty (`class << obj; end`): no EXEC follows, R[a] is the singleton class
           c.line("(eval (call void &\"mrbbc_singleton_class\" " + c.reg(x[0]) + " " + c.reg(x[0]) + "))");
           break;
         }
-        if (idx + 1 >= insns.size() || insns[idx + 1].args[0] != x[0]) {
+        if (m >= insns.size() || insns[m].args[0] != x[0]) {
           throw Refused("refused: SCLASS not followed by the EXEC of its body (pc " + std::to_string(in.pc) + ")");
         }
         break;
@@ -3797,7 +3857,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       if (kind == Kind::Class && sh.sclass_self.count(&irep) != 0) {
         auto opens = [](const mrb::Insn &o) { return o.op == mrb::OP_CLASS || o.op == mrb::OP_MODULE; };
         if (opens(in)) continue;
-        if (in.op == mrb::OP_EXEC && i > 0 && opens(insns[i - 1]) && insns[i - 1].args[0] == in.args[0]) continue;
+        const std::size_t open_at = before(insns, i);
+        if (in.op == mrb::OP_EXEC && open_at < insns.size() && opens(insns[open_at]) && insns[open_at].args[0] == in.args[0]) continue;
       }
       if (in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) {
         // named, so that a report sorts it by the method (a gem's delegate, mruby's define_method, ...)
@@ -3992,6 +4053,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       kwop = c.fresh();
       c.line("(let " + kwop + " long (call long &\"mrbbc_dm_kw\"))");
     }
+    // a ruby2_keywords method: the call's keyword Hash, the last element of the rest parameter, is a flagged copy
+    // (a line of its own before the bind, so the bind stays out of the frame's entry call)
+    const bool r2k = method && g_r2k && pr.rest != 0 && pr.kd == 0;
+    if (r2k) {
+      c.line("(eval (call void &\"mrbbc_r2k_enter\" %1 %3 %4 (const long " + num(number_of(sh.method_ids, irep, "method")) + ")))");
+    }
     const unsigned long strict_f = (method || sh.dm_bodies.count(&irep) != 0 || sh.lambda_bodies.count(&irep) != 0) ? 1UL : 0UL;
     const unsigned long fast_f = fast_params(pr) ? 1UL : 0UL;
     const unsigned long shape = static_cast<unsigned long>(req & 0x3f) |
@@ -4005,7 +4072,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       // a rest parameter that is not made (vrest_plan): its count, and its elements in the extra registers
       c.line("(let " + c.given + " long (call long &\"mrbbc_vrest_bind\" " + c.reg(1) + " " + c.reg(vrest.ext) + " %1 %3 " +
              kwop + " (const long " + std::to_string(shape) + ")))");
-    } else if (method && !c.heap && !pr.noblock) {
+    } else if (method && !c.heap && !pr.noblock && !r2k) {
       c.enter_given = c.given;
       c.enter_shape = shape;
     } else {
@@ -4168,7 +4235,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   if (rescue || nest) c.add_slot("retval", kV());
   // The register frame in the region: the function's own (fpv), where its registers are. The region's `$"frame"` is its
   // slot of collector roots, not the frame, so the body's `$"frame"` (a block's creator frame, a unwind's identity) is fpv.
-  const std::string kData = "%90000";  // the region function's parameter: its data record
+  const std::string kData = "%900000000";  // the region function's parameter: its data record
   Region reg1, reg2, reg3;
   reg1.ctx = std::make_unique<Ctx>(sh, irep, kind, frame_regs);
   reg2.ctx = std::make_unique<Ctx>(sh, irep, kind, frame_regs);

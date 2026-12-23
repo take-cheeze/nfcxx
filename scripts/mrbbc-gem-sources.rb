@@ -160,8 +160,13 @@ module MrbbcGemSources
   # the first. The prelude is never a CRuby feature: CRuby runs the entry without it.
   # Gem::Version (rubygems/version.rb and the deprecate.rb it requires): CRuby loads rubygems before the hook, so they are not in the
   # recorded delta, and rubygems itself is left out (EXCLUDES); a gem's `Gem::Version.new(...)` compare needs only these two
-  def self.rubygems_version_files(dirs)
-    %w[rubygems/deprecate.rb rubygems/version.rb].filter_map do |name|
+  RUBYGEMS_VERSION = %w[rubygems/deprecate.rb rubygems/version.rb].freeze
+  # what a whole Gemfile's gems use besides: Gem::Requirement, Platform.local, Dependency#match?, Gem.win_platform?, the errors
+  RUBYGEMS_PLAIN = [*RUBYGEMS_VERSION, *%w[rubygems/requirement.rb rubygems/win_platform.rb rubygems/platform.rb rubygems/errors.rb
+                                           rubygems/dependency.rb]].freeze
+
+  def self.rubygems_version_files(dirs, names = RUBYGEMS_VERSION)
+    names.filter_map do |name|
       dirs.map { |d| File.join(d, name) }.find { |path| File.file?(path) }
     end
   end

@@ -260,7 +260,8 @@ typedef struct MForeign { const void *domain; void *data; void (*release)(void *
  * MV, traversed), and the byte range of each group, pos[2k] and pos[2k+1] (-1 for a group that did not match), n groups
  * (group 0 is the whole match). */
 typedef struct MRegex { OnigRegex re; char *src; long srclen; int flags; } MRegex;
-typedef struct MMatch { MV str; long n; long *pos; } MMatch;
+/* (re: the Regexp of the match, for its group names; nil for a String pattern's) */
+typedef struct MMatch { MV str; MV re; long n; long *pos; } MMatch;
 typedef struct MRange { MV first, last; int exclude; } MRange;
 /* A Complex (the tag MRBBC_CPX): its real and imaginary parts, each an Integer or a Float; frozen, as CRuby's. */
 typedef struct MCpx { MV re, im; } MCpx;
@@ -371,6 +372,7 @@ enum { LZ_MAP, LZ_SELECT, LZ_REJECT, LZ_FILTER_MAP, LZ_TAKE_WHILE, LZ_TAKE, LZ_E
 typedef struct EnumWalk EnumWalk;
 struct EnumWalk {
   int (*fn)(EnumWalk *w, const MV *item);
+  const MV *ret; /* the block's value for the producer (`map.with_index { }`: map collects it), NULL for nil; a rooted value */
   void *ctx;
   MV home; /* the identity of the break (a GC frame of no roots has it as its base) */
   int stopped;
@@ -402,6 +404,7 @@ typedef struct MHash {
     unsigned ident : 1; /* compare_by_identity: the keys are compared by identity, not by eql? */
     unsigned idx_off : 1;
     unsigned idx32 : 1;
+    unsigned r2k : 1; /* the keywords of a call of a ruby2_keywords method: a splat call passes it as keywords */
   } fl;
 } MHash;
 
@@ -547,6 +550,7 @@ typedef struct MClassX {
   struct MConst *sconsts; /* the constants of its singleton class: those a `class << self` body sets (mrbbc_setconst_singleton) */
   const char **smembers;  /* the ivar keys of the members, in order (static strings of the lowered code) */
   long nsmembers;
+  uint8_t kwinit;           /* a Struct's keyword_init: 0 not given (or nil), 1 true, 2 false */
   /* the program modules `include` put in this class or module, in the order of the includes (the last is the first after
    * the class in the method lookup, as Ruby's ancestors have it), and those `extend` put in its singleton (class methods) */
   struct MClass **incs, **exts;
@@ -566,6 +570,8 @@ typedef struct MClassX {
   struct MClass **spres;
   long nspre;
   MIvar *ivars;         /* its own instance variables (@x in a class method or body) and class variables */
+  /* the names autoload(name, path) gave it (mrbbc_autoload_note): priv is private_constant's, for the constant when it is set */
+  struct MConst *autoloads;
 } MClassX;
 
 typedef struct MClass {
@@ -649,7 +655,8 @@ enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, B
        BC_UNCAUGHT_THROW_ERROR, BC_LOCATION, BC_RANDOM, BC_LAZY, BC_TIME, BC_NO_MATCHING_PATTERN_ERROR, BC_REGEXP_ERROR,
        BC_SCRIPT_ERROR, BC_NOT_IMPLEMENTED_ERROR, BC_IO_ERROR, BC_EOF_ERROR, BC_RANGE_ERROR, BC_WEAKREF,
        BC_WEAKREF_REF_ERROR, BC_FLOAT_DOMAIN_ERROR, BC_SIGNAL, BC_PATHNAME, BC_QUEUE, BC_RATIONAL, BC_ENUMERATOR,
-       BC_SYSTEM_EXIT, BC_UNBOUND_METHOD, BC_SINGLETON_CLASS, BC_KEY_ERROR, BC_COUNT };
+       BC_SYSTEM_EXIT, BC_UNBOUND_METHOD, BC_SINGLETON_CLASS, BC_KEY_ERROR, BC_STOP_ITERATION, BC_CLOSED_QUEUE_ERROR,
+       BC_COUNT };
 
 /* what a method's owner is: an instance method of the class, a singleton method of the class (its owner's superclass chain
  * of singleton methods is what a SUPER looks in), or a singleton method of an object (owners[id] is NULL; a SUPER looks in

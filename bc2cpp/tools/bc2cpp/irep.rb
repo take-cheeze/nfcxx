@@ -369,11 +369,13 @@ end
 # +it_param+, +embedded_vars+, +mruby41+: see run_mrbc.
 def mrbc_rb_image(paths, it_param: false, embedded_vars: false, mruby41: false)
   require_relative '../mrbc_rb/mrbc_rb'
+  require_relative '../mrbc_rb/file_part'
+  source = mruby41 ? MrbcRb::FilePart.method(:read) : ->(path) { [File.binread(path), path] }
   image = MrbcRb.with_options(**MrbcRb.options, it_param: it_param, embedded_vars: embedded_vars, mruby41: mruby41) do
     if paths.size == 1
-      MrbcRb.compile_result(File.binread(paths.first), paths.first)
+      MrbcRb.compile_result(*source.call(paths.first))
     else
-      MrbcRb.compile_files_result(paths.map { |path| [File.binread(path), path] })
+      MrbcRb.compile_files_result(paths.map { |path| source.call(path) })
     end
   end
   [image, nil]

@@ -87,6 +87,7 @@ typedef uintptr_t ID;
  * follows it, so its digit arithmetic must see the same value here: the layer is 64-bit only (VALUE is 8 bytes) */
 #define HAVE_INT64_T 1
 #define SIZEOF_INT64_T 8
+#define SIZEOF_UINT64_T 8
 #define LONG_LONG long long
 #define ULONG_LONG unsigned long long
 
@@ -626,6 +627,10 @@ ID rb_frame_callee(void);
 
 /* ---- arguments ---- */
 int rb_scan_args(int argc, const VALUE *argv, const char *fmt, ...);
+/* rb_scan_args_kw's kw_splat; the layer takes a last Hash as the keywords in each case */
+#define RB_SCAN_ARGS_PASS_CALLED_KEYWORDS 0
+#define RB_SCAN_ARGS_KEYWORDS 1
+#define RB_SCAN_ARGS_LAST_HASH_KEYWORDS 3
 int rb_scan_args_kw(int kw_splat, int argc, const VALUE *argv, const char *fmt, ...);
 int rb_get_kwargs(VALUE keyword_hash, const ID *table, int required, int optional, VALUE *values);
 VALUE rb_extract_keywords(VALUE *orighash);
@@ -1065,6 +1070,11 @@ VALUE *rb_cx_debug(void);
 #define TOLOWER(c) (ISUPPER(c) ? (c) + 32 : (c))
 #define rb_isspace(c) ((c) == ' ' || (unsigned)((c) - '\t') < 5u)
 #define rb_isdigit(c) ISDIGIT(c)
+/* the functions behind the macros above: an int that is not an ASCII character is in no class and has no other case */
+static inline int rb_isalpha(int c) { return (unsigned)((c | 0x20) - 'a') < 26u; }
+static inline int rb_isalnum(int c) { return rb_isalpha(c) || (unsigned)(c - '0') < 10u; }
+static inline int rb_tolower(int c) { return (unsigned)(c - 'A') < 26u ? c + 32 : c; }
+static inline int rb_toupper(int c) { return (unsigned)(c - 'a') < 26u ? c - 32 : c; }
 #define rb_isxdigit(c) ISXDIGIT(c)
 /* CRuby's ruby/util.h: object-like, so an extension may #define strncasecmp STRNCASECMP (date does) */
 int ruby_strcasecmp(const char *s1, const char *s2);

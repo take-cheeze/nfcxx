@@ -132,6 +132,7 @@ char *rb_cx_enc_left_char_head(const char *s, const char *p, const char *e, rb_e
 #define RUBY_ENC_CODERANGE_VALID ENC_CODERANGE_VALID
 #define RUBY_ENC_CODERANGE_BROKEN ENC_CODERANGE_BROKEN
 #define ENC_CODERANGE(obj) rb_enc_str_coderange(obj)
+#define RB_ENC_CODERANGE(obj) ENC_CODERANGE(obj)
 #define ENC_CODERANGE_7BIT_P(cr) ((cr) == ENC_CODERANGE_7BIT)
 #define ENC_CODERANGE_ASCIIONLY(obj) (ENC_CODERANGE(obj) == ENC_CODERANGE_7BIT)
 #define ENC_CODERANGE_CLEAN_P(cr) ((cr) == ENC_CODERANGE_7BIT || (cr) == ENC_CODERANGE_VALID)

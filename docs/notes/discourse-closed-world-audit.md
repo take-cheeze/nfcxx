@@ -935,3 +935,24 @@ through these gaps, each with a lower test (CRuby's `.want`) or a differential t
 
 Not done: the real json parser and generator, BigDecimal and Date are not run by the interpreter (the stand-ins above); the boot
 still stops further on (see the boot log's last round).
+
+### The Discourse boot: load order, core methods, and how far it goes
+
+Measured on a build of the first 1000 parts of the source list (plus the units of the recorded eval strings); the whole world has not
+been rebuilt since.
+
+- **Load order.** A file that requires another one after its own code (a class body that ends in requires, an autoload in the middle)
+  ran whole before or after it, and constants were missing. `--split-requires` lists the parts of such a file around the files it
+  starts, by the load sites that discovery records (`load_site` in `tools/world/discover.rb`). A class or module that is cut is opened again on its own lines. A file is not cut where a
+  local variable is used on both sides, or after a bare `private` in the body. Not split: a file that is started
+  from the middle of a method or an expression.
+- **Core methods.** `super` from a subclass of a core class, an alias of a builtin, `Module.instance_method(:name).bind_call` and
+  `send(:[], ...)` find the prelude's `__super__` method of the name. The prelude must lower without the lenient switches.
+- **Strings.** `Kernel#eval` of a String runs only for a recorded unit: a string that does not depend on the call's binding. A
+  `class_eval` string that defines classes or constants is a unit that opens the class again. Of the recorded strings, 5 have no unit
+  for what they contain, and 173 come from a file outside the world; those raise NotImplementedError.
+- **`caller` in a program that defines a `caller` method** (erb's compiler.rb measures the depth with it in a class body).
+- **`module Template::Handlers` in `module ActionView`** is the scope `ActionView::Template::Handlers`; the lowering dropped `Template`.
+
+Open: `undef_method` of `dup`/`hash` on an object with `method_missing` runs the builtin; `NoMethodError#name`; reopening Fiber or
+Method; UTF-8 in `String#inspect`; the extensions that are not linked (psych, prism, nokogiri, mini_racer, protobuf and others).

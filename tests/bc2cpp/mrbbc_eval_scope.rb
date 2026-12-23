@@ -36,6 +36,24 @@ rescue ConstantScope::Unsupported
   nil
 end
 
+# Kernel#eval's strings are units when they do not depend on the call's binding
+Dir.mktmpdir('mrbbc-eval-plain') do |dir|
+  file = File.join(dir, 'plain.rb')
+  File.write(file, "module Shop\n  A = eval(CODE)\n  B = eval(CODE, binding, 'x')\n  C = eval(CODE, other)\nend\nD = eval(CODE)\n")
+  plain = ConstantScope.new([program, file], {})
+  { ["''", 2] => "''", ['{ a: ->(n) { n + 1 } }', 3] => '{ a: ->(n) { n + 1 } }', ['[OUTER, String]', 2] => '[::Shop::OUTER, String]',
+    ['OUTER', 6] => 'OUTER' }.each do |(code, line), want|
+    got = plain.rewrite_plain(code, file, line)
+    raise "plain rewrite of #{code}: #{got}, want #{want}" unless got == want
+  end
+  [["''", 4], ["''", 5], ['x', 2], ['x + 1', 2], ['helper(1)', 2], ['self', 2], ['@a', 2], ['1 +', 2], ['Y = 1', 2], ['__FILE__', 2]].each do |code, line|
+    plain.rewrite_plain(code, file, line)
+    raise "plain rewrite of #{code} at #{line}: accepted"
+  rescue ConstantScope::Unsupported
+    nil
+  end
+end
+
 checks = 0
 Dir.mktmpdir('mrbbc-eval-scope') do |dir|
   units = File.join(dir, 'units.json')

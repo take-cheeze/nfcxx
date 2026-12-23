@@ -7,10 +7,39 @@
 # CRuby itself must NOT load this file: its own core has the real methods (scripts/mrbbc-eval-units.rb discover without
 # --interp skips it).
 
+# The text the runtime reads is UTF-8 and is never transcoded: a program may restate that (rails.rb sets both), nothing else.
+class Encoding
+  def self.default_external = UTF_8
+
+  def self.default_internal = @default_internal
+
+  def self.default_external=(encoding)
+    raise ArgumentError, "default external can not be nil" if encoding.nil?
+
+    __only_utf8(encoding)
+  end
+
+  def self.default_internal=(encoding)
+    __only_utf8(encoding) unless encoding.nil?
+    @default_internal = encoding.nil? ? nil : UTF_8
+  end
+
+  def self.__only_utf8(encoding)
+    return if encoding.to_s.casecmp?("utf-8")
+
+    raise NotImplementedError, "a default encoding other than UTF-8 is not supported"
+  end
+end
+
 class Module
+  def public_class_method(*names)
+    names.flatten.each { |name| singleton_class.send(:public, name) }
+    nil
+  end
+
   # nothing is left to load: every source is compiled in, and `require` is a no-op, so an autoload never has a file to
-  # fetch. ActiveSupport::Autoload#autoload calls `super` into this one.
-  def autoload(_name, _path) = nil
+  # fetch. ActiveSupport::Autoload#autoload calls `super` into this one. The name is kept for a private_constant of it.
+  def autoload(name, _path) = __autoload_note(name)
 
   def autoload?(_name, _inherit = true) = nil
 end
@@ -20,6 +49,847 @@ class Object
   private def autoload(_name, _path) = nil
 
   private def autoload?(_name, _inherit = true) = nil
+end
+
+# The core methods the runtime has no builtin for. A builtin of the same name on another class still answers its receivers:
+# the lookup finds these on the class that has them only.
+module Enumerable
+  # how many of the values match the pattern (or the block, or are true), no more than limit
+  def self.__matches(values, pattern, block, limit)
+    found = 0
+    values.each do |value|
+      hit = pattern.empty? ? (block ? block.call(value) : value) : pattern[0] === value
+      next unless hit
+
+      found += 1
+      return found if found == limit
+    end
+    found
+  end
+
+  # the Enumerable of a program's class: over its each. What an endless each may be asked for stops as soon as it can
+  def to_a(*args, **options)
+    values = []
+    if options.empty?
+      each(*args) { |*value| values << (value.size > 1 ? value : value[0]) }
+    else
+      each(*args, **options) { |*value| values << (value.size > 1 ? value : value[0]) }
+    end
+    values
+  end
+
+  def entries(*args) = to_a(*args)
+
+  def each_entry(*args, &block)
+    return to_enum(:each_entry, *args) unless block
+
+    each(*args) { |*value| block.call(value.size > 1 ? value : value[0]) }
+    self
+  end
+
+  def first(count = (single = true; 1))
+    raise ArgumentError, "attempt to take negative size" if count < 0
+
+    values = []
+    return values if count == 0
+
+    each do |*value|
+      values << (value.size > 1 ? value : value[0])
+      break if values.size == count
+    end
+    single ? values[0] : values
+  end
+
+  def take(count) = first(count)
+
+  def find(if_none = nil, &block)
+    return to_enum(:find, if_none) unless block
+
+    each_entry { |value| return value if block.call(value) }
+    if_none&.call
+  end
+
+  def detect(if_none = nil, &block) = block ? find(if_none, &block) : to_enum(:detect, if_none)
+
+  def find_index(*target, &block)
+    return to_enum(:find_index) if target.empty? && !block
+
+    index = 0
+    each_entry do |value|
+      return index if target.empty? ? block.call(value) : value == target[0]
+
+      index += 1
+    end
+    nil
+  end
+
+  def include?(target)
+    each_entry { |value| return true if value == target }
+    false
+  end
+
+  def member?(target) = include?(target)
+
+  def take_while(&block)
+    return to_enum(:take_while) unless block
+
+    values = []
+    each_entry do |value|
+      return values unless block.call(value)
+
+      values << value
+    end
+    values
+  end
+
+  def any?(*pattern, &block) = Enumerable.__matches(self, pattern, block, 1) == 1
+
+  def none?(*pattern, &block) = Enumerable.__matches(self, pattern, block, 1) == 0
+
+  def one?(*pattern, &block) = Enumerable.__matches(self, pattern, block, 2) == 1
+
+  def all?(*pattern, &block)
+    each_entry do |value|
+      return false unless pattern.empty? ? (block ? block.call(value) : value) : pattern[0] === value
+    end
+    true
+  end
+
+  def each_with_index(*args, &block)
+    return to_enum(:each_with_index, *args) unless block
+
+    index = -1
+    each(*args) { |*value| block.call(value.size > 1 ? value : value[0], index += 1) }
+    self
+  end
+
+  def each_with_object(memo, &block)
+    return to_enum(:each_with_object, memo) unless block
+
+    each_entry { |value| block.call(value, memo) }
+    memo
+  end
+
+  def each_slice(size, &block)
+    return to_enum(:each_slice, size) unless block
+    raise ArgumentError, "invalid slice size" if size <= 0
+
+    slice = []
+    each_entry do |value|
+      slice << value
+      next if slice.size < size
+
+      full = slice
+      slice = []
+      block.call(full)
+    end
+    block.call(slice) unless slice.empty?
+    self
+  end
+
+  def each_cons(size, &block)
+    return to_enum(:each_cons, size) unless block
+    raise ArgumentError, "invalid size" if size <= 0
+
+    window = []
+    each_entry do |value|
+      window.shift if window.size == size
+      window << value
+      block.call(window.dup) if window.size == size
+    end
+    self
+  end
+
+  def cycle(count = nil, &block)
+    return to_enum(:cycle, count) unless block
+
+    to_a.cycle(count, &block)
+  end
+
+  def zip(*others, &block)
+    lists = others.map(&:to_a)
+    index = -1
+    rows = to_a.map { |value| [value, *lists.map { |list| list[index + 1] }].tap { index += 1 } }
+    return rows unless block
+
+    rows.each(&block)
+    nil
+  end
+
+  def reverse_each(&block)
+    return to_a.reverse_each unless block
+
+    to_a.reverse_each(&block)
+    self
+  end
+
+  def inject(*args, &block)
+    values = to_a
+    case args.size
+    when 0 then values.inject(&block)
+    when 1
+      if block then values.inject(args[0], &block)
+      else
+        operator = args[0]
+        memo = values[0]
+        values.drop(1).each { |value| memo = memo.__send__(operator, value) }
+        memo
+      end
+    else
+      memo = args[0]
+      values.each { |value| memo = memo.__send__(args[1], value) }
+      memo
+    end
+  end
+
+  def reduce(*args, &block) = inject(*args, &block)
+
+  def count(*target, &block)
+    found = 0
+    each_entry { |value| found += 1 if target.empty? ? (block ? block.call(value) : true) : value == target[0] }
+    found
+  end
+
+  def to_h(*args, &block) = block ? to_a(*args).to_h(&block) : to_a(*args).to_h
+
+  def to_set(&block) = block ? Set.new(to_a, &block) : Set.new(to_a)
+
+  def min(count = nil, &block) = Enumerable.__extreme(to_a, count, block, false)
+
+  def max(count = nil, &block) = Enumerable.__extreme(to_a, count, block, true)
+
+  def self.__extreme(values, count, block, largest)
+    if count
+      sorted = block ? values.sort(&block) : values.sort
+      sorted = sorted.reverse if largest
+      sorted.first(count)
+    elsif largest then block ? values.max(&block) : values.max
+    else block ? values.min(&block) : values.min
+    end
+  end
+
+  def minmax(&block) = [min(&block), max(&block)]
+
+  def sort(&block) = block ? to_a.sort(&block) : to_a.sort
+
+  def sum(start = 0, &block) = block ? to_a.sum(start, &block) : to_a.sum(start)
+
+  def uniq(&block) = block ? to_a.uniq(&block) : to_a.uniq
+
+  def drop(count) = to_a.drop(count)
+
+  def compact = to_a.compact
+
+  def tally = to_a.tally
+
+  def grep(pattern, &block) = block ? to_a.grep(pattern, &block) : to_a.grep(pattern)
+
+  def grep_v(pattern, &block) = block ? to_a.grep_v(pattern, &block) : to_a.grep_v(pattern)
+
+  def map(&block) = block ? to_a.map(&block) : to_a.map
+
+  def collect(&block) = block ? to_a.map(&block) : to_a.map
+
+  def flat_map(&block) = block ? to_a.flat_map(&block) : to_a.flat_map
+
+  def collect_concat(&block) = block ? to_a.flat_map(&block) : to_a.flat_map
+
+  def select(&block) = block ? to_a.select(&block) : to_a.select
+
+  def filter(&block) = block ? to_a.select(&block) : to_a.select
+
+  def find_all(&block) = block ? to_a.select(&block) : to_a.select
+
+  def filter_map(&block) = block ? to_a.filter_map(&block) : to_a.filter_map
+
+  def reject(&block) = block ? to_a.reject(&block) : to_a.reject
+
+  def partition(&block) = block ? to_a.partition(&block) : to_a.partition
+
+  def group_by(&block) = block ? to_a.group_by(&block) : to_a.group_by
+
+  def sort_by(&block) = block ? to_a.sort_by(&block) : to_a.sort_by
+
+  def min_by(count = nil, &block)
+    return to_a.min_by unless block
+
+    count ? to_a.min_by(count, &block) : to_a.min_by(&block)
+  end
+
+  def max_by(count = nil, &block)
+    return to_a.max_by unless block
+
+    count ? to_a.max_by(count, &block) : to_a.max_by(&block)
+  end
+
+  def minmax_by(&block) = to_a.minmax_by(&block)
+
+  def drop_while(&block) = to_a.drop_while(&block)
+
+  def chunk(&block) = to_a.chunk(&block)
+
+  def chunk_while(&block) = to_a.chunk_while(&block)
+
+  def slice_when(&block) = to_a.slice_when(&block)
+
+  def lazy = to_a.lazy
+end
+
+class Array
+  def to_ary = self
+  def assoc(key) = find { |entry| entry.is_a?(Array) && entry[0] == key }
+
+  def rassoc(value) = find { |entry| entry.is_a?(Array) && entry.size > 1 && entry[1] == value }
+
+  def chunk_while(&block) = slice_when { |a, b| !block.call(a, b) }
+
+  def cycle(count = nil, &block)
+    return to_enum(:cycle, count) unless block
+
+    until empty? || (count && count <= 0)
+      each(&block)
+      count -= 1 if count
+    end
+    nil
+  end
+
+  def collect_concat(&block) = flat_map(&block)
+
+  def minmax_by(&block) = [min_by(&block), max_by(&block)]
+
+  def each_entry(&block)
+    return to_enum(:each_entry) unless block
+
+    each(&block)
+  end
+
+  def one?(*pattern, &block) = Enumerable.__matches(self, pattern, block, 2) == 1
+
+  def none?(*pattern, &block) = Enumerable.__matches(self, pattern, block, 1) == 0
+
+  def permutation(size = self.size, &block)
+    return to_enum(:permutation, size) unless block
+
+    __permute(size, [], [], &block) if size >= 0 && size <= self.size
+    self
+  end
+
+  private def __permute(size, taken, picked, &block)
+    return block.call(picked.dup) if picked.size == size
+
+    each_index do |i|
+      next if taken.include?(i)
+
+      __permute(size, taken + [i], picked + [self[i]], &block)
+    end
+  end
+end
+
+class Hash
+  def to_proc = lambda { |key| self[key] }
+  def value?(value) = values.include?(value)
+
+  def has_value?(value) = values.include?(value)
+
+  # (these and their kin do not call a subclass's own [], []=, key? or fetch, as CRuby's do not: __core__, below)
+  def fetch_values(*keys, &block)
+    me = self
+    keys.map { |key| block ? me.__core__fetch(key, &block) : me.__core__fetch(key) }
+  end
+
+  def store(key, value)
+    me = self
+    me.__core__op_aset(key, value)
+    value
+  end
+
+  def assoc(key)
+    me = self
+    me.__core__each_pair { |name, value| return [name, value] if name == key }
+    nil
+  end
+
+  def replace(other)
+    me = self
+    me.__core__clear
+    other.each_pair { |key, value| me.__core__op_aset(key, value) }
+    me
+  end
+
+  def reject!(&block)
+    return to_enum(:reject!) unless block
+
+    before = size
+    delete_if(&block)
+    before == size ? nil : self
+  end
+
+  def transform_values!(&block)
+    return to_enum(:transform_values!) unless block
+
+    me = self
+    me.__core__keys.each { |key| me.__core__op_aset(key, block.call(me.__core__op_aref(key))) }
+    me
+  end
+
+  def rassoc(value)
+    each { |key, other| return [key, other] if other == value }
+    nil
+  end
+
+  def sort_by(&block) = to_a.sort_by(&block)
+
+  def group_by(&block) = to_a.group_by(&block)
+
+  def filter_map(&block) = to_a.filter_map(&block)
+
+  def flat_map(&block) = to_a.flat_map(&block)
+
+  def collect_concat(&block) = to_a.flat_map(&block)
+
+  def minmax_by(&block) = to_a.minmax_by(&block)
+
+  def each_entry(&block)
+    return to_a.each unless block
+
+    to_a.each(&block)
+    self
+  end
+
+  def none?(*pattern, &block) = Enumerable.__matches(self, pattern, block, 1) == 0
+
+  def one?(*pattern, &block) = Enumerable.__matches(self, pattern, block, 2) == 1
+
+  def uniq(&block) = block ? to_a.uniq(&block) : to_a.uniq
+
+  def chunk_while(&block) = to_a.chunk_while(&block)
+
+  def sort(&block) = block ? to_a.sort(&block) : to_a.sort
+
+  def tally = to_a.tally
+
+  def take(count) = first(count)
+
+  def drop(count) = to_a.drop(count)
+
+  def cycle(count = nil, &block) = to_a.cycle(count, &block)
+
+  def zip(*others)
+    lists = others.map(&:to_a)
+    to_a.map.with_index { |value, index| [value, *lists.map { |list| list[index] }] }
+  end
+
+  def take_while(&block) = to_a.take_while(&block)
+
+  def first(count = nil) = count ? to_a.first(count) : to_a.first
+
+  def count(*pair, &block)
+    return size if pair.empty? && !block
+
+    block ? to_a.count(&block) : to_a.count(pair[0])
+  end
+
+  def min(count = nil, &block) = Enumerable.__extreme(to_a, count, block, false)
+
+  def max(count = nil, &block) = Enumerable.__extreme(to_a, count, block, true)
+
+  def minmax = to_a.minmax
+
+  def to_h(&block) = block ? to_a.to_h(&block) : self
+
+  def each_slice(size, &block)
+    return to_a.each_slice(size) unless block
+
+    to_a.each_slice(size, &block)
+    self
+  end
+
+  def each_cons(size, &block)
+    return to_a.each_cons(size) unless block
+
+    to_a.each_cons(size, &block)
+    self
+  end
+
+  def shift
+    return nil if empty?
+
+    key = keys.first
+    [key, delete(key)]
+  end
+
+  def compact!
+    size = self.size
+    delete_if { |_key, value| value.nil? }
+    size == self.size ? nil : self
+  end
+
+  def transform_keys!(names = nil, &block)
+    pairs = map { |key, value| [names&.key?(key) ? names[key] : (block ? block.call(key) : key), value] }
+    me = self
+    me.__core__clear
+    pairs.each { |key, value| me.__core__op_aset(key, value) }
+    self
+  end
+end
+
+class Range
+  # (a builtin answers these for the blocks and arguments it knows; the rest go through the Array)
+  def sum(start = 0, &block) = block ? to_a.sum(start, &block) : to_a.sum(start)
+
+  def collect_concat(&block) = to_a.flat_map(&block)
+
+  def minmax_by(&block) = to_a.minmax_by(&block)
+
+  def each_entry(&block)
+    return to_a.each unless block
+
+    to_a.each(&block)
+    self
+  end
+
+  def none?(*pattern, &block) = Enumerable.__matches(self, pattern, block, 1) == 0
+
+  def one?(*pattern, &block) = Enumerable.__matches(self, pattern, block, 2) == 1
+
+  def uniq(&block) = block ? to_a.uniq(&block) : to_a.uniq
+
+  def chunk_while(&block) = to_a.chunk_while(&block)
+
+  def sort(&block) = block ? to_a.sort(&block) : to_a.sort
+
+  def tally = to_a.tally
+
+  def take(count) = first(count)
+
+  def drop(count) = to_a.drop(count)
+
+  def cycle(count = nil, &block) = to_a.cycle(count, &block)
+
+  def zip(*others)
+    lists = others.map(&:to_a)
+    to_a.map.with_index { |value, index| [value, *lists.map { |list| list[index] }] }
+  end
+
+  def compact = to_a
+
+  def any?(*pattern, &block) = Enumerable.__matches(self, pattern, block, 1) == 1
+
+  def count(*value, &block)
+    return to_a.count(&block) if block
+
+    value.empty? ? to_a.size : to_a.count(value[0])
+  end
+  def minmax = [min, max]
+
+  def each_slice(size, &block)
+    return to_a.each_slice(size) unless block
+
+    to_a.each_slice(size, &block)
+    self
+  end
+
+  def each_cons(size, &block)
+    return to_a.each_cons(size) unless block
+
+    to_a.each_cons(size, &block)
+    self
+  end
+
+  def reverse_each(&block)
+    return to_a.reverse_each unless block
+
+    to_a.reverse_each(&block)
+    self
+  end
+
+  def partition(&block) = to_a.partition(&block)
+
+  def group_by(&block) = to_a.group_by(&block)
+
+  def sort_by(&block) = to_a.sort_by(&block)
+
+  def min_by(&block) = to_a.min_by(&block)
+
+  def max_by(&block) = to_a.max_by(&block)
+end
+
+class Set
+  def collect_concat(&block) = to_a.flat_map(&block)
+
+  def minmax_by(&block) = to_a.minmax_by(&block)
+
+  def one?(*pattern, &block) = Enumerable.__matches(self, pattern, block, 2) == 1
+
+  def none?(*pattern, &block) = Enumerable.__matches(self, pattern, block, 1) == 0
+
+  def chunk_while(&block) = to_a.chunk_while(&block)
+
+  def drop(count) = to_a.drop(count)
+
+  def cycle(count = nil, &block) = to_a.cycle(count, &block)
+
+  def lazy = to_a.lazy
+
+  def min(count = nil, &block) = Enumerable.__extreme(to_a, count, block, false)
+
+  def max(count = nil, &block) = Enumerable.__extreme(to_a, count, block, true)
+
+  def each_entry(&block)
+    return to_a.each unless block
+
+    each(&block)
+  end
+
+  def each_cons(size, &block)
+    return to_a.each_cons(size) unless block
+
+    to_a.each_cons(size, &block)
+    self
+  end
+end
+
+class Regexp
+  # the group names in the order of the source (an escaped character is skipped)
+  def names = source.scan(/\\.|\(\?<([A-Za-z_]\w*)>/m).flatten.compact.uniq
+
+  def options
+    text = inspect
+    flags = text[text.rindex("/"), text.size]
+    (flags.include?("i") ? 1 : 0) | (flags.include?("x") ? 2 : 0) | (flags.include?("m") ? 4 : 0)
+  end
+end
+
+class MatchData
+  def to_a = [self[0], *captures]
+
+  def deconstruct = captures
+
+  def names = regexp.names
+
+  def named_captures(symbolize_names: false) = names.to_h { |name| [symbolize_names ? name.to_sym : name, self[name]] }
+
+  def values_at(*indexes) = to_a.values_at(*indexes)
+end
+
+class Exception
+  def full_message(highlight: false, order: :top)
+    lines = backtrace || []
+    head = "#{lines.first || $PROGRAM_NAME}: #{message} (#{self.class})"
+    [head, *lines.drop(1).map { |line| "\tfrom #{line}" }].join("\n")
+  end
+end
+
+class String
+  def to_str = to_s
+  def byteindex(pattern, offset = 0)
+    offset += bytesize if offset < 0
+    return nil if offset < 0 || offset > bytesize
+
+    before, found, = byteslice(offset, bytesize - offset).partition(pattern)
+    found.empty? && !(pattern.is_a?(String) && pattern.empty?) ? nil : offset + before.bytesize
+  end
+
+  def chr = self[0, 1]
+
+  def hex = __radix(16)
+
+  def oct = __radix(8)
+
+  private def __radix(base)
+    text = lstrip
+    negative = text.start_with?("-")
+    text = text[1, text.size - 1] if text.start_with?("-", "+")
+    prefix = text[0, 2].downcase
+    if prefix == "0x"
+      base = 16
+      text = text[2, text.size - 2]
+    elsif base == 8 && prefix == "0b"
+      base = 2
+      text = text[2, text.size - 2]
+    end
+    number = text.to_i(base)
+    negative ? -number : number
+  end
+
+  def clear = replace("")
+
+  def upto(last, exclusive = false, &block)
+    return to_enum(:upto, last, exclusive) unless block
+
+    text = self
+    until text.size > last.size
+      at_end = text == last
+      block.call(text) unless at_end && exclusive
+      break if at_end
+
+      text = text.succ
+    end
+    self
+  end
+
+  def each_grapheme_cluster(&block)
+    return grapheme_clusters.each unless block
+
+    grapheme_clusters.each(&block)
+    self
+  end
+
+  def unicode_normalize(form = :nfc)
+    return dup if ascii_only?
+
+    raise NotImplementedError, "String#unicode_normalize(#{form.inspect}) of a non-ASCII String is not in a closed program"
+  end
+
+  def unicode_normalized?(form = :nfc) = unicode_normalize(form) == self
+
+  def succ! = replace(succ)
+
+  def next! = replace(succ)
+
+  def delete!(*sets)
+    kept = delete(*sets)
+    kept == self ? nil : replace(kept)
+  end
+
+  def dump
+    text = b.inspect.gsub('\\e', '\\x1B')
+    raise NotImplementedError, "String#dump of a non-ASCII String is not in a closed program" unless ascii_only?
+
+    text
+  end
+end
+
+class Integer
+  def to_int = self
+  def to_c = Complex(self, 0)
+  def rationalize(eps = nil) = Rational(self, 1)
+  def pred = self - 1
+
+  def ord = self
+
+  def magnitude = abs
+
+  def integer? = true
+
+  def gcd(other)
+    a = abs
+    b = other.abs
+    a, b = b, a % b until b == 0
+    a
+  end
+
+  def lcm(other) = self == 0 || other == 0 ? 0 : (self / gcd(other) * other).abs
+
+  def digits(base = 10)
+    raise Math::DomainError, "out of domain" if self < 0
+
+    rest = self
+    found = [rest % base]
+    found << (rest % base) while (rest /= base) > 0
+    found
+  end
+
+  def fdiv(other) = to_f / other
+
+  def modulo(other) = self % other
+
+  def remainder(other)
+    rest = self % other
+    rest != 0 && (self < 0) != (other < 0) ? rest - other : rest
+  end
+
+  def pow(exponent, modulus = nil)
+    return self**exponent if modulus.nil?
+
+    result = 1
+    base = self % modulus
+    while exponent > 0
+      result = result * base % modulus if exponent & 1 == 1
+      base = base * base % modulus
+      exponent >>= 1
+    end
+    result % modulus
+  end
+
+  def coerce(other)
+    return [other, self] if other.is_a?(Integer)
+
+    [Float(other), to_f]
+  end
+end
+
+class Float
+  def to_int = to_i
+  def integer? = false
+
+  def magnitude = abs
+
+  def fdiv(other) = self / other
+
+  def modulo(other) = self % other
+
+  def coerce(other) = [Float(other), self]
+end
+
+class Proc
+  def >>(other) = __compose(other, self)
+
+  def <<(other) = __compose(self, other)
+
+  def yield(*args) = call(*args)
+
+  def curry(count = nil)
+    count ||= arity < 0 ? -arity - 1 : arity
+    __curry(count, [])
+  end
+
+  private def __compose(outer, inner) = lambda { |*args, **options| outer.call(inner.call(*args, **options)) }
+
+  private def __curry(count, given)
+    lambda do |*args|
+      all = given + args
+      all.size >= count ? call(*all) : __curry(count, all)
+    end
+  end
+end
+
+class Struct
+  include Enumerable
+
+  def to_h(&block)
+    pairs = members.map { |name| [name, self[name]] }
+    return pairs.to_h unless block
+
+    pairs.map { |name, value| block.call(name, value) }.to_h
+  end
+
+  def to_a = members.map { |name| self[name] }
+
+  def deconstruct = to_a
+
+  def values = to_a
+
+  def each(&block)
+    return to_a.each unless block
+
+    to_a.each(&block)
+    self
+  end
+
+  def each_pair(&block)
+    return to_h.to_a.each unless block
+
+    to_h.each { |name, value| block.call(name, value) }
+    self
+  end
+
+  def values_at(*indexes) = to_a.values_at(*indexes)
+
+  def dig(name, *rest)
+    value = self[name]
+    rest.empty? || value.nil? ? value : value.dig(*rest)
+  end
 end
 
 # rbconfig.rb is the host's (generated at the CRuby build), so no source list holds it; ActiveSupport reads
@@ -840,7 +1710,13 @@ end
 
 # Gem: rubygems itself is not in a closed program; the list has rubygems/version.rb (Gem::Version) after the prelude, which
 # gems compare versions with at load (`Gem::Version.new(JSON::VERSION) >= Gem::Version.new("2.15.2")`)
+# (Discourse's list has requirement.rb, platform.rb and dependency.rb too; the methods are the parts of rubygems.rb those files
+# and the gems ask at load: a closed program has no gem directories and no gemspecs)
 module Gem
+  def self.target_rbconfig = RbConfig::CONFIG
+  def self.loaded_specs = (@loaded_specs ||= {})
+  def self.path = (@path ||= [])
+  def self.default_dir = ""
 end
 
 # Marshal: the runtime has none (mruby-marshal is a C gem it does not link): the constant exists, so a gem that lists it
@@ -859,6 +1735,7 @@ end
 # OpenSSL: the runtime has no libcrypto. The constants a gem names at load exist (ActiveSupport::MessageEncryptor rescues
 # OpenSSL::Cipher::CipherError, KeyGenerator reads OpenSSL::Digest), and any use of a cipher, a digest or an HMAC raises
 # NotImplementedError
+# STAND-IN openssl (scripts/mrbbc-cx-ext.rb --prepare leaves it out of the prelude of a build that links the extension)
 module OpenSSL
   class OpenSSLError < StandardError; end
 
@@ -882,4 +1759,285 @@ module OpenSSL
 
   VERSION = "0.0.0"
   OPENSSL_VERSION = "closed program"
+end
+# END STAND-IN
+
+# __super__NAME: the core method NAME for a program's subclass, module or alias that reaches it: `super` in HashWithIndifferentAccess#key?,
+# `alias_method :regular_update, :update`. The lookup of a super and of an alias takes it when the program's own chain has no method
+# of the name (mrbbc_find_super, mrbbc_alias). __core__NAME(...) is a call of the runtime's own NAME that skips the program's methods
+# of that name (CoreCall in tools/mrbbc/mrb_lower_passes.hpp). An operator is op_ and a word (core_word in mrbrt.c). The
+# method lists (instance_methods, methods) leave the names out.
+class Hash
+  def __super__op_aref(arg); me = self; me.__core__op_aref(arg); end
+  def __super__key?(arg); me = self; me.__core__key?(arg); end
+  def __super__has_key?(arg); me = self; me.__core__has_key?(arg); end
+  def __super__include?(arg); me = self; me.__core__include?(arg); end
+  def __super__member?(arg); me = self; me.__core__member?(arg); end
+  def __super__key(arg); me = self; me.__core__key(arg); end
+  def __super__op_eq(arg); me = self; me.__core__op_eq(arg); end
+  def __super__eql?(arg); me = self; me.__core__eql?(arg); end
+  def __super__op_aset(key, value); me = self; me.__core__op_aset(key, value); end
+  def __super__fetch(key, *rest, &block); me = self
+    raise ArgumentError, "wrong number of arguments (given #{rest.size + 1}, expected 1..2)" if rest.size > 1
+    return me.__core__fetch(key, &block) if block
+    rest.empty? ? me.__core__fetch(key) : me.__core__fetch(key, rest[0])
+  end
+  def __super__delete(key, &block); me = self; block && !me.__core__key?(key) ? block.call(key) : me.__core__delete(key); end
+  def __super__dig(key, *rest); me = self; found = me.__core__op_aref(key); rest.empty? || found.nil? ? found : found.dig(*rest); end
+  def __super__default(*args); me = self
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+    missing = me.__core__default_proc
+    return me.__core__default unless missing
+    args.empty? ? nil : missing.call(me, args[0])
+  end
+  def __super__default=(value); me = self; me.__core__default = value; end
+  def __super__values_at(*keys); me = self; keys.map { |key| me.__core__op_aref(key) }; end
+  def __super__update(*others, &block); me = self
+    others.each do |other|
+      block ? me.__core__merge!(other, &block) : me.__core__merge!(other)
+    end
+    me
+  end
+  def __super__merge!(*others, &block); me = self
+    others.each do |other|
+      block ? me.__core__merge!(other, &block) : me.__core__merge!(other)
+    end
+    me
+  end
+  def __super__merge(*others, &block); me = self
+    copy = me.__core__dup
+    others.each do |other|
+      block ? copy.__core__merge!(other, &block) : copy.__core__merge!(other)
+    end
+    copy
+  end
+  def __super__each(&block); me = self; return me.to_enum(:each) unless block; me.__core__each(&block); end
+  def __super__each_pair(&block); me = self; return me.to_enum(:each_pair) unless block; me.__core__each_pair(&block); end
+  def __super__each_key(&block); me = self; return me.to_enum(:each_key) unless block; me.__core__each_key(&block); end
+  def __super__each_value(&block); me = self; return me.to_enum(:each_value) unless block; me.__core__each_value(&block); end
+  def __super__select(&block); me = self; return me.to_enum(:select) unless block; me.__core__select(&block); end
+  def __super__filter(&block); me = self; return me.to_enum(:filter) unless block; me.__core__filter(&block); end
+  def __super__reject(&block); me = self; return me.to_enum(:reject) unless block; me.__core__reject(&block); end
+  def __super__select!(&block); me = self; return me.to_enum(:select!) unless block; me.__core__select!(&block); end
+  def __super__filter!(&block); me = self; return me.to_enum(:filter!) unless block; me.__core__filter!(&block); end
+  def __super__keep_if(&block); me = self; return me.to_enum(:keep_if) unless block; me.__core__keep_if(&block); end
+  def __super__delete_if(&block); me = self; return me.to_enum(:delete_if) unless block; me.__core__delete_if(&block); end
+  def __super__transform_values(&block); me = self; return me.to_enum(:transform_values) unless block; me.__core__transform_values(&block); end
+  def __super__transform_keys(names = nil, &block); me = self
+    copy = {}
+    me.__core__each_pair { |key, value| copy[names&.key?(key) ? names[key] : (block ? block.call(key) : key)] = value }
+    copy
+  end
+  def __super__slice(*keys); me = self; found = {}; keys.each { |key| found[key] = me.__core__op_aref(key) if me.__core__key?(key) }; found; end
+  def __super__except(*keys); me = self
+    copy = {}
+    me.__core__each_pair { |key, value| copy[key] = value }
+    keys.each { |key| copy.delete(key) }
+    copy
+  end
+  def __super__default_proc; me = self; me.__core__default_proc; end
+  def __super__to_a; me = self; me.__core__to_a; end
+  def __super__to_s; me = self; me.__core__to_s; end
+  def __super__inspect; me = self; me.__core__inspect; end
+  def __super__hash; me = self; me.__core__hash; end
+  def __super__size; me = self; me.__core__size; end
+  def __super__length; me = self; me.__core__length; end
+  def __super__empty?; me = self; me.__core__empty?; end
+  def __super__keys; me = self; me.__core__keys; end
+  def __super__values; me = self; me.__core__values; end
+  def __super__clear; me = self; me.__core__clear; end
+  def __super__dup; me = self; me.__core__dup; end
+  def __super__clone; me = self; me.__core__clone; end
+  def __super__freeze; me = self; me.__core__freeze; end
+  def __super__invert; me = self; me.__core__invert; end
+  def __super__compact; me = self; me.__core__compact; end
+  def __super__to_hash; me = self; me.__core__to_hash; end
+  def __super__compare_by_identity; me = self; me.__core__compare_by_identity; end
+  def __super__any?(&block); me = self; block ? me.__core__any?(&block) : me.__core__any?; end
+  def __super__map(&block); me = self; return me.to_enum(:map) unless block; me.__core__map(&block); end
+  def __super__partition(&block); me = self; return me.to_enum(:partition) unless block; me.__core__partition(&block); end
+  def __super__find(&block); me = self; return me.to_enum(:find) unless block; me.__core__find(&block); end
+  def __super__min_by(&block); me = self; return me.to_enum(:min_by) unless block; me.__core__min_by(&block); end
+  def __super__max_by(&block); me = self; return me.to_enum(:max_by) unless block; me.__core__max_by(&block); end
+  def __super__sum(&block); me = self; return me.to_enum(:sum) unless block; me.__core__sum(&block); end
+  def __super__find_all(&block); me = self; return me.to_enum(:find_all) unless block; me.__core__find_all(&block); end
+  def __super__each_with_index(&block); me = self; return me.to_enum(:each_with_index) unless block; me.__core__each_with_index(&block); end
+  def __super__all?(&block); me = self; block ? me.__core__all?(&block) : me.__core__all?; end
+end
+
+class Array
+  def __super__op_aref(index, *rest); me = self; rest.empty? ? me.__core__op_aref(index) : me.__core__op_aref(index, rest[0]); end
+  def __super__slice(index, *rest); me = self; rest.empty? ? me.__core__op_aref(index) : me.__core__op_aref(index, rest[0]); end
+  def __super__op_aset(index, value, *rest); me = self; rest.empty? ? me.__core__op_aset(index, value) : me.__core__op_aset(index, value, rest[0]); end
+  def __super__op_lshift(arg); me = self; me.__core__op_lshift(arg); end
+  def __super__op_plus(arg); me = self; me.__core__op_plus(arg); end
+  def __super__op_minus(arg); me = self; me.__core__op_minus(arg); end
+  def __super__op_times(arg); me = self; me.__core__op_times(arg); end
+  def __super__op_and(arg); me = self; me.__core__op_and(arg); end
+  def __super__op_or(arg); me = self; me.__core__op_or(arg); end
+  def __super__op_cmp(arg); me = self; me.__core__op_cmp(arg); end
+  def __super__op_eq(arg); me = self; me.__core__op_eq(arg); end
+  def __super__eql?(arg); me = self; me.__core__eql?(arg); end
+  def __super__include?(arg); me = self; me.__core__include?(arg); end
+  def __super__take(arg); me = self; me.__core__take(arg); end
+  def __super__drop(arg); me = self; me.__core__drop(arg); end
+  def __super__delete_at(arg); me = self; me.__core__delete_at(arg); end
+  def __super__replace(arg); me = self; me.__core__replace(arg); end
+  def __super__delete(value, &block); me = self; block && !me.__core__include?(value) ? block.call(value) : me.__core__delete(value); end
+  def __super__push(*values); me = self; values.each { |value| me.__core__op_lshift(value) }; me; end
+  def __super__append(*values); me = self; values.each { |value| me.__core__op_lshift(value) }; me; end
+  def __super__unshift(*values); me = self; values.reverse.each { |value| me.__core__unshift(value) }; me; end
+  def __super__prepend(*values); me = self; values.reverse.each { |value| me.__core__unshift(value) }; me; end
+  def __super__concat(*lists); me = self; lists.each { |list| me.__core__concat(list) }; me; end
+  def __super__insert(index, *values); me = self; me.__core__insert(index, *values); end
+  def __super__pop(*args); me = self
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+    args.empty? ? me.__core__pop : me.__core__pop(args[0])
+  end
+  def __super__shift(*args); me = self
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+    args.empty? ? me.__core__shift : me.__core__shift(args[0])
+  end
+  def __super__first(*args); me = self
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+    args.empty? ? me.__core__first : me.__core__first(args[0])
+  end
+  def __super__last(*args); me = self
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+    args.empty? ? me.__core__last : me.__core__last(args[0])
+  end
+  def __super__join(*args); me = self
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+    args.empty? ? me.__core__join : me.__core__join(args[0])
+  end
+  def __super__flatten(*args); me = self
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+    args.empty? ? me.__core__flatten : me.__core__flatten(args[0])
+  end
+  def __super__uniq(&block); me = self; block ? me.__core__uniq(&block) : me.__core__uniq; end
+  def __super__uniq!(&block); me = self; block ? me.__core__uniq!(&block) : me.__core__uniq!; end
+  def __super__sort(&block); me = self; block ? me.__core__sort(&block) : me.__core__sort; end
+  def __super__sort!(&block); me = self; block ? me.__core__sort!(&block) : me.__core__sort!; end
+  def __super__sum(&block); me = self; block ? me.__core__sum(&block) : me.__core__sum; end
+  def __super__any?(&block); me = self; block ? me.__core__any?(&block) : me.__core__any?; end
+  def __super__all?(&block); me = self; block ? me.__core__all?(&block) : me.__core__all?; end
+  def __super__min(&block); me = self; block ? me.__core__min(&block) : me.__core__min; end
+  def __super__max(&block); me = self; block ? me.__core__max(&block) : me.__core__max; end
+  def __super__to_h(&block); me = self; block ? me.__core__to_h(&block) : me.__core__to_h; end
+  def __super__index(*args, &block); me = self; block ? me.__core__index(&block) : me.__core__index(args[0]); end
+  def __super__find_index(*args, &block); me = self; block ? me.__core__index(&block) : me.__core__index(args[0]); end
+  def __super__count(*args, &block); me = self; return me.__core__count(&block) if block; args.empty? ? me.__core__size : me.__core__count(args[0]); end
+  def __super__dig(index, *rest); me = self; found = me.__core__op_aref(index); rest.empty? || found.nil? ? found : found.dig(*rest); end
+  def __super__fetch(index, *rest, &block); me = self
+    return index >= -me.size && index < me.size ? me.__core__op_aref(index) : block.call(index) if block
+    rest.empty? ? me.__core__fetch(index) : me.__core__fetch(index, rest[0])
+  end
+  def __super__values_at(*indexes); me = self; indexes.map { |index| me.__core__op_aref(index) }; end
+  def __super__each(&block); me = self; return me.to_enum(:each) unless block; me.__core__each(&block); end
+  def __super__each_with_index(&block); me = self; return me.to_enum(:each_with_index) unless block; me.__core__each_with_index(&block); end
+  def __super__each_index(&block); me = self; return me.to_enum(:each_index) unless block; me.__core__each_index(&block); end
+  def __super__reverse_each(&block); me = self; return me.to_enum(:reverse_each) unless block; me.__core__reverse_each(&block); end
+  def __super__map(&block); me = self; return me.to_enum(:map) unless block; me.__core__map(&block); end
+  def __super__collect(&block); me = self; return me.to_enum(:collect) unless block; me.__core__collect(&block); end
+  def __super__map!(&block); me = self; return me.to_enum(:map!) unless block; me.__core__map!(&block); end
+  def __super__collect!(&block); me = self; return me.to_enum(:collect!) unless block; me.__core__collect!(&block); end
+  def __super__select(&block); me = self; return me.to_enum(:select) unless block; me.__core__select(&block); end
+  def __super__filter(&block); me = self; return me.to_enum(:filter) unless block; me.__core__filter(&block); end
+  def __super__select!(&block); me = self; return me.to_enum(:select!) unless block; me.__core__select!(&block); end
+  def __super__filter!(&block); me = self; return me.to_enum(:filter!) unless block; me.__core__filter!(&block); end
+  def __super__reject(&block); me = self; return me.to_enum(:reject) unless block; me.__core__reject(&block); end
+  def __super__reject!(&block); me = self; return me.to_enum(:reject!) unless block; me.__core__reject!(&block); end
+  def __super__keep_if(&block); me = self; return me.to_enum(:keep_if) unless block; me.__core__keep_if(&block); end
+  def __super__delete_if(&block); me = self; return me.to_enum(:delete_if) unless block; me.__core__delete_if(&block); end
+  def __super__flat_map(&block); me = self; return me.to_enum(:flat_map) unless block; me.__core__flat_map(&block); end
+  def __super__filter_map(&block); me = self; return me.to_enum(:filter_map) unless block; me.__core__filter_map(&block); end
+  def __super__sort_by(&block); me = self; return me.to_enum(:sort_by) unless block; me.__core__sort_by(&block); end
+  def __super__sort_by!(&block); me = self; return me.to_enum(:sort_by!) unless block; me.__core__sort_by!(&block); end
+  def __super__group_by(&block); me = self; return me.to_enum(:group_by) unless block; me.__core__group_by(&block); end
+  def __super__partition(&block); me = self; return me.to_enum(:partition) unless block; me.__core__partition(&block); end
+  def __super__find(&block); me = self; return me.to_enum(:find) unless block; me.__core__find(&block); end
+  def __super__detect(&block); me = self; return me.to_enum(:detect) unless block; me.__core__detect(&block); end
+  def __super__find_all(&block); me = self; return me.to_enum(:find_all) unless block; me.__core__find_all(&block); end
+  def __super__min_by(&block); me = self; return me.to_enum(:min_by) unless block; me.__core__min_by(&block); end
+  def __super__max_by(&block); me = self; return me.to_enum(:max_by) unless block; me.__core__max_by(&block); end
+  def __super__to_a; me = self; me.__core__to_a; end
+  def __super__to_s; me = self; me.__core__to_s; end
+  def __super__inspect; me = self; me.__core__inspect; end
+  def __super__hash; me = self; me.__core__hash; end
+  def __super__size; me = self; me.__core__size; end
+  def __super__length; me = self; me.__core__length; end
+  def __super__empty?; me = self; me.__core__empty?; end
+  def __super__dup; me = self; me.__core__dup; end
+  def __super__clone; me = self; me.__core__clone; end
+  def __super__freeze; me = self; me.__core__freeze; end
+  def __super__clear; me = self; me.__core__clear; end
+  def __super__compact; me = self; me.__core__compact; end
+  def __super__compact!; me = self; me.__core__compact!; end
+  def __super__reverse; me = self; me.__core__reverse; end
+  def __super__reverse!; me = self; me.__core__reverse!; end
+end
+
+class Object
+  def __super__to_s; me = self; me.__core__to_s; end
+  def __super__inspect; me = self; me.__core__inspect; end
+  def __super__hash; me = self; me.__core__hash; end
+  def __super__dup; me = self; me.__core__dup; end
+  def __super__clone; me = self; me.__core__clone; end
+  def __super__freeze; me = self; me.__core__freeze; end
+  def __super__frozen?; me = self; me.__core__frozen?; end
+  def __super__class; me = self; me.__core__class; end
+  def __super__object_id; me = self; me.__core__object_id; end
+  def __super__instance_variables; me = self; me.__core__instance_variables; end
+  def __super__to_enum; me = self; me.__core__to_enum; end
+  def __super__singleton_class; me = self; me.__core__singleton_class; end
+  def __super__itself; me = self; me.__core__itself; end
+  def __super__nil?; me = self; me.__core__nil?; end
+  def __super__op_eq(arg); me = self; me.__core__op_eq(arg); end
+  def __super__op_neq(arg); me = self; me.__core__op_neq(arg); end
+  def __super__eql?(arg); me = self; me.__core__eql?(arg); end
+  def __super__equal?(arg); me = self; me.__core__equal?(arg); end
+  def __super__op_eqq(arg); me = self; me.__core__op_eqq(arg); end
+  def __super__op_cmp(arg); me = self; me.__core__op_cmp(arg); end
+  def __super__is_a?(arg); me = self; me.__core__is_a?(arg); end
+  def __super__kind_of?(arg); me = self; me.__core__kind_of?(arg); end
+  def __super__instance_of?(arg); me = self; me.__core__instance_of?(arg); end
+  def __super__instance_variable_get(arg); me = self; me.__core__instance_variable_get(arg); end
+  def __super__instance_variable_defined?(arg); me = self; me.__core__instance_variable_defined?(arg); end
+  def __super__method(arg); me = self; me.__core__method(arg); end
+  def __super__op_match(arg); me = self; me.__core__op_match(arg); end
+  def __super__instance_variable_set(name, value); me = self; me.__core__instance_variable_set(name, value); end
+  def __super__methods(all = true); me = self; me.__core__methods(all); end
+  def __super__tap(&block); me = self; block.call(me); me; end
+  def __super__then(&block); me = self; block.call(me); end
+end
+
+class Module
+  def __super__name; me = self; me.__core__name; end
+  def __super__to_s; me = self; me.__core__to_s; end
+  def __super__inspect; me = self; me.__core__inspect; end
+  def __super__ancestors; me = self; me.__core__ancestors; end
+  def __super__included_modules; me = self; me.__core__included_modules; end
+  def __super__constants; me = self; me.__core__constants; end
+  def __super__hash; me = self; me.__core__hash; end
+  def __super__freeze; me = self; me.__core__freeze; end
+  def __super__op_eqq(arg); me = self; me.__core__op_eqq(arg); end
+  def __super__op_eq(arg); me = self; me.__core__op_eq(arg); end
+  def __super__op_lt(arg); me = self; me.__core__op_lt(arg); end
+  def __super__op_le(arg); me = self; me.__core__op_le(arg); end
+  def __super__op_gt(arg); me = self; me.__core__op_gt(arg); end
+  def __super__op_ge(arg); me = self; me.__core__op_ge(arg); end
+  def __super__op_cmp(arg); me = self; me.__core__op_cmp(arg); end
+  def __super__const_get(arg); me = self; me.__core__const_get(arg); end
+  def __super__const_defined?(arg); me = self; me.__core__const_defined?(arg); end
+  def __super__instance_method(arg); me = self; me.__core__instance_method(arg); end
+  def __super__method_defined?(arg); me = self; me.__core__method_defined?(arg); end
+  def __super__include?(arg); me = self; me.__core__include?(arg); end
+  def __super__class_variable_get(arg); me = self; me.__core__class_variable_get(arg); end
+  def __super__const_missing(name); me = self; raise NameError, "uninitialized constant #{me.name}::#{name}"; end
+end
+
+class Class
+  def __super__subclasses; me = self; me.__core__subclasses; end
+  def __super__superclass; me = self; me.__core__superclass; end
+  def __super__allocate; me = self; me.__core__allocate; end
 end

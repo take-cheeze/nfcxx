@@ -49,6 +49,9 @@ Dir.mktmpdir('world-discovery') do |dir|
   input = report['inputs'].find { |file| file['path'] == '$WORLD/Gemfile.lock' }
   assert(input['sha256'] == Digest::SHA256.file(File.join(world, 'Gemfile.lock')).hexdigest, 'lockfile fingerprint missing')
   assert(report['recorder_features'].any? { |file| file['path'].include?('json') }, 'recorder dependencies not separated')
+  # json's own `singleton_class.class_eval` of a string ran before the world's boot: the world uses that json too
+  own = report['recorder_compilations'].select { |event| event['receiver'] == '#<Class:JSON>' }
+  assert(!own.empty? && own.all? { |event| File.file?(File.join(dir, event['source'])) }, 'the strings the recorder\'s libraries evaluate are not recorded')
   first = report
   _, err, status = run.call
   assert(status.success?, err)
