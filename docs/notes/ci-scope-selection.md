@@ -77,20 +77,28 @@ through its wider filter alone (the workflow, QBE and its assembler, the mruby t
 Gemfile) run the host legs, which exercise those inputs; the cross legs would run the same host tools and add the target
 only. Pushes to main and manual runs start every leg, and so does a run whose filter or comparison is unavailable.
 
-| Run | Host legs | Cross legs |
-| --- | --- | --- |
-| PR with a path of `mrbbc_cross` | Run | Run |
-| PR with other paths of the `mrbbc` filter only | Run | Left out |
-| Push to main, manual run, no comparison | Run | Run |
+The full Cortex-M4 suites are for main. Their 513 fixtures each compile a trimmed runtime (about 5 s a fixture), four
+legs of 13-20 minutes that were about 15% of the workflow's runner minutes in the sample. The entries are marked
+`main_only`, and no pull request starts them. In their place a pull request inside the cross filter runs one leg marked
+`pr_only`, the Cortex-M4 smoke leg: the 43 fixtures that depend on the target most (`fiber_*`, `gc_*`, `rterr_fiber*`,
+`rterr_int*`: the fibers' context switch, the collector's stack scan, the 32-bit integer paths), about 4 minutes of
+tests. A change that breaks another fixture on the Cortex-M4 alone is found by the push to main, not by its pull request.
+
+| Run | Host legs | MMTk, 32-bit Arm | Cortex-M4 |
+| --- | --- | --- | --- |
+| PR with a path of `mrbbc_cross` | Run | Run | Smoke leg |
+| PR with other paths of the `mrbbc` filter only | Run | Left out | Left out |
+| Push to main, manual run, no comparison | Run | Run | Four full legs |
 
 The gate checks these legs as it does the `test` job's: with the job selected, every name in `mrbbc_matrix` must have
 run as `mrbbc <name>` and concluded `success`, and a run without its job list fails. A leg that the selection left out
 is not in the output and is not expected. `tests/ci/scope_check.rb` requires the cross filter to lie inside the mrbbc
-filter, every suite but MMTk's to run in a host leg, and the value layouts, GC stress and the default layout to be
+filter, the `main_only` and `pr_only` entries to be cross ones, each target with `main_only` entries to have a `pr_only`
+one, every suite but MMTk's to run in a host leg, and the value layouts, GC stress and the default layout to be
 lowered in host legs.
 
 The value 8 suites are three legs (reader and runtime; lowering, GC stress, C and nfcast-rb; native programs, native
 gems and CRuby extensions) and the value 4 and 16 suites two (runtime; lowering), so the slowest leg is a runtime suite
 of about 20 minutes: that suite is bound by one test binary (the native gem test under forced collection with
-`MRBBC_RC`), which more legs would not shorten. A full pull request of the job has 11 legs in place of 8, and one that
-misses the cross filter has 5.
+`MRBBC_RC`), which more legs would not shorten. A pull request inside the cross filter has 8 legs, as before (three of them
+short), one outside it has 5, and a push to main has 11.

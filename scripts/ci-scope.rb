@@ -38,8 +38,9 @@ module CiScope
   TEST_MATRIX = File.expand_path('../.github/ci-test-matrix.yml', __dir__)
   # The entries of the `mrbbc` job's matrix (ci.yml), one job each, named "mrbbc <name>". An entry with `cross: true` is a leg for
   # another target or collector (32-bit Arm, the Cortex-M4, MMTk): a pull request starts it only when a path of the
-  # `mrbbc_cross` filter changed (MRBBC_CROSS, from the pathb-changes job); every other run starts every leg. The flag itself is
-  # not passed on.
+  # `mrbbc_cross` filter changed (MRBBC_CROSS, from the pathb-changes job); every other run starts it. An entry with
+  # `main_only: true` (the full Cortex-M4 suites) is left out of every pull request, and one with `pr_only: true` (their smoke
+  # leg) of every other run. The flags themselves are not passed on.
   MRBBC_MATRIX = File.expand_path('../.github/ci-mrbbc-matrix.yml', __dir__)
   MRBBC_LEG_PREFIX = 'mrbbc '
 
@@ -60,14 +61,25 @@ module CiScope
     entries.reject { |entry| entry['gcc_only'] && !gcc }.map { |entry| entry.reject { |key, _| key == 'gcc_only' } }
   end
 
-  def mrbbc_matrix(entries, cross)
-    entries.reject { |entry| entry['cross'] && !cross }.map { |entry| entry.reject { |key, _| key == 'cross' } }
+  MRBBC_FLAGS = %w[cross main_only pr_only].freeze
+
+  # `pull` is a pull request with a comparison (mrbbc_pull?); `cross` is mrbbc_cross?.
+  def mrbbc_matrix(entries, cross, pull)
+    kept = entries.reject do |entry|
+      (entry['cross'] && !cross) || (entry['main_only'] && pull) || (entry['pr_only'] && !pull)
+    end
+    kept.map { |entry| entry.reject { |key, _| MRBBC_FLAGS.include?(key) } }
+  end
+
+  # A pull request whose changed paths are known. Without the comparison the run is treated as a push: every full leg starts.
+  def mrbbc_pull?(event, paths)
+    event == 'pull_request' && !paths.empty?
   end
 
   # The cross-target legs of the mrbbc job: left out only on a pull request whose changes miss the `mrbbc_cross` filter. A filter
   # that did not report (any value but "false") keeps them, and so does a comparison that is unavailable (no changed paths).
   def mrbbc_cross?(event, paths, env)
-    event != 'pull_request' || paths.empty? || env['MRBBC_CROSS'].to_s != 'false'
+    !mrbbc_pull?(event, paths) || env['MRBBC_CROSS'].to_s != 'false'
   end
 
   # The gcc backend runs on pushes to main (and manual runs of main); GITHUB_REF is set by Actions, and absent in a local run.
@@ -186,7 +198,8 @@ module CiScope
       event = env.fetch('GITHUB_EVENT_NAME', '')
       selected = select(event, paths)
       selected['test_matrix'] = JSON.generate(test_matrix(YAML.safe_load_file(TEST_MATRIX), gcc?(env)))
-      selected['mrbbc_matrix'] = JSON.generate(mrbbc_matrix(YAML.safe_load_file(MRBBC_MATRIX), mrbbc_cross?(event, paths, env)))
+      selected['mrbbc_matrix'] = JSON.generate(mrbbc_matrix(YAML.safe_load_file(MRBBC_MATRIX), mrbbc_cross?(event, paths, env),
+                                                           mrbbc_pull?(event, paths)))
       text = selected.map { |key, value| "#{key}=#{value}\n" }.join
       print text
       File.open(env.fetch('GITHUB_OUTPUT'), 'a') { |output| output.write(text) }

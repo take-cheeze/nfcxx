@@ -6,7 +6,10 @@
 #   arm    install the Arm cross compilers and emulators first
 #   cross  a leg for another target or collector (32-bit Arm, the Cortex-M4, MMTk). It checks what the host legs do not: the
 #          lowerer's output and the runtime on that target. A pull request starts it only when a path of the `mrbbc_cross`
-#          filter (ci.yml, pathb-changes) changed; pushes to main and manual runs start every leg. The flag is not passed on.
+#          filter (ci.yml, pathb-changes) changed; pushes to main and manual runs start it always.
+#   main_only  a leg no pull request starts (the full Cortex-M4 suites): pushes to main and manual runs only
+#   pr_only    a leg only a pull request starts (the Cortex-M4 smoke leg, which the full suites contain)
+#          These three flags are not passed on.
 #
 # The value 8 suites are three legs: together they took 35-59 minutes in one (the runtime suite alone about 19, most of it
 # the native gem test under forced collection with MRBBC_RC), against a 60 minute limit.
@@ -74,28 +77,41 @@
   run: |
     tests/mrbbc/runtime/fiber_arm.sh
     MRBBC_TARGET=armhf bundle exec tests/mrbbc/lower/run.sh
-# Each Cortex-M4 fixture compiles its own trimmed runtime. Split the error cases across runners.
+# Each Cortex-M4 fixture compiles its own trimmed runtime (about 5 s a fixture on the runner): the 513 fixtures are four legs
+# of 13-20 minutes, on main and manual runs only. A pull request runs the smoke leg in their place: the fixtures that depend
+# on the target most (the fibers' context switch, the collector's stack scan, the 32-bit integer paths), 43 of them.
+- name: Cortex-M4 (qemu) smoke (fibers, GC, integer errors)
+  arm: true
+  cross: true
+  pr_only: true
+  run: |
+    MRBBC_TARGET=cortex-m4 MRBBC_VALUE=4 MRBBC_LOWER_ONLY='@(fiber_*|gc_*|rterr_fiber*|rterr_int*)' \
+      bundle exec bash -O extglob tests/mrbbc/lower/run.sh
 - name: Cortex-M4 (qemu) value cases
   arm: true
   cross: true
+  main_only: true
   run: |
     MRBBC_TARGET=cortex-m4 MRBBC_VALUE=4 MRBBC_LOWER_ONLY='@(fiber_*|gc_*|str_*|ary_*|hash_*)' \
       bundle exec bash -O extglob tests/mrbbc/lower/run.sh
 - name: Cortex-M4 (qemu) runtime errors a-f
   arm: true
   cross: true
+  main_only: true
   run: |
     MRBBC_TARGET=cortex-m4 MRBBC_VALUE=4 MRBBC_LOWER_ONLY='rterr_[a-f]*' \
       bundle exec bash -O extglob tests/mrbbc/lower/run.sh
 - name: Cortex-M4 (qemu) runtime errors g-r
   arm: true
   cross: true
+  main_only: true
   run: |
     MRBBC_TARGET=cortex-m4 MRBBC_VALUE=4 MRBBC_LOWER_ONLY='rterr_[g-r]*' \
       bundle exec bash -O extglob tests/mrbbc/lower/run.sh
 - name: Cortex-M4 (qemu) runtime errors remaining
   arm: true
   cross: true
+  main_only: true
   run: |
     MRBBC_TARGET=cortex-m4 MRBBC_VALUE=4 MRBBC_LOWER_ONLY='rterr_[!a-r]*' \
       bundle exec bash -O extglob tests/mrbbc/lower/run.sh

@@ -600,7 +600,7 @@ jobs:
             # What the cross-target and MMTk legs of the mrbbc job check beyond the host legs (the entries marked `cross` in
             # .github/ci-mrbbc-matrix.yml): the lowerer's output and the runtime compiled for 32-bit Arm and the Cortex-M4,
             # the C emitter that reaches those targets, Naraku's cross builds, and the MMTk binding. A pull request that
-            # touches none of these runs the host legs only (scripts/ci-scope.rb); main and manual runs keep every leg.
+            # touches none of these runs the host legs only (scripts/ci-scope.rb); main and manual runs keep every full leg.
             mrbbc_cross:
             - "tools/mrbbc/**"
             - "tools/common/pathb_text.hpp"
@@ -1012,8 +1012,9 @@ jobs:
       RUBY_YJIT_ENABLE: "1"
     strategy:
       fail-fast: false
-      # The entries are .github/ci-mrbbc-matrix.yml, filtered by scripts/ci-scope.rb (the cross-target and MMTk entries only
-      # where their own inputs changed, on main, or on a manual run).
+      # The entries are .github/ci-mrbbc-matrix.yml, filtered by scripts/ci-scope.rb: the cross-target and MMTk entries only
+      # where their own inputs changed, on main, or on a manual run; the full Cortex-M4 suites on main and manual runs only,
+      # with a smoke leg in their place on a pull request.
       matrix:
         include: ${{ fromJSON(needs.pathb-changes.outputs.mrbbc_matrix) }}
     name: mrbbc ${{ matrix.name }}

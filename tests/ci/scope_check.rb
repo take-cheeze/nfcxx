@@ -259,7 +259,7 @@ mrbbc_matrix = YAML.safe_load_file(CiScope::MRBBC_MATRIX)
 mrbbc_names = mrbbc_matrix.map { |entry| entry['name'] }
 check.call('mrbbc matrix entries have a name and a run') { mrbbc_matrix.all? { |entry| entry['name'] && entry['run'] } }
 check.call('mrbbc matrix names are unique') { mrbbc_names.uniq == mrbbc_names }
-check.call('mrbbc matrix entries have known keys') { mrbbc_matrix.all? { |entry| (entry.keys - %w[name run arm cross]).empty? } }
+check.call('mrbbc matrix entries have known keys') { mrbbc_matrix.all? { |entry| (entry.keys - %w[name run arm cross main_only pr_only]).empty? } }
 mrbbc_cross_legs = mrbbc_matrix.select { |entry| entry['cross'] }
 check.call('there are cross-target mrbbc entries, and host ones') do
   !mrbbc_cross_legs.empty? && mrbbc_cross_legs.length < mrbbc_matrix.length
@@ -270,15 +270,47 @@ end
 check.call('the cross entries are those for an Arm target or MMTk') do
   mrbbc_cross_legs.all? { |entry| entry['arm'] || entry['run'].match?(/MRBBC_TARGET=|mmtk/) }
 end
-all_mrbbc = CiScope.mrbbc_matrix(mrbbc_matrix, true)
-host_mrbbc = CiScope.mrbbc_matrix(mrbbc_matrix, false)
-check.call('with the cross legs every mrbbc entry is kept') { all_mrbbc.map { |entry| entry['name'] } == mrbbc_names }
-check.call('without them the cross entries are left out') do
-  host_mrbbc.map { |entry| entry['name'] } == mrbbc_matrix.reject { |entry| entry['cross'] }.map { |entry| entry['name'] }
+# all_mrbbc: a push to main or a manual run. pull_mrbbc: a pull request that touches the cross filter. host_mrbbc: one that
+# does not.
+all_mrbbc = CiScope.mrbbc_matrix(mrbbc_matrix, true, false)
+pull_mrbbc = CiScope.mrbbc_matrix(mrbbc_matrix, true, true)
+host_mrbbc = CiScope.mrbbc_matrix(mrbbc_matrix, false, true)
+names_of = ->(entries) { entries.map { |entry| entry['name'] } }
+check.call('main and manual runs keep every mrbbc entry but the pull request ones') do
+  names_of.call(all_mrbbc) == names_of.call(mrbbc_matrix.reject { |entry| entry['pr_only'] })
 end
-check.call('the cross flag is not passed on') { (all_mrbbc + host_mrbbc).none? { |entry| entry.key?('cross') } }
+check.call('a pull request in the cross filter leaves out the main-only entries') do
+  names_of.call(pull_mrbbc) == names_of.call(mrbbc_matrix.reject { |entry| entry['main_only'] })
+end
+check.call('a pull request outside the cross filter runs the host entries') do
+  names_of.call(host_mrbbc) == names_of.call(mrbbc_matrix.reject { |entry| entry['cross'] })
+end
+check.call('the main-only and pull request entries are cross ones, and no entry is both') do
+  mrbbc_matrix.all? { |entry| (!entry['main_only'] && !entry['pr_only']) || (entry['cross'] && !(entry['main_only'] && entry['pr_only'])) }
+end
+check.call('there are main-only entries') { mrbbc_matrix.any? { |entry| entry['main_only'] } }
+# A target whose full suites are for main keeps a leg on pull requests, and that leg runs fixtures the full suites run too.
+target_of = ->(entry) { entry['run'][/MRBBC_TARGET=([\w-]+)/, 1] }
+check.call('each target with main-only entries has a pull request entry') do
+  mrbbc_matrix.select { |entry| entry['main_only'] }.map(&target_of).uniq.all? do |target|
+    target && mrbbc_matrix.any? { |entry| entry['pr_only'] && target_of.call(entry) == target }
+  end
+end
+check.call('each pull request entry stands in for main-only ones of its target') do
+  mrbbc_matrix.select { |entry| entry['pr_only'] }.all? do |entry|
+    target_of.call(entry) && mrbbc_matrix.any? { |other| other['main_only'] && target_of.call(other) == target_of.call(entry) }
+  end
+end
+check.call('the selection flags are not passed on') do
+  (all_mrbbc + pull_mrbbc + host_mrbbc).none? { |entry| CiScope::MRBBC_FLAGS.any? { |flag| entry.key?(flag) } }
+end
 check.call('other mrbbc keys are kept') do
-  all_mrbbc.zip(mrbbc_matrix).all? { |kept, entry| kept == entry.reject { |key, _| key == 'cross' } }
+  kept = mrbbc_matrix.reject { |entry| entry['pr_only'] }
+  all_mrbbc.zip(kept).all? { |got, entry| got == entry.reject { |key, _| CiScope::MRBBC_FLAGS.include?(key) } }
+end
+[['pull_request', %w[a], true], ['pull_request', [], false], ['push', %w[a], false], ['workflow_dispatch', %w[a], false],
+ ['merge_group', %w[a], false], ['', %w[a], false]].each do |event, paths, want|
+  check.call("mrbbc pull request legs for #{event.inspect}, #{paths.length} paths") { CiScope.mrbbc_pull?(event, paths) == want }
 end
 [['pull_request', %w[a], 'false', false], ['pull_request', %w[a], 'true', true], ['pull_request', %w[a], '', true],
  ['pull_request', %w[a], nil, true], ['pull_request', [], 'false', true], ['push', %w[a], 'false', true],
@@ -537,8 +569,8 @@ Dir.mktmpdir('ci-scope') do |directory|
     check.call('selector CLI leaves the cross mrbbc legs out of a pull request that misses their filter') do
       selected_mrbbc.call('false') == host_mrbbc.map { |entry| entry['name'] }
     end
-    check.call('selector CLI keeps every mrbbc leg when the cross filter reports a change') do
-      selected_mrbbc.call('true') == mrbbc_names
+    check.call('selector CLI keeps the cross legs of a pull request when their filter reports a change') do
+      selected_mrbbc.call('true') == pull_mrbbc.map { |entry| entry['name'] }
     end
     check.call('missing base fails the diff') do
       begin
