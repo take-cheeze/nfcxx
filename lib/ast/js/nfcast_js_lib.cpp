@@ -208,7 +208,11 @@ FN(object_defineProperty) {
 }
 
 static bool define_all(StateImpl& I, Object* o, Value props) {
-  if (props.t != T_OBJ) return I.throw_type("Property descriptors must be an object");
+  if (props.t != T_OBJ) {  // ToObject: a primitive has no properties to define (a string's indices are not descriptors)
+    Object* boxed;
+    if (!I.to_object(props, boxed)) return false;
+    props = ov(boxed);
+  }
   std::vector<Value> keys;
   if (!I.own_keys(as_obj(props), keys, true, true, true)) return false;
   for (Value kv : keys) {
@@ -491,8 +495,23 @@ NRes fn_call(State& S, const CallArgs& a, void*) {
 
 NRes fn_apply(State& S, const CallArgs& a, void*) {
   StateImpl& I = *S.I;
+  // The argument list is read by index (an array-like), never iterated. do_call has the same for a call from bytecode.
   std::vector<Value> items;
-  if (!a[1].is_nullish() && !I.iterate(a[1], items)) return NRes::err();
+  Value list = a[1];
+  if (list.t == T_OBJ && (as_obj(list)->cls == C_ARRAY || as_obj(list)->cls == C_ARGUMENTS) && !static_cast<Array*>(as_obj(list))->sparse) {
+    for (Value& e : static_cast<Array*>(as_obj(list))->elems) items.push_back(e.is_uninit() ? Value() : e);
+  } else if (list.t == T_OBJ) {
+    Value lv;
+    double len;
+    if (!I.get(list, I.a_length, lv) || !I.to_integer(lv, len)) return NRes::err();
+    for (double i = 0; i < len; i++) {
+      Value e;
+      if (I.get_prop(list, I.key_index(static_cast<std::uint32_t>(i)), e) < 0) return NRes::err();
+      items.push_back(e);
+    }
+  } else if (!list.is_nullish()) {
+    return S.error("TypeError", "CreateListFromArrayLike called on non-object");
+  }
   Value r;
   if (!I.call(a.this_val, a[0], items.data(), static_cast<int>(items.size()), r)) return NRes::err();
   return NRes::ret(r);
@@ -507,7 +526,7 @@ FN(function_bind) {
   f->bound_this = a[0];
   for (int i = 1; i < a.argc; i++) f->bound_args.push_back(a.argv[i]);
   f->length = std::max(0, target->length - std::max(0, a.argc - 1));
-  f->name = I.new_str(u"bound " + (target->name ? target->name->s : std::u16string()));
+  f->name = I.new_str(u"bound " + (target->name ? target->name->s.get() : std::u16string()));
   return NRes::ret(ov(f));
 }
 
@@ -544,8 +563,10 @@ FN(function_ctor) {
       params += s;
     }
   }
+  // data: which constructor this is (Function, GeneratorFunction, AsyncFunction, AsyncGeneratorFunction)
+  static const char* const kinds[] = {"function", "function*", "async function", "async function*"};
   Value r;
-  TRY(run_source(I, "(function anonymous(" + params + "\n) {\n" + body + "\n})", "<Function>", r));
+  TRY(run_source(I, std::string("(") + kinds[reinterpret_cast<std::intptr_t>(data)] + " anonymous(" + params + "\n) {\n" + body + "\n})", "<Function>", r));
   return NRes::ret(r);
 }
 
@@ -691,19 +712,69 @@ FN(array_splice) {
   return NRes::ret(ov(r));
 }
 
+// Array.prototype.concat. The result is made here unless the receiver's species asks for another constructor (then
+// the prelude's G.concat makes it); an item is spread when Symbol.isConcatSpreadable says so, else when it is an array.
 FN(array_concat) {
   StateImpl& I = *S.I;
-  Array* r = I.new_array();
-  auto add = [&](Value v) {
-    if (I.is_array(v)) {
-      Array* s = static_cast<Array*>(as_obj(v));
-      r->elems.insert(r->elems.end(), s->elems.begin(), s->elems.end());
-    } else {
-      r->elems.push_back(v);
+  Object* self;
+  TRY(I.to_object(a.this_val, self));
+  bool arr;
+  TRY(I.is_array_deep(ov(self), arr));
+  if (arr) {
+    Value C;
+    TRY(I.get(ov(self), I.a_constructor, C));
+    if (C.t == T_OBJ) {
+      TRY(I.get(C, I.sym_species, C));
+      if (C.t == T_NULL) C = Value();
     }
+    if (!C.is_undefined() && !(C.t == T_OBJ && C.p == as_obj(I.get_data(I.global, I.intern_ascii("Array"))))) {
+      std::vector<Value> args{C};
+      args.insert(args.end(), a.argv, a.argv + a.argc);
+      Value f = I.get_data(I.generics, I.intern_ascii("concat")), r;
+      if (!I.call(f, ov(self), args.data(), static_cast<int>(args.size()), r)) return NRes::err();
+      return NRes::ret(r);
+    }
+  }
+  Array* r = I.new_array();
+  auto add = [&](Value v) -> bool {
+    bool spread = false;
+    if (v.t == T_OBJ) {
+      Value flag;
+      if (!I.get(v, I.sym_isConcatSpreadable, flag)) return false;
+      if (!flag.is_undefined()) spread = I.truthy(flag);
+      else if (!I.is_array_deep(v, spread)) return false;
+    }
+    if (!spread) {
+      r->elems.push_back(v);
+      return true;
+    }
+    Object* o = as_obj(v);
+    if (o->cls == C_ARRAY && !o->is_proxy && !static_cast<Array*>(o)->sparse && o->proto == I.array_proto && I.plain_protos()) {
+      Array* src = static_cast<Array*>(o);
+      r->elems.insert(r->elems.end(), src->elems.begin(), src->elems.end());
+      return true;
+    }
+    Value lv;
+    double len;
+    if (!I.get(v, I.a_length, lv) || !I.to_integer(lv, len)) return false;
+    if (len < 0) len = 0;
+    if (len > 9007199254740991.0) len = 9007199254740991.0;
+    if (static_cast<double>(r->elems.size()) + len > 9007199254740991.0) return I.throw_type("Array.prototype.concat: the result is too long");
+    if (static_cast<double>(r->elems.size()) + len > static_cast<double>(1u << 28)) return I.throw_error("RangeError", "Invalid array length");
+    std::size_t base = r->elems.size();
+    r->elems.resize(base + static_cast<std::size_t>(len), Value::uninit());
+    for (std::uint32_t k = 0; k < static_cast<std::uint32_t>(len); k++) {
+      int has = I.has_prop3(o, I.key_index(k));
+      if (has < 0) return false;
+      if (!has) continue;
+      Value e;
+      if (I.get_prop(v, I.key_index(k), e) < 0) return false;
+      if (base + k < r->elems.size()) r->elems[base + k] = e;
+    }
+    return true;
   };
-  add(a.this_val);
-  for (int i = 0; i < a.argc; i++) add(a.argv[i]);
+  TRY(add(ov(self)));
+  for (int i = 0; i < a.argc; i++) TRY(add(a.argv[i]));
   return NRes::ret(ov(r));
 }
 
@@ -844,8 +915,21 @@ FN(error_ctor) {
   if (name.t == T_STR) header = utf16_to_utf8(as_str(name)->s);
   Value msg = I.get_data(e, I.a_message);
   if (msg.t == T_STR && !as_str(msg)->s.empty()) header += ": " + utf16_to_utf8(as_str(msg)->s);
-  I.add_prop(e, I.a_stack, str_of(I, header + I.stack_trace()), P_WRITABLE | P_CONFIG);
+  I.add_prop(e, I.sym_stack, str_of(I, header + I.stack_trace()), 0);
   return NRes::ret(ov(e));
+}
+
+NRes is_constructor_fn(State& S, const CallArgs& a, void*);  // nfcast_js_more.cpp
+
+// ERROR_STACK: Error.prototype.stack's getter gives the trace of an error (kept under a private name, so that an
+// error has no `stack` property of its own) and undefined for anything else; the prelude has the setter.
+FN(error_stack_get) {
+  StateImpl& I = *S.I;
+  if (a.this_val.t != T_OBJ) return S.error("TypeError", "Error.prototype.stack getter called on a non-object");
+  Object* o = as_obj(a.this_val);
+  if (o->is_proxy || o->cls != C_ERROR) return NRes::ret(Value());
+  Prop* p = I.find_own(o, I.sym_stack);
+  return NRes::ret(p ? p->v : sv(I.a_empty));
 }
 
 FN(error_isError) { return NRes::ret(Value::boolean(a[0].t == T_OBJ && as_obj(a[0])->cls == C_ERROR)); }
@@ -1046,6 +1130,9 @@ FN(prelude_def) {
   if (I.is_callable(a[2])) {
     Function* f = static_cast<Function*>(as_obj(a[2]));
     if (f->fkind == F_NORMAL && !f->materialized) f->fkind = F_METHOD;
+    // a function defined under a symbol, or written without a name, is named after its key (a fourth argument: an
+    // alias, which keeps the name it has)
+    if (!f->materialized && f->fkind != F_NATIVE && !k.is_index && !I.truthy(a[3]) && (k.atom->gk == G_SYM || !f->name || f->name->s.empty())) f->name = I.key_name(k, nullptr);
   }
   TRY(I.define_own(as_obj(a[0]), k, a[2], P_WRITABLE | P_CONFIG));
   return NRes::ret();
@@ -1156,7 +1243,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     o.length = n - del + items;
     return removed;
   };
-  def(AP, 'copyWithin', function copyWithin(target, start, end) {
+  def(AP, 'copyWithin', function copyWithin(target, start, end = undefined) {
     var o = toObj(this), n = toLen(o.length), to = rel(target, n, 0), from = rel(start, n, 0), fin = rel(end, n, n);
     var count = Math.min(fin - from, n - to), dir = 1;
     if (from < to && to < from + count) { dir = -1; from += count - 1; to += count - 1; }
@@ -1165,7 +1252,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   });
   def(AP, 'toReversed', function toReversed() { var r = AP.slice.call(this); for (var i = 0; i < r.length; i++) if (!(i in r)) r[i] = undefined; return r.reverse(); });
   def(AP, 'toSorted', function toSorted(cmp) { if (cmp !== undefined) callable(cmp); var r = AP.slice.call(this); for (var i = 0; i < r.length; i++) if (!(i in r)) r[i] = undefined; return r.sort(cmp); });
-  def(AP, 'toSpliced', function toSpliced() { var r = AP.slice.call(this); for (var i = 0; i < r.length; i++) if (!(i in r)) r[i] = undefined; AP.splice.apply(r, arguments); return r; });
+  def(AP, 'toSpliced', function toSpliced(start, skipCount) { var r = AP.slice.call(this); for (var i = 0; i < r.length; i++) if (!(i in r)) r[i] = undefined; AP.splice.apply(r, arguments); return r; });
   def(AP, 'with', function (index, value) {
     var o = toObj(this), n = toLen(o.length), i = Math.trunc(Number(index)) || 0;
     if (i < 0) i += n;
@@ -1181,63 +1268,103 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     return r;
   });
   function callable(f) { if (typeof f !== 'function') throw new TypeError(String(f) + ' is not a function'); }
-  def(AP, 'forEach', function forEach(f, t) {
-    var o = toObj(this);
+  var ArrayCtor = Array, isArr = Array.isArray;
+  // ArraySpeciesCreate's constructor for a result made from O; undefined: a plain array.
+  function arraySpecies(o) {
+    if (!isArr(o)) return undefined;
+    var C = o.constructor;
+    if (isObj(C)) { C = C[Symbol.species]; if (C === null) C = undefined; }
+    if (C === undefined || C === ArrayCtor) return undefined;
+    if (typeof C !== 'function' || !G.isConstructor(C)) throw new TypeError('object.constructor[Symbol.species] is not a constructor');
+    return C;
+  }
+  function createData(o, k, v) { if (!Reflect.defineProperty(o, k, { value: v, writable: true, enumerable: true, configurable: true })) throw new TypeError('Cannot add property ' + String(k) + ', object is not extensible'); }
+  // The length is read (once) before the callback is checked, as the specification orders them.
+  // concat for a receiver whose species is C (the native one makes plain results).
+  G.concat = function (C) {
+    if (typeof C !== 'function' || !G.isConstructor(C)) throw new TypeError('object.constructor[Symbol.species] is not a constructor');
+    var o = this, A = new C(0), n = 0;
+    for (var a = 0; a < arguments.length; a++) {
+      var item = a === 0 ? o : arguments[a], spread = false;
+      if (isObj(item)) { var flag = item[Symbol.isConcatSpreadable]; spread = flag !== undefined ? !!flag : isArr(item); }
+      if (spread) {
+        var len = toLen(item.length);
+        if (n + len > 9007199254740991) throw new TypeError('Array.prototype.concat: the result is too long');
+        for (var k = 0; k < len; k++, n++) if (k in item) createData(A, n, item[k]);
+      } else {
+        if (n >= 9007199254740991) throw new TypeError('Array.prototype.concat: the result is too long');
+        createData(A, n++, item);
+      }
+    }
+    A.length = n;
+    return A;
+  };
+  def(AP, 'forEach', function forEach(f, t = undefined) {
+    var o = toObj(this), n = toLen(o.length);
     callable(f);
-    for (var i = 0; i < o.length; i++) if (i in o) f.call(t, o[i], i, o);
+    for (var i = 0; i < n; i++) if (i in o) f.call(t, o[i], i, o);
   });
-  def(AP, 'map', function map(f, t) {
-    var o = toObj(this);
+  def(AP, 'map', function map(f, t = undefined) {
+    var o = toObj(this), n = toLen(o.length);
     callable(f);
-    var n = o.length, r = new Array(n);
-    for (var i = 0; i < n; i++) if (i in o) r[i] = f.call(t, o[i], i, o);
+    var C = arraySpecies(o), i = 0, r;
+    if (C === undefined) {
+      r = new ArrayCtor(n);
+      for (; i < n; i++) if (i in o) r[i] = f.call(t, o[i], i, o);
+    } else {
+      r = new C(n);
+      for (; i < n; i++) if (i in o) createData(r, i, f.call(t, o[i], i, o));
+    }
     return r;
   });
-  def(AP, 'filter', function filter(f, t) {
-    var o = toObj(this);
+  def(AP, 'filter', function filter(f, t = undefined) {
+    var o = toObj(this), n = toLen(o.length);
     callable(f);
-    var r = [];
-    for (var i = 0, n = o.length; i < n; i++) if (i in o) { var v = o[i]; if (f.call(t, v, i, o)) r.push(v); }
+    var C = arraySpecies(o), r = C === undefined ? [] : new C(0), k = 0;
+    for (var i = 0; i < n; i++) if (i in o) {
+      var v = o[i];
+      if (f.call(t, v, i, o)) { if (C === undefined) r.push(v); else createData(r, k++, v); }  // push defines: no setter up the chain is asked
+    }
     return r;
   });
-  def(AP, 'some', function some(f, t) {
-    var o = toObj(this);
+  def(AP, 'some', function some(f, t = undefined) {
+    var o = toObj(this), n = toLen(o.length);
     callable(f);
-    for (var i = 0, n = o.length; i < n; i++) if (i in o && f.call(t, o[i], i, o)) return true;
+    for (var i = 0; i < n; i++) if (i in o && f.call(t, o[i], i, o)) return true;
     return false;
   });
-  def(AP, 'every', function every(f, t) {
-    var o = toObj(this);
+  def(AP, 'every', function every(f, t = undefined) {
+    var o = toObj(this), n = toLen(o.length);
     callable(f);
-    for (var i = 0, n = o.length; i < n; i++) if (i in o && !f.call(t, o[i], i, o)) return false;
+    for (var i = 0; i < n; i++) if (i in o && !f.call(t, o[i], i, o)) return false;
     return true;
   });
-  def(AP, 'find', function find(f, t) {
-    var o = toObj(this);
+  def(AP, 'find', function find(f, t = undefined) {
+    var o = toObj(this), n = toLen(o.length);
     callable(f);
-    for (var i = 0, n = o.length; i < n; i++) { var v = o[i]; if (f.call(t, v, i, o)) return v; }
+    for (var i = 0; i < n; i++) { var v = o[i]; if (f.call(t, v, i, o)) return v; }
   });
-  def(AP, 'findIndex', function findIndex(f, t) {
-    var o = toObj(this);
+  def(AP, 'findIndex', function findIndex(f, t = undefined) {
+    var o = toObj(this), n = toLen(o.length);
     callable(f);
-    for (var i = 0, n = o.length; i < n; i++) if (f.call(t, o[i], i, o)) return i;
+    for (var i = 0; i < n; i++) if (f.call(t, o[i], i, o)) return i;
     return -1;
   });
-  def(AP, 'findLast', function findLast(f, t) {
-    var o = toObj(this);
+  def(AP, 'findLast', function findLast(f, t = undefined) {
+    var o = toObj(this), n = toLen(o.length);
     callable(f);
-    for (var i = o.length - 1; i >= 0; i--) { var v = o[i]; if (f.call(t, v, i, o)) return v; }
+    for (var i = n - 1; i >= 0; i--) { var v = o[i]; if (f.call(t, v, i, o)) return v; }
   });
-  def(AP, 'findLastIndex', function findLastIndex(f, t) {
-    var o = toObj(this);
+  def(AP, 'findLastIndex', function findLastIndex(f, t = undefined) {
+    var o = toObj(this), n = toLen(o.length);
     callable(f);
-    for (var i = o.length - 1; i >= 0; i--) if (f.call(t, o[i], i, o)) return i;
+    for (var i = n - 1; i >= 0; i--) if (f.call(t, o[i], i, o)) return i;
     return -1;
   });
-  def(AP, 'reduce', function reduce(f, init) {
-    var o = toObj(this);
+  def(AP, 'reduce', function reduce(f, init = undefined) {
+    var o = toObj(this), n = toLen(o.length);
     callable(f);
-    var i = 0, n = o.length, acc;
+    var i = 0, acc;
     if (arguments.length > 1) acc = init;
     else {
       while (i < n && !(i in o)) i++;
@@ -1247,10 +1374,10 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     for (; i < n; i++) if (i in o) acc = f(acc, o[i], i, o);
     return acc;
   });
-  def(AP, 'reduceRight', function reduceRight(f, init) {
-    var o = toObj(this);
+  def(AP, 'reduceRight', function reduceRight(f, init = undefined) {
+    var o = toObj(this), n = toLen(o.length);
     callable(f);
-    var i = o.length - 1, acc;
+    var i = n - 1, acc;
     if (arguments.length > 1) acc = init;
     else {
       while (i >= 0 && !(i in o)) i--;
@@ -1269,8 +1396,14 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     }
     return out;
   }
-  def(AP, 'flat', function flat(depth) { return flatten([], this, depth === undefined ? 1 : Math.trunc(depth) || 0); });
-  def(AP, 'flatMap', function flatMap(f, t) { return flatten([], this.map(f, t), 1); });
+  def(AP, 'flat', function flat(depth = undefined) { return flatten([], this, depth === undefined ? 1 : Math.trunc(depth) || 0); });
+  def(AP, 'flatMap', function flatMap(f, t = undefined) {
+    var o = toObj(this), n = toLen(o.length);
+    callable(f);
+    var mapped = [];  // defined, not assigned: nothing on Array.prototype is asked
+    for (var i = 0; i < n; i++) if (i in o) createData(mapped, mapped.length, f.call(t, o[i], i, o));
+    return flatten([], mapped, 1);
+  });
   function byString(x, y) {
     x = String(x); y = String(y);
     return x < y ? -1 : x > y ? 1 : 0;
@@ -1306,23 +1439,53 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     for (; i < n; i++) delete o[i];
     return o;
   });
-  def(Array, 'from', function from(src, f, t) {
-    if (src == null) throw new TypeError(String(src) + ' is not iterable');
-    if (f !== undefined) callable(f);
-    var a;
-    if (typeof src[Symbol.iterator] === 'function') a = [...src];
-    else {
-      a = [];
-      for (var i = 0, n = Math.trunc(Number(src.length)) || 0; i < n; i++) a.push(src[i]);
+  var arrayValues = AP.values;
+  def(Array, 'from', function from(items, mapfn = undefined, thisArg = undefined) {
+    var C = this, mapping = mapfn !== undefined;
+    if (mapping) callable(mapfn);
+    if (items === undefined || items === null) throw new TypeError(String(items) + ' is not iterable');
+    var method = items[Symbol.iterator], plain = typeof C !== 'function' || C === ArrayCtor || !G.isConstructor(C), A, k = 0, v;
+    if (method !== undefined && method !== null) {
+      callable(method);
+      if (plain && (typeof items === 'string' || (isArr(items) && method === arrayValues))) {  // nothing to observe: walked natively
+        A = [...items];
+        if (mapping) for (; k < A.length; k++) A[k] = mapfn.call(thisArg, A[k], k);
+        return A;
+      }
+      A = plain ? [] : new C();
+      var it = method.call(items);
+      if (!isObj(it)) throw new TypeError('Result of the Symbol.iterator method is not an object');
+      var next = it.next;
+      for (;;) {
+        var r = next.call(it);
+        if (!isObj(r)) throw new TypeError('Iterator result ' + String(r) + ' is not an object');
+        if (r.done) { A.length = k; return A; }
+        try {
+          v = r.value;
+          if (mapping) v = mapfn.call(thisArg, v, k);
+          if (plain) A[k] = v; else createData(A, k, v);
+        } catch (e) {
+          try { var ret = it.return; if (ret !== undefined && ret !== null) ret.call(it); } catch (ignored) {}
+          throw e;
+        }
+        k++;
+      }
     }
-    if (f) for (var j = 0; j < a.length; j++) a[j] = f.call(t, a[j], j);
-    return a;
+    var like = Object(items), n = toLen(like.length);
+    A = plain ? new ArrayCtor(n) : new C(n);
+    for (; k < n; k++) {
+      v = like[k];
+      if (mapping) v = mapfn.call(thisArg, v, k);
+      if (plain) A[k] = v; else createData(A, k, v);
+    }
+    A.length = n;
+    return A;
   });
-  def(Map.prototype, 'forEach', function forEach(f, t) {
+  def(Map.prototype, 'forEach', function forEach(f, t = undefined) {
     callable(f);
     for (var e of this.entries()) f.call(t, e[1], e[0], this);
   });
-  def(Set.prototype, 'forEach', function forEach(f, t) {
+  def(Set.prototype, 'forEach', function forEach(f, t = undefined) {
     callable(f);
     for (var v of this.values()) f.call(t, v, v, this);
   });
@@ -1340,7 +1503,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     def(String.prototype, m[0], f[m[0]]);
   });
   class AggregateError extends Error {
-    constructor(errors, message, options) {
+    constructor(errors, message, options = undefined) {
       super(message, options);
       def(this, 'errors', [...errors]);
     }
@@ -1544,7 +1707,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   }
   Object.defineProperty(Promise.prototype, Symbol.toStringTag, { value: 'Promise', configurable: true });
   // ---- RegExp: the methods over RegExp.prototype.exec, as the specification words them ----
-  var RP = RegExp.prototype, SP = String.prototype, builtinExec = RP.exec;
+  var RP = RegExp.prototype, SP = String.prototype, builtinExec = RP.exec, rxFastFlags = G.rxFlags, rxExecAll = G.rxExecAll;
   function advance(s, i, unicode) {
     if (!unicode || i + 1 >= s.length) return i + 1;
     var c = s.charCodeAt(i);
@@ -1552,7 +1715,8 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     var d = s.charCodeAt(i + 1);
     return d >= 0xDC00 && d <= 0xDFFF ? i + 2 : i + 1;
   }
-  function regExpExec(R, S) {
+  function regExpExec(R, S, pristine) {
+    if (pristine) return builtinExec.call(R, S);
     var exec = R.exec;
     if (typeof exec === 'function') {
       var r = exec.call(R, S);
@@ -1568,6 +1732,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     return m !== undefined ? !!m : G.isRegExpObject(x);
   }
   function getSubstitution(matched, str, position, captures, named, replacement) {
+    if (replacement.indexOf('$') < 0) return replacement;
     var r = '', m = captures.length, tail = position + matched.length;
     for (var i = 0; i < replacement.length; i++) {
       var c = replacement[i];
@@ -1593,7 +1758,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   function toInt(x) { x = Number(x); return x !== x ? 0 : Math.trunc(x); }
   def(RP, 'test', function test(s) { return regExpExec(rxThis(this, 'test'), String(s)) !== null; });
   def(RP, 'toString', function toString() { rxThis(this, 'toString'); return '/' + String(this.source) + '/' + String(this.flags); });
-  Object.defineProperty(RP, 'flags', { configurable: true, get: { flags() {
+  Object.defineProperty(RP, 'flags', { configurable: true, get: Object.getOwnPropertyDescriptor({ get flags() {
     rxThis(this, 'flags');
     var r = '';
     if (this.hasIndices) r += 'd';
@@ -1605,15 +1770,17 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     if (this.unicodeSets) r += 'v';
     if (this.sticky) r += 'y';
     return r;
-  } }.flags });
+  } }, 'flags').get });
   var rxMethods = {
     match(string) {
-      var rx = rxThis(this, '@@match'), S = String(string), flags = String(rx.flags);
-      if (flags.indexOf('g') < 0) return regExpExec(rx, S);
+      // PRISTINE (nfcast_js_regex.cpp): the flags without running their getters, exec without looking it up
+      var rx = rxThis(this, '@@match'), S = String(string), fast = rxFastFlags(rx), pristine = fast !== undefined, flags = pristine ? fast : String(rx.flags);
+      if (flags.indexOf('g') < 0) return regExpExec(rx, S, pristine);
+      if (pristine) { var all = rxExecAll(rx, S, 2); return all.length ? all : null; }
       var full = flags.indexOf('u') >= 0 || flags.indexOf('v') >= 0, A = [], n = 0;
       rx.lastIndex = 0;
       for (;;) {
-        var r = regExpExec(rx, S);
+        var r = regExpExec(rx, S, pristine);
         if (r === null) return n === 0 ? null : A;
         var m = String(r[0]);
         A[n++] = m;
@@ -1623,20 +1790,30 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     replace(string, replaceValue) {
       var rx = rxThis(this, '@@replace'), S = String(string), functional = typeof replaceValue === 'function';
       if (!functional) replaceValue = String(replaceValue);
-      var flags = String(rx.flags), global = flags.indexOf('g') >= 0, full = false, results = [], r;
-      if (global) { full = flags.indexOf('u') >= 0 || flags.indexOf('v') >= 0; rx.lastIndex = 0; }
-      for (;;) {
-        r = regExpExec(rx, S);
-        if (r === null) break;
-        results.push(r);
-        if (!global) break;
-        if (String(r[0]) === '') rx.lastIndex = advance(S, toLen(rx.lastIndex), full);
+      var fast = rxFastFlags(rx), pristine = fast !== undefined;
+      var flags = pristine ? fast : String(rx.flags), global = flags.indexOf('g') >= 0, full = false, results = [], r;
+      if (pristine) results = rxExecAll(rx, S, global ? 1 : 0);
+      else {
+        if (global) { full = flags.indexOf('u') >= 0 || flags.indexOf('v') >= 0; rx.lastIndex = 0; }
+        for (;;) {
+          r = regExpExec(rx, S);
+          if (r === null) break;
+          results.push(r);
+          if (!global) break;
+          if (String(r[0]) === '') rx.lastIndex = advance(S, toLen(rx.lastIndex), full);
+        }
       }
       var acc = [], next = 0;  // the pieces, joined once: appending to a string would copy it for every match
       for (var k = 0; k < results.length; k++) {
         r = results[k];
-        var n = toLen(r.length), matched = String(r[0]), pos = Math.max(Math.min(toInt(r.index), S.length), 0), caps = [];
-        for (var j = 1; j < n; j++) { var c = r[j]; caps.push(c === undefined ? c : String(c)); }
+        var n, matched, pos, caps;
+        if (pristine) {  // the built-in exec's own arrays: nothing in them to convert
+          n = r.length; matched = r[0]; pos = r.index; caps = [];
+          for (var j = 1; j < n; j++) caps[j - 1] = r[j];
+        } else {
+          n = toLen(r.length); matched = String(r[0]); pos = Math.max(Math.min(toInt(r.index), S.length), 0); caps = [];
+          for (var j = 1; j < n; j++) { var c = r[j]; caps.push(c === undefined ? c : String(c)); }
+        }
         var named = r.groups, rep;
         if (functional) {
           var args = [matched].concat(caps, pos, S);
@@ -1713,11 +1890,12 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   def(RP, Symbol.search, rxMethods.search);
   def(RP, Symbol.split, rxMethods.split);
   def(RP, Symbol.matchAll, rxMethods.matchAll);
+  G.rxSeal();
   function strThis(x, name) { if (x === undefined || x === null) throw new TypeError('String.prototype.' + name + ' called on null or undefined'); return x; }
   var nativeReplace = SP.replace, nativeReplaceAll = SP.replaceAll, nativeSplit = SP.split;
   function viaSymbol(sym, fallbackFlags) {
     return function (o, regexp) {
-      if (regexp !== undefined && regexp !== null) {
+      if (isObj(regexp)) {  // a primitive's Symbol.match and the like are not looked up
         var m = regexp[sym];
         if (m !== undefined && m !== null) return m.call(regexp, o);
       }
@@ -1730,7 +1908,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   def(SP, 'search', function search(regexp) { return doSearch(strThis(this, 'search'), regexp); });
   def(SP, 'matchAll', function matchAll(regexp) {
     strThis(this, 'matchAll');
-    if (regexp !== undefined && regexp !== null && isRegExp(regexp)) {
+    if (isObj(regexp) && isRegExp(regexp)) {
       var flags = regexp.flags;
       if (flags === undefined || flags === null) throw new TypeError('The flags of the regular expression are undefined');
       if (String(flags).indexOf('g') < 0) throw new TypeError('String.prototype.matchAll called with a non-global RegExp argument');
@@ -1739,7 +1917,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   });
   def(SP, 'replace', function replace(searchValue, replaceValue) {
     strThis(this, 'replace');
-    if (searchValue !== undefined && searchValue !== null) {
+    if (isObj(searchValue)) {
       var r = searchValue[Symbol.replace];
       if (r !== undefined && r !== null) return r.call(searchValue, this, replaceValue);
     }
@@ -1747,7 +1925,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   });
   def(SP, 'replaceAll', function replaceAll(searchValue, replaceValue) {
     strThis(this, 'replaceAll');
-    if (searchValue !== undefined && searchValue !== null) {
+    if (isObj(searchValue)) {
       if (isRegExp(searchValue)) {
         var flags = searchValue.flags;
         if (flags === undefined || flags === null) throw new TypeError('The flags of the regular expression are undefined');
@@ -1760,7 +1938,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   });
   def(SP, 'split', function split(separator, limit) {
     strThis(this, 'split');
-    if (separator !== undefined && separator !== null) {
+    if (isObj(separator)) {
       var s = separator[Symbol.split];
       if (s !== undefined && s !== null) return s.call(separator, this, limit);
     }
@@ -1782,7 +1960,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   }
   var taMethods = {
     at(i) { var n = taLen(this); i = toInt(i); if (i < 0) i += n; return i < 0 || i >= n ? undefined : this[i]; },
-    copyWithin(target, start, end) {
+    copyWithin(target, start, end = undefined) {
       var n = taLen(this), to = rel(target, n, 0), from = rel(start, n, 0), fin = rel(end, n, n), count = Math.min(fin - from, n - to);
       if (count > 0) {
         n = taLen(this);
@@ -1793,9 +1971,9 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       }
       return this;
     },
-    every(f, t) { var n = taLen(this); callable(f); for (var i = 0; i < n; i++) if (!f.call(t, this[i], i, this)) return false; return true; },
-    some(f, t) { var n = taLen(this); callable(f); for (var i = 0; i < n; i++) if (f.call(t, this[i], i, this)) return true; return false; },
-    fill(value, start, end) {
+    every(f, t = undefined) { var n = taLen(this); callable(f); for (var i = 0; i < n; i++) if (!f.call(t, this[i], i, this)) return false; return true; },
+    some(f, t = undefined) { var n = taLen(this); callable(f); for (var i = 0; i < n; i++) if (f.call(t, this[i], i, this)) return true; return false; },
+    fill(value, start = undefined, end = undefined) {
       var n = taLen(this);
       value = G.taInfo(this)[3] ? G.toBigInt(value) : Number(value);
       var from = rel(start, n, 0), to = rel(end, n, n);
@@ -1803,7 +1981,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       for (var i = from; i < to; i++) this[i] = value;
       return this;
     },
-    filter(f, t) {
+    filter(f, t = undefined) {
       var n = taLen(this), kept = [];
       callable(f);
       for (var i = 0; i < n; i++) { var v = this[i]; if (f.call(t, v, i, this)) kept.push(v); }
@@ -1811,24 +1989,24 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       for (i = 0; i < kept.length; i++) r[i] = kept[i];
       return r;
     },
-    find(f, t) { var n = taLen(this); callable(f); for (var i = 0; i < n; i++) { var v = this[i]; if (f.call(t, v, i, this)) return v; } },
-    findIndex(f, t) { var n = taLen(this); callable(f); for (var i = 0; i < n; i++) if (f.call(t, this[i], i, this)) return i; return -1; },
-    findLast(f, t) { var n = taLen(this); callable(f); for (var i = n - 1; i >= 0; i--) { var v = this[i]; if (f.call(t, v, i, this)) return v; } },
-    findLastIndex(f, t) { var n = taLen(this); callable(f); for (var i = n - 1; i >= 0; i--) if (f.call(t, this[i], i, this)) return i; return -1; },
-    forEach(f, t) { var n = taLen(this); callable(f); for (var i = 0; i < n; i++) f.call(t, this[i], i, this); },
-    includes(x, from) {
+    find(f, t = undefined) { var n = taLen(this); callable(f); for (var i = 0; i < n; i++) { var v = this[i]; if (f.call(t, v, i, this)) return v; } },
+    findIndex(f, t = undefined) { var n = taLen(this); callable(f); for (var i = 0; i < n; i++) if (f.call(t, this[i], i, this)) return i; return -1; },
+    findLast(f, t = undefined) { var n = taLen(this); callable(f); for (var i = n - 1; i >= 0; i--) { var v = this[i]; if (f.call(t, v, i, this)) return v; } },
+    findLastIndex(f, t = undefined) { var n = taLen(this); callable(f); for (var i = n - 1; i >= 0; i--) if (f.call(t, this[i], i, this)) return i; return -1; },
+    forEach(f, t = undefined) { var n = taLen(this); callable(f); for (var i = 0; i < n; i++) f.call(t, this[i], i, this); },
+    includes(x, from = undefined) {
       var n = taLen(this);
       if (n === 0) return false;
       for (var i = rel(from, n, 0); i < n; i++) { var v = this[i]; if (v === x || (v !== v && x !== x)) return true; }
       return false;
     },
-    indexOf(x, from) {
+    indexOf(x, from = undefined) {
       var n = taLen(this);
       if (n === 0) return -1;
       for (var i = rel(from, n, 0); i < n; i++) if (i in this && this[i] === x) return i;
       return -1;
     },
-    lastIndexOf(x, from) {
+    lastIndexOf(x, from = undefined) {
       var n = taLen(this);
       if (n === 0) return -1;
       var i = arguments.length > 1 ? toInt(from) : n - 1;
@@ -1842,14 +2020,14 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       for (var i = 0; i < n; i++) { var v = this[i]; if (i) r += sep; if (v !== undefined) r += String(v); }
       return r;
     },
-    map(f, t) {
+    map(f, t = undefined) {
       var n = taLen(this);
       callable(f);
       var r = taSpecies(this, [n]);
       for (var i = 0; i < n; i++) r[i] = f.call(t, this[i], i, this);
       return r;
     },
-    reduce(f, init) {
+    reduce(f, init = undefined) {
       var n = taLen(this), i = 0, acc;
       callable(f);
       if (arguments.length > 1) acc = init;
@@ -1857,7 +2035,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       for (; i < n; i++) acc = f(acc, this[i], i, this);
       return acc;
     },
-    reduceRight(f, init) {
+    reduceRight(f, init = undefined) {
       var n = taLen(this), i = n - 1, acc;
       callable(f);
       if (arguments.length > 1) acc = init;
@@ -1866,7 +2044,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       return acc;
     },
     reverse() { var n = taLen(this); for (var lo = 0, hi = n - 1; lo < hi; lo++, hi--) { var a = this[lo]; this[lo] = this[hi]; this[hi] = a; } return this; },
-    set(source, offset) {
+    set(source, offset = undefined) {
       var info = G.taInfo(this);
       if (!info[0]) throw new TypeError('TypedArray.prototype.set called on incompatible receiver');
       var at = toInt(offset);
@@ -1922,7 +2100,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   };
   for (var taName in taMethods) def(TP, taName, taMethods[taName]);
   def(TP, 'toString', AP.toString);
-  def(TA, 'from', { from(source, f, t) {
+  def(TA, 'from', { from(source, f = undefined, t = undefined) {
     if (typeof this !== 'function') throw new TypeError(String(this) + ' is not a constructor');
     if (f !== undefined) callable(f);
     var m = source[Symbol.iterator], list;
@@ -1943,7 +2121,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   function weakFail(k, what) { throw new TypeError('Invalid value used ' + what + ': ' + (typeof k === 'symbol' ? k.toString() : String(k))); }
   class WeakMap {
     #m = new Map();
-    constructor(iterable) {
+    constructor(iterable = undefined) {
       if (iterable !== undefined && iterable !== null) {
         var adder = this.set;
         callable(adder);
@@ -1967,7 +2145,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   }
   class WeakSet {
     #s = new Set();
-    constructor(iterable) {
+    constructor(iterable = undefined) {
       if (iterable !== undefined && iterable !== null) {
         var adder = this.add;
         callable(adder);
@@ -1986,7 +2164,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   class FinalizationRegistry {
     #cleanup;
     constructor(cleanup) { callable(cleanup); this.#cleanup = cleanup; }
-    register(target, held, token) {
+    register(target, held, token = undefined) {
       this.#cleanup;
       if (!weakKey(target)) weakFail(target, 'as FinalizationRegistry target');
       if (target === held) throw new TypeError('The held value must not be the target');
@@ -2258,7 +2436,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
         }
       });
     },
-    reduce(f, init) {
+    reduce(f, init = undefined) {
       thisIter(this); fnArg(this, f);
       var d = iterDirect(this), acc, i = 0, r;
       if (arguments.length > 1) acc = init;
@@ -2296,7 +2474,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     return n;
   }
   var ipMore = {
-    includes(x, skip) {
+    includes(x, skip = undefined) {
       thisIter(this);
       var toSkip = 0;
       if (skip !== undefined) {
@@ -2339,7 +2517,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
         }
       });
     },
-    windows(size, undersized) {
+    windows(size, undersized = undefined) {
       thisIter(this);
       size = sizeArg(this, size, 'windowSize');
       if (undersized === undefined) undersized = 'only-full';
@@ -2459,7 +2637,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       return out;
     }
   }
-  def(DisposableStack.prototype, Symbol.dispose, DisposableStack.prototype.dispose);
+  def(DisposableStack.prototype, Symbol.dispose, DisposableStack.prototype.dispose, true);
   Object.defineProperty(DisposableStack.prototype, Symbol.toStringTag, { value: 'DisposableStack', configurable: true });
   def(globalThis, 'DisposableStack', DisposableStack);
   async function disposeAll(stack) {
@@ -2544,7 +2722,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       return out;
     }
   }
-  def(AsyncDisposableStack.prototype, Symbol.asyncDispose, AsyncDisposableStack.prototype.disposeAsync);
+  def(AsyncDisposableStack.prototype, Symbol.asyncDispose, AsyncDisposableStack.prototype.disposeAsync, true);
   Object.defineProperty(AsyncDisposableStack.prototype, Symbol.toStringTag, { value: 'AsyncDisposableStack', configurable: true });
   def(globalThis, 'AsyncDisposableStack', AsyncDisposableStack);
   def(IP, Symbol.dispose, { [Symbol.dispose]() { var r = this.return; if (r !== undefined && r !== null) r.call(this); } }[Symbol.dispose]);
@@ -2629,7 +2807,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     return new Helper({ return: function () { closeAll(); return {}; } }, gen);
   }
   var zipStatics = {
-    zip(iterables, options) {
+    zip(iterables, options = undefined) {
       if (!isObj(iterables)) throw new TypeError(String(iterables) + ' is not an object');
       var opt = zipOptions(options), iters = [], padding = [], input = getIter(iterables), r, v;
       for (;;) {
@@ -2654,7 +2832,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       }
       return zipCore(iters, opt.mode, padding, function (results) { return results; });
     },
-    zipKeyed(iterables, options) {
+    zipKeyed(iterables, options = undefined) {
       if (!isObj(iterables)) throw new TypeError(String(iterables) + ' is not an object');
       var opt = zipOptions(options), iters = [], padding = [], keys = [], all = Reflect.ownKeys(iterables);
       for (var i = 0; i < all.length; i++) {
@@ -2684,7 +2862,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   def(Iterator, 'zipKeyed', zipStatics.zipKeyed);
 
   // ---- JSON.parse's reviver and JSON.stringify's replacer, over the native text conversion ----
-  var nativeParse = JSON.parse, nativeStringify = JSON.stringify;
+  var nativeParse = JSON.parse, nativeStringify = JSON.stringify, isRawJSON = JSON.isRawJSON;
   def(JSON, 'parse', { parse(text, reviver) {
     var v = nativeParse(text);
     if (typeof reviver !== 'function') return v;
@@ -2728,6 +2906,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       if (v instanceof String) return String(v);
       if (v instanceof Boolean) return v.valueOf();
       if (typeof v === 'function') return undefined;
+      if (isRawJSON(v)) return v;
       if (stack.indexOf(v) >= 0) throw new TypeError('Converting circular structure to JSON');
       stack.push(v);
       var out;
@@ -3105,6 +3284,14 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     return cap[0];
   };
 
+  // import.source(x): module sources are WebAssembly's; a JavaScript module has none.
+  G.dynImportSource = function (spec, referrer) {
+    var cap = G.promiseCap();
+    try { spec = String(spec); } catch (e) { cap[2](e); return cap[0]; }
+    cap[2](new SyntaxError('Source phase import is not available for ' + spec));
+    return cap[0];
+  };
+
   // Iterator.prototype is %IteratorPrototype%; its constructor and toStringTag are accessors (web compatibility).
   Object.defineProperty(Iterator, 'prototype', { writable: false });
   function weirdAccessor(key, value, what) {
@@ -3121,7 +3308,8 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   weirdAccessor(Symbol.toStringTag, 'Iterator', 'Symbol.toStringTag');
   def(globalThis, 'Iterator', Iterator);
 
-  def(Array, 'fromAsync', { async fromAsync(items, f, t) {
+  // a built-in function inherits from Function.prototype: the async function is behind a plain one
+  var fromAsyncBody = { async fromAsync(items, f, t) {
     var C = this, mapping = f !== undefined, out, i = 0, v;
     if (mapping) callable(f);
     var am = items[Symbol.asyncIterator], sm = am === undefined || am === null ? items[Symbol.iterator] : undefined;
@@ -3143,7 +3331,8 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     }
     out.length = n;
     return out;
-  } }.fromAsync);
+  } }.fromAsync;
+  def(Array, 'fromAsync', function fromAsync(items, f = undefined, t = undefined) { return fromAsyncBody.call(this, items, f, t); });
   // What `for await` walks: the object's async iterator, or its sync one with each value awaited.
   G.asyncIter = function (obj) {
     var m = obj[Symbol.asyncIterator];
@@ -3201,6 +3390,338 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     for (var e of entries) o[e[0]] = e[1];
     return o;
   });
+  // ---- Error.prototype.stack (ERROR_STACK): the setter gives the receiver a `stack` property of its own ----
+  var EP = Error.prototype, ownDesc = Reflect.getOwnPropertyDescriptor, defProp = Reflect.defineProperty, ownKeys = Reflect.ownKeys;
+  Object.defineProperty(EP, 'stack', { configurable: true, enumerable: false, get: G.errorStackGet, set: ownDesc({ set stack(v) {
+    if (!isObj(this)) throw new TypeError('Error.prototype.stack setter called on a non-object');
+    if (typeof v !== 'string') throw new TypeError('The stack of an error must be a string');
+    if (this === EP) throw new TypeError('Cannot set the stack of Error.prototype');
+    if (ownDesc(this, 'stack') !== undefined) this.stack = v;
+    else if (!defProp(this, 'stack', { value: v, writable: true, enumerable: true, configurable: true })) throw new TypeError('Cannot define property stack, object is not extensible');
+  } }, 'stack').set });
+  def(String, 'raw', function raw(template, ...substitutions) {
+    if (template === undefined || template === null) throw new TypeError('Cannot convert undefined or null to object');
+    var rawValue = Object(template).raw;
+    if (rawValue === undefined || rawValue === null) throw new TypeError('Cannot convert undefined or null to object');
+    var literals = Object(rawValue), n = toLen(literals.length), r = '';
+    for (var i = 0; i < n; i++) {
+      r += `${literals[i]}`;
+      if (i + 1 < n && i < substitutions.length) r += `${substitutions[i]}`;
+    }
+    return r;
+  });
+  def(Object, 'getOwnPropertyDescriptors', function getOwnPropertyDescriptors(object) {
+    if (object === undefined || object === null) throw new TypeError('Cannot convert undefined or null to object');
+    var o = Object(object), keys = ownKeys(o), r = {};
+    for (var i = 0; i < keys.length; i++) {
+      var d = ownDesc(o, keys[i]);
+      if (d !== undefined) defProp(r, keys[i], { value: d, writable: true, enumerable: true, configurable: true });
+    }
+    return r;
+  });
+  var MapCtor = Map, mapGet = Map.prototype.get, mapSet = Map.prototype.set;
+  def(MapCtor, 'groupBy', function groupBy(items, callback) {
+    if (items === undefined || items === null) throw new TypeError(String(items) + ' is not iterable');
+    callable(callback);
+    var m = new MapCtor(), k = 0;
+    for (var v of items) {
+      var key = callback(v, k++), group = mapGet.call(m, key);
+      if (group === undefined) { group = []; mapSet.call(m, key, group); }
+      group[group.length] = v;
+    }
+    return m;
+  });
+  // Math.sumPrecise: the exact sum, rounded once. The partials are non-overlapping doubles (Shewchuk); a sum that
+  // passes the largest double is carried in OVERFLOW, counted in units of 2**1024.
+  def(Math, 'sumPrecise', function sumPrecise(items) {
+    if (items === undefined || items === null) throw new TypeError(String(items) + ' is not iterable');
+    var partials = [], overflow = 0, TWO1024 = 2 ** 1023 * 2, MAX = 1.7976931348623157e308, HALF = 2 ** 1023;
+    var sawNaN = false, sawPos = false, sawNeg = false, allMinusZero = true;
+    function twoSum(a, b) { var s = a + b, bb = s - a; return [s, (a - (s - bb)) + (b - bb)]; }
+    for (var x of items) {
+      if (typeof x !== 'number') throw new TypeError('Math.sumPrecise takes numbers only');
+      if (x !== x) { sawNaN = true; continue; }
+      if (x === Infinity) { sawPos = true; continue; }
+      if (x === -Infinity) { sawNeg = true; continue; }
+      if (!Object.is(x, -0)) allMinusZero = false;
+      if (x === 0) continue;
+      var used = 0;
+      for (var i = 0; i < partials.length; i++) {
+        var y = partials[i];
+        if (Math.abs(x) < Math.abs(y)) { var t = x; x = y; y = t; }
+        var hi = x + y, lo;
+        if (hi === Infinity || hi === -Infinity) {  // the pair passed the largest double: take 2**1024 out of it
+          var sign = hi === Infinity ? 1 : -1;
+          overflow += sign;
+          x = (x - sign * HALF) - sign * HALF;
+          if (Math.abs(x) < Math.abs(y)) { t = x; x = y; y = t; }
+          hi = x + y;
+        }
+        lo = y - (hi - x);
+        if (lo !== 0) partials[used++] = lo;
+        x = hi;
+      }
+      partials.length = used;
+      if (x !== 0) partials.push(x);
+    }
+    if (sawNaN || (sawPos && sawNeg)) return NaN;
+    if (sawPos) return Infinity;
+    if (sawNeg) return -Infinity;
+    if (allMinusZero) return -0;
+    var n = partials.length - 1, hi2 = 0, lo2 = 0;
+    if (overflow !== 0) {
+      var next = n >= 0 ? partials[n] : 0;
+      n--;
+      if (Math.abs(overflow) > 1 || (overflow > 0 && next > 0) || (overflow < 0 && next < 0)) return overflow > 0 ? Infinity : -Infinity;
+      // one unit of 2**1024 against a partial of the other sign: halve, add, double
+      var r2 = twoSum(overflow * HALF, next / 2);
+      hi2 = r2[0]; lo2 = r2[1] * 2;
+      if (Math.abs(2 * hi2) === Infinity) {
+        if (hi2 > 0) return hi2 === HALF && lo2 === -(2 ** 970) && n >= 0 && partials[n] < 0 ? MAX : Infinity;
+        return hi2 === -HALF && lo2 === 2 ** 970 && n >= 0 && partials[n] > 0 ? -MAX : -Infinity;
+      }
+      if (lo2 !== 0) { partials[n + 1] = lo2; n++; lo2 = 0; }
+      hi2 *= 2;
+    }
+    while (n >= 0) {
+      var a = hi2, b = partials[n--];
+      hi2 = a + b;
+      lo2 = b - (hi2 - a);
+      if (lo2 !== 0) break;
+    }
+    // a half-way case rounds by what is left below it
+    if (n >= 0 && ((lo2 < 0 && partials[n] < 0) || (lo2 > 0 && partials[n] > 0))) {
+      var d = lo2 * 2, z = hi2 + d;
+      if (d === z - hi2) hi2 = z;
+    }
+    return hi2;
+  });
+  var symValueOf = Symbol.prototype.valueOf;
+  defProp(Symbol.prototype, Symbol.toPrimitive, { value: ownDesc({ [Symbol.toPrimitive](hint) { return symValueOf.call(this); } }, Symbol.toPrimitive).value, writable: false, enumerable: false, configurable: true });
+  var unscopables = Object.create(null);
+  ['at', 'copyWithin', 'entries', 'fill', 'find', 'findIndex', 'findLast', 'findLastIndex', 'flat', 'flatMap', 'includes', 'keys', 'toReversed', 'toSorted', 'toSpliced', 'values'].forEach(function (k) { unscopables[k] = true; });
+  defProp(AP, Symbol.unscopables, { value: unscopables, writable: false, enumerable: false, configurable: true });
+  // ---- Atomics: one agent, so each operation is the plain one; wait cannot be woken ----
+  var Atomics = {}, atomicKinds = [Int8Array, Uint8Array, Int16Array, Uint16Array, Int32Array, Uint32Array, BigInt64Array, BigUint64Array];
+  var sabLength = ownDesc(SharedArrayBuffer.prototype, 'byteLength').get, taBuffer = ownDesc(TP, 'buffer').get;
+  function atomicsShared(ta) { try { sabLength.call(taBuffer.call(ta)); return true; } catch (e) { return false; } }
+  function atomicsKind(ta, waitable) {
+    var info = G.taInfo(ta), C = info[1], ok = false;
+    if (info[0]) for (var i = 0; i < atomicKinds.length; i++) if (atomicKinds[i] === C) ok = waitable ? C === Int32Array || C === BigInt64Array : true;
+    if (!ok) throw new TypeError(waitable ? 'Atomics.wait and notify need an Int32Array or a BigInt64Array' : 'Atomics operations need an integer typed array');
+    taLen(ta);
+    return info;
+  }
+  function atomicsIndex(ta, index) {
+    var n = taLen(ta), i = index === undefined ? 0 : +index;
+    i = i !== i ? 0 : Math.trunc(i);
+    if (i < 0 || i >= n) throw new RangeError('Invalid atomic access index');
+    return i;
+  }
+  // The operand as the element type holds it, so that the arithmetic below is the element's (modular) one.
+  function atomicsValue(info, v) {
+    if (info[3]) v = G.toBigInt(v);
+    else { v = +v; v = v !== v ? 0 : (Math.trunc(v) || 0); }
+    var cell = new info[1](1);
+    cell[0] = v;
+    return [v, cell[0]];
+  }
+  function atomicsRecheck(ta, i) { if (i >= taLen(ta)) throw new RangeError('Invalid atomic access index'); }
+  function atomicsModify(op) {
+    return function (typedArray, index, value) {
+      var info = atomicsKind(typedArray, false), i = atomicsIndex(typedArray, index), v = atomicsValue(info, value)[1];
+      atomicsRecheck(typedArray, i);
+      var old = typedArray[i];
+      typedArray[i] = op(old, v);
+      return old;
+    };
+  }
+  def(Atomics, 'add', atomicsModify(function (a, b) { return a + b; }));
+  def(Atomics, 'and', atomicsModify(function (a, b) { return a & b; }));
+  def(Atomics, 'exchange', atomicsModify(function (a, b) { return b; }));
+  def(Atomics, 'or', atomicsModify(function (a, b) { return a | b; }));
+  def(Atomics, 'sub', atomicsModify(function (a, b) { return a - b; }));
+  def(Atomics, 'xor', atomicsModify(function (a, b) { return a ^ b; }));
+  def(Atomics, 'compareExchange', function compareExchange(typedArray, index, expectedValue, replacementValue) {
+    var info = atomicsKind(typedArray, false), i = atomicsIndex(typedArray, index);
+    var expected = atomicsValue(info, expectedValue)[1], replacement = atomicsValue(info, replacementValue)[1];
+    atomicsRecheck(typedArray, i);
+    var old = typedArray[i];
+    if (old === expected) typedArray[i] = replacement;
+    return old;
+  });
+  def(Atomics, 'isLockFree', function isLockFree(size) { var n = +size; n = n !== n ? 0 : Math.trunc(n); return n === 1 || n === 2 || n === 4 || n === 8; });
+  def(Atomics, 'load', function load(typedArray, index) {
+    atomicsKind(typedArray, false);
+    var i = atomicsIndex(typedArray, index);
+    atomicsRecheck(typedArray, i);
+    return typedArray[i];
+  });
+  def(Atomics, 'store', function store(typedArray, index, value) {
+    var info = atomicsKind(typedArray, false), i = atomicsIndex(typedArray, index), v = atomicsValue(info, value)[0];
+    atomicsRecheck(typedArray, i);
+    typedArray[i] = v;
+    return v;
+  });
+  def(Atomics, 'notify', function notify(typedArray, index, count) {
+    atomicsKind(typedArray, true);
+    atomicsIndex(typedArray, index);
+    if (count !== undefined) { var c = +count; c = c !== c ? 0 : Math.trunc(c); }
+    return 0;  // nobody can be waiting
+  });
+  def(Atomics, 'pause', function pause(N = undefined) {
+    if (N !== undefined && !(typeof N === 'number' && Number.isInteger(N))) throw new TypeError('Atomics.pause takes an integral number');
+  });
+  def(Atomics, 'wait', function wait(typedArray, index, value, timeout) {
+    var info = atomicsKind(typedArray, true);
+    if (!atomicsShared(typedArray)) throw new TypeError('Atomics.wait needs a typed array over a SharedArrayBuffer');
+    var i = atomicsIndex(typedArray, index), v = info[3] ? G.toBigInt(value) : (+value) | 0, t = +timeout;
+    return typedArray[i] !== v ? 'not-equal' : 'timed-out';
+  });
+  defProp(Atomics, Symbol.toStringTag, { value: 'Atomics', writable: false, enumerable: false, configurable: true });
+  def(globalThis, 'Atomics', Atomics);
+  // ---- Uint8Array to and from base64 and hex ----
+  var U8 = Uint8Array, b64Std = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/', b64Url = b64Std.slice(0, 62) + '-_', hexDigits = '0123456789abcdef';
+  function u8This(x, name) { var info = G.taInfo(x); if (!info[0] || info[1] !== U8) throw new TypeError('Uint8Array.prototype.' + name + ' called on incompatible receiver'); return x; }
+  function b64Alphabet(options) {
+    var a = options.alphabet;
+    if (a === undefined) return 'base64';
+    if (a !== 'base64' && a !== 'base64url') throw new TypeError('The alphabet must be "base64" or "base64url"');
+    return a;
+  }
+  function b64Last(options) {
+    var h = options.lastChunkHandling;
+    if (h === undefined) return 'loose';
+    if (h !== 'loose' && h !== 'strict' && h !== 'stop-before-partial') throw new TypeError('lastChunkHandling must be "loose", "strict" or "stop-before-partial"');
+    return h;
+  }
+  function b64Options(options) { if (!isObj(options)) throw new TypeError('The options must be an object'); return options; }
+  function b64Skip(s, i) {
+    for (; i < s.length; i++) { var c = s.charCodeAt(i); if (c !== 9 && c !== 10 && c !== 12 && c !== 13 && c !== 32) break; }
+    return i;
+  }
+  // The bytes of a chunk of 2 to 4 characters; false when STRICT and the bits a short chunk leaves over are not zero.
+  function b64Chunk(chunk, strict, bytes) {
+    var n = chunk.length, v = 0;
+    for (var k = 0; k < 4; k++) v = v * 64 + (k < n ? b64Std.indexOf(chunk[k]) : 0);
+    var b0 = (v >> 16) & 255, b1 = (v >> 8) & 255, b2 = v & 255;
+    if (n === 2) { if (strict && b1 !== 0) return false; bytes.push(b0); }
+    else if (n === 3) { if (strict && b2 !== 0) return false; bytes.push(b0, b1); }
+    else bytes.push(b0, b1, b2);
+    return true;
+  }
+  // -> { read, bytes, error }: what was decoded before an error is kept (setFromBase64 writes it and then throws).
+  function b64Decode(string, alphabet, last, maxLength) {
+    var bytes = [], read = 0, chunk = '', index = 0, length = string.length;
+    function done(r, error) { return { read: r, bytes: bytes, error: error }; }
+    if (maxLength === 0) return done(0, false);
+    for (;;) {
+      index = b64Skip(string, index);
+      if (index === length) {
+        if (chunk.length > 0) {
+          if (last === 'stop-before-partial') return done(read, false);
+          if (last === 'strict' || chunk.length === 1) return done(read, true);
+          b64Chunk(chunk, false, bytes);
+        }
+        return done(length, false);
+      }
+      var c = string[index++];
+      if (c === '=') {
+        if (chunk.length < 2) return done(read, true);
+        index = b64Skip(string, index);
+        if (chunk.length === 2) {
+          if (index === length) return done(read, last !== 'stop-before-partial');
+          if (string[index] === '=') index = b64Skip(string, index + 1);
+        }
+        if (index < length) return done(read, true);
+        if (!b64Chunk(chunk, last === 'strict', bytes)) return done(read, true);
+        return done(length, false);
+      }
+      if (alphabet === 'base64url') {
+        if (c === '+' || c === '/') return done(read, true);
+        if (c === '-') c = '+'; else if (c === '_') c = '/';
+      }
+      if (c.length !== 1 || b64Std.indexOf(c) < 0) return done(read, true);
+      var remaining = maxLength - bytes.length;
+      if ((remaining === 1 && chunk.length === 2) || (remaining === 2 && chunk.length === 3)) return done(read, false);
+      chunk += c;
+      if (chunk.length === 4) {
+        b64Chunk(chunk, false, bytes);
+        chunk = '';
+        read = index;
+        if (bytes.length === maxLength) return done(read, false);
+      }
+    }
+  }
+  function hexValue(c) { return c >= 48 && c <= 57 ? c - 48 : c >= 97 && c <= 102 ? c - 87 : c >= 65 && c <= 70 ? c - 55 : -1; }
+  function hexDecode(string, maxLength) {
+    var length = string.length, bytes = [], read = 0;
+    if (length % 2 !== 0) return { read: 0, bytes: bytes, error: true };
+    while (read < length && bytes.length < maxLength) {
+      var hi = hexValue(string.charCodeAt(read)), lo = hexValue(string.charCodeAt(read + 1));
+      if (hi < 0 || lo < 0) return { read: read, bytes: bytes, error: true };
+      read += 2;
+      bytes.push(hi * 16 + lo);
+    }
+    return { read: read, bytes: bytes, error: false };
+  }
+  function u8Of(bytes) { var r = new U8(bytes.length); for (var i = 0; i < bytes.length; i++) r[i] = bytes[i]; return r; }
+  def(U8, 'fromBase64', function fromBase64(string, options = undefined) {
+    if (typeof string !== 'string') throw new TypeError('Uint8Array.fromBase64 takes a string');
+    var alphabet = 'base64', last = 'loose';
+    if (options !== undefined) { b64Options(options); alphabet = b64Alphabet(options); last = b64Last(options); }
+    var r = b64Decode(string, alphabet, last, Infinity);
+    if (r.error) throw new SyntaxError('The string is not valid base64');
+    return u8Of(r.bytes);
+  });
+  def(U8.prototype, 'setFromBase64', function setFromBase64(string, options = undefined) {
+    u8This(this, 'setFromBase64');
+    if (typeof string !== 'string') throw new TypeError('Uint8Array.prototype.setFromBase64 takes a string');
+    var alphabet = 'base64', last = 'loose';
+    if (options !== undefined) { b64Options(options); alphabet = b64Alphabet(options); last = b64Last(options); }
+    var r = b64Decode(string, alphabet, last, taLen(this));
+    for (var i = 0; i < r.bytes.length; i++) this[i] = r.bytes[i];
+    if (r.error) throw new SyntaxError('The string is not valid base64');
+    return { read: r.read, written: r.bytes.length };
+  });
+  def(U8.prototype, 'toBase64', function toBase64(options = undefined) {
+    u8This(this, 'toBase64');
+    var alphabet = 'base64', omit = false;
+    if (options !== undefined) { b64Options(options); alphabet = b64Alphabet(options); omit = !!options.omitPadding; }
+    var n = taLen(this), chars = alphabet === 'base64' ? b64Std : b64Url, out = [], i = 0, v;
+    for (; i + 2 < n; i += 3) {
+      v = this[i] << 16 | this[i + 1] << 8 | this[i + 2];
+      out.push(chars[v >> 18], chars[(v >> 12) & 63], chars[(v >> 6) & 63], chars[v & 63]);
+    }
+    if (n - i === 1) {
+      v = this[i] << 16;
+      out.push(chars[v >> 18], chars[(v >> 12) & 63], omit ? '' : '==');
+    } else if (n - i === 2) {
+      v = this[i] << 16 | this[i + 1] << 8;
+      out.push(chars[v >> 18], chars[(v >> 12) & 63], chars[(v >> 6) & 63], omit ? '' : '=');
+    }
+    return out.join('');
+  });
+  def(U8, 'fromHex', function fromHex(string) {
+    if (typeof string !== 'string') throw new TypeError('Uint8Array.fromHex takes a string');
+    var r = hexDecode(string, Infinity);
+    if (r.error) throw new SyntaxError('The string is not valid hex');
+    return u8Of(r.bytes);
+  });
+  def(U8.prototype, 'setFromHex', function setFromHex(string) {
+    u8This(this, 'setFromHex');
+    if (typeof string !== 'string') throw new TypeError('Uint8Array.prototype.setFromHex takes a string');
+    var r = hexDecode(string, taLen(this));
+    for (var i = 0; i < r.bytes.length; i++) this[i] = r.bytes[i];
+    if (r.error) throw new SyntaxError('The string is not valid hex');
+    return { read: r.read, written: r.bytes.length };
+  });
+  def(U8.prototype, 'toHex', function toHex() {
+    u8This(this, 'toHex');
+    var n = taLen(this), out = [];
+    for (var i = 0; i < n; i++) { var b = this[i]; out.push(hexDigits[b >> 4], hexDigits[b & 15]); }
+    return out.join('');
+  });
 }))JS";
 
 void StateImpl::init_lib() {
@@ -3220,6 +3741,16 @@ void StateImpl::init_lib() {
     *n.slot = intern_ascii(n.text);
     perm.push_back(*n.slot);
   }
+  a_caller = intern_ascii("caller");
+  a_arguments = intern_ascii("arguments");
+  perm.push_back(a_caller);
+  perm.push_back(a_arguments);
+  sym_stack = new_symbol(a_stack);
+  sym_stack->priv = true;
+  perm.push_back(sym_stack);
+  sym_rawjson = new_symbol(intern_ascii("rawJSON"));
+  sym_rawjson->priv = true;
+  perm.push_back(sym_rawjson);
   struct {
     Symbol** slot;
     const char* text;
@@ -3315,6 +3846,8 @@ void StateImpl::init_lib() {
   def(array_proto, "keys", array_iter, 0, num(IW_KEYS));
   def(array_proto, "entries", array_iter, 0, num(IW_ENTRIES));
   Value values = ov(new_native("values", array_iter, 0, num(IW_VALUES)));
+  array_values = values;
+  perm.push_back(values.p);
   set_data(array_proto, "values", values);
   add_prop(array_proto, sym_iterator, values, P_WRITABLE | P_CONFIG);
 
@@ -3369,7 +3902,7 @@ void StateImpl::init_lib() {
   for (Object* p : {map_proto, set_proto}) {
     Accessor* acc = new Accessor;
     link(acc, G_ACC);
-    acc->get = ov(new_native("size", map_size, 0, p == set_proto ? num(1) : nullptr));
+    acc->get = ov(new_native("get size", map_size, 0, p == set_proto ? num(1) : nullptr));
     set_data(p, intern_ascii("size"), mk(T_OBJ, acc), P_ACCESSOR | P_CONFIG);
   }
 
@@ -3389,6 +3922,24 @@ void StateImpl::init_lib() {
 
   init_lib_more(*this);
   generics = new_object(nullptr);
+  set_data(generics, "errorStackGet", ov(new_native("get stack", error_stack_get, 0)));
+  set_data(generics, "isConstructor", ov(new_native("isConstructor", is_constructor_fn, 1)));
+  // THROWER: one frozen function; Function.prototype's caller and arguments are accessors made of it.
+  thrower = new_native("", [](State& S, const CallArgs&, void*) { return S.error("TypeError", "'caller', 'callee' and 'arguments' may not be accessed on strict mode functions or their arguments objects"); }, 0);
+  materialize(thrower);
+  for (Prop& tp : thrower->props) tp.flags = 0;
+  thrower->extensible = false;
+  perm.push_back(thrower);
+  thrower_acc = new Accessor;
+  link(thrower_acc, G_ACC);
+  thrower_acc->get = thrower_acc->set = ov(thrower);
+  perm.push_back(thrower_acc);
+  for (Str* restricted : {a_caller, a_arguments}) {
+    Accessor* acc = new Accessor;
+    link(acc, G_ACC);
+    acc->get = acc->set = ov(thrower);
+    add_prop(function_proto, restricted, mk(T_OBJ, acc), P_ACCESSOR | P_CONFIG);
+  }
   init_lib_regex(*this);
   init_lib_typed(*this);
   Value installer, ignored;
@@ -3404,11 +3955,38 @@ void StateImpl::init_lib() {
   def(async_generator_proto, "return", agen_method, 1, num(2));
   add_prop(async_generator_proto, sym_asyncIterator, ov(new_native("[Symbol.asyncIterator]", return_this, 0)), P_WRITABLE | P_CONFIG);
   add_prop(async_generator_proto, sym_toStringTag, sv(intern_ascii("AsyncGenerator")), P_CONFIG);
+  // GeneratorFunction, AsyncFunction and AsyncGeneratorFunction: no globals, reached through their functions.
+  struct {
+    const char* name;
+    int kind;
+    Object* instances;  // what the functions' own `prototype` objects inherit from
+    Object** slot;
+  } function_kinds[] = {{"GeneratorFunction", 1, generator_proto, &generator_function_proto},
+                        {"AsyncFunction", 2, nullptr, &async_function_proto},
+                        {"AsyncGeneratorFunction", 3, async_generator_proto, &async_generator_function_proto}};
+  for (auto& fk : function_kinds) {
+    Object* fp = new_object(function_proto);
+    Function* ctor = new_native(fk.name, function_ctor, 1, num(fk.kind));
+    ctor->ctor = true;
+    ctor->proto = as_obj(get_data(global, intern_ascii("Function")));
+    add_prop(ctor, a_prototype, ov(fp), 0);
+    add_prop(fp, a_constructor, ov(ctor), P_CONFIG);
+    add_prop(fp, sym_toStringTag, sv(intern_ascii(fk.name)), P_CONFIG);
+    if (fk.instances) {
+      add_prop(fp, a_prototype, ov(fk.instances), P_CONFIG);
+      add_prop(fk.instances, a_constructor, ov(fp), P_CONFIG);
+    }
+    perm.push_back(fp);
+    *fk.slot = fp;
+  }
   Value prelude_args[3] = {ov(new_native("def", prelude_def, 3)), ov(generics), ov(new_native("enqueue", prelude_enqueue, 1))};
   init_lib_proxy(*this);
   init_lib_bigint(*this);
   init_lib_module(*this);
-  if (!run_source(*this, kPrelude, "<prelude>", installer) || !call(installer, Value(), prelude_args, 3, ignored)) {
+  compiling_prelude = true;
+  bool compiled = run_source(*this, kPrelude, "<prelude>", installer);
+  compiling_prelude = false;
+  if (!compiled || !call(installer, Value(), prelude_args, 3, ignored)) {
     Result r = error_result();
     fprintf(stderr, "nfcast-js: the prelude failed: %s: %s\n%s\n", r.exc_type.c_str(), r.message.c_str(), r.stack.c_str());
     abort();
