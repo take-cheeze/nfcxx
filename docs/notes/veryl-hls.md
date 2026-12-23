@@ -203,6 +203,15 @@ and 9696 in int8. On the board at 72 MHz, all 10000 give what onnxruntime gives,
 The time is the kernel's alone. 10000 images took about 5 minutes, with the build, nearly all of it the UART.
 (1 and 4 were run on 200 images each, 196 right.)
 
+### The reset
+
+The harness's reset is synchronous. With Veryl's default, asynchronous one, the reset is each flip-flop's CLEAR, and nextpnr
+timed paths that go in at CLEAR and out at Q, which only matter while the reset is held. nextpnr's estimates, asynchronous to
+synchronous: `dot` 103 to 139 MHz, `matmul` 92 to 136, `fir` 93 to 117, the classifier with 8 products a cycle 76 to 84.
+Every kernel here passes on the board at 81 MHz with it, the ONNX models and the classifier too (the latter takes 41.4 us an
+image with 8 products a cycle). `dot`, `mix`, `fir`, `matmul` and `pipe` also pass at 99 MHz. The MHz in the tables above
+are from before. LiteX's build still has the asynchronous one.
+
 ## Aliasing
 
 Each pointer parameter has its own RAM, so two arguments that point into the same array in C++ do not behave the same here.
