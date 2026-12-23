@@ -14035,6 +14035,48 @@ void mrbbc_vals_aref(MV *dst, const MV *src, long n, const MV *idx) {
   mrbbc_gc_leave(&frame);
 }
 
+/* `[src[0], ..., src[n-1]].include?(arg)` of a literal array that does not escape: mrbbc_str_one's loop for an Array (an
+ * item == to the argument, in order, value_eq), with no array made. An item's == may be the program's, which runs with the
+ * items and the argument in the caller's registers or slots. dst may be one of the sources: it is written last. */
+void mrbbc_vals_include(MV *dst, const MV *src, long n, const MV *arg) {
+  long k;
+  int hit = 0;
+  for (k = 0; k < n && !hit; k++) hit = value_eq(&src[k], arg);
+  rc_fput(dst, bool_value(hit));
+}
+
+/* The same for n String literals that are not made either: tab is the packed table of the lowering, each literal's length
+ * (4 bytes, low byte first) and then its bytes. A String argument is compared with the bytes (value_eq's test of two
+ * Strings). Any other argument is not equal to a String unless value_eq says so, so it gets each literal as a String, as
+ * the array's items would have been. */
+void mrbbc_strs_include(MV *dst, const MV *arg, const char *tab, long n) {
+  const unsigned char *t = (const unsigned char *)tab;
+  long k;
+  int hit = 0;
+  if (is_str(arg)) {
+    const MStr *s = str_of(arg);
+    for (k = 0; k < n && !hit; k++) {
+      const long len = (long)((unsigned long)t[0] | (unsigned long)t[1] << 8 | (unsigned long)t[2] << 16 | (unsigned long)t[3] << 24);
+      t += 4;
+      hit = s->len == len && (len == 0 || (s->p[0] == (char)t[0] && memcmp(s->p, t, (size_t)len) == 0));
+      t += len;
+    }
+  } else {
+    MrbbcGCFrame frame;
+    MV roots[1];
+    mrbbc_gc_enter(&frame, roots, 1);
+    for (k = 0; k < n && !hit; k++) {
+      const long len = (long)((unsigned long)t[0] | (unsigned long)t[1] << 8 | (unsigned long)t[2] << 16 | (unsigned long)t[3] << 24);
+      t += 4;
+      mrbbc_str_new(&roots[0], (const char *)t, len);
+      hit = value_eq(&roots[0], arg);
+      t += len;
+    }
+    mrbbc_gc_leave(&frame);
+  }
+  rc_fput(dst, bool_value(hit));
+}
+
 /* dup and clone of an object with an allocator (mrbrt.h, mrbbc_set_dup_alloc_hook) */
 static MrbbcDupAllocHook dup_alloc_hook = NULL;
 

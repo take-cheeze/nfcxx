@@ -7341,9 +7341,23 @@ std::string flt_fpin_take(Ctx &c, const Unboxed &u) {
 
 constexpr int kFretMeth = 1, kFretAcc = 2;
 struct AryFuse {
-  enum Kind { kNone, kSend, kNear, kFar } kind = kNone;
+  enum Kind { kNone, kSend, kNear, kFar, kInc } kind = kNone;
   std::string name;     // send: the method
   std::size_t at = 0;   // the index of the SEND or GETIDX
   bool konst = false;   // near: a constant index k
   long long k = 0;
+};
+// ARY_INCLUDE: the state of lower_irep's loop. An include?'s SEND (by pc) reads its items (in its register, or in a slot),
+// or the packed table of its String literals; a literal array of String literals whose STRINGs are not lowered (strs_arr:
+// the ARRAY's index, the STRINGs before skip_until are its items) is that table.
+struct AryIncFar {
+  std::string item;  // the slot's name (empty: the one item is in R[a]), or the table's data item
+  unsigned n = 0;
+  bool strs = false;
+};
+struct AryIncState {
+  std::map<std::size_t, AryIncFar> far;
+  std::size_t skip_until = 0;
+  std::size_t strs_arr = SIZE_MAX;
+  std::string strs_item;
 };

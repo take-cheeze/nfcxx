@@ -4364,6 +4364,39 @@ bool case_eq_is_core(Shared &sh) {
   return ok;
 }
 
+// ARY_INCLUDE: `include?` of a literal Array is the core's Array#include?, so a literal array that is only asked that needs
+// not be made (ary_fuse's inc kind). A closed-world rule, as CASE_LIT's: every def of the name must be an instance
+// method of a class body (not of a module, a singleton or a block, whose receivers the lowering does not follow) other than
+// Array's or one of its ancestors', and nothing may give the name another way (an alias, a native, a gem's Ruby,
+// define_method, a name made at run time). Module mode turns it off: another module may define the method.
+bool ary_include_is_core(Shared &sh) {
+  if (sh.ary_include_core >= 0) return sh.ary_include_core != 0;
+  static const std::set<std::string> core = {"BasicObject", "Object", "Kernel", "Comparable", "Enumerable", "Array"};
+  const char *const name = "include?";
+  bool ok = !g_module_mode && !sh.dm_dynamic && !sh.dyn_names && !sh.singleton_alias_dyn;
+  ok = ok && sh.native_names.count(name) == 0 && sh.top.count(name) == 0 && (!sh.gems || sh.gems->tokens(name).empty());
+  for (const auto &al : sh.aliases) ok = ok && al.first != name;
+  for (const auto &dm : sh.dm_names) ok = ok && !glob_match(dm.second, name);
+  for (const auto &dm : sh.dm_name_candidates) ok = ok && dm.first != name;
+  bool found = false;
+  for (const auto &[body, mname] : sh.method_names) {
+    if (mname != name) continue;
+    found = true;
+    const auto cls = sh.method_class.find(body);
+    const auto lx = sh.lexical.find(body);
+    if (cls == sh.method_class.end() || lx == sh.lexical.end() || sh.singleton_bodies.count(body) != 0 ||
+        sh.sclass_bodies.count(cls->second) != 0 || sh.module_bodies.count(cls->second) != 0) {
+      ok = false;
+      continue;
+    }
+    const std::size_t cut = lx->second.rfind("::");
+    ok = ok && !lx->second.empty() && core.count(cut == std::string::npos ? lx->second : lx->second.substr(cut + 2)) == 0;
+  }
+  if (!found && sh.defined.count(name) != 0) ok = false;  // (a name given some other way)
+  sh.ary_include_core = ok ? 1 : 0;
+  return ok;
+}
+
 // The literal of a `when` that CASE_LIT tests in place.
 enum CaseLit : int { kCaseNone = 0, kCaseSym, kCaseWord, kCaseInt, kCaseStr };
 struct CaseLitSite {
