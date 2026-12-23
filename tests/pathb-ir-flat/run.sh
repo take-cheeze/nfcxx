@@ -150,4 +150,17 @@ for x in "--strip-leaf-eh strip_leaf_eh" "--shrink-eh-frames strip_kind1"; do
   "${flat[@]}" "${x% *}" "$f" > "$work/eh.got" && "${flat[@]}" --prune-unused "$f" > "$work/eh.none" || exit 1
   cmp -s "$work/eh.got" "$work/eh.none" && { echo "FAIL: ${x% *} did nothing on $f"; exit 1; }
 done
+# --merge-functions (not in pathb-ir-opt.rb): in merge.ir, NAME_A and NAME_B are the same function but for a pointee's type (get,
+# call, rec, taken, text, stat), or differ in what a program can see: a static variable, their own address, a width, a size, a
+# volatile, a function type, a definition that another object can replace or call
+"${flat[@]}" --prune-unused --merge-functions tests/pathb-ir-flat/merge/merge.ir > "$work/merge.got" || exit 1
+for x in get call rec taken text stat; do
+  [ "$(grep '^(function "main"' "$work/merge.got" | grep -o "&\"${x}_A\" %0" | wc -l)" = 2 ] || { echo "FAIL: ${x}_B was not merged"; exit 1; }
+done
+for x in self local attr ext width size vol fn; do
+  grep '^(function "main"' "$work/merge.got" | grep -q "&\"${x}_B\" %0" || { echo "FAIL: ${x}_B was merged"; exit 1; }
+done
+grep -q '^(function "get_B"' "$work/merge.got" && { echo "FAIL: get_B is still there"; exit 1; }
+grep '^(function "main"' "$work/merge.got" | grep -q '@"where" &"taken_B"' && grep -q '^(function "taken_B"' "$work/merge.got" ||
+  { echo "FAIL: an address changed"; exit 1; }
 echo "pathb-ir-flat: $n files, the same output as pathb-ir-opt.rb"
