@@ -1336,7 +1336,8 @@ const FltBlk &flt_blk(Shared &sh, const mrb::Irep &body) {
   return sh.flt_blk[&body] = f;
 }
 
-// Float upvars of blocks (docs/notes/mrbbc-pathb.md, "Float upvars of blocks"): `s = 0.0; xs.each { |x| s += x * k }`
+// Float upvars of blocks (docs/notes/mrbbc-pathb.md, "Floats across rescues and in blocks' upvars"):
+// `s = 0.0; xs.each { |x| s += x * k }`
 // boxed a Float at each step, for the SETUPVAR. A local L of a body (not a class body) that a block sets with SETUPVAR right
 // after a + - * / of the value is a pvf local of the body when every GETUPVAR and SETUPVAR of it, in every block, is one
 // lower_irep's pvf code takes (level 0, the frame %3; or level 1 of a block at depth 2, the home %4), and no block in the
@@ -1654,7 +1655,8 @@ void emit_iter_closure(Ctx &c, Shared &sh, const IterSite &s, unsigned dst) {
   if (s.open) c.line("(eval (call void &\"mrbbc_clo_open\" " + c.reg(dst) + " " + c.reg(dst - s.nargs - 1) + "))");
 }
 
-// Map frames of blocks on the stack (docs/notes/mrbbc-pathb.md, "Map frames of blocks and of protected bodies"): a block's
+// Map frames of blocks on the stack (docs/notes/mrbbc-pathb.md, "Rest parameters passed to a method that indexes them,
+// map frames of blocks and of protected bodies"): a block's
 // frame may be opened as a method's is (iter_open_frame) when the block is made in a method or the main program at any depth
 // (not in a class body, whose frame never closes; lambdas and define_method bodies have no sites). A closure the block's
 // map, select or reject site opens refers to the block's frame, its home and its disp, the frames of its lexical
@@ -3793,7 +3795,8 @@ bool flt_ret_catches_ok(const mrb::Irep &body) {
   return true;
 }
 
-// Float locals of a function with a rescue (docs/notes/mrbbc-pathb.md, "Unboxed Floats across rescues"): a function whose
+// Float locals of a function with a rescue (docs/notes/mrbbc-pathb.md, "Floats across rescues and in blocks' upvars"): a
+// function whose
 // catch table is one rescue (no ensure), lowered as one protected region (shape: lower_irep's single rescue, whose handler
 // is in the function's own code). The region is a function of its own, which mrbbc_protect runs and a raise leaves by a
 // long jump, so each function keeps its own pair of each local (lower_irep's flt_ctx_pairs): the code around the protect

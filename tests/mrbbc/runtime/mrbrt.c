@@ -1126,7 +1126,8 @@ void mrbbc_flt_box_share(MV *dst, double d, const MV *p, const MV *q) {
   }
   rc_fput(dst, flt_value(d));
 }
-/* Float upvars kept in a private box (mrb_lower.cpp's pvf_all; "Float upvars of blocks" in docs/notes/mrbbc-pathb.md): a
+/* Float upvars kept in a private box (mrb_lower.cpp's pvf_all; "Floats across rescues and in blocks' upvars" in
+ * docs/notes/mrbbc-pathb.md): a
  * local of a body that its blocks set from a Float operator's result holds a box that only its slot references, marked by
  * the header bit that an Array uses for fitems (no Float has items). mrbbc_pvf_set writes the double into that box in place,
  * or makes a new private box when the slot holds anything else. Every read that copies the slot's value out (the body's
