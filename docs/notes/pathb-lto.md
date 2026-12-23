@@ -384,7 +384,8 @@ is the same with and without `-g` (`tests/pathb-debug/run.sh`), and `tests/profi
   another unit of the library may then be inlined, so a definition that interposes it at load time does not reach that
   call: what the inliner already does inside one unit.
 - **Whole-program passes.** Nothing removes a result no caller reads, an object that is only written, or the virtual call
-  of a class with one implementation.
+  of a class with one implementation. Of the internal objects left after the passes none is only written in Lua (of 53), and
+  two are in SQLite's module (of 361, 6 stores), so that pass would do nothing there.
 - **Thin on other back ends and shared objects.** Thin runs where the merge runs. With a linker option it does not
   know, nothing is made internal, as for the merge.
 
