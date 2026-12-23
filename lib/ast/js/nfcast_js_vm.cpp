@@ -525,8 +525,11 @@ inline int fast_get(StateImpl& I, Object* o, GcObj* atom, Value& out) {
   }
   for (; o; o = o->proto) {
     if (o->is_proxy) return -1;
-    // a function's length, name and prototype are made when first asked for: nothing else is missing from its list
-    if (o->cls == C_FUNCTION && !static_cast<Function*>(o)->materialized && (atom == I.a_length || atom == I.a_name || atom == I.a_prototype)) return -1;
+    // a function's length, name, prototype, caller and arguments are made when first asked for (materialize):
+    // nothing else is missing from its list
+    if (o->cls == C_FUNCTION && !static_cast<Function*>(o)->materialized &&
+        (atom == I.a_length || atom == I.a_name || atom == I.a_prototype || atom == I.a_caller || atom == I.a_arguments))
+      return -1;
     Prop* found = nullptr;
     if (o->props.size() > 8) {
       found = I.find_own(o, atom);

@@ -231,6 +231,12 @@ void StateImpl::materialize(Function* f) {
   f->materialized = true;
   add_prop(f, a_length, Value::number(f->length), P_CONFIG);
   add_prop(f, a_name, sv(f->name ? f->name : a_empty), P_CONFIG);
+  // A sloppy function's own caller and arguments (null: nothing is tracked) keep Function.prototype's THROWER
+  // accessors from answering for it, as code written before strict mode expects.
+  if (f->fkind == F_NORMAL && f->code && !f->code->strict && !f->code->is_generator && !f->code->is_async) {
+    add_prop(f, a_arguments, Value::null(), 0);
+    add_prop(f, a_caller, Value::null(), 0);
+  }
   if (f->code && f->code->is_generator) {
     add_prop(f, a_prototype, ov(new_object(f->code->is_async ? async_generator_proto : generator_proto)), P_WRITABLE);  // what its generators inherit from
   } else if (f->fkind == F_NORMAL && !(f->code && f->code->is_async)) {

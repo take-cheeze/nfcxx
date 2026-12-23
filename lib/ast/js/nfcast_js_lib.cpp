@@ -3160,7 +3160,8 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   weirdAccessor(Symbol.toStringTag, 'Iterator', 'Symbol.toStringTag');
   def(globalThis, 'Iterator', Iterator);
 
-  def(Array, 'fromAsync', { async fromAsync(items, f = undefined, t = undefined) {
+  // a built-in function inherits from Function.prototype: the async function is behind a plain one
+  var fromAsyncBody = { async fromAsync(items, f, t) {
     var C = this, mapping = f !== undefined, out, i = 0, v;
     if (mapping) callable(f);
     var am = items[Symbol.asyncIterator], sm = am === undefined || am === null ? items[Symbol.iterator] : undefined;
@@ -3182,7 +3183,8 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     }
     out.length = n;
     return out;
-  } }.fromAsync);
+  } }.fromAsync;
+  def(Array, 'fromAsync', function fromAsync(items, f = undefined, t = undefined) { return fromAsyncBody.call(this, items, f, t); });
   // What `for await` walks: the object's async iterator, or its sync one with each value awaited.
   G.asyncIter = function (obj) {
     var m = obj[Symbol.asyncIterator];

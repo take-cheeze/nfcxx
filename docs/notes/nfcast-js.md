@@ -21,7 +21,7 @@ nfcast::js::Result r = S.exec("[1, 2, 3].map(x => add(x, 10)).join()", "main.js"
 ```
 
 **Not a QuickJS replacement yet**: see "What is missing" and "The way to mruby-mvjs" below. On test262 (revision
-`2d7b22ad5277`, each file in sloppy and strict mode) it passes 42,063 of 54,110 files (77.7%, with naraku's tables built in), where the quickjs-ng that
+`2d7b22ad5277`, each file in sloppy and strict mode) it passes 42,914 of 54,110 files (79.3%, with naraku's tables built in), where the quickjs-ng that
 rpg-maker-clone pins passes 83.2%; `tests/nfcast-js/test262.py` measures it.
 
 ## Layout
@@ -170,7 +170,8 @@ A plain switch-dispatched interpreter, with these shortcuts (each named in the s
 
 On 18 micro-benchmarks (calls, loops, properties, arrays, strings, JSON, regular expressions, typed arrays, `eval`) it is
 about 1.6 times slower than the quickjs-ng that rpg-maker-clone pins, as a geometric mean: level on method calls, JSON and
-float math, ahead on Map and Set, 2 to 5 times behind on array callbacks, regular expressions, `eval` and generators.
+float math, ahead on Map and Set, about 3 times behind on array callbacks, string methods, regular expressions and
+`eval`, 7 times on generators.
 Start-up (compiling the built-ins written in JavaScript) costs about 20 ms. Not there: inline caches keyed on an object's
 shape (objects have no shapes), and a collection inside a nested run.
 
