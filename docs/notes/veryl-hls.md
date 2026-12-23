@@ -206,7 +206,9 @@ With idle iterations the second layer is flattened too, and 8 take 3247 cycles. 
 at 72 MHz (45.1 us). At 81 MHz it depends on the placement: with `veryl-build.rb`'s (nextpnr's default seed) the board
 stopped answering within the first few hundred images, in three runs of three, and with `--seed 2`, placed by hand, all
 10000 were right (40.1 us). Simulation gives all 10000. nextpnr has no timing for the multipliers, so its estimate does not
-tell these apart. The kernel before idle iterations passed all 10000 at 81 MHz (3355 cycles, 41.4 us).
+tell these apart. The likely path, not yet proven by a fix: the address arithmetic has multiplications by a constant
+(`j * 784`), which Yosys puts into DSP blocks between a counter and a block RAM's address, in one cycle. A nextpnr with
+multiplier delays added rates that design at 71.7 MHz, where 0.11.1 passed it at 81. The kernel before idle iterations passed all 10000 at 81 MHz (3355 cycles, 41.4 us).
 
 The time is the kernel's alone. 10000 images took about 5 minutes, with the build, nearly all of it the UART.
 (1 and 4 were run on 200 images each, 196 right.)
