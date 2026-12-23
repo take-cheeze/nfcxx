@@ -46,7 +46,9 @@ the callers the same, so they are compared again, until nothing changes. Equal s
 - Only direct calls change. A function whose address is taken keeps it, so different functions have different addresses.
 - A `(weak attr)` function and one of external linkage stay: another object can replace or call them.
 - Function types and `volatile` in a pointer's type are compared.
-- Not with `-g`, `--profile`, `--asan` or `--safe-pointers` (`pathb-cc.rb`), as they show a function's name.
+- With `-g` too: `(loc ...)` forms are not compared, so the code is the same as without it (`tests/pathb-debug/run.sh`), and a merged
+  function has the lines of the one that stays.
+- Not with `--profile`, `--asan` or `--safe-pointers` (`pathb-cc.rb`), as they show a function's name.
   `NFCXX_MERGE_FUNCTIONS=0` turns it off.
 
 `nfcast_nodes.cpp` has 234 node classes from four templates, and `Proto::make` had one copy of the growth of a vector for each:

@@ -160,6 +160,11 @@ done
 for x in self local attr ext width size vol fn; do
   grep '^(function "main"' "$work/merge.got" | grep -q "&\"${x}_B\" %0" || { echo "FAIL: ${x}_B was merged"; exit 1; }
 done
+# with -g's lines, which differ, the same functions are merged
+awk '/^\(function/ { gsub(/\(return/, "(loc 1 " NR ") (return"); sub(/\(let/, "(loc 1 " NR + 100 ") (let") } { print }' \
+  tests/pathb-ir-flat/merge/merge.ir > "$work/lines.ir"
+"${flat[@]}" --prune-unused --merge-functions "$work/lines.ir" | sed -E 's/ \(loc [0-9]+ [0-9]+\)//g' > "$work/lines.got" || exit 1
+cmp -s "$work/lines.got" "$work/merge.got" || { echo "FAIL: --merge-functions depends on the lines"; exit 1; }
 grep -q '^(function "get_B"' "$work/merge.got" && { echo "FAIL: get_B is still there"; exit 1; }
 grep '^(function "main"' "$work/merge.got" | grep -q '@"where" &"taken_B"' && grep -q '^(function "taken_B"' "$work/merge.got" ||
   { echo "FAIL: an address changed"; exit 1; }

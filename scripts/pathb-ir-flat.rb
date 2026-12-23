@@ -2992,7 +2992,8 @@ FLAT_USAGE = "usage: pathb-ir-flat.rb [--prune-unused] [--strip-leaf-eh] [--inli
 # the same as another but for the types its pointers point to go to that other one, as vector<A*>::push_back's to vector<B*>'s. The
 # IR has every offset and size as a number, and what is loaded and stored as a type of its own, so a pointee's type is only a
 # label. Only direct calls change: an address that is taken stays that function's own, so two functions still have two addresses.
-# --prune-unused then drops the copies that nothing names.
+# --prune-unused then drops the copies that nothing names. A line of the source, (loc FILE LINE), is not compared: with -g the code
+# is the same as without it, and a merged function has the lines of the one that stays.
 class FlatMerge < FlatPass
   HEADER = { ret: true, params: true, slot: true, static: true, weak: true, "always-inline": true, unchecked: true, system: true,
              "user-system": true }.freeze
@@ -3059,6 +3060,8 @@ class FlatMerge < FlatPass
       elsif a == :ptr && span[i] > 0 && label?(f, i)
         h = (h * 31 + 2) & 0xffffff
         i += span[i]
+      elsif a == :loc && span[i] > 0
+        i += span[i]
       else
         if a == :call && span[i] > 0
           c = f.child(i, 1)
@@ -3076,6 +3079,12 @@ class FlatMerge < FlatPass
     h
   end
 
+  # The first node at or after i of f, before stop, that is no (loc ...)
+  def past_locs(f, i, stop)
+    i += f.span[i] while i < stop && f.op[i] == :loc && f.span[i] > 0
+    i
+  end
+
   # Whether the nodes at i of f and j of g are the same but for the pointee types and the function's own name in a call of itself
   def same?(f, i, g, j)
     n = f.span[i]
@@ -3085,24 +3094,24 @@ class FlatMerge < FlatPass
     return false if m == 0 || a != g.op[j]
     return true if a == :ptr && label?(f, i) && label?(g, j)
 
-    p = i + 1
-    q = j + 1
+    p = past_locs(f, i + 1, i + n)
+    q = past_locs(g, j + 1, j + m)
     k = 0
     while p < i + n && q < j + m
       unless same?(f, p, g, q)
         return false unless k == 1 && a == :call && kind?(f, p, FlatIR::FUNC) && kind?(g, q, FlatIR::FUNC) &&
                             @ir.syms[f.op[p]] == @ir.syms[f.op[1]] && @ir.syms[g.op[q]] == @ir.syms[g.op[1]]
       end
-      p += f.span[p] == 0 ? 1 : f.span[p]
-      q += g.span[q] == 0 ? 1 : g.span[q]
+      p = past_locs(f, p + (f.span[p] == 0 ? 1 : f.span[p]), i + n)
+      q = past_locs(g, q + (g.span[q] == 0 ? 1 : g.span[q]), j + m)
       k += 1
     end
     p == i + n && q == j + m
   end
 
   def same_function?(f, g)
-    a = f.children(0, 1)
-    b = g.children(0, 1)
+    a = f.children(0, 1).reject { |c| f.op[c] == :loc && f.span[c] > 0 }
+    b = g.children(0, 1).reject { |c| g.op[c] == :loc && g.span[c] > 0 }
     return false if a.length != b.length
 
     a.each_with_index { |c, k| return false unless same?(f, c, g, b[k]) }
