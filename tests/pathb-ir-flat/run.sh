@@ -114,9 +114,12 @@ compare() {  # I FILE OPTIONS...: one line, the outcome
   fi
 }
 check() {
-  case $2 in */forms.ir) ;; *) compare "$1.i" "$2" --prune-unused --strip-leaf-eh --inline --hoist-pure --scope-facts --max-caller=30000 --shrink-eh-frames ;; esac   # as the driver has it
+  case $2 in */forms.ir) ;; *) compare "$1.i" "$2" --prune-unused --strip-leaf-eh --inline --hoist-pure --scope-facts --max-caller=30000 --big-caller=6000 --shrink-eh-frames ;; esac   # as the driver has it
   case $2 in
     tests/pathb-ir-opt/* | */inline.ir) compare "$1.c" "$2" --strip-leaf-eh --hoist-pure --shrink-eh-frames ;;   # (their cases, as written)
+  esac
+  case $2 in   # --big-caller with every caller over it: only the tiny callees and those that must be inlined are taken
+    tests/pathb-ir-opt/*) compare "$1.b" "$2" --inline --big-caller=1 ;;
   esac
   case $2 in
     tests/* | */forms.ir) ;;   # (forms.ir: functions with no params, which the inliner does not take)

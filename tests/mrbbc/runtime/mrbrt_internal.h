@@ -374,6 +374,7 @@ struct EnumWalk {
   void *ctx;
   MV home; /* the identity of the break (a GC frame of no roots has it as its base) */
   int stopped;
+  const MV *value; /* what the producer's block gives the producer for the item (a map's value); NULL: nil */
 };
 RT_SHARED int enumobj_value(const MV *v);
 RT_SHARED void enumobj_walk(MV *dst, const MV *e, EnumWalk *w);

@@ -74,6 +74,7 @@ scripts/setup-pathb.sh    # Path B harness (own back end on EDG's IL); then test
 tests/multi-tu/run.sh     # several translation units sharing libstdc++ templates (both backends)
 ./nfcxx -O2 -flto -c a.cpp -o a.o; ./nfcxx -flto a.o b.o -o x # link-time optimization on Path B: the objects carry their IR, the link compiles them as one module (docs/notes/pathb-lto.md)
 ./nfcxx -O2 -flto -fno-fat-lto-objects -c a.cpp -o a.o # a slim object: the IR and the unit's symbols, no code (a tenth of the compile); only a -flto link can use it
+./nfcxx -flto=thin a.o b.o -o x # ... without the merge: each unit compiled by itself with copies of the small functions it calls of the others; NFCXX_LTO_CACHE=DIR keeps the units' objects for the next link
 tests/lto/run.sh          # -flto: the IR merge on fixtures, C and C++ programs inlined across units, objects without IR, the fallbacks
 tests/ehshim/run.sh       # exceptions thrown by libstdc++ and std::exception_ptr (lib/ehshim, docs/notes/eh-shim.md)
 scripts/setup-sqlite.sh    # SQLite 3.54.1 built with nfcc into build/sqlite (docs/notes/sqlite.md)

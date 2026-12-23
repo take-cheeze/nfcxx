@@ -1002,6 +1002,13 @@ bool region_inside(const Region *inner, const Region *outer) {
 
 bool lambda_is_strict(const mrb::Irep &body);
 
+// Whether a block is the literal block of Kernel#lambda (`lambda { }` in a program that defines no lambda of its own): a
+// lambda, though it is made as a block (its arity: mrbbc_lambda_arity at the call).
+bool kernel_lambda_body(const Shared &sh, const mrb::Irep *b) {
+  const auto lit = sh.literal_block_of.find(b);
+  return lit != sh.literal_block_of.end() && lit->second == "lambda" && sh.defined.count("lambda") == 0;
+}
+
 // Whether a body makes a closure that keeps its frame: a block, or a lambda that is not strict (lambda_is_strict).
 bool makes_frame_closure(const mrb::Irep &irep) {
   for (const mrb::Insn &in : decode_lowered(irep)) {

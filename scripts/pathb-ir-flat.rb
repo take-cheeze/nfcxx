@@ -5,7 +5,7 @@
 # same output byte for byte (tests/pathb-ir-flat/run.sh compares them). docs/notes/pathb-ir-flat.md has the measurements.
 #
 #   scripts/pathb-ir-flat.rb [--prune-unused] [--strip-leaf-eh] [--inline] [--hoist-pure] [--shrink-eh-frames] [--scope-facts]
-#                            [--max-depth=N] [--max-callee=N] [--max-caller=N] [--max-growth=F] [--max-tiny=N] [--tiers=A,B]
+#                            [--max-depth=N] [--max-callee=N] [--max-caller=N] [--big-caller=N] [--max-growth=F] [--max-tiny=N] [--tiers=A,B]
 #                            [--nothrow-extern=NAME,NAME] [--report] [FILE.ir | -]
 #
 # Exit status 3: the module or an option needs a part of pathb-ir-opt.rb that is not here (dynamic exception specifications, device
@@ -761,13 +761,14 @@ end
 # the size limits are those of that file: its comments say why. The rounds here visit only the calls a function has (sites), and
 # keep the facts of a rewritten function from the pieces that changed.
 class FlatInline < FlatPass
-  attr_accessor :max_callee, :max_growth, :max_caller, :tiers, :tiny, :scope_facts, :max_depth
+  attr_accessor :max_callee, :max_growth, :max_caller, :big_caller, :tiers, :tiny, :scope_facts, :max_depth
 
   def initialize(ir)
     super(ir)
     @max_callee = 150
     @max_growth = 2.0
     @max_caller = 0
+    @big_caller = 0
     @tiers = [16, 40]
     @tiny = 16
     @scope_facts = false
@@ -1286,11 +1287,11 @@ class FlatInline < FlatPass
     h = head_facts(g)
     return false if h.section && h.section != @section
 
-    if @max_caller > 0
-      return false if @caller_size + g.cost > @max_caller
+    return false if @max_caller > 0 && @caller_size + g.cost > @max_caller
+    # --big-caller: a caller over it takes only tiny callees and those that must be inlined (pathb-ir-opt.rb, $inline_big_caller)
+    return false if @big_caller > 0 && @caller_size > @big_caller && g.cost > @tiny && !h.always && !body_facts(g).asm
 
-      @caller_size += g.cost
-    end
+    @caller_size += g.cost if @max_caller > 0 || @big_caller > 0
     return false if @over && @tiny > 0 && g.cost > @tiny && !h.always && !@once[g.sym] && !body_facts(g).asm
     @cap.nil? || g.cost <= @cap
   end
@@ -2985,7 +2986,7 @@ class FlatHoist < FlatRewrite
 end
 
 FLAT_USAGE = "usage: pathb-ir-flat.rb [--prune-unused] [--strip-leaf-eh] [--inline] [--hoist-pure] [--shrink-eh-frames] " \
-             "[--scope-facts] [--max-depth=N] [--max-callee=N] [--max-caller=N] [--max-growth=F] [--max-tiny=N] [--tiers=A,B] " \
+             "[--scope-facts] [--max-depth=N] [--max-callee=N] [--max-caller=N] [--big-caller=N] [--max-growth=F] [--max-tiny=N] [--tiers=A,B] " \
              "[--nothrow-extern=NAME,NAME] [--report] [FILE.ir | -]\n"
 
 def flat_main(argv)
@@ -3010,6 +3011,7 @@ def flat_main(argv)
     elsif a.start_with?("--max-depth=") then pass.max_depth = a[12..-1].to_i
     elsif a.start_with?("--max-callee=") then pass.max_callee = a[13..-1].to_i
     elsif a.start_with?("--max-caller=") then pass.max_caller = a[13..-1].to_i
+    elsif a.start_with?("--big-caller=") then pass.big_caller = a[13..-1].to_i
     elsif a.start_with?("--max-growth=") then pass.max_growth = a[13..-1].to_f
     elsif a.start_with?("--max-tiny=") then pass.tiny = a[11..-1].to_i
     elsif a.start_with?("--tiers=") then pass.tiers = a[8..-1].split(",").map { |x| x.to_i }

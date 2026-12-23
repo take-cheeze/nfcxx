@@ -78,7 +78,7 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMReal = 75, kMImag = 76, kMConj = 77, kMArg = 78, kMAbs2 = 79, kMRect = 80, kMPolar = 81, kMRealP = 82,
     kMCompareByIdentity = 83, kMSum = 84, kMPath = 85, kMMinmax = 86, kMSvalue = 87, kMToInt = 88, kMAsciiOnly = 89, kMTimesAry = 90,
     kMSucc = 91, kMId2name = 92, kMStart = 93, kMToR = 94, kMNumerator = 95, kMDenominator = 96, kMSingletonClassP = 97,
-    kMPeek = 98, kMRewind = 99, kMEach = 100;
+    kMPeek = 98, kMRewind = 99, kMEach = 100, kMNext = 101;
 // The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc (enum mrbbc_send1_more, mrbbc_blk_misc).
 constexpr int kS1ToI = 0, kS1Count = 1, kS1Take = 2, kS1DeleteAt = 3, kS1Replace = 4, kS1ClockGettime = 5, kS1SliceBang = 6, kS1Cover = 7,
               kS1EachSlice = 8, kS1EachCons = 9, kS1HashDefaultEq = 10, kS1MatchBegin = 11, kS1MatchEnd = 12, kS1MatchOffset = 13,
@@ -3622,7 +3622,7 @@ bool zero_arg_method(const std::string &name, int &code) {
       {"to_i", kMToI}, {"ord", kMOrd}, {"object_id", kMObjectId}, {"__id__", kMObjectId}, {"source", kMSource},
       {"captures", kMCaptures}, {"pre_match", kMPreMatch}, {"post_match", kMPostMatch}, {"abs", kMAbs},
       {"positive?", kMPositiveP}, {"negative?", kMNegativeP}, {"nonzero?", kMNonzeroP}, {"to_a", kMToA}, {"entries", kMToA},
-      {"valid_encoding?", kMValidEncoding}, {"ascii_only?", kMAsciiOnly}, {"succ", kMSucc}, {"next", kMSucc},
+      {"valid_encoding?", kMValidEncoding}, {"ascii_only?", kMAsciiOnly}, {"succ", kMSucc}, {"next", kMNext},
       {"id2name", kMId2name}, {"encoding", kMEncoding}, {"~", kMInvert}, {"zero?", kMZeroP}, {"to_f", kMToF},
       {"infinite?", kMInfiniteP}, {"-@", kMUminus}, {"nan?", kMNanP}, {"truncate", kMTruncate}, {"clear", kMClear},
       {"shift", kMShift}, {"keys", kMKeys}, {"values", kMValues}, {"sort", kMSort}, {"tally", kMTally}, {"uniq", kMUniq},
@@ -3908,6 +3908,39 @@ bool body_params(const mrb::Irep &body, Params &p) {
   p.kd = (static_cast<long>((aspec >> 2) & 0x1f) > 0 || p.kdict) ? 1 : 0;
   // no bit past NOBLOCK (bit 23). p is filled anyway, for report_refusals.
   return (aspec >> 24) == 0;
+}
+
+// REQ_KW: the required keywords of a body, in the order declared: the KARGs whose key no KEY_P tests first (an optional
+// keyword is KEY_P, its default, then KARG).
+std::vector<std::string> required_keywords(const mrb::Irep &body) {
+  std::vector<std::string> req;
+  std::set<std::string> optional;
+  for (const mrb::Insn &in : decode_lowered(body)) {
+    if (in.op != mrb::OP_KEY_P && in.op != mrb::OP_KARG) continue;
+    const std::string &name = sym_at(body, in.args[1], in.pc);
+    if (in.op == mrb::OP_KEY_P) optional.insert(name);
+    else if (optional.count(name) == 0) req.push_back(name);
+  }
+  return req;
+}
+
+// REQ_KW: the program's bodies with required keywords, for the runtime's argument errors (mrbbc_reqkw): "KEY:a,b;" for each,
+// KEY twice the method's number, or twice the block's plus one. Empty when no body has one: such a program carries nothing.
+std::string reqkw_table(const Shared &sh) {
+  std::string t;
+  for (int blocks = 0; blocks < 2; ++blocks) {
+    std::map<int, const mrb::Irep *> by_id;
+    for (const auto &e : blocks != 0 ? sh.block_ids : sh.method_ids) by_id[e.second] = e.first;
+    for (const auto &e : by_id) {
+      if (sh.pruned.count(e.second) != 0) continue;
+      const std::vector<std::string> req = required_keywords(*e.second);
+      if (req.empty()) continue;
+      t += std::to_string(2 * e.first + blocks) + ":";
+      for (std::size_t i = 0; i < req.size(); ++i) t += (i != 0 ? "," : "") + req[i];
+      t += ";";
+    }
+  }
+  return t;
 }
 
 // arity_takes: whether a method body takes exactly n positional arguments with no keywords (the lookup's arity check passes):
@@ -5971,6 +6004,27 @@ void keep_listed_method_names(Shared &sh, const mrb::Irep &root) {
   }
 }
 
+// --no-sym-names: a name made at run time meets the program's symbols by its string. A program with a run-time accessor
+// (dyn_reader, dyn_writer: the method's name and its instance variable's are run-time values) keeps every symbol's string;
+// one that lists instance variables (`instance_variables`) keeps theirs. Only strings are added, as above.
+void keep_runtime_names(Shared &sh, const mrb::Irep &root) {
+  std::function<bool(const mrb::Irep &)> lists = [&](const mrb::Irep &irep) {
+    for (const std::string &sym : irep.syms)
+      if (sym == "instance_variables") return true;
+    for (const auto &child : irep.reps)
+      if (lists(child)) return true;
+    return false;
+  };
+  const bool all = sh.dyn_reader >= 0 || sh.dyn_writer >= 0;
+  if (!all && !lists(root)) return;
+  for (const auto &entry : sh.sym_ids) {
+    const std::string &name = entry.first;
+    if (!all && (name.size() < 2 || name[0] != '@' || name[1] == '@')) continue;
+    symbol_data(sh, name);
+    sh.str_sym_names.insert(name);
+  }
+}
+
 void static_names_table(Shared &sh) {
   for (const std::string &name : sh.defined) symbol_data(sh, name);  // a def's name is a static name too
   for (const auto &named : sh.methods_named) symbol_data(sh, named.first);
@@ -6344,10 +6398,18 @@ void name_methods(Shared &sh) {
   } while (changed);
   // An alias of a method the program does not define (blank? for empty?: a builtin) is a method of the runtime's (ALIAS_BUILTIN,
   // mrbbc_alias), so a call of its name is looked up at run time and a number outside the program's is a native call.
-  for (const auto &alias : sh.aliases) {
-    if (mruby_builtin_name(alias.second) || (sh.defined.count(alias.second) == 0 && sh.methods_named[alias.second].empty()))
-      sh.native_names.insert(alias.first);
-  }
+  // An alias of such an alias is one too (`alias older old`), in whatever order the scan met them.
+  do {
+    changed = false;
+    for (const auto &alias : sh.aliases) {
+      if (sh.native_names.count(alias.first) == 0 &&
+          (mruby_builtin_name(alias.second) || sh.native_names.count(alias.second) != 0 ||
+           (sh.defined.count(alias.second) == 0 && sh.methods_named[alias.second].empty()))) {
+        sh.native_names.insert(alias.first);
+        changed = true;
+      }
+    }
+  } while (changed);
 }
 
 // The calls of a method's function (mrb_m<N> and its _y and _t<K> entries) pass the count and the keyword flag as one word
@@ -6899,6 +6961,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   // ObjectSpace.each_object: every object goes on the runtime's list from the start (mrbbc_list_all_objects)
   if (sh.functions.find("&\"mrbbc_each_object\"") != std::string::npos) list_all_objects(sh);
   if (g_strip_symtab && g_no_sym_names) keep_listed_method_names(sh, module.root);
+  if (g_strip_symtab && g_no_sym_names) keep_runtime_names(sh, module.root);
   if (!sh.sym_id_items.empty()) number_sym_ids(sh);
   if (!options.sym_map.empty()) {
     std::ofstream out(options.sym_map);

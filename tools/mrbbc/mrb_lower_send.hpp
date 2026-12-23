@@ -600,6 +600,16 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       return;
     }
   }
+  // recv.private_class_method(names), and module_function(names) of a receiver, which only a send reaches (it is private):
+  // the declaration on the receiver (mrbbc_metadef, as a self call's)
+  if (!dispatch && !has_blk && k == 0 && n >= 1 && n != 15 &&
+      (name == "private_class_method" || (name == "module_function" && mode == SendMode::kSend))) {
+    sh.shadow.insert(name);
+    const CallArgs ca = emit_call_args(c, "metaargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
+    c.line("(eval (call void &\"mrbbc_metadef\" " + c.reg(a) + " " + c.reg(a) + " " + ca.argv + " " + ca.argc + " (const int " +
+           num(name == "module_function" ? kMetaModuleFunc : kMetaPrivateClass) + ")))");
+    return;
+  }
   // recv.define_method(name) { ... } and recv.define_singleton_method (a program that defines neither): see lower_define_method
   if ((name == "define_method" || name == "define_singleton_method") && !dispatch && k == 0 &&
       ((n == 1 && has_blk) || (n == 2 && !has_blk))) {
