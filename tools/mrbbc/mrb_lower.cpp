@@ -12515,16 +12515,14 @@ bool self_builtin(const std::string &name, unsigned n, bool has_blk = false) {
   if (name == "synchronize" || name == "mon_synchronize") return n == 0;
   if (!has_blk && name == "===") return n == 1;
   if (!has_blk && (name == "backtrace" || name == "lazy")) return n == 0;
-  if (has_blk && n == 0) {
-    static const std::set<std::string> iter_names = {
-        "map", "collect", "find", "each", "reject", "map!", "filter", "group_by", "transform_values",
-        "to_h", "all?", "take_while", "each_key", "each_value", "each_index", "reject!", "transform_values!",
-        "flat_map", "filter_map", "select", "each_byte", "each_char", "any?", "detect", "find_all",
-        "transform_keys", "drop_while", "slice_when", "chunk", "reverse_each", "sort_by", "each_with_index", "max_by", "min_by",
-        "partition"};
-    if (iter_names.count(name) != 0) return true;
+  // the iterations of a block: mrbbc_iter's names and mrbbc_iter2's (SEND_ROWS), and six more of no argument
+  if (has_blk && n <= 1) {
+    const SendRow *const row = send_row(name, n, true);
+    if (row != nullptr && std::strcmp(row->call.fn, n == 0 ? "mrbbc_iter" : "mrbbc_iter2") == 0) return true;
   }
-  if (has_blk && n == 1 && (name == "each_with_object" || name == "find" || name == "detect")) return true;
+  if (has_blk && n == 0 && (name == "reverse_each" || name == "sort_by" || name == "each_with_index" || name == "max_by" ||
+                            name == "min_by" || name == "partition"))
+    return true;
   return (name == "start_with?" || name == "end_with?");
 }
 
