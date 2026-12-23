@@ -207,6 +207,10 @@ struct State {
   std::function<void(std::string_view)> err;  // console.error / console.warn; default stderr
   int max_depth = 2000;                       // JavaScript frames (RangeError past it)
   std::size_t stack_slots = 1 << 16;          // values on the evaluator's stack, fixed when the State first runs
+  // Bytes of the C stack the State may use below where the host entered it: what the parser and the compiler recurse on,
+  // and JavaScript called from C (a getter or valueOf reached from a helper, a native's callback). Past it the program
+  // gets a SyntaxError ("Too much nesting") or a RangeError, not a crash. The default fits a 256 KiB stack.
+  std::size_t max_c_stack = 192 * 1024;
   bool gc_stress = false;                     // collect at every safe point
   bool jobs_on_return = true;                 // exec and call run the queued promise jobs before they return; false: only run_jobs does
 

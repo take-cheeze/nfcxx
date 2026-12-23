@@ -321,6 +321,7 @@ void init_lib_module(StateImpl& I) { I.set_data(I.generics, "modLoad", ov(I.new_
 
 Result State::exec_module(const std::string& specifier, const std::string& referrer) {
   I->ensure_stack();
+  StateImpl::CEntry entry(*I);
   I->has_exc = false;
   Value args[2] = {str(specifier), str(referrer)}, st;
   if (!I->call(I->get_data(I->generics, I->intern_ascii("modMain")), Value(), args, 2, st)) return I->error_result();

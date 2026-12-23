@@ -311,7 +311,7 @@ void StateImpl::free_obj(GcObj* o) {
 }
 
 void StateImpl::collect() {
-  gc_pending = false;
+  gc_pending = S.gc_stress;
   for (GcObj* o : perm) mark_obj(o);
   Object* roots[] = {global,       object_proto,  function_proto, array_proto, error_proto, string_proto,
                      number_proto, boolean_proto, symbol_proto, bigint_proto,   map_proto,   set_proto,   iter_proto};
@@ -485,6 +485,78 @@ Prop* StateImpl::find_own(Object* o, GcObj* key) {
   return nullptr;
 }
 
+static inline bool starts_like_number(GcObj* key) {
+  if (key->gk != G_STR) return false;
+  const std::u16string& s = static_cast<Str*>(key)->s;
+  return !s.empty() && ((s[0] >= u'0' && s[0] <= u'9') || s[0] == u'-' || s[0] == u'I' || s[0] == u'N');
+}
+
+bool StateImpl::ta_no_element(Object* o, const Key& k) {
+  if (o->cls != C_TYPEDARRAY || k.is_index || !starts_like_number(k.atom)) return false;
+  Str* s = static_cast<Str*>(k.atom);
+  if (s->s == u"-0") return true;
+  Str* back;
+  return to_str(Value::number(str_to_num(s->s)), back) && back->s == s->s;
+}
+
+// FAST_GET. The two below answer only what needs no more than a look at the properties: everything else (an accessor, a
+// proxy, a string's `length`, a function's property not made yet, a property to add) is left to get_prop / put_prop,
+// which decide the same way.
+bool StateImpl::get_named(Object* o, Str* name, Ins* site, Value& out) {
+  // site->b: one more than where the receiver kept the property the last time this instruction ran (0: not known).
+  std::size_t at = static_cast<std::uint32_t>(site->b) - 1u;
+  if (at < o->props.size() && o->props[at].key == name && !(o->props[at].flags & P_ACCESSOR) && !o->is_proxy) {
+    out = o->props[at].v;
+    return true;
+  }
+  if (name == a_length) {
+    if (o->cls != C_ARRAY || o->is_proxy) return false;
+    out = Value::number(static_cast<double>(static_cast<Array*>(o)->elems.size()));
+    return true;
+  }
+  for (Object* q = o; q; q = q->proto) {
+    if (q->is_proxy || (q->cls == C_TYPEDARRAY && starts_like_number(name))) return false;
+    // A function's name, prototype, caller and arguments are made when first asked for (materialize): nothing else is
+    // missing from its list, so any other name leaves it as it is.
+    if (q->cls == C_FUNCTION && !static_cast<Function*>(q)->materialized &&
+        (name == a_name || name == a_prototype || name == a_caller || name == a_arguments))
+      return false;
+    Prop* found = nullptr;
+    if (q->props.size() > 8) {
+      found = find_own(q, name);
+    } else {
+      for (Prop& p : q->props)
+        if (p.key == name) {
+          found = &p;
+          break;
+        }
+    }
+    if (!found) continue;
+    if (found->flags & P_ACCESSOR) return false;
+    if (q == o) site->b = static_cast<std::int32_t>(found - o->props.data()) + 1;
+    out = found->v;
+    return true;
+  }
+  out = Value();
+  return true;
+}
+
+bool StateImpl::set_named(Object* o, Str* name, Ins* site, Value v) {
+  std::size_t at = static_cast<std::uint32_t>(site->b) - 1u;
+  Prop* p;
+  if (at < o->props.size() && o->props[at].key == name) {
+    p = &o->props[at];
+  } else {
+    if (name == a_length || (o->cls == C_TYPEDARRAY && starts_like_number(name))) return false;
+    p = find_own(o, name);
+    if (!p) return false;
+    site->b = static_cast<std::int32_t>(p - o->props.data()) + 1;
+  }
+  if ((p->flags & (P_ACCESSOR | P_WRITABLE)) != P_WRITABLE || o->is_proxy) return false;
+  p->v = v;
+  return true;
+}
+
 bool StateImpl::plain_protos() {
   Array* ap = static_cast<Array*>(array_proto);
   if (!ap->elems.empty() || ap->sparse || ap->proto != object_proto || object_proto->proto) return false;
@@ -647,6 +719,7 @@ int StateImpl::get_own(Object* o, const Key& k, Value& out, std::uint8_t* flags)
       return 1;
     }
   }
+  if (ta_no_element(o, k)) return 0;
   Prop* p = find_own(o, k.is_index ? atom_of(k) : k.atom);
   if (!p) return 0;
   out = p->v;
@@ -709,7 +782,7 @@ int StateImpl::get_from(Object* o, const Key& k, Value receiver, Value& out, Val
     }
     int r = get_own(o, k, out);
     if (r == 1) return 1;
-    if (r == 0 && k.is_index && o->cls == C_TYPEDARRAY) break;  // an index a typed array has not is not looked up further
+    if (r == 0 && o->cls == C_TYPEDARRAY && (k.is_index || ta_no_element(o, k))) break;  // an element a typed array has not is not looked up further
     if (r == 2) {
       Accessor* acc = static_cast<Accessor*>(out.p);
       if (acc->get.is_undefined()) {
@@ -787,6 +860,7 @@ int StateImpl::put_prop(Value base, const Key& k, Value v, Value* setter) {
     return r ? r : refused(*this, strict, "'set' on proxy: trap returned falsish for property '%s'", k);
   }
   if (k.is_index && o->cls == C_TYPEDARRAY) return ta_put_index(*this, o, k.index, v) ? 1 : -1;
+  if (ta_no_element(o, k)) return ta_put_index(*this, o, 0xffffffffu, v) ? 1 : -1;  // the value is converted, nothing is stored
   if (has_elems(o)) {
     Array* a = static_cast<Array*>(o);
     if (k.is_index && !a->sparse) {
@@ -861,7 +935,7 @@ int StateImpl::has_prop3(Object* o, const Key& k) {
       return truthy(r);
     }
     if (has_own(o, k)) return 1;
-    if (k.is_index && o->cls == C_TYPEDARRAY) return 0;
+    if (o->cls == C_TYPEDARRAY && (k.is_index || ta_no_element(o, k))) return 0;
   }
   return 0;
 }
@@ -878,6 +952,7 @@ bool StateImpl::delete_prop(Object* o, const Key& k, bool& ok) {
     ok = k.index >= ta_length(o);
     return true;
   }
+  if (ta_no_element(o, k)) return true;
   if (k.is_index && has_elems(o)) {
     Array* a = static_cast<Array*>(o);
     if (k.index < a->elems.size() && !a->elems[k.index].is_uninit()) {
@@ -928,6 +1003,7 @@ bool StateImpl::define_own(Object* o, const Key& k, Value v, std::uint8_t flags)
     if (!px_call(o, "pxDefine", extra, 2, r)) return false;
     return truthy(r) || throw_type("'defineProperty' on proxy: trap returned falsish");
   }
+  if (ta_no_element(o, k)) return throw_type("Invalid typed array index");
   if (k.is_index && o->cls == C_TYPEDARRAY) {
     if (k.index >= ta_length(o)) return throw_type("Invalid typed array index");
     if ((flags & P_ACCESSOR) || (flags & P_ALL) != P_ALL) return throw_type("Cannot redefine a typed array element");
@@ -1222,18 +1298,15 @@ bool StateImpl::to_int32(Value v, std::int32_t& out) {
   double d;
   if (v.t == T_NUM) d = v.n;
   else if (!to_number(v, d)) return false;
-  if (d != d || std::isinf(d)) {
-    out = 0;
-    return true;
-  }
-  if (d >= -2147483648.0 && d <= 2147483647.0) {
-    out = static_cast<std::int32_t>(d);
-    return true;
-  }
+  out = num_to_int32(d);
+  return true;
+}
+
+std::int32_t num_to_int32_slow(double d) {
+  if (d != d || std::isinf(d)) return 0;
   double m = std::fmod(std::trunc(d), 4294967296.0);
   if (m < 0) m += 4294967296.0;
-  out = static_cast<std::int32_t>(static_cast<std::uint32_t>(m));
-  return true;
+  return static_cast<std::int32_t>(static_cast<std::uint32_t>(m));
 }
 
 bool StateImpl::to_integer(Value v, double& out) {
