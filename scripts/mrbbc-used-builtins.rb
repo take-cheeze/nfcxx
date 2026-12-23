@@ -205,9 +205,13 @@ puts "#define MRBBC_USED_COMPLEX #{cpx_used ? 1 : 0}"
 puts "#define MRBBC_USED_TIME #{time_used ? 1 : 0}"
 puts '#define MRBBC_USED_BY_NAME 1'
 by_name.sort.each { |id, kept| puts "#define MRBBC_USED_BY_NAME_#{id} #{kept ? 1 : 0}" }
-# mrbbc_core_methods.inc's table, each list cut down to the program's symbols (a class keeps its line and its ancestors)
+# mrbbc_core_methods.inc's table, each list cut down to the program's symbols (a class keeps its line and its ancestors).
+# Not for a program that asks by a name made at run time: it links the whole table, which then answers every name.
+respond_code = File.read(File.join(rt, 'mrbrt.h'))[/enum mrbbc_reflection \{(.*?)\}/m, 1].to_s.split(',').map(&:strip).index('MRBBC_R_RESPOND_TO')
+whole = ir =~ /\(call \S+ &"mrbbc_(?:respond_to|mod_query|send_fail_dyn|find_no_name)(?:_u)?" / || by_name['RESPOND_TO'] ||
+        dynamic['mrbbc_reflect'] || used['mrbbc_reflect'].include?(respond_code)
 lists = File.join(rt, 'mrbbc_core_methods.inc')
-if File.exist?(lists)
+if File.exist?(lists) && !whole
   rows = File.read(lists).scan(/^    "([^"\\ ]+)\\0"\n    "(.*?)\\0"\n    "(.*?)\\0"\n    "(.*?)\\0"$/)
   abort "#{lists}: no lines" if rows.empty?
   cut = ->(names) { (names.split & symbols).map { |n| "#{n} " }.join }

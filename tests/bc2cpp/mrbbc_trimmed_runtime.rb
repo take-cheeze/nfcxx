@@ -79,7 +79,8 @@ Dir.mktmpdir('mrbbc-trimmed') do |work|
     got = run.call(trimmed)
     check.call(got == want, "#{name}.rb prints\n#{got}with its trimmed runtime, and\n#{want}with the whole one")
     syms = Open3.capture2e('nm', trimmed)[0]
-    check.call(syms =~ /\bmrbbc_core_methods_cut$/, "the trimmed #{name} binary has no cut method lists")
+    check.call((syms =~ /\bmrbbc_core_methods_cut$/ ? true : false) != whole,
+               "the trimmed #{name} binary #{whole ? 'links' : 'lacks'} the cut method lists")
     check.call((syms =~ /\bmrbbc_core_methods$/ ? true : false) == whole,
                "the trimmed #{name} binary #{whole ? 'lacks' : 'links'} the whole method lists")
   end
