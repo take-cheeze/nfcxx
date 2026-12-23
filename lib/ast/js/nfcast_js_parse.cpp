@@ -452,6 +452,7 @@ struct Lexer {
       } else {
         t.t = TK_PUNCT;
         for (const char* p : puncts) {
+          if (static_cast<unsigned char>(p[0]) != c) continue;
           std::size_t n = strlen(p);
           if (src.compare(i, n, p) == 0) {
             if (n == 2 && p[0] == '?' && p[1] == '.' && at(i + 2) >= '0' && at(i + 2) <= '9') continue;  // a ? .5 : b
@@ -490,15 +491,22 @@ struct Parser {
 
   Parser(Ast& a, std::vector<Token> t) : ast(a), toks(std::move(t)) {}
 
+  // The parser asks these of every token many times over: a mismatch is told from the first character, without
+  // measuring WORD (a token's text has no NUL in it).
+  static bool same(const std::string& text, const char* word) {
+    const char* t = text.c_str();
+    while (*word && *t == *word) t++, word++;
+    return !*word && !*t;
+  }
   Token& tok() { return toks[p]; }
   Token& peek(std::size_t n = 1) { return toks[p + n < toks.size() ? p + n : toks.size() - 1]; }
   bool eof() { return tok().t == TK_EOF; }
   void next() {
     if (p + 1 < toks.size()) p++;
   }
-  bool is(const char* punct) { return tok().t == TK_PUNCT && tok().text == punct; }
-  bool is_kw(const char* kw) { return tok().t == TK_ID && !tok().escaped && tok().text == kw; }
-  bool peek_is(const char* punct, std::size_t n = 1) { return peek(n).t == TK_PUNCT && peek(n).text == punct; }
+  bool is(const char* punct) { return tok().t == TK_PUNCT && same(tok().text, punct); }
+  bool is_kw(const char* kw) { return tok().t == TK_ID && !tok().escaped && same(tok().text, kw); }
+  bool peek_is(const char* punct, std::size_t n = 1) { return peek(n).t == TK_PUNCT && same(peek(n).text, punct); }
   bool eat(const char* punct) {
     if (!is(punct)) return false;
     next();
@@ -557,7 +565,7 @@ struct Parser {
   static bool strict_reserved(const std::string& s) {
     static const char* const kw[] = {"implements", "interface", "let", "package", "private", "protected", "public", "static", "yield"};
     for (const char* k : kw)
-      if (s == k) return true;
+      if (same(s, k)) return true;
     return false;
   }
 
@@ -605,7 +613,7 @@ struct Parser {
                                      "new", "return", "super", "switch", "this", "throw", "try", "typeof", "var", "void",
                                      "while", "with", "null", "true", "false", "enum"};
     for (const char* k : kw)
-      if (s == k) return true;
+      if (same(s, k)) return true;
     return false;
   }
 

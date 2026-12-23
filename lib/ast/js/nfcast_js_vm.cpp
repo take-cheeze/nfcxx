@@ -519,7 +519,9 @@ inline int fast_get(StateImpl& I, Object* o, GcObj* atom, Value& out) {
     return 1;
   }
   for (; o; o = o->proto) {
-    if (o->is_proxy || (o->cls == C_FUNCTION && !static_cast<Function*>(o)->materialized)) return -1;
+    if (o->is_proxy) return -1;
+    // a function's length, name and prototype are made when first asked for: nothing else is missing from its list
+    if (o->cls == C_FUNCTION && !static_cast<Function*>(o)->materialized && (atom == I.a_length || atom == I.a_name || atom == I.a_prototype)) return -1;
     Prop* found = nullptr;
     if (o->props.size() > 8) {
       found = I.find_own(o, atom);
@@ -1249,6 +1251,15 @@ reload:
         }
         break;
       case OP_IN: {
+        if (sp[-1].t == T_OBJ && sp[-2].t == T_NUM && as_obj(sp[-1])->cls == C_ARRAY && !as_obj(sp[-1])->is_proxy) {
+          Array* arr = static_cast<Array*>(as_obj(sp[-1]));
+          std::uint32_t idx;
+          if (is_index_num(sp[-2].n, idx) && idx < arr->elems.size() && !arr->elems[idx].is_uninit()) {  // an element that is there
+            sp[-2] = Value::boolean(true);
+            sp--;
+            break;
+          }
+        }
         if (sp[-1].t != T_OBJ) {
           throw_type("Cannot use 'in' operator to search for '%s' in %s", inspect(sp[-2], 0).c_str(), inspect(sp[-1], 1).c_str());
           goto do_throw;
