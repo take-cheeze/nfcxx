@@ -603,7 +603,6 @@ jobs:
             - "tools/squirrelbc/**"
             - "tools/mpy/**"
             - "tools/quickjs/**"
-            - "tools/yarvbc/**"
             - "bc2cpp/**"
             - "tests/bc2cpp/**"
             - "tools/mrbbc/**"

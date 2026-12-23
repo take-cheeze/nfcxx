@@ -950,6 +950,28 @@ RUBY
   done
 fi
 
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ untyped_natives_overload == $MRBBC_LOWER_ONLY ]]; then
+  cat > "$work/untyped_natives_overload.txt" <<'EOF'
+Bmp	fill_rect	bmp_fill_rect_2	2	public	-
+Bmp	fill_rect	bmp_fill_rect_5	5	public	-
+EOF
+  cat > "$work/untyped_natives_overload.rb" <<'RUBY'
+class Bmp
+end
+def go(b)
+  b.fill_rect(1, 2)
+  b.fill_rect(1, 2, 3, 4, 5)
+end
+go(Bmp.new)
+RUBY
+  mrbc -o "$work/untyped_natives_overload.rite" "$work/untyped_natives_overload.rb" > /dev/null 2>&1
+  ir=$("$work/lower" --value="$VALUE" --native-method=fill_rect --untyped-natives="$work/untyped_natives_overload.txt" "$work/untyped_natives_overload.rite" 2> /dev/null)
+  if ! printf '%s\n' "$ir" | grep -q 'nfcx_shim_bmp_fill_rect_2' || ! printf '%s\n' "$ir" | grep -q 'nfcx_shim_bmp_fill_rect_5'; then
+    echo "FAIL untyped_natives_overload: expected both nfcx_shim_bmp_fill_rect_2 and nfcx_shim_bmp_fill_rect_5"
+    fail=1
+  fi
+fi
+
 # A constant the program assigns (M2 = M) named as an ancestor (include M2, class K2 < B) makes the ancestors unknown: the
 # name of the ancestor is not the name of the module it holds, so the ancestor check by name cannot see it (the census's
 # ancestors_unknown=1). Without that, a read of X through the ancestors binds the top-level X (const_alias_ancestor.rb).

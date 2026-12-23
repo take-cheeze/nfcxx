@@ -210,7 +210,8 @@ on macOS (the weak attribute is what ld64 merges by).
 - **Partitions.** The merged module is one `pathb-cc.rb` run: its IR passes are serial, and only the e-graph pass of its SSA
   stage runs on several cores.
 - **Partitions of the IR passes.** The inliner and the other passes run on the whole module in one process; only the code
-  generation after them is cut into parts ("Partitions" above).
+  generation after them is cut into parts ("Partitions" above). What that could give was measured, not built: see "The
+  inliner: partitions, and what was done instead" below.
 - **`-shared`.** A Path B link of a shared object merges its objects like a program's. A call of an exported function from
   another unit of the library may then be inlined, so a definition that interposes it at load time does not reach that
   call: what the inliner already does inside one unit.
@@ -285,6 +286,30 @@ the unchanged script lost.) What is left in the passes is the inliner (about 60%
 function it visits per round), with no single hot spot. The passes write the same IR as before, byte for byte, for the two
 link-time modules and for the 356 IR files of `tests/pathb-ir`, `tests/pathb-ir-opt` and `tests/mruby/pathb-edge` under
 three sets of options. These changes are in every Path B compile, not only in a link.
+
+### The inliner: partitions, and what was done instead
+
+After the changes above the inliner is about 60% of the passes. It is serial by construction: a caller reads its callees
+as the callers before it left them in the same round, and the growth budget and the counter that names the copies' slots
+are the module's. Counted on the module with internal definitions (7,710 visits of a function, 10.3 s in `rewrite` with
+its copies): 1,606 visits, 3.7 s, call a function that was changed earlier in the same round, and 6.5 s do not. Only
+those 6.5 s could run on other processors with the output unchanged, each result checked against what the serial order
+would have read and the slot names renumbered: at most 4.9 s less on 4 processors before the cost of sending the
+rewritten functions back from the workers. Not built.
+
+What was built is less walking (`scripts/pathb-ir-opt.rb`, `rewrite` and `inline_pass`):
+
+- `rewrite` no longer looks inside a statement that can hold no statement (`let`, `eval`, `store`, `slot`, ...: a call
+  statement is a `let` or an `eval` itself), which is where most of a function's nodes are.
+- The facts of a rewritten function that the next round reads (its node count, its cost, its references to functions)
+  are kept from the pieces that changed (the copies, the hoisted slots, the exception forms that `eh_write_back` takes
+  out and puts in) and one walk of each copy (`piece_facts`), instead of three walks of the whole function per round.
+
+The passes go from 24.9 s to 19.9 s of CPU on that module (27.0 s to 22.9 s before the three walks became one, and
+21.5 s to 18.3 s on the module without internal definitions), with the same IR and the same `--report`.
+`PATHB_IR_OPT_CHECK=1` makes `inline_pass` compare every kept fact with a walk; it finds no difference on the two modules
+or on the 356 IR files of the test suites under three sets of options, and the native helper and
+`scripts/pathb-ir-opt-par.rb` write the same IR.
 
 Outside the passes: the SSA stage of the merged module shares its e-graph pass out among forked workers
 (`scripts/pathb-ssa-parallel.rb`, `NFCXX_SSA_JOBS`; 13 s to 10.5 s, the same assembly), and the merge runs once, not
