@@ -94,3 +94,4 @@ obj_noescape_meta is CRuby's value (the pinned mruby has no send, public_send or
 string_new_binary is CRuby's value (String.new's ASCII-8BIT result and its encoding: and capacity: keywords).
 string_index_utf8_each_line is CRuby's value, printed as the driver prints bytes (the pinned mruby counts bytes).
 string_slice_bang_utf8 is CRuby's value, printed as the driver prints bytes (the pinned mruby counts bytes).
+hash_inspect_recursive is CRuby's value (Integer keys and no spaces, so the text does not depend on the Hash#inspect form).

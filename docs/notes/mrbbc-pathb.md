@@ -5416,9 +5416,9 @@ backend, a two-file program, the default and the `MRBBC_BACKTRACE=1` output).
   `Exception#backtrace_locations` give one stand-in frame (the program's name, line 0, `<main>`) whatever the depth, and
   `instance_methods` lists the program's methods only (see "CRuby core builtins of the Discourse census"). The default
   random generator is seeded from the clock, not from the system's entropy.
-- **Recursion.** An array that contains itself inspects as `[...]`, as mruby does. `==` of two such arrays terminates
-  (see "Operators, to_s and inspect"). A Hash has no such guard: `inspect` of one that contains itself overflows the
-  stack, and one reached again through an Array is printed once more before the Array's `[...]`.
+- **Recursion.** An array that contains itself inspects as `[...]`, as mruby does, and a Hash reached again while it is
+  being inspected (as a value, as a key, or through an Array) as `{...}`. `==` of two such arrays terminates (see
+  "Operators, to_s and inspect").
 
 ## Tests
 
