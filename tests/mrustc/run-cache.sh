@@ -301,4 +301,27 @@ grep -q started preload.log
 cmp early late
 echo 'fn main() { let x: u32 = "a"; }' >bad.rs
 ! timeout 60 "$driver" bad.rs -o bad >/dev/null 2>&1 || { echo "a program with an error was built"; exit 1; }
+# With a cache directory nothing has filled the frontend runs beside the lookup: the same program, for one with a module
+# (whose key needs the dump) as well, the same cache for the next build, and an error is still an error.
+mkdir -p mods
+echo 'pub fn value() -> i32 { 31 }' >mods/part.rs
+echo 'mod part; fn main() { println!("{}", part::value()); }' >mods/main.rs
+for round in miss hit; do
+  : >cache.log
+  "$driver" --cache=beside --cache-log=cache.log mods/main.rs -o modular
+  [[ $(./modular) == 31 ]]
+  grep -q "^mrustc $round " cache.log || { cat cache.log; exit 1; }
+done
+! timeout 60 "$driver" --cache=broken bad.rs -o bad >bad.log 2>&1 || { echo "a program with an error was built"; exit 1; }
+grep -q 'mrustc failed' bad.log
+# The background run that fills the function caches starts after the link and removes the build's directory when it ends.
+mkdir -p tmps
+TMPDIR=$PWD/tmps "$driver" --cache=filled main.rs -o program
+for _ in $(seq 200); do [ -n "$(ls tmps)" ] || break; sleep 0.1; done
+[ -z "$(ls tmps)" ] || { echo "left behind: $(ls tmps)"; exit 1; }
+sed -i.bak 's/x + 3/x + 4/' main.rs
+: >cache.log
+"$driver" --cache=filled --cache-log=cache.log main.rs -o program
+[[ $(./program) == 19 ]]
+grep -Eq '^mrustc-asm-emit restored=[1-9]' cache.log || { cat cache.log; exit 1; }
 echo "mrustc cache checks passed"

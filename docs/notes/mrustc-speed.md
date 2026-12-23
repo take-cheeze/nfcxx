@@ -762,3 +762,23 @@ Seven alternated builds, the scripts swapped in place, the programs byte for byt
 
 (A comparison from a git worktree is not fair: the compiled helper's stamp is not fresh there and the build takes the
 Ruby one.)
+
+## Around the stages of a first build
+
+The driver's own trace of a first build with a new cache directory (about 390 ms): the first digest of the toolchain and
+the library 47 ms, the frontend 48, the translator 94, the SSA step 110, the preparation of the background run 10, the
+link 40.
+
+- With a cache directory that nothing has filled the lookup cannot hit, so the frontend runs beside it
+  (`frontend_start`), in a directory of its own: the lookup of a program with modules looks for `prog.mir`.
+- The background run that fills the function caches starts after the link, which had shared the cores with it, and takes
+  over the build's directory where it had copied the IR and the assembly out of it (`warm_start`).
+
+Eight alternated builds: 343 to 428 ms, a median of 380, against 418 to 511 and 430 before (rustc: 189).
+
+Tried on the SSA step, and not kept:
+
+- Part 0 starting its share of the bytes with the statics that only it has: the slowest part took 567 million
+  instructions where it took 573.
+- The runtime of the helpers at `-O3`, with `-march=native` and with a profile of the translator's run: 90 to 104 ms of CPU
+  for a part in each, and 96 to 102 as it is. The profile of the helper is flat (the first function, malloc's, has 3%).

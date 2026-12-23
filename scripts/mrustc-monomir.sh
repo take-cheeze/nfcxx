@@ -160,6 +160,46 @@ translator_run() {
   [ "$status" = 0 ]
 }
 
+# The program: mrustc writes the monomir dump ($1/prog.mir); the binary it also builds is not used.
+run_mrustc() {
+  MRUSTC_TARGET_VER=${MRUSTC_TARGET_VER:-1.90} "$mrustc" "$src" -o "$1/prog" -L "$std" --edition 2021 \
+    -C codegen-type=monomir ${extra[@]+"${extra[@]}"} >"$tmp/mrustc.log" 2>&1
+}
+# With a cache directory that nothing has filled, the lookup cannot hit, and it digests megabytes of toolchain and
+# library for the first time: the frontend runs beside it. (In a directory of its own: the lookup of a program with
+# modules looks for prog.mir.)
+early_frontend=""
+frontend_start() {
+  [ ! -e "$cache/mrustc" ] && [ -z "${NFCXX_MRUSTC_SESSION_DIR:-}" ] || return 0
+  mkdir "$tmp/early" || return 0
+  translator_start
+  run_mrustc "$tmp/early" &
+  early_frontend=$!
+}
+compile_frontend() {
+  if [ -n "${NFCXX_MRUSTC_SESSION_DIR:-}" ]; then
+    local session=$NFCXX_MRUSTC_SESSION_DIR status
+    # The session passes its request and result pipes as descriptors 8 and 9.
+    if ! printf x >&8 || ! read -r status <&9 || [ "$status" != 0 ]; then
+      cat "$session/log" >&2
+      exit 1
+    fi
+    mv "$session/prog.mir" "$tmp/prog.mir"
+    return
+  fi
+  local ok=1
+  if [ -n "$early_frontend" ]; then
+    wait "$early_frontend" || ok=0
+    [ ! -f "$tmp/early/prog.mir" ] || mv "$tmp/early/prog.mir" "$tmp/prog.mir"
+  else
+    backend_start
+    translator_start
+    run_mrustc "$tmp" || ok=0
+  fi
+  [ "$ok" = 1 ] || { cat "$tmp/mrustc.log" >&2; echo "mrustc-monomir: mrustc failed" >&2; exit 1; }
+  [ -f "$tmp/prog.mir" ] || { echo "mrustc-monomir: mrustc wrote no mir" >&2; exit 1; }
+}
+
 cache_state=""
 if [ -n "${NFCXX_CACHE:-}" ]; then
   cache=$NFCXX_CACHE
@@ -174,56 +214,44 @@ if [ -n "${NFCXX_CACHE:-}" ]; then
   cache_args=("$cache" "$tmp" "$src" "$mrustc" "$std" "$REPLY" "${extra[@]}")
   link_out=$out
   [ -n "$cache_proc" ] || cache_start   # (here, not in the substitution's subshell)
+  frontend_start
   cache_state=$(cache_request lookup "${cache_args[@]}") || cache_state=""
   link_out=""
   [ "$cache_state" != hit_linked ] || exit 0
 fi
 
-compile_frontend() {
-  if [ -n "${NFCXX_MRUSTC_SESSION_DIR:-}" ]; then
-    local session=$NFCXX_MRUSTC_SESSION_DIR status
-    # The session passes its request and result pipes as descriptors 8 and 9.
-    if ! printf x >&8 || ! read -r status <&9 || [ "$status" != 0 ]; then
-      cat "$session/log" >&2
-      exit 1
-    fi
-    mv "$session/prog.mir" "$tmp/prog.mir"
-    return
-  fi
-  backend_start
-  translator_start
-  # The program: mrustc writes the monomir dump (<out>.mir); the binary it also builds is not used.
-  MRUSTC_TARGET_VER=${MRUSTC_TARGET_VER:-1.90} "$mrustc" "$src" -o "$tmp/prog" -L "$std" --edition 2021 \
-    -C codegen-type=monomir ${extra[@]+"${extra[@]}"} >"$tmp/mrustc.log" 2>&1 ||
-    { cat "$tmp/mrustc.log" >&2; echo "mrustc-monomir: mrustc failed" >&2; exit 1; }
-  [ -f "$tmp/prog.mir" ] || { echo "mrustc-monomir: mrustc wrote no mir" >&2; exit 1; }
-}
-
 # The compiled helper has no cache hooks, so a build that used it leaves the function cache
 # empty and the next edit would take the same path. Fill the cache from a copy of the IR,
 # in the background: the Ruby helper with its hooks finds the functions already there.
 warm_ssa_cache() {
-  local dir
-  dir=$(mktemp -d) || return 0
-  cp "$tmp/prog.ir" "$dir/prog.ir" || { rm -rf "$dir"; return 0; }
-  # (the assembly cache's keys go with the IR, so the warm run stores the entries too)
-  # (the helper's assembly: one file, or one for each part of a build in parts)
-  if [ -f "$tmp/asm-keys" ]; then
-    if [ -n "$ssa_parts" ]; then
-      cp "$tmp"/prog.ir.part*.s "$dir"/ || { rm -rf "$dir"; return 0; }
-    else
-      cp "$tmp/prog.s" "$dir/first.s" || { rm -rf "$dir"; return 0; }
-    fi
+  # (asked for here, in the backend's subshell; started by the driver's last step, warm_start)
+  [ -n "$ssa_parts" ] || rm -f "$tmp"/prog.ir.part*.s   # (a part failed and the module went through whole)
+  printf '%s\0' "$NFCXX_CACHE" "${ssa[@]}" "${entry[@]}" "$root/scripts/pathb-ssa-build" "$@" >"$tmp/warm" || true
+}
+# After the link, so that it takes no core from it, and in the build's own directory, which it then removes.
+warm_start() {
+  [ -f "$tmp/warm" ] || return 0
+  local dir=$tmp
+  if [ -n "${NFCXX_BUILD_TMP:-}" ]; then
+    dir=$(mktemp -d) && cp -r "$tmp/." "$dir/" || return 0
+  else
+    trap - EXIT
   fi
   ( unset NFCXX_CACHE_LOG NFCXX_ASM_CACHE
-    [ "$cache_proc" != own ] || exec 4<&- 5>&-   # (the cache helper ends when the build does, not when this does)
-    if [ -f "$tmp/asm-keys" ] && cp "$tmp/asm-keys" "$dir/asm-keys"; then
-      # The entries from the helper's own assembly first: that takes a moment, the run below a second.
-      # (and the run then converts only the functions without an entry; if nothing was stored, it stores)
-      ruby --disable-gems "$root/scripts/pathb-asm-store.rb" "$dir" "$dir/prog.ir" "$dir"/*.s ||
+    # (the build's helpers end when the build does, not when this does)
+    [ "$cache_proc" != own ] || exec 4<&- 5>&-
+    [ ! -e "$dir/translate-in" ] || exec 12>&- 13<&-
+    fields=()
+    while IFS= read -r -d '' field; do fields+=("$field"); done <"$dir/warm"
+    export NFCXX_CACHE="${fields[0]}"
+    if [ -f "$dir/asm-keys" ]; then
+      # The entries from the helper's own assembly first (one file, or one for each part of a build in parts): that
+      # takes a moment, the run below a second. (The run then converts only the functions without an entry; if nothing
+      # was stored, it stores.)
+      ruby --disable-gems "$root/scripts/pathb-asm-store.rb" "$dir" "$dir/prog.ir" "$dir"/prog*.s ||
         export NFCXX_ASM_CACHE="$dir"
     fi
-    nice "${ssa[@]}" "${entry[@]}" "$root/scripts/pathb-ssa-build" "$@" -o "$dir/prog.s" "$dir/prog.ir"
+    nice "${fields[@]:1}" -o "$dir/prog.s" "$dir/prog.ir"
     rm -rf "$dir" ) </dev/null >/dev/null 2>&1 &
 }
 
@@ -507,4 +535,5 @@ if [ "$link_status" -eq 0 ] && [ -n "${NFCXX_CACHE:-}" ] && [ -n "$cache_state" 
   fi
   link_out=""
 fi
+warm_start
 exit "$link_status"
