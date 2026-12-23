@@ -7,7 +7,6 @@
 #include <cstdlib>
 #include <cstring>
 
-void refuse(const std::string &msg) { throw Refusal{msg}; }
 
 namespace {
 
@@ -50,7 +49,7 @@ Sym *Asm::mark() {
 }
 
 void Asm::label(Sym *s) {
-	if (s->name.substr(0, 2) == "..")
+	if (s->name.substr(0, 2) == ".." || (!x86() && s->name.substr(0, 1) == "$"))
 		refuse("symbol name not supported: " + str(s->name));
 	if (s->sec || s->has_equ || s->common)
 		refuse("symbol defined twice: " + str(s->name));
@@ -90,10 +89,22 @@ void Asm::align(uint64_t bytes, int fill, uint32_t max) {
 		return;
 	if (bytes > (1u << 28))
 		refuse("alignment too large");
+	if (!x86()) {
+		if (cur->exec() && (fill >= 0 || bytes < 4 || (max && (cur->here() - cur->code_base) % 4)))
+			refuse("alignment not supported in code");
+		if (arch == Arch::RISCV64 && cur->exec() && bytes == 4) { // no alignment to gas: instructions have it
+			if (cur->align < 4)
+				cur->align = 4;
+			return;
+		}
+		if (arch == Arch::ARM64 || cur->exec())
+			map(cur->exec() ? 'x' : 'd');
+		cur->code_base = cur->here();
+	}
 	Frag f;
 	f.kind = Frag::Align;
 	f.p2 = (uint8_t)__builtin_ctzll(bytes);
-	f.code = (fill < 0 || fill == 0x90) && cur->exec();
+	f.code = (fill < 0 || (fill == 0x90 && x86())) && cur->exec();
 	f.after_data = cur->after_data;
 	f.fill = fill < 0 ? 0 : (uint8_t)fill;
 	if (cur->nobits() && f.fill)
@@ -118,6 +129,12 @@ void Asm::data_value(const Value &v, int size, uint8_t rel) {
 		cur->nobits_size += size;
 		return;
 	}
+	if (!x86() && (cur->exec() || cur->mapping == 'x'))
+		map('d');
+	if (arch == Arch::RISCV64 && (rel || (size < 4 && v.add && !v.sub)))
+		refuse("relocation not supported in data");
+	if (elf32() && (rel || (size == 8 && !v.constant())))
+		refuse("relocation not supported in data");
 	if (rel) {
 		if (rel == R_TPOFF32 && size == 8)
 			rel = R_TPOFF64;
@@ -142,6 +159,11 @@ void Asm::ws() {
 			p++;
 		if (*p != '/')
 			return;
+		if (p[1] == '/' && arch == Arch::ARM64) {
+			while (*p && *p != '\n')
+				p++;
+			return;
+		}
 		if (p[1] != '*')
 			refuse("unexpected /");
 		for (p += 2; !(p[0] == '*' && p[1] == '/'); p++) {
@@ -277,6 +299,8 @@ struct Parser {
 			refuse("expression expected");
 		v.add = as.sym(n);
 		if (*as.p == '@') {
+			if (as.arch == Arch::ARM64)
+				refuse("relocation not supported");
 			as.p++;
 			std::string s;
 			for (; in_name(*as.p); as.p++)
@@ -288,7 +312,7 @@ struct Parser {
 			            {"tlsgd", R_TLSGD}, {"tlsld", R_TLSLD}, {"dtpoff", R_DTPOFF32}};
 			for (auto &r : rels)
 				if (s == r.n) {
-					if (!rel || *rel)
+					if (!rel || *rel || (as.arch != Arch::X86_64 && r.r != R_PLT32))
 						break;
 					*rel = r.r;
 					if (r.r != R_PLT32)
@@ -396,9 +420,10 @@ struct Parser {
 				std::swap(b.add, b.sub);
 				b.c = (int64_t)(0 - (uint64_t)b.c);
 			}
-			if (a.add && a.add == b.sub)
+			const bool code_moves = as.arch == Arch::RISCV64; // (the linker subtracts)
+			if (a.add && a.add == b.sub && !code_moves)
 				a.add = b.sub = nullptr;
-			if (a.sub && a.sub == b.add)
+			if (a.sub && a.sub == b.add && !code_moves)
 				a.sub = b.add = nullptr;
 			if ((a.add && b.add) || (a.sub && b.sub))
 				refuse("expression with too many symbols");
@@ -527,7 +552,7 @@ void Asm::section_directive(bool push) {
 		s = old->second;
 	else {
 		if (type >= 14 && type <= 16)
-			entsize = 8;
+			entsize = (uint32_t)address_size();
 		s = section(n, group, type, given ? flags : dflags, entsize);
 	}
 	if (push)
@@ -540,7 +565,7 @@ namespace {
 enum Dir {
 	D_TEXT, D_DATA, D_BSS, D_SECTION, D_PUSH, D_POP, D_PREVIOUS, D_GLOBL, D_WEAK, D_HIDDEN, D_PROTECTED, D_INTERNAL,
 	D_LOCAL, D_TYPE, D_SIZE, D_SET, D_COMM, D_1, D_2, D_4, D_8, D_ASCII, D_ASCIZ, D_FILL, D_ZERO, D_BALIGN, D_P2ALIGN,
-	D_ULEB, D_SLEB, D_FILE, D_LOC, D_NOTHING,
+	D_ULEB, D_SLEB, D_FILE, D_LOC, D_NOTHING, D_INST, D_ARCH,
 };
 
 const std::unordered_map<std::string_view, Dir> directives = {
@@ -548,11 +573,11 @@ const std::unordered_map<std::string_view, Dir> directives = {
 	{".popsection", D_POP}, {".previous", D_PREVIOUS}, {".globl", D_GLOBL}, {".global", D_GLOBL}, {".weak", D_WEAK},
 	{".hidden", D_HIDDEN}, {".protected", D_PROTECTED}, {".internal", D_INTERNAL}, {".local", D_LOCAL},
 	{".type", D_TYPE}, {".size", D_SIZE}, {".set", D_SET}, {".equ", D_SET}, {".comm", D_COMM}, {".byte", D_1},
-	{".short", D_2}, {".value", D_2}, {".word", D_2}, {".2byte", D_2}, {".hword", D_2}, {".int", D_4}, {".long", D_4},
+	{".short", D_2}, {".value", D_2}, {".word", D_2}, {".2byte", D_2}, {".half", D_2}, {".hword", D_2}, {".int", D_4}, {".long", D_4},
 	{".4byte", D_4}, {".quad", D_8}, {".8byte", D_8}, {".ascii", D_ASCII}, {".asciz", D_ASCIZ}, {".string", D_ASCIZ},
 	{".fill", D_FILL}, {".zero", D_ZERO}, {".skip", D_ZERO}, {".space", D_ZERO}, {".balign", D_BALIGN},
 	{".align", D_BALIGN}, {".p2align", D_P2ALIGN}, {".uleb128", D_ULEB}, {".sleb128", D_SLEB}, {".file", D_FILE},
-	{".loc", D_LOC}, {".code64", D_NOTHING},
+	{".loc", D_LOC}, {".code64", D_NOTHING}, {".xword", D_8}, {".dword", D_8}, {".inst", D_INST}, {".arch", D_ARCH},
 };
 
 } // namespace
@@ -570,6 +595,24 @@ void Asm::directive(std::string_view d) {
 		return cfi_directive(d);
 	auto it = directives.find(d);
 	if (it == directives.end())
+		refuse("directive not supported: " + str(d));
+	Dir what = it->second;
+	if (!x86()) {
+		if (d == ".word")
+			what = D_4;
+		else if (d == ".align")
+			what = D_P2ALIGN;
+		else if (d == ".value" || d == ".code64")
+			refuse("directive not supported: " + str(d));
+		if ((what == D_ULEB || what == D_SLEB) && (cur->exec() || cur->mapping == 'x'))
+			refuse("directive not supported in code: " + str(d));
+		if ((what == D_ASCII || what == D_ASCIZ) && (cur->exec() || cur->mapping == 'x'))
+			map('d');
+		if (arch == Arch::ARM64 && d == ".half")
+			refuse("directive not supported: " + str(d));
+		if (arch == Arch::RISCV64 && (what == D_INST || what == D_ARCH || d == ".xword"))
+			refuse("directive not supported: " + str(d));
+	} else if (d == ".half" || (what == D_NOTHING && arch != Arch::X86_64) || what == D_INST || what == D_ARCH || d == ".xword" || d == ".dword")
 		refuse("directive not supported: " + str(d));
 	auto symbol = [&]() {
 		std::string_view n = name();
@@ -592,6 +635,8 @@ void Asm::directive(std::string_view d) {
 		} while (eat(','));
 	};
 	auto zeros = [&](uint64_t n, uint8_t v) {
+		if (n && (arch == Arch::ARM64 || (arch == Arch::RISCV64 && cur->exec())))
+			map('d');
 		if (n > (uint64_t)1 << 40)
 			refuse("size out of range");
 		if (cur->nobits()) {
@@ -603,9 +648,9 @@ void Asm::directive(std::string_view d) {
 		else
 			cur->data.insert(cur->data.end(), n, v);
 	};
-	if ((it->second >= D_1 && it->second <= D_ZERO) || it->second == D_ULEB || it->second == D_SLEB)
+	if ((what >= D_1 && what <= D_ZERO) || what == D_ULEB || what == D_SLEB)
 		cur->after_data = true;
-	switch (it->second) {
+	switch (what) {
 	case D_TEXT: change(text); break;
 	case D_DATA: change(data); break;
 	case D_BSS: change(bss); break;
@@ -623,7 +668,13 @@ void Asm::directive(std::string_view d) {
 			refuse(".previous without a section change");
 		std::swap(cur, prev);
 		break;
-	case D_GLOBL: each([](Sym *s) { s->global = true; }); break;
+	case D_GLOBL:
+		each([](Sym *s) {
+			if (s->name == ".L")
+				refuse("a symbol with no name");
+			s->global = true;
+		});
+		break;
 	case D_WEAK: each([](Sym *s) { s->weak = true; }); break;
 	case D_INTERNAL: each([](Sym *s) { s->visibility = 1; }); break;
 	case D_HIDDEN: each([](Sym *s) { s->visibility = 2; }); break;
@@ -665,6 +716,8 @@ void Asm::directive(std::string_view d) {
 	}
 	case D_SET: {
 		Sym *s = symbol();
+		if (s->name == ".")
+			refuse("an assignment to the location counter");
 		expect(',');
 		assign(s);
 		break;
@@ -681,13 +734,23 @@ void Asm::directive(std::string_view d) {
 		if (s->sec || s->has_equ || s->common)
 			refuse("symbol defined twice: " + str(s->name));
 		if (s->local) { // in .bss
-			Section *save = cur, *save_prev = prev;
-			cur = bss;
-			align((uint64_t)a, 0, 0);
-			label(s);
-			zeros((uint64_t)n, 0);
-			cur = save;
-			prev = save_prev;
+			if (n > (int64_t)1 << 40 || a > 1 << 28)
+				refuse("size out of range");
+			LocalCommon c = {s, nullptr, (uint64_t)n, (uint64_t)a};
+			auto pending = [&](Sym *x) { // in a variable part of its own until it has its place
+				x->sec = bss;
+				x->off = 0;
+				x->frag = UINT32_MAX - (uint32_t)local_commons.size() - (x != s) * (1u << 30);
+			};
+			if (arch == Arch::ARM64 && bss->mapping != 'd' && a > 1) {
+				c.mapping = mark();
+				c.mapping->name = "$d";
+				c.mapping->mapping = true;
+				pending(c.mapping);
+				bss->mapping = 'd';
+			}
+			pending(s);
+			local_commons.push_back(c);
 		} else {
 			s->common = true;
 			s->common_size = (uint64_t)n;
@@ -709,7 +772,7 @@ void Asm::directive(std::string_view d) {
 		do {
 			std::string s = string();
 			cur->data.insert(cur->data.end(), s.begin(), s.end());
-			if (it->second == D_ASCIZ)
+			if (what == D_ASCIZ)
 				byte(0);
 		} while (eat(','));
 		break;
@@ -747,16 +810,16 @@ void Asm::directive(std::string_view d) {
 			if (eat(','))
 				max = constant();
 		}
-		if (n < 0 || max < 0 || (it->second == D_P2ALIGN && n > 28))
+		if (n < 0 || max < 0 || (what == D_P2ALIGN && n > 28))
 			refuse("bad alignment");
-		align(it->second == D_P2ALIGN ? (uint64_t)1 << n : (uint64_t)n, (int)fill, (uint32_t)max);
+		align(what == D_P2ALIGN ? (uint64_t)1 << n : (uint64_t)n, (int)fill, (uint32_t)max);
 		break;
 	}
 	case D_ULEB:
 	case D_SLEB: {
 		if (cur->nobits())
 			refuse("data in a section with no contents");
-		bool sign = it->second == D_SLEB;
+		bool sign = what == D_SLEB;
 		do {
 			Value v = expr();
 			if (v.constant()) {
@@ -766,6 +829,8 @@ void Asm::directive(std::string_view d) {
 					put_uleb(cur->data, (uint64_t)v.c);
 				continue;
 			}
+			if (arch == Arch::RISCV64)
+				refuse("LEB128 of symbols");
 			Frag f;
 			f.kind = sign ? Frag::Sleb : Frag::Uleb;
 			f.v = v;
@@ -776,6 +841,20 @@ void Asm::directive(std::string_view d) {
 		} while (eat(','));
 		break;
 	}
+	case D_INST:
+		do {
+			int64_t v = constant();
+			if (v < 0 || v > UINT32_MAX)
+				refuse("value does not fit");
+			risc_word((uint32_t)v);
+		} while (eat(','));
+		break;
+	case D_ARCH:
+		ws();
+		if (name() != "armv8" || *p != '-' || *++p != 'a')
+			refuse(".arch not supported");
+		p++;
+		break;
 	case D_FILE: file_directive(); break;
 	case D_LOC: loc_directive(); break;
 	case D_NOTHING: break;
@@ -788,6 +867,8 @@ void Asm::run(const char *src) {
 	text = cur = section(".text", "", 1, 6, 0);
 	data = section(".data", "", 1, 3, 0);
 	bss = section(".bss", "", 8, 3, 0);
+	if (arch == Arch::RISCV64)
+		text->align = 4;
 	for (;;) {
 		ws();
 		char c = *p;
@@ -820,6 +901,10 @@ void Asm::run(const char *src) {
 				d.second = nullptr;
 			} else
 				d.first = mark();
+			if (arch == Arch::RISCV64) { // its relocations name it
+				names.push_back(".L" + std::to_string(n) + '\2' + std::to_string(++numbered_count[n]));
+				d.first->name = names.back();
+			}
 			continue;
 		}
 		bool quoted = c == '"';
@@ -838,6 +923,10 @@ void Asm::run(const char *src) {
 			refuse("statement expected");
 		else if (n[0] == '.')
 			directive(n);
+		else if (arch == Arch::ARM64)
+			arm64_instruction(n);
+		else if (arch == Arch::RISCV64)
+			riscv_instruction(n);
 		else
 			instruction(n);
 		if (!at_end())
@@ -850,11 +939,32 @@ void Asm::run(const char *src) {
 		refuse("missing .cfi_endproc");
 }
 
+// gas puts them in .bss's subsection 1: after all else there
+void Asm::place_local_commons() {
+	if (local_commons.empty())
+		return;
+	cur = bss;
+	if (arch == Arch::ARM64)
+		map('d');
+	for (LocalCommon &c : local_commons) {
+		auto place = [&](Sym *s) {
+			s->off = cur->here();
+			s->frag = (uint32_t)cur->frags.size();
+		};
+		if (c.mapping)
+			place(c.mapping);
+		align(c.align, 0, 0);
+		place(c.sym);
+		cur->nobits_size += c.size;
+	}
+}
+
 bool Asm::assemble(const std::string &src, std::string &out) {
 	try {
 		if (memchr(src.data(), 0, src.size()))
 			refuse("a NUL byte in the source");
 		run(src.c_str());
+		place_local_commons();
 		finish();
 		out = write();
 		return true;

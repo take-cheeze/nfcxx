@@ -172,6 +172,9 @@ struct LowerOptions {
   // layout (mrbbc_getiv_s): no scan of the layout, for one more argument at each site (flash). Attribute accessors of a class
   // (attr_reader, attr_writer) pass theirs the same way (accessor_slot).
   bool ivar_slot_hints = false;
+  // --no-ivar-direct: no IVAR_DIRECT (a body's instance variable sites read the slots of self once a guard at its entry has
+  // found self's class in the family of the body's class): every site takes its inline cache
+  bool no_ivar_direct = false;
   // --no-accessor-slot-hints: accessors take the name lookup under --ivar-slot-hints too. Equal accessor bodies of different
   // slots cannot be merged, so this trades a few percent fewer accessor instructions for flash.
   bool no_accessor_slot_hints = false;

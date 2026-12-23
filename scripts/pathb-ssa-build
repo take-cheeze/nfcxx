@@ -796,6 +796,7 @@ def pathb_ssa_build_main(raw_args)
 output = nil
 no_opt = false
 no_prune = false
+nothrow_exchange = nil   # --nothrow-exchange=PREFIX: this module is one part of a module (see below)
 ld_trap = false
 no_fp = false
 safe = false
@@ -815,6 +816,7 @@ while args.first&.start_with?("-") && args.first != "-"
   when "-o" then output = args.shift or usage_exit
   when "--no-opt" then no_opt = true
   when "--no-prune" then no_prune = true
+  when /\A--nothrow-exchange=/ then nothrow_exchange = flag.delete_prefix("--nothrow-exchange=")
   when "--long-double=trap" then ld_trap = true
   when "--no-fp" then no_fp = true; $qbe_flags << "-n"
   when "--no-unwind" then $qbe_flags << "-U"
@@ -951,6 +953,24 @@ end
 # The globals' data, emitted once: the emitter writes data for a module's globals together with its functions.
 # The functions are passed too: the module's shared text (its volatile helpers) depends on what the functions do.
 phase_lap("prune")
+# --nothrow-exchange=PREFIX: the module is a part of a link-time module whose parts are compiled side by side
+# (scripts/pathb-lto.rb). The exception tables' nothrow analysis is the whole module's: this part writes what its functions
+# call (PREFIX.facts: name, risky, callees, tab-separated), and waits for PREFIX.good, the functions of the other parts
+# that let no exception out, which the caller computes from every part's facts. An empty PREFIX.good is the answer when
+# another part failed (the result is then not used).
+if nothrow_exchange
+  facts = Qbe.nothrow_facts(globals + fns)
+  File.write("#{nothrow_exchange}.facts.tmp", facts.map { |name, risky, callees| [name, risky ? "1" : "0", *callees].join("\t") + "\n" }.join)
+  File.rename("#{nothrow_exchange}.facts.tmp", "#{nothrow_exchange}.facts")
+  waited = 0
+  until File.exist?("#{nothrow_exchange}.good")
+    sleep 0.02
+    waited += 1
+    abort("pathb-ssa-build: no answer to the nothrow exchange (#{nothrow_exchange}.good)") if waited > 30_000   # 10 minutes
+  end
+  File.read("#{nothrow_exchange}.good").each_line { |l| Qbe.extern_nothrow[l.chomp] = true unless l.chomp.empty? }
+  phase_lap("nothrow exchange")
+end
 ctx = Qbe.module_context(globals + fns)
 phase_lap("QBE module context")
 data_text = ctx[:data].join("\n\n").strip

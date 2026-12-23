@@ -35,7 +35,9 @@ require 'rbconfig'
 module MrbbcWorldDump
   ROOT = File.expand_path('..', __dir__)
   LOWER_SOURCES = %w[mrb_rite.cpp mrb_lower.cpp mrbbc_lower_main.cpp mrb_lower.hpp mrb_rite.hpp mrb_gems.hpp
-                     mrbbc_gem_layers.inc].map { |f| File.join(ROOT, 'tools/mrbbc', f) }.freeze
+                     mrbbc_gem_layers.inc ../common/pathb_text.hpp
+                     mrb_lower_passes.hpp mrb_lower_send.hpp mrb_lower_plans.hpp mrb_lower_insn.hpp]
+                  .map { |f| File.join(ROOT, 'tools/mrbbc', f) }.freeze
   FORMAT = 1
 
   module_function

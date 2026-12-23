@@ -1,7 +1,8 @@
-// qbe-as: the x86-64 ELF assembler for the assembly QBE (amd64_sysv) and Path B write. What it accepts it assembles as
+// qbe-as: the ELF assembler for the assembly QBE (amd64_sysv, i386, arm64, rv64) and Path B write. What it accepts it assembles as
 // GNU as does; anything else it refuses, for the caller to hand to another assembler. The command is main.cpp (a refusal
 // is exit status 3), the library lib.cpp (libqbe-as.h).
 #pragma once
+#include "base.h"
 #include <cstdint>
 #include <deque>
 #include <string>
@@ -9,21 +10,21 @@
 #include <unordered_map>
 #include <vector>
 
-struct Refusal {
-	std::string msg;
-};
-[[noreturn]] void refuse(const std::string &msg); // throws a Refusal; Asm::assemble adds file:line
 
+enum class Arch : uint8_t { X86_64, I386, ARM64, RISCV64 };
+#if defined(__aarch64__)
+constexpr Arch HOST_ARCH = Arch::ARM64;
+#elif defined(__riscv)
+constexpr Arch HOST_ARCH = Arch::RISCV64;
+#else
+constexpr Arch HOST_ARCH = Arch::X86_64;
+#endif
+
+using namespace qbeas;
 struct Section;
 
-struct Sym;
-struct Value { // add - sub + c
-	Sym *add = nullptr, *sub = nullptr;
-	int64_t c = 0;
-	bool constant() const { return !add && !sub; }
-};
 
-struct Sym {
+struct qbeas::Sym {
 	std::string_view name; // empty: a position the assembler marked itself
 	Section *sec = nullptr;
 	uint64_t off = 0;  // in the section's bytes, without its variable parts
@@ -34,6 +35,7 @@ struct Sym {
 	uint8_t type = 0, visibility = 0;
 	bool has_equ = false, has_size = false, abs = false, resolving = false;
 	bool global = false, weak = false, local = false, unique = false, common = false;
+	bool mapping = false; // $x, $d
 	bool section_sym = false, in_reloc = false, tls = false;
 	uint64_t common_size = 0, common_align = 0;
 	int index = 0; // in .symtab
@@ -42,13 +44,6 @@ struct Sym {
 	bool ifunc() const { return type == 10; }
 };
 
-enum RType : uint8_t {
-	R_64 = 1, R_PC32 = 2, R_PLT32 = 4, R_GOTPCREL = 9, R_32 = 10, R_32S = 11, R_16 = 12, R_PC16 = 13, R_8 = 14,
-	R_PC8 = 15, R_DTPOFF64 = 17, R_TPOFF64 = 18, R_TLSGD = 19, R_TLSLD = 20, R_DTPOFF32 = 21, R_GOTTPOFF = 22,
-	R_TPOFF32 = 23, R_PC64 = 24, R_GOTPCRELX = 41, R_REX_GOTPCRELX = 42,
-	// a jump: PLT32 or PC32 is chosen when the symbols are known; a call that becomes PLT32 (another is a PC32)
-	R_BRANCH = 200, R_CALL = 201,
-};
 
 struct Fixup {
 	uint64_t off;
@@ -61,7 +56,7 @@ struct Fixup {
 
 // A part of a section whose size relaxation finds; `off` bytes of the section's fixed bytes come before it.
 struct Frag {
-	enum Kind : uint8_t { Align, Jmp, Jcc, Uleb, Sleb } kind;
+	enum Kind : uint8_t { Align, Jmp, Jcc, Uleb, Sleb, RvBranch } kind;
 	uint8_t cc = 0;     // Jcc
 	uint8_t p2 = 0;     // Align
 	bool code = false;  // Align: fill with nops
@@ -70,6 +65,7 @@ struct Frag {
 	bool wide = false;  // a branch in its 32-bit form
 	uint32_t max = 0;   // Align: at most this much, 0: any
 	uint32_t region = 0;
+	uint32_t word = 0;  // RvBranch: the instruction
 	int line = 0;
 	uint64_t off = 0, size = 0;
 	Value v;
@@ -97,6 +93,9 @@ struct Section {
 	Sym *sym = nullptr;
 	int index = 0;
 	bool after_data = false;
+	char mapping = 0;       // arm64, riscv64: what the last mapping symbol says, 'x' or 'd'
+	bool said_arch = false; // riscv64: the first $x names the architecture
+	uint64_t code_base = 0; // arm64, riscv64: where the fixed bytes were last known to be 4-aligned
 	bool nobits() const { return type == 8; }
 	bool exec() const { return flags & 4; }
 	uint64_t here() const { return nobits() ? nobits_size : data.size(); }
@@ -128,8 +127,12 @@ struct LineEntry {
 
 struct Asm {
 	// options
+	Arch arch = HOST_ARCH;
 	std::string input, comp_dir;
 	bool relax_relocs = true, noexecstack = false;
+	bool elf32() const { return arch == Arch::I386; }
+	bool x86() const { return arch == Arch::X86_64 || arch == Arch::I386; }
+	int address_size() const { return elf32() ? 4 : 8; }
 
 	const char *p = nullptr; // the cursor
 	int line = 1;
@@ -138,10 +141,17 @@ struct Asm {
 	std::deque<std::string> names; // the text of names that are not in the source as such
 	std::deque<Section> sections;
 	std::unordered_map<std::string, Section *> by_name;
+	struct LocalCommon {
+		Sym *sym, *mapping;
+		uint64_t size, align;
+	};
+	std::vector<LocalCommon> local_commons;
 	Section *cur = nullptr, *prev = nullptr, *text = nullptr, *data = nullptr, *bss = nullptr;
 	std::vector<std::pair<Section *, Section *>> stack;
 	std::unordered_map<int64_t, std::pair<Sym *, Sym *>> numbered; // 1: the last definition, and the next one
+	std::unordered_map<int64_t, int> numbered_count;
 	bool gnu_osabi = false;
+	bool names_csr = false; // riscv64: gas then notes the version of the privileged specification
 	std::vector<std::string_view> file_syms;
 
 	std::deque<Fde> fdes;
@@ -163,6 +173,7 @@ struct Asm {
 	// The object of SRC, whose text must outlive the call. False: refused, with the reason in out.
 	bool assemble(const std::string &src, std::string &out);
 	void run(const char *src);
+	void place_local_commons();
 	void ws();
 	bool eat(char c) {
 		ws();
@@ -173,7 +184,7 @@ struct Asm {
 	}
 	bool at_end() {
 		ws();
-		return *p == '\n' || *p == ';' || *p == '#' || !*p;
+		return *p == '\n' || *p == ';' || (*p == '#' && arch != Arch::ARM64) || !*p;
 	}
 	void expect(char c);
 	std::string_view name(); // a symbol's or section's, quotes removed; empty if there is none
@@ -203,6 +214,20 @@ struct Asm {
 
 	// x86.cpp
 	void instruction(std::string_view name);
+	void branch(uint8_t op, bool call, int cc, Value v, uint8_t rel);
+	bool i386() const { return elf32(); }
+	static constexpr bool numeric_rip = false;
+	size_t place() const { return cur->data.size(); }
+
+	// arm64.cpp
+	void arm64_instruction(std::string_view name);
+	void risc_place();           // the place of an instruction, here
+	void risc_word(uint32_t v);  // an instruction
+	void map(char state);        // a mapping symbol here, when the kind of contents changes
+	void drop_mappings();        // those that gas drops: nothing follows them
+
+	// riscv64.cpp
+	void riscv_instruction(std::string_view name);
 
 	// dwarf.cpp
 	void cfi_directive(std::string_view d);
@@ -215,9 +240,18 @@ struct Asm {
 	// object.cpp
 	void finish();
 	uint64_t addr(const Sym *s) const { return s->off + s->sec->before[s->frag] + (uint64_t)s->plus; }
-	Value settle(Value v) const; // once addresses are known
+	Value settle(Value v, bool fold = true) const; // once addresses are known; fold: differences in a section
 	std::string write(); // the object file
 };
+
+// The bytes of field TYPE (A_*) with the value X into the instruction at P. False: out of range.
+bool arm64_field(uint8_t type, int64_t x, uint8_t *p);
+uint32_t arm64_reloc(uint8_t type); // the ELF relocation of an RType
+int arm64_dwarf_register(std::string_view name); // or -1
+
+extern const char RISCV_ARCH[];
+uint32_t riscv_reloc(uint8_t type);
+uint32_t riscv_branch(int64_t x), riscv_jal(int64_t x); // the bits of a displacement
 
 void put_uleb(std::vector<uint8_t> &out, uint64_t v);
 void put_sleb(std::vector<uint8_t> &out, int64_t v);

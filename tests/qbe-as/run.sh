@@ -1,13 +1,20 @@
 #!/bin/bash
-# tools/qbe-as, the x86-64 assembler: its objects against GNU as's (scripts/qbe-as-check.rb) for the sources in cases/, code
-# paddings of every length, random sources, QBE's own tests and Path B's output; what it must refuse; and the driver's
-# NFCXX_PATHB_AS. The last two need the Path B harness (scripts/setup-pathb.sh) and build/qbe.
+# tools/qbe-as, the x86-64, i386, arm64 and riscv64 assembler: its objects against GNU as's (scripts/qbe-as-check.rb) for the sources in cases/
+# and cases-*/, code paddings of every length, random sources, QBE's own tests and Path B's output; what it must refuse; the
+# library; the encoder without text (encode.cpp); and the driver, which uses it unless NFCXX_PATHB_AS=gas. Path B's output and the driver need the Path B harness (scripts/setup-pathb.sh) and
+# build/qbe. The x86 parts need an x86-64 host, the arm64 part an arm64 one or aarch64-linux-gnu-as (and for the program that
+# is run, aarch64-linux-gnu-gcc and qemu-aarch64), and the riscv64 part the same for riscv64.
 #   tests/qbe-as/run.sh   (QBE_AS_FUZZ: random sources, default 1000; QBE_AS_SEED; JOBS)
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$repo" || exit 1
-if [ "$(uname -m)" != x86_64 ] || ! as --version 2>/dev/null | grep -q 'GNU assembler'; then
-  echo "qbe-as: skipped (needs x86-64 GNU as)"; exit 0
-fi
+host=$(uname -m)
+gas() { "$1" --version 2> /dev/null | grep -q 'GNU assembler'; }
+x86=0 arm64=0 riscv64=0
+[ "$host" = x86_64 ] && gas as && x86=1
+if [ "$host" = aarch64 ]; then cross=; else cross=aarch64-linux-gnu-; fi
+gas "${cross}as" && arm64=1
+if [ "$host" = riscv64 ]; then gas as; else gas riscv64-linux-gnu-as; fi && riscv64=1
+[ $x86$arm64 != 00 ] || { echo "qbe-as: skipped (needs GNU as for x86-64 or arm64)"; exit 0; }
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 jobs=${JOBS:-$(nproc)}
 bin=$(scripts/qbe-as.rb) || exit 1
@@ -18,24 +25,273 @@ check() { # NAME FILE.s...: identical to GNU as's, none refused
   else echo "FAIL $name"; head -n 40 <<< "$out"; tail -n 1 <<< "$out"; fail=1; fi
 }
 
+refuses() { # ARCH, sources on stdin: what is not certain is refused with status 3 and no object
+  local refused=0 l rc
+  while IFS= read -r l; do
+    printf '%b\n' "$l" > "$work/r.s"; rm -f "$work/r.o"
+    "$bin" --arch="$1" -o "$work/r.o" "$work/r.s" 2> "$work/r.err"; rc=$?
+    if [ $rc -ne 3 ] || [ -e "$work/r.o" ] || [ ! -s "$work/r.err" ]; then echo "FAIL not refused ($rc): $l"; fail=1; fi
+    refused=$((refused + 1))
+  done
+  echo "ok $1 refusals: $refused sources"
+}
+n=${QBE_AS_FUZZ:-1000}; seed=${QBE_AS_SEED:-1}
+fuzz() { # ARCH: random sources in $work/fuzz-ARCH
+  seq 0 $((jobs - 1)) | xargs -P "$jobs" -I{} sh -c "scripts/qbe-as-fuzz.rb --arch=$1 '$work/fuzz-$1/{}' $(((n + jobs - 1) / jobs)) \$(($seed * 1000 + {}))"
+}
+qbe_tests() { # TARGET: what QBE makes of its tests, in $work/qbe-TARGET (it aborts on a few)
+  mkdir "$work/qbe-$1"
+  { for f in 3rd/qbe/test/*.ssa; do
+    build/qbe/qbe -t "$1" "$f" > "$work/qbe-$1/$(basename "$f").s" 2> /dev/null || rm -f "$work/qbe-$1/$(basename "$f").s"
+  done; } 2> /dev/null
+}
+encoder() { # x86-encode.h without text gives the bytes GNU as gives the same instructions
+  local out
+  if out=$("${CXX:-g++}" -std=c++17 -O1 -Wall -Wextra tests/qbe-as/encode.cpp -o "$work/encode" && "$work/encode" "$work/enc.bin" "$work/enc.s") &&
+     as "$work/enc.s" -o "$work/enc.o" && objcopy -O binary -j .text "$work/enc.o" "$work/enc.gas" && cmp "$work/enc.bin" "$work/enc.gas"; then
+    echo "ok encoder: $out"
+  else echo "FAIL encoder"; fail=1; fi
+}
+driver_builds() { # pathb-cc.rb in a tree of its own, where it has to build the assembler
+  local t=$work/tree c=scripts/pathb-cc.rb i pids=() ok=1
+  mkdir -p "$t/build" "$t/tools" "$t/no-c++"
+  cp -r scripts "$t/scripts"; cp -r tools/qbe-as "$t/tools/qbe-as"; ln -s "$repo/build/qbe" "$repo/build/pathb" "$t/build/"
+  for i in "$repo"/*; do [ -e "$t/$(basename "$i")" ] || ln -s "$i" "$t/"; done
+  export PATHB_CPFE=${PATHB_CPFE:-$repo/build/pathb/cmake/bin/cpfe}
+  printf '#!/bin/sh\necho "$0" >> "%s/cxx.log"\nexit 1\n' "$t" > "$t/no-c++/c++"; chmod +x "$t/no-c++/c++"
+  # no C++ compiler: cc assembles, it is tried once, and asking for qbe-as is an error
+  for i in 1 2; do PATH="$t/no-c++:$PATH" "$t/$c" -c "$work/a.cc" -o "$t/none$i.o" 2> "$t/err" && [ ! -s "$t/err" ] || ok=0; done
+  [ -e "$t/build/qbe-as/qbe-as.failed" ] && [ ! -e "$t/build/qbe-as/qbe-as" ] || ok=0
+  [ "$(wc -l < "$t/cxx.log")" -le "$(ls tools/qbe-as/*.cpp | wc -l)" ] || ok=0
+  NFCXX_PATHB_AS=qbe-as "$t/$c" -c "$work/a.cc" -o "$t/o.o" 2> /dev/null && ok=0
+  [ $ok = 1 ] || { echo "FAIL the driver without a C++ compiler"; cat "$t/err"; fail=1; }
+  # several compiles at once build it once, with c++ and not CXX
+  ok=1; rm "$t/build/qbe-as/qbe-as.failed"
+  for i in 1 2 3 4; do CXX=/nonexistent "$t/$c" -c "$work/a.cc" -o "$t/$i.o" & pids+=($!); done
+  for i in "${pids[@]}"; do wait "$i" || ok=0; done
+  [ -x "$t/build/qbe-as/qbe-as" ] && ! compgen -G "$t/build/qbe-as/tmp*" > /dev/null || ok=0
+  for i in 1 2 3 4; do cmp "$work/a.qbe-as.o" "$t/$i.o" || ok=0; done
+  [ $ok = 1 ] && echo "ok driver builds" || { echo "FAIL the driver's builds"; fail=1; }
+}
+library() { # FILE.s...: the library makes the command's objects, from a C host and 8 threads
+  local lib s o args=()
+  if ! lib=$(ruby scripts/qbe-as.rb --lib) || ! "${CC:-cc}" -O1 -Wall -o "$work/lib" tests/qbe-as/lib.c -ldl -lpthread; then
+    echo "FAIL library: not built"; fail=1; return
+  fi
+  for s; do
+    o=$work/lib.$(basename "$s").o
+    "$bin" -o "$o" "$s" && args+=("$s" "$o")
+  done
+  if [ ${#args[@]} -gt 0 ] && "$work/lib" "$lib" "${args[@]}"; then echo "ok library"; else echo "FAIL library"; fail=1; fi
+  [ "$(nm -D --defined-only "$lib" | awk '{print $3}')" = qbe_as_object ] || { echo "FAIL the library exports more than qbe_as_object"; fail=1; }
+}
+
+program_out=$(printf 'big 3\nbig 4\n3 5 4.5')
+program() { # a C++ program: $work/a.cc, which prints $program_out
+  cat > "$work/a.cc" <<'C'
+#include <stdexcept>
+#include <string>
+#include <cstdio>
+thread_local int count;
+struct D { ~D() { count++; } };
+int f(int i) { D d; if (i > 2) throw std::runtime_error("big " + std::to_string(i)); return i; }
+int main() {
+  int s = 0;
+  for (int i = 0; i < 5; i++)
+    try { s += f(i); } catch (const std::exception &e) { puts(e.what()); }
+  printf("%d %d %g\n", s, count, s * 1.5);
+}
+C
+}
+
+# a program with thread-local data, which prints 650 81.25
+cat > "$work/p.ssa" <<'Q'
+thread data $t = { w 40 }
+data $f = { b "%d %g\n", b 0 }
+function w $g(w %n) {
+@start
+	%c =w csltw %n, 2
+	jnz %c, @one, @more
+@one
+	ret %n
+@more
+	%a =w sub %n, 1
+	%b =w sub %n, 2
+	%x =w call $g(w %a)
+	%y =w call $g(w %b)
+	%r =w add %x, %y
+	ret %r
+}
+export function w $main() {
+@start
+	%v =w loadw thread $t
+	%x =w call $g(w 15)
+	%s =w add %v, %x
+	%d =d swtof %s
+	%e =d div %d, d_8
+	%r =w call $printf(l $f, ..., w %s, d %e)
+	ret 0
+}
+Q
+arm64_tests() {
+  check "arm64 cases" --arch=arm64 tests/qbe-as/cases-arm64/*.s
+  fuzz arm64
+  check "arm64 random sources" --arch=arm64 "$work"/fuzz-arm64/*/*.s
+  refuses arm64 <<'L'
+\tfrobnicate x0
+\tmov x0, w1
+\tmov w0, #0x12345
+\tadd x0, x0, #4097
+\tadd x0, x0, foo
+\tand x0, x1, #5
+\tldr x0, [x1, #-257]
+\tldr x0, =5
+\tldp x29, x30, [sp], 512
+\tldr w0, [x1, x2, lsl #3]
+\tmovk w0, 1, lsl 32
+\tldadd w0, w1, [x2]
+\tadrp x0, :lo12:foo
+\tadd x0, x0, #:foo:bar
+\tb 1f
+\tcbz x0, #8
+\tnop # not a comment
+\t.byte 1\n\tnop
+\t.byte 1\n\t.balign 8\n\tnop
+\t.arch armv8.1-a
+\tmovl %eax, %ecx
+$x:\tnop
+f:\t.cfi_startproc\n\t.cfi_offset r0, 8\n\t.cfi_endproc
+L
+  if [ -x build/qbe/qbe ]; then
+    qbe_tests arm64
+    check "QBE's tests for arm64" --arch=arm64 "$work"/qbe-arm64/*.s
+  fi
+  # a program: exceptions through its tables, thread-local data
+  local run=
+  if [ -n "$cross" ]; then
+    command -v "${cross}gcc" > /dev/null && command -v qemu-aarch64 > /dev/null || { echo "qbe-as: no arm64 program is run (no ${cross}gcc or qemu-aarch64)"; return; }
+    run="qemu-aarch64 -L /usr/aarch64-linux-gnu"
+  fi
+  [ -x build/qbe/qbe ] || return
+  build/qbe/qbe -t arm64 "$work/p.ssa" > "$work/a64.s" && "$bin" --arch=arm64 -o "$work/a64.o" "$work/a64.s" &&
+    "${cross}gcc" "$work/a64.o" -o "$work/a64" && [ "$($run "$work/a64")" = "650 81.25" ] && echo "ok arm64 program" || { echo "FAIL arm64 program"; fail=1; }
+  # the driver: C++ with exceptions
+  [ -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ] || return
+  program
+  PATHB_QBE_TARGET=arm64 NFCXX_PATHB_AS=qbe-as scripts/pathb-cc.rb --keep="$work/a64cc" -c "$work/a.cc" -o "$work/a64cc.o" &&
+    "${cross}g++" "$work/a64cc.o" -o "$work/a64cc.out" && [ "$($run "$work/a64cc.out")" = "$program_out" ] || { echo "FAIL arm64 driver"; fail=1; }
+  check "arm64 driver" --arch=arm64 "$work"/a64cc/*.s
+}
+i386_tests() {
+  check "i386 cases" --arch=i386 tests/qbe-as/cases-i386/*.s
+  fuzz i386
+  check "i386 random sources" --arch=i386 "$work"/fuzz-i386/*/*.s
+  refuses i386 <<'L'
+\tmovq %rax, %rbx
+\tmovl (%rax), %eax
+\tmovl foo(%rip), %eax
+\tmovb %sil, %al
+\tmovl %r8d, %eax
+\taddps %xmm8, %xmm0
+\tpushq $1
+\tcqto
+\tcmpq $1, (%eax)
+\tcvtsi2sdq (%eax), %xmm0
+\tmovl foo@GOT(%ebx), %eax
+\taddl $_GLOBAL_OFFSET_TABLE_, %ebx
+\tmovw (%bx), %ax
+\t.code16gcc
+\t.code64
+\t.quad foo
+L
+  if [ -x build/qbe/qbe ]; then
+    qbe_tests i386
+    check "QBE's tests for i386" --arch=i386 "$work"/qbe-i386/*.s
+  fi
+  [ -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ] || return
+  local c o=()
+  for c in tests/pathb-i386/cases/{basic,calls,misc}.c; do
+    for o in "" --regparm=3 -g; do
+      NFCXX_PATHB_AS=qbe-as scripts/pathb-cc.rb --i386 $o --keep="$work/i386$o" -c "$c" -o "$work/i386.o" && [ "$(od -An -tx1 -j4 -N1 "$work/i386.o")" = " 01" ] ||
+        { echo "FAIL i386 driver: $c $o"; fail=1; }
+    done
+  done
+  check "Path B's output for i386" --arch=i386 "$work"/i386*/*.s
+}
+riscv64_tests() {
+  check "riscv64 cases" --arch=riscv64 tests/qbe-as/cases-riscv64/*.s
+  fuzz riscv64
+  check "riscv64 random sources" --arch=riscv64 "$work"/fuzz-riscv64/*/*.s
+  refuses riscv64 <<'L'
+\tfrobnicate a0
+\tadd a0, a1
+\tadd a0, a1, 2048
+\tadd a0, a1, foo
+\tsub a0, a1, 1
+\tslliw a0, a1, 32
+\tlw a0, 2048(a1)
+\tsw a0, foo
+\tlw zero, foo
+\tfadd.d a0, fa0, fa1
+\tfadd.d fa0, fa1, fa2, foo
+\tlui a0, 0x100000
+\tlui a0, %lo(foo)
+\taddi a0, a0, %foo(bar)
+\tlla zero, foo
+\tla a0, foo
+\tc.nop
+\tvadd.vv v1, v2, v3
+\tcsrr a0, mstatus
+\tj 1f
+\t.option rvc
+\tbeqz a0, 8
+\t.byte 1\n\tnop
+\t.byte 1
+\t.uleb128 a-b
+\t.data\n\tnop
+\t.short foo
+\t.set ., 4
+\t.globl .L
+.Lx:\t.size .Lx, foo
+x:\tlui a0, %tprel_hi(x)
+f:\t.cfi_startproc\n\t.cfi_endproc
+\t.file 1 "a.c"\n\t.loc 1 1\n\tnop
+L
+  [ -x build/qbe/qbe ] || return
+  qbe_tests rv64
+  rm -f "$work/qbe-rv64/tls.ssa.s" # refused: %tprel_hi(i)+3 has GNU as add i's own offset twice
+  check "QBE's tests for riscv64" --arch=riscv64 "$work"/qbe-rv64/*.s
+  local run= c=
+  if [ "$host" != riscv64 ]; then
+    c=riscv64-linux-gnu-
+    command -v ${c}gcc > /dev/null && command -v qemu-riscv64 > /dev/null || { echo "qbe-as: no riscv64 program is run (no ${c}gcc or qemu-riscv64)"; return; }
+    run="qemu-riscv64 -L /usr/riscv64-linux-gnu"
+  fi
+  build/qbe/qbe -t rv64 "$work/p.ssa" > "$work/rv.s" && "$bin" --arch=riscv64 -o "$work/rv.o" "$work/rv.s" &&
+    ${c}gcc "$work/rv.o" -o "$work/rv" && [ "$($run "$work/rv")" = "650 81.25" ] && echo "ok riscv64 program" || { echo "FAIL riscv64 program"; fail=1; }
+}
+[ $arm64 = 1 ] && arm64_tests || echo "qbe-as: no GNU as for arm64: that part is skipped"
+[ $riscv64 = 1 ] && riscv64_tests || echo "qbe-as: no GNU as for riscv64: that part is skipped"
+if [ $x86 = 0 ]; then
+  library tests/qbe-as/cases-arm64/*.s
+  [ $fail = 0 ] && echo "qbe-as: ok"
+  exit $fail
+fi
+i386_tests
+
 check cases tests/qbe-as/cases/*.s
 check "without relaxed GOT relocations" --as-opt=-mrelax-relocations=no tests/qbe-as/cases/*.s
 check "--noexecstack" --as-opt=--noexecstack tests/qbe-as/cases/*.s
-mkdir "$work/nops" "$work/qbe" "$work/pathb"
+mkdir "$work/nops" "$work/pathb"
 ruby -e '(4..10).each { |p| File.write("#{ARGV[0]}/#{p}.s", (1...(1 << p)).step(p > 7 ? 3 : 1).map { |n| "\t.p2align #{p}\n\t.skip #{n}, 0x90\n#{"\tret\n" if n % 5 == 0}" }.join + "\t.p2align #{p}\n") }' "$work/nops"
 check paddings "$work"/nops/*.s
-n=${QBE_AS_FUZZ:-1000}; seed=${QBE_AS_SEED:-1}
-seq 0 $((jobs - 1)) | xargs -P "$jobs" -I{} sh -c "scripts/qbe-as-fuzz.rb '$work/fuzz/{}' $(((n + jobs - 1) / jobs)) \$(($seed * 1000 + {}))"
-check "random sources" "$work"/fuzz/*/*.s
+fuzz x86_64
+check "random sources" "$work"/fuzz-x86_64/*/*.s
 
-# what is not certain is refused with status 3 and no object
-refused=0
-while IFS= read -r l; do
-  printf '%b\n' "$l" > "$work/r.s"; rm -f "$work/r.o"
-  "$bin" -o "$work/r.o" "$work/r.s" 2> "$work/r.err"; rc=$?
-  if [ $rc -ne 3 ] || [ -e "$work/r.o" ] || [ ! -s "$work/r.err" ]; then echo "FAIL not refused ($rc): $l"; fail=1; fi
-  refused=$((refused + 1))
-done <<'L'
+refuses x86_64 <<'L'
+\troundss $-128, %xmm7, %xmm7
+\tshldq $-1, %r10, %r15
+\tint $-1
 \t.macro foo\n\tnop\n\t.endm
 \tfrobnicate %eax
 \tmovl %rax, %ecx
@@ -62,26 +318,13 @@ x:\tmovl %fs:x@tpoff, %eax
 \tvcvtpd2ps (%rax), %xmm0
 L
 "$bin" --32 -o "$work/r.o" tests/qbe-as/cases/dwarf.s 2> /dev/null; [ $? -eq 3 ] || { echo "FAIL --32 is not refused"; fail=1; }
-echo "ok refusals: $refused sources"
 
-# the library: the command's objects, from a C host and 8 threads
-if lib=$(ruby scripts/qbe-as.rb --lib) && "${CC:-cc}" -O1 -Wall -o "$work/lib" tests/qbe-as/lib.c -ldl -lpthread; then
-  args=()
-  for s in tests/qbe-as/cases/*.s; do
-    o=$work/lib.$(basename "$s").o
-    "$bin" -o "$o" "$s" && args+=("$s" "$o")
-  done
-  if [ ${#args[@]} -gt 0 ] && "$work/lib" "$lib" "${args[@]}"; then echo "ok library"; else echo "FAIL library"; fail=1; fi
-  [ "$(nm -D --defined-only "$lib" | awk '{print $3}')" = qbe_as_object ] || { echo "FAIL the library exports more than qbe_as_object"; fail=1; }
-else
-  echo "FAIL library: not built"; fail=1
-fi
+encoder
+library tests/qbe-as/cases/*.s
 
 if [ -x build/qbe/qbe ]; then
-  for f in 3rd/qbe/test/*.ssa; do
-    build/qbe/qbe -t amd64_sysv "$f" > "$work/qbe/$(basename "$f").s" 2> /dev/null || rm -f "$work/qbe/$(basename "$f").s"
-  done
-  check "QBE's tests" "$work"/qbe/*.s
+  qbe_tests amd64_sysv
+  check "QBE's tests" "$work"/qbe-amd64_sysv/*.s
 else
   echo "qbe-as: no build/qbe/qbe: QBE's tests and Path B skipped"
 fi
@@ -92,31 +335,26 @@ if [ -x build/qbe/qbe ] && [ -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ]; t
   check "Path B's output" "$work"/pathb/*/*.s
 
   # the driver: the objects are the same with both assemblers, also for a file that falls back
-  cat > "$work/a.cc" <<'C'
-#include <stdexcept>
-#include <string>
-#include <cstdio>
-thread_local int count;
-struct D { ~D() { count++; } };
-int f(int i) { D d; if (i > 2) throw std::runtime_error("big " + std::to_string(i)); return i; }
-int main() {
-  int s = 0;
-  for (int i = 0; i < 5; i++)
-    try { s += f(i); } catch (const std::exception &e) { puts(e.what()); }
-  printf("%d %d %g\n", s, count, s * 1.5);
-}
-C
+  program
   printf 'int f(int x) { __asm__(".macro foo\\nnop\\n.endm\\nfoo"); return x + 1; }\n' > "$work/m.cc"
   for t in a m; do
-    for as in gas qbe-as; do
+    for as in gas qbe-as ""; do
       NFCXX_PATHB_AS=$as scripts/pathb-cc.rb -c "$work/$t.cc" -o "$work/$t.$as.o" || { echo "FAIL $t with NFCXX_PATHB_AS=$as"; fail=1; }
     done
     cmp <(objdump -srd "$work/$t.gas.o" | tail -n +3) <(objdump -srd "$work/$t.qbe-as.o" | tail -n +3) || { echo "FAIL $t: the objects differ"; fail=1; }
+    cmp "$work/$t.qbe-as.o" "$work/$t..o" || { echo "FAIL $t: qbe-as is not the default"; fail=1; }
   done
-  "${CXX:-g++}" "$work/a.qbe-as.o" -o "$work/a" && [ "$("$work/a")" = "$(printf 'big 3\nbig 4\n3 5 4.5')" ] || { echo "FAIL the program"; fail=1; }
+  "${CXX:-g++}" "$work/a.qbe-as.o" -o "$work/a" && [ "$("$work/a")" = "$program_out" ] || { echo "FAIL the program"; fail=1; }
   # file-scope asm is taken too (its text has no NUL)
   printf '__asm__(".globl fs\\nfs: ret\\n");\nvoid fs(void);\nint g(void) { fs(); return 1; }\n' > "$work/fs.c"
   scripts/pathb-cc.rb --keep="$work/fs" -c "$work/fs.c" -o "$work/fs.o" && "$bin" -o "$work/fs2.o" "$work"/fs/*.s || { echo "FAIL file-scope asm"; fail=1; }
+  # the default is this assembler: cc runs for the file that it refuses only
+  mkdir "$work/bin"; printf '#!/bin/sh\necho cc >> "%s/cc.log"\nexec "%s" "$@"\n' "$work" "$(command -v cc)" > "$work/bin/cc"; chmod +x "$work/bin/cc"
+  runs_cc() { rm -f "$work/cc.log"; PATH="$work/bin:$PATH" env "$1" scripts/pathb-cc.rb -c "$2" -o "$work/o.o"; [ -e "$work/cc.log" ]; }
+  runs_cc NFCXX_PATHB_AS= "$work/a.cc" && { echo "FAIL the default runs cc"; fail=1; }
+  runs_cc NFCXX_PATHB_AS=gas "$work/a.cc" || { echo "FAIL NFCXX_PATHB_AS=gas does not run cc"; fail=1; }
+  runs_cc NFCXX_PATHB_AS= "$work/m.cc" || { echo "FAIL a refused file does not go to cc"; fail=1; }
+  driver_builds
   NFCXX_PATHB_AS=other scripts/pathb-cc.rb -c "$work/a.cc" -o "$work/o.o" 2> /dev/null && { echo "FAIL an unknown NFCXX_PATHB_AS is taken"; fail=1; }
   [ $fail = 0 ] && echo "ok driver"
 fi

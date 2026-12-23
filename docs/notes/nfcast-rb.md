@@ -89,10 +89,33 @@ interpreter takes it. Its compiled tier:
   - then, on x86-64 Linux, `qbe-as` (`docs/notes/pathb-qbe-as.md`; `scripts/nfcast-rb-build.rb` builds it) and `ld -shared
     -Bsymbolic`: 7 ms where `cc -shared` takes 18 for a small program (65 KB of assembly), 24 ms for 84 with 1.5 MB. `cc -shared
     -Wl,-Bsymbolic` does both when `qbe-as` is not built or refuses the file, when `CC` is set, with `NFCAST_RB_AS=cc`, and on
-    other hosts. QBE's code is not position-independent; `-Bsymbolic` binds the object's references
+    other hosts (on arm64 Linux `NFCAST_RB_AS` can name a `qbe-as`). QBE's code is not position-independent; `-Bsymbolic` binds the object's references
     to its own functions inside it, so the link accepts the PC-relative references.
 
   The object calls the runtime in the host, which exports it.
+
+  Where the time goes (x86-64, 4-core VM), for `fib` (the program and the runtime's helpers: 65 KB of assembly) and for 300 methods with
+  a block each (17 MB):
+
+  | | `pathb-qbe-emit` | `qbe` | `qbe-as` | `ld` |
+  |---|---|---|---|---|
+  | `fib` | 29 ms | 18 ms | 2.9 ms | 2.3 ms |
+  | 300 methods | 8.4 s | 5.0 s | 0.21 s | 0.014 s |
+
+  `qbe` took twice that before `scripts/setup-qbe.sh` built it with `-O2`. Loading `qbe-as`'s object in the host without `ld` (as qbemir
+  does for inline asm) would save at most the last column, about 1 ms of it `ld`'s own work and the rest starting it, so it is not done.
+- **The text between the stages** (IR text, QBE's IL, assembly) costs about a fifth to a quarter of the compile, so a binary form of all
+  three saves less than that (it is written and read too). Measured with timers in the emitter and in QBE, ms:
+
+  | | `fib` | 300 methods |
+  | --- | ---: | ---: |
+  | IR read by the emitter (tokens, forms) | 6.2 | 1,560 |
+  | IL joined and written (each line's formatting is in the translation, not counted) | 1.4 | 390 |
+  | IL parsed by `qbe` (4.4 and 1,080 before its parser was made faster) | 2.1 | 390 |
+  | assembly printed by `qbe` | 0.5 | 130 |
+  | assembly read by `qbe-as` (at most) | 1.5 | 200 |
+  | text, of the whole | 12 of 45 | 2,700 of 12,700 |
+  | the emitter's translation, QBE's passes | 19 + 10.9 | 6,200 + 3,350 |
 - **The modes** (`NFCAST_RB_TIER`):
   - `background` (the default). A program whose entry is cached runs compiled from its start. Otherwise it starts
     interpreted. After `NFCAST_RB_TIER_AFTER` interpreted calls of module functions (default 2000) it starts the compile

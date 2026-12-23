@@ -174,6 +174,33 @@ if compile && !csrc.empty? && File.file?(csrc) && !obj.empty?
   else
     run!(File.join(ROOT, "scripts", "weak-symbols.rb"), csrc, asmf)
   end
+  # 7. -flto (NFCXX_LTO=1, docs/notes/pathb-lto.md, "The gcc backend"): the object also carries gcc's own intermediate code
+  #    (-ffat-lto-objects), for a link with -flto. gcc's link-time step resolves symbols by what that code declares, so the
+  #    symbols the step above made weak in the assembly must be weak in the C: a second compile, of the C as EDG wrote it
+  #    (its COMDAT functions weak, which the link-time step inlines once it knows which copy the link keeps) with a
+  #    `#pragma weak NAME` for every name that got a .weak directive. That compile's own code is the object's code.
+  if ENV["NFCXX_LTO"] == "1" && !clang && host == "Linux"
+    names = File.binread(asmf).scan(/^\s*\.weak\s+([A-Za-z_.$][\w.$]*)\s*$/).flatten.uniq
+    lsrc = File.join(tmp, "lto.c")
+    File.binwrite(lsrc, names.map { |x| "#pragma weak #{x}\n" }.join + "#line 1 \"#{csrc}\"\n" + File.binread(csrc))
+    lasm = File.join(tmp, "lto.s")
+    lbuild = build.reject { |a| a == "-fno-ipa-ra" || a == "-fno-ipa-stack-alignment" }.map { |a| a == gsrc ? lsrc : (a == asmf ? lasm : a) }
+    if system(*ccbin, *lbuild, "-flto", "-ffat-lto-objects", err: File::NULL)
+      if File.executable?(weak_exe) && ENV["NFCXX_WEAK_SYMBOLS_RB"].to_s.empty? then run!(weak_exe, csrc, lasm)
+      else run!(File.join(ROOT, "scripts", "weak-symbols.rb"), csrc, lasm)
+      end
+      asmf = lasm
+    elsif ENV["NFCXX_LTO_VERBOSE"] == "1"
+      warn("gcc-cc: #{csrc}: -flto: gcc refused the unit with its symbols weak; the object has no intermediate code")
+    end
+  end
   run_and_exit(ENV["NFCXX_AS"] || "as", "-o", obj, asmf)
+end
+# -flto (NFCXX_LTO=1): a link of objects runs gcc's link-time step on the ones that carry its intermediate code (7 above)
+# -fno-lto (NFCXX_LTO=0): the link takes the objects' own code. gcc would otherwise run the step on such objects whatever the
+# link's options are, as its linker plugin finds the intermediate code.
+if !clang && host == "Linux" && (args & %w[-c -S -E]).empty? && args.any? { |a| a.end_with?(".o") }
+  args = [*args, "-flto=auto"] if ENV["NFCXX_LTO"] == "1"
+  args = [*args, "-fno-lto"] if ENV["NFCXX_LTO"] == "0"
 end
 run_and_exit(*ccbin, *args)

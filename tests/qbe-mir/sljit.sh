@@ -3,7 +3,8 @@
 #   - QBE's tests (tests/qbe-mir/run.sh) with --sljit, linked lazily and eagerly, and with QBEMIR_SLJIT_FORCE (every
 #     function of their IL must be sljit's: a refusal is an error);
 #   - an exception thrown below sljit's frames and caught above them (tests/qbe-mir/sljit/eh-host.cpp);
-#   - the kernels of tests/qbe-mir/sljit/kernels.ssa give the same results by sljit and by MIR.
+#   - the kernels of tests/qbe-mir/sljit/kernels.ssa give the same results by sljit and by MIR;
+#   - so does random IL (tests/qbe-mir/sljit/fuzz.rb; QBEMIR_FUZZ: how many programs, 20 by default).
 #   tests/qbe-mir/sljit.sh [--bench] [--cases]     build first: scripts/setup-qbe-mir.sh
 # --bench also prints the measurements of the note: the time to make the code of 100 copies of the kernels (500
 # functions) and the kernels' run times, by sljit and by MIR at levels 0, 1 and 2. --cases also runs Path B's C++
@@ -57,6 +58,20 @@ for fa in "kdot 50" "kmatmul 2" "kcollatz 5" "kfib 20"; do
   b=$("${x[@]}" "$tmp/bench" O2 1 "$d/kernels.ssa" -- $fa | sed 's/.* = \([-0-9]*\) in .*/\1/')
   if [ -n "$a" ] && [ "$a" = "$b" ]; then echo "${fa% *}: $a (sljit and MIR agree)"; else echo "${fa% *}: FAIL (sljit $a, MIR $b)"; fail=1; fi
 done
+
+# random IL (sljit/fuzz.rb) by sljit, by sljit tiered up on the way, and by MIR
+if command -v ruby >/dev/null; then
+  bad=0
+  for n in $(seq 1 "${QBEMIR_FUZZ:-20}"); do
+    ruby "$d/fuzz.rb" "$n" > "$tmp/f.ssa"
+    a=$("${x[@]}" "$qmdir/qbemir-run" --eager -O0 "$tmp/f.ssa" 2>&1)
+    for t in 0 3; do
+      b=$(QBEMIR_TIERUP=$t QBEMIR_SLJIT_FORCE=1 "${x[@]}" "$qmdir/qbemir-run" -O0 --sljit "$tmp/f.ssa" 2>&1)
+      [ -n "$a" ] && [ "$a" = "$b" ] || { echo "random IL: FAIL seed $n (QBEMIR_TIERUP=$t)"; bad=1 fail=1; }
+    done
+  done
+  [ $bad -eq 0 ] && echo "random IL (${QBEMIR_FUZZ:-20} seeds): ok"
+fi
 
 if [[ " $* " == *" --cases "* ]]; then
   for flags in "--sljit" "--sljit --eager"; do

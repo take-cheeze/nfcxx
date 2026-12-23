@@ -1,23 +1,29 @@
 #!/usr/bin/env bash
-# The assembler of qbemir's inline asm (docs/notes/qbe-mir.md, "Inline asm"): tools/qbe-as in process on x86-64, and cc for
-# what it refuses, for QBEMIR_AS=gas and without libqbe-as.so. Each way gives the same result.
-#   tests/qbe-mir/asm.sh                    build first: scripts/setup-qbe-mir.sh
+# The assembler of qbemir's inline asm (docs/notes/qbe-mir.md, "Inline asm"): tools/qbe-as in process on x86-64,
+# aarch64 and riscv64, and cc for what it refuses, for QBEMIR_AS=gas and without libqbe-as.so. Each way gives the same result.
+#   tests/qbe-mir/asm.sh                    build first: scripts/setup-qbe-mir.sh; QBEMIR_ARCH: arch.sh
 set -u
 root=$(cd "$(dirname "$0")/../.." && pwd)
-[ "$(uname -m)" = x86_64 ] || { echo "qbe-mir asm: skipped (x86-64 only)"; exit 0; }
-qm=$root/build/qbe-mir
+. "$root/tests/qbe-mir/arch.sh"
+case $qmarch in
+x86_64) body=('	leal 2(%rdi), %eax' '	addl counter(%rip), %eax' '	ret') ;;
+aarch64) body=('	add w0, w0, #2' '	adrp x1, counter' '	ldr w1, [x1, #:lo12:counter]' '	add w0, w0, w1' '	ret') ;;
+riscv64) body=('	addiw a0, a0, 2' '	lla a1, counter' '	lw a1, 0(a1)' '	addw a0, a0, a1' '	ret') ;;
+*) echo "qbe-mir asm: skipped (x86-64, aarch64 and riscv64 only)"; exit 0 ;;
+esac
+qm=$qmdir
 [ -x "$qm/qbemir-run" ] && [ -f "$qm/libqbe-as.so" ] ||
   { echo "qbe-mir asm: build/qbe-mir/{qbemir-run,libqbe-as.so} is not built (scripts/setup-qbe-mir.sh)" >&2; exit 2; }
 d=$(mktemp -d) ok=0 failed=0
 trap 'rm -rf "$d"' EXIT
 mkdir "$d/bin"
-printf '#!/bin/sh\necho run >> "%s"\nexec %s "$@"\n' "$d/cc.log" "$(command -v cc)" > "$d/bin/cc"
+printf '#!/bin/sh\necho run >> "%s"\nexec %s "$@"\n' "$d/cc.log" "$(command -v ${CC:-cc})" > "$d/bin/cc"
 chmod +x "$d/bin/cc"
 
 il() { # il FILE EXTRA...: main returns 42 through a helper; EXTRA: more lines of its text
   local f=$1; shift
   { echo "# pathb-text $(printf '%s\n' .text '.weak __pathb_asm_t' '.type __pathb_asm_t, @function' __pathb_asm_t: \
-      '	leal 2(%rdi), %eax' '	addl counter(%rip), %eax' '	ret' '.size __pathb_asm_t, .-__pathb_asm_t' "$@" | base64 -w0)"
+      "${body[@]}" '.size __pathb_asm_t, .-__pathb_asm_t' "$@" | base64 -w0)"
     printf '%s\n' 'data $counter = { w 30 }' 'export function w $main() {' '@start' '	%r =w call $__pathb_asm_t(w 10)' '	ret %r' '}'
   } > "$d/$f"
 }
@@ -30,7 +36,7 @@ check() { # check NAME FILE qbe-as|cc [VAR=VALUE...] [-- ARG...]
   while [ $# -gt 0 ] && [ "$1" != -- ]; do vars+=("$1"); shift; done
   [ $# -eq 0 ] || shift
   rm -f "$d/cc.log"
-  log=$(cd "$d" && env -u CC PATH="$d/bin:$PATH" "${vars[@]}" "$run" "$@" "$file" 2>&1); got=$?
+  log=$(cd "$d" && env -u CC PATH="$d/bin:$PATH" "${vars[@]}" ${qmexec[@]+"${qmexec[@]}"} "$run" "$@" "$file" 2>&1); got=$?
   local ran=qbe-as; [ -e "$d/cc.log" ] && ran=cc
   case $log in *"inline asm: $want"*) ;; *) ran="$ran, but says [$log]" ;; esac
   if [ $got = 42 ] && [ "$ran" = "$want" ]; then ok=$((ok+1)); else echo "FAIL $name: status $got, assembled by $ran"; failed=$((failed+1)); fi

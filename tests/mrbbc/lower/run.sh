@@ -38,97 +38,8 @@
 # instead of compiling it: the same IR, the same runtime and the same references (the host executable is built by
 # scripts/nfcast-rb-build.rb with NFCAST_RB_UNHOSTED=1, or taken from NFCAST_RB; QBE is not needed).
 # NAME.want next to a program (lower/NAME.rb or lower/rterr/NAME.rb) is its expected output (for a value program, its stdout;
-# for an uncaught error, its last stderr line after the "file:line: " prefix) instead of the pinned mruby's run. It is for a
-# program the pinned mruby build cannot run: that build has no send, public_send or instance_variable_get (mruby-metaprog
-# is not in its gem set). Each .want is the pinned run of the same file with send and public_send rewritten to __send__ (the
-# same result for a public method; send_splat, the splat forms, too), checked by hand where the rewrite does not apply. Two more kinds: a program whose
-# value the runtime takes from CRuby where mruby differs or lacks the method (int_invert_big, each_object, to_enum_splat, sclass_ivar, sclass_body_vars, kernel_hash, format_keywords, lambda_block_return, send_own_method, global_aliases, hash_eql_keys, attr_const_names, key_error_class, exception_unraised_backtrace, array_min_by_count, splat_set, regexp_u_flag, ary_splice, format_more,
-# float_to_s, module_function_mode, def_table_runs, def_rom_chain, builtins_qbe, sym_block_more, struct_inspect, pack_hex, respond_b, allocate_class, global_variables_defined, setmcnst_colon3, respond_object_methods, object_inspect_default, remove_const_value, visibility_method_defined, cmp_float_array, range_string, range_generic, module_eval_any_receiver, math_fns, math_two_args, regexp_match_at, sort_by_arrays,
-# bool_ops_struct_keys, regex_block_forms, ary_fill, int_bitref, complex_ops, complex_palette, int_shift_floor, obj_opsend
-# (its `1 + n` with an object whose coerce returns an N: CRuby's N, where the pinned mruby raises TypeError): CRuby's value;
-# regex_block_forms is CRuby's run, whose $+ is the last group that matched; the pinned mruby has no Integer#[] and no
-# Complex, its fill runs out of memory on a Range past the end, and its >> of a negative Bignum truncates toward zero; rterr/transpose_size, rterr/tr_range, rterr/fill_range and rterr/complex_not_real:
-# CRuby's error, which mruby gives without the sizes or does not raise or have),
-# a String inspect with a \xNN escape (CRuby's upper-case hex, otherwise the pinned mruby's run), and the Method objects
-# (method_objects, method_objects_eq, rterr/method_undefined, rterr/method_arity, rterr/method_singleton_arity: CRuby's
-# run, as the pinned build has no mruby-method gem; the NameError message is mruby-method's too). The closed world's own
-# answers have a .want too: require_noop (a require is a no-op giving false), rterr/require_type, rterr/kernel_eval and
-# rterr/kernel_eval_type (eval raises NotImplementedError; its TypeError is CRuby's), rterr/class_eval_string_self (a self
-# call's class_eval of a String raises the same), rterr/file_binread_unhosted and rterr/process_unhosted
-# (host I/O and child processes without the libuv runtime); optcarrot_core_more is CRuby's run (the pinned build has no Integer#[], String#sum or
-# Hash#compare_by_identity). The case-mapping options (str_case_options and rterr/str_case_option_*: the pinned mruby's
-# case mappings take no option) are CRuby's run and errors; rterr/str_case_option_unmapped is the closed world's
-# NotImplementedError for a non-ASCII character it does not map, and rterr/str_case_option_frozen has the runtime's (mruby's)
-# FrozenError text. fstring_literal_site and fstring_literal_compare are CRuby's runs (the pinned mruby ignores
-# `# frozen_string_literal: true`; the runtime makes one frozen String per literal site, as CRuby does), and rterr/str_slice_after_mutation is the closed world's
-# NotImplementedError for String#[start, length] of a non-ASCII String.
-# time_utc_fields, time_strftime, time_arith, time_errors, time_local_invariants and rterr/time_* are CRuby's values and
-# errors (the pinned mruby build has no Time; the runtime's is CRuby 4.0's); time_local_invariants prints only what holds in every TZ, so it passes whatever the TZ of the run.
-# meta_alias_string_kept is CRuby's value (the pinned mruby has no private_class_method).
-# ssa_build_runtime is CRuby's value (the pinned mruby's unpack("m0") is not strict, and its 2**70 is not an Integer).
-# stop_iteration_bare and rescue_ensure_reraise are CRuby's result: the pinned mruby turns a bare raise in a rescue into
-# RuntimeError. class_body_defined is CRuby's value: the pinned mruby's parser has no defined? of a constant.
-# def_table_rows_changed is CRuby's run (the pinned mruby has no mruby-metaprog or mruby-method).
-# private_constant, const_rom_chain, const_rom_objects, const_rom_strings, scoped_const_cache and rterr/private_constant_* are CRuby's run and errors (the pinned mruby has no private_constant);
-# rterr/sclass_protected_call is the runtime's NoMethodError in mruby's wording (the pinned mruby does not check the
-# visibility of a singleton method).
-# sdef_send_cache is CRuby's run (the pinned mruby has no singleton_class).
-# scoped_included_class is CRuby's run (mruby does not find a nested class of an included module through A::Name).
-# visibility_protected_inside is mruby 4.1's and CRuby's value: a protected method is callable with an explicit receiver
-# from a self that is a kind of its owner (the pinned mruby 4.0 refuses it).
-# enum_multi_values and rterr/enum_multi_lambda are CRuby's run and error (mruby yields an each_with_index Enumerator's pair as
-# two values to select and find too); proc_arity is CRuby's run (the pinned mruby lists a proc's required parameters as
-# req and has no Method#parameters).
-# class_block_return, rterr/class_block_return and hashcat_to_hash are CRuby's run: the pinned mruby ends a class body at a
-# return in its block (CRuby raises LocalJumpError) and does not convert `**obj` with to_hash.
-# define_method_super, define_method_block_param, define_method_yield, define_method_break, rterr/define_method_zsuper,
-# class_new_block, struct_new_block and singleton_class_alias are CRuby's run and error: the pinned mruby has no
-# define_singleton_method, Struct or singleton_class, passes no block to a define_method body's super, has no zsuper error,
-# differs on block_given? and yield in a define_method body made in a method, and ignores a bare private in a Class.new block.
-# data_define, module_new_block and class_eval_block are CRuby's run: the pinned mruby has no Data, ignores a bare private or
-# module_function in a block, and has no class_exec. instance_exec_block, to_enum_each, setconst_block and
-# singleton_class_calls are CRuby's run too: the pinned mruby has no instance_exec, class_exec or singleton_class, and its
-# Enumerator is not lowered (to_enum's each gives the method's value in both). instance_exec_kw and rterr/instance_exec_kw_arity
-# are CRuby's run and error too (instance_exec with keyword arguments), and so are singleton_class_prepend and
-# rterr/singleton_class_prepend_class (the pinned mruby has no singleton_class).
-# rterr/class_prepend_included is the closed world's NotImplementedError (a module prepended that the ancestors already
-# have), and rterr/file_stat_unhosted the host's (File.stat without the libuv runtime).
-# core_forms_more, rterr/ary_sample_negative and rterr/cvar_get_bad_name are CRuby's run and errors (the pinned mruby has no
-# Array#sample or class_variable_get, and its rand(2.5) is a Float where CRuby's Kernel#rand truncates the limit).
-# rescue_around_ensure and rescue_around_ensure_block are CRuby's run: the pinned mruby's $! is nil in a rescue clause whose
-# error passed through an ensure clause, and a `next` that an ensure inside a rescue in a while loop holds ends its method with
-# nil there (the rest of their values is the pinned mruby's too). sclass_class is CRuby's run: the
-# pinned mruby has no Module#name (CRuby names a class of a singleton class "#<Class:0x...>::Name"; the test normalizes the address).
-# file_path_methods and rterr/file_join_type, rterr/file_join_recursive, rterr/file_dirname_level and
-# rterr/file_exists_removed are CRuby's value and errors (the pinned mruby has no File; the .want of an error message with a
-# colon holds what follows its last ": ", as the comparison takes it); rterr/dir_glob_unhosted is the closed world's
-# NotImplementedError (Dir needs the libuv runtime; tests/bc2cpp/mrbbc_uv.rb runs it hosted).
-# clamp_values and rterr/clamp_* are CRuby's run and errors (the pinned mruby has no clamp); truncate_digits,
-# keep_if_select_bang and exception_backtrace are CRuby's value (the pinned mruby's Float#truncate(2) of 0.29 is 0.28, its
-# select! keeps the rejected elements when the block breaks, and its Exception#exception clone has no backtrace).
-# catch_throw, exception_cause, reflect_cvar_methods, caller_locations, random_seeded, random_props, lazy_chains and
-# rterr/throw_uncaught, rterr/raise_cause_*, rterr/cvar_get_*, rterr/const_set_name, rterr/remove_ivar_missing,
-# rterr/caller_negative, rterr/random_rand_zero, rterr/sample_negative and rterr/lazy_take_negative are CRuby's run and
-# errors: the pinned mruby has no catch, no Exception#cause, no mruby-metaprog, no caller, another generator than CRuby's
-# MT19937 (random_seeded compares CRuby's seeded numbers; random_props only properties of unseeded ones) and no lazy;
-# exception_cause and caller_locations print only properties that hold for CRuby's locations and the runtime's stand-in.
-# uri_parse, uri_classes, uri_errors, uri_setters, uri_merge, uri_www_form and rterr/uri_invalid, rterr/uri_component and
-# rterr/uri_relative_merge are CRuby's run and errors (CRuby's uri library; the pinned mruby has no URI); rterr/uri_ftp is
-# the closed world's NotImplementedError for a URI of the ftp scheme.
-# set_core, set_enum, mutex_monitor, eql_hash_keys, rterr/set_* and rterr/mutex_* are CRuby 4.0's run and errors (the
-# pinned mruby has no Set, Mutex or Monitor, and its uniq and intersect? compare with ==); send0_more_preds is CRuby's
-# value ([1].intersect?([1.0]) is false: CRuby compares by hash and eql?, the pinned mruby's by ==).
-# set_time is CRuby's run (Times in a Set, uniq and Hash keys: equal instants hash and compare alike).
-# str_affix_splat, kernel_conv_exception, respond_to_self, kernel_putc, rterr/str_squeeze_type, rterr/str_codepoints_invalid
-# and rterr/kernel_putc_type are CRuby's run and errors (the pinned mruby has no Symbol#end_with? or exception: keyword,
-# squeezes bytes, not characters, gives -1 for a broken byte of codepoints, writes a Symbol's first character with putc, and
-# words its TypeError differently); refl_inherit, refl_main, refl_respond_to,
-# visibility_attr and visibility_default are CRuby's value too: respond_to? without include_all is false for a private
-# method (the pinned mruby counts it).
-# obj_noescape_meta is CRuby's value (the pinned mruby has no send, public_send or instance_variable_get/set).
-# string_new_binary is CRuby's value (String.new's ASCII-8BIT result and its encoding: and capacity: keywords).
-# string_index_utf8_each_line is CRuby's value, printed as the driver prints bytes (the pinned mruby counts bytes).
-# string_slice_bang_utf8 is CRuby's value, printed as the driver prints bytes (the pinned mruby counts bytes).
+# for an uncaught error, its last stderr line after the "file:line: " prefix) instead of the pinned mruby's run: for a program
+# that mruby cannot run or answers differently. WANT.md, next to this script, says why each one has it.
 # NAME.flags next to a program holds more mrbbc_lower options for it (prune_uncalled*: --prune-uncalled);
 # MRBBC_LOWER_FLAGS=--prune-uncalled checks that pruning changes no program's result.
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.
@@ -948,6 +859,28 @@ RUBY
       fail=1
     fi
   done
+fi
+
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ untyped_natives_overload == $MRBBC_LOWER_ONLY ]]; then
+  cat > "$work/untyped_natives_overload.txt" <<'EOF'
+Bmp	fill_rect	bmp_fill_rect_2	2	public	-
+Bmp	fill_rect	bmp_fill_rect_5	5	public	-
+EOF
+  cat > "$work/untyped_natives_overload.rb" <<'RUBY'
+class Bmp
+end
+def go(b)
+  b.fill_rect(1, 2)
+  b.fill_rect(1, 2, 3, 4, 5)
+end
+go(Bmp.new)
+RUBY
+  mrbc -o "$work/untyped_natives_overload.rite" "$work/untyped_natives_overload.rb" > /dev/null 2>&1
+  ir=$("$work/lower" --value="$VALUE" --native-method=fill_rect --untyped-natives="$work/untyped_natives_overload.txt" "$work/untyped_natives_overload.rite" 2> /dev/null)
+  if ! printf '%s\n' "$ir" | grep -q 'nfcx_shim_bmp_fill_rect_2' || ! printf '%s\n' "$ir" | grep -q 'nfcx_shim_bmp_fill_rect_5'; then
+    echo "FAIL untyped_natives_overload: expected both nfcx_shim_bmp_fill_rect_2 and nfcx_shim_bmp_fill_rect_5"
+    fail=1
+  fi
 fi
 
 # A constant the program assigns (M2 = M) named as an ancestor (include M2, class K2 < B) makes the ancestors unknown: the

@@ -247,7 +247,7 @@ used for preprocessing, dependency files, assembling and linking (default `cc`).
   otherwise: `tests/pathb-debug/run.sh`), `-W*` (including `-Werror`), `-w`, `-pipe`, `-v` with other arguments,
   `-m64`, `-march=`, `-mtune=`, other `-m<feature>` x86 options, and an allow list of `-f` options that cannot
   change what the program means here (`-fPIC`, `-fvisibility=`, `-fno-strict-aliasing`, `-fwrapv`,
-  `-fno-common`, `-fstack-protector*`, `-f(no-)omit-frame-pointer`, `-ffunction-sections`, `-flto`, ...; the full
+  `-fno-common`, `-fstack-protector*`, `-f(no-)omit-frame-pointer`, `-ffunction-sections`, ...; the full
   list is `fok` in `nfcc`). The gcc backend always adds `-fwrapv -fno-strict-aliasing`, as `nfcxx` does.
 - **Rejected with `nfcc: error: ...`, nothing written:** `-m32`/`-mx32`, `-fsanitize*`, `-fopenmp`,
   `-fprofile*`, `--coverage`, `-ffast-math` and friends, `-funsigned-char`, `-fshort-enums`, `-ftrapv`, other
