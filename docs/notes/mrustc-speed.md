@@ -565,3 +565,9 @@ After: the same trace shows three edits at 210, 230 and 284 ms (the last with a 
 78 ms, the worker 63 to 83 ms, `as` 8 to 11 ms and the link 40 to 50 ms. End to end the medians of ten edits moved
 within the noise (273 to 282 ms against 272 to 284 ms), since the frontend's time varies by more than what was removed.
 
+One frontend switch is left as it is. `MRUSTC_MIR_CHECK=none` turns off the validation mrustc runs on each function
+after its optimiser (its default is `final`): the dump is the same and the frontend takes 67 to 69 ms against 73 to
+77 ms (25 runs each, three times alternated). The check is mrustc's guard against its own optimiser, so with it off a
+bug there is a wrong program where it was a failed build; the driver does not set it. A build with it set gets its own
+snapshot image (265 MB each; the key is every `MRUSTC_` variable), and a first run under a new value rebuilds the image.
+
