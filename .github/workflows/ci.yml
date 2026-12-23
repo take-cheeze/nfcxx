@@ -557,6 +557,7 @@ jobs:
             - "tests/lua54bc/runtime/**"
             - "bc2cpp/tools/script_world/reference_ruby.rb"
             - "bc2cpp/tools/bc2cpp/backend.rb"
+            - "bc2cpp/tools/bc2cpp/formats.rb"
             - "Gemfile"
             - "Gemfile.lock"
             - "scripts/pathb-qbe-emit.rb"

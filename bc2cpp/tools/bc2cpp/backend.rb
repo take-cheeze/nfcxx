@@ -4,22 +4,16 @@ require 'fileutils'
 require 'open3'
 require 'optparse'
 require 'rbconfig'
+require_relative 'formats'
 
 module Bc2cppBackend
   class Error < StandardError; end
 
   ROOT = File.expand_path('../../..', __dir__).freeze
-  CPP_INPUTS = %w[BC2CPP_BUILD_GEMS NATIVE_SRCS FOREIGN_RUBY_SRCS BC2CPP_LINKED_NATIVE_SRCS BC2CPP_LINKED_RUBY_SRCS
-                  ONLY_OWNERS OTHER_OWNERS BC2CPP_TYPE_FACTS].freeze
   C_EMITTER = File.join(ROOT, 'scripts/pathb-c-emit.rb').freeze
-  FORMATS = {
-    'ruby' => '.rb', 'rite' => '.mrb', 'lua54' => '.luac', 'squirrel' => '.cnut',
-    'mpy' => '.mpy', 'quickjs' => '.qjsbc', 'yarv' => '.yarb'
-  }.freeze
-  LOWERERS = {
-    'lua54' => 'lua54_lower', 'squirrel' => 'sq_lower',
-    'mpy' => 'mpy_lower', 'quickjs' => 'qjs_lower', 'yarv' => 'yarvbc_lower'
-  }.freeze
+  CPP_INPUTS = Bc2cppFormats::CPP_INPUTS
+  FORMATS = Bc2cppFormats::FORMATS
+  LOWERERS = Bc2cppFormats::LOWERERS
 
   module_function
 
