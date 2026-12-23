@@ -125,3 +125,7 @@ arity_error_messages, define_method_static, send_ic_counts and rterr/new_optiona
 exception_object_message and rterr/exception_object_message are CRuby's run.
 arity_error_keywords and rterr/arity_required_keywords are CRuby's run (the pinned mruby's arity error names the required count only).
 missing_keywords and rterr/kw_missing_all are CRuby's run (the pinned mruby names the first missing keyword only, without the colon).
+alias_builtin_redefined is CRuby's run.
+attr_explicit_receiver is CRuby's run.
+metadef_receiver is CRuby's run.
+alias_builtin_zero and rterr/visibility_type, visibility_type_nil, visibility_type_module and visibility_type_true are CRuby's run (the pinned mruby's TypeError of a visibility name is `wrong argument type Integer (expected Symbol)`).

@@ -3463,7 +3463,10 @@ leaves the mode unimplemented) and `private_class_method` (at least one name), i
 or a block (only a bare `module_function`, which sets a body's mode, is refused outside the main program and class bodies). The
 declarations use the runtime's method tables directly (`alias_method` copies the visible definition, `module_function` only
 runs on a module and copies each named instance method to a singleton one, `private_class_method` privatizes each named
-class method in place; the rest of the lookup stays the program's). The one- and two-argument String builtins, the no-argument ones and `method_defined?`/`const_defined?` also
+class method in place; the rest of the lookup stays the program's). A name is a Symbol or a String, for `module_function`
+too (CRuby's; the pinned mruby takes Symbols only). `K.private_class_method(names)` of an explicit receiver, a literal send
+of it and `M.send(:module_function, names)` are the same declarations on the receiver (`metadef_receiver.rb`; a
+`public_send` of `module_function`, private in CRuby, stays refused). The one- and two-argument String builtins, the no-argument ones and `method_defined?`/`const_defined?` also
 answer dynamic `send` calls of a literal name; `instance_method` and `singleton_class` are refused (singleton objects are
 not lowered yet). `define_method`, `define_singleton_method` and `proc` are in "define_method and proc" below.
 
@@ -3540,7 +3543,10 @@ using the original method name; the invocation's root frame records that context
 A missing source raises NameError. An alias of a builtin the program does not define runs the builtin by its name on the
 receiver, with the arguments of the call: any builtin of no argument or of one that a send of a run-time name finds
 (`mrbbc_send_zero_dyn`, `mrbbc_send1_dyn`), and of two `respond_to?`, `fetch`, `[]`/`slice`, `start_with?` and
-`end_with?`; another builtin or count raises NotImplementedError when called (`alias_builtin_arity.rb`). `alias` (the ALIAS opcode) outside the
+`end_with?`; another builtin or count raises NotImplementedError when called (`alias_builtin_arity.rb`). The alias keeps
+the builtin when the program then defines the old name (`alias old_to_s to_s; def to_s; old_to_s; end`): while it runs, the
+runtime's lookups of the program's method of that name on that receiver find none (`alias_skips`), and an alias of such an
+alias is one too (`alias_builtin_redefined.rb`). `alias` (the ALIAS opcode) outside the
 main program or a class/module body remains unsupported; `alias_method` of two literal names is lowered in methods and blocks
 too (`alias_method_block.rb`), and one of a computed name lets the send family look up names the program does not define. `alias_*.rb` covers these construction steps.
 
@@ -3942,7 +3948,11 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   accessor of the name exists; `send` of a name value tries the accessors last (`mrbbc_dyn_attr_find`). A program without
   such a call keeps the closed world: those calls stay refused. The calls the lowering runs as builtins never look at the
   program's methods, so their names (`mrbbc_dyn_shadow`) are refused at run time for a run-time accessor
-  (NotImplementedError when the attr_* runs). Other forms (`define_method`, a run-time accessor of a `class << obj` body, a
+  (NotImplementedError when the attr_* runs). An attr_* of an explicit receiver (`K.attr_reader(:a)`, `mrbbc_mod_op`) and a
+  literal send of one (`K.send(:attr_reader, :a)`) are run-time accessors too. The accessor's method and its instance
+  variable are names of run-time values, so under `--no-sym-names` a program with one keeps every symbol's string, and a
+  program that calls `instance_variables` keeps its instance variables' (`keep_runtime_names`;
+  `attr_explicit_receiver.rb`). Other forms (`define_method`, a run-time accessor of a `class << obj` body, a
   reader called with arguments) are refused.
 - `EXEC a b`: runs class body b with self R[a] and R[a] = its value (`mrb_k<N>`, called directly: the child is static).
 - `TDEF` in a class body defines the method on that class (`mrbbc_def_in` with self), at the top level on Object
