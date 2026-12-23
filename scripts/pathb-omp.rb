@@ -11,7 +11,8 @@
 # GOMP_target_ext without anything mapped, which runs fn on the host. fn is NAME._omp_fn.N, a static function of the unit. data is
 # an object in the frame of the function around the construct (libgomp copies a task's): the address of each shared variable the
 # code uses (MODE shared), the value of each one it gets a copy of (copy; refcopy: of what a reference refers to, whose type, size and
-# alignment follow the name; object: a class with a copy constructor, made by the function that follows the name), and the ids defined outside.
+# alignment follow the name; object: a class with a copy constructor, made by the function that
+# follows the name; refobject: both), and the ids defined outside.
 #
 # A slot only the code uses moves to the new function. An unnamed temporary used on both sides is copied; a named slot that is
 # used on both sides and is not in the outer list would be a wrong copy, so it is refused.
@@ -333,10 +334,12 @@ module PathbOmp
           fields << [a, :range, slots.fetch(a)[2], 16, 8]
         elsif v && v[2] == "refcopy"
           fields << [a, :ref, v[7], v[8].to_i, v[9].to_i, v[3]]
+        elsif v && v[2] == "refobject"
+          fields << [a, :refobject, v[8], v[9].to_i, v[10].to_i, [v[3], v[7]]]
         elsif v && v[2] == "object"
           fields << [a, :object, v[3], v[4].to_i, v[5].to_i, v[7]]
         elsif v && v[2] != "shared"
-          return refuse("the construct takes a copy of `#{v[6].delete('"')}`, whose class has a constructor, destructor or copy operation of its own") if v[2] == "nocopy"
+          return refuse("the construct takes a copy of `#{v[6].delete('"')}`, whose class has a constructor, destructor or copy operation of its own: name it in `firstprivate` or `shared`") if v[2] == "nocopy"
           fields << [a, :copy, v[3], v[4].to_i, v[5].to_i]
         elsif a.start_with?("@") then next
         elsif a.start_with?("%")
@@ -386,6 +389,16 @@ module PathbOmp
           n.slots << ["slot", "\"#{object}\"", t, size.to_s, align.to_s] << ["slot", local.delete_prefix("$"), ref, "8", "8"]
           entry << ["copy", size.to_s, "$\"#{object}\"", p2, align.to_s] << ["store", ref, local, "$\"#{object}\""]
           map[a] = local if local != a
+        elsif how == :refobject     # the same for what a reference refers to: the task has a reference to its copy
+          before.pop
+          from, p2 = id, id
+          before << ["let", from, ref[0], ["load", ref[0], a]]
+          entry << ["let", p2, ["ptr", t], ["offset", arg, off.to_s]]
+          local = a.start_with?("$") ? a : "$\"omp.copy.#{p2.delete('%')}.ref\""
+          n.slots << ["slot", local.delete_prefix("$"), ref[0], "8", "8"]
+          entry << ["store", ref[0], local, p2]
+          map[a] = local if local != a
+          objects << [off, t, ref[1], from]
         elsif how == :object     # libgomp's copy function makes it, from the address that is there before (copy_fn)
           before.pop
           p2 = id
@@ -546,6 +559,8 @@ module PathbOmp
   end
 
   def unit(text)
+    # a directive of the file, not of a function: nothing after this would look at it
+    raise BadIR, $1 if text =~ /^\(unsupported openmp "((?:[^"\\]|\\.)*)"\)/
     return text unless text.include?("(omp-directive)")
     # one top-level form starts at the start of a line
     parts = text.split(/^(?=\()/)

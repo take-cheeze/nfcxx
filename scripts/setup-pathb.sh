@@ -131,7 +131,7 @@ edit.call("statements.c", [
   [%(#include "func_def.h"\n), %(#include "func_def.h"\n#define NFCXX_OMP_STATEMENTS 1\n#{inc}), 1],
   ["cannot_bind_to_curr_construct();", "nfcxx_omp_bind_stand_alone(TRUE);", 6],
   [/^        \(void\)select_curr_construct_pragmas\(\/\*add_to_list=\*\/FALSE\);\n(?=        if \(struct_stmt_stack_top)/,
-   "        (void)select_curr_construct_pragmas(/*add_to_list=*/FALSE);\n        nfcxx_omp_bind_stand_alone(FALSE);\n", 1],
+   "        (void)select_curr_construct_pragmas(/*add_to_list=*/FALSE);\n        nfcxx_omp_skip_reduction();\n        nfcxx_omp_bind_stand_alone(FALSE);\n", 1],
   # the expressions of a statement's directives are scanned before it
   ["  struct_stmt_stack_top().fallthrough_statement = NULL;\n  switch(curr_token) {\n",
    "  nfcxx_omp_prepare();\n  struct_stmt_stack_top().fallthrough_statement = NULL;\n  switch(curr_token) {\n", 1]])
@@ -140,7 +140,7 @@ edit.call("decls.c", [
   [%(#include "ms_attrib.h"\n), %(#include "ms_attrib.h"\n#{inc}), 1],
   ["  } else {\n    scan_namespace_declaration_list(/*is_top_level=*/TRUE);\n",
    "  } else {\n    if (nfcxx_openmp_on() && !C_mode())\n" \
-   "      insert_string_into_token_stream(nfcxx_omp_prelude(cpp11_mode ? \"noexcept\" : \"throw()\"), /*insert_after=*/FALSE, /*p_expand_macros=*/FALSE,\n" \
+   "      insert_string_into_token_stream(nfcxx_omp_prelude(cpp11_mode), /*insert_after=*/FALSE, /*p_expand_macros=*/FALSE,\n" \
    "                                      /*suspend_caching=*/TRUE, pos_curr_token);\n" \
    "    scan_namespace_declaration_list(/*is_top_level=*/TRUE);\n", 1]])
 RB

@@ -9794,6 +9794,7 @@ static void ir_function(a_routine_ptr rout)
   if (ir_intr_only(rout) ? !ir_intr_draining : rout->suppress_inline_body && rout->definition_for_inlining_only) return;
   scope = scope_for_routine(rout);
   if (scope == NULL || scope->assoc_block == NULL) return;
+  ir_omp_hids = NULL;                /* the clauses of the function before */
 
   fn_type = skip_typerefs(rout->type);
   ret = fn_type->variant.routine.return_type;
