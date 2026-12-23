@@ -103,7 +103,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/poly-rb
-          key: nfcpoly-rb-${{ runner.os }}-${{ hashFiles('scripts/setup-poly-rb.sh', 'scripts/setup-poly-rb.rb', 'bc2cpp/tools/script_world/mrbbc_runtime_cache.rb', 'tests/mrbbc/runtime/*.c', 'tests/mrbbc/runtime/*.h', 'tests/mrbbc/runtime/*.inc', 'tests/mrbbc/runtime/naraku.sh', 'lib/ast/rb/**', 'tools/mrbbc/**') }}-${{ steps.key.outputs.host }}
+          key: nfcpoly-rb-${{ runner.os }}-${{ hashFiles('scripts/setup-poly-rb.sh', 'scripts/setup-poly-rb.rb', 'bc2cpp/tools/script_world/mrbbc_runtime_cache.rb', 'tests/mrbbc/runtime/*.c', 'tests/mrbbc/runtime/*.h', 'tests/mrbbc/runtime/*.inc', 'tests/mrbbc/runtime/naraku.sh', 'lib/ast/rb/**', 'tools/mrbbc/**', 'tools/common/pathb_text.hpp') }}-${{ steps.key.outputs.host }}
 
       # The Go library (scripts/setup-poly-go.sh: yaegi in a cgo library, built by the host's Go and gcc, shared by both back ends).
       - name: Restore the nfcpoly Go library
@@ -124,7 +124,7 @@ jobs:
             build/sqlite/src
             build/sqlvm/src
             build/sqlvm/${{ matrix.backend }}
-          key: sqlvm-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/setup-sqlvm.sh', 'scripts/setup-sqlite.sh', 'scripts/setup-sqlite.rb', 'lib/ast/nfcast_sqlvm_shim.c', 'lib/ast/nfcast_sqlvm_shim.h', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/pathb-*', 'nfcc', 'be/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
+          key: sqlvm-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/setup-sqlvm.sh', 'scripts/setup-sqlite.sh', 'scripts/setup-sqlite.rb', 'lib/ast/nfcast_sqlvm_shim.c', 'lib/ast/nfcast_sqlvm_shim.h', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/pathb-*', 'nfcc', 'be/**', 'tools/qbe-as/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
 
       # actions/cache restores files with the modification times they were saved with (GNU tar keeps them), which are older
       # than the checkout just made, and the setup scripts rebuild an output that is not newer than its inputs. The key already
@@ -174,7 +174,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/test-bin
-          key: test-bin-${{ matrix.group || matrix.suite }}-${{ runner.os }}-${{ matrix.backend }}-${{ matrix.suite == 'poly' && hashFiles('lib/poly/**', 'lib/ast/**', 'tests/poly/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'tests/mrbbc/runtime/mruby_compat/**', 'tests/mrbbc/runtime/mrbrt.h', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') || hashFiles('lib/uop/**', 'lib/poly/**', 'lib/ast/rb/nfcast_rb_capi.h', 'tests/uop/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'tests/mrbbc/runtime/mruby_compat/**', 'tests/mrbbc/runtime/mrbrt.h', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}-${{ steps.key.outputs.go }}
+          key: test-bin-${{ matrix.group || matrix.suite }}-${{ runner.os }}-${{ matrix.backend }}-${{ matrix.suite == 'poly' && hashFiles('lib/poly/**', 'lib/ast/**', 'tests/poly/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'tests/mrbbc/runtime/mruby_compat/**', 'tests/mrbbc/runtime/mrbrt.h', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'tools/qbe-as/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') || hashFiles('lib/uop/**', 'lib/poly/**', 'lib/ast/rb/nfcast_rb_capi.h', 'tests/uop/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'tests/mrbbc/runtime/mruby_compat/**', 'tests/mrbbc/runtime/mrbrt.h', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'tools/qbe-as/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}-${{ steps.key.outputs.go }}
 
       - name: Restore the AST front end
         if: matrix.ffi
@@ -550,6 +550,7 @@ jobs:
             - ".github/workflows/ci.yml"
             mrbbc:
             - "tools/mrbbc/**"
+            - "tools/common/pathb_text.hpp"
             - "tests/mrbbc/**"
             - "bc2cpp/tools/mrbc_rb/**"
             - "tools/mmtk-mrbbc/**"
@@ -558,6 +559,7 @@ jobs:
             - "tests/lua54bc/runtime/**"
             - "bc2cpp/tools/script_world/reference_ruby.rb"
             - "bc2cpp/tools/bc2cpp/backend.rb"
+            - "bc2cpp/tools/bc2cpp/formats.rb"
             - "Gemfile"
             - "Gemfile.lock"
             - "scripts/pathb-qbe-emit.rb"
@@ -596,6 +598,7 @@ jobs:
             - "scripts/bc2cpp"
             - "scripts/setup-slot-bytecode.sh"
             - "tools/common/stack_slots.*"
+            - "tools/common/pathb_text.hpp"
             - "tools/lua54bc/**"
             - "tools/squirrelbc/**"
             - "tools/mpy/**"
@@ -1209,7 +1212,7 @@ jobs:
           path: |
             build/mrbbc/mrbbc_lower
             build/mrbbc/mrbbc_lower.stamp
-          key: mrbbc-lower-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/mrbbc/*', 'scripts/setup-mrbbc.sh') }}
+          key: mrbbc-lower-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/mrbbc/*', 'tools/common/pathb_text.hpp', 'scripts/setup-mrbbc.sh') }}
 
       - name: Restore Naraku
         uses: actions/cache@v6

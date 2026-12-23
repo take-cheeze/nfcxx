@@ -405,6 +405,13 @@ EOC
         if [ "$s10" = "0 0,0 0,134 1,134 1," ] && [ ! -s "$tmp/smash.err" ]; then ok "pathb ($route): $o stops an overflow"
         else bad "pathb ($route): $o stops an overflow" "$s10 $(head -3 "$tmp/smash.err")"; fi
       done
+      # -flto compiles the units again at the link: the guard must be in that code too
+      printf 'extern "C" void fill(char *, int);\nvoid other(char *p, int n) { fill(p, n); }\n' > "$tmp/src/smash2.cpp"; rm -f "$tmp/smash" "$tmp/smash.o" "$tmp/smash2.o"
+      "${r10[@]}" -flto -fstack-protector-strong -c "$tmp/src/smash.cpp" -o "$tmp/smash.o" && "${r10[@]}" -flto -fstack-protector-strong -c "$tmp/src/smash2.cpp" -o "$tmp/smash2.o" &&
+        "${r10[@]}" -flto "$tmp/smash.o" "$tmp/smash2.o" "$tmp/fill.o" -o "$tmp/smash"
+      e10=$( { "$tmp/smash" 40; } 2>&1 ); s10=$?
+      if [ $s10 = 134 ] && grep -q "stack smashing" <<<"$e10"; then ok "pathb ($route): -flto keeps the stack protector"
+      else bad "pathb ($route): -flto keeps the stack protector" "status $s10: $e10"; fi
       "${r10[@]}" -fstack-protector-all -fno-stack-protector -c "$tmp/src/smash.cpp" -o "$tmp/smash.o"
       if nm "$tmp/smash.o" | grep -q __stack_chk_fail; then bad "pathb ($route): -fno-stack-protector last" "guarded"; else ok "pathb ($route): -fno-stack-protector last"; fi
     fi

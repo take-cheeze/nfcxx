@@ -182,7 +182,7 @@ def pathb_lines
   ["backend: pathb",
    File.file?(cpfe) ? sha_line(File.binread(cpfe)) : "missing #{cpfe}",
    sha_line(concat_files(regular_files_directly_in(base)))] +
-    (env_value("NFCXX_PATHB_AS", "") == "qbe-as" ? [sha_line(concat_files(regular_files_under(File.join(ROOT, "tools/qbe-as"))))] : [])
+    (env_value("NFCXX_PATHB_AS", "") != "gas" ? [sha_line(concat_files(regular_files_under(File.join(ROOT, "tools/qbe-as"))))] : [])
 end
 
 # cache_check's conditions: one -c compile of one source with -o, with no other input or option that the cache does not keep

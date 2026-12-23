@@ -1,8 +1,8 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 #
-# The x86-64, arm64 and riscv64 assembler NFCXX_PATHB_AS=qbe-as uses (tools/qbe-as). Prints its path, building it with the host C++
-# compiler (CXX) first when it is missing or older than a source.
+# Path B's assembler (tools/qbe-as). Prints its path, building it with the host C++ compiler (CXX) first when it is missing or older
+# than a source. Several at once build it once. A build that fails leaves FILE.failed, which scripts/pathb-cc.rb looks at.
 #   --lib     the shared library qbemir loads (tools/qbe-as/libqbe-as.h) in place of the command
 #   --out=DIR in DIR (build/qbe-as), for another machine's CXX
 #   --quiet   print nothing
@@ -15,15 +15,28 @@ all = Dir.glob("#{root}/tools/qbe-as/*.{cpp,h}").sort
 out = ARGV.grep(/\A--out=./).last.to_s.delete_prefix("--out=").then { |d| d.empty? ? "#{root}/build/qbe-as" : File.expand_path(d) }
 name = lib ? "libqbe-as.so" : "qbe-as"
 bin = "#{out}/#{name}"
-if !File.file?(bin) || all.any? { |s| File.mtime(s) > File.mtime(bin) }
+stale = -> { !File.file?(bin) || all.any? { |s| File.mtime(s) > File.mtime(bin) } }
+if stale.call
   srcs = all.grep(/\.cpp\z/).reject { |s| File.basename(s) == (lib ? "main.cpp" : "lib.cpp") }
   # the C++ runtime inside and hidden: neither the host's nor that of the code it runs is involved
   flags = lib ? %W[-shared -fPIC -static-libstdc++ -static-libgcc -Wl,--version-script=#{root}/tools/qbe-as/lib.map] : []
   FileUtils.mkdir_p(out)
-  Dir.mktmpdir("tmp", out) do |tmp|
-    cxx = ENV["CXX"].to_s.empty? ? "c++" : ENV["CXX"]
-    system(*cxx.split, "-O2", "-std=c++17", *flags, *srcs, "-o", "#{tmp}/#{name}") or exit(1)
-    File.rename("#{tmp}/#{name}", bin)
+  File.open("#{out}/.lock", "w") do |lock|
+    lock.flock(File::LOCK_EX)
+    next unless stale.call # another one built it meanwhile
+
+    Dir.mktmpdir("tmp", out) do |tmp|
+      cxx = (ENV["CXX"].to_s.empty? ? "c++" : ENV["CXX"]).split
+      objs = srcs.map { |s| "#{tmp}/#{File.basename(s, '.cpp')}.o" }
+      fpic = lib ? %w[-fPIC] : []
+      ok = srcs.zip(objs).map { |s, o| Thread.new { system(*cxx, "-O2", "-std=c++17", *fpic, "-c", s, "-o", o) } }.map(&:value).all?
+      unless ok && system(*cxx, *flags, *objs, "-o", "#{tmp}/#{name}")
+        FileUtils.touch("#{bin}.failed")
+        exit(1)
+      end
+      File.rename("#{tmp}/#{name}", bin)
+      FileUtils.rm_f("#{bin}.failed")
+    end
   end
 end
 puts bin unless ARGV.include?("--quiet")

@@ -49,6 +49,7 @@
    to the pad. The LSDA (qbemir.c's qmsl_ehacts and qmsl_lsda) lists each call site by the labels around its call
    instruction; it and the FDE with the personality are made in qbesljit_link, when the typeinfos have addresses. */
 
+#include <limits.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -827,7 +828,7 @@ static struct sljit_compiler *C;
 static SFn *cur;
 static struct sljit_label **lbl;
 static struct { struct sljit_jump *j; Blk *to; } *jmps;
-static size_t njmps;
+static size_t njmps, cjmps;
 static int retop;   /* the function's result: SLJIT_MOV, SLJIT_MOV32, SLJIT_MOV_F64 or SLJIT_MOV_F32; 0 for none */
 static Blk *curblk;
 static Ref *cxaddr, *cxexp;   /* by temporary: a cmpxchg0's address and expected value, for its cmpxchg1 */
@@ -835,18 +836,17 @@ static Ref *cxaddr, *cxexp;   /* by temporary: a cmpxchg0's address and expected
 /* the exception tables' call sites (the labels around each call) and the stubs to the pads */
 typedef struct { struct sljit_label *a, *b; int pad; } CSite;
 static CSite *csites;
-static size_t ncsite;
-typedef struct { struct sljit_jump *j; struct sljit_label *back; int pad; } Stub;
+static size_t ncsite, ccsite;
+typedef struct { struct sljit_jump *j; struct sljit_label *back; int pad, pos; } Stub;
 static Stub *stubs;
-static size_t nstub;
+static size_t nstub, cstub;
 
 typedef struct { sljit_s32 a; sljit_sw w; } Opd;
 
 #define SP(off) ((Opd){SLJIT_MEM1(SLJIT_SP), (off)})
 
-/* a temporary's home: its register (treg), or its slot; the floating point ones in registers (fltmp) */
+/* a temporary's home: its register (treg), or its slot */
 static sljit_s32 *treg;
-static int fltmp[16], nfltmp;
 
 static Opd
 slot(Ref r)
@@ -862,97 +862,650 @@ static SHot *curhot;
 static char *loopend;
 static sljit_s32 lcreg;
 
-/* Registers for the temporaries used most (no allocation: a temporary has its register for the whole function). The
-   weight of a use or a definition is its block's: 10 for each loop around it, a loop being, in the IL's order of
-   blocks, the blocks from a jump's target to the jump (structured code's loops). Integer temporaries take the saved
-   registers the parameters leave (S(nint) up to S5: kept across calls); floating point ones FR4 up to FR14, when they
-   weigh more than twice the function's calls (x86-64 SysV keeps no float register across a call: each call stores
-   them in their slots and loads them back, fsave() below). A cast's operand and result keep their slots (the bits
-   change class through memory). The counts are returned. */
-static void
-regalloc(Fn *f, int nint, int *nsaved, int *nfloat)
-{
-	int64_t *wt = xalloc((f->ntmp + 1) * sizeof *wt), *bw;
-	Blk *b, **blk;
-	Ins *i;
-	int nb = 0, *pos, ni = 0, nfl = 0;
-	int64_t callw = 0;   /* the weight of the calls: a float register is saved and restored around each */
+static sljit_s32 movop(int);
 
-	*nsaved = *nfloat = 0;
-	for (b = f->start; b; b = b->link)
-		nb++;
-	blk = xalloc((nb + 1) * sizeof *blk);
-	bw = xalloc((nb + 1) * sizeof *bw);
-	pos = xalloc((f->nblk + 1) * sizeof *pos);
+/* a block that ends with a compare which only its own jump reads: the jump goes on the flags */
+static int fused(Blk *);
+
+/* ---- registers ----
+
+   One pass of linear scan over live intervals. Positions number the code in the IL's order of blocks: bstart[b] is
+   block b's start, instruction k's operands are read at bstart[b] + 2 + 2k (ipos) and its result is written one later;
+   the block's jump reads at jpos(b), and the phi copies on its edges write one later. The parameters are written at 1,
+   entry calls are at EPOS.
+
+   A temporary's interval goes from its definition to its last use, and to the end of every loop it is used in and
+   defined before (a loop: the blocks from the target of a jump back to the jump). That covers all the places where its
+   value is live when no block is dominated by a later one, which holds when each block is reached from the start by
+   jumps forward only; otherwise (odd) every temporary keeps its register for the whole function. The IL need not be in
+   SSA form: a temporary defined more than once, or used where its definition does not dominate (any), has an interval
+   over all of its definitions and uses and every loop one of them is in, and is not joined to another.
+
+   A phi and its arguments share a register when their intervals allow it (join): then the copy on the edge is nothing.
+   A joined group (its temporaries linked by next, its data in its first one, root) is allocated as one interval, from
+   the first to the last position of its members.
+
+   Integer registers: the saved ones, and R3..R6 for an interval no call is in (the code keeps nothing else in them from
+   one instruction to the next, except inside a call's sequence, where the arguments have been read). Floating point
+   ones: FR4..FR14, none of which a call keeps: an interval with a call in it is stored in its slot before the call and
+   loaded back after (fsave), and gets a register only when it weighs more than that. When the registers are taken, the
+   lightest interval goes to its slot, for its whole length. The weight is that of its uses and definitions, 10 for each
+   loop around them. A cast's operand and result keep their slots (the bits change class through memory). */
+enum { EPOS = 2, NSCR = 4, NSEG = 12 };
+
+/* Memory of one function's compilation: taken from a block kept from function to function (as large as the largest
+   needed), so that a small function costs no malloc; not zeroed unless zero says so. */
+typedef struct Chunk { struct Chunk *next; size_t used, size; char mem[] __attribute__((aligned(16))); } Chunk;
+static Chunk *chunks;
+
+static void
+areset(void)
+{
+	size_t n = 0;
+	if (chunks && !chunks->next) {
+		chunks->used = 0;
+		return;
+	}
+	for (Chunk *c = chunks, *x; c; c = x) {
+		x = c->next;
+		n += c->size;
+		free(c);
+	}
+	chunks = 0;
+	if (n < 1 << 15)
+		n = 1 << 15;
+	chunks = malloc(sizeof *chunks + n);
+	if (!chunks)
+		abort();
+	*chunks = (Chunk){0, 0, n};
+}
+
+static void *
+amem(size_t n, int zero)
+{
+	n = (n + 15) & -(size_t)16;
+	if (chunks->used + n > chunks->size) {
+		size_t k = n > 1 << 16 ? n : 1 << 16;
+		Chunk *c = malloc(sizeof *c + k);
+		if (!c)
+			abort();
+		*c = (Chunk){chunks, 0, k};
+		chunks = c;
+	}
+	void *p = chunks->mem + chunks->used;
+	chunks->used += n;
+	return zero ? memset(p, 0, n) : p;
+}
+
+/* room for one more item in a list that keeps its memory from function to function */
+#define MORE(a, n, cap) do { \
+	if ((n) == (cap)) { \
+		(cap) = (cap) ? 2 * (cap) : 64; \
+		(a) = realloc((a), (cap) * sizeof *(a)); \
+		if (!(a)) \
+			abort(); \
+	} } while (0)
+
+typedef struct { int n, lo[NSEG], hi[NSEG]; } Segs;   /* a group's intervals, one by one */
+typedef struct {
+	int lo, hi, hb;         /* the interval; hi's block, by its place in the order */
+	int db, any;            /* its definition's block; not one definition that dominates the uses */
+	int nuse, root, next, tail, seg, hint, par;   /* par: an integer parameter in S(par - 1) on entry */
+	int64_t w;
+} Itv;
+static Itv *itv;      /* by temporary, from Tmp0 */
+static int *order, norder;   /* the temporaries as their definitions come */
+static int *bstart;   /* by block id */
+static int cpos;      /* the position of the code being emitted: which float registers a call must keep */
+typedef struct { int t, lo, hi, isf; sljit_s32 reg; } Scr;
+static Scr *scr;      /* the intervals in scratch registers (R3..R6, FR4..FR14), by their starts */
+static int nscr, scrat, nact, act[16];
+
+static int
+jpos(Blk *b)
+{
+	return bstart[b->id] + 2 + 2 * (int)b->nins;
+}
+
+static int
+ipos(Blk *b, Ins *i)
+{
+	return bstart[b->id] + 2 + 2 * (int)(i - b->ins);
+}
+
+static sljit_sw
+tslot(int t)
+{
+	return tbase + (sljit_sw)t * 8;
+}
+
+/* a register of scr to its interval's slot, or back */
+static void
+scrmove(Scr *x, int back)
+{
+	sljit_s32 op = x->isf ? movop(fn->tmp[x->t].cls) : SLJIT_MOV;
+	sljit_s32 d = back ? x->reg : SLJIT_MEM1(SLJIT_SP), s = back ? SLJIT_MEM1(SLJIT_SP) : x->reg;
+	sljit_sw dw = back ? 0 : tslot(x->t), sw = back ? tslot(x->t) : 0;
+	if (x->isf)
+		sljit_emit_fop1(C, op, d, dw, s, sw);
+	else
+		sljit_emit_op1(C, op, d, dw, s, sw);
+}
+
+/* around a call at cpos: the float registers whose intervals it is in (no other scratch register's has one). The
+   positions only grow from one call to the next, so act (one interval a register at most) is brought forward. */
+static void
+fsave(int back)
+{
+	int n = 0;
+	for (int k = 0; k < nact; k++)
+		if (scr[act[k]].hi > cpos)
+			act[n++] = act[k];
+	for (; scrat < nscr && scr[scrat].lo < cpos; scrat++)
+		if (scr[scrat].isf && scr[scrat].hi > cpos)
+			act[n++] = scrat;
+	nact = n;
+	for (int k = 0; k < n; k++)
+		scrmove(&scr[act[k]], back);
+}
+
+/* around a call out of line that belongs to position pos: the scratch registers in use there (kinds: 1 integer, 2
+   floating point), but tiering's count, which is loaded again */
+static void
+scrsave(int pos, int kinds, int back)
+{
+	for (int n = 0; n < nscr && scr[n].lo <= pos; n++)
+		if (scr[n].t < fn->ntmp && scr[n].hi >= pos && (kinds & (scr[n].isf ? 2 : 1)))
+			scrmove(&scr[n], back);
+}
+
+/* the dominator tree, by the blocks' places in the order: a block's number, and the last one below it */
+static int *dompre, *domlast;
+
+static void
+use(Ref r, int pos, int hb, int64_t w)
+{
+	if (rtype(r) != RTmp || r.val < Tmp0)
+		return;
+	Itv *v = &itv[r.val];
+	if (dompre && (!v->lo || dompre[hb] < dompre[v->db] || dompre[hb] > domlast[v->db]))
+		v->any = 1;
+	if (dompre && (!v->lo || pos < v->lo)) {   /* (read before any definition in the order) */
+		v->lo = pos;
+		v->db = hb;
+	}
+	if (v->hi < pos) {
+		v->hi = pos;
+		v->hb = hb;
+	}
+	v->nuse++;
+	if (v->w >= 0)
+		v->w += w;
+}
+
+static void
+def(Ref r, int pos, int hb, int64_t w)
+{
+	if (rtype(r) != RTmp || r.val < Tmp0)
+		return;
+	Itv *v = &itv[r.val];
+	if (v->lo)
+		v->any = 1;
+	else {
+		order[norder++] = r.val;
+		v->lo = pos;
+		v->db = hb;
+	}
+	if (v->hi < pos) {
+		v->hi = pos;
+		v->hb = hb;
+	}
+	if (v->w >= 0)
+		v->w += w;
+}
+
+/* The group of phi p takes in the group of a, its argument of an edge whose copy is at pos, when none of their intervals
+   meet, but for that copy itself (which leaves a's value in the register) */
+static void
+join(Segs *sg, int p, int a, int pos)
+{
+	Segs one, *x, *y;
+
+	p = itv[p].root;
+	a = itv[a].root;
+	if (p == a || itv[p].w < 0 || itv[a].w < 0 || itv[a].any || !itv[p].seg)
+		return;
+	x = &sg[itv[p].seg];
+	if (itv[a].seg)
+		y = &sg[itv[a].seg];
+	else {
+		one.n = 1;
+		one.lo[0] = itv[a].lo;
+		one.hi[0] = itv[a].hi;
+		y = &one;
+	}
+	if (x->n + y->n > NSEG)
+		return;
+	for (int k = 0; k < x->n; k++)
+		for (int m = 0; m < y->n; m++)
+			if (x->lo[k] <= y->hi[m] && y->lo[m] <= x->hi[k] && !(x->lo[k] == pos && x->hi[k] == pos))
+				return;
+	for (int m = 0; m < y->n; m++) {
+		x->lo[x->n] = y->lo[m];
+		x->hi[x->n++] = y->hi[m];
+	}
+	for (int t = a; t; t = itv[t].next)
+		itv[t].root = p;
+	itv[itv[p].tail].next = a;
+	itv[p].tail = itv[a].tail;
+	if (itv[a].lo < itv[p].lo)
+		itv[p].lo = itv[a].lo;
+	if (itv[a].hi > itv[p].hi)
+		itv[p].hi = itv[a].hi;
+	itv[p].w += itv[a].w;
+	itv[p].nuse += itv[a].nuse;
+	itv[p].par |= itv[a].par;
+}
+
+/* the registers (treg, lcreg, scr) of f, whose first nint integer parameters arrive in S0..; ecall: a call on entry
+   once the parameters are in place; assign 0: none. *nsaved, *nfloat: how many saved and floating point ones it uses. */
+static void
+regalloc(Fn *f, int npar, int nint, int ecall, int assign, int *nsaved, int *nfloat)
+{
+	static const int64_t pw[] = {1, 10, 100, 1000, 10000, 100000};
+	int nb = 0, odd = 0, any = 0, ncall = 0, nseg = 1, maxpos, end, lc = f->ntmp;
+	int nsmax = pbframe ? qsl_fprec : 6;   /* (S(qsl_fprec) is the frame pointer of pbframe) */
+	Blk *b, **blk;
+	int *lend, *lup, *in, *callp, *idom;
+	int64_t *callw, *bw, lcw = 0, cw = 0;
+	char *reach;
+	Segs *sg = 0;
+	size_t ni = 0, nphi = 0;
+
+	*nsaved = nint;
+	*nfloat = 0;
+	nscr = scrat = nact = 0;
+	bstart = amem((f->nblk + 1) * sizeof *bstart, 0);
+	itv = (Itv *)amem((f->ntmp - Tmp0 + 1) * sizeof *itv, 1) - Tmp0;
+	order = amem((f->ntmp + 1) * sizeof *order, 0);
+	norder = 0;
+	for (b = f->start, end = EPOS + 2; b; b = b->link, nb++) {
+		bstart[b->id] = end;
+		end = jpos(b) + 2;
+		ni += b->nins + 1;
+		for (Phi *p = b->phi; p; p = p->link)
+			nphi++;
+	}
+	maxpos = end;
+	if (!assign) {
+		for (b = f->start; b; b = b->link) {   /* (cmp() asks for the uses) */
+			for (Phi *p = b->phi; p; p = p->link)
+				for (uint a = 0; a < p->narg; a++)
+					use(p->arg[a], 0, 0, 0);
+			for (Ins *i = b->ins; i < &b->ins[b->nins]; i++) {
+				use(i->arg[0], 0, 0, 0);
+				use(i->arg[1], 0, 0, 0);
+			}
+			use(b->jmp.arg, 0, 0, 0);
+		}
+		return;
+	}
+	blk = amem((nb + 1) * sizeof *blk, 0);
+	lend = amem((nb + 1) * sizeof *lend, 0);   /* the last block of the loop whose first block is this one, or -1 */
+	lup = amem((nb + 1) * sizeof *lup, 0);     /* the loop around it */
+	in = amem((nb + 1) * sizeof *in, 0);       /* the innermost loop a block is in, by its first block, or -1 */
+	bw = amem((nb + 1) * sizeof *bw, 0);
+	idom = amem(4 * (nb + 1) * sizeof *idom, 1);
+	reach = amem(nb + 1, 1);
 	nb = 0;
 	for (b = f->start; b; b = b->link) {
-		pos[b->id] = nb;
-		bw[nb] = 1;
+		lend[nb] = -1;
 		blk[nb++] = b;
 	}
-	for (int n = 0; n < nb && nb <= 4096; n++) {
-		Blk *s[2] = {blk[n]->s1, blk[n]->s2};
-		for (int k = 0; k < 2; k++)
-			if (s[k] && pos[s[k]->id] <= n)
-				for (int m = pos[s[k]->id]; m <= n; m++)
-					bw[m] = bw[m] >= 100000 ? bw[m] : bw[m] * 10;
-	}
-#define USE(r, w) do { if (rtype(r) == RTmp && wt[(r).val] >= 0) wt[(r).val] += (w); } while (0)
-	for (int n = 0; n < nb; n++) {
+	/* the jumps back; the blocks jumps forward reach; the dominators (again while a jump back changes one, which it does
+	   only into the middle of a loop) */
+	reach[0] = 1;
+	for (int n = 0, again = 0; n < nb || again; n++) {
+		if (n == nb)
+			n = again = 0;
+		if (!reach[n])
+			continue;
 		b = blk[n];
-		for (Phi *p = b->phi; p; p = p->link) {
-			USE(p->to, bw[n]);
-			for (uint a = 0; a < p->narg; a++)
-				USE(p->arg[a], bw[pos[p->blk[a]->id]]);
-		}
-		for (i = b->ins; i < &b->ins[b->nins]; i++) {
-			if (i->op == Ocall || i->op == Oxadd || i->op == Ocmpxchg1 || (i->op == Oblit1 && rsval(i->arg[0]) > 64))
-				callw += bw[n];
-			if (i->op == Ocast) {
-				if (rtype(i->arg[0]) == RTmp)
-					wt[i->arg[0].val] = -1;
-				wt[i->to.val] = -1;
+		Blk *s[3] = {b->s1, b->s2, !ehkind ? 0 : ehkind == 2 ? (b == f->eh_lp ? 0 : f->eh_lp) : b->ehmode == EhPad ? b->ehlp : 0};
+		for (uint k = 0; k < 3 + b->ntab; k++) {
+			Blk *t = k < 3 ? s[k] : b->tab[k - 3];
+			if (!t)
+				continue;
+			int m = bpos[t->id];
+			if (m <= n) {
+				if (!reach[m]) {
+					odd = 1;
+					continue;
+				}
+				if (lend[m] < n)
+					lend[m] = n;
+			} else if (!reach[m]) {
+				reach[m] = 1;
+				idom[m] = n;
 				continue;
 			}
-			USE(i->to, bw[n]);
-			USE(i->arg[0], bw[n]);
-			USE(i->arg[1], bw[n]);
-		}
-		USE(b->jmp.arg, bw[n]);
-	}
-#undef USE
-	int64_t lcw = 0;   /* tiering's count at the loop ends (hotcheck): a load and a store each, so twice the weight */
-	int nsmax = pbframe ? qsl_fprec : 6;   /* (S(qsl_fprec) is the frame pointer of pbframe) */
-	for (int n = 0; loopend && n < nb; n++)
-		if (loopend[blk[n]->id])
-			lcw += 2 * bw[n];
-	for (;;) {   /* the heaviest first (a few registers: a scan for each) */
-		int best = 0, isf;
-		for (int t = Tmp0; t < f->ntmp; t++)
-			if (wt[t] > 1 && !treg[t] && (best == 0 || wt[t] > wt[best])) {
-				isf = f->tmp[t].cls == Ks || f->tmp[t].cls == Kd;
-				if (isf ? wt[t] > 2 * callw && nfl < 11 : nint + ni < nsmax)
-					best = t;
+			int d = idom[m], e = n;
+			while (d != e)
+				if (d > e)
+					d = idom[d];
+				else
+					e = idom[e];
+			if (d != idom[m]) {
+				again |= m <= n;
+				idom[m] = d;
 			}
-		if (lcw > 1 && !lcreg && nint + ni < nsmax
-		&& (!best || f->tmp[best].cls == Ks || f->tmp[best].cls == Kd || lcw >= wt[best])) {
-			lcreg = SLJIT_S(nint + ni++);
-			continue;
 		}
-		if (!best)
-			break;
-		if (f->tmp[best].cls == Ks || f->tmp[best].cls == Kd) {
-			fltmp[nfl] = best;
-			treg[best] = SLJIT_FR(4 + nfl++);
-		} else
-			treg[best] = SLJIT_S(nint + ni++);
 	}
-	*nsaved = ni;
-	*nfloat = nfltmp = nfl;
-	free(wt);
-	free(bw);
-	free(blk);
-	free(pos);
+	/* loops that overlap: the outer one ends with the inner one */
+	for (int n = nb - 1, top = -1; n >= 0; n--)
+		if (lend[n] >= 0) {
+			for (; top >= 0 && top <= lend[n]; top = lup[top])
+				if (lend[top] > lend[n])
+					lend[n] = lend[top];
+			lup[n] = top;
+			top = n;
+		}
+	if (!odd) {
+		int *pre = idom + nb + 1, *last = pre + nb + 1, *nx = last + nb + 1;
+		for (int n = nb - 1; n > 0; n--)   /* (last: how many blocks are below) */
+			last[idom[n]] += last[n] + 1;
+		for (int n = 0; n < nb; n++) {   /* (nx: the next number for a block below this one) */
+			if (n) {
+				pre[n] = nx[idom[n]];
+				nx[idom[n]] += last[n] + 1;
+			}
+			nx[n] = pre[n] + 1;
+			last[n] += pre[n];
+		}
+		dompre = pre;
+		domlast = last;
+	}
+	for (int n = 0, cur = -1, d = 0; n < nb; n++) {
+		for (; cur >= 0 && lend[cur] < n; cur = lup[cur])
+			d--;
+		if (lend[n] >= 0) {
+			lup[n] = cur;
+			cur = n;
+			d++;
+		}
+		in[n] = cur;
+		bw[n] = pw[d > 5 ? 5 : d];
+	}
+	/* the calls' positions, and the weight of those before each (at most two for an instruction, and the entry's) */
+	callp = amem((2 * ni + 4) * sizeof *callp, 0);
+	callw = amem((2 * ni + 4) * sizeof *callw, 0);
+#define ADDCALL(p, w) do { callp[ncall] = (p); callw[ncall++] = cw; cw += (w); } while (0)
+	if (ecall)
+		ADDCALL(EPOS, 1);
+	for (int n = 0; n < nb; n++) {
+		int64_t w = bw[n];
+		int j, pos = bstart[blk[n]->id] + 2;
+		b = blk[n];
+		j = jpos(b);
+		for (Phi *p = b->phi; p; p = p->link)
+			def(p->to, pos - 1, n, w);
+		Ins *i = b->ins, *e = &b->ins[b->nins];
+		if (n == 0)
+			for (int k = 0, m = 0; k < npar; k++, i++, pos += 2) {
+				def(i->to, 1, 0, w);
+				if (m < nint && i->cls != Ks && i->cls != Kd && rtype(i->to) == RTmp && i->to.val >= Tmp0)
+					itv[i->to.val].par = ++m;
+			}
+		for (; i < e; i++, pos += 2) {
+			if (isarg(i->op)) {   /* read at the call */
+				Ins *c = i;
+				int agg = 0, cp;
+				for (; c->op != Ocall; c++)
+					agg |= c->op == Oargc;
+				cp = pos + 2 * (int)(c - i);
+				for (; i < c; i++, pos += 2) {
+					use(i->arg[0], cp, n, w);
+					use(i->arg[1], cp, n, w);
+				}
+				if (agg)   /* (a big aggregate's copy is a call of its own, among the arguments) */
+					ADDCALL(cp - 1, w);
+			}
+			switch (i->op) {
+			case Ocall:
+				ADDCALL(pos, w);
+				use(i->arg[0], pos + 1, n, w);   /* (the address outlives the arguments' registers) */
+				def(i->to, pos + 1, n, w);
+				continue;
+			case Ocmpxchg0:
+				cxaddr[i->to.val] = i->arg[0];
+				cxexp[i->to.val] = i->arg[1];
+				continue;
+			case Ocmpxchg1:
+				use(cxaddr[i->arg[0].val], pos, n, w);
+				use(cxexp[i->arg[0].val], pos, n, w);
+				use(i->arg[1], pos, n, w);
+				ADDCALL(pos, w);
+				def(i->to, pos + 1, n, w);
+				continue;
+			case Oxadd:
+				ADDCALL(pos, w);
+				break;
+			case Oblit0:
+				if (rsval(i[1].arg[0]) > 64)
+					ADDCALL(pos, w);
+				break;
+			case Oblit1: case Odbgloc: case Onop:
+				continue;
+			case Oalloc4: case Oalloc8: case Oalloc16:
+				if (dynamic(b, i))
+					ADDCALL(pos, w);
+				break;
+			case Ocast:
+				if (rtype(i->arg[0]) == RTmp)
+					itv[i->arg[0].val].w = -1;
+				itv[i->to.val].w = -1;
+				break;
+			}
+			use(i->arg[0], pos, n, w);
+			use(i->arg[1], pos, n, w);
+			def(i->to, pos + 1, n, w);
+			if (rtype(i->arg[0]) == RTmp && rtype(i->to) == RTmp && i->to.val >= Tmp0)
+				itv[i->to.val].hint = i->arg[0].val;
+		}
+		int rc = b->jmp.type == Jretc || (isret(b->jmp.type) && ndyn);   /* (calls before the return) */
+		if (rc)
+			ADDCALL(j, w);
+		use(b->jmp.arg, rc ? j + 1 : j, n, w);
+		if (loopend && loopend[b->id])
+			lcw += 2 * w;   /* tiering's count at the loop ends (hotcheck): a load and a store each */
+	}
+#undef ADDCALL
+	for (b = f->start; b; b = b->link)   /* (after every definition) */
+		for (Phi *p = b->phi; p; p = p->link)
+			for (uint a = 0; a < p->narg; a++) {
+				int m = bpos[p->blk[a]->id];
+				use(p->arg[a], jpos(p->blk[a]), m, bw[m]);
+			}
+	dompre = 0;
+	callp[ncall] = INT_MAX;
+	callw[ncall] = cw;
+	for (int t = Tmp0; t < f->ntmp; t++) {
+		Itv *v = &itv[t];
+		v->root = v->tail = t;
+		if (odd) {
+			v->lo = v->lo == 1 ? 1 : EPOS + 1;
+			v->hi = maxpos;
+		} else if (v->any) {
+			any = 1;
+			int l = in[v->db], h = in[v->hb];
+			for (; l >= 0; l = lup[l])
+				if (v->lo > bstart[blk[l]->id])
+					v->lo = bstart[blk[l]->id];
+			for (; h >= 0; h = lup[h])
+				if (v->hi <= jpos(blk[lend[h]]))
+					v->hi = jpos(blk[lend[h]]) + 1;
+		} else if (v->hi)
+			for (int l = in[v->hb]; l >= 0 && bstart[blk[l]->id] > v->lo; l = lup[l])
+				if (v->hi <= jpos(blk[lend[l]]))
+					v->hi = jpos(blk[lend[l]]) + 1;
+	}
+	for (int n = 0; n < nb; n++)   /* a compare only its block's jump reads: no value is made (cmp) */
+		if (fused(blk[n]))
+			itv[blk[n]->jmp.arg.val].w = 0;
+	if (nphi && !odd) {
+		sg = amem((nphi + 1) * sizeof *sg, 0);
+		for (int n = 0; n < nb; n++)
+			for (Phi *p = blk[n]->phi; p; p = p->link) {
+				Itv *v = &itv[p->to.val];
+				Segs *x = &sg[nseg];
+				if (p->narg < NSEG - 1 && !v->any)
+					v->seg = nseg++;
+				x->lo[0] = v->lo;
+				x->hi[0] = v->hi;
+				x->n = 1;
+				for (uint a = 0; a < p->narg; a++) {
+					int at = jpos(p->blk[a]) + 1;
+					if (at < v->lo)
+						v->lo = at;
+					if (at > v->hi)
+						v->hi = at;
+					if (v->seg) {
+						x->lo[x->n] = x->hi[x->n] = at;
+						x->n++;
+					}
+				}
+			}
+		for (int n = nb - 1; n >= 0; n--)   /* (inner loops first, and in each the jump back first) */
+			for (int fwd = 0; fwd < 2; fwd++)
+				for (Phi *p = blk[n]->phi; p; p = p->link)
+					for (uint a = 0; a < p->narg; a++)
+						if ((bpos[p->blk[a]->id] < n) == fwd && rtype(p->arg[a]) == RTmp
+						&& f->tmp[p->arg[a].val].cls == p->cls)
+							join(sg, p->to.val, p->arg[a].val, jpos(p->blk[a]) + 1);
+	}
+	if (lcw > 1) {
+		itv[lc].lo = EPOS + 1;
+		itv[lc].hi = maxpos;
+		itv[lc].w = lcw;
+	}
+	itv[lc].root = lc;
+	/* the scan: the intervals by their starts, which is the order of the definitions, unless a phi's starts at an edge
+	   before it */
+	int icall = 0, usedf = 0, topS = nint, nroot = 0;
+	int who[NSCR + 6] = {0}, till[NSCR + 6] = {0}, whof[11] = {0}, tillf[11] = {0};   /* by register: its interval, its end */
+	if (nphi || any || odd) {
+		int *head = amem((maxpos + 2) * sizeof *head, 1), *nxt = amem((f->ntmp + 1) * sizeof *nxt, 0);
+		for (int t = f->ntmp; t >= Tmp0; t--)
+			if (itv[t].root == t && itv[t].w > 1) {
+				nxt[t] = head[itv[t].lo];
+				head[itv[t].lo] = t;
+				nroot++;
+			}
+		for (int at = 0, k = 0; k < nroot; at++)
+			for (int t = head[at]; t; t = nxt[t])
+				order[k++] = t;
+	} else {
+		int k = 0;
+		order[norder] = 0;
+		int c = lcw > 1 ? lc : 0, t;
+		for (; k < norder && itv[order[k]].lo == 1; k++)
+			if (itv[order[k]].w > 1)
+				order[nroot++] = order[k];
+		for (; k <= norder; k++) {   /* (the count's comes after the parameters) */
+			t = order[k];
+			if (c)
+				order[nroot++] = c;
+			c = t && itv[t].w > 1 ? t : 0;
+		}
+	}
+	static const sljit_s32 scrreg[NSCR] = {SLJIT_R4, SLJIT_R5, SLJIT_R6, SLJIT_R3};
+	for (int n = 0; n < nroot; n++) {
+			int t = order[n];
+			Itv *v = &itv[t];
+			int isf = t != lc && (f->tmp[t].cls == Ks || f->tmp[t].cls == Kd);
+			int h = v->hint ? treg[itv[v->hint].root] : 0, best = -1, vic = -1;
+			while (callp[icall] <= v->lo)
+				icall++;
+			if (isf) {
+				int l = icall, r = ncall;   /* the first call after it */
+				while (l < r) {
+					int m = (l + r) / 2;
+					if (callp[m] < v->hi)
+						l = m + 1;
+					else
+						r = m;
+				}
+				if (v->w <= 2 * (callw[l] - callw[icall]))
+					continue;
+				for (int k = 0; k < 11; k++) {
+					if (tillf[k] < v->lo) {
+						if (best < 0 || SLJIT_FR(4 + k) == h)
+							best = k;
+					} else if (vic < 0 || itv[whof[k]].w < itv[whof[vic]].w)
+						vic = k;
+				}
+				if (best < 0) {
+					if (itv[whof[vic]].w >= v->w)
+						continue;
+					treg[whof[vic]] = 0;
+					best = vic;
+				}
+				whof[best] = t;
+				tillf[best] = v->hi;
+				treg[t] = SLJIT_FR(4 + best);
+				if (best >= usedf)
+					usedf = best + 1;
+				continue;
+			}
+			for (int k = callp[icall] < v->hi ? NSCR : 0; k < NSCR + nsmax; k++) {
+				int s = k - NSCR;
+				/* (a parameter's move from its register on entry must not write another's) */
+				if (v->par && s >= 0 && s < nint && s != v->par - 1)
+					continue;
+				if (s >= topS && v->w <= 2)   /* (a saved register more: a push and a pop) */
+					break;
+				if (till[k] < v->lo) {
+					sljit_s32 r = s < 0 ? scrreg[k] : SLJIT_S(s);
+					if (best < 0 || r == h || (v->par && s == v->par - 1))
+						best = k;
+					if (r == h)
+						break;
+				} else if (vic < 0 || itv[who[k]].w < itv[who[vic]].w)
+					vic = k;
+			}
+			if (best < 0) {
+				if (vic < 0 || itv[who[vic]].w >= v->w)
+					continue;
+				treg[who[vic]] = 0;
+				best = vic;
+			}
+			who[best] = t;
+			till[best] = v->hi;
+			treg[t] = best < NSCR ? scrreg[best] : SLJIT_S(best - NSCR);
+			if (best - NSCR >= topS)
+				topS = best - NSCR + 1;
+		}
+	/* the scratch registers' intervals, by their starts, and the registers of the groups' members */
+	scr = amem((nroot + 1) * sizeof *scr, 0);
+	for (int n = 0; n < nroot; n++) {
+			int t = order[n];
+			int isf = t != lc && (f->tmp[t].cls == Ks || f->tmp[t].cls == Kd);
+			if (treg[t] && (isf || (treg[t] >= SLJIT_R3 && treg[t] <= SLJIT_R6)))
+				scr[nscr++] = (Scr){t, itv[t].lo, itv[t].hi, isf, treg[t]};
+		}
+	for (int t = Tmp0; t < f->ntmp; t++)
+		treg[t] = treg[itv[t].root];
+	lcreg = treg[lc];
+	*nsaved = topS;
+	*nfloat = usedf;
+}
+
+static int
+fused(Blk *b)
+{
+	Ins *i = &b->ins[b->nins - 1];
+	return b->jmp.type == Jjnz && b->nins && iscmpop(i->op) && rtype(b->jmp.arg) == RTmp && req(i->to, b->jmp.arg)
+	       && itv[i->to.val].nuse == 1;
 }
 
 static SRef *
@@ -1090,21 +1643,25 @@ movop(int k)
 	return k == Kw ? SLJIT_MOV32 : k == Kl ? SLJIT_MOV : k == Ks ? SLJIT_MOV_F32 : SLJIT_MOV_F64;
 }
 
-/* dst = r, of class k */
+/* d = s, of class k (a floating point one from memory to memory through FR0) */
 static void
-mov(int k, Opd d, Ref r)
+movo(int k, Opd d, Opd s)
 {
 	if (k == Ks || k == Kd) {
-		Opd s = fop(r, k, SLJIT_FR0);
-		if (s.a != SLJIT_FR0) {
+		if (!SLJIT_IS_REG(s.a) && !SLJIT_IS_REG(d.a)) {
 			sljit_emit_fop1(C, movop(k), SLJIT_FR0, 0, s.a, s.w);
 			s = (Opd){SLJIT_FR0, 0};
 		}
 		sljit_emit_fop1(C, movop(k), d.a, d.w, s.a, s.w);
-	} else {
-		Opd s = iop(r, SLJIT_R0);
+	} else
 		sljit_emit_op1(C, movop(k), d.a, d.w, s.a, s.w);
-	}
+}
+
+/* dst = r, of class k */
+static void
+mov(int k, Opd d, Ref r)
+{
+	movo(k, d, k == Ks || k == Kd ? fop(r, k, SLJIT_FR0) : iop(r, SLJIT_R0));
 }
 
 /* the last instruction a compare: its result's temporary and its condition, for a jnz of it */
@@ -1140,13 +1697,14 @@ cmp(Ins *i)
 		int ka = d ? Kd : Ks;
 		Opd a = fop(i->arg[0], ka, SLJIT_FR0), b = fop(i->arg[1], ka, SLJIT_FR1);
 		t = cf[c];
-		if (a.a != SLJIT_FR0) {
+		if (!SLJIT_IS_REG(a.a)) {
 			sljit_emit_fop1(C, movop(ka), SLJIT_FR0, 0, a.a, a.w);
 			a = (Opd){SLJIT_FR0, 0};
 		}
 		sljit_emit_fop1(C, SLJIT_CMP_F64 | (d ? 0 : SLJIT_32) | SLJIT_SET(t & ~1), a.a, a.w, b.a, b.w);
 	}
-	sljit_emit_op_flags(C, i->cls == Kw ? SLJIT_MOV32 : SLJIT_MOV, slot(i->to).a, slot(i->to).w, t);
+	if (i != &curblk->ins[curblk->nins - 1] || !fused(curblk))
+		sljit_emit_op_flags(C, i->cls == Kw ? SLJIT_MOV32 : SLJIT_MOV, slot(i->to).a, slot(i->to).w, t);
 	lastcmp = (int)i->to.val;
 	lastcond = t;
 }
@@ -1175,30 +1733,16 @@ ftou64(Opd d, Ref r, int k)
 	sljit_set_label(end, sljit_emit_label(C));
 }
 
-/* the floating point temporaries in registers (fltmp): to their slots before a call, back after it */
-static void
-fsave(int back)
-{
-	for (int n = 0; n < nfltmp; n++) {
-		int t = fltmp[n];
-		sljit_s32 op = movop(fn->tmp[t].cls);
-		if (back)
-			sljit_emit_fop1(C, op, treg[t], 0, SLJIT_MEM1(SLJIT_SP), tbase + (sljit_sw)t * 8);
-		else
-			sljit_emit_fop1(C, op, SLJIT_MEM1(SLJIT_SP), tbase + (sljit_sw)t * 8, treg[t], 0);
-	}
-}
-
 /* tiering: count down the function's SHot (on entry, and where a loop ends); at zero, tierhot out of line, then back
-   here. Only the scratch registers and the flags change, which hold nothing between instructions.
+   here. Only R0 and the flags change; the scratch registers intervals are in (scr) are kept around tierhot.
    The entry decrements the count in memory. A loop end does too, unless regalloc gave the count a saved register
    (lcreg: when the loop ends weigh more than a temporary would in it): the entry then loads the count into it after
    its decrement, each loop end decrements the register, and each return stores it back. A decrement in memory is a
    load and a store on one word (a dependency chain from iteration to iteration); the register's is one instruction.
    The store back may undo decrements made meanwhile by calls of the function from this frame or by other threads;
    the count only needs to run out at some point. */
-static struct { struct sljit_jump *j; struct sljit_label *back; int reload; } *hots;
-static size_t nhots;
+static struct { struct sljit_jump *j; struct sljit_label *back; int reload, pos; } *hots;
+static size_t nhots, chots;
 
 static void
 hotref(int kind, struct sljit_const *k)
@@ -1231,11 +1775,10 @@ hotcheck(int loop)
 		sljit_emit_op2(C, SLJIT_SUB32 | SLJIT_SET_Z, SLJIT_MEM1(SLJIT_R0), 0, SLJIT_MEM1(SLJIT_R0), 0, SLJIT_IMM, 1);
 	}
 	j = sljit_emit_jump(C, SLJIT_ZERO);
-	hots = realloc(hots, (nhots + 1) * sizeof *hots);
-	if (!hots)
-		abort();
+	MORE(hots, nhots, chots);
 	hots[nhots].j = j;
 	hots[nhots].reload = loop && lcreg;
+	hots[nhots].pos = loop ? bstart[curblk->id] + 1 : EPOS;
 	hots[nhots++].back = sljit_emit_label(C);
 	if (!loop && lcreg) {   /* (after the entry's decrement, and after tierhot) */
 		hotcount(SLJIT_R0);
@@ -1271,17 +1814,14 @@ static void
 hotcalls(void)
 {
 	for (size_t n = 0; n < nhots; n++) {
+		int kinds = qsl_hotcall() ? 1 : 3;
 		sljit_set_label(hots[n].j, sljit_emit_label(C));
+		scrsave(hots[n].pos, kinds, 0);
 		/* (the addresses as patchable constants, so that the code cache can move the code: qbesljit_put) */
 		hotref(QSL_HOT, sljit_emit_const(C, SLJIT_MOV, SLJIT_R0, 0, (sljit_sw)(uintptr_t)curhot));
 		hotref(QSL_HOTFN, sljit_emit_const(C, SLJIT_MOV, SLJIT_R1, 0, (sljit_sw)hotfn()));
-		if (qsl_hotcall())
-			sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_R1, 0);
-		else {
-			fsave(0);
-			sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_R1, 0);
-			fsave(1);
-		}
+		sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_R1, 0);
+		scrsave(hots[n].pos, kinds, 1);
 		if (hots[n].reload) {
 			hotcount(SLJIT_R0);
 			sljit_emit_op1(C, SLJIT_MOV32, lcreg, 0, SLJIT_MEM1(SLJIT_R0), 0);
@@ -1396,9 +1936,7 @@ ehafter(void)
 {
 	if (!csentry)
 		return;
-	csites = realloc(csites, (ncsite + 1) * sizeof *csites);
-	if (!csites)
-		abort();
+	MORE(csites, ncsite, ccsite);
 	csites[ncsite++] = (CSite){csa, sljit_emit_label(C), cspad};
 }
 
@@ -1427,16 +1965,15 @@ ehtest(void)
 		j = sljit_emit_cmp(C, SLJIT_NOT_EQUAL, SLJIT_MEM1(SLJIT_R0), 0, SLJIT_IMM, 0);
 	} else
 		j = tlsflagtest();
-	stubs = realloc(stubs, (nstub + 1) * sizeof *stubs);
-	if (!stubs)
-		abort();
+	MORE(stubs, nstub, cstub);
 	stubs[nstub].j = j;
 	stubs[nstub].back = ehmode ? 0 : sljit_emit_label(C);
+	stubs[nstub].pos = cpos + 1;
 	stubs[nstub++].pad = cspad;
 }
 
-/* after the blocks: each stub takes this thread's exception (none: another thread's, back after the call, the float
-   temporaries in registers as they were) and its selector, then goes to the pad; with the flag, one per pad */
+/* after the blocks: each stub takes this thread's exception (none: another thread's, back after the call, the
+   scratch registers as they were) and its selector, then goes to the pad; with the flag, one per pad */
 static void jumpto(Blk *, struct sljit_jump *);
 
 static void
@@ -1453,17 +1990,19 @@ ehstubs(void)
 					sljit_set_label(stubs[m].j, at);
 					stubs[m].j = 0;
 				}
-		if (!ehmode)
-			fsave(0);
+		if (!ehmode)   /* (with the call's result, stored already) */
+			scrsave(stubs[n].pos, 3, 0);
 		named("qbemir.eh.take", SLJIT_ARGS0(P));
 		sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), ehslot, SLJIT_R0, 0);
 		if (!ehmode) {
-			fsave(1);
-			sljit_set_label(sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0), stubs[n].back);
+			struct sljit_jump *landed = sljit_emit_cmp(C, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+			scrsave(stubs[n].pos, 3, 1);
+			sljit_set_label(sljit_emit_jump(C, SLJIT_JUMP), stubs[n].back);
+			sljit_set_label(landed, sljit_emit_label(C));
 		}
 		named("qbemir.eh.sel", SLJIT_ARGS0(W));
 		sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), ehslot + 8, SLJIT_R0, 0);
-		fsave(1);
+		scrsave(bstart[pads[stubs[n].pad]->id], 2, 1);   /* (as they were stored before the call) */
 		jumpto(pads[stubs[n].pad], sljit_emit_jump(C, SLJIT_JUMP));
 	}
 }
@@ -1547,6 +2086,7 @@ abicall(Ins *i, Ins *a0, Ins *a1)
 		xat += sz;
 	}
 	classify(a0, a1, retmem, loc, &stk, &nsse, &va);
+	cpos--;   /* (a big aggregate's copy is a call among the arguments: regalloc) */
 	if (retmem) {   /* the hidden pointer: the buffer */
 		bufat(SLJIT_R0, buf, rl.align);
 		sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), argarea + 8 * A_INT, SLJIT_R0, 0);
@@ -1608,6 +2148,7 @@ abicall(Ins *i, Ins *a0, Ins *a1)
 			sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0), 0);
 			sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), 0, v.a, v.w);
 		}
+	cpos++;
 	fsave(0);
 	if (calledbycell(i->arg[0])) {
 		cellref(&fn->con[i->arg[0].val], qsl_callreg);
@@ -1806,15 +2347,14 @@ instr(Ins *i)
 	case Oloadsw: op = k == Kw ? SLJIT_MOV32 : SLJIT_MOV_S32; w = 0; goto load;
 	case Oloaduw: op = k == Kw ? SLJIT_MOV32 : SLJIT_MOV_U32; w = 0; goto load;
 	case Oload:
-		a = mop(i->arg[0], SLJIT_R2);
-		if (k == Ks || k == Kd) {
-			sljit_emit_fop1(C, movop(k), SLJIT_FR0, 0, a.a, a.w);
-			sljit_emit_fop1(C, movop(k), d.a, d.w, SLJIT_FR0, 0);
-		} else
-			sljit_emit_op1(C, movop(k), d.a, d.w, a.a, a.w);
+		movo(k, d, mop(i->arg[0], SLJIT_R2));
 		return;
 	load:   /* (through a register: a narrow move to memory stores only its width) */
 		a = mop(i->arg[0], SLJIT_R2);
+		if (SLJIT_IS_REG(d.a)) {
+			sljit_emit_op1(C, op | w, d.a, 0, a.a, a.w);
+			return;
+		}
 		sljit_emit_op1(C, op | w, SLJIT_R0, 0, a.a, a.w);
 		sljit_emit_op1(C, movop(k), d.a, d.w, SLJIT_R0, 0);
 		return;
@@ -1825,7 +2365,7 @@ instr(Ins *i)
 	store:
 		b = mop(i->arg[1], SLJIT_R2);
 		a = iop(i->arg[0], SLJIT_R0);
-		if (a.a != SLJIT_IMM && a.a != SLJIT_R0) {
+		if (a.a != SLJIT_IMM && !SLJIT_IS_REG(a.a)) {
 			sljit_emit_op1(C, op == SLJIT_MOV ? SLJIT_MOV : SLJIT_MOV32, SLJIT_R0, 0, a.a, a.w);
 			a = (Opd){SLJIT_R0, 0};
 		}
@@ -1835,10 +2375,7 @@ instr(Ins *i)
 	case Ostored:
 		k = i->op == Ostores ? Ks : Kd;
 		b = mop(i->arg[1], SLJIT_R2);
-		a = fop(i->arg[0], k, SLJIT_FR0);
-		if (a.a != SLJIT_FR0)
-			sljit_emit_fop1(C, movop(k), SLJIT_FR0, 0, a.a, a.w);
-		sljit_emit_fop1(C, movop(k), b.a, b.w, SLJIT_FR0, 0);
+		movo(k, b, fop(i->arg[0], k, SLJIT_FR0));
 		return;
 	case Oextsb: op = SLJIT_MOV_S8; goto ext;
 	case Oextub: op = SLJIT_MOV_U8; goto ext;
@@ -1848,6 +2385,10 @@ instr(Ins *i)
 	case Oextuw: op = SLJIT_MOV_U32; w = 0; goto ext;
 	ext:
 		a = iop(i->arg[0], SLJIT_R0);
+		if (SLJIT_IS_REG(d.a)) {
+			sljit_emit_op1(C, op | w, d.a, 0, a.a, a.w);
+			return;
+		}
 		sljit_emit_op1(C, op | w, SLJIT_R0, 0, a.a, a.w);
 		sljit_emit_op1(C, movop(k), d.a, d.w, SLJIT_R0, 0);
 		return;
@@ -1970,21 +2511,87 @@ instr(Ins *i)
 static void
 jumpto(Blk *b, struct sljit_jump *j)
 {
-	jmps = realloc(jmps, (njmps + 1) * sizeof *jmps);
-	if (!jmps)
-		abort();
+	MORE(jmps, njmps, cjmps);
 	jmps[njmps].j = j;
 	jmps[njmps++].to = b;
 }
 
 /* by block: its phis are written by its predecessors' edges directly, not through their staging slots (see the top) */
 static char *direct;
+enum { NCOPY = 32 };
 
+/* phi p's copy of a leaves its register as it is */
+static int
+nocopy(Phi *p, Ref a)
+{
+	return rtype(a) == RTmp && treg[a.val] && treg[a.val] == treg[p->to.val] && fn->tmp[a.val].cls == p->cls;
+}
+
+/* whether the edge from b to s has copies to make */
+static int
+hascopies(Blk *b, Blk *s)
+{
+	for (Phi *p = s->phi; p; p = p->link)
+		if (!direct[s->id] || !nocopy(p, phiarg(p, b)))
+			return 1;
+	return 0;
+}
+
+/* a copy's source is the place d, of class k (an integer and a floating point register may have the same number) */
+typedef struct { Opd d, s; Ref r; int k, tmp; } Copy;
+
+static int
+reads(Copy *c, Opd d, int k)
+{
+	return c->tmp && c->s.a == d.a && c->s.w == d.w && (c->k == Ks || c->k == Kd) == (k == Ks || k == Kd);
+}
+
+/* the copies of an edge, all at once: one whose target another still reads waits for it; when all of them wait (a
+   cycle), the value one of them would lose goes to R1 or FR1 first */
 static void
 phicopies(Blk *b, Blk *s)
 {
-	for (Phi *p = s->phi; p; p = p->link)
-		mov(p->cls, direct[s->id] ? slot(p->to) : SP((sljit_sw)p->visit), phiarg(p, b));
+	Copy c[NCOPY], x;
+	int n = 0;
+
+	if (!direct[s->id]) {
+		for (Phi *p = s->phi; p; p = p->link)
+			mov(p->cls, SP((sljit_sw)p->visit), phiarg(p, b));
+		return;
+	}
+	for (Phi *p = s->phi; p; p = p->link) {
+		x.r = phiarg(p, b);
+		if (nocopy(p, x.r) || req(x.r, p->to))
+			continue;
+		x.k = p->cls;
+		x.d = slot(p->to);
+		x.tmp = rtype(x.r) == RTmp;
+		x.s = x.tmp ? slot(x.r) : (Opd){0, 0};
+		c[n++] = x;
+	}
+	while (n) {
+		int done = 0;
+		for (int i = 0; i < n; i++) {
+			int wait = 0;
+			for (int j = 0; j < n; j++)
+				wait |= j != i && reads(&c[j], c[i].d, c[i].k);
+			if (wait)
+				continue;
+			if (c[i].tmp)
+				movo(c[i].k, c[i].d, c[i].s);
+			else
+				mov(c[i].k, c[i].d, c[i].r);
+			c[i--] = c[--n];
+			done = 1;
+		}
+		if (n && !done) {   /* (R1 and FR1 are free: a cycle broken before has been copied to its end) */
+			Opd t = {c[0].k == Ks || c[0].k == Kd ? SLJIT_FR1 : SLJIT_R1, 0}, d = c[0].d;
+			movo(c[0].k, t, d);
+			for (int j = 0; j < n; j++)
+				if (reads(&c[j], d, c[0].k))
+					c[j].s = t;
+		}
+	}
 }
 
 /* before a return: the dynamic allocs' area freed (the result is in its slot or register, or copied already) */
@@ -2060,6 +2667,7 @@ jump(Blk *b)
 	Blk *s;
 	int fuse;
 
+	cpos = jpos(b);
 	switch (b->jmp.type) {
 	case Jjmp:
 		phicopies(b, b->s1);
@@ -2080,7 +2688,7 @@ jump(Blk *b)
 			j = sljit_emit_jump(C, lastcond);
 		else
 			j = sljit_emit_cmp(C, SLJIT_NOT_EQUAL | SLJIT_32, a.a, a.w, SLJIT_IMM, 0);
-		if (!b->s1->phi) {
+		if (!hascopies(b, b->s1)) {
 			jumpto(b->s1, j);
 			j = 0;
 		}
@@ -2473,25 +3081,25 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 			nint++;
 		}
 	}
-	treg = xalloc((f->ntmp + 1) * sizeof *treg);
-	cxaddr = xalloc((f->ntmp + 1) * sizeof *cxaddr);
-	cxexp = xalloc((f->ntmp + 1) * sizeof *cxexp);
-	nfltmp = 0;
+	areset();
+	treg = amem((f->ntmp + 1) * sizeof *treg, 1);
+	cxaddr = amem((f->ntmp + 1) * sizeof *cxaddr, 0);
+	cxexp = amem((f->ntmp + 1) * sizeof *cxexp, 0);
 	xat = 0;
 	atalloc = 0;
 	ncsite = nstub = 0;
 	lcreg = 0;
 	if (s->tier) {   /* tiering: loopend[b] when b jumps back (a loop's last block: it counts) */
-		loopend = xalloc(f->nblk + 1);
+		loopend = amem(f->nblk + 1, 0);
 		for (b = f->start; b; b = b->link) {
 			loopend[b->id] = (b->s1 && bpos[b->s1->id] <= bpos[b->id]) || (b->s2 && bpos[b->s2->id] <= bpos[b->id]);
 			for (uint n = 0; n < b->ntab; n++)
 				loopend[b->id] |= bpos[b->tab[n]->id] <= bpos[b->id];
 		}
 	}
-	if (!getenv("QBEMIR_SLJIT_NOREG"))
-		regalloc(f, nint, &nsaved, &nfloat);
-	sljit_emit_enter(C, 0, types, 6 | SLJIT_ENTER_FLOAT(4 + nfloat), pbframe ? qsl_fprec + 1 : nint + nsaved,
+	regalloc(f, npar, nint, (needtls && !abipar) || ehmode == 1, !getenv("QBEMIR_SLJIT_NOREG"), &nsaved, &nfloat);
+	cpos = 0;
+	sljit_emit_enter(C, 0, types, (3 + NSCR) | SLJIT_ENTER_FLOAT(4 + nfloat), pbframe ? qsl_fprec + 1 : nsaved,
 	                 (sljit_s32)framesize);
 	if (outdown)
 		qsl_spadj(C, -outdown);
@@ -2504,10 +3112,13 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 			if (i->cls == Ks || i->cls == Kd)
 				sljit_emit_fop1(C, movop(i->cls), d.a, d.w, SLJIT_FR(nf++), 0);
 			else {
-				sljit_emit_op1(C, argext(i->op, i->cls), SLJIT_R0, 0, SLJIT_S(ni++), 0);
-				sljit_emit_op1(C, movop(i->cls), d.a, d.w, SLJIT_R0, 0);
+				sljit_s32 t = SLJIT_IS_REG(d.a) ? d.a : SLJIT_R0;
+				sljit_emit_op1(C, argext(i->op, i->cls), t, 0, SLJIT_S(ni++), 0);
+				if (t != d.a)
+					sljit_emit_op1(C, movop(i->cls), d.a, d.w, t, 0);
 			}
 		}
+		cpos = EPOS;
 		if (needtls)   /* (after the parameters: the call keeps no float register) */
 			tlsbase();
 	}
@@ -2519,6 +3130,7 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 		sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), frecslot, SLJIT_S(qsl_fprec), 0);
 		sljit_get_local_base(C, SLJIT_S(qsl_fprec), 0, frecslot);
 	}
+	cpos = EPOS;
 	if (ehmode == 1) {   /* this thread's flag of a landed exception */
 		fsave(0);
 		named("qbemir.eh.flag", SLJIT_ARGS0(P));
@@ -2537,7 +3149,7 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 		sf.hot = curhot;
 		hotcheck(0);
 	}
-	lbl = xalloc(f->nblk * sizeof *lbl);
+	lbl = amem(f->nblk * sizeof *lbl, 0);
 	njmps = 0;
 	{
 		sljit_sw at = phibase;
@@ -2547,16 +3159,13 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 				at += 8;
 			}
 	}
-	/* a block's phis are written directly when no phi reads another phi of the block (the copies of an edge are then
-	   independent of their order) and no jtab reaches it (its copies come before the jump) */
-	direct = xalloc(f->nblk + 1);
+	/* a block's phis are written directly unless a jtab reaches it (its copies come before the jump) or they are very many */
+	direct = amem(f->nblk + 1, 0);
 	for (b = f->start; b; b = b->link) {
-		direct[b->id] = 1;
+		int n = 0;
 		for (Phi *p = b->phi; p; p = p->link)
-			for (uint n = 0; n < p->narg; n++)
-				for (Phi *q = b->phi; q; q = q->link)
-					if (req(p->arg[n], q->to))
-						direct[b->id] = 0;
+			n++;
+		direct[b->id] = n <= NCOPY;
 	}
 	for (b = f->start; b; b = b->link)
 		if (b->jmp.type == Jjtab) {
@@ -2569,12 +3178,7 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 		curblk = b;
 		lastcmp = -1;
 		for (Phi *p = direct[b->id] ? 0 : b->phi; p; p = p->link) {
-			Opd d = slot(p->to);
-			if (p->cls == Ks || p->cls == Kd) {
-				sljit_emit_fop1(C, movop(p->cls), SLJIT_FR0, 0, SLJIT_MEM1(SLJIT_SP), p->visit);
-				sljit_emit_fop1(C, movop(p->cls), d.a, d.w, SLJIT_FR0, 0);
-			} else
-				sljit_emit_op1(C, movop(p->cls), d.a, d.w, SLJIT_MEM1(SLJIT_SP), p->visit);
+			movo(p->cls, slot(p->to), SP((sljit_sw)p->visit));
 		}
 		if (curhot && loopend[b->id])
 			hotcheck(1);
@@ -2590,6 +3194,7 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 						cplx = 1;
 					else
 						n++;
+				cpos = ipos(b, i);
 				if (cplx || n > 4 || rtype(i->arg[1]) == RType)
 					abicall(i, a0, i);
 				else
@@ -2597,6 +3202,7 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 				lastcmp = -1;
 				continue;
 			}
+			cpos = ipos(b, i);
 			if (i->op == Oblit0) {
 				blit(i->arg[0], i->arg[1], rsval(i[1].arg[0]));
 				lastcmp = -1;
@@ -2636,27 +3242,15 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 	}
 	sljit_free_compiler(C);
 	C = 0;
-	free(lbl);
 	free(allocs);
 	allocs = 0;
-	free(treg);
-	free(cxaddr);
-	free(cxexp);
-	free(direct);
 	free(loopblk);
 	free(bpos);
 	free(padof);
 	free(pads);
-	free(csites);
-	csites = 0;
-	free(stubs);
-	stubs = 0;
-	free(jmps);
-	jmps = 0;
 	free(dlab);
 	dlab = 0;
 	ndlab = 0;
-	free(loopend);
 	loopend = 0;
 	curhot = 0;
 	memset(&g, 0, sizeof g);
@@ -3030,7 +3624,7 @@ qbesljit_putlink(QbeSljit *s, size_t n, const uint64_t *val)
 {
 	SFn *f = &s->fn[n];
 	uint64_t *ty = 0;
-	QslPrologue g;
+	QslPrologue g = {0};
 
 	if (f->eh)
 		ty = xalloc(((size_t)f->eh->nty + 1) * sizeof *ty);

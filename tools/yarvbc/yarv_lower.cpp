@@ -37,6 +37,7 @@
 // and raises the errors. An integer overflow traps instead of becoming a Bignum, as in the mruby producer, so a program
 // whose integers leave 64 bits is not lowered faithfully. `%` is the floor modulo of the quotient the runtime divides (q =
 // a / b by mrbbc_binop, then a - q * b), so it has no helper of its own.
+#include "../common/pathb_text.hpp"
 #include "../common/stack_slots.hpp"
 #include "yarv_lower.hpp"
 
@@ -53,6 +54,10 @@ namespace yarvbc {
 
 namespace {
 
+using pathb_text::ir_escape;
+using pathb_text::load_tag;
+using pathb_text::store_tag;
+using pathb_text::tag_is;
 using yarv::CallInfo;
 using yarv::Insn;
 using yarv::Iseq;
@@ -99,24 +104,6 @@ std::string num(long long v) { return std::to_string(v); }
 // A label of an instruction, by its word offset.
 std::string lbl(std::size_t pc) { return "\"pc" + std::to_string(pc) + "\""; }
 
-// The bytes of a string in the IR text form the emitter reads (see tools/mrbbc/mrb_lower.cpp: ir_bytes).
-std::string ir_bytes(const std::string &s) {
-  std::string out;
-  for (unsigned char ch : s) {
-    if (ch == '"' || ch == '\\') {
-      out += '\\';
-      out += static_cast<char>(ch);
-    } else if (ch >= 0x20 && ch < 0x7f) {
-      out += static_cast<char>(ch);
-    } else {
-      char buf[8];
-      std::snprintf(buf, sizeof buf, "\\%03o", static_cast<unsigned>(ch));
-      out += buf;
-    }
-  }
-  return out;
-}
-
 // What a constant of the object table is, for a refusal message (the T_xxx types of ruby's value_type.h).
 std::string kind_name(const Value &v) {
   switch (v.kind) {
@@ -153,20 +140,6 @@ struct Fn {
 
 void copy16(Fn &f, const std::string &dst, const std::string &src) { f.line("(copy 16 " + dst + " " + src + ")"); }
 
-// The tag byte of an address, loaded into a fresh register.
-std::string load_tag(Fn &f, const std::string &addr) {
-  std::string p = f.fresh(), t = f.fresh();
-  f.line("(let " + p + " (ptr unsigned_char) (offset " + addr + " 0))");
-  f.line("(let " + t + " unsigned_char (load unsigned_char " + p + "))");
-  return t;
-}
-
-std::string tag_is(Fn &f, const std::string &tag_reg, int tag) {
-  std::string b = f.fresh();
-  f.line("(let " + b + " bool (eq unsigned_char " + tag_reg + " (const unsigned_char " + num(tag) + ")))");
-  return b;
-}
-
 // A bool register that is true when the value is falsy (nil or false: tags 0 and 1).
 std::string falsy(Fn &f, const std::string &addr) {
   std::string t = load_tag(f, addr), b = f.fresh();
@@ -181,24 +154,11 @@ std::string truthy(Fn &f, const std::string &addr) {
   return b;
 }
 
-void store_tag(Fn &f, const std::string &dst, int tag) {
-  std::string p = f.fresh();
-  f.line("(let " + p + " (ptr unsigned_char) (offset " + dst + " 0))");
-  f.line("(store unsigned_char " + p + " (const unsigned_char " + num(tag) + "))");
-}
-
-std::string load_int(Fn &f, const std::string &addr) {
-  std::string p = f.fresh(), v = f.fresh();
-  f.line("(let " + p + " (ptr long) (offset " + addr + " 8))");
-  f.line("(let " + v + " long (load long " + p + "))");
-  return v;
-}
+std::string load_int(Fn &f, const std::string &addr) { return pathb_text::load_value(f, addr, "long"); }
 
 void store_int(Fn &f, const std::string &dst, const std::string &value) {
   store_tag(f, dst, kTagInt);
-  std::string p = f.fresh();
-  f.line("(let " + p + " (ptr long) (offset " + dst + " 8))");
-  f.line("(store long " + p + " " + value + ")");
+  pathb_text::store_value(f, dst, "long", value);
 }
 
 // dst = a OP b through the runtime (mrbbc_binop: every case the fast path does not take, and the errors).
@@ -272,7 +232,7 @@ struct Symbols {
     if (it != items.end()) return it->second;
     std::string id = "yarv_sym" + std::to_string(items.size());
     items[name] = id;
-    data << "(data \"" << id << "\" (const (array " << name.size() + 1 << " (const char))) (string \"" << ir_bytes(name)
+    data << "(data \"" << id << "\" (const (array " << name.size() + 1 << " (const char))) (string \"" << ir_escape(name)
          << "\\000\"))\n";
     return id;
   }

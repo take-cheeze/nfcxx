@@ -1,0 +1,1 @@
+- `scripts/setup-qbe.sh` builds QBE with `-O2` (it had no optimisation level): QBE takes half the time, with the same output.

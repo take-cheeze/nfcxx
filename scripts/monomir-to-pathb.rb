@@ -4498,8 +4498,11 @@ drop_plans = MonomirDrops.plans(functions, types) unless $borrow
 MonomirAlloc.prune(drop_plans, functions) unless $borrow
 forwarders = MonomirScalarize.forwarding_arms(functions, types) unless $borrow
 if defined?(MonomirFunctionCache) && !$borrow && !$lib && !$linkage
-  lowered = MonomirFunctionCache.open(input, [types, $statics_names, $statics_types,
-    $extern_map, fn_path_map, iterator_paths, drop_plans, forwarders, src.scan(/^fn .+$/)])
+  fn_sigs = {}
+  src.scan(/^fn ([^\s(:]+)\(([^\n]*?)\)/) { |n, p| fn_sigs[n] = p }
+  lowered = MonomirFunctionCache.open(input, [types, $statics_names, $statics_types],
+    { extern_map: $extern_map, fn_path_map: fn_path_map, iterator_paths: iterator_paths,
+      drop_plans: drop_plans, forwarders: forwarders, fn_sigs: fn_sigs })
 end
 leaves = RustLeafCache.new(File.dirname(input)) if defined?(RustLeafCache) && !$borrow && !$lib && !$linkage
 functions.each do |fn|

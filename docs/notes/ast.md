@@ -672,7 +672,8 @@ entry that fails leaves the loop to the interpreter, and the same reason that is
 nothing. A loop the JIT refuses goes on to the C tier as before, and with the JIT off nothing changes.
 
 Files: `lib/ast/nfcast_jit.hpp` (the interface, the `jit::Code` of a loop) and `lib/ast/nfcast_jit.cpp` (the encoder, the walk over the
-tier's view of the loop, and the mapping of the code). No dependency is added: `mmap` and `mprotect` from libc, the encoder by hand.
+tier's view of the loop, and the mapping of the code). No dependency is added: `mmap` and `mprotect` from libc, the instructions' bytes from the assembler's
+encoder (`tools/qbe-as/x86-encode.h`, a header; `docs/notes/pathb-qbe-as.md`).
 The code is mapped read-write, filled, then made read and execute. `jit::available()` is true on x86-64 Linux only. On any other host
 the JIT is off: every loop is refused with the reason "not available on this host", and nothing fails to build.
 

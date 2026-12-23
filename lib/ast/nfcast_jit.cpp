@@ -58,6 +58,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+
+#include "../../tools/qbe-as/x86-encode.h"
 #define NFCAST_JIT_X64 1
 #else
 #define NFCAST_JIT_X64 0
@@ -306,7 +308,7 @@ int run(Frame& f, const Code& c, TierLoopState& st, std::uint64_t& bailouts) {
 namespace {
 
 // ---- the encoder --------------------------------------------------------------------------------------------------------------
-enum { RAX = 0, RCX = 1, RDX = 2, RSP = 4, RSI = 6, RDI = 7, R8 = 8, R9 = 9, R10 = 10 };
+enum { RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RSI = 6, RDI = 7, R8 = 8, R9 = 9, R10 = 10, R11 = 11 };
 // The condition codes of Jcc (0F 80+cc) and SETcc. Negating a condition flips the low bit: E/NE, L/GE, LE/G.
 enum Cc {
   CC_B = 0x2, CC_AE = 0x3, CC_E = 0x4, CC_NE = 0x5, CC_BE = 0x6, CC_A = 0x7, CC_S = 0x8, CC_NS = 0x9, CC_P = 0xA,
@@ -344,13 +346,34 @@ std::int64_t bits_of(double d) {
   return w;
 }
 
+namespace x86 = qbeas::x86;
+using x86::imm;
+using x86::mem;
+using x86::r32;
+using x86::r64;
+using x86::xmm;
+
+// The instructions of the code, by their AT&T names (looked up once): the bytes come from the assembler's encoder.
+struct Insns {
+  x86::Mnemonic addq{"addq"}, addsd{"addsd"}, andq{"andq"}, btcq{"btcq"}, btrq{"btrq"}, call{"call"}, cmpl{"cmpl"}, cmpq{"cmpq"}, cqto{"cqto"},
+      cvtsi2sdq{"cvtsi2sdq"}, divq{"divq"}, divsd{"divsd"}, idivq{"idivq"}, imulq{"imulq"}, leaq{"leaq"}, movabsq{"movabsq"}, movb{"movb"},
+      movl{"movl"}, movq{"movq"}, movzbl{"movzbl"}, mulsd{"mulsd"}, negq{"negq"}, notq{"notq"}, orq{"orq"}, pop{"popq"}, push{"pushq"},
+      ret{"ret"}, sarq{"sarq"}, shlq{"shlq"}, shrq{"shrq"}, sqrtsd{"sqrtsd"}, subq{"subq"}, subsd{"subsd"}, testl{"testl"}, testq{"testq"},
+      ucomisd{"ucomisd"}, xorl{"xorl"}, xorps{"xorps"}, xorq{"xorq"};
+};
+using Operands = std::vector<x86::Op>;
+static const Insns& insns() {
+  static const Insns t;
+  return t;
+}
+
 class Asm {
  public:
+  const Insns& in = insns();
   std::vector<std::uint8_t> b;
   // For the readers of the code (Code::insn_starts and pc_lines, the profiler of nfcast_jitprof.cpp): the offset of every instruction
   // emitted, and the source line of the code from each offset on. Every helper that begins an instruction calls mark() before its
-  // first byte (bytes() always takes one whole instruction, so the helpers made of several bytes() calls mark each), and a helper
-  // that calls another to begin its instruction marks the same offset twice, which counts once. The code holds no data, so the marks
+  // first byte (put() does). The code holds no data, so the marks
   // split it into instructions exactly; nothing else reads them, and the bytes are the same with or without them.
   std::vector<std::uint32_t> starts;
   std::vector<Code::PcLine> lines;
@@ -432,43 +455,17 @@ class Asm {
     b.push_back(static_cast<std::uint8_t>(0x80 | cc));
     rel32(l);
   }
-  void push_rax() {
-    mark();
-    b.push_back(0x50);
-    ++pushes_;
-  }
-  void pop_rax() {
-    mark();
-    b.push_back(0x58);
-    --pushes_;
-  }
-  void pop_rcx() {
-    mark();
-    b.push_back(0x59);
-    --pushes_;
-  }
-  void reserve(int n) {  // sub rsp, 8 * n: the stack area of the arguments of a call (counted as pushes)
-    bytes({0x48, 0x81, 0xEC});
-    u32(static_cast<std::uint32_t>(8 * n));
-    pushes_ += n;
-  }
-  void release(int n) {  // add rsp, 8 * n
-    bytes({0x48, 0x81, 0xC4});
-    u32(static_cast<std::uint32_t>(8 * n));
-    pushes_ -= n;
-  }
-  void store_arg(int k) {  // mov [rsp + 8 * k], rax
-    bytes({0x48, 0x89, 0x84, 0x24});
-    u32(static_cast<std::uint32_t>(8 * k));
-  }
+  void push_rax() { put(in.push, {r64(RAX)}); ++pushes_; }
+  void pop_rax() { put(in.pop, {r64(RAX)}); --pushes_; }
+  void pop_rcx() { put(in.pop, {r64(RCX)}); --pushes_; }
+  void reserve(int n) { put(in.subq, {imm(8 * n), r64(RSP)}); pushes_ += n; }  // sub rsp, 8 * n: the stack area of the arguments of a call (counted as pushes)
+  void release(int n) { add_rsp(n); pushes_ -= n; }  // add rsp, 8 * n
+  void store_arg(int k) { put(in.movq, {r64(RAX), mem(RSP, 8 * k)}); }  // mov [rsp + 8 * k], rax
   // The values pushed by the code emitted so far and not yet popped: a deopt drops them before it leaves the loop.
   int pushes() const { return pushes_; }
   // The registers the prologue pushed (see set_phys): with the pushes, they decide the alignment of the stack for a call.
   int saved_count() const { return static_cast<int>(saved_.size()); }
-  void add_rsp(int n) {  // add rsp, 8 * n
-    bytes({0x48, 0x81, 0xC4});
-    u32(static_cast<std::uint32_t>(8 * n));
-  }
+  void add_rsp(int n) { put(in.addq, {imm(8 * n), r64(RSP)}); }  // add rsp, 8 * n
   // REG = word K and word K = REG (REG is RAX, RCX or RDX): a memory access in REGS, or a register move when K is allocated.
   // A load of the word the instruction just before stored from the same register is left out: REG holds it already (`s = s + i`
   // then `if s > ...` stored s from RAX and read it back into RAX). Only when nothing was emitted since the store and no path reaches
@@ -495,13 +492,13 @@ class Asm {
     }
     int p = phys_of(k);
     if (p >= 0) mov_rr(reg, p);
-    else mem_op(0x8B, reg, k);
+    else put(in.movq, {mem(RBX, 8 * k), r64(reg)});
   }
   void store(int k, int reg) {
     note(k);
     int p = phys_of(k);
     if (p >= 0) mov_rr(p, reg);
-    else mem_op(0x89, reg, k);
+    else put(in.movq, {r64(reg), mem(RBX, 8 * k)});
     stored_k_ = k;
     stored_reg_ = reg;
     stored_end_ = b.size();
@@ -520,181 +517,127 @@ class Asm {
   void leave_loop() { --depth_; }
   const std::vector<long>& refs() const { return refs_; }
   // mov REG, V: the sign-extended imm32 form when V fits, else the imm64 one.
-  void mov_imm(int reg, std::int64_t v) {
-    mark();
-    std::uint8_t rex = static_cast<std::uint8_t>(0x48 | (reg >> 3));  // REX.W, and REX.B for R8-R15
-    if (v >= INT32_MIN && v <= INT32_MAX) {
-      b.push_back(rex);
-      b.push_back(0xC7);
-      b.push_back(static_cast<std::uint8_t>(0xC0 | (reg & 7)));
-      u32(static_cast<std::uint32_t>(v));
-    } else {
-      b.push_back(rex);
-      b.push_back(static_cast<std::uint8_t>(0xB8 | (reg & 7)));
-      u64(static_cast<std::uint64_t>(v));
-    }
-  }
+  void mov_imm(int reg, std::int64_t v) { put(v >= INT32_MIN && v <= INT32_MAX ? in.movq : in.movabsq, {imm(v), r64(reg)}); }
   // ---- table elements (the Table of nfcast.hpp): their memory is read and written at the interpreter's offsets. The bases are RDX and
   // RCX, and R8-R10 hold the values in between; no call is made while they hold anything.
-  void load32_mem(int reg, int base, std::int32_t disp) { mem_ext(false, 0x8B, reg, base, disp); }   // mov r32, [base+disp]
-  void load64_mem(int reg, int base, std::int32_t disp) { mem_ext(true, 0x8B, reg, base, disp); }    // mov r64, [base+disp]
-  void store64_mem(int base, std::int32_t disp, int reg) { mem_ext(true, 0x89, reg, base, disp); }   // mov [base+disp], r64
-  void store8_mem(int base, std::int32_t disp, int reg) { mem_ext(false, 0x88, reg, base, disp); }   // mov byte [base+disp], r8
-  void store8_imm_mem(int base, std::int32_t disp, std::uint8_t v) {  // mov byte [base+disp], imm8
-    mem_ext(false, 0xC6, 0, base, disp);
-    b.push_back(v);
-  }
-  void cmp64_mem_imm0(int base, std::int32_t disp) {  // cmp qword [base+disp], 0
-    mem_ext(true, 0x83, 7, base, disp);
-    b.push_back(0);
-  }
-  void movzx_eax_mem8(int base) {  // movzx eax, byte [base] (base RCX or RDX)
-    mark();
-    b.push_back(0x0F);
-    b.push_back(0xB6);
-    b.push_back(modrm(0, RAX, base));
-  }
-  void cmp_eax_imm8(std::uint8_t v) {
-    bytes({0x83, 0xF8, v});
-  }
-  void test_eax_eax() { bytes({0x85, 0xC0}); }
-  void cmp_rr(int x, int y) {  // flags of X - Y (64-bit)
-    mark();
-    b.push_back(static_cast<std::uint8_t>(0x48 | ((y >> 3) << 2) | (x >> 3)));
-    b.push_back(0x39);
-    b.push_back(modrm(3, y, x));
-  }
-  void add_rr(int dst, int src) {  // dst += src (64-bit)
-    mark();
-    b.push_back(static_cast<std::uint8_t>(0x48 | ((src >> 3) << 2) | (dst >> 3)));
-    b.push_back(0x01);
-    b.push_back(modrm(3, src, dst));
-  }
-  void sub_r_imm8(int r, std::uint8_t v) {  // r -= imm8 (64-bit)
-    mark();
-    b.push_back(static_cast<std::uint8_t>(0x48 | (r >> 3)));
-    b.push_back(0x83);
-    b.push_back(modrm(3, 5, r));
-    b.push_back(v);
-  }
-  void shl_r_imm8(int r, std::uint8_t v) {  // r <<= imm8 (64-bit)
-    mark();
-    b.push_back(static_cast<std::uint8_t>(0x48 | (r >> 3)));
-    b.push_back(0xC1);
-    b.push_back(modrm(3, 4, r));
-    b.push_back(v);
-  }
-  void cmp_esi_imm32(std::uint32_t v) {  // the entry number the code is entered with (the second argument, ESI)
-    bytes({0x81, 0xFE});
-    u32(v);
-  }
-  void add_rax_rcx() { op_rr(0x01, 0xC8); }   // add rax, rcx
-  void sub_rax_rcx() { op_rr(0x29, 0xC8); }   // sub rax, rcx
-  void imul_rax_rcx() { bytes({0x48, 0x0F, 0xAF, 0xC1}); }
-  void neg_rax() { bytes({0x48, 0xF7, 0xD8}); }
-  void mov_rcx_rax() { op_rr(0x89, 0xC1); }    // mov rcx, rax
-  void cmp_rax_rcx() { op_rr(0x39, 0xC8); }    // cmp rax, rcx (flags of rax - rcx)
-  void cmp_rax_0() { bytes({0x48, 0x83, 0xF8, 0x00}); }
-  void sub_rax_1() { bytes({0x48, 0x83, 0xE8, 0x01}); }
-  void and_rax_rcx() { op_rr(0x21, 0xC8); }   // and rax, rcx
-  void or_rax_rcx() { op_rr(0x09, 0xC8); }    // or rax, rcx
-  void xor_rax_rcx() { op_rr(0x31, 0xC8); }   // xor rax, rcx
-  void not_rax() { bytes({0x48, 0xF7, 0xD0}); }  // not rax (the bitwise ~)
+  void load32_mem(int reg, int base, std::int32_t disp) { put(in.movl, {mem(base, disp), r32(reg)}); }  // mov r32, [base+disp]
+  void load64_mem(int reg, int base, std::int32_t disp) { put(in.movq, {mem(base, disp), r64(reg)}); }  // mov r64, [base+disp]
+  void store64_mem(int base, std::int32_t disp, int reg) { put(in.movq, {r64(reg), mem(base, disp)}); }  // mov [base+disp], r64
+  void store8_mem(int base, std::int32_t disp, int reg) { put(in.movb, {x86::r8(reg), mem(base, disp)}); }  // mov byte [base+disp], r8
+  void store8_imm_mem(int base, std::int32_t disp, std::uint8_t v) { put(in.movb, {imm(v), mem(base, disp)}); }  // mov byte [base+disp], imm8
+  void cmp64_mem_imm0(int base, std::int32_t disp) { put(in.cmpq, {imm(0), mem(base, disp)}); }  // cmp qword [base+disp], 0
+  void movzx_eax_mem8(int base) { put(in.movzbl, {mem(base), r32(RAX)}); }  // movzx eax, byte [base] (base RCX or RDX)
+  void cmp_eax_imm8(std::uint8_t v) { put(in.cmpl, {imm(static_cast<std::int8_t>(v)), r32(RAX)}); }
+  void test_eax_eax() { put(in.testl, {r32(RAX), r32(RAX)}); }
+  void cmp_rr(int x, int y) { put(in.cmpq, {r64(y), r64(x)}); }  // flags of X - Y (64-bit)
+  void add_rr(int dst, int src) { put(in.addq, {r64(src), r64(dst)}); }  // dst += src (64-bit)
+  void sub_r_imm8(int r, std::uint8_t v) { put(in.subq, {imm(static_cast<std::int8_t>(v)), r64(r)}); }  // r -= imm8 (64-bit)
+  void shl_r_imm8(int r, std::uint8_t v) { put(in.shlq, {imm(v), r64(r)}); }  // r <<= imm8 (64-bit)
+  // the entry number the code is entered with (the second argument, ESI)
+  void cmp_esi_imm32(std::uint32_t v) { put(in.cmpl, {imm(static_cast<std::int32_t>(v)), r32(RSI)}); }
+  void add_rax_rcx() { put(in.addq, {r64(RCX), r64(RAX)}); }  // add rax, rcx
+  void sub_rax_rcx() { put(in.subq, {r64(RCX), r64(RAX)}); }  // sub rax, rcx
+  void imul_rax_rcx() { put(in.imulq, {r64(RCX), r64(RAX)}); }
+  void neg_rax() { put(in.negq, {r64(RAX)}); }
+  void mov_rcx_rax() { mov_rr(RCX, RAX); }  // mov rcx, rax
+  void cmp_rax_rcx() { cmp_rr(RAX, RCX); }  // cmp rax, rcx (flags of rax - rcx)
+  void cmp_rax_0() { put(in.cmpq, {imm(0), r64(RAX)}); }
+  void sub_rax_1() { put(in.subq, {imm(1), r64(RAX)}); }
+  void and_rax_rcx() { put(in.andq, {r64(RCX), r64(RAX)}); }  // and rax, rcx
+  void or_rax_rcx() { put(in.orq, {r64(RCX), r64(RAX)}); }  // or rax, rcx
+  void xor_rax_rcx() { put(in.xorq, {r64(RCX), r64(RAX)}); }  // xor rax, rcx
+  void not_rax() { put(in.notq, {r64(RAX)}); }  // not rax (the bitwise ~)
   // RAX = RAX shifted by the count in RCX, as the interpreter's shift_left (nfcr_shl): a count of 64 or more, or of -64 or less,
   // gives 0, a positive count shifts left, a negative one shifts right logically. RIGHT: the count is negated first (a >> b is
   // a << -b, with the negation wrapping as the interpreter's 0 - b does). Uses RAX and RCX only.
   void shift_rax_rcx(bool right) {
     int zero = label(), neg = label(), done = label();
     if (right) neg_rcx();
-    bytes({0x48, 0x83, 0xF9, 0x40});  // cmp rcx, 64
+    put(in.cmpq, {imm(64), r64(RCX)});
     jcc(CC_GE, zero);
-    bytes({0x48, 0x83, 0xF9, 0xC0});  // cmp rcx, -64
+    put(in.cmpq, {imm(-64), r64(RCX)});
     jcc(CC_LE, zero);
-    bytes({0x48, 0x85, 0xC9});        // test rcx, rcx
+    test_rcx_rcx();
     jcc(CC_S, neg);
-    bytes({0x48, 0xD3, 0xE0});        // shl rax, cl
+    put(in.shlq, {x86::r8(RCX), r64(RAX)});
     jmp(done);
     bind(neg);
     neg_rcx();
-    bytes({0x48, 0xD3, 0xE8});        // shr rax, cl
+    put(in.shrq, {x86::r8(RCX), r64(RAX)});
     jmp(done);
     bind(zero);
-    bytes({0x31, 0xC0});              // xor eax, eax
+    xor_eax_eax();
     bind(done);
   }
   // `x ~>> y` (nfcr_sar): a count of 63 or more fills with the sign (sar by 63), a negative one shifts left (0 from 64 on).
   void sar_rax_rcx() {
     int neg = label(), zero = label(), big = label(), done = label();
-    bytes({0x48, 0x85, 0xC9});        // test rcx, rcx
+    test_rcx_rcx();
     jcc(CC_S, neg);
-    bytes({0x48, 0x83, 0xF9, 0x3F});  // cmp rcx, 63
+    put(in.cmpq, {imm(63), r64(RCX)});
     jcc(CC_G, big);
     bind(done);                       // (the sar below is shared: rcx in 0..63)
-    bytes({0x48, 0xD3, 0xF8});        // sar rax, cl
+    put(in.sarq, {x86::r8(RCX), r64(RAX)});
     int out = label();
     jmp(out);
     bind(big);
-    bytes({0xB9, 0x3F, 0x00, 0x00, 0x00});  // mov ecx, 63
+    put(in.movl, {imm(63), r32(RCX)});
     jmp(done);
     bind(neg);
     neg_rcx();
-    bytes({0x48, 0x83, 0xF9, 0x40});  // cmp rcx, 64
+    put(in.cmpq, {imm(64), r64(RCX)});
     jcc(CC_GE, zero);
-    bytes({0x48, 0x85, 0xC9});        // test rcx, rcx (-INT64_MIN is itself)
+    test_rcx_rcx();  // (-INT64_MIN is itself)
     jcc(CC_S, zero);
-    bytes({0x48, 0xD3, 0xE0});        // shl rax, cl
+    put(in.shlq, {x86::r8(RCX), r64(RAX)});
     jmp(out);
     bind(zero);
-    bytes({0x31, 0xC0});              // xor eax, eax
+    xor_eax_eax();
     bind(out);
   }
-  void neg_rcx() { bytes({0x48, 0xF7, 0xD9}); }  // neg rcx
-  void xor_edx_edx() { bytes({0x31, 0xD2}); }
-  void div_rcx() { bytes({0x48, 0xF7, 0xF1}); }  // unsigned rdx:rax / rcx, quotient in rax
+  void neg_rcx() { put(in.negq, {r64(RCX)}); }  // neg rcx
+  void xor_edx_edx() { put(in.xorl, {r32(RDX), r32(RDX)}); }
+  void div_rcx() { put(in.divq, {r64(RCX)}); }  // unsigned rdx:rax / rcx, quotient in rax
   // Floor division and modulo (Gen::floordiv): the signed forms and the tests they use.
-  void test_rcx_rcx() { bytes({0x48, 0x85, 0xC9}); }
-  void test_rax_rax() { bytes({0x48, 0x85, 0xC0}); }
-  void test_rdx_rdx() { bytes({0x48, 0x85, 0xD2}); }
-  void cmp_rcx_m1() { bytes({0x48, 0x83, 0xF9, 0xFF}); }  // cmp rcx, -1
-  void xor_eax_eax() { bytes({0x31, 0xC0}); }
-  void cqo() { bytes({0x48, 0x99}); }                      // rdx = the sign of rax
-  void idiv_rcx() { bytes({0x48, 0xF7, 0xF9}); }           // signed rdx:rax / rcx: quotient in rax, remainder in rdx
-  void xor_rdx_rcx() { bytes({0x48, 0x31, 0xCA}); }
-  void mov_rdx_rax() { bytes({0x48, 0x89, 0xC2}); }
-  void mov_rax_rdx() { bytes({0x48, 0x89, 0xD0}); }
-  void mov_eax_imm(std::uint32_t v) {  // mov eax, imm32 (zero-extends)
-    mark();
-    b.push_back(0xB8);
-    u32(v);
-  }
+  void test_rcx_rcx() { put(in.testq, {r64(RCX), r64(RCX)}); }
+  void test_rax_rax() { put(in.testq, {r64(RAX), r64(RAX)}); }
+  void test_rdx_rdx() { put(in.testq, {r64(RDX), r64(RDX)}); }
+  void cmp_rcx_m1() { put(in.cmpq, {imm(-1), r64(RCX)}); }  // cmp rcx, -1
+  void xor_eax_eax() { put(in.xorl, {r32(RAX), r32(RAX)}); }
+  void cqo() { put(in.cqto, {}); }  // rdx = the sign of rax
+  void idiv_rcx() { put(in.idivq, {r64(RCX)}); }  // signed rdx:rax / rcx: quotient in rax, remainder in rdx
+  void xor_rdx_rcx() { put(in.xorq, {r64(RCX), r64(RDX)}); }
+  void mov_rdx_rax() { mov_rr(RDX, RAX); }
+  void mov_rax_rdx() { mov_rr(RAX, RDX); }
+  void mov_eax_imm(std::uint32_t v) { put(in.movl, {imm(v), r32(RAX)}); }  // mov eax, imm32 (zero-extends)
   // ---- floats (SSE2): the operands are in xmm0 and xmm1, the bits of a float in RAX or RCX ----
-  void movq_x_r(int x, int r) { bytes({0x66, 0x48, 0x0F, 0x6E, modrm(3, x, r)}); }   // movq xmmX, r64
-  void movq_r_x(int r, int x) { bytes({0x66, 0x48, 0x0F, 0x7E, modrm(3, x, r)}); }   // movq r64, xmmX
-  void cvtsi2sd(int x, int r) { bytes({0xF2, 0x48, 0x0F, 0x2A, modrm(3, x, r)}); }   // the integer r64 as a double
-  void sd_op(std::uint8_t opc, int dst, int src) { bytes({0xF2, 0x0F, opc, modrm(3, dst, src)}); }  // addsd 58, mulsd 59, subsd 5C, divsd 5E
-  void ucomisd(int x, int y) { bytes({0x66, 0x0F, 0x2E, modrm(3, x, y)}); }        // flags of xmmX against xmmY
-  void btc_rax_63() { bytes({0x48, 0x0F, 0xBA, 0xF8, 0x3F}); }                     // flip the sign bit (the unary minus of a float)
-  void btr_rax_63() { bytes({0x48, 0x0F, 0xBA, 0xF0, 0x3F}); }                     // clear the sign bit (math.abs of a float)
+  void movq_x_r(int x, int r) { put(in.movq, {r64(r), xmm(x)}); }  // movq xmmX, r64
+  void movq_r_x(int r, int x) { put(in.movq, {xmm(x), r64(r)}); }  // movq r64, xmmX
+  void cvtsi2sd(int x, int r) { put(in.cvtsi2sdq, {r64(r), xmm(x)}); }  // the integer r64 as a double
+  void sd_op(const x86::Mnemonic& op, int dst, int src) { put(op, {xmm(src), xmm(dst)}); }  // in.addsd, in.sqrtsd, ...
+  void ucomisd(int x, int y) { put(in.ucomisd, {xmm(y), xmm(x)}); }  // flags of xmmX against xmmY
+  void btc_rax_63() { put(in.btcq, {imm(63), r64(RAX)}); }  // flip the sign bit (the unary minus of a float)
+  void btr_rax_63() { put(in.btrq, {imm(63), r64(RAX)}); }  // clear the sign bit (math.abs of a float)
   // A call of the absolute address FN (through RAX, which holds nothing the caller needs: the operands are in xmm0 and xmm1).
   void call_abs(std::uintptr_t fn) {
     mov_imm(RAX, static_cast<std::int64_t>(fn));
-    bytes({0xFF, 0xD0});  // call rax
+    put(in.call, {x86::indirect(r64(RAX))});
   }
   void mov_rr_pub(int dst, int src) { mov_rr(dst, src); }  // mov DST, SRC (64-bit)
-  void zero_x(int x) { bytes({0x0F, 0x57, modrm(3, x, x)}); }  // xorps xmmX, xmmX: +0.0 in xmmX
-  void sub_rsp_8() { bytes({0x48, 0x83, 0xEC, 0x08}); }
-  void add_rsp_8() { bytes({0x48, 0x83, 0xC4, 0x08}); }
+  void zero_x(int x) { put(in.xorps, {xmm(x), xmm(x)}); }  // xorps xmmX, xmmX: +0.0 in xmmX
+  void sub_rsp_8() { put(in.subq, {imm(8), r64(RSP)}); }
+  void add_rsp_8() { add_rsp(1); }
   void prologue() {  // push rbx; mov rbx, rdi; push the registers in use; load every allocated word into its register
-    bytes({0x53});              // push rbx
-    bytes({0x48, 0x89, 0xFB});  // mov rbx, rdi
+    push_r(RBX);
+    mov_rr(RBX, RDI);
     for (int r : saved_) push_r(r);
     for (std::size_t k = 0; k < phys_.size(); ++k)
-      if (phys_[k] >= 0) mem_op(0x8B, phys_[k], static_cast<int>(k));
+      if (phys_[k] >= 0) put(in.movq, {mem(RBX, 8 * static_cast<int>(k)), r64(phys_[k])});
   }
   // The write-back of an allocated word K to REGS (a word in memory is already there). The loop's exits call this, then epilogue().
   void spill(int k) {
     int p = phys_of(k);
-    if (p >= 0) mem_op(0x89, p, k);
+    if (p >= 0) put(in.movq, {r64(p), mem(RBX, 8 * k)});
   }
   void epilogue() {  // a normal exit: eax = 0 (no deopt), then the restore below
     xor_eax_eax();
@@ -702,24 +645,14 @@ class Asm {
   }
   void restore_ret() {  // pop the registers in use; pop rbx; ret (EAX is the result: 0, or the deopt site)
     for (std::size_t i = saved_.size(); i-- > 0;) pop_r(saved_[i]);
-    bytes({0x5B});  // pop rbx
-    bytes({0xC3});  // ret
+    pop_r(RBX);
+    put(in.ret, {});
   }
 
   // The tier-up counter, word K of REGS (in memory: it is never allocated, these do not count as references): add 1, and compare it
   // with V (signed).
-  void add_word_1(int k) {
-    mark();
-    b.insert(b.end(), {0x48, 0x83, 0x83});  // add qword [rbx + 8k], 1
-    u32(static_cast<std::uint32_t>(8 * k));
-    b.push_back(1);
-  }
-  void cmp_word_imm32(int k, std::int32_t v) {
-    mark();
-    b.insert(b.end(), {0x48, 0x81, 0xBB});  // cmp qword [rbx + 8k], imm32
-    u32(static_cast<std::uint32_t>(8 * k));
-    u32(static_cast<std::uint32_t>(v));
-  }
+  void add_word_1(int k) { put(in.addq, {imm(1), mem(RBX, 8 * k)}); }
+  void cmp_word_imm32(int k, std::int32_t v) { put(in.cmpq, {imm(v), mem(RBX, 8 * k)}); }
   // For the counters (add_counters): where each label is bound, and the rel32 fields with their labels.
   const std::vector<long>& label_offsets() const { return labels_; }
   std::vector<std::pair<std::size_t, int>> fix_list() const {
@@ -765,56 +698,21 @@ class Asm {
     if (static_cast<std::size_t>(k) >= refs_.size()) refs_.resize(static_cast<std::size_t>(k) + 1, 0);
     refs_[static_cast<std::size_t>(k)] += 1L << (3 * depth_ < 40 ? 3 * depth_ : 40);
   }
-  void push_r(int r) {
-    mark();
-    if (r >= 8) b.push_back(0x41);
-    b.push_back(static_cast<std::uint8_t>(0x50 | (r & 7)));
-  }
-  void pop_r(int r) {
-    mark();
-    if (r >= 8) b.push_back(0x41);
-    b.push_back(static_cast<std::uint8_t>(0x58 | (r & 7)));
-  }
+  void push_r(int r) { put(in.push, {r64(r)}); }
+  void pop_r(int r) { put(in.pop, {r64(r)}); }
   // mov DST, SRC (64-bit, both registers; DST is RAX, RCX, RDX or R12-R15).
-  void mov_rr(int dst, int src) {
+  void mov_rr(int dst, int src) { put(in.movq, {r64(src), r64(dst)}); }
+  // one instruction, its operands in AT&T order (the destination last)
+  void put(const x86::Mnemonic& m, std::initializer_list<x86::Op> operands) {
     mark();
-    b.push_back(static_cast<std::uint8_t>(0x48 | ((src >> 3) << 2) | (dst >> 3)));
-    b.push_back(0x89);
-    b.push_back(static_cast<std::uint8_t>(0xC0 | ((src & 7) << 3) | (dst & 7)));
+    x86::encode(b, m, operands);
   }
-  static std::uint8_t modrm(int mod, int reg, int rm) { return static_cast<std::uint8_t>((mod << 6) | ((reg & 7) << 3) | (rm & 7)); }
-  void bytes(std::initializer_list<std::uint8_t> xs) {  // one whole instruction (see mark)
-    mark();
-    b.insert(b.end(), xs.begin(), xs.end());
-  }
-  void op_rr(std::uint8_t opc, std::uint8_t modrm_byte) { bytes({0x48, opc, modrm_byte}); }
   void u32(std::uint32_t x) {
     for (int k = 0; k < 4; ++k) b.push_back(static_cast<std::uint8_t>((x >> (8 * k)) & 0xFF));
-  }
-  void u64(std::uint64_t x) {
-    for (int k = 0; k < 8; ++k) b.push_back(static_cast<std::uint8_t>((x >> (8 * k)) & 0xFF));
   }
   void rel32(int l) {
     fixes_.push_back(Fix{b.size(), l});
     u32(0);
-  }
-  // OPC with REG (RAX..R15) and [rbx + 8 * k]: REX.W (and REX.R for R8-R15), the opcode, then ModRM (mod 10, rm 011 = rbx) and the
-  // displacement. OPC 8B is a load into REG, 89 a store from REG.
-  // OPC with REG and [BASE + DISP32] (BASE is not RSP or R12, nor RBP or R13 for a disp-less form: every operand here has one). W: REX.W.
-  void mem_ext(bool w, std::uint8_t opc, int reg, int base, std::int32_t disp) {
-    mark();
-    int rex = 0x40 | (w ? 8 : 0) | ((reg >> 3) << 2) | (base >> 3);
-    if (rex != 0x40) b.push_back(static_cast<std::uint8_t>(rex));
-    b.push_back(opc);
-    b.push_back(static_cast<std::uint8_t>(0x80 | ((reg & 7) << 3) | (base & 7)));
-    u32(static_cast<std::uint32_t>(disp));
-  }
-  void mem_op(std::uint8_t opc, int reg, int k) {
-    mark();
-    b.push_back(static_cast<std::uint8_t>(0x48 | ((reg >> 3) << 2)));
-    b.push_back(opc);
-    b.push_back(static_cast<std::uint8_t>(0x80 | ((reg & 7) << 3) | 0x03));
-    u32(static_cast<std::uint32_t>(8 * k));
   }
 };
 
@@ -1357,7 +1255,7 @@ struct Gen {
     switch (v.op) {
       case AR_DIV:  // x / y: a float division (a zero divisor gives inf, -inf or nan, no error)
         to_xmm(tl, tr);
-        a.sd_op(0x5E, 0, 1);  // divsd xmm0, xmm1
+        a.sd_op(a.in.divsd, 0, 1);
         a.movq_r_x(RAX, 0);
         return TY_FLT;
       case AR_POW:  // x ^ y: the call of pow (the interpreter's flt_pow)
@@ -1367,7 +1265,7 @@ struct Gen {
       case AR_ADD: case AR_SUB: case AR_MUL:
         if (!ints) {
           to_xmm(tl, tr);
-          a.sd_op(v.op == AR_ADD ? 0x58 : v.op == AR_SUB ? 0x5C : 0x59, 0, 1);  // addsd, subsd, mulsd
+          a.sd_op(v.op == AR_ADD ? a.in.addsd : v.op == AR_SUB ? a.in.subsd : a.in.mulsd, 0, 1);
           a.movq_r_x(RAX, 0);
           return TY_FLT;
         }
@@ -1422,7 +1320,7 @@ struct Gen {
     if (op == 1) {
       if (t == TY_INT) a.cvtsi2sd(0, RAX);
       else a.movq_x_r(0, RAX);
-      a.sd_op(0x51, 0, 0);  // sqrtsd xmm0, xmm0
+      a.sd_op(a.in.sqrtsd, 0, 0);
       a.movq_r_x(RAX, 0);
       return TY_FLT;
     }
@@ -2265,7 +2163,7 @@ struct Gen {
   void fincrement(int hi, int hs) {
     fload(0, hi);
     fload(1, hs);
-    a.sd_op(0x58, 0, 1);  // addsd
+    a.sd_op(a.in.addsd, 0, 1);
     a.movq_r_x(RAX, 0);
     a.store(hi, RAX);
   }
@@ -2578,25 +2476,22 @@ static void add_counters(const Asm& a, std::size_t page, Counted& out) {
     std::size_t at = st[k], end = k + 1 < st.size() ? st[k + 1] : b.size();
     if (si < starts.size() && starts[si] == at) {  // the update of segment SI
       std::int64_t cnt = static_cast<std::int64_t>(out.counters_at + 8 * si);
-      auto rel_after = [&](std::size_t len) {  // the displacement of the counter from the end of an instruction of LEN bytes here
-        std::int32_t d = static_cast<std::int32_t>(cnt - static_cast<std::int64_t>(out.b.size() + len));
-        for (int q = 0; q < 4; ++q) out.b.push_back(static_cast<std::uint8_t>((static_cast<std::uint32_t>(d) >> (8 * q)) & 0xFF));
+      // M on the counter: its displacement is from the end of the instruction, whose length does not depend on it
+      auto put = [&](const x86::Mnemonic& m, auto operands) {
+        std::size_t at0 = out.b.size();
+        out.starts.push_back(static_cast<std::uint32_t>(at0));
+        x86::encode(out.b, m, operands(0));
+        std::int64_t d = cnt - static_cast<std::int64_t>(out.b.size());
+        out.b.resize(at0);
+        x86::encode(out.b, m, operands(d));
       };
       if (form[si] == 8) {
-        out.starts.push_back(static_cast<std::uint32_t>(out.b.size()));
-        out.b.insert(out.b.end(), {0x48, 0x83, 0x05});  // add qword [rip + d], 1
-        rel_after(5);
-        out.b.push_back(1);
+        put(a.in.addq, [](std::int64_t d) { return Operands{imm(1), x86::rip(d)}; });
       } else {
         ++out.flag_safe;
-        out.starts.push_back(static_cast<std::uint32_t>(out.b.size()));
-        out.b.insert(out.b.end(), {0x4C, 0x8B, 0x1D});  // mov r11, [rip + d]
-        rel_after(4);
-        out.starts.push_back(static_cast<std::uint32_t>(out.b.size()));
-        out.b.insert(out.b.end(), {0x4D, 0x8D, 0x5B, 0x01});  // lea r11, [r11 + 1]
-        out.starts.push_back(static_cast<std::uint32_t>(out.b.size()));
-        out.b.insert(out.b.end(), {0x4C, 0x89, 0x1D});  // mov [rip + d], r11
-        rel_after(4);
+        put(a.in.movq, [](std::int64_t d) { return Operands{x86::rip(d), r64(R11)}; });
+        put(a.in.leaq, [](std::int64_t) { return Operands{mem(R11, 1), r64(R11)}; });
+        put(a.in.movq, [](std::int64_t d) { return Operands{r64(R11), x86::rip(d)}; });
       }
       ++si;
     }

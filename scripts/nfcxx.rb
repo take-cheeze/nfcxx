@@ -87,6 +87,11 @@
 #                  stay in its object, loads and stores must be in a live object (heap, global, escaping local), and a
 #                  freed or returned-from object cannot be used; a failure prints "file:line: safety error: ..." and
 #                  aborts. -fno-safe-pointers turns it off.
+#   -flto (NFCXX_LTO=1): link-time optimization on Path B. A compile stores the unit's IR in its object (which stays a complete
+#                  object), and a link with -flto compiles the objects that carry IR again as one module, so functions are
+#                  inlined across translation units. -fno-lto undoes it. x86-64 Linux. On the gcc backend it is gcc's -flto.
+#                  -fno-fat-lto-objects (NFCXX_LTO_SLIM=1): the object is the IR alone, about a tenth of the compile's
+#                  time, and only a link with -flto can use it. docs/notes/pathb-lto.md, tests/lto/run.sh.
 #   -fborrowck: the local borrow checker before each Path B compile (docs/notes/pathb-borrowck.md, "Driver"): a lifetime
 #                  error fails the build with its diagnostic; a construct the checker refuses is a note. -fno-borrowck is the
 #                  default. Not with --cache (a cached object would not be checked). A function marked
@@ -121,6 +126,16 @@ if borrowck
   end
   ENV["NFCXX_BORROWCK"] = borrowck == "-fborrowck" ? "1" : "0"
 end
+# -flto[=N|auto|jobserver|thin|full] / -fno-lto (the last wins): link-time optimization on Path B (docs/notes/pathb-lto.md).
+# Exported as NFCXX_LTO for scripts/pathb-cc.rb (a compile stores the unit's IR in its object) and for the Path B link, which
+# merges the objects that carry IR (scripts/pathb-lto.rb). The option stays on the command line: the routes accept it, and it
+# is part of the compile cache's key. On the gcc backend scripts/gcc-cc.rb reads the variable (gcc's own -flto).
+lto_flag = ARGV.reverse.find { |a| a == "-flto" || a.start_with?("-flto=") || a == "-fno-lto" }
+ENV["NFCXX_LTO"] = lto_flag == "-fno-lto" ? "0" : "1" if lto_flag
+# -fno-fat-lto-objects / -ffat-lto-objects (the last wins): with -flto on Path B, a compile writes a slim object, the unit's IR
+# and symbols and no code (NFCXX_LTO_SLIM for scripts/pathb-cc.rb), and the link compiles it.
+slim_flag = ARGV.reverse.find { |a| a == "-fno-fat-lto-objects" || a == "-ffat-lto-objects" }
+ENV["NFCXX_LTO_SLIM"] = slim_flag == "-fno-fat-lto-objects" ? "1" : "0" if slim_flag
 proof_flag = ARGV.reverse.find { |a| a == "-fproof" || a == "-fno-proof" }
 ARGV.reject! { |a| a == "-fproof" || a == "-fno-proof" }
 if proof_flag

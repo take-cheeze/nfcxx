@@ -338,7 +338,7 @@ void Asm::write_frames() {
 
 static std::string cwd() {
 	const char *p = getenv("PWD");
-	struct stat a, b;
+	struct stat a = {}, b = {};
 	if (p && p[0] == '/' && !stat(p, &a) && !stat(".", &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev)
 		return p;
 	std::vector<char> buf(1 << 16);

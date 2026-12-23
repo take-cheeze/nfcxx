@@ -1,15 +1,19 @@
 # The assembler for QBE's output
 
 `tools/qbe-as` assembles what QBE (`amd64_sysv`, `i386`, `arm64`, `rv64`) and Path B write into an x86-64, i386, arm64 or riscv64 ELF object
-(`--arch=x86_64`, `--arch=i386`, `--arch=arm64`, `--arch=riscv64`; the host's by default). Path B's driver uses it when asked:
+(`--arch=x86_64`, `--arch=i386`, `--arch=arm64`, `--arch=riscv64`; the host's by default).
 
-```
-NFCXX_PATHB_AS=qbe-as ./nfcxx a.cpp -o a
-```
+It is Path B's assembler for x86-64, arm64 (`PATHB_QBE_TARGET=arm64`, or an arm64 host) and `--i386` Linux objects: `scripts/pathb-cc.rb`
+runs it in place of `cc -c`. `scripts/setup-pathb.sh` builds it (`scripts/qbe-as.rb`, into `build/qbe-as`), else the first compile
+does, always with the host's `c++`, whatever `CXX` says. Without a C++ compiler `cc -c` assembles as before; a build that failed is not
+tried again until a source changes (`build/qbe-as/qbe-as.failed`). `NFCXX_PATHB_AS` chooses:
 
-`scripts/pathb-cc.rb` then builds it on first use (`scripts/qbe-as.rb`, into `build/qbe-as`) and runs it in place of
-`cc -c`. Unset or `gas` keeps GNU as. It is used for x86-64 and arm64 (`PATHB_QBE_TARGET=arm64`, or an arm64
-host), riscv64 (`PATHB_QBE_TARGET=rv64`) and `--i386` Linux objects only: `--m16`, `--target=mingw64`, `--target=csky` and the other hosts keep their assemblers. The linker is still the toolchain's.
+- unset: as above;
+- `gas`: always `cc -c`, that is GNU as;
+- `qbe-as`: the same as unset, but an assembler that cannot be built is an error, and riscv64 (`PATHB_QBE_TARGET=rv64`) uses it too. It is
+  not the default there because its objects are not `cc`'s (below).
+
+`--m16`, `--target=mingw64`, `--target=csky` and the other hosts keep their assemblers. The linker is still the toolchain's.
 Path B has no riscv64 text for its own helpers (`ASM_HELPERS` in `scripts/pathb-ssa-build`: `pathb_check` and others), so a unit that
 needs one is refused here and by `cc` alike.
 
@@ -19,13 +23,29 @@ Two in-process compilers use it by default, with `cc` for what it refuses:
 - on x86-64, nfcast-rb's compiled tier (`docs/notes/nfcast-rb.md`, "The compile"): `qbe-as` and `ld -shared` in place of
   `cc -shared`; `NFCAST_RB_AS=cc` turns it off. On arm64 it is used only when `NFCAST_RB_AS` names it: that host was not run with it.
 
-The sljit and MIR tiers and nfcast's loop JIT keep their own encoders: they write code into memory without going through text.
+nfcast's loop JIT uses its encoder without text (below). The sljit and MIR tiers keep their own: the encoder is part of those libraries.
 
 ## The library
 
 `build/qbe-as/libqbe-as.so` (`scripts/qbe-as.rb --lib`; `tools/qbe-as/libqbe-as.h`) has one function, `qbe_as_object`: text in,
 the object's bytes or the reason of a refusal out. It keeps no state, so any number of threads may call it. Its C++ runtime is
 linked in and hidden, and a C host `dlopen`s it without linking C++.
+
+## The encoder without text
+
+`tools/qbe-as/x86-encode.h` (with `base.h`, and nothing to link) is the x86-64 and i386 part of the assembler with the operands as values.
+`x86.cpp` reads text into them; a code generator makes them itself:
+
+```
+namespace x86 = qbeas::x86;
+static const x86::Mnemonic addq("addq"), movq("movq");             // looked up once
+x86::encode(bytes, addq, {x86::imm(8), x86::r64(4)});              // addq $8, %rsp
+x86::encode(bytes, movq, {x86::mem(3, 16), x86::r64(0)});          // movq 16(%rbx), %rax
+```
+
+The operands are in AT&T order, the bytes are those GNU as chooses (the shortest form), and a form without an encoding throws
+`qbeas::Refusal`. It has no symbols: `rip(d)` takes the displacement as a number, and jumps to labels are the generator's (their sizes are
+part of its layout). `lib/ast/nfcast_jit.cpp` is the user. The other architectures have no such header yet.
 
 ## The contract
 
@@ -54,7 +74,7 @@ store of a symbol) and `%hi`, `%lo`, `%pcrel_*`, `%got_pcrel_hi` and `%tprel_*`.
 `-march`: `cc -c` normally says `rv64gc` and leaves relaxation to the linker, so its objects are smaller. Not: compressed and vector
 instructions, `.option`, `la`, `.cfi_*`, `.loc` (QBE's `rv64` writes none), and LEB128 of symbols.
 
-The parts for one architecture are `x86.cpp` (both x86 ones), `arm64.cpp` and `riscv64.cpp`; `parse.cpp`, `object.cpp` and `dwarf.cpp` are shared.
+The parts for one architecture are `x86.cpp` and `x86-encode.h` (both x86 ones), `arm64.cpp` and `riscv64.cpp`; `parse.cpp`, `object.cpp` and `dwarf.cpp` are shared.
 
 ## GNU as behaviour that is easy to get wrong
 
@@ -87,6 +107,7 @@ either; not starting the `cc` driver saves another 1.5 ms.
 ## Tests
 
 `tests/qbe-as/run.sh` compares objects with GNU as's (for arm64 and riscv64: `aarch64-linux-gnu-as` and `riscv64-linux-gnu-as` on another host) for its cases, every padding length, random sources, QBE's tests and Path
-B's output, checks what must be refused and the library (`lib.c`, 8 threads), and runs programs built with it (the arm64 and riscv64 ones under
+B's output, checks what must be refused, the library (`lib.c`, 8 threads), the encoder without text (`encode.cpp`: every mnemonic with random
+operands) and when the driver uses and builds it, and runs programs built with it (the arm64 and riscv64 ones under
 qemu-user). `scripts/qbe-as-check.rb FILE.s...` compares the two
 assemblers on any source; `scripts/qbe-as-fuzz.rb DIR [COUNT] [SEED]` writes random ones. Both take `--arch=`.
