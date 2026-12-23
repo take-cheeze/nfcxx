@@ -98,25 +98,21 @@ and 4. Firmware built by GCC runs 200 random trials of each right. An 8x8 `matmu
 | the cache flush after that | 141 |
 
 These are from before loop nests were flattened ([veryl-hls.md](veryl-hls.md)). Since then `matmul` takes 519 cycles in
-the simulation's SoC and 785 with its copies; on the board that SoC does not boot (below).
+the simulation's SoC and 785 with its copies; on the board, 519 and 1195 from `start` to the end
+of the interrupt, or 2665 with the CPU copying.
 
 The SDRAM's pins have no timing constraints in LiteX's SoC with these tools. One of five builds here did not pass the BIOS's
 memory test, and the same netlist placed with another seed did: `SEED=N` for `run.sh`, which says so when it happens.
 
-Not solved: the SoC with the flattened `matmul` and its copier does not boot on the board. Three builds of it
-stopped printing in the middle of the BIOS's start, in four loads out of four, and each time the board's
-USB serial port answered nothing afterwards, for any design, until the board was plugged in again. What is known:
-
-- The same SoC boots with the kernel as it was before flattening, and with the flattened kernel but no copier. The
-  flattened kernel alone runs on the board at 81 MHz.
-- It is not the logic: in Verilator, LiteX's BIOS on the VexRiscv starts and reaches its prompt with the flattened kernel
-  and the copier in the SoC, with the same output as with the old kernel.
-- Those builds were placed blind. nextpnr 0.11.1 has timing for LUT4 only, and more than half of the LUTs that LiteX's
-  Yosys script leaves are smaller, so its 107 to 114 MHz said nothing. With them as LUT4 (`scripts/veryl-lut4.v`, which
-  `run.sh` now puts into LiteX's script) the same netlists place at 70 to 77 MHz for the 48 MHz clock.
-- That was not the cause: a SoC built that way (76.6 MHz) stopped at the same place, the fourth load of four.
-- All four stopped within the first lines the BIOS prints or soon after, before or early in the SDRAM's test, so it is
-  a time after the start more than a step of the BIOS. Whether the CPU stops, or only the serial port, is not known.
+The board's USB serial bridge can stop answering, for any design, until the board is plugged in again (JTAG goes on). It
+happened with four builds of the SoC with the flattened `matmul` and its copier, in the middle of the BIOS's banner, and
+looked like a fault of theirs. It is how the port was used: `tests/veryl/board` had left it at 1000000 baud, and the terminal
+opened it at 115200 while the SoC was already sending. With the port opened at 115200 first, one of those bitstreams booted
+to the prompt in five loads out of five, and with `run.sh` changed to that order the firmware passed in three out of three. Which part matters (the speed, the opening
+in mid-stream, or the driver's low latency setting) was not separated, nor why other builds of the SoC survived the old
+order. What was ruled out: with the transmit pin held idle two of the layouts that stopped the bridge ran three times each
+without harm, and [gowin-rs-flow](https://github.com/ciniml/gowin-rs-flow)'s timing analysis finds the layouts that stopped it
+no slower than the ones that did not.
 
 LiteX was the git version of 2026-12-22. It calls the tools `yosys` and `nextpnr-himbaechel`; the script gives YoWASP's those names.
 The firmware's C++ can also come from nfcxx: `--freestanding --emit-c --target=linux_riscv32` and a RISC-V GCC for the C. Path B has
