@@ -6318,9 +6318,44 @@ static MClass *ivl_static_class(const MV *cls) {
   }
   return c;
 }
+/* IVAR_DIRECT: the class the last mrbbc_ivl_static gave its layout (NULL: it kept the one it had) */
+static MClass *ivl_static_last;
+static int ivl_static_keys; /* (it was mrbbc_ivl_static_k's) */
+/* The lowered code reads an object's slots itself where a word and a pointer are 8 bytes, at these offsets (mrb_lower.cpp's
+ * ivar_direct_guard): a runtime laid out otherwise gives no class a family, so every guard fails. */
+#if UINTPTR_MAX > 0xffffffffu
+#define IVL_DIRECT_OK                                                                                                    \
+  (sizeof(void *) == 8 && sizeof(MV) == 8 && offsetof(MObj, cls) == 0 && offsetof(MObj, nslot) == 16 &&                 \
+   offsetof(MObj, slot) == 24 && sizeof(IvSlot) == 16 && offsetof(IvSlot, val) == 0 && offsetof(MClass, ivl_fam) == 68 && \
+   GC_OBJ == 5)
+#endif
+static void ivl_family(const MV *cls, int fam, int by_id) {
+#ifdef IVL_DIRECT_OK
+  if (IVL_DIRECT_OK && tag_of(cls) == MRBBC_CLS && cls_of(cls) == ivl_static_last) {
+    MClass *c = cls_of(cls);
+    long j;
+    /* a slot is the variable a site names by name only if the name finds the layout's symbol (not so without the symbols'
+     * names); an index is the key of a layout of keys */
+    for (j = by_id && ivl_static_keys ? c->ivl_n : 0; j < c->ivl_n; j++) {
+      const long sym = ivl_sym(c, j);
+      const char *name = sym_name(sym);
+      if (name == NULL || intern_lookup(name) != sym) break;
+    }
+    if (j == c->ivl_n) c->ivl_fam = fam;
+  }
+#else
+  (void)cls;
+  (void)fam;
+  (void)by_id;
+#endif
+  ivl_static_last = NULL;
+}
+void mrbbc_ivl_family(const MV *cls, int fam) { ivl_family(cls, fam, 0); }
+void mrbbc_ivl_family_k(const MV *cls, int fam) { ivl_family(cls, fam, 1); }
 void mrbbc_ivl_static(const MV *cls, const char *const *names, long n) {
   MClass *c = ivl_static_class(cls);
   long *l, j;
+  ivl_static_last = NULL;
   if (c == NULL || n <= 0) return;
   if (n > IVL_MAX) n = IVL_MAX;
   l = malloc((size_t)(n + 3) / 4 * 4 * sizeof *l); /* (ivl_slot's growth by 4) */
@@ -6328,14 +6363,19 @@ void mrbbc_ivl_static(const MV *cls, const char *const *names, long n) {
   for (j = 0; j < n; j++) l[j] = intern(names[j]);
   c->ivl = l;
   c->ivl_n = (uint8_t)n;
+  ivl_static_last = c;
+  ivl_static_keys = 0;
 }
 #if !MRBBC_NO_SYMTAB
 /* (--sym-ids: keys are the names' two-byte indexes in the module's symbol table; with its ROM index they are the layout) */
 void mrbbc_ivl_static_k(const MV *cls, const unsigned char *keys, long n) {
   MClass *c = ivl_static_class(cls);
   long *l, j;
+  ivl_static_last = NULL;
   if (c == NULL || n <= 0) return;
   if (n > IVL_MAX) n = IVL_MAX;
+  ivl_static_last = c;
+  ivl_static_keys = 1;
   if (symtab_sorted != NULL || symtab == NULL) {
     c->ivl = keys;
     c->ivl_n = (uint8_t)n;
@@ -6640,8 +6680,11 @@ typedef struct IvarIC {
   MV *node;
   long epoch;
   const long *eptr;
-  int lkey;       /* the variable's key (ivar_ic_lkey) and slot + 1 (0: no slot) in the layout of the last object that had */
-  unsigned slot1; /* one: another object is tried there first (ivar_ic_slot, which tests its own class's layout) */
+  /* IVAR_CLASS: an object of class kcls keeps the variable in slot (kpack & 0xff) - 1, set or not; the rest of kpack is the
+   * ivar epoch then, so the class is not one freed since. A class's layout only grows, and a variable with a slot of an
+   * object is never on its list (obj_ivar_at): any object of kcls with that many slots has it there. */
+  unsigned long long kpack;
+  const struct MClass *kcls;
 } IvarIC;
 typedef char ivar_ic_fits[sizeof(IvarIC) <= MRBBC_IVAR_IC_BYTES ? 1 : -1];
 /* In the word layouts the lowering reads a cell itself (mrb_lower.cpp's emit_getiv): a hit is self's word at offset 0, a
@@ -6670,39 +6713,65 @@ static void ivar_ic_fill(IvarIC *ic, const MV *self, MV *v) {
 static inline long ivar_ic_lkey(const MClass *c, long j) {
   return c->ivl_rom ? -1 - ivl_key(c, j) : ((const long *)c->ivl)[j];
 }
+#define IVAR_KEPOCH ((unsigned long long)ivar_epoch & 0xffffffffffffffull)
+/* IVAR_CLASS: the cell learns that o's class keeps its variable in slot j */
+static inline void ivar_ic_klearn(IvarIC *ic, const MObj *o, long j) {
+  ic->kcls = o->cls;
+  ic->kpack = IVAR_KEPOCH << 8 | (unsigned long long)(j + 1);
+}
 /* ivar_ic_fill of the variable a lookup by name found, and its slot */
 static void ivar_ic_learn(IvarIC *ic, const MV *self, MV *v) {
   ivar_ic_fill(ic, self, v);
   if (tag_of(self) == MRBBC_OBJ) {
     const MObj *o = obj_of(self);
     const uintptr_t off = (uintptr_t)v - (uintptr_t)o->slot; /* (wraps past every slot when v is on a list) */
-    if (off < o->nslot * sizeof(IvSlot)) {
-      const long j = (long)(off / sizeof(IvSlot)), key = ivar_ic_lkey(o->cls, j);
-      if (key <= INT_MAX) {
-        ic->lkey = (int)key;
-        ic->slot1 = (unsigned)j + 1;
-      }
-    }
+    if (off < o->nslot * sizeof(IvSlot)) ivar_ic_klearn(ic, o, (long)(off / sizeof(IvSlot)));
   }
 }
-/* self's variable at the cell's slot, or NULL: its class's layout has another name there, or the variable is not set */
-static inline MV *ivar_ic_slot(const IvarIC *ic, const MV *self) {
+/* IVAR_CLASS: self's slot of the cell's variable (it may be unset), or NULL when the cell does not tell. An object of
+ * another class whose layout names the slot as kcls's does (a subclass) has it there too, and becomes the cell's class. */
+static inline __attribute__((always_inline)) MV *ivar_ic_kslot(IvarIC *ic, const MV *self) {
+  const unsigned n = (unsigned)(ic->kpack & 0xff);
   MObj *o;
-  if (ic->slot1 == 0 || tag_of(self) != MRBBC_OBJ) return NULL;
+  if (ic->kcls == NULL || ic->kpack >> 8 != IVAR_KEPOCH || tag_of(self) != MRBBC_OBJ) return NULL;
   o = obj_of(self);
-  if (ic->slot1 > o->nslot || ivar_ic_lkey(o->cls, (long)ic->slot1 - 1) != ic->lkey) return NULL;
-  return iv_unset(&o->slot[ic->slot1 - 1].val) ? NULL : &o->slot[ic->slot1 - 1].val;
+  if (o->nslot < n) return NULL;
+  if (o->cls != ic->kcls) {
+    if (ivar_ic_lkey(o->cls, (long)n - 1) != ivar_ic_lkey(ic->kcls, (long)n - 1)) return NULL;
+    ic->kcls = o->cls;
+  }
+  return &o->slot[n - 1].val;
+}
+/* the set variable of self the cell names by its class, or NULL */
+static inline MV *ivar_ic_slot(IvarIC *ic, const MV *self) {
+  MV *v = ivar_ic_kslot(ic, self);
+  return v == NULL || iv_unset(v) ? NULL : v;
+}
+/* IVAR_CLASS for a variable self does not have: its slot, if its class has one for the name (sym, or -1 to look name up) */
+static void ivar_ic_klearn_unset(IvarIC *ic, const MV *self, const char *name, long sym) {
+  MObj *o;
+  long j;
+  if (tag_of(self) != MRBBC_OBJ) return;
+  o = obj_of(self);
+  if (o->nslot == 0 || (sym < 0 && (sym = intern_lookup(name)) < 0)) return;
+  j = ivl_find(o->cls, sym);
+  if (j >= 0 && j < o->nslot) ivar_ic_klearn(ic, o, j);
 }
 
 void mrbbc_getiv_ic(MV *dst, const MV *self, const char *name, void *cell) {
   IvarIC *ic = cell;
   MV *v;
-  if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self)) {
+  const int fresh = ic->epoch == (long)ivar_epoch;
+  if (fresh && same_value(&ic->self, self)) {
     rc_fput(dst, *ivar_val(ic->node));
     return;
   }
-  if ((v = ivar_ic_slot(ic, self)) != NULL) {
-    ivar_ic_fill(ic, self, v);
+  if ((v = ivar_ic_kslot(ic, self)) != NULL) {
+    if (iv_unset(v)) {
+      rc_fput(dst, nil_value());
+      return;
+    }
+    ivar_ic_fill(ic, self, v); /* (the next read of the same object is the lowered code's own hit) */
     rc_fput(dst, *ivar_val(v));
     return;
   }
@@ -6711,6 +6780,7 @@ void mrbbc_getiv_ic(MV *dst, const MV *self, const char *name, void *cell) {
     rc_fput(dst, *ivar_val(v));
     return;
   }
+  ivar_ic_klearn_unset(ic, self, name, -1);
   rc_fput(dst, nil_value());
 }
 
@@ -6774,12 +6844,13 @@ void mrbbc_setiv_ic(const MV *self, const char *name, const MV *val, void *cell)
     rc_set_item(ic->node, *val);
     return;
   }
-  check_mutable(self);
-  if ((v = ivar_ic_slot(ic, self)) != NULL) {
+  /* (kslot's self is an object, which has a header) */
+  if ((v = ivar_ic_slot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
     ivar_ic_fill(ic, self, v);
     rc_set_item(v, *val);
     return;
   }
+  check_mutable(self);
   mrbbc_setiv(self, name, val);
   if ((v = ivar_ref(self, name)) != NULL) ivar_ic_learn(ic, self, v);
 }
@@ -6834,12 +6905,17 @@ void mrbbc_getiv_ic_i(MV *dst, const MV *self, int sym, void *cell) {
     mrbbc_getiv_ic(dst, self, sym_at(sym), cell);
     return;
   }
-  if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self)) {
+  const int fresh = ic->epoch == (long)ivar_epoch;
+  if (fresh && same_value(&ic->self, self)) {
     rc_fput(dst, *ivar_val(ic->node));
     return;
   }
-  if ((v = ivar_ic_slot(ic, self)) != NULL) {
-    ivar_ic_fill(ic, self, v);
+  if ((v = ivar_ic_kslot(ic, self)) != NULL) {
+    if (iv_unset(v)) {
+      rc_fput(dst, nil_value());
+      return;
+    }
+    ivar_ic_fill(ic, self, v); /* (the next read of the same object is the lowered code's own hit) */
     rc_fput(dst, *ivar_val(v));
     return;
   }
@@ -6885,12 +6961,13 @@ void mrbbc_setiv_ic_i(const MV *self, int sym, const MV *val, void *cell) {
     rc_set_item(ic->node, *val);
     return;
   }
-  check_mutable(self);
-  if ((v = ivar_ic_slot(ic, self)) != NULL) {
+  /* (kslot's self is an object, which has a header) */
+  if ((v = ivar_ic_slot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
     ivar_ic_fill(ic, self, v);
     rc_set_item(v, *val);
     return;
   }
+  check_mutable(self);
   ivar_set(self, symtab != NULL && sym < symtab_n ? sym_at(sym) : NULL, sym_static_id(sym), val);
   if ((v = ivar_ref_i(self, sym)) != NULL) ivar_ic_learn(ic, self, v);
 }

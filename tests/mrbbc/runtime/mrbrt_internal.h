@@ -590,6 +590,11 @@ typedef struct MClass {
   uint8_t registered : 1;       /* linked into the class registry (register_class) */
   uint8_t ivl_n;
   uint8_t own_name;         /* name is the class's own buffer (a full name, A::B), freed with it */
+  /* IVAR_DIRECT: the number the lowering gave the class's static layout (mrbbc_ivl_family), 0 for a class without one: the
+   * lowered code reads it (mrb_lower.cpp's ivar_direct_guard) to tell that an object's slots are that layout's */
+#if UINTPTR_MAX > 0xffffffffu
+  int32_t ivl_fam;
+#endif
 #ifndef MRBBC_NO_ESC_POOL
   /* Instances that died in the lowered code that owned them (mrbbc_obj_dead), for the next new of the class to reuse
    * (mrbbc_new_simple): valid while esc_gen is the count of collections (a collection empties the pool).
