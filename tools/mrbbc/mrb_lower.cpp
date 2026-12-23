@@ -891,6 +891,9 @@ struct Ctx {
   // instruction it is at (SIZE_MAX: none) and the object kind of that class's values
   std::size_t isa_pc = SIZE_MAX;
   int isa_kind = 0;
+  // the same for `Array === x` (a `when Array`): the send whose receiver is the core class and whose argument a MOVE set
+  std::size_t eqq_pc = SIZE_MAX;
+  int eqq_kind = 0;
   // Call facts (call_facts_send_prepare): the send the narrowed arms are for, and the method numbers those arms keep
   const mrb::Insn *cf_insn = nullptr;
   std::set<int> cf_keep;
@@ -1828,7 +1831,11 @@ void emit_ary_size(Ctx &c, const std::string &dst, const std::string &recv, cons
 // subclass has the kind too) is of C when its kind is C's, and a small Integer is of none. Any other receiver falls
 // through to the caller's runtime call (an instance may be a BasicObject, which has no is_a?).
 constexpr int kGcStr = 1, kGcHash = 3, kGcClo = 10;
-void emit_isa_core(Ctx &c, const std::string &r, int kind, const std::string &done) {
+constexpr int kGcObj = 5;
+// (r is the value tested and dst the register the answer goes to: the same one for is_a?, the class's for ===. objects:
+// an instance of a program class is of none of the three either, where every such instance has is_a? (no class under
+// BasicObject alone) or the test is the class's ===.)
+void emit_isa_core(Ctx &c, const std::string &r, const std::string &dst, int kind, const std::string &done, bool objects) {
   const std::string wt = wty(), w = load_word(c, r);
   std::string m = c.fresh(), al = c.fresh(), nz = c.fresh(), pp = c.fresh(), p = c.fresh(), kp = c.fresh(), k = c.fresh();
   c.line("(let " + m + " " + wt + " (and " + wt + " " + w + " " + wconst(7) + "))");
@@ -1839,18 +1846,19 @@ void emit_isa_core(Ctx &c, const std::string &r, int kind, const std::string &do
   c.line("(let " + p + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
   c.line("(let " + kp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kKindBeforeObject) + "))");
   c.line("(let " + k + " unsigned_char (load unsigned_char " + kp + "))");
-  for (int other : {kGcStr, kGcAry, kGcHash}) {
+  for (int other : {kGcStr, kGcAry, kGcHash, kGcObj}) {
+    if (other == kGcObj && !objects) continue;
     const std::string is = c.fresh();
     c.line("(let " + is + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(other) + ")))");
     c.line("(if " + is + " (then");
-    store_tag(c, r, other == kind ? kTagTrue : kTagFalse);
+    store_tag(c, dst, other == kind ? kTagTrue : kTagFalse);
     c.line("(goto " + done + ")");
     c.line("))");
   }
   c.line("))))");
   const std::string small = word_is_int(c, w);
   c.line("(if " + small + " (then");
-  store_tag(c, r, kTagFalse);
+  store_tag(c, dst, kTagFalse);
   c.line("(goto " + done + ")");
   c.line("))");
 }
@@ -7384,6 +7392,27 @@ int isa_core_kind(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb
   return kind;
 }
 
+// ISA_INLINE for a class's ===: the GC kind of the core class whose === (or __case_eqq, a `when`'s) the send at insns[idx]
+// is, or 0. The receiver is a GETCONST of Array, String or Hash that resolves to the core class, and the argument the
+// MOVE between the two instructions.
+int eqq_core_kind(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
+                  const std::set<std::size_t> &landing, std::size_t idx) {
+  if (!g_isa_inline || !sh.closed_world_consts || !word_layout() || g_value_bytes != g_pointer_bytes || idx < 2) return 0;
+  const mrb::Insn &in = insns[idx], &mv = insns[idx - 1], &get = insns[idx - 2];
+  if (in.op != mrb::OP_SEND || in.ext != 0 || in.args.size() < 3 || in.args[2] != 1) return 0;
+  const std::string name = sym_at(irep, in.args[1], in.pc);
+  if (name != "===" && name != "__case_eqq") return 0;
+  if (mv.op != mrb::OP_MOVE || mv.ext != 0 || mv.args.size() < 2 || mv.args[0] != in.args[0] + 1 || mv.args[1] == in.args[0])
+    return 0;
+  if (get.op != mrb::OP_GETCONST || get.ext != 0 || get.args.size() < 2 || get.args[0] != in.args[0] ||
+      landing.count(in.pc) != 0 || landing.count(mv.pc) != 0)
+    return 0;
+  const std::string cls = sym_at(irep, get.args[1], get.pc);
+  const int kind = cls == "Array" ? kGcAry : cls == "String" ? kGcStr : cls == "Hash" ? kGcHash : 0;
+  if (kind == 0 || const_resolve(sh, irep, cls).kind != CKind::Native) return 0;
+  return kind;
+}
+
 void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
   sh.closed_world_consts = false;
   if (!g_closed_consts) return;
@@ -10016,7 +10045,7 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
         const std::string ok = done_label(c);
         int which = 0;
         reflection_method(sym_at(body, x[1], q.pc), which);
-        emit_isa_core(c, c.reg(x[0]), kind, ok);
+        emit_isa_core(c, c.reg(x[0]), c.reg(x[0]), kind, ok, !sh.basic_object);
         const auto scope = sh.lexical.find(&body);
         const std::string cname = sym_str_arg(sh, sym_at(body, g.args[1], g.pc));
         if (scope == sh.lexical.end() || scope->second.empty()) {
@@ -11745,7 +11774,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     std::string done;
     if (c.isa_pc == in.pc) {
       done = done_label(c);
-      emit_isa_core(c, c.reg(a), c.isa_kind, done);
+      emit_isa_core(c, c.reg(a), c.reg(a), c.isa_kind, done, !sh.basic_object);
     }
     emit_call_checked(c, "mrbbc_reflect", c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const int " +
            num(which) + ")");
@@ -11901,8 +11930,15 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (regex) {
     // =~, ===, match? and match of R[a] with R[a+1] (mrbbc_regex_send). === of a program object runs its ==, so the unwind
     // check follows it, as the reflection's does
+    // (ISA_INLINE: the core class's === decided for the common arguments; an instance of a program class is of none)
+    std::string done;
+    if (c.eqq_pc == in.pc && rx_which == kRxEqq) {
+      done = done_label(c);
+      emit_isa_core(c, c.reg(a + 1), c.reg(a), c.eqq_kind, done, true);
+    }
     emit_call_checked(c, "mrbbc_regex_send", c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const int " +
            num(rx_which) + ")");
+    if (!done.empty()) c.line("(label " + done + ")");
   } else if (regex_at) {
     c.line("(eval (call void &\"mrbbc_regex_send_at\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) + " (const int " +
            num(name == "match" ? kRxMatch : kRxMatchP) + ")))");
@@ -13229,7 +13265,8 @@ std::size_t slot_values(const Ctx &c) {
 // RT_DIRECT: mrbbc_frame_link of the frame's n values in place (ENTER_INLINE). The record (MrbbcGCFrame, whose layout mrbrt.c
 // checks) is a pointer-sized word a field: prev (the runtime's gc_top), base, n, pin, alias_owner (the owner a lookup left,
 // which it takes), own, clo, error and saved_error; gc_top becomes the record.
-std::string frame_link_ir(Ctx &c, unsigned long n) {
+// take_alias false is mrbbc_gc_enter's record (a block's frame): no alias owner, and the pending one left as it is.
+std::string frame_link_ir(Ctx &c, unsigned long n, bool take_alias = true) {
   std::ostringstream o;
   const long P = g_pointer_bytes;
   auto field = [&](int k) {
@@ -13239,7 +13276,8 @@ std::string frame_link_ir(Ctx &c, unsigned long n) {
   };
   const std::string tp = "@\"mrbbc_rt_gc_top\"", ap = "@\"mrbbc_rt_alias_owner\"", top = c.fresh(), ao = c.fresh();
   o << "    (let " << top << " (ptr unsigned_char) (load (ptr unsigned_char) " << tp << "))\n";
-  o << "    (let " << ao << " (ptr unsigned_char) (load (ptr unsigned_char) " << ap << "))\n";
+  if (take_alias) o << "    (let " << ao << " (ptr unsigned_char) (load (ptr unsigned_char) " << ap << "))\n";
+
   const std::string f0 = c.fresh(), f1 = c.fresh(), f4 = c.fresh();
   o << "    (let " << f0 << " (ptr (ptr unsigned_char)) (offset $\"gcf\" 0))\n";
   o << "    (store (ptr unsigned_char) " << f0 << " " << top << ")\n";
@@ -13249,13 +13287,18 @@ std::string frame_link_ir(Ctx &c, unsigned long n) {
   o << "    (store long " << f2 << " (const long " << n << "))\n";
   const std::string f3 = field(3);
   o << "    (store long " << f3 << " (const long 0))\n";
-  o << "    (let " << f4 << " (ptr (ptr unsigned_char)) (offset $\"gcf\" " << 4 * P << "))\n";
-  o << "    (store (ptr unsigned_char) " << f4 << " " << ao << ")\n";
+  if (take_alias) {
+    o << "    (let " << f4 << " (ptr (ptr unsigned_char)) (offset $\"gcf\" " << 4 * P << "))\n";
+    o << "    (store (ptr unsigned_char) " << f4 << " " << ao << ")\n";
+  } else {
+    const std::string z = field(4);
+    o << "    (store long " << z << " (const long 0))\n";
+  }
   for (int k = 5; k < gc_frame_words(); ++k) {  // with source positions, pos_file and pos_line too
     const std::string fk = field(k);
     o << "    (store long " << fk << " (const long 0))\n";
   }
-  o << "    (store long " << ap << " (const long 0))\n";
+  if (take_alias) o << "    (store long " << ap << " (const long 0))\n";
   o << "    (store (ptr unsigned_char) " << tp << " $\"gcf\")\n";
   return o.str();
 }
@@ -13376,6 +13419,19 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
             << "  (let " << c.enter_given << " long (call long &\"mrbbc_bind\" " << r1 << " %1 %3 %4 (const long "
             << c.enter_shape << ")))\n";
       }
+    }
+  } else if (g_enter_inline && g_rt_direct && word_layout() && region_data.empty() && frame_regs + slot_values(c) <= kEnterInlineMax) {
+    // mrbbc_gc_enter in place, as ENTER_INLINE does a method's: a block runs it at every yield. Each register is one store
+    // of nil's word, then the record.
+    const std::size_t n = frame_regs + slot_values(c);
+    for (std::size_t i = 0; i < n; ++i) {
+      const std::string dp = c.fresh();
+      out << "  (let " << dp << " (ptr " << wty() << ") (offset $\"frame\" " << i * g_value_bytes << "))\n";
+      out << "  (store " << wty() << " " << dp << " " << wconst(word_of_tag(kTagNil)) << ")\n";
+    }
+    out << frame_link_ir(c, n, false);
+    if (errors) {
+      out << "  (eval (call void &\"mrbbc_error_roots\" $\"gcf\" $\"rerr\" $\"" << saved_error << "\"))\n";
     }
   } else {
     out << "  (eval (call void &\"mrbbc_gc_enter\" $\"gcf\" $\"frame\" (const long " << frame_regs + slot_values(c) << ")))\n";
@@ -20477,6 +20533,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     if (!lit_skip && idx > 0) {
       const int kind = isa_core_kind(sh, irep, insns, landing, idx);
       if (kind != 0) c.isa_pc = in.pc, c.isa_kind = kind;
+    }
+    c.eqq_pc = SIZE_MAX;
+    if (!lit_skip && idx > 1) {
+      const int kind = eqq_core_kind(sh, irep, insns, landing, idx);
+      if (kind != 0) c.eqq_pc = in.pc, c.eqq_kind = kind;
     }
     // FREEZE_FOLD: a send the facts decide is its bool (freeze_fold_answer); a register that is an unboxed local keeps its send
     const int fold = !lit_skip && idx >= def_run_end && elided_pc != in.pc && fused_pc != in.pc

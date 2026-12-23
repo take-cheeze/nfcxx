@@ -9958,22 +9958,43 @@ static inline void idx_put(MHash *h, size_t i, unsigned long v) {
 #define HASH_IDX_SLOTS 4
 #endif
 
+/* The codes of the indexed keys (the low 32 bits: the index has at most 2^32 slots), kept after the index's slots in its
+ * block, idx_cap / 2 of them: an index is rebuilt before its keys pass that. A rebuild at a larger size places the keys
+ * it had by these, with no code computed again (a String key's was a pass over its bytes at every doubling). */
+static inline uint32_t *hash_codes(const MHash *h) {
+  return (uint32_t *)(void *)((char *)h->idx + (size_t)h->idx_cap * (h->fl.idx32 ? sizeof(uint32_t) : sizeof(uint16_t)));
+}
+
 /* index keys[idx_n, len): 0 when a key has no code (the index is then off) */
 static int hash_index_sync(MHash *h) {
   long k;
+  uint32_t *codes;
   if (h->fl.idx_off) return 0;
   if (h->idx_n == h->len && h->idx) return 1;
   if (h->idx_cap < 2 * h->len || (h->len > 0xffff && !h->fl.idx32)) {
-    /* at most half full; rebuilt from the first key at twice the size */
-    long cap = 64;
+    /* at most half full; rebuilt at twice the size, the keys it had from their codes */
+    long cap = 64, had = h->idx != NULL ? h->idx_n : 0;
+    const int wide = h->len > 0xffff;
+    void *block;
+    uint32_t *old = h->idx != NULL ? hash_codes(h) : NULL;
+    size_t m, i;
     while (cap < HASH_IDX_SLOTS * h->len) cap *= 2;
+    block = calloc(1, (size_t)cap * (wide ? sizeof(uint32_t) : sizeof(uint16_t)) + (size_t)(cap / 2) * sizeof(uint32_t));
+    if (block == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    codes = (uint32_t *)(void *)((char *)block + (size_t)cap * (wide ? sizeof(uint32_t) : sizeof(uint16_t)));
+    if (had > 0) memcpy(codes, old, (size_t)had * sizeof(uint32_t));
     free(h->idx);
-    h->fl.idx32 = h->len > 0xffff;
-    h->idx = calloc((size_t)cap, h->fl.idx32 ? sizeof(uint32_t) : sizeof(uint16_t));
-    if (h->idx == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    h->fl.idx32 = wide;
+    h->idx = block;
     h->idx_cap = cap;
-    h->idx_n = 0;
+    m = (size_t)cap - 1;
+    for (k = 0; k < had; k++) {
+      for (i = (size_t)codes[k] & m; idx_at(h, i) != 0; i = (i + 1) & m) {}
+      idx_put(h, i, (unsigned long)(k + 1));
+    }
+    h->idx_n = had;
   }
+  codes = hash_codes(h);
   for (k = h->idx_n; k < h->len; k++) {
     uint64_t c;
     size_t m = (size_t)h->idx_cap - 1, i;
@@ -9982,11 +10003,50 @@ static int hash_index_sync(MHash *h) {
       h->fl.idx_off = 1;
       return 0;
     }
+    codes[k] = (uint32_t)c;
     for (i = (size_t)c & m; idx_at(h, i) != 0; i = (i + 1) & m) {}
     idx_put(h, i, (unsigned long)(k + 1));
   }
   h->idx_n = h->len;
   return 1;
+}
+
+/* Before key k leaves the Hash (the keys after it move down one): the index without it, placed again from the codes
+ * of the keys that stay. Dropping the index instead made each delete cost a code for every key at the next lookup. */
+static void hash_index_remove(MHash *h, long k) {
+  uint32_t *codes;
+  long n, j;
+  size_t m, i;
+  if (h->idx == NULL || h->fl.idx_off) {
+    hash_dirty(h);
+    return;
+  }
+  n = h->idx_n;
+  if (k >= n) return; /* (not indexed yet: the index names only keys before it) */
+  codes = hash_codes(h);
+  memmove(&codes[k], &codes[k + 1], (size_t)(n - k - 1) * sizeof(uint32_t));
+  n--;
+  memset(h->idx, 0, (size_t)h->idx_cap * (h->fl.idx32 ? sizeof(uint32_t) : sizeof(uint16_t)));
+  m = (size_t)h->idx_cap - 1;
+  for (j = 0; j < n; j++) {
+    for (i = (size_t)codes[j] & m; idx_at(h, i) != 0; i = (i + 1) & m) {}
+    idx_put(h, i, (unsigned long)(j + 1));
+  }
+  h->idx_n = n;
+}
+
+/* an Integer key held in the value itself (a small one in a word layout): equal to another key only as the same value */
+#if MRBBC_VALUE == 16
+#define KEY_IMM_INT(v) (tag_of(v) == MRBBC_INT)
+#else
+#define KEY_IMM_INT(v) (((v)->w & 1) != 0)
+#endif
+/* key_eql of a String key s and the key x */
+static inline int key_is_str(const MV *x, const MStr *s) {
+  const MStr *y;
+  if (tag_of(x) != MRBBC_STR) return 0;
+  y = str_of(x);
+  return y->len == s->len && (s->len == 0 || y->p == s->p || (y->p[0] == s->p[0] && memcmp(y->p, s->p, (size_t)s->len) == 0));
 }
 
 static long hash_index_linear(const MHash *h, const MV *key);
@@ -9995,6 +10055,26 @@ RT_SHARED long hash_index(const MHash *ch, const MV *key) {
   if (!h->fl.ident && h->len >= HASH_INDEX_MIN && hash_index_sync(h)) {
     uint64_t c;
     size_t m = (size_t)h->idx_cap - 1, i;
+    const int t = tag_of(key);
+    /* the common keys with their code and comparison in place (key_code's and key_eql's, which they must equal): a
+     * String by its bytes, a Symbol or an Integer in the value by the value itself */
+    if (t == MRBBC_STR) {
+      const MStr *s = str_of(key);
+      c = mix64(str_key_code(s->p, (size_t)s->len) + (uint64_t)MRBBC_STR * UINT64_C(0x9E3779B97F4A7C15));
+      for (i = (size_t)c & m; idx_at(h, i) != 0; i = (i + 1) & m) {
+        long k = (long)idx_at(h, i) - 1;
+        if (same_value(&h->keys[k], key) || key_is_str(&h->keys[k], s)) return k;
+      }
+      return -1;
+    }
+    if (t == MRBBC_SYM || (t == MRBBC_INT && KEY_IMM_INT(key))) {
+      c = mix64((uint64_t)(t == MRBBC_SYM ? sym_index(key) : int_of(key)) + (uint64_t)t * UINT64_C(0x9E3779B97F4A7C15));
+      for (i = (size_t)c & m; idx_at(h, i) != 0; i = (i + 1) & m) {
+        long k = (long)idx_at(h, i) - 1;
+        if (same_value(&h->keys[k], key)) return k;
+      }
+      return -1;
+    }
     /* a key with no code equals none of the keys, which all have one */
     if (!key_code(key, &c, 0)) return -1;
     for (i = (size_t)c & m; idx_at(h, i) != 0; i = (i + 1) & m) {
@@ -10013,6 +10093,23 @@ static long hash_index_linear(const MHash *h, const MV *key) {
       if (same_value(&h->keys[k], key)) return k;
     }
     return -1;
+  }
+  {
+    /* (the same keys as in hash_index, with no tag read per key of the Hash) */
+    const int t = tag_of(key);
+    if (t == MRBBC_SYM || (t == MRBBC_INT && KEY_IMM_INT(key))) {
+      for (k = 0; k < h->len; k++) {
+        if (same_value(&h->keys[k], key)) return k;
+      }
+      return -1;
+    }
+    if (t == MRBBC_STR) {
+      const MStr *s = str_of(key);
+      for (k = 0; k < h->len; k++) {
+        if (same_value(&h->keys[k], key) || key_is_str(&h->keys[k], s)) return k;
+      }
+      return -1;
+    }
   }
   for (k = 0; k < h->len; k++) {
     const MV *x = &h->keys[k];
@@ -10410,7 +10507,7 @@ void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which)
           return;
         }
         out = h->vals[k];
-        hash_dirty(h);
+        hash_index_remove(h, k);
         memmove(&h->keys[k], &h->keys[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
         memmove(&h->vals[k], &h->vals[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
         h->len--;
@@ -19796,6 +19893,24 @@ void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
     /* is_a?(SomeClass), the common form (x.is_a?(Array)), in a small frame: the superclass chain only, nothing allocated
      * (the receiver and the argument are the caller's registers) */
     MClass *t = cls_of(arg), *c, *object;
+    /* an instance of a program class, the receiver of most tests: its class, then the superclasses */
+    if (tag_of(recv) == MRBBC_OBJ) {
+      c = obj_of(recv)->cls;
+      if (c == t) {
+        rc_fput(dst, bool_value(1));
+        return;
+      }
+      if (c != NULL) {
+        object = object_cls();
+        while (c != NULL && c != t) c = c == object ? basic_object_cls() : c->super;
+        rc_fput(dst, bool_value(c != NULL));
+        return;
+      }
+    } else if (t->is_struct || t->is_data) {
+      /* a Struct or Data class has program objects for instances only: no String, Array, Integer or nil is one */
+      rc_fput(dst, bool_value(0));
+      return;
+    }
     /* a String or an Array (once builtin_cls has made its class; not of a program subclass): its ancestor classes are its
      * class, Object and BasicObject */
     c = is_str(recv) && !str_of(recv)->sub ? bcls[BC_STRING] : tag_of(recv) == MRBBC_ARY && ary_cls(recv) == NULL ? bcls[BC_ARRAY] : NULL;

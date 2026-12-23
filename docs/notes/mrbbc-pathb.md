@@ -4700,7 +4700,15 @@ program subclass has the kind too), and a small Integer is of none. Every other 
 before, since an instance may be a `BasicObject` or need the full answer. The test sits in the branch of the send that is
 the builtin's: a program `is_a?` or `kind_of?` is found by the lookup before it. `tests/mrbbc/lower/isa_inline.rb` has the
 receivers and `isa_inline_shadow.rb` the programs that break each assumption (a constant of the name in a module, a
-class with its own `is_a?`, a reopened core class).
+class with its own `is_a?`, a reopened core class). An instance of a program class is of none of the three, which the
+test also decides inline while no class sits under BasicObject alone (such an instance has no `is_a?`, and
+`isa_inline_basic_object.rb` checks that the runtime still raises for it). The same test serves the class's `===`
+(`when Array`): the receiver is the `GETCONST` and the argument the `MOVE` between it and the send, the answer goes to
+the receiver's register, and a program object is always decided (a class's `===` is Module's, which every object can be
+the argument of). A program that defines `===` looks it up first (`when_core_class.rb`, `when_core_class_own.rb`).
+
+A block's frame (and the top level's) is entered inline in a word layout with `--no-enter-inline` off, as a method's is:
+one store of nil per register and the record's fields, where `mrbbc_gc_enter` was called at every yield.
 
 ### Super
 

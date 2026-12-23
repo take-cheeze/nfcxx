@@ -484,6 +484,19 @@ A third round, 2,856 M to 2,796 M instructions (18% below the start): TOP_DIRECT
 functions (the sends bound direct went from 1,254 to 2,075), and CALL_INLINE then lowers `head(x)` in place at 312 of
 its 378 call sites. It was called 712,325 times a run, each with a ten-register frame for three lines.
 
+A fourth round took the items that profile listed, 2,796 M to 2,432 M instructions (29% below the start):
+
+- `Hash#delete` dropped the Hash's index, and the next lookup computed a code for every key again: 9,535 deletes cost
+  596,450 of the 683,740 codes computed in a run. The index now keeps each key's code (32 bits, after its slots), so a
+  delete places the remaining keys again without reading them, and so does an index that grows.
+- A lookup with a String, Symbol or small Integer key computes its code and compares in place, in the index and in the
+  scan of a small Hash (1,078,223 lookups, 56% with String keys).
+- A block's frame is entered inline, as ENTER_INLINE does a method's: `mrbbc_gc_enter` was called 1,762,330 times.
+- `when Array`, `when String` and `when Hash` are ISA_INLINE's test on the argument, and a program object is of none of
+  the three, inline, in `is_a?` too (while no class sits under BasicObject alone). The runtime's `is_a?` reads a
+  program object's class first and answers a Struct class's test of any other value at once.
+  `mrbbc_reflect` went from 1,047,449 calls to 552,586.
+
 What the profile shows next, by inclusive instructions: Hash indexing through `mrbbc_getidx` (7%, about 390
 instructions a call with the key's code and comparison), `mrbbc_binop` (4%), `mrbbc_regex_send` (3.9%, half of it
 `when SomeClass`), `mrbbc_hash_has_key` (3.9%), self sends through an inline cache (`mrbbc_find_ic_self`, 3.6%, 850,269
