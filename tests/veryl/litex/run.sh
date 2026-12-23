@@ -68,9 +68,14 @@ echo "#include \"$here/firmware.cpp\"" >demo/hellocpp.cpp
 make -C demo BUILD_DIR="$soc" WITH_CXX=1 >"$tmp/log" 2>&1 || { tail -20 "$tmp/log"; exit 1; }
 exec 9>"${TMPDIR:-/tmp}/veryl-board.lock"
 flock 9
-"$loader" -b tangnano20k "$soc/gateware/soc.fs" >"$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
+# The terminal opens the port at its speed before the SoC starts to send. Opened in the middle of the BIOS's banner, after
+# tests/veryl/board had left it at 1000000 baud, the board's USB serial bridge sometimes stopped until it was plugged in again.
 # litex_term wants a terminal. It answers the BIOS, which asks for a program once it has tested the SDRAM.
-timeout 50 script -qec "$python -m litex.tools.litex_term --kernel demo/demo.bin --exit-on END $tty" "$tmp/raw" >/dev/null < <(sleep 50) || true
+timeout 60 script -qec "$python -m litex.tools.litex_term --kernel demo/demo.bin --exit-on END $tty" "$tmp/raw" >/dev/null < <(sleep 60) &
+term=$!
+sleep 3
+"$loader" -b tangnano20k "$soc/gateware/soc.fs" >"$tmp/log" 2>&1 || { cat "$tmp/log"; kill $term; exit 1; }
+wait $term || true
 tr '\r' '\n' <"$tmp/raw" >"$tmp/log"
 if grep -aq 'Memtest KO' "$tmp/log"; then
   echo "FAIL: this build's SDRAM does not pass the BIOS's memory test: its pins are not constrained. Build again with SEED=2"
