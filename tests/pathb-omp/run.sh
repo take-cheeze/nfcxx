@@ -11,7 +11,7 @@ case "$(uname -s)-$(uname -m)" in
 esac
 [ -x build/pathb/cmake/bin/cpfe ] || { echo "pathb-omp: no Path B harness (scripts/setup-pathb.sh)" >&2; exit 2; }
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
-export OMP_NUM_THREADS=4 OMP_DYNAMIC=false
+export OMP_NUM_THREADS=4 OMP_DYNAMIC=false OMP_CANCELLATION=true
 unset NFCXX_BACKEND
 
 # one SOURCE NAME COMMAND...: build and run; the result line goes to a file, so that the cases can run side by side
@@ -27,7 +27,7 @@ one() {
 }
 limit() { while [ "$(jobs -rp | wc -l)" -ge "$(nproc)" ]; do wait -n; done; }
 
-for f in loops.c regions.c atomics.c tasks.c cxx.cpp; do
+for f in loops.c regions.c atomics.c tasks.c target.c ordered.c taskloop.c cancel.c cxx.cpp; do
   for o in 0 2; do limit; one $f "${f%.*}-O$o" ./nfcxx --backend=pathb -O$o -fopenmp & done
 done
 limit; one regions.c nfcc ./nfcc -O2 -fopenmp &

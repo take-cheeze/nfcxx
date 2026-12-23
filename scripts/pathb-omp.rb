@@ -5,9 +5,13 @@
 #   (omp-outline KIND (args ARG...) (body STMT...) (outer (v OP MODE TYPE SIZE ALIGN "name")...) (eh PAD "label" noexcept|none))
 #
 # KIND parallel: args NUM_THREADS; becomes GOMP_parallel(fn, data, NUM_THREADS, 0). KIND task: args IF FLAGS DEPEND PRIORITY; becomes
-# GOMP_task(fn, data, 0, size, align, IF, FLAGS, DEPEND, PRIORITY, 0). fn is NAME._omp_fn.N, a static function of the unit. data is
+# GOMP_task(fn, data, 0, size, align, IF, FLAGS, DEPEND, PRIORITY, 0). KIND taskloop: args FLAGS NUM PRIORITY N RANGE; becomes
+# GOMP_taskloop, whose tasks each run a part of the iterations 0 to N: libgomp puts its bounds at the start of the data, which the code
+# finds in the object RANGE. KIND teams: args NUM_TEAMS THREAD_LIMIT; becomes GOMP_teams_reg. KIND target: args DEPEND; becomes
+# GOMP_target_ext without anything mapped, which runs fn on the host. fn is NAME._omp_fn.N, a static function of the unit. data is
 # an object in the frame of the function around the construct (libgomp copies a task's): the address of each shared variable the
-# code uses, the value of each one it gets a copy of, and the ids defined outside.
+# code uses (MODE shared), the value of each one it gets a copy of (copy; refcopy: of what a reference refers to, whose type, size and
+# alignment follow the name), and the ids defined outside.
 #
 # A slot only the code uses moves to the new function. An unnamed temporary used on both sides is copied; a named slot that is
 # used on both sides and is not in the outer list would be a wrong copy, so it is refused.
@@ -321,11 +325,16 @@ module PathbOmp
       code.each { |c| PathbOmp.each_form(c) { |y| y.reject! { |z| PathbOmp.head(z) == "omp-directive" } } }
       fields = []         # [operand, how, type, size, align]: how is addr, copy or value
       map = {}            # operand => the object in the new function
+      range = kind == "taskloop" ? args[5] : nil
+      used[range] = true if range
       used.each_key do |a|
         v = vars[a]
-        if v && v[2] != "shared"
-          return refuse("a task takes a copy of `#{v[6].delete('"')}`, a reference: name it in shared(...) or copy the object first") if v[2] == "ref"
-          return refuse("a task takes a copy of `#{v[6].delete('"')}`, whose class has a constructor, destructor or copy operation of its own") if v[2] == "nocopy"
+        if a == range
+          fields << [a, :range, slots.fetch(a)[2], 16, 8]
+        elsif v && v[2] == "refcopy"
+          fields << [a, :ref, v[7], v[8].to_i, v[9].to_i, v[3]]
+        elsif v && v[2] != "shared"
+          return refuse("the construct takes a copy of `#{v[6].delete('"')}`, whose class has a constructor, destructor or copy operation of its own") if v[2] == "nocopy"
           fields << [a, :copy, v[3], v[4].to_i, v[5].to_i]
         elsif a.start_with?("@") then next
         elsif a.start_with?("%")
@@ -352,13 +361,29 @@ module PathbOmp
       before = []
       entry = []
       data = "\"omp.data.#{@count - 1}\""
-      fields.sort_by! { |fd| -fd[4] }
-      fields.each do |a, how, t, size, align|
+      fields.sort_by! { |fd| fd[1] == :range ? -1000 : -fd[4] }
+      fields.each do |a, how, t, size, align, ref|
         off = (off + align - 1) / align * align
         total_align = [total_align, align].max
         p1 = id
         before << ["let", p1, ["ptr", t], ["offset", "$#{data}", off.to_s]]
-        if how == :copy
+        if how == :range
+          before.pop
+          p2 = id
+          entry << ["let", p2, ["ptr", t], ["offset", arg, off.to_s]]
+          n.slots << slots[a]
+          entry << ["copy", size.to_s, a, p2, align.to_s]
+        elsif how == :ref
+          from = id
+          before << ["let", from, ref, ["load", ref, a]] << ["copy", size.to_s, p1, from, align.to_s]
+          p2 = id
+          entry << ["let", p2, ["ptr", t], ["offset", arg, off.to_s]]
+          object = "omp.copy.#{p2.delete('%')}"
+          local = a.start_with?("$") ? a : "$\"#{object}.ref\""
+          n.slots << ["slot", "\"#{object}\"", t, size.to_s, align.to_s] << ["slot", local.delete_prefix("$"), ref, "8", "8"]
+          entry << ["copy", size.to_s, "$\"#{object}\"", p2, align.to_s] << ["store", ref, local, "$\"#{object}\""]
+          map[a] = local if local != a
+        elsif how == :copy
           p2 = id
           entry << ["let", p2, ["ptr", t], ["offset", arg, off.to_s]]
           local = a.start_with?("$") ? a : "$\"omp.copy.#{p2.delete('%')}\""
@@ -392,9 +417,19 @@ module PathbOmp
         ptr = "$#{data}"
       end
       fn = "&#{n.name}"
-      call = if kind == "parallel" then ["GOMP_parallel", fn, ptr, args[1], %w[const unsigned_int 0]]
-             else ["GOMP_task", fn, ptr, ["null", %w[ptr void]], ["const", "long", size.to_s], ["const", "long", total_align.to_s],
-                   args[1], args[2], args[3], args[4], ["null", %w[ptr void]]]
+      null = ["null", %w[ptr void]]
+      ext = ["const", "long", size.to_s], ["const", "long", total_align.to_s]
+      call = case kind
+             when "parallel" then ["GOMP_parallel", fn, ptr, args[1], %w[const unsigned_int 0]]
+             when "teams" then ["GOMP_teams_reg", fn, ptr, args[1], args[2], %w[const unsigned_int 0]]
+             when "target"
+               none = "\"omp.args.#{@count - 1}\""       # its list of arguments: only the end
+               f.slots << ["slot", none, "long", "8", "8"]
+               before << ["store", "long", "$#{none}", %w[const long 0]]
+               ["GOMP_target_ext", %w[const int -1], fn, %w[const unsigned_long 0], ptr, null, null, %w[const unsigned_int 0], args[1], "$#{none}"]
+             when "taskloop"
+               ["GOMP_taskloop", fn, ptr, null, *ext, args[1], args[2], args[3], %w[const long 0], args[4], %w[const long 1]]
+             else ["GOMP_task", fn, ptr, null, *ext, args[1], args[2], args[3], args[4], null]
              end
       before << ["eval", ["call", "void", "&\"#{call[0]}\"", *call[1..]]]
       before
