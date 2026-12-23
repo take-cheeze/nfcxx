@@ -9301,7 +9301,7 @@ void untyped_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const
     const int kind = rf->second;
     const std::string owner = g_fact_classes.at(static_cast<std::size_t>(ty_is_inst_x(kind) ? inst_x_id(kind) : (kind - kTyObj) / 2));
     for (const UntypedNative &u : *g_untyped_natives) {
-      if (u.owner == owner && u.method == name) row = &u;
+      if (u.owner == owner && u.method == name && u.arity == static_cast<int>(n)) row = &u;
     }
   } else {
     // a typed row of the name is the typed rules' (typed_direct_prepare): the guard takes one owner only
@@ -9312,7 +9312,7 @@ void untyped_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const
     }
     unsigned rows = 0;
     for (const UntypedNative &u : *g_untyped_natives) {
-      if (u.method == name) {
+      if (u.method == name && u.arity == static_cast<int>(n)) {
         row = &u;
         ++rows;
       }
