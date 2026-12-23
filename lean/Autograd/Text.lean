@@ -204,6 +204,12 @@ structure Parsed where
   added value is printed as that reshape, so that the caller's own tensor is read and nothing is computed twice.
   -/
   aliases : List (Nat × Nat × Bool)
+  /-- With an `emit SEED` line the answer is ONNX nodes (`Emit.lean`), and SEED the tensor holding the adjoint of the
+  output; `wants` are the inputs whose gradients are asked for. -/
+  emit : Option String
+  wants : List String
+  /-- `declare NAME DIM...`: a shape the caller has for a value, checked against the one worked out here. -/
+  declared : List (List String)
 
 /--
 Whether a value is one the caller's graph does not have: one the rewriting here added (no name), or one the caller
@@ -341,11 +347,11 @@ def isAdded (name : String) : Bool := name == "" || name.startsWith "?"
 def addOp (p : Parsed) (name : String) (op : Op) : Parsed :=
   -- Taken apart first: an array is extended in place only when nothing else holds it, and `p` would.
   match p with
-  | { names, shapes, nin, ops, index, syms, monos, out, pfx, consts, aliases } =>
+  | { names, shapes, nin, ops, index, syms, monos, out, pfx, consts, aliases, emit, wants, declared } =>
     let s := shapeOf (shpOf shapes) op
     let i := names.size
     { names := names.push name, shapes := shapes.push s, nin := nin, ops := ops.push op,
-      index := indexName index name i, syms := syms, monos := monos, out := out, pfx := pfx, consts := consts, aliases := aliases }
+      index := indexName index name i, syms := syms, monos := monos, out := out, pfx := pfx, consts := consts, aliases := aliases, emit := emit, wants := wants, declared := declared }
 
 /-- Value `a` at shape `s`: itself, or a new `expand` of it. -/
 def toShape (p : Parsed) (a : Nat) (s : Shape) : Parsed × Nat :=
@@ -365,10 +371,10 @@ def addHidden (p : Parsed) (op : Op) : Parsed × Nat :=
 /-- Give the last value its name. -/
 def renameLast (p : Parsed) (name : String) : Parsed :=
   match p with
-  | { names, shapes, nin, ops, index, syms, monos, out, pfx, consts, aliases } =>
+  | { names, shapes, nin, ops, index, syms, monos, out, pfx, consts, aliases, emit, wants, declared } =>
     let i := names.size - 1
     { names := names.set! i name, shapes := shapes, nin := nin, ops := ops, index := indexName index name i,
-      syms := syms, monos := monos, out := out, pfx := pfx, consts := consts, aliases := aliases }
+      syms := syms, monos := monos, out := out, pfx := pfx, consts := consts, aliases := aliases, emit := emit, wants := wants, declared := declared }
 
 /-- The number of the constant described by `desc`. -/
 def constId (p : Parsed) (desc : String) : Parsed × Nat :=
@@ -932,10 +938,10 @@ def parseLine (p : Parsed) (line : String) : Except String Parsed :=
       | .error e => .error e
       | .ok (p, s) =>
         match p with
-        | { names, shapes, nin, ops, index, syms, monos, out, pfx, consts, aliases } =>
+        | { names, shapes, nin, ops, index, syms, monos, out, pfx, consts, aliases, emit, wants, declared } =>
           let i := names.size
           .ok { names := names.push name, shapes := shapes.push s, nin := nin + 1, ops := ops,
-                index := indexName index name i, syms := syms, monos := monos, out := out, pfx := pfx, consts := consts, aliases := aliases }
+                index := indexName index name i, syms := syms, monos := monos, out := out, pfx := pfx, consts := consts, aliases := aliases, emit := emit, wants := wants, declared := declared }
   | "node" :: name :: opName :: args =>
     if (lookupName p name).isSome then throw ("tensor " ++ name ++ " is defined twice")
     else do
@@ -943,6 +949,9 @@ def parseLine (p : Parsed) (line : String) : Except String Parsed :=
       addNode p name opName ids
   | ["output", name] => pure { p with out := some name }
   | ["prefix", s] => pure { p with pfx := s }
+  | ["emit", s] => pure { p with emit := some s }
+  | "want" :: names => pure { p with wants := p.wants ++ names }
+  | "declare" :: words => pure { p with declared := words :: p.declared }
   | w :: _ => if w.startsWith "#" then pure p else throw ("bad line: " ++ line)
 
 def parseLines (p : Parsed) : List String → Except String Parsed
@@ -1128,49 +1137,5 @@ def shapeLinesAux (dn : Nat → String) (nin : Nat) : List String → List Shape
 
 def shapeLines (dn : Nat → String) (nin : Nat) (names : List String) (shapes : List Shape) (j : Nat) : List String :=
   shapeLinesAux dn nin names shapes j []
-
-/-- Read a forward program and print the instructions of its gradient. -/
-def differentiate (text : String) : Except String (List String) := do
-  let p ← parseLines
-    { names := #[], shapes := #[], nin := 0, ops := #[], index := emptyIndex nameBuckets (Array.mkEmpty nameBuckets), syms := #[], monos := #[],
-      out := none, pfx := "grad_", consts := [], aliases := [] }
-    (text.splitOn "\n")
-  let N := p.names.size
-  let shp := shpOf p.shapes
-  let ops := p.ops.toList
-  match p.out with
-  | none => throw "no output line"
-  | some outName =>
-    match lookupName p outName with
-    | none => throw ("unknown output " ++ outName)
-    | some out =>
-      if p.names.any (fun n => n.startsWith p.pfx) then
-        throw ("a tensor name starts with the prefix " ++ p.pfx)
-      else if !(wfProgS symBase (fun n => p.monos.getD (n - symBase) (0, [])) shp ops p.nin) then
-        throw "refused: an operand's shape does not fit its node"
-      else
-        let st := backward shp p.nin ops out
-        let code := st.code
-        let nm := valName p N
-        -- The shape of every value: the forward ones, the seed, the emitted ones.
-        let all := shpOf (codeShapes (p.shapes.push (shp out)) code)
-        -- An added value can be read back from a later one (`aliases`), which a walk from the last value down meets
-        -- too early: walk again with what the earlier walks found, as deep as such chains go.
-        let rev := ops.reverse
-        let read := markAll (noMarks N (Array.mkEmpty N)) (readBy code)
-        let need := hiddenNeed p rev (N - 1) (hiddenNeed p rev (N - 1) (hiddenNeed p rev (N - 1) read))
-        let dn := dimName p
-        pure (("seed " ++ nm N ++ dimsText dn (shp out)) ::
-          (shapeLines dn p.nin p.names.toList p.shapes.toList 0 ++ hiddenLines p all nm rev (N - 1) need [] ++ codeLines p.consts dn all nm code (N + 1) ++
-            gradLines p N st.adj p.names.toList 0))
-
-/--
-The library entry (`leanrt_call_string`): the gradient of the program in `text`, as the output lines joined by
-newlines after a first line `ok`; or one line `error: REASON`.
--/
-def differentiateText (text : String) : String :=
-  match differentiate text with
-  | .ok lines => "\n".intercalate ("ok" :: lines)
-  | .error e => "error: " ++ e
 
 end Nfcxx.Autograd
