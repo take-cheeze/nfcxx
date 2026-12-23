@@ -149,11 +149,14 @@ PY
   fi
   # Windows, when a cross compiler is here: the bundle has to compile and link to a DLL that needs the system only.
   if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
-    if ! CC=x86_64-w64-mingw32-gcc CFLAGS="-Werror=implicit-function-declaration" LDFLAGS=-static \
+    if ! CC=x86_64-w64-mingw32-gcc CFLAGS="-Werror=implicit-function-declaration" \
          sh "$work/cbundle/build.sh" "$work/onnx_autograd.dll" >"$work/build.log" 2>&1; then
       tail -n 20 "$work/build.log"; echo "FAIL: cross-building the portable bundle for Windows"; fail=1
+    elif x86_64-w64-mingw32-objdump -p "$work/onnx_autograd.dll" | grep "DLL Name" | grep -qiv "kernel32\|msvcrt\|api-ms-win\|ucrtbase"; then
+      x86_64-w64-mingw32-objdump -p "$work/onnx_autograd.dll" | grep "DLL Name"
+      echo "FAIL: the Windows DLL needs more than the system's own libraries"; fail=1
     else
-      echo "ok: the portable bundle cross-builds to a Windows DLL (not run)"
+      echo "ok: the portable bundle cross-builds to a Windows DLL that needs the system's libraries only (not run)"
     fi
   fi
   # WebAssembly, when a WASI SDK and node are here: 32-bit pointers and longs, no threads, and every call checked
