@@ -43,7 +43,8 @@ classes and never drops one that changes what the program means:
 | `-mno-red-zone`, `-mcmodel=`, `-mtune=`, `-mpreferred-stack-boundary=`, `-mno-mmx`, `-mno-avx`, `-fno-PIE`, `-fno-stack-protector`, `-fno-jump-tables`, `-fno-delete-null-pointer-checks`, `-fno-strict-overflow`, `-fno-common`, `-fcf-protection=`, `-fconserve-stack`, `-fstrict-flex-arrays=`, ... | no effect on QBE's code (it never uses the red zone, makes no jump tables or stack protector, assumes nothing from overflow or null checks, and writes PIC code that a non-PIE link takes): dropped on Path B, kept for a gcc compile |
 | `-m16`, with `-march=i386 -mregparm=3 -mpreferred-stack-boundary=2` (the kernel's real-mode boot code) | honoured: the 32-bit x86 target, below. `-mregparm=3` without `-m16` is gcc's |
 | `-iquote`, `-imacros`, `-undef`, `--sysroot=`, `-Wa,*` other than `--fatal-warnings`, `--noexecstack`, `-W`, `--no-warn`, `-mrelax-relocations=`, `-mx86-used-note=` (those go to the assembler step), `-m32`/`-mx32`, `-fshort-enums`, `-fpack-struct`, `-ftrivial-auto-var-init=`, `-ffast-math`, other semantic `-f`/`-m` options, an `-f` option nfcc does not know | the compile goes to **gcc**; an unknown option is then gcc's own error |
-| `-fsanitize*`, `-fopenmp`, `-fprofile*`, `--coverage`, `-fstack-check`, C++ | refused (instrumentation would be dropped), as on the other backends |
+| `-fopenmp` | honoured on x86-64 and arm64 Linux: `docs/notes/pathb-openmp.md`; refused elsewhere |
+| `-fsanitize*`, `-fprofile*`, `--coverage`, `-fstack-check`, C++ | refused (instrumentation would be dropped), as on the other backends |
 | `-O*`, `-g*`, `-W*`, `-fwrapv`, `-fno-strict-aliasing`, `-m64`, `-march=` ... | accepted, no effect (as on qbe) |
 | `-fPIC`, `-fpic`, `-shared` | honoured: `--pic` (below) |
 

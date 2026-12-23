@@ -9,7 +9,7 @@ for need in "$root/build/pathb/cmake/bin/cpfe" "$veryl"; do
   [ -x "$need" ] || { echo "skip: no $need"; exit 0; }
 done
 command -v verilator >/dev/null || { echo "skip: no verilator"; exit 0; }
-kernels="dot clip mix fir matmul pipe matvec axpy pairs prefix rowsum rank"
+kernels="dot clip mix fir matmul pipe matvec axpy pairs prefix rowsum rank brief"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/src"
@@ -19,7 +19,7 @@ printf '[project]\nname = "hls"\nversion = "0.1.0"\n[build]\nsources = ["src"]\n
 # The generator also gives a floor for the cycles (one access to a memory a cycle). With pipelines, these have to be within
 # 16 cycles of theirs: their loop nests are one pipeline each.
 modes=(--mult-registers=2 --mult-registers=1 --mult-registers=0 --no-flatten --no-pipeline)
-near="dot fir matmul matvec axpy rank"
+near="dot fir matmul matvec axpy rank prefix brief"
 check() {
   local mode=$1 k=$2 d=$tmp/$1/$2 ir=$2 tb=tb_$2.cpp
   local -a flags=(--depth=64)
@@ -30,10 +30,11 @@ check() {
     pairs) flags=(--depth=64 --lanes=a=4,y=4 --unroll=4) number=2 ;;
     rowsum) number=1 ;;
     rank) flags=(--depth=64 --unroll=8) number=2 ;;
+    brief) number=3 ;;
   esac
   case $k in
     matvec | axpy | pairs) ir=wide tb=tb_wide.cpp ;;
-    prefix | rowsum | rank) ir=nest tb=tb_nest.cpp ;;
+    prefix | rowsum | rank | brief) ir=nest tb=tb_nest.cpp ;;
   esac
   mkdir -p "$d/src"
   cp "$tmp/Veryl.toml" "$d/"

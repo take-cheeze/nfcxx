@@ -17,6 +17,7 @@ module Qbe
   # The text helpers below stand where the script used Regexp, Digest, Base64 and format("%a"): the script world has none
   # of them. Each is the character scan of the pattern named, and pathb-ssa-qbe is fuzzed against the originals.
   DIGITS = "0123456789"
+  DBG_FILE_BASE = 1_000_000   # a dbgloc column from here on names a file (Fn#asan_dbgloc)
   HEX_DIGITS = "0123456789abcdef"
 
   # /\A\d+\z/
@@ -191,7 +192,8 @@ module Qbe
     # darwin: the module is for a Darwin target (the builder sets it from the host; a closed script world has no RbConfig).
     # win64: the QBE target is amd64_win (docs/notes/pathb-windows.md).
     attr_accessor :ptr32, :csky, :hardfp, :regparm3, :xadd, :cmpxchg, :jtab, :safe, :asan, :prof, :darwin, :got_extern, :pic, :win64
-    attr_accessor :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :nothrow, :extern_nothrow, :debug_lines, :cxx
+    attr_accessor :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :weak_funcs, :nothrow, :extern_nothrow, :debug_lines, :cxx, :guard
+    attr_accessor :dbg_files
   end
   # --asan, milestone 2: the redzone on each side of a slot that stays in memory (poisoned at the function's entry, unpoisoned
   # before its return). 32 bytes, as the qbe backend's (docs/notes/asan.md).
@@ -219,6 +221,7 @@ module Qbe
   self.sp_objects = []
   self.sp_funcs = []
   self.debug_lines = false   # -g (pathb-cc): the line table of every function, as --asan has it
+  self.dbg_files = {}        # -g: the files of locations outside their function's own file, name => number (asan_dbgloc)
   self.nothrow = {}   # the callees that let no exception out (module_context, nothrow_callees): symbol => true
   # Functions this module does not define that are known to let no exception out, by name: the ones the other parts of a
   # link-time module define, as the analysis of the whole module finds them (pathb-ssa-build --nothrow-exchange,
@@ -857,6 +860,18 @@ module Qbe
       info
     end
 
+    # The order of the locals under the stack protector: a scalar, a struct or a union, an array, a character array.
+    # (A long double is an array of 16 unsigned char in the IR: it is among the arrays.)
+    def guard_rank(type)
+      type = Qbe.unqual(type)
+      type = Qbe.unqual(type[1]) if head(type) == "volatile"
+      case head(type)
+      when "array" then %w[char signed_char unsigned_char].include?(Qbe.unqual(type[2])) ? 3 : 2
+      when "struct", "union" then 1
+      else 0
+      end
+    end
+
     # [size, alignment] of a slot's object: the slot's own (slot NAME TYPE SIZE ALIGN), or a scalar's type size.
     def slot_size_align(s)
       size = s.size > 4 ? Qbe.int_lit(s[3]) : Qbe.size(s[2])
@@ -1100,13 +1115,24 @@ module Qbe
         sz, al = slot_size_align(@slots[m])
         group[r] = [[group[r][0], sz].max, [group[r][1], al].max]
       end
-      @slots.each_with_index do |s, i|
+      order = (0...@slots.size).to_a
+      if Qbe.guard
+        # The stack protector: the arrays go next to the guard word at the top of the frame, and the scalars below the
+        # aggregates (gcc's order too), so that an overflow does not change a pointer on its way to the guard. QBE lays out the allocs by
+        # alignment, then in this order, the last one highest: an array or an aggregate is an alloc16.
+        rank = @slots.map { |s| guard_rank(s[2]) }
+        @share.each { |m, r| rank[r] = [rank[r], rank[m]].max }
+        order.sort_by! { |i| [rank[i], i] }
+      end
+      order.each do |i|
+        s = @slots[i]
         @slot["$#{s[1].raw}"] = "%o#{@share[i] || i}"
         next if @share.key?(i)   # a member of a group: its representative's object
 
         # A slot carries its own size and alignment (slot NAME TYPE SIZE ALIGN); a scalar's size is also its type's.
         size, align = group[i] || slot_size_align(s)
         a = [16, 8, 4, 2].find { |k| align >= k } || 1
+        a = 16 if rank && rank[i] > 0
         # csky: QBE moves an aggregate (a by-value argument or result) in halfwords and words, which trap off their
         # alignment: every object of the frame is at least word aligned
         a = 4 if Qbe.csky && a < 4
@@ -1341,7 +1367,16 @@ end
       return if line <= 0 || file.empty? || (file.include?('"') || file.include?("\\") || file.include?("\n"))
 
       @dbg_file ||= file
-      @lines << "  dbgloc #{line}" if file == @dbg_file
+      if file == @dbg_file
+        @lines << "  dbgloc #{line}"
+      elsif Qbe.debug_lines && !Qbe.asan
+        # -g: a location of another file (code inlined from a header or, in a link-time module, from another unit). QBE's
+        # dbgloc has a line and a column and no file, so the file travels in the column, DBG_FILE_BASE and its number in
+        # Qbe.dbg_files, and the build's pass over QBE's assembly (pathb-ssa-build, dbg_file_locs!) turns the .loc back
+        # into one of that file. Not with --asan, whose report reads the function's own file.
+        id = (Qbe.dbg_files[file] ||= Qbe.dbg_files.size + 1)
+        @lines << "  dbgloc #{line}, #{DBG_FILE_BASE + id}"
+      end
     end
 
     # (asm-block "HEX" (opnd KIND "CODE" SIZE ARG)...): a general x86 template (be/nfcxx_ir.c). The operand block holds eight
@@ -2107,6 +2142,13 @@ end
 # does: `leaq f(%rip)` is a PC-relative reference that a PIE link rejects for a symbol of a shared library.
 if x.sigil == "&"
   sym = Qbe.symbol(x.raw)
+  # --no-pie on arm64: adrp and add cannot give the 0 of a weak function that no object defines (ld makes them the page of the code), so
+  # its address is read through the GOT, as a weak object's is.
+  if Qbe.no_pie && Qbe.aarch64 && Qbe.weak_funcs&.key?(sym) && @link.key?(:funcs) && !@link[:funcs].include?(sym)
+    t = fresh
+    @lines << "  #{t} =l copy extern $#{sym}"
+    return t
+  end
   return "$#{sym}" if !@link.key?(:funcs) || @link[:funcs].include?(sym) || Qbe.no_pie || Qbe.ptr32
   t = fresh
   @lines << "  #{t} =l loadl $pathb_got.#{sym}"
@@ -2384,6 +2426,13 @@ end
       @lines << "  call $__pathb_fence()"
     end
 
+    # the value of an integer literal operand that is negative as a 32-bit int, else nil
+    def negative_word(text)
+      return nil unless text.match?(/\A-?\d+\z/)
+      v = text.to_i & 0xffffffff
+      v >= 0x80000000 ? v - 0x100000000 : nil
+    end
+
     def let_lines(r, t, rv)
       dst = reg(r)
       (@ptr_defs ||= {})[r] = rv if %w[offset bitcast index unaligned-ptr].include?(head(rv))
@@ -2407,6 +2456,10 @@ end
             @lines << "  #{dst} =l sub #{a}, #{-b.to_i}"
           elsif head(rv) == "wadd" && c == "l" && wide_literal?(a)
             @lines << "  #{dst} =l sub #{b}, #{-a.to_i}"
+          elsif c == "w" && head(rv) != "wmul" && (n = negative_word(b))
+            # x + -1 is x - 1, and x - -1 is x + 1: QBE's loop strength reduction reads the step of `i = i + C` as 64 bits, so an
+            # address indexed by i would move by (2**32 - 1) elements
+            @lines << "  #{dst} =w #{head(rv) == "wadd" ? "sub" : "add"} #{a}, #{-n}"
           else
             @lines << "  #{dst} =#{c} #{Qbe::BIN[head(rv)]} #{a}, #{b}"
           end
@@ -2471,7 +2524,9 @@ end
           # A 1- or 2-byte __atomic_* result is defined in its low bits only (the ABI): extend it to the object's type.
           raw = fresh
           @lines << "  #{raw} =w #{call_text(rv)}"
-          ext = if unqual(rv[1]).include?("unsigned") || unqual(rv[1]) == "bool"
+          ext = if unqual(rv[1]) == "bool"   # a compare-exchange's result, whatever the size of the object
+                  "extub"
+                elsif unqual(rv[1]).include?("unsigned")
                   rv[2].raw.delete('"')[-1] == "1" ? "extub" : "extuh"
                 else
                   rv[2].raw.delete('"')[-1] == "1" ? "extsb" : "extsh"

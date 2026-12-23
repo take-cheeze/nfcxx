@@ -231,6 +231,7 @@ if $PROGRAM_NAME == __FILE__
   # for scripts/pathb-cc.rb and the link. -flto=VALUE is read as -flto (the value is gcc's partitioning, which there is none of).
   lto_flag = argv.reverse.find { |a| a == "-flto" || a.start_with?("-flto=") || a == "-fno-lto" }
   ENV["NFCXX_LTO"] = lto_flag == "-fno-lto" ? "0" : "1" if lto_flag
+  ENV["NFCXX_LTO_MODE"] = lto_flag == "-flto=thin" ? "thin" : "full" if lto_flag && lto_flag != "-fno-lto"   # -flto=thin: no merge
   # -fno-fat-lto-objects / -ffat-lto-objects (the last wins): slim objects, the IR and no code (NFCXX_LTO_SLIM)
   slim_flag = argv.reverse.find { |a| a == "-fno-fat-lto-objects" || a == "-ffat-lto-objects" }
   ENV["NFCXX_LTO_SLIM"] = slim_flag == "-fno-fat-lto-objects" ? "1" : "0" if slim_flag

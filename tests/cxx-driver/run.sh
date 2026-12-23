@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # nfcxx as the C++ compiler of a build system: the compiler-driver options CMake, ninja and mruby's rake build pass
 # (-std=gnu++NN, -pthread, -fexceptions, -W*, -isystem DIR, -MD/-MF/-MT, -E -P). See docs/notes/cxx-driver.md.
-#   NFCXX_BACKEND=gcc|gcc   (default: gcc here; the option handling does not depend on the backend)
-# NOT YET on Path B: NFCXX_BACKEND=pathb fails 3 checks (the -fno-rtti refusal, --keep-intermediates, the object cache): the
-# Path B route of nfcxx does not handle those options. Listed in docs/notes/cproc-removal-library-suites.md.
+#   NFCXX_BACKEND=gcc|pathb   (default: gcc here; the option handling does not depend on the backend)
+# Both back ends pass. The prelinker's records (--instantiate=auto, --keep-intermediates) are the EDG route's only, so those checks
+# name the gcc backend.
 cd "$(dirname "$0")/../.."
 root=$PWD; nfcxx=$root/nfcxx
 export NFCXX_BACKEND=${NFCXX_BACKEND:-gcc}
@@ -51,6 +51,59 @@ if "$nfcxx" "$tmp/src/wl.cpp" "$tmp/src/a.cpp" -Wl,--whole-archive -o "$tmp/wl_r
   bad "-Wl,--whole-archive is refused" "the link succeeded"
 else
   ok "-Wl,--whole-archive is refused"
+fi
+# -static with C++ sources (gcc backend: eccp does not know the option). The program throws, catches and uses typeid, which
+# EDG's runtime and the EH shim define as libstdc++ also does; the program's own duplicate definitions stay an error.
+if [ "$(uname -s)" = Linux ]; then
+  cat > "$tmp/src/st.cpp" <<'EOC'
+#include <iostream>
+#include <stdexcept>
+#include <typeinfo>
+int main() {
+  try { throw std::runtime_error("boom"); }
+  catch (const std::exception &e) {
+    std::cout << e.what() << std::endl;
+    return typeid(e) == typeid(std::runtime_error) ? 0 : 1;
+  }
+  return 2;
+}
+EOC
+  if out=$("$nfcxx" -static "$tmp/src/st.cpp" -o "$tmp/st" 2>&1); then
+    if ! readelf -dW "$tmp/st" | grep -q NEEDED && [ "$("$tmp/st")" = boom ]; then ok "-static links a C++ program statically"
+    else bad "-static links a C++ program statically" "$(readelf -dW "$tmp/st" | grep NEEDED | tr '\n' ' ')"; fi
+  else bad "-static links a C++ program statically" "$(head -3 <<<"$out" | tr '\n' ' ')"; fi
+  cp "$tmp/src/st.cpp" "$tmp/src/st2.cpp"
+  if out=$("$nfcxx" -static "$tmp/src/st.cpp" "$tmp/src/st2.cpp" -o "$tmp/st_dup" 2>&1); then
+    bad "-static: two definitions of main are an error" "the link succeeded"
+  elif grep -q "multiple definition" <<<"$out"; then ok "-static: two definitions of main are an error"
+  else bad "-static: two definitions of main are an error" "$(head -3 <<<"$out" | tr '\n' ' ')"; fi
+  # The other link options eccp does not know: the ELF type and which of the two C++ runtime libraries stay shared.
+  linkopt() { # NAME WANT OPTION...: WANT is "TYPE LIBRARY..." of the linked program, which must also run
+    local name=$1 want=$2 got l; shift 2
+    if ! out=$("$nfcxx" "$@" "$tmp/src/st.cpp" -o "$tmp/st_opt" 2>&1); then bad "$name" "$(head -3 <<<"$out" | tr '\n' ' ')"; return; fi
+    got=$(readelf -hW "$tmp/st_opt" | awk '$1 == "Type:" { print $2 }')
+    for l in libstdc++ libgcc_s; do readelf -dW "$tmp/st_opt" | grep -q "NEEDED.*$l" && got="$got $l"; done
+    if [ "$got" = "$want" ] && [ "$("$tmp/st_opt")" = boom ]; then ok "$name"; else bad "$name" "got '$got', want '$want'"; fi
+  }
+  linkopt "-static-pie" "DYN" -static-pie
+  linkopt "-static-libgcc" "DYN libstdc++" -static-libgcc
+  linkopt "-static-libstdc++" "DYN libgcc_s" -static-libstdc++
+  linkopt "-static-libstdc++ -static-libgcc" "DYN" -static-libstdc++ -static-libgcc
+  linkopt "-shared-libgcc" "DYN libstdc++ libgcc_s" -shared-libgcc
+  linkopt "-no-pie" "EXEC libstdc++ libgcc_s" -no-pie
+  # -nostartfiles: the program's own _start, which main never follows
+  cat > "$tmp/src/nostart.cpp" <<'EOC'
+#include <stdlib.h>
+extern "C" void _start() { _Exit(7); }
+EOC
+  "$nfcxx" -nostartfiles "$tmp/src/nostart.cpp" -o "$tmp/nostart" > "$tmp/nostart.log" 2>&1 && "$tmp/nostart"
+  got=$?
+  [ "$got" -eq 7 ] && ok "-nostartfiles" || bad "-nostartfiles" "exit $got, want 7: $(head -3 "$tmp/nostart.log" | tr '\n' ' ')"
+  # -nostdlib: no C library, so a call to puts is an undefined reference
+  printf '#include <stdio.h>\nint main() { return puts("x"); }\n' > "$tmp/src/nostdlib.cpp"
+  if out=$("$nfcxx" -nostdlib "$tmp/src/nostdlib.cpp" -o "$tmp/nostdlib" 2>&1); then bad "-nostdlib drops the C library" "the link succeeded"
+  elif grep -q "undefined reference.*puts" <<<"$out"; then ok "-nostdlib drops the C library"
+  else bad "-nostdlib drops the C library" "$(head -3 <<<"$out" | tr '\n' ' ')"; fi
 fi
 # find_package(Torch)'s form: -Wl,--no-as-needed,LIB -Wl,--as-needed keeps LIB in DT_NEEDED although the program does
 # not reference it (one --no-as-needed for the whole link; the library stays an input in place). ELF only.
@@ -221,11 +274,182 @@ if [ -x "$tmp/premain" ]; then "$tmp/premain"; [ $? -eq 42 ] && ok "-include hea
 # 9. CMake's compiler probe: a source on stdin preprocessed with -E -x c++ -
 check "-E -x c++ - (stdin)" sh -c "printf 'int probe_marker;\n' | '$nfcxx' -E -x c++ - | grep -q probe_marker"
 
-# 10. Options that would change the meaning of the code are still refused, loudly
-if "$nfcxx" -fno-rtti -c "$tmp/src/a.cpp" -o "$tmp/r.o" 2>/dev/null; then
-  bad "-fno-rtti refused" "compiled"
-else
-  ok "-fno-rtti refused"
+# 10. -fno-rtti, as GCC has it: the macros are undefined and typeid is an error; virtual calls and exceptions still work
+cat > "$tmp/src/nortti.cpp" <<'EOC'
+#include <stdexcept>
+struct B { virtual ~B() {} virtual int f() { return 1; } };
+struct D : B { int f() override { return 2; } };
+int main() {
+#if defined(__GXX_RTTI) || defined(__cpp_rtti)
+  return 1;
+#endif
+  try { throw D(); } catch (B &b) { if (b.f() != 2) return 2; }
+  try { throw std::runtime_error("x"); } catch (const std::exception &e) { return e.what()[0] == 'x' ? 0 : 3; }
+  return 4;
+}
+EOC
+check "-fno-rtti: no RTTI macros, exceptions and virtual calls work" \
+  sh -c "'$nfcxx' -fno-rtti '$tmp/src/nortti.cpp' -o '$tmp/nortti' && '$tmp/nortti'"
+printf '#include <typeinfo>\nstruct A { virtual ~A() {} };\nint main() { A a; return typeid(a) == typeid(A) ? 0 : 1; }\n' > "$tmp/src/typeid.cpp"
+if out=$("$nfcxx" -fno-rtti -c "$tmp/src/typeid.cpp" -o "$tmp/r.o" 2>&1); then bad "-fno-rtti: typeid is an error" "compiled"
+elif grep -q typeid <<<"$out"; then ok "-fno-rtti: typeid is an error"
+else bad "-fno-rtti: typeid is an error" "$(head -3 <<<"$out" | tr '\n' ' ')"; fi
+check "-fno-rtti -frtti: the last one wins" \
+  sh -c "'$nfcxx' -fno-rtti -frtti '$tmp/src/typeid.cpp' -o '$tmp/rtti' && '$tmp/rtti'"
+# -fno-exceptions, as GCC has it: the macros are undefined, throw is an error, and the library's containers still work
+cat > "$tmp/src/noexc.cpp" <<'EOC'
+#include <functional>
+#include <string>
+#include <vector>
+int live = 0;
+struct T { T() { live++; } ~T() { live--; } };
+int main() {
+#if defined(__EXCEPTIONS) || defined(__cpp_exceptions)
+  return 1;
+#endif
+  { T t; std::vector<std::string> v; for (int i = 0; i < 50; i++) v.push_back(std::to_string(i));
+    std::function<int()> f = [&] { return (int)v.size(); }; if (f() != 50 || v[49] != "49" || live != 1) return 2; }
+  return live;
+}
+EOC
+check "-fno-exceptions: no exception macros, destructors and containers work" \
+  sh -c "'$nfcxx' -fno-exceptions '$tmp/src/noexc.cpp' -o '$tmp/noexc' && '$tmp/noexc'"
+printf 'int main() { try { throw 1; } catch (int) { return 0; } return 1; }\n' > "$tmp/src/throw.cpp"
+if out=$("$nfcxx" -fno-exceptions -c "$tmp/src/throw.cpp" -o "$tmp/r.o" 2>&1); then bad "-fno-exceptions: throw is an error" "compiled"
+elif grep -q "exception" <<<"$out"; then ok "-fno-exceptions: throw is an error"
+else bad "-fno-exceptions: throw is an error" "$(head -3 <<<"$out" | tr '\n' ' ')"; fi
+check "-fno-exceptions -fexceptions: the last one wins" \
+  sh -c "'$nfcxx' -fno-exceptions -fexceptions '$tmp/src/throw.cpp' -o '$tmp/exc' && '$tmp/exc'"
+# options that change the layout of data or the language, on both back ends: the same values as g++, in a C++ and in a C source
+cat > "$tmp/src/layout.cpp" <<'EOC'
+#include <cstddef>
+#include <cstdio>
+#include <string>
+enum A { a1, a2 }; enum B { b1 = 300 }; enum C { c1 = -1 }; enum D : int { d1 };
+struct S { char c; int i; double d; short s; }; struct V { virtual ~V() {} char c; long l; }; struct M { A a; B b; char c; };
+struct F { int f : 3; int g : 5; };
+template <class T> struct is_char { static const int v = 0; }; template <> struct is_char<const char (&)[2]> { static const int v = 1; };
+extern "C" int c_layout(void);
+int main() {
+  F f; f.f = 7; f.g = 31;
+  std::printf("%zu %zu %zu %zu %zu %zu %zu %zu ", sizeof(A), sizeof(B), sizeof(C), sizeof(D), sizeof(S), offsetof(S, d), sizeof(V), sizeof(M));
+  std::printf("%d %d %d %s %d\n", (int)f.f, (int)f.g, is_char<decltype(u8"a")>::v, std::string("lib").c_str(), c_layout());
+}
+EOC
+cat > "$tmp/src/layout_c.c" <<'EOC'
+enum A { a1, a2 }; struct S { char c; int i; double d; short s; }; struct F { int f : 3; };
+int c_layout(void) { struct F f; f.f = 7; return sizeof(enum A) * 1000 + sizeof(struct S) * 10 + (f.f > 0); }
+EOC
+for o in -fshort-enums -fpack-struct -fpack-struct=2 -funsigned-bitfields -fno-char8_t "-fshort-enums -fno-short-enums"; do
+  gcc ${o/-fno-char8_t/} -c "$tmp/src/layout_c.c" -o "$tmp/layout_c.o" && g++ -std=c++20 $o "$tmp/src/layout.cpp" "$tmp/layout_c.o" -o "$tmp/layout_g"
+  want=$("$tmp/layout_g")
+  out=$("$nfcxx" -std=c++20 $o "$tmp/src/layout.cpp" "$tmp/src/layout_c.c" -o "$tmp/layout" 2>&1) && got=$("$tmp/layout") || got="no program"
+  if [ "$o" = -funsigned-bitfields ] && g++ --version 2>/dev/null | grep -qi clang; then
+    # clang (macOS's g++) ignores this option with a warning: the C++ bit-fields are GCC's 7 and 31. The C source's value is left
+    # out, because the gcc back end gives C files to that clang.
+    want=${want/ -1 -1 / 7 31 }; want=${want% *}; got=${got% *}
+  fi
+  if [ "$got" = "$want" ]; then
+    ok "$o: the values g++ gives"
+  else bad "$o: the values g++ gives" "$got instead of $want $(head -3 <<<"$out")"; fi
+  rm -f "$tmp/layout"
+done
+# options no back end implements (scripts/pathb-options.rb): the gcc back end refuses all of them; Path B refuses those that change the
+# program, and warns once about the others, on both of its routes (the plan, and the body: NFCXX_BACKEND=pathb)
+c10() { rm -f "$tmp/r.o"; out=$("$@" -c "$tmp/src/a.cpp" -o "$tmp/r.o" 2>&1); rc=$?; }
+c10 env NFCXX_BACKEND=gcc "$nfcxx" -fno-such-option
+if [ $rc != 0 ] && grep -q "no-such-option" <<<"$out"; then ok "gcc: an unknown option is refused"; else bad "gcc: an unknown option is refused" "rc $rc: $out"; fi
+if [ "$NFCXX_BACKEND" = pathb ]; then
+  for route in plan body; do
+    if [ $route = plan ]; then r10=(env -u NFCXX_BACKEND "$nfcxx"); else r10=("$nfcxx"); fi
+    for o in -fnon-call-exceptions -fshort-double; do
+      c10 "${r10[@]}" $o
+      if [ $rc = 2 ] && [ ! -e "$tmp/r.o" ] && grep -q -- "$o is not implemented on Path B" <<<"$out"; then ok "pathb ($route): $o is refused"
+      else bad "pathb ($route): $o is refused" "rc $rc: $out"; fi
+    done
+    c10 "${r10[@]}" -fno-such-option --no-such-option
+    if [ $rc = 0 ] && [ "$(grep -c "warning: unknown option .* ignored" <<<"$out")" = 2 ]; then ok "pathb ($route): one warning for each unknown option"
+    else bad "pathb ($route): one warning for each unknown option" "rc $rc: $out"; fi
+    c10 "${r10[@]}" -fopenmp
+    if [ "$(uname -s)" = Linux ]; then w=0; else w=1; fi   # compiled on Linux (tests/pathb-omp), a warning elsewhere
+    if [ $rc = 0 ] && [ "$(grep -c "OpenMP pragmas have no effect" <<<"$out")" = $w ]; then ok "pathb ($route): -fopenmp ($w warnings)"
+    else bad "pathb ($route): -fopenmp ($w warnings)" "rc $rc: $out"; fi
+    printf 'int main() { return 0; }\n' > "$tmp/src/m10.cpp"; "${r10[@]}" -c "$tmp/src/m10.cpp" -o "$tmp/m10.o"
+    if out=$("${r10[@]}" "$tmp/m10.o" -fopenmp -fno-exceptions -o "$tmp/m10" 2>&1) && [ -z "$out" ]; then ok "pathb ($route): a link of objects does not warn"
+    else bad "pathb ($route): a link of objects does not warn" "$out"; fi
+    printf '#include <climits>\nint main(int c, char **) { int x = INT_MAX; x += c; return x == INT_MIN ? 0 : 1; }\n' > "$tmp/src/ov.cpp"
+    "${r10[@]}" "$tmp/src/ov.cpp" -o "$tmp/ov" && "$tmp/ov"; w10=$?
+    "${r10[@]}" -ftrapv "$tmp/src/ov.cpp" -o "$tmp/ov" && { "$tmp/ov"; } 2>/dev/null; t10=$?
+    if [ $w10 = 0 ] && [ $t10 = 134 ]; then ok "pathb ($route): -ftrapv aborts on overflow, which wraps without it"
+    else bad "pathb ($route): -ftrapv aborts on overflow" "status $w10 without it, $t10 with it"; fi
+    cat > "$tmp/src/pattern.cpp" <<'EOC'
+#include <cstdio>
+__attribute__((noinline)) void show(const void *p, int n) { for (int i = 0; i < n; i++) std::printf("%02x", ((const unsigned char *)p)[i]); }
+int main() { int i; char b[5]; double *p; bool q; int v = 3; show(&i, 4); show(b, 5); show(&p, 8); show(&q, 1); show(&v, 4); }
+EOC
+    "${r10[@]}" -ftrivial-auto-var-init=pattern "$tmp/src/pattern.cpp" -o "$tmp/pattern" 2>/dev/null
+    if [ "$("$tmp/pattern")" = fefefefefefefefefefefefefefefefefe0003000000 ]; then ok "pathb ($route): -ftrivial-auto-var-init=pattern"
+    else bad "pathb ($route): -ftrivial-auto-var-init=pattern" "$("$tmp/pattern")"; fi
+    if [ "$(uname -sm)" = "Linux x86_64" ] || [ "$(uname -sm)" = "Linux aarch64" ]; then
+      # the stack protector: writes past a local array (fill is g++'s, so its size is not seen), in a plain and a variadic function
+      cat > "$tmp/src/smash.cpp" <<'EOC'
+#include <cstdlib>
+extern "C" void fill(char *, int);
+__attribute__((noinline)) int plain(int n) { char b[16]; fill(b, n); return b[3]; }
+__attribute__((noinline)) int variadic(int n, ...) { char b[16]; fill(b, n); return b[3]; }
+int main(int c, char **v) { int n = atoi(v[1]); return (c > 2 ? variadic(n, 1, 2.0) : plain(n)) == 65 ? 0 : 1; }
+EOC
+      printf 'extern "C" void fill(char *p, int n) { while (n-- > 0) p[n] = 65; }\n' > "$tmp/src/fill.cpp"; g++ -c "$tmp/src/fill.cpp" -o "$tmp/fill.o"
+      for o in -fstack-protector -fstack-protector-strong -fstack-protector-all; do
+        "${r10[@]}" $o "$tmp/src/smash.cpp" "$tmp/fill.o" -o "$tmp/smash" 2>"$tmp/smash.err"; s10=
+        for a in "16" "16 v" "40" "40 v"; do e10=$( { "$tmp/smash" $a; } 2>&1 ); s10+="$? $(grep -c "stack smashing" <<<"$e10"),"; done
+        if [ "$s10" = "0 0,0 0,134 1,134 1," ] && [ ! -s "$tmp/smash.err" ]; then ok "pathb ($route): $o stops an overflow"
+        else bad "pathb ($route): $o stops an overflow" "$s10 $(head -3 "$tmp/smash.err")"; fi
+      done
+      # the frame: scalars below aggregates, aggregates below arrays, a character array on top; and spilled registers below all of
+      # them, so an overflow that reaches the guard has changed no value the function still uses (the sum it prints on the way)
+      cat > "$tmp/src/order.cpp" <<'EOC'
+#include <cstdio>
+#include <cstdlib>
+extern "C" void fill(char *, int);
+struct S { int a; char b[12]; };
+__attribute__((noinline)) long id(long x) { asm volatile("" : "+r"(x)); return x; }
+__attribute__((noinline)) long addr(void *p) { return id((long)p); }
+__attribute__((noinline)) int order() {
+  char b[16]; int arr[3]; S s; int g; void *p; alignas(32) char big[40];
+  long lg = addr(&g), lp = addr(&p), ls = addr(&s), la = addr(arr), lb = addr(b);
+  return lg < ls && lp < ls && ls < la && la < lb && addr(big) % 32 == 0;
+}
+__attribute__((noinline)) int live(int n, long a) {
+  char b[16]; void *q; addr(&q);
+  long x0 = id(a), x1 = id(a + 1), x2 = id(a + 2), x3 = id(a + 3), x4 = id(a + 4), x5 = id(a + 5), x6 = id(a + 6), x7 = id(a + 7),
+       x8 = id(a + 8), x9 = id(a + 9), x10 = id(a + 10), x11 = id(a + 11), x12 = id(a + 12), x13 = id(a + 13);
+  double d = (double)id(a) / 4;
+  fill(b, n);
+  std::printf("%d %ld %g\n", order(), x0 + 2 * x1 + 3 * x2 + 4 * x3 + 5 * x4 + 6 * x5 + 7 * x6 + 8 * x7 + 9 * x8 + 10 * x9 + 11 * x10
+              + 12 * x11 + 13 * x12 + 14 * x13, d); std::fflush(stdout);
+  return b[3];
+}
+int main(int, char **v) { return live(atoi(v[1]), 5) == 65 ? 0 : 1; }
+EOC
+      "${r10[@]}" -fstack-protector-strong "$tmp/src/order.cpp" "$tmp/fill.o" -o "$tmp/order" 2>"$tmp/order.err"; s10=
+      for a in 16 40; do e10=$( { "$tmp/order" $a; } 2>&1 ); s10+="$? $(head -1 <<<"$e10"),"; done
+      if [ "$s10" = "0 1 1435 1.25,134 1 1435 1.25," ]; then ok "pathb ($route): the stack protector's frame order"
+      else bad "pathb ($route): the stack protector's frame order" "$s10 $(head -3 "$tmp/order.err")"; fi
+      # -flto compiles the units again at the link: the guard must be in that code too
+      printf 'extern "C" void fill(char *, int);\nvoid other(char *p, int n) { fill(p, n); }\n' > "$tmp/src/smash2.cpp"; rm -f "$tmp/smash" "$tmp/smash.o" "$tmp/smash2.o"
+      "${r10[@]}" -flto -fstack-protector-strong -c "$tmp/src/smash.cpp" -o "$tmp/smash.o" && "${r10[@]}" -flto -fstack-protector-strong -c "$tmp/src/smash2.cpp" -o "$tmp/smash2.o" &&
+        "${r10[@]}" -flto "$tmp/smash.o" "$tmp/smash2.o" "$tmp/fill.o" -o "$tmp/smash"
+      e10=$( { "$tmp/smash" 40; } 2>&1 ); s10=$?
+      if [ $s10 = 134 ] && grep -q "stack smashing" <<<"$e10"; then ok "pathb ($route): -flto keeps the stack protector"
+      else bad "pathb ($route): -flto keeps the stack protector" "status $s10: $e10"; fi
+      "${r10[@]}" -fstack-protector-all -fno-stack-protector -c "$tmp/src/smash.cpp" -o "$tmp/smash.o"
+      if nm "$tmp/smash.o" | grep -q __stack_chk_fail; then bad "pathb ($route): -fno-stack-protector last" "guarded"; else ok "pathb ($route): -fno-stack-protector last"; fi
+    fi
+    c10 "${r10[@]}" -fno-plt -ffast-math -fno-stack-protector -fdiagnostics-color=always
+    if [ $rc = 0 ] && [ -z "$out" ]; then ok "pathb ($route): hints are accepted silently"
+    else bad "pathb ($route): hints are accepted silently" "rc $rc: $out"; fi
+  done
 fi
 
 # 11. A quoted include resolves -I DIR before the host system directories, as GCC does. The source is outside
@@ -267,7 +491,7 @@ else
 fi
 [ -n "$keep_msg" ] && rm -rf "$keep_msg"
 # the environment variables are the fallback of the same options
-keep_msg=$(cd "$tmp/cwd" && NFCXX_INSTANTIATE=auto NFCXX_KEEP_INTERMEDIATES=1 "$nfcxx" -o prog2 x.cpp main.cpp 2>&1 >/dev/null | grep 'intermediates kept in' | sed 's/.*kept in \([^ ]*\).*/\1/')
+keep_msg=$(cd "$tmp/cwd" && NFCXX_BACKEND=gcc NFCXX_INSTANTIATE=auto NFCXX_KEEP_INTERMEDIATES=1 "$nfcxx" -o prog2 x.cpp main.cpp 2>&1 >/dev/null | grep 'intermediates kept in' | sed 's/.*kept in \([^ ]*\).*/\1/')
 if [ -n "$keep_msg" ] && [ -f "$keep_msg/x.ti" ]; then ok "NFCXX_KEEP_INTERMEDIATES=1 and NFCXX_INSTANTIATE=auto still work"
 else bad "NFCXX_KEEP_INTERMEDIATES=1 and NFCXX_INSTANTIATE=auto still work" "named '$keep_msg'"; fi
 [ -n "$keep_msg" ] && rm -rf "$keep_msg"
@@ -318,9 +542,10 @@ printf 'int run_tpl(void);\nint main(void) { return run_tpl() - 41; }\n' > "$c15
 export NFCXX_CACHE=$c15/cache NFCXX_INSTANTIATE=auto
 c15_entries() { ls "$c15/cache/objects" 2>/dev/null | wc -l | tr -d ' '; }
 check "cache: a compile is stored" "$nfcxx" -c -I "$c15" "$c15/tpl.cpp" -o "$c15/o/tpl.o"
+c15_ti="test -f '$c15/o/tpl.ti'"; [ "$NFCXX_BACKEND" = gcc ] || c15_ti=true   # Path B has no records: its object holds the instance
 check "cache: a restored object links with its records" sh -c "
   rm -f '$c15/o/tpl.o' '$c15/o/tpl.ti' '$c15/o/tpl.ii' &&
-  '$nfcxx' -c -I '$c15' '$c15/tpl.cpp' -o '$c15/o/tpl.o' && test -f '$c15/o/tpl.ti' &&
+  '$nfcxx' -c -I '$c15' '$c15/tpl.cpp' -o '$c15/o/tpl.o' && $c15_ti &&
   env -u NFCXX_CACHE '$nfcxx' -c '$c15/main.cpp' -o '$c15/o/main.o' &&'$nfcxx' '$c15/o/main.o' '$c15/o/tpl.o' -o '$c15/prog' && '$c15/prog'"
 [ "$(c15_entries)" = 1 ] && ok "cache: one entry for one compile" || bad "cache: one entry for one compile" "$(c15_entries) entries"
 printf '#define BIAS 2\ntemplate <class T> T twice(T x) { return x + x; }\n' > "$c15/tpl.h"

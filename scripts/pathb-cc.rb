@@ -118,7 +118,7 @@ LTO_SAME = ["--no-pie", "--i386", "--target=linux_i686", "--regparm=3", "--m16",
             "--no-fp", "--no-unwind", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "-ffunction-sections",
             "-fno-function-sections", "-fdata-sections", "-fno-data-sections", "-nostdinc", "-ffreestanding", "--asan",
             "--safe-pointers", "--profile"].freeze
-LTO_SAME_PREFIX = ["--ir-opt=", "--ir-opt-max=", "--emitter=", "--as-opt=", "--timeout=", "--profile-ir"].freeze
+LTO_SAME_PREFIX = ["--stack-protector=", "--ir-opt=", "--ir-opt-max=", "--emitter=", "--as-opt=", "--timeout=", "--profile-ir"].freeze
 LTO_OFF = ["--target=mingw64", "--target=csky", "--cuda", "--borrow-gate", "--proof-gate"].freeze
 def lto_scan(args)
   LTO[:on] = true if ENV["NFCXX_LTO"] == "1"   # the drivers' -flto
@@ -186,7 +186,7 @@ end
 def first_line(path)
   return "" unless File.file?(path)
 
-  File.readlines(path, chomp: true).first.to_s
+  File.read(path).split("\n").first.to_s
 end
 
 # basename of the source without its extension: basename "${src%.*}"
@@ -199,36 +199,80 @@ def mrbbc_max(var, default)
   ENV[var].to_s.empty? ? default : ENV[var].to_i
 end
 
-# The command of scripts/pathb-ir-opt.rb for an IR of SIZE bytes: its compiled helper (scripts/nfcxx-mrbbc.rb, pathb-ir-opt;
-# the same arguments, output and status) when it is built and fresh and the IR is at most NFCXX_IR_OPT_MRBBC_MAX bytes
-# (default 2.5 MiB), else CRuby on the script. The helper starts in a few milliseconds where CRuby takes about 60 and is
-# faster in total on the test suite's units (up to 2.4 MB of IR), but on a real library's unit (nlohmann/json, 28 MB of IR)
-# it is about 10% slower than CRuby with a heap 8 times CRuby's (docs/notes/mrbbc-pathb-speed.md, "pathb-ssa-build and the
-# size cutoffs"). NFCXX_PATHB_IR_OPT_BACKEND=ruby always runs CRuby; =mrbbc always the helper, whatever the size (and
-# refuses when it is not built and fresh).
+# The command of the IR passes on flat arrays (scripts/pathb-ir-flat.rb, docs/notes/pathb-ir-flat.md) for an IR of SIZE bytes: the
+# same output as pathb-ir-opt.rb in less time and memory, or status 3 for what it does not have. Its compiled helper at any size,
+# else CRuby on the script; nil, for ir_opt_cmd's alone, when NFCXX_PATHB_IR_OPT_BACKEND asks for that one, or when only that
+# one is built and would run. NFCXX_PATHB_IR_FLAT_BACKEND=ruby always runs CRuby; =mrbbc always the helper.
+def ir_flat_cmd(size)
+  return nil unless ["", "auto"].include?(ENV["NFCXX_PATHB_IR_OPT_BACKEND"].to_s)
+
+  exe = NfcxxMrbbc.exe("pathb-ir-flat")
+  return [exe] if exe
+  return nil if ENV["NFCXX_PATHB_IR_FLAT_BACKEND"] != "ruby" && ir_opt_cmd(size).size == 1
+
+  [RUBY, File.join(ROOT, "scripts", "pathb-ir-flat.rb")]
+rescue NfcxxMrbbc::Unavailable => e
+  die(e.message)
+end
+
 # The largest merged module (bytes of IR) whose passes run as the native helper: NFCXX_IR_OPT_MRBBC_LTO_MAX, else what
 # keeps the helper's memory (about 80 bytes for a byte of IR, counted as 120) within a quarter of MemAvailable, and
 # 16 MiB where /proc/meminfo does not say.
 def lto_helper_max
   return ENV["NFCXX_IR_OPT_MRBBC_LTO_MAX"].to_i unless ENV["NFCXX_IR_OPT_MRBBC_LTO_MAX"].to_s.empty?
-  line = File.file?("/proc/meminfo") ? File.readlines("/proc/meminfo").find { |l| l.start_with?("MemAvailable:") } : nil
-  kb = line ? line.split[1].to_i : 0
-  kb > 0 ? kb * 1024 / 480 : 16 * 1024 * 1024
+  free = mem_available
+  free > 0 ? free / 480 : 16 * 1024 * 1024
 end
 
+# MemAvailable of /proc/meminfo in bytes, 0 where it is not there
+def mem_available
+  line = File.file?("/proc/meminfo") ? File.readlines("/proc/meminfo").find { |l| l.start_with?("MemAvailable:") } : nil
+  line ? line.split[1].to_i * 1024 : 0
+end
+
+# Whether RUBY has YJIT (the scripts enable it themselves, and a helper is then not the faster choice on a large input).
+# NFCXX_RUBY_YJIT=0|1 answers without starting it (scripts/pathb-lto.rb sets it for the parts it compiles).
+def ruby_yjit?
+  return ENV["NFCXX_RUBY_YJIT"] == "1" unless ENV["NFCXX_RUBY_YJIT"].to_s.empty?
+  system(RUBY, "-e", "exit(defined?(RubyVM::YJIT) ? 0 : 1)", out: File::NULL, err: File::NULL) == true
+end
+
+# The largest unit (bytes of IR) whose passes run as the native helper in an ordinary compile: NFCXX_IR_OPT_MRBBC_MAX when
+# it is set. Else 2.5 MiB, below which the helper wins by its start alone, or, where the Ruby has no YJIT, what keeps the
+# helper's memory within a sixth of MemAvailable (a build runs several compiles at once): the helper takes about half
+# CRuby's time on a large unit (sqlite3.c, 20 MB of IR: 21 s against 41 s) for three to four times its memory.
+def unit_helper_max(yjit)
+  return ENV["NFCXX_IR_OPT_MRBBC_MAX"].to_i unless ENV["NFCXX_IR_OPT_MRBBC_MAX"].to_s.empty?
+  yjit ? 2560 * 1024 : [2560 * 1024, mem_available / 720].max
+end
+
+# The command of scripts/pathb-ir-opt.rb for an IR of SIZE bytes (the same arguments, output and status whichever runs):
+# - its compiled helper (scripts/nfcxx-mrbbc.rb, pathb-ir-opt) when it is built and fresh and the IR is small enough for
+#   the memory the helper takes: unit_helper_max for a unit, lto_helper_max for the merged module of a link (--lto-ir),
+#   which is one run and may take a quarter of the free memory. The helper starts in a few milliseconds where CRuby takes
+#   about 60, and on large modules it takes about half CRuby's time (an 11.7 MB module: 29 s under CRuby 3.3, 16 s native,
+#   15 s under YJIT; SQLite's merged 29 MB: 46 s and 24 s) at about 80 bytes of memory for a byte of IR (1.2 GB against
+#   280 MB, 2.3 GB against 730 MB). With YJIT the script enables it itself and only a small IR goes to the helper;
+# - else, from 4 MiB of IR, scripts/pathb-ir-opt-par.rb: the same passes with the walks of the pruning and of the
+#   inliner's facts on forked workers (sqlite3.c: 32 to 36 s against 41 to 44 s); NFCXX_IR_OPT_JOBS=1 keeps one process;
+# - else CRuby on the script.
+# NFCXX_PATHB_IR_OPT_BACKEND=ruby always runs CRuby on the script; =mrbbc always the helper, whatever the size (and refuses
+# when it is not built and fresh).
 def ir_opt_cmd(size)
   ruby = [RUBY, File.join(ROOT, "scripts", "pathb-ir-opt.rb")]
-  forced = ENV["NFCXX_PATHB_IR_OPT_BACKEND"] == "mrbbc"
-  # The merged module of a link (--lto-ir) is large, and it is one run: where the Ruby has no YJIT, the helper is the faster
-  # of the two (an 11.7 MB module: 29 s under CRuby 3.3, 16 s native, 15 s under YJIT; SQLite's 29 MB: 46 s and 24 s), with
-  # three to four times the memory, about 80 bytes for a byte of IR (1.2 GB against 280 MB, 2.3 GB against 730 MB). So it is
-  # used while that is a quarter of the memory the machine has free (lto_helper_max), or up to
-  # NFCXX_IR_OPT_MRBBC_LTO_MAX bytes of IR when that is set. With YJIT the script enables it itself.
-  forced ||= LTO[:ir] && ENV["NFCXX_PATHB_IR_OPT_BACKEND"].to_s.empty? && size <= lto_helper_max &&
-             !system(RUBY, "-e", "exit(defined?(RubyVM::YJIT) ? 0 : 1)", out: File::NULL, err: File::NULL)
-  return ruby unless forced || size <= mrbbc_max("NFCXX_IR_OPT_MRBBC_MAX", 2560 * 1024)
-  exe = NfcxxMrbbc.exe("pathb-ir-opt")
-  exe ? [exe] : ruby
+  backend = ENV["NFCXX_PATHB_IR_OPT_BACKEND"].to_s
+  return ruby if backend == "ruby"
+  helper = backend == "mrbbc" || size <= 2560 * 1024
+  unless helper
+    yjit = ruby_yjit?
+    helper = size <= unit_helper_max(yjit)
+    helper ||= LTO[:ir] && !yjit && size <= lto_helper_max
+  end
+  helper &&= ENV["NFCXX_IR_OPT_MRBBC_MAX"].to_s.empty? || backend == "mrbbc" || LTO[:ir] || size <= ENV["NFCXX_IR_OPT_MRBBC_MAX"].to_i
+  exe = helper ? NfcxxMrbbc.exe("pathb-ir-opt") : nil
+  return [exe] if exe
+  return [RUBY, File.join(ROOT, "scripts", "pathb-ir-opt-par.rb")] if size >= 4 * 1024 * 1024 && ENV["NFCXX_IR_OPT_JOBS"] != "1"
+  ruby
 rescue NfcxxMrbbc::Unavailable => e
   die(e.message)
 end
@@ -275,7 +319,11 @@ def ssa_build_status(timeout_s, args, err, size)
   script = [RUBY, "-r", File.join(ROOT, "scripts", "pathb-ssa-parallel.rb"), *script] if LTO[:ir] && !LTO[:part] && ENV["NFCXX_SSA_JOBS"] != "1"
   forced = ENV["NFCXX_PATHB_SSA_BUILD_BACKEND"] == "mrbbc"
   exe = begin
-    NfcxxMrbbc.exe("pathb-ssa-build") if forced || size <= mrbbc_max("NFCXX_SSA_BUILD_MRBBC_MAX", 1024 * 1024)
+    # A part of a module (--lto-part) is a few MB of IR, where the helper now takes about a third less time than CRuby
+    # without YJIT (a 3.7 MB part of sqlite3.c: 6.4 s against 9.8 s, 290 MB, the same assembly). Up to 16 parts run at once,
+    # so a part goes to the helper while 120 bytes for a byte of its IR is within a sixteenth of the free memory.
+    part = LTO[:part] && ENV["NFCXX_SSA_BUILD_MRBBC_MAX"].to_s.empty? && size <= mem_available / 1920 && !ruby_yjit?
+    NfcxxMrbbc.exe("pathb-ssa-build") if forced || part || size <= mrbbc_max("NFCXX_SSA_BUILD_MRBBC_MAX", 1024 * 1024)
   rescue NfcxxMrbbc::Unavailable => e
     die(e.message)
   end
@@ -310,6 +358,7 @@ m16 = 0
 emitter = ENV["NFCXX_PATHB_EMITTER"].to_s.empty? ? "ssa" : ENV["NFCXX_PATHB_EMITTER"]
 nofp = 0
 nounwind = 0
+guard = nil   # --stack-protector=strong|all: qbe -G (x86-64 and arm64 Linux)
 vectorize = nil
 fsections = 0   # -ffunction-sections, -fdata-sections: pathb-ssa-build --function-sections, --data-sections
 dsections = 0
@@ -318,6 +367,7 @@ avx2 = 0
 trapchk = 0
 trapimp = 0
 uchar = 0
+openmp = 0        # --openmp: OpenMP (docs/notes/pathb-openmp.md), hosted x86-64 and arm64 Linux
 borrow_gate = 0   # --borrow-gate
 proof_gate = 0    # --proof-gate (check with pathb-proof and stop)
 proof_on = 0      # --proof (check with pathb-proof before compiling)
@@ -349,6 +399,7 @@ while !args.empty?
   when "--proof-check-nan" then proof_opts << "--check-nan"
   when "--proof-lean-kernel" then proof_opts << "--lean-kernel"
   when /\A--proof-spec=/ then proof_opts << "--spec=#{x.delete_prefix("--proof-spec=")}"
+  when "--openmp" then openmp = 1
   when "--safe-pointers" then safe_on = 1
   when "--asan" then asan_on = 1
   when "--profile-ir" then ir_count = "clone"
@@ -370,6 +421,10 @@ while !args.empty?
   when /\A--sanitize=/ then dump_opts << x
   when /\A--dialect=/ then opts << x
   when /\A--diag_/ then opts << x
+  when "--no_rtti", "--no_exceptions", "--short_enums", "--unsigned_bit_fields", "--no_char8_t", "--char8_t", /\A--pack_alignment=/
+    opts << x   # nfcxx -fno-rtti, -fno-exceptions, -fshort-enums, ... (scripts/pathb-options.rb), for pathb-dump
+  when "--overflow=trap" then dump_opts << x   # nfcxx -ftrapv
+  when /\A--stack-protector=(strong|all)\z/ then guard = Regexp.last_match(1)
   when "--set_flag=reflection" then opts << x   # nfcxx -freflection (docs/notes/reflection.md), for pathb-dump
   when /\A--gnu[-_]version=/ then opts << x
   when /\A--ir-opt=/ then passes = x.delete_prefix("--ir-opt="); passes_given = 1
@@ -392,7 +447,7 @@ while !args.empty?
   when "-fsigned-char", "-fno-unsigned-char" then uchar = 0; opts << x
   when "-nostdinc", "-ffreestanding" then trapimp = 1; opts << x
   when "-fshort-wchar" then opts << x
-  when "-ftrivial-auto-var-init=zero", "-ftrivial-auto-var-init=uninitialized" then dump_opts << x
+  when "-ftrivial-auto-var-init=zero", "-ftrivial-auto-var-init=pattern", "-ftrivial-auto-var-init=uninitialized" then dump_opts << x
   when "-isystem", "-idirafter" then opts.push(x, args.shift.to_s)
   when /\A-isystem./, /\A-idirafter./ then opts << x
   when /\A--keep=/ then keep = x.delete_prefix("--keep=")
@@ -464,6 +519,8 @@ if mingw == 1
   nopie = []
 end
 
+die("pathb-cc: --openmp is for x86-64 and arm64 Linux, not --i386, --target=mingw64 or --target=csky") if openmp == 1 && (i386 == 1 || mingw == 1 || csky == 1)
+
 tmp = Dir.mktmpdir("pathb-cc")
 at_exit { FileUtils.rm_rf(tmp) }
 n = stem_of(src)
@@ -516,9 +573,16 @@ if LTO[:ir]
 elsif ENV["PATHB_IR"].to_s.empty?
   dump_opts << "--ir-noinline" if emitter == "ssa"   # the SSA route's inliner honours noinline
   if proof_gate == 0
-    frc = tmo_status(timeout_s, vec_env, *dump_cmd, "--ir", *dump_opts, *opts, src, out: ir)
+    omp_opt = openmp == 1 ? ["--openmp"] : []
+    frc = tmo_status(timeout_s, vec_env, *dump_cmd, "--ir", *omp_opt, *dump_opts, *opts, src, out: ir)
     warn("pathb-cc: #{src}: the front end ran over #{timeout_s} s (--timeout) and was stopped") if frc == 124
     exit frc unless frc == 0
+    if openmp == 1   # the code that other threads run becomes functions of its own, before anything else reads the IR
+      omp_ir = File.join(tmp, "#{n}.omp.ir")
+      orc = status_of(RUBY, File.join(ROOT, "scripts", "pathb-omp.rb"), ir, out: omp_ir)
+      die("pathb-cc: #{src}: OpenMP: the outlining pass failed (status #{orc})", 1) unless orc == 0
+      FileUtils.mv(omp_ir, ir)
+    end
     if File.size?(vec_list)
       vec_obj, vec_why = PathbVecHelpers.build(vec_list, tmp, csky == 1 ? "#{csky_prefix}g++" : mingw == 1 ? "x86_64-w64-mingw32-g++" : "c++")
       if vec_why
@@ -608,10 +672,18 @@ if LTO[:on] && LTO[:slim] && !LTO[:ir] && !LTO[:off] && keep.empty? && ENV["PATH
   exit 0 if lto_slim_object(ir, out, tmp, lto_extra(safe_on, asan_on, prof_on, src, ld_trap), vec_obj)
 end
 
-# The IR-to-IR passes (scripts/pathb-ir-opt.rb): inline and hoist-pure (memoised pure calls in loops) by default; IR over
+# The IR-to-IR passes (scripts/pathb-ir-flat.rb, and scripts/pathb-ir-opt.rb for what that does not take): inline and hoist-pure (memoised pure calls in loops) by default; IR over
 # --ir-opt-max is not optimized
 raw = 0
-if !passes.empty? && passes != "none" && passes != "off" && ENV["PATHB_IR"].to_s.empty?
+# -flto=thin: the unit has copies of other units' functions for the inliner (scripts/pathb-lto-thin.rb), which go after it
+thin_drop = LTO[:ir] && File.size?("#{LTO[:ir]}.imported") ? "--drop-imported=#{LTO[:ir]}.imported" : nil
+if thin_drop && (passes.empty? || passes == "none" || passes == "off")
+  # no passes: the copies go all the same
+  plain_ir = File.join(tmp, "#{n}.plain.ir")
+  if status_of(RUBY, File.join(ROOT, "scripts", "pathb-ir-opt.rb"), thin_drop, ir, out: plain_ir, err: File::NULL).zero?
+    FileUtils.mv(plain_ir, ir)
+  end
+elsif !passes.empty? && passes != "none" && passes != "off" && ENV["PATHB_IR"].to_s.empty?
   size = File.size(ir)
   if size > ir_opt_max.to_i
     warn("pathb-cc: #{src}: IR is #{size} bytes, over --ir-opt-max: not optimized")
@@ -627,7 +699,10 @@ if !passes.empty? && passes != "none" && passes != "off" && ENV["PATHB_IR"].to_s
     # grew from 3.4 MB to 14.9 MB of IR by inlining, and the SSA stage took 128 s on it, against 19 s with the cap. Smaller
     # functions are inlined as before. NFCXX_INLINE_MAX_CALLER=0 turns the cap off.
     irpasses << "--max-caller=#{ENV.fetch("NFCXX_INLINE_MAX_CALLER", "30000")}" if passes.include?("inline")
+    # A caller over this many nodes takes only tiny callees (pathb-ir-opt --big-caller). NFCXX_INLINE_BIG_CALLER=0: no rule.
+    irpasses << "--big-caller=#{ENV.fetch("NFCXX_INLINE_BIG_CALLER", "6000")}" if passes.include?("inline")
     irpasses << "--shrink-eh-frames" if passes.include?("inline")
+    irpasses << thin_drop if thin_drop
     # csky: code is what a microcontroller is short of; the inliner's usual limits grow the engine's C++ by a sixth
     irpasses << "--max-callee=40" << "--max-growth=1.0" if passes.include?("inline") && csky == 1
     # ... or NFCXX_CSKY_INLINE's options instead (a later option wins): a unit built for speed rather than size
@@ -636,11 +711,16 @@ if !passes.empty? && passes != "none" && passes != "off" && ENV["PATHB_IR"].to_s
     FileUtils.cp(ir, raw_ir)
     raw = 1
     opt_ir = File.join(tmp, "#{n}.opt.ir")
-    cmd = ir_opt_cmd(size)
     opt_err = File.join(tmp, "#{n}.opt.err")
-    st = status_of(*cmd, *irpasses, ir, out: opt_ir, err: opt_err)
+    flat = ir_flat_cmd(size)
+    st = flat ? status_of(*flat, *irpasses, ir, out: opt_ir, err: opt_err) : 3
+    unless st.zero?   # a part it does not have, or a helper out of memory: the passes on nested arrays decide
+      cmd = ir_opt_cmd(size)
+      st = status_of(*cmd, *irpasses, ir, out: opt_ir, err: opt_err)
+    end
     # the compiled helper failed (a construct its runtime does not lower): the Ruby script decides, as without the helper
-    if st != 0 && cmd.size == 1 && ENV["NFCXX_PATHB_IR_OPT_BACKEND"] != "mrbbc"
+    # (so does the script alone when the forked runner fails)
+    if st != 0 && cmd && cmd[1] != File.join(ROOT, "scripts", "pathb-ir-opt.rb") && ENV["NFCXX_PATHB_IR_OPT_BACKEND"] != "mrbbc"
       st = status_of(RUBY, File.join(ROOT, "scripts", "pathb-ir-opt.rb"), *irpasses, ir, out: opt_ir, err: opt_err)
     end
     if st.zero?
@@ -676,6 +756,10 @@ end
 ldopt << "--vectorize" if vectorize != 0
 die("pathb-cc: --vectorize-assoc needs --vectorize") if assoc != 0 && vectorize == 0
 ldopt << "--vectorize-assoc" if assoc != 0
+if guard
+  die("pathb-cc: --stack-protector needs the SSA emitter on x86-64 or arm64 Linux") unless emitter == "ssa" && %w[amd64_sysv arm64].include?(qbe_target) && i386 == 0 && mingw == 0 && csky == 0
+  ldopt << "--stack-protector=#{guard}"
+end
 die("pathb-cc: --avx2 needs --vectorize") if avx2 != 0 && vectorize == 0
 ldopt << "--avx2" if avx2 != 0
 # ELF only (Mach-O's linker drops by symbol, and csky's QBE target already has a section for each); the mruby emitter has no such mode
@@ -711,6 +795,7 @@ if il_only
   ldopt.delete("--vectorize")   # QBE's own pass: nothing in the IL
   ldopt.delete("--vectorize-assoc")
   ldopt.delete("--avx2")
+  ldopt.delete("--stack-protector=#{guard}")
   ldopt.delete("--function-sections")   # applied to the IL on its way to QBE
   ldopt.delete("--data-sections")
 end
@@ -726,7 +811,9 @@ ssa_timeout = timeout_given || timeout_s == "0" ? timeout_s : [timeout_s.to_i, (
 # splitter measures it without -g's locations, so the file's size here is only the first test), x86-64 Linux, and not where
 # the code or the output is not per function (the sanitizers, the profilers, a kept assembly). When it is not done, the unit
 # goes on as below.
-if emitter == "ssa" && !LTO[:ir] && csky == 0 && mingw == 0 && i386 == 0 && !il_only && keep.empty? && ir_count.nil? &&
+# (A unit of a -flto=thin link, --lto-ir with its .imported list, is a unit like any other here; a merged module is cut
+# by the link step itself.)
+if emitter == "ssa" && (!LTO[:ir] || File.exist?("#{LTO[:ir]}.imported")) && !LTO[:part] && csky == 0 && mingw == 0 && i386 == 0 && !il_only && keep.empty? && ir_count.nil? &&
    asan_on == 0 && safe_on == 0 && prof_on == 0 && ENV["NFCXX_GCC"].to_s.empty? && qbe_target == "amd64_sysv" && uname_s == "Linux" &&
    mrbbc_max("NFCXX_PARTS_MIN_IR", 1024 * 1024) > 0 && File.size(ir) >= mrbbc_max("NFCXX_PARTS_MIN_IR", 1024 * 1024)
   LTO[:parted] = system(RUBY, File.join(ROOT, "scripts", "pathb-lto.rb"), "--parts=#{ir}", "--obj=#{out}", "--dir=#{File.join(tmp, "parts")}",

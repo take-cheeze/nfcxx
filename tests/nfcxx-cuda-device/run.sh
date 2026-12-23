@@ -11,6 +11,8 @@ src=$PWD/$here/fixtures/mul2.cu
 work=$(mktemp -d) || exit 2
 trap 'rm -rf "$work"' EXIT
 pass=0; fail=0; skipped=0; ncases=0
+# the per-user cache's directory is a hash of the object's absolute path, which is in a temporary directory here
+cu_key='s#/cu/[0-9a-f]\{16\}\([/ ]\|$\)#/cu/KEY\1#g'
 
 trim() { local s=$1; s=${s#"${s%%[![:space:]]*}"}; printf '%s' "${s%"${s##*[![:space:]]}"}"; }
 
@@ -73,8 +75,8 @@ while IFS= read -r line; do
   # the prefixes (OUT, APP, ENV1) are the redirections and environment of the next command: the oracle's stubs do not see them
   # the work tree, the checkout and the PID of a cache store's temporary directory are normalized as the goldens are
   pout=$(printf '%s\n' "$pout" | grep -v '^\(OUT\|APP\|ENV1\) ')
-  pnorm=$(printf '%s\n' "$pout" | sed -e "s#$work#@WORK@#g" -e "s#$PWD#@REPO@#g" -e 's/\.tmp\.[0-9][0-9]*/.tmp.PID/g')
-  onorm=$oout
+  pnorm=$(printf '%s\n' "$pout" | sed -e "s#$work#@WORK@#g" -e "s#$PWD#@REPO@#g" -e 's/\.tmp\.[0-9][0-9]*/.tmp.PID/g' -e "$cu_key")
+  onorm=$(printf '%s\n' "$oout" | sed -e "$cu_key")
   if [ "$pst" = "$ost" ] && [ "$pnorm" = "$onorm" ]; then
     pass=$((pass + 1))
   else

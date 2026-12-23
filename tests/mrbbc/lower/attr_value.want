@@ -1,0 +1,1 @@
+[[[false, true], [false, true], [false, true], [false, true], [true, true]], [1, 2, 9, 4], [:a, :b, :b=, :initialize], [[:a, :b], [:c=, :d=], [:e, :e=, :f, :f=], [:z, :z=]], [[:g], [:gh, :gh=]], [:a, :b], [:d], false, true, 3, false, [:a], [:x, :x=, :y, :y=], [:q], [:p=]]

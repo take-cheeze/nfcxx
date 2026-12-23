@@ -31,6 +31,9 @@ int main(int argc, char **argv) {
         b.store(1 + 2 * i, (const Row *)w.data(), weights[i] / LANES);
         b.store(2 + 2 * i, (const int32_t *)t.data(), 256);
     }
+    // A classifier's directory has the right answers as well.
+    auto labels = file(dir + "/labels.bin");
+    size_t right = 0;
     for (size_t t = 0; t < trials; t++) {
         uint8_t y[M * N];
         std::memset(y, 0x55, sizeof y);
@@ -39,6 +42,9 @@ int main(int argc, char **argv) {
         if (b.go() != 1) fail("no o_done");
         b.load(out, y, M * N);
         if (std::memcmp(y, &ys[t * M * N], M * N)) fail("onnx trial " + std::to_string(t));
+        auto *scores = (const int8_t *)y;
+        if (t < labels.size()) right += std::max_element(scores, scores + N) - scores == labels[t];
     }
+    if (!labels.empty()) std::printf("ok: %zu of %zu digits right\n", right, trials);
     std::printf("ok: onnx, %d layer(s), %dx%d to %dx%d, %d a cycle, %zu trials equal onnxruntime, %u cycles\n", LAYERS, M, K, M, N, LANES, trials, b.cycles);
 }

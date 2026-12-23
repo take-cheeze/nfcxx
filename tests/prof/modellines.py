@@ -43,6 +43,14 @@ INSERT INTO ir_lines VALUES (4, 'p', 'a.c', 'far', 2, 1000, 500, 500, 0, 0, 0);
 INSERT INTO ir_lines VALUES (4, 'p', 'a.c', 'mid', 3, 200, 500, 500, 0, 0, 0);
 INSERT INTO ir_lines VALUES (4, 'p', 'a.c', 'near', 4, 50, 500, 500, 0, 0, 0);
 INSERT INTO sites VALUES (5, 1, 'proxy', 400, 100, 100);
+-- the record of run 4 with an L3 of 10 GB/s: the roofs meet at 0.8 instructions a byte
+INSERT INTO runs VALUES (6, (SELECT replace(machine, 'mem bandwidth', 'L3 bandwidth  : 10.00 GB/s (32-byte loads; 5.00 with 8-byte)
+mem bandwidth') FROM runs WHERE run_id = 4));
+-- half: intensity 0.6, under the L3's balance; l3: 5 G instr/s, past DRAM's 4 and under L3's 8
+INSERT INTO sites VALUES (6, 1, 'half', NULL, 0, 1000);
+INSERT INTO sites VALUES (6, 2, 'l3', NULL, 0, 200);
+INSERT INTO ir_lines VALUES (6, 'p', 'a.c', 'half', 1, 600, 500, 500, 0, 0, 0);
+INSERT INTO ir_lines VALUES (6, 'p', 'a.c', 'l3', 2, 1000, 500, 500, 0, 0, 0);
 INSERT INTO runs VALUES (2, NULL);
 INSERT INTO runs VALUES (3, NULL);
 INSERT INTO sites VALUES (1, 1, 'dense', NULL, 0, 1000);
@@ -75,6 +83,11 @@ INSERT INTO ir_lines VALUES (3, 'p', 'a.c', 'dense', 1, 10, NULL, NULL, NULL, NU
     assert rows["far"] == ["1000", "1000", "1.0000", "8.00", "3.1%", "mem-if-DRAM", "DRAM"], out
     assert rows["mid"] == ["200", "1000", "0.2000", "8.00", "12.5%", "mem-if-L2", "L2"], out
     assert rows["near"] == ["50", "1000", "0.0500", "5.00", "40.0%", "memory", "L1"], out
+    assert "L3" not in out, out  # a record without the line keeps the three roofs
+    out, rows = model(exe, path, 6)
+    assert "GB/s: L1 100.00, L2 20.00, L3 10.00, DRAM 4.00" in out, out
+    assert rows["half"] == ["600", "1000", "0.6000", "8.00", "7.5%", "mem-if-L3", "DRAM"], out
+    assert rows["l3"] == ["1000", "1000", "1.0000", "8.00", "62.5%", "mem-if-DRAM", "L3"], out
     out, rows = model(exe, path, 5)
     assert "PROXY" in out and "peak 8.00 G instr/s (measured), DRAM bandwidth 4.00" in out, out
     assert rows["proxy"] == ["400", "100", "4.0000", "8.00", "50.0%", "compute"], out

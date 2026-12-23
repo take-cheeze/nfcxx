@@ -58,6 +58,7 @@ struct roofs {
   double peak;     /* G instructions per second: measured, or in an old record the clock x 1 IPC */
   int measured;    /* peak is measured */
   double l1, l2;   /* GB/s from the caches, absent from an old record */
+  double l3;       /* absent from a record without the L3 line, or when the probe could not measure it */
   double mem;      /* GB/s from memory */
 };
 
@@ -68,6 +69,7 @@ static struct roofs machine_roofs(const char *text) {
   r.peak = r.measured ? peak : machine_value(text, "clock");
   r.l1 = machine_value(text, "L1 bandwidth");
   r.l2 = machine_value(text, "L2 bandwidth");
+  r.l3 = machine_value(text, "L3 bandwidth");
   r.mem = machine_value(text, "mem bandwidth");
   return r;
 }
@@ -85,6 +87,7 @@ static const char *bound_of(const struct roofs *r, double work, double traffic) 
   if (traffic <= 0 || work / traffic >= r->peak / r->mem) return "compute";
   if (work / traffic < r->peak / r->l1) return "memory";
   if (r->l2 > 0 && work / traffic < r->peak / r->l2) return "mem-if-L2";
+  if (r->l3 > 0 && work / traffic < r->peak / r->l3) return "mem-if-L3";
   return "mem-if-DRAM";
 }
 
@@ -92,6 +95,7 @@ static const char *bound_of(const struct roofs *r, double work, double traffic) 
 static const char *level_needed(const struct roofs *r, double work, double traffic, double achieved) {
   if (traffic <= 0) return achieved <= r->peak ? "none" : "over";
   if (achieved <= attainable_at(r, r->mem, work / traffic)) return "DRAM";
+  if (r->l3 > 0 && achieved <= attainable_at(r, r->l3, work / traffic)) return "L3";
   if (r->l2 > 0 && achieved <= attainable_at(r, r->l2, work / traffic)) return "L2";
   return achieved <= attainable_at(r, r->l1, work / traffic) ? "L1" : "over";
 }
@@ -124,6 +128,7 @@ static int model_lines(sqlite3 *db, sqlite3_int64 run, const struct roofs *r) {
   if (caches) {
     printf("  peak %.2f G instr/s (%s); GB/s: L1 %.2f", r->peak, peak_source(r), r->l1);
     if (r->l2 > 0) printf(", L2 %.2f", r->l2);
+    if (r->l3 > 0) printf(", L3 %.2f", r->l3);
     printf(", DRAM %.2f\n", r->mem);
     printf("  attainable and eff take the data from L1 (a ceiling); \"mem-if-X\": memory-bound if it comes from X or farther\n");
     printf("  data: the farthest level that could still give the measured rate\n");

@@ -913,7 +913,9 @@ The iterator roots its receiver, closure and yielded String while the block allo
 A blockless `each_char` is an Enumerator. Its `to_a`, `first` and `with_index` give whole UTF-8 characters, as `chars`
 does (`"aéb".each_char.to_a.size` and `"aéb".chars.size` are 3, the `é` one two-byte String); a block run through it
 still gets bytes (`each_char.map { }` runs four times), and its `size` is nil (CRuby: 3). `reverse` keeps a
-character's bytes together too. `each_byte` and `bytes` are CRuby's. `size`, `length` and `[]` count bytes (see
+character's bytes together too. The per-byte block is the chained call's only (`s.each_char.map { }`, `select`, `all?`):
+an Enumerator kept in a local (`e = s.each_char`) stays one, its blocks get whole characters and `next`, `peek` and `rewind`
+run on it (enum_kept_then_block.rb). `each_byte` and `bytes` are CRuby's. `size`, `length` and `[]` count bytes (see
 "Deviations": "Strings are bytes"). On ASCII and on binary (non-UTF-8) input an unmutated receiver gives CRuby's results.
 
 `tests/bc2cpp/mrbbc_each_char.rb` compares 90 unchanged binary inputs and the SSA `all_digits?` method with CRuby
@@ -1244,7 +1246,9 @@ return). EXCEPT, RESCUE and RAISEIF read the recorded error; the uncaught protoc
 unchanged when no handler is active. See "Nested rescue" for several handlers.
 
 An exception object is an instance of its class with the message in a hidden ivar: `e.message` is the String, or the class
-name when there is none. `Klass.new`, `Klass.new(nil)`, `Klass.exception` (the class
+name when there is none. A message that is no String is kept as the object, as CRuby's: `message`, `to_s` and `inspect` are
+of its `to_s` (the program's when it has one), made at each call, and `==` compares the objects
+(tests/mrbbc/lower/exception_object_message.rb); the line of an uncaught one is of the `to_s` made at the raise. `Klass.new`, `Klass.new(nil)`, `Klass.exception` (the class
 method, which is `new` of the same arguments) and `raise Klass` keep no message (nil), so `Klass.new == Klass.new("Klass")`
 is false, as CRuby's. `==` of two exceptions is CRuby's: the same object, or the same class, message
 and backtrace (nil for both until raised; a program's own `==` dispatches first); `eql?` and `hash` stay identity.
@@ -1261,8 +1265,7 @@ a `private` or a `def` in it acts on the body. Refused: an ensure in a class bod
 tests/bc2cpp/mrbbc_block_rescue.rb) and a jump into
 a region from outside it other than to its first instruction. NotImplementedError at run time: a `raise` of an exception
 class that defines `to_s` or `message` ("custom exception construction/formatting is not lowered yet"; on an instance from
-`new` the method itself answers, and `message` does not go through a `to_s` of the program), and a message that is neither
-a String nor nil ("non-String exception messages are not lowered yet"). `rescue Mod` of a module the raised error's class
+`new` the method itself answers, and `message` does not go through a `to_s` of the program). `rescue Mod` of a module the raised error's class
 includes is lowered. In a `while` loop, `next`
 inside a begin/rescue returns from the method; that is the pinned fork's codegen, which the lowering follows (CRuby differs).
 
@@ -3460,7 +3463,10 @@ leaves the mode unimplemented) and `private_class_method` (at least one name), i
 or a block (only a bare `module_function`, which sets a body's mode, is refused outside the main program and class bodies). The
 declarations use the runtime's method tables directly (`alias_method` copies the visible definition, `module_function` only
 runs on a module and copies each named instance method to a singleton one, `private_class_method` privatizes each named
-class method in place; the rest of the lookup stays the program's). The one- and two-argument String builtins, the no-argument ones and `method_defined?`/`const_defined?` also
+class method in place; the rest of the lookup stays the program's). A name is a Symbol or a String, for `module_function`
+too (CRuby's; the pinned mruby takes Symbols only). `K.private_class_method(names)` of an explicit receiver, a literal send
+of it and `M.send(:module_function, names)` are the same declarations on the receiver (`metadef_receiver.rb`; a
+`public_send` of `module_function`, private in CRuby, stays refused). The one- and two-argument String builtins, the no-argument ones and `method_defined?`/`const_defined?` also
 answer dynamic `send` calls of a literal name; `instance_method` and `singleton_class` are refused (singleton objects are
 not lowered yet). `define_method`, `define_singleton_method` and `proc` are in "define_method and proc" below.
 
@@ -3477,7 +3483,7 @@ it. `const_get` and `const_defined?` still see it (as CRuby's do). `private_cons
 ### Method visibility
 
 `private`, `public` and `protected` on self accept zero arguments in the main program or a class/module body, or Symbol
-names for existing program methods. The default is local to that execution of the body: a reopening starts public,
+names for existing program methods, or one Array of such names (`private attr_accessor :a`). The default is local to that execution of the body: a reopening starts public,
 and nested classes have their own defaults. Top-level definitions start private. Named declarations copy inherited
 entries locally without changing the superclass. Aliases retain the source visibility; redefinitions use the current
 default, and singleton definitions remain public (the defs of a `class << obj` body take that body's default, see
@@ -3534,7 +3540,13 @@ including its arity and keyword handling. Later redefinitions of the source leav
 inherited methods, accessors and operator names are supported. Dispatch includes every body an alias can copy, while
 runtime lookup selects the actual definition. As in mruby, an inherited alias starts `super` at the installing class,
 using the original method name; the invocation's root frame records that context, including for `super` inside blocks.
-A missing source raises NameError; aliasing a builtin raises NotImplementedError. `alias` (the ALIAS opcode) outside the
+A missing source raises NameError. An alias of a builtin the program does not define runs the builtin by its name on the
+receiver, with the arguments of the call: any builtin of no argument or of one that a send of a run-time name finds
+(`mrbbc_send_zero_dyn`, `mrbbc_send1_dyn`), and of two `respond_to?`, `fetch`, `[]`/`slice`, `start_with?` and
+`end_with?`; another builtin or count raises NotImplementedError when called (`alias_builtin_arity.rb`). The alias keeps
+the builtin when the program then defines the old name (`alias old_to_s to_s; def to_s; old_to_s; end`): while it runs, the
+runtime's lookups of the program's method of that name on that receiver find none (`alias_skips`), and an alias of such an
+alias is one too (`alias_builtin_redefined.rb`). `alias` (the ALIAS opcode) outside the
 main program or a class/module body remains unsupported; `alias_method` of two literal names is lowered in methods and blocks
 too (`alias_method_block.rb`), and one of a computed name lets the send family look up names the program does not define. `alias_*.rb` covers these construction steps.
 
@@ -3570,14 +3582,21 @@ prologue calls `mrbbc_bind(R(1), argv, argc, kw, m1, o, r, m2, kd, strict)`, whi
 ENTER does (missing required ones are nil; the rest is an array of the middle arguments; the post ones are the last m2;
 for a block, one array argument is splatted when it takes two or more) and returns the count of optional parameters given,
 which the jumps choose the defaults by. A keyword hash given to a method without keyword parameters is a positional
-argument (vm.c's rule, also in the arity count). The arity error is `wrong number of arguments (given N, expected M)` with
-M = required + post (vm.c's `argnum_error(m1+m2)`). Its N follows vm.c's `argnum_error`, which reads `ci->n`: a body with
-required parameters only counts the positional arguments (the keyword hash only when there are none), a body with keyword
-parameters counts the positional arguments (the same exception), and any other body (optional, rest or post parameters)
-counts the keyword hash as a positional argument (`rterr/kw_positional_arity.rb`, `kw_kd_noargs.rb`, `kw_opt_count.rb`). A call with keyword arguments
+argument (vm.c's rule, also in the arity count). The arity error is CRuby's: `wrong number of arguments (given N, expected
+M)`, with M the required count, `MIN..MAX` when there are optional parameters and `MIN+` with a rest parameter; N is the
+positional arguments, with the keyword hash when the method takes no keywords (`rterr/kw_positional_arity.rb`,
+`kw_kd_noargs.rb`, `kw_opt_count.rb`, `arity_error_messages.rb`; the pinned mruby names the required count only, so these
+carry a `.want`). A method with required keywords names them after the count, as CRuby's (`expected 1; required keyword:
+k`, `required keywords: k, j`): the lowerer gives the runtime one string of them for the program's bodies that have some
+(`reqkw_table`, `mrbbc_reqkw`; a program without one carries nothing), which only the error reads
+(`arity_error_keywords.rb`). A lambda with keyword parameters has no count check (its call's keywords are not told from a
+Hash argument), so it reports a missing keyword instead. A call with keyword arguments
 builds the hash from its pairs at R[a+n+1..] (`mrbbc_hash_new`, `mrbbc_hash_set`) and passes it as `argv[n+1]`. A
-missing keyword is `missing keyword: NAME` (ArgumentError, from KARG), and a keyword the method does not take is
-`unknown keyword: NAME` (from KEYEND, after the body's keywords are taken). A block with keyword parameters gets an empty
+missing keyword is `missing keyword: :NAME` (ArgumentError, from KARG), or `missing keywords: :A, :B` with every required
+keyword the call lacks, in the order declared, as CRuby's: a required keyword with others after it is taken by
+`mrbbc_karg_req`, which reads those from the same string as the arity error (`missing_keywords.rb`),
+and the keywords the method does not take are `unknown keyword: :NAME` or `unknown keywords: :A, :B` (from KEYEND, after the
+body's keywords are taken), as CRuby words them. A block with keyword parameters gets an empty
 hash (a yield gives no keywords). Keyword defaults may refer to positional parameters, not to other keywords (mruby 4.0
 says `undefined method`, and the producer refuses such a call: `err/kw_default_kw.rb`).
 
@@ -3596,8 +3615,8 @@ TDEF's flag bit 1; `mrbbc_bind` and `check_arity` take it so), and nothing for t
 Optional parameters (vm.c's `ENTER`, `ci->pc += ...`): after ENTER come n+1 JMPs, the one at index k for k optional
 arguments given (k = argc - required, clamped to 0..n), and the last one jumps past all the defaults. The producer's
 ENTER is a dispatch on argc: it jumps to the JMP of index k, which goes to the default of optional k (the defaults follow
-the JMPs, in order, then the body). An arity error is the count outside required..required+optional, with mruby's message
-that names the required count (`expected 1` for `def f(a, b = 1)`, as vm.c's ENTER gives it).
+the JMPs, in order, then the body). An arity error is the count outside required..required+optional, with CRuby's message
+that names the range (`expected 1..2` for `def f(a, b = 1)`).
 
 Frames: every function keeps its registers in one contiguous slot, `frame`, of 16 bytes per register, and R(i) is the
 register number 4 + i of the IR (the emitter names registers by digits only). The frame's address is what a BLOCK stores
@@ -3618,7 +3637,8 @@ for its closure.
 
 Messages (checked against mruby 4.0.0 by the `rterr/` programs): a self call before its TDEF runs gives
 `undefined method 'NAME' for Object` (NoMethodError); a call with the wrong count gives
-`wrong number of arguments (given N, expected M)` (ArgumentError). Both are raised by the runtime.
+`wrong number of arguments (given N, expected M)` (ArgumentError; CRuby's `M..MAX` and `M+` forms, see "Parameters"). Both
+are raised by the runtime.
 
 Deviation: a self call to an Object or Kernel method that the program also defines (`to_s`, `inspect`, `p`, ...) is
 refused, because before the TDEF runs mruby calls the inherited one. The list of those names is `object_method` in
@@ -3911,7 +3931,10 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   `METHOD` and `DEF` in any other sequence, and an `SCLASS` followed by neither this nor the `EXEC` of a `class << obj`
   body, are refused.
 - `attr_reader`, `attr_writer` and `attr_accessor` of literal symbols in a class body define one generated method per
-  accessor on the class (`mrbbc_def_in`, 0 or 1 argument), which reads or sets the instance variable; the call gives nil.
+  accessor on the class (`mrbbc_def_in`, 0 or 1 argument), which reads or sets the instance variable. The call's value is
+  CRuby's Array of the names it defines (`attr_accessor :a` gives `[:a, :a=]`; `mrbbc_attr_value`), built only where the
+  value may be read (`private attr_reader :a`, a class body's last expression whose value is used): elsewhere it is nil
+  and costs nothing (`attr_value_dead`). `attr_value.rb`.
 - `attr_reader`, `attr_writer` and `attr_accessor` of names known only at run time (other arguments in a class body, a
   splat among them, or any such call in a block, as optcarrot's `OPTIONS.each_value { |o| o.each { |id, _| attr_reader id } }`)
   are run-time accessors (`mrbbc_attr_dyn`). Every reader is one method number and every writer another
@@ -3925,7 +3948,11 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   accessor of the name exists; `send` of a name value tries the accessors last (`mrbbc_dyn_attr_find`). A program without
   such a call keeps the closed world: those calls stay refused. The calls the lowering runs as builtins never look at the
   program's methods, so their names (`mrbbc_dyn_shadow`) are refused at run time for a run-time accessor
-  (NotImplementedError when the attr_* runs). Other forms (`define_method`, a run-time accessor of a `class << obj` body, a
+  (NotImplementedError when the attr_* runs). An attr_* of an explicit receiver (`K.attr_reader(:a)`, `mrbbc_mod_op`) and a
+  literal send of one (`K.send(:attr_reader, :a)`) are run-time accessors too. The accessor's method and its instance
+  variable are names of run-time values, so under `--no-sym-names` a program with one keeps every symbol's string, and a
+  program that calls `instance_variables` keeps its instance variables' (`keep_runtime_names`;
+  `attr_explicit_receiver.rb`). Other forms (`define_method`, a run-time accessor of a `class << obj` body, a
   reader called with arguments) are refused.
 - `EXEC a b`: runs class body b with self R[a] and R[a] = its value (`mrb_k<N>`, called directly: the child is static).
 - `TDEF` in a class body defines the method on that class (`mrbbc_def_in` with self), at the top level on Object
@@ -4195,7 +4222,8 @@ are the block's outer locals.
 
 `BLKCALL` and the runtime's array iterators use `mrbbc_yield`; it invokes the module's `mrbbc_user_yield` dispatcher
 for a closure. Symbol blocks such as `map(&:first)` call a program-defined method or a supported zero-argument builtin
-on the first yielded argument. Other dynamic Symbol calls raise `NotImplementedError`. Lowered modules export
+on the first yielded argument. Other dynamic Symbol calls raise `NotImplementedError` (NoMethodError for a name the
+value's core class does not have). Lowered modules export
 both `mrbbc_user_call` and `mrbbc_user_yield`; regenerate saved IR when updating the runtime.
 
 Method objects: `method(:name)` (a self call of a program that does not define `method`) and `recv.method(:name)` (a Symbol
@@ -4309,6 +4337,9 @@ output, `.want`).
   argument; a strict `->` lambda binds that way too). A `return` or a `break`
   in its own body leaves the lambda (`lambda_frame_return.rb`, as `lib/email/receiver.rb`'s `is_duplicate`); a return in a
   block within it leaves the lambda too (`lambda_nested_return.rb`): its home is the frame of the lambda's body.
+  The literal block of Kernel#lambda (`lambda { |a, b| }` in a program that defines no `lambda`) has the same arity check
+  and binding (`kernel_lambda_strict.rb`); `lambda(&blk)` of a block that is not literal is refused, and `proc { }` and
+  `Proc.new { }` stay procs.
 - A pending return that no frame takes is impossible in this subset: a block is only yielded during the call of the
   method it is passed to, so its home is on the stack while the block runs.
 
@@ -4603,11 +4634,13 @@ other receiver is NoMethodError at run time, as with every builtin here; a name 
 - `Exception#backtrace`: an Array of Strings, or nil for an exception from `new` that was not raised yet. The runtime
   keeps no source locations, so a raised exception's Array has one String, the program's
   name: the stand-in for "file:line" that an uncaught error prints too (a deviation, below).
-- `Exception#exception`: the exception itself without an argument or with itself; with a String message or nil, a clone of it
+- `Exception#exception`: the exception itself without an argument or with itself; with a message (any object) or nil, a clone of it
   (its instance variables, and so its backtrace) with that message, as CRuby's `exc_exception` (the pinned mruby's clone has
   no backtrace). A class receiver (`ArgumentError.exception`, `Klass.exception("msg")`) is `new` of the same arguments,
   through the class's own `initialize` when it has one (tests/mrbbc/lower/exception_class_exception.rb), of up to 14
-  positional arguments; a splat or keywords at the call are not lowered. An instance's `exception` of two or more is
+  positional arguments or a splat of any number. Keywords at the call are a positional Hash, the last argument, as CRuby's
+  (its `exception` is a C function of `*args`: `Klass.exception(1, k: 2)` is ArgumentError for `initialize(a, k: nil)`); an
+  empty `**h` is no argument (exception_class_exception_splat.rb). An instance's `exception` of two or more is
   ArgumentError, as CRuby's.
 - `reverse_each` without a block, of an Array or a Hash: an Array of the elements (a Hash's `[key, value]` pairs) from the
   last to the first, which the chained call takes (`versions.reverse_each.detect { ... }`), as the other blockless
@@ -4697,8 +4730,9 @@ them, so their tests have CRuby `.want` files):
 - `instance_methods(inherit = true)` and `public_instance_methods` of the program's classes and modules: the names of the
   public and protected (public only) methods an instance answers, the class's own first in the order they were defined,
   then its ancestors' up to Object, each once; a private method hides its name. Object's and Kernel's builtin methods are
-  not listed (the runtime has no list of them), so with inherit the list is the program's methods only; Object and the
-  core classes raise NotImplementedError. `Object#methods` is not lowered (route_matcher.rb's `methods` is its own
+  not listed for a class of the program, so with inherit the list is the program's methods only. Object and the core
+  classes of `mrbbc_core_methods` list the program's methods of the class, then CRuby's names (`core_instance_methods`);
+  `private_instance_methods` of them, and a core class without a line, raise NotImplementedError. `Object#methods` is not lowered (route_matcher.rb's `methods` is its own
   attr_reader, which a self call of an Object method name refuses, see "Methods").
 - `Kernel#rand` and `srand`, `Random.new(seed)`, `Random.rand`, `Random.srand`, `Random#rand` and `seed`, and
   `Array#shuffle`, `shuffle!` and `sample` with an optional `random:` (`mrbbc_random`): CRuby's MT19937, seeded as CRuby's
@@ -4734,14 +4768,20 @@ them, so their tests have CRuby `.want` files):
   (false). The declarations that look a method up by name count the same way when called plainly with a name operand
   that is neither a literal nor another declaration's value (`private def m`): `remove_method`, `undef_method`,
   `alias_method` (its old name), `private`, `public`, `protected`, `module_function`, `private_class_method`, and
-  `define_method` (its name replaces the def of that name; as `send(:define_method, name)` too). Sent by a literal name
-  (`send(:remove_method, name)`, `send(:private, name)`) the others are not counted: a def-only name is a NameError
-  there. Other programs' symbol tables hold no such strings.
+  `define_method` (its name replaces the def of that name). A send of one by a literal name (`send(:remove_method,
+  name)`, `send(:private, name)`) counts as the call does. Other programs' symbol tables hold no such strings.
 - `method_defined?(name)` and `method_defined?(name, inherit)` of a class or module (`mrbbc_mod_query`): as CRuby's, true
   for a public or protected instance method only (the pinned mruby counts a private one too), whether the method is the
   class's own, inherited, an included module's, an `attr_*` or a `define_method` one; one made private later (`private
-  :name`) or removed by `undef_method` is none, and a falsy `inherit` looks at the class itself. A method of a builtin
-  class (`String.method_defined?(:upcase)`) is still answered false, apart from Object's own, which every class has.
+  :name`) or removed by `undef_method` is none, and a falsy `inherit` looks at the class itself. The builtin methods of
+  the core classes and modules (and of their subclasses, and of a class that includes the module) answer from
+  `mrbbc_core_methods.inc`: CRuby 3.3's public instance methods of each, its own and its ancestors' with a line there
+  (each name is stored once, for the class that defines it), generated by
+  `scripts/mrbbc-core-methods.rb` (a name there need not be one the runtime runs). `respond_to?` of a value of such a
+  class reads the same lists for a name it has no answer of its own for. A core class without a line (the exception
+  subclasses' own methods, `Thread::Mutex`, ...) has Object's only. A class's singleton class
+  has `new` and `allocate` as public methods and the hooks as private ones. `method_defined_core.rb`,
+  `core_method_lists.rb`.
 - `Integer(x[, base], exception: flag)` and `Float(x, exception: flag)` (self calls; `mrbbc_kernel_conv_kw`): the one keyword
   is `exception`, true or false (CRuby's `unknown keyword: :k` and `expected true or false as exception: v` otherwise);
   false gives nil for a value that does not convert (an invalid String, nil, a value of no conversion, NaN or an
@@ -5038,9 +5078,15 @@ CRuby's where the pinned mruby differs or has no such method):
   fuses the two sends (the blockless one emits nothing when the next instruction past the block literal and loads of
   other registers, with no jump landing between, is that with_index on the same register) into one loop,
   `mrbbc_with_index`, which yields each element (a Hash's pairs, a Range's Integers) and its index plus the offset.
-  `each` gives the receiver, `select` and `reject` of a Hash give a Hash. Any other use of a blockless map is refused;
-  `each_with_index.map { }` is lowered (the blockless `each_with_index` is the Array of pairs).
+  `each` gives the receiver, `select` and `reject` of a Hash give a Hash. Any other use of a blockless map is refused
+  (but a kept one, below); `each_with_index.map { }` is lowered (the blockless `each_with_index` is the Array of pairs).
   `with_index_fused.rb`.
+- A blockless `each`, `each_with_index`, `each_entry` or `map` whose value is kept or stepped is a real Enumerator
+  (`kept_enum_site`: the next use of its register is a copy to a local, `e = xs.each`, or a `next`, `peek`, `rewind` or
+  `with_object` call, or a blockless `with_index` or `each_with_index`). `mrbbc_enum_kept` makes it, as `to_enum(:name)`
+  does, for an Array, a Hash or a Range with no method of the program by that name, with the collection's `size`; any
+  other receiver takes the site's ordinary call. Elsewhere (a chained block call, a returned or passed value) the Array
+  still stands for it, and `next` on that Array is NoMethodError. `enum_kept_collection.rb`.
 - The blockless `each_with_index` (of an Array, a Hash or an Integer Range) is the Array of `[element, index]` pairs, and
   `to_enum(:name)` the Array of the values the method yields, but the Enumerator they stand for yields the element and the
   index as two values. CRuby's Enumerable hands those to a block in two ways: `map`, `flat_map`, `each`, `filter_map`,
@@ -5061,7 +5107,11 @@ The block-taking builtins rpg-maker-clone's engine uses (CRuby's semantics):
   `reduce { |acc, x| }`, `reduce(init) { |acc, x| }` and a Symbol block (`reduce(&:+)`) (`mrbbc_blk_misc`), and the
   blockless `reduce(:sym)` and `reduce(init, :sym)` (`mrbbc_send_more`; the operator may be a String too). Without a start
   the first element is the start, and an empty receiver gives nil. A named method is the program's method of an instance,
-  else a builtin operator (`+ - * / % ** & | ^ <=> < <= > >= == != >> <<`); another name raises NotImplementedError, and a
+  else a builtin operator (`+ - * / % ** & | ^ <=> < <= > >= == != >> <<`), else the builtin of one argument a send of a
+  run-time name finds (`mrbbc_send1_dyn`: `respond_to?`, `is_a?`, `key?`, `start_with?`, `drop`, `concat`, `merge`,
+  `===`, `zip`, `divmod`, ...; `inject_builtin_name.rb`, `sym_name_builtins.rb`); another name raises NotImplementedError,
+  or NoMethodError where the value has no such method (an instance of the program, or a core value whose line of
+  `mrbbc_core_methods` lacks the name: `[1, 2].inject(:max)`; a send of a run-time name and a Symbol block likewise), and a
   start that is no Symbol or String is CRuby's TypeError. `reduce_forms.rb`, `rterr/reduce_not_symbol.rb`.
 - `find_index { |x| }` and `find_index(value)` of an Array, a Hash (its pairs) or an Integer Range (`mrbbc_find_index_blk`,
   `mrbbc_str_idx`); `index { }` and `index(value)` of an Array are lowered too. `reduce_forms.rb`.
@@ -5562,7 +5612,8 @@ backend, a two-file program, the default and the `MRBBC_BACKTRACE=1` output).
   (`chars`, a blockless `each_char`'s `to_a` and `reverse` keep the bytes of a UTF-8 character together; `each_char` with a
   block yields bytes).
 - **Collection forms.** A blockless iterator is not always an Enumerator: `reverse_each`, `each_slice(n)` and
-  `Integer#step` give the Array of the values (the Enumerator's `to_a`), and others (`select`, `upto`) are refused. The lowered `<<` builtin covers
+  `Integer#step` give the Array of the values (the Enumerator's `to_a`), as `each` and `each_with_index` do where the value
+  is not kept in a local or stepped (`kept_enum_site`), and others (`select`, `upto`) are refused. The lowered `<<` builtin covers
   Array, String and Integer receivers (an Integer's is the shift). String append checks its argument
   directly rather than invoking `to_str`, as mruby does.
 - **Fibers.** Stackful, with a fixed stack of `MRBBC_FIBER_STACK` bytes per fiber (see "Fiber"); `Thread.current[]` is
@@ -5579,7 +5630,7 @@ backend, a two-file program, the default and the `MRBBC_BACKTRACE=1` output).
   so its inspect and class differ.
 - **Call frames.** The runtime keeps no call frames or source lines: `caller`, `caller_locations` and
   `Exception#backtrace_locations` give one stand-in frame (the program's name, line 0, `<main>`) whatever the depth, and
-  `instance_methods` lists the program's methods only (see "CRuby core builtins of the Discourse census"). The default
+  `instance_methods` of a program's class lists the program's methods only (see "CRuby core builtins of the Discourse census"). The default
   random generator is seeded from the clock, not from the system's entropy.
 - **Recursion.** An array that contains itself inspects as `[...]`, as mruby does, and a Hash reached again while it is
   being inspected (as a value, as a key, or through an Array) as `{...}`. `==` of two such arrays terminates (see

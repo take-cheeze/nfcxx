@@ -64,6 +64,10 @@ struct Code {
   //    CHAIN in the interpreter, the call returning that value there (the statement the call is in first, then the rest of its block and
   //    of each enclosing block up to the loop's body), and the loop goes on in the interpreter from the next iteration (run() returns
   //    kRunGo, or kRunStop when the loop ended there). The loop's code is not re-entered: a statement may assign a local a value of another kind than the code has it as.
+  struct LineBytes {  // guest bytes read and written on a line
+    int line;
+    std::uint32_t lb, sb;
+  };
   struct Site {
     enum Kind { RAISE = 0, STMT = 1, COND = 2, CALL = 3 };
     Node* node = nullptr;  // RAISE, STMT, COND: the unit; CALL: the call node
@@ -79,12 +83,17 @@ struct Code {
     // The interpreter runs the unit, and run() adds these to the loop's counts (docs/notes/ast.md, "JIT counts").
     std::uint32_t redo_lb = 0, redo_sb = 0;
     int line = 0;
+    // For a merged count run (count::merged): the accesses the code has made when it leaves here that the interpreter makes again
+    // when it runs the unit (CALL: the statement the call is in), so that they are counted once. A line of -1 marks accesses on a
+    // path that cannot be told at compile time; such a site is not compiled in a merged run.
+    std::vector<LineBytes> seen;
   };
   std::vector<Site> sites;
 
   // ---- what the readers of the machine code get (the sampling profiler, nfcast_jitprof.hpp; docs/notes/ast.md, "JIT profile") ----
   // None of this is read by run(): it describes the code for a report. The encoder fills it as it emits; compile() copies it here.
   std::string name;              // "for loop at test:3 in main chunk": the loop's kind, chunk and line, and the function it is in
+  std::string chunk, function;   // of the function the loop is in, as the interpreters' line counts name them
   std::size_t code_bytes = 0;    // the bytes of code written at MEM (SIZE is that rounded up to whole pages)
   std::vector<std::uint32_t> insn_starts;  // the offset of every instruction the encoder emitted, ascending (the code has no data)
   // The source line of the code from each offset on: PC_LINES[k] covers the bytes from its pc to the next entry's pc (the last one to
@@ -110,6 +119,7 @@ struct Code {
     std::uint32_t seg;
     int line;
     std::uint32_t lb = 0, sb = 0;  // the bytes of table elements and globals it reads and writes each time it runs
+    std::uint32_t dup_lb = 0;      // of LB, those the interpreter's helper it calls counts itself (the global a call reads)
   };
   std::vector<CountInsn> count_insns;
   struct CountCall {  // a call the code makes (`mov rax, imm64; call rax`): to the interpreter's helpers

@@ -31,8 +31,9 @@ module NfcxxLinkArgs
   #   cuda_home:    CUDA_HOME ("" when unset)
   #   dir:          ->(path) { the path is an existing directory }
   #   cub:          ->() { the CUB archive's path ("" when none); called for each -lcudart of a link }
+  #   static_libs:  ->() { scripts/static-libs.rb's directory ("" when it fails); called for a static option on a link }
   #   ecp_arg:      ->(arg) { the argument as eccp receives it }
-  def edg_options(files, compile_only:, cuda_home:, dir:, cub:, ecp_arg:)
+  def edg_options(files, compile_only:, cuda_home:, dir:, cub:, static_libs:, ecp_arg:)
     eflist = []
     userinc = []
     no_as_needed = false
@@ -64,6 +65,21 @@ module NfcxxLinkArgs
       when /\A-Wl,(--whole-archive|--no-whole-archive|--start-group|--end-group|--as-needed|-Bstatic|-Bdynamic)(,|\z)/
         raise Refused, "nfcxx: #{f}: an order-dependent link option cannot be kept with C++ inputs (docs/notes/cxx-driver.md)"
       when /\A-Wl,/ then eflist.push("--c_to_obj_option", ecp_arg.call(f))
+      # eccp does not know these, so they go to the C compiler that compiles and links. A static link takes
+      # scripts/static-libs.rb's libraries in place of the system's (see there).
+      when "-static", "-static-pie", "-static-libgcc", "-static-libstdc++"
+        eflist.push("--c_to_obj_option", f) if f == "-static" || !compile_only
+        unless compile_only
+          libs = static_libs.call
+          raise Refused, "nfcxx: #{f}: scripts/static-libs.rb could not prepare the static libraries" if libs.empty?
+
+          eflist.push("--c_to_obj_option", "-L#{libs}/libstdc++") unless f == "-static-libgcc"
+          eflist.push("--c_to_obj_option", "-L#{libs}/libgcc") unless f == "-static-libstdc++"
+        end
+      # link options without a meaning for a compile. eccp's link still names libstdc++, libgcc_s, libm and libpthread under
+      # -nostdlib and -nodefaultlibs, as Path B's does.
+      when "-shared-libgcc", "-no-pie", "-nostartfiles", "-nodefaultlibs", "-nostdlib", "-nolibc"
+        eflist.push("--c_to_obj_option", f) unless compile_only
       else eflist << ecp_arg.call(f)
       end
     end
@@ -73,6 +89,14 @@ module NfcxxLinkArgs
       eflist.push("--c_to_obj_option", "-Wl,--as-needed")
     end
     [eflist, userinc]
+  end
+
+  # scripts/static-libs.rb's output; "" when it fails
+  def static_archives(root)
+    out, status = Open3.capture2(File.join(root, "scripts", "static-libs.rb"))
+    status.success? ? EcpArg.substitution(out) : ""
+  rescue SystemCallError
+    ""
   end
 
   # scripts/cuda-cub.rb's output (its trailing newlines removed, as the bash's $(...) does); "" when it fails
@@ -95,7 +119,7 @@ if $PROGRAM_NAME == __FILE__
   begin
     eflist, userinc = NfcxxLinkArgs.edg_options(files, compile_only: compile_only == "1", cuda_home: ENV["CUDA_HOME"].to_s,
                                                 dir: ->(d) { File.directory?(d) }, cub: -> { NfcxxLinkArgs.cub_archive(root) },
-                                                ecp_arg: ecp)
+                                                static_libs: -> { NfcxxLinkArgs.static_archives(root) }, ecp_arg: ecp)
     DriverState.write_groups($stdout, [["eflist", eflist], ["userinc", userinc]])
     DriverState.write_end($stdout)
   rescue NfcxxLinkArgs::Refused => e
