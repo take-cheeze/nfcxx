@@ -1808,6 +1808,15 @@ copied to RAM first). `--ivar-slot-hints` passes a method's ivar's slot in its c
 against the receiver's layout), at the cost of an argument at every site. An attribute reader or writer of a class takes the
 slot of its name in the class's layout the same way (its owner's layout; a module's accessor has none and keeps the lookup).
 
+With inline caches in the 8-byte layout (`IVAR_DIRECT`; `--no-ivar-direct` turns it off) a method or block body of a
+class reads `self`'s slots itself. Each class with a layout has a family number, its own first among those of the classes
+below it; a body checks once at its entry that `self` is an object whose class has a number in its class's family and has
+the slots the body uses, and each site then loads or stores the slot, for the names every layout of the family has where
+the class's has them (a subclass that sets a variable of its own before `super` orders its layout otherwise). An unset
+slot reads `nil`; an unboxed Float, the first set of a variable and a frozen object take the cell's call. The runtime
+gives a class its number only where it is laid out as the lowered code assumes and its sites find the layout's symbols
+(`mrbbc_ivl_family`), so a guard holds whatever `self` the body is run with. `ivar_direct.rb` has each case.
+
 A method or accessor of a module has no class layout of its own: any class that includes the module (directly, through
 another module, or by a superclass) can receive it. Under `--ivar-slot-hints` (with `--no-ic --sym-ids`) its instance
 variables get a slot hint (`mrbbc_getiv_s`, `mrbbc_setiv_s`) by `module_slot_hint` only when the closed world shows

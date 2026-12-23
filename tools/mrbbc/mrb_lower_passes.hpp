@@ -791,6 +791,94 @@ bool fret_reader(Shared &sh, int m) {
          sh.pruned.count(sh.methods[m]) == 0 && fret_reader_body(*sh.methods[m]);
 }
 // The GETIV of such a body when its function took a request (c.fret): asked, the double of an unboxed variable is given
+// IVAR_DIRECT: the guard of a body, a new bool that holds when self is an object (GC_OBJ) whose class has a family number
+// in f's and that has `need` slots or more: slot j of self is then the variable the family's layouts name there, set or
+// not (a class's layout only grows, and a variable with a slot is never on the object's list). The offsets are those
+// mrbrt.c's IVL_DIRECT_OK checks before it gives any class a number. self does not change while the body runs.
+constexpr int kGcObj = 5, kObjSlots = 24, kObjSlotBytes = 16, kObjNslot = 16, kClsFam = 68;
+std::string ivar_direct_guard(Ctx &c, const IvarFam &f, long need) {
+  const std::string ok = c.fresh(), sw = load_word(c, c.reg(0)), w = wty();
+  const std::string m = c.fresh(), al = c.fresh(), nz = c.fresh(), pp = c.fresh(), o = c.fresh(), kp = c.fresh(), k = c.fresh(),
+                    isobj = c.fresh(), cp = c.fresh(), cl = c.fresh(), fp = c.fresh(), fam = c.fresh(), lo = c.fresh(),
+                    hi = c.fresh(), np = c.fresh(), ns = c.fresh(), few = c.fresh();
+  c.line("(let " + ok + " bool (const bool 0))");
+  c.line("(let " + m + " " + w + " (and " + w + " " + sw + " " + wconst(7) + "))");
+  c.line("(let " + al + " bool (eq " + w + " " + m + " " + wconst(0) + "))");
+  c.line("(let " + nz + " bool (ne " + w + " " + sw + " " + wconst(0) + "))");
+  c.line("(if " + al + " (then (if " + nz + " (then");
+  c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + c.reg(0) + " 0))");
+  c.line("(let " + o + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
+  c.line("(let " + kp + " (ptr unsigned_char) (offset " + o + " -" + std::to_string(kKindBeforeObject) + "))");
+  c.line("(let " + k + " unsigned_char (load unsigned_char " + kp + "))");
+  c.line("(let " + isobj + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(kGcObj) + ")))");
+  c.line("(if " + isobj + " (then");
+  c.line("(let " + cp + " (ptr (ptr unsigned_char)) (offset " + o + " 0))");
+  c.line("(let " + cl + " (ptr unsigned_char) (load (ptr unsigned_char) " + cp + "))");
+  c.line("(let " + fp + " (ptr int) (offset " + cl + " " + num(kClsFam) + "))");
+  c.line("(let " + fam + " int (load int " + fp + "))");
+  c.line("(let " + lo + " bool (lt.s int " + fam + " (const int " + num(f.id) + ")))");
+  c.line("(let " + hi + " bool (lt.s int (const int " + num(f.hi) + ") " + fam + "))");
+  c.line("(let " + np + " (ptr unsigned_char) (offset " + o + " " + num(kObjNslot) + "))");
+  c.line("(let " + ns + " unsigned_char (load unsigned_char " + np + "))");
+  c.line("(let " + few + " bool (lt.u unsigned_char " + ns + " (const unsigned_char " + num(need) + ")))");
+  c.line("(if " + lo + " (then) (else (if " + hi + " (then) (else (if " + few + " (then) (else (set " + ok +
+         " (const bool 1))))))))");
+  c.line("))))))");
+  return ok;
+}
+
+// IVAR_DIRECT: a pointer to slot j of self, under the body's guard.
+std::string ivar_direct_slot(Ctx &c, long j, std::string &o) {
+  const std::string pp = c.fresh(), vp = c.fresh();
+  o = c.fresh();
+  c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + c.reg(0) + " 0))");
+  c.line("(let " + o + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
+  c.line("(let " + vp + " (ptr " + wty() + ") (offset " + o + " " + num(kObjSlots + kObjSlotBytes * j) + "))");
+  return vp;
+}
+
+// IVAR_DIRECT's GETIV of slot j into dst: the slot's word, nil for an unset one; an unboxed Float is left to `call`, which
+// boxes it (or gives it to a Float reader).
+void emit_getiv_direct(Ctx &c, long j, const std::string &dst, const std::string &call) {
+  const std::string done = done_label(c), w = wty();
+  std::string o;
+  c.line("(if " + c.ivar_ok + " (then");
+  const std::string vp = ivar_direct_slot(c, j, o), v = c.fresh(), isf = c.fresh(), un = c.fresh(), dp = c.fresh();
+  c.line("(let " + v + " " + w + " (load " + w + " " + vp + "))");
+  c.line("(let " + isf + " bool (eq " + w + " " + v + " " + wconst(8) + "))");
+  c.line("(if " + isf + " (then) (else");
+  c.line("(let " + un + " bool (eq " + w + " " + v + " " + wconst(12) + "))");
+  c.line("(let " + dp + " (ptr " + w + ") (offset " + dst + " 0))");
+  c.line("(if " + un + " (then (store " + w + " " + dp + " " + wconst(word_of_tag(kTagNil)) + ")) (else (store " + w + " " + dp +
+         " " + v + ")))");
+  c.line("(goto " + done + ")))))");
+  c.line(call);
+  c.line("(label " + done + ")");
+}
+
+// IVAR_DIRECT's SETIV of val into slot j: stored when self is not frozen and the slot is set already (the first set of a
+// variable keeps the object's order, which `call` does).
+void emit_setiv_direct(Ctx &c, long j, const std::string &val, const std::string &call) {
+  const std::string done = done_label(c), w = wty();
+  std::string o;
+  c.line("(if " + c.ivar_ok + " (then");
+  const std::string vp = ivar_direct_slot(c, j, o), fp = c.fresh(), f = c.fresh(), fm = c.fresh(), frozen = c.fresh(),
+                    old = c.fresh(), un = c.fresh();
+  c.line("(let " + fp + " (ptr unsigned_char) (offset " + o + " -" + std::to_string(kFlagsBeforeObject) + "))");
+  c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
+  c.line("(let " + fm + " unsigned_char (and unsigned_char " + f + " (const unsigned_char 2)))");
+  c.line("(let " + frozen + " bool (ne unsigned_char " + fm + " (const unsigned_char 0)))");
+  c.line("(if " + frozen + " (then) (else");
+  c.line("(let " + old + " " + w + " (load " + w + " " + vp + "))");
+  c.line("(let " + un + " bool (eq " + w + " " + old + " " + wconst(12) + "))");
+  c.line("(if " + un + " (then) (else");
+  const std::string vw = load_word(c, val);
+  c.line("(store " + w + " " + vp + " " + vw + ")");
+  c.line("(goto " + done + ")))))))");
+  c.line(call);
+  c.line("(label " + done + ")");
+}
+
 bool emit_reader_getiv(Ctx &c, const std::string &ic, const std::string &dst, const std::string &sym) {
   if (c.kind != Kind::Method || c.fret.empty() || !fret_reader_body(c.irep)) return false;
   const std::string asked = c.fresh();
@@ -3512,6 +3600,40 @@ std::map<const mrb::Irep *, std::string> g_ivar_mod_self;
 std::set<std::string> g_ivar_module_names, g_ivar_program_classes;
 std::map<std::pair<std::string, std::string>, long> g_module_slot_memo;
 
+// IVAR_DIRECT: a class with a layout has a family number, its own first in the numbers of the classes below it (id..hi, a
+// preorder of the program's class tree), which mrbbc_ivl_family gives the class when it takes the layout. A body of a
+// method of class C whose self is in C's family reads self's slots itself (ivar_direct_guard), for the names that every
+// layout of the family has in the slot C's has them (ivar_family_slot): a subclass orders its own layout, so not all are.
+// Sound whatever the body's self turns out to be: the guard reads the number of the class the object has.
+std::map<std::string, IvarFam> g_ivar_fam;
+std::vector<std::string> g_ivar_fam_crefs;  // by id - 1
+std::map<std::pair<std::string, std::string>, long> g_ivar_fam_slot;
+bool ivar_direct_on() {
+  return g_ivar_direct && !g_no_ic && !g_module_mode && !g_rc_heap && !g_rc_counts && word_layout() && g_pointer_bytes == 8 &&
+         g_value_bytes == 8;
+}
+// The slot of `name` in every layout of cref's family, or -1.
+long ivar_family_slot(const std::string &cref, const std::string &name) {
+  const auto key = std::make_pair(cref, name);
+  const auto memo = g_ivar_fam_slot.find(key);
+  if (memo != g_ivar_fam_slot.end()) return memo->second;
+  long slot = -1;
+  const auto f = g_ivar_fam.find(cref);
+  if (f != g_ivar_fam.end()) {
+    const std::vector<std::string> &own = g_ivar_layout.at(cref);
+    const auto at = std::find(own.begin(), own.end(), name);
+    if (at != own.end()) {
+      slot = at - own.begin();
+      for (int id = f->second.id; id <= f->second.hi && slot >= 0; ++id) {
+        const std::vector<std::string> &lay = g_ivar_layout.at(g_ivar_fam_crefs[static_cast<std::size_t>(id - 1)]);
+        if (static_cast<std::size_t>(slot) >= lay.size() || lay[static_cast<std::size_t>(slot)] != name) slot = -1;
+      }
+    }
+  }
+  g_ivar_fam_slot[key] = slot;
+  return slot;
+}
+
 std::string ivar_cref(std::string s) {
   for (std::size_t p = s.find('|'); p != std::string::npos; p = s.find('|', p + 2)) s.replace(p, 1, "::");
   return s;
@@ -3541,6 +3663,9 @@ bool ivar_block_self(const Shared &sh, const mrb::Irep *block) {
 void ivar_layout_prepare(Shared &sh, const mrb::Irep &root) {
   g_ivar_layout.clear();
   g_ivar_self.clear();
+  g_ivar_fam.clear();
+  g_ivar_fam_crefs.clear();
+  g_ivar_fam_slot.clear();
   g_ivar_tables.clear();
   g_ivar_mod_self.clear();
   g_ivar_module_names.clear();
@@ -3747,6 +3872,31 @@ void ivar_layout_prepare(Shared &sh, const mrb::Irep &root) {
     if (order.size() > 255) order.resize(255);  // (IVL_MAX: the rest go to each object's list)
     if (!order.empty()) g_ivar_layout[cls] = order;
   }
+  // IVAR_DIRECT: the families, a preorder of the classes with layouts under their nearest such ancestor
+  std::map<std::string, std::vector<std::string>> below;
+  std::vector<std::string> roots;
+  for (const auto &entry : g_ivar_layout) {
+    std::string up;
+    int depth = 0;
+    for (auto s = super_of.find(entry.first); s != super_of.end() && depth < 64; s = super_of.find(s->second), ++depth) {
+      if (g_ivar_layout.count(s->second) != 0) {
+        up = s->second;
+        break;
+      }
+    }
+    // (a cycle of superclass names, which no program that runs has, leaves the class a root)
+    if (up.empty() || depth >= 64) roots.push_back(entry.first);
+    else below[up].push_back(entry.first);
+  }
+  std::function<void(const std::string &)> number = [&](const std::string &cls) {
+    if (g_ivar_fam.count(cls) != 0) return;
+    g_ivar_fam_crefs.push_back(cls);
+    const int id = static_cast<int>(g_ivar_fam_crefs.size());
+    g_ivar_fam[cls].id = id;
+    for (const std::string &d : below[cls]) number(d);
+    g_ivar_fam[cls].hi = static_cast<int>(g_ivar_fam_crefs.size());
+  };
+  for (const std::string &r : roots) number(r);
 }
 
 std::string module_of_body(const mrb::Irep *body) {
@@ -3883,6 +4033,11 @@ void ivar_layout_tables(Shared &sh) {
   const std::string op = "&\"mrbbc_ivl_static\"", k = "&\"mrbbc_ivl_static_k\"";
   std::string &t = sh.functions;
   for (std::size_t at = t.find(op); at != std::string::npos; at = t.find(op, at + k.size())) t.replace(at, op.size(), k);
+  // IVAR_DIRECT: sites that name a variable by its symbol table index name the layout's key
+  if (g_no_sym_names) {
+    const std::string f = "&\"mrbbc_ivl_family\"", fk = "&\"mrbbc_ivl_family_k\"";
+    for (std::size_t at = t.find(f); at != std::string::npos; at = t.find(f, at + fk.size())) t.replace(at, f.size(), fk);
+  }
 }
 
 bool on_caller_chain(const Shared &sh, const std::string &caller, const std::string &home);

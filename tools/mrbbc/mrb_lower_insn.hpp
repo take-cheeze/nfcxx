@@ -2915,7 +2915,18 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           }
         } else {
           const std::string ic = ivar_ic(sh);
-          if (in.op == mrb::OP_GETIV) {
+          const long dj = c.ivar_ok.empty() ? -1 : ivar_family_slot(c.ivar_cref, raw);
+          const bool reader = c.kind == Kind::Method && !c.fret.empty() && fret_reader_body(c.irep);
+          if (dj >= 0 && in.op == mrb::OP_GETIV && !reader) {
+            emit_getiv_direct(c, dj, c.reg(x[0]),
+                              "(eval (call void &\"" +
+                                  sym_ns_fn(getiv_here && flt_inline() ? "mrbbc_getiv_ic_give" : "mrbbc_getiv_ic") + "\" " +
+                                  c.reg(x[0]) + " " + c.reg(0) + " " + sym + " " + ic + "))");
+          } else if (dj >= 0 && in.op == mrb::OP_SETIV && unboxed.find(x[0]) == unboxed.end()) {
+            emit_setiv_direct(c, dj, c.reg(x[0]),
+                              "(eval (call void &\"" + sym_ns_fn("mrbbc_setiv_ic") + "\" " + c.reg(0) + " " + sym + " " +
+                                  c.reg(x[0]) + " " + ic + "))");
+          } else if (in.op == mrb::OP_GETIV) {
             if (!emit_reader_getiv(c, ic, c.reg(x[0]), sym)) emit_getiv(c, ic, c.reg(x[0]), c.reg(0), sym, getiv_here);
           } else if (const auto u = unboxed.find(x[0]); u != unboxed.end()) {
             // an operator's unboxed result: the node keeps the double (Floats across calls)
@@ -3223,9 +3234,12 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         // IVAR_LAYOUT: the class's layout, before its body (and so any instance) runs; a reopening keeps the first
         if (sh.sclass_bodies.count(&body) == 0 && sh.lexical.count(&body) != 0) {
           const std::string cref = ivar_cref(sh.lexical.at(&body));
-          if (g_ivar_layout.count(cref) != 0)
+          if (g_ivar_layout.count(cref) != 0) {
             c.line("(eval (call void &\"mrbbc_ivl_static\" " + c.reg(x[0]) + " @\"" + ivar_layout_table(sh, cref) + "\" (const long " +
                    std::to_string(g_ivar_layout.at(cref).size()) + ")))");
+            if (ivar_direct_on() && g_ivar_fam.count(cref) != 0)
+              c.line("(eval (call void &\"mrbbc_ivl_family\" " + c.reg(x[0]) + " (const int " + num(g_ivar_fam.at(cref).id) + ")))");
+          }
         }
         c.line("(eval (call void &\"mrb_k" + std::to_string(number_of(sh.class_ids, body, "class")) + "\" " + c.reg(x[0]) +
                " $\"" + argv + "\" " + nil + "))");
@@ -3830,6 +3844,20 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     // a block's &b: the block its yield was handed (`pr.call(args) { }`, mrbbc_call_any_blk), else nil (mrbbc_blk_param)
     if (!method && pr.blk) c.line("(eval (call void &\"mrbbc_blk_param\" " + c.reg(static_cast<unsigned>(bslot)) + "))");
     pblk_entry_prologue(c, irep, kind);  // a second entry reads its block's record (pblk_*)
+    // IVAR_DIRECT: the guard, for a body with a site it serves. A body with regions has sites in other functions, which
+    // do not see the guard's register.
+    const auto self_cls = g_ivar_self.find(&irep);
+    if (ivar_direct_on() && irep.catches.empty() && self_cls != g_ivar_self.end() && g_ivar_fam.count(self_cls->second) != 0) {
+      long need = 0;
+      for (const mrb::Insn &in : insns) {
+        if (in.op != mrb::OP_GETIV && in.op != mrb::OP_SETIV) continue;
+        need = std::max(need, ivar_family_slot(self_cls->second, sym_at(irep, in.args[1], in.pc)) + 1);
+      }
+      if (need > 0) {
+        c.ivar_cref = self_cls->second;
+        c.ivar_ok = ivar_direct_guard(c, g_ivar_fam.at(self_cls->second), need);
+      }
+    }
   }
   if (kind == Kind::Class) {
     // R(0) is self; a class body takes no parameters
