@@ -1,5 +1,5 @@
 // The operand stack of a stack-machine bytecode, as a static fact: the depth before each instruction, and the frame slot of
-// each stack position. The producers (tools/yarvbc, tools/cpython, tools/mpy) each decode their own bytecode and give the
+// each stack position. The producers (tools/cpython, tools/mpy) each decode their own bytecode and give the
 // dataflow a transfer function; nothing here knows an opcode.
 //
 // The walk starts at an entry state and follows each instruction's successors. A state is the depth plus the producer's

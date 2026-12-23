@@ -242,7 +242,7 @@ files.each do |file|
     # a signal is no exit status: say so, since the front end printed nothing
     warn "pathb-dump: the front end crashed (signal #{$?.termsig}) on #{file}" if $?.signaled?
   end
-  # (another compile of a file of this name, running at the same time, may remove it first)
+  # (dumps of one stem at once in one base directory each see no <stem>.ti before and each remove it after: one removes it)
   begin
     File.delete(ti) if !had_ti && File.exist?(ti)
   rescue Errno::ENOENT
