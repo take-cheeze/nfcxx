@@ -133,8 +133,9 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
       nargs = 0;
       if (!list.is_nullish()) {
         std::vector<Value> items;
-        if (list.t == T_OBJ && (as_obj(list)->cls == C_ARRAY || as_obj(list)->cls == C_ARGUMENTS)) {
-          if (!iterate(list, items)) return false;
+        if (list.t == T_OBJ && (as_obj(list)->cls == C_ARRAY || as_obj(list)->cls == C_ARGUMENTS) && !static_cast<Array*>(as_obj(list))->sparse) {
+          // an array-like is read by index, never iterated
+          for (Value& e : static_cast<Array*>(as_obj(list))->elems) items.push_back(e.is_uninit() ? Value() : e);
         } else if (list.t == T_OBJ) {
           Value lv;
           double len;
@@ -217,7 +218,12 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
     a->cls = C_ARGUMENTS;
     a->proto = object_proto;
     a->elems.assign(argv, argv + nargs);
+    a->props.reserve(3);
     add_prop(a, a_length, Value::number(nargs), P_WRITABLE | P_CONFIG);
+    add_prop(a, sym_iterator, array_values, P_WRITABLE | P_CONFIG);
+    // callee: the function in sloppy code, THROWER in strict code (and with a rest parameter)
+    if (p->strict || p->rest_slot >= 0) add_prop(a, a_callee, mk(T_OBJ, thrower_acc), P_ACCESSOR);
+    else add_prop(a, a_callee, ov(fn), P_WRITABLE | P_CONFIG);
     args_obj = ov(a);
   }
   if (p->rest_slot >= 0) {
@@ -521,7 +527,8 @@ bool add_slow(StateImpl& I) {
   if (a.t == T_STR || b.t == T_STR) {
     Str *x, *y;
     if (!I.to_str(a, x) || !I.to_str(b, y)) return false;
-    I.sp[-2] = y->s.empty() ? sv(x) : x->s.empty() ? sv(y) : sv(I.new_str(x->s + y->s));
+    // long results stay in two halves (ROPE)
+    I.sp[-2] = y->s.empty() ? sv(x) : x->s.empty() ? sv(y) : x->s.size() + y->s.size() >= 128 ? sv(I.new_rope(x, y)) : sv(I.new_str(x->s + y->s));
   } else {
     Value x, y;
     if (!I.to_numeric(a, x) || !I.to_numeric(b, y)) return false;
@@ -678,21 +685,26 @@ bool StateImpl::run() {
   Value* base;
   FuncProto* code;
   Value rv;
-  Ins in;
-  if (S.gc_stress) gc_pending = true;  // collect() leaves it set while the host asks for a collection at every safe point
+  const Ins* ip = nullptr;  // the instruction being run: read in place (`in`), not copied
+#define in (*ip)
   bool raise = has_exc;  // entered with an exception to raise in the top frame (a generator's throw() or return())
+// A collection may run where a frame was entered or left and at a jump: every loop and every call passes one.
+#define GC_POLL() \
+  do {            \
+    if ((gc_pending || S.gc_stress) && run_depth == 1) collect(); \
+  } while (0)
 reload:
   f = fp;
   pc = f->pc;
   base = f->base;
   code = f->code;
+  GC_POLL();
   if (raise) {
     raise = false;
     goto do_throw;
   }
   for (;;) {
-    if (gc_pending && run_depth == 1) collect();
-    in = *pc++;
+    ip = pc++;
     f->pc = pc;
     switch (in.op) {
       case OP_PUSH_CONST: *sp++ = code->consts[in.a]; break;
@@ -873,16 +885,15 @@ reload:
       }
       case OP_GET_GLOBAL: {
         Str* name = as_str(code->consts[in.a]);
-        // b: one more than where the global object kept this property the last time (0: not known). It is still there
-        // when the key at that position is the name.
-        std::size_t at = static_cast<std::uint32_t>(in.b) - 1u;
+        // GLOBAL_CACHE: b remembers where the global's property was, checked by its key (properties move on a delete)
+        std::size_t at = static_cast<std::size_t>(in.b) - 1;
         if (at < global->props.size() && global->props[at].key == name && !(global->props[at].flags & P_ACCESSOR)) {
           *sp++ = global->props[at].v;
           break;
         }
         Prop* p = find_own(global, name);
         if (p && !(p->flags & P_ACCESSOR)) {
-          const_cast<Ins*>(pc - 1)->b = static_cast<std::int32_t>(p - global->props.data()) + 1;
+          const_cast<Ins*>(pc - 1)->b = static_cast<int>(p - global->props.data()) + 1;
           *sp++ = p->v;
           break;
         }
@@ -895,10 +906,10 @@ reload:
       }
       case OP_SET_GLOBAL: {
         Str* name = as_str(code->consts[in.a]);
-        std::size_t at = static_cast<std::uint32_t>(in.b) - 1u;  // as in OP_GET_GLOBAL
+        std::size_t at = static_cast<std::size_t>(in.b) - 1;  // GLOBAL_CACHE
         Prop* p = at < global->props.size() && global->props[at].key == name ? &global->props[at] : find_own(global, name);
+        if (p) const_cast<Ins*>(pc - 1)->b = static_cast<int>(p - global->props.data()) + 1;
         if (p && !(p->flags & P_ACCESSOR)) {
-          const_cast<Ins*>(pc - 1)->b = static_cast<std::int32_t>(p - global->props.data()) + 1;
           if (p->flags & P_WRITABLE) p->v = sp[-1];
           else if (code->strict) {
             throw_type("Cannot assign to read only property '%s' of object", utf16_to_utf8(name->s).c_str());
@@ -931,6 +942,10 @@ reload:
         Value b = sp[-1], out, getter;
         if (b.t == T_OBJ && get_named(as_obj(b), as_str(code->consts[in.a]), const_cast<Ins*>(pc - 1), out)) {
           sp[-1] = out;
+          break;
+        }
+        if (b.t == T_STR && code->consts[in.a].p == a_length) {
+          sp[-1] = Value::number(static_cast<double>(as_str(b)->s.size()));
           break;
         }
         int r = get_prop(b, key_atom(as_str(code->consts[in.a])), out, &getter);
@@ -1010,6 +1025,14 @@ reload:
           std::uint32_t i;
           if (is_index_num(kv.n, i) && i < a->elems.size() && !a->elems[i].is_uninit() && !a->frozen) {
             a->elems[i] = v;
+            sp[-3] = v;
+            sp -= 2;
+            break;
+          }
+          // a hole, or the element just past the end, of an ordinary array (PLAIN_PROTOS: no setter can be in the way)
+          if (is_index_num(kv.n, i) && i <= a->elems.size() && !a->frozen && !a->sparse && a->extensible && !a->is_proxy && a->proto == array_proto && plain_protos()) {
+            if (i == a->elems.size()) a->elems.push_back(v);
+            else a->elems[i] = v;
             sp[-3] = v;
             sp -= 2;
             break;
@@ -1210,10 +1233,9 @@ reload:
       case OP_MOD:
         if (sp[-2].t == T_NUM && sp[-1].t == T_NUM) {
           double x = sp[-2].n, y = sp[-1].n;
-          // Two positive integers, the usual case: the machine's remainder. Anything else (a sign, a zero of either sign,
-          // a fraction, NaN) is fmod's, which is the specification's.
-          if (x >= 1 && y >= 1 && x <= 2147483647.0 && y <= 2147483647.0 && x == static_cast<std::int32_t>(x) && y == static_cast<std::int32_t>(y))
-            sp[-2].n = static_cast<std::int32_t>(x) % static_cast<std::int32_t>(y);
+          // two non-negative integers that fit (and not -0, whose remainder is -0): the machine's remainder
+          if (!std::signbit(x) && y > 0 && x <= 4294967295.0 && y <= 4294967295.0 && x == static_cast<std::uint32_t>(x) && y == static_cast<std::uint32_t>(y))
+            sp[-2].n = static_cast<double>(static_cast<std::uint32_t>(x) % static_cast<std::uint32_t>(y));
           else sp[-2].n = std::fmod(x, y);
           sp--;
         } else {
@@ -1274,6 +1296,15 @@ reload:
         }
         break;
       case OP_IN: {
+        if (sp[-1].t == T_OBJ && sp[-2].t == T_NUM && as_obj(sp[-1])->cls == C_ARRAY && !as_obj(sp[-1])->is_proxy) {
+          Array* arr = static_cast<Array*>(as_obj(sp[-1]));
+          std::uint32_t idx;
+          if (is_index_num(sp[-2].n, idx) && idx < arr->elems.size() && !arr->elems[idx].is_uninit()) {  // an element that is there
+            sp[-2] = Value::boolean(true);
+            sp--;
+            break;
+          }
+        }
         if (sp[-1].t != T_OBJ) {
           throw_type("Cannot use 'in' operator to search for '%s' in %s", inspect(sp[-2], 0).c_str(), inspect(sp[-1], 1).c_str());
           goto do_throw;
@@ -1345,13 +1376,64 @@ reload:
       }
 
       // ---- control ----
-      case OP_JMP: pc = code->code.data() + in.a; break;
-      case OP_JMP_F:
-        if (!truthy(*--sp)) pc = code->code.data() + in.a;
+      case OP_JMP:
+        pc = code->code.data() + in.a;
+        f->pc = pc;
+        GC_POLL();
         break;
-      case OP_JMP_T:
-        if (truthy(*--sp)) pc = code->code.data() + in.a;
+      case OP_JMP_F: {
+        Value c = *--sp;
+        if (!(c.t == T_BOOL ? c.b : truthy(c))) pc = code->code.data() + in.a;
+        f->pc = pc;
+        GC_POLL();
         break;
+      }
+      case OP_JMP_T: {
+        Value c = *--sp;
+        if (c.t == T_BOOL ? c.b : truthy(c)) pc = code->code.data() + in.a;
+        f->pc = pc;
+        GC_POLL();
+        break;
+      }
+      case OP_JF_LT:
+      case OP_JF_LE:
+      case OP_JF_GT:
+      case OP_JF_GE: {
+        bool r;
+        if (sp[-2].t == T_NUM && sp[-1].t == T_NUM) {
+          double x = sp[-2].n, y = sp[-1].n;
+          r = in.op == OP_JF_LT ? x < y : in.op == OP_JF_LE ? x <= y : in.op == OP_JF_GT ? x > y : x >= y;
+          sp -= 2;
+        } else {
+          CHECK(compare(*this, OP_LT + (in.op - OP_JF_LT)));
+          r = truthy(*--sp);
+        }
+        if (!r) pc = code->code.data() + in.a;
+        f->pc = pc;
+        GC_POLL();
+        break;
+      }
+      case OP_TO_KEY:  // [base, key]: an object key becomes its property key (a null base throws first, at the read)
+        if (sp[-1].t == T_OBJ && !sp[-2].is_nullish()) {
+          Key k;
+          CHECK(to_key(sp[-1], k));
+          sp[-1] = key_value(k);
+        }
+        break;
+      case OP_INC_LOCAL:
+      case OP_INC_CELL: {
+        Value& slot = in.op == OP_INC_LOCAL ? base[in.a] : static_cast<Cell*>(base[in.a].p)->v;
+        if (slot.t == T_NUM) {
+          slot.n += in.b;
+          break;
+        }
+        Value nv;
+        CHECK(to_numeric(slot, nv));
+        if (nv.t == T_BIGINT) CHECK(bigint_unary(in.b > 0 ? OP_INC : OP_DEC, nv, nv));
+        else nv = Value::number(nv.n + in.b);
+        (in.op == OP_INC_LOCAL ? base[in.a] : static_cast<Cell*>(base[in.a].p)->v) = nv;
+        break;
+      }
       case OP_JMP_F_KEEP:
         if (!truthy(sp[-1])) pc = code->code.data() + in.a;
         else sp--;
@@ -1515,6 +1597,10 @@ reload:
         bool was_entry = f->entry;
         sp = f->base - 2;
         fp--;
+        if (!g->is_async && !was_entry && rk == R_FOROF) {  // a for-of takes the value: no result object to make and read back
+          *sp++ = v;
+          goto reload;
+        }
         if (!g->is_async) v = iter_result(v, false);
         if (was_entry) {
           *sp++ = v;
@@ -1710,7 +1796,13 @@ reload:
         break;
       case OP_ARRAY_HOLE: static_cast<Array*>(as_obj(sp[-1]))->elems.push_back(Value::uninit()); break;
       case OP_ARRAY_SPREAD:
-        CHECK(iterate(sp[-1], static_cast<Array*>(as_obj(sp[-2]))->elems));
+        if (in.a) {
+          std::vector<Value>& from = static_cast<Array*>(as_obj(sp[-1]))->elems;
+          std::vector<Value>& to = static_cast<Array*>(as_obj(sp[-2]))->elems;
+          to.insert(to.end(), from.begin(), from.end());
+        } else {
+          CHECK(iterate(sp[-1], static_cast<Array*>(as_obj(sp[-2]))->elems));
+        }
         sp--;
         break;
       case OP_TO_ARRAY:
@@ -1744,6 +1836,8 @@ reload:
         CHECK(to_key(sp[-2], k));
         Function* fn = static_cast<Function*>(as_obj(sp[-1]));
         if (in.b & 2) fn->home = target;
+        // an accessor is named "get k" / "set k"; a method with a computed key is named when the key is known
+        if (!fn->materialized && (in.a != 0 || !fn->name || fn->name->s.empty())) fn->name = key_name(k, in.a == 1 ? "get " : in.a == 2 ? "set " : nullptr);
         std::uint8_t fl = P_CONFIG | (in.b & 1 ? P_ENUM : 0);
         if (in.a == 0) {
           CHECK(define_own(target, k, sp[-1], fl | P_WRITABLE));
@@ -2163,6 +2257,7 @@ reload:
     return false;
   }
 }
+#undef in
 
 #undef CHECK
 
@@ -2183,6 +2278,7 @@ State::~State() {
     I->free_obj(o);
     o = next;
   }
+  I->regex_cache_clear();
   delete[] I->stack;
   delete[] I->frames;
   delete I;

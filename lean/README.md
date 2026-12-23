@@ -52,3 +52,53 @@ holds when `tgt` runs `src`'s instances, each once, with every conflicting pair 
 `tgt` then ends in `src`'s state, for any meaning of the instances that respects their read and write locations.
 
     nfcxx_ir poly FILE...   # traces from scripts/uopgen/uopgen.rb --validate --trace=FILE
+
+## Autograd (`Autograd/`, `onnx_autograd`)
+
+Reverse-mode differentiation of a straight-line tensor program, with the gradient emitted as more instructions of the
+same kind (ONNX nodes), and a proof that the emitted gradient is right. The function that is proved, `backward`
+(`Autograd/Graph.lean`), is the function that runs: `onnx_autograd` and the library build call it, and nothing is
+copied out of the proof into another language.
+
+- `Autograd/Algebra.lean`: a commutative ring by its axioms (no Mathlib), finite sums, tensors as functions of a
+  multi-index, the inner product over a shape, and the adjoint identities everything else rests on: the matrix
+  product and the transpose (also with leading batch axes), broadcasting against summing over the broadcast axes,
+  squeeze against unsqueeze, reshape against the reshape back (a sum over a shape is the sum over its row-major
+  positions), reading through an index table against adding through it, and the symmetric Jacobian of softmax.
+- `Autograd/Graph.lean`: the instructions, their values (`evalOp`), their tangents (`tanOp`: the table of
+  derivatives, which is the specification), the shape check (`wfProg`) and `backward`. The instructions:
+  `add sub mul div neg ident`, `exp tanh sigmoid relu sign recip sqrt log`, `softmax logsoftmax`, `matmul transpose`
+  and their batched forms, `expand sumTo`, `squeeze unsqueeze reshape`, `take put` (an index table along the last
+  axis, with padding), `rmax rmaxsel` (a maximum and where it is attained), `abs erf softplus`, `scale shift` (by a named constant), and
+  the constants `ones konst`.
+- `Autograd/Correct.lean`: `backward_correct`. For a program that passes `wfProg`, any input values, any seed `g` and
+  any input tangents `d`, the sum over the inputs of `⟨grad j, d j⟩` equals `⟨g, tangent of the output along d⟩`: the
+  gradients are the transpose of the derivative. It holds in every commutative ring, for every choice of the
+  uninterpreted functions (the transcendental ones, `recip`, the constants, softmax and the maximum), for programs
+  of any length and tensors of any size, and depends on `propext` and `Quot.sound` only.
+- `Autograd/Text.lean`, `AutogradMain.lean`: the text format and `onnx_autograd FILE`. The text layer rewrites ONNX
+  operators into the instructions above before `backward` sees them: broadcasting operands get an `expand`; `Gemm`
+  is transposes, a product and a sum; `ReduceMean` a sum times a constant; `LayerNormalization`,
+  `InstanceNormalization` and inference `BatchNormalization` the means, square root and division they are defined
+  by; `Conv` (two spatial axes, any stride, dilation and padding, no groups) a `take` through the table of its
+  windows, a reshape and a batched matrix product; `AveragePool` the same `take` and a mean; `MaxPool` the `take`
+  and a maximum. A value the rewriting added and the gradient reads is printed as a node of its own.
+
+What the theorem does not cover: the text layer (names in, lines out, and the rewriting above, the window table of a
+convolution included); that `evalOp` is what an ONNX runtime computes for these operators; floating point (the proof
+is over a ring); and the derivative table itself, which is the definition of "derivative" here. That table has three
+conventions where no derivative exists: `relu' = sign ∘ relu` (0 at the kink), `sign' = 0`, and a maximum's tangent
+is the sum over every place it is attained (so a tie gets the adjoint at each tied place). The text layer also rewrites `LeakyRelu`, `Elu`, `PRelu`, `Max`, `Min`, `Clip`,
+`ReduceMax`/`ReduceMin`, `Where` and a general `Index` table (slices, pads, gathers, permutations) into those
+instructions. Not there: three spatial axes, training-mode `BatchNormalization`, symbolic dimensions.
+
+    cd lean && lake build Autograd onnx_autograd      # checks the proofs
+    .lake/build/bin/onnx_autograd ../tests/lean-pathb/autograd/cases/mlp.txt
+    ../scripts/lean-pathb-run.sh -o onnx_autograd AutogradMain.lean main                               # nfcxx build
+    ../scripts/lean-pathb-run.sh -l libonnx_autograd.so AutogradMain.lean Nfcxx.Autograd.differentiateText
+    ../scripts/lean-pathb-run.sh -s bundle AutogradMain.lean Nfcxx.Autograd.differentiateText   # sources for a wheel build
+    ../scripts/lean-pathb-run.sh -c cbundle AutogradMain.lean Nfcxx.Autograd.differentiateText  # portable C: macOS, Windows, wasm
+    ../tests/lean-pathb/autograd/run.sh               # the three builds agree on every case
+
+The last build is a shared library for a host program (onnxsim): the host calls `leanrt_call_string` with the program
+text and gets the gradient lines back (docs/notes/lean-pathb.md, "Library entry").

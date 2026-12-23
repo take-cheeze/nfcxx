@@ -132,6 +132,8 @@ end
 # is part of the compile cache's key. On the gcc backend scripts/gcc-cc.rb reads the variable (gcc's own -flto).
 lto_flag = ARGV.reverse.find { |a| a == "-flto" || a.start_with?("-flto=") || a == "-fno-lto" }
 ENV["NFCXX_LTO"] = lto_flag == "-fno-lto" ? "0" : "1" if lto_flag
+# -flto=thin: the units are compiled each by itself with imports, not merged (NFCXX_LTO_MODE, scripts/pathb-lto.rb)
+ENV["NFCXX_LTO_MODE"] = lto_flag == "-flto=thin" ? "thin" : "full" if lto_flag && lto_flag != "-fno-lto"
 # -fno-fat-lto-objects / -ffat-lto-objects (the last wins): with -flto on Path B, a compile writes a slim object, the unit's IR
 # and symbols and no code (NFCXX_LTO_SLIM for scripts/pathb-cc.rb), and the link compiles it.
 slim_flag = ARGV.reverse.find { |a| a == "-fno-fat-lto-objects" || a == "-ffat-lto-objects" }

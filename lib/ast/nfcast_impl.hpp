@@ -102,7 +102,7 @@ struct Proto {
   template <class T, class... A>
   T* make(A&&... a) {
     T* n = new T(static_cast<A&&>(a)...);
-    arena.emplace_back(n);
+    arena.emplace_back(static_cast<Node*>(n));  // (as a Node*: one instance of the vector's code for all the node classes)
     return n;
   }
 };

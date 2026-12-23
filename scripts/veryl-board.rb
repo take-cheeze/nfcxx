@@ -413,11 +413,14 @@ VERYL
 FileUtils.mkdir_p("#{outdir}/src")
 FileUtils.cp(kernel, "#{outdir}/src/#{name}.veryl")
 File.write("#{outdir}/src/top.veryl", top)
+# A synchronous reset: with the default, asynchronous one, the reset is a flip-flop's CLEAR, and nextpnr times paths that
+# go in there and out of Q, which only matter while it is held. That held the kernels 6% to 33% below what they reach.
 File.write("#{outdir}/Veryl.toml", <<~TOML)
   [project]
   name = "board"
   version = "0.1.0"
   [build]
+  reset_type = "sync_low"
   sources = ["src"]
   target = {type = "directory", path = "target"}
 TOML

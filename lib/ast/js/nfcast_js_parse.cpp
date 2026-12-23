@@ -80,6 +80,42 @@ struct Lexer {
   }
   static int hexv(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
 
+  // YIELD_AWAIT: after `yield` / `await` a slash starts a regular expression where they are the operators and divides
+  // where they are names. Which it is, is guessed from the generator and async bodies open at this point.
+  std::vector<std::uint8_t> braces;  // per open {: 1 a generator's body, 2 an async function's
+  int gen_open = 0, async_open = 0;
+  bool pending_gen = false, pending_async = false;  // function* / async seen: the body's { is still to come
+  void track(const Token& t) {
+    const Token* p = toks.empty() ? nullptr : &toks.back();
+    if (t.t == TK_ID) {
+      if (!t.escaped && t.text == "async") pending_async = true;
+      return;
+    }
+    if (t.t != TK_PUNCT) return;
+    if (t.text == "*") {
+      if (p && ((p->t == TK_ID && (p->text == "function" || p->text == "static" || p->text == "async")) ||
+                (p->t == TK_PUNCT && (p->text == "{" || p->text == "," || p->text == ";" || p->text == "}"))))
+        pending_gen = true;
+    } else if (t.text == "{") {
+      std::uint8_t k = 0;
+      if (p && p->t == TK_PUNCT && (p->text == ")" || p->text == "=>")) {
+        k = static_cast<std::uint8_t>((pending_gen ? 1 : 0) | (pending_async ? 2 : 0));
+        pending_gen = pending_async = false;
+      }
+      braces.push_back(k);
+      gen_open += k & 1;
+      async_open += k >> 1;
+    } else if (t.text == "}") {
+      if (!braces.empty()) {
+        gen_open -= braces.back() & 1;
+        async_open -= braces.back() >> 1;
+        braces.pop_back();
+      }
+    } else if (t.text == ";") {
+      pending_gen = pending_async = false;
+    }
+  }
+
   bool regex_allowed() const {
     if (toks.empty()) return true;
     const Token& p = toks.back();
@@ -92,6 +128,8 @@ struct Lexer {
         static const char* const kw[] = {"return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case", "do", "else"};
         for (const char* k : kw)
           if (p.text == k) return true;
+        if (p.text == "yield") return gen_open > 0 || pending_gen;  // YIELD_AWAIT
+        if (p.text == "await") return module || async_open > 0 || pending_async;
         return false;
       }
       default: return p.text != ")" && p.text != "]";
@@ -266,7 +304,7 @@ struct Lexer {
       t.text = digits;
       i++;
     }
-    if (id_start(static_cast<unsigned char>(at(i)))) return fail("Identifier directly after number");
+    if (id_start(static_cast<unsigned char>(at(i))) && id_cp(i)) return fail("Identifier directly after number");
     // A numeric separator stands between two digits, and not in a number with a leading zero.
     std::string_view raw = src.substr(b, i - b);
     bool hex = raw.size() > 1 && (raw[1] == 'x' || raw[1] == 'X');
@@ -438,7 +476,8 @@ struct Lexer {
           if (i >= src.size() || src[i] == '\n' || src[i] == '\r' || (static_cast<unsigned char>(src[i]) == 0xe2 && src.compare(i, 2, "\xe2\x80") == 0 && (static_cast<unsigned char>(at(i + 2)) | 1) == 0xa9))
             return fail("Unterminated regular expression");
           if (src[i] == '\\') {
-            i += 2;
+            i++;  // the escaped character: not a line terminator either
+            if (i < src.size() && src[i] != '\n' && src[i] != '\r' && !(static_cast<unsigned char>(src[i]) == 0xe2 && src.compare(i, 2, "\xe2\x80") == 0 && (static_cast<unsigned char>(at(i + 2)) | 1) == 0xa9)) i++;
             continue;
           }
           if (src[i] == '[') in_class = true;
@@ -452,6 +491,7 @@ struct Lexer {
       } else {
         t.t = TK_PUNCT;
         for (const char* p : puncts) {
+          if (static_cast<unsigned char>(p[0]) != c) continue;
           std::size_t n = strlen(p);
           if (src.compare(i, n, p) == 0) {
             if (n == 2 && p[0] == '?' && p[1] == '.' && at(i + 2) >= '0' && at(i + 2) <= '9') continue;  // a ? .5 : b
@@ -464,6 +504,7 @@ struct Lexer {
       }
       if (!err.empty()) return;
       t.end = static_cast<int>(i);
+      track(t);
       toks.push_back(std::move(t));
     }
     Token eof;
@@ -490,15 +531,22 @@ struct Parser {
 
   Parser(Ast& a, std::vector<Token> t) : ast(a), toks(std::move(t)) {}
 
+  // The parser asks these of every token many times over: a mismatch is told from the first character, without
+  // measuring WORD (a token's text has no NUL in it).
+  static bool same(const std::string& text, const char* word) {
+    const char* t = text.c_str();
+    while (*word && *t == *word) t++, word++;
+    return !*word && !*t;
+  }
   Token& tok() { return toks[p]; }
   Token& peek(std::size_t n = 1) { return toks[p + n < toks.size() ? p + n : toks.size() - 1]; }
   bool eof() { return tok().t == TK_EOF; }
   void next() {
     if (p + 1 < toks.size()) p++;
   }
-  bool is(const char* punct) { return tok().t == TK_PUNCT && tok().text == punct; }
-  bool is_kw(const char* kw) { return tok().t == TK_ID && !tok().escaped && tok().text == kw; }
-  bool peek_is(const char* punct, std::size_t n = 1) { return peek(n).t == TK_PUNCT && peek(n).text == punct; }
+  bool is(const char* punct) { return tok().t == TK_PUNCT && same(tok().text, punct); }
+  bool is_kw(const char* kw) { return tok().t == TK_ID && !tok().escaped && same(tok().text, kw); }
+  bool peek_is(const char* punct, std::size_t n = 1) { return peek(n).t == TK_PUNCT && same(peek(n).text, punct); }
   bool eat(const char* punct) {
     if (!is(punct)) return false;
     next();
@@ -564,7 +612,7 @@ struct Parser {
   static bool strict_reserved(const std::string& s) {
     static const char* const kw[] = {"implements", "interface", "let", "package", "private", "protected", "public", "static", "yield"};
     for (const char* k : kw)
-      if (s == k) return true;
+      if (same(s, k)) return true;
     return false;
   }
 
@@ -612,7 +660,7 @@ struct Parser {
                                      "new", "return", "super", "switch", "this", "throw", "try", "typeof", "var", "void",
                                      "while", "with", "null", "true", "false", "enum"};
     for (const char* k : kw)
-      if (s == k) return true;
+      if (same(s, k)) return true;
     return false;
   }
 
@@ -943,8 +991,39 @@ struct Parser {
     return b;
   }
 
+  // An assignment target, wherever a pattern puts it: never import.meta, nor eval / arguments in strict code.
+  void check_target(Node* t) {
+    if (!t) return;
+    switch (t->t) {
+      case N_IDENT:
+        if (t->s == u"%meta") fail("Invalid left-hand side in assignment");
+        else if (strict && (t->s == u"eval" || t->s == u"arguments")) fail("Unexpected eval or arguments in strict mode");
+        break;
+      case N_ASSIGN:
+      case N_SPREAD: check_target(t->a); break;
+      case N_ARRAY:
+        for (Node* e : t->k) check_target(e);
+        break;
+      case N_OBJECT:
+        for (Node* pr : t->k) check_target(pr->t == N_SPREAD ? pr : pr->b);
+        break;
+      default: break;
+    }
+  }
+
+  // `let` where only a statement may stand is the identifier: `let x` on one line then lacks its semicolon.
+  bool let_declaration_ahead() { return is_kw("let") && (peek_is("[") || ((peek().t == TK_ID || peek_is("{")) && !peek().nl)); }
+
   // The statement that is the body of an if, a loop or a label: not a lexical declaration.
   Node* embedded(bool if_body) {
+    if (let_declaration_ahead()) fail("Lexical declaration cannot appear in a single-statement context");
+    if (is_kw("let") && !failed() && (peek().t == TK_ID || peek_is("{"))) {  // let, a line break, and the next statement
+      if (strict) fail("Unexpected strict mode reserved word");
+      Node* n = mk(N_EXPR, tok().line);
+      n->a = ident("let", tok().line);
+      next();
+      return n;
+    }
     if (using_ahead(p) || (is_kw("await") && (ctx & FF_ASYNC) && !peek().nl && using_ahead(p + 1))) fail("Lexical declaration cannot appear in a single-statement context");
     if (is_kw("class") || is_kw("const") || (is_kw("let") && peek_is("[")) || (is_kw("async") && peek().t == TK_ID && peek().text == "function" && !peek().nl)) {
       fail("Lexical declaration cannot appear in a single-statement context");
@@ -1150,6 +1229,9 @@ struct Parser {
         n->s = utf8_to_utf16(w);
         next();
         next();
+        if (is_kw("class") || is_kw("const") || let_declaration_ahead() || (is_kw("async") && peek().t == TK_ID && peek().text == "function" && !peek().nl))
+          fail("Lexical declaration cannot appear in a single-statement context");
+        else if (is_kw("function") && (strict || peek_is("*"))) fail("In strict mode code, functions can only be declared at top level or inside a block");
         n->a = statement();
         return n;
       }
@@ -1231,6 +1313,7 @@ struct Parser {
       n->flags = await && is_kw("of");
       next();
       if (init->t == N_VAR && (init->k.size() != 1 || (init->k[0]->b && n->t == N_FOROF))) fail("Invalid left-hand side in for-loop");
+      if (init->t != N_VAR) check_target(init);
       n->a = init;
       n->b = n->t == N_FOROF ? assign() : expr();
       expect(")");
@@ -1393,6 +1476,7 @@ struct Parser {
   // A property name of an object literal or class member into PROP (a: key; PF_COMPUTED).
   void prop_name(Node* prop) {
     Token& t = tok();
+    if (t.t == TK_ID && t.text[0] == '#' && !(prop->flags & PF_PRIVATE)) fail("Unexpected private name: only a class has private members");
     if (t.t == TK_ID || t.t == TK_STR) {
       Node* k = mk(N_STR);
       k->s = t.t == TK_ID ? utf8_to_utf16(t.text) : t.str;
@@ -1548,6 +1632,7 @@ struct Parser {
         Node* call = mk(N_CALL, c->line);
         call->a = mk(N_SUPER, c->line);
         Node* sp = mk(N_SPREAD, c->line);
+        sp->flags = 1;  // the arguments as they are: not iterated
         sp->a = ident("args", c->line);
         call->k.push_back(sp);
         Node* st = mk(N_EXPR, c->line);
@@ -1684,14 +1769,17 @@ struct Parser {
     if (is("(") && arrow_ahead()) {
       Node* fn = mk(N_FUNC);
       fn->src_pos = tok().pos;
+      bool outer = in_params;  // an arrow's parameters take no await or yield expression of the function around it
+      in_params = in_params || (ctx & (FF_ASYNC | FF_GENERATOR)) != 0;
       params(fn);
+      in_params = outer;
       return arrow(fn);
     }
     Node* lhs = cond();
     if (tok().t != TK_PUNCT) return lhs;
     int op = assign_op(tok().text);
     if (op < 0) return lhs;
-    if (strict && lhs->t == N_IDENT && (lhs->s == u"eval" || lhs->s == u"arguments")) fail("Unexpected eval or arguments in strict mode");
+    check_target(lhs);
     bool pattern = lhs->t == N_OBJECT || lhs->t == N_ARRAY;
     if (!(lhs->t == N_IDENT || lhs->t == N_MEMBER || lhs->t == N_INDEX || (pattern && op == 0))) {
       fail("Invalid left-hand side in assignment");
@@ -1775,7 +1863,7 @@ struct Parser {
         next();
         n->a = unary();
         if (n->a->t != N_IDENT && n->a->t != N_MEMBER && n->a->t != N_INDEX) fail("Invalid left-hand side expression in prefix operation");
-        if (strict && n->a->t == N_IDENT && (n->a->s == u"eval" || n->a->s == u"arguments")) fail("Unexpected eval or arguments in strict mode");
+        check_target(n->a);
         return n;
       }
     } else if (t.t == TK_ID) {
@@ -1788,6 +1876,7 @@ struct Parser {
       n->op = op;
       next();
       n->a = unary();
+      if (is("**")) fail("Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence");
       if (op == O_DELETE) {
         Node* t = n->a->t == N_OPTCHAIN ? n->a->a : n->a;
         if (strict && n->a->t == N_IDENT) fail("Delete of an unqualified identifier in strict mode.");
@@ -1806,7 +1895,7 @@ struct Parser {
     Node* e = lhs();
     if ((is("++") || is("--")) && !tok().nl) {
       if (e->t != N_IDENT && e->t != N_MEMBER && e->t != N_INDEX) fail("Invalid left-hand side expression in postfix operation");
-      if (strict && e->t == N_IDENT && (e->s == u"eval" || e->s == u"arguments")) fail("Unexpected eval or arguments in strict mode");
+      check_target(e);
       Node* n = mk(N_UPDATE, e->line);
       n->op = tok().text[0];
       next();
@@ -2004,6 +2093,19 @@ struct Parser {
           int at = t.line;
           next();
           if (eat(".")) {
+            if ((is_kw("source") || is_kw("defer")) && peek_is("(")) {
+              // import.defer(x) loads as import(x) does (nothing is deferred); import.source(x) has no source to give
+              bool source = is_kw("source");
+              next();
+              next();
+              bool save = no_in;
+              no_in = false;
+              std::vector<Node*> args;
+              args.push_back(assign());
+              no_in = save;
+              expect(")");
+              return helper_call(source ? "dynImportSource" : "dynImport", args, 2);
+            }
             if (!is_kw("meta")) unexpected();
             if (!module) fail("Cannot use 'import.meta' outside a module");
             next();

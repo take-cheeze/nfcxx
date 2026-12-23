@@ -46,6 +46,9 @@ static bool is_constructor(StateImpl& I, Value v) {
   return f->fkind == F_NATIVE ? f->ctor : f->fkind != F_ARROW && f->fkind != F_METHOD;
 }
 
+// The prelude's isConstructor(x).
+NRes is_constructor_fn(State& S, const CallArgs& a, void*) { return NRes::ret(Value::boolean(is_constructor(*S.I, a[0]))); }
+
 FN(reflect_construct) {
   StateImpl& I = *S.I;
   Value nt = a.argc > 2 ? a.argv[2] : a[0];

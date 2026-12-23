@@ -232,3 +232,18 @@ def runStateMSelfhost : Nat :=
     let y ← get
     return x * 2 + y
   (act.run 10).1
+
+-- `head!`, `getLast!` and `back!` take an `Inhabited` instance, a class the compiler never specializes on:
+-- they are compiled with the instance as a parameter. On an empty list Lean prints the panic and goes on
+-- with the default.
+structure HeadInst where
+  id : Nat
+  w : Nat
+  deriving Inhabited
+
+def headId (l : List HeadInst) : Nat := l.head!.id
+
+def runHeadBang : Nat :=
+  headId [⟨7, 1⟩, ⟨9, 2⟩] + ([3, 4] : List Nat).head! + ([4, 6] : List Nat).getLast! + (#[4, 6] : Array Nat).back!
+
+def runHeadPanic : Nat := headId [] + 5 + ([] : List Nat).head!

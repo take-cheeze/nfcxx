@@ -462,6 +462,41 @@ end
 
 # The assembly directives for the markers in the IL: `# pathb-weak SYM` gives `.weak SYM` (QBE has no weak linkage), and
 # `# pathb-asm NAME` appends that helper. TARGET is the QBE target the assembly is for.
+# -g: the locations of other files than their function's own (Qbe.dbg_files; code inlined from a header or from another
+# unit of a link-time module). The emitter wrote each as a dbgloc whose column names the file, so QBE's assembly has
+# `.loc OWN LINE COLUMN` for it: here it becomes `.loc FILE LINE`, with a `.file` directive for a file QBE did not number
+# (it numbers the files that are some function's own).
+def dbg_file_locs(asm)
+  return asm if Qbe.dbg_files.empty?
+
+  numbers = {}
+  last = 0
+  asm.scan(/^\.file (\d+) ("(?:[^"\\]|\\.)*")$/) do |n, name|
+    numbers[name] = n.to_i
+    last = n.to_i if n.to_i > last
+  end
+  # (every .file goes to the top: the assembler wants a file's number before its first .loc, and QBE writes a file's
+  # directive where a function of that file starts, which may be after a copy of its code inlined elsewhere)
+  added = asm.scan(/^\.file \d+ "(?:[^"\\]|\\.)*"\n/).join
+  asm = asm.gsub(/^\.file \d+ "(?:[^"\\]|\\.)*"\n/, "")
+  by_id = {}
+  Qbe.dbg_files.each do |file, id|
+    name = file.inspect
+    unless numbers.key?(name)
+      last += 1
+      numbers[name] = last
+      added << ".file #{last} #{name}\n"
+    end
+    by_id[id] = numbers[name]
+  end
+  body = asm.gsub(/^\t\.loc \d+ (\d+) (\d+)$/) do
+    line = Regexp.last_match(1)
+    n = by_id[Regexp.last_match(2).to_i - Qbe::DBG_FILE_BASE]
+    n ? "\t.loc #{n} #{line}" : Regexp.last_match(0)
+  end
+  added + body
+end
+
 def marker_asm(il, target, qbe_asm)
   # Apple: a weak name the unit defines (a label of the assembly, or an alias) is .weak_definition, else .weak_reference.
   defined = {}
@@ -928,6 +963,9 @@ end
 # pathb-x87-thunks.rb for the symbols the IL uses. A reference to a thunk with no matching form is refused (see below).
 # Each input is parsed once: the IR file (the data, alias, x87 and live-name forms) and the SSA text (the globals and functions).
 ir_forms = read_forms(ir_text)
+# The functions that the module declares weak: undefined ones may be absent when the program is linked (Fn#operand's `&NAME`).
+Qbe.weak_funcs = {}
+ir_forms.each { |f| Qbe.weak_funcs[Qbe.symbol((f[1].respond_to?(:raw) ? f[1].raw : f[1].to_s).delete('"'))] = true if head(f) == "declare" && f.length == 3 && head(f[2]) == "weak" }
 ir_text = nil
 # The kernel's .head.text (__head: head64.c's __startup_64) runs identity-mapped, before the kernel's page tables: the addresses it
 # computes (`_text - __START_KERNEL_map`) must be the link-time ones, which gcc's kernel model writes as absolute immediates, while
@@ -1098,6 +1136,7 @@ if (why = apple_refusal(il, qbe_target))
   warn "pathb-ssa-build: refused: #{File.basename(file)}: #{why}"
   return EXIT_PARTIAL
 end
+asm = dbg_file_locs(asm)
 asm += marker_asm(il, qbe_target, asm)
 asm += x87_asm
 

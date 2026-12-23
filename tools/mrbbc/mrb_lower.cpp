@@ -78,7 +78,7 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMReal = 75, kMImag = 76, kMConj = 77, kMArg = 78, kMAbs2 = 79, kMRect = 80, kMPolar = 81, kMRealP = 82,
     kMCompareByIdentity = 83, kMSum = 84, kMPath = 85, kMMinmax = 86, kMSvalue = 87, kMToInt = 88, kMAsciiOnly = 89, kMTimesAry = 90,
     kMSucc = 91, kMId2name = 92, kMStart = 93, kMToR = 94, kMNumerator = 95, kMDenominator = 96, kMSingletonClassP = 97,
-    kMPeek = 98, kMRewind = 99, kMEach = 100;
+    kMPeek = 98, kMRewind = 99, kMEach = 100, kMNext = 101;
 // The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc (enum mrbbc_send1_more, mrbbc_blk_misc).
 constexpr int kS1ToI = 0, kS1Count = 1, kS1Take = 2, kS1DeleteAt = 3, kS1Replace = 4, kS1ClockGettime = 5, kS1SliceBang = 6, kS1Cover = 7,
               kS1EachSlice = 8, kS1EachCons = 9, kS1HashDefaultEq = 10, kS1MatchBegin = 11, kS1MatchEnd = 12, kS1MatchOffset = 13,
@@ -3622,7 +3622,7 @@ bool zero_arg_method(const std::string &name, int &code) {
       {"to_i", kMToI}, {"ord", kMOrd}, {"object_id", kMObjectId}, {"__id__", kMObjectId}, {"source", kMSource},
       {"captures", kMCaptures}, {"pre_match", kMPreMatch}, {"post_match", kMPostMatch}, {"abs", kMAbs},
       {"positive?", kMPositiveP}, {"negative?", kMNegativeP}, {"nonzero?", kMNonzeroP}, {"to_a", kMToA}, {"entries", kMToA},
-      {"valid_encoding?", kMValidEncoding}, {"ascii_only?", kMAsciiOnly}, {"succ", kMSucc}, {"next", kMSucc},
+      {"valid_encoding?", kMValidEncoding}, {"ascii_only?", kMAsciiOnly}, {"succ", kMSucc}, {"next", kMNext},
       {"id2name", kMId2name}, {"encoding", kMEncoding}, {"~", kMInvert}, {"zero?", kMZeroP}, {"to_f", kMToF},
       {"infinite?", kMInfiniteP}, {"-@", kMUminus}, {"nan?", kMNanP}, {"truncate", kMTruncate}, {"clear", kMClear},
       {"shift", kMShift}, {"keys", kMKeys}, {"values", kMValues}, {"sort", kMSort}, {"tally", kMTally}, {"uniq", kMUniq},
@@ -3908,6 +3908,39 @@ bool body_params(const mrb::Irep &body, Params &p) {
   p.kd = (static_cast<long>((aspec >> 2) & 0x1f) > 0 || p.kdict) ? 1 : 0;
   // no bit past NOBLOCK (bit 23). p is filled anyway, for report_refusals.
   return (aspec >> 24) == 0;
+}
+
+// REQ_KW: the required keywords of a body, in the order declared: the KARGs whose key no KEY_P tests first (an optional
+// keyword is KEY_P, its default, then KARG).
+std::vector<std::string> required_keywords(const mrb::Irep &body) {
+  std::vector<std::string> req;
+  std::set<std::string> optional;
+  for (const mrb::Insn &in : decode_lowered(body)) {
+    if (in.op != mrb::OP_KEY_P && in.op != mrb::OP_KARG) continue;
+    const std::string &name = sym_at(body, in.args[1], in.pc);
+    if (in.op == mrb::OP_KEY_P) optional.insert(name);
+    else if (optional.count(name) == 0) req.push_back(name);
+  }
+  return req;
+}
+
+// REQ_KW: the program's bodies with required keywords, for the runtime's argument errors (mrbbc_reqkw): "KEY:a,b;" for each,
+// KEY twice the method's number, or twice the block's plus one. Empty when no body has one: such a program carries nothing.
+std::string reqkw_table(const Shared &sh) {
+  std::string t;
+  for (int blocks = 0; blocks < 2; ++blocks) {
+    std::map<int, const mrb::Irep *> by_id;
+    for (const auto &e : blocks != 0 ? sh.block_ids : sh.method_ids) by_id[e.second] = e.first;
+    for (const auto &e : by_id) {
+      if (sh.pruned.count(e.second) != 0) continue;
+      const std::vector<std::string> req = required_keywords(*e.second);
+      if (req.empty()) continue;
+      t += std::to_string(2 * e.first + blocks) + ":";
+      for (std::size_t i = 0; i < req.size(); ++i) t += (i != 0 ? "," : "") + req[i];
+      t += ";";
+    }
+  }
+  return t;
 }
 
 // arity_takes: whether a method body takes exactly n positional arguments with no keywords (the lookup's arity check passes):
@@ -4207,6 +4240,8 @@ bool wide_sdef(const std::vector<mrb::Insn> &insns, std::size_t i) {
 
 // The member names of a Struct.new(:a, :b) call at insns[i] (SEND R[a] :new n): R[a] is the constant Struct, loaded just before
 // the symbols, and each argument R[a+1..a+n] is a Symbol literal loaded right before the call, in order. Empty otherwise.
+// A String literal first (`Struct.new("Point", :x, :y)`, Ruby 1.8's way to name the class Struct::Point) is skipped: the
+// names are one fewer than the arguments then, and the class is not set as a constant of Struct.
 std::vector<std::string> struct_names(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
   const mrb::Insn &in = insns[i];
   if ((in.op != mrb::OP_SEND && in.op != mrb::OP_SENDB) || sym_at(irep, in.args[1], in.pc) != "new") return {};
@@ -4223,6 +4258,10 @@ std::vector<std::string> struct_names(const mrb::Irep &irep, const std::vector<m
     if (j > 0 && ext_prefix(insns[j - 1])) --j;  // a LOADSYM(EXT2) of a symbol past 255, or the call's own prefix
     if (j == 0) return {};
     const mrb::Insn &ld = insns[--j];
+    if (k == 1 && n > 1 && ld.op == mrb::OP_STRING && ld.args[0] == in.args[0] + 1) {
+      names.erase(names.begin());
+      break;
+    }
     if ((ld.op != mrb::OP_LOADSYM && ld.op != mrb::OP_SYMBOL) || ld.args[0] != in.args[0] + k) return {};
     if (ld.op == mrb::OP_SYMBOL) {
       const mrb::Pool &pool = pool_at(irep, ld.args[1], ld.pc);
@@ -5117,6 +5156,9 @@ void hint_const_attr_names(Shared &sh) {
   }
 }
 
+// ATTR_VALUE: whether nothing reads the value of the attr_* call insns[i] of a class body (defined with prune's Scan).
+bool attr_value_dead(const mrb::Irep *root, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i);
+
 // The rest of the lowering, in the order it is defined: one translation unit, so a part sees everything above it.
 #include "mrb_lower_passes.hpp"
 #include "mrb_lower_send.hpp"
@@ -5205,6 +5247,9 @@ struct Scan {
   // a class body -> its parent and the index of the EXEC that runs it (a RETURN of the body gives the EXEC's value)
   std::map<const mrb::Irep *, std::pair<const mrb::Irep *, std::size_t>> exec_of;
   const mrb::Irep *root = nullptr;
+  // attr_value_dead's question: a visibility call reads its argument (for a def's name it only gives it back), and an alias
+  // or an undef, which reads no register, is passed over
+  bool attr_value = false;
 
   // Whether the value R[a] holds after insns[k - 1] of irep is dead: the next instruction kills it, or returns it from the
   // main program or from a class body whose EXEC's value is dead.
@@ -5219,9 +5264,10 @@ struct Scan {
         !is_send(in.op))
       return dead_after(irep, insns, k + 1, a, depth + 1);
     if (in.op == mrb::OP_SDEF && in.args[0] != a) return dead_after(irep, insns, k + 1, a, depth + 1);
+    if (attr_value && (in.op == mrb::OP_ALIAS || in.op == mrb::OP_UNDEF)) return dead_after(irep, insns, k + 1, a, depth + 1);
     if (in.op == mrb::OP_STOP && &irep == root) return true;
     // `private def x`: the visibility call takes the def's name without calling it, and gives it back
-    if (in.op == mrb::OP_SSEND && in.args.at(0) + 1 == a && (in.args.at(2) & 0xff) == 1) {
+    if (!attr_value && in.op == mrb::OP_SSEND && in.args.at(0) + 1 == a && (in.args.at(2) & 0xff) == 1) {
       static const std::set<std::string> visibility = {"private", "protected", "public", "module_function",
                                                        "private_class_method", "public_class_method"};
       if (visibility.count(sym_at(irep, in.args.at(1), in.pc)) == 0) return false;
@@ -5329,6 +5375,21 @@ struct Scan {
 };
 
 }  // namespace prune
+
+// An attr_* call's value is CRuby's Array of the names it defines, which costs an allocation: the lowering builds it only
+// where the value may be read (`private attr_reader :a`), by Scan::dead_after's walk with a visibility call counted as a
+// read. No root (a pass over a scratch world): read.
+bool attr_value_dead(const mrb::Irep *root, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
+  static prune::Scan scan;
+  if (root == nullptr) return false;
+  if (scan.root != root) {
+    scan = prune::Scan();
+    scan.root = root;
+    scan.attr_value = true;
+    scan.walk(*root);
+  }
+  return scan.dead_after(irep, insns, i + 1, insns[i].args.at(0));
+}
 
 // The method bodies --prune-uncalled leaves out (PRUNE_UNCALLED), or none, with the reason on stderr, when that is unsound.
 std::set<const mrb::Irep *> prune_uncalled_bodies(const mrb::Module &module, const LowerOptions &options) {
@@ -5866,8 +5927,8 @@ bool testing_aliases(const mrb::Irep &irep, std::set<std::string> &testing) {
 // Whether some call that looks a method up by name takes a name that is not a literal (literal_name, the rule a send's
 // name follows). A call of a `testing` method (kTesting and its aliases) counts; so do a send of one by a literal name,
 // whatever its operand, and `instance_method` of one, whose UnboundMethod is called with any name. A kChanging
-// declaration counts as a plain call (define_method as a literal send too) unless its name operands are literals or
-// another declaration's value (declared_name).
+// declaration counts, as a plain call or a literal send (call_shape), unless its name operands are literals or another
+// declaration's value (declared_name).
 // The literal operands go to `literals`: a String one is matched as a computed name is.
 bool looks_up_computed_name(const mrb::Irep &irep, const std::set<std::string> &testing, std::set<std::string> &literals) {
   bool named = false;
@@ -5889,11 +5950,13 @@ bool looks_up_computed_name(const mrb::Irep &irep, const std::set<std::string> &
       const bool sends = call == "send" || call == "__send__" || call == "public_send";
       std::string lit;
       if (n == 0) continue;
-      if (kChanging.count(call) != 0) {
-        if (n == 15) return true;
-        for (unsigned k = call == "alias_method" ? 2 : 1; k <= (call == "define_method" ? 1 : n); ++k) {
-          if (literal_name(irep, insns, i, in.args[0] + k, lit)) keep_string(in.args[0] + k, lit);
-          else if (!declared_name(irep, insns, i, in.args[0] + k)) return true;
+      // (a literal send of a declaration is that declaration: call_shape)
+      const CallShape cs = call_shape(irep, insns, i);
+      if (kChanging.count(cs.name) != 0) {
+        if (cs.n == 15) return true;
+        for (unsigned k = cs.name == "alias_method" ? 2 : 1; k <= (cs.name == "define_method" ? 1 : cs.n); ++k) {
+          if (literal_name(irep, insns, i, cs.base + k, lit)) keep_string(cs.base + k, lit);
+          else if (!declared_name(irep, insns, i, cs.base + k)) return true;
         }
         continue;
       }
@@ -5902,9 +5965,6 @@ bool looks_up_computed_name(const mrb::Irep &irep, const std::set<std::string> &
         if (!sends) return true;
       } else if (sends && testing.count(lit) != 0) {
         return true;
-      } else if (sends && lit == "define_method" && n >= 2) {
-        if (!literal_name(irep, insns, i, in.args[0] + 2, lit)) return true;
-        keep_string(in.args[0] + 2, lit);
       } else if (!sends) {
         if ((call == "instance_method" || call == "public_instance_method") && testing.count(lit) != 0) return true;
         literals.insert(lit);
@@ -5939,6 +5999,27 @@ void keep_listed_method_names(Shared &sh, const mrb::Irep &root) {
     const std::string &name = entry.first;
     if (sh.defined.count(name) == 0 && sh.methods_named.count(name) == 0) continue;
     if (!all && literals.count(name) == 0) continue;
+    symbol_data(sh, name);
+    sh.str_sym_names.insert(name);
+  }
+}
+
+// --no-sym-names: a name made at run time meets the program's symbols by its string. A program with a run-time accessor
+// (dyn_reader, dyn_writer: the method's name and its instance variable's are run-time values) keeps every symbol's string;
+// one that lists instance variables (`instance_variables`) keeps theirs. Only strings are added, as above.
+void keep_runtime_names(Shared &sh, const mrb::Irep &root) {
+  std::function<bool(const mrb::Irep &)> lists = [&](const mrb::Irep &irep) {
+    for (const std::string &sym : irep.syms)
+      if (sym == "instance_variables") return true;
+    for (const auto &child : irep.reps)
+      if (lists(child)) return true;
+    return false;
+  };
+  const bool all = sh.dyn_reader >= 0 || sh.dyn_writer >= 0;
+  if (!all && !lists(root)) return;
+  for (const auto &entry : sh.sym_ids) {
+    const std::string &name = entry.first;
+    if (!all && (name.size() < 2 || name[0] != '@' || name[1] == '@')) continue;
     symbol_data(sh, name);
     sh.str_sym_names.insert(name);
   }
@@ -6317,10 +6398,18 @@ void name_methods(Shared &sh) {
   } while (changed);
   // An alias of a method the program does not define (blank? for empty?: a builtin) is a method of the runtime's (ALIAS_BUILTIN,
   // mrbbc_alias), so a call of its name is looked up at run time and a number outside the program's is a native call.
-  for (const auto &alias : sh.aliases) {
-    if (mruby_builtin_name(alias.second) || (sh.defined.count(alias.second) == 0 && sh.methods_named[alias.second].empty()))
-      sh.native_names.insert(alias.first);
-  }
+  // An alias of such an alias is one too (`alias older old`), in whatever order the scan met them.
+  do {
+    changed = false;
+    for (const auto &alias : sh.aliases) {
+      if (sh.native_names.count(alias.first) == 0 &&
+          (mruby_builtin_name(alias.second) || sh.native_names.count(alias.second) != 0 ||
+           (sh.defined.count(alias.second) == 0 && sh.methods_named[alias.second].empty()))) {
+        sh.native_names.insert(alias.first);
+        changed = true;
+      }
+    }
+  } while (changed);
 }
 
 // The calls of a method's function (mrb_m<N> and its _y and _t<K> entries) pass the count and the keyword flag as one word
@@ -6872,6 +6961,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   // ObjectSpace.each_object: every object goes on the runtime's list from the start (mrbbc_list_all_objects)
   if (sh.functions.find("&\"mrbbc_each_object\"") != std::string::npos) list_all_objects(sh);
   if (g_strip_symtab && g_no_sym_names) keep_listed_method_names(sh, module.root);
+  if (g_strip_symtab && g_no_sym_names) keep_runtime_names(sh, module.root);
   if (!sh.sym_id_items.empty()) number_sym_ids(sh);
   if (!options.sym_map.empty()) {
     std::ofstream out(options.sym_map);

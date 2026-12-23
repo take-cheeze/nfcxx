@@ -80,6 +80,53 @@ void StateImpl::link(GcObj* o, GcKind k) {
   if (++nobjs > gc_threshold) gc_pending = true;
 }
 
+// ROPE: the halves are copied into place from the end, with a stack of our own: a string appended to in a loop is a
+// chain as deep as the loop was long.
+void StrText::join() const {
+  std::u16string out(n, u'\0');
+  std::size_t pos = n;
+  std::vector<const Str*> todo{left, right};
+  while (!todo.empty()) {
+    const Str* s = todo.back();
+    todo.pop_back();
+    if (s->s.left) {
+      todo.push_back(s->s.left);
+      todo.push_back(s->s.right);
+    } else {
+      pos -= s->s.v.size();
+      std::copy(s->s.v.begin(), s->s.v.end(), out.begin() + static_cast<std::ptrdiff_t>(pos));
+    }
+  }
+  v = std::move(out);
+  left = right = nullptr;
+}
+
+// The name of a function defined under K: the key, a symbol's description in brackets, PREFIX ("get ") before it.
+Str* StateImpl::key_name(const Key& k, const char* prefix) {
+  std::u16string out;
+  if (prefix) out = utf8_to_utf16(prefix);
+  if (k.is_index) {
+    out += num_to_str(k.index)->s.get();
+  } else if (k.atom->gk == G_SYM) {
+    Symbol* y = static_cast<Symbol*>(k.atom);
+    out += u'[';
+    if (y->desc) out += y->desc->s.get();
+    out += u']';
+  } else {
+    out += static_cast<Str*>(k.atom)->s.get();
+  }
+  return new_str(out);
+}
+
+Str* StateImpl::new_rope(Str* a, Str* b) {
+  Str* r = new Str;
+  r->s.left = a;
+  r->s.right = b;
+  r->s.n = a->s.size() + b->s.size();
+  link(r, G_STR);
+  return r;
+}
+
 Str* StateImpl::new_str(std::u16string s) {
   Str* r = new Str;
   r->s = std::move(s);
@@ -155,6 +202,8 @@ Function* StateImpl::new_closure(FuncProto* p) {
   f->code = p;
   f->length = p->length;
   f->name = p->name;
+  if (p->is_generator) f->proto = p->is_async ? async_generator_function_proto : generator_function_proto;
+  else if (p->is_async) f->proto = async_function_proto;
   return f;
 }
 
@@ -182,6 +231,12 @@ void StateImpl::materialize(Function* f) {
   f->materialized = true;
   add_prop(f, a_length, Value::number(f->length), P_CONFIG);
   add_prop(f, a_name, sv(f->name ? f->name : a_empty), P_CONFIG);
+  // A sloppy function's own caller and arguments (null: nothing is tracked) keep Function.prototype's THROWER
+  // accessors from answering for it, as code written before strict mode expects.
+  if (f->fkind == F_NORMAL && f->code && !f->code->strict && !f->code->is_generator && !f->code->is_async) {
+    add_prop(f, a_arguments, Value::null(), 0);
+    add_prop(f, a_caller, Value::null(), 0);
+  }
   if (f->code && f->code->is_generator) {
     add_prop(f, a_prototype, ov(new_object(f->code->is_async ? async_generator_proto : generator_proto)), P_WRITABLE);  // what its generators inherit from
   } else if (f->fkind == F_NORMAL && !(f->code && f->code->is_async)) {
@@ -196,7 +251,7 @@ void StateImpl::materialize(Function* f) {
 void StateImpl::mark_obj(GcObj* o) {
   if (!o || o->marked) return;
   o->marked = 1;
-  if (o->gk != G_STR) mark_stack.push_back(o);
+  if (o->gk != G_STR || static_cast<Str*>(o)->s.left) mark_stack.push_back(o);  // a string has children only as a ROPE
 }
 
 void StateImpl::mark_value(Value v) {
@@ -294,6 +349,10 @@ void StateImpl::collect() {
     mark_stack.pop_back();
     switch (o->gk) {
       case G_SYM: mark_obj(static_cast<Symbol*>(o)->desc); break;
+      case G_STR:
+        mark_obj(static_cast<Str*>(o)->s.left);
+        mark_obj(static_cast<Str*>(o)->s.right);
+        break;
       case G_BIGINT: break;
       case G_CELL: mark_value(static_cast<Cell*>(o)->v); break;
       case G_ACC:
@@ -440,8 +499,9 @@ bool StateImpl::ta_no_element(Object* o, const Key& k) {
   return to_str(Value::number(str_to_num(s->s)), back) && back->s == s->s;
 }
 
-// The two below answer only what needs no more than a look at the properties: everything else (an accessor, a proxy, an
-// array's or a string's `length`, a property to add) is left to get_prop / put_prop, which decide the same way.
+// FAST_GET. The two below answer only what needs no more than a look at the properties: everything else (an accessor, a
+// proxy, a string's `length`, a function's property not made yet, a property to add) is left to get_prop / put_prop,
+// which decide the same way.
 bool StateImpl::get_named(Object* o, Str* name, Ins* site, Value& out) {
   // site->b: one more than where the receiver kept the property the last time this instruction ran (0: not known).
   std::size_t at = static_cast<std::uint32_t>(site->b) - 1u;
@@ -449,14 +509,32 @@ bool StateImpl::get_named(Object* o, Str* name, Ins* site, Value& out) {
     out = o->props[at].v;
     return true;
   }
-  if (name == a_length) return false;
+  if (name == a_length) {
+    if (o->cls != C_ARRAY || o->is_proxy) return false;
+    out = Value::number(static_cast<double>(static_cast<Array*>(o)->elems.size()));
+    return true;
+  }
   for (Object* q = o; q; q = q->proto) {
     if (q->is_proxy || (q->cls == C_TYPEDARRAY && starts_like_number(name))) return false;
-    Prop* p = find_own(q, name);
-    if (!p) continue;
-    if (p->flags & P_ACCESSOR) return false;
-    if (q == o) site->b = static_cast<std::int32_t>(p - o->props.data()) + 1;
-    out = p->v;
+    // A function's name, prototype, caller and arguments are made when first asked for (materialize): nothing else is
+    // missing from its list, so any other name leaves it as it is.
+    if (q->cls == C_FUNCTION && !static_cast<Function*>(q)->materialized &&
+        (name == a_name || name == a_prototype || name == a_caller || name == a_arguments))
+      return false;
+    Prop* found = nullptr;
+    if (q->props.size() > 8) {
+      found = find_own(q, name);
+    } else {
+      for (Prop& p : q->props)
+        if (p.key == name) {
+          found = &p;
+          break;
+        }
+    }
+    if (!found) continue;
+    if (found->flags & P_ACCESSOR) return false;
+    if (q == o) site->b = static_cast<std::int32_t>(found - o->props.data()) + 1;
+    out = found->v;
     return true;
   }
   out = Value();
@@ -479,7 +557,20 @@ bool StateImpl::set_named(Object* o, Str* name, Ins* site, Value v) {
   return true;
 }
 
+bool StateImpl::plain_protos() {
+  Array* ap = static_cast<Array*>(array_proto);
+  if (!ap->elems.empty() || ap->sparse || ap->proto != object_proto || object_proto->proto) return false;
+  if (objproto_seen != objproto_gen) {
+    objproto_seen = objproto_gen;
+    objproto_indexed = false;
+    for (Prop& p : object_proto->props)
+      if (p.key->gk == G_STR && key_of(static_cast<Str*>(p.key)).is_index) objproto_indexed = true;
+  }
+  return !objproto_indexed;
+}
+
 Prop* StateImpl::add_prop(Object* o, GcObj* key, Value v, std::uint8_t flags) {
+  if (o == object_proto) objproto_gen++;
   if (o->index) (*o->index)[key] = static_cast<std::uint32_t>(o->props.size());
   o->props.push_back(Prop{key, flags, v});
   return &o->props.back();
@@ -1118,9 +1209,16 @@ Str* StateImpl::num_to_str(double d) {
   if (d == -INFINITY) return intern_ascii("-Infinity");
   if (d == 0) return intern_ascii("0");
   char buf[48];
-  if (std::fabs(d) < 9007199254740992.0 && d == std::floor(d)) {
-    snprintf(buf, sizeof buf, "%.0f", d);
-    return new_str_utf8(buf);
+  if (std::fabs(d) < 9007199254740992.0 && d == std::floor(d)) {  // an integer: its digits, without printf
+    std::uint64_t u = static_cast<std::uint64_t>(std::fabs(d));
+    char16_t digits[24];
+    int at = 24;
+    do {
+      digits[--at] = static_cast<char16_t>(u'0' + u % 10);
+      u /= 10;
+    } while (u);
+    if (d < 0) digits[--at] = u'-';
+    return new_str(std::u16string(digits + at, static_cast<std::size_t>(24 - at)));
   }
   // The shortest digits that read back as D, then ECMAScript's Number::toString layout.
   for (int prec = 1; prec <= 17; prec++) {
@@ -1341,8 +1439,9 @@ std::string StateImpl::inspect(Value v, int depth) {
     return f->name && !f->name->s.empty() ? "[Function: " + utf16_to_utf8(f->name->s) + "]" : "[Function (anonymous)]";
   }
   if (o->cls == C_ERROR) {
-    Value st = get_data(o, a_stack);
-    if (st.t == T_STR) return utf16_to_utf8(as_str(st)->s);
+    Prop* own = find_own(o, a_stack);  // a `stack` of its own if it was given one, else its trace (ERROR_STACK)
+    if (!own || (own->flags & P_ACCESSOR) || own->v.t != T_STR) own = find_own(o, sym_stack);
+    if (own && own->v.t == T_STR) return utf16_to_utf8(as_str(own->v)->s);
   }
   if (depth > 2) return o->cls == C_ARRAY ? "[Array]" : "[Object]";
   std::string r;
@@ -1469,9 +1568,9 @@ bool StateImpl::iter_open(Value v, IterObj*& out) {
     if ((o->cls == C_ARRAY || o->cls == C_ARGUMENTS) && !static_cast<Array*>(o)->sparse) {
       Value m;
       if (!get(v, sym_iterator, m)) return false;
-      Prop* dflt = find_own(array_proto, sym_iterator);
       Prop* step = find_own(iter_proto, a_next);
-      if (dflt && m.t == T_OBJ && m.p == dflt->v.p && step && step->v.t == T_OBJ && static_cast<Function*>(as_obj(step->v))->fkind == F_NATIVE) {
+      // the method the arrays started with (array_values), not whatever Array.prototype has now
+      if (m.t == T_OBJ && m.p == array_values.p && step && step->v.t == T_OBJ && static_cast<Function*>(as_obj(step->v))->fkind == F_NATIVE) {
         out = new_iter(IT_ARRAY, IW_VALUES, v);
         return true;
       }
@@ -1548,8 +1647,13 @@ bool StateImpl::iterate(Value v, std::vector<Value>& out) {
   if (v.t == T_OBJ) {
     Object* o = as_obj(v);
     if (has_elems(o)) {
-      for (Value& e : static_cast<Array*>(o)->elems) out.push_back(e.is_uninit() ? Value() : e);
-      return true;
+      Value m;
+      if (!get(v, sym_iterator, m)) return false;
+      Prop* step = find_own(iter_proto, a_next);
+      if (m.t == T_OBJ && m.p == array_values.p && step && step->v.t == T_OBJ && static_cast<Function*>(as_obj(step->v))->fkind == F_NATIVE && !static_cast<Array*>(o)->sparse) {
+        for (Value& e : static_cast<Array*>(o)->elems) out.push_back(e.is_uninit() ? Value() : e);
+        return true;
+      }
     }
     if (o->cls == C_ITER) {
       for (;;) {
@@ -1622,7 +1726,7 @@ bool StateImpl::throw_error(const char* type, const char* fmt, ...) {
   vsnprintf(buf, sizeof buf, fmt, ap);
   va_end(ap);
   Object* e = new_error(error_proto_of(type), new_str_utf8(buf));
-  add_prop(e, a_stack, sv(new_str_utf8(std::string(type) + ": " + buf + stack_trace())), P_WRITABLE | P_CONFIG);
+  add_prop(e, sym_stack, sv(new_str_utf8(std::string(type) + ": " + buf + stack_trace())), 0);
   return throw_value(ov(e));
 }
 

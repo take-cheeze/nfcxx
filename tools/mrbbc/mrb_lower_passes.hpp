@@ -2,6 +2,29 @@
 // function is lowered (collect and the *_prepare family: constants, instance variable layouts, direct and static sends,
 // inlined callees) and the emitters they share.
 
+// The call a send instruction makes, as the passes that list a program's declarations read it. A send, __send__ or
+// public_send of a literal name is the call of that name (lower_send_family, after drop_name): its operands are one
+// register up (R[base+1] is the first), and its receiver is not known to be self.
+struct CallShape {
+  std::string name;
+  unsigned base, n, k;
+  bool self_call;
+};
+CallShape call_shape(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
+  const mrb::Insn &in = insns[i];
+  const bool zero = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0;
+  CallShape cs{sym_at(irep, in.args[1], in.pc), in.args[0], zero ? 0 : (in.args[2] & 0x0f), zero ? 0 : (in.args[2] >> 4),
+               in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB};
+  for (std::string lit; (cs.name == "send" || cs.name == "__send__" || cs.name == "public_send") && cs.k == 0 && cs.n >= 1 &&
+                        cs.n != 15 && literal_name(irep, insns, i, cs.base + 1, lit);) {
+    cs.name = lit;
+    --cs.n;
+    ++cs.base;
+    cs.self_call = false;
+  }
+  return cs;
+}
+
 void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool home_prog, const mrb::Irep *method) {
   // what each child is: a method body (TDEF), a block body (BLOCK) or a class body (EXEC), and for a block whether its home
   // is not a method (the block is made by the main program, a class body, or a block of one of those)
@@ -207,9 +230,11 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     }
     // an attr_reader, attr_writer or attr_accessor of an explicit receiver (a singleton class value's: mrbbc_mod_op): the run-time
     // reader and writer bodies it needs
+    // (a literal send of one is that call: call_shape)
     if (in.op == mrb::OP_SEND && (in.args[2] >> 4) == 0 && (in.args[2] & 0x0f) >= 1 && (in.args[2] & 0x0f) != 15) {
-      const std::string &call = sym_at(irep, in.args[1], in.pc);
-      if (call == "attr_reader" || call == "attr_writer" || call == "attr_accessor") {
+      const CallShape acs = call_shape(irep, insns, i);
+      const std::string &call = acs.name;
+      if (acs.n >= 1 && (call == "attr_reader" || call == "attr_writer" || call == "attr_accessor")) {
         sh.dyn_any_scope = true;
         if (call != "attr_writer" && sh.dyn_reader < 0) {
           sh.dyn_reader = next_method_id(sh);
@@ -223,10 +248,14 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     }
     // an alias_method of two names on a receiver that is not a pattern (mrbbc_mod_op: a singleton class value's): the new name is
     // known at run time, so a call of a name no def has is looked up at run time (as singleton_alias_dyn's are)
-    // (two literal names on self are in sh.aliases, above)
-    if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND) && in.args[2] == 2 && sym_at(irep, in.args[1], in.pc) == "alias_method") {
+    // (two literal names on self are in sh.aliases, above; a literal send of alias_method is that call: call_shape)
+    if (is_send(in.op)) {
+      const CallShape cs = call_shape(irep, insns, i);
+      const bool sent = cs.base != in.args[0];
       std::string fresh, old;
-      if (!alias_method_names(irep, insns, i, fresh, old)) sh.singleton_alias_dyn = sh.dyn_names = true;
+      if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND || sent) && cs.k == 0 && cs.n == 2 && cs.name == "alias_method" &&
+          (sent || !alias_method_names(irep, insns, i, fresh, old)))
+        sh.singleton_alias_dyn = sh.dyn_names = true;
     }
     // Struct.new of literal member names: each member is a reader and a writer, accessors of method numbers fixed here
     // (the call defines them, see lower_send)
@@ -1503,7 +1532,10 @@ void emit_native_call(Ctx &c, const std::string &id, const std::string &ret, con
              : "(eval (call void &\"mrbbc_native_user_call_kw\" " + id + " " + ret + " " + argv + " " + blk + " " + argc + " " +
                    kw + "))";
   if (!g_module_mode) {
-    c.line(call);
+    // (no method found: the runtime ignores the id, so the call is left out)
+    const std::string found = c.fresh();
+    c.line("(let " + found + " bool (le.s int (const int 0) " + id + "))");
+    c.line("(if " + found + " (then " + call + "))");
     return;
   }
   // a module: the runtime's dispatch runs only a number outside the module's own (another module's method, or a native
@@ -2576,6 +2608,28 @@ bool is_load_or_move(int op) {
   }
 }
 
+// Whether the value of the blockless iterator call at idx (each, each_with_index, each_entry, map) must be an Enumerator, not
+// the Array that stands for it: the next instruction that uses its register copies it to a local (`e = xs.each`) or is a
+// call of next, peek, rewind or with_object on it, or a with_index or each_with_index without a block (the fused
+// `map.with_index { }` is taken before). A chained block call (`xs.each_with_index.map { }`) keeps the Array.
+bool kept_enum_site(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx) {
+  const std::uint32_t r = insns[idx].args[0];
+  for (std::size_t j = idx + 1; j < insns.size() && j <= idx + 4; ++j) {
+    const mrb::Insn &nx = insns[j];
+    if (nx.args.empty()) return false;
+    if (nx.op == mrb::OP_MOVE && nx.args[1] == r) return nx.args[0] < irep.nlocals;
+    if ((nx.op == mrb::OP_BLOCK || is_load_or_move(nx.op)) && nx.args[0] != r) continue;
+    if ((nx.op == mrb::OP_SEND0 || nx.op == mrb::OP_SEND || nx.op == mrb::OP_SENDB) && nx.args.size() >= 2 && nx.args[0] == r) {
+      const std::string nn = sym_at(irep, nx.args[1], nx.pc);
+      if (sh.defined.count(nn) != 0) return false;
+      if (nn == "next" || nn == "peek" || nn == "rewind" || nn == "with_object") return true;
+      return (nn == "with_index" || nn == "each_with_index") && nx.op != mrb::OP_SENDB;
+    }
+    return false;
+  }
+  return false;
+}
+
 // Whether the receiver register of the call at insns[idx] is self: the nearest instruction before the call that sets it is a
 // LOADSELF, and no jump from outside that range lands in it. The arguments between (a call, a ternary) use higher registers.
 // A private method may be called on self (`self.value = n + 1`, Ruby 2.7 and later).
@@ -3011,15 +3065,17 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
           break;
         case mrb::OP_SEND: case mrb::OP_SENDB: case mrb::OP_SSEND: case mrb::OP_SSENDB:
         case mrb::OP_SEND0: case mrb::OP_SSEND0: {
-          const std::string name = sym_at(*irep, in.args[1], in.pc);
-          const bool zero = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0;
-          const unsigned n = zero ? 0 : (in.args[2] & 0x0f), k = zero ? 0 : (in.args[2] >> 4);
+          // (a literal send of a declaration is that declaration: call_shape)
+          const CallShape cs = call_shape(*irep, insns, i);
+          const std::string &name = cs.name;
+          const unsigned n = cs.n, k = cs.k, base = cs.base;
+          const bool self_call = cs.self_call && in.op != mrb::OP_SSENDB;
           if (disabling.count(name) != 0 && !raising_eval(in, name)) sh.direct_disabled = true;
           if (name == "alias_method") {
             // two literal names on self are an ALIAS (collect lists them in sh.aliases); any other form names no alias here
             alias_method_call = true;
             std::string fresh, old;
-            if (in.op == mrb::OP_SSEND && n == 2 && k == 0 && alias_method_names(*irep, insns, i, fresh, old))
+            if (self_call && n == 2 && k == 0 && alias_method_names(*irep, insns, i, fresh, old))
               sh.direct_no_bind.insert(fresh);
             else
               sh.direct_disabled = true;
@@ -3031,9 +3087,9 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
             if (!sh.static_mixins && (n == 15 || (n >= 2 && !literal_name(*irep, insns, i, in.args[0] + 1, lit))))
               sh.direct_disabled = true;
           }
-          if (name == "new" && !zero && in.args[2] != 0) new_with_arg = true;
+          if (name == "new" && (n != 0 || k != 0)) new_with_arg = true;
           if (name == "private" || name == "protected" || name == "module_function" || name == "private_class_method") {
-            if (n == 0 && k == 0 && (in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSEND)) {
+            if (n == 0 && k == 0 && self_call) {
               const auto sc = sh.lexical.find(irep);
               if (sc == sh.lexical.end() || sc->second.empty()) {
                 sh.visibility_all = true;
@@ -3047,7 +3103,7 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
             } else if (n >= 1 && n < 15 && k == 0) {
               bool all_syms = true;
               for (unsigned arg = 1; arg <= n && all_syms; ++arg) {
-                const unsigned reg = in.args[0] + arg;
+                const unsigned reg = base + arg;
                 bool found_sym = false;
                 for (std::size_t j = i; j-- > 0 && i - j <= 10;) {
                   const mrb::Insn &w = insns[j];
@@ -3210,7 +3266,8 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
         const std::string name = sym_at(*irep, in.args[1], in.pc);
         static const std::set<std::string> visibility = {"private", "protected", "public", "module_function",
                                                          "private_class_method", "public_class_method"};
-        if (visibility.count(name) != 0) g_visibility_used = true;
+        // (a literal send of one is that call: call_shape)
+        if (visibility.count(name) != 0 || visibility.count(call_shape(*irep, insns, i).name) != 0) g_visibility_used = true;
         // A plain eval/instance_eval/class_eval/module_eval with no block and the program not defining eval compiles to
         // mrbbc_eval_string, a guaranteed NotImplementedError: it rebinds nothing. Only a block form can.
         const bool blockless_raising_eval = !(in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB) &&
