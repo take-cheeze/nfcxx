@@ -1,6 +1,11 @@
 # a directive | the words of the refusal; each stands before `for (i = 0; i < 9; i++) s += i;` in a function (int i, s, a[9])
-omp dispatch|this directive is not supported on Path B
-omp tile sizes(2)|this directive is not supported on Path B
+omp interop init(targetsync: s)|this directive is not supported on Path B
+omp tile sizes(2, 2)|not directly inside each other
+omp tile|sizes
+omp metadirective when(user={condition(s)}: parallel)|a selector that is not known
+omp allocate(s) align(s)|the alignment of
+omp parallel private(s) allocate(a: s)|an allocator that is not predefined
+omp parallel for linear(a)|which is not an integer or a pointer
 omp parallel for schedule(static) collapse(2)|collapse
 omp parallel copyin(s)|not threadprivate
 omp parallel reduction(mine : s)|reduction

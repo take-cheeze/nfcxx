@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # OpenMP on Path B (docs/notes/pathb-openmp.md): programs compiled with -fopenmp, their output compared with NAME.out (what g++
-# prints; loops.c's `char` line is by hand: gcc 13 runs no iteration of that loop; so is scan2.out: gcc 13's program crashes). Needs the Path B harness and libgomp.
+# prints; loops.c's `char` line is by hand: gcc 13 runs no iteration of that loop; so are scan2.out, as gcc 13's program crashes, and
+# tile*.out and directives.out, as gcc 13 does not have these directives; tile.c's order of the iterations is clang's). Needs the Path B harness and libgomp.
 #   tests/pathb-omp/run.sh
 set -u
 cd "$(dirname "$0")/../.." || exit 2
@@ -31,7 +32,8 @@ limit() { while [ "$(jobs -rp | wc -l)" -ge "$(nproc)" ]; do wait -n; done; }
 for f in loops.c regions.c atomics.c tasks.c target.c ordered.c taskloop.c cancel.c cxx.cpp \
          classes.cpp captures.cpp byvalue.cpp iterators.cpp reductions.c threadprivate.c threadlocal.cpp samename.cpp dependent.c repeat.cpp \
          threadobjects.cpp blockops.cpp blockopsc.c memberops.cpp firsttask.cpp implicit.cpp collapse.cpp collapse2.cpp sections.c sections2.cpp \
-         scan.c scan2.cpp taskred.cpp depend2.c depend3.cpp cancel2.cpp cancel3.cpp; do
+         scan.c scan2.cpp taskred.cpp depend2.c depend3.cpp cancel2.cpp cancel3.cpp \
+         tile.c tile2.cpp directives.c; do
   for o in 0 2; do limit; one $f "${f%.*}-O$o" ./nfcxx --backend=pathb -O$o -fopenmp & done
 done
 limit; one regions.c nfcc ./nfcc -O2 -fopenmp &
@@ -68,7 +70,8 @@ file_refused() {   # NAME WORDS PROGRAM
   else echo "ok $1"; fi > "$w/$1.result"
 }
 file_refused tp-auto 'not a static variable' 'template <int N> int f() {\n  int a = N;\n#pragma omp threadprivate(a)\n  return a;\n}\nint main() { return f<1>(); }\n' &
-file_refused mapper "mapper of the program" 'struct S { int a; };\n#pragma omp declare mapper(S s) map(s.a)\nint main() { return 0; }\n' &
+file_refused variant "a variant that the program may" 'int g(int);\n#pragma omp declare variant(g) match(construct={parallel})\nint f(int);\nint main() { return f(0); }\n' &
+file_refused error 'not before\|no statement' '#pragma omp error at(execution)\nint main() { return 0; }\n' &
 wait
 
 # an exception that leaves a construct ends the program
