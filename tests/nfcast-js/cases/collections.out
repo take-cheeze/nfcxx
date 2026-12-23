@@ -1,0 +1,25 @@
+10 10 obj undefined fn nan zero str0 null undef undefined true false
+true false 9 a,c,[object Object],fn,NaN,0,0,null,undefined 10,3,obj,fn,nan,zero,str0,null,undef 9 ["a",10] true object
+["a=10true","c=3true"]
+["1a","3c","4d"] 3
+0 [] undefined
+3 [1,2,4] true false [1,2,4] [1,2,4] [1,1] helo 0
+["1","1","NaN","0"]
+[true,true,true]
+[1,2,3,4] [1,2,3,4] 4 4 9
+3
+1 2 [3,4]
+[1,2,3,4]
+{"value":1,"done":false} {"value":2,"done":false} {"done":true} {"done":true}
+a ["b"]
+{"value":[1,2],"done":false} true
+TypeError: 5 is not iterable
+TypeError
+TypeError
+TypeError
+TypeError
+["the:3","lazy:1","quick:1"]
+1 symbol Symbol(Symbol.iterator) 0
+{"k1":1,"k2":2} 2 2
+[2,3] [1,2,3,4]
+2 first undefined

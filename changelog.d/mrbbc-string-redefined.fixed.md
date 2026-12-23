@@ -1,0 +1,1 @@
+A plain String keeps `sub!`, `gsub!`, `tr`, `tr!`, `tr_s`, `tr_s!`, `slice!` and `reverse!` when a class of the program defines a method of that name (mrbbc raised NoMethodError), and an evaluated string is found for a class whose name is longer than 63 characters.

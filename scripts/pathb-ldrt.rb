@@ -6,6 +6,9 @@
 # NFCXX_LDRT_X86=1: the x86-64 variant of the checked float-to-integer conversions (saturating, as gcc on x86-64, instead of
 # the abort), built into build/pathb-ldrt-x86 unless PATHB_LDRT_OUT is set. Only the stage-2 front end links it
 # (scripts/selfhost-cpfe.sh); user programs keep the trap.
+# --target=mingw64: the archive for programs of Path B's Windows target (scripts/pathb-cc.rb --target=mingw64,
+# docs/notes/pathb-windows.md), built into build/pathb-ldrt-mingw64 by MinGW-w64's gcc from the same source and the sources of
+# EDG's helpers (EDG_HELPERS below; PATHB_EDG_SRC as in scripts/setup-pathb.sh).
 require "fileutils"
 require "open3"
 
@@ -21,12 +24,46 @@ def run!(*cmd, **opts)
   exit($?.exitstatus || 1)
 end
 
+# The Windows archive: one member per source, for GNU ld to take only what a program calls. The C++ ones are EDG's: vla_alloc
+# (variable-length arrays), c99_complex (complex arithmetic) and error (the abort message they print).
+MINGW_CXX_MEMBERS = %w[vla_alloc c99_complex error].freeze
+def mingw64_archive(root, out)
+  lib = "#{out}/libnfcxxld.a"
+  edg = env("PATHB_EDG_SRC") || "#{root}/3rd/edg"
+  srcs = ["#{root}/be/nfcxx_ldrt.c", __FILE__] + MINGW_CXX_MEMBERS.map { |m| "#{edg}/lib_src/#{m}.c" }
+  srcs.each { |f| abort "pathb-ldrt: no #{f}" unless File.file?(f) }
+  return lib if File.file?(lib) && File.mtime(lib) >= srcs.map { |f| File.mtime(f) }.max
+
+  FileUtils.mkdir_p(out)
+  tmp, st = Open3.capture2("mktemp", "-d", "#{out}/.tmp.XXXXXX")
+  exit(st.exitstatus || 1) unless st.success?
+  tmp = tmp.sub(/\n+\z/, "")
+  at_exit { FileUtils.rm_rf(tmp) }
+  gcc = env("NFCXX_CC") || "x86_64-w64-mingw32-gcc"
+  gxx = env("NFCXX_CXX") || "x86_64-w64-mingw32-g++"
+  run!(gcc, "-O2", "-fno-strict-aliasing", "-c", "-o", "#{tmp}/nfcxx_ldrt.o", "#{root}/be/nfcxx_ldrt.c")
+  # EDG's runtime.h names ::new_handler, which EDG's own <new> declares; the macros are those of EDG's configuration
+  File.write("#{tmp}/pre.h", "#include <new>\nusing std::new_handler;\n")
+  defs = %w[LOWER_VARIABLE_LENGTH_ARRAYS FLOAT80_ENABLING_POSSIBLE FLOAT128_ENABLING_POSSIBLE].map { |d| "-D__EDG_#{d}=1" }
+  MINGW_CXX_MEMBERS.each do |m|
+    run!(gxx, "-x", "c++", "-std=gnu++17", "-O2", "-w", "-include", "#{tmp}/pre.h", *defs, "-I#{edg}/lib_src", "-I#{edg}/src",
+         "-c", "-o", "#{tmp}/#{m}.o", "#{edg}/lib_src/#{m}.c")
+  end
+  run!("x86_64-w64-mingw32-ar", "rcs", "#{tmp}/libnfcxxld.a", "#{tmp}/nfcxx_ldrt.o", *MINGW_CXX_MEMBERS.map { |m| "#{tmp}/#{m}.o" })
+  File.rename("#{tmp}/libnfcxxld.a", lib)
+  lib
+end
+
 root = File.expand_path("..", File.expand_path(File.dirname(__FILE__)))   # (__FILE__ is $0 here; a compiled build has its source's)
 out = env("PATHB_LDRT_OUT") || "#{root}/build/pathb-ldrt"
 defines = []
 if ENV["NFCXX_LDRT_X86"] == "1"
   out = env("PATHB_LDRT_OUT") || "#{root}/build/pathb-ldrt-x86"
   defines = ["-DNFCXX_FLOAT_TO_INT_X86"]
+end
+if ARGV.include?("--target=mingw64")
+  puts mingw64_archive(root, env("PATHB_LDRT_OUT") || "#{root}/build/pathb-ldrt-mingw64")
+  exit
 end
 # NFCXX_GCC names cosmocc with --cosmo: the archive is cosmo's own (build/pathb-ldrt-cosmo), built by that compiler.
 cc_bin = env("NFCXX_GCC") || "cc"

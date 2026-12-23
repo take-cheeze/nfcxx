@@ -8,7 +8,7 @@
 # __STDC_*, __CHAR16_TYPE__, __WCHAR_TYPE__, __GNUC__ and the gcc version macros): EDG rejects some of them redefined. See docs/notes/freestanding.md, "Windows".
 # --mingw64: the table of the mingw64 target (Path B for Windows x64, docs/notes/pathb-windows.md), whose program links
 # MinGW's libstdc++: gcc's __GCC_* (atomics, IEC 559), __GXX_* (ABI version, typeinfo comparison) and __SEH__ are kept, as
-# the Linux tables keep the host gcc's; only __GXX_RTTI (EDG defines it) is dropped of them.
+# the Linux tables keep the host gcc's, and so is __WCHAR_TYPE__; only __GXX_RTTI (EDG defines it) is dropped of them.
 # Ported from scripts/win-predef.sh. The exit status is the pipeline's: the compiler's, or 1 when no macro is kept.
 
 require "open3"
@@ -40,7 +40,8 @@ cc = csky ? "csky-elf-g++" : DEFAULT_CC if cc.nil? || cc.empty?
 
 drop = DROP
 if mingw64 || csky
-  drop = /\A(__cplusplus|__cpp_|__STDC|__CHAR16_TYPE__|__WCHAR_TYPE__|__GNUC|__GNUG|__GXX_RTTI|__VERSION__|__OPTIMIZE|__CET__)/
+  # (kept for mingw64, as in the Linux tables: libstdc++'s <bits/cpp_type_traits.h> has __is_integer<wchar_t> only with it)
+  drop = /\A(__cplusplus|__cpp_|__STDC|__CHAR16_TYPE__|__GNUC|__GNUG|__GXX_RTTI|__VERSION__|__OPTIMIZE|__CET__)/
 end
 
 cc_out, cc_status = run_cc(cc, csky ? ["-mcpu=ck803"] : [])
@@ -57,6 +58,7 @@ cc_out.each_line do |raw|
   value = "1" if value.empty?
   entry = "#{name}\t#{value}"
   next if drop.match?(entry)
+  next if csky && name == "__WCHAR_TYPE__"
   # EDG defines this one itself from C++20
   next if csky && name == "__GCC_ATOMIC_CHAR8_T_LOCK_FREE"
   parts = entry.split("\t", -1)

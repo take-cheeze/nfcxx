@@ -294,9 +294,9 @@ if [ "$got" != 42 ] || ! grep -q 'unusable; interpreting only' "$work/open.err" 
   echo "FAIL open cache: output [$got], stderr [$(cat "$work/open.err")], entries [$(ls -A "$work/open_cache")]"; fail=1
 fi
 
-# the tier's assembler (x86-64 Linux): qbe-as and ld make the object, no cc run; NFCAST_RB_AS=cc, and an assembler that
+# the tier's assembler (x86-64 and arm64 Linux): qbe-as and ld make the object, no cc run; NFCAST_RB_AS=cc, and an assembler that
 # refuses the file, use cc. Each gives the interpreter's output.
-if [ "$(uname -sm)" = "Linux x86_64" ]; then
+case "$(uname -sm)" in "Linux x86_64" | "Linux aarch64")
   mkdir -p "$work/shim"
   printf '#!/bin/sh\necho run >> "%s"\nexec %s "$@"\n' "$work/cc.log" "$(command -v cc)" > "$work/shim/cc"
   chmod +x "$work/shim/cc"
@@ -309,7 +309,8 @@ if [ "$(uname -sm)" = "Linux x86_64" ]; then
     if [ -z "$as" ]; then [ ! -e "$work/cc.log" ]; else [ -e "$work/cc.log" ]; fi ||
       { echo "FAIL assembler [$as]: cc $([ -e "$work/cc.log" ] && echo was || echo was not) run"; fail=1; }
   done
-fi
+  ;;
+esac
 
 # several modules in one runtime, through the mruby API (multi.sh, run above with the programs)
 wait

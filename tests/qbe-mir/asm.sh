@@ -28,7 +28,7 @@ il() { # il FILE EXTRA...: main returns 42 through a helper; EXTRA: more lines o
   } > "$d/$f"
 }
 il plain.ssa
-il macro.ssa '.macro nothing' '.endm'   # qbe-as refuses a macro
+il listing.ssa '.psize 60'   # a directive qbe-as refuses
 
 check() { # check NAME FILE qbe-as|cc [VAR=VALUE...] [-- ARG...]
   local name=$1 file=$2 want=$3 got log; shift 3
@@ -45,7 +45,7 @@ run=$qm/qbemir-run
 check "in process" plain.ssa qbe-as
 check "in process, eager" plain.ssa qbe-as -- --eager
 check "in process, sljit" plain.ssa qbe-as -- --sljit
-check "refused" macro.ssa cc
+check "refused" listing.ssa cc
 check "QBEMIR_AS=gas" plain.ssa cc QBEMIR_AS=gas
 mkdir "$d/cache"
 check "code cache" plain.ssa qbe-as -- --cache "$d/cache"

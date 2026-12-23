@@ -13,6 +13,10 @@
    Build: scripts/pathb-ldrt.rb (gcc -O2 -c, archived as libnfcxxld.a, linked by every Path B link step). */
 /* The x87 layout is x86-64 only; the long double and _Float128 helpers below are guarded by their layout (x87 or binary128). */
 /* __int128 helpers that need no x87 layout: built on any host with a 128-bit integer type (clang on arm64 too). */
+/* 64-bit integers by name: `long` is 32 bits on Windows (MinGW, LLP64). A wrapper of a C function keeps that function's `long`. */
+typedef long long s64;
+typedef unsigned long long u64;
+
 #if defined(__SIZEOF_INT128__)
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,40 +54,40 @@ void __nfcxx_i128_neg(void *d, const void *a) { i128_wr(d, -i128_rd(a)); }
 void __nfcxx_i128_not(void *d, const void *a) { i128_wr(d, ~i128_rd(a)); }
 
 /* shifts: a count outside 0 .. 127 aborts (the IR's cshl and cshr rule) */
-static void i128_check_count(long n) { if (n < 0 || n > 127) abort(); }
-void __nfcxx_i128_shl(void *d, const void *a, long n) { i128_check_count(n); i128_wr(d, i128_rd(a) << n); }
-void __nfcxx_i128_shr_s(void *d, const void *a, long n) { i128_check_count(n); i128_wr(d, (u128)((s128)i128_rd(a) >> n)); }
-void __nfcxx_i128_shr_u(void *d, const void *a, long n) { i128_check_count(n); i128_wr(d, i128_rd(a) >> n); }
+static void i128_check_count(s64 n) { if (n < 0 || n > 127) abort(); }
+void __nfcxx_i128_shl(void *d, const void *a, s64 n) { i128_check_count(n); i128_wr(d, i128_rd(a) << n); }
+void __nfcxx_i128_shr_s(void *d, const void *a, s64 n) { i128_check_count(n); i128_wr(d, (u128)((s128)i128_rd(a) >> n)); }
+void __nfcxx_i128_shr_u(void *d, const void *a, s64 n) { i128_check_count(n); i128_wr(d, i128_rd(a) >> n); }
 
 /* GCC's type-generic bit built-ins on a 128-bit value (__builtin_clzg and friends): clz and ctz give 128 for 0 (the
    caller takes the fallback there), popcount and parity count the bits of both halves */
 int __nfcxx_i128_clz(const void *a)
 {
   u128 v = i128_rd(a);
-  unsigned long hi = (unsigned long)(v >> 64), lo = (unsigned long)v;
-  if (hi) return __builtin_clzl(hi);
-  if (lo) return 64 + __builtin_clzl(lo);
+  u64 hi = (u64)(v >> 64), lo = (u64)v;
+  if (hi) return __builtin_clzll(hi);
+  if (lo) return 64 + __builtin_clzll(lo);
   return 128;
 }
 int __nfcxx_i128_ctz(const void *a)
 {
   u128 v = i128_rd(a);
-  unsigned long hi = (unsigned long)(v >> 64), lo = (unsigned long)v;
-  if (lo) return __builtin_ctzl(lo);
-  if (hi) return 64 + __builtin_ctzl(hi);
+  u64 hi = (u64)(v >> 64), lo = (u64)v;
+  if (lo) return __builtin_ctzll(lo);
+  if (hi) return 64 + __builtin_ctzll(hi);
   return 128;
 }
 int __nfcxx_i128_popcount(const void *a)
 {
   u128 v = i128_rd(a);
-  return __builtin_popcountl((unsigned long)(v >> 64)) + __builtin_popcountl((unsigned long)v);
+  return __builtin_popcountll((u64)(v >> 64)) + __builtin_popcountll((u64)v);
 }
 /* the count of a shift given as a 128-bit value: -1 when it does not fit a long (the count check then aborts) */
-long __nfcxx_i128_count(const void *a)
+s64 __nfcxx_i128_count(const void *a)
 {
   s128 v = (s128)i128_rd(a);
-  if (v < 0 || v > (s128)((unsigned long)-1 >> 1)) return -1;
-  return (long)v;
+  if (v < 0 || v > (s128)((u64)-1 >> 1)) return -1;
+  return (s64)v;
 }
 
 int __nfcxx_i128_eq(const void *a, const void *b) { return i128_rd(a) == i128_rd(b); }
@@ -94,30 +98,30 @@ int __nfcxx_i128_lt_u(const void *a, const void *b) { return i128_rd(a) < i128_r
 int __nfcxx_i128_le_u(const void *a, const void *b) { return i128_rd(a) <= i128_rd(b); }
 int __nfcxx_i128_nz(const void *a) { return i128_rd(a) != 0; }
 
-void __nfcxx_i128_from_s64(void *d, long v) { i128_wr(d, (u128)(s128)v); }
-void __nfcxx_i128_from_u64(void *d, unsigned long v) { i128_wr(d, (u128)v); }
+void __nfcxx_i128_from_s64(void *d, s64 v) { i128_wr(d, (u128)(s128)v); }
+void __nfcxx_i128_from_u64(void *d, u64 v) { i128_wr(d, (u128)v); }
 /* the low 64 bits (a conversion to a narrower integer type is the IR's iconv of this) */
-unsigned long __nfcxx_i128_lo64(const void *a) { return (unsigned long)i128_rd(a); }
+u64 __nfcxx_i128_lo64(const void *a) { return (u64)i128_rd(a); }
 
 /* Bit-fields of 128-bit type: the field is bits off .. off+width-1 of the object at base (bit 0 is the lowest bit of
    base[0]); bfget extracts it (sign-extended when sgn), bfset replaces it with the low width bits of *val. */
-void __nfcxx_i128_bfget(void *d, const unsigned char *base, unsigned long off, int width, int sgn)
+void __nfcxx_i128_bfget(void *d, const unsigned char *base, u64 off, int width, int sgn)
 {
   u128 v = 0;
   int i;
   for (i = 0; i < width; i++) {
-    unsigned long b = off + (unsigned long)i;
+    u64 b = off + (u64)i;
     if ((base[b >> 3] >> (b & 7)) & 1) v |= (u128)1 << i;
   }
   if (sgn && width > 0 && width < 128 && ((v >> (width - 1)) & 1)) v |= ~(u128)0 << width;
   i128_wr(d, v);
 }
-void __nfcxx_i128_bfset(unsigned char *base, unsigned long off, int width, const void *val)
+void __nfcxx_i128_bfset(unsigned char *base, u64 off, int width, const void *val)
 {
   u128 v = i128_rd(val);
   int i;
   for (i = 0; i < width; i++) {
-    unsigned long b = off + (unsigned long)i;
+    u64 b = off + (u64)i;
     unsigned char m = (unsigned char)(1u << (b & 7));
     if ((v >> i) & 1) base[b >> 3] |= m;
     else base[b >> 3] &= (unsigned char)~m;
@@ -205,7 +209,7 @@ void __nfcxx_i128_copy(void *d, const void *a) { i128_wr(d, i128_rd(a)); }
 
 typedef long double ld;
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) && !defined(_WIN32)
 /* The x87 register of a long double result (SysV: class X87, returned in st(0)). Path A (cproc) calls the push helper
    before a return and the pop helper after a call of a function that returns a long double; nothing else touches the
    x87 stack in between. x86-64 only: there is no x87 stack on other targets. */
@@ -239,8 +243,8 @@ int __nfcxx_ld_ge(const ld *a, const ld *b) { return *a >= *b; }
 /* the value as a condition (!= 0; a NaN is true) */
 int __nfcxx_ld_nz(const ld *a) { return *a != 0; }
 
-void __nfcxx_ld_from_s64(ld *d, long v) { PUT(d, (ld)v); }
-void __nfcxx_ld_from_u64(ld *d, unsigned long v) { PUT(d, (ld)v); }
+void __nfcxx_ld_from_s64(ld *d, s64 v) { PUT(d, (ld)v); }
+void __nfcxx_ld_from_u64(ld *d, u64 v) { PUT(d, (ld)v); }
 void __nfcxx_ld_from_f32(ld *d, float v) { PUT(d, (ld)v); }
 void __nfcxx_ld_from_f64(ld *d, double v) { PUT(d, (ld)v); }
 float __nfcxx_ld_to_f32(const ld *a) { return (float)*a; }
@@ -251,37 +255,37 @@ double __nfcxx_ld_to_f64(const ld *a) { return (double)*a; }
 #ifdef NFCXX_FLOAT_TO_INT_X86
 /* The x86-64 results instead of the abort (the stage-2 front end, scripts/selfhost-cpfe.rb): a value that does not fit, or a
    NaN, gives what the x87 `fistp` gives, the "integer indefinite" (the minimum of the type; for unsigned, its low bits). */
-long __nfcxx_ld_to_s(const ld *a, int bits)
+s64 __nfcxx_ld_to_s(const ld *a, int bits)
 {
   ld t = truncl(*a);
   ld hi = ldexpl(1.0L, bits - 1);
-  if (!(t >= -hi && t < hi)) return (long)(0UL - ((unsigned long)1 << (bits - 1)));
-  return (long)t;
+  if (!(t >= -hi && t < hi)) return (s64)(0ULL - ((u64)1 << (bits - 1)));
+  return (s64)t;
 }
 
-unsigned long __nfcxx_ld_to_u(const ld *a, int bits)
+u64 __nfcxx_ld_to_u(const ld *a, int bits)
 {
   ld t = truncl(*a);
   ld hi = ldexpl(1.0L, bits);
-  unsigned long mask = bits >= 64 ? ~0UL : ((unsigned long)1 << bits) - 1;
-  if (!(t >= 0 && t < hi)) return ((unsigned long)1 << 63) & mask;
-  return (unsigned long)t;
+  u64 mask = bits >= 64 ? ~0ULL : ((u64)1 << bits) - 1;
+  if (!(t >= 0 && t < hi)) return ((u64)1 << 63) & mask;
+  return (u64)t;
 }
 #else
-long __nfcxx_ld_to_s(const ld *a, int bits)
+s64 __nfcxx_ld_to_s(const ld *a, int bits)
 {
   ld t = truncl(*a);
   ld hi = ldexpl(1.0L, bits - 1);
   if (!(t >= -hi && t < hi)) abort();
-  return (long)t;
+  return (s64)t;
 }
 
-unsigned long __nfcxx_ld_to_u(const ld *a, int bits)
+u64 __nfcxx_ld_to_u(const ld *a, int bits)
 {
   ld t = truncl(*a);
   ld hi = ldexpl(1.0L, bits);
   if (!(t >= 0 && t < hi)) abort();
-  return (unsigned long)t;
+  return (u64)t;
 }
 #endif
 
@@ -327,8 +331,8 @@ int __nfcxx_f128_gt(const void *a, const void *b) { return f128_rd(a) > f128_rd(
 int __nfcxx_f128_ge(const void *a, const void *b) { return f128_rd(a) >= f128_rd(b); }
 int __nfcxx_f128_nz(const void *a) { return f128_rd(a) != 0; }
 
-void __nfcxx_f128_from_s64(void *d, long v) { f128_wr(d, (f128)v); }
-void __nfcxx_f128_from_u64(void *d, unsigned long v) { f128_wr(d, (f128)v); }
+void __nfcxx_f128_from_s64(void *d, s64 v) { f128_wr(d, (f128)v); }
+void __nfcxx_f128_from_u64(void *d, u64 v) { f128_wr(d, (f128)v); }
 void __nfcxx_f128_from_s128(void *d, const void *a) { f128_wr(d, (f128)(s128)i128_rd(a)); }
 void __nfcxx_f128_from_u128(void *d, const void *a) { f128_wr(d, (f128)i128_rd(a)); }
 void __nfcxx_f128_from_f32(void *d, float v) { f128_wr(d, (f128)v); }
@@ -364,38 +368,38 @@ double __nfcxx_f128_to_f64(const void *a) { return (double)f128_rd(a); }
 /* The x86-64 results instead of the abort (the stage-2 front end, scripts/selfhost-cpfe.rb): the libgcc conversions
    saturate. A NaN or a value above the maximum gives the maximum, a value below the minimum the minimum; for unsigned, a
    negative value gives 0 and a NaN or a value above the maximum gives the maximum. Checked against gcc on x86-64. */
-long __nfcxx_f128_to_s(const void *a, int bits)
+s64 __nfcxx_f128_to_s(const void *a, int bits)
 {
   f128 x = f128_rd(a);
   f128 hi = (f128)((u128)1 << (bits - 1));
-  if (!(x < hi)) return (long)(((u128)1 << (bits - 1)) - 1);
-  if (x < -hi) return (long)(0UL - ((unsigned long)1 << (bits - 1)));
-  return (long)x;
+  if (!(x < hi)) return (s64)(((u128)1 << (bits - 1)) - 1);
+  if (x < -hi) return (s64)(0ULL - ((u64)1 << (bits - 1)));
+  return (s64)x;
 }
 
-unsigned long __nfcxx_f128_to_u(const void *a, int bits)
+u64 __nfcxx_f128_to_u(const void *a, int bits)
 {
   f128 x = f128_rd(a);
   f128 hi = (f128)((u128)1 << bits);
   if (x < 0) return 0;
-  if (!(x < hi)) return bits >= 64 ? ~0UL : ((unsigned long)1 << bits) - 1;
-  return (unsigned long)x;
+  if (!(x < hi)) return bits >= 64 ? ~0ULL : ((u64)1 << bits) - 1;
+  return (u64)x;
 }
 #else
-long __nfcxx_f128_to_s(const void *a, int bits)
+s64 __nfcxx_f128_to_s(const void *a, int bits)
 {
   f128 x = f128_rd(a);
   f128 hi = (f128)((u128)1 << (bits - 1));
   if (!((x >= -hi) || (x > -hi - 1)) || !(x < hi)) abort();
-  return (long)x;
+  return (s64)x;
 }
 
-unsigned long __nfcxx_f128_to_u(const void *a, int bits)
+u64 __nfcxx_f128_to_u(const void *a, int bits)
 {
   f128 x = f128_rd(a);
   f128 hi = (f128)((u128)1 << bits);
   if (!(x > -1 && x < hi)) abort();
-  return (unsigned long)x;
+  return (u64)x;
 }
 #endif
 
@@ -482,6 +486,10 @@ void *__nfcxx_f128w_nansf128(void *ret, const char *tag) { return f128_nan_wr(re
 void *__nfcxx_f128w_nansq(void *ret, const char *tag) { return f128_nan_wr(ret, tag, 1); }
 void *__nfcxx_f128w_huge_valf128(void *ret) { f128_bits_wr(ret, 0x7fff000000000000ULL, 0); return ret; }
 
+void *__nfcxx_f128w_copysignf128(void *ret, const void *a, const void *b) { f128_wr(ret, __builtin_copysignf128(f128_rd(a), f128_rd(b))); return ret; }
+
+/* MinGW's math library has no _Float128 functions, and its libstdc++ no <cmath> overloads that call them. */
+#if !defined(_WIN32)
 void *__nfcxx_f128w_acosf128(void *ret, const void *a) { f128_wr(ret, acosf128(f128_rd(a))); return ret; }
 void *__nfcxx_f128w_acoshf128(void *ret, const void *a) { f128_wr(ret, acoshf128(f128_rd(a))); return ret; }
 void *__nfcxx_f128w_asinf128(void *ret, const void *a) { f128_wr(ret, asinf128(f128_rd(a))); return ret; }
@@ -515,7 +523,6 @@ void *__nfcxx_f128w_tanhf128(void *ret, const void *a) { f128_wr(ret, tanhf128(f
 void *__nfcxx_f128w_tgammaf128(void *ret, const void *a) { f128_wr(ret, tgammaf128(f128_rd(a))); return ret; }
 void *__nfcxx_f128w_truncf128(void *ret, const void *a) { f128_wr(ret, truncf128(f128_rd(a))); return ret; }
 void *__nfcxx_f128w_atan2f128(void *ret, const void *a, const void *b) { f128_wr(ret, atan2f128(f128_rd(a), f128_rd(b))); return ret; }
-void *__nfcxx_f128w_copysignf128(void *ret, const void *a, const void *b) { f128_wr(ret, copysignf128(f128_rd(a), f128_rd(b))); return ret; }
 void *__nfcxx_f128w_fdimf128(void *ret, const void *a, const void *b) { f128_wr(ret, fdimf128(f128_rd(a), f128_rd(b))); return ret; }
 void *__nfcxx_f128w_fmaxf128(void *ret, const void *a, const void *b) { f128_wr(ret, fmaxf128(f128_rd(a), f128_rd(b))); return ret; }
 void *__nfcxx_f128w_fminf128(void *ret, const void *a, const void *b) { f128_wr(ret, fminf128(f128_rd(a), f128_rd(b))); return ret; }
@@ -538,11 +545,11 @@ long __nfcxx_f128w_lrintf128(const void *a) { return lrintf128(f128_rd(a)); }
 long __nfcxx_f128w_lroundf128(const void *a) { return lroundf128(f128_rd(a)); }
 int __nfcxx_f128w___iseqsigf128(const void *a, const void *b) { return __iseqsig(f128_rd(a), f128_rd(b)); }
 int __nfcxx_f128w___issignalingf128(const void *a) { return __issignaling(f128_rd(a)); }
+#endif
 
-
-#if defined(__x86_64__)
+#if defined(__x86_64__) && !defined(_WIN32)
 /* std::to_chars(char*, char*, _Float128) and its two overloads of libstdc++.so (the formatter of <format> calls them).
-   x86-64 only: the aarch64 libstdc++ has no _Float128 overloads of to_chars. */
+   x86-64 ELF only: the aarch64 libstdc++ and MinGW's have no _Float128 overloads of to_chars. */
 typedef struct { char *ptr; int ec; } f128_tcres; /* std::to_chars_result: returned in rax:rdx */
 f128_tcres f128_tc2(char *f, char *l, f128 v) __asm__("_ZSt8to_charsPcS_DF128_");
 f128_tcres f128_tc3(char *f, char *l, f128 v, int fmt) __asm__("_ZSt8to_charsPcS_DF128_St12chars_format");
@@ -650,7 +657,7 @@ unsigned __nfcxx_f16_from_f64(double x)
   return f16_round((unsigned)(u >> 48 & 0x8000), man | 1ull << 52, (int)exp - 1075);
 }
 
-unsigned __nfcxx_f16_from_s64(long v)
+unsigned __nfcxx_f16_from_s64(s64 v)
 {
   unsigned long long mag = v < 0 ? 0 - (unsigned long long)v : (unsigned long long)v;
   if (mag == 0)
@@ -658,7 +665,7 @@ unsigned __nfcxx_f16_from_s64(long v)
   return f16_round(v < 0 ? 0x8000u : 0u, mag, 0);
 }
 
-unsigned __nfcxx_f16_from_u64(unsigned long v)
+unsigned __nfcxx_f16_from_u64(u64 v)
 {
   if (v == 0)
     return 0;
@@ -754,9 +761,9 @@ float __nfcxx_f128_to_f16(const void *a) { return f16_in_xmm(__nfcxx_f16_from_f1
 #endif /* defined(__x86_64__) */
 
 /* Helpers of every target (no x87 or _Float128 layout): the overflow test of -fsanitize=signed-integer-overflow and the * failed-check report. Outside the x86-64 block so that aarch64 links them too. */
-int __nfcxx_smul64_ovf(long a, long b)
+int __nfcxx_smul64_ovf(s64 a, s64 b)
 {
-  long r;
+  s64 r;
   return __builtin_mul_overflow(a, b, &r);
 }
 
@@ -845,4 +852,11 @@ NFCXX_ATOMIC_RMW(1, uint8_t)
 NFCXX_ATOMIC_RMW(2, uint16_t)
 NFCXX_ATOMIC_RMW(4, uint32_t)
 NFCXX_ATOMIC_RMW(8, uint64_t)
+#endif
+
+#if defined(_WIN32)
+/* glibc's classification functions, which the front end calls for the built-ins on a long double (be/nfcxx_ir.c): MinGW-w64's
+   C library has only __isnanl and __signbitl of them. */
+int __isinfl(long double x) { return __builtin_isinf_sign(x); }
+int __finitel(long double x) { return __builtin_isfinite(x); }
 #endif

@@ -1,0 +1,1 @@
+- mrbbc: a program with more than 65,535 names no longer crashes at start; its symbol table takes 32-bit indexes.

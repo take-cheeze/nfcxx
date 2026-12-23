@@ -6,6 +6,11 @@ require "open3"
 require "tmpdir"
 require "fileutils"
 
+# The C and C++ compilers when NFCXX_CC and NFCXX_CXX are not set: a cross target's (scripts/pathb-dump.rb), else gcc and g++.
+# Globals and not the environment, which a compiled build cannot change.
+$host_sys_cc = "gcc"
+$host_sys_cxx = "g++"
+
 module HostSys
   module_function
 
@@ -37,7 +42,7 @@ module HostSys
 
   # the host C++ compiler (NFCXX_CXX, default g++)
   def cxx
-    ENV["NFCXX_CXX"].to_s.empty? ? "g++" : ENV["NFCXX_CXX"]
+    ENV["NFCXX_CXX"].to_s.empty? ? $host_sys_cxx : ENV["NFCXX_CXX"]
   end
 
   # the first line of a command's --version (empty when it cannot run)
@@ -95,7 +100,7 @@ module HostSys
       return ENV["NFCXX_SYS_INCLUDES"].split(":", -1)
     end
 
-    cmd = lang == "c" ? (ENV["NFCXX_CC"].to_s.empty? ? "gcc" : ENV["NFCXX_CC"]) : cxx
+    cmd = lang == "c" ? (ENV["NFCXX_CC"].to_s.empty? ? $host_sys_cc : ENV["NFCXX_CC"]) : cxx
     _out, err, _st = Open3.capture3(cmd, "-E", "-x", lang, "-v", "-", stdin_data: "")
     dirs = []
     on = false

@@ -56,7 +56,7 @@ module ScriptWorldMrbbcBuild
   # nfcast-rb interprets (scripts/mrbbc-run.rb runs it there while the build goes on). DIR is a scratch directory (bc2cpp's
   # world root). RECORD and RECORD_ENV: the ruby options and environment that make the step list the files it loaded.
   # Aborts (SystemExit) when the lowering fails or refuses the program.
-  def self.lower_ir(sources:, dir:, value: ENV.fetch('MRBBC_VALUE', '8'), lower: ensure_lower, record: [], record_env: {})
+  def self.lower_ir(sources:, dir:, value: ENV.fetch('MRBBC_VALUE', '8'), lower: ensure_lower, record: [], record_env: {}, flags: [])
     env = ENV.keys.grep(/\A(?:BC2CPP_|OUT_DIR\z|OUT_SYMBOL\z|ONLY_OWNERS\z|OTHER_OWNERS\z|NATIVE_SRCS\z|FOREIGN_RUBY_SRCS\z)/)
              .to_h { |key| [key, nil] }
     env.merge!('BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir, 'OUT_DIR' => dir,
@@ -69,7 +69,7 @@ module ScriptWorldMrbbcBuild
     # a Ruby script without the .rb extension (scripts/pathb-ssa-build) is still Ruby source
     input = sources.all? { |path| File.extname(path) == '.rb' } ? [] : ['--input=ruby']
     capture(ruby_env.merge(env, record_env), *ruby, *record, File.join(ROOT, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
-            "--mrbbc-value=#{value}", *input, *sources)
+            "--mrbbc-value=#{value}", *flags, *input, *sources)
   end
 
   # inputs: an Array, or nil. When given, the build appends every file it read to it: the Ruby files its Ruby steps loaded

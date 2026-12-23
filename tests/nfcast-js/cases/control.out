@@ -1,0 +1,22 @@
+0,2,3,4,0,0:10,3:7
+00,10,in
+a,b,string0,string1,0,1,x,a,c
+1,3,h,i,p1,s1,s2,8,1,2,10,20
+one+two two string three default+three default+three
+d0,after0,after2,d3,after3
+finally runs for none try,end,finally
+try,end,finally
+finally runs for throw try,catch E,finally
+try,catch E,from catch
+finally runs for return try,finally
+try,returned
+finally inner,outer 1,last f0,body1,f1,f2 vf1,f2 RangeError from catch: inner b 11,f,f,21,f,f
+bottom true
+42
+string str
+cleanup
+TypeError
+1,f,after,c2,f,3,f,after
+zero
+b r1 1
+3

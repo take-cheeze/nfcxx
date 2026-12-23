@@ -609,7 +609,7 @@ module MrbcRb
         return
       when Prism::NilNode, Prism::TrueNode, Prism::FalseNode, Prism::SelfNode, Prism::InstanceVariableReadNode,
            Prism::GlobalVariableReadNode, Prism::ClassVariableReadNode, Prism::LambdaNode, Prism::DefNode,
-           Prism::ClassNode, Prism::ModuleNode, Prism::AliasMethodNode, Prism::SingletonClassNode
+           Prism::ClassNode, Prism::ModuleNode, Prism::AliasMethodNode, Prism::AliasGlobalVariableNode, Prism::SingletonClassNode
         # An endless def on one line: every instruction of its body is on the def's line, built at line 0 (previous byte) or not.
         raise Unsupported, 'multi-line endless def at the end of a file' if node.is_a?(Prism::DefNode) && node.equal_loc && node.location.start_line != node.location.end_line
 
@@ -811,6 +811,8 @@ module MrbcRb
 
     def compile(program)
       stmts = program.statements.body
+      @top_statements = {}.compare_by_identity
+      stmts.each { |st| @top_statements[st] = true }
       ann_body(stmts)
       set_locals(program.locals)
       value_reg = generate(stmts, val: true)
@@ -822,6 +824,8 @@ module MrbcRb
     # The top-level program of several files compiled as one (MrbcRb.compile_files): +units+ are the files in order, each
     # with its statements; +zero_nodes+ are the nodes the fork stamps with line 0.
     def compile_units(units, locals, zero_nodes)
+      @top_statements = {}.compare_by_identity
+      units.each { |u| u.stmts.each { |st| @top_statements[st] = true } }
       @unit_starts = {}.compare_by_identity
       units.each { |u| @unit_starts[u.stmts.first] = u unless u.stmts.empty? }
       @zero_nodes = zero_nodes
@@ -1406,6 +1410,8 @@ module MrbcRb
         last ? value_in_register(node) : nil
       when Prism::AliasMethodNode
         alias_statement(node, last: last)
+      when Prism::AliasGlobalVariableNode
+        gvar_alias_statement(node, last: last)
       when Prism::UndefNode
         undef_statement(node, last: last)
       when Prism::SymbolNode
@@ -5268,6 +5274,23 @@ module MrbcRb
       nil_value(last)
     end
 
+    # Extended: `alias $new $old` (English.rb) as a file's own statement is a marker call mrbbc_lower reads: the closed
+    # world renames $new to $old in the whole program. mruby has no such alias, and one in a method, a block or a condition
+    # would not hold for the whole program.
+    def gvar_alias_statement(node, last:)
+      raise Unsupported, 'node AliasGlobalVariableNode' unless extended? && @top_statements&.key?(node)
+
+      a = @sp
+      [node.new_name, node.old_name].each_with_index do |n, i|
+        raise Unsupported, 'alias of a numbered reference' if n.is_a?(Prism::NumberedReferenceReadNode)
+
+        emit(:LOADSYM, a + 1 + i, sym_index(n.name))
+      end
+      @nregs = [@nregs, a + 4].max
+      emit(:SSEND, a, sym_index(:__mrbbc_alias_gvar__), 2)
+      nil_value(last)
+    end
+
     # codegen_undef: one UNDEF per name.
     def undef_statement(node, last:)
       node.names.each { |n| emit(:UNDEF, sym_index(static_symbol(n))) }
@@ -5927,7 +5950,9 @@ module MrbcRb
       return emit(:LOADNIL, @sp) if no_method # super outside a method: nil in place of the block
 
       off = ((ainfo >> 7) & 0x3f) + ((ainfo >> 6) & 1) + ((ainfo >> 1) & 0x1f) + (ainfo & 1) + 1
-      lv.zero? ? gen_move(@sp, off, false) : emit(:GETUPVAR, @sp, off, lv)
+      # (extended: the level of the method's frame, lv - 1, so the block is the method's, as CRuby's; mrbc's lv reads one
+      # scope past it, which is nil on mruby and past the outermost scope three blocks deep)
+      lv.zero? ? gen_move(@sp, off, false) : emit(:GETUPVAR, @sp, off, extended? ? lv - 1 : lv)
     end
 
     # codegen_super (`super(a)`, `super a`, `super()`) and codegen_zsuper (bare `super`). Without arguments the method's own
@@ -5970,7 +5995,16 @@ module MrbcRb
           args, forwarded = forwarding_arguments(node)
           n, = gen_args(forwarded, a, args, node.rparen_loc&.start_line)
         else
-          n, = gen_args(nil, a, node.arguments&.arguments || [])
+          # (extended: `super()` in a block is `super(*[])`, so that a define_method body's super() does not look like its bare
+          # super, which CRuby refuses at run time)
+          if extended? && (scope.nil? || lv.positive?) && (node.arguments&.arguments || []).empty?
+            emit(:ARRAY, pos, 0)
+            @sp = pos + 1
+            @nregs = [@nregs, @sp].max
+            n = 15
+          else
+            n, = gen_args(nil, a, node.arguments&.arguments || [])
+          end
           if literal
             block_literal(literal)
           elsif blk

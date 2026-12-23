@@ -1,0 +1,3418 @@
+// nfcast-js: the built-in objects (Object, Function, Array, the errors, Map, Set, iterators, the globals), the prelude of
+// built-ins written in JavaScript, and State setup (docs/notes/nfcast-js.md).
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+
+#include "nfcast_js_impl.hpp"
+
+namespace nfcast {
+namespace js {
+
+#define FN(name) static NRes name(State& S, const CallArgs& a, void* data)
+#define TRY(x) \
+  do {         \
+    if (!(x)) return NRes::err(); \
+  } while (0)
+
+Object* proto_for(StateImpl& I, const CallArgs& a, Object* dflt) {
+  if (a.new_target.t == T_OBJ) {
+    Value pv = I.get_data(as_obj(a.new_target), I.a_prototype);
+    if (pv.t == T_OBJ) return as_obj(pv);
+  }
+  return dflt;
+}
+
+Function* def_ctor(StateImpl& I, const char* name, NativeFn fn, int length, Object* proto) {
+  Function* f = I.new_native(name, fn, length);
+  f->ctor = true;
+  I.set_data(f, I.a_prototype, ov(proto), 0);
+  I.set_data(proto, I.a_constructor, ov(f), P_WRITABLE | P_CONFIG);
+  I.set_data(I.global, name, ov(f));
+  return f;
+}
+
+static Value str_of(StateImpl& I, const std::string& s) { return sv(I.new_str_utf8(s)); }
+
+// A relative index argument (negative counts from the end) clamped to [0, len]; DFLT when the argument is undefined.
+static bool rel_arg(StateImpl& I, Value v, double len, double dflt, double& out) {
+  if (v.is_undefined()) {
+    out = dflt;
+    return true;
+  }
+  if (!I.to_integer(v, out)) return false;
+  out = out < 0 ? std::max(len + out, 0.0) : std::min(out, len);
+  return true;
+}
+
+// ---- Object ----
+
+FN(object_ctor) {
+  StateImpl& I = *S.I;
+  if (a[0].is_nullish()) return NRes::ret(ov(I.new_object(proto_for(I, a, I.object_proto))));
+  Object* o;
+  TRY(I.to_object(a[0], o));
+  return NRes::ret(ov(o));
+}
+
+static bool obj_arg(StateImpl& I, Value v, Object*& o, const char* what) {
+  if (v.t != T_OBJ) return I.throw_type("%s called on non-object", what);
+  o = as_obj(v);
+  return true;
+}
+
+// Object.keys (0), values (1), entries (2).
+FN(object_keys) {
+  StateImpl& I = *S.I;
+  Object* o;
+  TRY(I.to_object(a[0], o));
+  int what = static_cast<int>(reinterpret_cast<std::intptr_t>(data));
+  std::vector<Value> keys;
+  TRY(I.own_keys(o, keys, true, true, false));
+  Array* r = I.new_array();
+  for (Value k : keys) {
+    if (what == 0) {
+      r->elems.push_back(k);
+      continue;
+    }
+    Value v;
+    TRY(I.get_prop(ov(o), I.key_of(as_str(k)), v) >= 0);
+    if (what == 1) {
+      r->elems.push_back(v);
+    } else {
+      Array* pair = I.new_array(2);
+      pair->elems[0] = k;
+      pair->elems[1] = v;
+      r->elems.push_back(ov(pair));
+    }
+  }
+  return NRes::ret(ov(r));
+}
+
+FN(object_assign) {
+  StateImpl& I = *S.I;
+  Object* t;
+  TRY(I.to_object(a[0], t));
+  for (int i = 1; i < a.argc; i++) {
+    if (a.argv[i].is_nullish()) continue;
+    Object* src;
+    TRY(I.to_object(a.argv[i], src));
+    std::vector<Value> keys;
+    TRY(I.own_keys(src, keys, true, true, true));
+    for (Value kv : keys) {
+      Key k;
+      Value v;
+      TRY(I.to_key(kv, k));
+      TRY(I.get_prop(ov(src), k, v) >= 0);
+      TRY(I.put_prop(ov(t), k, v) >= 0);
+    }
+  }
+  return NRes::ret(ov(t));
+}
+
+// Defines K on O from a property descriptor object.
+bool define_from_desc(StateImpl& I, Object* o, const Key& k, Value desc, bool* rejected) {
+  if (rejected) *rejected = false;
+  if (desc.t != T_OBJ) return I.throw_type("Property description must be an object: %s", I.inspect(desc, 1).c_str());
+  if (o->is_proxy) {
+    Value extra[2] = {I.key_value(k), desc}, r;
+    if (!I.px_call(o, "pxDefine", extra, 2, r)) return false;
+    if (I.truthy(r)) return true;
+    if (!rejected) return I.throw_type("'defineProperty' on proxy: trap returned falsish for property %s", I.inspect(I.key_value(k), 0).c_str());
+    *rejected = true;
+    return true;
+  }
+  if (as_obj(desc)->is_proxy) {  // read once, through its traps, into a plain object
+    if (!I.call(I.get_data(I.generics, I.intern_ascii("toDesc")), Value(), &desc, 1, desc)) return false;
+  }
+  Value cur;
+  std::uint8_t fl = 0;
+  int have = I.get_own(o, k, cur, &fl);
+  if (!have) fl = 0;
+  Value get, set, value, flag;
+  Object* d = as_obj(desc);
+  bool has_get = I.has_prop(d, I.key_atom(I.a_get)), has_set = I.has_prop(d, I.key_atom(I.a_set));
+  bool has_value = I.has_prop(d, I.key_atom(I.a_value));
+  struct {
+    Str* name;
+    std::uint8_t bit;
+  } attrs[] = {{I.a_enumerable, P_ENUM}, {I.a_configurable, P_CONFIG}, {I.a_writable, P_WRITABLE}};
+  std::uint8_t old = fl;
+  for (auto& at : attrs)
+    if (I.has_prop(d, I.key_atom(at.name))) {
+      if (!I.get(desc, at.name, flag)) return false;
+      fl = I.truthy(flag) ? fl | at.bit : fl & ~at.bit;
+    }
+  bool accessor = has_get || has_set;
+  if (accessor && (has_value || I.has_prop(d, I.key_atom(I.a_writable)))) return I.throw_type("Invalid property descriptor. Cannot both specify accessors and a value or writable attribute");
+  if (accessor) {
+    if (!I.get(desc, I.a_get, get) || !I.get(desc, I.a_set, set)) return false;
+    if ((has_get && !get.is_undefined() && !I.is_callable(get)) || (has_set && !set.is_undefined() && !I.is_callable(set)))
+      return I.throw_type("Getter or setter must be a function: %s", I.inspect(has_get && !I.is_callable(get) ? get : set, 1).c_str());
+  }
+  if (has_value && !I.get(desc, I.a_value, value)) return false;
+  // What the object refuses: a new property when it is not extensible, a change to a non-configurable one.
+  bool no = false;
+  if (!have) {
+    no = !o->extensible;
+  } else if (!(old & P_CONFIG)) {
+    bool was_acc = have == 2, to_acc = accessor || (was_acc && !has_value && !I.has_prop(d, I.key_atom(I.a_writable)));
+    if ((fl & P_CONFIG) || ((fl ^ old) & P_ENUM) || was_acc != to_acc) no = true;
+    else if (was_acc) {
+      Accessor* acc = static_cast<Accessor*>(cur.p);
+      no = (has_get && !I.strict_equals(get, acc->get)) || (has_set && !I.strict_equals(set, acc->set));
+    } else if (!(old & P_WRITABLE)) {
+      bool same = !has_value || (value.t == T_NUM && cur.t == T_NUM ? (value.n != value.n && cur.n != cur.n) || (value.n == cur.n && std::signbit(value.n) == std::signbit(cur.n))
+                                                                    : I.strict_equals(value, cur));
+      no = (fl & P_WRITABLE) || !same;
+    }
+  }
+  if (no) {
+    if (rejected) {
+      *rejected = true;
+      return true;
+    }
+    return I.throw_type("Cannot redefine property: %s", I.inspect(I.key_value(k), 0).c_str());
+  }
+  if (o->cls == C_ARRAY && !k.is_index && k.atom == I.a_length) {
+    Array* arr = static_cast<Array*>(o);
+    if (has_value && !I.set_array_length(arr, value)) return false;
+    if (!(fl & P_WRITABLE)) arr->frozen = arr->sealed = true, arr->extensible = false;  // a read-only length: approximated by freezing
+    return true;
+  }
+  if (accessor) {
+    Accessor* acc;
+    if (have == 2) {
+      acc = static_cast<Accessor*>(cur.p);
+    } else {
+      acc = new Accessor;
+      I.link(acc, G_ACC);
+    }
+    if (has_get) acc->get = get;
+    if (has_set) acc->set = set;
+    return I.define_own(o, k, mk(T_OBJ, acc), (fl & ~P_WRITABLE) | P_ACCESSOR);
+  }
+  if (!has_value && have == 1) value = cur;
+  if (have == 2 && !has_value && !I.has_prop(d, I.key_atom(I.a_writable))) return I.define_own(o, k, cur, fl | P_ACCESSOR);
+  return I.define_own(o, k, value, fl & ~P_ACCESSOR);
+}
+
+FN(object_defineProperty) {
+  StateImpl& I = *S.I;
+  Object* o = nullptr;
+  Key k;
+  TRY(obj_arg(I, a[0], o, "Object.defineProperty"));
+  TRY(I.to_key(a[1], k));
+  TRY(define_from_desc(I, o, k, a[2], nullptr));
+  return NRes::ret(a[0]);
+}
+
+static bool define_all(StateImpl& I, Object* o, Value props) {
+  if (props.t != T_OBJ) return I.throw_type("Property descriptors must be an object");
+  std::vector<Value> keys;
+  if (!I.own_keys(as_obj(props), keys, true, true, true)) return false;
+  for (Value kv : keys) {
+    Key k;
+    Value d;
+    if (!I.to_key(kv, k) || I.get_prop(props, k, d) < 0 || !define_from_desc(I, o, k, d, nullptr)) return false;
+  }
+  return true;
+}
+
+FN(object_defineProperties) {
+  StateImpl& I = *S.I;
+  Object* o = nullptr;
+  TRY(obj_arg(I, a[0], o, "Object.defineProperties"));
+  TRY(define_all(I, o, a[1]));
+  return NRes::ret(a[0]);
+}
+
+FN(object_create) {
+  StateImpl& I = *S.I;
+  if (a[0].t != T_OBJ && !a[0].is_null()) {
+    I.throw_type("Object prototype may only be an Object or null: %s", I.inspect(a[0], 1).c_str());
+    return NRes::err();
+  }
+  Object* o = I.new_object(a[0].t == T_OBJ ? as_obj(a[0]) : nullptr);
+  if (!a[1].is_undefined()) TRY(define_all(I, o, a[1]));
+  return NRes::ret(ov(o));
+}
+
+FN(object_getPrototypeOf) {
+  StateImpl& I = *S.I;
+  Object* o = a[0].t == T_OBJ ? nullptr : I.proto_of(a[0]);
+  if (a[0].is_nullish()) {
+    I.throw_type("Cannot convert undefined or null to object");
+    return NRes::err();
+  }
+  if (a[0].t == T_OBJ) TRY(I.get_proto(as_obj(a[0]), o));
+  return NRes::ret(o ? ov(o) : Value::null());
+}
+
+FN(object_setPrototypeOf) {
+  StateImpl& I = *S.I;
+  if (a[0].t == T_OBJ && as_obj(a[0])->is_proxy && (a[1].t == T_OBJ || a[1].is_null())) {
+    Value r, pv = a[1];
+    TRY(I.px_call(as_obj(a[0]), "pxSetProto", &pv, 1, r));
+    if (!I.truthy(r)) return S.error("TypeError", "'setPrototypeOf' on proxy: trap returned falsish");
+    return NRes::ret(a[0]);
+  }
+  if (a[0].t == T_OBJ) {
+    if (a[1].t == T_OBJ) {
+      for (Object* p = as_obj(a[1]); p && !p->is_proxy; p = p->proto)
+        if (p == as_obj(a[0])) {
+          I.throw_type("Cyclic __proto__ value");
+          return NRes::err();
+        }
+      as_obj(a[0])->proto = as_obj(a[1]);
+    } else if (a[1].is_null()) {
+      as_obj(a[0])->proto = nullptr;
+    }
+  }
+  return NRes::ret(a[0]);
+}
+
+FN(object_getOwnPropertyNames) {
+  StateImpl& I = *S.I;
+  Object* o;
+  TRY(I.to_object(a[0], o));
+  Array* r = I.new_array();
+  bool symbols = data != nullptr;
+  TRY(I.own_keys(o, r->elems, false, !symbols, symbols));
+  return NRes::ret(ov(r));
+}
+
+FN(object_getOwnPropertyDescriptor) {
+  StateImpl& I = *S.I;
+  Object* o;
+  Key k;
+  TRY(I.to_object(a[0], o));
+  TRY(I.to_key(a[1], k));
+  Value v;
+  std::uint8_t fl = 0;
+  int r = I.get_own(o, k, v, &fl);
+  if (r < 0) return NRes::err();
+  if (!r) return NRes::ret();
+  Object* d = I.new_object();
+  if (r == 2) {
+    I.add_prop(d, I.a_get, static_cast<Accessor*>(v.p)->get, P_ALL);
+    I.add_prop(d, I.a_set, static_cast<Accessor*>(v.p)->set, P_ALL);
+  } else {
+    I.add_prop(d, I.a_value, v, P_ALL);
+    I.add_prop(d, I.a_writable, Value::boolean(fl & P_WRITABLE), P_ALL);
+  }
+  I.add_prop(d, I.a_enumerable, Value::boolean(fl & P_ENUM), P_ALL);
+  I.add_prop(d, I.a_configurable, Value::boolean(fl & P_CONFIG), P_ALL);
+  return NRes::ret(ov(d));
+}
+
+// Object.freeze (data 3), seal (2), preventExtensions (1): array elements stay writable (they have no attributes).
+FN(object_freeze) {
+  StateImpl& I = *S.I;
+  if (a[0].t != T_OBJ) return NRes::ret(a[0]);
+  Object* o = as_obj(a[0]);
+  int level = static_cast<int>(reinterpret_cast<std::intptr_t>(data));
+  if (o->is_proxy) {
+    Value args[2] = {a[0], Value::number(level)}, r;
+    TRY(I.call(I.get_data(I.generics, I.intern_ascii("pxFreeze")), Value(), args, 2, r));
+    return NRes::ret(a[0]);
+  }
+  if (o->cls == C_FUNCTION && !static_cast<Function*>(o)->materialized) I.materialize(static_cast<Function*>(o));
+  o->extensible = false;
+  if (o->cls == C_ARRAY || o->cls == C_ARGUMENTS) {
+    if (level >= 2) static_cast<Array*>(o)->sealed = true;
+    if (level == 3) static_cast<Array*>(o)->frozen = true;
+  }
+  if (level >= 2)
+    for (Prop& p : o->props) {
+      p.flags &= ~P_CONFIG;
+      if (level == 3 && !(p.flags & P_ACCESSOR)) p.flags &= ~P_WRITABLE;
+    }
+  return NRes::ret(a[0]);
+}
+
+FN(object_isFrozen) {
+  int level = static_cast<int>(reinterpret_cast<std::intptr_t>(data));
+  if (a[0].t != T_OBJ) return NRes::ret(Value::boolean(level != 0));
+  Object* o = as_obj(a[0]);
+  if (o->is_proxy) {
+    StateImpl& I = *S.I;
+    Value args[2] = {a[0], Value::number(level)}, r;
+    TRY(I.call(I.get_data(I.generics, I.intern_ascii("pxIsFrozen")), Value(), args, 2, r));
+    return NRes::ret(r);
+  }
+  if (level == 0) return NRes::ret(Value::boolean(o->extensible));
+  bool r = !o->extensible;
+  if (o->cls == C_ARRAY || o->cls == C_ARGUMENTS) {
+    Array* arr = static_cast<Array*>(o);
+    bool any = false;
+    for (Value& e : arr->elems) any |= !e.is_uninit();
+    if (any && !(level == 3 ? arr->frozen : arr->sealed)) r = false;
+    if (level == 3 && o->cls == C_ARRAY && !arr->frozen) r = false;
+  }
+  for (Prop& p : o->props) {
+    if (p.flags & P_CONFIG) r = false;
+    if (level == 3 && !(p.flags & P_ACCESSOR) && (p.flags & P_WRITABLE)) r = false;
+  }
+  return NRes::ret(Value::boolean(r));
+}
+
+FN(object_is) {
+  StateImpl& I = *S.I;
+  Value x = a[0], y = a[1];
+  if (x.t == T_NUM && y.t == T_NUM) {
+    if (x.n != x.n && y.n != y.n) return NRes::ret(Value::boolean(true));
+    if (x.n == 0 && y.n == 0) return NRes::ret(Value::boolean(std::signbit(x.n) == std::signbit(y.n)));
+  }
+  return NRes::ret(Value::boolean(I.strict_equals(x, y)));
+}
+
+FN(object_hasOwnProperty) {
+  StateImpl& I = *S.I;
+  Object* o;
+  Key k;
+  TRY(I.to_key(a[0], k));
+  TRY(I.to_object(a.this_val, o));
+  Value own;
+  int have = I.get_own(o, k, own);
+  if (have < 0) return NRes::err();
+  return NRes::ret(Value::boolean(have != 0));
+}
+
+FN(object_hasOwn) {
+  StateImpl& I = *S.I;
+  Object* o;
+  Key k;
+  TRY(I.to_object(a[0], o));
+  TRY(I.to_key(a[1], k));
+  Value own;
+  int have = I.get_own(o, k, own);
+  if (have < 0) return NRes::err();
+  return NRes::ret(Value::boolean(have != 0));
+}
+
+FN(object_propertyIsEnumerable) {
+  StateImpl& I = *S.I;
+  Object* o;
+  Key k;
+  TRY(I.to_key(a[0], k));
+  TRY(I.to_object(a.this_val, o));
+  Value v;
+  std::uint8_t fl = 0;
+  int have = I.get_own(o, k, v, &fl);
+  if (have < 0) return NRes::err();
+  return NRes::ret(Value::boolean(have && (fl & P_ENUM)));
+}
+
+FN(object_isPrototypeOf) {
+  if (a[0].t != T_OBJ || a.this_val.t != T_OBJ) return NRes::ret(Value::boolean(false));
+  Object* p = nullptr;
+  TRY(S.I->get_proto(as_obj(a[0]), p));
+  while (p) {
+    if (p == as_obj(a.this_val)) return NRes::ret(Value::boolean(true));
+    TRY(S.I->get_proto(p, p));
+  }
+  return NRes::ret(Value::boolean(false));
+}
+
+FN(object_toString) {
+  StateImpl& I = *S.I;
+  const char* tag = "Object";
+  if (a.this_val.is_undefined()) tag = "Undefined";
+  else if (a.this_val.is_null()) tag = "Null";
+  else if (a.this_val.t == T_STR) tag = "String";
+  else if (a.this_val.t == T_NUM) tag = "Number";
+  else if (a.this_val.t == T_BOOL) tag = "Boolean";
+  else if (a.this_val.t == T_OBJ) {
+    switch (as_obj(a.this_val)->cls) {
+      case C_ARRAY: tag = "Array"; break;
+      case C_PROXY: {
+        bool arr = false;
+        TRY(I.is_array_deep(a.this_val, arr));
+        if (arr) tag = "Array";
+        break;
+      }
+      case C_ARGUMENTS: tag = "Arguments"; break;
+      case C_FUNCTION: tag = "Function"; break;
+      case C_ERROR: tag = "Error"; break;
+      case C_DATE: tag = "Date"; break;
+      case C_REGEXP: tag = "RegExp"; break;
+      case C_BOOLEAN: tag = "Boolean"; break;
+      case C_NUMBER: tag = "Number"; break;
+      case C_STRING: tag = "String"; break;
+      default: break;
+    }
+  }
+  if (a.this_val.t == T_OBJ || a.this_val.t == T_SYM) {
+    Value t;
+    TRY(I.get(a.this_val, I.sym_toStringTag, t));
+    if (t.t == T_STR) return NRes::ret(sv(I.new_str(u"[object " + as_str(t)->s + u"]")));
+  }
+  return NRes::ret(str_of(I, std::string("[object ") + tag + "]"));
+}
+
+FN(object_valueOf) {
+  StateImpl& I = *S.I;
+  Object* o;
+  TRY(I.to_object(a.this_val, o));
+  return NRes::ret(ov(o));
+}
+
+FN(object_proto_get) {
+  StateImpl& I = *S.I;
+  Object* o = a.this_val.t == T_OBJ ? nullptr : I.proto_of(a.this_val);
+  if (a.this_val.t == T_OBJ) TRY(I.get_proto(as_obj(a.this_val), o));
+  return NRes::ret(o ? ov(o) : Value::null());
+}
+
+FN(object_proto_set) {
+  if (a.this_val.t == T_OBJ && as_obj(a.this_val)->is_proxy && (a[0].t == T_OBJ || a[0].is_null())) {
+    Value r, pv = a[0];
+    TRY(S.I->px_call(as_obj(a.this_val), "pxSetProto", &pv, 1, r));
+    if (!S.I->truthy(r)) return S.error("TypeError", "'setPrototypeOf' on proxy: trap returned falsish");
+    return NRes::ret();
+  }
+  if (a.this_val.t == T_OBJ && (a[0].t == T_OBJ || a[0].is_null())) {
+    for (Object* p = a[0].t == T_OBJ ? as_obj(a[0]) : nullptr; p && !p->is_proxy; p = p->proto)
+      if (p == as_obj(a.this_val)) return S.error("TypeError", "Cyclic __proto__ value");
+    as_obj(a.this_val)->proto = a[0].t == T_OBJ ? as_obj(a[0]) : nullptr;
+  }
+  return NRes::ret();
+}
+
+// ---- Function ----
+
+// Only reached when `call` / `apply` is itself called in an unusual way (do_call handles the ordinary calls in place).
+NRes fn_call(State& S, const CallArgs& a, void*) {
+  Value r;
+  if (!S.I->call(a.this_val, a[0], a.argc > 1 ? a.argv + 1 : nullptr, a.argc > 1 ? a.argc - 1 : 0, r)) return NRes::err();
+  return NRes::ret(r);
+}
+
+NRes fn_apply(State& S, const CallArgs& a, void*) {
+  StateImpl& I = *S.I;
+  std::vector<Value> items;
+  if (!a[1].is_nullish() && !I.iterate(a[1], items)) return NRes::err();
+  Value r;
+  if (!I.call(a.this_val, a[0], items.data(), static_cast<int>(items.size()), r)) return NRes::err();
+  return NRes::ret(r);
+}
+
+FN(function_bind) {
+  StateImpl& I = *S.I;
+  if (!I.is_callable(a.this_val)) return S.error("TypeError", "Bind must be called on a function");
+  Function* target = static_cast<Function*>(as_obj(a.this_val));
+  Function* f = I.new_function(F_BOUND);
+  f->target = target;
+  f->bound_this = a[0];
+  for (int i = 1; i < a.argc; i++) f->bound_args.push_back(a.argv[i]);
+  f->length = std::max(0, target->length - std::max(0, a.argc - 1));
+  f->name = I.new_str(u"bound " + (target->name ? target->name->s : std::u16string()));
+  return NRes::ret(ov(f));
+}
+
+FN(function_toString) {
+  StateImpl& I = *S.I;
+  if (!I.is_callable(a.this_val)) return S.error("TypeError", "Function.prototype.toString requires that 'this' be a Function");
+  Function* f = static_cast<Function*>(as_obj(a.this_val));
+  if (f->code && f->code->source && f->code->src_pos >= 0)
+    return NRes::ret(str_of(I, f->code->source->substr(f->code->src_pos, f->code->src_end - f->code->src_pos)));
+  // Without source text (natives, bound functions) only a name that is an identifier is shown.
+  std::string name = f->name ? utf16_to_utf8(f->name->s) : std::string();
+  bool ident = !name.empty();
+  for (char c : name) ident = ident && (std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$');
+  return NRes::ret(str_of(I, "function " + (ident ? name : std::string()) + "() { [native code] }"));
+}
+
+// Runs SRC as a script for `eval` and `Function`.
+static bool run_source(StateImpl& I, const std::string& src, const char* filename, Value& out) {
+  FuncProto* p = I.compile(src, filename);
+  if (!p) return false;
+  return I.call(ov(I.new_closure(p)), ov(I.global), nullptr, 0, out);
+}
+
+FN(function_ctor) {
+  StateImpl& I = *S.I;
+  std::string params, body;
+  for (int i = 0; i < a.argc; i++) {
+    std::string s;
+    TRY(S.to_string(a.argv[i], &s));
+    if (i == a.argc - 1) {
+      body = s;
+    } else {
+      if (!params.empty()) params += ",";
+      params += s;
+    }
+  }
+  Value r;
+  TRY(run_source(I, "(function anonymous(" + params + "\n) {\n" + body + "\n})", "<Function>", r));
+  return NRes::ret(r);
+}
+
+// Indirect eval: the code runs against the global object, not the caller's scope.
+FN(global_eval) {
+  StateImpl& I = *S.I;
+  if (a[0].t != T_STR) return NRes::ret(a[0]);
+  Value r;
+  TRY(run_source(I, utf16_to_utf8(as_str(a[0])->s), "<eval>", r));
+  return NRes::ret(r);
+}
+
+FN(function_proto_fn) { return NRes::ret(); }
+
+// ---- Array ----
+
+// An array whose elements are all plain data in `elems`: what the native array methods work on directly.
+static bool plain_array(Value v) {
+  if (v.t != T_OBJ || as_obj(v)->cls != C_ARRAY) return false;
+  Array* a = static_cast<Array*>(as_obj(v));
+  return !a->sparse && !a->frozen && a->extensible;
+}
+
+// The same method written in JavaScript over `length` and indexed properties (the prelude's generics), for other receivers.
+static NRes generic(State& S, const CallArgs& a, const char* name) {
+  StateImpl& I = *S.I;
+  Value f = I.get_data(I.generics, I.intern_ascii(name)), r;
+  if (!I.call(f, a.this_val, a.argv, a.argc, r)) return NRes::err();
+  return NRes::ret(r);
+}
+
+static Array* arr_this(StateImpl& I, const CallArgs& a, const char* method) {
+  if (a.this_val.t == T_OBJ && (as_obj(a.this_val)->cls == C_ARRAY || as_obj(a.this_val)->cls == C_ARGUMENTS)) return static_cast<Array*>(as_obj(a.this_val));
+  I.throw_type("Array.prototype.%s called on %s, which is not an array", method, I.inspect(a.this_val, 1).c_str());
+  return nullptr;
+}
+
+FN(array_ctor) {
+  StateImpl& I = *S.I;
+  Array* r = I.new_array();
+  r->proto = proto_for(I, a, I.array_proto);
+  if (a.argc == 1 && a.argv[0].t == T_NUM) {
+    TRY(I.set_array_length(r, a.argv[0]));
+  } else {
+    r->elems.assign(a.argv, a.argv + a.argc);
+  }
+  return NRes::ret(ov(r));
+}
+
+FN(array_isArray) {
+  bool arr = false;
+  TRY(S.I->is_array_deep(a[0], arr));
+  return NRes::ret(Value::boolean(arr));
+}
+
+FN(array_of) {
+  Array* r = S.I->new_array();
+  r->elems.assign(a.argv, a.argv + a.argc);
+  return NRes::ret(ov(r));
+}
+
+FN(array_push) {
+  if (!plain_array(a.this_val)) return generic(S, a, "push");
+  Array* t = static_cast<Array*>(as_obj(a.this_val));
+  t->elems.insert(t->elems.end(), a.argv, a.argv + a.argc);
+  return NRes::ret(Value::number(static_cast<double>(t->elems.size())));
+}
+
+FN(array_pop) {
+  if (!plain_array(a.this_val)) return generic(S, a, "pop");
+  Array* t = static_cast<Array*>(as_obj(a.this_val));
+  if (t->elems.empty()) return NRes::ret();
+  Value v = t->elems.back();
+  t->elems.pop_back();
+  return NRes::ret(v.is_uninit() ? Value() : v);
+}
+
+FN(array_shift) {
+  if (!plain_array(a.this_val)) return generic(S, a, "shift");
+  Array* t = static_cast<Array*>(as_obj(a.this_val));
+  if (t->elems.empty()) return NRes::ret();
+  Value v = t->elems.front();
+  t->elems.erase(t->elems.begin());
+  return NRes::ret(v.is_uninit() ? Value() : v);
+}
+
+FN(array_unshift) {
+  if (!plain_array(a.this_val)) return generic(S, a, "unshift");
+  Array* t = static_cast<Array*>(as_obj(a.this_val));
+  t->elems.insert(t->elems.begin(), a.argv, a.argv + a.argc);
+  return NRes::ret(Value::number(static_cast<double>(t->elems.size())));
+}
+
+FN(array_slice) {
+  StateImpl& I = *S.I;
+  Array* r = I.new_array();
+  if (plain_array(a.this_val)) {
+    Array* t = static_cast<Array*>(as_obj(a.this_val));
+    double len = static_cast<double>(t->elems.size()), b, e;
+    TRY(rel_arg(I, a[0], len, 0, b));
+    TRY(rel_arg(I, a[1], len, len, e));
+    if (b < e) r->elems.assign(t->elems.begin() + static_cast<std::size_t>(b), t->elems.begin() + static_cast<std::size_t>(e));
+    return NRes::ret(ov(r));
+  }
+  // An array-like: its `length` and indexed properties.
+  Object* o;
+  TRY(I.to_object(a.this_val, o));
+  Value lv;
+  double len, b, e;
+  TRY(I.get(ov(o), I.a_length, lv));
+  TRY(I.to_integer(lv, len));
+  if (len < 0) len = 0;
+  TRY(rel_arg(I, a[0], len, 0, b));
+  TRY(rel_arg(I, a[1], len, len, e));
+  for (double i = b; i < e; i++) {
+    Value v;
+    int have = I.get_prop(ov(o), I.key_index(static_cast<std::uint32_t>(i)), v);
+    TRY(have >= 0);
+    r->elems.push_back(have ? v : Value::uninit());
+  }
+  return NRes::ret(ov(r));
+}
+
+FN(array_splice) {
+  StateImpl& I = *S.I;
+  if (!plain_array(a.this_val)) return generic(S, a, "splice");
+  Array* t = static_cast<Array*>(as_obj(a.this_val));
+  double len = static_cast<double>(t->elems.size()), b, n;
+  TRY(rel_arg(I, a[0], len, 0, b));
+  if (a.argc == 0) {
+    n = 0;
+  } else if (a.argc == 1) {
+    n = len - b;
+  } else {
+    TRY(I.to_integer(a[1], n));
+    n = std::max(0.0, std::min(n, len - b));
+  }
+  Array* r = I.new_array();
+  auto first = t->elems.begin() + static_cast<std::size_t>(b);
+  r->elems.assign(first, first + static_cast<std::size_t>(n));
+  t->elems.erase(first, first + static_cast<std::size_t>(n));
+  if (a.argc > 2) t->elems.insert(t->elems.begin() + static_cast<std::size_t>(b), a.argv + 2, a.argv + a.argc);
+  return NRes::ret(ov(r));
+}
+
+FN(array_concat) {
+  StateImpl& I = *S.I;
+  Array* r = I.new_array();
+  auto add = [&](Value v) {
+    if (I.is_array(v)) {
+      Array* s = static_cast<Array*>(as_obj(v));
+      r->elems.insert(r->elems.end(), s->elems.begin(), s->elems.end());
+    } else {
+      r->elems.push_back(v);
+    }
+  };
+  add(a.this_val);
+  for (int i = 0; i < a.argc; i++) add(a.argv[i]);
+  return NRes::ret(ov(r));
+}
+
+FN(array_join) {
+  StateImpl& I = *S.I;
+  if (!plain_array(a.this_val)) return generic(S, a, "join");
+  Array* t = static_cast<Array*>(as_obj(a.this_val));
+  std::u16string sep = u",", r;
+  if (!a[0].is_undefined()) {
+    Str* s;
+    TRY(I.to_str(a[0], s));
+    sep = s->s;
+  }
+  for (std::size_t i = 0; i < t->elems.size(); i++) {
+    if (i) r += sep;
+    Value v = t->elems[i];
+    if (v.is_uninit() || v.is_nullish()) continue;
+    Str* s;
+    TRY(I.to_str(v, s));
+    r += s->s;
+  }
+  return NRes::ret(sv(I.new_str(std::move(r))));
+}
+
+FN(array_reverse) {
+  if (!plain_array(a.this_val)) return generic(S, a, "reverse");
+  Array* t = static_cast<Array*>(as_obj(a.this_val));
+  std::reverse(t->elems.begin(), t->elems.end());
+  return NRes::ret(a.this_val);
+}
+
+// indexOf (0), lastIndexOf (1), includes (2).
+FN(array_indexOf) {
+  StateImpl& I = *S.I;
+  int what = static_cast<int>(reinterpret_cast<std::intptr_t>(data));
+  if (!plain_array(a.this_val)) return generic(S, a, what == 0 ? "indexOf" : what == 1 ? "lastIndexOf" : "includes");
+  Array* t = static_cast<Array*>(as_obj(a.this_val));
+  double len = static_cast<double>(t->elems.size()), from;
+  if (what == 1) {
+    if (a.argc > 1) {
+      TRY(I.to_integer(a[1], from));
+      from = from < 0 ? len + from : std::min(from, len - 1);
+    } else {
+      from = len - 1;
+    }
+    for (double i = from; i >= 0; i--) {
+      Value e = t->elems[static_cast<std::size_t>(i)];
+      if (!e.is_uninit() && I.strict_equals(e, a[0])) return NRes::ret(Value::number(i));
+    }
+    return NRes::ret(Value::number(-1));
+  }
+  TRY(rel_arg(I, a[1], len, 0, from));
+  for (std::size_t i = static_cast<std::size_t>(from); i < t->elems.size(); i++) {
+    Value e = t->elems[i];
+    if (what == 2) {
+      if (I.same_value_zero(e.is_uninit() ? Value() : e, a[0])) return NRes::ret(Value::boolean(true));
+    } else if (!e.is_uninit() && I.strict_equals(e, a[0])) {
+      return NRes::ret(Value::number(static_cast<double>(i)));
+    }
+  }
+  return NRes::ret(what == 2 ? Value::boolean(false) : Value::number(-1));
+}
+
+FN(array_fill) {
+  StateImpl& I = *S.I;
+  if (!plain_array(a.this_val)) return generic(S, a, "fill");
+  Array* t = static_cast<Array*>(as_obj(a.this_val));
+  double len = static_cast<double>(t->elems.size()), b, e;
+  TRY(rel_arg(I, a[1], len, 0, b));
+  TRY(rel_arg(I, a[2], len, len, e));
+  for (double i = b; i < e; i++) t->elems[static_cast<std::size_t>(i)] = a[0];
+  return NRes::ret(a.this_val);
+}
+
+FN(array_at) {
+  StateImpl& I = *S.I;
+  if (!plain_array(a.this_val)) return generic(S, a, "at");
+  Array* t = static_cast<Array*>(as_obj(a.this_val));
+  double i;
+  TRY(I.to_integer(a[0], i));
+  if (i < 0) i += static_cast<double>(t->elems.size());
+  if (i < 0 || i >= static_cast<double>(t->elems.size())) return NRes::ret();
+  Value v = t->elems[static_cast<std::size_t>(i)];
+  return NRes::ret(v.is_uninit() ? Value() : v);
+}
+
+FN(array_iter) {
+  StateImpl& I = *S.I;
+  if (a.this_val.t == T_OBJ && as_obj(a.this_val)->cls != C_ARRAY && as_obj(a.this_val)->cls != C_ARGUMENTS) {
+    // An array-like that is not an array (a proxy of one, say): walked through its properties by the prelude.
+    Value args[2] = {a.this_val, Value::number(static_cast<double>(reinterpret_cast<std::intptr_t>(data)))}, r;
+    TRY(I.call(I.get_data(I.generics, I.intern_ascii("arrayIter")), Value(), args, 2, r));
+    return NRes::ret(r);
+  }
+  Array* t = arr_this(I, a, "values");
+  TRY(t);
+  return NRes::ret(ov(I.new_iter(IT_ARRAY, static_cast<IterWhat>(reinterpret_cast<std::intptr_t>(data)), a.this_val)));
+}
+
+// ---- iterators ----
+
+FN(iter_next_fn) {
+  StateImpl& I = *S.I;
+  if (a.this_val.t != T_OBJ || as_obj(a.this_val)->cls != C_ITER) return S.error("TypeError", "next called on a value that is not a built-in iterator");
+  Value v;
+  bool done;
+  I.iter_step(static_cast<IterObj*>(as_obj(a.this_val)), v, done);
+  Object* r = I.new_object();
+  I.add_prop(r, I.a_value, v, P_ALL);
+  I.add_prop(r, I.a_done, Value::boolean(done), P_ALL);
+  return NRes::ret(ov(r));
+}
+
+FN(return_this) { return NRes::ret(a.this_val); }
+
+// ---- errors ----
+
+FN(error_ctor) {
+  StateImpl& I = *S.I;
+  Object* e = I.new_error(proto_for(I, a, static_cast<Object*>(data)), nullptr);
+  int pin = S.pin(ov(e));
+  std::string header;
+  bool ok = true;
+  if (!a[0].is_undefined()) {
+    Str* m;
+    ok = I.to_str(a[0], m);
+    if (ok) I.add_prop(e, I.a_message, sv(m), P_WRITABLE | P_CONFIG);
+  }
+  if (ok && a[1].t == T_OBJ && I.has_prop(as_obj(a[1]), I.key_atom(I.a_cause))) {
+    Value c;
+    ok = I.get(a[1], I.a_cause, c);
+    if (ok) I.add_prop(e, I.a_cause, c, P_WRITABLE | P_CONFIG);
+  }
+  Value name;
+  ok = ok && I.get(ov(e), I.a_name, name);
+  S.unpin(pin);
+  TRY(ok);
+  if (name.t == T_STR) header = utf16_to_utf8(as_str(name)->s);
+  Value msg = I.get_data(e, I.a_message);
+  if (msg.t == T_STR && !as_str(msg)->s.empty()) header += ": " + utf16_to_utf8(as_str(msg)->s);
+  I.add_prop(e, I.a_stack, str_of(I, header + I.stack_trace()), P_WRITABLE | P_CONFIG);
+  return NRes::ret(ov(e));
+}
+
+FN(error_isError) { return NRes::ret(Value::boolean(a[0].t == T_OBJ && as_obj(a[0])->cls == C_ERROR)); }
+
+FN(error_toString) {
+  StateImpl& I = *S.I;
+  if (a.this_val.t != T_OBJ) return S.error("TypeError", "Error.prototype.toString called on a non-object");
+  Value name, msg;
+  Str *n = nullptr, *m = I.a_empty;
+  TRY(I.get(a.this_val, I.a_name, name));
+  TRY(I.get(a.this_val, I.a_message, msg));
+  if (name.is_undefined()) n = I.intern_ascii("Error");
+  else TRY(I.to_str(name, n));
+  if (!msg.is_undefined()) TRY(I.to_str(msg, m));
+  if (n->s.empty()) return NRes::ret(sv(m));
+  if (m->s.empty()) return NRes::ret(sv(n));
+  return NRes::ret(sv(I.new_str(n->s + u": " + m->s)));
+}
+
+// ---- Map and Set ----
+
+static Value map_key(Value k) { return k.t == T_NUM && k.n == 0 ? Value::number(0) : k; }
+
+static int map_find(StateImpl& I, MapObj* m, Value k) {
+  auto range = m->index.equal_range(hash_value(k));
+  for (auto it = range.first; it != range.second; ++it)
+    if (I.same_value_zero(m->entries[it->second].k, k)) return static_cast<int>(it->second);
+  return -1;
+}
+
+static void map_put(StateImpl& I, MapObj* m, Value k, Value v) {
+  k = map_key(k);
+  int at = map_find(I, m, k);
+  if (at >= 0) {
+    m->entries[at].v = v;
+    return;
+  }
+  m->index.emplace(hash_value(k), static_cast<std::uint32_t>(m->entries.size()));
+  m->entries.push_back(MapObj::Entry{k, v});
+  m->live++;
+}
+
+static MapObj* map_this(StateImpl& I, const CallArgs& a, Class c) {
+  if (a.this_val.t == T_OBJ && as_obj(a.this_val)->cls == c) return static_cast<MapObj*>(as_obj(a.this_val));
+  I.throw_type("Method %s.prototype called on incompatible receiver %s", c == C_MAP ? "Map" : "Set", I.inspect(a.this_val, 1).c_str());
+  return nullptr;
+}
+
+// Map (data null) and Set (data non-null).
+FN(map_ctor) {
+  StateImpl& I = *S.I;
+  bool is_set = data != nullptr;
+  if (!a.is_construct()) return S.error("TypeError", is_set ? "Constructor Set requires 'new'" : "Constructor Map requires 'new'");
+  MapObj* m = new MapObj;
+  m->cls = is_set ? C_SET : C_MAP;
+  m->proto = proto_for(I, a, is_set ? I.set_proto : I.map_proto);
+  I.link(m, G_OBJ);
+  if (!a[0].is_nullish()) {
+    int pin = S.pin(ov(m));
+    std::vector<Value> items;
+    bool ok = I.iterate(a[0], items);
+    for (std::size_t i = 0; ok && i < items.size(); i++) {
+      if (is_set) {
+        map_put(I, m, items[i], Value());
+        continue;
+      }
+      Value k, v;
+      ok = items[i].t == T_OBJ ? I.get_prop(items[i], I.key_index(0), k) >= 0 && I.get_prop(items[i], I.key_index(1), v) >= 0
+                               : I.throw_type("Iterator value %s is not an entry object", I.inspect(items[i], 1).c_str());
+      if (ok) map_put(I, m, k, v);
+    }
+    S.unpin(pin);
+    TRY(ok);
+  }
+  return NRes::ret(ov(m));
+}
+
+#define MAP_THIS(c)                 \
+  StateImpl& I = *S.I;              \
+  MapObj* m = map_this(I, a, c);    \
+  TRY(m)
+
+FN(map_get) {
+  MAP_THIS(C_MAP);
+  int at = map_find(I, m, map_key(a[0]));
+  return NRes::ret(at >= 0 ? m->entries[at].v : Value());
+}
+
+FN(map_set) {
+  MAP_THIS(C_MAP);
+  map_put(I, m, a[0], a[1]);
+  return NRes::ret(a.this_val);
+}
+
+FN(set_add) {
+  MAP_THIS(C_SET);
+  map_put(I, m, a[0], Value());
+  return NRes::ret(a.this_val);
+}
+
+FN(map_has) {
+  MAP_THIS(data ? C_SET : C_MAP);
+  return NRes::ret(Value::boolean(map_find(I, m, map_key(a[0])) >= 0));
+}
+
+FN(map_delete) {
+  MAP_THIS(data ? C_SET : C_MAP);
+  Value k = map_key(a[0]);
+  int at = map_find(I, m, k);
+  if (at < 0) return NRes::ret(Value::boolean(false));
+  auto range = m->index.equal_range(hash_value(k));
+  for (auto it = range.first; it != range.second; ++it)
+    if (static_cast<int>(it->second) == at) {
+      m->index.erase(it);
+      break;
+    }
+  m->entries[at].k = Value::uninit();  // iterators in flight skip it
+  m->entries[at].v = Value();
+  m->live--;
+  return NRes::ret(Value::boolean(true));
+}
+
+FN(map_clear) {
+  MAP_THIS(data ? C_SET : C_MAP);
+  for (auto& e : m->entries) {
+    e.k = Value::uninit();
+    e.v = Value();
+  }
+  m->index.clear();
+  m->live = 0;
+  return NRes::ret();
+}
+
+FN(map_size) {
+  MAP_THIS(data ? C_SET : C_MAP);
+  return NRes::ret(Value::number(static_cast<double>(m->live)));
+}
+
+// data: the IterWhat, plus 8 for a Set.
+FN(map_iter) {
+  std::intptr_t d = reinterpret_cast<std::intptr_t>(data);
+  MAP_THIS(d & 8 ? C_SET : C_MAP);
+  return NRes::ret(ov(I.new_iter(IT_MAP, static_cast<IterWhat>(d & 7), a.this_val)));
+}
+
+// ---- globals ----
+
+FN(console_log) {
+  StateImpl& I = *S.I;
+  std::string line;
+  for (int i = 0; i < a.argc; i++) {
+    if (i) line += " ";
+    line += I.inspect(a.argv[i], 0);
+  }
+  line += "\n";
+  (data ? S.err : S.out)(line);
+  return NRes::ret();
+}
+
+FN(symbol_ctor) {
+  StateImpl& I = *S.I;
+  if (a.is_construct()) return S.error("TypeError", "Symbol is not a constructor");
+  Str* d = nullptr;
+  if (!a[0].is_undefined()) TRY(I.to_str(a[0], d));
+  return NRes::ret(mk(T_SYM, I.new_symbol(d)));
+}
+
+// An async generator's next (0), throw (1), return (2): the request is queued and its promise returned.
+FN(agen_method) {
+  StateImpl& I = *S.I;
+  Value cap;
+  TRY(I.call(I.get_data(I.generics, I.intern_ascii("promiseCap")), Value(), nullptr, 0, cap));
+  Array* c = static_cast<Array*>(as_obj(cap));
+  if (a.this_val.t != T_OBJ || as_obj(a.this_val)->cls != C_GENERATOR || !static_cast<GenObj*>(as_obj(a.this_val))->agen) {
+    I.throw_type("AsyncGenerator method called on incompatible receiver %s", I.inspect(a.this_val, 1).c_str());
+    Value e = I.exc, ignored;
+    I.has_exc = false;
+    TRY(I.call(c->elems[2], Value(), &e, 1, ignored));
+    return NRes::ret(c->elems[0]);
+  }
+  GenObj* g = static_cast<GenObj*>(as_obj(a.this_val));
+  g->queue.push_back(GenObj::Request{static_cast<int>(reinterpret_cast<std::intptr_t>(data)), a[0], c->elems[1], c->elems[2]});
+  TRY(I.agen_drain(g));
+  return NRes::ret(c->elems[0]);
+}
+
+// The prelude's `enqueue(function)`: a promise job.
+FN(prelude_enqueue) {
+  S.I->jobs.push_back(a[0]);
+  return NRes::ret();
+}
+
+// The prelude's `def(object, name, function)`: a writable, configurable, non-enumerable method.
+FN(prelude_def) {
+  StateImpl& I = *S.I;
+  Key k;
+  TRY(I.to_key(a[1], k));
+  if (I.is_callable(a[2])) {
+    Function* f = static_cast<Function*>(as_obj(a[2]));
+    if (f->fkind == F_NORMAL && !f->materialized) f->fkind = F_METHOD;
+  }
+  TRY(I.define_own(as_obj(a[0]), k, a[2], P_WRITABLE | P_CONFIG));
+  return NRes::ret();
+}
+
+// Built-ins that call back into JavaScript are written in JavaScript: their callbacks are ordinary frames, not nested runs.
+static const char kPrelude[] = R"JS((function (def, G, enqueue) {
+  'use strict';
+  var AP = Array.prototype;
+  function toObj(x) { if (x === undefined || x === null) throw new TypeError('Array.prototype method called on null or undefined'); return Object(x); }
+  function toLen(x) { x = Math.trunc(Number(x)); return x > 0 ? (x < 9007199254740991 ? x : 9007199254740991) : 0; }
+  function rel(x, n, d) { if (x === undefined) return d; x = Math.trunc(Number(x)) || 0; return x < 0 ? (n + x > 0 ? n + x : 0) : (x < n ? x : n); }
+  // The array methods over `length` and indexed properties, for receivers the native ones do not take (array-likes,
+  // arrays with accessor elements or frozen ones).
+  G.push = function () {
+    var o = toObj(this), n = toLen(o.length);
+    if (n + arguments.length > 9007199254740991) throw new TypeError('Pushing ' + arguments.length + ' elements on an array-like of length ' + n + ' is disallowed');
+    for (var i = 0; i < arguments.length; i++) o[n++] = arguments[i];
+    o.length = n;
+    return n;
+  };
+  G.pop = function () {
+    var o = toObj(this), n = toLen(o.length);
+    if (n === 0) { o.length = 0; return undefined; }
+    var v = o[n - 1];
+    delete o[n - 1];
+    o.length = n - 1;
+    return v;
+  };
+  G.shift = function () {
+    var o = toObj(this), n = toLen(o.length);
+    if (n === 0) { o.length = 0; return undefined; }
+    var v = o[0];
+    for (var i = 1; i < n; i++) { if (i in o) o[i - 1] = o[i]; else delete o[i - 1]; }
+    delete o[n - 1];
+    o.length = n - 1;
+    return v;
+  };
+  G.unshift = function () {
+    var o = toObj(this), n = toLen(o.length), c = arguments.length;
+    if (c > 0) {
+      if (n + c > 9007199254740991) throw new TypeError('Invalid array length');
+      for (var i = n; i > 0; i--) { if ((i - 1) in o) o[i + c - 1] = o[i - 1]; else delete o[i + c - 1]; }
+      for (var j = 0; j < c; j++) o[j] = arguments[j];
+    }
+    o.length = n + c;
+    return n + c;
+  };
+  G.reverse = function () {
+    var o = toObj(this), n = toLen(o.length);
+    for (var lo = 0, hi = n - 1; lo < hi; lo++, hi--) {
+      var hasLo = lo in o, hasHi = hi in o, a = o[lo], b = o[hi];
+      if (hasHi) o[lo] = b; else delete o[lo];
+      if (hasLo) o[hi] = a; else delete o[hi];
+    }
+    return o;
+  };
+  G.indexOf = function (x, from) {
+    var o = toObj(this), n = toLen(o.length);
+    if (n === 0) return -1;
+    for (var i = rel(from, n, 0); i < n; i++) if (i in o && o[i] === x) return i;
+    return -1;
+  };
+  G.lastIndexOf = function (x, from) {
+    var o = toObj(this), n = toLen(o.length);
+    if (n === 0) return -1;
+    var i = arguments.length > 1 ? Math.trunc(Number(from)) || 0 : n - 1;
+    i = i < 0 ? n + i : (i < n - 1 ? i : n - 1);
+    for (; i >= 0; i--) if (i in o && o[i] === x) return i;
+    return -1;
+  };
+  G.includes = function (x, from) {
+    var o = toObj(this), n = toLen(o.length);
+    if (n === 0) return false;
+    for (var i = rel(from, n, 0); i < n; i++) { var v = o[i]; if (v === x || (v !== v && x !== x)) return true; }
+    return false;
+  };
+  G.join = function (sep) {
+    var o = toObj(this), n = toLen(o.length), r = '';
+    sep = sep === undefined ? ',' : String(sep);
+    for (var i = 0; i < n; i++) { var v = o[i]; if (i) r += sep; if (v !== undefined && v !== null) r += String(v); }
+    return r;
+  };
+  G.fill = function (v, start, end) {
+    var o = toObj(this), n = toLen(o.length), e = rel(end, n, n);
+    for (var i = rel(start, n, 0); i < e; i++) o[i] = v;
+    return o;
+  };
+  G.at = function (i) {
+    var o = toObj(this), n = toLen(o.length);
+    i = Math.trunc(Number(i)) || 0;
+    if (i < 0) i += n;
+    return i < 0 || i >= n ? undefined : o[i];
+  };
+  G.splice = function (start, count) {
+    var o = toObj(this), n = toLen(o.length), s = rel(start, n, 0), items = arguments.length > 2 ? arguments.length - 2 : 0, i;
+    var del = arguments.length === 0 ? 0 : arguments.length === 1 ? n - s : Math.min(Math.max(Math.trunc(Number(count)) || 0, 0), n - s);
+    if (n + items - del > 9007199254740991) throw new TypeError('Invalid array length');
+    var removed = new Array(del);
+    for (i = 0; i < del; i++) if ((s + i) in o) removed[i] = o[s + i];
+    if (items < del) {
+      for (i = s; i < n - del; i++) { if ((i + del) in o) o[i + items] = o[i + del]; else delete o[i + items]; }
+      for (i = n; i > n - del + items; i--) delete o[i - 1];
+    } else if (items > del) {
+      for (i = n - del; i > s; i--) { if ((i + del - 1) in o) o[i + items - 1] = o[i + del - 1]; else delete o[i + items - 1]; }
+    }
+    for (i = 0; i < items; i++) o[s + i] = arguments[i + 2];
+    o.length = n - del + items;
+    return removed;
+  };
+  def(AP, 'copyWithin', function copyWithin(target, start, end) {
+    var o = toObj(this), n = toLen(o.length), to = rel(target, n, 0), from = rel(start, n, 0), fin = rel(end, n, n);
+    var count = Math.min(fin - from, n - to), dir = 1;
+    if (from < to && to < from + count) { dir = -1; from += count - 1; to += count - 1; }
+    for (; count > 0; count--, from += dir, to += dir) { if (from in o) o[to] = o[from]; else delete o[to]; }
+    return o;
+  });
+  def(AP, 'toReversed', function toReversed() { var r = AP.slice.call(this); for (var i = 0; i < r.length; i++) if (!(i in r)) r[i] = undefined; return r.reverse(); });
+  def(AP, 'toSorted', function toSorted(cmp) { if (cmp !== undefined) callable(cmp); var r = AP.slice.call(this); for (var i = 0; i < r.length; i++) if (!(i in r)) r[i] = undefined; return r.sort(cmp); });
+  def(AP, 'toSpliced', function toSpliced() { var r = AP.slice.call(this); for (var i = 0; i < r.length; i++) if (!(i in r)) r[i] = undefined; AP.splice.apply(r, arguments); return r; });
+  def(AP, 'with', function (index, value) {
+    var o = toObj(this), n = toLen(o.length), i = Math.trunc(Number(index)) || 0;
+    if (i < 0) i += n;
+    if (i < 0 || i >= n) throw new RangeError('Invalid index : ' + index);
+    var r = new Array(n);
+    for (var k = 0; k < n; k++) r[k] = k === i ? value : o[k];
+    return r;
+  });
+  def(Object, 'groupBy', function groupBy(items, f) {
+    callable(f);
+    var r = Object.create(null), i = 0;
+    for (var v of items) { var k = f(v, i++); if (typeof k !== 'symbol') k = String(k); if (!(k in r)) r[k] = []; r[k].push(v); }
+    return r;
+  });
+  function callable(f) { if (typeof f !== 'function') throw new TypeError(String(f) + ' is not a function'); }
+  def(AP, 'forEach', function forEach(f, t) {
+    var o = toObj(this);
+    callable(f);
+    for (var i = 0; i < o.length; i++) if (i in o) f.call(t, o[i], i, o);
+  });
+  def(AP, 'map', function map(f, t) {
+    var o = toObj(this);
+    callable(f);
+    var n = o.length, r = new Array(n);
+    for (var i = 0; i < n; i++) if (i in o) r[i] = f.call(t, o[i], i, o);
+    return r;
+  });
+  def(AP, 'filter', function filter(f, t) {
+    var o = toObj(this);
+    callable(f);
+    var r = [];
+    for (var i = 0, n = o.length; i < n; i++) if (i in o) { var v = o[i]; if (f.call(t, v, i, o)) r.push(v); }
+    return r;
+  });
+  def(AP, 'some', function some(f, t) {
+    var o = toObj(this);
+    callable(f);
+    for (var i = 0, n = o.length; i < n; i++) if (i in o && f.call(t, o[i], i, o)) return true;
+    return false;
+  });
+  def(AP, 'every', function every(f, t) {
+    var o = toObj(this);
+    callable(f);
+    for (var i = 0, n = o.length; i < n; i++) if (i in o && !f.call(t, o[i], i, o)) return false;
+    return true;
+  });
+  def(AP, 'find', function find(f, t) {
+    var o = toObj(this);
+    callable(f);
+    for (var i = 0, n = o.length; i < n; i++) { var v = o[i]; if (f.call(t, v, i, o)) return v; }
+  });
+  def(AP, 'findIndex', function findIndex(f, t) {
+    var o = toObj(this);
+    callable(f);
+    for (var i = 0, n = o.length; i < n; i++) if (f.call(t, o[i], i, o)) return i;
+    return -1;
+  });
+  def(AP, 'findLast', function findLast(f, t) {
+    var o = toObj(this);
+    callable(f);
+    for (var i = o.length - 1; i >= 0; i--) { var v = o[i]; if (f.call(t, v, i, o)) return v; }
+  });
+  def(AP, 'findLastIndex', function findLastIndex(f, t) {
+    var o = toObj(this);
+    callable(f);
+    for (var i = o.length - 1; i >= 0; i--) if (f.call(t, o[i], i, o)) return i;
+    return -1;
+  });
+  def(AP, 'reduce', function reduce(f, init) {
+    var o = toObj(this);
+    callable(f);
+    var i = 0, n = o.length, acc;
+    if (arguments.length > 1) acc = init;
+    else {
+      while (i < n && !(i in o)) i++;
+      if (i >= n) throw new TypeError('Reduce of empty array with no initial value');
+      acc = o[i++];
+    }
+    for (; i < n; i++) if (i in o) acc = f(acc, o[i], i, o);
+    return acc;
+  });
+  def(AP, 'reduceRight', function reduceRight(f, init) {
+    var o = toObj(this);
+    callable(f);
+    var i = o.length - 1, acc;
+    if (arguments.length > 1) acc = init;
+    else {
+      while (i >= 0 && !(i in o)) i--;
+      if (i < 0) throw new TypeError('Reduce of empty array with no initial value');
+      acc = o[i--];
+    }
+    for (; i >= 0; i--) if (i in o) acc = f(acc, o[i], i, o);
+    return acc;
+  });
+  function flatten(out, a, depth) {
+    for (var i = 0, n = a.length; i < n; i++) {
+      if (!(i in a)) continue;
+      var v = a[i];
+      if (depth > 0 && Array.isArray(v)) flatten(out, v, depth - 1);
+      else out.push(v);
+    }
+    return out;
+  }
+  def(AP, 'flat', function flat(depth) { return flatten([], this, depth === undefined ? 1 : Math.trunc(depth) || 0); });
+  def(AP, 'flatMap', function flatMap(f, t) { return flatten([], this.map(f, t), 1); });
+  function byString(x, y) {
+    x = String(x); y = String(y);
+    return x < y ? -1 : x > y ? 1 : 0;
+  }
+  // A stable bottom-up merge sort.
+  function msort(a, cmp) {
+    var n = a.length;
+    if (n < 2) return a;
+    var b = new Array(n);
+    for (var w = 1; w < n; w *= 2) {
+      for (var lo = 0; lo < n; lo += 2 * w) {
+        var mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n, i = lo, j = mid, k = lo;
+        while (i < mid && j < hi) b[k++] = cmp(a[j], a[i]) < 0 ? a[j++] : a[i++];
+        while (i < mid) b[k++] = a[i++];
+        while (j < hi) b[k++] = a[j++];
+      }
+      var t = a; a = b; b = t;
+    }
+    return a;
+  }
+  def(AP, 'sort', function sort(cmp) {
+    if (cmp !== undefined) callable(cmp);
+    var o = toObj(this);
+    var vals = [], undef = 0, n = o.length, i;
+    for (i = 0; i < n; i++) {
+      if (!(i in o)) continue;
+      var v = o[i];
+      if (v === undefined) undef++; else vals.push(v);
+    }
+    vals = msort(vals, cmp || byString);
+    for (i = 0; i < vals.length; i++) o[i] = vals[i];
+    for (; undef > 0; undef--) o[i++] = undefined;
+    for (; i < n; i++) delete o[i];
+    return o;
+  });
+  def(Array, 'from', function from(src, f, t) {
+    if (src == null) throw new TypeError(String(src) + ' is not iterable');
+    if (f !== undefined) callable(f);
+    var a;
+    if (typeof src[Symbol.iterator] === 'function') a = [...src];
+    else {
+      a = [];
+      for (var i = 0, n = Math.trunc(Number(src.length)) || 0; i < n; i++) a.push(src[i]);
+    }
+    if (f) for (var j = 0; j < a.length; j++) a[j] = f.call(t, a[j], j);
+    return a;
+  });
+  def(Map.prototype, 'forEach', function forEach(f, t) {
+    callable(f);
+    for (var e of this.entries()) f.call(t, e[1], e[0], this);
+  });
+  def(Set.prototype, 'forEach', function forEach(f, t) {
+    callable(f);
+    for (var v of this.values()) f.call(t, v, v, this);
+  });
+  // Annex B: the HTML methods of String.prototype.
+  [['anchor', 'a', 'name'], ['big', 'big'], ['blink', 'blink'], ['bold', 'b'], ['fixed', 'tt'], ['fontcolor', 'font', 'color'], ['fontsize', 'font', 'size'],
+   ['italics', 'i'], ['link', 'a', 'href'], ['small', 'small'], ['strike', 'strike'], ['sub', 'sub'], ['sup', 'sup']].map(function (m) {
+    var tag = m[1], attr = m[2];
+    var f = attr ? { [m[0]](value) {
+      if (this === undefined || this === null) throw new TypeError('String.prototype.' + m[0] + ' called on null or undefined');
+      return '<' + tag + ' ' + attr + '="' + String(value).split('"').join('&quot;') + '">' + String(this) + '</' + tag + '>';
+    } } : { [m[0]]() {
+      if (this === undefined || this === null) throw new TypeError('String.prototype.' + m[0] + ' called on null or undefined');
+      return '<' + tag + '>' + String(this) + '</' + tag + '>';
+    } };
+    def(String.prototype, m[0], f[m[0]]);
+  });
+  class AggregateError extends Error {
+    constructor(errors, message, options) {
+      super(message, options);
+      def(this, 'errors', [...errors]);
+    }
+  }
+  def(AggregateError.prototype, 'name', 'AggregateError');
+  def(globalThis, 'AggregateError', AggregateError);
+  function isObj(x) { return (typeof x === 'object' && x !== null) || typeof x === 'function'; }
+  function species(o, D) {
+    var C = o.constructor;
+    if (C === undefined) return D;
+    if (!isObj(C)) throw new TypeError('The constructor property is not an object');
+    var S = C[Symbol.species];
+    return S === undefined || S === null ? D : S;
+  }
+  class Promise {
+    #state = 0;  // 0 pending, 1 fulfilled, 2 rejected
+    #value = undefined;
+    #reactions = [];
+    constructor(executor) {
+      if (typeof executor !== 'function') throw new TypeError('Promise resolver ' + String(executor) + ' is not a function');
+      var fns = Promise.#resolvers(this);
+      try { executor(fns[0], fns[1]); } catch (e) { fns[1](e); }
+    }
+    static #resolvers(p) {
+      var done = false;
+      return [function (v) { if (done) return; done = true; Promise.#resolve(p, v); },
+              function (r) { if (done) return; done = true; Promise.#settle(p, 2, r); }];
+    }
+    static #resolve(p, v) {
+      if (v === p) return Promise.#settle(p, 2, new TypeError('Chaining cycle detected for promise'));
+      if (!isObj(v)) return Promise.#settle(p, 1, v);
+      var then;
+      try { then = v.then; } catch (e) { return Promise.#settle(p, 2, e); }
+      if (typeof then !== 'function') return Promise.#settle(p, 1, v);
+      enqueue(function () {
+        var fns = Promise.#resolvers(p);
+        try { then.call(v, fns[0], fns[1]); } catch (e) { fns[1](e); }
+      });
+    }
+    static #settle(p, state, value) {
+      var rs = p.#reactions;
+      p.#state = state;
+      p.#value = value;
+      p.#reactions = undefined;
+      for (var i = 0; i < rs.length; i++) Promise.#schedule(rs[i], state, value);
+    }
+    static #schedule(r, state, value) {
+      enqueue(function () {
+        var h = state === 1 ? r.onF : r.onR, res;
+        if (typeof h !== 'function') {
+          if (r.cap) (state === 1 ? r.cap.resolve : r.cap.reject)(value);
+          return;
+        }
+        try { res = h(value); } catch (e) { if (r.cap) r.cap.reject(e); return; }
+        if (r.cap) r.cap.resolve(res);
+      });
+    }
+    static #cap(C) {
+      if (typeof C !== 'function') throw new TypeError(String(C) + ' is not a constructor');
+      var cap = { promise: undefined, resolve: undefined, reject: undefined };
+      cap.promise = new C(function (res, rej) {
+        if (cap.resolve !== undefined || cap.reject !== undefined) throw new TypeError('Promise executor has already been invoked with non-undefined arguments');
+        cap.resolve = res;
+        cap.reject = rej;
+      });
+      if (typeof cap.resolve !== 'function' || typeof cap.reject !== 'function') throw new TypeError('Promise resolve or reject function is not callable');
+      return cap;
+    }
+    static #react(p, r) {
+      if (p.#state === 0) p.#reactions.push(r);
+      else Promise.#schedule(r, p.#state, p.#value);
+    }
+    then(onF, onR) {
+      if (!isObj(this) || !(#state in this)) throw new TypeError('Method Promise.prototype.then called on incompatible receiver ' + String(this));
+      var r = { cap: Promise.#cap(species(this, Promise)), onF: onF, onR: onR };
+      Promise.#react(this, r);
+      return r.cap.promise;
+    }
+    catch(onR) { return this.then(undefined, onR); }
+    finally(f) {
+      if (!isObj(this)) throw new TypeError('Promise.prototype.finally called on a non-object');
+      var C = species(this, Promise);
+      if (typeof f !== 'function') return this.then(f, f);
+      return this.then(function (v) { return C.resolve(f()).then(function () { return v; }); },
+                       function (e) { return C.resolve(f()).then(function () { throw e; }); });
+    }
+    static resolve(v) {
+      if (!isObj(this)) throw new TypeError('PromiseResolve called on non-object');
+      if (isObj(v) && #state in v && v.constructor === this) return v;
+      var cap = Promise.#cap(this);
+      cap.resolve(v);
+      return cap.promise;
+    }
+    static reject(r) {
+      var cap = Promise.#cap(this);
+      cap.reject(r);
+      return cap.promise;
+    }
+    static withResolvers() {
+      var cap = Promise.#cap(this);
+      return { promise: cap.promise, resolve: cap.resolve, reject: cap.reject };
+    }
+    static try(f, ...args) {
+      if (!isObj(this)) throw new TypeError('Promise.try called on non-object');
+      var cap = Promise.#cap(this);
+      try { cap.resolve(f(...args)); } catch (e) { cap.reject(e); }
+      return cap.promise;
+    }
+    // all (0), allSettled (1), any (2), race (3)
+    static #combine(C, iterable, mode) {
+      var cap = Promise.#cap(C);
+      try {
+        var resolve = C.resolve;
+        if (typeof resolve !== 'function') throw new TypeError('Promise resolve or reject function is not callable');
+        var values = [], remaining = 1, index = 0;
+        var finish = function () {
+          if (mode === 2) { var err = new AggregateError([], 'All promises were rejected'); def(err, 'errors', values); cap.reject(err); }
+          else cap.resolve(values);
+        };
+        for (var item of iterable) {
+          var next = resolve.call(C, item);
+          if (mode === 3) { next.then(cap.resolve, cap.reject); continue; }
+          (function (i) {
+            var called = false;
+            values.push(undefined);
+            remaining++;
+            var slot = function (wrap) {
+              return function (v) {
+                if (called) return;
+                called = true;
+                values[i] = wrap ? wrap(v) : v;
+                if (--remaining === 0) finish();
+              };
+            };
+            if (mode === 0) next.then(slot(), cap.reject);
+            else if (mode === 1) next.then(slot(function (v) { return { status: 'fulfilled', value: v }; }), slot(function (e) { return { status: 'rejected', reason: e }; }));
+            else next.then(cap.resolve, slot());
+          })(index++);
+        }
+        if (mode !== 3 && --remaining === 0) finish();
+      } catch (e) { cap.reject(e); }
+      return cap.promise;
+    }
+    static all(iterable) { return Promise.#combine(this, iterable, 0); }
+    static allSettled(iterable) { return Promise.#combine(this, iterable, 1); }
+    static any(iterable) { return Promise.#combine(this, iterable, 2); }
+    static race(iterable) { return Promise.#combine(this, iterable, 3); }
+    // allKeyed / allSettledKeyed: the promises are the object's own enumerable properties; the result has the same keys.
+    static #keyed(C, obj, settled) {
+      var cap = Promise.#cap(C);
+      try {
+        var resolve = C.resolve;
+        if (typeof resolve !== 'function') throw new TypeError('Promise resolve or reject function is not callable');
+        if (!isObj(obj)) throw new TypeError(String(obj) + ' is not an object');
+        var keys = Reflect.ownKeys(obj), names = [], values = [], remaining = 1;
+        var finish = function () {
+          var out = Object.create(null);
+          for (var i = 0; i < names.length; i++) out[names[i]] = values[i];
+          cap.resolve(out);
+        };
+        for (var k = 0; k < keys.length; k++) {
+          var d = Reflect.getOwnPropertyDescriptor(obj, keys[k]);
+          if (d === undefined || !d.enumerable) continue;
+          var item = obj[keys[k]];
+          (function (i) {
+            var called = false;
+            names.push(keys[k]);
+            values.push(undefined);
+            remaining++;
+            var slot = function (wrap) {
+              return function (v) {
+                if (called) return;
+                called = true;
+                values[i] = wrap ? wrap(v) : v;
+                if (--remaining === 0) finish();
+              };
+            };
+            var next = resolve.call(C, item);
+            if (settled) next.then(slot(function (v) { return { status: 'fulfilled', value: v }; }), slot(function (e) { return { status: 'rejected', reason: e }; }));
+            else next.then(slot(), cap.reject);
+          })(names.length);
+        }
+        if (--remaining === 0) finish();
+      } catch (e) { cap.reject(e); }
+      return cap.promise;
+    }
+    static allKeyed(promises) { return Promise.#keyed(this, promises, false); }
+    static allSettledKeyed(promises) { return Promise.#keyed(this, promises, true); }
+    static get [Symbol.species]() { return this; }
+    static {
+      G.promiseCap = function () {
+        var res, rej, p = new Promise(function (a, b) { res = a; rej = b; });
+        return [p, res, rej];
+      };
+      // What `await v` does: V as a promise, with the two continuations as its reactions (no derived promise).
+      G.awaitValue = function (v, onF, onR) {
+        var p = isObj(v) && #state in v && v.constructor === Promise ? v : new Promise(function (res) { res(v); });
+        Promise.#react(p, { cap: undefined, onF: onF, onR: onR });
+      };
+    }
+  }
+  Object.defineProperty(Promise.prototype, Symbol.toStringTag, { value: 'Promise', configurable: true });
+  // ---- RegExp: the methods over RegExp.prototype.exec, as the specification words them ----
+  var RP = RegExp.prototype, SP = String.prototype, builtinExec = RP.exec;
+  function advance(s, i, unicode) {
+    if (!unicode || i + 1 >= s.length) return i + 1;
+    var c = s.charCodeAt(i);
+    if (c < 0xD800 || c > 0xDBFF) return i + 1;
+    var d = s.charCodeAt(i + 1);
+    return d >= 0xDC00 && d <= 0xDFFF ? i + 2 : i + 1;
+  }
+  function regExpExec(R, S) {
+    var exec = R.exec;
+    if (typeof exec === 'function') {
+      var r = exec.call(R, S);
+      if (r !== null && !isObj(r)) throw new TypeError('The result of a RegExp exec method must be an object or null');
+      return r;
+    }
+    return builtinExec.call(R, S);
+  }
+  function rxThis(x, name) { if (!isObj(x)) throw new TypeError('RegExp.prototype.' + name + ' called on incompatible receiver ' + String(x)); return x; }
+  function isRegExp(x) {
+    if (!isObj(x)) return false;
+    var m = x[Symbol.match];
+    return m !== undefined ? !!m : G.isRegExpObject(x);
+  }
+  function getSubstitution(matched, str, position, captures, named, replacement) {
+    var r = '', m = captures.length, tail = position + matched.length;
+    for (var i = 0; i < replacement.length; i++) {
+      var c = replacement[i];
+      if (c !== '$' || i + 1 >= replacement.length) { r += c; continue; }
+      var d = replacement[i + 1];
+      if (d === '$') { r += '$'; i++; }
+      else if (d === '&') { r += matched; i++; }
+      else if (d === '`') { r += str.slice(0, position); i++; }
+      else if (d === "'") { if (tail < str.length) r += str.slice(tail); i++; }
+      else if (d >= '0' && d <= '9') {
+        var n = +d, used = 1, e = replacement[i + 2];
+        if (e >= '0' && e <= '9' && n * 10 + +e >= 1 && n * 10 + +e <= m) { n = n * 10 + +e; used = 2; }
+        if (n >= 1 && n <= m) { var cap = captures[n - 1]; if (cap !== undefined) r += cap; i += used; }
+        else r += '$';
+      } else if (d === '<' && named !== undefined) {
+        var close = replacement.indexOf('>', i + 2);
+        if (close < 0) r += '$';
+        else { var nc = named[replacement.slice(i + 2, close)]; if (nc !== undefined) r += String(nc); i = close; }
+      } else r += '$';
+    }
+    return r;
+  }
+  function toInt(x) { x = Number(x); return x !== x ? 0 : Math.trunc(x); }
+  def(RP, 'test', function test(s) { return regExpExec(rxThis(this, 'test'), String(s)) !== null; });
+  def(RP, 'toString', function toString() { rxThis(this, 'toString'); return '/' + String(this.source) + '/' + String(this.flags); });
+  Object.defineProperty(RP, 'flags', { configurable: true, get: { flags() {
+    rxThis(this, 'flags');
+    var r = '';
+    if (this.hasIndices) r += 'd';
+    if (this.global) r += 'g';
+    if (this.ignoreCase) r += 'i';
+    if (this.multiline) r += 'm';
+    if (this.dotAll) r += 's';
+    if (this.unicode) r += 'u';
+    if (this.unicodeSets) r += 'v';
+    if (this.sticky) r += 'y';
+    return r;
+  } }.flags });
+  var rxMethods = {
+    match(string) {
+      var rx = rxThis(this, '@@match'), S = String(string), flags = String(rx.flags);
+      if (flags.indexOf('g') < 0) return regExpExec(rx, S);
+      var full = flags.indexOf('u') >= 0 || flags.indexOf('v') >= 0, A = [], n = 0;
+      rx.lastIndex = 0;
+      for (;;) {
+        var r = regExpExec(rx, S);
+        if (r === null) return n === 0 ? null : A;
+        var m = String(r[0]);
+        A[n++] = m;
+        if (m === '') rx.lastIndex = advance(S, toLen(rx.lastIndex), full);
+      }
+    },
+    replace(string, replaceValue) {
+      var rx = rxThis(this, '@@replace'), S = String(string), functional = typeof replaceValue === 'function';
+      if (!functional) replaceValue = String(replaceValue);
+      var flags = String(rx.flags), global = flags.indexOf('g') >= 0, full = false, results = [], r;
+      if (global) { full = flags.indexOf('u') >= 0 || flags.indexOf('v') >= 0; rx.lastIndex = 0; }
+      for (;;) {
+        r = regExpExec(rx, S);
+        if (r === null) break;
+        results.push(r);
+        if (!global) break;
+        if (String(r[0]) === '') rx.lastIndex = advance(S, toLen(rx.lastIndex), full);
+      }
+      var acc = '', next = 0;
+      for (var k = 0; k < results.length; k++) {
+        r = results[k];
+        var n = toLen(r.length), matched = String(r[0]), pos = Math.max(Math.min(toInt(r.index), S.length), 0), caps = [];
+        for (var j = 1; j < n; j++) { var c = r[j]; caps.push(c === undefined ? c : String(c)); }
+        var named = r.groups, rep;
+        if (functional) {
+          var args = [matched].concat(caps, pos, S);
+          if (named !== undefined) args.push(named);
+          rep = String(replaceValue.apply(undefined, args));
+        } else {
+          if (named !== undefined) named = Object(named);
+          rep = getSubstitution(matched, S, pos, caps, named, replaceValue);
+        }
+        if (pos >= next) { acc += S.slice(next, pos) + rep; next = pos + matched.length; }
+      }
+      return next >= S.length ? acc : acc + S.slice(next);
+    },
+    search(string) {
+      var rx = rxThis(this, '@@search'), S = String(string), previous = rx.lastIndex;
+      if (!Object.is(previous, 0)) rx.lastIndex = 0;
+      var r = regExpExec(rx, S), current = rx.lastIndex;
+      if (!Object.is(current, previous)) rx.lastIndex = previous;
+      return r === null ? -1 : r.index;
+    },
+    split(string, limit) {
+      var rx = rxThis(this, '@@split'), S = String(string), C = species(rx, RegExp), flags = String(rx.flags);
+      var full = flags.indexOf('u') >= 0 || flags.indexOf('v') >= 0;
+      var splitter = new C(rx, flags.indexOf('y') >= 0 ? flags : flags + 'y'), A = [];
+      var lim = limit === undefined ? 4294967295 : Number(limit) >>> 0;
+      if (lim === 0) return A;
+      if (S.length === 0) { if (regExpExec(splitter, S) === null) A.push(S); return A; }
+      var p = 0, q = 0;
+      while (q < S.length) {
+        splitter.lastIndex = q;
+        var z = regExpExec(splitter, S);
+        if (z === null) { q = advance(S, q, full); continue; }
+        var e = Math.min(toLen(splitter.lastIndex), S.length);
+        if (e === p) { q = advance(S, q, full); continue; }
+        A.push(S.slice(p, q));
+        if (A.length === lim) return A;
+        p = e;
+        for (var i = 1, n = toLen(z.length); i < n; i++) { A.push(z[i]); if (A.length === lim) return A; }
+        q = p;
+      }
+      A.push(S.slice(p));
+      return A;
+    },
+    matchAll(string) {
+      var rx = rxThis(this, '@@matchAll'), S = String(string), C = species(rx, RegExp), flags = String(rx.flags);
+      var matcher = new C(rx, flags), global = flags.indexOf('g') >= 0, full = flags.indexOf('u') >= 0 || flags.indexOf('v') >= 0, done = false;
+      matcher.lastIndex = toLen(rx.lastIndex);
+      var it = Object.create(rxStringIteratorProto);
+      it.next = undefined;
+      delete it.next;
+      rxIterState.set(it, function () {
+        if (done) return { value: undefined, done: true };
+        var r = regExpExec(matcher, S);
+        if (r === null) { done = true; return { value: undefined, done: true }; }
+        if (!global) { done = true; return { value: r, done: false }; }
+        if (String(r[0]) === '') matcher.lastIndex = advance(S, toLen(matcher.lastIndex), full);
+        return { value: r, done: false };
+      });
+      return it;
+    }
+  };
+  var rxIterState = new Map();  // matchAll iterators -> their step (they stay alive: nfcast-js has no weak maps yet)
+  var rxStringIteratorProto = Object.create(Object.getPrototypeOf([][Symbol.iterator]()), {
+    next: { value: { next() {
+      var step = rxIterState.get(this);
+      if (!step) throw new TypeError('next method called on incompatible receiver');
+      return step();
+    } }.next, writable: true, configurable: true }
+  });
+  Object.defineProperty(rxStringIteratorProto, Symbol.toStringTag, { value: 'RegExp String Iterator', configurable: true });
+  def(RP, Symbol.match, rxMethods.match);
+  def(RP, Symbol.replace, rxMethods.replace);
+  def(RP, Symbol.search, rxMethods.search);
+  def(RP, Symbol.split, rxMethods.split);
+  def(RP, Symbol.matchAll, rxMethods.matchAll);
+  function strThis(x, name) { if (x === undefined || x === null) throw new TypeError('String.prototype.' + name + ' called on null or undefined'); return x; }
+  var nativeReplace = SP.replace, nativeReplaceAll = SP.replaceAll, nativeSplit = SP.split;
+  function viaSymbol(sym, fallbackFlags) {
+    return function (o, regexp) {
+      if (regexp !== undefined && regexp !== null) {
+        var m = regexp[sym];
+        if (m !== undefined && m !== null) return m.call(regexp, o);
+      }
+      var S = String(o), rx = fallbackFlags === undefined ? new RegExp(regexp) : new RegExp(regexp, fallbackFlags);
+      return rx[sym](S);
+    };
+  }
+  var doMatch = viaSymbol(Symbol.match), doSearch = viaSymbol(Symbol.search), doMatchAll = viaSymbol(Symbol.matchAll, 'g');
+  def(SP, 'match', function match(regexp) { return doMatch(strThis(this, 'match'), regexp); });
+  def(SP, 'search', function search(regexp) { return doSearch(strThis(this, 'search'), regexp); });
+  def(SP, 'matchAll', function matchAll(regexp) {
+    strThis(this, 'matchAll');
+    if (regexp !== undefined && regexp !== null && isRegExp(regexp)) {
+      var flags = regexp.flags;
+      if (flags === undefined || flags === null) throw new TypeError('The flags of the regular expression are undefined');
+      if (String(flags).indexOf('g') < 0) throw new TypeError('String.prototype.matchAll called with a non-global RegExp argument');
+    }
+    return doMatchAll(this, regexp);
+  });
+  def(SP, 'replace', function replace(searchValue, replaceValue) {
+    strThis(this, 'replace');
+    if (searchValue !== undefined && searchValue !== null) {
+      var r = searchValue[Symbol.replace];
+      if (r !== undefined && r !== null) return r.call(searchValue, this, replaceValue);
+    }
+    return nativeReplace.call(this, searchValue, replaceValue);
+  });
+  def(SP, 'replaceAll', function replaceAll(searchValue, replaceValue) {
+    strThis(this, 'replaceAll');
+    if (searchValue !== undefined && searchValue !== null) {
+      if (isRegExp(searchValue)) {
+        var flags = searchValue.flags;
+        if (flags === undefined || flags === null) throw new TypeError('The flags of the regular expression are undefined');
+        if (String(flags).indexOf('g') < 0) throw new TypeError('replaceAll must be called with a global RegExp');
+      }
+      var r = searchValue[Symbol.replace];
+      if (r !== undefined && r !== null) return r.call(searchValue, this, replaceValue);
+    }
+    return nativeReplaceAll.call(this, searchValue, replaceValue);
+  });
+  def(SP, 'split', function split(separator, limit) {
+    strThis(this, 'split');
+    if (separator !== undefined && separator !== null) {
+      var s = separator[Symbol.split];
+      if (s !== undefined && s !== null) return s.call(separator, this, limit);
+    }
+    return nativeSplit.call(this, separator, limit);
+  });
+  // ---- %TypedArray%: the methods over length and indices ----
+  var TA = G.TypedArray, TP = TA.prototype, taLen = G.taLength;
+  function taCreate(C, args) {
+    var r = new C(...args), n = taLen(r);
+    if (args.length === 1 && typeof args[0] === 'number' && n < args[0]) throw new TypeError('The species constructor returned a too short typed array');
+    return r;
+  }
+  function taSpecies(o, args) { return taCreate(species(o, G.taInfo(o)[1]), args); }
+  function numCmp(x, y) {
+    if (x < y) return -1;
+    if (x > y) return 1;
+    if (x === 0 && y === 0) return Object.is(x, -0) ? (Object.is(y, -0) ? 0 : -1) : (Object.is(y, -0) ? 1 : 0);
+    return x !== x ? (y !== y ? 0 : 1) : (y !== y ? -1 : 0);
+  }
+  var taMethods = {
+    at(i) { var n = taLen(this); i = toInt(i); if (i < 0) i += n; return i < 0 || i >= n ? undefined : this[i]; },
+    copyWithin(target, start, end) {
+      var n = taLen(this), to = rel(target, n, 0), from = rel(start, n, 0), fin = rel(end, n, n), count = Math.min(fin - from, n - to);
+      if (count > 0) {
+        n = taLen(this);
+        count = Math.min(count, n - from, n - to);
+        var tmp = [];
+        for (var i = 0; i < count; i++) tmp.push(this[from + i]);
+        for (i = 0; i < count; i++) this[to + i] = tmp[i];
+      }
+      return this;
+    },
+    every(f, t) { var n = taLen(this); callable(f); for (var i = 0; i < n; i++) if (!f.call(t, this[i], i, this)) return false; return true; },
+    some(f, t) { var n = taLen(this); callable(f); for (var i = 0; i < n; i++) if (f.call(t, this[i], i, this)) return true; return false; },
+    fill(value, start, end) {
+      var n = taLen(this);
+      value = G.taInfo(this)[3] ? G.toBigInt(value) : Number(value);
+      var from = rel(start, n, 0), to = rel(end, n, n);
+      to = Math.min(to, taLen(this));
+      for (var i = from; i < to; i++) this[i] = value;
+      return this;
+    },
+    filter(f, t) {
+      var n = taLen(this), kept = [];
+      callable(f);
+      for (var i = 0; i < n; i++) { var v = this[i]; if (f.call(t, v, i, this)) kept.push(v); }
+      var r = taSpecies(this, [kept.length]);
+      for (i = 0; i < kept.length; i++) r[i] = kept[i];
+      return r;
+    },
+    find(f, t) { var n = taLen(this); callable(f); for (var i = 0; i < n; i++) { var v = this[i]; if (f.call(t, v, i, this)) return v; } },
+    findIndex(f, t) { var n = taLen(this); callable(f); for (var i = 0; i < n; i++) if (f.call(t, this[i], i, this)) return i; return -1; },
+    findLast(f, t) { var n = taLen(this); callable(f); for (var i = n - 1; i >= 0; i--) { var v = this[i]; if (f.call(t, v, i, this)) return v; } },
+    findLastIndex(f, t) { var n = taLen(this); callable(f); for (var i = n - 1; i >= 0; i--) if (f.call(t, this[i], i, this)) return i; return -1; },
+    forEach(f, t) { var n = taLen(this); callable(f); for (var i = 0; i < n; i++) f.call(t, this[i], i, this); },
+    includes(x, from) {
+      var n = taLen(this);
+      if (n === 0) return false;
+      for (var i = rel(from, n, 0); i < n; i++) { var v = this[i]; if (v === x || (v !== v && x !== x)) return true; }
+      return false;
+    },
+    indexOf(x, from) {
+      var n = taLen(this);
+      if (n === 0) return -1;
+      for (var i = rel(from, n, 0); i < n; i++) if (i in this && this[i] === x) return i;
+      return -1;
+    },
+    lastIndexOf(x, from) {
+      var n = taLen(this);
+      if (n === 0) return -1;
+      var i = arguments.length > 1 ? toInt(from) : n - 1;
+      i = i < 0 ? n + i : (i < n - 1 ? i : n - 1);
+      for (; i >= 0; i--) if (i in this && this[i] === x) return i;
+      return -1;
+    },
+    join(sep) {
+      var n = taLen(this), r = '';
+      sep = sep === undefined ? ',' : String(sep);
+      for (var i = 0; i < n; i++) { var v = this[i]; if (i) r += sep; if (v !== undefined) r += String(v); }
+      return r;
+    },
+    map(f, t) {
+      var n = taLen(this);
+      callable(f);
+      var r = taSpecies(this, [n]);
+      for (var i = 0; i < n; i++) r[i] = f.call(t, this[i], i, this);
+      return r;
+    },
+    reduce(f, init) {
+      var n = taLen(this), i = 0, acc;
+      callable(f);
+      if (arguments.length > 1) acc = init;
+      else { if (n === 0) throw new TypeError('Reduce of empty array with no initial value'); acc = this[i++]; }
+      for (; i < n; i++) acc = f(acc, this[i], i, this);
+      return acc;
+    },
+    reduceRight(f, init) {
+      var n = taLen(this), i = n - 1, acc;
+      callable(f);
+      if (arguments.length > 1) acc = init;
+      else { if (n === 0) throw new TypeError('Reduce of empty array with no initial value'); acc = this[i--]; }
+      for (; i >= 0; i--) acc = f(acc, this[i], i, this);
+      return acc;
+    },
+    reverse() { var n = taLen(this); for (var lo = 0, hi = n - 1; lo < hi; lo++, hi--) { var a = this[lo]; this[lo] = this[hi]; this[hi] = a; } return this; },
+    set(source, offset) {
+      var info = G.taInfo(this);
+      if (!info[0]) throw new TypeError('TypedArray.prototype.set called on incompatible receiver');
+      var at = toInt(offset);
+      if (at < 0) throw new RangeError('offset is out of bounds');
+      var n = taLen(this), src = Object(source), tmp = [], count;
+      if (G.taInfo(src)[0]) { count = taLen(src); if (count + at > n) throw new RangeError('offset is out of bounds'); for (var i = 0; i < count; i++) tmp.push(src[i]); }
+      else { count = toLen(src.length); if (count + at > n) throw new RangeError('offset is out of bounds'); for (i = 0; i < count; i++) tmp.push(src[i]); }
+      for (i = 0; i < count; i++) this[at + i] = tmp[i];
+    },
+    slice(start, end) {
+      var n = taLen(this), from = rel(start, n, 0), to = rel(end, n, n), count = Math.max(to - from, 0);
+      var r = taSpecies(this, [count]);
+      if (count > 0) {
+        to = Math.min(to, taLen(this));
+        for (var i = from, k = 0; i < to; i++, k++) r[k] = this[i];
+      }
+      return r;
+    },
+    sort(cmp) {
+      if (cmp !== undefined) callable(cmp);
+      var n = taLen(this), vals = [];
+      for (var i = 0; i < n; i++) vals.push(this[i]);
+      vals = msort(vals, cmp ? function (x, y) { var v = Number(cmp(x, y)); return v !== v ? 0 : v; } : numCmp);
+      n = Math.min(n, G.taInfo(this)[0] ? this.length : 0);
+      for (i = 0; i < n; i++) this[i] = vals[i];
+      return this;
+    },
+    subarray(begin, end) {
+      var info = G.taInfo(this);
+      if (!info[0]) throw new TypeError('TypedArray.prototype.subarray called on incompatible receiver');
+      var n = this.length, from = rel(begin, n, 0), to = rel(end, n, n), size = this.BYTES_PER_ELEMENT;
+      var args = [this.buffer, this.byteOffset + from * G.taInfo(this)[1].BYTES_PER_ELEMENT];
+      if (!(info[2] && end === undefined)) args.push(Math.max(to - from, 0));
+      return new (species(this, info[1]))(...args);
+    },
+    toLocaleString() { var n = taLen(this), r = ''; for (var i = 0; i < n; i++) { var v = this[i]; if (i) r += ','; if (v !== undefined && v !== null) r += String(v.toLocaleString()); } return r; },
+    toReversed() { var n = taLen(this), r = new (G.taInfo(this)[1])(n); for (var i = 0; i < n; i++) r[i] = this[n - 1 - i]; return r; },
+    toSorted(cmp) {
+      if (cmp !== undefined) callable(cmp);
+      var n = taLen(this), r = new (G.taInfo(this)[1])(n);
+      for (var i = 0; i < n; i++) r[i] = this[i];
+      return taMethods.sort.call(r, cmp);
+    },
+    with(index, value) {
+      var n = taLen(this), i = toInt(index);
+      if (i < 0) i += n;
+      value = Number(value);
+      if (!(i >= 0 && i < taLen(this))) throw new RangeError('Invalid typed array index');
+      var r = new (G.taInfo(this)[1])(n);
+      for (var k = 0; k < n; k++) r[k] = k === i ? value : this[k];
+      return r;
+    }
+  };
+  for (var taName in taMethods) def(TP, taName, taMethods[taName]);
+  def(TP, 'toString', AP.toString);
+  def(TA, 'from', { from(source, f, t) {
+    if (typeof this !== 'function') throw new TypeError(String(this) + ' is not a constructor');
+    if (f !== undefined) callable(f);
+    var m = source[Symbol.iterator], list;
+    if (m !== undefined && m !== null) { callable(m); list = []; var it = m.call(source), next = it.next, step; while (!(step = next.call(it)).done) list.push(step.value); }
+    else { var o = Object(source); list = { length: toLen(o.length) }; for (var i = 0; i < list.length; i++) list[i] = o[i]; }
+    var r = taCreate(this, [list.length]);
+    for (var k = 0; k < list.length; k++) r[k] = f ? f.call(t, list[k], k) : list[k];
+    return r;
+  } }.from);
+  def(TA, 'of', { of() {
+    if (typeof this !== 'function') throw new TypeError(String(this) + ' is not a constructor');
+    var r = taCreate(this, [arguments.length]);
+    for (var k = 0; k < arguments.length; k++) r[k] = arguments[k];
+    return r;
+  } }.of);
+  // ---- weak collections: they hold their keys strongly (nfcast-js's collector has no weak references) ----
+  function weakKey(k) { return isObj(k) || (typeof k === 'symbol' && Symbol.keyFor(k) === undefined); }
+  function weakFail(k, what) { throw new TypeError('Invalid value used ' + what + ': ' + (typeof k === 'symbol' ? k.toString() : String(k))); }
+  class WeakMap {
+    #m = new Map();
+    constructor(iterable) {
+      if (iterable !== undefined && iterable !== null) {
+        var adder = this.set;
+        callable(adder);
+        for (var e of iterable) { if (!isObj(e)) throw new TypeError('Iterator value ' + String(e) + ' is not an entry object'); adder.call(this, e[0], e[1]); }
+      }
+    }
+    get(k) { return this.#m.get(k); }
+    set(k, v) { var m = this.#m; if (!weakKey(k)) weakFail(k, 'as weak map key'); m.set(k, v); return this; }
+    has(k) { return this.#m.has(k); }
+    delete(k) { return this.#m.delete(k); }
+    getOrInsert(k, v) { var m = this.#m; if (!weakKey(k)) weakFail(k, 'as weak map key'); if (m.has(k)) return m.get(k); m.set(k, v); return v; }
+    getOrInsertComputed(k, f) {
+      var m = this.#m;
+      if (!weakKey(k)) weakFail(k, 'as weak map key');
+      callable(f);
+      if (m.has(k)) return m.get(k);
+      var v = f(k);
+      m.set(k, v);
+      return v;
+    }
+  }
+  class WeakSet {
+    #s = new Set();
+    constructor(iterable) {
+      if (iterable !== undefined && iterable !== null) {
+        var adder = this.add;
+        callable(adder);
+        for (var v of iterable) adder.call(this, v);
+      }
+    }
+    add(v) { var s = this.#s; if (!weakKey(v)) weakFail(v, 'in weak set'); s.add(v); return this; }
+    has(v) { return this.#s.has(v); }
+    delete(v) { return this.#s.delete(v); }
+  }
+  class WeakRef {
+    #target;
+    constructor(target) { if (!weakKey(target)) weakFail(target, 'as WeakRef target'); this.#target = target; }
+    deref() { return this.#target; }
+  }
+  class FinalizationRegistry {
+    #cleanup;
+    constructor(cleanup) { callable(cleanup); this.#cleanup = cleanup; }
+    register(target, held, token) {
+      this.#cleanup;
+      if (!weakKey(target)) weakFail(target, 'as FinalizationRegistry target');
+      if (target === held) throw new TypeError('The held value must not be the target');
+      if (token !== undefined && !weakKey(token)) weakFail(token, 'as unregister token');
+    }
+    unregister(token) { this.#cleanup; if (!weakKey(token)) weakFail(token, 'as unregister token'); return false; }
+    cleanupSome(f) { this.#cleanup; if (f !== undefined) callable(f); }
+  }
+  [[WeakMap, 'WeakMap'], [WeakSet, 'WeakSet'], [WeakRef, 'WeakRef'], [FinalizationRegistry, 'FinalizationRegistry']].map(function (c) {
+    Object.defineProperty(c[0].prototype, Symbol.toStringTag, { value: c[1], configurable: true });
+    def(globalThis, c[1], c[0]);
+  });
+
+  // ---- Set methods over another set-like (size, has, keys) ----
+  var SetP = Set.prototype, sHas = SetP.has, sAdd = SetP.add, sDel = SetP.delete, sValues = SetP.values,
+      sSize = Object.getOwnPropertyDescriptor(SetP, "size").get;
+  function setRecord(o) {
+    if (!isObj(o)) throw new TypeError(String(o) + ' is not an object');
+    var n = Number(o.size);
+    if (n !== n) throw new TypeError('The size of a set-like must be a number');
+    n = Math.trunc(n);
+    if (n < 0) throw new RangeError('The size of a set-like must not be negative');
+    var has = o.has;
+    callable(has);
+    var keys = o.keys;
+    callable(keys);
+    return { o: o, size: n, has: has, keys: keys };
+  }
+  function setKeys(rec) {
+    var it = rec.keys.call(rec.o);
+    if (!isObj(it)) throw new TypeError('The keys method of a set-like must return an object');
+    return { it: it, next: it.next };
+  }
+  function setCopy(s) { var out = new Set(), it = sValues.call(s), r; while (!(r = it.next()).done) sAdd.call(out, r.value); return out; }
+  var setMethods = {
+    union(other) {
+      sSize.call(this);
+      var rec = setRecord(other), d = setKeys(rec), out = setCopy(this);
+      for (;;) { var r = step(d); if (r.done) return out; sAdd.call(out, r.value); }
+    },
+    intersection(other) {
+      var size = sSize.call(this), rec = setRecord(other), out = new Set(), r;
+      if (size <= rec.size) {
+        var it = sValues.call(this);
+        while (!(r = it.next()).done) if (rec.has.call(rec.o, r.value)) sAdd.call(out, r.value);
+      } else {
+        var d = setKeys(rec);
+        while (!(r = step(d)).done) if (sHas.call(this, r.value)) sAdd.call(out, r.value);
+      }
+      return out;
+    },
+    difference(other) {
+      var size = sSize.call(this), rec = setRecord(other), out = setCopy(this), r;
+      if (size <= rec.size) {
+        var it = sValues.call(this);
+        while (!(r = it.next()).done) if (rec.has.call(rec.o, r.value)) sDel.call(out, r.value);
+      } else {
+        var d = setKeys(rec);
+        while (!(r = step(d)).done) sDel.call(out, r.value);
+      }
+      return out;
+    },
+    symmetricDifference(other) {
+      sSize.call(this);
+      var rec = setRecord(other), d = setKeys(rec), out = setCopy(this), r;
+      while (!(r = step(d)).done) {
+        if (sHas.call(this, r.value)) sDel.call(out, r.value);
+        else sAdd.call(out, r.value);
+      }
+      return out;
+    },
+    isSubsetOf(other) {
+      var size = sSize.call(this), rec = setRecord(other), r;
+      if (size > rec.size) return false;
+      var it = sValues.call(this);
+      while (!(r = it.next()).done) if (!rec.has.call(rec.o, r.value)) return false;
+      return true;
+    },
+    isSupersetOf(other) {
+      var size = sSize.call(this), rec = setRecord(other), r;
+      if (size < rec.size) return false;
+      var d = setKeys(rec);
+      while (!(r = step(d)).done) if (!sHas.call(this, r.value)) { iterClose(d.it); return false; }
+      return true;
+    },
+    isDisjointFrom(other) {
+      var size = sSize.call(this), rec = setRecord(other), r;
+      if (size <= rec.size) {
+        var it = sValues.call(this);
+        while (!(r = it.next()).done) if (rec.has.call(rec.o, r.value)) return false;
+      } else {
+        var d = setKeys(rec);
+        while (!(r = step(d)).done) if (sHas.call(this, r.value)) { iterClose(d.it); return false; }
+      }
+      return true;
+    }
+  };
+  for (var smName in setMethods) def(SetP, smName, setMethods[smName]);
+
+  // ---- Map.prototype.getOrInsert and the legacy accessor methods of Object.prototype ----
+  var MP = Map.prototype, mHas = MP.has, mGet = MP.get, mSet = MP.set;
+  var upsert = {
+    getOrInsert(k, v) { if (mHas.call(this, k)) return mGet.call(this, k); mSet.call(this, k, v); return v; },
+    getOrInsertComputed(k, f) {
+      mHas.call(this, k);
+      callable(f);
+      if (mHas.call(this, k)) return mGet.call(this, k);
+      if (k === 0) k = 0;
+      var v = f(k);
+      mSet.call(this, k, v);
+      return v;
+    }
+  };
+  def(MP, 'getOrInsert', upsert.getOrInsert);
+  def(MP, 'getOrInsertComputed', upsert.getOrInsertComputed);
+  function keyOf(p) { return Reflect.ownKeys({ [p]: 0 })[0]; }
+  var legacy = {
+    __defineGetter__(p, f) {
+      var o = toObj(this);
+      callable(f);
+      Object.defineProperty(o, keyOf(p), { get: f, enumerable: true, configurable: true });
+    },
+    __defineSetter__(p, f) {
+      var o = toObj(this);
+      callable(f);
+      Object.defineProperty(o, keyOf(p), { set: f, enumerable: true, configurable: true });
+    },
+    __lookupGetter__(p) {
+      var o = toObj(this), k = keyOf(p);
+      for (; o !== null; o = Object.getPrototypeOf(o)) { var d = Object.getOwnPropertyDescriptor(o, k); if (d) return d.get; }
+    },
+    __lookupSetter__(p) {
+      var o = toObj(this), k = keyOf(p);
+      for (; o !== null; o = Object.getPrototypeOf(o)) { var d = Object.getOwnPropertyDescriptor(o, k); if (d) return d.set; }
+    }
+  };
+  for (var lgName in legacy) def(Object.prototype, lgName, legacy[lgName]);
+
+  // ---- Iterator and the iterator helpers ----
+  var IP = G.IteratorPrototype;
+  function iterDirect(o) {
+    if (!isObj(o)) throw new TypeError(String(o) + ' is not an object');
+    return { it: o, next: o.next };
+  }
+  function iterClose(it) { var r = it.return; if (r !== undefined && r !== null) r.call(it); }
+  function step(d) { var r = d.next.call(d.it); if (!isObj(r)) throw new TypeError('Iterator result ' + String(r) + ' is not an object'); return r; }
+  function Iterator() { if (new.target === undefined || new.target === Iterator) throw new TypeError('Abstract class Iterator not directly constructable'); }
+  Iterator.prototype = IP;
+  var iteratorStatics = {
+    from(o) {
+      var m, it;
+      if (typeof o === 'string') { it = o[Symbol.iterator](); }
+      else {
+        if (!isObj(o)) throw new TypeError(String(o) + ' is not an object');
+        m = o[Symbol.iterator];
+        if (m === undefined || m === null) it = o;
+        else { it = m.call(o); if (!isObj(it)) throw new TypeError('Result of the Symbol.iterator method is not an object'); }
+      }
+      if (IP.isPrototypeOf(it)) return it;
+      return new Wrap(it, it.next);
+    },
+    concat(...items) {
+      var parts = [];
+      for (var i = 0; i < items.length; i++) {
+        var o = items[i];
+        if (!isObj(o)) throw new TypeError(String(o) + ' is not an object');
+        var m = o[Symbol.iterator];
+        callable(m);
+        parts.push({ o: o, m: m });
+      }
+      return new Helper(null, (function* () {
+        for (var k = 0; k < parts.length; k++) {
+          var it = parts[k].m.call(parts[k].o);
+          if (!isObj(it)) throw new TypeError('Result of the Symbol.iterator method is not an object');
+          var d = { it: it, next: it.next }, done = false;
+          try {
+            for (;;) { var r = step(d); if (r.done) { done = true; break; } yield r.value; }
+          } finally { if (!done) iterClose(it); }
+        }
+      })());
+    }
+  };
+  def(Iterator, 'from', iteratorStatics.from);
+  def(Iterator, 'concat', iteratorStatics.concat);
+  // Iterator.from's wrapper of an object that does not inherit %IteratorPrototype%.
+  class Wrap extends Iterator {
+    #it; #next;
+    constructor(it, next) { super(); this.#it = it; this.#next = next; }
+    next() { return this.#next.call(this.#it); }
+    return() { var it = this.#it, r = it.return; if (r === undefined) return { value: undefined, done: true }; return r.call(it); }
+  }
+  delete Wrap.prototype.constructor;
+  // An iterator helper: a generator over the underlying iterator, which a return() before the first next() closes.
+  class Helper extends Iterator {
+    #gen; #under; #started = false; #running = false;
+    constructor(under, gen) { super(); this.#under = under; this.#gen = gen; }
+    next() {
+      var g = this.#gen;
+      this.#started = true;
+      return g.next();
+    }
+    return() {
+      var g = this.#gen;
+      if (!this.#started) {
+        this.#started = true;
+        g.return();
+        if (this.#under) iterClose(this.#under);
+        return { value: undefined, done: true };
+      }
+      return g.return();
+    }
+  }
+  delete Helper.prototype.constructor;
+  Object.defineProperty(Helper.prototype, Symbol.toStringTag, { value: 'Iterator Helper', configurable: true });
+  function helper(d, body) {
+    return new Helper(d.it, (function* () {
+      var done = false;
+      try { yield* body(function () { var r = step(d); if (r.done) done = true; return r; }); done = true; }
+      catch (e) { if (!done) { done = true; try { iterClose(d.it); } catch (ignored) {} } throw e; }
+      finally { if (!done) iterClose(d.it); }
+    })());
+  }
+  function closing(it, f) { try { return f(); } catch (e) { try { iterClose(it); } catch (ignored) {} throw e; } }
+  function count(it, n) {
+    var v = closing(it, function () { var x = Number(n); if (x !== x) throw new RangeError(String(n) + ' must be positive'); x = Math.trunc(x); if (x < 0) throw new RangeError(String(n) + ' must be positive'); return x; });
+    return v;
+  }
+  function fnArg(it, f) { if (typeof f !== 'function') { try { iterClose(it); } catch (ignored) {} throw new TypeError(String(f) + ' is not a function'); } }
+  function thisIter(o) { if (!isObj(o)) throw new TypeError('Iterator helper called on a non-object'); return o; }
+  var ipMethods = {
+    map(f) {
+      thisIter(this); fnArg(this, f);
+      var d = iterDirect(this);
+      return helper(d, function* (next) { for (var i = 0; ; i++) { var r = next(); if (r.done) return; yield f(r.value, i); } });
+    },
+    filter(f) {
+      thisIter(this); fnArg(this, f);
+      var d = iterDirect(this);
+      return helper(d, function* (next) { for (var i = 0; ; i++) { var r = next(); if (r.done) return; var v = r.value; if (f(v, i)) yield v; } });
+    },
+    take(n) {
+      thisIter(this);
+      var limit = count(this, n), d = iterDirect(this);
+      return helper(d, function* (next) { for (var left = limit; left > 0; left--) { var r = next(); if (r.done) return; yield r.value; } iterClose(d.it); });
+    },
+    drop(n) {
+      thisIter(this);
+      var limit = count(this, n), d = iterDirect(this);
+      return helper(d, function* (next) {
+        for (var left = limit; left > 0; left--) { if (next().done) return; }
+        for (;;) { var r = next(); if (r.done) return; yield r.value; }
+      });
+    },
+    flatMap(f) {
+      thisIter(this); fnArg(this, f);
+      var d = iterDirect(this);
+      return helper(d, function* (next) {
+        for (var i = 0; ; i++) {
+          var r = next();
+          if (r.done) return;
+          var inner = f(r.value, i);
+          if (!isObj(inner)) throw new TypeError(String(inner) + ' is not an object');
+          var m = inner[Symbol.iterator], it;
+          if (m === undefined || m === null) it = inner;
+          else { it = m.call(inner); if (!isObj(it)) throw new TypeError('Result of the Symbol.iterator method is not an object'); }
+          var di = { it: it, next: it.next }, innerDone = false;
+          try { for (;;) { var ir = step(di); if (ir.done) { innerDone = true; break; } yield ir.value; } }
+          finally { if (!innerDone) iterClose(it); }
+        }
+      });
+    },
+    reduce(f, init) {
+      thisIter(this); fnArg(this, f);
+      var d = iterDirect(this), acc, i = 0, r;
+      if (arguments.length > 1) acc = init;
+      else { r = step(d); if (r.done) throw new TypeError('Reduce of a done iterator with no initial value'); acc = r.value; i = 1; }
+      for (;; i++) { r = step(d); if (r.done) return acc; var v = r.value, k = i; acc = closing(d.it, function () { return f(acc, v, k); }); }
+    },
+    toArray() { thisIter(this); var d = iterDirect(this), out = []; for (;;) { var r = step(d); if (r.done) return out; out.push(r.value); } },
+    forEach(f) {
+      thisIter(this); fnArg(this, f);
+      var d = iterDirect(this);
+      for (var i = 0; ; i++) { var r = step(d); if (r.done) return; var v = r.value, k = i; closing(d.it, function () { f(v, k); }); }
+    },
+    some(f) {
+      thisIter(this); fnArg(this, f);
+      var d = iterDirect(this);
+      for (var i = 0; ; i++) { var r = step(d); if (r.done) return false; var v = r.value, k = i; if (closing(d.it, function () { return f(v, k); })) { iterClose(d.it); return true; } }
+    },
+    every(f) {
+      thisIter(this); fnArg(this, f);
+      var d = iterDirect(this);
+      for (var i = 0; ; i++) { var r = step(d); if (r.done) return true; var v = r.value, k = i; if (!closing(d.it, function () { return f(v, k); })) { iterClose(d.it); return false; } }
+    },
+    find(f) {
+      thisIter(this); fnArg(this, f);
+      var d = iterDirect(this);
+      for (var i = 0; ; i++) { var r = step(d); if (r.done) return undefined; var v = r.value, k = i; if (closing(d.it, function () { return f(v, k); })) { iterClose(d.it); return v; } }
+    }
+  };
+  for (var ipName in ipMethods) def(IP, ipName, ipMethods[ipName]);
+  // ---- Iterator.prototype includes / join / chunks / windows ----
+  function badArg(it, err) { try { iterClose(it); } catch (ignored) {} throw err; }
+  function sizeArg(it, n, what) {
+    if (typeof n !== 'number' || n !== n || n !== Math.trunc(n) || n === Infinity || n === -Infinity) badArg(it, new TypeError(what + ' must be an integral number'));
+    if (n < 1 || n > 4294967295) badArg(it, new RangeError(what + ' is out of range'));
+    return n;
+  }
+  var ipMore = {
+    includes(x, skip) {
+      thisIter(this);
+      var toSkip = 0;
+      if (skip !== undefined) {
+        if (typeof skip !== 'number' || skip !== skip || (skip !== Math.trunc(skip))) badArg(this, new TypeError('skippedElements must be an integral number'));
+        if (skip < 0 || (skip !== Infinity && skip > 9007199254740991)) badArg(this, new RangeError('skippedElements is out of range'));
+        toSkip = skip;
+      }
+      var d = iterDirect(this);
+      for (var skipped = 0; ; ) {
+        var r = step(d);
+        if (r.done) return false;
+        var v = r.value;
+        if (skipped < toSkip) skipped++;
+        else if (v === x || (v !== v && x !== x)) { iterClose(d.it); return true; }
+      }
+    },
+    join(sep) {
+      var it = thisIter(this);
+      sep = sep === undefined ? ',' : closing(it, function () { return String(sep); });
+      var d = iterDirect(it), out = '';
+      for (var first = true; ; first = false) {
+        var r = step(d);
+        if (r.done) return out;
+        var v = r.value;
+        if (!first) out += sep;
+        if (v !== undefined && v !== null) out += closing(it, function () { return String(v); });
+      }
+    },
+    chunks(size) {
+      thisIter(this);
+      size = sizeArg(this, size, 'chunkSize');
+      var d = iterDirect(this);
+      return helper(d, function* (next) {
+        var buf = [];
+        for (;;) {
+          var r = next();
+          if (r.done) { if (buf.length) yield buf; return; }
+          buf.push(r.value);
+          if (buf.length === size) { var full = buf; buf = []; yield full; }
+        }
+      });
+    },
+    windows(size, undersized) {
+      thisIter(this);
+      size = sizeArg(this, size, 'windowSize');
+      if (undersized === undefined) undersized = 'only-full';
+      if (undersized !== 'only-full' && undersized !== 'allow-partial') badArg(this, new TypeError('undersized must be "only-full" or "allow-partial"'));
+      var d = iterDirect(this);
+      return helper(d, function* (next) {
+        var buf = [];
+        for (;;) {
+          var r = next();
+          if (r.done) { if (undersized === 'allow-partial' && buf.length > 0 && buf.length < size) yield buf.slice(); return; }
+          if (buf.length === size) buf.shift();
+          buf.push(r.value);
+          if (buf.length === size) yield buf.slice();
+        }
+      });
+    }
+  };
+  for (var imName in ipMore) def(IP, imName, ipMore[imName]);
+
+  // ---- String well-formedness, RegExp.escape ----
+  function thisStr(x) { if (x === undefined || x === null) throw new TypeError('String.prototype method called on null or undefined'); return String(x); }
+  var wellFormed = {
+    isWellFormed() {
+      var s = thisStr(this);
+      for (var i = 0; i < s.length; i++) {
+        var c = s.charCodeAt(i);
+        if (c >= 0xD800 && c <= 0xDBFF) { var d = s.charCodeAt(i + 1); if (!(d >= 0xDC00 && d <= 0xDFFF)) return false; i++; }
+        else if (c >= 0xDC00 && c <= 0xDFFF) return false;
+      }
+      return true;
+    },
+    toWellFormed() {
+      var s = thisStr(this), out = '', from = 0;
+      for (var i = 0; i < s.length; i++) {
+        var c = s.charCodeAt(i), lone = false;
+        if (c >= 0xD800 && c <= 0xDBFF) { var d = s.charCodeAt(i + 1); if (d >= 0xDC00 && d <= 0xDFFF) i++; else lone = true; }
+        else if (c >= 0xDC00 && c <= 0xDFFF) lone = true;
+        if (lone) { out += s.slice(from, i) + '\uFFFD'; from = i + 1; }
+      }
+      return out + s.slice(from);
+    }
+  };
+  def(String.prototype, 'isWellFormed', wellFormed.isWellFormed);
+  def(String.prototype, 'toWellFormed', wellFormed.toWellFormed);
+  def(RegExp, 'escape', { escape(s) {
+    if (typeof s !== 'string') throw new TypeError('RegExp.escape requires a string');
+    var out = '', hex = function (n, w) { var h = n.toString(16); while (h.length < w) h = '0' + h; return h; };
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i), ch = s[i];
+      if (i === 0 && ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122))) out += '\\x' + hex(c, 2);
+      else if ('^$\\.*+?()[]{}|/'.indexOf(ch) >= 0) out += '\\' + ch;
+      else if (c >= 9 && c <= 13) out += '\\' + 'tnvfr'[c - 9];
+      else if (c >= 0xD800 && c <= 0xDBFF && s.charCodeAt(i + 1) >= 0xDC00 && s.charCodeAt(i + 1) <= 0xDFFF) { out += ch + s[i + 1]; i++; }
+      else if (",-=<>#&!%:;@~'`\"".indexOf(ch) >= 0 || c === 0x20 || c === 0xA0 || c === 0xFEFF || c === 0x1680 || (c >= 0x2000 && c <= 0x200A) ||
+               c === 0x2028 || c === 0x2029 || c === 0x202F || c === 0x205F || c === 0x3000 || (c >= 0xD800 && c <= 0xDFFF)) out += c <= 0xFF ? '\\x' + hex(c, 2) : '\\u' + hex(c, 4);
+      else out += ch;
+    }
+    return out;
+  } }.escape);
+
+  // ---- Explicit resource management: SuppressedError, DisposableStack, AsyncDisposableStack ----
+  class SuppressedError extends Error {
+    constructor(error, suppressed, message) {
+      super(message);
+      def(this, 'error', error);
+      def(this, 'suppressed', suppressed);
+    }
+  }
+  def(SuppressedError.prototype, 'name', 'SuppressedError');
+  def(globalThis, 'SuppressedError', SuppressedError);
+  function disposer(v, key, what) {
+    if (!isObj(v)) throw new TypeError(String(v) + ' is not an object');
+    var m = v[key];
+    if (m === undefined || m === null) return undefined;
+    if (typeof m !== 'function') throw new TypeError(what + ' is not a function');
+    return m;
+  }
+  function stackOpen(disposed) { if (disposed) throw new ReferenceError('The stack is already disposed'); }
+  class DisposableStack {
+    #stack = []; #disposed = false;
+    get disposed() { return this.#disposed; }
+    dispose() {
+      if (this.#disposed) return undefined;
+      this.#disposed = true;
+      var stack = this.#stack, has = false, err;
+      this.#stack = [];
+      for (var i = stack.length - 1; i >= 0; i--) {
+        try { stack[i].m.call(stack[i].v); } catch (e) { err = has ? new SuppressedError(e, err) : e; has = true; }
+      }
+      if (has) throw err;
+    }
+    use(v) {
+      stackOpen(this.#disposed);
+      if (v === undefined || v === null) return v;
+      var m = disposer(v, Symbol.dispose, 'Symbol.dispose');
+      if (m === undefined) throw new TypeError('The value is not disposable');
+      this.#stack.push({ v: v, m: m });
+      return v;
+    }
+    adopt(v, onDispose) {
+      stackOpen(this.#disposed);
+      callable(onDispose);
+      this.#stack.push({ v: undefined, m: function () { onDispose(v); } });
+      return v;
+    }
+    defer(onDispose) {
+      stackOpen(this.#disposed);
+      callable(onDispose);
+      this.#stack.push({ v: undefined, m: onDispose });
+    }
+    move() {
+      stackOpen(this.#disposed);
+      var out = new DisposableStack();
+      out.#stack = this.#stack;
+      this.#stack = [];
+      this.#disposed = true;
+      return out;
+    }
+  }
+  def(DisposableStack.prototype, Symbol.dispose, DisposableStack.prototype.dispose);
+  Object.defineProperty(DisposableStack.prototype, Symbol.toStringTag, { value: 'DisposableStack', configurable: true });
+  def(globalThis, 'DisposableStack', DisposableStack);
+  async function disposeAll(stack) {
+    var has = false, err, needsAwait = false, awaited = false;
+    for (var i = stack.length - 1; i >= 0; i--) {
+      var r = stack[i];
+      if (r.m === undefined) { needsAwait = true; continue; }
+      try {
+        var x = r.m.call(r.v);
+        if (r.a) { if (r.sync) x = undefined; await x; awaited = true; }
+      } catch (e) { err = has ? new SuppressedError(e, err) : e; has = true; }
+    }
+    if (needsAwait && !awaited) await undefined;
+    if (has) throw err;
+  }
+  // What `using` declarations compile to (see wrap_using in the parser).
+  G.usingStack = function () { return { s: [], h: false, e: undefined }; };
+  G.usingAdd = function (u, v) {
+    if (v === undefined || v === null) return v;
+    var m = disposer(v, Symbol.dispose, 'Symbol.dispose');
+    if (m === undefined) throw new TypeError('The value is not disposable');
+    u.s.push({ v: v, m: m, a: false });
+    return v;
+  };
+  G.usingAddAsync = function (u, v) {
+    if (v === undefined || v === null) { u.s.push({ v: undefined, m: undefined, a: true }); return v; }
+    var m = disposer(v, Symbol.asyncDispose, 'Symbol.asyncDispose'), sync = false;
+    if (m === undefined) { m = disposer(v, Symbol.dispose, 'Symbol.dispose'); sync = true; }
+    if (m === undefined) throw new TypeError('The value is not disposable');
+    u.s.push({ v: v, m: m, a: true, sync: sync });
+    return v;
+  };
+  G.usingFail = function (u, e) { u.h = true; u.e = e; };
+  G.usingDone = function (u) {
+    var s = u.s;
+    for (var i = s.length - 1; i >= 0; i--) {
+      try { s[i].m.call(s[i].v); } catch (e) { u.e = u.h ? new SuppressedError(e, u.e) : e; u.h = true; }
+    }
+    if (u.h) throw u.e;
+  };
+  G.usingDoneAsync = function (u) {
+    return disposeAll(u.s).then(function () { if (u.h) throw u.e; }, function (e) { throw u.h ? new SuppressedError(e, u.e) : e; });
+  };
+  class AsyncDisposableStack {
+    #stack = []; #disposed = false;
+    get disposed() { return this.#disposed; }
+    disposeAsync() {
+      try {
+        if (this.#disposed) return Promise.resolve(undefined);
+        this.#disposed = true;
+        var stack = this.#stack;
+        this.#stack = [];
+      } catch (e) { return Promise.reject(e); }
+      return disposeAll(stack);
+    }
+    use(v) {
+      stackOpen(this.#disposed);
+      if (v === undefined || v === null) { this.#stack.push({ v: undefined, m: undefined, a: true }); return v; }
+      var m = disposer(v, Symbol.asyncDispose, 'Symbol.asyncDispose'), sync = false;
+      if (m === undefined) { m = disposer(v, Symbol.dispose, 'Symbol.dispose'); sync = true; }
+      if (m === undefined) throw new TypeError('The value is not disposable');
+      this.#stack.push({ v: v, m: m, a: true, sync: sync });
+      return v;
+    }
+    adopt(v, onDispose) {
+      stackOpen(this.#disposed);
+      callable(onDispose);
+      this.#stack.push({ v: undefined, m: function () { return onDispose(v); }, a: true });
+      return v;
+    }
+    defer(onDispose) {
+      stackOpen(this.#disposed);
+      callable(onDispose);
+      this.#stack.push({ v: undefined, m: onDispose, a: true });
+    }
+    move() {
+      stackOpen(this.#disposed);
+      var out = new AsyncDisposableStack();
+      out.#stack = this.#stack;
+      this.#stack = [];
+      this.#disposed = true;
+      return out;
+    }
+  }
+  def(AsyncDisposableStack.prototype, Symbol.asyncDispose, AsyncDisposableStack.prototype.disposeAsync);
+  Object.defineProperty(AsyncDisposableStack.prototype, Symbol.toStringTag, { value: 'AsyncDisposableStack', configurable: true });
+  def(globalThis, 'AsyncDisposableStack', AsyncDisposableStack);
+  def(IP, Symbol.dispose, { [Symbol.dispose]() { var r = this.return; if (r !== undefined && r !== null) r.call(this); } }[Symbol.dispose]);
+
+  // ---- Iterator.zip and Iterator.zipKeyed ----
+  function getIter(o) {
+    var m = o[Symbol.iterator];
+    callable(m);
+    var it = m.call(o);
+    if (!isObj(it)) throw new TypeError('Result of the Symbol.iterator method is not an object');
+    return { it: it, next: it.next };
+  }
+  function flattenable(o) {
+    if (!isObj(o)) throw new TypeError(String(o) + ' is not an object');
+    var m = o[Symbol.iterator], it = o;
+    if (m !== undefined && m !== null) { it = m.call(o); if (!isObj(it)) throw new TypeError('Result of the Symbol.iterator method is not an object'); }
+    return { it: it, next: it.next };
+  }
+  // Closes LIST from its end and throws E, whatever the closing does.
+  function closeThrow(list, e) {
+    for (var i = list.length - 1; i >= 0; i--) { try { iterClose(list[i].it); } catch (ignored) {} }
+    throw e;
+  }
+  function zipOptions(options) {
+    if (options === undefined) options = Object.create(null);
+    else if (!isObj(options)) throw new TypeError('options must be an object');
+    var mode = options.mode, pad;
+    if (mode === undefined) mode = 'shortest';
+    if (mode !== 'shortest' && mode !== 'longest' && mode !== 'strict') throw new TypeError('mode must be "shortest", "longest" or "strict"');
+    if (mode === 'longest') { pad = options.padding; if (pad !== undefined && !isObj(pad)) throw new TypeError('padding must be an object'); }
+    return { mode: mode, pad: pad };
+  }
+  function zipCore(iters, mode, padding, finish) {
+    var open = iters.slice();
+    function drop(d) { var i = open.indexOf(d); if (i >= 0) open.splice(i, 1); }
+    // Closes what is still open, last first; an error given (HAS) wins over those of the closing.
+    function closeAll(err, has) {
+      var list = open;
+      open = [];
+      for (var i = list.length - 1; i >= 0; i--) {
+        try {
+          var r = list[i].it.return;
+          if (r !== undefined && r !== null) { r = r.call(list[i].it); if (!has && !isObj(r)) throw new TypeError('Iterator result ' + String(r) + ' is not an object'); }
+        } catch (e) { if (!has) { has = true; err = e; } }
+      }
+      if (has) throw err;
+    }
+    var gen = (function* () {
+      var n = iters.length;
+      if (n === 0) return;
+      for (;;) {
+        var results = [];
+        for (var i = 0; i < n; i++) {
+          var d = iters[i], v, done = false;
+          if (d === null) v = padding[i];
+          else {
+            try { var r = step(d); done = !!r.done; if (!done) v = r.value; } catch (e) { drop(d); closeAll(e, true); }
+            if (done) {
+              drop(d);
+              if (mode === 'shortest') { closeAll(); return; }
+              if (mode === 'strict') {
+                if (i !== 0) closeAll(new TypeError('The iterators do not have the same length'), true);
+                for (var k = 1; k < n; k++) {
+                  var end;
+                  try { end = !!step(iters[k]).done; } catch (e) { drop(iters[k]); closeAll(e, true); }
+                  if (end) drop(iters[k]);
+                  else closeAll(new TypeError('The iterators do not have the same length'), true);
+                }
+                return;
+              }
+              if (open.length === 0) return;
+              iters[i] = null;
+              v = padding[i];
+            }
+          }
+          results.push(v);
+        }
+        var out = finish(results), resumed = false;
+        try { yield out; resumed = true; } finally { if (!resumed) closeAll(); }
+      }
+    })();
+    return new Helper({ return: function () { closeAll(); return {}; } }, gen);
+  }
+  var zipStatics = {
+    zip(iterables, options) {
+      if (!isObj(iterables)) throw new TypeError(String(iterables) + ' is not an object');
+      var opt = zipOptions(options), iters = [], padding = [], input = getIter(iterables), r, v;
+      for (;;) {
+        try { r = step(input); if (r.done) break; v = r.value; } catch (e) { closeThrow(iters, e); }
+        try { iters.push(flattenable(v)); } catch (e) { closeThrow([input].concat(iters), e); }
+      }
+      var n = iters.length;
+      if (opt.mode === 'longest') {
+        if (opt.pad === undefined) { for (var i = 0; i < n; i++) padding.push(undefined); }
+        else {
+          var pi, more = true;
+          try { pi = getIter(opt.pad); } catch (e) { closeThrow(iters, e); }
+          for (var j = 0; j < n; j++) {
+            if (more) { try { r = step(pi); if (r.done) more = false; else padding.push(r.value); } catch (e) { closeThrow(iters, e); } }
+            if (!more) padding.push(undefined);
+          }
+          if (more) {
+            try { var c = pi.it.return; if (c !== undefined && c !== null && !isObj(c.call(pi.it))) throw new TypeError('Iterator result is not an object'); }
+            catch (e) { closeThrow(iters, e); }
+          }
+        }
+      }
+      return zipCore(iters, opt.mode, padding, function (results) { return results; });
+    },
+    zipKeyed(iterables, options) {
+      if (!isObj(iterables)) throw new TypeError(String(iterables) + ' is not an object');
+      var opt = zipOptions(options), iters = [], padding = [], keys = [], all = Reflect.ownKeys(iterables);
+      for (var i = 0; i < all.length; i++) {
+        try {
+          var d = Reflect.getOwnPropertyDescriptor(iterables, all[i]);
+          if (d === undefined || !d.enumerable) continue;
+          var v = iterables[all[i]];
+          if (v === undefined) continue;
+          keys.push(all[i]);
+          iters.push(flattenable(v));
+        } catch (e) { closeThrow(iters, e); }
+      }
+      if (opt.mode === 'longest') {
+        for (var j = 0; j < keys.length; j++) {
+          if (opt.pad === undefined) padding.push(undefined);
+          else { try { padding.push(opt.pad[keys[j]]); } catch (e) { closeThrow(iters, e); } }
+        }
+      }
+      return zipCore(iters, opt.mode, padding, function (results) {
+        var o = Object.create(null);
+        for (var k = 0; k < keys.length; k++) o[keys[k]] = results[k];
+        return o;
+      });
+    }
+  };
+  def(Iterator, 'zip', zipStatics.zip);
+  def(Iterator, 'zipKeyed', zipStatics.zipKeyed);
+
+  // ---- JSON.parse's reviver and JSON.stringify's replacer, over the native text conversion ----
+  var nativeParse = JSON.parse, nativeStringify = JSON.stringify;
+  def(JSON, 'parse', { parse(text, reviver) {
+    var v = nativeParse(text);
+    if (typeof reviver !== 'function') return v;
+    function put(o, k, nv) {
+      if (nv === undefined) Reflect.deleteProperty(o, k);
+      else Reflect.defineProperty(o, k, { value: nv, writable: true, enumerable: true, configurable: true });
+    }
+    function walk(holder, key) {
+      var val = holder[key];
+      if (isObj(val)) {
+        if (Array.isArray(val)) { for (var i = 0, n = toLen(val.length); i < n; i++) put(val, String(i), walk(val, String(i))); }
+        else { var keys = Object.keys(val); for (var j = 0; j < keys.length; j++) put(val, keys[j], walk(val, keys[j])); }
+      }
+      return reviver.call(holder, key, val, {});
+    }
+    return walk({ '': v }, '');
+  } }.parse);
+  def(JSON, 'stringify', { stringify(value, replacer, space) {
+    var fn, list;
+    if (typeof replacer === 'function') fn = replacer;
+    else if (Array.isArray(replacer)) {
+      list = [];
+      for (var i = 0, n = toLen(replacer.length); i < n; i++) {
+        var e = replacer[i], item;
+        if (typeof e === 'string') item = e;
+        else if (typeof e === 'number') item = String(e);
+        else if (isObj(e) && (e instanceof String || e instanceof Number)) item = String(e);
+        else continue;
+        if (list.indexOf(item) < 0) list.push(item);
+      }
+    }
+    if (fn === undefined && list === undefined) return nativeStringify(value, undefined, space);
+    // The value as the replacer leaves it, copied into plain objects and arrays the native conversion then writes.
+    var stack = [];
+    function prop(holder, key) {
+      var v = holder[key];
+      if (isObj(v) || typeof v === 'bigint') { var tj = v.toJSON; if (typeof tj === 'function') v = tj.call(v, key); }
+      if (fn !== undefined) v = fn.call(holder, key, v);
+      if (!isObj(v)) return typeof v === 'symbol' ? undefined : v;
+      if (v instanceof Number) return Number(v);
+      if (v instanceof String) return String(v);
+      if (v instanceof Boolean) return v.valueOf();
+      if (typeof v === 'function') return undefined;
+      if (stack.indexOf(v) >= 0) throw new TypeError('Converting circular structure to JSON');
+      stack.push(v);
+      var out;
+      if (Array.isArray(v)) {
+        out = [];
+        for (var i = 0, n = toLen(v.length); i < n; i++) { var x = prop(v, String(i)); out.push(x === undefined ? null : x); }
+      } else {
+        out = {};
+        var keys = list !== undefined ? list : Object.keys(v);
+        for (var j = 0; j < keys.length; j++) {
+          var y = prop(v, keys[j]);
+          if (y !== undefined) Reflect.defineProperty(out, keys[j], { value: y, writable: true, enumerable: true, configurable: true });
+        }
+      }
+      stack.pop();
+      return out;
+    }
+    return nativeStringify(prop({ '': value }, ''), undefined, space);
+  } }.stringify);
+
+  // ---- Proxy: the traps and their invariants (the native object model calls these with the target and the handler) ----
+  function trapOf(h, name) { var t = h[name]; if (t === undefined || t === null) return undefined; callable(t); return t; }
+  function sameDesc(a, b) {
+    return Object.is(a.value, b.value) && a.get === b.get && a.set === b.set && a.writable === b.writable && a.enumerable === b.enumerable && a.configurable === b.configurable;
+  }
+  // Whether DESC may be applied over CUR on an object that is (not) EXT: ValidateAndApplyPropertyDescriptor without the apply.
+  function compatible(ext, desc, cur) {
+    if (cur === undefined) return ext;
+    if (!cur.configurable) {
+      if (desc.configurable === true) return false;
+      if ('enumerable' in desc && desc.enumerable !== cur.enumerable) return false;
+      var accDesc = 'get' in desc || 'set' in desc, dataDesc = 'value' in desc || 'writable' in desc, accCur = 'get' in cur;
+      if (!accDesc && !dataDesc) return true;
+      if (accDesc !== accCur) return false;
+      if (accCur) {
+        if ('get' in desc && desc.get !== cur.get) return false;
+        if ('set' in desc && desc.set !== cur.set) return false;
+      } else if (!cur.writable) {
+        if (desc.writable === true) return false;
+        if ('value' in desc && !Object.is(desc.value, cur.value)) return false;
+      }
+    }
+    return true;
+  }
+  function toDesc(o) {
+    if (!isObj(o)) throw new TypeError('Property description must be an object');
+    var d = {};
+    if ('enumerable' in o) d.enumerable = !!o.enumerable;
+    if ('configurable' in o) d.configurable = !!o.configurable;
+    if ('value' in o) d.value = o.value;
+    if ('writable' in o) d.writable = !!o.writable;
+    if ('get' in o) { var g = o.get; if (g !== undefined && typeof g !== 'function') throw new TypeError('Getter must be a function'); d.get = g; }
+    if ('set' in o) { var s = o.set; if (s !== undefined && typeof s !== 'function') throw new TypeError('Setter must be a function'); d.set = s; }
+    if (('get' in d || 'set' in d) && ('value' in d || 'writable' in d)) throw new TypeError('Invalid property descriptor. Cannot both specify accessors and a value or writable attribute');
+    return d;
+  }
+  function complete(d) {
+    if ('get' in d || 'set' in d) { if (!('get' in d)) d.get = undefined; if (!('set' in d)) d.set = undefined; }
+    else { if (!('value' in d)) d.value = undefined; if (!('writable' in d)) d.writable = false; }
+    if (!('enumerable' in d)) d.enumerable = false;
+    if (!('configurable' in d)) d.configurable = false;
+    return d;
+  }
+  G.pxGet = function (t, h, k, r) {
+    var trap = trapOf(h, 'get');
+    if (trap === undefined) return Reflect.get(t, k, r);
+    var v = trap.call(h, t, k, r), d = Reflect.getOwnPropertyDescriptor(t, k);
+    if (d !== undefined && !d.configurable) {
+      if ('value' in d && !d.writable && !Object.is(v, d.value)) throw new TypeError("'get' on proxy: the value differs from the target's read-only, non-configurable property");
+      if (!('value' in d) && d.get === undefined && v !== undefined) throw new TypeError("'get' on proxy: the target's non-configurable accessor has no getter");
+    }
+    return v;
+  };
+  G.pxSet = function (t, h, k, v, r) {
+    var trap = trapOf(h, 'set');
+    if (trap === undefined) return Reflect.set(t, k, v, r);
+    if (!trap.call(h, t, k, v, r)) return false;
+    var d = Reflect.getOwnPropertyDescriptor(t, k);
+    if (d !== undefined && !d.configurable) {
+      if ('value' in d && !d.writable && !Object.is(v, d.value)) throw new TypeError("'set' on proxy: the target's property is read-only and non-configurable");
+      if (!('value' in d) && d.set === undefined) throw new TypeError("'set' on proxy: the target's non-configurable accessor has no setter");
+    }
+    return true;
+  };
+  G.pxHas = function (t, h, k) {
+    var trap = trapOf(h, 'has');
+    if (trap === undefined) return Reflect.has(t, k);
+    var r = !!trap.call(h, t, k);
+    if (!r) {
+      var d = Reflect.getOwnPropertyDescriptor(t, k);
+      if (d !== undefined && (!d.configurable || !Reflect.isExtensible(t))) throw new TypeError("'has' on proxy: the target's property cannot be reported as absent");
+    }
+    return r;
+  };
+  G.pxDelete = function (t, h, k) {
+    var trap = trapOf(h, 'deleteProperty');
+    if (trap === undefined) return Reflect.deleteProperty(t, k);
+    if (!trap.call(h, t, k)) return false;
+    var d = Reflect.getOwnPropertyDescriptor(t, k);
+    if (d === undefined) return true;
+    if (!d.configurable) throw new TypeError("'deleteProperty' on proxy: the target's property is non-configurable");
+    if (!Reflect.isExtensible(t)) throw new TypeError("'deleteProperty' on proxy: the target is not extensible");
+    return true;
+  };
+  G.pxGetOwn = function (t, h, k) {
+    var trap = trapOf(h, 'getOwnPropertyDescriptor');
+    if (trap === undefined) return Reflect.getOwnPropertyDescriptor(t, k);
+    var r = trap.call(h, t, k), d = Reflect.getOwnPropertyDescriptor(t, k);
+    if (r !== undefined && !isObj(r)) throw new TypeError("'getOwnPropertyDescriptor' on proxy: the trap returned neither an object nor undefined");
+    if (r === undefined) {
+      if (d === undefined) return undefined;
+      if (!d.configurable || !Reflect.isExtensible(t)) throw new TypeError("'getOwnPropertyDescriptor' on proxy: the target's property cannot be reported as absent");
+      return undefined;
+    }
+    var ext = Reflect.isExtensible(t), res = complete(toDesc(r));
+    if (!compatible(ext, res, d)) throw new TypeError("'getOwnPropertyDescriptor' on proxy: the descriptor is incompatible with the target's property");
+    if (!res.configurable) {
+      if (d === undefined || d.configurable) throw new TypeError("'getOwnPropertyDescriptor' on proxy: a configurable or absent property was reported as non-configurable");
+      if ('writable' in res && !res.writable && d.writable) throw new TypeError("'getOwnPropertyDescriptor' on proxy: a writable property was reported as non-configurable and read-only");
+    }
+    return res;
+  };
+  G.pxDefine = function (t, h, k, desc) {
+    var trap = trapOf(h, 'defineProperty');
+    if (trap === undefined) return Reflect.defineProperty(t, k, desc);
+    var given = toDesc(desc), shown = {};
+    for (var f in given) shown[f] = given[f];
+    if (!trap.call(h, t, k, shown)) return false;
+    var d = Reflect.getOwnPropertyDescriptor(t, k), ext = Reflect.isExtensible(t), nonConfig = given.configurable === false;
+    if (d === undefined) {
+      if (!ext) throw new TypeError("'defineProperty' on proxy: the target is not extensible");
+      if (nonConfig) throw new TypeError("'defineProperty' on proxy: a non-configurable property that the target lacks was defined");
+    } else {
+      if (!compatible(ext, given, d)) throw new TypeError("'defineProperty' on proxy: the descriptor is incompatible with the target's property");
+      if (nonConfig && d.configurable) throw new TypeError("'defineProperty' on proxy: the target's property is configurable");
+      if ('value' in d && !d.configurable && d.writable && given.writable === false) throw new TypeError("'defineProperty' on proxy: the target's property is writable");
+    }
+    return true;
+  };
+  G.pxKeys = function (t, h) {
+    var trap = trapOf(h, 'ownKeys');
+    if (trap === undefined) return Reflect.ownKeys(t);
+    var r = trap.call(h, t);
+    if (!isObj(r)) throw new TypeError("'ownKeys' on proxy: the trap did not return an object");
+    var keys = [], n = toLen(r.length);
+    for (var i = 0; i < n; i++) {
+      var k = r[i];
+      if (typeof k !== 'string' && typeof k !== 'symbol') throw new TypeError("'ownKeys' on proxy: a key is neither a string nor a symbol");
+      if (keys.indexOf(k) >= 0) throw new TypeError("'ownKeys' on proxy: the trap returned a duplicate key");
+      keys.push(k);
+    }
+    var ext = Reflect.isExtensible(t), own = Reflect.ownKeys(t), fixed = [], loose = [];
+    for (var j = 0; j < own.length; j++) {
+      var d = Reflect.getOwnPropertyDescriptor(t, own[j]);
+      (d !== undefined && !d.configurable ? fixed : loose).push(own[j]);
+    }
+    if (ext && fixed.length === 0) return keys;
+    var left = keys.slice();
+    function take(list) {
+      for (var x = 0; x < list.length; x++) {
+        var at = left.indexOf(list[x]);
+        if (at < 0) throw new TypeError("'ownKeys' on proxy: the result lacks a key of the target");
+        left.splice(at, 1);
+      }
+    }
+    take(fixed);
+    if (ext) return keys;
+    take(loose);
+    if (left.length) throw new TypeError("'ownKeys' on proxy: the result has a key the non-extensible target lacks");
+    return keys;
+  };
+  G.pxGetProto = function (t, h) {
+    var trap = trapOf(h, 'getPrototypeOf');
+    if (trap === undefined) return Reflect.getPrototypeOf(t);
+    var p = trap.call(h, t);
+    if (p !== null && !isObj(p)) throw new TypeError("'getPrototypeOf' on proxy: the trap returned neither an object nor null");
+    if (Reflect.isExtensible(t)) return p;
+    if (p !== Reflect.getPrototypeOf(t)) throw new TypeError("'getPrototypeOf' on proxy: the non-extensible target has another prototype");
+    return p;
+  };
+  G.pxSetProto = function (t, h, p) {
+    var trap = trapOf(h, 'setPrototypeOf');
+    if (trap === undefined) return Reflect.setPrototypeOf(t, p);
+    if (!trap.call(h, t, p)) return false;
+    if (Reflect.isExtensible(t)) return true;
+    if (p !== Reflect.getPrototypeOf(t)) throw new TypeError("'setPrototypeOf' on proxy: the non-extensible target has another prototype");
+    return true;
+  };
+  G.pxIsExt = function (t, h) {
+    var trap = trapOf(h, 'isExtensible');
+    if (trap === undefined) return Reflect.isExtensible(t);
+    var r = !!trap.call(h, t);
+    if (r !== Reflect.isExtensible(t)) throw new TypeError("'isExtensible' on proxy: the result differs from the target's");
+    return r;
+  };
+  G.pxPrevent = function (t, h) {
+    var trap = trapOf(h, 'preventExtensions');
+    if (trap === undefined) return Reflect.preventExtensions(t);
+    var r = !!trap.call(h, t);
+    if (r && Reflect.isExtensible(t)) throw new TypeError("'preventExtensions' on proxy: the target is still extensible");
+    return r;
+  };
+  G.pxApply = function (t, h, self, args) {
+    var trap = trapOf(h, 'apply');
+    if (trap === undefined) return Reflect.apply(t, self, args);
+    return trap.call(h, t, self, args);
+  };
+  G.pxConstruct = function (t, h, args, nt) {
+    var trap = trapOf(h, 'construct');
+    if (trap === undefined) return Reflect.construct(t, args, nt);
+    var o = trap.call(h, t, args, nt);
+    if (!isObj(o)) throw new TypeError("'construct' on proxy: the trap did not return an object");
+    return o;
+  };
+
+  G.toDesc = toDesc;
+  G.arrayIter = function (o, what) {
+    return (function* () {
+      for (var i = 0; i < toLen(o.length); i++) yield what === 0 ? i : what === 1 ? o[i] : [i, o[i]];
+    })();
+  };
+  // Object.preventExtensions (1), seal (2) and freeze (3) of a proxy, through its traps.
+  G.pxFreeze = function (o, level) {
+    if (!Reflect.preventExtensions(o)) throw new TypeError("'preventExtensions' on proxy: trap returned falsish");
+    if (level < 2) return;
+    var keys = Reflect.ownKeys(o);
+    for (var i = 0; i < keys.length; i++) {
+      var d = { configurable: false };
+      if (level === 3) { var cur = Reflect.getOwnPropertyDescriptor(o, keys[i]); if (cur === undefined) continue; if ('value' in cur) d.writable = false; }
+      if (!Reflect.defineProperty(o, keys[i], d)) throw new TypeError("'defineProperty' on proxy: trap returned falsish");
+    }
+  };
+  // Object.isExtensible (0), isSealed (2), isFrozen (3).
+  G.pxIsFrozen = function (o, level) {
+    var ext = Reflect.isExtensible(o);
+    if (level === 0) return ext;
+    if (ext) return false;
+    var keys = Reflect.ownKeys(o);
+    for (var i = 0; i < keys.length; i++) {
+      var d = Reflect.getOwnPropertyDescriptor(o, keys[i]);
+      if (d !== undefined && (d.configurable || (level === 3 && 'value' in d && d.writable))) return false;
+    }
+    return true;
+  };
+  def(Proxy, 'revocable', { revocable(target, handler) {
+    var p = new Proxy(target, handler);
+    return { proxy: p, revoke: [() => { G.pxRevoke(p); }][0] };
+  } }.revocable);
+
+  // ---- Modules: namespace objects, the order of evaluation (with top-level await), import() ----
+  G.makeNamespace = function (names, get) {
+    var target = Object.create(null);
+    for (var i = 0; i < names.length; i++) Object.defineProperty(target, names[i], { value: undefined, writable: true, enumerable: true, configurable: false });
+    Object.defineProperty(target, Symbol.toStringTag, { value: 'Module' });
+    Object.preventExtensions(target);
+    function has(k) { return typeof k === 'string' && names.indexOf(k) >= 0; }
+    return new Proxy(target, {
+      get: function (t, k) { return has(k) ? get(k) : t[k]; },
+      getOwnPropertyDescriptor: function (t, k) {
+        if (!has(k)) return Reflect.getOwnPropertyDescriptor(t, k);
+        return { value: get(k), writable: true, enumerable: true, configurable: false };
+      },
+      set: function () { return false; },
+      defineProperty: function (t, k, d) {
+        if (typeof k === 'symbol') return Reflect.defineProperty(t, k, d);
+        if (!has(k)) return false;
+        var cur = get(k);
+        if (d.configurable === true || d.enumerable === false || 'get' in d || 'set' in d || d.writable === false) return false;
+        return 'value' in d ? Object.is(d.value, cur) : true;
+      },
+      deleteProperty: function (t, k) { return typeof k === 'symbol' ? Reflect.deleteProperty(t, k) : !has(k); }
+    });
+  };
+  // A module record (made by modLoad) is { deps, async, run, ns }; the fields below are the specification's
+  // (InnerModuleEvaluation and the async module execution steps). A status of undefined is "linked".
+  var asyncOrder = 0;
+  function modInner(m, stack, index) {
+    if (m.status === 'evaluating-async' || m.status === 'evaluated') { if (m.hasError) throw m.error; return index; }
+    if (m.status === 'evaluating') return index;
+    m.status = 'evaluating';
+    m.dfsIndex = m.dfsAncestor = index++;
+    m.pending = 0;
+    m.asyncParents = [];
+    stack.push(m);
+    for (var i = 0; i < m.deps.length; i++) {
+      var req = m.deps[i];
+      index = modInner(req, stack, index);
+      if (req.status === 'evaluating') { if (req.dfsAncestor < m.dfsAncestor) m.dfsAncestor = req.dfsAncestor; }
+      else { req = req.cycleRoot; if (req.hasError) throw req.error; }
+      if (typeof req.order === 'number') { m.pending++; req.asyncParents.push(m); }
+    }
+    if (m.pending > 0 || m.async) {
+      m.order = asyncOrder++;
+      if (m.pending === 0) modRunAsync(m);
+    } else {
+      m.run();
+    }
+    if (m.dfsAncestor === m.dfsIndex) {
+      for (;;) {
+        var done = stack.pop();
+        done.status = done.order === undefined ? 'evaluated' : 'evaluating-async';
+        done.cycleRoot = m;
+        if (done === m) break;
+      }
+    }
+    return index;
+  }
+  function modRunAsync(m) {
+    var p;
+    try { p = Promise.resolve(m.run()); } catch (e) { p = Promise.reject(e); }
+    p.then(function () { modFulfilled(m); }, function (e) { modRejected(m, e); });
+  }
+  function modGather(m, list) {
+    for (var i = 0; i < m.asyncParents.length; i++) {
+      var p = m.asyncParents[i];
+      if (list.indexOf(p) >= 0 || p.cycleRoot.hasError) continue;
+      if (--p.pending === 0) { list.push(p); if (!p.async) modGather(p, list); }
+    }
+  }
+  function modFulfilled(m) {
+    if (m.status === 'evaluated') return;
+    m.order = 'done';
+    m.status = 'evaluated';
+    if (m.cap) m.cap[1](undefined);
+    var list = [];
+    modGather(m, list);
+    list.sort(function (x, y) { return x.order - y.order; });
+    for (var i = 0; i < list.length; i++) {
+      var p = list[i];
+      if (p.status === 'evaluated') continue;
+      if (p.async) { modRunAsync(p); continue; }
+      try { p.run(); } catch (e) { modRejected(p, e); continue; }
+      p.order = 'done';
+      p.status = 'evaluated';
+      if (p.cap) p.cap[1](undefined);
+    }
+  }
+  function modRejected(m, e) {
+    if (m.status === 'evaluated') return;
+    m.hasError = true;
+    m.error = e;
+    m.status = 'evaluated';
+    m.order = 'done';
+    for (var i = 0; i < m.asyncParents.length; i++) modRejected(m.asyncParents[i], e);
+    if (m.cap) m.cap[2](e);
+  }
+  // Evaluates a linked module and what it imports: a promise for its completion.
+  G.modEvaluate = function (m) {
+    if (m.status === 'evaluating-async' || m.status === 'evaluated') m = m.cycleRoot;
+    if (m.cap) return m.cap[0];
+    var stack = [], cap = G.promiseCap();
+    m.cap = cap;
+    try {
+      modInner(m, stack, 0);
+    } catch (e) {
+      for (var i = 0; i < stack.length; i++) { stack[i].status = 'evaluated'; stack[i].hasError = true; stack[i].error = e; stack[i].cycleRoot = stack[i]; }
+      cap[2](e);
+      return cap[0];
+    }
+    if (m.order === undefined) cap[1](undefined);
+    return cap[0];
+  };
+  G.modMain = function (spec, referrer) {
+    var st = { failed: false, error: undefined };
+    G.modEvaluate(G.modLoad(spec, referrer)).then(undefined, function (e) { st.failed = true; st.error = e; });
+    return st;
+  };
+  G.dynImport = function (spec, referrer) {
+    var cap = G.promiseCap();
+    try { spec = String(spec); } catch (e) { cap[2](e); return cap[0]; }
+    Promise.resolve().then(function () {
+      var m = G.modLoad(spec, referrer);
+      return G.modEvaluate(m).then(function () { return m.ns(); });
+    }).then(cap[1], cap[2]);
+    return cap[0];
+  };
+
+  // Iterator.prototype is %IteratorPrototype%; its constructor and toStringTag are accessors (web compatibility).
+  Object.defineProperty(Iterator, 'prototype', { writable: false });
+  function weirdAccessor(key, value, what) {
+    Object.defineProperty(IP, key, { configurable: true, enumerable: false,
+      get: function () { return value; },
+      set: function (v) {
+        if (!isObj(this)) throw new TypeError(what + ' setter called on a non-object');
+        if (this === IP) throw new TypeError('Cannot assign to ' + what + ' of the iterator prototype');
+        if (Object.prototype.hasOwnProperty.call(this, key)) this[key] = v;
+        else Object.defineProperty(this, key, { value: v, writable: true, enumerable: true, configurable: true });
+      } });
+  }
+  weirdAccessor('constructor', Iterator, 'constructor');
+  weirdAccessor(Symbol.toStringTag, 'Iterator', 'Symbol.toStringTag');
+  def(globalThis, 'Iterator', Iterator);
+
+  def(Array, 'fromAsync', { async fromAsync(items, f, t) {
+    var C = this, mapping = f !== undefined, out, i = 0, v;
+    if (mapping) callable(f);
+    var am = items[Symbol.asyncIterator], sm = am === undefined || am === null ? items[Symbol.iterator] : undefined;
+    if ((am !== undefined && am !== null) || (sm !== undefined && sm !== null)) {
+      out = typeof C === 'function' && C !== Array ? new C() : [];
+      for await (v of (am !== undefined && am !== null ? { [Symbol.asyncIterator]() { return am.call(items); } } : { [Symbol.iterator]() { return sm.call(items); } })) {
+        if (mapping) v = await f.call(t, v, i);
+        Object.defineProperty(out, i++, { value: v, writable: true, enumerable: true, configurable: true });
+      }
+      out.length = i;
+      return out;
+    }
+    var like = Object(items), n = toLen(like.length);
+    out = typeof C === 'function' && C !== Array ? new C(n) : new Array(n);
+    for (; i < n; i++) {
+      v = await like[i];
+      if (mapping) v = await f.call(t, v, i);
+      Object.defineProperty(out, i, { value: v, writable: true, enumerable: true, configurable: true });
+    }
+    out.length = n;
+    return out;
+  } }.fromAsync);
+  // What `for await` walks: the object's async iterator, or its sync one with each value awaited.
+  G.asyncIter = function (obj) {
+    var m = obj[Symbol.asyncIterator];
+    if (m !== undefined && m !== null) {
+      callable(m);
+      var it = m.call(obj);
+      if (!isObj(it)) throw new TypeError('Result of the Symbol.asyncIterator method is not an object');
+      return it;
+    }
+    m = obj[Symbol.iterator];
+    if (typeof m !== 'function') throw new TypeError(String(obj) + ' is not async iterable');
+    var s = m.call(obj);
+    if (!isObj(s)) throw new TypeError('Result of the Symbol.iterator method is not an object');
+    var next = s.next;
+    // A sync iterator seen as an async one: each value is awaited, and a rejected one closes the iterator.
+    function settle(r, close) {
+      if (!isObj(r)) throw new TypeError('Iterator result ' + String(r) + ' is not an object');
+      var done = !!r.done;
+      return Promise.resolve(r.value).then(function (v) { return { value: v, done: done }; }, done || !close ? undefined : function (e) {
+        try { var m = s.return; if (m !== undefined && m !== null) m.call(s); } catch (x) {}
+        throw e;
+      });
+    }
+    return { next: function (v) {
+      try {
+        return settle(arguments.length ? next.call(s, v) : next.call(s), true);
+      } catch (e) { return Promise.reject(e); }
+    }, return: function (v) {
+      try {
+        var m = s.return;
+        if (m === undefined || m === null) return Promise.resolve({ value: v, done: true });
+        return settle(arguments.length ? m.call(s, v) : m.call(s), false);
+      } catch (e) { return Promise.reject(e); }
+    }, throw: function (v) {
+      try {
+        var m = s.throw;
+        if (m === undefined || m === null) {
+          var c = s.return;
+          if (c !== undefined && c !== null && !isObj(c.call(s))) throw new TypeError('Iterator result is not an object');
+          throw new TypeError('The iterator does not provide a throw method');
+        }
+        return settle(arguments.length ? m.call(s, v) : m.call(s), true);
+      } catch (e) { return Promise.reject(e); }
+    } };
+  };
+  G.delegateNoThrow = async function (it) {
+    var m = it.return;
+    if (m !== undefined && m !== null && !isObj(await m.call(it))) throw new TypeError('Iterator result is not an object');
+    throw new TypeError('The iterator does not provide a throw method');
+  };
+  def(globalThis, 'Promise', Promise);
+  def(globalThis, 'queueMicrotask', function queueMicrotask(f) { callable(f); enqueue(f); });
+  def(Object, 'fromEntries', function fromEntries(entries) {
+    var o = {};
+    for (var e of entries) o[e[0]] = e[1];
+    return o;
+  });
+}))JS";
+
+void StateImpl::init_lib() {
+  struct {
+    Str** slot;
+    const char* text;
+  } names[] = {{&a_length, "length"},         {&a_prototype, "prototype"},       {&a_constructor, "constructor"}, {&a_name, "name"},
+               {&a_message, "message"},       {&a_stack, "stack"},               {&a_toString, "toString"},       {&a_valueOf, "valueOf"},
+               {&a_next, "next"},             {&a_done, "done"},                 {&a_value, "value"},             {&a_get, "get"},
+               {&a_set, "set"},               {&a_enumerable, "enumerable"},     {&a_configurable, "configurable"}, {&a_writable, "writable"},
+               {&a_empty, ""},                {&a_undefined, "undefined"},       {&a_null, "null"},               {&a_true, "true"},
+               {&a_false, "false"},           {&a_object, "object"},             {&a_function, "function"},       {&a_number, "number"},
+               {&a_string, "string"},         {&a_boolean, "boolean"},           {&a_symbol, "symbol"},           {&a_callee, "callee"},
+               {&a_toJSON, "toJSON"},         {&a_proto, "__proto__"},           {&a_index, "index"},             {&a_input, "input"},
+               {&a_cause, "cause"},           {&a_join, "join"}};
+  for (auto& n : names) {
+    *n.slot = intern_ascii(n.text);
+    perm.push_back(*n.slot);
+  }
+  struct {
+    Symbol** slot;
+    const char* text;
+  } symbols[] = {{&sym_iterator, "Symbol.iterator"},       {&sym_asyncIterator, "Symbol.asyncIterator"}, {&sym_hasInstance, "Symbol.hasInstance"},
+                 {&sym_toPrimitive, "Symbol.toPrimitive"}, {&sym_toStringTag, "Symbol.toStringTag"},     {&sym_species, "Symbol.species"},
+                 {&sym_isConcatSpreadable, "Symbol.isConcatSpreadable"}, {&sym_unscopables, "Symbol.unscopables"}};
+  for (auto& y : symbols) {
+    *y.slot = new_symbol(intern_ascii(y.text));
+    perm.push_back(*y.slot);
+  }
+
+  object_proto = new_object(nullptr);
+  Function* fproto = new_function(F_NATIVE);
+  fproto->proto = object_proto;
+  fproto->native = function_proto_fn;
+  fproto->name = a_empty;
+  function_proto = fproto;
+  array_proto = new_array();
+  array_proto->proto = object_proto;
+  error_proto = new_object();
+  map_proto = new_object();
+  set_proto = new_object();
+  iter_proto = new_object();
+  global = new_object();
+  auto num = [](std::intptr_t n) { return reinterpret_cast<void*>(n); };
+  auto def = [&](Object* o, const char* name, NativeFn fn, int length, void* data = nullptr) {
+    set_data(o, name, ov(new_native(name, fn, length, data)), P_WRITABLE | P_CONFIG);
+  };
+  set_data(global, "globalThis", ov(global));
+  set_data(global, "NaN", Value::number(NAN), 0);
+  set_data(global, "Infinity", Value::number(INFINITY), 0);
+  set_data(global, "undefined", Value(), 0);
+
+  Function* object = def_ctor(*this, "Object", object_ctor, 1, object_proto);
+  def(object, "keys", object_keys, 1, num(0));
+  def(object, "values", object_keys, 1, num(1));
+  def(object, "entries", object_keys, 1, num(2));
+  def(object, "assign", object_assign, 2);
+  def(object, "create", object_create, 2);
+  def(object, "defineProperty", object_defineProperty, 3);
+  def(object, "defineProperties", object_defineProperties, 2);
+  def(object, "getPrototypeOf", object_getPrototypeOf, 1);
+  def(object, "setPrototypeOf", object_setPrototypeOf, 2);
+  def(object, "getOwnPropertyNames", object_getOwnPropertyNames, 1);
+  def(object, "getOwnPropertySymbols", object_getOwnPropertyNames, 1, num(1));
+  def(object, "getOwnPropertyDescriptor", object_getOwnPropertyDescriptor, 2);
+  def(object, "preventExtensions", object_freeze, 1, num(1));
+  def(object, "seal", object_freeze, 1, num(2));
+  def(object, "freeze", object_freeze, 1, num(3));
+  def(object, "isExtensible", object_isFrozen, 1, num(0));
+  def(object, "isSealed", object_isFrozen, 1, num(2));
+  def(object, "isFrozen", object_isFrozen, 1, num(3));
+  def(object, "is", object_is, 2);
+  def(object, "hasOwn", object_hasOwn, 2);
+  def(object_proto, "hasOwnProperty", object_hasOwnProperty, 1);
+  def(object_proto, "propertyIsEnumerable", object_propertyIsEnumerable, 1);
+  def(object_proto, "isPrototypeOf", object_isPrototypeOf, 1);
+  def(object_proto, "toString", object_toString, 0);
+  def(object_proto, "toLocaleString", object_toString, 0);
+  def(object_proto, "valueOf", object_valueOf, 0);
+  {
+    Accessor* acc = new Accessor;
+    link(acc, G_ACC);
+    acc->get = ov(new_native("get __proto__", object_proto_get, 0));
+    acc->set = ov(new_native("set __proto__", object_proto_set, 1));
+    set_data(object_proto, a_proto, mk(T_OBJ, acc), P_ACCESSOR | P_CONFIG);
+  }
+
+  def_ctor(*this, "Function", function_ctor, 1, function_proto);
+  def(function_proto, "call", fn_call, 1);
+  def(function_proto, "apply", fn_apply, 2);
+  def(function_proto, "bind", function_bind, 1);
+  def(function_proto, "toString", function_toString, 0);
+
+  Function* array = def_ctor(*this, "Array", array_ctor, 1, array_proto);
+  def(array, "isArray", array_isArray, 1);
+  def(array, "of", array_of, 0);
+  def(array_proto, "push", array_push, 1);
+  def(array_proto, "pop", array_pop, 0);
+  def(array_proto, "shift", array_shift, 0);
+  def(array_proto, "unshift", array_unshift, 1);
+  def(array_proto, "slice", array_slice, 2);
+  def(array_proto, "splice", array_splice, 2);
+  def(array_proto, "concat", array_concat, 1);
+  def(array_proto, "join", array_join, 1);
+  def(array_proto, "toString", array_join, 0);
+  def(array_proto, "reverse", array_reverse, 0);
+  def(array_proto, "indexOf", array_indexOf, 1, num(0));
+  def(array_proto, "lastIndexOf", array_indexOf, 1, num(1));
+  def(array_proto, "includes", array_indexOf, 1, num(2));
+  def(array_proto, "fill", array_fill, 1);
+  def(array_proto, "at", array_at, 1);
+  def(array_proto, "keys", array_iter, 0, num(IW_KEYS));
+  def(array_proto, "entries", array_iter, 0, num(IW_ENTRIES));
+  Value values = ov(new_native("values", array_iter, 0, num(IW_VALUES)));
+  set_data(array_proto, "values", values);
+  add_prop(array_proto, sym_iterator, values, P_WRITABLE | P_CONFIG);
+
+  Object* iterator_proto = new_object();  // %IteratorPrototype%: the built-in iterators and the generators inherit it
+  iter_proto->proto = iterator_proto;
+  def(iter_proto, "next", iter_next_fn, 0);
+  add_prop(iterator_proto, sym_iterator, ov(new_native("[Symbol.iterator]", return_this, 0)), P_WRITABLE | P_CONFIG);
+
+  const char* errors[] = {"Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError"};
+  Function* error_ctor_fn = nullptr;
+  for (const char* name : errors) {
+    Object* proto = error_ctor_fn ? new_object(error_proto) : error_proto;
+    Function* f = new_native(name, error_ctor, 1, proto);
+    f->ctor = true;
+    if (error_ctor_fn) f->proto = error_ctor_fn;
+    else error_ctor_fn = f, def(f, "isError", error_isError, 1);
+    set_data(f, a_prototype, ov(proto), 0);
+    set_data(proto, a_constructor, ov(f), P_WRITABLE | P_CONFIG);
+    set_data(proto, a_name, sv(intern_ascii(name)), P_WRITABLE | P_CONFIG);
+    set_data(proto, a_message, sv(a_empty), P_WRITABLE | P_CONFIG);
+    set_data(global, name, ov(f));
+    error_protos.push_back({name, proto});
+  }
+  def(error_proto, "toString", error_toString, 0);
+
+  Function* map = def_ctor(*this, "Map", map_ctor, 0, map_proto);
+  (void)map;
+  def(map_proto, "get", map_get, 1);
+  def(map_proto, "set", map_set, 2);
+  def(map_proto, "has", map_has, 1);
+  def(map_proto, "delete", map_delete, 1);
+  def(map_proto, "clear", map_clear, 0);
+  def(map_proto, "keys", map_iter, 0, num(IW_KEYS));
+  def(map_proto, "values", map_iter, 0, num(IW_VALUES));
+  Value map_entries = ov(new_native("entries", map_iter, 0, num(IW_ENTRIES)));
+  set_data(map_proto, "entries", map_entries);
+  add_prop(map_proto, sym_iterator, map_entries, P_WRITABLE | P_CONFIG);
+  Function* set = new_native("Set", map_ctor, 0, num(1));
+  set->ctor = true;
+  set_data(set, a_prototype, ov(set_proto), 0);
+  set_data(set_proto, a_constructor, ov(set), P_WRITABLE | P_CONFIG);
+  set_data(global, "Set", ov(set));
+  def(set_proto, "add", set_add, 1);
+  def(set_proto, "has", map_has, 1, num(1));
+  def(set_proto, "delete", map_delete, 1, num(1));
+  def(set_proto, "clear", map_clear, 0, num(1));
+  def(set_proto, "entries", map_iter, 0, num(IW_ENTRIES | 8));
+  Value set_values = ov(new_native("values", map_iter, 0, num(IW_VALUES | 8)));
+  set_data(set_proto, "values", set_values);
+  set_data(set_proto, "keys", set_values);
+  add_prop(set_proto, sym_iterator, set_values, P_WRITABLE | P_CONFIG);
+  for (Object* p : {map_proto, set_proto}) {
+    Accessor* acc = new Accessor;
+    link(acc, G_ACC);
+    acc->get = ov(new_native("size", map_size, 0, p == set_proto ? num(1) : nullptr));
+    set_data(p, intern_ascii("size"), mk(T_OBJ, acc), P_ACCESSOR | P_CONFIG);
+  }
+
+  init_lib_text(*this);
+
+  Function* symbol = def_ctor(*this, "Symbol", symbol_ctor, 0, symbol_proto);
+  set_data(symbol, "iterator", mk(T_SYM, sym_iterator), 0);
+
+  Object* console = new_object();
+  set_data(global, "console", ov(console));
+  for (const char* name : {"log", "info", "debug"}) def(console, name, console_log, 0);
+  for (const char* name : {"error", "warn"}) def(console, name, console_log, 0, num(1));
+  def(global, "print", console_log, 0);
+  eval_fn = new_native("eval", global_eval, 1);
+  set_data(global, "eval", ov(eval_fn));
+  init_lib_date(*this);
+
+  init_lib_more(*this);
+  generics = new_object(nullptr);
+  init_lib_regex(*this);
+  init_lib_typed(*this);
+  Value installer, ignored;
+  generator_proto = new_object(iter_proto->proto);
+  set_data(generics, "IteratorPrototype", ov(iter_proto->proto));
+  def(generator_proto, "next", gen_resume, 1, num(0));
+  def(generator_proto, "throw", gen_resume, 1, num(1));
+  def(generator_proto, "return", gen_resume, 1, num(2));
+  add_prop(generator_proto, sym_toStringTag, sv(intern_ascii("Generator")), P_CONFIG);
+  async_generator_proto = new_object();
+  def(async_generator_proto, "next", agen_method, 1, num(0));
+  def(async_generator_proto, "throw", agen_method, 1, num(1));
+  def(async_generator_proto, "return", agen_method, 1, num(2));
+  add_prop(async_generator_proto, sym_asyncIterator, ov(new_native("[Symbol.asyncIterator]", return_this, 0)), P_WRITABLE | P_CONFIG);
+  add_prop(async_generator_proto, sym_toStringTag, sv(intern_ascii("AsyncGenerator")), P_CONFIG);
+  Value prelude_args[3] = {ov(new_native("def", prelude_def, 3)), ov(generics), ov(new_native("enqueue", prelude_enqueue, 1))};
+  init_lib_proxy(*this);
+  init_lib_bigint(*this);
+  init_lib_module(*this);
+  if (!run_source(*this, kPrelude, "<prelude>", installer) || !call(installer, Value(), prelude_args, 3, ignored)) {
+    Result r = error_result();
+    fprintf(stderr, "nfcast-js: the prelude failed: %s: %s\n%s\n", r.exc_type.c_str(), r.message.c_str(), r.stack.c_str());
+    abort();
+  }
+}
+
+}  // namespace js
+}  // namespace nfcast

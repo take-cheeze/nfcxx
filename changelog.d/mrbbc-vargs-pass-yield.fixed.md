@@ -1,0 +1,1 @@
+- mrbbc lowering: a method that passes a parameter on to an index-reading method and later gives the scan up (yield) no longer emits a read of an undeclared slot.

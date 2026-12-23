@@ -1,0 +1,2095 @@
+// nfcast-js: the evaluator (docs/notes/nfcast-js.md). One loop runs the top frame; a JavaScript call pushes a frame and the
+// loop goes on in it, so JavaScript never recurses on the C stack. Only JavaScript called from C (a native calling back, a
+// getter or toString reached from inside a helper) nests a run().
+#include <algorithm>
+
+#include "nfcast_js_impl.hpp"
+
+namespace nfcast {
+namespace js {
+
+void StateImpl::ensure_stack() {
+  if (stack) return;
+  std::size_t n = S.stack_slots < 1024 ? 1024 : S.stack_slots;
+  stack = new Value[n];
+  stack_end = stack + n;
+  sp = stack;
+  std::size_t nf = static_cast<std::size_t>(S.max_depth < 16 ? 16 : S.max_depth) + 2;
+  frames = new Frame[nf];
+  frames_end = frames + nf;
+  fp = frames;
+}
+
+static bool stack_overflow(StateImpl& I) { return I.throw_error("RangeError", "Maximum call stack size exceeded"); }
+
+bool StateImpl::call(Value fn, Value thisv, const Value* args, int n, Value& out) {
+  ensure_stack();
+  has_exc = false;
+  if (!is_callable(fn)) return throw_type("%s is not a function", inspect(fn, 1).c_str());
+  if (sp + n + 10 > stack_end) return stack_overflow(*this);
+  Value* save = sp;
+  *sp++ = fn;
+  *sp++ = thisv;
+  for (int i = 0; i < n; i++) *sp++ = args[i];
+  Frame* before = fp;
+  if (!do_call(n, R_NORMAL, false, Value()) && fp == before) {
+    sp = save;
+    return false;
+  }
+  if (fp != before) {
+    fp->entry = true;
+    if (!run()) {
+      sp = save;
+      return false;
+    }
+  }
+  out = sp[-1];
+  sp = save;
+  return true;
+}
+
+bool StateImpl::construct(Value fn, const Value* args, int n, Value& out, Value new_target) {
+  ensure_stack();
+  if (!is_callable(fn)) return throw_type("%s is not a constructor", inspect(fn, 1).c_str());
+  if (sp + n + 10 > stack_end) return stack_overflow(*this);
+  Value* save = sp;
+  *sp++ = fn;
+  *sp++ = Value();
+  for (int i = 0; i < n; i++) *sp++ = args[i];
+  Frame* before = fp;
+  if (!do_call(n, R_NORMAL, true, new_target.is_uninit() ? fn : new_target)) {
+    sp = save;
+    return false;
+  }
+  if (fp != before) {
+    fp->entry = true;
+    if (!run()) {
+      sp = save;
+      return false;
+    }
+  }
+  out = sp[-1];
+  sp = save;
+  return true;
+}
+
+// Hands a for-of step's result object to the loop in the running frame: its value is pushed, or the loop is left.
+static bool forof_deliver(StateImpl& I, Value r, int exit) {
+  if (r.t != T_OBJ) return I.throw_type("Iterator result %s is not an object", I.inspect(r, 1).c_str());
+  Value d, v;
+  if (!I.get(r, I.a_done, d)) return false;
+  if (I.truthy(d)) {
+    I.fp->pc = I.fp->code->code.data() + exit;
+    return true;
+  }
+  if (!I.get(r, I.a_value, v)) return false;
+  *I.sp++ = v;
+  return true;
+}
+
+static bool deliver(StateImpl& I, Value v, RetKind rk, int aux) {
+  switch (rk) {
+    case R_NORMAL: *I.sp++ = v; return true;
+    case R_SUPER:
+      I.fp->thisv = v;
+      *I.sp++ = v;
+      return true;
+    case R_DISCARD: return true;
+    default: return forof_deliver(I, v, aux);
+  }
+}
+
+bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target, int aux) {
+  Value* argv = sp - nargs;
+  Function* fn;
+  for (;;) {
+    Value fnv = argv[-2];
+    if (!is_callable(fnv)) return throw_type("%s is not a %s", inspect(fnv, 1).c_str(), construct ? "constructor" : "function");
+    fn = static_cast<Function*>(as_obj(fnv));
+    if (fn->fkind != F_BOUND) break;
+    int nb = static_cast<int>(fn->bound_args.size());
+    if (sp + nb + 10 > stack_end) return stack_overflow(*this);
+    for (int i = nargs - 1; i >= 0; i--) argv[i + nb] = argv[i];
+    for (int i = 0; i < nb; i++) argv[i] = fn->bound_args[i];
+    sp += nb;
+    nargs += nb;
+    if (!construct) argv[-1] = fn->bound_this;
+    else if (new_target.t == T_OBJ && new_target.p == fn) new_target = ov(fn->target);
+    argv[-2] = ov(fn->target);
+  }
+  if (fn->fkind == F_NATIVE && !construct && (fn->native == fn_call || fn->native == fn_apply)) {
+    // f.call(t, ...) and f.apply(t, args) become the call of F itself, so they do not nest a run.
+    bool apply = fn->native == fn_apply;
+    Value target = argv[-1], t = nargs > 0 ? argv[0] : Value(), list = nargs > 1 ? argv[1] : Value();
+    argv[-2] = target;
+    argv[-1] = t;
+    if (!apply) {
+      for (int i = 1; i < nargs; i++) argv[i - 1] = argv[i];
+      if (nargs > 0) nargs--, sp--;
+    } else {
+      sp = argv;
+      nargs = 0;
+      if (!list.is_nullish()) {
+        std::vector<Value> items;
+        if (list.t == T_OBJ && (as_obj(list)->cls == C_ARRAY || as_obj(list)->cls == C_ARGUMENTS)) {
+          if (!iterate(list, items)) return false;
+        } else if (list.t == T_OBJ) {
+          Value lv;
+          double len;
+          if (!get(list, a_length, lv) || !to_integer(lv, len)) return false;
+          for (double i = 0; i < len; i++) {
+            Value e;
+            if (get_prop(list, key_index(static_cast<std::uint32_t>(i)), e) < 0) return false;
+            items.push_back(e);
+          }
+        } else {
+          return throw_type("CreateListFromArrayLike called on non-object");
+        }
+        if (sp + items.size() + 10 > stack_end) return stack_overflow(*this);
+        for (Value& e : items) *sp++ = e;
+        nargs = static_cast<int>(items.size());
+      }
+    }
+    return do_call(nargs, rk, false, Value(), aux);
+  }
+  if (fn->fkind == F_NATIVE && fn->native == gen_resume && !construct) {
+    Value self = argv[-1], v = nargs > 0 ? argv[0] : Value();
+    if (self.t != T_OBJ || as_obj(self)->cls != C_GENERATOR || static_cast<GenObj*>(as_obj(self))->is_async)
+      return throw_type("%s method called on incompatible receiver %s", utf16_to_utf8(fn->name->s).c_str(), inspect(self, 1).c_str());
+    sp = argv - 2;
+    return resume_gen(static_cast<GenObj*>(as_obj(self)), static_cast<int>(reinterpret_cast<std::intptr_t>(fn->data)), v, rk, aux);
+  }
+  if (fn->fkind == F_NATIVE) {
+    if (construct && !fn->ctor) return throw_type("%s is not a constructor", fn->name && !fn->name->s.empty() ? utf16_to_utf8(fn->name->s).c_str() : "function");
+    CallArgs a;
+    a.this_val = construct ? Value() : argv[-1];
+    a.argv = argv;
+    a.argc = nargs;
+    if (construct) a.new_target = new_target;
+    run_depth++;  // what the native calls is a nested run: it does not collect, so the native's values need no rooting
+    NRes r = fn->native(S, a, fn->data);
+    run_depth--;
+    if (r.k == NRes::Err) {
+      if (!has_exc) throw_error("Error", "a native function failed without raising an error");
+      return false;
+    }
+    has_exc = false;
+    sp = argv - 2;
+    return deliver(*this, r.v, rk, aux);
+  }
+  FuncProto* p = fn->code;
+  std::uint8_t kind = fn->fkind;
+  if (construct) {
+    if (kind == F_ARROW || kind == F_METHOD || p->is_generator || p->is_async) return throw_type("%s is not a constructor", inspect(ov(fn), 1).c_str());
+  } else if (kind == F_CLASS_BASE || kind == F_CLASS_DERIVED) {
+    return throw_type("Class constructor %s cannot be invoked without 'new'", fn->name ? utf16_to_utf8(fn->name->s).c_str() : "");
+  }
+  if (fp + 1 >= frames_end || fp - frames >= S.max_depth || argv + p->nlocals + p->max_stack + 12 > stack_end) return stack_overflow(*this);
+  Value thisv;
+  if (construct) {
+    if (kind == F_CLASS_DERIVED) {
+      thisv = Value::uninit();
+    } else {
+      Object* proto = object_proto;
+      if (new_target.t == T_OBJ) {
+        Value pv = get_data(as_obj(new_target), a_prototype);
+        if (pv.t == T_OBJ) proto = as_obj(pv);
+      }
+      thisv = ov(new_object(proto));
+    }
+  } else if (kind == F_ARROW) {
+    thisv = fn->bound_this;
+    if (!fn->bound_args.empty()) new_target = fn->bound_args[0];  // new.target is the enclosing function's
+  } else {
+    thisv = argv[-1];
+    if (!p->strict && thisv.t != T_OBJ) {  // sloppy code sees the global object, or the primitive boxed
+      Object* boxed = global;
+      if (!thisv.is_nullish() && !to_object(thisv, boxed)) return false;
+      thisv = ov(boxed);
+    }
+  }
+  Value args_obj, rest;
+  if (p->args_slot >= 0) {
+    Array* a = new_array(0);
+    a->cls = C_ARGUMENTS;
+    a->proto = object_proto;
+    a->elems.assign(argv, argv + nargs);
+    add_prop(a, a_length, Value::number(nargs), P_WRITABLE | P_CONFIG);
+    args_obj = ov(a);
+  }
+  if (p->rest_slot >= 0) {
+    Array* a = new_array(0);
+    if (nargs > p->nparams) a->elems.assign(argv + p->nparams, argv + nargs);
+    rest = ov(a);
+  }
+  for (int i = nargs < p->nparams ? nargs : p->nparams; i < p->nlocals; i++) argv[i] = Value();
+  sp = argv + p->nlocals;
+  if (p->args_slot >= 0) argv[p->args_slot] = args_obj;
+  if (p->rest_slot >= 0) argv[p->rest_slot] = rest;
+  if (p->self_slot >= 0) argv[p->self_slot] = ov(fn);
+  for (int s : p->cellvars) {
+    Cell* c = new Cell;
+    link(c, G_CELL);
+    c->v = argv[s];
+    argv[s] = mk(T_CELL, c);
+  }
+  Frame* f = ++fp;
+  f->fn = fn;
+  f->code = p;
+  f->pc = p->code.data();
+  f->base = argv;
+  f->thisv = thisv;
+  f->new_target = construct || kind == F_ARROW ? new_target : Value();
+  f->rk = rk;
+  f->construct = construct;
+  f->entry = false;
+  f->aux = aux;
+  f->gen = nullptr;
+  if (p->is_generator || p->is_async) {
+    // The activation is not run now: it becomes a generator (or an async function's coroutine) holding the frame.
+    GenObj* g = new GenObj;
+    g->cls = C_GENERATOR;
+    g->proto = generator_proto;
+    link(g, G_OBJ);
+    g->fn = fn;
+    g->thisv = thisv;
+    g->new_target = f->new_target;
+    if (p->is_generator) {
+      // The frame runs on through the parameters' defaults and patterns; GEN_START then hands the generator back.
+      g->is_async = g->agen = p->is_async;
+      if (g->agen) g->proto = async_generator_proto;
+      Value pv = get_data(fn, a_prototype);
+      if (pv.t == T_OBJ) g->proto = as_obj(pv);
+      g->state = G_RUNNING;
+      f->gen = g;
+      return true;
+    }
+    g->stack.assign(argv - 2, sp);
+    g->pc = 0;
+    fp--;
+    sp = argv - 2;
+    // An async function: it runs now, up to its first await; the caller gets the promise of its result.
+    g->is_async = true;
+    *sp++ = ov(g);  // rooted while JavaScript runs below
+    Value cap, promise;
+    bool ok = call(get_data(generics, intern_ascii("promiseCap")), Value(), nullptr, 0, cap);
+    if (ok) {
+      Array* c = static_cast<Array*>(as_obj(cap));
+      promise = c->elems[0];
+      g->resolve = c->elems[1];
+      g->reject = c->elems[2];
+      *sp++ = promise;
+      ok = async_step(g, 0, Value());
+      sp--;
+    }
+    sp--;
+    return ok && deliver(*this, promise, rk, aux);
+  }
+  return true;
+}
+
+Value StateImpl::iter_result(Value v, bool done) {
+  Object* r = new_object();
+  add_prop(r, a_value, v, P_ALL);
+  add_prop(r, a_done, Value::boolean(done), P_ALL);
+  return ov(r);
+}
+
+bool StateImpl::resume_gen(GenObj* g, int mode, Value v, RetKind rk, int aux) {
+  if (g->state == G_RUNNING) return throw_type("Generator is already running");
+  if (g->state == G_SUSPENDED && g->delegating && mode != 0) {
+    // Suspended in yield*: throw() and return() go to the delegate first.
+    Value it = g->stack.back(), m;
+    if (it.t == T_OBJ && as_obj(it)->cls != C_ITER) {
+      if (!get(it, intern_ascii(mode == 1 ? "throw" : "return"), m)) return false;
+      if (is_callable(m)) {
+        g->state = G_RUNNING;
+        Value r, d, x;
+        bool ok = call(m, it, &v, 1, r);
+        g->state = G_SUSPENDED;
+        if (!ok) {
+          g->delegating = false;
+          Value e = exc;
+          has_exc = false;
+          return resume_gen(g, 1, e, rk, aux);
+        }
+        if (r.t != T_OBJ) return throw_type("Iterator result %s is not an object", inspect(r, 1).c_str());
+        if (!get(r, a_done, d) || !get(r, a_value, x)) return false;
+        if (!truthy(d)) return deliver(*this, g->is_async ? x : iter_result(x, false), rk, aux);
+        g->delegating = false;
+        if (mode == 2) return resume_gen(g, 2, x, rk, aux);
+        g->stack.pop_back();  // the delegate is done: the yield* expression is its value
+        g->pc = g->delegate_exit;
+        return resume_gen(g, 0, x, rk, aux);
+      }
+      if (mode == 1) {
+        // No throw method: the delegate is closed and the protocol violation reported.
+        Value ret;
+        if (!get(it, intern_ascii("return"), ret)) return false;
+        Value ignored;
+        if (is_callable(ret) && !call(ret, it, nullptr, 0, ignored)) return false;
+        g->delegating = false;
+        throw_type("The iterator does not provide a 'throw' method");
+        Value e = exc;
+        has_exc = false;
+        return resume_gen(g, 1, e, rk, aux);
+      }
+    }
+    g->delegating = false;
+  }
+  if (g->state == G_DONE || (g->state == G_START && mode != 0)) {
+    g->state = G_DONE;
+    g->stack.clear();
+    if (mode == 1) return throw_value(v);
+    return deliver(*this, g->is_async ? v : iter_result(mode == 2 ? v : Value(), true), rk, aux);
+  }
+  FuncProto* p = g->fn->code;
+  if (fp + 1 >= frames_end || fp - frames >= S.max_depth || sp + g->stack.size() + p->max_stack + 12 > stack_end) return throw_error("RangeError", "Maximum call stack size exceeded");
+  Value* bottom = sp;
+  for (Value& x : g->stack) *sp++ = x;
+  bool started = g->state == G_SUSPENDED;
+  Frame* f = ++fp;
+  f->fn = g->fn;
+  f->code = p;
+  f->pc = p->code.data() + g->pc;
+  f->base = bottom + 2;
+  f->thisv = g->thisv;
+  f->new_target = g->new_target;
+  f->rk = rk;
+  f->construct = false;
+  f->entry = false;
+  f->aux = aux;
+  f->gen = g;
+  for (auto& h : g->handlers) handlers.push_back(Handler{f, p->code.data() + h.pc, bottom + h.sp, h.finally});
+  g->handlers.clear();
+  g->stack.clear();
+  g->state = G_RUNNING;
+  g->delegating = false;
+  if (!started) return true;
+  if (mode == 0) {
+    *sp++ = v;
+    return true;
+  }
+  if (mode == 1) return throw_value(v);
+  g->ret = v;
+  return throw_value(Value::uninit());  // the frame's finally blocks run, then it returns g->ret (do_throw)
+}
+
+bool StateImpl::resume_nested(GenObj* g, int mode, Value v, Value& out) {
+  ensure_stack();
+  if (run_depth > 180) return throw_error("RangeError", "Maximum call stack size exceeded");
+  Value* save = sp;
+  Frame* before = fp;
+  bool ok = resume_gen(g, mode, v, R_NORMAL, 0);
+  if (fp != before) {
+    fp->entry = true;
+    ok = run();
+  }
+  if (ok) out = sp[-1];
+  sp = save;
+  return ok;
+}
+
+static NRes async_continue(State& S, const CallArgs& a, void* data) {
+  // `this` is the coroutine (the function is bound to it); data: 0 the awaited promise was fulfilled, 1 rejected
+  GenObj* co = static_cast<GenObj*>(as_obj(a.this_val));
+  if (!S.I->async_step(co, data ? 1 : 0, a[0])) return NRes::err();
+  return NRes::ret();
+}
+
+// V is awaited: CONTINUATION (bound to CO; its data 0 for fulfilled, 1 for rejected) runs when it settles.
+bool StateImpl::await_then(Value v, GenObj* co, NativeFn continuation) {
+  Value args[3] = {v, Value(), Value()}, ignored;
+  for (int i = 0; i < 2; i++) {
+    Function* b = new_function(F_BOUND);
+    b->target = new_native("", continuation, 1, reinterpret_cast<void*>(static_cast<std::intptr_t>(i)));
+    b->bound_this = ov(co);
+    args[1 + i] = ov(b);
+  }
+  return call(get_data(generics, intern_ascii("awaitValue")), Value(), args, 3, ignored);
+}
+
+bool StateImpl::async_step(GenObj* co, int mode, Value v) {
+  Value out, ignored;
+  if (!resume_nested(co, mode, v, out)) {
+    Value e = exc;
+    has_exc = false;
+    return call(co->reject, Value(), &e, 1, ignored);
+  }
+  if (co->state == G_DONE) return call(co->resolve, Value(), &out, 1, ignored);
+  return await_then(out, co, async_continue);
+}
+
+static NRes agen_continue(State& S, const CallArgs& a, void* data) {
+  if (!S.I->agen_step(static_cast<GenObj*>(as_obj(a.this_val)), data ? 1 : 0, a[0])) return NRes::err();
+  return NRes::ret();
+}
+
+// Runs an async generator for the request at the head of its queue, until it awaits (it goes on when the promise
+// settles), yields or ends (the request's promise is settled and the next request is taken).
+bool StateImpl::agen_step(GenObj* g, int mode, Value v) {
+  g->awaiting = false;
+  Value out, ignored;
+  bool ok = resume_nested(g, mode, v, out);
+  if (ok && g->state != G_DONE && g->awaiting) return await_then(out, g, agen_continue);
+  GenObj::Request r = g->queue.front();
+  g->queue.erase(g->queue.begin());
+  if (!ok) {
+    Value e = exc;
+    has_exc = false;
+    if (!call(r.reject, Value(), &e, 1, ignored)) return false;
+  } else {
+    Value res = iter_result(out, g->state == G_DONE);
+    if (!call(r.resolve, Value(), &res, 1, ignored)) return false;
+  }
+  return agen_drain(g);
+}
+
+bool StateImpl::agen_drain(GenObj* g) {
+  while (!g->queue.empty() && g->state != G_RUNNING && !g->awaiting) {
+    GenObj::Request r = g->queue.front();
+    if (g->state == G_DONE || (g->state == G_START && r.mode != 0)) {
+      g->state = G_DONE;
+      g->stack.clear();
+      g->queue.erase(g->queue.begin());
+      Value ignored, res = r.mode == 1 ? r.v : iter_result(r.mode == 2 ? r.v : Value(), true);
+      if (!call(r.mode == 1 ? r.reject : r.resolve, Value(), &res, 1, ignored)) return false;
+      continue;
+    }
+    return agen_step(g, r.mode, r.v);
+  }
+  return true;
+}
+
+void StateImpl::run_jobs() {
+  while (job_head < jobs.size()) {
+    Value fn = jobs[job_head++], ignored;
+    if (!call(fn, Value(), nullptr, 0, ignored)) {
+      Result r = error_result();
+      S.err("Uncaught (in a promise job) " + r.exc_type + (r.exc_type.empty() ? "" : ": ") + r.message + "\n");
+    }
+  }
+  jobs.clear();
+  job_head = 0;
+}
+
+NRes gen_resume(State& S, const CallArgs& a, void*) { return S.error("TypeError", "A generator method was called in a way nfcast-js does not support"); }
+
+bool StateImpl::instance_of(Value v, Value ctor, bool& out, bool ordinary) {
+  if (!ordinary && ctor.t == T_OBJ) {
+    Value h;
+    if (!get(ctor, sym_hasInstance, h)) return false;
+    Prop* dflt = find_own(function_proto, sym_hasInstance);
+    if (!h.is_nullish() && !(dflt && h.t == T_OBJ && dflt->v.p == h.p)) {
+      if (!is_callable(h)) return throw_type("Symbol.hasInstance is not a function");
+      Value r;
+      if (!call(h, ctor, &v, 1, r)) return false;
+      out = truthy(r);
+      return true;
+    }
+  }
+  if (!is_callable(ctor)) return throw_type("Right-hand side of 'instanceof' is not %s", ctor.t == T_OBJ ? "callable" : "an object");
+  Function* f = static_cast<Function*>(as_obj(ctor));
+  while (f->fkind == F_BOUND) f = f->target;
+  out = false;
+  if (v.t != T_OBJ) return true;
+  Value pv;
+  if (!get(ov(f), a_prototype, pv)) return false;
+  if (pv.t != T_OBJ) return throw_type("Function has non-object prototype in instanceof check");
+  Object* o = nullptr;
+  if (!get_proto(as_obj(v), o)) return false;
+  while (o) {
+    if (o == as_obj(pv)) {
+      out = true;
+      break;
+    }
+    if (!get_proto(o, o)) return false;
+  }
+  return true;
+}
+
+namespace {
+
+// The slow paths of the operators: operands at sp[-2] and sp[-1], the result replaces them.
+bool add_slow(StateImpl& I) {
+  Value a, b;
+  if (!I.to_primitive(I.sp[-2], 0, a) || !I.to_primitive(I.sp[-1], 0, b)) return false;
+  if (a.t == T_STR || b.t == T_STR) {
+    Str *x, *y;
+    if (!I.to_str(a, x) || !I.to_str(b, y)) return false;
+    I.sp[-2] = y->s.empty() ? sv(x) : x->s.empty() ? sv(y) : sv(I.new_str(x->s + y->s));
+  } else {
+    Value x, y;
+    if (!I.to_numeric(a, x) || !I.to_numeric(b, y)) return false;
+    if (x.t == T_BIGINT || y.t == T_BIGINT) {
+      if (x.t != y.t) return I.throw_type("Cannot mix BigInt and other types, use explicit conversions");
+      if (!I.bigint_binary(OP_ADD, x, y, x)) return false;
+      I.sp[-2] = x;
+    } else {
+      I.sp[-2] = Value::number(x.n + y.n);
+    }
+  }
+  I.sp--;
+  return true;
+}
+
+// The operands as numerics; true when both are BigInts (a mix is a TypeError).
+bool numerics(StateImpl& I, Value& x, Value& y, bool& big) {
+  if (!I.to_numeric(I.sp[-2], x) || !I.to_numeric(I.sp[-1], y)) return false;
+  big = x.t == T_BIGINT;
+  if ((x.t == T_BIGINT) != (y.t == T_BIGINT)) return I.throw_type("Cannot mix BigInt and other types, use explicit conversions");
+  return true;
+}
+
+double js_pow(double a, double b) {
+  if (b != b) return NAN;
+  if (b == 0) return 1;
+  if ((a == 1 || a == -1) && std::isinf(b)) return NAN;
+  return std::pow(a, b);
+}
+
+bool arith(StateImpl& I, int op) {
+  Value xv, yv;
+  bool big;
+  if (!numerics(I, xv, yv, big)) return false;
+  if (big) {
+    if (!I.bigint_binary(op, xv, yv, xv)) return false;
+    I.sp[-2] = xv;
+    I.sp--;
+    return true;
+  }
+  double x = xv.n, y = yv.n;
+  double r;
+  switch (op) {
+    case OP_SUB: r = x - y; break;
+    case OP_MUL: r = x * y; break;
+    case OP_DIV: r = x / y; break;
+    case OP_MOD: r = std::fmod(x, y); break;
+    default: r = js_pow(x, y);
+  }
+  I.sp[-2] = Value::number(r);
+  I.sp--;
+  return true;
+}
+
+bool bitop(StateImpl& I, int op) {
+  Value xv, yv;
+  bool big;
+  if (!numerics(I, xv, yv, big)) return false;
+  if (big) {
+    if (!I.bigint_binary(op, xv, yv, xv)) return false;
+    I.sp[-2] = xv;
+    I.sp--;
+    return true;
+  }
+  std::int32_t x, y;
+  if (!I.to_int32(xv, x) || !I.to_int32(yv, y)) return false;
+  double r;
+  switch (op) {
+    case OP_BAND: r = x & y; break;
+    case OP_BOR: r = x | y; break;
+    case OP_BXOR: r = x ^ y; break;
+    case OP_SHL: r = static_cast<std::int32_t>(static_cast<std::uint32_t>(x) << (y & 31)); break;
+    case OP_SHR: r = x >> (y & 31); break;
+    default: r = static_cast<std::uint32_t>(x) >> (y & 31);
+  }
+  I.sp[-2] = Value::number(r);
+  I.sp--;
+  return true;
+}
+
+bool compare(StateImpl& I, int op) {
+  Value a, b;
+  if (!I.to_primitive(I.sp[-2], 1, a) || !I.to_primitive(I.sp[-1], 1, b)) return false;
+  bool r;
+  if (a.t == T_STR && b.t == T_STR) {
+    int c = as_str(a)->s.compare(as_str(b)->s);
+    r = op == OP_LT ? c < 0 : op == OP_LE ? c <= 0 : op == OP_GT ? c > 0 : c >= 0;
+  } else if (a.t == T_BIGINT || b.t == T_BIGINT) {
+    // A string against a BigInt is read as a BigInt; one that is not, or a NaN, compares as undefined (false).
+    Value x = a, y = b;
+    int c = 2;
+    bool ok = true;
+    if (a.t == T_STR) ok = I.bigint_from_text(as_str(a)->s, x);
+    else if (b.t == T_STR) ok = I.bigint_from_text(as_str(b)->s, y);
+    if (ok) {
+      if (!I.to_numeric(x, x) || !I.to_numeric(y, y)) return false;
+      if (x.t == T_BIGINT) c = I.bigint_compare(x, y);
+      else if ((c = I.bigint_compare(y, x)) != 2) c = -c;
+    }
+    r = c != 2 && (op == OP_LT ? c < 0 : op == OP_LE ? c <= 0 : op == OP_GT ? c > 0 : c >= 0);
+  } else {
+    double x, y;
+    if (!I.to_number(a, x) || !I.to_number(b, y)) return false;
+    r = op == OP_LT ? x < y : op == OP_LE ? x <= y : op == OP_GT ? x > y : x >= y;
+  }
+  I.sp[-2] = Value::boolean(r);
+  I.sp--;
+  return true;
+}
+
+Str* type_atom(StateImpl& I, Value v) {
+  switch (v.t) {
+    case T_UNDEF: return I.a_undefined;
+    case T_BOOL: return I.a_boolean;
+    case T_NUM: return I.a_number;
+    case T_STR: return I.a_string;
+    case T_SYM: return I.a_symbol;
+    case T_BIGINT: return I.intern_ascii("bigint");
+    case T_OBJ: return as_obj(v)->cls == C_FUNCTION ? I.a_function : I.a_object;
+    default: return I.a_object;
+  }
+}
+
+bool tdz(StateImpl& I, FuncProto* code, int name) {
+  return I.throw_error("ReferenceError", "Cannot access '%s' before initialization", name ? utf16_to_utf8(as_str(code->consts[name - 1])->s).c_str() : "this binding");
+}
+
+// Replaces the array at the top of the stack by its elements; the count, or -1 when the stack is full.
+int spread_args(StateImpl& I) {
+  Array* a = static_cast<Array*>(as_obj(I.sp[-1]));
+  std::size_t n = a->elems.size();
+  if (I.sp + n + 10 > I.stack_end) {
+    stack_overflow(I);
+    return -1;
+  }
+  I.sp--;
+  for (std::size_t i = 0; i < n; i++) I.sp[i] = a->elems[i].is_uninit() ? Value() : a->elems[i];
+  I.sp += n;
+  return static_cast<int>(n);
+}
+
+}  // namespace
+
+#define CHECK(x) \
+  do {           \
+    if (!(x)) goto do_throw; \
+  } while (0)
+
+bool StateImpl::run() {
+  Frame* const entry = fp;
+  run_depth++;
+  Frame* f;
+  const Ins* pc;
+  Value* base;
+  FuncProto* code;
+  Value rv;
+  Ins in;
+  bool raise = has_exc;  // entered with an exception to raise in the top frame (a generator's throw() or return())
+reload:
+  f = fp;
+  pc = f->pc;
+  base = f->base;
+  code = f->code;
+  for (;;) {
+    if (raise) {
+      raise = false;
+      goto do_throw;
+    }
+    if ((gc_pending || S.gc_stress) && run_depth == 1) collect();
+    in = *pc++;
+    f->pc = pc;
+    switch (in.op) {
+      case OP_PUSH_CONST: *sp++ = code->consts[in.a]; break;
+      case OP_PUSH_INT: *sp++ = Value::number(in.a); break;
+      case OP_PUSH_UNDEF: *sp++ = Value(); break;
+      case OP_PUSH_NULL: *sp++ = Value::null(); break;
+      case OP_PUSH_TRUE: *sp++ = Value::boolean(true); break;
+      case OP_PUSH_FALSE: *sp++ = Value::boolean(false); break;
+      case OP_PUSH_THIS:
+        if (f->thisv.is_uninit()) {
+          throw_error("ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor");
+          goto do_throw;
+        }
+        *sp++ = f->thisv;
+        break;
+      case OP_POP: sp--; break;
+      case OP_DUP:
+        sp[0] = sp[-1];
+        sp++;
+        break;
+      case OP_DUP2:
+        sp[0] = sp[-2];
+        sp[1] = sp[-1];
+        sp += 2;
+        break;
+      case OP_SWAP: std::swap(sp[-1], sp[-2]); break;
+      case OP_ROT3: {
+        Value t = sp[-1];
+        sp[-1] = sp[-2];
+        sp[-2] = sp[-3];
+        sp[-3] = t;
+        break;
+      }
+      case OP_ROT4: {
+        Value t = sp[-1];
+        sp[-1] = sp[-2];
+        sp[-2] = sp[-3];
+        sp[-3] = sp[-4];
+        sp[-4] = t;
+        break;
+      }
+      case OP_NOP: break;
+
+      // ---- variables ----
+      case OP_GET_LOCAL:
+        if (base[in.a].is_uninit()) {
+          tdz(*this, code, in.b);
+          goto do_throw;
+        }
+        *sp++ = base[in.a];
+        break;
+      case OP_SET_LOCAL:
+        if (base[in.a].is_uninit()) {
+          tdz(*this, code, in.b);
+          goto do_throw;
+        }
+        base[in.a] = sp[-1];
+        break;
+      case OP_INIT_LOCAL: base[in.a] = *--sp; break;
+      case OP_GET_CELL: {
+        Value v = static_cast<Cell*>(base[in.a].p)->v;
+        if (v.is_uninit()) {
+          tdz(*this, code, in.b);
+          goto do_throw;
+        }
+        *sp++ = v;
+        break;
+      }
+      case OP_SET_CELL: {
+        Cell* c = static_cast<Cell*>(base[in.a].p);
+        if (c->v.is_uninit()) {
+          tdz(*this, code, in.b);
+          goto do_throw;
+        }
+        c->v = sp[-1];
+        break;
+      }
+      case OP_INIT_CELL: static_cast<Cell*>(base[in.a].p)->v = *--sp; break;
+      case OP_INIT_SLOT: base[in.a] = Value::uninit(); break;
+      case OP_NEW_CELL: {
+        Cell* c = new Cell;
+        link(c, G_CELL);
+        c->v = Value::uninit();
+        base[in.a] = mk(T_CELL, c);
+        break;
+      }
+      case OP_FRESH_CELL: {
+        Cell* c = new Cell;
+        link(c, G_CELL);
+        c->v = static_cast<Cell*>(base[in.a].p)->v;
+        base[in.a] = mk(T_CELL, c);
+        break;
+      }
+      case OP_GET_UPVAL: {
+        Value v = f->fn->upvals[in.a]->v;
+        if (v.is_uninit()) {
+          tdz(*this, code, in.b);
+          goto do_throw;
+        }
+        *sp++ = v;
+        break;
+      }
+      case OP_SET_UPVAL: {
+        Cell* c = f->fn->upvals[in.a];
+        if (in.b >= 0 && c->v.is_uninit()) {  // b -1: the binding's initialization (a module's variable)
+          tdz(*this, code, in.b);
+          goto do_throw;
+        }
+        c->v = sp[-1];
+        break;
+      }
+      case OP_GET_GLOBAL: {
+        Str* name = as_str(code->consts[in.a]);
+        Prop* p = find_own(global, name);
+        if (p && !(p->flags & P_ACCESSOR)) {
+          *sp++ = p->v;
+          break;
+        }
+        Value v;
+        int r = get_prop(ov(global), key_atom(name), v);
+        if (r == 0) throw_error("ReferenceError", "%s is not defined", utf16_to_utf8(name->s).c_str());
+        CHECK(r > 0);
+        *sp++ = v;
+        break;
+      }
+      case OP_SET_GLOBAL: {
+        Str* name = as_str(code->consts[in.a]);
+        Prop* p = find_own(global, name);
+        if (p && !(p->flags & P_ACCESSOR)) {
+          if (p->flags & P_WRITABLE) p->v = sp[-1];
+          else if (code->strict) {
+            throw_type("Cannot assign to read only property '%s' of object", utf16_to_utf8(name->s).c_str());
+            goto do_throw;
+          }
+        } else {
+          if (code->strict && !has_prop(global, key_atom(name))) {
+            throw_error("ReferenceError", "%s is not defined", utf16_to_utf8(name->s).c_str());
+            goto do_throw;
+          }
+          CHECK(put_prop(ov(global), key_atom(name), sp[-1]) >= 0);
+        }
+        break;
+      }
+      case OP_DEF_GLOBAL: set_data(global, as_str(code->consts[in.a]), *--sp, P_ALL); break;
+      case OP_DECL_GLOBAL: {
+        Str* name = as_str(code->consts[in.a]);
+        if (!find_own(global, name)) add_prop(global, name, Value(), P_ALL);
+        break;
+      }
+      case OP_TYPEOF_GLOBAL: {
+        Value v;
+        CHECK(get_prop(ov(global), key_atom(as_str(code->consts[in.a])), v) >= 0);
+        *sp++ = sv(type_atom(*this, v));
+        break;
+      }
+
+      // ---- properties ----
+      case OP_GET_PROP: {
+        Value b = sp[-1], out, getter;
+        int r = get_prop(b, key_atom(as_str(code->consts[in.a])), out, &getter);
+        CHECK(r >= 0);
+        if (r == 2) {
+          sp[-1] = getter;
+          *sp++ = b;
+          CHECK(do_call(0, R_NORMAL, false, Value()));
+          goto reload;
+        }
+        sp[-1] = out;
+        break;
+      }
+      case OP_GET_ELEM: {
+        Value b = sp[-2], kv = sp[-1], out, getter;
+        if (b.t == T_OBJ && kv.t == T_NUM && as_obj(b)->cls == C_ARRAY) {
+          Array* a = static_cast<Array*>(as_obj(b));
+          std::uint32_t i;
+          if (is_index_num(kv.n, i) && i < a->elems.size() && !a->elems[i].is_uninit()) {
+            sp[-2] = a->elems[i];
+            sp--;
+            break;
+          }
+        }
+        if (b.t == T_OBJ && kv.t == T_NUM && as_obj(b)->cls == C_TYPEDARRAY) {
+          std::uint32_t i;
+          if (is_index_num(kv.n, i)) {
+            if (!ta_get_index(*this, as_obj(b), i, out)) out = Value();
+            sp[-2] = out;
+            sp--;
+            break;
+          }
+        }
+        if (b.is_nullish()) {
+          throw_type("Cannot read properties of %s (reading '%s')", b.t == T_NULL ? "null" : "undefined", inspect(kv, 0).c_str());
+          goto do_throw;
+        }
+        Key k;
+        CHECK(to_key(kv, k));
+        int r = get_prop(b, k, out, &getter);
+        CHECK(r >= 0);
+        if (r == 2) {
+          sp[-2] = getter;
+          sp[-1] = b;
+          CHECK(do_call(0, R_NORMAL, false, Value()));
+          goto reload;
+        }
+        sp[-2] = out;
+        sp--;
+        break;
+      }
+      case OP_SET_PROP: {
+        Value b = sp[-2], v = sp[-1], setter;
+        strict_put = code->strict;
+        int r = put_prop(b, key_atom(as_str(code->consts[in.a])), v, &setter);
+        CHECK(r >= 0);
+        sp[-2] = v;
+        if (r == 2) {
+          sp[-1] = setter;
+          *sp++ = b;
+          *sp++ = v;
+          CHECK(do_call(1, R_DISCARD, false, Value()));
+          goto reload;
+        }
+        sp--;
+        break;
+      }
+      case OP_SET_ELEM: {
+        Value b = sp[-3], kv = sp[-2], v = sp[-1], setter;
+        if (b.t == T_OBJ && kv.t == T_NUM && as_obj(b)->cls == C_ARRAY) {
+          Array* a = static_cast<Array*>(as_obj(b));
+          std::uint32_t i;
+          if (is_index_num(kv.n, i) && i < a->elems.size() && !a->elems[i].is_uninit() && !a->frozen) {
+            a->elems[i] = v;
+            sp[-3] = v;
+            sp -= 2;
+            break;
+          }
+        }
+        if (b.is_nullish()) {
+          throw_type("Cannot set properties of %s (setting '%s')", b.t == T_NULL ? "null" : "undefined", inspect(kv, 0).c_str());
+          goto do_throw;
+        }
+        Key k;
+        CHECK(to_key(kv, k));
+        strict_put = code->strict;
+        int r = put_prop(b, k, v, &setter);
+        CHECK(r >= 0);
+        sp[-3] = v;
+        if (r == 2) {
+          sp[-2] = setter;
+          sp[-1] = b;
+          *sp++ = v;
+          CHECK(do_call(1, R_DISCARD, false, Value()));
+          goto reload;
+        }
+        sp -= 2;
+        break;
+      }
+      case OP_GET_METHOD: {
+        Value b = sp[-1], out;
+        CHECK(get_prop(b, key_atom(as_str(code->consts[in.a])), out) >= 0);
+        sp[-1] = out;
+        *sp++ = b;
+        break;
+      }
+      case OP_GET_METHOD_ELEM: {
+        Value b = sp[-2], out;
+        if (b.is_nullish()) {
+          throw_type("Cannot read properties of %s (reading '%s')", b.t == T_NULL ? "null" : "undefined", inspect(sp[-1], 0).c_str());
+          goto do_throw;
+        }
+        Key k;
+        CHECK(to_key(sp[-1], k));
+        CHECK(get_prop(b, k, out) >= 0);
+        sp[-2] = out;
+        sp[-1] = b;
+        break;
+      }
+      case OP_DELETE_PROP:
+      case OP_DELETE_ELEM: {
+        Key k;
+        Value b;
+        if (in.op == OP_DELETE_PROP) {
+          k = key_atom(as_str(code->consts[in.a]));
+          b = sp[-1];
+        } else {
+          b = sp[-2];
+          CHECK(to_key(sp[-1], k));
+          sp--;
+        }
+        if (b.is_nullish()) {
+          throw_type("Cannot convert undefined or null to object");
+          goto do_throw;
+        }
+        bool ok = true;
+        if (b.t == T_OBJ) CHECK(delete_prop(as_obj(b), k, ok));
+        if (!ok && code->strict) {
+          throw_type("Cannot delete property '%s' of %s", inspect(key_value(k), 0).c_str(), inspect(b, 1).c_str());
+          goto do_throw;
+        }
+        sp[-1] = Value::boolean(ok);
+        break;
+      }
+      case OP_GET_SUPER:
+      case OP_GET_SUPER_METHOD: {
+        Object* home = f->fn->home;
+        if (f->thisv.is_uninit()) {
+          tdz(*this, code, 0);
+          goto do_throw;
+        }
+        Value out;
+        if (home && home->proto) CHECK(get_from(home->proto, key_atom(as_str(code->consts[in.a])), f->thisv, out) >= 0);
+        *sp++ = out;
+        if (in.op == OP_GET_SUPER_METHOD) *sp++ = f->thisv;
+        break;
+      }
+
+      case OP_GET_SUPER_ELEM: {
+        Object* home = f->fn->home;
+        if (f->thisv.is_uninit()) {
+          tdz(*this, code, 0);
+          goto do_throw;
+        }
+        Key k;
+        CHECK(to_key(sp[-1], k));
+        Value out;
+        if (home && home->proto) CHECK(get_from(home->proto, k, f->thisv, out) >= 0);
+        sp[-1] = out;
+        break;
+      }
+      case OP_SET_SUPER:
+      case OP_SET_SUPER_ELEM: {
+        // [value] or [key, value]: a setter found from the home object's prototype runs on `this`; else `this` gets the value
+        Object* home = f->fn->home;
+        if (f->thisv.is_uninit()) {
+          tdz(*this, code, 0);
+          goto do_throw;
+        }
+        Key k;
+        Value v = sp[-1];
+        if (in.op == OP_SET_SUPER) k = key_atom(as_str(code->consts[in.a]));
+        else CHECK(to_key(sp[-2], k));
+        bool done = false;
+        for (Object* p = home ? home->proto : nullptr; p && !done; p = p->proto) {
+          Value cur;
+          std::uint8_t fl = 0;
+          int have = get_own(p, k, cur, &fl);
+          if (!have) continue;
+          done = true;
+          if (have == 2) {
+            Value fn = static_cast<Accessor*>(cur.p)->set, ignored;
+            if (is_callable(fn)) CHECK(call(fn, f->thisv, &v, 1, ignored));
+            else if (code->strict) {
+              throw_type("Cannot set a super property which has only a getter");
+              goto do_throw;
+            }
+          } else if (!(fl & P_WRITABLE)) {
+            if (code->strict) {
+              throw_type("Cannot assign to a read only super property");
+              goto do_throw;
+            }
+          } else {
+            done = false;
+            break;
+          }
+        }
+        if (!done) {
+          if (f->thisv.t == T_OBJ) {
+            Value cur;
+            std::uint8_t fl = 0;
+            int have = get_own(as_obj(f->thisv), k, cur, &fl);
+            if (have == 1 && (fl & P_WRITABLE)) CHECK(define_own(as_obj(f->thisv), k, v, fl));
+            else if (!have) CHECK(define_own(as_obj(f->thisv), k, v, P_ALL));
+            else if (code->strict) {
+              throw_type("Cannot assign to a read only property through super");
+              goto do_throw;
+            }
+          }
+        }
+        if (in.op == OP_SET_SUPER_ELEM) {
+          sp[-2] = v;
+          sp--;
+        }
+        break;
+      }
+      case OP_PUSH_NEW_TARGET: *sp++ = f->new_target; break;
+
+      // ---- operators ----
+      case OP_ADD:
+        if (sp[-2].t == T_NUM && sp[-1].t == T_NUM) {
+          sp[-2].n += sp[-1].n;
+          sp--;
+        } else {
+          CHECK(add_slow(*this));
+        }
+        break;
+      case OP_SUB:
+        if (sp[-2].t == T_NUM && sp[-1].t == T_NUM) {
+          sp[-2].n -= sp[-1].n;
+          sp--;
+        } else {
+          CHECK(arith(*this, in.op));
+        }
+        break;
+      case OP_MUL:
+        if (sp[-2].t == T_NUM && sp[-1].t == T_NUM) {
+          sp[-2].n *= sp[-1].n;
+          sp--;
+        } else {
+          CHECK(arith(*this, in.op));
+        }
+        break;
+      case OP_DIV:
+        if (sp[-2].t == T_NUM && sp[-1].t == T_NUM) {
+          sp[-2].n /= sp[-1].n;
+          sp--;
+        } else {
+          CHECK(arith(*this, in.op));
+        }
+        break;
+      case OP_MOD:
+      case OP_POW: CHECK(arith(*this, in.op)); break;
+      case OP_BAND:
+      case OP_BOR:
+      case OP_BXOR:
+      case OP_SHL:
+      case OP_SHR:
+      case OP_USHR: CHECK(bitop(*this, in.op)); break;
+      case OP_EQ:
+      case OP_NE: {
+        bool r;
+        CHECK(loose_equals(sp[-2], sp[-1], r));
+        sp[-2] = Value::boolean(r == (in.op == OP_EQ));
+        sp--;
+        break;
+      }
+      case OP_SEQ:
+      case OP_SNE:
+        sp[-2] = Value::boolean(strict_equals(sp[-2], sp[-1]) == (in.op == OP_SEQ));
+        sp--;
+        break;
+      case OP_LT:
+      case OP_LE:
+      case OP_GT:
+      case OP_GE:
+        if (sp[-2].t == T_NUM && sp[-1].t == T_NUM) {
+          double x = sp[-2].n, y = sp[-1].n;
+          sp[-2] = Value::boolean(in.op == OP_LT ? x < y : in.op == OP_LE ? x <= y : in.op == OP_GT ? x > y : x >= y);
+          sp--;
+        } else {
+          CHECK(compare(*this, in.op));
+        }
+        break;
+      case OP_IN: {
+        if (sp[-1].t != T_OBJ) {
+          throw_type("Cannot use 'in' operator to search for '%s' in %s", inspect(sp[-2], 0).c_str(), inspect(sp[-1], 1).c_str());
+          goto do_throw;
+        }
+        Key k;
+        CHECK(to_key(sp[-2], k));
+        int has = has_prop3(as_obj(sp[-1]), k);
+        CHECK(has >= 0);
+        sp[-2] = Value::boolean(has != 0);
+        sp--;
+        break;
+      }
+      case OP_INSTANCEOF: {
+        bool r;
+        CHECK(instance_of(sp[-2], sp[-1], r));
+        sp[-2] = Value::boolean(r);
+        sp--;
+        break;
+      }
+      case OP_NOT: sp[-1] = Value::boolean(!truthy(sp[-1])); break;
+      case OP_NEG:
+      case OP_PLUS:
+      case OP_INC:
+      case OP_DEC:
+      case OP_TONUM: {
+        double d;
+        if (sp[-1].t == T_NUM) {
+          d = sp[-1].n;
+        } else if (in.op == OP_PLUS) {
+          CHECK(to_number(sp[-1], d));
+        } else {
+          Value nv;
+          CHECK(to_numeric(sp[-1], nv));
+          if (nv.t == T_BIGINT) {
+            if (in.op != OP_TONUM) CHECK(bigint_unary(in.op, nv, nv));
+            sp[-1] = nv;
+            break;
+          }
+          d = nv.n;
+        }
+        sp[-1] = Value::number(in.op == OP_NEG ? -d : in.op == OP_INC ? d + 1 : in.op == OP_DEC ? d - 1 : d);
+        break;
+      }
+      case OP_BNOT: {
+        std::int32_t i;
+        Value nv;
+        CHECK(to_numeric(sp[-1], nv));
+        if (nv.t == T_BIGINT) {
+          CHECK(bigint_unary(OP_BNOT, nv, nv));
+          sp[-1] = nv;
+          break;
+        }
+        CHECK(to_int32(nv, i));
+        sp[-1] = Value::number(~i);
+        break;
+      }
+      case OP_TYPEOF: sp[-1] = sv(type_atom(*this, sp[-1])); break;
+      case OP_TOSTR: {
+        Str* s;
+        if (sp[-1].t != T_STR) {
+          CHECK(to_str(sp[-1], s));
+          sp[-1] = sv(s);
+        }
+        break;
+      }
+
+      // ---- control ----
+      case OP_JMP: pc = code->code.data() + in.a; break;
+      case OP_JMP_F:
+        if (!truthy(*--sp)) pc = code->code.data() + in.a;
+        break;
+      case OP_JMP_T:
+        if (truthy(*--sp)) pc = code->code.data() + in.a;
+        break;
+      case OP_JMP_F_KEEP:
+        if (!truthy(sp[-1])) pc = code->code.data() + in.a;
+        else sp--;
+        break;
+      case OP_JMP_T_KEEP:
+        if (truthy(sp[-1])) pc = code->code.data() + in.a;
+        else sp--;
+        break;
+      case OP_JMP_NN_KEEP:
+        if (!sp[-1].is_nullish()) pc = code->code.data() + in.a;
+        else sp--;
+        break;
+      case OP_OPT_JMP:
+        if (sp[-1 - in.b].is_nullish()) {
+          sp -= in.b;
+          sp[-1] = Value();
+          pc = code->code.data() + in.a;
+        }
+        break;
+
+      // ---- calls ----
+      case OP_DIRECT_EVAL: {
+        // eval(...) as written: when the callee is the intrinsic eval and the argument a string, the code runs here, in
+        // the caller's scope; any other callee is an ordinary call.
+        int n = in.a;
+        Value callee = sp[-n - 2];
+        if (callee.t == T_OBJ && as_obj(callee) == eval_fn && n >= 1 && sp[-n].t == T_STR) {
+          const FuncProto::EvalSite& site = code->eval_sites[in.b];
+          FuncProto* p = compile_eval(utf16_to_utf8(as_str(sp[-n])->s), code, site);
+          CHECK(p);
+          Function* fn = new_closure(p);
+          for (const UpvalDesc& u : p->upvals) {
+            const UpvalDesc& w = site.where[u.index];
+            fn->upvals.push_back(w.from_local ? static_cast<Cell*>(base[w.index].p) : f->fn->upvals[w.index]);
+          }
+          fn->bound_this = f->thisv;
+          fn->home = f->fn->home;
+          if (!f->new_target.is_undefined()) fn->bound_args.push_back(f->new_target);
+          sp -= n + 2;
+          *sp++ = ov(fn);
+          *sp++ = Value();
+          CHECK(do_call(0, R_NORMAL, false, Value()));
+          goto reload;
+        }
+        if (!is_callable(callee)) {
+          throw_type("eval is not a function");
+          goto do_throw;
+        }
+        CHECK(do_call(n, R_NORMAL, false, Value()));
+        goto reload;
+      }
+      case OP_CALL_SPREAD:
+      case OP_NEW_SPREAD:
+      case OP_CALL:
+      case OP_NEW: {
+        int n = in.a;
+        if (in.op == OP_CALL_SPREAD || in.op == OP_NEW_SPREAD) {
+          n = spread_args(*this);
+          CHECK(n >= 0);
+        }
+        bool is_new = in.op == OP_NEW || in.op == OP_NEW_SPREAD;
+        Value callee = sp[-n - 2];
+        if (!is_callable(callee)) {
+          std::string what = in.b ? utf16_to_utf8(as_str(code->consts[in.b - 1])->s) : inspect(callee, 1);
+          throw_type("%s is not a %s", what.c_str(), is_new ? "constructor" : "function");
+          goto do_throw;
+        }
+        CHECK(do_call(n, R_NORMAL, is_new, is_new ? callee : Value()));
+        goto reload;
+      }
+      case OP_SUPER_CALL:
+      case OP_SUPER_CALL_SPREAD: {
+        int n = in.a;
+        if (in.op == OP_SUPER_CALL_SPREAD) {
+          n = spread_args(*this);
+          CHECK(n >= 0);
+        }
+        if (!f->thisv.is_uninit()) {
+          throw_error("ReferenceError", "Super constructor may only be called once");
+          goto do_throw;
+        }
+        Value parent = f->fn->proto ? ov(f->fn->proto) : Value();
+        if (!is_callable(parent)) {
+          throw_type("Super constructor %s of anonymous class is not a constructor", inspect(parent, 1).c_str());
+          goto do_throw;
+        }
+        if (sp + 12 > stack_end) {
+          stack_overflow(*this);
+          goto do_throw;
+        }
+        for (int i = 1; i <= n; i++) sp[2 - i] = sp[-i];
+        sp += 2;
+        sp[-n - 2] = parent;
+        sp[-n - 1] = Value();
+        CHECK(do_call(n, R_SUPER, true, f->new_target));
+        goto reload;
+      }
+      case OP_RETURN_UNDEF: rv = Value(); goto do_return;
+      case OP_RETURN:
+        rv = *--sp;
+      do_return : {
+        if (f->construct && rv.t != T_OBJ) {
+          rv = f->thisv;
+          if (rv.is_uninit()) {
+            throw_error("ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor");
+            goto do_throw;
+          }
+        }
+        RetKind rk = f->rk;
+        int aux = f->aux;
+        bool was_entry = f->entry;
+        if (f->gen) {
+          f->gen->state = G_DONE;
+          if (!f->gen->is_async) rv = iter_result(rv, true);
+        }
+        sp = f->base - 2;
+        fp--;
+        if (was_entry) {
+          *sp++ = rv;
+          run_depth--;
+          return true;
+        }
+        CHECK(deliver(*this, rv, rk, aux));
+        goto reload;
+      }
+      case OP_GEN_START: {
+        GenObj* g = f->gen;
+        g->pc = static_cast<int>(pc - code->code.data());
+        g->stack.assign(f->base - 2, sp);
+        g->state = G_START;
+        RetKind rk = f->rk;
+        int aux = f->aux;
+        bool was_entry = f->entry;
+        sp = f->base - 2;
+        fp--;
+        if (was_entry) {
+          *sp++ = ov(g);
+          run_depth--;
+          return true;
+        }
+        CHECK(deliver(*this, ov(g), rk, aux));
+        goto reload;
+      }
+      case OP_YIELD: {
+        // b: 1 inside yield* (a: where the expression ends), 2 an await
+        GenObj* g = f->gen;
+        Value v = *--sp;
+        g->pc = static_cast<int>(pc - code->code.data());
+        g->stack.assign(f->base - 2, sp);
+        std::size_t first = handlers.size();
+        while (first > 0 && handlers[first - 1].frame == f) first--;
+        for (std::size_t i = first; i < handlers.size(); i++)
+          g->handlers.push_back(GenObj::SavedHandler{static_cast<int>(handlers[i].pc - code->code.data()), static_cast<int>(handlers[i].sp - (f->base - 2)), handlers[i].finally});
+        handlers.resize(first);
+        g->state = G_SUSPENDED;
+        g->delegating = in.b & 1;
+        g->awaiting = in.b & 2;
+        g->delegate_exit = in.a;
+        RetKind rk = f->rk;
+        int aux = f->aux;
+        bool was_entry = f->entry;
+        sp = f->base - 2;
+        fp--;
+        if (!g->is_async) v = iter_result(v, false);
+        if (was_entry) {
+          *sp++ = v;
+          run_depth--;
+          return true;
+        }
+        CHECK(deliver(*this, v, rk, aux));
+        goto reload;
+      }
+      case OP_ITER_OPEN: {
+        IterObj* it;
+        CHECK(iter_open(sp[-1], it));
+        sp[-1] = ov(it);
+        break;
+      }
+      case OP_ITER_STEP: {
+        Value v;
+        bool done;
+        CHECK(iter_next(static_cast<IterObj*>(as_obj(sp[-1])), v, done));
+        *sp++ = v;
+        break;
+      }
+      case OP_ITER_REST: {
+        IterObj* it = static_cast<IterObj*>(as_obj(sp[-1]));
+        Array* a = new_array();
+        *sp++ = ov(a);
+        for (;;) {
+          Value v;
+          bool done;
+          CHECK(iter_next(it, v, done));
+          if (done) break;
+          a->elems.push_back(v);
+        }
+        break;
+      }
+      case OP_ITER_DONE:  // b: closing because of an exception (what return() throws is dropped)
+        CHECK(iter_close(sp[-1], in.b != 0));
+        sp--;
+        break;
+      case OP_ITER_CLOSE: CHECK(iter_close(base[in.a], in.b != 0)); break;
+      case OP_NEW_REGEX: {
+        Value r;
+        CHECK(regex_literal(as_str(code->consts[in.a]), as_str(code->consts[in.b]), r));
+        *sp++ = r;
+        break;
+      }
+      case OP_TO_OBJECT: {
+        Object* o;
+        CHECK(to_object(sp[-1], o));
+        sp[-1] = ov(o);
+        break;
+      }
+      case OP_HAS_WITH: {
+        // [with object] -> whether a name looked up there is its property (and not listed in its Symbol.unscopables)
+        Value w = sp[-1];
+        Key k = key_atom(as_str(code->consts[in.a]));
+        int found = has_prop3(as_obj(w), k);
+        CHECK(found >= 0);
+        bool has = found != 0;
+        if (has) {
+          Value un, hidden;
+          CHECK(get(w, sym_unscopables, un));
+          if (un.t == T_OBJ) {
+            CHECK(get_prop(un, k, hidden) >= 0);
+            if (truthy(hidden)) has = false;
+          }
+        }
+        sp[-1] = Value::boolean(has);
+        break;
+      }
+      case OP_GET_HELPER: *sp++ = get_data(generics, as_str(code->consts[in.a])); break;
+      case OP_CHECK_ITER_RESULT:
+        if (sp[-1].t != T_OBJ) {
+          throw_type("Iterator result %s is not an object", inspect(sp[-1], 1).c_str());
+          goto do_throw;
+        }
+        break;
+      case OP_DELEGATE: {
+        // [delegate, value to send]: its next result's value is left to yield, or the expression ends with it
+        Value it = sp[-2], x;
+        bool done;
+        if (as_obj(it)->cls == C_ITER) {
+          iter_step(static_cast<IterObj*>(as_obj(it)), x, done);
+        } else {
+          Value next, r, d;
+          CHECK(get(it, a_next, next));
+          CHECK(call(next, it, sp - 1, 1, r));
+          if (r.t != T_OBJ) {
+            throw_type("Iterator result %s is not an object", inspect(r, 1).c_str());
+            goto do_throw;
+          }
+          CHECK(get(r, a_done, d));
+          done = truthy(d);
+          CHECK(get(r, a_value, x));
+        }
+        if (done) {
+          sp[-2] = x;
+          sp--;
+          pc = code->code.data() + in.a;
+        } else {
+          sp[-1] = x;
+        }
+        break;
+      }
+      case OP_ADELEG_CALL: {
+        // [delegate, value, mode] -> [delegate, mode, what to await]
+        Value it = sp[-3], v = sp[-2], m, r;
+        int mode = static_cast<int>(sp[-1].n);
+        if (mode == 0) {
+          CHECK(get(it, a_next, m));
+          CHECK(call(m, it, &v, 1, r));
+        } else {
+          CHECK(get(it, intern_ascii(mode == 1 ? "throw" : "return"), m));
+          if (!m.is_nullish()) {
+            CHECK(call(m, it, &v, 1, r));
+          } else if (mode == 1) {
+            // No throw method: the delegate is closed and the protocol violation reported (the helper's promise rejects).
+            CHECK(call(get_data(generics, intern_ascii("delegateNoThrow")), Value(), &it, 1, r));
+          } else {
+            sp[-1] = Value::number(3);  // no return method: the generator returns the awaited value
+            r = v;
+          }
+        }
+        sp[-2] = sp[-1];
+        sp[-1] = r;
+        break;
+      }
+      case OP_ADELEG_END: {
+        // [delegate, mode, result] -> [delegate, value to yield], or [value of the yield* expression] at a
+        Value r = sp[-1], d, x;
+        int mode = static_cast<int>(sp[-2].n);
+        bool ret = mode == 3;
+        if (!ret) {
+          if (r.t != T_OBJ) {
+            throw_type("Iterator result %s is not an object", inspect(r, 1).c_str());
+            goto do_throw;
+          }
+          CHECK(get(r, a_done, d));
+          if (truthy(d)) {
+            CHECK(get(r, a_value, r));
+            if (mode == 2) {
+              ret = true;
+            } else {
+              sp -= 2;
+              sp[-1] = r;
+              pc = code->code.data() + in.a;
+              break;
+            }
+          }
+        }
+        if (ret) {
+          f->gen->ret = r;
+          exc = Value::uninit();
+          has_exc = true;
+          goto do_throw;
+        }
+        CHECK(get(r, a_value, x));
+        sp--;
+        sp[-1] = x;
+        break;
+      }
+      case OP_ADELEG_CAUGHT:
+        // [delegate, value yielded, what was thrown] -> [delegate, value, mode]
+        if (sp[-1].is_uninit()) {
+          sp[-2] = f->gen->ret;
+          sp[-1] = Value::number(2);
+        } else {
+          sp[-2] = sp[-1];
+          sp[-1] = Value::number(1);
+        }
+        break;
+      case OP_THROW:
+        exc = *--sp;
+        has_exc = true;
+        goto do_throw;
+      case OP_THROW_CONST:
+        if (in.b) throw_error("ReferenceError", "%s is not defined", utf16_to_utf8(as_str(code->consts[in.a])->s).c_str());
+        else throw_type("Assignment to constant variable.");
+        goto do_throw;
+
+      // ---- literals ----
+      case OP_NEW_OBJECT: *sp++ = ov(new_object()); break;
+      case OP_NEW_ARRAY: {
+        Array* a = new_array(0);
+        a->elems.assign(sp - in.a, sp);
+        sp -= in.a;
+        *sp++ = ov(a);
+        break;
+      }
+      case OP_ARRAY_PUSH:
+        static_cast<Array*>(as_obj(sp[-2]))->elems.push_back(sp[-1]);
+        sp--;
+        break;
+      case OP_ARRAY_HOLE: static_cast<Array*>(as_obj(sp[-1]))->elems.push_back(Value::uninit()); break;
+      case OP_ARRAY_SPREAD:
+        CHECK(iterate(sp[-1], static_cast<Array*>(as_obj(sp[-2]))->elems));
+        sp--;
+        break;
+      case OP_TO_ARRAY:
+        if (!is_array(sp[-1])) {
+          Array* a = new_array(0);
+          CHECK(iterate(sp[-1], a->elems));
+          sp[-1] = ov(a);
+        }
+        break;
+      case OP_SLICE_FROM: {
+        Array* src = static_cast<Array*>(as_obj(sp[-1]));
+        Array* a = new_array(0);
+        for (std::size_t i = in.a; i < src->elems.size(); i++) a->elems.push_back(src->elems[i].is_uninit() ? Value() : src->elems[i]);
+        sp[-1] = ov(a);
+        break;
+      }
+      case OP_INIT_PROP:
+        set_data(as_obj(sp[-2]), as_str(code->consts[in.a]), sp[-1], P_ALL);
+        sp--;
+        break;
+      case OP_INIT_ELEM: {
+        Key k;
+        CHECK(to_key(sp[-2], k));
+        CHECK(define_own(as_obj(sp[-3]), k, sp[-1], P_ALL));
+        sp -= 2;
+        break;
+      }
+      case OP_DEFINE_MEMBER: {
+        Object* target = as_obj(in.b & 4 ? sp[-4] : sp[-3]);
+        Key k;
+        CHECK(to_key(sp[-2], k));
+        Function* fn = static_cast<Function*>(as_obj(sp[-1]));
+        if (in.b & 2) fn->home = target;
+        std::uint8_t fl = P_CONFIG | (in.b & 1 ? P_ENUM : 0);
+        if (in.a == 0) {
+          CHECK(define_own(target, k, sp[-1], fl | P_WRITABLE));
+        } else {
+          Value cur;
+          Accessor* acc;
+          if (get_own(target, k, cur) == 2) {
+            acc = static_cast<Accessor*>(cur.p);
+          } else {
+            acc = new Accessor;
+            link(acc, G_ACC);
+          }
+          (in.a == 1 ? acc->get : acc->set) = sp[-1];
+          CHECK(define_own(target, k, mk(T_OBJ, acc), fl | P_ACCESSOR));
+        }
+        sp -= 2;
+        break;
+      }
+      case OP_OBJ_SPREAD:
+      case OP_OBJ_REST: {
+        // OBJ_SPREAD: [target, source]; OBJ_REST: [source, excluded keys] makes the target.
+        bool rest = in.op == OP_OBJ_REST;
+        Value srcv = rest ? sp[-2] : sp[-1];
+        Object* target = rest ? new_object() : as_obj(sp[-2]);
+        std::vector<Key> excluded;
+        if (rest)
+          for (Value& e : static_cast<Array*>(as_obj(sp[-1]))->elems) {
+            Key k;
+            CHECK(to_key(e, k));
+            excluded.push_back(k);
+          }
+        if (rest) sp[-1] = ov(target);  // rooted while getters run
+        if (srcv.t == T_STR) {  // a string spreads its characters
+          Object* boxed;
+          CHECK(to_object(srcv, boxed));
+          srcv = ov(boxed);
+        }
+        if (srcv.t == T_OBJ) {
+          std::vector<Value> keys;
+          CHECK(own_keys(as_obj(srcv), keys, true, true, true));
+          for (Value kv : keys) {
+            Key k;
+            CHECK(to_key(kv, k));
+            bool skip = false;
+            for (Key& e : excluded) skip |= e.is_index == k.is_index && (k.is_index ? e.index == k.index : e.atom == k.atom);
+            if (skip) continue;
+            Value v;
+            CHECK(get_prop(srcv, k, v) >= 0);
+            CHECK(define_own(target, k, v, P_ALL));
+          }
+        }
+        if (rest) sp[-2] = ov(target);
+        sp--;
+        break;
+      }
+      case OP_SET_PROTO:
+        if (sp[-1].t == T_OBJ) as_obj(sp[-2])->proto = as_obj(sp[-1]);
+        else if (sp[-1].is_null()) as_obj(sp[-2])->proto = nullptr;
+        sp--;
+        break;
+      case OP_CHECK_OBJ:
+        if (sp[-1].is_nullish()) {
+          throw_type("Cannot destructure '%s' as it is %s.", inspect(sp[-1], 0).c_str(), sp[-1].is_null() ? "null" : "undefined");
+          goto do_throw;
+        }
+        break;
+      case OP_CLOSURE: {
+        FuncProto* p = code->protos[in.a];
+        Function* fn = new_closure(p);
+        fn->upvals.reserve(p->upvals.size());
+        for (const UpvalDesc& u : p->upvals) fn->upvals.push_back(u.from_local ? static_cast<Cell*>(base[u.index].p) : f->fn->upvals[u.index]);
+        if (p->fkind == F_ARROW) {
+          fn->bound_this = f->thisv;
+          fn->home = f->fn->home;
+          if (!f->new_target.is_undefined()) fn->bound_args.push_back(f->new_target);
+        }
+        *sp++ = ov(fn);
+        break;
+      }
+      case OP_MAKE_CLASS: {
+        Function* ctor = static_cast<Function*>(as_obj(sp[-1]));
+        Object* proto_parent = object_proto;
+        Object* ctor_parent = function_proto;
+        if (in.a) {
+          Value sup = sp[-2];
+          if (sup.is_null()) {
+            proto_parent = nullptr;
+          } else {
+            if (!is_callable(sup)) {
+              throw_type("Class extends value %s is not a constructor or null", inspect(sup, 1).c_str());
+              goto do_throw;
+            }
+            Value pp;
+            CHECK(get(sup, a_prototype, pp));
+            // A host's native constructor has no prototype object: its instances are plain objects.
+            bool native = static_cast<Function*>(as_obj(sup))->fkind == F_NATIVE && pp.is_undefined();
+            if (native) pp = ov(object_proto);
+            if (pp.t != T_OBJ && !pp.is_null()) {
+              throw_type("Class extends value does not have valid prototype property %s", inspect(pp, 1).c_str());
+              goto do_throw;
+            }
+            proto_parent = pp.t == T_OBJ ? as_obj(pp) : nullptr;
+            ctor_parent = as_obj(sup);
+          }
+        }
+        Object* proto = new_object(proto_parent);
+        ctor->proto = ctor_parent;
+        if (!ctor->materialized) materialize(ctor);
+        add_prop(ctor, a_prototype, ov(proto), 0);
+        add_prop(proto, a_constructor, ov(ctor), P_WRITABLE | P_CONFIG);
+        ctor->home = proto;
+        if (in.a) {
+          sp[-2] = ov(ctor);
+          sp[-1] = ov(proto);
+        } else {
+          *sp++ = ov(proto);
+        }
+        break;
+      }
+
+      // ---- classes: private names, fields, static blocks ----
+      case OP_NEW_PRIVATE: {
+        Symbol* y = new_symbol(as_str(code->consts[in.a]));
+        y->priv = true;
+        *sp++ = mk(T_SYM, y);
+        break;
+      }
+      case OP_GET_PRIVATE:
+      case OP_GET_PRIVATE_METHOD: {
+        Value b = sp[-2];
+        Symbol* y = static_cast<Symbol*>(sp[-1].p);
+        Prop* p = b.t == T_OBJ ? find_own(as_obj(b), y) : nullptr;
+        if (!p) {
+          throw_type("Cannot read private member %s from an object whose class did not declare it", utf16_to_utf8(y->desc->s).c_str());
+          goto do_throw;
+        }
+        Value v = p->v;
+        if (p->flags & P_ACCESSOR) {
+          Value getter = static_cast<Accessor*>(v.p)->get;
+          if (!is_callable(getter)) {
+            throw_type("'%s' was defined without a getter", utf16_to_utf8(y->desc->s).c_str());
+            goto do_throw;
+          }
+          if (in.op == OP_GET_PRIVATE) {
+            sp[-2] = getter;
+            sp[-1] = b;
+            CHECK(do_call(0, R_NORMAL, false, Value()));
+            goto reload;
+          }
+          CHECK(call(getter, b, nullptr, 0, v));
+        }
+        if (in.op == OP_GET_PRIVATE) {
+          sp[-2] = v;
+          sp--;
+        } else {
+          sp[-2] = v;
+          sp[-1] = b;
+        }
+        break;
+      }
+      case OP_SET_PRIVATE: {
+        Value b = sp[-3], v = sp[-1];
+        Symbol* y = static_cast<Symbol*>(sp[-2].p);
+        Prop* p = b.t == T_OBJ ? find_own(as_obj(b), y) : nullptr;
+        if (!p) {
+          throw_type("Cannot write private member %s to an object whose class did not declare it", utf16_to_utf8(y->desc->s).c_str());
+          goto do_throw;
+        }
+        sp[-3] = v;
+        if (p->flags & P_ACCESSOR) {
+          Value setter = static_cast<Accessor*>(p->v.p)->set;
+          if (!is_callable(setter)) {
+            throw_type("'%s' was defined without a setter", utf16_to_utf8(y->desc->s).c_str());
+            goto do_throw;
+          }
+          sp[-2] = setter;
+          sp[-1] = b;
+          *sp++ = v;
+          CHECK(do_call(1, R_DISCARD, false, Value()));
+          goto reload;
+        }
+        if (!(p->flags & P_WRITABLE)) {
+          throw_type("Private method '%s' is not writable", utf16_to_utf8(y->desc->s).c_str());
+          goto do_throw;
+        }
+        p->v = v;
+        sp -= 2;
+        break;
+      }
+      case OP_HAS_PRIVATE: {
+        if (sp[-1].t != T_OBJ) {
+          throw_type("Cannot use 'in' operator to search for a private field in %s", inspect(sp[-1], 1).c_str());
+          goto do_throw;
+        }
+        sp[-2] = Value::boolean(find_own(as_obj(sp[-1]), sp[-2].p) != nullptr);
+        sp--;
+        break;
+      }
+      case OP_DEFINE_PRIVATE: {
+        // [object, name, value]; a: 0 a field, 1 a method, 2 a getter, 3 a setter
+        Symbol* y = static_cast<Symbol*>(sp[-2].p);
+        if (sp[-3].t != T_OBJ) {
+          throw_type("Cannot define private member %s on a value that is not an object", utf16_to_utf8(y->desc->s).c_str());
+          goto do_throw;
+        }
+        Object* o = as_obj(sp[-3]);
+        Prop* p = find_own(o, y);
+        if (in.b & 1) static_cast<Function*>(as_obj(sp[-1]))->home = o;
+        if (in.a >= 2) {
+          Accessor* acc;
+          if (p && (p->flags & P_ACCESSOR) && !is_callable(in.a == 2 ? static_cast<Accessor*>(p->v.p)->get : static_cast<Accessor*>(p->v.p)->set)) {
+            acc = static_cast<Accessor*>(p->v.p);
+          } else if (p) {
+            throw_type("Cannot initialize %s twice on the same object", utf16_to_utf8(y->desc->s).c_str());
+            goto do_throw;
+          } else {
+            acc = new Accessor;
+            link(acc, G_ACC);
+            add_prop(o, y, mk(T_OBJ, acc), P_ACCESSOR);
+          }
+          (in.a == 2 ? acc->get : acc->set) = sp[-1];
+        } else {
+          if (p) {
+            throw_type("Cannot initialize %s twice on the same object", utf16_to_utf8(y->desc->s).c_str());
+            goto do_throw;
+          }
+          add_prop(o, y, sp[-1], in.a == 0 ? P_WRITABLE : 0);
+        }
+        sp -= 3;
+        break;
+      }
+      case OP_INIT_FIELDS:
+        if (f->fn->fields) {
+          *sp++ = ov(f->fn->fields);
+          *sp++ = f->thisv;
+          CHECK(do_call(0, R_DISCARD, false, Value()));
+          goto reload;
+        }
+        break;
+      case OP_SET_FIELDS: {
+        Function* fields = static_cast<Function*>(as_obj(sp[-1]));
+        fields->home = as_obj(sp[-2]);
+        static_cast<Function*>(as_obj(sp[-3]))->fields = fields;
+        sp--;
+        break;
+      }
+      case OP_STATIC_FIELD:
+      case OP_STATIC_BLOCK: {
+        // [constructor, prototype, (key,) function]: the function runs with the constructor as `this`
+        bool field = in.op == OP_STATIC_FIELD;
+        Value ctor = sp[field ? -4 : -3], v;
+        static_cast<Function*>(as_obj(sp[-1]))->home = as_obj(ctor);
+        CHECK(call(sp[-1], ctor, nullptr, 0, v));
+        if (field) {
+          if (in.a) {
+            if (find_own(as_obj(ctor), sp[-2].p)) {
+              throw_type("Cannot initialize a private static field twice");
+              goto do_throw;
+            }
+            add_prop(as_obj(ctor), sp[-2].p, v, P_WRITABLE);
+          } else {
+            Key k;
+            CHECK(to_key(sp[-2], k));
+            CHECK(define_own(as_obj(ctor), k, v, P_ALL));
+          }
+          sp--;
+        }
+        sp--;
+        break;
+      }
+      case OP_SET_HOME:
+        static_cast<Function*>(as_obj(sp[-1]))->home = as_obj(sp[-2]);
+        sp[-2] = sp[-1];
+        sp--;
+        break;
+      case OP_TO_PROPKEY: {
+        Key k;
+        CHECK(to_key(sp[-1], k));
+        sp[-1] = key_value(k);
+        break;
+      }
+
+      // ---- exceptions and iteration ----
+      case OP_TRY_PUSH: handlers.push_back(Handler{f, code->code.data() + in.a, sp, in.b != 0}); break;
+      case OP_TRY_POP: handlers.pop_back(); break;
+      case OP_FOR_IN_INIT: {
+        IterObj* it = new_iter(IT_KEYS, IW_KEYS, Value());
+        if (!sp[-1].is_nullish()) {
+          Object* o;
+          CHECK(to_object(sp[-1], o));
+          it->target = ov(o);
+          std::vector<Value> seen;
+          for (Object* q = o; q;) {
+            std::size_t before = it->keys.size();
+            CHECK(own_keys(q, it->keys, true, true, false));
+            if (q != o) {  // an inherited name an earlier object already gave is dropped
+              std::size_t w = before;
+              for (std::size_t i = before; i < it->keys.size(); i++) {
+                bool dup = false;
+                for (std::size_t j = 0; j < before && !dup; j++) dup = as_str(it->keys[j])->s == as_str(it->keys[i])->s;
+                if (!dup) it->keys[w++] = it->keys[i];
+              }
+              it->keys.resize(w);
+            }
+            CHECK(get_proto(q, q));
+          }
+        } else {
+          it->target = ov(it);
+        }
+        sp[-1] = ov(it);
+        break;
+      }
+      case OP_FOR_IN_NEXT: {
+        Value v;
+        bool done;
+        iter_step(static_cast<IterObj*>(as_obj(sp[-1])), v, done);
+        if (done) pc = code->code.data() + in.a;
+        else *sp++ = v;
+        break;
+      }
+      case OP_FOR_OF_INIT: {
+        Value v = sp[-1];
+        if (v.t == T_STR) {
+          sp[-1] = ov(new_iter(IT_STRING, IW_VALUES, v));
+          break;
+        }
+        if (v.t == T_OBJ) {
+          Object* o = as_obj(v);
+          if (o->cls == C_ITER) break;
+          if (o->cls == C_ARRAY || o->cls == C_ARGUMENTS) {
+            sp[-1] = ov(new_iter(IT_ARRAY, IW_VALUES, v));
+            break;
+          }
+          if (o->cls == C_MAP || o->cls == C_SET) {
+            sp[-1] = ov(new_iter(IT_MAP, o->cls == C_MAP ? IW_ENTRIES : IW_VALUES, v));
+            break;
+          }
+        }
+        Value fn, it;
+        if (v.is_nullish()) {
+          throw_type("%s is not iterable", inspect(v, 1).c_str());
+          goto do_throw;
+        }
+        CHECK(get(v, sym_iterator, fn));
+        if (!is_callable(fn)) {
+          throw_type("%s is not iterable", inspect(v, 1).c_str());
+          goto do_throw;
+        }
+        CHECK(call(fn, v, nullptr, 0, it));
+        if (it.t != T_OBJ) {
+          throw_type("Result of the Symbol.iterator method is not an object");
+          goto do_throw;
+        }
+        sp[-1] = it;
+        break;
+      }
+      case OP_FOR_OF_NEXT: {
+        Value it = sp[-1];
+        if (as_obj(it)->cls == C_ITER) {
+          Value v;
+          bool done;
+          iter_step(static_cast<IterObj*>(as_obj(it)), v, done);
+          if (done) pc = code->code.data() + in.a;
+          else *sp++ = v;
+          break;
+        }
+        Value next;
+        CHECK(get(it, a_next, next));
+        *sp++ = next;
+        *sp++ = it;
+        CHECK(do_call(0, R_FOROF, false, Value(), in.a));
+        goto reload;
+      }
+      default:
+        throw_error("Error", "internal: bad opcode %d", in.op);
+        goto do_throw;
+    }
+    continue;
+
+  do_throw:
+    if (exc.is_uninit()) {
+      // A generator's return(): only the finally blocks of its own frame see it; then the frame returns the value.
+      while (!handlers.empty() && handlers.back().frame == fp) {
+        Handler h = handlers.back();
+        handlers.pop_back();
+        if (!h.finally) continue;
+        sp = h.sp;
+        *sp++ = exc;
+        has_exc = false;
+        fp->pc = h.pc;
+        goto reload;
+      }
+      has_exc = false;
+      exc = Value();
+      f = fp;
+      rv = f->gen->ret;
+      goto do_return;
+    }
+    while (!handlers.empty() && handlers.back().frame >= entry) {
+      Handler h = handlers.back();
+      handlers.pop_back();
+      if (h.frame > fp) continue;
+      for (Frame* q = fp; q > h.frame; q--)
+        if (q->gen) q->gen->state = G_DONE;
+      fp = h.frame;
+      sp = h.sp;
+      *sp++ = exc;
+      has_exc = false;
+      fp->pc = h.pc;
+      goto reload;
+    }
+    for (Frame* q = fp; q >= entry; q--)
+      if (q->gen) q->gen->state = G_DONE;
+    sp = entry->base - 2;
+    fp = entry - 1;
+    run_depth--;
+    return false;
+  }
+}
+
+#undef CHECK
+
+// ---- running, from the host ----
+
+State::State() : I(new StateImpl(*this)) {
+  out = [](std::string_view s) { fwrite(s.data(), 1, s.size(), stdout); };
+  err = [](std::string_view s) { fwrite(s.data(), 1, s.size(), stderr); };
+  I->init_lib();
+}
+
+State::~State() {
+  I->free_modules();
+  I->atoms.clear();
+  for (GcObj* o = I->heap; o;) {
+    GcObj* next = o->next;
+    if (o->gk == G_STR) static_cast<Str*>(o)->atom = false;
+    I->free_obj(o);
+    o = next;
+  }
+  delete[] I->stack;
+  delete[] I->frames;
+  delete I;
+}
+
+Result State::exec(std::string_view src, std::string_view filename) {
+  I->ensure_stack();
+  I->has_exc = false;
+  FuncProto* p = I->compile(src, filename);
+  if (!p) return I->error_result();
+  Function* fn = I->new_closure(p);
+  Result r;
+  if (!I->call(ov(fn), ov(I->global), nullptr, 0, r.value)) return I->error_result();
+  if (jobs_on_return && !I->run_depth && I->job_head < I->jobs.size()) {
+    int pin = this->pin(r.value);
+    I->run_jobs();
+    r.value = pinned(pin);
+    unpin(pin);
+  }
+  return r;
+}
+
+Result State::call(Value fn, Value this_val, const std::vector<Value>& args) {
+  I->has_exc = false;
+  Result r;
+  if (!I->call(fn, this_val, args.data(), static_cast<int>(args.size()), r.value)) return I->error_result();
+  if (jobs_on_return && !I->run_depth && I->job_head < I->jobs.size()) {
+    int pin = this->pin(r.value);
+    I->run_jobs();
+    r.value = pinned(pin);
+    unpin(pin);
+  }
+  return r;
+}
+
+void State::run_jobs() {
+  if (!I->run_depth) I->run_jobs();
+}
+
+Result State::construct(Value fn, const std::vector<Value>& args) {
+  I->has_exc = false;
+  Result r;
+  if (!I->construct(fn, args.data(), static_cast<int>(args.size()), r.value)) return I->error_result();
+  return r;
+}
+
+}  // namespace js
+}  // namespace nfcast
