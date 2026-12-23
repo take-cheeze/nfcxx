@@ -79,6 +79,7 @@ struct Frag {
 	uint32_t region = 0;
 	uint32_t word = 0;  // RvBranch, RvJump: the instruction
 	bool rvc = false;   // the same: it has a compressed form
+	bool code16 = false; // Align, Jmp, Jcc: of 16-bit code
 	int line = 0;
 	uint64_t off = 0, size = 0;
 	Value v;
@@ -276,6 +277,8 @@ struct Asm {
 	void instruction(std::string_view name);
 	void branch(uint8_t op, bool call, int cc, Value v, uint8_t rel);
 	bool i386() const { return elf32(); }
+	bool small = false; // after .code16gcc
+	bool code16() const { return small; }
 	bool clang() const { return format == Format::MACHO; }
 	static constexpr bool numeric_rip = false;
 	size_t place() const { return cur->data.size(); }

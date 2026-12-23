@@ -51,6 +51,14 @@ struct TextEncoder : Encoder<Asm> {
 		std::string_view r(as.p, (size_t)(q - as.p));
 		as.p = q;
 		Op o;
+		if (r.size() == 2 && r[1] == 's' && *as.p == ':' && (r[0] == 'e' || r[0] == 'c' || r[0] == 'f' || r[0] == 'g')) {
+			as.p++;
+			o = mem_operand();
+			if (o.seg)
+				refuse("two segments");
+			o.seg = r[0] == 'e' ? 0x26 : r[0] == 'c' ? 0x2e : r[0] == 'f' ? 0x64 : 0x65;
+			return o;
+		}
 		if (!lookup(r, o)) {
 			if (r == "st") {
 				o.cls = ST;
@@ -60,12 +68,6 @@ struct TextEncoder : Encoder<Asm> {
 					o.num = (uint8_t)(as.p[1] - '0');
 					as.p += 3;
 				}
-				return o;
-			}
-			if ((r == "fs" || r == "gs") && *as.p == ':') {
-				as.p++;
-				o = mem_operand();
-				o.seg = r == "fs" ? 0x64 : 0x65;
 				return o;
 			}
 			refuse("register not supported: %" + std::string(r));
@@ -128,6 +130,12 @@ struct TextEncoder : Encoder<Asm> {
 					o.num = (uint8_t)i;
 					return true;
 				}
+			static const char segments[] = "ecsdfg";
+			if (const char *s = r[1] == 's' ? strchr(segments, r[0]) : nullptr) {
+				o.cls = SREG;
+				o.num = (uint8_t)(s - segments);
+				return true;
+			}
 			for (int i = 0; i < 4; i++)
 				if (r[0] == names[i][0] && (r[1] == 'l' || r[1] == 'h')) {
 					o.cls = R8;
@@ -136,6 +144,11 @@ struct TextEncoder : Encoder<Asm> {
 					return true;
 				}
 			return false;
+		}
+		if (k == 3 && r[0] == 'c' && r[1] == 'r' && r[2] >= '0' && r[2] <= '8') {
+			o.cls = CREG;
+			o.num = (uint8_t)(r[2] - '0');
+			return true;
 		}
 		if (k == 3 && r[2] == 'l')
 			for (int i = 4; i < 8; i++)
@@ -253,9 +266,15 @@ void Asm::branch(uint8_t op, bool call, int cc, Value v, uint8_t rel) {
 		f.cc = (uint8_t)(cc >= 0 ? cc : 0);
 		f.v = v;
 		f.line = line;
+		f.code16 = small;
 		f.off = cur->here();
 		cur->frags.push_back(f);
 		return;
+	}
+	if (small) {
+		if (!call || rel)
+			refuse("@plt in 16-bit code");
+		byte(0x66);
 	}
 	if (cc >= 0) {
 		byte(0x0f);

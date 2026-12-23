@@ -4,15 +4,15 @@
 # Tries many random statements, right and wrong, against GNU as: qbe-as must take exactly those that it takes without an error or
 # a warning (--subset: only some of them), and all of them together must give the same code.
 # Usage: tests/qbe-as/lines.rb KIND AS QBE-AS LINES SEED COUNT [--subset]     (LINES: lines.cpp, built)
-#   KIND: avx512, avx512-i386, atomics and sve (arm64), or macos-x86_64:FILE and macos-arm64:FILE for the lines of FILE against clang
+#   KIND: avx512, avx512-i386, system, system-i386 (in/out, segment and control registers, stack), code16 (these and others in 16-bit code), atomics and sve (arm64), or macos-x86_64:FILE and macos-arm64:FILE for the lines of FILE against clang
 require "tmpdir"
 subset = !ARGV.delete("--subset").nil?
 kind, as, qbe_as, tool, seed, count = ARGV
 abort "usage: lines.rb KIND AS QBE-AS LINES SEED COUNT" unless count
 srand(seed.to_i)
-arch = { "avx512" => "x86_64", "avx512-i386" => "i386", "atomics" => "arm64", "sve" => "arm64" }.fetch(kind.sub(/:.*/m, "")) { |k| k }
+arch = { "avx512" => "x86_64", "avx512-i386" => "i386", "code16" => "i386", "system" => "x86_64", "system-i386" => "i386", "atomics" => "arm64", "sve" => "arm64" }.fetch(kind.sub(/:.*/m, "")) { |k| k }
 macos = arch.start_with?("macos-")
-prefix = { "atomics" => "\t.arch armv8.1-a\n", "sve" => "\t.arch armv8-a+sve\n" }.fetch(kind, "")
+prefix = { "code16" => "\t.code16gcc\n", "atomics" => "\t.arch armv8.1-a\n", "sve" => "\t.arch armv8-a+sve\n" }.fetch(kind, "")
 opts = { "x86_64" => ["--64"], "i386" => ["--32"], "arm64" => [] }.fetch(arch) { ["-target", "#{arch == "macos-arm64" ? "arm64" : "x86_64"}-apple-macos11", "-ferror-limit=0", "-c"] }
 
 def avx512(names, i386)
@@ -139,8 +139,26 @@ def sve
   end
 end
 
+X86 = %w[in out push pop mov lgdt lidt sgdt sidt invlpg movs stos lods scas cmps pushf popf wbinvd wrmsr rdmsr clts].freeze
+X86_16 = %w[add or and sub cmp xor test mov mov lea imul shl shr sar rol inc dec neg not mul div xchg cmpxchg xadd bt bts bsf bswap shld movzb movzw movsb movsw
+            call jmp ret leave cltd cwtl cwtd cbtw cpuid int pushal popal nop hlt fninit fnstcw fldcw sete cmovne cmpxchg8b fldl rdtsc jne].freeze
+def x86(wide, code16)
+  m = (code16 ? X86 + X86_16 + X86_16 : X86).sample
+  regs = [%w[%al %ah %cl %bl %dl], %w[%ax %dx %cx %si %bp], %w[%eax %edx %ebx %esp %edi], wide ? %w[%rax %r9 %rdi %r9d %r10w] : %w[%eax %ecx]]
+  size = rand(4)
+  reg = -> { regs[rand < 0.8 ? size : rand(4)].sample }
+  a = wide ? "r" : "e"
+  mem = -> { ["(%#{a}ax)", "4(%#{a}bp)", "foo", "foo+4", "(%#{a}cx,%#{a}bx,4)", "300(%#{a}sp)", "0x1234", "-4", "foo(%#{a}dx)", "%fs:4(%#{a}ax)", "%gs:foo", "%es:(%#{a}di)", "%cs:8(%#{a}bx)", "8(,%#{a}bx,2)"].sample }
+  imm = -> { "$#{[0, 1, 4, 127, 128, 255, 300, -1, -200, 65_535, 0x12345].sample}" }
+  sreg = -> { %w[%ds %es %fs %gs %ss %cs].sample }
+  any = -> { [reg, reg, reg, mem, mem, imm, imm, sreg, -> { %w[%dx %cr0 %cr2 %cr3 %cr4 *%eax *(%eax) *foo foo %cl].sample }].sample.() }
+  suffix = rand < 0.3 ? "" : rand < 0.8 ? %w[b w l q][size] : %w[b w l q].sample
+  n = m.match?(/\A(in|out|test|cmp|add|or|and|sub|xor|mov|xchg|cmpxchg|xadd|bt|bts|bsf|lea|sh|sa|rol|imul|cmov)/) ? 2 : rand < 0.7 ? 1 : 0
+  "#{"rep " if m.match?(/\A(movs|stos|cmps|scas)\z/) && rand < 0.5}#{m}#{suffix} #{Array.new(rand < 0.95 ? n : rand(4)) { any.() }.join(", ")}".strip
+end
+
 names = IO.popen([tool, "names"], &:readlines).map(&:chomp)
-lines = macos ? File.readlines(kind.split(":", 2)[1], chomp: true).map(&:strip).uniq.sample(count.to_i) : Array.new(count.to_i) { kind == "atomics" ? atomics : kind == "sve" ? sve : avx512(names, arch == "i386") }.uniq
+lines = macos ? File.readlines(kind.split(":", 2)[1], chomp: true).map(&:strip).uniq.sample(count.to_i) : Array.new(count.to_i) { kind == "code16" || kind.start_with?("system") ? x86(kind == "system", kind == "code16") : kind == "atomics" ? atomics : kind == "sve" ? sve : avx512(names, arch == "i386") }.uniq
 ours = IO.popen([tool, arch, prefix], "r+") do |p|
   writer = Thread.new { p.puts(lines); p.close_write }
   p.readlines(chomp: true).tap { writer.join }

@@ -4,7 +4,7 @@
 (`--arch=x86_64`, `--arch=i386`, `--arch=arm64`, `--arch=riscv64`; the host's by default), an x86-64 COFF object for Windows
 (`--arch=x86_64 --format=coff`), or a Mach-O object for macOS (`--format=macho`, x86-64 and arm64).
 
-It is Path B's assembler for x86-64, arm64 (`PATHB_QBE_TARGET=arm64`, or an arm64 host), riscv64 (`rv64`) and `--i386` Linux objects: `scripts/pathb-cc.rb`
+It is Path B's assembler for x86-64, arm64 (`PATHB_QBE_TARGET=arm64`, or an arm64 host), riscv64 (`rv64`) and `--i386` (`--m16` too) Linux objects: `scripts/pathb-cc.rb`
 runs it in place of `cc -c`. `scripts/setup-pathb.sh` builds it (`scripts/qbe-as.rb`, into `build/qbe-as`), else the first compile
 does, always with the host's `c++`, whatever `CXX` says. Without a C++ compiler `cc -c` assembles as before; a build that failed is not
 tried again until a source changes (`build/qbe-as/qbe-as.failed`). `NFCXX_PATHB_AS` chooses:
@@ -15,7 +15,7 @@ tried again until a source changes (`build/qbe-as/qbe-as.failed`). `NFCXX_PATHB_
 
 `--target=mingw64` takes it too, with `x86_64-w64-mingw32-as` for what it refuses; `NFCXX_MINGW_AS` names another assembler to run instead.
 
-`--m16`, `--target=csky` and the other hosts keep their assemblers (`csky`'s is the tree's own, `tools/csky-as`). The linker is still the toolchain's.
+`--target=csky` and the other hosts keep their assemblers (`csky`'s is the tree's own, `tools/csky-as`). The linker is still the toolchain's.
 Path B has no riscv64 text for its own helpers (`ASM_HELPERS` in `scripts/pathb-ssa-build`: `pathb_check` and others), so a unit that
 needs one is refused here and by `cc` alike.
 
@@ -75,6 +75,11 @@ For macOS (`macho.cpp`) the reference is the assembler in LLVM's clang 18, for m
 arm64 `.cfi_*`, as compact unwind entries and `__eh_frame`. Not: ELF directives, `.cfi_*` on x86-64 (QBE has no exceptions there), `.loc`, literal
 pools, AVX-512, and an AVX form whose operands clang exchanges. `pathb-cc.rb` leaves the unit to `cc -c` when `MACOSX_DEPLOYMENT_TARGET` is set, as
 the object names the version. No such object has run on a Mac yet: they are the same as clang's, and `ld64.lld` links them to the same files.
+
+For i386 it takes `.code16gcc` (`Asm::small`, a flag of each branch and alignment), the 32-bit code of a 16-bit segment that `--m16` writes: the `0x66` and `0x67`
+prefixes are the other way round, an address without a register has 16 bits, branches are relaxed to 16-bit ones and calls stay 32-bit
+ones. Not: `.code16`, 16-bit address registers, SSE, a padding of 130 bytes or more, and what GNU as warns of there (`push %ds`, `iret`).
+All x86 modes have `in`, `out`, moves of segment and control registers, `pushw`, `popw`, `lgdt`, `lidt` and segment prefixes.
 
 On every architecture it takes `.macro`, `.rept`, `.irp`, `.irpc`, `.exitm`, `.purgem` and the `.if` family (`macro.cpp`). Not: `.altmacro`,
 `.error`, `.ifeqs`, a `'` or a name with a dot in a macro, blanks beside an operator in a macro's argument, and `.exitm` in a `.rept`.

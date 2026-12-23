@@ -126,6 +126,8 @@ static uint64_t riscv_size(const Section &s, const Frag &f, uint64_t at, int64_t
 	return f.rvc && x + reach < 2 * reach ? 2 : jump || x + 4096 < 8192 ? 4 : f.rvc ? 6 : 8;
 }
 
+static uint64_t wide_size(const Frag &f) { return (f.kind == Frag::Jmp ? 5 : 6) - (f.code16 ? 2 : 0); }
+
 static bool relax(Asm &as, Section &s) {
 	bool changed = false;
 	size_t n = s.frags.size();
@@ -164,7 +166,7 @@ static bool relax(Asm &as, Section &s) {
 				int64_t disp = target - from - 1;
 				if (disp < -128 || disp > 127) {
 					f.wide = true;
-					size = f.kind == Frag::Jmp ? 5 : 6;
+					size = wide_size(f);
 				}
 				break;
 			}
@@ -199,7 +201,7 @@ static void start_relax(Asm &as, Section &s) {
 		case Frag::Jmp:
 		case Frag::Jcc:
 			f.wide = !relaxes(as, &s, f, (uint32_t)i);
-			f.size = !f.wide ? 2 : f.kind == Frag::Jmp ? 5 : 6;
+			f.size = f.wide ? wide_size(f) : 2;
 			break;
 		case Frag::RvBranch:
 		case Frag::RvJump: { // gas's first guess has the frags to come at 0
@@ -224,7 +226,7 @@ static void start_relax(Asm &as, Section &s) {
 
 // ---- the bytes of the variable parts ----
 
-static void nops(const Asm &as, std::vector<uint8_t> &out, uint64_t n, bool after_data) {
+static void nops(const Asm &as, std::vector<uint8_t> &out, uint64_t n, bool after_data, bool code16) {
 	const Arch arch = as.arch;
 	const bool macho = as.format == Format::MACHO;
 	if (arch == Arch::RISCV64) {
@@ -267,6 +269,16 @@ static void nops(const Asm &as, std::vector<uint8_t> &out, uint64_t n, bool afte
 	if (n && after_data && !macho) { // the data may be the start of an instruction, which the padding must not become part of
 		out.push_back(0x90);
 		n--;
+	}
+	if (code16) {
+		static const uint8_t patterns[5][5] = {{0x90}, {0x89, 0xf6}, {0x8d, 0x74, 0x00}, {0x8d, 0xb4, 0x00, 0x00}, {0x2e, 0x8d, 0xb4, 0x00, 0x00}};
+		if (n >= 130)
+			refuse("a long padding in 16-bit code");
+		if (n / 5 > 2)
+			out.insert(out.end(), {0xeb, (uint8_t)(n -= 2)});
+		for (size_t k; n; n -= k)
+			k = std::min<uint64_t>(n, 5), out.insert(out.end(), patterns[k - 1], patterns[k - 1] + k);
+		return;
 	}
 	const size_t longest = arch == Arch::I386 ? 8 : macho ? 10 : 11;
 	if (!macho && n / longest > (arch == Arch::I386 ? 2 : 7)) { // a jump over the rest
@@ -429,7 +441,7 @@ static void apply(Asm &as, Section &s, uint64_t at, Value v, int size, uint8_t t
 			return;
 		}
 		if (as.arch == Arch::I386)
-			type = R_PC32; // (an explicit @plt has its own type)
+			type = size == 2 ? R_PC16 : R_PC32; // (an explicit @plt has its own type)
 		else
 			type = type == R_CALL || ((forced || t->global) && v.c == -4) ? R_PLT32 : R_PC32;
 		break;
@@ -489,7 +501,7 @@ static void convert(Asm &as, Section &s) {
 		switch (f.kind) {
 		case Frag::Align:
 			if (f.code)
-				nops(as, out, f.size, f.after_data);
+				nops(as, out, f.size, f.after_data, f.code16);
 			else
 				out.insert(out.end(), f.size, f.fill);
 			break;
@@ -522,7 +534,7 @@ static void convert(Asm &as, Section &s) {
 				out.push_back(0x0f);
 				out.push_back((uint8_t)(0x80 | f.cc));
 			}
-			out.insert(out.end(), 4, 0);
+			out.insert(out.end(), f.code16 ? 2 : 4, 0);
 			wide.push_back(i);
 			break;
 		}
@@ -538,8 +550,9 @@ static void convert(Asm &as, Section &s) {
 				return riscv_apply(as, s, f.off + s.before[i], v, 2, jump ? V_RVC_JUMP : V_RVC_BRANCH);
 			return riscv_apply(as, s, f.off + s.before[i] + f.size - 4, v, 4, jump || f.size > 4 ? V_JAL : V_BRANCH);
 		}
-		v.c -= 4;
-		apply(as, s, f.off + s.before[i] + f.size - 4, v, 4, R_BRANCH, true);
+		const int size = f.code16 ? 2 : 4;
+		v.c -= size;
+		apply(as, s, f.off + s.before[i] + f.size - (uint64_t)size, v, size, R_BRANCH, true);
 	};
 	for (size_t i : wide) {
 		for (; fix < s.fixups.size() && s.fixups[fix].frag <= i; fix++) {

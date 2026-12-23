@@ -142,6 +142,7 @@ void Asm::align(uint64_t bytes, int fill, uint32_t max) {
 void Asm::align_frag(uint64_t bytes, int fill, uint32_t max) {
 	Frag f;
 	f.kind = Frag::Align;
+	f.code16 = small;
 	f.p2 = (uint8_t)__builtin_ctzll(bytes);
 	f.code = (fill < 0 || (fill == 0x90 && x86())) && cur->exec();
 	f.after_data = cur->after_data;
@@ -692,11 +693,11 @@ namespace {
 enum Dir {
 	D_TEXT, D_DATA, D_BSS, D_SECTION, D_PUSH, D_POP, D_PREVIOUS, D_GLOBL, D_WEAK, D_HIDDEN, D_PROTECTED, D_INTERNAL,
 	D_LOCAL, D_TYPE, D_SIZE, D_SET, D_COMM, D_1, D_2, D_4, D_8, D_ASCII, D_ASCIZ, D_FILL, D_ZERO, D_BALIGN, D_P2ALIGN,
-	D_ULEB, D_SLEB, D_FILE, D_LOC, D_NOTHING, D_INST, D_ARCH, D_LTORG,
+	D_ULEB, D_SLEB, D_FILE, D_LOC, D_NOTHING, D_INST, D_ARCH, D_CODE16, D_CODE32, D_LTORG,
 };
 
 const std::unordered_map<std::string_view, Dir> directives = {
-	{".text", D_TEXT}, {".data", D_DATA}, {".bss", D_BSS}, {".section", D_SECTION}, {".pushsection", D_PUSH},
+	{".code16gcc", D_CODE16}, {".code32", D_CODE32}, {".text", D_TEXT}, {".data", D_DATA}, {".bss", D_BSS}, {".section", D_SECTION}, {".pushsection", D_PUSH},
 	{".popsection", D_POP}, {".previous", D_PREVIOUS}, {".globl", D_GLOBL}, {".global", D_GLOBL}, {".weak", D_WEAK},
 	{".hidden", D_HIDDEN}, {".protected", D_PROTECTED}, {".internal", D_INTERNAL}, {".local", D_LOCAL},
 	{".type", D_TYPE}, {".size", D_SIZE}, {".set", D_SET}, {".equ", D_SET}, {".comm", D_COMM}, {".byte", D_1},
@@ -790,6 +791,12 @@ void Asm::directive(std::string_view d) {
 	if ((what >= D_1 && what <= D_ZERO) || what == D_ULEB || what == D_SLEB)
 		cur->after_data = true;
 	switch (what) {
+	case D_CODE16:
+	case D_CODE32:
+		if (arch != Arch::I386)
+			refuse("directive not supported: " + std::string(d));
+		small = it->second == D_CODE16;
+		break;
 	case D_TEXT: change(text); break;
 	case D_DATA: change(data); break;
 	case D_BSS: change(bss); break;

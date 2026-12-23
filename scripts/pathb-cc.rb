@@ -66,7 +66,7 @@ def qbe_as_executable
   system({ "CXX" => "c++" }, *build, err: File::NULL) && fresh.call(exe) ? exe : nil
 end
 
-# Assembles x86-64, i386, arm64 and riscv64 ELF with tools/qbe-as, whose objects are those of "cc -c", Windows x64 COFF, as MinGW's as,
+# Assembles x86-64, i386 (--m16 too), arm64 and riscv64 ELF with tools/qbe-as, whose objects are those of "cc -c", Windows x64 COFF, as MinGW's as,
 # and Mach-O for macOS 11 and later, as clang's (MACOSX_DEPLOYMENT_TARGET leaves it to "cc -c", which knows it).
 # False when it does not take the file (status 3), which "cc -c" (or MinGW's as) then assembles. NFCXX_PATHB_AS: "gas" never uses it; "qbe-as" makes it an error when it cannot be
 # built. ERR: a file for its messages.
@@ -686,7 +686,7 @@ elsif mingw == 1
 elsif !ENV["NFCXX_GCC"].to_s.empty?
   # cosmocc does not take assembly input; the QBE output is x86_64 ELF, as gcc-cc does (--cosmo)
   run!("as", *asopt, "-o", out, s_path)
-elsif m16 == 0 && own_assembler?(cc32.empty? ? qbe_target : "i386", asopt, s_path, out, File.join(tmp, "#{n}.as"))
+elsif own_assembler?(cc32.empty? ? qbe_target : "i386", asopt, s_path, out, File.join(tmp, "#{n}.as"))
   # done
 else
   asw = asopt.map { |x| "-Wa,#{x}" }

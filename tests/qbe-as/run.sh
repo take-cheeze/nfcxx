@@ -38,7 +38,6 @@ refuses() { # ARCH [OPTION], sources on stdin: what is not certain is refused wi
 }
 lines() { # KIND AS [--subset]: random statements, right and wrong
   local out
-  [ -x "$work/lines" ] || "${CXX:-g++}" -std=c++20 -O1 -Wall tests/qbe-as/lines.cpp $(ls tools/qbe-as/*.cpp | grep -v '/main\.cpp$\|/lib\.cpp$') -o "$work/lines" || { fail=1; return; }
   if out=$(tests/qbe-as/lines.rb "$1" "$2" "$bin" "$work/lines" "$seed" $((n * 100)) ${3-}); then echo "ok ${1%%:*} statements: $(tail -n 1 <<< "$out")"
   else echo "FAIL ${1%%:*} statements"; head -n 20 <<< "$out"; fail=1; fi
 }
@@ -288,9 +287,39 @@ _f:\t.cfi_startproc\n\tret\n\t.cfi_endproc
 L
   "$bin" --arch=riscv64 --format=macho -o "$work/r.o" tests/qbe-as/cases-macos-arm64/aliases.s 2> /dev/null; [ $? -eq 3 ] || { echo "FAIL Mach-O for riscv64 is not refused"; fail=1; }
 }
+code16_tests() { # i386: 16-bit code after .code16gcc
+  lines code16 as --subset
+  fuzz i386
+  tests/qbe-as/code16.rb "$work/fuzz-i386" "$work/lines"
+  check "16-bit random sources" --arch=i386 "$work"/fuzz-i386/*/*.s
+  mkdir "$work/nops"
+  ruby -e '(2..7).each { |p| File.write("#{ARGV[0]}/#{p}.s", "\t.code16gcc\n" + (1...(1 << p)).map { |n| "\t.p2align #{p}\n\t.skip #{n}, 0x90\n#{"\tret\n" if n % 5 == 0}" }.join + "\t.p2align #{p}\n") }' "$work/nops"
+  check "16-bit paddings" --arch=i386 "$work"/nops/*.s
+  refuses i386 <<'L'
+\t.code16
+\t.code16gcc\n\tmovl (%bx,%si), %eax
+\t.code16gcc\n\tmovl 0x123456, %eax
+\t.code16gcc\n\tiret
+\t.code16gcc\n\tpush %ds
+\t.code16gcc\n\tpush $65535
+\t.code16gcc\n\tcall foo@PLT
+\t.code16gcc\n\tmovaps %xmm0, %xmm1
+\t.code16gcc\n\trep ret
+\tmovw %ax, %cs
+\tmovl %cr1, %eax
+\tin %dx
+L
+  if [ -x build/qbe/qbe ] && [ -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ]; then
+    for f in tests/pathb-i386/cases/*.c; do
+      NFCXX_PATHB_AS=qbe-as scripts/pathb-cc.rb --i386 --regparm=3 --m16 --keep="$work/pathb" -c "$f" -o "$work/$(basename "$f").o" 2> "$work/err" || { echo "FAIL 16-bit driver: $f"; head -n 3 "$work/err"; fail=1; }
+    done
+    check "Path B in 16-bit code" --arch=i386 "$work"/pathb/*.s
+  fi
+}
 i386_tests() {
   check "i386 cases" --arch=i386 tests/qbe-as/cases-i386/*.s tests/qbe-as/cases-any/*.s
   lines avx512-i386 as
+  lines system-i386 as --subset
   fuzz i386
   check "i386 random sources" --arch=i386 "$work"/fuzz-i386/*/*.s
   refuses i386 <<'L'
@@ -307,7 +336,7 @@ i386_tests() {
 \tmovl foo@GOT(%ebx), %eax
 \taddl $_GLOBAL_OFFSET_TABLE_, %ebx
 \tmovw (%bx), %ax
-\t.code16gcc
+\t.code16
 \t.code64
 \t.quad foo
 L
@@ -410,29 +439,34 @@ L
   [ $ok = 1 ] && echo "ok riscv64 driver" || { echo "FAIL riscv64 driver"; fail=1; }
 }
 part() { # NAME: its tests, beside the others, in a directory of their own
-  mkdir "$work/$1"; cp "$work/p.ssa" "$work/$1/"
+  mkdir "$work/$1"; cp "$work/p.ssa" "$work/lines" "$work/$1/"
   (work=$work/$1; "$1_tests"; exit $fail) > "$work/$1.log" 2>&1 & parts+=("$1:$!")
 }
+"${CXX:-g++}" -std=c++20 -O1 -Wall tests/qbe-as/lines.cpp $(ls tools/qbe-as/*.cpp | grep -v '/main\.cpp$\|/lib\.cpp$') -o "$work/lines" || exit 1
 parts=()
 [ $arm64 = 1 ] && part arm64 || echo "qbe-as: no GNU as for arm64: that part is skipped"
 [ $riscv64 = 1 ] && part riscv64 || echo "qbe-as: no GNU as for riscv64: that part is skipped"
-[ $x86 = 1 ] && part i386
+[ $x86 = 1 ] && { part i386; part code16; }
 mingw=0; gas x86_64-w64-mingw32-as && mingw=1
 [ $mingw = 1 ] && part mingw64 || echo "qbe-as: no MinGW GNU as: that part is skipped"
 macos=0; clang --version 2> /dev/null | grep -q '^\(Ubuntu \|Debian \)\?clang version 18\.' && macos=1
 [ $macos = 1 ] && { part macos_arm64; part macos_x86_64; } || echo "qbe-as: no clang 18: the macOS part is skipped"
-for i in "${parts[@]}"; do
-  wait "${i#*:}" || fail=1
-  cat "$work/${i%:*}.log"
-done
+finish() { # what the parts say
+  for i in "${parts[@]}"; do
+    wait "${i#*:}" || fail=1
+    cat "$work/${i%:*}.log"
+  done
+}
 if [ $x86 = 0 ]; then
   library tests/qbe-as/cases-arm64/*.s
+  finish
   [ $fail = 0 ] && echo "qbe-as: ok"
   exit $fail
 fi
 
 check cases tests/qbe-as/cases/*.s tests/qbe-as/cases-any/*.s
 lines avx512 as
+lines system as --subset
 macros x86_64
 check "without relaxed GOT relocations" --as-opt=-mrelax-relocations=no tests/qbe-as/cases/*.s
 check "--noexecstack" --as-opt=--noexecstack tests/qbe-as/cases/*.s
@@ -530,5 +564,6 @@ if [ -x build/qbe/qbe ] && [ -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ]; t
   NFCXX_PATHB_AS=other scripts/pathb-cc.rb -c "$work/a.cc" -o "$work/o.o" 2> /dev/null && { echo "FAIL an unknown NFCXX_PATHB_AS is taken"; fail=1; }
   [ $fail = 0 ] && echo "ok driver"
 fi
+finish
 [ $fail = 0 ] && echo "qbe-as: ok"
 exit $fail
