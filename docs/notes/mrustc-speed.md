@@ -527,3 +527,10 @@ medians on the host as it was: 108 ms with `NFCXX_SESSION_MEMO=0` and neither of
 these too. The SSA step then sees the module's header and types, four fixed globals and the edited function:
 `mrustc-ssa hits=0 misses=1`.
 
+With those, most `(abi-type ...)` lines name a type that nothing left in the IR uses (224 lines, 13 used after a leaf
+edit), and the SSA step read, converted and declared each. When the cache restored something, the translator drops the
+type lines whose quoted name is in no other line: an abi-type is looked up by the name a form gives it. On the files of
+one leaf edit, each step run alone nine times and the best taken: the SSA step takes 55 ms, of which 42 ms is Ruby
+starting and loading its scripts (13 ms of work, with QBE); the translator 73 ms, of which 27 ms is loading. In a
+session neither loads.
+

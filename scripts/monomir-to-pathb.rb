@@ -5486,6 +5486,17 @@ if $unknown_intrinsics
   $stderr.puts "monomir-to-pathb: intrinsics not translated: #{$unknown_intrinsics.keys.sort.join(" ")}"
   return 1 if $lib
 end
+# With functions and statics left to the assembly cache, most of the types' lines name types that nothing in the IR
+# uses, and the SSA step reads, converts and declares every one. An abi-type is looked up by the name a form gives,
+# so the lines whose quoted name is in no other line go. (Only then: the scan is of what is left, which is short.)
+if asm_cache && asm_cache.restored?
+  used = {}
+  lines.each do |l|
+    next if l.start_with?("(abi-type ")
+    l.scan(/"(?:\\.|[^"\\])*"/) { |q| used[q] = true }
+  end
+  lines.reject! { |l| l.start_with?("(abi-type ") && !used[l[/\A\(abi-type ("(?:\\.|[^"\\])*")/, 1]] }
+end
 output = lines.join("\n") + "\n"
 output = output.gsub("__DOLLAR__", "$")
 if outpath && outpath != "-"

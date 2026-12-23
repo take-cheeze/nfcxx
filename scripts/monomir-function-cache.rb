@@ -170,6 +170,10 @@ class MonomirAsmCache
     true
   end
 
+  def restored?
+    @state.value?("R")
+  end
+
   # An entry that is whole (its checksum) and whose listed functions, if any, still have their keys.
   def entry?(key)
     path = File.join(@dir, key)
