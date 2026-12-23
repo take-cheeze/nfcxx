@@ -5720,9 +5720,45 @@ void list_all_objects(Shared &sh) {
   text.insert(body, "  (eval (call void &\"mrbbc_list_all_objects\"))\n");
 }
 
+// Whether some call that tests a method by name (kTesting) takes a name that is not a literal (literal_name, the rule a
+// send's name follows); a send of one of them by a literal name counts whatever its operand. The literal operands go to
+// `literals`: a String one is matched as a computed name is.
+bool tests_computed_name(const mrb::Irep &irep, std::set<std::string> &literals) {
+  static const std::set<std::string> kTesting = {
+      "respond_to?", "method_defined?", "public_method_defined?", "private_method_defined?", "protected_method_defined?",
+      "instance_method", "public_instance_method", "method", "public_method"};
+  bool named = false;
+  for (const std::string &sym : irep.syms) named = named || kTesting.count(sym) != 0;
+  for (const mrb::Pool &p : irep.pool) named = named || (p.kind == mrb::Pool::Kind::Str && kTesting.count(p.s) != 0);
+  if (named) {
+    const std::vector<mrb::Insn> insns = decode_lowered(irep);
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      if (!is_send(in.op)) continue;
+      const std::string &call = sym_at(irep, in.args.at(1), in.pc);
+      const unsigned n = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0 ? 0 : (in.args.at(2) & 0x0f);
+      const bool sends = call == "send" || call == "__send__" || call == "public_send";
+      std::string lit;
+      if (n == 0 || (!sends && kTesting.count(call) == 0)) continue;
+      if (n == 15 || !literal_name(irep, insns, i, in.args[0] + 1, lit)) {
+        if (!sends) return true;
+      } else if (sends && kTesting.count(lit) != 0) {
+        return true;
+      } else if (!sends) {
+        literals.insert(lit);
+      }
+    }
+  }
+  for (const auto &child : irep.reps)
+    if (tests_computed_name(child, literals)) return true;
+  return false;
+}
+
 // --no-sym-names keeps no string for a name the program only defs: its symbol is an index. A program that can list its
 // methods (a send or a symbol of one of these names in any irep; a send by a computed name of none is refused at run time)
-// prints those symbols, so its method names keep their strings (str_sym_names).
+// prints those symbols, and one that tests a method by a computed name (tests_computed_name) matches a string against
+// them, so its method names keep their strings (str_sym_names); a literal name so tested keeps its own. Only strings are
+// added: no binding reads their absence.
 void keep_listed_method_names(Shared &sh, const mrb::Irep &root) {
   static const std::set<std::string> kListing = {
       "instance_methods", "public_instance_methods", "private_instance_methods", "protected_instance_methods",
@@ -5734,10 +5770,12 @@ void keep_listed_method_names(Shared &sh, const mrb::Irep &root) {
       if (lists(child)) return true;
     return false;
   };
-  if (!lists(root)) return;
+  std::set<std::string> literals;
+  const bool all = lists(root) || tests_computed_name(root, literals);
   for (const auto &entry : sh.sym_ids) {
     const std::string &name = entry.first;
     if (sh.defined.count(name) == 0 && sh.methods_named.count(name) == 0) continue;
+    if (!all && literals.count(name) == 0) continue;
     symbol_data(sh, name);
     sh.str_sym_names.insert(name);
   }
