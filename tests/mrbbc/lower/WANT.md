@@ -109,3 +109,4 @@ method_defined_visibility and meta_query are CRuby's value (the pinned mruby's `
 respond_to_alias_runtime_name (the pinned mruby counts a private method in `respond_to?`), respond_to_unbound_runtime_name (it has no `instance_method`) and respond_to_alias_method_runtime_name are CRuby's value.
 remove_method_runtime_name, undef_method_runtime_name, alias_method_runtime_name, visibility_runtime_name, module_function_runtime_name and define_method_runtime_name are CRuby's run.
 exception_class_exception_splat is CRuby's run.
+enum_kept_then_block is CRuby's run.

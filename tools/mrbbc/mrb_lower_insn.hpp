@@ -2693,6 +2693,8 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
   bool consumed = false;
   for (std::size_t j = idx + 1; j < insns.size() && j <= idx + 4; ++j) {
     const mrb::Insn &nx = insns[j];
+    // (a MOVE of the register keeps the Enumerator, `e = s.each_byte`: it is not consumed)
+    if (nx.op == mrb::OP_MOVE && (nx.args[0] == x[0] || nx.args[1] == x[0])) break;
     if (nx.op == mrb::OP_BLOCK || nx.op == mrb::OP_MOVE || nx.op == mrb::OP_LOADSYM || nx.op == mrb::OP_SYMBOL ||
         nx.op == mrb::OP_LOADINEG || (nx.op >= mrb::OP_LOADI__1 && nx.op <= mrb::OP_LOADI_7) ||
         nx.op == mrb::OP_LOADI8 || nx.op == mrb::OP_LOADI16)
@@ -2751,6 +2753,8 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           // the next send (past the block literal of an all? { } and any moves): its receiver must be this register
           for (std::size_t j = idx + 1; j < insns.size() && j <= idx + 4 && !consumed; ++j) {
             const mrb::Insn &nx = insns[j];
+            // (a MOVE of the register keeps the Enumerator, `e = s.each_char`: it is not consumed)
+            if (nx.op == mrb::OP_MOVE && (nx.args[0] == x[0] || nx.args[1] == x[0])) break;
             if (nx.op == mrb::OP_BLOCK || nx.op == mrb::OP_MOVE || nx.op == mrb::OP_LOADSYM || nx.op == mrb::OP_SYMBOL) continue;
             if ((nx.op == mrb::OP_SEND0 || nx.op == mrb::OP_SEND || nx.op == mrb::OP_SENDB) && nx.args.size() >= 2 &&
                 nx.args[0] == x[0]) {

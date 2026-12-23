@@ -913,7 +913,9 @@ The iterator roots its receiver, closure and yielded String while the block allo
 A blockless `each_char` is an Enumerator. Its `to_a`, `first` and `with_index` give whole UTF-8 characters, as `chars`
 does (`"aéb".each_char.to_a.size` and `"aéb".chars.size` are 3, the `é` one two-byte String); a block run through it
 still gets bytes (`each_char.map { }` runs four times), and its `size` is nil (CRuby: 3). `reverse` keeps a
-character's bytes together too. `each_byte` and `bytes` are CRuby's. `size`, `length` and `[]` count bytes (see
+character's bytes together too. The per-byte block is the chained call's only (`s.each_char.map { }`, `select`, `all?`):
+an Enumerator kept in a local (`e = s.each_char`) stays one, its blocks get whole characters and `next`, `peek` and `rewind`
+run on it (enum_kept_then_block.rb). `each_byte` and `bytes` are CRuby's. `size`, `length` and `[]` count bytes (see
 "Deviations": "Strings are bytes"). On ASCII and on binary (non-UTF-8) input an unmutated receiver gives CRuby's results.
 
 `tests/bc2cpp/mrbbc_each_char.rb` compares 90 unchanged binary inputs and the SSA `all_digits?` method with CRuby
