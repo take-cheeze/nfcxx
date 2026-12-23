@@ -1,0 +1,1 @@
+- Path B with `--no-pie` on arm64: the address of a weak function that no object defines is null; it was an address in the program's code, so a test like `if (fn) fn();` called it and crashed.
