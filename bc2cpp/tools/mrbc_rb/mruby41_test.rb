@@ -167,5 +167,9 @@ check.call(alias_ok.call("alias $a $b\n"), 'top-level global alias')
   check.call(!alias_ok.call(src), "global alias not at the top: #{src.inspect}")
 end
 
+# (English.rb ends in an alias: a file that is not the last of several)
+two = [["alias $a $b\n", 'a.rb'], ["p 1\n", 'b.rb']]
+check.call(MrbcRb.with_options(mruby41: true) { MrbcRb.compile_files(two) }.bytesize > 0, 'a file that ends in a global alias')
+
 puts "mrbc_rb mruby41: #{checks} checks, #{failures} failures"
 exit(failures.zero? ? 0 : 1)

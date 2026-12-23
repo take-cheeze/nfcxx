@@ -609,7 +609,7 @@ module MrbcRb
         return
       when Prism::NilNode, Prism::TrueNode, Prism::FalseNode, Prism::SelfNode, Prism::InstanceVariableReadNode,
            Prism::GlobalVariableReadNode, Prism::ClassVariableReadNode, Prism::LambdaNode, Prism::DefNode,
-           Prism::ClassNode, Prism::ModuleNode, Prism::AliasMethodNode, Prism::SingletonClassNode
+           Prism::ClassNode, Prism::ModuleNode, Prism::AliasMethodNode, Prism::AliasGlobalVariableNode, Prism::SingletonClassNode
         # An endless def on one line: every instruction of its body is on the def's line, built at line 0 (previous byte) or not.
         raise Unsupported, 'multi-line endless def at the end of a file' if node.is_a?(Prism::DefNode) && node.equal_loc && node.location.start_line != node.location.end_line
 
