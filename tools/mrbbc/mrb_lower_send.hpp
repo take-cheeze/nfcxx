@@ -1263,7 +1263,35 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
            ") @\"mrbbc_blk_shapes\" @\"mrbbc_meth_shapes\"))");
   } else if (append) {
     if (c.exact_arr_pc == in.pc) emit_send_call(c, sh, site, {"mrbbc_ary_push", "r1", 0, ' '});
-    else emit_send_call(c, sh, site, {"mrbbc_append", "rr1", 0, ' '});
+    else {
+      // SHL_INLINE: two small integers whose shifted value is one too (nothing shifted out of the word) need no call
+      std::string done;
+      if (word_layout()) {
+        const std::string w = wty();
+        done = done_label(c);
+        const std::string va = load_word(c, c.reg(a)), vb = load_word(c, c.reg(a + 1));
+        const std::string both = c.fresh(), y = c.fresh(), g1 = c.fresh(), g2 = c.fresh(), t = c.fresh(), r = c.fresh(),
+                          back = c.fresh(), ok = c.fresh(), r1 = c.fresh(), p = c.fresh();
+        c.line("(let " + both + " " + w + " (and " + w + " " + va + " " + vb + "))");
+        c.line("(if " + word_is_int(c, both) + " (then");
+        c.line("(let " + y + " " + w + " (cshr " + w + " " + vb + " " + wconst(1) + "))");
+        c.line("(let " + g1 + " bool (le.s " + w + " " + wconst(0) + " " + y + "))");
+        c.line("(if " + g1 + " (then");
+        c.line("(let " + g2 + " bool (lt.s " + w + " " + y + " " + wconst(g_value_bytes * 8 - 1) + "))");
+        c.line("(if " + g2 + " (then");
+        c.line("(let " + t + " " + w + " (wsub " + w + " " + va + " " + wconst(1) + "))");
+        c.line("(let " + r + " " + w + " (wshl " + w + " " + t + " " + y + "))");
+        c.line("(let " + back + " " + w + " (cshr " + w + " " + r + " " + y + "))");
+        c.line("(let " + ok + " bool (eq " + w + " " + back + " " + t + "))");
+        c.line("(if " + ok + " (then");
+        c.line("(let " + r1 + " " + w + " (or " + w + " " + r + " " + wconst(1) + "))");
+        c.line("(let " + p + " (ptr " + w + ") (offset " + c.reg(a) + " 0))");
+        c.line("(store " + w + " " + p + " " + r1 + ")");
+        c.line("(goto " + done + ")))))))))");
+      }
+      emit_send_call(c, sh, site, {"mrbbc_append", "rr1", 0, ' '});
+      if (!done.empty()) c.line("(label " + done + ")");
+    }
   } else if (push) {
     // (an Array the facts prove exact takes the element with no receiver test)
     const bool exact = c.exact_arr_pc == in.pc;
