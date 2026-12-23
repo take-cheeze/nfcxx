@@ -23,6 +23,7 @@ require "zlib"
 require "stringio"
 require "fileutils"
 require "etc"
+require "digest"
 require_relative "pathb-nothrow"
 
 module PathbLto
@@ -289,7 +290,8 @@ module PathbLto
   # The code of the module OPT (IR after the passes) to OBJ, in parts: the number of parts, or why not (a String).
   # FL: the code options. Also the back half of an ordinary compile of a large unit (scripts/pathb-cc.rb, --parts below).
   def parts_of(opt, fl, obj, prefix, jobs, min_total = 0)
-    env = { "NFCXX_LTO" => "0" }
+    # (NFCXX_RUBY_YJIT: the parts' compiles ask whether the Ruby has YJIT, scripts/pathb-cc.rb ruby_yjit?)
+    env = { "NFCXX_LTO" => "0", "NFCXX_RUBY_YJIT" => ENV["NFCXX_RUBY_YJIT"] || (defined?(RubyVM::YJIT) ? "1" : "0") }
     # more parts than processors: the time of a part grows faster than its size, and a part waits for the others only once
     want = (ENV["NFCXX_LTO_PARTITIONS"] || [3 * jobs, 16].min).to_i
     least = ENV["NFCXX_LTO_PART_MIN"].to_s.empty? ? [] : ["--min=#{ENV["NFCXX_LTO_PART_MIN"]}"]   # (the tests cut small modules)
@@ -366,6 +368,67 @@ module PathbLto
       end
     end
     defs.keys.reject { |name| bad[name] }
+  end
+
+  # A stamp of the tools that turn IR into an object, for the keys of the thin mode's cache
+  def tool_stamp
+    files = Dir[File.join(ROOT, "scripts", "pathb-*")] + Dir[File.join(ROOT, "build", "mrbbc-scripts", "*")] +
+            [File.join(ROOT, "build", "qbe", "qbe")]
+    # (and the settings that change what a compile writes: the inliner's and the passes')
+    env = ENV.select { |k, _| k.start_with?("NFCXX_INLINE", "NFCXX_PATHB", "NFCXX_IR_OPT", "PATHB_") }.sort.map { |k, v| "#{k}=#{v}" }
+    Digest::SHA256.hexdigest((files.sort.map { |f| File.file?(f) ? "#{f} #{File.size(f)} #{File.mtime(f).to_f}" : f } + env).join("\n"))
+  end
+
+  # -flto=thin (NFCXX_LTO_MODE=thin; docs/notes/pathb-lto.md, "Thin"): the units IRS are not merged. Each is compiled by
+  # itself, with the small functions it calls of the other units imported for its inliner (scripts/pathb-lto-thin.rb), the
+  # compiles side by side, and ld -r joins the objects into OBJ. NFCXX_LTO_CACHE=DIR keeps each unit's object under the
+  # hash of its module, the code options and the tools, so a link after a change compiles only the units the change
+  # reaches. Returns nil, or why not (the caller then merges the units as without thin).
+  def compile_thin(irs, flags, obj, prefix, named = nil)
+    fl = flags.split("\x1f")
+    extra = named ? ["--internalize=#{named}"] : []
+    report, st = Open3.capture2(RbConfig.ruby, File.join(ROOT, "scripts", "pathb-lto-thin.rb"), "--prefix=#{prefix}.t", *extra, *irs)
+    return "the import step failed" unless st.success?
+    report.each_line { |l| note("thin: #{l.chomp}") }
+    cache = ENV["NFCXX_LTO_CACHE"].to_s
+    stamp = cache.empty? ? nil : tool_stamp
+    jobs = [(ENV["NFCXX_LTO_JOBS"] || Etc.nprocessors).to_i, 1].max
+    n = irs.size
+    done = Array.new(n)
+    hits = 0
+    queue = (0...n).to_a
+    workers = [jobs, n].min.times.map do
+      Thread.new do
+        while (k = queue.shift)
+          ir = "#{prefix}.t#{k}.ir"
+          o = "#{prefix}.t#{k}.o"
+          key = [stamp, flags, File.binread(ir), File.binread("#{ir}.imported")]
+          kept = stamp && File.join(cache, "#{Digest::SHA256.hexdigest(key.join("\0"))}.o")
+          if kept && File.file?(kept)
+            FileUtils.cp(kept, o)
+            hits += 1
+            done[k] = :ok
+            next
+          end
+          _o, e, s = Open3.capture3({ "NFCXX_LTO" => "0" }, *pathb_cc, "--lto-ir=#{ir}", *fl, "-o", o)
+          done[k] = s.success? && File.file?(o) ? :ok : "unit #{k}: #{e.lines.first.to_s.chomp}"
+          next unless kept && done[k] == :ok
+          FileUtils.mkdir_p(cache)
+          FileUtils.cp(o, "#{kept}.#{Process.pid}.tmp")
+          File.rename("#{kept}.#{Process.pid}.tmp", kept)
+        end
+      end
+    end
+    workers.each(&:join)
+    failed = done.find { |d| d != :ok }
+    return failed if failed
+    emulation = fl.include?("--i386") || fl.include?("--target=linux_i686") ? ["-m", "elf_i386"] : []
+    return "ld -r failed" unless system("ld", "-r", *emulation, "-o", obj, *n.times.map { |k| "#{prefix}.t#{k}.o" }, err: File::NULL)
+    if File.size?("#{prefix}.t.localize")
+      return "objcopy failed" unless system("objcopy", "--localize-symbols=#{prefix}.t.localize", obj, err: File::NULL)
+    end
+    note("thin: #{n} units compiled side by side#{stamp ? ", #{hits} from the cache" : ""}")
+    nil
   end
 
   # The merged module FILE to OBJ: in parts where that applies, else whole. Returns nil, or what went wrong.
@@ -468,6 +531,19 @@ module PathbLto
         list = File.join(dir, "lto#{g}.named")
         File.write(list, named.keys.join("\n") + "\n")
         list
+      end
+      # -flto=thin: no merge. The units are compiled each by itself with imports, and their objects joined.
+      if ENV["NFCXX_LTO_MODE"] == "thin" && units.size >= 2
+        obj = File.join(dir, "lto#{g}.o")
+        list = why_not ? nil : named_list.(units)
+        why = compile_thin(units.map(&:path), flags, obj, File.join(dir, "lto#{g}"), list)
+        if why.nil?
+          units.each { |u| u.joined = true }
+          place[units[0].pos].push(obj, *units.map { |u| helper[u] }.compact)
+          units.each { |u| note("#{u.label}: compiled with its imports") }
+          next
+        end
+        note("thin: not done (#{why}); the units are merged")
       end
       # The merge: the units that can join are found by merging. A unit the merge leaves out is one of the link's other
       # files, and so is every unit of a file that has such a unit (the file stays whole), so the merge runs again without

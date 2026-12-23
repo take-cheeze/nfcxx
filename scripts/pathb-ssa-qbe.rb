@@ -17,6 +17,7 @@ module Qbe
   # The text helpers below stand where the script used Regexp, Digest, Base64 and format("%a"): the script world has none
   # of them. Each is the character scan of the pattern named, and pathb-ssa-qbe is fuzzed against the originals.
   DIGITS = "0123456789"
+  DBG_FILE_BASE = 1_000_000   # a dbgloc column from here on names a file (Fn#asan_dbgloc)
   HEX_DIGITS = "0123456789abcdef"
 
   # /\A\d+\z/
@@ -191,7 +192,8 @@ module Qbe
     # darwin: the module is for a Darwin target (the builder sets it from the host; a closed script world has no RbConfig).
     # win64: the QBE target is amd64_win (docs/notes/pathb-windows.md).
     attr_accessor :ptr32, :csky, :hardfp, :regparm3, :xadd, :cmpxchg, :jtab, :safe, :asan, :prof, :darwin, :got_extern, :pic, :win64
-    attr_accessor :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :nothrow, :extern_nothrow, :debug_lines, :cxx, :guard
+    attr_accessor :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :weak_funcs, :nothrow, :extern_nothrow, :debug_lines, :cxx, :guard
+    attr_accessor :dbg_files
   end
   # --asan, milestone 2: the redzone on each side of a slot that stays in memory (poisoned at the function's entry, unpoisoned
   # before its return). 32 bytes, as the qbe backend's (docs/notes/asan.md).
@@ -219,6 +221,7 @@ module Qbe
   self.sp_objects = []
   self.sp_funcs = []
   self.debug_lines = false   # -g (pathb-cc): the line table of every function, as --asan has it
+  self.dbg_files = {}        # -g: the files of locations outside their function's own file, name => number (asan_dbgloc)
   self.nothrow = {}   # the callees that let no exception out (module_context, nothrow_callees): symbol => true
   # Functions this module does not define that are known to let no exception out, by name: the ones the other parts of a
   # link-time module define, as the analysis of the whole module finds them (pathb-ssa-build --nothrow-exchange,
@@ -1365,7 +1368,16 @@ end
       return if line <= 0 || file.empty? || (file.include?('"') || file.include?("\\") || file.include?("\n"))
 
       @dbg_file ||= file
-      @lines << "  dbgloc #{line}" if file == @dbg_file
+      if file == @dbg_file
+        @lines << "  dbgloc #{line}"
+      elsif Qbe.debug_lines && !Qbe.asan
+        # -g: a location of another file (code inlined from a header or, in a link-time module, from another unit). QBE's
+        # dbgloc has a line and a column and no file, so the file travels in the column, DBG_FILE_BASE and its number in
+        # Qbe.dbg_files, and the build's pass over QBE's assembly (pathb-ssa-build, dbg_file_locs!) turns the .loc back
+        # into one of that file. Not with --asan, whose report reads the function's own file.
+        id = (Qbe.dbg_files[file] ||= Qbe.dbg_files.size + 1)
+        @lines << "  dbgloc #{line}, #{DBG_FILE_BASE + id}"
+      end
     end
 
     # (asm-block "HEX" (opnd KIND "CODE" SIZE ARG)...): a general x86 template (be/nfcxx_ir.c). The operand block holds eight
@@ -2131,6 +2143,13 @@ end
 # does: `leaq f(%rip)` is a PC-relative reference that a PIE link rejects for a symbol of a shared library.
 if x.sigil == "&"
   sym = Qbe.symbol(x.raw)
+  # --no-pie on arm64: adrp and add cannot give the 0 of a weak function that no object defines (ld makes them the page of the code), so
+  # its address is read through the GOT, as a weak object's is.
+  if Qbe.no_pie && Qbe.aarch64 && Qbe.weak_funcs&.key?(sym) && @link.key?(:funcs) && !@link[:funcs].include?(sym)
+    t = fresh
+    @lines << "  #{t} =l copy extern $#{sym}"
+    return t
+  end
   return "$#{sym}" if !@link.key?(:funcs) || @link[:funcs].include?(sym) || Qbe.no_pie || Qbe.ptr32
   t = fresh
   @lines << "  #{t} =l loadl $pathb_got.#{sym}"

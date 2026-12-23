@@ -7,9 +7,12 @@ using Dut = Vhls_prefix;
 #elif KERNEL == 1
 #include "Vhls_rowsum.h"
 using Dut = Vhls_rowsum;
-#else
+#elif KERNEL == 2
 #include "Vhls_rank.h"
 using Dut = Vhls_rank;
+#else
+#include "Vhls_brief.h"
+using Dut = Vhls_brief;
 #endif
 
 int main() {
@@ -46,7 +49,11 @@ int main() {
             PORT(dut, y, hw);
             return [&] { dut.i_a_rdata = next_a; dut.i_t_rdata = next_t; dut.i_y_rdata = next_y; };
         });
+#if KERNEL == 2
         rank(narrow, t, sw);
+#else
+        brief(narrow, t, sw);
+#endif
 #endif
         bool same = !dut.o_error;
         for (int i = 0; i < 64; i++) same = same && hw[i] == sw[i];

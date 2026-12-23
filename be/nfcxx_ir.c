@@ -24,6 +24,7 @@ Anything not lowered prints an (unsupported KIND NAME) marker, counted by NFCXX_
 #include "const_ints.h"
 #include "float_pt.h"
 #include "il_to_str.h"
+#include "il_walk.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -6228,7 +6229,26 @@ static int ir_f128_wrapped(const char *sym)
    emitter turns both into the C calling convention of the target (docs/notes/pathb-hosted.md, "Aggregates by value").
    A long double argument is a (byval (struct "__nfcxx_ld") ADDR) of 16 bytes in memory; a long double result is
    written through a trailing pointer (see the x87 thunks above). */
+static ir_val ir_call_to(an_expr_node_ptr e);
+static a_routine_ptr ir_omp_variant_of(a_routine_ptr r);
+/* A call. With OpenMP's `declare variant`, the function that is called can be another one here (ir_omp_variant_of). */
 static ir_val ir_call(an_expr_node_ptr e)
+{
+  an_expr_node_ptr f = ir_operand(e, 0);
+  if (f != NULL && f->kind == enk_routine) {
+    a_routine_ptr r = f->variant.routine.ptr, to = ir_omp_variant_of(r);
+    if (to != r) {
+      ir_val v;
+      f->variant.routine.ptr = to;
+      v = ir_call_to(e);
+      f->variant.routine.ptr = r;
+      return v;
+    }
+  }
+  return ir_call_to(e);
+}
+
+static ir_val ir_call_to(an_expr_node_ptr e)
 {
   an_expr_node_ptr f = ir_operand(e, 0);
   an_expr_node_ptr arg;
