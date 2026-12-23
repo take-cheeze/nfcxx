@@ -732,7 +732,7 @@ FN(array_iter) {
 
 // ---- iterators ----
 
-FN(iter_next) {
+FN(iter_next_fn) {
   StateImpl& I = *S.I;
   if (a.this_val.t != T_OBJ || as_obj(a.this_val)->cls != C_ITER) return S.error("TypeError", "next called on a value that is not a built-in iterator");
   Value v;
@@ -941,6 +941,25 @@ FN(symbol_ctor) {
   Str* d = nullptr;
   if (!a[0].is_undefined()) TRY(I.to_str(a[0], d));
   return NRes::ret(mk(T_SYM, I.new_symbol(d)));
+}
+
+// An async generator's next (0), throw (1), return (2): the request is queued and its promise returned.
+FN(agen_method) {
+  StateImpl& I = *S.I;
+  Value cap;
+  TRY(I.call(I.get_data(I.generics, I.intern_ascii("promiseCap")), Value(), nullptr, 0, cap));
+  Array* c = static_cast<Array*>(as_obj(cap));
+  if (a.this_val.t != T_OBJ || as_obj(a.this_val)->cls != C_GENERATOR || !static_cast<GenObj*>(as_obj(a.this_val))->agen) {
+    I.throw_type("AsyncGenerator method called on incompatible receiver %s", I.inspect(a.this_val, 1).c_str());
+    Value e = I.exc, ignored;
+    I.has_exc = false;
+    TRY(I.call(c->elems[2], Value(), &e, 1, ignored));
+    return NRes::ret(c->elems[0]);
+  }
+  GenObj* g = static_cast<GenObj*>(as_obj(a.this_val));
+  g->queue.push_back(GenObj::Request{static_cast<int>(reinterpret_cast<std::intptr_t>(data)), a[0], c->elems[1], c->elems[2]});
+  TRY(I.agen_drain(g));
+  return NRes::ret(c->elems[0]);
 }
 
 // The prelude's `enqueue(function)`: a promise job.
@@ -1413,6 +1432,29 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     }
   }
   Object.defineProperty(Promise.prototype, Symbol.toStringTag, { value: 'Promise', configurable: true });
+  // What `for await` walks: the object's async iterator, or its sync one with each value awaited.
+  G.asyncIter = function (obj) {
+    var m = obj[Symbol.asyncIterator];
+    if (m !== undefined && m !== null) {
+      callable(m);
+      var it = m.call(obj);
+      if (!isObj(it)) throw new TypeError('Result of the Symbol.asyncIterator method is not an object');
+      return it;
+    }
+    m = obj[Symbol.iterator];
+    if (typeof m !== 'function') throw new TypeError(String(obj) + ' is not async iterable');
+    var s = m.call(obj);
+    if (!isObj(s)) throw new TypeError('Result of the Symbol.iterator method is not an object');
+    var next = s.next;
+    return { next: function () {
+      try {
+        var r = next.call(s);
+        if (!isObj(r)) throw new TypeError('Iterator result ' + String(r) + ' is not an object');
+        var done = !!r.done;
+        return Promise.resolve(r.value).then(function (v) { return { value: v, done: done }; });
+      } catch (e) { return Promise.reject(e); }
+    } };
+  };
   def(globalThis, 'Promise', Promise);
   def(globalThis, 'queueMicrotask', function queueMicrotask(f) { callable(f); enqueue(f); });
   def(Object, 'fromEntries', function fromEntries(entries) {
@@ -1537,7 +1579,7 @@ void StateImpl::init_lib() {
   set_data(array_proto, "values", values);
   add_prop(array_proto, sym_iterator, values, P_WRITABLE | P_CONFIG);
 
-  def(iter_proto, "next", iter_next, 0);
+  def(iter_proto, "next", iter_next_fn, 0);
   add_prop(iter_proto, sym_iterator, ov(new_native("[Symbol.iterator]", return_this, 0)), P_WRITABLE | P_CONFIG);
 
   const char* errors[] = {"Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError"};
@@ -1614,6 +1656,12 @@ void StateImpl::init_lib() {
   def(generator_proto, "throw", gen_resume, 1, num(1));
   def(generator_proto, "return", gen_resume, 1, num(2));
   add_prop(generator_proto, sym_toStringTag, sv(intern_ascii("Generator")), P_CONFIG);
+  async_generator_proto = new_object();
+  def(async_generator_proto, "next", agen_method, 1, num(0));
+  def(async_generator_proto, "throw", agen_method, 1, num(1));
+  def(async_generator_proto, "return", agen_method, 1, num(2));
+  add_prop(async_generator_proto, sym_asyncIterator, ov(new_native("[Symbol.asyncIterator]", return_this, 0)), P_WRITABLE | P_CONFIG);
+  add_prop(async_generator_proto, sym_toStringTag, sv(intern_ascii("AsyncGenerator")), P_CONFIG);
   Value prelude_args[3] = {ov(new_native("def", prelude_def, 3)), ov(generics), ov(new_native("enqueue", prelude_enqueue, 1))};
   if (!run_source(*this, kPrelude, "<prelude>", installer) || !call(installer, Value(), prelude_args, 3, ignored)) {
     Result r = error_result();

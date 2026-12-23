@@ -166,7 +166,9 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
     a.argv = argv;
     a.argc = nargs;
     if (construct) a.new_target = new_target;
+    run_depth++;  // what the native calls is a nested run: it does not collect, so the native's values need no rooting
     NRes r = fn->native(S, a, fn->data);
+    run_depth--;
     if (r.k == NRes::Err) {
       if (!has_exc) throw_error("Error", "a native function failed without raising an error");
       return false;
@@ -256,7 +258,9 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
     g->pc = 0;
     fp--;
     sp = argv - 2;
-    if (!p->is_async) {
+    if (p->is_generator) {
+      g->is_async = g->agen = p->is_async;
+      if (g->agen) g->proto = async_generator_proto;
       Value pv = get_data(fn, a_prototype);
       if (pv.t == T_OBJ) g->proto = as_obj(pv);
       return deliver(*this, ov(g), rk, aux);
@@ -390,6 +394,18 @@ static NRes async_continue(State& S, const CallArgs& a, void* data) {
   return NRes::ret();
 }
 
+// V is awaited: CONTINUATION (bound to CO; its data 0 for fulfilled, 1 for rejected) runs when it settles.
+bool StateImpl::await_then(Value v, GenObj* co, NativeFn continuation) {
+  Value args[3] = {v, Value(), Value()}, ignored;
+  for (int i = 0; i < 2; i++) {
+    Function* b = new_function(F_BOUND);
+    b->target = new_native("", continuation, 1, reinterpret_cast<void*>(static_cast<std::intptr_t>(i)));
+    b->bound_this = ov(co);
+    args[1 + i] = ov(b);
+  }
+  return call(get_data(generics, intern_ascii("awaitValue")), Value(), args, 3, ignored);
+}
+
 bool StateImpl::async_step(GenObj* co, int mode, Value v) {
   Value out, ignored;
   if (!resume_nested(co, mode, v, out)) {
@@ -398,15 +414,48 @@ bool StateImpl::async_step(GenObj* co, int mode, Value v) {
     return call(co->reject, Value(), &e, 1, ignored);
   }
   if (co->state == G_DONE) return call(co->resolve, Value(), &out, 1, ignored);
-  // Awaiting OUT: the coroutine goes on when it settles.
-  Value args[3] = {out, Value(), Value()};
-  for (int i = 0; i < 2; i++) {
-    Function* b = new_function(F_BOUND);
-    b->target = new_native("", async_continue, 1, reinterpret_cast<void*>(static_cast<std::intptr_t>(i)));
-    b->bound_this = ov(co);
-    args[1 + i] = ov(b);
+  return await_then(out, co, async_continue);
+}
+
+static NRes agen_continue(State& S, const CallArgs& a, void* data) {
+  if (!S.I->agen_step(static_cast<GenObj*>(as_obj(a.this_val)), data ? 1 : 0, a[0])) return NRes::err();
+  return NRes::ret();
+}
+
+// Runs an async generator for the request at the head of its queue, until it awaits (it goes on when the promise
+// settles), yields or ends (the request's promise is settled and the next request is taken).
+bool StateImpl::agen_step(GenObj* g, int mode, Value v) {
+  g->awaiting = false;
+  Value out, ignored;
+  bool ok = resume_nested(g, mode, v, out);
+  if (ok && g->state != G_DONE && g->awaiting) return await_then(out, g, agen_continue);
+  GenObj::Request r = g->queue.front();
+  g->queue.erase(g->queue.begin());
+  if (!ok) {
+    Value e = exc;
+    has_exc = false;
+    if (!call(r.reject, Value(), &e, 1, ignored)) return false;
+  } else {
+    Value res = iter_result(out, g->state == G_DONE);
+    if (!call(r.resolve, Value(), &res, 1, ignored)) return false;
   }
-  return call(get_data(generics, intern_ascii("awaitValue")), Value(), args, 3, ignored);
+  return agen_drain(g);
+}
+
+bool StateImpl::agen_drain(GenObj* g) {
+  while (!g->queue.empty() && g->state != G_RUNNING && !g->awaiting) {
+    GenObj::Request r = g->queue.front();
+    if (g->state == G_DONE || (g->state == G_START && r.mode != 0)) {
+      g->state = G_DONE;
+      g->stack.clear();
+      g->queue.erase(g->queue.begin());
+      Value ignored, res = r.mode == 1 ? r.v : iter_result(r.mode == 2 ? r.v : Value(), true);
+      if (!call(r.mode == 1 ? r.reject : r.resolve, Value(), &res, 1, ignored)) return false;
+      continue;
+    }
+    return agen_step(g, r.mode, r.v);
+  }
+  return true;
 }
 
 void StateImpl::run_jobs() {
@@ -1191,6 +1240,7 @@ reload:
         handlers.resize(first);
         g->state = G_SUSPENDED;
         g->delegating = in.b & 1;
+        g->awaiting = in.b & 2;
         g->delegate_exit = in.a;
         RetKind rk = f->rk;
         int aux = f->aux;
@@ -1206,6 +1256,44 @@ reload:
         CHECK(deliver(*this, v, rk, aux));
         goto reload;
       }
+      case OP_ITER_OPEN: {
+        IterObj* it;
+        CHECK(iter_open(sp[-1], it));
+        sp[-1] = ov(it);
+        break;
+      }
+      case OP_ITER_STEP: {
+        Value v;
+        bool done;
+        CHECK(iter_next(static_cast<IterObj*>(as_obj(sp[-1])), v, done));
+        *sp++ = v;
+        break;
+      }
+      case OP_ITER_REST: {
+        IterObj* it = static_cast<IterObj*>(as_obj(sp[-1]));
+        Array* a = new_array();
+        *sp++ = ov(a);
+        for (;;) {
+          Value v;
+          bool done;
+          CHECK(iter_next(it, v, done));
+          if (done) break;
+          a->elems.push_back(v);
+        }
+        break;
+      }
+      case OP_ITER_DONE:  // b: closing because of an exception (what return() throws is dropped)
+        CHECK(iter_close(sp[-1], in.b != 0));
+        sp--;
+        break;
+      case OP_ITER_CLOSE: CHECK(iter_close(base[in.a], in.b != 0)); break;
+      case OP_GET_HELPER: *sp++ = get_data(generics, as_str(code->consts[in.a])); break;
+      case OP_CHECK_ITER_RESULT:
+        if (sp[-1].t != T_OBJ) {
+          throw_type("Iterator result %s is not an object", inspect(sp[-1], 1).c_str());
+          goto do_throw;
+        }
+        break;
       case OP_DELEGATE: {
         // [delegate, value to send]: its next result's value is left to yield, or the expression ends with it
         Value it = sp[-2], x;

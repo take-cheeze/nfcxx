@@ -114,7 +114,8 @@ struct MapObj : Object {  // Map and Set (values unused): entries in insertion o
   std::size_t live = 0;
 };
 
-enum IterMode : std::uint8_t { IT_ARRAY, IT_STRING, IT_MAP, IT_KEYS };
+// IT_USER: an iterator object of the program (target), stepped through its next method (keys[0]).
+enum IterMode : std::uint8_t { IT_ARRAY, IT_STRING, IT_MAP, IT_KEYS, IT_USER };
 enum IterWhat : std::uint8_t { IW_KEYS, IW_VALUES, IW_ENTRIES };
 
 struct IterObj : Object {
@@ -123,6 +124,7 @@ struct IterObj : Object {
   Value target;
   std::size_t pos = 0;
   std::vector<Value> keys;  // IT_KEYS: a for-in's snapshot
+  bool done = false;        // IT_USER: it ended or threw: not to be closed
 };
 
 enum Op : std::uint8_t {
@@ -142,7 +144,8 @@ enum Op : std::uint8_t {
   X(INIT_PROP) X(INIT_ELEM) X(DEFINE_MEMBER) X(OBJ_SPREAD) X(SET_PROTO) X(OBJ_REST) X(CHECK_OBJ)                             \
   X(CLOSURE) X(MAKE_CLASS) X(TRY_PUSH) X(TRY_POP) X(FOR_IN_INIT) X(FOR_IN_NEXT) X(FOR_OF_INIT) X(FOR_OF_NEXT) X(THROW_CONST) \
   X(GET_PRIVATE) X(SET_PRIVATE) X(GET_PRIVATE_METHOD) X(HAS_PRIVATE) X(DEFINE_PRIVATE) X(NEW_PRIVATE) X(INIT_FIELDS) X(SET_FIELDS) \
-  X(STATIC_FIELD) X(STATIC_BLOCK) X(SET_HOME) X(TO_PROPKEY) X(YIELD) X(DELEGATE)
+  X(STATIC_FIELD) X(STATIC_BLOCK) X(SET_HOME) X(TO_PROPKEY) X(YIELD) X(DELEGATE) X(GET_HELPER) X(CHECK_ITER_RESULT) \
+  X(ITER_OPEN) X(ITER_STEP) X(ITER_REST) X(ITER_DONE) X(ITER_CLOSE)
 #define X(n) OP_##n,
   NFCAST_JS_OPS(X)
 #undef X
@@ -220,6 +223,14 @@ struct GenObj : Object {
   int delegate_exit = 0;
   Value ret;                // the value of a return() making its way out through finally blocks
   Value resolve, reject;
+  // An async generator: next / throw / return queue a request and give its promise; one request runs at a time.
+  struct Request {
+    int mode;
+    Value v, resolve, reject;
+  };
+  bool agen = false;
+  bool awaiting = false;  // suspended at an await (not at a yield): a settled promise resumes it, not a request
+  std::vector<Request> queue;
 };
 
 struct Frame {
@@ -295,7 +306,7 @@ struct StateImpl {
   Symbol *sym_iterator = nullptr, *sym_asyncIterator = nullptr, *sym_hasInstance = nullptr, *sym_toPrimitive = nullptr,
          *sym_toStringTag = nullptr, *sym_species = nullptr, *sym_isConcatSpreadable = nullptr, *sym_unscopables = nullptr;
   std::vector<std::pair<Str*, Symbol*>> sym_registry;  // Symbol.for
-  Object* generator_proto = nullptr;
+  Object *generator_proto = nullptr, *async_generator_proto = nullptr;
   std::vector<Value> jobs;  // the promise job queue
   std::size_t job_head = 0;
   Object* generics = nullptr;  // the prelude's array methods for receivers that are not arrays
@@ -396,6 +407,12 @@ struct StateImpl {
   bool iterate(Value v, std::vector<Value>& out);
   // One step of a built-in iterator: DONE, or OUT.
   void iter_step(IterObj* it, Value& out, bool& done);
+  // An iterator record for what V iterates as (destructuring): built-in ones are walked without calls.
+  bool iter_open(Value v, IterObj*& out);
+  // One step of a record, calling the program's next() for IT_USER (false when it threw).
+  bool iter_next(IterObj* it, Value& out, bool& done);
+  // Calls the iterator's return() if it has one. QUIET drops what return() throws (the loop is already throwing).
+  bool iter_close(Value it, bool quiet);
 
   // Errors: each returns false with the exception pending.
   bool throw_value(Value v);
@@ -430,6 +447,9 @@ struct StateImpl {
   // The same on the C stack, until the frame suspends or ends: OUT is the yielded, awaited or returned value.
   bool resume_nested(GenObj* g, int mode, Value v, Value& out);
   bool async_step(GenObj* co, int mode, Value v);
+  bool agen_step(GenObj* g, int mode, Value v);
+  bool agen_drain(GenObj* g);
+  bool await_then(Value v, GenObj* co, NativeFn continuation);
   void run_jobs();
   Value iter_result(Value v, bool done);
   // ORDINARY skips a Symbol.hasInstance method (it is what the default one runs).

@@ -181,7 +181,7 @@ void StateImpl::materialize(Function* f) {
   add_prop(f, a_length, Value::number(f->length), P_CONFIG);
   add_prop(f, a_name, sv(f->name ? f->name : a_empty), P_CONFIG);
   if (f->code && f->code->is_generator) {
-    add_prop(f, a_prototype, ov(new_object(generator_proto)), P_WRITABLE);  // what its generators inherit from
+    add_prop(f, a_prototype, ov(new_object(f->code->is_async ? async_generator_proto : generator_proto)), P_WRITABLE);  // what its generators inherit from
   } else if (f->fkind == F_NORMAL && !(f->code && f->code->is_async)) {
     Object* proto = new_object();
     add_prop(proto, a_constructor, ov(f), P_WRITABLE | P_CONFIG);
@@ -266,6 +266,7 @@ void StateImpl::collect() {
   for (Value& v : pins) mark_value(v);
   for (Value& v : jobs) mark_value(v);
   mark_obj(generator_proto);
+  mark_obj(async_generator_proto);
   while (!mark_stack.empty()) {
     GcObj* o = mark_stack.back();
     mark_stack.pop_back();
@@ -333,6 +334,11 @@ void StateImpl::collect() {
             mark_value(g->ret);
             mark_value(g->resolve);
             mark_value(g->reject);
+            for (auto& r : g->queue) {
+              mark_value(r.v);
+              mark_value(r.resolve);
+              mark_value(r.reject);
+            }
             break;
           }
           case C_HOST: {
@@ -1210,6 +1216,7 @@ void StateImpl::iter_step(IterObj* it, Value& out, bool& done) {
       }
       return;
     }
+    case IT_USER: break;  // stepped by iter_next
     case IT_KEYS: {
       Object* o = as_obj(it->target);
       while (it->pos < it->keys.size()) {
@@ -1224,6 +1231,84 @@ void StateImpl::iter_step(IterObj* it, Value& out, bool& done) {
   }
   done = true;
   out = Value();
+}
+
+bool StateImpl::iter_open(Value v, IterObj*& out) {
+  if (v.t == T_STR) {
+    out = new_iter(IT_STRING, IW_VALUES, v);
+    return true;
+  }
+  if (v.t == T_OBJ) {
+    Object* o = as_obj(v);
+    if (o->cls == C_ITER) {
+      out = static_cast<IterObj*>(o);
+      return true;
+    }
+    // An array whose iteration nobody replaced is walked directly.
+    if ((o->cls == C_ARRAY || o->cls == C_ARGUMENTS) && !static_cast<Array*>(o)->sparse) {
+      Value m;
+      if (!get(v, sym_iterator, m)) return false;
+      Prop* dflt = find_own(array_proto, sym_iterator);
+      Prop* step = find_own(iter_proto, a_next);
+      if (dflt && m.t == T_OBJ && m.p == dflt->v.p && step && step->v.t == T_OBJ && static_cast<Function*>(as_obj(step->v))->fkind == F_NATIVE) {
+        out = new_iter(IT_ARRAY, IW_VALUES, v);
+        return true;
+      }
+    }
+  }
+  if (v.is_nullish()) return throw_type("%s is not iterable", inspect(v, 1).c_str());
+  Value f, it, next;
+  if (!get(v, sym_iterator, f)) return false;
+  if (!is_callable(f)) return throw_type("%s is not iterable", inspect(v, 1).c_str());
+  if (!call(f, v, nullptr, 0, it)) return false;
+  if (it.t != T_OBJ) return throw_type("Result of the Symbol.iterator method is not an object");
+  if (!get(it, a_next, next)) return false;
+  out = new_iter(IT_USER, IW_VALUES, it);
+  out->keys.push_back(next);
+  return true;
+}
+
+bool StateImpl::iter_next(IterObj* it, Value& out, bool& done) {
+  if (it->mode != IT_USER) {
+    iter_step(it, out, done);
+    return true;
+  }
+  out = Value();
+  done = true;
+  if (it->done) return true;
+  it->done = true;  // until the step is known to have given a value
+  Value r, d;
+  if (!call(it->keys[0], it->target, nullptr, 0, r)) return false;
+  if (r.t != T_OBJ) return throw_type("Iterator result %s is not an object", inspect(r, 1).c_str());
+  if (!get(r, a_done, d)) return false;
+  if (truthy(d)) return true;
+  if (!get(r, a_value, out)) return false;
+  it->done = done = false;
+  return true;
+}
+
+bool StateImpl::iter_close(Value itv, bool quiet) {
+  if (itv.t != T_OBJ) return true;
+  Object* o = as_obj(itv);
+  if (o->cls == C_ITER) {
+    IterObj* it = static_cast<IterObj*>(o);
+    if (it->mode != IT_USER || it->done) return true;
+    it->done = true;
+    itv = it->target;
+  }
+  Value saved = exc, m, r;
+  bool had = has_exc;
+  bool ok = get(itv, intern_ascii("return"), m);
+  if (ok && !m.is_nullish()) {
+    ok = is_callable(m) ? call(m, itv, nullptr, 0, r) : throw_type("The iterator's return is not a function");
+    if (ok && !quiet && r.t != T_OBJ) ok = throw_type("Iterator result %s is not an object", inspect(r, 1).c_str());
+  }
+  if (quiet) {
+    exc = saved;
+    has_exc = had;
+    return true;
+  }
+  return ok;
 }
 
 bool StateImpl::iterate(Value v, std::vector<Value>& out) {

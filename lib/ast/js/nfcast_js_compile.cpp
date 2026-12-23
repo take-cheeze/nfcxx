@@ -40,6 +40,7 @@ struct Ctl {
   std::vector<int> breaks, continues;
   int stack_slots = 0;      // values the construct keeps on the stack while its body runs
   Node* finally = nullptr;  // TRY: the block to run on the way out
+  int close_slot = -1;      // a for-of loop: the local holding its iterator, closed when the loop is left early
 };
 
 struct FS {
@@ -322,7 +323,8 @@ struct Compiler {
         fall = 1;
         break;
       case OP_DUP2: case OP_GET_SUPER_METHOD: fall = 2; break;
-      case OP_NEW_PRIVATE: fall = 1; break;
+      case OP_NEW_PRIVATE: case OP_GET_HELPER: case OP_ITER_STEP: case OP_ITER_REST: fall = 1; break;
+      case OP_ITER_DONE: fall = -1; break;
       case OP_GET_PRIVATE: case OP_HAS_PRIVATE: case OP_SET_FIELDS: case OP_STATIC_BLOCK: case OP_SET_HOME: fall = -1; break;
       case OP_SET_PRIVATE: case OP_STATIC_FIELD: fall = -2; break;
       case OP_DEFINE_PRIVATE: fall = -3; break;
@@ -449,7 +451,6 @@ struct Compiler {
     f.is_arrow = fn->flags & FF_ARROW;
     p->is_generator = fn->flags & FF_GENERATOR;
     p->is_async = fn->flags & FF_ASYNC;
-    if (p->is_generator && p->is_async) fail("Async generator functions are not supported", fn->line);
     int save_line = line;
     std::vector<std::u16string> save_labels;
     save_labels.swap(pending_labels);
@@ -565,8 +566,10 @@ struct Compiler {
           statement(fin);
           for (Ctl& c : tail) fs->ctl.push_back(std::move(c));
         }
-      } else if (pops) {
-        for (int s = 0; s < fs->ctl[i].stack_slots; s++) emit(OP_POP);
+      } else {
+        if (fs->ctl[i].close_slot >= 0) emit(OP_ITER_CLOSE, fs->ctl[i].close_slot);
+        if (pops)
+          for (int s = 0; s < fs->ctl[i].stack_slots; s++) emit(OP_POP);
       }
     }
   }
@@ -589,6 +592,7 @@ struct Compiler {
     }
     if (target < 0) return fail(n->flags ? "Undefined label '" + utf16_to_utf8(n->s) + "'" : is_continue ? "Illegal continue statement" : "Illegal break statement", n->line);
     unwind(target + 1, true);
+    if (!is_continue && fs->ctl[target].close_slot >= 0) emit(OP_ITER_CLOSE, fs->ctl[target].close_slot);
     int j = emit(OP_JMP);
     (is_continue ? fs->ctl[target].continues : fs->ctl[target].breaks).push_back(j);
   }
@@ -725,8 +729,26 @@ struct Compiler {
         std::vector<std::u16string> labels;
         labels.swap(pending_labels);
         bool of = n->t == N_FOROF;
-        if (n->flags & 1) return fail("for await loops are not supported", n->line);
         Node* head = n->a;
+        if (n->flags & 1) {
+          expr(n->b);
+          push_scope();
+          std::vector<int> slots;
+          if (head->t == N_VAR && head->op != 'v') {
+            std::vector<std::u16string> names;
+            pattern_names(head->k[0]->a, names);
+            for (auto& name : names) slots.push_back(declare(name, head->op == 'c' ? V_CONST : V_LET, false));
+          }
+          pending_labels.swap(labels);
+          for_await([&] {
+            for (int slot : slots) emit(OP_INIT_SLOT, slot);
+            if (head->t == N_VAR) destructure(head->k[0]->a, head->op);
+            else destructure(head, 0);
+            statement(n->c);
+          });
+          pop_scope();
+          break;
+        }
         // `for (var x = init in obj)` is legacy syntax: the initializer runs first.
         if (head->t == N_VAR && head->k[0]->b) {
           expr(head->k[0]->b);
@@ -734,6 +756,12 @@ struct Compiler {
         }
         expr(n->b);
         emit(of ? OP_FOR_OF_INIT : OP_FOR_IN_INIT);
+        int close_slot = -1;
+        if (of) {
+          close_slot = new_slot(fs, true);
+          emit(OP_DUP);
+          emit(OP_INIT_LOCAL, close_slot);
+        }
         push_scope();
         std::vector<int> slots;
         if (head->t == N_VAR && head->op != 'v') {
@@ -743,14 +771,32 @@ struct Compiler {
         }
         pending_labels.swap(labels);
         push_ctl(Ctl::LOOP, 1);
+        fs->ctl.back().close_slot = close_slot;
         int top = here();
         line = n->line;
         int nx = emit(of ? OP_FOR_OF_NEXT : OP_FOR_IN_NEXT);
+        // While the body runs (not next()), an exception closes the iterator: break, continue and return do it in unwind.
+        int h = -1;
+        if (of) {
+          h = emit(OP_TRY_PUSH, 0, 1);
+          Ctl guard;
+          guard.k = Ctl::TRY;
+          fs->ctl.push_back(guard);
+        }
         for (int slot : slots) emit(OP_INIT_SLOT, slot);
         if (head->t == N_VAR) destructure(head->k[0]->a, head->op);
         else destructure(head, 0);
         statement(n->c);
+        if (of) {
+          fs->ctl.pop_back();
+          emit(OP_TRY_POP);
+        }
         emit(OP_JMP, top);
+        if (of) {
+          patch(h);
+          emit(OP_ITER_CLOSE, close_slot, 1);
+          emit(OP_THROW);
+        }
         patch(nx);
         pop_ctl(top);
         emit(OP_POP);
@@ -763,6 +809,7 @@ struct Compiler {
         if (fs->is_script) return fail("Illegal return statement", n->line);
         if (n->a) expr(n->a);
         else emit(OP_PUSH_UNDEF);
+        if (fs->p->is_async && fs->p->is_generator) emit(OP_YIELD, 0, 2);  // an async generator awaits what it returns
         unwind(0, false);
         emit(OP_RETURN);
         break;
@@ -859,6 +906,35 @@ struct Compiler {
     }
   }
 
+  // The loop of `for await`: the iterable is on the stack; BODY runs with each value on top of the stack and must take it.
+  template <class F>
+  void for_await(F body) {
+    int at = line;
+    emit(OP_GET_HELPER, konst(u"asyncIter"));
+    emit(OP_SWAP);
+    emit(OP_PUSH_UNDEF);
+    emit(OP_SWAP);
+    emit(OP_CALL, 1);
+    push_ctl(Ctl::LOOP, 1);
+    int top = here();
+    line = at;
+    emit(OP_DUP);
+    emit(OP_GET_METHOD, konst(u"next"));
+    emit(OP_CALL, 0);
+    emit(OP_YIELD, 0, 2);
+    emit(OP_CHECK_ITER_RESULT);
+    emit(OP_DUP);
+    emit(OP_GET_PROP, konst(u"done"));
+    int done = emit(OP_JMP_T);
+    emit(OP_GET_PROP, konst(u"value"));
+    body();
+    emit(OP_JMP, top);
+    patch(done);
+    emit(OP_POP);
+    pop_ctl(top);
+    emit(OP_POP);
+  }
+
   // ---- patterns ----
 
   // Assigns the top of the stack (popped) to TARGET: a declaration's binding (KIND 'v', 'l', 'c') or an assignment's
@@ -933,21 +1009,30 @@ struct Compiler {
         break;
       }
       case N_ARRAY: {
-        emit(OP_TO_ARRAY);
-        for (std::size_t i = 0; i < t->k.size(); i++) {
-          Node* e = t->k[i];
-          if (!e) continue;
-          emit(OP_DUP);
-          if (e->t == N_SPREAD) {
-            emit(OP_SLICE_FROM, static_cast<int>(i));
+        // The iterator is stepped only as far as the pattern goes, and closed if it did not end (also when a target or a
+        // default throws).
+        emit(OP_ITER_OPEN);
+        int h = emit(OP_TRY_PUSH, 0, 1);
+        for (Node* e : t->k) {
+          if (!e) {
+            emit(OP_ITER_STEP);
+            emit(OP_POP);
+          } else if (e->t == N_SPREAD) {
+            emit(OP_ITER_REST);
             destructure(e->a, kind);
           } else {
-            emit(OP_PUSH_INT, static_cast<int>(i));
-            emit(OP_GET_ELEM);
+            emit(OP_ITER_STEP);
             destructure(e, kind);
           }
         }
-        emit(OP_POP);
+        emit(OP_TRY_POP);
+        emit(OP_ITER_DONE);
+        int j = emit(OP_JMP);
+        patch(h);
+        emit(OP_SWAP);
+        emit(OP_ITER_DONE, 0, 1);
+        emit(OP_THROW);
+        patch(j);
         break;
       }
       default: fail("Invalid destructuring target", t->line);
@@ -1466,7 +1551,23 @@ struct Compiler {
         emit(OP_YIELD, 0, 2);
         break;
       case N_YIELD:
-        if (n->flags & 1) {
+        if (fs->p->is_async) {
+          // In an async generator the operand is awaited, then yielded; yield* walks the delegate as `for await` does.
+          if (n->flags & 1) {
+            expr(n->a);
+            for_await([&] {
+              emit(OP_YIELD, 0, 2);
+              emit(OP_YIELD);
+              emit(OP_POP);
+            });
+            emit(OP_PUSH_UNDEF);
+          } else {
+            if (n->a) expr(n->a);
+            else emit(OP_PUSH_UNDEF);
+            emit(OP_YIELD, 0, 2);
+            emit(OP_YIELD);
+          }
+        } else if (n->flags & 1) {
           // yield*: each value the delegate gives is yielded as it is; what is sent in goes to the delegate's next()
           expr(n->a);
           emit(OP_FOR_OF_INIT);

@@ -103,6 +103,9 @@ def main():
             results[rel] = [verdict, why]
             if i % 5000 == 4999:
                 print('  %d / %d' % (i + 1, len(files)), file=sys.stderr, flush=True)
+    if a.out:
+        with open(a.out, 'w') as f:
+            json.dump(results, f, indent=0, sort_keys=True)
     by = collections.defaultdict(lambda: collections.Counter())
     for rel, (verdict, _) in results.items():
         parts = rel.split(os.sep)
@@ -114,9 +117,6 @@ def main():
         if key.count('/') and n + c['unmeasurable'] < 150:
             continue
         print('%-40s %6.1f%%  %6d of %6d  (%d not measurable)' % (key, 100.0 * c['pass'] / n if n else 0, c['pass'], n, c['unmeasurable']))
-    if a.out:
-        with open(a.out, 'w') as f:
-            json.dump(results, f, indent=0, sort_keys=True)
 
 
 if __name__ == '__main__':

@@ -169,7 +169,8 @@ static void test_natives() {
   CHECK(run(S, "var seen = []; async function f(x) { seen.push(await add(x, 1)); return 'done' } f(1).then(v => seen.push(v)); seen.push('sync'); seen.join()") == "sync",
         "an async function returns before its await");
   CHECK(run(S, "seen.join()") == "sync,2,done", "the jobs ran: %s", run(S, "seen.join()").c_str());
-  CHECK(run(S, "async function* ag() {}").find("!SyntaxError: Async generator functions are not supported") == 0, "what is not supported says so");
+  CHECK(run(S, "var got = []; async function* ag() { yield 1; yield 2 } (async () => { for await (const v of ag()) got.push(v) })(); got.join()") == "", "an async generator");
+  CHECK(run(S, "got.join()") == "1,2", "for await ran in the jobs: %s", run(S, "got.join()").c_str());
 }
 
 struct Res {
