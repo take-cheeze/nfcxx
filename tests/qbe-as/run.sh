@@ -1,7 +1,7 @@
 #!/bin/bash
 # tools/qbe-as, the x86-64, i386, arm64 and riscv64 assembler: its objects against GNU as's (scripts/qbe-as-check.rb) for the sources in cases/
 # and cases-*/, code paddings of every length, random sources, QBE's own tests and Path B's output; what it must refuse; the
-# library; and the driver's NFCXX_PATHB_AS. Path B's output and the driver need the Path B harness (scripts/setup-pathb.sh) and
+# library; the encoder without text (encode.cpp); and the driver, which uses it unless NFCXX_PATHB_AS=gas. Path B's output and the driver need the Path B harness (scripts/setup-pathb.sh) and
 # build/qbe. The x86 parts need an x86-64 host, the arm64 part an arm64 one or aarch64-linux-gnu-as (and for the program that
 # is run, aarch64-linux-gnu-gcc and qemu-aarch64), and the riscv64 part the same for riscv64.
 #   tests/qbe-as/run.sh   (QBE_AS_FUZZ: random sources, default 1000; QBE_AS_SEED; JOBS)
@@ -44,6 +44,34 @@ qbe_tests() { # TARGET: what QBE makes of its tests, in $work/qbe-TARGET (it abo
   { for f in 3rd/qbe/test/*.ssa; do
     build/qbe/qbe -t "$1" "$f" > "$work/qbe-$1/$(basename "$f").s" 2> /dev/null || rm -f "$work/qbe-$1/$(basename "$f").s"
   done; } 2> /dev/null
+}
+encoder() { # x86-encode.h without text gives the bytes GNU as gives the same instructions
+  local out
+  if out=$("${CXX:-g++}" -std=c++17 -O1 -Wall -Wextra tests/qbe-as/encode.cpp -o "$work/encode" && "$work/encode" "$work/enc.bin" "$work/enc.s") &&
+     as "$work/enc.s" -o "$work/enc.o" && objcopy -O binary -j .text "$work/enc.o" "$work/enc.gas" && cmp "$work/enc.bin" "$work/enc.gas"; then
+    echo "ok encoder: $out"
+  else echo "FAIL encoder"; fail=1; fi
+}
+driver_builds() { # pathb-cc.rb in a tree of its own, where it has to build the assembler
+  local t=$work/tree c=scripts/pathb-cc.rb i pids=() ok=1
+  mkdir -p "$t/build" "$t/tools" "$t/no-c++"
+  cp -r scripts "$t/scripts"; cp -r tools/qbe-as "$t/tools/qbe-as"; ln -s "$repo/build/qbe" "$repo/build/pathb" "$t/build/"
+  for i in "$repo"/*; do [ -e "$t/$(basename "$i")" ] || ln -s "$i" "$t/"; done
+  export PATHB_CPFE=${PATHB_CPFE:-$repo/build/pathb/cmake/bin/cpfe}
+  printf '#!/bin/sh\necho "$0" >> "%s/cxx.log"\nexit 1\n' "$t" > "$t/no-c++/c++"; chmod +x "$t/no-c++/c++"
+  # no C++ compiler: cc assembles, it is tried once, and asking for qbe-as is an error
+  for i in 1 2; do PATH="$t/no-c++:$PATH" "$t/$c" -c "$work/a.cc" -o "$t/none$i.o" 2> "$t/err" && [ ! -s "$t/err" ] || ok=0; done
+  [ -e "$t/build/qbe-as/qbe-as.failed" ] && [ ! -e "$t/build/qbe-as/qbe-as" ] || ok=0
+  [ "$(wc -l < "$t/cxx.log")" -le "$(ls tools/qbe-as/*.cpp | wc -l)" ] || ok=0
+  NFCXX_PATHB_AS=qbe-as "$t/$c" -c "$work/a.cc" -o "$t/o.o" 2> /dev/null && ok=0
+  [ $ok = 1 ] || { echo "FAIL the driver without a C++ compiler"; cat "$t/err"; fail=1; }
+  # several compiles at once build it once, with c++ and not CXX
+  ok=1; rm "$t/build/qbe-as/qbe-as.failed"
+  for i in 1 2 3 4; do CXX=/nonexistent "$t/$c" -c "$work/a.cc" -o "$t/$i.o" & pids+=($!); done
+  for i in "${pids[@]}"; do wait "$i" || ok=0; done
+  [ -x "$t/build/qbe-as/qbe-as" ] && ! compgen -G "$t/build/qbe-as/tmp*" > /dev/null || ok=0
+  for i in 1 2 3 4; do cmp "$work/a.qbe-as.o" "$t/$i.o" || ok=0; done
+  [ $ok = 1 ] && echo "ok driver builds" || { echo "FAIL the driver's builds"; fail=1; }
 }
 library() { # FILE.s...: the library makes the command's objects, from a C host and 8 threads
   local lib s o args=()
@@ -261,6 +289,9 @@ fuzz x86_64
 check "random sources" "$work"/fuzz-x86_64/*/*.s
 
 refuses x86_64 <<'L'
+\troundss $-128, %xmm7, %xmm7
+\tshldq $-1, %r10, %r15
+\tint $-1
 \t.macro foo\n\tnop\n\t.endm
 \tfrobnicate %eax
 \tmovl %rax, %ecx
@@ -288,6 +319,7 @@ x:\tmovl %fs:x@tpoff, %eax
 L
 "$bin" --32 -o "$work/r.o" tests/qbe-as/cases/dwarf.s 2> /dev/null; [ $? -eq 3 ] || { echo "FAIL --32 is not refused"; fail=1; }
 
+encoder
 library tests/qbe-as/cases/*.s
 
 if [ -x build/qbe/qbe ]; then
@@ -306,15 +338,23 @@ if [ -x build/qbe/qbe ] && [ -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ]; t
   program
   printf 'int f(int x) { __asm__(".macro foo\\nnop\\n.endm\\nfoo"); return x + 1; }\n' > "$work/m.cc"
   for t in a m; do
-    for as in gas qbe-as; do
+    for as in gas qbe-as ""; do
       NFCXX_PATHB_AS=$as scripts/pathb-cc.rb -c "$work/$t.cc" -o "$work/$t.$as.o" || { echo "FAIL $t with NFCXX_PATHB_AS=$as"; fail=1; }
     done
     cmp <(objdump -srd "$work/$t.gas.o" | tail -n +3) <(objdump -srd "$work/$t.qbe-as.o" | tail -n +3) || { echo "FAIL $t: the objects differ"; fail=1; }
+    cmp "$work/$t.qbe-as.o" "$work/$t..o" || { echo "FAIL $t: qbe-as is not the default"; fail=1; }
   done
   "${CXX:-g++}" "$work/a.qbe-as.o" -o "$work/a" && [ "$("$work/a")" = "$program_out" ] || { echo "FAIL the program"; fail=1; }
   # file-scope asm is taken too (its text has no NUL)
   printf '__asm__(".globl fs\\nfs: ret\\n");\nvoid fs(void);\nint g(void) { fs(); return 1; }\n' > "$work/fs.c"
   scripts/pathb-cc.rb --keep="$work/fs" -c "$work/fs.c" -o "$work/fs.o" && "$bin" -o "$work/fs2.o" "$work"/fs/*.s || { echo "FAIL file-scope asm"; fail=1; }
+  # the default is this assembler: cc runs for the file that it refuses only
+  mkdir "$work/bin"; printf '#!/bin/sh\necho cc >> "%s/cc.log"\nexec "%s" "$@"\n' "$work" "$(command -v cc)" > "$work/bin/cc"; chmod +x "$work/bin/cc"
+  runs_cc() { rm -f "$work/cc.log"; PATH="$work/bin:$PATH" env "$1" scripts/pathb-cc.rb -c "$2" -o "$work/o.o"; [ -e "$work/cc.log" ]; }
+  runs_cc NFCXX_PATHB_AS= "$work/a.cc" && { echo "FAIL the default runs cc"; fail=1; }
+  runs_cc NFCXX_PATHB_AS=gas "$work/a.cc" || { echo "FAIL NFCXX_PATHB_AS=gas does not run cc"; fail=1; }
+  runs_cc NFCXX_PATHB_AS= "$work/m.cc" || { echo "FAIL a refused file does not go to cc"; fail=1; }
+  driver_builds
   NFCXX_PATHB_AS=other scripts/pathb-cc.rb -c "$work/a.cc" -o "$work/o.o" 2> /dev/null && { echo "FAIL an unknown NFCXX_PATHB_AS is taken"; fail=1; }
   [ $fail = 0 ] && echo "ok driver"
 fi

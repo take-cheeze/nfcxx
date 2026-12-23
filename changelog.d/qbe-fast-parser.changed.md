@@ -1,0 +1,1 @@
+- `3rd/qbe` has its faster parser again (a bump had left it out): `qbe` takes about 20% less time on large units, with the same output.
