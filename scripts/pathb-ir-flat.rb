@@ -208,9 +208,9 @@ class FlatIR
         head = false
         i += 1
         if k == 0
-          @forms << FlatForm.new(op, span)
-          op = []
-          span = []
+          @forms << FlatForm.new(op.dup, span.dup)    # (copies of their exact size: op and span grow by doubling)
+          op.clear
+          span.clear
         end
       else
         j = i
@@ -551,6 +551,18 @@ class FlatBuf
     @op.concat(b.op)
     @span.concat(b.span)
   end
+
+  # Empties it for its next use: a buffer that is written again and again is one buffer that has grown, not garbage each time.
+  def reset
+    @op.clear
+    @span.clear
+    self
+  end
+
+  # What it holds, in arrays of its size
+  def form
+    FlatForm.new(@op.dup, @span.dup)
+  end
 end
 
 # A callee made ready for its copies (callee_info of pathb-ir-opt.rb). In a template (a FlatBuf) what a copy replaces is a negative
@@ -579,6 +591,10 @@ class FlatInline
     @tiny = 16
     @scope_facts = false
     @max_depth = 4
+    @out_buf = FlatBuf.new      # the buffers of a visit, kept for the next one: the caller, one copy, the hoisted slots, and the
+    @copy_buf = FlatBuf.new     # caller with its slots or its tables
+    @hoist_buf = FlatBuf.new
+    @last_buf = FlatBuf.new
     @fns = []        # the number of a name -> the function
     @k = 0           # the copies made
     @once = []
@@ -799,7 +815,6 @@ class FlatInline
   def template(f, i, codes, labels, out)
     op = f.op
     span = f.span
-    kinds = @ir.kinds
     stop = i + (span[i] == 0 ? 1 : span[i])
     asm = nil     # the labels of an asm-block: the names its template uses keep their spelling
     while i < stop
@@ -1575,8 +1590,8 @@ class FlatInline
         next
       end
       if @out.nil?
-        @out = FlatBuf.new
-        @hoist = FlatBuf.new
+        @out = @out_buf.reset
+        @hoist = @hoist_buf.reset
         eh_state(f)
       end
       at = sites[s]
@@ -1622,7 +1637,7 @@ class FlatInline
   def expandable_after(f, from, at, mark, c, g)
     n = @hoist.op.length
     @out_real = @out
-    @out = FlatBuf.new
+    @out = @copy_buf.reset
     ok = expand(at, c, g)
     copy = @out
     @out = @out_real
@@ -1679,18 +1694,19 @@ class FlatInline
 
   # The rewritten function: the hoisted slots after its header, and its exception tables (insert_slots, eh_write_back)
   def finish(f, refs, lost, sites, count, cost)
-    out = FlatForm.new(@out.op, @out.span)
+    hoist = @hoist
+    out = hoist.op.length == 0 && !@eh_changed ? @out.form : FlatForm.new(@out.op, @out.span)
     out.sym = f.sym
     out = write_back(out) if @eh_changed
-    hoist = @hoist
     if hoist.op.length > 0
       at = 2
       out.children(0, 1).each { |c| at = c + out.span[c] if out.span[c] > 0 && FLAT_HEADER[out.op[c]] }
       n = hoist.op.length
-      op = out.op[0, at].concat(hoist.op).concat(out.op[at, out.op.length - at])
-      span = out.span[0, at].concat(hoist.span).concat(out.span[at, out.span.length - at])
-      span[0] = op.length
-      out = FlatForm.new(op, span)
+      b = @last_buf.reset
+      b.op.concat(out.op[0, at]).concat(hoist.op).concat(out.op[at, out.op.length - at])
+      b.span.concat(out.span[0, at]).concat(hoist.span).concat(out.span[at, out.span.length - at])
+      b.close(0)
+      out = b.form
       out.sym = f.sym
       i = 0
       while i < sites.length
@@ -1752,7 +1768,7 @@ class FlatInline
       end
       hoist_scalar(b + 1, :long, @a8) unless sel
     end
-    out = FlatBuf.new
+    out = @last_buf.reset
     out.open(:function)
     out.atom(f.op[1])
     placed = false
@@ -1768,7 +1784,7 @@ class FlatInline
     write_types(out) unless placed
     @pads.each { |p| out.concat(p) }
     out.close(0)
-    r = FlatForm.new(out.op, out.span)
+    r = out.form
     r.sym = f.sym
     r
   end
@@ -1797,6 +1813,7 @@ class FlatInline
       scan_form(f)
       total += f.count
       f.refs.each { |r| counts[r] += 1 }
+      f.refs = nil
       next unless f.form?(0, :function)
 
       low = -1    # the largest register is the smallest op
@@ -1833,6 +1850,9 @@ class FlatInline
         break if done == 0
       end
     end
+    # the templates and the lists of calls have served
+    forms.each { |f| f.info = f.sites = nil }
+    @fns = []
     $stderr.write("pathb-ir-flat: made #{inlined} copies\n") if report
     forms
   end
@@ -1888,7 +1908,10 @@ def flat_main(argv)
     $stderr.write("pathb-ir-flat: not supported here: #{e.message}\n")
     return 3
   end
-  forms.each { |f| $stdout.write(ir.show(+"", f) << "\n") }
+  forms.each_with_index do |f, i|
+    forms[i] = nil     # (written, it is garbage)
+    $stdout.write(ir.show(+"", f) << "\n")
+  end
   0
 end
 

@@ -40,15 +40,28 @@ Not here, and refused with exit status 3: dynamic exception specifications (`eh-
 | | Read | Prune | Inline | Prune | Write | Whole run | Peak memory |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Nested, compiled by mrbbc | 1,040 | 620 | 8,740 | 1,880 | 1,200 | 12.3 s | 2,516 MB |
-| Flat, compiled by mrbbc | 760 | 70 | 1,660 | 100 | 590 | 3.0 s | 767 MB |
+| Flat, compiled by mrbbc | 760 | 70 | 1,660 | 100 | 590 | 3.0 s | 633 MB |
+| Flat, compiled for less memory (below) | | | | | | 3.3 s | 277 MB |
 | Nested, CRuby 3.3 | 3,720 | 2,400 | 15,130 | 3,280 | 1,530 | 19.5 s | 713 MB |
-| Flat, CRuby 3.3 | 2,790 | 150 | 3,730 | 270 | 930 | 7.7 s | 263 MB |
+| Flat, CRuby 3.3 | 2,790 | 150 | 3,730 | 270 | 930 | 7.7 s | 268 MB |
 
-(The columns are from a build with timers, in one process; the whole run is the program itself, so they do not add up exactly under
-CRuby.) `scripts/pathb-ir-opt-par.rb --jobs=4` takes 14.2 s for the same options.
+(The columns are from a build with timers, in one process, before the buffers were reused; the whole run is the program itself.)
+`scripts/pathb-ir-opt-par.rb --jobs=4` takes 14.2 s for the same options.
+
+## Memory
+
+The arrays are 75 MB at their largest (4.9 million nodes, two values of 8 bytes). The rest of the peak is garbage that waits for a
+collection, as the runtime collects after 3 times the live bytes were allocated, and buffers larger than what they hold. So:
+
+- The buffers of a visit (the caller, the copy, the hoisted slots) are reused, and what is kept is copied to its size.
+- The runtime makes the first buffer of an Array the size that was asked for (`ary_reserve` in `tests/mrbbc/runtime/mrbrt.c`); it was
+  rounded up to a power of two, so a slice or a `dup` was a quarter unused on average.
+- `MRBBC_VALUE=4 RT_CFLAGS=-DMRBBC_GC_GROWTH_PERCENT=50` when the helper is built: values of 4 bytes, and a collection after half the
+  live bytes. With 4-byte values and 100 percent it is 375 MB and 3.1 s; with 8-byte values and 100 percent, 434 MB and 3.2 s. These
+  are settings of one build: with a collection after half the live bytes (or 64 MB, if more), the nested form took 17.7 s, not 12.7 s.
 
 The driver runs `pathb-ir-opt.rb` under CRuby for a unit of this size: the compiled helper is limited to 2.5 MB of IR
-(`NFCXX_IR_OPT_MRBBC_MAX`) for its memory, about 75 bytes for a byte of IR here. The flat one takes about 23.
+(`NFCXX_IR_OPT_MRBBC_MAX`) for its memory, about 75 bytes for a byte of IR here. The flat one takes about 8 in the small build.
 
 ## What it would take to use it
 
