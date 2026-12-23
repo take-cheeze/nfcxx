@@ -449,8 +449,8 @@ static inline mrb_value mrb_iv_get(mrb_state *M, RObject *obj, mrb_sym sym) { re
 static inline mrb_value mrb_obj_iv_get(mrb_state *M, RObject *obj, mrb_sym sym) { return mrb_iv_get(M, obj->v, sym); }
 static inline mrb_value mrb_obj_value(const RObject *o) { return o->v; }
 static inline int mrb_obj_respond_to_sym(mrb_state *M, mrb_value obj, mrb_sym sym) { (void)M; return mrbbc_responds(&obj, nfcx_sym_name(sym)); }
-/* whether c's instances have the method: a program or native method of c or an ancestor (method_defined?'s answer); a
- * builtin class has none */
+/* whether c's instances have the method: a program or native method of c or an ancestor, of any visibility (mruby's
+ * answer: method_defined?'s or private_method_defined?'s); a builtin class has Object's only */
 static inline int mrb_obj_respond_to(mrb_state *M, RClass *c, mrb_sym sym) {
   mrb_value cv, name, ans;
   (void)M;
@@ -459,6 +459,7 @@ static inline int mrb_obj_respond_to(mrb_state *M, RClass *c, mrb_sym sym) {
   if (mrbbc_tag(&cv) != MRBBC_CLS) return 0;
   mrbbc_sym(&name, nfcx_sym_name(sym));
   mrbbc_mod_query(&ans, &cv, &name, 1, &name, MRBBC_S_METHOD_DEFINED);
+  if (mrbbc_tag(&ans) != MRBBC_TRUE) mrbbc_mod_query(&ans, &cv, &name, 1, &name, MRBBC_S_PRIVATE_METHOD_DEFINED);
   return mrbbc_tag(&ans) == MRBBC_TRUE;
 }
 static inline mrb_value mrb_class_path(mrb_state *M, RClass *c) { return mrb_str_new(M, c->name, (mrb_int)strlen(c->name)); }

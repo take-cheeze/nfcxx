@@ -94,6 +94,20 @@ obj_noescape_meta is CRuby's value (the pinned mruby has no send, public_send or
 string_new_binary is CRuby's value (String.new's ASCII-8BIT result and its encoding: and capacity: keywords).
 string_index_utf8_each_line is CRuby's value, printed as the driver prints bytes (the pinned mruby counts bytes).
 string_slice_bang_utf8 is CRuby's value, printed as the driver prints bytes (the pinned mruby counts bytes).
+struct_to_a is CRuby's value (the pinned mruby has no Struct).
+struct_deconstruct_keys is CRuby's value (the pinned mruby has no Struct).
+struct_init_super is CRuby's value (the pinned mruby has no Struct).
+exception_new and exception_new_nil_message are CRuby's value (an exception made with nil reports its class name);
+exception_equal and exception_class_exception are CRuby's run.
+exception_class_exception_args and exception_class_exception_args_own are CRuby's run.
+exception_inspect is CRuby 3.3's value (the pinned mruby's Exception#inspect is `message (Class)`; a message with a newline prints as the String's inspect, as the reference CRuby 3.3.6 does).
+exception_nil_message_equal is CRuby's value (the pinned mruby's Exception has no `==` of class, message and backtrace).
+hash_inspect_recursive is CRuby's value (Integer keys and no spaces, so the text does not depend on the Hash#inspect form).
+instance_methods_def_only is CRuby's value (the lists are sorted: CRuby's order is its method table's, not the definition order).
+method_name_at_runtime and respond_to_literal_names are CRuby's value (the pinned mruby counts a private method in `respond_to?` and has no `instance_method`).
+method_defined_visibility and meta_query are CRuby's value (the pinned mruby's `method_defined?` counts a private method).
+respond_to_alias_runtime_name (the pinned mruby counts a private method in `respond_to?`), respond_to_unbound_runtime_name (it has no `instance_method`) and respond_to_alias_method_runtime_name are CRuby's value.
+remove_method_runtime_name, undef_method_runtime_name, alias_method_runtime_name, visibility_runtime_name, module_function_runtime_name and define_method_runtime_name are CRuby's run.
 compact_sends is CRuby's run (the pinned mruby refuses a protected method with an explicit receiver). string_sub_hash,
 string_subclass_bang and data_instance_method are CRuby's run (a String subclass's own methods, a Hash's default proc in
 gsub, and Data are not in the pinned mruby).
