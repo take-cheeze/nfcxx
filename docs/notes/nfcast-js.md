@@ -21,7 +21,7 @@ nfcast::js::Result r = S.exec("[1, 2, 3].map(x => add(x, 10)).join()", "main.js"
 ```
 
 **Not a QuickJS replacement yet**: see "What is missing" and "The way to mruby-mvjs" below. On test262 (revision
-`2d7b22ad5277`, each file in sloppy and strict mode) it passes 35,967 of 54,110 files (66.5%), where the quickjs-ng that
+`2d7b22ad5277`, each file in sloppy and strict mode) it passes 38,629 of 54,110 files (71.4%), where the quickjs-ng that
 rpg-maker-clone pins passes 83.2%; `tests/nfcast-js/test262.py` measures it.
 
 ## Layout
@@ -140,12 +140,14 @@ run (JavaScript called from C) does not collect. A host that keeps a value acros
   host natives), object and array literals (shorthand, computed keys, methods, accessors, spread, `__proto__`), template
   literals and tagged templates, regular expression literals, destructuring (declarations, parameters, assignments,
   defaults, rest), spread calls, every operator including `**`, `??`, `?.` and the logical assignments, `new.target`,
-  `for` / `for-in` / `for-of` / `while` / `do`, labels, `switch`, `try` / `catch` / `finally`, `with`, direct `eval`, automatic
-  semicolon insertion,
+  `for` / `for-in` / `for-of` / `while` / `do`, labels, `switch`, `try` / `catch` / `finally`, `with`, direct `eval`, `using` and
+  `await using` declarations, automatic semicolon insertion,
   sloppy and strict code (a write that cannot be made throws in strict code).
 - **Built-ins**: Object, Function (call, apply, bind, the `Function` constructor), Array, String, Number, Boolean, Symbol
   (the registry and the well-known symbols `iterator`, `asyncIterator`, `hasInstance`, `toPrimitive`, `toStringTag`,
-  `species`), Math, JSON, Map, Set, Promise, RegExp, Date, ArrayBuffer (resizable too), the typed arrays, DataView, Reflect,
+  `species`, `dispose`, `asyncDispose`), Math, JSON, Map, Set (with the set-algebra methods), Promise, RegExp, Date,
+  ArrayBuffer (resizable too), SharedArrayBuffer (one thread: no Atomics), the typed arrays, DataView, Reflect,
+  DisposableStack / AsyncDisposableStack / SuppressedError,
   Iterator and the iterator helpers, WeakMap / WeakSet / WeakRef / FinalizationRegistry (see below), the iteration protocol, Error and its subtypes (`cause`, `stack`, AggregateError), the URI functions, `parseInt`,
   `parseFloat`, `isNaN`, `isFinite`, `globalThis`, `console`, `queueMicrotask`.
 
@@ -153,8 +155,8 @@ run (JavaScript called from C) does not collect. A host that keeps a value acros
 
 Each of these is a `SyntaxError` naming it, or an absent global, not a silent difference:
 
-- Modules (`import` / `export`, dynamic `import()`), BigInt, `using` declarations.
-- Proxy, Atomics and SharedArrayBuffer, Temporal, Intl.
+- Modules (`import` / `export`, dynamic `import()`), BigInt.
+- Proxy, Atomics, Temporal, Intl, `String.prototype.normalize`.
 - In regular expressions: Unicode property escapes (`\p{...}`), the `v` flag, inline modifiers, duplicate group names.
 - Some early errors: the common ones are checked (redeclarations, strict-mode names and literals, parameter lists,
   class member rules, labels, misplaced `super` / `new.target` / `yield` / `await`), the rarer ones are not, so some
@@ -164,7 +166,9 @@ And these differ from the specification on purpose or for now:
 
 - At the top of a script `let`, `const` and `class` declare properties of the global object like `var` (no dead zone, and
   `const` is assignable there). Inside any block or function they are exact.
-- A function declaration inside a block is scoped to the block (as in strict code).
+- `Function.prototype.toString` gives the source text of a function, except one written inside a template literal's
+  substitution, which reads as native code.
+- `using` in a `switch` case is rejected, and an `await using` block always awaits once when it is left.
 - A direct `eval` sees and changes the caller's variables, but a `var` or function it declares anew inside a function
   stays local to the evaluated code (in global code it becomes a global, as specified).
 - An arrow function closes over the value `this` has when it is made: one made before `super()` returns does not see the
@@ -173,7 +177,7 @@ And these differ from the specification on purpose or for now:
   approximated by freezing the array.
 - `toUpperCase` / `toLowerCase` and case-insensitive matching cover ASCII, Latin-1, Latin Extended-A, basic Greek and
   Cyrillic and the fullwidth forms only; `localeCompare` compares code units.
-- `JSON.parse` takes no reviver and `JSON.stringify` no replacer.
+- `JSON.stringify` with a replacer writes integer-like keys first, whatever order the replacer array gives.
 - `Math.random` is a fixed-seed xorshift: the host seeds `StateImpl::rng` when it wants another sequence.
 - `console.log` renders objects in its own compact form, not Node's.
 - The weak collections hold their keys strongly (the collector has no weak references): a WeakMap entry lives as long
@@ -211,7 +215,7 @@ and direct `eval` over the caller's scope (damage formulas read locals such as `
 2. A build of `mruby-mvjs` against nfcast-js behind a switch, compared frame by frame with the QuickJS build. No MV or MZ
    core script has been run on nfcast-js yet.
 
-For test262 the largest remaining groups are BigInt, modules, the rarer early errors and Proxy; the
+For test262 the largest remaining groups are BigInt, modules, Proxy and Unicode property escapes; the
 14% of the suite that is Temporal and Intl is out of scope (QuickJS does not pass it either).
 
 ## Tests

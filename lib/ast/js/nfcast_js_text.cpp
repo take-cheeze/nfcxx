@@ -997,6 +997,8 @@ void init_lib_text(StateImpl& I) {
   def(sp, "trim", string_trim, 0, num(3));
   def(sp, "trimStart", string_trim, 0, num(1));
   def(sp, "trimEnd", string_trim, 0, num(2));
+  I.set_data(sp, "trimLeft", I.get_data(sp, I.intern_ascii("trimStart")));  // Annex B: the same functions
+  I.set_data(sp, "trimRight", I.get_data(sp, I.intern_ascii("trimEnd")));
   def(sp, "split", string_split, 2);
   def(sp, "repeat", string_repeat, 1);
   def(sp, "padStart", string_pad, 2);

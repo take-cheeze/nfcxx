@@ -22,7 +22,7 @@ const char* op_name(int op) {
 
 namespace {
 
-enum VKind : std::uint8_t { V_VAR, V_LET, V_CONST };
+enum VKind : std::uint8_t { V_VAR, V_LET, V_CONST, V_SELF };  // V_SELF: a function expression's own name
 
 struct VarInfo {
   int slot;
@@ -36,7 +36,7 @@ struct Scope {
 };
 
 struct Ctl {
-  enum K { LOOP, SWITCH, LABEL, TRY } k = LOOP;
+  enum K { LOOP, SWITCH, LABEL, TRY, HOLD } k = LOOP;  // HOLD: only values kept on the stack, never a jump's target
   std::vector<std::u16string> labels;
   std::vector<int> breaks, continues;
   int stack_slots = 0;      // values the construct keeps on the stack while its body runs
@@ -54,7 +54,9 @@ struct FS {
   std::vector<std::vector<int>> opt_jumps;
   std::unordered_map<GcObj*, int> str_consts;
   bool is_arrow = false, is_script = false;
+  bool in_params = false;  // compiling the parameters' defaults
   bool is_eval = false;  // the code of a direct eval: a name its caller has is the caller's, not a new variable
+  bool in_function = false;  // an eval's environment: the calling code was inside a function
   std::vector<std::u16string> params;  // the parameters' names: a top-level let / const / class may not repeat one
   int result_slot = -1;
 };
@@ -68,6 +70,7 @@ struct Ref {
 struct Compiler {
   StateImpl& I;
   std::shared_ptr<std::string> filename;
+  std::shared_ptr<std::string> source;  // kept for Function.prototype.toString; not for the prelude, whose functions read as native
   FS* fs = nullptr;
   std::vector<std::unique_ptr<Scope>> scopes;
   std::vector<std::u16string> pending_labels;
@@ -233,6 +236,50 @@ struct Compiler {
     patch_to(ends, here());
   }
 
+  // An identifier a `with` object may hold, as a reference on the stack (the object that has it, or undefined): an
+  // assignment finds the binding once, before its right-hand side runs.
+  bool ref_needed(const std::u16string& name) { return !withs_for(name).empty(); }
+  void ref_push(const std::u16string& name) {
+    std::vector<int> ends = with_chain(name, [&](const std::u16string& w) { load_plain(w); });
+    emit(OP_PUSH_UNDEF);
+    patch_to(ends, here());
+  }
+  // [base] -> [base, value]
+  void ref_load(const std::u16string& name) {
+    emit(OP_DUP);
+    emit(OP_PUSH_UNDEF);
+    emit(OP_SEQ);
+    int plain = emit(OP_JMP_T);
+    emit(OP_DUP);
+    emit(OP_GET_PROP, konst(name));
+    int end = emit(OP_JMP);
+    patch(plain);
+    load_plain(name);
+    patch(end);
+  }
+  // [base, value] -> [value]
+  void ref_store(const std::u16string& name) {
+    emit(OP_SWAP);
+    emit(OP_DUP);
+    emit(OP_PUSH_UNDEF);
+    emit(OP_SEQ);
+    int plain = emit(OP_JMP_T);
+    if (fs->p->strict) {  // the binding found before the value was computed must still be there
+      emit(OP_DUP);
+      emit(OP_HAS_WITH, konst(name));
+      int ok = emit(OP_JMP_T);
+      emit(OP_THROW_CONST, konst(name), 1);
+      patch(ok);
+    }
+    emit(OP_SWAP);
+    emit(OP_SET_PROP, konst(name));
+    int end = emit(OP_JMP);
+    patch(plain);
+    emit(OP_POP);
+    store_plain(name);
+    patch(end);
+  }
+
   void load_plain(const std::u16string& name) {
     Ref r = resolve(name);
     int tdz = r.k != Ref::GLOBAL && r.kind != V_VAR ? konst(name) + 1 : 0;  // names the binding in a dead-zone error
@@ -245,7 +292,9 @@ struct Compiler {
   void store_plain(const std::u16string& name) {
     Ref r = resolve(name);
     if (r.k != Ref::GLOBAL && r.kind == V_CONST) emit(OP_THROW_CONST, konst(name));
-    else if (r.k == Ref::LOCAL) emit(OP_SET_LOCAL, r.idx, r.kind != V_VAR ? konst(name) + 1 : 0);
+    else if (r.k != Ref::GLOBAL && r.kind == V_SELF) {
+      if (fs->p->strict) emit(OP_THROW_CONST, konst(name));  // sloppy code assigns to it without effect
+    } else if (r.k == Ref::LOCAL) emit(OP_SET_LOCAL, r.idx, r.kind != V_VAR ? konst(name) + 1 : 0);
     else if (r.k == Ref::UPVAL) emit(OP_SET_UPVAL, r.idx, r.kind != V_VAR ? konst(name) + 1 : 0);
     else emit(OP_SET_GLOBAL, konst(name));
   }
@@ -319,13 +368,100 @@ struct Compiler {
         collect_vars(n->d, out);
         break;
       case N_LABELED: collect_vars(n->a, out); break;
+      case N_WITH: collect_vars(n->b, out); break;
       default: break;
     }
   }
 
+  // ANNEX_B: in sloppy code a plain function declared in a nested block is also a `var` of the function (or script, or
+  // eval) around it, unless a lexical declaration of an enclosing block has the name. Such declarations get op 1; the
+  // statement then copies the block's binding to the variable (see N_FUNCDECL in statement).
+  static void lexical_set(const std::vector<Node*>& stmts, bool functions, std::vector<std::u16string>& out) {
+    for (Node* s : stmts) {
+      if (s->t == N_VAR && s->op != 'v') {
+        for (Node* d : s->k) pattern_names(d->a, out);
+      } else if (s->t == N_CLASSDECL || (s->t == N_FUNCDECL && functions)) {
+        out.push_back(s->a->s);
+      }
+    }
+  }
+  void annex_b_judge(Node* s, std::vector<std::vector<std::u16string>>& outer, std::vector<std::u16string>& out) {
+    if (s->a->flags & (FF_GENERATOR | FF_ASYNC)) return;
+    bool clash = false;
+    for (auto& set : outer)
+      for (auto& name : set) clash |= name == s->a->s;
+    for (auto& name : fs->params) clash |= name == s->a->s;
+    Ref up;
+    if (fs->is_eval && lookup(fs->parent, s->a->s, up) && up.kind != V_VAR) clash = true;
+    if (clash) return;
+    s->op = 1;
+    out.push_back(s->a->s);
+  }
+  // OUTER: the lexical names of the lists around N, outermost first.
+  void annex_b(Node* n, std::vector<std::vector<std::u16string>>& outer, std::vector<std::u16string>& out) {
+    if (!n) return;
+    auto inside = [&](const std::vector<Node*>& stmts) {
+      for (Node* s : stmts)
+        if (s->t == N_FUNCDECL) annex_b_judge(s, outer, out);
+      outer.emplace_back();  // the list's own names bar only what is nested deeper
+      lexical_set(stmts, true, outer.back());
+      for (Node* s : stmts)
+        if (s->t != N_FUNCDECL) annex_b(s, outer, out);
+      outer.pop_back();
+    };
+    switch (n->t) {
+      case N_BLOCK: inside(n->k); break;
+      case N_SWITCH: {
+        std::vector<Node*> all;
+        for (Node* c : n->k) all.insert(all.end(), c->k.begin(), c->k.end());
+        inside(all);
+        break;
+      }
+      case N_IF:
+        annex_b(n->b, outer, out);
+        annex_b(n->c, outer, out);
+        break;
+      case N_FOR: {
+        outer.emplace_back();
+        if (n->a && n->a->t == N_VAR && n->a->op != 'v')
+          for (Node* d : n->a->k) pattern_names(d->a, outer.back());
+        annex_b(n->d, outer, out);
+        outer.pop_back();
+        break;
+      }
+      case N_FORIN:
+      case N_FOROF: {
+        outer.emplace_back();
+        if (n->a && n->a->t == N_VAR && n->a->op != 'v')
+          for (Node* d : n->a->k) pattern_names(d->a, outer.back());
+        annex_b(n->c, outer, out);
+        outer.pop_back();
+        break;
+      }
+      case N_WHILE:
+      case N_DOWHILE: annex_b(n->b, outer, out); break;
+      case N_TRY: {
+        annex_b(n->a, outer, out);
+        outer.emplace_back();
+        if (n->b && n->b->t != N_IDENT) pattern_names(n->b, outer.back());  // a plain catch parameter may be redeclared
+        annex_b(n->c, outer, out);
+        outer.pop_back();
+        annex_b(n->d, outer, out);
+        break;
+      }
+      case N_LABELED: annex_b(n->a, outer, out); break;
+      case N_WITH: annex_b(n->b, outer, out); break;
+      default: break;
+    }
+  }
   void hoist_vars(const std::vector<Node*>& stmts) {
     std::vector<std::u16string> names;
     for (Node* s : stmts) collect_vars(s, names);
+    if (!fs->p->strict) {
+      std::vector<std::vector<std::u16string>> outer(1);
+      lexical_set(stmts, false, outer.back());
+      for (Node* s : stmts) annex_b(s, outer, names);
+    }
     for (auto& name : names) {
       Ref outer;
       if (fs->is_eval && lookup(fs->parent, name, outer)) continue;
@@ -333,6 +469,8 @@ struct Compiler {
       else if (!fs->fscope->vars.count(name)) {
         int slot = new_slot(fs, true);
         fs->fscope->vars[name] = VarInfo{slot, V_VAR};
+      } else if (fs->fscope->vars[name].kind == V_SELF) {
+        fs->fscope->vars[name].kind = V_VAR;
       }
     }
   }
@@ -400,7 +538,7 @@ struct Compiler {
         Ref outer;
         if (flevel && fs->is_eval && lookup(fs->parent, s->a->s, outer)) continue;
         if (flevel) {
-          if (!fs->scope->vars.count(s->a->s)) declare(s->a->s, V_VAR, true);
+          if (!fs->scope->vars.count(s->a->s) || fs->scope->vars[s->a->s].kind == V_SELF) declare(s->a->s, V_VAR, true);
         } else {
           emit(OP_INIT_SLOT, declare(s->a->s, V_LET, false));
         }
@@ -437,6 +575,11 @@ struct Compiler {
       case OP_DELEGATE:
         fall = 0;
         jump = -1;
+        jumps = true;
+        break;
+      case OP_ADELEG_END:
+        fall = -1;
+        jump = -2;
         jumps = true;
         break;
       case OP_POP: case OP_INIT_LOCAL: case OP_INIT_CELL: case OP_DEF_GLOBAL: case OP_SET_PROP: case OP_GET_ELEM:
@@ -546,6 +689,7 @@ struct Compiler {
     f.parent = fs;
     f.p = new_proto(!fn->s.empty() ? fn->s : hint ? *hint : std::u16string());
     FuncProto* p = f.p;
+    if (source && fn->src_pos >= 0 && fn->src_end <= static_cast<int>(source->size())) p->source = source, p->src_pos = fn->src_pos, p->src_end = fn->src_end;
     fs->p->protos.push_back(p);
     int index = static_cast<int>(fs->p->protos.size()) - 1;
     p->fkind = fn->flags & FF_ARROW ? F_ARROW : fn->flags & FF_CLASS_CTOR ? (fn->flags & FF_DERIVED ? F_CLASS_DERIVED : F_CLASS_BASE) : fn->flags & FF_METHOD ? F_METHOD : F_NORMAL;
@@ -574,6 +718,17 @@ struct Compiler {
       if (counting) p->length++;
     }
     for (Node* pm : fn->k) pattern_names(pm->a, f.params);
+    // PARAM_TDZ: from the first parameter with a default on, a plain parameter is uninitialized until its turn, so a
+    // default that reads it or a later one throws.
+    int first_default = -1;
+    {
+      int at = 0;
+      for (Node* pm : fn->k) {
+        if (pm->flags & 1) continue;
+        if (pm->b && first_default < 0) first_default = at;
+        at++;
+      }
+    }
     int i = 0;
     for (Node* pm : fn->k) {
       if (pm->flags & 1) {
@@ -583,7 +738,7 @@ struct Compiler {
           p->rest_slot = new_slot(&f, true);
         }
       } else if (pm->a->t == N_IDENT) {
-        f.fscope->vars[pm->a->s] = VarInfo{i, V_VAR};
+        f.fscope->vars[pm->a->s] = VarInfo{i, first_default >= 0 && i >= first_default ? V_LET : V_VAR};
       }
       if (!(pm->flags & 1)) i++;
     }
@@ -593,13 +748,40 @@ struct Compiler {
         pattern_names(pm->a, names);
         for (auto& name : names) declare(name, V_VAR, true);
       }
-    if (is_expr && !fn->s.empty() && !(fn->flags & (FF_ARROW | FF_METHOD)) && !f.fscope->vars.count(fn->s)) p->self_slot = declare(fn->s, V_VAR, true);
+    if (is_expr && !fn->s.empty() && !(fn->flags & (FF_ARROW | FF_METHOD)) && !f.fscope->vars.count(fn->s)) p->self_slot = declare(fn->s, V_SELF, true);
     if (!(fn->flags & FF_EXPR_BODY)) hoist_vars(fn->a->k);
 
     if (p->fkind == F_CLASS_BASE) emit(OP_INIT_FIELDS);
+    if (first_default >= 0) {
+      std::vector<int> held;
+      i = 0;
+      for (Node* pm : fn->k) {
+        if (pm->flags & 1) continue;
+        if (pm->a->t == N_IDENT && i >= first_default) held.push_back(i);
+        i++;
+      }
+      for (std::size_t h = held.size(); h-- > 0;) {
+        emit(OP_GET_LOCAL, held[h]);
+        emit(OP_INIT_SLOT, held[h]);
+      }
+    }
     i = 0;
+    f.in_params = true;
     for (Node* pm : fn->k) {
       int slot = pm->flags & 1 ? p->rest_slot : i++;
+      if (first_default >= 0 && !(pm->flags & 1) && pm->a->t == N_IDENT && slot >= first_default) {  // PARAM_TDZ: its argument is on the stack
+        if (pm->b) {
+          emit(OP_DUP);
+          emit(OP_PUSH_UNDEF);
+          emit(OP_SEQ);
+          int skip = emit(OP_JMP_F);
+          emit(OP_POP);
+          expr(pm->b, &pm->a->s);
+          patch(skip);
+        }
+        emit(OP_INIT_LOCAL, slot);
+        continue;
+      }
       if (pm->b) {
         emit(OP_GET_LOCAL, slot);
         emit(OP_PUSH_UNDEF);
@@ -614,6 +796,7 @@ struct Compiler {
         destructure(pm->a, 'v');
       }
     }
+    f.in_params = false;
     if (p->is_generator) emit(OP_GEN_START);  // the parameters are bound by the call; the body waits for next()
     if (fn->flags & FF_EXPR_BODY) {
       expr(fn->a);
@@ -656,7 +839,11 @@ struct Compiler {
     FS* root = fs;
     while (root->parent) root = root->parent;
     site.global_code = fs->is_script || (fs->is_eval && fs->is_script);
-    site.in_function = in_function || root->is_eval;
+    site.in_function = in_function || root->in_function;
+    if (fs->in_params) {
+      for (auto& name : fs->params) site.param_names.push_back(konst(name));
+      if (!fs->is_arrow) site.param_names.push_back(konst(u"arguments"));
+    }
     site.super_prop = true;
     fs->p->eval_sites.push_back(site);
     return static_cast<int>(fs->p->eval_sites.size()) - 1;
@@ -667,6 +854,7 @@ struct Compiler {
   FuncProto* eval_code(Node* root, bool strict, FuncProto* caller, const FuncProto::EvalSite& site) {
     FS env;
     env.p = new_proto(u"");
+    env.in_function = site.in_function;
     env.is_arrow = true;  // it has no `arguments` of its own: only the caller's, when the site recorded one
     fs = &env;
     push_scope();
@@ -687,6 +875,17 @@ struct Compiler {
     push_scope();
     f.fscope = f.scope;
     f.result_slot = new_slot(&f, true);
+    if (!strict && !site.param_names.empty()) {
+      // The eval's variables go outside the scope that holds the parameters: one named like a parameter would be hidden.
+      std::vector<std::u16string> declared;
+      for (Node* s : root->k) {
+        collect_vars(s, declared);
+        if (s->t == N_FUNCDECL) declared.push_back(s->a->s);
+      }
+      for (auto& name : declared)
+        for (int pn : site.param_names)
+          if (as_str(caller->consts[pn])->s == name) fail("Identifier '" + utf16_to_utf8(name) + "' has already been declared", root->line);
+    }
     hoist_vars(root->k);
     block_decls(root->k);
     for (Node* s : root->k) statement(s);
@@ -749,7 +948,7 @@ struct Compiler {
     int target = -1;
     for (int i = static_cast<int>(fs->ctl.size()) - 1; i >= 0; i--) {
       Ctl& c = fs->ctl[i];
-      if (c.k == Ctl::TRY) continue;
+      if (c.k == Ctl::TRY || c.k == Ctl::HOLD) continue;
       if (n->flags) {
         bool has = false;
         for (auto& l : c.labels) has |= l == n->s;
@@ -796,7 +995,16 @@ struct Compiler {
     }
     switch (n->t) {
       case N_EMPTY:
-      case N_FUNCDECL: break;
+      case N_FUNCDECL:
+        if (n->op == 1) {  // ANNEX_B: the block's function becomes the value of the function-level variable
+          load_plain(n->a->s);
+          Scope* here_scope = fs->scope;
+          fs->scope = fs->fscope;
+          store_plain(n->a->s);
+          fs->scope = here_scope;
+          emit(OP_POP);
+        }
+        break;
       case N_EXPR:
         expr(n->a);
         if (fs->result_slot >= 0) emit(OP_INIT_LOCAL, fs->result_slot);
@@ -1056,7 +1264,9 @@ struct Compiler {
           statement(n->d);
           int jend = emit(OP_JMP);
           patch(fin_h);
+          push_ctl(Ctl::HOLD, 1);  // what was thrown stays below: a break or continue in the block drops it
           statement(n->d);
+          fs->ctl.pop_back();
           emit(OP_THROW);
           patch(jend);
         }
@@ -1232,7 +1442,9 @@ struct Compiler {
         // default throws).
         emit(OP_ITER_OPEN);
         int h = emit(OP_TRY_PUSH, 0, 1);
-        for (Node* e : t->k) {
+        for (std::size_t at = 0; at < t->k.size(); at++) {
+          Node* e = t->k[at];
+          if (e && e->t == N_SPREAD && (at + 1 != t->k.size() || e->a->t == N_ASSIGN)) return fail(e->a->t == N_ASSIGN ? "Rest element may not have an initializer" : "Rest element must be last element", t->line);
           if (!e) {
             emit(OP_ITER_STEP);
             emit(OP_POP);
@@ -1631,7 +1843,22 @@ struct Compiler {
         Op step = n->op == '+' ? OP_INC : OP_DEC;
         bool prefix = n->flags & 1;
         Node* t = n->a;
-        if (t->t == N_IDENT) {
+        if (t->t == N_IDENT && ref_needed(t->s)) {
+          ref_push(t->s);
+          ref_load(t->s);
+          if (prefix) {
+            emit(step);
+            ref_store(t->s);
+          } else {
+            emit(OP_TONUM);
+            emit(OP_DUP2);
+            emit(step);
+            ref_store(t->s);
+            emit(OP_POP);
+            emit(OP_SWAP);
+            emit(OP_POP);
+          }
+        } else if (t->t == N_IDENT) {
           load_ident(t->s);
           if (prefix) {
             emit(step);
@@ -1798,6 +2025,19 @@ struct Compiler {
         break;
       }
       case N_NEWTARGET: emit(OP_PUSH_NEW_TARGET); break;
+      case N_HELPERCALL: {
+        emit(OP_GET_HELPER, konst(n->s));
+        emit(OP_PUSH_UNDEF);
+        for (Node* arg : n->k) expr(arg);
+        emit(OP_CALL, static_cast<int>(n->k.size()));
+        if (n->flags & 1) {
+          emit(OP_DUP);
+          int skip = emit(OP_JMP_F);
+          emit(OP_YIELD, 0, 2);
+          patch(skip);
+        }
+        break;
+      }
       case N_AWAIT:
         expr(n->a);
         emit(OP_YIELD, 0, 2);
@@ -1806,13 +2046,32 @@ struct Compiler {
         if (fs->p->is_async) {
           // In an async generator the operand is awaited, then yielded; yield* walks the delegate as `for await` does.
           if (n->flags & 1) {
+            // [delegate, value, mode]: what the consumer sends (next 0, throw 1, return 2) goes to the delegate, whose
+            // awaited result is yielded as it is.
             expr(n->a);
-            for_await([&] {
-              emit(OP_YIELD, 0, 2);
-              emit(OP_YIELD);
-              emit(OP_POP);
-            });
+            emit(OP_GET_HELPER, konst(u"asyncIter"));
+            emit(OP_SWAP);
             emit(OP_PUSH_UNDEF);
+            emit(OP_SWAP);
+            emit(OP_CALL, 1);
+            emit(OP_PUSH_UNDEF);
+            emit(OP_PUSH_INT, 0);
+            int top = here();
+            emit(OP_ADELEG_CALL);
+            emit(OP_YIELD, 0, 2);
+            int end = emit(OP_ADELEG_END);
+            int h = emit(OP_TRY_PUSH, 0, 1);
+            emit(OP_DUP);
+            emit(OP_YIELD);
+            emit(OP_TRY_POP);
+            emit(OP_SWAP);
+            emit(OP_POP);
+            emit(OP_PUSH_INT, 0);
+            emit(OP_JMP, top);
+            patch(h);
+            emit(OP_ADELEG_CAUGHT);
+            emit(OP_JMP, top);
+            patch(end);
           } else {
             if (n->a) expr(n->a);
             else emit(OP_PUSH_UNDEF);
@@ -1892,6 +2151,12 @@ struct Compiler {
     if (op == 0) {
       switch (t->t) {
         case N_IDENT:
+          if (ref_needed(t->s)) {
+            ref_push(t->s);
+            expr(n->b, &t->s);
+            ref_store(t->s);
+            break;
+          }
           expr(n->b, &t->s);
           store_ident(t->s);
           break;
@@ -1917,7 +2182,18 @@ struct Compiler {
     }
     if (op < 256) {  // &&=, ||=, ??=
       Op jop = op == '&' ? OP_JMP_F_KEEP : op == '|' ? OP_JMP_T_KEEP : OP_JMP_NN_KEEP;
-      if (t->t == N_IDENT) {
+      if (t->t == N_IDENT && ref_needed(t->s)) {
+        ref_push(t->s);
+        ref_load(t->s);
+        int j = emit(jop);
+        expr(n->b, &t->s);
+        ref_store(t->s);
+        int jend = emit(OP_JMP);
+        patch(j);
+        emit(OP_SWAP);
+        emit(OP_POP);
+        patch(jend);
+      } else if (t->t == N_IDENT) {
         load_ident(t->s);
         int j = emit(jop);
         expr(n->b, &t->s);
@@ -1953,7 +2229,14 @@ struct Compiler {
       return;
     }
     Op bop = binary_op(op);
-    if (t->t == N_IDENT) {
+    if (t->t == N_IDENT && ref_needed(t->s)) {
+      ref_push(t->s);
+      ref_load(t->s);
+      expr(n->b);
+      line = n->line;
+      emit(bop);
+      ref_store(t->s);
+    } else if (t->t == N_IDENT) {
       load_ident(t->s);
       expr(n->b);
       line = n->line;
@@ -1995,6 +2278,7 @@ FuncProto* StateImpl::compile_eval(std::string_view src, FuncProto* caller, cons
   }
   Compiler C(*this);
   C.filename = std::make_shared<std::string>("<eval>");
+  C.source = std::make_shared<std::string>(src);
   FuncProto* p = C.eval_code(ast.root, ast.strict, caller, site);
   if (!C.err.empty()) {
     throw_error("SyntaxError", "%s (<eval>:%d)", C.err.c_str(), C.err_line);
@@ -2013,6 +2297,7 @@ FuncProto* StateImpl::compile(std::string_view src, std::string_view filename) {
   }
   Compiler C(*this);
   C.filename = std::make_shared<std::string>(name);
+  if (name != "<prelude>") C.source = std::make_shared<std::string>(src);
   FuncProto* p = C.script(ast.root, ast.strict);
   if (!C.err.empty()) {
     throw_error("SyntaxError", "%s (%s:%d)", C.err.c_str(), name.c_str(), C.err_line);

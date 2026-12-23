@@ -1409,11 +1409,81 @@ reload:
         }
         break;
       }
+      case OP_ADELEG_CALL: {
+        // [delegate, value, mode] -> [delegate, mode, what to await]
+        Value it = sp[-3], v = sp[-2], m, r;
+        int mode = static_cast<int>(sp[-1].n);
+        if (mode == 0) {
+          CHECK(get(it, a_next, m));
+          CHECK(call(m, it, &v, 1, r));
+        } else {
+          CHECK(get(it, intern_ascii(mode == 1 ? "throw" : "return"), m));
+          if (!m.is_nullish()) {
+            CHECK(call(m, it, &v, 1, r));
+          } else if (mode == 1) {
+            // No throw method: the delegate is closed and the protocol violation reported (the helper's promise rejects).
+            CHECK(call(get_data(generics, intern_ascii("delegateNoThrow")), Value(), &it, 1, r));
+          } else {
+            sp[-1] = Value::number(3);  // no return method: the generator returns the awaited value
+            r = v;
+          }
+        }
+        sp[-2] = sp[-1];
+        sp[-1] = r;
+        break;
+      }
+      case OP_ADELEG_END: {
+        // [delegate, mode, result] -> [delegate, value to yield], or [value of the yield* expression] at a
+        Value r = sp[-1], d, x;
+        int mode = static_cast<int>(sp[-2].n);
+        bool ret = mode == 3;
+        if (!ret) {
+          if (r.t != T_OBJ) {
+            throw_type("Iterator result %s is not an object", inspect(r, 1).c_str());
+            goto do_throw;
+          }
+          CHECK(get(r, a_done, d));
+          if (truthy(d)) {
+            CHECK(get(r, a_value, r));
+            if (mode == 2) {
+              ret = true;
+            } else {
+              sp -= 2;
+              sp[-1] = r;
+              pc = code->code.data() + in.a;
+              break;
+            }
+          }
+        }
+        if (ret) {
+          f->gen->ret = r;
+          exc = Value::uninit();
+          has_exc = true;
+          goto do_throw;
+        }
+        CHECK(get(r, a_value, x));
+        sp--;
+        sp[-1] = x;
+        break;
+      }
+      case OP_ADELEG_CAUGHT:
+        // [delegate, value yielded, what was thrown] -> [delegate, value, mode]
+        if (sp[-1].is_uninit()) {
+          sp[-2] = f->gen->ret;
+          sp[-1] = Value::number(2);
+        } else {
+          sp[-2] = sp[-1];
+          sp[-1] = Value::number(1);
+        }
+        break;
       case OP_THROW:
         exc = *--sp;
         has_exc = true;
         goto do_throw;
-      case OP_THROW_CONST: throw_type("Assignment to constant variable."); goto do_throw;
+      case OP_THROW_CONST:
+        if (in.b) throw_error("ReferenceError", "%s is not defined", utf16_to_utf8(as_str(code->consts[in.a])->s).c_str());
+        else throw_type("Assignment to constant variable.");
+        goto do_throw;
 
       // ---- literals ----
       case OP_NEW_OBJECT: *sp++ = ov(new_object()); break;

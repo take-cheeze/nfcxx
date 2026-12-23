@@ -279,6 +279,7 @@ void StateImpl::collect() {
   mark_obj(date_proto);
   mark_obj(eval_fn);
   mark_obj(arraybuffer_proto);
+  mark_obj(sharedbuffer_proto);
   mark_obj(typed_proto);
   mark_obj(dataview_proto);
   for (Object* o : typed_protos) mark_obj(o);

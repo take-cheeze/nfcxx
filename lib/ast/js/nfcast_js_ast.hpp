@@ -45,7 +45,8 @@ enum NodeType : unsigned char {
   N_CASE,      // a: test (null: default); k: statements
   N_BLOCK, N_EXPR, N_EMPTY,
   N_LABELED,   // s: label; a: statement
-  N_WITH       // a: the object; b: the statement
+  N_WITH,      // a: the object; b: the statement
+  N_HELPERCALL // s: a prelude helper; k: its arguments; flags 1: a truthy result is awaited
 };
 
 // PK_FIELD: a class field (b: the initializer or null); PK_STATIC_BLOCK: b is the block.
@@ -66,6 +67,7 @@ struct Node {
   int line = 0;
   int op = 0;
   int flags = 0;
+  int src_pos = -1, src_end = -1;  // N_FUNC: its text in the source (bytes), when known
   double num = 0;
   std::u16string s;
   Node *a = nullptr, *b = nullptr, *c = nullptr, *d = nullptr;

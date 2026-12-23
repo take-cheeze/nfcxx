@@ -150,7 +150,8 @@ enum Op : std::uint8_t {
   X(CLOSURE) X(MAKE_CLASS) X(TRY_PUSH) X(TRY_POP) X(FOR_IN_INIT) X(FOR_IN_NEXT) X(FOR_OF_INIT) X(FOR_OF_NEXT) X(THROW_CONST) \
   X(GET_PRIVATE) X(SET_PRIVATE) X(GET_PRIVATE_METHOD) X(HAS_PRIVATE) X(DEFINE_PRIVATE) X(NEW_PRIVATE) X(INIT_FIELDS) X(SET_FIELDS) \
   X(STATIC_FIELD) X(STATIC_BLOCK) X(SET_HOME) X(TO_PROPKEY) X(YIELD) X(DELEGATE) X(GET_HELPER) X(CHECK_ITER_RESULT) \
-  X(ITER_OPEN) X(ITER_STEP) X(ITER_REST) X(ITER_DONE) X(ITER_CLOSE) X(NEW_REGEX) X(GEN_START) X(DIRECT_EVAL) X(HAS_WITH) X(TO_OBJECT)
+  X(ITER_OPEN) X(ITER_STEP) X(ITER_REST) X(ITER_DONE) X(ITER_CLOSE) X(NEW_REGEX) X(GEN_START) X(DIRECT_EVAL) X(HAS_WITH) X(TO_OBJECT) \
+  X(ADELEG_CALL) X(ADELEG_END) X(ADELEG_CAUGHT)
 #define X(n) OP_##n,
   NFCAST_JS_OPS(X)
 #undef X
@@ -191,10 +192,13 @@ struct FuncProto : GcObj {
     std::vector<UpvalDesc> where;  // each name's cell: a local slot of this function, or one of its upvalues
     std::vector<std::uint8_t> kinds;
     bool global_code = false, in_function = false, super_prop = false;
+    std::vector<int> param_names;  // a site in a parameter's default: the names a `var` of the eval may not take
   };
   std::vector<EvalSite> eval_sites;
   Str* name = nullptr;
   std::shared_ptr<std::string> filename;
+  std::shared_ptr<std::string> source;  // with src_pos / src_end, the function's text for toString
+  int src_pos = -1, src_end = -1;
 };
 
 struct Function : Object {
@@ -230,6 +234,7 @@ bool regex_match(const RegexProg* p, const std::u16string& s, std::size_t at, st
 struct ArrayBufferObj : Object {
   std::vector<std::uint8_t> bytes;
   bool detached = false;
+  bool shared = false;     // a SharedArrayBuffer: it grows instead of resizing and is never detached
   double max_length = -1;  // resizable up to this many bytes; -1: fixed
 };
 
@@ -363,7 +368,7 @@ struct StateImpl {
   Symbol* sym_match = nullptr;
   Object* date_proto = nullptr;
   Function* eval_fn = nullptr;  // the intrinsic eval: a call written eval(...) that reaches it is a direct eval
-  Object *arraybuffer_proto = nullptr, *typed_proto = nullptr, *dataview_proto = nullptr;
+  Object *arraybuffer_proto = nullptr, *sharedbuffer_proto = nullptr, *typed_proto = nullptr, *dataview_proto = nullptr;
   std::vector<Object*> typed_protos;
   std::vector<Value> jobs;  // the promise job queue
   std::size_t job_head = 0;

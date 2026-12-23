@@ -205,7 +205,8 @@ static bool is_typed(Value v) { return v.t == T_OBJ && as_obj(v)->cls == C_TYPED
 
 FN(buffer_ctor) {
   StateImpl& I = *S.I;
-  if (!a.is_construct()) return S.error("TypeError", "Constructor ArrayBuffer requires 'new'");
+  bool shared = data != nullptr;
+  if (!a.is_construct()) return S.error("TypeError", shared ? "Constructor SharedArrayBuffer requires 'new'" : "Constructor ArrayBuffer requires 'new'");
   double len, max = -1;
   TRY(to_index(I, a[0], len, "array buffer length"));
   if (a[1].t == T_OBJ) {
@@ -216,25 +217,27 @@ FN(buffer_ctor) {
       if (len > max) return S.error("RangeError", "Invalid array buffer max length");
     }
   }
-  Object* proto = proto_for(I, a, I.arraybuffer_proto);
+  Object* proto = proto_for(I, a, shared ? I.sharedbuffer_proto : I.arraybuffer_proto);
   ArrayBufferObj* b = new_buffer(I, proto, len);
   TRY(b);
   b->max_length = max;
+  b->shared = shared;
   return NRes::ret(ov(b));
 }
 
-static ArrayBufferObj* buffer_this(StateImpl& I, const CallArgs& a, const char* what) {
-  if (is_buffer(a.this_val)) return static_cast<ArrayBufferObj*>(as_obj(a.this_val));
-  I.throw_type("ArrayBuffer.prototype.%s called on incompatible receiver %s", what, I.inspect(a.this_val, 1).c_str());
+// The receiver of an ArrayBuffer.prototype method, or (SHARED) of a SharedArrayBuffer.prototype one.
+static ArrayBufferObj* buffer_this(StateImpl& I, const CallArgs& a, const char* what, bool shared = false) {
+  if (is_buffer(a.this_val) && static_cast<ArrayBufferObj*>(as_obj(a.this_val))->shared == shared) return static_cast<ArrayBufferObj*>(as_obj(a.this_val));
+  I.throw_type("%s.prototype.%s called on incompatible receiver %s", shared ? "SharedArrayBuffer" : "ArrayBuffer", what, I.inspect(a.this_val, 1).c_str());
   return nullptr;
 }
 
 // byteLength (0), maxByteLength (1), resizable (2), detached (3).
 FN(buffer_get) {
   StateImpl& I = *S.I;
-  ArrayBufferObj* b = buffer_this(I, a, "byteLength");
+  ArrayBufferObj* b = buffer_this(I, a, "byteLength", which(data) & 8);
   TRY(b);
-  switch (which(data)) {
+  switch (which(data) & 7) {
     case 0: return NRes::ret(Value::number(static_cast<double>(b->bytes.size())));
     case 1: return NRes::ret(Value::number(b->detached ? 0 : b->max_length >= 0 ? b->max_length : static_cast<double>(b->bytes.size())));
     case 2: return NRes::ret(Value::boolean(b->max_length >= 0));
@@ -244,7 +247,8 @@ FN(buffer_get) {
 
 FN(buffer_slice) {
   StateImpl& I = *S.I;
-  ArrayBufferObj* b = buffer_this(I, a, "slice");
+  bool shared = data != nullptr;
+  ArrayBufferObj* b = buffer_this(I, a, "slice", shared);
   TRY(b);
   if (b->detached) return S.error("TypeError", "Cannot perform ArrayBuffer.prototype.slice on a detached ArrayBuffer");
   double len = static_cast<double>(b->bytes.size()), from = 0, to = len;
@@ -260,7 +264,7 @@ FN(buffer_slice) {
   // The species constructor makes the result.
   Value ctor, species, made;
   TRY(I.get(a.this_val, I.a_constructor, ctor));
-  Value dflt = I.get_data(I.global, I.intern_ascii("ArrayBuffer"));
+  Value dflt = I.get_data(I.global, I.intern_ascii(shared ? "SharedArrayBuffer" : "ArrayBuffer"));
   if (ctor.is_undefined()) {
     ctor = dflt;
   } else {
@@ -270,7 +274,7 @@ FN(buffer_slice) {
   }
   Value arg = Value::number(n);
   TRY(I.construct(ctor, &arg, 1, made));
-  if (!is_buffer(made)) return S.error("TypeError", "The species constructor did not return an ArrayBuffer");
+  if (!is_buffer(made) || static_cast<ArrayBufferObj*>(as_obj(made))->shared != shared) return S.error("TypeError", "The species constructor did not return a buffer of the same kind");
   ArrayBufferObj* r = static_cast<ArrayBufferObj*>(as_obj(made));
   if (r->detached) return S.error("TypeError", "The species constructor returned a detached ArrayBuffer");
   if (r == b) return S.error("TypeError", "The species constructor returned the same ArrayBuffer");
@@ -283,13 +287,14 @@ FN(buffer_slice) {
 
 FN(buffer_resize) {
   StateImpl& I = *S.I;
-  ArrayBufferObj* b = buffer_this(I, a, "resize");
+  bool shared = data != nullptr;  // SharedArrayBuffer.prototype.grow: never shrinks
+  ArrayBufferObj* b = buffer_this(I, a, shared ? "grow" : "resize", shared);
   TRY(b);
-  if (b->max_length < 0) return S.error("TypeError", "ArrayBuffer.prototype.resize called on a fixed-length ArrayBuffer");
+  if (b->max_length < 0) return S.error("TypeError", "The buffer has a fixed length");
   double len;
   TRY(to_index(I, a[0], len, "array buffer length"));
   if (b->detached) return S.error("TypeError", "Cannot resize a detached ArrayBuffer");
-  if (len > b->max_length) return S.error("RangeError", "ArrayBuffer.prototype.resize: Invalid length parameter");
+  if (len > b->max_length || (shared && len < static_cast<double>(b->bytes.size()))) return S.error("RangeError", "Invalid length parameter");
   b->bytes.resize(static_cast<std::size_t>(len), 0);
   return NRes::ret();
 }
@@ -561,6 +566,21 @@ void init_lib_typed(StateImpl& I) {
   def(I.arraybuffer_proto, "transferToFixedLength", buffer_transfer, 0, num(1));
   I.add_prop(I.arraybuffer_proto, I.sym_toStringTag, sv(I.intern_ascii("ArrayBuffer")), P_CONFIG);
 
+  // SharedArrayBuffer: there is one agent, so it is an ArrayBuffer that grows instead of resizing and cannot be detached.
+  I.sharedbuffer_proto = I.new_object();
+  Function* sab = I.new_native("SharedArrayBuffer", buffer_ctor, 1, num(1));
+  sab->ctor = true;
+  I.set_data(sab, I.a_prototype, ov(I.sharedbuffer_proto), 0);
+  I.set_data(I.sharedbuffer_proto, I.a_constructor, ov(sab), P_WRITABLE | P_CONFIG);
+  I.set_data(I.global, "SharedArrayBuffer", ov(sab));
+  species(sab);
+  getter(I.sharedbuffer_proto, I.intern_ascii("byteLength"), "byteLength", buffer_get, num(8));
+  getter(I.sharedbuffer_proto, I.intern_ascii("maxByteLength"), "maxByteLength", buffer_get, num(9));
+  getter(I.sharedbuffer_proto, I.intern_ascii("growable"), "growable", buffer_get, num(10));
+  def(I.sharedbuffer_proto, "slice", buffer_slice, 2, num(1));
+  def(I.sharedbuffer_proto, "grow", buffer_resize, 1, num(1));
+  I.add_prop(I.sharedbuffer_proto, I.sym_toStringTag, sv(I.intern_ascii("SharedArrayBuffer")), P_CONFIG);
+
   // %TypedArray%: not a global; each concrete constructor inherits from it, each prototype from its prototype.
   I.typed_proto = I.new_object();
   Function* abstract = I.new_native("TypedArray", typed_abstract, 0);
@@ -621,7 +641,7 @@ Value State::array_buffer(const void* bytes, std::size_t size) {
 }
 
 bool State::detach_buffer(Value v) {
-  if (!is_buffer(v)) return false;
+  if (!is_buffer(v) || static_cast<ArrayBufferObj*>(as_obj(v))->shared) return false;
   ArrayBufferObj* b = static_cast<ArrayBufferObj*>(as_obj(v));
   std::vector<std::uint8_t>().swap(b->bytes);
   b->detached = true;
