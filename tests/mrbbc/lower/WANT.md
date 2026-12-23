@@ -97,3 +97,5 @@ string_slice_bang_utf8 is CRuby's value, printed as the driver prints bytes (the
 struct_to_a is CRuby's value (the pinned mruby has no Struct).
 struct_deconstruct_keys is CRuby's value (the pinned mruby has no Struct).
 struct_init_super is CRuby's value (the pinned mruby has no Struct).
+exception_new and exception_new_nil_message are CRuby's value (an exception made with nil reports its class name);
+exception_equal and exception_class_exception are CRuby's run.
