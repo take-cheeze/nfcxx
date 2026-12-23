@@ -45,6 +45,12 @@ else bad "merge: --internalize" "status $rc; $out"; fi
 out=$(ruby $merge -o "$tmp/one.ir" $d/merge/a.ir); rc=$?
 [ $rc = 3 ] && ok "merge: one unit is nothing to merge" || bad "merge: one unit" "status $rc; $out"
 
+# --units: an inline function that both units have belongs to both, any other to its own
+ruby $merge --units="$tmp/ab.units" -o "$tmp/ab2.ir" $d/merge/a.ir $d/merge/b.ir > /dev/null
+if [ "$(grep -c '^0,1' "$tmp/ab.units")" -ge 1 ] && grep -q "^0,1$(printf '\t')tmpl$" "$tmp/ab.units" && grep -q "^0$(printf '\t')main$" "$tmp/ab.units"; then
+  ok "merge: --units"
+else bad "merge: --units" "$(cat "$tmp/ab.units")"; fi
+
 # file-scope asm: .globl NAME lines (libstdc++'s <iostream> has one) are kept, once, and their names stay external; a unit
 # with any other asm is left out
 hex() { printf "$1" | od -An -v -tx1 | tr -d ' \n'; }
@@ -323,9 +329,20 @@ if out=$("$nfcxx" -std=c++17 -flto -c "$s/x1.cpp" -o x1.o 2>&1 && "$nfcxx" -std=
       [ -n "$want" ] && [ "$got" = "$want"$'\nexit 0' ] && grep -q 'plugin 1007' <<<"$got" && ok "C++: $m with virtual calls, and a class that only dlopen brings" ||
         bad "C++: $m, virtual calls: $got, want $want" "$out"
     done
-    out=$(NFCXX_LTO_VERBOSE=1 "$nfcxx" -flto dv1.o dv2.o -ldl -o dv-lto 2>&1); n=$(sed -n 's/^nfcxx: -flto: \([0-9]*\) virtual calls.*/\1/p' <<<"$out")
-    [ "${n:-0}" -ge 5 ] && ! NFCXX_LTO_DEVIRT=0 NFCXX_LTO_VERBOSE=1 "$nfcxx" -flto dv1.o dv2.o -ldl -o dv-no 2>&1 | grep -q 'virtual calls' && ok "C++: $n virtual calls have one known target" ||
-      bad "C++: the virtual calls with one target" "$out"
+    for m in -flto -flto=thin; do
+      out=$(NFCXX_LTO_VERBOSE=1 "$nfcxx" $m dv1.o dv2.o -ldl -o dv-lto 2>&1); n=$(sed -n 's/^nfcxx: -flto: \([0-9]*\) virtual calls.*/\1/p' <<<"$out")
+      [ "${n:-0}" -ge 5 ] && ! NFCXX_LTO_DEVIRT=0 NFCXX_LTO_VERBOSE=1 "$nfcxx" $m dv1.o dv2.o -ldl -o dv-no 2>&1 | grep -q 'virtual calls' && ok "C++: $m: $n virtual calls have one known target" ||
+        bad "C++: $m: the virtual calls with one target" "$out"
+    done
+    # thin: an inline target that the calling unit cannot import (it needs too much) is not named there: only the vtable of
+    # its own unit keeps it, and the link would miss it
+    printf '#include "dv.h"\n#include <cstdio>\nint main() { Fn *f = make_fn(2); std::printf("%%ld\\n", f->at(5)); delete f; }\n' > dn1.cpp
+    { echo '#include "dv.h"'; echo 'inline __attribute__((noinline)) long far_away(long x) { return x + 7; }'
+      echo 'struct Lin : Fn { long k; Lin(long k) : k(k) {} long at(long x) const override { return far_away(x) * k; } };'
+      echo 'Fn *make_fn(long k) { return new Lin(k); }'; } > dn2.cpp
+    if out=$("$nfcxx" -O2 -flto -c dn1.cpp -o dn1.o 2>&1 && "$nfcxx" -O2 -flto -c dn2.cpp -o dn2.o 2>&1 && NFCXX_LTO_VERBOSE=1 "$nfcxx" -flto=thin dn1.o dn2.o -o dn 2>&1) &&
+       [ "$(./dn)" = 24 ] && ! grep -q 'dn1.o: merged' <<<"$out" && ! grep -q 'virtual calls' <<<"$out"; then ok "C++: -flto=thin leaves a virtual call whose target cannot be imported"
+    else bad "C++: -flto=thin, a target that cannot be imported" "$out"; fi
   else bad "C++: the units with virtual calls" "$out"; fi
   # GNU vector helpers (a native object per unit) go into the link next to the merged module
   if out=$("$nfcxx" -O2 -flto -c "$s/v1.cpp" -o v1.o 2>&1 && "$nfcxx" -O2 -flto -c "$s/v2.cpp" -o v2.o 2>&1) && readelf -SW v1.o | grep -q '\.nfcxx\.lto\.vh'; then

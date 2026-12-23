@@ -1,5 +1,6 @@
 # Path B link-time optimization: a virtual call with one known target (docs/notes/pathb-lto.md, "Virtual calls"). Used by
-# scripts/pathb-lto-merge.rb on the text of the merged module, before the passes.
+# scripts/pathb-lto-merge.rb on the text of the merged module, before the passes, and by scripts/pathb-lto-thin.rb on the
+# units, with the classes of all of them, before it chooses what a unit imports.
 #
 # The module's vtables (_ZTV) say which function each class has in each slot, and its typeinfos (_ZTI) which class derives from
 # which. Where every class of the module that the object of a virtual call can be has the same function in the call's slot, the
@@ -113,19 +114,25 @@ module PathbLtoDevirt
     found
   end
 
+  # A function that a virtual call may be sent to: [its parameters, its result's type], or nil
+  def signature(t)
+    return nil unless t.start_with?("(function ") && t.bytesize <= MAX_TARGET && !t.include?("  (noinline)\n")
+    ret = t[/^  \(ret (.*)\)$/, 1]
+    from = t.index("\n  (params (")
+    params = from && rest_of(t, from + 10)
+    ret && params ? [params, ret] : nil
+  end
+
   # TEXTS: the module's top-level forms, each a String. Changes the functions' in place; returns how many calls.
   # NFCXX_LTO_DEVIRT=0: none.
   def run(texts)
     return 0 if ENV["NFCXX_LTO_DEVIRT"] == "0"
     all = hierarchy(texts)
     return 0 if all.empty?
-    defs = {}   # name => [the type of its first parameter, its result's type]
+    defs = {}
     texts.each do |t|
-      next unless t.start_with?("(function ") && t.bytesize <= MAX_TARGET && !t.include?("  (noinline)\n")
-      ret = t[/^  \(ret (.*)\)$/, 1]
-      from = t.index("\n  (params (")
-      params = from && rest_of(t, from + 10)
-      defs[t[STR][1...-1]] = [params, ret] if ret && params
+      s = signature(t)
+      defs[t[STR][1...-1]] = s if s
     end
     done = 0
     texts.each_with_index do |t, i|

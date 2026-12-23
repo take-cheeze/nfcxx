@@ -486,7 +486,7 @@ module PathbLto
     extra = named ? ["--internalize=#{named}"] : []
     report, st = Open3.capture2(RbConfig.ruby, File.join(ROOT, "scripts", "pathb-lto-thin.rb"), "--prefix=#{prefix}.t", *extra, *irs)
     return "the import step failed" unless st.success?
-    report.each_line { |l| note("thin: #{l.chomp}") }
+    report.each_line { |l| note(l =~ /^virtual (\d+)/ ? "#{$1} virtual calls have one known target" : "thin: #{l.chomp}") }
     cached = !cache_key("thin").nil?   # (and the stamp is made before the threads start)
     jobs = [(ENV["NFCXX_LTO_JOBS"] || Etc.nprocessors).to_i, 1].max
     n = irs.size

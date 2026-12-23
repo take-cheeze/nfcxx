@@ -353,19 +353,17 @@ module PathbLtoMerge
     [out.join, nil, internalized, direct]
   end
 
+  # --units: a line "UNIT<tab>NAME" for each function, UNIT a list (0,2) for an inline function that several units have
   def unit_lines(joined)
-    seen = {}
-    out = +""
+    of = {}
     joined.each do |u|
       u.forms.each do |f|
         next unless f.head == "function"
-        name = (u.renames[f.name] || f.name)[1...-1]
-        next if seen[name]
-        seen[name] = true
-        out << "#{u.index}\t#{name}\n"
+        list = (of[(u.renames[f.name] || f.name)[1...-1]] ||= [])
+        list << u.index unless list.last == u.index
       end
     end
-    out
+    of.map { |name, list| "#{list.join(",")}\t#{name}\n" }.join
   end
 
   def main(argv)

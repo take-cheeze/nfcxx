@@ -338,6 +338,19 @@ table above, so compare inside a row):
 The sort's loss is gone, for 4% more code than with one budget; the other rows are 2 to 5% slower than with one budget, which
 is about what the runs vary by here. SQLite: 2,340,659 B against 2,325,931 B, the workload the same.
 
+An inline function of a header is in several units, and the merge keeps one copy. It counts as each of those units' own: the
+file has `0,2<tab>NAME` for it, a call of it is a call inside the unit in all of them, and its size is a part of each one's. At
+first it went to the first unit that had it, so in every other unit the calls of small header functions came last, after the
+budget was used. That was why tinyxml2 ran slower with `-flto` than without. Instructions executed (callgrind, a smaller input
+of the benchmark under "C++ programs"; the times on this machine vary by more than the difference):
+
+| | instructions | `.text` |
+| --- | ---: | ---: |
+| plain | 305.9 M | 86,621 B |
+| `-flto`, each header function in one unit | 316.1 M | 66,400 B |
+| `-flto`, header functions in every unit that has them | 294.8 M | 64,892 B |
+| `-flto=thin` | 296.6 M | |
+
 ## Constant parameters
 
 `scripts/pathb-lto-constparam.rb`, at the end of the merge and of thin's import step: an internal function whose name stands
@@ -352,7 +365,7 @@ and to which every call in the program passes the stack index 1. `fib` and the S
 
 ## Virtual calls
 
-`scripts/pathb-lto-devirt.rb`, at the end of the merge, before the constant parameters. The module's vtables say which function
+`scripts/pathb-lto-devirt.rb`, at the end of the merge, before the constant parameters (and in thin, below). The module's vtables say which function
 each class has in each slot and its typeinfos which class derives from which (with the offsets, so multiple and virtual
 bases and their thunks are followed too). Where every class of the module that the object of a call can be has the same
 function in the slot, the call becomes
@@ -370,6 +383,10 @@ tinyxml2 had 19 such calls, 2.3% more code and the same speed; now 5 calls and 0
 | a loop of 400,000,000 virtual calls of a one-line function in another unit | 723 ms | 442 ms (-39%) |
 | tinyxml2: parse, visit and print a 60,000 element document, 12 times | 2,537 ms | 2,552 ms |
 
+Thin does the same with the classes of all units, before it chooses the imports, so that the target is imported like any small
+function that the unit calls. An inline target must be among the imports: in its own unit it may go with the vtable that names
+it. Where the import does not fit, the call stays as it was. The loop's code is the same as with `-flto`.
+
 So it pays where a small virtual function is called in a hot loop, and tinyxml2 is not such a program.
 
 ## C++ programs
@@ -385,8 +402,8 @@ splitter reads units the same way, so the code of a large unit with `<iostream>`
 | nlohmann/json, 2 units | 1,218,936 B | 811,907 B (-33%) | 1,221,312 B |
 | tinyxml2 and a benchmark | 95,328 B | 73,428 B (-23%) | 78,094 B (-18%) |
 
-The tinyxml2 benchmark is 4 to 5% slower with `-flto` than the plain build (2,552 ms against 2,450 ms) and as fast with thin.
-It is not the unit budgets, the internal definitions or the parts: turning each off by itself does not change it.
+The tinyxml2 benchmark was 4 to 5% slower with `-flto` than the plain build; "A budget for each unit in the merged module" above
+has the reason and the fix.
 
 ## Debug lines of inlined code
 
@@ -423,9 +440,8 @@ is the same with and without `-g` (`tests/pathb-debug/run.sh`), and `tests/profi
   call: what the inliner already does inside one unit.
 - **Whole-program passes.** Nothing removes a result no caller reads, or an object that is only written. Of the internal
   objects left after the passes none is only written in Lua (of 53), and two are in SQLite's module (of 361, 6 stores), so
-  that pass would do nothing there.
-- **Virtual calls with thin.** The step runs in the merge. In thin the target would have to be copied into the calling unit
-  with it (a COMDAT function that only a vtable names may go from its own unit).
+  that pass would do nothing there. The result of 4 of Lua's 389 internal functions with one is read by no call (19 calls),
+  and of about 35 of SQLite's 1,027.
 - **Thin on other back ends and shared objects.** Thin runs where the merge runs. With a linker option it does not
   know, nothing is made internal, as for the merge.
 
