@@ -7963,12 +7963,7 @@ void mrbbc_visibility_singleton(MV *dst, const MV *self, MV *argv, long argc, in
     const MDef *found;
     MDef saved, *d;
     char held[256];
-    if (tag_of(&argv[i]) != MRBBC_SYM && tag_of(&argv[i]) != MRBBC_STR) {
-      char msg[256];
-      const char *type = tag_of(&argv[i]) == MRBBC_CLS && cls_of(&argv[i])->is_module ? "Module" : type_text(&argv[i]);
-      snprintf(msg, sizeof msg, "wrong argument type %s (expected Symbol)", type);
-      mrbbc_raise("TypeError", msg);
-    }
+    if (tag_of(&argv[i]) != MRBBC_SYM && tag_of(&argv[i]) != MRBBC_STR) not_a_name(&argv[i]);
     /* a String names the method as a Symbol does */
     name = tag_of(&argv[i]) == MRBBC_SYM ? sym_static_name(&argv[i]) : persist_name(name_cstr(&argv[i], held, sizeof held));
     found = tag_of(self) == MRBBC_CLS ? find_sdef_chain(cls_of(self), name, &buf) : find_obj_sdef(self, name, &buf);
@@ -8022,12 +8017,7 @@ void mrbbc_visibility(MV *dst, const MV *self, MV *mode, MV *argv, long argc, in
       const MDef *found;
       MDef saved, *d;
       char held[256];
-      if (tag_of(&argv[i]) != MRBBC_SYM && tag_of(&argv[i]) != MRBBC_STR) {
-        char msg[256];
-        const char *type = tag_of(&argv[i]) == MRBBC_CLS && cls_of(&argv[i])->is_module ? "Module" : type_text(&argv[i]);
-        snprintf(msg, sizeof msg, "wrong argument type %s (expected Symbol)", type);
-        mrbbc_raise("TypeError", msg);
-      }
+      if (tag_of(&argv[i]) != MRBBC_SYM && tag_of(&argv[i]) != MRBBC_STR) not_a_name(&argv[i]);
       name = tag_of(&argv[i]) == MRBBC_SYM ? sym_static_name(&argv[i]) : persist_name(name_cstr(&argv[i], held, sizeof held));
       found = find_chain(c, name, &where, &buf);
       if (found == NULL) {
@@ -16854,7 +16844,7 @@ static int kcopy_answers(const char *name) {
 }
 
 static void not_a_name(const MV *v) {
-  /* mruby's TypeError for a method name that is neither a Symbol nor a String */
+  /* the TypeError for a method name that is neither a Symbol nor a String (CRuby's text, and mruby's) */
   Buf b = BUF_INIT;
   char msg[256];
   inspect_value(&b, v);
@@ -20725,6 +20715,7 @@ int mrbbc_send1_dyn(MV *dst, const MV *recv, const MV *name, const MV *arg) {
     mrbbc_str_any(dst, argv, 2, key[0] == 's' ? 0 : 1);
     mrbbc_gc_leave(&f2);
   }
+  else if (strcmp(key, "round") == 0) mrbbc_round(dst, recv, 1, arg);
   else if (strcmp(key, "count") == 0) mrbbc_send1_more(dst, recv, arg, MRBBC_S1_COUNT);
   else if (strcmp(key, "take") == 0) mrbbc_send1_more(dst, recv, arg, MRBBC_S1_TAKE);
   else if (strcmp(key, "any?") == 0) mrbbc_send1_more(dst, recv, arg, MRBBC_S1_ANY_P);
@@ -20948,7 +20939,20 @@ int mrbbc_send_zero_dyn(MV *ret, const MV *recv, const MV *name) {
     code = MRBBC_M_COUNT;
   else if (code < 0 && strcmp(key, "clone") == 0)
     code = MRBBC_M_CLONE;
+  else if (code < 0 && strcmp(key, "frozen?") == 0)
+    code = MRBBC_M_FROZEN;
+  else if (code < 0 && strcmp(key, "object_id") == 0)
+    code = MRBBC_M_OBJECT_ID;
   if (code < 0) {
+    /* round and floor with no argument (an alias of one: `alias r round`) */
+    if (strcmp(key, "round") == 0) {
+      mrbbc_round(ret, recv, 0, recv);
+      return 1;
+    }
+    if (strcmp(key, "floor") == 0) {
+      mrbbc_floor(ret, recv);
+      return 1;
+    }
     /* one? and all? with no block of an Array */
     if (tag_of(recv) == MRBBC_ARY && (strcmp(key, "one?") == 0 || strcmp(key, "all?") == 0)) {
       mrbbc_send_more(ret, recv, recv, 0, key[0] == 'o' ? MRBBC_X_ONE_P : MRBBC_X_ALL_P);
