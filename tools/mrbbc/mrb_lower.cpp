@@ -16975,6 +16975,11 @@ const VargsBody &vargs_body(Shared &sh, const mrb::Irep &body) {
   std::set<unsigned> ok;
   for (unsigned j = 1; j <= req && j <= 14 && j < body.nlocals; ++j) ok.insert(j);
   std::map<std::size_t, VargsBody::Use> uses;
+  // a body the scan gives up on fuses nothing: the passes found so far go, as no slot is declared for them
+  auto none = [&]() -> const VargsBody & {
+    vb.passes.clear();
+    return vb;
+  };
   // between a MOVE t j and its GETIDX: an instruction that leaves t alone and does not jump
   auto passes = [&](const mrb::Insn &m, unsigned t) {
     switch (m.op) {
@@ -17000,9 +17005,9 @@ const VargsBody &vargs_body(Shared &sh, const mrb::Irep &body) {
     if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSEND ||
          in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) &&
         reads_locals.count(sym_at(body, in.args.at(1), in.pc)) != 0)
-      return vb;
+      return none();
     const RegUse u = reg_use(in);
-    if (u.all) return vb;
+    if (u.all) return none();
     // a write of j (the operand A of any instruction but a jump's offset)
     if (!in.args.empty() && in.op != mrb::OP_JMP && in.op != mrb::OP_JMPUW) ok.erase(in.args[0]);
     for (unsigned r : u.def) ok.erase(r);
