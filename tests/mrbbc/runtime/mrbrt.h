@@ -512,7 +512,11 @@ void mrbbc_setiv(const MV *self, const char *name, const MV *v);
 /* The same at a site of the lowered code with an inline cache, ic: a zeroed static cell of MRBBC_IVAR_IC_BYTES the site
  * owns (it holds the ivar list and the node the last lookup found there, while no collection has run since). name is the
  * site's own name string. */
+#if MRBBC_VALUE == 16
+#define MRBBC_IVAR_IC_BYTES 56
+#else
 #define MRBBC_IVAR_IC_BYTES 48
+#endif
 /* IVAR_DIRECT: the class the last mrbbc_ivl_static (or _k) gave its layout takes the family number fam of that layout.
  * _k: the layout was _k's and the program's sites name their variables by symbol table index, as it does. */
 void mrbbc_ivl_family(const MV *cls, int fam);

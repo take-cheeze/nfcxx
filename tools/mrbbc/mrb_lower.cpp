@@ -3225,7 +3225,7 @@ std::string gem_name_table(Shared &sh, const std::string &prefix, const std::vec
 }
 
 // A new inline-cache cell for an instance variable site (mrbbc_getiv_ic, mrbbc_setiv_ic): a zeroed static global of
-// MRBBC_IVAR_IC_BYTES (48) bytes, its operand returned.
+// MRBBC_IVAR_IC_BYTES (48, 56 in the 16-byte layout) bytes, its operand returned.
 // A new inline-cache cell for a send site (mrbbc_find_ic): a zeroed static global of MRBBC_SEND_IC_BYTES (64, 80 in the 16-byte layout) bytes.
 std::string send_ic(Shared &sh) {
   std::string item = "mrbbc_sendic" + std::to_string(sh.ivar_ics++);
@@ -3298,7 +3298,8 @@ void emit_find_ic(Ctx &c, const std::string &id, const std::string &recv, const 
 
 std::string ivar_ic(Shared &sh) {
   std::string item = "mrbbc_ivic" + std::to_string(sh.ivar_ics++);
-  sh.data << "(global \"" << item << "\" (array 48 char) 48 8 (static) (init (zero 0 48)))\n";
+  const char *bytes = g_value_bytes == 16 ? "56" : "48";
+  sh.data << "(global \"" << item << "\" (array " << bytes << " char) " << bytes << " 8 (static) (init (zero 0 " << bytes << ")))\n";
   return "@\"" + item + "\"";
 }
 
