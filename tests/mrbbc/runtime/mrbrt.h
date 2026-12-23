@@ -594,6 +594,7 @@ void mrbbc_hash_lit(MV *dst, MV *tmp, const MV *pairs, long n);
 /* HASHCAT (`**h`): the pairs of a hash set into hash; any other value is a TypeError. mrbbc_kw_flag is the keyword flag of a
  * `**h` call: 1 when the hash has a key, 2 when it is empty. */
 void mrbbc_hash_cat(MV *hash, const MV *src);
+void mrbbc_hash_set_default(const MV *hash, const MV *value);
 /* HASHCAT of a program that defines to_hash: an object with a program to_hash is converted with it (CRuby's `**obj`). */
 void mrbbc_hash_cat_conv(MV *hash, const MV *src);
 long mrbbc_kw_flag(const MV *h);

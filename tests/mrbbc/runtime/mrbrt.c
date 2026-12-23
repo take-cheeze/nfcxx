@@ -6196,6 +6196,9 @@ static void hash_init(const MV *hash, const MV *argv, long argc, long kw) {
   hash_of(hash)->fl.has_dflt = given == 1;
 }
 
+/* Hash#default=, for the CRuby layer (rb_hash_set_ifnone) */
+void mrbbc_hash_set_default(const MV *hash, const MV *value) { hash_init(hash, value, 1, 0); }
+
 void mrbbc_alloc(MV *dst, const MV *cls) {
   MObj *o;
   if (tag_of(cls) != MRBBC_CLS) mrbbc_no_method(cls, "new");

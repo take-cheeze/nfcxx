@@ -263,6 +263,8 @@ ARGV.each do |path|
     names << "#{name}=" if w != '0'
   end
   src.scan(/rb_define_alias\s*\([^,]+,\s*"([^"]+)"/) { names << $1 }
+  # a macro over rb_define_alias (pg's SINGLETON_ALIAS(klass, "new", "old")): its name ends in ALIAS
+  src.scan(/\b[A-Z_]*ALIAS\s*\(\s*\w+\s*,\s*"([^"]+)"/) { names << $1 }
   # an mruby native: its method and alias names (mrb_define_method(M, c, "name", fn, aspec), mrb_define_alias(M, c, "new", "old"))
   src.scan(/\bmrb_define_(?:method|class_method|module_function)\s*\(\s*&?\w+\s*,\s*\w+\s*,\s*"([^"]+)"/) { names << $1 }
   src.scan(/\bmrb_define_alias\s*\(\s*&?\w+\s*,\s*\w+\s*,\s*"([^"]+)"/) { names << $1 }
