@@ -4,7 +4,8 @@
 #include "mrbrt_internal.h"
 
 /* Array#pack and String#unpack: a directive interpreter, as CRuby's for these directives. Integers: C c (8 bits), S s v n (16),
- * L l V N I i (32), Q q J j (64); S s L l I i Q q J j take _ or ! (native size: L and l are then 64 bits) and < or >
+ * L l V N I i (32), Q q J j (64); S s L l I i Q q J j take _ or ! (native size: L and l are then MRBBC_PACK_LONG bytes,
+ * 8 unless the build says 4, a program written for 32-bit Windows as RPG Maker's scripts are) and < or >
  * (little- or big-endian; the default, as for v and V, is the host's little-endian order; n and N are big-endian).
  * U: a UTF-8 code point. Floats: e (32-bit little-endian), E (64-bit little-endian), g G (big-endian), f F (32-bit native),
  * d D (64-bit native). x: a NUL byte (pack) or a skipped byte (unpack). Each takes a count or * (every remaining element, or
@@ -12,6 +13,9 @@
  * H and h: a String of hex digits (high or low nibble first); m: base64. Strings: a (NUL padded), A (space padded; unpack strips trailing spaces and NULs) and Z (NUL padded; unpack stops
  * at the first NUL), whose count is a width in bytes (* the whole String; pack's Z* adds a NUL).
  * @: an absolute offset (pack pads with NULs or cuts the String there; unpack moves there). Other directives (B b M u w, X, P p) are not lowered. */
+#ifndef MRBBC_PACK_LONG
+#define MRBBC_PACK_LONG 8
+#endif
 typedef struct PackDir { char ch; int size, sign, big, flt; long count; int star, str; } PackDir;
 
 /* The next directive of fmt at *pos (0 at the end). */
@@ -55,7 +59,7 @@ static int pack_next(const MStr *fmt, long *pos, PackDir *d) {
     }
     if (m == '<') d->big = 0;
     else if (m == '>') d->big = 1;
-    else if (d->ch == 'L' || d->ch == 'l') d->size = 8;
+    else if (d->ch == 'L' || d->ch == 'l') d->size = MRBBC_PACK_LONG;
   }
   d->count = 1;
   if (i < fmt->len && fmt->p[i] == '*') {

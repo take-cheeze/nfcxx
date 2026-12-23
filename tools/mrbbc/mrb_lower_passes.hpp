@@ -1532,7 +1532,10 @@ void emit_native_call(Ctx &c, const std::string &id, const std::string &ret, con
              : "(eval (call void &\"mrbbc_native_user_call_kw\" " + id + " " + ret + " " + argv + " " + blk + " " + argc + " " +
                    kw + "))";
   if (!g_module_mode) {
-    c.line(call);
+    // (no method found: the runtime ignores the id, so the call is left out)
+    const std::string found = c.fresh();
+    c.line("(let " + found + " bool (le.s int (const int 0) " + id + "))");
+    c.line("(if " + found + " (then " + call + "))");
     return;
   }
   // a module: the runtime's dispatch runs only a number outside the module's own (another module's method, or a native
