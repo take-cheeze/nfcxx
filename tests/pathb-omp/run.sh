@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # OpenMP on Path B (docs/notes/pathb-openmp.md): programs compiled with -fopenmp, their output compared with NAME.out (what g++
-# prints; loops.c's `char` line is by hand: gcc 13 runs no iteration of that loop). Needs the Path B harness and libgomp.
+# prints; loops.c's `char` line is by hand: gcc 13 runs no iteration of that loop; so is scan2.out: gcc 13's program crashes). Needs the Path B harness and libgomp.
 #   tests/pathb-omp/run.sh
 set -u
 cd "$(dirname "$0")/../.." || exit 2
@@ -30,13 +30,16 @@ limit() { while [ "$(jobs -rp | wc -l)" -ge "$(nproc)" ]; do wait -n; done; }
 
 for f in loops.c regions.c atomics.c tasks.c target.c ordered.c taskloop.c cancel.c cxx.cpp \
          classes.cpp captures.cpp byvalue.cpp iterators.cpp reductions.c threadprivate.c threadlocal.cpp samename.cpp dependent.c repeat.cpp \
-         threadobjects.cpp blockops.cpp blockopsc.c memberops.cpp firsttask.cpp implicit.cpp collapse.cpp collapse2.cpp sections.c sections2.cpp; do
+         threadobjects.cpp blockops.cpp blockopsc.c memberops.cpp firsttask.cpp implicit.cpp collapse.cpp collapse2.cpp sections.c sections2.cpp \
+         scan.c scan2.cpp taskred.cpp depend2.c depend3.cpp; do
   for o in 0 2; do limit; one $f "${f%.*}-O$o" ./nfcxx --backend=pathb -O$o -fopenmp & done
 done
 limit; one regions.c nfcc ./nfcc -O2 -fopenmp &
 limit; one cxx.cpp plan ./nfcxx -O2 -fopenmp &
 limit; one classes.cpp classes-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
 limit; one firsttask.cpp firsttask-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
+limit; one scan2.cpp scan2-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
+limit; one taskred.cpp taskred-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
 limit; one sections2.cpp sections2-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
 limit; one captures.cpp captures-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
 limit; one cxx.cpp asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &

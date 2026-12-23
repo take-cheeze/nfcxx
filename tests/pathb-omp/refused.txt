@@ -4,10 +4,12 @@ omp tile sizes(2)|this directive is not supported on Path B
 omp parallel for schedule(static) collapse(2)|collapse
 omp parallel copyin(s)|not threadprivate
 omp parallel reduction(mine : s)|reduction
-omp parallel reduction(task, + : s)|reduction
-omp for reduction(inscan, + : s)|reduction
+omp for reduction(inscan, + : s)|without an `omp scan`
+omp parallel reduction(inscan, + : s)|inscan
+omp scan inclusive(s)|not in a loop with
 omp parallel private(nothere)|is not a variable
-omp task depend(mutexinoutset: s) shared(s)|depend
+omp task depend(iterator(j=0:3), in: a[j]) shared(s)|depend
+omp depobj(s) update(depobj)|update
 omp cancel for|not in a `for` construct
 omp ordered depend(source)|not in a loop with
 omp single copyprivate(s) nowait|nowait

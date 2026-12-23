@@ -554,7 +554,7 @@ static void nfcxx_omp_item_as(const char *clause, const char *op, const char *it
 {
   static const struct { const char *clause, *fns[4]; } needs[] = {
     { "private", { "dflt", "dtor", NULL } }, { "firstprivate", { "copy", "asgn", "dtor", NULL } }, { "lastprivate", { "dflt", "asgn", "dtor", NULL } },
-    { "copyin", { "asgn", NULL } }, { "copyprivate", { "asgn", NULL } }, { "reduction", { "dtor", NULL } }, { "in_reduction", { "dtor", NULL } },
+    { "copyin", { "asgn", NULL } }, { "copyprivate", { "asgn", NULL } }, { "reduction", { "dtor", NULL } }, { "inscan", { "copy", "asgn", "dtor", NULL } }, { "in_reduction", { "dtor", NULL } },
     { NULL, { NULL } } };
   a_type_ptr t;
   an_expr_node_ptr e;
@@ -797,7 +797,7 @@ static void nfcxx_omp_clauses(const char *p, nfcxx_omp_text *line)
     if (nfcxx_omp_in(w, "|private|firstprivate|lastprivate|copyin|copyprivate|reduction|in_reduction|")) {
       if (strstr(w, "reduction") != NULL) {
         q = nfcxx_omp_upto(a, ",:", 0);
-        if (*q == ',' && *nfcxx_omp_upto(a, ":", 0) == ':') { a = q + 1; q = nfcxx_omp_upto(a, ":", 0); }     /* reduction(default, +: ...) */
+        if (*q == ',' && *nfcxx_omp_upto(a, ":", 0) == ':') { if (strcmp(nfcxx_omp_trim(a, q), "inscan") == 0) w = nfcxx_omp_cat("inscan", (char *)NULL); a = q + 1; q = nfcxx_omp_upto(a, ":", 0); }     /* reduction(default, +: ...) */
         if (*q != ':') continue;
         op = nfcxx_omp_key("", nfcxx_omp_trim(a, q));
         a = q + 1;
@@ -823,14 +823,17 @@ static void nfcxx_omp_clauses(const char *p, nfcxx_omp_text *line)
         if (strcmp(k, "monotonic") == 0 || strcmp(k, "nonmonotonic") == 0) { a = q + 1; q = nfcxx_omp_upto(a, ",", 0); }
         if (*q == ',') nfcxx_omp_value("E:", nfcxx_omp_trim(q + 1, b));
       }
+    } else if (strcmp(w, "depobj") == 0) {
+      char *item = nfcxx_omp_trim(a, b);
+      (void)nfcxx_omp_hide(nfcxx_omp_key("A:", item), nfcxx_omp_cat("(void *)&(", item, ")", (char *)NULL));
     } else if (strcmp(w, "depend") == 0) {
       const char *k = a;
-      if (!nfcxx_omp_in(nfcxx_omp_word(&k), "|in|out|inout|") || *(q = nfcxx_omp_upto(a, ":", 0)) != ':') continue;
+      if (!nfcxx_omp_in(nfcxx_omp_word(&k), "|in|out|inout|mutexinoutset|inoutset|depobj|") || *(q = nfcxx_omp_upto(a, ":", 0)) != ':') continue;
       for (q++; q < b; q++) {
         const char *e = nfcxx_omp_upto(q, ",", 0);
         char *item = nfcxx_omp_trim(q, e), *base, *c, *last;
         if (!nfcxx_omp_section(item, &base, &c, &last)) c = item;      /* an array section stands for its first element */
-        if (item[0] != '\0') (void)nfcxx_omp_hide(nfcxx_omp_key("A:", item), nfcxx_omp_cat("(void *)&(", c, ")", (char *)NULL));
+        if (item[0] != '\0' && strcmp(item, "omp_all_memory") != 0) (void)nfcxx_omp_hide(nfcxx_omp_key("A:", item), nfcxx_omp_cat("(void *)&(", c, ")", (char *)NULL));
         q = e;
         if (*q != ',') break;
       }
