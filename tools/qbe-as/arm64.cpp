@@ -2,11 +2,12 @@
 // form a written instruction takes, where there are several, is GNU as's choice.
 #include "qbe-as.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
 uint32_t arm64_reloc(uint8_t type) {
-	static const uint16_t field[] = {283, 282, 280, 279, 274, 275, 277, 278, 284, 285, 286, 299, 311, 312, 549, 550, 551, 541, 542};
+	static const uint16_t field[] = {283, 282, 280, 279, 274, 275, 277, 278, 284, 285, 286, 299, 311, 312, 549, 550, 551, 541, 542, 273};
 	static_assert(sizeof field / sizeof *field == A_LAST - A_FIRST + 1, "one per A_*");
 	if (type >= A_FIRST && type <= A_LAST)
 		return field[type - A_FIRST];
@@ -22,7 +23,7 @@ uint32_t arm64_reloc(uint8_t type) {
 }
 
 bool arm64_field(uint8_t type, int64_t x, uint8_t *p) {
-	int bits = type == A_CALL26 || type == A_JUMP26 ? 26 : type == A_CONDBR19 ? 19 : type == A_TSTBR14 ? 14 : 21;
+	int bits = type == A_CALL26 || type == A_JUMP26 ? 26 : type == A_CONDBR19 || type == A_LIT19 ? 19 : type == A_TSTBR14 ? 14 : 21;
 	uint32_t w = 0;
 	if (type == A_ADR21) {
 		if (x < -(1 << 20) || x >= 1 << 20)
@@ -40,7 +41,7 @@ bool arm64_field(uint8_t type, int64_t x, uint8_t *p) {
 
 namespace {
 
-enum Kind : uint8_t { NONE, W, X, WSP, SP, WZR, XZR, B, H, S, D, Q, VEC, LANE, IMM, FIMM, SYMBOL, SHIFT, MEM, NAME };
+enum Kind : uint8_t { NONE, W, X, WSP, SP, WZR, XZR, B, H, S, D, Q, VEC, LANE, IMM, FIMM, SYMBOL, SHIFT, MEM, NAME, LIST };
 
 struct Op {
 	Kind k = NONE;
@@ -48,7 +49,8 @@ struct Op {
 	uint8_t arr = 0;   // VEC, LANE: size << 1 | Q (a lane: its size << 1)
 	uint8_t shift = 0; // SHIFT: 0-3 lsl lsr asr ror, 8-15 uxtb..sxtx
 	bool amount = false; // SHIFT: with one
-	int64_t v = 0;     // IMM; SHIFT's amount; LANE's index
+	uint8_t many = 0;  // LIST: how many registers
+	int64_t v = 0;     // IMM; SHIFT's amount; LANE's index; LIST's, or -1
 	double f = 0;
 	uint8_t mod = 0;   // SYMBOL: an A_*, or 0
 	Value sym;
@@ -286,6 +288,40 @@ struct Encoder {
 		}
 	}
 
+	void list(Op &x) { // {v0.16b, v1.16b}, {v0.16b-v1.16b}, {v0.b}[1]
+		as.p++;
+		do {
+			Op r;
+			if (!parse_register(as.name(), r) || (r.k != VEC && r.k != LANE) || (x.many && (r.k != x.index || r.arr != x.arr)))
+				bad();
+			if (!x.many) {
+				x.r = r.r;
+				x.arr = r.arr;
+				x.index = r.k;
+			} else if (r.r != (x.r + x.many) % 32)
+				bad();
+			x.many++;
+			if (as.eat('-')) {
+				if (x.many != 1 || !parse_register(as.name(), r) || r.k != x.index || r.arr != x.arr)
+					bad();
+				x.many = (uint8_t)((r.r - x.r + 32) % 32 + 1);
+				break;
+			}
+		} while (as.eat(','));
+		as.expect('}');
+		if (x.many > 4)
+			bad();
+		x.k = LIST;
+		x.v = -1;
+		if (x.index == LANE) {
+			as.expect('[');
+			x.v = as.constant();
+			as.expect(']');
+			if (x.v < 0 || x.v >= 16 >> (x.arr >> 1))
+				refuse("lane out of range");
+		}
+	}
+
 	void operands() {
 		if (as.at_end())
 			return;
@@ -296,6 +332,10 @@ struct Encoder {
 			as.ws();
 			if (*as.p == '[') {
 				memory(x);
+				continue;
+			}
+			if (*as.p == '{') {
+				list(x);
 				continue;
 			}
 			if (at_immediate()) {
@@ -747,6 +787,53 @@ struct Encoder {
 		word((left ? 0x0f005400 : n == "ushr" ? 0x2f000400 : 0x0f000400) | (uint32_t)(o[0].arr & 1) << 30 | i << 16 | rn(o[1]) | rd());
 	}
 
+	// [Xn], as the last operand: its register
+	uint32_t base(const Op &x) {
+		if (x.k != MEM || (x.has_imm && (x.v || x.mod)) || x.index != NONE || x.pre)
+			bad();
+		return rn(x);
+	}
+
+	// ld1 to ld4, st1 to st4 and ld1r to ld4r
+	void structure() {
+		bool load = n[0] == 'l', all = n.size() == 4;
+		int k = n[2] - '0';
+		if (count < 2 || count > 3 || o[0].k != LIST || o[1].k != MEM || o[1].has_imm || o[1].index != NONE || o[1].pre)
+			bad();
+		const Op &l = o[0];
+		if ((k != 1 || all || l.v >= 0) && l.many != k)
+			bad();
+		uint32_t size = l.arr >> 1, w = (uint32_t)load << 22 | rn(o[1]) | l.r;
+		int64_t bytes = (l.v >= 0 || all ? 1 << size : 8 << (l.arr & 1)) * l.many;
+		if (count == 3) {
+			w |= 1u << 23;
+			if (o[2].k == IMM && o[2].v == bytes)
+				w |= 31u << 16;
+			else if (o[2].k == X)
+				w |= rm(o[2]);
+			else
+				bad();
+		}
+		uint32_t r = (uint32_t)(k - 1) & 1, op = (uint32_t)(k - 1) >> 1; // which of the four
+		if (all) {
+			if (l.v >= 0)
+				bad();
+			return word(w | 0x0d00c000 | (uint32_t)(l.arr & 1) << 30 | r << 21 | op << 13 | size << 10);
+		}
+		if (l.v >= 0) {
+			uint32_t i = (uint32_t)l.v << size | (size == 3); // Q:S:size
+			return word(w | 0x0d000000 | (i >> 3 & 1) << 30 | r << 21 | (size == 3 ? 2u : size) << 14 | op << 13 | (i & 7) << 10);
+		}
+		if (k > 1 && l.arr == 6)
+			bad();
+		static const uint32_t opcodes[] = {0, 7, 8, 4, 0}, ones[] = {0, 7, 10, 6, 2};
+		word(w | 0x0c000000 | (uint32_t)(l.arr & 1) << 30 | (k == 1 ? ones[l.many] : opcodes[k]) << 12 | size << 10);
+	}
+
+	bool atomic(); // the exclusive pairs and what .arch_extension lse and crc have
+	bool system();
+	void literal(uint32_t w, int size);
+
 	bool simple(); // the forms tables describe
 	void run();
 };
@@ -844,6 +931,162 @@ bool Encoder::simple() {
 	return true;
 }
 
+bool Encoder::atomic() {
+	static const struct {
+		const char *n;
+		uint32_t w;
+	} rows[] = {{"ldadd", 0x0000}, {"ldclr", 0x1000}, {"ldeor", 0x2000}, {"ldset", 0x3000}, {"ldsmax", 0x4000}, {"ldsmin", 0x5000},
+	            {"ldumax", 0x6000}, {"ldumin", 0x7000}, {"swp", 0x8000}};
+	static const struct {
+		const char *n;
+		uint32_t w;
+	} pairs[] = {{"ldxp", 0x887f0000}, {"ldaxp", 0x887f8000}, {"stxp", 0x88200000}, {"stlxp", 0x88208000}};
+	for (auto &r : pairs)
+		if (n == r.n) {
+			bool store = n[0] == 's';
+			want(3 + store);
+			const Op &a = o[store], &b = o[store + 1], &m = o[store + 2];
+			if (!zr(a) || !zr(b) || wide(a) != wide(b) || (store && (!zr(o[0]) || wide(o[0]))))
+				bad();
+			uint32_t at = base(m);
+			// unpredictable: gas warns, or not
+			if (store ? o[0].r == a.r || o[0].r == b.r || (o[0].r == m.r && m.r != 31) : a.r == b.r)
+				bad();
+			word(r.w | (wide(a) ? 1u << 30 : 0) | (store ? rm(o[0]) : 0) | (uint32_t)b.r << 10 | at | a.r);
+			return true;
+		}
+	if (n.substr(0, 5) == "crc32") {
+		std::string_view s = n.substr(5);
+		bool c = !s.empty() && s[0] == 'c';
+		s.remove_prefix(c);
+		size_t size = s.size() == 1 ? std::string_view("bhwx").find(s[0]) : s.npos;
+		if (size == s.npos)
+			return false;
+		want(3);
+		if (!as.crc || !zr(o[0]) || wide(o[0]) || !zr(o[1]) || wide(o[1]) || !zr(o[2]) || wide(o[2]) != (size == 3))
+			bad();
+		word(0x1ac04000 | (size == 3 ? 1u << 31 : 0) | (uint32_t)c << 12 | (uint32_t)size << 10 | rm(o[2]) | rn(o[1]) | rd());
+		return true;
+	}
+	// NAME{a,l,al}{b,h}
+	std::string_view s = n;
+	uint32_t sized = 2, a = 0, l = 0;
+	auto end = [&](size_t root) { // the suffixes; false: something else
+		s.remove_prefix(root);
+		if (!s.empty() && s[0] == 'a')
+			a = 1, s.remove_prefix(1);
+		if (!s.empty() && s[0] == 'l')
+			l = 1, s.remove_prefix(1);
+		if (s == "b" || s == "h")
+			sized = s == "h", s = {};
+		return s.empty();
+	};
+	auto size = [&](const Op &x) {
+		if (!as.lse || !zr(x) || (sized < 2 && wide(x)))
+			bad();
+		return (sized < 2 ? sized : wide(x) ? 3 : 2) << 30;
+	};
+	if (n.substr(0, 4) == "casp" && end(4) && sized == 2) {
+		want(5);
+		for (int i = 0; i < 4; i++)
+			if (!zr(o[i]) || wide(o[i]) != wide(o[0]) || (i & 1 ? o[i].r != o[i - 1].r + 1 : o[i].r & 1))
+				bad();
+		if (!as.lse)
+			bad();
+		word(0x08207c00 | (wide(o[0]) ? 1u << 30 : 0) | a << 22 | l << 15 | rm(o[0]) | base(o[4]) | o[2].r);
+		return true;
+	}
+	s = n;
+	a = l = 0;
+	if (n.substr(0, 3) == "cas" && end(3)) {
+		want(3);
+		if (!zr(o[1]) || wide(o[0]) != wide(o[1]))
+			bad();
+		word(0x08a07c00 | size(o[0]) | a << 22 | l << 15 | rm(o[0]) | base(o[2]) | o[1].r);
+		return true;
+	}
+	for (auto &r : rows)
+		for (bool store : {false, true}) {
+			std::string root = store ? std::string("st") + (r.n + 2) : r.n;
+			s = n;
+			a = l = 0;
+			sized = 2;
+			if (n.substr(0, root.size()) != root || (store && r.w == 0x8000) || !end(root.size()) || (store && a))
+				continue;
+			want(3 - store);
+			if (!store && (!zr(o[1]) || wide(o[0]) != wide(o[1])))
+				bad();
+			word(0x38200000 | size(o[0]) | a << 23 | l << 22 | r.w | rm(o[0]) | base(o[2 - store]) | (store ? 31 : o[1].r));
+			return true;
+		}
+	return false;
+}
+
+bool Encoder::system() {
+	static const struct {
+		const char *n, *op;
+		uint32_t v; // op1:CRn:CRm:op2
+	} rows[] = {{"dc", "zva", 0x1ba1}, {"dc", "cvac", 0x1bd1}, {"dc", "cvau", 0x1bd9}, {"dc", "civac", 0x1bf1}, {"dc", "ivac", 0x03b1},
+	            {"dc", "isw", 0x03b2}, {"dc", "csw", 0x03d2}, {"dc", "cisw", 0x03f2}, {"ic", "ivau", 0x1ba9}, {"ic", "iallu", 0x03a8}, {"ic", "ialluis", 0x0388}};
+	if (n != "dc" && n != "ic")
+		return false;
+	if (!count || o[0].k != NAME)
+		bad();
+	for (auto &r : rows)
+		if (n == r.n && o[0].name == r.op) {
+			bool address = r.op[1] != 'a';
+			want(1 + address);
+			if (address && (!zr(o[1]) || !wide(o[1])))
+				bad();
+			word(0xd5080000 | r.v << 5 | (address ? o[1].r : 31));
+			return true;
+		}
+	bad();
+}
+
+// ldr Rt, label and ldr Rt, =VALUE
+void Encoder::literal(uint32_t w, int size) {
+	as.ws();
+	if (*as.p != '=')
+		return branch(w | rd(), A_LIT19);
+	as.p++;
+	as.ws();
+	const char *from = as.p;
+	Value v = as.expr();
+	if (v.constant()) { // (to gas, equal values are of one place in the pool if they are signed alike)
+		const char *q = from + (*from == '-');
+		while (q < as.p && in_name(*q))
+			q++;
+		if (q != as.p || !(from[*from == '-'] >= '0' && from[*from == '-'] <= '9'))
+			refuse("literal not supported");
+	} else if (v.sub || size == 4)
+		refuse("literal not supported");
+	if (size > 8)
+		refuse("literal not supported");
+	std::pair<Value, bool> x(v, v.constant() && *from == '-');
+	Asm::LiteralPool *l = nullptr;
+	for (auto &i : as.literal_pools)
+		if (i.sec == as.cur && i.size == size)
+			l = &i;
+	if (!l) {
+		as.literal_pools.push_back({as.cur, size, nullptr, {}});
+		l = &as.literal_pools.back();
+	}
+	if (!l->sym) {
+		as.syms.emplace_back();
+		l->sym = &as.syms.back();
+	}
+	size_t i = 0;
+	while (i < l->values.size() && !(l->values[i].first.c == v.c && l->values[i].first.add == v.add && l->values[i].second == x.second))
+		i++;
+	if (i == l->values.size())
+		l->values.push_back(x);
+	Value at;
+	at.add = l->sym;
+	at.c = (int64_t)i * size;
+	word(w | rd(), at, A_LIT19, true);
+}
+
 void Encoder::run() {
 	// the target of a branch or an adr is an expression, whatever its name
 	int c;
@@ -884,9 +1127,24 @@ void Encoder::run() {
 		}
 		return branch((n == "adr" ? 0x10000000 : 0x90000000) | rd(), type);
 	}
+	if (n == "ldr" || n == "ldrsw") {
+		const char *from = as.p;
+		o[0] = one();
+		as.ws();
+		if (*as.p != '[') {
+			const Op &t = o[0];
+			if (n == "ldrsw" ? !zr(t) || !wide(t) : !zr(t) && (t.k < S || t.k > Q))
+				bad();
+			int size = n == "ldrsw" ? 2 : zr(t) ? 2 + wide(t) : t.k - B;
+			return literal(n == "ldrsw" ? 0x98000000 : (zr(t) ? 0x18000000 : 0x1c000000) | (uint32_t)(size - 2) << 30, 1 << size);
+		}
+		as.p = from;
+	}
 	operands();
-	if (simple())
+	if (simple() || atomic() || system())
 		return;
+	if (n.size() >= 3 && (n.substr(0, 2) == "ld" || n.substr(0, 2) == "st") && n[2] >= '1' && n[2] <= '4' && (n.size() == 3 || (n.size() == 4 && n[0] == 'l' && n[3] == 'r')))
+		return structure();
 	if (count && (o[0].k == VEC || o[0].k == LANE)) {
 		if (vector3() || vector2())
 			return;
@@ -1061,6 +1319,8 @@ void Encoder::run() {
 			uint32_t v;
 			bool read_only;
 		} registers[] = {{"tpidr_el0", 0x1de82, false}, {"tpidrro_el0", 0x1de83, false}, {"cntvct_el0", 0x1df02, true}, {"cntfrq_el0", 0x1df00, false},
+		                 {"midr_el1", 0x1c000, true}, {"ctr_el0", 0x1d801, true}, {"dczid_el0", 0x1d807, true}, {"cntpct_el0", 0x1df01, true},
+		                 {"pmccntr_el0", 0x1dce8, false}, {"daif", 0x1da11, false}, {"currentel", 0x1c212, true},
 		                 {"fpcr", 0x1da20, false}, {"fpsr", 0x1da21, false}, {"nzcv", 0x1da10, false}};
 		want(2);
 		const Op &r = o[is("msr")], &s = o[is("mrs")];
@@ -1069,6 +1329,11 @@ void Encoder::run() {
 		for (auto &x : registers)
 			if (s.name == x.n && !(x.read_only && is("msr")))
 				return word((is("mrs") ? 0xd5300000 : 0xd5100000) | (x.v & 0x7fff) << 5 | r.r);
+		unsigned v[5]; // s3_3_c13_c0_2
+		char end;
+		if (sscanf(std::string(s.name).c_str(), "s%1u_%1u_c%2u_c%2u_%1u%c", v, v + 1, v + 2, v + 3, v + 4, &end) == 5 && (v[0] == 2 || v[0] == 3) &&
+		    v[1] < 8 && v[2] < 16 && v[3] < 16 && v[4] < 8)
+			return word((is("mrs") ? 0xd5200000 : 0xd5000000) | v[0] << 19 | v[1] << 16 | v[2] << 12 | v[3] << 8 | v[4] << 5 | r.r);
 		refuse("system register not supported: " + std::string(s.name));
 	}
 	if (is("ldr") || is("str") || is("ldur") || is("stur")) {
@@ -1081,6 +1346,22 @@ void Encoder::run() {
 		if (t.k < B || t.k > Q)
 			bad();
 		return loadstore(t.k - B, t.k == Q ? 2 + load : load, true, unscaled);
+	}
+	if (is("prfm") || is("prfum")) {
+		static const char *types[] = {"pld", "pli", "pst"};
+		want(2);
+		uint32_t op = 32;
+		if (o[0].k == IMM)
+			op = (uint32_t)imm(o[0], 0, 31);
+		for (uint32_t i = 0; o[0].k == NAME && i < 18; i++)
+			if (o[0].name == types[i / 6] + ("l" + std::to_string(i / 2 % 3 + 1)) + (i % 2 ? "strm" : "keep"))
+				op = i / 6 << 3 | i % 6;
+		if (op == 32)
+			bad();
+		o[0].r = (uint8_t)op;
+		if (o[1].pre)
+			bad();
+		return loadstore(3, 2, false, is("prfum"));
 	}
 	static const struct {
 		const char *n;
@@ -1198,6 +1479,8 @@ void Asm::risc_word(uint32_t v) {
 }
 
 void Asm::arm64_instruction(std::string_view name) {
+	if (sve_instruction(name))
+		return;
 	Encoder e{*this, name, {}, 0};
 	if (name == "sxtb" || name == "sxth" || name == "sxtw" || name == "uxtb" || name == "uxth" || name == "uxtw") {
 		e.operands();
@@ -1210,4 +1493,67 @@ void Asm::arm64_instruction(std::string_view name) {
 		return e.bitfield(sign ? 0 : 2, sign && e.wide(e.o[0]), e.o[0].r, e.o[1].r, 0, name[3] == 'b' ? 7 : word ? 31 : 15);
 	}
 	e.run();
+}
+
+// .ltorg: the values that ldr x0, =5 has asked for in this section, here
+void Asm::ltorg() {
+	for (int size = 4; size <= 8; size *= 2)
+		for (LiteralPool &l : literal_pools) {
+			if (l.sec != cur || l.size != size || !l.sym)
+				continue;
+			if (cur->nobits())
+				refuse("data in a section with no contents");
+			map(cur->exec() ? 'x' : 'd');
+			align_frag((uint64_t)size, 0, 0);
+			map('d');
+			cur->code_base = cur->here();
+			l.sym->sec = cur;
+			l.sym->off = cur->here();
+			l.sym->frag = (uint32_t)cur->frags.size();
+			for (auto &v : l.values)
+				data_value(v.first, size);
+			l.sym = nullptr;
+			l.values.clear();
+		}
+	cur->after_data = true;
+}
+
+void Asm::architecture(bool extension) {
+	ws();
+	auto part = [&]() {
+		const char *q = p;
+		while (in_name(*q) || *q == '-')
+			q++;
+		std::string_view s(p, (size_t)(q - p));
+		p = q;
+		return s;
+	};
+	auto feature = [&](std::string_view s) {
+		bool on = s.substr(0, 2) != "no";
+		if (!on)
+			s.remove_prefix(2);
+		if (s == "lse")
+			lse = on;
+		else if (s == "crc")
+			crc = on;
+		else if (s == "sve")
+			sve = on;
+		else if (!on || (s != "fp" && s != "simd" && s != "crypto" && s != "fp16" && s != "dotprod"))
+			refuse("architecture not supported");
+	};
+	std::string_view s = part();
+	if (extension)
+		return feature(s);
+	if (s == "armv8-a")
+		lse = crc = sve = false;
+	else if (s.size() == 9 && s.substr(0, 6) == "armv8." && s.substr(7) == "-a" && s[6] >= '1' && s[6] <= '9')
+		lse = crc = true, sve = false;
+	else if (s == "armv9-a")
+		lse = crc = sve = true;
+	else
+		refuse("architecture not supported");
+	while (*p == '+') {
+		p++;
+		feature(part());
+	}
 }

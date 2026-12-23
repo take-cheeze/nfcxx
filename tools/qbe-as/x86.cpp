@@ -1,6 +1,6 @@
 // x86-64 and i386 instructions in AT&T syntax (their encodings: x86-encode.h).
 #include "qbe-as.h"
-#include "x86-encode.h"
+#include "x86-avx512.h"
 
 #include <climits>
 #include <cstring>
@@ -11,6 +11,37 @@ namespace {
 
 struct TextEncoder : Encoder<Asm> {
 	using Encoder::Encoder;
+	bool evex = false; // an operand is only of EVEX
+	int rounding = -1;
+
+	void decorations(Op &o) { // {%k1}{z}, {1to8}
+		for (as.ws(); *as.p == '{'; as.ws()) {
+			as.p++;
+			as.ws();
+			if (*as.p == '%') {
+				Op k = reg_operand();
+				if (k.cls != MASK || !k.num || o.mask)
+					refuse("mask register expected");
+				o.mask = k.num;
+			} else {
+				std::string_view w = as.word();
+				if (!w.empty() && w.back() == '}') {
+					w.remove_suffix(1);
+					as.p--;
+				}
+				if (w == "z" && !o.zero)
+					o.zero = true;
+				else if ((w == "1to2" || w == "1to4" || w == "1to8" || w == "1to16") && o.mem() && !o.broadcast)
+					o.broadcast = (uint8_t)(w.size() == 5 ? 16 : w[3] - '0');
+				else
+					refuse("operand not supported: {" + std::string(w));
+			}
+			as.expect('}');
+			evex = true;
+		}
+		if (o.zero && !o.mask)
+			refuse("{z} without a mask");
+	}
 
 	Op reg_operand() {
 		as.p++; // %
@@ -39,6 +70,8 @@ struct TextEncoder : Encoder<Asm> {
 			}
 			refuse("register not supported: %" + std::string(r));
 		}
+		if (o.cls == ZMM || o.cls == MASK || (o.num > 15 && o.cls != ST))
+			evex = true;
 		if (i386 && (o.cls == R64 || o.num > 7 || (o.cls == R8 && o.num > 3 && !o.high)))
 			refuse("register not supported on i386: %" + std::string(r));
 		return o;
@@ -57,9 +90,20 @@ struct TextEncoder : Encoder<Asm> {
 				return false;
 			return true;
 		};
-		if (r[0] == 'x' || r[0] == 'y') {
-			o.cls = r[0] == 'x' ? XMM : YMM;
-			return k >= 4 && r[1] == 'm' && r[2] == 'm' && num(r.substr(3), o.num);
+		if (r[0] == 'x' || r[0] == 'y' || r[0] == 'z') {
+			o.cls = r[0] == 'x' ? XMM : r[0] == 'y' ? YMM : ZMM;
+			if (k < 4 || r[1] != 'm' || r[2] != 'm')
+				return false;
+			if (k == 5 && r[3] >= '1' && r[3] <= '3' && r[4] >= '0' && r[4] <= '9') {
+				o.num = (uint8_t)((r[3] - '0') * 10 + r[4] - '0');
+				return o.num < 32;
+			}
+			return k == 4 && num(r.substr(3), o.num);
+		}
+		if (r[0] == 'k' && k == 2 && r[1] >= '0' && r[1] <= '7') {
+			o.cls = MASK;
+			o.num = (uint8_t)(r[1] - '0');
+			return true;
 		}
 		if (r[0] == 'r' && r[1] >= '0' && r[1] <= '9') {
 			char c = r[k - 1];
@@ -160,12 +204,28 @@ struct TextEncoder : Encoder<Asm> {
 		if (as.at_end())
 			return;
 		do {
-			if (n == 4)
+			if (n == 5)
 				refuse("too many operands");
 			as.ws();
 			bool star = as.eat('*');
 			as.ws();
 			Op &o = ops[n];
+			if (*as.p == '{') {
+				if (n > 1 || (n == 1 && !ops[0].imm()) || rounding >= 0 || star)
+					refuse("operand not supported");
+				as.p++;
+				static const char *names[] = {"rn-sae}", "rd-sae}", "ru-sae}", "rz-sae}", "sae}"};
+				for (int k = 0; k < 5; k++)
+					if (!strncmp(as.p, names[k], strlen(names[k]))) {
+						rounding = k;
+						as.p += strlen(names[k]);
+						break;
+					}
+				if (rounding < 0)
+					refuse("operand not supported");
+				evex = true;
+				continue;
+			}
 			if (*as.p == '$') {
 				as.p++;
 				o = Op();
@@ -176,6 +236,8 @@ struct TextEncoder : Encoder<Asm> {
 			else
 				o = mem_operand();
 			o.star = star;
+			if (o.kind != Op::Imm)
+				decorations(o);
 			n++;
 		} while (as.eat(','));
 	}
@@ -227,8 +289,14 @@ void Asm::instruction(std::string_view name) {
 		if (*p != ' ' && *p != '\t' && !at_end())
 			refuse("instruction not supported: " + std::string(e.name) + *p);
 		auto it = table().t.find(e.name);
-		if (it == table().t.end())
-			refuse("instruction not supported: " + std::string(e.name));
+		if (it == table().t.end()) {
+			if (e.name[0] != 'v' && e.name[0] != 'k')
+				refuse("instruction not supported: " + std::string(e.name));
+			e.operands();
+			if (!vector_instruction(e, e.evex, e.rounding))
+				refuse("instruction not supported: " + std::string(e.name));
+			return;
+		}
 		const Insn &i = it->second;
 		if (i.form == X_PREFIX) {
 			if ((i.flags & ONLY64) && arch == Arch::I386)
@@ -252,6 +320,13 @@ void Asm::instruction(std::string_view name) {
 			continue;
 		}
 		e.operands();
+		const bool half = i.form == X_VSSE && (i.flags & (UNARY | SCALAR)) == (UNARY | SCALAR); // the forms of ymm are in the other table
+		if (e.n > 4 || e.evex || half || (e.n == 3 && i.form == X_VMOV) || (e.n == 2 && e.ops[0].gpr() && i.form == X_VBROADCAST) ||
+		    (e.n == 2 && i.form == X_VMOVD && (e.ops[0].is(R64) || e.ops[1].is(R64)))) {
+			if (!vector_instruction(e, e.evex || e.n > 4, e.rounding))
+				e.bad();
+			return;
+		}
 		e.run(i);
 		return;
 	}

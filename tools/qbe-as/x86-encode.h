@@ -14,7 +14,7 @@
 namespace qbeas::x86 {
 
 
-enum Class : uint8_t { NONE, R8, R16, R32, R64, XMM, YMM, ST };
+enum Class : uint8_t { NONE, R8, R16, R32, R64, XMM, YMM, ZMM, MASK, ST };
 
 struct Op {
 	enum Kind : uint8_t { Reg, Imm, Mem } kind = Reg;
@@ -22,6 +22,9 @@ struct Op {
 	uint8_t num = 0;
 	bool high = false;   // ah, ch, dh, bh
 	bool star = false;   // *%rax, *8(%rax)
+	bool zero = false;   // {z}
+	uint8_t mask = 0;    // {%k1}
+	uint8_t broadcast = 0; // {1to8}
 	Value v;             // immediate or displacement
 	uint8_t rel = 0;     // its @suffix
 	int8_t base = -1, index = -1; // -1: none
@@ -381,7 +384,7 @@ template <class Out> struct Encoder {
 	Out &as;
 	std::string_view name;
 	uint8_t lock = 0, rep = 0;
-	Op ops[4];
+	Op ops[5];
 	int n = 0;
 	const bool i386 = as.i386();
 	const Class address = i386 ? R32 : R64;
@@ -502,7 +505,7 @@ template <class Out> struct Encoder {
 	}
 
 	// ModRM, SIB and displacement. trailing: the size of the immediate that follows.
-	void modrm(int reg, const Op &rm, int trailing, bool rex = false) {
+	void modrm(int reg, const Op &rm, int trailing, bool rex = false, int unit = 1) { // unit: of an 8-bit displacement, in EVEX
 		reg = (reg & 7) << 3;
 		if (rm.kind == Op::Reg) {
 			as.byte(0xc0 | reg | (rm.num & 7));
@@ -528,14 +531,14 @@ template <class Out> struct Encoder {
 		}
 		int base = rm.base & 7, mod = 2;
 		if (rm.v.constant())
-			mod = !rm.v.c && base != 5 ? 0 : rm.v.c >= -128 && rm.v.c <= 127 ? 1 : 2;
+			mod = !rm.v.c && base != 5 ? 0 : rm.v.c % unit == 0 && rm.v.c / unit >= -128 && rm.v.c / unit <= 127 ? 1 : 2;
 		if (rm.index >= 0 || base == 4) {
 			as.byte(mod << 6 | reg | 4);
 			as.byte(scale | index << 3 | base);
 		} else
 			as.byte(mod << 6 | reg | base);
 		if (mod == 1)
-			as.byte((int)rm.v.c);
+			as.byte((int)(rm.v.c / unit));
 		else if (mod == 2)
 			displacement(rm, trailing, rex);
 	}

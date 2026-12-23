@@ -20,12 +20,12 @@ struct Chars {
 	}
 } chars;
 
-bool in_name(char c) { return chars.t[(uint8_t)c] & 1; }
-bool starts_name(char c) { return chars.t[(uint8_t)c] & 2; }
-
 std::string str(std::string_view s) { return std::string(s); }
 
 } // namespace
+
+bool in_name(char c) { return chars.t[(uint8_t)c] & 1; }
+bool starts_name(char c) { return chars.t[(uint8_t)c] & 2; }
 
 // ---- symbols and sections ----
 
@@ -185,7 +185,7 @@ void Asm::ws() {
 			return;
 		}
 		if (p[1] != '*')
-			refuse("unexpected /");
+			return;
 		for (p += 2; !(p[0] == '*' && p[1] == '/'); p++) {
 			if (!*p)
 				refuse("end of file in a comment");
@@ -287,15 +287,15 @@ struct Parser {
 		char c = *as.p;
 		if (c >= '0' && c <= '9')
 			return number();
-		if (c == '-' || c == '~' || c == '+') {
+		if (c == '-' || c == '~' || c == '+' || (c == '!' && as.p[1] != '=')) {
 			as.p++;
 			Value v = term();
 			if (c == '+')
 				return v;
-			if (c == '~') {
+			if (c == '~' || c == '!') {
 				if (!v.constant())
-					refuse("~ of a symbol");
-				v.c = ~v.c;
+					refuse(std::string(1, c) + " of a symbol");
+				v.c = c == '~' ? ~v.c : !v.c;
 				return v;
 			}
 			std::swap(v.add, v.sub);
@@ -304,7 +304,7 @@ struct Parser {
 		}
 		if (c == '(') {
 			as.p++;
-			Value v = sum();
+			Value v = any();
 			as.expect(')');
 			return v;
 		}
@@ -343,6 +343,7 @@ struct Parser {
 		}
 		if (v.add->has_equ && v.add->equ.constant())
 			return v.add->equ;
+		v.add->used = true;
 		return v;
 	}
 
@@ -390,7 +391,7 @@ struct Parser {
 		for (;;) {
 			as.ws();
 			char c = *as.p;
-			if (c == '*' || c == '%')
+			if (c == '*' || c == '%' || c == '/')
 				as.p++;
 			else if ((c == '<' || c == '>') && as.p[1] == c)
 				as.p += 2;
@@ -405,6 +406,10 @@ struct Parser {
 				if (b.c <= 0)
 					refuse("remainder by zero or less");
 				a.c %= b.c;
+			} else if (c == '/') {
+				if (b.c <= 0)
+					refuse("division by zero or less");
+				a.c /= b.c;
 			} else if (b.c < 0 || b.c > 63)
 				refuse("bad shift count");
 			else
@@ -417,7 +422,7 @@ struct Parser {
 		for (;;) {
 			as.ws();
 			char c = *as.p;
-			if (c != '|' && c != '&' && c != '^')
+			if ((c != '|' && c != '&' && c != '^') || (c != '^' && as.p[1] == c))
 				return a;
 			as.p++;
 			Value b = product();
@@ -452,13 +457,61 @@ struct Parser {
 			if (b.sub)
 				a.sub = b.sub;
 			a.c = (int64_t)((uint64_t)a.c + (uint64_t)b.c);
+			if (a.add && a.sub && !code_moves && fixed(a.add) && fixed(a.sub) && a.add->sec == a.sub->sec && a.add->frag == a.sub->frag) {
+				a.c += (int64_t)(a.add->off - a.sub->off);
+				a.add = a.sub = nullptr;
+			}
 		}
 	}
+
+	bool fixed(const Sym *s) const { return s->sec && !s->has_equ && s->frag <= s->sec->frags.size(); }
+
+	Value comparison() {
+		Value a = sum();
+		for (;;) {
+			as.ws();
+			const char c = *as.p, d = as.p[1];
+			enum { EQ, NE, LT, LE, GT, GE } op;
+			if ((c == '=' && d == '='))
+				op = EQ;
+			else if ((c == '!' && d == '=') || (c == '<' && d == '>'))
+				op = NE;
+			else if (c == '<')
+				op = d == '=' ? LE : LT;
+			else if (c == '>')
+				op = d == '=' ? GE : GT;
+			else
+				return a;
+			as.p += op == LT || op == GT ? 1 : 2;
+			Value b = sum();
+			if (!a.constant() || !b.constant())
+				refuse("operator on a symbol");
+			bool r = op == EQ ? a.c == b.c : op == NE ? a.c != b.c : op == LT ? a.c < b.c : op == LE ? a.c <= b.c : op == GT ? a.c > b.c : a.c >= b.c;
+			a.c = r ? -1 : 0;
+		}
+	}
+
+	Value both(bool either) { // && and, below it, ||
+		Value a = either ? both(false) : comparison();
+		const char c = either ? '|' : '&';
+		for (;;) {
+			as.ws();
+			if (*as.p != c || as.p[1] != c)
+				return a;
+			as.p += 2;
+			Value b = either ? both(false) : comparison();
+			if (!a.constant() || !b.constant())
+				refuse("operator on a symbol");
+			a.c = either ? a.c || b.c : a.c && b.c;
+		}
+	}
+
+	Value any() { return both(true); }
 };
 
 } // namespace
 
-Value Asm::expr(uint8_t *rel) { return Parser{*this, rel}.sum(); }
+Value Asm::expr(uint8_t *rel) { return Parser{*this, rel}.any(); }
 
 int64_t Asm::constant() {
 	Value v = expr();
@@ -585,7 +638,7 @@ namespace {
 enum Dir {
 	D_TEXT, D_DATA, D_BSS, D_SECTION, D_PUSH, D_POP, D_PREVIOUS, D_GLOBL, D_WEAK, D_HIDDEN, D_PROTECTED, D_INTERNAL,
 	D_LOCAL, D_TYPE, D_SIZE, D_SET, D_COMM, D_1, D_2, D_4, D_8, D_ASCII, D_ASCIZ, D_FILL, D_ZERO, D_BALIGN, D_P2ALIGN,
-	D_ULEB, D_SLEB, D_FILE, D_LOC, D_NOTHING, D_INST, D_ARCH,
+	D_ULEB, D_SLEB, D_FILE, D_LOC, D_NOTHING, D_INST, D_ARCH, D_LTORG,
 };
 
 const std::unordered_map<std::string_view, Dir> directives = {
@@ -597,15 +650,16 @@ const std::unordered_map<std::string_view, Dir> directives = {
 	{".4byte", D_4}, {".quad", D_8}, {".8byte", D_8}, {".ascii", D_ASCII}, {".asciz", D_ASCIZ}, {".string", D_ASCIZ},
 	{".fill", D_FILL}, {".zero", D_ZERO}, {".skip", D_ZERO}, {".space", D_ZERO}, {".balign", D_BALIGN},
 	{".align", D_BALIGN}, {".p2align", D_P2ALIGN}, {".uleb128", D_ULEB}, {".sleb128", D_SLEB}, {".file", D_FILE},
-	{".loc", D_LOC}, {".code64", D_NOTHING}, {".xword", D_8}, {".dword", D_8}, {".inst", D_INST}, {".arch", D_ARCH},
+	{".loc", D_LOC}, {".code64", D_NOTHING}, {".xword", D_8}, {".dword", D_8}, {".inst", D_INST}, {".arch", D_ARCH}, {".arch_extension", D_ARCH},
+	{".ltorg", D_LTORG}, {".pool", D_LTORG},
 };
 
 } // namespace
 
 void Asm::assign(Sym *s) {
 	Value v = expr();
-	if (s->sec || s->has_equ || s->common)
-		refuse("symbol defined twice: " + str(s->name));
+	if (s->sec || s->common || (s->has_equ && (s->used || !v.constant())))
+		refuse("symbol defined twice: " + str(s->name)); // (or GNU as gives earlier uses the earlier value)
 	s->equ = v;
 	s->has_equ = true;
 }
@@ -614,6 +668,8 @@ void Asm::directive(std::string_view d) {
 	if (d.substr(0, 5) == ".cfi_")
 		return cfi_directive(d);
 	auto it = directives.find(d);
+	if (it == directives.end() && macro_directive(d))
+		return;
 	if (it == directives.end())
 		refuse("directive not supported: " + str(d));
 	Dir what = it->second;
@@ -630,9 +686,9 @@ void Asm::directive(std::string_view d) {
 			map('d');
 		if (arch == Arch::ARM64 && d == ".half")
 			refuse("directive not supported: " + str(d));
-		if (arch == Arch::RISCV64 && (what == D_INST || what == D_ARCH || d == ".xword"))
+		if (arch == Arch::RISCV64 && (what == D_INST || what == D_ARCH || what == D_LTORG || d == ".xword"))
 			refuse("directive not supported: " + str(d));
-	} else if (d == ".half" || (what == D_NOTHING && arch != Arch::X86_64) || what == D_INST || what == D_ARCH || d == ".xword" || d == ".dword")
+	} else if (d == ".half" || (what == D_NOTHING && arch != Arch::X86_64) || what == D_INST || what == D_ARCH || what == D_LTORG || d == ".xword" || d == ".dword")
 		refuse("directive not supported: " + str(d));
 	auto symbol = [&]() {
 		std::string_view n = name();
@@ -873,11 +929,9 @@ void Asm::directive(std::string_view d) {
 		} while (eat(','));
 		break;
 	case D_ARCH:
-		ws();
-		if (name() != "armv8" || *p != '-' || *++p != 'a')
-			refuse(".arch not supported");
-		p++;
+		architecture(d.size() > 5);
 		break;
+	case D_LTORG: ltorg(); break;
 	case D_FILE: file_directive(); break;
 	case D_LOC: loc_directive(); break;
 	case D_NOTHING: break;
@@ -897,12 +951,14 @@ void Asm::run(const char *src) {
 		ws();
 		char c = *p;
 		if (c == '\n') {
-			line++;
+			line += inputs.empty();
+			after_label = false;
 			p++;
 			continue;
 		}
 		if (c == ';') {
 			p++;
+			after_label = false;
 			continue;
 		}
 		if (c == '#') {
@@ -910,14 +966,30 @@ void Asm::run(const char *src) {
 				p++;
 			continue;
 		}
-		if (!c)
-			break;
+		if (!c) {
+			if (conditionals.size() > (inputs.empty() ? 0 : inputs.back().conditionals))
+				refuse("missing .endif");
+			if (inputs.empty())
+				break;
+			leave();
+			continue;
+		}
+		if (skipping()) {
+			std::string_view n = c == '.' ? name() : std::string_view();
+			if (skip_statement(n))
+				continue;
+			directive(n);
+			if (!at_end())
+				refuse("junk at the end of the statement: " + str(word()));
+			continue;
+		}
 		if (c >= '0' && c <= '9') { // 1:
 			char *end;
 			int64_t n = strtoll(p, &end, 10);
 			if (*end != ':')
 				refuse("statement expected");
 			p = end + 1;
+			after_label = true;
 			auto &d = numbered[n];
 			if (d.second) {
 				label(d.second);
@@ -937,6 +1009,7 @@ void Asm::run(const char *src) {
 			refuse("statement expected");
 		if (*p == ':') {
 			p++;
+			after_label = true;
 			label(sym(n));
 			continue;
 		}
@@ -945,8 +1018,13 @@ void Asm::run(const char *src) {
 			assign(sym(n));
 		} else if (quoted)
 			refuse("statement expected");
-		else if (n[0] == '.')
+		else if (n[0] == '.') {
+			size_t depth = inputs.size();
 			directive(n);
+			if (inputs.size() > depth)
+				continue;
+		} else if (!macros.empty() && macro_call(n))
+			continue;
 		else if (arch == Arch::ARM64)
 			arm64_instruction(n);
 		else if (arch == Arch::RISCV64)
@@ -989,6 +1067,10 @@ bool Asm::assemble(const std::string &src, std::string &out) {
 			refuse("a NUL byte in the source");
 		run(src.c_str());
 		place_local_commons();
+		for (const LiteralPool &l : literal_pools) {
+			cur = l.sec;
+			ltorg();
+		}
 		finish();
 		out = write();
 		return true;

@@ -35,6 +35,17 @@ refuses() { # ARCH, sources on stdin: what is not certain is refused with status
   done
   echo "ok $1 refusals: $refused sources"
 }
+lines() { # KIND AS [--subset]: random statements, right and wrong
+  local out
+  [ -x "$work/lines" ] || "${CXX:-g++}" -std=c++20 -O1 -Wall tests/qbe-as/lines.cpp $(ls tools/qbe-as/*.cpp | grep -v '/main\.cpp$\|/lib\.cpp$') -o "$work/lines" || { fail=1; return; }
+  if out=$(tests/qbe-as/lines.rb "$1" "$2" "$bin" "$work/lines" "$seed" $((n * 100)) ${3-}); then echo "ok $1 statements: $(tail -n 1 <<< "$out")"
+  else echo "FAIL $1 statements"; head -n 20 <<< "$out"; fail=1; fi
+}
+macros() { # ARCH: random programs of macros and conditionals; what they are made of varies, so a refusal is no failure
+  tests/qbe-as/macros.rb "$work/macros" $((n / 2)) "$seed"
+  check "$1 random macros" --arch="$1" --allow-refused "$work"/macros/*.s
+  rm -r "$work/macros"
+}
 n=${QBE_AS_FUZZ:-1000}; seed=${QBE_AS_SEED:-1}
 fuzz() { # ARCH: random sources in $work/fuzz-ARCH
   seq 0 $((jobs - 1)) | xargs -P "$jobs" -I{} sh -c "scripts/qbe-as-fuzz.rb --arch=$1 '$work/fuzz-$1/{}' $(((n + jobs - 1) / jobs)) \$(($seed * 1000 + {}))"
@@ -134,7 +145,9 @@ export function w $main() {
 }
 Q
 arm64_tests() {
-  check "arm64 cases" --arch=arm64 tests/qbe-as/cases-arm64/*.s
+  check "arm64 cases" --arch=arm64 tests/qbe-as/cases-arm64/*.s tests/qbe-as/cases-any/*.s
+  lines atomics "${cross}as"
+  lines sve "${cross}as" --subset
   fuzz arm64
   check "arm64 random sources" --arch=arm64 "$work"/fuzz-arm64/*/*.s
   refuses arm64 <<'L'
@@ -145,11 +158,16 @@ arm64_tests() {
 \tadd x0, x0, foo
 \tand x0, x1, #5
 \tldr x0, [x1, #-257]
-\tldr x0, =5
+\tldr x0, =1.5
+\tldr x0, =a-b
+\tldr q0, =5
 \tldp x29, x30, [sp], 512
 \tldr w0, [x1, x2, lsl #3]
 \tmovk w0, 1, lsl 32
 \tldadd w0, w1, [x2]
+\tcrc32b w0, w1, w2
+\tadd z0.b, z1.b, z2.b
+\t.arch armv8.1-a\n\tldadd x0, w1, [x2]
 \tadrp x0, :lo12:foo
 \tadd x0, x0, #:foo:bar
 \tb 1f
@@ -157,7 +175,7 @@ arm64_tests() {
 \tnop # not a comment
 \t.byte 1\n\tnop
 \t.byte 1\n\t.balign 8\n\tnop
-\t.arch armv8.1-a
+\t.arch armv7-a
 \tmovl %eax, %ecx
 $x:\tnop
 f:\t.cfi_startproc\n\t.cfi_offset r0, 8\n\t.cfi_endproc
@@ -183,7 +201,8 @@ L
   check "arm64 driver" --arch=arm64 "$work"/a64cc/*.s
 }
 i386_tests() {
-  check "i386 cases" --arch=i386 tests/qbe-as/cases-i386/*.s
+  check "i386 cases" --arch=i386 tests/qbe-as/cases-i386/*.s tests/qbe-as/cases-any/*.s
+  lines avx512-i386 as
   fuzz i386
   check "i386 random sources" --arch=i386 "$work"/fuzz-i386/*/*.s
   refuses i386 <<'L'
@@ -238,7 +257,7 @@ compressed() { # every mnemonic that may have a compressed form, with registers 
     puts "nop", "ret", "ebreak"'
 }
 riscv64_tests() {
-  check "riscv64 cases" --arch=riscv64 tests/qbe-as/cases-riscv64/*.s
+  check "riscv64 cases" --arch=riscv64 tests/qbe-as/cases-riscv64/*.s tests/qbe-as/cases-any/*.s
   check "riscv64 cases without compressed instructions" --arch=riscv64 --as-opt=-mno-relax --allow-refused tests/qbe-as/cases-riscv64/*.s
   fuzz riscv64
   check "riscv64 random sources" --arch=riscv64 "$work"/fuzz-riscv64/*/*.s
@@ -302,16 +321,27 @@ L
     ${c}gcc "$work/rvd.o" -o "$work/rvd" && [ "$($run "$work/rvd")" = "6765 3" ] || ok=0
   [ $ok = 1 ] && echo "ok riscv64 driver" || { echo "FAIL riscv64 driver"; fail=1; }
 }
-[ $arm64 = 1 ] && arm64_tests || echo "qbe-as: no GNU as for arm64: that part is skipped"
-[ $riscv64 = 1 ] && riscv64_tests || echo "qbe-as: no GNU as for riscv64: that part is skipped"
+part() { # NAME: its tests, beside the others, in a directory of their own
+  mkdir "$work/$1"; cp "$work/p.ssa" "$work/$1/"
+  (work=$work/$1; "$1_tests"; exit $fail) > "$work/$1.log" 2>&1 & parts+=("$1:$!")
+}
+parts=()
+[ $arm64 = 1 ] && part arm64 || echo "qbe-as: no GNU as for arm64: that part is skipped"
+[ $riscv64 = 1 ] && part riscv64 || echo "qbe-as: no GNU as for riscv64: that part is skipped"
+[ $x86 = 1 ] && part i386
+for i in "${parts[@]}"; do
+  wait "${i#*:}" || fail=1
+  cat "$work/${i%:*}.log"
+done
 if [ $x86 = 0 ]; then
   library tests/qbe-as/cases-arm64/*.s
   [ $fail = 0 ] && echo "qbe-as: ok"
   exit $fail
 fi
-i386_tests
 
-check cases tests/qbe-as/cases/*.s
+check cases tests/qbe-as/cases/*.s tests/qbe-as/cases-any/*.s
+lines avx512 as
+macros x86_64
 check "without relaxed GOT relocations" --as-opt=-mrelax-relocations=no tests/qbe-as/cases/*.s
 check "--noexecstack" --as-opt=--noexecstack tests/qbe-as/cases/*.s
 mkdir "$work/nops" "$work/pathb"
@@ -324,7 +354,26 @@ refuses x86_64 <<'L'
 \troundss $-128, %xmm7, %xmm7
 \tshldq $-1, %r10, %r15
 \tint $-1
-\t.macro foo\n\tnop\n\t.endm
+\t.macro foo\n\tnop
+\t.macro foo\n\tnop\n\t.endm\n\tfoo 1
+\t.macro foo a\n\tnop\n\t.endm\n\tfoo 1 + 2
+\t.macro foo a:req\n\tnop\n\t.endm\n\tfoo
+\t.macro foo\n\tfoo\n\t.endm\n\tfoo
+\t.rept 2\n\tnop
+\t.endm
+\t.exitm
+\t.altmacro
+\t.if 1\n\tnop
+\t.if foo\n\t.endif
+\t.else
+\t.endif
+\t.if 0\n\t.else\n\t.else\n\t.endif
+\t.error \"x\"
+\t.set x, y\n\t.set x, z
+\tvaddps %xmm1, %xmm2, %xmm3{%k0}
+\tvaddps %xmm1, %xmm2, %xmm3{z}
+\tvaddps (%rax){1to8}, %xmm2, %xmm3
+\tvaddps {rn-sae}, %ymm1, %ymm2, %ymm3
 \tfrobnicate %eax
 \tmovl %rax, %ecx
 \tmovl $1, (%rax,%rsp)
@@ -337,7 +386,6 @@ refuses x86_64 <<'L'
 f:\t.cfi_startproc
 a:\na:
 \t.ascii "abc
-\t.if 1\n\t.endif
 \tnop junk, , 
 \tjmp+ x
 \t.quad
@@ -368,7 +416,7 @@ if [ -x build/qbe/qbe ] && [ -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ]; t
 
   # the driver: the objects are the same with both assemblers, also for a file that falls back
   program
-  printf 'int f(int x) { __asm__(".macro foo\\nnop\\n.endm\\nfoo"); return x + 1; }\n' > "$work/m.cc"
+  printf 'int f(int x) { __asm__(".altmacro\\n.macro foo\\nnop\\n.endm\\nfoo"); return x + 1; }\n' > "$work/m.cc"
   for t in a m; do
     for as in gas qbe-as ""; do
       NFCXX_PATHB_AS=$as scripts/pathb-cc.rb -c "$work/$t.cc" -o "$work/$t.$as.o" || { echo "FAIL $t with NFCXX_PATHB_AS=$as"; fail=1; }

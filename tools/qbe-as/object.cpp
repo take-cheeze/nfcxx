@@ -395,7 +395,7 @@ static void apply(Asm &as, Section &s, uint64_t at, Value v, int size, uint8_t t
 	bool here = t->sec == &s && !forced;
 	bool arm64 = as.arch == Arch::ARM64;
 	switch (type) {
-	case A_CALL26: case A_JUMP26: case A_CONDBR19: case A_TSTBR14: case A_ADR21:
+	case A_CALL26: case A_JUMP26: case A_CONDBR19: case A_TSTBR14: case A_ADR21: case A_LIT19:
 		if (here && !t->global) {
 			if (!arm64_field(type, (int64_t)as.addr(t) + v.c - (int64_t)at, &s.out[at]))
 				refuse("branch out of range");

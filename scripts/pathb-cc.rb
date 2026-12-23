@@ -50,7 +50,7 @@ def csky_assembler(prefix)
 end
 
 # The parts of tools/qbe-as (a list: the compiled helper has no Dir.glob)
-QBE_AS_SOURCES = %w[base.h qbe-as.h x86-encode.h main.cpp parse.cpp x86.cpp arm64.cpp riscv64.cpp object.cpp dwarf.cpp].freeze
+QBE_AS_SOURCES = %w[base.h qbe-as.h x86-encode.h x86-avx512.h main.cpp parse.cpp macro.cpp x86.cpp arm64.cpp sve.cpp riscv64.cpp object.cpp dwarf.cpp].freeze
 
 # The path of tools/qbe-as's executable, built first when a source is newer, or nil when it cannot be had (no C++ compiler, a
 # tree that cannot be written). A failed build is not tried again until a source changes (build/qbe-as/qbe-as.failed). It is always

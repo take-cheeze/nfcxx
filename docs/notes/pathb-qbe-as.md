@@ -59,13 +59,18 @@ part of its layout). `lib/ast/nfcast_jit.cpp` is the user. The other architectur
 - Another status is an error (1: a file cannot be read or written).
 
 It takes the general instructions, SSE to SSE4.1 as QBE and Path B use them, some AVX and AVX2, basic x87, TLS and GOT
-relocations, COMDAT groups, `.cfi_*` and `.loc`. Not: macros, `.if`, expressions of symbols other than a difference, AVX-512,
-code for other modes, and forms GNU as takes only with a warning or a guess (no operand size, an immediate it shortens).
+relocations, COMDAT groups, `.cfi_*` and `.loc`, and AVX-512 (F, BW, DQ, VL, CD, VBMI, IFMA, VNNI, BITALG and FMA; `x86-avx512.h`, a table
+written by hand). Not: expressions of symbols other than a difference, code for other modes, and forms GNU as takes only with a warning
+or a guess (no operand size, an immediate it shortens).
+
+On every architecture it takes `.macro`, `.rept`, `.irp`, `.irpc`, `.exitm`, `.purgem` and the `.if` family (`macro.cpp`). Not: `.altmacro`,
+`.error`, `.ifeqs`, a `'` or a name with a dot in a macro, blanks beside an operator in a macro's argument, and `.exitm` in a `.rept`.
 
 For arm64 it takes the general ARMv8-A instructions, scalar floating point, the Advanced SIMD QBE writes (and a little more), the
-exclusive and acquire/release accesses, and the `:lo12:`, `:got:`, `:got_lo12:`, `:tprel_*:` and `:gottprel*:` operands. Not: literal
-pools (`ldr x0, =5`), symbols as immediates, later architectures (LSE, SVE), LEB128 in code, and alignment after data that is not
-a multiple of 4 bytes.
+exclusive and acquire/release accesses, and the `:lo12:`, `:got:`, `:got_lo12:`, `:tprel_*:` and `:gottprel*:` operands, literal pools (`ldr x0, =5`, `.ltorg`), and
+after a `.arch` or `.arch_extension` that has them LSE, CRC32 and the common SVE instructions (`sve.cpp`: arithmetic, comparisons, reductions,
+permutations, `while*`, counts, contiguous loads and stores). Not: gathers, scatters, structure loads and logical immediates of SVE, SVE2,
+SME, symbols as immediates, LEB128 in code, and alignment after data that is not a multiple of 4 bytes.
 
 On i386 it takes the same instructions less those of 64-bit mode. Not: the GOT and thread-local operands (QBE's `i386` writes
 none), 16-bit code.
@@ -116,6 +121,6 @@ either; not starting the `cc` driver saves another 1.5 ms.
 
 `tests/qbe-as/run.sh` compares objects with GNU as's (for arm64 and riscv64: `aarch64-linux-gnu-as` and `riscv64-linux-gnu-as` on another host) for its cases, every padding length, random sources, QBE's tests and Path
 B's output, checks what must be refused, the library (`lib.c`, 8 threads), the encoder without text (`encode.cpp`: every mnemonic with random
-operands) and when the driver uses and builds it, and runs programs built with it (the arm64 and riscv64 ones under
+operands), random statements of AVX-512, LSE and SVE, right and wrong (`lines.rb`: it must take what GNU as takes, less some of SVE), random macros (`macros.rb`) and when the driver uses and builds it, and runs programs built with it (the arm64 and riscv64 ones under
 qemu-user). `scripts/qbe-as-check.rb FILE.s...` compares the two
 assemblers on any source; `scripts/qbe-as-fuzz.rb DIR [COUNT] [SEED]` writes random ones. Both take `--arch=`.

@@ -23,6 +23,9 @@ constexpr Arch HOST_ARCH = Arch::X86_64;
 using namespace qbeas;
 struct Section;
 
+bool in_name(char c);
+bool starts_name(char c);
+
 
 struct qbeas::Sym {
 	std::string_view name; // empty: a position the assembler marked itself
@@ -35,6 +38,7 @@ struct qbeas::Sym {
 	uint8_t type = 0, visibility = 0;
 	bool has_equ = false, has_size = false, abs = false, resolving = false;
 	bool global = false, weak = false, local = false, unique = false, common = false;
+	bool used = false;    // an expression names it, not its value
 	bool mapping = false; // $x, $d
 	bool section_sym = false, in_reloc = false, tls = false;
 	uint64_t common_size = 0, common_align = 0;
@@ -127,6 +131,22 @@ struct LineEntry {
 	unsigned file, line, column, isa, discriminator, flags;
 };
 
+struct Macro {
+	enum Kind : uint8_t { OPTIONAL, REQUIRED, VARARG };
+	struct Formal {
+		std::string name, def, actual;
+		Kind kind = OPTIONAL;
+	};
+	std::string name, body;
+	std::vector<Formal> formals;
+};
+
+struct Conditional {
+	bool dead;  // nothing more of it counts
+	bool skip;
+	bool other; // past its .else
+};
+
 struct Asm {
 	// options
 	Arch arch = HOST_ARCH;
@@ -171,6 +191,28 @@ struct Asm {
 	std::vector<std::pair<Section *, std::vector<LineEntry>>> lines;
 	bool loc_pending = false;
 	LineEntry loc = {nullptr, 1, 1, 0, 0, 0, 1};
+
+	struct Input { // where the text of a macro began
+		const char *p;
+		size_t conditionals;
+		bool macro;
+	};
+	std::vector<Input> inputs;
+	std::vector<Conditional> conditionals;
+	std::unordered_map<std::string, Macro> macros;
+	unsigned macro_number = 0;
+	size_t expanded = 0;
+	bool after_label = false; // in the same statement
+
+	// macro.cpp
+	bool skipping() const { return !conditionals.empty() && conditionals.back().skip; }
+	std::string rest();
+	std::string body(bool macro);
+	void enter(std::string text, bool macro);
+	void leave();
+	bool macro_call(std::string_view n);
+	bool macro_directive(std::string_view d);
+	bool skip_statement(std::string_view n);
 
 	// parse.cpp
 	// The object of SRC, whose text must outlive the call. False: refused, with the reason in out.
@@ -224,7 +266,18 @@ struct Asm {
 	size_t place() const { return cur->data.size(); }
 
 	// arm64.cpp
+	struct LiteralPool { // ldr x0, =5
+		Section *sec;
+		int size;
+		Sym *sym; // null: empty
+		std::vector<std::pair<Value, bool>> values; // with: written with a sign
+	};
+	std::vector<LiteralPool> literal_pools;
+	bool lse = false, crc = false, sve = false; // what .arch and .arch_extension say
+	void ltorg();
+	void architecture(bool extension);
 	void arm64_instruction(std::string_view name);
+	bool sve_instruction(std::string_view name); // sve.cpp
 	void risc_place();           // the place of an instruction, here
 	void risc_word(uint32_t v);  // an instruction
 	void map(char state);        // a mapping symbol here, when the kind of contents changes
