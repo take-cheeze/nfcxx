@@ -174,7 +174,7 @@ struct DateParser {
       }
       if (eat('Z')) {
       } else if (i < s.size() && (s[i] == '+' || s[i] == '-')) {
-        double sg = s[i++] == '-' ? -1 : 1, h, m;
+        double sg = s[i++] == '-' ? -1 : 1, h = 0, m = 0;
         if (!digits(2, h) || !eat(':') || !digits(2, m)) return false;
         off = sg * (h * 60 + m) * 60000;
       }
