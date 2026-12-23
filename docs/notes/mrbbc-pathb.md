@@ -4677,6 +4677,21 @@ do an alias of the name, a native of it, a run-time definition, another object's
 arguments or result another rule keeps out of their registers. `tests/mrbbc/lower/core_first.rb` has the static path and
 `core_first_shadow.rb` a subclass of Array, a reopened String, a module included in Hash and a top-level def.
 
+TOP_DIRECT (`--no-top-direct` turns it off): a self call of a top-level def binds direct, as a class's own methods do
+under `direct_static_prepare`. A top-level def is Object's, so a lookup from any self finds whatever precedes Object on
+that self's chain first, and the rule holds when nothing can: the name has that one definition in the whole program (no
+class, module, singleton or block defines it, no accessor or Struct member, alias, run-time definition or native has
+it), it is no builtin's name (no core class's method answers it for a core self), no class descends from BasicObject
+alone, every class's chain is known, and the proof of `direct_static_prepare` holds. The caller is a method or a
+method's block. The top-level code's own calls keep their lookup, since a def may not have run yet while the program
+loads; a method is taken to run after the defs have (as a constant read in a method is). `tests/mrbbc/lower/top_direct.rb`
+has the static path, `top_direct_shadow.rb` a class and a module singleton with the name, and
+`top_direct_basic_object.rb` a class under BasicObject.
+
+CALL_INLINE takes two more forms in a callee, which the helpers of s-expression code are made of: ISA_INLINE's pair (the
+core constant and the `is_a?` or `kind_of?` after it; the test is inline and any other receiver calls the runtime, with
+the site's unwind check), and the returns of nil, true, false and self (`return nil unless ...`).
+
 ISA_INLINE (`--no-isa-inline` turns it off): `x.is_a?(Array)`, `x.kind_of?(String)` and `x.is_a?(Hash)`, where the
 argument is the `GETCONST` just before the send and resolves to the core class (no definition of the name the read could
 see), in a closed program with a word layout as wide as a pointer. The lowered code reads the receiver's word and, for a

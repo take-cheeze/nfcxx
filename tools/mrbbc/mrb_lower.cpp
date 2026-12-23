@@ -1020,6 +1020,7 @@ bool g_no_flt_inline = false;
 bool g_isa_inline = true;   // ISA_INLINE (emit_isa_core)
 bool g_core_consts = true;  // CORE_CONSTS (closed_const_prepare)
 bool g_core_first = true;   // CORE_FIRST (core_first_send)
+bool g_top_direct = true;   // TOP_DIRECT (top_direct_target)
 // ENTER_INLINE (root_frame): a word-layout method with only required parameters binds its common call in its prologue.
 bool g_enter_inline = true;
 // SEND_IC_INLINE (emit_find_ic): a send site takes its inline cache's hit in place
@@ -9601,11 +9602,58 @@ int self_uniform_method_on(const Shared &sh, const std::string &caller_scope, co
   return win_m;
 }
 
+// TOP_DIRECT: the method number of the top-level def a self call of name binds to with no lookup, or -1. A top-level def
+// is Object's, so a lookup from any self finds whatever precedes Object on that self's chain first. The call is the
+// def's when nothing can:
+//  - the name has one definition in the whole program and it is the top-level one (no class, module, singleton or block
+//    defines it, no accessor or Struct member has it, no alias, no run-time definition, no native of it);
+//  - it is no builtin's name, so no core class's own method answers it for a core value as self;
+//  - no class of the program descends from BasicObject alone (every self has Object on its chain), and every class's
+//    chain is known;
+//  - direct_static_prepare's proof holds (no prepend, extend, refinement, eval or method removal).
+// The caller is a method or a method's block, which runs after the program's defs have run: a call the top-level code
+// makes while it loads keeps its lookup, since the def may not have run yet.
+bool singleton_named(const std::string &name);  // (after g_binding: a def self.name, or another object's singleton def)
+int top_direct_target(const Shared &sh, const std::string &name, const std::set<std::string> &no_bind) {
+  if (!g_top_direct || sh.basic_object || g_chain_unknown_global || mruby_builtin_name(name)) return -1;
+  if (sh.top.count(name) == 0 || sh.in_class.count(name) != 0 || sh.native_names.count(name) != 0 || no_bind.count(name) != 0 ||
+      singleton_named(name))
+    return -1;
+  if (sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return -1;
+  if (name == "new" || name == "call" || name == "method_missing" || name == "respond_to_missing?" ||
+      name.rfind("initialize", 0) == 0)
+    return -1;
+  for (const auto &al : sh.aliases) {
+    if (al.first == name || al.second == name) return -1;
+  }
+  const auto named = sh.methods_named.find(name);
+  if (named == sh.methods_named.end() || named->second.size() != 1) return -1;
+  const int m = named->second.front();
+  if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.accessors.count(m) != 0) return -1;
+  const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
+  if (body == nullptr || sh.pruned.count(body) != 0 || sh.singleton_bodies.count(body) != 0 || sh.instance_defs.count(body) != 0)
+    return -1;
+  const auto home = sh.lexical.find(body);
+  if (home != sh.lexical.end() && !home->second.empty()) return -1;
+  return m;
+}
+
 // The method number a self call of name in the caller binds to with no lookup, under the proof given by disabled,
 // no_subclass and no_bind (direct_static_prepare's fields), or -1.
 int direct_target_under(const Shared &sh, const Ctx &c, const std::string &name, bool disabled,
                         const std::set<std::string> &no_subclass, const std::set<std::string> &no_bind) {
   if (disabled || g_module_mode) return -1;
+  if (sh.top.count(name) != 0) {
+    // a method or a block of one (a block that may run under another self is refused, as below)
+    if (c.kind == Kind::Block) {
+      if (sh.block_unsafe.count(&c.irep) != 0 || sh.block_unsafe_all || sh.frame_owner.count(&c.irep) == 0) return -1;
+      const mrb::Irep *owner = sh.frame_owner.at(&c.irep);
+      if (sh.method_names.count(owner) == 0) return -1;
+    } else if (c.kind != Kind::Method) {
+      return -1;
+    }
+    return top_direct_target(sh, name, no_bind);
+  }
   // a block that cannot run under another self is a method's block: its self is the self of the method's frame, which is
   // the frame of the irep that opens the instance method whose body the block was created in
   if (c.kind == Kind::Block) {
@@ -9853,7 +9901,9 @@ const Shared::InlCallee *inline_callee(Shared &sh, int m) {
   int count = 0, returns = 0;
   std::set<std::size_t> pcs;
   for (const auto &in : insns) pcs.insert(in.pc);
-  for (const auto &in : insns) {
+  const std::set<std::size_t> landing = landing_pcs(*body, insns);
+  for (std::size_t i = 0; i < insns.size(); ++i) {
+    const auto &in = insns[i];
     if (in.op == mrb::OP_EXT1 || in.op == mrb::OP_EXT2 || in.op == mrb::OP_EXT3 || in.op == mrb::OP_ENTER) continue;
     ++count;
     if (count > kInlineCallMaxInsns) return refute();
@@ -9867,12 +9917,22 @@ const Shared::InlCallee *inline_callee(Shared &sh, int m) {
       case mrb::OP_ADD: case mrb::OP_SUB: case mrb::OP_MUL: case mrb::OP_DIV: case mrb::OP_ADDI: case mrb::OP_SUBI:
       case mrb::OP_EQ: case mrb::OP_LT: case mrb::OP_LE: case mrb::OP_GT: case mrb::OP_GE:
       case mrb::OP_JMP: case mrb::OP_JMPIF: case mrb::OP_JMPNOT: case mrb::OP_JMPNIL:
-      case mrb::OP_RETURN:
+      case mrb::OP_RETURN: case mrb::OP_RETNIL: case mrb::OP_RETTRUE: case mrb::OP_RETFALSE: case mrb::OP_RETSELF:
+        break;
+      // ISA_INLINE's pair (isa_core_kind): the core constant, read only by the is_a? or kind_of? after it. The test is
+      // inline for the common receivers and a call of the runtime for the rest, which the site's unwind check follows.
+      case mrb::OP_GETCONST:
+        if (i + 1 >= insns.size() || isa_core_kind(sh, *body, insns, landing, i + 1) == 0) return refute();
+        break;
+      case mrb::OP_SEND:
+        if (i == 0 || isa_core_kind(sh, *body, insns, landing, i) == 0) return refute();
         break;
       default:
         return refute();
     }
-    if (in.op == mrb::OP_RETURN) ++returns;
+    if (in.op == mrb::OP_RETURN || in.op == mrb::OP_RETNIL || in.op == mrb::OP_RETTRUE || in.op == mrb::OP_RETFALSE ||
+        in.op == mrb::OP_RETSELF)
+      ++returns;
     if (in.op == mrb::OP_LOADL) {
       const mrb::Pool &k = pool_at(*body, in.args.at(1), in.pc);
       std::int64_t value = 0;
@@ -9937,7 +9997,8 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
   c.regmap = &map;
   const std::size_t synth = static_cast<std::size_t>(in.pc) * 131072 + 1;
   std::size_t synth_i = 0;
-  for (const mrb::Insn &q : e->insns) {
+  for (std::size_t qi = 0; qi < e->insns.size(); ++qi) {
+    const mrb::Insn &q = e->insns[qi];
     const auto &x = q.args;
     if (q.op == mrb::OP_EXT1 || q.op == mrb::OP_EXT2 || q.op == mrb::OP_EXT3 || q.op == mrb::OP_ENTER) continue;
     c.pc = synth + synth_i++;
@@ -9946,6 +10007,28 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
     switch (q.op) {
       case mrb::OP_NOP:
         break;
+      case mrb::OP_GETCONST:
+        break;  // (the type test after it reads the constant in its slow path)
+      case mrb::OP_SEND: {
+        // is_a? or kind_of? of the core class the instruction before names (inline_callee checked the pair)
+        const mrb::Insn &g = e->insns[qi - 1];
+        const int kind = isa_core_kind(sh, body, e->insns, landing_pcs(body, e->insns), qi);
+        const std::string ok = done_label(c);
+        int which = 0;
+        reflection_method(sym_at(body, x[1], q.pc), which);
+        emit_isa_core(c, c.reg(x[0]), kind, ok);
+        const auto scope = sh.lexical.find(&body);
+        const std::string cname = sym_str_arg(sh, sym_at(body, g.args[1], g.pc));
+        if (scope == sh.lexical.end() || scope->second.empty()) {
+          c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst") + "\" " + c.reg(g.args[0]) + " " + cname + "))");
+        } else {
+          c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst_lex") + "\" " + c.reg(g.args[0]) + " " +
+                 sym_str_arg(sh, scope->second) + " " + cname + "))");
+        }
+        emit_call_checked(c, "mrbbc_reflect", c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " (const int " + num(which) + ")");
+        c.line("(label " + ok + ")");
+        break;
+      }
       case mrb::OP_MOVE:
         c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(x[1]) + ")");
         break;
@@ -10080,6 +10163,15 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
         c.line("(copy " + vsize() + " " + dst + " " + c.reg(x[0]) + ")");
         c.line("(goto " + done + ")");
         break;
+      // the returns of nil, true, false and self (`return nil unless ...`, a predicate's last line)
+      case mrb::OP_RETNIL: case mrb::OP_RETTRUE: case mrb::OP_RETFALSE:
+        store_tag(c, dst, q.op == mrb::OP_RETNIL ? kTagNil : q.op == mrb::OP_RETTRUE ? kTagTrue : kTagFalse);
+        c.line("(goto " + done + ")");
+        break;
+      case mrb::OP_RETSELF:
+        c.line("(copy " + vsize() + " " + dst + " " + c.reg(0) + ")");
+        c.line("(goto " + done + ")");
+        break;
       default:
         c.regmap = nullptr;
         return false;
@@ -10102,6 +10194,13 @@ struct SendBinding {
 };
 SendBinding g_binding;
 bool is_foreign_singleton(const std::string &name) { return g_binding.foreign_singletons.count(name) != 0; }
+bool singleton_named(const std::string &name) {
+  if (g_binding.foreign_singletons.count(name) != 0) return true;
+  for (const auto &entry : g_binding.singletons) {
+    if (entry.first.second == name) return true;
+  }
+  return false;
+}
 bool g_recv_guards = true;  // LowerOptions::recv_guards
 bool g_recv_guards_all = true;  // no LowerOptions::recv_guards_in
 
@@ -26554,6 +26653,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_isa_inline = !options.no_isa_inline;
   g_core_consts = !options.no_core_consts;
   g_core_first = !options.no_core_first;
+  g_top_direct = !options.no_top_direct;
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
   g_inline_calls = !options.no_inline_calls;
@@ -26678,6 +26778,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_isa_inline = !options.no_isa_inline;
   g_core_consts = !options.no_core_consts;
   g_core_first = !options.no_core_first;
+  g_top_direct = !options.no_top_direct;
   g_sym_ids = options.sym_ids && !options.module_mode;
   g_strip_symtab = options.strip_symtab && !options.module_mode;
   g_no_sym_names = options.no_sym_names && !options.module_mode;
@@ -27320,6 +27421,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_isa_inline = !options.no_isa_inline;
   g_core_consts = !options.no_core_consts;
   g_core_first = !options.no_core_first;
+  g_top_direct = !options.no_top_direct;
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
   g_inline_calls = !options.no_inline_calls;

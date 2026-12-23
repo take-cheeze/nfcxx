@@ -480,6 +480,10 @@ A second round on the same input, 2,991 M to 2,856 M instructions (16% below the
   time and looked the name up in the symbol table (284,365 of 286,557 reads). The cell now keeps the name's symbol and
   its slot in the last class's layout, checked against each object's class.
 
+A third round, 2,856 M to 2,796 M instructions (18% below the start): TOP_DIRECT binds the calls between top-level
+functions (the sends bound direct went from 1,254 to 2,075), and CALL_INLINE then lowers `head(x)` in place at 312 of
+its 378 call sites. It was called 712,325 times a run, each with a ten-register frame for three lines.
+
 What the profile shows next, by inclusive instructions: Hash indexing through `mrbbc_getidx` (7%, about 390
 instructions a call with the key's code and comparison), `mrbbc_binop` (4%), `mrbbc_regex_send` (3.9%, half of it
 `when SomeClass`), `mrbbc_hash_has_key` (3.9%), self sends through an inline cache (`mrbbc_find_ic_self`, 3.6%, 850,269
