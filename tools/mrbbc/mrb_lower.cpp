@@ -10464,6 +10464,17 @@ const SendRow *send_row(const std::string &name, unsigned n, bool has_blk) {
   return nullptr;
 }
 
+// The Hash of the k keyword pairs at R[first] and after (a key and its value each), built in the frame slot NAME: its address.
+std::string emit_kw_hash(Ctx &c, const std::string &name, unsigned first, unsigned k) {
+  const std::string h = "$\"" + name + "\"";
+  c.add_slot(name, kV());
+  c.line("(eval (call void &\"mrbbc_hash_new\" " + h + " (const long " + num(k) + ")))");
+  for (unsigned i = 0; i < k; ++i) {
+    c.line("(eval (call void &\"mrbbc_hash_set\" " + h + " " + c.reg(first + 2 * i) + " " + c.reg(first + 2 * i + 1) + "))");
+  }
+  return h;
+}
+
 // The arguments of a SendCall, in order: r the receiver's register R[a] (the result's too), 1 to 3 the argument's R[a+i],
 // o the first argument and p the second, or R[a] when the call has none (not read then), b the block, B the block or nil,
 // n the argument count and N one more (the receiver's too), s the method's name, c the code, v the argument vector (the
@@ -11405,9 +11416,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (row != nullptr) {
     emit_send_call(c, sh, site, row->call);
   } else if (unbind_call) {
-    c.line("(eval (call void &\"mrbbc_method_unbind\" " + c.reg(a) + " " + c.reg(a) + "))");
+    emit_send_call(c, sh, site, {"mrbbc_method_unbind", "rr", 0, ' '});
   } else if (bind_call1) {
-    c.line("(eval (call void &\"mrbbc_method_bind\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+    emit_send_call(c, sh, site, {"mrbbc_method_bind", "rr1", 0, ' '});
   } else if (bind_call_n) {
     const CallArgs ca = emit_call_args(c, "bcargv" + pc, c.reg(a), a, n, k);
     if (k != 0) sh.user_call_kw = true;  // (the keywords go on through the program's keyword dispatcher)
@@ -11428,27 +11439,17 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_proc_query\" " + c.reg(a) + " " + c.reg(a) + " (const int " + num(proc_query) +
            ") @\"mrbbc_blk_shapes\" @\"mrbbc_meth_shapes\"))");
   } else if (append) {
-    if (c.exact_arr_pc == in.pc) c.line("(eval (call void &\"mrbbc_ary_push\" " + c.reg(a) + " " + c.reg(a + 1) + "))");
-    else c.line("(eval (call void &\"mrbbc_append\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+    if (c.exact_arr_pc == in.pc) emit_send_call(c, sh, site, {"mrbbc_ary_push", "r1", 0, ' '});
+    else emit_send_call(c, sh, site, {"mrbbc_append", "rr1", 0, ' '});
   } else if (push) {
-    for (unsigned i = 1; i <= n; ++i) {
-      if (c.exact_arr_pc == in.pc) c.line("(eval (call void &\"mrbbc_ary_push\" " + c.reg(a) + " " + c.reg(a + i) + "))");
-      else c.line("(eval (call void &\"mrbbc_push\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + i) + "))");
-    }
-    if (k == 15) {
-      if (c.exact_arr_pc == in.pc) c.line("(eval (call void &\"mrbbc_ary_push\" " + c.reg(a) + " " + c.reg(a + n + 1) + "))");
-      else c.line("(eval (call void &\"mrbbc_push\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + n + 1) + "))");
-    } else if (k > 0) {
-      const std::string h = "pushkw" + pc;
-      c.add_slot(h, kV());
-      c.line("(eval (call void &\"mrbbc_hash_new\" $\"" + h + "\" (const long " + num(k) + ")))");
-      for (unsigned i = 0; i < k; ++i) {
-        c.line("(eval (call void &\"mrbbc_hash_set\" $\"" + h + "\" " + c.reg(a + n + 1 + 2 * i) + " " +
-               c.reg(a + n + 1 + 2 * i + 1) + "))");
-      }
-      if (c.exact_arr_pc == in.pc) c.line("(eval (call void &\"mrbbc_ary_push\" " + c.reg(a) + " $\"" + h + "\"))");
-      else c.line("(eval (call void &\"mrbbc_push\" " + c.reg(a) + " " + c.reg(a) + " $\"" + h + "\"))");
-    }
+    // (an Array the facts prove exact takes the element with no receiver test)
+    const bool exact = c.exact_arr_pc == in.pc;
+    auto push_one = [&](const std::string &v) {
+      c.line(std::string("(eval (call void &\"") + (exact ? "mrbbc_ary_push\" " : "mrbbc_push\" " + c.reg(a) + " ") + c.reg(a) + " " + v + "))");
+    };
+    for (unsigned i = 1; i <= n; ++i) push_one(c.reg(a + i));
+    if (k == 15) push_one(c.reg(a + n + 1));
+    else if (k > 0) push_one(emit_kw_hash(c, "pushkw" + pc, a + n + 1, k));
   } else if (reflect && name == "respond_to?") {
     // respond_to?(name) of R[a] (mrbbc_respond_to: CRuby's answer, false for a private or protected method)
     emit_call_checked(c, "mrbbc_respond_to", c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a) +
@@ -11476,46 +11477,20 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     emit_send_call(c, sh, site, {"mrbbc_str_justify", "rr1npc", which, 'u'});
   } else if (merge_kw && k == 15) {
     // merge(**h): R[a+1] is already the keyword Hash (built by HASH and HASHCAT), so it is the other Hash
-    c.line("(eval (call void &\"mrbbc_hash_merge\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+    emit_send_call(c, sh, site, {"mrbbc_hash_merge", "rr1", 0, ' '});
   } else if (merge_bang_kw) {
-    // merge!(**pairs) of R[a]: the other Hash is R[a+1] (k 15), or built from the k keyword pairs at R[a+1] in a slot of its
-    // own, as merge's (mrbbc_hash_merge_bang)
-    std::string other = c.reg(a + 1);
-    if (k != 15) {
-      other = "$\"mrgbkw" + std::to_string(c.pc) + "\"";
-      c.add_slot("mrgbkw" + std::to_string(c.pc), kV());
-      c.line("(eval (call void &\"mrbbc_hash_new\" " + other + " (const long " + num(k) + ")))");
-      for (unsigned i = 0; i < k; ++i) {
-        c.line("(eval (call void &\"mrbbc_hash_set\" " + other + " " + c.reg(a + 1 + 2 * i) + " " +
-               c.reg(a + 1 + 2 * i + 1) + "))");
-      }
-    }
+    // merge!(**pairs) of R[a]: the other Hash is R[a+1] (k 15), or built from the k keyword pairs at R[a+1]
+    const std::string other = k == 15 ? c.reg(a + 1) : emit_kw_hash(c, "mrgbkw" + std::to_string(c.pc), a + 1, k);
     c.line("(eval (call void &\"mrbbc_hash_merge_bang\" " + c.reg(a) + " " + c.reg(a) + " " + other + "))");
   } else if (merge_kw) {
-    // merge(**pairs) of R[a] with the k keyword pairs at R[a+1]: the other Hash is built in a slot of its own
-    const std::string h = "mrgkw" + std::to_string(c.pc);
-    c.add_slot(h, kV());
-    c.line("(eval (call void &\"mrbbc_hash_new\" $\"" + h + "\" (const long " + num(k) + ")))");
-    for (unsigned i = 0; i < k; ++i) {
-      c.line("(eval (call void &\"mrbbc_hash_set\" $\"" + h + "\" " + c.reg(a + 1 + 2 * i) + " " +
-             c.reg(a + 1 + 2 * i + 1) + "))");
-    }
-    c.line("(eval (call void &\"mrbbc_hash_merge\" " + c.reg(a) + " " + c.reg(a) + " $\"" + h + "\"))");
+    // merge(**pairs) of R[a] with the k keyword pairs at R[a+1]
+    const std::string other = emit_kw_hash(c, "mrgkw" + std::to_string(c.pc), a + 1, k);
+    c.line("(eval (call void &\"mrbbc_hash_merge\" " + c.reg(a) + " " + c.reg(a) + " " + other + "))");
   } else if (encode_kw) {
     // encode([to[, from]], **opts) and encode!([to[, from]], **opts)
     std::string opts_arg;
-    if (k > 0) {
-      const std::string h = "encopts" + std::to_string(c.pc);
-      c.add_slot(h, kV());
-      c.line("(eval (call void &\"mrbbc_hash_new\" $\"" + h + "\" (const long " + num(k) + ")))");
-      for (unsigned i = 0; i < k; ++i) {
-        c.line("(eval (call void &\"mrbbc_hash_set\" $\"" + h + "\" " + c.reg(a + n + 1 + 2 * i) + " " +
-               c.reg(a + n + 1 + 2 * i + 1) + "))");
-      }
-      opts_arg = "$\"" + h + "\"";
-    } else {
-      opts_arg = nil_block(c, "encoptnil" + std::to_string(c.pc));
-    }
+    if (k > 0) opts_arg = emit_kw_hash(c, "encopts" + std::to_string(c.pc), a + n + 1, k);
+    else opts_arg = nil_block(c, "encoptnil" + std::to_string(c.pc));
     if (n == 1) {
       c.line("(eval (call void &\"mrbbc_str_encode_opts\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " +
              opts_arg + " (const int " + num(name == "encode!" ? 1 : 0) + ")))");
@@ -11562,19 +11537,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     emit_send_call(c, sh, site, {"mrbbc_acc_fn", "rr1nc", acc_which, ' '});
   } else if (pattern_str) {
     // the receiver is a String: the replacement and the pattern are R[a+2] and R[a+1]; no program code runs in these
-    if (name == "scan") {
-      c.line("(eval (call void &\"mrbbc_str_scan\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
-    } else if (name == "split") {
-      if (n == 2) {
-        c.line("(eval (call void &\"mrbbc_str_split_limit\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) +
-               " " + c.reg(a + 2) + "))");
-      } else {
-        c.line("(eval (call void &\"mrbbc_str_split\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
-      }
-    } else {
-      c.line("(eval (call void &\"mrbbc_str_sub\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) +
-             " (const int " + num(name == "gsub" ? 1 : 0) + ")))");
-    }
+    if (name == "scan") emit_send_call(c, sh, site, {"mrbbc_str_scan", "rr1", 0, ' '});
+    else if (name == "split" && n == 2) emit_send_call(c, sh, site, {"mrbbc_str_split_limit", "rr12", 0, ' '});
+    else if (name == "split") emit_send_call(c, sh, site, {"mrbbc_str_split", "rr1", 0, ' '});
+    else emit_send_call(c, sh, site, {"mrbbc_str_sub", "rr12c", name == "gsub" ? 1 : 0, ' '});
   } else if (wi_kind >= 0 || with_index_enum) {
     // recv.map.with_index(offset) { |x, i| } and Enumerator#with_index(offset) { |x, i| }: offset is R[a+1] (nil when none)
     const int kind = wi_kind >= 0 ? wi_kind : 1;  // MRBBC_WI_EACH
@@ -11587,8 +11553,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
            (has_blk ? c.reg(blk_reg) : nil_block(c, "woblk" + pc)) + "))");
     if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (each_with_index) {
-    c.line("(eval (call void &\"mrbbc_each_with_index\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + "))");
-    emit_block_site(c, c.reg(a), in.pc + in.len);
+    emit_send_call(c, sh, site, {"mrbbc_each_with_index", "rrb", 0, 'b'});
   } else if (send1_more >= 0) {
     emit_send_call(c, sh, site, {"mrbbc_send1_more", "rr1c", send1_more, 'u'});
   } else if (send_more >= 0) {
@@ -11615,14 +11580,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_core_extra\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) +
            " (const long " + num(n == 15 ? 1 : n) + ") (const int " + num(core_extra) + ")))");
   } else if (core_more >= 0) {
-    // the arguments are R[a+1] .. R[a+n] (a pointer to the first; with none, R[a], not read); the block, when the call has
-    // one, is after them
-    const std::string blk = has_blk ? c.reg(blk_reg) : nil_block(c, "cmnil" + pc);
-    c.line("(eval (call void &\"mrbbc_core_more\" " + c.reg(a) + " " + c.reg(a) + " " + blk + " " + c.reg(n ? a + 1 : a) +
-           " (const long " + num(n) + ") (const int " + num(core_more) + ")))");
-    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
-    // exception(message) clones the receiver, which runs the program's initialize_copy when it defines one
-    else if (core_more == kCmException) emit_unwind_check(c);
+    // the arguments are R[a+1] .. R[a+n] (a pointer to the first; with none, R[a], not read). exception(message) clones the
+    // receiver, which runs the program's initialize_copy when it defines one: the unwind check follows it
+    emit_send_call(c, sh, site, {"mrbbc_core_more", "rrBonc", core_more, core_more == kCmException ? 'U' : 'B', "cm"});
   } else if (set_send) {
     // a program's eql? and hash may run (Set membership), and synchronize yields
     emit_send_call(c, sh, site, {"mrbbc_set_send", "rvnBs", 0, 'U', "set"});
@@ -11635,10 +11595,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
            ")))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (enum_pairs) {
-    c.line("(eval (call void &\"mrbbc_ary_each_with_index\" " + c.reg(a) + " " + c.reg(a) + "))");
+    emit_send_call(c, sh, site, {"mrbbc_ary_each_with_index", "rr", 0, ' '});
   } else if (array_new_blk) {
-    c.line("(eval (call void &\"mrbbc_array_new_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(blk_reg) + "))");
-    emit_block_site(c, c.reg(a), in.pc + in.len);
+    emit_send_call(c, sh, site, {"mrbbc_array_new_blk", "rr1b", 0, 'b'});
   } else if (dir_glob_base) {
     const CallArgs ca = emit_call_args(c, "dgbargv" + pc, c.reg(a), a, n, 0);
     c.line("(eval (call void &\"mrbbc_dir_glob_base\" " + c.reg(a) + " " + ca.argv + " " + c.reg(a + n + 1) + " " + c.reg(a + n + 2) +
@@ -11649,8 +11608,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (dir_foreach) {
     emit_send_call(c, sh, site, {"mrbbc_dir_foreach", "rvb", 0, 'b', "df"});
   } else if (weakref_getobj || weakref_alive) {
-    c.line("(eval (call void &\"" + std::string(weakref_getobj ? "mrbbc_weakref_getobj" : "mrbbc_weakref_alive_p") + "\" " +
-           c.reg(a) + " " + c.reg(a) + "))");
+    emit_send_call(c, sh, site, {weakref_getobj ? "mrbbc_weakref_getobj" : "mrbbc_weakref_alive_p", "rr", 0, ' '});
   } else if (autoload_noop) {
     // Kernel#autoload and Module#autoload (and autoload?) that no program method answers: every source of a closed program is
     // compiled in, so nothing is left to load on a reference, and no constant is registered for one (autoload? is nil)
@@ -11659,25 +11617,15 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
              (name == "puts" || name == "print" || name == "warn")) {
     // a self call of puts, print or warn that no program method of self answers (the program defines the name on another
     // class: a $stdout wrapper's puts or a logger's warn) is Kernel's, as the self call of a name the program does not define is
-    const CallArgs ca = emit_call_args(c, "kargv" + pc, c.reg(a), a, n, 0);
     const char *fn = name == "puts" ? "mrbbc_puts" : name == "print" ? "mrbbc_kernel_print" : "mrbbc_kernel_warn";
-    c.line("(eval (call void &\"" + std::string(fn) + "\" " + ca.argv + " " + ca.argc + "))");
-    emit_unwind_check(c);
+    emit_send_call(c, sh, site, {fn, "vC", 0, 'u', "k"});
     store_tag(c, c.reg(a), kTagNil);
   } else if (uri) {
     // encode_www_form's to_s of a key or a value may be the program's: the unwind check follows. Its keyword pairs are its
     // Hash, built in a slot (as merge's) and passed as the one argument (R[a+1], the first pair's key, is free then)
-    if (k != 0) {
-      if (k != 15) {
-        const std::string h = "urikw" + pc;
-        c.add_slot(h, kV());
-        c.line("(eval (call void &\"mrbbc_hash_new\" $\"" + h + "\" (const long " + num(k) + ")))");
-        for (unsigned i = 0; i < k; ++i) {
-          c.line("(eval (call void &\"mrbbc_hash_set\" $\"" + h + "\" " + c.reg(a + 1 + 2 * i) + " " +
-                 c.reg(a + 1 + 2 * i + 1) + "))");
-        }
-        c.line("(copy " + vsize() + " " + c.reg(a + 1) + " $\"" + h + "\")");
-      }
+    if (k != 0 && k != 15) {
+      const std::string h = emit_kw_hash(c, "urikw" + pc, a + 1, k);
+      c.line("(copy " + vsize() + " " + c.reg(a + 1) + " " + h + ")");
     }
     const CallArgs ca = emit_call_args(c, "uargv" + pc, c.reg(a), a, k != 0 ? 1 : n, 0);
     c.line("(eval (call void &\"mrbbc_uri_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " @\"" + symbol_data(sh, name) + "\"))");
@@ -11707,11 +11655,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
            symbol_data(sh, name) + "\"))");
     emit_unwind_check(c);
   } else if (mode == SendMode::kDirect || mode == SendMode::kSelf) {
-    c.line("(eval (call void &\"mrbbc_no_method\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\"))");
+    emit_send_call(c, sh, site, {"mrbbc_no_method", "rs", 0, ' '});
   } else {
     // a send's name no method answers: NoMethodError (public_send: a top-level def is private), or a refusal for a builtin
-    c.line("(eval (call void &\"mrbbc_send_fail\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\" (const int " +
-           num(mode == SendMode::kPublic ? 1 : 0) + ")))");
+    emit_send_call(c, sh, site, {"mrbbc_send_fail", "rsc", mode == SendMode::kPublic ? 1 : 0, ' '});
   }
   if (shared_fc) {
     const std::string fb = c.body.str();
