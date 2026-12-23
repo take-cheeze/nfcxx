@@ -53,6 +53,7 @@ struct FS {
   std::vector<std::vector<int>> opt_jumps;
   std::unordered_map<GcObj*, int> str_consts;
   bool is_arrow = false, is_script = false;
+  std::vector<std::u16string> params;  // the parameters' names: a top-level let / const / class may not repeat one
   int result_slot = -1;
 };
 
@@ -282,9 +283,52 @@ struct Compiler {
 
   // The lexical declarations of a block whose scope is the current one: `let`, `const` and `class` start uninitialized,
   // function declarations are made before the first statement.
-  void block_decls(const std::vector<Node*>& stmts) {
+  // The names a statement list declares lexically: let, const and class (kind 0), and functions (kind 1) unless the list
+  // is a function's or script's own (FLEVEL), where functions are declared like `var`.
+  static void lexical_names(const std::vector<Node*>& stmts, bool flevel, std::vector<std::pair<std::u16string, int>>& out, std::vector<int>& lines) {
+    for (Node* s : stmts) {
+      std::vector<std::u16string> names;
+      int kind = 0;
+      if (s->t == N_VAR && s->op != 'v') {
+        for (Node* d : s->k) pattern_names(d->a, names);
+      } else if (s->t == N_CLASSDECL) {
+        names.push_back(s->a->s);
+      } else if (s->t == N_FUNCDECL && !flevel) {
+        names.push_back(s->a->s);
+        kind = s->a->flags & (FF_GENERATOR | FF_ASYNC) ? 2 : 1;
+      }
+      for (auto& n : names) {
+        out.push_back({n, kind});
+        lines.push_back(s->line);
+      }
+    }
+  }
+
+  // The early errors of a statement list's declarations: a name declared lexically twice, or lexically and by `var` (or
+  // as one of EXTRA: the parameters, a catch parameter).
+  void check_decls(const std::vector<Node*>& stmts, bool flevel, const std::vector<std::u16string>& extra) {
+    std::vector<std::pair<std::u16string, int>> lex;
+    std::vector<int> lines;
+    lexical_names(stmts, flevel, lex, lines);
+    if (lex.empty()) return;
+    for (std::size_t i = 0; i < lex.size(); i++)
+      for (std::size_t j = 0; j < i; j++)
+        if (lex[i].first == lex[j].first && !(lex[i].second == 1 && lex[j].second == 1 && !fs->p->strict))  // Annex B: plain functions may repeat in sloppy blocks
+          return fail("Identifier '" + utf16_to_utf8(lex[i].first) + "' has already been declared", lines[i]);
+    std::vector<std::u16string> vars = extra;
+    for (Node* s : stmts) {
+      collect_vars(s, vars);
+      if (flevel && s->t == N_FUNCDECL) vars.push_back(s->a->s);
+    }
+    for (auto& v : vars)
+      for (std::size_t i = 0; i < lex.size(); i++)
+        if (lex[i].first == v) return fail("Identifier '" + utf16_to_utf8(v) + "' has already been declared", lines[i]);
+  }
+
+  void block_decls(const std::vector<Node*>& stmts, const std::vector<std::u16string>* extra = nullptr) {
     bool top = at_script_top();
     bool flevel = fs->scope == fs->fscope;
+    check_decls(stmts, flevel, extra ? *extra : flevel ? fs->params : std::vector<std::u16string>());
     std::vector<Node*> funcs;
     for (Node* s : stmts) {
       if (s->t == N_VAR && s->op != 'v') {
@@ -471,6 +515,7 @@ struct Compiler {
       if (pm->b) counting = false;
       if (counting) p->length++;
     }
+    for (Node* pm : fn->k) pattern_names(pm->a, f.params);
     int i = 0;
     for (Node* pm : fn->k) {
       if (pm->flags & 1) {
@@ -634,6 +679,7 @@ struct Compiler {
       case N_VAR:
         for (Node* d : n->k) {
           line = d->line;
+          if (n->op != 'v' && d->a->t == N_IDENT && d->a->s == u"let") return fail("let is disallowed as a lexically bound name", d->line);
           if (d->b) expr(d->b, d->a->t == N_IDENT ? &d->a->s : nullptr);
           else if (n->op == 'v') continue;
           else if (n->op == 'c') return fail("Missing initializer in const declaration", d->line);
@@ -691,6 +737,14 @@ struct Compiler {
           if (n->a->op != 'v') {
             std::vector<std::u16string> names;
             for (Node* d : n->a->k) pattern_names(d->a, names);
+            std::vector<std::u16string> body_vars;
+            collect_vars(n->d, body_vars);
+            for (std::size_t x = 0; x < names.size(); x++) {
+              for (std::size_t y = 0; y < x; y++)
+                if (names[x] == names[y]) return fail("Identifier '" + utf16_to_utf8(names[x]) + "' has already been declared", n->line);
+              for (auto& v : body_vars)
+                if (v == names[x]) return fail("Identifier '" + utf16_to_utf8(v) + "' has already been declared", n->line);
+            }
             for (auto& name : names) {
               int slot = declare(name, n->a->op == 'c' ? V_CONST : V_LET, false);
               emit(OP_INIT_SLOT, slot);
@@ -765,8 +819,16 @@ struct Compiler {
         push_scope();
         std::vector<int> slots;
         if (head->t == N_VAR && head->op != 'v') {
-          std::vector<std::u16string> names;
+          std::vector<std::u16string> names, body_vars;
           pattern_names(head->k[0]->a, names);
+          collect_vars(n->c, body_vars);
+          for (std::size_t x = 0; x < names.size(); x++) {
+            if (names[x] == u"let") return fail("let is disallowed as a lexically bound name", n->line);
+            for (std::size_t y = 0; y < x; y++)
+              if (names[x] == names[y]) return fail("Identifier '" + utf16_to_utf8(names[x]) + "' has already been declared", n->line);
+            for (auto& v : body_vars)
+              if (v == names[x]) return fail("Identifier '" + utf16_to_utf8(v) + "' has already been declared", n->line);
+          }
           for (auto& name : names) slots.push_back(declare(name, head->op == 'c' ? V_CONST : V_LET, false));
         }
         pending_labels.swap(labels);
@@ -843,6 +905,20 @@ struct Compiler {
           } else {
             emit(OP_POP);
           }
+          std::vector<std::u16string> bound;
+          if (n->b) pattern_names(n->b, bound);
+          for (std::size_t x = 0; x < bound.size(); x++)
+            for (std::size_t y = 0; y < x; y++)
+              if (bound[x] == bound[y]) return fail("Identifier '" + utf16_to_utf8(bound[x]) + "' has already been declared", n->line);
+          {
+            // A catch parameter may be redeclared by `var` (Annex B, a plain name) but not lexically.
+            std::vector<std::pair<std::u16string, int>> lex;
+            std::vector<int> lines;
+            lexical_names(n->c->k, false, lex, lines);
+            for (auto& l : lex)
+              for (auto& b : bound)
+                if (l.first == b) return fail("Identifier '" + utf16_to_utf8(b) + "' has already been declared", n->line);
+          }
           block_decls(n->c->k);
           for (Node* s : n->c->k) statement(s);
           pop_scope();
@@ -898,6 +974,11 @@ struct Compiler {
         break;
       }
       case N_LABELED:
+        for (auto& l : pending_labels)
+          if (l == n->s) return fail("Label '" + utf16_to_utf8(n->s) + "' has already been declared", n->line);
+        for (Ctl& c : fs->ctl)
+          for (auto& l : c.labels)
+            if (l == n->s) return fail("Label '" + utf16_to_utf8(n->s) + "' has already been declared", n->line);
         pending_labels.push_back(n->s);
         statement(n->a);
         pending_labels.clear();

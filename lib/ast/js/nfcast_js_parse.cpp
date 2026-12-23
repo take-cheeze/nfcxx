@@ -18,7 +18,8 @@ struct Token {
   TK t = TK_EOF;
   int line = 0;
   bool nl = false;  // a line terminator came before this token
-  bool escaped = false;  // TK_ID written with a \u escape: never a keyword
+  bool escaped = false;  // TK_ID written with a \u escape (never a keyword), TK_STR with any escape
+  bool legacy = false;   // a legacy octal number (017, 08) or a string with an octal escape: not in strict code
   std::string text;  // TK_ID: the name (UTF-8); TK_PUNCT: the punctuator; TK_REGEX: the flags
   std::u16string str;  // TK_STR: the value; TK_REGEX: the pattern
   double num = 0;
@@ -44,6 +45,7 @@ struct Lexer {
   std::vector<Token> toks;
   std::string err;
   int err_line = 0;
+  bool legacy_escape = false;  // the last escape() read a legacy octal escape
 
   void fail(const std::string& m) {
     if (err.empty()) {
@@ -85,7 +87,21 @@ struct Lexer {
       case 'b': out.push_back('\b'); break;
       case 'f': out.push_back('\f'); break;
       case 'v': out.push_back('\v'); break;
-      case '0': out.push_back(0); break;
+      case '0': case '1': case '2': case '3': case '4': case '5': case '6': case '7': {
+        if (c == '0' && !(at(i) >= '0' && at(i) <= '9')) {
+          out.push_back(0);
+          break;
+        }
+        legacy_escape = true;  // Annex B: up to three octal digits, at most 255
+        int v = c - '0';
+        for (int k = 0; k < 2 && at(i) >= '0' && at(i) <= '7' && v * 8 + (at(i) - '0') <= 255; k++) v = v * 8 + (src[i++] - '0');
+        out.push_back(static_cast<char16_t>(v));
+        break;
+      }
+      case '8': case '9':
+        legacy_escape = true;
+        out.push_back(c);
+        break;
       case '\r':
         if (at(i) == '\n') i++;
         line++;
@@ -217,10 +233,20 @@ struct Lexer {
       }
       bool octal = s.size() > 1 && s[0] == '0' && s.find_first_not_of("01234567") == std::string::npos;  // legacy 017
       t.num = octal ? static_cast<double>(strtoull(s.c_str(), nullptr, 8)) : strtod(s.c_str(), nullptr);
+      t.legacy = s.size() > 1 && s[0] == '0' && s[1] >= '0' && s[1] <= '9';
     }
     if (at(i) == 'n') return fail("BigInt literals are not supported");
     if (id_start(static_cast<unsigned char>(at(i)))) return fail("Identifier directly after number");
-    (void)b;
+    // A numeric separator stands between two digits, and not in a number with a leading zero.
+    std::string_view raw = src.substr(b, i - b);
+    bool hex = raw.size() > 1 && (raw[1] == 'x' || raw[1] == 'X');
+    bool prefixed = raw.size() > 1 && raw[0] == '0' && !(raw[1] >= '0' && raw[1] <= '9') && raw[1] != '.' && raw[1] != '_' && raw[1] != 'e' && raw[1] != 'E';
+    for (std::size_t k = 0; k < raw.size(); k++) {
+      if (raw[k] != '_') continue;
+      auto digit = [&](char ch) { return (ch >= '0' && ch <= '9') || (hex && hexv(ch) >= 0); };
+      bool ok = k > 0 && k + 1 < raw.size() && digit(raw[k - 1]) && digit(raw[k + 1]) && !(prefixed && k == 2) && !(raw[0] == '0' && !prefixed && raw.size() > 1 && raw[1] != '.');
+      if (!ok) return fail("Numeric separators are not allowed here");
+    }
   }
 
   void run() {
@@ -252,8 +278,8 @@ struct Lexer {
         i += 3;
         continue;
       }
-      if (c == '/' && at(i + 1) == '/') {
-        while (i < src.size() && src[i] != '\n') i++;
+      if ((c == '/' && at(i + 1) == '/') || (c == '<' && src.compare(i, 4, "<!--") == 0) || (c == '-' && src.compare(i, 3, "-->") == 0 && (nl || toks.empty()))) {
+        while (i < src.size() && src[i] != '\n' && src[i] != '\r') i++;  // Annex B: <!-- and a line-leading --> start comments too
         continue;
       }
       if (c == '/' && at(i + 1) == '*') {
@@ -310,7 +336,10 @@ struct Lexer {
           if (src[i] == '\\') {
             t.str += utf8_to_utf16(src.substr(b, i - b));
             i++;
+            legacy_escape = false;
             escape(t.str);
+            t.legacy |= legacy_escape;
+            t.escaped = true;
             b = i;
           } else {
             i++;
@@ -339,7 +368,9 @@ struct Lexer {
           if (d == '\\') {
             cur += utf8_to_utf16(src.substr(b, i - b));
             i++;
+            legacy_escape = false;
             escape(cur);
+            if (legacy_escape) return fail("Octal escape sequences are not allowed in template strings");
             b = i;
           } else if (d == '$' && at(i + 1) == '{') {
             cur += utf8_to_utf16(src.substr(b, i - b));
@@ -411,6 +442,11 @@ struct Parser {
   int depth = 0;
   bool no_in = false;  // inside a for statement's head: `in` is not an operator
   int ctx = 0;         // FF_GENERATOR: `yield` is an operator here; FF_ASYNC: `await` is
+  bool strict = false;
+  int fn_depth = 0;           // inside a function that is not an arrow: new.target is allowed
+  bool in_params = false;     // a generator's or async function's parameters: no yield / await expressions
+  bool no_arguments = false;  // a class field initializer or static block: `arguments` is not allowed
+  bool super_prop = false, super_call = false;  // where super.x and super() are allowed
 
   Parser(Ast& a, std::vector<Token> t) : ast(a), toks(std::move(t)) {}
 
@@ -478,6 +514,50 @@ struct Parser {
     ~Depth() { P.depth--; }
   };
 
+  static bool strict_reserved(const std::string& s) {
+    static const char* const kw[] = {"implements", "interface", "let", "package", "private", "protected", "public", "static", "yield"};
+    for (const char* k : kw)
+      if (s == k) return true;
+    return false;
+  }
+
+  // The names a binding target (an identifier or a pattern) binds.
+  static void bound_names(Node* t, std::vector<std::u16string>& out) {
+    if (!t) return;
+    switch (t->t) {
+      case N_IDENT: out.push_back(t->s); break;
+      case N_ASSIGN:
+      case N_SPREAD: bound_names(t->a, out); break;
+      case N_ARRAY:
+        for (Node* e : t->k) bound_names(e, out);
+        break;
+      case N_OBJECT:
+        for (Node* pr : t->k) bound_names(pr->b, out);
+        break;
+      default: break;
+    }
+  }
+
+  // The tokens from Q start a directive prologue with "use strict" (Q: just past a function body's `{`, or 0).
+  bool use_strict_ahead(std::size_t q) {
+    for (; q < toks.size() && toks[q].t == TK_STR; q++) {
+      const Token& n = toks[q + 1 < toks.size() ? q + 1 : q];
+      bool ends = n.t == TK_EOF || n.nl || (n.t == TK_PUNCT && (n.text == ";" || n.text == "}"));
+      if (!ends) return false;
+      if (toks[q].str == u"use strict" && !toks[q].escaped) return true;
+      if (n.t == TK_PUNCT && n.text == ";") q++;
+    }
+    return false;
+  }
+
+  // Checks a name about to be bound or referenced against what the context reserves.
+  void check_name(const std::string& w, bool binding) {
+    if (strict && (strict_reserved(w) || (binding && (w == "eval" || w == "arguments")))) fail("Unexpected strict mode reserved word or eval / arguments '" + w + "'");
+    else if ((ctx & FF_GENERATOR) && w == "yield") fail("'yield' is reserved inside a generator");
+    else if ((ctx & FF_ASYNC) && w == "await") fail("'await' is reserved inside an async function");
+    else if (no_arguments && w == "arguments" && !binding) fail("'arguments' is not allowed in a class field initializer or static block");
+  }
+
   static bool reserved(const std::string& s) {
     static const char* const kw[] = {"break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do",
                                      "else", "export", "extends", "finally", "for", "function", "if", "import", "in", "instanceof",
@@ -500,6 +580,7 @@ struct Parser {
       return "_";
     }
     std::string s = tok().text;
+    check_name(s, true);
     next();
     return s;
   }
@@ -508,9 +589,20 @@ struct Parser {
 
   Node* program() {
     Node* b = mk(N_BLOCK);
+    strict = use_strict_ahead(0);
     while (!failed() && !eof()) b->k.push_back(statement());
-    ast.strict = directive(b);
+    ast.strict = strict;
     return b;
+  }
+
+  // The statement that is the body of an if, a loop or a label: not a lexical declaration.
+  Node* embedded(bool if_body) {
+    if (is_kw("class") || is_kw("const") || (is_kw("let") && peek_is("[")) || (is_kw("async") && peek().t == TK_ID && peek().text == "function" && !peek().nl)) {
+      fail("Lexical declaration cannot appear in a single-statement context");
+    } else if (is_kw("function") && (strict || !if_body || peek_is("*"))) {
+      fail("In strict mode code, functions can only be declared at top level or inside a block");
+    }
+    return statement();
   }
 
   static bool directive(Node* block) {
@@ -568,8 +660,8 @@ struct Parser {
         expect("(");
         n->a = expr();
         expect(")");
-        n->b = statement();
-        if (eat_kw("else")) n->c = statement();
+        n->b = embedded(true);
+        if (eat_kw("else")) n->c = embedded(true);
         return n;
       }
       if (w == "for") return for_();
@@ -579,13 +671,13 @@ struct Parser {
         expect("(");
         n->a = expr();
         expect(")");
-        n->b = statement();
+        n->b = embedded(false);
         return n;
       }
       if (w == "do") {
         Node* n = mk(N_DOWHILE, line);
         next();
-        n->b = statement();
+        n->b = embedded(false);
         if (!eat_kw("while")) unexpected();
         expect("(");
         n->a = expr();
@@ -645,6 +737,10 @@ struct Parser {
           Node* c = mk(N_CASE);
           if (eat_kw("case")) c->a = expr();
           else if (!eat_kw("default")) unexpected();
+          else {
+            for (Node* seen : n->k)
+              if (!seen->a) fail("More than one default clause in switch statement");
+          }
           expect(":");
           while (more("}") && !is_kw("case") && !is_kw("default")) c->k.push_back(statement());
           n->k.push_back(c);
@@ -727,7 +823,7 @@ struct Parser {
       n->a = init;
       n->b = n->t == N_FOROF ? assign() : expr();
       expect(")");
-      n->c = statement();
+      n->c = embedded(false);
       return n;
     }
     Node* n = mk(N_FOR, line);
@@ -737,7 +833,7 @@ struct Parser {
     expect(";");
     if (!is(")")) n->c = expr();
     expect(")");
-    n->d = statement();
+    n->d = embedded(false);
     return n;
   }
 
@@ -749,11 +845,64 @@ struct Parser {
       Node* pm = mk(N_PARAM);
       if (eat("...")) pm->flags = 1;
       pm->a = binding_target();
-      if (eat("=")) pm->b = assign();
+      if (eat("=")) {
+        if (pm->flags & 1) fail("Rest parameter may not have a default initializer");
+        pm->b = assign();
+      }
       fn->k.push_back(pm);
+      if (pm->flags & 1) {
+        if (!is(")")) fail("Rest parameter must be last formal parameter");
+        break;
+      }
       if (!eat(",")) break;
     }
     expect(")");
+  }
+
+  // The parameters and the body of a function whose flags are set; the early errors that need both.
+  void fn_rest(Node* fn) {
+    int save_ctx = ctx, save_depth = fn_depth;
+    bool save_strict = strict, save_args = no_arguments, save_sp = super_prop, save_sc = super_call;
+    ctx = fn->flags & (FF_GENERATOR | FF_ASYNC);
+    fn_depth++;
+    no_arguments = false;
+    super_prop = fn->flags & (FF_METHOD | FF_CLASS_CTOR);
+    super_call = (fn->flags & FF_CLASS_CTOR) && (fn->flags & FF_DERIVED);
+    in_params = ctx != 0;
+    params(fn);
+    in_params = false;
+    bool directive = is("{") && use_strict_ahead(p + 1);
+    if (directive) strict = true;
+    body(fn);
+    params_check(fn, directive);
+    ctx = save_ctx;
+    fn_depth = save_depth;
+    strict = save_strict;
+    no_arguments = save_args;
+    super_prop = save_sp;
+    super_call = save_sc;
+  }
+
+  // The early errors of a parameter list, once the body's strictness is known (`strict` is the function's).
+  void params_check(Node* fn, bool directive) {
+    bool simple = true;
+    std::vector<std::u16string> names;
+    for (Node* pm : fn->k) {
+      simple &= pm->a->t == N_IDENT && !pm->b && !(pm->flags & 1);
+      bound_names(pm->a, names);
+    }
+    if (directive && !simple) return fail("Illegal 'use strict' directive in function with non-simple parameter list");
+    bool unique = strict || !simple || (fn->flags & (FF_ARROW | FF_METHOD | FF_CLASS_CTOR));
+    for (std::size_t x = 0; x < names.size(); x++) {
+      std::string n8 = utf16_to_utf8(names[x]);
+      if (strict && (strict_reserved(n8) || n8 == "eval" || n8 == "arguments")) return fail("Unexpected eval or arguments in strict mode");
+      for (std::size_t y = 0; unique && y < x; y++)
+        if (names[x] == names[y]) return fail("Duplicate parameter name not allowed in this context");
+    }
+    if (strict && !fn->s.empty()) {
+      std::string n8 = utf16_to_utf8(fn->s);
+      if (strict_reserved(n8) || n8 == "eval" || n8 == "arguments") fail("Unexpected eval or arguments in strict mode");
+    }
   }
 
   void body(Node* fn) {
@@ -771,23 +920,21 @@ struct Parser {
     if (eat("*")) fn->flags |= FF_GENERATOR;
     if (tok().t == TK_ID && !is("(")) fn->s = utf8_to_utf16(binding_name());
     else if (need_name) unexpected();
-    int save = ctx;
-    ctx = fn->flags & (FF_GENERATOR | FF_ASYNC);
-    params(fn);
-    body(fn);
-    ctx = save;
+    fn_rest(fn);
     return fn;
   }
 
   Node* method(int flags) {
     Node* fn = mk(N_FUNC);
     fn->flags = flags | FF_METHOD;
-    int save = ctx;
-    ctx = fn->flags & (FF_GENERATOR | FF_ASYNC);
-    params(fn);
-    body(fn);
-    ctx = save;
+    fn_rest(fn);
     return fn;
+  }
+
+  // A getter takes no parameter, a setter exactly one.
+  void accessor_check(Node* prop) {
+    if (prop->op == PK_GET && !prop->b->k.empty()) fail("Getter must not have any formal parameters");
+    if (prop->op == PK_SET && (prop->b->k.size() != 1 || (prop->b->k[0]->flags & 1))) fail("Setter must have exactly one formal parameter");
   }
 
   // The `async` and `*` before a method's name: FF_ASYNC and FF_GENERATOR.
@@ -838,6 +985,15 @@ struct Parser {
   Node* class_(bool need_name) {
     Node* c = mk(N_CLASS);
     next();
+    struct Restore {
+      Parser& P;
+      bool strict, args, sp, sc;
+      int depth, ctx;
+      ~Restore() { P.strict = strict, P.no_arguments = args, P.super_prop = sp, P.super_call = sc, P.fn_depth = depth, P.ctx = ctx; }
+    } restore{*this, strict, no_arguments, super_prop, super_call, fn_depth, ctx};
+    strict = true;
+    std::vector<std::pair<std::u16string, int>> privates;  // name -> 1 method or field, 2 getter, 4 setter, +8 static
+    bool have_ctor = false;
     if (tok().t == TK_ID && !is_kw("extends")) c->s = utf8_to_utf16(binding_name());
     else if (need_name) unexpected();
     if (eat_kw("extends")) c->a = lhs();
@@ -851,10 +1007,20 @@ struct Parser {
       }
       if ((m->flags & PF_STATIC) && is("{")) {
         m->op = PK_STATIC_BLOCK;
-        bool save = no_in;
+        bool save = no_in, save_args = no_arguments, save_sp = super_prop, save_sc = super_call;
+        int save_ctx = ctx;
         no_in = false;
+        no_arguments = super_prop = true;
+        super_call = false;
+        ctx = 0;
+        fn_depth++;
         m->b = block();
+        fn_depth--;
         no_in = save;
+        no_arguments = save_args;
+        super_prop = save_sp;
+        super_call = save_sc;
+        ctx = save_ctx;
         c->k.push_back(m);
         continue;
       }
@@ -868,6 +1034,17 @@ struct Parser {
         m->flags |= PF_PRIVATE;
       }
       prop_name(m);
+      if (m->flags & PF_PRIVATE) {
+        int kind = (m->op == PK_GET ? 2 : m->op == PK_SET ? 4 : 1) | (m->flags & PF_STATIC ? 8 : 0);
+        for (auto& pn : privates)
+          if (pn.first == m->a->s) {
+            bool pair = ((pn.second | kind) & 7) == 6 && (pn.second & 8) == (kind & 8) && !(pn.second & kind & 6);
+            if (!pair) fail("Identifier '" + utf16_to_utf8(m->a->s) + "' has already been declared");
+            pn.second |= kind;
+            kind = 0;
+          }
+        if (kind) privates.push_back({m->a->s, kind});
+      }
       if (!is("(")) {
         if (m->op != PK_METHOD || prefix) {
           unexpected();
@@ -876,10 +1053,20 @@ struct Parser {
         m->op = PK_FIELD;
         if (!(m->flags & (PF_COMPUTED | PF_PRIVATE)) && (m->a->s == u"constructor" || ((m->flags & PF_STATIC) && m->a->s == u"prototype"))) fail("Classes may not have a field named '" + utf16_to_utf8(m->a->s) + "'");
         if (eat("=")) {
-          bool save = no_in;
+          bool save = no_in, save_args = no_arguments, save_sp = super_prop, save_sc = super_call;
+          int save_ctx = ctx;
           no_in = false;
+          no_arguments = super_prop = true;
+          super_call = false;
+          ctx = 0;
+          fn_depth++;
           m->b = assign();
+          fn_depth--;
           no_in = save;
+          no_arguments = save_args;
+          super_prop = save_sp;
+          super_call = save_sc;
+          ctx = save_ctx;
         }
         semicolon();
         c->k.push_back(m);
@@ -887,7 +1074,13 @@ struct Parser {
       }
       bool is_ctor = m->op == PK_METHOD && !(m->flags & (PF_STATIC | PF_COMPUTED)) && m->a->s == u"constructor";
       if (is_ctor && prefix) fail("Class constructor may not be a generator or an async method");
+      bool named_ctor = !(m->flags & (PF_STATIC | PF_COMPUTED | PF_PRIVATE)) && m->a->s == u"constructor";
+      if (named_ctor && m->op != PK_METHOD) fail("Class constructor may not be an accessor");
+      if (is_ctor && have_ctor) fail("A class may only have one constructor");
+      have_ctor |= is_ctor;
+      if ((m->flags & PF_STATIC) && !(m->flags & (PF_COMPUTED | PF_PRIVATE)) && m->a->s == u"prototype") fail("Classes may not have a static property named 'prototype'");
       m->b = method(FF_STRICT | prefix | (is_ctor ? FF_CLASS_CTOR | (c->a ? FF_DERIVED : 0) : 0));
+      accessor_check(m);
       if (is_ctor) {
         m->b->flags &= ~FF_METHOD;
         m->b->flags |= FF_CLASS_CTOR;
@@ -949,11 +1142,15 @@ struct Parser {
   }
 
   Node* arrow(Node* fn) {
+    if (tok().nl) fail("Unexpected line terminator before =>");
     expect("=>");
     fn->flags |= FF_ARROW;
     int save_ctx = ctx;
+    bool save_strict = strict;
     ctx = fn->flags & FF_ASYNC;
+    bool directive = is("{") && use_strict_ahead(p + 1);
     if (is("{")) {
+      if (directive) strict = true;
       body(fn);
     } else {
       bool save = no_in;
@@ -961,7 +1158,9 @@ struct Parser {
       no_in = save;
       fn->flags |= FF_EXPR_BODY;
     }
+    params_check(fn, directive);
     ctx = save_ctx;
+    strict = save_strict;
     return fn;
   }
 
@@ -1017,6 +1216,7 @@ struct Parser {
       }
     }
     if ((ctx & FF_GENERATOR) && is_kw("yield")) {
+      if (in_params) fail("Yield expression not allowed in formal parameter");
       Node* n = mk(N_YIELD);
       next();
       bool operand = !tok().nl && !eof() && !is(")") && !is("]") && !is("}") && !is(",") && !is(";") && !is(":") && !is_kw("in") && !is_kw("of");
@@ -1035,6 +1235,7 @@ struct Parser {
     if (tok().t != TK_PUNCT) return lhs;
     int op = assign_op(tok().text);
     if (op < 0) return lhs;
+    if (strict && lhs->t == N_IDENT && (lhs->s == u"eval" || lhs->s == u"arguments")) fail("Unexpected eval or arguments in strict mode");
     bool pattern = lhs->t == N_OBJECT || lhs->t == N_ARRAY;
     if (!(lhs->t == N_IDENT || lhs->t == N_MEMBER || lhs->t == N_INDEX || (pattern && op == 0))) {
       fail("Invalid left-hand side in assignment");
@@ -1118,6 +1319,7 @@ struct Parser {
         next();
         n->a = unary();
         if (n->a->t != N_IDENT && n->a->t != N_MEMBER && n->a->t != N_INDEX) fail("Invalid left-hand side expression in prefix operation");
+        if (strict && n->a->t == N_IDENT && (n->a->s == u"eval" || n->a->s == u"arguments")) fail("Unexpected eval or arguments in strict mode");
         return n;
       }
     } else if (t.t == TK_ID) {
@@ -1130,9 +1332,15 @@ struct Parser {
       n->op = op;
       next();
       n->a = unary();
+      if (op == O_DELETE) {
+        Node* t = n->a->t == N_OPTCHAIN ? n->a->a : n->a;
+        if (strict && n->a->t == N_IDENT) fail("Delete of an unqualified identifier in strict mode.");
+        if (t->t == N_INDEX && (t->flags & 2)) fail("Private fields can not be deleted");
+      }
       return n;
     }
     if ((ctx & FF_ASYNC) && is_kw("await")) {
+      if (in_params) fail("Illegal await-expression in formal parameters of async function");
       Node* n = mk(N_AWAIT);
       next();
       n->a = unary();
@@ -1141,6 +1349,7 @@ struct Parser {
     Node* e = lhs();
     if ((is("++") || is("--")) && !tok().nl) {
       if (e->t != N_IDENT && e->t != N_MEMBER && e->t != N_INDEX) fail("Invalid left-hand side expression in postfix operation");
+      if (strict && e->t == N_IDENT && (e->s == u"eval" || e->s == u"arguments")) fail("Unexpected eval or arguments in strict mode");
       Node* n = mk(N_UPDATE, e->line);
       n->op = tok().text[0];
       next();
@@ -1261,6 +1470,7 @@ struct Parser {
     if (is(".")) {
       next();
       if (!is_kw("target")) unexpected();
+      if (!fn_depth) fail("new.target expression is not allowed here");
       next();
       n->t = N_NEWTARGET;
       return n;
@@ -1280,12 +1490,14 @@ struct Parser {
     int line = t.line;
     switch (t.t) {
       case TK_NUM: {
+        if (strict && t.legacy) fail("Octal literals are not allowed in strict mode.");
         Node* n = mk(N_NUM);
         n->num = t.num;
         next();
         return n;
       }
       case TK_STR: {
+        if (strict && t.legacy) fail("Octal escape sequences are not allowed in strict mode.");
         Node* n = mk(N_STR);
         n->s = t.str;
         n->flags = 1;  // a string literal (a directive when it is a statement)
@@ -1335,6 +1547,7 @@ struct Parser {
         if (w == "super") {
           next();
           if (!is("(") && !is(".") && !is("[")) unexpected();
+          if (is("(") ? !super_call : !super_prop) fail("'super' keyword unexpected here");
           return mk(N_SUPER, line);
         }
         if (w == "function") {
@@ -1351,6 +1564,7 @@ struct Parser {
           unexpected();
           return mk(N_EMPTY);
         }
+        if (!t.escaped) check_name(w, false);
         Node* n = ident(w, line);
         next();
         if (w[0] == '#' && !(is_kw("in") && !no_in)) unexpected();
@@ -1416,6 +1630,7 @@ struct Parser {
               next();
               prop_name(pr);
               pr->b = method(0);
+              accessor_check(pr);
             } else {
               bool id = tok().t == TK_ID;
               std::string name = tok().t == TK_ID ? tok().text : std::string();

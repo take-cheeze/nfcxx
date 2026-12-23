@@ -21,7 +21,7 @@ nfcast::js::Result r = S.exec("[1, 2, 3].map(x => add(x, 10)).join()", "main.js"
 ```
 
 **Not a QuickJS replacement yet**: see "What is missing" and "The way to mruby-mvjs" below. On test262 (revision
-`2d7b22ad5277`, each file in sloppy and strict mode) it passes 30,591 of 54,110 files (56.5%), where the quickjs-ng that
+`2d7b22ad5277`, each file in sloppy and strict mode) it passes 31,977 of 54,110 files (59.1%), where the quickjs-ng that
 rpg-maker-clone pins passes 83.2%; `tests/nfcast-js/test262.py` measures it.
 
 ## Layout
@@ -146,8 +146,9 @@ Each of these is a `SyntaxError` naming it, or an absent global, not a silent di
   Temporal, Intl.
 - In regular expressions: Unicode property escapes (`\p{...}`), the `v` flag, inline modifiers, duplicate group names.
 - Direct `eval` seeing the caller's local variables: `eval` always runs against the globals.
-- Most early errors: code the specification rejects at parse time (a redeclared `let`, `yield` as a name in a generator,
-  duplicate parameters in strict code...) is mostly accepted.
+- Some early errors: the common ones are checked (redeclarations, strict-mode names and literals, parameter lists,
+  class member rules, labels, misplaced `super` / `new.target` / `yield` / `await`), the rarer ones are not, so some
+  code the specification rejects at parse time is accepted.
 
 And these differ from the specification on purpose or for now:
 
