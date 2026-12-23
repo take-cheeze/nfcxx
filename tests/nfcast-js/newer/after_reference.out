@@ -20,3 +20,10 @@ TypeError
 TypeError
 TypeError
 -1  0
+6 0.1 0.6 true 1e+308 Infinity NaN Infinity NaN
+TypeError
+{"a":1e1000,"b":["x"]} true false true  1e1000 1e1000
+SyntaxError
+SyntaxError
+SyntaxError
+SyntaxError

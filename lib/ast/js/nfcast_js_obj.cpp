@@ -485,7 +485,20 @@ Prop* StateImpl::find_own(Object* o, GcObj* key) {
   return nullptr;
 }
 
+bool StateImpl::plain_protos() {
+  Array* ap = static_cast<Array*>(array_proto);
+  if (!ap->elems.empty() || ap->sparse || ap->proto != object_proto || object_proto->proto) return false;
+  if (objproto_seen != objproto_gen) {
+    objproto_seen = objproto_gen;
+    objproto_indexed = false;
+    for (Prop& p : object_proto->props)
+      if (p.key->gk == G_STR && key_of(static_cast<Str*>(p.key)).is_index) objproto_indexed = true;
+  }
+  return !objproto_indexed;
+}
+
 Prop* StateImpl::add_prop(Object* o, GcObj* key, Value v, std::uint8_t flags) {
+  if (o == object_proto) objproto_gen++;
   if (o->index) (*o->index)[key] = static_cast<std::uint32_t>(o->props.size());
   o->props.push_back(Prop{key, flags, v});
   return &o->props.back();
@@ -1120,9 +1133,16 @@ Str* StateImpl::num_to_str(double d) {
   if (d == -INFINITY) return intern_ascii("-Infinity");
   if (d == 0) return intern_ascii("0");
   char buf[48];
-  if (std::fabs(d) < 9007199254740992.0 && d == std::floor(d)) {
-    snprintf(buf, sizeof buf, "%.0f", d);
-    return new_str_utf8(buf);
+  if (std::fabs(d) < 9007199254740992.0 && d == std::floor(d)) {  // an integer: its digits, without printf
+    std::uint64_t u = static_cast<std::uint64_t>(std::fabs(d));
+    char16_t digits[24];
+    int at = 24;
+    do {
+      digits[--at] = static_cast<char16_t>(u'0' + u % 10);
+      u /= 10;
+    } while (u);
+    if (d < 0) digits[--at] = u'-';
+    return new_str(std::u16string(digits + at, static_cast<std::size_t>(24 - at)));
   }
   // The shortest digits that read back as D, then ECMAScript's Number::toString layout.
   for (int prec = 1; prec <= 17; prec++) {
@@ -1475,9 +1495,9 @@ bool StateImpl::iter_open(Value v, IterObj*& out) {
     if ((o->cls == C_ARRAY || o->cls == C_ARGUMENTS) && !static_cast<Array*>(o)->sparse) {
       Value m;
       if (!get(v, sym_iterator, m)) return false;
-      Prop* dflt = find_own(array_proto, sym_iterator);
       Prop* step = find_own(iter_proto, a_next);
-      if (dflt && m.t == T_OBJ && m.p == dflt->v.p && step && step->v.t == T_OBJ && static_cast<Function*>(as_obj(step->v))->fkind == F_NATIVE) {
+      // the method the arrays started with (array_values), not whatever Array.prototype has now
+      if (m.t == T_OBJ && m.p == array_values.p && step && step->v.t == T_OBJ && static_cast<Function*>(as_obj(step->v))->fkind == F_NATIVE) {
         out = new_iter(IT_ARRAY, IW_VALUES, v);
         return true;
       }
@@ -1554,8 +1574,13 @@ bool StateImpl::iterate(Value v, std::vector<Value>& out) {
   if (v.t == T_OBJ) {
     Object* o = as_obj(v);
     if (has_elems(o)) {
-      for (Value& e : static_cast<Array*>(o)->elems) out.push_back(e.is_uninit() ? Value() : e);
-      return true;
+      Value m;
+      if (!get(v, sym_iterator, m)) return false;
+      Prop* step = find_own(iter_proto, a_next);
+      if (m.t == T_OBJ && m.p == array_values.p && step && step->v.t == T_OBJ && static_cast<Function*>(as_obj(step->v))->fkind == F_NATIVE && !static_cast<Array*>(o)->sparse) {
+        for (Value& e : static_cast<Array*>(o)->elems) out.push_back(e.is_uninit() ? Value() : e);
+        return true;
+      }
     }
     if (o->cls == C_ITER) {
       for (;;) {

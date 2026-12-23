@@ -491,8 +491,23 @@ NRes fn_call(State& S, const CallArgs& a, void*) {
 
 NRes fn_apply(State& S, const CallArgs& a, void*) {
   StateImpl& I = *S.I;
+  // The argument list is read by index (an array-like), never iterated. do_call has the same for a call from bytecode.
   std::vector<Value> items;
-  if (!a[1].is_nullish() && !I.iterate(a[1], items)) return NRes::err();
+  Value list = a[1];
+  if (list.t == T_OBJ && (as_obj(list)->cls == C_ARRAY || as_obj(list)->cls == C_ARGUMENTS) && !static_cast<Array*>(as_obj(list))->sparse) {
+    for (Value& e : static_cast<Array*>(as_obj(list))->elems) items.push_back(e.is_uninit() ? Value() : e);
+  } else if (list.t == T_OBJ) {
+    Value lv;
+    double len;
+    if (!I.get(list, I.a_length, lv) || !I.to_integer(lv, len)) return NRes::err();
+    for (double i = 0; i < len; i++) {
+      Value e;
+      if (I.get_prop(list, I.key_index(static_cast<std::uint32_t>(i)), e) < 0) return NRes::err();
+      items.push_back(e);
+    }
+  } else if (!list.is_nullish()) {
+    return S.error("TypeError", "CreateListFromArrayLike called on non-object");
+  }
   Value r;
   if (!I.call(a.this_val, a[0], items.data(), static_cast<int>(items.size()), r)) return NRes::err();
   return NRes::ret(r);
@@ -2715,7 +2730,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   def(Iterator, 'zipKeyed', zipStatics.zipKeyed);
 
   // ---- JSON.parse's reviver and JSON.stringify's replacer, over the native text conversion ----
-  var nativeParse = JSON.parse, nativeStringify = JSON.stringify;
+  var nativeParse = JSON.parse, nativeStringify = JSON.stringify, isRawJSON = JSON.isRawJSON;
   def(JSON, 'parse', { parse(text, reviver) {
     var v = nativeParse(text);
     if (typeof reviver !== 'function') return v;
@@ -2759,6 +2774,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       if (v instanceof String) return String(v);
       if (v instanceof Boolean) return v.valueOf();
       if (typeof v === 'function') return undefined;
+      if (isRawJSON(v)) return v;
       if (stack.indexOf(v) >= 0) throw new TypeError('Converting circular structure to JSON');
       stack.push(v);
       var out;
@@ -3283,6 +3299,71 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     }
     return m;
   });
+  // Math.sumPrecise: the exact sum, rounded once. The partials are non-overlapping doubles (Shewchuk); a sum that
+  // passes the largest double is carried in OVERFLOW, counted in units of 2**1024.
+  def(Math, 'sumPrecise', function sumPrecise(items) {
+    if (items === undefined || items === null) throw new TypeError(String(items) + ' is not iterable');
+    var partials = [], overflow = 0, TWO1024 = 2 ** 1023 * 2, MAX = 1.7976931348623157e308, HALF = 2 ** 1023;
+    var sawNaN = false, sawPos = false, sawNeg = false, allMinusZero = true;
+    function twoSum(a, b) { var s = a + b, bb = s - a; return [s, (a - (s - bb)) + (b - bb)]; }
+    for (var x of items) {
+      if (typeof x !== 'number') throw new TypeError('Math.sumPrecise takes numbers only');
+      if (x !== x) { sawNaN = true; continue; }
+      if (x === Infinity) { sawPos = true; continue; }
+      if (x === -Infinity) { sawNeg = true; continue; }
+      if (!Object.is(x, -0)) allMinusZero = false;
+      if (x === 0) continue;
+      var used = 0;
+      for (var i = 0; i < partials.length; i++) {
+        var y = partials[i];
+        if (Math.abs(x) < Math.abs(y)) { var t = x; x = y; y = t; }
+        var hi = x + y, lo;
+        if (hi === Infinity || hi === -Infinity) {  // the pair passed the largest double: take 2**1024 out of it
+          var sign = hi === Infinity ? 1 : -1;
+          overflow += sign;
+          x = (x - sign * HALF) - sign * HALF;
+          if (Math.abs(x) < Math.abs(y)) { t = x; x = y; y = t; }
+          hi = x + y;
+        }
+        lo = y - (hi - x);
+        if (lo !== 0) partials[used++] = lo;
+        x = hi;
+      }
+      partials.length = used;
+      if (x !== 0) partials.push(x);
+    }
+    if (sawNaN || (sawPos && sawNeg)) return NaN;
+    if (sawPos) return Infinity;
+    if (sawNeg) return -Infinity;
+    if (allMinusZero) return -0;
+    var n = partials.length - 1, hi2 = 0, lo2 = 0;
+    if (overflow !== 0) {
+      var next = n >= 0 ? partials[n] : 0;
+      n--;
+      if (Math.abs(overflow) > 1 || (overflow > 0 && next > 0) || (overflow < 0 && next < 0)) return overflow > 0 ? Infinity : -Infinity;
+      // one unit of 2**1024 against a partial of the other sign: halve, add, double
+      var r2 = twoSum(overflow * HALF, next / 2);
+      hi2 = r2[0]; lo2 = r2[1] * 2;
+      if (Math.abs(2 * hi2) === Infinity) {
+        if (hi2 > 0) return hi2 === HALF && lo2 === -(2 ** 970) && n >= 0 && partials[n] < 0 ? MAX : Infinity;
+        return hi2 === -HALF && lo2 === 2 ** 970 && n >= 0 && partials[n] > 0 ? -MAX : -Infinity;
+      }
+      if (lo2 !== 0) { partials[n + 1] = lo2; n++; lo2 = 0; }
+      hi2 *= 2;
+    }
+    while (n >= 0) {
+      var a = hi2, b = partials[n--];
+      hi2 = a + b;
+      lo2 = b - (hi2 - a);
+      if (lo2 !== 0) break;
+    }
+    // a half-way case rounds by what is left below it
+    if (n >= 0 && ((lo2 < 0 && partials[n] < 0) || (lo2 > 0 && partials[n] > 0))) {
+      var d = lo2 * 2, z = hi2 + d;
+      if (d === z - hi2) hi2 = z;
+    }
+    return hi2;
+  });
   // ---- Atomics: one agent, so each operation is the plain one; wait cannot be woken ----
   var Atomics = {}, atomicKinds = [Int8Array, Uint8Array, Int16Array, Uint16Array, Int32Array, Uint32Array, BigInt64Array, BigUint64Array];
   var sabLength = ownDesc(SharedArrayBuffer.prototype, 'byteLength').get, taBuffer = ownDesc(TP, 'buffer').get;
@@ -3530,6 +3611,9 @@ void StateImpl::init_lib() {
   sym_stack = new_symbol(a_stack);
   sym_stack->priv = true;
   perm.push_back(sym_stack);
+  sym_rawjson = new_symbol(intern_ascii("rawJSON"));
+  sym_rawjson->priv = true;
+  perm.push_back(sym_rawjson);
   struct {
     Symbol** slot;
     const char* text;
@@ -3761,7 +3845,10 @@ void StateImpl::init_lib() {
   init_lib_proxy(*this);
   init_lib_bigint(*this);
   init_lib_module(*this);
-  if (!run_source(*this, kPrelude, "<prelude>", installer) || !call(installer, Value(), prelude_args, 3, ignored)) {
+  compiling_prelude = true;
+  bool compiled = run_source(*this, kPrelude, "<prelude>", installer);
+  compiling_prelude = false;
+  if (!compiled || !call(installer, Value(), prelude_args, 3, ignored)) {
     Result r = error_result();
     fprintf(stderr, "nfcast-js: the prelude failed: %s: %s\n%s\n", r.exc_type.c_str(), r.message.c_str(), r.stack.c_str());
     abort();

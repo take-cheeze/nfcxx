@@ -131,8 +131,9 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
       nargs = 0;
       if (!list.is_nullish()) {
         std::vector<Value> items;
-        if (list.t == T_OBJ && (as_obj(list)->cls == C_ARRAY || as_obj(list)->cls == C_ARGUMENTS)) {
-          if (!iterate(list, items)) return false;
+        if (list.t == T_OBJ && (as_obj(list)->cls == C_ARRAY || as_obj(list)->cls == C_ARGUMENTS) && !static_cast<Array*>(as_obj(list))->sparse) {
+          // an array-like is read by index, never iterated
+          for (Value& e : static_cast<Array*>(as_obj(list))->elems) items.push_back(e.is_uninit() ? Value() : e);
         } else if (list.t == T_OBJ) {
           Value lv;
           double len;
@@ -714,7 +715,8 @@ bool StateImpl::run() {
   Value* base;
   FuncProto* code;
   Value rv;
-  Ins in;
+  const Ins* ip = nullptr;  // the instruction being run: read in place (`in`), not copied
+#define in (*ip)
   bool raise = has_exc;  // entered with an exception to raise in the top frame (a generator's throw() or return())
 // A collection may run where a frame was entered or left and at a jump: every loop and every call passes one.
 #define GC_POLL() \
@@ -727,12 +729,12 @@ reload:
   base = f->base;
   code = f->code;
   GC_POLL();
+  if (raise) {
+    raise = false;
+    goto do_throw;
+  }
   for (;;) {
-    if (raise) {
-      raise = false;
-      goto do_throw;
-    }
-    in = *pc++;
+    ip = pc++;
     f->pc = pc;
     switch (in.op) {
       case OP_PUSH_CONST: *sp++ = code->consts[in.a]; break;
@@ -998,6 +1000,14 @@ reload:
           std::uint32_t i;
           if (is_index_num(kv.n, i) && i < a->elems.size() && !a->elems[i].is_uninit() && !a->frozen) {
             a->elems[i] = v;
+            sp[-3] = v;
+            sp -= 2;
+            break;
+          }
+          // a hole, or the element just past the end, of an ordinary array (PLAIN_PROTOS: no setter can be in the way)
+          if (is_index_num(kv.n, i) && i <= a->elems.size() && !a->frozen && !a->sparse && a->extensible && !a->is_proxy && a->proto == array_proto && plain_protos()) {
+            if (i == a->elems.size()) a->elems.push_back(v);
+            else a->elems[i] = v;
             sp[-3] = v;
             sp -= 2;
             break;
@@ -1549,6 +1559,10 @@ reload:
         bool was_entry = f->entry;
         sp = f->base - 2;
         fp--;
+        if (!g->is_async && !was_entry && rk == R_FOROF) {  // a for-of takes the value: no result object to make and read back
+          *sp++ = v;
+          goto reload;
+        }
         if (!g->is_async) v = iter_result(v, false);
         if (was_entry) {
           *sp++ = v;
@@ -1744,7 +1758,13 @@ reload:
         break;
       case OP_ARRAY_HOLE: static_cast<Array*>(as_obj(sp[-1]))->elems.push_back(Value::uninit()); break;
       case OP_ARRAY_SPREAD:
-        CHECK(iterate(sp[-1], static_cast<Array*>(as_obj(sp[-2]))->elems));
+        if (in.a) {
+          std::vector<Value>& from = static_cast<Array*>(as_obj(sp[-1]))->elems;
+          std::vector<Value>& to = static_cast<Array*>(as_obj(sp[-2]))->elems;
+          to.insert(to.end(), from.begin(), from.end());
+        } else {
+          CHECK(iterate(sp[-1], static_cast<Array*>(as_obj(sp[-2]))->elems));
+        }
         sp--;
         break;
       case OP_TO_ARRAY:
@@ -2199,6 +2219,7 @@ reload:
     return false;
   }
 }
+#undef in
 
 #undef CHECK
 

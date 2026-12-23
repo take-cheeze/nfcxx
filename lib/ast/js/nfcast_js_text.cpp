@@ -781,6 +781,10 @@ struct JsonOut {
       wrote = false;
       return true;
     }
+    if (!o->is_proxy && I.find_own(o, I.sym_rawjson)) {  // JSON.rawJSON's object: its text, as given
+      out += as_str(I.get_data(o, I.intern_ascii("rawJSON")))->s.get();
+      return true;
+    }
     for (Object* s : stack)
       if (s == o) return I.throw_type("Converting circular structure to JSON");
     if (stack.size() > 400) return I.throw_error("RangeError", "JSON.stringify: the value nests too deeply");
@@ -1007,6 +1011,29 @@ FN(json_stringify_fn) {
   return NRes::ret(r);
 }
 
+// JSON.rawJSON(text): a frozen object that stands for TEXT (a primitive's JSON) when serialized.
+FN(json_raw) {
+  StateImpl& I = *S.I;
+  Str* s;
+  TRY(I.to_str(a[0], s));
+  const std::u16string& t = s->s;
+  auto space = [](char16_t c) { return c == 9 || c == 10 || c == 13 || c == 32; };
+  if (t.empty() || space(t.front()) || space(t.back())) return S.error("SyntaxError", "JSON.rawJSON: the text is empty or has white space at an end");
+  Value v;
+  TRY(I.json_parse(s, v));
+  if (v.t == T_OBJ) return S.error("SyntaxError", "JSON.rawJSON: the text is an object or an array");
+  Object* o = I.new_object(nullptr);
+  I.add_prop(o, I.intern_ascii("rawJSON"), sv(s), P_ENUM);
+  I.add_prop(o, I.sym_rawjson, Value::boolean(true), 0);
+  o->extensible = false;
+  return NRes::ret(ov(o));
+}
+
+FN(json_is_raw) {
+  StateImpl& I = *S.I;
+  return NRes::ret(Value::boolean(a[0].t == T_OBJ && !as_obj(a[0])->is_proxy && I.find_own(as_obj(a[0]), I.sym_rawjson)));
+}
+
 FN(json_parse_fn) {
   StateImpl& I = *S.I;
   Str* s;
@@ -1126,6 +1153,8 @@ void init_lib_text(StateImpl& I) {
   I.set_data(I.global, "JSON", ov(json));
   def(json, "stringify", json_stringify_fn, 3);
   def(json, "parse", json_parse_fn, 2);
+  def(json, "rawJSON", json_raw, 1);
+  def(json, "isRawJSON", json_is_raw, 1);
 }
 
 }  // namespace js

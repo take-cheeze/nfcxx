@@ -1644,7 +1644,7 @@ struct Compiler {
     for (Node* a : args) {
       if (a->t == N_SPREAD) {
         expr(a->a);
-        emit(OP_ARRAY_SPREAD);
+        emit(OP_ARRAY_SPREAD, a->flags & 1);  // 1: a default constructor's own rest array, copied
       } else {
         expr(a);
         emit(OP_ARRAY_PUSH);
@@ -2079,6 +2079,19 @@ struct Compiler {
           emit(spread ? OP_SUPER_CALL_SPREAD : OP_SUPER_CALL, static_cast<int>(n->k.size()));
           emit(OP_INIT_FIELDS);
           break;
+        }
+        // DIRECT_CALL: in the built-ins written in JavaScript, f.call(t, ...) is the call of F itself (no look-up of
+        // `call`, which a callback of the user's could shadow, and no second call).
+        if (I.compiling_prelude && c->t == N_MEMBER && c->s == u"call" && c->a->t != N_SUPER && !(c->flags & 1) && !(n->flags & 1) && !n->k.empty()) {
+          bool plain = true;
+          for (Node* a : n->k) plain = plain && a->t != N_SPREAD;
+          if (plain) {
+            expr(c->a);
+            for (Node* a : n->k) expr(a);
+            line = n->line;
+            emit(OP_CALL, static_cast<int>(n->k.size()) - 1, text);
+            break;
+          }
         }
         if (c->t == N_MEMBER && c->a->t == N_SUPER) {
           emit(OP_GET_SUPER_METHOD, konst(c->s));

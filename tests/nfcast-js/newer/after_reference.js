@@ -18,3 +18,8 @@ e.stack = 'mine'; show(e.stack, Object.keys(e).join(), typeof d.get.call(e));
 var plain = {}; d.set.call(plain, 'given'); show(plain.stack);
 [function () { d.get.call(1); }, function () { d.set.call(e, 5); }, function () { d.set.call(Error.prototype, 'x'); }, function () { d.set.call(Object.freeze({}), 'x'); }].forEach(function (f) { try { f(); show('no error'); } catch (x) { show(x.constructor.name); } });
 show('abc'.search(1n), Atomics.pause(), Atomics.pause.length);
+show(Math.sumPrecise([1, 2, 3]), Math.sumPrecise([1e20, 0.1, -1e20]), Math.sumPrecise([0.1, 0.2, 0.3]), Object.is(Math.sumPrecise([]), -0), Math.sumPrecise([1e308, 1e308, -1e308]), Math.sumPrecise([Infinity, 1]), Math.sumPrecise([NaN, 1]), Math.sumPrecise([1e308, 1e308]), Math.sumPrecise([Infinity, -Infinity]));
+try { Math.sumPrecise([1, '2']); } catch (x) { show(x.constructor.name); }
+var raw = JSON.rawJSON('1e1000');
+show(JSON.stringify({ a: raw, b: [JSON.rawJSON('"x"')] }), JSON.isRawJSON(raw), JSON.isRawJSON({ rawJSON: '1' }), Object.isFrozen(raw), Object.getPrototypeOf(raw), raw.rawJSON, JSON.stringify(raw, function (k, v) { return v; }));
+['{}', ' 1', '', 'nope'].forEach(function (t) { try { JSON.rawJSON(t); show('no error'); } catch (x) { show(x.constructor.name); } });

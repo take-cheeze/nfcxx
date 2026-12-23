@@ -91,3 +91,46 @@ show((123456).toExponential(2), (0).toExponential(), (25).toExponential(0), (-1.
   var T = Object.getOwnPropertyDescriptor(Function.prototype, 'caller').get;
   show(strict(), Object.isFrozen(T), T.name === '', T.length, T === Object.getOwnPropertyDescriptor(Function.prototype, 'arguments').set);
 })();
+
+// arrays filled by index, holes, and prototypes that answer for an index
+(function () {
+  var c = []; for (var i = 0; i < 5; i++) c[i] = i * i;
+  var d = new Array(3); d[1] = 'x';
+  show(c.join(), c.length, d.length, 0 in d, d[1], [1, 2, 3].map(function (x) { return x * 2; }).join(), [1, , 3].map(function (x) { return x; }).length);
+  Array.prototype[2] = 'proto'; var a = [0, 1]; a[3] = 3; show(a[2], a.length, 2 in a); delete Array.prototype[2];
+  var seen = []; Object.defineProperty(Object.prototype, '5', { set: function (v) { seen.push(v); }, configurable: true });
+  var b = [1, 2, 3, 4, 5]; b[5] = 9; show(b.length, seen.join()); delete Object.prototype[5]; b[5] = 9; show(b.length);
+  var frozen = Object.freeze([1]); frozen[1] = 2; show(frozen.length);
+})();
+
+// generators stepped by for-of, by hand, and with return values
+(function () {
+  function* range(n) { for (var i = 0; i < n; i++) yield i; return 'end'; }
+  var s = 0; for (var x of range(5)) s += x;
+  var g = range(2), steps = [g.next(), g.next(), g.next(), g.next()].map(function (r) { return r.value + ':' + r.done; });
+  function* outer() { var r = yield* range(2); yield r; }
+  show(s, steps.join(' '), [...outer()].join(), Array.from(range(3)).join());
+  var early = 0; for (var y of range(10)) { if (y === 2) break; early += y; } show(early);
+})();
+
+// a replaced Array.prototype[Symbol.iterator] is what destructuring and spread use; apply reads by index
+(function () {
+  var orig = Array.prototype[Symbol.iterator];
+  Array.prototype[Symbol.iterator] = function* () { yield this[0]; yield 42; };
+  var [x, y, z] = [1, 2, 3]; function f(a, b, c) { return a + ',' + b + ',' + c; }
+  show(x, y, z, f(...[1, 2, 3]), f.apply(null, [1, 2, 3]), Math.max.apply(null, [1, 5, 3]));
+  Array.prototype[Symbol.iterator] = orig;
+  var [p, q, r] = [1, 2, 3]; show(p, q, r, [...[1, 2]].length, f.apply(null, { length: 2, 0: 'a', 1: 'b' }));
+})();
+
+// callbacks whose own `call` is not what the built-ins use; numbers as text
+(function () {
+  function cb(x) { return x + 1; } cb.call = function () { return 'own call'; };
+  show([1, 2].map(cb).join(), [1, 2].filter(cb).length, [3].find(cb), String(123456789), String(-42), 'n' + 9007199254740991, (1e21) + '', (0.5) + '', -0 + '');
+})();
+
+// early errors
+['for (var x of []) let y;', 'if (1) let x;', 'l: let x;', 'l: class C {}', 'while (0) const x = 1;', '"use strict"; [arguments] = [];', '"use strict"; ({ eval } = {});',
+ '-1 ** 2', 'typeof 1 ** 2', '/a\\\n/', 'if (1) let\nx', '(-1) ** 2', 'l: function f() {}'].forEach(function (src) {
+  try { new Function(src); show('accepted'); } catch (e) { show(e.constructor.name); }
+});

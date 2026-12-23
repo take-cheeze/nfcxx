@@ -438,7 +438,8 @@ struct Lexer {
           if (i >= src.size() || src[i] == '\n' || src[i] == '\r' || (static_cast<unsigned char>(src[i]) == 0xe2 && src.compare(i, 2, "\xe2\x80") == 0 && (static_cast<unsigned char>(at(i + 2)) | 1) == 0xa9))
             return fail("Unterminated regular expression");
           if (src[i] == '\\') {
-            i += 2;
+            i++;  // the escaped character: not a line terminator either
+            if (i < src.size() && src[i] != '\n' && src[i] != '\r' && !(static_cast<unsigned char>(src[i]) == 0xe2 && src.compare(i, 2, "\xe2\x80") == 0 && (static_cast<unsigned char>(at(i + 2)) | 1) == 0xa9)) i++;
             continue;
           }
           if (src[i] == '[') in_class = true;
@@ -944,8 +945,39 @@ struct Parser {
     return b;
   }
 
+  // An assignment target, wherever a pattern puts it: never import.meta, nor eval / arguments in strict code.
+  void check_target(Node* t) {
+    if (!t) return;
+    switch (t->t) {
+      case N_IDENT:
+        if (t->s == u"%meta") fail("Invalid left-hand side in assignment");
+        else if (strict && (t->s == u"eval" || t->s == u"arguments")) fail("Unexpected eval or arguments in strict mode");
+        break;
+      case N_ASSIGN:
+      case N_SPREAD: check_target(t->a); break;
+      case N_ARRAY:
+        for (Node* e : t->k) check_target(e);
+        break;
+      case N_OBJECT:
+        for (Node* pr : t->k) check_target(pr->t == N_SPREAD ? pr : pr->b);
+        break;
+      default: break;
+    }
+  }
+
+  // `let` where only a statement may stand is the identifier: `let x` on one line then lacks its semicolon.
+  bool let_declaration_ahead() { return is_kw("let") && (peek_is("[") || ((peek().t == TK_ID || peek_is("{")) && !peek().nl)); }
+
   // The statement that is the body of an if, a loop or a label: not a lexical declaration.
   Node* embedded(bool if_body) {
+    if (let_declaration_ahead()) fail("Lexical declaration cannot appear in a single-statement context");
+    if (is_kw("let") && !failed() && (peek().t == TK_ID || peek_is("{"))) {  // let, a line break, and the next statement
+      if (strict) fail("Unexpected strict mode reserved word");
+      Node* n = mk(N_EXPR, tok().line);
+      n->a = ident("let", tok().line);
+      next();
+      return n;
+    }
     if (using_ahead(p) || (is_kw("await") && (ctx & FF_ASYNC) && !peek().nl && using_ahead(p + 1))) fail("Lexical declaration cannot appear in a single-statement context");
     if (is_kw("class") || is_kw("const") || (is_kw("let") && peek_is("[")) || (is_kw("async") && peek().t == TK_ID && peek().text == "function" && !peek().nl)) {
       fail("Lexical declaration cannot appear in a single-statement context");
@@ -1151,6 +1183,9 @@ struct Parser {
         n->s = utf8_to_utf16(w);
         next();
         next();
+        if (is_kw("class") || is_kw("const") || let_declaration_ahead() || (is_kw("async") && peek().t == TK_ID && peek().text == "function" && !peek().nl))
+          fail("Lexical declaration cannot appear in a single-statement context");
+        else if (is_kw("function") && (strict || peek_is("*"))) fail("In strict mode code, functions can only be declared at top level or inside a block");
         n->a = statement();
         return n;
       }
@@ -1232,6 +1267,7 @@ struct Parser {
       n->flags = await && is_kw("of");
       next();
       if (init->t == N_VAR && (init->k.size() != 1 || (init->k[0]->b && n->t == N_FOROF))) fail("Invalid left-hand side in for-loop");
+      if (init->t != N_VAR) check_target(init);
       n->a = init;
       n->b = n->t == N_FOROF ? assign() : expr();
       expect(")");
@@ -1549,6 +1585,7 @@ struct Parser {
         Node* call = mk(N_CALL, c->line);
         call->a = mk(N_SUPER, c->line);
         Node* sp = mk(N_SPREAD, c->line);
+        sp->flags = 1;  // the arguments as they are: not iterated
         sp->a = ident("args", c->line);
         call->k.push_back(sp);
         Node* st = mk(N_EXPR, c->line);
@@ -1692,7 +1729,7 @@ struct Parser {
     if (tok().t != TK_PUNCT) return lhs;
     int op = assign_op(tok().text);
     if (op < 0) return lhs;
-    if (strict && lhs->t == N_IDENT && (lhs->s == u"eval" || lhs->s == u"arguments")) fail("Unexpected eval or arguments in strict mode");
+    check_target(lhs);
     bool pattern = lhs->t == N_OBJECT || lhs->t == N_ARRAY;
     if (!(lhs->t == N_IDENT || lhs->t == N_MEMBER || lhs->t == N_INDEX || (pattern && op == 0))) {
       fail("Invalid left-hand side in assignment");
@@ -1776,7 +1813,7 @@ struct Parser {
         next();
         n->a = unary();
         if (n->a->t != N_IDENT && n->a->t != N_MEMBER && n->a->t != N_INDEX) fail("Invalid left-hand side expression in prefix operation");
-        if (strict && n->a->t == N_IDENT && (n->a->s == u"eval" || n->a->s == u"arguments")) fail("Unexpected eval or arguments in strict mode");
+        check_target(n->a);
         return n;
       }
     } else if (t.t == TK_ID) {
@@ -1789,6 +1826,7 @@ struct Parser {
       n->op = op;
       next();
       n->a = unary();
+      if (is("**")) fail("Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence");
       if (op == O_DELETE) {
         Node* t = n->a->t == N_OPTCHAIN ? n->a->a : n->a;
         if (strict && n->a->t == N_IDENT) fail("Delete of an unqualified identifier in strict mode.");
@@ -1807,7 +1845,7 @@ struct Parser {
     Node* e = lhs();
     if ((is("++") || is("--")) && !tok().nl) {
       if (e->t != N_IDENT && e->t != N_MEMBER && e->t != N_INDEX) fail("Invalid left-hand side expression in postfix operation");
-      if (strict && e->t == N_IDENT && (e->s == u"eval" || e->s == u"arguments")) fail("Unexpected eval or arguments in strict mode");
+      check_target(e);
       Node* n = mk(N_UPDATE, e->line);
       n->op = tok().text[0];
       next();

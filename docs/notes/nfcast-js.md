@@ -21,7 +21,7 @@ nfcast::js::Result r = S.exec("[1, 2, 3].map(x => add(x, 10)).join()", "main.js"
 ```
 
 **Not a QuickJS replacement yet**: see "What is missing" and "The way to mruby-mvjs" below. On test262 (revision
-`2d7b22ad5277`, each file in sloppy and strict mode) it passes 42,914 of 54,110 files (79.3%, with naraku's tables built in), where the quickjs-ng that
+`2d7b22ad5277`, each file in sloppy and strict mode) it passes 43,095 of 54,110 files (79.6%, with naraku's tables built in), where the quickjs-ng that
 rpg-maker-clone pins passes 83.2%; `tests/nfcast-js/test262.py` measures it.
 
 ## Layout
@@ -161,17 +161,20 @@ A plain switch-dispatched interpreter, with these shortcuts (each named in the s
 
 - `PEEPHOLE`: the compiler merges a comparison with the jump after it, a store with the pop after it, and `i++` / `i--`
   whose value is not used into one instruction each. Arithmetic, bitwise operators and comparisons on two numbers do not
-  leave the loop.
+  leave the loop; an instruction is read in place, not copied.
+- `DIRECT_CALL`: in the built-ins written in JavaScript, `f.call(t, ...)` compiles to the call of `f` itself. A for-of
+  over a generator takes each yielded value without a result object.
 - `FAST_GET`: a named property read walks ordinary objects' own data properties in the loop, and a store to an existing
-  own property is made in place; `GLOBAL_CACHE`: a global's instruction remembers where its property is.
+  own property is made in place; `GLOBAL_CACHE`: a global's instruction remembers where its property is. A store to an
+  array's hole or just past its end is made in place while no prototype has an indexed property (`PLAIN_PROTOS`).
 - `REGEX_CACHE`: one compiled program per pattern and flags, so a literal in a loop is compiled once; `FIRST_SET`: a
   search skips the positions where the pattern cannot start; `PRISTINE`: for a RegExp object nobody has changed,
   `match` and `replace` collect their matches in one native call.
 
 On 18 micro-benchmarks (calls, loops, properties, arrays, strings, JSON, regular expressions, typed arrays, `eval`) it is
-about 1.6 times slower than the quickjs-ng that rpg-maker-clone pins, as a geometric mean: level on method calls, JSON and
-float math, ahead on Map and Set, about 3 times behind on array callbacks, string methods, regular expressions and
-`eval`, 7 times on generators.
+about 1.4 times slower than the quickjs-ng that rpg-maker-clone pins, as a geometric mean: level on method calls and
+float math, ahead on JSON, Map and Set, about 2 times behind on array callbacks, string methods, closures and generators,
+about 3 times on regular expressions and `eval`.
 Start-up (compiling the built-ins written in JavaScript) costs about 20 ms. Not there: inline caches keyed on an object's
 shape (objects have no shapes), and a collection inside a nested run.
 
@@ -203,7 +206,7 @@ Each of these is a `SyntaxError` naming it, or an absent global, not a silent di
 - In modules: import attributes are read and ignored (no JSON, text or bytes modules), and there is no `import defer`
   or `import source` declaration. The calls parse: `import.defer(x)` loads as `import(x)` does, and `import.source(x)`
   rejects (a JavaScript module has no source object).
-- Temporal, Intl, `Atomics.waitAsync`, `String.prototype.normalize`, `Math.sumPrecise`, `JSON.rawJSON`.
+- Temporal, Intl, `Atomics.waitAsync`, `String.prototype.normalize`.
 - In regular expressions: the `v` flag, inline modifiers, duplicate group names. Unicode property escapes (`\p{...}`)
   are there only in a build with naraku's tables (below); `Bidi_Mirrored` and `Changes_When_NFKC_Casefolded` never.
 - Some early errors: the common ones are checked (redeclarations, strict-mode names and literals, parameter lists,

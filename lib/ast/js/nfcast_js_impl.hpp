@@ -475,10 +475,17 @@ struct StateImpl {
   Symbol *sym_iterator = nullptr, *sym_asyncIterator = nullptr, *sym_hasInstance = nullptr, *sym_toPrimitive = nullptr,
          *sym_toStringTag = nullptr, *sym_species = nullptr, *sym_isConcatSpreadable = nullptr, *sym_unscopables = nullptr;
   Symbol* sym_stack = nullptr;  // ERROR_STACK: the private name an error's trace is kept under
+  Symbol* sym_rawjson = nullptr;  // marks what JSON.rawJSON made: the serializer writes its text as it is
   // THROWER: %ThrowTypeError%, and the accessor made of it that every strict arguments object has as `callee`.
   Function* thrower = nullptr;
   Accessor* thrower_acc = nullptr;
   Value array_values;  // Array.prototype.values, an arguments object's Symbol.iterator
+  bool compiling_prelude = false;  // see DIRECT_CALL (nfcast_js_compile.cpp)
+  // PLAIN_PROTOS: whether Array.prototype and Object.prototype have no indexed property, so that a store to an
+  // array's hole or just past its end cannot meet a setter. objproto_gen counts the changes to Object.prototype's list.
+  std::uint32_t objproto_gen = 1, objproto_seen = 0;
+  bool objproto_indexed = false;
+  bool plain_protos();
   Str *a_caller = nullptr, *a_arguments = nullptr;
   // what generator, async and async generator functions inherit from (%GeneratorFunction.prototype% and the like)
   Object *generator_function_proto = nullptr, *async_function_proto = nullptr, *async_generator_function_proto = nullptr;
