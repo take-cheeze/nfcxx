@@ -4,3 +4,5 @@
 - mrbbc: a method or block of a class reads and writes `self`'s instance variable slots in place after one guard at its
   entry (`IVAR_DIRECT`, 8-byte layout with inline caches; `--no-ivar-direct` turns it off), for the variables every
   subclass keeps in the same slot.
+- mruby_compat: the memo of a Symbol's `mrb_sym` keeps two entries a set, so a native that takes two symbols of one set
+  each frame no longer interns both by comparing every name.
