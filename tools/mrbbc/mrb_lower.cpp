@@ -2866,7 +2866,7 @@ void const_rom_data(Shared &sh, const mrb::Irep &root) {
     const auto k = g_strip_symtab ? sh.symtab_at.find(site.name)
                                   : sh.symtab_at.find(symbol_data(sh, site.name));
     // (a name with no static index gets an index past the table: the runtime takes the node for no constant)
-    const unsigned long long idx = k == sh.symtab_at.end() ? 0xffffu : k->second;
+    const unsigned long long idx = k == sh.symtab_at.end() ? std::max<std::size_t>(0xffff, sh.symtab_at.size()) : k->second;
     const long long word0 = static_cast<long long>(idx | (1ULL << (8 * L - 2)));
     const long long word = V == 4 ? static_cast<long long>(static_cast<std::int32_t>(static_cast<std::uint32_t>(site.word)))
                                   : static_cast<long long>(site.word);
@@ -26745,7 +26745,7 @@ void number_sym_ids(Shared &sh) {
     return;
   }
   // The table is every symbol name of the module (the ones sym_arg indexes first), so the runtime keeps them in ROM
-  // (mrbrt.c's ROM symbols); past 65535 names it cannot find them by name.
+  // (mrbrt.c's ROM symbols); past 65535 names the sorted index is 32-bit.
   const std::size_t total = items.size();
   if (runs && total > 0) {
     std::vector<std::string> names;
@@ -26769,13 +26769,17 @@ void number_sym_ids(Shared &sh) {
     std::vector<std::size_t> by_name(total);
     for (std::size_t k = 0; k < total; ++k) by_name[k] = k;
     std::sort(by_name.begin(), by_name.end(), [&](std::size_t a, std::size_t b) { return name_of[items[a]] < name_of[items[b]]; });
-    bool unique = total > 0 && total <= 65535;  // (two items of one name cannot be told apart by the search)
+    bool unique = total > 0;  // (two items of one name cannot be told apart by the search)
     for (std::size_t k = 1; k < total; ++k) unique = unique && name_of[items[by_name[k - 1]]] != name_of[items[by_name[k]]];
     std::string sorted_bytes;
     if (unique) {
       for (std::size_t k : by_name) {
         sorted_bytes += static_cast<char>(k & 0xff);
         sorted_bytes += static_cast<char>(k >> 8);
+        if (total > 65535) {  // 32-bit indexes (mrbrt.c's symtab_wide)
+          sorted_bytes += static_cast<char>(k >> 16);
+          sorted_bytes += static_cast<char>(k >> 24);
+        }
       }
       add_data(sh, "mrbbc_symtab_sorted", sorted_bytes);
       searched = "\"mrbbc_symtab_sorted\"";

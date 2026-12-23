@@ -1297,14 +1297,21 @@ static struct {
   long split, high;
 } sym_table;
 #define symtab (sym_table.names)
-static const unsigned char *symtab_sorted; /* little-endian 16-bit indexes, or symtab itself (symtab_runs) */
+/* little-endian indexes of 16 bits, 32 past 65535 names (symtab_wide), or symtab itself (symtab_runs) */
+static const unsigned char *symtab_sorted;
+static int symtab_wide;
 static int symtab_runs; /* the table needs no index: it is two name-ordered runs, split at MRBBC_SYMTAB_HEAD */
-#define SYMTAB_SORTED(i) ((long)symtab_sorted[2 * (i)] | (long)symtab_sorted[2 * (i) + 1] << 8)
+#define SYMTAB_SORTED(i)                                                                                              \
+  (symtab_wide ? (long)symtab_sorted[4 * (i)] | (long)symtab_sorted[4 * (i) + 1] << 8 |                                \
+                     (long)symtab_sorted[4 * (i) + 2] << 16 | (long)symtab_sorted[4 * (i) + 3] << 24                   \
+               : (long)symtab_sorted[2 * (i)] | (long)symtab_sorted[2 * (i) + 1] << 8)
+/* the most names the program's table holds: a small target's ids and tables are 16-bit */
+#define SYMTAB_MAX (MRBBC_SMALL_SYMBOLS ? (long)UINT16_MAX : SYM_STATIC_BASE - 1)
 static long symtab_n;
 static long symtab_total;
 static long find_sym_override = -1;
 static const char sym_placeholder[] = "<sym>";
-typedef struct SymAlias { uint16_t k; uint16_t pad; long id; } SymAlias;
+typedef struct SymAlias { uint32_t k; long id; } SymAlias;
 static SymAlias *sym_alias;
 static long sym_alias_n;
 #if !MRBBC_SMALL_SYMBOLS
@@ -2184,16 +2191,17 @@ static void symtab_install(const void *names, const unsigned char *offs, long n,
   if (names == NULL) {
     symtab_sorted = NULL;
     symtab_n = 0;
-    symtab_total = n > 0 && n <= UINT16_MAX ? n : 0;
+    symtab_total = n > 0 && n <= SYMTAB_MAX ? n : 0;
     return;
   }
-  if (sorted == NULL || n <= 0 || n > UINT16_MAX) {
+  if (sorted == NULL || n <= 0 || n > SYMTAB_MAX) {
     symtab_sorted = NULL;
-    symtab_n = n > 0 && n <= UINT16_MAX ? n : 0;
+    symtab_n = n > 0 && n <= SYMTAB_MAX ? n : 0;
     symtab_total = symtab_n;
     return;
   }
   symtab_runs = (const void *)sorted == names;
+  symtab_wide = n > UINT16_MAX;
   for (j = 0; j < sym_count; j++) {
     if (dyn_encoding(j) == MRBBC_ENC_BINARY) continue;
     symtab_sorted = sorted;
@@ -2213,8 +2221,7 @@ static void symtab_install(const void *names, const unsigned char *offs, long n,
     long k, a;
     if (dyn_encoding(j) == MRBBC_ENC_BINARY || (k = sym_static_find(DYN_NAME(j))) < 0) continue;
     for (a = sym_alias_n; a > 0 && sym_alias[a - 1].k > k; a--) sym_alias[a] = sym_alias[a - 1];
-    sym_alias[a].k = (uint16_t)k;
-    sym_alias[a].pad = 0;
+    sym_alias[a].k = (uint32_t)k;
     sym_alias[a].id = j;
     sym_alias_n++;
   }

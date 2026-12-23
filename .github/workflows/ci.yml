@@ -1314,6 +1314,7 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_socket.rb
           bundle exec ruby tests/bc2cpp/mrbbc_qbe_stream.rb
           bundle exec ruby tests/bc2cpp/mrbbc_c_stream.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_many_symbols.rb
           bundle exec ruby tests/bc2cpp/mrbbc_missing_features.rb
           bundle exec ruby tests/bc2cpp/mrbbc_block_param.rb
           bundle exec ruby tests/bc2cpp/mrbbc_apost.rb
