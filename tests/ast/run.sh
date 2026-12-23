@@ -42,6 +42,7 @@
 #         the .out next to the source says. tests/ast/bytecode/stack.lua checks the stack functions of a bytecode frame, and
 #         refuse.lua (a to-be-closed variable) must be refused at load time (docs/notes/ast.md, "Bytecode"). Without LUA this is skipped
 cd "$(dirname "$0")/../.."
+. tests/ast/jobs.sh
 backends=${NFCXX_BACKEND:-"pathb gcc"}
 srcs=(lib/ast/nfcast_core.cpp lib/ast/nfcast_ops.cpp lib/ast/nfcast_parse.cpp lib/ast/nfcast_nodes.cpp lib/ast/nfcast_lib.cpp lib/ast/nfcast_tier.cpp lib/ast/nfcast_jit.cpp lib/ast/nfcast_jitprof.cpp lib/ast/nfcast_bytecode.cpp tools/lua54bc/lua54_chunk.cpp)
 unset NFCAST_TIER NFCAST_TIER_COUNT NFCAST_TIER_THRESHOLD NFCAST_TIER_DEBUG NFCAST_GC_STRESS NFCAST_INLINE NFCAST_INLINE_WARM NFCAST_EXT NFCAST_BIND NFCAST_FFI
@@ -49,13 +50,13 @@ export NFCXX="$PWD/nfcxx"   # the tier finds the driver itself, but the cases ru
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 for be in $backends; do
   jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
-  out=$tmp/$be; mkdir -p "$out"; objs=(); pids=(); bad=0
+  out=$tmp/$be; mkdir -p "$out"; objs=(); bad=0
   for f in "${srcs[@]}" tests/ast/driver.cpp tests/ast/engine.cpp tests/ast/tier.cpp tests/ast/jit.cpp; do   # compile in parallel
     o=$out/$(basename "$f" .cpp).o; objs+=("$o")
     while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.05; done
-    (NFCXX_BACKEND=$be ./nfcxx -c -O2 -I lib/ast "$f" -o "$o" > "$o.log" 2>&1) & pids+=($!)
+    job "$o" env NFCXX_BACKEND=$be ./nfcxx -c -O2 -I lib/ast "$f" -o "$o"
   done
-  for p in "${pids[@]}"; do wait "$p" || bad=1; done
+  jobs_ok "${objs[@]}" || bad=1
   if [ $bad = 1 ]; then echo "FAIL $be ast (build)"; cat "$out"/*.log | grep -v prelinker | head -40; fail=1; continue; fi
   eng=(); drv=(); tie=(); jt=()
   for o in "${objs[@]}"; do
@@ -79,7 +80,6 @@ for be in $backends; do
   tres=$(cat "$out/tier.log")
   jres=$(cat "$out/jit.log")
   n=0
-  case_pids=()
   for lua in tests/ast/cases/*.lua tests/ast/luajit/*.lua; do
     name=$(basename "$lua" .lua); dir=$(dirname "$lua")
     for cfg in "0 NFCAST_INLINE=1 plain" "0 NFCAST_INLINE_WARM=1 inline-early" "0 NFCAST_INLINE=0 no-inline" \
@@ -89,17 +89,18 @@ for be in $backends; do
       tag=$name.$label
       while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.02; done
       (
+        # the .fail file is there until the case has passed, so a case that is killed counts as failed
+        echo "$be|$dir|$name|$label|$tag" > "$out/$tag.fail"
         mkdir -p "$out/tcache/$tag"
-        if ! (cd "$dir" && env "$inl" NFCXX_BACKEND=$be NFCAST_TIER=$tier NFCAST_TIER_THRESHOLD=1 NFCAST_TIER_CACHE="$out/tcache/$tag" "$out/driver" $jit "$name.lua" > "$out/$tag.out" 2> "$out/$tag.err") ||
-           ! cmp -s "$out/$tag.out" "$dir/$name.out"; then
-          echo "$be|$dir|$name|$label|$tag" > "$out/$tag.fail"
+        if (cd "$dir" && env "$inl" NFCXX_BACKEND=$be NFCAST_TIER=$tier NFCAST_TIER_THRESHOLD=1 NFCAST_TIER_CACHE="$out/tcache/$tag" "$out/driver" $jit "$name.lua" > "$out/$tag.out" 2> "$out/$tag.err") &&
+           cmp -s "$out/$tag.out" "$dir/$name.out"; then
+          rm "$out/$tag.fail"
         fi
       ) &
-      case_pids+=($!)
     done
     n=$((n + 1))
   done
-  for p in "${case_pids[@]}"; do wait "$p" 2>/dev/null || true; done
+  wait
   for ffail in "$out"/*.fail; do
     [ -e "$ffail" ] || continue
     IFS='|' read -r fbe fdir fname flabel ftag < "$ffail"
@@ -254,13 +255,13 @@ for be in $backends; do
   # only in a build with -DNFCAST_COUNT_NODES (the default build compiles the counter out, so its count is 0). This block builds the
   # whole engine and the driver once more with that define, into $out/count, and runs tests/ast/counts/loop.lua there: it makes exactly
   # 28 evaluations (its comment works them out, by phase of the arithmetic node). The default driver must report 0.
-  cdir=$out/count; mkdir -p "$cdir"; cobjs=(); cpids=(); cbad=0
+  cdir=$out/count; mkdir -p "$cdir"; cobjs=(); cbad=0
   for f in "${srcs[@]}" tests/ast/driver.cpp; do
     o=$cdir/$(basename "$f" .cpp).o; cobjs+=("$o")
     while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.05; done
-    (NFCXX_BACKEND=$be ./nfcxx -c -O2 -DNFCAST_COUNT_NODES -I lib/ast "$f" -o "$o" > "$o.log" 2>&1) & cpids+=($!)
+    job "$o" env NFCXX_BACKEND=$be ./nfcxx -c -O2 -DNFCAST_COUNT_NODES -I lib/ast "$f" -o "$o"
   done
-  for p in "${cpids[@]}"; do wait "$p" || cbad=1; done
+  jobs_ok "${cobjs[@]}" || cbad=1
   cnt_ok=1
   if [ $cbad = 1 ] || ! NFCXX_BACKEND=$be ./nfcxx "${cobjs[@]}" -o "$cdir/driver" > "$cdir/link.log" 2>&1; then
     echo "FAIL $be ast node counts (count build)"; head -10 "$cdir"/*.log | grep -v prelinker; cnt_ok=0; fail=1
@@ -334,10 +335,10 @@ for be in $backends; do
     if ! NFCXX_BACKEND=$be scripts/setup-sqlvm.sh > "$cdir/sqlvm.log" 2>&1 && [ ! -f build/sqlite/src/sqlite3.c ]; then
       echo "skip $be ast sql counts: no SQLite source (scripts/setup-sqlite.sh --src-only)"
     else
-      sobjs=("$cdir/sql_machine.o" "$cdir/sql_driver.o"); spids=(); sbad=0
-      (NFCXX_BACKEND=$be ./nfcxx -c -O2 -DNFCAST_COUNT_NODES -I lib/ast -I build/sqlvm/src lib/ast/nfcast_sqlvm.cpp -o "$cdir/sql_machine.o" > "$cdir/sql_machine.o.log" 2>&1) & spids+=($!)
-      (NFCXX_BACKEND=$be ./nfcxx -c -O2 -I lib/ast -I build/sqlvm/src tests/ast/sqlvm/driver.cpp -o "$cdir/sql_driver.o" > "$cdir/sql_driver.o.log" 2>&1) & spids+=($!)
-      for p in "${spids[@]}"; do wait "$p" || sbad=1; done
+      sobjs=("$cdir/sql_machine.o" "$cdir/sql_driver.o"); sbad=0
+      job "$cdir/sql_machine.o" env NFCXX_BACKEND=$be ./nfcxx -c -O2 -DNFCAST_COUNT_NODES -I lib/ast -I build/sqlvm/src lib/ast/nfcast_sqlvm.cpp -o "$cdir/sql_machine.o"
+      job "$cdir/sql_driver.o" env NFCXX_BACKEND=$be ./nfcxx -c -O2 -I lib/ast -I build/sqlvm/src tests/ast/sqlvm/driver.cpp -o "$cdir/sql_driver.o"
+      jobs_ok "${sobjs[@]}" || sbad=1
       for o in "${cobjs[@]}"; do [ "$(basename "$o")" = driver.o ] || sobjs+=("$o"); done
       if [ $sbad = 0 ] && NFCXX_BACKEND=$be ./nfcxx "${sobjs[@]}" "build/sqlvm/$be/nfcast_sqlvm_shim.o" -o "$cdir/sqldriver" -lpthread -ldl -lm > "$cdir/sqllink.log" 2>&1 &&
          (cd tests/ast/counts && NFCAST_COUNT_LINES="$cdir/sql.cg" "$cdir/sqldriver" sql.lua > "$out/sql.out") &&
