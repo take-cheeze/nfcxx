@@ -257,4 +257,26 @@ grep -Eq '^mrustc-asm-emit restored=[1-9]' cache.log || { cat cache.log; exit 1;
 # one helper process serves a build's cache requests; a process per request gives the same keys
 NFCXX_CACHE_ONESHOT=1 "$driver" --cache=fresh --cache-log=cache.log main.rs -o program
 grep -q '^mrustc hit ' cache.log || { cat cache.log; exit 1; }
+# A build that goes through the Ruby stages runs both in one worker of its own, started before the frontend; with
+# NFCXX_BACKEND_WORKER=0 they are two processes, and the caches are the same ones either way.
+cat >main.rs <<EOF
+#[inline(never)] fn kept(x: i32) -> i32 { x * 3 }
+#[inline(never)] fn edited(x: i32) -> i32 { x + 1 }
+fn main() { println!("{}", edited(kept(5))); }
+EOF
+rm -rf worker
+NFCXX_PATHB_SSA_BUILD_BACKEND=ruby "$driver" --cache=worker main.rs -o program
+[[ $(./program) == 16 ]]
+sed -i.bak 's/x + 1/x + 2/' main.rs
+: >cache.log
+"$driver" --cache=worker --cache-log=cache.log main.rs -o program
+[[ $(./program) == 17 ]]
+grep -q '^mrustc-backend ' cache.log || { cat cache.log; exit 1; }
+grep -Eq '^mrustc-asm-emit restored=[1-9]' cache.log || { cat cache.log; exit 1; }
+sed -i.bak 's/x + 2/x + 3/' main.rs
+: >cache.log
+NFCXX_BACKEND_WORKER=0 "$driver" --cache=worker --cache-log=cache.log main.rs -o program
+[[ $(./program) == 18 ]]
+! grep -q '^mrustc-backend ' cache.log || { cat cache.log; exit 1; }
+grep -Eq '^mrustc-asm-emit restored=[1-9]' cache.log || { cat cache.log; exit 1; }
 echo "mrustc cache checks passed"

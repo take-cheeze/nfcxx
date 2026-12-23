@@ -89,13 +89,12 @@ rescue StandardError, SystemExit => e
   MonomirMemo.instance_variable_set(:@state, nil)
 end
 
-$pathb_ssa_source_digest = begin
-  d = Digest::SHA256.new
-  %w[pathb-ssa-build pathb-ssa.rb pathb-egraph.rb pathb-ssa-qbe.rb pathb-nothrow.rb pathb-function-cache.rb].each do |name|
-    d << Digest::SHA256.file(File.join(ROOT, "scripts", name)).digest
-  end
-  d.digest
-end
+# (the files' digests one after another, as PathbFunctionCache#parse adds them itself: a worker's builds and a plain
+# build's then share the SSA function cache's version, which a build's own worker relies on, scripts/mrustc-monomir.sh)
+$pathb_ssa_source_digest =
+  %w[pathb-ssa-build pathb-ssa.rb pathb-egraph.rb pathb-ssa-qbe.rb pathb-nothrow.rb pathb-function-cache.rb].map do |name|
+    Digest::SHA256.file(File.join(ROOT, "scripts", name)).digest
+  end.join
 
 def probe_bsf
   target = ENV["PATHB_QBE_TARGET"]

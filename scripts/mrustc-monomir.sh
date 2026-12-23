@@ -4,6 +4,7 @@
 # The program's own code and the monomorphised generics it uses go through QBE. The rest of the
 # standard library is the one mrustc built with gcc (its rlib objects), linked in unchanged.
 #   NFCXX_PATHB_SSA_BUILD_BACKEND=auto|ruby|mrbbc  SSA implementation for builds without Ruby cache hooks
+#   NFCXX_BACKEND_WORKER=0  an edit build runs the translator and the SSA step as two Ruby processes, not in one worker
 #   NFCXX_SSA_JOBS=N  large SSA builds use up to four processes by default (a first build: the module in N parts), 1 for serial
 #   NFCXX_LD=lld       choose a linker as in nfcxx (empty selects system cc choice; unset: mold, else lld, where installed)
 #   NFCXX_SSA_OBJECT_CACHE=1  experimental per-function objects (Linux x86-64 with NFCXX_CACHE)
@@ -111,11 +112,29 @@ cache_request() {
   fi
 }
 
+backend_in=7 backend_out=7
 backend_request() {
   local result
-  printf '%s\0' "$#" "$@" >&7 || return 1
-  IFS= read -r result <&7 || return 1
+  printf '%s\0' "$#" "$@" >&"$backend_out" || return 1
+  IFS= read -r result <&"$backend_in" || return 1
   [ "$result" = 0 ]
+}
+
+# A build that will go through the Ruby stages (a cache directory that a build has filled: an edit) starts the session's
+# backend worker for itself, before the frontend: Ruby starts and loads the translator and the SSA step while mrustc
+# runs, and both stages then run in that one process, where they were two started one after the other. It keeps nothing
+# between builds (no memo) and ends with this one. NFCXX_BACKEND_WORKER=0 gives the two processes back.
+backend_start() {
+  [ "${NFCXX_BACKEND_WORKER:-}" != 0 ] && [ -z "${NFCXX_MRUSTC_BACKEND_SESSION:-}" ] && [ -n "$cache_state" ] || return 0
+  [ -d "$cache/mrustc/ssa" ] && [ "${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto}" = auto ] || return 0
+  [ -z "${NFCXX_CACHE_ONESHOT:-}" ] && [ -z "${NFCXX_SSA_OBJECT_CACHE:-}" ] && [ "${BASH_VERSINFO[0]}" -ge 4 ] || return 0
+  tool_path mkfifo && "$REPLY" "$tmp/backend-in" "$tmp/backend-out" 2>/dev/null || return 0
+  ( [ "$cache_proc" != own ] || exec 4<&- 5>&-
+    NFCXX_SESSION_MEMO=0 exec ruby --disable-gems -r"$root/scripts/nfcxx-iseq-cache.rb" \
+      "$root/scripts/mrustc-backend-session.rb" <"$tmp/backend-in" >"$tmp/backend-out" ) &
+  exec 10>"$tmp/backend-in" 11<"$tmp/backend-out" || return 0
+  backend_in=11 backend_out=10
+  NFCXX_MRUSTC_BACKEND_SESSION=1
 }
 
 cache_state=""
@@ -148,6 +167,7 @@ compile_frontend() {
     mv "$session/prog.mir" "$tmp/prog.mir"
     return
   fi
+  backend_start
   # The program: mrustc writes the monomir dump (<out>.mir); the binary it also builds is not used.
   MRUSTC_TARGET_VER=${MRUSTC_TARGET_VER:-1.90} "$mrustc" "$src" -o "$tmp/prog" -L "$std" --edition 2021 \
     -C codegen-type=monomir ${extra[@]+"${extra[@]}"} >"$tmp/mrustc.log" 2>&1 ||

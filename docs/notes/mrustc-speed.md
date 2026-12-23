@@ -674,3 +674,23 @@ the prologue and module passes run in one process, and the lowering is already s
 flat (regular expression scans 15% in a dozen places, the collector 20%, which turning off did not help outside the
 session).
 
+## A build's own worker
+
+An edit outside a session started Ruby three times: the cache helper, the translator and the SSA step, the last two one
+after the other, each starting the interpreter (12 ms) and loading its scripts (15 to 25 ms) before any work. A build
+whose cache directory a build has filled now starts the session's backend worker for itself before the frontend
+(`backend_start` in `scripts/mrustc-monomir.sh`): Ruby starts and loads both stages while mrustc runs, and both stages
+then run in that one process, with the collector off as in a session. The worker keeps nothing between builds and ends
+with the build; `NFCXX_BACKEND_WORKER=0` gives the two processes back. A first build still takes the compiled helper.
+
+The worker's SSA function cache version was its own (a digest of the scripts' digests where a plain build adds them one
+after another), so a session and a plain build had never shared that cache; they now do.
+
+Measured, alternating on one cache directory, an edit of a leaf function of `speed.rs -O`: 247, 286 and 300 ms with
+the worker against 346, 347, 364 and 387 ms without. `run-session.py`'s ordinary edit: a median of 322 ms where it was
+446 to 483 ms (the session's own: 268 ms). `tests/mrustc/run-cache.sh` builds an edit both ways.
+
+What Ruby still costs in such an edit: the worker's own stages 70 to 100 ms for a leaf edit (about 200 ms when the
+edited function is `main`, which is real lowering), against about 60 ms in a session, where the memo saves the scans of
+the dump; and the cache helper's start before the frontend, about 30 ms.
+
