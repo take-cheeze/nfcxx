@@ -12,6 +12,7 @@
 
 
 enum class Arch : uint8_t { X86_64, I386, ARM64, RISCV64 };
+enum class Format : uint8_t { ELF, COFF, MACHO };
 #if defined(__aarch64__)
 constexpr Arch HOST_ARCH = Arch::ARM64;
 #elif defined(__riscv)
@@ -44,7 +45,10 @@ struct qbeas::Sym {
 	uint64_t common_size = 0, common_align = 0;
 	int index = 0; // in .symtab
 	int group = 0; // the group section of a signature that nothing else defines
-	bool temp() const { return name.empty() || (name.size() > 1 && name[0] == '.' && name[1] == 'L'); }
+	uint16_t coff_type = 0;
+	uint8_t coff_class = 0;
+	bool local_name = false; // by the format's rule
+	bool temp() const { return name.empty() || local_name; }
 	bool ifunc() const { return type == 10; }
 };
 
@@ -101,6 +105,7 @@ struct Section {
 	bool after_data = false;
 	char mapping = 0;       // arm64, riscv64: what the last mapping symbol says, 'x' or 'd'
 	bool said_arch = false; // riscv64: the first $x names the architecture
+	uint8_t comdat = 0; // COFF: the kind of selection
 	uint64_t code_base = 0; // arm64, riscv64: where the fixed bytes were last known to be 4-aligned
 	bool nobits() const { return type == 8; }
 	bool exec() const { return flags & 4; }
@@ -150,6 +155,7 @@ struct Conditional {
 struct Asm {
 	// options
 	Arch arch = HOST_ARCH;
+	Format format = Format::ELF;
 	std::string input, comp_dir;
 	bool relax_relocs = true, noexecstack = false;
 	bool rvc = false; // riscv64: compressed instructions, and a linker that relaxes (as cc -c has it)
@@ -285,6 +291,31 @@ struct Asm {
 
 	// riscv64.cpp
 	void riscv_instruction(std::string_view name);
+
+	// coff.cpp
+	struct Seh { // a .seh_proc
+		struct Code {
+			Sym *at;
+			uint32_t v;
+			uint8_t op, slots;
+		};
+		Section *sec = nullptr, *data = nullptr;
+		Sym *start = nullptr, *prologue = nullptr, *handler = nullptr;
+		std::vector<Code> codes;
+		uint8_t frame = 0, flags = 0;
+	} seh;
+	std::deque<Section> parts; // of .xdata, and in joins where they go
+	std::vector<std::pair<Section *, Section *>> joins;
+	Sym *defining = nullptr; // .def
+	Section *coff_section(const std::string &name, uint64_t flags, bool nobits);
+	void coff_section_directive();
+	bool coff_directive(std::string_view d);
+	Section *seh_section(const char *base);
+	bool seh_directive(std::string_view d);
+	void seh_end();
+	void join_parts();
+	void coff_reloc(Section &s, uint64_t at, Value v, int size, uint8_t type);
+	std::string write_coff();
 
 	// dwarf.cpp
 	void cfi_directive(std::string_view d);

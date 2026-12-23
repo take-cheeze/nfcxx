@@ -4,7 +4,7 @@
 # Assembles each FILE.s with qbe-as and with GNU as and compares the two objects: every section's header, bytes and
 # relocations, the groups and the symbols. Section, symbol and relocation order are not compared, and strings a debug
 # section refers to are compared by their text (the producer's differs).
-# Usage: scripts/qbe-as-check.rb [-v] [--arch=x86_64|i386|arm64|riscv64] [--allow-refused] [--as-opt=OPT] FILE.s...   (AS, QBE_AS_BIN)
+# Usage: scripts/qbe-as-check.rb [-v] [--arch=x86_64|i386|arm64|riscv64|mingw64] [--allow-refused] [--as-opt=OPT] FILE.s...   (AS, QBE_AS_BIN)
 #   A file qbe-as refuses (status 3) that GNU as takes is a failure, unless --allow-refused.
 require "tmpdir"
 require "open3"
@@ -13,20 +13,54 @@ require "etc"
 ROOT = File.expand_path("..", __dir__)
 ARCH = ARGV.grep(/\A--arch=/).last.to_s.delete_prefix("--arch=").then { |a| a.empty? ? "x86_64" : a }
 ARGV.reject! { |a| a.start_with?("--arch=") }
-abort "qbe-as-check: --arch is x86_64, i386, arm64 or riscv64" unless %w[x86_64 i386 arm64 riscv64].include?(ARCH)
+abort "qbe-as-check: --arch is x86_64, i386, arm64, riscv64 or mingw64" unless %w[x86_64 i386 arm64 riscv64 mingw64].include?(ARCH)
 host = RbConfig::CONFIG["host_cpu"]
 cross = if ARCH == "arm64" && host !~ /aarch64|arm64/ then "aarch64-linux-gnu-as"
         elsif ARCH == "riscv64" && host !~ /riscv64/ then "riscv64-linux-gnu-as"
+        elsif ARCH == "mingw64" then "x86_64-w64-mingw32-as"
         else "as"
         end
 GAS = ENV["AS"].to_s.empty? ? cross : ENV["AS"]
 GAS_OPTS = { "x86_64" => ["--64"], "i386" => ["--32"], "riscv64" => %w[-march=rv64imafdc_zicsr_zifencei -misa-spec=20191213] }.fetch(ARCH, [])
 # (with -mno-relax: neither relaxation nor compressed instructions, GNU as's default -march)
 NO_RELAX = ARCH == "riscv64" && ARGV.include?("--as-opt=-mno-relax")
+OURS_OPTS = ARCH == "mingw64" ? %w[--arch=x86_64 --format=coff] : ["--arch=#{ARCH}"]
 OURS = ENV["QBE_AS_BIN"].to_s.empty? ? File.join(ROOT, "build/qbe-as/qbe-as") : ENV["QBE_AS_BIN"]
+
+# COFF, in the same form
+def read_coff(d)
+  machine, count, time, at, n, _, flags = d.unpack("vvVVVvv")
+  strings = d[(at + 18 * n)..]
+  text = ->(o) { strings[o...strings.index("\0", o)] }
+  name = ->(b) { b[0] == "/" ? text.(b[1..].to_i) : b.unpack1("Z8") }
+  heads = (0...count).map do |i|
+    b = d[20 + 40 * i, 40]
+    f = b[8..].unpack("VVVVVVvvV")
+    { name: name.(b[0, 8]), size: f[2], raw: f[3], rel: f[4], nrel: f[6], flags: f[8] }
+  end
+  seen = Hash.new(0)
+  heads.each { |h| h[:key] = "#{h[:name]}##{seen[h[:name]] += 1}" }
+  symbols = {}
+  i = 0
+  while i < n
+    b = d[at + 18 * i, 18]
+    value, sec, type, cls, aux = b[8..].unpack("Vs<vCC")
+    nm = b[0, 4] == "\0\0\0\0" ? text.(b[4, 4].unpack1("V")) : b.unpack1("Z8")
+    more = aux.positive? ? d[at + 18 * (i + 1), 18 * aux] : ""
+    more = "" if type == 0x20 # (GNU as gives the first function of a file one of zeros)
+    symbols[i] = [nm, sec.positive? ? heads[sec - 1][:key] : sec, value, type, cls, more]
+    i += 1 + aux
+  end
+  sections = heads.to_h do |h|
+    relocs = (0...h[:nrel]).map { |k| d[h[:rel] + 10 * k, 10].unpack("VVv") }.map { |off, s, type| [off, type, symbols[s].first(4)] }
+    [h[:key], { type: 0, flags: h[:flags], align: 0, ent: 0, size: h[:size], data: h[:raw].zero? ? "" : d[h[:raw], h[:size]], relocs: relocs.sort_by { |r| r.first(2) } }]
+  end
+  { ident: [machine, time, flags], sections: sections, groups: [], symbols: symbols.values.sort_by(&:inspect) }
+end
 
 def read_obj(path)
   d = File.binread(path)
+  return read_coff(d) if ARCH == "mingw64"
   e32 = d.getbyte(4) == 1
   shoff = e32 ? d[32, 4].unpack1("V") : d[40, 8].unpack1("Q<")
   num, strndx = d[e32 ? 48 : 60, 4].unpack("vv")
@@ -127,7 +161,7 @@ verbose = !ARGV.delete("-v").nil?
 allow = !ARGV.delete("--allow-refused").nil?
 opts, files = ARGV.partition { |a| a.start_with?("--as-opt=") }
 opts = opts.map { |a| a.delete_prefix("--as-opt=") }
-abort "usage: qbe-as-check.rb [-v] [--arch=x86_64|i386|arm64|riscv64] [--allow-refused] [--as-opt=OPT] FILE.s..." if files.empty?
+abort "usage: qbe-as-check.rb [-v] [--arch=x86_64|i386|arm64|riscv64|mingw64] [--allow-refused] [--as-opt=OPT] FILE.s..." if files.empty?
 abort "qbe-as-check: no #{OURS} (scripts/qbe-as.rb builds it)" unless File.executable?(OURS)
 Dir.mktmpdir("qbe-as-check") do |tmp|
   queue = Queue.new
@@ -137,7 +171,7 @@ Dir.mktmpdir("qbe-as-check") do |tmp|
     g = File.join(tmp, "#{i}.gas.o")
     o = File.join(tmp, "#{i}.ours.o")
     ge, gs = Open3.capture2e(GAS, *(NO_RELAX ? [] : GAS_OPTS), *opts, "-o", g, src)
-    oe, os = Open3.capture2e(OURS, "--arch=#{ARCH}", *opts, "-o", o, src)
+    oe, os = Open3.capture2e(OURS, *OURS_OPTS, *opts, "-o", o, src)
     next [:error, "status #{os.exitstatus || "signal #{os.termsig}"}: #{oe.lines.first}"] unless os.success? || os.exitstatus == 3
     next os.success? ? [:laxer, ge.lines.grep(/Error/).first] : [:both, nil] unless gs.success?
     next [:refused, oe.lines.first] unless os.success?

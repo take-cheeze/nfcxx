@@ -50,7 +50,7 @@ def csky_assembler(prefix)
 end
 
 # The parts of tools/qbe-as (a list: the compiled helper has no Dir.glob)
-QBE_AS_SOURCES = %w[base.h qbe-as.h x86-encode.h x86-avx512.h main.cpp parse.cpp macro.cpp x86.cpp arm64.cpp sve.cpp riscv64.cpp object.cpp dwarf.cpp].freeze
+QBE_AS_SOURCES = %w[base.h qbe-as.h x86-encode.h x86-avx512.h main.cpp parse.cpp macro.cpp x86.cpp arm64.cpp sve.cpp coff.cpp riscv64.cpp object.cpp dwarf.cpp].freeze
 
 # The path of tools/qbe-as's executable, built first when a source is newer, or nil when it cannot be had (no C++ compiler, a
 # tree that cannot be written). A failed build is not tried again until a source changes (build/qbe-as/qbe-as.failed). It is always
@@ -66,15 +66,15 @@ def qbe_as_executable
   system({ "CXX" => "c++" }, *build, err: File::NULL) && fresh.call(exe) ? exe : nil
 end
 
-# Assembles x86-64, i386, arm64 and riscv64 ELF with tools/qbe-as, whose objects are those of "cc -c". False when it does not take the
-# file (status 3), which "cc -c" then assembles. NFCXX_PATHB_AS: "gas" never uses it; "qbe-as" makes it an error when it cannot be
+# Assembles x86-64, i386, arm64 and riscv64 ELF with tools/qbe-as, whose objects are those of "cc -c", and Windows x64 COFF, as MinGW's as.
+# False when it does not take the file (status 3), which "cc -c" (or MinGW's as) then assembles. NFCXX_PATHB_AS: "gas" never uses it; "qbe-as" makes it an error when it cannot be
 # built. ERR: a file for its messages.
 def own_assembler?(target, asopt, s_path, out, err)
   as = ENV["NFCXX_PATHB_AS"].to_s
   return false if as == "gas"
 
   die("pathb-cc: NFCXX_PATHB_AS=#{as}: qbe-as or gas") unless as.empty? || as == "qbe-as"
-  arch = { "amd64_sysv" => "x86_64", "i386" => "i386", "arm64" => "arm64", "rv64" => "riscv64" }[target]
+  arch = { "amd64_sysv" => "x86_64", "i386" => "i386", "arm64" => "arm64", "rv64" => "riscv64", "amd64_win" => "x86_64" }[target]
   return false if arch.nil?
 
   exe = qbe_as_executable
@@ -82,7 +82,8 @@ def own_assembler?(target, asopt, s_path, out, err)
     die("pathb-cc: tools/qbe-as cannot be built (scripts/qbe-as.rb)") unless as.empty?
     return false
   end
-  rc = status_of(exe, "--arch=#{arch}", *asopt, "-o", out, s_path, err: err)
+  format = target == "amd64_win" ? "coff" : "elf"
+  rc = status_of(exe, "--arch=#{arch}", "--format=#{format}", *asopt, "-o", out, s_path, err: err)
   return true if rc == 0
   return false if rc == 3
 
@@ -672,7 +673,11 @@ if csky == 1
   end
   run!(csky_assembler(csky_prefix), "-mcpu=#{csky_cpu}", *asopt, "-o", out, s_path)
 elsif mingw == 1
-  run!(ENV["NFCXX_MINGW_AS"].to_s.empty? ? "x86_64-w64-mingw32-as" : ENV["NFCXX_MINGW_AS"], *asopt, "-o", out, s_path)
+  # NFCXX_MINGW_AS: another assembler with GNU as's command line
+  other = ENV["NFCXX_MINGW_AS"].to_s
+  unless other.empty? && own_assembler?("amd64_win", asopt, s_path, out, File.join(tmp, "#{n}.as"))
+    run!(other.empty? ? "x86_64-w64-mingw32-as" : other, *asopt, "-o", out, s_path)
+  end
 elsif !ENV["NFCXX_GCC"].to_s.empty?
   # cosmocc does not take assembly input; the QBE output is x86_64 ELF, as gcc-cc does (--cosmo)
   run!("as", *asopt, "-o", out, s_path)

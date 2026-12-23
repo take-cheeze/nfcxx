@@ -1,7 +1,7 @@
 # Path B for Windows x64 (MinGW-w64)
 
 Path B compiles C and C++ for Windows x64 with `scripts/pathb-cc.rb --target=mingw64`. The output is a COFF object for
-MinGW-w64's toolchain: `x86_64-w64-mingw32-as` assembles it and `x86_64-w64-mingw32-g++` links it, with MinGW's C runtime
+MinGW-w64's toolchain: `tools/qbe-as` assembles it (or `x86_64-w64-mingw32-as`, for what it refuses; `docs/notes/pathb-qbe-as.md`) and `x86_64-w64-mingw32-g++` links it, with MinGW's C runtime
 and libstdc++. Programs run on Windows, or under Wine. `tests/poly/win32.sh` builds the nfcpoly Win32 test host this way (the
 host, the library and Lua; see "Tests" below).
 

@@ -16,6 +16,10 @@ enum Shape : uint8_t {
 	V_VECK,  // and back
 	V_K3, V_K2, V_KSHIFT, V_KMOV, // of mask registers only, in VEX
 	V_MOVD, V_MOVQ, V_MOVSCALAR, V_MASKBITS,
+	V_INSERT, V_EXTRACT, // a general register or an element in memory, with an immediate
+	V_FROMINT, V_TOINT,  // conversions of a scalar
+	V_MASKSTORE,
+	V_BLEND,             // V_RVM and a fourth register in the immediate's place
 };
 // how wide what is in memory is, and so rm as a register: the vector's, a part of it, or a number of bytes
 enum Tuple : uint8_t { T_FULL, T_HALF, T_QUARTER, T_EIGHTH, T_ONE, T_16, T_32, T_DUP };
@@ -384,6 +388,60 @@ struct VTable {
 			one(w ? "vpmovq2m" : "vpmovd2m", 2, 2, 0x39, (uint8_t)w, V_VECK, F_NOMASK);
 		}
 
+		// with general registers; the width of theirs is in the name's end, or the register says it
+		static const struct {
+			const char *n;
+			uint8_t map, op, w, elem, out;
+		} lanes[] = {{"b", 3, 0x20, 0, 1, 0x14}, {"w", 1, 0xc4, 0, 2, 0x15}, {"d", 3, 0x22, 0, 4, 0x16}, {"q", 3, 0x22, 1, 8, 0x16}};
+		for (auto &l : lanes) {
+			add(std::string("vpinsr") + l.n + "$", {V_INSERT, 1, l.map, l.op, l.w, 0, T_ONE, F_IMM | F_NOMASK | F_VEX, -1, l.elem});
+			add(std::string("vpextr") + l.n + "$", {V_EXTRACT, 1, 3, l.out, l.w, 0, T_ONE, F_IMM | F_NOMASK | F_VEX, -1, l.elem});
+		}
+		add("vextractps$", {V_EXTRACT, 1, 3, 0x17, 0, 0, T_ONE, F_IMM | F_NOMASK | F_VEX, -1, 4});
+		add("vinsertps$", {V_RVM, 1, 3, 0x21, 0, 0, T_ONE, F_IMM | F_SCALAR | F_NOMASK | F_VEX});
+		for (int d = 0; d < 2; d++) {
+			const uint8_t pp = (uint8_t)(2 + d);
+			const std::string s = d ? "sd" : "ss";
+			for (const char *g : {"", "l", "q"}) {
+				const uint8_t w = *g == 'q';
+				const int8_t any = *g ? -1 : -2; // -2: the register says it
+				add("vcvtsi2" + s + g, {V_FROMINT, pp, 1, 0x2a, w, 0, T_ONE, F_SCALAR | F_NOMASK | F_VEX, any});
+				add("vcvtusi2" + s + g, {V_FROMINT, pp, 1, 0x7b, w, 0, T_ONE, F_SCALAR | F_NOMASK, any});
+				add("vcvt" + s + "2si" + g, {V_TOINT, pp, 1, 0x2d, w, 0, T_ONE, F_SCALAR | F_NOMASK | F_VEX | F_ROUND, any, (uint8_t)(d ? 8 : 4)});
+				add("vcvtt" + s + "2si" + g, {V_TOINT, pp, 1, 0x2c, w, 0, T_ONE, F_SCALAR | F_NOMASK | F_VEX | F_SAE, any, (uint8_t)(d ? 8 : 4)});
+				if (*g)
+					continue; // (no such names)
+				add("vcvt" + s + "2usi" + g, {V_TOINT, pp, 1, 0x79, w, 0, T_ONE, F_SCALAR | F_NOMASK | F_ROUND, any, (uint8_t)(d ? 8 : 4)});
+				add("vcvtt" + s + "2usi" + g, {V_TOINT, pp, 1, 0x78, w, 0, T_ONE, F_SCALAR | F_NOMASK | F_SAE, any, (uint8_t)(d ? 8 : 4)});
+			}
+		}
+
+		// what has no EVEX form
+		static const struct {
+			const char *n;
+			uint8_t pp, map, op;
+			Shape s;
+			uint32_t f;
+		} old[] = {{"vaddsubps", 3, 1, 0xd0, V_RVM, 0}, {"vaddsubpd", 1, 1, 0xd0, V_RVM, 0}, {"vhaddps", 3, 1, 0x7c, V_RVM, 0}, {"vhaddpd", 1, 1, 0x7c, V_RVM, 0},
+		           {"vhsubps", 3, 1, 0x7d, V_RVM, 0}, {"vhsubpd", 1, 1, 0x7d, V_RVM, 0}, {"vphaddw", 1, 2, 0x01, V_RVM, 0}, {"vphaddd", 1, 2, 0x02, V_RVM, 0},
+		           {"vphaddsw", 1, 2, 0x03, V_RVM, 0}, {"vphsubw", 1, 2, 0x05, V_RVM, 0}, {"vphsubd", 1, 2, 0x06, V_RVM, 0}, {"vphsubsw", 1, 2, 0x07, V_RVM, 0},
+		           {"vpsignb", 1, 2, 0x08, V_RVM, 0}, {"vpsignw", 1, 2, 0x09, V_RVM, 0}, {"vpsignd", 1, 2, 0x0a, V_RVM, 0}, {"vtestps", 1, 2, 0x0e, V_RM, 0},
+		           {"vtestpd", 1, 2, 0x0f, V_RM, 0}, {"vptest", 1, 2, 0x17, V_RM, 0}, {"vlddqu", 3, 1, 0xf0, V_RM, F_MEM}, {"vdpps$", 1, 3, 0x40, V_RVM, F_IMM},
+		           {"vdppd$", 1, 3, 0x41, V_RVM, F_IMM | F_SCALAR}, {"vmpsadbw$", 1, 3, 0x42, V_RVM, F_IMM}, {"vblendps$", 1, 3, 0x0c, V_RVM, F_IMM},
+		           {"vblendpd$", 1, 3, 0x0d, V_RVM, F_IMM}, {"vpblendw$", 1, 3, 0x0e, V_RVM, F_IMM}, {"vblendvps", 1, 3, 0x4a, V_BLEND, 0},
+		           {"vblendvpd", 1, 3, 0x4b, V_BLEND, 0}, {"vpblendvb", 1, 3, 0x4c, V_BLEND, 0}, {"vrcpps", 0, 1, 0x53, V_RM, 0}, {"vrsqrtps", 0, 1, 0x52, V_RM, 0},
+		           {"vaesimc", 1, 2, 0xdb, V_RM, F_SCALAR}, {"vaeskeygenassist$", 1, 3, 0xdf, V_RM, F_IMM | F_SCALAR}, {"vphminposuw", 1, 2, 0x41, V_RM, F_SCALAR},
+		           {"vmaskmovps", 1, 2, 0x2c, V_RVM, F_MEM}, {"vmaskmovpd", 1, 2, 0x2d, V_RVM, F_MEM}, {"vpmaskmovd", 1, 2, 0x8c, V_RVM, F_MEM}};
+		for (auto &x : old)
+			one(x.n, x.pp, x.map, x.op, 0, x.s, x.f | F_ONLYVEX);
+		one("vmaskmovps>", 1, 2, 0x2e, 0, V_MASKSTORE, F_ONLYVEX);
+		one("vmaskmovpd>", 1, 2, 0x2f, 0, V_MASKSTORE, F_ONLYVEX);
+		one("vpmaskmovd>", 1, 2, 0x8e, 0, V_MASKSTORE, F_ONLYVEX);
+		one("vpmaskmovq>", 1, 2, 0x8e, 1, V_MASKSTORE, F_ONLYVEX);
+		one("vpmaskmovq", 1, 2, 0x8c, 1, V_RVM, F_MEM | F_ONLYVEX);
+		add("vrcpss", {V_RVM, 2, 1, 0x53, 0, 0, T_ONE, F_ONLYVEX | F_SCALAR});
+		add("vrsqrtss", {V_RVM, 2, 1, 0x52, 0, 0, T_ONE, F_ONLYVEX | F_SCALAR});
+
 		// the mask registers' own
 		for (const char *c = "bwdq"; *c; c++) {
 			uint8_t pp = *c == 'b' || *c == 'd', w = *c == 'd' || *c == 'q';
@@ -486,6 +544,12 @@ template <class Out> struct VectorEncoder {
 				bad();
 			return put(o[1].num, 0, o[0], bytes(o[0].cls), d, false, 1, i.op);
 		}
+		if (i.shape >= V_INSERT) {
+			general(o, n, evex);
+			if (imm >= 0)
+				e.as.byte(imm);
+			return;
+		}
 		// which operands are which
 		const bool three = i.shape == V_RVM || i.shape == V_COUNT, store = i.shape == V_MR;
 		if (n != (three ? 3 : 2))
@@ -560,6 +624,68 @@ template <class Out> struct VectorEncoder {
 			put(r.num, three ? o[1].num : 0, rm, len, d, evex, size, i.op);
 		if (imm >= 0)
 			e.as.byte(imm);
+	}
+
+	void general(Op *o, int n, bool evex) {
+		const Op &a = o[0], &b = o[n - 1];
+		if (rounding >= 0 && (i.shape != V_TOINT || a.mem() || !(i.flags & (uint32_t)(rounding == 4 ? F_SAE : F_ROUND))))
+			bad();
+		if (i.shape == V_MASKSTORE) {
+			if (n != 3 || !vec(a) || !o[1].is(a.cls) || !b.mem())
+				bad();
+			return put(a.num, o[1].num, b, bytes(a.cls), a, false, 1, i.op);
+		}
+		if (i.shape == V_BLEND) {
+			if (n != 4 || !vec(b) || !a.is(b.cls) || !o[2].is(b.cls) || (!o[1].mem() && !o[1].is(b.cls)))
+				bad();
+			Op r;
+			r.num = b.num;
+			Op m = o[1];
+			if (m.seg)
+				e.as.byte(m.seg);
+			m.seg = 0;
+			e.vex(0x66, 3, bytes(b.cls) == 32, i.op, r, o[2].num, m, false, 1);
+			return e.as.byte(a.num << 4);
+		}
+		VInsn x = i;
+		VectorEncoder s{e, x, rounding};
+		x.predicate = -1;
+		auto width = [&](const Op &g) {
+			if (i.predicate == -2 && g.is(R64))
+				x.w = 1;
+			if (i.predicate == -2 ? !g.is(R32) && !g.is(R64) : !g.is(i.w ? R64 : R32))
+				bad();
+		};
+		if (e.i386 && (i.w || a.is(R64) || b.is(R64)))
+			bad();
+		const int elem = i.elem ? i.elem : i.w ? 8 : 4;
+		switch (i.shape) {
+		case V_INSERT:
+			if (n != 3 || !o[1].is(XMM) || !b.is(XMM) || (!a.mem() && !a.is(i.w ? R64 : R32) && !(a.is(R64) && elem <= 2)))
+				bad();
+			return s.put(b.num, o[1].num, a, 16, b, evex, elem, i.op);
+		case V_EXTRACT:
+			if (n != 2 || !a.is(XMM))
+				bad();
+			if (!b.mem() && !b.is(i.w ? R64 : R32) && !(b.is(R64) && elem <= 4 && !(i.op == 0x16)))
+				bad();
+			if (i.op == 0x15 && !b.mem()) { // (the older form)
+				x.map = 1;
+				return s.put(b.num, 0, a, 16, b, evex, elem, 0xc5);
+			}
+			return s.put(a.num, 0, b, 16, b, evex, elem, i.op);
+		case V_FROMINT:
+			if (n != 3 || !o[1].is(XMM) || !b.is(XMM))
+				bad();
+			if (!a.mem())
+				width(a);
+			return s.put(b.num, o[1].num, a, 16, b, evex, i.w ? 8 : 4, i.op);
+		default:
+			if (n != 2 || (!a.mem() && !a.is(XMM)))
+				bad();
+			width(b);
+			return s.put(b.num, 0, a, 16, b, evex, elem, i.op);
+		}
 	}
 
 	void masks(Op *o, int n) {

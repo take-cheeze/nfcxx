@@ -1,7 +1,8 @@
 # The assembler for QBE's output
 
 `tools/qbe-as` assembles what QBE (`amd64_sysv`, `i386`, `arm64`, `rv64`) and Path B write into an x86-64, i386, arm64 or riscv64 ELF object
-(`--arch=x86_64`, `--arch=i386`, `--arch=arm64`, `--arch=riscv64`; the host's by default).
+(`--arch=x86_64`, `--arch=i386`, `--arch=arm64`, `--arch=riscv64`; the host's by default), or an x86-64 COFF object for Windows
+(`--arch=x86_64 --format=coff`).
 
 It is Path B's assembler for x86-64, arm64 (`PATHB_QBE_TARGET=arm64`, or an arm64 host), riscv64 (`rv64`) and `--i386` Linux objects: `scripts/pathb-cc.rb`
 runs it in place of `cc -c`. `scripts/setup-pathb.sh` builds it (`scripts/qbe-as.rb`, into `build/qbe-as`), else the first compile
@@ -12,7 +13,9 @@ tried again until a source changes (`build/qbe-as/qbe-as.failed`). `NFCXX_PATHB_
 - `gas`: always `cc -c`, that is GNU as;
 - `qbe-as`: the same as unset, but an assembler that cannot be built is an error.
 
-`--m16`, `--target=mingw64`, `--target=csky` and the other hosts keep their assemblers (`csky`'s is the tree's own, `tools/csky-as`). The linker is still the toolchain's.
+`--target=mingw64` takes it too, with `x86_64-w64-mingw32-as` for what it refuses; `NFCXX_MINGW_AS` names another assembler to run instead.
+
+`--m16`, `--target=csky` and the other hosts keep their assemblers (`csky`'s is the tree's own, `tools/csky-as`). The linker is still the toolchain's.
 Path B has no riscv64 text for its own helpers (`ASM_HELPERS` in `scripts/pathb-ssa-build`: `pathb_check` and others), so a unit that
 needs one is refused here and by `cc` alike.
 
@@ -63,6 +66,10 @@ relocations, COMDAT groups, `.cfi_*` and `.loc`, and AVX-512 (F, BW, DQ, VL, CD,
 written by hand). Not: expressions of symbols other than a difference, code for other modes, and forms GNU as takes only with a warning
 or a guess (no operand size, an immediate it shortens).
 
+For Windows (`coff.cpp`) the reference is MinGW's `as` 2.41. It takes `.section` with PE flags, `.linkonce`, `.def` ... `.endef`, `.seh_*` (into
+`.pdata` and `.xdata`), `.secrel32`, `.rva`, `.comm` and `.lcomm`. Not: `.weak`, `.cfi_*`, `.loc`, debug sections, `@` operands, and a
+reference to a place inside another COMDAT section (GNU as adds the offset twice).
+
 On every architecture it takes `.macro`, `.rept`, `.irp`, `.irpc`, `.exitm`, `.purgem` and the `.if` family (`macro.cpp`). Not: `.altmacro`,
 `.error`, `.ifeqs`, a `'` or a name with a dot in a macro, blanks beside an operator in a macro's argument, and `.exitm` in a `.rept`.
 
@@ -112,6 +119,11 @@ The parts for one architecture are `x86.cpp` and `x86-encode.h` (both x86 ones),
   starts anew after a `call`, a `%hi`, an alignment and a `.zero` (`Section::breaks`). It also does where a 4 KiB buffer of GNU as's is full, which
   qbe-as does not follow: a branch near its limit could then have another, as valid, size (not seen in 34,000 random sources).
 
+- COFF: `L...` is a local name as `.L...` is. A field holds the addend, relative to its end. A global symbol in the same section is
+  resolved, unlike ELF's, and other references become the section's symbol and an offset, unless the target is undefined, common or in
+  a COMDAT section. `/` begins a comment only at the start of a statement, sections are padded to their alignment, and the alignment of a
+  `.comm` goes to the linker through `.drectve`.
+
 ## Speed
 
 On a 21 MB source (1.7 million lines) it takes 0.16-0.20 s where `as` takes 0.21-0.31 s. A typical unit takes about 2.5 ms with
@@ -121,6 +133,6 @@ either; not starting the `cc` driver saves another 1.5 ms.
 
 `tests/qbe-as/run.sh` compares objects with GNU as's (for arm64 and riscv64: `aarch64-linux-gnu-as` and `riscv64-linux-gnu-as` on another host) for its cases, every padding length, random sources, QBE's tests and Path
 B's output, checks what must be refused, the library (`lib.c`, 8 threads), the encoder without text (`encode.cpp`: every mnemonic with random
-operands), random statements of AVX-512, LSE and SVE, right and wrong (`lines.rb`: it must take what GNU as takes, less some of SVE), random macros (`macros.rb`) and when the driver uses and builds it, and runs programs built with it (the arm64 and riscv64 ones under
+operands), random statements of AVX-512, LSE and SVE, right and wrong (`lines.rb`: it must take what GNU as takes, less some of SVE), random macros (`macros.rb`), random Windows sources (`coff.rb`, against `x86_64-w64-mingw32-as` when it is installed) and when the driver uses and builds it, and runs programs built with it (the arm64 and riscv64 ones under
 qemu-user). `scripts/qbe-as-check.rb FILE.s...` compares the two
-assemblers on any source; `scripts/qbe-as-fuzz.rb DIR [COUNT] [SEED]` writes random ones. Both take `--arch=`.
+assemblers on any source; `scripts/qbe-as-fuzz.rb DIR [COUNT] [SEED]` writes random ones. Both take `--arch=`; the first also `--arch=mingw64`.

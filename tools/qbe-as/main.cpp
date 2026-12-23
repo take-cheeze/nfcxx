@@ -23,6 +23,10 @@ int main(int argc, char **argv) {
 			as.arch = Arch::ARM64;
 		else if (a == "--arch=riscv64")
 			as.arch = Arch::RISCV64;
+		else if (a == "--format=elf")
+			as.format = Format::ELF;
+		else if (a == "--format=coff")
+			as.format = Format::COFF;
 		else if (a == "-mno-relax" || a == "-mrelax")
 			as.rvc = a == "-mrelax";
 		else if (a == "--noexecstack")
@@ -30,7 +34,7 @@ int main(int argc, char **argv) {
 		else if (a == "-mrelax-relocations=no" || a == "-mrelax-relocations=yes")
 			as.relax_relocs = a.back() == 's';
 		else if (a == "--help") {
-			puts("usage: qbe-as [--arch=x86_64|i386|arm64|riscv64] [--noexecstack] [-mrelax-relocations=yes|no] [-mno-relax] -o FILE.o FILE.s");
+			puts("usage: qbe-as [--arch=x86_64|i386|arm64|riscv64] [--format=elf|coff] [--noexecstack] [-mrelax-relocations=yes|no] [-mno-relax] -o FILE.o FILE.s");
 			puts("-mno-relax: riscv64 without compressed instructions and linker relaxation");
 			puts("Exit status 3: something in FILE.s or the options is not supported.");
 			return 0;
@@ -39,6 +43,10 @@ int main(int argc, char **argv) {
 			return 3;
 		} else
 			as.input = a;
+	}
+	if (as.format == Format::COFF && (as.arch != Arch::X86_64 || as.noexecstack)) {
+		fprintf(stderr, "qbe-as: COFF objects are for x86_64 only, and have no --noexecstack\n");
+		return 3;
 	}
 	if (as.input.empty()) {
 		fprintf(stderr, "qbe-as: no input file\n");

@@ -46,6 +46,17 @@ def avx512(names, i386)
   ops = rand < 0.7 ? [a, v.sample, d] : [a, d]
   ops.unshift(%w[{rn-sae} {rd-sae} {ru-sae} {rz-sae} {sae}].sample) if rand < 0.12
   ops.unshift("$#{[0, 1, 3, 0x55, 255, 17].sample}") if rand < (m.end_with?("$") ? 0.95 : 0.2)
+  if rand < 0.15 # of the shapes of a few
+    r = ->(c) { register.(c) }
+    g = ->(names) { rand < 0.3 ? memory.() : names.sample }
+    e = i386 ? %w[%eax %edi] : %w[%eax %edi %r9d]
+    q = i386 ? e : e + %w[%rax %r10]
+    return ["vpinsr#{%w[b w d q].sample} $#{rand(9)}, #{g.(q)}, #{r.("x")}, #{r.("x")}", "vpextr#{%w[b w d q].sample} $#{rand(9)}, #{r.("x")}, #{g.(q)}",
+            "vextractps $#{rand(4)}, #{r.("x")}, #{g.(q)}", "vinsertps $#{rand(256)}, #{rand < 0.3 ? memory.() : r.("x")}, #{r.("x")}, #{r.("x")}",
+            "vcvt#{%w[si usi].sample}2#{%w[ss sd].sample}#{["", "l", "q"].sample} #{g.(q)}, #{r.("x")}, #{r.("x")}",
+            "vcvt#{["", "t"].sample}#{%w[ss sd].sample}2#{%w[si usi].sample}#{["", "l", "q"].sample} #{rand < 0.3 ? memory.() : r.("x")}, #{q.sample}",
+            "v#{%w[blendvps blendvpd pblendvb].sample} #{r.(l)}, #{rand < 0.3 ? memory.() : r.(l)}, #{r.(l)}, #{r.(l)}"].sample
+  end
   "#{m.sub(/[$%>]\z/, "")} #{ops.join(", ")}"
 end
 
@@ -140,8 +151,8 @@ Dir.mktmpdir do |d|
   errors = IO.popen([as, *opts, "-o", "#{d}/all.o", "#{d}/all.s", err: [:child, :out]], &:read)
   wrong = {}
   errors.scan(/all\.s:(\d+): ((?:Error|Warning).*)/) { wrong[$1.to_i - 1 - prefix.count("\n")] ||= $2 }
-  # (GNU as has no check of the two sizes here, and makes the instruction of ymm)
-  lines.each_with_index { |l, i| wrong[i] ||= "bad" if l.match?(/\Avcvttps2dq %([xy])mm\d+, %(?!\1)[xy]mm/) }
+  # (GNU as has no check of the two sizes here)
+  lines.each_with_index { |l, i| wrong[i] ||= "bad" if l.match?(/\Avcvttps2dq %([xy])mm\d+, %(?!\1)[xy]mm|\Avcvtu?si2s[sd](?:l %r(?!\d+d)|q %(?:e|r\d+d))/) }
   over, under, both = [], [], []
   lines.each_index { |i| (ours[i] == "1" ? (wrong[i] ? over : both) : wrong[i] ? [] : under) << i }
   over.first(10).each { |i| puts "taken, but GNU as: #{lines[i]}: #{wrong[i]}" }

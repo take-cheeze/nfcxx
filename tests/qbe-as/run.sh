@@ -1,5 +1,5 @@
 #!/bin/bash
-# tools/qbe-as, the x86-64, i386, arm64 and riscv64 assembler: its objects against GNU as's (scripts/qbe-as-check.rb) for the sources in cases/
+# tools/qbe-as, the x86-64 (Linux and Windows), i386, arm64 and riscv64 assembler: its objects against GNU as's (scripts/qbe-as-check.rb) for the sources in cases/
 # and cases-*/, code paddings of every length, random sources, QBE's own tests and Path B's output; what it must refuse; the
 # library; the encoder without text (encode.cpp); and the driver, which uses it unless NFCXX_PATHB_AS=gas. Path B's output and the driver need the Path B harness (scripts/setup-pathb.sh) and
 # build/qbe. The x86 parts need an x86-64 host, the arm64 part an arm64 one or aarch64-linux-gnu-as (and for the program that
@@ -25,15 +25,15 @@ check() { # NAME FILE.s...: identical to GNU as's, none refused
   else echo "FAIL $name"; head -n 40 <<< "$out"; tail -n 1 <<< "$out"; fail=1; fi
 }
 
-refuses() { # ARCH, sources on stdin: what is not certain is refused with status 3 and no object
+refuses() { # ARCH [OPTION], sources on stdin: what is not certain is refused with status 3 and no object
   local refused=0 l rc
   while IFS= read -r l; do
     printf '%b\n' "$l" > "$work/r.s"; rm -f "$work/r.o"
-    "$bin" --arch="$1" -o "$work/r.o" "$work/r.s" 2> "$work/r.err"; rc=$?
+    "$bin" --arch="$1" ${2-} -o "$work/r.o" "$work/r.s" 2> "$work/r.err"; rc=$?
     if [ $rc -ne 3 ] || [ -e "$work/r.o" ] || [ ! -s "$work/r.err" ]; then echo "FAIL not refused ($rc): $l"; fail=1; fi
     refused=$((refused + 1))
   done
-  echo "ok $1 refusals: $refused sources"
+  echo "ok $1${2+ $2} refusals: $refused sources"
 }
 lines() { # KIND AS [--subset]: random statements, right and wrong
   local out
@@ -200,6 +200,34 @@ L
     "${cross}g++" "$work/a64cc.o" -o "$work/a64cc.out" && [ "$($run "$work/a64cc.out")" = "$program_out" ] || { echo "FAIL arm64 driver"; fail=1; }
   check "arm64 driver" --arch=arm64 "$work"/a64cc/*.s
 }
+mingw64_tests() { # Windows x64
+  check "mingw64 cases" --arch=mingw64 tests/qbe-as/cases-mingw64/*.s
+  tests/qbe-as/coff.rb "$work/coff" "$n" "$seed"
+  check "mingw64 random sources" --arch=mingw64 --allow-refused "$work"/coff/*.s
+  refuses x86_64 --format=coff <<'L'
+\t.weak foo
+\t.type foo, @function
+\t.scl 2
+\t.seh_proc f\nf:\tnop
+\t.seh_pushreg %rbx
+\t.seh_proc f\n\t.seh_setframe %rbp, 8\n\t.seh_endproc
+\tcall foo@PLT
+\tmovq foo@GOTPCREL(%rip), %rax
+\t.section .debug_info,"dr"
+\t.section .foo,"q"
+\t.section .foo,"dr"\n\t.section .foo,"x"
+\t.cfi_startproc
+\t.loc 1 2
+\t.linkonce maybe
+\tcall x\n\t.section .text$f,"x"\n\t.linkonce\n\tnop\nx:\tnop
+\t.quad a-b
+L
+  if [ -x build/qbe/qbe ]; then
+    qbe_tests amd64_win
+    sed -i -E '/^\s*\.(type|size)\s/d' "$work"/qbe-amd64_win/*.s # (which scripts/pathb-ssa-build leaves out)
+    check "QBE's tests for mingw64" --arch=mingw64 "$work"/qbe-amd64_win/*.s
+  fi
+}
 i386_tests() {
   check "i386 cases" --arch=i386 tests/qbe-as/cases-i386/*.s tests/qbe-as/cases-any/*.s
   lines avx512-i386 as
@@ -329,6 +357,8 @@ parts=()
 [ $arm64 = 1 ] && part arm64 || echo "qbe-as: no GNU as for arm64: that part is skipped"
 [ $riscv64 = 1 ] && part riscv64 || echo "qbe-as: no GNU as for riscv64: that part is skipped"
 [ $x86 = 1 ] && part i386
+mingw=0; gas x86_64-w64-mingw32-as && mingw=1
+[ $mingw = 1 ] && part mingw64 || echo "qbe-as: no MinGW GNU as: that part is skipped"
 for i in "${parts[@]}"; do
   wait "${i#*:}" || fail=1
   cat "$work/${i%:*}.log"

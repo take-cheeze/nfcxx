@@ -356,6 +356,8 @@ static void riscv_apply(Asm &as, Section &s, uint64_t at, Value v, int size, uin
 		s.relocs.push_back({at, 51, nullptr, v.c});
 }
 
+static bool format_coff(const Asm &as) { return as.format == Format::COFF; }
+
 // A field of the section: its value, or a relocation.
 static void apply(Asm &as, Section &s, uint64_t at, Value v, int size, uint8_t type, bool pcrel) {
 	if (as.arch == Arch::RISCV64)
@@ -391,6 +393,8 @@ static void apply(Asm &as, Section &s, uint64_t at, Value v, int size, uint8_t t
 		return;
 	}
 	Sym *t = v.add;
+	if (format_coff(as) && !(t->sec == &s && pcrel))
+		return as.coff_reloc(s, at, v, size, type);
 	bool forced = t->weak || t->ifunc() || t->unique || !t->sec;
 	bool here = t->sec == &s && !forced;
 	bool arm64 = as.arch == Arch::ARM64;
@@ -409,7 +413,7 @@ static void apply(Asm &as, Section &s, uint64_t at, Value v, int size, uint8_t t
 		break;
 	case R_BRANCH:
 	case R_CALL:
-		if (here && !(t->global && type == R_CALL)) {
+		if (here && (!(t->global && type == R_CALL) || format_coff(as))) {
 			int64_t x = (int64_t)as.addr(t) + v.c - (int64_t)at;
 			if (!fits(x))
 				refuse("branch out of range");
@@ -422,7 +426,7 @@ static void apply(Asm &as, Section &s, uint64_t at, Value v, int size, uint8_t t
 			type = type == R_CALL || ((forced || t->global) && v.c == -4) ? R_PLT32 : R_PC32;
 		break;
 	case R_PC8: case R_PC16: case R_PC32: case R_PC64:
-		if (here && !t->global) {
+		if (here && (!t->global || format_coff(as))) {
 			int64_t x = (int64_t)as.addr(t) + v.c - (int64_t)at;
 			if (!fits(x))
 				refuse("value does not fit");
@@ -562,6 +566,7 @@ void Asm::finish() {
 					align_frag(s.align, rvc ? 0 : -1, 0); // (zeros where a linker relaxes)
 				}
 			}
+	join_parts();
 	for (Section &s : sections)
 		start_relax(s);
 	for (bool again = true; again;) {
@@ -655,6 +660,8 @@ static_assert(sizeof(ElfSym32) == 16 && sizeof(ElfRel32) == 8, "ELF layout");
 } // namespace
 
 std::string Asm::write() {
+	if (format == Format::COFF)
+		return write_coff();
 	std::vector<Shdr> sh(1);
 	Strtab shstr, str;
 	line = 0;

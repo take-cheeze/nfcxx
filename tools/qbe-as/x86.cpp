@@ -290,6 +290,33 @@ void Asm::instruction(std::string_view name) {
 			refuse("instruction not supported: " + std::string(e.name) + *p);
 		auto it = table().t.find(e.name);
 		if (it == table().t.end()) {
+			if (e.name == "rex.W" && format == Format::COFF) { // MinGW's tail calls, for the unwinder
+				byte(0x48);
+				const size_t at = cur->data.size();
+				std::string_view n = this->name();
+				if (n != "jmp" && n != "call")
+					refuse("instruction not supported after rex.W: " + std::string(n));
+				instruction(n);
+				if (cur->data.size() == at || cur->data[at] != 0xff)
+					refuse("operands not supported after rex.W");
+				return;
+			}
+			if (e.name.substr(0, 3) == "cmp" && e.name.size() > 6) { // cmpltsd: cmpsd $1
+				static const char *const predicates[] = {"eq", "lt", "le", "unord", "neq", "nlt", "nle", "ord"};
+				const std::string_view kind = e.name.substr(e.name.size() - 2), what = e.name.substr(3, e.name.size() - 5);
+				for (int k = 0; k < 8; k++)
+					if (what == predicates[k] && (kind == "ps" || kind == "pd" || kind == "ss" || kind == "sd")) {
+						e.operands();
+						if (e.n != 2)
+							e.bad();
+						e.ops[2] = e.ops[1];
+						e.ops[1] = e.ops[0];
+						e.ops[0] = imm(k);
+						e.n = 3;
+						names.push_back("cmp" + std::string(kind));
+						return e.run(table().t.find(names.back())->second);
+					}
+			}
 			if (e.name[0] != 'v' && e.name[0] != 'k')
 				refuse("instruction not supported: " + std::string(e.name));
 			e.operands();

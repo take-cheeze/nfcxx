@@ -34,6 +34,7 @@ Sym *Asm::sym(std::string_view n) {
 	if (r.second) {
 		syms.emplace_back();
 		syms.back().name = n;
+		syms.back().local_name = (n.size() > 1 && n[0] == '.' && n[1] == 'L') || (format != Format::ELF && !n.empty() && n[0] == 'L');
 		r.first->second = &syms.back();
 	}
 	return r.first->second;
@@ -319,6 +320,8 @@ struct Parser {
 			refuse("expression expected");
 		v.add = as.sym(n);
 		if (*as.p == '@') {
+			if (as.format != Format::ELF)
+				refuse("relocation not supported");
 			if (as.arch == Arch::ARM64)
 				refuse("relocation not supported");
 			as.p++;
@@ -665,6 +668,10 @@ void Asm::assign(Sym *s) {
 }
 
 void Asm::directive(std::string_view d) {
+	if (format == Format::COFF && coff_directive(d))
+		return;
+	if (d.substr(0, 5) == ".cfi_" && format == Format::COFF)
+		refuse("directive not supported: " + str(d));
 	if (d.substr(0, 5) == ".cfi_")
 		return cfi_directive(d);
 	auto it = directives.find(d);
@@ -947,6 +954,8 @@ void Asm::run(const char *src) {
 	bss = section(".bss", "", 8, 3, 0);
 	if (arch == Arch::RISCV64)
 		text->align = rvc ? 2 : 4;
+	if (format == Format::COFF)
+		text->align = data->align = bss->align = 16;
 	for (;;) {
 		ws();
 		char c = *p;
@@ -961,7 +970,7 @@ void Asm::run(const char *src) {
 			after_label = false;
 			continue;
 		}
-		if (c == '#') {
+		if (c == '#' || (c == '/' && format == Format::COFF)) {
 			while (*p && *p != '\n')
 				p++;
 			continue;
