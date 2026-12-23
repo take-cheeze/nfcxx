@@ -1,6 +1,7 @@
 #!/usr/bin/env ruby
 # One build per line. The server reads requests only on object cache misses.
 require "tmpdir"
+require "fileutils"
 require "io/nonblock"
 require "socket"
 
@@ -134,7 +135,11 @@ Dir.mktmpdir do |dir|
         pending = false
         File.delete("#{dir}/prog.mir") if File.exist?("#{dir}/prog.mir")
         File.write("#{dir}/log", "")
-        ok = system(env, "#{root}/scripts/mrustc-monomir.sh", src, "-o", out, *flags,
+        # The build's own directory, emptied here: the driver then runs neither mktemp nor rm.
+        build_tmp = "#{dir}/build"
+        FileUtils.rm_rf(build_tmp)
+        Dir.mkdir(build_tmp, 0o700)
+        ok = system(env.merge("NFCXX_BUILD_TMP" => build_tmp), "#{root}/scripts/mrustc-monomir.sh", src, "-o", out, *flags,
                     pipes.merge(in: File::NULL))
         puts(ok ? "ok" : "failed")
       end

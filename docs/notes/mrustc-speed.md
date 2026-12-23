@@ -535,3 +535,33 @@ one leaf edit, each step run alone nine times and the best taken: the SSA step t
 starting and loading its scripts (13 ms of work, with QBE); the translator 73 ms, of which 27 ms is loading. In a
 session neither loads.
 
+## The frontend, the link and the driver's commands
+
+A session edit of a leaf function, by the driver's own trace (`set -x` with `$EPOCHREALTIME`), before: the frontend 80 to
+120 ms, the backend worker about 80 ms, `as` 8 ms, the link about 52 ms, and about 25 ms in the driver's other commands
+(`dirname`, `mktemp`, three command substitutions, `grep`, `grep`, `sed -i`, `sed -n`, `rm -rf`, and four requests to the
+cache helper).
+
+- The driver's commands. The script's directory is a parameter expansion; the paths of `cc`, `as` and the linker are
+  found by a loop over `PATH` (`tool_path`) and not by `$(command -v ...)`, each of which is a fork; a session gives the
+  build an empty directory (`NFCXX_BUILD_TMP`) and removes it itself, so there is no `mktemp` and no `rm`; the backend
+  worker undoes QBE's `_x24_` escaping in the assembly and writes the crates' list, which were a `grep`, a `sed -i` and
+  a `sed -n`; the assembly cache's check reads `asm-done` before it greps. What is left besides the cache requests
+  (about 13 ms for four) is `as`.
+- The link is of the standard library's objects at every build (12.7 MB in, 6.5 MB out). The driver takes mold where
+  it is installed, else lld: 46 ms against 58 ms for this link on the host as it was (best of nine each), and the 42
+  fixtures pass with it. Tried and left: `--build-id=none`, `-S`, `-s`, one thread, the objects as an archive or
+  prelinked with `ld -r` (within 3 ms of lld's time); the standard library as a shared object (36 ms), which makes the
+  program depend on a file in the build tree and changes which copy of a weak symbol the library's code uses.
+- The frontend. With symbols (`-s` taken out of the link line in `scripts/setup-mrustc-session.sh`), `perf` shows a
+  flat profile: the snapshot's allocator 16% (taking its lock only when the process has threads, and a shorter release
+  path, changed nothing measurable: the time is the first touch of a freed block), type comparisons, the MIR
+  validation that mrustc runs after each optimisation 4%, stream output for the dump and the name mangling 7%, page
+  faults of the restored image 3%. By phase (under strace): the inlining pass over every monomorphised function is the
+  largest at a quarter, then the dump, monomorphisation and type checking. Nothing here is a fix in this repository;
+  the frontend's time is mrustc compiling the program whole.
+
+After: the same trace shows three edits at 210, 230 and 284 ms (the last with a 120 ms frontend), with the frontend 73 to
+78 ms, the worker 63 to 83 ms, `as` 8 to 11 ms and the link 40 to 50 ms. End to end the medians of ten edits moved
+within the noise (273 to 282 ms against 272 to 284 ms), since the frontend's time varies by more than what was removed.
+

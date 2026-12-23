@@ -184,7 +184,16 @@ while (fields = read_request($stdin))
       require_relative "pathb-function-cache" if ssa_fn_cache == "1"
       require_relative "pathb-ssa-parallel" if use_parallel
       ENV["NFCXX_READ_MEMO_OUT"] = File.join(MEMO_DIR, "read.ir") if MEMO_DIR
-      exit(pathb_ssa_build_main([*ssa_flags, "-o", s_file, ir_file]))
+      ssa_rc = pathb_ssa_build_main([*ssa_flags, "-o", s_file, ir_file])
+      if ssa_rc.zero?
+        # What the driver did with grep and sed after each build: QBE's escaping of a hashed symbol's `$` undone in the
+        # assembly, and the objects of the dump's crates listed.
+        asm = File.read(s_file)
+        File.write(s_file, asm.gsub("_x24_", "$")) if asm.include?("_x24_")
+        crates = File.read(mir_file).scan(/^crate "(.*)\.mir";$/).map { |m| "#{m[0]}.o\n" }.join
+        File.write(File.join(File.dirname(mir_file), "crates"), crates)
+      end
+      exit(ssa_rc)
     end
     # (the dump is the driver's, which removes it once it has the answer)
     mir_text = MEMO_DIR && rc.zero? ? (File.read(mir_file) rescue nil) : nil

@@ -244,7 +244,7 @@ runs mrustc first and keys the backend object on the emitted MIR and dependency 
 The linker always runs using the current crate objects. After a clean build, the
 driver rechecks the cache key and saves the link inputs while the linker runs.
 It waits for both jobs and returns the linker's exit status. On Linux x86-64 the
-driver selects LLD when available. Set `NFCXX_LD=` to keep the system compiler's
+driver selects mold when it is installed, else LLD when available. Set `NFCXX_LD=` to keep the system compiler's
 default linker or set `NFCXX_LD` to an explicit linker name. Requests to keep intermediates or
 report SSA timings bypass the cache. Run `tests/mrustc/run-cache.sh` to check invalidation.
 
