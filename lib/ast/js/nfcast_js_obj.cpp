@@ -426,6 +426,20 @@ Prop* StateImpl::find_own(Object* o, GcObj* key) {
   return nullptr;
 }
 
+static inline bool starts_like_number(GcObj* key) {
+  if (key->gk != G_STR) return false;
+  const std::u16string& s = static_cast<Str*>(key)->s;
+  return !s.empty() && ((s[0] >= u'0' && s[0] <= u'9') || s[0] == u'-' || s[0] == u'I' || s[0] == u'N');
+}
+
+bool StateImpl::ta_no_element(Object* o, const Key& k) {
+  if (o->cls != C_TYPEDARRAY || k.is_index || !starts_like_number(k.atom)) return false;
+  Str* s = static_cast<Str*>(k.atom);
+  if (s->s == u"-0") return true;
+  Str* back;
+  return to_str(Value::number(str_to_num(s->s)), back) && back->s == s->s;
+}
+
 // The two below answer only what needs no more than a look at the properties: everything else (an accessor, a proxy, an
 // array's or a string's `length`, a property to add) is left to get_prop / put_prop, which decide the same way.
 bool StateImpl::get_named(Object* o, Str* name, Ins* site, Value& out) {
@@ -437,7 +451,7 @@ bool StateImpl::get_named(Object* o, Str* name, Ins* site, Value& out) {
   }
   if (name == a_length) return false;
   for (Object* q = o; q; q = q->proto) {
-    if (q->is_proxy) return false;
+    if (q->is_proxy || (q->cls == C_TYPEDARRAY && starts_like_number(name))) return false;
     Prop* p = find_own(q, name);
     if (!p) continue;
     if (p->flags & P_ACCESSOR) return false;
@@ -455,7 +469,7 @@ bool StateImpl::set_named(Object* o, Str* name, Ins* site, Value v) {
   if (at < o->props.size() && o->props[at].key == name) {
     p = &o->props[at];
   } else {
-    if (name == a_length) return false;
+    if (name == a_length || (o->cls == C_TYPEDARRAY && starts_like_number(name))) return false;
     p = find_own(o, name);
     if (!p) return false;
     site->b = static_cast<std::int32_t>(p - o->props.data()) + 1;
@@ -614,6 +628,7 @@ int StateImpl::get_own(Object* o, const Key& k, Value& out, std::uint8_t* flags)
       return 1;
     }
   }
+  if (ta_no_element(o, k)) return 0;
   Prop* p = find_own(o, k.is_index ? atom_of(k) : k.atom);
   if (!p) return 0;
   out = p->v;
@@ -676,7 +691,7 @@ int StateImpl::get_from(Object* o, const Key& k, Value receiver, Value& out, Val
     }
     int r = get_own(o, k, out);
     if (r == 1) return 1;
-    if (r == 0 && k.is_index && o->cls == C_TYPEDARRAY) break;  // an index a typed array has not is not looked up further
+    if (r == 0 && o->cls == C_TYPEDARRAY && (k.is_index || ta_no_element(o, k))) break;  // an element a typed array has not is not looked up further
     if (r == 2) {
       Accessor* acc = static_cast<Accessor*>(out.p);
       if (acc->get.is_undefined()) {
@@ -754,6 +769,7 @@ int StateImpl::put_prop(Value base, const Key& k, Value v, Value* setter) {
     return r ? r : refused(*this, strict, "'set' on proxy: trap returned falsish for property '%s'", k);
   }
   if (k.is_index && o->cls == C_TYPEDARRAY) return ta_put_index(*this, o, k.index, v) ? 1 : -1;
+  if (ta_no_element(o, k)) return ta_put_index(*this, o, 0xffffffffu, v) ? 1 : -1;  // the value is converted, nothing is stored
   if (has_elems(o)) {
     Array* a = static_cast<Array*>(o);
     if (k.is_index && !a->sparse) {
@@ -828,7 +844,7 @@ int StateImpl::has_prop3(Object* o, const Key& k) {
       return truthy(r);
     }
     if (has_own(o, k)) return 1;
-    if (k.is_index && o->cls == C_TYPEDARRAY) return 0;
+    if (o->cls == C_TYPEDARRAY && (k.is_index || ta_no_element(o, k))) return 0;
   }
   return 0;
 }
@@ -845,6 +861,7 @@ bool StateImpl::delete_prop(Object* o, const Key& k, bool& ok) {
     ok = k.index >= ta_length(o);
     return true;
   }
+  if (ta_no_element(o, k)) return true;
   if (k.is_index && has_elems(o)) {
     Array* a = static_cast<Array*>(o);
     if (k.index < a->elems.size() && !a->elems[k.index].is_uninit()) {
@@ -895,6 +912,7 @@ bool StateImpl::define_own(Object* o, const Key& k, Value v, std::uint8_t flags)
     if (!px_call(o, "pxDefine", extra, 2, r)) return false;
     return truthy(r) || throw_type("'defineProperty' on proxy: trap returned falsish");
   }
+  if (ta_no_element(o, k)) return throw_type("Invalid typed array index");
   if (k.is_index && o->cls == C_TYPEDARRAY) {
     if (k.index >= ta_length(o)) return throw_type("Invalid typed array index");
     if ((flags & P_ACCESSOR) || (flags & P_ALL) != P_ALL) return throw_type("Cannot redefine a typed array element");

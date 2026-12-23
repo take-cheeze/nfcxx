@@ -72,6 +72,17 @@ What does nest a run on the C stack is JavaScript called **from C**: a host nati
 `valueOf` / a getter reached from inside a helper (`a + obj`, `String(obj)`, `JSON.stringify`'s `toJSON`, a string
 `replace` with a function).
 
+**The C stack has a budget**, `State::max_c_stack` (192 KiB by default, which fits a 256 KiB stack), measured from where
+the host entered the State. Three things recurse on it and each checks it: the parser (which also counts nested
+constructs), the compiler's walk of statements and expressions, and a nested run or a native called from a native (a
+nested array's `join`). Past the budget the program gets a `SyntaxError` ("Too much nesting") or a `RangeError`, where
+it used to end the process: a `valueOf` that recursed 1000 deep, or a sum of 600 terms, overflowed a 256 KiB stack.
+Operator chains do not recurse at all: `a + b + c + ...` and `a && b && ...` lean to the left as deep as they are
+long, and the compiler walks that spine in a loop, so a concatenation of 100,000 strings compiles. What stays bounded
+by the budget is real nesting (about 240 parentheses, 380 blocks, 430 chained conditionals, 190 `else if`s with the
+default) and chains that lean right or go through calls and members. `tests/nfcast-js/deep.py` runs such programs on a
+256 KiB stack.
+
 **Exceptions** use a handler stack: `TRY_PUSH` records the frame, the handler and the stack depth; a throw cuts back to the
 newest handler of the running `run()`. No C++ exception is involved: a helper that throws sets the pending exception and
 returns false. A `finally` block is compiled inline at each exit of its `try` (fall-through, the handler that re-throws, and
@@ -183,10 +194,38 @@ the programs that break what each one assumes):
   the operands allow it and skips the second. The second instruction stays where it was, for a jump that lands on it
   and for the cases the fused one leaves to it, so no offset, line or stack depth changes.
 
-Not done: the value stack pointer and the instruction pointer live in memory, not in registers, across the loop; calls
-build a frame of eleven fields; the collector visits every object at each collection. An ahead-of-time lowering of a
-closed program (the core scripts are known when the game is built; a plugin's `eval` is not) is the step that the
-article's compilers show to be worth an order of magnitude, and is not started.
+Not done in the evaluator: the value stack pointer and the instruction pointer live in memory, not in registers, across
+the loop (nearly every helper may run JavaScript, which pushes on the same stack, so a local copy would have to be
+written back before each); calls build a frame of eleven fields; the collector visits every object at each collection.
+
+### Ahead of time (a design, not started)
+
+The article's point is that an interpreter in WebAssembly cannot be made fast enough and a compiler can: its compilers
+run integer code at Node's speed where its interpreters need 40 to 67 times as long. A browser build and a PSP build
+have no JIT to fall back on, so for nfcast-js too the next order of magnitude is a lowering done when the player is
+built. What makes it fit this engine and its consumer:
+
+- **What is closed.** A game ships its own `rpg_*.js` and plugins, so the player does not know the program. But the core
+  scripts of one MV / MZ version are the same files in nearly every game, and a plugin changes them by replacing
+  functions on prototypes, not by editing them. So the unit is the function, not the program: the player is built with
+  the lowered functions of the stock core scripts, keyed by a hash of each function's bytecode and constants (taken in
+  `Compiler::finish`, before `fuse`). A function a game's script compiles to the same bytecode runs lowered; any other
+  (an edited core script, a plugin, a damage formula's `eval`) is interpreted. The guard is the hash, checked once per
+  function when it is compiled; nothing is assumed about the rest of the program, so there is no assumption for a
+  dynamic feature to break.
+- **The shape of the lowered code.** One C++ function per `FuncProto` that runs a frame from `f->pc` until control
+  leaves it (a call, a return, a throw, a `yield`) and tells `run()` which. The frame, the value stack and the handlers
+  stay as they are, so the collector, generators, exceptions and a direct `eval` reading the caller's cells need
+  nothing new, and JavaScript calls still do not recurse on the C stack. `Compiler::measure` already knows the stack
+  depth at every instruction, so stack slots become fixed offsets from the frame's base and the operand shuffling is
+  the C++ compiler's to remove. An instruction the emitter has no code for hands the frame to the evaluator at that
+  `pc`, which makes the emitter something that can grow one instruction at a time.
+- **What to expect.** That removes dispatch and stack traffic, not type checks: an estimate (not a measurement) is 3 to
+  5 times on `int_kernel.js` and much less on `objects.js`, whose time is in property lookup, calls and the collector.
+  Numbers unboxed in C++ locals need the next step, types inferred within a function (a local only ever assigned
+  `x | 0`), each inference with its guard.
+- **What to check it with.** The released JZ of the article miscompiled at `-O3` (`Math.ceil(5 / 2)` gave 2). Every
+  lowered function has the evaluator to be compared with: `tests/nfcast-js/cases` and test262 run both ways.
 
 ## What is supported
 
@@ -290,6 +329,8 @@ For test262 what remains is a long tail (the `v` flag, Atomics, the newer import
   safe point;
 - runs `tests/nfcast-js/modules/main.mjs` as a module (a cycle, re-exports, a namespace, top-level `await`, `import()`),
   and, when naraku's tables are built in, `tests/nfcast-js/unicode/property_escapes.js`;
+- runs `deep.py`: operator chains of 100,000 terms, and nesting and recursion from C 5000 deep, on a 256 KiB C stack:
+  each answers or is refused with an error, none ends the process;
 - runs `host.cpp`: natives and their errors, values both ways, the host calling JavaScript and a native calling back, native
   superclasses, host objects, pinned values, promise jobs, buffers shared with the host, the limits.
 

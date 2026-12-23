@@ -24,9 +24,10 @@ static bool stack_overflow(StateImpl& I) { return I.throw_error("RangeError", "M
 
 bool StateImpl::call(Value fn, Value thisv, const Value* args, int n, Value& out) {
   ensure_stack();
+  CEntry entry(*this);
   has_exc = false;
   if (!is_callable(fn)) return throw_type("%s is not a function", inspect(fn, 1).c_str());
-  if (sp + n + 10 > stack_end) return stack_overflow(*this);
+  if (sp + n + 10 > stack_end || c_stack_low()) return stack_overflow(*this);
   Value* save = sp;
   *sp++ = fn;
   *sp++ = thisv;
@@ -50,8 +51,9 @@ bool StateImpl::call(Value fn, Value thisv, const Value* args, int n, Value& out
 
 bool StateImpl::construct(Value fn, const Value* args, int n, Value& out, Value new_target) {
   ensure_stack();
+  CEntry entry(*this);
   if (!is_callable(fn)) return throw_type("%s is not a constructor", inspect(fn, 1).c_str());
-  if (sp + n + 10 > stack_end) return stack_overflow(*this);
+  if (sp + n + 10 > stack_end || c_stack_low()) return stack_overflow(*this);
   Value* save = sp;
   *sp++ = fn;
   *sp++ = Value();
@@ -161,6 +163,7 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
   }
   if (fn->fkind == F_NATIVE) {
     if (construct && !fn->ctor) return throw_type("%s is not a constructor", fn->name && !fn->name->s.empty() ? utf16_to_utf8(fn->name->s).c_str() : "function");
+    if (c_stack_low()) return stack_overflow(*this);  // natives calling natives (a nested array's join) recurse on the C stack
     CallArgs a;
     a.this_val = construct ? Value() : argv[-1];
     a.argv = argv;
@@ -377,7 +380,8 @@ bool StateImpl::resume_gen(GenObj* g, int mode, Value v, RetKind rk, int aux) {
 
 bool StateImpl::resume_nested(GenObj* g, int mode, Value v, Value& out) {
   ensure_stack();
-  if (run_depth > 180) return throw_error("RangeError", "Maximum call stack size exceeded");
+  CEntry entry(*this);
+  if (run_depth > 180 || c_stack_low()) return throw_error("RangeError", "Maximum call stack size exceeded");
   Value* save = sp;
   Frame* before = fp;
   bool ok = resume_gen(g, mode, v, R_NORMAL, 0);
@@ -2186,6 +2190,7 @@ State::~State() {
 
 Result State::exec(std::string_view src, std::string_view filename) {
   I->ensure_stack();
+  StateImpl::CEntry entry(*I);
   I->has_exc = false;
   FuncProto* p = I->compile(src, filename);
   if (!p) return I->error_result();

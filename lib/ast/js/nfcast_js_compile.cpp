@@ -1113,6 +1113,7 @@ struct Compiler {
 
   void statement(Node* n) {
     if (!err.empty()) return;
+    if (I.c_stack_low()) return fail("Too much nesting", n->line);
     line = n->line;
     if (n->t != N_LABELED && n->t != N_FOR && n->t != N_FORIN && n->t != N_FOROF && n->t != N_WHILE && n->t != N_DOWHILE && n->t != N_SWITCH &&
         !pending_labels.empty()) {
@@ -1827,6 +1828,7 @@ struct Compiler {
 
   void expr(Node* n, const std::u16string* hint = nullptr) {
     if (!err.empty()) return;
+    if (I.c_stack_low()) return fail("Too much nesting", n->line);
     line = n->line;
     switch (n->t) {
       case N_NUM:
@@ -2045,17 +2047,27 @@ struct Compiler {
         break;
       }
       case N_BINARY:
-        expr(n->a);
-        expr(n->b);
-        line = n->line;
-        if (n->op == O_IN && n->a->t == N_IDENT && n->a->s[0] == '#') emit(OP_HAS_PRIVATE);
-        else emit(binary_op(n->op));
-        break;
       case N_LOGICAL: {
-        expr(n->a);
-        int j = emit(n->op == '&' ? OP_JMP_F_KEEP : n->op == '|' ? OP_JMP_T_KEEP : OP_JMP_NN_KEEP);
-        expr(n->b);
-        patch(j);
+        // a + b + c + ... leans to the left as deep as it is long (a concatenation over many lines, a long && of
+        // conditions): its operators are compiled from the innermost out in a loop, not by a recursion each.
+        std::vector<Node*> chain;
+        Node* inner = n;
+        for (; inner->a->t == n->t; inner = inner->a) chain.push_back(inner);
+        chain.push_back(inner);
+        expr(inner->a);
+        for (std::size_t i = chain.size(); i-- > 0 && err.empty();) {
+          Node* m = chain[i];
+          if (m->t == N_LOGICAL) {
+            int j = emit(m->op == '&' ? OP_JMP_F_KEEP : m->op == '|' ? OP_JMP_T_KEEP : OP_JMP_NN_KEEP);
+            expr(m->b);
+            patch(j);
+            continue;
+          }
+          expr(m->b);
+          line = m->line;
+          if (m->op == O_IN && m->a->t == N_IDENT && m->a->s[0] == '#') emit(OP_HAS_PRIVATE);
+          else emit(binary_op(m->op));
+        }
         break;
       }
       case N_ASSIGN: assignment(n); break;
@@ -2422,6 +2434,7 @@ FuncProto* StateImpl::compile_eval(std::string_view src, FuncProto* caller, cons
   where.strict = caller->strict;
   where.in_function = site.in_function;
   where.super_prop = site.super_prop;
+  where.c_stack = c_stack_room();
   parse_program(src, ast, where);
   if (!ast.error.empty()) {
     throw_error("SyntaxError", "%s (<eval>:%d)", ast.error.c_str(), ast.error_line);
@@ -2442,6 +2455,7 @@ FuncProto* StateImpl::compile_eval(std::string_view src, FuncProto* caller, cons
 bool StateImpl::compile_module(std::string_view src, std::string_view filename, Ast& ast, ModuleCode& out) {
   ParseContext where;
   where.module = true;
+  where.c_stack = c_stack_room();
   parse_program(src, ast, where);
   std::string name(filename);
   if (!ast.error.empty()) return throw_error("SyntaxError", "%s (%s:%d)", ast.error.c_str(), name.c_str(), ast.error_line);
@@ -2454,7 +2468,9 @@ bool StateImpl::compile_module(std::string_view src, std::string_view filename, 
 
 FuncProto* StateImpl::compile(std::string_view src, std::string_view filename) {
   Ast ast;
-  parse_program(src, ast);
+  ParseContext where;
+  where.c_stack = c_stack_room();
+  parse_program(src, ast, where);
   std::string name(filename);
   if (!ast.error.empty()) {
     throw_error("SyntaxError", "%s (%s:%d)", ast.error.c_str(), name.c_str(), ast.error_line);

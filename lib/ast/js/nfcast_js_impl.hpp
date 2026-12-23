@@ -358,6 +358,36 @@ struct StateImpl {
 
   // ---- heap ----
   GcObj* heap = nullptr;
+  // The C stack used since the host entered the State (State::max_c_stack). The outermost CEntry is where that was.
+  std::uintptr_t c_origin = 0;
+  static std::uintptr_t c_here() {
+#if defined(__GNUC__) || defined(__clang__)
+    return reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
+#else
+    volatile char probe = 0;
+    return reinterpret_cast<std::uintptr_t>(&probe);
+#endif
+  }
+  std::size_t c_stack_used() const {
+    if (!c_origin) return 0;
+    std::uintptr_t at = c_here();
+    return at > c_origin ? at - c_origin : c_origin - at;
+  }
+  bool c_stack_low() const { return c_stack_used() > S.max_c_stack; }
+  std::size_t c_stack_room() const {
+    std::size_t used = c_stack_used();
+    return used < S.max_c_stack ? S.max_c_stack - used : 1;
+  }
+  struct CEntry {
+    StateImpl& I;
+    bool outermost;
+    explicit CEntry(StateImpl& i) : I(i), outermost(!i.c_origin) {
+      if (outermost) I.c_origin = c_here();
+    }
+    ~CEntry() {
+      if (outermost) I.c_origin = 0;
+    }
+  };
   std::size_t nobjs = 0, gc_threshold = 20000;
   std::size_t str_bytes = 0;  // of the strings made since the last collection: a few large ones are due one too
   bool gc_pending = false;
@@ -429,6 +459,9 @@ struct StateImpl {
 
   // Own properties by atom (no index keys, no specials).
   Prop* find_own(Object* o, GcObj* key);
+  // A typed array's key that is a number's text ("1.5", "-0", "NaN", an index past 2^32) without being a valid index:
+  // an element the array has not and never will, not a property (CanonicalNumericIndexString).
+  bool ta_no_element(Object* o, const Key& k);
   // OP_GET_PROP / OP_SET_PROP on an object when a look at its properties (and, to read, its prototypes') settles it;
   // false: the general path. SITE is the instruction, whose `b` remembers where the receiver had the property.
   bool get_named(Object* o, Str* name, Ins* site, Value& out);

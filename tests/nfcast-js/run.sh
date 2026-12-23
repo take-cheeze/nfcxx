@@ -5,6 +5,7 @@
 #     (tests/nfcast-js/regen.sh). Each program runs twice: as is, and collecting at every safe point (NFCAST_JS_GC_STRESS=1),
 #     which must not change the output
 #   - the same for tests/nfcast-js/modules/main.mjs, run as a module
+#   - deep.py runs long and deep programs on a 256 KiB C stack: they answer or are refused, and do not crash
 #   - host.cpp checks the host API: natives, host objects, calls into JavaScript and back, errors, pinned values
 #   NFCAST_JS_SANITIZE=1   builds with -fsanitize=address,undefined
 #   NFCAST_JS_NARAKU=0     builds without naraku's Unicode tables even when 3rd/naraku is there (no \p{...})
@@ -64,6 +65,8 @@ for stress in 0 1; do  # modules: main.mjs and what it imports
     echo "ok   nfcast-js modules (gc stress $stress)"
   fi
 done
+# long and deep programs on a small C stack (not under the sanitizers, whose frames are several times larger)
+if [ "${NFCAST_JS_SANITIZE:-0}" != 1 ]; then python3 tests/nfcast-js/deep.py "$tmp/driver" || fail=1; fi
 for stress in 0 1; do
   if NFCAST_JS_GC_STRESS=$stress "$tmp/host" > "$tmp/host.$stress.out" 2>&1; then
     echo "ok   nfcast-js host (gc stress $stress): $(tail -1 "$tmp/host.$stress.out")"

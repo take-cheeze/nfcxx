@@ -164,3 +164,15 @@ globalThis.g4 = "back"; show(readG4());
   var arr = [1, 2, 3];
   arr[1] = 9; arr[5] = 1; Object.freeze(arr); arr[0] = 7; show(arr.join(), arr.length);
 })();
+
+// ---- typed arrays: a key that is a number's text without being an index is an element they have not, not a property ----
+(function() {
+  var u8 = new Uint8Array(4); u8[-1] = 9; u8[1.5] = 9; u8["-0"] = 3; u8["1e3"]=4; u8.foo = 5;
+  show(u8[-1], u8[1.5], u8["-0"], u8["1e3"], u8.foo, Object.keys(u8).join(), -1 in u8, "1.5" in u8, 1.5 in u8);
+  var f = new Float64Array(2); f["Infinity"] = 1; f.NaN = 2; f["-Infinity"] = 3; f["1.0"] = 4; f["+1"] = 5; f["4294967295"] = 6; f["1e21"]=7; f["1e+21"]=8; f["0.1"]=9; f["01"]=10;
+  show(f.Infinity, f.NaN, f["-Infinity"], f["1.0"], f["+1"], f["4294967295"], f["1e21"], f["1e+21"], f["0.1"], f["01"], Object.keys(f).join());
+  show(delete f["1.5"], delete f[5], delete f[0], Reflect.has(f, "NaN"), "1.0" in f, (() => { try { Object.defineProperty(f, "1.5", {value: 1}); return "defined"; } catch (e) { return e.constructor.name; } })(), Reflect.getOwnPropertyDescriptor(f, "-0"));
+  var order = []; f[1.5] = { valueOf() { order.push("v"); return 1; } }; show(order.join());
+  Object.prototype["2.5"] = "proto"; show(f[2.5], ({})[2.5], f.foo); delete Object.prototype["2.5"];
+  var o = Object.create(f); show(o[1.5], o[9], o[0]);
+})();
