@@ -81,7 +81,8 @@ inline int nfcxx_omp_thread_marked(const void *var, int add)
   return 1;
 }
 
-/* Has a class a constructor, destructor or copy operation of its own? add: 0 or 1 for this one; -1: look it up (-1: not known). Recorded
+/* Has a class a constructor, destructor or copy operation of its own? add: 1 when it has one, and 2 when a copy is
+   more than its bytes; -1: look it up (-1: not known). Recorded
    while its symbols are there: those made in a function are gone when the back end runs. */
 inline int nfcxx_omp_class_marked(const void *type, int add)
 {
@@ -102,6 +103,7 @@ inline int nfcxx_omp_class_marked(const void *type, int add)
      E:EXPR            the value of an expression in a clause, (long)(EXPR); I:EXPR: of an if or final, 0 or 1
      V:ITEM            the address of an item of a list; A:ITEM: of a depend clause; C:ITEM: of a thread_local variable in copyin
      dflt: copy: asgn: dtor:ITEM   a call of the helper that does this for the item's class (nfcxx_omp_prelude)
+     implicit:NAMES    after a task: the local objects of classes that it may take copies of
      comb:OP:ITEM init:OP:ITEM     calls of the functions made from a `declare reduction` */
 typedef struct nfcxx_omp_hidden {
   void *stmt;
@@ -317,6 +319,16 @@ inline char *nfcxx_omp_reduction_text(const char *line, int c)
   }
   return out;
 }
+#endif
+
+#if defined(NFCXX_OMP_CLASSES) || defined(NFCXX_OMP_STATEMENTS)
+BEGIN_EDG_NAMESPACE
+static void nfcxx_omp_mark_class(a_type_ptr t)
+{
+  int copy = !is_trivially_copyable_type(t);
+  (void)nfcxx_omp_class_marked(t, (copy || type_has_nontrivial_default_constructor(t) ? 1 : 0) | (copy ? 2 : 0));
+}
+END_EDG_NAMESPACE
 #endif
 
 #ifdef NFCXX_OMP_CLASSES
@@ -552,7 +564,7 @@ static void nfcxx_omp_item(const char *clause, const char *op, const char *item)
   if (strcmp(clause, "copyin") == 0 && (v = nfcxx_omp_item_var(e)) != NULL && v->is_thread_local)
     (void)nfcxx_omp_hide(nfcxx_omp_key("C:", item), nfcxx_omp_cat("__builtin_addressof(", item, ")", (char *)NULL));
   if (t != NULL && is_class_struct_union_type(t) && !is_template_dependent_type(t))
-    (void)nfcxx_omp_class_marked(t, !is_trivially_copyable_type(t) || type_has_nontrivial_default_constructor(t) ? 1 : 0);
+    nfcxx_omp_mark_class(t);
   cls = t == NULL || is_class_struct_union_type(t) || t->kind == (a_type_kind)tk_template_param;
   if (cls)
     for (i = 0; needs[i].clause != NULL; i++)
@@ -581,6 +593,117 @@ static void nfcxx_omp_item(const char *clause, const char *op, const char *item)
   }
 }
 
+/* ---- the objects of classes that a task copies without naming them ---- */
+
+static void nfcxx_omp_take(a_token_cache *out)
+{
+  cache_curr_token(out);
+  (void)get_token_to_be_cached();
+}
+
+/* The tokens up to the one that closes the bracket which the current token opens. */
+static void nfcxx_omp_take_group(a_token_cache *out)
+{
+  int depth = 0;
+  do {
+    if (curr_token == tok_end_of_source) return;
+    if (curr_token == tok_lparen || curr_token == tok_lbracket || curr_token == tok_lbrace) depth++;
+    else if (curr_token == tok_rparen || curr_token == tok_rbracket || curr_token == tok_rbrace) depth--;
+    nfcxx_omp_take(out);
+  } while (depth > 0);
+}
+
+/* The tokens of the statement that starts at the current one. */
+static void nfcxx_omp_take_statement(a_token_cache *out)
+{
+  a_token_kind k = curr_token;
+  if (k == tok_lbrace) { nfcxx_omp_take_group(out); return; }
+  if (k == tok_for || k == tok_while || k == tok_if || k == tok_switch) {
+    while (curr_token != tok_lparen && curr_token != tok_lbrace && curr_token != tok_semicolon && curr_token != tok_end_of_source) nfcxx_omp_take(out);
+    if (curr_token == tok_lparen) nfcxx_omp_take_group(out);
+    nfcxx_omp_take_statement(out);
+    if (k == tok_if && curr_token == tok_else) { nfcxx_omp_take(out); nfcxx_omp_take_statement(out); }
+    return;
+  }
+  if (k == tok_do || k == tok_try) {
+    nfcxx_omp_take(out);
+    nfcxx_omp_take_statement(out);
+    while (k == tok_try && curr_token == tok_catch) {
+      nfcxx_omp_take(out);
+      if (curr_token == tok_lparen) nfcxx_omp_take_group(out);
+      nfcxx_omp_take_statement(out);
+    }
+    if (k == tok_try) return;
+  }
+  while (curr_token != tok_semicolon && curr_token != tok_end_of_source && curr_token != tok_rbrace) {
+    if (curr_token == tok_lparen || curr_token == tok_lbracket || curr_token == tok_lbrace) nfcxx_omp_take_group(out); else nfcxx_omp_take(out);
+  }
+  if (curr_token == tok_semicolon) nfcxx_omp_take(out);
+}
+
+/* The last parallel or teams construct that was met: where it is, and the scope around it. */
+static a_source_position nfcxx_omp_region;
+static long nfcxx_omp_region_scope = -1;
+static a_routine_ptr nfcxx_omp_region_routine;
+static char *nfcxx_omp_privates;       /* `|NAME|...|`: what clauses of the function's constructs have named as private */
+
+static int nfcxx_omp_before(a_source_position *a, a_source_position *b) { return a->seq < b->seq || (a->seq == b->seq && a->column < b->column); }
+
+/* Can the local variable v be private here, so that a task gets a copy? The lowering decides that; this keeps the front end from making the
+   copy constructor of a class for a variable that is shared, which may have none. */
+static int nfcxx_omp_maybe_private(a_variable_ptr v, const char *name)
+{
+  int n;
+  if (nfcxx_omp_region_scope < 0 || !nfcxx_omp_before(&v->source_corresp.decl_position, &nfcxx_omp_region)) return 1;
+  if (strstr(nfcxx_omp_privates, nfcxx_omp_cat("|", name, "|", (char *)NULL)) != NULL) return 1;
+  /* after the region: then the scope around that is closed, or the innermost */
+  if ((long)scope_stack_top().number == nfcxx_omp_region_scope && nfcxx_omp_before(&nfcxx_omp_region, &pos_curr_token)) return 1;
+  for (n = depth_scope_stack; n > 0; n--) if ((long)scope_stack[n].number == nfcxx_omp_region_scope) return 0;
+  return 1;
+}
+
+/* A task or taskloop: the hidden statements for the local objects of classes that it names, and `implicit:NAMES`. same: a construct that
+   starts a region is on this statement too. */
+static void nfcxx_omp_implicit(a_pending_pragma_list *list, int same)
+{
+  a_token_cache body, again;
+  size_t i, n;
+  char *names = nfcxx_omp_cat("", (char *)NULL), *said = nfcxx_omp_cat("|", (char *)NULL);
+  for (a_shared_pending_pragma &spp : *list)
+    if (spp->descr_ptr->kind == (a_pragma_kind)pk_unrecognized && spp->pragma_text != NULL)
+      for (const char *p = spp->pragma_text; *p != '\0'; ) { char *w = nfcxx_omp_word(&p); if (w[0] != '\0') said = nfcxx_omp_cat(said, w, "|", (char *)NULL); else if (*p != '\0') p++; }
+  nfcxx_omp_take_statement(&body);
+  n = body.length();
+  for (i = 0; i < n; i++) again.append_token(body[i]);
+  rescan_cached_tokens(&again);
+  for (i = 0; i < n; i++) {
+    a_symbol_header_ptr h;
+    a_symbol_locator loc;
+    a_symbol_ptr sym;
+    a_variable_ptr v;
+    a_type_ptr t;
+    char *name;
+    if (!body[i]->is_identifier() || (h = body[i]->get_symbol_locator()->symbol_header) == NULL || h->identifier == NULL) continue;
+    if (i > 0) { a_token_kind k = body[i - 1]->get_kind(); if (k == tok_period || k == tok_arrow || k == tok_colon_colon) continue; }
+    name = nfcxx_omp_trim(h->identifier, h->identifier + h->identifier_length);
+    if (strstr(nfcxx_omp_cat("|", names, "|", (char *)NULL), nfcxx_omp_cat("|", name, "|", (char *)NULL)) != NULL) continue;
+    clear_locator(&loc, &pos_curr_token);
+    (void)find_symbol(name, h->identifier_length, &loc);
+    sym = normal_id_lookup(&loc, IDL_NO_OPTIONS);
+    if (sym != NULL) reduce_projection_symbol_to_fundamental_symbol(sym);
+    if (sym == NULL || !symbol_is(sym, sk_variable) || (v = variable_for_symbol(sym)) == NULL || v->type == NULL || var_has_static_or_thread_storage_duration(v)) continue;
+    t = skip_typerefs(v->type);
+    if (is_any_reference_type(t)) t = skip_typerefs(t->variant.pointer.type);
+    while (t->kind == (a_type_kind)tk_array) t = skip_typerefs(t->variant.array.element_type);
+    if (!is_class_struct_union_type(t) || is_template_dependent_type(t) || is_trivially_copyable_type(t)) continue;
+    if (strstr(said, nfcxx_omp_cat("|", name, "|", (char *)NULL)) != NULL && strstr(said, "firstprivate") == NULL) continue;
+    if (same ? strstr(nfcxx_omp_privates, nfcxx_omp_cat("|", name, "|", (char *)NULL)) == NULL : !nfcxx_omp_maybe_private(v, name)) continue;
+    nfcxx_omp_item("firstprivate", NULL, name);
+    names = nfcxx_omp_cat(names, names[0] != '\0' ? "|" : "", name, (char *)NULL);
+  }
+  (void)nfcxx_omp_hide(nfcxx_omp_cat("implicit:", names, (char *)NULL), "0");
+}
+
 static int nfcxx_omp_in(const char *w, const char *list) { return w[0] != '\0' && strstr(list, nfcxx_omp_cat("|", w, "|", (char *)NULL)) != NULL; }
 
 static void nfcxx_omp_value(const char *kind, const char *text)
@@ -594,6 +717,11 @@ static void nfcxx_omp_clauses(const char *p, nfcxx_omp_text *line)
 {
   char *w = nfcxx_omp_word(&p);
   if (strcmp(w, "omp") != 0) return;
+  if (current_routine_entry() != nfcxx_omp_region_routine) {
+    nfcxx_omp_region_routine = current_routine_entry();
+    nfcxx_omp_region_scope = -1;
+    nfcxx_omp_privates = nfcxx_omp_cat("|", (char *)NULL);
+  }
   {
     const char *q = p;
     if (strcmp(nfcxx_omp_word(&q), "declare") == 0) return;
@@ -638,6 +766,7 @@ static void nfcxx_omp_clauses(const char *p, nfcxx_omp_text *line)
         const char *e = nfcxx_omp_upto(q, ",", 0);
         char *item = nfcxx_omp_trim(q, e);
         if (item[0] != '\0' && strchr(item, '[') == NULL) nfcxx_omp_item(w, op, item);
+        if (strncmp(w, "copy", 4) != 0) nfcxx_omp_privates = nfcxx_omp_cat(nfcxx_omp_privates, item, "|", (char *)NULL);
         q = e;
         if (*q != ',') break;
       }
@@ -890,6 +1019,22 @@ static void nfcxx_omp_prepare(void)
   if (!C_mode() && !again && nfcxx_omp_rewrite_loop(kept)) return;
   for (a_shared_pending_pragma &spp : *kept)
     if (spp->descr_ptr->kind == (a_pragma_kind)pk_unrecognized && spp->pragma_text != NULL) nfcxx_omp_clauses(spp->pragma_text, nfcxx_omp_note(spp->id_position.seq, spp->id_position.column, spp->pragma_text));
+  if (!C_mode()) {
+    int task = 0, region = 0;
+    for (a_shared_pending_pragma &spp : *kept) {
+      const char *p = spp->pragma_text;
+      if (spp->descr_ptr->kind != (a_pragma_kind)pk_unrecognized || p == NULL || strcmp(nfcxx_omp_word(&p), "omp") != 0) continue;
+      for (;;) {
+        char *w = nfcxx_omp_word(&p);
+        if (strcmp(w, "parallel") == 0 || strcmp(w, "teams") == 0) region = 1;
+        else if (strcmp(w, "task") == 0 || strcmp(w, "taskloop") == 0) task = 1;
+        else if (!nfcxx_omp_in(w, "|target|master|masked|single|for|simd|distribute|sections|")) break;
+        if (p[strspn(p, " \t")] == '(') break;
+      }
+    }
+    if (task && curr_token != tok_rbrace) nfcxx_omp_implicit(kept, region);
+    if (region) { nfcxx_omp_region = pos_curr_token; nfcxx_omp_region_scope = (long)scope_stack[depth].number; }
+  }
   scope_stack[depth].curr_construct_pragmas = kept;
 }
 /* Called where the pragmas before the current token have no statement of their own to bind to: before `}`, before an empty

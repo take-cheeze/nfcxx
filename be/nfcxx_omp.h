@@ -460,8 +460,15 @@ static a_type_ptr ir_omp_elem(a_type_ptr t)
 
 static int ir_omp_is_cls(a_type_ptr e)
 {
-  return !C_mode() && (e->kind == tk_struct || e->kind == tk_union || e->kind == tk_class) &&
-         (nfcxx_omp_class_marked(e, -1) >= 0 ? nfcxx_omp_class_marked(e, -1) : !is_trivially_copyable_type(e) || type_has_nontrivial_default_constructor(e));
+  if (C_mode() || (e->kind != tk_struct && e->kind != tk_union && e->kind != tk_class)) return 0;
+  return nfcxx_omp_class_marked(e, -1) >= 0 ? nfcxx_omp_class_marked(e, -1) & 1 : !is_trivially_copyable_type(e) || type_has_nontrivial_default_constructor(e);
+}
+
+/* Is a copy of an object of type e more than its bytes? */
+static int ir_omp_copied_by_code(a_type_ptr e)
+{
+  if (C_mode() || (e->kind != tk_struct && e->kind != tk_union && e->kind != tk_class)) return 0;
+  return nfcxx_omp_class_marked(e, -1) >= 0 ? nfcxx_omp_class_marked(e, -1) >> 1 : !is_trivially_copyable_type(e);
 }
 
 /* Call the class's operation fn (dflt, copy, asgn, dtor) for item's object at dst, from the one at src. */
@@ -965,6 +972,53 @@ static int ir_omp_first_index(a_variable_ptr v)
   return -1;
 }
 
+/* Does a task take a copy of the variable v, declared in a scope of this level, that no `firstprivate` names? */
+static int ir_omp_task_copies(ir_omp_dir *o, a_variable_ptr v, int level)
+{
+  static const char *const own[] = { "shared", "lastprivate", "reduction", "in_reduction", NULL };
+  ir_omp_copy *c = ir_omp_copy_of(v);
+  ir_omp_clause *def = ir_omp_find(o, "default");
+  const char *dk = def != NULL && def->a < def->b ? o->tok[def->a] : "";
+  return !(ir_omp_any_named(o, own, v) || strcmp(dk, "shared") == 0 ||
+           (strcmp(dk, "firstprivate") != 0 && level < ir_omp_level && (c == NULL || c->level < ir_omp_level)));
+}
+
+static int ir_omp_scope_level(a_variable_ptr v)
+{
+  ir_omp_scope *r;
+  a_variable_ptr x;
+  for (r = ir_omp_scopes; r != NULL; r = r->prev) {
+    for (x = r->scope->nonstatic_variables; x != NULL; x = x->next) if (x == v) return r->level;
+    if (r->scope == ir_cur_scope) for (x = r->scope->variant.routine.parameters; x != NULL; x = x->next) if (x == v) return r->level;
+  }
+  return -1;
+}
+
+/* The objects of classes that the task takes copies of without naming them. */
+static void ir_omp_implicit_firsts(ir_omp_dir *o, ir_omp_firsts *f)
+{
+  static const char *const priv[] = { "private", NULL };
+  ir_omp_hid *h;
+  char *p, *q;
+  int i, level, ptr;
+  for (h = ir_omp_hids; h != NULL && strncmp(h->key, "implicit:", 9) != 0; h = h->next) ;
+  for (p = h != NULL ? ir_dup(h->key + 9) : NULL; p != NULL && *p != '\0'; p = q) {
+    an_expr_node_ptr e;
+    a_variable_ptr v;
+    if ((q = strchr(p, '|')) != NULL) *q++ = '\0';
+    e = ir_omp_item_node(ir_fmt("V:%s", p), &ptr);
+    if (e != NULL && !ptr && e->kind == enk_operation && e->variant.operation.kind == (an_expr_operator_kind)eok_indirect) e = ir_operand(e, 0);
+    if (e == NULL || e->kind != enk_variable) continue;      /* what a lambda captured: the lambda's */
+    v = e->variant.variable.ptr;
+    if ((ptr && !ir_omp_isref(v)) || (level = ir_omp_scope_level(v)) < 0 || ir_omp_any_named(o, priv, v) || !ir_omp_task_copies(o, v, level)) continue;
+    for (i = 0; i < f->n && f->v[i] != v; i++) ;
+    if (i < f->n) continue;
+    if (f->n == IR_OMP_FIRSTS) { ir_omp_refuse(o, "too many items in `firstprivate`"); return; }
+    f->item[f->n] = p;
+    f->v[f->n++] = v;
+  }
+}
+
 static void ir_omp_find_firsts(ir_omp_dir *o, ir_omp_firsts *f)
 {
   int i;
@@ -989,7 +1043,6 @@ enum { IR_OMP_TEAM = 0, IR_OMP_TASK = 1, IR_OMP_TARGET = 2 };    /* a parallel o
 
 static void ir_omp_outer_var(ir_omp_dir *o, a_variable_ptr v, int level, int kind)
 {
-  static const char *const own[] = { "shared", "lastprivate", "reduction", "in_reduction", NULL };
   static const char *const mapped[] = { "map", "private", "firstprivate", "shared", "lastprivate", "reduction", "in_reduction", "linear", "is_device_ptr",
                                         "has_device_addr", "copyin", NULL };
   const char *op = ir_tab_find(&ir_slots, v), *mode = "shared", *cp = NULL;
@@ -999,11 +1052,7 @@ static void ir_omp_outer_var(ir_omp_dir *o, a_variable_ptr v, int level, int kin
   if (op == NULL || (op[0] != '$' && kind == IR_OMP_TEAM)) return;
   if (v->source_corresp.name == NULL) mode = "copy";
   else if (kind == IR_OMP_TASK) {
-    ir_omp_copy *c = ir_omp_copy_of(v);
-    ir_omp_clause *def = ir_omp_find(o, "default");
-    const char *dk = def != NULL && def->a < def->b ? o->tok[def->a] : "";
-    copy = first || !(ir_omp_any_named(o, own, v) || strcmp(dk, "shared") == 0 ||
-                      (strcmp(dk, "firstprivate") != 0 && level < ir_omp_level && (c == NULL || c->level < ir_omp_level)));
+    copy = first || ir_omp_task_copies(o, v, level);
   } else if (kind == IR_OMP_TARGET) {      /* a scalar that no clause names is firstprivate */
     a_type_ptr st = skip_typerefs(rt);
     copy = st->kind != tk_array && !ir_is_aggregate(rt) && !ir_omp_any_named(o, mapped, v) && !ir_omp_defaultmap(o, ir_is_pointer(rt)) &&
@@ -1013,7 +1062,7 @@ static void ir_omp_outer_var(ir_omp_dir *o, a_variable_ptr v, int level, int kin
   if (kind == IR_OMP_TASK && first && ir_omp_is_cls(e) && !v->is_vla && (cp = ir_omp_fn(ir_fmt("copy:%s", ir_omp_first->item[fi]))) != NULL) mode = isref ? "refobject" : "object";
   else if (v->source_corresp.name != NULL && kind != IR_OMP_TEAM) {
     if (!copy) mode = isref ? "copy" : "shared";     /* a reference's own address may be gone when a task runs: it takes the reference */
-    else if (!v->is_vla && !C_mode() && (e->kind == tk_struct || e->kind == tk_union || e->kind == tk_class) && !is_trivially_copyable_type(e)) mode = "nocopy";
+    else if (!v->is_vla && ir_omp_copied_by_code(e)) mode = "nocopy";
     else mode = isref ? "refcopy" : "copy";
   }
   fprintf(nf_out, "\n%*s(v %s %s ", 2 * ir_depth + 2, "", op, mode);
@@ -2281,6 +2330,7 @@ static void ir_omp_task(ir_omp_dir *o, a_statement_ptr s, a_pragma_ptr *p, int n
     range = ir_omp_longs("omp.range", 2);
   }
   ir_omp_find_firsts(o, &firsts);
+  ir_omp_implicit_firsts(o, &firsts);
   if (o->bad) { ir_omp_leave(scopes); return; }
   if (loop) args = ir_fmt("%s %s %s %s %s", fl, num, prio, ir_cv("long", total), range);
   else args = ir_fmt("%s %s %s %s", ifc, fl, dep != NULL ? dep : "(null (ptr void))", prio);

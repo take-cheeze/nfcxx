@@ -30,7 +30,7 @@ limit() { while [ "$(jobs -rp | wc -l)" -ge "$(nproc)" ]; do wait -n; done; }
 
 for f in loops.c regions.c atomics.c tasks.c target.c ordered.c taskloop.c cancel.c cxx.cpp \
          classes.cpp captures.cpp byvalue.cpp iterators.cpp reductions.c threadprivate.c threadlocal.cpp samename.cpp dependent.c repeat.cpp \
-         threadobjects.cpp blockops.cpp blockopsc.c memberops.cpp firsttask.cpp; do
+         threadobjects.cpp blockops.cpp blockopsc.c memberops.cpp firsttask.cpp implicit.cpp; do
   for o in 0 2; do limit; one $f "${f%.*}-O$o" ./nfcxx --backend=pathb -O$o -fopenmp & done
 done
 limit; one regions.c nfcc ./nfcc -O2 -fopenmp &

@@ -152,7 +152,7 @@ edit.call("class_decl.c", [
   ["    wrapup_standard_layout_flag(class_type);\n",
    "    wrapup_standard_layout_flag(class_type);\n" \
    "    if (nfcxx_openmp_on() && !C_mode() && nfcxx_omp_in_function() && !is_template_dependent_type(class_type))\n" \
-   "      (void)nfcxx_omp_class_marked(class_type, !is_trivially_copyable_type(class_type) || type_has_nontrivial_default_constructor(class_type) ? 1 : 0);\n", 1]])
+   "      nfcxx_omp_mark_class(class_type);\n", 1]])
 edit.call("templates.c", [
   [%(#include "layout.h"\n), %(#include "layout.h"\n#{inc}), 1],
   ["             var->is_thread_local !=\n", "             !nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1],
