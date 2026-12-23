@@ -155,7 +155,7 @@ ir = IO.popen([RbConfig.ruby, "#{__dir__}/pathb-dump.rb", "--ir", "#{outdir}/mod
 abort "onnx-veryl: pathb-dump.rb failed" unless $?.success?
 File.write("#{outdir}/model.ir", ir)
 veryl = IO.popen([RbConfig.ruby, "#{__dir__}/pathb-veryl-emit.rb", "--top=onnx_model", "--depth=#{depth.join(',')}",
-                  *(["--lanes=#{wide.join(',')}", "--unroll=#{lanes}"] if lanes > 1),
+                  *(["--lanes=#{wide.join(',')}"] if lanes > 1), "--unroll=#{[lanes, 8].max}", # 8: the steps of the search
                   "#{outdir}/model.ir"], &:read)
 exit $?.exitstatus unless $?.success?
 File.write("#{outdir}/model.veryl", veryl)
