@@ -34,6 +34,15 @@ case "$axioms" in
   *) echo "FAIL: backward_correct depends on unexpected axioms: $axioms"; fail=1 ;;
 esac
 
+# The symbolic theorem (Symbolic.lean), the same way.
+printf 'import Autograd\n#print axioms Nfcxx.Autograd.backward_correct_sym\n' > "$work/Axioms3.lean"
+axioms=$(cd "$root/lean" && lake env lean "$work/Axioms3.lean" 2>&1)
+case "$axioms" in
+  *sorryAx*|*error*) echo "FAIL: backward_correct_sym: $axioms"; fail=1 ;;
+  *"depends on axioms: [propext, Quot.sound]"*|*"does not depend on any axioms"*) ;;
+  *) echo "FAIL: backward_correct_sym depends on unexpected axioms: $axioms"; fail=1 ;;
+esac
+
 # The compiled sweep is `bwdTR`, by the `@[csimp]` theorem that it equals the `bwd` the proof is about: that theorem
 # is checked the same way.
 printf 'import Autograd\n#print axioms Nfcxx.Autograd.bwd_eq_bwdTR\n' > "$work/Axioms2.lean"

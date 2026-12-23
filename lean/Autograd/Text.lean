@@ -1,4 +1,5 @@
 import Autograd.Graph
+import Autograd.Symbolic
 
 /-!
 The text interface of `onnx_autograd`: a forward program in, the instructions of its gradient out.
@@ -181,6 +182,10 @@ structure Parsed where
   /-- `names` by hash (`nameHash`): each bucket lists (name, number). Looking a name up in `names` itself is a walk
   over every value, twice a node. -/
   index : Array (List (String × Nat))
+  /-- The sizes only known when the program runs, by number: their names (`N`). -/
+  syms : Array String
+  /-- What each code from `symBase` up stands for: code `symBase + i` is the monomial `monos[i]` (`Symbolic.lean`). -/
+  monos : Array Mono
   out : Option String
   pfx : String
   /-- The constants, by number: what each one is (`recip:12`, `float:1e-05`). -/
@@ -225,17 +230,113 @@ def indexName (index : Array (List (String × Nat))) (name : String) (i : Nat) :
     -- The bucket is taken out before it is put back longer, so that the array is not the second holder of it.
     (index.set! h []).set! h ((name, i) :: bucket)
 
+/-
+Symbolic sizes. A dimension written as a name (`N`) or as a product (`8*N*L`) is a size only known when the program
+runs. In the shapes it is a *code*: a number from `symBase` up that stands for a monomial (`Parsed.monos`), where
+every number below `symBase` is the size it says. The proved sweep only copies dimensions, so it works on codes as it
+stands; `wfProgS` is the shape check, and `backward_correct_sym` what it buys. Here, a code must never be computed
+with: what needs the number of entries along an axis (a convolution's tables) refuses a code.
+-/
+def symBase : Nat := 1000000000000
+
+def isSym (d : Nat) : Bool := decide (symBase ≤ d)
+
+def natListEq : List Nat → List Nat → Bool
+  | [], [] => true
+  | a :: as, b :: bs => if a = b then natListEq as bs else false
+  | _, _ => false
+
+def monoOf (p : Parsed) (d : Nat) : Mono := if d < symBase then (d, []) else p.monos.getD (d - symBase) (0, [])
+
+def findMono : List Mono → Mono → Nat → Option Nat
+  | [], _, _ => none
+  | m :: ms, x, i => if m.1 = x.1 && natListEq m.2 x.2 then some i else findMono ms x (i + 1)
+
+/-- The code of a monomial: the number itself when it has no sizes in it. -/
+def internMono (p : Parsed) (m0 : Mono) : Parsed × Nat :=
+  let m := m0.norm
+  match m.2 with
+  | [] => (p, m.1)
+  | _ :: _ =>
+    match findMono p.monos.toList m 0 with
+    | some i => (p, symBase + i)
+    | none =>
+      let i := p.monos.size
+      ({ p with monos := p.monos.push m }, symBase + i)
+
+def findSym : List String → String → Nat → Option Nat
+  | [], _, _ => none
+  | n :: ns, s, i => if n == s then some i else findSym ns s (i + 1)
+
+def internSym (p : Parsed) (name : String) : Parsed × Nat :=
+  match findSym p.syms.toList name 0 with
+  | some i => (p, i)
+  | none =>
+    let i := p.syms.size
+    ({ p with syms := p.syms.push name }, i)
+
+/-- The factors of one dimension (`8`, `N`, `8*N*L` split at `*`), multiplied into `acc`. -/
+def parseFactors (p : Parsed) : List String → Mono → Except String (Parsed × Mono)
+  | [], acc => .ok (p, acc)
+  | w :: ws, acc =>
+    match w.toNat? with
+    | some n => parseFactors p ws (acc.1 * n, acc.2)
+    | none =>
+      if w == "" || w.startsWith "-" || w.startsWith "?" then .error ("bad dimension " ++ w)
+      else
+        let (p1, i) := internSym p w
+        parseFactors p1 ws (acc.1, i :: acc.2)
+
+def parseDim (p : Parsed) (w : String) : Except String (Parsed × Nat) :=
+  match parseFactors p (w.splitOn "*") (1, []) with
+  | .error e => .error e
+  | .ok (p1, m) =>
+    if m.2.isEmpty && symBase ≤ m.1 then .error ("dimension " ++ w ++ " is too large")
+    else .ok (internMono p1 m)
+
+/-- A shape whose dimensions may be symbolic. -/
+def parseShapeAux (p : Parsed) : List String → Shape → Except String (Parsed × Shape)
+  | [], acc => .ok (p, acc.reverse)
+  | w :: ws, acc =>
+    match parseDim p w with
+    | .error e => .error e
+    | .ok (p1, d) => parseShapeAux p1 ws (d :: acc)
+
+def parseShape (p : Parsed) (ws : List String) : Except String (Parsed × Shape) := parseShapeAux p ws []
+
+def symsText (syms : Array String) : List Nat → String → String
+  | [], acc => acc
+  | v :: vs, acc => symsText syms vs (if acc == "" then syms.getD v "?" else acc ++ "*" ++ syms.getD v "?")
+
+def monoText (syms : Array String) (m : Mono) : String :=
+  match m.2 with
+  | [] => toString m.1
+  | _ :: _ => if m.1 = 1 then symsText syms m.2 "" else symsText syms m.2 (toString m.1)
+
+/-- A dimension as it is printed: its number, or its monomial (`8*N`). -/
+def dimName (p : Parsed) (d : Nat) : String := monoText p.syms (monoOf p d)
+
+/-- The number of entries along `axes` of a shape, as a monomial. -/
+def axesMono (p : Parsed) : Shape → List Nat → Nat → Mono
+  | [], _, _ => (1, [])
+  | d :: ds, axes, i =>
+    if axes.contains i then (monoOf p d).mul (axesMono p ds axes (i + 1)) else axesMono p ds axes (i + 1)
+
+def anySym : Shape → Bool
+  | [] => false
+  | d :: ds => isSym d || anySym ds
+
 def isAdded (name : String) : Bool := name == "" || name.startsWith "?"
 
 /-- Append an instruction; its value gets the name `name` and the next number. -/
 def addOp (p : Parsed) (name : String) (op : Op) : Parsed :=
   -- Taken apart first: an array is extended in place only when nothing else holds it, and `p` would.
   match p with
-  | { names, shapes, nin, ops, index, out, pfx, consts, aliases } =>
+  | { names, shapes, nin, ops, index, syms, monos, out, pfx, consts, aliases } =>
     let s := shapeOf (shpOf shapes) op
     let i := names.size
     { names := names.push name, shapes := shapes.push s, nin := nin, ops := ops.push op,
-      index := indexName index name i, out := out, pfx := pfx, consts := consts, aliases := aliases }
+      index := indexName index name i, syms := syms, monos := monos, out := out, pfx := pfx, consts := consts, aliases := aliases }
 
 /-- Value `a` at shape `s`: itself, or a new `expand` of it. -/
 def toShape (p : Parsed) (a : Nat) (s : Shape) : Parsed × Nat :=
@@ -255,10 +356,10 @@ def addHidden (p : Parsed) (op : Op) : Parsed × Nat :=
 /-- Give the last value its name. -/
 def renameLast (p : Parsed) (name : String) : Parsed :=
   match p with
-  | { names, shapes, nin, ops, index, out, pfx, consts, aliases } =>
+  | { names, shapes, nin, ops, index, syms, monos, out, pfx, consts, aliases } =>
     let i := names.size - 1
     { names := names.set! i name, shapes := shapes, nin := nin, ops := ops, index := indexName index name i,
-      out := out, pfx := pfx, consts := consts, aliases := aliases }
+      syms := syms, monos := monos, out := out, pfx := pfx, consts := consts, aliases := aliases }
 
 /-- The number of the constant described by `desc`. -/
 def constId (p : Parsed) (desc : String) : Parsed × Nat :=
@@ -312,7 +413,7 @@ def hiddenReduce (p : Parsed) (mean : Bool) (axes : List Nat) (a : Nat) : Except
   else
     let (p1, r) := addHidden p (.sumTo [] (setAxes1 s axes 0) s a)
     if mean then
-      let (p2, c) := addConst p1 ("recip:" ++ toString (prodAxes s axes 0))
+      let (p2, c) := addConst p1 ("recip:" ++ monoText p1.syms (axesMono p1 s axes 0).norm)
       hiddenBinary p2 .mul r c
     else pure (p1, r)
 
@@ -367,6 +468,7 @@ def hiddenWindows (p : Parsed) (x kh kw sh sw dh dw pt pl pb pr : Nat) :
     Except String (Parsed × Nat × Nat × Nat) :=
   match shpOf p.shapes x with
   | [n, c, h, w] =>
+    if isSym c || isSym h || isSym w then throw "refused: a symbolic channel or spatial size under a window" else
     match outSize h kh sh dh pt pb, outSize w kw sw dw pl pr with
     | some P, some Q =>
       if !(windowsReal h w kh kw sh sw dh dw pt pl P Q) then
@@ -394,7 +496,9 @@ def addConv4 (p : Parsed) (name : String) (one : Bool) (a : List Nat) (x w : Nat
     Except String Parsed :=
   match a, shpOf p.shapes x, shpOf p.shapes w with
   | [kh, kw, sh, sw, dh, dw, pt, pl, pb, pr, g], [n, c, _, _], [co, ci, wh, ww] =>
-    if g == 0 || c % g != 0 || co % g != 0 || ci * g != c || wh != kh || ww != kw then
+    if isSym c || isSym co || isSym ci || isSym wh || isSym ww then
+      throw "refused: a symbolic channel or kernel size under Conv"
+    else if g == 0 || c % g != 0 || co % g != 0 || ci * g != c || wh != kh || ww != kw then
       throw "refused: the weight of Conv does not fit its input and group count"
     else do
       -- With `g` groups, group `i` of the output channels reads group `i` of the input channels: one matrix
@@ -605,15 +709,15 @@ def addNode (p : Parsed) (name opName : String) (args : List Nat) : Except Strin
   | [base, attr] =>
     match base, args with
     | "Expand", [a] => do
-      let s ← parseDims ((attr.splitOn ",").filter (fun w => w != ""))
-      let sa := shp a
+      let (p, s) ← parseShape p ((attr.splitOn ",").filter (fun w => w != ""))
+      let sa := shpOf p.shapes a
       if s.length < sa.length then throw "refused: Expand to a shape of lower rank"
       else
         let k := s.length - sa.length
         pure (addOp p name (.expand (s.take k) sa (s.drop k) a))
     | "SumTo", [a] => do
-      let sa ← parseDims ((attr.splitOn ",").filter (fun w => w != ""))
-      let s := shp a
+      let (p, sa) ← parseShape p ((attr.splitOn ",").filter (fun w => w != ""))
+      let s := shpOf p.shapes a
       if s.length < sa.length then throw "refused: SumTo a shape of higher rank"
       else
         let k := s.length - sa.length
@@ -667,13 +771,14 @@ def addNode (p : Parsed) (name opName : String) (args : List Nat) : Except Strin
         let dims ← parseDims ((dimsText'.splitOn ",").filter (fun w => w != ""))
         let tb ← parseTable ((tableText'.splitOn ",").filter (fun w => w != ""))
         let s := shp a
+        if anySym s then throw "refused: an index table over a symbolic shape" else
         let (p1, x1) := addHidden p (.reshape s [prod s] a)
         let (p2, x2) := addHidden p1 (.take [] (prod s) tb x1)
         pure (addOp p2 name (.reshape [tb.length] dims x2))
       | _ => throw ("bad attributes of " ++ opName)
     | "Reshape", [a] => do
-      let s' ← parseDims ((attr.splitOn ",").filter (fun w => w != ""))
-      pure (addOp p name (.reshape (shp a) s' a))
+      let (p, s') ← parseShape p ((attr.splitOn ",").filter (fun w => w != ""))
+      pure (addOp p name (.reshape (shpOf p.shapes a) s' a))
     | "Conv", [x, w] => do
       let a ← parseDims ((attr.splitOn ",").filter (fun w => w != ""))
       addConv p name (if a.length == 10 then a ++ [1] else a) x w none
@@ -790,14 +895,14 @@ def parseLine (p : Parsed) (line : String) : Except String Parsed :=
     else if (lookupName p name).isSome then throw ("tensor " ++ name ++ " is defined twice")
     else
       -- A match, not a bind: its continuation would hold `p` while the arrays are extended.
-      match parseDims dims with
+      match parseShape p dims with
       | .error e => .error e
-      | .ok s =>
+      | .ok (p, s) =>
         match p with
-        | { names, shapes, nin, ops, index, out, pfx, consts, aliases } =>
+        | { names, shapes, nin, ops, index, syms, monos, out, pfx, consts, aliases } =>
           let i := names.size
           .ok { names := names.push name, shapes := shapes.push s, nin := nin + 1, ops := ops,
-                index := indexName index name i, out := out, pfx := pfx, consts := consts, aliases := aliases }
+                index := indexName index name i, syms := syms, monos := monos, out := out, pfx := pfx, consts := consts, aliases := aliases }
   | "node" :: name :: opName :: args =>
     if (lookupName p name).isSome then throw ("tensor " ++ name ++ " is defined twice")
     else do
@@ -815,8 +920,8 @@ def parseLines (p : Parsed) : List String → Except String Parsed
     | .error e => .error e
     | .ok p' => parseLines p' ls
 
-def dimsText (s : Shape) : String :=
-  s.foldl (fun acc d => acc ++ " " ++ toString d) ""
+def dimsText (dn : Nat → String) (s : Shape) : String :=
+  s.foldl (fun acc d => acc ++ " " ++ dn d) ""
 
 /--
 The name of value `j`: forward values keep theirs, and the ones the rewriting added, the seed and the emitted values
@@ -858,7 +963,7 @@ def firstDiff : Shape → Shape → Nat → Nat
   | d :: ds, e :: es, i => if d = e then firstDiff ds es (i + 1) else i
   | _, _, i => i
 
-def opLine (consts : List String) (shp : Nat → Shape) (nm : Nat → String) (out : Nat) : Op → String
+def opLine (consts : List String) (dn : Nat → String) (shp : Nat → Shape) (nm : Nat → String) (out : Nat) : Op → String
   | .add a b => "node " ++ nm out ++ " Add " ++ nm a ++ " " ++ nm b
   | .sub a b => "node " ++ nm out ++ " Sub " ++ nm a ++ " " ++ nm b
   | .mul a b => "node " ++ nm out ++ " Mul " ++ nm a ++ " " ++ nm b
@@ -873,27 +978,27 @@ def opLine (consts : List String) (shp : Nat → Shape) (nm : Nat → String) (o
   | .recip a => "node " ++ nm out ++ " Reciprocal " ++ nm a
   | .sqrt a => "node " ++ nm out ++ " Sqrt " ++ nm a
   | .log a => "node " ++ nm out ++ " Log " ++ nm a
-  | .ones s => "ones " ++ nm out ++ dimsText s
+  | .ones s => "ones " ++ nm out ++ dimsText dn s
   | .matmul _ a b => "node " ++ nm out ++ " MatMul " ++ nm a ++ " " ++ nm b
   | .transpose a => "node " ++ nm out ++ " Transpose " ++ nm a
   | .expand pre sa t a =>
-    "expand " ++ nm out ++ " " ++ nm a ++ " " ++ toString pre.length ++ dimsText sa ++ " /" ++
-      dimsText (pre ++ t)
+    "expand " ++ nm out ++ " " ++ nm a ++ " " ++ toString pre.length ++ dimsText dn sa ++ " /" ++
+      dimsText dn (pre ++ t)
   | .sumTo pre sa t a =>
-    "sumto " ++ nm out ++ " " ++ nm a ++ " " ++ toString pre.length ++ dimsText sa ++ " /" ++ dimsText t
+    "sumto " ++ nm out ++ " " ++ nm a ++ " " ++ toString pre.length ++ dimsText dn sa ++ " /" ++ dimsText dn t
   | .konst id _ => "const " ++ nm out ++ " " ++ consts.getD id "?"
-  | .squeeze _ a | .unsqueeze _ a => "reshape " ++ nm out ++ " " ++ nm a ++ dimsText (shp out)
+  | .squeeze _ a | .unsqueeze _ a => "reshape " ++ nm out ++ " " ++ nm a ++ dimsText dn (shp out)
   | .softmax sa t a => "softmax " ++ nm out ++ " " ++ nm a ++ " " ++ toString (firstDiff sa t 0)
   | .logsoftmax sa t a => "logsoftmax " ++ nm out ++ " " ++ nm a ++ " " ++ toString (firstDiff sa t 0)
   | .bmatmul _ _ _ _ a b => "node " ++ nm out ++ " MatMul " ++ nm a ++ " " ++ nm b
   | .btranspose bs _ _ a => "swaplast " ++ nm out ++ " " ++ nm a ++ " " ++ toString (bs.length + 2)
-  | .reshape _ s' a => "reshape " ++ nm out ++ " " ++ nm a ++ dimsText s'
-  | .take _ n tb a => "take " ++ nm out ++ " " ++ nm a ++ " " ++ toString n ++ tableText tb
-  | .put _ n tb a => "put " ++ nm out ++ " " ++ nm a ++ " " ++ toString n ++ tableText tb
+  | .reshape _ s' a => "reshape " ++ nm out ++ " " ++ nm a ++ dimsText dn s'
+  | .take _ n tb a => "take " ++ nm out ++ " " ++ nm a ++ " " ++ dn n ++ tableText tb
+  | .put _ n tb a => "put " ++ nm out ++ " " ++ nm a ++ " " ++ dn n ++ tableText tb
   | .rmax sa t a =>
-    "rmax " ++ nm out ++ " " ++ nm a ++ " 0" ++ dimsText sa ++ " /" ++ dimsText t
+    "rmax " ++ nm out ++ " " ++ nm a ++ " 0" ++ dimsText dn sa ++ " /" ++ dimsText dn t
   | .rmaxsel sa t a y =>
-    "maxsel " ++ nm out ++ " " ++ nm a ++ " " ++ nm y ++ " 0" ++ dimsText sa ++ " /" ++ dimsText t
+    "maxsel " ++ nm out ++ " " ++ nm a ++ " " ++ nm y ++ " 0" ++ dimsText dn sa ++ " /" ++ dimsText dn t
   | .abs a => "node " ++ nm out ++ " Abs " ++ nm a
   | .erf _ a => "node " ++ nm out ++ " Erf " ++ nm a
   | .softplus a => "node " ++ nm out ++ " Softplus " ++ nm a
@@ -905,13 +1010,14 @@ The walks over a whole program below collect into an accumulator and reverse it 
 a loop: written the direct way (`line :: rest of the walk`) they hold one stack frame per instruction, and a program
 of a few thousand instructions is then too deep for a host with a small stack (WebAssembly).
 -/
-def codeLinesAux (consts : List String) (shp : Nat → Shape) (nm : Nat → String) :
+def codeLinesAux (consts : List String) (dn : Nat → String) (shp : Nat → Shape) (nm : Nat → String) :
     List Op → Nat → List String → List String
   | [], _, acc => acc.reverse
-  | op :: ops, n, acc => codeLinesAux consts shp nm ops (n + 1) (opLine consts shp nm n op :: acc)
+  | op :: ops, n, acc => codeLinesAux consts dn shp nm ops (n + 1) (opLine consts dn shp nm n op :: acc)
 
-def codeLines (consts : List String) (shp : Nat → Shape) (nm : Nat → String) (ops : List Op) (n : Nat) : List String :=
-  codeLinesAux consts shp nm ops n []
+def codeLines (consts : List String) (dn : Nat → String) (shp : Nat → Shape) (nm : Nat → String) (ops : List Op)
+    (n : Nat) : List String :=
+  codeLinesAux consts dn shp nm ops n []
 
 /-- The shapes of the values `ops` define, after those in `shapes`. -/
 def codeShapes : Array Shape → List Op → Array Shape
@@ -944,10 +1050,10 @@ def hiddenLines (p : Parsed) (shp : Nat → Shape) (nm : Nat → String) : List 
       | some (o, false) =>
         -- Read the caller's own tensor instead of computing this value again.
         hiddenLines p shp nm ops (n - 1) (mark need o)
-          (("reshape " ++ nm n ++ " " ++ nm o ++ dimsText (shp n)) :: acc)
+          (("reshape " ++ nm n ++ " " ++ nm o ++ dimsText (dimName p) (shp n)) :: acc)
       | some (o, true) =>
         hiddenLines p shp nm ops (n - 1) (mark need o) (("node " ++ nm n ++ " Neg " ++ nm o) :: acc)
-      | none => hiddenLines p shp nm ops (n - 1) (markAll need op.args) (opLine p.consts shp nm n op :: acc)
+      | none => hiddenLines p shp nm ops (n - 1) (markAll need op.args) (opLine p.consts (dimName p) shp nm n op :: acc)
     else hiddenLines p shp nm ops (n - 1) need acc
 
 /-- The values `hiddenLines` would read, given `need`: the same walk, keeping the set. -/
@@ -974,19 +1080,19 @@ def gradLines (p : Parsed) (N : Nat) (adj : Nat → Option Nat) (names : List St
   gradLinesAux p N adj names j []
 
 /-- The shape of each named node (the values from number `nin` on), for the caller to check its own against. -/
-def shapeLinesAux (nin : Nat) : List String → List Shape → Nat → List String → List String
+def shapeLinesAux (dn : Nat → String) (nin : Nat) : List String → List Shape → Nat → List String → List String
   | name :: names, s :: shapes, j, acc =>
-    if j < nin || isAdded name then shapeLinesAux nin names shapes (j + 1) acc
-    else shapeLinesAux nin names shapes (j + 1) (("shape " ++ name ++ dimsText s) :: acc)
+    if j < nin || isAdded name then shapeLinesAux dn nin names shapes (j + 1) acc
+    else shapeLinesAux dn nin names shapes (j + 1) (("shape " ++ name ++ dimsText dn s) :: acc)
   | _, _, _, acc => acc.reverse
 
-def shapeLines (nin : Nat) (names : List String) (shapes : List Shape) (j : Nat) : List String :=
-  shapeLinesAux nin names shapes j []
+def shapeLines (dn : Nat → String) (nin : Nat) (names : List String) (shapes : List Shape) (j : Nat) : List String :=
+  shapeLinesAux dn nin names shapes j []
 
 /-- Read a forward program and print the instructions of its gradient. -/
 def differentiate (text : String) : Except String (List String) := do
   let p ← parseLines
-    { names := #[], shapes := #[], nin := 0, ops := #[], index := emptyIndex nameBuckets (Array.mkEmpty nameBuckets),
+    { names := #[], shapes := #[], nin := 0, ops := #[], index := emptyIndex nameBuckets (Array.mkEmpty nameBuckets), syms := #[], monos := #[],
       out := none, pfx := "grad_", consts := [], aliases := [] }
     (text.splitOn "\n")
   let N := p.names.size
@@ -1000,7 +1106,7 @@ def differentiate (text : String) : Except String (List String) := do
     | some out =>
       if p.names.any (fun n => n.startsWith p.pfx) then
         throw ("a tensor name starts with the prefix " ++ p.pfx)
-      else if !(wfProg shp ops p.nin) then
+      else if !(wfProgS symBase (fun n => p.monos.getD (n - symBase) (0, [])) shp ops p.nin) then
         throw "refused: an operand's shape does not fit its node"
       else
         let st := backward shp p.nin ops out
@@ -1013,8 +1119,9 @@ def differentiate (text : String) : Except String (List String) := do
         let rev := ops.reverse
         let read := markAll (noMarks N (Array.mkEmpty N)) (readBy code)
         let need := hiddenNeed p rev (N - 1) (hiddenNeed p rev (N - 1) (hiddenNeed p rev (N - 1) read))
-        pure (("seed " ++ nm N ++ dimsText (shp out)) ::
-          (shapeLines p.nin p.names.toList p.shapes.toList 0 ++ hiddenLines p all nm rev (N - 1) need [] ++ codeLines p.consts all nm code (N + 1) ++
+        let dn := dimName p
+        pure (("seed " ++ nm N ++ dimsText dn (shp out)) ::
+          (shapeLines dn p.nin p.names.toList p.shapes.toList 0 ++ hiddenLines p all nm rev (N - 1) need [] ++ codeLines p.consts dn all nm code (N + 1) ++
             gradLines p N st.adj p.names.toList 0))
 
 /--

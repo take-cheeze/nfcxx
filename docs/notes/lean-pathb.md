@@ -731,3 +731,25 @@ A gdb breakpoint on the copying branch of `arr_unshare`, run over the 285 distin
 and grouped by caller, is how the copies were found; none is left that happens once per node. Now: 20000 nodes in
 0.3 s, 100000 in 1.5 s, and the output for those 285 programs is byte for byte what it was.
 `tests/lean-pathb/autograd/run.sh` bounds a 20000-node graph with broadcasts and skip connections at 20 s.
+
+## Symbolic dimensions (2026-12-23)
+
+A shape may name a size only known when the program runs: `input x N 16`, and products of such (`N*L`, `8*N`).
+
+- **The proof** (`lean/Autograd/Symbolic.lean`). `backward` copies the dimensions it finds and never computes with
+  one, so it commutes with any renaming of dimensions: `backward_mapDims`, one `simp` per instruction. A symbolic
+  size therefore stands in the shapes as a *code*, a number from `symBase` (10^12) up that means a monomial in the
+  sizes, and the compiled `backward` runs on codes unchanged. The shape check is the part that computes; `wfProgS`
+  checks the coded program -- equalities of shapes on the codes, "is 1" on the number 1, a reshape's entry count on
+  normalized monomials, an index table's axis on a number below the bound -- and `wfProgS_sound` shows it implies
+  `wfProg` for every assignment of sizes. `backward_correct_sym` is the result: for every assignment, the gradient
+  program built once for the codes is, substituted, the one `backward` builds for that run, and `backward_correct`
+  holds for it. No definition of the concrete development changed.
+- **The glue** (`Text.lean`). Dimensions are parsed and printed as monomials (`Parsed.syms`, `monos`); the mean's
+  `recip:` constant is printed as one (`recip:8*N`); `Expand`, `SumTo` and `Reshape` take symbolic targets. What
+  computes with a size refuses a code: a convolution's or a pool's channel and spatial sizes, a kernel, the shape
+  under an `Index` table. A symbolic batch under a convolution is fine, since the tables are per sample.
+- **Conservative on purpose.** Two different symbols are different sizes, and a symbol is not 1: `N` against `M`,
+  or against `5`, does not broadcast. A program that would work when they happen to coincide is refused.
+
+`cases/sym_*.txt` are an MLP, an attention block with an `N*L` reshape and a convolution with a symbolic batch.
