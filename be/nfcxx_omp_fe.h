@@ -838,15 +838,15 @@ static void nfcxx_omp_put(a_token_cache *out, const char *text, a_source_positio
   (void)get_token_to_be_cached();
 }
 
-/* 1 when a clause `lastprivate` or `linear` of the directives names var: then the loop's own variable has to stay. */
-static int nfcxx_omp_wants(a_pending_pragma_list *list, const char *var)
+/* 1 when one of the directives has this clause, naming var. */
+static int nfcxx_omp_clause_names(a_pending_pragma_list *list, const char *clause, const char *var)
 {
   for (a_shared_pending_pragma &spp : *list) {
     const char *p = spp->pragma_text, *q;
     while (p != NULL && *p != '\0') {
       char *w = nfcxx_omp_word(&p);
       if (w[0] == '\0') { if (*p != '\0') p++; continue; }
-      if (strcmp(w, "lastprivate") != 0 && strcmp(w, "linear") != 0) continue;
+      if (strcmp(w, clause) != 0) continue;
       p += strspn(p, " \t(");
       for (q = nfcxx_omp_upto(p, "", 0); p < q; ) { w = nfcxx_omp_word(&p); if (strcmp(w, var) == 0) return 1; if (w[0] == '\0') p++; }
     }
@@ -859,42 +859,26 @@ static int nfcxx_omp_wants(a_pending_pragma_list *list, const char *var)
 typedef struct nfcxx_omp_move { a_token_sequence_number at; a_pending_pragma_list *list; struct nfcxx_omp_move *next; } nfcxx_omp_move;
 static nfcxx_omp_move *nfcxx_omp_moved;
 
-static void nfcxx_omp_put_loop(a_token_cache *out, a_pending_pragma_list *list, a_source_position *pos)
-{
-  nfcxx_omp_move *m = (nfcxx_omp_move *)calloc(1, sizeof *m);
-  size_t n = out->length();
-  if (m == NULL) abort();
-  nfcxx_omp_put(out, "for (long __nfcxx_omp_i = 0; __nfcxx_omp_i < __nfcxx_omp_n; ++__nfcxx_omp_i)", pos);
-  m->at = (*out)[n]->get_starting_seq_number();
-  m->list = list;
-  m->next = nfcxx_omp_moved;
-  nfcxx_omp_moved = m;
-}
+/* One loop of the nest. */
+typedef struct nfcxx_omp_head {
+  a_token_cache t;                                    /* `for (...)` */
+  int kind;                                           /* 0: a loop over a number, or not understood; 1: over an object of a class; 2: range-based */
+  int braces;                                         /* `{` before it */
+  int own, last, down, also;                          /* own: its variable is declared before the loop, last: and `lastprivate`; also: <= or >= */
+  const char *var;
+  nfcxx_omp_part type, decl, init, bound, step, range;
+} nfcxx_omp_head;
 
-/* A loop of a directive in C++ whose variable is an object of a class, or a range-based one: written again, before it is parsed,
-   as a loop over a number. The loops around it only declare; the one inside it declares the program's variable (a `continue`
-   ends that one, and `break` is not allowed). Returns 1 when it did that. */
-static int nfcxx_omp_rewrite_loop(a_pending_pragma_list *list)
+/* Read the tokens of a loop's head: 0 when there is none. */
+static int nfcxx_omp_read_head(nfcxx_omp_head *h, a_pending_pragma_list *list, nfcxx_omp_head *outer, int nouter)
 {
-  a_token_cache head, out;
   a_source_position pos = pos_curr_token;
-  int depth = 0, colon = -1, semi[3], semis = 0, question = 0, again = 0, n, eq = -1, loop = 0, own = 0;
-  const char *var = NULL;
-  for (a_shared_pending_pragma &spp : *list) {
-    const char *p = spp->pragma_text;
-    if (spp->descr_ptr->kind != (a_pragma_kind)pk_unrecognized || p == NULL || strcmp(nfcxx_omp_word(&p), "omp") != 0) continue;
-    for (;;) {
-      char *w = nfcxx_omp_word(&p);
-      if (w[0] == '\0') break;
-      if (nfcxx_omp_in(w, "|for|simd|distribute|taskloop|loop|")) loop = 1;
-      p += strspn(p, " \t");
-      if (*p == '(') { p = nfcxx_omp_upto(p + 1, "", 0); if (*p != '\0') p++; }
-    }
-  }
-  if (!loop || curr_token != tok_for) return 0;
-  cache_curr_token(&head);
-  (void)get_token_to_be_cached();
-  if (curr_token != tok_lparen) { rescan_cached_tokens(&head); return 0; }
+  a_token_cache &head = h->t;
+  int depth = 0, colon = -1, semi[3], semis = 0, question = 0, again = 0, n, eq = -1, a, b, rel = 0, i, k;
+  a_symbol_header_ptr sh;
+  if (curr_token != tok_for) return 0;
+  nfcxx_omp_take(&head);
+  if (curr_token != tok_lparen) return 0;
   do {
     if (curr_token == tok_end_of_source) break;
     if (curr_token == tok_for) again = 1;                                      /* in a lambda: left alone */
@@ -907,77 +891,176 @@ static int nfcxx_omp_rewrite_loop(a_pending_pragma_list *list)
       else if (curr_token == tok_colon) { if (question > 0) question--; else if (colon < 0) colon = n; }
       else if (curr_token == tok_assign && semis == 0 && eq < 0) eq = n;
     }
-    cache_curr_token(&head);
-    (void)get_token_to_be_cached();
+    nfcxx_omp_take(&head);
   } while (depth > 0);
   n = (int)head.length() - 1;                                                  /* the `)` */
-  if (depth == 0 && !again && semis == 0 && colon > 2 && cpp11_mode) {
-    nfcxx_omp_part decl = { 2, colon }, range = { colon + 1, n };
-    nfcxx_omp_put(&out, "for (bool __nfcxx_omp_k = true; __nfcxx_omp_k; __nfcxx_omp_k = false) for (auto &&__nfcxx_omp_r = ", &pos);
-    nfcxx_omp_put(&out, head, range);
-    nfcxx_omp_put(&out, "; __nfcxx_omp_k; __nfcxx_omp_k = false) for (auto __nfcxx_omp_b = ::__nfcxx_omp::beg(__nfcxx_omp_r); __nfcxx_omp_k; __nfcxx_omp_k = false) "
-                        "for (const long __nfcxx_omp_n = (long)(::__nfcxx_omp::fin(__nfcxx_omp_r) - __nfcxx_omp_b); __nfcxx_omp_k; __nfcxx_omp_k = false) ", &pos);
-    nfcxx_omp_put_loop(&out, list, &pos);
-    nfcxx_omp_put(&out, "for (bool __nfcxx_omp_o = true; __nfcxx_omp_o; __nfcxx_omp_o = false) for (", &pos);
-    nfcxx_omp_put(&out, head, decl);
-    nfcxx_omp_put(&out, " = *(__nfcxx_omp_b + __nfcxx_omp_i); __nfcxx_omp_o; __nfcxx_omp_o = false)", &pos);
-  } else if (depth == 0 && !again && semis == 2 && colon < 0 && eq > 2 && head[(size_t)eq - 1]->is_identifier()) {
-    a_symbol_header_ptr h = head[(size_t)eq - 1]->get_symbol_locator()->symbol_header;
-    nfcxx_omp_part type = { 2, eq - 1 }, init = { eq + 1, semi[0] }, bound = { 0, 0 }, step = { 0, 0 };
-    int a = semi[0] + 1, b = semi[1], down = 0, rel = 0;
-    var = h != NULL ? h->identifier : NULL;
-    own = eq == 3;
+  if (depth != 0 || again) return 1;
+  if (semis == 0 && colon > 2 && cpp11_mode) {
+    h->kind = 2;
+    h->decl.a = 2; h->decl.b = colon;
+    h->range.a = colon + 1; h->range.b = n;
+    return 1;
+  }
+  if (semis != 2 || colon >= 0 || eq <= 2 || !head[(size_t)eq - 1]->is_identifier()) return 1;
+  sh = head[(size_t)eq - 1]->get_symbol_locator()->symbol_header;
+  h->var = sh != NULL ? sh->identifier : NULL;
+  if (h->var == NULL) return 1;
+  h->own = eq == 3;
+  h->decl.a = h->type.a = 2; h->type.b = eq - 1; h->decl.b = eq;
+  h->init.a = eq + 1; h->init.b = semi[0];
+  a = semi[0] + 1;
+  b = semi[1];
 #define NFCXX_KIND(i) (head[(size_t)(i)]->get_kind())
 #define NFCXX_REL(k) ((k) == tok_lt || (k) == tok_le || (k) == tok_gt || (k) == tok_ge || (k) == tok_ne)
-    if (var != NULL && b - a >= 3 && nfcxx_omp_is_var(head, a, var) && NFCXX_REL(NFCXX_KIND(a + 1))) { rel = (int)NFCXX_KIND(a + 1); bound.a = a + 2; bound.b = b; }
-    else if (var != NULL && b - a >= 3 && nfcxx_omp_is_var(head, b - 1, var) && NFCXX_REL(NFCXX_KIND(b - 2))) { rel = (int)NFCXX_KIND(b - 2); bound.a = a; bound.b = b - 2; }
-    a = semi[1] + 1;
-    if (rel != 0 && n - a == 2 && (nfcxx_omp_is_var(head, a, var) || nfcxx_omp_is_var(head, a + 1, var))) {
-      a_token_kind k = nfcxx_omp_is_var(head, a, var) ? NFCXX_KIND(a + 1) : NFCXX_KIND(a);
-      if (k == tok_minus_minus) down = 1; else if (k != tok_plus_plus) rel = 0;
-    } else if (rel != 0 && n - a >= 3 && nfcxx_omp_is_var(head, a, var) && (NFCXX_KIND(a + 1) == tok_plus_assign || NFCXX_KIND(a + 1) == tok_minus_assign)) {
-      down = NFCXX_KIND(a + 1) == tok_minus_assign;
-      step.a = a + 2; step.b = n;
-    } else if (rel != 0 && n - a >= 5 && nfcxx_omp_is_var(head, a, var) && NFCXX_KIND(a + 1) == tok_assign && nfcxx_omp_is_var(head, a + 2, var) &&
-               (NFCXX_KIND(a + 3) == tok_plus || NFCXX_KIND(a + 3) == tok_minus)) {
-      down = NFCXX_KIND(a + 3) == tok_minus;
-      step.a = a + 4; step.b = n;
-    } else rel = 0;
-    if (rel != 0 && !nfcxx_omp_wants(list, var)) {
-      /* the type of the first value tells whether the variable is an object of a class */
-      a_type_ptr t;
-      an_expr_node_ptr e;
-      a_token_cache probe;
-      nfcxx_omp_put(&probe, "(void)::__nfcxx_omp::same((", &pos);
-      nfcxx_omp_put(&probe, head, init);
-      nfcxx_omp_put(&probe, "));", &pos);
-      e = nfcxx_omp_hide_tokens("", &probe);
-      for (t = NULL; e != NULL && t == NULL; ) {
-        if (e->type != NULL && is_class_struct_union_type(e->type)) t = e->type;
-        else if (e->kind == enk_operation) e = e->variant.operation.operands;
-        else break;
+  if (b - a >= 3 && nfcxx_omp_is_var(head, a, h->var) && NFCXX_REL(NFCXX_KIND(a + 1))) { rel = (int)NFCXX_KIND(a + 1); h->bound.a = a + 2; h->bound.b = b; }
+  else if (b - a >= 3 && nfcxx_omp_is_var(head, b - 1, h->var) && NFCXX_REL(NFCXX_KIND(b - 2))) { rel = (int)NFCXX_KIND(b - 2); h->bound.a = a; h->bound.b = b - 2; }
+  h->also = rel == (int)tok_le || rel == (int)tok_ge;
+  a = semi[1] + 1;
+  if (rel == 0) return 1;
+  if (n - a == 2 && (nfcxx_omp_is_var(head, a, h->var) || nfcxx_omp_is_var(head, a + 1, h->var))) {
+    a_token_kind op = nfcxx_omp_is_var(head, a, h->var) ? NFCXX_KIND(a + 1) : NFCXX_KIND(a);
+    if (op == tok_minus_minus) h->down = 1; else if (op != tok_plus_plus) return 1;
+  } else if (n - a >= 3 && nfcxx_omp_is_var(head, a, h->var) && (NFCXX_KIND(a + 1) == tok_plus_assign || NFCXX_KIND(a + 1) == tok_minus_assign)) {
+    h->down = NFCXX_KIND(a + 1) == tok_minus_assign;
+    h->step.a = a + 2; h->step.b = n;
+  } else if (n - a >= 5 && nfcxx_omp_is_var(head, a, h->var) && NFCXX_KIND(a + 1) == tok_assign && nfcxx_omp_is_var(head, a + 2, h->var) &&
+             (NFCXX_KIND(a + 3) == tok_plus || NFCXX_KIND(a + 3) == tok_minus)) {
+    h->down = NFCXX_KIND(a + 3) == tok_minus;
+    h->step.a = a + 4; h->step.b = n;
+  } else return 1;
+  if (h->own && nfcxx_omp_clause_names(list, "lastprivate", h->var)) h->last = 1;
+  if (nfcxx_omp_clause_names(list, "linear", h->var)) return 1;
+  for (i = h->init.a; i < h->init.b; i++)                                      /* an inner loop from an outer one's variable: over numbers */
+    for (k = 0; k < nouter; k++) if (outer[k].var != NULL && nfcxx_omp_is_var(head, i, outer[k].var)) return 1;
+  {
+    /* the type of the first value tells whether the variable is an object of a class */
+    a_type_ptr t = NULL;
+    an_expr_node_ptr e;
+    a_token_cache probe;
+    nfcxx_omp_put(&probe, "(void)::__nfcxx_omp::same((", &pos);
+    nfcxx_omp_put(&probe, head, h->init);
+    nfcxx_omp_put(&probe, "));", &pos);
+    e = nfcxx_omp_hide_tokens("", &probe);
+    while (e != NULL && t == NULL) {
+      if (e->type != NULL && is_class_struct_union_type(e->type)) t = e->type;
+      else if (e->kind == enk_operation) e = e->variant.operation.operands;
+      else break;
+    }
+    if (t != NULL) h->kind = 1;
+  }
+  return 1;
+}
+
+/* text, with each `@` made the number of the loop. */
+static void nfcxx_omp_put_n(a_token_cache *out, const char *text, int n, a_source_position *pos)
+{
+  char *t = nfcxx_omp_cat(text, (char *)NULL), *p;
+  for (p = t; *p != '\0'; p++) if (*p == '@') *p = (char)('0' + n);
+  nfcxx_omp_put(out, t, pos);
+}
+
+/* The loops of a directive in C++ whose variable is an object of a class, or range-based ones: written again, before they are parsed,
+   as loops over a number. The loops around the nest only declare; the ones inside it declare the program's variables (a `continue`
+   ends those, and `break` is not allowed). Returns 1 when it did that. */
+#define NFCXX_OMP_NEST 9
+static int nfcxx_omp_rewrite_loop(a_pending_pragma_list *list)
+{
+  a_token_cache out;
+  a_source_position pos = pos_curr_token;
+  nfcxx_omp_head h[NFCXX_OMP_NEST];
+  int loop = 0, nest = 1, n, k, i, some = 0, braces = 0, moved = 0;
+  for (a_shared_pending_pragma &spp : *list) {
+    const char *p = spp->pragma_text;
+    if (spp->descr_ptr->kind != (a_pragma_kind)pk_unrecognized || p == NULL || strcmp(nfcxx_omp_word(&p), "omp") != 0) continue;
+    for (;;) {
+      char *w = nfcxx_omp_word(&p);
+      if (w[0] == '\0') break;
+      if (nfcxx_omp_in(w, "|for|simd|distribute|taskloop|loop|")) loop = 1;
+      p += strspn(p, " \t");
+      if (*p == '(') {
+        const char *a = p + 1;
+        p = nfcxx_omp_upto(a, "", 0);
+        if (strcmp(w, "collapse") == 0 && curr_token == tok_for) {
+          an_expr_node_ptr e = nfcxx_omp_hide("", nfcxx_omp_cat("(int)(", nfcxx_omp_trim(a, p), ")", (char *)NULL));
+          a_boolean over = FALSE;
+          while (e != NULL && e->kind == enk_operation) e = e->variant.operation.operands;
+          if (e != NULL && e->kind == enk_constant && e->variant.constant.ptr->kind == (a_constant_repr_kind)ck_integer) nest = (int)value_of_integer_constant(e->variant.constant.ptr, &over);
+        }
+        if (*p != '\0') p++;
       }
-      if (t == NULL) rel = 0;
-    } else rel = 0;
-    if (rel != 0) {
-      nfcxx_omp_put(&out, nfcxx_omp_cat("for (bool __nfcxx_omp_k = (", own ? "(void)&" : "", own ? var : "", own ? ", " : "", "true); __nfcxx_omp_k; __nfcxx_omp_k = false) for (", (char *)NULL), &pos);
-      if (own) nfcxx_omp_put(&out, nfcxx_omp_cat("__typeof__(", var, ")", (char *)NULL), &pos); else nfcxx_omp_put(&out, head, type);
-      nfcxx_omp_put(&out, "__nfcxx_omp_b = ", &pos);
-      nfcxx_omp_put(&out, head, init);
-      nfcxx_omp_put(&out, nfcxx_omp_cat("; __nfcxx_omp_k; __nfcxx_omp_k = false) for (const long __nfcxx_omp_s = ", down ? "-" : "", "(long)(", (char *)NULL), &pos);
-      if (step.b > step.a) nfcxx_omp_put(&out, head, step); else nfcxx_omp_put(&out, "1", &pos);
-      nfcxx_omp_put(&out, "), __nfcxx_omp_n = ::__nfcxx_omp::count<0>((long)((", &pos);
-      nfcxx_omp_put(&out, head, bound);
-      nfcxx_omp_put(&out, nfcxx_omp_cat(") - __nfcxx_omp_b), __nfcxx_omp_s, ", rel == (int)tok_le || rel == (int)tok_ge ? "true" : "false",
-                                        "); __nfcxx_omp_k; __nfcxx_omp_k = false) ", (char *)NULL), &pos);
-      nfcxx_omp_put_loop(&out, list, &pos);
-      nfcxx_omp_put(&out, "for (bool __nfcxx_omp_o = true; __nfcxx_omp_o; __nfcxx_omp_o = false) for (", &pos);
-      if (own) nfcxx_omp_put(&out, nfcxx_omp_cat("__typeof__(", var, ") ", var, (char *)NULL), &pos);
-      else { nfcxx_omp_part decl = { 2, eq }; nfcxx_omp_put(&out, head, decl); }
-      nfcxx_omp_put(&out, " = __nfcxx_omp_b + __nfcxx_omp_i * __nfcxx_omp_s; __nfcxx_omp_o; __nfcxx_omp_o = false)", &pos);
     }
   }
-  if (out.is_empty()) { rescan_cached_tokens(&head); return 0; }
+  if (!loop || curr_token != tok_for) return 0;
+  if (nest < 1 || nest > NFCXX_OMP_NEST) nest = 1;
+  for (n = 0; n < nest; n++) {
+    h[n].kind = h[n].braces = h[n].own = h[n].last = h[n].down = h[n].also = 0;
+    h[n].var = NULL;
+    h[n].type.a = h[n].type.b = h[n].step.a = h[n].step.b = 0;
+    while (n > 0 && curr_token == tok_lbrace) { h[n].braces++; (void)get_token_to_be_cached(); }
+    if (!nfcxx_omp_read_head(&h[n], list, h, n)) { n++; break; }
+    some |= h[n].kind;
+  }
+  /* `for` in the tokens read last when the nest is not as deep as it says: put back as they were */
+  if (n < nest || h[n - 1].t.length() < 3) some = 0;
+  if (some == 0) {
+    for (k = 0; k < n; k++) {
+      nfcxx_omp_part all = { 0, (int)h[k].t.length() };
+      for (i = 0; i < h[k].braces; i++) nfcxx_omp_put(&out, "{", &pos);
+      for (i = all.a; i < all.b; i++) out.append_token(h[k].t[(size_t)i]);
+    }
+    rescan_cached_tokens(&out);
+    return 0;
+  }
+  for (k = 0; k < n; k++) {      /* what the numbers of iterations need */
+    nfcxx_omp_head *l = &h[k];
+    if (l->kind == 2) {
+      nfcxx_omp_put_n(&out, "for (bool __nfcxx_omp_k@ = true; __nfcxx_omp_k@; __nfcxx_omp_k@ = false) for (auto &&__nfcxx_omp_r@ = ", k, &pos);
+      nfcxx_omp_put(&out, l->t, l->range);
+      nfcxx_omp_put_n(&out, "; __nfcxx_omp_k@; __nfcxx_omp_k@ = false) for (auto __nfcxx_omp_b@ = ::__nfcxx_omp::beg(__nfcxx_omp_r@); __nfcxx_omp_k@; __nfcxx_omp_k@ = false) "
+                            "for (const long __nfcxx_omp_n@ = (long)(::__nfcxx_omp::fin(__nfcxx_omp_r@) - __nfcxx_omp_b@); __nfcxx_omp_k@; __nfcxx_omp_k@ = false) ", k, &pos);
+    } else if (l->kind == 1) {
+      nfcxx_omp_put_n(&out, nfcxx_omp_cat("for (bool __nfcxx_omp_k@ = (", l->own ? "(void)&" : "", l->own ? l->var : "", l->own ? ", " : "", "true); __nfcxx_omp_k@; __nfcxx_omp_k@ = false) for (", (char *)NULL), k, &pos);
+      if (l->own) nfcxx_omp_put(&out, nfcxx_omp_cat("__typeof__(", l->var, ")", (char *)NULL), &pos); else nfcxx_omp_put(&out, l->t, l->type);
+      nfcxx_omp_put_n(&out, "__nfcxx_omp_b@ = ", k, &pos);
+      nfcxx_omp_put(&out, l->t, l->init);
+      nfcxx_omp_put_n(&out, nfcxx_omp_cat("; __nfcxx_omp_k@; __nfcxx_omp_k@ = false) for (const long __nfcxx_omp_s@ = ", l->down ? "-" : "", "(long)(", (char *)NULL), k, &pos);
+      if (l->step.b > l->step.a) nfcxx_omp_put(&out, l->t, l->step); else nfcxx_omp_put(&out, "1", &pos);
+      nfcxx_omp_put_n(&out, "), __nfcxx_omp_n@ = ::__nfcxx_omp::count<0>((long)((", k, &pos);
+      nfcxx_omp_put(&out, l->t, l->bound);
+      nfcxx_omp_put_n(&out, nfcxx_omp_cat(") - __nfcxx_omp_b@), __nfcxx_omp_s@, ", l->also ? "true" : "false", "); __nfcxx_omp_k@; __nfcxx_omp_k@ = false) ", (char *)NULL), k, &pos);
+    }
+  }
+  for (k = 0; k < n; k++) {      /* the loops */
+    size_t at = out.length();
+    nfcxx_omp_part all = { 0, (int)h[k].t.length() };
+    if (h[k].kind == 0) nfcxx_omp_put(&out, h[k].t, all);
+    else nfcxx_omp_put_n(&out, "for (long __nfcxx_omp_i@ = 0; __nfcxx_omp_i@ < __nfcxx_omp_n@; ++__nfcxx_omp_i@)", k, &pos);
+    if (!moved) {
+      nfcxx_omp_move *m = (nfcxx_omp_move *)calloc(1, sizeof *m);
+      if (m == NULL) abort();
+      m->at = out[at]->get_starting_seq_number();
+      m->list = list;
+      m->next = nfcxx_omp_moved;
+      nfcxx_omp_moved = m;
+      moved = 1;
+    }
+    braces += h[k].braces;
+  }
+  for (k = 0; k < n; k++) {      /* the program's variables */
+    nfcxx_omp_head *l = &h[k];
+    if (l->kind == 0) continue;
+    if (l->last) {      /* the variable is private to the construct: set in each iteration, and to its value after the loop in the last one */
+      nfcxx_omp_put_n(&out, nfcxx_omp_cat("for (bool __nfcxx_omp_o@ = ((void)(", l->var, " = __nfcxx_omp_b@ + __nfcxx_omp_i@ * __nfcxx_omp_s@), true); __nfcxx_omp_o@; __nfcxx_omp_o@ = (__nfcxx_omp_i@ == __nfcxx_omp_n@ - 1 ? (void)(",
+                                          l->var, " = __nfcxx_omp_b@ + __nfcxx_omp_n@ * __nfcxx_omp_s@) : (void)0, false))", (char *)NULL), k, &pos);
+      continue;
+    }
+    nfcxx_omp_put_n(&out, "for (bool __nfcxx_omp_o@ = true; __nfcxx_omp_o@; __nfcxx_omp_o@ = false) for (", k, &pos);
+    if (l->kind == 1 && l->own) nfcxx_omp_put(&out, nfcxx_omp_cat("__typeof__(", l->var, ") ", l->var, (char *)NULL), &pos);
+    else nfcxx_omp_put(&out, l->t, l->decl);
+    nfcxx_omp_put_n(&out, l->kind == 2 ? " = *(__nfcxx_omp_b@ + __nfcxx_omp_i@); __nfcxx_omp_o@; __nfcxx_omp_o@ = false)"
+                                       : " = __nfcxx_omp_b@ + __nfcxx_omp_i@ * __nfcxx_omp_s@; __nfcxx_omp_o@; __nfcxx_omp_o@ = false)", k, &pos);
+  }
+  for (i = 0; i < braces; i++) nfcxx_omp_put(&out, "{", &pos);
   rescan_cached_tokens(&out);
   return 1;
 }
