@@ -1,0 +1,1 @@
+- OpenMP on Path B: `tile` and `unroll` under each other, under `taskloop` and under `distribute parallel for`; `allocate` with an allocator or an alignment on tasks; objects of classes in the parts of a `scan` loop's body; `begin metadirective`; `isa` selectors on x86; and `adjust_args`.

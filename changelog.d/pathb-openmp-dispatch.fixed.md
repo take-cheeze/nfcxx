@@ -1,0 +1,1 @@
+- OpenMP on Path B: `novariants` and `nocontext` of `dispatch` are respected, and its construct no longer counts for calls in the arguments. After a `tile` on its own, the variables of the inner loops have their final values.
