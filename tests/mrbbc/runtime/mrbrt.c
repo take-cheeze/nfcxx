@@ -1363,10 +1363,10 @@ static long sym_static_id(long k) {
 #endif
   while (lo < hi) {
     long mid = lo + (hi - lo) / 2;
-    if (sym_alias[mid].k < k) lo = mid + 1;
+    if ((long)sym_alias[mid].k < k) lo = mid + 1;
     else hi = mid;
   }
-  return lo < sym_alias_n && sym_alias[lo].k == k ? sym_alias[lo].id : SYM_STATIC_BASE + k;
+  return lo < sym_alias_n && (long)sym_alias[lo].k == k ? sym_alias[lo].id : SYM_STATIC_BASE + k;
 }
 
 /* The static index of name in the name-ordered run [lo, hi) of symtab, or -1 */
@@ -2220,7 +2220,7 @@ static void symtab_install(const void *names, const unsigned char *offs, long n,
   for (j = 0; j < sym_count; j++) {
     long k, a;
     if (dyn_encoding(j) == MRBBC_ENC_BINARY || (k = sym_static_find(DYN_NAME(j))) < 0) continue;
-    for (a = sym_alias_n; a > 0 && sym_alias[a - 1].k > k; a--) sym_alias[a] = sym_alias[a - 1];
+    for (a = sym_alias_n; a > 0 && (long)sym_alias[a - 1].k > k; a--) sym_alias[a] = sym_alias[a - 1];
     sym_alias[a].k = (uint32_t)k;
     sym_alias[a].id = j;
     sym_alias_n++;
