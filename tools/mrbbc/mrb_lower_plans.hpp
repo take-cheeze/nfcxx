@@ -1702,11 +1702,12 @@ bool iter_open_below(const Shared &sh, const mrb::Irep &irep) {
   return false;
 }
 
-// A method's or the main program's frame stays on the stack also when some of its closures are the blocks of map, select or
-// reject sites, whose other path may keep the block (a Lazy's map keeps it in the Enumerator; an object's Enumerable map
-// gives it to the program's each). Every closure is still an iter_inline site's block; such a block makes no closure of its own
-// (its closure's frames are then this frame alone: its frame and its home, a block at depth 1), and the function has no
-// catch table (no region has a record of the same frame). The other path opens the closure (mrbbc_clo_open) when the
+// A method's or the main program's frame (or a block's, see iter_open_chain) stays on the stack also when some of its
+// closures are the blocks of map, select or reject sites, whose other path may keep the block (a Lazy's map keeps it in the
+// Enumerator; an object's Enumerable map gives it to the program's each). Every closure is still an iter_inline site's block,
+// and such a block makes no closure of its own (makes_frame_closure). A catch table is not tested: the closure is listed on
+// the function's own record of the frame, which outlives its regions' records. The other path opens the closure
+// (mrbbc_clo_open) when the
 // receiver is not an Array, a Hash, a Range or another value whose builtin keeps no block: the frame's record lists it, and
 // when the frame goes (mrbbc_gc_leave_open, or a raise past it) the frame is copied to the heap and the closures it lists
 // take the copy, as Lua closes its upvalues. Until then the closure reads and writes the frame itself, as the code does.

@@ -637,8 +637,9 @@ established. Mail handling and Discourse boot remain outside this fixture's scop
 `tests/bc2cpp/mrbbc_rescue.rb` covers method-level rescue (mrb_lower.cpp, the protected region). A method whose catch table is
 one `rescue` handler runs its protected range as a function run by `mrbbc_protect`, sharing the frame. A return inside
 the region, a fall-through and a jump out are status words the outer function dispatches on. EXCEPT, RESCUE and RAISEIF
-use the runtime's recorded error. The test compares four shapes with CRuby (24 cases, 144 checks). `ensure`, several
-handlers, and a jump into the region are refused.
+use the runtime's recorded error. The test compares four shapes with CRuby (24 cases, 144 checks). An `ensure` and several
+handlers take the other modes ("Ensure jumps", "Ensure with rescues", "Several ensures", "Nested rescue"); a jump into the
+region other than to its first instruction is refused.
 
 `tests/bc2cpp/mrbbc_discourse_host.rb` compiles the pinned `normalize_host` and `parse_uri`, which rescue Addressable's
 `InvalidURIError`, against a deterministic Addressable fixture (19 cases, 114 checks). With it the URL helpers are all
@@ -915,7 +916,7 @@ semantics use the pinned interpreter's `iter_each_char.want`: pinned mruby reads
 length during iteration. The backend fixture checks this difference under GC stress in all layouts. The mandatory
 SSA parser world also calls the unchanged digit predicate for every flattened atom.
 
-### Uncaught exception class raises
+### Native SSA block queries and Array drop/select
 
 The mandatory `pathb_ssa_blocks` world compiles the unchanged `SsaFn#phis_of` and `#terminator` methods from
 `scripts/pathb-ssa-structurize.rb`. A small synthetic constructor supplies block storage; this is method coverage,
@@ -930,6 +931,20 @@ Array#select with an explicit block uses the existing filter iterator, preservin
 block control flow and user-method overrides. Backend fixtures cover copy identity, frozen state, float counts,
 empty selections, overrides and block next/break under GC stress in all layouts. Runtime-error fixtures check
 negative/minimum/wrong-type drop counts, unsupported coercion and invalid select blocks.
+
+### Uncaught exception class raises
+
+`Exception`, `StandardError` and `RuntimeError` are available for class inheritance/reflection. Uncaught
+`raise`/`fail` of these classes or user subclasses supports the default protocol with a String/nil message or no
+message, preserving nested class names and empty-message output. The collector roots builtin exception classes
+and traces user superclass chains. `tests/bc2cpp/mrbbc_exceptions.rb` checks class messages, nested/inherited classes
+and refusal cases in all layouts with normal/stress GC; its nine positive message expectations were verified
+against the pinned interpreter.
+
+Exceptions with the default initializer can be constructed with no message, a
+String, or nil. Specialized NameError and SystemCallError initializers and
+non-String message conversions remain unsupported. Class raises still refuse
+custom construction and formatting hooks.
 
 ### Native SSA type-zero helpers
 
@@ -948,17 +963,13 @@ constructor still needs Array uniq/concat support.
 ### Native SSA parser and malformed-input errors
 
 The mandatory `pathb_ssa_parser` world compiles the unchanged `parse_tokens`, `head`, `show`, `atoms`,
-`Exception`, `StandardError` and `RuntimeError` are available for class inheritance/reflection. Uncaught
-`raise`/`fail` of these classes or user subclasses supports the default protocol with a String/nil message or no
-message, preserving nested class names and empty-message output. The collector roots builtin exception classes
-and traces user superclass chains. `tests/bc2cpp/mrbbc_exceptions.rb` checks class messages, nested/inherited classes
-and refusal cases in all layouts with normal/stress GC; its nine positive message expectations were verified
-against the pinned interpreter.
+`value_name?` and `all_digits?` methods together with the tokenizer from `scripts/pathb-ssa-structurize.rb`. It compares tree
+serialization, flattened atoms, value-name predicates and form heads for 158 binary inputs (138 valid and 20 malformed), including three
+real IR files and 64 generated nested trees. All three value layouts run with normal and stress GC (948 comparisons).
+Length-prefixed head/atom output avoids differences in CRuby and mruby binary-string inspection.
 
-Exceptions with the default initializer can be constructed with no message, a
-String, or nil. Specialized NameError and SystemCallError initializers and
-non-String message conversions remain unsupported. Class raises still refuse
-custom construction and formatting hooks.
+The native world defines `BadSSA < StandardError` and compares unbalanced-parenthesis exit status and exception
+message with CRuby, without filtering malformed input.
 
 ### Native SSA tokenizer and integer Range slices
 
@@ -1238,8 +1249,8 @@ GETCONST under such a catch, which gives nil when the constant is missing: tests
 class_body_defined.rb). A region of a class body gets the address of the body's visibility slot in word 48 of its record, so
 a `private` or a `def` in it acts on the body. Refused: an ensure in a class body (a block's is lowered, see
 tests/bc2cpp/mrbbc_block_rescue.rb), a jump into
-a region from outside it other than to its first instruction, `Exception.new` and custom
-exception initialize/to_s/message hooks, non-String messages, and rescue of a module. In a `while` loop, `next`
+a region from outside it other than to its first instruction, custom
+exception to_s/message hooks, non-String messages, and rescue of a module. In a `while` loop, `next`
 inside a begin/rescue returns from the method; that is the pinned fork's codegen, which the lowering follows (CRuby differs).
 
 `Struct.new(:a, :b)` with literal symbol members lowers at its site: the class gets a reader and a writer per member (method
@@ -1303,11 +1314,13 @@ it, then that one byte dumped as String#dump would: `"\n"`, `"\""`, `"\x01"`, `"
 `tests/bc2cpp/mrbbc_encoding_errors.rb` (the probe's `invalid_text` forms in tests/mrbbc/encoding_errors/program.rb, US-ASCII
 target). CRuby 4.0.6 gave the same text for the targets UTF-16LE, EUC-JP and US-ASCII (the source is always named UTF-8).
 
-`tests/bc2cpp/mrbbc_rescue.rb` compares rescue, nested and re-raised handlers, loops with break, GC stress and the three
-layouts with CRuby. The response-file and driver-options worlds run natively (their run scripts' `SCRIPT_WORLD_BACKEND=mrbbc`
-branch, 16 and 54 cases), and both are in `worlds-mrbbc.list`. Not done: ensure, retry inside a block, exception `inspect`,
+`tests/bc2cpp/mrbbc_rescue.rb` compares four methods of one rescue clause (a rescued error, a return inside the region, a
+value from a local, an error no clause lists) with CRuby, in the three layouts with default/stress GC. The response-file and driver-options worlds run natively (their run scripts' `SCRIPT_WORLD_BACKEND=mrbbc`
+branch, 16 and 54 cases), and both are in `worlds-mrbbc.list`. An `ensure` is lowered (see "Ensure jumps",
+"Ensure with rescues" and "Several ensures"), and so is a `retry` inside a block. Not done: exception `inspect`,
 backtraces beyond `Exception#backtrace`'s stand-in (see "Mruby core builtins of the Discourse census"), the `Exception` API
-beyond `message`, `backtrace` and `exception`, and Struct beyond the above.
+beyond `message`, `backtrace`, `exception`, `cause`, `set_backtrace`, `backtrace_locations` and `full_message`, and Struct
+beyond the above.
 
 ## The RITE 04.00 format (as mruby 4.0.0 writes and reads it)
 
@@ -4137,8 +4150,8 @@ output, `.want`).
   a self call to the Kernel method with no arguments that the program does not define, is `false` at the top level and in a
   class body, `block_given?` of the method's own block in a method, and in a block of a method (any level) that method's
   block (its block slot in the method's frame, as a yield from the block reads it; `block_given_in_block.rb`); in a block
-  with no method it is false. It is refused in a `define_method` body (CRuby answers for the block the defined method was
-  called with, which the body's frame does not carry) and in a lambda that must be strict.
+  with no method it is false. A `define_method` body answers as any block does (the block of the method the body was made
+  in; false in a class body). It is refused in a lambda that must be strict.
 - `BLKCALL a b` (yield with b arguments in R[a+1..a+b]): argv[0] is the closure's self and the arguments follow; the
   block number picks the function, as the method number does for a self call.
 - The block's prologue takes its required and optional parameters from the arguments the yield gave (`mrbbc_bind`:
@@ -4218,16 +4231,16 @@ proc) keeps the frames it reads alive; the collector traces them. A block may be
 `return` or `break` out of it then has no frame to take it.
 
 Refused by name (exit 3, `refused: opcode NAME is not lowered yet (pc N)`): every other opcode, `LOADL` of a string (`LOADL` never holds one: mruby compiles a
-string literal to `STRING`), and a main program with a catch table. In particular `SENDB` of a name the program does not
-define in a class (a block call to a builtin other than a zero-argument one, which ignores the block), `RETURN_BLK` from a
-block within a define_method body of a class body (see above), `BREAK` outside a block), `GETUPVAR`/`SETUPVAR` at level 1 or more outside the depth-2
+string literal to `STRING`), and a catch table of a shape that no rescue or ensure mode takes (`refused: ... has a catch
+table`; an ensure in a class body is one). In particular `SENDB` of a name that neither the program defines nor a builtin
+takes with a block (`"a".byteslice(1) { }`), `RETURN_BLK` in the main program or a class body, `BREAK` outside a block, `GETUPVAR`/`SETUPVAR` at a level or register outside the
 cases above, `BLKPUSH` at a level other than those above (a yield in a block that names a block between it and the method), any other
 method name, `ASET`,
-`APOST`, `SYMBOL` (a quoted symbol), `LOADSYM` of a name with a NUL byte, a global variable that is special (`$~`, `$1`, ...), `TCLASS` and
+a global variable that is special and not kept by the runtime (`$_`, `$;`; the last match's `$~`, `$1`, ... are lowered), `TCLASS` and
 `CLASS` in a method or a block, a block with a `&nil` parameter, a method definition
-whose name is not plain and not an operator, a `def` inside a method or a block, a splat of keyword arguments with a splat of arguments, `ARGARY` other than the parameters of a method (or of a block a method
-makes, at level 1 or 2), with rest, post or keyword parameters, and `ENTER` with such parameters are refused. A keyword or
-splat call to a builtin method (`first(n: 1)`, `new(*a)`) is refused.
+whose name is not plain and not an operator, a `def` in a method's own body (one in a block, and a `def obj.m` anywhere, are lowered), and `ARGARY` other than the parameters of a method (or of a block a method
+makes, at level 1 or 2) are refused. A keyword or
+splat call to a builtin method that does not take one (`center(w: 1)`, `first(*a)`) is refused.
 `SUPER` and `ARGARY` outside a method (the main program, a class body, or a block of one) are not refused: vm.c raises
 NoMethodError `super called outside of method` when they run, and so does the lowered code (`mrbbc_no_super`).
 
@@ -4999,7 +5012,8 @@ exit trampoline, as every other exit does.
 
 Nested rescue regions are lowered (see "Nested rescue" below), and so are an `ensure` with further rescues ("Ensure with
 rescues"; a rescue whose body holds an ensure is the ensure's host there), and so are two or more ensures in one function
-("Several ensures"). Still refused: a `retry` out of a rescue clause inside an ensure, and catch tables with several
+("Several ensures"). A `retry` out of a rescue clause inside an ensure is lowered too
+(tests/mrbbc/lower/retry_ensure.rb). Still refused: catch tables with several
 handlers that are neither nested nor disjoint. A `break` or `next` out of an
 `ensure` alone is lowered (see "Ensure jumps"). `tests/bc2cpp/mrbbc_rescue_regions.rb` covers what is lowered.
 
@@ -5012,8 +5026,9 @@ held jump. A `return` out of the body holds retpend 1, and the clause's exit goe
 returns the value in ret. The same exit check applies to a rescue inside an
 ensure in a method. Covered by `ensure_jumps` in `tests/bc2cpp/mrbbc_rescue_regions.rb` (break,
 next, return in loops, the main program's loop, and a rescue-in-ensure return in a loop), compared with CRuby in 3 layouts,
-default/stress GC. A `retry` out of a rescue clause inside an ensure stays refused ("refused: a jump out of an ensure-protected
-body"). A rescue nested in an ensure's body is lowered (see "Ensure with rescues").
+default/stress GC. A `retry` out of a rescue clause inside an ensure enters the body's region again
+(tests/mrbbc/lower/retry_ensure.rb, retry_ensure_else.rb); any other jump out of the body that `base_exit_ok` does not take is
+refused ("refused: a jump out of an ensure-protected body"). A rescue nested in an ensure's body is lowered (see "Ensure with rescues").
 
 A rescue inside an ensure in a block is lowered as in a method (the dispatch of a region goes to the ensure clause, and a
 `break` or a return out of a block's ensure clause clears retpend only in the function's code; tests/mrbbc/lower/block_rescue_ensure.rb).
@@ -5364,15 +5379,16 @@ backend, a two-file program, the default and the `MRBBC_BACKTRACE=1` output).
   both (`int_shift_floor.want` is CRuby's run).
 - **Refusals in place of silence.** Everything outside the subset is refused at lowering time, never compiled to a
   wrong value. The runtime's own gaps (listed above) are loud: a `NotImplementedError`, not a value.
-- **Nested class names.** A nested class (`class A; class B`) is found by its plain name from anywhere, as
-  `GETCONST` does. mruby finds `B` only inside `A`, so a program that
+- **Nested class names.** A constant is read in the lexical scopes, the ancestors of the innermost class and the top
+  level, as mruby reads it; a name none of them has is then a nested class of that last name (`class A; class B`,
+  `mrbbc_getconst`). mruby finds `B` only inside `A`, so a program that
   names `B` at the top level is an error in mruby and a value here. `inspect` of a nested class prints `A::B`, as mruby.
 - **Collector limits.** Strings, arrays, hashes, instances and argument vectors are collected (mark and sweep, see mrbrt.c).
   Classes are never collected (the class table is a root), and neither are symbols (interned names are retained for the process lifetime).
 - **Strings are bytes.** This build of mruby has no UTF-8 character handling: `size`, `length` and `[]` count bytes
   (`"é".size` is 2), and `inspect` escapes the bytes of a non-ASCII character as `\xHH`. The runtime does the same.
-- **Collection forms.** Iterator results without an explicit block (Enumerators), custom block `to_proc` conversion,
-  Other Hash iterators, optional `find` defaults and `join` separators are not lowered. The lowered `<<` builtin covers
+- **Collection forms.** A blockless iterator is not always an Enumerator: `reverse_each`, `each_slice(n)` and
+  `Integer#step` give the Array of the values (the Enumerator's `to_a`), and others (`select`, `upto`) are refused. The lowered `<<` builtin covers
   Array, String and Integer receivers (an Integer's is the shift). String append checks its argument
   directly rather than invoking `to_str`, as mruby does.
 - **Fibers.** Stackful, with a fixed stack of `MRBBC_FIBER_STACK` bytes per fiber (see "Fiber"); `Thread.current[]` is
