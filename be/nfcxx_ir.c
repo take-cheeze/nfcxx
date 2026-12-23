@@ -10070,7 +10070,14 @@ static void ir_function(a_routine_ptr rout)
 static void ir_tls_init_alias(a_routine_ptr rout, a_scope_ptr scope)
 {
   a_routine_ptr r, tls_init = NULL;
+  a_variable_ptr v;
+  int comdat = rout->use_comdat, weak = rout->is_weak;
   if (rout->storage_class == sc_extern) return;
+  for (v = scope->variables; v != NULL; v = v->next) {
+    if (!ir_var_is_thread(v) || v->init_routine.thread.init_routine != rout) continue;
+    if (v->comdat_group != NULL) comdat = 1;
+    weak = v->is_weak;
+  }
   for (r = scope->routines; r != NULL; r = r->next) {
     if (r->is_tls_init_routine && r->function_def_number != NULL_function_def_number) tls_init = r;
   }
@@ -10079,7 +10086,11 @@ static void ir_tls_init_alias(a_routine_ptr rout, a_scope_ptr scope)
   nf_put_quoted_name(ir_rout_name(rout));
   fputs("\n  (ret void)\n  (params)", nf_out);
   if (rout->storage_class == sc_static) fputs("\n  (static)", nf_out);
-  else if (rout->is_weak || rout->use_comdat) fputs("\n  (weak)", nf_out);
+  /* An inline or template variable: every unit that uses it defines the routine. Otherwise this unit alone defines it, for the
+     units that declare the variable extern (their weak reference would stay null): an ordinary symbol, as gcc's, though EDG
+     marks it weak (it is weak only when the variable is). */
+  else if (comdat) fputs("\n  (weak)", nf_out);
+  else if (weak) fputs("\n  (weak attr)", nf_out);
   if (tls_init != NULL) fprintf(nf_out, "\n  (eval (call void &\"%s\"))", ir_rout_name(tls_init));
   fputs("\n  (return))\n", nf_out);
   ir_buf_end(&ir_out_funcs);
