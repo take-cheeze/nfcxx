@@ -143,7 +143,7 @@ struct State {
   // none. Without a loader every import fails.
   std::function<bool(const std::string& specifier, const std::string& referrer, std::string& name, std::string& source)> module_loader;
   Result construct(Value fn, const std::vector<Value>& args);
-  // Runs the promise jobs that are queued (exec and call do it before they return).
+  // Runs the promise jobs that are queued (exec and call do it before they return, unless jobs_on_return is off).
   void run_jobs();
   // A full collection.
   void collect();
@@ -208,6 +208,7 @@ struct State {
   int max_depth = 2000;                       // JavaScript frames (RangeError past it)
   std::size_t stack_slots = 1 << 16;          // values on the evaluator's stack, fixed when the State first runs
   bool gc_stress = false;                     // collect at every safe point
+  bool jobs_on_return = true;                 // exec and call run the queued promise jobs before they return; false: only run_jobs does
 
   struct Stats {
     std::uint64_t collections = 0, frees = 0, live = 0;

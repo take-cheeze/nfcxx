@@ -2058,7 +2058,7 @@ Result State::exec(std::string_view src, std::string_view filename) {
   Function* fn = I->new_closure(p);
   Result r;
   if (!I->call(ov(fn), ov(I->global), nullptr, 0, r.value)) return I->error_result();
-  if (!I->run_depth && I->job_head < I->jobs.size()) {
+  if (jobs_on_return && !I->run_depth && I->job_head < I->jobs.size()) {
     int pin = this->pin(r.value);
     I->run_jobs();
     r.value = pinned(pin);
@@ -2071,7 +2071,7 @@ Result State::call(Value fn, Value this_val, const std::vector<Value>& args) {
   I->has_exc = false;
   Result r;
   if (!I->call(fn, this_val, args.data(), static_cast<int>(args.size()), r.value)) return I->error_result();
-  if (!I->run_depth && I->job_head < I->jobs.size()) {
+  if (jobs_on_return && !I->run_depth && I->job_head < I->jobs.size()) {
     int pin = this->pin(r.value);
     I->run_jobs();
     r.value = pinned(pin);

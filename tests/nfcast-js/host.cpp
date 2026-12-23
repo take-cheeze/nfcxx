@@ -181,6 +181,12 @@ static void test_natives() {
   CHECK(S.buffer_bytes(S.object(), &size) == nullptr && size == 0, "buffer_bytes of other values");
   CHECK(run(S, "import x from 'y'").find("!SyntaxError: Cannot use import statement outside a module") == 0, "an import in a script");
   CHECK(run(S, "String(2n ** 64n - 1n)") == "18446744073709551615", "a BigInt");
+  // jobs_on_return off: a promise job waits for run_jobs (the host pumps them, as QuickJS's hosts do)
+  S.jobs_on_return = false;
+  CHECK(run(S, "var late = 'no'; Promise.resolve().then(function () { late = 'yes' }); late") == "no" && run(S, "late") == "no", "jobs wait for the host");
+  S.run_jobs();
+  CHECK(run(S, "late") == "yes", "run_jobs runs them");
+  S.jobs_on_return = true;
   CHECK(run(S, "function* g() { yield 1; yield* [2, 3] } [...g()].join()") == "1,2,3", "a generator");
   // Promise jobs run before exec returns; a native is called from one.
   CHECK(run(S, "var seen = []; async function f(x) { seen.push(await add(x, 1)); return 'done' } f(1).then(v => seen.push(v)); seen.push('sync'); seen.join()") == "sync",
