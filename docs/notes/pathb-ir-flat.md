@@ -35,6 +35,31 @@ is the work around them:
 `--hoist-pure` keeps the order of visits of `hp_state`: a register that has no roots yet is read as unknown memory, and a slot keeps
 what was once put in it, so another order can give another answer. Its roots are Integers.
 
+## Functions that are the same
+
+`--merge-functions` is only here, after the first prune. An inline function, a template's instance or a static function that differs
+from another in nothing but the types its pointers point to gets no calls of its own: they go to the other one, and the next prune
+drops it. The IR has offsets and sizes as numbers and the type of each load and store, so a pointee's type is a label. A merge can make
+the callers the same, so they are compared again, until nothing changes. Equal string literals of inline functions
+(`_ZZ...Es`) are made one first: libstdc++'s `vector::_M_realloc_insert` has one in each instance.
+
+- Only direct calls change. A function whose address is taken keeps it, so different functions have different addresses.
+- A `(weak attr)` function and one of external linkage stay: another object can replace or call them.
+- Function types and `volatile` in a pointer's type are compared.
+- With `-g` too: `(loc ...)` forms are not compared, so the code is the same as without it (`tests/pathb-debug/run.sh`), and a merged
+  function has the lines of the one that stays.
+- Not with `--profile`, `--asan` or `--safe-pointers` (`pathb-cc.rb`), as they show a function's name.
+  `NFCXX_MERGE_FUNCTIONS=0` turns it off.
+
+`nfcast_nodes.cpp` has 234 node classes from four templates, and `Proto::make` had one copy of the growth of a vector for each:
+
+| | IR after the passes | Code | Whole compile |
+| --- | ---: | ---: | ---: |
+| before | 55.8 MB | 1,046 KB | 31.9 s |
+| a cast to `Node*` in `Proto::make` | 30.1 MB | 762 KB | 20.8 s |
+| `--merge-functions` | 20.6 MB | 630 KB | 18.0 s |
+| both | 20.8 MB | 632 KB | 17.1 s |
+
 ## What it does not take
 
 Exit status 3, with nothing written: dynamic exception specifications (`eh-spec`, C++14), device modules, `--inline-policy`,

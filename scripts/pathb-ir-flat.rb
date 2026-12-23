@@ -3020,9 +3020,275 @@ class FlatHoist < FlatRewrite
   end
 end
 
-FLAT_USAGE = "usage: pathb-ir-flat.rb [--prune-unused] [--strip-leaf-eh] [--inline] [--hoist-pure] [--shrink-eh-frames] " \
+FLAT_USAGE = "usage: pathb-ir-flat.rb [--prune-unused] [--strip-leaf-eh] [--inline] [--hoist-pure] [--shrink-eh-frames] [--merge-functions] " \
              "[--scope-facts] [--max-depth=N] [--max-callee=N] [--max-caller=N] [--big-caller=N] [--max-growth=F] [--max-tiny=N] [--tiers=A,B] " \
              "[--nothrow-extern=NAME,NAME] [--report] [FILE.ir | -]\n"
+
+# --merge-functions: the calls of a copy of a function (an inline function or a template's instance, or a static function) that is
+# the same as another but for the types its pointers point to go to that other one, as vector<A*>::push_back's to vector<B*>'s. The
+# IR has every offset and size as a number, and what is loaded and stored as a type of its own, so a pointee's type is only a
+# label. Only direct calls change: an address that is taken stays that function's own, so two functions still have two addresses.
+# --prune-unused then drops the copies that nothing names. A line of the source, (loc FILE LINE), is not compared: with -g the code
+# is the same as without it, and a merged function has the lines of the one that stays.
+class FlatMerge < FlatPass
+  HEADER = { ret: true, params: true, slot: true, static: true, weak: true, "always-inline": true, unchecked: true, system: true,
+             "user-system": true }.freeze
+
+  def initialize(ir)
+    super(ir)
+    @words = {}    # a word -> its number in a hash
+    @plain = {}    # a word that makes a pointee's type more than a label
+    %i[fn func volatile].each { |w| @plain[w] = false }
+  end
+
+  # Whether another function may stand in for f, or f for it: a copy that every object that needs it has, or a local function,
+  # with nothing in its header that a linker or a start-up routine reads.
+  def candidate?(f)
+    local = false
+    f.children(0, 2).each do |c|
+      h = f.op[c]
+      next if f.span[c] == 0 || !FLAT_HEADER[h]
+      return false unless HEADER[h]
+
+      if h == :weak
+        return false if f.span[c] != 1    # (weak attr): another object may define another function
+
+        local = true
+      elsif h == :static
+        local = true
+      end
+    end
+    local
+  end
+
+  # Whether the pointer type at i names nothing but data (no function's signature, no volatile)
+  def label?(f, i)
+    op = f.op
+    j = i + 1
+    stop = i + f.span[i]
+    while j < stop
+      return false if @plain[op[j]] == false
+
+      j += 1
+    end
+    true
+  end
+
+  # A number that f shares with the functions same? as it; the functions it calls go to calls.
+  def key(f, calls)
+    op = f.op
+    span = f.span
+    words = @words
+    self_name = @ir.syms[op[1]]
+    h = 7
+    i = 2
+    n = op.length
+    while i < n
+      a = op[i]
+      if a.is_a?(Integer)
+        if a >= 0 && @ir.kinds[a] == FlatIR::FUNC && @ir.syms[a] == self_name
+          a = 1
+        elsif a < 0
+          a = 3 - a
+        end
+        h = (h * 31 + a) & 0xffffff
+        i += 1
+      elsif a == :ptr && span[i] > 0 && label?(f, i)
+        h = (h * 31 + 2) & 0xffffff
+        i += span[i]
+      elsif a == :loc && span[i] > 0
+        i += span[i]
+      else
+        if a == :call && span[i] > 0
+          c = f.child(i, 1)
+          calls << c if kind?(f, c, FlatIR::FUNC)
+        end
+        w = words[a]
+        if w.nil?
+          w = words.length + 1
+          words[a] = w
+        end
+        h = (h * 31 + w) & 0xffffff
+        i += 1
+      end
+    end
+    h
+  end
+
+  # The first node at or after i of f, before stop, that is no (loc ...)
+  def past_locs(f, i, stop)
+    i += f.span[i] while i < stop && f.op[i] == :loc && f.span[i] > 0
+    i
+  end
+
+  # Whether the nodes at i of f and j of g are the same but for the pointee types and the function's own name in a call of itself
+  def same?(f, i, g, j)
+    n = f.span[i]
+    m = g.span[j]
+    a = f.op[i]
+    return m == 0 && a == g.op[j] if n == 0
+    return false if m == 0 || a != g.op[j]
+    return true if a == :ptr && label?(f, i) && label?(g, j)
+
+    p = past_locs(f, i + 1, i + n)
+    q = past_locs(g, j + 1, j + m)
+    k = 0
+    while p < i + n && q < j + m
+      unless same?(f, p, g, q)
+        return false unless k == 1 && a == :call && kind?(f, p, FlatIR::FUNC) && kind?(g, q, FlatIR::FUNC) &&
+                            @ir.syms[f.op[p]] == @ir.syms[f.op[1]] && @ir.syms[g.op[q]] == @ir.syms[g.op[1]]
+      end
+      p = past_locs(f, p + (f.span[p] == 0 ? 1 : f.span[p]), i + n)
+      q = past_locs(g, q + (g.span[q] == 0 ? 1 : g.span[q]), j + m)
+      k += 1
+    end
+    p == i + n && q == j + m
+  end
+
+  def same_function?(f, g)
+    a = f.children(0, 1).reject { |c| f.op[c] == :loc && f.span[c] > 0 }
+    b = g.children(0, 1).reject { |c| g.op[c] == :loc && g.span[c] > 0 }
+    return false if a.length != b.length
+
+    a.each_with_index { |c, k| return false unless same?(f, c, g, b[k]) }
+    true
+  end
+
+  # Whether a name is a string literal's of an inline function (_ZZ <function> E s, and _ <digits> after the first; a variable's
+  # name has its length there). Its address says nothing, unlike a variable's, so equal ones can be one.
+  def literal?(name)
+    return false unless name.start_with?("_ZZ")
+
+    n = name.bytesize
+    n -= 1 while name.getbyte(n - 1) >= 48 && name.getbyte(n - 1) <= 57
+    n -= 1 if n < name.bytesize && name.getbyte(n - 1) == 95    # _
+    name.getbyte(n - 1) == 115 && name.getbyte(n - 2) == 69     # Es
+  end
+
+  # The text of a definition but for its name, and of the constant data it copies in place of the data's name
+  def contents(f, datas)
+    op = [f.op[0]] + f.op[2..-1]
+    more = []
+    op.each_with_index do |a, i|
+      next unless a.is_a?(Integer) && a >= 0 && @ir.kinds[a] == FlatIR::GLOBAL
+
+      d = datas[@ir.syms[a]]
+      next if d.nil?
+
+      op[i] = :data
+      more << contents(d, [])
+    end
+    @ir.show(+"", FlatForm.new(op, [f.span[0] - 1] + f.span[2..-1])) + more.join
+  end
+
+  # The names of the literals that equal an earlier one become that one's in every form.
+  def merge_literals(forms)
+    datas = []    # the number of a name -> the constant data it names
+    forms.each { |f| datas[@ir.syms[f.op[1]]] = f if f.form?(0, :data) }
+    first = {}    # what a literal's definition is but for its name -> the number of that name
+    to = []       # the number of a name -> the atom that takes its place
+    any = false
+    forms.each do |f|
+      next unless f.form?(0, :global)
+
+      s = @ir.syms[f.op[1]]
+      next unless literal?(@ir.texts[s])
+
+      text = contents(f, datas)
+      t = first[text]
+      if t.nil?
+        first[text] = f.op[1]
+      else
+        to[s] = @ir.atom("@" + @ir.atom_text(t))
+        any = true
+      end
+    end
+    return unless any
+
+    kinds = @ir.kinds
+    syms = @ir.syms
+    forms.each do |f|
+      op = f.op
+      i = 2
+      n = op.length
+      while i < n
+        a = op[i]
+        if a.is_a?(Integer) && a >= 0 && kinds[a] == FlatIR::GLOBAL
+          t = to[syms[a]]
+          op[i] = t if t
+        end
+        i += 1
+      end
+    end
+  end
+
+  # The calls of a merged function in its callers can make those the same as others, so they are looked at again, until none is.
+  def run(forms, report)
+    merge_literals(forms)
+    syms = @ir.syms
+    defs = functions(forms)
+    sites = []       # the number of a function's name -> its calls: a form, the index of the callee's atom, ...
+    keys = []        # the number of a candidate's name -> its key
+    buckets = {}     # a key -> the numbers of the functions that have it, each unlike the others
+    gone = []
+    work = []
+    forms.each do |f|
+      next unless f.form?(0, :function)
+
+      s = syms[f.op[1]]
+      next unless defs[s].equal?(f)
+
+      calls = []
+      h = key(f, calls)
+      calls.each { |c| (sites[syms[f.op[c]]] ||= []) << f << c if defs[syms[f.op[c]]] }
+      next unless candidate?(f)
+
+      keys[s] = h
+      work << s
+    end
+    merged = 0
+    until work.empty?
+      again = {}
+      work.each do |s|
+        f = defs[s]
+        list = (buckets[keys[s]] ||= [])
+        t = list.find { |x| same_function?(defs[x], f) }
+        if t.nil?
+          list << s
+          next
+        end
+        gone[s] = true
+        merged += 1
+        calls = sites[s]
+        next if calls.nil?
+
+        atom = @ir.atom("&" + @ir.atom_text(defs[t].op[1]))
+        kept = (sites[t] ||= [])
+        k = 0
+        while k < calls.length
+          g = calls[k]
+          g.op[calls[k + 1]] = atom
+          kept << g << calls[k + 1]
+          c = syms[g.op[1]]
+          again[c] = true if c != s && keys[c]
+          k += 2
+        end
+        sites[s] = nil
+      end
+      work = []
+      again.each_key do |c|
+        next if gone[c]
+
+        list = buckets[keys[c]]
+        list.delete(c) if list
+        keys[c] = key(defs[c], [])
+        work << c
+      end
+    end
+    $stderr.write("pathb-ir-flat: merged #{merged} function(s) into others that are the same\n") if report
+    forms
+  end
+end
 
 def flat_main(argv)
   file = nil
@@ -3031,6 +3297,7 @@ def flat_main(argv)
   strip = false
   hoist = false
   shrink = false
+  merge = false
   report = false
   dropped = nil   # --drop-imported: the number of a name -> true
   ir = FlatIR.new
@@ -3041,6 +3308,7 @@ def flat_main(argv)
     elsif a == "--strip-leaf-eh" then strip = true
     elsif a == "--hoist-pure" then hoist = true
     elsif a == "--shrink-eh-frames" then shrink = true
+    elsif a == "--merge-functions" then merge = true
     elsif a.start_with?("--nothrow-extern=") then a[17..-1].split(",").each { |x| ir.nothrow[ir.number_of(x)] = true }
     elsif a == "--scope-facts" then pass.scope_facts = true
     elsif a.start_with?("--drop-imported=")
@@ -3074,7 +3342,7 @@ def flat_main(argv)
       return 3
     end
   end
-  unless prune || inline || strip || hoist || shrink || dropped
+  unless prune || inline || strip || hoist || shrink || merge || dropped
     $stderr.write(FLAT_USAGE)
     return 1
   end
@@ -3090,6 +3358,10 @@ def flat_main(argv)
     # the order of pathb-ir-opt.rb's main, which says why
     eh = FlatEh.new(ir)
     forms = FlatPrune.new(ir).run(forms, report) if prune
+    if merge
+      forms = FlatMerge.new(ir).run(forms, report)
+      forms = FlatPrune.new(ir).run(forms, report) if prune
+    end
     forms = eh.strip(forms, report) if strip
     forms = pass.run(forms, report) if inline
     forms = forms.reject { |f| f.form?(0, :function) && dropped[ir.syms[f.op[1]]] } if dropped

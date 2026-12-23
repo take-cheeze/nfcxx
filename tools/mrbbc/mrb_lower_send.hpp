@@ -600,6 +600,16 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       return;
     }
   }
+  // recv.private_class_method(names), and module_function(names) of a receiver, which only a send reaches (it is private):
+  // the declaration on the receiver (mrbbc_metadef, as a self call's)
+  if (!dispatch && !has_blk && k == 0 && n >= 1 && n != 15 &&
+      (name == "private_class_method" || (name == "module_function" && mode == SendMode::kSend))) {
+    sh.shadow.insert(name);
+    const CallArgs ca = emit_call_args(c, "metaargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
+    c.line("(eval (call void &\"mrbbc_metadef\" " + c.reg(a) + " " + c.reg(a) + " " + ca.argv + " " + ca.argc + " (const int " +
+           num(name == "module_function" ? kMetaModuleFunc : kMetaPrivateClass) + ")))");
+    return;
+  }
   // recv.define_method(name) { ... } and recv.define_singleton_method (a program that defines neither): see lower_define_method
   if ((name == "define_method" || name == "define_singleton_method") && !dispatch && k == 0 &&
       ((n == 1 && has_blk) || (n == 2 && !has_blk))) {
@@ -611,7 +621,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (name == "new" && has_blk && k == 0 && sh.class_exec_sites.count({&c.irep, in.pc}) != 0) {
     const unsigned breg = block_reg(a, n, 0);
     const auto site = sh.struct_sites.find({&c.irep, in.pc});
-    if (site != sh.struct_sites.end() && site->second.size() == n) {
+    if (site != sh.struct_sites.end() && (site->second.size() == n || site->second.size() + 1 == n)) {
       c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + "))");
       for (const auto &m : site->second) {
         c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " " + sym_cstr(sh, std::get<0>(m)) + " " +
@@ -1212,7 +1222,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (is_new && !(new_blk_args && array_new_blk)) {
     if (is_compile) c.line("(eval (call void &\"mrbbc_regexp_compile_check\" " + c.reg(a) + "))");
     const auto site = sh.struct_sites.find({&c.irep, in.pc});
-    if (site != sh.struct_sites.end() && !has_blk && k == 0 && site->second.size() == n) {
+    if (site != sh.struct_sites.end() && !has_blk && k == 0 && (site->second.size() == n || site->second.size() + 1 == n)) {
       // Struct.new of the literal members: the class, then each member's reader and writer (mrbbc_struct_member)
       c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + "))");
       for (const auto &m : site->second) {
@@ -1263,7 +1273,35 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
            ") @\"mrbbc_blk_shapes\" @\"mrbbc_meth_shapes\"))");
   } else if (append) {
     if (c.exact_arr_pc == in.pc) emit_send_call(c, sh, site, {"mrbbc_ary_push", "r1", 0, ' '});
-    else emit_send_call(c, sh, site, {"mrbbc_append", "rr1", 0, ' '});
+    else {
+      // SHL_INLINE: two small integers whose shifted value is one too (nothing shifted out of the word) need no call
+      std::string done;
+      if (word_layout()) {
+        const std::string w = wty();
+        done = done_label(c);
+        const std::string va = load_word(c, c.reg(a)), vb = load_word(c, c.reg(a + 1));
+        const std::string both = c.fresh(), y = c.fresh(), g1 = c.fresh(), g2 = c.fresh(), t = c.fresh(), r = c.fresh(),
+                          back = c.fresh(), ok = c.fresh(), r1 = c.fresh(), p = c.fresh();
+        c.line("(let " + both + " " + w + " (and " + w + " " + va + " " + vb + "))");
+        c.line("(if " + word_is_int(c, both) + " (then");
+        c.line("(let " + y + " " + w + " (cshr " + w + " " + vb + " " + wconst(1) + "))");
+        c.line("(let " + g1 + " bool (le.s " + w + " " + wconst(0) + " " + y + "))");
+        c.line("(if " + g1 + " (then");
+        c.line("(let " + g2 + " bool (lt.s " + w + " " + y + " " + wconst(g_value_bytes * 8 - 1) + "))");
+        c.line("(if " + g2 + " (then");
+        c.line("(let " + t + " " + w + " (wsub " + w + " " + va + " " + wconst(1) + "))");
+        c.line("(let " + r + " " + w + " (wshl " + w + " " + t + " " + y + "))");
+        c.line("(let " + back + " " + w + " (cshr " + w + " " + r + " " + y + "))");
+        c.line("(let " + ok + " bool (eq " + w + " " + back + " " + t + "))");
+        c.line("(if " + ok + " (then");
+        c.line("(let " + r1 + " " + w + " (or " + w + " " + r + " " + wconst(1) + "))");
+        c.line("(let " + p + " (ptr " + w + ") (offset " + c.reg(a) + " 0))");
+        c.line("(store " + w + " " + p + " " + r1 + ")");
+        c.line("(goto " + done + ")))))))))");
+      }
+      emit_send_call(c, sh, site, {"mrbbc_append", "rr1", 0, ' '});
+      if (!done.empty()) c.line("(label " + done + ")");
+    }
   } else if (push) {
     // (an Array the facts prove exact takes the element with no receiver test)
     const bool exact = c.exact_arr_pc == in.pc;
