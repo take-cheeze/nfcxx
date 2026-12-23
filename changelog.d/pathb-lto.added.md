@@ -14,3 +14,6 @@
 - Path B `-flto`: a command that compiles and links makes its temporary objects slim by itself; ELF32 objects of the 32-bit
   x86 target carry their IR, and `scripts/pathb-lto.rb` takes a plain `ld` command; where the Ruby has no YJIT the merged
   module's IR passes run as their native helper.
+- Path B `-flto`: the merged module's code is generated in parts, side by side, after the IR passes
+  (`scripts/pathb-lto-split.rb`, `NFCXX_LTO_PARTITIONS`): 21 s to 7.3 s for that stage on 4 processors, and the exception
+  tables' nothrow analysis stays the whole module's through an exchange of facts between the parts.

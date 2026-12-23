@@ -53,6 +53,36 @@ module PathbLtoMerge
     forms
   end
 
+  # The linkage of a function form: the marker that follows its (params ...), in the front end's text (one header form per
+  # line) and in the text scripts/pathb-ir-opt.rb writes (a function on one line).
+  def function_linkage(text)
+    i = text.index("(params")
+    return :strong unless i
+    depth = 0
+    n = text.bytesize
+    while i < n
+      c = text.getbyte(i)
+      if c == 34   # a string: to its closing quote
+        i += 1
+        while i < n && text.getbyte(i) != 34
+          i += 1 if text.getbyte(i) == 92
+          i += 1
+        end
+      elsif c == 40 then depth += 1
+      elsif c == 41
+        depth -= 1
+        break if depth == 0
+      end
+      i += 1
+    end
+    case text[i + 1, 24].to_s
+    when /\A\s*\(static\)/ then :static
+    when /\A\s*\(weak attr\)/ then :weakattr
+    when /\A\s*\(weak\)/ then :weak
+    else :strong
+    end
+  end
+
   def parse_unit(path, index)
     text = File.binread(path)
     text.force_encoding("ASCII-8BIT")
@@ -75,14 +105,7 @@ module PathbLtoMerge
       form = Form.new(t, head, name, :strong, false, nil)
       case head
       when "function"
-        # the linkage marker is one of the header lines, before the slots and statements
-        t.each_line.first(16).each do |l|
-          case l
-          when "  (static)\n" then form.linkage = :static
-          when "  (weak)\n" then form.linkage = :weak
-          when "  (weak attr)\n" then form.linkage = :weakattr
-          end
-        end
+        form.linkage = function_linkage(t)
       when "global"
         bare = first.gsub(STRING, "S")
         form.linkage = :static if bare.include?(" (static)")

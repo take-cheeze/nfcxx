@@ -23,6 +23,7 @@ require "zlib"
 require "stringio"
 require "fileutils"
 require "etc"
+require_relative "pathb-nothrow"
 
 module PathbLto
   module_function
@@ -264,6 +265,109 @@ module PathbLto
     st.success? && File.file?(obj) ? nil : err.lines.first.to_s.chomp
   end
 
+  # Compile the merged module FILE to OBJ in parts ("Partitions" in the note): the IR passes run on the whole module, then
+  # its functions are cut into parts (scripts/pathb-lto-split.rb) that go through the SSA stage, QBE and the assembler side
+  # by side, and ld -r joins their objects. An internal name that crosses a cut is global from the assembler to the join
+  # (objcopy --globalize-symbols) and local again after it. Returns nil, or why the module was not compiled this way (the
+  # caller then compiles it whole): one processor, NFCXX_LTO_PARTITIONS=0, options whose code is not per function (the
+  # sanitizers, the profilers, the other emitter), a small module, or a part that did not compile.
+  def compile_parts(file, flags, obj, prefix)
+    jobs = (ENV["NFCXX_LTO_JOBS"] || Etc.nprocessors).to_i
+    return "one processor" if jobs < 2
+    return "NFCXX_LTO_PARTITIONS=0" if ENV["NFCXX_LTO_PARTITIONS"] == "0"
+    fl = flags.split("\x1f")
+    odd = fl.find { |f| %w[--asan --safe-pointers --profile].include?(f) || f.start_with?("--profile-ir", "--emitter=") }
+    return "the option #{odd}" if odd
+    env = { "NFCXX_LTO" => "0" }
+    opt = "#{prefix}.opt.ir"
+    _out, err, st = Open3.capture3(env, *pathb_cc, "--lto-ir=#{file}", *fl, "--lto-emit-ir=#{opt}", "-o", obj)
+    return "the IR passes: #{err.lines.first.to_s.chomp}" unless st.success? && File.file?(opt)
+    # more parts than processors: the time of a part grows faster than its size, and a part waits for the others only once
+    want = (ENV["NFCXX_LTO_PARTITIONS"] || [3 * jobs, 16].min).to_i
+    least = ENV["NFCXX_LTO_PART_MIN"].to_s.empty? ? [] : ["--min=#{ENV["NFCXX_LTO_PART_MIN"]}"]   # (the tests cut small modules)
+    out, st = Open3.capture2(RbConfig.ruby, File.join(ROOT, "scripts", "pathb-lto-split.rb"), "--parts=#{want}", *least, "--prefix=#{prefix}.p", opt)
+    n = out.to_i
+    return "a small module" unless st.success? && n >= 2
+    part = ->(k) { "#{prefix}.p#{k}" }
+    done = Array.new(n)
+    workers = n.times.map do |k|
+      Thread.new do
+        _o, e, s = Open3.capture3(env, *pathb_cc, "--lto-ir=#{part.(k)}.ir", *fl, "--ir-opt=none", "--lto-part=#{part.(k)}", "-o", "#{part.(k)}.o")
+        done[k] = s.success? && File.file?("#{part.(k)}.o") ? :ok : "part #{k}: #{e.lines.first.to_s.chomp}"
+      end
+    end
+    # The exception tables' nothrow analysis is the whole module's (nothrow_callees of scripts/pathb-ssa-qbe.rb): every part
+    # writes what its functions call and waits; the functions from which no exception can leave are the answer to all.
+    good = nil
+    loop do
+      if n.times.all? { |k| File.exist?("#{part.(k)}.facts") }
+        good = nothrow_good(n.times.map { |k| "#{part.(k)}.facts" })
+        break
+      end
+      break if n.times.any? { |k| done[k] && !File.exist?("#{part.(k)}.facts") }   # a part ended before its facts
+      sleep 0.02
+    end
+    n.times do |k|
+      File.write("#{part.(k)}.good.tmp", good ? good.map { |name| "#{name}\n" }.join : "")
+      File.rename("#{part.(k)}.good.tmp", "#{part.(k)}.good")
+    end
+    workers.each(&:join)
+    failed = done.find { |d| d != :ok }
+    return failed if failed || good.nil?
+    n.times do |k|
+      next unless File.size?("#{part.(k)}.globalize")
+      return "objcopy failed" unless system("objcopy", "--globalize-symbols=#{part.(k)}.globalize", "#{part.(k)}.o", err: File::NULL)
+    end
+    emulation = fl.include?("--i386") || fl.include?("--target=linux_i686") ? ["-m", "elf_i386"] : []
+    return "ld -r failed" unless system("ld", "-r", *emulation, "-o", obj, *n.times.map { |k| "#{part.(k)}.o" }, err: File::NULL)
+    if File.size?("#{prefix}.p.localize")
+      return "objcopy failed" unless system("objcopy", "--localize-symbols=#{prefix}.p.localize", obj, err: File::NULL)
+    end
+    note("the module's code was generated in #{n} parts")
+    nil
+  end
+
+  # The functions of a module in parts that let no exception out: the fixed point of nothrow_callees over the parts' facts
+  # (name, risky, callees: nothrow_facts of scripts/pathb-ssa-qbe.rb)
+  def nothrow_good(files)
+    defs = {}
+    files.each do |f|
+      File.foreach(f, chomp: true) do |l|
+        name, risky, *callees = l.split("\t")
+        defs[name] ||= [risky == "1", callees]
+      end
+    end
+    callers = Hash.new { |h, k| h[k] = [] }
+    bad = {}
+    work = []
+    defs.each do |name, (risky, callees)|
+      callees.each do |c|
+        if defs.key?(c) then callers[c] << name
+        elsif !PathbNothrow.extern?(c) then risky = true
+        end
+      end
+      next unless risky
+      bad[name] = true
+      work << name
+    end
+    until work.empty?
+      callers[work.pop].each do |name|
+        next if bad[name]
+        bad[name] = true
+        work << name
+      end
+    end
+    defs.keys.reject { |name| bad[name] }
+  end
+
+  # The merged module FILE to OBJ: in parts where that applies, else whole. Returns nil, or what went wrong.
+  def compile_module(file, flags, obj)
+    why = compile_parts(file, flags, obj, obj.delete_suffix(".o"))
+    return nil unless why
+    note("the module's code is generated in one piece (#{why})")
+    compile_ir(file, flags, obj)
+  end
+
   def rewrite(cmd, dir)
     FileUtils.mkdir_p(dir)
     inputs = input_indices(cmd)
@@ -399,7 +503,7 @@ module PathbLto
       end
       unless active.empty?
         obj = File.join(dir, "lto#{g}.o")
-        err = compile_ir(merged, flags, obj)
+        err = compile_module(merged, flags, obj)
         if err
           warn("nfcxx: -flto: the merged module did not compile (#{err}); linking the objects as they are")
           active.each { |u| u.why = "the merged module did not compile" }

@@ -124,6 +124,48 @@ Nothing is made internal
 - when the link with the map failed, or `nm` fails on one of the files;
 - with `NFCXX_LTO_INTERNALIZE=0`.
 
+## Partitions
+
+The IR passes need the whole module; what follows them (SSA conversion, the e-graph pass, the QBE emitter, QBE, the
+assembler) works function by function. So the merged module is compiled in three steps (`compile_parts` in
+`scripts/pathb-lto.rb`):
+
+1. `pathb-cc.rb --lto-ir=MODULE --lto-emit-ir=OPT` runs the IR passes and writes the module.
+2. `scripts/pathb-lto-split.rb` cuts its functions, in the module's order, into parts of about the same amount of IR text.
+   Part 0 also has every object and string of the module; the other parts declare the ones they name
+   (`(global ... (extern))`). Nothing else changes: a function keeps its linkage.
+3. Each part is compiled by `pathb-cc.rb --lto-ir=PART --ir-opt=none --lto-part=PREFIX`, all at once, and `ld -r` joins the
+   objects in order.
+
+Three things make a part differ from a module:
+
+- **Internal names that cross a cut.** A `(static)` function or object, or a string, that another part names is a local
+  symbol of its part's object. `objcopy --globalize-symbols` makes it global for the join and `--localize-symbols` makes it
+  local again in the joined object, so the link sees what it would see of the whole module (the test compares the
+  program's external symbols).
+- **Pruning.** The emitter drops a definition nothing in its module reaches, and a definition that only another part names
+  looks like one. The parts are emitted with `pathb-ssa-build --no-prune`; the IR passes have pruned the module already.
+- **The nothrow analysis.** A call of a function from which no exception can leave needs no entry in the exception table,
+  and the emitter finds those functions over the module (`nothrow_callees`). A part alone knows nothing of a callee in
+  another part, and the tables grew by 41% (20,816 B to 29,448 B on the module below; listing only the noexcept functions
+  of the other parts brought back 1,452 B). So the parts exchange facts (`pathb-ssa-build --nothrow-exchange=PREFIX`):
+  after its SSA stage each part writes, for each of its functions, whether an exception may leave it whatever it calls
+  and which functions it calls, and waits; the link step computes the fixed point over all the parts and answers each
+  with the functions that let nothing out. The result is the whole module's analysis: the functions have the same sizes
+  as in the whole compile and the tables are the same size.
+
+There are more parts than processors (three times as many, at most 16; `NFCXX_LTO_PARTITIONS=N`, 0 for none;
+`NFCXX_LTO_JOBS` for the processors), all started at once, because every part must reach the exchange before any goes on,
+and because a part's time grows faster than its size. A module is not cut when its parts would have less than 200 KB of IR
+text each, with one processor, with the sanitizers, the profilers or `--emitter=mruby` (their code is not per function),
+and when a part does not compile: then the module is compiled whole, as before.
+
+On the module of the measurements below (16.8 MB of IR after the passes, 12 parts, 4 processors) the code generation
+goes from 21 s to 7.3 s and the link from 39.8 s to 30.3 s, measured together on a busier machine than the table's. What
+bounds it is one function, `main` with everything inlined into it, 3.6 MB of IR text. The program is 248 bytes larger
+(0.07%: padding between the parts, and one constant cell per part where the module had one), with the same external
+symbols and the same output.
+
 ## The gcc backend
 
 With `--backend=gcc` (and for a program that Path B does not build, which the driver builds again with gcc) `-flto` is
@@ -167,9 +209,8 @@ on macOS (the weak attribute is what ld64 merges by).
   The same holds inside one unit for code inlined from a header. It needs a `dbgloc` with a file in the fork (`3rd/qbe`).
 - **Partitions.** The merged module is one `pathb-cc.rb` run: its IR passes are serial, and only the e-graph pass of its SSA
   stage runs on several cores.
-- **Partitions of the code generation.** After the IR passes the module could be cut into parts for the SSA stage and QBE,
-  one process each (the internal names that cross a cut made hidden symbols, the parts joined with `ld -r`). That stage
-  is 10 of the link's 47 s here, so the most it can give on 4 cores is about 7 s; not built.
+- **Partitions of the IR passes.** The inliner and the other passes run on the whole module in one process; only the code
+  generation after them is cut into parts ("Partitions" above).
 - **`-shared`.** A Path B link of a shared object merges its objects like a program's. A call of an exported function from
   another unit of the library may then be inlined, so a definition that interposes it at load time does not reach that
   call: what the inliner already does inside one unit.

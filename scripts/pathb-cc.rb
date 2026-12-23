@@ -83,7 +83,7 @@ end
 # the section .nfcxx.lto (SHF_EXCLUDE: the link drops it), so the object is complete and links as any other. --lto-ir=FILE: the
 # input is an IR module (the units of a link merged by scripts/pathb-lto-merge.rb) and the IR passes run on it.
 # A constant, not top-level locals (see csky_assembler).
-LTO = { on: false, ir: nil, flags: [], off: nil, slim: false }
+LTO = { on: false, ir: nil, flags: [], off: nil, slim: false, emit: nil, part: nil }
 
 # The options of this compile that the compile of the merged module must repeat: what changes the code, not what the front end
 # reads. Units merge only when these are the same (so a unit with --asan merges with the other --asan units only). An option
@@ -100,6 +100,8 @@ def lto_scan(args)
   LTO[:slim] = true if ENV["NFCXX_LTO_SLIM"] == "1"   # the drivers' -fno-fat-lto-objects
   args.each do |x|
     if x == "--lto" then LTO[:on] = true
+    elsif x.start_with?("--lto-emit-ir=") then LTO[:emit] = x.delete_prefix("--lto-emit-ir=")
+    elsif x.start_with?("--lto-part=") then LTO[:part] = x.delete_prefix("--lto-part=")
     elsif x == "--lto-slim" then LTO[:slim] = true
     elsif x == "--lto-fat" then LTO[:slim] = false
     elsif x.start_with?("--lto-ir=") then LTO[:ir] = x.delete_prefix("--lto-ir=")
@@ -234,7 +236,7 @@ def ssa_build_status(timeout_s, args, err, size)
   # The merged module of a link (--lto-ir) is the one compile of that link, so it may use the machine's processors: the
   # e-graph pass of its functions is shared out among forked workers (scripts/pathb-ssa-parallel.rb, NFCXX_SSA_JOBS; the
   # output is the serial one's). A unit's compile stays serial: a build runs many of them at once.
-  script = [RUBY, "-r", File.join(ROOT, "scripts", "pathb-ssa-parallel.rb"), *script] if LTO[:ir] && ENV["NFCXX_SSA_JOBS"] != "1"
+  script = [RUBY, "-r", File.join(ROOT, "scripts", "pathb-ssa-parallel.rb"), *script] if LTO[:ir] && !LTO[:part] && ENV["NFCXX_SSA_JOBS"] != "1"
   forced = ENV["NFCXX_PATHB_SSA_BUILD_BACKEND"] == "mrbbc"
   exe = begin
     NfcxxMrbbc.exe("pathb-ssa-build") if forced || size <= mrbbc_max("NFCXX_SSA_BUILD_MRBBC_MAX", 1024 * 1024)
@@ -358,7 +360,7 @@ while !args.empty?
   when "-isystem", "-idirafter" then opts.push(x, args.shift.to_s)
   when /\A-isystem./, /\A-idirafter./ then opts << x
   when /\A--keep=/ then keep = x.delete_prefix("--keep=")
-  when "--lto", "--lto-c", "--lto-slim", "--lto-fat", /\A--lto-ir=/ then nil   # lto_scan
+  when "--lto", "--lto-c", "--lto-slim", "--lto-fat", /\A--lto-ir=/, /\A--lto-emit-ir=/, /\A--lto-part=/ then nil   # lto_scan
   when /\A--timeout=/ then timeout_s = x.delete_prefix("--timeout="); timeout_given = true
   when "-I", "-D", "-U" then opts << "#{x}#{args.shift}"
   when "--modules" then opts << "--modules"
@@ -614,7 +616,17 @@ if !passes.empty? && passes != "none" && passes != "off" && ENV["PATHB_IR"].to_s
   end
 end
 
+# --lto-emit-ir=FILE (with --lto-ir): the module after the IR passes is the output, and the compile ends here. The link step
+# cuts it into parts (scripts/pathb-lto-split.rb) and compiles each with --lto-ir=PART --ir-opt=none --lto-part=PREFIX.
+if LTO[:emit]
+  FileUtils.cp(ir, LTO[:emit])
+  exit 0
+end
+
 ldopt = ld_trap == 0 ? [] : ["--long-double=trap"]
+# --lto-part=PREFIX: a part of a module. The emitter keeps every definition (another part may name it), and its nothrow
+# analysis is the whole module's (pathb-ssa-build --nothrow-exchange).
+ldopt.push("--no-prune", "--nothrow-exchange=#{LTO[:part]}") if LTO[:part]
 ldopt << "--no-fp" if nofp != 0
 ldopt << "--no-unwind" if nounwind != 0
 # The loop vectorizer is on by default where its QBE pass exists: the SSA emitter on amd64 Linux (amd64_sysv only).

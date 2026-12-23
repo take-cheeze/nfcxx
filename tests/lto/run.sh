@@ -9,6 +9,7 @@
 #     takes are merged, the others are not), definitions made internal in a program and not with -rdynamic or when another
 #     file names them, -g, AddressSanitizer and GNU vector helpers, and a merged module that does not compile (the link then
 #     takes the objects as they are). Slim objects (-fno-fat-lto-objects), an object joined by ld -r, a thin archive.
+#     The merged module's code generated in parts (forced on these small modules).
 #   - the gcc backend: nfcxx and nfcc -flto give gcc's own link-time optimization.
 cd "$(dirname "$0")/../.."
 root=$PWD
@@ -109,6 +110,14 @@ if out=$("$nfcc" -O2 -flto -c "$s/c1.c" -o c1.o 2>&1 && "$nfcc" -O2 -flto -c "$s
      grep -q 'libc2.a(c2.o): merged' <<<"$out" && [ "$(calls c-l main twice)" = 0 ]; then
     ok "C: the same archive through -l"
   else bad "C: an archive through -l" "$out"; fi
+  # the module's code generated in parts (forced: these modules are far below the size that is cut): internal names cross
+  # the cuts and are local again in the program, whose external symbols are the same
+  if out=$(NFCXX_LTO_PART_MIN=1 NFCXX_LTO_PARTITIONS=3 NFCXX_LTO_VERBOSE=1 NFCXX_LTO_INTERNALIZE=0 "$nfcc" -flto c1.o c2.o c3.o -o c-part 2>&1) &&
+     grep -q "the module's code was generated in [23] parts" <<<"$out" && [ "$(./c-part)" = "c1 8 101 7" ] &&
+     NFCXX_LTO_PARTITIONS=0 NFCXX_LTO_INTERNALIZE=0 "$nfcc" -flto c1.o c2.o c3.o -o c-whole 2>/dev/null &&
+     [ "$(nm -g --defined-only c-part | awk '{print $3}' | sort)" = "$(nm -g --defined-only c-whole | awk '{print $3}' | sort)" ] &&
+     nm c-part | grep -q ' [tdb] .*\.lto[01]$'; then ok "C: the module's code generated in parts: the same program and the same external symbols"
+  else bad "C: code generation in parts" "$out"; fi
   # an object that ld -r joined from two units, and a thin archive (its member is a file of its own)
   if ld -r c1.o c2.o -o c12.o && out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto c12.o c3.o -o c-r 2>&1) && [ "$(./c-r)" = "c1 8 101 7" ] &&
      grep -q 'c12.o\[2\]: merged' <<<"$out" && [ "$(calls c-r main twice)" = 0 ]; then ok "C: an object joined by ld -r has its two units merged"
@@ -171,6 +180,15 @@ if out=$("$nfcxx" -std=c++17 -flto -c "$s/x1.cpp" -o x1.o 2>&1 && "$nfcxx" -std=
   if out=$("$nfcxx" -std=c++17 -flto=auto "$s/x1.cpp" "$s/x2.cpp" -o x-one 2>&1) && [ "$(./x-one)" = "all checks passed" ] &&
      [ "$(calls x-one main _Z6sum_toi)" = 0 ]; then ok "C++: sources in one -flto=auto command"
   else bad "C++: one command" "$out"; fi
+  # the code generated in parts: an exception crosses a cut, and the nothrow analysis is the whole module's (the exception
+  # tables are no larger than the whole module's by more than the padding of three parts)
+  if out=$(NFCXX_LTO_PART_MIN=1 NFCXX_LTO_PARTITIONS=3 NFCXX_LTO_VERBOSE=1 "$nfcxx" -flto x1.o x2.o -o x-part 2>&1) &&
+     grep -q "the module's code was generated in 3 parts" <<<"$out" && [ "$(./x-part)" = "all checks passed" ]; then
+    ok "C++: the module's code generated in parts"
+    tw=$(size -A x-lto | awk '$1 == ".gcc_except_table" { print $2 }'); tp=$(size -A x-part | awk '$1 == ".gcc_except_table" { print $2 }')
+    [ -n "$tw" ] && [ "$tp" -le $((tw + 64)) ] && ok "C++: the parts' exception tables are the whole module's ($tp against $tw bytes)" ||
+      bad "C++: the parts' exception tables" "$tp against $tw bytes"
+  else bad "C++: code generation in parts" "$out"; fi
   # AddressSanitizer units merge with each other, and the checks still fire in the merged module
   printf 'int get(int *p, int i);\nint main(int c, char **v) { int a[4] = {1, 2, 3, 4}; return get(a, c + 1) - 3; }\n' > as1.cpp
   printf 'int get(int *p, int i) { return p[i]; }\n' > as2.cpp
