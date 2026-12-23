@@ -190,7 +190,7 @@ module Qbe
     # a symbol of a shared object (R_X86_64_PC32 "can not be used when making a shared object").
     # darwin: the module is for a Darwin target (the builder sets it from the host; a closed script world has no RbConfig).
     attr_accessor :ptr32, :csky, :hardfp, :regparm3, :xadd, :cmpxchg, :jtab, :safe, :asan, :prof, :darwin, :got_extern, :pic
-    attr_accessor :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :nothrow, :extern_nothrow, :debug_lines, :cxx
+    attr_accessor :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :nothrow, :extern_nothrow, :debug_lines, :cxx, :guard
   end
   # --asan, milestone 2: the redzone on each side of a slot that stays in memory (poisoned at the function's entry, unpoisoned
   # before its return). 32 bytes, as the qbe backend's (docs/notes/asan.md).
@@ -835,6 +835,18 @@ module Qbe
       info
     end
 
+    # The order of the locals under the stack protector: a scalar, a struct or a union, an array, a character array.
+    # (A long double is an array of 16 unsigned char in the IR: it is among the arrays.)
+    def guard_rank(type)
+      type = Qbe.unqual(type)
+      type = Qbe.unqual(type[1]) if head(type) == "volatile"
+      case head(type)
+      when "array" then %w[char signed_char unsigned_char].include?(Qbe.unqual(type[2])) ? 3 : 2
+      when "struct", "union" then 1
+      else 0
+      end
+    end
+
     # [size, alignment] of a slot's object: the slot's own (slot NAME TYPE SIZE ALIGN), or a scalar's type size.
     def slot_size_align(s)
       size = s.size > 4 ? Qbe.int_lit(s[3]) : Qbe.size(s[2])
@@ -1078,13 +1090,24 @@ module Qbe
         sz, al = slot_size_align(@slots[m])
         group[r] = [[group[r][0], sz].max, [group[r][1], al].max]
       end
-      @slots.each_with_index do |s, i|
+      order = (0...@slots.size).to_a
+      if Qbe.guard
+        # The stack protector: the arrays go next to the guard word at the top of the frame, and the scalars below the
+        # aggregates (gcc's order too), so that an overflow does not change a pointer on its way to the guard. QBE lays out the allocs by
+        # alignment, then in this order, the last one highest: an array or an aggregate is an alloc16.
+        rank = @slots.map { |s| guard_rank(s[2]) }
+        @share.each { |m, r| rank[r] = [rank[r], rank[m]].max }
+        order.sort_by! { |i| [rank[i], i] }
+      end
+      order.each do |i|
+        s = @slots[i]
         @slot["$#{s[1].raw}"] = "%o#{@share[i] || i}"
         next if @share.key?(i)   # a member of a group: its representative's object
 
         # A slot carries its own size and alignment (slot NAME TYPE SIZE ALIGN); a scalar's size is also its type's.
         size, align = group[i] || slot_size_align(s)
         a = [16, 8, 4, 2].find { |k| align >= k } || 1
+        a = 16 if rank && rank[i] > 0
         # csky: QBE moves an aggregate (a by-value argument or result) in halfwords and words, which trap off their
         # alignment: every object of the frame is at least word aligned
         a = 4 if Qbe.csky && a < 4

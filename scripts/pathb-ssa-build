@@ -820,8 +820,8 @@ while args.first&.start_with?("-") && args.first != "-"
   when "--long-double=trap" then ld_trap = true
   when "--no-fp" then no_fp = true; $qbe_flags << "-n"
   when "--no-unwind" then $qbe_flags << "-U"
-  when "--stack-protector=strong" then $qbe_flags.push("-G", "strong")
-  when "--stack-protector=all" then $qbe_flags.push("-G", "all")
+  when "--stack-protector=strong" then $qbe_flags.push("-G", "strong"); Qbe.guard = true
+  when "--stack-protector=all" then $qbe_flags.push("-G", "all"); Qbe.guard = true
   when "--vectorize" then $qbe_flags << "-V"
   when "--vectorize-assoc" then $qbe_flags << "-F"
   when "--avx2" then $qbe_flags << "-Y"

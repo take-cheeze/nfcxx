@@ -293,7 +293,7 @@ m16 = 0
 emitter = ENV["NFCXX_PATHB_EMITTER"].to_s.empty? ? "ssa" : ENV["NFCXX_PATHB_EMITTER"]
 nofp = 0
 nounwind = 0
-guard = nil   # --stack-protector=strong|all: qbe -G (x86-64 Linux)
+guard = nil   # --stack-protector=strong|all: qbe -G (x86-64 and arm64 Linux)
 vectorize = nil
 fsections = 0   # -ffunction-sections, -fdata-sections: pathb-ssa-build --function-sections, --data-sections
 dsections = 0
@@ -665,7 +665,7 @@ ldopt << "--vectorize" if vectorize != 0
 die("pathb-cc: --vectorize-assoc needs --vectorize") if assoc != 0 && vectorize == 0
 ldopt << "--vectorize-assoc" if assoc != 0
 if guard
-  die("pathb-cc: --stack-protector needs the SSA emitter on x86-64 Linux") unless emitter == "ssa" && qbe_target == "amd64_sysv" && i386 == 0 && mingw == 0 && csky == 0
+  die("pathb-cc: --stack-protector needs the SSA emitter on x86-64 or arm64 Linux") unless emitter == "ssa" && %w[amd64_sysv arm64].include?(qbe_target) && i386 == 0 && mingw == 0 && csky == 0
   ldopt << "--stack-protector=#{guard}"
 end
 die("pathb-cc: --avx2 needs --vectorize") if avx2 != 0 && vectorize == 0

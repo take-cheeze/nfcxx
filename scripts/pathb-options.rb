@@ -49,13 +49,13 @@ module PathbOptions
   end
 
   # the stack protector: a guard word between a function's locals and its return address, checked before it returns (qbe -G,
-  # x86-64 Linux). -fstack-protector guards what -strong does: every function that keeps a local in memory.
+  # x86-64 and arm64 Linux). -fstack-protector guards what -strong does: every function that keeps a local in memory.
   STACK_PROTECTOR = { "-fstack-protector" => "strong", "-fstack-protector-strong" => "strong", "-fstack-protector-all" => "all",
                       "-fno-stack-protector" => nil }.freeze
   AUTO_INIT = %w[-ftrivial-auto-var-init=zero -ftrivial-auto-var-init=pattern -ftrivial-auto-var-init=uninitialized].freeze
 
   def stack_protector_host?
-    `uname -s`.chomp == "Linux" && `uname -m`.chomp == "x86_64"
+    `uname -s`.chomp == "Linux" && %w[x86_64 aarch64].include?(`uname -m`.chomp)
   end
 
   # scripts/pathb-cc.rb's options for the options of the link's list (the last of a group wins)

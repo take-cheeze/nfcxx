@@ -389,7 +389,7 @@ EOC
     "${r10[@]}" -ftrivial-auto-var-init=pattern "$tmp/src/pattern.cpp" -o "$tmp/pattern" 2>/dev/null
     if [ "$("$tmp/pattern")" = fefefefefefefefefefefefefefefefefe0003000000 ]; then ok "pathb ($route): -ftrivial-auto-var-init=pattern"
     else bad "pathb ($route): -ftrivial-auto-var-init=pattern" "$("$tmp/pattern")"; fi
-    if [ "$(uname -sm)" = "Linux x86_64" ]; then
+    if [ "$(uname -sm)" = "Linux x86_64" ] || [ "$(uname -sm)" = "Linux aarch64" ]; then
       # the stack protector: writes past a local array (fill is g++'s, so its size is not seen), in a plain and a variadic function
       cat > "$tmp/src/smash.cpp" <<'EOC'
 #include <cstdlib>
@@ -405,6 +405,36 @@ EOC
         if [ "$s10" = "0 0,0 0,134 1,134 1," ] && [ ! -s "$tmp/smash.err" ]; then ok "pathb ($route): $o stops an overflow"
         else bad "pathb ($route): $o stops an overflow" "$s10 $(head -3 "$tmp/smash.err")"; fi
       done
+      # the frame: scalars below aggregates, aggregates below arrays, a character array on top; and spilled registers below all of
+      # them, so an overflow that reaches the guard has changed no value the function still uses (the sum it prints on the way)
+      cat > "$tmp/src/order.cpp" <<'EOC'
+#include <cstdio>
+#include <cstdlib>
+extern "C" void fill(char *, int);
+struct S { int a; char b[12]; };
+__attribute__((noinline)) long id(long x) { asm volatile("" : "+r"(x)); return x; }
+__attribute__((noinline)) long addr(void *p) { return id((long)p); }
+__attribute__((noinline)) int order() {
+  char b[16]; int arr[3]; S s; int g; void *p; alignas(32) char big[40];
+  long lg = addr(&g), lp = addr(&p), ls = addr(&s), la = addr(arr), lb = addr(b);
+  return lg < ls && lp < ls && ls < la && la < lb && addr(big) % 32 == 0;
+}
+__attribute__((noinline)) int live(int n, long a) {
+  char b[16]; void *q; addr(&q);
+  long x0 = id(a), x1 = id(a + 1), x2 = id(a + 2), x3 = id(a + 3), x4 = id(a + 4), x5 = id(a + 5), x6 = id(a + 6), x7 = id(a + 7),
+       x8 = id(a + 8), x9 = id(a + 9), x10 = id(a + 10), x11 = id(a + 11), x12 = id(a + 12), x13 = id(a + 13);
+  double d = (double)id(a) / 4;
+  fill(b, n);
+  std::printf("%d %ld %g\n", order(), x0 + 2 * x1 + 3 * x2 + 4 * x3 + 5 * x4 + 6 * x5 + 7 * x6 + 8 * x7 + 9 * x8 + 10 * x9 + 11 * x10
+              + 12 * x11 + 13 * x12 + 14 * x13, d); std::fflush(stdout);
+  return b[3];
+}
+int main(int, char **v) { return live(atoi(v[1]), 5) == 65 ? 0 : 1; }
+EOC
+      "${r10[@]}" -fstack-protector-strong "$tmp/src/order.cpp" "$tmp/fill.o" -o "$tmp/order" 2>"$tmp/order.err"; s10=
+      for a in 16 40; do e10=$( { "$tmp/order" $a; } 2>&1 ); s10+="$? $(head -1 <<<"$e10"),"; done
+      if [ "$s10" = "0 1 1435 1.25,134 1 1435 1.25," ]; then ok "pathb ($route): the stack protector's frame order"
+      else bad "pathb ($route): the stack protector's frame order" "$s10 $(head -3 "$tmp/order.err")"; fi
       # -flto compiles the units again at the link: the guard must be in that code too
       printf 'extern "C" void fill(char *, int);\nvoid other(char *p, int n) { fill(p, n); }\n' > "$tmp/src/smash2.cpp"; rm -f "$tmp/smash" "$tmp/smash.o" "$tmp/smash2.o"
       "${r10[@]}" -flto -fstack-protector-strong -c "$tmp/src/smash.cpp" -o "$tmp/smash.o" && "${r10[@]}" -flto -fstack-protector-strong -c "$tmp/src/smash2.cpp" -o "$tmp/smash2.o" &&

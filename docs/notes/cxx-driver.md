@@ -114,7 +114,7 @@ workflow is the test of the real one. The GitHub Actions cache is 10 GB per repo
 | `-fshort-enums`, `-fpack-struct[=N]`, `-funsigned-bitfields`, `-fno-char8_t` | both | EDG's switches; the sizes, offsets and values are g++'s (a `.c` input gets the first three too; where the system C compiler is clang, the gcc back end's C files keep signed bit-fields, with clang's warning). As with GCC, a program built so does not share affected types with libraries built without them |
 | `-ftrapv` | Path B | signed `+ - *` and unary `-` abort on overflow (the checks of `-fsanitize=signed-integer-overflow`, without the report) |
 | `-ftrivial-auto-var-init=zero`, `=pattern` | Path B | a local without an initializer starts as zero bytes, or as `0xFE` bytes (padding too; a `bool` is false) unless it is `__attribute__((uninitialized))` |
-| `-fstack-protector`, `-strong`, `-all` | Path B, x86-64 Linux | a guard word between the locals and the return address (`%fs:40`), checked before the function returns; a changed one calls `__stack_chk_fail`. The first two guard every function that keeps a local in memory; `-all` guards all. Locals are not reordered, so an overflow can still change another local. QBE's `-G` (`scripts/qbe-amd64.patch`) |
+| `-fstack-protector`, `-strong`, `-all` | Path B, x86-64 and arm64 Linux | a guard word above the locals (`%fs:40`; on arm64 `__stack_chk_guard`), checked before the function returns; a changed one calls `__stack_chk_fail`. The first two guard every function that keeps a local in memory; `-all` guards all. The frame is ordered as GCC's, from the bottom: spilled registers, scalars, structs and unions, arrays, character arrays, the guard. So an array's overflow reaches the guard before a pointer; an array inside a struct can still change the members after it and the locals above. QBE's `-G` (`scripts/qbe-amd64.patch`) |
 
 ### Options Path B does not know
 
@@ -127,7 +127,7 @@ The gcc back end refuses every option that is not in the table (eccp says `unkno
 - Any other `-f` or `--` option gets `nfcxx: warning: unknown option NAME ignored`. CMake's `check_cxx_compiler_flag` reads that
   message as "not supported", so a project leaves the option out. `-fopenmp` is in this
   group: the pragmas have no effect, so their code runs on one thread (the link still gets libgomp). So are the stack protector's
-  options on a host other than x86-64 Linux.
+  options on a host other than x86-64 or arm64 Linux.
 
 ## The rpg-maker-clone desktop target, built with nfcxx as CXX (2026-10-10)
 
