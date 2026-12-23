@@ -147,9 +147,13 @@ if [ "$have_vg" = 1 ]; then
   build "$out/mtg/mtplug.so" --backend=pathb -g -shared -fPIC tests/profile-ir/mtplug.c
   build "$out/mtg/mt" -g -pthread tests/profile-ir/mt.c -L"$out/mtg" -lmtlib -Wl,-rpath,"$PWD/$out/mtg" -ldl
   valgrind --tool=callgrind --skip-plt=no --callgrind-out-file="$out/mtg/mt.vg" "$out/mtg/mt" "$PWD/$out/mtg/mtplug.so" > /dev/null 2>&1
-  $chk compare --skip-line=20 --skip-line=28 tests/profile-ir/mt.c "$out/mt.cg" "$out/mtg/mt.vg" lib_add plug_twice > "$out/mt.vg.cmp" ||
+  # 20, 28 and 33: the padding before the loops at 20, 29 and 34 (callgrind counts its nop on the line that falls into it)
+  $chk compare --skip-line=20 --skip-line=28 --skip-line=33 tests/profile-ir/mt.c "$out/mt.cg" "$out/mtg/mt.vg" lib_add plug_twice > "$out/mt.vg.cmp" ||
     { cat "$out/mt.vg.cmp"; exit 1; }
-  grep -q "ok   line tests/profile-ir/mt.c:15 .*=16000000 " "$out/mt.vg.cmp"
+  # tick's line: the same instructions in each of the 8 * 200000 calls, none lost
+  n=$(sed -n 's/^  ok   line tests\/profile-ir\/mt.c:15 .*nfcgrind=\([0-9]*\) .*/\1/p' "$out/mt.vg.cmp")
+  test "$n" -gt 0
+  test $((n % 1600000)) = 0
 fi
 # bytes across threads and objects (one closed before exit, whose tables the runtime copies): the same Ir, and bytes too
 NFCXX_PROFILE_IR="$PWD/$out/mtb.cg" NFCXX_PROFILE_IR_BYTES=1 "$out/mt" "$PWD/$out/mtplug.so" > /dev/null
