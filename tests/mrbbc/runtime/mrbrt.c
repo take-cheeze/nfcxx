@@ -8713,11 +8713,22 @@ RT_SHARED void inspect_value(Buf *b, const MV *v) {
       /* mruby 4's form: `{k: 1, "s" => 2}` (a symbol key is written as its name and a colon) */
       const MHash *h = hash_of(v);
       long k;
+      int i, seen = 0, pushed;
       if (h->len == 0) {
         buf_str(b, "{}");
         break;
       }
+      /* a Hash in itself is {...}: the list is the Array case's (an MHash is marked by its header as an MAry is) */
+      for (i = 0; i < inspect_depth; i++) {
+        if (inspecting[i] == (const MAry *)(const void *)h) seen = 1;
+      }
+      if (seen) {
+        buf_str(b, "{...}");
+        break;
+      }
       buf_char(b, '{');
+      pushed = inspect_depth < INSPECT_DEPTH;
+      if (pushed) inspecting[inspect_depth++] = (const MAry *)(const void *)h;
       for (k = 0; k < h->len; k++) {
         if (k) buf_str(b, ", ");
         if (tag_of(&h->keys[k]) == MRBBC_SYM) {
@@ -8729,6 +8740,7 @@ RT_SHARED void inspect_value(Buf *b, const MV *v) {
         }
         inspect_value(b, &h->vals[k]);
       }
+      if (pushed) inspect_depth--;
       buf_char(b, '}');
       break;
     }

@@ -906,9 +906,16 @@ in all three value layouts with and without GC stress. It also reports build tim
 ### Byte-oriented String character iteration
 
 String#each_char with an explicit block yields fresh one-byte Strings and returns the receiver, matching the
-pinned mruby build without UTF-8 mode. It supports binary bytes, frozen receivers, live receiver growth/shrinkage,
-block next/break/method return, and user-method overrides. Blockless enumeration and extra arguments remain refused.
+pinned mruby build without UTF-8 mode (`"aéb".each_char { }` runs its block four times, CRuby three). It supports
+binary bytes, frozen receivers, live receiver growth/shrinkage, block next/break/method return, and user-method
+overrides. Extra arguments are refused, and so is `chars` with a block.
 The iterator roots its receiver, closure and yielded String while the block allocates.
+
+A blockless `each_char` is an Enumerator. Its `to_a`, `first` and `with_index` give whole UTF-8 characters, as `chars`
+does (`"aéb".each_char.to_a.size` and `"aéb".chars.size` are 3, the `é` one two-byte String); a block run through it
+still gets bytes (`each_char.map { }` runs four times), and its `size` is nil (CRuby: 3). `reverse` keeps a
+character's bytes together too. `each_byte` and `bytes` are CRuby's. `size`, `length` and `[]` count bytes (see
+"Deviations": "Strings are bytes"). On ASCII and on binary (non-UTF-8) input an unmutated receiver gives CRuby's results.
 
 `tests/bc2cpp/mrbbc_each_char.rb` compares 90 unchanged binary inputs and the SSA `all_digits?` method with CRuby
 (ASCII-8BIT input) in all layouts with normal/stress GC, plus wrong-block/receiver and refusal cases. Mutation
@@ -5400,7 +5407,8 @@ backend, a two-file program, the default and the `MRBBC_BACKTRACE=1` output).
   Classes are never collected (the class table is a root), and neither are symbols (interned names are retained for the process lifetime).
 - **Strings are bytes.** This build of mruby has no UTF-8 character handling: `size`, `length` and `[]` count bytes
   (`"é".size` is 2), and `inspect` escapes the bytes of a non-ASCII character as `\xHH`. The runtime does the same
-  (`chars` and `reverse` keep the bytes of a UTF-8 character together).
+  (`chars`, a blockless `each_char`'s `to_a` and `reverse` keep the bytes of a UTF-8 character together; `each_char` with a
+  block yields bytes).
 - **Collection forms.** A blockless iterator is not always an Enumerator: `reverse_each`, `each_slice(n)` and
   `Integer#step` give the Array of the values (the Enumerator's `to_a`), and others (`select`, `upto`) are refused. The lowered `<<` builtin covers
   Array, String and Integer receivers (an Integer's is the shift). String append checks its argument
@@ -5421,9 +5429,9 @@ backend, a two-file program, the default and the `MRBBC_BACKTRACE=1` output).
   `Exception#backtrace_locations` give one stand-in frame (the program's name, line 0, `<main>`) whatever the depth, and
   `instance_methods` lists the program's methods only (see "CRuby core builtins of the Discourse census"). The default
   random generator is seeded from the clock, not from the system's entropy.
-- **Recursion.** An array that contains itself inspects as `[...]`, as mruby does. `==` of two such arrays terminates
-  (see "Operators, to_s and inspect"). A Hash has no such guard: `inspect` of one that contains itself overflows the
-  stack, and one reached again through an Array is printed once more before the Array's `[...]`.
+- **Recursion.** An array that contains itself inspects as `[...]`, as mruby does, and a Hash reached again while it is
+  being inspected (as a value, as a key, or through an Array) as `{...}`. `==` of two such arrays terminates (see
+  "Operators, to_s and inspect").
 
 ## Tests
 

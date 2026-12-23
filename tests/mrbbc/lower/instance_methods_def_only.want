@@ -1,0 +1,1 @@
+[[:alpha, :beta, :delta, :delta=, :gamma], 5, [:alpha, :beta, :delta, :delta=, :gamma], [:hidden, :hidden_too], ["alpha", "base_one", "base_two", "beta", "delta", "delta=", "gamma", "mixed"], [:base_one, :base_two], [:mixed], ["alpha", "beta", "delta", "delta=", "gamma"], true, true, true, [true]]

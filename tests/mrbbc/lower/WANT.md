@@ -99,3 +99,5 @@ struct_deconstruct_keys is CRuby's value (the pinned mruby has no Struct).
 struct_init_super is CRuby's value (the pinned mruby has no Struct).
 exception_new and exception_new_nil_message are CRuby's value (an exception made with nil reports its class name);
 exception_equal and exception_class_exception are CRuby's run.
+hash_inspect_recursive is CRuby's value (Integer keys and no spaces, so the text does not depend on the Hash#inspect form).
+instance_methods_def_only is CRuby's value (the lists are sorted: CRuby's order is its method table's, not the definition order).
