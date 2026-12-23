@@ -34,4 +34,6 @@ r << a.include?(2) << "abc".include?("b") << h.include?(:a) << s.include?(1) << 
 r << f.call(1) << g.call(1, 2) << Units.call(3) << Units.size(:int)
 a.push(4).push(5, 6)
 r << a << s.size << [].push(1) << 5.size
+# (a size that a Float operator reads: the site asks a program method for an unboxed Float, the builtin gives its value)
+r << a.size * 1.5 << "ab".size / 4.0 << s.size + 0.5
 r

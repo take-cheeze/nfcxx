@@ -4674,7 +4674,8 @@ must be an instance method of a program class whose chain is known and has no co
 while the program never calls `include`, or a member of a `Struct.new` class. A top-level def is Object's and refuses, as
 do an alias of the name, a native of it, a run-time definition, another object's singleton method, and a program that
 `direct_static_prepare` disables (prepend, extend, refinements, eval, method removal). The rule stays off a send whose
-arguments or result another rule keeps out of their registers. `tests/mrbbc/lower/core_first.rb` has the static path and
+arguments another rule keeps out of their registers (a literal Array left virtual for the callee, an escape or stack
+site with arguments). `tests/mrbbc/lower/core_first.rb` has the static path and
 `core_first_shadow.rb` a subclass of Array, a reopened String, a module included in Hash and a top-level def.
 
 TOP_DIRECT (`--no-top-direct` turns it off): a self call of a top-level def binds direct, as a class's own methods do
@@ -4708,7 +4709,9 @@ the receiver's register, and a program object is always decided (a class's `===`
 the argument of). A program that defines `===` looks it up first (`when_core_class.rb`, `when_core_class_own.rb`).
 
 A block's frame (and the top level's) is entered inline in a word layout with `--no-enter-inline` off, as a method's is:
-one store of nil per register and the record's fields, where `mrbbc_gc_enter` was called at every yield.
+one store of nil per register and the record's fields, where `mrbbc_gc_enter` was called at every yield. A block with
+only required parameters (at most eight) also binds in place when the yield gives as many arguments, which is
+`mrbbc_bind`'s first case; any other count calls it (`tests/mrbbc/lower/block_bind_inline.rb`).
 
 ### Super
 

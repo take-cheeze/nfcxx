@@ -10645,10 +10645,11 @@ bool core_first_send(const Shared &sh, const std::string &name, unsigned n, unsi
 
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
-  // (not at a send whose arguments or result another rule keeps out of their registers: a literal Array argument left
-  // virtual for the callee, an escape or stack site, a Float or accessor return)
+  // (not at a send whose arguments another rule keeps out of their registers: a literal Array argument left virtual for
+  // the callee, an escape or stack site with arguments. A site that asks a program method for an unboxed Float asks in
+  // that method's branch only, so the builtin's arm leaves its value in the register as the lookup's miss does.)
   if (!c.core_first && !c.core_first_rest && mode == SendMode::kDirect && c.typed_pc != in.pc && c.recv_pc != in.pc &&
-      c.vcall == nullptr && !esc_has_site(c) && !stk_has_site(c) && !c.fret_meth && !c.fret_acc && c.spec_name != name &&
+      c.vcall == nullptr && (n == 0 || (!esc_has_site(c) && !stk_has_site(c))) && c.spec_name != name &&
       (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && core_first_send(sh, name, n, k, has_blk)) {
     // the receiver's kind byte: an Array, String, Hash or closure takes the builtin's arm
     const std::string r = c.reg(a), wt = wty(), w = load_word(c, r), done = done_label(c);
@@ -23958,6 +23959,23 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     } else if (method && !c.heap && !pr.noblock) {
       c.enter_given = c.given;
       c.enter_shape = shape;
+    } else if (!method && g_enter_inline && word_layout() && !g_rc_counts && !g_rc_heap && kwop == "(const long 0)" &&
+               ((shape >> 6) & 0x3fffUL) == 0 && req <= 8) {
+      // mrbbc_bind's common case in place (as ENTER_INLINE binds a method): a block with only required parameters that
+      // is given as many copies them; any other count (an Array to spread, a short yield) calls the runtime
+      const std::string same = c.fresh(), full = c.fresh();
+      c.line("(let " + c.given + " long (const long 0))");
+      c.line("(let " + same + " bool (eq long %2 (const long " + std::to_string(req) + ")))");
+      c.line("(if " + same + " (then");
+      for (unsigned i = 1; i <= static_cast<unsigned>(req); ++i) {
+        const std::string sp = c.fresh();
+        c.line("  (let " + sp + " (ptr unsigned_char) (offset %1 " + num(static_cast<long>(i) * kV()) + "))");
+        c.line("  (copy " + vsize() + " " + c.reg(i) + " " + sp + ")");
+      }
+      c.line(") (else");
+      c.line("  (let " + full + " long (call long &\"mrbbc_bind\" " + c.reg(1) + " %1 %2 " + kwop + " (const long " +
+             std::to_string(shape) + ")))");
+      c.line("  (set " + c.given + " " + full + ")))");
     } else {
       c.line("(let " + c.given + " long (call long &\"mrbbc_bind\" " + c.reg(1) + " %1 " + (method ? "%3" : "%2") + " " +
              kwop + " (const long " + std::to_string(shape) + ")))");

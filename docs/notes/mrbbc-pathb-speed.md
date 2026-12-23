@@ -497,7 +497,20 @@ A fourth round took the items that profile listed, 2,796 M to 2,432 M instructio
   program object's class first and answers a Struct class's test of any other value at once.
   `mrbbc_reflect` went from 1,047,449 calls to 552,586.
 
-What the profile shows next, by inclusive instructions: Hash indexing through `mrbbc_getidx` (7%, about 390
+Then 2,432 M to 2,405 M: a block with only required parameters binds its arguments in place when it is given as many
+(`mrbbc_bind` went from 1,884,018 calls to 112,908), and CORE_FIRST also holds at a send whose value a Float operator
+reads (the site asks only a program method's branch for an unboxed Float), which was `x.size` on an Array 148,074 times.
+
+Over the series the helper went from 3,405 M to 2,405 M instructions on this input (29% fewer) with the same assembly.
+`perf stat` over nine runs on the shared host gave 633 ms of CPU time for the helper as it was and 516 ms now.
+
+What is left is spread thin. By inclusive instructions: Hash lookups 9% (about half of them scans of a Hash under 16
+keys), String allocation 5.5%, `Hash#[]=` 4.9% (the lookup, a copy of an unfrozen String key, and growth), the generic
+operator 3.9% (`==` of Arrays and mixed values, with two Rational tests a call), zero-argument builtins that
+`mrbbc_send0` does not answer in place 3.1%, iteration setup 2.6%, and the lookups of Struct member readers 2%
+(393,170 a run). malloc and free are about 7% and the collector 5%.
+
+The earlier list, before these rounds, by inclusive instructions: Hash indexing through `mrbbc_getidx` (7%, about 390
 instructions a call with the key's code and comparison), `mrbbc_binop` (4%), `mrbbc_regex_send` (3.9%, half of it
 `when SomeClass`), `mrbbc_hash_has_key` (3.9%), self sends through an inline cache (`mrbbc_find_ic_self`, 3.6%, 850,269
 calls), `mrbbc_gc_enter` (3.4%) and `mrbbc_it_begin` (3.2%).
