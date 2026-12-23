@@ -6,6 +6,9 @@
 
 require "open3"
 require "rbconfig"
+require "json"   # (the function cache's, which a child would load at every build)
+require "tmpdir"
+require "fileutils"
 
 $stdout.sync = true
 ROOT = File.expand_path("..", __dir__)
@@ -25,13 +28,73 @@ load File.join(ROOT, "scripts", "monomir-to-pathb.rb")
 end
 MONOMIR_MAIN = method(:main)
 
-$pathb_ssa_source_digest = begin
-  d = Digest::SHA256.new
-  %w[pathb-ssa-build pathb-ssa.rb pathb-egraph.rb pathb-ssa-qbe.rb pathb-nothrow.rb pathb-function-cache.rb].each do |name|
-    d << Digest::SHA256.file(File.join(ROOT, "scripts", name)).digest
-  end
-  d.digest
+# The state a build's child inherits from the builds before it (scripts/monomir-memo.rb, scripts/pathb-read-memo.rb):
+# the scans of the dump and the forms of the IR that an edit left as they were. The worker learns a build's dump and
+# IR after it has answered, so the next build finds them; NFCXX_SESSION_MEMO=0 turns the state off.
+MEMO_DIR = ENV["NFCXX_SESSION_MEMO"] == "0" ? nil : Dir.mktmpdir("nfcxx-memo-")
+if MEMO_DIR
+  at_exit { FileUtils.rm_rf(MEMO_DIR) if Process.pid == MEMO_OWNER }
+  MEMO_OWNER = Process.pid
+  require_relative "monomir-memo"
+  require_relative "pathb-read-memo"
+  MonomirMemo.enable
+  PathbReadMemo.enable
+  extend PathbReadMemo
 end
+
+# The assembly cache's entries of the last build, read and checked once here: a path => the entry's text after its
+# checksum line. The next build's translator and SSA step take an entry from this and open no file for it.
+$nfcxx_asm_entries = nil
+def learn_asm_entries(keys_text)
+  lines = keys_text.to_s.lines(chomp: true)
+  dir = lines.shift
+  return if dir.to_s.empty?
+
+  known = $nfcxx_asm_entries || {}
+  entries = {}
+  lines.each do |line|
+    state, key, = line.split(" ", 3)
+    next if state == "S" || key.to_s.empty?
+
+    path = File.join(dir, key)
+    body = known[path]
+    unless body
+      next unless File.file?(path)
+
+      checksum, body = File.binread(path).split("\n", 2)
+      next unless body && checksum == Digest::SHA256.hexdigest(body)
+    end
+    entries[path] = body
+  end
+  $nfcxx_asm_entries = entries
+rescue SystemCallError
+  $nfcxx_asm_entries = nil
+end
+
+def memo_learn(mir_text, keys_text = nil)
+  return unless MEMO_DIR
+
+  learn_asm_entries(keys_text) if keys_text
+  monomir_learn(mir_text) if mir_text && MonomirMemo.active?
+  read = File.join(MEMO_DIR, "read.ir")
+  if PathbReadMemo.state && File.file?(read)
+    text = File.read(read)
+    File.unlink(read)
+    PathbReadMemo.learn(text) { |piece| read_forms(piece) }
+  end
+rescue StandardError, SystemExit => e
+  # A state that cannot be learned is no state: the builds go on as they would outside a session.
+  warn "mrustc-backend-session: memo off: #{e.class}: #{e.message}"
+  PathbReadMemo.disable
+  MonomirMemo.instance_variable_set(:@state, nil)
+end
+
+# (the files' digests one after another, as PathbFunctionCache#parse adds them itself: a worker's builds and a plain
+# build's then share the SSA function cache's version, which a build's own worker relies on, scripts/mrustc-monomir.sh)
+$pathb_ssa_source_digest =
+  %w[pathb-ssa-build pathb-ssa.rb pathb-egraph.rb pathb-ssa-qbe.rb pathb-nothrow.rb pathb-function-cache.rb].map do |name|
+    Digest::SHA256.file(File.join(ROOT, "scripts", name)).digest
+  end.join
 
 def probe_bsf
   target = ENV["PATHB_QBE_TARGET"]
@@ -95,6 +158,7 @@ while (fields = read_request($stdin))
     rc = run_forked(err_log) do
       ENV["MRUSTC_MONOMIR_VECTORIZE"] = vec
       ENV["MRUSTC_MONOMIR_BSF"] = bsf
+      ENV.delete("NFCXX_ASM_CACHE")
       set_or_delete_env("NFCXX_CACHE", cache_dir)
       set_or_delete_env("NFCXX_CACHE_LOG", cache_log)
       set_or_delete_env("MRUSTC_AS", as_path)
@@ -110,6 +174,7 @@ while (fields = read_request($stdin))
       set_or_delete_env("NFCXX_CACHE", cache_dir)
       set_or_delete_env("NFCXX_CACHE_LOG", cache_log)
       set_or_delete_env("NFCXX_SSA_JOBS", jobs)
+      ENV.delete("NFCXX_ASM_CACHE")
       set_or_delete_env("MRUSTC_AS", as_path)
       set_or_delete_env("MRUSTC_PARTIAL_LD", partial_ld)
       require_relative "pathb-function-cache" if fn_cache == "1"
@@ -123,7 +188,12 @@ while (fields = read_request($stdin))
     sep = extra_args.index("--") || extra_args.size
     own_args = extra_args[0...sep]
     ssa_flags = extra_args[(sep + 1)..] || []
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    cpu = Process.times
     rc = run_forked(err_log) do
+      # The child ends with the build: for a dump of ordinary size nothing it allocates needs collecting, and a
+      # collection marks the whole inherited heap, the memo with it (NFCXX_SESSION_GC=1 keeps the collector on).
+      GC.disable if ENV["NFCXX_SESSION_GC"].to_s.empty? && (File.size?(mir_file) || 0) < 1_000_000
       ENV["MRUSTC_MONOMIR_VECTORIZE"] = vec
       ENV["MRUSTC_MONOMIR_BSF"] = BSF_SUPPORTED
       set_or_delete_env("NFCXX_CACHE", cache_dir)
@@ -133,15 +203,41 @@ while (fields = read_request($stdin))
       set_or_delete_env("MRUSTC_PARTIAL_LD", partial_ld)
       require_relative "pathb-object-cache" if obj_cache == "1"
       Object.send(:remove_const, :MonomirFunctionCache) if tr_fn_cache != "1" && defined?(MonomirFunctionCache)
+      # The assembly cache needs both steps' hooks: the translator leaves functions out that the SSA step appends.
+      if tr_fn_cache == "1" && ssa_fn_cache == "1" && obj_cache != "1" && ENV["NFCXX_NO_ASM_CACHE"].to_s.empty?
+        ENV["NFCXX_ASM_CACHE"] = File.dirname(mir_file)
+      else
+        ENV.delete("NFCXX_ASM_CACHE")
+      end
       tr_rc = MONOMIR_MAIN.call([*own_args, mir_file, ir_file])
       exit(tr_rc) if tr_rc != 0
       # Match mrustc-monomir.sh: only run parallel SSA when IR is large enough.
       use_parallel = File.size(ir_file) >= 262_144 && ssa_jobs != "1"
       require_relative "pathb-function-cache" if ssa_fn_cache == "1"
       require_relative "pathb-ssa-parallel" if use_parallel
-      exit(pathb_ssa_build_main([*ssa_flags, "-o", s_file, ir_file]))
+      ENV["NFCXX_READ_MEMO_OUT"] = File.join(MEMO_DIR, "read.ir") if MEMO_DIR
+      ssa_rc = pathb_ssa_build_main([*ssa_flags, "-o", s_file, ir_file])
+      if ssa_rc.zero?
+        # What the driver did with grep and sed after each build: QBE's escaping of a hashed symbol's `$` undone in the
+        # assembly, and the objects of the dump's crates listed.
+        asm = File.read(s_file)
+        File.write(s_file, asm.gsub("_x24_", "$")) if asm.include?("_x24_")
+        crates = File.read(mir_file).scan(/^crate "(.*)\.mir";$/).map { |m| "#{m[0]}.o\n" }.join
+        File.write(File.join(File.dirname(mir_file), "crates"), crates)
+      end
+      exit(ssa_rc)
+    end
+    # (the dump is the driver's, which removes it once it has the answer)
+    mir_text = MEMO_DIR && rc.zero? ? (File.read(mir_file) rescue nil) : nil
+    keys_text = MEMO_DIR && rc.zero? ? (File.read(File.join(File.dirname(mir_file), "asm-keys")) rescue nil) : nil
+    unless cache_log.empty?
+      ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round
+      now = Process.times
+      used = (((now.cutime + now.cstime) - (cpu.cutime + cpu.cstime)) * 1000).round   # (the child's and QBE's)
+      File.open(cache_log, "a") { |f| f.puts "mrustc-backend #{ms}ms cpu=#{used}ms" } rescue nil
     end
     puts rc
+    memo_learn(mir_text, keys_text) if rc.zero?
   else
     puts 2
   end

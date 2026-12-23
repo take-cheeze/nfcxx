@@ -142,6 +142,20 @@ struct LowerOptions {
   // inlined at each operator site, which a flash-bound target cannot afford.
   bool no_flt_inline = false;
   bool no_enter_inline = false;    // ENTER_INLINE off: every method entry calls mrbbc_method_enter_bind
+  // ISA_INLINE off (--no-isa-inline): x.is_a?(Array), kind_of?(String) and the like always call mrbbc_reflect. On, with a
+  // closed program and a word layout, a test against Array, String or Hash named by the core constant is decided inline
+  // for the common receivers (an Array, String or Hash, or a small Integer); any other receiver calls the runtime.
+  bool no_isa_inline = false;
+  // CORE_CONSTS off (--no-core-consts): only --closed-native's names are read once at the start. On, with closed constants,
+  // the core classes and modules that every program starts with are among them unless the program assigns the name.
+  bool no_core_consts = false;
+  // CORE_FIRST off (--no-core-first): a send of a name the program defines always looks the method up first. On, in a
+  // closed program whose definitions of the name cannot be on a core value's chain, an Array, String, Hash or closure
+  // receiver of size, length, empty?, first, last, include?, key?, push or call runs the builtin with no lookup.
+  bool no_core_first = false;
+  // TOP_DIRECT off (--no-top-direct): a self call of a top-level def always looks the method up. On, in a closed program
+  // where the name has that one definition and is no builtin's, a call from a method or a method's block is direct.
+  bool no_top_direct = false;
   bool no_send_ic_inline = false;  // SEND_IC_INLINE off: every send site calls mrbbc_find_ic
   bool no_def_rom = false;         // DEF_ROM off: a def table's run is made on the heap (mrbbc_def_table_slice)
   // Constant slots (on by default; --no-static-const turns them off): a GETCONST of a constant the program defines at a site

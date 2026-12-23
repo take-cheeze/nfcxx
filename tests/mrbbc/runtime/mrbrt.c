@@ -2301,6 +2301,7 @@ void mrbbc_def_in_mode_i(const MV *cls, int name, int id, long min, long max, in
   }
 }
 void mrbbc_getglobal_i(MV *dst, int name) { mrbbc_getglobal(dst, sym_at(name)); }
+void mrbbc_getglobal_plain_i(MV *dst, int name) { mrbbc_getglobal_plain(dst, sym_at(name)); }
 #endif
 
 /* Object, the root class: made on first use (a root of the collector), so that under the 4-byte layout its address is the
@@ -6878,6 +6879,7 @@ static void ivar_ic_klearn_unset(IvarIC *ic, const MV *self, const char *name, l
   if (j >= 0 && j < o->nslot) ivar_ic_klearn(ic, o, j);
 }
 
+
 void mrbbc_getiv_ic(MV *dst, const MV *self, const char *name, void *cell) {
   IvarIC *ic = cell;
   MV *v;
@@ -10242,6 +10244,34 @@ static int key_code(const MV *x, uint64_t *out, int depth) {
       }
       break;
     }
+#if !MRBBC_GC_MMTK
+    /* a class or module is the key it is (key_eql's same_value). The collector does not move it. */
+    case MRBBC_CLS: c = (uint64_t)(uintptr_t)ptr_of(x) >> 4; break;
+    case MRBBC_OBJ: {
+      /* key_eql's cases in its order. The kinds it compares by value in ways of their own, and an instance whose class
+       * has a program eql? or hash, keep no code. A Struct or Data instance has its class's and its members' (a member
+       * with no code leaves none). Any other instance is the key it is. Without these, one such key turned the index
+       * off, and every lookup of the Hash walked its keys. */
+      const MObj *o = obj_of(x);
+      if (is_rational(x) || is_pathname(x) || is_set(x)) return 0;
+      if (user_method(x, "eql?", 1) >= 0 || user_method(x, "hash", 0) >= 0) return 0;
+      c = (uint64_t)(uintptr_t)o->cls >> 4;
+      if (o->cls->is_struct || o->cls->is_data) {
+        long i;
+        if (depth >= 8) return 0;
+        for (i = 0; i < cls_xr(o->cls)->nsmembers; i++) {
+          MV m = nil_value();
+          uint64_t e;
+          mrbbc_getiv(&m, x, cls_xr(o->cls)->smembers[i]);
+          if (!key_code(&m, &e, depth + 1)) return 0;
+          c = mix64(c * 31 + e);
+        }
+      } else {
+        c ^= (uint64_t)(uintptr_t)o >> 4;
+      }
+      break;
+    }
+#endif
     default: return 0;
   }
   *out = mix64(c + (uint64_t)t * UINT64_C(0x9E3779B97F4A7C15));
@@ -10272,22 +10302,43 @@ static inline void idx_put(MHash *h, size_t i, unsigned long v) {
 #define HASH_IDX_SLOTS 4
 #endif
 
+/* The codes of the indexed keys (the low 32 bits: the index has at most 2^32 slots), kept after the index's slots in its
+ * block, idx_cap / 2 of them: an index is rebuilt before its keys pass that. A rebuild at a larger size places the keys
+ * it had by these, with no code computed again (a String key's was a pass over its bytes at every doubling). */
+static inline uint32_t *hash_codes(const MHash *h) {
+  return (uint32_t *)(void *)((char *)h->idx + (size_t)h->idx_cap * (h->fl.idx32 ? sizeof(uint32_t) : sizeof(uint16_t)));
+}
+
 /* index keys[idx_n, len): 0 when a key has no code (the index is then off) */
 static int hash_index_sync(MHash *h) {
   long k;
+  uint32_t *codes;
   if (h->fl.idx_off) return 0;
   if (h->idx_n == h->len && h->idx) return 1;
   if (h->idx_cap < 2 * h->len || (h->len > 0xffff && !h->fl.idx32)) {
-    /* at most half full; rebuilt from the first key at twice the size */
-    long cap = 64;
+    /* at most half full; rebuilt at twice the size, the keys it had from their codes */
+    long cap = 64, had = h->idx != NULL ? h->idx_n : 0;
+    const int wide = h->len > 0xffff;
+    void *block;
+    uint32_t *old = h->idx != NULL ? hash_codes(h) : NULL;
+    size_t m, i;
     while (cap < HASH_IDX_SLOTS * h->len) cap *= 2;
+    block = calloc(1, (size_t)cap * (wide ? sizeof(uint32_t) : sizeof(uint16_t)) + (size_t)(cap / 2) * sizeof(uint32_t));
+    if (block == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    codes = (uint32_t *)(void *)((char *)block + (size_t)cap * (wide ? sizeof(uint32_t) : sizeof(uint16_t)));
+    if (had > 0) memcpy(codes, old, (size_t)had * sizeof(uint32_t));
     free(h->idx);
-    h->fl.idx32 = h->len > 0xffff;
-    h->idx = calloc((size_t)cap, h->fl.idx32 ? sizeof(uint32_t) : sizeof(uint16_t));
-    if (h->idx == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    h->fl.idx32 = wide;
+    h->idx = block;
     h->idx_cap = cap;
-    h->idx_n = 0;
+    m = (size_t)cap - 1;
+    for (k = 0; k < had; k++) {
+      for (i = (size_t)codes[k] & m; idx_at(h, i) != 0; i = (i + 1) & m) {}
+      idx_put(h, i, (unsigned long)(k + 1));
+    }
+    h->idx_n = had;
   }
+  codes = hash_codes(h);
   for (k = h->idx_n; k < h->len; k++) {
     uint64_t c;
     size_t m = (size_t)h->idx_cap - 1, i;
@@ -10296,11 +10347,50 @@ static int hash_index_sync(MHash *h) {
       h->fl.idx_off = 1;
       return 0;
     }
+    codes[k] = (uint32_t)c;
     for (i = (size_t)c & m; idx_at(h, i) != 0; i = (i + 1) & m) {}
     idx_put(h, i, (unsigned long)(k + 1));
   }
   h->idx_n = h->len;
   return 1;
+}
+
+/* Before key k leaves the Hash (the keys after it move down one): the index without it, placed again from the codes
+ * of the keys that stay. Dropping the index instead made each delete cost a code for every key at the next lookup. */
+static void hash_index_remove(MHash *h, long k) {
+  uint32_t *codes;
+  long n, j;
+  size_t m, i;
+  if (h->idx == NULL || h->fl.idx_off) {
+    hash_dirty(h);
+    return;
+  }
+  n = h->idx_n;
+  if (k >= n) return; /* (not indexed yet: the index names only keys before it) */
+  codes = hash_codes(h);
+  memmove(&codes[k], &codes[k + 1], (size_t)(n - k - 1) * sizeof(uint32_t));
+  n--;
+  memset(h->idx, 0, (size_t)h->idx_cap * (h->fl.idx32 ? sizeof(uint32_t) : sizeof(uint16_t)));
+  m = (size_t)h->idx_cap - 1;
+  for (j = 0; j < n; j++) {
+    for (i = (size_t)codes[j] & m; idx_at(h, i) != 0; i = (i + 1) & m) {}
+    idx_put(h, i, (unsigned long)(j + 1));
+  }
+  h->idx_n = n;
+}
+
+/* an Integer key held in the value itself (a small one in a word layout): equal to another key only as the same value */
+#if MRBBC_VALUE == 16
+#define KEY_IMM_INT(v) (tag_of(v) == MRBBC_INT)
+#else
+#define KEY_IMM_INT(v) (((v)->w & 1) != 0)
+#endif
+/* key_eql of a String key s and the key x */
+static inline int key_is_str(const MV *x, const MStr *s) {
+  const MStr *y;
+  if (tag_of(x) != MRBBC_STR) return 0;
+  y = str_of(x);
+  return y->len == s->len && (s->len == 0 || y->p == s->p || (y->p[0] == s->p[0] && memcmp(y->p, s->p, (size_t)s->len) == 0));
 }
 
 static long hash_index_linear(const MHash *h, const MV *key);
@@ -10309,6 +10399,26 @@ RT_SHARED long hash_index(const MHash *ch, const MV *key) {
   if (!h->fl.ident && h->len >= HASH_INDEX_MIN && hash_index_sync(h)) {
     uint64_t c;
     size_t m = (size_t)h->idx_cap - 1, i;
+    const int t = tag_of(key);
+    /* the common keys with their code and comparison in place (key_code's and key_eql's, which they must equal): a
+     * String by its bytes, a Symbol or an Integer in the value by the value itself */
+    if (t == MRBBC_STR) {
+      const MStr *s = str_of(key);
+      c = mix64(str_key_code(s->p, (size_t)s->len) + (uint64_t)MRBBC_STR * UINT64_C(0x9E3779B97F4A7C15));
+      for (i = (size_t)c & m; idx_at(h, i) != 0; i = (i + 1) & m) {
+        long k = (long)idx_at(h, i) - 1;
+        if (same_value(&h->keys[k], key) || key_is_str(&h->keys[k], s)) return k;
+      }
+      return -1;
+    }
+    if (t == MRBBC_SYM || (t == MRBBC_INT && KEY_IMM_INT(key))) {
+      c = mix64((uint64_t)(t == MRBBC_SYM ? sym_index(key) : int_of(key)) + (uint64_t)t * UINT64_C(0x9E3779B97F4A7C15));
+      for (i = (size_t)c & m; idx_at(h, i) != 0; i = (i + 1) & m) {
+        long k = (long)idx_at(h, i) - 1;
+        if (same_value(&h->keys[k], key)) return k;
+      }
+      return -1;
+    }
     /* a key with no code equals none of the keys, which all have one */
     if (!key_code(key, &c, 0)) return -1;
     for (i = (size_t)c & m; idx_at(h, i) != 0; i = (i + 1) & m) {
@@ -10327,6 +10437,23 @@ static long hash_index_linear(const MHash *h, const MV *key) {
       if (same_value(&h->keys[k], key)) return k;
     }
     return -1;
+  }
+  {
+    /* (the same keys as in hash_index, with no tag read per key of the Hash) */
+    const int t = tag_of(key);
+    if (t == MRBBC_SYM || (t == MRBBC_INT && KEY_IMM_INT(key))) {
+      for (k = 0; k < h->len; k++) {
+        if (same_value(&h->keys[k], key)) return k;
+      }
+      return -1;
+    }
+    if (t == MRBBC_STR) {
+      const MStr *s = str_of(key);
+      for (k = 0; k < h->len; k++) {
+        if (same_value(&h->keys[k], key) || key_is_str(&h->keys[k], s)) return k;
+      }
+      return -1;
+    }
   }
   for (k = 0; k < h->len; k++) {
     const MV *x = &h->keys[k];
@@ -10774,7 +10901,7 @@ void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which)
           return;
         }
         out = h->vals[k];
-        hash_dirty(h);
+        hash_index_remove(h, k);
         memmove(&h->keys[k], &h->keys[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
         memmove(&h->vals[k], &h->vals[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
         h->len--;
@@ -12210,11 +12337,41 @@ static void regex_compile(MRegex *rx, const char *src, long len, long flags) {
   mrbbc_raise("NotImplementedError", "Regexp is not in this build of the runtime (MRBBC_NO_REGEXP)");
 }
 #else
+/* The compiled patterns by source and options: a literal in a loop, or a pattern built from the same strings again, is a
+ * new Regexp at each evaluation, and compiling it cost more than the match it was made for (the translator of
+ * scripts/monomir-to-pathb.rb spent a fifth of its time there). A compiled pattern holds no match state, so the Regexps
+ * of one source share it; the table keeps what it has (RX_CACHE_MAX patterns, then a pattern is its Regexp's own). */
+#define RX_CACHE_SLOTS 2048
+#define RX_CACHE_MAX 1024
+static struct { OnigRegex re; char *src; long len; long flags; } rx_cache[RX_CACHE_SLOTS];
+static long rx_cache_count;
+static unsigned long rx_cache_slot(const char *src, long len, long flags) {
+  unsigned long h = 1469598103934665603UL ^ (unsigned long)flags;
+  long i;
+  for (i = 0; i < len; i++) h = (h ^ (unsigned char)src[i]) * 1099511628211UL;
+  return h & (RX_CACHE_SLOTS - 1);
+}
+
 static void regex_compile(MRegex *rx, const char *src, long len, long flags) {
   OnigErrorInfo einfo;
   OnigRegex re = NULL;
   int status;
   char *copy;
+  unsigned long slot = rx_cache_slot(src, len, flags);
+  while (rx_cache[slot].re != NULL) {
+    if (rx_cache[slot].len == len && rx_cache[slot].flags == flags && memcmp(rx_cache[slot].src, src, (size_t)len) == 0) {
+      copy = alloc((size_t)len + 1);
+      if (len > 0) memcpy(copy, src, (size_t)len);
+      copy[len] = '\0';
+      rx->re = rx_cache[slot].re;
+      rx->src = copy;
+      rx->srclen = len;
+      rx->flags = (int)flags;
+      rx->shared = 1;
+      return;
+    }
+    slot = (slot + 1) & (RX_CACHE_SLOTS - 1);
+  }
   status = onig_new(&re, (const OnigUChar *)src, (const OnigUChar *)src + len, (OnigOptionType)(flags & ~(long)RX_NOENC),
                     (flags & RX_NOENC) ? ONIG_ENCODING_ASCII : ONIG_ENCODING_UTF8, ONIG_SYNTAX_RUBY, &einfo);
   if (status != ONIG_NORMAL) {
@@ -12232,6 +12389,20 @@ static void regex_compile(MRegex *rx, const char *src, long len, long flags) {
   rx->src = copy;
   rx->srclen = len;
   rx->flags = (int)flags;
+  rx->shared = 0;
+  if (rx_cache_count < RX_CACHE_MAX) {
+    char *key = malloc((size_t)len + 1);
+    if (key != NULL) {
+      if (len > 0) memcpy(key, src, (size_t)len);
+      key[len] = '\0';
+      rx_cache[slot].re = re;
+      rx_cache[slot].src = key;
+      rx_cache[slot].len = len;
+      rx_cache[slot].flags = flags;
+      rx_cache_count++;
+      rx->shared = 1;
+    }
+  }
 }
 #endif
 
@@ -12328,7 +12499,71 @@ static long regex_search(const MRegex *rx, const MV *s, long start, OnigRegion *
 #endif
 
 /* A MatchData of the subject s (a String) and the groups of region: it keeps a copy of the subject's bytes. */
-static MV new_match(const MV *s, const OnigRegion *region) {
+/* The named groups of re as region matched them (MMatch.names), or NULL when re names none. A name of several groups
+ * is the last of them that matched, as CRuby's (onig_name_to_backref_number with the region). */
+#if MRBBC_NO_REGEXP
+static char *match_names(OnigRegex re, const OnigRegion *region) {
+  (void)re, (void)region;
+  return NULL;
+}
+#else
+typedef struct { Buf b; OnigRegion *region; } MatchNames;
+static int match_names_each(const OnigUChar *name, const OnigUChar *end, int ngroups, int *groups, OnigRegex re, void *arg) {
+  MatchNames *mn = arg;
+  char num[24];
+  int g = onig_name_to_backref_number(re, name, end, mn->region);
+  (void)ngroups, (void)groups;
+  if (g < 0 || end == name) return 0;
+  buf_put(&mn->b, (const char *)name, (size_t)(end - name));
+  buf_put(&mn->b, "", 1);
+  snprintf(num, sizeof num, "%d", g);
+  buf_put(&mn->b, num, strlen(num) + 1);
+  return 0;
+}
+static char *match_names(OnigRegex re, const OnigRegion *region) {
+  MatchNames mn = {BUF_INIT, (OnigRegion *)region};
+  char *out;
+  if (re == NULL || onig_number_of_names(re) <= 0) return NULL;
+  onig_foreach_name(re, match_names_each, &mn);
+  if (mn.b.n == 0) {
+    buf_release(&mn.b);
+    return NULL;
+  }
+  buf_put(&mn.b, "", 1);
+  out = alloc(mn.b.n);
+  memcpy(out, mn.b.p, mn.b.n);
+  buf_release(&mn.b);
+  return out;
+}
+#endif
+/* the group that the name (len bytes) is in m, or -1 */
+static long match_named_group(const MMatch *m, const char *name, size_t len) {
+  const char *p = m->names;
+  if (p == NULL) return -1;
+  while (*p != '\0') {
+    size_t n = strlen(p);
+    const char *num = p + n + 1;
+    if (n == len && memcmp(p, name, len) == 0) return atol(num);
+    p = num + strlen(num) + 1;
+  }
+  return -1;
+}
+
+/* a group's name given as a Symbol or a String (the caller checked the tag): its bytes and their count. Not inlined:
+ * the collectors that keep a String apart (MRBBC_GC_MMTK) let the compiler follow a Symbol's bits into str_of. */
+static void match_name_of(const MV *v, const char **name, size_t *len) __attribute__((noinline));
+static void match_name_of(const MV *v, const char **name, size_t *len) {
+  if (tag_of(v) == MRBBC_SYM) {
+    *name = sym_of(v);
+    *len = strlen(*name);
+  } else {
+    const MStr *t = str_of(v);
+    *name = t->p;
+    *len = (size_t)t->len;
+  }
+}
+
+static MV new_match(const MV *s, const OnigRegion *region, OnigRegex re) {
   MV str = new_str_enc(str_of(s)->enc, str_of(s)->p, str_of(s)->len);
   MMatch *m;
   int mark = gc_protect(&str);
@@ -12337,27 +12572,31 @@ static MV new_match(const MV *s, const OnigRegion *region) {
   gc_unprotect(mark);
   rc_push_item(&m->str, str);
   m->n = n;
+  m->names = NULL;
   m->pos = alloc(sizeof(long) * 2 * (size_t)n);
   for (k = 0; k < n; k++) {
     m->pos[2 * k] = region->beg[k];
     m->pos[2 * k + 1] = region->end[k];
   }
+  m->names = match_names(re, region);
   return ptr_value(MRBBC_MATCH, m);
 }
 
 /* A MatchData of the subject s (a String the caller copied and no one mutates) without a copy of its bytes: the block forms
  * of sub, gsub and scan make one per match, and the shared subject keeps that linear in the matches. */
-static MV new_match_shared(const MV *s, const OnigRegion *region) {
+static MV new_match_shared(const MV *s, const OnigRegion *region, OnigRegex re) {
   MMatch *m;
   long k, n = region->num_regs;
   m = gc_alloc(GC_MATCH, sizeof *m);
   rc_push_item(&m->str, *s);
   m->n = n;
+  m->names = NULL;
   m->pos = alloc(sizeof(long) * 2 * (size_t)n);
   for (k = 0; k < n; k++) {
     m->pos[2 * k] = region->beg[k];
     m->pos[2 * k + 1] = region->end[k];
   }
+  m->names = match_names(re, region);
   return ptr_value(MRBBC_MATCH, m);
 }
 
@@ -12403,7 +12642,7 @@ static void str_regex_aref(MV *dst, const MV *recv, const MV *rxv, const MV *nth
   mark = gc_protect(&m);
   region = rx_region_new();
   at = regex_search(rx_of(rxv), recv, 0, region);
-  if (at >= 0) m = new_match(recv, region);
+  if (at >= 0) m = new_match(recv, region, rx_of(rxv)->re);
   rx_region_free(region);
   set_last_match(&m);
   if (at >= 0) {
@@ -12430,6 +12669,13 @@ static void regex_send_full(MV *dst, const MV *recv, const MV *arg, int which, l
 void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which) {
   if (which == MRBBC_RX_EQQ && tag_of(recv) == MRBBC_CLS) {
     mrbbc_reflect(dst, arg, recv, MRBBC_R_IS_A);
+    return;
+  }
+  /* a String's === of a String (a `when "text"` of a case, the other common form): the bytes, as mrbbc_eq_fstrlit compares
+   * them; an instance of a program subclass, and every other pair, goes the long way */
+  if (which == MRBBC_RX_EQQ && is_str(recv) && is_str(arg) && !str_of(recv)->sub && !str_of(arg)->sub) {
+    const MStr *x = str_of(recv), *y = str_of(arg);
+    rc_fput(dst, bool_value(x->len == y->len && (x->len == 0 || x->p == y->p || memcmp(x->p, y->p, (size_t)x->len) == 0)));
     return;
   }
   regex_send_full(dst, recv, arg, which, 0);
@@ -12597,7 +12843,7 @@ static void regex_send_full(MV *dst, const MV *recv, const MV *arg, int which, l
   at = regex_search(rx_of(rxv), &text, from, region);
   if (which != MRBBC_RX_MATCH_P) {
     /* =~, === and match set the last match ($~), nil when there is none; match? does not */
-    MV m = at >= 0 ? new_match(&text, region) : nil_value();
+    MV m = at >= 0 ? new_match(&text, region, rx_of(rxv)->re) : nil_value();
     set_last_match(&m);
   }
   switch (which) {
@@ -13320,8 +13566,22 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
   }
   if (tag_of(recv) == MRBBC_MATCH) {
     long n, i;
-    if (tag_of(idx) != MRBBC_INT) mrbbc_raise("NotImplementedError", "[] with a non-integer index of a MatchData is not lowered yet");
     n = match_of(recv)->n;
+    if (tag_of(idx) == MRBBC_SYM || tag_of(idx) == MRBBC_STR) {
+      /* a named group (m[:name], m["name"]): IndexError when the pattern has no group of the name, as CRuby's */
+      const char *name;
+      size_t len;
+      match_name_of(idx, &name, &len);
+      i = match_named_group(match_of(recv), name, len);
+      if (i < 0) {
+        char msg[200];
+        snprintf(msg, sizeof msg, "undefined group name reference: %.*s", (int)(len < 120 ? len : 120), name);
+        mrbbc_raise("IndexError", msg);
+      }
+      rc_fput(dst, i < n ? match_group(recv, i) : nil_value());
+      return;
+    }
+    if (tag_of(idx) != MRBBC_INT) mrbbc_raise("NotImplementedError", "[] with a non-integer index of a MatchData is not lowered yet");
     i = index_long(idx);
     if (i < 0) i += n;
     rc_fput(dst, i >= 0 && i < n ? match_group(recv, i) : nil_value());
@@ -16870,7 +17130,7 @@ void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *s
       if (from < 0) from += len;
       region = rx_region_new();
       if (from >= 0 && from <= len) at = regex_search(rx_of(first), recv, from, region);
-      if (at >= 0) m = new_match(recv, region);
+      if (at >= 0) m = new_match(recv, region, rx_of(first)->re);
       rx_region_free(region);
       set_last_match(&m);
       gc_unprotect(mark);
@@ -20372,6 +20632,24 @@ void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
     /* is_a?(SomeClass), the common form (x.is_a?(Array)), in a small frame: the superclass chain only, nothing allocated
      * (the receiver and the argument are the caller's registers) */
     MClass *t = cls_of(arg), *c, *object;
+    /* an instance of a program class, the receiver of most tests: its class, then the superclasses */
+    if (tag_of(recv) == MRBBC_OBJ) {
+      c = obj_of(recv)->cls;
+      if (c == t) {
+        rc_fput(dst, bool_value(1));
+        return;
+      }
+      if (c != NULL) {
+        object = object_cls();
+        while (c != NULL && c != t) c = c == object ? basic_object_cls() : c->super;
+        rc_fput(dst, bool_value(c != NULL));
+        return;
+      }
+    } else if (t->is_struct || t->is_data) {
+      /* a Struct or Data class has program objects for instances only: no String, Array, Integer or nil is one */
+      rc_fput(dst, bool_value(0));
+      return;
+    }
     /* a String or an Array (once builtin_cls has made its class; not of a program subclass): its ancestor classes are its
      * class, Object and BasicObject */
     c = is_str(recv) && !str_of(recv)->sub ? bcls[BC_STRING] : tag_of(recv) == MRBBC_ARY && ary_cls(recv) == NULL ? bcls[BC_ARRAY] : NULL;
@@ -21333,6 +21611,17 @@ static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) {
         round_num(ret, &argv[1], 0, &argv[1], 0);
         return;
       }
+    }
+    /* lines of a String (map(&:lines)) */
+    if (method < 0 && argc == 1 && name != NULL && strcmp(name, "lines") == 0 && tag_of(&argv[1]) == MRBBC_STR) {
+      mrbbc_send_more(ret, &argv[1], &argv[1], 0, MRBBC_X_LINES);
+      return;
+    }
+    /* chomp and chop of a String (map(&:chomp)) */
+    if (method < 0 && argc == 1 && name != NULL && tag_of(&argv[1]) == MRBBC_STR &&
+        (strcmp(name, "chomp") == 0 || strcmp(name, "chop") == 0)) {
+      mrbbc_str_chomp(ret, &argv[1], &argv[1], 0, name[2] == 'o' && name[3] == 'm' ? MRBBC_S_CHOMP : MRBBC_S_CHOP);
+      return;
     }
     /* any other builtin of no argument, as a send of a run-time name finds it */
     if (method < 0 && argc == 1 && name != NULL && mrbbc_send_zero_dyn(ret, &argv[1], sym)) return;
@@ -26777,6 +27066,13 @@ static int host_constant(MV *dst, const char *name) {
 /* A global: the program's ($name, nil until set), $0, or a standard stream. $stdin, $stdout and $stderr are the streams
  * (host_stream) until the program sets them (`$stderr = Tee.new($stderr)`): then the value it set, which is any value, as
  * mruby's are. */
+/* a global of the program whose name the lowering knows is none of the runtime's own ($stdout, $0, $/ and the others
+ * mrbbc_getglobal answers, mrb_lower.cpp's plain_global): the variable, or nil while it is unset */
+void mrbbc_getglobal_plain(MV *dst, const char *name) {
+  MIvar *g = gvar_find(name);
+  rc_fput(dst, g != NULL ? g->val : nil_value());
+}
+
 void mrbbc_getglobal(MV *dst, const char *name) {
   int fd;
   MIvar *g;
@@ -31311,11 +31607,11 @@ static void free_object(GCHdr *h) {
       break;
     case GC_REGEX:
 #if !MRBBC_NO_REGEXP
-      if (((MRegex *)p)->re != NULL) onig_free(((MRegex *)p)->re);
+      if (((MRegex *)p)->re != NULL && !((MRegex *)p)->shared) onig_free(((MRegex *)p)->re);
 #endif
       free(((MRegex *)p)->src);
       break;
-    case GC_MATCH: free(((MMatch *)p)->pos); break;
+    case GC_MATCH: free(((MMatch *)p)->pos); free(((MMatch *)p)->names); break;
     default: break;
   }
   gc_count--;
@@ -35031,10 +35327,22 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
       long idx;
       if (tag_of(recv) != MRBBC_MATCH)
         no_method(which == MRBBC_S1_MATCH_BEGIN ? "begin" : which == MRBBC_S1_MATCH_END ? "end" : "offset", recv);
-      if (tag_of(arg) != MRBBC_INT)
-        mrbbc_raise("NotImplementedError", "MatchData#begin/end/offset with a non-Integer index is not lowered yet");
       m = match_of(recv);
-      idx = (long)int_of(arg);
+      if (tag_of(arg) == MRBBC_SYM || tag_of(arg) == MRBBC_STR) {
+        /* a named group (m.begin(:name)): IndexError when the pattern has none of the name, as CRuby's */
+        const char *name;
+        size_t len;
+        match_name_of(arg, &name, &len);
+        idx = match_named_group(m, name, len);
+        if (idx < 0) {
+          snprintf(msg, sizeof msg, "undefined group name reference: %.*s", (int)(len < 40 ? len : 40), name);
+          mrbbc_raise("IndexError", msg);
+        }
+      } else {
+        if (tag_of(arg) != MRBBC_INT)
+          mrbbc_raise("NotImplementedError", "MatchData#begin/end/offset with a non-Integer index is not lowered yet");
+        idx = (long)int_of(arg);
+      }
       if (idx < 0 || idx >= m->n) {
         snprintf(msg, sizeof msg, "index %ld out of matches", idx);
         mrbbc_raise("IndexError", msg);
@@ -35183,7 +35491,7 @@ static void str_sub_core(MV *dst, const MV *recv, const MV *pat, const MV *repl,
     matched = 1;
     buf_put(&b, str_of(&roots[1])->p + last, (size_t)(beg - last));
     if (blk) {
-      rc_fput(&roots[8], new_match_shared(&roots[1], region));
+      rc_fput(&roots[8], new_match_shared(&roots[1], region, rx_of(rxv)->re));
       set_last_match(&roots[8]);
       rc_fput(&roots[5], new_str_enc(enc, str_of(&roots[1])->p + beg, end - beg));
       mrbbc_yield(&roots[6], &roots[3], &roots[4], 1);
@@ -35269,7 +35577,7 @@ static void str_scan_blk(MV *dst, const MV *recv, const MV *pat, const MV *blk) 
     matched = 1;
     beg = region->beg[0];
     end = region->end[0];
-    rc_fput(&roots[8], new_match_shared(&roots[1], region));
+    rc_fput(&roots[8], new_match_shared(&roots[1], region, rx_of(rxv)->re));
     set_last_match(&roots[8]);
     if (region->num_regs == 1) {
       rc_fput(&roots[5], new_str_enc(enc, str_of(&roots[1])->p + beg, end - beg));
@@ -35422,7 +35730,7 @@ static void str_slice_bang_pattern(MV *dst, const MV *recv, const MV *pattern, c
     region = rx_region_new();
     found = regex_search(rx_of(pattern), recv, 0, region);
     if (found >= 0) {
-      m = new_match(recv, region);
+      m = new_match(recv, region, rx_of(pattern)->re);
       if (k < 0) k = k + region->num_regs > 0 ? k + region->num_regs : region->num_regs;
       if (k < region->num_regs && region->beg[k] >= 0) {
         at = region->beg[k];
@@ -35772,20 +36080,27 @@ void mrbbc_pathname_send(MV *dst, MV *argv, long argc, const char *name) {
   mrbbc_gc_leave(&frame);
 }
 
+/* the elements a splat spreads on the stack (blocks.except(*names) of a function's blocks): 16 off a hosted target, whose
+ * stack is a microcontroller's */
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
+#define MRBBC_SPLAT_MAX 256
+#else
+#define MRBBC_SPLAT_MAX 16
+#endif
 void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int which) {
 #ifdef MRBBC_USED_SEND_MORE
   BUILTIN_USED(MRBBC_USED_SEND_MORE, "mrbbc_send_more", which);
 #endif
   char msg[160];
   long i, n;
-  MV spread[16];
+  MV spread[MRBBC_SPLAT_MAX];
   if (nargs < 0) {
     /* a splat (dig, except, slice and values_at): the arguments are the Array's elements, copied (a default proc that runs
      * may change the Array) */
     const MV *splat = &args[0];
     if (tag_of(splat) != MRBBC_ARY) mrbbc_raise("NotImplementedError", "a splat of this kind is not lowered yet");
     nargs = ary_of(splat)->len;
-    if (nargs > 16) mrbbc_raise("NotImplementedError", "a splat of more than 16 arguments is not lowered yet");
+    if (nargs > MRBBC_SPLAT_MAX) mrbbc_raise("NotImplementedError", "a splat of this many arguments is not lowered yet");
     for (i = 0; i < nargs; i++) rc_push_item(&spread[i], ary_of(splat)->items[i]);  /* (an unregistered C array: counted, as a default proc may change the Array) */
     args = spread;
   }

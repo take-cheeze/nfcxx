@@ -4110,6 +4110,65 @@ of `RPG2k#initialize`. A constant of a `class << x` body is `Outer::<<::NAME` an
 `--static-const-report` counts the reads by outcome and lists the
 names that stay lookups. Not valid where a read before an `include` or a definition in a method must raise.
 
+CORE_CONSTS (on with closed constants, `--no-core-consts` turns it off): the classes and modules of the core layer
+(`Array`, `String`, `Hash`, `Integer`, `Float`, `Symbol`, `Object`, `Kernel`, `Comparable`, `StandardError` and the like)
+exist before the program's first instruction and stay the objects they are, so a read of one is the same global read once
+at the start, without a `--closed-native` file. It applies where the resolution is sure the name is the core's: no
+definition of the name in a scope the read sees, or a top-level `class`/`module` that reopens it. A name the program
+assigns in any scope (`Array = x`, `M::String = y`) is left to the lookup, and so is a read the resolution only knows by
+its last name. Only the class itself is taken to exist at the start: `Object::Item` and `String::LIMIT` may be the
+program's own, defined later, so a member read through a core constant keeps its rule (the member rule above is for
+`--closed-native`'s names). In `scripts/pathb-ssa-build`, 295 of 373 reads that stayed lookups became globals.
+
+CORE_FIRST (`--no-core-first` turns it off): a send with an explicit receiver of a name the program defines looks the
+method up before the builtin runs, so one `def size` anywhere made every `x.size` a lookup. Where no definition of the
+name can be on a core value's chain, the lowered code tests the receiver's kind byte first: an Array, String, Hash or
+closure takes the arm lowered as if the program defined no such method (the builtin, inline where it has an inline
+form), and any other receiver the lookup as before. The names are `size`, `length`, `empty?`, `first`, `last` (no
+argument), `include?`, `key?` (one), `push` and `call`, without a block, keywords or a splat. Every definition of the name
+must be an instance method of a program class whose chain is known and has no core class but Object, a method of a module
+while the program never calls `include`, or a member of a `Struct.new` class. A top-level def is Object's and refuses, as
+do an alias of the name, a native of it, a run-time definition, another object's singleton method, and a program that
+`direct_static_prepare` disables (prepend, extend, refinements, eval, method removal). The rule stays off a send whose
+arguments another rule keeps out of their registers (a literal Array left virtual for the callee, an escape or stack
+site with arguments). `tests/mrbbc/lower/core_first.rb` has the static path and
+`core_first_shadow.rb` a subclass of Array, a reopened String, a module included in Hash and a top-level def.
+
+TOP_DIRECT (`--no-top-direct` turns it off): a self call of a top-level def binds direct, as a class's own methods do
+under `direct_static_prepare`. A top-level def is Object's, so a lookup from any self finds whatever precedes Object on
+that self's chain first, and the rule holds when nothing can: the name has that one definition in the whole program (no
+class, module, singleton or block defines it, no accessor or Struct member, alias, run-time definition or native has
+it), it is no builtin's name (no core class's method answers it for a core self), no class descends from BasicObject
+alone, every class's chain is known, and the proof of `direct_static_prepare` holds. The caller is a method or a
+method's block. The top-level code's own calls keep their lookup, since a def may not have run yet while the program
+loads; a method is taken to run after the defs have (as a constant read in a method is). `tests/mrbbc/lower/top_direct.rb`
+has the static path, `top_direct_shadow.rb` a class and a module singleton with the name, and
+`top_direct_basic_object.rb` a class under BasicObject.
+
+CALL_INLINE takes two more forms in a callee, which the helpers of s-expression code are made of: ISA_INLINE's pair (the
+core constant and the `is_a?` or `kind_of?` after it; the test is inline and any other receiver calls the runtime, with
+the site's unwind check), and the returns of nil, true, false and self (`return nil unless ...`).
+
+ISA_INLINE (`--no-isa-inline` turns it off): `x.is_a?(Array)`, `x.kind_of?(String)` and `x.is_a?(Hash)`, where the
+argument is the `GETCONST` just before the send and resolves to the core class (no definition of the name the read could
+see), in a closed program with a word layout as wide as a pointer. The lowered code reads the receiver's word and, for a
+heap value, its kind byte: an Array, String or Hash is of the class when its kind is the class's (an instance of a
+program subclass has the kind too), and a small Integer is of none. Every other receiver calls `mrbbc_reflect` as
+before, since an instance may be a `BasicObject` or need the full answer. The test sits in the branch of the send that is
+the builtin's: a program `is_a?` or `kind_of?` is found by the lookup before it. `tests/mrbbc/lower/isa_inline.rb` has the
+receivers and `isa_inline_shadow.rb` the programs that break each assumption (a constant of the name in a module, a
+class with its own `is_a?`, a reopened core class). An instance of a program class is of none of the three, which the
+test also decides inline while no class sits under BasicObject alone (such an instance has no `is_a?`, and
+`isa_inline_basic_object.rb` checks that the runtime still raises for it). The same test serves the class's `===`
+(`when Array`): the receiver is the `GETCONST` and the argument the `MOVE` between it and the send, the answer goes to
+the receiver's register, and a program object is always decided (a class's `===` is Module's, which every object can be
+the argument of). A program that defines `===` looks it up first (`when_core_class.rb`, `when_core_class_own.rb`).
+
+A block's frame (and the top level's) is entered inline in a word layout with `--no-enter-inline` off, as a method's is:
+one store of nil per register and the record's fields, where `mrbbc_gc_enter` was called at every yield. A block with
+only required parameters (at most eight) also binds in place when the yield gives as many arguments, which is
+`mrbbc_bind`'s first case; any other count calls it (`tests/mrbbc/lower/block_bind_inline.rb`).
+
 ### Super
 
 `SUPER a b` (`super` in a method): R[a] = the method of the superclass of the class the current method is defined in,

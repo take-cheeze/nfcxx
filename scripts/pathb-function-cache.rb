@@ -262,6 +262,297 @@ module PathbCachedEmission
   end
 end
 
+# The assembly cache's SSA side (the keys are MonomirAsmCache's, scripts/monomir-function-cache.rb). The translator
+# leaves asm-keys beside the IR: the functions it lowered, with their keys, and the ones it left out because an entry
+# holds. After QBE the module's assembly is cut at QBE's `end function` and `end data` comments: each lowered function
+# is stored, and the text of each restored one is appended.
+#
+# An entry lists no other function's key: the text depends on a callee only through the translator's rewrites (which
+# are in the function's own key) and the exception tables' analysis (functions with tables are not stored).
+#
+# An entry is one function's text with what only it brings: the string and byte literals and the address cells it
+# refers to (named by their content or their target, so two copies are the same) and its floating point constants.
+# QBE's labels are numbered through the module, so they are renamed by the key. Every other symbol the text names is a
+# weak or global one that the module defines again in each build (a static, another function) or a library's. A
+# function that names a local symbol of any other kind is not stored.
+class PathbAsmCache
+  TOKEN = /[A-Za-z_.$][\w.$]*/
+  COPIED = /\A(?:strlit_|bytelit_|pathb_got\.)/
+  Entry = Struct.new(:weak, :deps, :refs, :data, :text)
+
+  def self.open
+    tmp = ENV["NFCXX_ASM_CACHE"]
+    return nil if tmp.to_s.empty?
+
+    lines = File.readlines(File.join(tmp, "asm-keys"), chomp: true)
+    new(tmp, lines.shift, lines)
+  rescue SystemCallError
+    nil
+  end
+
+  def initialize(tmp, dir, lines)
+    @tmp = tmp
+    @dir = dir
+    @keys = {}      # the assembly's name of a function => its key
+    @names = {}     # the assembly's name => the IR's
+    @lowered = []       # the functions the translator lowered
+    @defined = []       # the statics it wrote
+    @restored = {}      # a function's name in the assembly => its entry
+    @restored_data = {} # a static's => its entry
+    @stable = {}        # the statics and fixed globals: every module of the version defines them
+    lines.each do |line|
+      state, key, = line.split(" ", 3)
+      @stable[key.gsub("$", "_x24_")] = true if state == "S"
+    end
+    lines.each do |line|
+      state, key, name = line.split(" ", 3)
+      next if state == "S"
+
+      sym = name.gsub("$", "_x24_")
+      @keys[sym] = key
+      @names[sym] = name
+      case state
+      when "R"
+        entry = read(key) or raise Fail, "the assembly cache lost the entry of #{name}"
+        (@stable[sym] ? @restored_data : @restored)[sym] = entry
+      when "D" then @defined << sym
+      else @lowered << sym
+      end
+    end
+  end
+
+  def restored?
+    !(@restored.empty? && @restored_data.empty?)
+  end
+
+  # The names (the IR's) that the restored text refers to: what of them the module defines is kept by the prune.
+  def roots
+    (@restored.each_value.flat_map(&:refs) + @restored_data.each_value.flat_map(&:refs)).uniq
+  end
+
+  # The module's own assembly (QBE's) and its tail (the weak marks and helpers): the entries of the lowered functions
+  # are written, and the text to append for the restored ones is the result.
+  def finish(qbe_asm, tail, helper)
+    functions, data, weak, tail_labels = cut(qbe_asm, tail)
+    out = +""
+    seen = data.dup
+    need_check = false
+    @restored.each do |sym, entry|
+      raise Fail, "the assembly cache restores #{sym}, which the module defines" if functions.key?(sym)
+
+      out << entry.text << "\n\n"
+      out << ".weak #{sym}\n" if entry.weak
+      entry.data.each do |label, text|
+        next if seen.key?(label)
+
+        seen[label] = true
+        out << text << "\n\n"
+      end
+      need_check ||= entry.text.include?("pathb_check")
+    end
+    @restored_data.each do |sym, entry|
+      raise Fail, "the assembly cache restores #{sym}, which the module defines" if data.key?(sym)
+
+      out << entry.text << "\n\n"
+      out << ".weak #{sym}\n" if entry.weak
+      entry.data.each do |label, text|
+        next if seen.key?(label)
+
+        seen[label] = true
+        out << text << "\n\n"
+      end
+    end
+    out << helper.call if need_check && !tail_labels.key?("pathb_check")
+    File.write(File.join(@tmp, "asm-done"), "#{@restored.size + @restored_data.size}\n")
+    log = ENV["NFCXX_CACHE_LOG"]
+    unless log.to_s.empty?
+      File.open(log, "a") do |f|
+        f.puts "mrustc-asm-emit restored=#{@restored.size} stored=#{@stored} statics=#{@restored_data.size}"
+        (@skipped || []).each { |line| f.puts "mrustc-asm-skip #{line}" }
+      end
+    end
+    out
+  end
+
+  # The entries of a whole assembly file that another program wrote (the compiled helper, which has no hooks):
+  # scripts/pathb-asm-store.rb. The module's tail starts at the stack note, QBE's last line.
+  def store_file(asm)
+    at = asm.index("\n.section .note.GNU-stack")
+    return false unless at && !restored?
+
+    at = asm.index("\n", at + 1) || asm.size
+    cut(asm[0...at], asm[at..] || "")
+    true
+  end
+
+  # The names (the IR's) of the lowered functions that have an entry now.
+  def stored_names
+    @lowered.select { |sym| File.file?(File.join(@dir, @keys[sym])) }.map { |sym| @names[sym] }
+  end
+
+  private
+
+  # QBE's assembly cut into its definitions, and the lowered functions stored.
+  def cut(qbe_asm, tail)
+    functions = {}
+    data = {}
+    floats = {}
+    qbe_asm.split("\n\n").each do |block|
+      if block.match?(%r{^/\* end function \S+ \*/\z})
+        # (the label, not the comment's name: QBE escapes a `$` in the label only)
+        # (and in one spelling: a `$` of a hashed name is `_x24_` in some of QBE's lines and itself in others, which
+        # the driver makes the same at the end)
+        m = block.match(/^([^\s":]+):$/)
+        functions[m[1].gsub("$", "_x24_")] = block if m
+      elsif block.end_with?("/* end data */")
+        block.scan(/^"?([^\s":]+)"?:$/) { |label,| data[label.gsub("$", "_x24_")] = block }
+      elsif (m = block.match(/^(\.Lfp\d+):$/))
+        floats[m[1]] = block.sub(%r{\A/\* floating point constants \*/\n}, "")
+      end
+    end
+    weak = tail.scan(/^\.weak (\S+)$/).flatten.to_h { |n| [n.gsub("$", "_x24_"), true] }
+    tail_labels = tail.scan(/^([A-Za-z_.$][\w.$]*):$/).flatten.to_h { |n| [n, true] }
+    store(functions, data, floats, weak, tail_labels)
+    [functions, data, weak, tail_labels]
+  end
+
+  def store(functions, data, floats, weak, tail_labels)
+    @stored = 0
+    @skipped = []
+    plans = {}
+    @lowered.each do |sym|
+      text = functions[sym]
+      unless text && text.match?(/\A\.text\n\.balign \d+\n(?:\.globl \S+\n)?\S+:\n/)
+        @skipped << "#{@names[sym]}: #{text ? 'section' : 'not emitted'}"
+        next
+      end
+
+      # Exception tables are the one place the emitter reads a fact of another function's body (which callees let no
+      # exception out, QBE's ehnothrow), and their labels are outside the function's text: such a function is not
+      # stored. The Rust route writes none (a panic is not an unwind through tables).
+      if text.match?(/\.cfi_(?:personality|lsda)|gcc_except_table/)
+        @skipped << "#{@names[sym]}: exception tables"
+        next
+      end
+      plan, why = plan_for(sym, text, functions, data, floats, tail_labels, nil)
+      plans[sym] = plan if plan
+      @skipped << "#{@names[sym]}: #{why}" unless plan
+    end
+    # A static: its block, with the pieces of its initializer (the data named after it).
+    @defined.each do |sym|
+      text = data[sym]
+      unless text && text.start_with?(".data\n", ".bss\n")
+        @skipped << "#{@names[sym]}: #{text ? 'section' : 'not emitted'}"
+        next
+      end
+      plan, why = plan_for(sym, text, functions, data, floats, tail_labels, "#{sym}_")
+      plans[sym] = plan if plan
+      @skipped << "#{@names[sym]}: #{why}" unless plan
+    end
+    FileUtils.mkdir_p(@dir)
+    plans.each do |sym, plan|
+      # A function it names is one the translator writes in every module of the version: lowered or restored (a key)
+      # or fixed. The 128-bit helpers, written only when a user of one is lowered, have no key.
+      missing = plan[:calls].find { |callee| !@keys[callee] }
+      if missing || !@keys[sym]
+        @skipped << "#{@names[sym]}: names #{missing}, which has no key"
+        next
+      end
+      deps = {}
+
+      path = File.join(@dir, @keys[sym])
+      next if File.file?(path)
+
+      tag = @keys[sym][0, 16]
+      rename = ->(s) { s.gsub(/\.L(bb|fp)(\d+)/) { ".L#{$1}_#{tag}_#{$2}" } }
+      blocks = plan[:data].map { |label, text| [label, text] }
+      plan[:floats].each { |label| blocks << [rename.call(label), rename.call(floats[label])] }
+      body = +"deps"
+      deps.each { |dep, key| body << " #{@names[dep] || dep.gsub('_x24_', '$')}=#{key}" unless dep == sym }
+      body << "\n" << (weak[sym] ? "weak" : "strong") << "\n"
+      body << "refs " << plan[:refs].map { |r| r.gsub("_x24_", "$") }.join(" ") << "\n"
+      body << blocks.size.to_s << "\n"
+      blocks.each { |label, text| body << "#{label} #{text.bytesize}\n" << text }
+      body << rename.call(functions[sym] || data[sym])
+      Tempfile.create(".asm", @dir) do |file|
+        file.binmode
+        file.write(Digest::SHA256.hexdigest(body), "\n", body)
+        file.close
+        File.rename(file.path, path)
+      end
+      @stored += 1
+    end
+    File.write(File.join(@dir, "ok"), "") unless File.file?(File.join(@dir, "ok"))
+  rescue SystemCallError
+    nil
+  end
+
+  # What the text of a definition names: the data to copy into its entry, the functions and stable globals it refers
+  # to. [plan] or [nil, why it is not stored]. own: the prefix of the local data that is the definition's own.
+  def plan_for(sym, text, functions, data, floats, tail_labels, own)
+    plan = { calls: [], refs: [], data: {}, floats: [] }
+    work = text.scan(TOKEN).uniq
+    seen = {}
+    until work.empty?
+      t = work.pop.gsub("$", "_x24_")
+      next if seen[t] || t == sym
+
+      seen[t] = true
+      if t.start_with?(".L")
+        if floats.key?(t) then plan[:floats] << t
+        elsif !t.match?(/\A\.Lbb\d+\z/) then return [nil, "label #{t}"]
+        end
+      elsif data.key?(t)
+        if t.match?(COPIED) || (own && t.start_with?(own) && !@stable[t])
+          plan[:data][t] = data[t]
+          work.concat(data[t].scan(TOKEN))
+        elsif @stable[t]
+          plan[:refs] << t
+        else
+          return [nil, "data #{t}"]
+        end
+      elsif functions.key?(t) || @restored.key?(t)
+        plan[:calls] << t
+        plan[:refs] << t
+      elsif @stable[t] || @keys[t]
+        # (a static or a function of the module that this assembly does not hold: of another part of a build in parts)
+        plan[:refs] << t
+      elsif tail_labels.key?(t) && t != "pathb_check"
+        return [nil, "helper #{t}"]
+      end
+    end
+    [plan]
+  end
+
+  def read(key)
+    path = File.join(@dir, key)
+    body = $nfcxx_asm_entries && $nfcxx_asm_entries[path]
+    unless body
+      checksum, body = File.binread(path).split("\n", 2)
+      return nil unless body && checksum == Digest::SHA256.hexdigest(body)
+    end
+
+    deps_line, weak, refs_line, count, rest = body.split("\n", 5)
+    return nil unless deps_line.start_with?("deps") && refs_line.start_with?("refs") && rest
+
+    deps = deps_line.split.drop(1).to_h do |dep|
+      name, k = dep.split("=", 2)
+      [name.gsub("$", "_x24_"), k]
+    end
+    data = {}
+    Integer(count).times do
+      head, rest = rest.split("\n", 2)
+      label, size = head.split(" ", 2)
+      size = Integer(size)
+      data[label] = rest.byteslice(0, size)
+      rest = rest.byteslice(size..)
+    end
+    Entry.new(weak == "weak", deps, refs_line.split.drop(1), data, rest.force_encoding("UTF-8"))
+  rescue SystemCallError, ArgumentError, NoMethodError
+    nil
+  end
+end
+
 # Extend only the Ruby driver's top-level receiver. The standalone mrbbc
 # build compiles that driver without loading this optional Ruby library.
 module PathbIncrementalBuild
@@ -277,6 +568,73 @@ module PathbIncrementalBuild
     return [form] if head(form) == "ssa-function" && @function_cache&.hit?(form)
 
     super
+  end
+
+  # The assembly cache: what the restored functions refer to stays in the module (a static only they use would be
+  # pruned, and the copy in the assembly would be missing).
+  def live_names(forms)
+    live = super
+    cache = asm_cache
+    return live unless cache&.restored?
+
+    defs = {}
+    forms.each { |f| defs[f[1].raw.delete('"')] = f if %w[function global data].include?(head(f)) && f[1].is_a?(Str) }
+    work = cache.roots.select { |n| defs.key?(n) && !live.key?(n) }
+    work.each { |n| live[n] = true }
+    until work.empty?
+      refs = {}
+      collect_symbol_refs(defs[work.pop], refs)
+      refs.each_key do |r|
+        n = r.delete('"')
+        next if live.key?(n) || !defs.key?(n)
+
+        live[n] = true
+        work << n
+      end
+    end
+    live
+  end
+
+  # Opened once a build, at the first use. A build that cannot append the text (an option the cache is refused for)
+  # stops if the translator restored anything: those functions are in no other place.
+  def asm_cache
+    return @asm_cache if @asm_cache_opened
+
+    @asm_cache_opened = true
+    return @asm_cache = nil if ENV["NFCXX_ASM_CACHE"].to_s.empty?
+
+    begin
+      @asm_cache = asm_cache_usable? ? PathbAsmCache.open : nil
+    rescue Fail => e
+      error_exit(e.message)
+    end
+    error_exit("the translator restored functions from the assembly cache, which this build cannot append") if !@asm_cache && asm_cache_restores?
+    @asm_cache
+  end
+
+  def asm_cache_usable?
+    RUBY_PLATFORM.include?("linux") && qbe_target == "amd64_sysv" && ENV["NFCXX_SSA_CHUNK_MB"].to_s.empty? &&
+      ($qbe_flags.empty? || $qbe_flags == ["-V"]) &&
+      !(Qbe.safe || Qbe.asan || Qbe.prof || Qbe.debug_lines || Qbe.aarch64 || Qbe.ptr32 || Qbe.darwin || Qbe.cxx || Qbe.pic)
+  end
+
+  def asm_cache_restores?
+    File.foreach(File.join(ENV["NFCXX_ASM_CACHE"], "asm-keys")).any? { |l| l.start_with?("R ") }   # (functions and statics)
+  rescue SystemCallError
+    false
+  end
+
+  def marker_asm(il, target, qbe_asm)
+    tail = super
+    cache = asm_cache
+    return tail unless cache
+
+    @asm_cache = nil
+    begin
+      tail + cache.finish(qbe_asm, tail, -> { asm_helper("check", target).join("\n") + "\n" })
+    rescue Fail => e
+      error_exit(e.message)
+    end
   end
 
   def convert(forms, live, file)

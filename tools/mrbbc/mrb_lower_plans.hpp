@@ -553,7 +553,8 @@ std::size_t slot_values(const Ctx &c) {
 // RT_DIRECT: mrbbc_frame_link of the frame's n values in place (ENTER_INLINE). The record (MrbbcGCFrame, whose layout mrbrt.c
 // checks) is a pointer-sized word a field: prev (the runtime's gc_top), base, n, pin, alias_owner (the owner a lookup left,
 // which it takes), own, clo, error and saved_error; gc_top becomes the record.
-std::string frame_link_ir(Ctx &c, unsigned long n) {
+// take_alias false is mrbbc_gc_enter's record (a block's frame): no alias owner, and the pending one left as it is.
+std::string frame_link_ir(Ctx &c, unsigned long n, bool take_alias = true) {
   std::ostringstream o;
   const long P = g_pointer_bytes;
   auto field = [&](int k) {
@@ -563,7 +564,8 @@ std::string frame_link_ir(Ctx &c, unsigned long n) {
   };
   const std::string tp = "@\"mrbbc_rt_gc_top\"", ap = "@\"mrbbc_rt_alias_owner\"", top = c.fresh(), ao = c.fresh();
   o << "    (let " << top << " (ptr unsigned_char) (load (ptr unsigned_char) " << tp << "))\n";
-  o << "    (let " << ao << " (ptr unsigned_char) (load (ptr unsigned_char) " << ap << "))\n";
+  if (take_alias) o << "    (let " << ao << " (ptr unsigned_char) (load (ptr unsigned_char) " << ap << "))\n";
+
   const std::string f0 = c.fresh(), f1 = c.fresh(), f4 = c.fresh();
   o << "    (let " << f0 << " (ptr (ptr unsigned_char)) (offset $\"gcf\" 0))\n";
   o << "    (store (ptr unsigned_char) " << f0 << " " << top << ")\n";
@@ -573,13 +575,18 @@ std::string frame_link_ir(Ctx &c, unsigned long n) {
   o << "    (store long " << f2 << " (const long " << n << "))\n";
   const std::string f3 = field(3);
   o << "    (store long " << f3 << " (const long 0))\n";
-  o << "    (let " << f4 << " (ptr (ptr unsigned_char)) (offset $\"gcf\" " << 4 * P << "))\n";
-  o << "    (store (ptr unsigned_char) " << f4 << " " << ao << ")\n";
+  if (take_alias) {
+    o << "    (let " << f4 << " (ptr (ptr unsigned_char)) (offset $\"gcf\" " << 4 * P << "))\n";
+    o << "    (store (ptr unsigned_char) " << f4 << " " << ao << ")\n";
+  } else {
+    const std::string z = field(4);
+    o << "    (store long " << z << " (const long 0))\n";
+  }
   for (int k = 5; k < gc_frame_words(); ++k) {  // with source positions, pos_file and pos_line too
     const std::string fk = field(k);
     o << "    (store long " << fk << " (const long 0))\n";
   }
-  o << "    (store long " << ap << " (const long 0))\n";
+  if (take_alias) o << "    (store long " << ap << " (const long 0))\n";
   o << "    (store (ptr unsigned_char) " << tp << " $\"gcf\")\n";
   return o.str();
 }
@@ -700,6 +707,19 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
             << "  (let " << c.enter_given << " long (call long &\"mrbbc_bind\" " << r1 << " %1 %3 %4 (const long "
             << c.enter_shape << ")))\n";
       }
+    }
+  } else if (g_enter_inline && g_rt_direct && word_layout() && region_data.empty() && frame_regs + slot_values(c) <= kEnterInlineMax) {
+    // mrbbc_gc_enter in place, as ENTER_INLINE does a method's: a block runs it at every yield. Each register is one store
+    // of nil's word, then the record.
+    const std::size_t n = frame_regs + slot_values(c);
+    for (std::size_t i = 0; i < n; ++i) {
+      const std::string dp = c.fresh();
+      out << "  (let " << dp << " (ptr " << wty() << ") (offset $\"frame\" " << i * g_value_bytes << "))\n";
+      out << "  (store " << wty() << " " << dp << " " << wconst(word_of_tag(kTagNil)) << ")\n";
+    }
+    out << frame_link_ir(c, n, false);
+    if (errors) {
+      out << "  (eval (call void &\"mrbbc_error_roots\" $\"gcf\" $\"rerr\" $\"" << saved_error << "\"))\n";
     }
   } else {
     out << "  (eval (call void &\"mrbbc_gc_enter\" $\"gcf\" $\"frame\" (const long " << frame_regs + slot_values(c) << ")))\n";

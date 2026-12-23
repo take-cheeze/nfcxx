@@ -430,6 +430,16 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       }
     }
     if (!lit_skip && !sh.reflect_sites.empty()) emit_reflect_site(c, sh, irep, in);
+    c.isa_pc = SIZE_MAX;
+    if (!lit_skip && idx > 0) {
+      const int kind = isa_core_kind(sh, irep, insns, landing, idx);
+      if (kind != 0) c.isa_pc = in.pc, c.isa_kind = kind;
+    }
+    c.eqq_pc = SIZE_MAX;
+    if (!lit_skip && idx > 1) {
+      const int kind = eqq_core_kind(sh, irep, insns, landing, idx);
+      if (kind != 0) c.eqq_pc = in.pc, c.eqq_kind = kind;
+    }
     // FREEZE_FOLD: a send the facts decide is its bool (freeze_fold_answer); a register that is an unboxed local keeps its send
     const int fold = !lit_skip && idx >= def_run_end && elided_pc != in.pc && fused_pc != in.pc
                          ? freeze_fold_answer(sh, irep, in, tyf[idx]) : -1;
@@ -3234,7 +3244,9 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
             name != "$LOAD_PATH" && name != "$:" && name != "$LOADED_FEATURES" && name != "$\"" && name != "$/" &&
             name != "$-0")
           throw Refused("refused: global '" + name + "' is not lowered yet (pc " + std::to_string(in.pc) + ")");
-        c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getglobal") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, name) + "))");
+        // a name that is none of the runtime's own globals reads its variable with none of their tests
+        c.line("(eval (call void &\"" + sym_str_fn(plain_global(name) && name != "$DEBUG" ? "mrbbc_getglobal_plain" : "mrbbc_getglobal") +
+               "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, name) + "))");
         break;
       }
       case mrb::OP_SETGV: {
@@ -4125,6 +4137,26 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     } else if (method && !c.heap && !pr.noblock) {
       c.enter_given = c.given;
       c.enter_shape = shape;
+    } else if (!method && g_enter_inline && word_layout() && !g_rc_counts && !g_rc_heap && kwop == "(const long 0)" &&
+               ((shape >> 6) & 0x3fffUL) == 0 && req <= 8) {
+      // mrbbc_bind's common case in place (as ENTER_INLINE binds a method): a block with only required parameters that
+      // is given as many copies them; any other count (an Array to spread, a short yield) calls the runtime
+      const std::string same = c.fresh(), full = c.fresh();
+      c.line("(let " + c.given + " long (const long 0))");
+      c.line("(let " + same + " bool (eq long %2 (const long " + std::to_string(req) + ")))");
+      c.line("(if " + same + " (then");
+      for (unsigned i = 1; i <= static_cast<unsigned>(req); ++i) {
+        const std::string sp = c.fresh();
+        // (a word's load and store: the C emitter has no copy statement inside a branch)
+        c.line("  (let " + sp + " (ptr unsigned_char) (offset %1 " + num(static_cast<long>(i) * kV()) + "))");
+        const std::string w = load_word(c, sp), dp = c.fresh();
+        c.line("  (let " + dp + " (ptr " + wty() + ") (offset " + c.reg(i) + " 0))");
+        c.line("  (store " + wty() + " " + dp + " " + w + ")");
+      }
+      c.line(") (else");
+      c.line("  (let " + full + " long (call long &\"mrbbc_bind\" " + c.reg(1) + " %1 %2 " + kwop + " (const long " +
+             std::to_string(shape) + ")))");
+      c.line("  (set " + c.given + " " + full + ")))");
     } else {
       c.line("(let " + c.given + " long (call long &\"mrbbc_bind\" " + c.reg(1) + " %1 " + (method ? "%3" : "%2") + " " +
              kwop + " (const long " + std::to_string(shape) + ")))");

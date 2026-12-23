@@ -1,0 +1,1 @@
+mrbbc binds a call of a top-level def directly when the name has no other definition and is no builtin's (`--no-top-direct` turns it off), and inlines small callees that test `is_a?` of a core class or return nil, true, false or self.

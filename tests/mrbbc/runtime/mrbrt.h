@@ -469,6 +469,7 @@ void mrbbc_call_block(MV *ret, const MV *blk, MV *argv, long argc);
 /* Borrow argv for the lifetime of mrbbc_run. ARGV is made lazily and remains a GC root. */
 void mrbbc_set_args(int argc, char **argv);
 void mrbbc_getglobal(MV *dst, const char *name);
+void mrbbc_getglobal_plain(MV *dst, const char *name);
 /* argv[0].name(argv[1..argc]) for the host's objects: the standard streams' write, print, puts, << and flush (through
  * stdio, or libuv with MRBBC_LIBUV=1), and the optional hosted adapter's File, Dir and IO calls and $stdin.read
  * (MRBBC_LIBUV=1; without it they raise NotImplementedError, never silently use libc file I/O). */
@@ -939,6 +940,7 @@ void mrbbc_setconst_i(const MV *target, int name, const MV *val);
 void mrbbc_setmcnst_i(const MV *target, int name, const MV *val);
 void mrbbc_def_in_mode_i(const MV *cls, int name, int id, long min, long max, int flags, const MV *mode);
 void mrbbc_getglobal_i(MV *dst, int name);
+void mrbbc_getglobal_plain_i(MV *dst, int name);
 /* Intern an owned copy of a String name; NUL-bearing names are explicitly refused. */
 void mrbbc_intern(MV *dst, const MV *string);
 

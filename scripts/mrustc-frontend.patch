@@ -1,0 +1,186 @@
+diff --git a/src/rc_string.cpp b/src/rc_string.cpp
+index 11705b54..ebdddb44 100644
+--- a/src/rc_string.cpp
++++ b/src/rc_string.cpp
+@@ -8,2 +8,4 @@
+ #include <rc_string.hpp>
++#include <climits>
++#include <algorithm>
+ #include <cstring>
+@@ -114,2 +116,17 @@ namespace {
+     public:
++        /// Where the most recent insertion landed: its block, and the entries on either side of that block
++        struct Inserted {
++            RcString*   block_first;
++            size_t  block_len;
++            const RcString* before_block;
++            const RcString* after_block;
++        };
++        Inserted    last_insert;
++        size_t size() const {
++            size_t rv = 0;
++            for(const auto& b : blocks)
++                rv += b.ents.size();
++            return rv;
++        }
++
+         TieredSet()
+@@ -125,2 +142,3 @@ namespace {
+                 blocks.front().ents.push_back(RcString(sv));
++                last_insert = Inserted { blocks.front().ents.data(), 1, nullptr, nullptr };
+                 return ::std::make_pair(&blocks.front().ents.front(), true);
+@@ -211,4 +229,7 @@ namespace {
+                     new_block->ents.push_back(rv);
+-                    slot = new_block->ents.insert(new_block->ents.end(), slot, block->ents.end()) - 1;
++                    auto ofs = new_block->ents.size() - 1;
++                    new_block->ents.insert(new_block->ents.end(), slot, block->ents.end());
++                    slot = new_block->ents.begin() + ofs;
+                     block->ents.resize(split_point);
++                    block = new_block;
+                 }
+@@ -224,2 +245,7 @@ namespace {
+             }
++            last_insert = Inserted {
++                block->ents.data(), block->ents.size(),
++                block != blocks.begin() ? &(block - 1)->ents.back() : nullptr,
++                block + 1 != blocks.end() ? &(block + 1)->ents.front() : nullptr
++                };
+ 
+@@ -263,7 +289,32 @@ RcString RcString::new_interned(const char* s, size_t len)
+     auto ret = RcString_interned_strings->lookup_or_add(StringView { s, len });
+-    // Set interned and invalidate the cache if an insert happened
++    // Give a new string an ordering value between its neighbours'. Renumbering every string for
++    // each new identifier would make a compile linear in the size of the loaded libraries.
+     if(ret.second)
+     {
+-        ret.first->m_ptr->ordering = 1;
+-        RcString_interned_ordering_valid = false;
++        const auto& ins = RcString_interned_strings->last_insert;
++        auto* slot = const_cast<RcString*>(ret.first);
++        const auto* block_end = ins.block_first + ins.block_len;
++        assert(ins.block_first <= slot && slot < block_end);
++        const unsigned block_lo = ins.before_block ? ins.before_block->m_ptr->ordering : 0;
++        const unsigned block_hi = ins.after_block ? ins.after_block->m_ptr->ordering : UINT_MAX;
++        const unsigned lo = slot != ins.block_first ? slot[-1].m_ptr->ordering : block_lo;
++        const unsigned hi = slot + 1 != block_end ? slot[1].m_ptr->ordering : block_hi;
++        if( !RcString_interned_ordering_valid ) {
++            // Everything is renumbered before the next comparison
++            slot->m_ptr->ordering = 1;
++        }
++        else if( hi - lo >= 2 ) {
++            slot->m_ptr->ordering = lo + (hi - lo) / 2;
++        }
++        else if( block_hi - block_lo > ins.block_len ) {
++            // No room between the neighbours: spread this block's strings over the block's range
++            const unsigned step = (block_hi - block_lo) / (ins.block_len + 1);
++            unsigned v = block_lo;
++            for(auto* e = ins.block_first; e != block_end; ++e)
++                e->m_ptr->ordering = (v += step);
++        }
++        else {
++            slot->m_ptr->ordering = 1;
++            RcString_interned_ordering_valid = false;
++        }
+     }
+@@ -277,7 +328,8 @@ Ordering RcString::ord_interned(const RcString& s) const
+     {
+-        // Populate cache
+-        unsigned i = 1;
++        // Populate cache, leaving room between the values for later strings
+         assert(RcString_interned_strings);
++        const unsigned step = std::max<size_t>(1, (UINT_MAX - 1) / (RcString_interned_strings->size() + 1));
++        unsigned i = 0;
+         for(auto& e : *RcString_interned_strings)
+-            e.m_ptr->ordering = i++;
++            e.m_ptr->ordering = (i += step);
+         RcString_interned_ordering_valid = true;
+diff --git a/src/trans/enumerate.cpp b/src/trans/enumerate.cpp
+index 9dd1931f..c4f64dc9 100644
+--- a/src/trans/enumerate.cpp
++++ b/src/trans/enumerate.cpp
+@@ -24,2 +24,40 @@
+ 
++namespace {
++    typedef ::std::vector<::std::pair<std::string, std::pair<HIR::SimplePath,const HIR::Function*>>>    LinkFunctionList;
++    void list_link_functions_in(const HIR::Module& mod, HIR::ItemPath mod_path, LinkFunctionList& out)
++    {
++        for(const auto& vi : mod.m_value_items)
++        {
++            if( const auto* ip = vi.second.ent.opt_Function() )
++            {
++                const auto& i = **ip;
++                if( i.m_code.m_mir && i.m_linkage.name != "" )
++                {
++                    out.push_back(std::make_pair( i.m_linkage.name, std::make_pair((mod_path + vi.first).get_simple_path(), &i) ));
++                }
++            }
++        }
++
++        for(const auto& ti : mod.m_mod_items)
++        {
++            if( const auto* ip = ti.second.ent.opt_Module() )
++            {
++                list_link_functions_in(**ip, mod_path + ti.first, out);
++            }
++        }
++    }
++    // The link functions of each loaded library crate, in the order the walk above finds them
++    ::std::map<const HIR::Crate*, LinkFunctionList>    g_ext_link_functions;
++}
++// Finding the link functions of a crate visits every module of it. A loaded library crate does not
++// change, so its list is made once (ahead of the first enumeration, when a caller asks for that)
++void Trans_Enumerate_PrepareExternCrate(const RcString& name, const ::HIR::Crate& ext_crate)
++{
++    auto r = g_ext_link_functions.insert(std::make_pair(&ext_crate, LinkFunctionList()));
++    if( r.second )
++    {
++        list_link_functions_in(ext_crate.m_root_module, HIR::ItemPath(name), r.first->second);
++    }
++}
++
+ namespace {
+@@ -69,27 +107,14 @@ namespace {
+         {
+-            enumerate_link_functions_in(crate.m_root_module, HIR::ItemPath(crate.m_crate_name));
+-            for(const auto& e_crate : crate.m_ext_crates)
++            LinkFunctionList    local;
++            list_link_functions_in(crate.m_root_module, HIR::ItemPath(crate.m_crate_name), local);
++            for(auto& e : local)
+             {
+-                enumerate_link_functions_in(e_crate.second.m_data->m_root_module, HIR::ItemPath(e_crate.first));
++                m_link_functions[e.first] = mv$(e.second);
+             }
+-        }
+-        void enumerate_link_functions_in(const HIR::Module& mod, HIR::ItemPath mod_path)
+-        {
+-            for(const auto& vi : mod.m_value_items)
+-            {
+-                if( const auto* ip = vi.second.ent.opt_Function() )
+-                {
+-                    const auto& i = **ip;
+-                    if( i.m_code.m_mir && i.m_linkage.name != "" )
+-                    {
+-                        m_link_functions[i.m_linkage.name] = std::make_pair( (mod_path + vi.first).get_simple_path(), &i );
+-                    }
+-                }
+-            }
+-
+-            for(const auto& ti : mod.m_mod_items)
++            for(const auto& e_crate : crate.m_ext_crates)
+             {
+-                if( const auto* ip = ti.second.ent.opt_Module() )
++                Trans_Enumerate_PrepareExternCrate(e_crate.first, *e_crate.second.m_data);
++                for(const auto& e : g_ext_link_functions.at(e_crate.second.m_data.operator->()))
+                 {
+-                    enumerate_link_functions_in(**ip, mod_path + ti.first);
++                    m_link_functions[e.first] = e.second;
+                 }
+diff --git a/src/trans/main_bindings.hpp b/src/trans/main_bindings.hpp
+index b3149e48..e5fd4c6b 100644
+--- a/src/trans/main_bindings.hpp
++++ b/src/trans/main_bindings.hpp
+@@ -36,2 +36,4 @@ enum class CodegenOutput {
+ extern TransList Trans_Enumerate_Main(const ::HIR::Crate& crate);
++/// Find the link functions of a loaded library crate ahead of enumeration
++extern void Trans_Enumerate_PrepareExternCrate(const RcString& name, const ::HIR::Crate& ext_crate);
+ // NOTE: This also sets the saveout flags
