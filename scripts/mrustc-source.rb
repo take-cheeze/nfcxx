@@ -38,6 +38,8 @@ Dir.chdir(src) do
       git_output("apply", "--cached", "-", env: index, input: extra)
       git_output("apply", "--cached", File.join(__dir__, "mrustc-inline.patch"), env: index)
       git_output("apply", "--cached", File.join(__dir__, "mrustc-reader.patch"), env: index)
+      # The borrow checker's facts in the monomir dump (MRUSTC_MMIR_BORROW_FACTS, docs/notes/mrustc-borrowck.md).
+      git_output("apply", "--cached", File.join(__dir__, "mrustc-borrow-facts.patch"), env: index)
       actual = git_output("write-tree", env: index).strip
       abort "setup-mrustc: unexpected source tree #{actual}" unless actual == tree
     end

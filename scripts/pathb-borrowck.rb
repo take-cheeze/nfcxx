@@ -2199,6 +2199,18 @@ class LocalLifetime
     @byval_held = {} # the address-only regions of the pointers a by-value parameter's copy holds on entry (byval_held_regions)
     contract_regions if @summary
     byval_held_regions
+    # A reborrow through a pointer parameter names the parameter's region loan, *%N, as its parent. Where the function
+    # has no such region (no summary, or an external argument), the reborrow is the plain address it would otherwise
+    # be: the pointer keeps the provenance it has, and no loan is made. So are the reborrows through it.
+    @plain_reborrows = {}
+    loop do
+      plain = @loans.select { |id, loan| loan[2] && !@loans.key?(loan[2]) && (loan[2].start_with?('*%') || @plain_reborrows[loan[2]]) }.keys
+      break if plain.empty?
+      plain.each do |id|
+        @plain_reborrows[id] = true
+        @loans.delete(id)
+      end
+    end
     @ancestors = {}
     @loans.each_key { |id| resolve_loan(id, []) }
     @loans.each_value do |loan|
@@ -2207,9 +2219,14 @@ class LocalLifetime
     @owned_seen = false # an owned pointer given through a loan the call did not take exists (expire_owned)
     f.drop(4).each do |part|
       next unless bh(part) == 'drop-obligation'
-      unless [4, 5].include?(part.length) && part[1].is_a?(IRStr) && !part[1].to_s.empty? && (part.length == 4 || part[4] == 'deep')
+      # After the place: `deep`, and (variant "GROUP" K) for each enum the value is inside a variant of (see variant_alternatives?).
+      extras = part.drop(4)
+      variants = extras.select { |e| bh(e) == 'variant' }
+      unless part.length >= 4 && part[1].is_a?(IRStr) && !part[1].to_s.empty? && (extras - variants - ['deep']).empty? &&
+             extras.select { |e| e == 'deep' }.length <= 1 && variants.all? { |v| v.length == 3 && v[1].is_a?(IRStr) && v[2].is_a?(String) && v[2] =~ /\A[0-9]+\z/ }
         raise BadIR, 'drop-obligation form'
       end
+      variants = variants.map { |v| [v[1].to_s, v[2].to_i] }
       id = part[1].to_s
       raise BadIR, "duplicate drop obligation #{id}" if @drops.key?(id)
       place = direct_place(part[3])
@@ -2234,10 +2251,11 @@ class LocalLifetime
       width = type_width(ty, root, off)
       check_range(root, off, width)
       required = semantic_bytes(root, off, ty) || (0...width).to_a
-      if @drops.values.any? { |d| d[:root] == root && overlaps(off, width, d[:off], d[:width]) }
+      if @drops.values.any? { |d| d[:root] == root && overlaps(off, width, d[:off], d[:width]) && !variant_alternatives?(variants, d[:variants]) }
         raise BorrowRefused, 'overlapping drop obligations require hierarchical cleanup contracts'
       end
-      @drops[id] = {root: root, off: off, width: width, type: ty, required: required, deep: part.length == 5}
+      @drops[id] = {root: root, off: off, width: width, type: ty, required: required, deep: extras.include?('deep')}
+      @drops[id][:variants] = variants unless variants.empty?
     end
     @regions.each_value do |r|
       next unless r[:mode] == 'consume'
@@ -2617,6 +2635,12 @@ class LocalLifetime
   def held_parent(root)
     @held_regions.each { |(r, _o), name| return r if name == root }
     nil
+  end
+
+  # Whether ID is a reborrow's loan: a child of another loan.
+  def reborrow?(id)
+    l = @loans[id]
+    !l.nil? && !l[2].nil?
   end
 
   def resolve_loan(id, visiting)
@@ -3172,6 +3196,16 @@ class LocalLifetime
     'drop:' + id
   end
 
+  # Obligations inside different variants of one enum value: (variant "GROUP" K) names the enum (GROUP) and the variant
+  # (K) of each enum around the value. Two that differ in the variant of a common enum are alternatives: at most one
+  # of them holds a value, so they may share bytes. Which one does is not followed: an obligation of a variant is live
+  # where that variant was built (drop-live), vacant where another was (drop-vacant), and either where the value came
+  # from elsewhere (drop-maybe: a call's result, a move of the whole enum). Its drops are then drop-state-if-live.
+  def variant_alternatives?(a, b)
+    return false unless a && b
+    a.any? { |g, k| b.any? { |g2, k2| g == g2 && k != k2 } }
+  end
+
   def reset_drop_flags(root, state, status)
     @drops.each { |id, d| state[drop_key(id)] = [status] if d[:root] == root }
   end
@@ -3199,6 +3233,11 @@ class LocalLifetime
       next unless d[:root] == root && overlaps(off, width, d[:off], d[:width])
       flags = state[drop_key(id)]
       full = off <= d[:off] && off + width >= d[:off] + d[:width] && (ty.nil? || same_type?(ty, d[:type]))
+      if d[:variants]
+        # The write may build another variant in these bytes: the events after it say which obligations hold a value.
+        diagnostic('overwrite-live-drop', id) if full && flags == ['live']
+        next
+      end
       diagnostic('overwrite-live-drop', id) if full && flags.include?('live')
       state[drop_key(id)] = flags.map { |f| ['dead', 'live'].include?(f) ? f : 'building' }.uniq.sort
     end
@@ -3211,10 +3250,15 @@ class LocalLifetime
       raise BorrowRefused, 'value transfers of C++ objects are not ownership moves' if d[:object] && moving
       next if d[:object]
       exact = off == d[:off] && width == d[:width] && same_type?(ty, d[:type])
+      flags = state[drop_key(id)]
+      if moving && !exact && d[:variants] && flags != ['live']
+        # A value of another variant moves out of these bytes: this one held none there.
+        state[drop_key(id)] = flags.map { |f| f == 'live' ? 'vacant' : f }.uniq.sort
+        next
+      end
       if moving && !exact
         raise BorrowRefused, 'partial or reinterpreted moves of drop-obligated values require cleanup contracts'
       end
-      flags = state[drop_key(id)]
       if !moving && exact && flags.include?('live')
         raise BorrowRefused, 'copy of a drop-obligated value requires a copy contract'
       end
@@ -3228,10 +3272,10 @@ class LocalLifetime
   def move_drop_obligations(root, off, width, state)
     @drops.each do |id, d|
       next unless d[:root] == root && overlaps(off, width, d[:off], d[:width])
-      unless off <= d[:off] && d[:off] + d[:width] <= off + width
+      flags = state[drop_key(id)]
+      unless (off <= d[:off] && d[:off] + d[:width] <= off + width) || (d[:variants] && flags != ['live'])
         raise BorrowRefused, 'partial or reinterpreted moves of drop-obligated values require cleanup contracts'
       end
-      flags = state[drop_key(id)]
       diagnostic('move-unarmed-drop', id) if flags.include?('building')
       state[drop_key(id)] = flags.map { |f| f == 'live' ? 'vacant' : f }.uniq.sort
     end
@@ -3247,14 +3291,23 @@ class LocalLifetime
     flags = state[drop_key(id)]
     root, off, width = d[:root], d[:off], d[:width]
     place = project('local:' + root, off)
+    if bh(x) == 'drop-vacant' || bh(x) == 'drop-maybe'
+      raise BadIR, bh(x) + ' requires an obligation inside an enum variant' unless d[:variants]
+      keep = flags & ['dead']
+      state[drop_key(id)] = keep.empty? ? (bh(x) == 'drop-maybe' ? ['live', 'vacant'] : ['vacant']) : keep
+      return state
+    end
     if bh(x) == 'drop-live'
-      diagnostic('drop-already-live', id) if flags.include?('live')
+      diagnostic('drop-already-live', id) if flags.include?('live') && !d[:variants]
       access(place, state, true, nil, width, d[:type])
       live_storage = (0...width).all? { |i| !(state[byte_key(root, off + i)] || ['dead']).include?('dead') }
       complete = d[:required].all? { |i| state[byte_key(root, off + i)] == ['initialized'] }
       state[drop_key(id)] = ['live'] if live_storage && complete
       return state
     end
+    # A guarded cleanup of a value inside an enum variant, where no path holds one, does nothing: mrustc drops the old
+    # value of a local it assigns on several branches under a flag, before the local's storage has started on some.
+    return state if bh(x) == 'drop-state-if-live' && d[:variants] && !flags.include?('live') && !flags.include?('building')
     diagnostic('drop-outside-storage', id) if flags.include?('dead')
     diagnostic('unarmed-drop-value', id) if flags.include?('building')
     if bh(x) == 'drop-state'
@@ -3267,7 +3320,14 @@ class LocalLifetime
     guarded = state.dup
     d[:required].each do |i|
       key = byte_key(root, off + i)
-      raise BorrowRefused, 'drop flag initialization invariant is not established' unless state[key].include?('initialized')
+      unless state[key].include?('initialized')
+        # An alternative of the variant that was dropped or moved out of these bytes: it holds no value on any path.
+        if d[:variants]
+          state[drop_key(id)] = (flags - ['live'] + ['vacant']).uniq.sort
+          return state
+        end
+        raise BorrowRefused, 'drop flag initialization invariant is not established'
+      end
       guarded[key] = ['initialized']
     end
     access(place, guarded, true, 'exclusive', width, d[:type])
@@ -3357,7 +3417,7 @@ class LocalLifetime
         case bh(x)
         when 'store'
           if x.length == 4 && x[2].is_a?(IRSym) && x[2].sig == '$'
-            v = bh(x[3]) == 'const' && x[3].length == 3 && x[1] == 'int' ? x[3][2] : nil
+            v = bh(x[3]) == 'const' && x[3].length == 3 && %w[int bool].include?(x[1]) && x[3][1] == x[1] ? x[3][2] : nil
             %w[0 1].include?(v) ? flags[x[2].name] = true : bad[x[2].name] = true
           end
         when 'set'
@@ -3401,7 +3461,7 @@ class LocalLifetime
     count = lambda do |x|
       return unless x.is_a?(Array)
       ok = (bh(x) == 'store' && x.length == 4 && x[2].is_a?(IRSym)) ? x[2] : nil
-      ok ||= (bh(x) == 'load' && x.length == 3 && x[1] == 'int' && x[2].is_a?(IRSym)) ? x[2] : nil
+      ok ||= (bh(x) == 'load' && x.length == 3 && %w[int bool].include?(x[1]) && x[2].is_a?(IRSym)) ? x[2] : nil
       ok ||= (%w[decl scope-end].include?(bh(x)) && x[1].is_a?(IRSym)) ? x[1] : nil # its storage facts
       x.each do |y|
         if y.is_a?(IRSym) && y.sig == '$' && !y.equal?(ok)
@@ -3413,7 +3473,7 @@ class LocalLifetime
     end
     count.call(f)
     ok = flags.keys.select do |flag|
-      !bad[flag] && uses[flag] == 0 && @slots[flag] && @slot_info[flag] && @slot_info[flag][2] == 'int'
+      !bad[flag] && uses[flag] == 0 && @slots[flag] && @slot_info[flag] && %w[int bool].include?(@slot_info[flag][2])
     end
     tests.each do |reg, xs|
       flag = guard_test(reg, ok)
@@ -3712,6 +3772,10 @@ class LocalLifetime
   # The guard flag a condition register tests against zero, or nil: (ne int (load int $F) (const int 0)).
   def guard_test(reg, flags = @guard_flags.keys)
     e = reg.is_a?(String) && @lets[reg]
+    # A bool flag is its own test: (if %R ...) with %R = (load bool $F), a Rust drop flag (mrustc's `DROP x IF dfN`).
+    if e && bh(e) == 'load' && e.length == 3 && e[1] == 'bool' && e[2].is_a?(IRSym) && e[2].sig == '$' && flags.include?(e[2].name)
+      return e[2].name
+    end
     return nil unless e && bh(e) == 'ne' && e.length == 4 && e[1] == 'int' && bh(e[3]) == 'const' && e[3][2] == '0'
     l = e[2].is_a?(String) ? @lets[e[2]] : e[2]
     return nil unless l && bh(l) == 'load' && l[2].is_a?(IRSym) && l[2].sig == '$' && flags.include?(l[2].name)
@@ -5053,7 +5117,7 @@ class LocalLifetime
     walk = lambda do |x|
       if x.is_a?(Array)
         h = bh(x)
-        next if %w[decl scope-end drop-live drop-state drop-obligation rref-arg].include?(h)
+        next if %w[decl scope-end drop-live drop-state drop-vacant drop-maybe drop-obligation rref-arg].include?(h)
         next if h == 'let' && x.length == 4 && x[1].is_a?(String) && regslot.key?(x[1])
         if h == 'call' && x.length >= 3 && x[2].is_a?(IRSym)
           member = x[2].name =~ /\A_ZNK?St8functionI/ ? true : false
@@ -6218,6 +6282,7 @@ class LocalLifetime
       ['loan:' + id]
     when 'reborrow'
       id = bname(x[2])
+      return value(x[5], state) if @plain_reborrows[id]
       loan = @loans[id]
       parent = loan[2]
       record_loan_definition(id)
@@ -6225,7 +6290,10 @@ class LocalLifetime
       allowed = ['loan:' + parent, 'expired:' + parent]
       raise BorrowRefused, 'reborrow source must preserve declared parent identity' if sources.empty? || sources.any? { |p| !allowed.include?(base_origin(p)) }
       diagnostic('loan-already-active', id) if state['loan:' + id].include?('active')
-      diagnostic('exclusive-reborrow-of-shared', id) if loan[1] == 'exclusive' && @loans[parent][1] == 'shared'
+      if loan[1] == 'exclusive' && @loans[parent][1] == 'shared'
+        # Through an argument region the place is the region's, so that summary inference blames the argument's mode.
+        diagnostic('exclusive-reborrow-of-shared', @regions.values.any? { |r| r[:name] == parent } ? parent + ' (' + id + ')' : id)
+      end
       sources.each do |p|
         raise BorrowRefused, 'reborrow through a dynamic index' if ranged?(p)
         a = address(p)
@@ -6335,7 +6403,7 @@ class LocalLifetime
 
   def transfer(x, state)
     @cur_loc = @locs[x.object_id]
-    arities = {'join'=>[1], 'function-exit'=>[1], 'drop-live'=>[2], 'drop-state'=>[2], 'drop-state-if-live'=>[2], 'unreachable'=>[1], 'decl'=>[3], 'scope-end'=>[2],
+    arities = {'join'=>[1], 'function-exit'=>[1], 'drop-live'=>[2], 'drop-state'=>[2], 'drop-state-if-live'=>[2], 'drop-vacant'=>[2], 'drop-maybe'=>[2], 'unreachable'=>[1], 'decl'=>[3], 'scope-end'=>[2],
                'let'=>[4], 'set'=>[3, 4], 'store'=>[4], 'return'=>[1,2],
                'condition'=>[2], 'eval'=>[2], 'nonnull'=>[2], 'bounds'=>[3], 'rref-arg'=>[2], 'loan-end'=>[2], 'zero-fill'=>[3], 'copy'=>[4, 5], 'move'=>[3, 4], 'readonly'=>[2]}
     sizes = arities[bh(x)]
@@ -6345,7 +6413,7 @@ class LocalLifetime
       check_eh_stack(state)
       check_contract_exit(state) if @summary
       check_pending_drops(state)
-    when 'drop-live', 'drop-state', 'drop-state-if-live'
+    when 'drop-live', 'drop-state', 'drop-state-if-live', 'drop-vacant', 'drop-maybe'
       return drop_event(x, state)
     when 'assume-flag'
       # A flag known to hold the other constant on every path (a conditional temporary made on every path, stored 1 just
@@ -6359,6 +6427,11 @@ class LocalLifetime
     when 'join', 'unreachable', 'loc', 'eh-state', 'eh-inline-begin', 'eh-inline-end', 'eh-state-outer'
       # Locations are preserved in input; diagnostics currently identify functions and slots. The exception states of
       # the tables mode are read when the CFG is built (eh_tables_setup).
+    when 'result-sources'
+      # (result-sources %N...): the parameters a reference result may borrow from, by the function's signature (a Rust
+      # function's lifetimes). Summary inference makes each a source of the result and reports a body that returns a
+      # borrow of any other (SummaryInference#declared_sources).
+      raise BadIR, 'result-sources form' unless x.drop(1).all? { |r| r.is_a?(String) && @params.any? { |p| p[0] == r && p[2] } }
     when 'readonly'
       # (readonly %N): the parameter is a pointer the function never writes through (a Rust `&T`). Summary
       # inference gives it read-only modes; a summary verified against the body enforces that.
@@ -6833,7 +6906,7 @@ end
 # recursive functions get no summary. Every inferred summary is re-verified when
 # its function is checked, so inference cannot make a body pass that fails.
 class SummaryInference
-  attr_reader :effects, :inferred
+  attr_reader :effects, :inferred, :errors
   # The pointer fields of each argument tried as a loaded result source, at most (a struct with many pointers).
   LOADED_CANDIDATES = 8
 
@@ -6887,13 +6960,33 @@ class SummaryInference
       order << name
     end
     @functions.each_key { |name| visit.call(name) }
+    @errors = []
     order.each do |name|
       next if @effects.lookup(name) || name == 'main'
       form = search(@functions[name])
       next unless form
+      # The body returns a borrow of an argument that the signature does not let the result borrow from.
+      declared = declared_sources(@functions[name])
+      if declared
+        form[2].each do |g|
+          next unless g.is_a?(Array) && g[0] == 'from-arg' && !declared.include?(g[1].to_i)
+          @errors << "#{name}: lifetime-signature: #{@functions[name][3].drop(1)[g[1].to_i][1]}"
+        end
+      end
       @effects = @effects.with(name, form)
       @inferred << form
     end
+  end
+
+  # (result-sources %N...) of a function, as parameter indexes; nil without the fact. The fact states what the
+  # function's signature promises its callers: a result that borrows from these parameters and no other. A caller of
+  # a Rust function is checked by rustc against the signature, not the body, so the summary's sources are all of them
+  # (search_plain widens each candidate), and a body that returns a borrow of another parameter breaks the signature.
+  def declared_sources(f)
+    fact = f.drop(4).find { |x| bh(x) == 'result-sources' }
+    return nil unless fact
+    params = f[3].drop(1)
+    fact.drop(1).map { |reg| params.index { |p| p[1] == reg } }.compact
   end
 
   # Width and alignment of a memory argument type, or nil if no contract can name it.
@@ -7006,8 +7099,16 @@ class SummaryInference
       return nil
     end
     returned = []
+    # The signature's sources (declared_sources) are sources of every candidate: each one the candidate lacks is added
+    # at the first place in that argument the result fits.
+    declared = bh(ret) == 'ptr' ? declared_sources(f) : nil
+    with_declared = lambda do |srcs|
+      next srcs unless declared && srcs.is_a?(Array)
+      extra = (declared - srcs.map { |x| x[0] }).filter_map { |i| aliases.find { |a| a && a[0] == i && a[1].is_a?(Integer) } }
+      srcs + extra
+    end
     aliases.each do |a|
-      form = search_modes(f, name, ret, slots, a && [a], returned)
+      form = search_modes(f, name, ret, slots, a && with_declared.call([a]), returned)
       return form if form
     end
     unless bh(ret) == 'ptr'
@@ -7077,7 +7178,7 @@ class SummaryInference
       break if grown.length < 2 || grown == set
       set = grown
       returned = []
-      form = search_modes(f, name, ret, slots, set, returned)
+      form = search_modes(f, name, ret, slots, with_declared.call(set), returned)
       return form if form
     end
     # Last, a result in external memory only: a fresh allocation the body returns (an allocator's allocate).
@@ -7104,7 +7205,7 @@ class SummaryInference
     rescue BorrowRefused, BadIR
       return form
     end
-    verified.errors.empty? ? candidate : form
+    verified?(verified) ? candidate : form
   end
 
   def address_only(f, name, slots, form, checker)
@@ -7121,7 +7222,7 @@ class SummaryInference
     rescue BorrowRefused, BadIR
       return form
     end
-    verified.errors.empty? ? candidate : form
+    verified?(verified) ? candidate : form
   end
 
   # The candidate's (held ...) entries narrowed to the reference members the body reaches, each written only if the
@@ -7144,13 +7245,30 @@ class SummaryInference
     rescue BorrowRefused, BadIR
       return [nil, nil]
     end
-    again.errors.empty? ? [narrowed, again] : [nil, nil]
+    verified?(again) ? [narrowed, again] : [nil, nil]
   end
 
   # Start every memory argument at the weakest effect and advance only the
   # arguments that diagnostics blame, until the body verifies or a choice runs out.
   # SOURCES: the [argument, offset, const result] ranges the result may point into, or nil; the offset 'owned' is
   # the memory the argument owns. RETURNED collects the [argument, offset] pairs that the candidates' bodies return.
+  # A body's own errors: conflicts that name a reborrow's loan (two `&mut s.x` through one `&mut S`). No mode of an
+  # argument removes them, where its other diagnostics (a write through a read argument) blame the mode. A candidate
+  # whose diagnostics are all of this kind is the function's summary, and the check of the function against it
+  # reports them. Without this the search would end at an external argument, which has no region, so no reborrows,
+  # and the errors would never be seen.
+  def body_errors?(checker)
+    !checker.errors.empty? && checker.errors.all? do |e|
+      _fn, kind, place = e.split(': ', 3)
+      m = kind == 'loan-conflict' && place && place.match(/\(([^()]+)\)\z/)
+      m && checker.reborrow?(m[1])
+    end
+  end
+
+  def verified?(checker)
+    checker.errors.empty? || body_errors?(checker)
+  end
+
   def search_modes(f, name, ret, slots, sources, returned, intos = [])
     choices = slots.each_with_index.map do |(_reg, ty, desc, kind), i|
       a = sources.is_a?(Array) && sources.find { |s| s[0] == i }
@@ -7265,7 +7383,7 @@ class SummaryInference
         next
       end
       checker.returned_sources.each { |s| returned << s unless returned.include?(s) }
-      if checker.errors.empty?
+      if verified?(checker)
         form[3] = [checker.throws ? 'may-throw' : 'nothrow']
         # No normal return is reachable: every path ends in a throw, a terminate or a noreturn callee, or never ends.
         form[3] << 'noreturn' unless checker.returned
@@ -8502,6 +8620,7 @@ def main(argv)
     inference = SummaryInference.new(functions, semantic_layouts, call_effects, infer, abi_sizes)
     call_effects = inference.effects
     inference.inferred.each { |form| puts 'inferred: ' + form_text(form) }
+    signature_errors = inference.errors
   end
   # [[nfcxx::unchecked]] (the (unchecked) head): the function is not checked. Its callers still need a contract.
   # The skipped functions are named on standard error, so the opt-out stays visible.
@@ -8509,7 +8628,7 @@ def main(argv)
   unchecked.each { |f| $stderr.puts "unchecked: #{bname(f[1])} (not checked: [[nfcxx::unchecked]])" }
   # A refusal of one function does not hide a lifetime error in another: each function is checked on its own,
   # errors are reported first (exit 1), and a refusal with no error is exit 3.
-  errors = []
+  errors = signature_errors || []
   refusal = nil
   functions.each do |f|
     checker = LocalLifetime.new(f, infer, semantic_layouts, call_effects, abi_sizes)

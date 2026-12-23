@@ -169,6 +169,27 @@ copies so neither reactivating the parent nor reusing a static loan ID in a loop
 The default mode requires explicit loan ends. The QBE emitter and its oracle erase `reborrow`
 to the source pointer, preserving runtime code generation.
 
+### Reborrows through a pointer parameter
+
+A parent may be the region of a pointer parameter, `"*%N"` (the loan a summary gives the argument,
+"Verified callee summaries"): `(reborrow (ptr int) "A" exclusive "*%0" (offset %0 4))` is a loan of
+the parameter's bytes 4 to 8, a child of the argument's own loan. Two exclusive children of one range are
+siblings and conflict, so two `&mut s.x` made through one `&mut S` are an error, where the plain
+address `(offset %0 4)` carries only the argument's loan and both would pass. The mrustc route emits
+these for borrows through a reference ([mrustc-borrowck.md](mrustc-borrowck.md)).
+
+A function has the region only while it is checked against a summary that makes one (`read`, `init`
+or `write`). Without it (no summary, or an `external` argument) such a reborrow is the plain address:
+no loan is made, the pointer keeps the provenance it has, and reborrows through it are plain too.
+Nothing is assumed about it there; the function is only checked less.
+
+Summary inference blames an argument's mode for the diagnostics that name its region, and moves to
+the next mode. A conflict that names a reborrow's loan is not the mode's doing: a candidate whose
+diagnostics are all such conflicts is taken as the summary, and the check of the function against it
+reports them. Otherwise the search would end at `external`, which has no region, and the conflict
+would never be seen. An exclusive reborrow under a shared region (`read`) names the region, so the
+search moves on to `write`.
+
 ## Two-phase loans
 
 `two-phase` is a third borrow kind, Rust's two-phase borrow of an autoref'd method receiver
@@ -619,7 +640,8 @@ unwind behavior.
 
 `drop-obligation` is function-level metadata with a unique nonempty ID, value type, and direct
 local or constant-offset field place. Scalar/pointer values and aggregates with known semantic
-layouts are supported. Obligations cannot overlap; nested destructor/field cleanup requires a
+layouts are supported. Obligations cannot overlap, except the alternatives of an enum's variants
+("Enum variants" below); nested destructor/field cleanup requires a
 future hierarchical contract. These annotations assert a non-bitwise-copyable owner policy;
 integer examples model consuming handles rather than Rust integer types implementing `Drop`.
 `(drop-obligation "x" T PLACE deep)` is a value whose cleanup may use what its pointers reach (a
@@ -669,6 +691,55 @@ construction. Explicit `unreachable`/abort paths do not require cleanup; excepti
 remain unsupported. The marker asserts that the matching real cleanup or runtime guard exists;
 the checker does not generate or verify that code. The QBE emitter and oracle accept these facts
 as validated no-ops, and a native integer test verifies marker erasure preserves generated code.
+
+### Drop flags
+
+A cleanup under a runtime flag can be checked against the flag instead of skipping what is not live.
+A `bool` slot that is stored only the constants 0 and 1 and read only by tests is a guard flag (the
+same mechanism as the `int` flags of C++ conditional temporaries, `guard_flags_setup`), and
+
+```text
+(let %1 bool (load bool $"df"))
+(if %1 (then (drop-state "s")))
+```
+
+consumes `s` in the arm where the flag is 1. The checker keeps, at a join of paths where the flag
+differs, the obligation's state over the paths of each value, and gives each arm of the test the
+state of its value. So the value must be live wherever the flag is set (`drop-not-live` otherwise:
+a flag left set on a path that moved the value, a double drop at run time) and consumed wherever it
+is not (`missing-drop`: a flag cleared on a path that kept the value, a leak). `drop-state-if-live`
+accepts both mistakes, since it trusts whoever set the flag. The mrustc route emits the tested form
+for a drop flag that is only assigned constants, and `drop-state-if-live` for the others (a flag
+copied from another). `tests/pathb-borrow/drops/flag_drop*.ir` are the four cases.
+
+### Enum variants
+
+The values inside the variants of an enum share bytes, and only the built variant's hold values.
+`(drop-obligation "e@0.0" T PLACE (variant "e" 0))` is an obligation inside variant 0 of the enum
+value `"e"`; one inside nested enums has a `(variant ...)` for each. Two obligations that differ in
+the variant of a common enum are alternatives and may overlap; any other overlap is refused as before.
+
+Which variant an enum holds is not followed. The producer says what it knows where the enum is
+written whole:
+
+| Event | Where | State |
+| --- | --- | --- |
+| `(drop-live ID)` | the obligation's variant was built here | live |
+| `(drop-vacant ID)` | another variant was built here | vacant |
+| `(drop-maybe ID)` | the value came from elsewhere (a call's result, a move of the whole enum) | live or vacant |
+
+`drop-vacant` and `drop-maybe` are for these obligations only (malformed IR on any other). A write
+to the shared bytes does not start construction of the alternatives (no `building` state), and
+a move out of the bytes of one alternative leaves the others vacant unless one is known live. Their
+cleanup is `drop-state-if-live`, which is an exclusive access wherever the obligation may be live,
+so a loan into the enum that is still live at its drop conflicts and a later read through one is
+use-after-drop. Where the bytes hold no value on any path (the alternative was dropped or moved out),
+or the storage has not started, it does nothing. Because the variant is not followed, a missing or
+doubled drop of an enum's value is not reported: these obligations check loans against drops, not
+the drop protocol. `tests/pathb-borrow/drops/variant_*.ir` are the cases.
+
+An enum's own record is opaque (one `<bytes>` field over the whole object): its bytes are untyped, a
+variant's field is a described value at its offset, and a call that writes the enum defines every byte.
 
 ## C++ destructors
 
@@ -3505,6 +3576,18 @@ allows it, even if the body only reads, so callers can write through the result.
 preferred over several, since every source stays borrowed at a call. The C++ `std::max` and `std::min`
 of libstdc++ get two-source summaries this way.
 
+### Declared result sources
+
+`(result-sources %N...)` in a function states what its signature promises: a pointer result borrows
+from these parameters and from no other. It is what a Rust signature's lifetimes say, and a caller
+is checked by rustc against the signature, not the body. With the fact, every candidate's sources
+include each listed parameter (one the body does not return is a source at the first place in the
+argument where the result fits), so `fn first<'a>(a: &'a i32, b: &'a i32) -> &'a i32 { a }` keeps
+`b` borrowed at its calls too. A summary whose result borrows from a parameter outside the list is
+reported as `lifetime-signature: %N` (exit 1): the body returns a borrow the signature does not
+allow. Loaded, owned and external sources are not compared with the list. A function without the
+fact is inferred as before. `tests/pathb-borrow/summaries/result_sources_*.ir` are the cases.
+
 ## Implicit returned loans
 
 A returned alias normally needs `call-borrow` to name its loan. The C++ frontend emits a plain
@@ -3873,7 +3956,15 @@ case. Generic bodies are checked only as the instances a program uses. Moves of 
 are `move`s (aggregates) or `move-value`s (scalars), and values with drop glue are drop obligations
 whose MIR drops are `drop-state` facts, `drop-state-if-live` under a drop flag.
 
-`(readonly %N)` and `(interior-mutable ...)` are the facts only that translator emits. The first says
+Borrows through a reference are `reborrow`s whose parent is the argument region or the local's
+own loan ("Reborrows through a pointer parameter"). Drop flags that only constants are stored to are
+tested (`(if %R (then (drop-state ID)))`, "Drop flags"), and the values inside enum variants are
+variant obligations ("Enum variants"). `(result-sources %N...)` carries the signature's lifetimes
+("Declared result sources").
+
+`(readonly %N)`, `(interior-mutable ...)`, `(result-sources ...)`, `drop-vacant`, `drop-maybe` and
+the `(variant ...)` of an obligation are checker input only: the QBE emitter does not read them, as
+this IR is never emitted. `(readonly %N)` and `(interior-mutable ...)` are the facts only that translator emits. The first says
 that parameter `%N` is a pointer the function does not write through (a Rust `&T`), except for interior
 writes, and summary inference gives it read-only modes. A slice or `&str` parameter is passed as two
 parameters, its pointer and its length, and a function returning one returns its pointer, so that

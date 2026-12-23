@@ -62,7 +62,7 @@ end
 
 def check(src, extra, mrustc, std, tmp, root)
   log = File.join(tmp, "mrustc.log")
-  env = { "MRUSTC_MMIR_SCOPE_END" => "1", "MRUSTC_TARGET_VER" => ENV["MRUSTC_TARGET_VER"].to_s.empty? ? "1.90" : ENV["MRUSTC_TARGET_VER"] }
+  env = { "MRUSTC_MMIR_SCOPE_END" => "1", "MRUSTC_MMIR_BORROW_FACTS" => "1", "MRUSTC_TARGET_VER" => ENV["MRUSTC_TARGET_VER"].to_s.empty? ? "1.90" : ENV["MRUSTC_TARGET_VER"] }
   ok = system(env, mrustc, src, "-o", File.join(tmp, "prog"), "-L", std,
               "--edition", "2021", "-C", "codegen-type=monomir", "-Z", "disable-mir-opt",
               "-Z", "dump-hir", "-Z", "dump-ast", *extra, out: log, err: [:child, :out])
