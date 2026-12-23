@@ -1892,8 +1892,8 @@ exit (`plain_pc`, `pend_leave`). A literal run of the main program or a class bo
 array. The run's own `ARRAY` also makes one allocation (`mrbbc_ary_lit`).
 
 **Literal arrays that are only an operand** (ARY_OPERAND, `ary_operand` in `lower_irep`). The array is a temporary and the
-instruction right after it is `x == [a, b]`, `x != [a, b]`, `h[[a, b]]`, or a blockless `key?`, `has_key?`, `include?` or
-`member?` with the array as its one argument. The `ARRAY` emits nothing, so the items stay in their registers, and the
+instruction right after it is `x == [a, b]`, `x != [a, b]`, `x + [a, b]` (`v += [a]`), `h[[a, b]]`, or a blockless `key?`, `has_key?`,
+`include?`, `member?` or `concat` with the array as its one argument. The `ARRAY` emits nothing, so the items stay in their registers, and the
 operator first calls a function that reads them there:
 
 - `mrbbc_vals_eq` compares an Array's items with them, in order, as `value_eq` does for two Arrays. A nil, a boolean, an
@@ -1901,6 +1901,13 @@ operator first calls a function that reads them there:
   (`mrbbc_strs_eq`), and its `STRING`s make nothing.
 - `mrbbc_vals_key_aref` and `mrbbc_vals_key_p` look the key up in a Hash or a Set with the hash code and the comparisons
   that an Array key has (`key_code_items`, `key_eql`).
+- `mrbbc_vals_add` makes the one Array of the result, and `mrbbc_vals_concat` pushes the items onto a receiver that is not
+  frozen. The result of an ADD of a literal array is never a Float, and neither is a receiver it takes, so neither is kept
+  unboxed for it (`ary_rhs`).
+
+There is no static table for a constant list (`WORDS.include?(x)`): it would need a proof that neither the constant nor its
+Strings change, and the profiles of `pathb-qbe-emit`, `pathb-c-emit`, `pathb-ssa` and `pathb-borrowck` show no such scan
+that costs anything (the time in `mrbbc_str_one` is `getbyte` and `String#include?`).
 
 When the function returns -1, the array is made and the ordinary code of the instruction runs. That is the case for a
 program's object, an instance of a subclass, an Array of unboxed Floats, and a missing key of a Hash with a default (the

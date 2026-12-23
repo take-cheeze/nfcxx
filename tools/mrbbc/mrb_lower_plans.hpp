@@ -7362,11 +7362,11 @@ struct AryIncState {
   std::string strs_item;
   bool strs_frozen = false;
 };
-// ARY_OPERAND: a literal array that is only the right operand of the ==, !=, [], key? or include? right after its ARRAY. The
+// ARY_OPERAND: a literal array that is only the right operand of the ==, !=, +, [], key?, include? or concat right after its ARRAY. The
 // ARRAY emits nothing: its n items stay in their registers R[at's a + 1] .. (or are String literals in the packed table
 // `strs`), and the operator tries them there first, making the array only when that does not answer.
 struct AryOperand {
-  enum Op { kNone, kEq, kNe, kAref, kKeyP, kInclude } op = kNone;
+  enum Op { kNone, kEq, kNe, kAref, kKeyP, kInclude, kAdd, kConcat } op = kNone;
   unsigned n = 0;
   std::string strs;     // the table's data item, or empty
   bool frozen = false;  // its literals are FSTRINGs

@@ -873,6 +873,26 @@ for form in "aryopnd:2 1 1 2 " "aryopnd_other:2 1 1 2 " "aryopnd_eq:0 0 1 2 " "a
   fi
 done
 
+# ARY_OPERAND of + and concat: the items are appended from their registers (mrbbc_vals_add, mrbbc_vals_concat), and an x of
+# `x + [...]` keeps no unboxed Float (no mrbbc_flt_box for `v += [i]`).
+printf 'def a(x)\n  x += [1, 2]\n  x\nend\ndef c(x) = x.concat([1, 2])\na([]) && c([])\n' > "$work/aryapp.rb"
+{ printf 'class Bag\n  def +(o) = o\n  def concat(o) = o\nend\n'; cat "$work/aryapp.rb"; } > "$work/aryapp_other.rb"
+{ printf 'class Array\n  def +(o) = o\nend\n'; cat "$work/aryapp.rb"; } > "$work/aryapp_plus.rb"
+{ printf 'class Array\n  alias concat push\nend\n'; cat "$work/aryapp.rb"; } > "$work/aryapp_alias.rb"
+for form in "aryapp:1 1" "aryapp_other:1 1" "aryapp_plus:0 1" "aryapp_alias:1 0" "aryapp --module=100,100:0 0"; do
+  # shellcheck disable=SC2086
+  if ! aryinc_ir ${form%%:*} > "$work/aryapp.ir" ||
+    got="$(grep -c '&"mrbbc_vals_add" ' "$work/aryapp.ir") $(grep -c '&"mrbbc_vals_concat" ' "$work/aryapp.ir")" &&
+    [ "$got" != "${form#*:}" ]; then
+    echo "FAIL array append: ${form%%:*} tries [$got], expected [${form#*:}]"
+    fail=1
+  fi
+done
+if ! aryinc_ir aryapp > "$work/aryapp.ir" || grep -q '&"mrbbc_flt_box" ' "$work/aryapp.ir"; then
+  echo "FAIL array append: x + [...] keeps an unboxed Float"
+  fail=1
+fi
+
 # --prune-uncalled leaves out the functions of the pruned bodies and their blocks (prune_uncalled: the 8 bodies and the
 # blocks of unused_helper and top_dead); --prune-uncalled=strict prunes nothing where a send's name is computed.
 # shellcheck disable=SC2086

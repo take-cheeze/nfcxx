@@ -1011,6 +1011,8 @@ void mrbbc_strs_include(MV *dst, const MV *arg, const char *tab, long n);
 int mrbbc_vals_eq(MV *a, const MV *src, long n, int neg);
 int mrbbc_strs_eq(MV *a, const char *tab, long n, int neg);
 int mrbbc_vals_key_aref(MV *a, const MV *src, long n);
+int mrbbc_vals_add(MV *a, const MV *src, long n);
+int mrbbc_vals_concat(MV *a, const MV *src, long n);
 int mrbbc_vals_key_p(MV *a, const MV *src, long n, int include);
 /* dst = the array of the n String literals of a packed table, frozen Strings when frozen */
 void mrbbc_strs_ary(MV *dst, const char *tab, long n, int frozen);
