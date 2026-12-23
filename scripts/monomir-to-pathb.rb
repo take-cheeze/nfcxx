@@ -1699,19 +1699,19 @@ def next_loan_id
 end
 
 # --borrow: `&(*r).f` and `&mut (*r).f`, a borrow through the reference R (fields and enum variants
-# after the deref), become (reborrow (ptr T) "ID" shared|exclusive "PARENT" ADDR): a loan of the
+# after the deref), become (reborrow (ptr T) "ID" shared|exclusive|two-phase "PARENT" ADDR): a loan of the
 # place that is a child of the loan R holds (pathb-borrowck.md, "Parent/child reborrows"), so two
 # `&mut s.x` through one `&mut S` conflict as in rustc (E0499), where a plain address would carry only
 # R's own loan. PARENT is known when R is a reference parameter that is never assigned (its
 # argument region, "*%N") or a local whose one assignment is a borrow (mir_reborrow_parents). A
 # shared reborrow through a `&T` cannot conflict with anything the `&T` allows, and stays a plain
-# address, as does a two-phase receiver and any borrow through another reference.
+# address, as does any borrow through another reference. A two-phase receiver's is two-phase.
 def reborrow_loan(expr, p, ty, types, stmts, regi)
   parent = $reborrow_parents[p[:root]]
   return nil unless parent
   mutable = expr.start_with?("&mut ") || expr.start_with?("&move ")
   return nil if !mutable && !ty.match?(/\A&(mut|move)\s/)
-  return nil if mutable && $borrow_dst && $two_phase[$borrow_dst] == expr
+  kind = !mutable ? 'shared' : $borrow_dst && $two_phase[$borrow_dst] == expr ? 'two-phase' : 'exclusive'
   ty = ty.sub(/\A&(mut\s+|move\s+)?/, "").strip
   return nil if fat_rest?(ty, types) || MonomirStd.box_scalar(ty, types)
   base_pt = rust_type_to_pathb(ty, types)
@@ -1740,7 +1740,7 @@ def reborrow_loan(expr, p, ty, types, stmts, regi)
   src = off == 0 ? "%#{r}" : "(offset %#{r} #{off})"
   r2 = regi; regi += 1
   plain = "(let %#{r2} (ptr #{pt}) #{src})"
-  stmts << "(let %#{r2} (ptr #{pt}) (reborrow (ptr #{pt}) \"#{next_loan_id}\" #{mutable ? 'exclusive' : 'shared'} \"#{parent}\" #{src}))"
+  stmts << "(let %#{r2} (ptr #{pt}) (reborrow (ptr #{pt}) \"#{next_loan_id}\" #{kind} \"#{parent}\" #{src}))"
   $reborrow_sites << [stmts.last, parent, plain]
   ["%#{r2}", regi]
 end

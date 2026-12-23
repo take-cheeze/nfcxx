@@ -183,6 +183,10 @@ or `write`). Without it (no summary, or an `external` argument) such a reborrow 
 no loan is made, the pointer keeps the provenance it has, and reborrows through it are plain too.
 Nothing is assumed about it there; the function is only checked less.
 
+A reborrow may also be `two-phase` ("Two-phase loans"): shared until its first use, exclusive from there. It is
+the implicit reborrow of a method receiver or call argument that is itself a `&mut`, and a result that
+borrows from the call keeps it live.
+
 Summary inference blames an argument's mode for the diagnostics that name its region, and moves to
 the next mode. A conflict that names a reborrow's loan is not the mode's doing: a candidate whose
 diagnostics are all such conflicts is taken as the summary, and the check of the function against it
@@ -3585,7 +3589,8 @@ include each listed parameter (one the body does not return is a source at the f
 argument where the result fits), so `fn first<'a>(a: &'a i32, b: &'a i32) -> &'a i32 { a }` keeps
 `b` borrowed at its calls too. A summary whose result borrows from a parameter outside the list is
 reported as `lifetime-signature: %N` (exit 1): the body returns a borrow the signature does not
-allow. Loaded, owned and external sources are not compared with the list. A function without the
+allow. Listed parameters are tried as sources first, and only a source the body was seen to return is reported
+(a body that never returns breaks no signature). Loaded, owned and external sources are not compared with the list. A function without the
 fact is inferred as before. `tests/pathb-borrow/summaries/result_sources_*.ir` are the cases.
 
 ## Implicit returned loans

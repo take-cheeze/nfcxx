@@ -2104,7 +2104,7 @@ class LocalLifetime
         end
       end
       if bh(x) == 'reborrow'
-        raise BadIR, 'reborrow form' unless x.length == 6 && bh(x[1]) == 'ptr' && x[2].is_a?(IRStr) && x[4].is_a?(IRStr) && %w[shared exclusive].include?(x[3])
+        raise BadIR, 'reborrow form' unless x.length == 6 && bh(x[1]) == 'ptr' && x[2].is_a?(IRStr) && x[4].is_a?(IRStr) && %w[shared exclusive two-phase].include?(x[3])
         id = bname(x[2])
         raise BadIR, "duplicate loan #{id}" if @loans.key?(id)
         @loans[id] = [nil, x[3], bname(x[4]), expression_offset(x[5]), unconst(x[1][1]), unconst(x[1][1])]
@@ -6296,7 +6296,7 @@ class LocalLifetime
       allowed = ['loan:' + parent, 'expired:' + parent]
       raise BorrowRefused, 'reborrow source must preserve declared parent identity' if sources.empty? || sources.any? { |p| !allowed.include?(base_origin(p)) }
       diagnostic('loan-already-active', id) if state['loan:' + id].include?('active')
-      if loan[1] == 'exclusive' && @loans[parent][1] == 'shared'
+      if loan[1] != 'shared' && @loans[parent][1] == 'shared'
         # Through an argument region the place is the region's, so that summary inference blames the argument's mode.
         diagnostic('exclusive-reborrow-of-shared', @regions.values.any? { |r| r[:name] == parent } ? parent + ' (' + id + ')' : id)
       end
@@ -6309,6 +6309,7 @@ class LocalLifetime
         @creating_loan = false
       end
       state['loan:' + id] = ['active']
+      state['phase:' + id] = ['reserved'] if loan[1] == 'two-phase'
       ['loan:' + id]
     when 'offset'
       raise BadIR, 'offset form' unless x.length == 3
@@ -6967,6 +6968,7 @@ class SummaryInference
     end
     @functions.each_key { |name| visit.call(name) }
     @errors = []
+    @body_sources = [] # the [argument, offset] pairs the last verified body returns (search_modes)
     order.each do |name|
       next if @effects.lookup(name) || name == 'main'
       form = search(@functions[name])
@@ -6976,6 +6978,7 @@ class SummaryInference
       if declared
         form[2].each do |g|
           next unless g.is_a?(Array) && g[0] == 'from-arg' && !declared.include?(g[1].to_i)
+          next unless @body_sources.any? { |i, _off| i == g[1].to_i } # a body that never returns verifies any source
           @errors << "#{name}: lifetime-signature: #{@functions[name][3].drop(1)[g[1].to_i][1]}"
         end
       end
@@ -7112,6 +7115,12 @@ class SummaryInference
       next srcs unless declared && srcs.is_a?(Array)
       extra = (declared - srcs.map { |x| x[0] }).filter_map { |i| aliases.find { |a| a && a[0] == i && a[1].is_a?(Integer) } }
       srcs + extra
+    end
+    # The declared arguments are tried first: a candidate for another one also has them as sources, so it would verify
+    # with a source that neither the signature nor the body gives the result.
+    if declared
+      near = aliases.select { |a| a && declared.include?(a[0]) }
+      aliases = near + (aliases - near)
     end
     aliases.each do |a|
       form = search_modes(f, name, ret, slots, a && with_declared.call([a]), returned)
@@ -7390,6 +7399,7 @@ class SummaryInference
       end
       checker.returned_sources.each { |s| returned << s unless returned.include?(s) }
       if verified?(checker)
+        @body_sources = checker.returned_sources
         form[3] = [checker.throws ? 'may-throw' : 'nothrow']
         # No normal return is reachable: every path ends in a throw, a terminate or a noreturn callee, or never ends.
         form[3] << 'noreturn' unless checker.returned

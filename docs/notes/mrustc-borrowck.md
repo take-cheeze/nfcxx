@@ -36,7 +36,7 @@ The pipeline is:
    - `&place` and `&mut place` of a local place reached without a deref (fields and enum variants
      included) become `(borrow (ptr T) "Ln" shared|exclusive PLACE)`.
    - `&(*r).f` and `&mut (*r).f`, a borrow through the reference `r` (fields and enum variants after
-     the deref), become `(reborrow (ptr T) "ID" shared|exclusive "PARENT" ADDR)`: a loan of the place
+     the deref), become `(reborrow (ptr T) "ID" shared|exclusive|two-phase "PARENT" ADDR)`: a loan of the place
      that is a child of the loan `r` holds (pathb-borrowck.md, "Parent/child reborrows" and
      "Reborrows through a pointer parameter"). The parent is known in two cases. A reference
      parameter that the body never assigns, and whose own address it never takes mutably, holds its
@@ -45,7 +45,7 @@ The pipeline is:
      `&mut s.x` through one `&mut S` conflict (E0499), a write to `s.x` while `&s.x` is live is
      E0506, and `g(s)` (mrustc's `&mut (*arg0)`) conflicts with a live reborrow of a field. A shared
      reborrow through a `&T` cannot conflict with anything the `&T` allows and stays a plain address,
-     as do a two-phase receiver and a borrow through any other reference (one loaded from a field, a
+     as does a borrow through any other reference (one loaded from a field, a
      local assigned twice): those carry the loans of the pointer they deref and have none of their own.
    - A `&mut` of a local place is `two-phase` instead of `exclusive` when the dump marks it as an
      autoref (`TWOPHASE varN;`: a method call's receiver, an overloaded `+=`'s left side, or the
@@ -259,7 +259,7 @@ mrustc also rejects some programs itself, and the driver reports those as errors
 ## Results
 
 `tests/mrustc-borrow/cases` has one program per rule, each with rustc 1.99's verdict. The suite
-checks this pipeline's verdict, and compares rustc's when one is installed. All 105 cases agree with rustc.
+checks this pipeline's verdict, and compares rustc's when one is installed. All 113 cases agree with rustc.
 
 | Verdict | Cases |
 | --- | --- |
@@ -312,8 +312,9 @@ As of October 2026:
 - Enums: following which variant a place holds (a switch on the tag refines it), so that a missing
   or doubled drop of a payload is an error as it is for a struct; enums with an `impl Drop`; and a
   fix in mrustc for the missing drop of a partly moved match scrutinee.
-- Reborrows whose parent is not known statically: through a reference loaded from a field, through
-  a local assigned on several paths, and of a two-phase receiver. They stay plain addresses.
+- Reborrows whose parent is not known statically: through a reference loaded from a field, through a
+  local assigned more than once, or a reference parameter that is assigned. They stay plain addresses, so
+  two `&mut r.x` through such an `r` are accepted (rustc E0499).
 - Drop flags copied from other flags are still trusted (`drop-state-if-live`).
 - Declared `into` effects: a reference stored in a returned struct (`W<'a>`) or pushed into an
   argument (`&mut Vec<&'a T>`), from the signature's lifetimes, as `result-sources` does for results.
