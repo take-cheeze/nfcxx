@@ -1,8 +1,9 @@
-# The Path B IR as flat arrays (a trial)
+# The Path B IR as flat arrays
 
-`scripts/pathb-ir-flat.rb` holds each top-level form of the IR as two parallel Arrays instead of nested Arrays of Strings. It has two
-passes of `scripts/pathb-ir-opt.rb` on that layout, `--prune-unused` and `--inline`, with the same output byte for byte. The driver
-does not use it: it is there to measure what the layout is worth.
+`scripts/pathb-ir-flat.rb` holds each top-level form of the IR as two parallel Arrays instead of nested Arrays of Strings. It has the
+passes of `scripts/pathb-ir-opt.rb` that `scripts/pathb-cc.rb` runs on every unit (`--prune-unused --strip-leaf-eh --inline
+--hoist-pure --shrink-eh-frames`) on that layout, with the same output byte for byte. The driver runs it, and `pathb-ir-opt.rb` for
+what it does not take.
 
 ## Layout
 
@@ -28,14 +29,28 @@ is the work around them:
   the calls are corrected.
 - The number of references to each function is one Array, changed by each copy, not a sum over the module in each round.
 
-Not here, and refused with exit status 3: dynamic exception specifications (`eh-spec`, C++14), `--device-module`, `--inline-policy`,
-`--inline-trace`, SYCL sub-group sizes and work-group statics, and a by-value parameter without its size (old test files only;
-`pathb-ir-opt.rb` writes a slot with no size for it).
+## The other passes
+
+`--strip-leaf-eh` and `--shrink-eh-frames` are one walk over a function that has an EH frame, and nothing for one that has none.
+`--hoist-pure` keeps the order of visits of `hp_state`: a register that has no roots yet is read as unknown memory, and a slot keeps
+what was once put in it, so another order can give another answer. Its roots are Integers.
+
+## What it does not take
+
+Exit status 3, with nothing written: dynamic exception specifications (`eh-spec`, C++14), device modules, `--inline-policy`,
+`--inline-trace` and every other pass of `pathb-ir-opt.rb` (`--sroa`, `--forward` ...), SYCL sub-group sizes and work-group statics, a
+by-value parameter without its size, and registers with names (`%r`; only test files have the last two).
+
+## In the driver
+
+`pathb-cc.rb` runs the compiled helper (`pathb-ir-flat` of `scripts/nfcxx-mrbbc.rb`) at any size, or the script under CRuby when the
+helper is not built. On any status but 0 it runs `pathb-ir-opt.rb` as before. `NFCXX_PATHB_IR_FLAT_BACKEND=ruby|mrbbc` picks one, and
+`NFCXX_PATHB_IR_OPT_BACKEND=ruby|mrbbc` turns the flat one off.
 
 ## Measurements
 
-`nfcast_nodes.cpp`'s IR (34 MB, 2.6 million nodes; 15,715 calls inlined; 57 MB written), with the driver's limits
-(`--prune-unused --inline --scope-facts --max-caller=30000`). Milliseconds:
+`nfcast_nodes.cpp`'s IR (34 MB, 2.6 million nodes; 15,715 calls inlined; 57 MB written), without the EH passes and
+`--hoist-pure` (`--prune-unused --inline --scope-facts --max-caller=30000`). Milliseconds:
 
 | | Read | Prune | Inline | Prune | Write | Whole run | Peak memory |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -48,6 +63,15 @@ Not here, and refused with exit status 3: dynamic exception specifications (`eh-
 (The columns are from a build with timers, in one process, before the buffers were reused; the whole run is the program itself.)
 `scripts/pathb-ir-opt-par.rb --jobs=4` takes 14.2 s for the same options.
 
+With all of the driver's passes, as whole runs:
+
+| | Time | Peak memory |
+| --- | ---: | ---: |
+| `pathb-ir-opt.rb` under CRuby 3.3 (what the driver ran for a unit of this size) | 23.0 s | 723 MB |
+| `pathb-ir-opt.rb`, compiled | 14.2 s | 2,520 MB |
+| `pathb-ir-flat.rb` under CRuby 3.3 | 9.0 s | 270 MB |
+| `pathb-ir-flat.rb`, compiled as the driver's helper | 3.7 s | 268 MB |
+
 ## Memory
 
 The arrays are 75 MB at their largest (4.9 million nodes, two values of 8 bytes). The rest of the peak is garbage that waits for a
@@ -56,18 +80,15 @@ collection, as the runtime collects after 3 times the live bytes were allocated,
 - The buffers of a visit (the caller, the copy, the hoisted slots) are reused, and what is kept is copied to its size.
 - The runtime makes the first buffer of an Array the size that was asked for (`ary_reserve` in `tests/mrbbc/runtime/mrbrt.c`); it was
   rounded up to a power of two, so a slice or a `dup` was a quarter unused on average.
-- `MRBBC_VALUE=4 RT_CFLAGS=-DMRBBC_GC_GROWTH_PERCENT=50` when the helper is built: values of 4 bytes, and a collection after half the
+- `MRBBC_VALUE=4 RT_CFLAGS=-DMRBBC_GC_GROWTH_PERCENT=50` when the helper is built (`low_memory` in `scripts/nfcxx-mrbbc.rb`; the
+  4-byte values on x86-64 Linux only, as the runtime has them on no other 64-bit host): values of 4 bytes, and a collection after half the
   live bytes. With 4-byte values and 100 percent it is 375 MB and 3.1 s; with 8-byte values and 100 percent, 434 MB and 3.2 s. These
   are settings of one build: with a collection after half the live bytes (or 64 MB, if more), the nested form took 17.7 s, not 12.7 s.
 
-The driver runs `pathb-ir-opt.rb` under CRuby for a unit of this size: the compiled helper is limited to 2.5 MB of IR
-(`NFCXX_IR_OPT_MRBBC_MAX`) for its memory, about 75 bytes for a byte of IR here. The flat one takes about 8 in the small build.
+The compiled `pathb-ir-opt.rb` takes about 75 bytes for a byte of IR here, and so has a limit of 2.5 MB of IR in the driver
+(`NFCXX_IR_OPT_MRBBC_MAX`). The flat one takes about 8 and has none.
 
-## What it would take to use it
-
-The driver also asks for `--strip-leaf-eh`, `--hoist-pure` and `--shrink-eh-frames`, between and after these passes. Until they are
-written on the flat form too, their input would have to be converted, which costs what reading does. All of the driver's options
-together take 14.2 s with the nested form compiled, so those passes are about 2 s of it.
+## Tests
 
 `tests/pathb-ir-flat/run.sh` compares the two scripts on every IR file of the test suites, on files with one function for each rule
 of the inliner, and, given files as arguments, on those.

@@ -3,6 +3,7 @@
 # stamp (scripts/nfcxx-mrbbc.rb: the build's inputs and their digest). Shared by scripts/setup-mrbbc-scripts.rb (the driver's
 # helpers) and scripts/mrbbc-run.rb (any script, cached). Needs bc2cpp's gems (the Gemfile's prism): run under bundle exec.
 require 'open3'
+require 'rbconfig'
 require_relative '../bc2cpp/tools/script_world/mrbbc_build'
 require_relative 'nfcxx-mrbbc'
 
@@ -19,10 +20,23 @@ module NfcxxMrbbcBuild
     @cc_version = ''
   end
 
-  # what a build depends on besides its input files: WHAT (lines naming the program) and the toolchain's settings
-  def settings(what)
-    [*what, "value #{ENV.fetch('MRBBC_VALUE', '8')}", "cc #{cc}", "cc-version #{cc_version}",
-     "rt-cflags #{ENV.fetch('RT_CFLAGS', '')}", "qbe #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.qbe)}",
+  # The settings of a helper with a large heap (Helper#low_memory), [MRBBC_VALUE, RT_CFLAGS]: 4-byte values, which the runtime has on
+  # x86-64 Linux only among the 64-bit hosts, and a collection once half the live bytes were allocated instead of three times
+  # them. MRBBC_VALUE and RT_CFLAGS win.
+  def low_memory
+    host = RbConfig::CONFIG.values_at('host_os', 'host_cpu')
+    small = host[0].start_with?('linux') && %w[x86_64 amd64].include?(host[1])
+    [ENV.fetch('MRBBC_VALUE', small ? '4' : '8'), "-DMRBBC_GC_GROWTH_PERCENT=50 #{ENV.fetch('RT_CFLAGS', '')}".strip]
+  end
+
+  # [MRBBC_VALUE, RT_CFLAGS] of any other build
+  def defaults = [ENV.fetch('MRBBC_VALUE', '8'), ENV.fetch('RT_CFLAGS', '')]
+
+  # what a build depends on besides its input files: WHAT (lines naming the program) and the toolchain's settings (RUNTIME:
+  # low_memory's or defaults')
+  def settings(what, runtime: defaults)
+    [*what, "value #{runtime[0]}", "cc #{cc}", "cc-version #{cc_version}", "rt-cflags #{runtime[1]}",
+     "qbe #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.qbe)}",
      "lower #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.lower)}", "naraku #{ENV.fetch('MRBBC_NARAKU_DIR', '')}"]
   end
 
@@ -39,11 +53,11 @@ module NfcxxMrbbcBuild
 
   # build SOURCES (in load order) into EXE and write its stamp from SETTINGS; INPUTS are further files EXE goes stale against
   # (KEEP: those to list even outside the repository). IR_OUTPUT: where to keep the program's Path B IR, or nil. Returns EXE.
-  # Aborts (SystemExit) when the build fails.
-  def build(exe, sources:, settings:, return_status: false, inputs: [], keep: [], ir_output: nil)
+  # RUNTIME: as settings has it. Aborts (SystemExit) when the build fails.
+  def build(exe, sources:, settings:, return_status: false, inputs: [], keep: [], ir_output: nil, runtime: defaults)
     inputs = inputs.dup
     built = ScriptWorldMrbbcBuild.build(sources: sources, output: exe, return_status: return_status, inputs: inputs,
-                                        ir_output: ir_output)
+                                        ir_output: ir_output, value: runtime[0], rt_cflags: runtime[1])
     inputs += $LOADED_FEATURES + NfcxxMrbbc::TOOLCHAIN_EXTRA.flat_map { |pattern| Dir.glob(pattern, base: ROOT) }
     NfcxxMrbbc.write_stamp(built, settings, stamp_inputs(inputs, keep: keep))
     built

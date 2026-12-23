@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# scripts/pathb-ir-flat.rb (the IR as flat arrays) against scripts/pathb-ir-opt.rb: --prune-unused, alone and with --inline, writes
-# the same bytes for each IR file of the test suites, for the forms below and for the arguments' files. Exit status 3 of
+# scripts/pathb-ir-flat.rb (the IR as flat arrays) against scripts/pathb-ir-opt.rb: the passes of scripts/pathb-cc.rb, and
+# --prune-unused alone, write the same bytes for each IR file of the test suites, for the forms below and for the arguments' files. Exit status 3 of
 # pathb-ir-flat.rb (a part of the inliner it does not have) is counted, and checked for the files made here. PATHB_IR_FLAT_BIN names a compiled helper to run
 # instead of the script.
 #
@@ -114,7 +114,10 @@ compare() {  # I FILE OPTIONS...: one line, the outcome
   fi
 }
 check() {
-  case $2 in */forms.ir) ;; *) compare "$1.i" "$2" --prune-unused --inline --scope-facts --max-caller=30000 ;; esac   # as the driver has it
+  case $2 in */forms.ir) ;; *) compare "$1.i" "$2" --prune-unused --strip-leaf-eh --inline --hoist-pure --scope-facts --max-caller=30000 --shrink-eh-frames ;; esac   # as the driver has it
+  case $2 in
+    tests/pathb-ir-opt/* | */inline.ir) compare "$1.c" "$2" --strip-leaf-eh --hoist-pure --shrink-eh-frames ;;   # (their cases, as written)
+  esac
   case $2 in
     tests/* | */forms.ir) ;;   # (forms.ir: functions with no params, which the inliner does not take)
     *)
@@ -140,4 +143,11 @@ grep -q 'function "unused"' "$work/0.got" && { echo "FAIL: an unused function wa
 # the hand-written callees are inlined
 grep -q '"r.i[0-9]*"' "$work/1.a.got" && grep -q 'eh-resume-outer' "$work/1.a.got" && grep -q '"done.i' "$work/1.a.got" ||
   { echo "FAIL: inline.ir was not inlined"; exit 1; }
+# and the other passes found something to do
+cat "$work"/*.got | grep -q '"pc.v.1"' || { echo "FAIL: no pure call was memoised"; exit 1; }
+for x in "--strip-leaf-eh strip_leaf_eh" "--shrink-eh-frames strip_kind1"; do
+  f=tests/pathb-ir-opt/${x#* }.ir
+  "${flat[@]}" "${x% *}" "$f" > "$work/eh.got" && "${flat[@]}" --prune-unused "$f" > "$work/eh.none" || exit 1
+  cmp -s "$work/eh.got" "$work/eh.none" && { echo "FAIL: ${x% *} did nothing on $f"; exit 1; }
+done
 echo "pathb-ir-flat: $n files, the same output as pathb-ir-opt.rb"

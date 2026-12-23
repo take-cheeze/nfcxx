@@ -1,13 +1,14 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# The Path B IR as flat arrays, and two passes of scripts/pathb-ir-opt.rb written on them: --prune-unused and --inline, with the
+# The Path B IR as flat arrays, and the passes of scripts/pathb-ir-opt.rb that scripts/pathb-cc.rb runs, written on them, with the
 # same output byte for byte (tests/pathb-ir-flat/run.sh compares them). docs/notes/pathb-ir-flat.md has the measurements.
 #
-#   scripts/pathb-ir-flat.rb --prune-unused [--inline] [--scope-facts] [--max-depth=N] [--max-callee=N] [--max-caller=N]
-#                            [--max-growth=F] [--max-tiny=N] [--tiers=A,B] [--report] [FILE.ir | -]
+#   scripts/pathb-ir-flat.rb [--prune-unused] [--strip-leaf-eh] [--inline] [--hoist-pure] [--shrink-eh-frames] [--scope-facts]
+#                            [--max-depth=N] [--max-callee=N] [--max-caller=N] [--max-growth=F] [--max-tiny=N] [--tiers=A,B]
+#                            [--nothrow-extern=NAME,NAME] [--report] [FILE.ir | -]
 #
-# Exit status 3: the module or an option needs a part of the inliner that is not here (dynamic exception specifications, device
+# Exit status 3: the module or an option needs a part of pathb-ir-opt.rb that is not here (dynamic exception specifications, device
 # modules, policies); nothing is written.
 #
 # pathb-ir-opt.rb holds the IR as nested Arrays of Strings: an object for every form and for every atom. Here a top-level form is
@@ -20,6 +21,11 @@
 # whole forms is copied as it is, wherever it goes.
 #
 # It keeps to the Ruby that mrbbc compiles (the driver's helpers): no Regexp, no Marshal.
+
+# YJIT, where the Ruby has it, as in pathb-ir-opt.rb (PATHB_IR_OPT_JIT=0: the interpreter)
+if RUBY_ENGINE == "ruby" && defined?(RubyVM::YJIT) && RubyVM::YJIT.respond_to?(:enable) && ENV["PATHB_IR_OPT_JIT"] != "0"
+  RubyVM::YJIT.enable
+end
 
 class FlatError < StandardError; end
 class FlatUnsupported < StandardError; end
@@ -79,6 +85,7 @@ class FlatIR
   STRING = 5    # "x"
 
   attr_reader :forms, :names, :kinds, :syms, :texts
+  attr_reader :nothrow    # the number of a name -> FlatPass#nothrow?, once asked (or --nothrow-extern)
 
   def initialize
     @forms = []
@@ -86,6 +93,7 @@ class FlatIR
     @kinds = []    # its kind
     @syms = []     # the number of the name it quotes ("f", $"f", &"f" and @"f" have one), or -1
     @texts = []    # the number of a name -> its text
+    @nothrow = []
     @number = {}
     @short = {}    # an atom of up to 7 bytes, as the Integer of its bytes -> its op
     @long = {}     # a longer atom's text -> its op
@@ -132,6 +140,7 @@ class FlatIR
     if b == 37
       r = register(s)
       return r if r
+      raise FlatUnsupported, "an atom that starts with % and is no register" if s.bytesize > 1
     end
     kind = OTHER
     sym = -1
@@ -494,6 +503,178 @@ FLAT_NOTHROW = %w[memcpy memmove memset memcmp memchr strlen strcmp strncmp strc
                   _ZdlPv _ZdlPvm _ZdaPv _ZdaPvm _ZdlPvSt11align_val_t _ZdlPvmSt11align_val_t _ZdaPvSt11align_val_t
                   _ZdaPvmSt11align_val_t].freeze
 
+# What the passes share: questions about a form's nodes.
+class FlatPass
+  def initialize(ir)
+    @ir = ir
+  end
+
+  # Whether the atom at i of f is of a kind.
+  def kind?(f, i, kind)
+    return false if i < 0 || f.span[i] != 0
+
+    a = f.op[i]
+    a.is_a?(Integer) && a >= 0 && @ir.kinds[a] == kind
+  end
+
+  def local?(f, i)
+    kind?(f, i, FlatIR::LOCAL)
+  end
+
+  # scalar_size_of of the type at i, as text, or nil
+  def scalar_size(f, i)
+    if f.span[i] == 0
+      FLAT_SIZES[f.op[i]]
+    elsif f.op[i] == :ptr
+      "8"
+    elsif f.op[i] == :const && f.children(i).length == 1
+      scalar_size(f, i + 1)
+    end
+  end
+
+  # Whether a function that the module does not define lets no exception out (nothrow_extern?), by its name's number
+  def nothrow?(s)
+    known = @ir.nothrow
+    r = known[s]
+    return r unless r.nil?
+
+    name = @ir.texts[s]
+    known[s] = name.start_with?("__atomic_") || FLAT_NOTHROW.include?(name) ||
+               (name.start_with?("_Z") && (name.end_with?("D0Ev") || name.end_with?("D1Ev") || name.end_with?("D2Ev")))
+  end
+
+  # Whether nothing in f can throw, by itself (quiet_leaf?)
+  def quiet_leaf?(f)
+    op = f.op
+    i = 2
+    n = op.length
+    while i < n
+      a = op[i]
+      if a.is_a?(Symbol)
+        if a == :call && f.span[i] > 0
+          c = f.child(i, 1)
+          return false unless kind?(f, c, FlatIR::FUNC) && nothrow?(@ir.syms[op[c]])
+        elsif a != :"eh-noexcept"
+          s = a.name
+          return false if s.start_with?("eh-") || s.start_with?("throw")
+        end
+      end
+      i += 1
+    end
+    true
+  end
+
+  # The functions of forms by the number of their name (the last one of a name)
+  def functions(forms)
+    defs = []
+    forms.each { |f| defs[@ir.syms[f.op[1]]] = f if f.form?(0, :function) }
+    defs
+  end
+
+  # Whether the slot at c of f is an EH frame: a struct "__C..." of 200 bytes or more
+  def eh_frame?(f, c)
+    return false unless f.form?(c, :slot)
+
+    t = f.child(c, 1)
+    return false unless f.form?(t, :struct) && f.span[t] > 1 && @ir.atom_text(f.op[t + 1]).start_with?("\"__C")
+
+    s = f.child(c, 2)
+    s >= 0 && @ir.atom_text(f.op[s]).to_i >= 200
+  end
+
+  def eh_frames(f)
+    f.children(0, 1).select { |c| eh_frame?(f, c) }
+  end
+
+  # The functions that can let an exception out (throwing_functions): the number of a name -> true
+  def throwing(forms, defs)
+    syms = @ir.syms
+    bad = []
+    callers = []
+    work = []
+    forms.each do |f|
+      next unless f.form?(0, :function)
+
+      s = syms[f.op[1]]
+      next if !defs[s].equal?(f) || guarded?(f)
+
+      op = f.op
+      span = f.span
+      risky = false
+      i = 2
+      n = op.length
+      while i < n
+        if op[i] == :call && span[i] > 0
+          c = f.child(i, 1)
+          if kind?(f, c, FlatIR::FUNC)
+            g = syms[op[c]]
+            if defs[g]
+              list = callers[g]
+              if list.nil?
+                callers[g] = [s]
+              elsif list.last != s
+                list << s
+              end
+            elsif !nothrow?(g)
+              risky = true
+            end
+          else
+            risky = true
+          end
+        end
+        i += 1
+      end
+      if risky
+        bad[s] = true
+        work << s
+      end
+    end
+    until work.empty?
+      list = callers[work.pop]
+      next if list.nil?
+
+      list.each do |s|
+        next if bad[s]
+
+        bad[s] = true
+        work << s
+      end
+    end
+    bad
+  end
+
+  # guarded_function?: the kind byte 6 is stored in the function's first EH frame
+  def guarded?(f)
+    kids = f.children(0, 1)
+    frame = kids.find { |c| eh_frame?(f, c) }
+    return false if frame.nil?
+
+    slot = @ir.local_of(f.op[frame + 1])
+    regs = {}
+    kids.each do |c|
+      next unless f.form?(c, :let)
+
+      v = f.child(c, 2)
+      next unless f.form?(v, :offset) && f.op[v + 1] == slot
+
+      k = f.child(v, 1)
+      regs[f.op[c + 1]] = true if k >= 0 && f.span[k] == 0 && @ir.atom_text(f.op[k]) == "8"
+    end
+    return false if regs.empty?
+
+    kids.any? do |c|
+      next false unless f.form?(c, :store)
+
+      a = f.child(c, 1)
+      v = f.child(c, 2)
+      next false unless a >= 0 && f.span[a] == 0 && regs[f.op[a]] && f.form?(v, :const)
+
+      k = f.child(v, 1)
+      k >= 0 && f.span[k] == 0 && @ir.atom_text(f.op[k]) == "6"
+    end
+  end
+end
+
 # The facts of a function's header, which no inlining changes
 class FlatHead
   attr_accessor :always, :section, :noinline, :weak_attr, :ctor, :once_ok
@@ -579,11 +760,11 @@ end
 # --inline (inline_pass of pathb-ir-opt.rb). The order in which calls are visited, the numbers the copies take and the bookkeeping of
 # the size limits are those of that file: its comments say why. The rounds here visit only the calls a function has (sites), and
 # keep the facts of a rewritten function from the pieces that changed.
-class FlatInline
+class FlatInline < FlatPass
   attr_accessor :max_callee, :max_growth, :max_caller, :tiers, :tiny, :scope_facts, :max_depth
 
   def initialize(ir)
-    @ir = ir
+    super(ir)
     @max_callee = 150
     @max_growth = 2.0
     @max_caller = 0
@@ -712,34 +893,11 @@ class FlatInline
     list
   end
 
-  # scalar_size_of of the type at i, as text, or nil
-  def scalar_size(f, i)
-    if f.span[i] == 0
-      FLAT_SIZES[f.op[i]]
-    elsif f.op[i] == :ptr
-      "8"
-    elsif f.op[i] == :const && f.children(i).length == 1
-      scalar_size(f, i + 1)
-    end
-  end
-
   def empty_body?(f)
     f.children(0, 1).all? do |c|
       h = f.span[c] == 0 ? nil : f.op[c]
       FLAT_HEADER[h] || (h == :store && local?(f, f.child(c, 1))) || (h == :return && f.span[c] == 1)
     end
-  end
-
-  # Whether the atom at i of f is of a kind.
-  def kind?(f, i, kind)
-    return false if i < 0 || f.span[i] != 0
-
-    a = f.op[i]
-    a.is_a?(Integer) && a >= 0 && @ir.kinds[a] == kind
-  end
-
-  def local?(f, i)
-    kind?(f, i, FlatIR::LOCAL)
   end
 
   # The part of refusal that the form decides (form_refusal), and whether an asm operand needs a constant (asm_needs_constant?)
@@ -912,33 +1070,6 @@ class FlatInline
       i += 1
     end
     n
-  end
-
-  # Whether nothing in f can throw, by itself (quiet_leaf?)
-  def quiet_leaf?(f)
-    op = f.op
-    i = 2
-    n = op.length
-    while i < n
-      a = op[i]
-      if a.is_a?(Symbol)
-        if a == :call && f.span[i] > 0
-          c = f.child(i, 1)
-          return false unless kind?(f, c, FlatIR::FUNC) && nothrow?(@ir.texts[@ir.syms[op[c]]])
-        elsif a != :"eh-noexcept"
-          s = a.name
-          return false if s.start_with?("eh-") || s.start_with?("throw")
-        end
-      end
-      i += 1
-    end
-    true
-  end
-
-  def nothrow?(name)
-    return true if name.start_with?("__atomic_") || FLAT_NOTHROW.include?(name)
-
-    name.start_with?("_Z") && (name.end_with?("D0Ev") || name.end_with?("D1Ev") || name.end_with?("D2Ev"))
   end
 
   # The template of an early-returning callee, for a call with a destination or without: (loop (body STMTS... (break)) (step)), where
@@ -1858,19 +1989,1022 @@ class FlatInline
   end
 end
 
-FLAT_USAGE = "usage: pathb-ir-flat.rb --prune-unused [--inline] [--scope-facts] [--max-depth=N] [--max-callee=N] [--max-caller=N] " \
-             "[--max-growth=F] [--max-tiny=N] [--tiers=A,B] [--report] [FILE.ir | -]\n"
+# A function written again with some of its forms replaced: at has their indexes, ascending, and change(k), which the subclass
+# has, writes what goes in the place of the k-th to @buf. It returns whether the form goes (no other index is in it then); when it does
+# not, the form follows what was written.
+class FlatRewrite < FlatPass
+  def rewrite(f, at)
+    @buf ||= FlatBuf.new
+    @buf.reset
+    @f = f
+    @at = at
+    @e = 0
+    emit(0)
+    @buf.form
+  end
+
+  def emit(i)
+    op = @f.op
+    span = @f.span
+    at = @at
+    if @e < at.length && at[@e] == i
+      @e += 1
+      return if change(@e - 1)
+    end
+    n = span[i]
+    stop = i + n
+    if n == 0 || @e >= at.length || at[@e] >= stop
+      @buf.copy(op, span, i)
+      return
+    end
+    b = @buf.open(op[i])
+    j = i + 1
+    while j < stop
+      emit(j)
+      j += span[j] == 0 ? 1 : span[j]
+    end
+    @buf.close(b)
+  end
+end
+
+# --strip-leaf-eh and --shrink-eh-frames (strip_leaf_eh_pass, drop_unused_guards_pass and shrink_eh_frames_pass of
+# pathb-ir-opt.rb, whose comments give the rules)
+class FlatEh < FlatRewrite
+  CONTAINERS = { block: true, then: true, else: true, body: true, step: true, loop: true, if: true, switch: true }.freeze
+
+  def initialize(ir)
+    super(ir)
+    @top = ir.atom("@\"__curr_eh_stack_entry\"")
+    @region = ir.atom("@\"__eh_curr_region\"")
+  end
+
+  def change(_k)
+    true
+  end
+
+  def strip(forms, report)
+    total = 0
+    framed = forms.map { |f| f.form?(0, :function) ? eh_frames(f) : nil }
+    if framed.any? { |x| x && !x.empty? }
+      defs = functions(forms)
+      bad = throwing(forms, defs)
+      i = 0
+      while i < forms.length
+        if framed[i] && !framed[i].empty? && !throws?(forms[i], defs, bad)
+          at = dead(forms[i], framed[i])
+          if at && !at.empty?
+            total += at.length
+            forms[i] = rewrite(forms[i], at)
+          end
+        end
+        i += 1
+      end
+    end
+    $stderr.write("pathb-ir-flat: dropped #{total} EH frame statement(s) of functions that cannot throw\n") if report
+    forms
+  end
+
+  # throwing_calls(f, bad) > 0
+  def throws?(f, defs, bad)
+    op = f.op
+    span = f.span
+    i = 2
+    n = op.length
+    while i < n
+      if op[i] == :call && span[i] > 0
+        c = f.child(i, 1)
+        return true unless kind?(f, c, FlatIR::FUNC)
+
+        g = @ir.syms[op[c]]
+        return true unless nothrow?(g) || (defs[g] && !bad[g])
+      end
+      i += 1
+    end
+    false
+  end
+
+  # The atom at i, or nil for a form or no node
+  def atom_at(f, i)
+    i >= 0 && f.span[i] == 0 ? f.op[i] : nil
+  end
+
+  # The indexes of the statements that set up and read the frames (leaf_eh_function), or nil when what is left names one of the
+  # frames or of the registers that go
+  def dead(f, frames)
+    op = f.op
+    span = f.span
+    gone = {}     # the frames' atoms $"x" and the registers that went
+    frames.each { |c| gone[@ir.local_of(op[c + 1])] = true }
+    at = []
+    i = 2
+    n = op.length
+    while i < n
+      if span[i] == 0
+        i += 1
+        next
+      end
+      h = op[i]
+      drop = false
+      if h == :slot
+        a = atom_at(f, f.child(i, 0))
+        drop = kind?(f, i + 1, FlatIR::STRING) && !gone[@ir.local_of(a)].nil?
+      elsif h == :"life-start" || h == :"life-end"
+        a = atom_at(f, f.child(i, 0))
+        drop = a.is_a?(Integer) && a >= 0 && !gone[a].nil?
+      elsif h == :store
+        a = atom_at(f, f.child(i, 1))
+        drop = a == @top || a == @region || !gone[a].nil?
+      elsif h == :let
+        v = f.child(i, 2)
+        if v >= 0 && span[v] > 0
+          vh = op[v]
+          a = nil
+          if vh == :offset || vh == :index
+            a = atom_at(f, f.child(v, 0))
+          elsif vh == :bitcast || vh == :load
+            a = atom_at(f, f.child(v, 1))
+          end
+          if a && (!gone[a].nil? || (vh == :load && (a == @top || a == @region)))
+            drop = true
+            gone[op[i + 1]] = true
+          end
+        end
+      end
+      if drop
+        at << i
+        i += span[i]
+      else
+        i += 1
+      end
+    end
+    # what is left
+    k = 0
+    i = 2
+    while i < n
+      if k < at.length && at[k] == i
+        k += 1
+        i += span[i]
+      else
+        return nil if span[i] == 0 && op[i].is_a?(Integer) && !gone[op[i]].nil?
+
+        i += 1
+      end
+    end
+    at
+  end
+
+  # The (eh-noexcept) of the functions where nothing throws goes.
+  def drop_guards(forms, report)
+    n = 0
+    i = 0
+    while i < forms.length
+      f = forms[i]
+      if f.form?(0, :function)
+        at = f.children(0, 1).select { |c| f.form?(c, :"eh-noexcept") }
+        if !at.empty? && quiet_leaf?(f)
+          forms[i] = rewrite(f, at)
+          n += 1
+        end
+      end
+      i += 1
+    end
+    $stderr.write("pathb-ir-flat: dropped #{n} unused noexcept guard(s)\n") if report
+    forms
+  end
+
+  def shrink(forms, report)
+    saved = 0
+    forms.each do |f|
+      next unless f.form?(0, :function)
+
+      eh_frames(f).each do |c|
+        next if f.child(c, 3) < 0
+
+        e = extent(f, @ir.local_of(f.op[c + 1]))
+        next if e.nil?
+
+        k = f.child(c, 2)
+        old = @ir.atom_text(f.op[k]).to_i
+        size = (e + 7) / 8 * 8
+        next unless size < old
+
+        saved += old - size
+        f.op[k] = @ir.atom(size.to_s)
+      end
+    end
+    $stderr.write("pathb-ir-flat: cut #{saved} byte(s) off the EH frames\n") if report
+    forms
+  end
+
+  def mentions?(f, i, atom, regs)
+    op = f.op
+    span = f.span
+    stop = i + (span[i] == 0 ? 1 : span[i])
+    while i < stop
+      a = op[i]
+      return true if a.is_a?(Integer) && (a == atom || !regs[a].nil?) && span[i] == 0
+
+      i += 1
+    end
+    false
+  end
+
+  # The byte extent of the accesses to the frame $"x" with the atom `atom`, or nil when it is used in another way (eh_frame_extent)
+  def extent(f, atom)
+    op = f.op
+    span = f.span
+    regs = { atom => 0 }   # an address in the frame -> its offset
+    most = 16
+    i = 2
+    top = 2                # the next child of the function itself
+    n = op.length
+    while i < n
+      own = i == top
+      top += span[i] == 0 ? 1 : span[i] if own
+      if span[i] == 0
+        i += 1
+        next
+      end
+      h = op[i]
+      if CONTAINERS[h]
+        i += 1
+        next
+      end
+      after = i + span[i]
+      if own && h == :slot
+        i = after
+        next
+      end
+      known = false
+      if h == :let && f.child(i, 2) >= 0 && f.child(i, 3) < 0
+        v = f.child(i, 2)
+        if span[v] > 0
+          vh = op[v]
+          two = f.child(v, 1) >= 0 && f.child(v, 2) < 0
+          if two && (vh == :offset || vh == :bitcast)
+            a = atom_at(f, f.child(v, vh == :offset ? 0 : 1))
+            base = a.is_a?(Integer) ? regs[a] : nil
+            if base
+              known = true
+              if vh == :offset
+                k = f.child(v, 1)
+                t = span[k] == 0 ? @ir.atom_text(op[k]) : ""
+                return nil unless digits?(t)
+
+                base += t.to_i
+              end
+              regs[op[i + 1]] = base
+            end
+          elsif two && vh == :load
+            a = atom_at(f, f.child(v, 1))
+            base = a.is_a?(Integer) ? regs[a] : nil
+            if base
+              known = true
+              size = scalar_size(f, v + 1)
+              return nil if size.nil?
+
+              e = base + size.to_i
+              most = e if e > most
+            end
+          end
+        end
+      elsif (h == :"life-start" || h == :"life-end") && atom_at(f, f.child(i, 0)) == atom
+        known = true
+      elsif h == :store && f.child(i, 2) >= 0 && f.child(i, 3) < 0
+        a = atom_at(f, f.child(i, 1))
+        v = f.child(i, 2)
+        if a == @top && atom_at(f, v) == atom
+          known = true
+        elsif a.is_a?(Integer) && regs[a]
+          known = true
+          size = scalar_size(f, i + 1)
+          return nil if size.nil? || mentions?(f, v, atom, regs)
+
+          e = regs[a] + size.to_i
+          most = e if e > most
+        end
+      end
+      return nil if !known && mentions?(f, i, atom, regs)
+
+      i = after
+    end
+    most
+  end
+
+  def digits?(s)
+    return false if s.empty?
+
+    i = 0
+    n = s.bytesize
+    while i < n
+      b = s.getbyte(i)
+      return false if b < 48 || b > 57
+
+      i += 1
+    end
+    true
+  end
+end
+
+# What --hoist-pure knows of a function (hp_state): the roots of its registers (by number) and of what its slots hold, whether a
+# register's type is a pointer (nil: it has none), and the registers that a (set) writes
+class FlatRoots
+  attr_reader :regs, :pointer, :slots, :sets
+
+  def initialize
+    @regs = []
+    @pointer = []
+    @slots = {}
+    @sets = {}
+  end
+end
+
+# A function's writes and reads outside its frame (hp_summaries)
+class FlatEffect
+  attr_reader :w, :r, :opaque
+
+  def initialize(w, r, opaque)
+    @w = w
+    @r = r
+    @opaque = opaque
+  end
+end
+
+# A loop (hp_loop_info): what it writes, the registers it defines, and the flags of its memoised calls
+class FlatLoop
+  attr_reader :at, :flags
+  attr_accessor :w, :defs, :opaque
+
+  def initialize(at)
+    @at = at
+    @flags = []
+  end
+end
+
+# --hoist-pure (hoist_pure_pass of pathb-ir-opt.rb): a pure call in a loop, with arguments that the loop does not change, is computed
+# once per entry to the loop. The comments there say when that is right. A root of a pointer ("P0", "L:x", "G:x" and "U" there) is an
+# Integer here, 4 * i + kind: kind 0 unknown memory, 1 the i-th parameter's pointee, 2 a global and 3 a slot, i being the atom.
+# The analysis reads a register that has no roots yet as unknown memory, and a slot keeps what was once put in it, so the result
+# depends on the order of the visits: it is the order of that file.
+class FlatHoist < FlatRewrite
+  UNKNOWN = [0].freeze
+  NONE = [].freeze
+  OPAQUE = { "asm-block": true, "asm-decl": true, fence: true, "load.v": true, "store.v": true, label: true }.freeze
+  LET = 0
+  SET = 1
+  CALL = 2
+  RETURN = 3
+  STORE = 4
+
+  def initialize(ir)
+    super(ir)
+    @single = {}    # a root -> the Array of it alone
+    @a0 = ir.atom("0")
+    @a1 = ir.atom("1")
+    @a8 = ir.atom("8")
+  end
+
+  def single(root)
+    @single[root] ||= [root].freeze
+  end
+
+  # hp_ptr? of the type at i
+  def pointer?(f, i)
+    return false if i < 0
+
+    op = f.op
+    span = f.span
+    while span[i] > 1 && (op[i] == :const || op[i] == :volatile) && (span[i + 1] == 0 ? 1 : span[i + 1]) == span[i] - 1
+      i += 1
+    end
+    span[i] > 0 && op[i] == :ptr
+  end
+
+  # The size of the type at i when it is one of HP_SIZES, as text
+  def plain_size(f, i)
+    return nil if i < 0 || f.span[i] != 0 || f.op[i] == :signed_char
+
+    f.op[i].is_a?(Symbol) ? FLAT_SIZES[f.op[i]] : nil
+  end
+
+  def reg_roots(st, a)
+    st.regs[-a - 1] || UNKNOWN
+  end
+
+  # hp_base_roots of the node at i
+  def base_roots(f, i, st)
+    return NONE if i < 0
+
+    a = f.op[i]
+    if f.span[i] == 0
+      return NONE if a.is_a?(Symbol)
+      return roots(f, i, st) if a >= 0
+
+      return st.pointer[-a - 1] == false ? UNKNOWN : reg_roots(st, a)
+    end
+    case a
+    when :const, :null then NONE
+    when :load, :offset, :index, :bitcast then roots(f, i, st)
+    else UNKNOWN
+    end
+  end
+
+  # hp_roots of the node at i
+  def roots(f, i, st)
+    return NONE if i < 0
+
+    a = f.op[i]
+    if f.span[i] == 0
+      return NONE if a.is_a?(Symbol)
+      return st.sets[a] ? UNKNOWN : reg_roots(st, a) if a < 0
+
+      k = @ir.kinds[a]
+      return single(a * 4 + 3) if k == FlatIR::LOCAL
+      return single(a * 4 + 2) if k == FlatIR::GLOBAL || k == FlatIR::EH_TOP
+
+      return NONE
+    end
+    case a
+    when :const, :null then NONE
+    when :load
+      return NONE unless pointer?(f, f.child(i, 0))
+
+      c = f.child(i, 1)
+      local?(f, c) ? (st.slots[f.op[c]] || NONE) : UNKNOWN
+    when :offset, :index then base_roots(f, f.child(i, 0), st)
+    when :bitcast then pointer?(f, f.child(i, 0)) ? base_roots(f, f.child(i, 1), st) : NONE
+    else pointer?(f, f.child(i, 0)) ? UNKNOWN : NONE
+    end
+  end
+
+  def add_slot(st, slot, add)
+    old = st.slots[slot] || NONE
+    all = old
+    add.each { |r| all = all + [r] unless all.include?(r) }
+    return false if all.length == old.length
+
+    st.slots[slot] = all
+    true
+  end
+
+  # The slots whose address is in list hold unknown memory from now on. Whether that is new
+  def escape(list, st)
+    changed = false
+    list.each { |r| changed = true if r & 3 == 3 && add_slot(st, r >> 2, UNKNOWN) }
+    changed
+  end
+
+  # hp_state
+  def state(f)
+    st = FlatRoots.new
+    op = f.op
+    span = f.span
+    f.children(0, 1).each do |c|
+      next unless f.form?(c, :params)
+
+      f.children(c).each_with_index do |p, i|
+        a = op[p + 1]
+        next unless span[p] > 1 && a.is_a?(Integer) && a < 0
+
+        st.regs[-a - 1] = single(i * 4 + 1)
+        t = f.child(p, 2)
+        st.pointer[-a - 1] = t < 0 ? nil : pointer?(f, t)
+      end
+    end
+    # the statements, two entries each: the kind and the index
+    lets = []
+    effects = []
+    steps = []
+    i = 0
+    n = op.length
+    while i < n
+      if span[i] > 0
+        k = case op[i]
+            when :let then LET
+            when :set then SET
+            when :call then CALL
+            when :return then RETURN
+            when :store then STORE
+            end
+        if k
+          st.sets[op[i + 1]] = true if k == SET
+          (k == LET ? lets : effects) << k << i
+          steps << k << i
+        end
+      end
+      i += 1
+    end
+    changed = step(f, st, lets)
+    changed = true if step(f, st, effects)
+    while changed
+      changed = step(f, st, steps)
+    end
+    st
+  end
+
+  # One visit of the statements of list. Whether something changed
+  def step(f, st, list)
+    op = f.op
+    span = f.span
+    changed = false
+    j = 0
+    while j < list.length
+      k = list[j]
+      i = list[j + 1]
+      j += 2
+      if k == LET
+        a = op[i + 1]
+        next unless a.is_a?(Integer) && a < 0
+
+        t = f.child(i, 1)
+        x = -a - 1
+        st.pointer[x] = pointer?(f, t)
+        r = st.sets[a] ? UNKNOWN : roots(f, t < 0 ? -1 : f.child(i, 2), st)
+        old = st.regs[x]
+        unless old.equal?(r) || old == r
+          st.regs[x] = r
+          changed = true
+        end
+      elsif k == CALL
+        c = f.child(i, 2)
+        stop = i + span[i]
+        while c >= 0 && c < stop
+          changed = true if escape(roots(f, c, st), st)
+          c += span[c] == 0 ? 1 : span[c]
+        end
+      elsif k == RETURN
+        changed = true if span[i] > 1 && escape(roots(f, i + 1, st), st)
+      elsif k == SET
+        changed = true if escape(roots(f, f.child(i, 1), st), st)
+      else
+        r = roots(f, f.child(i, 2), st)
+        changed = true if escape(r, st)
+        a = f.child(i, 1)
+        if local?(f, a)
+          add = if pointer?(f, i + 1) then r
+                elsif plain_size(f, i + 1) then NONE
+                else UNKNOWN
+                end
+          changed = true if add_slot(st, op[a], add)
+        else
+          changed = true if escape(roots(f, a, st), st)
+        end
+      end
+    end
+    changed
+  end
+
+  # The state of the function with the number g, made when it is first asked for
+  def state_of(g)
+    @states[g] ||= state(@defs[g])
+  end
+
+  # The function's stores, loads and calls (hp_items), two entries each: 0 and the index of a store's address, 1 and that of a load's, 2
+  # and a call's index; nil when it is opaque by itself.
+  def items(f)
+    op = f.op
+    span = f.span
+    out = []
+    i = 0
+    n = op.length
+    while i < n
+      if span[i] > 0
+        h = op[i]
+        if h == :store
+          out << 0 << f.child(i, 1)
+        elsif h == :load
+          out << 1 << f.child(i, 1)
+        elsif h == :call
+          return nil if callee(f, i) < 0
+
+          out << 2 << i
+        elsif OPAQUE[h]
+          return nil
+        end
+      end
+      i += 1
+    end
+    out
+  end
+
+  # The number of the module's function that the call at i calls, or -1
+  def callee(f, i)
+    c = f.child(i, 1)
+    return -1 unless kind?(f, c, FlatIR::FUNC)
+
+    g = @ir.syms[f.op[c]]
+    @defs[g] ? g : -1
+  end
+
+  # The roots q of a callee as the call at i has them (hp_map), added to the Hash out
+  def map_roots(q, f, i, st, out)
+    q.each do |r|
+      if r & 3 == 1
+        c = f.child(i, 2 + (r >> 2))
+        if c >= 0
+          base_roots(f, c, st).each { |x| out[x] = true }
+        else
+          out[0] = true
+        end
+      else
+        out[r] = true
+      end
+    end
+  end
+
+  # The effects of the module's functions (hp_summaries)
+  def summaries(order)
+    summ = @summ
+    open = []
+    its = []
+    calls = []
+    order.each do |g|
+      f = @defs[g]
+      list = items(f)
+      if list.nil?
+        summ[g] = FlatEffect.new(NONE, NONE, true)
+        next
+      end
+      st = state_of(g)
+      own = []     # as items, with the roots in place of an address
+      to = []
+      j = 0
+      while j < list.length
+        k = list[j]
+        if k == 2
+          own << 2 << list[j + 1]
+          c = callee(f, list[j + 1])
+          to << c unless to.include?(c)
+        else
+          own << k << roots(f, list[j + 1], st)
+        end
+        j += 2
+      end
+      its[g] = own
+      calls[g] = to
+      summ[g] = FlatEffect.new(NONE, NONE, false)
+      open << g
+    end
+    tick = 0
+    changed_at = []
+    computed_at = []
+    changed = true
+    while changed
+      changed = false
+      open.each do |g|
+        next if summ[g].opaque
+
+        at = computed_at[g]
+        next if at && calls[g].none? { |c| (changed_at[c] || 0) > at }
+
+        s = summary(@defs[g], its[g], @states[g])
+        computed_at[g] = tick
+        next if same?(s, summ[g])
+
+        summ[g] = s
+        tick += 1
+        changed_at[g] = tick
+        changed = true
+      end
+    end
+  end
+
+  def summary(f, list, st)
+    w = {}
+    r = {}
+    j = 0
+    while j < list.length
+      k = list[j]
+      x = list[j + 1]
+      j += 2
+      if k == 0
+        x.each { |q| w[q] = true }
+      elsif k == 1
+        x.each { |q| r[q] = true }
+      else
+        s = @summ[callee(f, x)]
+        return FlatEffect.new(NONE, NONE, true) if s.opaque
+
+        map_roots(s.w, f, x, st, w)
+        map_roots(s.r, f, x, st, r)
+      end
+    end
+    FlatEffect.new(outer(w), outer(r), false)
+  end
+
+  # The roots that are not slots
+  def outer(h)
+    out = []
+    h.each { |q, _| out << q if q & 3 != 3 }
+    out
+  end
+
+  def same?(a, b)
+    a.opaque == b.opaque && a.w.length == b.w.length && a.r.length == b.r.length && a.w.all? { |q| b.w.include?(q) } &&
+      a.r.all? { |q| b.r.include?(q) }
+  end
+
+  # hp_norm of the keys of h: a parameter's pointee is unknown memory to a loop
+  def norm(h)
+    out = {}
+    h.each { |q, _| out[q & 3 == 1 ? 0 : q] = true }
+    out
+  end
+
+  # hp_loop_info, for a loop that has a call to look at
+  def loop_info(l, f, st)
+    return unless l.w.nil?
+
+    w = {}
+    l.defs = {}
+    l.opaque = false
+    op = f.op
+    span = f.span
+    i = l.at
+    stop = i + span[i]
+    while i < stop
+      if span[i] > 0
+        h = op[i]
+        if h == :let || h == :set
+          l.defs[op[i + 1]] = true
+        elsif h == :store
+          roots(f, f.child(i, 1), st).each { |q| w[q] = true }
+        elsif h == :call
+          g = callee(f, i)
+          if g < 0 || @summ[g].opaque
+            l.opaque = true
+          else
+            map_roots(@summ[g].w, f, i, st, w)
+          end
+        elsif OPAQUE[h]
+          l.opaque = true
+        end
+      end
+      i += 1
+    end
+    l.w = norm(w)
+  end
+
+  # hp_memo_candidate? of the statement at i in the loop l
+  def candidate?(f, i, l, st)
+    return false unless f.form?(i, :let)
+
+    c = f.child(i, 2)
+    return false unless f.form?(c, :call)
+
+    g = callee(f, c)
+    return false unless g >= 0 && @pure[g]
+
+    t = f.child(i, 1)
+    return false unless plain_size(f, t) || pointer?(f, t)
+
+    loop_info(l, f, st)
+    return false if l.opaque
+
+    span = f.span
+    j = f.child(c, 2)
+    stop = c + span[c]
+    while j >= 0 && j < stop
+      a = f.op[j]
+      if span[j] == 0
+        return false if a.is_a?(Integer) && a < 0 && l.defs[a]
+
+        j += 1
+      else
+        return false unless a == :const || a == :null
+
+        j += span[j]
+      end
+    end
+    return true if l.w.empty?
+
+    r = {}
+    map_roots(@summ[g].r, f, c, st, r)
+    r = norm(r)
+    !(l.w[0] || r[0] || r.any? { |q, _| l.w[q] })
+  end
+
+  # The calls to memoise in the children of the form at i, in the loop l (nil: in none), as hp_rewrite meets them
+  def find(f, i, l, st)
+    span = f.span
+    j = i + 1
+    stop = i + span[i]
+    while j < stop
+      n = span[j]
+      if n == 0
+        j += 1
+        next
+      end
+      if f.op[j] == :loop
+        inner = FlatLoop.new(j)
+        f.children(j).each { |c| find(f, c, inner, st) if span[c] > 0 }
+        @found[j] = inner unless inner.flags.empty?
+      elsif l && candidate?(f, j, l, st)
+        @count += 1
+        l.flags << @count
+        @found[j] = @count
+      else
+        find(f, j, l, st)
+      end
+      j += n
+    end
+  end
+
+  def flag_store(k, value)
+    b = @buf
+    s = b.open(:store)
+    b.atom(:bool)
+    b.atom(@ir.atom("$\"pc.d.#{k}\""))
+    c = b.open(:const)
+    b.atom(:bool)
+    b.atom(value)
+    b.close(c)
+    b.close(s)
+  end
+
+  # Before a loop: its flags reset. In place of a call: hp_memo_stmts
+  def change(k)
+    i = @at[k]
+    x = @found[i]
+    b = @buf
+    unless x.is_a?(Integer)
+      x.flags.each { |d| flag_store(d, @a0) }
+      return false
+    end
+    f = @f
+    t = f.child(i, 1)
+    flag = -(@next + 2 * (x - 1)) - 1
+    value = @ir.atom("$\"pc.v.#{x}\"")
+    block = b.open(:block)
+    s = b.open(:let)
+    b.atom(flag)
+    b.atom(:bool)
+    c = b.open(:load)
+    b.atom(:bool)
+    b.atom(@ir.atom("$\"pc.d.#{x}\""))
+    b.close(c)
+    b.close(s)
+    test = b.open(:if)
+    b.atom(flag)
+    b.close(b.open(:then))
+    other = b.open(:else)
+    inner = b.open(:block)
+    s = b.open(:let)
+    b.atom(flag - 1)
+    b.copy(f.op, f.span, t)
+    b.copy(f.op, f.span, f.child(i, 2))
+    b.close(s)
+    s = b.open(:store)
+    b.copy(f.op, f.span, t)
+    b.atom(value)
+    b.atom(flag - 1)
+    b.close(s)
+    flag_store(x, @a1)
+    b.close(inner)
+    b.close(other)
+    b.close(test)
+    b.close(block)
+    s = b.open(:let)
+    b.atom(f.op[i + 1])
+    b.copy(f.op, f.span, t)
+    c = b.open(:load)
+    b.copy(f.op, f.span, t)
+    b.atom(value)
+    b.close(c)
+    b.close(s)
+    true
+  end
+
+  # The function g with the slots of its memoised calls (types: where each has its type in f) after its header (insert_slots)
+  def with_slots(g, f, types)
+    at = 2
+    g.children(0, 1).each { |c| at = c + g.span[c] if g.span[c] > 0 && FLAT_HEADER[g.op[c]] }
+    b = @buf.reset
+    b.op.concat(g.op[0, at])
+    b.span.concat(g.span[0, at])
+    types.each_with_index do |t, k|
+      s = b.open(:slot)
+      b.atom(@ir.atom("\"pc.d.#{k + 1}\""))
+      b.atom(:bool)
+      b.atom(@a1)
+      b.atom(@a1)
+      b.close(s)
+      size = plain_size(f, t)
+      size = size ? @ir.atom(size) : @a8
+      s = b.open(:slot)
+      b.atom(@ir.atom("\"pc.v.#{k + 1}\""))
+      b.copy(f.op, f.span, t)
+      b.atom(size)
+      b.atom(size)
+      b.close(s)
+    end
+    n = g.op.length - at
+    b.op.concat(g.op[at, n])
+    b.span.concat(g.span[at, n])
+    b.close(0)
+    b.form
+  end
+
+  # Whether f has a loop and calls a pure function
+  def work?(f)
+    op = f.op
+    span = f.span
+    looped = false
+    calls = false
+    i = 2
+    n = op.length
+    while i < n
+      if span[i] > 0
+        if op[i] == :loop
+          looped = true
+        elsif op[i] == :call && !calls
+          g = callee(f, i)
+          calls = true if g >= 0 && @pure[g]
+        end
+        return true if looped && calls
+      end
+      i += 1
+    end
+    false
+  end
+
+  def run(forms, report)
+    syms = @ir.syms
+    @defs = functions(forms)
+    @states = []
+    @summ = []
+    @pure = []
+    order = []
+    seen = []
+    forms.each do |f|
+      next unless f.form?(0, :function)
+
+      g = syms[f.op[1]]
+      order << g unless seen[g]
+      seen[g] = true
+    end
+    summaries(order)
+    any = false
+    order.each do |g|
+      s = @summ[g]
+      any = @pure[g] = true if !s.opaque && s.w.empty?
+    end
+    if any
+      bad = throwing(forms, @defs)
+      any = false
+      order.each do |g|
+        next unless @pure[g]
+
+        if bad[g] then @pure[g] = nil else any = true end
+      end
+    end
+    total = 0
+    i = any ? 0 : forms.length
+    while i < forms.length
+      f = forms[i]
+      if f.form?(0, :function) && work?(f)
+        @found = {}
+        @count = 0
+        find(f, 0, nil, state_of(syms[f.op[1]]))
+        if @count > 0
+          total += @count
+          low = -1    # the largest register is the smallest op
+          f.op.each { |a| low = a if a.is_a?(Integer) && a < low }
+          @next = -low
+          at = @found.keys.sort
+          types = at.select { |j| @found[j].is_a?(Integer) }.map { |j| f.child(j, 1) }
+          forms[i] = with_slots(rewrite(f, at), f, types)
+        end
+      end
+      i += 1
+    end
+    @defs = @states = @summ = nil
+    $stderr.write("pathb-ir-flat: memoised #{total} pure call(s) in loops\n") if report
+    forms
+  end
+end
+
+FLAT_USAGE = "usage: pathb-ir-flat.rb [--prune-unused] [--strip-leaf-eh] [--inline] [--hoist-pure] [--shrink-eh-frames] " \
+             "[--scope-facts] [--max-depth=N] [--max-callee=N] [--max-caller=N] [--max-growth=F] [--max-tiny=N] [--tiers=A,B] " \
+             "[--nothrow-extern=NAME,NAME] [--report] [FILE.ir | -]\n"
 
 def flat_main(argv)
   file = nil
   prune = false
   inline = false
+  strip = false
+  hoist = false
+  shrink = false
   report = false
   ir = FlatIR.new
   pass = FlatInline.new(ir)
   argv.each do |a|
     if a == "--prune-unused" then prune = true
     elsif a == "--inline" then inline = true
+    elsif a == "--strip-leaf-eh" then strip = true
+    elsif a == "--hoist-pure" then hoist = true
+    elsif a == "--shrink-eh-frames" then shrink = true
+    elsif a.start_with?("--nothrow-extern=") then a[17..-1].split(",").each { |x| ir.nothrow[ir.number_of(x)] = true }
     elsif a == "--scope-facts" then pass.scope_facts = true
     elsif a == "--report" then report = true
     elsif a.start_with?("--max-depth=") then pass.max_depth = a[12..-1].to_i
@@ -1885,7 +3019,7 @@ def flat_main(argv)
       return 3
     end
   end
-  unless prune
+  unless prune || inline || strip || hoist || shrink
     $stderr.write(FLAT_USAGE)
     return 1
   end
@@ -1894,13 +3028,21 @@ def flat_main(argv)
     if inline && (text.include?("(eh-spec") || text.include?("work_group_static") || text.include?("reqd-sub-group-size"))
       raise FlatUnsupported, "a dynamic exception specification or a device's work-group"
     end
+    raise FlatUnsupported, "a device module" if inline && !prune && text.include?("__nfcxx_sycl_entry_")
+
     forms = ir.read(text).forms
     text = nil
-    forms = FlatPrune.new(ir).run(forms, report)
-    if inline
-      forms = pass.run(forms, report)
-      forms = FlatPrune.new(ir).run(forms, report)
-    end
+    # the order of pathb-ir-opt.rb's main, which says why
+    eh = FlatEh.new(ir)
+    forms = FlatPrune.new(ir).run(forms, report) if prune
+    forms = eh.strip(forms, report) if strip
+    forms = pass.run(forms, report) if inline
+    forms = FlatPrune.new(ir).run(forms, false) if prune && inline
+    forms = FlatHoist.new(ir).run(forms, report) if hoist
+    forms = eh.strip(forms, report) if strip && inline
+    forms = eh.drop_guards(forms, report) if strip
+    forms = FlatPrune.new(ir).run(forms, report) if prune && inline
+    forms = eh.shrink(forms, report) if shrink
   rescue FlatError => e
     $stderr.write("error: #{e.message}\n")
     return 1
