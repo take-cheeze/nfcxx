@@ -2814,6 +2814,7 @@ static int check_arity(const MDef *d, long argc, long kw) {
   /* kw: 0 for no keyword argument, 1 for keywords, 2 for an empty `**h` splat (see mrbbc_kw_flag). Keywords count as a
    * positional argument of a method without keyword parameters; an empty splat does so only for the fast path of ENTER. */
   long count = argc + (kw == 1 && !d->kd ? 1 : 0);
+  if (d->id < 0) return -1; /* an undef's row is no method: the finder's miss, whatever the count */
   if (kw == 2 && !d->kd && d->fast) count = argc + 1;
   if (count < d->min || (d->max >= 0 && count > d->max)) arity_error(d, argc, kw, count);
   return def_pending(d);
@@ -4058,20 +4059,17 @@ static MClass *class_value_start(const MV *v) {
 
 int mrbbc_find(const MV *self, const char *name, long argc, long kw) {
   MDef buf;
-  if (tag_of(self) == MRBBC_CLS) {
-    const MDef *s = find_sdef_chain(cls_of(self), name, &buf);
-    if (s != NULL) return check_arity(s, argc, kw);
-  }
-  if (tag_of(self) == MRBBC_OBJ) {
-    const MDef *s = find_obj_sdef(self, name, &buf);
-    if (s != NULL) return check_arity(s, argc, kw);
-  }
+  const MDef *s = NULL;
+  /* (a row of id < 0 is an undef's: the name is no method from there up, and the lookup stops) */
+  if (tag_of(self) == MRBBC_CLS) s = find_sdef_chain(cls_of(self), name, &buf);
+  if (tag_of(self) == MRBBC_OBJ) s = find_obj_sdef(self, name, &buf);
+  if (s != NULL && s->id >= 0) return check_arity(s, argc, kw);
   MClass *start = tag_of(self) == MRBBC_OBJ ? obj_of(self)->cls : tag_of(self) == MRBBC_CLS ? class_value_start(self) : object_cls();
   const MDef *d;
   /* a value of a core class the program reopens: its methods, then Object's (the core class's chain) */
   if (tag_of(self) != MRBBC_OBJ && tag_of(self) != MRBBC_CLS && class_of_value(self) != NULL) start = class_of_value(self);
-  d = find_chain(start, name, NULL, &buf);
-  if (d != NULL) return check_arity(d, argc, kw);
+  d = s != NULL ? NULL : find_chain(start, name, NULL, &buf);
+  if (d != NULL && d->id >= 0) return check_arity(d, argc, kw);
   {
     char msg[256];
     const char *cname = tag_of(self) == MRBBC_OBJ ? obj_of(self)->cls->name : "Object";
