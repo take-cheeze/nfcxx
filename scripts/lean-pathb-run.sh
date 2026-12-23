@@ -2,17 +2,41 @@
 # Typecheck a Lean 4 file (verifying all proofs), export ENTRY_DECL via LeanPathB,
 # lower through lean_lower -> pathb-qbe-emit.rb -> QBE -> cc, and run it.
 #
-# Usage: scripts/lean-pathb-run.sh [-o OUT] FILE.lean ENTRY_DECL [ARGS...]
+# Usage: scripts/lean-pathb-run.sh [-o OUT | -l OUT | -s DIR | -c DIR] FILE.lean ENTRY_DECL [ARGS...]
 #   -o OUT  keep the program as OUT instead of running it (ARGS are then not allowed)
+#   -l OUT  build a shared library OUT from the module and the runtime, without the driver, for a host program:
+#           ENTRY_DECL must be a `String -> String` function, which the host calls through leanrt_call_string
+#           (tests/lean-pathb/runtime/leanrt.h)
+#   -s DIR  like -l, but stop before the C compiler: write to DIR the module's assembly (for this machine's
+#           architecture), the runtime's sources and a build.sh that makes the shared library from them. For
+#           building the library where there is a C compiler but no Lean, Ruby or QBE (a manylinux container).
+#   -c DIR  like -s, but the module is written as portable C (scripts/lean-pathb-c-emit.rb) and the runtime is built
+#           without its POSIX-only parts: for targets QBE has no assembly for, or none that was ever run -- macOS,
+#           Windows, WebAssembly. The same DIR builds on all of them; see its build.sh for the flags.
 #   ARGS    the command line of the program (a `main : List String -> IO _` entry reads them)
 set -euo pipefail
 out_bin=
+out_lib=
+out_src=
+out_c=
 if [ "${1:-}" = -o ]; then
   out_bin=${2:?-o needs a path}
   shift 2
+elif [ "${1:-}" = -l ]; then
+  out_lib=${2:?-l needs a path}
+  out_bin=$out_lib
+  shift 2
+elif [ "${1:-}" = -s ]; then
+  out_src=${2:?-s needs a directory}
+  out_bin=$out_src
+  shift 2
+elif [ "${1:-}" = -c ]; then
+  out_c=${2:?-c needs a directory}
+  out_bin=$out_c
+  shift 2
 fi
 if [ "$#" -lt 2 ] || { [ -n "$out_bin" ] && [ "$#" -ne 2 ]; }; then
-  echo "usage: $0 [-o OUT] FILE.lean ENTRY_DECL [ARGS...]" >&2
+  echo "usage: $0 [-o OUT | -l OUT | -s DIR | -c DIR] FILE.lean ENTRY_DECL [ARGS...]" >&2
   exit 2
 fi
 src_file=$1
@@ -26,8 +50,15 @@ if [ -z "$qbe" ] || [ ! -x "$qbe" ]; then
   exit 1
 fi
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/lean-pathb-run-XXXXXX")
-trap 'rm -rf "$work"' EXIT
+# LEANPATHB_WORK=DIR keeps the intermediate files (out.lcnf, out.ir, ...) there: function K of the lowered module is
+# the K-th `(fun NAME` of out.lcnf, counting from 0, which is how a `leanf_K` in a backtrace gets its Lean name.
+if [ -n "${LEANPATHB_WORK:-}" ]; then
+  work=$LEANPATHB_WORK
+  mkdir -p "$work"
+else
+  work=$(mktemp -d "${TMPDIR:-/tmp}/lean-pathb-run-XXXXXX")
+  trap 'rm -rf "$work"' EXIT
+fi
 
 if [ "${LEANPATHB_SKIP_LAKE:-0}" != 1 ]; then
   (cd "$root/lean" && lake build LeanPathB >/dev/null)
@@ -48,7 +79,11 @@ dynlib_flag=()
 if [ -f "$lean_path/libLeanPathB-Export-1.so" ]; then
   dynlib_flag=(--load-dynlib="$lean_path/libLeanPathB-Export-1.so")
 fi
-LEAN_PATH="$lean_path" lean "${dynlib_flag[@]}" "$work/Run.lean" >/dev/null
+# Lean reports its errors on stdout (a refusal of the exporter among them): show them when it fails.
+if ! LEAN_PATH="$lean_path" lean "${dynlib_flag[@]}" "$work/Run.lean" >"$work/lean.log" 2>&1; then
+  cat "$work/lean.log" >&2
+  exit 1
+fi
 
 cache="${TMPDIR:-/tmp}/lean-pathb-cache-$(id -u)"
 mkdir -p "$cache"
@@ -89,9 +124,87 @@ fi
 ruby_yjit=""
 "$ruby_bin" --yjit -e "$yjit_check" 2>/dev/null && ruby_yjit="--yjit"
 
+if [ -n "$out_c" ]; then
+  # No 8-byte reads of the runtime's own tables (LEAN_PATHB_PORTABLE), then C instead of QBE.
+  LEAN_PATHB_PORTABLE=1 "$lower_bin" "$work/out.lcnf" > "$work/out.ir"
+  mkdir -p "$out_c/tests/lean-pathb/runtime" "$out_c/tools/common"
+  "$ruby_bin" "$root/scripts/lean-pathb-c-emit.rb" "$work/out.ir" > "$out_c/module.c"
+  cp "$root/tests/lean-pathb/runtime/leanrt.c" "$root/tests/lean-pathb/runtime/leanrt.h" "$out_c/tests/lean-pathb/runtime/"
+  cp "$root/tools/common/nfc_rc.h" "$out_c/tools/common/"
+  cat > "$out_c/build.sh" <<'BUILD'
+#!/bin/sh
+# Usage: build.sh OUT -- the shared library (OUT.so, OUT.dylib, OUT.dll: the name decides nothing) from the C beside
+# this script (nfcxx scripts/lean-pathb-run.sh -c). Two files, standard C:
+#   module.c                              the lowered module
+#   tests/lean-pathb/runtime/leanrt.c     the runtime, with -DLEANRT_PORTABLE
+# CC, CFLAGS and LDFLAGS are honoured, so the same script cross-compiles: for Windows,
+#   CC=x86_64-w64-mingw32-gcc ./build.sh onnx_autograd.dll
+# and for WebAssembly add -DLEANRT_NO_THREADS to CFLAGS (the call then runs on the caller's stack). As a side module
+# for Pyodide 0.28 or later, whose main module uses WebAssembly exceptions (this is what was run, with ctypes):
+#   EM="-fwasm-exceptions -sSUPPORT_LONGJMP=wasm"
+#   CC=emcc CFLAGS="-DLEANRT_NO_THREADS $EM" \
+#     LDFLAGS="-sSIDE_MODULE=2 $EM -sEXPORTED_FUNCTIONS=_leanrt_call_string,_leanrt_free_string,_leanrt_last_panic" \
+#     ./build.sh libonnx_autograd.so
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+cc=${CC:-cc}
+inc="-I$here/tests/lean-pathb/runtime"
+case "$(uname -s 2>/dev/null || echo unknown)" in
+  Darwin) shared=-dynamiclib ;;
+  *) shared=-shared ;;
+esac
+# -pthread where the call's thread is a POSIX one: not without threads, and not for Windows, where it is a Win32
+# thread and the flag would make the DLL depend on libwinpthread.
+threads=-pthread
+case " ${CFLAGS:-} " in *" -DLEANRT_NO_THREADS "*) threads= ;; esac
+winlibs=
+case "$($cc -dumpmachine 2>/dev/null || true)" in
+  *mingw*|*windows*) threads=; winlibs=-static-libgcc ;;  # no libgcc_s DLL beside ours either
+  *wasm*) threads= ;;
+esac
+# -O1: the module is large and its code is already lowered; the runtime gets -O2.
+$cc -std=c99 -O1 -fPIC -DLEANRT_PORTABLE ${CFLAGS:-} $inc -c -o "$here/module.o" "$here/module.c"
+$cc -std=c99 -O2 -fPIC -DLEANRT_PORTABLE ${CFLAGS:-} $inc -c -o "$here/leanrt.o" "$here/tests/lean-pathb/runtime/leanrt.c"
+$cc $shared -o "$1" "$here/module.o" "$here/leanrt.o" ${LDFLAGS:-} $winlibs $threads -lm
+BUILD
+  chmod +x "$out_c/build.sh"
+  exit 0
+fi
 "$lower_bin" "$work/out.lcnf" > "$work/out.ir"
 "$ruby_bin" $ruby_yjit "$root/scripts/pathb-qbe-emit.rb" --inline-copies "$work/out.ir" > "$work/out.ssa"
 "$qbe" "$work/out.ssa" > "$work/out.s"
+if [ -n "$out_src" ]; then
+  # The runtime keeps its place relative to the helper header it includes.
+  mkdir -p "$out_src/tests/lean-pathb/runtime" "$out_src/tools/common"
+  cp "$work/out.s" "$out_src/module.s"
+  cp "$root/tests/lean-pathb/runtime/leanrt.c" "$root/tests/lean-pathb/runtime/leanrt.h" "$out_src/tests/lean-pathb/runtime/"
+  cp "$root/tools/common/nfc_rc.h" "$out_src/tools/common/"
+  cat > "$out_src/build.sh" <<'BUILD'
+#!/bin/sh
+# Usage: build.sh OUT.so -- the shared library from the assembly and runtime beside this script (see
+# nfcxx scripts/lean-pathb-run.sh -s). GMP is not used: numbers beyond a machine word are not needed by a module
+# built this way unless it says so.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+${CC:-cc} -std=c99 -O2 -fPIC -c -o "$here/leanrt.o" "$here/tests/lean-pathb/runtime/leanrt.c"
+${CC:-cc} -shared -fPIC -Wl,-Bsymbolic -o "$1" "$here/module.s" "$here/leanrt.o" -ldl -pthread -lm
+BUILD
+  chmod +x "$out_src/build.sh"
+  uname -m > "$out_src/ARCH"
+  exit 0
+fi
+if [ -n "$out_lib" ]; then
+  # The runtime as position-independent code; -Bsymbolic binds the module's calls to its own runtime, which the
+  # QBE assembly (direct calls and RIP-relative data) needs in a shared object.
+  leanrt_pic="$cache/leanrt.$gmp_tag.pic.o"
+  if [ ! -f "$leanrt_pic" ] || [ "$root/tests/lean-pathb/runtime/leanrt.c" -nt "$leanrt_pic" ] || [ "$root/tests/lean-pathb/runtime/leanrt.h" -nt "$leanrt_pic" ]; then
+    cc -std=c99 -O2 -fPIC $gmp_cflags -c -o "$leanrt_pic.tmp.$$" "$root/tests/lean-pathb/runtime/leanrt.c"
+    mv -f "$leanrt_pic.tmp.$$" "$leanrt_pic"
+  fi
+  cc -shared -fPIC -Wl,-Bsymbolic -o "$work/out.so" "$work/out.s" "$leanrt_pic" $gmp_ld -ldl -pthread -lm
+  mv -f "$work/out.so" "$out_lib"
+  exit 0
+fi
 cc -rdynamic -o "$work/out.bin" "$work/out.s" "$leanrt_obj" "$driver_obj" $gmp_ld -ldl -pthread -lm
 if [ -n "$out_bin" ]; then
   mv -f "$work/out.bin" "$out_bin"

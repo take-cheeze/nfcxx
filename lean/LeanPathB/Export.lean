@@ -48,6 +48,7 @@ Lowering map (verified against `ppDecl'` on 4.14.0):
   box is only a fallback, so usage-based inference is sound by construction.
 -/
 import Lean.Compiler.LCNF.Main
+import Lean.Compiler.CSimpAttr
 import Lean.CoreM
 import Lean.Elab.Command
 
@@ -331,7 +332,7 @@ private def isMappedPrimitive (n : Name) : Bool :=
   n == ``String.intercalate || n == ``Array.filter || n == ``Array.any || n == ``Array.findIdx? ||
   n == ``instHashableString || n == ``instHashableNat || n == ``instHashableInt || n == ``instHashableBool || n == ``instHashableChar || n == ``instHashableName ||
   n == ``Lean.Name.mkSimple || n == ``Lean.Name.str._override || n == ``Lean.Name.num._override || n == ``Lean.Name.beq || n == ``Lean.Name.instBEq || n == ``Lean.Name.getPrefix || n == ``Lean.Name.toString ||
-  n == ``String.append || n == ``String.push || n == ``String.data || n == ``String.toList || n == ``String.drop || n == ``String.toNat? || n == ``String.toInt? || n == ``String.startsWith || n == ``String.length || n == ``String.utf8ByteSize || n == ``USize.repr || n == ``String.extract || n == ``String.atEnd || n == ``USize.ofNatCore || n == ``UInt8.ofNatCore || n == ``UInt16.ofNatCore || n == ``UInt32.ofNatCore || n == ``String.get || n == ``String.next || n == ``String.prev || n == ``Char.ofNatAux || n == ``Char.ofNat || n == ``Char.toNat || n == ``instHAppendOfAppend || n == ``liftM ||
+  n == ``String.append || n == ``String.push || n == ``String.data || n == ``String.toList || n == ``String.drop || n == ``String.toNat? || n == ``String.toInt? || n == ``panicCore || n == ``String.startsWith || n == ``String.length || n == ``String.utf8ByteSize || n == ``USize.repr || n == ``String.extract || n == ``String.atEnd || n == ``USize.ofNatCore || n == ``UInt8.ofNatCore || n == ``UInt16.ofNatCore || n == ``UInt32.ofNatCore || n == ``String.get || n == ``String.next || n == ``String.prev || n == ``Char.ofNatAux || n == ``Char.ofNat || n == ``Char.toNat || n == ``instHAppendOfAppend || n == ``liftM ||
   n == ``instToStringOption || n == ``instToStringString || n == ``instToStringNat || n == ``instToStringInt || n == ``instToStringChar || n == ``instMonadLiftTOfMonadLift ||
   n == ``Decidable.decide || n == ``instDecidableNot || n == ``String.decEq || n == ``String.decLt || n == ``Char.instDecidableLt ||
   n == ``Array.mkEmpty || n == ``Array.push || n == ``Array.size || n == ``Array.get || n == ``Array.toList ||
@@ -1055,7 +1056,9 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       else if kind == some ``instDecidableEqNat || kind == some ``instDecidableEqBool || kind == some ``instDecidableEqChar then
         return #[s!"(eq {d} {sa} {sb})"]
       else
-        throwError s!"refused: BEq from a DecidableEq instance ({kind.getD `unknown}; only String, Nat, Bool, Char, Int) not lowered yet"
+        let si ← useSlot inst "DecidableEq instance"
+        notNat
+        return #[s!"(extern {d} \"leanrt_beq_via\" {si} {sa} {sb})"]
     | _ => throwError "refused: malformed instBEqOfDecidableEq application not lowered yet"
   else if n == ``BEq.beq || n == ``bne then
     match fvarArgs with
@@ -1077,9 +1080,12 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
             notNat
             pure #[s!"(extern {t} \"leanrt_float_beq\" {sa} {sb})"]
           else
+            -- An instance this function cannot name. A real one (a derived `DecidableEq`) is a closure to call. One
+            -- that was a constant where it was bound (`instDecidableEqNat`, hoisted out of a lambda that was then
+            -- lifted) was never a value: the runtime tells the two apart, and compares numbers and strings itself.
             let si ← useSlot inst s!"{n} instance"
             notNat
-            pure #[s!"(apply {t} {si} {sa} {sb})"]
+            pure #[s!"(extern {t} \"leanrt_beq_via\" {si} {sa} {sb})"]
       if n == ``bne then
         let one ← freshSlot
         let d ← slotOf fvar
@@ -1628,15 +1634,13 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
     match args.toList with
     | [.erased, .fvar inst, .fvar a, .fvar b] => do
       let t ← get
-      let helper ←
-        if t.strAppends.contains inst then pure "leanrt_string_append"
-        else if t.listAppends.contains inst then pure "leanrt_list_append"
-        else throwError "refused: non-String/List HAppend (++) not lowered yet"
       let sa ← useSlot a "append lhs"
       let sb ← useSlot b "append rhs"
       let d ← slotOf fvar
       notNat
-      return #[s!"(extern {d} \"{helper}\" {sa} {sb})"]
+      if t.strAppends.contains inst then return #[s!"(extern {d} \"leanrt_string_append\" {sa} {sb})"]
+      if t.listAppends.contains inst then return #[s!"(extern {d} \"leanrt_list_append\" {sa} {sb})"]
+      throwError "refused: non-String/List HAppend (++) not lowered yet"
     | _ => throwError "refused: malformed HAppend application not lowered yet"
   else if n == ``String.length || n == ``String.utf8ByteSize then
     match fvarArgs with
@@ -1687,6 +1691,16 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       notNat
       return #[s!"(extern {d} \"leanrt_string_drop\" {ss} {sk})"]
     | _ => throwError "refused: malformed String.drop application not lowered yet"
+  else if n == ``panicCore then
+    -- `panic msg`: Lean prints the message on stderr and goes on with the `Inhabited` default.
+    match fvarArgs with
+    | #[i0, m0] =>
+      let si ← useSlot i0 "panicCore default"
+      let sm ← useSlot m0 "panicCore message"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_panic_msg\" {si} {sm})"]
+    | _ => throwError "refused: malformed panicCore application not lowered yet"
   else if n == ``String.toNat? then
     match fvarArgs with
     | #[s0] =>
@@ -2516,15 +2530,93 @@ private def isStateMBindType : Expr → Bool
       isStateMProd maRet && isStateMProd contRet && isStateMProd ret
   | _ => false
 
+/-- True when `t` is the type `Bind.bind` of `Except ε` has once a function is lifted out of a `do` block and its
+monad arrives as parameters: `lcErased → lcErased → Except ε lcErased → (lcErased → Except ε lcErased) → Except ε lcErased`.
+In the function it was lifted from, the bind was a constant and is lowered directly (`exceptBinds`); here only the
+type says what the parameter is. -/
+private def isExceptBindType : Expr → Bool
+  | .forallE _ (.const ``lcErased _)
+      (.forallE _ (.const ``lcErased _)
+        (.forallE _ ma
+          (.forallE _ (.forallE _ (.const ``lcErased _) contRet _) ret _) _) _) _ =>
+      ma.getAppFn.isConstOf ``Except && contRet.getAppFn.isConstOf ``Except && ret.getAppFn.isConstOf ``Except
+  | _ => false
+
+/-- The same for `Pure.pure` of `Except ε`: `lcErased → lcErased → Except ε lcErased`. -/
+private def isExceptPureType : Expr → Bool
+  | .forallE _ (.const ``lcErased _) (.forallE _ (.const ``lcErased _) ret _) _ => ret.getAppFn.isConstOf ``Except
+  | _ => false
+
+/--
+Which instance each parameter of a function is, where every call passes the same one (`instParams`).
+
+An instance bound outside a lambda is hoisted, and when the lambda is lifted it reaches it as a parameter. In the
+caller it was a constant (`instMulNat`), which is never a value at run time: an operation on it is lowered directly.
+In the lifted function nothing says which constant it was, so its call sites are asked.
+-/
+private partial def instArgs (env : Std.HashMap FVarId Name) (out : Array (Name × Nat × Name)) :
+    Code → Array (Name × Nat × Name)
+  | .let decl k =>
+    match decl.value with
+    | .const n _ args =>
+      let out := Id.run do
+        let mut o := out
+        for h : i in [0:args.size] do
+          if let .fvar f := args[i] then
+            if let some c := env[f]? then o := o.push (n, i, c)
+        return o
+      -- Any constant without arguments: an instance is one, and what else is one is only ever looked up where an
+      -- instance is expected. The decision procedures are named as the instances they are.
+      let n' := if n == ``Nat.decEq then ``instDecidableEqNat else if n == ``String.decEq then ``instDecidableEqString else n
+      let env := if args.isEmpty then env.insert decl.fvarId n' else env
+      instArgs env out k
+    | _ => instArgs env out k
+  | .fun d k | .jp d k => instArgs env (instArgs env out d.value) k
+  | .cases c => c.alts.foldl (fun o alt =>
+      match alt with
+      | .alt _ _ k => instArgs env o k
+      | .default k => instArgs env o k) out
+  | _ => out
+
+/-- A few rounds are a fixpoint here: an instance goes down one lifted lambda a round. A parameter that different
+calls give different instances is left unknown. -/
+private def instParams (decls : Array Decl) : Std.HashMap (Name × Nat) (Option Name) := Id.run do
+  let mut table : Std.HashMap (Name × Nat) (Option Name) := {}
+  for _ in [0:6] do
+    for d in decls do
+      let mut env : Std.HashMap FVarId Name := {}
+      for h : i in [0:d.params.size] do
+        if let some (some c) := table[(d.name, i)]? then env := env.insert d.params[i].fvarId c
+      for (callee, i, c) in instArgs env #[] d.value do
+        match table[(callee, i)]? with
+        | none => table := table.insert (callee, i) (some c)
+        | some (some c') => if c' != c then table := table.insert (callee, i) none
+        | some none => pure ()
+  return table
+
 /-- Lower one compiled `Decl` to a `(fun ...)` form. `calls` resolves unit
 references (including synthetic IO wrappers) to dump indices and arities. -/
-private def emitFun (calls : Name → Option (Nat × Nat)) (d : Decl) : ExportM String := do
+private def emitFun (calls : Name → Option (Nat × Nat)) (known : Nat → Option Name) (d : Decl) : ExportM String := do
   -- Params take slots 0..P-1 in order, INCLUDING erased ones: LCNF call args
   -- align 1:1 with params (the C backend requires equal sizes too), and erased
   -- positions simply never get meaningful values. Value arguments therefore map
   -- positionally: arg[i] fills slot[i] when it is a `.fvar`.
-  for p in d.params do
+  for h : pi in [0:d.params.size] do
+    let p := d.params[pi]
     let _ ← slotOf p.fvarId
+    if let some n := known pi then
+      -- The instance every call passes here (`instParams`): as if it were bound in this function.
+      if n == ``instAddNat || n == ``instMulNat || n == ``instSubNat || n == ``Nat.instDiv || n == ``Nat.instMod then
+        modify fun s => { s with natInsts := s.natInsts.insert p.fvarId }
+      if n == ``String.instAppend then
+        modify fun s => { s with strAppends := s.strAppends.insert p.fvarId }
+      if n == ``List.instAppend then
+        modify fun s => { s with listAppends := s.listAppends.insert p.fvarId }
+      modify fun s => { s with instNames := s.instNames.insert p.fvarId n, constNames := s.constNames.insert p.fvarId n }
+    if isExceptBindType p.type then
+      modify fun s => { s with exceptBinds := s.exceptBinds.insert p.fvarId }
+    else if isExceptPureType p.type then
+      modify fun s => { s with exceptPures := s.exceptPures.insert p.fvarId }
     if p.type.getAppFn.isConstOf ``MonadExcept || p.type.getAppFn.isConstOf ``MonadExceptOf then
       modify fun s => { s with exceptMonadExcepts := s.exceptMonadExcepts.insert p.fvarId }
     else if p.type.getAppFn.isConstOf ``MonadState || p.type.getAppFn.isConstOf ``MonadStateOf then
@@ -2685,6 +2777,48 @@ private def specializeBatch (keep : Array Name) (decls : Array Decl) : Array Dec
       if next.size == cur.size && all.size == cur.size then next else loop fuel next byKey'
   loop 8 decls {}
 
+/-- Calls of a constant with a `@[csimp]` replacement go to the replacement (`List.map` to `List.mapTR`), as Lean's
+own code generator has them. The LCNF pipeline of this toolchain does not apply the attribute, so without this the
+structurally recursive originals are compiled, one stack frame per list element: a list of 10^5 elements then needs
+megabytes of stack, which a WebAssembly host does not have. A replacement has the type of what it replaces, so the
+arguments stay as they are. -/
+private partial def csimpCode (m : Name → Option Name) : Code → Code
+  | .let d k =>
+    let d := match d.value with
+      | .const n us args => match m n with
+        | some n' => { d with value := .const n' us args }
+        | none => d
+      | _ => d
+    .let d (csimpCode m k)
+  | .fun d k => .fun { d with value := csimpCode m d.value } (csimpCode m k)
+  | .jp d k => .jp { d with value := csimpCode m d.value } (csimpCode m k)
+  | .cases c => .cases { c with alts := c.alts.map fun
+      | .alt ctor ps k => .alt ctor ps (csimpCode m k)
+      | .default k => .default (csimpCode m k) }
+  | c => c
+
+private def csimpDecls (decls : Array Decl) : CoreM (Array Decl) := do
+  if (← IO.getEnv "LEAN_PATHB_NOCSIMP").isSome then return decls
+  let map := (Lean.Compiler.CSimp.ext.getState (← getEnv)).map
+  return decls.map fun d => { d with value := csimpCode (fun n => map.find? n) d.value }
+
+/-- Compile declarations that take instance arguments, keeping those as ordinary parameters.
+
+`LCNF.compile` returns nothing for such a declaration: `toMono` deletes it as a template the specializer has used up.
+But the specializer never touches an instance of a `@[nospecialize]` class (`Inhabited`), and it cannot see the body of
+an imported declaration at all, so a call like `List.head! _ inst l` survives with nothing to call. This runs the same
+passes without the deletion: the instance arrives as a value (for `Inhabited`, the default itself). -/
+private def compileKeepInst (declNames : Array Name) : CoreM (Array Decl) := CompilerM.run do
+  let mut decls ← declNames.mapM toDecl
+  decls := markRecDecls decls
+  let manager ← getPassManager
+  for pass in manager.passes do
+    if pass.name == `toMono then
+      decls ← withPhase .base <| decls.mapM (·.toMono)
+    else
+      decls ← withPhase pass.phase <| pass.run decls
+  return decls
+
 /-- A proposition (a theorem, or a definition of type `Prop`) becomes the Bool `n._decide := decide p`, with the
 `Decidable` instance Lean synthesizes: the backend then runs the check. `none` for anything else. -/
 private def decideAux (n : Name) : CoreM (Option Name) := do
@@ -2731,7 +2865,7 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
         fresh := fresh.push n
     todo := []
     if fresh.isEmpty then break
-    let raw ← LCNF.compile fresh
+    let raw ← csimpDecls (← LCNF.compile fresh)
     let mut rawNames : Std.HashSet Name := {}
     for d in raw do
       cache := cache.insert d.name d
@@ -2739,7 +2873,7 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
     -- A lifted lambda of a parent returned here was compiled (and returned) by an earlier attempt only: take it from the cache.
     let extra := cache.fold (fun (acc : Array Decl) k d =>
       if !rawNames.contains k && isLiftedName k && rawNames.contains k.getPrefix then acc.push d else acc) #[]
-    let decls := specializeBatch fresh (raw ++ extra)
+    let mut decls := specializeBatch fresh (raw ++ extra)
     let got := decls.map (·.name)
     for n in fresh do
       if !got.contains n then
@@ -2748,6 +2882,15 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
         let generic := match (← getEnv).find? n with
           | some info => hasInstBinder info.type
           | none => false
+        -- An imported generic definition is never specialized: the specializer looks for its body in the module
+        -- it comes from, where this toolchain saved none; and an instance of a `@[nospecialize]` class
+        -- (`Inhabited`) is not specialized anywhere. Compile it with its instances as parameters. A definition of
+        -- this module gets the second export first, and this only if that still leaves it generic.
+        if generic && (attempt != 0 || ((← getEnv).getModuleIdxFor? n).isSome) then
+          let kept ← try csimpDecls (← compileKeepInst #[n]) catch _ => pure #[]
+          if kept.any (·.name == n) then
+            decls := decls ++ kept
+            continue
         if generic && attempt == 0 then
           return (← exportLeanPathB names out 1 cache)
         throwError "refused: {n} is not compilable here (extern, opaque, or noncomputable?)"
@@ -2793,7 +2936,17 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
         | .forallE _ _ b _ => pure (b.getAppFn.isConstOf ``IO, b.getAppFn.isConstOf ``IO)
         | _ => pure (false, false)
     | none => pure (false, false)
-  let order : Array Name := if entryIO then #[`__entry_io] ++ order0 else order0
+  -- A `String → String` entry is a library entry: fun 0 is a wrapper that takes the argument from the runtime
+  -- (`leanrt_call_string` sets it; under the driver it is the first command-line argument) and returns the result.
+  let entryStr ← match names[0]? with
+    | some e => do
+      let info ← getConstInfo e
+      match info.type with
+      | .forallE _ d b _ => pure (d.isConstOf ``String && b.isConstOf ``String)
+      | _ => pure false
+    | none => pure false
+  let order : Array Name :=
+    if entryIO then #[`__entry_io] ++ order0 else if entryStr then #[`__entry_str] ++ order0 else order0
   let wrapBase := order.size
   let mut idx : Std.HashMap Name Nat := {}
   let mut i := 0
@@ -2820,6 +2973,7 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
     callsMap := callsMap.insert wn (wrapBase + allWrappers.size + ci, wa)
     ci := ci + 1
   let calls (n : Name) : Option (Nat × Nat) := callsMap[n]?
+  let instTable := instParams (order.filterMap (unit.decls[·]?))
   let mut forms := #[s!"(lcnf {leanPathBToolchain})"]
   for m in order do
     if m == `__entry_io then
@@ -2832,11 +2986,15 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
       else
         forms := forms.push s!"(fun __entry_io (params) (locals 3)\n(world 0)\n(call 1 {target} 0)\n(return 1))"
       continue
+    if m == `__entry_str then
+      let target := idx[names[0]!]?.getD 0
+      forms := forms.push s!"(fun __entry_str (params) (locals 2)\n(extern 0 \"leanrt_lib_arg\")\n(call 1 {target} 0)\n(return 1))"
+      continue
     match unit.decls[m]? with
     | none => throwError s!"refused: internal error (missing {m})"
     | some d =>
       try
-        let r ← (emitFun calls d).run {}
+        let r ← (emitFun calls (fun i => (instTable[(d.name, i)]?).join) d).run {}
         forms := forms.push r.1
       catch e =>
         throwError "in {m}: {e.toMessageData}"

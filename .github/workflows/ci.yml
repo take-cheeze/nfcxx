@@ -516,6 +516,7 @@ jobs:
       changed: ${{ steps.paths.outputs.changed }}
       full_ci: ${{ steps.paths.outputs.full_ci }}
       test_matrix: ${{ steps.paths.outputs.test_matrix }}
+      mrbbc_matrix: ${{ steps.paths.outputs.mrbbc_matrix }}
       bc2cpp_changed: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.bc2cpp == 'true' }}
       mrbbc_changed: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.mrbbc == 'true' }}
       ocamlbc_changed: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.ocamlbc == 'true' }}
@@ -595,6 +596,22 @@ jobs:
             - "scripts/ci-scope.rb"
             - "tests/ci/scope_check.rb"
             - ".github/workflows/ci.yml"
+            - ".github/ci-mrbbc-matrix.yml"
+            # What the cross-target and MMTk legs of the mrbbc job check beyond the host legs (the entries marked `cross` in
+            # .github/ci-mrbbc-matrix.yml): the lowerer's output and the runtime compiled for 32-bit Arm and the Cortex-M4,
+            # the C emitter that reaches those targets, Naraku's cross builds, and the MMTk binding. A pull request that
+            # touches none of these runs the host legs only (scripts/ci-scope.rb); main and manual runs keep every full leg.
+            mrbbc_cross:
+            - "tools/mrbbc/**"
+            - "tools/common/pathb_text.hpp"
+            - "tests/mrbbc/**"
+            - "bc2cpp/tools/mrbc_rb/**"
+            - "scripts/pathb-c-emit.rb"
+            - "3rd/naraku"
+            - "tools/mmtk-mrbbc/**"
+            - "tests/lua54bc/mmtk/**"
+            - "tests/lua54bc/runtime/**"
+            - ".github/ci-mrbbc-matrix.yml"
             bc2cpp:
             - "scripts/bc2cpp"
             - "scripts/setup-slot-bytecode.sh"
@@ -738,6 +755,7 @@ jobs:
         id: paths
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          MRBBC_CROSS: ${{ steps.filter.outputs.mrbbc_cross }}
         run: ruby scripts/ci-scope.rb
 
   # One suite per job. Each restores the Path B harness (build/pathb) from the cache and builds it on a miss (sccache serves
@@ -988,92 +1006,17 @@ jobs:
     needs: pathb-changes
     if: github.event_name != 'schedule' && needs.pathb-changes.outputs.mrbbc_changed == 'true'
     runs-on: ubuntu-24.04
-    # the value-8 leg runs every lowering pass and the nfcast-rb suite (with its multi-module checks): about 33 minutes,
-    # so 40 cancelled it now and then
-    timeout-minutes: 60
+    # the slowest leg is the value 8 runtime suite: about 20 minutes (27 on a slow runner)
+    timeout-minutes: 45
     env:
       RUBY_YJIT_ENABLE: "1"
     strategy:
       fail-fast: false
+      # The entries are .github/ci-mrbbc-matrix.yml, filtered by scripts/ci-scope.rb: the cross-target and MMTk entries only
+      # where their own inputs changed, on main, or on a manual run; the full Cortex-M4 suites on main and manual runs only,
+      # with a smoke leg in their place on a pull request.
       matrix:
-        include:
-          - name: reader, runtime, lowering, GC stress and C (value 8)
-            run: |
-              tests/mrbbc/reader/run.sh
-              tests/mruby-ninja/run.sh
-              tests/mrbbc/runtime/run.sh
-              tests/mrbbc/overlay/run.sh
-              ruby tests/mrbbc/discovery/run.rb
-              bundle exec tests/mrbbc/lower/run.sh
-              MRBBC_GC_THRESHOLD=1 bundle exec tests/mrbbc/lower/run.sh
-              MRBBC_BACKEND=c MRBBC_LOWER_FLAGS=--compact bundle exec tests/mrbbc/lower/run.sh
-              MRBBC_BACKEND=c bundle exec tests/mrbbc/lower/run.sh
-              bundle exec tests/mrbbc/source_positions/run.sh
-              bundle exec tests/mrbbc/rerun/run.sh
-              bundle exec tests/mrbbc/backtrace/run.sh
-              MRBBC_BACKEND=nfcast-rb bundle exec tests/mrbbc/lower/run.sh
-              # the tier's host links the libuv runtime (the lowering suite's host does not)
-              sudo apt-get update -qq || true; sudo apt-get install -y -qq libuv1-dev pkg-config
-              bundle exec tests/nfcast-rb/run.sh
-              bundle exec tests/mrbbc/world_dump/run.sh
-              bundle exec tests/mrbbc/world_image/run.sh
-              tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
-              MRBBC_BC2CPP_FLAGS="--mrbbc-no-ic --mrbbc-shared-dispatch" tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
-              tests/mrbbc/runtime/mruby_compat/test/run_native_gem.sh
-              # CRuby C extensions, unmodified, against the CRuby layer: each output must equal CRuby's (this job's Ruby)
-              # (pg and openssl build against the system libpq and libssl)
-              sudo apt-get install -y -qq libpq-dev libssl-dev
-              tests/mrbbc/runtime/cruby_compat/test/run.sh
-              MRBBC_GC_THRESHOLD=1 tests/mrbbc/runtime/cruby_compat/test/run.sh
-          # value 4 runs the suite with the runtime's gem parts compiled apart (docs/notes/mrbbc-pathb.md, "The runtime's gem
-          # parts"); the other values with the one object. Values 4 and 16 share a leg (about 9 and 5 min; the value 8 leg
-          # takes about 17).
-          - name: runtime and lowering (value 4, separate gem parts, and value 16)
-            run: |
-              MRBBC_VALUE=4 tests/mrbbc/runtime/run.sh
-              MRBBC_VALUE=4 RT_CFLAGS=-DMRBBC_SEPARATE_GEMS=1 bundle exec tests/mrbbc/lower/run.sh
-              MRBBC_VALUE=4 MRBBC_BACKEND=c MRBBC_LOWER_FLAGS="--no-ic --sym-ids" bundle exec tests/mrbbc/lower/run.sh
-              MRBBC_VALUE=4 MRBBC_BACKEND=c MRBBC_C_EMIT_FLAGS=--pack-call-names MRBBC_LOWER_FLAGS="--no-ic --shared-dispatch --flat-dispatch --no-flt-inline --no-mul-inline --sym-ids --prune-uncalled" bundle exec tests/mrbbc/lower/run.sh
-              MRBBC_VALUE=4 tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
-              MRBBC_VALUE=16 tests/mrbbc/runtime/run.sh
-              MRBBC_VALUE=16 bundle exec tests/mrbbc/lower/run.sh
-              MRBBC_VALUE=16 tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
-          # The runtime on MMTk (tools/mmtk-mrbbc, built with the runner's cargo; docs/notes/mrbbc-mmtk.md): the collector
-          # tests, then the lowered programs linked with the binding. Then the Lua runtime's collector test on the same
-          # binding (docs/notes/lua54-mmtk.md; its lowered programs need a Lua 5.4.9, which the runner has not).
-          - name: MMTk (runtime and lowering, value 8)
-            run: |
-              bundle exec tests/mrbbc/mmtk/run.sh
-              tests/lua54bc/mmtk/run.sh
-          # The fibers' Thumb-2 switch and heap stacks (microcontrollers such as the Cortex-M4F), and the C backend for 32-bit Arm:
-          # armhf Linux in Thumb-2 under qemu-arm, and a Cortex-M4F (arm-none-eabi-gcc, newlib) on qemu-system-arm. The Wio's
-          # Arduino binding and its test are rpg-maker-clone's (app/wio/mrbbc, its mrbbc.yml wio-arduino job).
-          - name: "32-bit Arm (qemu): fibers and lowering through C"
-            arm: true
-            run: |
-              tests/mrbbc/runtime/fiber_arm.sh
-              MRBBC_TARGET=armhf bundle exec tests/mrbbc/lower/run.sh
-          # Each Cortex-M4 fixture compiles its own trimmed runtime. Split the error cases across runners.
-          - name: "Cortex-M4 (qemu) value cases"
-            arm: true
-            run: |
-              MRBBC_TARGET=cortex-m4 MRBBC_VALUE=4 MRBBC_LOWER_ONLY='@(fiber_*|gc_*|str_*|ary_*|hash_*)' \
-                bundle exec bash -O extglob tests/mrbbc/lower/run.sh
-          - name: "Cortex-M4 (qemu) runtime errors a-f"
-            arm: true
-            run: |
-              MRBBC_TARGET=cortex-m4 MRBBC_VALUE=4 MRBBC_LOWER_ONLY='rterr_[a-f]*' \
-                bundle exec bash -O extglob tests/mrbbc/lower/run.sh
-          - name: "Cortex-M4 (qemu) runtime errors g-r"
-            arm: true
-            run: |
-              MRBBC_TARGET=cortex-m4 MRBBC_VALUE=4 MRBBC_LOWER_ONLY='rterr_[g-r]*' \
-                bundle exec bash -O extglob tests/mrbbc/lower/run.sh
-          - name: "Cortex-M4 (qemu) runtime errors remaining"
-            arm: true
-            run: |
-              MRBBC_TARGET=cortex-m4 MRBBC_VALUE=4 MRBBC_LOWER_ONLY='rterr_[!a-r]*' \
-                bundle exec bash -O extglob tests/mrbbc/lower/run.sh
+        include: ${{ fromJSON(needs.pathb-changes.outputs.mrbbc_matrix) }}
     name: mrbbc ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v7

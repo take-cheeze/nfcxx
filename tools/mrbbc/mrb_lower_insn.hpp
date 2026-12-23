@@ -996,7 +996,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           throw Refused("refused: UNDEF outside a class body or the main program (pc " + std::to_string(in.pc) + ")");
         const std::string name = sym_at(irep, x[0], in.pc);
         const int singleton = sh.sclass_bodies.count(&irep) != 0 ? 1 : 0;
-        c.line("(eval (call void &\"mrbbc_undef\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" (const int " +
+        c.line("(eval (call void &\"mrbbc_undef\" " + c.reg(0) + " " + sym_cstr(sh, name) + " (const int " +
                num(singleton) + ")))");
         break;
       }
@@ -1186,6 +1186,19 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // hash (ArgumentError "missing keyword" when it has none). The hash is R(len+1) of this body.
         if (c.kdict == 0) throw std::runtime_error("malformed: " + std::string(in.name) + " in a body with no keyword parameters");
         const std::string fn = in.op == mrb::OP_KEY_P ? "mrbbc_key_p" : "mrbbc_karg";
+        if (in.op == mrb::OP_KARG && (kind == Kind::Method || kind == Kind::Block)) {
+          // REQ_KW: a required keyword with others after it names its body (reqkw_table's key), so that a missing one is
+          // reported with every other missing one, as CRuby's
+          const std::vector<std::string> req = required_keywords(irep);
+          const auto at = std::find(req.begin(), req.end(), sym_at(irep, x[1], in.pc));
+          const auto &ids = kind == Kind::Method ? sh.method_ids : sh.block_ids;
+          if (at != req.end() && at + 1 != req.end() && ids.count(&irep) != 0) {
+            c.line("(eval (call void &\"mrbbc_karg_req\" " + c.reg(x[0]) + " " + c.reg(c.kdict) + " @\"" +
+                   symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" (const long " +
+                   num(2 * ids.at(&irep) + (kind == Kind::Block ? 1 : 0)) + ")))");
+            break;
+          }
+        }
         c.line("(eval (call void &\"" + fn + "\" " + c.reg(x[0]) + " " + c.reg(c.kdict) + " @\"" +
                symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\"))");
         break;
@@ -1805,11 +1818,23 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           break;
         }
         // attr_reader, attr_writer and attr_accessor of literal symbols in a class body (attr_names): each accessor is a
-        // method of its own (lower_accessor), defined on self as a def is; the call's value is nil, as mruby's
+        // method of its own (lower_accessor), defined on self as a def is; the call's value is attr_value's
         // In a `class << obj` body they are singleton accessors of self, with the body's visibility (see sclass_call).
         auto attr = kind == Kind::Class ? sh.attr_sites.find({&irep, in.pc}) : sh.attr_sites.end();
         if (attr != sh.attr_sites.end()) {
           const bool singleton = sh.sclass_bodies.count(&irep) != 0;
+          // the call's value: nil where nothing reads it, else CRuby's Array of the accessors' names (mrbbc_attr_value makes
+          // them from the name operands, R[base+1..]; a writer's name is made from its string, so the names keep theirs)
+          auto attr_value = [&]() {
+            if (attr_value_dead(sh.root, irep, insns, idx)) {
+              store_tag(c, c.reg(x[0]), kTagNil);
+              return;
+            }
+            const unsigned via_send = name == sym_at(irep, x[1], in.pc) ? 0 : 1;
+            for (const auto &m : attr->second) sym_cstr(sh, std::get<0>(m));
+            c.line("(eval (call void &\"mrbbc_attr_value\" " + c.reg(x[0]) + " " + c.reg(x[0] + via_send) + " (const long " +
+                   num(n - via_send) + ") (const int " + num(name == "attr_reader" ? 0 : name == "attr_writer" ? 1 : 2) + ")))");
+          };
           // the accessors in one table call (def_table), as a run of defs
           std::vector<DefRow> rows;
           for (const auto &m : attr->second) {
@@ -1820,7 +1845,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           for (const DefRow &r : rows) fits = fits && def_row_fits(r);
           if (fits) {
             c.line(def_rows_call(c, sh, singleton ? 1 : 0, rows, "$\"visibility\""));
-            store_tag(c, c.reg(x[0]), kTagNil);
+            attr_value();
             break;
           }
           for (const auto &m : attr->second) {
@@ -1834,12 +1859,12 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             c.line("(eval (call void &\"" + sym_str_fn("mrbbc_def_in_mode") + "\" " + c.reg(0) + " " + sym_str_arg(sh, std::get<0>(m)) + " (const int " +
                    num(std::get<1>(m)) + ") (const long " + arity + ") (const long " + arity + ") (const int 2) $\"visibility\"))");
           }
-          store_tag(c, c.reg(x[0]), kTagNil);
+          attr_value();
           break;
         }
         // attr_reader, attr_writer and attr_accessor of names known at run time (dyn_attr_site): mrbbc_attr_dyn defines each
         // accessor on self with the run-time reader's or writer's number, in a class body with the body's visibility (public
-        // in a block). The call's value is nil.
+        // in a block). The call's value is the Array of the names.
         if (sh.defined.count(name) == 0 && dyn_attr_site(sh, irep, kind, insns, idx)) {
           const int which = name == "attr_reader" ? 0 : name == "attr_writer" ? 1 : 2;
           if ((which != 1 && sh.dyn_reader < 0) || (which != 0 && sh.dyn_writer < 0))
@@ -2080,7 +2105,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // a send of the family, an instance variable or const_get builtin, or a one-argument String builtin, on self:
         // an explicit call with self copied into the receiver's register (the register itself is the call's result, and
         // no argument)
-        // lambda { ... } of a program that does not define lambda: the block, as it is (its arguments are checked as a block's)
+        // lambda { ... } of a program that does not define lambda: the literal block is a lambda (its arity is checked, and its
+        // parameters are bound strictly: kernel_lambda_body); a block that is not literal stays a proc, as in CRuby
         if (name == "lambda" && in.op == mrb::OP_SSENDB && n == 0 && k == 0) {
           // A return in the lambda's body (or in a block within it) leaves the lambda, not its creator: the closure is
           // marked (mrbbc_lambda_returns) so that the yield that runs it takes the return of its home as its value. That
@@ -2102,6 +2128,12 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             throw Refused("refused: lambda with a block that is not a literal is not lowered yet (pc " + std::to_string(in.pc) + ")");
           }
           const bool sd = self_dispatch_open(c.reg(breg), true);
+          Params lit_params;
+          if (lam && body_params(*lam, lit_params) && lit_params.kd == 0 && !lit_params.kdict) {
+            const long min = lit_params.req + lit_params.post, max = lit_params.rest != 0 ? -1 : lit_params.len();
+            c.line("(eval (call void &\"mrbbc_lambda_arity\" " + c.reg(breg) + " (const long " + num(min) + ") (const long " +
+                   num(max) + ")))");
+          }
           if (symbol) {
             c.line("(eval (call void &\"mrbbc_sym_lambda\" " + c.reg(x[0]) + " " + c.reg(breg) + "))");
           } else if (returns) {
@@ -2815,6 +2847,30 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             break;
           }
         }
+        // A blockless each, each_with_index, each_entry or map whose Enumerator is kept in a local or stepped (kept_enum_site):
+        // the Enumerator of to_enum(:name) for an Array, a Hash or a Range (mrbbc_enum_kept; any other receiver, or one with a
+        // method of the program by the name, takes the call below). A map or each_entry the program does not define has no call below.
+        if ((in.op == mrb::OP_SEND0 || (in.op == mrb::OP_SEND && n == 0)) && k == 0 &&
+            (name == "each" || name == "each_with_index" || name == "each_entry" || name == "map") &&
+            kept_enum_site(sh, irep, insns, idx)) {
+          const std::string kept = c.fresh(), isk = c.fresh();
+          c.line("(let " + kept + " long (call long &\"mrbbc_enum_kept\" " + c.reg(x[0]) + " " + sym_cstr(sh, name) + "))");
+          c.line("(let " + isk + " bool (ne long " + kept + " (const long 0)))");
+          if ((name == "map" || name == "each_entry") && sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 && !g_module_mode) {
+            // (any other receiver: to_enum's own refusal)
+            sh.shadow.insert(name);
+            c.line("(if " + isk + " (then) (else");
+            emit_blockless_enum(c, sh, name, x[0], in.pc);
+            c.line("))");
+            emit_unwind_check(c);
+            break;
+          }
+          if (idx + 1 < insns.size()) {
+            c.line("(if " + isk + " (then");
+            emit_unwind_check(c);
+            c.line("(goto " + lbl(insns[idx + 1].pc) + ")))");
+          }
+        }
         // A blockless each_char is an Enumerator in CRuby; it is lowered only where the next call consumes it (all?, map or
         // select of the same register, the chains of the native worlds). Any other use is refused, not approximated. A
         // blockless each_with_index or with_index (no offset) right after it, whose Enumerator the next instruction makes a
@@ -2827,6 +2883,8 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
   bool consumed = false;
   for (std::size_t j = idx + 1; j < insns.size() && j <= idx + 4; ++j) {
     const mrb::Insn &nx = insns[j];
+    // (a MOVE of the register keeps the Enumerator, `e = s.each_byte`: it is not consumed)
+    if (nx.op == mrb::OP_MOVE && (nx.args[0] == x[0] || nx.args[1] == x[0])) break;
     if (nx.op == mrb::OP_BLOCK || nx.op == mrb::OP_MOVE || nx.op == mrb::OP_LOADSYM || nx.op == mrb::OP_SYMBOL ||
         nx.op == mrb::OP_LOADINEG || (nx.op >= mrb::OP_LOADI__1 && nx.op <= mrb::OP_LOADI_7) ||
         nx.op == mrb::OP_LOADI8 || nx.op == mrb::OP_LOADI16)
@@ -2885,6 +2943,8 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           // the next send (past the block literal of an all? { } and any moves): its receiver must be this register
           for (std::size_t j = idx + 1; j < insns.size() && j <= idx + 4 && !consumed; ++j) {
             const mrb::Insn &nx = insns[j];
+            // (a MOVE of the register keeps the Enumerator, `e = s.each_char`: it is not consumed)
+            if (nx.op == mrb::OP_MOVE && (nx.args[0] == x[0] || nx.args[1] == x[0])) break;
             if (nx.op == mrb::OP_BLOCK || nx.op == mrb::OP_MOVE || nx.op == mrb::OP_LOADSYM || nx.op == mrb::OP_SYMBOL) continue;
             if ((nx.op == mrb::OP_SEND0 || nx.op == mrb::OP_SEND || nx.op == mrb::OP_SENDB) && nx.args.size() >= 2 &&
                 nx.args[0] == x[0]) {
@@ -3992,7 +4052,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       kwop = c.fresh();
       c.line("(let " + kwop + " long (call long &\"mrbbc_dm_kw\"))");
     }
-    const unsigned long strict_f = (method || sh.dm_bodies.count(&irep) != 0 || sh.lambda_bodies.count(&irep) != 0) ? 1UL : 0UL;
+    const unsigned long strict_f = (method || sh.dm_bodies.count(&irep) != 0 || sh.lambda_bodies.count(&irep) != 0 || kernel_lambda_body(sh, &irep)) ? 1UL : 0UL;
     const unsigned long fast_f = fast_params(pr) ? 1UL : 0UL;
     const unsigned long shape = static_cast<unsigned long>(req & 0x3f) |
                                 (static_cast<unsigned long>(opt & 0x3f) << 6) |
@@ -4040,6 +4100,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     // the name says whether the frame records hold source positions (mrbrt.h): a runtime of the other kind does not link
     c.line(std::string("(eval (call void &\"") + (g_source_positions ? "mrbbc_main_object_srcpos" : "mrbbc_main_object") +
            "\" " + c.reg(0) + "))");
+    const std::string reqkw = reqkw_table(sh);
+    if (!reqkw.empty()) {
+      add_data(sh, "mrbbc_reqkw_names", reqkw);
+      c.line("(eval (call void &\"mrbbc_reqkw\" @\"mrbbc_reqkw_names\"))");
+    }
     if (!sh.cslot_id.empty()) {
       // STATIC_CONST: the slots of the constants (mrbbc_getconst_ds), zeroed: nothing is defined yet
       const std::string bytes = std::to_string(sh.cslot_id.size() * static_cast<std::size_t>(g_value_bytes));
@@ -4912,6 +4977,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       case mrb::OP_LOADSYM: {
         const std::string &name = sym_at(irep, y[1], d.pc);
         if (name.find('\0') != std::string::npos) return false;
+        // (the run makes the Symbol from its string, so the name keeps it: a method of that name has the same Symbol)
+        if (g_no_sym_names) sh.str_sym_names.insert(name);
         const int k = lit_name(sh, symbol_data(sh, name));
         if (k > 0xffff) return false;
         code += static_cast<char>(MRBBC_LIT_SYM_);
@@ -6247,9 +6314,7 @@ void param_shapes_data(Shared &sh) {
   // a module's numbers start at its bases: the lines of the numbers below are another module's, unknown here (U)
   std::vector<std::string> blocks(static_cast<std::size_t>(g_block_base), "U"), methods(static_cast<std::size_t>(g_method_base), "U");
   for (const mrb::Irep *b : sh.blocks) {
-    const auto lit = sh.literal_block_of.find(b);
-    const bool lambda = (sh.lambda_bodies.count(b) != 0) ||
-                        (lit != sh.literal_block_of.end() && lit->second == "lambda" && sh.defined.count("lambda") == 0);
+    const bool lambda = sh.lambda_bodies.count(b) != 0 || kernel_lambda_body(sh, b);
     blocks.push_back(param_shape(b, lambda));
   }
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {

@@ -187,6 +187,25 @@ if NfcxxMrbbc.fresh?("nfcxx-state-records")
   end
 end
 
+# pathb-ir-flat: the same passes through the executable and through CRuby on pathb-ir-opt.rb give the same IR, or status 3
+if NfcxxMrbbc.fresh?("pathb-ir-flat")
+  require "open3"
+  require "rbconfig"
+  exe = NfcxxMrbbc.exe_path("pathb-ir-flat")
+  args = %w[--prune-unused --strip-leaf-eh --inline --hoist-pure --scope-facts --max-caller=30000 --shrink-eh-frames]
+  taken = 0
+  Dir[File.join(root, "tests/pathb-ir-opt/**/*.ir")].sort.each do |ir|
+    got = NfcxxMrbbc.run(exe, [*args, ir])
+    next if got && got[2] == 3
+
+    taken += 1
+    out, _err, st = Open3.capture3(RbConfig.ruby, File.join(root, "scripts/pathb-ir-opt.rb"), *args, ir, binmode: true)
+    expect("pathb-ir-flat #{File.basename(ir)}", got && got[0] == out && got[2] == st.exitstatus,
+           got ? "status #{got[2]} vs #{st.exitstatus}, #{got[0].bytesize} vs #{out.bytesize} bytes" : "not started")
+  end
+  expect("pathb-ir-flat takes most files", taken > 20, "#{taken}")
+end
+
 # pathb-ir-opt: scripts/pathb-cc.rb's passes (the default inline,hoist-pure set) through the executable and through CRuby give
 # the same IR and status on every IR of tests/pathb-ir-opt
 if NfcxxMrbbc.fresh?("pathb-ir-opt")

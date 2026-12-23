@@ -430,6 +430,7 @@ void mrbbc_list_all_objects(void);
 void mrbbc_sock(MV *dst, MV *argv, long argc);
 void mrbbc_each_object(MV *dst, const MV *recv, const MV *mod, long argc, const MV *blk);
 void mrbbc_to_enum(MV *ret, MV *argv, long argc);
+long mrbbc_enum_kept(MV *recv, const char *name);
 void mrbbc_to_enum_kw(MV *ret, MV *argv, long argc);
 void mrbbc_to_enum_kw_size(MV *ret, MV *argv, long argc, const MV *blk);
 /* to_enum(:m, args) { size }: the enumerator keeps the block, which Enumerator#size calls */
@@ -596,6 +597,8 @@ void mrbbc_ary_elt(MV *dst, const MV *ary, long i);
 void mrbbc_key_p(MV *dst, const MV *kdict, const char *name);
 void mrbbc_karg(MV *dst, const MV *kdict, const char *name);
 void mrbbc_keyend(const MV *kdict);
+void mrbbc_karg_req(MV *dst, const MV *kdict, const char *name, long body);
+void mrbbc_reqkw(const char *table);
 
 /* Hashes (HASH: dst = a new hash of the cap pairs to be set by mrbbc_hash_set; a key that is set again takes the new
  * value). Keys are compared by their value for symbols, integers and strings, and by identity otherwise. */
@@ -708,7 +711,8 @@ enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRB
                     MRBBC_M_REAL, MRBBC_M_IMAG, MRBBC_M_CONJ, MRBBC_M_ARG, MRBBC_M_ABS2, MRBBC_M_RECT, MRBBC_M_POLAR,
                     MRBBC_M_REAL_P, MRBBC_M_COMPARE_BY_IDENTITY, MRBBC_M_SUM, MRBBC_M_PATH, MRBBC_M_MINMAX, MRBBC_M_SVALUE, MRBBC_M_TO_INT,
                     MRBBC_M_ASCII_ONLY_P, MRBBC_M_TIMES_ARY, MRBBC_M_SUCC, MRBBC_M_ID2NAME, MRBBC_M_START,
-                    MRBBC_M_TO_R, MRBBC_M_NUMERATOR, MRBBC_M_DENOMINATOR, MRBBC_M_SINGLETON_CLASS_P, MRBBC_M_PEEK, MRBBC_M_REWIND, MRBBC_M_EACH };
+                    MRBBC_M_TO_R, MRBBC_M_NUMERATOR, MRBBC_M_DENOMINATOR, MRBBC_M_SINGLETON_CLASS_P, MRBBC_M_PEEK, MRBBC_M_REWIND, MRBBC_M_EACH,
+                    MRBBC_M_NEXT };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
@@ -1140,7 +1144,9 @@ int mrbbc_ivar_defined(const MV *self, const char *key); /* a stored name: "@a",
 void mrbbc_ivar_dyn(MV *dst, const MV *self, const MV *name, const MV *val, int op);
 /* attr_reader, attr_writer and attr_accessor (kind 0, 1, 2) of names known at run time (argv[1..argc]) on the class self: the
  * accessors are the lowering's run-time reader and writer bodies (rid, wid), whose instance variable the lookup hands to
- * mrbbc_dyn_attr_call. mrbbc_dyn_attr_find is send's lookup of such an accessor by a name value (-1 for none). See mrbrt.c. */
+ * mrbbc_dyn_attr_call. mrbbc_dyn_attr_find is send's lookup of such an accessor by a name value (-1 for none). See mrbrt.c.
+ * mrbbc_attr_value is the calls' value: the Array of the names of the methods they define. */
+void mrbbc_attr_value(MV *dst, const MV *argv, long argc, int kind);
 void mrbbc_attr_dyn(MV *dst, const MV *self, const MV *argv, long argc, int kind, int rid, int wid, const MV *mode,
                     const char *shadow);
 void mrbbc_dyn_attr_call(MV *ret, MV *argv, int writer);

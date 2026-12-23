@@ -5,6 +5,7 @@
 #     (tests/nfcast-js/regen.sh). Each program runs twice: as is, and collecting at every safe point (NFCAST_JS_GC_STRESS=1),
 #     which must not change the output
 #   - the same for tests/nfcast-js/modules/main.mjs, run as a module
+#   - the same for tests/nfcast-js/newer/after_reference.js: built-ins that Node.js does not have yet, its output checked by hand
 #   - host.cpp checks the host API: natives, host objects, calls into JavaScript and back, errors, pinned values
 #   NFCAST_JS_SANITIZE=1   builds with -fsanitize=address,undefined
 #   NFCAST_JS_NARAKU=0     builds without naraku's Unicode tables even when 3rd/naraku is there (no \p{...})
@@ -55,6 +56,15 @@ if [ -f "$naraku" ] && [ "${NFCAST_JS_NARAKU:-1}" = 1 ]; then  # with naraku's t
     echo "ok   nfcast-js: \\p{...} with naraku's Unicode tables"
   fi
 fi
+for stress in 0 1; do  # built-ins the reference Node.js does not have yet: an output checked by hand
+  if ! (cd tests/nfcast-js/newer && NFCAST_JS_GC_STRESS=$stress "$tmp/driver" after_reference.js > "$tmp/newer.$stress.out" 2> "$tmp/newer.$stress.err") ||
+     ! cmp -s "$tmp/newer.$stress.out" tests/nfcast-js/newer/after_reference.out; then
+    echo "FAIL nfcast-js newer built-ins (gc stress $stress)"; diff tests/nfcast-js/newer/after_reference.out "$tmp/newer.$stress.out" | head -10
+    head -5 "$tmp/newer.$stress.err"; fail=1
+  else
+    echo "ok   nfcast-js newer built-ins (gc stress $stress)"
+  fi
+done
 for stress in 0 1; do  # modules: main.mjs and what it imports
   if ! (cd tests/nfcast-js/modules && NFCAST_JS_GC_STRESS=$stress "$tmp/driver" /dev/null --module main.mjs > "$tmp/modules.$stress.out" 2> "$tmp/modules.$stress.err") ||
      ! cmp -s "$tmp/modules.$stress.out" tests/nfcast-js/modules/main.out; then

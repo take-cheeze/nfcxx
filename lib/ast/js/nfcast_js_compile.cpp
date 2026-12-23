@@ -54,6 +54,7 @@ struct FS {
   std::vector<std::vector<int>> opt_jumps;
   std::unordered_map<GcObj*, int> str_consts;
   bool is_arrow = false, is_script = false;
+  int barrier = -1;        // see emit
   bool is_module = false;  // a module's body: its top-level declarations are the module's cells
   bool in_params = false;  // compiling the parameters' defaults
   bool is_eval = false;  // the code of a direct eval: a name its caller has is the caller's, not a new variable
@@ -92,12 +93,30 @@ struct Compiler {
 
   // ---- emission ----
 
+  // PEEPHOLE: an instruction that follows one it can merge with replaces it, unless a jump may land between the two
+  // (fs->barrier: the last position taken as a label).
   int emit(Op op, int a = 0, int b = 0) {
+    std::vector<Ins>& code = fs->p->code;
+    if (!code.empty() && fs->barrier != static_cast<int>(code.size())) {
+      Ins& last = code.back();
+      if (op == OP_POP && last.op == OP_SET_LOCAL && last.b == 0) {  // store and drop
+        last.op = OP_INIT_LOCAL;
+        return static_cast<int>(code.size()) - 1;
+      }
+      if (op == OP_JMP_F && last.op >= OP_LT && last.op <= OP_GE) {  // compare and branch
+        last.op = static_cast<std::uint8_t>(OP_JF_LT + (last.op - OP_LT));
+        last.a = a;
+        return static_cast<int>(code.size()) - 1;
+      }
+    }
     fs->p->code.push_back(Ins{static_cast<std::uint8_t>(op), a, b});
     fs->p->lines.push_back(line);
     return static_cast<int>(fs->p->code.size()) - 1;
   }
-  int here() { return static_cast<int>(fs->p->code.size()); }
+  int here() {
+    fs->barrier = static_cast<int>(fs->p->code.size());
+    return fs->barrier;
+  }
   void patch(int at) { fs->p->code[at].a = here(); }
   void patch_to(const std::vector<int>& js, int target) {
     for (int j : js) fs->p->code[j].a = target;
@@ -600,6 +619,11 @@ struct Compiler {
         fall = jump = -1;
         jumps = true;
         break;
+      case OP_JF_LT: case OP_JF_LE: case OP_JF_GT: case OP_JF_GE:
+        fall = jump = -2;
+        jumps = true;
+        break;
+      case OP_INC_LOCAL: case OP_INC_CELL: case OP_TO_KEY: fall = 0; break;
       case OP_JMP_F_KEEP: case OP_JMP_T_KEEP: case OP_JMP_NN_KEEP:
         fall = -1;
         jumps = true;
@@ -670,6 +694,7 @@ struct Compiler {
         case OP_GET_LOCAL: if (f.captured[in.a]) in.op = OP_GET_CELL; break;
         case OP_SET_LOCAL: if (f.captured[in.a]) in.op = OP_SET_CELL; break;
         case OP_INIT_LOCAL: if (f.captured[in.a]) in.op = OP_INIT_CELL; break;
+        case OP_INC_LOCAL: if (f.captured[in.a]) in.op = OP_INC_CELL; break;
         case OP_INIT_SLOT: if (f.captured[in.a]) in.op = OP_NEW_CELL; break;
         case OP_FRESH_CELL: if (!f.captured[in.a]) in.op = OP_NOP; break;
         default: break;
@@ -1073,6 +1098,19 @@ struct Compiler {
     if (cont >= 0) patch_to(c.continues, cont);
   }
 
+  // An expression whose value is not used. i++ and i-- on a plain local are one instruction.
+  void discard(Node* e) {
+    if (e->t == N_UPDATE && e->a->t == N_IDENT && !ref_needed(e->a->s)) {
+      Ref r = resolve(e->a->s);
+      if (r.k == Ref::LOCAL && r.kind == V_VAR) {
+        emit(OP_INC_LOCAL, r.idx, e->op == '+' ? 1 : -1);
+        return;
+      }
+    }
+    expr(e);
+    emit(OP_POP);
+  }
+
   void statement(Node* n) {
     if (!err.empty()) return;
     line = n->line;
@@ -1097,9 +1135,12 @@ struct Compiler {
         }
         break;
       case N_EXPR:
+        if (fs->result_slot < 0) {
+          discard(n->a);
+          break;
+        }
         expr(n->a);
-        if (fs->result_slot >= 0) emit(OP_INIT_LOCAL, fs->result_slot);
-        else emit(OP_POP);
+        emit(OP_INIT_LOCAL, fs->result_slot);
         break;
       case N_VAR:
         for (Node* d : n->k) {
@@ -1194,10 +1235,7 @@ struct Compiler {
         int cont = here();
         line = n->line;
         for (int slot : fresh) emit(OP_FRESH_CELL, slot);  // closures made in this iteration keep its bindings
-        if (n->c) {
-          expr(n->c);
-          emit(OP_POP);
-        }
+        if (n->c) discard(n->c);
         emit(OP_JMP, top);
         if (jf >= 0) patch(jf);
         pop_ctl(cont);
@@ -1606,7 +1644,7 @@ struct Compiler {
     for (Node* a : args) {
       if (a->t == N_SPREAD) {
         expr(a->a);
-        emit(OP_ARRAY_SPREAD);
+        emit(OP_ARRAY_SPREAD, a->flags & 1);  // 1: a default constructor's own rest array, copied
       } else {
         expr(a);
         emit(OP_ARRAY_PUSH);
@@ -1670,13 +1708,13 @@ struct Compiler {
         for (auto& p : privates) seen |= p == m->a->s;
         if (!seen) privates.push_back(m->a->s);
       }
+    if (c->a) expr(c->a);  // the heritage does not see the class's private names: compiled before they are declared
     for (auto& p : privates) {
       int slot = declare(p, V_CONST, false);
       emit(OP_INIT_SLOT, slot);
       emit(OP_NEW_PRIVATE, konst(p));
       emit(OP_INIT_LOCAL, slot);
     }
-    if (c->a) expr(c->a);
     emit(OP_CLOSURE, function(c->b, &name, false));
     emit(OP_MAKE_CLASS, c->a ? 1 : 0);
     if (self >= 0) {
@@ -1990,6 +2028,7 @@ struct Compiler {
         } else {
           expr(t->a);
           expr(t->b);
+          emit(OP_TO_KEY);  // o[k] op= v and o[k]++ convert k to a property key once
           emit(OP_DUP2);
           emit(get_op(t));
           if (prefix) {
@@ -2041,6 +2080,19 @@ struct Compiler {
           emit(spread ? OP_SUPER_CALL_SPREAD : OP_SUPER_CALL, static_cast<int>(n->k.size()));
           emit(OP_INIT_FIELDS);
           break;
+        }
+        // DIRECT_CALL: in the built-ins written in JavaScript, f.call(t, ...) is the call of F itself (no look-up of
+        // `call`, which a callback of the user's could shadow, and no second call).
+        if (I.compiling_prelude && c->t == N_MEMBER && c->s == u"call" && c->a->t != N_SUPER && !(c->flags & 1) && !(n->flags & 1) && !n->k.empty()) {
+          bool plain = true;
+          for (Node* a : n->k) plain = plain && a->t != N_SPREAD;
+          if (plain) {
+            expr(c->a);
+            for (Node* a : n->k) expr(a);
+            line = n->line;
+            emit(OP_CALL, static_cast<int>(n->k.size()) - 1, text);
+            break;
+          }
         }
         if (c->t == N_MEMBER && c->a->t == N_SUPER) {
           emit(OP_GET_SUPER_METHOD, konst(c->s));
@@ -2327,6 +2379,7 @@ struct Compiler {
       } else {
         expr(t->a);
         expr(t->b);
+        emit(OP_TO_KEY);
         emit(OP_DUP2);
         emit(get_op(t));
         int j = emit(jop);
@@ -2366,6 +2419,7 @@ struct Compiler {
     } else {
       expr(t->a);
       expr(t->b);
+      emit(OP_TO_KEY);
       emit(OP_DUP2);
       emit(get_op(t));
       expr(n->b);
