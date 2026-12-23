@@ -1699,7 +1699,7 @@ struct Compiler {
     for (Node* m : c->k) {
       line = m->line;
       bool computed = m->flags & PF_COMPUTED, priv = m->flags & PF_PRIVATE, is_static = m->flags & PF_STATIC;
-      const std::u16string* fname = computed ? nullptr : &m->a->s;
+      const std::u16string* fname = computed || !m->a ? nullptr : &m->a->s;
       if (m->op == PK_STATIC_BLOCK) {
         emit(OP_CLOSURE, synth(u"", [&] {
           hoist_vars(m->b->k);
