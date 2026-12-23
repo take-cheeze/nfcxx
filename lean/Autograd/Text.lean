@@ -39,6 +39,9 @@ colon:
     Index:K|D1,...|J0,J1,...    the same over the axes after the first K, which stay as they are (a batch, possibly
                                 symbolic): the table and D describe one entry of the batch
     LeakyRelu:ALPHA  Elu:ALPHA  PRelu (operands X, slope)   Abs  Erf  Softplus
+    Cast:T                      a cast between float types, where T names the type of the operand: the value times
+                                the constant 1 (`scale NAME SRC cast:T` in the answer is the cast of the gradient
+                                back to T)
     Max, Min                    of two operands, which broadcast
     Clip:lo, Clip:hi, Clip:lohi operands X and the bounds named
     ReduceMax:K,A1,...  ReduceMin:K,A1,...
@@ -796,9 +799,19 @@ def addNode (p : Parsed) (name opName : String) (args : List Nat) : Except Strin
           let (p2, x2) := addHidden p1 (.take pre (prod rest) tb x1)
           pure (addOp p2 name (.reshape (pre ++ [tb.length]) (pre ++ dims) x2))
       | _ => throw ("bad attributes of " ++ opName)
+    | "Cast", [a] =>
+      -- Between float types the value is the same number: a multiplication by the constant 1. Its adjoint is that
+      -- multiplication of the gradient, which the caller writes as a cast back to the type the attribute names.
+      let (p1, kid) := constId p ("cast:" ++ attr)
+      pure (addOp p1 name (.scale kid a))
     | "Reshape", [a] => do
       let (p, s') ← parseShape p ((attr.splitOn ",").filter (fun w => w != ""))
-      pure (addOp p name (.reshape (shpOf p.shapes a) s' a))
+      let p1 := addOp p name (.reshape (shpOf p.shapes a) s' a)
+      -- A value the caller's graph does not have, reshaped into one it has: where the gradient needs the first, it
+      -- is read back from the second (`aliases`) instead of being computed again.
+      if isAdded (p.names.getD a "") && !isAdded name then
+        pure { p1 with aliases := (a, p1.names.size - 1, false) :: p1.aliases }
+      else pure p1
     | "Conv", [x, w] => do
       let a ← parseDims ((attr.splitOn ",").filter (fun w => w != ""))
       addConv p name (if a.length == 10 then a ++ [1] else a) x w none
