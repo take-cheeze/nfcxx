@@ -3,20 +3,37 @@
  * with a {rc, kind} header. Anything wider than 63 bits goes through GMP when available (LEANRT_HAVE_GMP,
  * like BIGNUM=gmp in docs/notes/astro.md), else wraps (BIGNUM=wrap). */
 #define _POSIX_C_SOURCE 200809L
-#include <dlfcn.h>
+/* Portability. Built with -DLEANRT_PORTABLE the runtime uses standard C only, plus threads unless
+ * -DLEANRT_NO_THREADS is given too: no tier, no dlopen, no fork. That is the build for macOS, Windows and WebAssembly
+ * (scripts/lean-pathb-run.sh -c). Integers the lowered code shares with the runtime are lrt_word, 64 bits everywhere:
+ * a C long is 32 bits on Windows and on wasm32. */
 #include <errno.h>
-#include <fcntl.h>
 #include <math.h>
-#include <pthread.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+/* The thread a library call runs on: none (LEANRT_NO_THREADS), a Win32 thread, or a POSIX one. */
+#if defined(LEANRT_NO_THREADS)
+#define LEANRT_THREADS_NONE 1
+#elif defined(_WIN32)
+#define LEANRT_THREADS_WIN32 1
+#include <process.h>
+#include <windows.h>
+#else
+#define LEANRT_THREADS_POSIX 1
+#include <pthread.h>
+#endif
+#ifndef LEANRT_PORTABLE
+#include <dlfcn.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
+#endif
 
 #include "leanrt.h"
 #include "../../../tools/common/nfc_rc.h"
@@ -62,8 +79,8 @@ typedef struct Str {
 /* An Array: the elements follow the size and capacity (see the array helpers). */
 typedef struct Arr {
   Hdr h;
-  long size;
-  long cap;
+  lrt_word size;
+  lrt_word cap;
   LO data[];
 } Arr;
 
@@ -124,7 +141,7 @@ static FreeCell *g_free_clo[CELL_MAX_SLOTS + 1];
  * malloc'd one 0 (every string allocation goes through str_alloc, which sets it). */
 #define STR_NCLASS 3
 #define STR_POOL_CAP 480
-static const long g_str_class_cap[STR_NCLASS] = {32, 128, 480};
+static const lrt_word g_str_class_cap[STR_NCLASS] = {32, 128, 480};
 static FreeCell *g_free_str[STR_NCLASS];
 
 typedef struct CellPage {
@@ -159,7 +176,15 @@ static CellPage *fresh_page(size_t bytes) {
   if (g_pages_left == 0) {
     void *mem = NULL;
     CellChunk *ch = malloc(sizeof *ch);
+#ifdef LEANRT_PORTABLE
+    /* Standard C has no aligned allocation before C11 (and Windows has none of its own name): one page more, and
+     * the first page boundary inside. The chunk is kept for the life of the process either way. */
+    char *raw = malloc(CELL_PAGE_BYTES * (CELL_CHUNK_PAGES + 1));
+    if (raw) mem = (void *)(((uintptr_t)raw + CELL_PAGE_BYTES - 1) & ~(uintptr_t)(CELL_PAGE_BYTES - 1));
+    if (!ch || !raw) leanrt_panic("out of memory");
+#else
     if (!ch || posix_memalign(&mem, CELL_PAGE_BYTES, CELL_PAGE_BYTES * CELL_CHUNK_PAGES) != 0) leanrt_panic("out of memory");
+#endif
     ch->mem = mem;
     ch->next = g_cell_chunks;
     g_cell_chunks = ch;
@@ -251,13 +276,13 @@ static void cell_free(FreeCell **lists, void *p, size_t slots) {
 
 /* A constructor cell with room for n fields, from the pool free_obj gives it back to (every constructor cell must
  * come from here or the inline pop: the pool finds a cell's page by its address). */
-static Ctor *ctor_cell(long n) {
+static Ctor *ctor_cell(lrt_word n) {
   size_t slots = n > 0 ? (size_t)n : 1;
   return cell_alloc(leanrt_pool_ctor, sizeof(Ctor) + slots * sizeof(LO), slots);
 }
 
 /* A string with room for cap bytes (the NUL included), rc 1, len 0. */
-static Str *str_alloc(long cap) {
+static Str *str_alloc(lrt_word cap) {
   Str *s;
   int pooled = 0;
   if (cap <= STR_POOL_CAP) {
@@ -279,7 +304,7 @@ static Str *str_alloc(long cap) {
 }
 
 static void str_free(Str *s) {
-  long k = (long)s->h.nfields - 1;
+  lrt_word k = (lrt_word)s->h.nfields - 1;
   if (k >= 0) cell_free_in(&g_free_str[k], &g_class_str[k], s);
   else free(s);
 }
@@ -318,9 +343,9 @@ tail_free:;
   Hdr *h = hdr_of(w);
   if (h->kind == LEANRT_CTOR) {
     Ctor *c = (Ctor *)h;
-    long nf = c->h.nfields;
+    lrt_word nf = c->h.nfields;
     LO tail = 0;
-    for (long i = 0; i < nf; i++) {
+    for (lrt_word i = 0; i < nf; i++) {
       LO f = c->fields[i];
       if (LEANRT_IS_HEAP(f) && nfc_rc_release(&hdr_of(f)->rc)) {
         if (tail) free_obj(tail);
@@ -338,9 +363,9 @@ tail_free:;
     }
   } else if (h->kind == LEANRT_CLOSURE) {
     Clo *c = (Clo *)h;
-    long nc = c->ncaps;
+    lrt_word nc = c->ncaps;
     LO tail = 0;
-    for (long i = 0; i < nc; i++) {
+    for (lrt_word i = 0; i < nc; i++) {
       LO f = c->caps[i];
       if (LEANRT_IS_HEAP(f) && nfc_rc_release(&hdr_of(f)->rc)) {
         if (tail) free_obj(tail);
@@ -366,7 +391,7 @@ tail_free:;
 #endif
   } else if (h->kind == LEANRT_ARRAY) {
     Arr *a = (Arr *)h;
-    for (long i = 0; i < a->size; i++) {
+    for (lrt_word i = 0; i < a->size; i++) {
       LO f = a->data[i];
       if (LEANRT_IS_HEAP(f) && nfc_rc_release(&hdr_of(f)->rc)) free_obj(f);
     }
@@ -381,7 +406,7 @@ tail_free:;
 int leanrt_is_exclusive(LO *o) { return !LEANRT_IS_HEAP(*o) || !nfc_rc_shared(&hdr_of(*o)->rc); }
 
 /* Strings: copy bytes into a fresh heap object (immutable, shared). `len` excludes the NUL. */
-static LO new_str(const char *a, long la, const char *b, long lb) {
+static LO new_str(const char *a, lrt_word la, const char *b, lrt_word lb) {
   Str *s = str_alloc(la + lb + 1);
   s->len = la + lb;
   if (la) memcpy(s->chars, a, (size_t)la);
@@ -390,7 +415,7 @@ static LO new_str(const char *a, long la, const char *b, long lb) {
   return (LO)(uintptr_t)s;
 }
 
-void leanrt_string_lit(LO *dst, const char *bytes, long len) {
+void leanrt_string_lit(LO *dst, const char *bytes, lrt_word len) {
   if (!bytes || len < 0) leanrt_panic("bad string literal");
   *dst = new_str(bytes, len, "", 0);
 }
@@ -398,7 +423,7 @@ void leanrt_string_lit(LO *dst, const char *bytes, long len) {
 /* A literal's shared object (the lowered code keeps it in a static slot and makes it on first use): its count
  * starts so high that the references dropped over a run never take it to zero, so it is never freed, and never
  * exclusive, so String.push and the rest copy it instead of writing to it. */
-void leanrt_string_lit_shared(LO *slot, const char *bytes, long len) {
+void leanrt_string_lit_shared(LO *slot, const char *bytes, lrt_word len) {
   leanrt_string_lit(slot, bytes, len);
   hdr_of(*slot)->rc = (int64_t)1 << 60;
 }
@@ -407,12 +432,12 @@ void leanrt_string_lit_shared(LO *slot, const char *bytes, long len) {
  * Invalid codepoints (surrogates, > 0x10FFFF) are not reachable from a Char and panic. */
 /* An owned string with n more bytes at its end: in place when it is exclusive (growing the capacity by doubling),
  * else a copy, and the caller's reference to the shared original is given up. */
-static LO str_append_owned(LO a, const char *b, long n) {
+static LO str_append_owned(LO a, const char *b, lrt_word n) {
   Str *s = (Str *)(uintptr_t)a;
-  long need = s->len + n + 1;
+  lrt_word need = s->len + n + 1;
   if (s->h.rc != 1) {
     /* Shared: a copy with room to grow, since the caller is building a string. */
-    long cap = need < 32 ? 32 : need;
+    lrt_word cap = need < 32 ? 32 : need;
     Str *r = str_alloc(cap);
     r->len = s->len + n;
     memcpy(r->chars, s->chars, (size_t)s->len);
@@ -424,7 +449,7 @@ static LO str_append_owned(LO a, const char *b, long n) {
   if (need > s->cap) {
     /* Doubling, and at least 32 bytes: a string built by pushes from a short literal grows a few times, not at
      * every power of two from 1. */
-    long cap = need > 2 * s->cap ? need : 2 * s->cap;
+    lrt_word cap = need > 2 * s->cap ? need : 2 * s->cap;
     if (cap < 32) cap = 32;
     if (s->h.nfields) {  /* pooled: move to a larger class, or to a malloc'd string */
       Str *r = str_alloc(cap);
@@ -469,7 +494,7 @@ void leanrt_string_push(LO *dst, LO *argv) {
 /* Char.ofNat n: n when it is a valid code point (below 0xD800, or above 0xDFFF and below 0x110000), else '\0'. */
 void leanrt_char_of_nat(LO *dst, LO *argv) {
   LO a = argv[0];
-  long v = LEANRT_IS_SCALAR(a) ? (long)LEANRT_UNBOX(a) : -1;
+  lrt_word v = LEANRT_IS_SCALAR(a) ? (lrt_word)LEANRT_UNBOX(a) : -1;
   int ok = v >= 0 && (v < 0xD800 || (v > 0xDFFF && v < 0x110000));
   *dst = LEANRT_BOX(ok ? v : 0);
 }
@@ -487,7 +512,7 @@ void leanrt_usize_repr(LO *dst, LO *argv) {
   const void *z = leanrt_bignum_mpz(&a);
   if (!z) leanrt_panic("USize.repr of a non-Nat value");
   char *digits = mpz_get_str(NULL, 10, (const __mpz_struct *)z);
-  *dst = new_str(digits, (long)strlen(digits), "", 0);
+  *dst = new_str(digits, (lrt_word)strlen(digits), "", 0);
   free(digits);
 #else
   leanrt_panic("USize.repr of a bignum: needs a GMP build (LEANRT_HAVE_GMP)");
@@ -514,7 +539,7 @@ void leanrt_string_extract(LO *dst, LO *argv) {
     *dst = new_str("", 0, "", 0);
     return;
   }
-  *dst = new_str(c + b, (long)(e - b), "", 0);
+  *dst = new_str(c + b, (lrt_word)(e - b), "", 0);
 }
 
 static void set_small(LO *dst, int64_t v);
@@ -572,19 +597,19 @@ void leanrt_string_atend(LO *dst, LO *argv) {
   set_small(dst, atend);
 }
 
-static inline __attribute__((always_inline)) Ctor *fresh_ctor(long tag, long n);
-static inline __attribute__((always_inline)) void fresh_set(Ctor *c, long i, LO v);
+static inline __attribute__((always_inline)) Ctor *fresh_ctor(lrt_word tag, lrt_word n);
+static inline __attribute__((always_inline)) void fresh_set(Ctor *c, lrt_word i, LO v);
 
 void leanrt_string_data(LO *dst, LO *argv) {
   if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.data of a non-String value");
   const char *p = str_chars(argv[0]);
-  long n = str_len(argv[0]);
+  lrt_word n = str_len(argv[0]);
   LO head = LEANRT_BOX(0);
   LO *tail = &head;
-  long i = 0;
+  lrt_word i = 0;
   while (i < n) {
     uint32_t cp = (unsigned char)p[i];
-    long adv = 1;
+    lrt_word adv = 1;
     if (cp >= 0x80) adv = utf8_len_at(p, n, i, &cp);  /* an ASCII byte is its own char and a boundary */
     Ctor *node = fresh_ctor(1, 2);
     node->fields[0] = LEANRT_BOX((int64_t)cp);
@@ -599,11 +624,11 @@ void leanrt_string_data(LO *dst, LO *argv) {
 void leanrt_string_length(LO *dst, LO *argv) {
   if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.length of a non-String value");
   const char *p = str_chars(argv[0]);
-  long n = str_len(argv[0]);
-  long i = 0, count = 0;
+  lrt_word n = str_len(argv[0]);
+  lrt_word i = 0, count = 0;
   while (i < n) {
     uint32_t cp = 0;
-    long adv = utf8_len_at(p, n, i, &cp);
+    lrt_word adv = utf8_len_at(p, n, i, &cp);
     i += adv > 0 ? adv : 1;
     count++;
   }
@@ -618,7 +643,7 @@ void leanrt_string_bytesize(LO *dst, LO *argv) {
 void leanrt_string_startswith(LO *dst, LO *argv) {
   if (!is_kind(argv[0], LEANRT_STRING) || !is_kind(argv[1], LEANRT_STRING))
     leanrt_panic("String.startsWith of a non-String value");
-  long la = str_len(argv[0]), lb = str_len(argv[1]);
+  lrt_word la = str_len(argv[0]), lb = str_len(argv[1]);
   int ok = la >= lb && (lb == 0 || memcmp(str_chars(argv[0]), str_chars(argv[1]), (size_t)lb) == 0);
   set_small(dst, ok);
 }
@@ -632,16 +657,16 @@ void leanrt_char_tostring(LO *dst, LO *argv) {
 void leanrt_string_drop(LO *dst, LO *argv) {
   if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.drop of a non-String value");
   const char *p = str_chars(argv[0]);
-  long n = str_len(argv[0]);
+  lrt_word n = str_len(argv[0]);
   int64_t k = 0;
   if (!small_nat(&argv[1], &k)) {
     *dst = new_str("", 0, "", 0);
     return;
   }
-  long i = 0;
+  lrt_word i = 0;
   while (i < n && k > 0) {
     uint32_t cp = 0;
-    long adv = utf8_len_at(p, n, i, &cp);
+    lrt_word adv = utf8_len_at(p, n, i, &cp);
     i += adv > 0 ? adv : 1;
     k--;
   }
@@ -698,7 +723,7 @@ void leanrt_string_lt(LO *dst, LO *argv) {
  * helper below owns its arguments (argv): the lowering moves an argument that dies at the call and incs the
  * others. So an exclusive array (count 1) is updated in place; a shared one is copied, and the copy incs the
  * elements it shares. Indices are small Nats; a big or non-scalar index is out of range. */
-static Arr *arr_new(long cap) {
+static Arr *arr_new(lrt_word cap) {
   Arr *a = malloc(sizeof(Arr) + (size_t)cap * sizeof(LO));
   if (!a) leanrt_panic("out of memory");
   a->h.rc = 1;
@@ -713,18 +738,18 @@ static Arr *arr_of(LO w) {
   return (Arr *)(uintptr_t)w;
 }
 
-/* The array's index argument as a long (-1 when it is not a small Nat). */
-static long arr_index(LO w) {
+/* The array's index argument as a lrt_word (-1 when it is not a small Nat). */
+static lrt_word arr_index(LO w) {
   if (LEANRT_IS_HEAP(w) || (w & 1) == 0) return -1;
-  return (long)(w >> 1);
+  return (lrt_word)(w >> 1);
 }
 
 /* An owned array that may be updated: itself when exclusive and large enough, else a copy with room for `need`.
  * The copy shares the elements (incs them) and gives up the caller's reference to the original. */
-static Arr *arr_unshare(Arr *a, long need) {
+static Arr *arr_unshare(Arr *a, lrt_word need) {
   if (a->h.rc == 1) {
     if (need > a->cap) {
-      long cap = need > 2 * a->cap ? need : 2 * a->cap;
+      lrt_word cap = need > 2 * a->cap ? need : 2 * a->cap;
       if (cap < 8) cap = 8;  /* an array built by pushes from #[] grows a few times, not at 1, 2, 4 */
       a = realloc(a, sizeof(Arr) + (size_t)cap * sizeof(LO));
       if (!a) leanrt_panic("out of memory");
@@ -732,10 +757,10 @@ static Arr *arr_unshare(Arr *a, long need) {
     }
     return a;
   }
-  long cap = need > a->size ? need : a->size;
+  lrt_word cap = need > a->size ? need : a->size;
   if (cap < 4) cap = 4;
   Arr *b = arr_new(cap);
-  for (long i = 0; i < a->size; i++) {
+  for (lrt_word i = 0; i < a->size; i++) {
     b->data[i] = a->data[i];
     leanrt_inc(&b->data[i]);
   }
@@ -745,7 +770,7 @@ static Arr *arr_unshare(Arr *a, long need) {
 }
 
 void leanrt_array_mk_empty(LO *dst, LO *argv) {
-  long cap = arr_index(argv[0]);
+  lrt_word cap = arr_index(argv[0]);
   leanrt_dec(&argv[0]);
   /* Room for a few pushes from the start: an empty array is almost always pushed onto, and a realloc from glibc
    * costs a few hundred instructions (most arrays here stay short). */
@@ -775,14 +800,14 @@ void leanrt_array_push(LO *dst, LO *argv) {
 }
 
 void leanrt_array_size(LO *dst, LO *argv) {
-  long n = arr_of(argv[0])->size;
+  lrt_word n = arr_of(argv[0])->size;
   leanrt_dec(&argv[0]);
   *dst = (LO)((uint64_t)n << 1 | 1);
 }
 
 void leanrt_array_get(LO *dst, LO *argv) {
   Arr *a = arr_of(argv[0]);
-  long i = arr_index(argv[1]);
+  lrt_word i = arr_index(argv[1]);
   if (i < 0 || i >= a->size) leanrt_panic("Array.get: index out of range");
   LO e = a->data[i];
   leanrt_inc(&e);
@@ -793,7 +818,7 @@ void leanrt_array_get(LO *dst, LO *argv) {
 /* Array.get! a i default: the element, or the default (and Lean's out-of-bounds message) when out of range. */
 void leanrt_array_get_bang(LO *dst, LO *argv) {
   Arr *a = arr_of(argv[0]);
-  long i = arr_index(argv[1]);
+  lrt_word i = arr_index(argv[1]);
   LO e;
   if (i >= 0 && i < a->size) {
     e = a->data[i];
@@ -823,7 +848,7 @@ void leanrt_array_pop(LO *dst, LO *argv) {
 
 void leanrt_array_get_opt(LO *dst, LO *argv) {
   Arr *a = arr_of(argv[0]);
-  long i = arr_index(argv[1]);
+  lrt_word i = arr_index(argv[1]);
   if (i >= 0 && i < a->size) {
     LO e = a->data[i];
     leanrt_ctor1(dst, 1, &e);
@@ -837,13 +862,13 @@ void leanrt_array_get_opt(LO *dst, LO *argv) {
  * element at an index known to be in bounds (a fresh reference). Both borrow the array. */
 LO leanrt_arr_inbounds_v(LO arr, LO idx) {
   Arr *a = arr_of(arr);
-  long i = arr_index(idx);
+  lrt_word i = arr_index(idx);
   return LEANRT_BOX(i >= 0 && i < a->size);
 }
 
 LO leanrt_arr_fget_v(LO arr, LO idx) {
   Arr *a = arr_of(arr);
-  long i = arr_index(idx);
+  lrt_word i = arr_index(idx);
   if (!(i >= 0 && i < a->size)) leanrt_panic("array index out of bounds");
   LO e = a->data[i];
   leanrt_inc(&e);
@@ -852,7 +877,7 @@ LO leanrt_arr_fget_v(LO arr, LO idx) {
 
 void leanrt_array_getd(LO *dst, LO *argv) {
   Arr *a = arr_of(argv[0]);
-  long i = arr_index(argv[1]);
+  lrt_word i = arr_index(argv[1]);
   LO e;
   if (i >= 0 && i < a->size) {
     e = a->data[i];
@@ -868,7 +893,7 @@ void leanrt_array_getd(LO *dst, LO *argv) {
 /* Array.set (a Fin index, always in range) and Array.set! (out of range: the array is returned unchanged). */
 void leanrt_array_set(LO *dst, LO *argv) {
   Arr *a = arr_of(argv[0]);
-  long i = arr_index(argv[1]);
+  lrt_word i = arr_index(argv[1]);
   if (i < 0 || i >= a->size) {
     fprintf(stderr, "Error: index out of bounds\n");
     leanrt_dec(&argv[2]);
@@ -885,8 +910,8 @@ void leanrt_array_set(LO *dst, LO *argv) {
 /* Array.swap: swaps elements at indices i and j (in-place when exclusive). */
 void leanrt_array_swap(LO *dst, LO *argv) {
   Arr *a = arr_of(argv[0]);
-  long i = arr_index(argv[1]);
-  long j = arr_index(argv[2]);
+  lrt_word i = arr_index(argv[1]);
+  lrt_word j = arr_index(argv[2]);
   if (i < 0 || i >= a->size || j < 0 || j >= a->size) {
     fprintf(stderr, "Error: index out of bounds\n");
     *dst = argv[0];
@@ -902,7 +927,7 @@ void leanrt_array_swap(LO *dst, LO *argv) {
 void leanrt_array_tolist(LO *dst, LO *argv) {
   Arr *a = arr_of(argv[0]);
   LO cur = LEANRT_BOX(0);
-  for (long i = a->size - 1; i >= 0; i--) {
+  for (lrt_word i = a->size - 1; i >= 0; i--) {
     Ctor *node = fresh_ctor(1, 2);
     fresh_set(node, 0, a->data[i]);
     node->fields[1] = cur;
@@ -990,7 +1015,7 @@ void leanrt_print_value(LO v) {
     case LEANRT_ARRAY: {
       Arr *a = (Arr *)(uintptr_t)v;
       printf("#[");
-      for (long i = 0; i < a->size; i++) {
+      for (lrt_word i = 0; i < a->size; i++) {
         if (i) printf(", ");
         leanrt_print_value(a->data[i]);
       }
@@ -999,8 +1024,8 @@ void leanrt_print_value(LO v) {
     }
     case LEANRT_CTOR: {
       Ctor *c = (Ctor *)(uintptr_t)v;
-      printf("(%ld", (long)c->h.tag);
-      for (long i = 0; i < c->h.nfields; i++) {
+      printf("(%lld", (long long)c->h.tag);
+      for (lrt_word i = 0; i < c->h.nfields; i++) {
         printf(" ");
         leanrt_print_value(c->fields[i]);
       }
@@ -1081,7 +1106,7 @@ void leanrt_cli_args(LO *dst, LO *argv) {
   LO head = LEANRT_BOX(0); /* List.nil */
   for (int i = g_cli_argc - 1; i >= 1; i--) {
     const char *s = g_cli_argv[i] ? g_cli_argv[i] : "";
-    LO str = new_str(s, (long)strlen(s), "", 0);
+    LO str = new_str(s, (lrt_word)strlen(s), "", 0);
     Ctor *node = ctor_cell(2);
     if (!node) leanrt_panic("out of memory");
     node->h.rc = 1;
@@ -1128,7 +1153,7 @@ static void make_io_error(LO *dst, LO world, const char *path) {
       snprintf(text, sizeof text, "%s (error code: %d)", details, e);
       break;
   }
-  LO emsg = new_str(text, (long)strlen(text), "", 0);
+  LO emsg = new_str(text, (lrt_word)strlen(text), "", 0);
   Ctor *err = ctor_cell(1);
   Ctor *res = ctor_cell(2);
   if (!err || !res) leanrt_panic("out of memory");
@@ -1158,14 +1183,14 @@ void leanrt_io_read_file(LO *dst, LO *argv) {
     return;
   }
   if (fseek(fp, 0, SEEK_END) != 0) leanrt_panic("IO.FS.readFile fseek failed");
-  long sz = ftell(fp);
+  lrt_word sz = ftell(fp);
   if (sz < 0) leanrt_panic("IO.FS.readFile ftell failed");
   rewind(fp);
   Str *s = str_alloc(sz + 1);
   s->len = sz;
   size_t got = sz > 0 ? fread(s->chars, 1, (size_t)sz, fp) : 0;
   s->chars[got] = '\0';
-  s->len = (long)got;
+  s->len = (lrt_word)got;
   fclose(fp);
   LO str = (LO)(uintptr_t)s;
   make_ok(dst, &str, &world);
@@ -1181,7 +1206,7 @@ void leanrt_io_write_file(LO *dst, LO *argv) {
     make_io_error(dst, world, path);
     return;
   }
-  long len = str_len(content);
+  lrt_word len = str_len(content);
   if (len > 0) fwrite(str_chars(content), 1, (size_t)len, fp);
   fclose(fp);
   LO unit = LEANRT_BOX(0);
@@ -1212,7 +1237,7 @@ void leanrt_hashmap_empty(LO *dst, LO *argv) {
 void leanrt_hashmap_insert(LO *dst, LO *argv) {
   LO beq = argv[0], map = argv[1], key = argv[2], val = argv[3];
   Arr *a = arr_of(map);
-  for (long i = 0; i < a->size; i++) {
+  for (lrt_word i = 0; i < a->size; i++) {
     Ctor *pair = (Ctor *)(uintptr_t)a->data[i];
     if (beq_match(beq, pair->fields[0], key)) {
       leanrt_inc(&map);
@@ -1236,7 +1261,7 @@ void leanrt_hashmap_insert(LO *dst, LO *argv) {
 void leanrt_hashmap_get_opt(LO *dst, LO *argv) {
   LO beq = argv[0], map = argv[1], key = argv[2];
   Arr *a = arr_of(map);
-  for (long i = 0; i < a->size; i++) {
+  for (lrt_word i = 0; i < a->size; i++) {
     Ctor *pair = (Ctor *)(uintptr_t)a->data[i];
     if (beq_match(beq, pair->fields[0], key)) {
       leanrt_ctor1(dst, 1, &pair->fields[1]);
@@ -1249,7 +1274,7 @@ void leanrt_hashmap_get_opt(LO *dst, LO *argv) {
 void leanrt_hashmap_get_d(LO *dst, LO *argv) {
   LO beq = argv[0], map = argv[1], key = argv[2], dflt = argv[3];
   Arr *a = arr_of(map);
-  for (long i = 0; i < a->size; i++) {
+  for (lrt_word i = 0; i < a->size; i++) {
     Ctor *pair = (Ctor *)(uintptr_t)a->data[i];
     if (beq_match(beq, pair->fields[0], key)) {
       *dst = pair->fields[1];
@@ -1264,7 +1289,7 @@ void leanrt_hashmap_get_d(LO *dst, LO *argv) {
 void leanrt_hashmap_contains(LO *dst, LO *argv) {
   LO beq = argv[0], map = argv[1], key = argv[2];
   Arr *a = arr_of(map);
-  for (long i = 0; i < a->size; i++) {
+  for (lrt_word i = 0; i < a->size; i++) {
     Ctor *pair = (Ctor *)(uintptr_t)a->data[i];
     if (beq_match(beq, pair->fields[0], key)) {
       *dst = LEANRT_BOX(1);
@@ -1283,7 +1308,7 @@ void leanrt_hashmap_fold(LO *dst, LO *argv) {
   LO fn = argv[0], acc = argv[1], map = argv[2];
   Arr *a = arr_of(map);
   leanrt_inc(&acc);
-  for (long i = 0; i < a->size; i++) {
+  for (lrt_word i = 0; i < a->size; i++) {
     Ctor *pair = (Ctor *)(uintptr_t)a->data[i];
     LO args[3] = { acc, pair->fields[0], pair->fields[1] };
     LO next = 0;
@@ -1297,7 +1322,7 @@ void leanrt_hashmap_fold(LO *dst, LO *argv) {
 void leanrt_hashmap_tolist(LO *dst, LO *argv) {
   Arr *a = arr_of(argv[0]);
   LO head = LEANRT_BOX(0);
-  for (long i = a->size - 1; i >= 0; i--) {
+  for (lrt_word i = a->size - 1; i >= 0; i--) {
     LO node = 0;
     leanrt_ctor2(&node, 1, &a->data[i], &head);
     leanrt_dec(&head);
@@ -1309,11 +1334,11 @@ void leanrt_hashmap_tolist(LO *dst, LO *argv) {
 void leanrt_array_filter(LO *dst, LO *argv) {
   LO arr = argv[0], pred = argv[1];
   Arr *a = arr_of(arr);
-  long start = arr_index(argv[2]), stop = arr_index(argv[3]);
+  lrt_word start = arr_index(argv[2]), stop = arr_index(argv[3]);
   if (start < 0) start = 0;
   if (stop < 0 || stop > a->size) stop = a->size;
   Arr *out = arr_new(stop > start ? stop - start : 0);
-  for (long i = start; i < stop; i++) {
+  for (lrt_word i = start; i < stop; i++) {
     LO b = 0;
     leanrt_apply(&b, &pred, 1, &a->data[i]);
     if (LEANRT_IS_SCALAR(b) && LEANRT_UNBOX(b) != 0) {
@@ -1328,10 +1353,10 @@ void leanrt_array_filter(LO *dst, LO *argv) {
 void leanrt_array_any(LO *dst, LO *argv) {
   LO arr = argv[0], pred = argv[1];
   Arr *a = arr_of(arr);
-  long start = arr_index(argv[2]), stop = arr_index(argv[3]);
+  lrt_word start = arr_index(argv[2]), stop = arr_index(argv[3]);
   if (start < 0) start = 0;
   if (stop < 0 || stop > a->size) stop = a->size;
-  for (long i = start; i < stop; i++) {
+  for (lrt_word i = start; i < stop; i++) {
     LO b = 0;
     leanrt_apply(&b, &pred, 1, &a->data[i]);
     if (LEANRT_IS_SCALAR(b) && LEANRT_UNBOX(b) != 0) {
@@ -1345,7 +1370,7 @@ void leanrt_array_any(LO *dst, LO *argv) {
 void leanrt_array_find_idx(LO *dst, LO *argv) {
   LO arr = argv[0], pred = argv[1];
   Arr *a = arr_of(arr);
-  for (long i = 0; i < a->size; i++) {
+  for (lrt_word i = 0; i < a->size; i++) {
     LO b = 0;
     leanrt_apply(&b, &pred, 1, &a->data[i]);
     if (LEANRT_IS_SCALAR(b) && LEANRT_UNBOX(b) != 0) {
@@ -1376,8 +1401,8 @@ void leanrt_string_intercalate(LO *dst, LO *argv) {
     count++;
     cur = c->fields[1];
   }
-  Str *s = str_alloc((long)total + 1);
-  s->len = (long)total;
+  Str *s = str_alloc((lrt_word)total + 1);
+  s->len = (lrt_word)total;
   size_t pos = 0, idx = 0;
   cur = xs;
   while (LEANRT_IS_HEAP(cur)) {
@@ -1395,7 +1420,7 @@ void leanrt_string_intercalate(LO *dst, LO *argv) {
 void leanrt_hashset_insert(LO *dst, LO *argv) {
   LO beq = argv[0], set = argv[1], key = argv[2];
   Arr *a = arr_of(set);
-  for (long i = 0; i < a->size; i++) {
+  for (lrt_word i = 0; i < a->size; i++) {
     if (beq_match(beq, a->data[i], key)) {
       *dst = (LO)(uintptr_t)set;
       leanrt_inc(dst);
@@ -1412,7 +1437,7 @@ void leanrt_hashset_insert(LO *dst, LO *argv) {
 void leanrt_hashset_contains(LO *dst, LO *argv) {
   LO beq = argv[0], set = argv[1], key = argv[2];
   Arr *a = arr_of(set);
-  for (long i = 0; i < a->size; i++) {
+  for (lrt_word i = 0; i < a->size; i++) {
     if (beq_match(beq, a->data[i], key)) {
       *dst = LEANRT_BOX(1);
       return;
@@ -1496,7 +1521,7 @@ void leanrt_name_tostring(LO *dst, LO *argv) {
   char *buf = malloc(cap);
   if (!buf) leanrt_panic("out of memory");
   name_render_buf(n, &buf, &len, &cap);
-  *dst = new_str(buf, (long)len, "", 0);
+  *dst = new_str(buf, (lrt_word)len, "", 0);
   free(buf);
 }
 
@@ -1505,11 +1530,18 @@ void leanrt_io_sleep(LO *dst, LO *argv) {
   LO ms = argv[0], world = argv[1];
   if (!LEANRT_IS_SCALAR(ms)) leanrt_panic("sleep of a non-Nat value not lowered yet");
   int64_t v = LEANRT_UNBOX(ms);
+#ifdef LEANRT_PORTABLE
+  /* Standard C has no sleep: wait on the processor clock. */
+  clock_t until = clock() + (clock_t)((double)v * CLOCKS_PER_SEC / 1000.0);
+  while (clock() < until) {
+  }
+#else
   struct timespec ts;
   ts.tv_sec = (time_t)(v / 1000);
   ts.tv_nsec = (long)((v % 1000) * 1000000L);
   while (nanosleep(&ts, &ts) < 0 && errno == EINTR) {
   }
+#endif
   LO unit = LEANRT_BOX(0);
   make_ok(dst, &unit, &world);
 }
@@ -1524,7 +1556,7 @@ void leanrt_io_getenv(LO *dst, LO *argv) {
     opt = LEANRT_BOX(0);  // Option.none (nullary cidx 0)
   } else {
     LO lit;
-    leanrt_string_lit(&lit, v, (long)strlen(v));
+    leanrt_string_lit(&lit, v, (lrt_word)strlen(v));
     Ctor *c = ctor_cell(1);
     if (!c) leanrt_panic("out of memory");
     c->h.rc = 1;
@@ -1540,7 +1572,7 @@ void leanrt_io_getenv(LO *dst, LO *argv) {
 
 /* Closures: heap objects with a refcount. leanf_apply is defined by the compiled module (a switch on fn_id
  * emitted by tools/lean/lean_lower). */
-void leanrt_closure(LO *dst, long fn_id, long arity, long ncap) {
+void leanrt_closure(LO *dst, lrt_word fn_id, lrt_word arity, lrt_word ncap) {
   if (ncap < 0 || arity < ncap) leanrt_panic("bad closure arity");
   size_t slots = ncap > 0 ? (size_t)ncap : 1;
   Clo *c = cell_alloc(g_free_clo, sizeof(Clo) + slots * sizeof(LO), slots);
@@ -1550,11 +1582,11 @@ void leanrt_closure(LO *dst, long fn_id, long arity, long ncap) {
   c->fn = fn_id;
   c->arity = arity;
   c->ncaps = ncap;
-  for (long i = 0; i < ncap; i++) c->caps[i] = 0;
+  for (lrt_word i = 0; i < ncap; i++) c->caps[i] = 0;
   *dst = (LO)(uintptr_t)c;
 }
 
-void leanrt_capture(LO *dst, long i, LO *v) {
+void leanrt_capture(LO *dst, lrt_word i, LO *v) {
   if (!is_kind(*dst, LEANRT_CLOSURE)) leanrt_panic("capture into a non-closure");
   Clo *c = (Clo *)(uintptr_t)*dst;
   if (i < 0 || i >= c->ncaps) leanrt_panic("capture out of range");
@@ -1563,7 +1595,7 @@ void leanrt_capture(LO *dst, long i, LO *v) {
   leanrt_inc(&c->caps[i]);  // the closure owns a reference now
 }
 
-static inline __attribute__((always_inline)) Clo *fresh_clo(long fn_id, long arity, long ncap) {
+static inline __attribute__((always_inline)) Clo *fresh_clo(lrt_word fn_id, lrt_word arity, lrt_word ncap) {
   Clo *c = cell_alloc(g_free_clo, sizeof(Clo) + (size_t)ncap * sizeof(LO), (size_t)ncap);
   if (!c) leanrt_panic("out of memory");
   c->h.rc = 1;
@@ -1576,7 +1608,7 @@ static inline __attribute__((always_inline)) Clo *fresh_clo(long fn_id, long ari
 
 /* A capture-free closure shared by every evaluation of its pap (the lowered code keeps it in a static slot and makes
  * it on first use): its count never reaches zero, so it is never freed, and an apply of it takes the shared path. */
-void leanrt_closure_shared(LO *slot, long fn_id, long arity) {
+void leanrt_closure_shared(LO *slot, lrt_word fn_id, lrt_word arity) {
   Clo *c = calloc(1, sizeof(Clo));  /* kept for the whole run, outside the cell pools */
   if (!c) leanrt_panic("out of memory");
   c->h.rc = (int64_t)1 << 60;
@@ -1587,14 +1619,14 @@ void leanrt_closure_shared(LO *slot, long fn_id, long arity) {
   *slot = (LO)(uintptr_t)c;
 }
 
-LO leanrt_pap1_v(long fn_id, long arity, LO a) {
+LO leanrt_pap1_v(lrt_word fn_id, lrt_word arity, LO a) {
   Clo *c = fresh_clo(fn_id, arity, 1);
   c->caps[0] = a;
   if (LEANRT_IS_HEAP(a)) nfc_rc_retain(&hdr_of(a)->rc);
   return (LO)(uintptr_t)c;
 }
 
-LO leanrt_pap2_v(long fn_id, long arity, LO a, LO b) {
+LO leanrt_pap2_v(lrt_word fn_id, lrt_word arity, LO a, LO b) {
   Clo *c = fresh_clo(fn_id, arity, 2);
   c->caps[0] = a;
   if (LEANRT_IS_HEAP(a)) nfc_rc_retain(&hdr_of(a)->rc);
@@ -1603,7 +1635,7 @@ LO leanrt_pap2_v(long fn_id, long arity, LO a, LO b) {
   return (LO)(uintptr_t)c;
 }
 
-LO leanrt_pap3_v(long fn_id, long arity, LO a, LO b, LO d) {
+LO leanrt_pap3_v(lrt_word fn_id, lrt_word arity, LO a, LO b, LO d) {
   Clo *c = fresh_clo(fn_id, arity, 3);
   c->caps[0] = a;
   if (LEANRT_IS_HEAP(a)) nfc_rc_retain(&hdr_of(a)->rc);
@@ -1614,12 +1646,12 @@ LO leanrt_pap3_v(long fn_id, long arity, LO a, LO b, LO d) {
   return (LO)(uintptr_t)c;
 }
 
-void leanf_apply(long fn_id, LO *dst, LO *argv);
+void leanf_apply(lrt_word fn_id, LO *dst, LO *argv);
 /* The module's dispatch table (entry k: leanf_k, or a wrapper releasing what leanf_k borrows). Weak: a module
  * without one goes through leanf_apply. */
 extern void (*const leanf_apply_tab[])(LO *, LO *) __attribute__((weak));
 
-static inline __attribute__((always_inline)) void apply_fid(long fid, LO *dst, LO *argv) {
+static inline __attribute__((always_inline)) void apply_fid(lrt_word fid, LO *dst, LO *argv) {
   if (leanf_apply_tab) leanf_apply_tab[fid](dst, argv);
   else leanf_apply(fid, dst, argv);
 }
@@ -1630,21 +1662,21 @@ static inline __attribute__((always_inline)) void apply_fid(long fid, LO *dst, L
  * the captures are inc'd. leanf_apply takes ownership of every argument it is given (its arms release what a callee
  * only borrows). Fewer arguments than the closure still needs: a new closure holding the captures and the arguments.
  * More: call it with what it needs, then apply the result to the rest. */
-void leanrt_apply_own(LO *dst, LO fn, long nargs, LO *args) {
+void leanrt_apply_own(LO *dst, LO fn, lrt_word nargs, LO *args) {
   if (!is_kind(fn, LEANRT_CLOSURE)) leanrt_panic("apply of a non-closure value");
   Clo *c = (Clo *)(uintptr_t)fn;
-  const long ncaps = c->ncaps, arity = c->arity, fid = c->fn;
-  const long need = arity - ncaps;
+  const lrt_word ncaps = c->ncaps, arity = c->arity, fid = c->fn;
+  const lrt_word need = arity - ncaps;
   const int excl = c->h.rc == 1;
   if (nargs < need) {
     LO nc = 0;
     leanrt_closure(&nc, fid, arity, ncaps + nargs);
     Clo *d = (Clo *)(uintptr_t)nc;
-    for (long i = 0; i < ncaps; i++) {
+    for (lrt_word i = 0; i < ncaps; i++) {
       d->caps[i] = c->caps[i];
       if (!excl) leanrt_inc(&d->caps[i]);
     }
-    for (long i = 0; i < nargs; i++) d->caps[ncaps + i] = args[i];
+    for (lrt_word i = 0; i < nargs; i++) d->caps[ncaps + i] = args[i];
     if (excl) cell_free(g_free_clo, c, ncaps > 0 ? (size_t)ncaps : 1);
     else c->h.rc--;  /* shared: the count stays positive */
     *dst = nc;
@@ -1653,7 +1685,7 @@ void leanrt_apply_own(LO *dst, LO fn, long nargs, LO *args) {
   LO buf[16];
   if (nargs == need && arity <= 16) {
     /* The common case: exactly saturated. Copied word by word (a memcpy call costs more for a few captures). */
-    for (long i = 0; i < ncaps; i++) {
+    for (lrt_word i = 0; i < ncaps; i++) {
       LO v = c->caps[i];
       if (!excl && LEANRT_IS_HEAP(v)) nfc_rc_retain(&hdr_of(v)->rc);
       buf[i] = v;
@@ -1661,7 +1693,7 @@ void leanrt_apply_own(LO *dst, LO fn, long nargs, LO *args) {
     }
     if (excl) cell_free(g_free_clo, c, ncaps > 0 ? (size_t)ncaps : 1);
     else c->h.rc--;
-    for (long i = 0; i < need; i++) {
+    for (lrt_word i = 0; i < need; i++) {
       buf[ncaps + i] = args[i];
       __asm__("" ::: "memory");
     }
@@ -1670,13 +1702,13 @@ void leanrt_apply_own(LO *dst, LO fn, long nargs, LO *args) {
   }
   LO *full = arity <= 16 ? buf : malloc((size_t)arity * sizeof(LO));
   if (!full && arity > 0) leanrt_panic("out of memory");
-  for (long i = 0; i < ncaps; i++) {
+  for (lrt_word i = 0; i < ncaps; i++) {
     full[i] = c->caps[i];
     if (!excl) leanrt_inc(&full[i]);
   }
   if (excl) cell_free(g_free_clo, c, ncaps > 0 ? (size_t)ncaps : 1);
   else c->h.rc--;
-  for (long i = 0; i < need; i++) full[ncaps + i] = args[i];
+  for (lrt_word i = 0; i < need; i++) full[ncaps + i] = args[i];
   LO r = 0;
   apply_fid(fid, &r, full);
   if (arity > 16) free(full);
@@ -1689,11 +1721,11 @@ void leanrt_apply_own(LO *dst, LO fn, long nargs, LO *args) {
 
 /* The borrowing form, for the runtime's own helpers (folds, predicates): the closure and the arguments stay the
  * caller's, so each gets a count of its own before the owning apply consumes it. */
-void leanrt_apply(LO *dst, LO *fn, long nargs, LO *args) {
+void leanrt_apply(LO *dst, LO *fn, lrt_word nargs, LO *args) {
   LO buf[16];
   LO *own = nargs <= 16 ? buf : malloc((size_t)nargs * sizeof(LO));
   if (!own && nargs > 0) leanrt_panic("out of memory");
-  for (long i = 0; i < nargs; i++) {
+  for (lrt_word i = 0; i < nargs; i++) {
     own[i] = args[i];
     leanrt_inc(&own[i]);
   }
@@ -1704,22 +1736,26 @@ void leanrt_apply(LO *dst, LO *fn, long nargs, LO *args) {
 }
 
 /* World token: unique per call (a counter). The IR boxes it as a scalar. */
-static long g_world_next = 1;
+static lrt_word g_world_next = 1;
 
-long leanrt_world_token(void) { return g_world_next++; }
+lrt_word leanrt_world_token(void) { return g_world_next++; }
 
 /* IO.monoMsNow: `Result.ok (ms, world)`. */
 void leanrt_io_monomsnow(LO *dst, LO *world) {
+#ifdef LEANRT_PORTABLE
+  int64_t ms = (int64_t)((double)clock() * 1000.0 / CLOCKS_PER_SEC);
+#else
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   int64_t ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
   LO v = LEANRT_BOX(ms);
   make_ok(dst, &v, world);
 }
 
 /* Heap constructors for general inductives: a header plus a flexible field array. Field stores take
  * ownership (inc); freeing a constructor decs its fields (cascade in free_obj). */
-void leanrt_ctor(LO *dst, long tag, long nfields) {
+void leanrt_ctor(LO *dst, lrt_word tag, lrt_word nfields) {
   if (nfields < 0 || nfields > 65535) leanrt_panic("bad constructor arity");
   if (tag < 0 || tag > 0x7fffffffL) leanrt_panic("constructor tag out of range");
   size_t slots = nfields > 0 ? (size_t)nfields : 1;
@@ -1729,7 +1765,7 @@ void leanrt_ctor(LO *dst, long tag, long nfields) {
   c->h.kind = LEANRT_CTOR;
   c->h.tag = tag;
   c->h.nfields = nfields;
-  for (long i = 0; i < nfields; i++) c->fields[i] = 0;
+  for (lrt_word i = 0; i < nfields; i++) c->fields[i] = 0;
   *dst = (LO)(uintptr_t)c;
 }
 
@@ -1737,7 +1773,7 @@ void leanrt_ctor(LO *dst, long tag, long nfields) {
  * Replaces leanrt_ctor plus one leanrt_cinit per field. The field slots are only read, and they are read before
  * dst is written, so dst may be one of them. The cell is new, so no check is needed: the kind, the bounds and the
  * previous contents are all known here. */
-static inline __attribute__((always_inline)) Ctor *fresh_ctor(long tag, long n) {
+static inline __attribute__((always_inline)) Ctor *fresh_ctor(lrt_word tag, lrt_word n) {
   Ctor *c = cell_alloc(leanrt_pool_ctor, sizeof(Ctor) + (size_t)n * sizeof(LO), (size_t)n);
   if (!c) leanrt_panic("out of memory");
   c->h.rc = 1;
@@ -1747,19 +1783,19 @@ static inline __attribute__((always_inline)) Ctor *fresh_ctor(long tag, long n) 
   return c;
 }
 
-static inline __attribute__((always_inline)) void fresh_set(Ctor *c, long i, LO v) {
+static inline __attribute__((always_inline)) void fresh_set(Ctor *c, lrt_word i, LO v) {
   c->fields[i] = v;
   leanrt_inc(&c->fields[i]);  // the constructor owns a reference now
 }
 
-void leanrt_ctor1(LO *dst, long tag, LO *a) {
+void leanrt_ctor1(LO *dst, lrt_word tag, LO *a) {
   LO va = *a;
   Ctor *c = fresh_ctor(tag, 1);
   fresh_set(c, 0, va);
   *dst = (LO)(uintptr_t)c;
 }
 
-void leanrt_ctor2(LO *dst, long tag, LO *a, LO *b) {
+void leanrt_ctor2(LO *dst, lrt_word tag, LO *a, LO *b) {
   LO va = *a, vb = *b;
   Ctor *c = fresh_ctor(tag, 2);
   fresh_set(c, 0, va);
@@ -1767,7 +1803,7 @@ void leanrt_ctor2(LO *dst, long tag, LO *a, LO *b) {
   *dst = (LO)(uintptr_t)c;
 }
 
-void leanrt_ctor3(LO *dst, long tag, LO *a, LO *b, LO *d) {
+void leanrt_ctor3(LO *dst, lrt_word tag, LO *a, LO *b, LO *d) {
   LO va = *a, vb = *b, vd = *d;
   Ctor *c = fresh_ctor(tag, 3);
   fresh_set(c, 0, va);
@@ -1776,7 +1812,7 @@ void leanrt_ctor3(LO *dst, long tag, LO *a, LO *b, LO *d) {
   *dst = (LO)(uintptr_t)c;
 }
 
-void leanrt_ctor4(LO *dst, long tag, LO *a, LO *b, LO *d, LO *e) {
+void leanrt_ctor4(LO *dst, lrt_word tag, LO *a, LO *b, LO *d, LO *e) {
   LO va = *a, vb = *b, vd = *d, ve = *e;
   Ctor *c = fresh_ctor(tag, 4);
   fresh_set(c, 0, va);
@@ -1791,7 +1827,7 @@ static Ctor *as_ctor(LO w, const char *what) {
   return (Ctor *)(uintptr_t)w;
 }
 
-void leanrt_cstore(LO *dst, long i, LO *v) {
+void leanrt_cstore(LO *dst, lrt_word i, LO *v) {
   Ctor *c = as_ctor(*dst, "store into a non-constructor");
   if (i < 0 || i >= c->h.nfields) leanrt_panic("constructor field out of range");
   leanrt_dec(&c->fields[i]);  // release any previous value (UNBOUND is a no-op)
@@ -1802,14 +1838,14 @@ void leanrt_cstore(LO *dst, long i, LO *v) {
 /* Store into a field that is still UNBOUND: leanrt_ctor leaves every field UNBOUND, so the release of the
  * previous value that leanrt_cstore does is a no-op here. Only the lowering's constructor emission calls this,
  * right after leanrt_ctor. */
-void leanrt_cinit(LO *dst, long i, LO *v) {
+void leanrt_cinit(LO *dst, lrt_word i, LO *v) {
   Ctor *c = as_ctor(*dst, "store into a non-constructor");
   if (i < 0 || i >= c->h.nfields) leanrt_panic("constructor field out of range");
   c->fields[i] = *v;
   leanrt_inc(&c->fields[i]);  // the constructor owns a reference now
 }
 
-void leanrt_cfield(LO *dst, LO *src, long i) {
+void leanrt_cfield(LO *dst, LO *src, lrt_word i) {
   Ctor *c = as_ctor(*src, "projection of a non-constructor");
   if (i < 0 || i >= c->h.nfields) leanrt_panic("constructor field out of range");
   *dst = c->fields[i];
@@ -1850,7 +1886,7 @@ static void to_mpz(mpz_t r, const LO *o) {
   if (is_bignum(o)) {
     mpz_set(r, ((BigNum *)(uintptr_t)*o)->v);
   } else {
-    mpz_set_si(r, (long)LEANRT_UNBOX(*o));
+    mpz_set_si(r, (lrt_word)LEANRT_UNBOX(*o));
   }
 }
 
@@ -1879,14 +1915,14 @@ const void *leanrt_bignum_mpz(const LO *o) {
 void leanrt_string_tonat(LO *dst, LO *argv) {
   if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.toNat? of a non-String value");
   const char *p = str_chars(argv[0]);
-  long n = str_len(argv[0]);
+  lrt_word n = str_len(argv[0]);
   if (n <= 0) { *dst = LEANRT_BOX(0); return; }
-  for (long i = 0; i < n; i++) {
+  for (lrt_word i = 0; i < n; i++) {
     if (p[i] < '0' || p[i] > '9') { *dst = LEANRT_BOX(0); return; }
   }
   uint64_t v = 0;
   int overflow = 0;
-  for (long i = 0; i < n; i++) {
+  for (lrt_word i = 0; i < n; i++) {
     uint64_t d = (uint64_t)(p[i] - '0');
     if (v > ((uint64_t)LEANRT_SMALL_MAX - d) / 10) { overflow = 1; break; }
     v = v * 10 + d;
@@ -1917,7 +1953,7 @@ void leanrt_string_tonat(LO *dst, LO *argv) {
 void leanrt_string_toint(LO *dst, LO *argv) {
   if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.toInt? of a non-String value");
   const char *p = str_chars(argv[0]);
-  long n = str_len(argv[0]);
+  lrt_word n = str_len(argv[0]);
   if (n > 0 && p[0] == '-') {
     if (n == 1) { *dst = LEANRT_BOX(0); return; }
     LO rest = new_str(p + 1, n - 1, "", 0);
@@ -2549,19 +2585,42 @@ void leanrt_int_tostring(LO *dst, LO *argv) {
   leanrt_string_append(dst, args);  /* takes both */
 }
 
-/* Library entry (leanrt.h): the argument of the running leanrt_call_string, and how a panic ends it. */
+/* Library entry (leanrt.h): the argument of the running leanrt_call_string, and how a panic ends it. With threads the
+ * call runs on a thread of its own, which a panic exits; without them (LEANRT_NO_THREADS: WebAssembly) it runs on the
+ * caller's stack, and a panic jumps back to leanrt_call_string. */
 static const char *g_lib_arg = NULL;
 static size_t g_lib_arg_len = 0;
-static int g_lib_on_thread = 0;
-static pthread_t g_lib_thread;
+static int g_lib_active = 0;
 static char g_lib_panic[256];
+/* Lowered frames live on the C stack (driver.c): the call's thread gets the same 512 MiB, committed as it is used. */
+#define LEANRT_LIB_STACK ((size_t)512 << 20)
+#if defined(LEANRT_THREADS_NONE)
+static jmp_buf g_lib_jmp;
+#elif defined(LEANRT_THREADS_WIN32)
+static DWORD g_lib_thread;
+static SRWLOCK g_lib_lock = SRWLOCK_INIT;
+#else
+static pthread_t g_lib_thread;
 static pthread_mutex_t g_lib_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
 
 void leanrt_panic(const char *msg) {
-  if (g_lib_on_thread && pthread_equal(pthread_self(), g_lib_thread)) {
+#if defined(LEANRT_THREADS_NONE)
+  if (g_lib_active) {
+    snprintf(g_lib_panic, sizeof g_lib_panic, "%s", msg);
+    longjmp(g_lib_jmp, 1); /* the host survives; what the call had allocated is not freed */
+  }
+#elif defined(LEANRT_THREADS_WIN32)
+  if (g_lib_active && GetCurrentThreadId() == g_lib_thread) {
+    snprintf(g_lib_panic, sizeof g_lib_panic, "%s", msg);
+    _endthreadex(1);
+  }
+#else
+  if (g_lib_active && pthread_equal(pthread_self(), g_lib_thread)) {
     snprintf(g_lib_panic, sizeof g_lib_panic, "%s", msg);
     pthread_exit(NULL); /* the host survives; what the call had allocated is not freed */
   }
+#endif
   fprintf(stderr, "panic: %s\n", msg);
   exit(1);
 }
@@ -2569,46 +2628,86 @@ void leanrt_panic(const char *msg) {
 void leanrt_lib_arg(LO *dst, LO *argv) {
   (void)argv;
   if (g_lib_arg) {
-    *dst = new_str(g_lib_arg, (long)g_lib_arg_len, "", 0);
+    *dst = new_str(g_lib_arg, (lrt_word)g_lib_arg_len, "", 0);
   } else {
     /* Under the driver: the first command-line argument, or the empty string. */
     const char *s = (g_cli_argc > 1 && g_cli_argv[1]) ? g_cli_argv[1] : "";
-    *dst = new_str(s, (long)strlen(s), "", 0);
+    *dst = new_str(s, (lrt_word)strlen(s), "", 0);
   }
 }
 
+static volatile int g_lib_done = 0;
+
+#if defined(LEANRT_THREADS_WIN32)
+static unsigned __stdcall lib_run(void *p) {
+  LO args = LEANRT_BOX(0);
+  g_lib_thread = GetCurrentThreadId();
+  g_lib_active = 1;
+  leanf_0((LO *)p, &args);
+  g_lib_done = 1;
+  return 0;
+}
+#elif defined(LEANRT_THREADS_POSIX)
 static void *lib_run(void *p) {
   LO args = LEANRT_BOX(0);
   g_lib_thread = pthread_self();
-  g_lib_on_thread = 1;
+  g_lib_active = 1;
   leanf_0((LO *)p, &args);
+  g_lib_done = 1;
   return p;
 }
+#endif
 
 char *leanrt_call_string(const char *in, size_t n, size_t *out_len) {
   LO result = 0;
   char *out = NULL;
-  pthread_attr_t attr;
-  pthread_t th;
-  void *done = NULL;
+#if defined(LEANRT_THREADS_WIN32)
+  AcquireSRWLockExclusive(&g_lib_lock);
+#elif defined(LEANRT_THREADS_POSIX)
   pthread_mutex_lock(&g_lib_lock);
+#endif
   g_tier_enabled_cache = 0; /* a host does not get a C compiler run behind its back */
   g_lib_arg = in ? in : "";
   g_lib_arg_len = in ? n : 0;
   g_lib_panic[0] = '\0';
-  /* Lowered frames live on the C stack (driver.c): the same 512 MiB, lazily committed. */
-  if (pthread_attr_init(&attr) == 0) {
-    if (pthread_attr_setstacksize(&attr, (size_t)512 << 20) == 0 && pthread_create(&th, &attr, lib_run, &result) == 0) {
-      pthread_join(th, &done);
+  g_lib_done = 0;
+#if defined(LEANRT_THREADS_NONE)
+  if (setjmp(g_lib_jmp) == 0) {
+    LO args = LEANRT_BOX(0);
+    g_lib_active = 1;
+    leanf_0(&result, &args);
+    g_lib_done = 1;
+  }
+#elif defined(LEANRT_THREADS_WIN32)
+  {
+    HANDLE th = (HANDLE)_beginthreadex(NULL, (unsigned)LEANRT_LIB_STACK, lib_run, &result,
+                                       STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (th) {
+      WaitForSingleObject(th, INFINITE);
+      CloseHandle(th);
     } else {
       snprintf(g_lib_panic, sizeof g_lib_panic, "could not start the thread of the call");
     }
-    pthread_attr_destroy(&attr);
   }
-  g_lib_on_thread = 0;
+#else
+  {
+    pthread_attr_t attr;
+    pthread_t th;
+    if (pthread_attr_init(&attr) == 0) {
+      if (pthread_attr_setstacksize(&attr, LEANRT_LIB_STACK) == 0 && pthread_create(&th, &attr, lib_run, &result) == 0) {
+        pthread_join(th, NULL);
+      } else {
+        snprintf(g_lib_panic, sizeof g_lib_panic, "could not start the thread of the call");
+      }
+      pthread_attr_destroy(&attr);
+    }
+  }
+#endif
+  int done = g_lib_done;
+  g_lib_active = 0;
   g_lib_arg = NULL;
   if (done && is_kind(result, LEANRT_STRING)) {
-    long len = str_len(result);
+    lrt_word len = str_len(result);
     out = malloc((size_t)len + 1);
     if (out) {
       memcpy(out, str_chars(result), (size_t)len);
@@ -2619,7 +2718,11 @@ char *leanrt_call_string(const char *in, size_t n, size_t *out_len) {
     snprintf(g_lib_panic, sizeof g_lib_panic, "the entry did not return a String");
   }
   if (done) leanrt_dec(&result);
+#if defined(LEANRT_THREADS_WIN32)
+  ReleaseSRWLockExclusive(&g_lib_lock);
+#elif defined(LEANRT_THREADS_POSIX)
   pthread_mutex_unlock(&g_lib_lock);
+#endif
   return out;
 }
 
@@ -2643,7 +2746,7 @@ void leanrt_check_unbound(LO *g, const char *name) {
 }
 
 /* UNBOUND is 0, so an all-zero frame is an unbound frame. */
-void leanrt_init_frame(LO *loc, long n) {
+void leanrt_init_frame(LO *loc, lrt_word n) {
   /* Small frames (the common case): unrolled stores, no libc call. */
   switch (n) {
     case 8: loc[7] = 0; /* fall through */
@@ -2660,6 +2763,7 @@ void leanrt_init_frame(LO *loc, long n) {
   }
 }
 
+#ifndef LEANRT_PORTABLE
 /* Tier: specialize a hot fun to C with inlined small-Nat fast paths.
  * Mirrors lib/ast/nfcast_tier.cpp: count -> compile (hash/dlopen cache) ->
  * entry guards -> fallback. Guards: every param small-Nat; a miss returns 0
@@ -3319,6 +3423,18 @@ int leanrt_call_try(long fn_id, LO *dst, LO *argv) {
   if (g_tier[fn_id].nvers == 0 && g_tier[fn_id].rejects >= 3) return 0;
   return leanrt_tier_try(fn_id, dst, argv);
 }
+#else /* LEANRT_PORTABLE */
+/* No tier in a portable build: it compiles C at run time (fork, exec, dlopen). The lowering does not emit the
+ * counters either (LEAN_PATHB_PORTABLE); these are what is left of the interface. */
+lrt_word leanrt_tier_calls[256];
+lrt_word leanrt_tier_hot_at[256];
+static int tier_enabled(void) { return 0; }
+void leanrt_register_ops(lrt_word fn_id, const char *ops) { (void)fn_id; (void)ops; }
+void leanrt_note_call(lrt_word fn_id) { (void)fn_id; }
+int leanrt_tier_try(lrt_word fn_id, LO *dst, LO *argv) { (void)fn_id; (void)dst; (void)argv; return 0; }
+int leanrt_hot_try(lrt_word fn_id, LO *dst, LO *argv) { (void)fn_id; (void)dst; (void)argv; return 0; }
+int leanrt_call_try(lrt_word fn_id, LO *dst, LO *argv) { (void)fn_id; (void)dst; (void)argv; return 0; }
+#endif /* LEANRT_PORTABLE */
 
 /* By-value entry points for the lowering (M2): the value travels in and out as a word, so the lowered frame's
  * slots are only loaded and stored and their addresses do not escape. Each one is the pointer form on a local
@@ -3339,20 +3455,20 @@ LO leanrt_nat_eq_v(LO a, LO b) { LO d; leanrt_nat_eq(&d, &a, &b); return d; }
 LO leanrt_nat_lt_v(LO a, LO b) { LO d; leanrt_nat_lt(&d, &a, &b); return d; }
 /* An uninitialized constructor cell for n fields (1..4), when the inline pop finds the free list empty: the lowered
  * code writes the header and the fields itself. */
-LO leanrt_ctor_cell_v(long n) { return (LO)(uintptr_t)ctor_cell(n); }
-LO leanrt_ctor1_v(long tag, LO a) { LO d; leanrt_ctor1(&d, tag, &a); return d; }
-LO leanrt_ctor2_v(long tag, LO a, LO b) { LO d; leanrt_ctor2(&d, tag, &a, &b); return d; }
-LO leanrt_ctor3_v(long tag, LO a, LO b, LO c) { LO d; leanrt_ctor3(&d, tag, &a, &b, &c); return d; }
-LO leanrt_ctor4_v(long tag, LO a, LO b, LO c, LO e) { LO d; leanrt_ctor4(&d, tag, &a, &b, &c, &e); return d; }
-LO leanrt_cfield_v(LO src, long i) { LO d; leanrt_cfield(&d, &src, i); return d; }
+LO leanrt_ctor_cell_v(lrt_word n) { return (LO)(uintptr_t)ctor_cell(n); }
+LO leanrt_ctor1_v(lrt_word tag, LO a) { LO d; leanrt_ctor1(&d, tag, &a); return d; }
+LO leanrt_ctor2_v(lrt_word tag, LO a, LO b) { LO d; leanrt_ctor2(&d, tag, &a, &b); return d; }
+LO leanrt_ctor3_v(lrt_word tag, LO a, LO b, LO c) { LO d; leanrt_ctor3(&d, tag, &a, &b, &c); return d; }
+LO leanrt_ctor4_v(lrt_word tag, LO a, LO b, LO c, LO e) { LO d; leanrt_ctor4(&d, tag, &a, &b, &c, &e); return d; }
+LO leanrt_cfield_v(LO src, lrt_word i) { LO d; leanrt_cfield(&d, &src, i); return d; }
 LO leanrt_ctag_v(LO src) { LO d; leanrt_ctag(&d, &src); return d; }
 void leanrt_free_heap_v(LO v) { free_obj(v); }
 /* An exclusive constructor dropped after projections (lean_lower's deferred projection counts): the fields in keep
  * (bit i for field i) were projected without an inc, so their references move to the projections; the others are
  * released, and the cell goes back to its pool. */
-static __attribute__((noinline)) void ctor_free_keep_slow(LO v, long keep);
+static __attribute__((noinline)) void ctor_free_keep_slow(LO v, lrt_word keep);
 /* The usual case first, as a leaf: every field was taken (keep covers them) and the cell is pooled. */
-void leanrt_ctor_free_keep_v(LO v, long keep) {
+void leanrt_ctor_free_keep_v(LO v, lrt_word keep) {
   Ctor *c = (Ctor *)(uintptr_t)v;
   unsigned long nf = c->h.nfields;
   if (nf - 1 < CELL_MAX_SLOTS && (keep & ((1L << nf) - 1)) == (1L << nf) - 1) {
@@ -3361,11 +3477,11 @@ void leanrt_ctor_free_keep_v(LO v, long keep) {
   }
   ctor_free_keep_slow(v, keep);
 }
-static void ctor_free_keep_slow(LO v, long keep) {
+static void ctor_free_keep_slow(LO v, lrt_word keep) {
   Ctor *c = (Ctor *)(uintptr_t)v;
-  long nf = c->h.nfields;
+  lrt_word nf = c->h.nfields;
   if (nf > 62 || (keep & ((1L << nf) - 1)) != (1L << nf) - 1) {  /* usually every field was projected */
-    for (long i = 0; i < nf; i++) {
+    for (lrt_word i = 0; i < nf; i++) {
       if (i < 63 && (keep >> i) & 1) continue;
       LO f = c->fields[i];
       if (LEANRT_IS_HEAP(f) && nfc_rc_release(&hdr_of(f)->rc)) free_obj(f);

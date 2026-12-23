@@ -34,10 +34,13 @@ jobs:
       - name: Submodule (QBE)
         run: git submodule update --init --depth 1 3rd/qbe
 
-      - name: Install Ruby
+      - name: Install Ruby, and the cross compilers the portable bundle is checked with
         run: |
           sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || true
-          sudo apt-get install -y --no-install-recommends ruby
+          sudo apt-get install -y --no-install-recommends ruby gcc-mingw-w64-x86-64-win32
+          curl -sSfL -o wasi-sdk.tar.gz https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-25/wasi-sdk-25.0-x86_64-linux.tar.gz
+          mkdir -p "$RUNNER_TEMP/wasi" && tar -C "$RUNNER_TEMP/wasi" --strip-components=1 -xzf wasi-sdk.tar.gz
+          echo "WASI_SDK_PATH=$RUNNER_TEMP/wasi" >> "$GITHUB_ENV"
 
       - name: Install Lean (elan, the toolchain of lean/lean-toolchain)
         run: |

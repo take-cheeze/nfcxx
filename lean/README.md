@@ -97,6 +97,7 @@ instructions. Not there: three spatial axes, training-mode `BatchNormalization`,
     ../scripts/lean-pathb-run.sh -o onnx_autograd AutogradMain.lean main                               # nfcxx build
     ../scripts/lean-pathb-run.sh -l libonnx_autograd.so AutogradMain.lean Nfcxx.Autograd.differentiateText
     ../scripts/lean-pathb-run.sh -s bundle AutogradMain.lean Nfcxx.Autograd.differentiateText   # sources for a wheel build
+    ../scripts/lean-pathb-run.sh -c cbundle AutogradMain.lean Nfcxx.Autograd.differentiateText  # portable C: macOS, Windows, wasm
     ../tests/lean-pathb/autograd/run.sh               # the three builds agree on every case
 
 The last build is a shared library for a host program (onnxsim): the host calls `leanrt_call_string` with the program

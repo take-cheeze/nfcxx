@@ -656,3 +656,35 @@ relative places, and `DIR/build.sh OUT.so`, which needs a C compiler only. This 
 `String → String` entry inside a container that has no Lean, Ruby or QBE and an older C library than the machine
 that ran the front end (a manylinux wheel build: onnxsim ships the proved autograd this way). The bundle is built
 without GMP. `tests/lean-pathb/autograd/run.sh` builds one with an empty environment and compares its answers.
+
+## Portable C (2026-12-23)
+
+QBE writes assembly for x86-64, arm64 and riscv64, one object format at a time, and only the Linux output has ever
+been run. `scripts/lean-pathb-run.sh -c DIR FILE ENTRY` is the route to everything else: it writes the lowered module
+as C (`DIR/module.c`), the runtime, and a `build.sh` that makes the shared library with whatever `CC` is.
+
+- **The emitter** (`scripts/lean-pathb-c-emit.rb`) covers the subset of the IR the Lean lowering writes, not the IR.
+  An integer register is an `int64_t`, a pointer register a `void *`, a slot an `int64_t` array, arithmetic wraps
+  through `uint64_t`, and every call of the runtime goes through the prototype in `leanrt.h`. That last point is what
+  WebAssembly needs: there a call whose argument types do not match the callee's traps, so "an int64 where the callee
+  takes a pointer" is not a harmless sloppiness as on the native ABIs. `leanrt.h` therefore declares every function
+  the lowering can name (91 were missing), and the suite compiles with `-Werror=implicit-function-declaration`.
+- **`LEAN_PATHB_PORTABLE=1`** (set by `-c`) makes `lean_lower` leave out the two things that read the runtime's
+  tables with an 8-byte word: the tier counters, and the inline pop from the constructor free lists, whose links are
+  pointers. Everything else the lowered code touches directly has fixed-width fields.
+- **The runtime.** Integers shared with the lowered code are `lrt_word` (`int64_t`) where they were `long`, which is
+  32 bits on Windows and wasm32; `Arr`'s size and capacity were `long` too, and the lowered code reads the elements at
+  offset 32. `-DLEANRT_PORTABLE` drops the tier (fork, exec, dlopen) and the POSIX-only calls (`posix_memalign`,
+  `nanosleep`, `clock_gettime`). A library call runs on a POSIX thread, on a Win32 thread (`_beginthreadex`, the
+  same 512 MiB reservation), or, with `-DLEANRT_NO_THREADS`, on the caller's stack with `setjmp`/`longjmp` for a
+  panic (WebAssembly).
+
+What has been run: the bundle built natively (with a thread and without) and for wasm32 with the WASI SDK under
+node answers every case of `tests/lean-pathb/autograd` like the QBE library; for Windows it cross-compiles with
+mingw-w64 and links to a DLL that imports `KERNEL32.dll` and `msvcrt.dll` only, and has not been run (Wine does not
+start in the container this was written in). It has not been compiled for macOS: nothing in it is specific to
+Linux, but that is all that can be said. `tests/lean-pathb/autograd/run.sh` does the native builds always, the
+Windows cross-build when `x86_64-w64-mingw32-gcc` is there, and the wasm32 run when `WASI_SDK_PATH` and node are.
+
+Without a thread the call's depth is the caller's stack. The lowered code recurses where the Lean source does (a
+`List.map` is one frame per element), so a WebAssembly host should give the module a large stack.

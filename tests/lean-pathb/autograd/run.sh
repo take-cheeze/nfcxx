@@ -89,6 +89,57 @@ else
   fi
 fi
 
+# The portable bundle (-c): the module as C and the runtime without its POSIX-only parts. Built here with the
+# host's compiler, with a thread for the call and without one, it must answer every case like the QBE library; a call
+# of a runtime function the header does not declare is an error, since on WebAssembly the prototype is the ABI.
+all_cases=$(ls *.txt)
+want_all=$("$work/host" $all_cases 2>&1)
+if ! QBE="$qbe" bash "$root/scripts/lean-pathb-run.sh" -c "$work/cbundle" "$root/lean/AutogradMain.lean" \
+     Nfcxx.Autograd.differentiateText >"$work/build.log" 2>&1; then
+  cat "$work/build.log"; echo "FAIL: writing the portable C bundle"; fail=1
+else
+  for variant in threads nothreads; do
+    flags="-Werror=implicit-function-declaration"
+    [ "$variant" = nothreads ] && flags="$flags -DLEANRT_NO_THREADS"
+    mkdir -p "$work/c-$variant"
+    if ! CFLAGS="$flags" sh "$work/cbundle/build.sh" "$work/c-$variant/libonnx_autograd.so" >"$work/build.log" 2>&1; then
+      cat "$work/build.log"; echo "FAIL: building the portable bundle ($variant)"; fail=1; continue
+    fi
+    cc -O1 -o "$work/host-$variant" "$here/host.c" "$work/c-$variant/libonnx_autograd.so" -Wl,-rpath,"$work/c-$variant"
+    if [ "$("$work/host-$variant" $all_cases 2>&1)" != "$want_all" ]; then
+      echo "FAIL: the portable build ($variant) answers differently from the QBE build"; fail=1
+    fi
+  done
+  # Windows, when a cross compiler is here: the bundle has to compile and link to a DLL that needs the system only.
+  if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+    if ! CC=x86_64-w64-mingw32-gcc CFLAGS="-Werror=implicit-function-declaration" LDFLAGS=-static \
+         sh "$work/cbundle/build.sh" "$work/onnx_autograd.dll" >"$work/build.log" 2>&1; then
+      tail -n 20 "$work/build.log"; echo "FAIL: cross-building the portable bundle for Windows"; fail=1
+    else
+      echo "ok: the portable bundle cross-builds to a Windows DLL (not run)"
+    fi
+  fi
+  # WebAssembly, when a WASI SDK and node are here: 32-bit pointers and longs, no threads, and every call checked
+  # against its callee's type. The program text goes in as an argument (host_arg.c).
+  if [ -n "${WASI_SDK_PATH:-}" ] && [ -x "$WASI_SDK_PATH/bin/clang" ] && command -v node >/dev/null 2>&1; then
+    wcc="$WASI_SDK_PATH/bin/clang --target=wasm32-wasip1 -std=c99 -DLEANRT_PORTABLE -DLEANRT_NO_THREADS"
+    wcc="$wcc -D_WASI_EMULATED_PROCESS_CLOCKS -mllvm -wasm-enable-sjlj -I$work/cbundle/tests/lean-pathb/runtime"
+    if ! { $wcc -O1 -c -o "$work/w-module.o" "$work/cbundle/module.c" &&
+           $wcc -O2 -c -o "$work/w-leanrt.o" "$work/cbundle/tests/lean-pathb/runtime/leanrt.c" &&
+           $wcc -O1 -o "$work/autograd.wasm" "$here/host_arg.c" "$work/w-module.o" "$work/w-leanrt.o" -lsetjmp \
+             -lwasi-emulated-process-clocks -Wl,-z,stack-size=8388608; } >"$work/build.log" 2>&1; then
+      tail -n 20 "$work/build.log"; echo "FAIL: building the portable bundle for wasm32"; fail=1
+    else
+      wbad=0
+      for f in $all_cases; do
+        w=$(node --no-warnings "$here/wasi_run.mjs" "$work/autograd.wasm" "$(cat "$f")" 2>&1)
+        [ "$(printf '== %s\n%s' "$f" "$w")" = "$("$work/host" "$f" 2>&1)" ] || { wbad=$((wbad + 1)); echo "FAIL $f: wasm32 answers differently"; }
+      done
+      [ "$wbad" = 0 ] && echo "ok: the portable bundle built for wasm32 answers every case like the QBE build" || fail=1
+    fi
+  fi
+fi
+
 # One host process, many calls: the runtime's state carries over from call to call.
 many=$("$work/host" mlp.txt fanout.txt mlp.txt err_op.txt mlp.txt 2>&1 | grep -c '^ok$')
 [ "$many" = 4 ] || { echo "FAIL: five calls in one host process gave $many results, want 4"; fail=1; }

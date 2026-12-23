@@ -970,6 +970,12 @@ static std::string lower_fun_ub(const Fun &f, int k, const std::vector<Fun> &all
 // Boxed-call dispatch with the tier counter inline (leanrt.c: leanrt_tier_calls, leanrt_tier_hot_at). The count is
 // taken here, so a cold call is one load, one add, one store, one compare and the direct call to leanf_K. At or
 // past the threshold the runtime decides (leanrt_hot_try: no second count); a miss runs leanf_K.
+// LEAN_PATHB_PORTABLE: leave out what reads the runtime's own data with this machine's word size, so that the IR can be
+// emitted as C (scripts/lean-pathb-c-emit.rb) for a target where a pointer or a C long is not 8 bytes (wasm32, Windows):
+// no tier counters (the tier needs a C compiler at run time anyway), and no inline pop from the constructor free lists,
+// whose links are pointers. Everything else the lowered code touches directly has fixed-width fields.
+static const bool g_portable = std::getenv("LEAN_PATHB_PORTABLE") != nullptr;
+
 static bool ops_tier_eligible(const std::vector<Op> &ops) {
   for (const Op &o : ops) {
     switch (o.kind) {
@@ -992,7 +998,7 @@ static void emit_tier_dispatch(std::ostream &b, const std::string &pad, long k, 
                                const std::string &argp, const std::function<std::string()> &reg, bool tier_ok) {
   // The runtime's counters have LEAN_TIER_MAXFNS (256) entries: a function past them is never counted, so it takes
   // the direct call. (Counting it here wrote past the arrays.)
-  if (!tier_ok || k < 0 || k >= 256) {
+  if (!tier_ok || g_portable || k < 0 || k >= 256) {
     b << pad << "(eval (call void &\"leanf_" << k << "\" " << dst << " " << argp << "))\n";
     return;
   }
@@ -2780,8 +2786,14 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
           reuse_target.erase(rt);
         }
         const std::string hp = reg(), head = reg(), has = reg(), hn = reg();
-        out << "  (let " << hp << " (ptr long) (offset @\"leanrt_pool_ctor\" " << n * 8 << "))\n";
-        out << "  (let " << head << " long (load long " << hp << "))\n";
+        if (g_portable) {
+          // An empty list, always: the cell comes from the runtime helper.
+          out << "  (let " << hp << " (ptr long) $\"cres\")\n";
+          out << "  (let " << head << " long (const long 0))\n";
+        } else {
+          out << "  (let " << hp << " (ptr long) (offset @\"leanrt_pool_ctor\" " << n * 8 << "))\n";
+          out << "  (let " << head << " long (load long " << hp << "))\n";
+        }
         out << "  (let " << has << " bool (ne long " << head << " (const long 0)))\n";
         const std::string np = reg(), next = reg();
         // The cell's address goes to dst on both paths: popped from the list, or from the runtime when it is empty.
