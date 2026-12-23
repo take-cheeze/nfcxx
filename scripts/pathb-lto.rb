@@ -1,0 +1,594 @@
+#!/usr/bin/env ruby
+# Path B link-time optimization, the link step (docs/notes/pathb-lto.md).
+#   scripts/pathb-lto.rb --dir=TMP [--] LINK-COMMAND...
+# LINK-COMMAND is the link as the driver would run it (cc OBJECTS LIBRARIES OPTIONS -o OUT). Standard output: the command to
+# run instead, one argument per line. In it
+#   - the objects that carry their unit's IR (section .nfcxx.lto, written by scripts/pathb-cc.rb --lto) and were compiled with
+#     the same code options are merged (scripts/pathb-lto-merge.rb) and compiled again as one module (scripts/pathb-cc.rb
+#     --lto-ir): the first of them is replaced by the new object (TMP/ltoN.o) and the others are gone;
+#   - the members of an archive that this link takes and that carry IR join that module, and the archive is replaced by a copy
+#     without them (TMP/aN/NAME.a). Which members the link takes is the linker's own answer: the command is run once with a
+#     link map and --trace, into TMP;
+#   - for a program (no -shared, -r, -rdynamic or an option of the linker this script does not know), a definition of the
+#     merged module that no other file of the link names, defined or undefined, becomes internal. The other files are the
+#     ones the trace names: objects, archives, shared libraries, the C library and the start files.
+# Everything else is printed as given. When the merge refuses, or the merged module does not compile, the command is the one
+# given and a message on standard error says why: the objects are complete objects.
+# Exit status: 0; 1 when a slim object's IR did not compile (it has no code, so there is no link to fall back to); 2 for a
+# usage error. NFCXX_LTO_VERBOSE=1: what was merged, left and made internal, on standard error.
+# NFCXX_LTO_INTERNALIZE=0: no definition is made internal. NFCXX_LTO_KEEP=DIR: the merged IR and assembly are kept there.
+require "rbconfig"
+require "open3"
+require "zlib"
+require "stringio"
+require "fileutils"
+require "etc"
+require_relative "pathb-nothrow"
+
+module PathbLto
+  module_function
+
+  ROOT = File.expand_path("..", __dir__)
+  SECTION = ".nfcxx.lto"
+  MAGIC_RE = /\Anfcxx-lto (1s?) /
+  # options that take the next argument, which is then not an input file
+  WITH_ARG = %w[-o -L -l -T -u -e -z -x -B -I -isystem -include -Xlinker -MF -MT -MQ --param -aux-info -m].freeze
+  # link options under which a definition nothing else names can be made internal: they do not export the program's symbols
+  # and do not name symbols themselves. Any other option turns that step off.
+  PLAIN = %w[-pthread -pie -no-pie -static -static-pie -static-libgcc -static-libstdc++ -s -w -g -pipe -m64 -nostartfiles].freeze
+  PLAIN_RE = /\A(?:-[LlOgWf]|-std=|-march=|-mtune=|-D|-I)/
+  PLAIN_WL = /\A(?:--gc-sections|--no-gc-sections|--as-needed|--no-as-needed|-O\d|--build-id(?:=.*)?|-rpath(?:=.*)?|-rpath-link(?:=.*)?|--enable-new-dtags|--disable-new-dtags|--start-group|--end-group|-z|relro|norelro|now|lazy|noexecstack|defs|--no-undefined|--hash-style=.*|--icf=.*|--strip-all|--strip-debug|-s|-S|--threads(?:=.*)?|--no-threads|--fatal-warnings|--no-fatal-warnings|--color-diagnostics(?:=.*)?|--sort-common|--warn-common|-Bstatic|-Bdynamic|--push-state|--pop-state|-(?:static|dy|dn))\z/
+
+  # The bytes of section NAME of the little-endian ELF file whose content is DATA (ELF64, or ELF32 for the i386 target), or nil
+  def elf_section(data, name)
+    return nil unless data && data.bytesize >= 52 && data.start_with?("\x7fELF".b) && data.getbyte(5) == 1
+    if data.getbyte(4) == 2
+      return nil if data.bytesize < 64
+      shoff = data[40, 8].unpack1("Q<")
+      shentsize, shnum, shstrndx = data[58, 6].unpack("S<S<S<")
+      want = 64
+      entry = ->(i) { data[shoff + 64 * i, 64].unpack("L<L<Q<Q<Q<Q<").values_at(0, 4, 5) }   # name, offset, size
+    elsif data.getbyte(4) == 1
+      shoff = data[32, 4].unpack1("L<")
+      shentsize, shnum, shstrndx = data[46, 6].unpack("S<S<S<")
+      want = 40
+      entry = ->(i) { data[shoff + 40 * i, 40].unpack("L<L<L<L<L<L<").values_at(0, 4, 5) }
+    else
+      return nil
+    end
+    return nil if shoff == 0 || shentsize != want || shnum == 0 || shstrndx >= shnum || shoff + want * shnum > data.bytesize
+    _, stroff, strsize = entry.(shstrndx)
+    names = data[stroff, strsize].to_s
+    shnum.times do |i|
+      nameoff, off, size = entry.(i)
+      return data[off, size] if names[nameoff, name.bytesize + 1] == "#{name}\0"
+    end
+    nil
+  end
+
+  # The units stored in an object's bytes: [[options line, IR text, slim, vector helpers or nil], ...], empty for any other
+  # file. An object that ld -r joined from several has one gzip member per unit, one after the other. slim: the object has no
+  # code for the unit (-fno-fat-lto-objects, KIND 1s), so the link must compile it. The helpers are the unit's GNU vector
+  # helpers, an object's bytes (section .nfcxx.lto.vh): weak hidden functions that the IR calls, which the link needs next to
+  # the unit's code. Joined objects with helpers are not taken apart (the helper objects run together): no units.
+  def stored_units(data)
+    raw = elf_section(data, SECTION)
+    return [] if raw.nil? || raw.empty?
+    helpers = elf_section(data, "#{SECTION}.vh")
+    units = []
+    io = StringIO.new(raw)
+    until io.eof?
+      gz = Zlib::GzipReader.new(io)
+      text = gz.read
+      rest = gz.unused
+      gz.finish
+      io.pos -= rest.bytesize if rest
+      line, ir = text.split("\n", 2)
+      kind = line[MAGIC_RE, 1]
+      return [] unless kind
+      units << [line.sub(MAGIC_RE, ""), ir.to_s, kind == "1s", nil]
+    end
+    return [] if units.size > 1 && helpers
+    units[0][3] = helpers if units.size == 1
+    units
+  rescue Zlib::Error
+    []
+  end
+
+  # The members of the archive PATH: [[name, offset, size], ...], or nil for another file. A thin archive's members are
+  # files of their own: offset is nil and name is the file's path as the archive has it (relative to the archive's directory).
+  def ar_members(path)
+    File.open(path, "rb") do |f|
+      magic = f.read(8)
+      thin = magic == "!<thin>\n"
+      return nil unless thin || magic == "!<arch>\n"
+      long = ""
+      out = []
+      loop do
+        h = f.read(60)
+        break if h.nil? || h.bytesize < 60
+        name = h[0, 16].rstrip
+        size = h[48, 10].to_i
+        off = f.pos
+        inline = true
+        if name == "//"
+          long = f.read(size).to_s
+        elsif name != "/" && name != "/SYM64/"
+          name = name =~ %r{\A/(\d+)\z} ? long[Regexp.last_match(1).to_i..].to_s.split("/\n", 2)[0].to_s : name.chomp("/")
+          out << [name, thin ? nil : off, size]
+          inline = !thin
+        end
+        f.seek(off + size + (size & 1)) if inline
+      end
+      out
+    end
+  rescue SystemCallError
+    nil
+  end
+
+  # The bytes of member ENTRY (of ar_members) of archive AR
+  def ar_read(ar, entry)
+    name, off, size = entry
+    return File.binread(File.expand_path(name, File.dirname(ar))) unless off
+    File.binread(ar, size, off)
+  rescue SystemCallError
+    nil
+  end
+
+  def note(message)
+    warn("nfcxx: -flto: #{message}") if ENV["NFCXX_LTO_VERBOSE"] == "1"
+  end
+
+  def real(path)
+    File.realpath(path)
+  rescue SystemCallError
+    File.expand_path(path)
+  end
+
+  # The indices of CMD's arguments that are input files (not options, not the argument of one)
+  def input_indices(cmd)
+    out = []
+    skip = true   # the program
+    cmd.each_with_index do |a, i|
+      if skip then skip = false
+      elsif WITH_ARG.include?(a) then skip = true
+      elsif !a.start_with?("-") && File.file?(a) then out << i
+      end
+    end
+    out
+  end
+
+  def raw_linker?(cmd)
+    File.basename(cmd[0]) =~ /\A(?:.*-)?ld(?:\.\w+)?\z/ ? true : false
+  end
+
+  # Why no definition may be made internal for this command, or nil
+  def export_reason(cmd)
+    return "NFCXX_LTO_INTERNALIZE=0" if ENV["NFCXX_LTO_INTERNALIZE"] == "0"
+    raw = raw_linker?(cmd)   # ld itself: its options are not behind -Wl,
+    skip = true
+    cmd.each do |a|
+      if skip then skip = false
+      elsif a == "-o" || a == "-L" || a == "-l" || a == "-z" || (raw && a == "-m") then skip = true
+      elsif raw && a.start_with?("-") && (a =~ PLAIN_WL || a =~ /\A-[Ll]./ || a == "-nostdlib") then nil
+      elsif !a.start_with?("-") || PLAIN.include?(a) then nil
+      elsif a.start_with?("-Wl,")
+        bad = a.split(",").drop(1).find { |w| w !~ PLAIN_WL && !w.include?("/") && w !~ /\A\$ORIGIN/ }
+        return "the link option #{a}" if bad
+      elsif a =~ PLAIN_RE then nil
+      else return "the link option #{a}"
+      end
+    end
+    nil
+  end
+
+  # Run the link once into DIR with a map and --trace. Returns [files the linker read, {archive => [member, ...]}, {path of a
+  # file taken as an archive member => true}], or nil when that link fails (the real link then reports why).
+  def trace_link(cmd, dir)
+    map = File.join(dir, "trace.map")
+    out_at = cmd.index("-o")
+    probe = cmd.dup
+    if out_at then probe[out_at + 1] = File.join(dir, "trace.out")
+    else probe.push("-o", File.join(dir, "trace.out"))
+    end
+    # (--defsym: the symbol that keeps a slim object from being linked as it is, scripts/pathb-lto-stub.rb)
+    # A command that is the linker itself (ld -m elf_i386 ..., the 32-bit x86 target's free-standing links) takes the options
+    # as they are; a compiler driver passes them on.
+    opts = ["--trace", "-Map=#{map}", "--defsym=__nfcxx_slim_object_link_with_flto=0"]
+    opts = opts.map { |o| "-Wl,#{o}" } unless raw_linker?(cmd)
+    text, st = Open3.capture2e(*probe, *opts)
+    return nil unless st.success? && File.file?(map)
+    files = {}
+    text.each_line do |l|
+      l = l.chomp
+      l = Regexp.last_match(1) if l =~ /\A\((.+?)\)\S+\z/ || l =~ /\A(.+\.a)\(.+\)\z/
+      files[real(l)] = true if File.file?(l)
+    end
+    taken = {}
+    File.binread(map).scan(/(\S+\.a)\(([^()\s]+)\)/) do |ar, member|
+      next unless File.file?(ar)
+      (taken[real(ar)] ||= {})[member] = true
+    end
+    # a thin archive's member is listed by its own path, in the first section of the map
+    included = {}
+    File.binread(map)[/^Archive member included.*?\n\n(.*?)\n\n/m, 1].to_s.each_line do |l|
+      path = l[/\A\S+/]
+      included[real(path)] = true if path && File.file?(path)
+    end
+    [files.keys, taken.transform_values(&:keys), included]
+  rescue SystemCallError
+    nil
+  end
+
+  # The symbols the files name (defined or undefined, external): {name => true}, or nil when nm fails on one of them.
+  # SKIP: {archive => {member => true}}, the members that are part of the merged module.
+  def named_symbols(files, skip)
+    names = {}
+    files.each do |f|
+      head = File.binread(f, 8).to_s
+      dynamic = head.start_with?("\x7fELF".b) && File.binread(f, 2, 16).to_s.unpack1("S<") == 3
+      next unless dynamic || head.start_with?("\x7fELF".b) || head == "!<arch>\n"   # a linker script names files the trace lists
+      text, st = Open3.capture2("nm", dynamic ? "-D" : "-g", "-P", f, err: File::NULL)
+      return nil unless st.success? || !text.empty?
+      skipped = skip[f] || {}
+      on = true
+      text.each_line do |l|
+        if l =~ /\A.*\[(.+)\]:\s*\z/ then on = !skipped[Regexp.last_match(1)]
+        elsif on
+          n = l[/\A\S+/].to_s
+          names[n.sub(/@.*\z/, "")] = true unless n.empty?
+        end
+      end
+    end
+    names
+  rescue SystemCallError
+    nil
+  end
+
+  def merge_cmd(merged, irs, extra = [])
+    Open3.capture2(RbConfig.ruby, File.join(ROOT, "scripts", "pathb-lto-merge.rb"), *extra, "-o", merged, *irs)
+  end
+
+  # A stored unit of the link. pos: the index in the command of the file it came from; owner: that file ([path] or
+  # [archive, member]); joined: it is part of a merged module; obj: the object compiled from it alone (a slim unit that did
+  # not join).
+  Unit = Struct.new(:pos, :label, :ir, :member, :helpers, :slim, :owner, :path, :joined, :obj, :why)
+
+  def pathb_cc
+    ENV["NFCXX_PATHB_CC"].to_s.empty? ? [RbConfig.ruby, File.join(ROOT, "scripts", "pathb-cc.rb")] : [ENV["NFCXX_PATHB_CC"]]
+  end
+
+  # Compile the IR module FILE with the code options FLAGS to OBJ. Returns nil, or the first line of what went wrong.
+  def compile_ir(file, flags, obj)
+    keep = ENV["NFCXX_LTO_KEEP"].to_s.empty? ? [] : ["--keep=#{ENV["NFCXX_LTO_KEEP"]}"]
+    _out, err, st = Open3.capture3({ "NFCXX_LTO" => "0" }, *pathb_cc, "--lto-ir=#{file}", *flags.split("\x1f"), *keep, "-o", obj)
+    st.success? && File.file?(obj) ? nil : err.lines.first.to_s.chomp
+  end
+
+  # Compile the merged module FILE to OBJ in parts ("Partitions" in the note): the IR passes run on the whole module, then
+  # its functions are cut into parts (scripts/pathb-lto-split.rb) that go through the SSA stage, QBE and the assembler side
+  # by side, and ld -r joins their objects. An internal name that crosses a cut is global from the assembler to the join
+  # (objcopy --globalize-symbols) and local again after it. Returns nil, or why the module was not compiled this way (the
+  # caller then compiles it whole): one processor, NFCXX_LTO_PARTITIONS=0, options whose code is not per function (the
+  # sanitizers, the profilers, the other emitter), a small module, or a part that did not compile.
+  def compile_parts(file, flags, obj, prefix)
+    jobs = (ENV["NFCXX_LTO_JOBS"] || Etc.nprocessors).to_i
+    return "one processor" if jobs < 2
+    return "NFCXX_LTO_PARTITIONS=0" if ENV["NFCXX_LTO_PARTITIONS"] == "0"
+    fl = flags.split("\x1f")
+    odd = fl.find { |f| %w[--asan --safe-pointers --profile].include?(f) || f.start_with?("--profile-ir", "--emitter=") }
+    return "the option #{odd}" if odd
+    env = { "NFCXX_LTO" => "0" }
+    opt = "#{prefix}.opt.ir"
+    _out, err, st = Open3.capture3(env, *pathb_cc, "--lto-ir=#{file}", *fl, "--lto-emit-ir=#{opt}", "-o", obj)
+    return "the IR passes: #{err.lines.first.to_s.chomp}" unless st.success? && File.file?(opt)
+    # more parts than processors: the time of a part grows faster than its size, and a part waits for the others only once
+    want = (ENV["NFCXX_LTO_PARTITIONS"] || [3 * jobs, 16].min).to_i
+    least = ENV["NFCXX_LTO_PART_MIN"].to_s.empty? ? [] : ["--min=#{ENV["NFCXX_LTO_PART_MIN"]}"]   # (the tests cut small modules)
+    out, st = Open3.capture2(RbConfig.ruby, File.join(ROOT, "scripts", "pathb-lto-split.rb"), "--parts=#{want}", *least, "--prefix=#{prefix}.p", opt)
+    n = out.to_i
+    return "a small module" unless st.success? && n >= 2
+    part = ->(k) { "#{prefix}.p#{k}" }
+    done = Array.new(n)
+    workers = n.times.map do |k|
+      Thread.new do
+        _o, e, s = Open3.capture3(env, *pathb_cc, "--lto-ir=#{part.(k)}.ir", *fl, "--ir-opt=none", "--lto-part=#{part.(k)}", "-o", "#{part.(k)}.o")
+        done[k] = s.success? && File.file?("#{part.(k)}.o") ? :ok : "part #{k}: #{e.lines.first.to_s.chomp}"
+      end
+    end
+    # The exception tables' nothrow analysis is the whole module's (nothrow_callees of scripts/pathb-ssa-qbe.rb): every part
+    # writes what its functions call and waits; the functions from which no exception can leave are the answer to all.
+    good = nil
+    loop do
+      if n.times.all? { |k| File.exist?("#{part.(k)}.facts") }
+        good = nothrow_good(n.times.map { |k| "#{part.(k)}.facts" })
+        break
+      end
+      break if n.times.any? { |k| done[k] && !File.exist?("#{part.(k)}.facts") }   # a part ended before its facts
+      sleep 0.02
+    end
+    n.times do |k|
+      File.write("#{part.(k)}.good.tmp", good ? good.map { |name| "#{name}\n" }.join : "")
+      File.rename("#{part.(k)}.good.tmp", "#{part.(k)}.good")
+    end
+    workers.each(&:join)
+    failed = done.find { |d| d != :ok }
+    return failed if failed || good.nil?
+    n.times do |k|
+      next unless File.size?("#{part.(k)}.globalize")
+      return "objcopy failed" unless system("objcopy", "--globalize-symbols=#{part.(k)}.globalize", "#{part.(k)}.o", err: File::NULL)
+    end
+    emulation = fl.include?("--i386") || fl.include?("--target=linux_i686") ? ["-m", "elf_i386"] : []
+    return "ld -r failed" unless system("ld", "-r", *emulation, "-o", obj, *n.times.map { |k| "#{part.(k)}.o" }, err: File::NULL)
+    if File.size?("#{prefix}.p.localize")
+      return "objcopy failed" unless system("objcopy", "--localize-symbols=#{prefix}.p.localize", obj, err: File::NULL)
+    end
+    note("the module's code was generated in #{n} parts")
+    nil
+  end
+
+  # The functions of a module in parts that let no exception out: the fixed point of nothrow_callees over the parts' facts
+  # (name, risky, callees: nothrow_facts of scripts/pathb-ssa-qbe.rb)
+  def nothrow_good(files)
+    defs = {}
+    files.each do |f|
+      File.foreach(f, chomp: true) do |l|
+        name, risky, *callees = l.split("\t")
+        defs[name] ||= [risky == "1", callees]
+      end
+    end
+    callers = Hash.new { |h, k| h[k] = [] }
+    bad = {}
+    work = []
+    defs.each do |name, (risky, callees)|
+      callees.each do |c|
+        if defs.key?(c) then callers[c] << name
+        elsif !PathbNothrow.extern?(c) then risky = true
+        end
+      end
+      next unless risky
+      bad[name] = true
+      work << name
+    end
+    until work.empty?
+      callers[work.pop].each do |name|
+        next if bad[name]
+        bad[name] = true
+        work << name
+      end
+    end
+    defs.keys.reject { |name| bad[name] }
+  end
+
+  # The merged module FILE to OBJ: in parts where that applies, else whole. Returns nil, or what went wrong.
+  def compile_module(file, flags, obj)
+    why = compile_parts(file, flags, obj, obj.delete_suffix(".o"))
+    return nil unless why
+    note("the module's code is generated in one piece (#{why})")
+    compile_ir(file, flags, obj)
+  end
+
+  def rewrite(cmd, dir)
+    FileUtils.mkdir_p(dir)
+    inputs = input_indices(cmd)
+    objects = inputs.select { |i| cmd[i].end_with?(".o") }
+    archives = inputs.select { |i| cmd[i].end_with?(".a") }
+    groups = {}   # code options => [Unit, ...]
+    add = lambda do |pos, label, member, owner, stored|
+      stored.each_with_index do |(flags, ir, slim, helpers), n|
+        name = stored.size > 1 ? "#{label}[#{n + 1}]" : label
+        (groups[flags] ||= []) << Unit.new(pos, name, ir, member, helpers, slim, owner, nil, false, nil, nil)
+      end
+    end
+    seen = {}
+    objects.each do |i|
+      r = real(cmd[i])
+      next if seen[r]
+      seen[r] = true
+      add.(i, cmd[i], nil, [r], stored_units(File.binread(cmd[i])))
+    end
+    return cmd if groups.empty? && archives.empty? && cmd.none? { |a| a.start_with?("-l") }
+
+    traced = trace_link(cmd, dir)
+    note("the link with a map did not succeed: archives are not looked into and nothing is made internal") unless traced
+    files, taken, included = traced || [[], {}, {}]
+    # the archive members this link takes that carry IR
+    by_archive = {}
+    cmd.each_with_index { |a, i| by_archive[real(a)] ||= i if archives.include?(i) }
+    # -lNAME that the linker resolved to an archive: the one traced libNAME.a, when there is exactly one
+    cmd.each_with_index do |a, i|
+      next unless a =~ /\A-l(.+)\z/ && i > 0 && !WITH_ARG.include?(cmd[i - 1])
+      found = taken.keys.select { |f| File.basename(f) == "lib#{Regexp.last_match(1)}.a" }
+      next unless found.size == 1 && !by_archive.key?(found[0])
+      by_archive[found[0]] = i
+      archives << i
+    end
+    by_archive.each_key do |ar|
+      next unless File.binread(ar, 8) == "!<thin>\n"
+      names = (ar_members(ar) || []).map(&:first).select { |m| included[real(File.expand_path(m, File.dirname(ar)))] }
+      taken[ar] = names unless names.empty?
+    end
+    tables = {}
+    taken.each do |ar, members|
+      at = by_archive[ar]
+      next unless at   # a start file's or the compiler's own archive: not rewritten
+      table = ar_members(ar)
+      next unless table && table.map(&:first).uniq.size == table.size   # two members of one name: left alone
+      tables[ar] = table
+      table.each do |entry|
+        name = entry[0]
+        next unless members.include?(name) || members.include?(File.basename(name))
+        data = ar_read(ar, entry)
+        add.(at, "#{File.basename(ar)}(#{File.basename(name)})", [ar, name], [ar, name], stored_units(data)) if data
+      end
+    end
+    return cmd if groups.empty?
+
+    why_not = export_reason(cmd)
+    why_not ||= "the link with a map did not succeed" unless traced
+    note("no definition is made internal (#{why_not})")  if why_not
+    place = Hash.new { |h, k| h[k] = [] }   # position => the objects that go there
+    failed = false
+    groups.each_with_index do |(flags, units), g|
+      units = units.sort_by.with_index { |u, k| [u.pos, k] }   # the link's order
+      units.each_with_index do |u, k|
+        u.path = File.join(dir, "g#{g}u#{k}.ir")
+        File.binwrite(u.path, u.ir)
+      end
+      # the vector helpers of a unit: an object of its own in the link, after the unit's code
+      helper = {}.compare_by_identity   # (a Unit is a Struct: equal by value, and its fields change)
+      units.each_with_index do |u, k|
+        next unless u.helpers
+        helper[u] = File.join(dir, "g#{g}u#{k}.vh.o")
+        File.binwrite(helper[u], u.helpers)
+      end
+      # The names that must stay external for a set of units: what every file of the link but those units defines or
+      # refers to. A file some of whose units are outside the set counts whole (it names what its other units name).
+      named_list = lambda do |set|
+        skip = {}
+        own = {}
+        set.each do |u|
+          if u.member
+            (skip[u.member[0]] ||= {})[File.basename(u.member[1])] = true
+            # (a thin archive's member is a file of the trace itself)
+            own[real(File.expand_path(u.member[1], File.dirname(u.member[0])))] = true if tables[u.member[0]].any? { |e| e[1].nil? }
+          else own[u.owner[0]] = true
+          end
+        end
+        named = named_symbols(files.reject { |f| own[f] } + set.map { |u| helper[u] }.compact, skip)
+        next nil unless named
+        list = File.join(dir, "lto#{g}.named")
+        File.write(list, named.keys.join("\n") + "\n")
+        list
+      end
+      # The merge: the units that can join are found by merging. A unit the merge leaves out is one of the link's other
+      # files, and so is every unit of a file that has such a unit (the file stays whole), so the merge runs again without
+      # them until every unit it is given joins.
+      active = units
+      merged = File.join(dir, "lto#{g}.ir")
+      internal = nil
+      5.times do
+        if active.size < 2
+          active.each { |u| u.why ||= "no other object with the same code options to merge it with" }
+          active = []
+          break
+        end
+        list = why_not ? nil : named_list.(active)
+        note("nm failed on a file of the link: no definition is made internal") if !why_not && list.nil?
+        report, st = merge_cmd(merged, active.map(&:path), list ? ["--internalize=#{list}"] : [])
+        lines = report.lines.map(&:chomp)
+        ok = []
+        active.each_with_index do |u, k|
+          if lines[k].to_s.start_with?("merged ") then ok << u
+          else u.why = lines[k].to_s.sub(/\Aleft [^:]*: /, "")
+          end
+        end
+        if st.exitstatus != 0
+          active = []
+          break
+        end
+        in_ok = {}.compare_by_identity
+        ok.each { |u| in_ok[u] = true }
+        whole = units.group_by(&:owner).select { |_, us| us.all? { |u| in_ok[u] } }
+        ok = ok.select { |u| whole.key?(u.owner) || u.slim }   # (a slim unit is compiled in any case: it may join alone)
+        in_ok.clear
+        ok.each { |u| in_ok[u] = true }
+        internal = report[/^internal (\d+)/, 1]
+        if ok.size == active.size
+          break
+        end
+        active.each { |u| u.why ||= "another unit of its object is left" unless in_ok[u] }
+        active = ok
+        internal = nil
+      end
+      unless active.empty?
+        obj = File.join(dir, "lto#{g}.o")
+        err = compile_module(merged, flags, obj)
+        if err
+          warn("nfcxx: -flto: the merged module did not compile (#{err}); linking the objects as they are")
+          active.each { |u| u.why = "the merged module did not compile" }
+          active = []
+        else
+          active.each { |u| u.joined = true }
+          place[active[0].pos].push(obj, *active.map { |u| helper[u] }.compact)
+          note("#{internal} definitions made internal") if internal
+        end
+      end
+      # a slim unit that did not join has no code yet: compiled alone, several at a time
+      alone = units.select { |u| u.slim && !u.joined }
+      queue = alone.dup
+      workers = [[Etc.nprocessors, alone.size].min, 1].max.times.map do
+        Thread.new do
+          while (u = queue.shift)
+            obj = "#{u.path.delete_suffix(".ir")}.o"
+            err = compile_ir(u.path, flags, obj)
+            if err
+              warn("nfcxx: -flto: #{u.label}: its IR did not compile (#{err}), and the object has no code (-fno-fat-lto-objects)")
+              failed = true
+            else
+              u.obj = obj
+            end
+          end
+        end
+      end
+      workers.each(&:join)
+      alone.each { |u| place[u.pos].push(u.obj, *[helper[u]].compact) if u.obj }
+      units.each do |u|
+        note(u.joined ? "#{u.label}: merged" : "#{u.label}: #{u.slim ? "compiled alone" : "left as it is"} (#{u.why})")
+      end
+    end
+    return nil if failed   # a slim unit has no code: there is nothing to link in its place
+
+    all = groups.values.flatten
+    # a file whose units are all in the link by other objects now is gone from the command
+    gone = all.group_by(&:owner).select { |_, us| us.all? { |u| u.joined || u.obj } }
+    # an archive some of whose members are gone: a copy without them takes its place
+    copies = {}
+    gone.keys.select { |o| o.size == 2 }.group_by(&:first).each_with_index do |(ar, owners), n|
+      names = owners.map { |o| o[1] }
+      copy = File.join(dir, "a#{n}", File.basename(ar))
+      FileUtils.mkdir_p(File.dirname(copy))
+      ok = if tables[ar].any? { |e| e[1].nil? }
+             # a thin archive names its members' files: a new one of the members that stay, by their full paths
+             rest = tables[ar].map(&:first).reject { |m| names.include?(m) }.map { |m| File.expand_path(m, File.dirname(ar)) }
+             rest.empty? ? (copy = nil; true) : system("ar", "rcsT", copy, *rest, err: File::NULL)
+           else
+             FileUtils.cp(ar, copy)
+             system("ar", "d", copy, *names, err: File::NULL)
+           end
+      unless ok
+        warn("nfcxx: -flto: ar could not rewrite #{ar}; linking the command as it is")
+        return cmd
+      end
+      copies[ar] = [copy]
+    end
+    out = []
+    cmd.each_with_index do |a, i|
+      out.concat(place[i]) if place.key?(i)
+      if archives.include?(i)
+        ar = by_archive.key(i)
+        out.concat(copies.key?(ar) ? copies[ar].compact : [a])
+      elsif !gone.key?([real(a)]) || !objects.include?(i)
+        out << a
+      end
+    end
+    out
+  end
+
+  def main(argv)
+    args = argv.dup
+    dir = nil
+    dir = args.shift.delete_prefix("--dir=") if args[0].to_s.start_with?("--dir=")
+    args.shift if args[0] == "--"
+    if dir.nil? || dir.empty? || args.empty?
+      warn("usage: pathb-lto.rb --dir=TMP [--] LINK-COMMAND...")
+      return 2
+    end
+    out = rewrite(args, dir)
+    return 1 unless out
+    out.each { |a| $stdout.write(a, "\n") }
+    0
+  end
+end
+
+exit(PathbLto.main(ARGV)) if $PROGRAM_NAME == __FILE__
