@@ -4632,7 +4632,10 @@ them, so their tests have CRuby `.want` files):
   the program only defs, so a program keeps every method name's string when it lists its methods (`instance_methods`,
   `methods` and their kin) or passes a name that is not a literal to `respond_to?`, `method_defined?` (and its
   public/private/protected forms), `instance_method`, `public_instance_method` or `method`; a String literal there keeps
-  that one name. Other programs' symbol tables hold no such strings.
+  that one name. A name the program gives one of these with `alias` or `alias_method` counts as the method does, and so
+  does `instance_method(:respond_to?)` (the UnboundMethod is called with any name). A tested method reached by a send
+  whose own name is computed (`obj.send(m, name)`) is not seen: a def-only method answers there as one without a name
+  (false). Other programs' symbol tables hold no such strings.
 - `method_defined?(name)` and `method_defined?(name, inherit)` of a class or module (`mrbbc_mod_query`): as CRuby's, true
   for a public or protected instance method only (the pinned mruby counts a private one too), whether the method is the
   class's own, inherited, an included module's, an `attr_*` or a `define_method` one; one made private later (`private

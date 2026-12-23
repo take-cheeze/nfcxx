@@ -5720,16 +5720,45 @@ void list_all_objects(Shared &sh) {
   text.insert(body, "  (eval (call void &\"mrbbc_list_all_objects\"))\n");
 }
 
-// Whether some call that tests a method by name (kTesting) takes a name that is not a literal (literal_name, the rule a
-// send's name follows); a send of one of them by a literal name counts whatever its operand. The literal operands go to
-// `literals`: a String one is matched as a computed name is.
-bool tests_computed_name(const mrb::Irep &irep, std::set<std::string> &literals) {
-  static const std::set<std::string> kTesting = {
-      "respond_to?", "method_defined?", "public_method_defined?", "private_method_defined?", "protected_method_defined?",
-      "instance_method", "public_instance_method", "method", "public_method"};
+// The methods that test a method by a name operand.
+const std::set<std::string> kTesting = {
+    "respond_to?", "method_defined?", "public_method_defined?", "private_method_defined?", "protected_method_defined?",
+    "instance_method", "public_instance_method", "method", "public_method"};
+
+// The names a program gives a kTesting method (`alias can? respond_to?`, `alias_method :can?, :respond_to?`), added to
+// `testing`: a call of one tests a name as the method's own does. False when such an alias has a computed name.
+bool testing_aliases(const mrb::Irep &irep, std::set<std::string> &testing) {
   bool named = false;
   for (const std::string &sym : irep.syms) named = named || kTesting.count(sym) != 0;
   for (const mrb::Pool &p : irep.pool) named = named || (p.kind == mrb::Pool::Kind::Str && kTesting.count(p.s) != 0);
+  if (named) {
+    const std::vector<mrb::Insn> insns = decode_lowered(irep);
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      std::string name, old;
+      if (in.op == mrb::OP_ALIAS) {
+        if (kTesting.count(sym_at(irep, in.args.at(1), in.pc)) != 0) testing.insert(sym_at(irep, in.args.at(0), in.pc));
+      } else if (is_send(in.op) && in.op != mrb::OP_SEND0 && in.op != mrb::OP_SSEND0 && (in.args.at(2) & 0x0f) == 2 &&
+                 sym_at(irep, in.args.at(1), in.pc) == "alias_method" &&
+                 literal_name(irep, insns, i, in.args[0] + 2, old) && kTesting.count(old) != 0) {
+        if (!literal_name(irep, insns, i, in.args[0] + 1, name)) return false;
+        testing.insert(name);
+      }
+    }
+  }
+  for (const auto &child : irep.reps)
+    if (!testing_aliases(child, testing)) return false;
+  return true;
+}
+
+// Whether some call that tests a method by name takes a name that is not a literal (literal_name, the rule a send's name
+// follows). A call of a `testing` method (kTesting and its aliases) counts; so do a send of one by a literal name,
+// whatever its operand, and `instance_method` of one, whose UnboundMethod is called with any name. The literal operands
+// go to `literals`: a String one is matched as a computed name is.
+bool tests_computed_name(const mrb::Irep &irep, const std::set<std::string> &testing, std::set<std::string> &literals) {
+  bool named = false;
+  for (const std::string &sym : irep.syms) named = named || testing.count(sym) != 0;
+  for (const mrb::Pool &p : irep.pool) named = named || (p.kind == mrb::Pool::Kind::Str && testing.count(p.s) != 0);
   if (named) {
     const std::vector<mrb::Insn> insns = decode_lowered(irep);
     for (std::size_t i = 0; i < insns.size(); ++i) {
@@ -5739,18 +5768,19 @@ bool tests_computed_name(const mrb::Irep &irep, std::set<std::string> &literals)
       const unsigned n = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0 ? 0 : (in.args.at(2) & 0x0f);
       const bool sends = call == "send" || call == "__send__" || call == "public_send";
       std::string lit;
-      if (n == 0 || (!sends && kTesting.count(call) == 0)) continue;
+      if (n == 0 || (!sends && testing.count(call) == 0)) continue;
       if (n == 15 || !literal_name(irep, insns, i, in.args[0] + 1, lit)) {
         if (!sends) return true;
-      } else if (sends && kTesting.count(lit) != 0) {
+      } else if (sends && testing.count(lit) != 0) {
         return true;
       } else if (!sends) {
+        if ((call == "instance_method" || call == "public_instance_method") && testing.count(lit) != 0) return true;
         literals.insert(lit);
       }
     }
   }
   for (const auto &child : irep.reps)
-    if (tests_computed_name(child, literals)) return true;
+    if (tests_computed_name(child, testing, literals)) return true;
   return false;
 }
 
@@ -5771,7 +5801,8 @@ void keep_listed_method_names(Shared &sh, const mrb::Irep &root) {
     return false;
   };
   std::set<std::string> literals;
-  const bool all = lists(root) || tests_computed_name(root, literals);
+  std::set<std::string> testing = kTesting;
+  const bool all = lists(root) || !testing_aliases(root, testing) || tests_computed_name(root, testing, literals);
   for (const auto &entry : sh.sym_ids) {
     const std::string &name = entry.first;
     if (sh.defined.count(name) == 0 && sh.methods_named.count(name) == 0) continue;

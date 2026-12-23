@@ -103,3 +103,4 @@ hash_inspect_recursive is CRuby's value (Integer keys and no spaces, so the text
 instance_methods_def_only is CRuby's value (the lists are sorted: CRuby's order is its method table's, not the definition order).
 method_name_at_runtime and respond_to_literal_names are CRuby's value (the pinned mruby counts a private method in `respond_to?` and has no `instance_method`).
 method_defined_visibility and meta_query are CRuby's value (the pinned mruby's `method_defined?` counts a private method).
+respond_to_alias_runtime_name (the pinned mruby counts a private method in `respond_to?`), respond_to_unbound_runtime_name (it has no `instance_method`) and respond_to_alias_method_runtime_name are CRuby's value.
