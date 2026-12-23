@@ -348,9 +348,8 @@ int mrbbc_find_shared(long finder, const MV *self, const MV *recv, const char *n
 int mrbbc_find_init(const MV *obj, long argc, long kw);
 /* SUPER: the method of the superclass of the class method number `method` is defined in, called on self (the name is
  * the one the TDEF gave). home identifies the defining invocation, also for a SUPER in its block; an alias uses that
- * invocation's installing class. It returns -1 for the builtin initialize, which mrbbc_super_nil answers with nil. */
+ * invocation's installing class. It returns -1 for the builtin initialize, which mrbbc_super_builtin answers with nil. */
 int mrbbc_find_super(const MV *self, int method, const char *name, long argc, long kw, const MV *home);
-void mrbbc_super_nil(MV *dst);
 void mrbbc_no_super(void) __attribute__((noreturn));
 
 /* A call of the program's method number id from the runtime (the operators, to_s and inspect of an instance of a program
@@ -1237,7 +1236,6 @@ void mrbbc_global_variables(MV *dst);
 void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val);
 /* CLASS (is_module 0) and MODULE (1) in a `class << self` body: a class of the singleton class of the class target */
 void mrbbc_class_singleton(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target, long is_module);
-void mrbbc_remove_const(MV *dst, const MV *recv, const MV *name);
 void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc);
 void mrbbc_const_decl_splat(MV *dst, const MV *recv, const MV *ary, int which);
 void mrbbc_deprecate_constant(MV *dst, const MV *recv, const MV *argv, long argc);
@@ -1309,7 +1307,6 @@ void mrbbc_any(MV *dst, const MV *recv);
 void mrbbc_blk_call(MV *dst, MV *argv, long argc);
 void mrbbc_blk_call_blk(MV *dst, MV *argv, long argc, const MV *blk);
 void mrbbc_hash_fetch_blk(MV *dst, const MV *recv, const MV *key, const MV *blk);
-void mrbbc_hash_fetch_dflt(MV *dst, const MV *recv, const MV *key, const MV *dflt);
 /* Integer#upto (up != 0) and Integer#downto: the block gets each integer from the receiver to the limit; the result is the receiver */
 void mrbbc_int_step(MV *dst, const MV *recv, const MV *limit, const MV *blk, int up);
 /* Array#pack and String#unpack / unpack1 for the directives "f", "e", "E" (floats), "C" and "C*" (bytes), "U" and "U*"
@@ -1422,9 +1419,8 @@ void mrbbc_find_index_blk(MV *dst, const MV *recv, const MV *blk);
  * arguments (nargs, at most one), kw the keyword pairs (nkw pairs, key then value). The result is the receiver. */
 void mrbbc_each_line(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, const MV *kw, long nkw);
 void mrbbc_hash_delete_blk(MV *dst, const MV *recv, const MV *key, const MV *blk);
-/* Class.new(superclass): 1 when recv is the class Class (so new makes a class), else 0; and the new anonymous class (named
- * by its first constant assignment) with that superclass (Object for Class.new without one) */
-int mrbbc_is_class_new(const MV *recv);
+/* Class.new(superclass): the kind of a new call (mrbbc_new_kind, 1 when new makes a class); and the new anonymous class
+ * (named by its first constant assignment) with that superclass (Object for Class.new without one) */
 int mrbbc_new_kind(const MV *recv, long argc);
 void mrbbc_array_new(MV *dst, long argc, const MV *size, const MV *val);
 void mrbbc_hash_new_dflt(MV *dst, const MV *cls, const MV *val);
