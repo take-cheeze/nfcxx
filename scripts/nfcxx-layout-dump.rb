@@ -136,15 +136,13 @@ module NfcxxLayoutDump
     c_source = File.extname(f) == ".c"
     mode, gnu_opts, opts = frontend_args(plan.opts)
     # a C file is read in C mode (what nfcxx-ast-dump.rb uses): the C11 dialect with GNU extensions, __STRICT_ANSI__ off
-    mode = ["--c11", "--gcc", "-U__STRICT_ANSI__"] if c_source
+    mode, tused = c_source ? [["--c11", "--gcc", "-U__STRICT_ANSI__"], []] : [mode, ["-tused"]]
     sys_inc = HostSys.sys_includes(c_source ? "c" : "c++").reject(&:empty?).map { |d| "--sys_include=#{d}" }
     env = { "NFCXX_LAYOUT_RECORDS" => plan.records ? "1" : "", "NFCXX_LAYOUT_VTABLES" => plan.vtables ? "1" : "",
             "NFCXX_LAYOUT_CLASS" => plan.class_name.to_s, "NFCXX_LAYOUT_ALL" => plan.all ? "1" : "" }
-    run = lambda do |used|
-      Open3.capture3(env, cpfe, "-D__CHAR_BIT__=8", *mode, "--wdir", "/", *gnu_opts, *used, *opts, *sys_inc,
-                     "--sys_include=#{base}/include", f, chdir: base)
-    end
-    out, err, st = c_source ? run.call([]) : HostSys.used_templates { |used| run.call(used) }
+    cmd = [cpfe, "-D__CHAR_BIT__=8", *mode, "--wdir", "/", *gnu_opts, *tused, *opts, *sys_inc,
+           "--sys_include=#{base}/include", f]
+    out, err, st = Open3.capture3(env, *cmd, chdir: base)
     $stderr.write(err)
     [out, st.exitstatus || 128 + (st.termsig || 0)]
   end

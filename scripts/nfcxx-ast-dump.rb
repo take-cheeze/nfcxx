@@ -8,6 +8,7 @@
 # enough), run from its base dir with the host's library headers and GNU version (scripts/host-sys.rb), in EDG's gcc / g++
 # dialect: like clang's gnuNN modes, the C library's default feature macros stay on (unlike scripts/libclang-cursors.rb,
 # which defines _POSIX_SOURCE for the declaration listing). The bash original is tests/launch/oracle/nfcxx-ast-dump.sh.
+require "fileutils"
 require_relative "launch"
 
 NAME = "nfcxx-ast-dump"
@@ -39,7 +40,7 @@ def parse(argv)
   o
 end
 
-# the front end's mode for a C file, and for C++
+# the front end's mode for a C file, and the -tused flag it takes only for C++
 def c_mode(std)
   m = case std
       when "c89", "c90", "gnu89", "gnu90" then ["--c89", "--gcc"]
@@ -50,15 +51,16 @@ def c_mode(std)
       end
   # EDG's --cNN defines __STRICT_ANSI__ (clang's cNN does too); clang's gnuNN does not, and glibc then keeps pread etc.
   m += ["-U__STRICT_ANSI__"] unless std.match?(/\Ac[0-9]/)
-  m
+  [m, []]
 end
 
 def cxx_mode(std)
-  if std.match?(/\A(c\+\+|gnu\+\+)/)
-    ["--c++#{std.sub(/\A.*?\+\+/m, "")}", "--g++"]
-  else
-    ["--c++17", "--g++"]
-  end
+  m = if std.match?(/\A(c\+\+|gnu\+\+)/)
+        ["--c++#{std.sub(/\A.*?\+\+/m, "")}", "--g++"]
+      else
+        ["--c++17", "--g++"]
+      end
+  [m, ["-tused"]]
 end
 
 # a make rule for the -M output: one `stem.o: /path ...` line, the absolute headers with their spaces escaped
@@ -85,18 +87,22 @@ def main
   o[:files].each do |file|
     lang = o[:lang]
     lang = file.end_with?(".c") ? "c" : "c++" if lang.empty?
-    mode = lang == "c" ? c_mode(o[:std]) : cxx_mode(o[:std])
+    mode, tused = lang == "c" ? c_mode(o[:std]) : cxx_mode(o[:std])
     sys_inc = HostSys.sys_includes(lang).reject(&:empty?).map { |d| "--sys_include=#{d}" }
     gnu = HostSys.gnu_version
     gnu_opts = gnu ? ["--gnu_version=#{gnu}"] : []
     f = Launch.realpath!(file)
+    stem = File.basename(f).sub(/\.[^.]*\z/, "")
+    ti = File.join(base, "#{stem}.ti")
+    had_ti = File.exist?(ti)
 
-    run = lambda do |used|
-      Launch.run([cpfe, "-D__CHAR_BIT__=8", *mode, "--wdir", "/", *gnu_opts, *used, *o[:opts], *sys_inc,
-                  "--sys_include=#{base}/include", f], env: { "NFCXX_DECL_AST" => "1" }, dir: base)
-    end
-    code = lang == "c" ? run.call([]) : HostSys.used_templates { |used| run.call(used) }
+    code = Launch.run(
+      [cpfe, "-D__CHAR_BIT__=8", *mode, "--wdir", "/", *gnu_opts, *tused, *o[:opts], *sys_inc,
+       "--sys_include=#{base}/include", f],
+      env: { "NFCXX_DECL_AST" => "1" }, dir: base
+    )
     status = code unless code.zero?
+    FileUtils.rm_f(ti) unless had_ti
 
     next unless o[:depfile]
 
@@ -107,7 +113,7 @@ def main
       dir: base
     )
     status = code unless code.zero?
-    File.write(o[:depfile], make_rule(File.basename(f).sub(/\.[^.]*\z/, ""), deps))
+    File.write(o[:depfile], make_rule(stem, deps))
   end
   exit status
 end

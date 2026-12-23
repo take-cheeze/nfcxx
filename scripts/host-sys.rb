@@ -12,6 +12,7 @@ module HostSys
   # Yields the EDG options of a front-end run that instantiates the templates a C++ file uses. cpfe lists them for EDG's
   # prelinker, by default in <stem>.ti in its working directory. Nothing here reads the list, but EDG wants a regular file, so it
   # goes to a private temporary directory: the base directory may be read-only, and two files of one name may compile at once.
+  # Only Path B's front end: libclang-edg's and the layout one (EDG's C++ back-end configuration) write no list and refuse the option.
   def used_templates
     # (mktmpdir and an ensure, not its block form: the compiled helpers take this form)
     dir = Dir.mktmpdir("cpfe-ti")

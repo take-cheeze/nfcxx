@@ -4,6 +4,7 @@
 # library and GNU options as scripts/pathb-dump. Usage: scripts/libclang-cursors.rb [--c | -std=c++NN] [-Idir] [-Dmacro] file.cpp   (--c: C mode, for C headers)
 # The libclang shim (lib/libclang-edg) runs this script; LIBCLANG_EDG_CPFE and LIBCLANG_EDG_BASE override the paths.
 # The bash original is tests/launch/oracle/libclang-cursors.sh.
+require "fileutils"
 require_relative "launch"
 
 NAME = "libclang-cursors"
@@ -43,14 +44,19 @@ def main
   status = 0
   files.each do |file|
     f = Launch.realpath!(file)
-    lang = c_mode ? ["--c"] : [std, "--g++"]
+    b = File.basename(f)
+    stem = b.end_with?(".cpp") && b != ".cpp" ? b.delete_suffix(".cpp") : b
+    ti = File.join(base, "#{stem}.ti")
+    had_ti = File.exist?(ti)
+    lang = c_mode ? ["--c"] : [std, "--g++", "-tused"]
 
-    run = lambda do |used|
-      Launch.run([cpfe, "-D_POSIX_SOURCE", "-D__CHAR_BIT__=8", *lang, *used, "--wdir", "/", *gnu_opts, *user_opts, *sys_inc,
-                  "--sys_include=#{base}/include", f], dir: base)
-    end
-    code = c_mode ? run.call([]) : HostSys.used_templates { |used| run.call(used) }
+    code = Launch.run(
+      [cpfe, "-D_POSIX_SOURCE", "-D__CHAR_BIT__=8", *lang, "--wdir", "/", *gnu_opts, *user_opts, *sys_inc,
+       "--sys_include=#{base}/include", f],
+      dir: base
+    )
     status = code unless code.zero?
+    FileUtils.rm_f(ti) unless had_ti
   end
   exit status
 end
