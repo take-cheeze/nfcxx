@@ -557,7 +557,7 @@ int main(int argc, char** argv) {
       int mb = -1, bb = -1;
       char tail = 0;
       if (std::sscanf(arg.c_str() + 9, "%d,%d%c", &mb, &bb, &tail) != 2 ||
-          mb < 0 || bb < 0 || mb >= 16384) {
+          mb < 0 || bb < 0 || mb >= (1 << 20)) {
         usage = true;
       } else {
         options.module_mode = true;

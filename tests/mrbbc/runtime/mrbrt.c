@@ -21826,16 +21826,19 @@ static long intern_copy(const char *name) {
 }
 
 /* The line of number id of a parameter-list data item (mrbbc_blk_shapes, mrbbc_meth_shapes: a line per block or method), or
- * NULL when there is none. The item is mrb_lower.cpp's shape_table: the count n and n line indexes as little-endian 16-bit
+ * NULL when there is none. The item is mrb_lower.cpp's shape_table: the count n and n line indexes as little-endian 32-bit
  * words, then the distinct lines. */
+static long shape_u32(const unsigned char *u) {
+  return (long)((unsigned long)u[0] | (unsigned long)u[1] << 8 | (unsigned long)u[2] << 16 | (unsigned long)u[3] << 24);
+}
 static const char *shape_line(const char *shapes, long id) {
   const unsigned char *u = (const unsigned char *)shapes;
   long n, k;
   if (shapes == NULL || id < 0) return NULL;
-  n = u[0] | u[1] << 8;
+  n = shape_u32(u);
   if (id >= n) return NULL;
-  k = u[2 + 2 * id] | u[3 + 2 * id] << 8;
-  shapes += 2 + 2 * n;
+  k = shape_u32(u + 4 + 4 * id);
+  shapes += 4 + 4 * n;
   while (k-- > 0) shapes = strchr(shapes, '\n') + 1;
   return shapes;
 }

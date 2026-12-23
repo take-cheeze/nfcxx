@@ -364,7 +364,7 @@ void mrbbc_method_missing_kw(MV *ret, const MV *argv, MV *blk, long argc, long k
  * program's method numbers. The lowered mrbbc_user_call hands an id it does not know to mrbbc_native_user_call, which calls the
  * hook the gem installed. The hook returns 0 when it has no body for the id. A program has fewer methods than the base (the
  * lowerer refuses one that does not). */
-#define MRBBC_NATIVE_ID_BASE 16384
+#define MRBBC_NATIVE_ID_BASE (1 << 20)
 /* The runtime's own methods of its host objects (a File read whole: mrbrt.c's FILE_READ_IO), above every native id. */
 #define MRBBC_FILE_IO_ID_BASE (1 << 28)
 /* An alias of a builtin method (mrbbc_alias): the id is this + an index of the runtime's table of the old names. */

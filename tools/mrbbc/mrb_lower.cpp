@@ -716,6 +716,7 @@ struct ClosedRes {
 std::set<std::string> g_static_const_only;  // --static-const-only=FILE: the constants (full names) that get a slot, when given
 std::string g_static_const_list;  // --static-const-list=FILE: the slot numbers and their constants, one per line
 int g_method_base = 0, g_block_base = 0;
+constexpr int kNativeIdBase = 1 << 20;  // MRBBC_NATIVE_ID_BASE (mrbrt.h): method numbers are below it
 // --source-positions (LowerOptions::source_positions): each function's last register holds the line of its last call, and
 // its record of the collector the file and that register's address (MrbbcGCFrame's pos_file and pos_line)
 bool g_source_positions = false;
@@ -759,7 +760,7 @@ void set_module_options(const LowerOptions &options) {
   g_source_positions = options.source_positions;
   g_method_base = options.module_mode ? options.method_base : 0;
   g_block_base = options.module_mode ? options.block_base : 0;
-  if (g_method_base < 0 || g_block_base < 0 || g_method_base >= 16384)
+  if (g_method_base < 0 || g_block_base < 0 || g_method_base >= kNativeIdBase)
     throw std::runtime_error("the module's method base is 0 to 16383 and its block base not negative");
 }
 
@@ -10392,6 +10393,8 @@ std::string guard_call(Ctx &c, Shared &sh, long meta, const std::string &name, c
       const auto cls_named = sh.guard_name_ids.emplace(cls_item, sh.guard_names.size());
       if (cls_named.second) sh.guard_names.push_back(cls_item);
       if (cls_named.first->second >= 0x8000) throw std::runtime_error("RECV_GUARD_TABLE: names past 15 bits");
+      // a method number past 15 bits has no arm (the field's top bit marks an accessor): the call takes the miss path
+      if (sh.accessors.count(m) == 0 && m >= 0x8000) continue;
       u16(arms, cls_named.first->second | (reopened_somewhere(cls) ? 0x8000u : 0u));
       ++count;
       if (sh.accessors.count(m) == 0) {
@@ -26014,23 +26017,22 @@ std::string param_shape(const mrb::Irep *body, bool lambda) {
 }
 
 // A parameter-list data item (shape_line in mrbrt.c): the count of numbers and the index of each number's line among the
-// distinct lines, as little-endian 16-bit words, then the distinct lines, each ended by a newline.
+// distinct lines, as little-endian 32-bit words (a large program has more than 65535 methods and blocks), then the distinct
+// lines, each ended by a newline.
 std::string shape_table(const std::vector<std::string> &lines) {
   std::map<std::string, unsigned> index;
   std::string head, text;
-  auto u16 = [&](std::size_t v) {
-    if (v > 0xffff) throw std::runtime_error("malformed: more than 65535 parameter lists");
-    head += static_cast<char>(v & 0xff);
-    head += static_cast<char>(v >> 8);
+  auto u32 = [&](std::size_t v) {
+    for (int shift = 0; shift < 32; shift += 8) head += static_cast<char>((v >> shift) & 0xff);
   };
-  u16(lines.size());
+  u32(lines.size());
   for (const std::string &l : lines) {
     auto it = index.find(l);
     if (it == index.end()) {
       it = index.emplace(l, static_cast<unsigned>(index.size())).first;
       text += l + "\n";
     }
-    u16(it->second);
+    u32(it->second);
   }
   return head + text;
 }
@@ -27425,8 +27427,9 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
        << " (param %1 \"ret\" (ptr (struct \"MV\"))) (param %2 \"argv\" (ptr (struct \"MV\")))"
        << " (param %3 \"blk\" (ptr (struct \"MV\"))) (param %4 \"argc\" long))\n";
     // Program method numbers stay below MRBBC_NATIVE_ID_BASE (mrbrt.h); a native gem's method ids start there.
-    if (static_cast<std::size_t>(method_end(sh)) > 16384)
-      throw Refused("refused: the program has more than 16384 methods, the first native method id (mrbrt.h)");
+    if (method_end(sh) > kNativeIdBase)
+      throw Refused("refused: the program has more than " + std::to_string(kNativeIdBase) +
+                    " methods, the first native method id (mrbrt.h)");
     // the branches split the numbers in halves (a call costs log2 of the methods' count of tests: send of a name known at run
     // time and a Method's call take this path); a number outside them is a native method's
     if (sh.user_call_kw) {
