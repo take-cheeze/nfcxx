@@ -339,6 +339,7 @@ int regex_groups(const RegexProg* p);  // with group 0
 const std::vector<std::pair<std::u16string, int>>& regex_names(const RegexProg* p);
 // A match starting exactly at AT: CAPS gets each group's start and end (-1: it did not take part).
 bool regex_match(const RegexProg* p, const std::u16string& s, std::size_t at, std::vector<int>& caps);
+bool regex_search(const RegexProg* p, const std::u16string& s, std::size_t from, bool sticky, std::vector<int>& caps);
 
 struct ArrayBufferObj : Object {
   std::vector<std::uint8_t> bytes;
@@ -500,6 +501,10 @@ struct StateImpl {
   Object* new_object() { return new_object(object_proto); }
   Array* new_array(std::size_t n = 0);
   Str* new_rope(Str* a, Str* b);  // a + b, joined when read
+  std::unordered_map<std::u16string, RegexProg*> regex_cache;
+  RegexProg* regex_cached(const std::u16string& pattern, const std::u16string& flags, std::string& err);
+  void regex_cache_clear();
+  std::vector<std::pair<Str*, GcObj*>> rx_orig;  // see PRISTINE (nfcast_js_regex.cpp)
   Function* new_function(std::uint8_t kind);
   Function* new_native(const char* name, NativeFn fn, int length, void* data = nullptr);
   Function* new_closure(FuncProto* p);

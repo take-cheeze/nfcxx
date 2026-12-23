@@ -510,6 +510,35 @@ bool StateImpl::instance_of(Value v, Value ctor, bool& out, bool ordinary) {
 
 namespace {
 
+// FAST_GET: a named property read off ordinary objects without the general lookup. 1 found (OUT), 0 absent along the
+// whole chain, -1 when something on the way needs the general path (a proxy, an accessor, a lazily made property).
+inline int fast_get(StateImpl& I, Object* o, GcObj* atom, Value& out) {
+  if (atom == I.a_length) {
+    if (o->cls != C_ARRAY) return -1;
+    out = Value::number(static_cast<double>(static_cast<Array*>(o)->elems.size()));
+    return 1;
+  }
+  for (; o; o = o->proto) {
+    if (o->is_proxy || (o->cls == C_FUNCTION && !static_cast<Function*>(o)->materialized)) return -1;
+    Prop* found = nullptr;
+    if (o->props.size() > 8) {
+      found = I.find_own(o, atom);
+    } else {
+      for (Prop& p : o->props)
+        if (p.key == atom) {
+          found = &p;
+          break;
+        }
+    }
+    if (found) {
+      if (found->flags & P_ACCESSOR) return -1;
+      out = found->v;
+      return 1;
+    }
+  }
+  return 0;
+}
+
 // The slow paths of the operators: operands at sp[-2] and sp[-1], the result replaces them.
 bool add_slow(StateImpl& I) {
   Value a, b;
@@ -807,8 +836,15 @@ reload:
       }
       case OP_GET_GLOBAL: {
         Str* name = as_str(code->consts[in.a]);
+        // GLOBAL_CACHE: b remembers where the global's property was, checked by its key (properties move on a delete)
+        std::size_t at = static_cast<std::size_t>(in.b) - 1;
+        if (at < global->props.size() && global->props[at].key == name && !(global->props[at].flags & P_ACCESSOR)) {
+          *sp++ = global->props[at].v;
+          break;
+        }
         Prop* p = find_own(global, name);
         if (p && !(p->flags & P_ACCESSOR)) {
+          const_cast<Ins*>(pc - 1)->b = static_cast<int>(p - global->props.data()) + 1;
           *sp++ = p->v;
           break;
         }
@@ -821,7 +857,9 @@ reload:
       }
       case OP_SET_GLOBAL: {
         Str* name = as_str(code->consts[in.a]);
-        Prop* p = find_own(global, name);
+        std::size_t at = static_cast<std::size_t>(in.b) - 1;  // GLOBAL_CACHE
+        Prop* p = at < global->props.size() && global->props[at].key == name ? &global->props[at] : find_own(global, name);
+        if (p) const_cast<Ins*>(pc - 1)->b = static_cast<int>(p - global->props.data()) + 1;
         if (p && !(p->flags & P_ACCESSOR)) {
           if (p->flags & P_WRITABLE) p->v = sp[-1];
           else if (code->strict) {
@@ -853,6 +891,16 @@ reload:
       // ---- properties ----
       case OP_GET_PROP: {
         Value b = sp[-1], out, getter;
+        if (b.t == T_OBJ) {
+          int fast = fast_get(*this, as_obj(b), code->consts[in.a].p, out);
+          if (fast >= 0) {
+            sp[-1] = fast ? out : Value();
+            break;
+          }
+        } else if (b.t == T_STR && code->consts[in.a].p == a_length) {
+          sp[-1] = Value::number(static_cast<double>(as_str(b)->s.size()));
+          break;
+        }
         int r = get_prop(b, key_atom(as_str(code->consts[in.a])), out, &getter);
         CHECK(r >= 0);
         if (r == 2) {
@@ -904,6 +952,21 @@ reload:
       }
       case OP_SET_PROP: {
         Value b = sp[-2], v = sp[-1], setter;
+        if (b.t == T_OBJ && as_obj(b)->cls == C_OBJECT && !as_obj(b)->is_proxy && as_obj(b)->props.size() <= 8) {
+          // an ordinary object's own writable data property: stored in place
+          Prop* own = nullptr;
+          for (Prop& p : as_obj(b)->props)
+            if (p.key == code->consts[in.a].p) {
+              own = &p;
+              break;
+            }
+          if (own && (own->flags & (P_ACCESSOR | P_WRITABLE)) == P_WRITABLE) {
+            own->v = v;
+            sp[-2] = v;
+            sp--;
+            break;
+          }
+        }
         strict_put = code->strict;
         int r = put_prop(b, key_atom(as_str(code->consts[in.a])), v, &setter);
         CHECK(r >= 0);
@@ -952,6 +1015,12 @@ reload:
       }
       case OP_GET_METHOD: {
         Value b = sp[-1], out;
+        int fast = b.t == T_OBJ ? fast_get(*this, as_obj(b), code->consts[in.a].p, out) : -1;
+        if (fast >= 0) {
+          sp[-1] = fast ? out : Value();
+          *sp++ = b;
+          break;
+        }
         CHECK(get_prop(b, key_atom(as_str(code->consts[in.a])), out) >= 0);
         sp[-1] = out;
         *sp++ = b;
@@ -1115,8 +1184,8 @@ reload:
       case OP_MOD:
         if (sp[-2].t == T_NUM && sp[-1].t == T_NUM) {
           double x = sp[-2].n, y = sp[-1].n;
-          // two non-negative integers that fit: the machine's remainder (fmod is a library call)
-          if (x >= 0 && y > 0 && x <= 4294967295.0 && y <= 4294967295.0 && x == static_cast<std::uint32_t>(x) && y == static_cast<std::uint32_t>(y))
+          // two non-negative integers that fit (and not -0, whose remainder is -0): the machine's remainder
+          if (!std::signbit(x) && y > 0 && x <= 4294967295.0 && y <= 4294967295.0 && x == static_cast<std::uint32_t>(x) && y == static_cast<std::uint32_t>(y))
             sp[-2].n = static_cast<double>(static_cast<std::uint32_t>(x) % static_cast<std::uint32_t>(y));
           else sp[-2].n = std::fmod(x, y);
           sp--;
@@ -2129,6 +2198,7 @@ State::~State() {
     I->free_obj(o);
     o = next;
   }
+  I->regex_cache_clear();
   delete[] I->stack;
   delete[] I->frames;
   delete I;

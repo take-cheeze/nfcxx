@@ -1544,7 +1544,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   }
   Object.defineProperty(Promise.prototype, Symbol.toStringTag, { value: 'Promise', configurable: true });
   // ---- RegExp: the methods over RegExp.prototype.exec, as the specification words them ----
-  var RP = RegExp.prototype, SP = String.prototype, builtinExec = RP.exec;
+  var RP = RegExp.prototype, SP = String.prototype, builtinExec = RP.exec, rxFastFlags = G.rxFlags, rxExecAll = G.rxExecAll;
   function advance(s, i, unicode) {
     if (!unicode || i + 1 >= s.length) return i + 1;
     var c = s.charCodeAt(i);
@@ -1552,7 +1552,8 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     var d = s.charCodeAt(i + 1);
     return d >= 0xDC00 && d <= 0xDFFF ? i + 2 : i + 1;
   }
-  function regExpExec(R, S) {
+  function regExpExec(R, S, pristine) {
+    if (pristine) return builtinExec.call(R, S);
     var exec = R.exec;
     if (typeof exec === 'function') {
       var r = exec.call(R, S);
@@ -1568,6 +1569,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     return m !== undefined ? !!m : G.isRegExpObject(x);
   }
   function getSubstitution(matched, str, position, captures, named, replacement) {
+    if (replacement.indexOf('$') < 0) return replacement;
     var r = '', m = captures.length, tail = position + matched.length;
     for (var i = 0; i < replacement.length; i++) {
       var c = replacement[i];
@@ -1608,12 +1610,14 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   } }.flags });
   var rxMethods = {
     match(string) {
-      var rx = rxThis(this, '@@match'), S = String(string), flags = String(rx.flags);
-      if (flags.indexOf('g') < 0) return regExpExec(rx, S);
+      // PRISTINE (nfcast_js_regex.cpp): the flags without running their getters, exec without looking it up
+      var rx = rxThis(this, '@@match'), S = String(string), fast = rxFastFlags(rx), pristine = fast !== undefined, flags = pristine ? fast : String(rx.flags);
+      if (flags.indexOf('g') < 0) return regExpExec(rx, S, pristine);
+      if (pristine) { var all = rxExecAll(rx, S, 2); return all.length ? all : null; }
       var full = flags.indexOf('u') >= 0 || flags.indexOf('v') >= 0, A = [], n = 0;
       rx.lastIndex = 0;
       for (;;) {
-        var r = regExpExec(rx, S);
+        var r = regExpExec(rx, S, pristine);
         if (r === null) return n === 0 ? null : A;
         var m = String(r[0]);
         A[n++] = m;
@@ -1623,20 +1627,30 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     replace(string, replaceValue) {
       var rx = rxThis(this, '@@replace'), S = String(string), functional = typeof replaceValue === 'function';
       if (!functional) replaceValue = String(replaceValue);
-      var flags = String(rx.flags), global = flags.indexOf('g') >= 0, full = false, results = [], r;
-      if (global) { full = flags.indexOf('u') >= 0 || flags.indexOf('v') >= 0; rx.lastIndex = 0; }
-      for (;;) {
-        r = regExpExec(rx, S);
-        if (r === null) break;
-        results.push(r);
-        if (!global) break;
-        if (String(r[0]) === '') rx.lastIndex = advance(S, toLen(rx.lastIndex), full);
+      var fast = rxFastFlags(rx), pristine = fast !== undefined;
+      var flags = pristine ? fast : String(rx.flags), global = flags.indexOf('g') >= 0, full = false, results = [], r;
+      if (pristine) results = rxExecAll(rx, S, global ? 1 : 0);
+      else {
+        if (global) { full = flags.indexOf('u') >= 0 || flags.indexOf('v') >= 0; rx.lastIndex = 0; }
+        for (;;) {
+          r = regExpExec(rx, S);
+          if (r === null) break;
+          results.push(r);
+          if (!global) break;
+          if (String(r[0]) === '') rx.lastIndex = advance(S, toLen(rx.lastIndex), full);
+        }
       }
       var acc = [], next = 0;  // the pieces, joined once: appending to a string would copy it for every match
       for (var k = 0; k < results.length; k++) {
         r = results[k];
-        var n = toLen(r.length), matched = String(r[0]), pos = Math.max(Math.min(toInt(r.index), S.length), 0), caps = [];
-        for (var j = 1; j < n; j++) { var c = r[j]; caps.push(c === undefined ? c : String(c)); }
+        var n, matched, pos, caps;
+        if (pristine) {  // the built-in exec's own arrays: nothing in them to convert
+          n = r.length; matched = r[0]; pos = r.index; caps = [];
+          for (var j = 1; j < n; j++) caps[j - 1] = r[j];
+        } else {
+          n = toLen(r.length); matched = String(r[0]); pos = Math.max(Math.min(toInt(r.index), S.length), 0); caps = [];
+          for (var j = 1; j < n; j++) { var c = r[j]; caps.push(c === undefined ? c : String(c)); }
+        }
         var named = r.groups, rep;
         if (functional) {
           var args = [matched].concat(caps, pos, S);
@@ -1713,6 +1727,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   def(RP, Symbol.search, rxMethods.search);
   def(RP, Symbol.split, rxMethods.split);
   def(RP, Symbol.matchAll, rxMethods.matchAll);
+  G.rxSeal();
   function strThis(x, name) { if (x === undefined || x === null) throw new TypeError('String.prototype.' + name + ' called on null or undefined'); return x; }
   var nativeReplace = SP.replace, nativeReplaceAll = SP.replaceAll, nativeSplit = SP.split;
   function viaSymbol(sym, fallbackFlags) {
