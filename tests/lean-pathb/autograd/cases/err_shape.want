@@ -1,2 +1,2 @@
-onnx_autograd: refused: an operand's shape does not fit its node
+onnx_autograd: refused: the shapes of the two operands do not broadcast
 exit 1

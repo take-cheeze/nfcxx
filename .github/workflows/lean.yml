@@ -1,0 +1,68 @@
+name: lean
+
+# The Lean side of nfcxx (lean/, docs/notes/lean-pathb.md): lake checks the proofs and builds the tools with Lean's own
+# compiler; the Lean front end (lean/LeanPathB, tools/lean) compiles the same sources through Path B IR,
+# scripts/pathb-qbe-emit.rb and QBE; and the suites compare the two. Every suite skips (exit 77, or a SKIP line) when
+# lean or lake is missing, so nothing ran them until this workflow installed the toolchain.
+# It needs elan (the toolchain is pinned in lean/lean-toolchain), QBE and Ruby, not EDG.
+on:
+  pull_request:
+    paths:
+      - "lean/**"
+      - "tools/lean/**"
+      - "tests/lean/**"
+      - "tests/lean-pathb/**"
+      - "scripts/lean-pathb-run.sh"
+      - "scripts/pathb-qbe-emit.rb"
+      - ".github/workflows/lean.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Submodule (QBE)
+        run: git submodule update --init --depth 1 3rd/qbe
+
+      - name: Install Ruby
+        run: |
+          sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || true
+          sudo apt-get install -y --no-install-recommends ruby
+
+      - name: Install Lean (elan, the toolchain of lean/lean-toolchain)
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o elan-init.sh
+          sh elan-init.sh -y --default-toolchain "$(cat lean/lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Build QBE
+        run: scripts/setup-qbe.sh
+
+      - name: Proofs and tools (lake)
+        working-directory: lean
+        run: lake build NfcxxIR LeanPathB Autograd nfcxx_ir onnx_autograd
+
+      - name: The IR checker on the goldens
+        run: bash tests/lean/run.sh
+
+      - name: Hand-written dumps through the lowering
+        run: bash tests/lean-pathb/lower/run.sh
+
+      - name: Proof-carrying programs
+        run: bash tests/lean-pathb/proofs/run.sh
+
+      - name: The checker compiled by nfcxx against the lake build
+        run: bash tests/lean-pathb/selfhost/run.sh
+
+      - name: The proved autograd as a program and as a library
+        run: bash tests/lean-pathb/autograd/run.sh

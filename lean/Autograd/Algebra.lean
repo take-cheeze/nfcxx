@@ -55,6 +55,9 @@ theorem radd_add_add_comm (a b c d : R) : (a + b) + (c + d) = (a + c) + (b + d) 
 theorem radd_right_comm (a b c : R) : a + b + c = a + c + b := by
   rw [radd_assoc, radd_comm b c, ← radd_assoc]
 
+theorem rmul_left_comm (a b c : R) : a * (b * c) = b * (a * c) := by
+  rw [← rmul_assoc, rmul_comm a b, rmul_assoc]
+
 theorem rneg_add_self (a : R) : -a + a = 0 := by rw [radd_comm, radd_neg]
 
 /-- `a + b = a` leaves `b = 0`. -/
@@ -286,5 +289,162 @@ theorem dot_transpose (m n : Nat) (g x : T R) :
     dot [n, m] g (ttranspose x) = dot [m, n] (ttranspose g) x := by
   simp only [dot, sumOver, ttranspose]
   rw [sum_swap]
+
+/-- The quotient rule's adjoint: `g * ((da + -(y * db)) * r) = (g * r) * da + -((g * r) * y) * db`. -/
+theorem dot_div (s : Shape) (g da db y r : T R) :
+    dot s g (tmul (tadd da (tneg (tmul y db))) r)
+      = dot s (tmul g r) da + dot s (tneg (tmul (tmul g r) y)) db := by
+  have e1 : dot s g (tmul (tadd da (tneg (tmul y db))) r)
+      = dot s g (tadd (tmul da r) (tmul (tneg (tmul y db)) r)) :=
+    dot_congr s (fun ix => by simp only [tmul, tadd, tneg]; rw [radd_mul])
+  have e3 : dot s g (tmul (tneg (tmul y db)) r) = dot s (tneg (tmul (tmul g r) y)) db :=
+    dot_congr s (fun ix => by
+      simp only [tmul, tneg]
+      rw [rneg_mul, rmul_neg, rneg_mul]
+      congr 1
+      rw [rmul_comm (y ix * db ix) (r ix), ← rmul_assoc, ← rmul_assoc])
+  rw [e1, dot_add_right, dot_mul_right, e3]
+
+/-- `g * (-(y * y) * d) = -(g * (y * y)) * d`. -/
+theorem dot_recip (s : Shape) (g y d : T R) :
+    dot s g (tmul (tneg (tmul y y)) d) = dot s (tneg (tmul g (tmul y y))) d :=
+  dot_congr s (fun ix => by simp only [tmul, tneg]; rw [rneg_mul, rmul_neg, rneg_mul, ← rmul_assoc])
+
+theorem dot_comm (s : Shape) (a b : T R) : dot s a b = dot s b a :=
+  dot_congr s (fun ix => rmul_comm _ _)
+
+theorem sum_one (f : Nat → R) : sum 1 f = f 0 := by
+  show (0 : R) + f 0 = f 0
+  exact rzero_add _
+
+/-- A sum over a shape and a finite sum commute. -/
+theorem sumOver_sum_swap (s : Shape) (n : Nat) (F : Nat → Idx → R) :
+    sumOver s (fun ix => sum n (fun i => F i ix)) = sum n (fun i => sumOver s (F i)) := by
+  induction s generalizing F with
+  | nil => rfl
+  | cons d ds ih =>
+    simp only [sumOver]
+    have e : (fun j => sumOver ds (fun ix => sum n (fun i => F i (j :: ix))))
+        = (fun j => sum n (fun i => sumOver ds (fun ix => F i (j :: ix)))) := by
+      funext j
+      exact ih (fun i ix => F i (j :: ix))
+    rw [e, sum_swap]
+
+/-! ## Broadcasting and its adjoint
+
+`texpand pre sa a` broadcasts a tensor of shape `sa` to the shape `pre ++ t`, the way ONNX and numpy do: the leading
+axes `pre` are new, and an axis of `sa` of size 1 is repeated along the matching axis of `t`. `tsumTo pre sa t g` goes
+the other way: it sums a tensor of shape `pre ++ t` over the new axes and over the repeated ones. Each is the adjoint
+of the other (`dot_expand`, `dot_sumTo`).
+-/
+
+/-- Whether a shape `sa` broadcasts to a shape `t` of the same rank: each axis is equal or has size 1. -/
+def bokA : Shape → Shape → Bool
+  | [], [] => true
+  | d :: ds, e :: es => (decide (d = e) || decide (d = 1)) && bokA ds es
+  | _, _ => false
+
+/-- The index of the source that index `ix` of the broadcast reads (same rank). -/
+def bproj : Shape → Idx → Idx
+  | d :: ds, i :: ix => (if d = 1 then 0 else i) :: bproj ds ix
+  | _, _ => []
+
+def texpandA (sa : Shape) (a : T R) : T R := fun ix => a (bproj sa ix)
+
+/-- Sum a tensor of shape `t` down to the shape `sa` of the same rank: over each axis where `sa` has size 1. -/
+def tredA : Shape → Shape → T R → T R
+  | d :: ds, e :: es, g => fun jx =>
+    match jx with
+    | j :: jx' =>
+      if d = 1 then sum e (fun i => tredA ds es (fun ix => g (i :: ix)) jx')
+      else tredA ds es (fun ix => g (j :: ix)) jx'
+    | [] => 0
+  | _, _, g => fun _ => g []
+
+def texpand (pre sa : Shape) (a : T R) : T R := fun ix => texpandA sa a (ix.drop pre.length)
+
+def tsumTo (pre sa t : Shape) (g : T R) : T R :=
+  tredA sa t (fun jx => sumOver pre (fun px => g (px ++ jx)))
+
+theorem dot_expandA (sa t : Shape) (h : bokA sa t = true) (g x : T R) :
+    dot t g (texpandA sa x) = dot sa (tredA sa t g) x := by
+  induction sa generalizing t g x with
+  | nil =>
+    cases t with
+    | nil => rfl
+    | cons e es => simp [bokA] at h
+  | cons d ds ih =>
+    cases t with
+    | nil => simp [bokA] at h
+    | cons e es =>
+      simp only [bokA, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h
+      obtain ⟨hde, hrest⟩ := h
+      by_cases hd : d = 1
+      · -- The axis is repeated: the adjoint sums over it.
+        have hl : dot (e :: es) g (texpandA (d :: ds) x)
+            = sum e (fun i => dot es (fun ix => g (i :: ix)) (texpandA ds (fun jx => x (0 :: jx)))) := by
+          simp only [dot, sumOver, texpandA, bproj, if_pos hd]
+        have hr : dot (d :: ds) (tredA (d :: ds) (e :: es) g) x
+            = sum e (fun i => dot ds (tredA ds es (fun ix => g (i :: ix))) (fun jx => x (0 :: jx))) := by
+          subst hd
+          simp only [dot, sumOver, tredA, if_true]
+          rw [sum_one, ← sumOver_sum_swap]
+          congr 1
+          funext jx
+          rw [sum_mul]
+        rw [hl, hr]
+        apply sum_congr
+        intro i _
+        exact ih es hrest _ _
+      · -- The axis is kept: `d = e`.
+        have hde' : d = e := by
+          cases hde with
+          | inl h1 => exact h1
+          | inr h1 => exact absurd h1 hd
+        subst hde'
+        have hl : dot (d :: es) g (texpandA (d :: ds) x)
+            = sum d (fun i => dot es (fun ix => g (i :: ix)) (texpandA ds (fun jx => x (i :: jx)))) := by
+          simp only [dot, sumOver, texpandA, bproj, if_neg hd]
+        have hr : dot (d :: ds) (tredA (d :: ds) (d :: es) g) x
+            = sum d (fun i => dot ds (tredA ds es (fun ix => g (i :: ix))) (fun jx => x (i :: jx))) := by
+          simp only [dot, sumOver, tredA, if_neg hd]
+        rw [hl, hr]
+        apply sum_congr
+        intro i _
+        exact ih es hrest _ _
+
+/-- A tensor that ignores the leading axes `pre` pairs with the sum over them. -/
+theorem dot_prefix (pre t : Shape) (g y : T R) :
+    dot (pre ++ t) g (fun ix => y (ix.drop pre.length))
+      = dot t (fun jx => sumOver pre (fun px => g (px ++ jx))) y := by
+  induction pre generalizing g with
+  | nil => rfl
+  | cons p ps ih =>
+    have hl : dot ((p :: ps) ++ t) g (fun ix => y (ix.drop (p :: ps).length))
+        = sum p (fun i => dot (ps ++ t) (fun ix => g (i :: ix)) (fun ix => y (ix.drop ps.length))) := by
+      simp only [dot, List.cons_append, sumOver, List.length_cons, List.drop_succ_cons]
+      rfl
+    have hr : dot t (fun jx => sumOver (p :: ps) (fun px => g (px ++ jx))) y
+        = sum p (fun i => dot t (fun jx => sumOver ps (fun px => g (i :: (px ++ jx)))) y) := by
+      simp only [dot, sumOver, List.cons_append]
+      rw [← sumOver_sum_swap]
+      congr 1
+      funext jx
+      rw [sum_mul]
+    rw [hl, hr]
+    apply sum_congr
+    intro i _
+    exact ih _
+
+/-- The adjoint of broadcasting is summing over the broadcast axes. -/
+theorem dot_expand (pre sa t : Shape) (h : bokA sa t = true) (g x : T R) :
+    dot (pre ++ t) g (texpand pre sa x) = dot sa (tsumTo pre sa t g) x := by
+  unfold texpand tsumTo
+  rw [dot_prefix pre t g (texpandA sa x), dot_expandA sa t h]
+
+/-- The adjoint of summing over the broadcast axes is broadcasting. -/
+theorem dot_sumTo (pre sa t : Shape) (h : bokA sa t = true) (g x : T R) :
+    dot sa g (tsumTo pre sa t x) = dot (pre ++ t) (texpand pre sa g) x := by
+  rw [dot_comm, ← dot_expand pre sa t h, dot_comm]
 
 end Nfcxx.Autograd

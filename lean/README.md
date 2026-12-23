@@ -61,21 +61,28 @@ same kind (ONNX nodes), and a proof that the emitted gradient is right. The func
 copied out of the proof into another language.
 
 - `Autograd/Algebra.lean`: a commutative ring by its axioms (no Mathlib), finite sums, tensors as functions of a
-  multi-index, the inner product over a shape, and the adjoint identities of the matrix product and the transpose.
-- `Autograd/Graph.lean`: the instructions (`Add`, `Sub`, `Mul`, `Neg`, `Identity`, `Exp`, `Tanh`, `Sigmoid`, `Relu`,
-  `Sign`, a tensor of ones, `MatMul` and `Transpose` of matrices), their values (`evalOp`), their tangents (`tanOp`:
-  the table of derivatives, which is the specification), the shape check (`wfProg`) and `backward`.
+  multi-index, the inner product over a shape, and the adjoint identities: of the matrix product and the transpose,
+  and of broadcasting (`texpand`) against summing over the broadcast axes (`tsumTo`), for any rank.
+- `Autograd/Graph.lean`: the instructions, their values (`evalOp`), their tangents (`tanOp`: the table of
+  derivatives, which is the specification), the shape check (`wfProg`) and `backward`. The instructions are `Add`,
+  `Sub`, `Mul`, `Div`, `Neg`, `Identity`, `Exp`, `Tanh`, `Sigmoid`, `Relu`, `Sign`, `Reciprocal`, `Sqrt`, `Log`, a
+  tensor of ones, `MatMul` and `Transpose` of matrices, `expand` (ONNX `Expand`) and `sumTo` (`ReduceSum` over
+  leading axes and, keeping the axis, over axes of size 1 in the target).
 - `Autograd/Correct.lean`: `backward_correct`. For a program that passes `wfProg`, any input values, any seed `g` and
   any input tangents `d`, the sum over the inputs of `⟨grad j, d j⟩` equals `⟨g, tangent of the output along d⟩`: the
   gradients are the transpose of the derivative. It holds in every commutative ring, for every choice of the
-  transcendental functions, for programs of any length and tensors of any size, and depends on `propext` and
-  `Quot.sound` only.
-- `Autograd/Text.lean`, `AutogradMain.lean`: the text format and `onnx_autograd FILE`.
+  transcendental functions (`recip` among them: division is `a * recip b`), for programs of any length and tensors
+  of any size, and depends on `propext` and `Quot.sound` only.
+- `Autograd/Text.lean`, `AutogradMain.lean`: the text format and `onnx_autograd FILE`. The text layer rewrites three
+  things into the instructions above before `backward` sees them: an operand of `Add`/`Sub`/`Mul`/`Div` that has to
+  broadcast gets an `expand` of its own; `Gemm` (`alpha = beta = 1`) becomes transposes, a `MatMul` and an `Add`; and
+  `SumTo:` / `Expand:` carry their target shape. A value the rewriting added and the gradient reads is printed as a
+  node of its own.
 
-What the theorem does not cover: the text layer (names in, lines out); that `evalOp` is what an ONNX runtime computes
-for these operators; floating point (the proof is over a ring); and the derivative table itself, which is the
-definition of "derivative" here (`relu' = sign ∘ relu`, so 0 at the kink). Operands of an elementwise instruction must
-have the same shape: there is no broadcasting yet, and a program that needs it is refused by `wfProg`.
+What the theorem does not cover: the text layer (names in, lines out, and the rewriting above); that `evalOp` is what
+an ONNX runtime computes for these operators; floating point (the proof is over a ring); and the derivative table
+itself, which is the definition of "derivative" here (`relu' = sign ∘ relu`, so 0 at the kink). Not there yet:
+`Softmax`, `ReduceMean` and the normalizations (they need constants), `Conv`, pooling, and `MatMul` of rank above 2.
 
     cd lean && lake build Autograd onnx_autograd      # checks the proofs
     .lake/build/bin/onnx_autograd ../tests/lean-pathb/autograd/cases/mlp.txt
