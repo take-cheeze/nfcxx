@@ -12630,7 +12630,8 @@ static void expand_replacement(Buf *b, const MStr *rp, const char *s, const Onig
   }
 }
 
-/* sub (global 0) and gsub (global 1) of the String recv with pat and the String repl. A sub with no match is recv itself. */
+static void str_sub_core(MV *dst, const MV *recv, const MV *pat, const MV *repl, const MV *blk, int global, int bang);
+/* sub (global 0) and gsub (global 1) of the String recv with pat and the String (or Hash) repl. A sub with no match is recv itself. */
 void mrbbc_str_sub(MV *dst, const MV *recv, const MV *pat, const MV *repl, int global) {
   MV keep = nil_value(), out;
   const MV *rxv;
@@ -12639,6 +12640,10 @@ void mrbbc_str_sub(MV *dst, const MV *recv, const MV *pat, const MV *repl, int g
   long last = 0, len, at;
   int mark, matched = 0;
   if (tag_of(recv) != MRBBC_STR) no_method(global ? "gsub" : "sub", recv);
+  if (tag_of(repl) == MRBBC_HASH) {
+    str_sub_core(dst, recv, pat, repl, NULL, global, 0);
+    return;
+  }
   if (tag_of(repl) != MRBBC_STR) mrbbc_raise("NotImplementedError", "a sub or gsub replacement that is not a String is not lowered yet");
   mark = gc_protect(&keep);
   rxv = pattern_regexp(pat, &keep);
@@ -21732,8 +21737,9 @@ void mrbbc_instance_method(MV *dst, const MV *cls, const MV *name, int pub) {
   d = find_chain(cls_of(cls), key, &where, &mbuf);
   if (d == NULL && cls_of(cls)->is_module) d = find_in_module(cls_of(cls), key, &mbuf);
   if (d == NULL || d->id < 0 || (pub && d->visibility != 0)) {
-    if (d == NULL && cls_of(cls) == kernel_mod && object_method_name(key) && !pub) {
-      /* ::Kernel.instance_method(:respond_to?) (delegate.rb's): the builtin by its name, run on the receiver bind_call gives
+    if (d == NULL && !pub && ((cls_of(cls) == kernel_mod && object_method_name(key)) ||
+                              (strcmp(key, "initialize") == 0 && !cls_of(cls)->anon && strcmp(cls_of(cls)->name, "Data") == 0))) {
+      /* ::Kernel.instance_method(:respond_to?) (delegate.rb's) and Data.instance_method(:initialize) (psych's): the builtin by its name, run on the receiver bind_call gives
        * (the ALIAS_BUILTIN number of the name, as `alias_method :new, :old` of a builtin has) */
       memset(&mbuf, 0, sizeof mbuf);
       mbuf.id = alias_builtin_id(key);
@@ -34568,8 +34574,8 @@ void mrbbc_match_global(MV *dst, int which) {
   rc_fput(dst, k > 0 ? match_group(&last_match_v, k) : nil_value());
 }
 
-/* sub, gsub, sub! and gsub! of the String recv with pat and a block (blk), or (blk NULL) sub! and gsub! with the String repl.
- * The block gets each matched String, with $~ set to its match; its value's to_s replaces the match. The bang forms change
+/* sub, gsub, sub! and gsub! of the String recv with pat and a block (blk), or (blk NULL) with a Hash repl (each match is
+ * replaced by the to_s of repl[match]), or sub! and gsub! with the String repl. The block gets each matched String, with $~ set to its match; its value's to_s replaces the match. The bang forms change
  * recv in place and give nil when nothing matched. The subject is a copy of recv, so a block that changes recv does not move
  * the search. A block that unwinds (break, a nonlocal return, an exception) stops the method; dst is not written then. */
 static void str_sub_core(MV *dst, const MV *recv, const MV *pat, const MV *repl, const MV *blk, int global, int bang) {
@@ -34581,7 +34587,8 @@ static void str_sub_core(MV *dst, const MV *recv, const MV *pat, const MV *repl,
   long last = 0, len;
   int matched = 0, stop = 0;
   unsigned char enc = str_of(recv)->enc;
-  if (blk == NULL && tag_of(repl) != MRBBC_STR)
+  const int by_hash = blk == NULL && tag_of(repl) == MRBBC_HASH;
+  if (blk == NULL && !by_hash && tag_of(repl) != MRBBC_STR)
     mrbbc_raise("NotImplementedError", "a sub! or gsub! replacement that is not a String is not lowered yet");
   if (blk != NULL && tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "sub or gsub with a block of this kind is not lowered yet");
   mrbbc_gc_enter(&frame, roots, 9);
@@ -34605,6 +34612,13 @@ static void str_sub_core(MV *dst, const MV *recv, const MV *pat, const MV *repl,
       set_last_match(&roots[8]);
       rc_fput(&roots[5], new_str_enc(enc, str_of(&roots[1])->p + beg, end - beg));
       mrbbc_yield(&roots[6], &roots[3], &roots[4], 1);
+      if (mrbbc_unwinding()) { stop = 1; break; }
+      rc_fput(&roots[6], to_s_string(&roots[6]));
+      if (mrbbc_unwinding()) { stop = 1; break; }
+      buf_put(&b, str_of(&roots[6])->p, (size_t)str_of(&roots[6])->len);
+    } else if (by_hash) {
+      rc_fput(&roots[5], new_str_enc(enc, str_of(&roots[1])->p + beg, end - beg));
+      mrbbc_getidx(&roots[6], &roots[7], &roots[5]);
       if (mrbbc_unwinding()) { stop = 1; break; }
       rc_fput(&roots[6], to_s_string(&roots[6]));
       if (mrbbc_unwinding()) { stop = 1; break; }
@@ -37724,9 +37738,14 @@ void mrbbc_require(MV *dst, const MV *feature) {
  * block of that class (scripts/mrbbc-eval-units.rb makes it from the strings a boot evaluated). The call's value is the lambda's.
  * instance_eval of a class has the key "s:Name"; an anonymous class's key is "#<anon:N>" and its lambda gets the class. */
 /* (the units' key of an anonymous class: the order it was made in, which a boot repeats) */
-static void eval_unit_key(char *out, size_t n, const MClass *c, int singleton) {
-  if (c->anon) snprintf(out, n, "%s#<anon:%ld>", singleton ? "s:" : "", cls_xr(c)->anon_id);
-  else snprintf(out, n, "%s%s", singleton ? "s:" : "", c->name);
+static char *eval_unit_key(const MClass *c, int singleton) {
+  const char *pre = singleton ? "s:" : "";
+  const size_t n = (c->anon ? 0 : strlen(c->name)) + 40;
+  char *out = malloc(n);
+  if (out == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  if (c->anon) snprintf(out, n, "%s#<anon:%ld>", pre, cls_xr(c)->anon_id);
+  else snprintf(out, n, "%s%s", pre, c->name);
+  return out;
 }
 
 /* MRBBC_EVAL_RECORD=FILE (scripts/mrbbc-eval-units.rb discover --interp): a string without a unit is not an error but a line of FILE,
@@ -37749,7 +37768,7 @@ static void eval_record(const char *file, const char *kind, const MClass *c, con
 }
 
 void mrbbc_eval_string(MV *dst, const MV *recv, const char *name, const MV *src) {
-  char msg[200];
+  char msg[400];
   const int is_instance = strcmp(name, "instance_eval") == 0;
   MV owner;
   /* class_eval and module_eval of the singleton class of a class (`class << self; delegate :x, to: :y; end`): the string defines
@@ -37767,18 +37786,20 @@ void mrbbc_eval_string(MV *dst, const MV *recv, const char *name, const MV *src)
   if (tag_of(recv) == MRBBC_CLS && strcmp(name, "eval") != 0) {
     MV roots[5], units = nil_value();
     MrbbcGCFrame frame;
-    char kbuf[64];
-    const char *cname;
+    char *cname;
     size_t cn;
     long idx;
-    eval_unit_key(kbuf, sizeof kbuf, cls_of(recv), is_instance);
-    cname = kbuf;
+    cname = eval_unit_key(cls_of(recv), is_instance);
     cn = strlen(cname);
+    snprintf(msg, sizeof msg, "%s of a String is not supported: a closed world has no eval (no compiled unit of this source for %.250s)", name, cname);
     if (const_lookup(&units, object_cls(), "MRBBC_EVAL_UNITS") && tag_of(&units) == MRBBC_HASH) {
       char *keybuf = malloc(cn + 1 + (size_t)str_of(src)->len);
+      if (keybuf == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
       memcpy(keybuf, cname, cn);
       keybuf[cn] = '\0';
       memcpy(keybuf + cn + 1, str_of(src)->p, (size_t)str_of(src)->len);
+      free(cname);
+      cname = NULL;
       mrbbc_gc_enter(&frame, roots, 5);
       rc_fput(&roots[0], units);
       rc_fput(&roots[4], *recv);
@@ -37796,15 +37817,13 @@ void mrbbc_eval_string(MV *dst, const MV *recv, const char *name, const MV *src)
       }
       mrbbc_gc_leave(&frame);
     }
+    free(cname);
     if (getenv("MRBBC_EVAL_RECORD") != NULL) {
       eval_record(getenv("MRBBC_EVAL_RECORD"), name, cls_of(recv), src);
       rc_fput(dst, nil_value());
       return;
     }
-    if (tag_of(&units) == MRBBC_HASH) {
-      snprintf(msg, sizeof msg, "%s of a String is not supported: a closed world has no eval (no compiled unit of this source for %s)", name, cname);
-      mrbbc_raise("NotImplementedError", msg);
-    }
+    if (tag_of(&units) == MRBBC_HASH) mrbbc_raise("NotImplementedError", msg);
   }
   snprintf(msg, sizeof msg, "%s of a String is not supported: a closed world has no eval", name);
   mrbbc_raise("NotImplementedError", msg);

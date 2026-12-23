@@ -154,6 +154,35 @@ def Thread.each_caller_location
   nil
 end
 
+# Thread variables (i18n and concurrent-ruby keep their state in them): one table a thread, which a closed program has one of,
+# shared by its fibers, apart from Thread#[]
+class Thread
+  def thread_variable_get(name)
+    @thread_variables && @thread_variables[thread_variable_name(name)]
+  end
+
+  def thread_variable_set(name, value)
+    (@thread_variables ||= {})[thread_variable_name(name)] = value
+  end
+
+  def thread_variable?(name)
+    !thread_variable_get(name).nil?
+  end
+
+  def thread_variables
+    @thread_variables ? @thread_variables.keys : []
+  end
+
+  private
+
+  def thread_variable_name(name)
+    return name if name.is_a?(Symbol)
+    raise TypeError, "#{name.inspect} is not a symbol nor a string" unless name.is_a?(String)
+
+    name.to_sym
+  end
+end
+
 # TCP client sockets: the part of socket.so (left out of a closed program's sources) that Discourse's clients use (redis-client,
 # net-http, net-imap, net-pop, excon), over the runtime's mrbbc_sock. No servers, no UDP or Unix sockets and no TLS (OpenSSL is
 # a native extension); name resolution blocks without a time limit (resolv_timeout is not kept). A host runtime only.

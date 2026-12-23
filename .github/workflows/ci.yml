@@ -1300,6 +1300,8 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch14.rb
           bundle exec ruby tests/bc2cpp/mrbbc_gem_forms.rb
           bundle exec ruby tests/bc2cpp/mrbbc_eval_units.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_eval_scope.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_prelude.rb
           bundle exec ruby tests/bc2cpp/mrbbc_eval_bake.rb
           bundle exec ruby tests/bc2cpp/mrbbc_rescue.rb
           bundle exec ruby tests/bc2cpp/mrbbc_ensure.rb
