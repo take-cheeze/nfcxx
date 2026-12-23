@@ -2,6 +2,29 @@
 // function is lowered (collect and the *_prepare family: constants, instance variable layouts, direct and static sends,
 // inlined callees) and the emitters they share.
 
+// The call a send instruction makes, as the passes that list a program's declarations read it. A send, __send__ or
+// public_send of a literal name is the call of that name (lower_send_family, after drop_name): its operands are one
+// register up (R[base+1] is the first), and its receiver is not known to be self.
+struct CallShape {
+  std::string name;
+  unsigned base, n, k;
+  bool self_call;
+};
+CallShape call_shape(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
+  const mrb::Insn &in = insns[i];
+  const bool zero = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0;
+  CallShape cs{sym_at(irep, in.args[1], in.pc), in.args[0], zero ? 0 : (in.args[2] & 0x0f), zero ? 0 : (in.args[2] >> 4),
+               in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB};
+  for (std::string lit; (cs.name == "send" || cs.name == "__send__" || cs.name == "public_send") && cs.k == 0 && cs.n >= 1 &&
+                        cs.n != 15 && literal_name(irep, insns, i, cs.base + 1, lit);) {
+    cs.name = lit;
+    --cs.n;
+    ++cs.base;
+    cs.self_call = false;
+  }
+  return cs;
+}
+
 void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool home_prog, const mrb::Irep *method) {
   // what each child is: a method body (TDEF), a block body (BLOCK) or a class body (EXEC), and for a block whether its home
   // is not a method (the block is made by the main program, a class body, or a block of one of those)
@@ -222,10 +245,14 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     }
     // an alias_method of two names on a receiver that is not a pattern (mrbbc_mod_op: a singleton class value's): the new name is
     // known at run time, so a call of a name no def has is looked up at run time (as singleton_alias_dyn's are)
-    // (two literal names on self are in sh.aliases, above)
-    if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND) && in.args[2] == 2 && sym_at(irep, in.args[1], in.pc) == "alias_method") {
+    // (two literal names on self are in sh.aliases, above; a literal send of alias_method is that call: call_shape)
+    if (is_send(in.op)) {
+      const CallShape cs = call_shape(irep, insns, i);
+      const bool sent = cs.base != in.args[0];
       std::string fresh, old;
-      if (!alias_method_names(irep, insns, i, fresh, old)) sh.singleton_alias_dyn = sh.dyn_names = true;
+      if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND || sent) && cs.k == 0 && cs.n == 2 && cs.name == "alias_method" &&
+          (sent || !alias_method_names(irep, insns, i, fresh, old)))
+        sh.singleton_alias_dyn = sh.dyn_names = true;
     }
     // Struct.new of literal member names: each member is a reader and a writer, accessors of method numbers fixed here
     // (the call defines them, see lower_send)
@@ -3012,15 +3039,17 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
           break;
         case mrb::OP_SEND: case mrb::OP_SENDB: case mrb::OP_SSEND: case mrb::OP_SSENDB:
         case mrb::OP_SEND0: case mrb::OP_SSEND0: {
-          const std::string name = sym_at(*irep, in.args[1], in.pc);
-          const bool zero = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0;
-          const unsigned n = zero ? 0 : (in.args[2] & 0x0f), k = zero ? 0 : (in.args[2] >> 4);
+          // (a literal send of a declaration is that declaration: call_shape)
+          const CallShape cs = call_shape(*irep, insns, i);
+          const std::string &name = cs.name;
+          const unsigned n = cs.n, k = cs.k, base = cs.base;
+          const bool self_call = cs.self_call && in.op != mrb::OP_SSENDB;
           if (disabling.count(name) != 0 && !raising_eval(in, name)) sh.direct_disabled = true;
           if (name == "alias_method") {
             // two literal names on self are an ALIAS (collect lists them in sh.aliases); any other form names no alias here
             alias_method_call = true;
             std::string fresh, old;
-            if (in.op == mrb::OP_SSEND && n == 2 && k == 0 && alias_method_names(*irep, insns, i, fresh, old))
+            if (self_call && n == 2 && k == 0 && alias_method_names(*irep, insns, i, fresh, old))
               sh.direct_no_bind.insert(fresh);
             else
               sh.direct_disabled = true;
@@ -3032,9 +3061,9 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
             if (!sh.static_mixins && (n == 15 || (n >= 2 && !literal_name(*irep, insns, i, in.args[0] + 1, lit))))
               sh.direct_disabled = true;
           }
-          if (name == "new" && !zero && in.args[2] != 0) new_with_arg = true;
+          if (name == "new" && (n != 0 || k != 0)) new_with_arg = true;
           if (name == "private" || name == "protected" || name == "module_function" || name == "private_class_method") {
-            if (n == 0 && k == 0 && (in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSEND)) {
+            if (n == 0 && k == 0 && self_call) {
               const auto sc = sh.lexical.find(irep);
               if (sc == sh.lexical.end() || sc->second.empty()) {
                 sh.visibility_all = true;
@@ -3048,7 +3077,7 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
             } else if (n >= 1 && n < 15 && k == 0) {
               bool all_syms = true;
               for (unsigned arg = 1; arg <= n && all_syms; ++arg) {
-                const unsigned reg = in.args[0] + arg;
+                const unsigned reg = base + arg;
                 bool found_sym = false;
                 for (std::size_t j = i; j-- > 0 && i - j <= 10;) {
                   const mrb::Insn &w = insns[j];

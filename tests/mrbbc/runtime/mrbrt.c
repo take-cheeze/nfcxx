@@ -2814,6 +2814,7 @@ static int check_arity(const MDef *d, long argc, long kw) {
   /* kw: 0 for no keyword argument, 1 for keywords, 2 for an empty `**h` splat (see mrbbc_kw_flag). Keywords count as a
    * positional argument of a method without keyword parameters; an empty splat does so only for the fast path of ENTER. */
   long count = argc + (kw == 1 && !d->kd ? 1 : 0);
+  if (d->id < 0) return -1; /* an undef's row is no method: the finder's miss, whatever the count */
   if (kw == 2 && !d->kd && d->fast) count = argc + 1;
   if (count < d->min || (d->max >= 0 && count > d->max)) arity_error(d, argc, kw, count);
   return def_pending(d);
@@ -3049,7 +3050,8 @@ void mrbbc_alias(const MV *target, const char *name, const char *old) {
     char msg[512];
     if (builtin_name(old)) {
       /* the new name runs the builtin by its old name on the receiver (ALIAS_BUILTIN) */
-      MDef *e = add_def(&c->defs, name, alias_builtin_id(old), 0, 1, 0);
+      /* (any count: the builtin checks its own, alias_builtin_call) */
+      MDef *e = add_def(&c->defs, name, alias_builtin_id(old), 0, -1, 0);
       e->alias_owner = c;
       return;
     }
@@ -4014,8 +4016,7 @@ void mrbbc_alias_singleton(const MV *target, const char *name, const char *old) 
   if (d == NULL) {
     char msg[600];
     if (builtin_name(old) && tag_of(target) == MRBBC_CLS) {
-      MDef *e = strcmp(old, "new") == 0 ? add_def(list, name, alias_builtin_id(old), 0, -1, 0) : add_def(list, name, alias_builtin_id(old), 0, 1, 0);
-      (void)e;
+      add_def(list, name, alias_builtin_id(old), 0, -1, 0);
       return;
     }
     if (tag_of(target) == MRBBC_CLS) snprintf(msg, sizeof msg, "undefined method '%s' for class #<Class:%s>", old, cls_of(target)->name);
@@ -4058,20 +4059,17 @@ static MClass *class_value_start(const MV *v) {
 
 int mrbbc_find(const MV *self, const char *name, long argc, long kw) {
   MDef buf;
-  if (tag_of(self) == MRBBC_CLS) {
-    const MDef *s = find_sdef_chain(cls_of(self), name, &buf);
-    if (s != NULL) return check_arity(s, argc, kw);
-  }
-  if (tag_of(self) == MRBBC_OBJ) {
-    const MDef *s = find_obj_sdef(self, name, &buf);
-    if (s != NULL) return check_arity(s, argc, kw);
-  }
+  const MDef *s = NULL;
+  /* (a row of id < 0 is an undef's: the name is no method from there up, and the lookup stops) */
+  if (tag_of(self) == MRBBC_CLS) s = find_sdef_chain(cls_of(self), name, &buf);
+  if (tag_of(self) == MRBBC_OBJ) s = find_obj_sdef(self, name, &buf);
+  if (s != NULL && s->id >= 0) return check_arity(s, argc, kw);
   MClass *start = tag_of(self) == MRBBC_OBJ ? obj_of(self)->cls : tag_of(self) == MRBBC_CLS ? class_value_start(self) : object_cls();
   const MDef *d;
   /* a value of a core class the program reopens: its methods, then Object's (the core class's chain) */
   if (tag_of(self) != MRBBC_OBJ && tag_of(self) != MRBBC_CLS && class_of_value(self) != NULL) start = class_of_value(self);
-  d = find_chain(start, name, NULL, &buf);
-  if (d != NULL) return check_arity(d, argc, kw);
+  d = s != NULL ? NULL : find_chain(start, name, NULL, &buf);
+  if (d != NULL && d->id >= 0) return check_arity(d, argc, kw);
   {
     char msg[256];
     const char *cname = tag_of(self) == MRBBC_OBJ ? obj_of(self)->cls->name : "Object";
@@ -7906,9 +7904,18 @@ static const char *sym_static_name(const MV *v) {
   return sym_of(v);
 }
 
+/* private, public and protected of one Array are of its elements (CRuby 3.0: `private attr_accessor :a`): the names as
+ * argv[1..*argc], which the Array's items stand for (the caller's argv[1] keeps the Array alive) */
+static MV *visibility_names(MV *argv, long *argc) {
+  if (*argc != 1 || tag_of(&argv[1]) != MRBBC_ARY) return argv;
+  *argc = ary_of(&argv[1])->len;
+  return *argc == 0 ? argv : ary_of(&argv[1])->items - 1;
+}
+
 void mrbbc_visibility_singleton(MV *dst, const MV *self, MV *argv, long argc, int visibility) {
   MDef buf, **list = NULL;
   long i;
+  argv = visibility_names(argv, &argc);
   if (tag_of(self) == MRBBC_CLS) list = &cls_of(self)->sdefs;
   else if (tag_of(self) == MRBBC_OBJ) list = &obj_x(obj_of(self))->sdefs;
   else no_method(visibility == 1 ? "private" : visibility == 2 ? "protected" : "public", self);
@@ -7967,7 +7974,10 @@ void mrbbc_visibility(MV *dst, const MV *self, MV *mode, MV *argv, long argc, in
   if (argc == 0) {
     if (mode == NULL) mrbbc_raise("NotImplementedError", "default visibility outside a class body is not lowered yet");
     *mode = int_value(visibility);
+  } else if (argc == 1 && tag_of(&argv[1]) == MRBBC_ARY && ary_of(&argv[1])->len == 0) {
+    /* (no names: nothing changes, and the mode stays) */
   } else {
+    argv = visibility_names(argv, &argc);
     for (i = 1; i <= argc; i++) {
       const char *name;
       MClass *where = NULL;
@@ -15576,6 +15586,7 @@ static int kernel_function_name(const char *key) {
   return 0;
 }
 
+static int core_public_method(MClass *c, const char *name, int own_only);
 void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *second, int which) {
   MDef buf;
   const char *name;
@@ -15605,6 +15616,9 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
     } else {
       const int want = which == MRBBC_S_PRIVATE_METHOD_DEFINED ? 1 : which == MRBBC_S_PROTECTED_METHOD_DEFINED ? 2 : 0;
       if (d == NULL && !undefined && name != NULL && object_method_name(name)) rc_fput(dst, bool_value(kernel_function_name(name) == (want == 1) && want != 2));
+      /* a class's own builtins (module_builtin_name): new and allocate are public, the hooks and the copy methods private */
+      else if (d == NULL && !undefined && name != NULL && tag_of(&owner) == MRBBC_CLS && module_builtin_name(name))
+        rc_fput(dst, bool_value(want == (strcmp(name, "new") == 0 || strcmp(name, "allocate") == 0 ? 0 : 1)));
       else rc_fput(dst, bool_value(d != NULL && (int)d->visibility == want));
     }
     return;
@@ -15618,6 +15632,7 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
     const MDef *d = own_only ? find_def(c->defs, name, &buf) : find_chain(c, name, NULL, &buf);
     int vis = -1;
     if (d != NULL) vis = d->id < 0 ? -1 : (int)d->visibility; /* (an undef_method entry is no method) */
+    else if (name != NULL && core_public_method(c, name, own_only)) vis = 0;
     else if (!own_only && !c->is_module && name != NULL && object_method_name(name)) vis = kernel_function_name(name) ? 1 : 0;
     if (which == MRBBC_S_METHOD_DEFINED) rc_fput(dst, bool_value(vis == 0 || vis == 2));
     else rc_fput(dst, bool_value(vis == (which == MRBBC_S_PRIVATE_METHOD_DEFINED ? 1 : which == MRBBC_S_PROTECTED_METHOD_DEFINED ? 2 : 0)));
@@ -19513,6 +19528,32 @@ void mrbbc_ivar_dyn(MV *dst, const MV *self, const MV *name, const MV *val, int 
  * body's visibility slot (NULL: public). shadow lists the names ("\nname\n") of the calls the lowering runs as builtins
  * without looking at the program's methods: an accessor of one of those names is refused (NotImplementedError), since
  * those calls would not reach it. The value is nil, as mruby's. */
+/* The value of attr_reader, attr_writer and attr_accessor (kind 0, 1, 2) of the names argv[1..argc] (Symbols or Strings):
+ * CRuby's Array of the Symbols of the methods they define, a reader's before its writer's. */
+void mrbbc_attr_value(MV *dst, const MV *argv, long argc, int kind) {
+  MV r[2];
+  MrbbcGCFrame frame;
+  long i;
+  mrbbc_gc_enter(&frame, r, 2);
+  mrbbc_ary_new(&r[0], 0);
+  for (i = 1; i <= argc; i++) {
+    char buf[256], setter[258];
+    const char *name = name_cstr(&argv[i], buf, sizeof buf);
+    if (kind != 1) {
+      if (tag_of(&argv[i]) == MRBBC_SYM) rc_fput(&r[1], argv[i]);
+      else mrbbc_sym(&r[1], persist_name(name));
+      mrbbc_ary_push(&r[0], &r[1]);
+    }
+    if (kind != 0) {
+      snprintf(setter, sizeof setter, "%s=", name);
+      mrbbc_sym(&r[1], persist_name(setter));
+      mrbbc_ary_push(&r[0], &r[1]);
+    }
+  }
+  rc_fput(dst, r[0]);
+  mrbbc_gc_leave(&frame);
+}
+
 static void attr_dyn_impl(MV *dst, const MV *self, const MV *argv, long argc, int kind, int rid, int wid, const MV *mode,
                           const char *shadow, int singleton) {
   static const char *const calls[] = {"attr_reader", "attr_writer", "attr_accessor"};
@@ -19563,7 +19604,7 @@ static void attr_dyn_impl(MV *dst, const MV *self, const MV *argv, long argc, in
       if (mode != NULL) set_def_mode(d, mode);
     }
   }
-  rc_fput(dst, nil_value());
+  mrbbc_attr_value(dst, argv, argc, kind);
 }
 void mrbbc_attr_dyn(MV *dst, const MV *self, const MV *argv, long argc, int kind, int rid, int wid, const MV *mode,
                     const char *shadow) {
@@ -20066,6 +20107,17 @@ static int in_name_table(const char *const *table, const char *key) {
   return 0;
 }
 
+/* Whether name is a public instance method of Array, Hash or String that c is or inherits from (method_defined? of the
+ * class: the tables respond_to? of its instances reads; the other core classes have none). own_only: c itself. */
+static int core_public_method(MClass *c, const char *name, int own_only) {
+  for (; c != NULL; c = own_only ? NULL : c->super) {
+    if (c == builtin_cls(BC_ARRAY)) return in_name_table(respond_ary, name);
+    if (c == builtin_cls(BC_HASH)) return in_name_table(respond_hash, name);
+    if (c == builtin_cls(BC_STRING)) return in_name_table(respond_str, name);
+  }
+  return 0;
+}
+
 /* whether the name is one of the space-delimited names of list (" a b c ") */
 static int in_name_list(const char *list, const char *key) {
   char pat[96];
@@ -20308,10 +20360,21 @@ static void class_new_dyn(MV *dst, MV *argv, long argc, long kw) {
   mrbbc_gc_leave(&frame);
 }
 
+/* The builtins of two arguments that run by their name (an alias's call; argv[0] is the receiver): respond_to?(name,
+ * include_all), the accessors' two-argument forms and start_with?/end_with? of two prefixes. 0 for another name. */
+static int send2_dyn(MV *dst, MV *argv, const char *key) {
+  if (strcmp(key, "respond_to?") == 0) mrbbc_respond_to(dst, &argv[0], &argv[1], &argv[2], 2);
+  else if (strcmp(key, "fetch") == 0) mrbbc_acc_fn(dst, &argv[0], &argv[1], 2, MRBBC_A_FETCH);
+  else if (strcmp(key, "[]") == 0 || strcmp(key, "slice") == 0) mrbbc_acc_fn(dst, &argv[0], &argv[1], 2, MRBBC_A_SLICE);
+  else if (strcmp(key, "start_with?") == 0 || strcmp(key, "end_with?") == 0) mrbbc_str_any(dst, argv, 3, key[0] == 's' ? 0 : 1);
+  else return 0;
+  return 1;
+}
+
 static void alias_builtin_call(const char *old, MV *ret, MV *argv, MV *blk, long argc) {
   MV name, recv, arg, out;
   MrbbcGCFrame gc;
-  MV roots[3];
+  MV roots[4];
   int ok = 0;
   if (strcmp(old, "new") == 0 && tag_of(&argv[0]) == MRBBC_CLS) {
     const MV *saved = super_block_given;
@@ -20320,17 +20383,19 @@ static void alias_builtin_call(const char *old, MV *ret, MV *argv, MV *blk, long
     super_block_given = saved;
     return;
   }
-  mrbbc_gc_enter(&gc, roots, 3);
+  mrbbc_gc_enter(&gc, roots, 4);
   rc_fput(&roots[0], argv[0]);
   if (argc > 0) rc_fput(&roots[1], argv[1]);
+  if (argc > 1) rc_fput(&roots[2], argv[2]);
   recv = roots[0];
   arg = roots[1];
   mrbbc_sym(&name, old);
-  rc_fput(&roots[2], name);
-  name = roots[2];
+  rc_fput(&roots[3], name);
+  name = roots[3];
   out = nil_value();
   if (argc == 0) ok = mrbbc_send_zero_dyn(&out, &recv, &name);
   else if (argc == 1) ok = mrbbc_send1_dyn(&out, &recv, &name, &arg);
+  else if (argc == 2) ok = send2_dyn(&out, roots, old);
   if (!ok) {
     char msg[300];
     snprintf(msg, sizeof msg, "the aliased builtin method '%s' with %ld argument(s) is not lowered yet", old, argc);
@@ -38673,7 +38738,7 @@ void mrbbc_with_object(MV *dst, const MV *recv, const MV *obj, const MV *blk) {
 
 /* recv.name(arg) for the operator a Symbol (or String) names, as inject(:sym) and a Symbol block of inject call it: the
  * program's method of an instance, else the builtin operators (+, -, *, /, %, **, &, |, ^, <=>, the comparisons, ==, !=,
- * >> and <<). Any other name is not lowered. */
+ * >> and <<), else the one-argument builtin of the name (mrbbc_send1_dyn). Any other name is not lowered. */
 static void sym_call2(MV *dst, const char *name, const MV *recv, const MV *arg) {
   static const struct { const char *name; int op; } ops[] = {
     {"+", MRBBC_OP_ADD}, {"-", MRBBC_OP_SUB}, {"*", MRBBC_OP_MUL}, {"/", MRBBC_OP_DIV}, {"%", MRBBC_OP_MOD},
@@ -38696,6 +38761,12 @@ static void sym_call2(MV *dst, const char *name, const MV *recv, const MV *arg) 
       mrbbc_binop(ops[t].op, dst, recv, arg);
       return;
     }
+  }
+  {
+    /* another builtin of one argument, by its name (mrbbc_send1_dyn, as a send of a run-time name finds it) */
+    MV sym;
+    mrbbc_sym(&sym, persist_name(name));
+    if (mrbbc_send1_dyn(dst, recv, &sym, arg)) return;
   }
   if (tag_of(recv) == MRBBC_OBJ) no_method(name, recv);
   snprintf(msg, sizeof msg, "inject of the method %.64s is not lowered yet", name);

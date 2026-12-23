@@ -110,3 +110,11 @@ respond_to_alias_runtime_name (the pinned mruby counts a private method in `resp
 remove_method_runtime_name, undef_method_runtime_name, alias_method_runtime_name, visibility_runtime_name, module_function_runtime_name and define_method_runtime_name are CRuby's run.
 exception_class_exception_splat is CRuby's run.
 enum_kept_then_block is CRuby's run.
+send_remove_method_bound, send_alias_method_bound, send_visibility_bound and send_visibility_runtime_name are CRuby's run.
+send_undef_method_bound is CRuby's run.
+literal_run_method_names and undef_self_call are CRuby's run.
+send_decl_runtime_name and send_decl_binding are CRuby's run.
+alias_builtin_arity is CRuby's value (the pinned mruby's `respond_to?` counts a private method).
+attr_value is CRuby's value (the pinned mruby's attr_reader gives nil).
+inject_builtin_name is CRuby's run.
+method_defined_core is CRuby's value (the pinned mruby's `method_defined?` counts a private method).

@@ -1129,7 +1129,9 @@ int mrbbc_ivar_defined(const MV *self, const char *key); /* a stored name: "@a",
 void mrbbc_ivar_dyn(MV *dst, const MV *self, const MV *name, const MV *val, int op);
 /* attr_reader, attr_writer and attr_accessor (kind 0, 1, 2) of names known at run time (argv[1..argc]) on the class self: the
  * accessors are the lowering's run-time reader and writer bodies (rid, wid), whose instance variable the lookup hands to
- * mrbbc_dyn_attr_call. mrbbc_dyn_attr_find is send's lookup of such an accessor by a name value (-1 for none). See mrbrt.c. */
+ * mrbbc_dyn_attr_call. mrbbc_dyn_attr_find is send's lookup of such an accessor by a name value (-1 for none). See mrbrt.c.
+ * mrbbc_attr_value is the calls' value: the Array of the names of the methods they define. */
+void mrbbc_attr_value(MV *dst, const MV *argv, long argc, int kind);
 void mrbbc_attr_dyn(MV *dst, const MV *self, const MV *argv, long argc, int kind, int rid, int wid, const MV *mode,
                     const char *shadow);
 void mrbbc_dyn_attr_call(MV *ret, MV *argv, int writer);

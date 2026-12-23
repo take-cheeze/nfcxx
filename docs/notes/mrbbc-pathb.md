@@ -3479,7 +3479,7 @@ it. `const_get` and `const_defined?` still see it (as CRuby's do). `private_cons
 ### Method visibility
 
 `private`, `public` and `protected` on self accept zero arguments in the main program or a class/module body, or Symbol
-names for existing program methods. The default is local to that execution of the body: a reopening starts public,
+names for existing program methods, or one Array of such names (`private attr_accessor :a`). The default is local to that execution of the body: a reopening starts public,
 and nested classes have their own defaults. Top-level definitions start private. Named declarations copy inherited
 entries locally without changing the superclass. Aliases retain the source visibility; redefinitions use the current
 default, and singleton definitions remain public (the defs of a `class << obj` body take that body's default, see
@@ -3536,7 +3536,10 @@ including its arity and keyword handling. Later redefinitions of the source leav
 inherited methods, accessors and operator names are supported. Dispatch includes every body an alias can copy, while
 runtime lookup selects the actual definition. As in mruby, an inherited alias starts `super` at the installing class,
 using the original method name; the invocation's root frame records that context, including for `super` inside blocks.
-A missing source raises NameError; aliasing a builtin raises NotImplementedError. `alias` (the ALIAS opcode) outside the
+A missing source raises NameError. An alias of a builtin the program does not define runs the builtin by its name on the
+receiver, with the arguments of the call: any builtin of no argument or of one that a send of a run-time name finds
+(`mrbbc_send_zero_dyn`, `mrbbc_send1_dyn`), and of two `respond_to?`, `fetch`, `[]`/`slice`, `start_with?` and
+`end_with?`; another builtin or count raises NotImplementedError when called (`alias_builtin_arity.rb`). `alias` (the ALIAS opcode) outside the
 main program or a class/module body remains unsupported; `alias_method` of two literal names is lowered in methods and blocks
 too (`alias_method_block.rb`), and one of a computed name lets the send family look up names the program does not define. `alias_*.rb` covers these construction steps.
 
@@ -3913,7 +3916,10 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   `METHOD` and `DEF` in any other sequence, and an `SCLASS` followed by neither this nor the `EXEC` of a `class << obj`
   body, are refused.
 - `attr_reader`, `attr_writer` and `attr_accessor` of literal symbols in a class body define one generated method per
-  accessor on the class (`mrbbc_def_in`, 0 or 1 argument), which reads or sets the instance variable; the call gives nil.
+  accessor on the class (`mrbbc_def_in`, 0 or 1 argument), which reads or sets the instance variable. The call's value is
+  CRuby's Array of the names it defines (`attr_accessor :a` gives `[:a, :a=]`; `mrbbc_attr_value`), built only where the
+  value may be read (`private attr_reader :a`, a class body's last expression whose value is used): elsewhere it is nil
+  and costs nothing (`attr_value_dead`). `attr_value.rb`.
 - `attr_reader`, `attr_writer` and `attr_accessor` of names known only at run time (other arguments in a class body, a
   splat among them, or any such call in a block, as optcarrot's `OPTIONS.each_value { |o| o.each { |id, _| attr_reader id } }`)
   are run-time accessors (`mrbbc_attr_dyn`). Every reader is one method number and every writer another
@@ -4645,14 +4651,16 @@ them, so their tests have CRuby `.want` files):
   (false). The declarations that look a method up by name count the same way when called plainly with a name operand
   that is neither a literal nor another declaration's value (`private def m`): `remove_method`, `undef_method`,
   `alias_method` (its old name), `private`, `public`, `protected`, `module_function`, `private_class_method`, and
-  `define_method` (its name replaces the def of that name; as `send(:define_method, name)` too). Sent by a literal name
-  (`send(:remove_method, name)`, `send(:private, name)`) the others are not counted: a def-only name is a NameError
-  there. Other programs' symbol tables hold no such strings.
+  `define_method` (its name replaces the def of that name). A send of one by a literal name (`send(:remove_method,
+  name)`, `send(:private, name)`) counts as the call does. Other programs' symbol tables hold no such strings.
 - `method_defined?(name)` and `method_defined?(name, inherit)` of a class or module (`mrbbc_mod_query`): as CRuby's, true
   for a public or protected instance method only (the pinned mruby counts a private one too), whether the method is the
   class's own, inherited, an included module's, an `attr_*` or a `define_method` one; one made private later (`private
-  :name`) or removed by `undef_method` is none, and a falsy `inherit` looks at the class itself. A method of a builtin
-  class (`String.method_defined?(:upcase)`) is still answered false, apart from Object's own, which every class has.
+  :name`) or removed by `undef_method` is none, and a falsy `inherit` looks at the class itself. The builtin methods of
+  String, Array and Hash (and of their subclasses) answer from the tables `respond_to?` of their instances reads; the
+  runtime has no such table for another builtin class or module, whose methods are still answered false
+  (`Comparable.method_defined?(:between?)`), apart from Object's own, which every class has. A class's singleton class
+  has `new` and `allocate` as public methods and the hooks as private ones. `method_defined_core.rb`.
 - `Integer(x[, base], exception: flag)` and `Float(x, exception: flag)` (self calls; `mrbbc_kernel_conv_kw`): the one keyword
   is `exception`, true or false (CRuby's `unknown keyword: :k` and `expected true or false as exception: v` otherwise);
   false gives nil for a value that does not convert (an invalid String, nil, a value of no conversion, NaN or an
@@ -4972,7 +4980,9 @@ The block-taking builtins rpg-maker-clone's engine uses (CRuby's semantics):
   `reduce { |acc, x| }`, `reduce(init) { |acc, x| }` and a Symbol block (`reduce(&:+)`) (`mrbbc_blk_misc`), and the
   blockless `reduce(:sym)` and `reduce(init, :sym)` (`mrbbc_send_more`; the operator may be a String too). Without a start
   the first element is the start, and an empty receiver gives nil. A named method is the program's method of an instance,
-  else a builtin operator (`+ - * / % ** & | ^ <=> < <= > >= == != >> <<`); another name raises NotImplementedError, and a
+  else a builtin operator (`+ - * / % ** & | ^ <=> < <= > >= == != >> <<`), else the builtin of one argument a send of a
+  run-time name finds (`mrbbc_send1_dyn`: `respond_to?`, `is_a?`, `key?`, `start_with?`, `drop`, ...;
+  `inject_builtin_name.rb`); another name raises NotImplementedError (NoMethodError for an instance of the program), and a
   start that is no Symbol or String is CRuby's TypeError. `reduce_forms.rb`, `rterr/reduce_not_symbol.rb`.
 - `find_index { |x| }` and `find_index(value)` of an Array, a Hash (its pairs) or an Integer Range (`mrbbc_find_index_blk`,
   `mrbbc_str_idx`); `index { }` and `index(value)` of an Array are lowered too. `reduce_forms.rb`.
