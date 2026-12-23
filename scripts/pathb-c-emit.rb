@@ -668,6 +668,27 @@ class CEmit
 
   # ------------------------------------------------------------ functions
 
+  # A dispatcher's branches as one run: the lowering tests the number in halves (`(let %n bool (lt.s int %0 ...)) (if %n (then
+  # LOW) (else HIGH))`, mrbbc_lower without --flat-dispatch), which the table below does not need.
+  def flat_branches(stmts)
+    out = []
+    i = 0
+    while i < stmts.length
+      l = stmts[i]
+      b = stmts[i + 1]
+      if l.is_a?(Array) && l[0] == "let" && l[2] == "bool" && l[3].is_a?(Array) && l[3][0, 3] == ["lt.s", "int", "%0"] &&
+         b.is_a?(Array) && b.length == 4 && b[0] == "if" && b[1] == l[1] && b[2][0] == "then" && b[3][0] == "else"
+        out.concat(flat_branches(b[2][1, b[2].length - 1]))
+        out.concat(flat_branches(b[3][1, b[3].length - 1]))
+        i += 2
+      else
+        out << l
+        i += 1
+      end
+    end
+    out
+  end
+
   def emit_function(f)
     name = f[1].to_s
     @fname = name
@@ -743,6 +764,7 @@ class CEmit
     # first into %7.
     pk = stmts.length >= 4 && stmts[0] == ["let", "%6", "long", ["wshl", "long", "%4", ["const", "int", "2"]]] &&
          stmts[1] == ["let", "%7", "long", ["or", "long", "%6", "%5"]] ? 2 : 0
+    stmts = stmts[0, pk] + flat_branches(stmts[pk, stmts.length - pk]) if name == "mrbbc_user_call_kw"
     if name == "mrbbc_user_call_kw" && stmts.length >= 2 + pk && (stmts.length - 2 - pk).even?
       n_disp = (stmts.length - 2 - pk) / 2
       want = pk.zero? ? params[1..].map { |q| q[1] } : %w[%1 %2 %3 %7]

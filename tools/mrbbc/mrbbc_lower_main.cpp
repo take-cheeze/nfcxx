@@ -440,6 +440,10 @@ int main(int argc, char** argv) {
       options.no_rt_direct = true;
     } else if (arg == "--no-mul-inline") {
       options.no_mul_inline = true;
+    } else if (arg == "--compact") {
+      options.compact = 1;
+    } else if (arg == "--no-compact") {
+      options.compact = 0;
     } else if (arg == "--def-rows3") {
       options.def_rows3 = true;
     } else if (arg.rfind("--sym-map=", 0) == 0) {
@@ -588,7 +592,7 @@ int main(int argc, char** argv) {
   if (!dump_layer.empty() && !usage)
     return dump_gem_layer(dump_layer);
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-static-const] [--static-const-only=FILE] [--static-const-list=FILE] [--static-const-report] [--call-error-bytes=N] [--no-live-roots] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--no-direct-static-sends] [--no-closed-consts] [--no-recv-guards] [--no-static-mixins] [--recv-guards-in=FILE] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-inline-calls] [--no-def-rom] [--no-const-rom] [--no-rt-direct] [--no-mul-inline] [--ivar-slot-hints] [--no-accessor-slot-hints] [--def-rows3] [--sym-ids|--strip-symtab|--sym-names|--no-sym-names|--no-symtab] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module-natives=FILE] [--native-owners=FILE] [--typed-natives=FILE] [--untyped-natives=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]|--no-prune-uncalled] [--entry-point=OWNER#METHOD[/ARGC] ...] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all|--report-owners] [--world-methods=FILE] program.rite\n"
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-static-const] [--static-const-only=FILE] [--static-const-list=FILE] [--static-const-report] [--call-error-bytes=N] [--no-live-roots] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--no-direct-static-sends] [--no-closed-consts] [--no-recv-guards] [--no-static-mixins] [--recv-guards-in=FILE] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-inline-calls] [--no-def-rom] [--no-const-rom] [--no-rt-direct] [--no-mul-inline] [--compact|--no-compact] [--ivar-slot-hints] [--no-accessor-slot-hints] [--def-rows3] [--sym-ids|--strip-symtab|--sym-names|--no-sym-names|--no-symtab] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module-natives=FILE] [--native-owners=FILE] [--typed-natives=FILE] [--untyped-natives=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]|--no-prune-uncalled] [--entry-point=OWNER#METHOD[/ARGC] ...] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all|--report-owners] [--world-methods=FILE] program.rite\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] (--unused-gems | --without-unused-gems --list-gems) program.rite\n"
                  "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0], argv[0]);

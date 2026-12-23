@@ -55,6 +55,8 @@ module Bc2cppBackend
       end
       opts.on('--mrbbc-no-ic') { mrbbc[:no_ic] = true }
       opts.on('--mrbbc-shared-dispatch') { mrbbc[:shared_dispatch] = true }
+      opts.on('--mrbbc-compact') { mrbbc[:compact] = '--compact' }
+      opts.on('--mrbbc-no-compact') { mrbbc[:compact] = '--no-compact' }
       opts.on('-h', '--help') { puts opts; return 0 }
     end
     sources = parser.parse(argv).map { |path| path.start_with?('-') ? "./#{path}" : path }
@@ -138,6 +140,7 @@ module Bc2cppBackend
     # line of its last call and its method's name, for the backtrace of an uncaught error (docs/notes/mrbbc-pathb.md)
     lower_args << '--source-positions' if rt_cflags.match?(/MRBBC_SOURCE_POSITIONS=1/)
     lower_args << '--shared-dispatch' if options[:shared_dispatch]
+    lower_args << options[:compact] if options[:compact]
     lower_args.concat(exports.map { |name| "--export-i64=#{name}" })
     lower_args.concat(natives.map { |name| "--native-method=#{name}" })
     # mrbgem layers (docs/notes/mrbbc-pathb.md): BC2CPP_MRBBC_GEMS=gem,gem the build's gems (set, even empty: only those and

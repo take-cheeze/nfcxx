@@ -168,6 +168,9 @@ struct LowerOptions {
   bool no_rt_direct = false;
   // --no-mul-inline: an Integer * goes to the runtime too; its inline path (four range checks) is the longest of the operators.
   bool no_mul_inline = false;
+  // --compact, --no-compact: the sites are runtime calls instead of inline fast paths (COMPACT in mrb_lower.cpp): a much
+  // smaller output, slower code. -1: on for a program of 20000 bodies or more.
+  int compact = -1;
   // --ivar-slot-hints (with --no-ic --sym-ids): an ivar site in a method of a class passes the name's slot in the class's
   // layout (mrbbc_getiv_s): no scan of the layout, for one more argument at each site (flash). Attribute accessors of a class
   // (attr_reader, attr_writer) pass theirs the same way (accessor_slot).

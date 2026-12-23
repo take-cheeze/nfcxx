@@ -4066,10 +4066,12 @@ int mrbbc_find(const MV *self, const char *name, long argc, long kw) {
   MDef buf;
   if (tag_of(self) == MRBBC_CLS) {
     const MDef *s = find_sdef_chain(cls_of(self), name, &buf);
+    if (s != NULL && s->id < 0) no_method(name, self); /* (undef_method) */
     if (s != NULL) return check_arity(s, argc, kw);
   }
   if (tag_of(self) == MRBBC_OBJ) {
     const MDef *s = find_obj_sdef(self, name, &buf);
+    if (s != NULL && s->id < 0) no_method(name, self); /* (undef_method) */
     if (s != NULL) return check_arity(s, argc, kw);
   }
   MClass *start = tag_of(self) == MRBBC_OBJ ? obj_of(self)->cls : tag_of(self) == MRBBC_CLS ? class_value_start(self) : object_cls();
@@ -4077,6 +4079,7 @@ int mrbbc_find(const MV *self, const char *name, long argc, long kw) {
   /* a value of a core class the program reopens: its methods, then Object's (the core class's chain) */
   if (tag_of(self) != MRBBC_OBJ && tag_of(self) != MRBBC_CLS && class_of_value(self) != NULL) start = class_of_value(self);
   d = find_chain(start, name, NULL, &buf);
+  if (d != NULL && d->id < 0) no_method(name, self);
   if (d != NULL) return check_arity(d, argc, kw);
   {
     char msg[256];
@@ -7842,7 +7845,7 @@ void mrbbc_undef(const MV *target, const char *name, int singleton) {
      * `class << Singleton`): CRuby has the method, so the undef is valid; the name is recorded as undefined */
     if (found == NULL && tag_of(target) == MRBBC_CLS &&
         (module_builtin_name(name) || object_method_name(name) || builtin_name(name))) {
-      add_def(list, persist_name(name), -1, 0, 0, 0);
+      add_def(list, persist_name(name), -1, 0, -1, 0);
       return;
     }
     if (found == NULL || found->id < 0) {
@@ -7859,7 +7862,7 @@ void mrbbc_undef(const MV *target, const char *name, int singleton) {
     /* a builtin the class inherits (Concurrent::Map's `undef :freeze`): CRuby has the method, so the undef is valid; here it
      * records the name as undefined (a lowered builtin call does not look at it) */
     if (found == NULL && (object_method_name(name) || builtin_name(name) || module_builtin_name(name))) {
-      add_def(list, persist_name(name), -1, 0, 0, 0);
+      add_def(list, persist_name(name), -1, 0, -1, 0);
       return;
     }
     if (found == NULL || found->id < 0) {
@@ -7868,7 +7871,7 @@ void mrbbc_undef(const MV *target, const char *name, int singleton) {
       mrbbc_raise("NameError", message);
     }
   }
-  add_def(list, persist_name(name), -1, 0, 0, 0);
+  add_def(list, persist_name(name), -1, 0, -1, 0);
 }
 
 /* For a static-ID symbol with no string table entry (--no-sym-names), sets find_sym_override and returns NULL so
@@ -15903,7 +15906,7 @@ void mrbbc_metadef(MV *dst, const MV *recv, const MV *argv, long argc, int which
       if (found == NULL && cls_xr(c)->kcopy) continue;
       /* a builtin the module or class inherits: CRuby has the method, so the undef is valid (recorded as undefined) */
       if (found == NULL && (object_method_name(name) || builtin_name(name) || module_builtin_name(name))) {
-        add_def(&c->defs, persist_name(name), -1, 0, 0, 0);
+        add_def(&c->defs, persist_name(name), -1, 0, -1, 0);
         continue;
       }
       if (found == NULL || found->id < 0) {
@@ -15911,7 +15914,7 @@ void mrbbc_metadef(MV *dst, const MV *recv, const MV *argv, long argc, int which
         snprintf(message, sizeof message, "undefined method '%s' for class %s", name, c->name);
         mrbbc_raise("NameError", message);
       }
-      add_def(&c->defs, persist_name(name), -1, 0, 0, 0);
+      add_def(&c->defs, persist_name(name), -1, 0, -1, 0);
       continue;
     }
     /* private_class_method works on the singleton methods (the class methods): an inherited one is copied locally */
@@ -19300,6 +19303,65 @@ void mrbbc_method_missing_kw(MV *ret, const MV *argv, MV *blk, long argc, long k
 }
 void mrbbc_method_missing(MV *ret, const MV *argv, MV *blk, long argc, const char *name) {
   mrbbc_method_missing_kw(ret, argv, blk, argc, 0, name);
+}
+
+/* mrbbc_mm_wanted and, when it says so, the call: argv is the receiver (where the result goes) and the arguments. 1: called */
+int mrbbc_mm_try(MV *argv, MV *blk, long argc, const char *name) {
+  if (!mrbbc_mm_wanted(argv, name)) return 0;
+  mrbbc_method_missing(argv, argv, blk, argc, name);
+  return 1;
+}
+int mrbbc_mm_try_self(MV *argv, MV *blk, long argc, const char *name) {
+  return basic_rooted(argv) ? mrbbc_mm_try(argv, blk, argc, name) : 0;
+}
+
+/* A whole send (mrb_lower.cpp's COMPACT, emit_send_ic, which gives meta's bits): the lookup, the method's call, and what no
+ * method does. The method's number, SEND_IC_MISSING when method_missing took the call, -1 when no method answers and the
+ * site goes on with its builtins, SEND_IC_UNWIND when an exit is pending. */
+#define SEND_IC_UNWIND (-3)
+#define SEND_IC_MISSING 0x7fffffff
+int mrbbc_send_ic_blk(long meta, const MV *self, MV *ret, MV *argv, MV *blk, const char *name, void *cell) {
+  const long argc = meta >> 8, kw = (meta >> 7) & 1;
+  const int miss = (int)(meta >> 2) & 3, mm = (int)(meta >> 5) & 3;
+  int id;
+  switch (meta & 3) {
+    case 0: id = mrbbc_find_ic(2, argv, name, argc, kw, cell); break;
+    case 1: id = mrbbc_find_ic_self(self, argv, name, argc, kw, cell); break;
+    default: id = mrbbc_find_ic(0, argv, name, argc, kw, cell); break;
+  }
+  if (id >= 0) {
+    mrbbc_user_call_kw(id, ret, argv, blk, argc, kw);
+  } else if (unwind_pending) {
+    return SEND_IC_UNWIND;
+  } else if (miss == 1 || (mm == 1 && mrbbc_mm_wanted(argv, name)) || (mm == 2 && mrbbc_mm_wanted_self(argv, name))) {
+    mrbbc_method_missing_kw(ret, argv, blk, argc, kw, name);
+    id = SEND_IC_MISSING;
+  } else if (miss == 2) {
+    mrbbc_no_method(argv, name);
+  } else if (miss == 3) {
+    mrbbc_send_fail(argv, name, (int)(meta >> 4) & 1);
+  }
+  return unwind_pending ? SEND_IC_UNWIND : id;
+}
+int mrbbc_send_ic(long meta, const MV *self, MV *argv, const char *name, void *cell) {
+  MV blk = nil_value();
+  return mrbbc_send_ic_blk(meta, self, argv, argv, &blk, name, cell);
+}
+
+/* Is id one of the n numbers of tbl (ascending, four bytes each, the low one first)? */
+int mrbbc_id_in(int id, const char *tbl, long n) {
+  const unsigned char *t = (const unsigned char *)tbl;
+  long lo = 0, hi = n;
+  if (id < 0) return 0;
+  while (lo < hi) {
+    const long mid = lo + (hi - lo) / 2;
+    const unsigned char *e = t + 4 * mid;
+    const int m = (int)(e[0] | (unsigned)e[1] << 8 | (unsigned)e[2] << 16 | (unsigned)e[3] << 24);
+    if (m == id) return 1;
+    if (m < id) lo = mid + 1;
+    else hi = mid;
+  }
+  return 0;
 }
 
 int mrbbc_send_splat(MV *ret, const MV *recv, const MV *ary, MV *blk, int pub) {

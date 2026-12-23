@@ -440,6 +440,11 @@ void mrbbc_enum_map(MV *ret, MV *argv, long argc, const MV *blk);
 /* a builtin call of a name the program does not define, in a program with method_missing: 1 when the receiver's method_missing answers */
 int mrbbc_mm_wanted(const MV *recv, const char *name);
 int mrbbc_mm_wanted_self(const MV *recv, const char *name);
+int mrbbc_mm_try(MV *argv, MV *blk, long argc, const char *name);
+int mrbbc_mm_try_self(MV *argv, MV *blk, long argc, const char *name);
+int mrbbc_send_ic(long meta, const MV *self, MV *argv, const char *name, void *cell);
+int mrbbc_send_ic_blk(long meta, const MV *self, MV *ret, MV *argv, MV *blk, const char *name, void *cell);
+int mrbbc_id_in(int id, const char *tbl, long n);
 /* send(name, ...) of a name known only at run time (no program method of it): 1 when the runtime's tables answered */
 int mrbbc_send_zero_dyn(MV *ret, const MV *recv, const MV *name);
 int mrbbc_send1_dyn(MV *dst, const MV *recv, const MV *name, const MV *arg);
