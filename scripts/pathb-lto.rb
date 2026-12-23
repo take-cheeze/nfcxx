@@ -659,6 +659,7 @@ module PathbLto
       active = units
       merged = File.join(dir, "lto#{g}.ir")
       internal = nil
+      direct = nil
       5.times do
         if active.size < 2
           active.each { |u| u.why ||= "no other object with the same code options to merge it with" }
@@ -686,6 +687,7 @@ module PathbLto
         in_ok.clear
         ok.each { |u| in_ok[u] = true }
         internal = report[/^internal (\d+)/, 1]
+        direct = report[/^virtual (\d+)/, 1]
         if ok.size == active.size
           break
         end
@@ -704,6 +706,7 @@ module PathbLto
           active.each { |u| u.joined = true }
           place[active[0].pos].push(obj, *active.map { |u| helper[u] }.compact)
           note("#{internal} definitions made internal") if internal
+          note("#{direct} virtual calls have one known target") if direct
         end
       end
       # a slim unit that did not join has no code yet: compiled alone, several at a time

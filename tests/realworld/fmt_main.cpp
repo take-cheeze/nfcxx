@@ -141,7 +141,7 @@ int main() {
   return 0;
 }
 
-#ifdef FMT_COMPILED_UNITY
+#if defined(FMT_COMPILED_UNITY) && !defined(FMT_SEPARATE_UNITS)   // (run_fmt.sh's -flto build has them as units)
 #include <format.cc>
 #include <os.cc>
 #endif

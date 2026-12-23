@@ -45,6 +45,17 @@ else bad "merge: --internalize" "status $rc; $out"; fi
 out=$(ruby $merge -o "$tmp/one.ir" $d/merge/a.ir); rc=$?
 [ $rc = 3 ] && ok "merge: one unit is nothing to merge" || bad "merge: one unit" "status $rc; $out"
 
+# file-scope asm: .globl NAME lines (libstdc++'s <iostream> has one) are kept, once, and their names stay external; a unit
+# with any other asm is left out
+hex() { printf "$1" | od -An -v -tx1 | tr -d ' \n'; }
+for u in a b; do cp $d/merge/$u.ir "$tmp/asm-$u.ir"; printf '(asm-decl %s00)\n' "$(hex '.globl twice\n.globl elsewhere')" >> "$tmp/asm-$u.ir"; done
+cp $d/merge/b.ir "$tmp/asm-c.ir"; printf '(asm-decl %s00)\n' "$(hex '.globl twice\ntwice: ret')" >> "$tmp/asm-c.ir"
+out=$(ruby $merge --internalize="$tmp/named" -o "$tmp/asm.ir" "$tmp/asm-a.ir" "$tmp/asm-b.ir"); rc=$?
+out2=$(ruby $merge -o "$tmp/asm2.ir" "$tmp/asm-a.ir" "$tmp/asm-c.ir")
+if [ $rc = 0 ] && [ "$(grep -c '^(asm-decl' "$tmp/asm.ir")" = 1 ] && ! grep -A3 '^(function "twice"' "$tmp/asm.ir" | grep -q '(static)' &&
+   grep -q 'asm-c.ir: a file-scope asm block$' <<<"$out2"; then ok "merge: file-scope asm that only makes symbols external"
+else bad "merge: file-scope asm" "status $rc; $out $out2"; fi
+
 # a constant that every call passes: stored in the parameter's slot. Not in a function whose address is taken, that has a
 # call with another value, that is external, or that is given a constant of another type
 fn() { printf '(function "%s"\n  (ret int)\n  (params (param %%0 "a" int) (param %%1 "b" %s))\n%s  (slot "a" int 4 4)\n  (slot "b" %s 4 4)\n  (store int $"a" %%0)\n  (store %s $"b" %%1)\n  (return (load int $"a"))\n)\n\n' "$1" "$3" "$2" "$3" "$3"; }
@@ -301,6 +312,21 @@ if out=$("$nfcxx" -std=c++17 -flto -c "$s/x1.cpp" -o x1.o 2>&1 && "$nfcxx" -std=
       ok "C++: an AddressSanitizer unit is not merged with a plain one"
     else bad "C++: AddressSanitizer next to a plain unit" "$out"; fi
   else echo "skip -fsanitize=address with -flto: ${out:-no IR}" | head -2; fi
+  # virtual calls: one known target is called directly behind a test of the loaded pointer (scripts/pathb-lto-devirt.rb).
+  # vp.cpp is a class the link does not see: dlopen loads it, and its object goes the other way of that test
+  cp "$s/dv.h" "$s"/dv?.cpp . && cp "$s/dvp.cpp" .
+  if out=$("$nfcxx" -O2 -flto -c dv1.cpp -o dv1.o 2>&1 && "$nfcxx" -O2 -flto -c dv2.cpp -o dv2.o 2>&1 && "$nfcxx" -O2 -fPIC -shared dvp.cpp -o libdvp.so 2>&1 &&
+           "$nfcxx" dv1.o dv2.o -ldl -o dv-plain 2>&1); then
+    want=$(./dv-plain "$tmp/libdvp.so")
+    for m in -flto -flto=thin; do
+      out=$(NFCXX_LTO_VERBOSE=1 "$nfcxx" $m dv1.o dv2.o -ldl -o dv-lto 2>&1); got=$(./dv-lto "$tmp/libdvp.so"; echo "exit $?")
+      [ -n "$want" ] && [ "$got" = "$want"$'\nexit 0' ] && grep -q 'plugin 1007' <<<"$got" && ok "C++: $m with virtual calls, and a class that only dlopen brings" ||
+        bad "C++: $m, virtual calls: $got, want $want" "$out"
+    done
+    out=$(NFCXX_LTO_VERBOSE=1 "$nfcxx" -flto dv1.o dv2.o -ldl -o dv-lto 2>&1); n=$(sed -n 's/^nfcxx: -flto: \([0-9]*\) virtual calls.*/\1/p' <<<"$out")
+    [ "${n:-0}" -ge 5 ] && ! NFCXX_LTO_DEVIRT=0 NFCXX_LTO_VERBOSE=1 "$nfcxx" -flto dv1.o dv2.o -ldl -o dv-no 2>&1 | grep -q 'virtual calls' && ok "C++: $n virtual calls have one known target" ||
+      bad "C++: the virtual calls with one target" "$out"
+  else bad "C++: the units with virtual calls" "$out"; fi
   # GNU vector helpers (a native object per unit) go into the link next to the merged module
   if out=$("$nfcxx" -O2 -flto -c "$s/v1.cpp" -o v1.o 2>&1 && "$nfcxx" -O2 -flto -c "$s/v2.cpp" -o v2.o 2>&1) && readelf -SW v1.o | grep -q '\.nfcxx\.lto\.vh'; then
     if out=$(NFCXX_LTO_VERBOSE=1 "$nfcxx" -flto v1.o v2.o -o v-lto 2>&1) && grep -q 'v2.o: merged' <<<"$out" && [ "$(./v-lto)" = 121 ]; then

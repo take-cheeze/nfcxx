@@ -95,7 +95,7 @@ so static initializers run in the order of the ordinary link.
 A unit is left out of the merge, and stays the object it was, when
 
 - its `(layout ...)` differs from the first unit's;
-- it has a top-level form the script does not know (a newer front end);
+- it has a top-level form the script does not know (a newer front end), or a file-scope asm block with more than `.globl` lines;
 - one of its `(abi-type ...)` differs from a merged unit's of the same name (two C units with different `struct S`);
 - it needs a rename of a function or object and has an inline asm block (the template may spell the name), or the name
   belongs to an `(alias ...)` or an x87 thunk.
@@ -350,6 +350,44 @@ Lua has 25 such parameters and SQLite 32. The code is hardly smaller (984 B of L
 `table.sort` runs 7% faster, in each of two sessions. The likely reason is `lua_geti`, which the sort calls for each element
 and to which every call in the program passes the stack index 1. `fib` and the SQLite workload do not change beyond the noise.
 
+## Virtual calls
+
+`scripts/pathb-lto-devirt.rb`, at the end of the merge, before the constant parameters. The module's vtables say which function
+each class has in each slot and its typeinfos which class derives from which (with the offsets, so multiple and virtual
+bases and their thunks are followed too). Where every class of the module that the object of a call can be has the same
+function in the slot, the call becomes
+
+    if (the function loaded from the vtable == that function) call it directly; else call what was loaded
+
+and the inliner takes the direct call. The test is what makes this sound: a class the link does not see (a plugin that
+`dlopen` loads, a library, a unit left out of the merge) takes the other arm. Without the test the program would have to be
+closed, which a link cannot know; clang asks the user for it (`-fwhole-program-vtables`). Only targets of up to 1,500 bytes of
+IR text are taken, about what the inliner inlines: a test before a call that stays a call gains nothing (with 4,000 bytes
+tinyxml2 had 19 such calls, 2.3% more code and the same speed; now 5 calls and 0.5%). `NFCXX_LTO_DEVIRT=0` turns it off.
+
+| | without | with |
+| --- | ---: | ---: |
+| a loop of 400,000,000 virtual calls of a one-line function in another unit | 723 ms | 442 ms (-39%) |
+| tinyxml2: parse, visit and print a 60,000 element document, 12 times | 2,537 ms | 2,552 ms |
+
+So it pays where a small virtual function is called in a hot loop, and tinyxml2 is not such a program.
+
+## C++ programs
+
+`tests/realworld` builds tinyxml2 (2 units), {fmt} (the program and the two library sources), nlohmann/json (2 units) and
+doctest (2 units) with `-flto` and `-flto=thin`. They showed that no unit that includes `<iostream>` had ever been merged:
+libstdc++ has a file-scope `asm(".globl _ZSt21ios_base_library_initv")` there, a form the merge did not know. It is taken now
+when it has nothing but such lines, and its names stay external; any other file-scope asm still leaves the unit out. The
+splitter reads units the same way, so the code of a large unit with `<iostream>` is now generated in parts in a plain compile too.
+
+| `.text` | plain | `-flto` | `-flto=thin` |
+| --- | ---: | ---: | ---: |
+| nlohmann/json, 2 units | 1,218,936 B | 811,907 B (-33%) | 1,221,312 B |
+| tinyxml2 and a benchmark | 95,328 B | 73,428 B (-23%) | 78,094 B (-18%) |
+
+The tinyxml2 benchmark is 4 to 5% slower with `-flto` than the plain build (2,552 ms against 2,450 ms) and as fast with thin.
+It is not the unit budgets, the internal definitions or the parts: turning each off by itself does not change it.
+
 ## Debug lines of inlined code
 
 With `-g` the IR carries `(loc "FILE" LINE)` statements, and they survive the inliner. QBE's `dbgfile` is a directive
@@ -383,9 +421,11 @@ is the same with and without `-g` (`tests/pathb-debug/run.sh`), and `tests/profi
 - **`-shared`.** A Path B link of a shared object merges its objects like a program's. A call of an exported function from
   another unit of the library may then be inlined, so a definition that interposes it at load time does not reach that
   call: what the inliner already does inside one unit.
-- **Whole-program passes.** Nothing removes a result no caller reads, an object that is only written, or the virtual call
-  of a class with one implementation. Of the internal objects left after the passes none is only written in Lua (of 53), and
-  two are in SQLite's module (of 361, 6 stores), so that pass would do nothing there.
+- **Whole-program passes.** Nothing removes a result no caller reads, or an object that is only written. Of the internal
+  objects left after the passes none is only written in Lua (of 53), and two are in SQLite's module (of 361, 6 stores), so
+  that pass would do nothing there.
+- **Virtual calls with thin.** The step runs in the merge. In thin the target would have to be copied into the calling unit
+  with it (a COMDAT function that only a vtable names may go from its own unit).
 - **Thin on other back ends and shared objects.** Thin runs where the merge runs. With a linker option it does not
   know, nothing is made internal, as for the merge.
 
