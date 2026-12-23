@@ -42,6 +42,7 @@ struct Ctl {
   int stack_slots = 0;      // values the construct keeps on the stack while its body runs
   Node* finally = nullptr;  // TRY: the block to run on the way out
   int close_slot = -1;      // a for-of loop: the local holding its iterator, closed when the loop is left early
+  bool async_close = false;  // a for-await loop: what return() gives is awaited
 };
 
 struct FS {
@@ -614,7 +615,7 @@ struct Compiler {
         fall = 1;
         break;
       case OP_DUP2: case OP_GET_SUPER_METHOD: fall = 2; break;
-      case OP_NEW_PRIVATE: case OP_GET_HELPER: case OP_ITER_STEP: case OP_ITER_REST: case OP_NEW_REGEX: fall = 1; break;
+      case OP_NEW_PRIVATE: case OP_IS_THROW: case OP_GET_HELPER: case OP_ITER_STEP: case OP_ITER_REST: case OP_NEW_REGEX: fall = 1; break;
       case OP_ITER_DONE: fall = -1; break;
       case OP_GET_PRIVATE: case OP_HAS_PRIVATE: case OP_SET_FIELDS: case OP_STATIC_BLOCK: case OP_SET_HOME: fall = -1; break;
       case OP_SET_PRIVATE: case OP_STATIC_FIELD: fall = -2; break;
@@ -1080,6 +1081,26 @@ struct Compiler {
     pop_scope();
   }
 
+  void close_loop(const Ctl& c) {
+    if (c.close_slot < 0) return;
+    if (c.async_close) async_close(c.close_slot, u"asyncClose");
+    else emit(OP_ITER_CLOSE, c.close_slot);
+  }
+  // Calls HELPER on the iterator in SLOT and awaits what it gives, if anything.
+  void async_close(int slot, const char16_t* helper) {
+    emit(OP_GET_HELPER, konst(helper));
+    emit(OP_PUSH_UNDEF);
+    emit(OP_GET_LOCAL, slot);
+    emit(OP_CALL, 1);
+    emit(OP_DUP);
+    emit(OP_PUSH_UNDEF);
+    emit(OP_SEQ);
+    int none = emit(OP_JMP_T);
+    emit(OP_YIELD, 0, 2);
+    patch(none);
+    emit(OP_POP);
+  }
+
   // Leaves every construct above the first KEEP: `finally` blocks run, and (POPS) the values loops keep on the stack go.
   void unwind(std::size_t keep, bool pops) {
     for (std::size_t i = fs->ctl.size(); i-- > keep;) {
@@ -1092,7 +1113,7 @@ struct Compiler {
           for (Ctl& c : tail) fs->ctl.push_back(std::move(c));
         }
       } else {
-        if (fs->ctl[i].close_slot >= 0) emit(OP_ITER_CLOSE, fs->ctl[i].close_slot);
+        close_loop(fs->ctl[i]);
         if (pops)
           for (int s = 0; s < fs->ctl[i].stack_slots; s++) emit(OP_POP);
       }
@@ -1117,7 +1138,7 @@ struct Compiler {
     }
     if (target < 0) return fail(n->flags ? "Undefined label '" + utf16_to_utf8(n->s) + "'" : is_continue ? "Illegal continue statement" : "Illegal break statement", n->line);
     unwind(target + 1, true);
-    if (!is_continue && fs->ctl[target].close_slot >= 0) emit(OP_ITER_CLOSE, fs->ctl[target].close_slot);
+    if (!is_continue) close_loop(fs->ctl[target]);
     int j = emit(OP_JMP);
     (is_continue ? fs->ctl[target].continues : fs->ctl[target].breaks).push_back(j);
   }
@@ -1525,7 +1546,12 @@ struct Compiler {
     emit(OP_PUSH_UNDEF);
     emit(OP_SWAP);
     emit(OP_CALL, 1);
+    int slot = new_slot(fs, true);
+    emit(OP_DUP);
+    emit(OP_INIT_LOCAL, slot);
     push_ctl(Ctl::LOOP, 1);
+    fs->ctl.back().close_slot = slot;
+    fs->ctl.back().async_close = true;
     int top = here();
     line = at;
     emit(OP_DUP);
@@ -1537,8 +1563,22 @@ struct Compiler {
     emit(OP_GET_PROP, konst(u"done"));
     int done = emit(OP_JMP_T);
     emit(OP_GET_PROP, konst(u"value"));
+    int h = emit(OP_TRY_PUSH, 0, 1);  // as in for-of: an exception of the body closes the iterator, one of next() does not
+    Ctl guard;
+    guard.k = Ctl::TRY;
+    fs->ctl.push_back(guard);
     body();
+    fs->ctl.pop_back();
+    emit(OP_TRY_POP);
     emit(OP_JMP, top);
+    patch(h);
+    emit(OP_IS_THROW);
+    int ret = emit(OP_JMP_F);
+    async_close(slot, u"asyncCloseQuiet");
+    emit(OP_THROW);
+    patch(ret);  // a generator's return() passing by
+    async_close(slot, u"asyncClose");
+    emit(OP_THROW);
     patch(done);
     emit(OP_POP);
     pop_ctl(top);
@@ -1694,6 +1734,9 @@ struct Compiler {
       default: return OP_INSTANCEOF;
     }
   }
+
+  // A function or class without a name: it takes the name of what it is the value of.
+  static bool anonymous(const Node* n) { return (n->t == N_FUNC || n->t == N_CLASS) && n->s.empty(); }
 
   // Pushes the arguments; true when they are one array (a spread among them).
   bool arguments(const std::vector<Node*>& args) {
@@ -1876,7 +1919,7 @@ struct Compiler {
             if (m->flags & PF_PRIVATE) {
               emit(OP_DEFINE_PRIVATE, 0);
             } else {
-              emit(OP_INIT_ELEM);
+              emit(OP_INIT_ELEM, 0, m->b && anonymous(m->b));
               emit(OP_POP);
             }
           }
@@ -1963,7 +2006,7 @@ struct Compiler {
             if (computed) {
               expr(pr->a);
               expr(pr->b);
-              emit(OP_INIT_ELEM);
+              emit(OP_INIT_ELEM, 0, anonymous(pr->b));
             } else if (pr->a->s == u"__proto__" && !(pr->flags & PF_SHORTHAND)) {
               expr(pr->b);
               emit(OP_SET_PROTO);

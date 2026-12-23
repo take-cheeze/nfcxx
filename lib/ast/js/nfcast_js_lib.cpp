@@ -153,8 +153,15 @@ bool define_from_desc(StateImpl& I, Object* o, const Key& k, Value desc, bool* r
   if (has_value && !I.get(desc, I.a_value, value)) return false;
   // What the object refuses: a new property when it is not extensible, a change to a non-configurable one.
   bool no = false;
+  if (o->cls == C_ARRAY && !k.is_index && k.atom == I.a_length && has_value) {  // a wrong length is a RangeError before anything else
+    double n;
+    std::uint32_t whole;
+    if (!I.to_number(value, n)) return false;
+    if (n != 4294967295.0 && !is_index_num(n, whole)) return I.throw_error("RangeError", "Invalid array length");
+    value = Value::number(n);
+  }
   if (!have) {
-    no = !o->extensible;
+    no = !o->extensible || (o->cls == C_ARRAY && k.is_index && static_cast<Array*>(o)->fixed_len && k.index >= static_cast<Array*>(o)->elems.size());
   } else if (!(old & P_CONFIG)) {
     bool was_acc = have == 2, to_acc = accessor || (was_acc && !has_value && !I.has_prop(d, I.key_atom(I.a_writable)));
     if ((fl & P_CONFIG) || ((fl ^ old) & P_ENUM) || was_acc != to_acc) no = true;
@@ -176,8 +183,12 @@ bool define_from_desc(StateImpl& I, Object* o, const Key& k, Value desc, bool* r
   }
   if (o->cls == C_ARRAY && !k.is_index && k.atom == I.a_length) {
     Array* arr = static_cast<Array*>(o);
-    if (has_value && !I.set_array_length(arr, value)) return false;
-    if (!(fl & P_WRITABLE)) arr->frozen = arr->sealed = true, arr->extensible = false;  // a read-only length: approximated by freezing
+    bool ok = true;
+    if (has_value && !I.set_array_length(arr, value, ok)) return false;
+    if (!(fl & P_WRITABLE)) arr->fixed_len = true;
+    if (ok) return true;
+    if (!rejected) return I.throw_type("Cannot redefine property: length");
+    *rejected = true;
     return true;
   }
   if (accessor) {
@@ -587,7 +598,7 @@ FN(function_proto_fn) { return NRes::ret(); }
 static bool plain_array(Value v) {
   if (v.t != T_OBJ || as_obj(v)->cls != C_ARRAY) return false;
   Array* a = static_cast<Array*>(as_obj(v));
-  return !a->sparse && !a->frozen && a->extensible;
+  return !a->sparse && !a->frozen && !a->fixed_len && a->extensible;
 }
 
 // The same method written in JavaScript over `length` and indexed properties (the prelude's generics), for other receivers.
@@ -609,7 +620,8 @@ FN(array_ctor) {
   Array* r = I.new_array();
   r->proto = proto_for(I, a, I.array_proto);
   if (a.argc == 1 && a.argv[0].t == T_NUM) {
-    TRY(I.set_array_length(r, a.argv[0]));
+    bool ok;
+    TRY(I.set_array_length(r, a.argv[0], ok));
   } else {
     r->elems.assign(a.argv, a.argv + a.argc);
   }
@@ -752,7 +764,7 @@ FN(array_concat) {
     if (len < 0) len = 0;
     if (len > 9007199254740991.0) len = 9007199254740991.0;
     if (static_cast<double>(r->elems.size()) + len > 9007199254740991.0) return I.throw_type("Array.prototype.concat: the result is too long");
-    if (static_cast<double>(r->elems.size()) + len > static_cast<double>(1u << 28)) return I.throw_error("RangeError", "Invalid array length");
+    if (static_cast<double>(r->elems.size()) + len > static_cast<double>(kMaxElems)) return I.throw_error("RangeError", "Invalid array length");
     std::size_t base = r->elems.size();
     r->elems.resize(base + static_cast<std::size_t>(len), Value::uninit());
     for (std::uint32_t k = 0; k < static_cast<std::uint32_t>(len); k++) {
@@ -3405,6 +3417,20 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     return out;
   } }.fromAsync;
   def(Array, 'fromAsync', function fromAsync(items, f = undefined, t = undefined) { return fromAsyncBody.call(this, items, f, t); });
+  // Leaving a `for await` early: the promise of what return() gives (undefined: there is none), an object once settled;
+  // the quiet one is for leaving by an exception, which nothing return() does replaces.
+  G.asyncClose = function (it) {
+    var m = it.return;
+    if (m === undefined || m === null) return undefined;
+    return Promise.resolve(m.call(it)).then(function (r) { if (!isObj(r)) throw new TypeError('Iterator result ' + String(r) + ' is not an object'); });
+  };
+  G.asyncCloseQuiet = function (it) {
+    try {
+      var m = it.return;
+      if (m === undefined || m === null) return undefined;
+      return Promise.resolve(m.call(it)).then(undefined, function () {});
+    } catch (e) { return undefined; }
+  };
   // What `for await` walks: the object's async iterator, or its sync one with each value awaited.
   G.asyncIter = function (obj) {
     var m = obj[Symbol.asyncIterator];
@@ -3807,7 +3833,7 @@ void StateImpl::init_lib() {
                {&a_empty, ""},                {&a_undefined, "undefined"},       {&a_null, "null"},               {&a_true, "true"},
                {&a_false, "false"},           {&a_object, "object"},             {&a_function, "function"},       {&a_number, "number"},
                {&a_string, "string"},         {&a_boolean, "boolean"},           {&a_symbol, "symbol"},           {&a_callee, "callee"},
-               {&a_toJSON, "toJSON"},         {&a_proto, "__proto__"},           {&a_index, "index"},             {&a_input, "input"},
+               {&a_toJSON, "toJSON"},         {&a_proto, "__proto__"},           {&a_index, "index"},             {&a_lastIndex, "lastIndex"},     {&a_groups, "groups"},             {&a_input, "input"},
                {&a_cause, "cause"},           {&a_join, "join"}};
   for (auto& n : names) {
     *n.slot = intern_ascii(n.text);

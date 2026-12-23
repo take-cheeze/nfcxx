@@ -304,24 +304,30 @@ Value StateImpl::iter_result(Value v, bool done) {
 bool StateImpl::resume_gen(GenObj* g, int mode, Value v, RetKind rk, int aux) {
   if (g->state == G_RUNNING) return throw_type("Generator is already running");
   if (g->state == G_SUSPENDED && g->delegating && mode != 0) {
+    auto inside = [&] {  // what the delegate throws is thrown at the yield*
+      g->delegating = false;
+      Value e = exc;
+      has_exc = false;
+      return resume_gen(g, 1, e, rk, aux);
+    };
     // Suspended in yield*: throw() and return() go to the delegate first.
     Value it = g->stack.back(), m;
     if (it.t == T_OBJ && as_obj(it)->cls != C_ITER) {
-      if (!get(it, intern_ascii(mode == 1 ? "throw" : "return"), m)) return false;
-      if (is_callable(m)) {
+      if (!get(it, intern_ascii(mode == 1 ? "throw" : "return"), m)) return inside();
+      if (!m.is_nullish()) {
+        if (!is_callable(m)) {
+          throw_type("The iterator's %s is not a function", mode == 1 ? "throw" : "return");
+          return inside();
+        }
         g->state = G_RUNNING;
         Value r, d, x;
         bool ok = call(m, it, &v, 1, r);
         g->state = G_SUSPENDED;
-        if (!ok) {
-          g->delegating = false;
-          Value e = exc;
-          has_exc = false;
-          return resume_gen(g, 1, e, rk, aux);
-        }
-        if (r.t != T_OBJ) return throw_type("Iterator result %s is not an object", inspect(r, 1).c_str());
-        if (!get(r, a_done, d) || !get(r, a_value, x)) return false;
-        if (!truthy(d)) return deliver(*this, g->is_async ? x : iter_result(x, false), rk, aux);
+        if (ok && r.t != T_OBJ) ok = throw_type("Iterator result %s is not an object", inspect(r, 1).c_str());
+        ok = ok && get(r, a_done, d);
+        if (ok && !truthy(d) && !g->is_async) return deliver(*this, r, rk, aux);
+        if (!ok || !get(r, a_value, x)) return inside();
+        if (!truthy(d)) return deliver(*this, x, rk, aux);
         g->delegating = false;
         if (mode == 2) return resume_gen(g, 2, x, rk, aux);
         g->stack.pop_back();  // the delegate is done: the yield* expression is its value
@@ -331,9 +337,9 @@ bool StateImpl::resume_gen(GenObj* g, int mode, Value v, RetKind rk, int aux) {
       if (mode == 1) {
         // No throw method: the delegate is closed and the protocol violation reported.
         Value ret;
-        if (!get(it, intern_ascii("return"), ret)) return false;
+        if (!get(it, intern_ascii("return"), ret)) return inside();
         Value ignored;
-        if (is_callable(ret) && !call(ret, it, nullptr, 0, ignored)) return false;
+        if (is_callable(ret) && !call(ret, it, nullptr, 0, ignored)) return inside();
         g->delegating = false;
         throw_type("The iterator does not provide a 'throw' method");
         Value e = exc;
@@ -548,6 +554,18 @@ inline int fast_get(StateImpl& I, Object* o, GcObj* atom, Value& out) {
     }
   }
   return 0;
+}
+
+// A function or class that has no name yet, as the value of the computed key K: named after it.
+void name_value(StateImpl& I, Value v, const Key& k) {
+  if (v.t != T_OBJ || as_obj(v)->cls != C_FUNCTION) return;
+  Function* fn = static_cast<Function*>(as_obj(v));
+  if (!fn->materialized) {
+    fn->name = I.key_name(k, nullptr);
+    return;
+  }
+  Prop* p = I.find_own(fn, I.a_name);  // a class with static members may have a `name` of its own
+  if (p && p->flags == P_CONFIG && p->v.t == T_STR && as_str(p->v)->s.empty()) p->v = sv(I.key_name(k, nullptr));
 }
 
 // The slow paths of the operators: operands at sp[-2] and sp[-1], the result replaces them.
@@ -1113,7 +1131,7 @@ reload:
             NEXT;
           }
           // a hole, or the element just past the end, of an ordinary array (PLAIN_PROTOS: no setter can be in the way)
-          if (is_index_num(kv.n, i) && i <= a->elems.size() && !a->frozen && !a->sparse && a->extensible && !a->is_proxy && a->proto == array_proto && plain_protos()) {
+          if (is_index_num(kv.n, i) && i <= a->elems.size() && !a->frozen && !a->fixed_len && !a->sparse && a->extensible && !a->is_proxy && a->proto == array_proto && plain_protos()) {
             if (i == a->elems.size()) a->elems.push_back(v);
             else a->elems[i] = v;
             sp[-3] = v;
@@ -1263,7 +1281,7 @@ reload:
             std::uint8_t fl = 0;
             int have = get_own(as_obj(f->thisv), k, cur, &fl);
             if (have == 1 && (fl & P_WRITABLE)) CHECK(define_own(as_obj(f->thisv), k, v, fl));
-            else if (!have) CHECK(define_own(as_obj(f->thisv), k, v, P_ALL));
+            else if (!have && as_obj(f->thisv)->extensible) CHECK(define_own(as_obj(f->thisv), k, v, P_ALL));
             else if (code->strict) {
               throw_type("Cannot assign to a read only property through super");
               goto do_throw;
@@ -1710,11 +1728,12 @@ reload:
         bool was_entry = f->entry;
         sp = f->base - 2;
         fp--;
-        if (!g->is_async && !was_entry && rk == R_FOROF) {  // a for-of takes the value: no result object to make and read back
+        bool raw = (in.b & 1) && g->raw;
+        if (!g->is_async && !was_entry && rk == R_FOROF && !raw) {  // a for-of takes the value: no result object to make and read back
           *sp++ = v;
           goto reload;
         }
-        if (!g->is_async) v = iter_result(v, false);
+        if (!g->is_async && !raw) v = iter_result(v, false);
         if (was_entry) {
           *sp++ = v;
           run_depth--;
@@ -1759,7 +1778,11 @@ reload:
         CHECK(iter_close(sp[-1], in.b != 0 && !sp[-2].is_uninit()));
         sp--;
         break;
-      CASE(OP_ITER_CLOSE) CHECK(iter_close(base[in.a], in.b != 0)); break;
+      CASE(OP_ITER_CLOSE) CHECK(iter_close(base[in.a], in.b != 0 && !sp[-1].is_uninit())); break;  // b: as in ITER_DONE
+      CASE(OP_IS_THROW)  // [what a handler got] -> also whether it is an exception, not a generator's return()
+        sp[0] = Value::boolean(!sp[-1].is_uninit());
+        sp++;
+        break;
       CASE(OP_NEW_REGEX) {
         Value r;
         CHECK(regex_literal(as_str(code->consts[in.a]), as_str(code->consts[in.b]), r));
@@ -1799,11 +1822,13 @@ reload:
         break;
       CASE(OP_DELEGATE) {
         // [delegate, value to send]: its next result's value is left to yield, or the expression ends with it
+        f->gen->raw = false;
         Value it = sp[-2], x;
         bool done;
         if (as_obj(it)->cls == C_ITER) {
           iter_step(static_cast<IterObj*>(as_obj(it)), x, done);
         } else {
+          f->gen->raw = true;
           Value next, r, d;
           CHECK(get(it, a_next, next));
           CHECK(call(next, it, sp - 1, 1, r));
@@ -1813,7 +1838,8 @@ reload:
           }
           CHECK(get(r, a_done, d));
           done = truthy(d);
-          CHECK(get(r, a_value, x));
+          x = r;  // passed on as it is; only the last one's value is taken
+          if (done) CHECK(get(r, a_value, x));
         }
         if (done) {
           sp[-2] = x;
@@ -1945,6 +1971,7 @@ reload:
       CASE(OP_INIT_ELEM) {
         Key k;
         CHECK(to_key(sp[-2], k));
+        if (in.b) name_value(*this, sp[-1], k);
         CHECK(define_own(as_obj(sp[-3]), k, sp[-1], P_ALL));
         sp -= 2;
         break;

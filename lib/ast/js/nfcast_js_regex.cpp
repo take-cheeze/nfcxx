@@ -1359,7 +1359,7 @@ static bool regex_init(StateImpl& I, RegexObj* r, Str* pattern, Str* flags) {
   r->prog = prog;
   r->source = pattern;
   r->flags = flags;
-  return I.put(ov(r), I.intern_ascii("lastIndex"), Value::number(0));
+  return I.put(ov(r), I.a_lastIndex, Value::number(0));
 }
 
 RegexObj* StateImpl::new_regex(Object* proto) {
@@ -1367,7 +1367,7 @@ RegexObj* StateImpl::new_regex(Object* proto) {
   r->cls = C_REGEXP;
   r->proto = proto;
   link(r, G_OBJ);
-  add_prop(r, intern_ascii("lastIndex"), Value::number(0), P_WRITABLE);
+  add_prop(r, a_lastIndex, Value::number(0), P_WRITABLE);
   return r;
 }
 
@@ -1414,10 +1414,9 @@ FN(regexp_ctor) {
 
 // RegExpBuiltinExec up to the match: lastIndex is read, and written as the flags say. FOUND: CAPS holds the match.
 static bool exec_find(StateImpl& I, Value rx, RegexObj* r, Str* str, std::vector<int>& caps, bool& found) {
-  Str* a_lastIndex = I.intern_ascii("lastIndex");
   Value lv;
   double last;
-  if (!I.get(rx, a_lastIndex, lv) || !I.to_integer(lv, last)) return false;
+  if (!I.get(rx, I.a_lastIndex, lv) || !I.to_integer(lv, last)) return false;
   if (last < 0) last = 0;
   const std::u16string& f = r->flags->s;
   bool global = f.find(u'g') != std::u16string::npos, sticky = f.find(u'y') != std::u16string::npos;
@@ -1426,7 +1425,7 @@ static bool exec_find(StateImpl& I, Value rx, RegexObj* r, Str* str, std::vector
   found = last <= static_cast<double>(s.size()) && regex_search(r->prog, s, static_cast<std::size_t>(last), sticky, caps);
   if (global || sticky) {
     I.strict_put = true;
-    if (!I.put(rx, a_lastIndex, Value::number(found ? caps[1] : 0))) return false;
+    if (!I.put(rx, I.a_lastIndex, Value::number(found ? caps[1] : 0))) return false;
   }
   return true;
 }
@@ -1469,9 +1468,9 @@ static Value exec_result(StateImpl& I, RegexObj* r, Str* str, const std::vector<
     groups = ov(g);
     igroups = ov(ig);
   }
-  I.add_prop(res, I.intern_ascii("groups"), groups, P_ALL);
+  I.add_prop(res, I.a_groups, groups, P_ALL);
   if (ind) {
-    I.add_prop(ind, I.intern_ascii("groups"), igroups, P_ALL);
+    I.add_prop(ind, I.a_groups, igroups, P_ALL);
     I.add_prop(res, I.intern_ascii("indices"), ov(ind), P_ALL);
   }
   return ov(res);
@@ -1498,10 +1497,9 @@ FN(regexp_exec_all) {
   Str* str = as_str(a[1]);
   int mode = static_cast<int>(a[2].n);
   Array* out = I.new_array(0);
-  Str* a_lastIndex = I.intern_ascii("lastIndex");
   if (mode) {
     I.strict_put = true;
-    TRY(I.put(a[0], a_lastIndex, Value::number(0)));
+    TRY(I.put(a[0], I.a_lastIndex, Value::number(0)));
   }
   std::vector<int> caps;
   const std::u16string& s = str->s;
@@ -1515,7 +1513,7 @@ FN(regexp_exec_all) {
       std::size_t at = static_cast<std::size_t>(caps[1]);
       bool pair = r->flags->s.get().find_first_of(u"uv") != std::u16string::npos && at + 1 < s.size() && s[at] >= 0xd800 && s[at] < 0xdc00 && s[at + 1] >= 0xdc00 && s[at + 1] < 0xe000;
       I.strict_put = true;
-      TRY(I.put(a[0], a_lastIndex, Value::number(static_cast<double>(at + (pair ? 2 : 1)))));
+      TRY(I.put(a[0], I.a_lastIndex, Value::number(static_cast<double>(at + (pair ? 2 : 1)))));
     }
   }
   return NRes::ret(ov(out));
