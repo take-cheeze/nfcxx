@@ -20,7 +20,7 @@ cases = {
   'exception_hook' => ['class E < StandardError; def self.exception(x); nil; end; end; raise E, "x"', '(NotImplementedError)'],
   'format_hook' => ['class E < StandardError; def to_s; "custom"; end; end; raise E', '(NotImplementedError)'],
   'object' => ['raise StandardError.new("constructed")', 'constructed (StandardError)'],
-  'nonstring' => ['raise StandardError, 123', '(NotImplementedError)']
+  'nonstring' => ['raise StandardError, 123', '123 (StandardError)']
 }
 Dir.mktmpdir('mrbbc-exceptions') do |dir|
   %w[8 4 16].each do |value|
