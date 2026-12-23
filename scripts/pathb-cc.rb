@@ -180,7 +180,7 @@ end
 def first_line(path)
   return "" unless File.file?(path)
 
-  File.readlines(path, chomp: true).first.to_s
+  File.read(path).split("\n").first.to_s
 end
 
 # basename of the source without its extension: basename "${src%.*}"
@@ -302,6 +302,7 @@ avx2 = 0
 trapchk = 0
 trapimp = 0
 uchar = 0
+openmp = 0        # --openmp: OpenMP (docs/notes/pathb-openmp.md), hosted x86-64 and arm64 Linux
 borrow_gate = 0   # --borrow-gate
 proof_gate = 0    # --proof-gate (check with pathb-proof and stop)
 proof_on = 0      # --proof (check with pathb-proof before compiling)
@@ -333,6 +334,7 @@ while !args.empty?
   when "--proof-check-nan" then proof_opts << "--check-nan"
   when "--proof-lean-kernel" then proof_opts << "--lean-kernel"
   when /\A--proof-spec=/ then proof_opts << "--spec=#{x.delete_prefix("--proof-spec=")}"
+  when "--openmp" then openmp = 1
   when "--safe-pointers" then safe_on = 1
   when "--asan" then asan_on = 1
   when "--profile-ir" then ir_count = "clone"
@@ -452,6 +454,8 @@ if mingw == 1
   nopie = []
 end
 
+die("pathb-cc: --openmp is for x86-64 and arm64 Linux, not --i386, --target=mingw64 or --target=csky") if openmp == 1 && (i386 == 1 || mingw == 1 || csky == 1)
+
 tmp = Dir.mktmpdir("pathb-cc")
 at_exit { FileUtils.rm_rf(tmp) }
 n = stem_of(src)
@@ -504,9 +508,16 @@ if LTO[:ir]
 elsif ENV["PATHB_IR"].to_s.empty?
   dump_opts << "--ir-noinline" if emitter == "ssa"   # the SSA route's inliner honours noinline
   if proof_gate == 0
-    frc = tmo_status(timeout_s, vec_env, *dump_cmd, "--ir", *dump_opts, *opts, src, out: ir)
+    omp_opt = openmp == 1 ? ["--openmp"] : []
+    frc = tmo_status(timeout_s, vec_env, *dump_cmd, "--ir", *omp_opt, *dump_opts, *opts, src, out: ir)
     warn("pathb-cc: #{src}: the front end ran over #{timeout_s} s (--timeout) and was stopped") if frc == 124
     exit frc unless frc == 0
+    if openmp == 1   # the code that other threads run becomes functions of its own, before anything else reads the IR
+      omp_ir = File.join(tmp, "#{n}.omp.ir")
+      orc = status_of(RUBY, File.join(ROOT, "scripts", "pathb-omp.rb"), ir, out: omp_ir)
+      die("pathb-cc: #{src}: OpenMP: the outlining pass failed (status #{orc})", 1) unless orc == 0
+      FileUtils.mv(omp_ir, ir)
+    end
     if File.size?(vec_list)
       vec_obj, vec_why = PathbVecHelpers.build(vec_list, tmp, csky == 1 ? "#{csky_prefix}g++" : "c++")
       if vec_why

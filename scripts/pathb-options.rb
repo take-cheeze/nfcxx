@@ -58,6 +58,18 @@ module PathbOptions
     `uname -s`.chomp == "Linux" && %w[x86_64 aarch64].include?(`uname -m`.chomp)
   end
 
+  # -fopenmp (docs/notes/pathb-openmp.md): the pragmas are compiled where the host has gcc's libgomp
+  OPENMP = %w[-fopenmp -fno-openmp].freeze
+
+  def openmp?(options)
+    options.reverse.find { |x| OPENMP.include?(x) } == "-fopenmp" && stack_protector_host?
+  end
+
+  # what the message of a build that goes to the gcc backend adds: its C++ front end drops the pragmas
+  def openmp_note(options)
+    openmp?(options) ? "; `#pragma omp` has no effect there" : ""
+  end
+
   # scripts/pathb-cc.rb's options for the options of the link's list (the last of a group wins)
   def flags(options)
     out = []
@@ -67,6 +79,7 @@ module PathbOptions
     out << init if init
     trapv = options.reverse.find { |x| x == "-ftrapv" || x == "-fno-trapv" }
     out << "--overflow=trap" if trapv == "-ftrapv"
+    out << "--openmp" if openmp?(options)
     out
   end
 
@@ -107,7 +120,7 @@ module PathbOptions
     return :refuse if match?(REFUSED, option)
     return :ok if AUTO_INIT.include?(option)
     return option == "-fno-stack-protector" || stack_protector_host? ? :ok : :ignored if STACK_PROTECTOR.key?(option)
-    return :ok if match?(OK, option)
+    return :ok if match?(OK, option) || (option == "-fopenmp" && stack_protector_host?)
 
     :ignored
   end

@@ -125,9 +125,9 @@ The gcc back end refuses every option that is not in the table (eccp says `unkno
   `-fshort-double`, `-fabi-version=`, ...) is refused with status 2.
 - A hint for GCC's optimizer or its messages (`-fno-plt`, `-ffast-math`, `-fdiagnostics-color=`, ...) is accepted silently.
 - Any other `-f` or `--` option gets `nfcxx: warning: unknown option NAME ignored`. CMake's `check_cxx_compiler_flag` reads that
-  message as "not supported", so a project leaves the option out. `-fopenmp` is in this
-  group: the pragmas have no effect, so their code runs on one thread (the link still gets libgomp). So are the stack protector's
-  options on a host other than x86-64 or arm64 Linux.
+  message as "not supported", so a project leaves the option out. On a host other than x86-64 or arm64 Linux, `-fopenmp` (the
+  pragmas have no effect there) and the stack protector's options get a warning too.
+- `-fopenmp` compiles the pragmas on x86-64 and arm64 Linux: `docs/notes/pathb-openmp.md`.
 
 ## The rpg-maker-clone desktop target, built with nfcxx as CXX (2026-10-10)
 

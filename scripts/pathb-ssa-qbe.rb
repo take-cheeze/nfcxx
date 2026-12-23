@@ -2372,6 +2372,13 @@ end
       @lines << "  call $__pathb_fence()"
     end
 
+    # the value of an integer literal operand that is negative as a 32-bit int, else nil
+    def negative_word(text)
+      return nil unless text.match?(/\A-?\d+\z/)
+      v = text.to_i & 0xffffffff
+      v >= 0x80000000 ? v - 0x100000000 : nil
+    end
+
     def let_lines(r, t, rv)
       dst = reg(r)
       (@ptr_defs ||= {})[r] = rv if %w[offset bitcast index unaligned-ptr].include?(head(rv))
@@ -2395,6 +2402,10 @@ end
             @lines << "  #{dst} =l sub #{a}, #{-b.to_i}"
           elsif head(rv) == "wadd" && c == "l" && wide_literal?(a)
             @lines << "  #{dst} =l sub #{b}, #{-a.to_i}"
+          elsif c == "w" && head(rv) != "wmul" && (n = negative_word(b))
+            # x + -1 is x - 1, and x - -1 is x + 1: QBE's loop strength reduction reads the step of `i = i + C` as 64 bits, so an
+            # address indexed by i would move by (2**32 - 1) elements
+            @lines << "  #{dst} =w #{head(rv) == "wadd" ? "sub" : "add"} #{a}, #{-n}"
           else
             @lines << "  #{dst} =#{c} #{Qbe::BIN[head(rv)]} #{a}, #{b}"
           end
@@ -2459,7 +2470,9 @@ end
           # A 1- or 2-byte __atomic_* result is defined in its low bits only (the ABI): extend it to the object's type.
           raw = fresh
           @lines << "  #{raw} =w #{call_text(rv)}"
-          ext = if unqual(rv[1]).include?("unsigned") || unqual(rv[1]) == "bool"
+          ext = if unqual(rv[1]) == "bool"   # a compare-exchange's result, whatever the size of the object
+                  "extub"
+                elsif unqual(rv[1]).include?("unsigned")
                   rv[2].raw.delete('"')[-1] == "1" ? "extub" : "extuh"
                 else
                   rv[2].raw.delete('"')[-1] == "1" ? "extsb" : "extsh"

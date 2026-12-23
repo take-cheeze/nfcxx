@@ -2676,6 +2676,10 @@ static void ir_stmt_init(a_statement_ptr s, int d);
 static int ir_ends_in_return(a_statement_ptr body);
 static ir_val ir_rval(an_expr_node_ptr e);
 
+/* OpenMP (nfcxx_omp.h): an expression node that stands for a value computed before, or for an object at another address */
+static int ir_omp_nsub;
+static int ir_omp_sub_of(an_expr_node_ptr e, int addr, ir_val *v);
+
 /* The function scope being lowered (its vla_dimensions list finds the dimension variable of a VLA type). */
 static a_scope_ptr ir_cur_scope;
 
@@ -3175,7 +3179,9 @@ static an_expr_node_ptr ir_choose_operand(an_expr_node_ptr e)
 
 static ir_val ir_rval(an_expr_node_ptr e)
 {
+  ir_val sub;
   if (e == NULL) return ir_mk_void();
+  if (ir_omp_nsub != 0 && ir_omp_sub_of(e, 0, &sub)) return sub;
   switch (e->kind) {
 #if BUILTIN_FUNCTIONS_ENABLED
     case enk_builtin_choose_expr: {
@@ -3247,7 +3253,9 @@ static ir_val ir_rval(an_expr_node_ptr e)
 /* The address of an lvalue (or of an aggregate value). */
 static ir_val ir_lval(an_expr_node_ptr e)
 {
+  ir_val sub;
   if (e == NULL) return ir_mk_void();
+  if (ir_omp_nsub != 0 && ir_omp_sub_of(e, 1, &sub)) return sub;
   if (e->kind == enk_variable && ir_var_is_reg(e->variant.variable.ptr))
     return ir_gap(e->type, "address of a global register variable", 2, (int)enk_variable); /* no storage: asm operands use ir_asm_out_lval */
   if (e->kind == enk_variable) {
@@ -9323,6 +9331,8 @@ static void ir_guarded_atexit(an_expr_node_ptr e, int d)
   ir_close(4); /* then, if (acquire), then, if (flag) */
 }
 
+#include "nfcxx_omp.h"
+
 static void ir_stmt(a_statement_ptr s, int d)
 {
   ir_depth = d;
@@ -9330,6 +9340,7 @@ static void ir_stmt(a_statement_ptr s, int d)
     ir_line(d, "(nil-stmt)");
     return;
   }
+  if (ir_omp && (s->has_associated_pragma || s == ir_omp_last || s == ir_omp_done || ir_omp_inside(s) != NULL) && ir_omp_stmt(s, d)) return;
   if (s->kind != stmk_block && s->kind != stmk_empty && s->kind != stmk_label) ir_loc_stmt(s, d);
   switch (s->kind) {
     case stmk_empty:
@@ -9358,9 +9369,11 @@ static void ir_stmt(a_statement_ptr s, int d)
       ir_decl_rec *mark = ir_decl_top;
       a_scope_ptr cl_scope = s->variant.block.extra_info != NULL ? ir_cl_enter(s->variant.block.extra_info->assoc_scope) : NULL;
       int cu_mark = ir_cu_n;
+      ir_omp_scope *omp_mark = ir_omp_enter(s->variant.block.extra_info != NULL ? s->variant.block.extra_info->assoc_scope : NULL);
       ir_note(1, stmk_block, 1);
       ir_line(d, "(block");
       ir_stmt_list(s->variant.block.statements, d + 1);
+      ir_omp_leave(omp_mark);
       ir_cu_close(cu_mark, d + 1, !ir_ends_in_return(s));
       if (!ir_block_leaves_locals(s)) ir_fact_close_to(mark, d + 1, !ir_ends_in_return(s));
       ir_cl_leave(cl_scope, d + 1, !ir_ends_in_return(s));
@@ -9438,6 +9451,7 @@ static void ir_stmt(a_statement_ptr s, int d)
     case stmk_for: {
       a_for_loop_ptr extra = s->variant.for_loop.extra_info;
       int cu_mark = ir_cu_n;
+      ir_omp_scope *omp_mark = ir_omp_enter(extra != NULL ? extra->for_init_scope : NULL);
       ir_note(1, stmk_for, 1);
       if (extra != NULL && extra->initialization != NULL) ir_stmt(extra->initialization, d);
       ir_line(d, "(loop");
@@ -9459,6 +9473,7 @@ static void ir_stmt(a_statement_ptr s, int d)
       }
       ir_close(1);
       ir_close(1);
+      ir_omp_leave(omp_mark);
       ir_cu_close(cu_mark, d, 1);
       return;
     }
@@ -9927,11 +9942,13 @@ static void ir_function(a_routine_ptr rout)
     ir_labels_scanned = 1;
   }
   (void)ir_cl_enter(scope);
+  (void)ir_omp_enter(scope);
   if (scope->assoc_block->kind == stmk_block) {
     ir_stmt_list(scope->assoc_block->variant.block.statements, 1);
   } else {
     ir_stmt(scope->assoc_block, 1);
   }
+  ir_omp_leave(NULL);
   /* The function's locals and parameters end here, unless the body ends in a return (which closed them). */
   ir_cu_close(0, 1, !ir_ends_in_return(scope->assoc_block));
   ir_fact_close_to(NULL, 1, !ir_ends_in_return(scope->assoc_block));
@@ -10244,6 +10261,7 @@ void nfcxx_ir_back_end(void)
   ir_buf_open(&ir_out_data);
   ir_buf_open_file(&ir_out_funcs);
   ir_mod.n = 0;
+  ir_omp_module();
 
   /* A weakref variable first: its target is then printed as the weak declaration the weakref makes it. */
   for (var = scope->variables; var != NULL; var = var->next) {

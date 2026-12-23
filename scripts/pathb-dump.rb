@@ -64,6 +64,10 @@ while i < args.size
   # --nsw: signed + - * that C++ leaves undefined on overflow are nadd, nsub, nmul (be/nfcxx_ir.c ir_nsw; the CUDA device
   # pass gives it, scripts/nfcxx-cuda-device.rb)
   when "--nsw" then env["NFCXX_IR_NSW"] = "1"
+  # --openmp: `#pragma omp` lines are lowered (be/nfcxx_omp.h), and _OPENMP is what g++ -fopenmp has
+  when "--openmp"
+    env["NFCXX_IR_OPENMP"] = "1"
+    user_opts << "-D_OPENMP=201511"
   when "--cuda-device" then cuda_device = true
   when "--freestanding" then hosted = "0"
   when "--eh-runtime" then eh_runtime = true

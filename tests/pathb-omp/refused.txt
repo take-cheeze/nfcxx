@@ -1,0 +1,12 @@
+# a directive | the words of the refusal; each stands before `for (i = 0; i < 9; i++) s += i;` in a function (int i, s, a[9])
+omp target|this directive is not supported on Path B
+omp teams|this directive is not supported on Path B
+omp parallel for ordered|ordered
+omp parallel for schedule(static) collapse(2)|collapse
+omp taskloop|this directive is not supported on Path B
+omp parallel copyin(s)|copyin
+omp parallel reduction(mine : s)|reduction
+omp parallel private(nothere)|is not a variable
+omp task depend(in: a[0:4]) shared(s)|array section
+omp atomic|atomic
+omp no_such_directive|no_such_directive

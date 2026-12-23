@@ -1,0 +1,1 @@
+- Path B compiles OpenMP pragmas under `-fopenmp` on x86-64 and arm64 Linux, in C and C++, with GCC's libgomp: parallel regions, worksharing loops and sections, single, master, critical, atomic, tasks with dependences, reductions and the data-sharing clauses. A directive or clause it does not support is an error, not ignored.

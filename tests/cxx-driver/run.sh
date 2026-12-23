@@ -371,8 +371,9 @@ if [ "$NFCXX_BACKEND" = pathb ]; then
     if [ $rc = 0 ] && [ "$(grep -c "warning: unknown option .* ignored" <<<"$out")" = 2 ]; then ok "pathb ($route): one warning for each unknown option"
     else bad "pathb ($route): one warning for each unknown option" "rc $rc: $out"; fi
     c10 "${r10[@]}" -fopenmp
-    if [ $rc = 0 ] && grep -q "OpenMP pragmas have no effect" <<<"$out"; then ok "pathb ($route): -fopenmp warns"
-    else bad "pathb ($route): -fopenmp warns" "rc $rc: $out"; fi
+    if [ "$(uname -s)" = Linux ]; then w=0; else w=1; fi   # compiled on Linux (tests/pathb-omp), a warning elsewhere
+    if [ $rc = 0 ] && [ "$(grep -c "OpenMP pragmas have no effect" <<<"$out")" = $w ]; then ok "pathb ($route): -fopenmp ($w warnings)"
+    else bad "pathb ($route): -fopenmp ($w warnings)" "rc $rc: $out"; fi
     printf 'int main() { return 0; }\n' > "$tmp/src/m10.cpp"; "${r10[@]}" -c "$tmp/src/m10.cpp" -o "$tmp/m10.o"
     if out=$("${r10[@]}" "$tmp/m10.o" -fopenmp -fno-exceptions -o "$tmp/m10" 2>&1) && [ -z "$out" ]; then ok "pathb ($route): a link of objects does not warn"
     else bad "pathb ($route): a link of objects does not warn" "$out"; fi

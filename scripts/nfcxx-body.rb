@@ -842,14 +842,19 @@ module NfcxxBody
   def pb_flags
     flags = a("pb_flags").dup
     flags.unshift("--ir-opt=#{v("ir_opt")}") if flag?("ir_opt_set")
-    flags.concat(PathbOptions.flags(a("files")) - flags)
+    flags.concat(PathbOptions.flags(a("files") + openmp_options) - flags)
     flags
+  end
+
+  # -fopenmp as it was given: the argument loop made it -lgomp
+  def openmp_options
+    @argv.select { |x| PathbOptions::OPENMP.include?(x) }
   end
 
   # the default backend failed on one source: the program is built again with gcc (the body's fallback_gcc)
   def fail_fallback(source, status)
     raise Exit.new(status) unless flag?("default_backend")
-    raise Fallback, "nfcxx: Path B did not build #{source} (status #{status}); building the program with the gcc backend, which compiles with C semantics (-fwrapv -fno-strict-aliasing)"
+    raise Fallback, "nfcxx: Path B did not build #{source} (status #{status}); building the program with the gcc backend, which compiles with C semantics (-fwrapv -fno-strict-aliasing)#{PathbOptions.openmp_note(openmp_options)}"
   end
 
   # --- the compile cache ---------------------------------------------------------------------------------------------------
@@ -920,8 +925,7 @@ module NfcxxBody
     if v("backend") == "pathb" && !(a("srcs") + a("cfiles")).empty?
       refused = PathbOptions.refusal(a("files"))
       fail!(refused, 2) if refused
-      openmp = @argv.include?("-fopenmp") ? ["-fopenmp"] : [] # the argument loop made it -lgomp
-      PathbOptions.warnings(a("files") + openmp).each { |w| $stderr.puts(w) }
+      PathbOptions.warnings(a("files") + openmp_options).each { |w| $stderr.puts(w) }
     end
     if v("backend") == "pathb" && flag?("compile_only") && v("ncpp").to_i > 0
       backend_span("pathb (cached compile)", "pathb") { cache_route_pathb }

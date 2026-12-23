@@ -637,6 +637,7 @@ class Plan
     argv += ["-x", @xlang] unless @xlang.empty?
     argv += @ppflags
     argv += @cflags
+    argv << "-fopenmp" if PathbOptions.openmp?(@files) # its macro, _OPENMP
     argv += @sysdirs.map { |d| "-isystem#{d}" }
     argv += @preinc.flat_map { |h| ["-include", h] }
     argv += @srcs
@@ -704,7 +705,7 @@ class Plan
     return if status.zero?
     exit_with("nfcxx: pathb-cc status #{status} on #{source}", status) unless @default_backend
     warn "nfcxx: Path B did not build #{source} (status #{status}); building the program with the gcc backend, which " \
-         "compiles with C semantics (-fwrapv -fno-strict-aliasing)"
+         "compiles with C semantics (-fwrapv -fno-strict-aliasing)#{PathbOptions.openmp_note(@args)}"
     @lines << ["EXEC", "env", "NFCXX_BACKEND=gcc", DRIVER, *@args]
     raise PlanExec
   end
@@ -714,7 +715,7 @@ class Plan
   def check_line(source)
     if @default_backend
       ["CHECK", "gcc", "nfcxx: Path B did not build #{source} (status ",
-       "); building the program with the gcc backend, which compiles with C semantics (-fwrapv -fno-strict-aliasing)",
+       "); building the program with the gcc backend, which compiles with C semantics (-fwrapv -fno-strict-aliasing)#{PathbOptions.openmp_note(@args)}",
        "env", "NFCXX_BACKEND=gcc", DRIVER, *@args]
     else
       ["CHECK", "exit"]
@@ -980,7 +981,7 @@ class CompilePlan
   def check(file)
     if scalar("default_backend") == "1"
       @lines << ["CHECK", "gcc", "nfcxx: Path B did not build #{file} (status ",
-                 "); building the program with the gcc backend, which compiles with C semantics (-fwrapv -fno-strict-aliasing)",
+                 "); building the program with the gcc backend, which compiles with C semantics (-fwrapv -fno-strict-aliasing)#{PathbOptions.openmp_note(list("nfcxx_argv"))}",
                  "env", "NFCXX_BACKEND=gcc", "#{root}/nfcxx", *list("nfcxx_argv")]
     else
       @lines << ["CHECK", "exit"]
