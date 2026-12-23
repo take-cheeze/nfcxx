@@ -1869,8 +1869,8 @@ no second `malloc`. `ary_inline` tells such an array apart by its items pointer.
 of their own the first time the array grows past them, and `free_object` does not free inline items. Only those two
 functions and `new_ary_value` assign or free an array's items.
 
-A literal array whose only use comes right after it never escapes (`ary_fuse` in `lower_irep`). There are three
-patterns:
+A literal array whose only use comes right after it never escapes (`ary_fuse` in `lower_irep`). There are four
+patterns (the fourth, `include?`, is under "Literal arrays that are only asked `include?`" below):
 
 - **A builtin call.** A blockless call without arguments of `min`, `max`, `sum`, `first`, `last`, `size`, `length` or
   `empty?` follows the array. Examples are `[a, b].max` and `[x, y, z].sum`. These builtins run no program code and keep
@@ -1932,6 +1932,51 @@ these cases:
 and a `min` the program does not define. `ary_literal_noescape2.rb` covers each fused builtin and the near and far
 indexes. `ary_literal_noescape3.rb` defines `sum`, `first`, `last` and `empty?` on Array, and `size` and `length` on a
 class of its own, so those calls keep the array.
+
+**Literal arrays that are only asked `include?`** (ARY_INCLUDE). `%w[if unless while].include?(tok)` builds three Strings
+and an Array at every evaluation, to answer one question. Two ideas of Wang and Wang's "Lifecycle Cost Modeling for Shared
+Enumeration and Redundant Computation Elimination" (arXiv 2612.36869, on MEMOIR and ADE) apply to it: a computation is
+simplified according to the uses of its result, and a collection that is read-only after its construction is packed into
+contiguous storage and its items located by offset and length. Here the result's only use is membership, and the
+collection is constant.
+
+- **The array is not made.** A blockless `include?` with one argument of a literal array's register is `ary_fuse`'s
+  fourth pattern (*inc*). The `SEND` comes after the instructions a far index allows (up to 16), which set the argument:
+  one `MOVE` (`[a, b].include?(x)`), or what works it out (`[a, b].include?(x.to_s)`, `.include?(list[i])`). The `ARRAY`
+  copies the items to a slot of the function, as those instructions may overwrite their registers (one item stays in its
+  register), and the `SEND` is `mrbbc_vals_include` on the items and the argument, read where the `SEND` read it. That
+  function is Array#include?'s loop (`value_eq` of each item and the argument, in order), so an item's `==` that the
+  program defines still runs, as often as before. A call whose argument another rule does not leave as a value in its
+  register, for a method of the program named `include?`, is left to that rule: a literal array, a parameter or a rest
+  parameter passed as values (`vargs_sites`), and a Float passed unboxed (`farg_at`).
+- **String literals are a packed table.** When every item is a `STRING` or `FSTRING` right before the `ARRAY`, in the
+  same straight-line code (`inc_strs`), those instructions make nothing. The literals' bytes are one data item, each
+  literal as its length (4 bytes, low byte first) and its bytes, shared by every list of the same words.
+  `mrbbc_strs_include` compares a String argument with the table (length, first byte, `memcmp`) and allocates nothing. An
+  argument that is not a String gets each literal as a String and `value_eq`, as the array's items would have been
+  compared. Not in the main program or a class body, whose literal runs (`mrbbc_lit_run`) take the loads, and not in a
+  function with unboxed Floats.
+
+The rule is a closed-world rule (`ary_include_is_core` in `mrb_lower_passes.hpp`, as CASE_LIT's `case_eq_is_core`):
+`include?` of a literal Array must be the core's. Every def of the name must be an instance method of a class body other
+than Array's or one of its ancestors' (Enumerable, Comparable, Kernel, Object, BasicObject); a def in a module, at the top
+level, on a singleton or in a block turns the rule off, as do an alias, a native method or a gem's Ruby of that name,
+`define_method` of a name that may be it, and a name made at run time. `--module` turns it off too. The name goes in
+`sh.shadow`, so a run-time accessor of that name is refused. In a function whose arithmetic is versioned, or where a jump
+lands between the `ARRAY` and the `SEND`, the array is made as before.
+
+Not done: a constant argument (`%w[a b].include?("a")`: its `STRING` is not one of the instructions a far pattern allows);
+a frozen constant list (`WORDS = %w[...].freeze` and `WORDS.include?(x)`, which makes nothing per call already but scans
+the Array); a hash or a bitmap of the items in place of the scan; and the paper's partition selection, which needs a profile of the keys in the order they are first seen.
+
+`ary_include_fuse.rb` covers both forms with items of every literal kind, registers, objects whose `==` is the program's,
+arguments of other classes than the items, a rest parameter, bytes that are not text, a 300-byte word, loops, a block and
+a rescue. `ary_arg_recv.rb` has the call that `vargs_sites` keeps.
+`ary_include_own.rb`, `ary_include_alias.rb` and `ary_include_dm.rb` give Array an `include?` (a def, an alias,
+`define_method`): the arrays are made and the program's method runs. `ary_include_other.rb` defines `include?` on classes
+of its own (one takes a Float), which keeps the rule. `run.sh` checks the IR of each form (no `mrbbc_ary_lit` and no `mrbbc_str_new` on the
+fused path; no `mrbbc_vals_include` or `mrbbc_strs_include` for a def in Array, in a module, at the top level or on a
+singleton, an alias, `define_method`, and `--module`).
 
 `MRBBC_GC_STATS=2` adds a line of the objects allocated by kind (`str`, `ary`, `obj`, `ivar`, `clo`, `flt`, ...; `vec`
 is a heap frame or a buffer of values) to `MRBBC_GC_STATS=1`'s report. It shows which allocations a change removes.
