@@ -252,7 +252,8 @@ enum Op : std::uint8_t {
   /* Fused pairs (Compiler::fuse): the first instruction of a pair, rewritten to do the work of both when that needs no  \
      more than a look at the operands; the second one stays where it was and is skipped then, and run as it is otherwise. */ \
   X(PUT_LOCAL) X(GET_LOCAL2) X(LOCAL_PROP) X(LOCAL_METHOD) X(THIS_PROP)                                                      \
-  X(ADD_INT) X(SUB_INT) X(BAND_INT) X(BOR_INT) X(BXOR_INT) X(SHL_INT) X(SHR_INT) X(USHR_INT) X(LT_INT) X(SEQ_INT)
+  X(ADD_INT) X(SUB_INT) X(BAND_INT) X(BOR_INT) X(BXOR_INT) X(SHL_INT) X(SHR_INT) X(USHR_INT) X(LT_INT) X(SEQ_INT)         \
+  X(AOT) /* an entry of the function's lowered code (FuncAot), written over the instruction that was there */
 #define X(n) OP_##n,
   NFCAST_JS_OPS(X)
 #undef X
@@ -269,6 +270,23 @@ enum FuncKind : std::uint8_t { F_NORMAL, F_ARROW, F_METHOD, F_CLASS_BASE, F_CLAS
 struct UpvalDesc {
   bool from_local;  // the enclosing function's local slot (a cell), else its upvalue
   int index;
+};
+
+struct FuncProto;
+struct Frame;
+struct StateImpl;
+
+// Lowered code (nfcast_js_aot.hpp): a C++ function that runs a frame from the instruction AT until control leaves it.
+enum AotExit : int {
+  A_INTERP,  // the evaluator runs the instruction at f->pc (the original one, where an entry was written over it)
+  A_RELOAD,  // another frame is on top: go on there
+  A_THROW,   // an exception is pending
+  A_RETURN   // the function returned aot_ret
+};
+typedef int (*AotFn)(StateImpl& I, Frame* f, int at);
+struct FuncAot {
+  AotFn fn = nullptr;
+  std::vector<std::uint8_t> ops;  // the original opcodes
 };
 
 struct FuncProto : GcObj {
@@ -301,6 +319,7 @@ struct FuncProto : GcObj {
   std::shared_ptr<std::string> referrer;  // the file an import() in this code is relative to (an eval's code: its caller's)
   std::shared_ptr<std::string> source;  // with src_pos / src_end, the function's text for toString
   int src_pos = -1, src_end = -1;
+  std::unique_ptr<FuncAot> aot;  // set when a registered table has this function's code
 };
 
 struct Ast;
@@ -351,6 +370,9 @@ struct ArrayBufferObj : Object {
   bool shared = false;     // a SharedArrayBuffer: it grows instead of resizing and is never detached
   double max_length = -1;  // resizable up to this many bytes; -1: fixed
 };
+
+// The element kinds of a typed array; the last two hold BigInts.
+enum TaKind : std::uint8_t { K_I8, K_U8, K_U8C, K_I16, K_U16, K_I32, K_U32, K_F32, K_F64, K_F16, K_I64, K_U64, K_COUNT };
 
 struct TypedArrayObj : Object {
   ArrayBufferObj* buf = nullptr;
@@ -568,6 +590,10 @@ struct StateImpl {
   void free_obj(GcObj* o);
 
   // Own properties by atom (no index keys, no specials).
+  Value aot_ret;  // what lowered code returned (A_RETURN), and its slow paths' results (nfcast_js_aot.hpp)
+  bool aot_binary(int op, Value a, Value b);  // OP_ADD and the relational operators in full: into aot_ret; false: threw
+  Function* make_closure(Frame* f, int proto);  // OP_CLOSURE
+  Str* type_name(Value v);                      // OP_TYPEOF
   Prop* find_own(Object* o, GcObj* key);
   // A typed array's key that is a number's text ("1.5", "-0", "NaN", an index past 2^32) without being a valid index:
   // an element the array has not and never will, not a property (CanonicalNumericIndexString).
@@ -759,6 +785,11 @@ std::string utf16_to_utf8(std::u16string_view s);
 std::u16string utf8_to_utf16(std::string_view s);
 std::uint64_t hash_value(Value v);  // for Map / Set keys (SameValueZero)
 const char* op_name(int op);
+// How an instruction moves the value stack: FALL to the next one, JUMP to its target `a` when it JUMPS.
+void op_effect(const Ins& in, int& fall, int& jump, bool& jumps, bool& terminal);
+// Called with every function when it is compiled, before its instructions are fused (the lowering tool's hook).
+extern void (*compile_observer)(StateImpl& I, FuncProto* p);
+bool aot_attach(FuncProto* p);  // nfcast_js_aot.cpp: true when a registered table has it
 
 // ToInt32 of a number: the value itself when it is in range, else modulo 2^32 (NaN and the infinities give 0).
 std::int32_t num_to_int32_slow(double d);

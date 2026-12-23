@@ -22,7 +22,6 @@ static const struct {
 } kKinds[] = {{"Int8Array", 1},   {"Uint8Array", 1},   {"Uint8ClampedArray", 1}, {"Int16Array", 2},  {"Uint16Array", 2},
               {"Int32Array", 4},  {"Uint32Array", 4},  {"Float32Array", 4},      {"Float64Array", 8}, {"Float16Array", 2},
               {"BigInt64Array", 8}, {"BigUint64Array", 8}};
-enum { K_I8, K_U8, K_U8C, K_I16, K_U16, K_I32, K_U32, K_F32, K_F64, K_F16, K_I64, K_U64, K_COUNT };  // the last two hold BigInts
 
 static double f16_to_double(std::uint16_t h) {
   int sign = h >> 15, exp = (h >> 10) & 31, frac = h & 1023;

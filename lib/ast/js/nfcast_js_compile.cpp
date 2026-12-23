@@ -11,6 +11,8 @@
 namespace nfcast {
 namespace js {
 
+void (*compile_observer)(StateImpl& I, FuncProto* p) = nullptr;
+
 const char* op_name(int op) {
   static const char* const names[] = {
 #define X(n) #n,
@@ -703,7 +705,9 @@ struct Compiler {
     for (int s = 0; s < p->nlocals; s++)
       if (f.captured[s] && f.entry[s]) p->cellvars.push_back(s);
     measure(p);
-    fuse(p);
+    if (!err.empty()) return;
+    if (compile_observer) compile_observer(I, p);
+    if (!aot_attach(p)) fuse(p);
   }
 
   // Rewrites the first instruction of the commonest pairs to one that does the work of both (the fused instructions of
@@ -2481,6 +2485,8 @@ struct Compiler {
 };
 
 }  // namespace
+
+void op_effect(const Ins& in, int& fall, int& jump, bool& jumps, bool& terminal) { Compiler::effect(in, fall, jump, jumps, terminal); }
 
 FuncProto* StateImpl::compile_eval(std::string_view src, FuncProto* caller, const FuncProto::EvalSite& site) {
   Ast ast;

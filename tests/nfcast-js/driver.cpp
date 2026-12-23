@@ -7,6 +7,10 @@
 #include <string>
 
 #include "nfcast_js.hpp"
+#ifdef NFCAST_JS_AOT  // built with the output of tools/nfcast-js-aot: what registers its tables (run.sh writes it)
+#include "nfcast_js_aot.hpp"
+void register_aot_tables();
+#endif
 
 static bool read_file(const std::string& path, std::string& out) {
   std::ifstream in(path, std::ios::binary);
@@ -36,6 +40,10 @@ int main(int argc, char** argv) {
   }
   std::stringstream ss;
   ss << in.rdbuf();
+#ifdef NFCAST_JS_AOT
+  if (!getenv("NFCAST_JS_AOT_OFF")) register_aot_tables();
+  if (const char* seed = getenv("NFCAST_JS_AOT_STRESS")) nfcast::js::aot_stress = static_cast<std::uint32_t>(atol(seed));
+#endif
   nfcast::js::State S;
   // What test262's harness expects of its host ($262), as far as one State can give it: no other realms or agents.
   using nfcast::js::CallArgs;
@@ -71,6 +79,9 @@ int main(int argc, char** argv) {
   nfcast::js::Result r = S.exec(ss.str(), as);
   if (r.status != nfcast::js::Result::Error && !module.empty()) r = S.exec_module(module);
   fflush(stdout);
+#ifdef NFCAST_JS_AOT
+  if (getenv("NFCAST_JS_AOT_STATS")) fprintf(stderr, "aot: %d of %d functions lowered\n", nfcast::js::aot_stats.attached, nfcast::js::aot_stats.compiled);
+#endif
   if (r.status == nfcast::js::Result::Error) {
     fprintf(stderr, "Uncaught %s%s%s\n%s\n", r.exc_type.c_str(), r.exc_type.empty() ? "" : ": ", r.message.c_str(), r.stack.c_str());
     return 1;

@@ -44,6 +44,7 @@ rpg-maker-clone pins passes 83.2%; `tests/nfcast-js/test262.py` measures it.
 | `nfcast_js_unicode.cpp`, `nfcast_js_unicode_names.inc` | the code points of `\p{...}`: naraku's tables, under the names ECMA-262 allows |
 | `nfcast_js_module.cpp` | modules: loading through the host, linking imports to the exporters' cells, namespace objects |
 | `nfcast_js_bigint.cpp` | BigInt: the arithmetic on 32-bit limbs, the conversions, the `BigInt` function |
+| `nfcast_js_aot.hpp`, `nfcast_js_aot.cpp` | lowered functions: the registry and the hash, what their code calls (the emitter is `tools/nfcast-js-aot`) |
 
 Tests: `tests/nfcast-js/run.sh` (below). `NFCAST_JS_DIS=1` prints the bytecode of every compiled function on stderr.
 
@@ -209,34 +210,60 @@ compiled to WebAssembly, the kind of engine this is, at 40 to 67 times Node's ti
 
 Native x86-64, `-O2`, the whole process, on a shared machine where the same binary varies by 15 to 20%.
 
-### Ahead of time (a design, not started)
+### Ahead of time
 
-The article's point is that an interpreter in WebAssembly cannot be made fast enough and a compiler can: its compilers
-run integer code at Node's speed where its interpreters need 40 to 67 times as long. A browser build and a PSP build
-have no JIT to fall back on, so for nfcast-js too the next order of magnitude is a lowering done when the player is
-built. What makes it fit this engine and its consumer:
+An interpreter in WebAssembly cannot be made fast enough and a compiler can: that is the article's point. A browser build
+and a PSP build have no JIT to fall back on, so `tools/nfcast-js-aot` lowers functions to C++ when the player is built:
+
+```
+nfcast-js-aot [--prelude] [--name IDENT] [--all] [--stats] rpg_core.js rpg_objects.js ... > lowered.cpp
+```
+
+The player compiles `lowered.cpp` with the engine and calls `nfcast::js::aot_register(IDENT)` (`nfcast_js_aot.hpp`) before
+it makes its first State. `--prelude` lowers the built-ins written in JavaScript too.
 
 - **What is closed.** A game ships its own `rpg_*.js` and plugins, so the player does not know the program. But the core
   scripts of one MV / MZ version are the same files in nearly every game, and a plugin changes them by replacing
-  functions on prototypes, not by editing them. So the unit is the function, not the program: the player is built with
-  the lowered functions of the stock core scripts, keyed by a hash of each function's bytecode and constants (taken in
-  `Compiler::finish`, before `fuse`). A function a game's script compiles to the same bytecode runs lowered; any other
-  (an edited core script, a plugin, a damage formula's `eval`) is interpreted. The guard is the hash, checked once per
-  function when it is compiled; nothing is assumed about the rest of the program, so there is no assumption for a
-  dynamic feature to break.
-- **The shape of the lowered code.** One C++ function per `FuncProto` that runs a frame from `f->pc` until control
-  leaves it (a call, a return, a throw, a `yield`) and tells `run()` which. The frame, the value stack and the handlers
-  stay as they are, so the collector, generators, exceptions and a direct `eval` reading the caller's cells need
-  nothing new, and JavaScript calls still do not recurse on the C stack. `Compiler::measure` already knows the stack
-  depth at every instruction, so stack slots become fixed offsets from the frame's base and the operand shuffling is
-  the C++ compiler's to remove. An instruction the emitter has no code for hands the frame to the evaluator at that
-  `pc`, which makes the emitter something that can grow one instruction at a time.
-- **What to expect.** That removes dispatch and stack traffic, not type checks: an estimate (not a measurement) is 3 to
-  5 times on `int_kernel.js` and much less on `objects.js`, whose time is in property lookup, calls and the collector.
-  Numbers unboxed in C++ locals need the next step, types inferred within a function (a local only ever assigned
-  `x | 0`), each inference with its guard.
-- **What to check it with.** The released JZ of the article miscompiled at `-O3` (`Math.ceil(5 / 2)` gave 2). Every
-  lowered function has the evaluator to be compared with: `tests/nfcast-js/cases` and test262 run both ways.
+  functions on prototypes, not by editing them. So the unit is the function, not the program: `Compiler::finish` hashes a
+  function's bytecode, constants and frame layout (128 bits, before `fuse`), and a function that is in a registered table
+  runs lowered. Any other (an edited core script, a plugin, a damage formula's `eval`) is interpreted. Nothing is assumed
+  about the rest of the program, so there is no assumption for a dynamic feature to break.
+- **The shape of the lowered code.** One C++ function per `FuncProto` runs a frame until control leaves it: a call of a
+  JavaScript function (`A_RELOAD`), a return, a throw, or an instruction for the evaluator (`A_INTERP`). The frame, the
+  value stack and the handlers are the evaluator's, so JavaScript calls still do not recurse on the C stack. `OP_AOT` is
+  written over the instructions the code can be entered at: the start, loop heads, after a call and after what is left to
+  the evaluator. A function without lowered code pays nothing.
+- **Bails.** An instruction there is no code for, and an operand that is not what the fast code wants, leaves the frame as
+  the evaluator would have it at that instruction and nothing done; the evaluator runs it and comes back at the next entry.
+  No slow path called from lowered code runs JavaScript (an accessor, a proxy's trap, an object's `valueOf` are bails), so
+  what C++ variables hold needs no rooting.
+- **Types.** A forward pass finds, for each local and stack slot at each instruction, an integer with its range (never
+  -0), a number, a boolean or any value; those live in C++ variables of that type and are written to the frame only
+  before a call, a collection or a bail. A counter (`i++`, `i += 4`) is taken to stay in int32 and checked; an element read
+  only by a bit operator is read as an int32. What an entry finds in the frame is checked against the pass's types, and
+  the evaluator goes on when it differs, which is what makes the guesses safe.
+- **Left to the evaluator**: generators and async functions, functions with a direct `eval` (whole); `for-in`,
+  `in`, `instanceof`, `super`, private names, spread, class definitions, `throw` (the instruction).
+
+User time of the bench programs, the least and the median of 15 runs on a shared machine (x86-64, `-O2`; no WebAssembly or
+PSP build has been measured):
+
+| Program | Evaluator | Lowered | |
+| --- | --- | --- | --- |
+| `int_kernel.js` | 1.48 s (1.72) | 0.09 s (0.15) | 17 times faster |
+| `class_tables.js` | 0.38 s (0.42) | 0.22 s (0.32) | 1.8 times |
+| `objects.js` | 0.60 s (0.78) | 0.42 s (0.62) | 1.4 times by the least, 1.2 by the median |
+
+What `objects.js` does (calls, allocation, adding properties) is the engine's work and is not lowered. The code is large:
+1.9 MB of text for the 214 functions chosen of the bench programs and the built-ins, twice the engine; 1.6 MB with `-Os`,
+which is about 15% slower on the first two. So a PSP build should lower the files that need it, not everything. Functions
+without a loop that are mostly calls gain nothing and are left out (`--all` takes them too).
+
+`NFCAST_JS_AOT=1 tests/nfcast-js/run.sh` lowers every test program, the built-ins and the modules and requires the same
+output, also with a collection at every safe point and with three entries in four passed by at random
+(`NFCAST_JS_AOT_STRESS`). `tests/nfcast-js/aot` has a program that breaks each thing taken for granted, the same program
+with one function edited (one function fewer must match), and `fuzz.py`, which writes random functions whose results must be
+the evaluator's: the article's JZ gave `Math.ceil(5 / 2)` as 2 at `-O3`, and only comparing shows that.
 
 ## What is supported
 
@@ -345,6 +372,7 @@ scope (QuickJS does not pass it either).
   and, when naraku's tables are built in, `tests/nfcast-js/unicode/property_escapes.js`;
 - runs `deep.py`: operator chains of 100,000 terms, and nesting and recursion from C 5000 deep, on a 256 KiB C stack:
   each answers or is refused with an error, none ends the process;
+- with `NFCAST_JS_AOT=1`, runs the programs and modules lowered to C++ (see "Ahead of time");
 - runs `host.cpp`: natives and their errors, values both ways, the host calling JavaScript and a native calling back, native
   superclasses, host objects, pinned values, promise jobs, buffers shared with the host, the limits.
 
