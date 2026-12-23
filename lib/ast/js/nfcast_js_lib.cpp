@@ -1654,6 +1654,178 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     }
     return nativeSplit.call(this, separator, limit);
   });
+  // ---- %TypedArray%: the methods over length and indices ----
+  var TA = G.TypedArray, TP = TA.prototype, taLen = G.taLength;
+  function taCreate(C, args) {
+    var r = new C(...args), n = taLen(r);
+    if (args.length === 1 && typeof args[0] === 'number' && n < args[0]) throw new TypeError('The species constructor returned a too short typed array');
+    return r;
+  }
+  function taSpecies(o, args) { return taCreate(species(o, G.taInfo(o)[1]), args); }
+  function numCmp(x, y) {
+    if (x < y) return -1;
+    if (x > y) return 1;
+    if (x === 0 && y === 0) return Object.is(x, -0) ? (Object.is(y, -0) ? 0 : -1) : (Object.is(y, -0) ? 1 : 0);
+    return x !== x ? (y !== y ? 0 : 1) : (y !== y ? -1 : 0);
+  }
+  var taMethods = {
+    at(i) { var n = taLen(this); i = toInt(i); if (i < 0) i += n; return i < 0 || i >= n ? undefined : this[i]; },
+    copyWithin(target, start, end) {
+      var n = taLen(this), to = rel(target, n, 0), from = rel(start, n, 0), fin = rel(end, n, n), count = Math.min(fin - from, n - to);
+      if (count > 0) {
+        n = taLen(this);
+        count = Math.min(count, n - from, n - to);
+        var tmp = [];
+        for (var i = 0; i < count; i++) tmp.push(this[from + i]);
+        for (i = 0; i < count; i++) this[to + i] = tmp[i];
+      }
+      return this;
+    },
+    every(f, t) { var n = taLen(this); callable(f); for (var i = 0; i < n; i++) if (!f.call(t, this[i], i, this)) return false; return true; },
+    some(f, t) { var n = taLen(this); callable(f); for (var i = 0; i < n; i++) if (f.call(t, this[i], i, this)) return true; return false; },
+    fill(value, start, end) {
+      var n = taLen(this);
+      value = Number(value);
+      var from = rel(start, n, 0), to = rel(end, n, n);
+      to = Math.min(to, taLen(this));
+      for (var i = from; i < to; i++) this[i] = value;
+      return this;
+    },
+    filter(f, t) {
+      var n = taLen(this), kept = [];
+      callable(f);
+      for (var i = 0; i < n; i++) { var v = this[i]; if (f.call(t, v, i, this)) kept.push(v); }
+      var r = taSpecies(this, [kept.length]);
+      for (i = 0; i < kept.length; i++) r[i] = kept[i];
+      return r;
+    },
+    find(f, t) { var n = taLen(this); callable(f); for (var i = 0; i < n; i++) { var v = this[i]; if (f.call(t, v, i, this)) return v; } },
+    findIndex(f, t) { var n = taLen(this); callable(f); for (var i = 0; i < n; i++) if (f.call(t, this[i], i, this)) return i; return -1; },
+    findLast(f, t) { var n = taLen(this); callable(f); for (var i = n - 1; i >= 0; i--) { var v = this[i]; if (f.call(t, v, i, this)) return v; } },
+    findLastIndex(f, t) { var n = taLen(this); callable(f); for (var i = n - 1; i >= 0; i--) if (f.call(t, this[i], i, this)) return i; return -1; },
+    forEach(f, t) { var n = taLen(this); callable(f); for (var i = 0; i < n; i++) f.call(t, this[i], i, this); },
+    includes(x, from) {
+      var n = taLen(this);
+      if (n === 0) return false;
+      for (var i = rel(from, n, 0); i < n; i++) { var v = this[i]; if (v === x || (v !== v && x !== x)) return true; }
+      return false;
+    },
+    indexOf(x, from) {
+      var n = taLen(this);
+      if (n === 0) return -1;
+      for (var i = rel(from, n, 0); i < n; i++) if (i in this && this[i] === x) return i;
+      return -1;
+    },
+    lastIndexOf(x, from) {
+      var n = taLen(this);
+      if (n === 0) return -1;
+      var i = arguments.length > 1 ? toInt(from) : n - 1;
+      i = i < 0 ? n + i : (i < n - 1 ? i : n - 1);
+      for (; i >= 0; i--) if (i in this && this[i] === x) return i;
+      return -1;
+    },
+    join(sep) {
+      var n = taLen(this), r = '';
+      sep = sep === undefined ? ',' : String(sep);
+      for (var i = 0; i < n; i++) { var v = this[i]; if (i) r += sep; if (v !== undefined) r += String(v); }
+      return r;
+    },
+    map(f, t) {
+      var n = taLen(this);
+      callable(f);
+      var r = taSpecies(this, [n]);
+      for (var i = 0; i < n; i++) r[i] = f.call(t, this[i], i, this);
+      return r;
+    },
+    reduce(f, init) {
+      var n = taLen(this), i = 0, acc;
+      callable(f);
+      if (arguments.length > 1) acc = init;
+      else { if (n === 0) throw new TypeError('Reduce of empty array with no initial value'); acc = this[i++]; }
+      for (; i < n; i++) acc = f(acc, this[i], i, this);
+      return acc;
+    },
+    reduceRight(f, init) {
+      var n = taLen(this), i = n - 1, acc;
+      callable(f);
+      if (arguments.length > 1) acc = init;
+      else { if (n === 0) throw new TypeError('Reduce of empty array with no initial value'); acc = this[i--]; }
+      for (; i >= 0; i--) acc = f(acc, this[i], i, this);
+      return acc;
+    },
+    reverse() { var n = taLen(this); for (var lo = 0, hi = n - 1; lo < hi; lo++, hi--) { var a = this[lo]; this[lo] = this[hi]; this[hi] = a; } return this; },
+    set(source, offset) {
+      var info = G.taInfo(this);
+      if (!info[0]) throw new TypeError('TypedArray.prototype.set called on incompatible receiver');
+      var at = toInt(offset);
+      if (at < 0) throw new RangeError('offset is out of bounds');
+      var n = taLen(this), src = Object(source), tmp = [], count;
+      if (G.taInfo(src)[0]) { count = taLen(src); if (count + at > n) throw new RangeError('offset is out of bounds'); for (var i = 0; i < count; i++) tmp.push(src[i]); }
+      else { count = toLen(src.length); if (count + at > n) throw new RangeError('offset is out of bounds'); for (i = 0; i < count; i++) tmp.push(src[i]); }
+      for (i = 0; i < count; i++) this[at + i] = tmp[i];
+    },
+    slice(start, end) {
+      var n = taLen(this), from = rel(start, n, 0), to = rel(end, n, n), count = Math.max(to - from, 0);
+      var r = taSpecies(this, [count]);
+      if (count > 0) {
+        to = Math.min(to, taLen(this));
+        for (var i = from, k = 0; i < to; i++, k++) r[k] = this[i];
+      }
+      return r;
+    },
+    sort(cmp) {
+      if (cmp !== undefined) callable(cmp);
+      var n = taLen(this), vals = [];
+      for (var i = 0; i < n; i++) vals.push(this[i]);
+      vals = msort(vals, cmp ? function (x, y) { var v = Number(cmp(x, y)); return v !== v ? 0 : v; } : numCmp);
+      n = Math.min(n, G.taInfo(this)[0] ? this.length : 0);
+      for (i = 0; i < n; i++) this[i] = vals[i];
+      return this;
+    },
+    subarray(begin, end) {
+      var info = G.taInfo(this);
+      if (!info[0]) throw new TypeError('TypedArray.prototype.subarray called on incompatible receiver');
+      var n = this.length, from = rel(begin, n, 0), to = rel(end, n, n), size = this.BYTES_PER_ELEMENT;
+      var args = [this.buffer, this.byteOffset + from * G.taInfo(this)[1].BYTES_PER_ELEMENT];
+      if (!(info[2] && end === undefined)) args.push(Math.max(to - from, 0));
+      return new (species(this, info[1]))(...args);
+    },
+    toLocaleString() { var n = taLen(this), r = ''; for (var i = 0; i < n; i++) { var v = this[i]; if (i) r += ','; if (v !== undefined && v !== null) r += String(v.toLocaleString()); } return r; },
+    toReversed() { var n = taLen(this), r = new (G.taInfo(this)[1])(n); for (var i = 0; i < n; i++) r[i] = this[n - 1 - i]; return r; },
+    toSorted(cmp) {
+      if (cmp !== undefined) callable(cmp);
+      var n = taLen(this), r = new (G.taInfo(this)[1])(n);
+      for (var i = 0; i < n; i++) r[i] = this[i];
+      return taMethods.sort.call(r, cmp);
+    },
+    with(index, value) {
+      var n = taLen(this), i = toInt(index);
+      if (i < 0) i += n;
+      value = Number(value);
+      if (!(i >= 0 && i < taLen(this))) throw new RangeError('Invalid typed array index');
+      var r = new (G.taInfo(this)[1])(n);
+      for (var k = 0; k < n; k++) r[k] = k === i ? value : this[k];
+      return r;
+    }
+  };
+  for (var taName in taMethods) def(TP, taName, taMethods[taName]);
+  def(TP, 'toString', AP.toString);
+  def(TA, 'from', { from(source, f, t) {
+    if (typeof this !== 'function') throw new TypeError(String(this) + ' is not a constructor');
+    if (f !== undefined) callable(f);
+    var m = source[Symbol.iterator], list;
+    if (m !== undefined && m !== null) { callable(m); list = []; var it = m.call(source), next = it.next, step; while (!(step = next.call(it)).done) list.push(step.value); }
+    else { var o = Object(source); list = { length: toLen(o.length) }; for (var i = 0; i < list.length; i++) list[i] = o[i]; }
+    var r = taCreate(this, [list.length]);
+    for (var k = 0; k < list.length; k++) r[k] = f ? f.call(t, list[k], k) : list[k];
+    return r;
+  } }.from);
+  def(TA, 'of', { of() {
+    if (typeof this !== 'function') throw new TypeError(String(this) + ' is not a constructor');
+    var r = taCreate(this, [arguments.length]);
+    for (var k = 0; k < arguments.length; k++) r[k] = arguments[k];
+    return r;
+  } }.of);
   // What `for await` walks: the object's async iterator, or its sync one with each value awaited.
   G.asyncIter = function (obj) {
     var m = obj[Symbol.asyncIterator];
@@ -1873,6 +2045,7 @@ void StateImpl::init_lib() {
   init_lib_more(*this);
   generics = new_object(nullptr);
   init_lib_regex(*this);
+  init_lib_typed(*this);
   Value installer, ignored;
   generator_proto = new_object(iter_proto);
   def(generator_proto, "next", gen_resume, 1, num(0));

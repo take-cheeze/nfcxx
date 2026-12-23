@@ -817,6 +817,15 @@ reload:
             break;
           }
         }
+        if (b.t == T_OBJ && kv.t == T_NUM && as_obj(b)->cls == C_TYPEDARRAY) {
+          std::uint32_t i;
+          if (is_index_num(kv.n, i)) {
+            if (!ta_get_index(as_obj(b), i, out)) out = Value();
+            sp[-2] = out;
+            sp--;
+            break;
+          }
+        }
         if (b.is_nullish()) {
           throw_type("Cannot read properties of %s (reading '%s')", b.t == T_NULL ? "null" : "undefined", inspect(kv, 0).c_str());
           goto do_throw;

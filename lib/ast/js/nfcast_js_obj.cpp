@@ -230,6 +230,9 @@ void StateImpl::free_obj(GcObj* o) {
         case C_SET: delete static_cast<MapObj*>(b); break;
         case C_ITER: delete static_cast<IterObj*>(b); break;
         case C_GENERATOR: delete static_cast<GenObj*>(b); break;
+        case C_ARRAYBUFFER: delete static_cast<ArrayBufferObj*>(b); break;
+        case C_TYPEDARRAY: delete static_cast<TypedArrayObj*>(b); break;
+        case C_DATAVIEW: delete static_cast<DataViewObj*>(b); break;
         case C_REGEXP:
           regex_free(static_cast<RegexObj*>(b)->prog);
           delete static_cast<RegexObj*>(b);
@@ -272,6 +275,10 @@ void StateImpl::collect() {
   mark_obj(generator_proto);
   mark_obj(async_generator_proto);
   mark_obj(regexp_proto);
+  mark_obj(arraybuffer_proto);
+  mark_obj(typed_proto);
+  mark_obj(dataview_proto);
+  for (Object* o : typed_protos) mark_obj(o);
   while (!mark_stack.empty()) {
     GcObj* o = mark_stack.back();
     mark_stack.pop_back();
@@ -330,6 +337,8 @@ void StateImpl::collect() {
             for (Value& v : it->keys) mark_value(v);
             break;
           }
+          case C_TYPEDARRAY: mark_obj(static_cast<TypedArrayObj*>(b)->buf); break;
+          case C_DATAVIEW: mark_obj(static_cast<DataViewObj*>(b)->buf); break;
           case C_REGEXP:
             mark_obj(static_cast<RegexObj*>(b)->source);
             mark_obj(static_cast<RegexObj*>(b)->flags);
@@ -533,6 +542,10 @@ int StateImpl::get_own(Object* o, const Key& k, Value& out, std::uint8_t* flags)
         return 1;
       }
     }
+    if (o->cls == C_TYPEDARRAY) {  // its indices are its elements and nothing else
+      if (flags) *flags = P_ALL;
+      return ta_get_index(o, k.index, out) ? 1 : 0;
+    }
   } else if (k.atom == a_length) {
     if (o->cls == C_ARRAY) {
       out = Value::number(static_cast<double>(static_cast<Array*>(o)->elems.size()));
@@ -602,6 +615,7 @@ int StateImpl::get_from(Object* o, const Key& k, Value receiver, Value& out, Val
   for (; o; o = o->proto) {
     int r = get_own(o, k, out);
     if (r == 1) return 1;
+    if (r == 0 && k.is_index && o->cls == C_TYPEDARRAY) break;  // an index a typed array has not is not looked up further
     if (r == 2) {
       Accessor* acc = static_cast<Accessor*>(out.p);
       if (acc->get.is_undefined()) {
@@ -668,6 +682,7 @@ int StateImpl::put_prop(Value base, const Key& k, Value v, Value* setter) {
     return refused(*this, strict, "Cannot create property '%s' on a primitive value", k);
   }
   Object* o = as_obj(base);
+  if (k.is_index && o->cls == C_TYPEDARRAY) return ta_put_index(*this, o, k.index, v) ? 1 : -1;
   if (has_elems(o)) {
     Array* a = static_cast<Array*>(o);
     if (k.is_index && !a->sparse) {
@@ -731,13 +746,19 @@ bool StateImpl::has_own(Object* o, const Key& k) {
 }
 
 bool StateImpl::has_prop(Object* o, const Key& k) {
-  for (; o; o = o->proto)
+  for (; o; o = o->proto) {
     if (has_own(o, k)) return true;
+    if (k.is_index && o->cls == C_TYPEDARRAY) return false;
+  }
   return false;
 }
 
 bool StateImpl::delete_prop(Object* o, const Key& k, bool& ok) {
   ok = true;
+  if (k.is_index && o->cls == C_TYPEDARRAY) {
+    ok = k.index >= ta_length(o);
+    return true;
+  }
   if (k.is_index && has_elems(o)) {
     Array* a = static_cast<Array*>(o);
     if (k.index < a->elems.size() && !a->elems[k.index].is_uninit()) {
@@ -773,6 +794,11 @@ bool StateImpl::delete_prop(Object* o, const Key& k, bool& ok) {
 }
 
 bool StateImpl::define_own(Object* o, const Key& k, Value v, std::uint8_t flags) {
+  if (k.is_index && o->cls == C_TYPEDARRAY) {
+    if (k.index >= ta_length(o)) return throw_type("Invalid typed array index");
+    if ((flags & P_ACCESSOR) || (flags & P_ALL) != P_ALL) return throw_type("Cannot redefine a typed array element");
+    return ta_put_index(*this, o, k.index, v);
+  }
   if (k.is_index && has_elems(o)) {
     Array* a = static_cast<Array*>(o);
     if (flags == P_ALL && !a->sparse) return store_elem(*this, a, k.index, v);
@@ -814,6 +840,11 @@ void StateImpl::own_keys(Object* o, std::vector<Value>& out, bool only_enumerabl
           snprintf(buf, sizeof buf, "%u", static_cast<unsigned>(i));
           out.push_back(sv(intern_ascii(buf)));
         }
+    } else if (o->cls == C_TYPEDARRAY) {
+      for (std::size_t i = 0, n = ta_length(o); i < n; i++) {
+        snprintf(buf, sizeof buf, "%u", static_cast<unsigned>(i));
+        out.push_back(sv(intern_ascii(buf)));
+      }
     } else if (o->cls == C_STRING) {
       std::size_t n = as_str(static_cast<Wrapper*>(o)->prim)->s.size();
       for (std::size_t i = 0; i < n; i++) {
@@ -1226,6 +1257,24 @@ void StateImpl::iter_step(IterObj* it, Value& out, bool& done) {
       return;
     }
     case IT_USER: break;  // stepped by iter_next
+    case IT_TYPED: {
+      Object* t = as_obj(it->target);
+      if (it->pos >= ta_length(t)) break;
+      std::size_t i = it->pos++;
+      Value v;
+      ta_get_index(t, static_cast<std::uint32_t>(i), v);
+      if (it->what == IW_KEYS) {
+        out = Value::number(static_cast<double>(i));
+      } else if (it->what == IW_VALUES) {
+        out = v;
+      } else {
+        Array* pair = new_array(2);
+        pair->elems[0] = Value::number(static_cast<double>(i));
+        pair->elems[1] = v;
+        out = ov(pair);
+      }
+      return;
+    }
     case IT_KEYS: {
       Object* o = as_obj(it->target);
       while (it->pos < it->keys.size()) {

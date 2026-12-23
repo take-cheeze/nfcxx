@@ -147,6 +147,11 @@ struct State {
   Value object();
   Value array(const std::vector<Value>& items = {});
   Value native(std::string_view name, NativeFn fn, void* data = nullptr, int length = 0);
+  // A new ArrayBuffer of SIZE bytes, copied from BYTES when it is not null.
+  Value array_buffer(const void* bytes, std::size_t size);
+  // The bytes an ArrayBuffer, typed array or DataView covers now (null for other values and detached buffers). They stay
+  // where they are until JavaScript runs again (a resize may move them).
+  std::uint8_t* buffer_bytes(Value v, std::size_t* size, int* bytes_per_element = nullptr);
   Value host_object(HostClass* cls, void* data);
   void* host_data(Value v);  // null when V is not a host object
   HostClass* host_class(Value v);

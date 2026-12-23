@@ -68,6 +68,9 @@ enum Class : std::uint8_t {
   C_ITER,
   C_GENERATOR,
   C_REGEXP,
+  C_ARRAYBUFFER,
+  C_TYPEDARRAY,
+  C_DATAVIEW,
   C_HOST
 };
 
@@ -116,7 +119,7 @@ struct MapObj : Object {  // Map and Set (values unused): entries in insertion o
 };
 
 // IT_USER: an iterator object of the program (target), stepped through its next method (keys[0]).
-enum IterMode : std::uint8_t { IT_ARRAY, IT_STRING, IT_MAP, IT_KEYS, IT_USER };
+enum IterMode : std::uint8_t { IT_ARRAY, IT_STRING, IT_MAP, IT_KEYS, IT_USER, IT_TYPED };
 enum IterWhat : std::uint8_t { IW_KEYS, IW_VALUES, IW_ENTRIES };
 
 struct IterObj : Object {
@@ -214,6 +217,31 @@ int regex_groups(const RegexProg* p);  // with group 0
 const std::vector<std::pair<std::u16string, int>>& regex_names(const RegexProg* p);
 // A match starting exactly at AT: CAPS gets each group's start and end (-1: it did not take part).
 bool regex_match(const RegexProg* p, const std::u16string& s, std::size_t at, std::vector<int>& caps);
+
+struct ArrayBufferObj : Object {
+  std::vector<std::uint8_t> bytes;
+  bool detached = false;
+  double max_length = -1;  // resizable up to this many bytes; -1: fixed
+};
+
+struct TypedArrayObj : Object {
+  ArrayBufferObj* buf = nullptr;
+  std::size_t offset = 0;
+  std::ptrdiff_t length = 0;  // in elements; -1: as many as the buffer has from `offset` (a resizable buffer)
+  std::uint8_t kind = 0;
+};
+
+struct DataViewObj : Object {
+  ArrayBufferObj* buf = nullptr;
+  std::size_t offset = 0;
+  std::ptrdiff_t length = 0;  // in bytes; -1: to the end of a resizable buffer
+};
+
+// nfcast_js_typed.cpp: a typed array's length now (0 when detached or out of bounds) and its elements.
+std::size_t ta_length(Object* o);
+bool ta_get_index(Object* o, std::uint32_t i, Value& out);  // false: no such element
+bool ta_put_index(StateImpl& I, Object* o, std::uint32_t i, Value v);  // false: the conversion threw
+void init_lib_typed(StateImpl& I);
 
 struct RegexObj : Object {
   RegexProg* prog = nullptr;
@@ -324,6 +352,8 @@ struct StateImpl {
   std::vector<std::pair<Str*, Symbol*>> sym_registry;  // Symbol.for
   Object *generator_proto = nullptr, *async_generator_proto = nullptr, *regexp_proto = nullptr;
   Symbol* sym_match = nullptr;
+  Object *arraybuffer_proto = nullptr, *typed_proto = nullptr, *dataview_proto = nullptr;
+  std::vector<Object*> typed_protos;
   std::vector<Value> jobs;  // the promise job queue
   std::size_t job_head = 0;
   Object* generics = nullptr;  // the prelude's array methods for receivers that are not arrays

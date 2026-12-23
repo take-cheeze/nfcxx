@@ -3,6 +3,7 @@
 // collections, the limits. NFCAST_JS_GC_STRESS=1 collects at every safe point.
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -165,6 +166,19 @@ static void test_natives() {
   CHECK(run(S, "x = `unterminated") == "!SyntaxError: Unterminated template literal (host.js:1)", "a lexer error");
   CHECK(run(S, "'<hp:50> <mp:8>'.replace(/<(\\w+):(\\d+)>/g, (m, k, v) => k + '=' + v * 2)") == "hp=100 mp=16", "a regular expression");
   CHECK(run(S, "/(/").find("!SyntaxError: Invalid regular expression") == 0, "an invalid regular expression literal");
+  // Buffers: the host makes one, JavaScript fills a view of it, the host reads the bytes.
+  const unsigned char seed[4] = {1, 2, 3, 4};
+  S.set_global("hostBuf", S.array_buffer(seed, 4));
+  CHECK(run(S, "var view = new Uint16Array(hostBuf); view[1] = 0x0605; var f32 = new Float32Array(2); f32[1] = 1.5; new Uint8Array(hostBuf).join()") == "1,2,5,6", "a host buffer in JavaScript");
+  std::size_t size = 0;
+  int bpe = 0;
+  std::uint8_t* bytes = S.buffer_bytes(S.get_global("hostBuf"), &size);
+  CHECK(bytes && size == 4 && bytes[2] == 5 && bytes[3] == 6, "buffer_bytes of an ArrayBuffer");
+  bytes = S.buffer_bytes(S.get_global("f32"), &size, &bpe);
+  float second = 0;
+  if (bytes && size == 8) memcpy(&second, bytes + 4, 4);
+  CHECK(bpe == 4 && second == 1.5f, "buffer_bytes of a typed array (%d, %g)", bpe, second);
+  CHECK(S.buffer_bytes(S.object(), &size) == nullptr && size == 0, "buffer_bytes of other values");
   CHECK(run(S, "1n").find("!SyntaxError: BigInt literals are not supported") == 0, "what is not supported says so");
   CHECK(run(S, "function* g() { yield 1; yield* [2, 3] } [...g()].join()") == "1,2,3", "a generator");
   // Promise jobs run before exec returns; a native is called from one.
