@@ -185,6 +185,7 @@ m16 = 0
 emitter = ENV["NFCXX_PATHB_EMITTER"].to_s.empty? ? "ssa" : ENV["NFCXX_PATHB_EMITTER"]
 nofp = 0
 nounwind = 0
+guard = nil   # --stack-protector=strong|all: qbe -G (x86-64 Linux)
 vectorize = nil
 fsections = 0   # -ffunction-sections, -fdata-sections: pathb-ssa-build --function-sections, --data-sections
 dsections = 0
@@ -244,7 +245,10 @@ while !args.empty?
   when /\A--sanitize=/ then dump_opts << x
   when /\A--dialect=/ then opts << x
   when /\A--diag_/ then opts << x
-  when "--no_rtti", "--no_exceptions" then opts << x   # nfcxx -fno-rtti and -fno-exceptions, for pathb-dump
+  when "--no_rtti", "--no_exceptions", "--short_enums", "--unsigned_bit_fields", "--no_char8_t", "--char8_t", /\A--pack_alignment=/
+    opts << x   # nfcxx -fno-rtti, -fno-exceptions, -fshort-enums, ... (scripts/pathb-options.rb), for pathb-dump
+  when "--overflow=trap" then dump_opts << x   # nfcxx -ftrapv
+  when /\A--stack-protector=(strong|all)\z/ then guard = Regexp.last_match(1)
   when "--set_flag=reflection" then opts << x   # nfcxx -freflection (docs/notes/reflection.md), for pathb-dump
   when /\A--gnu[-_]version=/ then opts << x
   when /\A--ir-opt=/ then passes = x.delete_prefix("--ir-opt="); passes_given = 1
@@ -267,7 +271,7 @@ while !args.empty?
   when "-fsigned-char", "-fno-unsigned-char" then uchar = 0; opts << x
   when "-nostdinc", "-ffreestanding" then trapimp = 1; opts << x
   when "-fshort-wchar" then opts << x
-  when "-ftrivial-auto-var-init=zero", "-ftrivial-auto-var-init=uninitialized" then dump_opts << x
+  when "-ftrivial-auto-var-init=zero", "-ftrivial-auto-var-init=pattern", "-ftrivial-auto-var-init=uninitialized" then dump_opts << x
   when "-isystem", "-idirafter" then opts.push(x, args.shift.to_s)
   when /\A-isystem./, /\A-idirafter./ then opts << x
   when /\A--keep=/ then keep = x.delete_prefix("--keep=")
@@ -530,6 +534,10 @@ end
 ldopt << "--vectorize" if vectorize != 0
 die("pathb-cc: --vectorize-assoc needs --vectorize") if assoc != 0 && vectorize == 0
 ldopt << "--vectorize-assoc" if assoc != 0
+if guard
+  die("pathb-cc: --stack-protector needs the SSA emitter on x86-64 Linux") unless emitter == "ssa" && qbe_target == "amd64_sysv" && i386 == 0 && mingw == 0 && csky == 0
+  ldopt << "--stack-protector=#{guard}"
+end
 die("pathb-cc: --avx2 needs --vectorize") if avx2 != 0 && vectorize == 0
 ldopt << "--avx2" if avx2 != 0
 # ELF only (Mach-O's linker drops by symbol, and csky's QBE target already has a section for each); the mruby emitter has no such mode
@@ -565,6 +573,7 @@ if il_only
   ldopt.delete("--vectorize")   # QBE's own pass: nothing in the IL
   ldopt.delete("--vectorize-assoc")
   ldopt.delete("--avx2")
+  ldopt.delete("--stack-protector=#{guard}")
   ldopt.delete("--function-sections")   # applied to the IL on its way to QBE
   ldopt.delete("--data-sections")
 end

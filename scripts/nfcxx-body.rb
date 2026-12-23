@@ -795,7 +795,7 @@ module NfcxxBody
       else
         # the profiler runtime (lib/prof) is not instrumented: --profile's -finstrument-functions is left off its compiles
         cflags = File.dirname(File.expand_path(c)) == File.join(ROOT, "lib", "prof") ? a("cflags") - ["-finstrument-functions"] : a("cflags")
-        cmd = [gcc_cc, "-c", "-O2", "-fwrapv", "-fno-strict-aliasing", *a("asan_c"), *flags_pic, *cflags, c, "-o", o]
+        cmd = [gcc_cc, "-c", "-O2", "-fwrapv", "-fno-strict-aliasing", *a("asan_c"), *flags_pic, *PathbOptions.c_options(a("diag_opts")), *cflags, c, "-o", o]
         st = run_cmd(*cmd, env: @env)
         raise Exit.new(st) unless st == 0
       end
@@ -842,6 +842,7 @@ module NfcxxBody
   def pb_flags
     flags = a("pb_flags").dup
     flags.unshift("--ir-opt=#{v("ir_opt")}") if flag?("ir_opt_set")
+    flags.concat(PathbOptions.flags(a("files")) - flags)
     flags
   end
 
@@ -915,10 +916,12 @@ module NfcxxBody
   # --- the routes ----------------------------------------------------------------------------------------------------------
 
   def cache_and_routes
-    if v("backend") == "pathb"
+    # (a link of objects alone compiles nothing: its options are the linker's)
+    if v("backend") == "pathb" && !(a("srcs") + a("cfiles")).empty?
       refused = PathbOptions.refusal(a("files"))
       fail!(refused, 2) if refused
-      PathbOptions.warnings(a("files")).each { |w| $stderr.puts(w) }
+      openmp = @argv.include?("-fopenmp") ? ["-fopenmp"] : [] # the argument loop made it -lgomp
+      PathbOptions.warnings(a("files") + openmp).each { |w| $stderr.puts(w) }
     end
     if v("backend") == "pathb" && flag?("compile_only") && v("ncpp").to_i > 0
       backend_span("pathb (cached compile)", "pathb") { cache_route_pathb }

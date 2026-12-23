@@ -26,6 +26,7 @@
 #   The facts are the files the bash tests: tests/nfcxx/loop-state.sh gives the port the real ones for the toolkits it uses.
 
 require "shellwords"
+require_relative "pathb-options"
 
 class NfcxxUnported < StandardError
 end
@@ -326,7 +327,6 @@ def run_loop(args, state, ld_available)
     elsif a == "-pthread" then state.pthread = 1
     # -fopenmp: the link gets libgomp (eccp rejects -fopenmp itself), as nfcxx does (PR #1230)
     elsif a == "-fopenmp" then state.files << "-lgomp"
-    elsif a == "-fexceptions" then state.diag_opts.delete("--no_exceptions")
     elsif a == "-fwrapv" || a == "-fno-strict-aliasing" then nil
     elsif starts_with?(a, "-fsanitize=")
       # the UBSan checks, comma-separated; the post-loop stage validates the names and takes Path B
@@ -351,11 +351,8 @@ def run_loop(args, state, ld_available)
     # -freflection: C++26 static reflection (P2996, P3394 annotations) in EDG (docs/notes/reflection.md); GCC 16's spelling
     elsif a == "-freflection" then state.diag_opts << "--set_flag=reflection" unless state.diag_opts.include?("--set_flag=reflection")
     elsif a == "-fno-reflection" then state.diag_opts.delete("--set_flag=reflection")
-    # EDG refuses typeid and dynamic_cast then, and leaves __GXX_RTTI and __cpp_rtti undefined, as GCC does
-    elsif a == "-fno-rtti" then state.diag_opts << "--no_rtti" unless state.diag_opts.include?("--no_rtti")
-    elsif a == "-frtti" then state.diag_opts.delete("--no_rtti")
-    # try, catch and throw are errors then, and __EXCEPTIONS and __cpp_exceptions are undefined
-    elsif a == "-fno-exceptions" then state.diag_opts << "--no_exceptions" unless state.diag_opts.include?("--no_exceptions")
+    # -fno-rtti, -fno-exceptions, -fshort-enums, -fpack-struct, ...: EDG's own switches
+    elsif PathbOptions.front_end(state.diag_opts, a) then nil
     elsif starts_with?(a, "-W") || a == "-w" then nil
     elsif a == "-ftree-vectorize" || a == "-fno-tree-vectorize"
       # the loop vectorizer of Path B (pathb-cc.rb --vectorize, --no-vectorize): not a file, not dumped (bash: vec_pb)

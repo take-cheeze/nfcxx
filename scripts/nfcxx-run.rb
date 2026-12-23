@@ -72,6 +72,8 @@ def plan_for(port_args, env)
   raise PlanError, "the port's print step is not as expected" unless source.scan(PORT_PRINT).size == 1
 
   tabbed = source.sub(PORT_PRINT) { PORT_PRINT_TABBED }
+  # the port is read from standard input, where require_relative has no directory to look in
+  tabbed = tabbed.gsub('require_relative "') { "require \"#{File.dirname(PORT)}/" }
   env_opts = env.map { |name, value| "--nfcxx-env=#{name}=#{value}" }
   out, status = Open3.capture2(ruby_command, "-", *env_opts, *port_args, stdin_data: tabbed)
   return [nil, status.exitstatus || 1] unless status.success?

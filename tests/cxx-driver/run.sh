@@ -320,6 +320,33 @@ elif grep -q "exception" <<<"$out"; then ok "-fno-exceptions: throw is an error"
 else bad "-fno-exceptions: throw is an error" "$(head -3 <<<"$out" | tr '\n' ' ')"; fi
 check "-fno-exceptions -fexceptions: the last one wins" \
   sh -c "'$nfcxx' -fno-exceptions -fexceptions '$tmp/src/throw.cpp' -o '$tmp/exc' && '$tmp/exc'"
+# options that change the layout of data or the language, on both back ends: the same values as g++, in a C++ and in a C source
+cat > "$tmp/src/layout.cpp" <<'EOC'
+#include <cstddef>
+#include <cstdio>
+#include <string>
+enum A { a1, a2 }; enum B { b1 = 300 }; enum C { c1 = -1 }; enum D : int { d1 };
+struct S { char c; int i; double d; short s; }; struct V { virtual ~V() {} char c; long l; }; struct M { A a; B b; char c; };
+struct F { int f : 3; int g : 5; };
+template <class T> struct is_char { static const int v = 0; }; template <> struct is_char<const char (&)[2]> { static const int v = 1; };
+extern "C" int c_layout(void);
+int main() {
+  F f; f.f = 7; f.g = 31;
+  std::printf("%zu %zu %zu %zu %zu %zu %zu %zu ", sizeof(A), sizeof(B), sizeof(C), sizeof(D), sizeof(S), offsetof(S, d), sizeof(V), sizeof(M));
+  std::printf("%d %d %d %s %d\n", (int)f.f, (int)f.g, is_char<decltype(u8"a")>::v, std::string("lib").c_str(), c_layout());
+}
+EOC
+cat > "$tmp/src/layout_c.c" <<'EOC'
+enum A { a1, a2 }; struct S { char c; int i; double d; short s; }; struct F { int f : 3; };
+int c_layout(void) { struct F f; f.f = 7; return sizeof(enum A) * 1000 + sizeof(struct S) * 10 + (f.f > 0); }
+EOC
+for o in -fshort-enums -fpack-struct -fpack-struct=2 -funsigned-bitfields -fno-char8_t "-fshort-enums -fno-short-enums"; do
+  gcc ${o/-fno-char8_t/} -c "$tmp/src/layout_c.c" -o "$tmp/layout_c.o" && g++ -std=c++20 $o "$tmp/src/layout.cpp" "$tmp/layout_c.o" -o "$tmp/layout_g"
+  if out=$("$nfcxx" -std=c++20 $o "$tmp/src/layout.cpp" "$tmp/src/layout_c.c" -o "$tmp/layout" 2>&1) && [ "$("$tmp/layout")" = "$("$tmp/layout_g")" ]; then
+    ok "$o: the values g++ gives"
+  else bad "$o: the values g++ gives" "$("$tmp/layout") instead of $("$tmp/layout_g") $(head -3 <<<"$out")"; fi
+  rm -f "$tmp/layout"
+done
 # options no back end implements (scripts/pathb-options.rb): the gcc back end refuses all of them; Path B refuses those that change the
 # program, and warns once about the others, on both of its routes (the plan, and the body: NFCXX_BACKEND=pathb)
 c10() { rm -f "$tmp/r.o"; out=$("$@" -c "$tmp/src/a.cpp" -o "$tmp/r.o" 2>&1); rc=$?; }
@@ -328,7 +355,7 @@ if [ $rc != 0 ] && grep -q "no-such-option" <<<"$out"; then ok "gcc: an unknown 
 if [ "$NFCXX_BACKEND" = pathb ]; then
   for route in plan body; do
     if [ $route = plan ]; then r10=(env -u NFCXX_BACKEND "$nfcxx"); else r10=("$nfcxx"); fi
-    for o in -fshort-enums -fpack-struct=1 -ftrapv; do
+    for o in -fnon-call-exceptions -fshort-double; do
       c10 "${r10[@]}" $o
       if [ $rc = 2 ] && [ ! -e "$tmp/r.o" ] && grep -q -- "$o is not implemented on Path B" <<<"$out"; then ok "pathb ($route): $o is refused"
       else bad "pathb ($route): $o is refused" "rc $rc: $out"; fi
@@ -336,6 +363,44 @@ if [ "$NFCXX_BACKEND" = pathb ]; then
     c10 "${r10[@]}" -fno-such-option --no-such-option
     if [ $rc = 0 ] && [ "$(grep -c "warning: unknown option .* ignored" <<<"$out")" = 2 ]; then ok "pathb ($route): one warning for each unknown option"
     else bad "pathb ($route): one warning for each unknown option" "rc $rc: $out"; fi
+    c10 "${r10[@]}" -fopenmp
+    if [ $rc = 0 ] && grep -q "OpenMP pragmas have no effect" <<<"$out"; then ok "pathb ($route): -fopenmp warns"
+    else bad "pathb ($route): -fopenmp warns" "rc $rc: $out"; fi
+    printf 'int main() { return 0; }\n' > "$tmp/src/m10.cpp"; "${r10[@]}" -c "$tmp/src/m10.cpp" -o "$tmp/m10.o"
+    if out=$("${r10[@]}" "$tmp/m10.o" -fopenmp -fno-exceptions -o "$tmp/m10" 2>&1) && [ -z "$out" ]; then ok "pathb ($route): a link of objects does not warn"
+    else bad "pathb ($route): a link of objects does not warn" "$out"; fi
+    printf '#include <climits>\nint main(int c, char **) { int x = INT_MAX; x += c; return x == INT_MIN ? 0 : 1; }\n' > "$tmp/src/ov.cpp"
+    "${r10[@]}" "$tmp/src/ov.cpp" -o "$tmp/ov" && "$tmp/ov"; w10=$?
+    "${r10[@]}" -ftrapv "$tmp/src/ov.cpp" -o "$tmp/ov" && { "$tmp/ov"; } 2>/dev/null; t10=$?
+    if [ $w10 = 0 ] && [ $t10 = 134 ]; then ok "pathb ($route): -ftrapv aborts on overflow, which wraps without it"
+    else bad "pathb ($route): -ftrapv aborts on overflow" "status $w10 without it, $t10 with it"; fi
+    cat > "$tmp/src/pattern.cpp" <<'EOC'
+#include <cstdio>
+__attribute__((noinline)) void show(const void *p, int n) { for (int i = 0; i < n; i++) std::printf("%02x", ((const unsigned char *)p)[i]); }
+int main() { int i; char b[5]; double *p; bool q; int v = 3; show(&i, 4); show(b, 5); show(&p, 8); show(&q, 1); show(&v, 4); }
+EOC
+    "${r10[@]}" -ftrivial-auto-var-init=pattern "$tmp/src/pattern.cpp" -o "$tmp/pattern" 2>/dev/null
+    if [ "$("$tmp/pattern")" = fefefefefefefefefefefefefefefefefe0003000000 ]; then ok "pathb ($route): -ftrivial-auto-var-init=pattern"
+    else bad "pathb ($route): -ftrivial-auto-var-init=pattern" "$("$tmp/pattern")"; fi
+    if [ "$(uname -sm)" = "Linux x86_64" ]; then
+      # the stack protector: writes past a local array (fill is g++'s, so its size is not seen), in a plain and a variadic function
+      cat > "$tmp/src/smash.cpp" <<'EOC'
+#include <cstdlib>
+extern "C" void fill(char *, int);
+__attribute__((noinline)) int plain(int n) { char b[16]; fill(b, n); return b[3]; }
+__attribute__((noinline)) int variadic(int n, ...) { char b[16]; fill(b, n); return b[3]; }
+int main(int c, char **v) { int n = atoi(v[1]); return (c > 2 ? variadic(n, 1, 2.0) : plain(n)) == 65 ? 0 : 1; }
+EOC
+      printf 'extern "C" void fill(char *p, int n) { while (n-- > 0) p[n] = 65; }\n' > "$tmp/src/fill.cpp"; g++ -c "$tmp/src/fill.cpp" -o "$tmp/fill.o"
+      for o in -fstack-protector -fstack-protector-strong -fstack-protector-all; do
+        "${r10[@]}" $o "$tmp/src/smash.cpp" "$tmp/fill.o" -o "$tmp/smash" 2>"$tmp/smash.err"; s10=
+        for a in "16" "16 v" "40" "40 v"; do e10=$( { "$tmp/smash" $a; } 2>&1 ); s10+="$? $(grep -c "stack smashing" <<<"$e10"),"; done
+        if [ "$s10" = "0 0,0 0,134 1,134 1," ] && [ ! -s "$tmp/smash.err" ]; then ok "pathb ($route): $o stops an overflow"
+        else bad "pathb ($route): $o stops an overflow" "$s10 $(head -3 "$tmp/smash.err")"; fi
+      done
+      "${r10[@]}" -fstack-protector-all -fno-stack-protector -c "$tmp/src/smash.cpp" -o "$tmp/smash.o"
+      if nm "$tmp/smash.o" | grep -q __stack_chk_fail; then bad "pathb ($route): -fno-stack-protector last" "guarded"; else ok "pathb ($route): -fno-stack-protector last"; fi
+    fi
     c10 "${r10[@]}" -fno-plt -ffast-math -fno-stack-protector -fdiagnostics-color=always
     if [ $rc = 0 ] && [ -z "$out" ]; then ok "pathb ($route): hints are accepted silently"
     else bad "pathb ($route): hints are accepted silently" "rc $rc: $out"; fi

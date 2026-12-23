@@ -1390,6 +1390,7 @@ static void ir_proof_record_rout(a_routine_ptr r)
   ir_proof_decls[ir_proof_decls_n++] = r;
 }
 static int ir_auto_zero = 0;            /* NFCXX_IR_AUTO_INIT=zero: -ftrivial-auto-var-init=zero, see ir_decl_zero */
+static int ir_auto_pattern = 0;         /* NFCXX_IR_AUTO_INIT=pattern: every byte 0xFE, as gcc's */
 static int ir_scopes = 0;               /* NFCXX_IR_SCOPES=1: print only (decl $"x" val|ref) at a local's declaration and (scope-end $"x") where its
                                            scope ends (block end, return, a jump out of it), for AddressSanitizer's use after scope */
 #define IR_SCOPE_FACTS() (ir_borrow || ir_scopes)
@@ -9180,9 +9181,17 @@ static void ir_decl_zero(a_statement_ptr s)
     /* -ftrivial-auto-var-init=zero: an automatic variable with no initializer is all-bits-zero from its declaration (padding
        too, as gcc's), each time the declaration is reached. A jump past the declaration skips the zeroing, as in gcc. A
        variable-length array has a stmk_vla_decl, not this; a reference has an initializer by the language. */
-    else if (ir_auto_zero && kind == initk_none && !var->is_vla && !ir_is_ref_type(var->type) && !ir_var_uninitialized_attr(var) &&
-             !ir_init_follows(s, var))
-      ir_zero_object(ir_var_addr(var, var->type, ir_is_volatile(var->type)), var->type);
+    else if ((ir_auto_zero || ir_auto_pattern) && kind == initk_none && !var->is_vla && !ir_is_ref_type(var->type) && !ir_var_uninitialized_attr(var) &&
+             !ir_init_follows(s, var)) {
+      ir_val dst = ir_var_addr(var, var->type, ir_is_volatile(var->type));
+      /* (a bool's pattern is false: 0xFE is not a value of the type) */
+      if (ir_auto_zero || is_bool_type(var->type)) ir_zero_object(dst, var->type);
+      else {
+        const char *p = ir_let("(ptr void)", ir_fmt("(bitcast (ptr void) %s)", dst.s));
+        ir_emit(ir_fmt("(eval (call (ptr void) &\"memset\" %s (const int 254) (const unsigned_long %llu)))", p,
+                       (unsigned long long)ir_size_of(var->type)));
+      }
+    }
   }
 }
 
@@ -10210,6 +10219,7 @@ void nfcxx_ir_back_end(void)
   {
     const char *az = getenv("NFCXX_IR_AUTO_INIT");
     ir_auto_zero = az != NULL && strcmp(az, "zero") == 0;
+    ir_auto_pattern = az != NULL && strcmp(az, "pattern") == 0;
   }
   {
     const char *nf = getenv("NFCXX_IR_NOINLINE");

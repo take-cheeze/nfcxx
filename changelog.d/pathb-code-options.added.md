@@ -1,0 +1,3 @@
+- `nfcxx` implements `-fshort-enums`, `-fpack-struct[=N]`, `-funsigned-bitfields` and `-fno-char8_t` on both back ends, with g++'s layout.
+- Path B implements `-ftrapv`, `-ftrivial-auto-var-init=pattern`, and on x86-64 Linux `-fstack-protector`, `-strong` and `-all`.
+- Path B warns that `-fopenmp` has no effect.

@@ -87,6 +87,7 @@ while i < args.size
   when "-fsigned-char", "-fno-unsigned-char" then user_opts.push("--signed_chars", "-U__CHAR_UNSIGNED__")
   when "-nostdinc" then nostdinc = true
   when "-ftrivial-auto-var-init=zero" then env["NFCXX_IR_AUTO_INIT"] = "zero"
+  when "-ftrivial-auto-var-init=pattern" then env["NFCXX_IR_AUTO_INIT"] = "pattern"
   when "-ftrivial-auto-var-init=uninitialized" then env["NFCXX_IR_AUTO_INIT"] = nil
   when "-isystem", "-idirafter"
     v = need.("#{arg} needs a directory")
@@ -98,7 +99,8 @@ while i < args.size
                    "-D__WCHAR_MIN__=0", "-D__WCHAR_WIDTH__=16", "-D__SIZEOF_WCHAR_T__=2")
   when "-ffreestanding" then user_opts.push("--diag_suppress=predef_macro_redefined", "-D__STDC_HOSTED__=0")
   when /\A--diag_/ then user_opts << arg
-  when "--no_rtti", "--no_exceptions" then cxx_opts << arg   # nfcxx -fno-rtti and -fno-exceptions
+  when "--no_rtti", "--no_exceptions", "--no_char8_t", "--char8_t" then cxx_opts << arg   # nfcxx -fno-rtti, -fno-exceptions, ...
+  when "--short_enums", "--unsigned_bit_fields", /\A--pack_alignment=/ then user_opts << arg
   # C++26 static reflection in EDG (docs/notes/reflection.md): nfcxx -freflection reaches here as --set_flag=reflection
   when "-freflection", "--set_flag=reflection" then user_opts << "--set_flag=reflection" unless user_opts.include?("--set_flag=reflection")
   when "-include"

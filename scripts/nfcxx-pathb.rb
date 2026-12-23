@@ -354,9 +354,10 @@ class Plan
     unported("-E with --trace (the bash writes the trace file before its exec)") if @preprocess && trace_file
     preprocess_exec if @preprocess
     checks
-    refused = PathbOptions.refusal(@files)
+    compiled = (@srcs + @cfiles).empty? ? [] : @files # a link of objects alone compiles nothing: its options are the linker's
+    refused = PathbOptions.refusal(compiled)
     exit_with(refused, 2) if refused
-    PathbOptions.warnings(@files).each { |w| $stderr.puts(w) } # the driver passes these lines on (scripts/nfcxx.rb pathb_plan)
+    PathbOptions.warnings(compiled).each { |w| $stderr.puts(w) } # the driver passes these lines on (scripts/nfcxx.rb pathb_plan)
     @pb_pre = @preinc.flat_map { |h| ["-include", h] }
     @pb_flags = pb_flags
     trace_setup
@@ -495,14 +496,8 @@ class Plan
         @diag << "--set_flag=reflection" unless @diag.include?("--set_flag=reflection")
       elsif x == "-fno-reflection"
         @diag.delete("--set_flag=reflection")
-      elsif x == "-fno-rtti"
-        @diag << "--no_rtti" unless @diag.include?("--no_rtti")
-      elsif x == "-frtti"
-        @diag.delete("--no_rtti")
-      elsif x == "-fno-exceptions"
-        @diag << "--no_exceptions" unless @diag.include?("--no_exceptions")
-      elsif x == "-fexceptions"
-        @diag.delete("--no_exceptions")
+      elsif PathbOptions.front_end(@diag, x)
+        nil # -fno-rtti, -fno-exceptions, -fshort-enums, -fpack-struct, ...: EDG's own switches
       elsif x.match?(/\A-g(gdb)?[0-3]?\z/)
         @files << x
         @dbg_g = x # also pathb-cc.rb -g: the object's line table (pb_flags)
@@ -666,6 +661,7 @@ class Plan
     f << @vec_pb if @vec_pb
     f << "--vectorize-assoc" if @vec_assoc
     f.concat(@section_opts)
+    f.concat(PathbOptions.flags(@files))
     f.concat(@diag)
     f << "--dialect=clang" if @dialect == "clang" && @dialect_asked
     if @freestanding

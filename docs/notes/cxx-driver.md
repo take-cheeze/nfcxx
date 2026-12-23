@@ -104,21 +104,30 @@ functions taken from `nfcxx`). The live service is not reachable from the develo
 workflow is the test of the real one. The GitHub Actions cache is 10 GB per repository and is shared with sccache and
 `actions/cache`; the workflows do not set `NFCXX_CACHE_REMOTE` yet.
 
-`-fno-rtti` and `-fno-exceptions` are EDG's `--no_rtti` and `--no_exceptions` on both back ends, and `-frtti` and `-fexceptions`
-undo them (the last one wins). As with GCC, `typeid` or `throw` is then an error and the macros (`__GXX_RTTI`, `__cpp_rtti`;
-`__EXCEPTIONS`, `__cpp_exceptions`) are undefined. Without RTTI exceptions still work.
+### Options that change the language, the layout or the checks
+
+`scripts/pathb-options.rb` holds them. In each group the last option wins, and an opposite form undoes it.
+
+| option | back ends | what happens |
+| --- | --- | --- |
+| `-fno-rtti`, `-fno-exceptions` | both | EDG's `--no_rtti`, `--no_exceptions`: `typeid` or `throw` is an error and the macros (`__GXX_RTTI`, `__cpp_rtti`; `__EXCEPTIONS`, `__cpp_exceptions`) are undefined. Without RTTI exceptions still work |
+| `-fshort-enums`, `-fpack-struct[=N]`, `-funsigned-bitfields`, `-fno-char8_t` | both | EDG's switches; the sizes, offsets and values are g++'s (a `.c` input gets the first three too). As with GCC, a program built so does not share affected types with libraries built without them |
+| `-ftrapv` | Path B | signed `+ - *` and unary `-` abort on overflow (the checks of `-fsanitize=signed-integer-overflow`, without the report) |
+| `-ftrivial-auto-var-init=zero`, `=pattern` | Path B | a local without an initializer starts as zero bytes, or as `0xFE` bytes (padding too; a `bool` is false) unless it is `__attribute__((uninitialized))` |
+| `-fstack-protector`, `-strong`, `-all` | Path B, x86-64 Linux | a guard word between the locals and the return address (`%fs:40`), checked before the function returns; a changed one calls `__stack_chk_fail`. The first two guard every function that keeps a local in memory; `-all` guards all. Locals are not reordered, so an overflow can still change another local. QBE's `-G` (`scripts/qbe-amd64.patch`) |
 
 ### Options Path B does not know
 
 The gcc back end refuses every option that is not in the table (eccp says `unknown option`). Path B sorts them
 (`scripts/pathb-options.rb`):
 
-- An option that changes the layout of data or what the program does (`-fshort-enums`, `-fpack-struct`, `-ftrapv`,
-  `-fnon-call-exceptions`, ...) is refused with status 2.
+- An option that changes the layout of data or what the program does (`-fnon-call-exceptions`,
+  `-fshort-double`, `-fabi-version=`, ...) is refused with status 2.
 - A hint for GCC's optimizer or its messages (`-fno-plt`, `-ffast-math`, `-fdiagnostics-color=`, ...) is accepted silently.
 - Any other `-f` or `--` option gets `nfcxx: warning: unknown option NAME ignored`. CMake's `check_cxx_compiler_flag` reads that
-  message as "not supported", so a project leaves the option out. Hardening options such as `-fstack-protector-strong` are in this
-  group: Path B does not add those checks.
+  message as "not supported", so a project leaves the option out. `-fopenmp` is in this
+  group: the pragmas have no effect, so their code runs on one thread (the link still gets libgomp). So are the stack protector's
+  options on a host other than x86-64 Linux.
 
 ## The rpg-maker-clone desktop target, built with nfcxx as CXX (2026-10-10)
 

@@ -99,6 +99,7 @@ require "open3"
 require "pathname"
 require "shellwords"
 require_relative "nfcxx-linkargs"
+require_relative "pathb-options"
 require_relative "nfcxx-depmode"
 require_relative "nfcxx-mrbbc"
 
@@ -653,7 +654,6 @@ class Plan
       elsif a == "-x" then @xlang = nxt; i += 1
       elsif a == "-" then @stdin_src = true
       elsif a == "-pthread" then @pthread = true
-      elsif a == "-fexceptions" then @diag_opts.delete("--no_exceptions")
       elsif a == "-fwrapv" || a == "-fno-strict-aliasing" || a == "-pipe" then nil
       elsif a.start_with?("-fvisibility=") || a == "-fvisibility-inlines-hidden" then nil
       elsif a == "-fPIE" || a == "-fpie" then @pie_opts.push("--c_to_obj_option", "-fPIE")
@@ -668,9 +668,7 @@ class Plan
       # -freflection: C++26 static reflection in EDG (docs/notes/reflection.md), as scripts/nfcxx-loop.rb
       elsif a == "-freflection" then @diag_opts << "--set_flag=reflection" unless @diag_opts.include?("--set_flag=reflection")
       elsif a == "-fno-reflection" then @diag_opts.delete("--set_flag=reflection")
-      elsif a == "-fno-rtti" then @diag_opts << "--no_rtti" unless @diag_opts.include?("--no_rtti")
-      elsif a == "-frtti" then @diag_opts.delete("--no_rtti")
-      elsif a == "-fno-exceptions" then @diag_opts << "--no_exceptions" unless @diag_opts.include?("--no_exceptions")
+      elsif PathbOptions.front_end(@diag_opts, a) then nil
       elsif a.start_with?("-W") || a == "-w" then nil
       elsif a.start_with?("-m") then @isa_opts << a
       elsif a == "-MD" || a == "-MMD" then @depmode = a
@@ -973,7 +971,7 @@ class Plan
 
     @cfiles.each_with_index do |c, n|
       o = "#{TMP}/#{n}.o"
-      emit("RUN", "gcc", "-c", "-O2", "-fwrapv", "-fno-strict-aliasing", *asan_c, *cflags_pic, *@cflags, c, "-o", o)
+      emit("RUN", "gcc", "-c", "-O2", "-fwrapv", "-fno-strict-aliasing", *asan_c, *cflags_pic, *PathbOptions.c_options(@diag_opts), *@cflags, c, "-o", o)
       cobjs << o
     end
     if @compile_only && @ncpp == 0

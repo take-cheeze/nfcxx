@@ -50,7 +50,8 @@ while IFS= read -r line; do
   mapfile -t cudafacts < <(cuda_facts "${cudahomes[@]}")
   nenv+=("${cudafacts[@]}" "${cudaopts[@]}")
   tmpdir=${TMPDIR-}; for e in "${envs[@]+"${envs[@]}"}"; do case $e in TMPDIR=*) tmpdir=${e#TMPDIR=} ;; esac; done
-  oracle=$(golden_block "$line" out); ostatus=$(golden_block "$line" status)
+  # (the golden was recorded as root: the cache directory of NFCXX_CACHE_REMOTE=gha is named after the user running the test)
+  oracle=$(golden_block "$line" out | sed "s,/nfcxx-cache-0$,/nfcxx-cache-$(id -u),"); ostatus=$(golden_block "$line" status)
   port=$(ruby scripts/nfcxx-loop.rb --ld-available="$ldav" --nfcxx-uid="$(id -u)" --nfcxx-tmpdir="$tmpdir" \
            "${nenv[@]+"${nenv[@]}"}" "${args[@]}" 2>&1); pstatus=$?
   case $port in
