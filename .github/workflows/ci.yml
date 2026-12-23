@@ -755,6 +755,7 @@ jobs:
             run: |
               tests/pathb/run.sh
               tests/pathb-ir/run.sh
+              tests/pathb-ir-flat/run.sh
               tests/pathb-borrow/run.sh
               tests/wasm/run.sh
               NFCXX_WASM_OPT=1 tests/wasm/run.sh
