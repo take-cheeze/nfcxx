@@ -16041,13 +16041,12 @@ void mrbbc_metadef(MV *dst, const MV *recv, const MV *argv, long argc, int which
   for (k = 1; k <= argc; k++) {
     if (which == MRBBC_S_META_MODULE_FUNC) {
       const char *name;
+      char held[256];
       const MDef *d;
-      if (tag_of(&argv[k]) != MRBBC_SYM) {
-        char message[160];
-        snprintf(message, sizeof message, "wrong argument type %s (expected Symbol)", type_text(&argv[k]));
-        mrbbc_raise("TypeError", message);
-      }
-      name = sym_of(&argv[k]);
+      if (tag_of(&argv[k]) == MRBBC_SYM) name = sym_of(&argv[k]);
+      /* copied: add_def below keeps the pointer */
+      else if (tag_of(&argv[k]) == MRBBC_STR) name = persist_name(name_cstr(&argv[k], held, sizeof held));
+      else not_a_name(&argv[k]);
       d = find_chain(c, name, NULL, &buf);
       if (d == NULL) {
         char message[512];

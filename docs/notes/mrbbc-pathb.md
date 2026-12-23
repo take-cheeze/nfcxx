@@ -3462,7 +3462,10 @@ leaves the mode unimplemented) and `private_class_method` (at least one name), i
 or a block (only a bare `module_function`, which sets a body's mode, is refused outside the main program and class bodies). The
 declarations use the runtime's method tables directly (`alias_method` copies the visible definition, `module_function` only
 runs on a module and copies each named instance method to a singleton one, `private_class_method` privatizes each named
-class method in place; the rest of the lookup stays the program's). The one- and two-argument String builtins, the no-argument ones and `method_defined?`/`const_defined?` also
+class method in place; the rest of the lookup stays the program's). A name is a Symbol or a String, for `module_function`
+too (CRuby's; the pinned mruby takes Symbols only). `K.private_class_method(names)` of an explicit receiver, a literal send
+of it and `M.send(:module_function, names)` are the same declarations on the receiver (`metadef_receiver.rb`; a
+`public_send` of `module_function`, private in CRuby, stays refused). The one- and two-argument String builtins, the no-argument ones and `method_defined?`/`const_defined?` also
 answer dynamic `send` calls of a literal name; `instance_method` and `singleton_class` are refused (singleton objects are
 not lowered yet). `define_method`, `define_singleton_method` and `proc` are in "define_method and proc" below.
 

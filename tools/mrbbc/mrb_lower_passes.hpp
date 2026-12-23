@@ -3241,7 +3241,8 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
         const std::string name = sym_at(*irep, in.args[1], in.pc);
         static const std::set<std::string> visibility = {"private", "protected", "public", "module_function",
                                                          "private_class_method", "public_class_method"};
-        if (visibility.count(name) != 0) g_visibility_used = true;
+        // (a literal send of one is that call: call_shape)
+        if (visibility.count(name) != 0 || visibility.count(call_shape(*irep, insns, i).name) != 0) g_visibility_used = true;
         // A plain eval/instance_eval/class_eval/module_eval with no block and the program not defining eval compiles to
         // mrbbc_eval_string, a guaranteed NotImplementedError: it rebinds nothing. Only a block form can.
         const bool blockless_raising_eval = !(in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB) &&
