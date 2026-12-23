@@ -19436,7 +19436,7 @@ int mrbbc_world_start(MV *ret) {
   return 0;
 }
 
-static const char *core_method_list(const MClass *c, int inherited);
+static int core_class_listed(const MClass *c);
 /* Whether the value has no method of the name in CRuby either, for a name the runtime does not run by name: one that the
  * lists of the value's core class (mrbbc_core_methods) and Object lack, or, for a class without a list, no builtin's name. A class is left out
  * (Module's private methods, which a send reaches, are in no list), as is a host object. */
@@ -19444,7 +19444,7 @@ static int core_lacks_method(const MV *recv, const char *name) {
   MClass *c;
   if (tag_of(recv) == MRBBC_CLS || tag_of(recv) == MRBBC_FOREIGN || object_method_name(name)) return 0;
   c = class_of_value(recv);
-  if (c != NULL && c != object_cls() && core_method_list(c, 0) != NULL) return !core_public_method(c, name, 0);
+  if (c != NULL && c != object_cls() && core_class_listed(c)) return !core_public_method(c, name, 0);
   return !builtin_name(name);
 }
 
@@ -20252,67 +20252,6 @@ static int enumerable_value(const MV *v) {
   return tag_of(v) == MRBBC_OBJ && obj_of(v)->cls->is_struct;
 }
 
-/* CRuby's public instance methods of Array, Hash and String that Object has not (respond_to? of such a value; Object's own
- * names are object_method_name's). Generated from CRuby 3.3's Class#public_instance_methods. */
-static const char *const respond_ary[] = {
-    "&", "*", "+", "-", "<<", "[]", "[]=", "all?",
-    "any?", "append", "assoc", "at", "bsearch", "bsearch_index", "chain", "chunk",
-    "chunk_while", "clear", "collect", "collect!", "collect_concat", "combination", "compact", "compact!",
-    "concat", "count", "cycle", "deconstruct", "delete", "delete_at", "delete_if", "detect",
-    "difference", "dig", "drop", "drop_while", "each", "each_cons", "each_entry", "each_index",
-    "each_slice", "each_with_index", "each_with_object", "empty?", "entries", "fetch", "fill", "filter",
-    "filter!", "filter_map", "find", "find_all", "find_index", "first", "flat_map", "flatten",
-    "flatten!", "grep", "grep_v", "group_by", "include?", "index", "inject", "insert",
-    "intersect?", "intersection", "join", "keep_if", "last", "lazy", "length", "map",
-    "map!", "max", "max_by", "member?", "min", "min_by", "minmax", "minmax_by",
-    "none?", "one?", "pack", "partition", "permutation", "pop", "prepend", "product",
-    "push", "rassoc", "reduce", "reject", "reject!", "repeated_combination", "repeated_permutation", "replace",
-    "reverse", "reverse!", "reverse_each", "rindex", "rotate", "rotate!", "sample", "select",
-    "select!", "shift", "shuffle", "shuffle!", "size", "slice", "slice!", "slice_after",
-    "slice_before", "slice_when", "sort", "sort!", "sort_by", "sort_by!", "sum", "take",
-    "take_while", "tally", "to_a", "to_ary", "to_h", "to_set", "transpose", "union",
-    "uniq", "uniq!", "unshift", "values_at", "zip", "|", NULL};
-static const char *const respond_hash[] = {
-    "<", "<=", ">", ">=", "[]", "[]=", "all?", "any?",
-    "assoc", "chain", "chunk", "chunk_while", "clear", "collect", "collect_concat", "compact",
-    "compact!", "compare_by_identity", "compare_by_identity?", "count", "cycle", "deconstruct_keys", "default", "default=",
-    "default_proc", "default_proc=", "delete", "delete_if", "detect", "dig", "drop", "drop_while",
-    "each", "each_cons", "each_entry", "each_key", "each_pair", "each_slice", "each_value", "each_with_index",
-    "each_with_object", "empty?", "entries", "except", "fetch", "fetch_values", "filter", "filter!",
-    "filter_map", "find", "find_all", "find_index", "first", "flat_map", "flatten", "grep",
-    "grep_v", "group_by", "has_key?", "has_value?", "include?", "inject", "invert", "keep_if",
-    "key", "key?", "keys", "lazy", "length", "map", "max", "max_by",
-    "member?", "merge", "merge!", "min", "min_by", "minmax", "minmax_by", "none?",
-    "one?", "partition", "rassoc", "reduce", "rehash", "reject", "reject!", "replace",
-    "reverse_each", "select", "select!", "shift", "size", "slice", "slice_after", "slice_before",
-    "slice_when", "sort", "sort_by", "store", "sum", "take", "take_while", "tally",
-    "to_a", "to_h", "to_hash", "to_proc", "to_set", "transform_keys", "transform_keys!", "transform_values",
-    "transform_values!", "uniq", "update", "value?", "values", "values_at", "zip", NULL};
-static const char *const respond_str[] = {
-    "%", "*", "+", "+@", "-@", "<", "<<", "<=",
-    "=~", ">", ">=", "[]", "[]=", "ascii_only?", "b", "between?",
-    "byteindex", "byterindex", "bytes", "bytesize", "byteslice", "bytesplice", "capitalize", "capitalize!",
-    "casecmp", "casecmp?", "center", "chars", "chomp", "chomp!", "chop", "chop!",
-    "chr", "clamp", "clear", "codepoints", "concat", "count", "crypt", "dedup",
-    "delete", "delete!", "delete_prefix", "delete_prefix!", "delete_suffix", "delete_suffix!", "downcase", "downcase!",
-    "dump", "each_byte", "each_char", "each_codepoint", "each_grapheme_cluster", "each_line", "empty?", "encode",
-    "encode!", "encoding", "end_with?", "force_encoding", "getbyte", "grapheme_clusters", "gsub", "gsub!",
-    "hex", "include?", "index", "insert", "intern", "length", "lines", "ljust",
-    "lstrip", "lstrip!", "match", "match?", "next", "next!", "oct", "ord",
-    "partition", "prepend", "replace", "reverse", "reverse!", "rindex", "rjust", "rpartition",
-    "rstrip", "rstrip!", "scan", "scrub", "scrub!", "setbyte", "size", "slice",
-    "slice!", "split", "squeeze", "squeeze!", "start_with?", "strip", "strip!", "sub",
-    "sub!", "succ", "succ!", "sum", "swapcase", "swapcase!", "to_c", "to_f",
-    "to_i", "to_r", "to_str", "to_sym", "tr", "tr!", "tr_s", "tr_s!",
-    "undump", "unicode_normalize", "unicode_normalize!", "unicode_normalized?", "unpack", "unpack1", "upcase", "upcase!",
-    "upto", "valid_encoding?", NULL};
-
-static int in_name_table(const char *const *table, const char *key) {
-  for (; *table != NULL; table++)
-    if (strcmp(*table, key) == 0) return 1;
-  return 0;
-}
-
 /* whether the name is one of the space-delimited names of list (" a b c ") */
 static int in_name_list(const char *list, const char *key) {
   char pat[96];
@@ -20323,35 +20262,91 @@ static int in_name_list(const char *list, const char *key) {
 
 #include "mrbbc_core_methods.inc"
 
-/* The lists of mrbbc_core_methods for a core class or module (its own methods, or the inherited ones Object has not); NULL
- * for a class of the program or a core class without a line. */
-static const char *core_method_list(const MClass *c, int inherited) {
-  size_t k;
-  if (c == NULL || c->name == NULL) return NULL;
-  for (k = 0; k < sizeof mrbbc_core_methods / sizeof mrbbc_core_methods[0]; k++)
-    if (strcmp(mrbbc_core_methods[k].cls, c->name) == 0)
-      return c == object_cls() || core_class(c->name) == c
-                 ? (inherited ? mrbbc_core_methods[k].inherited : mrbbc_core_methods[k].own) : NULL;
-  return NULL;
+/* A line of mrbbc_core_methods: the class's own methods, its ancestors with a line and the methods of those it undefines. */
+typedef struct { const char *own, *up, *undef; } CoreRow;
+
+static int core_row_named(const char *cls, size_t len, CoreRow *row) {
+  const char *p = mrbbc_core_methods;
+  while (*p != '\0') {
+    const int hit = strlen(p) == len && memcmp(p, cls, len) == 0;
+    row->own = p += strlen(p) + 1;
+    row->up = p += strlen(p) + 1;
+    row->undef = p += strlen(p) + 1;
+    p += strlen(p) + 1;
+    if (hit) return 1;
+  }
+  return 0;
+}
+
+/* The line of a core class or module; 0 for a class of the program or a core class without one. */
+static int core_row(const MClass *c, CoreRow *row) {
+  return c != NULL && c->name != NULL && core_row_named(c->name, strlen(c->name), row) &&
+         (c == object_cls() || core_class(c->name) == c);
+}
+
+/* the line of the next ancestor in up (a line's ancestors), from *at on; 0 after the last */
+static int core_up_next(const char **at, CoreRow *row) {
+  while ((*at)[1] != '\0') {
+    const char *name = *at + 1;
+    *at = strchr(name, ' ');
+    if (core_row_named(name, (size_t)(*at - name), row)) return 1;
+  }
+  return 0;
+}
+
+/* whether an ancestor of the line defines the method */
+static int core_up_has(const CoreRow *row, const char *name) {
+  const char *at = row->up;
+  CoreRow up;
+  while (core_up_next(&at, &up))
+    if (in_name_list(up.own, name)) return 1;
+  return 0;
+}
+
+/* whether the method is one of Object's (Kernel's and BasicObject's: Object defines none itself) */
+static int core_object_method(const char *name) {
+  CoreRow object;
+  return core_row_named("Object", 6, &object) && core_up_has(&object, name);
+}
+
+/* Whether the line's class has the method: its own, or (unless own_only) an ancestor's that it does not undefine and, for
+ * a class, that Object has not. Object's own are all of its methods (object). */
+static int core_row_method(const CoreRow *row, const char *name, int own_only, int object) {
+  if (in_name_list(row->own, name)) return 1;
+  if (object) return core_up_has(row, name);
+  return !own_only && !in_name_list(row->undef, name) && core_up_has(row, name) &&
+         !(in_name_list(row->up, "Object") && core_object_method(name));
 }
 
 /* Whether name is a public instance method of the core class that c is or inherits from, or of a core module it includes
  * (method_defined? of the class, respond_to? of a core value: CRuby's lists, mrbbc_core_methods). own_only: c itself. */
 static int core_public_method(MClass *c, const char *name, int own_only) {
   for (; c != NULL; c = own_only ? NULL : c->super) {
-    const char *own = core_method_list(c, 0);
+    CoreRow row;
     long i;
-    if (own != NULL) return in_name_list(own, name) || (!own_only && in_name_list(core_method_list(c, 1), name));
-    for (i = 0; !own_only && i < cls_xr(c)->ninc; i++) {
-      const char *inc = core_method_list(cls_xr(c)->incs[i], 0);
-      if (inc != NULL && (in_name_list(inc, name) || in_name_list(core_method_list(cls_xr(c)->incs[i], 1), name))) return 1;
-    }
+    if (core_row(c, &row)) return core_row_method(&row, name, own_only, c == object_cls());
+    for (i = 0; !own_only && i < cls_xr(c)->ninc; i++)
+      if (core_row(cls_xr(c)->incs[i], &row) && core_row_method(&row, name, 0, 0)) return 1;
   }
   return 0;
 }
 
+static int core_class_listed(const MClass *c) {
+  CoreRow row;
+  return core_row(c, &row);
+}
+
+/* An Array, a Hash or a String (an instance of a subclass too): whether CRuby's class has the public method and Object has
+ * not (respond_to? of such a value; Object's own names are object_method_name's). */
+static int core_value_method(const MV *v, const char *key) {
+  MClass *c = tag_of(v) == MRBBC_ARY ? builtin_cls(BC_ARRAY) : tag_of(v) == MRBBC_HASH ? builtin_cls(BC_HASH)
+            : tag_of(v) == MRBBC_STR ? builtin_cls(BC_STRING) : NULL;
+  return c != NULL && core_public_method(c, key, 0) && !core_object_method(key);
+}
+
 static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
   MDef buf;
+  CoreRow row;
   MV roots[2];
   MrbbcGCFrame frame;
   MClass *from;
@@ -20419,10 +20414,7 @@ static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
       /* found */
     } else if (gem_nlayers != 0 && gem_removed_dyn(&roots[0], key)) {
       /* a builtin of a gem the build leaves out: false */
-    } else if (find_chain(from, "respond_to_missing?", &where, &buf) != NULL &&
-               !((tag_of(&roots[0]) == MRBBC_ARY && in_name_table(respond_ary, key)) ||
-                 (tag_of(&roots[0]) == MRBBC_HASH && in_name_table(respond_hash, key)) ||
-                 (tag_of(&roots[0]) == MRBBC_STR && in_name_table(respond_str, key)))) {
+    } else if (find_chain(from, "respond_to_missing?", &where, &buf) != NULL && !core_value_method(&roots[0], key)) {
       /* (a method of the core class a subclass instance has is not left to the hook: respond_to? asks it only for the others)
        * the program's respond_to_missing?(name as a Symbol, include_all) answers (respond_all: respond_to?'s second
        * argument, false without one) */
@@ -20494,18 +20486,16 @@ static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
      * plain program class has Object's, Kernel's and BasicObject's only, so any other builtin name is false for it */
     /* Object's and Kernel's methods, which every value has; Kernel's functions are private, so only respond_to?(name, true)
      * (defined?(puts)) answers them */
-    /* an Array, a Hash or a String: CRuby's own public names (select and others are public there, private on Object); a name
-     * of neither table is Object's (below) or false */
-    else if ((tag_of(&roots[0]) == MRBBC_ARY && in_name_table(respond_ary, key)) ||
-             (tag_of(&roots[0]) == MRBBC_HASH && in_name_table(respond_hash, key)) ||
-             (tag_of(&roots[0]) == MRBBC_STR && in_name_table(respond_str, key)))
+    /* an Array, a Hash or a String: CRuby's own public names (select and others are public there, private on Object); any
+     * other name is Object's (below) or false */
+    else if (core_value_method(&roots[0], key))
       ans = 1;
     else if (object_method_name(key)) {
       const int priv = kernel_function_name(key);
       ans = !priv || (respond_all_on && tag_of(&respond_all) != MRBBC_NIL && tag_of(&respond_all) != MRBBC_FALSE);
     }
     /* a value of a core class with a line in mrbbc_core_methods: CRuby's names for it */
-    else if (from != object_cls() && core_method_list(from, 0) != NULL)
+    else if (from != object_cls() && core_row(from, &row))
       ans = core_public_method(from, key, 0);
     else if (builtin_name(key) && !plain_program_object(&roots[0]) && tag_of(&roots[0]) != MRBBC_ARY &&
              tag_of(&roots[0]) != MRBBC_HASH && tag_of(&roots[0]) != MRBBC_STR)
@@ -36915,30 +36905,67 @@ static void instance_method_names(MV *dst, MClass *c, int inherit, int mode) {
   mrbbc_gc_leave(&frame);
 }
 
+/* Appends the names of list (a line's own methods) to the Array as Symbols, but the ones it holds and, with skip, the ones
+ * that line undefines or (object) Object has. */
+static void core_names_push(MV *ary, MV *sym, const char *list, const CoreRow *skip, int object) {
+  const char *p = list;
+  while (p[1] != '\0') {
+    const char *e = strchr(p + 1, ' ');
+    char name[96];
+    long k, seen = 0;
+    snprintf(name, sizeof name, "%.*s", (int)(e - p - 1), p + 1);
+    p = e;
+    if (skip != NULL && (in_name_list(skip->undef, name) || (object && core_object_method(name)))) continue;
+    *sym = sym_value(intern_copy(name));
+    for (k = 0; k < ary_of(ary)->len && !seen; k++) seen = same_value(&ary_of(ary)->items[k], sym);
+    if (!seen) mrbbc_ary_push(ary, sym);
+  }
+}
+
+/* the own methods of the line's ancestors, as core_names_push */
+static void core_up_push(MV *ary, MV *sym, const CoreRow *row, const CoreRow *skip, int object) {
+  const char *at = row->up;
+  CoreRow up;
+  while (core_up_next(&at, &up)) core_names_push(ary, sym, up.own, skip, object);
+}
+
+/* the Array's Symbols from index `from` on, in the order of their names (a part of a class's names is listed sorted) */
+static void core_names_sort(MV *ary, long from) {
+  MV *items = ary_of(ary)->items;
+  long i, k;
+  for (i = from + 1; i < ary_of(ary)->len; i++) {
+    const MV v = items[i];
+    for (k = i; k > from && strcmp(sym_of(&items[k - 1]), sym_of(&v)) > 0; k--) items[k] = items[k - 1];
+    items[k] = v;
+  }
+}
+
 /* instance_methods and public_instance_methods of a core class with a line in mrbbc_core_methods (mode 0 or 1; CRuby's core
  * classes have no protected method): the program's own methods of the class, then the line's names (with inherit, the
  * inherited ones and, for a class, Object's). */
 static void core_instance_methods(MV *dst, MClass *c, int inherit, int mode) {
-  const char *lists[3];
+  CoreRow row, object;
   MV roots[2];
   MrbbcGCFrame frame;
-  int t;
-  lists[0] = core_method_list(c, 0);
-  lists[1] = inherit ? core_method_list(c, 1) : NULL;
-  lists[2] = inherit && !c->is_module && c != object_cls() && c != basic_object_cls() ? core_method_list(object_cls(), 0) : NULL;
+  const int is_object = c == object_cls();
+  long from;
   mrbbc_gc_enter(&frame, roots, 2);
   instance_method_names(&roots[0], c, 0, mode);
-  for (t = 0; t < 3; t++) {
-    const char *p = lists[t];
-    while (p != NULL && *p == ' ' && p[1] != '\0') {
-      const char *e = strchr(p + 1, ' ');
-      char name[96];
-      long k, seen = 0;
-      snprintf(name, sizeof name, "%.*s", (int)(e - p - 1), p + 1);
-      roots[1] = sym_value(intern_copy(name));
-      for (k = 0; k < ary_of(&roots[0])->len && !seen; k++) seen = same_value(&ary_of(&roots[0])->items[k], &roots[1]);
-      if (!seen) mrbbc_ary_push(&roots[0], &roots[1]);
-      p = e;
+  if (core_row(c, &row) && core_row_named("Object", 6, &object)) {
+    const int below_object = !is_object && in_name_list(row.up, "Object");
+    from = ary_of(&roots[0])->len;
+    core_names_push(&roots[0], &roots[1], row.own, NULL, 0);
+    if (is_object) core_up_push(&roots[0], &roots[1], &row, NULL, 0);
+    core_names_sort(&roots[0], from);
+    if (inherit && !is_object) {
+      from = ary_of(&roots[0])->len;
+      core_up_push(&roots[0], &roots[1], &row, &row, below_object);
+      core_names_sort(&roots[0], from);
+    }
+    if (inherit && below_object) {
+      from = ary_of(&roots[0])->len;
+      core_up_push(&roots[0], &roots[1], &object, NULL, 0);
+      core_names_sort(&roots[0], from);
     }
   }
   rc_fput(dst, roots[0]);
@@ -37294,7 +37321,7 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
       }
       if (cls_of(recv) == object_cls() || cls_of(recv)->name == NULL || (core_class(cls_of(recv)->name) == cls_of(recv) && cls_of(recv) != basic_cls)) {
         /* a core class: the program's methods of it, then CRuby's names (mrbbc_core_methods); its private ones are not listed */
-        if (which == MRBBC_CX_PRIVATE_INSTANCE_METHODS || core_method_list(cls_of(recv), 0) == NULL)
+        if (which == MRBBC_CX_PRIVATE_INSTANCE_METHODS || !core_class_listed(cls_of(recv)))
           mrbbc_raise("NotImplementedError", "the instance methods of a core class are not lowered yet");
         core_instance_methods(dst, cls_of(recv), nargs == 0 || mrbbc_truthy_ptr(&args[0]), which == MRBBC_CX_INSTANCE_METHODS ? 0 : 1);
         return;
