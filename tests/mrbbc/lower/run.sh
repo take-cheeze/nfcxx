@@ -919,6 +919,27 @@ RUBY
   fi
 fi
 
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ visibility_multi_arg == $MRBBC_LOWER_ONLY ]]; then
+  cat > "$work/visibility_multi_arg.rb" <<'RUBY'
+class MultiPriv
+  def pub; 1; end
+  def m1; end; def m2; end; def m3; end; def m4; end
+  def m5; end; def m6; end; def m7; end; def m8; end
+  def m9; end; def m10; end; def m11; end; def m12; end
+  private :m1, :m2, :m3, :m4, :m5, :m6, :m7, :m8, :m9, :m10, :m11, :m12
+end
+MultiPriv.new.pub
+RUBY
+  cat > "$work/visibility_multi_arg.txt" <<'EOF'
+MultiPriv	pub	multi_priv_pub	0	public	-
+EOF
+  mrbc -o "$work/visibility_multi_arg.rite" "$work/visibility_multi_arg.rb" > /dev/null 2>&1
+  if ! "$work/lower" --value="$VALUE" --native-method=pub --untyped-natives="$work/visibility_multi_arg.txt" "$work/visibility_multi_arg.rite" 2> /dev/null | grep -q 'nfcx_shim_multi_priv_pub'; then
+    echo "FAIL visibility_multi_arg: 12-arg private :sym list tripped visibility_all"
+    fail=1
+  fi
+fi
+
 # A constant the program assigns (M2 = M) named as an ancestor (include M2, class K2 < B) makes the ancestors unknown: the
 # name of the ancestor is not the name of the module it holds, so the ancestor check by name cannot see it (the census's
 # ancestors_unknown=1). Without that, a read of X through the ancestors binds the top-level X (const_alias_ancestor.rb).
