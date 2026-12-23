@@ -5233,6 +5233,36 @@ scripts/setup-mrbbc-scripts.rb --script=pathb-c-emit`), which `scripts/mrb.rb` r
 - `count(obj)` in a program that defines a `count` of its own (`CEmit#count`): the dispatch runs the program's method for
   its receivers and falls through to the builtin `Array#count` / `String#count` for the others (`int_program_count.rb`).
 
+### Compact sites
+
+The lowering writes a site's fast path in place: a send's cache hit, its lookup, a branch per method of the name, the
+`method_missing` call and the unwind check after each. That is fast, and in a program of tens of thousands of bodies it is most
+of the binary. `mrbbc_lower --compact` (`bc2cpp --mrbbc-compact`) makes a site a call instead:
+
+- a send is `mrbbc_send_ic` (`mrbbc_send_ic_blk` with a block, keywords or a vector of its own): the inline cache, the call
+  through `mrbbc_user_call_kw`, `method_missing`, NoMethodError, and the unwind flag as one result. The site keeps its builtins
+  for the receivers no program method is for (the result -1). A splat, a `**h`, and a call bound to one method keep their form.
+- an instance variable is `mrbbc_getiv_ic` or `mrbbc_setiv_ic`;
+- `--no-enter-inline`, `--no-send-ic-inline`, `--no-inline-calls`, `--no-flt-inline`, `--no-mul-inline` and
+  `--no-ivar-direct` are implied.
+
+It is on by default from 20000 bodies (`kCompactIreps`), and `--no-compact` turns it off. It assumes nothing about the program:
+the lookup is the one every other site uses. A block record, an array or an object whose place depends on the method found goes
+to the heap before the call, as at any site whose branches are not written. A module (`--module`) is never compact, and
+`--no-ic` and `--no-sym-names` programs keep their sends.
+
+Two reductions apply without the switch. A test of the method number against more than four numbers (does this method keep its
+arguments?) is a search of a shared table (`mrbbc_id_in`) instead of a comparison each. And `mrbbc_mm_try` is
+`mrbbc_mm_wanted` and `mrbbc_method_missing` in one call.
+
+### Splitting the C
+
+`scripts/pathb-c-split.rb --cc="gcc -Os ..." FILE.ir DIR` writes the `--stream` C as many files and compiles them in parallel, for
+a program whose C is too large for an optimizing compiler to take whole. The caches and tables are hidden symbols defined in
+`data.c`; a string is a literal in each file that uses it. `DIR/objects.txt` is the response file for the link. The largest
+functions have files of their own (`--big-bytes`, `--big-cc` for another command). `tests/bc2cpp/mrbbc_c_stream.rb` checks that
+the result prints what the whole-module C does.
+
 ### WebAssembly
 
 The same route builds a program for the browser: lowered with `--pointer=4` (wasm32 is ILP32), written as C and compiled

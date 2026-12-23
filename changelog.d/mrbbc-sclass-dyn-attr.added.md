@@ -1,0 +1,1 @@
+- mrbbc: in a `class << self` body, `attr_*` of names known at run time (`attr_reader(*NAMES)`) and `class_eval`/`module_eval` of a String (which raises, as everywhere in a closed world).

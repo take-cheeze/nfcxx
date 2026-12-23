@@ -50,7 +50,23 @@ module MrbbcCxExt
     Ext.new(name: 'zlib', row: 'zlib', features: [%w[zlib zlib]], inline: [], natives: [],
             note: 'zlib 3.2.1 against the system libz: crc32, adler32, Deflate, Inflate, gzip and gunzip of Strings'),
     Ext.new(name: 'strscan', row: 'strscan', features: [%w[strscan strscan]], inline: [], natives: [],
-            note: 'strscan 3.1.8: StringScanner (tzinfo\'s POSIX time zone parser)')
+            note: 'strscan 3.1.8: StringScanner (tzinfo\'s POSIX time zone parser)'),
+    Ext.new(name: 'openssl', row: 'openssl', features: [%w[openssl openssl]], inline: [], natives: [],
+            note: 'openssl 4.0.2 against the system libssl: the C half (its Ruby half is the program\'s)'),
+    Ext.new(name: 'pg', row: 'pg', features: [['pg_ext', 'pg_ext'], ['4.0/pg_ext', 'pg_ext']], inline: [], natives: [],
+            note: 'pg 1.7.0 against the system libpq: the C half'),
+    Ext.new(name: 'msgpack', row: 'msgpack', features: [['msgpack_ext', 'msgpack'], ['msgpack/msgpack', 'msgpack']], inline: [],
+            natives: [], note: 'msgpack: the C half'),
+    Ext.new(name: 'oj', row: 'oj', features: [['oj/oj', 'oj']], inline: [], natives: [], note: 'oj: the C half'),
+    Ext.new(name: 'cbor', row: 'cbor', features: [['cbor/cbor', 'cbor']], inline: [], natives: [], note: 'cbor: the C half'),
+    Ext.new(name: 'fast_blank', row: 'fast_blank', features: [%w[fast_blank fast_blank]], inline: [], natives: [],
+            note: 'fast_blank 1.0.1: String#blank?'),
+    Ext.new(name: 'racc', row: 'racc', features: [['racc/cparse', 'cparse']], inline: [], natives: [], note: 'racc 1.8.1: racc/cparse'),
+    Ext.new(name: 'rinku', row: 'rinku', features: [%w[rinku rinku]], inline: [], natives: [], note: 'rinku 2.0.6: Rinku.auto_link'),
+    Ext.new(name: 'smarter_json', row: 'smarter_json', features: [['smarter_json/smarter_json', 'smarter_json']], inline: [],
+            natives: [], note: 'smarter_json 1.2.6: the C half'),
+    Ext.new(name: 'ed25519', row: 'ed25519', features: [%w[ed25519_ref10 ed25519_ref10]], inline: [], natives: [],
+            note: 'ed25519 1.4.0: the ref10 implementation')
   ].freeze
 
   # What a closed program's native feature is when no extension above provides it (the .so files of the AR boot, as
@@ -65,8 +81,7 @@ module MrbbcCxExt
     'erb/escape' => 'not needed: erb/util.rb has the Ruby html_escape (the layer\'s test erb_escape runs the C one)',
     'io/nonblock' => 'not provided: IO#nonblock= (openssl/ssl.rb requires it, which the boot never runs)',
     'socket' => 'not provided: Socket.gethostname, ipaddr\'s AF_INET constants (stub as constants, see the audit note)',
-    'psych' => 'not provided: YAML (see the audit note: load-time calls are Psych.load_tags / add_builtin_type / dump_tags)',
-    'openssl' => 'not provided: OpenSSL (see the audit note: load-time use is the constants of OpenSSL::Cipher::CipherError and Digest classes)'
+    'psych' => 'not provided: YAML (see the audit note: load-time calls are Psych.load_tags / add_builtin_type / dump_tags)'
   }.freeze
 
   Row = Struct.new(:test, :gem, :version, :sha, :dir, :init, :srcs, :flags)
@@ -137,6 +152,14 @@ module MrbbcCxExt
     g
   end
 
+  # The copy of the gem installed under DIR (a bundle's gems directory), whatever its version: a program that has that
+  # gem's Ruby files needs the C half of the same release. nil when DIR has none.
+  def installed_dir(r, dir)
+    Dir[File.join(dir, "#{r.gem}-*")].sort.reverse.find do |g|
+      File.basename(g).match?(/\A#{Regexp.escape(r.gem)}-\d/) && File.directory?(File.join(g, r.dir))
+    end
+  end
+
   def sources(r, gdir)
     ext = File.join(gdir, r.dir)
     r.srcs == '-' ? Dir[File.join(ext, '*.c')].sort : r.srcs.split(',').map { |s| File.join(ext, s) }
@@ -147,77 +170,87 @@ module MrbbcCxExt
     flags.map { |f| f.gsub('\\"', '"') }.partition { |f| !f.start_with?('-l', '-Wl,') }
   end
 
-  # Build PROGRAM with the named extensions into OUT. Returns OUT.
-  def build(names, program, out, keep: nil)
+  Prepared = Struct.new(:exts, :send_rb, :natives, :objects, :driver, :runtime, :libs, :cxx, :gems, keyword_init: true)
+
+  # What a program needs for the named extensions, built in WORK: the objects (the extensions', the CRuby layer's and the
+  # driver), the dispatcher that goes before the program (send_rb), the native method names and the link libraries. INSTALLED:
+  # a gems directory whose copies are used in place of the pinned ones.
+  def prepare(names, work, installed: nil, opt: '-O1')
     exts = names.map { |n| extension(n) }
-    work = keep || Dir.mktmpdir('mrbbc-cx-ext')
     FileUtils.mkdir_p(work)
-    onig = run!(File.join(RT, 'naraku.sh')).lines.map(&:chomp)
-    onig_inc, onig_lib = onig[0], onig[1]
+    onig_inc = run!(File.join(RT, 'naraku.sh')).lines.first.chomp
     cflags = %w[-DMRBBC_VALUE=8 -DMRBBC_GC_CONSERVATIVE=1]
-    ruby = [RbConfig.ruby]
-    ruby = %w[bundle exec ruby] if ENV['RUBY_CMD'].nil? && File.exist?(File.join(ROOT, 'Gemfile'))
-    ruby = ENV['RUBY_CMD'].split if ENV['RUBY_CMD']
     objs = []
     libs = []
     files = []
-    cx_flags = []
-    inline = []
     natives = []
+    gems = {}
+    cruby_rt = File.join(work, 'cruby_rt.o')
+    run!('cc', '-std=gnu11', opt, '-Wall', '-Wextra', '-Wno-unused-parameter', '-Werror', *cflags, "-I#{CX}", "-I#{onig_inc}",
+         '-c', File.join(CX, 'cruby_rt.c'), '-o', cruby_rt)
     exts.each do |e|
       r = row(e.row)
-      g = gem_dir(r)
+      g = (installed && installed_dir(r, installed)) || gem_dir(r)
+      gems[e.name] = g
       srcs = sources(r, g)
       files.concat(srcs)
       compile, link = split_flags(r.flags)
       libs.concat(link)
-      cx_flags << [r, compile, g]
       natives.concat(e.natives)
-      inline.concat(e.inline.map { |f| File.join(g, f) })
-    end
-    # extconf.h of each extension's flags (mkmf's create_header): the flags that are -DNAME[=VALUE]
-    cx_flags.each do |_, compile, _|
-      File.open(File.join(work, 'extconf.h'), 'a') do |h|
-        compile.grep(/\A-D/).each do |f|
-          d = f.delete_prefix('-D')
-          n, v = d.split('=', 2)
-          h.puts "#ifndef #{n}\n#define #{n} #{v || 1}\n#endif"
-        end
-      end
-    end
-    # runtime and layer objects
-    run!('cc', '-std=gnu11', '-O1', '-w', *cflags, "-I#{onig_inc}", '-c', File.join(RT, 'mrbrt.c'), '-o', File.join(work, 'mrbrt.o'))
-    run!('cc', '-std=gnu11', '-O1', '-Wall', '-Wextra', '-Wno-unused-parameter', '-Werror', *cflags, "-I#{CX}", "-I#{onig_inc}",
-         '-c', File.join(CX, 'cruby_rt.c'), '-o', File.join(work, 'cruby_rt.o'))
-    cx_flags.each do |r, compile, g|
-      sources(r, g).each do |c|
-        o = File.join(work, "#{File.basename(c, '.*')}.o")
-        run!('cc', '-std=gnu11', '-O1', '-Werror=implicit-function-declaration', *cflags, *compile, "-I#{CX}", "-I#{onig_inc}",
-             "-I#{File.join(g, r.dir)}", "-I#{work}", '-c', c, '-o', o)
+      # a directory of its own: extconf.h (mkmf's create_header, from the -DNAME[=VALUE] flags) and object names are per extension
+      dir = File.join(work, e.name)
+      FileUtils.mkdir_p(dir)
+      File.write(File.join(dir, 'extconf.h'), compile.grep(/\A-D/).map do |f|
+        n, v = f.delete_prefix('-D').split('=', 2)
+        "#ifndef #{n}\n#define #{n} #{v || 1}\n#endif\n"
+      end.join)
+      srcs.each do |c|
+        o = File.join(dir, "#{File.basename(c, '.*')}.o")
+        run!('cc', '-std=gnu11', opt, '-Werror=implicit-function-declaration', *cflags, *compile, "-I#{CX}", "-I#{onig_inc}",
+             "-I#{File.join(g, r.dir)}", "-I#{dir}", '-c', c, '-o', o)
         objs << o
       end
     end
-    # the program: the dispatcher of the extensions' calls by name, the gems' Ruby parts, then PROGRAM
     mrbc = File.join(ROOT, 'bc2cpp/tools/mrbc_rb/bin/mrbc_rb')
     lower = File.join(ROOT, 'build/mrbbc/mrbbc_lower')
-    send_rb = run!(*ruby, File.join(CX, 'gen_send.rb'), mrbc, lower, work, *files)
-    all = send_rb + inline.map { |f| File.read(f) + "\n" }.join + File.read(program)
+    send_rb = run!(*ruby_command, File.join(CX, 'gen_send.rb'), mrbc, lower, work, *files)
+    native_names = (run!(*ruby_command, File.join(CX, 'gen_names.rb'), *files).split + natives).uniq
+    # the driver: Init functions run at the program's own `require` of their feature (digest/md5 -> Init_md5)
+    main = exts.flat_map { |e| e.features }.select { |f, i| f == i }.map { |_, i| "X(#{i})" }
+    mapped = exts.flat_map { |e| e.features }.reject { |f, i| f == i }.map { |f, i| "XA(\"#{f}\", #{i})" }
+    driver = File.join(work, 'driver.o')
+    run!('cc', '-std=gnu11', opt, '-Wall', '-Werror', *cflags, '-DCX_INITS=', "-DCX_FEATURES=#{main.join(' ')}",
+         "-DCX_FEATURE_MAP=#{mapped.join(' ')}", "-I#{CX}", '-c', File.join(CX, 'driver.c'), '-o', driver)
+    cxx = files.any? { |f| f.end_with?('.cc', '.cpp') } ? 'c++' : 'cc'
+    Prepared.new(exts: exts, send_rb: send_rb, natives: native_names, objects: objs, driver: driver, runtime: cruby_rt,
+                 libs: libs.uniq, cxx: cxx, gems: gems)
+  end
+
+  def ruby_command
+    return ENV['RUBY_CMD'].split if ENV['RUBY_CMD']
+
+    File.exist?(File.join(ROOT, 'Gemfile')) ? %w[bundle exec ruby] : [RbConfig.ruby]
+  end
+
+  # Build PROGRAM with the named extensions into OUT. Returns OUT.
+  def build(names, program, out, keep: nil)
+    work = keep || Dir.mktmpdir('mrbbc-cx-ext')
+    p = prepare(names, work)
+    onig_inc, onig_lib = run!(File.join(RT, 'naraku.sh')).lines.map(&:chomp)
+    cflags = %w[-DMRBBC_VALUE=8 -DMRBBC_GC_CONSERVATIVE=1]
+    ruby = ruby_command
+    run!('cc', '-std=gnu11', '-O1', '-w', *cflags, "-I#{onig_inc}", '-c', File.join(RT, 'mrbrt.c'), '-o', File.join(work, 'mrbrt.o'))
+    # the program: the dispatcher of the extensions' calls by name, the gems' Ruby parts, then PROGRAM
+    inline = p.exts.flat_map { |e| e.inline.map { |f| File.join(p.gems[e.name], f) } }
     prog = File.join(work, 'program.rb')
-    File.write(prog, all)
-    native_names = (run!(*ruby, File.join(CX, 'gen_names.rb'), *files).split + natives).uniq.join(',')
-    env = { 'BC2CPP_MRBBC_NATIVE' => native_names, 'OUT_DIR' => work, 'OUT_SYMBOL' => 'app', 'MRBBC_CLOSED_REQUIRES' => '1' }  # (the gems' files are inlined: a require loads nothing)
+    File.write(prog, p.send_rb + inline.map { |f| File.read(f) + "\n" }.join + File.read(program))
+    env = { 'BC2CPP_MRBBC_NATIVE' => p.natives.join(','), 'OUT_DIR' => work, 'OUT_SYMBOL' => 'app', 'MRBBC_CLOSED_REQUIRES' => '1' }  # (the gems' files are inlined: a require loads nothing)
     File.write(File.join(work, 'app.ir'), run_env(env, *ruby, File.join(ROOT, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'), '--mrbbc-value=8', prog))
     File.write(File.join(work, 'app.ssa'), run!(*ruby, File.join(ROOT, 'scripts/pathb-qbe-emit.rb'), File.join(work, 'app.ir')))
     File.write(File.join(work, 'app.s'), run!(File.join(ROOT, 'build/qbe/qbe'), File.join(work, 'app.ssa')))
     run!('cc', '-c', '-x', 'assembler', File.join(work, 'app.s'), '-o', File.join(work, 'app.o'))
-    # the driver: Init functions run at the program's own `require` of their feature (digest/md5 -> Init_md5)
-    main = exts.flat_map { |e| e.features }.select { |f, i| f == i }.map { |_, i| "X(#{i})" }
-    mapped = exts.flat_map { |e| e.features }.reject { |f, i| f == i }.map { |f, i| "XA(\"#{f}\", #{i})" }
-    run!('cc', '-std=gnu11', '-O1', '-Wall', '-Werror', *cflags, '-DCX_INITS=', "-DCX_FEATURES=#{main.join(' ')}",
-         "-DCX_FEATURE_MAP=#{mapped.join(' ')}", "-I#{CX}", '-c', File.join(CX, 'driver.c'), '-o', File.join(work, 'driver.o'))
-    cxx = files.any? { |f| f.end_with?('.cc', '.cpp') } ? 'c++' : 'cc'
-    run!(cxx, File.join(work, 'driver.o'), File.join(work, 'app.o'), *objs, File.join(work, 'cruby_rt.o'), File.join(work, 'mrbrt.o'),
-         onig_lib, '-lm', *libs.uniq, '-o', out)
+    run!(p.cxx, p.driver, File.join(work, 'app.o'), *p.objects, p.runtime, File.join(work, 'mrbrt.o'), onig_lib, '-lm', *p.libs,
+         '-o', out)
     out
   ensure
     FileUtils.rm_rf(work) if keep.nil? && work
@@ -241,6 +274,7 @@ end
 if $PROGRAM_NAME == __FILE__
   out = nil
   keep = nil
+  installed = nil
   mode = nil
   arg = nil
   parser = OptionParser.new do |o|
@@ -249,7 +283,9 @@ if $PROGRAM_NAME == __FILE__
     o.on('--status', 'every native feature of the AR boot and how a closed program gets it') { mode = :status }
     o.on('--provides FEATURE', 'the extension that provides a native feature or .so path') { |v| mode = :provides; arg = v }
     o.on('--build EXTS', 'lower PROGRAM with these extensions (comma separated) and link them') { |v| mode = :build; arg = v }
-    o.on('-o', '--output FILE', 'the executable') { |v| out = File.expand_path(v) }
+    o.on('--prepare EXTS', 'build the objects, send.rb and natives.txt of these extensions into -o DIR') { |v| mode = :prepare; arg = v }
+    o.on('--gems DIR', 'with --prepare: use the gems installed in DIR (their own versions)') { |v| installed = File.expand_path(v) }
+    o.on('-o', '--output FILE', 'the executable (--prepare: the directory)') { |v| out = File.expand_path(v) }
     o.on('--keep DIR', 'keep the work directory here') { |v| keep = File.expand_path(v) }
   end
   parser.parse!
@@ -263,6 +299,12 @@ if $PROGRAM_NAME == __FILE__
   when :provides
     e = MrbbcCxExt.provider(arg)
     e ? puts(e.name) : exit(1)
+  when :prepare
+    abort(parser.to_s) unless out
+    p = MrbbcCxExt.prepare(arg.split(',').map(&:strip), out, installed: installed, opt: '-O2')
+    File.write(File.join(out, 'send.rb'), p.send_rb)
+    File.write(File.join(out, 'natives.txt'), p.natives.join("\n") + "\n")
+    File.write(File.join(out, 'link.txt'), [p.driver, p.runtime, *p.objects, *p.libs].join("\n") + "\n")
   when :build
     abort(parser.to_s) unless ARGV.size == 1 && out
     MrbbcCxExt.build(arg.split(',').map(&:strip), File.expand_path(ARGV.first), out, keep: keep)

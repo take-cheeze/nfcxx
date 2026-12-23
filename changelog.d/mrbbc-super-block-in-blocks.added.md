@@ -1,0 +1,1 @@
+- mrbbc (`mrbc_rb --mruby41`): `super(...)` with arguments in a block passes the method's block at any depth, as CRuby does (three blocks deep was refused as malformed).

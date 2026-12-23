@@ -3432,14 +3432,49 @@ class LocalLifetime
     { state: state, objs: nil, guards: nil }
   end
 
+  def guard_slot_set
+    if @guard_slot_set_len != @guard_flags.length
+      set = {}
+      @guard_flags.each_value { |roots| roots.each { |root| set[@slot_info[root][0].to_s] = true } }
+      @guard_slot_set = set
+      @guard_slot_set_len = @guard_flags.length
+      @guard_flag_drops = {}
+    end
+    @guard_slot_set
+  end
+
   def guard_built(gi)
     return gi if gi[:objs]
-    slots = []
-    @guard_flags.each_value { |roots| roots.each { |root| slots << @slot_info[root][0].to_s } }
-    slots.uniq!
-    keys = gi[:state].keys
-    gi[:guards] = keys.grep(/\Aguard/)
-    gi[:objs] = slots.empty? ? [] : keys.grep(Regexp.new('\A(?:byte|pointer|strz):(?:' + slots.join('|') + '):'))
+    slot_set = guard_slot_set
+    has_slots = !slot_set.empty?
+    guards = []
+    by_flag = {}
+    objs = []
+    by_slot = {}
+    gi[:state].each_key do |k|
+      if k.start_with?('guard')
+        guards << k
+        # Keys are "guardV:FLAG" or "guardV:FLAG:OBJ"; FLAG may start with "succ:" (contains a colon).
+        start = k[7, 5] == 'succ:' ? 12 : 7
+        c2 = k.index(':', start)
+        fl = c2 ? k[7...c2] : k[7..-1]
+        (by_flag[fl] ||= []) << k
+      elsif has_slots && k.start_with?('byte:', 'pointer:', 'strz:')
+        c1 = k.index(':')
+        c2 = c1 ? k.index(':', c1 + 1) : nil
+        if c2
+          sl = k[(c1 + 1)...c2]
+          if slot_set[sl]
+            objs << k
+            (by_slot[sl] ||= []) << k
+          end
+        end
+      end
+    end
+    gi[:guards] = guards
+    gi[:by_flag] = by_flag
+    gi[:objs] = objs
+    gi[:by_slot] = by_slot
     gi
   end
 
@@ -3448,9 +3483,26 @@ class LocalLifetime
   def guard_object_keys(flag, state, gi = nil)
     return @success_keys[flag] || [] if flag.start_with?('succ:')
     roots = @guard_flags[flag]
-    pre = roots.flat_map { |root| ['byte:' + @slot_info[root][0].to_s + ':', 'pointer:' + @slot_info[root][0].to_s + ':', 'strz:' + @slot_info[root][0].to_s + ':'] }
-    drops = @drops.select { |_, d| roots.include?(d[:root]) }.keys.map { |id| drop_key(id) }
-    (gi ? guard_built(gi)[:objs] : state.keys).select { |k| pre.any? { |p| k.start_with?(p) } } | drops
+    slot_ids = roots.map { |root| @slot_info[root][0].to_s }
+    drops_cache = (@guard_flag_drops ||= {})
+    drops_entry = drops_cache[flag]
+    if drops_entry.nil? || drops_entry[0] != @drops.length
+      drops = @drops.select { |_, d| roots.include?(d[:root]) }.keys.map { |id| drop_key(id) }
+      drops_entry = [@drops.length, drops]
+      drops_cache[flag] = drops_entry
+    end
+    drops = drops_entry[1]
+    if gi
+      by_slot = guard_built(gi)[:by_slot]
+      out = []
+      slot_ids.each do |sl|
+        list = by_slot[sl]
+        out.concat(list) if list
+      end
+      return drops.empty? ? out : (out | drops)
+    end
+    pre = slot_ids.flat_map { |sl| ["byte:#{sl}:", "pointer:#{sl}:", "strz:#{sl}:"] }
+    state.keys.select { |k| pre.any? { |p| k.start_with?(p) } } | drops
   end
 
   # The snapshot of X's entries over a state's paths where F is v: nil when there are none, :top when unknown.
@@ -3465,7 +3517,8 @@ class LocalLifetime
     pre = "#{flag_pre}:".freeze
     plen = pre.length
     h = {}
-    (gi ? guard_built(gi)[:guards] : state.keys).each { |k| h[k[plen..]] = state[k] if k.start_with?(pre) }
+    list = gi ? (guard_built(gi)[:by_flag][flag] || []) : state.keys
+    list.each { |k| h[k[plen..]] = state[k] if k.start_with?(pre) }
     h
   end
 

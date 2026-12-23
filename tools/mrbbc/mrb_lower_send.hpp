@@ -1,6 +1,66 @@
 // Part of mrb_lower.cpp (included there, inside its anonymous namespace): the lowering of a send (SEND_CALL and SEND_ROWS,
 // lower_send, and the send family: send, __send__ and public_send).
 
+// recv's method_missing(:name, ...) of a call no method answers (argv: the receiver, the positional arguments, then the
+// keyword Hash of a call with keywords, k != 0)
+// A compact send (mrbbc_send_ic, mrbrt.c): the call, into id. finder is 0 (any method), 1 (an explicit receiver's, checked
+// against self) or 2 (any, and no method raises); miss is what no method does (0: id is -1, for the site's builtins; 1:
+// method_missing's call; 2: no_method; 3: send_fail, pub for public_send); mm is 1 for mrbbc_mm_wanted first, 2 for
+// mrbbc_mm_wanted_self. blk is empty for a call without a block.
+void emit_send_ic(Ctx &c, const std::string &id, int finder, int miss, bool pub, int mm, const std::string &name,
+                  const std::string &ret, const CallArgs &ca, unsigned n, unsigned k, const std::string &blk) {
+  Shared &sh = c.sh;
+  sh.user_call_kw = true;
+  const long meta = finder | (miss << 2) | (pub ? 16 : 0) | (mm << 5) | (k != 0 ? 128 : 0) | (static_cast<long>(n) << 8);
+  const std::string tail = " @\"" + symbol_data(sh, name) + "\" " + send_ic(sh) + "))";
+  if (blk.empty() && k == 0 && ca.argv == ret) {
+    c.line("(let " + id + " int (call int &\"mrbbc_send_ic\" (const long " + num(meta) + ") " + c.reg(0) + " " + ret + tail);
+    return;
+  }
+  c.line("(let " + id + " int (call int &\"mrbbc_send_ic_blk\" (const long " + num(meta) + ") " + c.reg(0) + " " + ret + " " +
+         ca.argv + " " + (blk.empty() ? nil_block(c, "") : blk) + tail);
+}
+
+// What follows a compact send: a number below 0 is a pending exit (kSendIcUnwind), which the block's site or the unwind exit
+// takes, or, at a site with a fallback (fb, its lines), no method.
+constexpr int kSendIcUnwind = -3;
+void emit_send_ic_tail(Ctx &c, const std::string &id, bool has_blk, const std::string &dst, std::size_t next_pc,
+                       const std::string &fb) {
+  const bool checks = !(c.kind == Kind::Main && !c.sh.top_return);
+  if (fb.empty() && !has_blk && !checks) return;
+  const std::string neg = c.fresh();
+  c.line("(let " + neg + " bool (lt.s int " + id + " (const int 0)))");
+  if (fb.empty() && !has_blk) {
+    emit_unwind_exit(c, neg);
+    return;
+  }
+  c.line("(if " + neg + " (then");
+  if (!fb.empty()) {
+    const std::string u = c.fresh();
+    c.line("(let " + u + " bool (eq int " + id + " (const int " + num(kSendIcUnwind) + ")))");
+    c.line("(if " + u + " (then");
+  }
+  if (has_blk) emit_block_site(c, dst, next_pc);
+  else if (checks) emit_unwind_exit(c, "(const bool 1)");
+  if (!fb.empty()) {
+    c.line(") (else");
+    c.body << fb;
+    c.line("))");
+  }
+  c.line("))");
+}
+
+void method_missing_line(Ctx &c, Shared &sh, const std::string &name, const std::string &ret, const CallArgs &ca,
+                         const std::string &blk, unsigned k) {
+  const std::string head = ret + " " + ca.argv + " " + blk + " " + ca.argc;
+  if (k == 0) {
+    c.line("(eval (call void &\"mrbbc_method_missing\" " + head + " @\"" + symbol_data(sh, name) + "\"))");
+    return;
+  }
+  sh.user_call_kw = true;
+  c.line("(eval (call void &\"mrbbc_method_missing_kw\" " + head + " " + ca.kw + " @\"" + symbol_data(sh, name) + "\"))");
+}
+
 // SEND_CALL: a builtin lower_send runs as one runtime call on the registers of the call: the runtime's entry, its arguments
 // (emit_send_call), the code a 'c' argument passes, what follows the call ('u': the unwind check, where the entry may run
 // the program; 'b': the block's site; 'B': the block's site when the call has one; 'U': that, else the unwind check; 'k': the call is emit_call_checked's), and
@@ -238,6 +298,21 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     ~ArmsScope() { c.guard_arms = saved; }
   } arms_scope{c, c.guard_arms};
   c.guard_arms.clear();
+  // each_with_object(all: All) { } (Journey::Route): the keywords are the memo, a Hash of them
+  if (name == "each_with_object" && has_blk && n == 0 && k != 0 && sh.defined.count(name) == 0) {
+    if (k != 15) {
+      const std::string memo = "ewomemo" + std::to_string(in.pc) + sfx;
+      c.add_slot(memo, kV());
+      c.line("(eval (call void &\"mrbbc_hash_new\" $\"" + memo + "\" (const long " + num(k) + ")))");
+      for (unsigned i = 0; i < k; ++i) {
+        c.line("(eval (call void &\"mrbbc_hash_set\" $\"" + memo + "\" " + c.reg(a + 1 + 2 * i) + " " + c.reg(a + 2 + 2 * i) + "))");
+      }
+      c.line("(copy " + vsize() + " " + c.reg(a + 2) + " " + c.reg(block_reg(a, 0, k)) + ")");
+      c.line("(copy " + vsize() + " " + c.reg(a + 1) + " $\"" + memo + "\")");
+    }
+    n = 1;
+    k = 0;
+  }
   auto refuse = [&](const std::string &why) {
     throw Refused("refused: " + std::string(in.name) + " of method '" + name + "' " + why + " (pc " +
                   std::to_string(in.pc) + ")");
@@ -427,6 +502,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.line("(eval (call void &\"mrbbc_host_const_send_kw\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " +
              c.reg(a + n + 1) + " " + c.reg(a + n + 2) + " @\"" + symbol_data(sh, name) + "\"))");
     }
+    return;
+  }
+  // Array#combination(k), with or without a block, of a program that defines none (mrbbc_combination)
+  if (name == "combination" && !dispatch && k == 0 && n == 1) {
+    const std::string blk = has_blk ? c.reg(block_reg(a, n, 0)) : nil_block(c, "cbblk" + std::to_string(in.pc) + sfx);
+    c.line("(eval (call void &\"mrbbc_combination\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + blk + "))");
+    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
+    else emit_unwind_check(c);
     return;
   }
   // ObjectSpace.each_object(mod) { } of a program that defines none (mrbbc_each_object; another receiver is a NoMethodError).
@@ -829,7 +912,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // slice, except, dig, values_at and concat also when the program defines one (a class's slice(*keys)): the program's own receiver
   // is found first, and the core receiver's builtin answers the rest (`options.slice(*PARSER_OPTIONS)` on a Hash)
   const bool splat_fallback = name == "slice" || name == "except" || name == "dig" || name == "values_at" || name == "concat";
-  const int send_more = (!has_blk && k == 0 && (!dispatch || zip_fallback || splat_fallback || (n == 0 && name == "lines") || name == "unshift" || name == "prepend"))
+  // and the String methods a String subclass redefines (ActiveSupport::SafeBuffer): a plain String has the builtin
+  const bool str_fallback = name == "sub!" || name == "gsub!" || name == "tr" || name == "tr!" || name == "tr_s" ||
+                            name == "tr_s!" || name == "slice!" || name == "reverse!";
+  const int send_more = (!has_blk && k == 0 && (!dispatch || zip_fallback || splat_fallback || str_fallback || (n == 0 && name == "lines") || name == "unshift" || name == "prepend"))
       ? ((n == 1 || n == 2) && name == "slice!" ? kXSliceBang : n <= 1 && name == "rotate" ? kXRotate :
          n <= 1 && name == "rotate!" ? kXRotateBang :
          (name == "unshift" || name == "prepend") ? (n == 15 ? kXUnshiftSplat : kXUnshift) :
@@ -958,6 +1044,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     // a module: another module's or a native method, looked up at run time (emit_native_call), else NoMethodError
     if (g_module_mode) native = true;
     else if (!dyn_attr_call(sh, name, n, k, has_blk) && !dyn_dm_call(sh, name, n, k, has_blk) && !method_missing_call(sh, k, has_blk) &&
+             // (not another builtin's name: a socket call the runtime lacks stays refused. div is Integer's, which takes neither
+             // a block nor keywords, so such a call is a program object's: Builder's, through method_missing)
+             !(mode == SendMode::kDirect && !is_new && method_missing_forwards(sh, n) && (!mruby_builtin_name(name) || name == "div")) &&
              // MRBBC_LOWER_UNKNOWN_SENDS=1 (scripts/mrbbc-eval-units.rb discover --interp): the program of a round that has
              // not seen every string of its eval yet calls methods those strings define; the call is looked up at run time
              // (a NoMethodError) instead of refused, and the next round has the methods
@@ -1016,14 +1105,25 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     return;
   }
   const bool shared_fc = dispatch && g_shared_dispatch && g_no_ic && direct_m < 0;
+  // COMPACT: the lookup, the call and what a miss does are one runtime call (emit_send_ic). A block, an array or an object
+  // whose place depends on the method found is made on the heap before it, as at any site another path lowers.
+  const bool compact = dispatch && compact_sends() && direct_m < 0 && n != 15 && k != 15 && !c.fret_meth && !c.fret_acc &&
+                       c.spec_name != name;
+  int compact_miss = 0;
+  CallArgs compact_ca;
   const bool fc_const_ak = n != 15 && k != 15;
   std::string sd_id, sd_argv, sd_blk, sd_argc, sd_kw;
   std::ostringstream saved_body;
   if (dispatch) {
     const CallArgs ca = emit_call_args(c, "argv" + pc, c.reg(a), a, n, k, true);
     const std::string id = c.fresh();
-    const std::string blk = (shared_fc && !has_blk && fc_const_ak) ? "" : (has_blk ? c.reg(blk_reg) : nil_block(c, "nil" + pc));
-    if (shared_fc) {
+    const std::string blk = ((shared_fc || compact) && !has_blk && fc_const_ak) ? "" : (has_blk ? c.reg(blk_reg) : nil_block(c, "nil" + pc));
+    if (compact) {
+      sd_id = id;
+      sd_blk = blk;
+      compact_ca = ca;
+      std::swap(c.body, saved_body);
+    } else if (shared_fc) {
       sh.user_call_kw = true;
       sh.find_and_call = true;
       sd_id = id;
@@ -1088,18 +1188,23 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // (a dispatch site's miss runs it too: a name some other class defines, a WeakMap's size, does not make this receiver's
   // method_missing unreachable)
   const bool mm_guard = !is_new && (mode == SendMode::kDirect || sh.basic_object || (dispatch && mode == SendMode::kSelf)) &&
-                        k == 0 && n != 15 && !g_module_mode && (sh.defined.count("method_missing") != 0 || sh.basic_object) &&
+                        (k == 0 || mode == SendMode::kDirect) && n != 15 && !g_module_mode && (sh.defined.count("method_missing") != 0 || sh.basic_object) &&
                         (!mruby_object_method_name(name) || kernel_method_name(name) || (sh.basic_object && !basic_object_method_name(name)));
-  if (mm_guard) {
-    // (the argument vector and the nil block are made before the branch: a temporary made in it is not visible in the other)
-    const CallArgs ca = emit_call_args(c, "mgargv" + pc, c.reg(a), a, n, 0);
+  if (mm_guard && !compact) {
+    // (the argument vector and the nil block are made before the branch: a temporary made in it is not visible in the other;
+    // method_missing copies the arguments before it writes the result, so R[a] .. R[a+n] are the vector as they are)
+    const CallArgs ca = emit_call_args(c, "mgargv" + pc, c.reg(a), a, n, k, true);
     const std::string blk = has_blk ? c.reg(block_reg(a, n, k)) : nil_block(c, "mgnil" + pc);
     const std::string w = c.fresh(), t = c.fresh();
-    c.line("(let " + w + " int (call int &\"" + std::string(mode != SendMode::kDirect && !dispatch ? "mrbbc_mm_wanted_self" : "mrbbc_mm_wanted") + "\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\"))");
+    const bool self_only = mode != SendMode::kDirect && !dispatch;
+    // (without keywords the test and the call are one runtime call)
+    c.line("(let " + w + " int (call int &\"" +
+           (k == 0 ? std::string(self_only ? "mrbbc_mm_try_self" : "mrbbc_mm_try") + "\" " + c.reg(a) + " " + blk + " " + ca.argc
+                   : std::string(self_only ? "mrbbc_mm_wanted_self" : "mrbbc_mm_wanted") + "\" " + c.reg(a)) +
+           " @\"" + symbol_data(sh, name) + "\"))");
     c.line("(let " + t + " bool (ne int " + w + " (const int 0)))");
     c.line("(if " + t + " (then");
-    c.line("(eval (call void &\"mrbbc_method_missing\" " + c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " @\"" +
-           symbol_data(sh, name) + "\"))");
+    if (k != 0) method_missing_line(c, sh, name, c.reg(a), ca, blk, k);
     if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
     else emit_unwind_check(c);
     c.line(") (else");
@@ -1380,14 +1485,32 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     emit_send_call(c, sh, site, {"mrbbc_stat_send", "rrs", 0, ' '});
   } else if (time_send) {
     emit_send_call(c, sh, site, {"mrbbc_time_send", "rVCKs", 0, ' ', "time"});
-  } else if (dispatch && method_missing_call(sh, k, has_blk) && mode != SendMode::kPublic) {
-    // no method of the name: the receiver's method_missing(:name, *args), NoMethodError without one (the call has no block)
-    emit_send_call(c, sh, site, {"mrbbc_method_missing", "rvBCs", 0, 'u', "mm"});
+  } else if (dispatch && method_missing_forwards(sh, n) && mode != SendMode::kPublic) {
+    // no method of the name: the receiver's method_missing(:name, *args) (mrbbc_method_missing), NoMethodError without one
+    if (compact) compact_miss = 1;
+    else {
+    const CallArgs ca = emit_call_args(c, "mmargv" + pc, c.reg(a), a, n, k);
+    const std::string blk = has_blk ? c.reg(block_reg(a, n, k)) : nil_block(c, "mmnil" + pc);
+    method_missing_line(c, sh, name, c.reg(a), ca, blk, k);
+    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
+    else emit_unwind_check(c);
+    }
+  } else if (compact) {
+    compact_miss = mode == SendMode::kDirect || mode == SendMode::kSelf ? 2 : 3;
   } else if (mode == SendMode::kDirect || mode == SendMode::kSelf) {
     emit_send_call(c, sh, site, {"mrbbc_no_method", "rs", 0, ' '});
   } else {
     // a send's name no method answers: NoMethodError (public_send: a top-level def is private), or a refusal for a builtin
     emit_send_call(c, sh, site, {"mrbbc_send_fail", "rsc", mode == SendMode::kPublic ? 1 : 0, ' '});
+  }
+  if (compact) {
+    const std::string fb = c.body.str();
+    std::swap(c.body, saved_body);
+    emit_send_ic(c, sd_id, mode == SendMode::kSend || mode == SendMode::kSelf ? 0 : 1, compact_miss, mode == SendMode::kPublic,
+                 !mm_guard ? 0 : mode != SendMode::kDirect && !dispatch ? 2 : 1, name, c.reg(a), compact_ca, n, k, sd_blk);
+    esc_send_hook(c, sd_id, name, a, n);
+    emit_send_ic_tail(c, sd_id, has_blk, c.reg(a), in.pc + in.len, fb);
+    return;
   }
   if (shared_fc) {
     const std::string fb = c.body.str();

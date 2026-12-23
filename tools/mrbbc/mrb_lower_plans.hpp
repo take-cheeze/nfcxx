@@ -4402,6 +4402,11 @@ const VargsBody &vargs_body(Shared &sh, const mrb::Irep &body) {
   std::set<unsigned> ok;
   for (unsigned j = 1; j <= req && j <= 14 && j < body.nlocals; ++j) ok.insert(j);
   std::map<std::size_t, VargsBody::Use> uses;
+  // a body the scan gives up on fuses nothing: the passes found so far go, as no slot is declared for them
+  auto none = [&]() -> const VargsBody & {
+    vb.passes.clear();
+    return vb;
+  };
   // between a MOVE t j and its GETIDX: an instruction that leaves t alone and does not jump
   auto passes = [&](const mrb::Insn &m, unsigned t) {
     switch (m.op) {
@@ -4425,9 +4430,9 @@ const VargsBody &vargs_body(Shared &sh, const mrb::Irep &body) {
     const mrb::Insn &in = insns[i];
     if (ext_prefix(in)) continue;
     if (is_send(in.op) && reads_locals.count(sym_at(body, in.args.at(1), in.pc)) != 0)
-      return vb;
+      return none();
     const RegUse u = reg_use(in);
-    if (u.all) return vb;
+    if (u.all) return none();
     // a write of j (the operand A of any instruction but a jump's offset)
     if (!in.args.empty() && in.op != mrb::OP_JMP && in.op != mrb::OP_JMPUW) ok.erase(in.args[0]);
     for (unsigned r : u.def) ok.erase(r);
@@ -5713,11 +5718,7 @@ void esc_send_hook(Ctx &c, const std::string &id, const std::string &name, unsig
     return;
   const EscSite &s = it->second;
   auto test = [&](const std::vector<int> &ids, const std::string &var) {
-    for (int m : ids) {
-      const std::string h = c.fresh();
-      c.line("(let " + h + " bool (eq int " + id + " (const int " + num(m) + ")))");
-      c.line("(if " + h + " (then " + esc_set(var, true) + "))");
-    }
+    emit_id_in(c, id, ids, esc_set(var, true));
   };
   if (s.tracked) test(s.safe, s.safe_var);
   if (!s.prod_var.empty()) test(s.prod, s.prod_var);
@@ -6187,11 +6188,7 @@ void stk_send_hook(Ctx &c, const std::string &id, const std::string &name, unsig
     c.line("(set " + s.before + " " + t + ")");
   }
   const std::string skip = "\"stks" + c.fresh().substr(1) + "\"";
-  for (int m : s.safe) {
-    const std::string h = c.fresh();
-    c.line("(let " + h + " bool (eq int " + id + " (const int " + num(m) + ")))");
-    c.line("(if " + h + " (then (goto " + skip + ")))");
-  }
+  emit_id_in(c, id, std::vector<int>(s.safe.begin(), s.safe.end()), "(goto " + skip + ")");
   c.body << stk_escapes(c, s.escape);
   for (unsigned p : s.pos) {
     const unsigned r = p == 0 ? (s.self ? 0u : s.a) : s.a + p;
@@ -6686,12 +6683,10 @@ void pblk_prelude(Ctx &c, const PblkSite &s, const std::string &id, std::vector<
   asked = asked || !(g_shared_dispatch && ids.size() > 1);  // (the count emit_method_branches tests, without duplicates)
   const std::string skip = "\"pbs" + c.fresh().substr(1) + "\"";
   if (asked) {
-    for (int m : ids) {
-      if (s.ids.count(m) == 0) continue;
-      const std::string h = c.fresh();
-      c.line("(let " + h + " bool (eq int " + id + " (const int " + num(m) + ")))");
-      c.line("(if " + h + " (then (goto " + skip + ")))");
-    }
+    std::vector<int> kept;
+    for (int m : ids)
+      if (s.ids.count(m) != 0) kept.push_back(m);
+    emit_id_in(c, id, kept, "(goto " + skip + ")");
   }
   if (s.fwd) {
     const std::string ok = c.fresh(), h = c.fresh();
@@ -7138,13 +7133,12 @@ void spec_farg_prelude(Ctx &c, const std::string &name, const std::string &id, c
   for (const SpecFarg &f : c.spec_fargs) {
     const std::string hit = c.fresh(), p = c.fresh();
     c.line("(let " + hit + " bool (const bool 0))");
+    std::vector<int> takes;
     for (int m : ids) {
       if (spec_body(c.sh, m) != static_cast<long>(c.spec_tys.size())) continue;
-      if (!spec_farg_takes(c.sh, m, spec_pick(c, m, c.spec_tys, c.pc), f.pos)) continue;
-      const std::string h = c.fresh();
-      c.line("(let " + h + " bool (eq int " + id + " (const int " + num(m) + ")))");
-      c.line("(if " + h + " (then (set " + hit + " (const bool 1))))");
+      if (spec_farg_takes(c.sh, m, spec_pick(c, m, c.spec_tys, c.pc), f.pos)) takes.push_back(m);
     }
+    emit_id_in(c, id, takes, "(set " + hit + " (const bool 1))");
     c.line("(if " + f.flag + " (then (if " + hit + " (then) (else " + spec_farg_box(c, f) + " (let " + p +
            " (ptr unsigned_char) (offset " + argv + " " + num(static_cast<long long>(kV() * f.pos)) + ")) " +
            spec_word_copy(c, p, c.reg(f.reg)) + " (set " + f.flag + " (const bool 0))))))");

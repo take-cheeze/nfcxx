@@ -1,0 +1,1 @@
+- mrbbc: constants in the `class << OBJ` body of an object the same body made (`RANDOM = Object.new`, tmpdir).

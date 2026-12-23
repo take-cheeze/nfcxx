@@ -734,6 +734,7 @@ struct ClosedRes {
 std::set<std::string> g_static_const_only;  // --static-const-only=FILE: the constants (full names) that get a slot, when given
 std::string g_static_const_list;  // --static-const-list=FILE: the slot numbers and their constants, one per line
 int g_method_base = 0, g_block_base = 0;
+constexpr int kNativeIdBase = 1 << 20;  // MRBBC_NATIVE_ID_BASE (mrbrt.h): method numbers are below it
 // --source-positions (LowerOptions::source_positions): each function's last register holds the line of its last call, and
 // its record of the collector the file and that register's address (MrbbcGCFrame's pos_file and pos_line)
 bool g_source_positions = false;
@@ -777,7 +778,7 @@ void set_module_options(const LowerOptions &options) {
   g_source_positions = options.source_positions;
   g_method_base = options.module_mode ? options.method_base : 0;
   g_block_base = options.module_mode ? options.block_base : 0;
-  if (g_method_base < 0 || g_block_base < 0 || g_method_base >= 16384)
+  if (g_method_base < 0 || g_block_base < 0 || g_method_base >= kNativeIdBase)
     throw std::runtime_error("the module's method base is 0 to 16383 and its block base not negative");
 }
 
@@ -1039,6 +1040,11 @@ constexpr unsigned long kEnterInlineMax = 64;
 // MRBBC_SYMTAB_HEAD (mrbrt.h): the indexes a two-byte Thumb movs loads
 constexpr std::size_t kSymtabHead = 256;
 bool g_no_mul_inline = false;
+// COMPACT (--compact, the default for a very large program): a site is a call of the runtime where the lowering would write
+// its fast path in place. A send is one call (mrbbc_send_ic: the lookup, the call through the program's dispatcher, the miss
+// and the unwind flag), an instance variable's read or write is mrbbc_getiv_ic or mrbbc_setiv_ic, and the inline forms that
+// have a switch of their own are off.
+bool g_compact = false;
 bool g_sym_ids = false;
 bool g_strip_symtab = false;
 bool g_no_sym_names = false;
@@ -2414,6 +2420,9 @@ std::string sym_fn(const std::string &fn) { return g_sym_ids ? fn + "_i" : fn; }
 std::string sym_ns_arg(Shared &sh, const std::string &name) {
   return g_no_sym_names ? sym_arg(sh, name) : "@\"" + symbol_data(sh, name) + "\"";
 }
+// Whether a send may be mrbbc_send_ic: it needs the inline cache and the name as a string, and a module's numbers are not
+// the dispatcher's.
+bool compact_sends() { return g_compact && !g_no_ic && !g_no_sym_names && !g_module_mode; }
 std::string sym_ns_fn(const std::string &fn) { return g_no_sym_names ? fn + "_i" : fn; }
 
 
@@ -2455,6 +2464,29 @@ std::string string_data(Shared &sh, const std::string &bytes) {
   sh.strings[bytes] = item;
   add_data(sh, item, bytes);
   return item;
+}
+
+// `then` when id is one of the method numbers ids. Past a few, one search of their table (mrbbc_id_in), shared by every site
+// with the same set, instead of a comparison for each: a name with many methods has such a set at every site that calls it.
+void emit_id_in(Ctx &c, const std::string &id, std::vector<int> ids, const std::string &then) {
+  std::sort(ids.begin(), ids.end());
+  ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  if (ids.size() <= 4) {
+    for (int m : ids) {
+      const std::string h = c.fresh();
+      c.line("(let " + h + " bool (eq int " + id + " (const int " + num(m) + ")))");
+      c.line("(if " + h + " (then " + then + "))");
+    }
+    return;
+  }
+  std::string bytes;
+  for (int m : ids)
+    for (int k = 0; k < 4; ++k) bytes += static_cast<char>((static_cast<unsigned>(m) >> (8 * k)) & 255);
+  const std::string r = c.fresh(), h = c.fresh();
+  c.line("(let " + r + " int (call int &\"mrbbc_id_in\" " + id + " @\"" + string_data(c.sh, bytes) + "\" (const long " +
+         num(static_cast<long long>(ids.size())) + ")))");
+  c.line("(let " + h + " bool (ne int " + r + " (const int 0)))");
+  c.line("(if " + h + " (then " + then + "))");
 }
 
 // The index of a data item in mrbbc_litnames (lit_run's names).
@@ -2870,7 +2902,7 @@ void const_rom_data(Shared &sh, const mrb::Irep &root) {
     const auto k = g_strip_symtab ? sh.symtab_at.find(site.name)
                                   : sh.symtab_at.find(symbol_data(sh, site.name));
     // (a name with no static index gets an index past the table: the runtime takes the node for no constant)
-    const unsigned long long idx = k == sh.symtab_at.end() ? 0xffffu : k->second;
+    const unsigned long long idx = k == sh.symtab_at.end() ? std::max<std::size_t>(0xffff, sh.symtab_at.size()) : k->second;
     const long long word0 = static_cast<long long>(idx | (1ULL << (8 * L - 2)));
     const long long word = V == 4 ? static_cast<long long>(static_cast<std::int32_t>(static_cast<std::uint32_t>(site.word)))
                                   : static_cast<long long>(site.word);
@@ -3338,7 +3370,7 @@ void emit_getiv(Ctx &c, const std::string &ic, const std::string &dst, const std
   const std::string call = "(eval (call void &\"" +
                            sym_ns_fn(give && flt_inline() ? "mrbbc_getiv_ic_give" : "mrbbc_getiv_ic") + "\" " + dst + " " +
                            self + " " + sym + " " + ic + "))";
-  if (!word_layout()) {
+  if (!word_layout() || (g_compact && !give)) {
     c.line(call);
     return;
   }
@@ -3387,7 +3419,7 @@ void emit_getiv(Ctx &c, const std::string &ic, const std::string &dst, const std
 // else, and the 16-byte layout, calls.
 void emit_setiv(Ctx &c, const std::string &ic, const std::string &self, const std::string &sym, const std::string &val) {
   const std::string call = "(eval (call void &\"" + sym_ns_fn("mrbbc_setiv_ic") + "\" " + self + " " + sym + " " + val + " " + ic + "))";
-  if (!word_layout()) {
+  if (!word_layout() || (g_compact)) {
     c.line(call);
     return;
   }
@@ -3509,10 +3541,19 @@ bool method_missing_call(const Shared &sh, unsigned k, bool has_blk) {
   return k == 0 && !has_blk && sh.defined.count("method_missing") != 0;
 }
 
+// The same for an explicit send with a block or keywords, which lower_send forwards to it (mrbbc_method_missing_kw).
+bool method_missing_forwards(const Shared &sh, unsigned n) { return n != 15 && sh.defined.count("method_missing") != 0; }
+
 // A global variable the runtime keeps for the program ($name, with a plain identifier after the $): not one of the special
 // globals of mruby ($_, $DEBUG, $VERBOSE, ...) or the host's ($stdin, $stdout, $stderr, $0, $PROGRAM_NAME).
 // $-w is $VERBOSE and $> is $stdout (CRuby's other names of them).
-std::string canonical_global(const std::string &s) { return s == "$-w" ? "$VERBOSE" : s == "$>" ? "$stdout" : s; }
+std::map<std::string, std::string> g_gvar_aliases;  // `alias $new $old` of the whole program (kGvarAlias): new to old
+const char *const kGvarAlias = "__mrbbc_alias_gvar__";  // the marker call mrbc_rb emits for one
+std::string canonical_global(const std::string &s) {
+  const auto it = g_gvar_aliases.find(s);
+  const std::string &n = it == g_gvar_aliases.end() ? s : it->second;
+  return n == "$-w" ? "$VERBOSE" : n == "$>" ? "$stdout" : n;
+}
 
 // $1, $2, ... $13: the capture's number, or -10 (no numbered reference).
 int numbered_group(const std::string &s) {
@@ -4067,6 +4108,38 @@ const std::string &sym_at(const mrb::Irep &irep, std::uint32_t i, std::size_t pc
   return irep.syms[i];
 }
 
+// g_gvar_aliases of every marker in the program, chains followed; a name aliased to two globals is refused.
+void collect_gvar_aliases(const mrb::Irep &root) {
+  g_gvar_aliases.clear();
+  std::map<std::string, std::string> direct;
+  std::vector<const mrb::Irep *> todo{&root};
+  while (!todo.empty()) {
+    const mrb::Irep *irep = todo.back();
+    todo.pop_back();
+    for (std::size_t r = 0; r < irep->reps.size(); ++r) todo.push_back(&irep->reps[r]);
+    const std::vector<mrb::Insn> insns = decode_lowered(*irep);
+    for (std::size_t i = 2; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      if (in.op != mrb::OP_SSEND || in.args[2] != 2 || sym_at(*irep, in.args[1], in.pc) != kGvarAlias ||
+          insns[i - 2].op != mrb::OP_LOADSYM || insns[i - 1].op != mrb::OP_LOADSYM)
+        continue;
+      const std::string name = sym_at(*irep, insns[i - 2].args[1], insns[i - 2].pc);
+      const std::string old = sym_at(*irep, insns[i - 1].args[1], insns[i - 1].pc);
+      const auto put = direct.emplace(name, old);
+      if (!put.second && put.first->second != old) throw Refused("refused: " + name + " is aliased to two global variables");
+    }
+  }
+  for (const auto &a : direct) {
+    std::string old = a.second;
+    std::set<std::string> seen{a.first};
+    for (auto it = direct.find(old); it != direct.end(); it = direct.find(old)) {
+      if (!seen.insert(old).second) throw Refused("refused: global variables aliased in a cycle (" + a.first + ")");
+      old = it->second;
+    }
+    g_gvar_aliases[a.first] = old;
+  }
+}
+
 // The child irep an operand names (a TDEF's body or a BLOCK's), checked against the irep.
 // Whether an instruction of body, or of any block nested in it, satisfies pred (the children of a body are its reps).
 bool subtree_has(const mrb::Irep &body, bool (*pred)(const mrb::Insn &)) {
@@ -4525,6 +4598,17 @@ bool sclass_self_op(int op) {
   }
 }
 
+// class_eval or module_eval with no block in an ordinary block of a `class << obj` body (Faraday's request methods): the
+// block's self is the body's, so the call is on the singleton class of R0, as sclass_singleton_call's are
+const mrb::Irep *sclass_home(const Shared &sh, const mrb::Irep &irep, Kind kind);
+bool sclass_block_eval(const Shared &sh, const mrb::Irep &irep, Kind kind, const mrb::Insn &in) {
+  if (kind != Kind::Block || in.op != mrb::OP_SSEND || sh.instance_blocks.count(&irep) != 0 ||
+      sh.class_blocks.count(&irep) != 0 || sclass_home(sh, irep, kind) == nullptr)
+    return false;
+  const std::string &name = sym_at(irep, in.args[1], in.pc);
+  return name == "class_eval" || name == "module_eval";
+}
+
 // A self call in a `class << obj` body that is none of the calls sclass_call lowers (attr_*, private ...) and none of the
 // Kernel functions the body's self does not matter to: the call is a call on the body's self, the singleton class of the object
 // (`class << self; delegate :a, to: :b; end`, private_constant, ruby2_keywords, a gem's class macro), lowered as an explicit call
@@ -4602,13 +4686,13 @@ const mrb::Irep *sclass_home(const Shared &sh, const mrb::Irep &irep, Kind kind)
 // class body (not a `class << obj` one) whose arguments are not literal symbols (attr_names), or in a block, whose self is a
 // class when it runs in a class body or a class method (mrbbc_attr_dyn raises NoMethodError for any other self). Such a
 // call defines run-time accessors (Shared::dyn_reader, dyn_writer).
-bool dyn_attr_site(const Shared &sh, const mrb::Irep &irep, Kind kind, const std::vector<mrb::Insn> &insns, std::size_t i) {
+bool dyn_attr_site(const Shared &, const mrb::Irep &irep, Kind kind, const std::vector<mrb::Insn> &insns, std::size_t i) {
   const mrb::Insn &in = insns[i];
   if (in.op != mrb::OP_SSEND || (in.args[2] >> 4) != 0) return false;
   const std::string &name = sym_at(irep, in.args[1], in.pc);
   if (name != "attr_reader" && name != "attr_writer" && name != "attr_accessor") return false;
   if (kind == Kind::Block) return true;
-  return kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0 && attr_names(irep, insns, i).empty();
+  return kind == Kind::Class && attr_names(irep, insns, i).empty();  // (a `class <<` body's: its singleton class)
 }
 
 // alias_method with two literal names (a Symbol or a String on the same lines as the call, as attr_names reads them):
@@ -6078,7 +6162,7 @@ void number_sym_ids(Shared &sh) {
     return;
   }
   // The table is every symbol name of the module (the ones sym_arg indexes first), so the runtime keeps them in ROM
-  // (mrbrt.c's ROM symbols); past 65535 names it cannot find them by name.
+  // (mrbrt.c's ROM symbols); past 65535 names the sorted index is 32-bit.
   const std::size_t total = items.size();
   if (runs && total > 0) {
     std::vector<std::string> names;
@@ -6102,13 +6186,17 @@ void number_sym_ids(Shared &sh) {
     std::vector<std::size_t> by_name(total);
     for (std::size_t k = 0; k < total; ++k) by_name[k] = k;
     std::sort(by_name.begin(), by_name.end(), [&](std::size_t a, std::size_t b) { return name_of[items[a]] < name_of[items[b]]; });
-    bool unique = total > 0 && total <= 65535;  // (two items of one name cannot be told apart by the search)
+    bool unique = total > 0;  // (two items of one name cannot be told apart by the search)
     for (std::size_t k = 1; k < total; ++k) unique = unique && name_of[items[by_name[k - 1]]] != name_of[items[by_name[k]]];
     std::string sorted_bytes;
     if (unique) {
       for (std::size_t k : by_name) {
         sorted_bytes += static_cast<char>(k & 0xff);
         sorted_bytes += static_cast<char>(k >> 8);
+        if (total > 65535) {  // 32-bit indexes (mrbrt.c's symtab_wide)
+          sorted_bytes += static_cast<char>(k >> 16);
+          sorted_bytes += static_cast<char>(k >> 24);
+        }
       }
       add_data(sh, "mrbbc_symtab_sorted", sorted_bytes);
       searched = "\"mrbbc_symtab_sorted\"";
@@ -6393,7 +6481,21 @@ static std::string fold_direct_unwind(const std::string &text) {
   return out;
 }
 
-std::string lower_module(const mrb::Module &module, const std::string &source_name, const LowerOptions &options) {
+// The bodies of the module, for COMPACT's default.
+std::size_t irep_count(const mrb::Irep &irep) {
+  std::size_t n = 1;
+  for (const mrb::Irep &r : irep.reps) n += irep_count(r);
+  return n;
+}
+constexpr std::size_t kCompactIreps = 20000;
+
+std::string lower_module(const mrb::Module &module, const std::string &source_name, const LowerOptions &given) {
+  LowerOptions options = given;
+  g_compact = !options.module_mode && (options.compact < 0 ? irep_count(module.root) >= kCompactIreps : options.compact != 0);
+  if (g_compact) {
+    options.no_enter_inline = options.no_send_ic_inline = options.no_inline_calls = true;
+    options.no_flt_inline = options.no_mul_inline = options.no_ivar_direct = true;
+  }
   if (options.value_bytes != 16 && options.value_bytes != 8 && options.value_bytes != 4) {
     throw std::runtime_error("the value layout is 16, 8 or 4 bytes");
   }
@@ -6504,8 +6606,9 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
        << " (param %1 \"ret\" (ptr (struct \"MV\"))) (param %2 \"argv\" (ptr (struct \"MV\")))"
        << " (param %3 \"blk\" (ptr (struct \"MV\"))) (param %4 \"argc\" long))\n";
     // Program method numbers stay below MRBBC_NATIVE_ID_BASE (mrbrt.h); a native gem's method ids start there.
-    if (static_cast<std::size_t>(method_end(sh)) > 16384)
-      throw Refused("refused: the program has more than 16384 methods, the first native method id (mrbrt.h)");
+    if (method_end(sh) > kNativeIdBase)
+      throw Refused("refused: the program has more than " + std::to_string(kNativeIdBase) +
+                    " methods, the first native method id (mrbrt.h)");
     // the branches split the numbers in halves (a call costs log2 of the methods' count of tests: send of a name known at run
     // time and a Method's call take this path); a number outside them is a native method's
     if (sh.user_call_kw) {
@@ -6959,6 +7062,59 @@ std::size_t kernel_rewrite(mrb::Irep &irep, const std::set<std::string> &defined
 }
 
 }  // namespace
+
+namespace {
+// The constants a `class << OBJ` body and the defs and blocks in it name `names`: renamed to names[x], a symbol appended to
+// the irep and patched into the instruction (a nested class body keeps its own).
+void rename_constants(mrb::Irep &irep, const std::map<std::string, std::string> &names) {
+  std::set<std::size_t> nested;
+  for (const mrb::Insn &in : decode_lowered(irep)) {
+    if (in.op == mrb::OP_EXEC) nested.insert(in.args[1]);
+    if (in.op != mrb::OP_GETCONST && in.op != mrb::OP_SETCONST) continue;
+    const auto it = names.find(sym_at(irep, in.args[1], in.pc));
+    if (it == names.end()) continue;
+    std::size_t at = 0;
+    while (at < irep.syms.size() && irep.syms[at] != it->second) ++at;
+    if (at == irep.syms.size()) {
+      irep.syms.push_back(it->second);
+      irep.sym_null.push_back(false);
+    }
+    if (at > 0xff || in.pc + 2 >= irep.iseq.size() || irep.iseq[in.pc] != in.op)
+      throw Refused("refused: the constants of a class << body of an object are past the lowering's reach");
+    irep.iseq[in.pc + 2] = static_cast<std::uint8_t>(at);
+  }
+  for (std::size_t r = 0; r < irep.reps.size(); ++r)
+    if (nested.count(r) == 0) rename_constants(irep.reps[r], names);
+}
+
+// `OBJ = ...; class << OBJ` in a body that runs once (the main program or a class or module body), as tmpdir's RANDOM: the
+// constants the body sets are its singleton class's, which only it and its defs and blocks see. An object's singleton class
+// keeps no constants at run time, so each is renamed to a name of the site's own, a constant of Object.
+void scope_singleton_constants(mrb::Irep &irep, unsigned &site) {
+  const std::vector<mrb::Insn> insns = decode_lowered(irep);
+  std::set<std::string> made;  // the constants this body set before
+  for (std::size_t i = 0; i < insns.size(); ++i) {
+    const mrb::Insn &in = insns[i];
+    if (in.op == mrb::OP_SETCONST) made.insert(sym_at(irep, in.args[1], in.pc));
+    if (in.op != mrb::OP_EXEC || in.args[1] >= irep.reps.size()) continue;
+    mrb::Irep &body = irep.reps[in.args[1]];
+    scope_singleton_constants(body, site);
+    if (i < 2 || insns[i - 1].op != mrb::OP_SCLASS || insns[i - 2].op != mrb::OP_GETCONST ||
+        insns[i - 2].args[0] != in.args[0] || made.count(sym_at(irep, insns[i - 2].args[1], insns[i - 2].pc)) == 0)
+      continue;
+    std::map<std::string, std::string> names;
+    const std::string mark = "#" + std::to_string(++site);
+    for (const mrb::Insn &s : decode_lowered(body))
+      if (s.op == mrb::OP_SETCONST) names[sym_at(body, s.args[1], s.pc)] = sym_at(body, s.args[1], s.pc) + mark;
+    if (!names.empty()) rename_constants(body, names);
+  }
+}
+}  // namespace
+
+void scope_object_singleton_constants(mrb::Module &module) {
+  unsigned site = 0;
+  scope_singleton_constants(module.root, site);
+}
 
 std::size_t kernel_calls_as_self_calls(mrb::Module &module) {
   std::set<std::string> defined;

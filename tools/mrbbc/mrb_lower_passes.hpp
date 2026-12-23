@@ -165,7 +165,8 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       }
     }
     if ((in.op == mrb::OP_GETCONST || in.op == mrb::OP_SSEND) && sym_at(irep, in.args[1], in.pc) == "URI") sh.uses_uri = true;
-    if (in.op == mrb::OP_ALIAS && (kind == Kind::Main || kind == Kind::Class)) {
+    // (a block's ALIAS declares its name too: lower_insn lowers the ones of a block of no method and of a class block)
+    if (in.op == mrb::OP_ALIAS) {
       const std::string name = sym_at(irep, in.args[0], in.pc);
       sh.aliases.emplace_back(name, sym_at(irep, in.args[1], in.pc));
       sh.defined.insert(name);
@@ -756,12 +757,10 @@ void emit_vargs_prelude(Ctx &c, const VargsCall &va, const std::string &id, cons
                         bool asked) {
   const std::string skip = "\"vs" + c.fresh().substr(1) + "\"";
   if (asked) {
-    for (int m : ids) {
-      if (va.ids.count(m) == 0) continue;
-      const std::string h = c.fresh();
-      c.line("(let " + h + " bool (eq int " + id + " (const int " + num(m) + ")))");
-      c.line("(if " + h + " (then (goto " + skip + ")))");
-    }
+    std::vector<int> kept;
+    for (int m : ids)
+      if (va.ids.count(m) != 0) kept.push_back(m);
+    emit_id_in(c, id, kept, "(goto " + skip + ")");
   }
   for (const VargsArg &a : va.args) {
     const std::string p = c.fresh();
@@ -3187,6 +3186,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   g_loads_code = false;
   g_class_chain.clear();
   g_subclass_unknown = false;
+  collect_gvar_aliases(root);
   if (g_module_mode) return;
   static const std::set<std::string> rebinding = {
       "eval",       "instance_eval", "class_eval", "module_eval", "class_exec", "module_exec", "instance_exec", "const_set",
@@ -5386,6 +5386,8 @@ std::string guard_call(Ctx &c, Shared &sh, long meta, const std::string &name, c
       const auto cls_named = sh.guard_name_ids.emplace(cls_item, sh.guard_names.size());
       if (cls_named.second) sh.guard_names.push_back(cls_item);
       if (cls_named.first->second >= 0x8000) throw std::runtime_error("RECV_GUARD_TABLE: names past 15 bits");
+      // a method number past 15 bits has no arm (the field's top bit marks an accessor): the call takes the miss path
+      if (sh.accessors.count(m) == 0 && m >= 0x8000) continue;
       u16(arms, cls_named.first->second | (reopened_somewhere(cls) ? 0x8000u : 0u));
       ++count;
       if (sh.accessors.count(m) == 0) {

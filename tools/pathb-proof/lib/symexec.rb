@@ -126,9 +126,14 @@ module PathbProof
       slot_ty.is_a?(Types::StructType) && EH_SLOTS_STRUCTS.include?(slot_ty.name)
     end
 
-    def eh_stmt?(stmt)
-      txt = stmt.inspect
-      txt.include?("__curr_eh_stack_entry") || txt.include?("__eh_curr_region")
+    def eh_stmt?(node)
+      if node.is_a?(Sym)
+        return node.name == "__curr_eh_stack_entry" || node.name == "__eh_curr_region"
+      end
+      if node.is_a?(Array)
+        node.each { |child| return true if eh_stmt?(child) }
+      end
+      false
     end
 
     def guarded_by_map
@@ -293,6 +298,9 @@ module PathbProof
         end
         states = next_states
         break if states.empty?
+        if states.length > 64
+          raise UnsupportedConstruct, "path explosion (exceeded 64 active states)"
+        end
       end
       states
     end

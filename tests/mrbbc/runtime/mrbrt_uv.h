@@ -66,6 +66,17 @@ void mrbbc_uv_env_free(char **env);
 int mrbbc_uv_needs_shell(const char *cmd);
 const char *mrbbc_uv_signal_name(int sig);
 const char *mrbbc_uv_error(int code);
+
+/* TCP client sockets (mrbrt.c's mrbbc_sock, closed_world_prelude.rb): POSIX calls, a negative errno on failure. The sockets
+ * are non-blocking: recv and send give -EAGAIN when they would wait. timeout is in seconds, negative for none. */
+#define MRBBC_UV_ADDRS 16
+#define MRBBC_UV_ADDR 64
+int mrbbc_uv_resolve(const char *host, char ips[MRBBC_UV_ADDRS][MRBBC_UV_ADDR]); /* the count, or -1 */
+int mrbbc_uv_tcp_connect(const char *ip, int port, double timeout);
+long mrbbc_uv_recv(int fd, char *data, long size);
+long mrbbc_uv_send(int fd, const char *data, long size);
+int mrbbc_uv_wait(int fd, int writing, double timeout); /* 1 ready, 0 timed out */
+int mrbbc_uv_setsockopt(int fd, int level, int option, int value);
 const char *mrbbc_uv_error_name(int code);
 int mrbbc_uv_errno_known(const char *name);
 #endif

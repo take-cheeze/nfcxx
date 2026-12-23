@@ -1,0 +1,1 @@
+`mrbbc_lower --compact` (`bc2cpp --mrbbc-compact`) makes each send and instance variable access one runtime call, for a much smaller binary; it is the default for a program of 20000 bodies or more (`--no-compact` turns it off). `scripts/pathb-c-split.rb` writes a large program's C as many files and compiles them in parallel.

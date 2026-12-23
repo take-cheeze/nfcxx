@@ -40,6 +40,10 @@ rb_encoding *rb_default_internal_encoding(void);
 rb_encoding *rb_locale_encoding(void);
 rb_encoding *rb_filesystem_encoding(void);
 int rb_utf8_encindex(void);
+int rb_locale_encindex(void);
+#define ENCODING_INLINE_MAX 127
+#define ENCODING_SET_INLINED(obj, i) rb_enc_set_index((obj), (i))
+VALUE rb_check_symbol_cstr(const char *ptr, long len, rb_encoding *enc);
 int rb_ascii8bit_encindex(void);
 int rb_usascii_encindex(void);
 rb_encoding *rb_enc_from_index(int idx);
