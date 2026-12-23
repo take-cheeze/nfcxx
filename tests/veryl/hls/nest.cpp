@@ -31,3 +31,20 @@ extern "C" void rank(const int16_t a[64], const int32_t t[64], int32_t y[64]) {
         y[j] = u;
     }
 }
+// As rank, with fewer iterations before the search than it has steps: the pipeline waits in idle iterations. The steps
+// are written out, as --unroll would write out the sum's loop too.
+extern "C" void brief(const int16_t a[64], const int32_t t[64], int32_t y[64]) {
+    for (int j = 0; j < 32; j++) {
+        int32_t acc = 0;
+        for (int k = 0; k < 2; k++)
+            acc += a[j * 2 + k];
+        int32_t u = 0;
+        if (acc >= t[u + 32]) u += 32;
+        if (acc >= t[u + 16]) u += 16;
+        if (acc >= t[u + 8]) u += 8;
+        if (acc >= t[u + 4]) u += 4;
+        if (acc >= t[u + 2]) u += 2;
+        if (acc >= t[u + 1]) u += 1;
+        y[j] = u;
+    }
+}
