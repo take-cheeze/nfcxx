@@ -21,7 +21,7 @@ nfcast::js::Result r = S.exec("[1, 2, 3].map(x => add(x, 10)).join()", "main.js"
 ```
 
 **Not a QuickJS replacement yet**: see "What is missing" and "The way to mruby-mvjs" below. On test262 (revision
-`2d7b22ad5277`, each file in sloppy and strict mode) it passes 44,144 of 54,110 files (81.6%, with naraku's tables built in), where the quickjs-ng that
+`2d7b22ad5277`, each file in sloppy and strict mode) it passes 44,175 of 54,110 files (81.6%, with naraku's tables built in), where the quickjs-ng that
 rpg-maker-clone pins passes 83.2%; `tests/nfcast-js/test262.py` measures it.
 
 ## Layout
@@ -198,11 +198,11 @@ general path behind it (`tests/nfcast-js/cases/fast_paths.js` runs the programs 
   follows can never match one of them.
 
 On 18 micro-benchmarks (calls, loops, properties, arrays, strings, JSON, regular expressions, typed arrays, `eval`) it is
-1.1 times slower than the quickjs-ng that rpg-maker-clone pins as a geometric mean, and 1.25 times leaving out the repeated
-`eval`, which the cache makes about eight times faster than QuickJS's: level on method calls and float math, ahead on JSON, Map
-and Set, 1.4 to 1.8 times behind on calls, loops, properties and closures, about 2 times on array callbacks, string methods
-and generators, 3 times on regular expressions. (Measured before
-the fused pairs and the remembered positions.) Start-up (compiling the built-ins written in JavaScript) costs about 15 ms.
+level with the quickjs-ng that rpg-maker-clone pins as a geometric mean, and 1.13 times slower leaving out the repeated
+`eval`, which the cache makes about nine times faster than QuickJS's: ahead on JSON, Map and Set and class methods, level
+on float math, exceptions and typed arrays, 1.1 times behind on calls and regular expressions, 1.3 on properties, array
+loops and allocation, 1.7 to 2.1 on arithmetic loops, array callbacks, closures, string building and generators.
+Start-up (compiling the built-ins written in JavaScript) costs about 15 ms.
 Not there: inline caches keyed on an object's shape (objects have no shapes), and a collection inside a nested run.
 
 `tests/nfcast-js/bench/run.sh` times three programs, each in one style of JavaScript, against Node.js and any other
