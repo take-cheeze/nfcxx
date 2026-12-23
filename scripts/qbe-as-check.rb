@@ -20,7 +20,9 @@ cross = if ARCH == "arm64" && host !~ /aarch64|arm64/ then "aarch64-linux-gnu-as
         else "as"
         end
 GAS = ENV["AS"].to_s.empty? ? cross : ENV["AS"]
-GAS_OPTS = { "x86_64" => ["--64"], "i386" => ["--32"], "riscv64" => ["-mno-relax"] }.fetch(ARCH, [])
+GAS_OPTS = { "x86_64" => ["--64"], "i386" => ["--32"], "riscv64" => %w[-march=rv64imafdc_zicsr_zifencei -misa-spec=20191213] }.fetch(ARCH, [])
+# (with -mno-relax: neither relaxation nor compressed instructions, GNU as's default -march)
+NO_RELAX = ARCH == "riscv64" && ARGV.include?("--as-opt=-mno-relax")
 OURS = ENV["QBE_AS_BIN"].to_s.empty? ? File.join(ROOT, "build/qbe-as/qbe-as") : ENV["QBE_AS_BIN"]
 
 def read_obj(path)
@@ -134,7 +136,7 @@ Dir.mktmpdir("qbe-as-check") do |tmp|
   check = lambda do |src, i|
     g = File.join(tmp, "#{i}.gas.o")
     o = File.join(tmp, "#{i}.ours.o")
-    ge, gs = Open3.capture2e(GAS, *GAS_OPTS, *opts, "-o", g, src)
+    ge, gs = Open3.capture2e(GAS, *(NO_RELAX ? [] : GAS_OPTS), *opts, "-o", g, src)
     oe, os = Open3.capture2e(OURS, "--arch=#{ARCH}", *opts, "-o", o, src)
     next [:error, "status #{os.exitstatus || "signal #{os.termsig}"}: #{oe.lines.first}"] unless os.success? || os.exitstatus == 3
     next os.success? ? [:laxer, ge.lines.grep(/Error/).first] : [:both, nil] unless gs.success?

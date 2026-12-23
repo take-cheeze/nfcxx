@@ -90,8 +90,24 @@ void Asm::align(uint64_t bytes, int fill, uint32_t max) {
 	if (bytes > (1u << 28))
 		refuse("alignment too large");
 	if (!x86()) {
-		if (cur->exec() && (fill >= 0 || bytes < 4 || (max && (cur->here() - cur->code_base) % 4)))
+		if (cur->exec() && (fill >= 0 || (bytes < 4 && !rvc) || (max && !rvc && (cur->here() - cur->code_base) % 4)))
 			refuse("alignment not supported in code");
+		if (rvc && cur->exec()) {
+			if (bytes == 2) // instructions have it
+				return;
+			map('x');
+			cur->code_base = cur->here();
+			Value v;
+			v.c = (int64_t)bytes - 2; // as if after a 2-byte instruction, and whatever max is: the linker takes away what is too much
+			cur->fixups.push_back({cur->data.size(), (uint32_t)cur->frags.size(), line, v, 0, V_ALIGN, false});
+			emit(1, 2);
+			for (uint64_t n = 4; n < bytes; n += 4)
+				emit(0x13, 4);
+			cur->breaks.push_back(cur->here());
+			if (bytes > cur->align)
+				cur->align = bytes;
+			return;
+		}
 		if (arch == Arch::RISCV64 && cur->exec() && bytes == 4) { // no alignment to gas: instructions have it
 			if (cur->align < 4)
 				cur->align = 4;
@@ -101,6 +117,10 @@ void Asm::align(uint64_t bytes, int fill, uint32_t max) {
 			map(cur->exec() ? 'x' : 'd');
 		cur->code_base = cur->here();
 	}
+	align_frag(bytes, fill, max);
+}
+
+void Asm::align_frag(uint64_t bytes, int fill, uint32_t max) {
 	Frag f;
 	f.kind = Frag::Align;
 	f.p2 = (uint8_t)__builtin_ctzll(bytes);
@@ -645,8 +665,11 @@ void Asm::directive(std::string_view d) {
 			cur->nobits_size += n;
 		} else if (n > INT32_MAX)
 			refuse("too much data");
-		else
+		else {
 			cur->data.insert(cur->data.end(), n, v);
+			if (n && arch == Arch::RISCV64)
+				cur->breaks.push_back(cur->here());
+		}
 	};
 	if ((what >= D_1 && what <= D_ZERO) || what == D_ULEB || what == D_SLEB)
 		cur->after_data = true;
@@ -863,12 +886,13 @@ void Asm::directive(std::string_view d) {
 
 void Asm::run(const char *src) {
 	p = src;
+	rvc &= arch == Arch::RISCV64;
 	symtab.reserve(4096);
 	text = cur = section(".text", "", 1, 6, 0);
 	data = section(".data", "", 1, 3, 0);
 	bss = section(".bss", "", 8, 3, 0);
 	if (arch == Arch::RISCV64)
-		text->align = 4;
+		text->align = rvc ? 2 : 4;
 	for (;;) {
 		ws();
 		char c = *p;

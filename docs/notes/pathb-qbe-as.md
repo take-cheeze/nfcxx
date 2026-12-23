@@ -3,25 +3,26 @@
 `tools/qbe-as` assembles what QBE (`amd64_sysv`, `i386`, `arm64`, `rv64`) and Path B write into an x86-64, i386, arm64 or riscv64 ELF object
 (`--arch=x86_64`, `--arch=i386`, `--arch=arm64`, `--arch=riscv64`; the host's by default).
 
-It is Path B's assembler for x86-64, arm64 (`PATHB_QBE_TARGET=arm64`, or an arm64 host) and `--i386` Linux objects: `scripts/pathb-cc.rb`
+It is Path B's assembler for x86-64, arm64 (`PATHB_QBE_TARGET=arm64`, or an arm64 host), riscv64 (`rv64`) and `--i386` Linux objects: `scripts/pathb-cc.rb`
 runs it in place of `cc -c`. `scripts/setup-pathb.sh` builds it (`scripts/qbe-as.rb`, into `build/qbe-as`), else the first compile
 does, always with the host's `c++`, whatever `CXX` says. Without a C++ compiler `cc -c` assembles as before; a build that failed is not
 tried again until a source changes (`build/qbe-as/qbe-as.failed`). `NFCXX_PATHB_AS` chooses:
 
 - unset: as above;
 - `gas`: always `cc -c`, that is GNU as;
-- `qbe-as`: the same as unset, but an assembler that cannot be built is an error, and riscv64 (`PATHB_QBE_TARGET=rv64`) uses it too. It is
-  not the default there because its objects are not `cc`'s (below).
+- `qbe-as`: the same as unset, but an assembler that cannot be built is an error.
 
-`--m16`, `--target=mingw64`, `--target=csky` and the other hosts keep their assemblers. The linker is still the toolchain's.
+`--m16`, `--target=mingw64`, `--target=csky` and the other hosts keep their assemblers (`csky`'s is the tree's own, `tools/csky-as`). The linker is still the toolchain's.
 Path B has no riscv64 text for its own helpers (`ASM_HELPERS` in `scripts/pathb-ssa-build`: `pathb_check` and others), so a unit that
 needs one is refused here and by `cc` alike.
+
+The PHP front end (`scripts/php-build.sh`) uses it the same way, on x86-64 and arm64 Linux.
 
 Two in-process compilers use it by default, with `cc` for what it refuses:
 
 - on x86-64, arm64 and riscv64, qbemir's inline asm (`docs/notes/qbe-mir.md`, "Inline asm"), through the library below; `QBEMIR_AS=gas` turns it off;
-- on x86-64, nfcast-rb's compiled tier (`docs/notes/nfcast-rb.md`, "The compile"): `qbe-as` and `ld -shared` in place of
-  `cc -shared`; `NFCAST_RB_AS=cc` turns it off. On arm64 it is used only when `NFCAST_RB_AS` names it: that host was not run with it.
+- on x86-64 and arm64, nfcast-rb's compiled tier (`docs/notes/nfcast-rb.md`, "The compile"): `qbe-as` and `ld -shared` in place of
+  `cc -shared`; `NFCAST_RB_AS=cc` turns it off.
 
 nfcast's loop JIT uses its encoder without text (below). The sljit and MIR tiers keep their own: the encoder is part of those libraries.
 
@@ -70,9 +71,10 @@ On i386 it takes the same instructions less those of 64-bit mode. Not: the GOT a
 none), 16-bit code.
 
 For riscv64 it takes RV64IMAFD with the CSR instructions, the macros QBE and compilers write (`li`, `lla`, `lga`, `call`, `tail`, a load or
-store of a symbol) and `%hi`, `%lo`, `%pcrel_*`, `%got_pcrel_hi` and `%tprel_*`. What it equals is `as -mno-relax` with GNU as's own default
-`-march`: `cc -c` normally says `rv64gc` and leaves relaxation to the linker, so its objects are smaller. Not: compressed and vector
-instructions, `.option`, `la`, `.cfi_*`, `.loc` (QBE's `rv64` writes none), and LEB128 of symbols.
+store of a symbol) and `%hi`, `%lo`, `%pcrel_*`, `%got_pcrel_hi` and `%tprel_*`. Its objects are those of `cc -c` for `rv64gc`: the
+compressed form of an instruction where GNU as takes it, and `R_RISCV_RELAX` and `R_RISCV_ALIGN` for the linker's relaxation. With
+`-mno-relax`, and in the library (for a loader that does not relax), it has neither, as `as -mno-relax` with GNU as's own default
+`-march`. Not: compressed instructions by their names (`c.nop`), vector instructions, `.option`, `la`, `.cfi_*`, `.loc` (QBE's `rv64` writes none), and LEB128 of symbols.
 
 The parts for one architecture are `x86.cpp` and `x86-encode.h` (both x86 ones), `arm64.cpp` and `riscv64.cpp`; `parse.cpp`, `object.cpp` and `dwarf.cpp` are shared.
 
@@ -98,6 +100,12 @@ The parts for one architecture are `x86.cpp` and `x86-encode.h` (both x86 ones),
   linker may move code. A difference is an `ADD`/`SUB` pair unless both symbols are in one data section. Mapping symbols are in code
   sections only, and the first `$x` of a section names the architecture. A conditional branch to another section, a weak or an
   undefined symbol, or beyond 4 KiB is the inverse one over a `jal`.
+- With compressed instructions an alignment is as many nops as the worst place needs and an `R_RISCV_ALIGN`, whatever its maximum says,
+  and code sections end with zeros up to their alignment. Whether an instruction is compressed depends on the mnemonic, not only on its
+  bits: `mv a0, a1` is, `add a0, a1, zero` is not (`riscv_compress`).
+- Conditional branches of riscv64 also shrink, and the first guess of their size takes what is ahead by its place in GNU as's frag. That
+  starts anew after a `call`, a `%hi`, an alignment and a `.zero` (`Section::breaks`). It also does where a 4 KiB buffer of GNU as's is full, which
+  qbe-as does not follow: a branch near its limit could then have another, as valid, size (not seen in 34,000 random sources).
 
 ## Speed
 

@@ -218,10 +218,33 @@ L
   done
   check "Path B's output for i386" --arch=i386 "$work"/i386*/*.s
 }
+compressed() { # every mnemonic that may have a compressed form, with registers and constants on both sides of its limits
+  ruby -e '
+    r = %w[zero ra sp t0 s0 a0 a5 s3]
+    i = [0, 1, -1, 4, 8, 16, 31, 32, -32, -33, 48, 64, -16, -512, 496, 512, 1008, 1020, 1024]
+    %w[add addi addiw addw and andi or ori xor].product(r, r, i) { |m, *o| puts "#{m} #{o.join(", ")}" }
+    %w[add addw sub subw and or xor sll mul].product(r, r, r) { |m, *o| puts "#{m} #{o.join(", ")}" }
+    %w[sll srl sra slli srli srai slliw].product(r, r, [0, 1, 31]) { |m, *o| puts "#{m} #{o.join(", ")}" }
+    %w[slli srli srai].product(r, [32, 63]) { |m, a, n| puts "#{m} #{a}, #{a}, #{n}" }
+    wide = i + [4096, -4096, 31 << 12, 32 << 12, -32 << 12, -33 << 12, 0x12345, -1 << 31, 0x800, 1 << 32, 0x123400000001, -1 << 63]
+    r.product(wide) { |a, n| puts "li #{a}, #{n}" }
+    r.product([0, 1, 31, 32, 0xfffff, 0xfffe0, 0xfffdf]) { |a, n| puts "lui #{a}, #{n}" }
+    %w[mv not neg sext.w sext.h zext.b zext.w seqz jalr].product(r, r) { |m, *o| puts "#{m} #{o.join(", ")}" }
+    r.product(r) { |a, b| puts "jalr #{a}, #{b}, 0", "jalr #{a}, 0(#{b})" }
+    at = [0, 4, 8, 60, 64, 120, 124, 128, 248, 252, 256, 504, 508, 512, -8, 2]
+    %w[lw ld sw sd lwu lb].product(r, at, r) { |m, a, n, b| puts "#{m} #{a}, #{n}(#{b})" }
+    %w[flw fld fsw fsd].product(%w[ft0 fs0 fa5 fs2], at, r) { |m, a, n, b| puts "#{m} #{a}, #{n}(#{b})" }
+    r.each { |a| puts "jr #{a}", "jalr #{a}" }
+    puts "nop", "ret", "ebreak"'
+}
 riscv64_tests() {
   check "riscv64 cases" --arch=riscv64 tests/qbe-as/cases-riscv64/*.s
+  check "riscv64 cases without compressed instructions" --arch=riscv64 --as-opt=-mno-relax --allow-refused tests/qbe-as/cases-riscv64/*.s
   fuzz riscv64
   check "riscv64 random sources" --arch=riscv64 "$work"/fuzz-riscv64/*/*.s
+  check "riscv64 random sources without compressed instructions" --arch=riscv64 --as-opt=-mno-relax "$work"/fuzz-riscv64/*/*.s
+  compressed > "$work/compressed.s"
+  check "riscv64 compressed forms" --arch=riscv64 "$work/compressed.s"
   refuses riscv64 <<'L'
 \tfrobnicate a0
 \tadd a0, a1
@@ -246,7 +269,6 @@ riscv64_tests() {
 \t.option rvc
 \tbeqz a0, 8
 \t.byte 1\n\tnop
-\t.byte 1
 \t.uleb128 a-b
 \t.data\n\tnop
 \t.short foo
@@ -269,6 +291,16 @@ L
   fi
   build/qbe/qbe -t rv64 "$work/p.ssa" > "$work/rv.s" && "$bin" --arch=riscv64 -o "$work/rv.o" "$work/rv.s" &&
     ${c}gcc "$work/rv.o" -o "$work/rv" && [ "$($run "$work/rv")" = "650 81.25" ] && echo "ok riscv64 program" || { echo "FAIL riscv64 program"; fail=1; }
+  # the driver: qbe-as by default, whose object is that of cc -c
+  [ -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ] || return
+  printf '#include <stdio.h>\nint f(int n) { return n < 2 ? n : f(n - 1) + f(n - 2); }\nint main(void) { printf("%%d %%g\\n", f(20), f(3) * 1.5); }\n' > "$work/rv.c"
+  mkdir "$work/rvcc"; printf '#!/bin/sh\necho cc >> "%s/rvcc.log"\nexec "%s" "$@"\n' "$work" "$(command -v ${c}gcc)" > "$work/rvcc/cc"; chmod +x "$work/rvcc/cc"
+  local ok=1
+  PATHB_QBE_TARGET=rv64 PATH="$work/rvcc:$PATH" NFCXX_PATHB_AS= scripts/pathb-cc.rb -c "$work/rv.c" -o "$work/rvd.o" && [ ! -e "$work/rvcc.log" ] || ok=0
+  PATHB_QBE_TARGET=rv64 PATH="$work/rvcc:$PATH" NFCXX_PATHB_AS=gas scripts/pathb-cc.rb -c "$work/rv.c" -o "$work/rvg.o" && [ -e "$work/rvcc.log" ] || ok=0
+  cmp <(${c}objdump -srd "$work/rvd.o" | tail -n +3) <(${c}objdump -srd "$work/rvg.o" | tail -n +3) &&
+    ${c}gcc "$work/rvd.o" -o "$work/rvd" && [ "$($run "$work/rvd")" = "6765 3" ] || ok=0
+  [ $ok = 1 ] && echo "ok riscv64 driver" || { echo "FAIL riscv64 driver"; fail=1; }
 }
 [ $arm64 = 1 ] && arm64_tests || echo "qbe-as: no GNU as for arm64: that part is skipped"
 [ $riscv64 = 1 ] && riscv64_tests || echo "qbe-as: no GNU as for riscv64: that part is skipped"

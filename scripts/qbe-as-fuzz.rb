@@ -401,7 +401,26 @@ class Riscv64Gen < Gen
   def wide = [@r.rand(1 << @r.rand(1..64)) * pick(1, 1, -1), (1 << @r.rand(64)) - pick(0, 1, 2048, 2049), @r.rand(1 << 20) << @r.rand(44)].sample(random: @r).then { |v| v < -(1 << 63) ? 0 : v }
   def mem = pick("#{small}(#{reg})", "#{small}(#{reg})", "(#{reg})", "%lo(#{at})(#{reg})", "%tprel_lo(ext_tls#{pick("", "+8")})(#{reg})")
 
+  # what has a compressed form, or nearly
+  def compressible
+    c = -> { pick(*%w[s0 s1 a0 a1 a2 a3 a4 a5]) }
+    d = pick(c.(), c.(), reg)
+    i = pick(0, 1, -1, 31, 32, -32, -33, 16, 48, -512, 496, 512, 1020, 1024, @r.rand(-40..40), 4 * @r.rand(130), 16 * @r.rand(-33..33))
+    case @r.rand(9)
+    when 0 then "#{pick(*%w[add sub xor or and addw subw])} #{d}, #{pick(d, d, c.(), "zero")}, #{pick(d, c.(), c.(), reg, "zero")}"
+    when 1 then "#{pick(*%w[addi addiw andi add and])} #{d}, #{pick(d, d, "sp", "zero", c.())}, #{i}"
+    when 2 then "addi sp, sp, #{i}"
+    when 3 then "#{pick(*%w[slli srli srai])} #{d}, #{pick(d, d, c.())}, #{@r.rand(64)}"
+    when 4, 5 then "#{pick(*%w[lw ld sw sd])} #{d}, #{pick(8, 4) * @r.rand(-1..70)}(#{pick("sp", c.())})"
+    when 6 then "#{pick(*%w[fld fsd flw fsw])} #{pick("fs0", "fa1", "fa5", freg)}, #{pick(8, 8, 4) * @r.rand(-1..70)}(#{pick("sp", c.())})"
+    when 7 then pick("li #{d}, #{i}", "lui #{d}, #{pick(0, 1, 31, 32, 0xfffff, 0xfffe0, 0xfffdf)}", "li #{d}, #{i * 4096}")
+    else pick("mv #{d}, #{pick(reg, "zero")}", "sext.w #{d}, #{pick(d, reg)}", "zext.w #{d}, #{d}", "jr #{d}", "jalr #{d}", "jalr zero, #{d}", "jalr ra, #{d}, 0", "nop", "not #{d}, #{d}", "neg #{d}, #{d}")
+    end
+  end
+
   def insn
+    return compressible if @r.rand(3).zero?
+
     case @r.rand(24)
     when 0..3 then "#{pick(*%w[add sub sll slt sltu xor srl sra or and addw subw sllw srlw sraw mul mulh mulhu mulhsu div divu rem remu mulw divw divuw remw remuw])} #{reg}, #{reg}, #{reg}"
     when 4, 5 then "#{pick(*%w[addi slti sltiu xori ori andi addiw add slt sltu xor or and addw])} #{reg}, #{reg}, #{small}"

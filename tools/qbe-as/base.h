@@ -30,7 +30,8 @@ enum RType : uint8_t {
 	A_GOTTPREL_PAGE, A_GOTTPREL_LO12, A_LAST = A_GOTTPREL_LO12,
 	// riscv64: the same (riscv64.cpp)
 	V_BRANCH = 130, V_JAL, V_CALL, V_GOT_HI, V_PCREL_HI, V_PCREL_LO_I, V_PCREL_LO_S, V_HI20, V_LO12_I, V_LO12_S, V_TPREL_HI,
-	V_TPREL_LO_I, V_TPREL_LO_S, V_TPREL_ADD,
+	V_TPREL_LO_I, V_TPREL_LO_S, V_TPREL_ADD, V_RVC_BRANCH, V_RVC_JUMP,
+	V_ALIGN, // the padding of an alignment, which the linker shortens
 };
 
 } // namespace qbeas

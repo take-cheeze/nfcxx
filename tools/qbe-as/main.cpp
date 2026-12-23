@@ -6,6 +6,7 @@
 int main(int argc, char **argv) {
 	Asm as;
 	std::string out = "a.out";
+	as.rvc = true;
 	for (int i = 1; i < argc; i++) {
 		std::string a = argv[i];
 		if (a == "-o" && i + 1 < argc)
@@ -22,12 +23,15 @@ int main(int argc, char **argv) {
 			as.arch = Arch::ARM64;
 		else if (a == "--arch=riscv64")
 			as.arch = Arch::RISCV64;
+		else if (a == "-mno-relax" || a == "-mrelax")
+			as.rvc = a == "-mrelax";
 		else if (a == "--noexecstack")
 			as.noexecstack = true;
 		else if (a == "-mrelax-relocations=no" || a == "-mrelax-relocations=yes")
 			as.relax_relocs = a.back() == 's';
 		else if (a == "--help") {
-			puts("usage: qbe-as [--arch=x86_64|i386|arm64|riscv64] [--noexecstack] [-mrelax-relocations=yes|no] -o FILE.o FILE.s");
+			puts("usage: qbe-as [--arch=x86_64|i386|arm64|riscv64] [--noexecstack] [-mrelax-relocations=yes|no] [-mno-relax] -o FILE.o FILE.s");
+			puts("-mno-relax: riscv64 without compressed instructions and linker relaxation");
 			puts("Exit status 3: something in FILE.s or the options is not supported.");
 			return 0;
 		} else if ((a.size() > 1 && a[0] == '-') || !as.input.empty()) {

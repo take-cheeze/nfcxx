@@ -1,11 +1,16 @@
-// riscv64 instructions (RV64IMAFD, Zicsr, Zifencei), with the expansions GNU as gives its macros. Neither compressed
-// instructions nor linker relaxation: what `as -mno-relax` makes for its default -march.
+// riscv64 instructions (RV64IMAFD, Zicsr, Zifencei), with the expansions GNU as gives its macros. With Asm::rvc what cc -c makes
+// for rv64gc: compressed instructions, and relocations for a linker that relaxes. Without it neither: `as -mno-relax`'s for its
+// default -march.
 #include "qbe-as.h"
 
 #include <climits>
 #include <cstring>
 
-const char RISCV_ARCH[] = "rv64i2p0_m2p0_a2p0_f2p0_d2p0_zmmul1p0";
+const char *riscv_arch(bool rvc) {
+	return rvc ? "rv64i2p1_m2p0_a2p1_f2p2_d2p2_c2p0_zicsr2p0_zifencei2p0_zmmul1p0" : "rv64i2p0_m2p0_a2p0_f2p0_d2p0_zmmul1p0";
+}
+
+bool riscv_relaxable(uint8_t type) { return type >= V_CALL && type <= V_TPREL_ADD; }
 
 uint32_t riscv_reloc(uint8_t type) {
 	switch (type) {
@@ -25,6 +30,8 @@ uint32_t riscv_reloc(uint8_t type) {
 	case V_TPREL_LO_I: return 30;
 	case V_TPREL_LO_S: return 31;
 	case V_TPREL_ADD: return 32;
+	case V_RVC_BRANCH: return 44;
+	case V_RVC_JUMP: return 45;
 	default: refuse("relocation not supported");
 	}
 }
@@ -36,6 +43,117 @@ uint32_t riscv_branch(int64_t x) {
 uint32_t riscv_jal(int64_t x) {
 	uint32_t v = (uint32_t)x;
 	return (v >> 20 & 1) << 31 | (v >> 1 & 0x3ff) << 21 | (v >> 11 & 1) << 20 | (v >> 12 & 0xff) << 12;
+}
+uint32_t riscv_cbranch(int64_t x) {
+	uint32_t v = (uint32_t)x;
+	return (v >> 8 & 1) << 12 | (v >> 3 & 3) << 10 | (v >> 6 & 3) << 5 | (v >> 1 & 3) << 3 | (v >> 5 & 1) << 2;
+}
+uint32_t riscv_cj(int64_t x) {
+	uint32_t v = (uint32_t)x;
+	return (v >> 11 & 1) << 12 | (v >> 4 & 1) << 11 | (v >> 8 & 3) << 9 | (v >> 10 & 1) << 8 | (v >> 6 & 1) << 7 | (v >> 7 & 1) << 6 |
+	       (v >> 1 & 7) << 3 | (v >> 5 & 1) << 2;
+}
+
+uint32_t riscv_compress(uint32_t w, std::string_view name) {
+	const uint32_t rd = w >> 7 & 31, a = w >> 15 & 31, b = w >> 20 & 31, f3 = w >> 12 & 7, f7 = w >> 25;
+	const int32_t imm = (int32_t)w >> 20;
+	auto small = [](uint32_t r) { return r >= 8 && r < 16; };
+	const bool six = imm >= -32 && imm < 32;
+	const uint32_t imm6 = ((uint32_t)imm >> 5 & 1) << 12 | ((uint32_t)imm & 31) << 2;
+	// the scaled offsets of (sp) and of (REG)
+	auto sp_offset = [](uint32_t v, bool d) { // of a load
+		return d ? (v >> 5 & 1) << 12 | (v >> 3 & 3) << 5 | (v >> 6 & 7) << 2 : (v >> 5 & 1) << 12 | (v >> 2 & 7) << 4 | (v >> 6 & 3) << 2;
+	};
+	auto offset = [](uint32_t v, bool d) {
+		return (v >> 3 & 7) << 10 | (d ? (v >> 6 & 3) << 5 : (v >> 2 & 1) << 6 | (v >> 6 & 1) << 5);
+	};
+	switch (w & 0x7f) {
+	case 0x13:
+		if (f3 == 0) {
+			const bool add = name == "add"; // (with a constant: GNU as has less for it)
+			if (!rd)
+				return !a && !imm && (name == "nop" || name == "addi") ? 0x0001 : 0;
+			if (a == 2 && small(rd) && imm > 0 && imm < 1024 && imm % 4 == 0) // c.addi4spn
+				return ((uint32_t)imm >> 4 & 3) << 11 | ((uint32_t)imm >> 6 & 15) << 7 | ((uint32_t)imm >> 2 & 1) << 6 |
+				       ((uint32_t)imm >> 3 & 1) << 5 | (rd - 8) << 2;
+			if (a == rd && (imm || add) && six)
+				return 0x0001 | rd << 7 | imm6;
+			if (a == 2 && rd == 2 && imm && imm % 16 == 0 && imm >= -512 && imm < 512) // c.addi16sp
+				return 0x6101 | ((uint32_t)imm >> 9 & 1) << 12 | ((uint32_t)imm >> 4 & 1) << 6 | ((uint32_t)imm >> 6 & 1) << 5 |
+				       ((uint32_t)imm >> 7 & 3) << 3 | ((uint32_t)imm >> 5 & 1) << 2;
+			if (!a)
+				return six && (name == "li" || name == "addi") ? 0x4001 | rd << 7 | imm6 : 0;
+			return imm || add ? 0 : 0x8002 | rd << 7 | a << 2;
+		}
+		if (rd != a)
+			return 0;
+		if (f3 == 1)
+			return rd && imm ? 0x0002 | rd << 7 | imm6 : 0;
+		if (f3 == 5 && small(rd) && (imm & 63))
+			return 0x8001 | (w >> 30 & 1) << 10 | (rd - 8) << 7 | imm6;
+		return f3 == 7 && small(rd) && six ? 0x8801 | (rd - 8) << 7 | imm6 : 0;
+	case 0x1b: return f3 == 0 && rd && rd == a && six ? 0x2001 | rd << 7 | imm6 : 0;
+	case 0x37: {
+		const int32_t up = (int32_t)w >> 12;
+		return rd && rd != 2 && up && up >= -32 && up < 32 ? 0x6001 | rd << 7 | ((uint32_t)up >> 5 & 1) << 12 | ((uint32_t)up & 31) << 2 : 0;
+	}
+	case 0x33:
+		if (!f7 && !f3) {
+			if (!rd || !b)
+				return 0;
+			if (!a)
+				return 0x8002 | rd << 7 | b << 2;
+			return rd == a ? 0x9002 | rd << 7 | b << 2 : rd == b ? 0x9002 | rd << 7 | a << 2 : 0;
+		}
+		[[fallthrough]];
+	case 0x3b: {
+		const bool word = w & 8;
+		uint32_t op;
+		if (word)
+			op = f3 ? 0 : f7 == 32 ? 0x9c01 : f7 ? 0 : 0x9c21;
+		else if (f7 == 32)
+			op = f3 ? 0 : 0x8c01;
+		else
+			op = f7 ? 0 : f3 == 4 ? 0x8c21 : f3 == 6 ? 0x8c41 : f3 == 7 ? 0x8c61 : 0;
+		if (!op || !small(rd) || !small(a) || !small(b))
+			return 0;
+		if (rd == a)
+			return op | (rd - 8) << 7 | (b - 8) << 2;
+		return rd == b && f7 != 32 ? op | (rd - 8) << 7 | (a - 8) << 2 : 0;
+	}
+	case 0x03:
+	case 0x07: {
+		const bool d = f3 == 3, fp = w & 4;
+		const int32_t size = d ? 8 : 4;
+		if ((f3 != 2 && !d) || (fp && !d) || imm < 0 || imm % size)
+			return 0;
+		if (a == 2 && (rd || fp) && imm < 64 * size)
+			return (fp ? 0x2002 : d ? 0x6002 : 0x4002) | rd << 7 | sp_offset((uint32_t)imm, d);
+		if (small(a) && small(rd) && imm < 32 * size)
+			return (fp ? 0x2000 : d ? 0x6000 : 0x4000) | (a - 8) << 7 | (rd - 8) << 2 | offset((uint32_t)imm, d);
+		return 0;
+	}
+	case 0x23:
+	case 0x27: {
+		const bool d = f3 == 3, fp = w & 4;
+		const int32_t size = d ? 8 : 4;
+		const int32_t to = ((int32_t)w >> 25) * 32 + (int32_t)rd;
+		const uint32_t v = (uint32_t)to;
+		if ((f3 != 2 && !d) || (fp && !d) || to < 0 || to % size)
+			return 0;
+		if (a == 2 && to < 64 * size)
+			return (fp ? 0xa002 : d ? 0xe002 : 0xc002) | b << 2 | (d ? (v >> 3 & 7) << 10 | (v >> 6 & 7) << 7 : (v >> 2 & 15) << 9 | (v >> 6 & 3) << 7);
+		if (small(a) && small(b) && to < 32 * size)
+			return (fp ? 0xa000 : d ? 0xe000 : 0xc000) | (a - 8) << 7 | (b - 8) << 2 | offset(v, d);
+		return 0;
+	}
+	case 0x67:
+		if (imm || !a)
+			return 0;
+		return name == "jr" || name == "ret" ? 0x8002 | a << 7 : name == "jalr" && rd == 1 ? 0x9002 | a << 7 : 0;
+	case 0x73: return w == 0x100073 ? 0x9002 : 0;
+	default: return 0;
+	}
 }
 
 namespace {
@@ -308,10 +426,18 @@ struct Encoder {
 		return v;
 	}
 
-	void word(uint32_t v) { as.risc_word(v); }
+	void word(uint32_t v) {
+		const uint32_t c = as.rvc ? riscv_compress(v, name) : 0;
+		if (!c)
+			return as.risc_word(v);
+		as.risc_place();
+		as.emit(c, 2);
+	}
 	void field(uint32_t v, uint8_t type, const Value &x) { // an instruction with a relocation
-		word(v);
+		as.risc_word(v);
 		as.cur->fixups.push_back({as.cur->data.size() - 4, (uint32_t)as.cur->frags.size(), as.line, x, 4, type, false});
+		if (type == V_HI20 || type == V_PCREL_HI || type == V_TPREL_HI || type == V_TPREL_ADD)
+			as.cur->breaks.push_back(as.cur->here());
 	}
 	static uint32_t i(int64_t v) { return (uint32_t)v << 20; }
 	static uint32_t s(int64_t v) { return ((uint32_t)v >> 5 & 0x7f) << 25 | ((uint32_t)v & 31) << 7; }
@@ -389,14 +515,16 @@ struct Encoder {
 			word(0x1b | rd << 7 | from << 15 | i(low));
 	}
 
-	void branch(uint32_t op) {
+	void branch(uint32_t op, Frag::Kind kind = Frag::RvBranch) {
 		Value v = symbol();
 		if (as.cur->nobits() || !as.cur->exec())
 			refuse("code in a section that is not code");
 		as.risc_place();
 		Frag f;
-		f.kind = Frag::RvBranch;
+		f.kind = kind;
 		f.word = op;
+		const uint32_t a = op >> 15 & 31; // (of c.beqz, c.bnez)
+		f.rvc = as.rvc && (kind == Frag::RvJump || (!(op >> 20 & 31) && !(op & 0x6000) && a >= 8 && a < 16));
 		f.v = v;
 		f.line = as.line;
 		f.off = as.cur->here();
@@ -558,9 +686,11 @@ struct Encoder {
 				refuse("symbol expected");
 			rd = x.form == F_CALL ? 1 : 6;
 			field(0x17 | rd << 7, V_CALL, v);
-			return word(0x67 | rd << 15 | (x.form == F_CALL ? 1 << 7 : 0));
+			as.risc_word(0x67 | rd << 15 | (x.form == F_CALL ? 1 << 7 : 0));
+			as.cur->breaks.push_back(as.cur->here());
+			return;
 		}
-		case F_J: return field(op, V_JAL, symbol());
+		case F_J: return as.rvc ? branch(op, Frag::RvJump) : field(op, V_JAL, symbol());
 		case F_JAL: {
 			const char *q = as.p;
 			rd = 1;
@@ -575,6 +705,7 @@ struct Encoder {
 			rd = reg();
 			if (!as.eat(','))
 				return word(op | 1 << 7 | rd << 15);
+			name = {}; // GNU as compresses the form above only
 			if (try_reg(a)) {
 				int64_t v = as.eat(',') ? imm(-2048, 2047) : 0;
 				return word(op | rd << 7 | a << 15 | i(v));

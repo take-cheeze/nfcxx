@@ -66,16 +66,16 @@ def qbe_as_executable
   system({ "CXX" => "c++" }, *build, err: File::NULL) && fresh.call(exe) ? exe : nil
 end
 
-# Assembles x86-64, i386 and arm64 ELF with tools/qbe-as, whose objects are GNU as's. False when it does not take the file (status
-# 3), which "cc -c" then assembles. NFCXX_PATHB_AS: "gas" never uses it; "qbe-as" also uses it for riscv64, where cc's objects differ
-# (compressed instructions, relaxation), and makes it an error when it cannot be built. ERR: a file for its messages.
+# Assembles x86-64, i386, arm64 and riscv64 ELF with tools/qbe-as, whose objects are those of "cc -c". False when it does not take the
+# file (status 3), which "cc -c" then assembles. NFCXX_PATHB_AS: "gas" never uses it; "qbe-as" makes it an error when it cannot be
+# built. ERR: a file for its messages.
 def own_assembler?(target, asopt, s_path, out, err)
   as = ENV["NFCXX_PATHB_AS"].to_s
   return false if as == "gas"
 
   die("pathb-cc: NFCXX_PATHB_AS=#{as}: qbe-as or gas") unless as.empty? || as == "qbe-as"
   arch = { "amd64_sysv" => "x86_64", "i386" => "i386", "arm64" => "arm64", "rv64" => "riscv64" }[target]
-  return false if arch.nil? || (arch == "riscv64" && as.empty?)
+  return false if arch.nil?
 
   exe = qbe_as_executable
   if exe.nil?

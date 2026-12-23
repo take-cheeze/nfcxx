@@ -56,7 +56,7 @@ struct Fixup {
 
 // A part of a section whose size relaxation finds; `off` bytes of the section's fixed bytes come before it.
 struct Frag {
-	enum Kind : uint8_t { Align, Jmp, Jcc, Uleb, Sleb, RvBranch } kind;
+	enum Kind : uint8_t { Align, Jmp, Jcc, Uleb, Sleb, RvBranch, RvJump } kind;
 	uint8_t cc = 0;     // Jcc
 	uint8_t p2 = 0;     // Align
 	bool code = false;  // Align: fill with nops
@@ -65,7 +65,8 @@ struct Frag {
 	bool wide = false;  // a branch in its 32-bit form
 	uint32_t max = 0;   // Align: at most this much, 0: any
 	uint32_t region = 0;
-	uint32_t word = 0;  // RvBranch: the instruction
+	uint32_t word = 0;  // RvBranch, RvJump: the instruction
+	bool rvc = false;   // the same: it has a compressed form
 	int line = 0;
 	uint64_t off = 0, size = 0;
 	Value v;
@@ -88,6 +89,7 @@ struct Section {
 	std::vector<Frag> frags;
 	std::vector<uint64_t> before; // the size of the first N variable parts
 	std::vector<Fixup> fixups;
+	std::vector<uint64_t> breaks; // riscv64: where gas starts a new frag though the size before it is known
 	std::vector<Reloc> relocs;
 	std::vector<uint8_t> out;
 	Sym *sym = nullptr;
@@ -130,6 +132,7 @@ struct Asm {
 	Arch arch = HOST_ARCH;
 	std::string input, comp_dir;
 	bool relax_relocs = true, noexecstack = false;
+	bool rvc = false; // riscv64: compressed instructions, and a linker that relaxes (as cc -c has it)
 	bool elf32() const { return arch == Arch::I386; }
 	bool x86() const { return arch == Arch::X86_64 || arch == Arch::I386; }
 	int address_size() const { return elf32() ? 4 : 8; }
@@ -202,6 +205,7 @@ struct Asm {
 	Section *section(const std::string &name, const std::string &group, uint32_t type, uint64_t flags, uint32_t entsize);
 	void change(Section *s);
 	void align(uint64_t bytes, int fill, uint32_t max);
+	void align_frag(uint64_t bytes, int fill, uint32_t max);
 	void byte(int v) { cur->data.push_back((uint8_t)v); }
 	void emit(uint64_t v, int n) {
 		uint8_t b[8];
@@ -249,9 +253,11 @@ bool arm64_field(uint8_t type, int64_t x, uint8_t *p);
 uint32_t arm64_reloc(uint8_t type); // the ELF relocation of an RType
 int arm64_dwarf_register(std::string_view name); // or -1
 
-extern const char RISCV_ARCH[];
+const char *riscv_arch(bool rvc);
 uint32_t riscv_reloc(uint8_t type);
-uint32_t riscv_branch(int64_t x), riscv_jal(int64_t x); // the bits of a displacement
+bool riscv_relaxable(uint8_t type); // the linker may change the instruction
+uint32_t riscv_branch(int64_t x), riscv_jal(int64_t x), riscv_cbranch(int64_t x), riscv_cj(int64_t x); // the bits of a displacement
+uint32_t riscv_compress(uint32_t insn, std::string_view name); // the 16-bit form GNU as uses for this mnemonic, or 0
 
 void put_uleb(std::vector<uint8_t> &out, uint64_t v);
 void put_sleb(std::vector<uint8_t> &out, int64_t v);

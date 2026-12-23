@@ -292,6 +292,18 @@ fi
 drv
 (cd "$work" && "$root/nfcxx" "$dir/run/arith.php") && [ -x "$work/a.out" ] || { echo "FAIL driver: no a.out without -o"; fail=1; }
 drv
+# tools/qbe-as assembles where it can (cc then links only), and NFCXX_PATHB_AS=gas has cc assemble the same object
+case "$(uname -sm)" in "Linux x86_64" | "Linux aarch64")
+  mkdir -p "$work/shim"
+  printf '#!/bin/sh\ncase " $* " in *" assembler "*) echo as >> "%s";; esac\nexec "%s" "$@"\n' "$work/as.log" "$(command -v cc)" > "$work/shim/cc"
+  chmod +x "$work/shim/cc"
+  PATH="$work/shim:$PATH" NFCXX_PATHB_AS= "$root/scripts/php-build.sh" "$dir/run/arith.php" --keep "$work/as1" -o "$work/as1.out" && [ ! -e "$work/as.log" ] ||
+    { echo "FAIL assembler: cc assembles by default"; fail=1; }
+  PATH="$work/shim:$PATH" NFCXX_PATHB_AS=gas "$root/scripts/php-build.sh" "$dir/run/arith.php" --keep "$work/as2" -o "$work/as2.out" && [ -e "$work/as.log" ] ||
+    { echo "FAIL assembler: NFCXX_PATHB_AS=gas"; fail=1; }
+  cmp <(objdump -srd "$work/as1/0.o" | tail -n +3) <(objdump -srd "$work/as2/0.o" | tail -n +3) || { echo "FAIL assembler: the objects differ"; fail=1; }
+  drv ;;
+esac
 "$root/nfcxx" --emit-ir "$dir/run/arith.php" | grep -q '^(producer "php")$' || { echo "FAIL driver: --emit-ir"; fail=1; }
 drv
 for bad in "-c" "-shared" "-S"; do

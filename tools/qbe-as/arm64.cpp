@@ -1155,7 +1155,7 @@ void Asm::map(char state) {
 	s->name = state == 'x' ? "$x" : "$d";
 	if (state == 'x' && arch == Arch::RISCV64 && !cur->said_arch) {
 		cur->said_arch = true;
-		names.push_back(std::string("$x") + RISCV_ARCH);
+		names.push_back(std::string("$x") + riscv_arch(rvc));
 		s->name = names.back();
 	}
 	s->mapping = true;
@@ -1186,8 +1186,8 @@ void Asm::risc_place() {
 		refuse("code in a section that is not code");
 	line_insn();
 	map('x');
-	if ((cur->here() - cur->code_base) % 4)
-		refuse("instruction at an address that is not a multiple of 4");
+	if ((cur->here() - cur->code_base) % (rvc ? 2 : 4))
+		refuse("instruction at an address that is not aligned");
 	if (cur->align < 4 && arch == Arch::ARM64)
 		cur->align = 4;
 }

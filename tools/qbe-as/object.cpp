@@ -113,9 +113,13 @@ static size_t leb_size(const Frag &f, int64_t n) {
 	return b.size();
 }
 
-// A conditional branch of riscv64, or the inverse one over a jump.
+// A branch of riscv64: compressed, or not, or a conditional one's inverse over a jump. A jump that does not reach is the linker's.
 static uint64_t riscv_size(const Section &s, const Frag &f, uint64_t at, int64_t target) {
-	return relaxes(&s, f.v) && (uint64_t)(target + f.v.c - (int64_t)at + 4096) < 8192 ? 4 : 8;
+	const bool jump = f.kind == Frag::RvJump;
+	if (!relaxes(&s, f.v))
+		return jump ? 4 : 8;
+	const uint64_t x = (uint64_t)(target + f.v.c - (int64_t)at), reach = jump ? 2048 : 256;
+	return f.rvc && x + reach < 2 * reach ? 2 : jump || x + 4096 < 8192 ? 4 : f.rvc ? 6 : 8;
 }
 
 static bool relax(Asm &as, Section &s) {
@@ -136,7 +140,8 @@ static bool relax(Asm &as, Section &s) {
 				if (f.max && size > f.max)
 					size = 0;
 				break;
-			case Frag::RvBranch: size = riscv_size(s, f, at, f.v.add->sec ? (int64_t)as.addr(f.v.add) : 0); break;
+			case Frag::RvBranch:
+			case Frag::RvJump: size = riscv_size(s, f, at, f.v.add->sec ? (int64_t)as.addr(f.v.add) : 0); break;
 			case Frag::Uleb:
 			case Frag::Sleb: size = leb_size(f, number(as, f)); break;
 			case Frag::Jmp:
@@ -192,11 +197,17 @@ static void start_relax(Section &s) {
 			f.wide = !relaxes(&s, f.v);
 			f.size = !f.wide ? 2 : f.kind == Frag::Jmp ? 5 : 6;
 			break;
-		case Frag::RvBranch: { // gas's first guess has the frags to come at 0
+		case Frag::RvBranch:
+		case Frag::RvJump: { // gas's first guess has the frags to come at 0
 			const Sym *t = f.v.add;
 			int64_t to = 0;
-			if (t->sec == &s)
-				to = (int64_t)(t->frag <= i ? t->off + s.before[t->frag] : t->off - s.frags[t->frag - 1].off) + t->plus;
+			if (t->sec == &s && t->frag <= i)
+				to = (int64_t)(t->off + s.before[t->frag]) + t->plus;
+			else if (t->sec == &s) {
+				auto b = std::upper_bound(s.breaks.begin(), s.breaks.end(), t->off);
+				uint64_t start = std::max(s.frags[t->frag - 1].off, b == s.breaks.begin() ? 0 : b[-1]);
+				to = (int64_t)(t->off - start) + t->plus;
+			}
 			f.size = riscv_size(s, f, f.off + sum, to);
 			break;
 		}
@@ -297,6 +308,8 @@ static void riscv_apply(Asm &as, Section &s, uint64_t at, Value v, int size, uin
 		x->in_reloc = true;
 		s.relocs.push_back({at, t, x, add});
 	};
+	if (type == V_ALIGN)
+		return s.relocs.push_back({at, 43, nullptr, v.c});
 	v = as.settle(v, false);
 	if (v.add && v.sub && v.add->sec && v.add->sec == v.sub->sec && !v.add->sec->exec())
 		v = as.settle(v);
@@ -323,10 +336,10 @@ static void riscv_apply(Asm &as, Section &s, uint64_t at, Value v, int size, uin
 			refuse("%tprel_hi of a symbol defined here with an offset"); // gas adds the symbol's own offset twice
 		v.add->tls = true;
 	}
-	if (type == V_JAL || type == V_BRANCH) { // the field has what is known now
+	if (type == V_JAL || type == V_BRANCH || type == V_RVC_BRANCH || type == V_RVC_JUMP) { // the field has what is known now
 		int64_t x = (v.add->sec ? (int64_t)as.addr(v.add) : 0) + v.c - (int64_t)at;
-		uint32_t bits = type == V_JAL ? riscv_jal(x) : riscv_branch(x);
-		for (int i = 0; i < 4; i++)
+		uint32_t bits = type == V_JAL ? riscv_jal(x) : type == V_BRANCH ? riscv_branch(x) : type == V_RVC_JUMP ? riscv_cj(x) : riscv_cbranch(x);
+		for (int i = 0; i < size; i++)
 			s.out[at + (uint64_t)i] |= (uint8_t)(bits >> (8 * i));
 	}
 	uint32_t bits = 0; // of the addend
@@ -339,6 +352,8 @@ static void riscv_apply(Asm &as, Section &s, uint64_t at, Value v, int size, uin
 	for (int i = 0; bits && i < 4; i++)
 		s.out[at + (uint64_t)i] |= (uint8_t)(bits >> (8 * i));
 	relocate(riscv_reloc(type), v.add, v.c);
+	if (as.rvc && riscv_relaxable(type))
+		s.relocs.push_back({at, 51, nullptr, v.c});
 }
 
 // A field of the section: its value, or a relocation.
@@ -468,13 +483,16 @@ static void convert(Asm &as, Section &s) {
 			break;
 		case Frag::Uleb: put_uleb(out, (uint64_t)number(as, f)); break;
 		case Frag::Sleb: put_sleb(out, number(as, f)); break;
-		case Frag::RvBranch: {
+		case Frag::RvBranch:
+		case Frag::RvJump: {
 			uint32_t w = f.word;
-			if (f.size == 8) // the opposite condition, over a jump
-				w = (w ^ 0x1000) | riscv_branch(8);
-			for (int k = 0; k < 4; k++)
+			if (f.size == 2 || f.size == 6)
+				w = f.kind == Frag::RvJump ? 0xa001 : 0xc001 | (w >> 12 & 1) << 13 | (w >> 15 & 7) << 7;
+			if (f.size > 4) // the opposite condition, over a jump
+				w = f.size == 6 ? (w ^ 0x2000) | riscv_cbranch(6) : (w ^ 0x1000) | riscv_branch(8);
+			for (int k = 0; k < (f.size % 4 ? 2 : 4); k++)
 				out.push_back((uint8_t)(w >> (8 * k)));
-			if (f.size == 8)
+			if (f.size > 4)
 				out.insert(out.end(), {0x6f, 0, 0, 0});
 			wide.push_back(i);
 			break;
@@ -502,8 +520,12 @@ static void convert(Asm &as, Section &s) {
 	auto branch = [&](const Frag &f, size_t i) {
 		as.line = f.line;
 		Value v = f.v;
-		if (f.kind == Frag::RvBranch)
-			return riscv_apply(as, s, f.off + s.before[i] + f.size - 4, v, 4, f.size == 8 ? V_JAL : V_BRANCH);
+		if (f.kind == Frag::RvBranch || f.kind == Frag::RvJump) {
+			const bool jump = f.kind == Frag::RvJump;
+			if (f.size == 2)
+				return riscv_apply(as, s, f.off + s.before[i], v, 2, jump ? V_RVC_JUMP : V_RVC_BRANCH);
+			return riscv_apply(as, s, f.off + s.before[i] + f.size - 4, v, 4, jump || f.size > 4 ? V_JAL : V_BRANCH);
+		}
 		v.c -= 4;
 		apply(as, s, f.off + s.before[i] + f.size - 4, v, 4, R_BRANCH, true);
 	};
@@ -533,9 +555,12 @@ void Asm::finish() {
 		for (Section &s : sections)
 			if (s.exec() && s.here() + s.frags.size()) {
 				cur = &s;
-				if (s.align == 4 && (s.here() - s.code_base) % 4)
+				if (s.align == 4 && !rvc && (s.here() - s.code_base) % 4)
 					refuse("code section that ends in the middle of a word");
-				align(s.align, -1, 0);
+				if (s.align > (rvc ? 1 : 4)) {
+					map('x');
+					align_frag(s.align, rvc ? 0 : -1, 0); // (zeros where a linker relaxes)
+				}
 			}
 	for (Section &s : sections)
 		start_relax(s);
@@ -551,14 +576,15 @@ void Asm::finish() {
 		if (by_name.count(".riscv.attributes"))
 			refuse("a .riscv.attributes section");
 		cur = section(".riscv.attributes", "", 0x70000003, 0, 0);
-		const uint32_t tag = 6 + (uint32_t)strlen(RISCV_ARCH) + 1 + (names_csr ? 4 : 0);
+		const char *const arch_name = riscv_arch(rvc);
+		const uint32_t tag = 6 + (uint32_t)strlen(arch_name) + 1 + (names_csr ? 4 : 0);
 		byte('A');
 		emit(4 + 6 + tag, 4);
 		for (char c : {'r', 'i', 's', 'c', 'v', '\0', '\1'})
 			byte(c);
 		emit(tag, 4);
 		byte(5);
-		for (const char *c = RISCV_ARCH;; c++) {
+		for (const char *c = arch_name;; c++) {
 			byte(*c);
 			if (!*c)
 				break;
@@ -781,7 +807,7 @@ std::string Asm::write() {
 		std::vector<ElfRela> &r = relas.back();
 		r.reserve(s.relocs.size());
 		for (const Reloc &x : s.relocs)
-			r.push_back({x.off, (uint64_t)x.sym->index << 32 | x.type, x.addend});
+			r.push_back({x.off, (uint64_t)(x.sym ? x.sym->index : 0) << 32 | x.type, x.addend});
 		h.data = r.data();
 		h.size = 24 * r.size();
 	}
@@ -863,7 +889,7 @@ std::string Asm::write() {
 	le(0, w);
 	le(0, w);
 	le(shoff, w);
-	le(arch == Arch::RISCV64 ? 4 : 0, 4); // e_flags: the double-float ABI
+	le(arch != Arch::RISCV64 ? 0 : rvc ? 5 : 4, 4); // e_flags: the double-float ABI, and RVC
 	le(ehsize, 2);
 	le(0, 2);
 	le(0, 2);
