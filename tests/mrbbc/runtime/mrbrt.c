@@ -20229,23 +20229,41 @@ static int in_name_table(const char *const *table, const char *key) {
   return 0;
 }
 
-/* Whether name is a public instance method of Array, Hash or String that c is or inherits from (method_defined? of the
- * class: the tables respond_to? of its instances reads; the other core classes have none). own_only: c itself. */
-static int core_public_method(MClass *c, const char *name, int own_only) {
-  for (; c != NULL; c = own_only ? NULL : c->super) {
-    if (c == builtin_cls(BC_ARRAY)) return in_name_table(respond_ary, name);
-    if (c == builtin_cls(BC_HASH)) return in_name_table(respond_hash, name);
-    if (c == builtin_cls(BC_STRING)) return in_name_table(respond_str, name);
-  }
-  return 0;
-}
-
 /* whether the name is one of the space-delimited names of list (" a b c ") */
 static int in_name_list(const char *list, const char *key) {
   char pat[96];
   if (strlen(key) > 80) return 0;
   snprintf(pat, sizeof pat, " %.80s ", key);
   return strstr(list, pat) != NULL;
+}
+
+#include "mrbbc_core_methods.inc"
+
+/* The lists of mrbbc_core_methods for a core class or module (its own methods, or the inherited ones Object has not); NULL
+ * for a class of the program or a core class without a line. */
+static const char *core_method_list(const MClass *c, int inherited) {
+  size_t k;
+  if (c == NULL || c->name == NULL) return NULL;
+  for (k = 0; k < sizeof mrbbc_core_methods / sizeof mrbbc_core_methods[0]; k++)
+    if (strcmp(mrbbc_core_methods[k].cls, c->name) == 0)
+      return c == object_cls() || core_class(c->name) == c
+                 ? (inherited ? mrbbc_core_methods[k].inherited : mrbbc_core_methods[k].own) : NULL;
+  return NULL;
+}
+
+/* Whether name is a public instance method of the core class that c is or inherits from, or of a core module it includes
+ * (method_defined? of the class, respond_to? of a core value: CRuby's lists, mrbbc_core_methods). own_only: c itself. */
+static int core_public_method(MClass *c, const char *name, int own_only) {
+  for (; c != NULL; c = own_only ? NULL : c->super) {
+    const char *own = core_method_list(c, 0);
+    long i;
+    if (own != NULL) return in_name_list(own, name) || (!own_only && in_name_list(core_method_list(c, 1), name));
+    for (i = 0; !own_only && i < cls_xr(c)->ninc; i++) {
+      const char *inc = core_method_list(cls_xr(c)->incs[i], 0);
+      if (inc != NULL && (in_name_list(inc, name) || in_name_list(core_method_list(cls_xr(c)->incs[i], 1), name))) return 1;
+    }
+  }
+  return 0;
 }
 
 static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
@@ -20402,6 +20420,9 @@ static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
       const int priv = kernel_function_name(key);
       ans = !priv || (respond_all_on && tag_of(&respond_all) != MRBBC_NIL && tag_of(&respond_all) != MRBBC_FALSE);
     }
+    /* a value of a core class with a line in mrbbc_core_methods: CRuby's names for it */
+    else if (from != object_cls() && core_method_list(from, 0) != NULL)
+      ans = core_public_method(from, key, 0);
     else if (builtin_name(key) && !plain_program_object(&roots[0]) && tag_of(&roots[0]) != MRBBC_ARY &&
              tag_of(&roots[0]) != MRBBC_HASH && tag_of(&roots[0]) != MRBBC_STR)
       mrbbc_raise("NotImplementedError", "respond_to? of a builtin method is not lowered yet");
@@ -36737,6 +36758,36 @@ static void instance_method_names(MV *dst, MClass *c, int inherit, int mode) {
   mrbbc_gc_leave(&frame);
 }
 
+/* instance_methods and public_instance_methods of a core class with a line in mrbbc_core_methods (mode 0 or 1; CRuby's core
+ * classes have no protected method): the program's own methods of the class, then the line's names (with inherit, the
+ * inherited ones and, for a class, Object's). */
+static void core_instance_methods(MV *dst, MClass *c, int inherit, int mode) {
+  const char *lists[3];
+  MV roots[2];
+  MrbbcGCFrame frame;
+  int t;
+  lists[0] = core_method_list(c, 0);
+  lists[1] = inherit ? core_method_list(c, 1) : NULL;
+  lists[2] = inherit && !c->is_module && c != object_cls() && c != basic_object_cls() ? core_method_list(object_cls(), 0) : NULL;
+  mrbbc_gc_enter(&frame, roots, 2);
+  instance_method_names(&roots[0], c, 0, mode);
+  for (t = 0; t < 3; t++) {
+    const char *p = lists[t];
+    while (p != NULL && *p == ' ' && p[1] != '\0') {
+      const char *e = strchr(p + 1, ' ');
+      char name[96];
+      long k, seen = 0;
+      snprintf(name, sizeof name, "%.*s", (int)(e - p - 1), p + 1);
+      roots[1] = sym_value(intern_copy(name));
+      for (k = 0; k < ary_of(&roots[0])->len && !seen; k++) seen = same_value(&ary_of(&roots[0])->items[k], &roots[1]);
+      if (!seen) mrbbc_ary_push(&roots[0], &roots[1]);
+      p = e;
+    }
+  }
+  rc_fput(dst, roots[0]);
+  mrbbc_gc_leave(&frame);
+}
+
 static void arity_range(long nargs, long lo, long hi) {
   if (nargs < lo || nargs > hi) {
     char msg[96];
@@ -37084,8 +37135,13 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
         rc_fput(dst, out);
         return;
       }
-      if (cls_of(recv) == object_cls() || cls_of(recv)->name == NULL || (core_class(cls_of(recv)->name) == cls_of(recv) && cls_of(recv) != basic_cls))
-        mrbbc_raise("NotImplementedError", "the instance methods of a core class are not lowered yet");
+      if (cls_of(recv) == object_cls() || cls_of(recv)->name == NULL || (core_class(cls_of(recv)->name) == cls_of(recv) && cls_of(recv) != basic_cls)) {
+        /* a core class: the program's methods of it, then CRuby's names (mrbbc_core_methods); its private ones are not listed */
+        if (which == MRBBC_CX_PRIVATE_INSTANCE_METHODS || core_method_list(cls_of(recv), 0) == NULL)
+          mrbbc_raise("NotImplementedError", "the instance methods of a core class are not lowered yet");
+        core_instance_methods(dst, cls_of(recv), nargs == 0 || mrbbc_truthy_ptr(&args[0]), which == MRBBC_CX_INSTANCE_METHODS ? 0 : 1);
+        return;
+      }
       instance_method_names(dst, cls_of(recv), nargs == 0 || mrbbc_truthy_ptr(&args[0]),
                             which == MRBBC_CX_INSTANCE_METHODS ? 0 : which == MRBBC_CX_PUBLIC_INSTANCE_METHODS ? 1 : 2);
       return;

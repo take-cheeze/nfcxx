@@ -124,3 +124,4 @@ gsub, and Data are not in the pinned mruby).
 arity_error_messages, define_method_static, send_ic_counts and rterr/new_optional_arity, rest_post_arity, arg_shape_rest_arity, kw_kd_noargs, kw_opt_count, kw_positional_arity, opt_new_many, opt_too_few, opt_too_many, prm_arity_post, vrest_arity, kw_missing, kw_unknown and vrest_kwarg are CRuby's run (the pinned mruby's arity error names the required count only, and its keyword errors name the keyword without the colon); rterr/zsuper_kw_missing is the pinned mruby's error (CRuby raises none) in that wording.
 kernel_lambda_strict is CRuby's run.
 enum_kept_collection is CRuby's run (the program defines StopIteration itself).
+core_method_lists is CRuby's run.
