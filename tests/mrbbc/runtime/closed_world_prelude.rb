@@ -29,7 +29,15 @@ class Encoding
 
     raise NotImplementedError, "a default encoding other than UTF-8 is not supported"
   end
+
+  # (UTF-16 and UTF-32 without a byte order, and the stateful ones: none is an encoding of the runtime's strings)
+  def dummy? = %w[UTF-16 UTF-32 UTF-7 ISO-2022-JP ISO-2022-JP-2 ISO-2022-JP-KDDI CP50220 CP50221 IBM037].include?(to_s)
 end
+
+# A binding has no variables to read here: it is only a value to pass on, as ERB#result passes TOPLEVEL_BINDING to eval, whose compiled
+# strings depend on no binding (eval_unit_scope.rb). Its own methods (local_variable_get, receiver) are NoMethodErrors.
+class Binding; end
+TOPLEVEL_BINDING = Binding.allocate unless defined?(TOPLEVEL_BINDING)
 
 class Module
   def public_class_method(*names)
@@ -880,9 +888,12 @@ class Struct
   def each_pair(&block)
     return to_h.to_a.each unless block
 
-    to_h.each { |name, value| block.call(name, value) }
+    to_h.each(&block)
     self
   end
+
+  def size = members.size
+  def length = members.size
 
   def values_at(*indexes) = to_a.values_at(*indexes)
 
@@ -897,8 +908,8 @@ end
 # keys a library reads, with the values of a Linux host.
 module RbConfig
   CONFIG = {
-    "host_os" => "linux", "target_os" => "linux", "arch" => "x86_64-linux", "ruby_version" => "3.4.0", "MAJOR" => "3",
-    "MINOR" => "4", "TEENY" => "0", "libdir" => "/usr/local/lib", "bindir" => "/usr/local/bin", "EXEEXT" => "",
+    "host_os" => "linux", "target_os" => "linux", "arch" => "x86_64-linux", "ruby_version" => "4.0.0", "MAJOR" => "4",
+    "MINOR" => "0", "TEENY" => "0", "libdir" => "/usr/local/lib", "bindir" => "/usr/local/bin", "EXEEXT" => "",
     "ruby_install_name" => "ruby", "RUBY_INSTALL_NAME" => "ruby", "DLEXT" => "so"
   }.freeze
 
@@ -1706,6 +1717,53 @@ class ConditionVariable
   def signal = self
   def broadcast = self
   def marshal_dump = raise(TypeError, "can't dump #{self.class}")
+end
+
+# monitor.rb's conditions (it is left out: the runtime has Monitor and MonitorMixin), over the ConditionVariable above
+class MonitorMixin::ConditionVariable
+  def initialize(monitor)
+    @monitor = monitor
+    @cond = ::ConditionVariable.new
+  end
+
+  def wait(timeout = nil)
+    __check
+    @cond.wait(@monitor, timeout)
+    timeout.nil? # (a wait with a timeout ends by it)
+  end
+
+  # (no other thread can change what the block sees, so a wait that has to wait once waits for ever, which CRuby reports as this)
+  def wait_while
+    __deadlock if yield
+  end
+
+  def wait_until
+    __deadlock unless yield
+  end
+
+  def signal
+    __check
+    @cond.signal
+  end
+
+  def broadcast
+    __check
+    @cond.broadcast
+  end
+
+  private
+
+  def __check
+    raise ThreadError, "current fiber not owner" unless @monitor.mon_locked?
+  end
+
+  def __deadlock = raise(ThreadError, "No live threads left. Deadlock?")
+end
+MonitorMixin.module_eval do
+  def new_cond = MonitorMixin::ConditionVariable.new(self)
+end
+Monitor.class_eval do
+  def new_cond = MonitorMixin::ConditionVariable.new(self)
 end
 
 # Gem: rubygems itself is not in a closed program; the list has rubygems/version.rb (Gem::Version) after the prelude, which

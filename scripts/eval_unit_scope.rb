@@ -75,7 +75,8 @@ class ConstantScope
   FUNCTIONS = %i[lambda proc raise format sprintf require loop catch throw Integer Float String Array Rational Complex].freeze
 
   # A string that Kernel#eval ran at line of file, as an expression at the top level. It must not depend on the call's binding: no
-  # variable or method of the caller, no self, and the binding (when the call gives one) is the caller's own.
+  # variable or method of the caller, no self, and no constant when the call gives a binding that is not the caller's own (an ERB template
+  # without tags).
   def rewrite_plain(code, file, line)
     calls = []
     walk(Prism.parse_file(file).value) { |n| calls << n if n.is_a?(Prism::CallNode) && n.name == :eval && n.location.start_line <= line && n.location.end_line >= line }
@@ -83,8 +84,6 @@ class ConstantScope
 
     given = calls.first.arguments&.arguments&.at(1)
     own = given.nil? || given.is_a?(Prism::NilNode) || (given.is_a?(Prism::CallNode) && given.name == :binding && given.receiver.nil?)
-    raise Unsupported, 'eval with the binding of another place' unless own
-
     result = Prism.parse(code)
     raise Unsupported, 'eval of a string that does not parse alone' unless result.success?
 
@@ -95,6 +94,7 @@ class ConstantScope
                          Prism::SuperNode, Prism::ForwardingSuperNode, Prism::YieldNode, Prism::ReturnNode then true
                     end
       raise Unsupported, 'eval of a string that reads its caller' if caller_part
+      raise Unsupported, 'eval with the binding of another place' if !own && (n.is_a?(Prism::ConstantReadNode) || n.is_a?(Prism::ConstantPathNode) || n.is_a?(Prism::DefNode))
     end
     rewrite(code, nesting(file, line).first || 'Object', file, line)
   end

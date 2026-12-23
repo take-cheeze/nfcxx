@@ -493,6 +493,16 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     }
     return;
   }
+  // recv.private_class_method(*names) of an explicit receiver (Singleton.included): the declaration a self call of it is (mrbbc_metadef,
+  // NoMethodError for a value that is no class); the scans of visibility declarations see any call of the name
+  if (mode == SendMode::kDirect && !dispatch && !has_blk && k == 0 && n != 0 && name == "private_class_method") {
+    const CallArgs ca = emit_call_args(c, "pcmargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
+    int which = 0;
+    metadef_method(name, which);
+    c.line("(eval (call void &\"mrbbc_metadef\" " + c.reg(a) + " " + c.reg(a) + " " + ca.argv + " " + ca.argc + " (const int " +
+           num(which) + ")))");
+    return;
+  }
   // the same call on a constant of the name the program may define too (const_may_be_program), with no program method of
   // the name: the host's call still, which runs it for the core's class and raises NoMethodError for the program's
   if (!dispatch && !has_blk && k <= 1 && mode == SendMode::kDirect && sh.host_const_recv.empty() &&
@@ -1485,8 +1495,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     }
   } else if (compact) {
     compact_miss = mode == SendMode::kDirect || mode == SendMode::kSelf ? 2 : 3;
-  } else if ((mode == SendMode::kDirect || mode == SendMode::kSelf) && (name == "new" || !core_super_name(sh, name).empty())) {
+  } else if ((mode == SendMode::kDirect || mode == SendMode::kSelf) &&
+             (name == "new" || !core_super_name(sh, name).empty() ||
+              (!has_blk && k == 0 && (host_class_method("File", name, n, k) || host_class_method("Dir", name, n, k) ||
+                                      host_class_method("FileUtils", name, n, k))))) {
     // a core method called in a form no builtin call takes ({}.merge(a, b)): its __super__ method, NoMethodError without one
+    // (or a class method of File, Dir or FileUtils on a constant that may be the program's, see host_class_call)
     const CallArgs ca = emit_call_args(c, "csargv" + pc, c.reg(a), a, n, k);
     const std::string blk = has_blk ? c.reg(blk_reg) : nil_block(c, "csnil" + pc);
     sh.user_call_kw = true;

@@ -155,6 +155,10 @@ module MrbbcGemSources
 
   # The closed world's Ruby prelude (tests/mrbbc/runtime/closed_world_prelude.rb): compiled before every other source.
   PRELUDE = File.expand_path('../tests/mrbbc/runtime/closed_world_prelude.rb', __dir__)
+  # Pathname's core methods, for a program that loads the pathname library
+  PATHNAME = File.expand_path('../tests/mrbbc/runtime/closed_world_pathname.rb', __dir__)
+  # Bundler's constants, for a program that names them though its bundle is compiled in
+  BUNDLER = File.expand_path('../tests/mrbbc/runtime/closed_world_bundler.rb', __dir__)
 
   # [kept, left_out(path, reason)] for a recorded run; the entry is the last of the kept, the prelude (with prelude: true)
   # the first. The prelude is never a CRuby feature: CRuby runs the entry without it.
@@ -174,6 +178,7 @@ module MrbbcGemSources
   def self.plan(entry, features, dirs, prelude: false)
     entry = File.realpath(entry)
     kept = prelude ? [PRELUDE] : []
+    kept << PATHNAME if prelude && features.any? { |path| File.basename(path) == 'pathname.rb' && dirs.include?(File.dirname(path)) }
     kept.concat(rubygems_version_files(dirs)) if prelude
     left = []
     features.each do |path|
@@ -224,7 +229,7 @@ module MrbbcGemSources
   def self.hoist_tail_requires(kept)
     order = kept.dup
     kept.each do |path|
-      next unless File.file?(path) && path != PRELUDE
+      next unless File.file?(path) && path != PRELUDE && path != PATHNAME
       deps = tail_requires(path, order).reject { |d| d == path }
       deps.reverse_each do |dep|
         at = order.index(path)

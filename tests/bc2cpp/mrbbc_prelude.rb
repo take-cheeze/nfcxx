@@ -20,8 +20,10 @@ Dir.mktmpdir('mrbbc-prelude') do |dir|
     expected, err, st = Open3.capture3({ 'RUBYOPT' => nil, 'RUBYLIB' => nil }, RbConfig.ruby, '--disable-gems', program)
     raise "reference #{name}: #{err}" unless st.success?
 
+    # `# with: FILE`: another source of the runtime's directory after the prelude
+    with = File.read(program).scan(/^# with: (\S+)$/).flatten.map { |file| File.join(File.dirname(prelude), file) }
     %w[8 4].each do |value|
-      exe = ScriptWorldMrbbcBuild.build(sources: [prelude, program], output: File.join(dir, "#{name}-#{value}"), value: value)
+      exe = ScriptWorldMrbbcBuild.build(sources: [prelude, *with, program], output: File.join(dir, "#{name}-#{value}"), value: value)
       [nil, '1'].each do |threshold|
         out, err, st = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold }, exe)
         raise "#{name} layout=#{value} GC=#{threshold.inspect}:\n#{out}#{err}\nwant:\n#{expected}" unless

@@ -58,6 +58,7 @@ are CRuby's run and error too (instance_exec with keyword arguments), and so are
 rterr/singleton_class_prepend_class (the pinned mruby has no singleton_class).
 rterr/class_prepend_included is the closed world's NotImplementedError (a module prepended that the ancestors already
 have), and rterr/file_stat_unhosted the host's (File.stat without the libuv runtime).
+rterr/sup_mismatch is CRuby's error message ("for class B"; the pinned mruby says "for B").
 core_forms_more, rterr/ary_sample_negative and rterr/cvar_get_bad_name are CRuby's run and errors (the pinned mruby has no
 Array#sample or class_variable_get, and its rand(2.5) is a Float where CRuby's Kernel#rand truncates the limit).
 rescue_around_ensure and rescue_around_ensure_block are CRuby's run: the pinned mruby's $! is nil in a rescue clause whose

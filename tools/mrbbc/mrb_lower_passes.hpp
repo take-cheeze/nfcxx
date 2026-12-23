@@ -3225,8 +3225,9 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
                   if (w.args.empty() || w.args[0] != reg) continue;
                   if (w.op == mrb::OP_LOADSYM) {
                     sh.visibility_names.insert(sym_at(*irep, w.args[1], w.pc));
-                    // (a private Class#new is a singleton method the runtime runs, ALIAS_BUILTIN: a call of the name looks it up)
-                    if (sym_at(*irep, w.args[1], w.pc) == "new") sh.native_names.insert("new");
+                    // (a private Class#new or allocate is a singleton method the runtime runs, ALIAS_BUILTIN: a call of the name looks it up)
+                    const std::string core = sym_at(*irep, w.args[1], w.pc);
+                    if (core == "new" || core == "allocate") sh.native_names.insert(core);
                     found_sym = true;
                   }
                   break;

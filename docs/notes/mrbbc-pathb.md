@@ -3861,8 +3861,9 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   (NoMethodError, as CRuby's). Not lowered: a prepend of a module the ancestors have through an include (the class's own or
   a superclass's): CRuby lists it twice (`[M, C, B, M, ...]`), which the lowered `super` (the first place of its owner in the
   ancestors) does not tell apart, so it is a run-time NotImplementedError; a superclass prepending a module after a
-  subclass did has the same ambiguity and is not detected. Refused: `prepend` in a `class << obj` body, and in a program that
-  defines a `prepended` hook (it is not called). (`class_prepend.rb`, `rterr/class_prepend_type.rb`, `_class`, `_cyclic`,
+  subclass did has the same ambiguity and is not detected. Refused: `prepend` in a `class << obj` body.
+  The program's `prepended`, `inherited`, `method_added` and `singleton_method_added` run (`definition_hooks` in `mrb_lower.cpp`;
+  `const_added` does not). (`class_prepend.rb`, `rterr/class_prepend_type.rb`, `_class`, `_cyclic`,
   `_included`.) The singleton-class form is `mrbbc_prepend_singleton` (see "define_method and proc").
 - `extend M` of a class (a self call in its body, or `C.extend(M)`) puts the module's methods among its class methods
   (`MClass.exts`, read by `find_sdef_chain`, inherited by subclasses); `obj.extend(M)` among the object's singleton methods

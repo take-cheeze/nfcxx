@@ -954,5 +954,18 @@ been rebuilt since.
 - **`caller` in a program that defines a `caller` method** (erb's compiler.rb measures the depth with it in a class body).
 - **`module Template::Handlers` in `module ActionView`** is the scope `ActionView::Template::Handlers`; the lowering dropped `Template`.
 
+- **Definition hooks.** `inherited` (a class statement and `Class.new`, before the body), `method_added`, `singleton_method_added` and
+  `prepended` run when the program defines them, and `prepend` calls the module's own `prepend_features`. `const_added` is not run
+  (only zeitwerk defines it).
+- **Pathname** is `closed_world_pathname.rb`, listed after the prelude: CRuby 4.0 has the class built in, so no source file has its
+  methods. `closed_world_bundler.rb` has Bundler's classes only: `lib/plugin_gem.rb` names them when it loads, and a call that
+  would resolve or install a bundle is a NoMethodError.
+- **`respond_to?` and `Module#instance_method` of core methods** answer from tables generated from CRuby 4.0
+  (`scripts/mrbbc-respond-names.rb`): ActiveSupport's `delegate ..., as: Integer` writes its methods from the parameter lists.
+- **`module Enumerable`** of the program is included in Array, Hash, Range, Struct, Set and Enumerator; their builtins come first.
+- **ERB.** `ERB#result` of a template without tags is a unit (it reads nothing of the binding), so `discourse_defaults.conf` renders.
+- **How far it goes.** A build of the first 1300 parts runs `config/application.rb` up to ActiveModel's types, and stops at an instance
+  of a subclass of Module (`class AcceptsMultiparameterTime < Module`, whose `initialize` calls `include`).
+
 Open: `undef_method` of `dup`/`hash` on an object with `method_missing` runs the builtin; `NoMethodError#name`; reopening Fiber or
 Method; UTF-8 in `String#inspect`; the extensions that are not linked (psych, prism, nokogiri, mini_racer, protobuf and others).

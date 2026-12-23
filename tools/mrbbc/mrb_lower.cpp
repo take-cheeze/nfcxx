@@ -498,6 +498,8 @@ struct Shared {
   std::map<const mrb::Irep *, std::string> class_super;
   std::set<const mrb::Irep *> mixin_bodies;  // the class bodies that include, prepend or extend (owner_chain_clear)
   std::set<const mrb::Irep *> module_bodies;  // the module bodies (a module is in no superclass chain: may_inherit)
+  // whether the program defines a hook that the definition of a method runs
+  bool def_hooks() const { return defined.count("method_added") != 0 || defined.count("singleton_method_added") != 0; }
   std::set<std::string> type_paths;  // the same with SETCONSTs of any value, by full name (collect_type_paths)
   std::set<std::string> type_names;  // the classes and modules the program makes (CLASS, MODULE, and constants of the above)
   // obj.singleton_class.alias_method(new, old) and singleton_class.alias_method(new, old) (singleton_alias_site): the
@@ -5196,8 +5198,8 @@ const std::set<std::string> &implicit_call_names() {
   static const std::set<std::string> names = {
       "initialize", "initialize_copy", "initialize_clone", "initialize_dup", "to_s", "inspect", "==", "!=", "!", "equal?",
       "hash", "eql?", "<=>", "===", "=~", "each", "each_pair", "call", "coerce", "method_missing", "respond_to_missing?",
-      "respond_to?", "inherited", "included", "extended", "prepended", "append_features", "method_added", "singleton_method_added",
-      "const_missing", "to_str", "to_ary", "to_a", "to_proc", "to_hash", "to_h", "to_int", "to_i", "to_f", "to_r", "to_c",
+      "respond_to?", "inherited", "included", "extended", "prepended", "append_features", "prepend_features", "method_added",
+      "singleton_method_added", "const_missing", "to_str", "to_ary", "to_a", "to_proc", "to_hash", "to_h", "to_int", "to_i", "to_f", "to_r", "to_c",
       "to_sym", "succ", "size", "length", "begin", "end", "first", "last", "exclude_end?", "exception", "message",
       "backtrace", "full_message", "detailed_message", "cause", "new", "allocate", "dup", "clone", "freeze", "frozen?",
       "class", "nil?", "[]", "[]=", "+", "-", "*", "/", "%", "**", "-@", "+@", "~", "<<", ">>", "&", "|", "^", "<", ">",
@@ -5868,6 +5870,18 @@ void list_all_objects(Shared &sh) {
   text.insert(body, "  (eval (call void &\"mrbbc_list_all_objects\"))\n");
 }
 
+// A program that defines method_added, singleton_method_added or inherited: the runtime runs the hook after each definition, from the
+// first one (mrbbc_def_hooks, mrbbc_inherit_hooks).
+void definition_hooks(Shared &sh) {
+  std::string &text = sh.functions;
+  std::size_t body = text.find("(function \"mrb_irep_0\" ");
+  if (body == std::string::npos) return;
+  body = text.find('\n', body) + 1;
+  while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
+  if (sh.def_hooks()) text.insert(body, "  (eval (call void &\"mrbbc_def_hooks\"))\n");
+  if (sh.defined.count("inherited") != 0) text.insert(body, "  (eval (call void &\"mrbbc_inherit_hooks\"))\n");
+}
+
 // The nearest instruction before the call insns[idx] that sets R[reg] (literal_name's search), or null.
 const mrb::Insn *operand_setter(const std::vector<mrb::Insn> &insns, std::size_t idx, unsigned reg) {
   for (std::size_t j = idx; j-- > 0;) {
@@ -6126,7 +6140,7 @@ void number_sym_ids(Shared &sh) {
         "+", "-", "*", "/", "<", "<=", ">", ">=", "==", "===", "!=", "**", "%", "&", "|", "^", "<=>", ">>", "<<",
         "[]", "[]=", "each", "succ", "to_s", "to_i", "to_f", "to_a", "to_h", "to_sym", "hash", "eql?",
         "initialize", "initialize_copy", "method_missing", "respond_to_missing?", "const_missing",
-        "included", "extended", "prepended", "method_added", "singleton_method_added",
+        "included", "extended", "prepended", "prepend_features", "method_added", "singleton_method_added", "inherited",
         "puts", "print", "write", "result"};
     for (const char *op : kProtocolNames) {
       if (sh.sym_ids.count(op) != 0) {
@@ -6931,6 +6945,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (g_static_dyn_sends && !g_no_sym_names && sh.functions.find("&\"mrbbc_find_dyn\"") != std::string::npos)
     static_names_table(sh);
   if (sh.static_mixins) forbid_dynamic_mixins(sh);
+  definition_hooks(sh);
   // ObjectSpace.each_object: every object goes on the runtime's list from the start (mrbbc_list_all_objects)
   if (sh.functions.find("&\"mrbbc_each_object\"") != std::string::npos) list_all_objects(sh);
   if (g_strip_symtab && g_no_sym_names) keep_listed_method_names(sh, module.root);

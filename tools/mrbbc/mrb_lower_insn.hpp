@@ -1,6 +1,42 @@
 // Part of mrb_lower.cpp (included there, inside its anonymous namespace): lower_insn (one instruction) and lower_irep (one
 // function).
 
+// IVAR_LAYOUT: the layout of the class in R[a] whose body this is
+inline void emit_ivar_layout(Ctx &c, Shared &sh, const mrb::Irep &body, unsigned a) {
+  if (sh.sclass_bodies.count(&body) != 0 || sh.lexical.count(&body) == 0) return;
+  const std::string cref = ivar_cref(sh.lexical.at(&body));
+  if (g_ivar_layout.count(cref) == 0) return;
+  c.line("(eval (call void &\"mrbbc_ivl_static\" " + c.reg(a) + " @\"" + ivar_layout_table(sh, cref) + "\" (const long " +
+         std::to_string(g_ivar_layout.at(cref).size()) + ")))");
+  if (ivar_direct_on() && g_ivar_fam.count(cref) != 0)
+    c.line("(eval (call void &\"mrbbc_ivl_family\" " + c.reg(a) + " (const int " + num(g_ivar_fam.at(cref).id) + ")))");
+}
+
+// The hooks a definition runs, of a program that defines them: inherited after a CLASS that made its class (the constant has its slot by
+// then, and the class its layout, as the hook may make an instance), and the unwinding of method_added, singleton_method_added and
+// prepended, which the runtime calls itself (mrbrt.c's "the hooks of a definition").
+inline void definition_hook_calls(Ctx &c, Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx) {
+  const mrb::Insn &in = insns[idx];
+  bool check = false;
+  if (in.op == mrb::OP_CLASS && sh.defined.count("inherited") != 0) {
+    std::size_t next = idx + 1;
+    if (next < insns.size() && ext_prefix(insns[next])) ++next;
+    if (next < insns.size() && insns[next].op == mrb::OP_EXEC && insns[next].args[0] == in.args[0])
+      emit_ivar_layout(c, sh, child_at(irep, insns[next].args[1], insns[next].pc), in.args[0]);
+    c.line("(eval (call void &\"mrbbc_inherited\" " + c.reg(in.args[0]) + "))");
+    check = true;
+  } else if (in.op == mrb::OP_TDEF || in.op == mrb::OP_SDEF || in.op == mrb::OP_DEF || in.op == mrb::OP_ALIAS) {
+    check = sh.def_hooks();
+  } else if (in.op == mrb::OP_SEND || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSEND || in.op == mrb::OP_SSENDB) {
+    static const std::set<std::string> defines = {"attr", "attr_reader", "attr_writer", "attr_accessor", "alias_method", "define_method",
+                                                  "define_singleton_method"};
+    const std::string name = sym_at(irep, in.args[1], in.pc);
+    check = (sh.def_hooks() && defines.count(name) != 0) || (sh.defined.count("inherited") != 0 && name == "new") ||
+            (name == "prepend" && (sh.defined.count("prepended") != 0 || sh.defined.count("prepend_features") != 0));
+  }
+  if (check) emit_unwind_check(c);
+}
+
 // One instruction of lower_irep's loop: the locals it reads are the plans (lower_irep's tie, bound by the names below in
 // that order) and the instruction at idx. A callee's instructions lowered into a caller's frame set Ctx::regmap.
 template <class... P>
@@ -2427,14 +2463,13 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           break;
         }
         // prepend of modules in a class or module body (mrbbc_prepend): the modules go in a vector of their own, self first (a
-        // splat too); the value is self. A module's prepended hook is not called, so a program that defines one is refused.
+        // splat too); the value is self
         if (name == "prepend" && sh.defined.count(name) == 0 && k == 0 && n >= 1 && in.op != mrb::OP_SSENDB) {
           if (sh.sclass_bodies.count(&irep) != 0) {
             const CallArgs ca = emit_call_args(c, "preargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
             c.line("(eval (call void &\"mrbbc_prepend_singleton\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
             break;
           }
-          if (sh.defined.count("prepended") != 0) refuse_method(name, "of a program that defines a prepended hook is not lowered yet");
           const CallArgs ca = emit_call_args(c, "preargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           c.line("(eval (call void &\"mrbbc_prepend\" " + c.reg(x[0]) + " " + c.reg(0) + " " + ca.argv + " " + ca.argc + "))");
           break;
@@ -3431,15 +3466,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         c.line("(copy " + vsize() + " $\"" + argv + "\" " + c.reg(x[0]) + ")");
         const std::string nil = nil_block(c, "nil" + std::to_string(in.pc));
         // IVAR_LAYOUT: the class's layout, before its body (and so any instance) runs; a reopening keeps the first
-        if (sh.sclass_bodies.count(&body) == 0 && sh.lexical.count(&body) != 0) {
-          const std::string cref = ivar_cref(sh.lexical.at(&body));
-          if (g_ivar_layout.count(cref) != 0) {
-            c.line("(eval (call void &\"mrbbc_ivl_static\" " + c.reg(x[0]) + " @\"" + ivar_layout_table(sh, cref) + "\" (const long " +
-                   std::to_string(g_ivar_layout.at(cref).size()) + ")))");
-            if (ivar_direct_on() && g_ivar_fam.count(cref) != 0)
-              c.line("(eval (call void &\"mrbbc_ivl_family\" " + c.reg(x[0]) + " (const int " + num(g_ivar_fam.at(cref).id) + ")))");
-          }
-        }
+        emit_ivar_layout(c, sh, body, x[0]);
         c.line("(eval (call void &\"mrb_k" + std::to_string(number_of(sh.class_ids, body, "class")) + "\" " + c.reg(x[0]) +
                " $\"" + argv + "\" " + nil + "))");
         break;
@@ -3715,6 +3742,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
       if (slot != sh.cslot_id.end())
         c.line("(eval (call void &\"mrbbc_cslot_set\" (const int " + std::to_string(slot->second) + ") " + c.reg(x[0]) + "))");
     }
+    if (!lit_skip) definition_hook_calls(c, sh, irep, insns, idx);
     if (!fnew_done.empty()) c.line("(label " + fnew_done + ")");
     emit_vargs_fallback(c, vsites, idx, vmark, vtaken);  // a fused call another path lowered (vargs_sites)
     spec_farg_fallback(c, vmark);  // and unboxed arguments no branch took (Float arguments passed unboxed)

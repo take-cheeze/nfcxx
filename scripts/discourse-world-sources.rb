@@ -135,7 +135,7 @@ module DiscourseWorldSources
     gemroot = File.join(base, "gems/ruby/#{RbConfig::CONFIG['ruby_version']}")
     config = RbConfig::CONFIG
     stdlib = %w[rubylibdir rubyarchdir sitelibdir vendorlibdir].map { |k| config[k] }
-    files = [PRELUDE]
+    files = [PRELUDE, MrbbcGemSources::PATHNAME, MrbbcGemSources::BUNDLER]
     began = data.fetch('scripts', []).each_with_index.to_h { |script, i| [script.fetch('path'), i] }
     started = {}
     sites = data.fetch('compilations', []).each_with_object({}) { |c, all| all[c['path']] ||= c['within'] if c['kind'] == 'file' && c['within'] }
