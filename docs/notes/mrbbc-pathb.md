@@ -4973,7 +4973,9 @@ The block-taking builtins rpg-maker-clone's engine uses (CRuby's semantics):
   `reduce { |acc, x| }`, `reduce(init) { |acc, x| }` and a Symbol block (`reduce(&:+)`) (`mrbbc_blk_misc`), and the
   blockless `reduce(:sym)` and `reduce(init, :sym)` (`mrbbc_send_more`; the operator may be a String too). Without a start
   the first element is the start, and an empty receiver gives nil. A named method is the program's method of an instance,
-  else a builtin operator (`+ - * / % ** & | ^ <=> < <= > >= == != >> <<`); another name raises NotImplementedError, and a
+  else a builtin operator (`+ - * / % ** & | ^ <=> < <= > >= == != >> <<`), else the builtin of one argument a send of a
+  run-time name finds (`mrbbc_send1_dyn`: `respond_to?`, `is_a?`, `key?`, `start_with?`, `drop`, ...;
+  `inject_builtin_name.rb`); another name raises NotImplementedError (NoMethodError for an instance of the program), and a
   start that is no Symbol or String is CRuby's TypeError. `reduce_forms.rb`, `rterr/reduce_not_symbol.rb`.
 - `find_index { |x| }` and `find_index(value)` of an Array, a Hash (its pairs) or an Integer Range (`mrbbc_find_index_blk`,
   `mrbbc_str_idx`); `index { }` and `index(value)` of an Array are lowered too. `reduce_forms.rb`.

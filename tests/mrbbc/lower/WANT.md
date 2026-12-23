@@ -114,3 +114,4 @@ literal_run_method_names and undef_self_call are CRuby's run.
 send_decl_runtime_name and send_decl_binding are CRuby's run.
 alias_builtin_arity is CRuby's value (the pinned mruby's `respond_to?` counts a private method).
 attr_value is CRuby's value (the pinned mruby's attr_reader gives nil).
+inject_builtin_name is CRuby's run.

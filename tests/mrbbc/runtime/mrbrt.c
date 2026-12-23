@@ -38710,7 +38710,7 @@ void mrbbc_with_object(MV *dst, const MV *recv, const MV *obj, const MV *blk) {
 
 /* recv.name(arg) for the operator a Symbol (or String) names, as inject(:sym) and a Symbol block of inject call it: the
  * program's method of an instance, else the builtin operators (+, -, *, /, %, **, &, |, ^, <=>, the comparisons, ==, !=,
- * >> and <<). Any other name is not lowered. */
+ * >> and <<), else the one-argument builtin of the name (mrbbc_send1_dyn). Any other name is not lowered. */
 static void sym_call2(MV *dst, const char *name, const MV *recv, const MV *arg) {
   static const struct { const char *name; int op; } ops[] = {
     {"+", MRBBC_OP_ADD}, {"-", MRBBC_OP_SUB}, {"*", MRBBC_OP_MUL}, {"/", MRBBC_OP_DIV}, {"%", MRBBC_OP_MOD},
@@ -38733,6 +38733,12 @@ static void sym_call2(MV *dst, const char *name, const MV *recv, const MV *arg) 
       mrbbc_binop(ops[t].op, dst, recv, arg);
       return;
     }
+  }
+  {
+    /* another builtin of one argument, by its name (mrbbc_send1_dyn, as a send of a run-time name finds it) */
+    MV sym;
+    mrbbc_sym(&sym, persist_name(name));
+    if (mrbbc_send1_dyn(dst, recv, &sym, arg)) return;
   }
   if (tag_of(recv) == MRBBC_OBJ) no_method(name, recv);
   snprintf(msg, sizeof msg, "inject of the method %.64s is not lowered yet", name);
