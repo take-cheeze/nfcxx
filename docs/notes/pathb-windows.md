@@ -115,6 +115,10 @@ null weak references). 13 are not for this target: g++ does not build them. 3 ar
 same with `qbe-as` and with gas, and linked with `-static` and with MinGW's DLLs (`--shared`). The `multi` cases have units compiled by
 gcc for the other side of the calling convention. Nothing was run on Windows itself, only under Wine 9.
 
+`.github/workflows/pathb-windows.yml` runs it both ways, and `tests/poly/win32.sh`, on changes to Path B and to the submodule pins.
+It sets `PATHB_WINDOWS_REQUIRE=1`, which makes a missing tool or front-end target a failure and not a SKIP: a pin bump that
+drops the target's commits has happened, and nothing noticed.
+
 Not done: i686 Windows, the loop vectorizer (its QBE pass is `amd64_sysv` only), `-g` line tables (no CodeView or DWARF for PE), and
 the nfcxx driver (`nfcxx --target=...`). Only `pathb-cc.rb` takes the target. GNU vectors in a signature are passed between Path B units
 only. A function with calls saves `%xmm6`-`%xmm14` whether it uses them or not: QBE treats every SSE register as the caller's.

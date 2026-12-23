@@ -10,11 +10,15 @@
 # Usage: tests/pathb-windows/run.sh [--shared] [NAME ...]     NAME: a part of a case's path
 #   --shared   link against MinGW's DLLs (libstdc++-6.dll ...) instead of -static
 #   JOBS=N, WINE=wine, NFCXX_PATHB_AS=gas|qbe-as (scripts/pathb-cc.rb), KEEP=DIR (the objects and logs)
-# SKIP (exit 0) without MinGW-w64 (apt-get install g++-mingw-w64-x86-64-posix), Wine (wine64) or the Path B front end.
+# SKIP (exit 0) without MinGW-w64 (apt-get install g++-mingw-w64-x86-64-posix), Wine (wine64) or the Path B front end with its
+# mingw64 target. PATHB_WINDOWS_REQUIRE=1 (CI, .github/workflows/pathb-windows.yml): a failure instead.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 cxx=x86_64-w64-mingw32-g++
-skip() { echo "SKIP pathb-windows: $1"; exit 0; }
+skip() {
+  [ "${PATHB_WINDOWS_REQUIRE:-0}" = 1 ] && { echo "FAIL pathb-windows: $1 (PATHB_WINDOWS_REQUIRE=1)"; exit 1; }
+  echo "SKIP pathb-windows: $1"; exit 0
+}
 command -v $cxx > /dev/null || skip "$cxx not found (apt-get install g++-mingw-w64-x86-64-posix)"
 wine=${WINE:-}
 for w in wine wine64 /usr/lib/wine/wine64; do [ -n "$wine" ] || ! command -v "$w" > /dev/null || wine=$w; done
@@ -87,7 +91,10 @@ one() {
   if [ -n "$k" ]; then echo "known    $name: $why ($(cut -d'|' -f2 <<< "$k" | sed 's/^ *//'))"; return 0; fi
   if ! $cxx "$std" -w -O1 "${srcs[@]}" ${gobjs[@]+"${gobjs[@]}"} -static -o "$d/g.exe" 2> "$d/g.log"; then echo "n/a      $name: $why; MinGW g++ does not build it"; return 0; fi
   run_wine "$d/g.exe" > "$d/gout" 2>&1; gcc_got=$?
-  if [ "${got:-none}" = $gcc_got ]; then echo "as gcc   $name: $why, and so does MinGW g++"; else echo "FAIL     $name: $why; MinGW g++ gives $gcc_got"; fi
+  if [ "${got:-none}" = $gcc_got ]; then echo "as gcc   $name: $why, and so does MinGW g++"; else
+    # the program's last lines too, on the one line that a result has
+    echo "FAIL     $name: $why; MinGW g++ gives $gcc_got; output: $(tail -qn 3 "$d/out" "$d/err" 2>/dev/null | tr -d '\r' | tr '\n' '|' | cut -c1-300)"
+  fi
   rm -f "$d"/*.exe
 }
 

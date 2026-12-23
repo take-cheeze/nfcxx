@@ -9,6 +9,8 @@
 cd "$(dirname "$0")/../.."
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 command -v clang >/dev/null || { echo "skip: clang not found (needed to compile the generated C for the target)"; exit 0; }
+# Ubuntu's wine64 package without wine has no command on PATH
+wine=; for w in wine wine64 /usr/lib/wine/wine64; do [ -n "$wine" ] || ! command -v "$w" >/dev/null || wine=$w; done
 # The EDG base has the tables of its own host only: the Linux base has linux_* and win*, the macOS base has macos_arm64.
 # A target without its table is skipped, not failed (nfcxx would refuse it: "no EDG target").
 have_target() { [ -d "${EDG_BASE:-build/edg-base}/lib_$1" ]; }
@@ -44,11 +46,12 @@ for f in tests/target/*.cpp; do
         echo "skip  $name: running needs $cross and $qemu"
       fi
     fi
-    # `// RUN-WINE: N`: the generated C built by MinGW-w64's gcc and run under wine must exit N.
+    # `// RUN-WINE: N`: the generated C built by MinGW-w64's gcc and run under wine must exit N. Wine gets a minimal
+    # environment: see tests/poly/win32.sh.
     if want=$(sed -n 's,^// RUN-WINE: *,,p' "$f" | head -1) && [ -n "$want" ]; then
-      if command -v x86_64-w64-mingw32-gcc >/dev/null && command -v wine >/dev/null; then
+      if command -v x86_64-w64-mingw32-gcc >/dev/null && [ -n "$wine" ]; then
         if x86_64-w64-mingw32-gcc -O2 -fwrapv -fno-strict-aliasing -w "$tmp/$name.c" -o "$tmp/$name.exe" 2> "$tmp/$name.ld" &&
-           WINEDEBUG=-all timeout 300 wine "$tmp/$name.exe" > /dev/null 2>&1; then got=0; else got=$?; fi
+           env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$tmp" WINEPREFIX="${WINEPREFIX:-$tmp/wineprefix}" WINEDEBUG=-all timeout 300 "$wine" "$tmp/$name.exe" > /dev/null 2>&1; then got=0; else got=$?; fi
         if [ "$got" -eq "$want" ]; then echo "ok    $name: wine exit $got"
         else echo "FAIL  $name: wine exit $got, want $want"; head -4 "$tmp/$name.ld"; fail=1; fi
       else
