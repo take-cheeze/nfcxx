@@ -229,6 +229,13 @@ $inline_max_callee = 150
 $inline_max_growth = 2.0
 # --max-caller=N: a caller grows by inlining up to N nodes (its own size plus what it takes in); 0: no limit
 $inline_max_caller = 0
+# --big-caller=N: a caller over N nodes (its own size plus what it has taken in) takes only tiny callees (--max-tiny) and
+# those that must be inlined; 0: no such rule. The back end allocates registers a function at a time, and in a very large
+# function every value that lives across the copied body competes for them: Lua's luaV_execute is a third smaller and
+# `fib` runs a fifth faster with nothing inlined into it, SQLite's workload 7% (docs/notes/pathb-lto.md, "Large callers").
+$inline_big_caller = 0
+$inline_imported = nil     # --drop-imported: the names of the copies of other units' functions (-flto=thin)
+$inline_local_only = false # with it: the inliner's first phase, which leaves the calls of those copies
 $inline_cost = :weighted
 $inline_tiers = [16, 40]   # --tiers=A,B: callee cost caps of the first rounds; the last round takes --max-callee (empty: one round set)
 $inline_tiny = 16   # --max-tiny: a callee this cheap is inlined even past --max-growth (0: none)
@@ -917,8 +924,18 @@ def expand_call(s, fns, st)
       st[:refused]["caller over --max-caller"] = (st[:refused]["caller over --max-caller"] || 0) + 1
       return nil
     end
-    st[:caller_size] += fn_cost(fn)
   end
+  if $inline_local_only && $inline_imported[cname]
+    st[:refused]["imported: after the unit's own calls"] = (st[:refused]["imported: after the unit's own calls"] || 0) + 1
+    return nil
+  end
+  if !$inline_policy && $inline_big_caller > 0 && st[:caller_size] > $inline_big_caller && fn_cost(fn) > $inline_tiny &&
+     !always_inline?(fn) && !fn_asm_needs_constant?(fn) && !local_arg && !slot_arg_call?(call, fn, st)
+    inline_note(fn, cname, call, st, false)
+    st[:refused]["caller over --big-caller"] = (st[:refused]["caller over --big-caller"] || 0) + 1
+    return nil
+  end
+  st[:caller_size] += fn_cost(fn) if $inline_max_caller > 0 || $inline_big_caller > 0
   # Past the module's growth budget only a tiny callee is inlined (an accessor or wrapper: its call costs about what its body does),
   # and on a device one that takes the address of a local (LOCAL_ARG_CALLEE_FACTOR): a unit of many kernel instances, mmvq's
   # 455, uses the budget up before the last ones are reached.
@@ -1353,13 +1370,30 @@ def inline_pass(forms, max_depth, report)
   # PATHB_IR_OPT_CALLEES lists the reasons of the last round's visits: each visit is made then
   remember_noops = !(report && ENV["PATHB_IR_OPT_CALLEES"]) && !$inline_policy && !$inline_trace   # a policy's answers depend on the growth so far; a trace has every visit
   # node_count(forms), with each function's count kept (fn_count)
+  # (--drop-imported: the copies of other units' functions are not this unit's size, and nothing is inlined into them)
+  imported = $inline_imported
   total = 1
-  forms.each { |f| total += head(f) == "function" ? fn_count(f) : node_count(f) }
+  forms.each do |f|
+    if head(f) == "function"
+      total += fn_count(f) unless imported && imported[unq(f[1])]
+    else
+      total += node_count(f)
+    end
+  end
   # the budget bounds the size of the IR (every node), the callee cap weighs the code
   budget = $inline_max_growth > 0 ? total * $inline_max_growth : nil
   $inline_total0 = total
   $inline_declined = IdentityMap.new
   caps = $inline_policy ? [nil] : $inline_tiers.select { |c| c > 0 && ($inline_max_callee <= 0 || c < $inline_max_callee) } + [nil]
+  # --drop-imported: the unit's own calls first, every tier of them, then the calls of the imported copies with what is
+  # left of the budget. In one go the small imported functions went first and used the budget up: Lua's auxsort took
+  # twenty copies of lua_geti and lua_seti, and not its own sort_comp, which it has when the unit is compiled alone.
+  (imported ? [true, false] : [false]).each do |local_only|
+  $inline_local_only = local_only
+  if imported
+    noop.clear
+    $inline_declined = IdentityMap.new
+  end
   caps.each do |cap|
   max_depth.times do |rnd|
     round = 0
@@ -1369,6 +1403,7 @@ def inline_pass(forms, max_depth, report)
     forms.each_with_index do |f, i|
       next unless head(f) == "function"
       next unless calls.fetch(f) { calls[f] = calls_module_function?(f, fns) }
+      next if imported && imported[unq(f[1])]
       over = budget && total > budget
       over = false if $inline_policy   # the policy's hard limit (--policy-max-growth) replaces the budget
       if over && $inline_tiny <= 0
@@ -1386,7 +1421,7 @@ def inline_pass(forms, max_depth, report)
       end
       ehty = f.find { |x| head(x) == "eh-types" }
       own_refused = {}
-      st = { fn: f, next: ids.fetch(f) { ids[f] = max_id(f) } + 1, k: counter[:k], hoist: [], inlined: 0, caller_size: $inline_max_caller > 0 ? fn_cost(f) : 0, refused: own_refused, rc: reasons,
+      st = { fn: f, next: ids.fetch(f) { ids[f] = max_id(f) } + 1, k: counter[:k], hoist: [], inlined: 0, caller_size: $inline_max_caller > 0 || $inline_big_caller > 0 ? fn_cost(f) : 0, refused: own_refused, rc: reasons,
              ic: infos, attrs: attrs, attr_from: [], over: over, cap: cap, section: section_of(f), deps: [], grown: 0,
              cost_grown: 0, refs: Hash.new(0),
              ratio: total.to_f / $inline_total0, rnd: rnd, pord: {},
@@ -1480,6 +1515,8 @@ def inline_pass(forms, max_depth, report)
     break if round == 0
   end
   end
+  end
+  $inline_local_only = false
   forms.concat(extra)
   forms = drop_dead_once(forms, ref_cache) if $device_module
   if report
@@ -4072,6 +4109,7 @@ def main(argv)
   unswitch = false
   runtime_unroll = false
   prune = nil
+  drop = nil
   jobs = default_jobs
   file = nil
   argv.each do |a|
@@ -4104,6 +4142,9 @@ def main(argv)
       $inline_cost = a[7..-1] == "nodes" ? :nodes : :weighted
     elsif a.start_with?("--max-caller=")
       $inline_max_caller = a[13..].to_i
+    elsif a.start_with?("--big-caller=")
+      $inline_big_caller = a[13..].to_i
+
     elsif a == "--device-module"
       $device_module = true
     elsif a.start_with?("--max-growth=")
@@ -4152,6 +4193,13 @@ def main(argv)
       prune = read_text(a[15..-1]).split("\n").reject { |l| l.empty? }
     elsif a == "--no-prune"
       prune = false
+    elsif a.start_with?("--drop-imported=")
+      # a file of function names, one a line: the copies that -flto=thin gave this unit of functions another unit defines
+      # (scripts/pathb-lto-thin.rb). They are here for the inliner; after it they go, and a call that stayed is a call of
+      # the other unit's definition, as it was before the import.
+      drop = {}
+      read_text(a[16..-1]).split("\n").each { |l| drop[l] = true unless l.empty? }
+      $inline_imported = drop
     elsif a == "-" || !a.start_with?("--")
       file = a
     else
@@ -4160,7 +4208,7 @@ def main(argv)
     end
   end
   $sroa_debug = report
-  unless inline || sroa || forward || strip_eh || strip_leaf || shrink_eh || prune || hoist || unswitch || runtime_unroll
+  unless inline || sroa || forward || strip_eh || strip_leaf || shrink_eh || prune || hoist || unswitch || runtime_unroll || drop
     $stderr.write("pathb-ir-opt: no pass selected (--prune-unreachable=S, --strip-eh, --inline, --sroa, --forward)\n")
     return 1
   end
@@ -4177,6 +4225,7 @@ def main(argv)
     forms = strip_eh_pass(forms, report) if strip_eh
     forms = strip_leaf_eh_pass(forms, report) if strip_leaf
     forms = inline_pass(forms, max_depth, report) if inline
+    forms = forms.reject { |f| head(f) == "function" && drop[unq(f[1])] } if drop
     # the callees that the inliner copied into every caller are not reached any more: the passes below would analyse them
     # for nothing (they are more than half of a link-time module's functions). The pruning after them still runs.
     forms = prune_pass(forms, prune, false) if prune && inline
