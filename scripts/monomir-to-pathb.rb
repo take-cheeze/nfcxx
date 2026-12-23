@@ -417,15 +417,20 @@ def emit_iterator_step(call, dest, switch, body, locals, types, paths, stmts, re
 end
 
 def parse_fn_header(header)
-  header = header.strip
-  m = header.match(/^(\S+?)\s*\((.*)\)\s*:\s*(.+)$/)
-  name = pb_sym(m[1])
-  name = "main" if name == "main#"
-  name = "panic_impl" if name == "panic_impl#" || name.start_with?("panic_impl#")
-  params_str = m[2]
-  ret = m[3].strip
-  ret = ret.sub(/\s*=.*$/, "").strip
-  [name, params_str, ret]
+  # (a header is parsed three times a build, and is the same header at the next build: the session's memo keeps the
+  # parts, and each caller gets strings of its own)
+  parts = memo_fetch(:fn_header, header) do
+    header = header.strip
+    m = header.match(/^(\S+?)\s*\((.*)\)\s*:\s*(.+)$/)
+    name = pb_sym(m[1])
+    name = "main" if name == "main#"
+    name = "panic_impl" if name == "panic_impl#" || name.start_with?("panic_impl#")
+    params_str = m[2]
+    ret = m[3].strip
+    ret = ret.sub(/\s*=.*$/, "").strip
+    [name, params_str, ret]
+  end
+  parts.map(&:dup)
 end
 
 # The linkage attribute of a definition: weak without --linkage (the dump repeats functions of mrustc's gcc-built objects,
@@ -4382,6 +4387,76 @@ def foreign_static_names(src, statics_types)
   memo_scan(src, MONOMIR_RE_FOREIGN).flatten.uniq.reject { |n| statics_types[n] }
 end
 
+# The IR lines of a static (the pieces of its initializer, then the global), and the array types that writing them
+# notes. They depend on the static's record and the types alone, so the session's memo keeps them by both
+# (types_key: the dump's type records, or nil when a type is another crate's or the linkage is given).
+def static_ir_lines(st, types, types_key)
+  return static_ir_lines_plain(st, types) unless types_key
+
+  memo_fetch(:static_lines, [types_key, st[:name], st[:type], st[:init]]) { static_ir_lines_plain(st, types) }
+end
+
+def static_ir_lines_plain(st, types)
+  noted = $array_types
+  $array_types = {}
+  lines = []
+  sname = pb_sym(st[:name])
+  ty = st[:type]
+  size, align = type_size_align(ty, types)
+  align = 1 if align == 0
+  size = 0 if size < 0
+  pathb_ty = rust_type_to_pathb(ty, types)
+  init = st[:init]
+  base = init[/^"(.*)"\{/m, 1]
+  base = "" if base.nil?
+  base_bytes = unescape_mir(base)
+  base_bytes += [0] * (size - base_bytes.size) if base_bytes.size < size
+  relocs = []
+  init.scan(/@(\d+)\+(\d+)\s*=\s*("(?:\\.|[^"\\])*"|[^,}]+)/) do |off, len, target|
+    relocs << [off.to_i, len.to_i, target.strip]
+  end
+  # covered ranges by relocations
+  covered = Array.new(size, false)
+  relocs.each do |off, len, target|
+    (off...(off+len)).each { |i| covered[i] = true if i < size }
+  end
+  items = []
+  # bytes segments for uncovered ranges (split into <=8-byte chunks)
+  i = 0
+  while i < size
+    if covered[i]
+      i += 1; next
+    end
+    j = i
+    while j < size && !covered[j] && (j - i) < 8
+      j += 1
+    end
+    seglen = j - i
+    segbytes = base_bytes[i, seglen] || []
+    segenc = encode_pb_str(segbytes)
+    segname = "#{sname}_bytes#{i}"
+    lines << "(data #{segname.inspect} (array #{seglen} (const char)) (string \"#{segenc}\"))"
+    items << "(bytes #{i} #{seglen} @\"#{segname}\")"
+    i = j
+  end
+  relocs.each do |off, len, target|
+    if target.start_with?('"')
+      tname = target.gsub(/^"|"$/, '')
+      str_data = "#{sname}_str#{off}"
+      tb = unescape_mir(tname)
+      lines << "(data #{str_data.inspect} (array #{tb.size + 1} (const char)) (string \"#{encode_pb_str(tb)}\"))"
+      items << "(addr #{off} (ptr (const char)) @\"#{str_data}\" 0)"
+    else
+      items << "(addr #{off} (ptr (const char)) &\"#{pb_sym(target)}\" 0)"
+    end
+  end
+  lines << "(global #{sname.inspect} #{pathb_ty} #{size} #{align} #{linkage_attr(sname)} (init #{items.join(' ')}))"
+  arrays = $array_types.keys
+  [lines, arrays]
+ensure
+  $array_types = noted
+end
+
 def monomir_learn(src)
   MonomirMemo.learn(src) do
     [MONOMIR_RE_FN_PATH, MONOMIR_RE_FN_EXTERN, MONOMIR_RE_FN_LINE, MONOMIR_RE_FN_SIG].each { |re| memo_scan(src, re) }
@@ -4400,6 +4475,13 @@ def monomir_learn(src)
     end
     $fat_types = {}
     note_fat_types(src, types, records)
+    if own
+      memo_scan(src, MONOMIR_RE_STATIC).each do |name, ty, init|
+        static_ir_lines({name: name.strip, type: ty.strip, init: init.strip}, types, records)
+      end
+    end
+    memo_scan(src, MONOMIR_RE_FN_BODY).each { |header, _| parse_fn_header(header.strip) }
+    memo_scan(src, MONOMIR_RE_FN_EXTERN).each { |header, _| parse_fn_header(header.strip) }
   end
 end
 
@@ -4550,60 +4632,13 @@ $fat_types.each_key do |ft|
 end
 
 static_lines = {}   # a static's name => [the index of its first line, the count]: the assembly cache takes them out again
+statics_key = foreign.empty? && !$borrow && !$linkage ? memo_scan(src, MONOMIR_RE_TYPE) : nil
 statics.each do |st|
   sname = pb_sym(st[:name])
-  static_lines[sname] = [lines.size, 0]
-  ty = st[:type]
-  size, align = type_size_align(ty, types)
-  align = 1 if align == 0
-  size = 0 if size < 0
-  pathb_ty = rust_type_to_pathb(ty, types)
-  init = st[:init]
-  base = init[/^"(.*)"\{/m, 1]
-  base = "" if base.nil?
-  base_bytes = unescape_mir(base)
-  base_bytes += [0] * (size - base_bytes.size) if base_bytes.size < size
-  relocs = []
-  init.scan(/@(\d+)\+(\d+)\s*=\s*("(?:\\.|[^"\\])*"|[^,}]+)/) do |off, len, target|
-    relocs << [off.to_i, len.to_i, target.strip]
-  end
-  # covered ranges by relocations
-  covered = Array.new(size, false)
-  relocs.each do |off, len, target|
-    (off...(off+len)).each { |i| covered[i] = true if i < size }
-  end
-  items = []
-  # bytes segments for uncovered ranges (split into <=8-byte chunks)
-  i = 0
-  while i < size
-    if covered[i]
-      i += 1; next
-    end
-    j = i
-    while j < size && !covered[j] && (j - i) < 8
-      j += 1
-    end
-    seglen = j - i
-    segbytes = base_bytes[i, seglen] || []
-    segenc = encode_pb_str(segbytes)
-    segname = "#{sname}_bytes#{i}"
-    lines << "(data #{segname.inspect} (array #{seglen} (const char)) (string \"#{segenc}\"))"
-    items << "(bytes #{i} #{seglen} @\"#{segname}\")"
-    i = j
-  end
-  relocs.each do |off, len, target|
-    if target.start_with?('"')
-      tname = target.gsub(/^"|"$/, '')
-      str_data = "#{sname}_str#{off}"
-      tb = unescape_mir(tname)
-      lines << "(data #{str_data.inspect} (array #{tb.size + 1} (const char)) (string \"#{encode_pb_str(tb)}\"))"
-      items << "(addr #{off} (ptr (const char)) @\"#{str_data}\" 0)"
-    else
-      items << "(addr #{off} (ptr (const char)) &\"#{pb_sym(target)}\" 0)"
-    end
-  end
-  lines << "(global #{sname.inspect} #{pathb_ty} #{size} #{align} #{linkage_attr(sname)} (init #{items.join(' ')}))"
-  static_lines[sname][1] = lines.size - static_lines[sname][0]
+  added, arrays = static_ir_lines(st, types, statics_key)
+  static_lines[sname] = [lines.size, added.size]
+  lines.concat(added)
+  arrays.each { |ty| $array_types[ty] = true }
 end
 
 # --borrow: the drop glue of the program's enums, which is compiler-generated and switches on the

@@ -257,10 +257,14 @@ class MonomirAsmCache
   # An entry that is whole (its checksum) and whose listed functions, if any, still have their keys.
   def entry?(key)
     path = File.join(@dir, key)
-    return false unless File.file?(path)
+    # (in a session the worker has read and checked the entries of the last build: $nfcxx_asm_entries)
+    body = $nfcxx_asm_entries && $nfcxx_asm_entries[path]
+    unless body
+      return false unless File.file?(path)
 
-    checksum, body = File.binread(path).split("\n", 2)
-    return false unless body && checksum == Digest::SHA256.hexdigest(body)
+      checksum, body = File.binread(path).split("\n", 2)
+      return false unless body && checksum == Digest::SHA256.hexdigest(body)
+    end
 
     deps = body[0, body.index("\n") || 0]
     return false unless deps.start_with?("deps")

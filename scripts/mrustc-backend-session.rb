@@ -42,9 +42,39 @@ if MEMO_DIR
   extend PathbReadMemo
 end
 
-def memo_learn(mir_text)
+# The assembly cache's entries of the last build, read and checked once here: a path => the entry's text after its
+# checksum line. The next build's translator and SSA step take an entry from this and open no file for it.
+$nfcxx_asm_entries = nil
+def learn_asm_entries(keys_text)
+  lines = keys_text.to_s.lines(chomp: true)
+  dir = lines.shift
+  return if dir.to_s.empty?
+
+  known = $nfcxx_asm_entries || {}
+  entries = {}
+  lines.each do |line|
+    state, key, = line.split(" ", 3)
+    next if state == "S" || key.to_s.empty?
+
+    path = File.join(dir, key)
+    body = known[path]
+    unless body
+      next unless File.file?(path)
+
+      checksum, body = File.binread(path).split("\n", 2)
+      next unless body && checksum == Digest::SHA256.hexdigest(body)
+    end
+    entries[path] = body
+  end
+  $nfcxx_asm_entries = entries
+rescue SystemCallError
+  $nfcxx_asm_entries = nil
+end
+
+def memo_learn(mir_text, keys_text = nil)
   return unless MEMO_DIR
 
+  learn_asm_entries(keys_text) if keys_text
   monomir_learn(mir_text) if mir_text && MonomirMemo.active?
   read = File.join(MEMO_DIR, "read.ir")
   if PathbReadMemo.state && File.file?(read)
@@ -162,6 +192,9 @@ while (fields = read_request($stdin))
     started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     cpu = Process.times
     rc = run_forked(err_log) do
+      # The child ends with the build: for a dump of ordinary size nothing it allocates needs collecting, and a
+      # collection marks the whole inherited heap, the memo with it (NFCXX_SESSION_GC=1 keeps the collector on).
+      GC.disable if ENV["NFCXX_SESSION_GC"].to_s.empty? && (File.size?(mir_file) || 0) < 1_000_000
       ENV["MRUSTC_MONOMIR_VECTORIZE"] = vec
       ENV["MRUSTC_MONOMIR_BSF"] = BSF_SUPPORTED
       set_or_delete_env("NFCXX_CACHE", cache_dir)
@@ -197,6 +230,7 @@ while (fields = read_request($stdin))
     end
     # (the dump is the driver's, which removes it once it has the answer)
     mir_text = MEMO_DIR && rc.zero? ? (File.read(mir_file) rescue nil) : nil
+    keys_text = MEMO_DIR && rc.zero? ? (File.read(File.join(File.dirname(mir_file), "asm-keys")) rescue nil) : nil
     unless cache_log.empty?
       ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round
       now = Process.times
@@ -204,7 +238,7 @@ while (fields = read_request($stdin))
       File.open(cache_log, "a") { |f| f.puts "mrustc-backend #{ms}ms cpu=#{used}ms" } rescue nil
     end
     puts rc
-    memo_learn(mir_text) if rc.zero?
+    memo_learn(mir_text, keys_text) if rc.zero?
   else
     puts 2
   end

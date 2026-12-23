@@ -648,3 +648,29 @@ module whole, `ld -r` 3 ms; the translator 145 to 177 ms against 196 to 205 ms; 
 the parts' writing (the largest piece now, in Ruby, with 27 ms of loading), the SSA step and assembler about 150 ms, the
 first hashing of the toolchain's files for the cache 52 ms, the frontend 47 ms and the link 42 ms.
 
+## The translator after that
+
+A profile of the translator alone inside a session edit (a leaf function of `speed.rs`): a third of its samples were the
+collector, 9% the statics' lines (written and then taken out again for the restored statics), 12% the reading and
+checking of 66 cache entries, and 5% the three parses of each function header.
+
+- The collector is off in the session's backend child for a dump under 1 MB (`NFCXX_SESSION_GC=1` keeps it on). The
+  child ends with the build, and each collection marked the whole inherited heap, the memo with it. Before the memo the
+  same switch gave nothing (the time went to page faults); with it, three alternated runs of nine edits gave backend
+  medians of 60, 59 and 54 ms against 78, 59 and 75 ms.
+- A static's IR lines and the array types that writing them notes are kept by the type records and the static's record
+  (`static_ir_lines`), and a parsed function header by its text (`parse_fn_header`), each caller getting strings of
+  its own.
+- The worker reads and checks the assembly cache's entries of the last build when it learns (`$nfcxx_asm_entries`),
+  and the next build's translator and SSA step take an entry from that and open no file for it. This one did not
+  show in the medians (59 to 61 ms before and after).
+
+The translator's own time in a session edit, eleven edits: 17 to 28 ms (it was about 67 ms before the memo). The backend
+worker: medians of 58 to 60 ms against 69 and 82 ms before these three. `run-monomir.sh --session` passes with the
+memo's checks on, and `run-parts.sh` still finds the IR byte for byte the single process's.
+
+Not done, and why: a first build's translator is now 145 to 177 ms of which about 27 ms is Ruby loading the scripts,
+the prologue and module passes run in one process, and the lowering is already spread over four; the profile there is
+flat (regular expression scans 15% in a dozen places, the collector 20%, which turning off did not help outside the
+session).
+
