@@ -2005,6 +2005,19 @@ struct Parser {
           int at = t.line;
           next();
           if (eat(".")) {
+            if ((is_kw("source") || is_kw("defer")) && peek_is("(")) {
+              // import.defer(x) loads as import(x) does (nothing is deferred); import.source(x) has no source to give
+              bool source = is_kw("source");
+              next();
+              next();
+              bool save = no_in;
+              no_in = false;
+              std::vector<Node*> args;
+              args.push_back(assign());
+              no_in = save;
+              expect(")");
+              return helper_call(source ? "dynImportSource" : "dynImport", args, 2);
+            }
             if (!is_kw("meta")) unexpected();
             if (!module) fail("Cannot use 'import.meta' outside a module");
             next();

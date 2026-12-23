@@ -101,6 +101,23 @@ void StrText::join() const {
   left = right = nullptr;
 }
 
+// The name of a function defined under K: the key, a symbol's description in brackets, PREFIX ("get ") before it.
+Str* StateImpl::key_name(const Key& k, const char* prefix) {
+  std::u16string out;
+  if (prefix) out = utf8_to_utf16(prefix);
+  if (k.is_index) {
+    out += num_to_str(k.index)->s.get();
+  } else if (k.atom->gk == G_SYM) {
+    Symbol* y = static_cast<Symbol*>(k.atom);
+    out += u'[';
+    if (y->desc) out += y->desc->s.get();
+    out += u']';
+  } else {
+    out += static_cast<Str*>(k.atom)->s.get();
+  }
+  return new_str(out);
+}
+
 Str* StateImpl::new_rope(Str* a, Str* b) {
   Str* r = new Str;
   r->s.left = a;
@@ -185,6 +202,8 @@ Function* StateImpl::new_closure(FuncProto* p) {
   f->code = p;
   f->length = p->length;
   f->name = p->name;
+  if (p->is_generator) f->proto = p->is_async ? async_generator_function_proto : generator_function_proto;
+  else if (p->is_async) f->proto = async_function_proto;
   return f;
 }
 
@@ -1321,8 +1340,9 @@ std::string StateImpl::inspect(Value v, int depth) {
     return f->name && !f->name->s.empty() ? "[Function: " + utf16_to_utf8(f->name->s) + "]" : "[Function (anonymous)]";
   }
   if (o->cls == C_ERROR) {
-    Value st = get_data(o, a_stack);
-    if (st.t == T_STR) return utf16_to_utf8(as_str(st)->s);
+    Prop* own = find_own(o, a_stack);  // a `stack` of its own if it was given one, else its trace (ERROR_STACK)
+    if (!own || (own->flags & P_ACCESSOR) || own->v.t != T_STR) own = find_own(o, sym_stack);
+    if (own && own->v.t == T_STR) return utf16_to_utf8(as_str(own->v)->s);
   }
   if (depth > 2) return o->cls == C_ARRAY ? "[Array]" : "[Object]";
   std::string r;
@@ -1602,7 +1622,7 @@ bool StateImpl::throw_error(const char* type, const char* fmt, ...) {
   vsnprintf(buf, sizeof buf, fmt, ap);
   va_end(ap);
   Object* e = new_error(error_proto_of(type), new_str_utf8(buf));
-  add_prop(e, a_stack, sv(new_str_utf8(std::string(type) + ": " + buf + stack_trace())), P_WRITABLE | P_CONFIG);
+  add_prop(e, sym_stack, sv(new_str_utf8(std::string(type) + ": " + buf + stack_trace())), 0);
   return throw_value(ov(e));
 }
 

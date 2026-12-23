@@ -474,6 +474,14 @@ struct StateImpl {
   std::vector<std::pair<std::string, Object*>> error_protos;  // "TypeError" -> TypeError.prototype
   Symbol *sym_iterator = nullptr, *sym_asyncIterator = nullptr, *sym_hasInstance = nullptr, *sym_toPrimitive = nullptr,
          *sym_toStringTag = nullptr, *sym_species = nullptr, *sym_isConcatSpreadable = nullptr, *sym_unscopables = nullptr;
+  Symbol* sym_stack = nullptr;  // ERROR_STACK: the private name an error's trace is kept under
+  // THROWER: %ThrowTypeError%, and the accessor made of it that every strict arguments object has as `callee`.
+  Function* thrower = nullptr;
+  Accessor* thrower_acc = nullptr;
+  Value array_values;  // Array.prototype.values, an arguments object's Symbol.iterator
+  Str *a_caller = nullptr, *a_arguments = nullptr;
+  // what generator, async and async generator functions inherit from (%GeneratorFunction.prototype% and the like)
+  Object *generator_function_proto = nullptr, *async_function_proto = nullptr, *async_generator_function_proto = nullptr;
   std::vector<std::pair<Str*, Symbol*>> sym_registry;  // Symbol.for
   Object *generator_proto = nullptr, *async_generator_proto = nullptr, *regexp_proto = nullptr;
   Symbol* sym_match = nullptr;
@@ -501,6 +509,7 @@ struct StateImpl {
   Object* new_object() { return new_object(object_proto); }
   Array* new_array(std::size_t n = 0);
   Str* new_rope(Str* a, Str* b);  // a + b, joined when read
+  Str* key_name(const Key& k, const char* prefix);
   std::unordered_map<std::u16string, RegexProg*> regex_cache;
   RegexProg* regex_cached(const std::u16string& pattern, const std::u16string& flags, std::string& err);
   void regex_cache_clear();

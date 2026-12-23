@@ -1,0 +1,22 @@
+11 Hello world SGVsbG8gd29ybGQ= 48656c6c6f20776f726c64
+222,173,190,239 +/8= -_8
+fbff 65,66 0
+{"read":4,"written":3} 65,66,67,0 {"read":6,"written":3} true
+SyntaxError
+SyntaxError
+no error
+SyntaxError
+SyntaxError
+TypeError
+TypeError
+TypeError
+SyntaxError 65,66,67,0
+false string RangeError: boom function function false true get stack | set stack
+  string
+mine stack string
+given
+TypeError
+TypeError
+TypeError
+TypeError
+-1  0

@@ -144,13 +144,35 @@ is a binary search.
 A `Value` is 16 bytes: a tag (undefined, null, boolean, a double, a string, a symbol, an object) and the payload. All numbers
 are doubles. Strings are UTF-16 (`length`, `charCodeAt` and indexing are exact); the host API converts to and from UTF-8.
 Property keys are interned strings (atoms) or symbols, compared by pointer; an object keeps its properties in creation order
-with an index once there are more than eight. Arrays keep dense elements (a hole is a marker value).
+with an index once there are more than eight. Arrays keep dense elements (a hole is a marker value). The concatenation
+of two strings of 128 units or more is kept as its two halves and joined when its text is first read (`ROPE`), so that
+appending in a loop does not copy the string each time.
 
-The collector is a precise mark-and-sweep that runs only at the evaluator's **safe point**, the top of its loop in the
-outermost `run()`, where every live value is on the value stack, in a frame, a global, a pinned value or what a
-`HostClass::trace` marks. Allocation never collects, so a native builds its result without rooting each piece, and a nested
+The collector is a precise mark-and-sweep that runs only at the evaluator's **safe points** in the outermost `run()`
+(a jump, and where a frame is entered or left: every loop and every call passes one), where every live value is on the
+value stack, in a frame, a global, a pinned value or what a `HostClass::trace` marks. Objects made and the bytes of
+strings made since the last collection make one due. Allocation never collects, so a native builds its result without rooting each piece, and a nested
 run (JavaScript called from C) does not collect. A host that keeps a value across a call that runs JavaScript pins it
 (`State::pin`, `Ref`). `NFCAST_JS_GC_STRESS=1` (`State::gc_stress`) collects at every safe point.
+
+## Speed
+
+A plain switch-dispatched interpreter, with these shortcuts (each named in the source by the tag given):
+
+- `PEEPHOLE`: the compiler merges a comparison with the jump after it, a store with the pop after it, and `i++` / `i--`
+  whose value is not used into one instruction each. Arithmetic, bitwise operators and comparisons on two numbers do not
+  leave the loop.
+- `FAST_GET`: a named property read walks ordinary objects' own data properties in the loop, and a store to an existing
+  own property is made in place; `GLOBAL_CACHE`: a global's instruction remembers where its property is.
+- `REGEX_CACHE`: one compiled program per pattern and flags, so a literal in a loop is compiled once; `FIRST_SET`: a
+  search skips the positions where the pattern cannot start; `PRISTINE`: for a RegExp object nobody has changed,
+  `match` and `replace` collect their matches in one native call.
+
+On 18 micro-benchmarks (calls, loops, properties, arrays, strings, JSON, regular expressions, typed arrays, `eval`) it is
+about 1.6 times slower than the quickjs-ng that rpg-maker-clone pins, as a geometric mean: level on method calls, JSON and
+float math, ahead on Map and Set, 2 to 5 times behind on array callbacks, regular expressions, `eval` and generators.
+Start-up (compiling the built-ins written in JavaScript) costs about 20 ms. Not there: inline caches keyed on an object's
+shape (objects have no shapes), and a collection inside a nested run.
 
 ## What is supported
 
@@ -167,8 +189,8 @@ run (JavaScript called from C) does not collect. A host that keeps a value acros
 - **Built-ins**: Object, Function (call, apply, bind, the `Function` constructor), Array, String, Number, Boolean, Symbol
   (the registry and the well-known symbols `iterator`, `asyncIterator`, `hasInstance`, `toPrimitive`, `toStringTag`,
   `species`, `dispose`, `asyncDispose`), Math, JSON, Map, Set (with the set-algebra methods), Promise, RegExp, Date,
-  ArrayBuffer (resizable too), SharedArrayBuffer (one thread: no Atomics), the typed arrays (BigInt64Array and
-  BigUint64Array too), DataView, Reflect, BigInt (a result past about two million bits is a RangeError),
+  ArrayBuffer (resizable too), SharedArrayBuffer and Atomics (one thread: `wait` never blocks and `waitAsync` is not
+  there), the typed arrays (BigInt64Array and BigUint64Array too; `Uint8Array` to and from base64 and hex), DataView, Reflect, BigInt (a result past about two million bits is a RangeError),
   DisposableStack / AsyncDisposableStack / SuppressedError, Proxy (every trap, with its invariants),
   Iterator and the iterator helpers, WeakMap / WeakSet / WeakRef / FinalizationRegistry (see below), the iteration protocol, Error and its subtypes (`cause`, `stack`, AggregateError), the URI functions, `parseInt`,
   `parseFloat`, `isNaN`, `isFinite`, `globalThis`, `console`, `queueMicrotask`.
@@ -178,8 +200,9 @@ run (JavaScript called from C) does not collect. A host that keeps a value acros
 Each of these is a `SyntaxError` naming it, or an absent global, not a silent difference:
 
 - In modules: import attributes are read and ignored (no JSON, text or bytes modules), and there is no `import defer`
-  or `import source`.
-- Atomics, Temporal, Intl, `String.prototype.normalize`.
+  or `import source` declaration. The calls parse: `import.defer(x)` loads as `import(x)` does, and `import.source(x)`
+  rejects (a JavaScript module has no source object).
+- Temporal, Intl, `Atomics.waitAsync`, `String.prototype.normalize`, `Math.sumPrecise`, `JSON.rawJSON`.
 - In regular expressions: the `v` flag, inline modifiers, duplicate group names. Unicode property escapes (`\p{...}`)
   are there only in a build with naraku's tables (below); `Bidi_Mirrored` and `Changes_When_NFKC_Casefolded` never.
 - Some early errors: the common ones are checked (redeclarations, strict-mode names and literals, parameter lists,
@@ -235,11 +258,12 @@ properties are ordinary ones.
 Regular expressions, typed arrays with the host's view of their bytes, promises with `async` / `await`, generators, Date
 and direct `eval` over the caller's scope (damage formulas read locals such as `a`, `b`, `v`) are in. Modules are in too. What is left:
 
-1. A build of `mruby-mvjs` against nfcast-js behind a switch, compared frame by frame with the QuickJS build. No MV or MZ
-   core script has been run on nfcast-js yet.
+1. rpg-maker-clone builds `mruby-mvjs` against nfcast-js behind a switch (`RPGMAKER_MVJS_ENGINE=nfcast`) and its gem
+   tests pass there; a game's core scripts compared frame by frame with the QuickJS build have not been run yet.
 
-For test262 what remains is a long tail (the `v` flag, Atomics, the newer import forms, typed-array corners); the
-14% of the suite that is Temporal and Intl is out of scope (QuickJS does not pass it either).
+For test262 what remains is a long tail (the `v` flag and inline modifiers, `Atomics.wait` with agents, the import
+declarations with a phase, other realms, typed-array corners); the 14% of the suite that is Temporal and Intl is out of
+scope (QuickJS does not pass it either).
 
 ## Tests
 
@@ -252,6 +276,7 @@ For test262 what remains is a long tail (the `v` flag, Atomics, the newer import
   errors, and the idioms of MV's `rpg_*.js` (`mv_style.js`). Each program runs twice: as is, and with a collection at every
   safe point;
 - runs `tests/nfcast-js/modules/main.mjs` as a module (a cycle, re-exports, a namespace, top-level `await`, `import()`),
+  `tests/nfcast-js/newer/after_reference.js` (built-ins that Node.js 22 does not have: its output was checked by hand)
   and, when naraku's tables are built in, `tests/nfcast-js/unicode/property_escapes.js`;
 - runs `host.cpp`: natives and their errors, values both ways, the host calling JavaScript and a native calling back, native
   superclasses, host objects, pinned values, promise jobs, buffers shared with the host, the limits.

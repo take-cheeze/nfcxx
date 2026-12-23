@@ -463,6 +463,51 @@ FN(number_toPrecision) {
   return NRes::ret(sv(I.new_str_utf8(buf)));
 }
 
+FN(number_toExponential) {
+  StateImpl& I = *S.I;
+  Value v;
+  TRY(this_prim(I, a, T_NUM, C_NUMBER, v, "Number"));
+  double fd = 0;
+  TRY(I.to_integer(a[0], fd));
+  if (v.n != v.n || std::isinf(v.n)) return NRes::ret(sv(I.num_to_str(v.n)));
+  if (fd < 0 || fd > 100) return S.error("RangeError", "toExponential() argument must be between 0 and 100");
+  double x = std::fabs(v.n);
+  int f = static_cast<int>(fd);
+  char buf[400];
+  if (a[0].is_undefined()) {  // as many digits as tell the number apart
+    for (f = 0; f < 17; f++) {
+      snprintf(buf, sizeof buf, "%.*e", f, x);
+      if (strtod(buf, nullptr) == x) break;
+    }
+  }
+  // The digits beyond the ones asked for decide the rounding, a half going up (printf rounds a half to even).
+  snprintf(buf, sizeof buf, "%.*e", f + 40, x);
+  std::string m = buf;
+  std::size_t epos = m.find('e');
+  int e = atoi(m.c_str() + epos + 1);
+  std::string digits;
+  for (std::size_t i = 0; i < epos; i++)
+    if (m[i] != '.') digits += m[i];
+  bool up = digits[f + 1] >= '5';
+  digits.resize(f + 1);
+  if (up) {
+    int i = f;
+    while (i >= 0 && digits[i] == '9') digits[i--] = '0';
+    if (i >= 0) {
+      digits[i]++;
+    } else {
+      digits.insert(digits.begin(), '1');
+      digits.pop_back();
+      e++;
+    }
+  }
+  std::string out = v.n < 0 ? "-" : "";
+  out += digits[0];
+  if (f > 0) out += "." + digits.substr(1);
+  snprintf(buf, sizeof buf, "e%c%d", e < 0 ? '-' : '+', std::abs(e));
+  return NRes::ret(sv(I.new_str_utf8(out + buf)));
+}
+
 // isInteger (0), isSafeInteger (1), isFinite (2), isNaN (3): no conversion of the argument.
 FN(number_is) {
   if (a[0].t != T_NUM) return NRes::ret(Value::boolean(false));
@@ -554,7 +599,7 @@ FN(symbol_toString) {
 // ---- Math ----
 
 enum MathFn { M_ABS, M_FLOOR, M_CEIL, M_ROUND, M_TRUNC, M_SIGN, M_SQRT, M_CBRT, M_SIN, M_COS, M_TAN, M_ASIN, M_ACOS, M_ATAN,
-              M_EXP, M_LOG, M_LOG2, M_LOG10, M_FROUND, M_CLZ32, M_EXPM1, M_LOG1P, M_SINH, M_COSH, M_TANH };
+              M_EXP, M_LOG, M_LOG2, M_LOG10, M_FROUND, M_CLZ32, M_EXPM1, M_LOG1P, M_SINH, M_COSH, M_TANH, M_ASINH, M_ACOSH, M_ATANH };
 
 FN(math_unary) {
   StateImpl& I = *S.I;
@@ -594,6 +639,9 @@ FN(math_unary) {
     case M_SINH: r = std::sinh(x); break;
     case M_COSH: r = std::cosh(x); break;
     case M_TANH: r = std::tanh(x); break;
+    case M_ASINH: r = std::asinh(x); break;
+    case M_ACOSH: r = std::acosh(x); break;
+    case M_ATANH: r = std::atanh(x); break;
     default: {
       std::int32_t n;
       TRY(I.to_int32(a[0], n));
@@ -1030,6 +1078,7 @@ void init_lib_text(StateImpl& I) {
   def(I.number_proto, "toLocaleString", number_toString, 0);
   def(I.number_proto, "toFixed", number_toFixed, 1);
   def(I.number_proto, "toPrecision", number_toPrecision, 1);
+  def(I.number_proto, "toExponential", number_toExponential, 1);
   def(I.number_proto, "valueOf", number_valueOf, 0);
   Value parse_float = ov(I.new_native("parseFloat", global_parseFloat, 1)), parse_int = ov(I.new_native("parseInt", global_parseInt, 2));
   I.set_data(number, "parseFloat", parse_float);
@@ -1063,7 +1112,7 @@ void init_lib_text(StateImpl& I) {
                {"sqrt", M_SQRT},   {"cbrt", M_CBRT},   {"sin", M_SIN},     {"cos", M_COS},       {"tan", M_TAN},       {"asin", M_ASIN},
                {"acos", M_ACOS},   {"atan", M_ATAN},   {"exp", M_EXP},     {"log", M_LOG},       {"log2", M_LOG2},     {"log10", M_LOG10},
                {"fround", M_FROUND}, {"clz32", M_CLZ32}, {"expm1", M_EXPM1}, {"log1p", M_LOG1P},   {"sinh", M_SINH},     {"cosh", M_COSH},
-               {"tanh", M_TANH}};
+               {"tanh", M_TANH},   {"asinh", M_ASINH}, {"acosh", M_ACOSH}, {"atanh", M_ATANH}};
   for (auto& u : unary) def(math, u.name, math_unary, 1, num(u.f));
   def(math, "max", math_minmax, 2);
   def(math, "min", math_minmax, 2, num(1));

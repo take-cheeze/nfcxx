@@ -1,0 +1,37 @@
+-0 1 -1 1.5 0 3 4 NaN 5 -2 2
+1 -1 -2147483648 -1 4294967295 -2147483648 1 0 1 2 2 0
+lt+ lt+ ge- ge- lt- ge- ge+
+9
+6,number,9,42,NaN,2
+25890 true 6;item7;item 25881 59 3001 0
+true 25890 25892 51780 25892 ITEM0;ITE
+400 true true xx1
+1,2,41,,1,20,41,,1,2,41,
+seven 19 undefined
+function 0 f object false
+true false true false true true 3 3
+1,again,1
+1,1,1 false
+2 false true 0 true 2 2
+a#b#c# a<1@1>b<2@3>c<3@6> a[bbac]c -a-a-a-
+["1","22"] null x|y|z 2 a
+aaa null
+true 2 false 0
+a\n2b x1y2z 1
+{"a":{"value":1,"writable":true,"enumerable":true,"configurable":true}} get,set,enumerable,configurable
+odd,1,3,5 | even,2,4
+0 -0 Infinity 0.881374 NaN 0.549306
+1.23e+5 0e+0 3e+1 -1.5e-7 1.4e+0 2.55e+2 NaN 1.0000e+21
+0 5 3 3 9 0 3 9,7,3,0
+0 44 0 5 5 4 4 0 5
+true false [object Atomics] add 3 0
+TypeError
+RangeError
+get a | set a | kk | [d] | get kk1
+get size | get [d] | get size | get flags
+1 1 1 1 0 2 2 1 1 1 anchor with [Symbol.replace] 0
+true 6,8 6 1,2
+GeneratorFunction AsyncFunction AsyncGeneratorFunction true [object GeneratorFunction] true
+3,6 true true undefined
+true function 12 0,1,length,callee
+TypeError true true 0 true

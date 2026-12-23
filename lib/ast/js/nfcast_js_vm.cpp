@@ -214,7 +214,12 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
     a->cls = C_ARGUMENTS;
     a->proto = object_proto;
     a->elems.assign(argv, argv + nargs);
+    a->props.reserve(3);
     add_prop(a, a_length, Value::number(nargs), P_WRITABLE | P_CONFIG);
+    add_prop(a, sym_iterator, array_values, P_WRITABLE | P_CONFIG);
+    // callee: the function in sloppy code, THROWER in strict code (and with a rest parameter)
+    if (p->strict || p->rest_slot >= 0) add_prop(a, a_callee, mk(T_OBJ, thrower_acc), P_ACCESSOR);
+    else add_prop(a, a_callee, ov(fn), P_WRITABLE | P_CONFIG);
     args_obj = ov(a);
   }
   if (p->rest_slot >= 0) {
@@ -1770,6 +1775,8 @@ reload:
         CHECK(to_key(sp[-2], k));
         Function* fn = static_cast<Function*>(as_obj(sp[-1]));
         if (in.b & 2) fn->home = target;
+        // an accessor is named "get k" / "set k"; a method with a computed key is named when the key is known
+        if (!fn->materialized && (in.a != 0 || !fn->name || fn->name->s.empty())) fn->name = key_name(k, in.a == 1 ? "get " : in.a == 2 ? "set " : nullptr);
         std::uint8_t fl = P_CONFIG | (in.b & 1 ? P_ENUM : 0);
         if (in.a == 0) {
           CHECK(define_own(target, k, sp[-1], fl | P_WRITABLE));
