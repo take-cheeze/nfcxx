@@ -703,6 +703,9 @@ elsif !passes.empty? && passes != "none" && passes != "off" && ENV["PATHB_IR"].t
     irpasses << "--big-caller=#{ENV.fetch("NFCXX_INLINE_BIG_CALLER", "6000")}" if passes.include?("inline")
     irpasses << "--shrink-eh-frames" if passes.include?("inline")
     irpasses << thin_drop if thin_drop
+    # a link's merged module: the growth budget is each unit's own (NFCXX_LTO_UNIT_BUDGETS=0: one for the module)
+    irpasses << "--unit-budgets=#{LTO[:ir]}.units" if LTO[:ir] && passes.include?("inline") && File.file?("#{LTO[:ir]}.units") &&
+                                                      ENV["NFCXX_LTO_UNIT_BUDGETS"] != "0"
     # csky: code is what a microcontroller is short of; the inliner's usual limits grow the engine's C++ by a sixth
     irpasses << "--max-callee=40" << "--max-growth=1.0" if passes.include?("inline") && csky == 1
     # ... or NFCXX_CSKY_INLINE's options instead (a later option wins): a unit built for speed rather than size

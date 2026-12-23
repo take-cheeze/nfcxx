@@ -25,6 +25,8 @@
 # an (abi-type) of its own differs from a merged unit's of the same name; it needs a rename and has an inline asm block (the
 # template may spell the name), or the name belongs to an alias or an x87 thunk.
 
+require_relative "pathb-lto-constparam"
+
 module PathbLtoMerge
   module_function
 
@@ -317,16 +319,32 @@ module PathbLtoMerge
             text = text.sub(f.name) { u.renames[f.name] }
           end
         end
-        out << text
-        out << "\n" unless text.end_with?("\n")
+        out << (text.end_with?("\n") ? text : "#{text}\n")
       end
     end
+    PathbLtoConstParam.run(out)
     [out.join, nil, internalized]
+  end
+
+  def unit_lines(joined)
+    seen = {}
+    out = +""
+    joined.each do |u|
+      u.forms.each do |f|
+        next unless f.head == "function"
+        name = (u.renames[f.name] || f.name)[1...-1]
+        next if seen[name]
+        seen[name] = true
+        out << "#{u.index}\t#{name}\n"
+      end
+    end
+    out
   end
 
   def main(argv)
     out = nil
     named_file = nil
+    units_file = nil
     files = []
     args = argv.dup
     until args.empty?
@@ -335,6 +353,7 @@ module PathbLtoMerge
       when "-o" then out = args.shift
       when "--report" then nil
       when /\A--internalize=/ then named_file = a.delete_prefix("--internalize=")
+      when /\A--units=/ then units_file = a.delete_prefix("--units=")
       when /\A-/ then (warn("pathb-lto-merge: unknown option #{a}"); return 2)
       else files << a
       end
@@ -369,6 +388,9 @@ module PathbLtoMerge
     return 3 unless text
     puts "internal #{count}" if named
     File.binwrite(out, text)
+    # --units=FILE: the unit each function came from ("UNIT<tab>NAME", the name as the merged module has it), for the
+    # inliner's budgets (scripts/pathb-ir-opt.rb --unit-budgets). The first unit that has a COMDAT function owns it.
+    File.binwrite(units_file, unit_lines(joined)) if units_file
     0
   end
 end

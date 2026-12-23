@@ -235,7 +235,10 @@ $inline_max_caller = 0
 # `fib` runs a fifth faster with nothing inlined into it, SQLite's workload 7% (docs/notes/pathb-lto.md, "Large callers").
 $inline_big_caller = 0
 $inline_imported = nil     # --drop-imported: the names of the copies of other units' functions (-flto=thin)
-$inline_local_only = false # with it: the inliner's first phase, which leaves the calls of those copies
+# --unit-budgets=FILE: the module is several units merged at link time, and FILE says which one each function came from
+# ("UNIT<tab>NAME" a line, scripts/pathb-lto-merge.rb --units): the growth budget is then each unit's own
+$inline_unit_of = nil
+$inline_local_only = false # with either: the inliner's first phase, which takes only the calls inside a unit
 $inline_cost = :weighted
 $inline_tiers = [16, 40]   # --tiers=A,B: callee cost caps of the first rounds; the last round takes --max-callee (empty: one round set)
 $inline_tiny = 16   # --max-tiny: a callee this cheap is inlined even past --max-growth (0: none)
@@ -925,8 +928,8 @@ def expand_call(s, fns, st)
       return nil
     end
   end
-  if $inline_local_only && $inline_imported[cname]
-    st[:refused]["imported: after the unit's own calls"] = (st[:refused]["imported: after the unit's own calls"] || 0) + 1
+  if $inline_local_only && inline_unit(cname) != st[:unit]
+    st[:refused]["another unit's: after the unit's own calls"] = (st[:refused]["another unit's: after the unit's own calls"] || 0) + 1
     return nil
   end
   if !$inline_policy && $inline_big_caller > 0 && st[:caller_size] > $inline_big_caller && fn_cost(fn) > $inline_tiny &&
@@ -1344,6 +1347,12 @@ def inline_noop?(memo, f, cap, over, fns)
   memo[3].all? { |c, g, once| fns[c].equal?(g) && $inline_once[c] == once }
 end
 
+# The unit a function belongs to (--unit-budgets), or "" for the copy of another unit's (--drop-imported)
+def inline_unit(name)
+  return "" if $inline_imported && $inline_imported[name]
+  $inline_unit_of && $inline_unit_of[name] || "0"
+end
+
 def inline_pass(forms, max_depth, report)
   fns = {}
   forms.each { |f| fns[unq(f[1])] = f if head(f) == "function" }
@@ -1382,15 +1391,24 @@ def inline_pass(forms, max_depth, report)
   end
   # the budget bounds the size of the IR (every node), the callee cap weighs the code
   budget = $inline_max_growth > 0 ? total * $inline_max_growth : nil
+  # --unit-budgets: the size of each unit's functions, now and as it may become
+  unit_total = nil
+  unit_budget = {}
+  if $inline_unit_of && budget
+    unit_total = Hash.new(0)
+    forms.each { |f| unit_total[inline_unit(unq(f[1]))] += fn_count(f) if head(f) == "function" }
+    unit_total.each { |u, n| unit_budget[u] = n * $inline_max_growth }
+  end
   $inline_total0 = total
   $inline_declined = IdentityMap.new
   caps = $inline_policy ? [nil] : $inline_tiers.select { |c| c > 0 && ($inline_max_callee <= 0 || c < $inline_max_callee) } + [nil]
-  # --drop-imported: the unit's own calls first, every tier of them, then the calls of the imported copies with what is
-  # left of the budget. In one go the small imported functions went first and used the budget up: Lua's auxsort took
-  # twenty copies of lua_geti and lua_seti, and not its own sort_comp, which it has when the unit is compiled alone.
-  (imported ? [true, false] : [false]).each do |local_only|
+  # --drop-imported, --unit-budgets: each unit's own calls first, every tier of them, then the calls that cross units with
+  # what is left of the budget. In one go the small functions of other units went first and used the budget up: Lua's
+  # auxsort took twenty copies of lua_geti and lua_seti, and not its own sort_comp, which it has when compiled alone.
+  phased = !imported.nil? || !$inline_unit_of.nil?
+  (phased ? [true, false] : [false]).each do |local_only|
   $inline_local_only = local_only
-  if imported
+  if phased
     noop.clear
     $inline_declined = IdentityMap.new
   end
@@ -1404,7 +1422,9 @@ def inline_pass(forms, max_depth, report)
       next unless head(f) == "function"
       next unless calls.fetch(f) { calls[f] = calls_module_function?(f, fns) }
       next if imported && imported[unq(f[1])]
+      unit = phased ? inline_unit(unq(f[1])) : nil
       over = budget && total > budget
+      over = unit_total[unit] > unit_budget[unit] if unit_total
       over = false if $inline_policy   # the policy's hard limit (--policy-max-growth) replaces the budget
       if over && $inline_tiny <= 0
         refused["module over --max-growth"] = (refused["module over --max-growth"] || 0) + 1
@@ -1423,7 +1443,7 @@ def inline_pass(forms, max_depth, report)
       own_refused = {}
       st = { fn: f, next: ids.fetch(f) { ids[f] = max_id(f) } + 1, k: counter[:k], hoist: [], inlined: 0, caller_size: $inline_max_caller > 0 || $inline_big_caller > 0 ? fn_cost(f) : 0, refused: own_refused, rc: reasons,
              ic: infos, attrs: attrs, attr_from: [], over: over, cap: cap, section: section_of(f), deps: [], grown: 0,
-             cost_grown: 0, refs: Hash.new(0),
+             cost_grown: 0, refs: Hash.new(0), unit: unit,
              ratio: total.to_f / $inline_total0, rnd: rnd, pord: {},
              eh: { types: ehty ? ehty.drop(1) : [], pads: [], spec_pads: [], changed: false, need_slots: false,
                    filtered: f.any? { |x| head(x) == "eh-spec" },
@@ -1498,6 +1518,7 @@ def inline_pass(forms, max_depth, report)
         end
       end
       total += fn_count(forms[i]) - before - (st[:once_nodes] || 0)
+      unit_total[unit] += fn_count(forms[i]) - before - (st[:once_nodes] || 0) if unit_total
       fns[name] = forms[i]
       # the new form's largest id is the last one the copies took (its next visit would otherwise walk it for that)
       ids[forms[i]] = st[:next] - 1
@@ -4200,6 +4221,12 @@ def main(argv)
       drop = {}
       read_text(a[16..-1]).split("\n").each { |l| drop[l] = true unless l.empty? }
       $inline_imported = drop
+    elsif a.start_with?("--unit-budgets=")
+      $inline_unit_of = {}
+      read_text(a[15..-1]).split("\n").each do |l|
+        k = l.index("\t")
+        $inline_unit_of[l[(k + 1)..-1]] = l[0, k] if k
+      end
     elsif a == "-" || !a.start_with?("--")
       file = a
     else

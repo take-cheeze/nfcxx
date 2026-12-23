@@ -119,7 +119,12 @@ check() {
     tests/pathb-ir-opt/* | */inline.ir) compare "$1.c" "$2" --strip-leaf-eh --hoist-pure --shrink-eh-frames ;;   # (their cases, as written)
   esac
   case $2 in   # --big-caller with every caller over it: only the tiny callees and those that must be inlined are taken
-    tests/pathb-ir-opt/*) compare "$1.b" "$2" --inline --big-caller=1 ;;
+    tests/pathb-ir-opt/*) compare "$1.b" "$2" --inline --big-caller=1
+      # --unit-budgets and --drop-imported: the functions go to three units in turn, and every third is an imported copy
+      sed -n 's/^(function "\([^"]*\)".*/\1/p' "$2" | awk -v u="$work/$1.units" -v d="$work/$1.imp" '{ print (NR % 3) "\t" $0 > u; if (NR % 3 == 2) print > d }'
+      touch "$work/$1.units" "$work/$1.imp"
+      compare "$1.u" "$2" --prune-unused --inline --scope-facts --unit-budgets="$work/$1.units"
+      compare "$1.d" "$2" --prune-unused --inline --scope-facts --drop-imported="$work/$1.imp" ;;
   esac
   case $2 in
     tests/* | */forms.ir) ;;   # (forms.ir: functions with no params, which the inliner does not take)

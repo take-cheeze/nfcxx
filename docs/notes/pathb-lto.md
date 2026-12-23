@@ -106,7 +106,7 @@ A's function. `tests/lto/src/c1.c` and `c2.c` have that case (`outside`).
 
 ## Internal definitions
 
-In a program, a function or object of the merged module that nothing else in the link names does not need to be a symbol.
+A function or object of the merged module that nothing else in the link names does not need to be a symbol.
 `pathb-lto-merge.rb --internalize=FILE` marks such a definition `(static)`, strong or COMDAT, and the passes then treat it
 as any internal one: dropped once every call of it is inlined, and inlined whatever its size when it has one call
 (`find_called_once` of `scripts/pathb-ir-opt.rb`).
@@ -114,12 +114,15 @@ as any internal one: dropped once every call of it is inlined, and inlined whate
 FILE lists the names that must stay: every symbol, defined or undefined, of every other file the linker read (`nm -g` of the
 objects and archives, `nm -D` of the shared libraries; the members that joined the module are left out). Defined counts as
 much as undefined: a program that defines `malloc` or `operator new` replaces the library's, and the library's own calls
-must still reach it. `main` stays because the start file refers to it.
+must still reach it. `main` stays because the start file refers to it. And every dynamic symbol of the output of the trial
+link (the one with a map): the linker itself says what `-shared`, `-rdynamic`, a version script or a dynamic list exports.
+So a shared library keeps its interface, and what its version script makes local can be internal.
 
 Nothing is made internal
 
-- with `-shared`, `-r`, `-rdynamic`, or any link option outside a list of options known not to export or name symbols
-  (`PLAIN*` in `scripts/pathb-lto.rb`: a `-Wl,--wrap=`, `-u`, a linker script or a version script turns the step off);
+- with `-r`, or any link option outside a list of options known to name no symbols, or only exported ones (`PLAIN*` and
+  `EXPORT_WL` in `scripts/pathb-lto.rb`: a `-Wl,--wrap=`, `--defsym`, `-u` or a linker script turns the step off; an option
+  whose value was a path, `-Wl,--dynamic-list=DIR/FILE`, was once let through unread, and the listed functions were lost);
 - for a `(weak attr)` definition (another file may override it), an alias and its target, a function with an x87 entry
   thunk, and a `(used)` or `(section ...)` definition;
 - when a merged unit has an inline asm block, whose template may spell a name;
@@ -211,6 +214,32 @@ on macOS (the weak attribute is what ld64 merges by).
 `tests/multi-tu` (`main.cpp a.cpp b.cpp c.cpp`), gcc backend: `.text` 182,792 B plain, 180,976 B with `-flto`;
 `tests/multi-tu/run.sh` passes with `NFCXX_LTO=1 NFCXX_BACKEND=gcc`.
 
+## The cache of the merged module (`NFCXX_LTO_CACHE=DIR`)
+
+Three things are kept, each under the hash of all it is made from (the code options, the tools, the environment variables
+that change code):
+
+- the object of the whole module, by the module's text: a link whose inputs did not change;
+- each part's facts for the nothrow exchange, by the part's IR;
+- each part's object, by its IR and by the names in it that the exchange found cannot throw.
+
+The merge and the IR passes run again after any change; the parts whose IR comes out the same are not compiled again. A
+link from the cache gives the same binary as one without it (compared on Lua). The directory is never cleaned.
+
+| link | empty cache | nothing changed | one unit changed |
+| --- | ---: | ---: | ---: |
+| Lua | 6.7 s | 1.0 s | 3.5 s (11 of 12 parts from the cache) |
+| SQLite and its shell | 31 s | 2.2 s | 18 s (8 of 12 parts) |
+
+The change was a constant in a function of `lstrlib.c`, and a string in `shell.c`. A large unit's plain compile, which is cut
+into parts too, uses the cache when the variable is set.
+
+## A link that fails
+
+When the trial link fails, an input that does not exist, or objects that do not link as they are, end the step at once: the
+real link reports the reason. (A link of SQLite with a misspelled object compiled for a minute before it said so.) With a
+slim object in the link only the missing input is looked for: a slim stub refers to names whose uses the compile may drop.
+
 ## Thin (`-flto=thin`)
 
 The merge makes one module of the program, so every link compiles all of it, and its inliner has one growth budget for all
@@ -225,7 +254,7 @@ of it. `-flto=thin` (`NFCXX_LTO_MODE=thin`, set by the drivers) keeps the units 
 2. A definition that neither the rest of the link nor another unit names becomes internal to its unit (the same list of
    names as the merge's "Internal definitions").
 3. Each unit is compiled by itself, `pathb-cc.rb --lto-ir=UNIT`, the compiles side by side. The inliner
-   (`pathb-ir-opt.rb --drop-imported`) first does the unit's own calls, every tier of them, and then the calls of the
+   (`--drop-imported`, in both forms of the pass) first does the unit's own calls, every tier of them, and then the calls of the
    imported copies with what is left of the unit's growth budget; the copies do not count as the unit's size, and nothing
    is inlined into them. After the inliner the copy of a strong definition goes: a call that stayed is a call of the other
    unit's function, as before the import. (In one phase the small imported functions went first and used the budget up:
@@ -280,11 +309,46 @@ With the rule in every build, what the link itself gives on these two programs (
 | SQLite `.text` | 2,400,107 B | 2,325,931 B (-3.1%) | 2,392,187 B (-0.3%) |
 | SQLite workload | 1,590 ms | 1,565 ms (-2%) | 1,575 ms (-1%) |
 
+The `-flto` column is from before the unit budgets of the next section.
+
 So on these two programs the link now gives smaller code for SQLite (the definitions made internal) and no speed that
 repeats: the -10% and -15% of the table in "Lua and SQLite" below were the large callers, which the plain build has now
-too. `table.sort` is still slower in the merged module, for the reason given there (the module's one budget); thin, with
+too. `table.sort` was still slower in the merged module, for the reason given there (the module's one budget); thin, with
 a budget for each unit and the unit's own calls first, is as fast as the plain build. Thin's Lua is a tenth larger: its
 units take copies of the small interface functions they call, which the plain build calls.
+
+### A budget for each unit in the merged module
+
+The merged module now does what thin does. `pathb-lto-merge.rb --units=FILE` writes which unit each function came from, and
+the inliner (`--unit-budgets=FILE`) gives each unit the growth budget of its own functions and does the calls inside a unit
+first, every tier, then those between units. `NFCXX_LTO_UNIT_BUDGETS=0` goes back to the module's one budget. This was tried
+before the rule for large callers and was slower then. Now (one session, best of three to five; the machine was noisier than for the
+table above, so compare inside a row):
+
+| | plain | one budget | unit budgets | thin |
+| --- | ---: | ---: | ---: | ---: |
+| Lua link | | 8.0 s | 7.4 s | 7.0 s |
+| Lua `.text` | 498,757 B | 505,100 B | 527,474 B | 549,526 B |
+| Lua `table.sort` | 2,250 ms | 2,632 ms | 2,196 ms | 2,143 ms |
+| Lua `fib(34)` | 2,045 ms | 2,090 ms | 2,185 ms | 2,110 ms |
+| Lua hash table | 1,578 ms | 1,632 ms | 1,715 ms | 1,630 ms |
+| Lua `string.format`, `gmatch`, `gsub` | 613 ms | 615 ms | 628 ms | 565 ms |
+| Lua Mandelbrot in floats | 5,436 ms | 5,578 ms | 5,771 ms | 5,478 ms |
+
+The sort's loss is gone, for 4% more code than with one budget; the other rows are 2 to 5% slower than with one budget, which
+is about what the runs vary by here. SQLite: 2,340,659 B against 2,325,931 B, the workload the same.
+
+## Constant parameters
+
+`scripts/pathb-lto-constparam.rb`, at the end of the merge and of thin's import step: an internal function whose name stands
+nowhere but in direct calls is called from nowhere else. Where all of them pass the same constant for a parameter, the store of
+the parameter into its slot at the entry stores the constant, and the back end folds the rest. The signature and the calls
+stay. A function whose address is taken, that is `(used)`, variadic or in a module with an inline asm block is left alone.
+`NFCXX_LTO_CONST_PARAMS=0` turns it off.
+
+Lua has 25 such parameters and SQLite 32. The code is hardly smaller (984 B of Lua's, about 1,000 B of SQLite's), but Lua's
+`table.sort` runs 7% faster, in each of two sessions. The likely reason is `lua_geti`, which the sort calls for each element
+and to which every call in the program passes the stack index 1. `fib` and the SQLite workload do not change beyond the noise.
 
 ## Debug lines of inlined code
 
@@ -319,16 +383,10 @@ is the same with and without `-g` (`tests/pathb-debug/run.sh`), and `tests/profi
 - **`-shared`.** A Path B link of a shared object merges its objects like a program's. A call of an exported function from
   another unit of the library may then be inlined, so a definition that interposes it at load time does not reach that
   call: what the inliner already does inside one unit.
-- The inliner's caps (`--max-growth`, `docs/notes/pathb-ir-passes.md`) are per module, so a merged module shares one budget
-  (`-flto=thin` gives each unit its own). A budget for each unit inside the merged module was tried and taken out: it
-  inlined more everywhere and was slower on Lua, before the rule of "Large callers" existed; it has not been tried since.
-- **Whole-program passes.** Nothing removes a parameter every caller passes the same constant for, a result no caller
-  reads, an object that is only written, or the virtual call of a class with one implementation. The merged module has
-  what these need; no pass does them.
-- **A cache for the merged module's parts.** `NFCXX_LTO_CACHE` is thin's. A part of a merged module changes with any
-  inlining decision of the module, so its parts would need the same kind of key.
-- **Thin on other back ends and shared objects.** Thin runs where the merge runs. It does not read `-fvisibility` or a
-  version script either: with a linker option it does not know, nothing is made internal, as for the merge.
+- **Whole-program passes.** Nothing removes a result no caller reads, an object that is only written, or the virtual call
+  of a class with one implementation.
+- **Thin on other back ends and shared objects.** Thin runs where the merge runs. With a linker option it does not
+  know, nothing is made internal, as for the merge.
 
 ## Slim objects (`-fno-fat-lto-objects`)
 

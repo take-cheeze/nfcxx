@@ -212,7 +212,7 @@ module PathbLtoThin
     k = m.unit.index
     map = {}
     m.exports.each_key { |n| map[n] = new_name(n, k) }
-    out = +m.unit.header.dup
+    out = [m.unit.header]
     m.unit.forms.each do |f|
       t = f.text
       t = PathbLtoMerge.internal_text(f) || t if m.internal[f.name] && m.defs[f.name].equal?(f)
@@ -223,8 +223,7 @@ module PathbLtoThin
           t = f.head == "function" ? t.sub("  (static)\n", "") : t.sub(" (static)", "")
         end
       end
-      out << t
-      out << "\n" unless t.end_with?("\n")
+      out << (t.end_with?("\n") ? t : "#{t}\n")
     end
     m.imports.each do |form, home|
       hk = home.unit.index
@@ -236,10 +235,10 @@ module PathbLtoThin
       next if t.nil?
       t = PathbLtoMerge.rename(t, hmap)
       t = t.sub(form.name) { hmap[form.name] } if hmap.key?(form.name) && (form.head == "data" || form.head == "global")
-      out << t
-      out << "\n" unless t.end_with?("\n")
+      out << (t.end_with?("\n") ? t : "#{t}\n")
     end
-    out
+    PathbLtoConstParam.run(out)
+    out.join
   end
 
   def main(argv)

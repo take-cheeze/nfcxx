@@ -28,5 +28,12 @@ for b in $backends; do
   fi
   "$tmp/t-$b"; got=$?
   if [ $got -eq 12 ]; then echo "ok   $b tinyxml2"; else echo "FAIL $b tinyxml2: want 12 got $got"; fail=1; fi
+  [ "$b" = pathb ] || continue
+  for m in -flto -flto=thin; do   # the library and the program as one link-time module, and thin (docs/notes/pathb-lto.md)
+    out=$(NFCXX_BACKEND=$b NFCXX_LTO_VERBOSE=1 "$root/nfcxx" $m -I"$src" "$root/tests/realworld/tinyxml2_main.cpp" "$src/tinyxml2.cpp" -o "$tmp/l-$b" 2>&1) &&
+      "$tmp/l-$b"; got=$?
+    if [ $got -eq 12 ] && [ "$(grep -c ': merged$\|: compiled with its imports$' <<<"$out")" = 2 ]; then echo "ok   $b tinyxml2 $m"
+    else echo "FAIL $b tinyxml2 $m: want 12 got $got"; tail -5 <<<"$out"; fail=1; fi
+  done
 done
 exit $fail

@@ -6,7 +6,7 @@
 #
 #   scripts/pathb-ir-flat.rb [--prune-unused] [--strip-leaf-eh] [--inline] [--hoist-pure] [--shrink-eh-frames] [--scope-facts]
 #                            [--max-depth=N] [--max-callee=N] [--max-caller=N] [--big-caller=N] [--max-growth=F] [--max-tiny=N] [--tiers=A,B]
-#                            [--nothrow-extern=NAME,NAME] [--report] [FILE.ir | -]
+#                            [--nothrow-extern=NAME,NAME] [--drop-imported=FILE] [--unit-budgets=FILE] [--report] [FILE.ir | -]
 #
 # Exit status 3: the module or an option needs a part of pathb-ir-opt.rb that is not here (dynamic exception specifications, device
 # modules, policies); nothing is written.
@@ -762,6 +762,9 @@ end
 # keep the facts of a rewritten function from the pieces that changed.
 class FlatInline < FlatPass
   attr_accessor :max_callee, :max_growth, :max_caller, :big_caller, :tiers, :tiny, :scope_facts, :max_depth
+  # --unit-budgets and --drop-imported: the number of a function's name -> its unit (1 more than the file's), -1 for a copy
+  # of another unit's function; nil without either. budgets: the growth budget is each unit's own.
+  attr_accessor :units, :budgets
 
   def initialize(ir)
     super(ir)
@@ -769,6 +772,10 @@ class FlatInline < FlatPass
     @max_growth = 2.0
     @max_caller = 0
     @big_caller = 0
+    @units = nil
+    @budgets = false
+    @unit = 0
+    @local_only = false
     @tiers = [16, 40]
     @tiny = 16
     @scope_facts = false
@@ -1288,6 +1295,8 @@ class FlatInline < FlatPass
     return false if h.section && h.section != @section
 
     return false if @max_caller > 0 && @caller_size + g.cost > @max_caller
+    # the first phase takes only the calls inside a unit (run)
+    return false if @local_only && (@units[g.sym] || 0) != @unit
     # --big-caller: a caller over it takes only tiny callees and those that must be inlined (pathb-ir-opt.rb, $inline_big_caller)
     return false if @big_caller > 0 && @caller_size > @big_caller && g.cost > @tiny && !h.always && !body_facts(g).asm
 
@@ -1952,10 +1961,32 @@ class FlatInline < FlatPass
       f.op.each { |a| low = a if a.is_a?(Integer) && a < low }
       f.top = low == -1 ? 0 : -low - 1
     end
+    units = @units
+    if units      # the copies of other units' functions are not this one's size
+      forms.each { |f| total -= f.count if f.sym && units[f.sym] == -1 }
+    end
     budget = @max_growth > 0 ? total * @max_growth : nil
+    sizes = nil   # --unit-budgets: each unit's functions, now and as they may become
+    limits = []
+    if units && @budgets && budget
+      sizes = []
+      forms.each do |f|
+        next unless f.sym
+
+        u = units[f.sym] || 0
+        sizes[u] = (sizes[u] || 0) + f.count if u >= 0
+      end
+      sizes.each { |n| limits << (n || 0) * @max_growth }
+    end
     inlined = 0
     caps = @tiers.select { |c| c > 0 && (@max_callee <= 0 || c < @max_callee) } + [nil]
-    caps.each do |cap|
+    # with units, the calls inside a unit first, then those that cross units (pathb-ir-opt.rb inline_pass says why)
+    steps = []
+    steps.concat(caps.map { |c| [true, c] }) if units
+    steps.concat(caps.map { |c| [false, c] })
+    steps.each do |step|
+      @local_only = step[0]
+      cap = step[1]
       @max_depth.times do
         round = @k
         done = 0
@@ -1964,13 +1995,17 @@ class FlatInline < FlatPass
         i = 0
         while i < forms.length
           f = forms[i]
-          if f.sym && f.sites.length > 0
+          unit = units && f.sym ? units[f.sym] || 0 : 0
+          if f.sym && f.sites.length > 0 && unit >= 0
+            @unit = unit
             over = !budget.nil? && total > budget
+            over = sizes[unit] > limits[unit] if sizes
             unless over && @tiny <= 0
               g = visit(f, over, cap)
               if g
                 done += 1
                 total += g.count - f.count
+                sizes[unit] += g.count - f.count if sizes
                 forms[i] = g
                 fns[g.sym] = g
               end
@@ -2997,6 +3032,7 @@ def flat_main(argv)
   hoist = false
   shrink = false
   report = false
+  dropped = nil   # --drop-imported: the number of a name -> true
   ir = FlatIR.new
   pass = FlatInline.new(ir)
   argv.each do |a|
@@ -3007,6 +3043,23 @@ def flat_main(argv)
     elsif a == "--shrink-eh-frames" then shrink = true
     elsif a.start_with?("--nothrow-extern=") then a[17..-1].split(",").each { |x| ir.nothrow[ir.number_of(x)] = true }
     elsif a == "--scope-facts" then pass.scope_facts = true
+    elsif a.start_with?("--drop-imported=")
+      dropped = []
+      pass.units ||= []
+      File.read(a[16..-1]).split("\n").each do |l|
+        next if l.empty?
+
+        k = ir.number_of(l)
+        dropped[k] = true
+        pass.units[k] = -1
+      end
+    elsif a.start_with?("--unit-budgets=")
+      pass.units ||= []
+      pass.budgets = true
+      File.read(a[15..-1]).split("\n").each do |l|
+        t = l.index("\t")
+        pass.units[ir.number_of(l[(t + 1)..-1])] = l[0, t].to_i + 1 if t
+      end
     elsif a == "--report" then report = true
     elsif a.start_with?("--max-depth=") then pass.max_depth = a[12..-1].to_i
     elsif a.start_with?("--max-callee=") then pass.max_callee = a[13..-1].to_i
@@ -3021,7 +3074,7 @@ def flat_main(argv)
       return 3
     end
   end
-  unless prune || inline || strip || hoist || shrink
+  unless prune || inline || strip || hoist || shrink || dropped
     $stderr.write(FLAT_USAGE)
     return 1
   end
@@ -3039,6 +3092,7 @@ def flat_main(argv)
     forms = FlatPrune.new(ir).run(forms, report) if prune
     forms = eh.strip(forms, report) if strip
     forms = pass.run(forms, report) if inline
+    forms = forms.reject { |f| f.form?(0, :function) && dropped[ir.syms[f.op[1]]] } if dropped
     forms = FlatPrune.new(ir).run(forms, false) if prune && inline
     forms = FlatHoist.new(ir).run(forms, report) if hoist
     forms = eh.strip(forms, report) if strip && inline
