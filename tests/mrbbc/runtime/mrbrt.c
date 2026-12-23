@@ -1126,7 +1126,8 @@ void mrbbc_flt_box_share(MV *dst, double d, const MV *p, const MV *q) {
   }
   rc_fput(dst, flt_value(d));
 }
-/* Float upvars kept in a private box (mrb_lower.cpp's pvf_all; "Float upvars of blocks" in docs/notes/mrbbc-pathb.md): a
+/* Float upvars kept in a private box (mrb_lower.cpp's pvf_all; "Floats across rescues and in blocks' upvars" in
+ * docs/notes/mrbbc-pathb.md): a
  * local of a body that its blocks set from a Float operator's result holds a box that only its slot references, marked by
  * the header bit that an Array uses for fitems (no Float has items). mrbbc_pvf_set writes the double into that box in place,
  * or makes a new private box when the slot holds anything else. Every read that copies the slot's value out (the body's
@@ -28946,9 +28947,10 @@ void mrbbc_process_send(MV *dst, const MV *argv, long argc, long kw, const char 
  * object's class and instance variables, an instance variable's value and next, a method's next, a class's methods,
  * instance variables, superclass and next; a closure's self. Symbols are interned names and immediates hold no pointer.
  * The threshold: a collection runs before an allocation once the bytes allocated since the last one would pass it. By default
- * it is max(2 * live, GC_MIN_THRESHOLD) with GC_MIN_THRESHOLD 4 MiB on a hosted Unix or Windows target, and max(live / 2,
- * 32 KiB) elsewhere (a microcontroller such as the Wio Terminal's, with 192 KiB of SRAM; -DMRBBC_GC_MIN_THRESHOLD=bytes and
- * -DMRBBC_GC_GROWTH_PERCENT=n set them). An object allocation that finds no memory collects and tries once more, and a
+ * it is max(3 * live, GC_MIN_THRESHOLD) with GC_MIN_THRESHOLD 16 MiB on a hosted Unix or Windows target, and max(live / 2,
+ * 32 KiB) elsewhere, 16 KiB with MRBBC_SMALL_SYMBOLS (a microcontroller such as the Wio Terminal's, with 192 KiB of SRAM;
+ * -DMRBBC_GC_MIN_THRESHOLD=bytes and -DMRBBC_GC_GROWTH_PERCENT=n set them). An object allocation that finds no memory
+ * collects and tries once more, and a
  * fiber's stack counts towards the threshold. MRBBC_GC_THRESHOLD=N in the environment forces it to N bytes, so 1 collects
  * before every allocation (the tests use it); mrbbc_gc_set_threshold does the same from the program. The collector is off until mrbbc_run
  * starts the entry, and again after it returns (the result is printed then, and nothing there can move or free it). */

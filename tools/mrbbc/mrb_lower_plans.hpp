@@ -1336,7 +1336,8 @@ const FltBlk &flt_blk(Shared &sh, const mrb::Irep &body) {
   return sh.flt_blk[&body] = f;
 }
 
-// Float upvars of blocks (docs/notes/mrbbc-pathb.md, "Float upvars of blocks"): `s = 0.0; xs.each { |x| s += x * k }`
+// Float upvars of blocks (docs/notes/mrbbc-pathb.md, "Floats across rescues and in blocks' upvars"):
+// `s = 0.0; xs.each { |x| s += x * k }`
 // boxed a Float at each step, for the SETUPVAR. A local L of a body (not a class body) that a block sets with SETUPVAR right
 // after a + - * / of the value is a pvf local of the body when every GETUPVAR and SETUPVAR of it, in every block, is one
 // lower_irep's pvf code takes (level 0, the frame %3; or level 1 of a block at depth 2, the home %4), and no block in the
@@ -1654,7 +1655,8 @@ void emit_iter_closure(Ctx &c, Shared &sh, const IterSite &s, unsigned dst) {
   if (s.open) c.line("(eval (call void &\"mrbbc_clo_open\" " + c.reg(dst) + " " + c.reg(dst - s.nargs - 1) + "))");
 }
 
-// Map frames of blocks on the stack (docs/notes/mrbbc-pathb.md, "Map frames of blocks and of protected bodies"): a block's
+// Map frames of blocks on the stack (docs/notes/mrbbc-pathb.md, "Rest parameters passed to a method that indexes them,
+// map frames of blocks and of protected bodies"): a block's
 // frame may be opened as a method's is (iter_open_frame) when the block is made in a method or the main program at any depth
 // (not in a class body, whose frame never closes; lambdas and define_method bodies have no sites). A closure the block's
 // map, select or reject site opens refers to the block's frame, its home and its disp, the frames of its lexical
@@ -1700,11 +1702,12 @@ bool iter_open_below(const Shared &sh, const mrb::Irep &irep) {
   return false;
 }
 
-// A method's or the main program's frame stays on the stack also when some of its closures are the blocks of map, select or
-// reject sites, whose other path may keep the block (a Lazy's map keeps it in the Enumerator; an object's Enumerable map
-// gives it to the program's each). Every closure is still an iter_inline site's block; such a block makes no closure of its own
-// (its closure's frames are then this frame alone: its frame and its home, a block at depth 1), and the function has no
-// catch table (no region has a record of the same frame). The other path opens the closure (mrbbc_clo_open) when the
+// A method's or the main program's frame (or a block's, see iter_open_chain) stays on the stack also when some of its
+// closures are the blocks of map, select or reject sites, whose other path may keep the block (a Lazy's map keeps it in the
+// Enumerator; an object's Enumerable map gives it to the program's each). Every closure is still an iter_inline site's block,
+// and such a block makes no closure of its own (makes_frame_closure). A catch table is not tested: the closure is listed on
+// the function's own record of the frame, which outlives its regions' records. The other path opens the closure
+// (mrbbc_clo_open) when the
 // receiver is not an Array, a Hash, a Range or another value whose builtin keeps no block: the frame's record lists it, and
 // when the frame goes (mrbbc_gc_leave_open, or a raise past it) the frame is copied to the heap and the closures it lists
 // take the copy, as Lua closes its upvalues. Until then the closure reads and writes the frame itself, as the code does.
@@ -3793,7 +3796,8 @@ bool flt_ret_catches_ok(const mrb::Irep &body) {
   return true;
 }
 
-// Float locals of a function with a rescue (docs/notes/mrbbc-pathb.md, "Unboxed Floats across rescues"): a function whose
+// Float locals of a function with a rescue (docs/notes/mrbbc-pathb.md, "Floats across rescues and in blocks' upvars"): a
+// function whose
 // catch table is one rescue (no ensure), lowered as one protected region (shape: lower_irep's single rescue, whose handler
 // is in the function's own code). The region is a function of its own, which mrbbc_protect runs and a raise leaves by a
 // long jump, so each function keeps its own pair of each local (lower_irep's flt_ctx_pairs): the code around the protect

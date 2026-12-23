@@ -3,7 +3,7 @@
 
 // SEND_CALL: a builtin lower_send runs as one runtime call on the registers of the call: the runtime's entry, its arguments
 // (emit_send_call), the code a 'c' argument passes, what follows the call ('u': the unwind check, where the entry may run
-// the program; 'b': the block's site; 'B': the block's site when the call has one; 'U': that, else the unwind check), and
+// the program; 'b': the block's site; 'B': the block's site when the call has one; 'U': that, else the unwind check; 'k': the call is emit_call_checked's), and
 // the prefix of the frame slots an argument vector or a nil block takes.
 struct SendCall {
   const char *fn, *args;
@@ -186,7 +186,8 @@ std::string emit_kw_hash(Ctx &c, const std::string &name, unsigned first, unsign
 // The arguments of a SendCall, in order: r the receiver's register R[a] (the result's too), 1 to 3 the argument's R[a+i],
 // o the first argument and p the second, or R[a] when the call has none (not read then), b the block, B the block or nil,
 // n the argument count and N one more (the receiver's too), s the method's name, c the code, v the argument vector (the
-// receiver first; V with the keywords), C its count and K its keyword flag.
+// receiver first; V with the keywords), C its count and K its keyword flag, x and y the two registers after the arguments (a
+// keyword pair; X the first, or R[a] without keywords), q the keyword count.
 void emit_send_call(Ctx &c, Shared &sh, const SendSite &s, const SendCall &call) {
   const std::string args = call.args, slot = call.slot;
   CallArgs ca;
@@ -195,9 +196,9 @@ void emit_send_call(Ctx &c, Shared &sh, const SendSite &s, const SendCall &call)
   }
   std::string blk;
   if (args.find('B') != std::string::npos) blk = s.has_blk ? c.reg(s.blk_reg) : nil_block(c, slot + "nil" + s.pc);
-  std::string text = "(eval (call void &\"" + std::string(call.fn) + "\"";
+  std::string text;
   for (const char ch : args) {
-    text += ' ';
+    if (!text.empty()) text += ' ';
     switch (ch) {
       case 'r': text += c.reg(s.a); break;
       case 'o': text += c.reg(s.n != 0 ? s.a + 1 : s.a); break;
@@ -212,10 +213,18 @@ void emit_send_call(Ctx &c, Shared &sh, const SendSite &s, const SendCall &call)
       case 'V': text += ca.argv; break;
       case 'C': text += ca.argc; break;
       case 'K': text += ca.kw; break;
+      case 'x': text += c.reg(s.a + s.n + 1); break;
+      case 'y': text += c.reg(s.a + s.n + 2); break;
+      case 'X': text += c.reg(s.k != 0 ? s.a + s.n + 1 : s.a); break;
+      case 'q': text += "(const long " + num(s.k) + ")"; break;
       default: text += c.reg(s.a + static_cast<unsigned>(ch - '0')); break;
     }
   }
-  c.line(text + "))");
+  if (call.after == 'k') {
+    emit_call_checked(c, call.fn, text);
+    return;
+  }
+  c.line("(eval (call void &\"" + std::string(call.fn) + "\" " + text + "))");
   const bool site = call.after == 'b' || ((call.after == 'B' || call.after == 'U') && s.has_blk);
   if (site) emit_block_site(c, c.reg(s.a), s.next_pc);
   else if (call.after == 'u' || call.after == 'U') emit_unwind_check(c);
@@ -1160,17 +1169,13 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     else if (k > 0) push_one(emit_kw_hash(c, "pushkw" + pc, a + n + 1, k));
   } else if (reflect && name == "respond_to?") {
     // respond_to?(name) of R[a] (mrbbc_respond_to: CRuby's answer, false for a private or protected method)
-    emit_call_checked(c, "mrbbc_respond_to", c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a) +
-           " (const long 1)");
+    emit_send_call(c, sh, site, {"mrbbc_respond_to", "rr1rn", 0, 'k'});
   } else if (reflect) {
-    // the reflection of R[a] with R[a+1] (is_a? and kind_of? take a class or module; respond_to? a name): it may run the
-    // program's to_s for an error message, so the unwind check follows it
-    emit_call_checked(c, "mrbbc_reflect", c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const int " +
-           num(which) + ")");
+    // is_a? and kind_of? take a class or module: the call may run the program's to_s for an error message
+    emit_send_call(c, sh, site, {"mrbbc_reflect", "rr1c", which, 'k'});
   } else if (reflect2) {
-    // respond_to?(name, include_all) of R[a] (mrbbc_respond_to)
-    emit_call_checked(c, "mrbbc_respond_to", c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) +
-           " (const long 2)");
+    // respond_to?(name, include_all) of R[a]
+    emit_send_call(c, sh, site, {"mrbbc_respond_to", "rr12n", 0, 'k'});
   } else if (str1) {
     emit_send_call(c, sh, site, {"mrbbc_str_one", "rr1c", which, ' '});
   } else if (str_chomp) {
@@ -1237,8 +1242,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.line("))");
       c.line("(goto " + done + ")))");
     }
-    emit_call_checked(c, "mrbbc_regex_send", c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const int " +
-           num(rx_which) + ")");
+    emit_send_call(c, sh, site, {"mrbbc_regex_send", "rr1c", rx_which, 'k'});
     if (!done.empty()) c.line("(label " + done + ")");
   } else if (acc_fn) {
     // No program code runs in these, so no unwind check
@@ -1284,9 +1288,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
            num(n) + ") " + (k ? c.reg(a + n + 1) : none) + " " + (k ? c.reg(a + n + 2) : none) + " (const int " +
            num(random_fn) + ")))");
   } else if (core_extra >= 0) {
-    // the arguments are R[a+1] .. R[a+n] (R[a] with none, not read); no program code runs
-    c.line("(eval (call void &\"mrbbc_core_extra\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) +
-           " (const long " + num(n == 15 ? 1 : n) + ") (const int " + num(core_extra) + ")))");
+    // the arguments are R[a+1] .. R[a+n] (R[a] with none, not read; a splat's Array is the one argument); no program code runs
+    SendSite args = site;
+    if (n == 15) args.n = 1;
+    emit_send_call(c, sh, args, {"mrbbc_core_extra", "rrronc", core_extra, ' '});
   } else if (core_more >= 0) {
     // the arguments are R[a+1] .. R[a+n] (a pointer to the first; with none, R[a], not read). exception(message) clones the
     // receiver, which runs the program's initialize_copy when it defines one: the unwind check follows it
@@ -1297,11 +1302,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (blk_misc >= 0) {
     emit_send_call(c, sh, site, {"mrbbc_blk_misc", "rrbonc", blk_misc, 'b'});
   } else if (each_line) {
-    // the separator is R[a+1] when given, the keyword pair R[a+n+1] and R[a+n+2] (R[a] when absent: not read)
-    c.line("(eval (call void &\"mrbbc_each_line\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + " " +
-           c.reg(n ? a + 1 : a) + " (const long " + num(n) + ") " + c.reg(k ? a + n + 1 : a) + " (const long " + num(k) +
-           ")))");
-    emit_block_site(c, c.reg(a), in.pc + in.len);
+    // the separator is R[a+1] when given, the keyword pair after it (R[a] when absent: not read)
+    emit_send_call(c, sh, site, {"mrbbc_each_line", "rrbonXq", 0, 'b'});
   } else if (enum_pairs) {
     emit_send_call(c, sh, site, {"mrbbc_ary_each_with_index", "rr", 0, ' '});
   } else if (array_new_blk) {
@@ -1346,8 +1348,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (binary) {
     emit_binop_fast(c, op, c.reg(a), c.reg(a), c.reg(a + 1));
   } else if (round_half) {
-    c.line("(eval (call void &\"mrbbc_round_half\" " + c.reg(a) + " " + c.reg(a) + " (const long " + num(n) + ") " +
-           c.reg(n ? a + 1 : a) + " " + c.reg(a + n + 1) + " " + c.reg(a + n + 2) + "))");
+    emit_send_call(c, sh, site, {"mrbbc_round_half", "rrnoxy", 0, ' '});
   } else if (proc_send) {
     // the keyword hash after the arguments; no program code runs
     emit_send_call(c, sh, site, {"mrbbc_process_send", "rVCKs", 0, ' ', "proc"});
@@ -1356,12 +1357,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (time_send) {
     emit_send_call(c, sh, site, {"mrbbc_time_send", "rVCKs", 0, ' ', "time"});
   } else if (dispatch && method_missing_call(sh, k, has_blk) && mode != SendMode::kPublic) {
-    // no method of the name: the receiver's method_missing(:name, *args) (mrbbc_method_missing), NoMethodError without one
-    const CallArgs ca = emit_call_args(c, "mmargv" + pc, c.reg(a), a, n, 0);
-    const std::string blk = nil_block(c, "mmnil" + pc);
-    c.line("(eval (call void &\"mrbbc_method_missing\" " + c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " @\"" +
-           symbol_data(sh, name) + "\"))");
-    emit_unwind_check(c);
+    // no method of the name: the receiver's method_missing(:name, *args), NoMethodError without one (the call has no block)
+    emit_send_call(c, sh, site, {"mrbbc_method_missing", "rvBCs", 0, 'u', "mm"});
   } else if (mode == SendMode::kDirect || mode == SendMode::kSelf) {
     emit_send_call(c, sh, site, {"mrbbc_no_method", "rs", 0, ' '});
   } else {
