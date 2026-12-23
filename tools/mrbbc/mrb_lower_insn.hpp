@@ -2092,7 +2092,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // a send of the family, an instance variable or const_get builtin, or a one-argument String builtin, on self:
         // an explicit call with self copied into the receiver's register (the register itself is the call's result, and
         // no argument)
-        // lambda { ... } of a program that does not define lambda: the block, as it is (its arguments are checked as a block's)
+        // lambda { ... } of a program that does not define lambda: the literal block is a lambda (its arity is checked, and its
+        // parameters are bound strictly: kernel_lambda_body); a block that is not literal stays a proc, as in CRuby
         if (name == "lambda" && in.op == mrb::OP_SSENDB && n == 0 && k == 0) {
           // A return in the lambda's body (or in a block within it) leaves the lambda, not its creator: the closure is
           // marked (mrbbc_lambda_returns) so that the yield that runs it takes the return of its home as its value. That
@@ -2114,6 +2115,12 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             throw Refused("refused: lambda with a block that is not a literal is not lowered yet (pc " + std::to_string(in.pc) + ")");
           }
           const bool sd = self_dispatch_open(c.reg(breg), true);
+          Params lit_params;
+          if (lam && body_params(*lam, lit_params) && lit_params.kd == 0 && !lit_params.kdict) {
+            const long min = lit_params.req + lit_params.post, max = lit_params.rest != 0 ? -1 : lit_params.len();
+            c.line("(eval (call void &\"mrbbc_lambda_arity\" " + c.reg(breg) + " (const long " + num(min) + ") (const long " +
+                   num(max) + ")))");
+          }
           if (symbol) {
             c.line("(eval (call void &\"mrbbc_sym_lambda\" " + c.reg(x[0]) + " " + c.reg(breg) + "))");
           } else if (returns) {
@@ -4008,7 +4015,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       kwop = c.fresh();
       c.line("(let " + kwop + " long (call long &\"mrbbc_dm_kw\"))");
     }
-    const unsigned long strict_f = (method || sh.dm_bodies.count(&irep) != 0 || sh.lambda_bodies.count(&irep) != 0) ? 1UL : 0UL;
+    const unsigned long strict_f = (method || sh.dm_bodies.count(&irep) != 0 || sh.lambda_bodies.count(&irep) != 0 || kernel_lambda_body(sh, &irep)) ? 1UL : 0UL;
     const unsigned long fast_f = fast_params(pr) ? 1UL : 0UL;
     const unsigned long shape = static_cast<unsigned long>(req & 0x3f) |
                                 (static_cast<unsigned long>(opt & 0x3f) << 6) |
@@ -6265,9 +6272,7 @@ void param_shapes_data(Shared &sh) {
   // a module's numbers start at its bases: the lines of the numbers below are another module's, unknown here (U)
   std::vector<std::string> blocks(static_cast<std::size_t>(g_block_base), "U"), methods(static_cast<std::size_t>(g_method_base), "U");
   for (const mrb::Irep *b : sh.blocks) {
-    const auto lit = sh.literal_block_of.find(b);
-    const bool lambda = (sh.lambda_bodies.count(b) != 0) ||
-                        (lit != sh.literal_block_of.end() && lit->second == "lambda" && sh.defined.count("lambda") == 0);
+    const bool lambda = sh.lambda_bodies.count(b) != 0 || kernel_lambda_body(sh, b);
     blocks.push_back(param_shape(b, lambda));
   }
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {

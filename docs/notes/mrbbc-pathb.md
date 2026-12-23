@@ -4260,6 +4260,9 @@ output, `.want`).
   argument; a strict `->` lambda binds that way too). A `return` or a `break`
   in its own body leaves the lambda (`lambda_frame_return.rb`, as `lib/email/receiver.rb`'s `is_duplicate`); a return in a
   block within it leaves the lambda too (`lambda_nested_return.rb`): its home is the frame of the lambda's body.
+  The literal block of Kernel#lambda (`lambda { |a, b| }` in a program that defines no `lambda`) has the same arity check
+  and binding (`kernel_lambda_strict.rb`); `lambda(&blk)` of a block that is not literal is refused, and `proc { }` and
+  `Proc.new { }` stay procs.
 - A pending return that no frame takes is impossible in this subset: a block is only yielded during the call of the
   method it is passed to, so its home is on the stack while the block runs.
 
