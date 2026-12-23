@@ -58,3 +58,11 @@ SyntaxError
 accepted
 accepted
 accepted
+length,TypeError,length,a,b
+true true true 4 6 0,x,y 4 true
+3 2 true true
+true 0 2,4 a,b 2
+SyntaxError
+SyntaxError
+SyntaxError
+accepted

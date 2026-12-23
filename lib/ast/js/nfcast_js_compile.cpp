@@ -623,7 +623,7 @@ struct Compiler {
         fall = jump = -2;
         jumps = true;
         break;
-      case OP_INC_LOCAL: case OP_INC_CELL: fall = 0; break;
+      case OP_INC_LOCAL: case OP_INC_CELL: case OP_TO_KEY: fall = 0; break;
       case OP_JMP_F_KEEP: case OP_JMP_T_KEEP: case OP_JMP_NN_KEEP:
         fall = -1;
         jumps = true;
@@ -1708,13 +1708,13 @@ struct Compiler {
         for (auto& p : privates) seen |= p == m->a->s;
         if (!seen) privates.push_back(m->a->s);
       }
+    if (c->a) expr(c->a);  // the heritage does not see the class's private names: compiled before they are declared
     for (auto& p : privates) {
       int slot = declare(p, V_CONST, false);
       emit(OP_INIT_SLOT, slot);
       emit(OP_NEW_PRIVATE, konst(p));
       emit(OP_INIT_LOCAL, slot);
     }
-    if (c->a) expr(c->a);
     emit(OP_CLOSURE, function(c->b, &name, false));
     emit(OP_MAKE_CLASS, c->a ? 1 : 0);
     if (self >= 0) {
@@ -2028,6 +2028,7 @@ struct Compiler {
         } else {
           expr(t->a);
           expr(t->b);
+          emit(OP_TO_KEY);  // o[k] op= v and o[k]++ convert k to a property key once
           emit(OP_DUP2);
           emit(get_op(t));
           if (prefix) {
@@ -2378,6 +2379,7 @@ struct Compiler {
       } else {
         expr(t->a);
         expr(t->b);
+        emit(OP_TO_KEY);
         emit(OP_DUP2);
         emit(get_op(t));
         int j = emit(jop);
@@ -2417,6 +2419,7 @@ struct Compiler {
     } else {
       expr(t->a);
       expr(t->b);
+      emit(OP_TO_KEY);
       emit(OP_DUP2);
       emit(get_op(t));
       expr(n->b);

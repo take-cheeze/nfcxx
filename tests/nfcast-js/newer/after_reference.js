@@ -23,3 +23,7 @@ try { Math.sumPrecise([1, '2']); } catch (x) { show(x.constructor.name); }
 var raw = JSON.rawJSON('1e1000');
 show(JSON.stringify({ a: raw, b: [JSON.rawJSON('"x"')] }), JSON.isRawJSON(raw), JSON.isRawJSON({ rawJSON: '1' }), Object.isFrozen(raw), Object.getPrototypeOf(raw), raw.rawJSON, JSON.stringify(raw, function (k, v) { return v; }));
 ['{}', ' 1', '', 'nope'].forEach(function (t) { try { JSON.rawJSON(t); show('no error'); } catch (x) { show(x.constructor.name); } });
+show(/(?i:a)b/.test('Ab'), /(?i:a)b/.test('AB'), /a(?-i:b)/i.test('AB'), /a(?-i:b)/i.test('Ab'), /^a(?m:^b)/.test('a\nb'), /a(?m:^b)/.test('a\nb'), /(?s:.)./.test('\n\n'), /(?i-s:A.)/.test('a\n'), /(?i:[a-c])/.test('B'));
+['(?ii:a)', '(?i-i:a)', '(?-:a)', '(?x:a)'].forEach(function (p) { try { new RegExp(p); show('accepted'); } catch (x) { show(x.constructor.name); } });
+var conversions = 0, onceKey = { toString: function () { conversions++; return 'p'; } }, holder = { p: 1 };
+holder[onceKey] += 1; holder[onceKey]++; show(holder.p, conversions);

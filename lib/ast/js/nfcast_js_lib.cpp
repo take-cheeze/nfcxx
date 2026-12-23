@@ -208,7 +208,11 @@ FN(object_defineProperty) {
 }
 
 static bool define_all(StateImpl& I, Object* o, Value props) {
-  if (props.t != T_OBJ) return I.throw_type("Property descriptors must be an object");
+  if (props.t != T_OBJ) {  // ToObject: a primitive has no properties to define (a string's indices are not descriptors)
+    Object* boxed;
+    if (!I.to_object(props, boxed)) return false;
+    props = ov(boxed);
+  }
   std::vector<Value> keys;
   if (!I.own_keys(as_obj(props), keys, true, true, true)) return false;
   for (Value kv : keys) {
@@ -708,19 +712,69 @@ FN(array_splice) {
   return NRes::ret(ov(r));
 }
 
+// Array.prototype.concat. The result is made here unless the receiver's species asks for another constructor (then
+// the prelude's G.concat makes it); an item is spread when Symbol.isConcatSpreadable says so, else when it is an array.
 FN(array_concat) {
   StateImpl& I = *S.I;
-  Array* r = I.new_array();
-  auto add = [&](Value v) {
-    if (I.is_array(v)) {
-      Array* s = static_cast<Array*>(as_obj(v));
-      r->elems.insert(r->elems.end(), s->elems.begin(), s->elems.end());
-    } else {
-      r->elems.push_back(v);
+  Object* self;
+  TRY(I.to_object(a.this_val, self));
+  bool arr;
+  TRY(I.is_array_deep(ov(self), arr));
+  if (arr) {
+    Value C;
+    TRY(I.get(ov(self), I.a_constructor, C));
+    if (C.t == T_OBJ) {
+      TRY(I.get(C, I.sym_species, C));
+      if (C.t == T_NULL) C = Value();
     }
+    if (!C.is_undefined() && !(C.t == T_OBJ && C.p == as_obj(I.get_data(I.global, I.intern_ascii("Array"))))) {
+      std::vector<Value> args{C};
+      args.insert(args.end(), a.argv, a.argv + a.argc);
+      Value f = I.get_data(I.generics, I.intern_ascii("concat")), r;
+      if (!I.call(f, ov(self), args.data(), static_cast<int>(args.size()), r)) return NRes::err();
+      return NRes::ret(r);
+    }
+  }
+  Array* r = I.new_array();
+  auto add = [&](Value v) -> bool {
+    bool spread = false;
+    if (v.t == T_OBJ) {
+      Value flag;
+      if (!I.get(v, I.sym_isConcatSpreadable, flag)) return false;
+      if (!flag.is_undefined()) spread = I.truthy(flag);
+      else if (!I.is_array_deep(v, spread)) return false;
+    }
+    if (!spread) {
+      r->elems.push_back(v);
+      return true;
+    }
+    Object* o = as_obj(v);
+    if (o->cls == C_ARRAY && !o->is_proxy && !static_cast<Array*>(o)->sparse && o->proto == I.array_proto && I.plain_protos()) {
+      Array* src = static_cast<Array*>(o);
+      r->elems.insert(r->elems.end(), src->elems.begin(), src->elems.end());
+      return true;
+    }
+    Value lv;
+    double len;
+    if (!I.get(v, I.a_length, lv) || !I.to_integer(lv, len)) return false;
+    if (len < 0) len = 0;
+    if (len > 9007199254740991.0) len = 9007199254740991.0;
+    if (static_cast<double>(r->elems.size()) + len > 9007199254740991.0) return I.throw_type("Array.prototype.concat: the result is too long");
+    if (static_cast<double>(r->elems.size()) + len > static_cast<double>(1u << 28)) return I.throw_error("RangeError", "Invalid array length");
+    std::size_t base = r->elems.size();
+    r->elems.resize(base + static_cast<std::size_t>(len), Value::uninit());
+    for (std::uint32_t k = 0; k < static_cast<std::uint32_t>(len); k++) {
+      int has = I.has_prop3(o, I.key_index(k));
+      if (has < 0) return false;
+      if (!has) continue;
+      Value e;
+      if (I.get_prop(v, I.key_index(k), e) < 0) return false;
+      if (base + k < r->elems.size()) r->elems[base + k] = e;
+    }
+    return true;
   };
-  add(a.this_val);
-  for (int i = 0; i < a.argc; i++) add(a.argv[i]);
+  TRY(add(ov(self)));
+  for (int i = 0; i < a.argc; i++) TRY(add(a.argv[i]));
   return NRes::ret(ov(r));
 }
 
@@ -864,6 +918,8 @@ FN(error_ctor) {
   I.add_prop(e, I.sym_stack, str_of(I, header + I.stack_trace()), 0);
   return NRes::ret(ov(e));
 }
+
+NRes is_constructor_fn(State& S, const CallArgs& a, void*);  // nfcast_js_more.cpp
 
 // ERROR_STACK: Error.prototype.stack's getter gives the trace of an error (kept under a private name, so that an
 // error has no `stack` property of its own) and undefined for anything else; the prelude has the setter.
@@ -1212,63 +1268,103 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     return r;
   });
   function callable(f) { if (typeof f !== 'function') throw new TypeError(String(f) + ' is not a function'); }
+  var ArrayCtor = Array, isArr = Array.isArray;
+  // ArraySpeciesCreate's constructor for a result made from O; undefined: a plain array.
+  function arraySpecies(o) {
+    if (!isArr(o)) return undefined;
+    var C = o.constructor;
+    if (isObj(C)) { C = C[Symbol.species]; if (C === null) C = undefined; }
+    if (C === undefined || C === ArrayCtor) return undefined;
+    if (typeof C !== 'function' || !G.isConstructor(C)) throw new TypeError('object.constructor[Symbol.species] is not a constructor');
+    return C;
+  }
+  function createData(o, k, v) { if (!Reflect.defineProperty(o, k, { value: v, writable: true, enumerable: true, configurable: true })) throw new TypeError('Cannot add property ' + String(k) + ', object is not extensible'); }
+  // The length is read (once) before the callback is checked, as the specification orders them.
+  // concat for a receiver whose species is C (the native one makes plain results).
+  G.concat = function (C) {
+    if (typeof C !== 'function' || !G.isConstructor(C)) throw new TypeError('object.constructor[Symbol.species] is not a constructor');
+    var o = this, A = new C(0), n = 0;
+    for (var a = 0; a < arguments.length; a++) {
+      var item = a === 0 ? o : arguments[a], spread = false;
+      if (isObj(item)) { var flag = item[Symbol.isConcatSpreadable]; spread = flag !== undefined ? !!flag : isArr(item); }
+      if (spread) {
+        var len = toLen(item.length);
+        if (n + len > 9007199254740991) throw new TypeError('Array.prototype.concat: the result is too long');
+        for (var k = 0; k < len; k++, n++) if (k in item) createData(A, n, item[k]);
+      } else {
+        if (n >= 9007199254740991) throw new TypeError('Array.prototype.concat: the result is too long');
+        createData(A, n++, item);
+      }
+    }
+    A.length = n;
+    return A;
+  };
   def(AP, 'forEach', function forEach(f, t = undefined) {
-    var o = toObj(this);
+    var o = toObj(this), n = toLen(o.length);
     callable(f);
-    for (var i = 0; i < o.length; i++) if (i in o) f.call(t, o[i], i, o);
+    for (var i = 0; i < n; i++) if (i in o) f.call(t, o[i], i, o);
   });
   def(AP, 'map', function map(f, t = undefined) {
-    var o = toObj(this);
+    var o = toObj(this), n = toLen(o.length);
     callable(f);
-    var n = o.length, r = new Array(n);
-    for (var i = 0; i < n; i++) if (i in o) r[i] = f.call(t, o[i], i, o);
+    var C = arraySpecies(o), i = 0, r;
+    if (C === undefined) {
+      r = new ArrayCtor(n);
+      for (; i < n; i++) if (i in o) r[i] = f.call(t, o[i], i, o);
+    } else {
+      r = new C(n);
+      for (; i < n; i++) if (i in o) createData(r, i, f.call(t, o[i], i, o));
+    }
     return r;
   });
   def(AP, 'filter', function filter(f, t = undefined) {
-    var o = toObj(this);
+    var o = toObj(this), n = toLen(o.length);
     callable(f);
-    var r = [];
-    for (var i = 0, n = o.length; i < n; i++) if (i in o) { var v = o[i]; if (f.call(t, v, i, o)) r.push(v); }
+    var C = arraySpecies(o), r = C === undefined ? [] : new C(0), k = 0;
+    for (var i = 0; i < n; i++) if (i in o) {
+      var v = o[i];
+      if (f.call(t, v, i, o)) { if (C === undefined) r.push(v); else createData(r, k++, v); }  // push defines: no setter up the chain is asked
+    }
     return r;
   });
   def(AP, 'some', function some(f, t = undefined) {
-    var o = toObj(this);
+    var o = toObj(this), n = toLen(o.length);
     callable(f);
-    for (var i = 0, n = o.length; i < n; i++) if (i in o && f.call(t, o[i], i, o)) return true;
+    for (var i = 0; i < n; i++) if (i in o && f.call(t, o[i], i, o)) return true;
     return false;
   });
   def(AP, 'every', function every(f, t = undefined) {
-    var o = toObj(this);
+    var o = toObj(this), n = toLen(o.length);
     callable(f);
-    for (var i = 0, n = o.length; i < n; i++) if (i in o && !f.call(t, o[i], i, o)) return false;
+    for (var i = 0; i < n; i++) if (i in o && !f.call(t, o[i], i, o)) return false;
     return true;
   });
   def(AP, 'find', function find(f, t = undefined) {
-    var o = toObj(this);
+    var o = toObj(this), n = toLen(o.length);
     callable(f);
-    for (var i = 0, n = o.length; i < n; i++) { var v = o[i]; if (f.call(t, v, i, o)) return v; }
+    for (var i = 0; i < n; i++) { var v = o[i]; if (f.call(t, v, i, o)) return v; }
   });
   def(AP, 'findIndex', function findIndex(f, t = undefined) {
-    var o = toObj(this);
+    var o = toObj(this), n = toLen(o.length);
     callable(f);
-    for (var i = 0, n = o.length; i < n; i++) if (f.call(t, o[i], i, o)) return i;
+    for (var i = 0; i < n; i++) if (f.call(t, o[i], i, o)) return i;
     return -1;
   });
   def(AP, 'findLast', function findLast(f, t = undefined) {
-    var o = toObj(this);
+    var o = toObj(this), n = toLen(o.length);
     callable(f);
-    for (var i = o.length - 1; i >= 0; i--) { var v = o[i]; if (f.call(t, v, i, o)) return v; }
+    for (var i = n - 1; i >= 0; i--) { var v = o[i]; if (f.call(t, v, i, o)) return v; }
   });
   def(AP, 'findLastIndex', function findLastIndex(f, t = undefined) {
-    var o = toObj(this);
+    var o = toObj(this), n = toLen(o.length);
     callable(f);
-    for (var i = o.length - 1; i >= 0; i--) if (f.call(t, o[i], i, o)) return i;
+    for (var i = n - 1; i >= 0; i--) if (f.call(t, o[i], i, o)) return i;
     return -1;
   });
   def(AP, 'reduce', function reduce(f, init = undefined) {
-    var o = toObj(this);
+    var o = toObj(this), n = toLen(o.length);
     callable(f);
-    var i = 0, n = o.length, acc;
+    var i = 0, acc;
     if (arguments.length > 1) acc = init;
     else {
       while (i < n && !(i in o)) i++;
@@ -1279,9 +1375,9 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     return acc;
   });
   def(AP, 'reduceRight', function reduceRight(f, init = undefined) {
-    var o = toObj(this);
+    var o = toObj(this), n = toLen(o.length);
     callable(f);
-    var i = o.length - 1, acc;
+    var i = n - 1, acc;
     if (arguments.length > 1) acc = init;
     else {
       while (i >= 0 && !(i in o)) i--;
@@ -1301,7 +1397,13 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     return out;
   }
   def(AP, 'flat', function flat(depth = undefined) { return flatten([], this, depth === undefined ? 1 : Math.trunc(depth) || 0); });
-  def(AP, 'flatMap', function flatMap(f, t = undefined) { return flatten([], this.map(f, t), 1); });
+  def(AP, 'flatMap', function flatMap(f, t = undefined) {
+    var o = toObj(this), n = toLen(o.length);
+    callable(f);
+    var mapped = [];  // defined, not assigned: nothing on Array.prototype is asked
+    for (var i = 0; i < n; i++) if (i in o) createData(mapped, mapped.length, f.call(t, o[i], i, o));
+    return flatten([], mapped, 1);
+  });
   function byString(x, y) {
     x = String(x); y = String(y);
     return x < y ? -1 : x > y ? 1 : 0;
@@ -1337,17 +1439,47 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     for (; i < n; i++) delete o[i];
     return o;
   });
-  def(Array, 'from', function from(src, f, t) {
-    if (src == null) throw new TypeError(String(src) + ' is not iterable');
-    if (f !== undefined) callable(f);
-    var a;
-    if (typeof src[Symbol.iterator] === 'function') a = [...src];
-    else {
-      a = [];
-      for (var i = 0, n = Math.trunc(Number(src.length)) || 0; i < n; i++) a.push(src[i]);
+  var arrayValues = AP.values;
+  def(Array, 'from', function from(items, mapfn = undefined, thisArg = undefined) {
+    var C = this, mapping = mapfn !== undefined;
+    if (mapping) callable(mapfn);
+    if (items === undefined || items === null) throw new TypeError(String(items) + ' is not iterable');
+    var method = items[Symbol.iterator], plain = typeof C !== 'function' || C === ArrayCtor || !G.isConstructor(C), A, k = 0, v;
+    if (method !== undefined && method !== null) {
+      callable(method);
+      if (plain && (typeof items === 'string' || (isArr(items) && method === arrayValues))) {  // nothing to observe: walked natively
+        A = [...items];
+        if (mapping) for (; k < A.length; k++) A[k] = mapfn.call(thisArg, A[k], k);
+        return A;
+      }
+      A = plain ? [] : new C();
+      var it = method.call(items);
+      if (!isObj(it)) throw new TypeError('Result of the Symbol.iterator method is not an object');
+      var next = it.next;
+      for (;;) {
+        var r = next.call(it);
+        if (!isObj(r)) throw new TypeError('Iterator result ' + String(r) + ' is not an object');
+        if (r.done) { A.length = k; return A; }
+        try {
+          v = r.value;
+          if (mapping) v = mapfn.call(thisArg, v, k);
+          if (plain) A[k] = v; else createData(A, k, v);
+        } catch (e) {
+          try { var ret = it.return; if (ret !== undefined && ret !== null) ret.call(it); } catch (ignored) {}
+          throw e;
+        }
+        k++;
+      }
     }
-    if (f) for (var j = 0; j < a.length; j++) a[j] = f.call(t, a[j], j);
-    return a;
+    var like = Object(items), n = toLen(like.length);
+    A = plain ? new ArrayCtor(n) : new C(n);
+    for (; k < n; k++) {
+      v = like[k];
+      if (mapping) v = mapfn.call(thisArg, v, k);
+      if (plain) A[k] = v; else createData(A, k, v);
+    }
+    A.length = n;
+    return A;
   });
   def(Map.prototype, 'forEach', function forEach(f, t = undefined) {
     callable(f);
@@ -3364,6 +3496,11 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     }
     return hi2;
   });
+  var symValueOf = Symbol.prototype.valueOf;
+  defProp(Symbol.prototype, Symbol.toPrimitive, { value: ownDesc({ [Symbol.toPrimitive](hint) { return symValueOf.call(this); } }, Symbol.toPrimitive).value, writable: false, enumerable: false, configurable: true });
+  var unscopables = Object.create(null);
+  ['at', 'copyWithin', 'entries', 'fill', 'find', 'findIndex', 'findLast', 'findLastIndex', 'flat', 'flatMap', 'includes', 'keys', 'toReversed', 'toSorted', 'toSpliced', 'values'].forEach(function (k) { unscopables[k] = true; });
+  defProp(AP, Symbol.unscopables, { value: unscopables, writable: false, enumerable: false, configurable: true });
   // ---- Atomics: one agent, so each operation is the plain one; wait cannot be woken ----
   var Atomics = {}, atomicKinds = [Int8Array, Uint8Array, Int16Array, Uint16Array, Int32Array, Uint32Array, BigInt64Array, BigUint64Array];
   var sabLength = ownDesc(SharedArrayBuffer.prototype, 'byteLength').get, taBuffer = ownDesc(TP, 'buffer').get;
@@ -3786,6 +3923,7 @@ void StateImpl::init_lib() {
   init_lib_more(*this);
   generics = new_object(nullptr);
   set_data(generics, "errorStackGet", ov(new_native("get stack", error_stack_get, 0)));
+  set_data(generics, "isConstructor", ov(new_native("isConstructor", is_constructor_fn, 1)));
   // THROWER: one frozen function; Function.prototype's caller and arguments are accessors made of it.
   thrower = new_native("", [](State& S, const CallArgs&, void*) { return S.error("TypeError", "'caller', 'callee' and 'arguments' may not be accessed on strict mode functions or their arguments objects"); }, 0);
   materialize(thrower);

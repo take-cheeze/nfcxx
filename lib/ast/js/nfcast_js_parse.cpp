@@ -80,6 +80,42 @@ struct Lexer {
   }
   static int hexv(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
 
+  // YIELD_AWAIT: after `yield` / `await` a slash starts a regular expression where they are the operators and divides
+  // where they are names. Which it is, is guessed from the generator and async bodies open at this point.
+  std::vector<std::uint8_t> braces;  // per open {: 1 a generator's body, 2 an async function's
+  int gen_open = 0, async_open = 0;
+  bool pending_gen = false, pending_async = false;  // function* / async seen: the body's { is still to come
+  void track(const Token& t) {
+    const Token* p = toks.empty() ? nullptr : &toks.back();
+    if (t.t == TK_ID) {
+      if (!t.escaped && t.text == "async") pending_async = true;
+      return;
+    }
+    if (t.t != TK_PUNCT) return;
+    if (t.text == "*") {
+      if (p && ((p->t == TK_ID && (p->text == "function" || p->text == "static" || p->text == "async")) ||
+                (p->t == TK_PUNCT && (p->text == "{" || p->text == "," || p->text == ";" || p->text == "}"))))
+        pending_gen = true;
+    } else if (t.text == "{") {
+      std::uint8_t k = 0;
+      if (p && p->t == TK_PUNCT && (p->text == ")" || p->text == "=>")) {
+        k = static_cast<std::uint8_t>((pending_gen ? 1 : 0) | (pending_async ? 2 : 0));
+        pending_gen = pending_async = false;
+      }
+      braces.push_back(k);
+      gen_open += k & 1;
+      async_open += k >> 1;
+    } else if (t.text == "}") {
+      if (!braces.empty()) {
+        gen_open -= braces.back() & 1;
+        async_open -= braces.back() >> 1;
+        braces.pop_back();
+      }
+    } else if (t.text == ";") {
+      pending_gen = pending_async = false;
+    }
+  }
+
   bool regex_allowed() const {
     if (toks.empty()) return true;
     const Token& p = toks.back();
@@ -92,6 +128,8 @@ struct Lexer {
         static const char* const kw[] = {"return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case", "do", "else"};
         for (const char* k : kw)
           if (p.text == k) return true;
+        if (p.text == "yield") return gen_open > 0 || pending_gen;  // YIELD_AWAIT
+        if (p.text == "await") return module || async_open > 0 || pending_async;
         return false;
       }
       default: return p.text != ")" && p.text != "]";
@@ -266,7 +304,7 @@ struct Lexer {
       t.text = digits;
       i++;
     }
-    if (id_start(static_cast<unsigned char>(at(i)))) return fail("Identifier directly after number");
+    if (id_start(static_cast<unsigned char>(at(i))) && id_cp(i)) return fail("Identifier directly after number");
     // A numeric separator stands between two digits, and not in a number with a leading zero.
     std::string_view raw = src.substr(b, i - b);
     bool hex = raw.size() > 1 && (raw[1] == 'x' || raw[1] == 'X');
@@ -466,6 +504,7 @@ struct Lexer {
       }
       if (!err.empty()) return;
       t.end = static_cast<int>(i);
+      track(t);
       toks.push_back(std::move(t));
     }
     Token eof;
@@ -1430,6 +1469,7 @@ struct Parser {
   // A property name of an object literal or class member into PROP (a: key; PF_COMPUTED).
   void prop_name(Node* prop) {
     Token& t = tok();
+    if (t.t == TK_ID && t.text[0] == '#' && !(prop->flags & PF_PRIVATE)) fail("Unexpected private name: only a class has private members");
     if (t.t == TK_ID || t.t == TK_STR) {
       Node* k = mk(N_STR);
       k->s = t.t == TK_ID ? utf8_to_utf16(t.text) : t.str;
@@ -1722,7 +1762,10 @@ struct Parser {
     if (is("(") && arrow_ahead()) {
       Node* fn = mk(N_FUNC);
       fn->src_pos = tok().pos;
+      bool outer = in_params;  // an arrow's parameters take no await or yield expression of the function around it
+      in_params = in_params || (ctx & (FF_ASYNC | FF_GENERATOR)) != 0;
       params(fn);
+      in_params = outer;
       return arrow(fn);
     }
     Node* lhs = cond();

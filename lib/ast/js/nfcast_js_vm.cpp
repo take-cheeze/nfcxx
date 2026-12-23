@@ -1382,6 +1382,13 @@ reload:
         GC_POLL();
         break;
       }
+      case OP_TO_KEY:  // [base, key]: an object key becomes its property key (a null base throws first, at the read)
+        if (sp[-1].t == T_OBJ && !sp[-2].is_nullish()) {
+          Key k;
+          CHECK(to_key(sp[-1], k));
+          sp[-1] = key_value(k);
+        }
+        break;
       case OP_INC_LOCAL:
       case OP_INC_CELL: {
         Value& slot = in.op == OP_INC_LOCAL ? base[in.a] : static_cast<Cell*>(base[in.a].p)->v;

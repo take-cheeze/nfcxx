@@ -32,7 +32,9 @@ struct RIns {
   std::int32_t min, max;
   bool greedy;
   std::int32_t z, w;
+  std::uint8_t fl = 0;  // the flags in force where it was written (F_ICASE...): a (?i:...) group changes them
 };
+enum : std::uint8_t { F_ICASE = 1, F_MULTILINE = 2, F_DOTALL = 4 };
 
 struct RClass {
   std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
@@ -124,6 +126,7 @@ struct RCompiler {
   std::size_t i = 0;
   bool u;
   bool back = false;
+  std::uint8_t fl = 0;  // the flags in force (RIns::fl)
   std::string err;
   int total_groups = 0;
   int depth = 0;
@@ -138,6 +141,7 @@ struct RCompiler {
   char16_t at(std::size_t k) { return k < s.size() ? s[k] : 0; }
   int emit(ROp op, int x = 0, int y = 0) {
     P.code.push_back(RIns{static_cast<std::uint8_t>(op), back, x, y, 0, 0, true, 0, 0});
+    P.code.back().fl = fl;
     return static_cast<int>(P.code.size()) - 1;
   }
   int here() { return static_cast<int>(P.code.size()); }
@@ -522,6 +526,23 @@ struct RCompiler {
       } else if (at(i) == '?' && at(i + 1) == ':') {
         i += 2;
         disjunction();
+      } else if (at(i) == '?' && (at(i + 1) == 'i' || at(i + 1) == 'm' || at(i + 1) == 's' || at(i + 1) == '-')) {
+        // (?ims-ims:...): the flags added and removed for the group; none twice, and not none at all
+        std::uint8_t add = 0, remove = 0;
+        bool minus = false;
+        for (i++; at(i) != ':'; i++) {
+          char16_t f = at(i);
+          std::uint8_t bit = f == 'i' ? F_ICASE : f == 'm' ? F_MULTILINE : f == 's' ? F_DOTALL : 0;
+          if (f == '-' && !minus) minus = true;
+          else if (!bit || ((add | remove) & bit)) return fail("Invalid regular expression modifiers");
+          else (minus ? remove : add) |= bit;
+        }
+        if (minus && !add && !remove) return fail("Invalid regular expression modifiers");
+        i++;
+        std::uint8_t outer = fl;
+        fl = static_cast<std::uint8_t>((fl | add) & ~remove);
+        disjunction();
+        fl = outer;
       } else {
         if (at(i) == '?') {
           if (at(i + 1) != '<') return fail("Invalid group");
@@ -651,6 +672,7 @@ struct RCompiler {
     i++;
     // a|b: a split before the left side (R_JMP with y = 1: go on, with X as the other way), a jump over the right side.
     RIns split{R_JMP, back, 0, 1, 0, 0, true, 0, 0};
+    split.fl = fl;
     P.code.insert(P.code.begin() + start, split);
     for (int k = start + 1; k < here(); k++) {
       RIns& in = P.code[k];
@@ -710,7 +732,7 @@ struct Matcher {
             break;
           }
           std::uint32_t c = in.back ? bwd(pos) : fwd(pos);
-          ok = c == static_cast<std::uint32_t>(in.x) || (P.icase && canon(c) == canon(in.x));
+          ok = c == static_cast<std::uint32_t>(in.x) || ((in.fl & F_ICASE) && canon(c) == canon(in.x));
           pc++;
           break;
         }
@@ -720,7 +742,7 @@ struct Matcher {
             break;
           }
           std::uint32_t c = in.back ? bwd(pos) : fwd(pos);
-          ok = P.dotall || !is_line_end(c);
+          ok = (in.fl & F_DOTALL) || !is_line_end(c);
           pc++;
           break;
         }
@@ -730,7 +752,7 @@ struct Matcher {
             break;
           }
           std::uint32_t c = in.back ? bwd(pos) : fwd(pos);
-          ok = class_has(P.classes[in.x], c, P.icase);
+          ok = class_has(P.classes[in.x], c, in.fl & F_ICASE);
           pc++;
           break;
         }
@@ -747,11 +769,11 @@ struct Matcher {
           pc++;
           break;
         case R_BOL:
-          ok = pos == 0 || (P.multiline && is_line_end(s[pos - 1]));
+          ok = pos == 0 || ((in.fl & F_MULTILINE) && is_line_end(s[pos - 1]));
           pc++;
           break;
         case R_EOL:
-          ok = pos == n || (P.multiline && is_line_end(s[pos]));
+          ok = pos == n || ((in.fl & F_MULTILINE) && is_line_end(s[pos]));
           pc++;
           break;
         case R_WORDB:
@@ -771,7 +793,7 @@ struct Matcher {
           int at = in.back ? pos - len : pos;
           for (int k = 0; k < len && ok; k++) {
             char16_t x = s[b + k], y = s[at + k];
-            ok = x == y || (P.icase && canon(x) == canon(y));
+            ok = x == y || ((in.fl & F_ICASE) && canon(x) == canon(y));
           }
           pos = in.back ? pos - len : pos + len;
           break;
@@ -880,7 +902,7 @@ struct Matcher {
 // FIRST_SET: walks every way into the program up to the first unit it consumes; any way that may consume nothing, or
 // that this does not follow (a lookaround, a back reference, '.'), leaves the program without a filter.
 static void first_set(RegexProg& p) {
-  p.anchored = p.code.size() > 1 && p.code[1].op == R_BOL && !p.multiline;
+  p.anchored = p.code.size() > 1 && p.code[1].op == R_BOL && !(p.code[1].fl & F_MULTILINE);
   std::vector<char> seen(p.code.size(), 0);
   std::vector<int> todo{0};
   std::uint64_t bits[2] = {0, 0};
@@ -894,14 +916,14 @@ static void first_set(RegexProg& p) {
     if (in.back) return;
     switch (in.op) {
       case R_CHAR:
-        if (p.icase || in.x >= 128) other = true;
+        if ((in.fl & F_ICASE) || in.x >= 128) other = true;
         for (std::uint32_t c = 0; c < 128; c++)
-          if (c == static_cast<std::uint32_t>(in.x) || (p.icase && canon(c) == canon(in.x))) bits[c >> 6] |= std::uint64_t(1) << (c & 63);
+          if (c == static_cast<std::uint32_t>(in.x) || ((in.fl & F_ICASE) && canon(c) == canon(in.x))) bits[c >> 6] |= std::uint64_t(1) << (c & 63);
         break;
       case R_CLASS:
         other = true;
         for (std::uint32_t c = 0; c < 128; c++)
-          if (class_has(p.classes[in.x], c, p.icase)) bits[c >> 6] |= std::uint64_t(1) << (c & 63);
+          if (class_has(p.classes[in.x], c, in.fl & F_ICASE)) bits[c >> 6] |= std::uint64_t(1) << (c & 63);
         break;
       case R_JMP:
         if (in.y == 1) todo.push_back(pc + 1);
@@ -946,6 +968,7 @@ RegexProg* regex_compile(const std::u16string& pattern, const std::u16string& fl
   p->dotall = seen[int('s')];
   p->unicode = seen[int('u')];
   RCompiler C(*p, pattern);
+  C.fl = static_cast<std::uint8_t>((p->icase ? F_ICASE : 0) | (p->multiline ? F_MULTILINE : 0) | (p->dotall ? F_DOTALL : 0));
   C.prescan();
   if (C.total_groups > 10000) {
     err = "Too many capture groups";

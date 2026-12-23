@@ -134,3 +134,25 @@ show((123456).toExponential(2), (0).toExponential(), (25).toExponential(0), (-1.
  '-1 ** 2', 'typeof 1 ** 2', '/a\\\n/', 'if (1) let\nx', '(-1) ** 2', 'l: function f() {}'].forEach(function (src) {
   try { new Function(src); show('accepted'); } catch (e) { show(e.constructor.name); }
 });
+
+// array methods: length read once and before the callback check, species, concat's spreading
+(function () {
+  var log = [], like = { get length() { log.push('length'); return 2; }, 0: 'a', 1: 'b' };
+  try { Array.prototype.map.call(like, null); } catch (e) { log.push(e.constructor.name); }
+  Array.prototype.forEach.call(like, function (v) { log.push(v); });
+  show(log.join());
+  class Mine extends Array {}
+  var m = Mine.from([1, 2, 3]), spread = { length: 2, 0: 'x', 1: 'y' }; spread[Symbol.isConcatSpreadable] = true;
+  var plain = [1, 2]; plain[Symbol.isConcatSpreadable] = false;
+  show(m.map(function (x) { return x; }) instanceof Mine, m.filter(Boolean) instanceof Mine, m.concat([4]) instanceof Mine, m.concat([4]).length, [0].concat(spread, plain, [[9]], 7).length, [0].concat(spread).join(), [, 1].concat([, 2]).length, 1 in [, 1].concat([, 2]));
+  show([[1, [2]], [3]].flatMap(function (x) { return x; }).length, [1, 2, 3].findLast(function (x) { return x < 3; }), Symbol.iterator[Symbol.toPrimitive]('default') === Symbol.iterator, Object.keys(Array.prototype[Symbol.unscopables]).length > 10);
+})();
+
+// o[k] op= v converts k once; regular expression modifiers; yield and await before a regular expression
+(function () {
+  function* g() { var m = yield /a/.test('a'); return m; }
+  show(g().next().value, Object.keys(Object.defineProperties({}, 1)).length, Array.from(new Set([1, 2]), function (x) { return x * 2; }).join(), Array.from({ length: 2, 0: 'a', 1: 'b' }).join(), Array.from('ab').length);
+  ['({ #x() {} })', 'class C extends (class { m() { this.#z; } }) { #z; }', 'async () => { (a = await 1) => {} }', 'class D { #y; m() { return this.#y; } }'].forEach(function (src) {
+    try { new Function(src); show('accepted'); } catch (e) { show(e.constructor.name); }
+  });
+})();
