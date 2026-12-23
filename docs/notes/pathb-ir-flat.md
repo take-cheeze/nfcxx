@@ -103,7 +103,7 @@ collection, as the runtime collects after 3 times the live bytes were allocated,
 - The buffers of a visit (the caller, the copy, the hoisted slots) are reused, and what is kept is copied to its size.
 - The runtime makes the first buffer of an Array the size that was asked for (`ary_reserve` in `tests/mrbbc/runtime/mrbrt.c`); it was
   rounded up to a power of two, so a slice or a `dup` was a quarter unused on average.
-- `MRBBC_VALUE=4 RT_CFLAGS=-DMRBBC_GC_GROWTH_PERCENT=50` when the helper is built (`low_memory` in `scripts/nfcxx-mrbbc.rb`; the
+- `MRBBC_VALUE=4 RT_CFLAGS=-DMRBBC_GC_GROWTH_PERCENT=50` when the helper is built (`gc_growth` and `small_values` in `scripts/nfcxx-mrbbc.rb`; the
   4-byte values on x86-64 Linux only, as the runtime has them on no other 64-bit host): values of 4 bytes, and a collection after half the
   live bytes. With 4-byte values and 100 percent it is 375 MB and 3.1 s; with 8-byte values and 100 percent, 434 MB and 3.2 s. These
   are settings of one build: with a collection after half the live bytes (or 64 MB, if more), the nested form took 17.7 s, not 12.7 s.

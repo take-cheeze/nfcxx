@@ -20,20 +20,20 @@ module NfcxxMrbbcBuild
     @cc_version = ''
   end
 
-  # The settings of a helper with a large heap (Helper#low_memory), [MRBBC_VALUE, RT_CFLAGS]: 4-byte values, which the runtime has on
-  # x86-64 Linux only among the 64-bit hosts, and a collection once half the live bytes were allocated instead of three times
-  # them. MRBBC_VALUE and RT_CFLAGS win.
-  def low_memory
+  # The settings of HELPER, [MRBBC_VALUE, RT_CFLAGS]: its gc_growth and small_values. Only x86-64 Linux has 4-byte values among the
+  # 64-bit hosts. MRBBC_VALUE and RT_CFLAGS win.
+  def runtime(helper)
     host = RbConfig::CONFIG.values_at('host_os', 'host_cpu')
-    small = host[0].start_with?('linux') && %w[x86_64 amd64].include?(host[1])
-    [ENV.fetch('MRBBC_VALUE', small ? '4' : '8'), "-DMRBBC_GC_GROWTH_PERCENT=50 #{ENV.fetch('RT_CFLAGS', '')}".strip]
+    small = helper.small_values && host[0].start_with?('linux') && %w[x86_64 amd64].include?(host[1])
+    growth = helper.gc_growth ? "-DMRBBC_GC_GROWTH_PERCENT=#{helper.gc_growth} " : ''
+    [ENV.fetch('MRBBC_VALUE', small ? '4' : '8'), "#{growth}#{ENV.fetch('RT_CFLAGS', '')}".strip]
   end
 
-  # [MRBBC_VALUE, RT_CFLAGS] of any other build
+  # [MRBBC_VALUE, RT_CFLAGS] of a build that is no helper's
   def defaults = [ENV.fetch('MRBBC_VALUE', '8'), ENV.fetch('RT_CFLAGS', '')]
 
   # what a build depends on besides its input files: WHAT (lines naming the program) and the toolchain's settings (RUNTIME:
-  # low_memory's or defaults')
+  # runtime's or defaults')
   def settings(what, runtime: defaults)
     [*what, "value #{runtime[0]}", "cc #{cc}", "cc-version #{cc_version}", "rt-cflags #{runtime[1]}",
      "qbe #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.qbe)}",

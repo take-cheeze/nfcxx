@@ -35,21 +35,22 @@ module NfcxxMrbbc
   # mrbbc compiles, in load order (scripts/setup-mrbbc-scripts.rb). stale: the further sources the executable goes stale against
   # (its Ruby loader). status: true when the entry's last expression is the process status (MRBBC_RETURN_STATUS). script: the
   # Ruby script the driver would otherwise run as a subprocess (NfcxxBody#script_cmd), or nil for a helper the driver calls
-  # in-process. low_memory: true for a helper with a large heap: values of 4 bytes where the runtime has them and more frequent
-  # collections (NfcxxMrbbcBuild.low_memory).
+  # in-process. For a helper with a large heap (NfcxxMrbbcBuild.runtime): gc_growth: N, a collection once N percent of the live
+  # bytes were allocated instead of 300; small_values: true, values of 4 bytes where the runtime has them.
   # (a class, not a keyword_init Struct: the compiled helpers that choose another helper load this file, and mrbbc lowers the
   # class)
   class Helper
-    attr_reader :name, :var, :build, :stale, :status, :script, :low_memory
+    attr_reader :name, :var, :build, :stale, :status, :script, :gc_growth, :small_values
 
-    def initialize(name:, var:, build:, stale:, status:, script: nil, low_memory: false)
+    def initialize(name:, var:, build:, stale:, status:, script: nil, gc_growth: nil, small_values: false)
       @name = name
       @var = var
       @build = build
       @stale = stale
       @status = status
       @script = script
-      @low_memory = low_memory
+      @gc_growth = gc_growth
+      @small_values = small_values
     end
   end
 
@@ -99,7 +100,7 @@ module NfcxxMrbbc
     # scripts/pathb-ir-flat.rb, the IR passes scripts/pathb-cc.rb runs on every Path B unit, whatever its size
     # (docs/notes/pathb-ir-flat.md); what it does not take (status 3) goes to pathb-ir-opt
     Helper.new(name: "pathb-ir-flat", var: "NFCXX_PATHB_IR_FLAT_BACKEND", build: %w[scripts/pathb-ir-flat.rb], stale: [],
-               status: false, script: "pathb-ir-flat.rb", low_memory: true),
+               status: false, script: "pathb-ir-flat.rb", gc_growth: 50, small_values: true),
     # scripts/pathb-ir-opt.rb, the same passes and more on nested Arrays: pathb-cc.rb runs the executable for an IR of up to NFCXX_IR_OPT_MRBBC_MAX bytes (default 2.5 MiB; docs/notes/mrbbc-pathb-speed.md: faster than CRuby there,
     # startup included, and slower, with a much larger heap, on a real library's units)
     Helper.new(name: "pathb-ir-opt", var: "NFCXX_PATHB_IR_OPT_BACKEND", build: %w[scripts/pathb-ir-opt.rb], stale: [],
@@ -134,8 +135,9 @@ module NfcxxMrbbc
                script: "ehshim.rb"),
     # scripts/pathb-ssa-build, the SSA route of scripts/pathb-cc.rb (the default emitter): the IR through pathb-ssa.rb's
     # converter, the e-graph pass and the QBE emitter, then QBE. Built from its libraries in load order and the script itself.
-    # pathb-cc.rb runs the executable for an IR of up to NFCXX_SSA_BUILD_MRBBC_MAX bytes (default 1 MiB; the same note).
-    Helper.new(name: "pathb-ssa-build", var: "NFCXX_PATHB_SSA_BUILD_BACKEND",
+    # pathb-cc.rb runs the executable for an IR of up to NFCXX_SSA_BUILD_MRBBC_MAX bytes (default 16 MiB; the same note).
+    # More frequent collections cost it too much: its live data is the whole module.
+    Helper.new(name: "pathb-ssa-build", var: "NFCXX_PATHB_SSA_BUILD_BACKEND", gc_growth: 150,
                build: %w[scripts/pathb-ssa.rb scripts/pathb-nothrow.rb scripts/pathb-egraph.rb scripts/pathb-ssa-qbe.rb
                          scripts/pathb-a64-thunks.rb scripts/pathb-x87-thunks.rb scripts/pathb-ssa-split.rb
                          scripts/pathb-ssa-build],
