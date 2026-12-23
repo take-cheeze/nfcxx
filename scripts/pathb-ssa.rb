@@ -2056,7 +2056,8 @@ end
 # conversion would be dropped afterwards; scripts/pathb-ssa-build's prune). nil converts every function.
 # emit: nil (the output is text: each form printed), or a lambda called with each form and its Converter (nil for a form
 # printed as it is), whose results are the output (scripts/pathb-ssa-build: forms, so that it does not read the text back).
-def convert_module(forms, live = nil, emit = nil)
+# release: a converted function's form is cut to its name in forms, as nothing reads its body again.
+def convert_module(forms, live = nil, emit = nil, release = false)
   install_module(forms)
   converted = 0
   functions = 0
@@ -2093,6 +2094,7 @@ def convert_module(forms, live = nil, emit = nil)
       main_out = conv.out
     end
     output << (emit ? emit.call(form, conv) : conv.render)
+    forms[fi - 1] = ["function", form[1]] if release
   end
   [output, functions, converted, promoted_total, main_fn, main_out]
 end

@@ -29,6 +29,9 @@ module NfcxxMrbbcBuild
     [ENV.fetch('MRBBC_VALUE', small ? '4' : '8'), "#{growth}#{ENV.fetch('RT_CFLAGS', '')}".strip]
   end
 
+  # The core constants a helper reads once at its start (`x.is_a?(Array)`, `when String`), not at each use. No helper assigns one.
+  CORE_CONSTS = File.join(ROOT, 'scripts/nfcxx-mrbbc-core-consts.txt')
+
   # [MRBBC_VALUE, RT_CFLAGS] of a build that is no helper's
   def defaults = [ENV.fetch('MRBBC_VALUE', '8'), ENV.fetch('RT_CFLAGS', '')]
 
@@ -53,11 +56,14 @@ module NfcxxMrbbcBuild
 
   # build SOURCES (in load order) into EXE and write its stamp from SETTINGS; INPUTS are further files EXE goes stale against
   # (KEEP: those to list even outside the repository). IR_OUTPUT: where to keep the program's Path B IR, or nil. Returns EXE.
-  # RUNTIME: as settings has it. Aborts (SystemExit) when the build fails.
-  def build(exe, sources:, settings:, return_status: false, inputs: [], keep: [], ir_output: nil, runtime: defaults)
+  # RUNTIME: as settings has it. CORE_CONSTS: the constants' file (CORE_CONSTS for a helper), or nil. Aborts (SystemExit) when the build fails.
+  def build(exe, sources:, settings:, return_status: false, inputs: [], keep: [], ir_output: nil, runtime: defaults,
+            core_consts: nil)
     inputs = inputs.dup
+    inputs << core_consts if core_consts
     built = ScriptWorldMrbbcBuild.build(sources: sources, output: exe, return_status: return_status, inputs: inputs,
-                                        ir_output: ir_output, value: runtime[0], rt_cflags: runtime[1])
+                                        ir_output: ir_output, value: runtime[0], rt_cflags: runtime[1],
+                                        closed_native: core_consts)
     inputs += $LOADED_FEATURES + NfcxxMrbbc::TOOLCHAIN_EXTRA.flat_map { |pattern| Dir.glob(pattern, base: ROOT) }
     NfcxxMrbbc.write_stamp(built, settings, stamp_inputs(inputs, keep: keep))
     built

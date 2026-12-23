@@ -24,15 +24,17 @@ if defined?(RubyVM::YJIT) && RubyVM::YJIT.respond_to?(:enable) && ENV["PATHB_SSA
 end
 
 # PATHB_SSA_TIMES=1: the wall time of each phase on stderr (docs/notes/pathb-ssa-build.md, "Performance"). Output unchanged.
+# PATHB_SSA_TIMES=wall: without the counts of the collector, which the compiled helper does not have.
 $phase_times = ENV["PATHB_SSA_TIMES"].to_s.empty? ? nil : []
 $phase_t0 = $phase_last = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-$phase_objs = $phase_times ? GC.stat(:total_allocated_objects) : 0
+$phase_gc = $phase_times && ENV["PATHB_SSA_TIMES"] != "wall"
+$phase_objs = $phase_gc ? GC.stat(:total_allocated_objects) : 0
 
 def phase_lap(name)
   return unless $phase_times
 
   now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-  objs = GC.stat(:total_allocated_objects)
+  objs = $phase_gc ? GC.stat(:total_allocated_objects) : 0
   $phase_times << [name, now - $phase_last, objs - $phase_objs]
   $phase_last = now
   $phase_objs = objs
@@ -61,7 +63,7 @@ require "digest"
 
 # The reader of the IR and SSA text, for CRuby. scripts/pathb-ssa.rb tokenizes with a character loop, so that it runs in the
 # script worlds (tests/bc2cpp/run_pathb_ssa.sh: no Regexp); under CRuby that loop takes about 15 times as long as one
-# regex scan (Dev09_192736 of the Microsoft STL survey, 11.7 MB of IR: 42 s for the build, 11 s with this reader). The build
+# regex scan (Dev09_192736 of the Microsoft STL survey, 11.7 MB of IR: 42 s for the build, 11 s with a regex). The build
 # reads only the IR text (the converted and optimized modules are passed on as forms, see reform). Same forms: TOKEN_RE is
 # the regex that the character loop reproduces, and a (const ...) form is normalised as its parenthesis closes, as
 # normalise_literals does after the whole read.
@@ -119,14 +121,94 @@ def read_atom(t)
                    end
 end
 
-# String#scan over TOKEN_RE (no capture groups, so each match is its token). It is what the mrbbc lowering supports: a
-# StringScanner is not (the compiled helper stops at the first token).
+# The atoms of at most 7 bytes by the number their bytes make (most tokens: such a one is looked up with no String made).
+$short_atoms = {}
+
+# The forms of a text, read byte by byte; nil for a text with a token that TOKEN_RE tells apart in a way of its own (a string with no
+# end or an escaped newline, a quote inside a word, another white space or a NUL), which scan_forms reads.
 def read_forms(text)
-  mode = $ilp32
-  if $read_atoms_mode != mode
+  if $read_atoms_mode != $ilp32
     $read_atoms = {}
-    $read_atoms_mode = mode
+    $read_atoms_mode = $ilp32
+    $short_atoms = {}
   end
+  read_bytes(text) || scan_forms(text)
+end
+
+def read_bytes(text)
+  atoms = $read_atoms
+  short = $short_atoms
+  stack = []
+  cur = []
+  i = 0
+  n = text.bytesize
+  while i < n
+    b = text.getbyte(i)
+    if b == 32 || b == 10
+      i += 1
+    elsif b == 40   # (
+      stack.push(cur)
+      cur = []
+      i += 1
+    elsif b == 41   # )
+      raise Fail, "unbalanced parentheses" if stack.empty?
+
+      done = cur
+      cur = stack.pop
+      cur << done
+      normalise_const!(done) if done[0] == "const" && done.size >= 3 && done[1].is_a?(String) && done[2].is_a?(String)
+      i += 1
+    else
+      j = i
+      key = 0
+      if b == 34 || ((b == 36 || b == 38 || b == 64) && text.getbyte(i + 1) == 34)   # "..." $"..." &"..." @"..."
+        j += b == 34 ? 1 : 2
+        while true
+          return nil if j >= n
+
+          d = text.getbyte(j)
+          break if d == 34
+
+          if d == 92
+            return nil if text.getbyte(j + 1) == 10
+
+            j += 1
+          end
+          j += 1
+        end
+        j += 1
+      else
+        while j < n
+          d = text.getbyte(j)
+          break if d == 32 || d == 41 || d == 40 || d == 10
+          return nil if d == 34 || d < 32
+
+          key = key * 256 + d if j - i < 7
+          j += 1
+        end
+        key = 0 if j - i > 7
+      end
+      if key != 0
+        a = short[key]
+        if a.nil?
+          a = read_atom(text.byteslice(i, j - i))
+          short[key] = a
+        end
+      else
+        t = text.byteslice(i, j - i)
+        a = atoms[t] || read_atom(t)
+      end
+      cur << a
+      i = j
+    end
+  end
+  raise Fail, "unbalanced parentheses" unless stack.empty?
+
+  cur
+end
+
+# String#scan over TOKEN_RE (no capture groups, so each match is its token).
+def scan_forms(text)
   atoms = $read_atoms
   stack = []
   cur = []
@@ -573,8 +655,9 @@ end
 # The module's forms in SSA (what reading its printed text gives), from scripts/pathb-ssa.rb's convert_module, run in
 # this process (the IR file is read once, and a second process would read it again). Its warnings go to stderr as they
 # did from a process of its own, and a function it cannot convert is reported there. live: the names the module keeps (see
-# live_names): the others are not converted, since the prune below would drop them.
-def convert(forms, live, file)
+# live_names): the others are not converted, since the prune below would drop them. release: a function's form is cut to its
+# name in forms once it is converted (its body is not read again, and a large module's are most of the live memory).
+def convert(forms, live, file, release)
   emit = lambda do |form, conv|
     next reform(form) unless conv
 
@@ -583,7 +666,7 @@ def convert(forms, live, file)
     end
     reform(conv.render_form)
   end
-  output, = convert_module(forms, live, emit)
+  output, = convert_module(forms, live, emit, release)
   error_exit("pathb-ssa.rb failed on #{file}") if output.nil?   # a function did not verify (the message is on stderr)
 
   # one level of nesting (flatten(1)): the mrbbc lowering of this script refuses flatten with an argument
@@ -791,8 +874,16 @@ def optimize_ssa_function(form)
   reform(PathbEgraph.render_form(out))
 end
 
+# (each converted function is dropped as it is optimized)
 def optimize_ssa_functions(forms)
-  forms.flat_map { |form| optimize_ssa_function(form) }
+  out = []
+  i = 0
+  while i < forms.size
+    out.concat(optimize_ssa_function(forms[i]))
+    forms[i] = nil
+    i += 1
+  end
+  out
 end
 
 # The text of an (asm-decl HEX) form: its hex digits as bytes, one line (a line ends with a newline for the assembler).
@@ -942,7 +1033,7 @@ $qbe_flags << "-A" if head_text
 # costs their time for no output (the STL route timed out on it, docs/notes/library-suite-results.md).
 live = no_prune ? nil : live_names(ir_forms)
 phase_lap("live names")
-ssa_forms = convert(ld_trap ? stub_long_double(ir_forms) : ir_forms, live, file)
+ssa_forms = convert(ld_trap ? stub_long_double(ir_forms) : ir_forms, live, file, !csky)
 phase_lap("SSA convert")
 x87_forms = ir_forms.select { |f| head(f) == "x87-thunk" }
 skipped = []
@@ -959,7 +1050,18 @@ globals = ssa_forms.select { |f| head(f) == "abi-type" } + globals
 # The string literals: top-level data forms, which the SSA text does not carry.
 globals += ir_forms.select { |f| head(f) == "data" }
 phase_lap("globals check")
+name_of = ->(x) { (x.respond_to?(:raw) ? x.raw : x.to_s).delete('"') }
 functions = ssa_forms.select { |f| head(f) == "ssa-function" }
+# The (constructor [PRIO]) and (destructor [PRIO]) functions of the module: their pointers go in the start-up tables.
+startup_markers = functions.flat_map do |f|
+  name = Qbe.symbol(name_of.call(f[1]))
+  f.drop(2).select { |p| %w[constructor destructor].include?(head(p)) }.map do |p|
+    sect = head(p) == "constructor" ? ".init_array" : ".fini_array"
+    prio = p.length > 1 ? Qbe.int_lit(p[1]) : 0
+    "# pathb-startup #{sect} #{prio} #{name}"
+  end
+end
+ssa_forms = nil
 # csky: mrbbc's dispatchers as tables (scripts/pathb-csky-dispatch.rb), in place of their functions
 dispatch = {}
 if csky
@@ -1019,7 +1121,6 @@ end
 # The module's alias forms (IR: (alias NAME TARGET KIND [weak])), kept whatever the pruning: a resolver may be live
 # only through its alias. Each becomes a `# pathb-alias` marker that marker_asm turns into the assembly directives.
 phase_lap("QBE function emit")
-name_of = ->(x) { (x.respond_to?(:raw) ? x.raw : x.to_s).delete('"') }
 alias_markers = ir_forms.select { |f| head(f) == "alias" }.map do |a|
   weak = a[4] == "weak" ? " weak" : ""
   "# pathb-alias #{a[3]} #{Qbe.symbol(name_of.call(a[1]))} #{Qbe.symbol(name_of.call(a[2]))}#{weak}"
@@ -1037,16 +1138,6 @@ weak_ref_markers = ir_forms.filter_map do |f|
   next if defined_syms.key?(name_of.call(f[1]))
 
   "# pathb-weak #{Qbe.symbol(name_of.call(f[1]))}"
-end
-
-# The (constructor [PRIO]) and (destructor [PRIO]) functions of the module: their pointers go in the start-up tables.
-startup_markers = ssa_forms.select { |f| head(f) == "ssa-function" }.flat_map do |f|
-  name = Qbe.symbol(name_of.call(f[1]))
-  f.drop(2).select { |p| %w[constructor destructor].include?(head(p)) }.map do |p|
-    sect = head(p) == "constructor" ? ".init_array" : ".fini_array"
-    prio = p.length > 1 ? Qbe.int_lit(p[1]) : 0
-    "# pathb-startup #{sect} #{prio} #{name}"
-  end
 end
 
 # File-scope asm (the IR's (asm-decl HEX) forms, from be/nfcxx_ir.c): its text goes into the object as it is, as a
