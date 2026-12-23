@@ -289,7 +289,8 @@ module PathbLto
   # The code of the module OPT (IR after the passes) to OBJ, in parts: the number of parts, or why not (a String).
   # FL: the code options. Also the back half of an ordinary compile of a large unit (scripts/pathb-cc.rb, --parts below).
   def parts_of(opt, fl, obj, prefix, jobs, min_total = 0)
-    env = { "NFCXX_LTO" => "0" }
+    # (NFCXX_RUBY_YJIT: the parts' compiles ask whether the Ruby has YJIT, scripts/pathb-cc.rb ruby_yjit?)
+    env = { "NFCXX_LTO" => "0", "NFCXX_RUBY_YJIT" => ENV["NFCXX_RUBY_YJIT"] || (defined?(RubyVM::YJIT) ? "1" : "0") }
     # more parts than processors: the time of a part grows faster than its size, and a part waits for the others only once
     want = (ENV["NFCXX_LTO_PARTITIONS"] || [3 * jobs, 16].min).to_i
     least = ENV["NFCXX_LTO_PART_MIN"].to_s.empty? ? [] : ["--min=#{ENV["NFCXX_LTO_PART_MIN"]}"]   # (the tests cut small modules)

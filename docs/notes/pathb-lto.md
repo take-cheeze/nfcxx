@@ -352,8 +352,23 @@ Measured on SQLite, where a unit is large:
   module without one skips the pass. `--hoist-pure` leaves a function that calls no pure function as it is, without its
   state and its rewrite. 42.6 s to 38.2 s of CPU on `sqlite3.c`, the same IR and report.
 
-What is left of a compile of `sqlite3.c` (about 70 s): the IR passes, 40 s on one processor, of which the inliner is 15 s,
-the three prunes 5 s and reading the 20 MB of IR 3 s.
+A second round, on which runner does the work (`ir_opt_cmd` and `ssa_build_status` in `scripts/pathb-cc.rb`), with no
+change to what is written: the object of `sqlite3.c` is the same from each.
+
+- **The IR passes of a large unit.** The native helper (the mrbbc build of `pathb-ir-opt.rb`) was used up to 2.5 MiB of
+  IR, from a measurement that had it slower than CRuby past that. It now takes about half CRuby's time on a large unit
+  (20 MB of IR: 21 s against 41 to 44 s), for three to four times the memory, so without YJIT a unit goes to it while
+  120 bytes for a byte of its IR is within a sixth of `MemAvailable` (`NFCXX_IR_OPT_MRBBC_MAX` sets the size instead).
+  Past that, from 4 MiB, the passes run under `scripts/pathb-ir-opt-par.rb`, whose forked workers do the walks of the
+  pruning and of the inliner's facts (32 to 36 s on the same unit; `NFCXX_IR_OPT_JOBS=1` for one process). A whole
+  compile of `sqlite3.c`: 74 s with CRuby's passes, 68 s with the forked runner, 57 to 61 s with the helper.
+- **The parts' SSA stage.** A part is a few MB of IR, above the 1 MiB up to which `pathb-ssa-build` ran as its native
+  helper. The helper takes a third less time there without YJIT (a 3.7 MB part: 6.4 s against 9.8 s, 290 MB), so a part
+  goes to it while its memory is within a sixteenth of what is free (up to 16 parts run at once).
+
+With both, on the same machine: `sqlite3.c` compiles in 51 to 56 s and `shell.c` in 19.5 s (72 s and 26 s before this
+round, 175 s for the two at the start), and the `-flto` link takes 62 s. What bounds the parts is their total work on 4
+processors (about 100 s of CPU in CRuby for `sqlite3.c`, the e-graph pass more than half of it), not one function.
 
 ### Where the link's time went
 

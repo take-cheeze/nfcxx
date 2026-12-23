@@ -199,36 +199,64 @@ def mrbbc_max(var, default)
   ENV[var].to_s.empty? ? default : ENV[var].to_i
 end
 
-# The command of scripts/pathb-ir-opt.rb for an IR of SIZE bytes: its compiled helper (scripts/nfcxx-mrbbc.rb, pathb-ir-opt;
-# the same arguments, output and status) when it is built and fresh and the IR is at most NFCXX_IR_OPT_MRBBC_MAX bytes
-# (default 2.5 MiB), else CRuby on the script. The helper starts in a few milliseconds where CRuby takes about 60 and is
-# faster in total on the test suite's units (up to 2.4 MB of IR), but on a real library's unit (nlohmann/json, 28 MB of IR)
-# it is about 10% slower than CRuby with a heap 8 times CRuby's (docs/notes/mrbbc-pathb-speed.md, "pathb-ssa-build and the
-# size cutoffs"). NFCXX_PATHB_IR_OPT_BACKEND=ruby always runs CRuby; =mrbbc always the helper, whatever the size (and
-# refuses when it is not built and fresh).
 # The largest merged module (bytes of IR) whose passes run as the native helper: NFCXX_IR_OPT_MRBBC_LTO_MAX, else what
 # keeps the helper's memory (about 80 bytes for a byte of IR, counted as 120) within a quarter of MemAvailable, and
 # 16 MiB where /proc/meminfo does not say.
 def lto_helper_max
   return ENV["NFCXX_IR_OPT_MRBBC_LTO_MAX"].to_i unless ENV["NFCXX_IR_OPT_MRBBC_LTO_MAX"].to_s.empty?
-  line = File.file?("/proc/meminfo") ? File.readlines("/proc/meminfo").find { |l| l.start_with?("MemAvailable:") } : nil
-  kb = line ? line.split[1].to_i : 0
-  kb > 0 ? kb * 1024 / 480 : 16 * 1024 * 1024
+  free = mem_available
+  free > 0 ? free / 480 : 16 * 1024 * 1024
 end
 
+# MemAvailable of /proc/meminfo in bytes, 0 where it is not there
+def mem_available
+  line = File.file?("/proc/meminfo") ? File.readlines("/proc/meminfo").find { |l| l.start_with?("MemAvailable:") } : nil
+  line ? line.split[1].to_i * 1024 : 0
+end
+
+# Whether RUBY has YJIT (the scripts enable it themselves, and a helper is then not the faster choice on a large input).
+# NFCXX_RUBY_YJIT=0|1 answers without starting it (scripts/pathb-lto.rb sets it for the parts it compiles).
+def ruby_yjit?
+  return ENV["NFCXX_RUBY_YJIT"] == "1" unless ENV["NFCXX_RUBY_YJIT"].to_s.empty?
+  system(RUBY, "-e", "exit(defined?(RubyVM::YJIT) ? 0 : 1)", out: File::NULL, err: File::NULL) == true
+end
+
+# The largest unit (bytes of IR) whose passes run as the native helper in an ordinary compile: NFCXX_IR_OPT_MRBBC_MAX when
+# it is set. Else 2.5 MiB, below which the helper wins by its start alone, or, where the Ruby has no YJIT, what keeps the
+# helper's memory within a sixth of MemAvailable (a build runs several compiles at once): the helper takes about half
+# CRuby's time on a large unit (sqlite3.c, 20 MB of IR: 21 s against 41 s) for three to four times its memory.
+def unit_helper_max(yjit)
+  return ENV["NFCXX_IR_OPT_MRBBC_MAX"].to_i unless ENV["NFCXX_IR_OPT_MRBBC_MAX"].to_s.empty?
+  yjit ? 2560 * 1024 : [2560 * 1024, mem_available / 720].max
+end
+
+# The command of scripts/pathb-ir-opt.rb for an IR of SIZE bytes (the same arguments, output and status whichever runs):
+# - its compiled helper (scripts/nfcxx-mrbbc.rb, pathb-ir-opt) when it is built and fresh and the IR is small enough for
+#   the memory the helper takes: unit_helper_max for a unit, lto_helper_max for the merged module of a link (--lto-ir),
+#   which is one run and may take a quarter of the free memory. The helper starts in a few milliseconds where CRuby takes
+#   about 60, and on large modules it takes about half CRuby's time (an 11.7 MB module: 29 s under CRuby 3.3, 16 s native,
+#   15 s under YJIT; SQLite's merged 29 MB: 46 s and 24 s) at about 80 bytes of memory for a byte of IR (1.2 GB against
+#   280 MB, 2.3 GB against 730 MB). With YJIT the script enables it itself and only a small IR goes to the helper;
+# - else, from 4 MiB of IR, scripts/pathb-ir-opt-par.rb: the same passes with the walks of the pruning and of the
+#   inliner's facts on forked workers (sqlite3.c: 32 to 36 s against 41 to 44 s); NFCXX_IR_OPT_JOBS=1 keeps one process;
+# - else CRuby on the script.
+# NFCXX_PATHB_IR_OPT_BACKEND=ruby always runs CRuby on the script; =mrbbc always the helper, whatever the size (and refuses
+# when it is not built and fresh).
 def ir_opt_cmd(size)
   ruby = [RUBY, File.join(ROOT, "scripts", "pathb-ir-opt.rb")]
-  forced = ENV["NFCXX_PATHB_IR_OPT_BACKEND"] == "mrbbc"
-  # The merged module of a link (--lto-ir) is large, and it is one run: where the Ruby has no YJIT, the helper is the faster
-  # of the two (an 11.7 MB module: 29 s under CRuby 3.3, 16 s native, 15 s under YJIT; SQLite's 29 MB: 46 s and 24 s), with
-  # three to four times the memory, about 80 bytes for a byte of IR (1.2 GB against 280 MB, 2.3 GB against 730 MB). So it is
-  # used while that is a quarter of the memory the machine has free (lto_helper_max), or up to
-  # NFCXX_IR_OPT_MRBBC_LTO_MAX bytes of IR when that is set. With YJIT the script enables it itself.
-  forced ||= LTO[:ir] && ENV["NFCXX_PATHB_IR_OPT_BACKEND"].to_s.empty? && size <= lto_helper_max &&
-             !system(RUBY, "-e", "exit(defined?(RubyVM::YJIT) ? 0 : 1)", out: File::NULL, err: File::NULL)
-  return ruby unless forced || size <= mrbbc_max("NFCXX_IR_OPT_MRBBC_MAX", 2560 * 1024)
-  exe = NfcxxMrbbc.exe("pathb-ir-opt")
-  exe ? [exe] : ruby
+  backend = ENV["NFCXX_PATHB_IR_OPT_BACKEND"].to_s
+  return ruby if backend == "ruby"
+  helper = backend == "mrbbc" || size <= 2560 * 1024
+  unless helper
+    yjit = ruby_yjit?
+    helper = size <= unit_helper_max(yjit)
+    helper ||= LTO[:ir] && !yjit && size <= lto_helper_max
+  end
+  helper &&= ENV["NFCXX_IR_OPT_MRBBC_MAX"].to_s.empty? || backend == "mrbbc" || LTO[:ir] || size <= ENV["NFCXX_IR_OPT_MRBBC_MAX"].to_i
+  exe = helper ? NfcxxMrbbc.exe("pathb-ir-opt") : nil
+  return [exe] if exe
+  return [RUBY, File.join(ROOT, "scripts", "pathb-ir-opt-par.rb")] if size >= 4 * 1024 * 1024 && ENV["NFCXX_IR_OPT_JOBS"] != "1"
+  ruby
 rescue NfcxxMrbbc::Unavailable => e
   die(e.message)
 end
@@ -275,7 +303,11 @@ def ssa_build_status(timeout_s, args, err, size)
   script = [RUBY, "-r", File.join(ROOT, "scripts", "pathb-ssa-parallel.rb"), *script] if LTO[:ir] && !LTO[:part] && ENV["NFCXX_SSA_JOBS"] != "1"
   forced = ENV["NFCXX_PATHB_SSA_BUILD_BACKEND"] == "mrbbc"
   exe = begin
-    NfcxxMrbbc.exe("pathb-ssa-build") if forced || size <= mrbbc_max("NFCXX_SSA_BUILD_MRBBC_MAX", 1024 * 1024)
+    # A part of a module (--lto-part) is a few MB of IR, where the helper now takes about a third less time than CRuby
+    # without YJIT (a 3.7 MB part of sqlite3.c: 6.4 s against 9.8 s, 290 MB, the same assembly). Up to 16 parts run at once,
+    # so a part goes to the helper while 120 bytes for a byte of its IR is within a sixteenth of the free memory.
+    part = LTO[:part] && ENV["NFCXX_SSA_BUILD_MRBBC_MAX"].to_s.empty? && size <= mem_available / 1920 && !ruby_yjit?
+    NfcxxMrbbc.exe("pathb-ssa-build") if forced || part || size <= mrbbc_max("NFCXX_SSA_BUILD_MRBBC_MAX", 1024 * 1024)
   rescue NfcxxMrbbc::Unavailable => e
     die(e.message)
   end
@@ -640,7 +672,8 @@ if !passes.empty? && passes != "none" && passes != "off" && ENV["PATHB_IR"].to_s
     opt_err = File.join(tmp, "#{n}.opt.err")
     st = status_of(*cmd, *irpasses, ir, out: opt_ir, err: opt_err)
     # the compiled helper failed (a construct its runtime does not lower): the Ruby script decides, as without the helper
-    if st != 0 && cmd.size == 1 && ENV["NFCXX_PATHB_IR_OPT_BACKEND"] != "mrbbc"
+    # (so does the script alone when the forked runner fails)
+    if st != 0 && cmd[1] != File.join(ROOT, "scripts", "pathb-ir-opt.rb") && ENV["NFCXX_PATHB_IR_OPT_BACKEND"] != "mrbbc"
       st = status_of(RUBY, File.join(ROOT, "scripts", "pathb-ir-opt.rb"), *irpasses, ir, out: opt_ir, err: opt_err)
     end
     if st.zero?
