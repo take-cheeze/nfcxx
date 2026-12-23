@@ -4641,9 +4641,8 @@ them, so their tests have CRuby `.want` files):
   (false). The declarations that look a method up by name count the same way when called plainly with a name operand
   that is neither a literal nor another declaration's value (`private def m`): `remove_method`, `undef_method`,
   `alias_method` (its old name), `private`, `public`, `protected`, `module_function`, `private_class_method`, and
-  `define_method` (its name replaces the def of that name; as `send(:define_method, name)` too). Sent by a literal name
-  (`send(:remove_method, name)`, `send(:private, name)`) the others are not counted: a def-only name is a NameError
-  there. Other programs' symbol tables hold no such strings.
+  `define_method` (its name replaces the def of that name). A send of one by a literal name (`send(:remove_method,
+  name)`, `send(:private, name)`) counts as the call does. Other programs' symbol tables hold no such strings.
 - `method_defined?(name)` and `method_defined?(name, inherit)` of a class or module (`mrbbc_mod_query`): as CRuby's, true
   for a public or protected instance method only (the pinned mruby counts a private one too), whether the method is the
   class's own, inherited, an included module's, an `attr_*` or a `define_method` one; one made private later (`private

@@ -5779,8 +5779,8 @@ bool testing_aliases(const mrb::Irep &irep, std::set<std::string> &testing) {
 // Whether some call that looks a method up by name takes a name that is not a literal (literal_name, the rule a send's
 // name follows). A call of a `testing` method (kTesting and its aliases) counts; so do a send of one by a literal name,
 // whatever its operand, and `instance_method` of one, whose UnboundMethod is called with any name. A kChanging
-// declaration counts as a plain call (define_method as a literal send too) unless its name operands are literals or
-// another declaration's value (declared_name).
+// declaration counts, as a plain call or a literal send (call_shape), unless its name operands are literals or another
+// declaration's value (declared_name).
 // The literal operands go to `literals`: a String one is matched as a computed name is.
 bool looks_up_computed_name(const mrb::Irep &irep, const std::set<std::string> &testing, std::set<std::string> &literals) {
   bool named = false;
@@ -5802,11 +5802,13 @@ bool looks_up_computed_name(const mrb::Irep &irep, const std::set<std::string> &
       const bool sends = call == "send" || call == "__send__" || call == "public_send";
       std::string lit;
       if (n == 0) continue;
-      if (kChanging.count(call) != 0) {
-        if (n == 15) return true;
-        for (unsigned k = call == "alias_method" ? 2 : 1; k <= (call == "define_method" ? 1 : n); ++k) {
-          if (literal_name(irep, insns, i, in.args[0] + k, lit)) keep_string(in.args[0] + k, lit);
-          else if (!declared_name(irep, insns, i, in.args[0] + k)) return true;
+      // (a literal send of a declaration is that declaration: call_shape)
+      const CallShape cs = call_shape(irep, insns, i);
+      if (kChanging.count(cs.name) != 0) {
+        if (cs.n == 15) return true;
+        for (unsigned k = cs.name == "alias_method" ? 2 : 1; k <= (cs.name == "define_method" ? 1 : cs.n); ++k) {
+          if (literal_name(irep, insns, i, cs.base + k, lit)) keep_string(cs.base + k, lit);
+          else if (!declared_name(irep, insns, i, cs.base + k)) return true;
         }
         continue;
       }
@@ -5815,9 +5817,6 @@ bool looks_up_computed_name(const mrb::Irep &irep, const std::set<std::string> &
         if (!sends) return true;
       } else if (sends && testing.count(lit) != 0) {
         return true;
-      } else if (sends && lit == "define_method" && n >= 2) {
-        if (!literal_name(irep, insns, i, in.args[0] + 2, lit)) return true;
-        keep_string(in.args[0] + 2, lit);
       } else if (!sends) {
         if ((call == "instance_method" || call == "public_instance_method") && testing.count(lit) != 0) return true;
         literals.insert(lit);

@@ -111,3 +111,4 @@ remove_method_runtime_name, undef_method_runtime_name, alias_method_runtime_name
 send_remove_method_bound, send_alias_method_bound, send_visibility_bound and send_visibility_runtime_name are CRuby's run.
 send_undef_method_bound is CRuby's run.
 literal_run_method_names and undef_self_call are CRuby's run.
+send_decl_runtime_name and send_decl_binding are CRuby's run.
