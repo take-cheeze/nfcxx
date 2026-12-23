@@ -1126,7 +1126,8 @@ void mrbbc_flt_box_share(MV *dst, double d, const MV *p, const MV *q) {
   }
   rc_fput(dst, flt_value(d));
 }
-/* Float upvars kept in a private box (mrb_lower.cpp's pvf_all; "Float upvars of blocks" in docs/notes/mrbbc-pathb.md): a
+/* Float upvars kept in a private box (mrb_lower.cpp's pvf_all; "Floats across rescues and in blocks' upvars" in
+ * docs/notes/mrbbc-pathb.md): a
  * local of a body that its blocks set from a Float operator's result holds a box that only its slot references, marked by
  * the header bit that an Array uses for fitems (no Float has items). mrbbc_pvf_set writes the double into that box in place,
  * or makes a new private box when the slot holds anything else. Every read that copies the slot's value out (the body's
@@ -4364,11 +4365,6 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
 /* SUPER and ARGARY outside a method (the main program, a class body, or a block of one): vm.c raises NoMethodError. */
 void mrbbc_no_super(void) { mrbbc_raise("NoMethodError", "super called outside of method"); }
 
-void mrbbc_super_nil(MV *dst) {
-  super_builtin_name = NULL;
-  rc_fput(dst, nil_value());
-}
-
 /* new of a Struct class with no initialize of its own: the arguments are the members, in order (missing ones are nil) */
 static void struct_init(const MV *obj, long argc, long kw) {
   MClass *c = obj_of(obj)->cls;
@@ -5569,38 +5565,6 @@ static int nested_class_value(MV *out, MClass *c, const char *name) {
   if (nested == NULL) return 0;
   set_obj(out, MRBBC_CLS, nested);
   return 1;
-}
-
-void mrbbc_remove_const(MV *dst, const MV *recv, const MV *name_arg) {
-  MClass *c;
-  MV v;
-  char held[256];
-  const char *name;
-  long sym;
-  MConst **pp;
-  if (tag_of(recv) != MRBBC_CLS) no_method("remove_const", recv);
-  c = cls_of(recv);
-  check_mutable(recv);
-  name = name_cstr(name_arg, held, sizeof held);
-  sym = intern(name);
-  for (pp = &c->consts; *pp != NULL; pp = &(*pp)->next) {
-    if ((*pp)->sym == sym) {
-      MConst *e = *pp;
-      *pp = e->next;
-      meth_epoch++;
-      rc_fput(dst, e->val);
-      return;
-    }
-  }
-  if (nested_class_value(&v, c, name)) {
-    rc_fput(dst, v);
-    return;
-  }
-  {
-    char msg[512];
-    snprintf(msg, sizeof msg, "constant %s::%s not defined", c->name, name);
-    mrbbc_raise("NameError", msg);
-  }
 }
 
 /* deprecate_constant(names...) of a class or module: CRuby only warns when a deprecated constant is read (and with -W:deprecated), so the
@@ -23966,10 +23930,6 @@ void mrbbc_between(MV *dst, const MV *recv, const MV *lo, const MV *hi) {
   mrbbc_gc_leave(&frame);
 }
 
-int mrbbc_is_class_new(const MV *recv) {
-  return tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_CLASS);
-}
-
 /* The kind of a new call with argc arguments (emit_new): 1 for Class.new (none or one argument) and for WeakRef.new(target)
  * (mrbbc_class_new makes either), 2 for Hash.new(default), 3 for Array.new (up to two arguments), 0 for any other receiver. */
 int mrbbc_new_kind(const MV *recv, long argc) {
@@ -25121,14 +25081,6 @@ void mrbbc_ary_last(MV *dst, const MV *recv, const MV *count) {
   }
   rc_fput(dst, roots[1]);
   mrbbc_gc_leave(&frame);
-}
-
-/* Hash#fetch(key, default): the value of a present key, else default. */
-void mrbbc_hash_fetch_dflt(MV *dst, const MV *recv, const MV *key, const MV *dflt) {
-  long idx;
-  if (tag_of(recv) != MRBBC_HASH) mrbbc_raise("NotImplementedError", "fetch with a default of a receiver other than a Hash is not lowered yet");
-  idx = hash_index(hash_of(recv), key);
-  rc_fput(dst, idx >= 0 ? hash_of(recv)->vals[idx] : *dflt);
 }
 
 /* Integer#to_s(base) for an Integer receiver: the digits in base 2 to 36 (lowercase), a leading "-" when negative. */
@@ -29007,9 +28959,10 @@ void mrbbc_process_send(MV *dst, const MV *argv, long argc, long kw, const char 
  * object's class and instance variables, an instance variable's value and next, a method's next, a class's methods,
  * instance variables, superclass and next; a closure's self. Symbols are interned names and immediates hold no pointer.
  * The threshold: a collection runs before an allocation once the bytes allocated since the last one would pass it. By default
- * it is max(2 * live, GC_MIN_THRESHOLD) with GC_MIN_THRESHOLD 4 MiB on a hosted Unix or Windows target, and max(live / 2,
- * 32 KiB) elsewhere (a microcontroller such as the Wio Terminal's, with 192 KiB of SRAM; -DMRBBC_GC_MIN_THRESHOLD=bytes and
- * -DMRBBC_GC_GROWTH_PERCENT=n set them). An object allocation that finds no memory collects and tries once more, and a
+ * it is max(3 * live, GC_MIN_THRESHOLD) with GC_MIN_THRESHOLD 16 MiB on a hosted Unix or Windows target, and max(live / 2,
+ * 32 KiB) elsewhere, 16 KiB with MRBBC_SMALL_SYMBOLS (a microcontroller such as the Wio Terminal's, with 192 KiB of SRAM;
+ * -DMRBBC_GC_MIN_THRESHOLD=bytes and -DMRBBC_GC_GROWTH_PERCENT=n set them). An object allocation that finds no memory
+ * collects and tries once more, and a
  * fiber's stack counts towards the threshold. MRBBC_GC_THRESHOLD=N in the environment forces it to N bytes, so 1 collects
  * before every allocation (the tests use it); mrbbc_gc_set_threshold does the same from the program. The collector is off until mrbbc_run
  * starts the entry, and again after it returns (the result is printed then, and nothing there can move or free it). */
