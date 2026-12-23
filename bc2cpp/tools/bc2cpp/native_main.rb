@@ -5,16 +5,9 @@
 # RITE or slot bytecode through mrbbc_lower / slot lowerers and Open3.capture3.
 
 module Bc2cppNative
-  CPP_INPUTS = %w[BC2CPP_BUILD_GEMS NATIVE_SRCS FOREIGN_RUBY_SRCS BC2CPP_LINKED_NATIVE_SRCS BC2CPP_LINKED_RUBY_SRCS
-                  ONLY_OWNERS OTHER_OWNERS BC2CPP_TYPE_FACTS].freeze
-  FORMATS = {
-    'ruby' => '.rb', 'rite' => '.mrb', 'lua54' => '.luac', 'squirrel' => '.cnut',
-    'mpy' => '.mpy', 'quickjs' => '.qjsbc', 'yarv' => '.yarb'
-  }.freeze
-  LOWERERS = {
-    'lua54' => 'lua54_lower', 'squirrel' => 'sq_lower',
-    'mpy' => 'mpy_lower', 'quickjs' => 'qjs_lower', 'yarv' => 'yarvbc_lower'
-  }.freeze
+  CPP_INPUTS = Bc2cppFormats::CPP_INPUTS
+  FORMATS = Bc2cppFormats::FORMATS
+  LOWERERS = Bc2cppFormats::LOWERERS
   BANNER = 'Usage: bc2cpp [options] file [file.rb ...]'
 
   def self.set_once(options, key, value, flag)

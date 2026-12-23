@@ -132,6 +132,7 @@ class NfccEffects
   def run(argv, environment)
     $stdout.flush
     $stderr.flush
+    argv = gcc_lto(argv)
     ok = environment ? system(environment, *argv) : system(*argv)
     return 0 if ok
 
@@ -167,6 +168,47 @@ class NfccEffects
     raise PathbExit.new(1)
   end
 
+  # -flto on Path B with sources on a link's command line: their temporaries are slim unless the command or the environment
+  # chose (driver-loop.rb, link_mode). Returns whether this set the mode.
+  def lto_slim_auto(state)
+    return false unless ENV["NFCXX_LTO"] == "1" && ENV["NFCXX_LTO_SLIM"].to_s.empty? && state.backend == "pathb" &&
+                        state.inputs.any? { |e| e.start_with?("c:") }
+    ENV["NFCXX_LTO_SLIM"] = "1"
+    true
+  end
+
+  def lto_slim_off
+    ENV["NFCXX_LTO_SLIM"] = "0"
+  end
+
+  # -flto on the gcc backend (docs/notes/pathb-lto.md, "The gcc backend"): the C is gcc's to compile, so the option is gcc's
+  # own. A compile gets -flto (with the object's code too unless -fno-fat-lto-objects was given), a link -flto=auto, and
+  # -fno-lto at a link takes the objects' own code. Added here, to the command as it runs, because the option loop keeps the
+  # harmless -f options away from gcc (gccplain).
+  def gcc_lto(argv)
+    lto = ENV["NFCXX_LTO"].to_s
+    return argv unless argv[0] == "gcc" && !lto.empty? && (argv & %w[-E -M -MM]).empty?
+    compile = argv.include?("-c") || argv.include?("-S")
+    if lto == "1" && compile then [*argv, "-flto", ENV["NFCXX_LTO_SLIM"] == "1" ? "-fno-fat-lto-objects" : "-ffat-lto-objects"]
+    elsif lto == "1" then [*argv, "-flto=auto"]
+    elsif !compile && argv.any? { |a| a.end_with?(".o") } then [*argv, "-fno-lto"]
+    else argv
+    end
+  end
+
+  # -flto (NFCXX_LTO=1, docs/notes/pathb-lto.md): the Path B link command, where the objects and archive members that carry
+  # their unit's IR are replaced by one object compiled from the merged module (scripts/pathb-lto.rb); as given when that
+  # step fails.
+  def lto_link(objs, env)
+    return objs unless ENV["NFCXX_LTO"] == "1" && objs.any? { |f| f.end_with?(".o", ".a") }
+
+    $stdout.flush
+    $stderr.flush
+    out, ok = capture_stdout([RbConfig.ruby, File.join(ROOT, "scripts/pathb-lto.rb"), "--dir=#{env.tmp}/lto", "--", *objs], err: $stderr)
+    raise PathbExit.new(1) if !ok && $?.exitstatus == 1   # a slim object (-fno-fat-lto-objects) whose IR did not compile
+    ok && !out.empty? ? out.split("\n") : objs
+  end
+
   # exec: the process is replaced, so the temporary directory goes first
   def exec(argv)
     $stdout.flush
@@ -185,6 +227,14 @@ if $PROGRAM_NAME == __FILE__
   $nfcc_setup = ->(config) { front_setup(config) }
   $nfcc_effects = NfccEffects.new
   argv = ARGV.dup
+  # -flto[=VALUE] / -fno-lto (the last wins): link-time optimization on Path B (docs/notes/pathb-lto.md), exported as NFCXX_LTO
+  # for scripts/pathb-cc.rb and the link. -flto=VALUE is read as -flto (the value is gcc's partitioning, which there is none of).
+  lto_flag = argv.reverse.find { |a| a == "-flto" || a.start_with?("-flto=") || a == "-fno-lto" }
+  ENV["NFCXX_LTO"] = lto_flag == "-fno-lto" ? "0" : "1" if lto_flag
+  # -fno-fat-lto-objects / -ffat-lto-objects (the last wins): slim objects, the IR and no code (NFCXX_LTO_SLIM)
+  slim_flag = argv.reverse.find { |a| a == "-fno-fat-lto-objects" || a == "-ffat-lto-objects" }
+  ENV["NFCXX_LTO_SLIM"] = slim_flag == "-fno-fat-lto-objects" ? "1" : "0" if slim_flag
+  argv = argv.map { |a| a.start_with?("-flto=") ? "-flto" : a }
   # .hs inputs (docs/notes/haskell.md): MicroHs translates them to C first; the rest of nfcc sees only C
   require_relative "nfcc-hs"
   hs_tmp = nil
