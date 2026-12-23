@@ -81,6 +81,7 @@ typedef struct ir_omp_dir {
   int ncl;
   int d;                           /* the depth its statements are written at */
   int bad;                         /* it has been refused */
+  a_source_position at;            /* of its statement */
 } ir_omp_dir;
 
 static void ir_omp_refuse(ir_omp_dir *o, const char *why)
@@ -629,6 +630,15 @@ static void ir_omp_section_end(ir_omp_copy *c)
   if (c->cls) ir_omp_each(c->count, ir_omp_section_dtor, c);
   ir_emit(ir_fmt("(eval (call void &\"free\" %s))", ir_let("(ptr void)", ir_fmt("(offset %s 0)", c->copy))));
 }
+/* The end of the copies made since mark, in code that leaves their construct by a jump. */
+static void ir_omp_leave_copies(ir_omp_dir *o, ir_omp_copy *mark)
+{
+  ir_omp_copy *c;
+  for (c = ir_omp_copies; c != mark && c != NULL; c = c->prev)
+    if (c->count != NULL) ir_omp_section_end(c);
+    else if (c->cls && c->item != NULL) ir_omp_class_op(o, "dtor", c->item, c->copy, NULL);
+}
+
 static void ir_omp_drop(ir_omp_copy *mark)
 {
   while (ir_omp_copies != mark) {
@@ -1342,6 +1352,11 @@ typedef struct ir_omp_ctx {
   int kind;                        /* 0: a teams or target region */
   int cu, id;                      /* the cleanups open around it; its label's number, once something jumps there */
   ir_omp_scope *scopes;
+  ir_omp_copy *copies;             /* the ones dropped after its end */
+#if IR_EH_TABLES
+  unsigned long region;            /* what an exception thrown at its end would destroy */
+  ir_eh_frame *frame;
+#endif
   struct ir_omp_ctx *prev;
 } ir_omp_ctx;
 static ir_omp_ctx *ir_omp_ctxs;
@@ -1354,6 +1369,11 @@ static void ir_omp_push(ir_omp_ctx *c, int kind)
   c->cu = ir_cu_n;
   c->id = 0;
   c->scopes = ir_omp_scopes;
+  c->copies = ir_omp_copies;
+#if IR_EH_TABLES
+  c->region = ir_eh_region;
+  c->frame = ir_eh_cur;
+#endif
   c->prev = ir_omp_ctxs;
   ir_omp_ctxs = c;
 }
@@ -1369,23 +1389,67 @@ static void ir_omp_pop(ir_omp_ctx *c)
 #endif
 }
 
+/* The regions that are current here and not at the end of c, as an exception would go through them (ir_eh_pad_walk): run their
+   cleanups (write), or say whether that is possible and v's is one of them. */
+static int ir_omp_unwind(ir_omp_ctx *c, a_variable_ptr v, int write)
+{
+#if IR_EH_TABLES
+  unsigned long r = ir_eh_region;
+  ir_eh_frame *f = ir_eh_cur;
+  int guard = 0, found = 0, j;
+  for (;;) {
+    unsigned long bound = f == c->frame ? c->region : f != NULL ? f->entry_region : null_eh_region_number;
+    while (r != bound && r != null_eh_region_number) {
+      unsigned long run[IR_EH_MAXRUN];
+      int nr;
+      if (guard++ > 100000 || r >= (unsigned long)ir_eh_nrt) return 0;
+      nr = ir_eh_run(r, bound, run);
+      for (j = nr - 1; j >= 0; j--) {
+        ir_eh_rte *e = &ir_eh_rt[run[j]];
+        a_constant_ptr h = e->handle;
+        long long k = (e->flags & IR_RDF_ARRAY) ? ir_eh_int(h) : -1;
+        if (write && !ir_eh_cleanup((int)run[j])) return 0;
+        if (k >= 0 && k < ir_eh_nat) h = ir_eh_at[k].handle;
+        if (h != NULL && h->kind == ck_stack_offset && h->variant.stack_offset.variable == v) found = 1;
+      }
+      r = ir_eh_rt[run[nr - 1]].next;
+    }
+    if (f == c->frame) return r == bound && (write || found);
+    if (f == NULL || f->action != NULL || f->free_thr) return 0;
+    r = f->entry_region;
+    f = f->parent;
+  }
+#else
+  (void)c; (void)v; (void)write;
+  return 0;
+#endif
+}
+
 /* When b (a bool operand) is true, go to the end of the construct. */
 static void ir_omp_exit(ir_omp_dir *o, ir_omp_ctx *c, const char *b)
 {
-  int d = ir_depth;
+  int d = ir_depth, live = 0;
   ir_omp_scope *r;
   a_variable_ptr v;
   for (r = ir_omp_scopes; r != NULL && r != c->scopes; r = r->prev)
-    for (v = r->scope->nonstatic_variables; v != NULL; v = v->next)
-      if (!C_mode() && !ir_omp_isref(v) && type_has_nontrivial_destructor(ir_omp_elem(v->type))) {
-        ir_omp_refuse(o, ir_fmt("it can leave the scope of `%s`, whose class has a destructor", ir_name_or(v->source_corresp.name, "a variable")));
+    for (v = r->scope->nonstatic_variables; v != NULL; v = v->next) {
+      a_source_position *q = &v->source_corresp.decl_position;
+      if (C_mode() || ir_omp_isref(v) || !type_has_nontrivial_destructor(ir_omp_elem(v->type))) continue;
+      if (q->seq > o->at.seq || (q->seq == o->at.seq && q->column >= o->at.column)) continue;       /* made after it */
+      live = 1;
+      if (v->source_corresp.name == NULL) continue;      /* a temporary: it may be gone; one whose life a reference extends has its region */
+      if (!ir_omp_unwind(c, v, 0)) {
+        ir_omp_refuse(o, ir_fmt("it can leave the scope of `%s`, whose class has a destructor, and the cleanup is not known", ir_name_or(v->source_corresp.name, "a variable")));
         return;
       }
+    }
   if (c->id == 0) c->id = ++ir_omp_nlabel;
   ir_line(d, ir_fmt("(if %s", b));
   ir_line(d + 1, "(then");
   ir_depth = d + 2;
   ir_cu_run(c->cu, d + 2);
+  if (live && !ir_omp_unwind(c, NULL, 1)) ir_omp_refuse(o, "a cleanup that is not supported");
+  ir_omp_leave_copies(o, c->copies);
   ir_line(d + 2, ir_fmt("(goto \"omp.cancel.%d\")", c->id));
   ir_close(2);
   ir_depth = d;
@@ -2570,6 +2634,7 @@ static void ir_omp_parallel_with(ir_omp_dir *o, ir_omp_dir *in, a_statement_ptr 
   /* a loop's bounds are read before its variable is private: the clauses of the loop are applied by ir_omp_for */
   ir_omp_no_private = strcmp(o->name, "parallel") != 0 && s->kind == stmk_for ? ir_omp_loop_var(s) : NULL;
   ir_omp_data(o, "|private|firstprivate|reduction|", mark);
+  ctx.copies = ir_omp_copies;
   ir_omp_no_private = NULL;
   if (!o->bad) {
     if (in != NULL) { in->d = ir_depth; ir_omp_dir_do(in, s, p, n); }
@@ -2802,6 +2867,7 @@ static void ir_omp_task(ir_omp_dir *o, a_statement_ptr s, a_pragma_ptr *p, int n
     ir_omp_copies = c;
   }
   if (!o->bad) ir_omp_data(o, loop ? "|private|lastprivate|reduction|in_reduction|" : "|private|in_reduction|", mark);
+  ctx.copies = ir_omp_copies;
   if (!o->bad && !loop) ir_omp_plain(s, p, n, d + 2);
   if (!o->bad && loop) {
     a_type_ptr ul = integer_type((an_integer_kind)ik_unsigned_long);
@@ -3033,6 +3099,7 @@ static void ir_omp_dir_do(ir_omp_dir *o, a_statement_ptr s, a_pragma_ptr *p, int
 {
   const char *name = o->name, *rest;
   int i, d = ir_depth, across;
+  o->at = s->position;
 #define IS(w) (strcmp(name, w) == 0)
   if (ir_omp_inscan(o) && strstr(name, "for") == NULL && strstr(name, "simd") == NULL) { ir_omp_refuse(o, "`reduction(inscan, ...)` on this directive"); return; }
   if (IS("scan")) {
