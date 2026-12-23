@@ -20,7 +20,9 @@ S.set_global("add", S.native("add", [](nfcast::js::State& S, const nfcast::js::C
 nfcast::js::Result r = S.exec("[1, 2, 3].map(x => add(x, 10)).join()", "main.js");       // r.value: "11,12,13"
 ```
 
-**This is the first milestone, not a QuickJS replacement yet**: see "What is missing" and "The way to mruby-mvjs" below.
+**Not a QuickJS replacement yet**: see "What is missing" and "The way to mruby-mvjs" below. On test262 (revision
+`2d7b22ad5277`, each file in sloppy and strict mode) it passes 30,591 of 54,110 files (56.5%), where the quickjs-ng that
+rpg-maker-clone pins passes 83.2%; `tests/nfcast-js/test262.py` measures it.
 
 ## Layout
 
@@ -34,6 +36,9 @@ nfcast::js::Result r = S.exec("[1, 2, 3].map(x => add(x, 10)).join()", "main.js"
 | `nfcast_js_obj.cpp` | the collector, strings, properties, conversions, number formatting, iteration, the value API |
 | `nfcast_js_lib.cpp` | Object, Function, Array, the errors, Map, Set, the globals, the prelude (built-ins written in JavaScript) |
 | `nfcast_js_text.cpp` | String, Number, Boolean, Symbol, Math, JSON |
+| `nfcast_js_more.cpp` | Reflect, the symbol registry and the well-known symbols, the URI functions |
+| `nfcast_js_regex.cpp` | the regular expression compiler and matcher, RegExp objects |
+| `nfcast_js_typed.cpp` | ArrayBuffer, the typed arrays, DataView |
 
 Tests: `tests/nfcast-js/run.sh` (below). `NFCAST_JS_DIS=1` prints the bytecode of every compiled function on stderr.
 
@@ -73,6 +78,36 @@ is only known when the function is compiled, so accesses are emitted as local on
 per iteration. After compiling, `Compiler::measure` walks the bytecode and computes the stack depth at every instruction:
 the deepest is what a call reserves, and two ways to an instruction that disagree are reported as a compiler bug.
 
+### Generators and async functions
+
+A generator is its frame while the frame is not running: at a `yield` the frame's slice of the value stack and its handlers
+are saved in the generator object and the frame is popped; `next` / `throw` / `return` put them back at whatever stack
+position the caller is at (`do_call` turns the three methods into the resumption in place, so a generator call does not
+nest a run either). `return()` raises a marker that only the frame's `finally` handlers see. `yield*` forwards `next`,
+`throw` and `return` to the delegate.
+
+An async function is the same coroutine driven by promise reactions: called, it runs up to its first `await`; each settled
+promise resumes it (`async_step`), and its completion settles the promise the caller got. An async generator queues its
+`next` / `throw` / `return` requests and serves one at a time. Promise itself is written in JavaScript in the prelude over
+a native job queue, which `State::exec` and `State::call` drain before they return (`State::run_jobs`).
+
+A `for-of` loop left early (break, return, an outer continue, an exception) closes its iterator; array destructuring steps
+the iterator only as far as the pattern goes, then closes it.
+
+### Classes
+
+A class has a scope of its own with its name and one variable per private name: the name's symbol, made anew each time the
+class is evaluated. `#x` is thus an ordinary closure variable (an undeclared one is a compile error) and a private member
+is an own property keyed by that symbol, never listed. Instance fields and private methods are installed by a function the
+compiler makes up, run at the start of a base constructor and after `super()` in a derived one.
+
+### Regular expressions
+
+A pattern is compiled to a small program for a backtracking matcher with an explicit backtrack stack (only a lookaround
+nests a run), so a long match does not use the C stack. A lookbehind is compiled right to left. `RegExp.prototype.exec` and
+the flag getters are native; `test`, `flags`, `toString` and the `Symbol.match` / `matchAll` / `replace` / `search` /
+`split` methods are the specification's algorithms in the prelude, and the String methods dispatch to them.
+
 ## Values and the heap
 
 A `Value` is 16 bytes: a tag (undefined, null, boolean, a double, a string, a symbol, an object) and the payload. All numbers
@@ -89,38 +124,46 @@ run (JavaScript called from C) does not collect. A host that keeps a value acros
 ## What is supported
 
 - **Syntax**: `var` / `let` / `const`, functions (declarations, expressions, arrows, defaults, rest, `arguments`), closures,
-  classes (`extends`, `super`, static members, accessors, computed names; subclasses of Error, Array, Map, Set and of host
-  natives), object and array literals (shorthand, computed keys, methods, accessors, spread, `__proto__`), template literals,
-  destructuring (declarations, parameters, assignments, defaults, rest), spread calls, every operator including `**`, `??`,
-  `?.` and the logical assignments, `for` / `for-in` / `for-of` / `while` / `do`, labels, `switch`, `try` / `catch` /
-  `finally`, automatic semicolon insertion, sloppy and strict `this`.
-- **Built-ins**: Object (keys, values, entries, assign, create, defineProperty(ies), get/setPrototypeOf, freeze / seal /
-  preventExtensions and their tests, getOwnPropertyNames / Descriptor / Symbols, is, hasOwn, fromEntries), Function (call,
-  apply, bind, the `Function` constructor), Array, String, Number, Boolean, Symbol (`Symbol()`, `Symbol.iterator`), Math,
-  JSON, Map, Set, the iteration protocol, Error and its six subtypes (`cause`, `stack`), `parseInt`, `parseFloat`, `isNaN`,
-  `isFinite`, `globalThis`, `console`, `Date.now()`, indirect `eval`.
+  generators and `yield*`, `async` / `await`, async generators and `for await`, classes (`extends`, `super`, static members,
+  accessors, computed names, fields, private names and methods, static blocks; subclasses of Error, Array, Map, Set and of
+  host natives), object and array literals (shorthand, computed keys, methods, accessors, spread, `__proto__`), template
+  literals and tagged templates, regular expression literals, destructuring (declarations, parameters, assignments,
+  defaults, rest), spread calls, every operator including `**`, `??`, `?.` and the logical assignments, `new.target`,
+  `for` / `for-in` / `for-of` / `while` / `do`, labels, `switch`, `try` / `catch` / `finally`, automatic semicolon insertion,
+  sloppy and strict code (a write that cannot be made throws in strict code).
+- **Built-ins**: Object, Function (call, apply, bind, the `Function` constructor), Array, String, Number, Boolean, Symbol
+  (the registry and the well-known symbols `iterator`, `asyncIterator`, `hasInstance`, `toPrimitive`, `toStringTag`,
+  `species`), Math, JSON, Map, Set, Promise, RegExp, ArrayBuffer (resizable too), the typed arrays, DataView, Reflect, the
+  iteration protocol, Error and its subtypes (`cause`, `stack`, AggregateError), the URI functions, `parseInt`,
+  `parseFloat`, `isNaN`, `isFinite`, `globalThis`, `console`, `queueMicrotask`, `Date.now()`, indirect `eval`.
 
 ## What is missing
 
 Each of these is a `SyntaxError` naming it, or an absent global, not a silent difference:
 
-- Regular expressions (literals and `RegExp`); the string methods take string patterns only.
-- Generators, `async` / `await`, Promise and a job queue.
-- Modules (`import` / `export`), tagged templates, class fields and private members, `new.target`, `with`, BigInt,
-  accessor properties on array indices.
-- Typed arrays and ArrayBuffer, Date (beyond `Date.now()`), WeakMap / WeakSet, Proxy, Reflect, Intl.
+- Modules (`import` / `export`, dynamic `import()`), `with`, BigInt, `using` declarations.
+- Date (beyond `Date.now()`), WeakMap / WeakSet / WeakRef, Proxy, Iterator helpers, Atomics and SharedArrayBuffer,
+  Temporal, Intl.
+- In regular expressions: Unicode property escapes (`\p{...}`), the `v` flag, inline modifiers, duplicate group names.
 - Direct `eval` seeing the caller's local variables: `eval` always runs against the globals.
+- Most early errors: code the specification rejects at parse time (a redeclared `let`, `yield` as a name in a generator,
+  duplicate parameters in strict code...) is mostly accepted.
 
-And these differ from the specification on purpose:
+And these differ from the specification on purpose or for now:
 
-- A write to a read-only property, or to a frozen object, is dropped without a `TypeError` in strict code too.
 - At the top of a script `let`, `const` and `class` declare properties of the global object like `var` (no dead zone, and
   `const` is assignable there). Inside any block or function they are exact.
 - A function declaration inside a block is scoped to the block (as in strict code).
-- `toUpperCase` / `toLowerCase` cover ASCII, Latin-1 and the fullwidth forms only; `localeCompare` compares code units.
-- `JSON.parse` takes no reviver and `JSON.stringify` no replacer; `String.prototype.replace` expands `$$` and `$&` only.
+- An arrow function closes over the value `this` has when it is made: one made before `super()` returns does not see the
+  object, and `super()` cannot be called from an arrow.
+- Array species (`Symbol.species` on the result of `map`, `filter`...) is not consulted; a non-writable array `length` is
+  approximated by freezing the array.
+- `toUpperCase` / `toLowerCase` and case-insensitive matching cover ASCII, Latin-1, Latin Extended-A, basic Greek and
+  Cyrillic and the fullwidth forms only; `localeCompare` compares code units.
+- `JSON.parse` takes no reviver and `JSON.stringify` no replacer.
 - `Math.random` is a fixed-seed xorshift: the host seeds `StateImpl::rng` when it wants another sequence.
 - `console.log` renders objects in its own compact form, not Node's.
+- The matchAll iterators are kept alive by a map (there are no weak maps yet).
 
 ## The host API, next to the QuickJS calls mruby-mvjs makes
 
@@ -136,23 +179,25 @@ And these differ from the specification on purpose:
 | `JS_ThrowTypeError` / `ReferenceError`, `JS_EXCEPTION` | `State::error(type, message)` / `raise`, returning `NRes::err()` |
 | `JS_IsException`, `JS_GetException` | `Result::status`, `exc_type`, `message`, `stack`; `take_error` after a failed `get` / `set` |
 | `JS_DupValue` / `JS_FreeValue` (reference counts) | nothing per value; `pin` / `Ref` for what the host keeps across a run |
-| `JS_GetArrayBuffer`, `JS_GetTypedArrayBuffer`, `JS_NewArrayBufferCopy` | not yet (typed arrays) |
+| `JS_GetArrayBuffer`, `JS_GetTypedArrayBuffer`, `JS_NewArrayBufferCopy` | `buffer_bytes` (the bytes of a buffer or view, and its element size), `array_buffer` |
 | `JS_Eval(..., JS_EVAL_TYPE_MODULE)`, `JS_SetModuleLoaderFunc` | not yet (modules) |
-| `JS_ExecutePendingJob` | not yet (promises) |
+| `JS_ExecutePendingJob` | `exec` and `call` drain the job queue before they return; `run_jobs` |
 
 A host object (`State::host_object` with a `HostClass`) carries a data pointer with `trace` and `finalize` hooks; its
 properties are ordinary ones.
 
 ## The way to mruby-mvjs
 
-In the order the engine's own shims and the MV / MZ runtime need them:
+Regular expressions, typed arrays with the host's view of their bytes, promises with `async` / `await` and generators are
+in. What the engine's own shims and the MV / MZ runtime still need, in order:
 
-1. Regular expressions (`rpg_core.js` parses note tags and text codes with them; the Tyrano host uses them throughout).
-2. Typed arrays and ArrayBuffer with the host's borrowed views (the WebGL and canvas bindings).
-3. Promise and the job queue, then `async` / `await` and generators on the frames that already live on the heap.
-4. Direct `eval` over the caller's scope (damage formulas and script commands read locals such as `a`, `b`, `v`).
-5. Date, WeakMap, modules for MZ's loader, then a build of `mruby-mvjs` against nfcast-js behind a switch, compared frame by
-   frame with the QuickJS build.
+1. Direct `eval` over the caller's scope (damage formulas and script commands read locals such as `a`, `b`, `v`).
+2. Date, WeakMap, and modules for MZ's loader.
+3. A build of `mruby-mvjs` against nfcast-js behind a switch, compared frame by frame with the QuickJS build. No MV or MZ
+   core script has been run on nfcast-js yet.
+
+For test262 the largest remaining groups are the early errors, Proxy, the Iterator helpers, BigInt, modules and Date; the
+14% of the suite that is Temporal and Intl is out of scope (QuickJS does not pass it either).
 
 ## Tests
 
@@ -160,10 +205,15 @@ In the order the engine's own shims and the MV / MZ runtime need them:
 
 - runs every `tests/nfcast-js/cases/*.js` and compares its output with the `.out` next to it, which Node.js 22 wrote
   (`tests/nfcast-js/regen.sh`, each file as a classic script): numbers and their formatting, strings, functions, scopes,
-  objects, classes, control flow, destructuring, arrays, Map / Set / iterators, JSON, errors, and the idioms of MV's
-  `rpg_*.js` (`mv_style.js`). Each program runs twice: as is, and with a collection at every safe point;
+  objects, classes and their fields and private members, control flow, destructuring, arrays, Map / Set / iterators and
+  their closing, generators, promises and async functions, async generators, regular expressions, typed arrays, JSON,
+  errors, and the idioms of MV's `rpg_*.js` (`mv_style.js`). Each program runs twice: as is, and with a collection at every
+  safe point;
 - runs `host.cpp`: natives and their errors, values both ways, the host calling JavaScript and a native calling back, native
-  superclasses, host objects, pinned values, the limits.
+  superclasses, host objects, pinned values, promise jobs, buffers shared with the host, the limits.
+
+`tests/nfcast-js/test262.py DRIVER TEST262_DIR` scores the driver on a test262 checkout (not vendored, so not part of
+`run.sh`): every file in sloppy and strict mode, a summary per directory and each file's verdict.
 
 `NFCAST_JS_SANITIZE=1` builds with ASan and UBSan; `NFCAST_JS_FLAGS=-m32` checks 32-bit pointers, and
 `NFCAST_JS_FLAGS="-fno-exceptions -fno-rtti"` the embedded targets' flags (`.github/workflows/nfcast-js.yml` runs all four).
