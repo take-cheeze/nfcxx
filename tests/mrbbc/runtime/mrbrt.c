@@ -35843,8 +35843,22 @@ void mrbbc_core_more(MV *dst, const MV *recv, const MV *blk, const MV *args, lon
     case MRBBC_CM_EXCEPTION: {
       /* Exception#exception: itself without an argument (or with itself); with a message, a clone whose message it is
        * (exc_exception) */
-      if (tag_of(recv) == MRBBC_CLS && exception_class(cls_of(recv)))
-        mrbbc_raise("NotImplementedError", "exception object construction is not lowered yet");
+      if (tag_of(recv) == MRBBC_CLS && exception_class(cls_of(recv))) {
+        /* Klass.exception([message]) is Klass.new([message]): r[1] is the instance and r[2] the message after it, as
+         * initialize's argument vector (r[0] its block, none) */
+        MV r[4];
+        MrbbcGCFrame frame;
+        int id;
+        mrbbc_gc_enter(&frame, r, 4);
+        rc_fput(&r[0], nil_value());
+        rc_fput(&r[2], nargs != 0 ? args[0] : nil_value());
+        mrbbc_alloc(&r[1], recv);
+        id = mrbbc_find_init(&r[1], nargs, 0);
+        if (id >= 0) mrbbc_user_call(id, &r[3], &r[1], &r[0], nargs);
+        rc_fput(dst, r[1]);
+        mrbbc_gc_leave(&frame);
+        return;
+      }
       if (tag_of(recv) != MRBBC_OBJ || !exception_class(obj_of(recv)->cls)) no_method("exception", recv);
       if (nargs > 1) {
         char msg[96];

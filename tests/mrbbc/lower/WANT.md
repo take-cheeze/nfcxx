@@ -95,4 +95,4 @@ string_new_binary is CRuby's value (String.new's ASCII-8BIT result and its encod
 string_index_utf8_each_line is CRuby's value, printed as the driver prints bytes (the pinned mruby counts bytes).
 string_slice_bang_utf8 is CRuby's value, printed as the driver prints bytes (the pinned mruby counts bytes).
 exception_new and exception_new_nil_message are CRuby's value (the pinned mruby's message of an exception made with nil
-is ""); exception_equal is CRuby's run.
+is ""); exception_equal and exception_class_exception are CRuby's run.
