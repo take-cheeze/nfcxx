@@ -4633,6 +4633,11 @@ them, so their tests have CRuby `.want` files):
   `methods` and their kin) or passes a name that is not a literal to `respond_to?`, `method_defined?` (and its
   public/private/protected forms), `instance_method`, `public_instance_method` or `method`; a String literal there keeps
   that one name. Other programs' symbol tables hold no such strings.
+- `method_defined?(name)` and `method_defined?(name, inherit)` of a class or module (`mrbbc_mod_query`): as CRuby's, true
+  for a public or protected instance method only (the pinned mruby counts a private one too), whether the method is the
+  class's own, inherited, an included module's, an `attr_*` or a `define_method` one; one made private later (`private
+  :name`) or removed by `undef_method` is none, and a falsy `inherit` looks at the class itself. A method of a builtin
+  class (`String.method_defined?(:upcase)`) is still answered false, apart from Object's own, which every class has.
 - `Integer(x[, base], exception: flag)` and `Float(x, exception: flag)` (self calls; `mrbbc_kernel_conv_kw`): the one keyword
   is `exception`, true or false (CRuby's `unknown keyword: :k` and `expected true or false as exception: v` otherwise);
   false gives nil for a value that does not convert (an invalid String, nil, a value of no conversion, NaN or an
