@@ -145,4 +145,25 @@ EOF
   [[ $(./program) == 12 ]]
   grep -Eq '^mrustc-ssa hits=[1-9]' cache.log || { cat cache.log; exit 1; }
 fi
+# The digests of the input files are kept with each file's identity (objects/mrustc/file-digests). A tool whose
+# bytes change is hashed again, even with its size and modification time as they were, and the build is a miss;
+# a build without the record gives the same key.
+echo 'fn main() { println!("digests"); }' >main.rs
+cp "${NFCXX_QBE:-$root/build/qbe/qbe}" qbe-copy
+touch -d '2020-01-01 00:00:00' qbe-copy
+export NFCXX_QBE=$tmp/qbe-copy
+sleep 2.1  # the record skips a file changed in the last two seconds
+check miss digests
+check hit digests
+[ -s objects/mrustc/file-digests ] || { echo "no file-digests record"; exit 1; }
+ruby -e 'exit Marshal.load(File.binread(ARGV[0])).key?(ARGV[1]) ? 0 : 1' objects/mrustc/file-digests "$tmp/qbe-copy" ||
+  { echo "the tool is not in the file-digests record"; exit 1; }
+NFCXX_CACHE_NO_FILE_DIGESTS=1 check hit digests
+ruby -e 'File.open(ARGV[0], "r+b") { |f| f.seek(-1, IO::SEEK_END); b = f.getbyte; f.seek(-1, IO::SEEK_END); f.putc(b ^ 1) }' qbe-copy
+touch -d '2020-01-01 00:00:00' qbe-copy
+check miss digests
+check hit digests
+: >objects/mrustc/file-digests  # a damaged record is ignored and written again
+check hit digests
+unset NFCXX_QBE
 echo "mrustc cache checks passed"

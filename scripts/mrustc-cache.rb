@@ -38,6 +38,55 @@ rescue LoadError
   SHA256 = Digest::SHA256
 end
 
+# The digest of each input file, kept with the file's identity (device, inode, size and both change times) in
+# <cache>/mrustc/file-digests: the compiler and the library's metadata are megabytes that every lookup, probe and store
+# read and hashed again. A file whose times are within two seconds of now is hashed each time and not recorded, since
+# a second write in the same clock tick would leave the identity as it was (git's racy timestamp rule).
+class FileDigests
+  RACY_NS = 2_000_000_000
+
+  def initialize(cache)
+    @path = File.join(cache, "mrustc", "file-digests")
+    @known = begin
+      table = Marshal.load(File.binread(@path))
+      table.is_a?(Hash) ? table : {}
+    rescue SystemCallError, ArgumentError, TypeError, EOFError
+      {}
+    end
+    @added = false
+    @now = Process.clock_gettime(Process::CLOCK_REALTIME, :nanosecond)
+  end
+
+  def digest(file)
+    st = File.stat(file)
+    mtime = st.mtime.to_i * 1_000_000_000 + st.mtime.nsec
+    ctime = st.ctime.to_i * 1_000_000_000 + st.ctime.nsec
+    id = [st.dev, st.ino, st.size, mtime, ctime]
+    name = File.expand_path(file)
+    entry = @known[name]
+    return entry[1] if entry.is_a?(Array) && entry[0] == id && entry[1].is_a?(String) && entry[1].bytesize == 32
+
+    sum = SHA256.file(file).digest
+    if [mtime, ctime].max + RACY_NS < @now
+      @known[name] = [id, sum]
+      @added = true
+    end
+    sum
+  end
+
+  def save
+    return unless @added
+
+    require "fileutils"
+    FileUtils.mkdir_p(File.dirname(@path))
+    tmp = "#{@path}.#{Process.pid}.tmp"
+    File.binwrite(tmp, Marshal.dump(@known))
+    File.rename(tmp, @path)
+  rescue SystemCallError
+    File.unlink(tmp) if tmp && File.exist?(tmp)
+  end
+end
+
 def self_contained?(src, args)
   # mrustc's depfile does not list include! inputs. Restrict the fast path to
   # self-contained sources and options that cannot request extra outputs.
@@ -54,7 +103,7 @@ def self_contained?(src, args)
   true
 end
 
-def key(tmp, src, compiler, std, assembler, args)
+def key(tmp, src, compiler, std, assembler, args, cache = nil)
   return unless %w[MRUSTC_NFCC_KEEP MONOMIR_MIR_PATH PATHB_SSA_KEEP_QBE PATHB_SSA_TIMES
                    PATHB_SSA_REFORM_CHECK].all? { |var| ENV[var].to_s.empty? }
   qbe = ENV.fetch("NFCXX_QBE", "build/qbe/qbe")
@@ -83,7 +132,9 @@ def key(tmp, src, compiler, std, assembler, args)
     digest << SHA256.file(mir).digest
     files.concat(File.binread(mir).scan(/^crate "(.*)";$/).flatten.select { |f| File.file?(f) })
   end
-  files.each { |f| digest << f << "\0" << SHA256.file(f).digest }
+  sums = cache && ENV["NFCXX_CACHE_NO_FILE_DIGESTS"].to_s.empty? ? FileDigests.new(cache) : nil
+  files.each { |f| digest << f << "\0" << (sums ? sums.digest(f) : SHA256.file(f).digest) }
+  sums&.save
   if standalone
     # A second key replaces only the source contents with the exact MIR.
     # Keep the path, toolchain, options and library metadata in both keys.
@@ -194,13 +245,13 @@ def request(action, cache, tmp, src = nil, compiler = nil, std = nil, assembler 
     hash = if compiler.nil? && std.nil? && assembler.nil? && args.empty?
              src
            else
-             key(tmp, src, compiler, std, assembler, args)
+             key(tmp, src, compiler, std, assembler, args, cache)
            end
     link_store(cache, hash, tmp, @link_out, @link_ld, @link_cc) if hash && hash != "frontend"
     return nil
   end
 
-  hash = key(tmp, src, compiler, std, assembler, args)
+  hash = key(tmp, src, compiler, std, assembler, args, cache)
   return hash if !hash || hash == "frontend"
 
   entry = File.join(cache, "mrustc", hash)

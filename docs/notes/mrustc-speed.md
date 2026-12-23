@@ -357,3 +357,30 @@ On this host the compiled SSA helper took 529 to 570 ms for the whole module
 against 490 to 552 ms for the Ruby helper on four processes, and YJIT (Ruby 4.0.6)
 made the translator slower. Mold linked in 48 to 54 ms against 56 to 65 ms for LLD.
 
+## Where an edit build's time goes (standalone driver, 2026-12-23)
+
+`tests/mrustc/speed.rs -O`, one edited literal, warm caches, about 720 ms (rustc: about 170 ms). From an `execve` timeline and
+a wall-clock stackprof of each Ruby stage:
+
+| stage | ms |
+| --- | --- |
+| pathb-ssa-build (Ruby, function cache: 54 of 55 hits) | 270-285 |
+| monomir-to-pathb.rb | about 150 |
+| link (cc, LLD) | about 80 |
+| mrustc from the saved image | 75 |
+| cache lookup, probe and the two stores | 22 + 17 + 33 (after the link) |
+| qbe (inside the SSA stage) | 36 |
+
+The IR text is not the cost on this path. The function cache replaces each cached function by its header before the
+module is read, so `read_forms` is 15 ms and the JSON decode of the cached forms 14 ms; reading the whole 565 KB IR, as a
+build without the cache does, is 75 ms (47 ms of it the tokenizer), against 9 ms for `Marshal.load` of the same forms.
+The translator writes the IR as text and never holds it as forms, so a binary hand-over would have to build them there first.
+The SSA stage's time is spread over the wait for QBE (about 45 ms), the module context (32 ms), the emission keys (a
+`Marshal.dump` and a SHA-256 per function, about 30 ms), 110 small cache files (16 ms) and the collector (9%); the
+translator's over `String#scan` and `Regexp#match` on the MIR text (about 30%) and the collector (18%). Each Ruby stage
+also starts and loads its scripts in about 35 ms, which the session's backend worker (`scripts/mrustc-backend-session.rb`)
+already avoids.
+
+The cache helper hashed the compiler and the library's metadata at every lookup and store (IO and SHA-256 were 80% of its
+profile); it now keeps each file's digest with the file's identity (`FileDigests` in `scripts/mrustc-cache.rb`), which
+took the lookup from 41 ms to 22 ms.
