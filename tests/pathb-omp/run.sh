@@ -50,7 +50,7 @@ limit; one cxx.cpp asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address 
 limit; one atomics.c noexcept ./nfcxx --backend=pathb -O2 -fopenmp -fno-exceptions &
 for o in 0 2; do limit; one cancel4.cpp "cancel4-O$o" ./nfcxx --backend=pathb -O$o -fopenmp -fno-exceptions & done
 limit; one cancel4.cpp cancel4-asan ./nfcxx --backend=pathb -O1 -fopenmp -fno-exceptions -fsanitize=address &
-limit; one depend5.cpp depend5-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
+# (no AddressSanitizer run of a program with `depend`: libgomp's own table of dependences is reported as a leak in some runs, with gcc too)
 limit; one meta2.cpp meta2-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
 for o in 0 2; do limit; one plain.c "plain-O$o" ./nfcxx --backend=pathb -O$o -pthread & done
 wait
@@ -74,7 +74,8 @@ file_refused() {   # NAME WORDS PROGRAM
   else echo "ok $1"; fi > "$w/$1.result"
 }
 file_refused tp-auto 'not a static variable' 'template <int N> int f() {\n  int a = N;\n#pragma omp threadprivate(a)\n  return a;\n}\nint main() { return f<1>(); }\n' &
-file_refused variant "a variant that the program may" 'namespace N {\nint g(int);\n#pragma omp declare variant(g) match(construct={parallel})\nint f(int);\n}\nint main() { return N::f(0); }\n' &
+file_refused variant "a variant that the program may" 'int g(int, int);\n#pragma omp declare variant(g) match(construct={parallel})\nint f(int);\nint main() { return f(0); }\n' &
+file_refused align 'outside of a function' 'int n;\n#pragma omp allocate(n) align(sizeof(long) * 8)\nint main() { return n; }\n' &
 file_refused error 'not before\|no statement' '#pragma omp error at(execution)\nint main() { return 0; }\n' &
 wait
 

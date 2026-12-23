@@ -65,9 +65,10 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   it (`ir_omp_unwind_blocks`). A temporary is destroyed there only when a statement before that one names it.
 - `depend(iterator(...), ...)`: the front end writes the code that counts the items and fills libgomp's array, a statement expression with
   the iterators as loops (`nfcxx_omp_depend_iterators`). The array is `malloc`'s, freed after the call that takes it.
-- `declare variant(F) match(...)` before a function of the file: a call of the function calls `F` where the selector matches
-  (`ir_omp_variant_of`, in `ir_call`); the one with the highest score wins. `construct` selectors are matched against the constructs that
-  are around the call in its function. In C++ `F` is the function with that name and the parameters of the base function.
+- `declare variant(F) match(...)` before a function, also one of a namespace or a class: a direct call of the function calls `F` where the
+  selector matches (`ir_omp_variant_of`, in `ir_call`); the one with the highest score wins. `construct` selectors are matched against the
+  constructs that are around the call in its function. In C++ `F` is the function with that name and the type of the base function; among
+  several, the one that the name means where the directive stands, found by the encoded names (`ir_omp_routine`).
 - A task copies the objects of classes that no clause names and that are not shared, as `firstprivate` would. An object that a lambda captured is
   the exception: the task uses the captured one, where GCC's copies it; name it in `firstprivate` for a copy.
 - A loop with `reduction(inscan, ...)` that is shared out runs twice: the part of the body that adds to the variables, each iteration into an
@@ -94,11 +95,11 @@ An unsupported directive or clause is `(unsupported openmp "...")` in the IR, so
 backend, where the pragmas have no effect, and the message says so. `nfcc` gives the unit to gcc with `-fopenmp`.
 
 - `interop` (GCC 13's `omp.h` has no types for it), and `begin metadirective`.
-- `declare variant` for a function in a namespace or a class, a template, with `adjust_args` or `append_args`, or with a selector that is
-  not understood (unless it cannot match on the host), and `begin declare variant`.
+- `declare variant` for a template, with `adjust_args` or `append_args`, with a variant of another type, or with a selector that is not
+  understood (unless it cannot match on the host), and `begin declare variant`. A call through a pointer or a virtual call chooses none.
 - `metadirective` with an `isa` or another selector that is not known; one with a condition that is not constant and no statement after it.
-- The `allocate` directive with an allocator that is not predefined, and with `align` outside of a function; the clause with such an
-  allocator, or with `align`, on a task.
+- The `allocate` directive with an allocator that is not predefined, and outside of a function with an `align` that is not a number; the
+  clause with such an allocator, or with `align`, on a task.
 - `reduction(inscan, ...)` where the block that `scan` divides declares an object of a class, with an array section, or on `distribute`; `tile` and
   `unroll` under `taskloop` or `distribute parallel for`, under each other, and with `ordered` or `inscan`.
 - `linear` of a class iterator.

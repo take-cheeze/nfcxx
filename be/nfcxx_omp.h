@@ -2594,34 +2594,96 @@ static a_routine_ptr ir_omp_variant_of(a_routine_ptr r)
   return best;
 }
 
-/* The encoded name `_Z<N><NAME><PARAMETERS>` of a C++ function that is in no namespace or class: its name's length and the parameters, or NULL. */
-static const char *ir_omp_encoded(const char *sym, const char **name, size_t *n)
+/* The name of a function as the program wrote it. */
+static const char *ir_omp_written(a_routine_ptr r)
 {
-  char *e;
-  if (sym == NULL || strncmp(sym, "_Z", 2) != 0 || !ir_omp_is_digit((unsigned char)sym[2])) return NULL;
-  *n = (size_t)strtoul(sym + 2, &e, 10);
-  if (strlen(e) < *n) return NULL;
-  *name = e;
-  return e + *n;
+  return r->source_corresp.name_has_been_mangled ? r->source_corresp.unmangled_name_or_mangled_encoding : r->source_corresp.name;
 }
 
-/* The function of the file with this name; in C++ the one whose parameters are those of base. NULL: there is not one such. */
+/* The scopes inside scope where functions are declared: those of its namespaces and classes. */
+static void ir_omp_each_scope(a_scope_ptr scope, void (*one)(a_scope_ptr scope))
+{
+  a_namespace_ptr ns;
+  a_type_ptr t;
+  if (scope == NULL) return;
+  one(scope);
+  for (ns = scope->namespaces; ns != NULL; ns = ns->next) if (!ns->is_namespace_alias) ir_omp_each_scope(ns->variant.assoc_scope, one);
+  for (t = scope->types; t != NULL; t = t->next)
+    if (skip_typerefs(t) == t && is_class_struct_union_type(t) && t->variant.class_struct_union.extra_info != NULL && !is_template_dependent_type(t))
+      ir_omp_each_scope(t->variant.class_struct_union.extra_info->assoc_scope, one);
+}
+
+/* The function with this name (the last part of N::f) for base: in C++ the one with its type, in its namespace or class when several
+   have that. NULL: there is not one such. */
+static const char *ir_omp_routine_name, *ir_omp_routine_qual;
+static a_routine_ptr ir_omp_routine_base, ir_omp_routine_found, ir_omp_routine_near;
+static int ir_omp_routine_n, ir_omp_routine_nn;
+static void ir_omp_routine_in(a_scope_ptr scope)
+{
+  a_routine_ptr r, base = ir_omp_routine_base;
+  int cxx = C_dialect == C_dialect_cplusplus;
+  for (r = scope->routines; r != NULL; r = r->next) {
+    const char *w = ir_omp_written(r);
+    if (r == base || w == NULL || strcmp(w, ir_omp_routine_name) != 0) continue;
+    if (cxx && (r->type == NULL || base->type == NULL || !identical_types(r->type, base->type) || r->is_template_function != base->is_template_function)) continue;
+    ir_omp_routine_found = r;
+    ir_omp_routine_n++;
+    {      /* the one that the name means: by the encoded names, `_ZN1N1M2inEi` for N::M::in */
+      const char *rs = ir_name_or(ir_rout_sym(r), ""), *bs = ir_name_or(ir_rout_sym(base), ""), *bw = ir_omp_written(base);
+      const char *rp = strstr(rs, ir_fmt("%d%s", (int)strlen(w), w)), *bp = bw != NULL ? strstr(bs, ir_fmt("%d%s", (int)strlen(bw), bw)) : NULL;
+      if (ir_omp_routine_qual != NULL ? strstr(rs, ir_omp_routine_qual) != NULL
+                                      : rp != NULL && bp != NULL && rp - rs == bp - bs && strncmp(rs, bs, (size_t)(rp - rs)) == 0) { ir_omp_routine_near = r; ir_omp_routine_nn++; }
+    }
+  }
+}
+
 static a_routine_ptr ir_omp_routine(const char *name, a_routine_ptr base)
 {
-  a_routine_ptr r, found = NULL;
-  const char *bn, *rn, *brest = NULL, *rrest;
-  size_t n;
-  int cxx = C_dialect == C_dialect_cplusplus;
-  if (cxx && (brest = ir_omp_encoded(ir_rout_sym(base), &bn, &n)) == NULL) return NULL;
-  for (r = il_header.primary_scope->routines; r != NULL; r = r->next) {
-    if (r == base) continue;
-    if (cxx) {
-      if ((rrest = ir_omp_encoded(ir_rout_sym(r), &rn, &n)) == NULL || n != strlen(name) || strncmp(rn, name, n) != 0 || strcmp(rrest, brest) != 0) continue;
-    } else if (r->source_corresp.name == NULL || strcmp(r->source_corresp.name, name) != 0) continue;
-    if (found != NULL) return NULL;
-    found = r;
+  const char *q;
+  char *qual = NULL;
+  while ((q = strstr(name, "::")) != NULL) {
+    if (q > name) qual = ir_fmt("%s%d%.*s", qual != NULL ? qual : "", (int)(q - name), (int)(q - name), name);
+    name = q + 2;
   }
-  return found;
+  ir_omp_routine_qual = qual != NULL ? ir_fmt("%s%d%s", qual, (int)strlen(name), name) : NULL;
+  ir_omp_routine_name = name;
+  ir_omp_routine_base = base;
+  ir_omp_routine_found = ir_omp_routine_near = NULL;
+  ir_omp_routine_n = ir_omp_routine_nn = 0;
+  ir_omp_each_scope(il_header.primary_scope, ir_omp_routine_in);
+  return ir_omp_routine_nn == 1 ? ir_omp_routine_near : ir_omp_routine_n == 1 ? ir_omp_routine_found : NULL;
+}
+
+/* The variants that the directives of a scope declare. */
+static void ir_omp_variants_in(a_scope_ptr scope)
+{
+  a_pragma_ptr p;
+  nfcxx_omp_text *t;
+  for (p = scope->pragmas; p != NULL; p = p->next) {
+    ir_omp_dir *o;
+    ir_omp_clause *c;
+    ir_omp_variant *v;
+    a_routine_ptr to;
+    const char *m;
+    char *traits;
+    long score;
+    if (p->pragma_text == NULL || strncmp(p->pragma_text, "omp", 3) != 0 || p->entity.kind != (an_il_entry_kind)iek_routine || p->entity.ptr == NULL) continue;
+    o = ir_omp_parse(p->pragma_text, 0);
+    if (o->bad || strcmp(o->name, "declare") != 0 || (c = ir_omp_find(o, "variant")) == NULL) continue;
+    for (t = *nfcxx_omp_list(); t != NULL && t->seq != p->position.seq; t = t->next) ;      /* the line */
+    m = strstr(p->pragma_text, "match");
+    m = m != NULL ? strchr(m, '(') : NULL;
+    if (t == NULL || m == NULL || c->a >= c->b || ir_omp_find(o, "adjust_args") != NULL || ir_omp_find(o, "append_args") != NULL) continue;
+    if (nfcxx_omp_matches(nfcxx_omp_trim(m + 1, nfcxx_omp_upto(m + 1, "", 0)), &traits, &score, NULL, "|", NULL) < 0) continue;
+    if ((to = ir_omp_routine(ir_omp_text(o, "", c->a, c->b), (a_routine_ptr)p->entity.ptr)) == NULL) continue;
+    v = (ir_omp_variant *)calloc(1, sizeof *v);
+    if (v == NULL) abort();
+    v->base = (a_routine_ptr)p->entity.ptr;
+    v->to = to;
+    v->match = t->text;       /* until ir_omp_module has seen the line */
+    v->next = ir_omp_variants;
+    ir_omp_variants = v;
+  }
 }
 
 static a_statement_ptr ir_omp_skip_in;   /* the loop inside the block being lowered, and how many of its directives are done */
@@ -3814,32 +3876,7 @@ static void ir_omp_module(void)
   ir_omp = e != NULL && strcmp(e, "1") == 0;
   if (!ir_omp) return;
   ir_buf_begin(&ir_out_funcs);
-  for (p = il_header.primary_scope->pragmas; p != NULL; p = p->next) {       /* the variants of the file's functions */
-    ir_omp_dir *o;
-    ir_omp_clause *c;
-    ir_omp_variant *v;
-    a_routine_ptr to;
-    const char *m;
-    char *traits;
-    long score;
-    if (p->pragma_text == NULL || strncmp(p->pragma_text, "omp", 3) != 0 || p->entity.kind != (an_il_entry_kind)iek_routine || p->entity.ptr == NULL) continue;
-    o = ir_omp_parse(p->pragma_text, 0);
-    if (o->bad || strcmp(o->name, "declare") != 0 || (c = ir_omp_find(o, "variant")) == NULL) continue;
-    for (t = *nfcxx_omp_list(); t != NULL && t->seq != p->position.seq; t = t->next) ;      /* the line */
-    m = strstr(p->pragma_text, "match");
-    m = m != NULL ? strchr(m, '(') : NULL;
-    if (t == NULL || m == NULL || c->a + 1 != c->b || ir_omp_find(o, "adjust_args") != NULL || ir_omp_find(o, "append_args") != NULL) continue;
-    if (nfcxx_omp_matches(nfcxx_omp_trim(m + 1, nfcxx_omp_upto(m + 1, "", 0)), &traits, &score, NULL, "|", NULL) < 0 &&
-        nfcxx_omp_matches(nfcxx_omp_trim(m + 1, nfcxx_omp_upto(m + 1, "", 0)), &traits, &score, NULL, "|target|teams|parallel|for|simd|dispatch|", NULL) < 0) continue;
-    if ((to = ir_omp_routine(o->tok[c->a], (a_routine_ptr)p->entity.ptr)) == NULL) continue;
-    v = (ir_omp_variant *)calloc(1, sizeof *v);
-    if (v == NULL) abort();
-    v->base = (a_routine_ptr)p->entity.ptr;
-    v->to = to;
-    v->match = t->text;       /* until the loop below has seen the line */
-    v->next = ir_omp_variants;
-    ir_omp_variants = v;
-  }
+  ir_omp_each_scope(il_header.primary_scope, ir_omp_variants_in);
   for (t = *nfcxx_omp_list(); t != NULL; t = t->next) {
     ir_omp_dir *o = ir_omp_parse(t->text, 0);
     if (strcmp(o->name, "cancel parallel") == 0) ir_omp_cancels = 1;
@@ -3857,9 +3894,10 @@ static void ir_omp_module(void)
       for (v = ir_omp_variants; v != NULL && v->match != t->text; v = v->next) ;
       if (v != NULL) v->match = nfcxx_omp_trim(m + 1, nfcxx_omp_upto(m + 1, "", 0));
       else if (m == NULL || nfcxx_omp_matches(nfcxx_omp_trim(m + 1, nfcxx_omp_upto(m + 1, "", 0)), &traits, &score, NULL, NULL, NULL) != 0)
-        ir_omp_refuse(o, "a variant that the program may have to call here: only one for a function of the file, declared before it, is chosen");
+        ir_omp_refuse(o, ir_fmt("a variant that the program may have to call here, and that is not found or not supported: `%s`", ir_omp_text(o, "", ir_omp_find(o, "variant")->a, ir_omp_find(o, "variant")->b)));
     }
-    if (strcmp(o->name, "allocate") == 0 && !t->local && (c == NULL || ir_omp_find(o, "align") != NULL)) ir_omp_refuse(o, "`align` outside of a function");
+    if (strcmp(o->name, "allocate") == 0 && !t->local && (c == NULL || ir_omp_find(o, "align") != NULL)) ir_omp_refuse(o, "`align` outside of a function that is not a number, or for what is not a variable of the file");
+    if (strcmp(o->name, "allocate") == 0 && (c = ir_omp_find(o, "allocator")) != NULL && (c->a + 1 != c->b || !ir_omp_allocator(o->tok[c->a]))) ir_omp_refuse(o, "an allocator that is not predefined");
     if (strcmp(o->name, "threadprivate") != 0 || c == NULL || t->local) continue;
     for (a = c->a; a < c->b; a += 2) {
       a_variable_ptr v = ir_omp_in_list(il_header.primary_scope->variables, o->tok[a]);

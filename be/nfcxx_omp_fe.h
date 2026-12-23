@@ -493,6 +493,32 @@ static void nfcxx_omp_thread_vars(a_pending_pragma *ppp)
   if (all) nfcxx_omp_note(ppp->id_position.seq, ppp->id_position.column, ppp->pragma_text)->local = 1;
 }
 
+/* `allocate(LIST) align(N)` outside of a function, N a number: the variables get the alignment. (Their memory is the same with every
+   predefined allocator.) */
+static void nfcxx_omp_align_vars(a_pending_pragma *ppp)
+{
+  const char *p = ppp->pragma_text, *e, *al;
+  long n;
+  int all = 1;
+  if (strcmp(nfcxx_omp_word(&p), "omp") != 0 || strcmp(nfcxx_omp_word(&p), "allocate") != 0) return;
+  if (*(p += strspn(p, " \t")) != '(') return;
+  e = nfcxx_omp_upto(p + 1, "", 0);
+  for (al = strstr(e, "align"); al != NULL && al[5 + strspn(al + 5, " \t")] != '('; al = strstr(al + 5, "align")) ;
+  if (al == NULL) return;
+  al = strchr(al, '(') + 1;
+  al += strspn(al, " \t");
+  n = strtol(al, (char **)&e, 0);
+  if (e == al || e[strspn(e, " \tuUlL")] != ')' || n <= 0 || (n & (n - 1)) != 0) return;
+  for (p++; *p != '\0' && *p != ')'; p = *e == ',' ? e + 1 : e) {
+    a_variable_ptr v;
+    e = nfcxx_omp_upto(p, ",", 0);
+    v = nfcxx_omp_static_var(nfcxx_omp_key("", nfcxx_omp_trim(p, e)), &ppp->id_position);
+    if (v != NULL && var_has_static_or_thread_storage_duration(v)) { if (n > (long)alignment_of_variable(v)) v->alignment = (a_targ_alignment)n; }
+    else all = 0;
+  }
+  if (all) nfcxx_omp_note(ppp->id_position.seq, ppp->id_position.column, ppp->pragma_text)->local = 2;
+}
+
 static void nfcxx_omp_tokens(a_token_cache *out, const char *text, a_source_position *pos)
 {
   insert_string_into_token_stream(nfcxx_omp_cat(text, " __nfcxx_omp_end", (char *)NULL), /*insert_after=*/FALSE, /*p_expand_macros=*/FALSE, /*suspend_caching=*/TRUE, *pos);
@@ -516,7 +542,7 @@ static int nfcxx_omp_declares(a_pending_pragma *ppp)
   a_scope_kind kind = scope_stack_top().kind;
   int block = depth_innermost_function_scope != NO_SCOPE_NUMBER && kind != (a_scope_kind)sck_class_struct_union, dependent = 0, n;
   if (!nfcxx_openmp_on() || ppp->descr_ptr->kind != (a_pragma_kind)pk_unrecognized || ppp->pragma_text == NULL) return 0;
-  if (depth_innermost_function_scope == NO_SCOPE_NUMBER) nfcxx_omp_thread_vars(ppp);
+  if (depth_innermost_function_scope == NO_SCOPE_NUMBER) { nfcxx_omp_thread_vars(ppp); nfcxx_omp_align_vars(ppp); }
   if (kind == (a_scope_kind)sck_file && nfcxx_omp_error(ppp->pragma_text, &ppp->id_position)) return 1;
   if (block || !nfcxx_omp_reduction_parts(ppp->pragma_text, &op, &types, &comb, &init)) return 0;      /* a block's: nfcxx_omp_prepare */
   t = nfcxx_omp_reduction_text(ppp->pragma_text, C_mode());

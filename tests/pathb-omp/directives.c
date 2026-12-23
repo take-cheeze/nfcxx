@@ -8,13 +8,15 @@ typedef struct { int n; double *p; } vec;
 #pragma omp declare mapper(vec v) map(v, v.p[0:v.n])
 int g1;
 #pragma omp allocate(g1) allocator(omp_default_mem_alloc)
+static char g2, g3;
+#pragma omp allocate(g2, g3) align(128) allocator(omp_default_mem_alloc)
 #define ON 1
 int main(void) {
   int s = 0, i, r, x = 1; double d[3] = { 1, 2, 3 }; vec v = { 3, d }; char big; 
 #pragma omp allocate(big) align(256) allocator(omp_large_cap_mem_alloc)
 #pragma omp metadirective when(device = {kind(nohost)} : single) when(user = {condition(ON && sizeof(int) == 4)} : parallel for reduction(+ : s)) default(nothing)
   for (i = 0; i < 100; i++) s += i;
-  printf("%d %d\n", s, (int)((uintptr_t)&big % 256));
+  printf("%d %d %d\n", s, (int)((uintptr_t)&big % 256), (int)(((uintptr_t)&g2 | (uintptr_t)&g3) % 128));
 #pragma omp parallel num_threads(3)
   {
 #pragma omp metadirective when(implementation = {vendor(gnu)} : masked) when(device = {kind(host), arch(nvptx)} : ) default(critical)
