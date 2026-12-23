@@ -8138,7 +8138,6 @@ static int exc_unraised(const MV *exc) {
 /* An exception's message: its mesg when that is a String, its class's name when it has none (Klass.new, Klass.new(nil),
  * raise Klass: the mesg stays nil, which exc_eq tells from a message that is the name), else the to_s of the object the
  * mesg is, made at each call as CRuby's exc_to_s. exc_message_cstr is its bytes, for the error record. */
-static MV to_s_string(const MV *v);
 static MV exc_message(const MV *exc) {
   MV *v = ivar_ref(exc, "mesg");
   const char *name = obj_of(exc)->cls->name;
