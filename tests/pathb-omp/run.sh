@@ -11,7 +11,8 @@ case "$(uname -s)-$(uname -m)" in
 esac
 [ -x build/pathb/cmake/bin/cpfe ] || { echo "pathb-omp: no Path B harness (scripts/setup-pathb.sh)" >&2; exit 2; }
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
-export OMP_NUM_THREADS=4 OMP_DYNAMIC=false OMP_CANCELLATION=true
+# passive: threads that spin at a barrier make a short program take minutes on a busy machine
+export OMP_NUM_THREADS=4 OMP_DYNAMIC=false OMP_CANCELLATION=true OMP_WAIT_POLICY=passive
 unset NFCXX_BACKEND
 
 # one SOURCE NAME COMMAND...: build and run; the result line goes to a file, so that the cases can run side by side
