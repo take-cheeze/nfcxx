@@ -1248,15 +1248,20 @@ ENTER). A rescue in a class body is lowered too (one region, or several of neste
 GETCONST under such a catch, which gives nil when the constant is missing: tests/mrbbc/lower/class_body_rescue.rb and
 class_body_defined.rb). A region of a class body gets the address of the body's visibility slot in word 48 of its record, so
 a `private` or a `def` in it acts on the body. Refused: an ensure in a class body (a block's is lowered, see
-tests/bc2cpp/mrbbc_block_rescue.rb), a jump into
-a region from outside it other than to its first instruction, custom
-exception to_s/message hooks, non-String messages, and rescue of a module. In a `while` loop, `next`
+tests/bc2cpp/mrbbc_block_rescue.rb) and a jump into
+a region from outside it other than to its first instruction. NotImplementedError at run time: a `raise` of an exception
+class that defines `to_s` or `message` ("custom exception construction/formatting is not lowered yet"; on an instance from
+`new` the method itself answers, and `message` does not go through a `to_s` of the program), and a message that is neither
+a String nor nil ("non-String exception messages are not lowered yet"). `rescue Mod` of a module the raised error's class
+includes is lowered. In a `while` loop, `next`
 inside a begin/rescue returns from the method; that is the pinned fork's codegen, which the lowering follows (CRuby differs).
 
 `Struct.new(:a, :b)` with literal symbol members lowers at its site: the class gets a reader and a writer per member (method
 numbers fixed by the lowering, as attr_accessor's are), and `new` takes the members positionally (missing ones are nil; too
-many is ArgumentError "struct size differs"). Refused: a keyword_init and computed member names (a block, inspect, equality,
-to_h, members and subclassing are lowered; see "Class.new and Struct.new blocks"). `File.open(path[, "r" | "rb"]) { |io| ... }` reads the file whole and yields a File whose
+many is ArgumentError "struct size differs"). Not lowered: a keyword_init and computed member names (NotImplementedError
+"Struct.new with member names the program computes is not lowered yet" at run time, when the lowering has not refused a
+member's call first) and keyword arguments to `new` (NotImplementedError). A block, inspect, equality, `eql?`, `hash`, to_h
+without a block, members, `deconstruct`, `dup` and subclassing are lowered; see "Class.new and Struct.new blocks". `File.open(path[, "r" | "rb"]) { |io| ... }` reads the file whole and yields a File whose
 `read` returns the content once; after the block, `read` raises IOError.
 `File#path` returns the original path before and after close; `::File` resolves the hosted class. Without a block,
 `File.open(path[, "r" | "rb"])` is that File itself, open: `read` gives the rest of the content, and `read(length)` at most
@@ -1317,10 +1322,13 @@ target). CRuby 4.0.6 gave the same text for the targets UTF-16LE, EUC-JP and US-
 `tests/bc2cpp/mrbbc_rescue.rb` compares four methods of one rescue clause (a rescued error, a return inside the region, a
 value from a local, an error no clause lists) with CRuby, in the three layouts with default/stress GC. The response-file and driver-options worlds run natively (their run scripts' `SCRIPT_WORLD_BACKEND=mrbbc`
 branch, 16 and 54 cases), and both are in `worlds-mrbbc.list`. An `ensure` is lowered (see "Ensure jumps",
-"Ensure with rescues" and "Several ensures"), and so is a `retry` inside a block. Not done: exception `inspect`,
+"Ensure with rescues" and "Several ensures"), and so is a `retry` inside a block. Not done: exception `inspect` (it is
+the default `#<Foo:0x...>`, not `#<Foo: message>`),
 backtraces beyond `Exception#backtrace`'s stand-in (see "Mruby core builtins of the Discourse census"), the `Exception` API
 beyond `message`, `backtrace`, `exception`, `cause`, `set_backtrace`, `backtrace_locations` and `full_message`, and Struct
-beyond the above.
+beyond the above: `[]`, `[]=`, `each`, `each_pair`, `size`, `values`, `values_at`, `dig`, `select` and `to_h` with a block
+are NoMethodError, `to_a` is NotImplementedError and `a, b = *s` does not spread the members, `deconstruct_keys` gives every
+member whatever its argument, and an `initialize` of the program that calls `super` with the members is ArgumentError.
 
 ## The RITE 04.00 format (as mruby 4.0.0 writes and reads it)
 
@@ -4304,7 +4312,7 @@ runtime iterator (`times`, `each`, `map`) yields to, suspends every C frame betw
   the running fiber's top. Any other fiber that is switched out (suspended by a yield, a transfer or a resume of another)
   is traced through its `Fiber` object (an instance of `Fiber` whose hidden `fiber` ivar is a foreign value with a mark
   function), its resumer's object with it, so one that nothing references is collected, stack and all.
-- Not lowered: `resume` and `transfer` with a splat or keyword arguments, `Fiber#inspect`, Enumerator's external
+- Not lowered: `resume` and `transfer` with a splat or keyword arguments, Enumerator's external
   iteration. `Thread.current[]` is one table shared by every fiber (CRuby's is fiber-local), and a yield inside `inspect`
   of a nested Array would share its recursion guard. A fiber's stack does not grow: deep recursion in a fiber past
   `MRBBC_FIBER_STACK` aborts at the next check of the canary (or faults on the guard page).
@@ -5386,14 +5394,15 @@ backend, a two-file program, the default and the `MRBBC_BACKTRACE=1` output).
 - **Collector limits.** Strings, arrays, hashes, instances and argument vectors are collected (mark and sweep, see mrbrt.c).
   Classes are never collected (the class table is a root), and neither are symbols (interned names are retained for the process lifetime).
 - **Strings are bytes.** This build of mruby has no UTF-8 character handling: `size`, `length` and `[]` count bytes
-  (`"é".size` is 2), and `inspect` escapes the bytes of a non-ASCII character as `\xHH`. The runtime does the same.
+  (`"é".size` is 2), and `inspect` escapes the bytes of a non-ASCII character as `\xHH`. The runtime does the same
+  (`chars` and `reverse` keep the bytes of a UTF-8 character together).
 - **Collection forms.** A blockless iterator is not always an Enumerator: `reverse_each`, `each_slice(n)` and
   `Integer#step` give the Array of the values (the Enumerator's `to_a`), and others (`select`, `upto`) are refused. The lowered `<<` builtin covers
   Array, String and Integer receivers (an Integer's is the shift). String append checks its argument
   directly rather than invoking `to_str`, as mruby does.
 - **Fibers.** Stackful, with a fixed stack of `MRBBC_FIBER_STACK` bytes per fiber (see "Fiber"); `Thread.current[]` is
-  shared by the fibers, a yield or transfer never raises `can't cross C function boundary`, and `Fiber#inspect` is not
-  lowered.
+  shared by the fibers, a yield or transfer never raises `can't cross C function boundary`, and `Fiber#inspect` is the
+  default `#<Fiber:0x...>`.
 - **`class << self` values and constants.** A `class << obj` body's self is obj (the lowering makes no singleton class), so
   what would show the singleton class is refused or takes CRuby's value: `private`, `public` and `protected` with no
   arguments give nil and `alias_method` the new name's Symbol, where the pinned mruby gives the singleton class. A
@@ -5408,7 +5417,8 @@ backend, a two-file program, the default and the `MRBBC_BACKTRACE=1` output).
   `instance_methods` lists the program's methods only (see "CRuby core builtins of the Discourse census"). The default
   random generator is seeded from the clock, not from the system's entropy.
 - **Recursion.** An array that contains itself inspects as `[...]`, as mruby does. `==` of two such arrays terminates
-  (see "Operators, to_s and inspect").
+  (see "Operators, to_s and inspect"). A Hash has no such guard: `inspect` of one that contains itself overflows the
+  stack, and one reached again through an Array is printed once more before the Array's `[...]`.
 
 ## Tests
 
