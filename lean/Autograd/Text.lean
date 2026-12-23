@@ -36,6 +36,8 @@ colon:
     MaxPool:KH,KW,SH,SW[,PT,PL,PB,PR[,DH,DW,C]]       the maximum over each window; padding never wins
     Index:D1,D2,...|J0,J1,...   a result of shape D whose entry k (row-major) is entry J[k] of the operand (row-major),
                                 or 0 where J[k] is `-`: a slice, a pad, a gather, a permutation of the axes
+    Index:K|D1,...|J0,J1,...    the same over the axes after the first K, which stay as they are (a batch, possibly
+                                symbolic): the table and D describe one entry of the batch
     LeakyRelu:ALPHA  Elu:ALPHA  PRelu (operands X, slope)   Abs  Erf  Softplus
     Max, Min                    of two operands, which broadcast
     Clip:lo, Clip:hi, Clip:lohi operands X and the bounds named
@@ -48,6 +50,8 @@ colon:
 
 Output:
 
+    A dimension is a number, a name (`N`: a size only known when the program runs) or a product of those (`8*N*L`).
+
     seed NAME DIM...            the tensor the caller supplies: the adjoint of the output
     shape NAME DIM...           the shape the program gives the node NAME, for the caller to compare with its own
     node NAME OP ARG...         an ONNX node (`Transpose` swaps the two axes of a matrix)
@@ -58,6 +62,8 @@ Output:
                                 leading axes, and over each axis i with D[i] = 1, which is kept
     reshape NAME SRC DIM...     NAME = SRC with axes of size 1 removed or inserted, which gives that shape
     const NAME VALUE            a scalar constant: `recip:N` is 1/N, `float:TEXT` is the number TEXT
+                                (`recip:8*N` with a symbolic size)
+    reshapes NAME SRC T... / S...  NAME = SRC, of shape S, in shape T, when T has a symbolic size
     scale NAME SRC VALUE        NAME = SRC times that constant; `shift` adds it
     take NAME SRC N J...        along the last axis, of size N: entry j of NAME is entry J[j] of SRC, or 0 where
                                 J[j] is `-` (`Gather`, then a mask)
@@ -775,6 +781,20 @@ def addNode (p : Parsed) (name opName : String) (args : List Nat) : Except Strin
         let (p1, x1) := addHidden p (.reshape s [prod s] a)
         let (p2, x2) := addHidden p1 (.take [] (prod s) tb x1)
         pure (addOp p2 name (.reshape [tb.length] dims x2))
+      | [keepText, dimsText', tableText'] =>
+        -- The first `keep` axes stay as they are (a batch, which may be symbolic); the table is over the rest.
+        match keepText.toNat? with
+        | none => throw ("bad attributes of " ++ opName)
+        | some keep => do
+          let dims ← parseDims ((dimsText'.splitOn ",").filter (fun w => w != ""))
+          let tb ← parseTable ((tableText'.splitOn ",").filter (fun w => w != ""))
+          let s := shp a
+          let pre := s.take keep
+          let rest := s.drop keep
+          if anySym rest then throw "refused: an index table over a symbolic shape" else
+          let (p1, x1) := addHidden p (.reshape s (pre ++ [prod rest]) a)
+          let (p2, x2) := addHidden p1 (.take pre (prod rest) tb x1)
+          pure (addOp p2 name (.reshape (pre ++ [tb.length]) (pre ++ dims) x2))
       | _ => throw ("bad attributes of " ++ opName)
     | "Reshape", [a] => do
       let (p, s') ← parseShape p ((attr.splitOn ",").filter (fun w => w != ""))
@@ -963,6 +983,13 @@ def firstDiff : Shape → Shape → Nat → Nat
   | d :: ds, e :: es, i => if d = e then firstDiff ds es (i + 1) else i
   | _, _, i => i
 
+/-- A reshape of `a`, of shape `src`, to `tgt`. With a symbolic size in the target the line carries the source shape
+too (`reshapes NAME SRC T... / S...`): an ONNX `Reshape` cannot be given a size it does not know, only told to copy
+one from the same place in its input or to work one out, and choosing between those takes both shapes. -/
+def reshapeLine (dn : Nat → String) (nm : Nat → String) (out a : Nat) (src tgt : Shape) : String :=
+  if anySym tgt then "reshapes " ++ nm out ++ " " ++ nm a ++ dimsText dn tgt ++ " /" ++ dimsText dn src
+  else "reshape " ++ nm out ++ " " ++ nm a ++ dimsText dn tgt
+
 def opLine (consts : List String) (dn : Nat → String) (shp : Nat → Shape) (nm : Nat → String) (out : Nat) : Op → String
   | .add a b => "node " ++ nm out ++ " Add " ++ nm a ++ " " ++ nm b
   | .sub a b => "node " ++ nm out ++ " Sub " ++ nm a ++ " " ++ nm b
@@ -987,12 +1014,12 @@ def opLine (consts : List String) (dn : Nat → String) (shp : Nat → Shape) (n
   | .sumTo pre sa t a =>
     "sumto " ++ nm out ++ " " ++ nm a ++ " " ++ toString pre.length ++ dimsText dn sa ++ " /" ++ dimsText dn t
   | .konst id _ => "const " ++ nm out ++ " " ++ consts.getD id "?"
-  | .squeeze _ a | .unsqueeze _ a => "reshape " ++ nm out ++ " " ++ nm a ++ dimsText dn (shp out)
+  | .squeeze _ a | .unsqueeze _ a => reshapeLine dn nm out a (shp a) (shp out)
   | .softmax sa t a => "softmax " ++ nm out ++ " " ++ nm a ++ " " ++ toString (firstDiff sa t 0)
   | .logsoftmax sa t a => "logsoftmax " ++ nm out ++ " " ++ nm a ++ " " ++ toString (firstDiff sa t 0)
   | .bmatmul _ _ _ _ a b => "node " ++ nm out ++ " MatMul " ++ nm a ++ " " ++ nm b
   | .btranspose bs _ _ a => "swaplast " ++ nm out ++ " " ++ nm a ++ " " ++ toString (bs.length + 2)
-  | .reshape _ s' a => "reshape " ++ nm out ++ " " ++ nm a ++ dimsText dn s'
+  | .reshape s s' a => reshapeLine dn nm out a s s'
   | .take _ n tb a => "take " ++ nm out ++ " " ++ nm a ++ " " ++ dn n ++ tableText tb
   | .put _ n tb a => "put " ++ nm out ++ " " ++ nm a ++ " " ++ dn n ++ tableText tb
   | .rmax sa t a =>
@@ -1050,7 +1077,7 @@ def hiddenLines (p : Parsed) (shp : Nat → Shape) (nm : Nat → String) : List 
       | some (o, false) =>
         -- Read the caller's own tensor instead of computing this value again.
         hiddenLines p shp nm ops (n - 1) (mark need o)
-          (("reshape " ++ nm n ++ " " ++ nm o ++ dimsText (dimName p) (shp n)) :: acc)
+          (reshapeLine (dimName p) nm n o (shp o) (shp n) :: acc)
       | some (o, true) =>
         hiddenLines p shp nm ops (n - 1) (mark need o) (("node " ++ nm n ++ " Neg " ++ nm o) :: acc)
       | none => hiddenLines p shp nm ops (n - 1) (markAll need op.args) (opLine p.consts (dimName p) shp nm n op :: acc)

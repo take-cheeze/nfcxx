@@ -14,7 +14,7 @@ node grad_0 Mul grad_seed grad_h11
 node grad_1 Mul grad_seed grad_h9
 sumto grad_2 grad_1 2 /
 expand grad_3 grad_0 0 1 8 / N*L 8
-reshape grad_4 grad_3 N L 8
+reshapes grad_4 grad_3 N L 8 / N*L 8
 swaplast grad_5 x 3
 node grad_6 MatMul grad_4 grad_5
 swaplast grad_7 p 3
