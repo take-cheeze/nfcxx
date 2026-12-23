@@ -6,6 +6,9 @@
 
 require "open3"
 require "rbconfig"
+require "json"   # (the function cache's, which a child would load at every build)
+require "tmpdir"
+require "fileutils"
 
 $stdout.sync = true
 ROOT = File.expand_path("..", __dir__)
@@ -24,6 +27,37 @@ load File.join(ROOT, "scripts", "monomir-to-pathb.rb")
   require File.join(ROOT, "scripts", mod)
 end
 MONOMIR_MAIN = method(:main)
+
+# The state a build's child inherits from the builds before it (scripts/monomir-memo.rb, scripts/pathb-read-memo.rb):
+# the scans of the dump and the forms of the IR that an edit left as they were. The worker learns a build's dump and
+# IR after it has answered, so the next build finds them; NFCXX_SESSION_MEMO=0 turns the state off.
+MEMO_DIR = ENV["NFCXX_SESSION_MEMO"] == "0" ? nil : Dir.mktmpdir("nfcxx-memo-")
+if MEMO_DIR
+  at_exit { FileUtils.rm_rf(MEMO_DIR) if Process.pid == MEMO_OWNER }
+  MEMO_OWNER = Process.pid
+  require_relative "monomir-memo"
+  require_relative "pathb-read-memo"
+  MonomirMemo.enable
+  PathbReadMemo.enable
+  extend PathbReadMemo
+end
+
+def memo_learn(mir_text)
+  return unless MEMO_DIR
+
+  monomir_learn(mir_text) if mir_text && MonomirMemo.active?
+  read = File.join(MEMO_DIR, "read.ir")
+  if PathbReadMemo.state && File.file?(read)
+    text = File.read(read)
+    File.unlink(read)
+    PathbReadMemo.learn(text) { |piece| read_forms(piece) }
+  end
+rescue StandardError, SystemExit => e
+  # A state that cannot be learned is no state: the builds go on as they would outside a session.
+  warn "mrustc-backend-session: memo off: #{e.class}: #{e.message}"
+  PathbReadMemo.disable
+  MonomirMemo.instance_variable_set(:@state, nil)
+end
 
 $pathb_ssa_source_digest = begin
   d = Digest::SHA256.new
@@ -125,6 +159,7 @@ while (fields = read_request($stdin))
     sep = extra_args.index("--") || extra_args.size
     own_args = extra_args[0...sep]
     ssa_flags = extra_args[(sep + 1)..] || []
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     rc = run_forked(err_log) do
       ENV["MRUSTC_MONOMIR_VECTORIZE"] = vec
       ENV["MRUSTC_MONOMIR_BSF"] = BSF_SUPPORTED
@@ -147,9 +182,17 @@ while (fields = read_request($stdin))
       use_parallel = File.size(ir_file) >= 262_144 && ssa_jobs != "1"
       require_relative "pathb-function-cache" if ssa_fn_cache == "1"
       require_relative "pathb-ssa-parallel" if use_parallel
+      ENV["NFCXX_READ_MEMO_OUT"] = File.join(MEMO_DIR, "read.ir") if MEMO_DIR
       exit(pathb_ssa_build_main([*ssa_flags, "-o", s_file, ir_file]))
     end
+    # (the dump is the driver's, which removes it once it has the answer)
+    mir_text = MEMO_DIR && rc.zero? ? (File.read(mir_file) rescue nil) : nil
+    unless cache_log.empty?
+      ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round
+      File.open(cache_log, "a") { |f| f.puts "mrustc-backend #{ms}ms" } rescue nil
+    end
     puts rc
+    memo_learn(mir_text) if rc.zero?
   else
     puts 2
   end

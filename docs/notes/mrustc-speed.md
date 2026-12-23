@@ -468,3 +468,37 @@ restored: 404 to 460 ms in the standalone driver, against 467 to 544 ms while en
 with a `$` (a cut name's hash) is `_x24_` in some of QBE's lines and itself in others; the cache compares names in one
 spelling, without which `main` and the functions with such names were never stored.
 
+## A session's memo
+
+The function caches leave the work that is done on the whole module at every build: the translator scans the dump a
+dozen times before it lowers anything, and the SSA step reads the IR. In a session the backend worker
+(`scripts/mrustc-backend-session.rb`) outlives the builds, so it keeps what the last build's dump and IR gave, and the
+child it forks for the next build inherits that for nothing. The worker learns a build's dump and IR after it has
+answered (`memo_learn`), so learning is not on a build's path. `NFCXX_SESSION_MEMO=0` turns it off. Outside a session
+there is no state and every piece below is the plain computation.
+
+- `scripts/monomir-memo.rb`, `MonomirMemo.scan`: `String#scan` over a dump that differs from the last one in one
+  region. The matches that end before the first changed byte are the old ones; the scan goes on from there, and once
+  it stands past the last changed byte at a position no old match runs across, the rest are the old ones. A match
+  depends on the text it covers and one character either side (no pattern of the translator looks further), so the
+  result is `String#scan`'s; a pattern that matches the empty string is scanned plainly. The translator's ten scans of
+  the whole dump go through it (`memo_scan`, the `MONOMIR_RE_*` patterns).
+- `MonomirMemo.fetch`: a value computed from one piece of the dump, by the piece's text. A type record's parse (by its
+  name and body), a function body's function-valued variables and indexed static copies, and the `(abi-type ...)` lines
+  of all the types with what computing them leaves in `$abi_table` and `$array_types` (by the list of type records,
+  when every type is the dump's own).
+- `scripts/pathb-read-memo.rb`: the IR's top-level forms that are where they were in the last text are the last
+  build's forms, and only the text between them is read. The worker learns with the reader itself, one form at a time,
+  so the atoms are the reader's own.
+
+The values are shared with the worker's state: a child may change what it takes (its memory is its own), the worker
+never does. `MONOMIR_MEMO_CHECK=1` and `PATHB_READ_MEMO_CHECK=1` compute each result plainly as well and stop the build
+if the two differ; `tests/mrustc/run-monomir.sh --session`, which builds the 42 fixtures as successive edits of one
+file, passes with both set, and `tests/mrustc/check-memo.rb` checks the scan against `String#scan` over random edits.
+
+The worker writes its time for a build to the cache log (`mrustc-backend Nms`). An edit of a leaf function of
+`tests/mrustc/speed.rs -O`: 69 to 72 ms with the memo, 91 to 96 ms without (the quiet builds of two runs each); the
+translator's part went from 67 ms to about 45. What the backend still does at every build: the module passes and the
+restore checks of the translator (a digest of each function's MIR), and in the SSA step the prune, the conversion of
+the data, the module context and QBE on the data, besides the edited function itself.
+

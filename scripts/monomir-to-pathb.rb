@@ -2779,7 +2779,13 @@ end
 
 # The type records (`type NAME { SIZE n, ALIGN n; off = ty; ... }`) of TEXT, added to TYPES.
 def parse_type_records(text, types)
-text.scan(/^type (.+?) \{\n(.*?)\n\}/m) do |name, body|
+memo_scan(text, MONOMIR_RE_TYPE).each do |name, body|
+  # (by the name too: two types with one body are two records, which later steps change apart)
+  types[name.strip] = memo_fetch(:type_record, "#{name}\0#{body}") { parse_type_record(body) }
+end
+end
+
+def parse_type_record(body)
   size = 0; align = 1; fields = []; drop = nil; tag = nil
   # tag encoding block is multiline: @[FIELD, SUB] = { "BYTES" =IDX, ... * =IDX, ... }
   m = body.match(/@\[(\d+),\s*([^\]]*)\] = \{(.*?)\}/m)
@@ -2807,8 +2813,7 @@ text.scan(/^type (.+?) \{\n(.*?)\n\}/m) do |name, body|
       fields << {off: m[1].to_i, type: m[2].strip}
     end
   end
-  types[name.strip] = {size: size, align: align, fields: fields, drop: drop, tag: tag}
-end
+  {size: size, align: align, fields: fields, drop: drop, tag: tag}
 end
 
 def emit_layout_of_val(iname, iparams, arg_vals, dest_ty, store_dest, regi, stmts, types)
@@ -4271,6 +4276,99 @@ def emit_call_stmt(ln, blocks, bn, body, byte_scans, clear_regs, iterator_paths,
   [regi, call_moves, call_dest]
 end
 
+# The scans of the whole dump, and the values computed from one record or body of it. In the session's backend worker
+# they are taken from the build before where the dump is the same (scripts/monomir-memo.rb); elsewhere memo_scan is
+# String#scan and memo_fetch runs its block. monomir_learn runs each of them once, for the worker's state.
+MONOMIR_RE_TYPE = /^type (.+?) \{\n(.*?)\n\}/m
+MONOMIR_RE_STATIC = /^static (.+?): (.+?) = (.*?);\n/m
+MONOMIR_RE_FOREIGN = /(?<![A-Za-z0-9_$])(Z[A-Za-z0-9_$]+)\s*(?:\.\s*\d|\[)/
+MONOMIR_RE_FN_PATH = /\/\* (.+?) \*\/\nfn (\S+?)\(/
+MONOMIR_RE_FN_TYPED = /^fn \S+?\([^\n]*?\)\s*:[^\n]+? \{\n(.*?)\n\}/m
+MONOMIR_RE_FN_BODY = /^fn ([^\n]+?)\s*\{\n(.*?)\n\}/m
+MONOMIR_RE_FN_EXTERN = /^fn ([^\n]+?) = ([^\n]*?);\n/
+MONOMIR_RE_LET_REF = /^\tlet \S+: (&[^\n;]+);$/
+MONOMIR_RE_FN_PARAMS = /^fn \S+?\((.*?)\)\s*:/
+MONOMIR_RE_FN_LINE = /^fn .+$/
+
+def memo_scan(src, re)
+  defined?(MonomirMemo) ? MonomirMemo.scan(src, re) : src.scan(re)
+end
+
+def memo_fetch(kind, key)
+  if defined?(MonomirMemo)
+    MonomirMemo.fetch(kind, key) { yield }
+  else
+    yield
+  end
+end
+
+# A function body's `let VAR: fn TYPE;` variables that are assigned a path: [path, TYPE] for each, in order.
+def fn_value_paths(body)
+  memo_fetch(:fn_value_paths, body) do
+    var_fn_ty = {}
+    body.scan(/^\tlet (var\d+): fn (\S+?);$/) { |v, t| var_fn_ty[v] = t }
+    out = []
+    body.scan(/^\t\tASSIGN (var\d+) = fn (.+);$/) do |v, path|
+      out << [path.strip, var_fn_ty[v]] if var_fn_ty[v]
+    end
+    out
+  end
+end
+
+# A function body's indexed copies of a static (`ASSIGN var = =NAME[i];`): [NAME, the variable's type or nil] for each.
+def fn_index_copies(body)
+  memo_fetch(:fn_index_copies, body) do
+    out = []
+    body.scan(/^\s*ASSIGN (var\d+) = =(Z[\w$]+)\[\w+\];$/) do |dest, name|
+      out << [name, body[/^\tlet #{dest}: (.+);$/, 1]]
+    end
+    out
+  end
+end
+
+# The (abi-type ...) line of each of the dump's types, with what computing them leaves in the two tables the lowering
+# reads later ($abi_table, $array_types: both empty before).
+def abi_type_lines(types)
+  out = []
+  types.each do |tname, tinfo|
+    next if tname.start_with?("*") || tname.start_with?("[") || tname.start_with?("fn")
+    next if ["i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "isize", "usize", "f32", "f64", "bool", "char", "(", "!"].any? { |p| tname == p || tname.start_with?(p) }
+    sz = tinfo[:size]; al = tinfo[:align]
+    al = 8 if al > 8
+    al = 1 if al < 1
+    form = abi_form(tname, types)
+    next if form.nil?
+    # mrustc's C gives a zero-sized struct one char (`struct { char _d; }`, aligned as the type), which is passed in a
+    # register: the same here, so that arguments after it line up with the gcc-built crates.
+    sz, al, form = zst_abi(tinfo[:align]) if sz == 0
+    out << "(abi-type #{tname.inspect} #{sz} #{al} #{form})"
+  end
+  [out, $abi_table.dup, $array_types.dup]
+end
+
+# The names of other crates' statics that the dump reads by field or index.
+def foreign_static_names(src, statics_types)
+  memo_scan(src, MONOMIR_RE_FOREIGN).flatten.uniq.reject { |n| statics_types[n] }
+end
+
+def monomir_learn(src)
+  MonomirMemo.learn(src) do
+    [MONOMIR_RE_FN_PATH, MONOMIR_RE_FN_EXTERN, MONOMIR_RE_LET_REF,
+     MONOMIR_RE_FN_PARAMS, MONOMIR_RE_FN_LINE].each { |re| memo_scan(src, re) }
+    types = {}
+    parse_type_records(src, types)
+    statics_types = {}
+    memo_scan(src, MONOMIR_RE_STATIC).each { |name, ty, _| statics_types[name.strip] = ty.strip }
+    memo_scan(src, MONOMIR_RE_FN_TYPED).each { |m| fn_value_paths(m[0]) }
+    memo_scan(src, MONOMIR_RE_FN_BODY).each { |_, body| fn_index_copies(body) }
+    if foreign_static_names(src, statics_types).empty?
+      $abi_table = {}
+      $array_types = {}
+      memo_fetch(:abi_type_lines, memo_scan(src, MONOMIR_RE_TYPE)) { abi_type_lines(types) }
+    end
+  end
+end
+
 def main(argv)
 $borrow = !argv.delete("--borrow").nil?
 # --lib: a library crate's dump (no main, allocator shims or panic globals).
@@ -4304,13 +4402,14 @@ outpath = argv[1]
 src = File.read(input)
 $dump_src = src
 $mir_src = src
+MonomirMemo.begin(src) if defined?(MonomirMemo)
 require_relative "monomir-std"
 
 types = {}
 parse_type_records(src, types)
 
 statics = []
-src.scan(/^static (.+?): (.+?) = (.*?);\n/m) do |name, ty, init|
+memo_scan(src, MONOMIR_RE_STATIC).each do |name, ty, init|
   statics << {name: name.strip, type: ty.strip, init: init.strip}
 end
 $statics_names = statics.map { |st| st[:name] }
@@ -4319,7 +4418,7 @@ statics.each { |st| $statics_types[st[:name]] = st[:type] }
 # Another crate's static read by field or index (`=NAME.1`, `=NAME[var0]`): its type, and the layouts this dump lacks, come from that crate's
 # own dump, found by the `crate` lines or by name in MONOMIR_MIR_PATH (directories, colon-separated). Without it the
 # field's offset and type are unknown.
-foreign = src.scan(/(?<![A-Za-z0-9_$])(Z[A-Za-z0-9_$]+)\s*(?:\.\s*\d|\[)/).flatten.uniq.reject { |n| $statics_types[n] }
+foreign = foreign_static_names(src, $statics_types)
 unless foreign.empty?
   dirs = ENV["MONOMIR_MIR_PATH"].to_s.split(":").reject(&:empty?)
   files = src.scan(/^crate "(.*)";$/).flatten.flat_map { |f| [f] + dirs.map { |d| File.join(d, File.basename(f)) } }
@@ -4344,21 +4443,14 @@ end
 
 iterator_paths = {}
 fn_path_map = {}
-src.scan(/\/\* (.+?) \*\/\nfn (\S+?)\(/) do |comment, fname|
+memo_scan(src, MONOMIR_RE_FN_PATH).each do |comment, fname|
   fn_path_map[comment.strip] = fname.strip
   iterator_paths[fname] = MonomirStd.normalize(comment) if fname.end_with?("next0g")
 end
 $fn_path_map = fn_path_map
 
-src.scan(/^fn \S+?\([^\n]*?\)\s*:[^\n]+? \{\n(.*?)\n\}/m) do |m|
-  body = m[0]
-  var_fn_ty = {}
-  body.scan(/^\tlet (var\d+): fn (\S+?);$/) { |v, t| var_fn_ty[v] = t }
-  body.scan(/^\t\tASSIGN (var\d+) = fn (.+);$/) do |v, path|
-    if var_fn_ty[v]
-      $fn_path_map[path.strip] ||= var_fn_ty[v]
-    end
-  end
+memo_scan(src, MONOMIR_RE_FN_TYPED).each do |m|
+  fn_value_paths(m[0]).each { |path, ty| $fn_path_map[path] ||= ty }
 end
 
 $abi_table = {}
@@ -4375,20 +4467,19 @@ require_relative "monomir-copies" unless $borrow
 require_relative "monomir-loads" unless $borrow
 require_relative "monomir-bytes" unless $borrow
 functions = []
-src.scan(/^fn ([^\n]+?)\s*\{\n(.*?)\n\}/m) do |header, body|
+memo_scan(src, MONOMIR_RE_FN_BODY).each do |header, body|
   # A gcc-built dependency may have no .rlib.mir. A direct indexed copy
   # gives the element type. Collect these before lowering any function so
   # comparisons in earlier functions also use the correct array stride.
-  body.scan(/^\s*ASSIGN (var\d+) = =(Z[\w$]+)\[\w+\];$/) do |dest, name|
+  fn_index_copies(body).each do |name, elem|
     next if static_type(name)
-    elem = body[/^\tlet #{dest}: (.+);$/, 1]
     $statics_types[name] = "[#{elem}]" if elem
   end
   functions << {header: header.strip, body: body}
 end
 MonomirStd.scan(src) if $borrow
 $extern_map = {}
-src.scan(/^fn ([^\n]+?) = ([^\n]*?);\n/) do |header, linkage|
+memo_scan(src, MONOMIR_RE_FN_EXTERN).each do |header, linkage|
   functions << {header: header.strip, body: nil, linkage: linkage.strip}
   hm = header.strip.match(/^(\S+?)\s*\(/)
   lm = linkage.strip.match(/^"([^"]+)"/)
@@ -4407,27 +4498,20 @@ $literal_names = {}
 lines = []
 lines << "(ir-module \"#{File.basename(input)}\" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))"
 
-types.each do |tname, tinfo|
-  next if tname.start_with?("*") || tname.start_with?("[") || tname.start_with?("fn")
-  next if ["i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "isize", "usize", "f32", "f64", "bool", "char", "(", "!"].any? { |p| tname == p || tname.start_with?(p) }
-  sz = tinfo[:size]; al = tinfo[:align]
-  al = 8 if al > 8
-  al = 1 if al < 1
-  form = abi_form(tname, types)
-  next if form.nil?
-  # mrustc's C gives a zero-sized struct one char (`struct { char _d; }`, aligned as the type), which is passed in a
-  # register: the same here, so that arguments after it line up with the gcc-built crates.
-  sz, al, form = zst_abi(tinfo[:align]) if sz == 0
-  lines << "(abi-type #{tname.inspect} #{sz} #{al} #{form})"
-end
+# (the types' lines are the same while the dump's type records are, if every type is the dump's own)
+abi_key = foreign.empty? && !$borrow && $abi_table.empty? && $array_types.empty? ? memo_scan(src, MONOMIR_RE_TYPE) : nil
+abi_lines, abi_table, abi_arrays = abi_key ? memo_fetch(:abi_type_lines, abi_key) { abi_type_lines(types) } : abi_type_lines(types)
+lines.concat(abi_lines)
+$abi_table.merge!(abi_table)
+$array_types.merge!(abi_arrays)
 
 lines << "(abi-type \"i128\" 16 8 (leaf 0 l) (leaf 8 l))"
 lines << "(abi-type \"u128\" 16 8 (leaf 0 l) (leaf 8 l))"
 
 $fat_types = {}
 
-src.scan(/^\tlet \S+: (&[^\n;]+);$/) { |m| note_fat(m[0], types) }
-src.scan(/^fn \S+?\((.*?)\)\s*:/) { |m| m[0].split(",").each { |p| note_fat(p.strip, types) } }
+memo_scan(src, MONOMIR_RE_LET_REF).each { |m| note_fat(m[0], types) }
+memo_scan(src, MONOMIR_RE_FN_PARAMS).each { |m| m[0].split(",").each { |p| note_fat(p.strip, types) } }
 $fat_types.each_key do |ft|
   lines << "(abi-type #{ft.inspect} 16 8 (leaf 0 l) (leaf 8 l))"
 end
@@ -4499,7 +4583,7 @@ MonomirAlloc.prune(drop_plans, functions) unless $borrow
 forwarders = MonomirScalarize.forwarding_arms(functions, types) unless $borrow
 if defined?(MonomirFunctionCache) && !$borrow && !$lib && !$linkage
   lowered = MonomirFunctionCache.open(input, [types, $statics_names, $statics_types,
-    $extern_map, fn_path_map, iterator_paths, drop_plans, forwarders, src.scan(/^fn .+$/)])
+    $extern_map, fn_path_map, iterator_paths, drop_plans, forwarders, memo_scan(src, MONOMIR_RE_FN_LINE)])
 end
 leaves = RustLeafCache.new(File.dirname(input)) if defined?(RustLeafCache) && !$borrow && !$lib && !$linkage
 # The assembly cache (MonomirAsmCache): a function whose entry holds is left out of the IR. Its key is sound where the
@@ -4507,7 +4591,7 @@ leaves = RustLeafCache.new(File.dirname(input)) if defined?(RustLeafCache) && !$
 asm_cache = nil
 if lowered && !leaves && defined?(MonomirAsmCache)
   asm_cache = MonomirAsmCache.open(input, [types, $statics_names, $statics_types,
-    $extern_map, fn_path_map, iterator_paths, drop_plans, forwarders, src.scan(/^fn .+$/)], statics)
+    $extern_map, fn_path_map, iterator_paths, drop_plans, forwarders, memo_scan(src, MONOMIR_RE_FN_LINE)], statics)
 end
 if asm_cache
   functions.each do |fn|
