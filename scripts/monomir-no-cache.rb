@@ -39,4 +39,5 @@ end
 # (the lowering in several processes, scripts/monomir-parallel.rb: CRuby's; never called here)
 module MonomirParallel
   def self.lower(_functions, _bodies, _jobs, _lower_one, _lines, _asm_cache, _lowered) = false
+  def self.each(_count, _work) = false
 end

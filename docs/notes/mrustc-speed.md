@@ -737,3 +737,28 @@ The forms the translator built with mrbbc refused, or got wrong, are now the run
 
 `run-parts.sh`: the IR and parts of all 40 fixtures are the same from the translator built with mrbbc, none refused.
 
+
+## The translator started early
+
+The translator was the largest part of a first build, and the plan was to take its regular expressions out by parsing
+each function body once into records. A profile by source line did not support that: no site but the whole-dump scans
+(6.5% together) had more than 1.3%. The phases of the process did (`speed.rs -O`, four processes, about 185 ms): Ruby's
+start and the scripts' loading about 60 ms, the rest of the prologue about 25, the slowest child 55 to 65 with 11 to 13
+of it the collector, and the writing of the parts, one after another, about 20.
+
+- `scripts/monomir-preload.rb` is the translator started before the frontend, by a build that does not start the backend
+  worker (a first build, or one with no cache directory). It loads the scripts while mrustc runs, waits for one request,
+  answers when the IR is written and ends. If it is gone the driver starts the plain process;
+  `NFCXX_BACKEND_WORKER=0` never starts it.
+- The collector is off in it for a dump under 1 MB, as in a session: medians of 118 ms against 129 for the translation.
+- The parts are written by a process each (`MonomirParallel.each`).
+
+Seven alternated builds, the scripts swapped in place, the programs byte for byte the same (rustc: a median of 200 ms):
+
+| First build | Before | After |
+| --- | ---: | ---: |
+| New cache directory | 498 to 584 ms, median 540 | 442 to 483 ms, median 453 |
+| No cache directory | 387 to 472 ms, median 437 | 333 to 402 ms, median 372 |
+
+(A comparison from a git worktree is not fair: the compiled helper's stamp is not fresh there and the build takes the
+Ruby one.)

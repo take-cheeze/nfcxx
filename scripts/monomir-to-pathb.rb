@@ -5639,7 +5639,7 @@ def monomir_write_parts(lines, outpath, count)
 
   part_of = {}
   bins.each_with_index { |bin, g| bin.each { |i| part_of[i] = g } }
-  count.times do |g|
+  write_part = lambda do |g|
     out = []
     lines.each_with_index do |l, i|
       m = name_re.match(l)
@@ -5686,6 +5686,7 @@ def monomir_write_parts(lines, outpath, count)
     out.reject! { |l| l.start_with?("(abi-type ") && !used[l[/\A\(abi-type ("(?:\\.|[^"\\])*")/, 1]] }
     File.write("#{outpath}.part#{g}", (out.join("\n") + "\n").gsub("__DOLLAR__", "$"))
   end
+  count.times { |g| write_part.call(g) } unless defined?(MonomirParallel) && MonomirParallel.each(count, write_part)
 end
 
 unless $monomir_preload_only

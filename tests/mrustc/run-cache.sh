@@ -279,4 +279,26 @@ NFCXX_BACKEND_WORKER=0 "$driver" --cache=worker --cache-log=cache.log main.rs -o
 [[ $(./program) == 18 ]]
 ! grep -q '^mrustc-backend ' cache.log || { cat cache.log; exit 1; }
 grep -Eq '^mrustc-asm-emit restored=[1-9]' cache.log || { cat cache.log; exit 1; }
+# A first build, and one with no cache directory, start the translator before the frontend (scripts/monomir-preload.rb);
+# NFCXX_BACKEND_WORKER=0 starts it after. The program is the same, a failing build ends and leaves no process, and a
+# build whose translator process is gone starts the plain one.
+"$driver" main.rs -o early
+NFCXX_BACKEND_WORKER=0 "$driver" main.rs -o late
+cmp early late
+rm -rf preload
+"$driver" --cache=preload main.rs -o early
+cmp early late
+mkdir -p bin
+cat >bin/ruby <<EOF
+#!/bin/sh
+case "\$*" in *monomir-preload.rb*) echo started >>"$PWD/preload.log"; exit 1 ;; esac
+exec "$(command -v ruby)" "\$@"
+EOF
+chmod +x bin/ruby
+rm -f early
+PATH=$PWD/bin:$PATH "$driver" main.rs -o early
+grep -q started preload.log
+cmp early late
+echo 'fn main() { let x: u32 = "a"; }' >bad.rs
+! timeout 60 "$driver" bad.rs -o bad >/dev/null 2>&1 || { echo "a program with an error was built"; exit 1; }
 echo "mrustc cache checks passed"

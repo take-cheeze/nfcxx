@@ -4,7 +4,8 @@
 # The program's own code and the monomorphised generics it uses go through QBE. The rest of the
 # standard library is the one mrustc built with gcc (its rlib objects), linked in unchanged.
 #   NFCXX_PATHB_SSA_BUILD_BACKEND=auto|ruby|mrbbc  SSA implementation for builds without Ruby cache hooks
-#   NFCXX_BACKEND_WORKER=0  an edit build runs the translator and the SSA step as two Ruby processes, not in one worker
+#   NFCXX_BACKEND_WORKER=0  no Ruby starts before the frontend ends: an edit build runs the translator and the SSA step
+#                     as two processes, not in one worker, and any other build starts the translator after mrustc
 #   NFCXX_SSA_JOBS=N  large SSA builds use up to four processes by default (a first build: the module in N parts), 1 for serial
 #   NFCXX_LD=lld       choose a linker as in nfcxx (empty selects system cc choice; unset: mold, else lld, where installed)
 #   NFCXX_SSA_OBJECT_CACHE=1  experimental per-function objects (Linux x86-64 with NFCXX_CACHE)
@@ -137,6 +138,28 @@ backend_start() {
   NFCXX_MRUSTC_BACKEND_SESSION=1
 }
 
+# Any other build (a first one, or one with no cache directory) starts the translator alone before the frontend, for the
+# same reason (scripts/monomir-preload.rb). translator_run: 0 when it translated, 1 when it failed, 2 when it is not there.
+translator_ready=""
+translator_start() {
+  [ "${NFCXX_BACKEND_WORKER:-}" != 0 ] && [ -z "${NFCXX_MRUSTC_BACKEND_SESSION:-}" ] || return 0
+  [ -z "${NFCXX_CACHE_ONESHOT:-}" ] && [ -z "${NFCXX_SSA_OBJECT_CACHE:-}" ] && [ "${BASH_VERSINFO[0]}" -ge 4 ] || return 0
+  tool_path mkfifo && "$REPLY" "$tmp/translate-in" "$tmp/translate-out" 2>/dev/null || return 0
+  ( [ "$cache_proc" != own ] || exec 4<&- 5>&-
+    exec ruby --disable-gems -r"$root/scripts/nfcxx-iseq-cache.rb" \
+      "$root/scripts/monomir-preload.rb" <"$tmp/translate-in" >"$tmp/translate-out" ) &
+  exec 12>"$tmp/translate-in" 13<"$tmp/translate-out" || return 0
+  translator_ready=1
+}
+translator_run() {
+  local status
+  [ -n "$translator_ready" ] || return 2
+  translator_ready=""   # (one request: a build that translates again starts the plain process)
+  ( trap '' PIPE; printf '%s\0' "$#" "$@" >&12 ) 2>/dev/null || return 2
+  IFS= read -r status <&13 || return 2
+  [ "$status" = 0 ]
+}
+
 cache_state=""
 if [ -n "${NFCXX_CACHE:-}" ]; then
   cache=$NFCXX_CACHE
@@ -168,6 +191,7 @@ compile_frontend() {
     return
   fi
   backend_start
+  translator_start
   # The program: mrustc writes the monomir dump (<out>.mir); the binary it also builds is not used.
   MRUSTC_TARGET_VER=${MRUSTC_TARGET_VER:-1.90} "$mrustc" "$src" -o "$tmp/prog" -L "$std" --edition 2021 \
     -C codegen-type=monomir ${extra[@]+"${extra[@]}"} >"$tmp/mrustc.log" 2>&1 ||
@@ -377,8 +401,18 @@ compile_backend() {
     part_count=${NFCXX_SSA_JOBS:-4}
     translate+=(-r"$root/scripts/monomir-parallel.rb")
   fi
-  MONOMIR_PARTS=$part_count MRUSTC_MONOMIR_VECTORIZE=$vectorize MRUSTC_MONOMIR_BSF=$scan "${translate[@]}" "${entry[@]}" "$root/scripts/monomir-to-pathb.rb" ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" ||
-    { backend_failed "monomir-to-pathb failed"; return; }
+  local tr_status=0 tr_env=("MONOMIR_PARTS=$part_count" "MRUSTC_MONOMIR_VECTORIZE=$vectorize" "MRUSTC_MONOMIR_BSF=$scan")
+  [ -z "${NFCXX_CACHE:-}" ] || tr_env+=("NFCXX_CACHE=$NFCXX_CACHE")
+  [ -z "${NFCXX_ASM_CACHE:-}" ] || tr_env+=("NFCXX_ASM_CACHE=$NFCXX_ASM_CACHE")
+  local tr_files=("${translate[@]:${#compiler[@]}}")
+  translator_run "${backend_err_log:-}" "${tr_env[@]}" -- ${tr_files[@]+"${tr_files[@]#-r}"} -- \
+    ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" || tr_status=$?
+  if [ "$tr_status" = 2 ]; then
+    tr_status=0
+    env "${tr_env[@]}" "${translate[@]}" "${entry[@]}" "$root/scripts/monomir-to-pathb.rb" ${own[@]+"${own[@]}"} \
+      "$tmp/prog.mir" "$tmp/prog.ir" || tr_status=1
+  fi
+  [ "$tr_status" = 0 ] || { backend_failed "monomir-to-pathb failed"; return; }
   # The SSA route (scripts/pathb-ssa-build: IR -> SSA -> QBE -> assembly). Dollar placeholders are
   # normalized by monomir-to-pathb, but keep a no-op-safe sed for old intermediate producers.
   if grep -q '__DOLLAR__' "$tmp/prog.ir"; then sed -i 's/__DOLLAR__/$/g' "$tmp/prog.ir" || exit 1; fi

@@ -63,4 +63,21 @@ module MonomirParallel
   end
     true
   end
+
+  # Calls work with 0 ... count, the last here and each other in a process of its own: for work whose result is a file.
+  # True when every one is done; false when one failed (the caller then does them all).
+  def self.each(count, work)
+    return false unless Process.respond_to?(:fork)
+
+    pids = (0...count - 1).map do |g|
+      fork do
+        work.call(g)
+        exit!(0)
+      rescue StandardError
+        exit!(1)
+      end
+    end
+    work.call(count - 1)
+    pids.map { |pid| Process.wait2(pid)[1].success? }.all?
+  end
 end
