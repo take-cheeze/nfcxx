@@ -627,10 +627,17 @@ struct Parser {
     n->s = utf8_to_utf16(name);
     return n;
   }
+  // What the parser recurses on: a count of nested constructs, and the bytes of C stack they took (ParseContext::c_stack).
+  std::uintptr_t c_origin = 0;
+  std::size_t c_stack = 0;
   struct Depth {
     Parser& P;
     explicit Depth(Parser& p) : P(p) {
-      if (++P.depth > 400) P.fail("Too much nesting");
+      if (++P.depth > 1200) P.fail("Too much nesting");
+      else if (P.c_stack) {
+        std::uintptr_t at = StateImpl::c_here();
+        if ((at > P.c_origin ? at - P.c_origin : P.c_origin - at) > P.c_stack) P.fail("Too much nesting");
+      }
     }
     ~Depth() { P.depth--; }
   };
@@ -2330,6 +2337,8 @@ void parse_program(std::string_view src, Ast& ast, const ParseContext& where) {
   ast.is_module = where.module;
   P.fn_depth = where.in_function ? 1 : 0;
   P.super_prop = where.super_prop;
+  P.c_origin = StateImpl::c_here();
+  P.c_stack = where.c_stack;
   ast.root = P.program();
 }
 

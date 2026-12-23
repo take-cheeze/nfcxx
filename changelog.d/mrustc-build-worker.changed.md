@@ -1,0 +1,1 @@
+An edit build on the Rust route outside a session runs the translator and the SSA step in one Ruby worker that starts while mrustc runs, instead of two Ruby processes one after the other (`NFCXX_BACKEND_WORKER=0` gives those back). A leaf edit of `tests/mrustc/speed.rs -O` takes 247 to 300 ms where it took 346 to 387 ms. Sessions and plain builds now share the SSA function cache.

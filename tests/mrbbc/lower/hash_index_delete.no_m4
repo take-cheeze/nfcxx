@@ -1,0 +1,1 @@
+# Hashes past 65535 keys (the index's wide slots) exceed Cortex-M4 192 KiB SRAM.

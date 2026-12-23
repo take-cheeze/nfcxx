@@ -4,21 +4,34 @@
 # The program's own code and the monomorphised generics it uses go through QBE. The rest of the
 # standard library is the one mrustc built with gcc (its rlib objects), linked in unchanged.
 #   NFCXX_PATHB_SSA_BUILD_BACKEND=auto|ruby|mrbbc  SSA implementation for builds without Ruby cache hooks
-#   NFCXX_SSA_JOBS=N  large Ruby SSA builds use up to four processes by default, 1 for serial
-#   NFCXX_LD=lld       choose a linker as in nfcxx (empty selects system cc choice)
+#   NFCXX_BACKEND_WORKER=0  no Ruby starts before the frontend ends: an edit build runs the translator and the SSA step
+#                     as two processes, not in one worker, and any other build starts the translator after mrustc
+#   NFCXX_SSA_JOBS=N  large SSA builds use up to four processes by default (a first build: the module in N parts), 1 for serial
+#   NFCXX_LD=lld       choose a linker as in nfcxx (empty selects system cc choice; unset: mold, else lld, where installed)
 #   NFCXX_SSA_OBJECT_CACHE=1  experimental per-function objects (Linux x86-64 with NFCXX_CACHE)
 #   NFCXX_CACHE=DIR    reuse compiled objects (--cache=DIR, --cache-log=FILE)
 #   scripts/mrustc-monomir.sh prog.rs -o prog [mrustc flags...]
-#   MRUSTC=<bin>      mrustc binary (default build/mrustc/src/bin/mrustc, from scripts/setup-mrustc.sh)
+#   MRUSTC=<bin>      mrustc binary (default build/mrustc/src/bin/mrustc, from scripts/setup-mrustc.sh; on Linux x86-64
+#                     its sibling mrustc-snapshot when built, which starts from a saved image of the bound std)
+#   NFCXX_MRUSTC_SNAPSHOT=0  use the ordinary binary; NFCXX_MRUSTC_SNAPSHOT_DIR=<dir> holds the images
+#                     (default <MRUSTC_STD>/nfcxx-snapshot)
 #   MRUSTC_STD=<dir>  directory with the standard library objects (default build/mrustc/src/output-1.90.0)
 #   MRUSTC_NFCC_KEEP=1  keep the intermediate files, for debugging
+#   NFCXX_NO_ASM_CACHE=1  with a cache: lower every function, restore none from its kept assembly
+#   NFCXX_CACHE_ONESHOT=1  with a cache: a helper process per request, not one for the build
 #   MRUSTC_MONOMIR_OWN=1  translate every function of the dump (static), so none comes from the gcc-built std
 # The edition defaults to 2021 (pass --edition to override it; mrustc's own default is 2015).
 set -euo pipefail
 start=$PWD
-cd "$(dirname "$0")/.."
+case $0 in */*) cd "${0%/*}/.." ;; *) cd "$(dirname "$0")/.." ;; esac
 root=$PWD
 mrustc=${MRUSTC:-$root/build/mrustc/src/bin/mrustc}
+# The snapshot compiler takes the same command line and writes the same MIR. It must be
+# the build of this very compiler (scripts/setup-mrustc-session.sh makes it after each one).
+if [ -z "${MRUSTC:-}" ] && [ "${NFCXX_MRUSTC_SNAPSHOT:-}" != 0 ] && [ -x "$mrustc-snapshot" ] &&
+   [ "$mrustc-snapshot" -nt "$mrustc" ]; then
+  mrustc=$mrustc-snapshot
+fi
 std=${MRUSTC_STD:-$root/build/mrustc/src/output-1.90.0}
 
 # The arguments are paths of the caller's directory, so they are made absolute before the cd above has any effect.
@@ -38,27 +51,61 @@ case $src in /*) ;; *) src=$start/$src ;; esac
 case $out in /*) ;; *) out=$start/$out ;; esac
 [ -x "$mrustc" ] && [ -f "$std/libstd.rlib.o" ] || { echo "mrustc-monomir: no mrustc or standard library; run scripts/setup-mrustc.sh" >&2; exit 1; }
 
-tmp=$(mktemp -d)
-# MRUSTC_NFCC_KEEP=1 keeps the intermediate files (the mir, the Path B IR, the QBE) for debugging.
-[ -n "${MRUSTC_NFCC_KEEP:-}" ] || trap 'rm -rf "$tmp"' EXIT
+# The path of a command, as `command -v` gives it for a file, in REPLY: the search is done here, since a command
+# substitution is a fork and this script asks for four of them at every build.
+tool_path() {
+  local dir IFS=:
+  REPLY=""
+  for dir in $PATH; do
+    [ -n "$dir" ] || dir=.
+    if [ -f "$dir/$1" ] && [ -x "$dir/$1" ]; then REPLY=$dir/$1; return 0; fi
+  done
+  return 1
+}
 
-if [[ $OSTYPE == linux* && $HOSTTYPE == x86_64 && -z ${NFCXX_LD+x} ]] && command -v ld.lld >/dev/null; then
-  NFCXX_LD=lld
+# A session gives each build an empty directory and removes it itself (NFCXX_BUILD_TMP): no mktemp and rm here.
+if [ -n "${NFCXX_BUILD_TMP:-}" ] && [ -d "$NFCXX_BUILD_TMP" ]; then
+  tmp=$NFCXX_BUILD_TMP
+else
+  tmp=$(mktemp -d)
+  # MRUSTC_NFCC_KEEP=1 keeps the intermediate files (the mir, the Path B IR, the QBE) for debugging.
+  [ -n "${MRUSTC_NFCC_KEEP:-}" ] || trap 'rm -rf "$tmp"' EXIT
 fi
-link_cc=$(command -v cc || true)
+
+# The linker: mold where it is installed, else lld (the link is of the standard library's objects at every build, and
+# mold takes about a fifth less time for it), unless NFCXX_LD says (empty: the system cc's own).
+if [[ $OSTYPE == linux* && $HOSTTYPE == x86_64 && -z ${NFCXX_LD+x} ]]; then
+  if tool_path mold; then NFCXX_LD=mold; elif tool_path ld.lld; then NFCXX_LD=lld; fi
+fi
+tool_path cc || true
+link_cc=$REPLY
 link_out=""
 link_ld=${NFCXX_LD:-}
 
+# The cache helper's requests go to one process: the session's (descriptor 6), or this build's own, started at the
+# first request. A build that misses asks four times (lookup, probe, store, link-store), and each was a Ruby start.
+# (bash 3.2 has no coproc, and NFCXX_CACHE_ONESHOT=1 keeps a process per request.)
+cache_in=6 cache_out=6 cache_proc=${NFCXX_MRUSTC_CACHE_SESSION:-}
+cache_start() {
+  cache_proc=none
+  [ -z "${NFCXX_CACHE_ONESHOT:-}" ] && [ "${BASH_VERSINFO[0]}" -ge 4 ] || return 0
+  eval 'coproc NFCXX_CACHE_HELPER { exec ruby --disable-gems scripts/mrustc-cache.rb --session; }' || return 0
+  # (numbered copies: a coproc's own descriptors are closed in subshells)
+  exec 4<&"${NFCXX_CACHE_HELPER[0]}" 5>&"${NFCXX_CACHE_HELPER[1]}" || return 0
+  cache_in=4 cache_out=5 cache_proc=own
+}
+
 cache_request() {
-  if [ -z "${NFCXX_MRUSTC_CACHE_SESSION:-}" ]; then
+  [ -n "$cache_proc" ] || cache_start
+  if [ "$cache_proc" = none ]; then
     NFCXX_LINK_OUT=$link_out NFCXX_LD=$link_ld NFCXX_LINK_CC=$link_cc \
       ruby --disable-gems scripts/mrustc-cache.rb "$@"
     return
   fi
   # NUL framing preserves spaces, newlines and empty flag values.
   local result
-  printf '%s\0' "$#" "${NFCXX_CACHE_LOG:-}" "${MRUSTC_AS:-}" "${MRUSTC_PARTIAL_LD:-}" "$link_out" "$link_ld" "$link_cc" "$@" >&6 || return 1
-  IFS= read -r result <&6 || return 1
+  printf '%s\0' "$#" "${NFCXX_CACHE_LOG:-}" "${MRUSTC_AS:-}" "${MRUSTC_PARTIAL_LD:-}" "$link_out" "$link_ld" "$link_cc" "$@" >&"$cache_out" || return 1
+  IFS= read -r result <&"$cache_in" || return 1
   if [ "$1" = probe ]; then
     [ "$result" = hit ]
   elif [ -n "$result" ]; then
@@ -66,30 +113,69 @@ cache_request() {
   fi
 }
 
+backend_in=7 backend_out=7
 backend_request() {
   local result
-  printf '%s\0' "$#" "$@" >&7 || return 1
-  IFS= read -r result <&7 || return 1
+  printf '%s\0' "$#" "$@" >&"$backend_out" || return 1
+  IFS= read -r result <&"$backend_in" || return 1
   [ "$result" = 0 ]
 }
 
-cache_state=""
-if [ -n "${NFCXX_CACHE:-}" ]; then
-  cache=$NFCXX_CACHE
-  case $cache in /*) ;; *) cache=$start/$cache ;; esac
-  case ${NFCXX_CACHE_LOG:-} in ""|/*) ;; *) export NFCXX_CACHE_LOG=$start/$NFCXX_CACHE_LOG ;; esac
-  if [[ ${NFCXX_SSA_OBJECT_CACHE:-} == 1 && $OSTYPE == linux* && $HOSTTYPE == x86_64 ]] && command -v ld >/dev/null; then
-    MRUSTC_AS=$(command -v as)
-    MRUSTC_PARTIAL_LD=$(command -v ld)
-    export MRUSTC_AS MRUSTC_PARTIAL_LD
-  fi
-  cache_args=("$cache" "$tmp" "$src" "$mrustc" "$std" "$(command -v as)" "${extra[@]}")
-  link_out=$out
-  cache_state=$(cache_request lookup "${cache_args[@]}") || cache_state=""
-  link_out=""
-  [ "$cache_state" != hit_linked ] || exit 0
-fi
+# A build that will go through the Ruby stages (a cache directory that a build has filled: an edit) starts the session's
+# backend worker for itself, before the frontend: Ruby starts and loads the translator and the SSA step while mrustc
+# runs, and both stages then run in that one process, where they were two started one after the other. It keeps nothing
+# between builds (no memo) and ends with this one. NFCXX_BACKEND_WORKER=0 gives the two processes back.
+backend_start() {
+  [ "${NFCXX_BACKEND_WORKER:-}" != 0 ] && [ -z "${NFCXX_MRUSTC_BACKEND_SESSION:-}" ] && [ -n "$cache_state" ] || return 0
+  [ -d "$cache/mrustc/ssa" ] && [ "${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto}" = auto ] || return 0
+  [ -z "${NFCXX_CACHE_ONESHOT:-}" ] && [ -z "${NFCXX_SSA_OBJECT_CACHE:-}" ] && [ "${BASH_VERSINFO[0]}" -ge 4 ] || return 0
+  tool_path mkfifo && "$REPLY" "$tmp/backend-in" "$tmp/backend-out" 2>/dev/null || return 0
+  ( [ "$cache_proc" != own ] || exec 4<&- 5>&-
+    NFCXX_SESSION_MEMO=0 exec ruby --disable-gems -r"$root/scripts/nfcxx-iseq-cache.rb" \
+      "$root/scripts/mrustc-backend-session.rb" <"$tmp/backend-in" >"$tmp/backend-out" ) &
+  exec 10>"$tmp/backend-in" 11<"$tmp/backend-out" || return 0
+  backend_in=11 backend_out=10
+  NFCXX_MRUSTC_BACKEND_SESSION=1
+}
 
+# Any other build (a first one, or one with no cache directory) starts the translator alone before the frontend, for the
+# same reason (scripts/monomir-preload.rb). translator_run: 0 when it translated, 1 when it failed, 2 when it is not there.
+translator_ready=""
+translator_start() {
+  [ "${NFCXX_BACKEND_WORKER:-}" != 0 ] && [ -z "${NFCXX_MRUSTC_BACKEND_SESSION:-}" ] || return 0
+  [ -z "${NFCXX_CACHE_ONESHOT:-}" ] && [ -z "${NFCXX_SSA_OBJECT_CACHE:-}" ] && [ "${BASH_VERSINFO[0]}" -ge 4 ] || return 0
+  tool_path mkfifo && "$REPLY" "$tmp/translate-in" "$tmp/translate-out" 2>/dev/null || return 0
+  ( [ "$cache_proc" != own ] || exec 4<&- 5>&-
+    exec ruby --disable-gems -r"$root/scripts/nfcxx-iseq-cache.rb" \
+      "$root/scripts/monomir-preload.rb" <"$tmp/translate-in" >"$tmp/translate-out" ) &
+  exec 12>"$tmp/translate-in" 13<"$tmp/translate-out" || return 0
+  translator_ready=1
+}
+translator_run() {
+  local status
+  [ -n "$translator_ready" ] || return 2
+  translator_ready=""   # (one request: a build that translates again starts the plain process)
+  ( trap '' PIPE; printf '%s\0' "$#" "$@" >&12 ) 2>/dev/null || return 2
+  IFS= read -r status <&13 || return 2
+  [ "$status" = 0 ]
+}
+
+# The program: mrustc writes the monomir dump ($1/prog.mir); the binary it also builds is not used.
+run_mrustc() {
+  MRUSTC_TARGET_VER=${MRUSTC_TARGET_VER:-1.90} "$mrustc" "$src" -o "$1/prog" -L "$std" --edition 2021 \
+    -C codegen-type=monomir ${extra[@]+"${extra[@]}"} >"$tmp/mrustc.log" 2>&1
+}
+# With a cache directory that nothing has filled, the lookup cannot hit, and it digests megabytes of toolchain and
+# library for the first time: the frontend runs beside it. (In a directory of its own: the lookup of a program with
+# modules looks for prog.mir.)
+early_frontend=""
+frontend_start() {
+  [ ! -e "$cache/mrustc" ] && [ -z "${NFCXX_MRUSTC_SESSION_DIR:-}" ] || return 0
+  mkdir "$tmp/early" || return 0
+  translator_start
+  run_mrustc "$tmp/early" &
+  early_frontend=$!
+}
 compile_frontend() {
   if [ -n "${NFCXX_MRUSTC_SESSION_DIR:-}" ]; then
     local session=$NFCXX_MRUSTC_SESSION_DIR status
@@ -101,15 +187,124 @@ compile_frontend() {
     mv "$session/prog.mir" "$tmp/prog.mir"
     return
   fi
-  # The program: mrustc writes the monomir dump (<out>.mir); the binary it also builds is not used.
-  MRUSTC_TARGET_VER=${MRUSTC_TARGET_VER:-1.90} "$mrustc" "$src" -o "$tmp/prog" -L "$std" --edition 2021 \
-    -C codegen-type=monomir ${extra[@]+"${extra[@]}"} >"$tmp/mrustc.log" 2>&1 ||
-    { cat "$tmp/mrustc.log" >&2; echo "mrustc-monomir: mrustc failed" >&2; exit 1; }
+  local ok=1
+  if [ -n "$early_frontend" ]; then
+    wait "$early_frontend" || ok=0
+    [ ! -f "$tmp/early/prog.mir" ] || mv "$tmp/early/prog.mir" "$tmp/prog.mir"
+  else
+    backend_start
+    translator_start
+    run_mrustc "$tmp" || ok=0
+  fi
+  [ "$ok" = 1 ] || { cat "$tmp/mrustc.log" >&2; echo "mrustc-monomir: mrustc failed" >&2; exit 1; }
   [ -f "$tmp/prog.mir" ] || { echo "mrustc-monomir: mrustc wrote no mir" >&2; exit 1; }
+}
+
+cache_state=""
+if [ -n "${NFCXX_CACHE:-}" ]; then
+  cache=$NFCXX_CACHE
+  case $cache in /*) ;; *) cache=$start/$cache ;; esac
+  case ${NFCXX_CACHE_LOG:-} in ""|/*) ;; *) export NFCXX_CACHE_LOG=$start/$NFCXX_CACHE_LOG ;; esac
+  if [[ ${NFCXX_SSA_OBJECT_CACHE:-} == 1 && $OSTYPE == linux* && $HOSTTYPE == x86_64 ]] && command -v ld >/dev/null; then
+    tool_path as; MRUSTC_AS=$REPLY
+    tool_path ld; MRUSTC_PARTIAL_LD=$REPLY
+    export MRUSTC_AS MRUSTC_PARTIAL_LD
+  fi
+  tool_path as || true
+  cache_args=("$cache" "$tmp" "$src" "$mrustc" "$std" "$REPLY" "${extra[@]}")
+  link_out=$out
+  [ -n "$cache_proc" ] || cache_start   # (here, not in the substitution's subshell)
+  frontend_start
+  cache_state=$(cache_request lookup "${cache_args[@]}") || cache_state=""
+  link_out=""
+  [ "$cache_state" != hit_linked ] || exit 0
+fi
+
+# The compiled helper has no cache hooks, so a build that used it leaves the function cache
+# empty and the next edit would take the same path. Fill the cache from a copy of the IR,
+# in the background: the Ruby helper with its hooks finds the functions already there.
+warm_ssa_cache() {
+  # (asked for here, in the backend's subshell; started by the driver's last step, warm_start)
+  [ -n "$ssa_parts" ] || rm -f "$tmp"/prog.ir.part*.s   # (a part failed and the module went through whole)
+  printf '%s\0' "$NFCXX_CACHE" "${ssa[@]}" "${entry[@]}" "$root/scripts/pathb-ssa-build" "$@" >"$tmp/warm" || true
+}
+# After the link, so that it takes no core from it, and in the build's own directory, which it then removes.
+warm_start() {
+  [ -f "$tmp/warm" ] || return 0
+  local dir=$tmp
+  if [ -n "${NFCXX_BUILD_TMP:-}" ]; then
+    dir=$(mktemp -d) && cp -r "$tmp/." "$dir/" || return 0
+  else
+    trap - EXIT
+  fi
+  ( unset NFCXX_CACHE_LOG NFCXX_ASM_CACHE
+    # (the build's helpers end when the build does, not when this does)
+    [ "$cache_proc" != own ] || exec 4<&- 5>&-
+    [ ! -e "$dir/translate-in" ] || exec 12>&- 13<&-
+    fields=()
+    while IFS= read -r -d '' field; do fields+=("$field"); done <"$dir/warm"
+    export NFCXX_CACHE="${fields[0]}"
+    if [ -f "$dir/asm-keys" ]; then
+      # The entries from the helper's own assembly first (one file, or one for each part of a build in parts): that
+      # takes a moment, the run below a second. (The run then converts only the functions without an entry; if nothing
+      # was stored, it stores.)
+      ruby --disable-gems "$root/scripts/pathb-asm-store.rb" "$dir" "$dir/prog.ir" "$dir"/prog*.s ||
+        export NFCXX_ASM_CACHE="$dir"
+    fi
+    nice "${fields[@]:1}" -o "$dir/prog.s" "$dir/prog.ir"
+    rm -rf "$dir" ) </dev/null >/dev/null 2>&1 &
+}
+
+# A function the translator left to the assembly cache is in the assembly only if the SSA step appended it (asm-done).
+asm_cache_check() {
+  [ ! -f "$tmp/asm-done" ] || return 0
+  ! grep -qs '^R ' "$tmp/asm-keys"
+}
+
+# A backend step failed. If functions came from the assembly cache (an entry removed or damaged between the two
+# steps, say), the backend runs once more without it; else the build stops with the step's message.
+backend_failed() {
+  if grep -qs '^R ' "$tmp/asm-keys"; then
+    echo "mrustc-monomir: $1; compiling again without the assembly cache" >&2
+    rm -f "$tmp/asm-keys" "$tmp/asm-done"
+    unset NFCXX_ASM_CACHE
+    export NFCXX_NO_ASM_CACHE=1
+    compile_backend
+    return
+  fi
+  echo "mrustc-monomir: $1" >&2
+  exit 1
 }
 
 # Function and object caching install Ruby hooks in pathb-ssa-build.
 # Only replace the standalone SSA invocation, leaving those hooks intact.
+# A first build has no cache to take from, and the compiled helper is one process: the translator wrote the module as
+# parts (MONOMIR_PARTS), each goes through the helper and the assembler at the same time, and the objects are joined.
+# False when a part fails; the whole module then goes through as before.
+ssa_parts=""
+run_ssa_parts() {
+  local exe=$1 p pid ok=1 pids=() objs=()
+  shift
+  local flags=("${@:1:$#-3}")
+  for p in "${part_files[@]}"; do
+    ( "$exe" ${flags[@]+"${flags[@]}"} --no-prune -o "$p.s" "$p" &&
+      { ! grep -q '_x24_' "$p.s" || sed -i "s/_x24_/\$/g" "$p.s"; } &&
+      as "$p.s" -o "$p.o" ) &
+    pids+=($!)
+    objs+=("$p.o")
+  done
+  for pid in "${pids[@]}"; do wait "$pid" || ok=0; done
+  [ "$ok" = 1 ] && "$part_ld" -r "${objs[@]}" -o "$tmp/prog.o"
+}
+
+# Whether this build's SSA step is the compiled helper (asked before the translation, which writes the parts for it).
+ssa_compiled() {
+  local mode=${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto}
+  [ "$mode" != ruby ] && { [ -z "$cache_state" ] || [ "$mode" = mrbbc ] || [ ! -d "$cache/mrustc/ssa" ]; } || return 1
+  . "$root/scripts/nfcxx-mrbbc-fresh.sh"
+  nfcxx_mrbbc_fresh "$root" "$root/build/mrbbc-scripts/pathb-ssa-build"
+}
+
 run_ssa() {
   local mode=${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto} exe=$root/build/mrbbc-scripts/pathb-ssa-build
   local limit=${NFCXX_SSA_BUILD_MRBBC_MAX:-1048576} bytes
@@ -118,11 +313,23 @@ run_ssa() {
     auto|ruby|mrbbc) ;;
     *) echo "NFCXX_PATHB_SSA_BUILD_BACKEND must be auto, ruby or mrbbc" >&2; return 2 ;;
   esac
-  if { [ -z "$cache_state" ] || [ "$mode" = mrbbc ] || [ ! -d "$cache/mrustc/ssa" ]; } && [ "$mode" != ruby ]; then
+  if { [ -z "$cache_state" ] || [ "$mode" = mrbbc ] || [ ! -d "$cache/mrustc/ssa" ]; } && [ "$mode" != ruby ] &&
+     ! grep -qs '^R ' "$tmp/asm-keys"; then
     . "$root/scripts/nfcxx-mrbbc-fresh.sh"
     if nfcxx_mrbbc_fresh "$root" "$exe"; then
       if [ "$mode" = mrbbc ] || [ "$bytes" -le "$limit" ]; then
-        "$exe" "$@" && return 0
+        shopt -s nullglob
+        local part_files=("$tmp"/prog.ir.part[0-9] "$tmp"/prog.ir.part[0-9][0-9])
+        shopt -u nullglob
+        if [ ${#part_files[@]} -ge 2 ] && [ -n "$part_ld" ] && run_ssa_parts "$exe" "$@"; then
+          ssa_parts=1
+          [ -z "$cache_state" ] || [ "$mode" != auto ] || warm_ssa_cache ${backend[@]+"${backend[@]}"}
+          return 0
+        fi
+        if "$exe" "$@"; then
+          [ -z "$cache_state" ] || [ "$mode" != auto ] || warm_ssa_cache ${backend[@]+"${backend[@]}"}
+          return 0
+        fi
         [ "$mode" = auto ] || return 1
       fi
     elif [ "$mode" = mrbbc ]; then
@@ -157,12 +364,15 @@ compile_backend() {
         tr_fn_cache=1
       fi
     fi
+    # (the session's compile request turns the assembly cache on with both function caches and no object cache)
+    [ -z "${NFCXX_NO_ASM_CACHE:-}" ] || tr_fn_cache=0
     backend_request compile "${backend_err_log:-}" "$vectorize" "${NFCXX_CACHE:-}" "${NFCXX_CACHE_LOG:-}" \
       "$tr_fn_cache" "$ssa_fn_cache" "$obj_cache" "${NFCXX_SSA_JOBS:-}" "${MRUSTC_AS:-}" "${MRUSTC_PARTIAL_LD:-}" \
       "$tmp/prog.mir" "$tmp/prog.ir" "$tmp/prog.s" ${own[@]+"${own[@]}"} -- ${backend[@]+"${backend[@]}"} ||
-      { echo "mrustc-monomir: backend session failed" >&2; exit 1; }
-    if grep -q '_x24_' "$tmp/prog.s"; then sed -i "s/_x24_/\$/g" "$tmp/prog.s" || exit 1; fi   # Undo QBE escaping of hashed symbols.
-    as "$tmp/prog.s" -o "$tmp/prog.o" || { echo "mrustc-monomir: as failed" >&2; exit 1; }
+      { backend_failed "backend session failed"; return; }
+    asm_cache_check || { backend_failed "the assembly cache's functions were not appended"; return; }
+    # (the worker has undone QBE's escaping of hashed symbols in prog.s and written the crates' list)
+    as "$tmp/prog.s" -o "$tmp/prog.o" || { backend_failed "as failed"; return; }
     shopt -s nullglob
     local parts=("$tmp"/leaf-*.o "$tmp"/parts/*.o)
     shopt -u nullglob
@@ -175,7 +385,7 @@ compile_backend() {
         echo "mrustc-partial ${#parts[@]} objects ${ms}ms" >>"$NFCXX_CACHE_LOG"
       fi
     fi
-    sed -n 's/^crate "\(.*\)\.mir";$/\1.o/p' "$tmp/prog.mir" > "$tmp/crates" || exit 1
+    [ -f "$tmp/crates" ] || sed -n 's/^crate "\(.*\)\.mir";$/\1.o/p' "$tmp/prog.mir" > "$tmp/crates" || exit 1
     return
   fi
   local compiler=(ruby --disable-gems -r"$root/scripts/nfcxx-iseq-cache.rb")
@@ -190,6 +400,10 @@ compile_backend() {
   if [ -n "$cache_state" ]; then
     if [ "${NFCXX_SSA_OBJECT_CACHE:-}" = 1 ] && [ -n "${MRUSTC_PARTIAL_LD:-}" ]; then
       ssa+=(-r"$root/scripts/pathb-object-cache.rb")
+    elif [ -f "$tmp/mir-context" ] && [ -z "${MRUSTC_MONOMIR_OWN:-}" ] && [ -z "${NFCXX_NO_ASM_CACHE:-}" ] &&
+         [ "${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto}" != mrbbc ]; then
+      # The assembly cache (MonomirAsmCache, PathbAsmCache): both steps find asm-keys in this directory.
+      export NFCXX_ASM_CACHE="$tmp"
     fi
     if [ -f "$tmp/mir-context" ] && [ -z "${MRUSTC_MONOMIR_OWN:-}" ]; then
       translate+=("-r$root/scripts/monomir-function-cache.rb")
@@ -208,15 +422,35 @@ compile_backend() {
        "${NFCXX_QBE:-$root/build/qbe/qbe}" -t amd64_sysv - >/dev/null 2>&1; then
     scan=1
   fi
-  MRUSTC_MONOMIR_VECTORIZE=$vectorize MRUSTC_MONOMIR_BSF=$scan "${translate[@]}" "${entry[@]}" "$root/scripts/monomir-to-pathb.rb" ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" ||
-    { echo "mrustc-monomir: monomir-to-pathb failed" >&2; exit 1; }
+  # (a first build with the compiled helper: the module in parts, NFCXX_SSA_JOBS of them, four unless it says)
+  local part_ld="" part_count=""
+  if [ "${NFCXX_SSA_JOBS:-4}" -gt 1 ] 2>/dev/null && ssa_compiled && tool_path ld; then
+    part_ld=$REPLY
+    part_count=${NFCXX_SSA_JOBS:-4}
+    translate+=(-r"$root/scripts/monomir-parallel.rb")
+  fi
+  local tr_status=0 tr_env=("MONOMIR_PARTS=$part_count" "MRUSTC_MONOMIR_VECTORIZE=$vectorize" "MRUSTC_MONOMIR_BSF=$scan")
+  [ -z "${NFCXX_CACHE:-}" ] || tr_env+=("NFCXX_CACHE=$NFCXX_CACHE")
+  [ -z "${NFCXX_ASM_CACHE:-}" ] || tr_env+=("NFCXX_ASM_CACHE=$NFCXX_ASM_CACHE")
+  local tr_files=("${translate[@]:${#compiler[@]}}")
+  translator_run "${backend_err_log:-}" "${tr_env[@]}" -- ${tr_files[@]+"${tr_files[@]#-r}"} -- \
+    ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" || tr_status=$?
+  if [ "$tr_status" = 2 ]; then
+    tr_status=0
+    env "${tr_env[@]}" "${translate[@]}" "${entry[@]}" "$root/scripts/monomir-to-pathb.rb" ${own[@]+"${own[@]}"} \
+      "$tmp/prog.mir" "$tmp/prog.ir" || tr_status=1
+  fi
+  [ "$tr_status" = 0 ] || { backend_failed "monomir-to-pathb failed"; return; }
   # The SSA route (scripts/pathb-ssa-build: IR -> SSA -> QBE -> assembly). Dollar placeholders are
   # normalized by monomir-to-pathb, but keep a no-op-safe sed for old intermediate producers.
   if grep -q '__DOLLAR__' "$tmp/prog.ir"; then sed -i 's/__DOLLAR__/$/g' "$tmp/prog.ir" || exit 1; fi
   run_ssa ${backend[@]+"${backend[@]}"} -o "$tmp/prog.s" "$tmp/prog.ir" ||
-    { echo "mrustc-monomir: pathb-ssa-build failed" >&2; exit 1; }
-  if grep -q '_x24_' "$tmp/prog.s"; then sed -i "s/_x24_/\$/g" "$tmp/prog.s" || exit 1; fi   # Undo QBE escaping of hashed symbols.
-  as "$tmp/prog.s" -o "$tmp/prog.o" || { echo "mrustc-monomir: as failed" >&2; exit 1; }
+    { backend_failed "pathb-ssa-build failed"; return; }
+  asm_cache_check || { backend_failed "the assembly cache's functions were not appended"; return; }
+  if [ -z "$ssa_parts" ]; then
+    if grep -q '_x24_' "$tmp/prog.s"; then sed -i "s/_x24_/\$/g" "$tmp/prog.s" || exit 1; fi   # Undo QBE escaping of hashed symbols.
+    as "$tmp/prog.s" -o "$tmp/prog.o" || { backend_failed "as failed"; return; }
+  fi
 
   shopt -s nullglob
   local parts=("$tmp"/leaf-*.o "$tmp"/parts/*.o)
@@ -301,4 +535,5 @@ if [ "$link_status" -eq 0 ] && [ -n "${NFCXX_CACHE:-}" ] && [ -n "$cache_state" 
   fi
   link_out=""
 fi
+warm_start
 exit "$link_status"

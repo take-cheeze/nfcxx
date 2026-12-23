@@ -1,0 +1,1 @@
+The Rust route's session translates an edit in 17 to 28 ms (about 67 ms before the memo): the collector is off in the backend child for dumps under 1 MB (`NFCXX_SESSION_GC=1` keeps it on), and the statics' IR lines, parsed function headers and the last build's checked cache entries are kept between builds.

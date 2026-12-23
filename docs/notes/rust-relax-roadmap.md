@@ -31,6 +31,12 @@ a seed edit, and keeping library metadata loaded reduced median edit time by
 times from different runs. See [methods and results](mrustc-speed.md) and
 [how to run a session](mrustc-monomir.md#persistent-compiler-session-on-linux).
 
+On Linux x86-64 a fresh build now starts mrustc from a saved image of the
+bound standard library. In a later paired run the frontend for the benchmark
+took 72 ms in a new process, down from 1177 ms, and a standalone edit build
+took 723 ms, down from 1780 ms. A whole rustc build took about 180 ms and a
+Relax edit 117 ms on that host. The remaining time is in the backend stages.
+
 ## Where the designs differ
 
 [Relax at the tested revision](https://github.com/makepad/relax/tree/044548143c2c52f8a9b96765ab65a630052bb6fc)
@@ -42,7 +48,8 @@ checks and tests, breakpoints, panic inspection, hang diagnosis, profiling and
 heap snapshots. Its [known gaps](https://github.com/makepad/relax/blob/044548143c2c52f8a9b96765ab65a630052bb6fc/libs/relax/KNOWN_GAPS.md)
 are one reason to keep rustc as the correctness reference.
 
-Our Linux session forks before parsing. An edit still passes through mrustc,
+Our Linux session forks before parsing, and a fresh process maps the same
+state from a file. An edit still passes through mrustc,
 including type checking and MIR generation. The native backend can reuse
 optimized SSA for unchanged functions, then emits QBE input and assembles
 and links the program. The resulting executable runs independently of the
@@ -55,7 +62,7 @@ monomorphized MIR, which loses some source-level lifetime information.
 | --- | --- |
 | 1. Reuse machine code for unchanged functions | Check symbol bindings, relocations, shared constants, data edits and toolchain invalidation. Measure cold overhead and time saved on a one-function edit. |
 | 2. Keep the Ruby translator and SSA backend warm | Isolate mutable per-build state. Compare a long sequence of unrelated programs, failures and retries with fresh processes. Track resident memory. |
-| 3. Bind standard library metadata once where safe | Start with dependency-free core. Only extend to alloc and std when the complete dependency graph is available. Compare MIR byte for byte. |
+| 3. Bind standard library metadata once where safe | Start with dependency-free core. Only extend to alloc and std when the complete dependency graph is available. Compare MIR byte for byte. Done for sessions and, through the saved image, for fresh processes. |
 | 4. Improve numeric code and SIMD coverage | Test saturating float casts, constant 128-bit operations, memchr, slice tails and alignment. Compare exact results with rustc before timing vectorized loops. |
 | 5. Inline small calls | Measure iterator adapters and generic wrappers. Track code growth, compile time and stack use. |
 | 6. Reuse type checking and MIR | Track dependencies on traits, impls, macros and layouts. Edit each dependency and compare diagnostics and executable output with a clean build. |

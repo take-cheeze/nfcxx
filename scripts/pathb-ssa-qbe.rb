@@ -675,6 +675,7 @@ module Qbe
           @eh_block_line[@label] = "  ehunwind @#{PROF_PAD}"
           @prof_pad_used = true
         end
+        @pad_line = @eh_block_line[@label]
         # A trap or unreachable ends the block in QBE (hlt): what follows it in the SSA block is dead, and QBE rejects an
         # instruction after hlt, so the block is cut there.
         halt = items.index { |it| %w[trap unreachable].include?(head(it)) }
@@ -2397,6 +2398,9 @@ end
 # the driver appends (scripts/pathb-ssa-build): an abort, as scripts/pathb-qbe-emit.rb's shared abort block.
 # The call is out of the flow: a `jnz` to a trap block of its own (the call, then hlt: the helper does not return),
 # and the operation goes on in the block after it. A call in the hot path cost about 40% of token generation.
+# The checks of a function with the same code, in blocks that unwind to the same place, share the trap block of the first: a null
+# check was 17 bytes of code for each, and they were a tenth of a C++ unit's. With -g too, as -g must not
+# change the code: the line of the call is then the first check's.
     def check_call(cond, code)
       # The 32-bit targets (the kernel's real-mode code) run bare: no runtime to trap into, and gcc makes no such checks. The
       # hardware's own traps (#DE) and shift count masking are the behaviour of the code gcc makes.
@@ -2406,8 +2410,16 @@ end
       # the trap instruction alone (hlt is ud2 on x86-64, as __builtin_trap), with no helper and so no reference to abort.
       asm_helpers << "check" unless Qbe.trap_checks || asm_helpers.include?("check")
       @temps += 1
-      trap = "ckt#{@temps}"
       ok = "cko#{@temps}"
+      shared = (@traps ||= {})
+      key = "#{code} #{@pad_line}"
+      if (trap = shared[key])
+        @lines << "  jnz #{cond}, @#{trap}, @#{ok}"
+        @lines << "@#{ok}"
+        @label = ok
+        return
+      end
+      trap = shared[key] = "ckt#{@temps}"
       @lines << "  jnz #{cond}, @#{trap}, @#{ok}"
       @lines << "@#{trap}"
       @lines << "  call $pathb_check(w 1, w #{code})" unless Qbe.trap_checks

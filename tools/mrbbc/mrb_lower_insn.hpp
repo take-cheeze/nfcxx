@@ -116,6 +116,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
   auto &lit_words = std::get<109>(plans);
   auto &const_rom = std::get<110>(plans);
   auto &case_site = std::get<111>(plans);
+  auto &ary_inc = std::get<112>(plans);
+  auto &inc_strs = std::get<113>(plans);
     const mrb::Insn &in = insns[idx];
     // CASE_LIT: the kind of the literal of a `when` at i (its load, a MOVE of the subject and the send of ===, one straight run
     // of the same function or region), or kCaseNone
@@ -367,6 +369,20 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     // here, otherwise the clause falls through to the instruction. A JMP there and a fall-through into the code after the clause
     // do the same.
     if (pend_check_here && &c == &oc && host == nullptr) pend_leave_check(c);
+    // ARY_INCLUDE: the `include?` of a literal array that is not made (ary_fuse) reads its items, or its table
+    if (const auto far = ary_inc.far.find(in.pc); far != ary_inc.far.end()) {
+      const std::vector<std::uint32_t> &y = in.args;
+      if (far->second.strs) {
+        c.line("(eval (call void &\"mrbbc_strs_include\" " + c.reg(y[0]) + " " + c.reg(y[0] + 1) + " @\"" + far->second.item +
+               "\" (const long " + num(far->second.n) + ")))");
+      } else {
+        const std::string items = far->second.item.empty() ? c.reg(y[0]) : "$\"" + far->second.item + "\"";
+        c.line("(eval (call void &\"mrbbc_vals_include\" " + c.reg(y[0]) + " " + items + " (const long " + num(far->second.n) +
+               ") " + c.reg(y[0] + 1) + "))");
+      }
+      ary_inc.far.erase(far);
+      return;
+    }
     if (elided_pc == in.pc) {
       elided_pc = SIZE_MAX;
       return;
@@ -414,6 +430,16 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       }
     }
     if (!lit_skip && !sh.reflect_sites.empty()) emit_reflect_site(c, sh, irep, in);
+    c.isa_pc = SIZE_MAX;
+    if (!lit_skip && idx > 0) {
+      const int kind = isa_core_kind(sh, irep, insns, landing, idx);
+      if (kind != 0) c.isa_pc = in.pc, c.isa_kind = kind;
+    }
+    c.eqq_pc = SIZE_MAX;
+    if (!lit_skip && idx > 1) {
+      const int kind = eqq_core_kind(sh, irep, insns, landing, idx);
+      if (kind != 0) c.eqq_pc = in.pc, c.eqq_kind = kind;
+    }
     // FREEZE_FOLD: a send the facts decide is its bool (freeze_fold_answer); a register that is an unboxed local keeps its send
     const int fold = !lit_skip && idx >= def_run_end && elided_pc != in.pc && fused_pc != in.pc
                          ? freeze_fold_answer(sh, irep, in, tyf[idx]) : -1;
@@ -570,6 +596,23 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         const mrb::Pool &k = pool_at(irep, x[1], in.pc);
         if (k.kind != mrb::Pool::Kind::Str) {
           throw std::runtime_error("malformed: STRING at pc " + std::to_string(in.pc) + " reads a pool entry that is not a string");
+        }
+        // ARY_INCLUDE: an item of a literal array of String literals that is only asked `include?` (inc_strs) makes
+        // nothing: the SEND compares the argument with the literals' bytes in their packed table.
+        if (idx < ary_inc.skip_until) break;
+        if (idx >= def_run_end && idx >= lit_run_end) {
+          if (const std::size_t arr = inc_strs(idx); arr != SIZE_MAX) {
+            std::string tab;
+            for (std::size_t j = idx; j < arr; ++j) {
+              const std::string &lit = irep.pool[insns[j].args.at(1)].s;
+              for (int sh8 = 0; sh8 < 32; sh8 += 8) tab += static_cast<char>((lit.size() >> sh8) & 0xff);
+              tab += lit;
+            }
+            ary_inc.strs_item = string_data(sh, tab);  // (one item for every list of the same words)
+            ary_inc.strs_arr = arr;
+            ary_inc.skip_until = arr;
+            break;
+          }
         }
         const std::string item = string_data(sh, k.s);
         // The right operand of the == (EQ) or != (a SEND of the builtin, the program defining no != of its own) right
@@ -820,6 +863,30 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // an argument of a self call that takes it as values (vargs_sites): the items to a slot, no array
         if (emit_vargs_array(c, vsites, idx, x[0], src)) break;
         const AryFuse fuse = ary_fuse(idx);
+        if (fuse.kind == AryFuse::kInc) {
+          // ARY_INCLUDE: `[...].include?(x)` makes no array. The SEND's mrbbc_vals_include reads the items: the one item
+          // in place (nothing between writes R[a]), several from a slot of this function they are copied to here, as what
+          // sets the argument may overwrite them. A literal array of String literals (inc_strs) has no items: its packed
+          // table stands for them.
+          AryIncFar far;
+          far.n = n;
+          far.strs = ary_inc.strs_arr == idx;
+          ary_inc.strs_arr = SIZE_MAX;
+          sh.shadow.insert("include?");
+          if (far.strs) {
+            far.item = ary_inc.strs_item;
+          } else if (n > 1 || src != x[0]) {
+            far.item = "items" + c.uniq();
+            c.add_slot(far.item, kV() * n);
+            for (unsigned i = 0; i < n; ++i) {
+              const std::string p = c.fresh();
+              c.line("(let " + p + " (ptr unsigned_char) (offset $\"" + far.item + "\" " + num(kV() * i) + "))");
+              c.line("(copy " + vsize() + " " + p + " " + c.reg(src + i) + ")");
+            }
+          }
+          ary_inc.far[insns[fuse.at].pc] = far;
+          break;
+        }
         if (fuse.kind == AryFuse::kSend) {
           const std::string &mname = fuse.name;
           sh.shadow.insert(mname);
@@ -3177,7 +3244,9 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
             name != "$LOAD_PATH" && name != "$:" && name != "$LOADED_FEATURES" && name != "$\"" && name != "$/" &&
             name != "$-0")
           throw Refused("refused: global '" + name + "' is not lowered yet (pc " + std::to_string(in.pc) + ")");
-        c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getglobal") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, name) + "))");
+        // a name that is none of the runtime's own globals reads its variable with none of their tests
+        c.line("(eval (call void &\"" + sym_str_fn(plain_global(name) && name != "$DEBUG" ? "mrbbc_getglobal_plain" : "mrbbc_getglobal") +
+               "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, name) + "))");
         break;
       }
       case mrb::OP_SETGV: {
@@ -4068,6 +4137,26 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     } else if (method && !c.heap && !pr.noblock) {
       c.enter_given = c.given;
       c.enter_shape = shape;
+    } else if (!method && g_enter_inline && word_layout() && !g_rc_counts && !g_rc_heap && kwop == "(const long 0)" &&
+               ((shape >> 6) & 0x3fffUL) == 0 && req <= 8) {
+      // mrbbc_bind's common case in place (as ENTER_INLINE binds a method): a block with only required parameters that
+      // is given as many copies them; any other count (an Array to spread, a short yield) calls the runtime
+      const std::string same = c.fresh(), full = c.fresh();
+      c.line("(let " + c.given + " long (const long 0))");
+      c.line("(let " + same + " bool (eq long %2 (const long " + std::to_string(req) + ")))");
+      c.line("(if " + same + " (then");
+      for (unsigned i = 1; i <= static_cast<unsigned>(req); ++i) {
+        const std::string sp = c.fresh();
+        // (a word's load and store: the C emitter has no copy statement inside a branch)
+        c.line("  (let " + sp + " (ptr unsigned_char) (offset %1 " + num(static_cast<long>(i) * kV()) + "))");
+        const std::string w = load_word(c, sp), dp = c.fresh();
+        c.line("  (let " + dp + " (ptr " + wty() + ") (offset " + c.reg(i) + " 0))");
+        c.line("  (store " + wty() + " " + dp + " " + w + ")");
+      }
+      c.line(") (else");
+      c.line("  (let " + full + " long (call long &\"mrbbc_bind\" " + c.reg(1) + " %1 %2 " + kwop + " (const long " +
+             std::to_string(shape) + ")))");
+      c.line("  (set " + c.given + " " + full + ")))");
     } else {
       c.line("(let " + c.given + " long (call long &\"mrbbc_bind\" " + c.reg(1) + " %1 " + (method ? "%3" : "%2") + " " +
              kwop + " (const long " + std::to_string(shape) + ")))");
@@ -5590,6 +5679,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   //    MOVE from another register than R[a];
   //  - far: a GETIDX of R[a] (at insns[at]) after up to 16 instructions that neither read nor write R[a] (R[a] a temporary,
   //    which no block sees): moves, loads, arithmetic, blockless sends, GETIDX and ARRAY on registers above R[a].
+  //  - inc: a blockless `include?` of R[a] with one argument (at insns[at]), when the name is the core's Array#include? for
+  //    a literal Array (ary_include_is_core, a closed-world rule), after the instructions a far GETIDX allows, which set
+  //    the argument R[a+1]: one MOVE, or what works it out. The argument is read where the SEND was, as the SEND read it.
   // GETIDX of an Array runs no program code (mrbbc_getidx). In every case the call or the GETIDX is at a plain pc (no jump
   // lands there, no protected region starts there, not the ensure clause's exit).
   auto ary_fuse = [&](std::size_t idx) {
@@ -5600,6 +5692,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     if (n == 0 || idx + 1 >= insns.size()) return f;
     auto plain = [&](const mrb::Insn &m) { return plain_pc(in.pc, m.pc) && m.pc != pend_leave && !ext_prefix(m); };
     const mrb::Insn &nx = insns[idx + 1];
+    // (not a call whose argument another rule does not leave as a value in R[a+1] for a method of the program of that name:
+    // a literal array or a parameter passed as values, vargs_sites; a Float passed unboxed, farg_at)
+    auto inc_send = [&](std::size_t at) {
+      const mrb::Insn &m = insns[at];
+      return m.op == mrb::OP_SEND && m.args.at(0) == a && m.args.at(2) == 1 && sym_at(irep, m.args.at(1), m.pc) == "include?" &&
+             vsites.calls.count(at) == 0 && !farg_at(at, a + 1) && ary_include_is_core(sh);
+    };
     if ((nx.op == mrb::OP_SEND0 || (nx.op == mrb::OP_SEND && nx.args.at(2) == 0)) && nx.args.at(0) == a && plain(nx)) {
       static const std::set<std::string> fused = {"min", "max", "sum", "first", "last", "size", "length", "empty?"};
       const std::string name = sym_at(irep, nx.args.at(1), nx.pc);
@@ -5636,6 +5735,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         }
         return f;
       }
+      if (inc_send(j)) {
+        if (j > idx + 1) {
+          f.kind = AryFuse::kInc;
+          f.at = j;
+        }
+        return f;
+      }
       bool ok = false;
       switch (m.op) {
         case mrb::OP_MOVE: ok = u != a && m.args.at(1) != a; break;
@@ -5654,6 +5760,31 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     return f;
   };
   std::map<std::size_t, std::pair<std::string, unsigned>> far_getidx;  // a far GETIDX's pc -> the slot of its items, n
+  // ARY_INCLUDE of String literals: the STRING (or FSTRING) at idx is the first item of a literal array that is only asked
+  // `include?` (ary_fuse's inc kind), every item a STRING right before the ARRAY in the same straight-line code. The
+  // STRINGs then make nothing, and the `include?` reads the literals' bytes in a packed table (mrbbc_strs_include). Returns
+  // the ARRAY's index, or SIZE_MAX. Not in the main program or a class body (whose literal runs take the loads), and not
+  // with unboxed Floats about (as a STRING left to its EQ).
+  AryIncState ary_inc;
+  auto inc_strs = [&](std::size_t idx) -> std::size_t {
+    if (kind == Kind::Main || kind == Kind::Class || !unboxed.empty() || !flt_local.empty()) return SIZE_MAX;
+    const unsigned r0 = insns[idx].args.at(0);
+    std::size_t j = idx;
+    while (j < insns.size() && (insns[j].op == mrb::OP_STRING || insns[j].op == mrb::OP_FSTRING) && insns[j].ext == 0 &&
+           insns[j].args.at(0) == r0 + (j - idx)) {
+      const mrb::Insn &m = insns[j];
+      if (m.args.at(1) >= irep.pool.size() || irep.pool[m.args.at(1)].kind != mrb::Pool::Kind::Str) return SIZE_MAX;
+      if (j > idx && (!plain_pc(insns[idx].pc, m.pc) || m.pc == pend_leave)) return SIZE_MAX;
+      ++j;
+    }
+    if (j >= insns.size() || insns[j].op != mrb::OP_ARRAY || insns[j].ext != 0 || insns[j].args.at(0) != r0 ||
+        insns[j].args.at(1) != j - idx || !plain_pc(insns[idx].pc, insns[j].pc) || insns[j].pc == pend_leave) {
+      return SIZE_MAX;
+    }
+    if (vsites.arrays.count(j) != 0 || vsites.calls.count(j) != 0) return SIZE_MAX;
+    const AryFuse f = ary_fuse(j);
+    return f.kind == AryFuse::kInc ? j : SIZE_MAX;
+  };
   // A self call at idx whose value is only destructured right after into n >= 2 values (multi_ret): the AREFs of R[a] for
   // 0 .. n-1 at plain pcs, none writing R[a] .. R[a+n-1] (temporaries), which are then written before they are read in the
   // straight-line code after them (moves, loads, sends above them). Returns n (0 for none) and in ids the numbers of the
@@ -5735,7 +5866,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     return idx;
   };
   // the plans lower_insn reads, tied once (lower_insn binds them in this order)
-  auto plans = std::tie(ary_fuse, base_exit_ok, blk_flow, clause_end, clause_starts_at, clo_reuse, def_run, def_run_end, dm_body, elided_pc, emit_direct_self_def, emit_pending_exit, emit_pops, emit_protect, emit_protect_nested, emit_return, ends, ens, ensure, ensure_at, ensure_end, ensure_errinfo_unknown, ensure_pops, ensure_raise, esc, far_getidx, farg_at, farg_src, fidx_site, float_operator, float_unbox, flt_local, flt_region_edge, flt_rfret, flt_rret, flt_switch, fname, fnew_site, fparams, fpin, frame_regs, fret_fold, fret_fold_emit, fret_site, fset_move, fused_ctx, fused_pc, fused_var, getiv_site, hc, host, insns, irep, iter_blocks, iter_sites, kind, known, landing, lit_code, lit_run_end, live_nil, loads, make_run_stops, materialize, mixed, mname, move_unbox, mret_arefs, mret_site, nest, ntok, oc, opt, pend_leave, pend_leave_check, pend_targets, pops, pr, pvf_expose_reads, pvf_held_until, pvf_own, pvf_return, pvf_upvar, reg2, reg_overwritten, region_at, regions, rescue, rt, run_stops, self_copy, sh, single, starts, strlit_eq_idx, strlit_frozen, strlit_item, strlit_len, two, two_pcs, ty_of, tyf, unboxed, unknown_rt, ver, vr_failed, vrest, vsites, xclause_at, lit_words, const_rom, case_site);
+  auto plans = std::tie(ary_fuse, base_exit_ok, blk_flow, clause_end, clause_starts_at, clo_reuse, def_run, def_run_end, dm_body, elided_pc, emit_direct_self_def, emit_pending_exit, emit_pops, emit_protect, emit_protect_nested, emit_return, ends, ens, ensure, ensure_at, ensure_end, ensure_errinfo_unknown, ensure_pops, ensure_raise, esc, far_getidx, farg_at, farg_src, fidx_site, float_operator, float_unbox, flt_local, flt_region_edge, flt_rfret, flt_rret, flt_switch, fname, fnew_site, fparams, fpin, frame_regs, fret_fold, fret_fold_emit, fret_site, fset_move, fused_ctx, fused_pc, fused_var, getiv_site, hc, host, insns, irep, iter_blocks, iter_sites, kind, known, landing, lit_code, lit_run_end, live_nil, loads, make_run_stops, materialize, mixed, mname, move_unbox, mret_arefs, mret_site, nest, ntok, oc, opt, pend_leave, pend_leave_check, pend_targets, pops, pr, pvf_expose_reads, pvf_held_until, pvf_own, pvf_return, pvf_upvar, reg2, reg_overwritten, region_at, regions, rescue, rt, run_stops, self_copy, sh, single, starts, strlit_eq_idx, strlit_frozen, strlit_item, strlit_len, two, two_pcs, ty_of, tyf, unboxed, unknown_rt, ver, vr_failed, vrest, vsites, xclause_at, lit_words, const_rom, case_site, ary_inc, inc_strs);
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     if (vrest.on) idx = vrest_step(idx);
     lower_insn(plans, idx);
