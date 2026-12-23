@@ -11023,8 +11023,6 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // for the limit
   const bool enum_pairs = !has_blk && n == 0 && k == 0 &&
       (name == "each_with_index" || (name == "with_index" && sh.char_index_sites.count({&c.irep, in.pc}) != 0));
-  // Hash#fetch(key, default)
-  const bool fetch_dflt = !has_blk && n == 2 && k == 0 && name == "fetch";
   // String#to_i(base), count(obj), Array#take(n), Array#delete_at(index) and replace(other), any?(pattern), none?(pattern),
   // all?(pattern), Integer#div(other), Array#pop(n) and Encoding.find(name) (mrbbc_send1_more); with a program method of
   // the name (dispatch), the builtin of a receiver that has none (String#count beside Prism's CodeUnitsCache#count)
@@ -11159,10 +11157,6 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool stat_send = !has_blk && n == 0 && k == 0 && !dispatch && !time_send &&
       (name == "mtime" || name == "atime" || name == "file?" || name == "directory?" || name == "symlink?" ||
        name == "dev" || name == "ino" || name == "nlink" || name == "uid" || name == "gid" || name == "mode");
-  // eql? of one argument (mrbbc_eql: a Hash key's equality, which a Data's or Struct's members take eql? too); also the
-  // fallback of a program's eql? for a receiver of no program eql?
-  const bool eql_one = !has_blk && n == 1 && k == 0 && name == "eql?";
-  const bool remove_const = !has_blk && n == 1 && k == 0 && name == "remove_const";
   // Method#unbind, UnboundMethod#bind and bind_call (mrbbc_method_unbind, mrbbc_method_bind, mrbbc_method_bind_call),
   // when the program defines none of them
   const bool unbind_call = !dispatch && !has_blk && n == 0 && k == 0 && name == "unbind";
@@ -11201,8 +11195,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   }
   if (!dispatch && row == nullptr && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !host && !round_half &&
-      !remove_const && !str1 && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !encode_kw && !mod_query && !tap &&
-      !eval_blk_dyn && !inst_exec_dyn && !each_with_index && !dir_foreach && !dir_glob_blk && !dir_glob_base && !each_line && !array_new_blk && !enum_pairs && !fetch_dflt && !autoload_noop && !merge_kw && !eql_one &&
+      !str1 && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !encode_kw && !mod_query && !tap &&
+      !eval_blk_dyn && !inst_exec_dyn && !each_with_index && !dir_foreach && !dir_glob_blk && !dir_glob_base && !each_line && !array_new_blk && !enum_pairs && !autoload_noop && !merge_kw &&
       send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !unbind_call && !bind_call1 && !bind_call_n && !allocate_call && proc_query < 0 && send_more < 0 &&
       !weakref_getobj && !weakref_alive && !include_call && wi_kind < 0 && !with_index_enum && !with_object && !time_send && !stat_send && !proc_send && !uri && !set_send && !pathname_send)
   {
@@ -11622,10 +11616,6 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
            c.reg(n ? a + 1 : a) + " (const long " + num(n) + ") " + c.reg(k ? a + n + 1 : a) + " (const long " + num(k) +
            ")))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
-  } else if (eql_one) {
-    c.line("(eval (call void &\"mrbbc_eql\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
-  } else if (fetch_dflt) {
-    c.line("(eval (call void &\"mrbbc_hash_fetch_dflt\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) + "))");
   } else if (enum_pairs) {
     c.line("(eval (call void &\"mrbbc_ary_each_with_index\" " + c.reg(a) + " " + c.reg(a) + "))");
   } else if (array_new_blk) {
@@ -11679,8 +11669,6 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (host) {
     // a stream's to_s of an argument may be the program's: the unwind check follows
     emit_send_call(c, sh, site, {"mrbbc_host_send", "rvCs", 0, 'u', "h"});
-  } else if (remove_const) {
-    c.line("(eval (call void &\"mrbbc_remove_const\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (binary) {
     emit_binop_fast(c, op, c.reg(a), c.reg(a), c.reg(a + 1));
   } else if (round_half) {
@@ -12509,16 +12497,14 @@ bool self_builtin(const std::string &name, unsigned n, bool has_blk = false) {
   if (name == "synchronize" || name == "mon_synchronize") return n == 0;
   if (!has_blk && name == "===") return n == 1;
   if (!has_blk && (name == "backtrace" || name == "lazy")) return n == 0;
-  if (has_blk && n == 0) {
-    static const std::set<std::string> iter_names = {
-        "map", "collect", "find", "each", "reject", "map!", "filter", "group_by", "transform_values",
-        "to_h", "all?", "take_while", "each_key", "each_value", "each_index", "reject!", "transform_values!",
-        "flat_map", "filter_map", "select", "each_byte", "each_char", "any?", "detect", "find_all",
-        "transform_keys", "drop_while", "slice_when", "chunk", "reverse_each", "sort_by", "each_with_index", "max_by", "min_by",
-        "partition"};
-    if (iter_names.count(name) != 0) return true;
+  // the iterations of a block: mrbbc_iter's names and mrbbc_iter2's (SEND_ROWS), and six more of no argument
+  if (has_blk && n <= 1) {
+    const SendRow *const row = send_row(name, n, true);
+    if (row != nullptr && std::strcmp(row->call.fn, n == 0 ? "mrbbc_iter" : "mrbbc_iter2") == 0) return true;
   }
-  if (has_blk && n == 1 && (name == "each_with_object" || name == "find" || name == "detect")) return true;
+  if (has_blk && n == 0 && (name == "reverse_each" || name == "sort_by" || name == "each_with_index" || name == "max_by" ||
+                            name == "min_by" || name == "partition"))
+    return true;
   return (name == "start_with?" || name == "end_with?");
 }
 
