@@ -331,7 +331,7 @@ private def isMappedPrimitive (n : Name) : Bool :=
   n == ``String.intercalate || n == ``Array.filter || n == ``Array.any || n == ``Array.findIdx? ||
   n == ``instHashableString || n == ``instHashableNat || n == ``instHashableInt || n == ``instHashableBool || n == ``instHashableChar || n == ``instHashableName ||
   n == ``Lean.Name.mkSimple || n == ``Lean.Name.str._override || n == ``Lean.Name.num._override || n == ``Lean.Name.beq || n == ``Lean.Name.instBEq || n == ``Lean.Name.getPrefix || n == ``Lean.Name.toString ||
-  n == ``String.append || n == ``String.push || n == ``String.data || n == ``String.toList || n == ``String.drop || n == ``String.toNat? || n == ``String.toInt? || n == ``String.startsWith || n == ``String.length || n == ``String.utf8ByteSize || n == ``USize.repr || n == ``String.extract || n == ``String.atEnd || n == ``USize.ofNatCore || n == ``UInt8.ofNatCore || n == ``UInt16.ofNatCore || n == ``UInt32.ofNatCore || n == ``String.get || n == ``String.next || n == ``String.prev || n == ``Char.ofNatAux || n == ``Char.ofNat || n == ``Char.toNat || n == ``instHAppendOfAppend || n == ``liftM ||
+  n == ``String.append || n == ``String.push || n == ``String.data || n == ``String.toList || n == ``String.drop || n == ``String.toNat? || n == ``String.toInt? || n == ``panicCore || n == ``String.startsWith || n == ``String.length || n == ``String.utf8ByteSize || n == ``USize.repr || n == ``String.extract || n == ``String.atEnd || n == ``USize.ofNatCore || n == ``UInt8.ofNatCore || n == ``UInt16.ofNatCore || n == ``UInt32.ofNatCore || n == ``String.get || n == ``String.next || n == ``String.prev || n == ``Char.ofNatAux || n == ``Char.ofNat || n == ``Char.toNat || n == ``instHAppendOfAppend || n == ``liftM ||
   n == ``instToStringOption || n == ``instToStringString || n == ``instToStringNat || n == ``instToStringInt || n == ``instToStringChar || n == ``instMonadLiftTOfMonadLift ||
   n == ``Decidable.decide || n == ``instDecidableNot || n == ``String.decEq || n == ``String.decLt || n == ``Char.instDecidableLt ||
   n == ``Array.mkEmpty || n == ``Array.push || n == ``Array.size || n == ``Array.get || n == ``Array.toList ||
@@ -1687,6 +1687,16 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       notNat
       return #[s!"(extern {d} \"leanrt_string_drop\" {ss} {sk})"]
     | _ => throwError "refused: malformed String.drop application not lowered yet"
+  else if n == ``panicCore then
+    -- `panic msg`: Lean prints the message on stderr and goes on with the `Inhabited` default.
+    match fvarArgs with
+    | #[i0, m0] =>
+      let si ← useSlot i0 "panicCore default"
+      let sm ← useSlot m0 "panicCore message"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_panic_msg\" {si} {sm})"]
+    | _ => throwError "refused: malformed panicCore application not lowered yet"
   else if n == ``String.toNat? then
     match fvarArgs with
     | #[s0] =>
@@ -2685,6 +2695,23 @@ private def specializeBatch (keep : Array Name) (decls : Array Decl) : Array Dec
       if next.size == cur.size && all.size == cur.size then next else loop fuel next byKey'
   loop 8 decls {}
 
+/-- Compile declarations that take instance arguments, keeping those as ordinary parameters.
+
+`LCNF.compile` returns nothing for such a declaration: `toMono` deletes it as a template the specializer has used up.
+But the specializer never touches an instance of a `@[nospecialize]` class (`Inhabited`), and it cannot see the body of
+an imported declaration at all, so a call like `List.head! _ inst l` survives with nothing to call. This runs the same
+passes without the deletion: the instance arrives as a value (for `Inhabited`, the default itself). -/
+private def compileKeepInst (declNames : Array Name) : CoreM (Array Decl) := CompilerM.run do
+  let mut decls ← declNames.mapM toDecl
+  decls := markRecDecls decls
+  let manager ← getPassManager
+  for pass in manager.passes do
+    if pass.name == `toMono then
+      decls ← withPhase .base <| decls.mapM (·.toMono)
+    else
+      decls ← withPhase pass.phase <| pass.run decls
+  return decls
+
 /-- A proposition (a theorem, or a definition of type `Prop`) becomes the Bool `n._decide := decide p`, with the
 `Decidable` instance Lean synthesizes: the backend then runs the check. `none` for anything else. -/
 private def decideAux (n : Name) : CoreM (Option Name) := do
@@ -2739,7 +2766,7 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
     -- A lifted lambda of a parent returned here was compiled (and returned) by an earlier attempt only: take it from the cache.
     let extra := cache.fold (fun (acc : Array Decl) k d =>
       if !rawNames.contains k && isLiftedName k && rawNames.contains k.getPrefix then acc.push d else acc) #[]
-    let decls := specializeBatch fresh (raw ++ extra)
+    let mut decls := specializeBatch fresh (raw ++ extra)
     let got := decls.map (·.name)
     for n in fresh do
       if !got.contains n then
@@ -2748,6 +2775,15 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
         let generic := match (← getEnv).find? n with
           | some info => hasInstBinder info.type
           | none => false
+        -- An imported generic definition is never specialized: the specializer looks for its body in the module
+        -- it comes from, where this toolchain saved none; and an instance of a `@[nospecialize]` class
+        -- (`Inhabited`) is not specialized anywhere. Compile it with its instances as parameters. A definition of
+        -- this module gets the second export first, and this only if that still leaves it generic.
+        if generic && (attempt != 0 || ((← getEnv).getModuleIdxFor? n).isSome) then
+          let kept ← try compileKeepInst #[n] catch _ => pure #[]
+          if kept.any (·.name == n) then
+            decls := decls ++ kept
+            continue
         if generic && attempt == 0 then
           return (← exportLeanPathB names out 1 cache)
         throwError "refused: {n} is not compilable here (extern, opaque, or noncomputable?)"

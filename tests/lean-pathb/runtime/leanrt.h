@@ -150,6 +150,8 @@ void leanrt_lib_arg(LO *dst, LO *argv);
 void leanrt_panic(const char *msg);
 /* Print a value as Lean's toString shows it (numbers, strings, #[...] arrays, (tag fields) constructors). */
 void leanrt_print_value(LO v);
+/* Lean's `panic msg` (panicCore): prints argv[1] on stderr and gives argv[0], the Inhabited default. */
+void leanrt_panic_msg(LO *dst, LO *argv);
 void leanrt_check_unbound(LO *g, const char *name);
 void leanrt_init_frame(LO *loc, long n);
 

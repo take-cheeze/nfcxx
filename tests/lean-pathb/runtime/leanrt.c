@@ -2627,6 +2627,14 @@ void leanrt_free_string(char *s) { free(s); }
 
 const char *leanrt_last_panic(void) { return g_lib_panic; }
 
+void leanrt_panic_msg(LO *dst, LO *argv) {
+  fflush(stdout);
+  if (is_kind(argv[1], LEANRT_STRING)) fwrite(str_chars(argv[1]), 1, (size_t)str_len(argv[1]), stderr);
+  fputc('\n', stderr);
+  *dst = argv[0];
+  leanrt_inc(dst);
+}
+
 void leanrt_check_unbound(LO *g, const char *name) {
   if (*g == 0) {
     fprintf(stderr, "panic: unbound definition '%s'\n", name);

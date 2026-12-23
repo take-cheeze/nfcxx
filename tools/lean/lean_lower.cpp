@@ -990,7 +990,9 @@ static bool ops_tier_eligible(const std::vector<Op> &ops) {
 
 static void emit_tier_dispatch(std::ostream &b, const std::string &pad, long k, const std::string &dst,
                                const std::string &argp, const std::function<std::string()> &reg, bool tier_ok) {
-  if (!tier_ok) {
+  // The runtime's counters have LEAN_TIER_MAXFNS (256) entries: a function past them is never counted, so it takes
+  // the direct call. (Counting it here wrote past the arrays.)
+  if (!tier_ok || k < 0 || k >= 256) {
     b << pad << "(eval (call void &\"leanf_" << k << "\" " << dst << " " << argp << "))\n";
     return;
   }

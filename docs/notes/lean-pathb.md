@@ -625,6 +625,25 @@ without `gmp.h`. They are now always there; without GMP a number that does not f
 
 First user: the proved autograd (`lean/Autograd`, `lean/README.md`), `tests/lean-pathb/autograd/run.sh`.
 
-Known gap found on the way: `tests/lean-pathb/selfhost/run.sh` fails before and after this change, because
-`lean/NfcxxIR/Poly.lean` uses `List.head!` and the exporter refuses it (a generic definition whose `Inhabited`
-instance the compiler does not specialize away).
+## Instance parameters, panics, and the tier counters past 256 functions (2026-12-23)
+
+`tests/lean-pathb/selfhost/run.sh` had stopped passing: `lean/NfcxxIR/Poly.lean` uses `List.head!`, and the exporter
+refused it. Three things were behind that.
+
+- **Definitions that keep an instance parameter.** `LCNF.compile` returns nothing for a definition with an instance
+  argument: `toMono` deletes it as a template the specializer has used up. But `Inhabited` is `@[nospecialize]`, and
+  the specializer looks for the body of an imported definition in its own module, where this toolchain saved none,
+  so the call `List.head! _ inst l` was left with nothing to call. The exporter now compiles such a definition
+  itself with the same passes minus the deletion (`compileKeepInst`): the instance is an ordinary parameter (for
+  `Inhabited`, the default value). An imported one takes this path at once; a definition of the module being
+  exported still gets the second export first. `head!`, `getLast!`, `back!` and the like work.
+- **`panic`.** `panicCore` is a primitive (`leanrt_panic_msg`): it prints the message on stderr and returns the
+  default, as Lean does (`PANIC at List.head! Init.Data.List.BasicAux:58:12: empty list`). This is not
+  `leanrt_panic`, the runtime's own fatal error.
+- **Tier counters.** The lowering counts boxed calls inline in `leanrt_tier_calls[K]`, an array of
+  `LEAN_TIER_MAXFNS` (256) entries, and did so for any function index: a tier-eligible function numbered 256 or
+  more wrote past the array (and past `leanrt_tier_hot_at`), which corrupted the runtime's state. The checker had
+  never had such a function there; the seven functions `head!` brought in moved one across. Such a function now
+  takes the direct call (the runtime never tiered it anyway).
+
+Fixtures: `runHeadBang` and `runHeadPanic` in `tests/lean-pathb/proofs`; the self-hosting run covers the counters.
