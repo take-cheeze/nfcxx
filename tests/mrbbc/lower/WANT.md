@@ -124,3 +124,4 @@ gsub, and Data are not in the pinned mruby).
 arity_error_messages, define_method_static, send_ic_counts and rterr/new_optional_arity, rest_post_arity, arg_shape_rest_arity, kw_kd_noargs, kw_opt_count, kw_positional_arity, opt_new_many, opt_too_few, opt_too_many, prm_arity_post, vrest_arity, kw_missing, kw_unknown and vrest_kwarg are CRuby's run (the pinned mruby's arity error names the required count only, and its keyword errors name the keyword without the colon); rterr/zsuper_kw_missing is the pinned mruby's error (CRuby raises none) in that wording.
 exception_object_message and rterr/exception_object_message are CRuby's run.
 arity_error_keywords and rterr/arity_required_keywords are CRuby's run (the pinned mruby's arity error names the required count only).
+missing_keywords and rterr/kw_missing_all are CRuby's run (the pinned mruby names the first missing keyword only, without the colon).

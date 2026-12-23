@@ -1186,6 +1186,19 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // hash (ArgumentError "missing keyword" when it has none). The hash is R(len+1) of this body.
         if (c.kdict == 0) throw std::runtime_error("malformed: " + std::string(in.name) + " in a body with no keyword parameters");
         const std::string fn = in.op == mrb::OP_KEY_P ? "mrbbc_key_p" : "mrbbc_karg";
+        if (in.op == mrb::OP_KARG && (kind == Kind::Method || kind == Kind::Block)) {
+          // REQ_KW: a required keyword with others after it names its body (reqkw_table's key), so that a missing one is
+          // reported with every other missing one, as CRuby's
+          const std::vector<std::string> req = required_keywords(irep);
+          const auto at = std::find(req.begin(), req.end(), sym_at(irep, x[1], in.pc));
+          const auto &ids = kind == Kind::Method ? sh.method_ids : sh.block_ids;
+          if (at != req.end() && at + 1 != req.end() && ids.count(&irep) != 0) {
+            c.line("(eval (call void &\"mrbbc_karg_req\" " + c.reg(x[0]) + " " + c.reg(c.kdict) + " @\"" +
+                   symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" (const long " +
+                   num(2 * ids.at(&irep) + (kind == Kind::Block ? 1 : 0)) + ")))");
+            break;
+          }
+        }
         c.line("(eval (call void &\"" + fn + "\" " + c.reg(x[0]) + " " + c.reg(c.kdict) + " @\"" +
                symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\"))");
         break;

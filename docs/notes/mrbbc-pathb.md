@@ -3586,7 +3586,9 @@ k`, `required keywords: k, j`): the lowerer gives the runtime one string of them
 (`arity_error_keywords.rb`). A lambda with keyword parameters has no count check (its call's keywords are not told from a
 Hash argument), so it reports a missing keyword instead. A call with keyword arguments
 builds the hash from its pairs at R[a+n+1..] (`mrbbc_hash_new`, `mrbbc_hash_set`) and passes it as `argv[n+1]`. A
-missing keyword is `missing keyword: :NAME` (ArgumentError, from KARG: the first one missing, where CRuby lists them all),
+missing keyword is `missing keyword: :NAME` (ArgumentError, from KARG), or `missing keywords: :A, :B` with every required
+keyword the call lacks, in the order declared, as CRuby's: a required keyword with others after it is taken by
+`mrbbc_karg_req`, which reads those from the same string as the arity error (`missing_keywords.rb`),
 and the keywords the method does not take are `unknown keyword: :NAME` or `unknown keywords: :A, :B` (from KEYEND, after the
 body's keywords are taken), as CRuby words them. A block with keyword parameters gets an empty
 hash (a yield gives no keywords). Keyword defaults may refer to positional parameters, not to other keywords (mruby 4.0

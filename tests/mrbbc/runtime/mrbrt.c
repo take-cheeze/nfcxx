@@ -10329,7 +10329,39 @@ void mrbbc_key_p(MV *dst, const MV *kdict, const char *name) {
   rc_fput(dst, bool_value(hash_index(hash_of(kdict), &key) >= 0));
 }
 
-void mrbbc_karg(MV *dst, const MV *kdict, const char *name) {
+/* KARG of a required keyword: body is reqkw_find's key when the body has required keywords after this one (-1 otherwise),
+ * and a missing one is reported with each of those the hash lacks too, in the order declared, as CRuby's */
+static void karg_missing(const MHash *h, const char *name, long body) __attribute__((noreturn, noinline, cold));
+static void karg_missing(const MHash *h, const char *name, long body) {
+  char msg[256], one[64];
+  const char *p = body >= 0 ? reqkw_find(body) : NULL;
+  size_t len = strlen(name);
+  int n, count = 1;
+  /* the names after this one's in the body's list ("a,b,c;") */
+  while (p != NULL && !(strncmp(p, name, len) == 0 && (p[len] == ',' || p[len] == ';'))) {
+    p = strpbrk(p, ",;");
+    p = *p == ',' ? p + 1 : NULL;
+  }
+  n = snprintf(msg, sizeof msg, ": :%s", name);
+  for (p = p != NULL && p[len] == ',' ? p + len + 1 : NULL; p != NULL;) {
+    const char *end = strpbrk(p, ",;");
+    MV key;
+    long id;
+    snprintf(one, sizeof one, "%.*s", (int)(end - p), p);
+    id = intern_lookup(one);  /* (a name that is no symbol yet is no key) */
+    if (id >= 0) key = sym_value(id);
+    if ((id < 0 || hash_index(h, &key) < 0) && n + (end - p) + 4 < (long)sizeof msg - 20) {
+      n += snprintf(msg + n, sizeof msg - (size_t)n, ", :%s", one);
+      count++;
+    }
+    p = *end == ',' ? end + 1 : NULL;
+  }
+  memmove(msg + (count > 1 ? 16 : 15), msg, (size_t)n + 1);
+  memcpy(msg, count > 1 ? "missing keywords" : "missing keyword", count > 1 ? 16 : 15);
+  mrbbc_raise("ArgumentError", msg);
+}
+
+void mrbbc_karg_req(MV *dst, const MV *kdict, const char *name, long body) {
   MHash *h;
   MV key;
   long k;
@@ -10338,16 +10370,16 @@ void mrbbc_karg(MV *dst, const MV *kdict, const char *name) {
   h = hash_of(kdict);
   mrbbc_sym(&key, name);
   k = hash_index(h, &key);
-  if (k < 0) {
-    char msg[160];
-    snprintf(msg, sizeof msg, "missing keyword: :%s", name);
-    mrbbc_raise("ArgumentError", msg);
-  }
+  if (k < 0) karg_missing(h, name, body);
   rc_fput(dst, h->vals[k]);
   hash_dirty(h);
   memmove(&h->keys[k], &h->keys[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
   memmove(&h->vals[k], &h->vals[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
   h->len--;
+}
+
+void mrbbc_karg(MV *dst, const MV *kdict, const char *name) {
+  mrbbc_karg_req(dst, kdict, name, -1);
 }
 
 void mrbbc_matcherr(const MV *v) {
