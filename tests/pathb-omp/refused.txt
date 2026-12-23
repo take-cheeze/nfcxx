@@ -2,9 +2,9 @@
 omp interop init(targetsync: s)|this directive is not supported on Path B
 omp tile sizes(2, 2)|not directly inside each other
 omp tile|sizes
-omp metadirective when(device={isa(avx2)}: parallel)|a selector that is not known
+omp metadirective when(device={isa(nosuch)}: parallel)|a selector that is not known
 omp allocate(s) align(s)|the alignment of
-omp task private(s) allocate(a: s)|on a task with an allocator
+omp task private(s) allocate(align(i): s)|an alignment that is not a number
 omp parallel for linear(a)|which is not an integer or a pointer
 omp parallel for schedule(static) collapse(2)|collapse
 omp parallel copyin(s)|not threadprivate
@@ -21,3 +21,5 @@ omp single copyprivate(s) nowait|nowait
 omp target device(1) nothing|nothing
 omp atomic|atomic
 omp no_such_directive|no_such_directive
+omp begin metadirective when(user={condition(1)}: parallel)|not supported
+omp parallel for collapse(3)|collapse

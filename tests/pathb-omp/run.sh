@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # OpenMP on Path B (docs/notes/pathb-openmp.md): programs compiled with -fopenmp, their output compared with NAME.out (what g++
 # prints; loops.c's `char` line is by hand: gcc 13 runs no iteration of that loop; so are scan2.out, as gcc 13's program crashes, and
-# tile*.out, directives.out and meta*.out, as gcc 13 does not have these directives; tile.c's order of the iterations is clang's). Needs the Path B harness and libgomp.
+# tile*.out, directives.out and meta*.out, as gcc 13 does not have these directives, and taskalloc.out, which gcc 13 crashes on; tile.c's order of the iterations is clang's). Needs the Path B harness and libgomp.
 #   tests/pathb-omp/run.sh
 set -u
 cd "$(dirname "$0")/../.." || exit 2
@@ -33,7 +33,8 @@ for f in loops.c regions.c atomics.c tasks.c target.c ordered.c taskloop.c cance
          classes.cpp captures.cpp byvalue.cpp iterators.cpp reductions.c threadprivate.c threadlocal.cpp samename.cpp dependent.c repeat.cpp \
          threadobjects.cpp blockops.cpp blockopsc.c memberops.cpp firsttask.cpp implicit.cpp collapse.cpp collapse2.cpp sections.c sections2.cpp \
          scan.c scan2.cpp taskred.cpp depend2.c depend3.cpp cancel2.cpp cancel3.cpp \
-         tile.c tile2.cpp directives.c depend4.c depend5.cpp allocators.c variant.c variant2.cpp meta.c meta2.cpp captured.cpp; do
+         tile.c tile2.cpp directives.c depend4.c depend5.cpp allocators.c variant.c variant2.cpp meta.c meta2.cpp captured.cpp \
+         tile3.cpp taskalloc.cpp scan3.cpp meta3.c; do
   for o in 0 2; do limit; one $f "${f%.*}-O$o" ./nfcxx --backend=pathb -O$o -fopenmp & done
 done
 limit; one regions.c nfcc ./nfcc -O2 -fopenmp &
@@ -52,6 +53,7 @@ for o in 0 2; do limit; one cancel4.cpp "cancel4-O$o" ./nfcxx --backend=pathb -O
 limit; one cancel4.cpp cancel4-asan ./nfcxx --backend=pathb -O1 -fopenmp -fno-exceptions -fsanitize=address &
 # (no AddressSanitizer run of a program with `depend`: libgomp's own table of dependences is reported as a leak in some runs, with gcc too)
 limit; one meta2.cpp meta2-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
+for f in taskalloc scan3; do limit; one $f.cpp $f-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address & done
 limit; one captured.cpp captured-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
 for o in 0 2; do limit; one plain.c "plain-O$o" ./nfcxx --backend=pathb -O$o -pthread & done
 wait
