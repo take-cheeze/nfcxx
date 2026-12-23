@@ -137,3 +137,14 @@ HOST_DEFAULT int mrbbc_uv_errno_known(const char *name) {
     if (strcmp(errnos[i].name, name) == 0) return 1;
   return 0;
 }
+
+/* TCP client sockets */
+HOST_DEFAULT int mrbbc_uv_resolve(const char *host, char ips[MRBBC_UV_ADDRS][MRBBC_UV_ADDR]) { (void)host; (void)ips; return -1; }
+HOST_DEFAULT int mrbbc_uv_tcp_connect(const char *ip, int port, double timeout) { (void)ip; (void)port; (void)timeout; return NO; }
+HOST_DEFAULT long mrbbc_uv_recv(int fd, char *data, long size) { (void)fd; (void)data; (void)size; return NO; }
+HOST_DEFAULT long mrbbc_uv_send(int fd, const char *data, long size) { (void)fd; (void)data; (void)size; return NO; }
+HOST_DEFAULT int mrbbc_uv_wait(int fd, int writing, double timeout) { (void)fd; (void)writing; (void)timeout; return NO; }
+HOST_DEFAULT int mrbbc_uv_setsockopt(int fd, int level, int option, int value) {
+  (void)fd; (void)level; (void)option; (void)value;
+  return NO;
+}
