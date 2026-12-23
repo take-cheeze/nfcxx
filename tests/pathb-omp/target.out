@@ -1,0 +1,11 @@
+target 380 k=1 w=2.5 p=50 g=5 4 8 4
+defaultmap 2
+map 7 2.5
+ttdpf 760
+tpf 38
+ttd 353
+sum 1421 a0 3
+teams 4 1111 sum 10
+cover 100 last 99
+last 75
+dep 6605

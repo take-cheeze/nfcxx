@@ -22,6 +22,8 @@ require_relative "nfcxx-setup-state"
 require_relative "trace"
 require_relative "nfcxx-emit-c"
 require_relative "nfcxx-mrbbc"
+require_relative "pathb-static"
+require_relative "pathb-options"
 
 module NfcxxBody
   ROOT = File.expand_path("..", __dir__)
@@ -88,7 +90,11 @@ module NfcxxBody
     @env = env
     @argv = argv.dup
     file = argv.reverse.find { |a| a.start_with?("--trace=") }&.delete_prefix("--trace=") || env["NFCXX_TRACE"].to_s
-    @trace_t0 = NfccxxTrace.begin_trace(file, env: env) unless file.empty?
+    begin
+      @trace_t0 = NfccxxTrace.begin_trace(file, env: env) unless file.empty?
+    rescue SystemCallError
+      env.delete("NFCXX_TRACE")   # the refusal is what the run reports
+    end
     $stderr.write(message)
     status
   ensure
@@ -424,7 +430,12 @@ module NfcxxBody
     file = v("trace")
     return if file.empty?
 
-    @trace_t0 = NfccxxTrace.begin_trace(file, env: @env)
+    begin
+      @trace_t0 = NfccxxTrace.begin_trace(file, env: @env)
+    rescue SystemCallError => e
+      @env.delete("NFCXX_TRACE")   # nothing to add spans to
+      fail!("nfcxx: cannot write the trace file: #{e.message.sub(" @ rb_sysopen", "")}", 1)
+    end
     # the spans of this run are written as they end; the pending file the children see stays empty (the bash batched them there)
     @env["NFCXX_TRACE_PENDING"] = File.join(@owned_root, "nfcxx-trace-pending.#{Process.pid}")
     File.write(@env["NFCXX_TRACE_PENDING"], "")
@@ -784,7 +795,7 @@ module NfcxxBody
       else
         # the profiler runtime (lib/prof) is not instrumented: --profile's -finstrument-functions is left off its compiles
         cflags = File.dirname(File.expand_path(c)) == File.join(ROOT, "lib", "prof") ? a("cflags") - ["-finstrument-functions"] : a("cflags")
-        cmd = [gcc_cc, "-c", "-O2", "-fwrapv", "-fno-strict-aliasing", *a("asan_c"), *flags_pic, *cflags, c, "-o", o]
+        cmd = [gcc_cc, "-c", "-O2", "-fwrapv", "-fno-strict-aliasing", *a("asan_c"), *flags_pic, *PathbOptions.c_options(a("diag_opts")), *cflags, c, "-o", o]
         st = run_cmd(*cmd, env: @env)
         raise Exit.new(st) unless st == 0
       end
@@ -814,8 +825,8 @@ module NfcxxBody
         ldrt, = capture(*program_cmd("pathb-ldrt.rb"))
         cxx = RbConfig::CONFIG["host_os"] =~ /darwin/ ? ["-lc++"] : ["-lstdc++"]
         atomic = RbConfig::CONFIG["host_os"] =~ /darwin/ ? [] : ["-latomic"]
-        st = run_cmd(cc, *a("asan_c"), *@a["ldopts"], *a("cobjs"), *linkf, *cvla, "-o", v("out"), ldrt.chomp,
-                     libc_a, *cxx, "-lm", *atomic, env: @env)
+        st = run_cmd(cc, *a("asan_c"), *@a["ldopts"], *PathbStatic.dirs(linkf, ldrt.chomp), *a("cobjs"), *linkf, *cvla,
+                     "-o", v("out"), ldrt.chomp, libc_a, *cxx, "-lm", *atomic, env: @env)
       else
         st = run_cmd(gcc_cc, *a("asan_c"), *@a["ldopts"], *a("cobjs"), *a("files"), "-o", v("out"), env: @env)
       end
@@ -831,13 +842,19 @@ module NfcxxBody
   def pb_flags
     flags = a("pb_flags").dup
     flags.unshift("--ir-opt=#{v("ir_opt")}") if flag?("ir_opt_set")
+    flags.concat(PathbOptions.flags(a("files") + openmp_options) - flags)
     flags
+  end
+
+  # -fopenmp as it was given: the argument loop made it -lgomp
+  def openmp_options
+    @argv.select { |x| PathbOptions::OPENMP.include?(x) }
   end
 
   # the default backend failed on one source: the program is built again with gcc (the body's fallback_gcc)
   def fail_fallback(source, status)
     raise Exit.new(status) unless flag?("default_backend")
-    raise Fallback, "nfcxx: Path B did not build #{source} (status #{status}); building the program with the gcc backend, which compiles with C semantics (-fwrapv -fno-strict-aliasing)"
+    raise Fallback, "nfcxx: Path B did not build #{source} (status #{status}); building the program with the gcc backend, which compiles with C semantics (-fwrapv -fno-strict-aliasing)#{PathbOptions.openmp_note(openmp_options)}"
   end
 
   # --- the compile cache ---------------------------------------------------------------------------------------------------
@@ -904,6 +921,12 @@ module NfcxxBody
   # --- the routes ----------------------------------------------------------------------------------------------------------
 
   def cache_and_routes
+    # (a link of objects alone compiles nothing: its options are the linker's)
+    if v("backend") == "pathb" && !(a("srcs") + a("cfiles")).empty?
+      refused = PathbOptions.refusal(a("files"))
+      fail!(refused, 2) if refused
+      PathbOptions.warnings(a("files") + openmp_options).each { |w| $stderr.puts(w) }
+    end
     if v("backend") == "pathb" && flag?("compile_only") && v("ncpp").to_i > 0
       backend_span("pathb (cached compile)", "pathb") { cache_route_pathb }
     elsif v("backend") == "pathb"
@@ -1028,8 +1051,8 @@ module NfcxxBody
       st = cosmo_link(pobjs, plink, ldrt.chomp, sprt, t)
       raise Exit.new(st)
     end
-    link = lto_link([cc, *a("asan_c"), *@a["ldopts"], *sprt, *@a["cobjs"], *pobjs, *plink, ldrt.chomp, *@a["shim"], *@a["vlart"],
-                     libc_a, *cxx.split, "-lpthread", "-lm", *atomic.split, "-o", v("out")], ptmp)
+    link = lto_link([cc, *a("asan_c"), *@a["ldopts"], *PathbStatic.dirs(plink, ldrt.chomp), *sprt, *@a["cobjs"], *pobjs, *plink,
+                     ldrt.chomp, *@a["shim"], *@a["vlart"], libc_a, *cxx.split, "-lpthread", "-lm", *atomic.split, "-o", v("out")], ptmp)
     st = run_cmd(*link, env: @env)
     trace_end(t, "link", "pathb")
     raise Exit.new(st)

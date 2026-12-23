@@ -77,6 +77,7 @@
 #   env NAME VALUE          the environment variable NAME is VALUE (only NFCXX_LD, NFCXX_DIALECT, NFCXX_BACKEND=gcc, as above)
 #   cuda-home PATH          CUDA_HOME is PATH (no line: CUDA_HOME is unset)
 #   cuda-cub PATH           scripts/cuda-cub.rb prints PATH (no line: it prints nothing and fails)
+#   static-libs PATH        scripts/static-libs.rb prints PATH (the directory of a -static link's libraries)
 #   cuda-shim PATH          scripts/cuda-driver-shim.rb prints PATH (the shim's archive)
 #   cuda-shim-error TEXT    scripts/cuda-driver-shim.rb fails with TEXT (takes precedence over cuda-shim)
 #   cuda-rtv PATH N         the header PATH has "#define CUDART_VERSION N"
@@ -98,6 +99,7 @@ require "open3"
 require "pathname"
 require "shellwords"
 require_relative "nfcxx-linkargs"
+require_relative "pathb-options"
 require_relative "nfcxx-depmode"
 require_relative "nfcxx-mrbbc"
 
@@ -402,6 +404,7 @@ class LiveFacts < Facts
     when "eh-tls" then File.file?(File.join(@root, "build", "edg", "eh-tls")) ? "1" : nil
     when "ehshim" then script_output("scripts/ehshim.rb", require_success: true)
     when "asan-vla" then script_output("scripts/asan-vla.rb", require_success: true)
+    when "static-libs" then script_output("scripts/static-libs.rb", require_success: true)
     when "machine" then Open3.capture2("uname", "-m", err: File::NULL).first.chomp
     when "cuda-home" then nil
     when "gnu-version" then host_gnu_version
@@ -651,7 +654,7 @@ class Plan
       elsif a == "-x" then @xlang = nxt; i += 1
       elsif a == "-" then @stdin_src = true
       elsif a == "-pthread" then @pthread = true
-      elsif a == "-fexceptions" || a == "-fwrapv" || a == "-fno-strict-aliasing" || a == "-pipe" then nil
+      elsif a == "-fwrapv" || a == "-fno-strict-aliasing" || a == "-pipe" then nil
       elsif a.start_with?("-fvisibility=") || a == "-fvisibility-inlines-hidden" then nil
       elsif a == "-fPIE" || a == "-fpie" then @pie_opts.push("--c_to_obj_option", "-fPIE")
       # section per function or object (CMake builds with --gc-sections): an option of the C compile, which eccp
@@ -666,6 +669,7 @@ class Plan
       # -freflection: C++26 static reflection in EDG (docs/notes/reflection.md), as scripts/nfcxx-loop.rb
       elsif a == "-freflection" then @diag_opts << "--set_flag=reflection" unless @diag_opts.include?("--set_flag=reflection")
       elsif a == "-fno-reflection" then @diag_opts.delete("--set_flag=reflection")
+      elsif PathbOptions.front_end(@diag_opts, a) then nil
       elsif a.start_with?("-W") || a == "-w" then nil
       elsif a.start_with?("-m") then @isa_opts << a
       elsif a == "-MD" || a == "-MMD" then @depmode = a
@@ -968,7 +972,7 @@ class Plan
 
     @cfiles.each_with_index do |c, n|
       o = "#{TMP}/#{n}.o"
-      emit("RUN", "gcc", "-c", "-O2", "-fwrapv", "-fno-strict-aliasing", *asan_c, *cflags_pic, *@cflags, c, "-o", o)
+      emit("RUN", "gcc", "-c", "-O2", "-fwrapv", "-fno-strict-aliasing", *asan_c, *cflags_pic, *PathbOptions.c_options(@diag_opts), *@cflags, c, "-o", o)
       cobjs << o
     end
     if @compile_only && @ncpp == 0
@@ -992,7 +996,7 @@ class Plan
   def edg_link_options(files)
     NfcxxLinkArgs.edg_options(files, compile_only: @compile_only, cuda_home: @facts.value("cuda-home").to_s,
                               dir: ->(d) { @facts.dir?(d) }, cub: -> { @facts.value("cuda-cub").to_s },
-                              ecp_arg: ->(a) { ecp_arg(a) })
+                              static_libs: -> { @facts.value("static-libs").to_s }, ecp_arg: ->(a) { ecp_arg(a) })
   rescue NfcxxLinkArgs::Refused => e
     # the bash sets its exit trap before it plans the link arguments, so a refusal there still runs the cleanup
     emit_exit

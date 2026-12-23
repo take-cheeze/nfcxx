@@ -355,6 +355,7 @@ struct StateImpl {
   // ---- heap ----
   GcObj* heap = nullptr;
   std::size_t nobjs = 0, gc_threshold = 20000;
+  std::size_t str_bytes = 0;  // of the strings made since the last collection: a few large ones are due one too
   bool gc_pending = false;
   std::unordered_map<std::u16string_view, Str*, U16Hash> atoms;
   std::vector<Value> pins;

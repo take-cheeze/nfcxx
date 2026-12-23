@@ -2,9 +2,9 @@
 # Cross-checks the profile of tests/prof/cprog.c against callgrind's instruction counts (docs/notes/profiler.md, "Compute
 # counts"; docs/notes/profiler-model.md, "Validation").
 #
-# This is a separate test and is NOT in the default test run. It needs valgrind, which the other tests in this directory do
-# not, and it runs the driver and valgrind on cprog: about one second here, well under the 30 s limit, so it could join the
-# default run if valgrind is assumed. Run it on its own with: bash tests/prof/callgrind.sh
+# This is a separate test and is NOT in tests/run.sh: it needs valgrind (CI runs it with the other profiler tests,
+# .github/ci-test-matrix.yml). It runs the driver and valgrind on cprog: about one second here. Run it on its own with:
+# bash tests/prof/callgrind.sh
 #
 # It builds cprog with ./nfcxx --profile, runs it under `valgrind --tool=callgrind --dump-instr=yes` with NFCXX_PROFILE set,
 # imports the profile with the callgrind file (prof2sql PROFILE DB CALLGRIND_OUT), and runs tests/prof/callgrind_check.py,

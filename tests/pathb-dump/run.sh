@@ -46,5 +46,12 @@ for c in "${cases[@]}"; do
     diff "$work/$name.bash.out" "$work/$name.ruby.out" | head -5
   fi
 done
+# the base directory (build/pathb/edg-base) may belong to another user: nothing is written there. A directory named tmpl.ti stops a
+# write of EDG's template list even for root, whom the permissions do not stop.
+mkdir "$work/base" && cp -RP "$repo"/build/pathb/edg-base/* "$work/base/" && mkdir "$work/base/tmpl.ti"; chmod a-w "$work/base"; ls -lR "$work/base" > "$work/base.before"
+if PATHB_BASE=$work/base ruby "$repo/scripts/pathb-dump.rb" --ir tmpl.cc > "$work/ro.out" 2> "$work/ro.err" && cmp -s "$work/ro.out" "$work/ir-mode.ruby.out" &&
+   ls -lR "$work/base" | cmp -s - "$work/base.before"; then pass=$((pass + 1)); echo "pass read-only-base"
+else fail=$((fail + 1)); echo "FAIL read-only-base: $(head -3 "$work/ro.err")"; fi
+chmod u+w "$work/base"
 echo "passed $pass, failed $fail"
 [ "$fail" = 0 ]

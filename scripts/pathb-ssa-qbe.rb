@@ -191,7 +191,7 @@ module Qbe
     # darwin: the module is for a Darwin target (the builder sets it from the host; a closed script world has no RbConfig).
     # win64: the QBE target is amd64_win (docs/notes/pathb-windows.md).
     attr_accessor :ptr32, :csky, :hardfp, :regparm3, :xadd, :cmpxchg, :jtab, :safe, :asan, :prof, :darwin, :got_extern, :pic, :win64
-    attr_accessor :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :nothrow, :extern_nothrow, :debug_lines, :cxx
+    attr_accessor :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :nothrow, :extern_nothrow, :debug_lines, :cxx, :guard
   end
   # --asan, milestone 2: the redzone on each side of a slot that stays in memory (poisoned at the function's entry, unpoisoned
   # before its return). 32 bytes, as the qbe backend's (docs/notes/asan.md).
@@ -857,6 +857,18 @@ module Qbe
       info
     end
 
+    # The order of the locals under the stack protector: a scalar, a struct or a union, an array, a character array.
+    # (A long double is an array of 16 unsigned char in the IR: it is among the arrays.)
+    def guard_rank(type)
+      type = Qbe.unqual(type)
+      type = Qbe.unqual(type[1]) if head(type) == "volatile"
+      case head(type)
+      when "array" then %w[char signed_char unsigned_char].include?(Qbe.unqual(type[2])) ? 3 : 2
+      when "struct", "union" then 1
+      else 0
+      end
+    end
+
     # [size, alignment] of a slot's object: the slot's own (slot NAME TYPE SIZE ALIGN), or a scalar's type size.
     def slot_size_align(s)
       size = s.size > 4 ? Qbe.int_lit(s[3]) : Qbe.size(s[2])
@@ -1100,13 +1112,24 @@ module Qbe
         sz, al = slot_size_align(@slots[m])
         group[r] = [[group[r][0], sz].max, [group[r][1], al].max]
       end
-      @slots.each_with_index do |s, i|
+      order = (0...@slots.size).to_a
+      if Qbe.guard
+        # The stack protector: the arrays go next to the guard word at the top of the frame, and the scalars below the
+        # aggregates (gcc's order too), so that an overflow does not change a pointer on its way to the guard. QBE lays out the allocs by
+        # alignment, then in this order, the last one highest: an array or an aggregate is an alloc16.
+        rank = @slots.map { |s| guard_rank(s[2]) }
+        @share.each { |m, r| rank[r] = [rank[r], rank[m]].max }
+        order.sort_by! { |i| [rank[i], i] }
+      end
+      order.each do |i|
+        s = @slots[i]
         @slot["$#{s[1].raw}"] = "%o#{@share[i] || i}"
         next if @share.key?(i)   # a member of a group: its representative's object
 
         # A slot carries its own size and alignment (slot NAME TYPE SIZE ALIGN); a scalar's size is also its type's.
         size, align = group[i] || slot_size_align(s)
         a = [16, 8, 4, 2].find { |k| align >= k } || 1
+        a = 16 if rank && rank[i] > 0
         # csky: QBE moves an aggregate (a by-value argument or result) in halfwords and words, which trap off their
         # alignment: every object of the frame is at least word aligned
         a = 4 if Qbe.csky && a < 4
@@ -2384,6 +2407,13 @@ end
       @lines << "  call $__pathb_fence()"
     end
 
+    # the value of an integer literal operand that is negative as a 32-bit int, else nil
+    def negative_word(text)
+      return nil unless text.match?(/\A-?\d+\z/)
+      v = text.to_i & 0xffffffff
+      v >= 0x80000000 ? v - 0x100000000 : nil
+    end
+
     def let_lines(r, t, rv)
       dst = reg(r)
       (@ptr_defs ||= {})[r] = rv if %w[offset bitcast index unaligned-ptr].include?(head(rv))
@@ -2407,6 +2437,10 @@ end
             @lines << "  #{dst} =l sub #{a}, #{-b.to_i}"
           elsif head(rv) == "wadd" && c == "l" && wide_literal?(a)
             @lines << "  #{dst} =l sub #{b}, #{-a.to_i}"
+          elsif c == "w" && head(rv) != "wmul" && (n = negative_word(b))
+            # x + -1 is x - 1, and x - -1 is x + 1: QBE's loop strength reduction reads the step of `i = i + C` as 64 bits, so an
+            # address indexed by i would move by (2**32 - 1) elements
+            @lines << "  #{dst} =w #{head(rv) == "wadd" ? "sub" : "add"} #{a}, #{-n}"
           else
             @lines << "  #{dst} =#{c} #{Qbe::BIN[head(rv)]} #{a}, #{b}"
           end
@@ -2471,7 +2505,9 @@ end
           # A 1- or 2-byte __atomic_* result is defined in its low bits only (the ABI): extend it to the object's type.
           raw = fresh
           @lines << "  #{raw} =w #{call_text(rv)}"
-          ext = if unqual(rv[1]).include?("unsigned") || unqual(rv[1]) == "bool"
+          ext = if unqual(rv[1]) == "bool"   # a compare-exchange's result, whatever the size of the object
+                  "extub"
+                elsif unqual(rv[1]).include?("unsigned")
                   rv[2].raw.delete('"')[-1] == "1" ? "extub" : "extuh"
                 else
                   rv[2].raw.delete('"')[-1] == "1" ? "extsb" : "extsh"

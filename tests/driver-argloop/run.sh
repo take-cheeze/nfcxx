@@ -31,6 +31,9 @@ norm() {  # the tool root, the scratch directory, the oracle's temporary program
       -e 's|\.build\.[A-Za-z0-9]*/|.build.X/|g' -e 's|nfcxx-fso\.[^ /]*|nfcxx-fso.X|g' -e 's|nfcxx-oracle[A-Za-z0-9.]*|nfcxx-oracle.X|g' \
       -e '/^ninja: Entering directory/d' -e '/^\[[0-9]*\/[0-9]*\] /d'
 }
+# --emit-hip copies lib/hip/nfcxx_hip_shims.h into its output word for word: one line stands for it, so an edit of the header does not
+# change the goldens
+hip_shims() { ruby -e 'print STDIN.read.sub(File.read(ARGV[0])) { "<lib/hip/nfcxx_hip_shims.h>\n" }' "$repo/lib/hip/nfcxx_hip_shims.h"; }
 while IFS= read -r line; do
   case $line in ''|'#'*) continue ;; esac
   n=$((n + 1)); g=$here/golden/$(printf '%02d' "$n").txt
@@ -41,8 +44,8 @@ while IFS= read -r line; do
   read -r -a words <<< "$line"
   args=(); for w in "${words[@]}"; do w=${w//CACHE/$work/cache}; w=${w//LOG/$work/cache.log}; args+=("$w"); done
   got=$( cd "$work" && env -i PATH="$PATH" HOME="$HOME" RUBY="$(command -v ruby)" TMPDIR="$work/tt" EDG_BUILD="$work/edg" \
-           NFCXX_BACKEND=gcc NFCXX_EHSHIM=0 "$repo/nfcxx" "${args[@]}" 2> "$work/err" > "$work/out"; echo "status=$?" > "$work/rc"
-         echo "== $line"; echo "-- stdout"; cat "$work/out"; echo "-- stderr"; cat "$work/err"; cat "$work/rc" )
+           CUDA_HOME=/nonexistent/cuda NFCXX_BACKEND=gcc NFCXX_EHSHIM=0 "$repo/nfcxx" "${args[@]}" 2> "$work/err" > "$work/out"; echo "status=$?" > "$work/rc"
+         echo "== $line"; echo "-- stdout"; hip_shims < "$work/out"; echo "-- stderr"; cat "$work/err"; cat "$work/rc" )
   got=$(printf '%s\n' "$got" | norm "$work")
   if [ $mode = record ]; then printf '%s\n' "$got" > "$g"
   elif [ "$got" = "$(cat "$g" 2>/dev/null)" ]; then pass=$((pass + 1))

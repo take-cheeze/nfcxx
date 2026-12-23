@@ -32,7 +32,7 @@ pathb-plan | --time-log=l.txt -E a.cpp
 # the bash's own routes: a preprocess with a trace, a shared link (the default backend takes gcc), a gcc backend, C sources,
 # a source that is not a file, a directory that does not exist, a refused argument
 bash | --trace=t.json -E a.cpp
-bash | --trace=t.json -shared a.cpp -o lib.so
+pathb-plan | --trace=t.json -shared a.cpp -o lib.so
 bash | --trace=t.json --backend=gcc -c a.cpp
 bash | --trace=t.json a.cpp c.c -o prog
 bash | --trace=t.json -c missing.cpp

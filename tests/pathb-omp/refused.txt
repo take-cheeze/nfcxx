@@ -1,0 +1,16 @@
+# a directive | the words of the refusal; each stands before `for (i = 0; i < 9; i++) s += i;` in a function (int i, s, a[9])
+omp dispatch|this directive is not supported on Path B
+omp tile sizes(2)|this directive is not supported on Path B
+omp parallel for schedule(static) collapse(2)|collapse
+omp parallel copyin(s)|not threadprivate
+omp parallel reduction(mine : s)|reduction
+omp parallel reduction(task, + : s)|reduction
+omp for reduction(inscan, + : s)|reduction
+omp parallel private(nothere)|is not a variable
+omp task depend(mutexinoutset: s) shared(s)|depend
+omp cancel for|not in a `for` construct
+omp ordered depend(source)|not in a loop with
+omp single copyprivate(s) nowait|nowait
+omp target device(1) nothing|nothing
+omp atomic|atomic
+omp no_such_directive|no_such_directive

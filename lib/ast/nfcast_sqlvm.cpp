@@ -179,17 +179,6 @@ void sql_trampoline(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
 // ---- the counts of a count build (docs/notes/ast.md, "Counts per line") ----
 // The "line" of an instruction is its address as EXPLAIN lists it plus one (0 is callgrind's unknown), the function its opcode and
 // the statement's text, the file "sql".
-enum : std::uint8_t { D_NONE, D_COLUMN, D_RECORD_READ, D_ROWID, D_INSERT, D_RECORD_WRITE };
-std::uint8_t data_of(const nfcsq_op& o) {
-  std::string_view n = o.name ? o.name : "";
-  // OPFLAG_TYPEOFARG (0x80; with OPFLAG_LENGTHARG, octet_length): only the type or the byte count is wanted, not the content
-  if (n == "Column") return (o.p5 & 0x80) ? D_NONE : D_COLUMN;
-  if (n == "RowData" || n == "SorterData") return D_RECORD_READ;
-  if (n == "Rowid" || n == "IdxRowid") return D_ROWID;
-  if (n == "Insert") return D_INSERT;
-  if (n == "IdxInsert" || n == "SorterInsert") return D_RECORD_WRITE;
-  return D_NONE;
-}
 // SQL on one line, at most 80 bytes of it, then a hash of all of it so that two statements are not one.
 std::string count_label(const char* sql) {
   std::string s;
@@ -229,7 +218,6 @@ struct SqlBody : Node {
   const std::function<void(const Value*, int)>* sink = nullptr;  // sql_run: rows go here instead of into a table
 #ifdef NFCAST_COUNT_NODES
   std::vector<LineCount*> counts;  // per instruction, the counter of its line (filled as they run)
-  std::vector<std::uint8_t> data;  // per instruction, what record data it moves (data_of)
   std::string label;
 #endif
 
@@ -250,8 +238,6 @@ struct SqlBody : Node {
     kval.assign(static_cast<std::size_t>(nop), Value());
 #ifdef NFCAST_COUNT_NODES
     counts.assign(static_cast<std::size_t>(nop), nullptr);  // the program changed: the opcodes at these addresses may have
-    data.resize(static_cast<std::size_t>(nop));
-    for (int pc = 0; pc < nop; ++pc) data[static_cast<std::size_t>(pc)] = data_of(ops[pc]);
     label = count_label(sqlite3_sql(st));
 #endif
     for (int pc = 0; pc < nop; ++pc) {
@@ -302,29 +288,31 @@ struct Machine {
     ++c->n;
     count_at = c;
   }
-  // The instructions of sub-programs (triggers, foreign key actions) run since the last call: the OP_Program's.
+  // The instructions of sub-programs (triggers, foreign key actions) run since the last call, and their bytes: the OP_Program's.
   void count_frames(int pc) {
     LineCount* c = b.counts[static_cast<std::size_t>(pc)];
     if (c) c->n += carry.frame_steps - frames_seen;
     frames_seen = carry.frame_steps;
+    take_bytes(c);
   }
-  // After SQLite ran the instruction at PC: the column or record data it read or wrote.
+  // Before SQLite runs the instruction at PC: what it is given (keys, arguments, the row it deletes); and after it ran: the
+  // column or record data it read or wrote (nfcsq_count).
+  void count_before(int pc) { nfcsq_count(st, pc, 0, &carry); }
   void count_data(int pc) {
-    LineCount* c = b.counts[static_cast<std::size_t>(pc)];
-    const nfcsq_op& o = b.ops[pc];
-    if (!c) return;
-    auto size = [this](int reg) { return static_cast<std::uint64_t>(nfcsq_size(st, reg)); };
-    switch (b.data[static_cast<std::size_t>(pc)]) {
-      case D_COLUMN: c->lb += size(o.p3); break;
-      case D_RECORD_READ: case D_ROWID: c->lb += size(o.p2); break;
-      case D_INSERT: c->sb += size(o.p2) + size(o.p3); break;  // the record and the rowid
-      case D_RECORD_WRITE: c->sb += size(o.p2); break;
-      default: break;
+    nfcsq_count(st, pc, 1, &carry);
+    take_bytes(b.counts[static_cast<std::size_t>(pc)]);
+  }
+  void take_bytes(LineCount* c) {
+    if (c) {
+      c->lb += carry.lb;
+      c->sb += carry.sb;
     }
+    carry.lb = carry.sb = 0;
   }
 #else
   void count_dispatch(int) {}
   void count_frames(int) {}
+  void count_before(int) {}
   void count_data(int) {}
 #endif
   ~Machine() {
@@ -420,6 +408,7 @@ struct Machine {
     m.flush_for(o);
     m.cur = pc;
     m.count_dispatch(pc);
+    m.count_before(pc);
     ++m.b.stats.generic;
     return 1;
   }
@@ -509,6 +498,9 @@ bool Machine::run(Frame& f, Table* out) {
   carry = nfcsq_carry{};
   carry.cont = &Machine::cont;
   carry.ctx = this;
+#ifdef NFCAST_COUNT_NODES
+  carry.sub = &nfcsq_count_sub;
+#endif
   const nfcsq_op* ops = b.ops;
   const int nop = b.nop;
   const Value* params = f.va;
@@ -840,6 +832,7 @@ bool Machine::run(Frame& f, Table* out) {
     ++b.stats.generic;
     flush_for(o);
     cur = pc;
+    count_before(cur);
     rc = nfcsq_step1(st, &carry, pc, &next);
     b.stats.sub_steps += carry.frame_steps;
     count_frames(cur);

@@ -1946,7 +1946,9 @@ struct AssignGlobal : Node {
   int exec(Frame& f) override {
     count_node(f, *this);
     target_->line = line;
-    target_->assign(f, val_->eval(f));
+    Value v = val_->eval(f);
+    count_bytes_at(*this, 0, sizeof(Value));
+    target_->assign(f, v);
     return C_NORMAL;
   }
 };
@@ -2012,8 +2014,14 @@ struct AssignMulti : Node {
       switch (t->target_kind()) {
         case 1: static_cast<LocalNode*>(t)->assign(f, v); break;
         case 2: f.cl->up[t->upval_index()]->v = v; break;
-        case 3: static_cast<GlobalNode*>(t)->assign(f, v); break;
-        default: setindex_slow(S, base[2 * k], base[2 * k + 1], v, tobj_[k]); break;
+        case 3:
+          count_bytes_at(*this, 0, sizeof(Value));
+          static_cast<GlobalNode*>(t)->assign(f, v);
+          break;
+        default:
+          count_bytes_at(*this, 0, sizeof(Value));
+          setindex_slow(S, base[2 * k], base[2 * k + 1], v, tobj_[k]);
+          break;
       }
     }
     S.top = base;

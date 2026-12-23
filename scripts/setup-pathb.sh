@@ -53,7 +53,7 @@ link_all() { # link_all <from-dir> <to-dir> <exclude-name>...
   done
 }
 link_all "$src" "$tree" src cmake
-link_all "$src/src" "$tree/src" CMakeLists.txt attribute.c
+link_all "$src/src" "$tree/src" CMakeLists.txt attribute.c decls.c preproc.c pragma.c scope_stk.c statements.c
 link_all "$src/cmake" "$tree/cmake" macro-conf
 link_all "$src/cmake/macro-conf" "$tree/cmake/macro-conf" nfcxx-pathb
 # EDG's top CMakeLists.txt builds a Release on macOS as a universal binary (CMAKE_OSX_ARCHITECTURES arm64;x86_64). The
@@ -79,6 +79,72 @@ sed -e 's/^  "_Clang",$/  "_Clang",\n  "sycl",/' \
 grep -q '"reqd_sub_group_size", "(ci)"' "$tree/src/attribute.c" && grep -q '"uninitialized", ""' "$tree/src/attribute.c" && grep -q '"annotate", "(sn)"' "$tree/src/attribute.c" && grep -q '^  "sycl",$' "$tree/src/attribute.c" ||
   { echo "setup-pathb: attribute table patch failed" >&2; exit 1; }
 
+# 1c. `#pragma omp` lines (be/nfcxx_omp_fe.h): with NFCXX_IR_OPENMP=1 they are in the IL, macro-expanded, bound to a statement
+# (INCLUDE_UNRECOGNIZED_PRAGMAS_IN_IL below), for be/nfcxx_omp.h; any other unknown pragma is dropped with EDG's warning.
+cp "$root/be/nfcxx_omp_fe.h" "$root/be/nfcxx_omp.h" "$tree/src/"
+ruby - "$src/src" "$tree/src" <<'RB'
+from, to = ARGV
+edit = lambda do |file, edits|
+  text = File.binread("#{from}/#{file}")
+  edits.each do |old, new, count|
+    n = text.scan(old).size
+    abort "setup-pathb: OpenMP patch of #{file}: #{n} matches, expected #{count}, of #{old.inspect}" unless n == count
+    text = text.gsub(old) { new }
+  end
+  File.unlink("#{to}/#{file}") if File.symlink?("#{to}/#{file}") # an older tree links to EDG's own file
+  File.binwrite("#{to}/#{file}", text)
+end
+inc = %(#include "nfcxx_omp_fe.h"\n)
+edit.call("preproc.c", [
+  [%(#include "literals.h"\n), %(#include "literals.h"\n#{inc}), 1],
+  ["      pkdp = pragma_description_for_pragma_kind[(int)pk_unrecognized];\n",
+   "      if (nfcxx_openmp_on() && curr_token == tok_identifier && len_of_curr_token == 3 &&\n" \
+   "          strncmp(start_of_curr_token, \"omp\", 3) == 0) {\n" \
+   "        pkdp = pragma_description_for_pragma_kind[(int)pk_unrecognized];\n" \
+   "        (void)nfcxx_omp_note(pos_curr_token.seq, pos_curr_token.column, start_of_curr_token);\n" \
+   "      }\n", 1]])
+edit.call("pragma.c", [
+  [%(#include "layout.h"\n), %(#include "layout.h"\n#define NFCXX_OMP_PRAGMAS 1\n#{inc}), 1],
+  # `declare reduction` becomes functions, declared where it stands
+  ["      if (binding_kind == pbk_next_construct) {\n        /* Add the entry to the end of the list of pragmas for the current\n",
+   "      if (binding_kind == pbk_next_construct && nfcxx_omp_declares(spp.ptr())) {\n        continue;\n" \
+   "      } else if (binding_kind == pbk_next_construct) {\n        /* Add the entry to the end of the list of pragmas for the current\n", 1],
+  # the text of the line has its macros expanded
+  [/(?<=\/\*expand_macros=\*\/)FALSE(?=,[^\n]*Do not change\. \*\/$)/, "TRUE", 1],
+  ["    ppp->il_pragma_entry = pp;\n",
+   "    ppp->il_pragma_entry = pp;\n" \
+   "    if (nfcxx_openmp_on() && ppp->descr_ptr->kind == (a_pragma_kind)pk_unrecognized)\n" \
+   "      nfcxx_omp_note(ppp->id_position.seq, ppp->id_position.column, ppp->pragma_text)->bound = 1;\n", 1],
+  # reading past the line is no error yet: it may be a look-ahead
+  ["      case pbk_next_construct:\n        if (pkdp->error_severity != es_none) {\n",
+   "      case pbk_next_construct:\n" \
+   "        if (nfcxx_openmp_on() && pkdp->kind == (a_pragma_kind)pk_unrecognized) {\n" \
+   "          nfcxx_omp_note(spp->id_position.seq, spp->id_position.column, spp->pragma_text)->passed = 1;\n" \
+   "        } else if (pkdp->error_severity != es_none) {\n", 1]])
+# a variable that only a directive names is used
+edit.call("scope_stk.c", [
+  [%(#include "exprutil.h"\n), %(#include "exprutil.h"\n#{inc}), 1],
+  [/(?<=^\*\/\n\{\n)(?=  if \(normal_severity == es_none\) \{\n    \/\* Call the diagnostic routine anyway)/,
+   "  if (nfcxx_openmp_on() && sym->header->identifier != NULL &&\n" \
+   "      nfcxx_omp_names(sym->header->identifier, sym->header->identifier_length)) return;\n", 1]])
+edit.call("statements.c", [
+  [%(#include "func_def.h"\n), %(#include "func_def.h"\n#define NFCXX_OMP_STATEMENTS 1\n#{inc}), 1],
+  ["cannot_bind_to_curr_construct();", "nfcxx_omp_bind_stand_alone(TRUE);", 6],
+  [/^        \(void\)select_curr_construct_pragmas\(\/\*add_to_list=\*\/FALSE\);\n(?=        if \(struct_stmt_stack_top)/,
+   "        (void)select_curr_construct_pragmas(/*add_to_list=*/FALSE);\n        nfcxx_omp_skip_reduction();\n        nfcxx_omp_bind_stand_alone(FALSE);\n", 1],
+  # the expressions of a statement's directives are scanned before it
+  ["  struct_stmt_stack_top().fallthrough_statement = NULL;\n  switch(curr_token) {\n",
+   "  nfcxx_omp_prepare();\n  struct_stmt_stack_top().fallthrough_statement = NULL;\n  switch(curr_token) {\n", 1]])
+# the templates that make, copy and destroy objects of a class
+edit.call("decls.c", [
+  [%(#include "ms_attrib.h"\n), %(#include "ms_attrib.h"\n#{inc}), 1],
+  ["  } else {\n    scan_namespace_declaration_list(/*is_top_level=*/TRUE);\n",
+   "  } else {\n    if (nfcxx_openmp_on() && !C_mode())\n" \
+   "      insert_string_into_token_stream(nfcxx_omp_prelude(cpp11_mode), /*insert_after=*/FALSE, /*p_expand_macros=*/FALSE,\n" \
+   "                                      /*suspend_caching=*/TRUE, pos_curr_token);\n" \
+   "    scan_namespace_declaration_list(/*is_top_level=*/TRUE);\n", 1]])
+RB
+
 # 2. Macro config. Same lowering options as linux-gcc-release, but the C back end (and its C++ sibling) off.
 cat > "$tree/cmake/macro-conf/nfcxx-pathb/base.cmakedef" <<'CFG'
 import <linux-gcc-release/base>
@@ -94,6 +160,8 @@ DO_IL_LOWERING=1
 # the scope (end of block, break/continue/goto/return, and the EH cleanup list). QBE has no stack save/restore, so
 # the earlier scheme (QBE alloc16, never released) could not free VLA storage at block exit.
 LOWER_VARIABLE_LENGTH_ARRAYS=1
+# The text of `#pragma omp` lines reaches the back end (1c above)
+INCLUDE_UNRECOGNIZED_PRAGMAS_IN_IL=1
 import <support/platform/linux/cpfe>
 import <support/build-type/release/cpfe>
 CFG

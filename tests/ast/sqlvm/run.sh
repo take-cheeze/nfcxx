@@ -9,6 +9,7 @@
 #     it, plain and with NFCAST_GC_STRESS=1
 #   NFCXX_BACKEND=pathb|gcc|qbe   (default: pathb and gcc)
 cd "$(dirname "$0")/../../.."
+. tests/ast/jobs.sh
 backends=${NFCXX_BACKEND:-"pathb gcc"}
 srcs=(lib/ast/nfcast_core.cpp lib/ast/nfcast_ops.cpp lib/ast/nfcast_parse.cpp lib/ast/nfcast_nodes.cpp lib/ast/nfcast_lib.cpp
       lib/ast/nfcast_tier.cpp lib/ast/nfcast_jit.cpp lib/ast/nfcast_jitprof.cpp lib/ast/nfcast_bytecode.cpp tools/lua54bc/lua54_chunk.cpp lib/ast/nfcast_sqlvm.cpp)
@@ -21,13 +22,13 @@ for be in $backends; do
     echo "FAIL $be sqlvm (setup-sqlvm)"; grep -v warning "$out/setup.log" | tail -20; fail=1; continue
   fi
   shim=build/sqlvm/$be/nfcast_sqlvm_shim.o
-  objs=(); pids=(); bad=0
+  objs=(); bad=0
   for f in "${srcs[@]}" tests/ast/sqlvm/sqlvm_test.cpp tests/ast/sqlvm/driver.cpp; do
     o=$out/$(basename "$f" .cpp).o; objs+=("$o")
     while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.05; done
-    (NFCXX_BACKEND=$be ./nfcxx -c -O2 -I lib/ast -I build/sqlvm/src "$f" -o "$o" > "$o.log" 2>&1) & pids+=($!)
+    job "$o" env NFCXX_BACKEND=$be ./nfcxx -c -O2 -I lib/ast -I build/sqlvm/src "$f" -o "$o"
   done
-  for p in "${pids[@]}"; do wait "$p" || bad=1; done
+  jobs_ok "${objs[@]}" || bad=1
   if [ $bad = 1 ]; then echo "FAIL $be sqlvm (build)"; cat "$out"/*.o.log | grep -v prelinker | head -40; fail=1; continue; fi
   lib=(); for o in "${objs[@]}"; do case $(basename "$o") in sqlvm_test.o|driver.o) ;; *) lib+=("$o") ;; esac; done
   if ! NFCXX_BACKEND=$be ./nfcxx "${lib[@]}" "$out/sqlvm_test.o" "$shim" -o "$out/sqlvm_test" -lpthread -ldl -lm > "$out/link.log" 2>&1 ||

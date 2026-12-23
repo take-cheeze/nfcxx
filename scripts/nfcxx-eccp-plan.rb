@@ -112,7 +112,8 @@ def nfcxx_eccp_plan_main(argv)
       root = (groups["root"] || [])[0] || File.expand_path("..", __dir__)
       begin
         groups["eflist"], groups["userinc"] = NfcxxLinkArgs.edg_options(groups["files"], compile_only: (groups["compile_only"] || ["0"])[0] == "1",
-          cuda_home: ENV["CUDA_HOME"].to_s, dir: ->(d) { File.directory?(d) }, cub: -> { NfcxxLinkArgs.cub_archive(root) }, ecp_arg: ecp)
+          cuda_home: ENV["CUDA_HOME"].to_s, dir: ->(d) { File.directory?(d) }, cub: -> { NfcxxLinkArgs.cub_archive(root) },
+          static_libs: -> { NfcxxLinkArgs.static_archives(root) }, ecp_arg: ecp)
       rescue NfcxxLinkArgs::Refused => e
         warn e.message
         exit 2
