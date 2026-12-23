@@ -55,14 +55,27 @@ inductive Op where
   | bmatmul (bs : Shape) (m k c : Nat) (a b : Nat)
   /-- The transpose of the last two axes of a value of shape `bs ++ [m, c]`. -/
   | btranspose (bs : Shape) (m c : Nat) (a : Nat)
+  /-- The same entries in row-major order, from shape `s` to shape `s'` (`Reshape`). -/
+  | reshape (s s' : Shape) (a : Nat)
+  /--
+  Along the last axis, of size `n`: entry `j` of the result is entry `tb[j]` of the source, or zero where the table
+  has no index (`Gather`, with padding).
+  -/
+  | take (bs : Shape) (n : Nat) (tb : List (Option Nat)) (a : Nat)
+  /-- The adjoint of `take`: entry `j` of the source is added into entry `tb[j]` of the result. -/
+  | put (bs : Shape) (n : Nat) (tb : List (Option Nat)) (a : Nat)
+  /-- The maximum along the axes where `sa` is 1 and `t` is not; those axes are kept. -/
+  | rmax (sa t : Shape) (a : Nat)
+  /-- Where `a` attains that maximum: 1 there, 0 elsewhere. `y` is the value holding the maximum. -/
+  | rmaxsel (sa t : Shape) (a y : Nat)
   deriving Repr, DecidableEq, Inhabited
 
 /-- The values an instruction reads. -/
 def Op.args : Op → List Nat
-  | .add a b | .sub a b | .mul a b | .div a b | .matmul _ a b | .bmatmul _ _ _ _ a b => [a, b]
+  | .add a b | .sub a b | .mul a b | .div a b | .matmul _ a b | .bmatmul _ _ _ _ a b | .rmaxsel _ _ a b => [a, b]
   | .neg a | .ident a | .exp a | .tanh a | .sigmoid a | .relu a | .sign a | .transpose a | .recip a | .sqrt a | .log a
   | .expand _ _ _ a | .sumTo _ _ _ a | .squeeze _ a | .unsqueeze _ a | .softmax _ _ a | .logsoftmax _ _ a
-  | .btranspose _ _ _ a => [a]
+  | .btranspose _ _ _ a | .reshape _ _ a | .take _ _ _ a | .put _ _ _ a | .rmax _ _ a => [a]
   | .ones _ | .konst _ _ => []
 
 /-- `env` with value `n` set to `v`. -/
@@ -82,6 +95,8 @@ structure Fns (R : Type) where
   konst : Nat → R
   softmax : Shape → Shape → T R → T R
   logsoftmax : Shape → Shape → T R → T R
+  rmax : Shape → Shape → T R → T R
+  rmaxsel : Shape → Shape → T R → T R
 
 section Semantics
 variable {R : Type} [CRing R]
@@ -114,6 +129,11 @@ def evalOp (F : Fns R) (env : Nat → T R) : Op → T R
   | .logsoftmax sa t a => F.logsoftmax sa t (env a)
   | .bmatmul bs _ k _ a b => tbmatmul bs k (env a) (env b)
   | .btranspose bs _ _ a => tbtranspose bs (env a)
+  | .reshape s s' a => treshape s s' (env a)
+  | .take bs _ tb a => ttake bs tb (env a)
+  | .put bs _ tb a => tput bs tb (env a)
+  | .rmax sa t a => F.rmax sa t (env a)
+  | .rmaxsel sa t a _ => F.rmaxsel sa t (env a)
 
 /--
 The tangent of an instruction: the change of its value, to first order, when its operands change by `denv`.
@@ -121,7 +141,9 @@ This table is the specification of the derivative. `exp' = exp`, `tanh' = 1 - ta
 `sigmoid' = sigmoid * (1 - sigmoid)`, `relu' = sign ∘ relu` (1 where the input is positive and 0 elsewhere, 0 being
 the usual choice at the kink), `sign' = 0`, `recip' = -recip²`, `sqrt' = recip (2 sqrt)`, `log' = recip`, and the
 quotient rule for `a / b = a * recip b`. For `y = softmax x` along an axis, `dy = y * (dx - Σ (y * dx))`, the sum taken
-along that axis; for `y = logsoftmax x`, `dy = dx - Σ (exp y * dx)`.
+along that axis; for `y = logsoftmax x`, `dy = dx - Σ (exp y * dx)`. The tangent of a maximum is the sum of the
+tangents where it is attained (`rmaxsel`, itself with tangent zero): the derivative wherever the maximum is attained
+once, and a choice where it is not, as for `relu` at 0.
 -/
 def tanOp (F : Fns R) (env denv : Nat → T R) : Op → T R
   | .add a b => tadd (denv a) (denv b)
@@ -157,6 +179,11 @@ def tanOp (F : Fns R) (env denv : Nat → T R) : Op → T R
       (tneg (texpand [] sa (tsumTo [] sa t (tmul (tmap F.exp (F.logsoftmax sa t (env a))) (denv a)))))
   | .bmatmul bs _ k _ a b => tadd (tbmatmul bs k (denv a) (env b)) (tbmatmul bs k (env a) (denv b))
   | .btranspose bs _ _ a => tbtranspose bs (denv a)
+  | .reshape s s' a => treshape s s' (denv a)
+  | .take bs _ tb a => ttake bs tb (denv a)
+  | .put bs _ tb a => tput bs tb (denv a)
+  | .rmax sa t a => tsumTo [] sa t (tmul (F.rmaxsel sa t (env a)) (denv a))
+  | .rmaxsel _ _ _ _ => tzero
 
 /-- Run a program: instruction `i` defines value `n + i`. -/
 def run (F : Fns R) : List Op → Nat → (Nat → T R) → (Nat → T R)
@@ -190,6 +217,14 @@ def opOk (shp : Nat → Shape) (n : Nat) : Op → Bool
     decide (a < n) && decide (b < n) && decide (shp a = bs ++ [m, k]) && decide (shp b = bs ++ [k, c]) &&
       decide (shp n = bs ++ [m, c])
   | .btranspose bs m c a => decide (a < n) && decide (shp a = bs ++ [m, c]) && decide (shp n = bs ++ [c, m])
+  | .reshape s s' a => decide (a < n) && decide (shp a = s) && decide (shp n = s') && decide (prod s = prod s')
+  | .rmax sa t a => decide (a < n) && decide (shp a = t) && decide (shp n = sa) && bokA sa t
+  | .rmaxsel sa t a y =>
+    decide (a < n) && decide (y < n) && decide (shp a = t) && decide (shp y = sa) && decide (shp n = t) && bokA sa t
+  | .take bs k tb a =>
+    decide (a < n) && decide (shp a = bs ++ [k]) && decide (shp n = bs ++ [tb.length]) && tableOk k tb
+  | .put bs k tb a =>
+    decide (a < n) && decide (shp a = bs ++ [tb.length]) && decide (shp n = bs ++ [k]) && tableOk k tb
   | .matmul k a b =>
     decide (a < n) && decide (b < n) &&
       (match shp n with
@@ -335,6 +370,21 @@ def vjp (shp : Nat → Shape) (k : Nat) (st : St) (g : Nat) : Op → St
   | .btranspose bs m c a =>
     let st1 := push st (.btranspose bs c m g)
     accum st1 a st.next
+  | .reshape s s' a =>
+    let st1 := push st (.reshape s' s g)
+    accum st1 a st.next
+  | .take bs n tb a =>
+    let st1 := push st (.put bs n tb g)
+    accum st1 a st.next
+  | .put bs n tb a =>
+    let st1 := push st (.take bs n tb g)
+    accum st1 a st.next
+  | .rmax sa t a =>
+    let st1 := push st (.rmaxsel sa t a k)
+    let st2 := push st1 (.expand [] sa t g)
+    let st3 := push st2 (.mul st1.next st.next)
+    accum st3 a st2.next
+  | .rmaxsel _ _ _ _ => st
 
 /-- Handle the instruction defining value `n`, if anything depends on it. -/
 def stepBack (shp : Nat → Shape) (n : Nat) (op : Op) (st : St) : St :=

@@ -1,4 +1,7 @@
 seed grad_seed 2 4
+shape h 2 4
+shape t 2 4
+shape z 2 4
 node grad_0 Mul grad_seed s
 node grad_1 Mul grad_seed t
 node grad_2 Mul t t

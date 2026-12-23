@@ -27,11 +27,18 @@ colon:
     InstanceNormalization:EPS   operands X, scale, bias
     BatchNormalization:EPS      operands X, scale, bias, mean, var (inference form)
 
+    Reshape:D1,D2,...           the same entries in that shape
+    Conv:KH,KW,SH,SW,DH,DW,PT,PL,PB,PR   operands X (N, C, H, W), W (CO, C, KH, KW) and (optionally) the bias;
+                                kernel, strides, dilations, and the padding at the top, left, bottom and right
+    AveragePool:KH,KW,SH,SW,PT,PL,PB,PR   the mean over each window, padding counted
+    MaxPool:KH,KW,SH,SW         the maximum over each window, without padding
+
 `MatMul` also takes operands with leading batch axes, which broadcast. Axes are counted from 0.
 
 Output:
 
     seed NAME DIM...            the tensor the caller supplies: the adjoint of the output
+    shape NAME DIM...           the shape the program gives the node NAME, for the caller to compare with its own
     node NAME OP ARG...         an ONNX node (`Transpose` swaps the two axes of a matrix)
     ones NAME DIM...            a tensor of ones (`ConstantOfShape`)
     expand NAME SRC P D... / F...  NAME = SRC, of shape D, broadcast to shape F (`Expand`): the first P axes of F are
@@ -40,13 +47,19 @@ Output:
                                 leading axes, and over each axis i with D[i] = 1, which is kept
     reshape NAME SRC DIM...     NAME = SRC with axes of size 1 removed or inserted, which gives that shape
     const NAME VALUE            a scalar constant: `recip:N` is 1/N, `float:TEXT` is the number TEXT
+    take NAME SRC N J...        along the last axis, of size N: entry j of NAME is entry J[j] of SRC, or 0 where
+                                J[j] is `-` (`Gather`, then a mask)
+    put NAME SRC N J...         along the last axis: NAME has size N there, and entry j of SRC is added into entry
+                                J[j] of NAME
+    maxsel NAME SRC MAX         1 where SRC equals MAX (which broadcasts against it), 0 elsewhere
     swaplast NAME SRC RANK      NAME = SRC, of that rank, with its last two axes swapped (`Transpose`)
     grad INPUT NAME             the gradient of INPUT is tensor NAME; `-` when the output does not depend on it
 
 A program is rewritten into the instructions of `Autograd/Graph.lean` before it is differentiated: an operand that has
 to broadcast gets an `expand` instruction of its own, `Gemm` becomes transposes, a matrix product and a sum,
-`ReduceMean` a sum times a constant, and each normalization the subtractions, means, square root and division it is
-defined by. Those are forward values without a name in the caller's graph; the ones the gradient reads are printed first, as nodes
+`ReduceMean` a sum times a constant, each normalization the subtractions, means, square root and division it is
+defined by, and `Conv` and the pools a `take` through the table of their windows followed by a matrix product, a mean
+or a maximum. Those are forward values without a name in the caller's graph; the ones the gradient reads are printed first, as nodes
 named `P` `h` number.
 
 This file only reads names and prints them. The instructions come from `backward`, and a program is differentiated
@@ -92,6 +105,11 @@ def shapeOf (shp : Nat → Shape) : Op → Shape
   | .softmax _ t _ | .logsoftmax _ t _ => t
   | .bmatmul bs m _ c _ _ => bs ++ [m, c]
   | .btranspose bs m c _ => bs ++ [c, m]
+  | .reshape _ s' _ => s'
+  | .take bs _ tb _ => bs ++ [tb.length]
+  | .put bs n _ _ => bs ++ [n]
+  | .rmax sa _ _ => sa
+  | .rmaxsel _ t _ _ => t
 
 /-- `s` with each axis listed in `axes` set to 1; `i` is the number of the first axis of `s`. -/
 def setAxes1 : Shape → List Nat → Nat → Shape
@@ -150,6 +168,11 @@ structure Parsed where
   pfx : String
   /-- The constants, by number: what each one is (`recip:12`, `float:1e-05`). -/
   consts : List String
+  /--
+  Added values that are a reshape of a named one, as (added value, named value): the added value is printed as that
+  reshape, so that the caller's own tensor is read and nothing is computed twice.
+  -/
+  aliases : List (Nat × Nat)
 
 /-- Append an instruction; its value gets the name `name` and the next number. -/
 def addOp (p : Parsed) (name : String) (op : Op) : Parsed :=
@@ -242,6 +265,70 @@ def hiddenStandardize (p : Parsed) (eps : String) (axes : List Nat) (x : Nat) : 
 def channelParam (p : Parsed) (rank : Nat) (a : Nat) : Parsed × Nat :=
   if rank ≤ 2 then (p, a) else addHidden p (.unsqueeze (false :: maskAxes (rank - 2) (axesFrom 0 (rank - 2)) 0) a)
 
+/-- The source position of each entry of the windows of a 2-D kernel, or none in the padding.
+
+Entry `(u * kw + v) * (P * Q) + (p * Q + q)` is the input position that kernel offset `(u, v)` reads for output position
+`(p, q)`: row `p * sh + u * dh - pt`, column `q * sw + v * dw - pl`, as `row * W + column`. -/
+def windowTable (H W kw sh sw dh dw pt pl P Q : Nat) (count : Nat) : List (Option Nat) :=
+  (List.range count).map fun j =>
+    let k := j / (P * Q)
+    let r := j % (P * Q)
+    let row := (r / Q) * sh + (k / kw) * dh
+    let col := (r % Q) * sw + (k % kw) * dw
+    if row ≥ pt && row - pt < H && col ≥ pl && col - pl < W then some ((row - pt) * W + (col - pl)) else none
+
+/-- The number of window positions along an axis of size `n`. -/
+def outSize (n k s d before after : Nat) : Option Nat :=
+  let span := d * (k - 1) + 1
+  if k = 0 || s = 0 || d = 0 || n + before + after < span then none
+  else some ((n + before + after - span) / s + 1)
+
+/-- The windows of `x` (N, C, H, W) as a value of shape (N, C, KH * KW * P * Q); with it, P and Q. -/
+def hiddenWindows (p : Parsed) (x kh kw sh sw dh dw pt pl pb pr : Nat) :
+    Except String (Parsed × Nat × Nat × Nat) :=
+  match shpOf p.shapes x with
+  | [n, c, h, w] =>
+    match outSize h kh sh dh pt pb, outSize w kw sw dw pl pr with
+    | some P, some Q =>
+      let (p1, x1) := addHidden p (.reshape [n, c, h, w] [n, c, h * w] x)
+      let (p2, x2) := addHidden p1
+        (.take [n, c] (h * w) (windowTable h w kw sh sw dh dw pt pl P Q (kh * kw * P * Q)) x1)
+      pure (p2, x2, P, Q)
+    | _, _ => throw "refused: the kernel does not fit the input"
+  | _ => throw "refused: only inputs of shape (N, C, H, W) have a rule for Conv and the pools"
+
+def addConv (p : Parsed) (name : String) (a : List Nat) (x w : Nat) (bias : Option Nat) : Except String Parsed :=
+  match a, shpOf p.shapes x, shpOf p.shapes w with
+  | [kh, kw, sh, sw, dh, dw, pt, pl, pb, pr], [n, c, _, _], [co, ci, wh, ww] =>
+    if ci != c || wh != kh || ww != kw then throw "refused: the weight of Conv does not fit (groups are not covered)"
+    else do
+      let (p2, x2, P, Q) ← hiddenWindows p x kh kw sh sw dh dw pt pl pb pr
+      let (p3, x3) := addHidden p2 (.reshape [n, c, kh * kw * P * Q] [n, c * (kh * kw), P * Q] x2)
+      let (p4, w1) := addHidden p3 (.reshape [co, ci, wh, ww] [co, c * (kh * kw)] w)
+      let (p5, w2) := toShape p4 w1 [n, co, c * (kh * kw)]
+      let (p6, y) := addHidden p5 (.bmatmul [n] co (c * (kh * kw)) (P * Q) w2 x3)
+      match bias with
+      | none => pure (addOp p6 name (.reshape [n, co, P * Q] [n, co, P, Q] y))
+      | some b =>
+        let (p7, y1) := addHidden p6 (.reshape [n, co, P * Q] [n, co, P, Q] y)
+        let (p8, b1) := addHidden p7 (.unsqueeze [false, true, true] b)
+        addBinary p8 name .add y1 b1
+  | _, _, _ => throw "bad attributes or operands of Conv"
+
+def addPool (p : Parsed) (name : String) (isMax : Bool) (a : List Nat) (x : Nat) : Except String Parsed :=
+  match a, shpOf p.shapes x with
+  | [kh, kw, sh, sw, pt, pl, pb, pr], [n, c, _, _] => do
+    let (p2, x2, P, Q) ← hiddenWindows p x kh kw sh sw 1 1 pt pl pb pr
+    let (p3, x3) := addHidden p2 (.reshape [n, c, kh * kw * P * Q] [n, c, kh * kw, P * Q] x2)
+    if isMax then
+      let (p4, m) := addHidden p3 (.rmax [n, c, 1, P * Q] [n, c, kh * kw, P * Q] x3)
+      let p5 := addOp p4 name (.reshape [n, c, 1, P * Q] [n, c, P, Q] m)
+      pure { p5 with aliases := (m, p5.names.length - 1) :: p5.aliases }
+    else
+      let (p4, m) ← hiddenReduce p3 true [2] x3
+      pure (addOp p4 name (.reshape [n, c, 1, P * Q] [n, c, P, Q] m))
+  | _, _ => throw "bad attributes or operands of a pool"
+
 /-- The matrix product, with leading batch axes that broadcast. -/
 def addMatMul (p : Parsed) (name : String) (a b : Nat) : Except String Parsed :=
   let sa := shpOf p.shapes a
@@ -317,6 +404,22 @@ def addNode (p : Parsed) (name opName : String) (args : List Nat) : Except Strin
           pure (addOp p1 name (.squeeze (maskAxes (shp a).length axes 0) r))
         else pure (renameLast p1 name)
       | [] => throw ("bad attributes of " ++ opName)
+    | "Reshape", [a] => do
+      let s' ← parseDims ((attr.splitOn ",").filter (fun w => w != ""))
+      pure (addOp p name (.reshape (shp a) s' a))
+    | "Conv", [x, w] => do
+      let a ← parseDims ((attr.splitOn ",").filter (fun w => w != ""))
+      addConv p name a x w none
+    | "Conv", [x, w, b] => do
+      let a ← parseDims ((attr.splitOn ",").filter (fun w => w != ""))
+      addConv p name a x w (some b)
+    | "AveragePool", [x] => do
+      let a ← parseDims ((attr.splitOn ",").filter (fun w => w != ""))
+      addPool p name false a x
+    | "MaxPool", [x] => do
+      match ← parseDims ((attr.splitOn ",").filter (fun w => w != "")) with
+      | [kh, kw, sh, sw] => addPool p name true [kh, kw, sh, sw, 0, 0, 0, 0] x
+      | _ => throw ("bad attributes of " ++ opName)
     | "Squeeze", [a] => do
       let axes ← parseDims ((attr.splitOn ",").filter (fun w => w != ""))
       pure (addOp p name (.squeeze (maskAxes (shp a).length axes 0) a))
@@ -431,6 +534,17 @@ def valName (p : Parsed) (N : Nat) (j : Nat) : String :=
   else if j = N then p.pfx ++ "seed"
   else p.pfx ++ toString (j - N - 1)
 
+def tableText (tb : List (Option Nat)) : String :=
+  tb.foldl (fun acc e =>
+    match e with
+    | some i => acc ++ " " ++ toString i
+    | none => acc ++ " -") ""
+
+/-- The named value an added value is a reshape of, if any. -/
+def aliasOf : List (Nat × Nat) → Nat → Option Nat
+  | [], _ => none
+  | (h, o) :: rest, n => if h == n then some o else aliasOf rest n
+
 /-- The first axis where the two shapes differ, numbered from `i`. -/
 def firstDiff : Shape → Shape → Nat → Nat
   | d :: ds, e :: es, i => if d = e then firstDiff ds es (i + 1) else i
@@ -465,6 +579,12 @@ def opLine (consts : List String) (shp : Nat → Shape) (nm : Nat → String) (o
   | .logsoftmax sa t a => "logsoftmax " ++ nm out ++ " " ++ nm a ++ " " ++ toString (firstDiff sa t 0)
   | .bmatmul _ _ _ _ a b => "node " ++ nm out ++ " MatMul " ++ nm a ++ " " ++ nm b
   | .btranspose bs _ _ a => "swaplast " ++ nm out ++ " " ++ nm a ++ " " ++ toString (bs.length + 2)
+  | .reshape _ s' a => "reshape " ++ nm out ++ " " ++ nm a ++ dimsText s'
+  | .take _ n tb a => "take " ++ nm out ++ " " ++ nm a ++ " " ++ toString n ++ tableText tb
+  | .put _ n tb a => "put " ++ nm out ++ " " ++ nm a ++ " " ++ toString n ++ tableText tb
+  | .rmax sa t a =>
+    "rmax " ++ nm out ++ " " ++ nm a ++ " 0" ++ dimsText sa ++ " /" ++ dimsText t
+  | .rmaxsel _ _ a y => "maxsel " ++ nm out ++ " " ++ nm a ++ " " ++ nm y
 
 def codeLines (consts : List String) (shp : Nat → Shape) (nm : Nat → String) : List Op → Nat → List String
   | [], _ => []
@@ -488,7 +608,11 @@ def hiddenLines (p : Parsed) (shp : Nat → Shape) (nm : Nat → String) : List 
   | [], _, _, acc => acc
   | op :: ops, n, need, acc =>
     if (p.names.getD n "") == "" && need.contains n then
-      hiddenLines p shp nm ops (n - 1) (op.args ++ need) (opLine p.consts shp nm n op :: acc)
+      match aliasOf p.aliases n with
+      | some o =>
+        -- Read the caller's own tensor instead of computing this value again.
+        hiddenLines p shp nm ops (n - 1) need (("reshape " ++ nm n ++ " " ++ nm o ++ dimsText (shp n)) :: acc)
+      | none => hiddenLines p shp nm ops (n - 1) (op.args ++ need) (opLine p.consts shp nm n op :: acc)
     else hiddenLines p shp nm ops (n - 1) need acc
 
 def gradLines (p : Parsed) (N : Nat) (adj : Nat → Option Nat) : List String → Nat → List String
@@ -500,10 +624,17 @@ def gradLines (p : Parsed) (N : Nat) (adj : Nat → Option Nat) : List String �
        | none => "grad " ++ name ++ " -") :: gradLines p N adj names (j + 1)
     else []
 
+/-- The shape of each named node (the values from number `nin` on), for the caller to check its own against. -/
+def shapeLines (nin : Nat) : List String → List Shape → Nat → List String
+  | name :: names, s :: shapes, j =>
+    if j < nin || name == "" then shapeLines nin names shapes (j + 1)
+    else ("shape " ++ name ++ dimsText s) :: shapeLines nin names shapes (j + 1)
+  | _, _, _ => []
+
 /-- Read a forward program and print the instructions of its gradient. -/
 def differentiate (text : String) : Except String (List String) := do
   let p ← parseLines
-    { names := [], shapes := [], nin := 0, ops := [], out := none, pfx := "grad_", consts := [] }
+    { names := [], shapes := [], nin := 0, ops := [], out := none, pfx := "grad_", consts := [], aliases := [] }
     (text.splitOn "\n")
   let N := p.names.length
   let shp := shpOf p.shapes
@@ -523,7 +654,7 @@ def differentiate (text : String) : Except String (List String) := do
         -- The shape of every value: the forward ones, the seed, the emitted ones.
         let all := shpOf (codeShapes (p.shapes ++ [shp out]) st.code)
         pure (("seed " ++ nm N ++ dimsText (shp out)) ::
-          (hiddenLines p all nm p.ops.reverse (N - 1) (readBy st.code) [] ++ codeLines p.consts all nm st.code (N + 1) ++
+          (shapeLines p.nin p.names p.shapes 0 ++ hiddenLines p all nm p.ops.reverse (N - 1) (readBy st.code) [] ++ codeLines p.consts all nm st.code (N + 1) ++
             gradLines p N st.adj p.names 0))
 
 /--

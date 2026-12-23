@@ -61,28 +61,35 @@ same kind (ONNX nodes), and a proof that the emitted gradient is right. The func
 copied out of the proof into another language.
 
 - `Autograd/Algebra.lean`: a commutative ring by its axioms (no Mathlib), finite sums, tensors as functions of a
-  multi-index, the inner product over a shape, and the adjoint identities: of the matrix product and the transpose,
-  and of broadcasting (`texpand`) against summing over the broadcast axes (`tsumTo`), for any rank.
+  multi-index, the inner product over a shape, and the adjoint identities everything else rests on: the matrix
+  product and the transpose (also with leading batch axes), broadcasting against summing over the broadcast axes,
+  squeeze against unsqueeze, reshape against the reshape back (a sum over a shape is the sum over its row-major
+  positions), reading through an index table against adding through it, and the symmetric Jacobian of softmax.
 - `Autograd/Graph.lean`: the instructions, their values (`evalOp`), their tangents (`tanOp`: the table of
-  derivatives, which is the specification), the shape check (`wfProg`) and `backward`. The instructions are `Add`,
-  `Sub`, `Mul`, `Div`, `Neg`, `Identity`, `Exp`, `Tanh`, `Sigmoid`, `Relu`, `Sign`, `Reciprocal`, `Sqrt`, `Log`, a
-  tensor of ones, `MatMul` and `Transpose` of matrices, `expand` (ONNX `Expand`) and `sumTo` (`ReduceSum` over
-  leading axes and, keeping the axis, over axes of size 1 in the target).
+  derivatives, which is the specification), the shape check (`wfProg`) and `backward`. The instructions:
+  `add sub mul div neg ident`, `exp tanh sigmoid relu sign recip sqrt log`, `softmax logsoftmax`, `matmul transpose`
+  and their batched forms, `expand sumTo`, `squeeze unsqueeze reshape`, `take put` (an index table along the last
+  axis, with padding), `rmax rmaxsel` (a maximum and where it is attained), and the constants `ones konst`.
 - `Autograd/Correct.lean`: `backward_correct`. For a program that passes `wfProg`, any input values, any seed `g` and
   any input tangents `d`, the sum over the inputs of `⟨grad j, d j⟩` equals `⟨g, tangent of the output along d⟩`: the
   gradients are the transpose of the derivative. It holds in every commutative ring, for every choice of the
-  transcendental functions (`recip` among them: division is `a * recip b`), for programs of any length and tensors
-  of any size, and depends on `propext` and `Quot.sound` only.
-- `Autograd/Text.lean`, `AutogradMain.lean`: the text format and `onnx_autograd FILE`. The text layer rewrites three
-  things into the instructions above before `backward` sees them: an operand of `Add`/`Sub`/`Mul`/`Div` that has to
-  broadcast gets an `expand` of its own; `Gemm` (`alpha = beta = 1`) becomes transposes, a `MatMul` and an `Add`; and
-  `SumTo:` / `Expand:` carry their target shape. A value the rewriting added and the gradient reads is printed as a
-  node of its own.
+  uninterpreted functions (the transcendental ones, `recip`, the constants, softmax and the maximum), for programs
+  of any length and tensors of any size, and depends on `propext` and `Quot.sound` only.
+- `Autograd/Text.lean`, `AutogradMain.lean`: the text format and `onnx_autograd FILE`. The text layer rewrites ONNX
+  operators into the instructions above before `backward` sees them: broadcasting operands get an `expand`; `Gemm`
+  is transposes, a product and a sum; `ReduceMean` a sum times a constant; `LayerNormalization`,
+  `InstanceNormalization` and inference `BatchNormalization` the means, square root and division they are defined
+  by; `Conv` (two spatial axes, any stride, dilation and padding, no groups) a `take` through the table of its
+  windows, a reshape and a batched matrix product; `AveragePool` the same `take` and a mean; `MaxPool` the `take`
+  and a maximum. A value the rewriting added and the gradient reads is printed as a node of its own.
 
-What the theorem does not cover: the text layer (names in, lines out, and the rewriting above); that `evalOp` is what
-an ONNX runtime computes for these operators; floating point (the proof is over a ring); and the derivative table
-itself, which is the definition of "derivative" here (`relu' = sign ∘ relu`, so 0 at the kink). Not there yet:
-`Softmax`, `ReduceMean` and the normalizations (they need constants), `Conv`, pooling, and `MatMul` of rank above 2.
+What the theorem does not cover: the text layer (names in, lines out, and the rewriting above, the window table of a
+convolution included); that `evalOp` is what an ONNX runtime computes for these operators; floating point (the proof
+is over a ring); and the derivative table itself, which is the definition of "derivative" here. That table has three
+conventions where no derivative exists: `relu' = sign ∘ relu` (0 at the kink), `sign' = 0`, and a maximum's tangent
+is the sum over every place it is attained (so a tie gets the adjoint at each tied place). Not there: groups in
+`Conv`, one or three spatial axes, `MaxPool` with padding, a `Transpose` other than of the last two axes, and
+training-mode `BatchNormalization`.
 
     cd lean && lake build Autograd onnx_autograd      # checks the proofs
     .lake/build/bin/onnx_autograd ../tests/lean-pathb/autograd/cases/mlp.txt

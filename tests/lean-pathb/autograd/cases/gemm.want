@@ -1,4 +1,6 @@
 seed grad_seed 4 5
+shape y 4 5
+shape r 4 5
 node grad_h3 Transpose w
 node grad_0 Sign r
 node grad_1 Mul grad_seed grad_0

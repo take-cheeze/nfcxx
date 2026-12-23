@@ -1,4 +1,10 @@
 seed grad_seed 2 3 5
+shape kt 4 5
+shape a 2 3 5
+shape m 2 3
+shape u 2 3 1
+shape c 2 3 5
+shape l 2 3 5
 expand grad_h3 kt 1 4 5 / 2 4 5
 sumto grad_h5 a 0 2 3 1 / 2 3 5
 const grad_h6 recip:5

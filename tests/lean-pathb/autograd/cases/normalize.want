@@ -1,4 +1,11 @@
 seed grad_seed 2 3
+shape sq 2 3
+shape n 2 1
+shape r 2 1
+shape u 2 3
+shape l 2 1
+shape c 2 1
+shape o 2 3
 expand grad_h4 r 0 2 1 / 2 3
 expand grad_h8 c 0 2 1 / 2 3
 node grad_0 Mul grad_seed grad_h8

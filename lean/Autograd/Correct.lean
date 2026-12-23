@@ -85,6 +85,16 @@ theorem args_lt {shp : Nat → Shape} {n : Nat} {op : Op} (h : opOk shp n op = t
     rw [hx]; exact h.1.1.1
   | ones s => simp [Op.args] at hx
   | konst id s => simp [Op.args] at hx
+  | rmax sa t a =>
+    simp only [opOk, Bool.and_eq_true, decide_eq_true_eq] at h
+    simp only [Op.args, List.mem_cons, List.mem_singleton, List.not_mem_nil, or_false] at hx
+    rw [hx]; exact h.1.1.1
+  | rmaxsel sa t a y =>
+    simp only [opOk, Bool.and_eq_true, decide_eq_true_eq] at h
+    simp only [Op.args, List.mem_cons, List.mem_singleton, List.not_mem_nil, or_false] at hx
+    cases hx with
+    | inl e => rw [e]; exact h.1.1.1.1.1
+    | inr e => rw [e]; exact h.1.1.1.1.2
   | squeeze m a | unsqueeze m a =>
     simp only [opOk, Bool.and_eq_true, decide_eq_true_eq] at h
     simp only [Op.args, List.mem_cons, List.mem_singleton, List.not_mem_nil, or_false] at hx
@@ -97,11 +107,15 @@ theorem args_lt {shp : Nat → Shape} {n : Nat} {op : Op} (h : opOk shp n op = t
     simp only [opOk, Bool.and_eq_true, decide_eq_true_eq] at h
     simp only [Op.args, List.mem_cons, List.mem_singleton, List.not_mem_nil, or_false] at hx
     rw [hx]; exact h.1.1
+  | reshape s s' a | take bs k tb a | put bs k tb a =>
+    simp only [opOk, Bool.and_eq_true, decide_eq_true_eq] at h
+    simp only [Op.args, List.mem_cons, List.mem_singleton, List.not_mem_nil, or_false] at hx
+    rw [hx]; exact h.1.1.1
 
 theorem evalOp_congr (F : Fns R) {env env' : Nat → T R} {op : Op}
     (h : ∀ a, a ∈ op.args → env a = env' a) : evalOp F env op = evalOp F env' op := by
   cases op <;> simp only [Op.args, List.mem_cons, List.mem_singleton, List.not_mem_nil, or_false,
-    forall_eq_or_imp, forall_eq] at h <;> simp only [evalOp] <;> first | rfl | rw [h.1, h.2] | rw [h]
+    forall_eq_or_imp, forall_eq] at h <;> simp only [evalOp] <;> first | rfl | rw [h.1, h.2] | rw [h.1] | rw [h]
 
 theorem tanOp_congr (F : Fns R) {env env' denv denv' : Nat → T R} {op : Op}
     (h : ∀ a, a ∈ op.args → env a = env' a) (hd : ∀ a, a ∈ op.args → denv a = denv' a) :
@@ -735,6 +749,74 @@ theorem vjp_spec {st : St} (h : WfSt c st) {g k : Nat} {op : Op} (hg : g < st.ne
     rw [s6, push_A c w4, push_A c w3, s3, push_A c w1, push_A c h, v5, v2, hD]
     simp only [tanOp]
     rw [hsn, dot_add_right, dot_bmatmul_left, dot_bmatmul_right, hsa, hsb, radd_assoc]
+  | reshape s s' a =>
+    simp only [opOk, Bool.and_eq_true, decide_eq_true_eq] at hok
+    obtain ⟨⟨⟨ha, hsa⟩, hsn⟩, hx⟩ := hok
+    simp only [vjp]
+    have w1 := push_wf c h (.reshape s' s g)
+    have v1 : B c (push st (.reshape s' s g)) st.next = treshape s' s (B c st g) := by
+      rw [push_val c h]; simp only [evalOp]
+    obtain ⟨w2, _, _, s2⟩ := accum_step c w1 (a := a) (cv := st.next) (k := k) (Nat.lt_succ_self _) ha
+    refine ⟨w2, ?_⟩
+    rw [s2, push_A c h, v1, hD]
+    simp only [tanOp]
+    rw [hsn, hsa, dot_reshape s s' hx]
+  | take bs n0 tb a =>
+    simp only [opOk, Bool.and_eq_true, decide_eq_true_eq] at hok
+    obtain ⟨⟨⟨ha, hsa⟩, hsn⟩, hx⟩ := hok
+    simp only [vjp]
+    have w1 := push_wf c h (.put bs n0 tb g)
+    have v1 : B c (push st (.put bs n0 tb g)) st.next = tput bs tb (B c st g) := by
+      rw [push_val c h]; simp only [evalOp]
+    obtain ⟨w2, _, _, s2⟩ := accum_step c w1 (a := a) (cv := st.next) (k := k) (Nat.lt_succ_self _) ha
+    refine ⟨w2, ?_⟩
+    rw [s2, push_A c h, v1, hD]
+    simp only [tanOp]
+    rw [hsn, hsa, dot_take bs n0 tb hx]
+  | put bs n0 tb a =>
+    simp only [opOk, Bool.and_eq_true, decide_eq_true_eq] at hok
+    obtain ⟨⟨⟨ha, hsa⟩, hsn⟩, hx⟩ := hok
+    simp only [vjp]
+    have w1 := push_wf c h (.take bs n0 tb g)
+    have v1 : B c (push st (.take bs n0 tb g)) st.next = ttake bs tb (B c st g) := by
+      rw [push_val c h]; simp only [evalOp]
+    obtain ⟨w2, _, _, s2⟩ := accum_step c w1 (a := a) (cv := st.next) (k := k) (Nat.lt_succ_self _) ha
+    refine ⟨w2, ?_⟩
+    rw [s2, push_A c h, v1, hD]
+    simp only [tanOp]
+    rw [hsn, hsa, dot_put bs n0 tb hx]
+  | rmaxsel sa t a y =>
+    simp only [vjp]
+    refine ⟨h, ?_⟩
+    rw [hD]
+    simp only [tanOp]
+    rw [dot_zero_right, radd_zero]
+  | rmax sa t a =>
+    simp only [opOk, Bool.and_eq_true, decide_eq_true_eq] at hok
+    obtain ⟨⟨⟨ha, hsa⟩, hsn⟩, hb⟩ := hok
+    simp only [vjp]
+    have w1 := push_wf c h (.rmaxsel sa t a k)
+    have v1 : B c (push st (.rmaxsel sa t a k)) st.next = c.F.rmaxsel sa t (c.E a) := by
+      rw [push_val c h]; simp only [evalOp]; rw [B_fwd c st (Nat.lt_trans ha hk)]
+    have w2 := push_wf c w1 (.expand [] sa t g)
+    have v2 : B c (push (push st (.rmaxsel sa t a k)) (.expand [] sa t g)) (push st (.rmaxsel sa t a k)).next
+        = texpand [] sa (B c st g) := by
+      rw [push_val c w1]; simp only [evalOp]; rw [push_keep c h _ hg]
+    have w3 := push_wf c w2 (.mul (push st (.rmaxsel sa t a k)).next st.next)
+    have v3 : B c (push (push (push st (.rmaxsel sa t a k)) (.expand [] sa t g))
+          (.mul (push st (.rmaxsel sa t a k)).next st.next))
+        (push (push st (.rmaxsel sa t a k)) (.expand [] sa t g)).next
+        = tmul (texpand [] sa (B c st g)) (c.F.rmaxsel sa t (c.E a)) := by
+      rw [push_val c w2]; simp only [evalOp]
+      rw [v2, push_keep c w1 _ (Nat.lt_succ_self _), v1]
+    obtain ⟨w4, _, _, s4⟩ := accum_step c w3 (a := a)
+      (cv := (push (push st (.rmaxsel sa t a k)) (.expand [] sa t g)).next) (k := k) (Nat.lt_succ_self _) ha
+    refine ⟨w4, ?_⟩
+    rw [s4, push_A c w2, push_A c w1, push_A c h, v3, hD]
+    simp only [tanOp]
+    have e := dot_sumTo [] sa t hb (B c st g) (tmul (c.F.rmaxsel sa t (c.E a)) (c.D a))
+    rw [List.nil_append] at e
+    rw [hsn, hsa, e, dot_mul_left]
 
 /-! ## The whole sweep -/
 

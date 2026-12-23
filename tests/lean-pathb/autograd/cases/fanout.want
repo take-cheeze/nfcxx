@@ -1,4 +1,12 @@
 seed d_seed 3
+shape sq 3
+shape d 3
+shape n 3
+shape e 3
+shape s 3
+shape r 3
+shape i 3
+shape o 3
 node d_0 Sign r
 node d_1 Mul d_seed d_0
 node d_2 Mul d_seed s

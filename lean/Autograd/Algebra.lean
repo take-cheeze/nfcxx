@@ -707,4 +707,210 @@ theorem dot_logsoftmax (sa t : Shape) (h : bokA sa t = true) (g p dx : T R) :
     exact dot_congr t (fun ix => by simp only [tmul]; rw [rmul_assoc])
   rw [dot_add_right, dot_neg_right, dot_add_left, dot_neg_left, key]
 
+/-! ## Reshape
+
+A reshape keeps the entries in row-major order: entry `ix'` of the result is the entry of the source with the same
+flat position.
+-/
+
+/-- The number of entries of a shape. -/
+def prod : Shape → Nat
+  | [] => 1
+  | d :: ds => d * prod ds
+
+/-- The row-major position of an index. -/
+def flat : Shape → Idx → Nat
+  | _ :: ds, i :: ix => i * prod ds + flat ds ix
+  | _, _ => 0
+
+/-- The index at a row-major position. -/
+def unflat : Shape → Nat → Idx
+  | [], _ => []
+  | _ :: ds, k => (k / prod ds) :: unflat ds (k % prod ds)
+
+def treshape (s s' : Shape) (a : T R) : T R := fun ix' => a (unflat s (flat s' ix'))
+
+theorem sum_append (a b : Nat) (f : Nat → R) : sum (a + b) f = sum a f + sum b (fun r => f (a + r)) := by
+  induction b with
+  | zero => simp only [Nat.add_zero, sum]; rw [radd_zero]
+  | succ b ih =>
+    show sum (a + b) f + f (a + b) = sum a f + (sum b (fun r => f (a + r)) + f (a + b))
+    rw [ih, radd_assoc]
+
+theorem sum_mul_split (d m : Nat) (f : Nat → R) :
+    sum (d * m) f = sum d (fun i => sum m (fun r => f (i * m + r))) := by
+  induction d with
+  | zero => rw [Nat.zero_mul]; rfl
+  | succ d ih =>
+    rw [Nat.succ_mul, sum_append, ih]
+    rfl
+
+/-- A sum over a shape is the sum over its row-major positions. -/
+theorem sumOver_flat (s : Shape) (f : Idx → R) : sumOver s f = sum (prod s) (fun k => f (unflat s k)) := by
+  induction s generalizing f with
+  | nil =>
+    show f [] = sum 1 (fun _ => f [])
+    rw [sum_one]
+  | cons d ds ih =>
+    show sum d (fun i => sumOver ds (fun ix => f (i :: ix)))
+      = sum (d * prod ds) (fun k => f ((k / prod ds) :: unflat ds (k % prod ds)))
+    rw [sum_mul_split]
+    apply sum_congr
+    intro i _
+    rw [ih]
+    apply sum_congr
+    intro r hr
+    have hpos : 0 < prod ds := Nat.lt_of_le_of_lt (Nat.zero_le r) hr
+    have e1 : (i * prod ds + r) / prod ds = i := by
+      rw [Nat.add_comm, Nat.add_mul_div_right _ _ hpos, Nat.div_eq_of_lt hr, Nat.zero_add]
+    have e2 : (i * prod ds + r) % prod ds = r := by
+      rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hr]
+    rw [e1, e2]
+
+theorem flat_unflat (s : Shape) (k : Nat) (h : k < prod s) : flat s (unflat s k) = k := by
+  induction s generalizing k with
+  | nil =>
+    show 0 = k
+    have : k < 1 := h
+    omega
+  | cons d ds ih =>
+    show k / prod ds * prod ds + flat ds (unflat ds (k % prod ds)) = k
+    have hpos : 0 < prod ds := by
+      cases Nat.eq_zero_or_pos (prod ds) with
+      | inl h0 =>
+        have h' : k < d * prod ds := h
+        rw [h0, Nat.mul_zero] at h'
+        exact absurd h' (Nat.not_lt_zero k)
+      | inr hp => exact hp
+    rw [ih _ (Nat.mod_lt _ hpos), Nat.mul_comm]
+    exact Nat.div_add_mod k (prod ds)
+
+/-- A reshape is undone by the reshape back, which is its adjoint. -/
+theorem dot_reshape (s s' : Shape) (h : prod s = prod s') (g x : T R) :
+    dot s' g (treshape s s' x) = dot s (treshape s' s g) x := by
+  have hl : dot s' g (treshape s s' x)
+      = sum (prod s') (fun k => g (unflat s' k) * x (unflat s k)) := by
+    unfold dot treshape
+    rw [sumOver_flat]
+    apply sum_congr
+    intro k hk
+    rw [flat_unflat s' k hk]
+  have hr : dot s (treshape s' s g) x
+      = sum (prod s) (fun k => g (unflat s' k) * x (unflat s k)) := by
+    unfold dot treshape
+    rw [sumOver_flat]
+    apply sum_congr
+    intro k hk
+    rw [flat_unflat s k hk]
+  rw [hl, hr, h]
+
+/-! ## Reading through an index table, and its adjoint
+
+`ttake1 tb a` is the vector whose entry `j` is entry `tb[j]` of `a`, or zero where the table has no index (padding).
+`tput1 tb g` adds each entry `j` of `g` into entry `tb[j]`. Both are lifted over leading axes with `tbatch1`.
+-/
+
+def ttake1 (tb : List (Option Nat)) (a : T R) : T R := fun ix =>
+  match ix with
+  | [j] =>
+    match tb.getD j none with
+    | some i => a [i]
+    | none => 0
+  | _ => 0
+
+def tput1 (tb : List (Option Nat)) (g : T R) : T R := fun ix =>
+  match ix with
+  | [i] => sum tb.length (fun j => if tb.getD j none = some i then g [j] else 0)
+  | _ => 0
+
+/-- Whether every index in the table is below `n`. -/
+def tableOk (n : Nat) : List (Option Nat) → Bool
+  | [] => true
+  | some k :: tb => decide (k < n) && tableOk n tb
+  | none :: tb => tableOk n tb
+
+theorem tableOk_lt {n : Nat} {tb : List (Option Nat)} (h : tableOk n tb = true) {j i : Nat}
+    (hj : tb.getD j none = some i) : i < n := by
+  induction tb generalizing j with
+  | nil => simp at hj
+  | cons e tb ih =>
+    cases j with
+    | zero =>
+      simp only [List.getD_cons_zero] at hj
+      subst hj
+      simp only [tableOk, Bool.and_eq_true, decide_eq_true_eq] at h
+      exact h.1
+    | succ j =>
+      simp only [List.getD_cons_succ] at hj
+      cases e with
+      | none => exact ih (by simpa [tableOk] using h) hj
+      | some k =>
+        simp only [tableOk, Bool.and_eq_true, decide_eq_true_eq] at h
+        exact ih h.2 hj
+
+/-- A sum with one term picked out by an equality test. -/
+theorem sum_pick {n i0 : Nat} (h : i0 < n) (c : R) (f : Nat → R) :
+    sum n (fun i => (if i0 = i then c else 0) * f i) = c * f i0 := by
+  have e := sum_update h (f := fun _ => (0 : R)) (g := fun i => (if i0 = i then c else 0) * f i)
+    (c := c * f i0)
+    (fun j hj => by
+      have : ¬ i0 = j := fun e => hj e.symm
+      simp only [if_neg this]
+      exact rzero_mul _)
+    (by simp only [if_true]; exact (rzero_add _).symm)
+  rw [e, sum_zero, rzero_add]
+
+theorem dot_take1 (n : Nat) (tb : List (Option Nat)) (h : tableOk n tb = true) (g x : T R) :
+    dot [tb.length] g (ttake1 tb x) = dot [n] (tput1 tb g) x := by
+  have hr : dot [n] (tput1 tb g) x
+      = sum tb.length (fun j => sum n (fun i => (if tb.getD j none = some i then g [j] else 0) * x [i])) := by
+    simp only [dot, sumOver, tput1]
+    rw [← sum_swap]
+    apply sum_congr
+    intro i _
+    rw [sum_mul]
+  rw [hr]
+  simp only [dot, sumOver, ttake1]
+  apply sum_congr
+  intro j _
+  cases hj : tb.getD j none with
+  | none =>
+    simp only [reduceCtorEq, if_false]
+    have z : (fun i => (0 : R) * x [i]) = (fun _ => (0 : R)) := funext (fun i => rzero_mul _)
+    rw [z, sum_zero, rmul_zero]
+  | some i0 =>
+    simp only [Option.some.injEq]
+    exact (sum_pick (tableOk_lt h hj) (g [j]) (fun i => x [i])).symm
+
+/-- An adjoint pair stays one when both are applied slice by slice along leading axes. -/
+theorem dot_batch1 (f f' : T R → T R) (s1 s2 : Shape)
+    (h : ∀ g x : T R, dot s1 g (f x) = dot s2 (f' g) x) (bs : Shape) (g x : T R) :
+    dot (bs ++ s1) g (tbatch1 f bs x) = dot (bs ++ s2) (tbatch1 f' bs g) x := by
+  induction bs generalizing g x with
+  | nil => exact h g x
+  | cons d ds ih =>
+    have hl : dot ((d :: ds) ++ s1) g (tbatch1 f (d :: ds) x)
+        = sum d (fun i => dot (ds ++ s1) (fun jx => g (i :: jx)) (tbatch1 f ds (fun jx => x (i :: jx)))) := by
+      simp only [dot, List.cons_append, sumOver, tbatch1]
+      rfl
+    have hr : dot ((d :: ds) ++ s2) (tbatch1 f' (d :: ds) g) x
+        = sum d (fun i => dot (ds ++ s2) (tbatch1 f' ds (fun jx => g (i :: jx))) (fun jx => x (i :: jx))) := by
+      simp only [dot, List.cons_append, sumOver, tbatch1]
+      rfl
+    rw [hl, hr]
+    apply sum_congr
+    intro i _
+    exact ih _ _
+
+def ttake (bs : Shape) (tb : List (Option Nat)) (a : T R) : T R := tbatch1 (ttake1 tb) bs a
+def tput (bs : Shape) (tb : List (Option Nat)) (g : T R) : T R := tbatch1 (tput1 tb) bs g
+
+theorem dot_take (bs : Shape) (n : Nat) (tb : List (Option Nat)) (h : tableOk n tb = true) (g x : T R) :
+    dot (bs ++ [tb.length]) g (ttake bs tb x) = dot (bs ++ [n]) (tput bs tb g) x :=
+  dot_batch1 (ttake1 tb) (tput1 tb) [tb.length] [n] (dot_take1 n tb h) bs g x
+
+theorem dot_put (bs : Shape) (n : Nat) (tb : List (Option Nat)) (h : tableOk n tb = true) (g x : T R) :
+    dot (bs ++ [n]) g (tput bs tb x) = dot (bs ++ [tb.length]) (ttake bs tb g) x := by
+  rw [dot_comm, ← dot_take bs n tb h, dot_comm]
+
 end Nfcxx.Autograd
