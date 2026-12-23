@@ -225,7 +225,7 @@ And these differ from the specification on purpose or for now:
 | `JS_DupValue` / `JS_FreeValue` (reference counts) | nothing per value; `pin` / `Ref` for what the host keeps across a run |
 | `JS_GetArrayBuffer`, `JS_GetTypedArrayBuffer`, `JS_NewArrayBufferCopy` | `buffer_bytes` (the bytes of a buffer or view, and its element size), `array_buffer` |
 | `JS_Eval(..., JS_EVAL_TYPE_MODULE)`, `JS_SetModuleLoaderFunc` | `exec_module(specifier)`, `module_loader` (source and cache name for a specifier and its referrer) |
-| `JS_ExecutePendingJob` | `exec` and `call` drain the job queue before they return; `run_jobs` |
+| `JS_ExecutePendingJob` | `exec` and `call` drain the job queue before they return; with `jobs_on_return` off only `run_jobs` does, as a host that pumps jobs once a frame expects |
 
 A host object (`State::host_object` with a `HostClass`) carries a data pointer with `trace` and `finalize` hooks; its
 properties are ordinary ones.
