@@ -5711,6 +5711,29 @@ void list_all_objects(Shared &sh) {
   text.insert(body, "  (eval (call void &\"mrbbc_list_all_objects\"))\n");
 }
 
+// --no-sym-names keeps no string for a name the program only defs: its symbol is an index. A program that can list its
+// methods (a send or a symbol of one of these names in any irep; a send by a computed name of none is refused at run time)
+// prints those symbols, so its method names keep their strings (str_sym_names).
+void keep_listed_method_names(Shared &sh, const mrb::Irep &root) {
+  static const std::set<std::string> kListing = {
+      "instance_methods", "public_instance_methods", "private_instance_methods", "protected_instance_methods",
+      "methods", "public_methods", "private_methods", "protected_methods", "singleton_methods"};
+  std::function<bool(const mrb::Irep &)> lists = [&](const mrb::Irep &irep) {
+    for (const std::string &sym : irep.syms)
+      if (kListing.count(sym) != 0) return true;
+    for (const auto &child : irep.reps)
+      if (lists(child)) return true;
+    return false;
+  };
+  if (!lists(root)) return;
+  for (const auto &entry : sh.sym_ids) {
+    const std::string &name = entry.first;
+    if (sh.defined.count(name) == 0 && sh.methods_named.count(name) == 0) continue;
+    symbol_data(sh, name);
+    sh.str_sym_names.insert(name);
+  }
+}
+
 void static_names_table(Shared &sh) {
   for (const std::string &name : sh.defined) symbol_data(sh, name);  // a def's name is a static name too
   for (const auto &named : sh.methods_named) symbol_data(sh, named.first);
@@ -6618,6 +6641,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (sh.static_mixins) forbid_dynamic_mixins(sh);
   // ObjectSpace.each_object: every object goes on the runtime's list from the start (mrbbc_list_all_objects)
   if (sh.functions.find("&\"mrbbc_each_object\"") != std::string::npos) list_all_objects(sh);
+  if (g_strip_symtab && g_no_sym_names) keep_listed_method_names(sh, module.root);
   if (!sh.sym_id_items.empty()) number_sym_ids(sh);
   if (!options.sym_map.empty()) {
     std::ofstream out(options.sym_map);
