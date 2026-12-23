@@ -100,6 +100,7 @@ inline int nfcxx_omp_class_marked(const void *type, int add)
 /* Statements that the front end puts before a construct for its clauses: `EXPR;`, scanned like the program's own code, so that
    names, templates, lambda captures and overloads mean what they do there. be/nfcxx_omp.h does not run them where they stand: it
    looks one up by its key when it lowers the clause. Keys (the text without spaces):
+     S0:ITEM S1:ITEM   the addresses of the first and the last element of an array section in a reduction
      E:EXPR            the value of an expression in a clause, (long)(EXPR); I:EXPR: of an if or final, 0 or 1
      V:ITEM            the address of an item of a list; A:ITEM: of a depend clause; C:ITEM: of a thread_local variable in copyin
      dflt: copy: asgn: dtor:ITEM   a call of the helper that does this for the item's class (nfcxx_omp_prelude)
@@ -524,7 +525,7 @@ static nfcxx_omp_op *nfcxx_omp_block_op(const char *op, a_type_ptr t, char **typ
 }
 
 /* C: a reduction declared in a block, for item: its expressions as statement expressions over two pointers, which the lowering sets. */
-static void nfcxx_omp_block_reduction(const char *op, const char *item)
+static void nfcxx_omp_block_reduction(const char *op, const char *item, const char *text)
 {
   nfcxx_omp_op *o;
   const char *name = nfcxx_omp_op_name(op);
@@ -532,7 +533,7 @@ static void nfcxx_omp_block_reduction(const char *op, const char *item)
   char *type, *types, *comb, *init, *c = nfcxx_omp_cat("0", (char *)NULL), *i = c, *oname;
   for (o = *nfcxx_omp_ops(); o != NULL && (strcmp(o->name, name) != 0 || o->scope < 0); o = o->next) ;
   if (o == NULL) return;
-  o = nfcxx_omp_block_op(name, nfcxx_omp_item_type(nfcxx_omp_hide("", nfcxx_omp_cat("&(", item, ")", (char *)NULL))), &type);
+  o = nfcxx_omp_block_op(name, nfcxx_omp_item_type(nfcxx_omp_hide("", nfcxx_omp_cat("&(", text, ")", (char *)NULL))), &type);
   if (o != NULL) {
     char *head;
     int assigns;
@@ -548,7 +549,8 @@ static void nfcxx_omp_block_reduction(const char *op, const char *item)
   (void)nfcxx_omp_hide(ikey, i);
 }
 
-static void nfcxx_omp_item(const char *clause, const char *op, const char *item)
+/* The hidden statements for an item of a clause: text is the item, or the first element of an array section. */
+static void nfcxx_omp_item_as(const char *clause, const char *op, const char *item, const char *text)
 {
   static const struct { const char *clause, *fns[4]; } needs[] = {
     { "private", { "dflt", "dtor", NULL } }, { "firstprivate", { "copy", "asgn", "dtor", NULL } }, { "lastprivate", { "dflt", "asgn", "dtor", NULL } },
@@ -558,8 +560,8 @@ static void nfcxx_omp_item(const char *clause, const char *op, const char *item)
   an_expr_node_ptr e;
   a_variable_ptr v;
   int i, k, cls;
-  if (C_mode()) { if (op != NULL) nfcxx_omp_block_reduction(op, item); return; }
-  e = nfcxx_omp_hide(nfcxx_omp_key("V:", item), nfcxx_omp_cat("__builtin_addressof(", item, ")", (char *)NULL));
+  if (C_mode()) { if (op != NULL) nfcxx_omp_block_reduction(op, item, text); return; }
+  e = nfcxx_omp_hide(nfcxx_omp_key(text == item ? "V:" : "S0:", item), nfcxx_omp_cat("__builtin_addressof(", text, ")", (char *)NULL));
   t = nfcxx_omp_item_type(e);
   if (strcmp(clause, "copyin") == 0 && (v = nfcxx_omp_item_var(e)) != NULL && v->is_thread_local)
     (void)nfcxx_omp_hide(nfcxx_omp_key("C:", item), nfcxx_omp_cat("__builtin_addressof(", item, ")", (char *)NULL));
@@ -573,7 +575,7 @@ static void nfcxx_omp_item(const char *clause, const char *op, const char *item)
         /* a class without this operation: only a clause that uses it is wrong, and firstprivate assigns only together with lastprivate */
         if (strcmp(clause, "firstprivate") == 0 && strcmp(f, "asgn") == 0) continue;
         (void)nfcxx_omp_hide(nfcxx_omp_key(nfcxx_omp_cat(f, ":", (char *)NULL), item),
-                             nfcxx_omp_cat("::__nfcxx_omp::", f, "((__typeof__(", item, ") *)0", f[0] == 'd' ? ")" : ", (void *)0)", (char *)NULL));
+                             nfcxx_omp_cat("::__nfcxx_omp::", f, "((__typeof__(", text, ") *)0", f[0] == 'd' ? ")" : ", (void *)0)", (char *)NULL));
       }
   if (op != NULL && nfcxx_omp_declared(op)) {
     const char *l = strrchr(op, ':');
@@ -587,10 +589,48 @@ static void nfcxx_omp_item(const char *clause, const char *op, const char *item)
       if (o != NULL && o->owner != NULL) scope = nfcxx_omp_cat(o->owner, "::", (char *)NULL);
     }
     (void)nfcxx_omp_hide(nfcxx_omp_key(nfcxx_omp_cat("comb:", op, ":", (char *)NULL), item),
-                         nfcxx_omp_cat(scope, "__nfcxx_omp_comb_", n, "(::__nfcxx_omp::elem(", item, "), ::__nfcxx_omp::elem(", item, "))", (char *)NULL));
+                         nfcxx_omp_cat(scope, "__nfcxx_omp_comb_", n, "(::__nfcxx_omp::elem(", text, "), ::__nfcxx_omp::elem(", text, "))", (char *)NULL));
     (void)nfcxx_omp_hide(nfcxx_omp_key(nfcxx_omp_cat("init:", op, ":", (char *)NULL), item),
-                         nfcxx_omp_cat(scope, "__nfcxx_omp_init_", n, "((void *)0, ::__nfcxx_omp::elem(", item, "))", (char *)NULL));
+                         nfcxx_omp_cat(scope, "__nfcxx_omp_init_", n, "((void *)0, ::__nfcxx_omp::elem(", text, "))", (char *)NULL));
   }
+}
+
+static void nfcxx_omp_item(const char *clause, const char *op, const char *item) { nfcxx_omp_item_as(clause, op, item, item); }
+
+/* An item with subscripts or array sections [FIRST : COUNT]: the texts of its base, its first and its last element. 0 when it has none. */
+static int nfcxx_omp_section(const char *item, char **base, char **first, char **last)
+{
+  const char *r = item, *br = nfcxx_omp_upto(r, "[", 0);
+  if (*br != '[') return 0;
+  *base = nfcxx_omp_trim(item, br);
+  *first = *last = *base;
+  while (*(br = nfcxx_omp_upto(r, "[", 0)) == '[') {
+    const char *close = nfcxx_omp_upto(br + 1, "", 0), *colon = nfcxx_omp_upto(br + 1, ":?", 0);
+    char *lo, *n;
+    if (*close != ']' || (r != item && br != r + strspn(r, " \t"))) return 0;
+    lo = nfcxx_omp_trim(br + 1, *colon == ':' ? colon : close);
+    if (lo[0] == '\0') lo = nfcxx_omp_cat("0", (char *)NULL);
+    if (*colon == ':') {
+      n = nfcxx_omp_trim(colon + 1, close);
+      if (n[0] == '\0') n = nfcxx_omp_cat("(long)(sizeof(", *first, ") / sizeof((", *first, ")[0])) - (", lo, ")", (char *)NULL);
+      n = nfcxx_omp_cat("(", lo, ") + (", n, ") - 1", (char *)NULL);
+    } else n = lo;
+    *first = nfcxx_omp_cat(*first, "[", lo, "]", (char *)NULL);
+    *last = nfcxx_omp_cat(*last, "[", n, "]", (char *)NULL);
+    r = close + 1;
+  }
+  return r[strspn(r, " \t")] == '\0';
+}
+
+/* An array section in a reduction. */
+static void nfcxx_omp_section_item(const char *clause, const char *op, const char *item)
+{
+  char *base, *first, *last;
+  if (!nfcxx_omp_section(item, &base, &first, &last)) return;
+  if (C_mode()) (void)nfcxx_omp_hide(nfcxx_omp_key("S0:", item), nfcxx_omp_cat("&(", first, ")", (char *)NULL));
+  else (void)nfcxx_omp_hide(nfcxx_omp_key("V:", base), nfcxx_omp_cat("__builtin_addressof(", base, ")", (char *)NULL));
+  (void)nfcxx_omp_hide(nfcxx_omp_key("S1:", item), nfcxx_omp_cat(C_mode() ? "&(" : "__builtin_addressof(", last, ")", (char *)NULL));
+  nfcxx_omp_item_as(clause, op, item, first);
 }
 
 /* ---- the objects of classes that a task copies without naming them ---- */
@@ -766,6 +806,7 @@ static void nfcxx_omp_clauses(const char *p, nfcxx_omp_text *line)
         const char *e = nfcxx_omp_upto(q, ",", 0);
         char *item = nfcxx_omp_trim(q, e);
         if (item[0] != '\0' && strchr(item, '[') == NULL) nfcxx_omp_item(w, op, item);
+        else if (item[0] != '\0' && op != NULL) nfcxx_omp_section_item(w, op, item);
         if (strncmp(w, "copy", 4) != 0) nfcxx_omp_privates = nfcxx_omp_cat(nfcxx_omp_privates, item, "|", (char *)NULL);
         q = e;
         if (*q != ',') break;
@@ -787,17 +828,8 @@ static void nfcxx_omp_clauses(const char *p, nfcxx_omp_text *line)
       if (!nfcxx_omp_in(nfcxx_omp_word(&k), "|in|out|inout|") || *(q = nfcxx_omp_upto(a, ":", 0)) != ':') continue;
       for (q++; q < b; q++) {
         const char *e = nfcxx_omp_upto(q, ",", 0);
-        char *item = nfcxx_omp_trim(q, e), *c, *at = nfcxx_omp_cat("", (char *)NULL);
-        const char *r = item, *br;
-        /* an array section [FIRST : COUNT] stands for its first element */
-        while (*(br = nfcxx_omp_upto(r, "[", 0)) == '[') {
-          const char *close = nfcxx_omp_upto(br + 1, "", 0), *colon = nfcxx_omp_upto(br + 1, ":?", 0);
-          char *first = nfcxx_omp_trim(br + 1, *colon == ':' ? colon : close);
-          if (*close != ']') break;
-          at = nfcxx_omp_cat(at, nfcxx_omp_trim(r, br), "[", first[0] == '\0' ? "0" : first, "]", (char *)NULL);
-          r = close + 1;
-        }
-        c = nfcxx_omp_cat(at, r, (char *)NULL);
+        char *item = nfcxx_omp_trim(q, e), *base, *c, *last;
+        if (!nfcxx_omp_section(item, &base, &c, &last)) c = item;      /* an array section stands for its first element */
         if (item[0] != '\0') (void)nfcxx_omp_hide(nfcxx_omp_key("A:", item), nfcxx_omp_cat("(void *)&(", c, ")", (char *)NULL));
         q = e;
         if (*q != ',') break;
