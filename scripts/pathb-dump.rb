@@ -6,7 +6,6 @@
 # Usage: scripts/pathb-dump.rb [--ir] [-std=c++NN | -std=cNN] [-Idir] [-Dmacro] [-Umacro] [--freestanding] file.cpp...
 # The options are those of scripts/pathb-dump (bash), which this ports to Ruby: the same options, the same front-end
 # command line, the same environment settings. Hosted by default, with the host's include directories (scripts/host-sys.rb).
-require "fileutils"
 require "open3"
 require_relative "host-sys"
 
@@ -233,20 +232,18 @@ files.each do |file|
   f = if File.exist?(file) then File.realpath(file)
       else "#{File.realpath(File.dirname(file))}/#{File.basename(file)}" rescue File.expand_path(file)
       end
-  stem = File.basename(f).sub(/\.[^.]*\z/, "")
-  # cpfe writes <stem>.ti into its working directory; remove it afterwards unless it existed before
-  ti = File.join(base, "#{stem}.ti")
-  had_ti = File.exist?(ti)
-  # -tused: instantiate the templates this file uses (C has no templates)
-  tused = lang == "c" ? [] : ["-tused"]
-  cmd = [cpfe, *posix_def, *darwin_opts, "-D__CHAR_BIT__=8", std, dialect, "--wdir", "/", *gnu_opts, *tused, *user_opts,
-         *sys_inc, *target_opts, *cuda_device_opts, *eh_tls, "--sys_include=#{base}/include", f]
-  system(env, *cmd, chdir: base)
-  unless $?.success?
-    status = $?.exitstatus || 1
-    # a signal is no exit status: say so, since the front end printed nothing
-    warn "pathb-dump: the front end crashed (signal #{$?.termsig}) on #{file}" if $?.signaled?
+  run = lambda do |used|
+    cmd = [cpfe, *posix_def, *darwin_opts, "-D__CHAR_BIT__=8", std, dialect, "--wdir", "/", *gnu_opts, *used, *user_opts,
+           *sys_inc, *target_opts, *cuda_device_opts, *eh_tls, "--sys_include=#{base}/include", f]
+    system(env, *cmd, chdir: base)
+    $?
   end
-  File.delete(ti) if !had_ti && File.exist?(ti)
+  # the templates this file uses are instantiated (C has none)
+  ran = lang == "c" ? run.call([]) : HostSys.used_templates { |used| run.call(used) }
+  unless ran.success?
+    status = ran.exitstatus || 1
+    # a signal is no exit status: say so, since the front end printed nothing
+    warn "pathb-dump: the front end crashed (signal #{ran.termsig}) on #{file}" if ran.signaled?
+  end
 end
 exit status

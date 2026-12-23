@@ -57,7 +57,9 @@ exit 0
 EOF
 cp "$bin/cc" "$bin/cxx"
 # the fake front end: echoes its environment and arguments; rejects an input that contains REJECT; a missing C-family
-# input is an error; -M prints make's header lines; FAKE_EXIT sets its status; FAKE_TI writes stem.ti in its directory
+# input is an error; -M prints make's header lines; FAKE_EXIT sets its status; FAKE_TI writes stem.ti in its directory, or
+# the file of --template_info_file, an option that only the Ruby ports pass (so it is not echoed): it must name a new file in an
+# existing directory outside the current one
 cat > "$work/fake/cpfe" <<'EOF'
 #!/bin/bash
 for a in "$@"; do
@@ -71,9 +73,17 @@ if [[ " $* " == *" -M "* ]]; then
   echo "junk.o: /fake/one.h"; echo "junk.o: rel.h"; echo "junk.o: /fake/two space.h"
   exit "${FAKE_EXIT:-0}"
 fi
-for a in "$@"; do echo "arg=$a"; done
+ti=
+for a in "$@"; do
+  case $a in
+    --template_info_file=*) ti=${a#*=}
+      case $ti in "$PWD"/*|[!/]*) echo "fake cpfe: $ti: in the base directory" ;; esac
+      { [ -d "${ti%/*}" ] && [ ! -e "$ti" ]; } || echo "fake cpfe: $ti: not a new file in a directory" ;;
+    *) echo "arg=$a" ;;
+  esac
+done
 echo '# 1 "fake.h"'; echo 'int fake_decl;'; echo '# not a marker'
-if [ -n "${FAKE_TI:-}" ]; then s=$(basename "${@: -1}"); s=${s%.*}; : > "$s.ti"; fi
+if [ -n "${FAKE_TI:-}" ]; then s=$(basename "${@: -1}"); s=${s%.*}; : > "${ti:-$s.ti}"; fi
 exit "${FAKE_EXIT:-0}"
 EOF
 chmod +x "$bin"/* "$work/fake/cpfe"
