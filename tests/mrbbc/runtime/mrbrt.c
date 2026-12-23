@@ -639,7 +639,7 @@ static MClassX *cls_x(MClass *c) {
  * MRBBC_USED_<NAME>(code) for a dispatcher whose codes the program and the runtime pass are all known. Each such dispatcher
  * refuses any other code first, so the compiler drops the cases of the codes nothing passes. */
 #if defined(MRBBC_USED_SEND0) || defined(MRBBC_USED_SEND_MORE) || defined(MRBBC_USED_SEND1_MORE) || \
-    defined(MRBBC_USED_BLK_MISC) || defined(MRBBC_USED_ITER) || defined(MRBBC_USED_CORE_MORE)
+    defined(MRBBC_USED_BLK_MISC) || defined(MRBBC_USED_ITER) || defined(MRBBC_USED_CORE_MORE) || defined(MRBBC_USED_REFLECT)
 static void builtin_dropped(const char *dispatcher, int code) __attribute__((noreturn, cold));
 static void builtin_dropped(const char *dispatcher, int code) {
   char msg[160];
@@ -652,6 +652,23 @@ static void builtin_dropped(const char *dispatcher, int code) {
   do {                                        \
     if (!macro(code)) builtin_dropped(dispatcher, code); \
   } while (0)
+
+/* BY_NAME: a builtin that only its name reaches (a send, an alias, an inject or a Symbol block of a name known at run time).
+ * The header of scripts/mrbbc-used-builtins.rb has MRBBC_USED_BY_NAME_<ID> for each: whether the program has the name as a
+ * symbol. The name of one it has not is refused, so the compiler drops the builtin's call. */
+#ifdef MRBBC_USED_BY_NAME
+#define BY_NAME_KEPT(id) MRBBC_USED_BY_NAME_##id
+static int by_name_dropped(const char *name) __attribute__((noreturn, cold));
+static int by_name_dropped(const char *name) {
+  char msg[160];
+  snprintf(msg, sizeof msg, "the builtin '%.64s' by its name is not in this build of the runtime (mrbbc-used-builtins.rb)", name);
+  mrbbc_raise("NotImplementedError", msg);
+}
+#else
+#define BY_NAME_KEPT(id) 1
+#define by_name_dropped(name) 0
+#endif
+#define BY_NAME(key, id, name) (strcmp(key, name) == 0 && (BY_NAME_KEPT(id) || by_name_dropped(name)))
 
 /* The C stack holds the helpers' pointers, and a derived pointer (an element's address) can outlive its base in a register.
  * Passing the base here keeps it live until this point, so a collection in between cannot free what the derived one reads. */
@@ -15712,7 +15729,21 @@ static int kernel_function_name(const char *key) {
   return 0;
 }
 
-static int core_public_method(MClass *c, const char *name, int own_only);
+#include "mrbbc_core_methods.inc"
+
+/* CORE_LISTS: the header of scripts/mrbbc-used-builtins.rb has MRBBC_CORE_METHODS_CUT, the table with only the names the
+ * program has as symbols. A name of the program's own (a Symbol block's, an inject's, a send's that the lowering wrote) is
+ * looked up there; only what asks by a name made at run time (respond_to?, method_defined?, instance_methods, a send of a
+ * computed name) reads the whole table, so a program without those links the cut one alone. */
+#ifdef MRBBC_CORE_METHODS_CUT
+static const char mrbbc_core_methods_cut[] = MRBBC_CORE_METHODS_CUT;
+#define CORE_LISTS_CUT mrbbc_core_methods_cut
+#else
+#define CORE_LISTS_CUT mrbbc_core_methods
+#endif
+
+static int core_class_listed(const char *lists, const MClass *c);
+static int core_public_method(const char *lists, MClass *c, const char *name, int own_only);
 void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *second, int which) {
   MDef buf;
   const char *name;
@@ -15758,7 +15789,7 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
     const MDef *d = own_only ? find_def(c->defs, name, &buf) : find_chain(c, name, NULL, &buf);
     int vis = -1;
     if (d != NULL) vis = d->id < 0 ? -1 : (int)d->visibility; /* (an undef_method entry is no method) */
-    else if (name != NULL && core_public_method(c, name, own_only)) vis = 0;
+    else if (name != NULL && core_public_method(mrbbc_core_methods, c, name, own_only)) vis = 0;
     else if (!own_only && !c->is_module && name != NULL && object_method_name(name)) vis = kernel_function_name(name) ? 1 : 0;
     if (which == MRBBC_S_METHOD_DEFINED) rc_fput(dst, bool_value(vis == 0 || vis == 2));
     else rc_fput(dst, bool_value(vis == (which == MRBBC_S_PRIVATE_METHOD_DEFINED ? 1 : which == MRBBC_S_PROTECTED_METHOD_DEFINED ? 2 : 0)));
@@ -19436,29 +19467,29 @@ int mrbbc_world_start(MV *ret) {
   return 0;
 }
 
-static int core_class_listed(const MClass *c);
 /* Whether the value has no method of the name in CRuby either, for a name the runtime does not run by name: one that the
  * lists of the value's core class (mrbbc_core_methods) and Object lack, or, for a class without a list, no builtin's name. A class is left out
  * (Module's private methods, which a send reaches, are in no list), as is a host object. */
-static int core_lacks_method(const MV *recv, const char *name) {
+static int core_lacks_method(const char *lists, const MV *recv, const char *name) {
   MClass *c;
   if (tag_of(recv) == MRBBC_CLS || tag_of(recv) == MRBBC_FOREIGN || object_method_name(name)) return 0;
   c = class_of_value(recv);
-  if (c != NULL && c != object_cls() && core_class_listed(c)) return !core_public_method(c, name, 0);
+  if (c != NULL && c != object_cls() && core_class_listed(lists, c)) return !core_public_method(lists, c, name, 0);
   return !builtin_name(name);
 }
 
 /* The call of a name that no program method of the receiver answers and no builtin the lowering runs: a top-level def
- * under public_send is private; a builtin name the value's class has is refused; anything else is mruby's NoMethodError. */
-static void send_fail(const MV *recv, const char *key, int pub) __attribute__((noreturn));
+ * under public_send is private; a builtin name the value's class has is refused; anything else is mruby's NoMethodError.
+ * lists: CORE_LISTS_CUT for a name the lowering wrote, the whole table for one made at run time. */
+static void send_fail(const MV *recv, const char *key, int pub, const char *lists) __attribute__((noreturn));
 
-static void send_fail(const MV *recv, const char *key, int pub) {
+static void send_fail(const MV *recv, const char *key, int pub, const char *lists) {
   MDef buf;
   if (pub) {
     const MDef *d = find_def(object_cls()->defs, key, &buf);
     if (d != NULL && d->visibility != 0) visibility_error(recv, key, d->visibility);
   }
-  if (builtin_name(key) && !core_lacks_method(recv, key)) {
+  if (builtin_name(key) && !core_lacks_method(lists, recv, key)) {
     char msg[256];
     snprintf(msg, sizeof msg, "send of the builtin method '%s' is not lowered yet", key);
     mrbbc_raise("NotImplementedError", msg);
@@ -19466,7 +19497,7 @@ static void send_fail(const MV *recv, const char *key, int pub) {
   no_method(key, recv);
 }
 
-void mrbbc_send_fail(const MV *recv, const char *name, int pub) { send_fail(recv, name, pub); }
+void mrbbc_send_fail(const MV *recv, const char *name, int pub) { send_fail(recv, name, pub, CORE_LISTS_CUT); }
 
 /* The arities of the builtins that exist on one class only (the lowering sends a count outside them here, see lower_send). */
 void mrbbc_arity_fail(const MV *recv, const char *name, long given) {
@@ -19682,7 +19713,7 @@ void mrbbc_alloc_splat(MV *dst, const MV *cls) {
 
 void mrbbc_send_fail_dyn(const MV *recv, const MV *name, int pub) {
   char buf[256];
-  send_fail(recv, name_cstr(name, buf, sizeof buf), pub);
+  send_fail(recv, name_cstr(name, buf, sizeof buf), pub, mrbbc_core_methods);
 }
 
 /* `obj.send` (public_send, __send__) with no name: the number of obj's own method of that name, else (none, or a private one
@@ -19692,7 +19723,7 @@ int mrbbc_find_no_name(const MV *recv, const MV *name, int pub) {
   const char *key = name_cstr(name, buf, sizeof buf);
   int id = pub ? mrbbc_find_send(recv, key, 0, 0) : mrbbc_find_any(recv, key, 0, 0);
   if (id >= 0) return id;
-  if (pub && mrbbc_find_any(recv, key, 0, 0) >= 0) send_fail(recv, key, 1);
+  if (pub && mrbbc_find_any(recv, key, 0, 0) >= 0) send_fail(recv, key, 1, mrbbc_core_methods);
   mrbbc_raise("ArgumentError", "no method name given");
 }
 
@@ -20206,7 +20237,8 @@ void mrbbc_const_get(MV *dst, const MV *mod, const MV *name) {
 /* respond_to?'s include_all while mrbbc_reflect answers it (the argument respond_to_missing? gets) */
 static MV respond_all = MRBBC_NIL_INIT;
 static int respond_all_on;
-static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) __attribute__((noinline));
+static void reflect_kind(MV *dst, const MV *recv, const MV *arg, int which) __attribute__((noinline));
+static void reflect_respond(MV *dst, const MV *recv, const MV *arg) __attribute__((noinline));
 /* class_of_value, with the common receivers' classes (a program object, and the builtin classes once made) read here */
 static inline MClass *class_of_quick(const MV *v) {
   MClass *c;
@@ -20223,6 +20255,9 @@ static inline MClass *class_of_quick(const MV *v) {
 }
 
 void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
+#ifdef MRBBC_USED_REFLECT
+  BUILTIN_USED(MRBBC_USED_REFLECT, "mrbbc_reflect", which);
+#endif
   if (which == MRBBC_R_IS_A && tag_of(arg) == MRBBC_CLS && !cls_of(arg)->is_module) {
     /* is_a?(SomeClass), the common form (x.is_a?(Array)), in a small frame: the superclass chain only, nothing allocated
      * (the receiver and the argument are the caller's registers) */
@@ -20243,7 +20278,8 @@ void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
       return;
     }
   }
-  reflect_full(dst, recv, arg, which);
+  if (which == MRBBC_R_RESPOND_TO) reflect_respond(dst, recv, arg);
+  else reflect_kind(dst, recv, arg, which);
 }
 
 /* An Array, a Hash, a Range, a Set or a Struct instance: the builtin collections that include Enumerable */
@@ -20260,13 +20296,12 @@ static int in_name_list(const char *list, const char *key) {
   return strstr(list, pat) != NULL;
 }
 
-#include "mrbbc_core_methods.inc"
+/* A line of mrbbc_core_methods (or of its cut form, lists): the class's own methods, its ancestors with a line and the
+ * methods of those it undefines. */
+typedef struct { const char *lists, *own, *up, *undef; } CoreRow;
 
-/* A line of mrbbc_core_methods: the class's own methods, its ancestors with a line and the methods of those it undefines. */
-typedef struct { const char *own, *up, *undef; } CoreRow;
-
-static int core_row_named(const char *cls, size_t len, CoreRow *row) {
-  const char *p = mrbbc_core_methods;
+static int core_row_named(const char *lists, const char *cls, size_t len, CoreRow *row) {
+  const char *p = row->lists = lists;
   while (*p != '\0') {
     const int hit = strlen(p) == len && memcmp(p, cls, len) == 0;
     row->own = p += strlen(p) + 1;
@@ -20279,17 +20314,17 @@ static int core_row_named(const char *cls, size_t len, CoreRow *row) {
 }
 
 /* The line of a core class or module; 0 for a class of the program or a core class without one. */
-static int core_row(const MClass *c, CoreRow *row) {
-  return c != NULL && c->name != NULL && core_row_named(c->name, strlen(c->name), row) &&
+static int core_row(const char *lists, const MClass *c, CoreRow *row) {
+  return c != NULL && c->name != NULL && core_row_named(lists, c->name, strlen(c->name), row) &&
          (c == object_cls() || core_class(c->name) == c);
 }
 
 /* the line of the next ancestor in up (a line's ancestors), from *at on; 0 after the last */
-static int core_up_next(const char **at, CoreRow *row) {
+static int core_up_next(const char *lists, const char **at, CoreRow *row) {
   while ((*at)[1] != '\0') {
     const char *name = *at + 1;
     *at = strchr(name, ' ');
-    if (core_row_named(name, (size_t)(*at - name), row)) return 1;
+    if (core_row_named(lists, name, (size_t)(*at - name), row)) return 1;
   }
   return 0;
 }
@@ -20298,15 +20333,15 @@ static int core_up_next(const char **at, CoreRow *row) {
 static int core_up_has(const CoreRow *row, const char *name) {
   const char *at = row->up;
   CoreRow up;
-  while (core_up_next(&at, &up))
+  while (core_up_next(row->lists, &at, &up))
     if (in_name_list(up.own, name)) return 1;
   return 0;
 }
 
 /* whether the method is one of Object's (Kernel's and BasicObject's: Object defines none itself) */
-static int core_object_method(const char *name) {
+static int core_object_method(const char *lists, const char *name) {
   CoreRow object;
-  return core_row_named("Object", 6, &object) && core_up_has(&object, name);
+  return core_row_named(lists, "Object", 6, &object) && core_up_has(&object, name);
 }
 
 /* Whether the line's class has the method: its own, or (unless own_only) an ancestor's that it does not undefine and, for
@@ -20315,25 +20350,25 @@ static int core_row_method(const CoreRow *row, const char *name, int own_only, i
   if (in_name_list(row->own, name)) return 1;
   if (object) return core_up_has(row, name);
   return !own_only && !in_name_list(row->undef, name) && core_up_has(row, name) &&
-         !(in_name_list(row->up, "Object") && core_object_method(name));
+         !(in_name_list(row->up, "Object") && core_object_method(row->lists, name));
 }
 
 /* Whether name is a public instance method of the core class that c is or inherits from, or of a core module it includes
  * (method_defined? of the class, respond_to? of a core value: CRuby's lists, mrbbc_core_methods). own_only: c itself. */
-static int core_public_method(MClass *c, const char *name, int own_only) {
+static int core_public_method(const char *lists, MClass *c, const char *name, int own_only) {
   for (; c != NULL; c = own_only ? NULL : c->super) {
     CoreRow row;
     long i;
-    if (core_row(c, &row)) return core_row_method(&row, name, own_only, c == object_cls());
+    if (core_row(lists, c, &row)) return core_row_method(&row, name, own_only, c == object_cls());
     for (i = 0; !own_only && i < cls_xr(c)->ninc; i++)
-      if (core_row(cls_xr(c)->incs[i], &row) && core_row_method(&row, name, 0, 0)) return 1;
+      if (core_row(lists, cls_xr(c)->incs[i], &row) && core_row_method(&row, name, 0, 0)) return 1;
   }
   return 0;
 }
 
-static int core_class_listed(const MClass *c) {
+static int core_class_listed(const char *lists, const MClass *c) {
   CoreRow row;
-  return core_row(c, &row);
+  return core_row(lists, c, &row);
 }
 
 /* An Array, a Hash or a String (an instance of a subclass too): whether CRuby's class has the public method and Object has
@@ -20341,12 +20376,13 @@ static int core_class_listed(const MClass *c) {
 static int core_value_method(const MV *v, const char *key) {
   MClass *c = tag_of(v) == MRBBC_ARY ? builtin_cls(BC_ARRAY) : tag_of(v) == MRBBC_HASH ? builtin_cls(BC_HASH)
             : tag_of(v) == MRBBC_STR ? builtin_cls(BC_STRING) : NULL;
-  return c != NULL && core_public_method(c, key, 0) && !core_object_method(key);
+  return c != NULL && core_public_method(mrbbc_core_methods, c, key, 0) && !core_object_method(mrbbc_core_methods, key);
 }
 
-static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
+/* is_a?, instance_of? and respond_to? of any value (which). Inlined into reflect_kind and reflect_respond, so a program
+ * without respond_to? links only the other half (and not the whole mrbbc_core_methods, which respond_to? reads). */
+static inline __attribute__((always_inline)) void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
   MDef buf;
-  CoreRow row;
   MV roots[2];
   MrbbcGCFrame frame;
   MClass *from;
@@ -20495,8 +20531,8 @@ static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
       ans = !priv || (respond_all_on && tag_of(&respond_all) != MRBBC_NIL && tag_of(&respond_all) != MRBBC_FALSE);
     }
     /* a value of a core class with a line in mrbbc_core_methods: CRuby's names for it */
-    else if (from != object_cls() && core_row(from, &row))
-      ans = core_public_method(from, key, 0);
+    else if (from != object_cls() && core_class_listed(mrbbc_core_methods, from))
+      ans = core_public_method(mrbbc_core_methods, from, key, 0);
     else if (builtin_name(key) && !plain_program_object(&roots[0]) && tag_of(&roots[0]) != MRBBC_ARY &&
              tag_of(&roots[0]) != MRBBC_HASH && tag_of(&roots[0]) != MRBBC_STR)
       mrbbc_raise("NotImplementedError", "respond_to? of a builtin method is not lowered yet");
@@ -20506,6 +20542,12 @@ static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
   rc_fput(dst, bool_value(ans));
 }
 
+static void reflect_kind(MV *dst, const MV *recv, const MV *arg, int which) {
+  reflect_full(dst, recv, arg, which == MRBBC_R_IS_A ? MRBBC_R_IS_A : MRBBC_R_INSTANCE_OF);
+}
+
+static void reflect_respond(MV *dst, const MV *recv, const MV *arg) { reflect_full(dst, recv, arg, MRBBC_R_RESPOND_TO); }
+
 /* respond_to?(name) and respond_to?(name, include_all) (n 1 or 2), of a receiver or of self: mrbbc_reflect's answer, then,
  * as CRuby's, a private or protected method of the program answers false unless include_all is truthy (the pinned mruby
  * counts them either way). */
@@ -20514,7 +20556,7 @@ void mrbbc_respond_to(MV *dst, const MV *recv, const MV *name, const MV *all, lo
   MV ans;
   respond_all = n >= 2 ? *all : bool_value(0);
   respond_all_on = 1;
-  mrbbc_reflect(&ans, recv, name, MRBBC_R_RESPOND_TO);
+  reflect_respond(&ans, recv, name);
   respond_all_on = 0;
   if (mrbbc_unwinding()) return;
   if (tag_of(&ans) == MRBBC_TRUE && (n < 2 || tag_of(all) == MRBBC_NIL || tag_of(all) == MRBBC_FALSE)) {
@@ -20580,7 +20622,7 @@ static void class_new_dyn(MV *dst, MV *argv, long argc, long kw) {
 /* The builtins of two arguments that run by their name (an alias's call; argv[0] is the receiver): respond_to?(name,
  * include_all), the accessors' two-argument forms and start_with?/end_with? of two prefixes. 0 for another name. */
 static int send2_dyn(MV *dst, MV *argv, const char *key) {
-  if (strcmp(key, "respond_to?") == 0) mrbbc_respond_to(dst, &argv[0], &argv[1], &argv[2], 2);
+  if (BY_NAME(key, RESPOND_TO, "respond_to?")) mrbbc_respond_to(dst, &argv[0], &argv[1], &argv[2], 2);
   else if (strcmp(key, "fetch") == 0) mrbbc_acc_fn(dst, &argv[0], &argv[1], 2, MRBBC_A_FETCH);
   else if (strcmp(key, "[]") == 0 || strcmp(key, "slice") == 0) mrbbc_acc_fn(dst, &argv[0], &argv[1], 2, MRBBC_A_SLICE);
   else if (strcmp(key, "start_with?") == 0 || strcmp(key, "end_with?") == 0) mrbbc_str_any(dst, argv, 3, key[0] == 's' ? 0 : 1);
@@ -20790,11 +20832,6 @@ int mrbbc_send1_dyn(MV *dst, const MV *recv, const MV *name, const MV *arg) {
       {"pop", MRBBC_S1_POP_N}};
   static const struct { const char *name; int which; } rx[] = {
       {"=~", MRBBC_RX_MATCH_OP}, {"===", MRBBC_RX_EQQ}, {"match?", MRBBC_RX_MATCH_P}, {"match", MRBBC_RX_MATCH}};
-  static const struct { const char *name; void (*fn)(MV *, const MV *, const MV *); } direct[] = {
-      {"concat", mrbbc_concat}, {"merge", mrbbc_hash_merge}, {"update", mrbbc_hash_update}, {"merge!", mrbbc_hash_merge_bang},
-      {"divmod", mrbbc_divmod}, {"first", mrbbc_ary_first}, {"last", mrbbc_ary_last}, {"split", mrbbc_str_split},
-      {"scan", mrbbc_str_scan}, {"key", mrbbc_hash_key_of}, {"<<", mrbbc_append}, {"push", mrbbc_push},
-      {"append", mrbbc_push}, {"join", mrbbc_join}};
   char buf[256];
   const char *key = name_cstr(name, buf, sizeof buf);
   size_t t;
@@ -20835,12 +20872,21 @@ int mrbbc_send1_dyn(MV *dst, const MV *recv, const MV *name, const MV *arg) {
       mrbbc_regex_send(dst, recv, arg, rx[t].which);
       goto done;
     }
-  for (t = 0; t < sizeof direct / sizeof direct[0]; t++)
-    if (strcmp(key, direct[t].name) == 0) {
-      direct[t].fn(dst, recv, arg);
-      goto done;
-    }
-  if ((strcmp(key, "include") == 0 || strcmp(key, "extend") == 0 || strcmp(key, "prepend") == 0) && !static_mixins &&
+  /* the builtins of one entry each (BY_NAME) */
+  if (BY_NAME(key, CONCAT, "concat")) mrbbc_concat(dst, recv, arg);
+  else if (BY_NAME(key, MERGE, "merge")) mrbbc_hash_merge(dst, recv, arg);
+  else if (BY_NAME(key, UPDATE, "update")) mrbbc_hash_update(dst, recv, arg);
+  else if (BY_NAME(key, MERGE_BANG, "merge!")) mrbbc_hash_merge_bang(dst, recv, arg);
+  else if (BY_NAME(key, DIVMOD, "divmod")) mrbbc_divmod(dst, recv, arg);
+  else if (BY_NAME(key, FIRST, "first")) mrbbc_ary_first(dst, recv, arg);
+  else if (BY_NAME(key, LAST, "last")) mrbbc_ary_last(dst, recv, arg);
+  else if (BY_NAME(key, SPLIT, "split")) mrbbc_str_split(dst, recv, arg);
+  else if (BY_NAME(key, SCAN, "scan")) mrbbc_str_scan(dst, recv, arg);
+  else if (BY_NAME(key, KEY, "key")) mrbbc_hash_key_of(dst, recv, arg);
+  else if (BY_NAME(key, APPEND_OP, "<<")) mrbbc_append(dst, recv, arg);
+  else if (BY_NAME(key, PUSH, "push") || BY_NAME(key, APPEND, "append")) mrbbc_push(dst, recv, arg);
+  else if (BY_NAME(key, JOIN, "join")) mrbbc_join(dst, recv, arg);
+  else if ((strcmp(key, "include") == 0 || strcmp(key, "extend") == 0 || strcmp(key, "prepend") == 0) && !static_mixins &&
       (tag_of(recv) == MRBBC_CLS || (tag_of(recv) == MRBBC_OBJ && key[0] == 'e'))) {
     /* mod.send(:include, M), send(:extend, M) and send(:prepend, M) of a name known at run time (concurrent-ruby's ReInclude) */
     MV iv[2];
@@ -20854,7 +20900,7 @@ int mrbbc_send1_dyn(MV *dst, const MV *recv, const MV *name, const MV *arg) {
   }
   else if (strcmp(key, "is_a?") == 0 || strcmp(key, "kind_of?") == 0) mrbbc_reflect(dst, recv, arg, MRBBC_R_IS_A);
   else if (strcmp(key, "instance_of?") == 0) mrbbc_reflect(dst, recv, arg, MRBBC_R_INSTANCE_OF);
-  else if (strcmp(key, "respond_to?") == 0) mrbbc_respond_to(dst, recv, arg, arg, 1);
+  else if (BY_NAME(key, RESPOND_TO, "respond_to?")) mrbbc_respond_to(dst, recv, arg, arg, 1);
   else if (strcmp(key, "key?") == 0 || strcmp(key, "has_key?") == 0 || strcmp(key, "member?") == 0) mrbbc_hash_has_key(dst, recv, arg);
   else if (strcmp(key, "start_with?") == 0 || strcmp(key, "end_with?") == 0) {
     MV argv[2];
@@ -20865,14 +20911,14 @@ int mrbbc_send1_dyn(MV *dst, const MV *recv, const MV *name, const MV *arg) {
     mrbbc_str_any(dst, argv, 2, key[0] == 's' ? 0 : 1);
     mrbbc_gc_leave(&f2);
   }
-  else if (strcmp(key, "round") == 0) mrbbc_round(dst, recv, 1, arg);
+  else if (BY_NAME(key, ROUND, "round")) mrbbc_round(dst, recv, 1, arg);
   else if (strcmp(key, "count") == 0) mrbbc_send1_more(dst, recv, arg, MRBBC_S1_COUNT);
   else if (strcmp(key, "take") == 0) mrbbc_send1_more(dst, recv, arg, MRBBC_S1_TAKE);
   else if (strcmp(key, "any?") == 0) mrbbc_send1_more(dst, recv, arg, MRBBC_S1_ANY_P);
   else if (strcmp(key, "all?") == 0) mrbbc_send1_more(dst, recv, arg, MRBBC_S1_ALL_P);
   else if (strcmp(key, "none?") == 0) mrbbc_send1_more(dst, recv, arg, MRBBC_S1_NONE_P);
-  else if (strcmp(key, "eql?") == 0 || strcmp(key, "union") == 0 || strcmp(key, "difference") == 0 ||
-           strcmp(key, "intersection") == 0) {
+  else if (BY_NAME(key, EQL_P, "eql?") || BY_NAME(key, UNION, "union") || BY_NAME(key, DIFFERENCE, "difference") ||
+           BY_NAME(key, INTERSECTION, "intersection")) {
     MV nil = nil_value();
     mrbbc_set_send(dst, roots, 1, &nil, persist_name(key));
   }
@@ -21100,11 +21146,11 @@ int mrbbc_send_zero_dyn(MV *ret, const MV *recv, const MV *name) {
     code = MRBBC_M_OBJECT_ID;
   if (code < 0) {
     /* round and floor with no argument (an alias of one: `alias r round`) */
-    if (strcmp(key, "round") == 0) {
+    if (BY_NAME(key, ROUND, "round")) {
       mrbbc_round(ret, recv, 0, recv);
       return 1;
     }
-    if (strcmp(key, "floor") == 0) {
+    if (BY_NAME(key, FLOOR, "floor")) {
       mrbbc_floor(ret, recv);
       return 1;
     }
@@ -21168,7 +21214,7 @@ static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) {
     }
     /* any other builtin of no argument, as a send of a run-time name finds it */
     if (method < 0 && argc == 1 && name != NULL && mrbbc_send_zero_dyn(ret, &argv[1], sym)) return;
-    if (method < 0 && name != NULL && core_lacks_method(&argv[1], name)) no_method(name, &argv[1]);
+    if (method < 0 && name != NULL && core_lacks_method(CORE_LISTS_CUT, &argv[1], name)) no_method(name, &argv[1]);
     if (method < 0 || argc != 1) mrbbc_raise("NotImplementedError", "this Symbol block call is not lowered yet");
     mrbbc_send0(ret, &argv[1], method);
   }
@@ -24854,7 +24900,7 @@ void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw) {
     rc_fput(dst, bool_value(0));
     return;
   }
-  if (strcmp(name, "respond_to?") == 0) {
+  if (BY_NAME(name, RESPOND_TO, "respond_to?")) {
     mrbbc_respond_to(dst, &argv[0], &argv[1], argc >= 2 ? &argv[2] : NULL, argc);
     return;
   }
@@ -36915,7 +36961,7 @@ static void core_names_push(MV *ary, MV *sym, const char *list, const CoreRow *s
     long k, seen = 0;
     snprintf(name, sizeof name, "%.*s", (int)(e - p - 1), p + 1);
     p = e;
-    if (skip != NULL && (in_name_list(skip->undef, name) || (object && core_object_method(name)))) continue;
+    if (skip != NULL && (in_name_list(skip->undef, name) || (object && core_object_method(skip->lists, name)))) continue;
     *sym = sym_value(intern_copy(name));
     for (k = 0; k < ary_of(ary)->len && !seen; k++) seen = same_value(&ary_of(ary)->items[k], sym);
     if (!seen) mrbbc_ary_push(ary, sym);
@@ -36926,7 +36972,7 @@ static void core_names_push(MV *ary, MV *sym, const char *list, const CoreRow *s
 static void core_up_push(MV *ary, MV *sym, const CoreRow *row, const CoreRow *skip, int object) {
   const char *at = row->up;
   CoreRow up;
-  while (core_up_next(&at, &up)) core_names_push(ary, sym, up.own, skip, object);
+  while (core_up_next(row->lists, &at, &up)) core_names_push(ary, sym, up.own, skip, object);
 }
 
 /* the Array's Symbols from index `from` on, in the order of their names (a part of a class's names is listed sorted) */
@@ -36951,7 +36997,7 @@ static void core_instance_methods(MV *dst, MClass *c, int inherit, int mode) {
   long from;
   mrbbc_gc_enter(&frame, roots, 2);
   instance_method_names(&roots[0], c, 0, mode);
-  if (core_row(c, &row) && core_row_named("Object", 6, &object)) {
+  if (core_row(mrbbc_core_methods, c, &row) && core_row_named(mrbbc_core_methods, "Object", 6, &object)) {
     const int below_object = !is_object && in_name_list(row.up, "Object");
     from = ary_of(&roots[0])->len;
     core_names_push(&roots[0], &roots[1], row.own, NULL, 0);
@@ -37321,7 +37367,7 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
       }
       if (cls_of(recv) == object_cls() || cls_of(recv)->name == NULL || (core_class(cls_of(recv)->name) == cls_of(recv) && cls_of(recv) != basic_cls)) {
         /* a core class: the program's methods of it, then CRuby's names (mrbbc_core_methods); its private ones are not listed */
-        if (which == MRBBC_CX_PRIVATE_INSTANCE_METHODS || !core_class_listed(cls_of(recv)))
+        if (which == MRBBC_CX_PRIVATE_INSTANCE_METHODS || !core_class_listed(mrbbc_core_methods, cls_of(recv)))
           mrbbc_raise("NotImplementedError", "the instance methods of a core class are not lowered yet");
         core_instance_methods(dst, cls_of(recv), nargs == 0 || mrbbc_truthy_ptr(&args[0]), which == MRBBC_CX_INSTANCE_METHODS ? 0 : 1);
         return;
@@ -39329,7 +39375,7 @@ static void sym_call2(MV *dst, const char *name, const MV *recv, const MV *arg) 
     mrbbc_sym(&sym, persist_name(name));
     if (mrbbc_send1_dyn(dst, recv, &sym, arg)) return;
   }
-  if (tag_of(recv) == MRBBC_OBJ || core_lacks_method(recv, name)) no_method(name, recv);
+  if (tag_of(recv) == MRBBC_OBJ || core_lacks_method(CORE_LISTS_CUT, recv, name)) no_method(name, recv);
   snprintf(msg, sizeof msg, "inject of the method %.64s is not lowered yet", name);
   mrbbc_raise("NotImplementedError", msg);
 }

@@ -8,6 +8,10 @@
 # for any other code, so the compiler drops their cases ("the builtin codes of the program" in mrbrt.c). A dispatcher
 # that the program calls with a computed code gets no macro, and keeps all of its codes.
 #
+# By the program's symbols (its symbol table's names: what a name the program wrote can be; a name it makes at run time is
+# not among them): MRBBC_USED_BY_NAME_<ID>, whether it has the name of a builtin that only a name reaches (BY_NAME in the
+# runtime's sources), and MRBBC_CORE_METHODS_CUT, mrbbc_core_methods.inc's table with only those names (CORE_LISTS).
+#
 # A runtime call whose code is not a constant must be one this script knows forwards a code the dispatcher was already
 # given (FORWARDS); any other aborts, so a new one is looked at before a build can drop a code it passes.
 
@@ -18,8 +22,12 @@ DISPATCHERS = {
   'mrbbc_send1_more' => [3, 'SEND1_MORE'],
   'mrbbc_blk_misc' => [5, 'BLK_MISC'],
   'mrbbc_iter' => [3, 'ITER'],
-  'mrbbc_core_more' => [5, 'CORE_MORE']
+  'mrbbc_core_more' => [5, 'CORE_MORE'],
+  'mrbbc_reflect' => [3, 'REFLECT']
 }.freeze
+
+# a dispatcher's other entries in the IR (the same arguments)
+ENTRIES = { 'mrbbc_reflect_u' => 'mrbbc_reflect' }.freeze
 
 # [dispatcher, the function the call is in, the code's expression]: calls that pass on a code the dispatcher (or the
 # function that called this one with it) was given, so the code is already one of the dispatcher's
@@ -32,7 +40,8 @@ FORWARDS = [
   %w[mrbbc_send1_more mrbbc_send1_more which],
   %w[mrbbc_blk_misc mrbbc_blk_misc which],
   %w[mrbbc_iter mrbbc_iter method],
-  %w[mrbbc_core_more mrbbc_core_more which]
+  %w[mrbbc_core_more mrbbc_core_more which],
+  %w[mrbbc_reflect mrbbc_reflect_u which]
 ].freeze
 
 # The argument texts of the call that starts with its open parenthesis at s[i]: split at the top-level commas (C) or
@@ -84,9 +93,11 @@ ir_for_scan.scan(/\(call \S+ &"(mrbbc_[a-z0-9_]+)" /) do
     end
     next
   end
+  at = Regexp.last_match.begin(0)
+  name = ENTRIES.fetch(name, name)
   next unless DISPATCHERS.key?(name)
 
-  args, = split_args(ir_for_scan, Regexp.last_match.begin(0), ' ')
+  args, = split_args(ir_for_scan, at, ' ')
   arg = args[DISPATCHERS[name][0] + 3] # after call, the type and the callee
   if arg =~ /\A\(const (?:int|long) (-?\d+)\)\z/
     used[name] << Regexp.last_match(1).to_i
@@ -94,16 +105,20 @@ ir_for_scan.scan(/\(call \S+ &"(mrbbc_[a-z0-9_]+)" /) do
     dynamic[name] = true
   end
 end
-DISPATCHERS.each_key do |name|
+(DISPATCHERS.keys + ENTRIES.keys).each do |name|
   abort "#{ARGV[0]}: #{name} is taken as a value" if ir.scan(/&"#{name}"/).size != ir.scan(/\(call \S+ &"#{name}" /).size
 end
 # the symbols of the program: a Symbol block (&:name) of a zero-argument builtin is mrbbc_send0 by its name (yield_symbol)
 symbols = ir.scan(/\(data "mrbbc_sym\d+" .*?\(string "(.*?)\\000"\)\)/).flatten
+# (--sym-ids: the names are one blob, each ended by a NUL)
+ir.scan(/\(data "mrbbc_symblob" .*?\(string "(.*?)"\)\)/) { |blob,| symbols.concat(blob.split('\\000')) }
 
 srcs = Dir["#{rt}/mrbrt*.c"] + Dir["#{rt}/mruby_compat/*.{h,cpp}"]
 abort "#{rt}: no runtime sources" if srcs.empty?
+by_name = Hash.new(false)
 srcs.sort.each do |path|
   text = File.read(path)
+  text.scan(/\bBY_NAME\(\w+, (\w+), "([^"]+)"\)/) { |id, n| by_name[id] ||= symbols.include?(n) }
   lines = text.lines
   func_at = [] # the top-level function each line is in
   cur = nil
@@ -188,3 +203,13 @@ time_used = ir.include?('"Time\\000"') ||
             ir.include?('"birthtime\\000"')
 puts "#define MRBBC_USED_COMPLEX #{cpx_used ? 1 : 0}"
 puts "#define MRBBC_USED_TIME #{time_used ? 1 : 0}"
+puts '#define MRBBC_USED_BY_NAME 1'
+by_name.sort.each { |id, kept| puts "#define MRBBC_USED_BY_NAME_#{id} #{kept ? 1 : 0}" }
+# mrbbc_core_methods.inc's table, each list cut down to the program's symbols (a class keeps its line and its ancestors)
+lists = File.join(rt, 'mrbbc_core_methods.inc')
+if File.exist?(lists)
+  rows = File.read(lists).scan(/^    "([^"\\ ]+)\\0"\n    "(.*?)\\0"\n    "(.*?)\\0"\n    "(.*?)\\0"$/)
+  abort "#{lists}: no lines" if rows.empty?
+  cut = ->(names) { (names.split & symbols).map { |n| "#{n} " }.join }
+  puts "#define MRBBC_CORE_METHODS_CUT #{rows.map { |cls, own, up, undefined| "\"#{cls}\\0 #{cut.(own)}\\0#{up}\\0 #{cut.(undefined)}\\0\"" }.join(' ')}"
+end
