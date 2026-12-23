@@ -2163,6 +2163,18 @@ void mrbbc_eq_fstrlit(MV *a, MV *rhs, const char *p, long n) {
   eq_lit_other(a, rhs, p, n, 1);
 }
 
+/* the String of the n bytes at p === v, for a literal of a `when`: 1 or 0, or -1 for an object, whose == could run (the caller
+ * makes the String and sends) */
+int mrbbc_case_str(const MV *v, const char *p, long n) {
+  int t;
+  if (is_str(v)) {
+    const MStr *s = str_of(v);
+    return s->len == n && (n == 0 || (s->p[0] == p[0] && (n == 1 || memcmp(s->p, p, (size_t)n) == 0)));
+  }
+  t = tag_of(v);
+  return t == MRBBC_OBJ || t == MRBBC_CPX ? -1 : 0;
+}
+
 void mrbbc_str_new_cmp(MV *dst, const char *p, long n, const MV *lhs) {
   if (is_str(lhs)) mrbbc_str_new_frozen(dst, p, n);
   else mrbbc_str_new(dst, p, n);
