@@ -194,6 +194,23 @@ std::string num(long long v) { return std::to_string(v); }
 // A label of an instruction, by its byte offset in the iseq.
 std::string lbl(std::size_t pc) { return "\"pc" + std::to_string(pc) + "\""; }
 
+// Opcode families the analysis passes test alike.
+bool is_send(int op) {
+  return op == mrb::OP_SEND || op == mrb::OP_SEND0 || op == mrb::OP_SENDB || op == mrb::OP_SSEND || op == mrb::OP_SSEND0 ||
+         op == mrb::OP_SSENDB;
+}
+bool cond_jump(int op) { return op == mrb::OP_JMPIF || op == mrb::OP_JMPNOT || op == mrb::OP_JMPNIL; }
+bool is_jump_op(int op) { return op == mrb::OP_JMP || op == mrb::OP_JMPUW || cond_jump(op); }
+// Control does not fall through to the next instruction.
+bool ends_op(int op) {
+  return op == mrb::OP_RETURN || op == mrb::OP_RETURN_BLK || op == mrb::OP_RETSELF || op == mrb::OP_RETNIL ||
+         op == mrb::OP_RETTRUE || op == mrb::OP_RETFALSE || op == mrb::OP_BREAK || op == mrb::OP_STOP;
+}
+bool arith_op(int op) { return op == mrb::OP_ADD || op == mrb::OP_SUB || op == mrb::OP_MUL || op == mrb::OP_DIV; }
+bool comparison_op(int op) {
+  return op == mrb::OP_EQ || op == mrb::OP_LT || op == mrb::OP_LE || op == mrb::OP_GT || op == mrb::OP_GE;
+}
+
 // Array arguments that do not escape (vargs_body, vargs_sites; docs/notes/mrbbc-pathb.md, "Array arguments read by
 // index"). The most items a fused literal array argument has: a callee's slot of a parameter that it indexes with a
 // register or a negative constant keeps this many.
@@ -2276,7 +2293,7 @@ std::vector<mrb::Insn> decode_lowered(const mrb::Irep &irep) {
     bool is_kernel = false;
     while (j > 0) {
       const mrb::Insn &w = insns[--j];
-      if (w.op == mrb::OP_JMP || w.op == mrb::OP_JMPUW || w.op == mrb::OP_JMPIF || w.op == mrb::OP_JMPNOT || w.op == mrb::OP_JMPNIL) break;
+      if (is_jump_op(w.op)) break;
       if (w.op == mrb::OP_EXT1 || w.op == mrb::OP_EXT2 || w.op == mrb::OP_EXT3 || w.args.empty()) continue;
       if (w.args[0] > reg) continue;
       if (w.args[0] == reg && (w.op == mrb::OP_GETCONST || w.op == mrb::OP_GETMCNST) && w.args.size() >= 2 &&
@@ -3932,7 +3949,7 @@ BlockFlow block_flow(const mrb::Irep &body, const Params &p) {
     }
     if (in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW) {
       merge(jump_target(in, s16(in.args[0])), out);
-    } else if (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL) {
+    } else if (cond_jump(in.op)) {
       merge(jump_target(in, s16(in.args[1])), out);
       merge(in.pc + in.len, out);
     } else if (in.op == mrb::OP_ENTER && p.opt > 0) {
@@ -4005,7 +4022,7 @@ bool block_param_unread(const mrb::Irep &body, const Params &p, bool call_ok) {
     }
     if (in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW) continue;  // the operand is an offset
     // the operands are registers, except the offset of a conditional jump after its register
-    const std::size_t nops = (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL) ? 1 : in.args.size();
+    const std::size_t nops = cond_jump(in.op) ? 1 : in.args.size();
     for (std::size_t i = 0; i < nops; ++i) {
       if (register_operand(in, i) && holds.count(in.args[i]) != 0) return false;
     }
@@ -4083,6 +4100,19 @@ const mrb::Irep &child_at(const mrb::Irep &irep, std::uint32_t i, std::size_t pc
 
 bool ext_prefix(const mrb::Insn &in) { return in.op == mrb::OP_EXT1 || in.op == mrb::OP_EXT2 || in.op == mrb::OP_EXT3; }
 
+// root and every irep below it: a parent before its children, a later child's subtree before an earlier child's.
+std::vector<const mrb::Irep *> irep_tree(const mrb::Irep &root) {
+  std::vector<const mrb::Irep *> all;
+  std::vector<const mrb::Irep *> todo{&root};
+  while (!todo.empty()) {
+    const mrb::Irep *irep = todo.back();
+    todo.pop_back();
+    all.push_back(irep);
+    for (const mrb::Irep &child : irep->reps) todo.push_back(&child);
+  }
+  return all;
+}
+
 // The index of the instruction before insns[i] and its EXT prefix (insns.size() when there is none).
 std::size_t before(const std::vector<mrb::Insn> &insns, std::size_t i) {
   if (i > 0 && ext_prefix(insns[i - 1])) --i;
@@ -4144,8 +4174,6 @@ std::vector<std::string> struct_names(const mrb::Irep &irep, const std::vector<m
   if (recv.op != mrb::OP_GETCONST || recv.args[0] != in.args[0] || sym_at(irep, recv.args[1], recv.pc) != "Struct") return {};
   return names;
 }
-
-bool is_jump_op(int op);
 
 // The calls on a singleton class that the lowering takes (singleton_alias_site's kind): alias_method(new, old),
 // remove_method(names) whose value is not read, class_eval or module_eval of a literal block that does not read its self
@@ -4596,8 +4624,6 @@ bool dyn_attr_site(const Shared &sh, const mrb::Irep &irep, Kind kind, const std
 
 // alias_method with two literal names (a Symbol or a String on the same lines as the call, as attr_names reads them):
 // whether R[a+1] and R[a+2] are those, and the names when they are.
-bool is_jump_op(int op);
-
 // Straight-line register writer before `before` (stops at jumps).
 std::size_t straight_writer(const std::vector<mrb::Insn> &insns, std::size_t before, unsigned reg) {
   std::size_t j = before;
@@ -4892,7 +4918,7 @@ void fitem_scan(Shared &sh, const std::vector<mrb::Insn> &insns) {
   bool set = false, arith = false;
   for (const mrb::Insn &in : insns) {
     set = set || in.op == mrb::OP_SETIDX;
-    arith = arith || in.op == mrb::OP_ADD || in.op == mrb::OP_SUB || in.op == mrb::OP_MUL || in.op == mrb::OP_DIV;
+    arith = arith || arith_op(in.op);
   }
   if ((set && arith) || g_module_mode) sh.fitems = true;  // (another module may store one)
 }
@@ -4908,7 +4934,7 @@ void fitem_map_scan(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::In
     const std::string &name = irep.syms[in.args.at(1)];
     if (name != "map" && name != "collect") continue;
     for (const mrb::Insn &b : decode_lowered(irep.reps[prev.args.at(1)])) {
-      if (b.op == mrb::OP_ADD || b.op == mrb::OP_SUB || b.op == mrb::OP_MUL || b.op == mrb::OP_DIV) sh.fitems = true;
+      if (arith_op(b.op)) sh.fitems = true;
     }
   }
 }
@@ -6151,8 +6177,7 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
   std::map<std::string, std::set<const mrb::Irep *>> senders;  // a name -> the bodies that send it
   for (const mrb::Irep *b : all) {
     for (const mrb::Insn &in : insns_of(b))
-      if (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSEND ||
-          in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB)
+      if (is_send(in.op))
         senders[sym_at(*b, in.args[1], in.pc)].insert(b);
   }
   auto taint_params = [&](const mrb::Irep *body, int bits) {
@@ -6583,10 +6608,6 @@ bool send_family(const std::string &name, SendMode &mode) {
 // mrbbc_ivar_op).
 constexpr int kIvarGet = 0, kIvarSet = 1, kIvarDefined = 2;
 
-bool is_jump_op(int op) {
-  return op == mrb::OP_JMP || op == mrb::OP_JMPUW || op == mrb::OP_JMPIF || op == mrb::OP_JMPNOT || op == mrb::OP_JMPNIL;
-}
-
 bool unknown_const_value(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx,
                          std::uint32_t reg, int depth = 0);
 
@@ -6705,8 +6726,7 @@ void const_scope_prepare(Shared &sh, const mrb::Irep &root) {
       } else if (in.op == mrb::OP_SETMCNST) {
         sh.const_defs[sym_at(irep, in.args.at(1), in.pc)].insert("?");
         sh.def_site[{&irep, in.pc}] = "?";
-      } else if (in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB ||
-                 in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0) {
+      } else if (is_send(in.op)) {
         const std::string call = sym_at(irep, in.args.at(1), in.pc);
         // a send of a name known only at run time may be an include, an extend or a prepend (`mod.send(method, module)`:
         // concurrent-ruby's ReInclude): the module facts that assume every include is seen are off
@@ -7024,9 +7044,7 @@ void static_const_prepare(Shared &sh, const mrb::Irep &root) {
   for (std::size_t q = 0; q < todo.size(); ++q) {
     const mrb::Irep *irep = todo[q];
     for (const mrb::Insn &in : decode_lowered(*irep)) {
-      if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB ||
-           in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0) &&
-          sym_at(*irep, in.args.at(1), in.pc) == "private_constant")
+      if (is_send(in.op) && sym_at(*irep, in.args.at(1), in.pc) == "private_constant")
         sh.private_constants = true;
     }
     for (const mrb::Irep &child : irep->reps) todo.push_back(&child);
@@ -7049,9 +7067,7 @@ void static_const_prepare(Shared &sh, const mrb::Irep &root) {
         const std::string name = sym_at(*irep, in.args.at(1), in.pc);
         const CRes r = const_resolve(sh, *irep, name);
         if (r.kind == CKind::Lexical || r.kind == CKind::Top) cslot_make(sh, r.def);
-      } else if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB ||
-                  in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0) &&
-                 banned.count(sym_at(*irep, in.args.at(1), in.pc)) != 0) {
+      } else if (is_send(in.op) && banned.count(sym_at(*irep, in.args.at(1), in.pc)) != 0) {
         sh.cslot_id.clear();
         std::fprintf(stderr, "static_const: off (the program calls %s)\n", sym_at(*irep, in.args.at(1), in.pc).c_str());
         return;
@@ -7242,8 +7258,7 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
   for (std::size_t q = 0; q < todo.size(); ++q) {
     const mrb::Irep *irep = todo[q];
     for (const mrb::Insn &in : decode_lowered(*irep)) {
-      const bool send = in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB ||
-                        in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0;
+      const bool send = is_send(in.op);
       if (send && banned.count(sym_at(*irep, in.args.at(1), in.pc)) != 0) {
         std::fprintf(stderr, "closed_consts: off (the program calls %s)\n", sym_at(*irep, in.args.at(1), in.pc).c_str());
         return;
@@ -7295,7 +7310,7 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
     for (const mrb::Insn &j : insns) {
       std::size_t t;
       if (j.op == mrb::OP_JMP || j.op == mrb::OP_JMPUW) t = jump_target(j, s16(j.args.at(0)));
-      else if (j.op == mrb::OP_JMPIF || j.op == mrb::OP_JMPNOT || j.op == mrb::OP_JMPNIL) t = jump_target(j, s16(j.args.at(1)));
+      else if (cond_jump(j.op)) t = jump_target(j, s16(j.args.at(1)));
       else continue;
       if (t > j.pc) spans.push_back({j.pc, t, false});
       else spans.push_back({t, j.pc, true});
@@ -7863,12 +7878,8 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
     return !has_blk && (name == "eval" || name == "instance_eval" || name == "class_eval" || name == "module_eval") &&
            sh.defined.count(name) == 0;
   };
-  std::vector<const mrb::Irep *> todo{&root};
   bool class_const = false, new_with_arg = false, alias_method_def = false, alias_method_call = false;
-  while (!todo.empty()) {
-    const mrb::Irep *irep = todo.back();
-    todo.pop_back();
-    for (std::size_t r = 0; r < irep->reps.size(); ++r) todo.push_back(&irep->reps[r]);
+  for (const mrb::Irep *irep : irep_tree(root)) {
     const std::vector<mrb::Insn> insns = decode_lowered(*irep);
     const auto lexical_scope = sh.lexical.find(irep);
     std::string vis_scope = lexical_scope == sh.lexical.end() ? std::string() : lexical_scope->second;
@@ -7877,7 +7888,7 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
     }
     bool jumps = false, hidden = false, bare_hides = false;
     for (const mrb::Insn &w : insns) {
-      jumps = jumps || w.op == mrb::OP_JMP || w.op == mrb::OP_JMPIF || w.op == mrb::OP_JMPNOT || w.op == mrb::OP_JMPNIL;
+      jumps = jumps || w.op == mrb::OP_JMP || cond_jump(w.op);
     }
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
@@ -7992,8 +8003,7 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
                 bool found_sym = false;
                 for (std::size_t j = i; j-- > 0 && i - j <= 10;) {
                   const mrb::Insn &w = insns[j];
-                  if (w.op == mrb::OP_JMP || w.op == mrb::OP_JMPIF || w.op == mrb::OP_JMPNOT || w.op == mrb::OP_JMPNIL ||
-                      w.op == mrb::OP_JMPUW) break;
+                  if (is_jump_op(w.op)) break;
                   if (w.args.empty() || w.args[0] != reg) continue;
                   if (w.op == mrb::OP_LOADSYM) {
                     sh.visibility_names.insert(sym_at(*irep, w.args[1], w.pc));
@@ -8104,14 +8114,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
       "eval",       "instance_eval", "class_eval", "module_eval", "class_exec", "module_exec", "instance_exec", "const_set",
       "remove_const", "const_missing", "refine",  "using",       "prepend",    "extend",      "remove_method", "undef_method",
       "alias_method", "singleton_class", "define_method", "define_singleton_method", "send", "__send__", "public_send"};
-  std::vector<const mrb::Irep *> all;
-  std::vector<const mrb::Irep *> todo{&root};
-  while (!todo.empty()) {
-    const mrb::Irep *irep = todo.back();
-    todo.pop_back();
-    all.push_back(irep);
-    for (std::size_t r = 0; r < irep->reps.size(); ++r) todo.push_back(&irep->reps[r]);
-  }
+  const std::vector<const mrb::Irep *> all = irep_tree(root);
   // require, require_relative and autoload are no-ops of the lowered program (mrbbc_require: every source it runs is compiled in),
   // so only Kernel's load (a self call of a program that defines no load) may bring in code that is not compiled in
   // (MRBBC_CLOSED_REQUIRES: the build is a list of sources, every file a require names among them; a single script's require
@@ -8126,9 +8129,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
         if ((in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) &&
             loads.count(sym_at(*irep, in.args[1], in.pc)) != 0 && sh.defined.count("load") == 0)
           g_loads_code = true;
-      } else if ((in.op == mrb::OP_SSEND || in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB ||
-                  in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) &&
-                 loads.count(sym_at(*irep, in.args[1], in.pc)) != 0) {
+      } else if (is_send(in.op) && loads.count(sym_at(*irep, in.args[1], in.pc)) != 0) {
         g_loads_code = true;
       }
     }
@@ -8156,8 +8157,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
     const std::string scope = scope_of(irep);
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
-      if (in.op == mrb::OP_SSEND || in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB ||
-          in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) {
+      if (is_send(in.op)) {
         const std::string name = sym_at(*irep, in.args[1], in.pc);
         static const std::set<std::string> visibility = {"private", "protected", "public", "module_function",
                                                          "private_class_method", "public_class_method"};
@@ -8195,8 +8195,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
           const unsigned sup = in.args[0] + 1;
           for (std::size_t j = i; j-- > 0 && i - j <= 6 && !chain;) {
             const mrb::Insn &w = insns[j];
-            if (w.op == mrb::OP_JMP || w.op == mrb::OP_JMPIF || w.op == mrb::OP_JMPNOT || w.op == mrb::OP_JMPNIL ||
-                w.op == mrb::OP_JMPUW) break;
+            if (is_jump_op(w.op)) break;
             if (w.args.empty() || w.args[0] != sup) continue;
             if (w.op == mrb::OP_LOADNIL) sd.kind = 0;
             else if (w.op == mrb::OP_GETCONST) {
@@ -8207,8 +8206,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
               bool ok = false;
               for (std::size_t q = j; q-- > 0 && j - q <= 8;) {
                 const mrb::Insn &u = insns[q];
-                if (u.op == mrb::OP_JMP || u.op == mrb::OP_JMPIF || u.op == mrb::OP_JMPNOT || u.op == mrb::OP_JMPNIL ||
-                    u.op == mrb::OP_JMPUW) break;
+                if (is_jump_op(u.op)) break;
                 if (u.args.empty() || u.args[0] != sup) continue;
                 if (u.op == mrb::OP_GETMCNST) {
                   path = sym_at(*irep, u.args[1], u.pc) + "::" + path;
@@ -9725,7 +9723,7 @@ const Shared::InlCallee *inline_callee(Shared &sh, int m) {
     }
     if (in.op == mrb::OP_JMP) {
       if (pcs.count(jump_target(in, s16(in.args.at(0)))) == 0) return refute();
-    } else if (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL) {
+    } else if (cond_jump(in.op)) {
       if (pcs.count(jump_target(in, s16(in.args.at(1)))) == 0) return refute();
     }
   }
@@ -12246,15 +12244,10 @@ void call_facts_prepare(const Shared &sh, const mrb::Irep &root) {
       sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || sh.defined.count("method_missing") != 0 ||
       sh.native_names.count("method_missing") != 0)
     return;
-  std::vector<const mrb::Irep *> todo{&root};
-  while (!todo.empty()) {
-    const mrb::Irep *irep = todo.back();
-    todo.pop_back();
-    for (std::size_t r = 0; r < irep->reps.size(); ++r) todo.push_back(&irep->reps[r]);
+  for (const mrb::Irep *irep : irep_tree(root)) {
     for (const mrb::Insn &in : decode_lowered(*irep)) {
       if (in.op == mrb::OP_SDEF) return;
-      const bool send = in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB ||
-                        in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB;
+      const bool send = is_send(in.op);
       if (send && in.args.at(1) < irep->syms.size()) {
         const std::string name = sym_at(*irep, in.args.at(1), in.pc);
         if (name == "include" || name == "prepend" || name == "extend") return;
@@ -13401,9 +13394,7 @@ const FltBlk &flt_blk(Shared &sh, const mrb::Irep &body) {
   }
   if (f.kind >= 0) {
     const std::vector<mrb::Insn> insns = decode_lowered(body);
-    auto arith = [](const mrb::Insn &m) {
-      return m.op == mrb::OP_ADD || m.op == mrb::OP_SUB || m.op == mrb::OP_MUL || m.op == mrb::OP_DIV;
-    };
+    auto arith = [](const mrb::Insn &m) { return arith_op(m.op); };
     std::set<std::uint32_t> locals;  // the locals an operator's result is moved into right after it
     for (std::size_t i = 1; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
@@ -13564,8 +13555,7 @@ bool pvf_ret(Shared &sh, const mrb::Irep &body) {
     const std::vector<mrb::Insn> insns = decode_lowered(body);
     for (std::size_t i = 1; i + 1 < insns.size() && !ok; ++i) {
       const mrb::Insn &in = insns[i], &p = insns[i - 1], &r = insns[i + 1];
-      ok = (p.op == mrb::OP_ADD || p.op == mrb::OP_SUB || p.op == mrb::OP_MUL || p.op == mrb::OP_DIV) &&
-           p.args.at(0) == in.args.at(0) && r.op == mrb::OP_RETURN && r.args.at(0) == in.args.at(0) &&
+      ok = arith_op(p.op) && p.args.at(0) == in.args.at(0) && r.op == mrb::OP_RETURN && r.args.at(0) == in.args.at(0) &&
            !pvf_frame(sh, body, in).empty();
     }
   }
@@ -13930,9 +13920,7 @@ bool rom_consts_stable(Shared &sh) {
     const mrb::Irep *irep = todo.back();
     todo.pop_back();
     for (const mrb::Insn &in : decode_lowered(*irep)) {
-      if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB ||
-           in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0) &&
-          banned.count(sym_at(*irep, in.args.at(1), in.pc)) != 0)
+      if (is_send(in.op) && banned.count(sym_at(*irep, in.args.at(1), in.pc)) != 0)
         ok = false;
     }
     for (const mrb::Irep &child : irep->reps) todo.push_back(&child);
@@ -14364,15 +14352,12 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
     } else if (in.op == mrb::OP_RANGE_INC || in.op == mrb::OP_RANGE_EXC) {
       if (!ty_num(kind_of(f, a)) || !ty_num(kind_of(f, a + 1))) forget_captured();
       f[a] = kTyRng;
-    } else if (in.op == mrb::OP_NOP || in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW || in.op == mrb::OP_JMPIF ||
-               in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL || in.op == mrb::OP_SETIV || in.op == mrb::OP_SETGV ||
+    } else if (in.op == mrb::OP_NOP || is_jump_op(in.op) || in.op == mrb::OP_SETIV || in.op == mrb::OP_SETGV ||
                in.op == mrb::OP_SETUPVAR) {
-    } else if (in.op == mrb::OP_ADD || in.op == mrb::OP_SUB || in.op == mrb::OP_MUL || in.op == mrb::OP_DIV ||
-               in.op == mrb::OP_EQ || in.op == mrb::OP_LT || in.op == mrb::OP_LE || in.op == mrb::OP_GT ||
-               in.op == mrb::OP_GE) {
+    } else if (arith_op(in.op) || comparison_op(in.op)) {
       const int A = kind_of(f, a), B = kind_of(f, a + 1);
       if (!ty_num(A) || !ty_num(B)) forget_captured();
-      const bool math = in.op == mrb::OP_ADD || in.op == mrb::OP_SUB || in.op == mrb::OP_MUL || in.op == mrb::OP_DIV;
+      const bool math = arith_op(in.op);
       const int r = stays_small(i, A, B) ? kTySmall : math ? arith(A, B) : kTyNone;
       if (r != kTyNone) f[a] = r;
       else f.erase(a);
@@ -14401,8 +14386,7 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
       forget_captured();
       forget_from(a);
       f[a] = g_new_exact ? ty_inst_x(id) : ty_inst(id);
-    } else if (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSEND ||
-               in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB || in.op == mrb::OP_GETIDX || in.op == mrb::OP_SETIDX) {
+    } else if (is_send(in.op) || in.op == mrb::OP_GETIDX || in.op == mrb::OP_SETIDX) {
       const bool has_blk = in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB;
       const bool self_send = in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB;
       const int recv_k = self_send ? (g_self_fact.count(&irep) ? g_self_fact.at(&irep) : static_cast<int>(kTyNone))
@@ -14453,9 +14437,7 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
     } else if (in.op == mrb::OP_GETCV || in.op == mrb::OP_GETSV) {
       forget_captured();
       f.erase(a);
-    } else if (in.op == mrb::OP_RETURN || in.op == mrb::OP_RETURN_BLK || in.op == mrb::OP_RETSELF ||
-               in.op == mrb::OP_RETNIL || in.op == mrb::OP_RETTRUE || in.op == mrb::OP_RETFALSE ||
-               in.op == mrb::OP_BREAK || in.op == mrb::OP_STOP) {
+    } else if (ends_op(in.op)) {
       ends = true;
     } else if (in.op == mrb::OP_ENTER && seed != nullptr && i == 0) {
       f = *seed;
@@ -14470,7 +14452,7 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
       merge(in.pc, jump_target(in, s16(in.args.at(0))), f);
       continue;
     }
-    if (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL) {
+    if (cond_jump(in.op)) {
       merge(in.pc, jump_target(in, s16(in.args.at(1))), f);
     }
     if (i + 1 < n) merge(in.pc, insns[i + 1].pc, f);
@@ -14511,14 +14493,7 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
                                           "STDOUT", "STDERR"};
   for (const auto &kv : kCoreSuper) non_val_consts.insert(kv.first);
 
-  std::vector<const mrb::Irep *> all;
-  std::vector<const mrb::Irep *> todo{&root};
-  while (!todo.empty()) {
-    const mrb::Irep *irep = todo.back();
-    todo.pop_back();
-    all.push_back(irep);
-    for (std::size_t r = 0; r < irep->reps.size(); ++r) todo.push_back(&irep->reps[r]);
-  }
+  const std::vector<const mrb::Irep *> all = irep_tree(root);
 
   for (const mrb::Irep *irep : all) {
     const auto mn = sh.method_names.find(irep);
@@ -14530,9 +14505,7 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
         if (in.args.at(1) < irep->syms.size()) non_val_consts.insert(sym_at(*irep, in.args.at(1), in.pc));
       } else if (in.op == mrb::OP_SETIV && in.args.at(1) < irep->syms.size()) {
         if (g_self_fact.count(irep) == 0) blacklisted_ivars.insert(sym_at(*irep, in.args.at(1), in.pc));
-      } else if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSEND ||
-                  in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) &&
-                 in.args.at(1) < irep->syms.size()) {
+      } else if (is_send(in.op) && in.args.at(1) < irep->syms.size()) {
         const std::string sname = sym_at(*irep, in.args.at(1), in.pc);
         if (sname == "instance_variable_set" || sname == "instance_variable_get" || sname == "remove_instance_variable")
           ivar_safe = false;
@@ -14772,10 +14745,6 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
     g_unique_ret_fact = std::move(next_unique_ret);
     g_class_ret_fact = std::move(next_class_ret);
   }
-}
-
-bool comparison_op(int op) {
-  return op == mrb::OP_EQ || op == mrb::OP_LT || op == mrb::OP_LE || op == mrb::OP_GT || op == mrb::OP_GE;
 }
 
 // Multiple values returned without an array: a method body whose every return gives a new literal array of the same n
@@ -15047,10 +15016,6 @@ bool ver_no_complex(const Shared &sh) {
 VerLoops ver_loops(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::Insn> &insns) {
   VerLoops out;
   if (!g_ver_loops || !word_layout() || !irep.catches.empty() || insns.empty()) return out;
-  auto ends_op = [](int op) {
-    return op == mrb::OP_RETURN || op == mrb::OP_RETURN_BLK || op == mrb::OP_RETSELF || op == mrb::OP_RETNIL ||
-           op == mrb::OP_RETTRUE || op == mrb::OP_RETFALSE || op == mrb::OP_BREAK || op == mrb::OP_STOP;
-  };
   if (!ends_op(insns.back().op)) return out;
   const bool no_complex = ver_no_complex(sh);
   const std::size_t n0 = insns.size();
@@ -15408,7 +15373,7 @@ bool g_ver_regions = true;
 // jump's register.
 std::vector<std::uint32_t> ver_reads(const mrb::Insn &in) {
   if (in.op == mrb::OP_MOVE) return {in.args.at(1)};
-  if (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL) return {in.args.at(0)};
+  if (cond_jump(in.op)) return {in.args.at(0)};
   return ver_operands(in);
 }
 
@@ -15492,7 +15457,6 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
   auto target_of = [](const mrb::Insn &in) {
     return jump_target(in, s16(in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW ? in.args.at(0) : in.args.at(1)));
   };
-  auto cond_jump = [](int op) { return op == mrb::OP_JMPIF || op == mrb::OP_JMPNOT || op == mrb::OP_JMPNIL; };
   ++vp.tried;
   const std::size_t hpc = insns[p].pc, last_pc = insns[e].pc;
   const bool tail = insns[e].op != mrb::OP_JMP && insns[e].op != mrb::OP_JMPUW;
@@ -15753,14 +15717,9 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
 // the versioned loops' (see above).
 VerLoops ver_regions(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::Insn> &insns, VerLoops out) {
   if (!g_ver_regions || !word_layout() || !irep.catches.empty() || insns.empty()) return out;
-  auto ends_op = [](int op) {
-    return op == mrb::OP_RETURN || op == mrb::OP_RETURN_BLK || op == mrb::OP_RETSELF || op == mrb::OP_RETNIL ||
-           op == mrb::OP_RETTRUE || op == mrb::OP_RETFALSE || op == mrb::OP_BREAK || op == mrb::OP_STOP;
-  };
   auto target_of = [](const mrb::Insn &in) {
     return jump_target(in, s16(in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW ? in.args.at(0) : in.args.at(1)));
   };
-  auto cond_jump = [](int op) { return op == mrb::OP_JMPIF || op == mrb::OP_JMPNOT || op == mrb::OP_JMPNIL; };
   VerPlan vp(irep);
   while (vp.n0 < insns.size() && insns[vp.n0].pc < irep.iseq.size()) ++vp.n0;
   const std::size_t n0 = vp.n0;
@@ -15892,9 +15851,7 @@ bool flt_ret(Shared &sh, const mrb::Irep &body) {
   if (ok) {
     const std::vector<mrb::Insn> insns = decode_lowered(body);
     const std::set<std::size_t> landing = landing_pcs(body, insns);
-    auto arith = [](const mrb::Insn &m) {
-      return m.op == mrb::OP_ADD || m.op == mrb::OP_SUB || m.op == mrb::OP_MUL || m.op == mrb::OP_DIV;
-    };
+    auto arith = [](const mrb::Insn &m) { return arith_op(m.op); };
     std::set<std::uint32_t> locals;  // the locals an operator's result is moved into right after it
     for (std::size_t i = 1; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
@@ -16034,9 +15991,7 @@ bool flt_catch_use(const mrb::Insn &in, D def, U use) {
 // call asks, and the return gives what it got); a RETURN of a local that such a call's value is moved into; and, in a body
 // with a catch table (flt_ret_catches_ok), those and flt_ret's own outside every protected region.
 bool flt_ret_wide(Shared &sh, const mrb::Irep &body, const std::vector<mrb::Insn> &insns, const std::set<std::size_t> &landing) {
-  auto arith = [](const mrb::Insn &m) {
-    return m.op == mrb::OP_ADD || m.op == mrb::OP_SUB || m.op == mrb::OP_MUL || m.op == mrb::OP_DIV;
-  };
+  auto arith = [](const mrb::Insn &m) { return arith_op(m.op); };
   auto fcall = [&](const mrb::Insn &m) {
     if (m.op != mrb::OP_SEND && m.op != mrb::OP_SSEND && m.op != mrb::OP_SEND0 && m.op != mrb::OP_SSEND0) return false;
     if (m.args.at(1) >= body.syms.size()) return false;
@@ -16126,18 +16081,13 @@ bool vrest_reflective(const std::string &name) {
   return names.count(name) != 0;
 }
 
-bool vrest_send_op(int op) {
-  return op == mrb::OP_SEND || op == mrb::OP_SEND0 || op == mrb::OP_SENDB || op == mrb::OP_SSEND || op == mrb::OP_SSEND0 ||
-         op == mrb::OP_SSENDB;
-}
-
 // Whether irep, or a block below it (nested), may read or write register r of the method, or names a reflective call.
 bool vrest_tree_clean(const mrb::Irep &irep, unsigned r, bool nested) {
   for (const mrb::Insn &in : decode_lowered(irep)) {
     // a block's upvar of the register (at any level, to be safe), or a zsuper in a block (ARGARY reads the parameters)
     if (nested && (in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) && in.args.at(1) == r) return false;
     if (nested && in.op == mrb::OP_ARGARY) return false;
-    if (vrest_send_op(in.op) && vrest_reflective(sym_at(irep, in.args.at(1), in.pc))) return false;
+    if (is_send(in.op) && vrest_reflective(sym_at(irep, in.args.at(1), in.pc))) return false;
   }
   for (const mrb::Irep &child : irep.reps) {
     if (!vrest_tree_clean(child, r, true)) return false;
@@ -16324,8 +16274,7 @@ VrestPlan vrest_plan(Shared &sh, const mrb::Irep &irep, Kind kind, const Params 
   for (std::size_t i = 0; i < insns.size(); ++i) {
     const mrb::Insn &in = insns[i];
     if (in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW) targets.insert(jump_target(in, s16(in.args.at(0))));
-    if (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL)
-      targets.insert(jump_target(in, s16(in.args.at(1))));
+    if (cond_jump(in.op)) targets.insert(jump_target(in, s16(in.args.at(1))));
     if (i >= 1 && static_cast<long>(i) <= p.opt + 1) targets.insert(in.pc);
   }
   auto builtin = [&](const std::string &name) {
@@ -16498,8 +16447,7 @@ void vargs_pass_check(const std::vector<mrb::Insn> &insns,
   bool back = false;
   for (const mrb::Insn &in : insns) {
     if (in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW) back = back || jump_target(in, s16(in.args.at(0))) <= in.pc;
-    if (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL)
-      back = back || jump_target(in, s16(in.args.at(1))) <= in.pc;
+    if (cond_jump(in.op)) back = back || jump_target(in, s16(in.args.at(1))) <= in.pc;
   }
   std::map<unsigned, std::size_t> site, count;
   for (const auto &e : passes) {
@@ -16573,9 +16521,7 @@ const VargsBody &vargs_body(Shared &sh, const mrb::Irep &body) {
   for (std::size_t i = 1; i < insns.size() && !ok.empty(); ++i) {
     const mrb::Insn &in = insns[i];
     if (ext_prefix(in)) continue;
-    if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSEND ||
-         in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) &&
-        reads_locals.count(sym_at(body, in.args.at(1), in.pc)) != 0)
+    if (is_send(in.op) && reads_locals.count(sym_at(body, in.args.at(1), in.pc)) != 0)
       return vb;
     const RegUse u = reg_use(in);
     if (u.all) return vb;
@@ -16661,10 +16607,6 @@ std::set<std::size_t> clo_reuse_sites(const Shared &sh, const mrb::Irep &irep, c
   };
   upvars(irep);
   const std::set<std::size_t> landing = landing_pcs(irep, insns);
-  auto is_send = [](const mrb::Insn &m) {
-    return m.op == mrb::OP_SEND || m.op == mrb::OP_SEND0 || m.op == mrb::OP_SENDB || m.op == mrb::OP_SSEND ||
-           m.op == mrb::OP_SSEND0 || m.op == mrb::OP_SSENDB;
-  };
   // the receiver use of a MOVE t L at insns[i]
   auto query_at = [&](std::size_t i, unsigned t) {
     for (std::size_t k = i + 1; k < insns.size() && k <= i + 17; ++k) {
@@ -16687,7 +16629,7 @@ std::set<std::size_t> clo_reuse_sites(const Shared &sh, const mrb::Irep &irep, c
   for (std::size_t i = 0; i < insns.size(); ++i) {
     const mrb::Insn &in = insns[i];
     if (ext_prefix(in)) continue;
-    if (is_send(in) && in.args.size() >= 2 && reads_locals.count(sym_at(irep, in.args[1], in.pc)) != 0) return out;
+    if (is_send(in.op) && in.args.size() >= 2 && reads_locals.count(sym_at(irep, in.args[1], in.pc)) != 0) return out;
     const RegUse u = reg_use(in);
     if (u.all) return out;
     for (unsigned r : u.use) {
@@ -16770,8 +16712,7 @@ VargsSites vargs_sites(Shared &sh, const mrb::Irep &irep, const std::vector<mrb:
           break;
         }
         const RegUse u = reg_use(m);
-        const bool jumps = m.op == mrb::OP_JMP || m.op == mrb::OP_JMPIF || m.op == mrb::OP_JMPNOT ||
-                           m.op == mrb::OP_JMPNIL || m.op == mrb::OP_JMPUW;
+        const bool jumps = is_jump_op(m.op);
         if (u.all || jumps || m.args.empty() || m.args[0] == r ||
             std::find(u.use.begin(), u.use.end(), r) != u.use.end() ||
             std::find(u.def.begin(), u.def.end(), r) != u.def.end())
@@ -17483,8 +17424,7 @@ EscFlow esc_flow(const Shared &sh, const mrb::Irep &irep, std::uint64_t params) 
         s[x[0]] = f.in[i][0];
       } else if (f.call[i].guarded || f.call[i].fresh) {
         s[x[0]] = f.bit[i] >= 0 ? std::uint64_t{1} << f.bit[i] : 0;  // the registers after it keep what they may hold
-      } else if (in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB || in.op == mrb::OP_SUPER || in.op == mrb::OP_SEND ||
-                 in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0) {
+      } else if (is_send(in.op) || in.op == mrb::OP_SUPER) {
         s[x[0]] = 0;
       } else if (in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV) {
         s[x[0]] = 0;
@@ -17659,8 +17599,7 @@ struct FretFold {
   unsigned fall(std::size_t j, const EscPlan *esc) const {
     if (!on || j == 0 || j >= insns.size() || landing.count(insns[j].pc) == 0) return 0;
     const int op = insns[j - 1].op;
-    if (is_jump_op(op) || op == mrb::OP_RETURN || op == mrb::OP_RETURN_BLK || op == mrb::OP_RETSELF || op == mrb::OP_RETNIL ||
-        op == mrb::OP_RETTRUE || op == mrb::OP_RETFALSE || op == mrb::OP_BREAK || op == mrb::OP_STOP || ext_prefix(insns[j - 1]))
+    if (is_jump_op(op) || ends_op(op) || ext_prefix(insns[j - 1]))
       return 0;
     return ret(j, esc);
   }
@@ -18150,11 +18089,8 @@ void stk_prepare(Shared &sh, const mrb::Irep &root) {
                                              "instance_eval", "instance_exec", "class_eval", "class_exec", "module_eval",
                                              "module_exec", "ObjectSpace", "each_object", "count_objects", "_id2ref"};
   bool blind = false;
-  std::function<void(const mrb::Irep &)> scan = [&](const mrb::Irep &r) {
-    for (const std::string &s : r.syms) blind = blind || sees.count(s) != 0;
-    for (const mrb::Irep &k : r.reps) scan(k);
-  };
-  scan(root);
+  for (const mrb::Irep *r : irep_tree(root))
+    for (const std::string &s : r->syms) blind = blind || sees.count(s) != 0;
   if (blind) return;
   std::set<const mrb::Irep *> bodies;
   for (const mrb::Irep *b : sh.methods) {
@@ -18466,11 +18402,8 @@ bool sret_late_ok(const EscFlow &f, std::size_t i, const std::vector<unsigned> &
 
 void sret_more(Shared &sh, const std::set<const mrb::Irep *> &bodies, const mrb::Irep &root) {
   bool prot = false;
-  std::function<void(const mrb::Irep &)> scan = [&](const mrb::Irep &r) {
-    for (const std::string &sym : r.syms) prot = prot || sym == "protected";
-    for (const mrb::Irep &k : r.reps) scan(k);
-  };
-  scan(root);
+  for (const mrb::Irep *r : irep_tree(root))
+    for (const std::string &sym : r->syms) prot = prot || sym == "protected";
   std::map<const mrb::Irep *, EscFlow> flows;
   for (const mrb::Irep *b : bodies) {
     const auto e = sh.esc.find(b);
@@ -18709,7 +18642,7 @@ const PblkBody &pblk_body(Shared &sh, const mrb::Irep &body) {
       continue;
     }
     if (st.may.empty()) continue;
-    if (in.op == mrb::OP_MOVE || in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL) continue;
+    if (in.op == mrb::OP_MOVE || cond_jump(in.op)) continue;
     if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && in.ext == 0 && sym_at(body, x[1], in.pc) == "call" &&
         st.must.count(x[0]) != 0) {
       const unsigned n = in.op == mrb::OP_SEND ? (x[2] & 0x0f) : 0, k = in.op == mrb::OP_SEND ? (x[2] >> 4) : 0;
@@ -19008,7 +18941,7 @@ const std::vector<std::pair<std::size_t, std::size_t>> &spec_loops(Shared &sh, c
   for (const mrb::Insn &in : decode_lowered(irep)) {
     std::size_t t = SIZE_MAX;
     if (in.op == mrb::OP_JMP) t = jump_target(in, s16(in.args.at(0)));
-    if (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL) t = jump_target(in, s16(in.args.at(1)));
+    if (cond_jump(in.op)) t = jump_target(in, s16(in.args.at(1)));
     if (t <= in.pc) out.emplace_back(t, in.pc);
   }
   return sh.spec.loops[&irep] = std::move(out);
@@ -19070,7 +19003,7 @@ bool spec_useful(Shared &sh, const mrb::Irep &body, const std::vector<int> &tys)
   for (std::size_t i = 0; i < insns.size(); ++i) {
     const mrb::Insn &in = insns[i];
     std::vector<std::uint32_t> regs;
-    if (in.op == mrb::OP_ADD || in.op == mrb::OP_SUB || in.op == mrb::OP_MUL || in.op == mrb::OP_DIV || comparison_op(in.op)) {
+    if (arith_op(in.op) || comparison_op(in.op)) {
       regs = {in.args.at(0), in.args.at(0) + 1};
     } else if (in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI) {
       regs = {in.args.at(0)};
@@ -19195,8 +19128,7 @@ bool spec_farg_param(const mrb::Irep &body, unsigned i) {
 bool spec_farg_pure(const mrb::Irep &body, unsigned i) {
   const std::vector<mrb::Insn> insns = decode_lowered(body);
   auto opr = [](int op) {
-    return op == mrb::OP_ADD || op == mrb::OP_SUB || op == mrb::OP_MUL || op == mrb::OP_DIV || op == mrb::OP_LT ||
-           op == mrb::OP_LE || op == mrb::OP_GT || op == mrb::OP_GE;
+    return arith_op(op) || op == mrb::OP_LT || op == mrb::OP_LE || op == mrb::OP_GT || op == mrb::OP_GE;
   };
   for (std::size_t j = 0; j < insns.size(); ++j) {
     const mrb::Insn &in = insns[j];
@@ -19215,8 +19147,8 @@ bool spec_farg_pure(const mrb::Irep &body, unsigned i) {
         ok = true;
         break;
       }
-      if (v.all || reg_in(v.use, t) || reg_in(v.def, t) || nx.op == mrb::OP_JMP || nx.op == mrb::OP_JMPIF ||
-          nx.op == mrb::OP_JMPNOT || nx.op == mrb::OP_JMPNIL || nx.op == mrb::OP_RETURN)
+      if (v.all || reg_in(v.use, t) || reg_in(v.def, t) || nx.op == mrb::OP_JMP || cond_jump(nx.op) ||
+          nx.op == mrb::OP_RETURN)
         return false;
     }
     if (!ok) return false;
@@ -25682,11 +25614,6 @@ bool calls_by_name(const std::string &call) {
   static const std::set<std::string> names = {"send", "__send__", "public_send", "method", "public_method", "singleton_method",
                                               "instance_method", "public_instance_method", "alias_method"};
   return names.count(call) != 0;
-}
-
-bool is_send(int op) {
-  return op == mrb::OP_SEND || op == mrb::OP_SEND0 || op == mrb::OP_SENDB || op == mrb::OP_SSEND || op == mrb::OP_SSEND0 ||
-         op == mrb::OP_SSENDB;
 }
 
 // Whether insns[k] sets R[a] without reading it (the value R[a] had is dead there).
