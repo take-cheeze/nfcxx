@@ -432,3 +432,31 @@ Tests: `tests/mrustc/run-cache.sh` (an edit of one function, of a callee, of a s
 `tests/mrustc/run-asm-cache.sh`, which builds every fixture with no cache, with every entry restored and with half of
 them removed, and compares the programs' output (40 programs, 1,482 restored functions).
 
+### After a first build, and the cache helper
+
+`tests/mrustc/compare-speed.py` edits the source right after the first build, and showed two things an edit a minute
+later does not:
+
+- A first build uses the compiled SSA helper, which has no hooks, and left the entries to the background run of the
+  Ruby helper (`warm_ssa_cache`), which takes over a second at low priority: the first edit restored nothing.
+  `scripts/pathb-asm-store.rb` now writes the entries from the compiled helper's own assembly while the build links,
+  and takes the functions it stored out of the background run's copy of the IR, so that run converts only the
+  functions a next build will lower (16 of 55 here) and is done sooner.
+- A build that misses asked the cache helper four times (lookup, probe, store, link-store), each a Ruby start of 17 to
+  35 ms. The driver now starts one helper for the build (`mrustc-cache.rb --session`, as the session does) and sends
+  it the requests; `NFCXX_CACHE_ONESHOT=1` keeps a process per request. Seven edits: 456 to 545 ms against 556 to 703.
+
+`compare-speed.py --session --optimized`, medians, first edit (the host's speed moved between the runs, so the ratio to
+rustc is the comparison):
+
+| | rustc | Relax | nfcxx | nfcxx session |
+| --- | --- | --- | --- | --- |
+| before, ms | 169 | 112 | 675 | 389 |
+| after, ms | 206 | 127 | 533 | 469 |
+| after, times rustc | 1 | 0.6 | 2.6 (was 4.0) | 2.3 (was 2.3) |
+
+A session edit, from a trace: the frontend 83 ms, the backend worker 225 ms (the translator about 80, the SSA step
+about 145 with 17 of QBE), `as` 7 ms, the link 74 ms, and about 50 ms of the driver's own commands. Turning the
+collector off in either Ruby step does not help (the time goes to page faults instead; measured both standalone and in
+the session's forked worker).
+

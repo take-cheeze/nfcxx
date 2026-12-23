@@ -232,4 +232,21 @@ if NFCXX_PATHB_SSA_BUILD_BACKEND=mrbbc "$driver" --cache=objects --cache-log=cac
   [[ $(./program) == "$(./reference)" ]]
   ! grep -q '^mrustc-asm-emit' cache.log || { cat cache.log; exit 1; }
 fi
+# The first edit after a first build restores too, whichever helper built the SSA: the compiled one has no hooks, so
+# the driver stores the entries from its assembly (scripts/pathb-asm-store.rb) while the build links.
+asm_source 1 5 lit 2
+"$driver" --cache=fresh main.rs -o program
+for _ in $(seq 100); do
+  ls fresh/mrustc/asm/*/ok >/dev/null 2>&1 && break
+  sleep 0.1
+done
+asm_source 1 6 lit 2
+"$driver" main.rs -o reference
+: >cache.log
+"$driver" --cache=fresh --cache-log=cache.log main.rs -o program
+[[ $(./program) == "$(./reference)" ]]
+grep -Eq '^mrustc-asm-emit restored=[1-9]' cache.log || { cat cache.log; exit 1; }
+# one helper process serves a build's cache requests; a process per request gives the same keys
+NFCXX_CACHE_ONESHOT=1 "$driver" --cache=fresh --cache-log=cache.log main.rs -o program
+grep -q '^mrustc hit ' cache.log || { cat cache.log; exit 1; }
 echo "mrustc cache checks passed"

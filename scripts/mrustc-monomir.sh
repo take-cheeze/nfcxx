@@ -16,6 +16,7 @@
 #   MRUSTC_STD=<dir>  directory with the standard library objects (default build/mrustc/src/output-1.90.0)
 #   MRUSTC_NFCC_KEEP=1  keep the intermediate files, for debugging
 #   NFCXX_NO_ASM_CACHE=1  with a cache: lower every function, restore none from its kept assembly
+#   NFCXX_CACHE_ONESHOT=1  with a cache: a helper process per request, not one for the build
 #   MRUSTC_MONOMIR_OWN=1  translate every function of the dump (static), so none comes from the gcc-built std
 # The edition defaults to 2021 (pass --edition to override it; mrustc's own default is 2015).
 set -euo pipefail
@@ -59,16 +60,30 @@ link_cc=$(command -v cc || true)
 link_out=""
 link_ld=${NFCXX_LD:-}
 
+# The cache helper's requests go to one process: the session's (descriptor 6), or this build's own, started at the
+# first request. A build that misses asks four times (lookup, probe, store, link-store), and each was a Ruby start.
+# (bash 3.2 has no coproc, and NFCXX_CACHE_ONESHOT=1 keeps a process per request.)
+cache_in=6 cache_out=6 cache_proc=${NFCXX_MRUSTC_CACHE_SESSION:-}
+cache_start() {
+  cache_proc=none
+  [ -z "${NFCXX_CACHE_ONESHOT:-}" ] && [ "${BASH_VERSINFO[0]}" -ge 4 ] || return 0
+  eval 'coproc NFCXX_CACHE_HELPER { exec ruby --disable-gems scripts/mrustc-cache.rb --session; }' || return 0
+  # (numbered copies: a coproc's own descriptors are closed in subshells)
+  exec 4<&"${NFCXX_CACHE_HELPER[0]}" 5>&"${NFCXX_CACHE_HELPER[1]}" || return 0
+  cache_in=4 cache_out=5 cache_proc=own
+}
+
 cache_request() {
-  if [ -z "${NFCXX_MRUSTC_CACHE_SESSION:-}" ]; then
+  [ -n "$cache_proc" ] || cache_start
+  if [ "$cache_proc" = none ]; then
     NFCXX_LINK_OUT=$link_out NFCXX_LD=$link_ld NFCXX_LINK_CC=$link_cc \
       ruby --disable-gems scripts/mrustc-cache.rb "$@"
     return
   fi
   # NUL framing preserves spaces, newlines and empty flag values.
   local result
-  printf '%s\0' "$#" "${NFCXX_CACHE_LOG:-}" "${MRUSTC_AS:-}" "${MRUSTC_PARTIAL_LD:-}" "$link_out" "$link_ld" "$link_cc" "$@" >&6 || return 1
-  IFS= read -r result <&6 || return 1
+  printf '%s\0' "$#" "${NFCXX_CACHE_LOG:-}" "${MRUSTC_AS:-}" "${MRUSTC_PARTIAL_LD:-}" "$link_out" "$link_ld" "$link_cc" "$@" >&"$cache_out" || return 1
+  IFS= read -r result <&"$cache_in" || return 1
   if [ "$1" = probe ]; then
     [ "$result" = hit ]
   elif [ -n "$result" ]; then
@@ -95,6 +110,7 @@ if [ -n "${NFCXX_CACHE:-}" ]; then
   fi
   cache_args=("$cache" "$tmp" "$src" "$mrustc" "$std" "$(command -v as)" "${extra[@]}")
   link_out=$out
+  [ -n "$cache_proc" ] || cache_start   # (here, not in the substitution's subshell)
   cache_state=$(cache_request lookup "${cache_args[@]}") || cache_state=""
   link_out=""
   [ "$cache_state" != hit_linked ] || exit 0
@@ -126,8 +142,15 @@ warm_ssa_cache() {
   dir=$(mktemp -d) || return 0
   cp "$tmp/prog.ir" "$dir/prog.ir" || { rm -rf "$dir"; return 0; }
   # (the assembly cache's keys go with the IR, so the warm run stores the entries too)
+  [ ! -f "$tmp/asm-keys" ] || cp "$tmp/prog.s" "$dir/first.s" || { rm -rf "$dir"; return 0; }
   ( unset NFCXX_CACHE_LOG NFCXX_ASM_CACHE
-    if [ -f "$tmp/asm-keys" ] && cp "$tmp/asm-keys" "$dir/asm-keys"; then export NFCXX_ASM_CACHE="$dir"; fi
+    [ "$cache_proc" != own ] || exec 4<&- 5>&-   # (the cache helper ends when the build does, not when this does)
+    if [ -f "$tmp/asm-keys" ] && cp "$tmp/asm-keys" "$dir/asm-keys"; then
+      # The entries from the helper's own assembly first: that takes a moment, the run below a second.
+      # (and the run then converts only the functions without an entry; if nothing was stored, it stores)
+      ruby --disable-gems "$root/scripts/pathb-asm-store.rb" "$dir" "$dir/first.s" "$dir/prog.ir" ||
+        export NFCXX_ASM_CACHE="$dir"
+    fi
     nice "${ssa[@]}" "${entry[@]}" "$root/scripts/pathb-ssa-build" "$@" -o "$dir/prog.s" "$dir/prog.ir"
     rm -rf "$dir" ) </dev/null >/dev/null 2>&1 &
 }

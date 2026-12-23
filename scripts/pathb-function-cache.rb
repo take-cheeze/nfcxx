@@ -320,23 +320,7 @@ class PathbAsmCache
   # The module's own assembly (QBE's) and its tail (the weak marks and helpers): the entries of the lowered functions
   # are written, and the text to append for the restored ones is the result.
   def finish(qbe_asm, tail, helper)
-    functions = {}
-    data = {}
-    floats = {}
-    qbe_asm.split("\n\n").each do |block|
-      if block.match?(%r{^/\* end function \S+ \*/\z})
-        # (the label, not the comment's name: QBE escapes a `$` in the label only)
-        m = block.match(/^([^\s":]+):$/)
-        functions[m[1]] = block if m
-      elsif block.end_with?("/* end data */")
-        block.scan(/^"?([^\s":]+)"?:$/) { |label,| data[label] = block }
-      elsif (m = block.match(/^(\.Lfp\d+):$/))
-        floats[m[1]] = block.sub(%r{\A/\* floating point constants \*/\n}, "")
-      end
-    end
-    weak = tail.scan(/^\.weak (\S+)$/).flatten.to_h { |n| [n, true] }
-    tail_labels = tail.scan(/^([A-Za-z_.$][\w.$]*):$/).flatten.to_h { |n| [n, true] }
-    store(functions, data, floats, weak, tail_labels)
+    functions, data, weak, tail_labels = cut(qbe_asm, tail)
     out = +""
     seen = data.dup
     need_check = false
@@ -365,7 +349,45 @@ class PathbAsmCache
     out
   end
 
+  # The entries of a whole assembly file that another program wrote (the compiled helper, which has no hooks):
+  # scripts/pathb-asm-store.rb. The module's tail starts at the stack note, QBE's last line.
+  def store_file(asm)
+    at = asm.index("\n.section .note.GNU-stack")
+    return false unless at && !restored?
+
+    at = asm.index("\n", at + 1) || asm.size
+    cut(asm[0...at], asm[at..] || "")
+    true
+  end
+
+  # The names (the IR's) of the lowered functions that have an entry now.
+  def stored_names
+    @lowered.select { |sym| File.file?(File.join(@dir, @keys[sym])) }.map { |sym| @names[sym] }
+  end
+
   private
+
+  # QBE's assembly cut into its definitions, and the lowered functions stored.
+  def cut(qbe_asm, tail)
+    functions = {}
+    data = {}
+    floats = {}
+    qbe_asm.split("\n\n").each do |block|
+      if block.match?(%r{^/\* end function \S+ \*/\z})
+        # (the label, not the comment's name: QBE escapes a `$` in the label only)
+        m = block.match(/^([^\s":]+):$/)
+        functions[m[1]] = block if m
+      elsif block.end_with?("/* end data */")
+        block.scan(/^"?([^\s":]+)"?:$/) { |label,| data[label] = block }
+      elsif (m = block.match(/^(\.Lfp\d+):$/))
+        floats[m[1]] = block.sub(%r{\A/\* floating point constants \*/\n}, "")
+      end
+    end
+    weak = tail.scan(/^\.weak (\S+)$/).flatten.to_h { |n| [n, true] }
+    tail_labels = tail.scan(/^([A-Za-z_.$][\w.$]*):$/).flatten.to_h { |n| [n, true] }
+    store(functions, data, floats, weak, tail_labels)
+    [functions, data, weak, tail_labels]
+  end
 
   def store(functions, data, floats, weak, tail_labels)
     @stored = 0
