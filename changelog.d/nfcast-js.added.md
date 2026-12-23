@@ -6,4 +6,4 @@
   matcher of its own), Promise, typed arrays and DataView, Map / Set / Symbol / Reflect / JSON, a host API for natives, host
   objects, buffers and pinned values. Not yet: modules, Proxy, BigInt, Date, weak collections, direct `eval` over local
   scope, the rarer early errors. `tests/nfcast-js/run.sh` compares 19 programs with Node.js 22 and checks the host API (also
-  32-bit and under the sanitizers); `tests/nfcast-js/test262.py` scores it on test262: 31,977 of 54,110 files (59.1%).
+  32-bit and under the sanitizers); `tests/nfcast-js/test262.py` scores it on test262: 32,097 of 54,110 files (59.3%).

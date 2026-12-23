@@ -57,6 +57,24 @@ struct Lexer {
   char at(std::size_t k) const { return k < src.size() ? src[k] : '\0'; }
   static bool id_start(unsigned char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 0x80; }
   static bool id_part(unsigned char c) { return id_start(c) || (c >= '0' && c <= '9'); }
+  // The code point of the UTF-8 sequence at K (LEN: its bytes); 0 for a broken one.
+  std::uint32_t cp_at(std::size_t k, int& len) const {
+    unsigned char c = src[k];
+    len = c < 0x80 ? 1 : (c & 0xe0) == 0xc0 ? 2 : (c & 0xf0) == 0xe0 ? 3 : (c & 0xf8) == 0xf0 ? 4 : 1;
+    if (len == 1 || k + len > src.size()) return c < 0x80 ? c : 0;
+    std::uint32_t cp = c & (len == 2 ? 0x1f : len == 3 ? 0x0f : 0x07);
+    for (int q = 1; q < len; q++) cp = (cp << 6) | (static_cast<unsigned char>(src[k + q]) & 0x3f);
+    return cp;
+  }
+  static bool is_space_cp(std::uint32_t c) { return c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff; }
+  static bool is_line_cp(std::uint32_t c) { return c == 0x2028 || c == 0x2029; }
+  // A non-ASCII byte at K starts a character of an identifier (not white space, a line terminator or U+180E).
+  bool id_cp(std::size_t k) const {
+    if (static_cast<unsigned char>(src[k]) < 0x80) return true;
+    int len;
+    std::uint32_t c = cp_at(k, len);
+    return !is_space_cp(c) && !is_line_cp(c) && c != 0x180e;
+  }
   static int hexv(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
 
   bool regex_allowed() const {
@@ -262,30 +280,35 @@ struct Lexer {
         line++, nl = true, i++;
         continue;
       }
-      if (c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f') {
+      if (c == ' ' || c == '\t' || c == '\v' || c == '\f') {
         i++;
         continue;
       }
-      if (c == 0xef && static_cast<unsigned char>(at(i + 1)) == 0xbb && static_cast<unsigned char>(at(i + 2)) == 0xbf) {  // a BOM
-        i += 3;
+      if (c == '\r') {
+        if (at(i + 1) != '\n') line++;
+        nl = true, i++;
         continue;
       }
-      if (c == 0xc2 && static_cast<unsigned char>(at(i + 1)) == 0xa0) {  // a no-break space
-        i += 2;
-        continue;
-      }
-      if (c == 0xe3 && static_cast<unsigned char>(at(i + 1)) == 0x80 && static_cast<unsigned char>(at(i + 2)) == 0x80) {  // U+3000
-        i += 3;
-        continue;
+      if (c >= 0x80) {  // Unicode white space and line terminators
+        int len;
+        std::uint32_t cp = cp_at(i, len);
+        if (is_space_cp(cp) || is_line_cp(cp)) {
+          if (is_line_cp(cp)) line++, nl = true;
+          i += len;
+          continue;
+        }
+        if (cp == 0x180e || cp == 0) return fail("Invalid or unexpected token");
       }
       if ((c == '/' && at(i + 1) == '/') || (c == '<' && src.compare(i, 4, "<!--") == 0) || (c == '-' && src.compare(i, 3, "-->") == 0 && (nl || toks.empty()))) {
-        while (i < src.size() && src[i] != '\n' && src[i] != '\r') i++;  // Annex B: <!-- and a line-leading --> start comments too
+        // Annex B: <!-- and a line-leading --> start comments too. The comment ends at any line terminator.
+        while (i < src.size() && src[i] != '\n' && src[i] != '\r' && !(static_cast<unsigned char>(src[i]) == 0xe2 && src.compare(i, 2, "\xe2\x80") == 0 && (static_cast<unsigned char>(at(i + 2)) | 1) == 0xa9)) i++;
         continue;
       }
       if (c == '/' && at(i + 1) == '*') {
         i += 2;
         while (i < src.size() && !(src[i] == '*' && at(i + 1) == '/')) {
-          if (src[i] == '\n') line++, nl = true;
+          if (src[i] == '\n' || src[i] == '\r' || (static_cast<unsigned char>(src[i]) == 0xe2 && src.compare(i, 2, "\xe2\x80") == 0 && (static_cast<unsigned char>(at(i + 2)) | 1) == 0xa9)) nl = true;
+          if (src[i] == '\n') line++;
           i++;
         }
         if (i >= src.size()) return fail("Unterminated comment");
@@ -306,13 +329,20 @@ struct Lexer {
       } else if (id_start(c) || c == '\\' || (c == '#' && id_start(static_cast<unsigned char>(at(i + 1))))) {
         t.t = TK_ID;
         if (c == '#') t.text.push_back(src[i++]);
-        while (i < src.size() && (id_part(static_cast<unsigned char>(src[i])) || src[i] == '\\')) {
+        while (i < src.size() && ((id_part(static_cast<unsigned char>(src[i])) && id_cp(i)) || src[i] == '\\')) {
           if (src[i] == '\\') {
             if (at(i + 1) != 'u') return fail("Invalid Unicode escape sequence");
             i++;
             std::u16string one;
             escape(one);
             if (!err.empty()) return;
+            {
+              char16_t ch = one.empty() ? 0 : one[0];
+              bool first = t.text.empty() || t.text == "#";
+              bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || ch == '$' || (!first && ch >= '0' && ch <= '9') ||
+                        (ch >= 0x80 && !is_space_cp(ch) && !is_line_cp(ch) && ch != 0x180e && ch != 0xd7 && ch != 0xf7);
+              if (!ok) return fail("Invalid Unicode escape sequence in an identifier");
+            }
             t.text += utf16_to_utf8(one);
             t.escaped = true;
             continue;
@@ -399,7 +429,8 @@ struct Lexer {
         std::size_t b = i;
         bool in_class = false;
         for (;;) {
-          if (i >= src.size() || src[i] == '\n') return fail("Unterminated regular expression");
+          if (i >= src.size() || src[i] == '\n' || src[i] == '\r' || (static_cast<unsigned char>(src[i]) == 0xe2 && src.compare(i, 2, "\xe2\x80") == 0 && (static_cast<unsigned char>(at(i + 2)) | 1) == 0xa9))
+            return fail("Unterminated regular expression");
           if (src[i] == '\\') {
             i += 2;
             continue;
@@ -411,7 +442,7 @@ struct Lexer {
         }
         t.str = utf8_to_utf16(src.substr(b, i - b));
         i++;
-        while (i < src.size() && id_part(static_cast<unsigned char>(src[i]))) t.text.push_back(src[i++]);
+        while (i < src.size() && id_part(static_cast<unsigned char>(src[i])) && id_cp(i)) t.text.push_back(src[i++]);
       } else {
         t.t = TK_PUNCT;
         for (const char* p : puncts) {
