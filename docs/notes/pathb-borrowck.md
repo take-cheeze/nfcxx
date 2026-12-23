@@ -183,6 +183,27 @@ or `write`). Without it (no summary, or an `external` argument) such a reborrow 
 no loan is made, the pointer keeps the provenance it has, and reborrows through it are plain too.
 Nothing is assumed about it there; the function is only checked less.
 
+### Reborrows with several parents
+
+A pointer assigned on several paths may hold one of several loans.
+`(reborrow (ptr int) "A" exclusive (parents "*%0" "*%1") %3)` lists them. Each listed loan gets a child of its
+own, named `A<*%0` and `A<*%1`, and where the reborrow is evaluated, only the children of the loans the pointer
+may hold at that point are made. After `r = s; a = &mut r.x; r = t; b = &mut r.x`, `a` and `b` are loans of
+different places. The list only has to be useful, not complete: a loan the pointer holds that is not listed, or that
+the range does not fit, leaves the pointer as it is for that source, with no loan made. A listed name that is
+no loan is ignored. A reborrow that lists itself, directly or through others (`r = &mut *r` in a loop), or that has
+more than 16 parents, makes no loan, and a reborrow through it has its parents instead. The children have no
+`loan-end` of their own, so their ends come from last-use inference. A reborrow that names one such loan as
+its parent has several parents too.
+
+The loans one pointer may hold are alternatives: an access through it does not conflict with the others, nor
+with their ancestors (`r = if c { &mut s.x } else { &mut s.x }` makes two loans of one place, and `*r` uses one of them).
+This is sound because of the check where a loan is made: if both could be live on one path, making the second
+was a conflict there. The access still conflicts with every loan the pointer does not hold.
+`tests/pathb-borrow/summaries/reborrow_parents_*.ir` are the cases.
+
+### Two-phase reborrows
+
 A reborrow may also be `two-phase` ("Two-phase loans"): shared until its first use, exclusive from there. It is
 the implicit reborrow of a method receiver or call argument that is itself a `&mut`, and a result that
 borrows from the call keeps it live.

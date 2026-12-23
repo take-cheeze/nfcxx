@@ -1694,8 +1694,17 @@ def next_loan_id
     $loans_made[id] = true
     return id
   end
+  if $borrow_dst && $reborrow_defs.key?($borrow_dst)
+    $reborrow_defs[$borrow_dst] += 1
+    return "#{loan_name($borrow_dst)}.#{$reborrow_defs[$borrow_dst]}"
+  end
   $loan_n += 1
   "L#{$loan_n}"
+end
+
+# --borrow: the name of the loans that the borrows assigned to a reference local or parameter make.
+def loan_name(n)
+  n.sub("var", "V").sub("arg", "A")
 end
 
 # --borrow: `&(*r).f` and `&mut (*r).f`, a borrow through the reference R (fields and enum variants
@@ -1703,12 +1712,14 @@ end
 # place that is a child of the loan R holds (pathb-borrowck.md, "Parent/child reborrows"), so two
 # `&mut s.x` through one `&mut S` conflict as in rustc (E0499), where a plain address would carry only
 # R's own loan. PARENT is known when R is a reference parameter that is never assigned (its
-# argument region, "*%N") or a local whose one assignment is a borrow (mir_reborrow_parents). A
+# argument region, "*%N") or a local whose one assignment is a borrow (mir_reborrow_parents). For any other
+# reference local or parameter the form lists the loans it may hold (reborrow_parent_set). A
 # shared reborrow through a `&T` cannot conflict with anything the `&T` allows, and stays a plain
 # address, as does any borrow through another reference. A two-phase receiver's is two-phase.
 def reborrow_loan(expr, p, ty, types, stmts, regi)
   parent = $reborrow_parents[p[:root]]
-  return nil unless parent
+  several = parent ? nil : reborrow_parent_set(p[:root])
+  return nil unless parent || (several && !several.empty?)
   mutable = expr.start_with?("&mut ") || expr.start_with?("&move ")
   return nil if !mutable && !ty.match?(/\A&(mut|move)\s/)
   kind = !mutable ? 'shared' : $borrow_dst && $two_phase[$borrow_dst] == expr ? 'two-phase' : 'exclusive'
@@ -1740,8 +1751,9 @@ def reborrow_loan(expr, p, ty, types, stmts, regi)
   src = off == 0 ? "%#{r}" : "(offset %#{r} #{off})"
   r2 = regi; regi += 1
   plain = "(let %#{r2} (ptr #{pt}) #{src})"
-  stmts << "(let %#{r2} (ptr #{pt}) (reborrow (ptr #{pt}) \"#{next_loan_id}\" #{kind} \"#{parent}\" #{src}))"
-  $reborrow_sites << [stmts.last, parent, plain]
+  names = parent ? parent.inspect : "(parents #{several.map(&:inspect).join(' ')})"
+  stmts << "(let %#{r2} (ptr #{pt}) (reborrow (ptr #{pt}) \"#{next_loan_id}\" #{kind} #{names} #{src}))"
+  $reborrow_sites << [stmts.last, parent, plain] if parent
   ["%#{r2}", regi]
 end
 
@@ -1817,6 +1829,49 @@ def mir_reborrow_parents(blocks, params, param_reg, locals, types)
     parents[n] = "V#{num}"
   end
   parents
+end
+
+# --borrow: the assignments of the reference locals and parameters, name => [right-hand side...], and
+# in $reborrow_defs the names that more than one loan may reach, name => 0 (a count of the borrows made
+# so far, next_loan_id). Slice and str references are left out.
+def mir_reference_defs(blocks, params, locals, types)
+  defs = {}
+  (params.each_with_index.map { |t, i| ["arg#{i}", t] } + locals.to_a).each do |n, t|
+    defs[n] = [] if t.strip.start_with?("&") && !MonomirStd.fat_elem(t, types)
+  end
+  blocks.each_value do |text|
+    text.scan(/^\s*(ASSIGN|CALL) ((?:var|arg)\d+) = ([^\n]*)/) do |op, n, rhs|
+      defs[n] << [op, rhs.strip.sub(/;\z/, "")] if defs.key?(n)
+    end
+  end
+  $reborrow_defs = {}
+  defs.each_key { |n| $reborrow_defs[n] = 0 unless $reborrow_parents.key?(n) }
+  defs
+end
+
+# --borrow: the loans that the reference N may hold, for a reborrow through it (the checker's `parents`):
+# a parameter's region, the loan of each borrow assigned to it, those of a reference copied to it, and
+# those of the reference arguments of a call whose result it is. The checker takes the one the pointer
+# holds where the reborrow is made, and a loan left out here (a reference loaded from memory) only
+# leaves that reborrow a plain address.
+def reborrow_parent_set(n, seen = [])
+  return [$reborrow_parents[n]] if $reborrow_parents.key?(n)
+  return [] if seen.include?(n) || !$reference_defs.key?(n)
+  out = []
+  out << "*%#{$param_reg[n[3..-1].to_i]}" if n.start_with?("arg") && $param_reg[n[3..-1].to_i]
+  borrows = 0
+  $reference_defs[n].each do |op, rhs|
+    if op == "CALL"
+      args = rhs[/\((.*)\) goto/, 1] || ""
+      args.scan(/\b(?:var|arg)\d+\b/).uniq.each { |a| out.concat(reborrow_parent_set(a, seen + [n])) }
+    elsif rhs.start_with?("&")
+      borrows += 1
+      out << "#{loan_name(n)}.#{borrows}"
+    elsif (m = rhs.match(/\A=((?:var|arg)\d+)\z/))
+      out.concat(reborrow_parent_set(m[1], seen + [n]))
+    end
+  end
+  out.uniq
 end
 
 # --borrow: a reborrow whose parent local turned out to hold no loan (its borrow stayed a plain
@@ -5002,6 +5057,9 @@ functions.each do |fn|
   $two_phase = $borrow ? mir_two_phase_locals(blocks, name, exclusive) : {}
   $reborrow_parents = $borrow ? mir_reborrow_parents(blocks, params, param_reg, locals, types) : {}
   $reborrow_sites = []
+  $param_reg = param_reg
+  $reborrow_defs = {}
+  $reference_defs = $borrow ? mir_reference_defs(blocks, params, locals, types) : {}
   # --borrow: the drop flags the checker can follow, by number: stored only as constants and read only by `DROP x IF dfN`.
   simple_flags = {}
   if $borrow

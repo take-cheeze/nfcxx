@@ -2022,6 +2022,7 @@ class LocalLifetime
       end
     end
     f.each { |x| mentions.call(x) }
+    @multi_reborrows = {} # ID => [kind, parents, offset, type], see reborrow_children
     scan = lambda do |x|
       @symbols[x.name] = true if x.is_a?(IRSym) && x.sig == '$'
       return unless x.is_a?(Array)
@@ -2104,10 +2105,14 @@ class LocalLifetime
         end
       end
       if bh(x) == 'reborrow'
-        raise BadIR, 'reborrow form' unless x.length == 6 && bh(x[1]) == 'ptr' && x[2].is_a?(IRStr) && x[4].is_a?(IRStr) && %w[shared exclusive two-phase].include?(x[3])
+        several = bh(x[4]) == 'parents' && x[4].length > 1 && x[4].drop(1).all? { |p| p.is_a?(IRStr) }
+        raise BadIR, 'reborrow form' unless x.length == 6 && bh(x[1]) == 'ptr' && x[2].is_a?(IRStr) && (x[4].is_a?(IRStr) || several) && %w[shared exclusive two-phase].include?(x[3])
         id = bname(x[2])
-        raise BadIR, "duplicate loan #{id}" if @loans.key?(id)
-        @loans[id] = [nil, x[3], bname(x[4]), expression_offset(x[5]), unconst(x[1][1]), unconst(x[1][1])]
+        raise BadIR, "duplicate loan #{id}" if @loans.key?(id) || @multi_reborrows.key?(id)
+        if several
+          @multi_reborrows[id] = [x[3], x[4].drop(1).map { |p| bname(p) }, expression_offset(x[5]), unconst(x[1][1])]
+        end
+        @loans[id] = [nil, x[3], bname(x[4]), expression_offset(x[5]), unconst(x[1][1]), unconst(x[1][1])] unless several
       end
       x.each { |y| scan.call(y) }
     end
@@ -2203,6 +2208,15 @@ class LocalLifetime
     # has no such region (no summary, or an external argument), the reborrow is the plain address it would otherwise
     # be: the pointer keeps the provenance it has, and no loan is made. So are the reborrows through it.
     @plain_reborrows = {}
+    # A reborrow whose one parent has several alternatives has several itself.
+    loop do
+      more = @loans.select { |_id, loan| loan[2] && @multi_reborrows.key?(loan[2]) }.keys
+      break if more.empty?
+      more.each do |id|
+        loan = @loans.delete(id)
+        @multi_reborrows[id] = [loan[1], [loan[2]], loan[3], loan[4]]
+      end
+    end
     loop do
       plain = @loans.select { |id, loan| loan[2] && !@loans.key?(loan[2]) && (loan[2].start_with?('*%') || @plain_reborrows[loan[2]]) }.keys
       break if plain.empty?
@@ -2213,6 +2227,8 @@ class LocalLifetime
     end
     @ancestors = {}
     @loans.each_key { |id| resolve_loan(id, []) }
+    @reborrow_children = {} # reborrow with several parents => {parent loan => the child loan made of it}
+    @multi_reborrows.each_key { |id| reborrow_children(id, []) }
     @loans.each_value do |loan|
       raise BadIR, "loan refers to unknown slot #{loan[0]}" unless @slots[loan[0]]
     end
@@ -2635,6 +2651,73 @@ class LocalLifetime
   def held_parent(root)
     @held_regions.each { |(r, _o), name| return r if name == root }
     nil
+  end
+
+  # (reborrow T "ID" KIND (parents "A" "B" ...) ADDR): the pointer ADDR may hold any of the listed loans (a reference
+  # assigned on several paths). Each gives the reborrow a loan of its own, ID<A and ID<B, a child of that parent, and
+  # the one made at run of the analysis is that of the loan the pointer holds there. Returns the loans a reborrow through
+  # ID has as parents: these children. A listed name that is no loan is left out (its borrow is a plain address), and so
+  # is one the range does not fit. A reborrow that reaches itself (r = &mut *r in a loop), or has too many parents, makes
+  # no loan: it is the plain address, and what is reborrowed through it has its parents.
+  REBORROW_PARENTS = 16
+
+  def reborrow_children(id, visiting)
+    return @loans.key?(id) ? [id] : [] unless @multi_reborrows.key?(id)
+    return @reborrow_children[id].values if @reborrow_children.key?(id)
+    kind, parents, off, ty = @multi_reborrows[id]
+    found = []
+    parents.each do |p|
+      next if visiting.include?(p) || p == id
+      reborrow_children(p, visiting + [id]).each { |q| found << q unless found.include?(q) }
+    end
+    return found if reborrow_cycle?(id) || found.length > REBORROW_PARENTS
+    made = {}
+    found.each do |p|
+      child = id + '<' + p
+      @loans[child] = [nil, kind, p, off, ty, ty]
+      begin
+        resolve_loan(child, [])
+        made[p] = child
+      rescue BorrowRefused, BadIR
+        @loans.delete(child)
+        @ancestors.delete(child)
+      end
+    end
+    @reborrow_children[id] = made
+    made.values
+  end
+
+  def reborrow_cycle?(id)
+    seen = {}
+    todo = @multi_reborrows[id][1].dup
+    until todo.empty?
+      p = todo.pop
+      return true if p == id
+      next if seen[p] || !@multi_reborrows.key?(p)
+      seen[p] = true
+      todo.concat(@multi_reborrows[p][1])
+    end
+    false
+  end
+
+  # Runs the block with the loans one pointer may hold (ORIGINS), and their ancestors, as alternatives: the pointer
+  # holds one of them, so an access through one does not conflict with another (r = if c { &mut s.x } else { &mut s.x }).
+  # Two that could be live on one path conflicted already where the second was made.
+  def with_alternatives(origins)
+    return yield if origins.length < 2
+    old = @alternatives
+    @alternatives = {}
+    origins.each do |p|
+      b = base_origin(p)
+      next unless b.start_with?('loan:') && @loans.key?(b[5..-1])
+      @alternatives[b[5..-1]] = true
+      @ancestors[b[5..-1]].each { |a| @alternatives[a] = true }
+    end
+    begin
+      yield
+    ensure
+      @alternatives = old
+    end
   end
 
   # Whether ID is a reborrow's loan: a child of another loan.
@@ -4233,6 +4316,7 @@ class LocalLifetime
     @loans.each do |id, loan|
       next if id == own || (own && @ancestors[own].include?(id)) || loan[0] != name || !(state['loan:' + id] || []).include?('active')
       next unless overlaps(off, width, loan[3], loan[4])
+      next if own && @alternatives && @alternatives[id] # see with_alternatives
       # An address-only loan grants no access, so taking a loan neither conflicts with one nor is one; a mutation of
       # its place still conflicts with it while it is live.
       next if @creating_loan && (borrowing == 'addr' || loan_kind(id, state) == 'addr')
@@ -4349,6 +4433,7 @@ class LocalLifetime
         next unless l[0] == loan[0] && (state['loan:' + other] || []).include?('active')
         next unless overlaps(loan[3], loan[4], l[3], l[4])
         next if l[1] == 'addr' # an address-only loan grants no access: see access
+        next if @alternatives && @alternatives[other] # see with_alternatives
         label = loan[3] == 0 && loan[4] == @slot_info[loan[0]][1] ? loan[0] : loan[0] + '[' + loan[3].to_s + '..' + (loan[3] + loan[4]).to_s + ']'
         diagnostic('loan-conflict', label + ' (' + other + ')')
       end
@@ -4568,6 +4653,38 @@ class LocalLifetime
       end
     end
     values
+  end
+
+  # The value of a reborrow with several parents (reborrow_children): for each loan the source pointer may hold, the
+  # child made of it, else the pointer itself (a loan that is not one of its parents, or at another offset).
+  def several_reborrow(id, sources, state)
+    children = @reborrow_children[id] || {}
+    made = []
+    result = with_alternatives(sources) do
+      sources.map do |p|
+        base = base_origin(p)
+        parent = base.start_with?('loan:') ? base[5..-1] : nil
+        child = parent && !ranged?(p) && children[parent]
+        a = child && address(p)
+        next p unless a && a[1] == @loans[child][3]
+        loan = @loans[child]
+        record_loan_definition(child)
+        diagnostic('loan-already-active', child) if state['loan:' + child].include?('active')
+        if loan[1] != 'shared' && @loans[parent][1] == 'shared'
+          diagnostic('exclusive-reborrow-of-shared', @regions.values.any? { |r| r[:name] == parent } ? parent + ' (' + child + ')' : child)
+        end
+        @creating_loan = true
+        access(p, state, true, loan[1], loan[4], loan[5])
+        @creating_loan = false
+        made << child
+        'loan:' + child
+      end
+    end
+    made.each do |child|
+      state['loan:' + child] = ['active']
+      state['phase:' + child] = ['reserved'] if @loans[child][1] == 'two-phase'
+    end
+    result.uniq.sort
   end
 
   def record_loan_definition(id)
@@ -5655,6 +5772,7 @@ class LocalLifetime
       # A closure's read of the container the algorithm walks does not conflict with the loans of the call's own iterators: the
       # algorithm never resizes it, so what the closure reads stays where it is (a write of it still conflicts).
       @own_range_loans = mode == 'read' && index >= summary[:args].length && SYSTEM_CALLABLE.key?(x[2].name) ? callable_range_loans(summary, resolved, state) : nil
+      with_alternatives(places.map { |pl| pl[0] }) do
       places.each do |origin, root, off, width, own, exact, str_read, str_write|
         activate_memory_loans(root, off, width, state) unless %w[init addr counted-init counted-write counted-write-str].include?(mode) || positions.include?(index)
         case mode
@@ -5759,6 +5877,7 @@ class LocalLifetime
           raise BorrowRefused, 'consume call has no matching drop obligation' unless match
           drop_event(['drop-state', IRStr.new(match[0].bytes)], state)
         end
+      end
       end
     end
     implicit = @implicit_loans[x.object_id] || {}
@@ -6289,6 +6408,7 @@ class LocalLifetime
     when 'reborrow'
       id = bname(x[2])
       return value(x[5], state) if @plain_reborrows[id]
+      return several_reborrow(id, value(x[5], state), state) if @multi_reborrows.key?(id)
       loan = @loans[id]
       parent = loan[2]
       record_loan_definition(id)
@@ -6300,6 +6420,7 @@ class LocalLifetime
         # Through an argument region the place is the region's, so that summary inference blames the argument's mode.
         diagnostic('exclusive-reborrow-of-shared', @regions.values.any? { |r| r[:name] == parent } ? parent + ' (' + id + ')' : id)
       end
+      with_alternatives(sources) do
       sources.each do |p|
         raise BorrowRefused, 'reborrow through a dynamic index' if ranged?(p)
         a = address(p)
@@ -6307,6 +6428,7 @@ class LocalLifetime
         @creating_loan = true
         access(p, state, true, loan[1], loan[4], loan[5])
         @creating_loan = false
+      end
       end
       state['loan:' + id] = ['active']
       state['phase:' + id] = ['reserved'] if loan[1] == 'two-phase'
@@ -6336,7 +6458,7 @@ class LocalLifetime
       places = value(x[2], state)
       raise BorrowRefused, 'unknown pointer provenance' if places.empty?
       width = type_width(x[1])
-      places.each { |p| access(p, state, true, nil, width) }
+      with_alternatives(places) { places.each { |p| access(p, state, true, nil, width) } }
       if bh(x[1]) == 'ptr'
         record_loan_values(places.flat_map do |p|
           # External memory holds no local address: checked code never stores one there (the escape rule), and the
@@ -6529,10 +6651,10 @@ class LocalLifetime
         write_memory(a[0], a[1], width, s)
       end
       if !zero && bh(x[1]) != 'ptr' && interior_write?(dest, width, state, &apply)
-        dest.each { |p| access(p, state, true, nil, width) }
+        with_alternatives(dest) { dest.each { |p| access(p, state, true, nil, width) } }
         return state
       end
-      dest.each { |p| access(p, state, false, nil, width) }
+      with_alternatives(dest) { dest.each { |p| access(p, state, false, nil, width) } }
       if dest.all? { |p| p == 'external' || owned_loan(p) } || dest == ['eh']
         # External memory and the exception object are not tracked; only a local address can escape into them.
         if v && v.any? { |p| p != 'external' && !(p == 'eh' && dest == ['eh']) }
