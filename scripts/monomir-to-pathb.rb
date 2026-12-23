@@ -4655,7 +4655,7 @@ if asm_cache
     end
   end
 end
-functions.each do |fn|
+lower_one = lambda do |fn|
   header = fn[:header]
   name, params_str, ret = parse_fn_header(header)
   next if fn[:body].nil?
@@ -5408,6 +5408,71 @@ functions.each do |fn|
   lowered.store(lines.last) if lowered
 end
 
+# The functions are lowered one after another, or, in a first build (MONOMIR_PARTS, with no entry to restore), in that
+# many processes: each child lowers its share and sends back, for each function, the lines it added and the array
+# types it noted, and the parent puts them in the functions' order. A function's text does not depend on the
+# functions before it (a literal's data is named by its bytes and written where it is first used, so a second copy
+# is dropped), so the module is the one the single process writes. If a child fails, the functions are lowered here.
+lower_jobs = ENV["MONOMIR_PARTS"].to_i
+bodies = functions.each_index.select { |i| functions[i][:body] }
+lowered_apart = false
+if lower_jobs >= 2 && bodies.size >= 2 * lower_jobs && Process.respond_to?(:fork) &&
+   src.bytesize >= (ENV["MONOMIR_PARTS_MIN"] || 100_000).to_i &&
+   !$borrow && !$lib && !$linkage && !leaves && !(asm_cache && asm_cache.restores?)
+  bins = Array.new(lower_jobs) { [] }
+  sizes = Array.new(lower_jobs, 0)
+  bodies.sort_by { |i| -functions[i][:body].bytesize }.each do |i|
+    g = sizes.index(sizes.min)
+    bins[g] << i
+    sizes[g] += functions[i][:body].bytesize
+  end
+  children = bins.map do |bin|
+    reader, writer = IO.pipe
+    pid = fork do
+      reader.close
+      out = bin.sort.map do |i|
+        base = lines.size
+        arrays = $array_types.size
+        lower_one.call(functions[i])
+        [i, lines[base..], $array_types.keys[arrays..]]
+      end
+      writer.binmode
+      writer.write(Marshal.dump([out, $unknown_intrinsics, asm_cache && asm_cache.states, lowered && lowered.counts]))
+      writer.close
+      exit!(0)
+    end
+    writer.close
+    [reader, pid]
+  end
+  results = children.map do |reader, pid|
+    data = reader.binmode.read
+    reader.close
+    Process.wait(pid)
+    $?.success? && !data.empty? ? Marshal.load(data) : nil
+  end
+  if results.all?
+    seen = {}
+    results.flat_map(&:first).sort_by(&:first).each do |_, added, arrays|
+      added.each do |l|
+        if l.start_with?("(data \"strlit_", "(data \"bytelit_")
+          next if seen[l]
+
+          seen[l] = true
+        end
+        lines << l
+      end
+      arrays.each { |ty| $array_types[ty] = true }
+    end
+    results.each do |_, unknown, states, counts|
+      ($unknown_intrinsics ||= {}).merge!(unknown) if unknown
+      asm_cache.merge_states(states) if asm_cache && states
+      lowered.add_counts(counts) if lowered && counts
+    end
+    lowered_apart = true
+  end
+end
+functions.each { |fn| lower_one.call(fn) } unless lowered_apart
+
 lowered.report if lowered
 leaves.finish if leaves
 
@@ -5532,10 +5597,110 @@ output = lines.join("\n") + "\n"
 output = output.gsub("__DOLLAR__", "$")
 if outpath && outpath != "-"
   File.write(outpath, output)
+  parts = ENV["MONOMIR_PARTS"].to_i
+  # (a module of some size only: a part is a process)
+  if parts >= 2 && output.bytesize >= (ENV["MONOMIR_PARTS_MIN"] || 262_144).to_i && !$borrow && !$lib && !$linkage && !(asm_cache && asm_cache.restored?)
+    monomir_write_parts(lines, outpath, parts)
+  end
 else
   $stdout.write(output)
 end
   0
+end
+
+# The module as `count` modules for as many SSA steps at once (the driver's first build of a program, which has no
+# cache to take from: scripts/mrustc-monomir.sh): OUT.part0 has the statics, the data and its share of the functions,
+# the others their share alone. A function of another part is called as a library's is, a static of part 0 is declared
+# extern in the parts that name it, and a literal's data goes with each part that names it (the parts are assembled
+# apart, so the copies are each part's own). The steps run with --no-prune, so what nothing reaches is left out here,
+# by the prune's own rule: a definition that is not static, extern or weak is a root, and so is one with a startup
+# attribute; a definition this cannot read stays. The whole module (OUT) is as the single process writes it.
+def monomir_write_parts(lines, outpath, count)
+  name_re = /\A\((function|global|data) "((?:\\.|[^"\\])*)"/
+  defs = {}
+  lines.each_with_index do |l, i|
+    m = name_re.match(l) or next
+    defs[m[2]] = i unless m[1] == "global" && l.include?("(extern)")
+  end
+  refs = ->(i) { lines[i].scan(/[&@]"((?:\\.|[^"\\])*)"/).flatten.uniq }
+  live = {}
+  work = []
+  defs.each do |name, i|
+    l = lines[i]
+    root = l.match?(/\((?:constructor|destructor|used)\b/) || !(l.include?("(static)") || l.include?("(weak)") || l.include?("(extern)"))
+    next unless root
+
+    live[name] = true
+    work << i
+  end
+  until work.empty?
+    refs.call(work.pop).each do |name|
+      next if live[name] || !defs.key?(name)
+
+      live[name] = true
+      work << defs[name]
+    end
+  end
+  # the functions by size, largest first, each to the part that is smallest so far
+  fns = defs.select { |name, i| live[name] && lines[i].start_with?("(function ") }.map { |_, i| i }
+  bins = Array.new(count) { [] }
+  sizes = Array.new(count, 0)
+  fns.sort_by { |i| -lines[i].bytesize }.each do |i|
+    g = sizes.index(sizes.min)
+    bins[g] << i
+    sizes[g] += lines[i].bytesize
+  end
+  return if bins.any?(&:empty?)
+
+  part_of = {}
+  bins.each_with_index { |bin, g| bin.each { |i| part_of[i] = g } }
+  count.times do |g|
+    out = []
+    lines.each_with_index do |l, i|
+      m = name_re.match(l)
+      if m.nil?
+        out << l   # (the module's header and the types)
+      elsif !defs.key?(m[2]) || defs[m[2]] != i
+        next       # (an extern declaration: written below for what this part names)
+      elsif !live[m[2]]
+        next
+      elsif m[1] == "function"
+        # (a static function, a specialised closure, may be called from another part, which is another object: there
+        # it is weak, under its name, which is a hash of what it is)
+        out << l.sub(/^  \(static\)$/, "  (weak)") if part_of[i] == g
+      elsif g.zero?
+        out << l
+      end
+    end
+    unless g.zero?
+      named = {}
+      bins[g].each { |i| refs.call(i).each { |name| named[name] = true } }
+      named.each_key do |name|
+        i = defs[name] or next
+        l = lines[i]
+        next if l.start_with?("(function ")
+
+        if name.start_with?("strlit_", "bytelit_")
+          out << l
+        else
+          out << "(global #{name.inspect} unsigned_char 1 1#{l.include?('(thread)') ? ' (thread)' : ''} (extern))"
+        end
+      end
+    end
+    # a static of another crate that only this part names, and the types this part uses
+    declared = {}
+    out.each { |l| declared[$1] = true if l =~ /^\((?:global|data) "((?:\\.|[^"\\])*)"/ }
+    extern = {}
+    out.each { |l| l.scan(/@"((?:\\.|[^"\\])*)"/) { |m| extern[m[0]] = true unless declared[m[0]] || defs.key?(m[0]) } }
+    extern.each_key { |name| out << "(global \"#{name}\" unsigned_char 1 1 (extern))" }
+    used = {}
+    out.each do |l|
+      next if l.start_with?("(abi-type ")
+      l.scan(/"(?:\\.|[^"\\])*"/) { |q| used[q] = true }
+    end
+    out.reject! { |l| l.start_with?("(abi-type ") && !used[l[/\A\(abi-type ("(?:\\.|[^"\\])*")/, 1]] }
+    File.write("#{outpath}.part#{g}", (out.join("\n") + "\n").gsub("__DOLLAR__", "$"))
+  end
 end
 
 unless $monomir_preload_only

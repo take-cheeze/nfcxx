@@ -514,6 +514,9 @@ class PathbAsmCache
       elsif functions.key?(t) || @restored.key?(t)
         plan[:calls] << t
         plan[:refs] << t
+      elsif @stable[t] || @keys[t]
+        # (a static or a function of the module that this assembly does not hold: of another part of a build in parts)
+        plan[:refs] << t
       elsif tail_labels.key?(t) && t != "pathb_check"
         return [nil, "helper #{t}"]
       end

@@ -4,7 +4,7 @@
 # The program's own code and the monomorphised generics it uses go through QBE. The rest of the
 # standard library is the one mrustc built with gcc (its rlib objects), linked in unchanged.
 #   NFCXX_PATHB_SSA_BUILD_BACKEND=auto|ruby|mrbbc  SSA implementation for builds without Ruby cache hooks
-#   NFCXX_SSA_JOBS=N  large Ruby SSA builds use up to four processes by default, 1 for serial
+#   NFCXX_SSA_JOBS=N  large SSA builds use up to four processes by default (a first build: the module in N parts), 1 for serial
 #   NFCXX_LD=lld       choose a linker as in nfcxx (empty selects system cc choice; unset: mold, else lld, where installed)
 #   NFCXX_SSA_OBJECT_CACHE=1  experimental per-function objects (Linux x86-64 with NFCXX_CACHE)
 #   NFCXX_CACHE=DIR    reuse compiled objects (--cache=DIR, --cache-log=FILE)
@@ -163,13 +163,20 @@ warm_ssa_cache() {
   dir=$(mktemp -d) || return 0
   cp "$tmp/prog.ir" "$dir/prog.ir" || { rm -rf "$dir"; return 0; }
   # (the assembly cache's keys go with the IR, so the warm run stores the entries too)
-  [ ! -f "$tmp/asm-keys" ] || cp "$tmp/prog.s" "$dir/first.s" || { rm -rf "$dir"; return 0; }
+  # (the helper's assembly: one file, or one for each part of a build in parts)
+  if [ -f "$tmp/asm-keys" ]; then
+    if [ -n "$ssa_parts" ]; then
+      cp "$tmp"/prog.ir.part*.s "$dir"/ || { rm -rf "$dir"; return 0; }
+    else
+      cp "$tmp/prog.s" "$dir/first.s" || { rm -rf "$dir"; return 0; }
+    fi
+  fi
   ( unset NFCXX_CACHE_LOG NFCXX_ASM_CACHE
     [ "$cache_proc" != own ] || exec 4<&- 5>&-   # (the cache helper ends when the build does, not when this does)
     if [ -f "$tmp/asm-keys" ] && cp "$tmp/asm-keys" "$dir/asm-keys"; then
       # The entries from the helper's own assembly first: that takes a moment, the run below a second.
       # (and the run then converts only the functions without an entry; if nothing was stored, it stores)
-      ruby --disable-gems "$root/scripts/pathb-asm-store.rb" "$dir" "$dir/first.s" "$dir/prog.ir" ||
+      ruby --disable-gems "$root/scripts/pathb-asm-store.rb" "$dir" "$dir/prog.ir" "$dir"/*.s ||
         export NFCXX_ASM_CACHE="$dir"
     fi
     nice "${ssa[@]}" "${entry[@]}" "$root/scripts/pathb-ssa-build" "$@" -o "$dir/prog.s" "$dir/prog.ir"
@@ -199,6 +206,33 @@ backend_failed() {
 
 # Function and object caching install Ruby hooks in pathb-ssa-build.
 # Only replace the standalone SSA invocation, leaving those hooks intact.
+# A first build has no cache to take from, and the compiled helper is one process: the translator wrote the module as
+# parts (MONOMIR_PARTS), each goes through the helper and the assembler at the same time, and the objects are joined.
+# False when a part fails; the whole module then goes through as before.
+ssa_parts=""
+run_ssa_parts() {
+  local exe=$1 p pid ok=1 pids=() objs=()
+  shift
+  local flags=("${@:1:$#-3}")
+  for p in "${part_files[@]}"; do
+    ( "$exe" ${flags[@]+"${flags[@]}"} --no-prune -o "$p.s" "$p" &&
+      { ! grep -q '_x24_' "$p.s" || sed -i "s/_x24_/\$/g" "$p.s"; } &&
+      as "$p.s" -o "$p.o" ) &
+    pids+=($!)
+    objs+=("$p.o")
+  done
+  for pid in "${pids[@]}"; do wait "$pid" || ok=0; done
+  [ "$ok" = 1 ] && "$part_ld" -r "${objs[@]}" -o "$tmp/prog.o"
+}
+
+# Whether this build's SSA step is the compiled helper (asked before the translation, which writes the parts for it).
+ssa_compiled() {
+  local mode=${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto}
+  [ "$mode" != ruby ] && { [ -z "$cache_state" ] || [ "$mode" = mrbbc ] || [ ! -d "$cache/mrustc/ssa" ]; } || return 1
+  . "$root/scripts/nfcxx-mrbbc-fresh.sh"
+  nfcxx_mrbbc_fresh "$root" "$root/build/mrbbc-scripts/pathb-ssa-build"
+}
+
 run_ssa() {
   local mode=${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto} exe=$root/build/mrbbc-scripts/pathb-ssa-build
   local limit=${NFCXX_SSA_BUILD_MRBBC_MAX:-1048576} bytes
@@ -212,6 +246,14 @@ run_ssa() {
     . "$root/scripts/nfcxx-mrbbc-fresh.sh"
     if nfcxx_mrbbc_fresh "$root" "$exe"; then
       if [ "$mode" = mrbbc ] || [ "$bytes" -le "$limit" ]; then
+        shopt -s nullglob
+        local part_files=("$tmp"/prog.ir.part[0-9] "$tmp"/prog.ir.part[0-9][0-9])
+        shopt -u nullglob
+        if [ ${#part_files[@]} -ge 2 ] && [ -n "$part_ld" ] && run_ssa_parts "$exe" "$@"; then
+          ssa_parts=1
+          [ -z "$cache_state" ] || [ "$mode" != auto ] || warm_ssa_cache ${backend[@]+"${backend[@]}"}
+          return 0
+        fi
         if "$exe" "$@"; then
           [ -z "$cache_state" ] || [ "$mode" != auto ] || warm_ssa_cache ${backend[@]+"${backend[@]}"}
           return 0
@@ -308,7 +350,13 @@ compile_backend() {
        "${NFCXX_QBE:-$root/build/qbe/qbe}" -t amd64_sysv - >/dev/null 2>&1; then
     scan=1
   fi
-  MRUSTC_MONOMIR_VECTORIZE=$vectorize MRUSTC_MONOMIR_BSF=$scan "${translate[@]}" "${entry[@]}" "$root/scripts/monomir-to-pathb.rb" ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" ||
+  # (a first build with the compiled helper: the module in parts, NFCXX_SSA_JOBS of them, four unless it says)
+  local part_ld="" part_count=""
+  if [ "${NFCXX_SSA_JOBS:-4}" -gt 1 ] 2>/dev/null && ssa_compiled && tool_path ld; then
+    part_ld=$REPLY
+    part_count=${NFCXX_SSA_JOBS:-4}
+  fi
+  MONOMIR_PARTS=$part_count MRUSTC_MONOMIR_VECTORIZE=$vectorize MRUSTC_MONOMIR_BSF=$scan "${translate[@]}" "${entry[@]}" "$root/scripts/monomir-to-pathb.rb" ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" ||
     { backend_failed "monomir-to-pathb failed"; return; }
   # The SSA route (scripts/pathb-ssa-build: IR -> SSA -> QBE -> assembly). Dollar placeholders are
   # normalized by monomir-to-pathb, but keep a no-op-safe sed for old intermediate producers.
@@ -316,8 +364,10 @@ compile_backend() {
   run_ssa ${backend[@]+"${backend[@]}"} -o "$tmp/prog.s" "$tmp/prog.ir" ||
     { backend_failed "pathb-ssa-build failed"; return; }
   asm_cache_check || { backend_failed "the assembly cache's functions were not appended"; return; }
-  if grep -q '_x24_' "$tmp/prog.s"; then sed -i "s/_x24_/\$/g" "$tmp/prog.s" || exit 1; fi   # Undo QBE escaping of hashed symbols.
-  as "$tmp/prog.s" -o "$tmp/prog.o" || { backend_failed "as failed"; return; }
+  if [ -z "$ssa_parts" ]; then
+    if grep -q '_x24_' "$tmp/prog.s"; then sed -i "s/_x24_/\$/g" "$tmp/prog.s" || exit 1; fi   # Undo QBE escaping of hashed symbols.
+    as "$tmp/prog.s" -o "$tmp/prog.o" || { backend_failed "as failed"; return; }
+  fi
 
   shopt -s nullglob
   local parts=("$tmp"/leaf-*.o "$tmp"/parts/*.o)

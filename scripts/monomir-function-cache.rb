@@ -76,6 +76,15 @@ class MonomirFunctionCache
     nil
   end
 
+  def counts
+    [@hits, @misses]
+  end
+
+  def add_counts(counts)
+    @hits += counts[0]
+    @misses += counts[1]
+  end
+
   def report
     log = ENV["NFCXX_CACHE_LOG"]
     return if log.to_s.empty?
@@ -224,6 +233,25 @@ class MonomirAsmCache
 
   def restored?
     @state.value?("R")
+  end
+
+  # Whether a function could be restored in this run (the version's directory is one the SSA step has stored under).
+  def restores?
+    @restore
+  end
+
+  # What a child that lowered a share of the functions noted (the translator's first build in several processes).
+  def states
+    @state
+  end
+
+  def merge_states(states)
+    states.each do |name, state|
+      next if @state[name] == state
+
+      @state[name] = state
+      state == "R" ? @hits += 1 : @misses += 1 unless state == "D"
+    end
   end
 
   # An entry that is whole (its checksum) and whose listed functions, if any, still have their keys.

@@ -2,7 +2,7 @@
 # frozen_string_literal: true
 # Writes the assembly cache's entries (PathbAsmCache, scripts/pathb-function-cache.rb) from an assembly file that the
 # compiled pathb-ssa-build wrote: that helper has no hooks, so a first build left nothing for the first edit to restore.
-# usage: pathb-asm-store.rb DIR FILE.s [FILE.ir]   (DIR holds the translator's asm-keys)
+# usage: pathb-asm-store.rb DIR FILE.ir|- FILE.s...   (DIR holds the translator's asm-keys)
 # With FILE.ir, the functions that have an entry now are taken out of that copy of the IR: the driver's background run
 # of the Ruby helper, which fills the SSA function cache, then converts only the functions a next build will lower.
 # Exit status 0: the entries are stored (and the IR cut); 1: nothing was done.
@@ -15,11 +15,17 @@ exit 1 unless target == "amd64_sysv" || (target.empty? && RbConfig::CONFIG["host
 
 Fail = Class.new(StandardError) unless defined?(Fail)
 require_relative "pathb-function-cache"
-dir, file, ir = ARGV
+dir, ir, *files = ARGV
+ir = nil if ir == "-"
 ENV["NFCXX_ASM_CACHE"] = dir
 begin
-  cache = PathbAsmCache.open
-  exit 1 unless cache&.store_file(File.read(file))
+  # (a build in parts has an assembly file for each: a function is in one of them, and each file's labels are its own)
+  cache = nil
+  files.each do |file|
+    cache = PathbAsmCache.open
+    exit 1 unless cache&.store_file(File.read(file))
+  end
+  exit 1 unless cache
   if ir
     kept = cache.stored_names.to_h { |name| [%("#{name}"), true] }
     text = File.read(ir)

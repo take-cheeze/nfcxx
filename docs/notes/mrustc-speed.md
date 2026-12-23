@@ -619,3 +619,32 @@ and 221 ms with the cache, 261 and 242 ms without (rustc: about 200 to 214 ms in
 build for every instance: the second inlining phase's visit, the re-enumeration that drops unused items, and the dump's
 formatting.
 
+## The first build
+
+A first build of `tests/mrustc/speed.rs -O` with a new cache directory took about 1,100 ms: the compiled SSA helper,
+which is one process, 555 ms of it, and the translator 250 ms. Both now use the machine's other cores for a build that has
+nothing to restore (`NFCXX_SSA_JOBS` processes, four unless it says; `1` gives the single ones back):
+
+- The module in parts. The translator writes the IR whole, as before, and as parts (`MONOMIR_PARTS`,
+  `monomir_write_parts`): part 0 has the statics, the data and its share of the functions, the others their share alone,
+  by size. A function of another part is called as a library's is, a static is declared extern where it is named, a
+  literal's data goes with each part that names it, and a static function (a specialised closure, named by a hash of what
+  it is) is weak there, since its caller may be in another object. Each part goes through the compiled helper and the
+  assembler at the same time (`run_ssa_parts`), and `ld -r` joins the objects into the one the caches keep. The parts run
+  with `--no-prune`, so the translator leaves out what nothing reaches, by the prune's own rule. This is what the assembly
+  cache does to a module after an edit, done to a whole one; the cache's entries are stored from each part's assembly
+  (`pathb-asm-store.rb` takes several files, each with its own labels), so the first edit restores as before.
+- The functions lowered in several processes. After the module passes the translator forks: each child lowers its share
+  and sends back, for each function, the lines it added and the array types it noted, and the parent puts them in the
+  functions' order. A function's text does not depend on the functions before it (a literal's data is named by its bytes
+  and written where it is first used, so a second copy is dropped), and the IR is the one the single process writes.
+
+`tests/mrustc/run-parts.sh` builds every fixture both ways with the size limits off (`MONOMIR_PARTS_MIN=0`): the IR of
+the processes is byte for byte the single one's and the 40 programs print the same.
+
+Measured on the host as it was (rustc: about 215 ms): the helper on the four parts 130 to 154 ms against 437 ms for the
+module whole, `ld -r` 3 ms; the translator 145 to 177 ms against 196 to 205 ms; a first build with a new cache directory
+548 to 614 ms against 965 to 1,102 ms. What is left of it, by the driver's own trace: the translator about 250 ms with
+the parts' writing (the largest piece now, in Ruby, with 27 ms of loading), the SSA step and assembler about 150 ms, the
+first hashing of the toolchain's files for the cache 52 ms, the frontend 47 ms and the link 42 ms.
+
