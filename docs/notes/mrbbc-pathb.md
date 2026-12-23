@@ -1244,9 +1244,9 @@ return). EXCEPT, RESCUE and RAISEIF read the recorded error; the uncaught protoc
 unchanged when no handler is active. See "Nested rescue" for several handlers.
 
 An exception object is an instance of its class with the message in a hidden ivar: `e.message` is the String, or the class
-name when there is none. `Klass.new`, `Klass.new(nil)` and `Klass.exception` (the class
-method, which is `new` of no argument or one) store the class name as the message, so `Klass.new == Klass.new("Klass")` is
-true here (CRuby keeps nil and gives false). `==` of two exceptions is CRuby's: the same object, or the same class, message
+name when there is none. `Klass.new`, `Klass.new(nil)`, `Klass.exception` (the class
+method, which is `new` of no argument or one) and `raise Klass` keep no message (nil), so `Klass.new == Klass.new("Klass")`
+is false, as CRuby's. `==` of two exceptions is CRuby's: the same object, or the same class, message
 and backtrace (nil for both until raised; a program's own `==` dispatches first); `eql?` and `hash` stay identity.
 The core exception classes (StandardError, ArgumentError, NoMethodError, ...) are made on first use
 and kept outside the class registry, so `class ArgumentError` still refuses. `raise` of an exception object re-raises it.
@@ -4509,7 +4509,7 @@ other receiver is NoMethodError at run time, as with every builtin here; a name 
 - `Exception#backtrace`: an Array of Strings, or nil for an exception from `new` that was not raised yet. The runtime
   keeps no source locations, so a raised exception's Array has one String, the program's
   name: the stand-in for "file:line" that an uncaught error prints too (a deviation, below).
-- `Exception#exception`: the exception itself without an argument or with itself; with a String message, a clone of it
+- `Exception#exception`: the exception itself without an argument or with itself; with a String message or nil, a clone of it
   (its instance variables, and so its backtrace) with that message, as CRuby's `exc_exception` (the pinned mruby's clone has
   no backtrace). A class receiver (`ArgumentError.exception`, `Klass.exception("msg")`) is `new` of the same arguments,
   through the class's own `initialize` when it has one (tests/mrbbc/lower/exception_class_exception.rb).
