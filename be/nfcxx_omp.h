@@ -587,18 +587,25 @@ static a_variable_ptr ir_omp_address_of(an_expr_node_ptr e)
   return identical_types(skip_typerefs(skip_typerefs(e->type)->variant.pointer.type), skip_typerefs(c->variant.address.variant.variable->type)) ? c->variant.address.variant.variable : NULL;
 }
 
+static a_variable_ptr ir_omp_object_for(an_expr_node_ptr e, int ptr, char *name);
 static a_variable_ptr ir_omp_item(ir_omp_dir *o, int a, int b)
 {
   char *name = ir_omp_text(o, "", a, b);
   int ptr;
   an_expr_node_ptr e = ir_omp_item_node(ir_fmt("V:%s", name), &ptr);
-  ir_omp_object *x;
-  a_type_ptr t;
   if (e == NULL) return b == a + 1 ? ir_omp_var(o->tok[a]) : NULL;
   if (ir_omp_address_of(e) != NULL) return ir_omp_address_of(e);
   if (e->kind == enk_variable && (!ptr || ir_omp_isref(e->variant.variable.ptr))) return e->variant.variable.ptr;
   if (!ptr && e->kind == enk_operation && e->variant.operation.kind == (an_expr_operator_kind)eok_indirect && ir_operand(e, 0)->kind == enk_variable &&
       ir_omp_isref(ir_operand(e, 0)->variant.variable.ptr)) return ir_operand(e, 0)->variant.variable.ptr;     /* a reference */
+  return ir_omp_object_for(e, ptr, name);
+}
+
+/* The variable for the object that node e means (ptr: whose address it is), which is none of the function's. */
+static a_variable_ptr ir_omp_object_for(an_expr_node_ptr e, int ptr, char *name)
+{
+  ir_omp_object *x;
+  a_type_ptr t;
   for (x = ir_omp_objects; x != NULL; x = x->next) if (x->ptr == ptr && ir_omp_same(x->e, e) && x->on) return x->v;
   t = ptr ? skip_typerefs(e->type)->variant.pointer.type : e->type;
   x = (ir_omp_object *)calloc(1, sizeof *x);
@@ -1290,9 +1297,29 @@ static void ir_omp_implicit_firsts(ir_omp_dir *o, ir_omp_firsts *f)
     if ((q = strchr(p, '|')) != NULL) *q++ = '\0';
     e = ir_omp_item_node(ir_fmt("V:%s", p), &ptr);
     if (e != NULL && !ptr && e->kind == enk_operation && e->variant.operation.kind == (an_expr_operator_kind)eok_indirect) e = ir_operand(e, 0);
-    if (e == NULL || e->kind != enk_variable) continue;      /* what a lambda captured: the lambda's */
+    if (e == NULL) continue;
+    if (e->kind != enk_variable) {      /* what a lambda captured is an object of the lambda's function, or one that a reference of it means */
+      int k, a, said = 0;
+      if (e->kind != enk_operation || ir_omp_address_of(e) != NULL) continue;
+      for (i = 0; i < f->n && !said; i++) {
+        ir_omp_object *x = ir_omp_object_of(f->v[i]);
+        if (x != NULL && x->ptr == ptr && ir_omp_same(x->e, e)) said = 1;
+      }
+      for (k = 0; k < o->ncl && !said; k++)       /* named in a clause */
+        if (strstr("|private|firstprivate|shared|lastprivate|reduction|in_reduction|", ir_fmt("|%s|", o->cl[k].name)) != NULL)
+          for (a = o->cl[k].a; a < o->cl[k].b; a++)
+            if (strcmp(o->tok[a], p) == 0 && (a + 1 == o->cl[k].b || strcmp(o->tok[a + 1], ",") == 0) && (a == o->cl[k].a || strchr(",:", o->tok[a - 1][0]) != NULL)) said = 1;
+      if (said) continue;
+      v = ir_omp_object_for(e, ptr, p);
+      if (!ir_omp_task_copies(o, v, 0)) continue;
+      {
+        char *op = (char *)ir_tab_find(&ir_slots, v), *pt = ir_omp_ptr(v->type);
+        ir_slots.e[ir_omp_slot_index(v)].op = ir_let(pt, ir_fmt("(bitcast %s %s)", pt, op));      /* a name of its own, as in ir_omp_find_firsts */
+      }
+    } else {
     v = e->variant.variable.ptr;
     if ((ptr && !ir_omp_isref(v)) || (level = ir_omp_scope_level(v)) < 0 || ir_omp_any_named(o, priv, v) || !ir_omp_task_copies(o, v, level)) continue;
+    }
     for (i = 0; i < f->n && f->v[i] != v; i++) ;
     if (i < f->n) continue;
     if (f->n == IR_OMP_FIRSTS) { ir_omp_refuse(o, "too many items in `firstprivate`"); return; }

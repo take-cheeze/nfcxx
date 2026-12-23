@@ -69,8 +69,8 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   selector matches (`ir_omp_variant_of`, in `ir_call`); the one with the highest score wins. `construct` selectors are matched against the
   constructs that are around the call in its function. In C++ `F` is the function with that name and the type of the base function; among
   several, the one that the name means where the directive stands, found by the encoded names (`ir_omp_routine`).
-- A task copies the objects of classes that no clause names and that are not shared, as `firstprivate` would. An object that a lambda captured is
-  the exception: the task uses the captured one, where GCC's copies it; name it in `firstprivate` for a copy.
+- A task copies the objects of classes that no clause names and that are not shared, as `firstprivate` would. In a lambda that holds
+  for what it captured, by copy or by reference, unless a parallel region of the lambda is around the task (`ir_omp_implicit_firsts`).
 - A loop with `reduction(inscan, ...)` that is shared out runs twice: the part of the body that adds to the variables, each iteration into an
   element of a buffer, then the running totals by one thread, then the part that reads them (`ir_omp_scan_for`).
 - `tile` makes loops over the tiles (`ir_omp_tiles`), which a loop directive before it shares out; `unroll partial(N)` before a loop is a
