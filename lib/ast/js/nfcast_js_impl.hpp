@@ -24,8 +24,95 @@ struct GcObj {
   std::uint8_t marked = 0;
 };
 
+struct Str;
+
+// A string's UTF-16 text. The concatenation of two long strings is kept as its halves (ROPE) and joined the first time
+// the text is read, so that appending in a loop does not copy the whole string each time.
+struct StrText {
+  mutable std::u16string v;
+  mutable Str *left = nullptr, *right = nullptr;
+  mutable std::size_t n = 0;  // the length, while the halves are not joined
+  StrText() {}
+  StrText(std::u16string x) : v(std::move(x)) {}
+  StrText& operator=(std::u16string x) {
+    v = std::move(x);
+    left = right = nullptr;
+    return *this;
+  }
+  void join() const;  // nfcast_js_obj.cpp
+  const std::u16string& get() const {
+    if (left) join();
+    return v;
+  }
+  operator const std::u16string&() const { return get(); }
+  operator std::u16string_view() const { return get(); }
+  std::size_t size() const { return left ? n : v.size(); }
+  std::size_t length() const { return size(); }
+  bool empty() const { return size() == 0; }
+  char16_t operator[](std::size_t i) const { return get()[i]; }
+  char16_t back() const { return get().back(); }
+  char16_t front() const { return get().front(); }
+  std::u16string::const_iterator begin() const { return get().begin(); }
+  std::u16string::const_iterator end() const { return get().end(); }
+  const char16_t* data() const { return get().data(); }
+  const char16_t* c_str() const { return get().c_str(); }
+  template <class... A>
+  std::u16string substr(A&&... a) const {
+    return get().substr(std::forward<A>(a)...);
+  }
+  template <class... A>
+  int compare(A&&... a) const {
+    return get().compare(std::forward<A>(a)...);
+  }
+  int compare(const StrText& o) const { return get().compare(o.get()); }
+  template <class... A>
+  std::size_t find(A&&... a) const {
+    return get().find(std::forward<A>(a)...);
+  }
+  template <class... A>
+  std::size_t rfind(A&&... a) const {
+    return get().rfind(std::forward<A>(a)...);
+  }
+  template <class... A>
+  std::size_t find_first_of(A&&... a) const {
+    return get().find_first_of(std::forward<A>(a)...);
+  }
+  template <class... A>
+  std::size_t find_first_not_of(A&&... a) const {
+    return get().find_first_not_of(std::forward<A>(a)...);
+  }
+};
+inline bool operator==(const StrText& a, const StrText& b) { return a.get() == b.get(); }
+inline bool operator!=(const StrText& a, const StrText& b) { return a.get() != b.get(); }
+inline bool operator<(const StrText& a, const StrText& b) { return a.get() < b.get(); }
+template <class T>
+bool operator==(const StrText& a, const T& b) {
+  return a.get() == b;
+}
+template <class T>
+bool operator!=(const StrText& a, const T& b) {
+  return a.get() != b;
+}
+template <class T>
+bool operator==(const T& a, const StrText& b) {
+  return a == b.get();
+}
+template <class T>
+bool operator!=(const T& a, const StrText& b) {
+  return a != b.get();
+}
+inline std::u16string operator+(const StrText& a, const StrText& b) { return a.get() + b.get(); }
+template <class T>
+std::u16string operator+(const StrText& a, const T& b) {
+  return a.get() + b;
+}
+template <class T>
+std::u16string operator+(const T& a, const StrText& b) {
+  return a + b.get();
+}
+
 struct Str : GcObj {
-  std::u16string s;
+  StrText s;
   std::uint32_t hash = 0;
   bool atom = false;  // interned: property keys are atoms, compared by pointer
 };
@@ -160,7 +247,8 @@ enum Op : std::uint8_t {
   X(GET_PRIVATE) X(SET_PRIVATE) X(GET_PRIVATE_METHOD) X(HAS_PRIVATE) X(DEFINE_PRIVATE) X(NEW_PRIVATE) X(INIT_FIELDS) X(SET_FIELDS) \
   X(STATIC_FIELD) X(STATIC_BLOCK) X(SET_HOME) X(TO_PROPKEY) X(YIELD) X(DELEGATE) X(GET_HELPER) X(CHECK_ITER_RESULT) \
   X(ITER_OPEN) X(ITER_STEP) X(ITER_REST) X(ITER_DONE) X(ITER_CLOSE) X(NEW_REGEX) X(GEN_START) X(DIRECT_EVAL) X(HAS_WITH) X(TO_OBJECT) \
-  X(ADELEG_CALL) X(ADELEG_END) X(ADELEG_CAUGHT)
+  X(ADELEG_CALL) X(ADELEG_END) X(ADELEG_CAUGHT) \
+  X(JF_LT) X(JF_LE) X(JF_GT) X(JF_GE) X(INC_LOCAL) X(INC_CELL)
 #define X(n) OP_##n,
   NFCAST_JS_OPS(X)
 #undef X
@@ -411,6 +499,7 @@ struct StateImpl {
   Object* new_object(Object* proto);
   Object* new_object() { return new_object(object_proto); }
   Array* new_array(std::size_t n = 0);
+  Str* new_rope(Str* a, Str* b);  // a + b, joined when read
   Function* new_function(std::uint8_t kind);
   Function* new_native(const char* name, NativeFn fn, int length, void* data = nullptr);
   Function* new_closure(FuncProto* p);

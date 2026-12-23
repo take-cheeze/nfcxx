@@ -80,6 +80,36 @@ void StateImpl::link(GcObj* o, GcKind k) {
   if (++nobjs > gc_threshold) gc_pending = true;
 }
 
+// ROPE: the halves are copied into place from the end, with a stack of our own: a string appended to in a loop is a
+// chain as deep as the loop was long.
+void StrText::join() const {
+  std::u16string out(n, u'\0');
+  std::size_t pos = n;
+  std::vector<const Str*> todo{left, right};
+  while (!todo.empty()) {
+    const Str* s = todo.back();
+    todo.pop_back();
+    if (s->s.left) {
+      todo.push_back(s->s.left);
+      todo.push_back(s->s.right);
+    } else {
+      pos -= s->s.v.size();
+      std::copy(s->s.v.begin(), s->s.v.end(), out.begin() + static_cast<std::ptrdiff_t>(pos));
+    }
+  }
+  v = std::move(out);
+  left = right = nullptr;
+}
+
+Str* StateImpl::new_rope(Str* a, Str* b) {
+  Str* r = new Str;
+  r->s.left = a;
+  r->s.right = b;
+  r->s.n = a->s.size() + b->s.size();
+  link(r, G_STR);
+  return r;
+}
+
 Str* StateImpl::new_str(std::u16string s) {
   Str* r = new Str;
   r->s = std::move(s);
@@ -196,7 +226,7 @@ void StateImpl::materialize(Function* f) {
 void StateImpl::mark_obj(GcObj* o) {
   if (!o || o->marked) return;
   o->marked = 1;
-  if (o->gk != G_STR) mark_stack.push_back(o);
+  if (o->gk != G_STR || static_cast<Str*>(o)->s.left) mark_stack.push_back(o);  // a string has children only as a ROPE
 }
 
 void StateImpl::mark_value(Value v) {
@@ -294,6 +324,10 @@ void StateImpl::collect() {
     mark_stack.pop_back();
     switch (o->gk) {
       case G_SYM: mark_obj(static_cast<Symbol*>(o)->desc); break;
+      case G_STR:
+        mark_obj(static_cast<Str*>(o)->s.left);
+        mark_obj(static_cast<Str*>(o)->s.right);
+        break;
       case G_BIGINT: break;
       case G_CELL: mark_value(static_cast<Cell*>(o)->v); break;
       case G_ACC:

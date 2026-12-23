@@ -517,7 +517,8 @@ bool add_slow(StateImpl& I) {
   if (a.t == T_STR || b.t == T_STR) {
     Str *x, *y;
     if (!I.to_str(a, x) || !I.to_str(b, y)) return false;
-    I.sp[-2] = y->s.empty() ? sv(x) : x->s.empty() ? sv(y) : sv(I.new_str(x->s + y->s));
+    // long results stay in two halves (ROPE)
+    I.sp[-2] = y->s.empty() ? sv(x) : x->s.empty() ? sv(y) : x->s.size() + y->s.size() >= 128 ? sv(I.new_rope(x, y)) : sv(I.new_str(x->s + y->s));
   } else {
     Value x, y;
     if (!I.to_numeric(a, x) || !I.to_numeric(b, y)) return false;
@@ -676,17 +677,22 @@ bool StateImpl::run() {
   Value rv;
   Ins in;
   bool raise = has_exc;  // entered with an exception to raise in the top frame (a generator's throw() or return())
+// A collection may run where a frame was entered or left and at a jump: every loop and every call passes one.
+#define GC_POLL() \
+  do {            \
+    if ((gc_pending || S.gc_stress) && run_depth == 1) collect(); \
+  } while (0)
 reload:
   f = fp;
   pc = f->pc;
   base = f->base;
   code = f->code;
+  GC_POLL();
   for (;;) {
     if (raise) {
       raise = false;
       goto do_throw;
     }
-    if ((gc_pending || S.gc_stress) && run_depth == 1) collect();
     in = *pc++;
     f->pc = pc;
     switch (in.op) {
@@ -1107,13 +1113,47 @@ reload:
         }
         break;
       case OP_MOD:
+        if (sp[-2].t == T_NUM && sp[-1].t == T_NUM) {
+          double x = sp[-2].n, y = sp[-1].n;
+          // two non-negative integers that fit: the machine's remainder (fmod is a library call)
+          if (x >= 0 && y > 0 && x <= 4294967295.0 && y <= 4294967295.0 && x == static_cast<std::uint32_t>(x) && y == static_cast<std::uint32_t>(y))
+            sp[-2].n = static_cast<double>(static_cast<std::uint32_t>(x) % static_cast<std::uint32_t>(y));
+          else sp[-2].n = std::fmod(x, y);
+          sp--;
+        } else {
+          CHECK(arith(*this, in.op));
+        }
+        break;
       case OP_POW: CHECK(arith(*this, in.op)); break;
       case OP_BAND:
       case OP_BOR:
       case OP_BXOR:
       case OP_SHL:
       case OP_SHR:
-      case OP_USHR: CHECK(bitop(*this, in.op)); break;
+      case OP_USHR: {
+        // two numbers that are int32 already: no conversion to go through
+        if (sp[-2].t == T_NUM && sp[-1].t == T_NUM) {
+          double xd = sp[-2].n, yd = sp[-1].n;
+          bool fits = xd >= -2147483648.0 && xd <= 2147483647.0 && yd >= -2147483648.0 && yd <= 2147483647.0;
+          std::int32_t x = fits ? static_cast<std::int32_t>(xd) : 0, y = fits ? static_cast<std::int32_t>(yd) : 0;
+          if (fits && x == xd && y == yd) {
+            double r;
+            switch (in.op) {
+              case OP_BAND: r = x & y; break;
+              case OP_BOR: r = x | y; break;
+              case OP_BXOR: r = x ^ y; break;
+              case OP_SHL: r = static_cast<std::int32_t>(static_cast<std::uint32_t>(x) << (y & 31)); break;
+              case OP_SHR: r = x >> (y & 31); break;
+              default: r = static_cast<std::uint32_t>(x) >> (y & 31);
+            }
+            sp[-2].n = r;
+            sp--;
+            break;
+          }
+        }
+        CHECK(bitop(*this, in.op));
+        break;
+      }
       case OP_EQ:
       case OP_NE: {
         bool r;
@@ -1207,13 +1247,57 @@ reload:
       }
 
       // ---- control ----
-      case OP_JMP: pc = code->code.data() + in.a; break;
-      case OP_JMP_F:
-        if (!truthy(*--sp)) pc = code->code.data() + in.a;
+      case OP_JMP:
+        pc = code->code.data() + in.a;
+        f->pc = pc;
+        GC_POLL();
         break;
-      case OP_JMP_T:
-        if (truthy(*--sp)) pc = code->code.data() + in.a;
+      case OP_JMP_F: {
+        Value c = *--sp;
+        if (!(c.t == T_BOOL ? c.b : truthy(c))) pc = code->code.data() + in.a;
+        f->pc = pc;
+        GC_POLL();
         break;
+      }
+      case OP_JMP_T: {
+        Value c = *--sp;
+        if (c.t == T_BOOL ? c.b : truthy(c)) pc = code->code.data() + in.a;
+        f->pc = pc;
+        GC_POLL();
+        break;
+      }
+      case OP_JF_LT:
+      case OP_JF_LE:
+      case OP_JF_GT:
+      case OP_JF_GE: {
+        bool r;
+        if (sp[-2].t == T_NUM && sp[-1].t == T_NUM) {
+          double x = sp[-2].n, y = sp[-1].n;
+          r = in.op == OP_JF_LT ? x < y : in.op == OP_JF_LE ? x <= y : in.op == OP_JF_GT ? x > y : x >= y;
+          sp -= 2;
+        } else {
+          CHECK(compare(*this, OP_LT + (in.op - OP_JF_LT)));
+          r = truthy(*--sp);
+        }
+        if (!r) pc = code->code.data() + in.a;
+        f->pc = pc;
+        GC_POLL();
+        break;
+      }
+      case OP_INC_LOCAL:
+      case OP_INC_CELL: {
+        Value& slot = in.op == OP_INC_LOCAL ? base[in.a] : static_cast<Cell*>(base[in.a].p)->v;
+        if (slot.t == T_NUM) {
+          slot.n += in.b;
+          break;
+        }
+        Value nv;
+        CHECK(to_numeric(slot, nv));
+        if (nv.t == T_BIGINT) CHECK(bigint_unary(in.b > 0 ? OP_INC : OP_DEC, nv, nv));
+        else nv = Value::number(nv.n + in.b);
+        (in.op == OP_INC_LOCAL ? base[in.a] : static_cast<Cell*>(base[in.a].p)->v) = nv;
+        break;
+      }
       case OP_JMP_F_KEEP:
         if (!truthy(sp[-1])) pc = code->code.data() + in.a;
         else sp--;

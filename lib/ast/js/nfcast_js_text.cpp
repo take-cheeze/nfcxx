@@ -52,7 +52,7 @@ FN(string_ctor) {
   if (a.argc > 0) {
     if (a.argv[0].t == T_SYM && !a.is_construct()) {
       Symbol* y = static_cast<Symbol*>(a.argv[0].p);
-      s = I.new_str(u"Symbol(" + (y->desc ? y->desc->s : std::u16string()) + u")");
+      s = I.new_str(u"Symbol(" + (y->desc ? y->desc->s.get() : std::u16string()) + u")");
     } else {
       TRY(I.to_str(a.argv[0], s));
     }
@@ -548,7 +548,7 @@ FN(symbol_toString) {
   Symbol* y = static_cast<Symbol*>(v.p);
   if (which(data) == 1) return NRes::ret(y->desc ? sv(y->desc) : Value());
   if (which(data) == 2) return NRes::ret(v);
-  return NRes::ret(str_of(I, u"Symbol(" + (y->desc ? y->desc->s : std::u16string()) + u")"));
+  return NRes::ret(str_of(I, u"Symbol(" + (y->desc ? y->desc->s.get() : std::u16string()) + u")"));
 }
 
 // ---- Math ----
@@ -722,7 +722,7 @@ struct JsonOut {
     switch (v.t) {
       case T_NULL: out += u"null"; return true;
       case T_BOOL: out += v.b ? u"true" : u"false"; return true;
-      case T_NUM: out += std::isfinite(v.n) ? I.num_to_str(v.n)->s : std::u16string(u"null"); return true;
+      case T_NUM: out += std::isfinite(v.n) ? I.num_to_str(v.n)->s.get() : std::u16string(u"null"); return true;
       case T_BIGINT: return I.throw_type("Do not know how to serialize a BigInt");
       case T_STR: quote(as_str(v)->s); return true;
       case T_OBJ: break;

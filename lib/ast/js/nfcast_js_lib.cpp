@@ -507,7 +507,7 @@ FN(function_bind) {
   f->bound_this = a[0];
   for (int i = 1; i < a.argc; i++) f->bound_args.push_back(a.argv[i]);
   f->length = std::max(0, target->length - std::max(0, a.argc - 1));
-  f->name = I.new_str(u"bound " + (target->name ? target->name->s : std::u16string()));
+  f->name = I.new_str(u"bound " + (target->name ? target->name->s.get() : std::u16string()));
   return NRes::ret(ov(f));
 }
 
