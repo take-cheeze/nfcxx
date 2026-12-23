@@ -61,6 +61,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "mrb_gems.hpp"
@@ -240,7 +241,7 @@ bool read_untyped_natives(const std::string& file,
     error = file + ": cannot open";
     return false;
   }
-  std::set<std::pair<std::string, std::string>> seen;
+  std::set<std::tuple<std::string, std::string, int>> seen;
   for (std::string line; std::getline(in, line);) {
     if (line.empty() || line[0] == '#')
       continue;
@@ -307,8 +308,9 @@ bool read_untyped_natives(const std::string& file,
         return false;
       }
     }
-    if (!seen.insert({u.owner, u.method}).second) {
-      error = file + ": " + u.owner + "#" + u.method + " is declared twice";
+    if (!seen.insert({u.owner, u.method, u.arity}).second) {
+      error = file + ": " + u.owner + "#" + u.method + " (arity " + cols[3] +
+              ") is declared twice";
       return false;
     }
     out.push_back(std::move(u));

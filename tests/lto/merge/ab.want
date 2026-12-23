@@ -1,0 +1,64 @@
+(ir-module "lto" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+
+(abi-type "Pair" 8 4 (leaf 0 w) (leaf 4 w))
+(global "shared_weak" int 4 4 (weak) (init (scalar 0 int (const int 1))))
+(global "table.lto0" int 4 4 (static) (init (scalar 0 int (const int 10))))
+(data "const.lto0" (const (array 3 (const char))) (string "a&\000"))
+(declare "optional_fn" (weak))
+(function "helper.lto0"
+  (ret int)
+  (params (param %0 "x" int))
+  (static)
+  (let %1 int (load int @"table.lto0"))
+  (let %2 int (wadd int %0 %1))
+  (return %2))
+
+(function "tmpl"
+  (ret int)
+  (params)
+  (weak)
+  (return (const int 1)))
+
+(function "main"
+  (ret int)
+  (params)
+  (let %0 int (call int &"helper.lto0" (const int 1)))
+  (let %1 int (call int &"twice" %0))
+  (let %2 int (load int @"counter"))
+  (let %3 int (call int &"tmpl"))
+  (let %4 (ptr char) (bitcast (ptr char) @"const.lto0"))
+  (let %5 int (call int &"overridable"))
+  (eval (call int &"optional_fn"))
+  (eval (call int &"other_optional"))
+  (return %1))
+(global "counter" int 4 4 (init (scalar 0 int (const int 5))))
+(global "maybe" int 4 4 (extern))
+(global "table.lto1" int 4 4 (static) (init (scalar 0 int (const int 20))))
+(data "const.lto1" (const (array 2 (const char))) (string "b\000"))
+(function "helper.lto1"
+  (ret int)
+  (params (param %0 "x" int))
+  (static)
+  (let %1 int (load int @"table.lto1"))
+  (let %2 int (wmul int %0 %1))
+  (return %2))
+
+(function "only_here"
+  (ret int)
+  (params)
+  (static)
+  (return (const int 3)))
+
+(function "overridable"
+  (ret int)
+  (params)
+  (return (const int 2)))
+
+(function "twice"
+  (ret int)
+  (params (param %0 "x" int))
+  (let %1 int (call int &"helper.lto1" %0))
+  (let %2 (ptr char) (bitcast (ptr char) @"const.lto1"))
+  (let %3 int (call int &"only_here"))
+  (eval (call int &"other_optional"))
+  (return %1))
