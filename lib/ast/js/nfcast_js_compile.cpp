@@ -323,7 +323,7 @@ struct Compiler {
         fall = 1;
         break;
       case OP_DUP2: case OP_GET_SUPER_METHOD: fall = 2; break;
-      case OP_NEW_PRIVATE: case OP_GET_HELPER: case OP_ITER_STEP: case OP_ITER_REST: fall = 1; break;
+      case OP_NEW_PRIVATE: case OP_GET_HELPER: case OP_ITER_STEP: case OP_ITER_REST: case OP_NEW_REGEX: fall = 1; break;
       case OP_ITER_DONE: fall = -1; break;
       case OP_GET_PRIVATE: case OP_HAS_PRIVATE: case OP_SET_FIELDS: case OP_STATIC_BLOCK: case OP_SET_HOME: fall = -1; break;
       case OP_SET_PRIVATE: case OP_STATIC_FIELD: fall = -2; break;
@@ -1287,7 +1287,14 @@ struct Compiler {
       case N_NULL: emit(OP_PUSH_NULL); break;
       case N_TRUE: emit(OP_PUSH_TRUE); break;
       case N_FALSE: emit(OP_PUSH_FALSE); break;
-      case N_REGEX: fail("Regular expression literals are not supported", n->line); break;
+      case N_REGEX: {
+        std::string why;
+        RegexProg* probe = regex_compile(n->s, n->strs[0], why);  // an invalid literal is an early error
+        if (!probe) return fail(why, n->line);
+        regex_free(probe);
+        emit(OP_NEW_REGEX, konst(n->s), konst(n->strs[0]));
+        break;
+      }
       case N_SUPER: fail("'super' keyword unexpected here", n->line); break;
       case N_ARRAY: {
         bool plain = true;

@@ -67,6 +67,7 @@ enum Class : std::uint8_t {
   C_SET,
   C_ITER,
   C_GENERATOR,
+  C_REGEXP,
   C_HOST
 };
 
@@ -145,7 +146,7 @@ enum Op : std::uint8_t {
   X(CLOSURE) X(MAKE_CLASS) X(TRY_PUSH) X(TRY_POP) X(FOR_IN_INIT) X(FOR_IN_NEXT) X(FOR_OF_INIT) X(FOR_OF_NEXT) X(THROW_CONST) \
   X(GET_PRIVATE) X(SET_PRIVATE) X(GET_PRIVATE_METHOD) X(HAS_PRIVATE) X(DEFINE_PRIVATE) X(NEW_PRIVATE) X(INIT_FIELDS) X(SET_FIELDS) \
   X(STATIC_FIELD) X(STATIC_BLOCK) X(SET_HOME) X(TO_PROPKEY) X(YIELD) X(DELEGATE) X(GET_HELPER) X(CHECK_ITER_RESULT) \
-  X(ITER_OPEN) X(ITER_STEP) X(ITER_REST) X(ITER_DONE) X(ITER_CLOSE)
+  X(ITER_OPEN) X(ITER_STEP) X(ITER_REST) X(ITER_DONE) X(ITER_CLOSE) X(NEW_REGEX)
 #define X(n) OP_##n,
   NFCAST_JS_OPS(X)
 #undef X
@@ -203,6 +204,21 @@ struct Function : Object {
 
 // What the caller does with a frame's result.
 enum RetKind : std::uint8_t { R_NORMAL, R_SUPER, R_DISCARD, R_FOROF };
+
+// A compiled regular expression (nfcast_js_regex.cpp).
+struct RegexProg;
+// Null with ERR set when PATTERN / FLAGS is not a regular expression.
+RegexProg* regex_compile(const std::u16string& pattern, const std::u16string& flags, std::string& err);
+void regex_free(RegexProg* p);
+int regex_groups(const RegexProg* p);  // with group 0
+const std::vector<std::pair<std::u16string, int>>& regex_names(const RegexProg* p);
+// A match starting exactly at AT: CAPS gets each group's start and end (-1: it did not take part).
+bool regex_match(const RegexProg* p, const std::u16string& s, std::size_t at, std::vector<int>& caps);
+
+struct RegexObj : Object {
+  RegexProg* prog = nullptr;
+  Str *source = nullptr, *flags = nullptr;
+};
 
 // A generator, or the activation of an async function: its frame while it is not running.
 enum GenState : std::uint8_t { G_START, G_SUSPENDED, G_RUNNING, G_DONE };
@@ -306,7 +322,8 @@ struct StateImpl {
   Symbol *sym_iterator = nullptr, *sym_asyncIterator = nullptr, *sym_hasInstance = nullptr, *sym_toPrimitive = nullptr,
          *sym_toStringTag = nullptr, *sym_species = nullptr, *sym_isConcatSpreadable = nullptr, *sym_unscopables = nullptr;
   std::vector<std::pair<Str*, Symbol*>> sym_registry;  // Symbol.for
-  Object *generator_proto = nullptr, *async_generator_proto = nullptr;
+  Object *generator_proto = nullptr, *async_generator_proto = nullptr, *regexp_proto = nullptr;
+  Symbol* sym_match = nullptr;
   std::vector<Value> jobs;  // the promise job queue
   std::size_t job_head = 0;
   Object* generics = nullptr;  // the prelude's array methods for receivers that are not arrays
@@ -451,6 +468,9 @@ struct StateImpl {
   bool agen_drain(GenObj* g);
   bool await_then(Value v, GenObj* co, NativeFn continuation);
   void run_jobs();
+  RegexObj* new_regex(Object* proto);
+  // A regular expression literal's value (false with the SyntaxError pending).
+  bool regex_literal(Str* pattern, Str* flags, Value& out);
   Value iter_result(Value v, bool done);
   // ORDINARY skips a Symbol.hasInstance method (it is what the default one runs).
   bool instance_of(Value v, Value ctor, bool& out, bool ordinary = false);
@@ -472,6 +492,8 @@ void init_lib_more(StateImpl& I);
 // Defines K on O from a property descriptor object. A change the object refuses throws a TypeError, or with REJECTED
 // given sets it and returns true.
 bool define_from_desc(StateImpl& I, Object* o, const Key& k, Value desc, bool* rejected);
+// nfcast_js_regex.cpp: RegExp (after the generics object exists).
+void init_lib_regex(StateImpl& I);
 // nfcast_js_text.cpp: String, Number, Boolean, Symbol, Math and JSON.
 void init_lib_text(StateImpl& I);
 // The prototype of what a constructor native makes: `new.target.prototype` when it is an object (a subclass), else DFLT.

@@ -230,6 +230,10 @@ void StateImpl::free_obj(GcObj* o) {
         case C_SET: delete static_cast<MapObj*>(b); break;
         case C_ITER: delete static_cast<IterObj*>(b); break;
         case C_GENERATOR: delete static_cast<GenObj*>(b); break;
+        case C_REGEXP:
+          regex_free(static_cast<RegexObj*>(b)->prog);
+          delete static_cast<RegexObj*>(b);
+          break;
         case C_HOST: {
           HostObj* h = static_cast<HostObj*>(b);
           if (h->hcls) h->hcls->finalize(h->data);
@@ -267,6 +271,7 @@ void StateImpl::collect() {
   for (Value& v : jobs) mark_value(v);
   mark_obj(generator_proto);
   mark_obj(async_generator_proto);
+  mark_obj(regexp_proto);
   while (!mark_stack.empty()) {
     GcObj* o = mark_stack.back();
     mark_stack.pop_back();
@@ -325,6 +330,10 @@ void StateImpl::collect() {
             for (Value& v : it->keys) mark_value(v);
             break;
           }
+          case C_REGEXP:
+            mark_obj(static_cast<RegexObj*>(b)->source);
+            mark_obj(static_cast<RegexObj*>(b)->flags);
+            break;
           case C_GENERATOR: {
             GenObj* g = static_cast<GenObj*>(b);
             mark_obj(g->fn);

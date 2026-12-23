@@ -1287,6 +1287,12 @@ reload:
         sp--;
         break;
       case OP_ITER_CLOSE: CHECK(iter_close(base[in.a], in.b != 0)); break;
+      case OP_NEW_REGEX: {
+        Value r;
+        CHECK(regex_literal(as_str(code->consts[in.a]), as_str(code->consts[in.b]), r));
+        *sp++ = r;
+        break;
+      }
       case OP_GET_HELPER: *sp++ = get_data(generics, as_str(code->consts[in.a])); break;
       case OP_CHECK_ITER_RESULT:
         if (sp[-1].t != T_OBJ) {

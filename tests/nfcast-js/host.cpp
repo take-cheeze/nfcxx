@@ -163,7 +163,9 @@ static void test_natives() {
   Result syn = S.exec("var a = ;", "syn.js");
   CHECK(syn.exc_type == "SyntaxError" && syn.message.find("syn.js:1") != std::string::npos, "a syntax error: %s", syn.message.c_str());
   CHECK(run(S, "x = `unterminated") == "!SyntaxError: Unterminated template literal (host.js:1)", "a lexer error");
-  CHECK(run(S, "/re/.test('x')").find("!SyntaxError: Regular expression literals are not supported") == 0, "what is not supported says so");
+  CHECK(run(S, "'<hp:50> <mp:8>'.replace(/<(\\w+):(\\d+)>/g, (m, k, v) => k + '=' + v * 2)") == "hp=100 mp=16", "a regular expression");
+  CHECK(run(S, "/(/").find("!SyntaxError: Invalid regular expression") == 0, "an invalid regular expression literal");
+  CHECK(run(S, "1n").find("!SyntaxError: BigInt literals are not supported") == 0, "what is not supported says so");
   CHECK(run(S, "function* g() { yield 1; yield* [2, 3] } [...g()].join()") == "1,2,3", "a generator");
   // Promise jobs run before exec returns; a native is called from one.
   CHECK(run(S, "var seen = []; async function f(x) { seen.push(await add(x, 1)); return 'done' } f(1).then(v => seen.push(v)); seen.push('sync'); seen.join()") == "sync",

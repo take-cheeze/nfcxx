@@ -1432,6 +1432,228 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     }
   }
   Object.defineProperty(Promise.prototype, Symbol.toStringTag, { value: 'Promise', configurable: true });
+  // ---- RegExp: the methods over RegExp.prototype.exec, as the specification words them ----
+  var RP = RegExp.prototype, SP = String.prototype, builtinExec = RP.exec;
+  function advance(s, i, unicode) {
+    if (!unicode || i + 1 >= s.length) return i + 1;
+    var c = s.charCodeAt(i);
+    if (c < 0xD800 || c > 0xDBFF) return i + 1;
+    var d = s.charCodeAt(i + 1);
+    return d >= 0xDC00 && d <= 0xDFFF ? i + 2 : i + 1;
+  }
+  function regExpExec(R, S) {
+    var exec = R.exec;
+    if (typeof exec === 'function') {
+      var r = exec.call(R, S);
+      if (r !== null && !isObj(r)) throw new TypeError('The result of a RegExp exec method must be an object or null');
+      return r;
+    }
+    return builtinExec.call(R, S);
+  }
+  function rxThis(x, name) { if (!isObj(x)) throw new TypeError('RegExp.prototype.' + name + ' called on incompatible receiver ' + String(x)); return x; }
+  function isRegExp(x) {
+    if (!isObj(x)) return false;
+    var m = x[Symbol.match];
+    return m !== undefined ? !!m : G.isRegExpObject(x);
+  }
+  function getSubstitution(matched, str, position, captures, named, replacement) {
+    var r = '', m = captures.length, tail = position + matched.length;
+    for (var i = 0; i < replacement.length; i++) {
+      var c = replacement[i];
+      if (c !== '$' || i + 1 >= replacement.length) { r += c; continue; }
+      var d = replacement[i + 1];
+      if (d === '$') { r += '$'; i++; }
+      else if (d === '&') { r += matched; i++; }
+      else if (d === '`') { r += str.slice(0, position); i++; }
+      else if (d === "'") { if (tail < str.length) r += str.slice(tail); i++; }
+      else if (d >= '0' && d <= '9') {
+        var n = +d, used = 1, e = replacement[i + 2];
+        if (e >= '0' && e <= '9' && n * 10 + +e >= 1 && n * 10 + +e <= m) { n = n * 10 + +e; used = 2; }
+        if (n >= 1 && n <= m) { var cap = captures[n - 1]; if (cap !== undefined) r += cap; i += used; }
+        else r += '$';
+      } else if (d === '<' && named !== undefined) {
+        var close = replacement.indexOf('>', i + 2);
+        if (close < 0) r += '$';
+        else { var nc = named[replacement.slice(i + 2, close)]; if (nc !== undefined) r += String(nc); i = close; }
+      } else r += '$';
+    }
+    return r;
+  }
+  function toInt(x) { x = Number(x); return x !== x ? 0 : Math.trunc(x); }
+  def(RP, 'test', function test(s) { return regExpExec(rxThis(this, 'test'), String(s)) !== null; });
+  def(RP, 'toString', function toString() { rxThis(this, 'toString'); return '/' + String(this.source) + '/' + String(this.flags); });
+  Object.defineProperty(RP, 'flags', { configurable: true, get: { flags() {
+    rxThis(this, 'flags');
+    var r = '';
+    if (this.hasIndices) r += 'd';
+    if (this.global) r += 'g';
+    if (this.ignoreCase) r += 'i';
+    if (this.multiline) r += 'm';
+    if (this.dotAll) r += 's';
+    if (this.unicode) r += 'u';
+    if (this.unicodeSets) r += 'v';
+    if (this.sticky) r += 'y';
+    return r;
+  } }.flags });
+  var rxMethods = {
+    match(string) {
+      var rx = rxThis(this, '@@match'), S = String(string), flags = String(rx.flags);
+      if (flags.indexOf('g') < 0) return regExpExec(rx, S);
+      var full = flags.indexOf('u') >= 0 || flags.indexOf('v') >= 0, A = [], n = 0;
+      rx.lastIndex = 0;
+      for (;;) {
+        var r = regExpExec(rx, S);
+        if (r === null) return n === 0 ? null : A;
+        var m = String(r[0]);
+        A[n++] = m;
+        if (m === '') rx.lastIndex = advance(S, toLen(rx.lastIndex), full);
+      }
+    },
+    replace(string, replaceValue) {
+      var rx = rxThis(this, '@@replace'), S = String(string), functional = typeof replaceValue === 'function';
+      if (!functional) replaceValue = String(replaceValue);
+      var flags = String(rx.flags), global = flags.indexOf('g') >= 0, full = false, results = [], r;
+      if (global) { full = flags.indexOf('u') >= 0 || flags.indexOf('v') >= 0; rx.lastIndex = 0; }
+      for (;;) {
+        r = regExpExec(rx, S);
+        if (r === null) break;
+        results.push(r);
+        if (!global) break;
+        if (String(r[0]) === '') rx.lastIndex = advance(S, toLen(rx.lastIndex), full);
+      }
+      var acc = '', next = 0;
+      for (var k = 0; k < results.length; k++) {
+        r = results[k];
+        var n = toLen(r.length), matched = String(r[0]), pos = Math.max(Math.min(toInt(r.index), S.length), 0), caps = [];
+        for (var j = 1; j < n; j++) { var c = r[j]; caps.push(c === undefined ? c : String(c)); }
+        var named = r.groups, rep;
+        if (functional) {
+          var args = [matched].concat(caps, pos, S);
+          if (named !== undefined) args.push(named);
+          rep = String(replaceValue.apply(undefined, args));
+        } else {
+          if (named !== undefined) named = Object(named);
+          rep = getSubstitution(matched, S, pos, caps, named, replaceValue);
+        }
+        if (pos >= next) { acc += S.slice(next, pos) + rep; next = pos + matched.length; }
+      }
+      return next >= S.length ? acc : acc + S.slice(next);
+    },
+    search(string) {
+      var rx = rxThis(this, '@@search'), S = String(string), previous = rx.lastIndex;
+      if (!Object.is(previous, 0)) rx.lastIndex = 0;
+      var r = regExpExec(rx, S), current = rx.lastIndex;
+      if (!Object.is(current, previous)) rx.lastIndex = previous;
+      return r === null ? -1 : r.index;
+    },
+    split(string, limit) {
+      var rx = rxThis(this, '@@split'), S = String(string), C = species(rx, RegExp), flags = String(rx.flags);
+      var full = flags.indexOf('u') >= 0 || flags.indexOf('v') >= 0;
+      var splitter = new C(rx, flags.indexOf('y') >= 0 ? flags : flags + 'y'), A = [];
+      var lim = limit === undefined ? 4294967295 : Number(limit) >>> 0;
+      if (lim === 0) return A;
+      if (S.length === 0) { if (regExpExec(splitter, S) === null) A.push(S); return A; }
+      var p = 0, q = 0;
+      while (q < S.length) {
+        splitter.lastIndex = q;
+        var z = regExpExec(splitter, S);
+        if (z === null) { q = advance(S, q, full); continue; }
+        var e = Math.min(toLen(splitter.lastIndex), S.length);
+        if (e === p) { q = advance(S, q, full); continue; }
+        A.push(S.slice(p, q));
+        if (A.length === lim) return A;
+        p = e;
+        for (var i = 1, n = toLen(z.length); i < n; i++) { A.push(z[i]); if (A.length === lim) return A; }
+        q = p;
+      }
+      A.push(S.slice(p));
+      return A;
+    },
+    matchAll(string) {
+      var rx = rxThis(this, '@@matchAll'), S = String(string), C = species(rx, RegExp), flags = String(rx.flags);
+      var matcher = new C(rx, flags), global = flags.indexOf('g') >= 0, full = flags.indexOf('u') >= 0 || flags.indexOf('v') >= 0, done = false;
+      matcher.lastIndex = toLen(rx.lastIndex);
+      var it = Object.create(rxStringIteratorProto);
+      it.next = undefined;
+      delete it.next;
+      rxIterState.set(it, function () {
+        if (done) return { value: undefined, done: true };
+        var r = regExpExec(matcher, S);
+        if (r === null) { done = true; return { value: undefined, done: true }; }
+        if (!global) { done = true; return { value: r, done: false }; }
+        if (String(r[0]) === '') matcher.lastIndex = advance(S, toLen(matcher.lastIndex), full);
+        return { value: r, done: false };
+      });
+      return it;
+    }
+  };
+  var rxIterState = new Map();  // matchAll iterators -> their step (they stay alive: nfcast-js has no weak maps yet)
+  var rxStringIteratorProto = Object.create(Object.getPrototypeOf([][Symbol.iterator]()), {
+    next: { value: { next() {
+      var step = rxIterState.get(this);
+      if (!step) throw new TypeError('next method called on incompatible receiver');
+      return step();
+    } }.next, writable: true, configurable: true }
+  });
+  Object.defineProperty(rxStringIteratorProto, Symbol.toStringTag, { value: 'RegExp String Iterator', configurable: true });
+  def(RP, Symbol.match, rxMethods.match);
+  def(RP, Symbol.replace, rxMethods.replace);
+  def(RP, Symbol.search, rxMethods.search);
+  def(RP, Symbol.split, rxMethods.split);
+  def(RP, Symbol.matchAll, rxMethods.matchAll);
+  function strThis(x, name) { if (x === undefined || x === null) throw new TypeError('String.prototype.' + name + ' called on null or undefined'); return x; }
+  var nativeReplace = SP.replace, nativeReplaceAll = SP.replaceAll, nativeSplit = SP.split;
+  function viaSymbol(sym, fallbackFlags) {
+    return function (o, regexp) {
+      if (regexp !== undefined && regexp !== null) {
+        var m = regexp[sym];
+        if (m !== undefined && m !== null) return m.call(regexp, o);
+      }
+      var S = String(o), rx = fallbackFlags === undefined ? new RegExp(regexp) : new RegExp(regexp, fallbackFlags);
+      return rx[sym](S);
+    };
+  }
+  var doMatch = viaSymbol(Symbol.match), doSearch = viaSymbol(Symbol.search), doMatchAll = viaSymbol(Symbol.matchAll, 'g');
+  def(SP, 'match', function match(regexp) { return doMatch(strThis(this, 'match'), regexp); });
+  def(SP, 'search', function search(regexp) { return doSearch(strThis(this, 'search'), regexp); });
+  def(SP, 'matchAll', function matchAll(regexp) {
+    strThis(this, 'matchAll');
+    if (regexp !== undefined && regexp !== null && isRegExp(regexp)) {
+      var flags = regexp.flags;
+      if (flags === undefined || flags === null) throw new TypeError('The flags of the regular expression are undefined');
+      if (String(flags).indexOf('g') < 0) throw new TypeError('String.prototype.matchAll called with a non-global RegExp argument');
+    }
+    return doMatchAll(this, regexp);
+  });
+  def(SP, 'replace', function replace(searchValue, replaceValue) {
+    strThis(this, 'replace');
+    if (searchValue !== undefined && searchValue !== null) {
+      var r = searchValue[Symbol.replace];
+      if (r !== undefined && r !== null) return r.call(searchValue, this, replaceValue);
+    }
+    return nativeReplace.call(this, searchValue, replaceValue);
+  });
+  def(SP, 'replaceAll', function replaceAll(searchValue, replaceValue) {
+    strThis(this, 'replaceAll');
+    if (searchValue !== undefined && searchValue !== null) {
+      if (isRegExp(searchValue)) {
+        var flags = searchValue.flags;
+        if (flags === undefined || flags === null) throw new TypeError('The flags of the regular expression are undefined');
+        if (String(flags).indexOf('g') < 0) throw new TypeError('replaceAll must be called with a global RegExp');
+      }
+      var r = searchValue[Symbol.replace];
+      if (r !== undefined && r !== null) return r.call(searchValue, this, replaceValue);
+    }
+    return nativeReplaceAll.call(this, searchValue, replaceValue);
+  });
+  def(SP, 'split', function split(separator, limit) {
+    strThis(this, 'split');
+    if (separator !== undefined && separator !== null) {
+      var s = separator[Symbol.split];
+      if (s !== undefined && s !== null) return s.call(separator, this, limit);
+    }
+    return nativeSplit.call(this, separator, limit);
+  });
   // What `for await` walks: the object's async iterator, or its sync one with each value awaited.
   G.asyncIter = function (obj) {
     var m = obj[Symbol.asyncIterator];
@@ -1650,6 +1872,7 @@ void StateImpl::init_lib() {
 
   init_lib_more(*this);
   generics = new_object(nullptr);
+  init_lib_regex(*this);
   Value installer, ignored;
   generator_proto = new_object(iter_proto);
   def(generator_proto, "next", gen_resume, 1, num(0));
