@@ -78,3 +78,113 @@ class MonomirFunctionCache
     (Digest::SHA256.new << File.basename(@path) << text).hexdigest
   end
 end
+
+# The assembly of a function, kept by a key of its MIR (docs/notes/mrustc-speed.md, "The assembly cache"). A function
+# whose entry is found is not lowered: the SSA step (PathbAsmCache in scripts/pathb-function-cache.rb) appends the kept
+# text to the module's assembly, and writes the entries of the functions that were lowered.
+#
+# The key of a function is the digest of its MIR after the whole-module rewrites, under a version that covers the
+# toolchain and options (mir-context), the types, every function header, the drop plans and forwarders (the context of
+# MonomirFunctionCache) and the statics with their initializers. An entry also lists the key of every function its text
+# refers to, directly or through those: a function is restored only when each still has that key, since the emitter
+# reads facts of a callee's body (whether it can unwind).
+class MonomirAsmCache
+  FORMAT = "asm-1"
+
+  def self.open(input, context, statics)
+    tmp = File.dirname(input)
+    return nil unless ENV["NFCXX_ASM_CACHE"] == tmp
+
+    stamp = File.read(File.join(tmp, "mir-context"))
+    version = Digest::SHA256.hexdigest(Marshal.dump([FORMAT, stamp, context, statics,
+      ENV["MRUSTC_MONOMIR_BSF"], ENV["MRUSTC_MONOMIR_VECTORIZE"]]))
+    new(tmp, File.join(ENV.fetch("NFCXX_CACHE"), "mrustc", "asm", version))
+  rescue SystemCallError, KeyError
+    nil
+  end
+
+  def initialize(tmp, dir)
+    @tmp = tmp
+    @dir = dir
+    @version = File.basename(dir)
+    @keys = {}
+    @state = {}
+    # The SSA step marks the directory once it has stored under this version: the options it refuses the cache for
+    # are part of the version, so a marked directory is one it will append restored text for.
+    @restore = File.file?(File.join(dir, "ok"))
+    @hits = @misses = 0
+  end
+
+  # Every function with a body, before the first is lowered: a restored function's entry is checked against the keys
+  # of the functions it refers to, which may come later in the module. A name declared twice has no key.
+  def declare(name, fn, sound)
+    name = name.gsub("__DOLLAR__", "$")
+    if @keys.key?(name) || !sound || name.match?(/\s/)
+      @keys[name] = nil
+    else
+      @keys[name] = Digest::SHA256.hexdigest(@version + Marshal.dump(fn))
+    end
+  end
+
+  # A definition the translator writes itself, the same in every module of this version (the allocator shims, main):
+  # the functions get a key by their name, for the entries that call them, and the globals are named as stable.
+  def fixed(functions, globals)
+    functions.each do |name|
+      @keys[name] = Digest::SHA256.hexdigest(@version + "fixed " + name)
+      @state[name] = "F"
+    end
+    @stable = globals.map { |name| name.gsub("__DOLLAR__", "$") }
+  end
+
+  # A function lowered here from its header alone (the atomic loads and stores).
+  def lowered(name)
+    name = name.gsub("__DOLLAR__", "$")
+    @state[name] = "L" if @keys[name]
+  end
+
+  def restore(name)
+    name = name.gsub("__DOLLAR__", "$")
+    key = @keys[name]
+    return false unless key
+
+    @state[name] = "L"
+    @misses += 1
+    return false unless @restore
+
+    path = File.join(@dir, key)
+    return false unless File.file?(path)
+
+    checksum, body = File.binread(path).split("\n", 2)
+    return false unless body && checksum == Digest::SHA256.hexdigest(body)
+
+    deps = body[0, body.index("\n") || 0]
+    return false unless deps.start_with?("deps")
+
+    ok = deps.split.drop(1).all? do |dep|
+      sym, want = dep.split("=", 2)
+      want && @keys[sym] == want
+    end
+    return false unless ok
+
+    @state[name] = "R"
+    @hits += 1
+    @misses -= 1
+    true
+  rescue SystemCallError, ArgumentError
+    false
+  end
+
+  # asm-keys: the directory, then `STATE KEY NAME` for each function with a key that this run lowered (L), left to
+  # its entry (R) or wrote itself (F), and `S NAME` for each static and fixed global, which every module of this
+  # version defines. A lowered function is not listed, and so not stored, when an intrinsic was not translated.
+  def finish
+    lines = [@dir]
+    @state.each { |name, state| lines << "#{state} #{@keys[name]} #{name}" unless state == "L" && $unknown_intrinsics }
+    (@stable || []).each { |name| lines << "S #{name}" }
+    File.write(File.join(@tmp, "asm-keys"), lines.join("\n") + "\n")
+    log = ENV["NFCXX_CACHE_LOG"]
+    File.open(log, "a") { |f| f.puts "mrustc-asm hits=#{@hits} misses=#{@misses}" } unless log.to_s.empty?
+  rescue SystemCallError
+    raise if @state.value?("R")
+  end
+end

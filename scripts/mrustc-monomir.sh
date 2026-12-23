@@ -15,6 +15,7 @@
 #                     (default <MRUSTC_STD>/nfcxx-snapshot)
 #   MRUSTC_STD=<dir>  directory with the standard library objects (default build/mrustc/src/output-1.90.0)
 #   MRUSTC_NFCC_KEEP=1  keep the intermediate files, for debugging
+#   NFCXX_NO_ASM_CACHE=1  with a cache: lower every function, restore none from its kept assembly
 #   MRUSTC_MONOMIR_OWN=1  translate every function of the dump (static), so none comes from the gcc-built std
 # The edition defaults to 2021 (pass --edition to override it; mrustc's own default is 2015).
 set -euo pipefail
@@ -124,9 +125,32 @@ warm_ssa_cache() {
   local dir
   dir=$(mktemp -d) || return 0
   cp "$tmp/prog.ir" "$dir/prog.ir" || { rm -rf "$dir"; return 0; }
-  ( unset NFCXX_CACHE_LOG
+  # (the assembly cache's keys go with the IR, so the warm run stores the entries too)
+  ( unset NFCXX_CACHE_LOG NFCXX_ASM_CACHE
+    if [ -f "$tmp/asm-keys" ] && cp "$tmp/asm-keys" "$dir/asm-keys"; then export NFCXX_ASM_CACHE="$dir"; fi
     nice "${ssa[@]}" "${entry[@]}" "$root/scripts/pathb-ssa-build" "$@" -o "$dir/prog.s" "$dir/prog.ir"
     rm -rf "$dir" ) </dev/null >/dev/null 2>&1 &
+}
+
+# A function the translator left to the assembly cache is in the assembly only if the SSA step appended it (asm-done).
+asm_cache_check() {
+  grep -qs '^R ' "$tmp/asm-keys" || return 0
+  [ -f "$tmp/asm-done" ]
+}
+
+# A backend step failed. If functions came from the assembly cache (an entry removed or damaged between the two
+# steps, say), the backend runs once more without it; else the build stops with the step's message.
+backend_failed() {
+  if grep -qs '^R ' "$tmp/asm-keys"; then
+    echo "mrustc-monomir: $1; compiling again without the assembly cache" >&2
+    rm -f "$tmp/asm-keys" "$tmp/asm-done"
+    unset NFCXX_ASM_CACHE
+    export NFCXX_NO_ASM_CACHE=1
+    compile_backend
+    return
+  fi
+  echo "mrustc-monomir: $1" >&2
+  exit 1
 }
 
 # Function and object caching install Ruby hooks in pathb-ssa-build.
@@ -139,7 +163,8 @@ run_ssa() {
     auto|ruby|mrbbc) ;;
     *) echo "NFCXX_PATHB_SSA_BUILD_BACKEND must be auto, ruby or mrbbc" >&2; return 2 ;;
   esac
-  if { [ -z "$cache_state" ] || [ "$mode" = mrbbc ] || [ ! -d "$cache/mrustc/ssa" ]; } && [ "$mode" != ruby ]; then
+  if { [ -z "$cache_state" ] || [ "$mode" = mrbbc ] || [ ! -d "$cache/mrustc/ssa" ]; } && [ "$mode" != ruby ] &&
+     ! grep -qs '^R ' "$tmp/asm-keys"; then
     . "$root/scripts/nfcxx-mrbbc-fresh.sh"
     if nfcxx_mrbbc_fresh "$root" "$exe"; then
       if [ "$mode" = mrbbc ] || [ "$bytes" -le "$limit" ]; then
@@ -181,12 +206,15 @@ compile_backend() {
         tr_fn_cache=1
       fi
     fi
+    # (the session's compile request turns the assembly cache on with both function caches and no object cache)
+    [ -z "${NFCXX_NO_ASM_CACHE:-}" ] || tr_fn_cache=0
     backend_request compile "${backend_err_log:-}" "$vectorize" "${NFCXX_CACHE:-}" "${NFCXX_CACHE_LOG:-}" \
       "$tr_fn_cache" "$ssa_fn_cache" "$obj_cache" "${NFCXX_SSA_JOBS:-}" "${MRUSTC_AS:-}" "${MRUSTC_PARTIAL_LD:-}" \
       "$tmp/prog.mir" "$tmp/prog.ir" "$tmp/prog.s" ${own[@]+"${own[@]}"} -- ${backend[@]+"${backend[@]}"} ||
-      { echo "mrustc-monomir: backend session failed" >&2; exit 1; }
+      { backend_failed "backend session failed"; return; }
+    asm_cache_check || { backend_failed "the assembly cache's functions were not appended"; return; }
     if grep -q '_x24_' "$tmp/prog.s"; then sed -i "s/_x24_/\$/g" "$tmp/prog.s" || exit 1; fi   # Undo QBE escaping of hashed symbols.
-    as "$tmp/prog.s" -o "$tmp/prog.o" || { echo "mrustc-monomir: as failed" >&2; exit 1; }
+    as "$tmp/prog.s" -o "$tmp/prog.o" || { backend_failed "as failed"; return; }
     shopt -s nullglob
     local parts=("$tmp"/leaf-*.o "$tmp"/parts/*.o)
     shopt -u nullglob
@@ -214,6 +242,10 @@ compile_backend() {
   if [ -n "$cache_state" ]; then
     if [ "${NFCXX_SSA_OBJECT_CACHE:-}" = 1 ] && [ -n "${MRUSTC_PARTIAL_LD:-}" ]; then
       ssa+=(-r"$root/scripts/pathb-object-cache.rb")
+    elif [ -f "$tmp/mir-context" ] && [ -z "${MRUSTC_MONOMIR_OWN:-}" ] && [ -z "${NFCXX_NO_ASM_CACHE:-}" ] &&
+         [ "${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto}" != mrbbc ]; then
+      # The assembly cache (MonomirAsmCache, PathbAsmCache): both steps find asm-keys in this directory.
+      export NFCXX_ASM_CACHE="$tmp"
     fi
     if [ -f "$tmp/mir-context" ] && [ -z "${MRUSTC_MONOMIR_OWN:-}" ]; then
       translate+=("-r$root/scripts/monomir-function-cache.rb")
@@ -233,14 +265,15 @@ compile_backend() {
     scan=1
   fi
   MRUSTC_MONOMIR_VECTORIZE=$vectorize MRUSTC_MONOMIR_BSF=$scan "${translate[@]}" "${entry[@]}" "$root/scripts/monomir-to-pathb.rb" ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" ||
-    { echo "mrustc-monomir: monomir-to-pathb failed" >&2; exit 1; }
+    { backend_failed "monomir-to-pathb failed"; return; }
   # The SSA route (scripts/pathb-ssa-build: IR -> SSA -> QBE -> assembly). Dollar placeholders are
   # normalized by monomir-to-pathb, but keep a no-op-safe sed for old intermediate producers.
   if grep -q '__DOLLAR__' "$tmp/prog.ir"; then sed -i 's/__DOLLAR__/$/g' "$tmp/prog.ir" || exit 1; fi
   run_ssa ${backend[@]+"${backend[@]}"} -o "$tmp/prog.s" "$tmp/prog.ir" ||
-    { echo "mrustc-monomir: pathb-ssa-build failed" >&2; exit 1; }
+    { backend_failed "pathb-ssa-build failed"; return; }
+  asm_cache_check || { backend_failed "the assembly cache's functions were not appended"; return; }
   if grep -q '_x24_' "$tmp/prog.s"; then sed -i "s/_x24_/\$/g" "$tmp/prog.s" || exit 1; fi   # Undo QBE escaping of hashed symbols.
-  as "$tmp/prog.s" -o "$tmp/prog.o" || { echo "mrustc-monomir: as failed" >&2; exit 1; }
+  as "$tmp/prog.s" -o "$tmp/prog.o" || { backend_failed "as failed"; return; }
 
   shopt -s nullglob
   local parts=("$tmp"/leaf-*.o "$tmp"/parts/*.o)

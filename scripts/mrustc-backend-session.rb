@@ -95,6 +95,7 @@ while (fields = read_request($stdin))
     rc = run_forked(err_log) do
       ENV["MRUSTC_MONOMIR_VECTORIZE"] = vec
       ENV["MRUSTC_MONOMIR_BSF"] = bsf
+      ENV.delete("NFCXX_ASM_CACHE")
       set_or_delete_env("NFCXX_CACHE", cache_dir)
       set_or_delete_env("NFCXX_CACHE_LOG", cache_log)
       set_or_delete_env("MRUSTC_AS", as_path)
@@ -110,6 +111,7 @@ while (fields = read_request($stdin))
       set_or_delete_env("NFCXX_CACHE", cache_dir)
       set_or_delete_env("NFCXX_CACHE_LOG", cache_log)
       set_or_delete_env("NFCXX_SSA_JOBS", jobs)
+      ENV.delete("NFCXX_ASM_CACHE")
       set_or_delete_env("MRUSTC_AS", as_path)
       set_or_delete_env("MRUSTC_PARTIAL_LD", partial_ld)
       require_relative "pathb-function-cache" if fn_cache == "1"
@@ -133,6 +135,12 @@ while (fields = read_request($stdin))
       set_or_delete_env("MRUSTC_PARTIAL_LD", partial_ld)
       require_relative "pathb-object-cache" if obj_cache == "1"
       Object.send(:remove_const, :MonomirFunctionCache) if tr_fn_cache != "1" && defined?(MonomirFunctionCache)
+      # The assembly cache needs both steps' hooks: the translator leaves functions out that the SSA step appends.
+      if tr_fn_cache == "1" && ssa_fn_cache == "1" && obj_cache != "1" && ENV["NFCXX_NO_ASM_CACHE"].to_s.empty?
+        ENV["NFCXX_ASM_CACHE"] = File.dirname(mir_file)
+      else
+        ENV.delete("NFCXX_ASM_CACHE")
+      end
       tr_rc = MONOMIR_MAIN.call([*own_args, mir_file, ir_file])
       exit(tr_rc) if tr_rc != 0
       # Match mrustc-monomir.sh: only run parallel SSA when IR is large enough.

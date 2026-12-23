@@ -4502,6 +4502,30 @@ if defined?(MonomirFunctionCache) && !$borrow && !$lib && !$linkage
     $extern_map, fn_path_map, iterator_paths, drop_plans, forwarders, src.scan(/^fn .+$/)])
 end
 leaves = RustLeafCache.new(File.dirname(input)) if defined?(RustLeafCache) && !$borrow && !$lib && !$linkage
+# The assembly cache (MonomirAsmCache): a function whose entry holds is left out of the IR. Its key is sound where the
+# lowered text depends on the function and the context alone, which is where MonomirFunctionCache keeps it too.
+asm_cache = nil
+if lowered && !leaves && defined?(MonomirAsmCache)
+  asm_cache = MonomirAsmCache.open(input, [types, $statics_names, $statics_types,
+    $extern_map, fn_path_map, iterator_paths, drop_plans, forwarders, src.scan(/^fn .+$/)], statics)
+end
+if asm_cache
+  functions.each do |fn|
+    next if fn[:body].nil?
+
+    name, = parse_fn_header(fn[:header])
+    # (a function-valued operand reads its callee's parameter list from the dump: the headers are in the context)
+    plain = !(name == "main" || name.start_with?("panic_impl"))
+    name = $extern_map[name] if $extern_map[name]
+    asm_cache.declare(name, fn, plain)
+  end
+  # the definitions written after the loop (not the 128-bit helpers and the TypeId objects, which depend on what
+  # was lowered: a function that refers to one is not stored)
+  asm_cache.fixed(%w[__rust_alloc __rust_dealloc __rust_realloc __rust_alloc_zeroed __rust_no_alloc_shim_is_unstable_v2
+                     __rust_alloc_error_handler_should_panic_v2 __rust_alloc_error_handler panic_impl main],
+                  statics.map { |st| pb_sym(st[:name]) } +
+                  %w[mrustc_panic_target mrustc_panic_value __rust_alloc_error_handler_should_panic __rust_no_alloc_shim_is_unstable])
+end
 functions.each do |fn|
   header = fn[:header]
   name, params_str, ret = parse_fn_header(header)
@@ -4539,6 +4563,7 @@ functions.each do |fn|
     end
     func_text << ")"
     lines << func_text.join("\n")
+    asm_cache.lowered(name) if asm_cache
     next
   end
   params = parse_params_str(params_str)
@@ -4554,6 +4579,7 @@ functions.each do |fn|
   body = fn[:body]
   specialized = fn[:specialized]
   next if leaves && leaves.restore(name, header, body)
+  next if asm_cache && asm_cache.restore(name)
   if lowered && (cached = lowered.lookup(fn))
     lines << cached
     next
@@ -5255,6 +5281,7 @@ end
 
 lowered.report if lowered
 leaves.finish if leaves
+asm_cache.finish if asm_cache
 
 if $borrow
   # Trusted summaries of the standard library functions the program calls (scripts/monomir-std.rb).

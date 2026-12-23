@@ -166,4 +166,70 @@ check hit digests
 : >objects/mrustc/file-digests  # a damaged record is ignored and written again
 check hit digests
 unset NFCXX_QBE
+# The assembly cache: a function whose MIR, and that of everything it calls, is as it was is not lowered again, and its
+# kept assembly is appended. Each build's output is the program's, whatever was restored.
+asm_source() {
+  cat >main.rs <<EOF
+use std::hint::black_box;
+#[inline(never)] fn leaf(x: u32, n: u32) -> u32 { let mut a = x; for i in 0..n { a = a.wrapping_mul(3).wrapping_add(i + $1); } a }
+#[inline(never)] fn caller(x: u32, n: u32) -> u32 { let mut s = 0u32; for i in 0..n { s = s.wrapping_add(leaf(x + i, 4)); } s }
+#[inline(never)] fn other(x: u32, n: u32) -> u32 { let mut a = x; for i in 0..n { a = (a ^ $2).rotate_left(i % 7); } a }
+#[inline(never)] fn text(n: u32) -> String { let mut s = String::new(); for i in 0..n { s.push_str(&format!("{}$3", i)); } s }
+static TABLE: [u32; 3] = [1, $4, 3];
+#[inline(never)] fn table(n: usize) -> u32 { let mut s = 0; for i in 0..n { s += TABLE[i % 3]; } s }
+#[inline(never)] fn half(x: f64, n: u32) -> f64 { let mut a = x; for _ in 0..n { a = a * 0.5 + 0.25; } a }
+fn main() {
+    println!("{} {} {} {} {}", caller(black_box(1), black_box(5)), other(black_box(2), black_box(9)),
+             text(black_box(3)), table(black_box(7)), half(black_box(3.0), black_box(4)));
+}
+EOF
+}
+asm_hits() { sed -n 's/^mrustc-asm hits=\([0-9]*\) .*/\1/p' cache.log; }
+# (the expected output is that of a build with no cache)
+asm_check() {
+  "$driver" main.rs -o reference
+  check miss "$(./reference)"
+}
+asm_source 1 5 lit 2
+asm_check
+grep -Eq '^mrustc-asm-emit restored=0 stored=[1-9]' cache.log || { cat cache.log; exit 1; }
+# an edit of one function: the others come from their entries (text's literals, table's static and half's constants
+# with them)
+asm_source 1 6 lit 2
+asm_check
+grep -Eq '^mrustc-asm-emit restored=[1-9]' cache.log || { cat cache.log; exit 1; }
+other_hits=$(asm_hits)
+# an edit of a callee: its caller is lowered again too (an entry holds while every function it reaches has its key)
+asm_source 2 6 lit 2
+asm_check
+leaf_hits=$(asm_hits)
+[ "$leaf_hits" -lt "$other_hits" ] || { echo "the caller of an edited function was restored ($leaf_hits, $other_hits)"; exit 1; }
+# a literal, then a static's initializer: the version covers the statics, so nothing is restored
+asm_source 2 6 LIT 2
+asm_check
+asm_source 2 6 LIT 9
+asm_check
+[ "$(asm_hits)" = 0 ] || { echo "a static changed and functions were restored"; cat cache.log; exit 1; }
+asm_source 3 6 LIT 9
+asm_check
+grep -Eq '^mrustc-asm-emit restored=[1-9]' cache.log || { cat cache.log; exit 1; }
+# off: nothing is restored or stored
+asm_source 4 6 LIT 9
+NFCXX_NO_ASM_CACHE=1 asm_check
+! grep -q '^mrustc-asm' cache.log || { cat cache.log; exit 1; }
+# a damaged entry is not used
+for entry in objects/mrustc/asm/*/*; do
+  case $entry in */ok) ;; *) printf x >>"$entry" ;; esac
+done
+asm_source 5 6 LIT 9
+asm_check
+[ "$(asm_hits)" = 0 ] || { echo "damaged entries were restored"; cat cache.log; exit 1; }
+# the compiled helper has no hooks: with it nothing is restored
+asm_source 6 6 LIT 9
+"$driver" main.rs -o reference
+: >cache.log
+if NFCXX_PATHB_SSA_BUILD_BACKEND=mrbbc "$driver" --cache=objects --cache-log=cache.log main.rs -o program 2>/dev/null; then
+  [[ $(./program) == "$(./reference)" ]]
+  ! grep -q '^mrustc-asm-emit' cache.log || { cat cache.log; exit 1; }
+fi
 echo "mrustc cache checks passed"

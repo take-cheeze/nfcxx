@@ -384,3 +384,51 @@ already avoids.
 The cache helper hashed the compiler and the library's metadata at every lookup and store (IO and SHA-256 were 80% of its
 profile); it now keeps each file's digest with the file's identity (`FileDigests` in `scripts/mrustc-cache.rb`), which
 took the lookup from 41 ms to 22 ms.
+
+## The assembly cache
+
+With a cache directory, a function's assembly is kept by a key of its MIR, and a later build that finds the entry does not
+lower the function at all: the translator leaves it out of the IR, the SSA step never sees it, and its text is appended to
+the module's assembly. `MonomirAsmCache` (`scripts/monomir-function-cache.rb`) is the translator's side and
+`PathbAsmCache` (`scripts/pathb-function-cache.rb`) the SSA step's; the entries are in `<cache>/mrustc/asm/<version>/`.
+`NFCXX_NO_ASM_CACHE=1` turns it off, and so do the object cache (`NFCXX_SSA_OBJECT_CACHE=1`), `MRUSTC_MONOMIR_OWN`, a
+source that is not self-contained (no `mir-context`) and the compiled SSA helper, which has no hooks.
+
+What an entry's key covers:
+
+- The version: `mir-context` (the toolchain, the scripts, the options and the library metadata), the types, every
+  function header, the drop plans and forwarders (the context of the translator's own function cache), and the statics
+  with their initializers. A change to any of these restores nothing.
+- The function's MIR after the whole-module rewrites, which is where the translator's inlining and specialization show.
+- The key of every function the stored text refers to, directly or through those. The emitter reads one fact of a
+  callee's body, whether it can unwind, so an entry holds only while each function it reaches is as it was. The list is
+  taken from the assembly when the entry is written, not from the MIR: a drop glue call is not named there.
+
+What an entry holds besides the function's text: the string and byte literals and the address cells it refers to (named
+by their content or their target, so a second copy is dropped by its label) and its floating point constants. QBE numbers
+its labels through the module, so `.LbbN` and `.LfpN` are renamed by the key. Every other symbol the text names is one
+that each module of the version defines (a static, the allocator shims, another function) or a library's. A function is
+not stored when its text names any other local symbol, a helper of the module's tail other than `pathb_check`, a 128-bit
+helper or a TypeId object (which the translator writes only when it lowers a user of one), a function with no key, or
+when it is in a call cycle. `mrustc-asm-skip NAME: reason` lines in the cache log name them.
+
+Three things keep a build with restored functions whole. The statics and functions that only restored text refers to
+are roots of the SSA step's prune. The translator restores only under a version the SSA step has stored under before
+(the `ok` file), since the options the SSA side refuses the cache for are part of the version. And the driver checks
+that the SSA step appended what the translator left out (`asm-done`); if a backend step fails in a build that restored
+anything, the backend runs once more without the cache.
+
+A restored function's callers are compiled as if it were a library's (it is not in the IR), so its text can differ from
+a full build's by the calls being assumed able to unwind; the program is the same.
+
+Measured on `tests/mrustc/speed.rs -O`, one edited literal, nine alternating builds each: 589 ms median with the cache
+and 839 ms without (the host was loaded; 566 to 698 against 647 to 950). 39 of the 55 emitted functions are restored;
+the rest are the edited function's chain and the translator's fixed shims. `tests/mrustc/run-session.py` gave medians of
+425 ms in the session and 561 ms outside it (524 and 654 before). What remains is the work on the whole module that no
+function cache removes: the translator still reads the dump and runs its module passes (about 100 ms), and the SSA step
+starts, reads the data and builds the module context (about 150 ms).
+
+Tests: `tests/mrustc/run-cache.sh` (an edit of one function, of a callee, of a static, a damaged entry, the switch) and
+`tests/mrustc/run-asm-cache.sh`, which builds every fixture with no cache, with every entry restored and with half of
+them removed, and compares the programs' output (40 programs, 1,482 restored functions).
+
