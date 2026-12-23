@@ -1332,8 +1332,9 @@ target). CRuby 4.0.6 gave the same text for the targets UTF-16LE, EUC-JP and US-
 `tests/bc2cpp/mrbbc_rescue.rb` compares four methods of one rescue clause (a rescued error, a return inside the region, a
 value from a local, an error no clause lists) with CRuby, in the three layouts with default/stress GC. The response-file and driver-options worlds run natively (their run scripts' `SCRIPT_WORLD_BACKEND=mrbbc`
 branch, 16 and 54 cases), and both are in `worlds-mrbbc.list`. An `ensure` is lowered (see "Ensure jumps",
-"Ensure with rescues" and "Several ensures"), and so is a `retry` inside a block. Not done: exception `inspect` (it is
-the default `#<Foo:0x...>`, not `#<Foo: message>`),
+"Ensure with rescues" and "Several ensures"), and so is a `retry` inside a block. An exception's `inspect` is CRuby 3.3's:
+`#<Foo: message>` of its `to_s`, `Foo` alone when that is empty, and `#<Foo:"a\nb">` when it has a newline (a program's
+own `inspect` dispatches first). Not done:
 backtraces beyond `Exception#backtrace`'s stand-in (see "Mruby core builtins of the Discourse census"), the `Exception` API
 beyond `message`, `backtrace`, `exception`, `cause`, `set_backtrace`, `backtrace_locations` and `full_message`, and Struct
 beyond the above: `[]`, `[]=`, `each`, `each_pair`, `size`, `values`, `values_at`, `dig`, `select` and `to_h` with a block

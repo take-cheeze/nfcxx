@@ -8598,6 +8598,29 @@ static void struct_inspect(Buf *b, const MV *v) {
   buf_char(b, '>');
 }
 
+/* Exception#inspect, as CRuby 3.3's exc_inspect: of the exception's to_s (the program's when it has one), the class's
+ * name when that is empty, #<Class:"to_s"> (the String's inspect) when it has a newline, else #<Class: to_s> */
+static void exc_inspect(Buf *b, const MV *v) {
+  const char *cn = obj_of(v)->cls->name;
+  MV s = to_s_string(v);
+  int mark = gc_protect(&s);
+  if (str_of(&s)->len == 0) {
+    buf_str(b, cn);
+  } else {
+    buf_str(b, "#<");
+    buf_str(b, cn);
+    if (memchr(str_of(&s)->p, '\n', (size_t)str_of(&s)->len) != NULL) {
+      buf_char(b, ':');
+      inspect_value(b, &s);
+    } else {
+      buf_str(b, ": ");
+      buf_put(b, str_of(&s)->p, (size_t)str_of(&s)->len);
+    }
+    buf_char(b, '>');
+  }
+  gc_unprotect(mark);
+}
+
 /* Data#inspect (and to_s): #<data Name a=1, b="x"> (no name for a class no constant names yet) */
 /* mruby's Kernel#to_s of an object (mrb_any_to_s): #<Class:0x...> */
 static void obj_any_to_s(Buf *b, const MV *v) {
@@ -8756,6 +8779,10 @@ RT_SHARED void inspect_value(Buf *b, const MV *v) {
       }
       if (id < 0 && obj_of(v)->cls->is_data) {
         data_inspect(b, v);
+        break;
+      }
+      if (id < 0 && exception_class(obj_of(v)->cls)) {
+        exc_inspect(b, v);
         break;
       }
       if (id < 0) {
