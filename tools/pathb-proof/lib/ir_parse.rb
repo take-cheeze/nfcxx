@@ -13,8 +13,17 @@ module PathbProof
 
     SKIP_FUNC_TAGS = %w[unchecked used noinline always-inline section sret eh-noexcept eh-pad eh-tables].freeze
 
+    @demangle_cache = {}
     def self.demangle(name)
       return name unless name.start_with?("_Z")
+      cached = @demangle_cache[name]
+      return cached if cached
+      res = demangle_uncached(name)
+      @demangle_cache[name] = res
+      res
+    end
+
+    def self.demangle_uncached(name)
 
       rest = name[2..]
       if rest.start_with?("N")
