@@ -4550,8 +4550,6 @@ static void exception_init(const MV *obj, const MV *arg, long argc, long kw) {
     snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..1)", given);
     mrbbc_raise("ArgumentError", msg);
   }
-  if (given == 1 && tag_of(arg) != MRBBC_STR && tag_of(arg) != MRBBC_NIL)
-    mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
   mrbbc_gc_enter(&frame, roots, 2);
   rc_fput(&roots[0], *obj);
   /* no message, or nil: mesg stays nil, and exc_message gives the class's name */
@@ -8098,22 +8096,30 @@ static int exc_unraised(const MV *exc) {
   return tag_of(&v) == MRBBC_TRUE;
 }
 
-/* An exception's message: its mesg, or its class's name when it has none (Klass.new, Klass.new(nil), raise Klass: the
- * mesg stays nil, which exc_eq tells from a message that is the name). exc_message_cstr is its bytes, for the error record. */
-static const MV *exc_mesg(const MV *exc) {
+/* An exception's message: its mesg when that is a String, its class's name when it has none (Klass.new, Klass.new(nil),
+ * raise Klass: the mesg stays nil, which exc_eq tells from a message that is the name), else the to_s of the object the
+ * mesg is, made at each call as CRuby's exc_to_s. exc_message_cstr is its bytes, for the error record. */
+static MV to_s_string(const MV *v);
+static MV exc_message(const MV *exc) {
   MV *v = ivar_ref(exc, "mesg");
-  return v != NULL && tag_of(ivar_val(v)) == MRBBC_STR ? ivar_val(v) : NULL;
+  const char *name = obj_of(exc)->cls->name;
+  MV m;
+  if (v == NULL || tag_of(ivar_val(v)) == MRBBC_NIL) return new_str_value(name, (long)strlen(name));
+  if (tag_of(ivar_val(v)) == MRBBC_STR) return *ivar_val(v);
+  m = *ivar_val(v);  /* (the exception holds it; a to_s of the program may move the ivars) */
+  return to_s_string(&m);
 }
 
 static const char *exc_message_cstr(const MV *exc) {
-  const MV *m = exc_mesg(exc);
-  return m != NULL ? str_of(m)->p : obj_of(exc)->cls->name;
-}
-
-static MV exc_message(const MV *exc) {
-  const MV *m = exc_mesg(exc);
-  const char *name = obj_of(exc)->cls->name;
-  return m != NULL ? *m : new_str_value(name, (long)strlen(name));
+  /* the text of a mesg that is no String has no owner: copied here, as far as the error record keeps it */
+  static char text[MRBBC_ERROR_MESSAGE_BYTES];
+  MV *v = ivar_ref(exc, "mesg");
+  MV m;
+  if (v == NULL || tag_of(ivar_val(v)) == MRBBC_NIL) return obj_of(exc)->cls->name;
+  if (tag_of(ivar_val(v)) == MRBBC_STR) return str_of(ivar_val(v))->p;
+  m = exc_message(exc);
+  snprintf(text, sizeof text, "%s", str_of(&m)->p);
+  return text;
 }
 
 static void exc_mark_raised(const MV *exc) {
@@ -8247,8 +8253,6 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
     if (find_chain(c, "exception", NULL, &buf) != NULL || find_chain(c, "to_s", NULL, &buf) != NULL ||
         find_chain(c, "message", NULL, &buf) != NULL)
       mrbbc_raise("NotImplementedError", "custom exception construction/formatting is not lowered yet");
-    if (tag_of(second) != MRBBC_STR && tag_of(second) != MRBBC_NIL)
-      mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
     mrbbc_gc_enter(&frame, r, 2);
     rc_fput(&r[0], *second);
     mrbbc_send0(&r[1], first, MRBBC_M_CLONE);
@@ -8279,8 +8283,6 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
       if (id >= 0) mrbbc_user_call(id, &r[3], &r[1], &r[0], argc);
       raise_new(c->name, exc_message_cstr(&r[1]), &r[1]);
     }
-    if (n == 2 && tag_of(second) != MRBBC_STR && tag_of(second) != MRBBC_NIL)
-      mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
     {
       /* without a message (raise Klass, raise Klass, nil) the exception has none, as Klass.new's */
       const MV none = nil_value();
@@ -36352,8 +36354,6 @@ void mrbbc_core_more(MV *dst, const MV *recv, const MV *blk, const MV *args, lon
         rc_fput(dst, *recv);
         return;
       }
-      if (tag_of(&args[0]) != MRBBC_STR && tag_of(&args[0]) != MRBBC_NIL)
-        mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
       {
         MV roots[2];
         MrbbcGCFrame frame;

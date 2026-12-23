@@ -1246,7 +1246,9 @@ return). EXCEPT, RESCUE and RAISEIF read the recorded error; the uncaught protoc
 unchanged when no handler is active. See "Nested rescue" for several handlers.
 
 An exception object is an instance of its class with the message in a hidden ivar: `e.message` is the String, or the class
-name when there is none. `Klass.new`, `Klass.new(nil)`, `Klass.exception` (the class
+name when there is none. A message that is no String is kept as the object, as CRuby's: `message`, `to_s` and `inspect` are
+of its `to_s` (the program's when it has one), made at each call, and `==` compares the objects
+(tests/mrbbc/lower/exception_object_message.rb); the line of an uncaught one is of the `to_s` made at the raise. `Klass.new`, `Klass.new(nil)`, `Klass.exception` (the class
 method, which is `new` of the same arguments) and `raise Klass` keep no message (nil), so `Klass.new == Klass.new("Klass")`
 is false, as CRuby's. `==` of two exceptions is CRuby's: the same object, or the same class, message
 and backtrace (nil for both until raised; a program's own `==` dispatches first); `eql?` and `hash` stay identity.
@@ -1263,8 +1265,7 @@ a `private` or a `def` in it acts on the body. Refused: an ensure in a class bod
 tests/bc2cpp/mrbbc_block_rescue.rb) and a jump into
 a region from outside it other than to its first instruction. NotImplementedError at run time: a `raise` of an exception
 class that defines `to_s` or `message` ("custom exception construction/formatting is not lowered yet"; on an instance from
-`new` the method itself answers, and `message` does not go through a `to_s` of the program), and a message that is neither
-a String nor nil ("non-String exception messages are not lowered yet"). `rescue Mod` of a module the raised error's class
+`new` the method itself answers, and `message` does not go through a `to_s` of the program). `rescue Mod` of a module the raised error's class
 includes is lowered. In a `while` loop, `next`
 inside a begin/rescue returns from the method; that is the pinned fork's codegen, which the lowering follows (CRuby differs).
 
@@ -4554,7 +4555,7 @@ other receiver is NoMethodError at run time, as with every builtin here; a name 
 - `Exception#backtrace`: an Array of Strings, or nil for an exception from `new` that was not raised yet. The runtime
   keeps no source locations, so a raised exception's Array has one String, the program's
   name: the stand-in for "file:line" that an uncaught error prints too (a deviation, below).
-- `Exception#exception`: the exception itself without an argument or with itself; with a String message or nil, a clone of it
+- `Exception#exception`: the exception itself without an argument or with itself; with a message (any object) or nil, a clone of it
   (its instance variables, and so its backtrace) with that message, as CRuby's `exc_exception` (the pinned mruby's clone has
   no backtrace). A class receiver (`ArgumentError.exception`, `Klass.exception("msg")`) is `new` of the same arguments,
   through the class's own `initialize` when it has one (tests/mrbbc/lower/exception_class_exception.rb), of up to 14
