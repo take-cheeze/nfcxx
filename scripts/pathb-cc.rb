@@ -199,6 +199,22 @@ def mrbbc_max(var, default)
   ENV[var].to_s.empty? ? default : ENV[var].to_i
 end
 
+# The command of the IR passes on flat arrays (scripts/pathb-ir-flat.rb, docs/notes/pathb-ir-flat.md) for an IR of SIZE bytes: the
+# same output as pathb-ir-opt.rb in less time and memory, or status 3 for what it does not have. Its compiled helper at any size,
+# else CRuby on the script; nil, for ir_opt_cmd's alone, when NFCXX_PATHB_IR_OPT_BACKEND asks for that one, or when only that
+# one is built and would run. NFCXX_PATHB_IR_FLAT_BACKEND=ruby always runs CRuby; =mrbbc always the helper.
+def ir_flat_cmd(size)
+  return nil unless ["", "auto"].include?(ENV["NFCXX_PATHB_IR_OPT_BACKEND"].to_s)
+
+  exe = NfcxxMrbbc.exe("pathb-ir-flat")
+  return [exe] if exe
+  return nil if ENV["NFCXX_PATHB_IR_FLAT_BACKEND"] != "ruby" && ir_opt_cmd(size).size == 1
+
+  [RUBY, File.join(ROOT, "scripts", "pathb-ir-flat.rb")]
+rescue NfcxxMrbbc::Unavailable => e
+  die(e.message)
+end
+
 # The largest merged module (bytes of IR) whose passes run as the native helper: NFCXX_IR_OPT_MRBBC_LTO_MAX, else what
 # keeps the helper's memory (about 80 bytes for a byte of IR, counted as 120) within a quarter of MemAvailable, and
 # 16 MiB where /proc/meminfo does not say.
@@ -656,7 +672,7 @@ if LTO[:on] && LTO[:slim] && !LTO[:ir] && !LTO[:off] && keep.empty? && ENV["PATH
   exit 0 if lto_slim_object(ir, out, tmp, lto_extra(safe_on, asan_on, prof_on, src, ld_trap), vec_obj)
 end
 
-# The IR-to-IR passes (scripts/pathb-ir-opt.rb): inline and hoist-pure (memoised pure calls in loops) by default; IR over
+# The IR-to-IR passes (scripts/pathb-ir-flat.rb, and scripts/pathb-ir-opt.rb for what that does not take): inline and hoist-pure (memoised pure calls in loops) by default; IR over
 # --ir-opt-max is not optimized
 raw = 0
 # -flto=thin: the unit has copies of other units' functions for the inliner (scripts/pathb-lto-thin.rb), which go after it
@@ -695,12 +711,16 @@ elsif !passes.empty? && passes != "none" && passes != "off" && ENV["PATHB_IR"].t
     FileUtils.cp(ir, raw_ir)
     raw = 1
     opt_ir = File.join(tmp, "#{n}.opt.ir")
-    cmd = ir_opt_cmd(size)
     opt_err = File.join(tmp, "#{n}.opt.err")
-    st = status_of(*cmd, *irpasses, ir, out: opt_ir, err: opt_err)
+    flat = ir_flat_cmd(size)
+    st = flat ? status_of(*flat, *irpasses, ir, out: opt_ir, err: opt_err) : 3
+    unless st.zero?   # a part it does not have, or a helper out of memory: the passes on nested arrays decide
+      cmd = ir_opt_cmd(size)
+      st = status_of(*cmd, *irpasses, ir, out: opt_ir, err: opt_err)
+    end
     # the compiled helper failed (a construct its runtime does not lower): the Ruby script decides, as without the helper
     # (so does the script alone when the forked runner fails)
-    if st != 0 && cmd[1] != File.join(ROOT, "scripts", "pathb-ir-opt.rb") && ENV["NFCXX_PATHB_IR_OPT_BACKEND"] != "mrbbc"
+    if st != 0 && cmd && cmd[1] != File.join(ROOT, "scripts", "pathb-ir-opt.rb") && ENV["NFCXX_PATHB_IR_OPT_BACKEND"] != "mrbbc"
       st = status_of(RUBY, File.join(ROOT, "scripts", "pathb-ir-opt.rb"), *irpasses, ir, out: opt_ir, err: opt_err)
     end
     if st.zero?

@@ -79,7 +79,7 @@ module ScriptWorldMrbbcBuild
   # ir: the program's Path B IR, already lowered (a world image's, scripts/mrbbc-world-image.rb --ir), in place of SOURCES'.
   # extra_c: C files linked into the program (a world image's --embed file: the program starts from the image).
   def self.build(sources:, output:, return_status: false, value: ENV.fetch('MRBBC_VALUE', '8'), inputs: nil, ir_output: nil,
-                 ir: nil, extra_c: [])
+                 ir: nil, extra_c: [], rt_cflags: ENV.fetch('RT_CFLAGS', ''))
     root = ROOT
     output = File.expand_path(output)
     target = File.basename(output)
@@ -110,7 +110,7 @@ module ScriptWorldMrbbcBuild
       status_flag = return_status ? ['-DMRBBC_RETURN_STATUS=1'] : []
       cc = ENV.fetch('CC', 'cc')
       cflags = ['-std=c99', '-O2', "-DMRBBC_VALUE=#{value}", '-DMRBBC_LIBUV=1', *status_flag,
-                *Shellwords.split(ENV.fetch('RT_CFLAGS', '')), "-I#{onig_inc}", *uv.grep(/\A-I/)]
+                *Shellwords.split(rt_cflags), "-I#{onig_inc}", *uv.grep(/\A-I/)]
       # The runtime's objects come from the cache (mrbbc_runtime_cache.rb): one compile per flag set, not one per program,
       # and mrbrt.c apart from its gem parts, so an edit to one gem's builtins compiles that part only, and a build without
       # the gem (BC2CPP_MRBBC_GEMS, BC2CPP_MRBBC_WITHOUT_GEMS) links without it.
