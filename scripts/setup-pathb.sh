@@ -53,7 +53,7 @@ link_all() { # link_all <from-dir> <to-dir> <exclude-name>...
   done
 }
 link_all "$src" "$tree" src cmake
-link_all "$src/src" "$tree/src" CMakeLists.txt attribute.c preproc.c pragma.c scope_stk.c statements.c
+link_all "$src/src" "$tree/src" CMakeLists.txt attribute.c decls.c preproc.c pragma.c scope_stk.c statements.c
 link_all "$src/cmake" "$tree/cmake" macro-conf
 link_all "$src/cmake/macro-conf" "$tree/cmake/macro-conf" nfcxx-pathb
 # EDG's top CMakeLists.txt builds a Release on macOS as a universal binary (CMAKE_OSX_ARCHITECTURES arm64;x86_64). The
@@ -91,6 +91,7 @@ edit = lambda do |file, edits|
     abort "setup-pathb: OpenMP patch of #{file}: #{n} matches, expected #{count}, of #{old.inspect}" unless n == count
     text = text.gsub(old) { new }
   end
+  File.unlink("#{to}/#{file}") if File.symlink?("#{to}/#{file}") # an older tree links to EDG's own file
   File.binwrite("#{to}/#{file}", text)
 end
 inc = %(#include "nfcxx_omp_fe.h"\n)
@@ -103,7 +104,11 @@ edit.call("preproc.c", [
    "        (void)nfcxx_omp_note(pos_curr_token.seq, pos_curr_token.column, start_of_curr_token);\n" \
    "      }\n", 1]])
 edit.call("pragma.c", [
-  [%(#include "layout.h"\n), %(#include "layout.h"\n#{inc}), 1],
+  [%(#include "layout.h"\n), %(#include "layout.h"\n#define NFCXX_OMP_PRAGMAS 1\n#{inc}), 1],
+  # `declare reduction` becomes functions, declared where it stands
+  ["      if (binding_kind == pbk_next_construct) {\n        /* Add the entry to the end of the list of pragmas for the current\n",
+   "      if (binding_kind == pbk_next_construct && nfcxx_omp_declares(spp.ptr())) {\n        continue;\n" \
+   "      } else if (binding_kind == pbk_next_construct) {\n        /* Add the entry to the end of the list of pragmas for the current\n", 1],
   # the text of the line has its macros expanded
   [/(?<=\/\*expand_macros=\*\/)FALSE(?=,[^\n]*Do not change\. \*\/$)/, "TRUE", 1],
   ["    ppp->il_pragma_entry = pp;\n",
@@ -126,7 +131,18 @@ edit.call("statements.c", [
   [%(#include "func_def.h"\n), %(#include "func_def.h"\n#define NFCXX_OMP_STATEMENTS 1\n#{inc}), 1],
   ["cannot_bind_to_curr_construct();", "nfcxx_omp_bind_stand_alone(TRUE);", 6],
   [/^        \(void\)select_curr_construct_pragmas\(\/\*add_to_list=\*\/FALSE\);\n(?=        if \(struct_stmt_stack_top)/,
-   "        (void)select_curr_construct_pragmas(/*add_to_list=*/FALSE);\n        nfcxx_omp_bind_stand_alone(FALSE);\n", 1]])
+   "        (void)select_curr_construct_pragmas(/*add_to_list=*/FALSE);\n        nfcxx_omp_bind_stand_alone(FALSE);\n", 1],
+  # the expressions of a statement's directives are scanned before it
+  ["  struct_stmt_stack_top().fallthrough_statement = NULL;\n  switch(curr_token) {\n",
+   "  nfcxx_omp_prepare();\n  struct_stmt_stack_top().fallthrough_statement = NULL;\n  switch(curr_token) {\n", 1]])
+# the templates that make, copy and destroy objects of a class
+edit.call("decls.c", [
+  [%(#include "ms_attrib.h"\n), %(#include "ms_attrib.h"\n#{inc}), 1],
+  ["  } else {\n    scan_namespace_declaration_list(/*is_top_level=*/TRUE);\n",
+   "  } else {\n    if (nfcxx_openmp_on() && !C_mode())\n" \
+   "      insert_string_into_token_stream(nfcxx_omp_prelude(cpp11_mode ? \"noexcept\" : \"throw()\"), /*insert_after=*/FALSE, /*p_expand_macros=*/FALSE,\n" \
+   "                                      /*suspend_caching=*/TRUE, pos_curr_token);\n" \
+   "    scan_namespace_declaration_list(/*is_top_level=*/TRUE);\n", 1]])
 RB
 
 # 2. Macro config. Same lowering options as linux-gcc-release, but the C back end (and its C++ sibling) off.

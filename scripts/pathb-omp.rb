@@ -11,7 +11,7 @@
 # GOMP_target_ext without anything mapped, which runs fn on the host. fn is NAME._omp_fn.N, a static function of the unit. data is
 # an object in the frame of the function around the construct (libgomp copies a task's): the address of each shared variable the
 # code uses (MODE shared), the value of each one it gets a copy of (copy; refcopy: of what a reference refers to, whose type, size and
-# alignment follow the name), and the ids defined outside.
+# alignment follow the name; object: a class with a copy constructor, made by the function that follows the name), and the ids defined outside.
 #
 # A slot only the code uses moves to the new function. An unnamed temporary used on both sides is copied; a named slot that is
 # used on both sides and is not in the outer list would be a wrong copy, so it is refused.
@@ -333,6 +333,8 @@ module PathbOmp
           fields << [a, :range, slots.fetch(a)[2], 16, 8]
         elsif v && v[2] == "refcopy"
           fields << [a, :ref, v[7], v[8].to_i, v[9].to_i, v[3]]
+        elsif v && v[2] == "object"
+          fields << [a, :object, v[3], v[4].to_i, v[5].to_i, v[7]]
         elsif v && v[2] != "shared"
           return refuse("the construct takes a copy of `#{v[6].delete('"')}`, whose class has a constructor, destructor or copy operation of its own") if v[2] == "nocopy"
           fields << [a, :copy, v[3], v[4].to_i, v[5].to_i]
@@ -360,6 +362,7 @@ module PathbOmp
       total_align = 8
       before = []
       entry = []
+      objects = []
       data = "\"omp.data.#{@count - 1}\""
       fields.sort_by! { |fd| fd[1] == :range ? -1000 : -fd[4] }
       fields.each do |a, how, t, size, align, ref|
@@ -383,6 +386,12 @@ module PathbOmp
           n.slots << ["slot", "\"#{object}\"", t, size.to_s, align.to_s] << ["slot", local.delete_prefix("$"), ref, "8", "8"]
           entry << ["copy", size.to_s, "$\"#{object}\"", p2, align.to_s] << ["store", ref, local, "$\"#{object}\""]
           map[a] = local if local != a
+        elsif how == :object     # libgomp's copy function makes it, from the address that is there before (copy_fn)
+          before.pop
+          p2 = id
+          entry << ["let", p2, ["ptr", t], ["offset", arg, off.to_s]]
+          map[a] = p2
+          objects << [off, t, ref, a]
         elsif how == :copy
           p2 = id
           entry << ["let", p2, ["ptr", t], ["offset", arg, off.to_s]]
@@ -401,6 +410,13 @@ module PathbOmp
         end
         off += size
       end
+      copy_from = objects.map do |at, t, fn, a|
+        off = (off + 7) / 8 * 8
+        p1 = id
+        before << ["let", p1, ["ptr", ["ptr", t]], ["offset", "$#{data}", off.to_s]] << ["store", ["ptr", t], p1, a]
+        off += 8
+        [at, t, fn, off - 8]
+      end
       size = (off + total_align - 1) / total_align * total_align
       PathbOmp.drop_facts!(n, code_of(n))
       n.body = entry + PathbOmp.subst(n.body, map)
@@ -418,6 +434,11 @@ module PathbOmp
       end
       fn = "&#{n.name}"
       null = ["null", %w[ptr void]]
+      copier = null
+      unless copy_from.empty?
+        made << copy_fn(n, copy_from, size, total_align)
+        copier = "&#{made.last.name}"
+      end
       ext = ["const", "long", size.to_s], ["const", "long", total_align.to_s]
       call = case kind
              when "parallel" then ["GOMP_parallel", fn, ptr, args[1], %w[const unsigned_int 0]]
@@ -428,11 +449,25 @@ module PathbOmp
                before << ["store", "long", "$#{none}", %w[const long 0]]
                ["GOMP_target_ext", %w[const int -1], fn, %w[const unsigned_long 0], ptr, null, null, %w[const unsigned_int 0], args[1], "$#{none}"]
              when "taskloop"
-               ["GOMP_taskloop", fn, ptr, null, *ext, args[1], args[2], args[3], %w[const long 0], args[4], %w[const long 1]]
-             else ["GOMP_task", fn, ptr, null, *ext, args[1], args[2], args[3], args[4], null]
+               ["GOMP_taskloop", fn, ptr, copier, *ext, args[1], args[2], args[3], %w[const long 0], args[4], %w[const long 1]]
+             else ["GOMP_task", fn, ptr, copier, *ext, args[1], args[2], args[3], args[4], null]
              end
       before << ["eval", ["call", "void", "&\"#{call[0]}\"", *call[1..]]]
       before
+    end
+
+    # The function that makes a task's data out of the one in the frame: the bytes, and the objects of classes by their constructors.
+    def copy_fn(n, objects, size, align)
+      to, from = id, id
+      body = [["copy", size.to_s, to, from, align.to_s]]
+      objects.each do |at, t, fn, ptr|
+        a, b, c, d = id, id, id, id
+        body << ["let", a, ["ptr", t], ["offset", to, at.to_s]] << ["let", b, ["ptr", ["ptr", t]], ["offset", from, ptr.to_s]] <<
+          ["let", c, ["ptr", t], ["load", ["ptr", t], b]] << ["let", d, %w[ptr void], ["offset", c, "0"]] << ["eval", ["call", "void", fn, a, d]]
+      end
+      attrs = [%w[ret void], ["params", ["param", to, "\"omp.to\"", %w[ptr void]], ["param", from, "\"omp.from\"", %w[ptr void]]], ["static"],
+               *n.attrs.select { |y| %w[unchecked system user-system eh-types eh-noexcept].include?(PathbOmp.head(y)) }]
+      Fn.new(name: "#{n.name.delete_suffix('"')}.copy\"", attrs: attrs, slots: [], body: body, pads: {}, nodes: [])
     end
 
     def id = "%#{@next_id += 1}"

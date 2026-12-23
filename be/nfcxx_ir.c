@@ -2677,7 +2677,7 @@ static int ir_ends_in_return(a_statement_ptr body);
 static ir_val ir_rval(an_expr_node_ptr e);
 
 /* OpenMP (nfcxx_omp.h): an expression node that stands for a value computed before, or for an object at another address */
-static int ir_omp_nsub;
+static int ir_omp_nsub, ir_omp_nobj;
 static int ir_omp_sub_of(an_expr_node_ptr e, int addr, ir_val *v);
 
 /* The function scope being lowered (its vla_dimensions list finds the dimension variable of a VLA type). */
@@ -3181,7 +3181,7 @@ static ir_val ir_rval(an_expr_node_ptr e)
 {
   ir_val sub;
   if (e == NULL) return ir_mk_void();
-  if (ir_omp_nsub != 0 && ir_omp_sub_of(e, 0, &sub)) return sub;
+  if (ir_omp_nsub + ir_omp_nobj != 0 && ir_omp_sub_of(e, 0, &sub)) return sub;
   switch (e->kind) {
 #if BUILTIN_FUNCTIONS_ENABLED
     case enk_builtin_choose_expr: {
@@ -3255,7 +3255,7 @@ static ir_val ir_lval(an_expr_node_ptr e)
 {
   ir_val sub;
   if (e == NULL) return ir_mk_void();
-  if (ir_omp_nsub != 0 && ir_omp_sub_of(e, 1, &sub)) return sub;
+  if (ir_omp_nsub + ir_omp_nobj != 0 && ir_omp_sub_of(e, 1, &sub)) return sub;
   if (e->kind == enk_variable && ir_var_is_reg(e->variant.variable.ptr))
     return ir_gap(e->type, "address of a global register variable", 2, (int)enk_variable); /* no storage: asm operands use ir_asm_out_lval */
   if (e->kind == enk_variable) {
@@ -9340,7 +9340,7 @@ static void ir_stmt(a_statement_ptr s, int d)
     ir_line(d, "(nil-stmt)");
     return;
   }
-  if (ir_omp && (s->has_associated_pragma || s == ir_omp_last || s == ir_omp_done || ir_omp_inside(s) != NULL) && ir_omp_stmt(s, d)) return;
+  if (ir_omp && (s->has_associated_pragma || s->kind == stmk_expr || s == ir_omp_last || s == ir_omp_done || ir_omp_inside(s) != NULL) && ir_omp_stmt(s, d)) return;
   if (s->kind != stmk_block && s->kind != stmk_empty && s->kind != stmk_label) ir_loc_stmt(s, d);
   switch (s->kind) {
     case stmk_empty:
