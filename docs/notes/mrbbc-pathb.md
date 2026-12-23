@@ -4404,40 +4404,6 @@ Messages the runtime does not reproduce as mruby does are not in the table: an i
 `Array#-` and `Array#*`, indexing or assignment with a range, and `String#[]=`. Those exit with a `NotImplementedError`
 whose message says so, never with a value.
 
-### `case` on literals (CASE_LIT) and `x == :name` (SYM_EQ)
-
-mrbc makes a `when` of a literal its load, a `MOVE` of the subject and a `SEND` of `===`. Where that is the core's `===`, the
-lowering tests it in place (the word layouts, without `--no-ic`):
-
-| Literal | Test | What still calls `===` |
-| --- | --- | --- |
-| Symbol, `nil`, `true`, `false` | the subject's word is the literal's; the load, the `MOVE` and the send are left out | nothing |
-| small Integer | the subject is a small integer: the words are compared | a Float, a Bignum, any other subject |
-| String | `mrbbc_case_str`: the bytes of a String subject, false for any other builtin value; no String is made for the literal | an object (its `==` may run) |
-
-The jump after the `===` tests the answer's bool register (Fused). `x == :name` with the Symbol loaded just before compares the
-words too, and a small integer or another Symbol is not equal; the other left operands go on to the operator's call.
-
-**SYM_IC.** The word of a Symbol literal is kept in a cell of the name (`mrbbc_symicN`) after its first load: a Symbol's word
-never changes. Before, each load called `mrbbc_sym`.
-
-**When it is off** (`case_eq_is_core`, a closed-world rule): in a module (`--module`), and when a program could give `==` or `===`
-to a core class: a top-level def, a def in a module, a singleton or a block, a def in one of the core classes a literal can be
-(or their ancestors), an alias, a native, a `define_method` of the name, or a name made at run time. An `==` of the program's own
-classes does not turn it off.
-
-Nanoseconds for one `case` of five `when`s (a loop over an Array, 2 to 5 million subjects):
-
-| | Before | Now | CRuby 3.3 |
-| --- | ---: | ---: | ---: |
-| Integers | 9 | 9 | 30 |
-| Symbols | 86 | 10 | 35 |
-| Strings | 76 | 21 | 55 |
-
-`lower/case_literal.rb` has the values, `case_literal_*_eqq.rb` the programs with an `===` of their own, and `lower/run.sh` checks
-that the call is gone in the one and there in the other. A module that is prepended to a core class is not looked up for a
-builtin receiver, before this rule or with it (`prepend` in `Symbol` of a module with `===`).
-
 ### Regexp and String patterns
 
 A Regexp is a runtime object (`MRBBC_REGEXP`) holding its compiled Onigmo pattern in the Ruby syntax, its source and its

@@ -609,8 +609,6 @@ struct Shared {
   // the symbols and strings of the literal runs (lit_run), by their index in the module's table mrbbc_litnames
   std::vector<std::string> lit_names;
   std::map<std::string, int> lit_index;
-  std::map<std::string, std::string> sym_cells;  // SYM_IC: a Symbol literal's name -> the cell of its word (sym_word)
-  std::set<std::string> sym_cells_made;          // the names whose cell is in the data
   std::map<std::string, std::string> strings;    // a string literal's bytes -> its data item (string_data)
   std::set<int> heap_blocks;                     // the blocks whose frame is on the heap: the dispatcher enters them with their closure
   // define_method and define_singleton_method (mrbbc_define_method): every method they make is the one method number dm_id
@@ -631,7 +629,6 @@ struct Shared {
   std::vector<std::tuple<const mrb::Irep *, std::size_t, const mrb::Irep *, std::string>> dm_candidates;
   std::vector<std::pair<std::string, std::string>> dm_name_candidates;  // (the method's name, define_method or the singleton one)
   bool dm_dynamic = false;
-  int case_eq_core = -1;  // case_eq_is_core's answer (-1: not asked yet)
   // some class has BasicObject as its superclass: its instances answer no Object/Kernel method (mrbbc_mm_wanted), so a call of one
   // is guarded too (their method_missing's)
   bool basic_object = false;
