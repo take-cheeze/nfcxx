@@ -36,6 +36,12 @@ module CiScope
   # is for pushes to main (GCC_BACKEND in ci.yml): without gcc it is left out, so that leg never starts. The flag itself is not
   # passed on (the steps read the other keys as matrix.<key>).
   TEST_MATRIX = File.expand_path('../.github/ci-test-matrix.yml', __dir__)
+  # The entries of the `mrbbc` job's matrix (ci.yml), one job each, named "mrbbc <name>". An entry with `cross: true` is a leg for
+  # another target or collector (32-bit Arm, the Cortex-M4, MMTk): a pull request starts it only when a path of the
+  # `mrbbc_cross` filter changed (MRBBC_CROSS, from the pathb-changes job); every other run starts every leg. The flag itself is
+  # not passed on.
+  MRBBC_MATRIX = File.expand_path('../.github/ci-mrbbc-matrix.yml', __dir__)
+  MRBBC_LEG_PREFIX = 'mrbbc '
 
   class DiffError < StandardError; end
 
@@ -52,6 +58,16 @@ module CiScope
 
   def test_matrix(entries, gcc)
     entries.reject { |entry| entry['gcc_only'] && !gcc }.map { |entry| entry.reject { |key, _| key == 'gcc_only' } }
+  end
+
+  def mrbbc_matrix(entries, cross)
+    entries.reject { |entry| entry['cross'] && !cross }.map { |entry| entry.reject { |key, _| key == 'cross' } }
+  end
+
+  # The cross-target legs of the mrbbc job: left out only on a pull request whose changes miss the `mrbbc_cross` filter. A filter
+  # that did not report (any value but "false") keeps them, and so does a comparison that is unavailable (no changed paths).
+  def mrbbc_cross?(event, paths, env)
+    event != 'pull_request' || paths.empty? || env['MRBBC_CROSS'].to_s != 'false'
   end
 
   # The gcc backend runs on pushes to main (and manual runs of main); GITHUB_REF is set by Actions, and absent in a local run.
@@ -111,37 +127,42 @@ module CiScope
     unless self_aot.include?(actual)
       raise ArgumentError, "#{SELF_AOT_JOB}: expected #{self_aot.join(' or ')}, got #{actual.inspect}"
     end
-    return unless full == 'true'
+    if full == 'true'
+      legs = expected_legs(outputs['test_matrix'], 'test_matrix')
+      validate_legs(legs, jobs, 'test') if jobs
+    end
+    return unless mrbbc_changed == 'true'
 
-    legs = expected_legs(outputs['test_matrix'])
-    validate_legs(legs, jobs) if jobs
+    legs = expected_legs(outputs['mrbbc_matrix'], 'mrbbc_matrix').map { |name| MRBBC_LEG_PREFIX + name }
+    validate_legs(legs, jobs, 'mrbbc') if jobs
   end
 
-  # The legs of the `test` job that this run was to start: the names in the `test_matrix` output of the selection step (the entries
-  # of .github/ci-test-matrix.yml that apply to this ref; the job is named after each entry).
-  def expected_legs(text)
+  # The legs of a matrix job that this run was to start: the names in an output of the selection step. `test_matrix` holds the
+  # entries of .github/ci-test-matrix.yml that apply to this ref (the `test` job is named after each entry), `mrbbc_matrix`
+  # those of .github/ci-mrbbc-matrix.yml that apply to this run (the `mrbbc` job is named "mrbbc <entry>").
+  def expected_legs(text, output = 'test_matrix')
     entries = JSON.parse(text.to_s)
     names = entries.is_a?(Array) ? entries.map { |entry| entry.is_a?(Hash) ? entry['name'] : nil } : []
     if names.empty? || names.any? { |name| !name.is_a?(String) || name.empty? } || names.uniq.length != names.length
-      raise ArgumentError, 'CI selection test_matrix is missing, empty, or has unnamed or repeated legs'
+      raise ArgumentError, "CI selection #{output} is missing, empty, or has unnamed or repeated legs"
     end
 
     names
   rescue JSON::ParserError
-    raise ArgumentError, 'CI selection test_matrix is not JSON'
+    raise ArgumentError, "CI selection #{output} is not JSON"
   end
 
-  # Every expected leg ran in this run and succeeded. The result of the `test` job alone would also pass a matrix that had lost a
+  # Every expected leg ran in this run and succeeded. The result of the matrix job alone would also pass a matrix that had lost a
   # leg (a selection that left out an entry it should have kept); `jobs` is the run's job list, [{name, conclusion}, ...].
-  def validate_legs(names, jobs)
+  def validate_legs(names, jobs, job = 'test')
     raise ArgumentError, 'the job list of this run is not a list' unless jobs.is_a?(Array)
 
     names.each do |name|
       runs = jobs.select { |job| job.is_a?(Hash) && job['name'] == name }
-      raise ArgumentError, "test leg #{name.inspect}: it did not run" if runs.empty?
+      raise ArgumentError, "#{job} leg #{name.inspect}: it did not run" if runs.empty?
 
       bad = runs.find { |job| job['conclusion'] != 'success' }
-      raise ArgumentError, "test leg #{name.inspect}: expected success, got #{bad['conclusion'].inspect}" if bad
+      raise ArgumentError, "#{job} leg #{name.inspect}: expected success, got #{bad['conclusion'].inspect}" if bad
     end
   end
 
@@ -152,8 +173,9 @@ module CiScope
       file = env.fetch('JOBS_FILE', '')
       jobs = file.empty? ? nil : JSON.parse(File.read(file))
       validate(needs, jobs, env.fetch('GITHUB_EVENT_NAME', ''))
-      # With general coverage selected the legs are checked, so a run without its job list cannot pass (it fails closed).
-      if jobs.nil? && needs.dig('pathb-changes', 'outputs', 'full_ci') == 'true'
+      # With general coverage or the mrbbc job selected the legs are checked, so a run without its job list cannot pass (it
+      # fails closed).
+      if jobs.nil? && %w[full_ci mrbbc_changed].any? { |key| needs.dig('pathb-changes', 'outputs', key) == 'true' }
         raise ArgumentError, 'the job list of this run (JOBS_FILE) is missing'
       end
 
@@ -161,8 +183,10 @@ module CiScope
     when []
       base = env.fetch('BASE', '')
       paths = base.empty? || base.match?(/\A0+\z/) ? [] : changed_paths(base)
-      selected = select(env.fetch('GITHUB_EVENT_NAME', ''), paths)
+      event = env.fetch('GITHUB_EVENT_NAME', '')
+      selected = select(event, paths)
       selected['test_matrix'] = JSON.generate(test_matrix(YAML.safe_load_file(TEST_MATRIX), gcc?(env)))
+      selected['mrbbc_matrix'] = JSON.generate(mrbbc_matrix(YAML.safe_load_file(MRBBC_MATRIX), mrbbc_cross?(event, paths, env)))
       text = selected.map { |key, value| "#{key}=#{value}\n" }.join
       print text
       File.open(env.fetch('GITHUB_OUTPUT'), 'a') { |output| output.write(text) }

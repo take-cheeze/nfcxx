@@ -122,6 +122,7 @@ check.call("bc2cpp paths name only scripts a world compiles (#{(listed - world_s
 end
 
 LEGS = ['cases (QBE and gcc backends)', 'uop core and numpy (QBE backend)'].freeze
+MRBBC_LEGS = ['reader and runtime (value 8)', 'Cortex-M4 (qemu) value cases'].freeze
 
 def outcomes(full, pathb, bc2cpp = false, mrbbc = false, ocamlbc = false)
   needs = { 'pathb-changes' => { 'result' => 'success', 'outputs' => {
@@ -129,6 +130,7 @@ def outcomes(full, pathb, bc2cpp = false, mrbbc = false, ocamlbc = false)
     'test_matrix' => JSON.generate(LEGS.map { |name| { 'name' => name, 'run' => 'true' } }),
     'bc2cpp_changed' => bc2cpp.to_s,
     'mrbbc_changed' => mrbbc.to_s,
+    'mrbbc_matrix' => JSON.generate(MRBBC_LEGS.map { |name| { 'name' => name, 'run' => 'true' } }),
     'ocamlbc_changed' => ocamlbc.to_s
   } } }
   [[CiScope::FULL_JOBS, full], [CiScope::PATHB_JOBS, pathb], [CiScope::BC2CPP_JOBS, bc2cpp],
@@ -251,13 +253,88 @@ end
 %w[bc2cpp/tools/bc2cpp/bc2cpp.rb tools/lua54bc/a.cpp docs/notes/mrbbc-pathb.md].each do |path|
   check.call("the mrbbc filter leaves out #{path}") { !mrbbc_matches.call(path) }
 end
-mrbbc_legs = ci_workflow.fetch('jobs').fetch('mrbbc').fetch('strategy').fetch('matrix').fetch('include').map { |leg| leg.fetch('run') }
+# The `mrbbc` job's matrix (.github/ci-mrbbc-matrix.yml): the cross-target entries start on a pull request only when the
+# `mrbbc_cross` filter reports a change; every other run starts every entry.
+mrbbc_matrix = YAML.safe_load_file(CiScope::MRBBC_MATRIX)
+mrbbc_names = mrbbc_matrix.map { |entry| entry['name'] }
+check.call('mrbbc matrix entries have a name and a run') { mrbbc_matrix.all? { |entry| entry['name'] && entry['run'] } }
+check.call('mrbbc matrix names are unique') { mrbbc_names.uniq == mrbbc_names }
+check.call('mrbbc matrix entries have known keys') { mrbbc_matrix.all? { |entry| (entry.keys - %w[name run arm cross]).empty? } }
+mrbbc_cross_legs = mrbbc_matrix.select { |entry| entry['cross'] }
+check.call('there are cross-target mrbbc entries, and host ones') do
+  !mrbbc_cross_legs.empty? && mrbbc_cross_legs.length < mrbbc_matrix.length
+end
+check.call('the host entries name no other target or collector') do
+  mrbbc_matrix.all? { |entry| entry['cross'] || !(entry['arm'] || entry['run'].match?(/MRBBC_TARGET=|mmtk/)) }
+end
+check.call('the cross entries are those for an Arm target or MMTk') do
+  mrbbc_cross_legs.all? { |entry| entry['arm'] || entry['run'].match?(/MRBBC_TARGET=|mmtk/) }
+end
+all_mrbbc = CiScope.mrbbc_matrix(mrbbc_matrix, true)
+host_mrbbc = CiScope.mrbbc_matrix(mrbbc_matrix, false)
+check.call('with the cross legs every mrbbc entry is kept') { all_mrbbc.map { |entry| entry['name'] } == mrbbc_names }
+check.call('without them the cross entries are left out') do
+  host_mrbbc.map { |entry| entry['name'] } == mrbbc_matrix.reject { |entry| entry['cross'] }.map { |entry| entry['name'] }
+end
+check.call('the cross flag is not passed on') { (all_mrbbc + host_mrbbc).none? { |entry| entry.key?('cross') } }
+check.call('other mrbbc keys are kept') do
+  all_mrbbc.zip(mrbbc_matrix).all? { |kept, entry| kept == entry.reject { |key, _| key == 'cross' } }
+end
+[['pull_request', %w[a], 'false', false], ['pull_request', %w[a], 'true', true], ['pull_request', %w[a], '', true],
+ ['pull_request', %w[a], nil, true], ['pull_request', [], 'false', true], ['push', %w[a], 'false', true],
+ ['workflow_dispatch', %w[a], 'false', true], ['merge_group', %w[a], 'false', true], ['', %w[a], 'false', true]]
+  .each do |event, paths, value, want|
+  check.call("mrbbc cross legs for #{event.inspect}, #{paths.length} paths, MRBBC_CROSS=#{value.inspect}") do
+    CiScope.mrbbc_cross?(event, paths, value.nil? ? {} : { 'MRBBC_CROSS' => value }) == want
+  end
+end
+check.call('ci.yml takes the mrbbc matrix from the selection step') do
+  workflow.include?('fromJSON(needs.pathb-changes.outputs.mrbbc_matrix)') &&
+    workflow.include?('mrbbc_matrix: ${{ steps.paths.outputs.mrbbc_matrix }}') &&
+    workflow.include?('MRBBC_CROSS: ${{ steps.filter.outputs.mrbbc_cross }}')
+end
+check.call('ci.yml names the mrbbc legs with the prefix the gate expects') do
+  ci_workflow.fetch('jobs').fetch('mrbbc')['name'] == "#{CiScope::MRBBC_LEG_PREFIX}${{ matrix.name }}"
+end
+# The cross filter: inside the mrbbc filter (a cross leg cannot be asked for in a run without the mrbbc job), and covering what
+# the cross legs build for their targets.
+mrbbc_cross_filter = YAML.safe_load(ci_workflow.fetch('jobs').fetch('pathb-changes').fetch('steps')
+                                               .map { |step| step.fetch('with', {})['filters'] }.compact.first).fetch('mrbbc_cross')
+check.call("the mrbbc filter holds every path of the cross filter (#{(mrbbc_cross_filter - mrbbc_filter).join(' ')})") do
+  (mrbbc_cross_filter - mrbbc_filter).empty?
+end
+mrbbc_cross_matches = lambda do |path|
+  mrbbc_cross_filter.any? do |glob|
+    glob.end_with?('/**') ? path.start_with?(glob.delete_suffix('**')) : File.fnmatch?(glob, path, File::FNM_PATHNAME)
+  end
+end
+%w[tools/mrbbc/mrb_lower.cpp tests/mrbbc/lower/new.rb tests/mrbbc/runtime/mrbrt.c tests/mrbbc/cortex-m4/startup.c
+   tests/mrbbc/mmtk/run.sh tools/mmtk-mrbbc/build.sh tests/lua54bc/mmtk/gc_test.c bc2cpp/tools/mrbc_rb/cli.rb
+   scripts/pathb-c-emit.rb 3rd/naraku tools/common/pathb_text.hpp .github/ci-mrbbc-matrix.yml].each do |path|
+  check.call("the mrbbc cross filter covers #{path}") { mrbbc_cross_matches.call(path) }
+end
+%w[.github/workflows/ci.yml scripts/ci-scope.rb Gemfile 3rd/qbe scripts/setup-qbe.sh scripts/pathb-qbe-emit.rb
+   lib/ast/rb/nfcast_rb.cpp tools/qbe-as/main.c scripts/mrbbc-world-dump.rb].each do |path|
+  check.call("the mrbbc cross filter leaves out #{path} (the host legs cover it)") do
+    mrbbc_matches.call(path) && !mrbbc_cross_matches.call(path)
+  end
+end
+mrbbc_legs = mrbbc_matrix.map { |leg| leg.fetch('run') }
 mrbbc_text = mrbbc_legs.join("\n")
+host_text = host_mrbbc.map { |leg| leg.fetch('run') }.join("\n")
+(mrbbc_runs - [File.join(repo, 'tests/mrbbc/mmtk/run.sh')]).each do |file|
+  name = file.delete_prefix("#{repo}/")
+  check.call("the host mrbbc legs run #{name}") { host_text.include?(name) }
+end
 mrbbc_runs.each do |file|
   name = file.delete_prefix("#{repo}/")
   check.call("the mrbbc job runs #{name}") { mrbbc_text.include?(name) }
 end
-lowering = mrbbc_text.lines.grep(%r{tests/mrbbc/lower/run\.sh})
+# (the layouts, GC stress and the default layout are checked on the host legs: they run on every pull request of the job)
+check.call('every mrbbc lowering runs under bundle exec (Prism 1.9.0)') do
+  mrbbc_text.lines.grep(%r{^(?!\s*#).*tests/mrbbc/lower/run\.sh}).all? { |line| line.include?('bundle exec ') }
+end
+lowering = host_text.lines.grep(%r{tests/mrbbc/lower/run\.sh})
 %w[4 16].each do |value|
   check.call("the mrbbc job lowers in value layout #{value}") { lowering.any? { |line| line.include?("MRBBC_VALUE=#{value} ") } }
 end
@@ -320,6 +397,45 @@ check.call('a leg that ran twice passes only when every run passed') do
   end
 end
 rejects.call('an empty job list') { CiScope.validate(outcomes(true, true), []) }
+
+# The legs of the mrbbc matrix: with the job selected, each leg the selection names must have run (as "mrbbc <name>") and
+# succeeded; the cross-target legs a pull request left out are not in the output, so they are not expected.
+mrbbc_jobs_of = ->(conclusions = {}) { MRBBC_LEGS.map { |name| { 'name' => "mrbbc #{name}", 'conclusion' => conclusions.fetch(name, 'success') } } }
+check.call('gate accepts every mrbbc leg succeeding') { CiScope.validate(outcomes(false, false, false, true), mrbbc_jobs_of.call); true }
+check.call('gate accepts the test and mrbbc legs together') do
+  CiScope.validate(outcomes(true, true, true, true), jobs_of.call + mrbbc_jobs_of.call)
+  true
+end
+rejects.call('mrbbc selected: test legs without the mrbbc ones') { CiScope.validate(outcomes(true, true, true, true), jobs_of.call) }
+MRBBC_LEGS.each do |leg|
+  %w[failure cancelled skipped].each do |conclusion|
+    rejects.call("mrbbc leg #{leg}: #{conclusion}") { CiScope.validate(outcomes(false, false, false, true), mrbbc_jobs_of.call(leg => conclusion)) }
+  end
+  rejects.call("mrbbc leg #{leg}: did not run") do
+    CiScope.validate(outcomes(false, false, false, true), mrbbc_jobs_of.call.reject { |job| job['name'] == "mrbbc #{leg}" })
+  end
+  rejects.call("mrbbc leg #{leg}: a job of that name without the prefix does not count") do
+    jobs = mrbbc_jobs_of.call.reject { |job| job['name'] == "mrbbc #{leg}" } + [{ 'name' => leg, 'conclusion' => 'success' }]
+    CiScope.validate(outcomes(false, false, false, true), jobs)
+  end
+end
+check.call('a selection that left the cross legs out expects the host legs only') do
+  needs = outcomes(false, false, false, true)
+  needs['pathb-changes']['outputs']['mrbbc_matrix'] = JSON.generate([{ 'name' => MRBBC_LEGS.first, 'run' => 'true' }])
+  CiScope.validate(needs, mrbbc_jobs_of.call.first(1))
+  true
+end
+[nil, '', 'not json', '[]', '{}', '[{"run":"x"}]', '[{"name":""}]', '[{"name":"a"},{"name":"a"}]', '[1]'].each do |value|
+  needs = outcomes(false, false, false, true)
+  needs['pathb-changes']['outputs']['mrbbc_matrix'] = value
+  rejects.call("invalid mrbbc_matrix #{value.inspect}") { CiScope.validate(needs, mrbbc_jobs_of.call) }
+end
+check.call('mrbbc_matrix is not read when the mrbbc job is left out') do
+  needs = outcomes(true, true)
+  needs['pathb-changes']['outputs'].delete('mrbbc_matrix')
+  CiScope.validate(needs, jobs_of.call)
+  true
+end
 rejects.call('a job list that is not a list') { CiScope.validate(outcomes(true, true), { 'jobs' => [] }) }
 [nil, '', 'not json', '[]', '{}', '[{"run":"x"}]', '[{"name":""}]', '[{"name":"a"},{"name":"a"}]', '[1]'].each do |value|
   needs = outcomes(true, true)
@@ -361,6 +477,16 @@ Dir.mktmpdir('ci-scope-gate') do |directory|
   check.call('gate CLI rejects a run without its job list') { !status.success? && error.include?('the job list of this run (JOBS_FILE) is missing') }
   _, error, status = gate.call(outcomes(false, false), nil)
   check.call('gate CLI needs no job list when general coverage is left out') { status.success? && error.empty? }
+  _, error, status = gate.call(outcomes(false, false, false, true), mrbbc_jobs_of.call)
+  check.call('gate CLI accepts the mrbbc legs') { status.success? && error.empty? }
+  _, error, status = gate.call(outcomes(false, false, false, true), mrbbc_jobs_of.call(MRBBC_LEGS.last => 'failure'))
+  check.call('gate CLI rejects a failed mrbbc leg') do
+    !status.success? && error.include?("mrbbc leg #{"mrbbc #{MRBBC_LEGS.last}".inspect}: expected success")
+  end
+  _, error, status = gate.call(outcomes(false, false, false, true), nil)
+  check.call('gate CLI rejects an mrbbc run without its job list') do
+    !status.success? && error.include?('the job list of this run (JOBS_FILE) is missing')
+  end
 end
 
 workflow_gate = workflow[/^  build-and-test:.*?(?=^  \S)/m].to_s
@@ -401,6 +527,18 @@ Dir.mktmpdir('ci-scope') do |directory|
     check.call('selector CLI writes both outputs') do
       status.success? && error.empty? && File.read(output_path).lines.first(2) == ["full_ci=true\n", "changed=true\n"] &&
         File.read(output_path).lines[2].to_s.start_with?('test_matrix=[')
+    end
+    selected_mrbbc = lambda do |cross|
+      File.delete(output_path) if File.exist?(output_path)
+      _, _, status = Open3.capture3(env.merge('MRBBC_CROSS' => cross), RbConfig.ruby, SCRIPT)
+      line = File.read(output_path).lines.find { |text| text.start_with?('mrbbc_matrix=') }
+      status.success? && line ? JSON.parse(line.delete_prefix('mrbbc_matrix=')).map { |entry| entry['name'] } : nil
+    end
+    check.call('selector CLI leaves the cross mrbbc legs out of a pull request that misses their filter') do
+      selected_mrbbc.call('false') == host_mrbbc.map { |entry| entry['name'] }
+    end
+    check.call('selector CLI keeps every mrbbc leg when the cross filter reports a change') do
+      selected_mrbbc.call('true') == mrbbc_names
     end
     check.call('missing base fails the diff') do
       begin
