@@ -53,34 +53,41 @@ module PathbLtoMerge
     forms
   end
 
-  # The linkage of a function form: the marker that follows its (params ...), in the front end's text (one header form per
-  # line) and in the text scripts/pathb-ir-opt.rb writes (a function on one line).
+  # The linkage of a function form: the (static), (weak) or (weak attr) among the header forms that follow its (params ...),
+  # before its first slot, in the front end's text (one header form per line) and in the text scripts/pathb-ir-opt.rb
+  # writes (a function on one line). Other attributes may come first: (noinline) (static).
   def function_linkage(text)
     i = text.index("(params")
     return :strong unless i
-    depth = 0
     n = text.bytesize
-    while i < n
-      c = text.getbyte(i)
-      if c == 34   # a string: to its closing quote
-        i += 1
-        while i < n && text.getbyte(i) != 34
-          i += 1 if text.getbyte(i) == 92
+    16.times do
+      # to the end of the form that starts at i
+      depth = 0
+      while i < n
+        c = text.getbyte(i)
+        if c == 34   # a string: to its closing quote
           i += 1
+          while i < n && text.getbyte(i) != 34
+            i += 1 if text.getbyte(i) == 92
+            i += 1
+          end
+        elsif c == 40 then depth += 1
+        elsif c == 41
+          depth -= 1
+          break if depth == 0
         end
-      elsif c == 40 then depth += 1
-      elsif c == 41
-        depth -= 1
-        break if depth == 0
+        i += 1
       end
       i += 1
+      i += 1 while i < n && (text.getbyte(i) == 32 || text.getbyte(i) == 10)
+      case text[i, 14].to_s
+      when /\A\(static\)/ then return :static
+      when /\A\(weak attr\)/ then return :weakattr
+      when /\A\(weak\)/ then return :weak
+      when /\A\(slot /, /\A[^(]/, "" then return :strong
+      end
     end
-    case text[i + 1, 24].to_s
-    when /\A\s*\(static\)/ then :static
-    when /\A\s*\(weak attr\)/ then :weakattr
-    when /\A\s*\(weak\)/ then :weak
-    else :strong
-    end
+    :strong
   end
 
   def parse_unit(path, index)

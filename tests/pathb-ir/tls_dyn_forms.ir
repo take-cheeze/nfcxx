@@ -345,7 +345,6 @@
 (function "_ZTH8computed"
   (ret void)
   (params)
-  (weak)
   (eval (call void &"__tls_init"))
   (return))
 
@@ -359,7 +358,6 @@
 (function "_ZTH3ref"
   (ret void)
   (params)
-  (weak)
   (eval (call void &"__tls_init"))
   (return))
 

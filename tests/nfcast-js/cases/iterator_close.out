@@ -1,0 +1,14 @@
+next,next,return
+next,next,next
+next,return 1
+next,return
+next,next,return 0 1
+next,next,next 0 1 undefined
+next,next,next,next 0 1,2
+next 2
+next,next,return,next,next,return,next,next,return,next
+gen closed
+gen closed
+1
+0 1 3
+1 2 2

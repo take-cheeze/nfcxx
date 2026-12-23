@@ -2903,10 +2903,15 @@ def derived_of_removed?(e, fnames, removed_regs)
   base.is_a?(String) && (fnames.include?(base) || removed_regs.key?(base))
 end
 
+# The slots of a function that are EH frames (a struct "__C..." of 200 bytes or more)
+def eh_frame_slots(f)
+  f.select { |c| head(c) == "slot" && head(c[2]) == "struct" && c[2][1].to_s.start_with?("\"__C") && c[3].to_i >= 200 }
+end
+
 def leaf_eh_function(f, bad)
+  frames = eh_frame_slots(f)
+  return [f, 0] if frames.empty?   # (first: this reads the function's own slots, the calls are a walk of all of it)
   return [f, 0] if throwing_calls(f, bad) > 0
-  frames = f.select { |c| head(c) == "slot" && head(c[2]) == "struct" && c[2][1].to_s.start_with?("\"__C") && c[3].to_i >= 200 }
-  return [f, 0] if frames.empty?
   fnames = frames.map { |c| "$" + c[1] }
   removed_regs = {}
   n = 0
@@ -2971,12 +2976,15 @@ def strip_leaf_eh_pass(forms, report)
   total = 0
   $leaf_defs = {}
   forms.each { |f| $leaf_defs[unq(f[1])] = true if head(f) == "function" }
-  bad = throwing_functions(forms)
-  forms = forms.map do |f|
-    next f unless head(f) == "function"
-    g, n = leaf_eh_function(f, bad)
-    total += n
-    g
+  # Only a function with an EH frame can lose one, and only then are the throwing functions needed: a C module has none.
+  if forms.any? { |f| head(f) == "function" && !eh_frame_slots(f).empty? }
+    bad = throwing_functions(forms)
+    forms = forms.map do |f|
+      next f unless head(f) == "function"
+      g, n = leaf_eh_function(f, bad)
+      total += n
+      g
+    end
   end
   $stderr.write("pathb-ir-opt: dropped #{total} EH frame statement(s) of functions that cannot throw\n") if report
   forms
@@ -3625,23 +3633,40 @@ def hp_memo_stmts(s, ctx, env)
    ["let", s[1], t, ["load", t, "$\"#{v}\""]]]
 end
 
+# Whether x has a direct call of a function that pure names (hoist_pure_pass)
+def hp_calls_pure?(x, pure)
+  if x[0] == "call"
+    c = x[2]
+    return true if c.is_a?(String) && c.start_with?("&\"") && pure[unq(c)]
+  end
+  x.each { |y| return true if y.is_a?(Array) && hp_calls_pure?(y, pure) }
+  false
+end
+
 def hoist_pure_pass(forms, report)
   defs = {}
   forms.each { |f| defs[unq(f[1])] = f if head(f) == "function" }
   states = {}   # filled when a function's state is first needed (hp_state_of)
   summ = hp_summaries(defs, states)
-  bad = throwing_functions(forms)
+  # A call is memoised only when its callee is pure, so a module without a pure function, and a function that calls none,
+  # are left as they are without the walks below (the throwing functions, a state, a rewrite of every loop function).
   pure = {}
-  summ.each { |g, s| pure[g] = !s[:opaque] && s[:w].empty? && !bad.key?(g) }
+  summ.each { |g, s| pure[g] = true if !s[:opaque] && s[:w].empty? }
+  unless pure.empty?
+    bad = throwing_functions(forms)
+    pure.delete_if { |g, _| bad.key?(g) }
+  end
   total = 0
-  forms = forms.map do |f|
-    next f unless head(f) == "function" && count_heads(f, "loop") > 0
-    env = { st: hp_state_of(states, defs, unq(f[1])), defs: defs, summ: summ, pure: pure, counter: 0, slots: [],
-            next_id: max_id(f) + 1 }
-    children = hp_rewrite(f.drop(2), nil, env)
-    next f if env[:counter] == 0
-    total += env[:counter]
-    ["function", f[1]] + insert_slots(children, env[:slots])
+  unless pure.empty?
+    forms = forms.map do |f|
+      next f unless head(f) == "function" && count_heads(f, "loop") > 0 && hp_calls_pure?(f, pure)
+      env = { st: hp_state_of(states, defs, unq(f[1])), defs: defs, summ: summ, pure: pure, counter: 0, slots: [],
+              next_id: max_id(f) + 1 }
+      children = hp_rewrite(f.drop(2), nil, env)
+      next f if env[:counter] == 0
+      total += env[:counter]
+      ["function", f[1]] + insert_slots(children, env[:slots])
+    end
   end
   $stderr.write("pathb-ir-opt: memoised #{total} pure call(s) in loops\n") if report
   forms

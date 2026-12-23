@@ -1,0 +1,50 @@
+1 "s" null true undefined undefined null 0 1e+21 0.1
+[1,"a",null,null,null,null,[],{}] {"1":"n","a":1,"d":null,"e":[null],"f":{"g":{}}}
+"q\"uo\\te\n\t\u0001é日本😀\ud800" {"k\"ey":"v"} "w" 5 false
+{
+  "a": [
+    1,
+    {
+      "b": 2
+    }
+  ],
+  "c": "x"
+}
+[
+--1,
+--[
+----2,
+----[]
+--],
+--{}
+] {} [] 20
+{"replaced":true} {"d":"D"} [{},{}] {}
+TypeError true
+{"a":{"s":1},"b":{"s":1},"c":[{"s":1},{"s":1}]}
+null str
+A" true -150 object true 1,a,c,d,e,f,g {"1":"one","a":[1,2,{"b":null}],"c":"str\nA\"","d":true,"e":-150,"f":{},"g":[]}
+1 s null 0 3 0 true 1000 2
+SyntaxError ""
+SyntaxError "{"
+SyntaxError "[1,]"
+SyntaxError "{\"a\":1,}"
+SyntaxError "{'a':1}"
+SyntaxError "01"
+SyntaxError "1 2"
+SyntaxError "undefined"
+SyntaxError "{\"a\" 1}"
+SyntaxError "\"unterminated"
+SyntaxError "tru"
+SyntaxError "[1 2]"
+SyntaxError ".5"
+SyntaxError "+1"
+SyntaxError "\"\\x\""
+SyntaxError "{a:1}"
+SyntaxError "nul"
+SyntaxError "1."
+SyntaxError "1e"
+true 0 ünï 日本
+3
+{"2":"y","10":"x","b":1,"a":2} [null,1] {"k":[null]} "  " {}
+2135 50 2401
+{"__proto__":1,"constructor":2} object true

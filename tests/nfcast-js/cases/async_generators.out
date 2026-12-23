@@ -1,0 +1,16 @@
+agen fin
+0,2,4
+sent x
+agen fin
+[{"value":0,"done":false},{"value":2,"done":false},{"value":"r","done":true},{"done":true}]
+0,2,4,1,2,3
+agen fin
+0,2,7,8
+agen fin
+[{"value":0,"done":false},{"value":2,"done":false},{"value":"end","done":true},{"done":true}]
+1,2,s
+1
+agen err
+11
+12
+[object AsyncGenerator] function

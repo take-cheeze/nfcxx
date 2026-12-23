@@ -92,16 +92,18 @@ module PathbVecHelpers
     src = File.join(tmp, "vh.cc")
     obj = File.join(tmp, "vh.o")
     err = File.join(tmp, "vh.err")
+    pe = cxx.include?("mingw")
     8.times do
       line_of = {}
       text = +"// Path B vector helpers (docs/notes/pathb-vectors.md)\n"
       types.each { |t| text << t << "\n" }
       text << "extern \"C\" {\n"
       helpers.each do |h|
-        attrs = +"weak, visibility(\"hidden\")"
+        # Windows (PE): a COMDAT function, as gcc writes an inline one: a weak symbol of a COFF object is not one of many copies
+        attrs = pe ? +"used" : +"weak, visibility(\"hidden\")"
         attrs << ", target(#{h.targets})" unless h.targets.empty?
         line_of[text.count("\n") + 1] = h
-        text << "__attribute__((#{attrs})) #{h.proto} { #{body(h)} }\n"
+        text << "#{"inline " if pe}__attribute__((#{attrs})) #{h.proto} { #{body(h)} }\n"
       end
       text << "}\n"
       File.write(src, text)

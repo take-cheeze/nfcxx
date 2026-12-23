@@ -1,7 +1,8 @@
 #!/usr/bin/env ruby
 # Path B link-time optimization: cut an IR module into parts that are compiled side by side (docs/notes/pathb-lto.md,
 # "Partitions").
-#   scripts/pathb-lto-split.rb --parts=N [--min=BYTES] --prefix=PATH MODULE.ir     (--min: the least IR text of a part)
+#   scripts/pathb-lto-split.rb --parts=N [--min=BYTES] [--min-total=BYTES] --prefix=PATH MODULE.ir
+#     --min: the least IR text of a part; --min-total: the least IR text of a module that is cut at all
 # MODULE.ir is the merged module after the IR passes. Its functions go to N parts in the module's order, about the same
 # amount of IR text each; PATH0.ir ... PATH<N-1>.ir are modules of their own:
 #   - part 0 also has every object (global ...) and string (data ...) of the module, with their initializers;
@@ -24,6 +25,7 @@ module PathbLtoSplit
   REF = PathbLtoMerge::REF
   # the least IR text worth a part of its own
   MIN_PART = 200_000
+  LOC = /\(loc "(?:[^"\\]|\\.)*" \d+\)\s?/
 
   # (global NAME TYPE BYTES ALIGN ... INIT) as a declaration of the same object
   def extern_decl(form)
@@ -45,11 +47,13 @@ module PathbLtoSplit
   def main(argv)
     parts = 0
     min = MIN_PART
+    least = 0
     prefix = nil
     file = nil
     argv.each do |a|
       if a.start_with?("--parts=") then parts = a.delete_prefix("--parts=").to_i
       elsif a.start_with?("--min=") then min = a.delete_prefix("--min=").to_i
+      elsif a.start_with?("--min-total=") then least = a.delete_prefix("--min-total=").to_i
       elsif a.start_with?("--prefix=") then prefix = a.delete_prefix("--prefix=")
       else file = a
       end
@@ -64,8 +68,13 @@ module PathbLtoSplit
       return 3
     end
     functions = unit.forms.select { |f| f.head == "function" }
-    total = functions.sum { |f| f.text.bytesize }
+    # A function's size is its text without the source locations of -g, so that -g does not move the cuts (or decide
+    # whether a module is cut at all): the code must be the same with and without it.
+    size = {}
+    functions.each { |f| size[f] = f.text.gsub(LOC, "").bytesize }
+    total = size.values.sum
     n = [parts, total / [min, 1].max, functions.size].min
+    n = 0 if total < least
     if n < 2
       puts 0
       return 0
@@ -80,7 +89,7 @@ module PathbLtoSplit
         filled = 0
       end
       part_of[f.name] ||= k
-      filled += f.text.bytesize
+      filled += size[f]
     end
     out = Array.new(n) { [] }
     common = []

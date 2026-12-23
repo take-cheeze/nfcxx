@@ -78,7 +78,7 @@ static int ir_eh_spec[IR_EH_MAXH];  /* a dynamic exception specification (C++14 
 static int ir_eh_nspec;             /* their number: 0 for none (and for throw(), which is noexcept here) */
 
 static a_type_ptr ir_eh_vptr_type(void) { return make_pointer_type(void_type()); }
-static a_type_ptr ir_eh_long_type(void) { return integer_type((an_integer_kind)ik_long); }
+static a_type_ptr ir_eh_long_type(void) { return ir_i64_type(0); }
 
 static const char *ir_eh_exc_slot(void) { return ir_slot_op(&ir_eh_k_exc, "eh.exc", ir_eh_vptr_type(), 8); }
 static const char *ir_eh_sel_slot(void) { return ir_slot_op(&ir_eh_k_sel, "eh.sel", ir_eh_long_type(), 8); }

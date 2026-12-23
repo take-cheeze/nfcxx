@@ -142,8 +142,8 @@ target_opts = []
 # (NFCXX_CXX / NFCXX_CC default to x86_64-w64-mingw32-g++ / -gcc for the include list and the GNU version).
 mingw = target == "mingw64"
 if mingw
-  ENV["NFCXX_CXX"] = "x86_64-w64-mingw32-g++" if ENV["NFCXX_CXX"].to_s.empty?
-  ENV["NFCXX_CC"] = "x86_64-w64-mingw32-gcc" if ENV["NFCXX_CC"].to_s.empty?
+  $host_sys_cxx = "x86_64-w64-mingw32-g++"
+  $host_sys_cc = "x86_64-w64-mingw32-gcc"
 end
 # csky (bare-metal CK803): the front end's linux_csky target, hosted with csky-elf-g++'s newlib and libstdc++ headers
 # (NFCXX_CXX / NFCXX_CC default to the toolchain's, found through CSKY_PREFIX)
@@ -151,8 +151,8 @@ csky = target == "csky"
 if csky
   target = "linux_csky"
   prefix = ENV["CSKY_PREFIX"].to_s.empty? ? "csky-elf-" : ENV["CSKY_PREFIX"]
-  ENV["NFCXX_CXX"] = "#{prefix}g++" if ENV["NFCXX_CXX"].to_s.empty?
-  ENV["NFCXX_CC"] = "#{prefix}gcc" if ENV["NFCXX_CC"].to_s.empty?
+  $host_sys_cxx = "#{prefix}g++"
+  $host_sys_cc = "#{prefix}gcc"
 end
 unless target.empty?
   die("pathb-dump: --target needs --freestanding (the host's library headers are the host target's)") unless hosted == "0" || mingw || csky
@@ -217,8 +217,8 @@ if hosted != "0" && uname_s == "Linux" && (uname_m == "aarch64" || uname_m == "a
   darwin_opts.push("-I", "#{ROOT}/lib/pathb/linux-aarch64-include")
 end
 env["NFCXX_PATHB_MODE"] = mode
-# the front end adds the host's /usr/include last unless USR_INCLUDE names another: a header newlib lacks is missing on csky
-env["USR_INCLUDE"] = "#{base}/include" if csky
+# the front end adds the host's /usr/include last unless USR_INCLUDE names another: a header newlib or MinGW-w64 lacks is missing there
+env["USR_INCLUDE"] = "#{base}/include" if csky || mingw
 # The IR back end keeps the module's functions in a file in TMPDIR; the front end runs in the base dir, so make it absolute
 env["TMPDIR"] = HostSys.abs_path(ENV["TMPDIR"]) unless ENV["TMPDIR"].to_s.empty?
 

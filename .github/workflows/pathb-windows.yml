@@ -1,0 +1,83 @@
+name: Path B Windows
+
+# Path B for Windows x64 (scripts/pathb-cc.rb --target=mingw64, docs/notes/pathb-windows.md): the Path B corpora and the nfcpoly
+# Win32 host, linked by MinGW-w64 and run under Wine. The target lives in three places, nfcxx and the 3rd/edg and 3rd/qbe
+# pins, and a pin bump has dropped its commits before, so a missing piece is a failure here (PATHB_WINDOWS_REQUIRE), not a skip.
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - "3rd/edg"
+      - "3rd/qbe"
+      - "be/**"
+      - "lib/ffi/**"
+      - "lib/pathb/**"
+      - "lib/poly/**"
+      - "scripts/host-sys.rb"
+      - "scripts/pathb-*"
+      - "scripts/qbe-*.patch"
+      - "scripts/setup-pathb.sh"
+      - "scripts/setup-qbe.sh"
+      - "scripts/win-predef.rb"
+      - "tools/qbe-as/**"
+      - "tests/cases/**"
+      - "tests/pathb-qbe/**"
+      - "tests/pathb-windows/**"
+      - "tests/poly/sys.cpp"
+      - "tests/poly/win32.sh"
+      - ".github/actions/toolchain/**"
+      - ".github/workflows/pathb-windows.yml"
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: corpora, static
+            run: tests/pathb-windows/run.sh
+            as: qbe-as
+          - name: corpora, MinGW's DLLs and assembler
+            run: tests/pathb-windows/run.sh --shared
+            as: gas
+          - name: nfcpoly Win32 host
+            run: tests/poly/win32.sh
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      CMAKE_C_COMPILER_LAUNCHER: sccache
+      CMAKE_CXX_COMPILER_LAUNCHER: sccache
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      # The -posix compilers only: with the win32 threads variant installed too, it is the default, and it has no std::thread.
+      - uses: ./.github/actions/toolchain
+        with:
+          packages: python3 ruby gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix wine64
+
+      # Not the cached harness of ci.yml: the mingw64 predefined-macro table is written only where MinGW-w64 is installed.
+      - name: Build the Path B harness
+        env:
+          PATHB_JOBS: "4"
+        run: scripts/setup-pathb.sh
+
+      - name: Run ${{ matrix.name }}
+        env:
+          PATHB_WINDOWS_REQUIRE: "1"
+          WIN32_ARCHS: x86_64
+          NFCXX_PATHB_AS: ${{ matrix.as }}
+        run: ${{ matrix.run }}

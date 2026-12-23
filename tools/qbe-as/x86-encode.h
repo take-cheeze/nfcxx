@@ -4,6 +4,7 @@
 #include "base.h"
 
 #include <climits>
+#include <cstring>
 #include <deque>
 #include <initializer_list>
 #include <string>
@@ -14,7 +15,7 @@
 namespace qbeas::x86 {
 
 
-enum Class : uint8_t { NONE, R8, R16, R32, R64, XMM, YMM, ST };
+enum Class : uint8_t { NONE, R8, R16, R32, R64, XMM, YMM, ZMM, MASK, ST, SREG, CREG };
 
 struct Op {
 	enum Kind : uint8_t { Reg, Imm, Mem } kind = Reg;
@@ -22,6 +23,9 @@ struct Op {
 	uint8_t num = 0;
 	bool high = false;   // ah, ch, dh, bh
 	bool star = false;   // *%rax, *8(%rax)
+	bool zero = false;   // {z}
+	uint8_t mask = 0;    // {%k1}
+	uint8_t broadcast = 0; // {1to8}
 	Value v;             // immediate or displacement
 	uint8_t rel = 0;     // its @suffix
 	int8_t base = -1, index = -1; // -1: none
@@ -38,6 +42,7 @@ struct Op {
 enum Form : uint8_t {
 	X_NONE,    // no operands: the bytes are in Insn::raw
 	X_ALU, X_TEST, X_MOV, X_MOVABS, X_MOVX, X_LEA, X_IMUL, X_SHIFT, X_SHLD, X_UNARY, X_XCHG, X_XADD, X_BT, X_SETCC,
+	X_IO,
 	X_LOAD,    // r/m to register: cmov, bsf, popcnt
 	X_JCC, X_JMP, X_CALL, X_PUSH, X_POP, X_BSWAP, X_RET, X_PREFIX, X_RM, X_INT,
 	X_SSE,     // xmm/m to xmm
@@ -136,6 +141,9 @@ inline constexpr Raw raws[] = {
 	RAW("stosb", "\xaa", REP), RAW("stosl", "\xab", REP), RAW("stosq", "\x48\xab", REP | ONLY64), RAW("lodsb", "\xac", REP),
 	RAW("lodsl", "\xad", REP), RAW("lodsq", "\x48\xad", REP | ONLY64), RAW("scasb", "\xae", REP), RAW("scasl", "\xaf", REP),
 	RAW("scasq", "\x48\xaf", REP | ONLY64), RAW("cmpsb", "\xa6", REP), RAW("cmpsl", "\xa7", REP), RAW("cmpsq", "\x48\xa7", REP | ONLY64),
+	RAW("movsw", "\x66\xa5", REP), RAW("stosw", "\x66\xab", REP), RAW("lodsw", "\x66\xad", REP), RAW("scasw", "\x66\xaf", REP),
+	RAW("cmpsw", "\x66\xa7", REP), RAW("pushfw", "\x66\x9c", 0), RAW("popfw", "\x66\x9d", 0), RAW("wbinvd", "\x0f\x09", 0), RAW("wrmsr", "\x0f\x30", 0),
+	RAW("rdmsr", "\x0f\x32", 0), RAW("clts", "\x0f\x06", 0),
 	RAW("emms", "\x0f\x77", 0), RAW("fnop", "\xd9\xd0", 0), RAW("fchs", "\xd9\xe0", 0), RAW("fabs", "\xd9\xe1", 0),
 	RAW("ftst", "\xd9\xe4", 0), RAW("fxam", "\xd9\xe5", 0), RAW("fld1", "\xd9\xe8", 0), RAW("fldl2t", "\xd9\xe9", 0),
 	RAW("fldl2e", "\xd9\xea", 0), RAW("fldpi", "\xd9\xeb", 0), RAW("fldlg2", "\xd9\xec", 0), RAW("fldln2", "\xd9\xed", 0),
@@ -254,6 +262,12 @@ struct Table {
 			add("pop" + x, make(X_POP, 0, 0, 0x8f, 0, w.only));
 			add("ret" + x, make(X_RET, 0, 0, 0xc3, 0, REP | w.only));
 		}
+		add("pushw", make(X_PUSH, 0, 0, 0xff, 6)).size = 2;
+		add("popw", make(X_POP, 0, 0, 0x8f, 0)).size = 2;
+		static const char *const io[2][4] = {{"in", "inb", "inw", "inl"}, {"out", "outb", "outw", "outl"}};
+		for (int out = 0; out < 2; out++)
+			for (int k = 0; k < 4; k++)
+				add(io[out][k], make(X_IO, 0, 0, out ? 0xe6 : 0xe4)).size = k == 3 ? 4 : (uint8_t)k;
 		for (const char *n : {"bswap", "bswapl", "bswapq"})
 			add(n, make(X_BSWAP, 0, 1, 0xc8)).size = n[5] == 'l' ? 4 : n[5] == 'q' ? 8 : 0;
 		add("int", make(X_INT, 0, 0, 0xcd));
@@ -263,6 +277,12 @@ struct Table {
 		for (const char *n : {"repne", "repnz"})
 			add(n, make(X_PREFIX, 0, 0, 0xf2));
 		add("data16", make(X_PREFIX, 0, 0, 0x66));
+		static const struct {
+			const char *n;
+			uint8_t op;
+		} segments[] = {{"es", 0x26}, {"cs", 0x2e}, {"ss", 0x36}, {"ds", 0x3e}, {"fs", 0x64}, {"gs", 0x65}};
+		for (auto &s : segments)
+			add(s.n, make(X_PREFIX, 0, 0, s.op));
 		add("rex64", make(X_PREFIX, 0, 0, 0x48, 0, ONLY64));
 		static const struct {
 			const char *n;
@@ -277,6 +297,12 @@ struct Table {
 		          {"fisttpq", 0, 0xdd, 1}, {"fisttpll", 0, 0xdd, 1}};
 		for (auto &r : rm)
 			add(r.n, make(X_RM, 0, r.map, r.op, r.ext));
+		static const char *const tables[] = {"sgdt", "sidt", "lgdt", "lidt"};
+		for (int k = 0; k < 4; k++) {
+			add(tables[k], make(X_RM, 0, 1, 0x01, (uint8_t)k));
+			add(tables[k] + std::string("l"), make(X_RM, 0, 1, 0x01, (uint8_t)k, ONLY32)).size = 4;
+		}
+		add("invlpg", make(X_RM, 0, 1, 0x01, 7));
 		add("fld", make(X_X87ST, 0, 0, 0xd9, 0xc0, UNARY));
 		add("fstp", make(X_X87ST, 0, 0, 0xdd, 0xd8, UNARY));
 		add("fxch", make(X_X87ST, 0, 0, 0xd9, 0xc8));
@@ -375,16 +401,17 @@ inline const Table &table() {
 }
 
 // Writes one instruction to an OUT, which has: byte(v); emit(v, n), little endian; place(), the number of bytes so far;
-// fixup(v, size, type, pcrel), a field with a relocation; branch(op, call, cc, v, rel), one to a symbol; i386();
+// fixup(v, size, type, pcrel), a field with a relocation; branch(op, call, cc, v, rel), one to a symbol; i386(); clang(); code16();
 // relax_relocs; and numeric_rip, whether a constant in d(%rip) is taken, as the field itself: from the end of the instruction.
 template <class Out> struct Encoder {
 	Out &as;
 	std::string_view name;
 	uint8_t lock = 0, rep = 0;
-	Op ops[4];
+	Op ops[5];
 	int n = 0;
 	const bool i386 = as.i386();
 	const Class address = i386 ? R32 : R64;
+	const bool code16 = as.code16(); // 32-bit code in a 16-bit segment (.code16gcc): the prefixes are the other way round
 	Encoder(Out &a, std::string_view i) : as(a), name(i) {}
 	bool relaxed_got = false; // the instruction is one of those whose GOT load the linker may rewrite
 	bool is_lea = false;
@@ -418,7 +445,9 @@ template <class Out> struct Encoder {
 	void prefixes(const Op *rm, int size, uint8_t pfx) {
 		if (rm && rm->seg)
 			as.byte(rm->seg);
-		if (size == 2 || pfx == 0x66)
+		if (code16 && rm && (rm->base >= 0 || rm->index >= 0))
+			as.byte(0x67);
+		if (size == (code16 ? 4 : 2) || pfx == 0x66)
 			as.byte(0x66);
 		if (rep)
 			as.byte(rep);
@@ -485,6 +514,8 @@ template <class Out> struct Encoder {
 				t = !relaxed_got || !as.relax_relocs ? R_GOTPCREL : rex ? R_REX_GOTPCRELX : R_GOTPCRELX;
 			else if ((rel == R_GOTTPOFF && relaxed_got && rex) || ((rel == R_TLSGD || rel == R_TLSLD) && is_lea))
 				t = (RType)rel;
+			else if (rel == R_TLVP)
+				t = R_TLVP;
 			else if (rel)
 				refuse("relocation not supported in an address");
 			v.c -= 4 + trailing;
@@ -493,6 +524,15 @@ template <class Out> struct Encoder {
 		}
 		if (rel && rel != R_TPOFF32 && rel != R_DTPOFF32)
 			refuse("relocation not supported in an address");
+		if (code16 && m.base < 0 && m.index < 0) { // a 16-bit address
+			if (rel)
+				refuse("relocation not supported in an address");
+			if (!v.constant())
+				return as.fixup(v, 2, R_16);
+			if (v.c < -32768 || v.c > 65535)
+				refuse("displacement out of range");
+			return as.emit((uint64_t)v.c, 2);
+		}
 		if (v.constant()) {
 			if (v.c < INT32_MIN || v.c > INT32_MAX)
 				refuse("displacement out of range");
@@ -502,7 +542,7 @@ template <class Out> struct Encoder {
 	}
 
 	// ModRM, SIB and displacement. trailing: the size of the immediate that follows.
-	void modrm(int reg, const Op &rm, int trailing, bool rex = false) {
+	void modrm(int reg, const Op &rm, int trailing, bool rex = false, int unit = 1) { // unit: of an 8-bit displacement, in EVEX
 		reg = (reg & 7) << 3;
 		if (rm.kind == Op::Reg) {
 			as.byte(0xc0 | reg | (rm.num & 7));
@@ -517,7 +557,7 @@ template <class Out> struct Encoder {
 		if (rm.rel == R_GOTPCREL)
 			refuse("@gotpcrel without %rip");
 		if (i386 && rm.base < 0 && rm.index < 0) {
-			as.byte(reg | 5);
+			as.byte(reg | (code16 ? 6 : 5));
 			return displacement(rm, trailing, rex);
 		}
 		int scale = rm.scale << 6, index = rm.index < 0 ? 4 : rm.index & 7;
@@ -528,14 +568,14 @@ template <class Out> struct Encoder {
 		}
 		int base = rm.base & 7, mod = 2;
 		if (rm.v.constant())
-			mod = !rm.v.c && base != 5 ? 0 : rm.v.c >= -128 && rm.v.c <= 127 ? 1 : 2;
+			mod = !rm.v.c && base != 5 ? 0 : rm.v.c % unit == 0 && rm.v.c / unit >= -128 && rm.v.c / unit <= 127 ? 1 : 2;
 		if (rm.index >= 0 || base == 4) {
 			as.byte(mod << 6 | reg | 4);
 			as.byte(scale | index << 3 | base);
 		} else
 			as.byte(mod << 6 | reg | base);
 		if (mod == 1)
-			as.byte((int)rm.v.c);
+			as.byte((int)(rm.v.c / unit));
 		else if (mod == 2)
 			displacement(rm, trailing, rex);
 	}
@@ -612,6 +652,12 @@ template <class Out> struct Encoder {
 		modrm(reg.num, rm, trailing);
 	}
 
+	// clang exchanges the sources of some instructions here, for the prefix of two bytes
+	void uncommuted(int map, const Op &vvvv, const Op &rm) {
+		if (as.clang() && map == 1 && rm.kind == Op::Reg && rm.num >= 8 && vvvv.num < 8)
+			refuse("the order of the registers is not known: " + std::string(name));
+	}
+
 	static bool vector(const Op &o, Class c) { return o.is(c) || o.mem(); }
 
 	void vex_instruction(const Insn &i) {
@@ -637,6 +683,8 @@ template <class Out> struct Encoder {
 				bad();
 			if (o[0].mem() && ((i.pfx == 0x66 && i.op == 0x5a) || (i.op == 0xe6 && i.pfx != 0xf3)))
 				bad(); // vcvtpd2ps, vcvtpd2dq and vcvttpd2dq of memory need a size
+			if (!unary)
+				uncommuted(i.map, o[1], o[0]);
 			vex(i.pfx, i.map, c == YMM, i.op, o[k - 1], unary ? 0 : o[1].num, o[0], false, has_imm);
 			break;
 		}
@@ -699,6 +747,31 @@ template <class Out> struct Encoder {
 		return true;
 	}
 
+	// a segment or control register and a general one or memory
+	void system_mov(const Insn &i) {
+		const bool store = ops[0].is(SREG) || ops[0].is(CREG);
+		const Op &r = ops[!store], &m = ops[store];
+		if (r.is(CREG)) {
+			if (!m.is(address) || (i.size && i.size != size_of(m)) || (r.num > 7 && i386) || r.num == 1 || (r.num > 4 && r.num != 8))
+				bad();
+			rex(false, &r, &m);
+			as.byte(0x0f);
+			as.byte(store ? 0x20 : 0x22);
+			return modrm(r.num, m, 0);
+		}
+		if (m.mem() ? i.size && i.size != 2 : !(m.is(R16) || m.is(R32)) || (i.size && i.size != size_of(m)))
+			bad();
+		if (!store && r.num == 1)
+			bad();
+		if (m.mem())
+			prefixes(&m, 0, 0);
+		else if (store)
+			prefixes(nullptr, size_of(m), 0);
+		rex(false, nullptr, &m);
+		as.byte(store ? 0x8c : 0x8e);
+		modrm(r.num, m, 0);
+	}
+
 	void want(int k) {
 		if (n != k)
 			bad();
@@ -711,10 +784,14 @@ template <class Out> struct Encoder {
 			if (!t.star || cc >= 0 || t.imm() || (t.kind == Op::Reg && t.cls != address))
 				bad();
 			relaxed_got = true;
+			if (code16 && t.mem() && i.form == X_JMP && !(i.flags & ONLY32))
+				return emit(2, 0, 0, 0xff, nullptr, i.ext, t); // (a jump through memory is a 16-bit one, unless jmpl)
 			emit(4, 0, 0, 0xff, nullptr, i.ext, t); // 64-bit without REX.W
 			return;
 		}
 		if (t.base >= 0 || t.index >= 0 || t.rip || t.seg || !t.v.add || t.v.sub || (t.rel && (t.rel != R_PLT32 || t.v.c)))
+			bad();
+		if (code16 && i.form == X_JMP && (i.flags & ONLY32))
 			bad();
 		as.branch(i.op, i.form == X_CALL, cc, t.v, t.rel);
 	}
@@ -725,6 +802,8 @@ template <class Out> struct Encoder {
 			refuse("instruction not supported: " + std::string(name));
 		if (i386 && i.size == 8 && i.form != X_MOV)
 			bad();
+		if (code16 && (i.form == X_LOAD || i.form >= X_SSE) && i.form != X_X87ST && (i.form != X_LOAD || i.pfx))
+			refuse("instruction not supported in 16-bit code: " + std::string(name));
 		if (lock && !((i.flags & LOCK) && i.form != X_SSE && n && (ops[n - 1].mem() || (i.form == X_XCHG && a.mem()))))
 			refuse("lock " + std::string(name) + " is not supported");
 		if (rep && (!(i.flags & REP) || (i.form != X_NONE && i.form != X_RET)))
@@ -737,12 +816,26 @@ template <class Out> struct Encoder {
 		switch (i.form) {
 		case X_NONE:
 			want(0);
+			if (i.nraw > 1 && i.raw[0] == 0x66) {
+				if (!code16)
+					as.byte(0x66);
+				if (rep)
+					as.byte(rep);
+				return as.byte((uint8_t)i.raw[1]);
+			}
+			if (code16 && i.nraw == 1 && strchr("\xc9\x99\x98\x9c\x9d\x60\x61\xa5\xab\xad\xaf\xa7", i.raw[0]))
+				as.byte(0x66);
 			if (rep)
 				as.byte(rep);
 			for (int k = 0; k < i.nraw; k++)
 				as.byte((uint8_t)i.raw[k]);
 			return;
 		case X_RET:
+			if (code16) {
+				if (rep)
+					bad();
+				as.byte(0x66);
+			}
 			if (n) {
 				want(1);
 				if (!a.imm() || !a.v.constant() || a.v.c < 0 || a.v.c > 65535 || rep)
@@ -811,8 +904,13 @@ template <class Out> struct Encoder {
 		}
 		case X_MOV: {
 			want(2);
-			if (i.size == 8 && (a.is(XMM) || b.is(XMM)))
+			if (a.is(SREG) || b.is(SREG) || a.is(CREG) || b.is(CREG))
+				return system_mov(i);
+			if (i.size == 8 && (a.is(XMM) || b.is(XMM))) {
+				if (code16)
+					bad();
 				return movq();
+			}
 			int s = size(i, a.imm() ? 1 : 0, 1);
 			if (a.imm()) {
 				if (b.gpr()) {
@@ -953,7 +1051,7 @@ template <class Out> struct Encoder {
 					return;
 				}
 			}
-			bool swap = a.mem();
+			bool swap = a.mem() || (as.clang() && b.gpr()); // (which of two registers is first is the assembler's choice)
 			emit(s, 0, 0, s > 1 ? 0x87 : 0x86, swap ? &b : &a, 0, swap ? a : b);
 			return;
 		}
@@ -1000,7 +1098,10 @@ template <class Out> struct Encoder {
 		case X_PUSH:
 			want(1);
 			if (a.imm()) {
-				const int s = i386 ? 4 : 8;
+				const int s = i.size ? i.size : i386 ? 4 : 8;
+				if (code16 && !i.size && !(i.flags & ONLY32) && (!a.v.constant() || a.v.c < -32768 || a.v.c > 32767))
+					bad(); // (GNU as takes it for a 16-bit one)
+				prefixes(nullptr, s, 0);
 				if (imm8(a, s)) {
 					as.byte(0x6a);
 					as.byte((int)a.v.c);
@@ -1013,19 +1114,52 @@ template <class Out> struct Encoder {
 			[[fallthrough]];
 		case X_POP:
 			want(1);
-			if (a.is(address)) {
+			if (a.is(SREG)) {
+				if (!i.size && code16)
+					bad(); // (GNU as warns)
+				if (a.num < 4 && (!i386 || (i.form == X_POP && a.num == 1)))
+					bad();
+				prefixes(nullptr, i.size ? i.size : 4, 0);
+				if (a.num >= 4)
+					as.byte(0x0f);
+				as.byte((a.num < 4 ? 6 : 0x80) | a.num << 3 | (i.form == X_POP));
+			} else if (a.is(i.size == 2 ? R16 : address)) {
+				prefixes(nullptr, i.size == 2 ? 2 : i386 ? 4 : 8, 0);
 				rex(false, nullptr, &a);
 				as.byte((i.form == X_PUSH ? 0x50 : 0x58) | (a.num & 7));
 			} else if (a.mem())
-				emit(4, 0, 0, i.op, nullptr, i.ext, a);
+				emit(i.size == 2 ? 2 : 4, 0, 0, i.op, nullptr, i.ext, a);
 			else
 				bad();
 			return;
+		case X_IO: {
+			if (n != 1 && n != 2)
+				bad();
+			const bool out = i.op == 0xe6;
+			const Op &port = ops[out ? n - 1 : 0]; // the other is %al, %ax or %eax
+			int s = i.size;
+			if (n == 2) {
+				const Op &r = ops[!out];
+				if (!r.gpr() || r.num || r.high || r.is(R64) || (s && s != size_of(r)))
+					bad();
+				s = size_of(r);
+			}
+			if (!s)
+				bad();
+			const bool dx = port.is(R16) && port.num == 2;
+			const uint8_t v = dx ? 0 : byte_immediate(port);
+			prefixes(nullptr, s, 0);
+			as.byte(i.op | (dx ? 8 : 0) | (s > 1));
+			if (!dx)
+				as.byte(v);
+			return;
+		}
 		case X_BSWAP: {
 			want(1);
 			int s = size(i, 0, 0);
 			if (!a.gpr() || s < 4)
 				bad();
+			prefixes(nullptr, s, 0);
 			rex(s == 8, nullptr, &a);
 			as.byte(0x0f);
 			as.byte(0xc8 | (a.num & 7));
@@ -1035,7 +1169,7 @@ template <class Out> struct Encoder {
 			want(1);
 			if (!a.mem())
 				bad();
-			return emit(i.size == 8 ? 8 : 4, 0, i.map, i.op, nullptr, i.ext, a);
+			return emit(i.size == 8 ? 8 : code16 ? i.size : 4, 0, i.map, i.op, nullptr, i.ext, a);
 		case X_X87ST:
 			if (!n && (i.flags & UNARY))
 				bad();
@@ -1196,6 +1330,8 @@ struct Bytes { // an Encoder's OUT: x86-64 code with no symbols
 	std::vector<uint8_t> &b;
 	static constexpr bool relax_relocs = false, numeric_rip = true;
 	static constexpr bool i386() { return false; }
+	static constexpr bool clang() { return false; }
+	static constexpr bool code16() { return false; }
 	void byte(int v) { b.push_back((uint8_t)v); }
 	void emit(uint64_t v, int n) {
 		for (int i = 0; i < n; i++)
