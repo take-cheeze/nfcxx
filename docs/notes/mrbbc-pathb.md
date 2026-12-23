@@ -4514,7 +4514,9 @@ other receiver is NoMethodError at run time, as with every builtin here; a name 
   (its instance variables, and so its backtrace) with that message, as CRuby's `exc_exception` (the pinned mruby's clone has
   no backtrace). A class receiver (`ArgumentError.exception`, `Klass.exception("msg")`) is `new` of the same arguments,
   through the class's own `initialize` when it has one (tests/mrbbc/lower/exception_class_exception.rb), of up to 14
-  positional arguments; a splat or keywords at the call are not lowered. An instance's `exception` of two or more is
+  positional arguments or a splat of any number. Keywords at the call are a positional Hash, the last argument, as CRuby's
+  (its `exception` is a C function of `*args`: `Klass.exception(1, k: 2)` is ArgumentError for `initialize(a, k: nil)`); an
+  empty `**h` is no argument (exception_class_exception_splat.rb). An instance's `exception` of two or more is
   ArgumentError, as CRuby's.
 - `reverse_each` without a block, of an Array or a Hash: an Array of the elements (a Hash's `[key, value]` pairs) from the
   last to the first, which the chained call takes (`versions.reverse_each.detect { ... }`), as the other blockless

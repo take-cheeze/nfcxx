@@ -852,11 +852,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
          name == "product" ? kXProduct : n == 0 && name == "reverse!" ? kXReverseBang : -1)
       : (!has_blk && k == 0 && (n == 1 || n == 2) && name == "step") ? kXStep : -1;
   // Exception#backtrace and exception (of no argument or a message; a class's takes what its initialize does, so the
-  // runtime checks the count by receiver), reverse_each without a block, clamp(min, max) and
-  // clamp(range), truncate(digits), and select!, keep_if and filter! with a block (mrbbc_core_more); a block given to the
+  // runtime checks the count by receiver; a splat and keywords too, as one Array), reverse_each without a block,
+  // clamp(min, max) and clamp(range), truncate(digits), and select!, keep_if and filter! with a block (mrbbc_core_more); a block given to the
   // blockless ones is ignored, as mruby's do
-  const int core_more = (k == 0)
-      ? (!has_blk && n == 0 && name == "backtrace" ? kCmBacktrace : !has_blk && n <= 14 && name == "exception" ? kCmException :
+  const int core_more = (!has_blk && name == "exception") ? kCmException : (k == 0)
+      ? (!has_blk && n == 0 && name == "backtrace" ? kCmBacktrace :
          !has_blk && n == 0 && name == "reverse_each" ? kCmReverseEach :
          !has_blk && (n == 1 || n == 2) && name == "clamp" ? kCmClamp : !has_blk && n == 1 && name == "truncate" ? kCmTruncate :
          // (a splat of arguments, `select!(*args, &block)`: the runtime raises ArgumentError for a non-empty Array)
@@ -968,7 +968,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // a builtin call of a name the program does not define never looks at the program's methods: no run-time accessor may
   // take that name (mrbbc_attr_dyn)
   if (!dispatch) sh.shadow.insert(name);
-  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !merge_bang_kw && !push && !round_half && !each_line && !dir_glob_base && random_fn < 0 && !time_send && !proc_send && !uri && !bind_call_n) refuse("with keyword arguments is not lowered yet");
+  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !merge_bang_kw && !push && !round_half && !each_line && !dir_glob_base && random_fn < 0 && !time_send && !proc_send && !uri && !bind_call_n && core_more != kCmException) refuse("with keyword arguments is not lowered yet");
   // dig, except, slice, values_at, concat, insert and product take a splat's elements as their arguments (mrbbc_send_more's negative count)
   const bool splat_more = send_more == kXDig || send_more == kXExcept || send_more == kXSlice || send_more == kXValuesAt ||
                           send_more == kXConcat || send_more == kXInsert || send_more == kXProduct;
@@ -977,7 +977,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       core_more < 0 && !bind_call_n && !(core_extra == kCxRegexpUnion && n == 15) &&
       !(mode == SendMode::kSelf && (name == "puts" || name == "print" || name == "warn")))
     refuse("with a splat of arguments is not lowered yet");
-  if (!dispatch && !is_new && n == 15 && k != 0 && !proc_send && !bind_call_n) refuse("with a splat and keyword arguments is not lowered yet");
+  if (!dispatch && !is_new && n == 15 && k != 0 && !proc_send && !bind_call_n && core_more != kCmException) refuse("with a splat and keyword arguments is not lowered yet");
 
   const std::string pc = std::to_string(in.pc) + sfx;
   // the block of the call is after the arguments and the keyword pairs
@@ -1293,6 +1293,29 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     SendSite args = site;
     if (n == 15) args.n = 1;
     emit_send_call(c, sh, args, {"mrbbc_core_extra", "rrronc", core_extra, ' '});
+  } else if (core_more == kCmException && (n == 15 || k != 0)) {
+    // a splat or keywords: the arguments as one Array (the count -1). Exception.exception takes its keywords as a
+    // positional Hash, the last argument (CRuby's is a C function of *args); an empty `**h` is no argument
+    std::string args = c.reg(a + 1);
+    if (k != 0) {
+      const std::string slot = c.uniq();
+      const unsigned kreg = a + (n == 15 ? 1 : n) + 1;
+      c.add_slot(slot, kV());
+      args = "$\"" + slot + "\"";
+      c.line("(eval (call void &\"mrbbc_ary_new\" " + args + " (const long 0)))");
+      if (n == 15) c.line("(eval (call void &\"mrbbc_ary_cat_array\" " + args + " " + c.reg(a + 1) + "))");
+      for (unsigned i = 1; n != 15 && i <= n; ++i) c.line("(eval (call void &\"mrbbc_ary_push\" " + args + " " + c.reg(a + i) + "))");
+      if (k == 15) {
+        const std::string given = c.fresh();
+        c.line("(let " + given + " bool (eq long " + kw_flag(c, k, kreg) + " (const long 1)))");
+        c.line("(if " + given + " (then (eval (call void &\"mrbbc_ary_push\" " + args + " " + c.reg(kreg) + "))))");
+      } else {
+        c.line("(eval (call void &\"mrbbc_ary_push\" " + args + " " + emit_kw_hash(c, c.uniq(), kreg, k) + "))");
+      }
+    }
+    c.line("(eval (call void &\"mrbbc_core_more\" " + c.reg(a) + " " + c.reg(a) + " " + nil_block(c, "cmnil" + pc) + " " + args +
+           " (const long -1) (const int " + num(kCmException) + ")))");
+    emit_unwind_check(c);
   } else if (core_more >= 0) {
     // the arguments are R[a+1] .. R[a+n] (a pointer to the first; with none, R[a], not read). exception(message) clones the
     // receiver, which runs the program's initialize_copy when it defines one: the unwind check follows it

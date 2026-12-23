@@ -36044,21 +36044,33 @@ void mrbbc_core_more(MV *dst, const MV *recv, const MV *blk, const MV *args, lon
        * (exc_exception) */
       if (tag_of(recv) == MRBBC_CLS && exception_class(cls_of(recv))) {
         /* Klass.exception(*args) is Klass.new(*args): r[1] is the instance and r[2] on the arguments after it, as
-         * initialize's argument vector (r[0] its block, none; r[16] its result). The lowerer passes at most 14. */
+         * initialize's argument vector (r[0] its block, none; r[16] its result). The lowerer passes at most 14, or the
+         * Array of them all (nargs -1), whose vector is mrbbc_splat_argv's. */
         MV r[17];
+        MV *argv = &r[1];
         MrbbcGCFrame frame;
         long i;
         int id;
         mrbbc_gc_enter(&frame, r, 17);
         for (i = 0; i < nargs && i < 14; i++) rc_fput(&r[2 + i], args[i]);
         mrbbc_alloc(&r[1], recv);
-        id = mrbbc_find_init(&r[1], nargs, 0);
-        if (id >= 0) mrbbc_user_call(id, &r[16], &r[1], &r[0], nargs);
+        if (nargs < 0) {
+          argv = mrbbc_splat_argv(&r[1], &args[0]);
+          nargs = ary_of(&args[0])->len;
+        }
+        id = mrbbc_find_init(argv, nargs, 0);
+        if (id >= 0) mrbbc_user_call(id, &r[16], argv, &r[0], nargs);
         rc_fput(dst, r[1]);
         mrbbc_gc_leave(&frame);
         return;
       }
       if (tag_of(recv) != MRBBC_OBJ || !exception_class(obj_of(recv)->cls)) no_method("exception", recv);
+      if (nargs < 0) {
+        /* the Array of the arguments: its one element is the argument */
+        if (tag_of(&args[0]) != MRBBC_ARY) mrbbc_raise("TypeError", "expected Array");
+        nargs = ary_of(&args[0])->len;
+        args = ary_of(&args[0])->items;
+      }
       if (nargs > 1) {
         char msg[96];
         snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..1)", nargs);
