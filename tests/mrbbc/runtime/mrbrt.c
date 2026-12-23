@@ -36016,17 +36016,17 @@ void mrbbc_core_more(MV *dst, const MV *recv, const MV *blk, const MV *args, lon
       /* Exception#exception: itself without an argument (or with itself); with a message, a clone whose message it is
        * (exc_exception) */
       if (tag_of(recv) == MRBBC_CLS && exception_class(cls_of(recv))) {
-        /* Klass.exception([message]) is Klass.new([message]): r[1] is the instance and r[2] the message after it, as
-         * initialize's argument vector (r[0] its block, none) */
-        MV r[4];
+        /* Klass.exception(*args) is Klass.new(*args): r[1] is the instance and r[2] on the arguments after it, as
+         * initialize's argument vector (r[0] its block, none; r[16] its result). The lowerer passes at most 14. */
+        MV r[17];
         MrbbcGCFrame frame;
+        long i;
         int id;
-        mrbbc_gc_enter(&frame, r, 4);
-        rc_fput(&r[0], nil_value());
-        rc_fput(&r[2], nargs != 0 ? args[0] : nil_value());
+        mrbbc_gc_enter(&frame, r, 17);
+        for (i = 0; i < nargs && i < 14; i++) rc_fput(&r[2 + i], args[i]);
         mrbbc_alloc(&r[1], recv);
         id = mrbbc_find_init(&r[1], nargs, 0);
-        if (id >= 0) mrbbc_user_call(id, &r[3], &r[1], &r[0], nargs);
+        if (id >= 0) mrbbc_user_call(id, &r[16], &r[1], &r[0], nargs);
         rc_fput(dst, r[1]);
         mrbbc_gc_leave(&frame);
         return;

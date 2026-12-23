@@ -1245,7 +1245,7 @@ unchanged when no handler is active. See "Nested rescue" for several handlers.
 
 An exception object is an instance of its class with the message in a hidden ivar: `e.message` is the String, or the class
 name when there is none. `Klass.new`, `Klass.new(nil)`, `Klass.exception` (the class
-method, which is `new` of no argument or one) and `raise Klass` keep no message (nil), so `Klass.new == Klass.new("Klass")`
+method, which is `new` of the same arguments) and `raise Klass` keep no message (nil), so `Klass.new == Klass.new("Klass")`
 is false, as CRuby's. `==` of two exceptions is CRuby's: the same object, or the same class, message
 and backtrace (nil for both until raised; a program's own `==` dispatches first); `eql?` and `hash` stay identity.
 The core exception classes (StandardError, ArgumentError, NoMethodError, ...) are made on first use
@@ -4512,7 +4512,9 @@ other receiver is NoMethodError at run time, as with every builtin here; a name 
 - `Exception#exception`: the exception itself without an argument or with itself; with a String message or nil, a clone of it
   (its instance variables, and so its backtrace) with that message, as CRuby's `exc_exception` (the pinned mruby's clone has
   no backtrace). A class receiver (`ArgumentError.exception`, `Klass.exception("msg")`) is `new` of the same arguments,
-  through the class's own `initialize` when it has one (tests/mrbbc/lower/exception_class_exception.rb).
+  through the class's own `initialize` when it has one (tests/mrbbc/lower/exception_class_exception.rb), of up to 14
+  positional arguments; a splat or keywords at the call are not lowered. An instance's `exception` of two or more is
+  ArgumentError, as CRuby's.
 - `reverse_each` without a block, of an Array or a Hash: an Array of the elements (a Hash's `[key, value]` pairs) from the
   last to the first, which the chained call takes (`versions.reverse_each.detect { ... }`), as the other blockless
   iterators here give the Enumerator's `to_a`; a Range's raises NotImplementedError.
