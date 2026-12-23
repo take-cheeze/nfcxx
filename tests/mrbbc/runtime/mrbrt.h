@@ -430,6 +430,7 @@ void mrbbc_list_all_objects(void);
 void mrbbc_sock(MV *dst, MV *argv, long argc);
 void mrbbc_each_object(MV *dst, const MV *recv, const MV *mod, long argc, const MV *blk);
 void mrbbc_to_enum(MV *ret, MV *argv, long argc);
+long mrbbc_enum_kept(MV *recv, const char *name);
 void mrbbc_to_enum_kw(MV *ret, MV *argv, long argc);
 void mrbbc_to_enum_kw_size(MV *ret, MV *argv, long argc, const MV *blk);
 /* to_enum(:m, args) { size }: the enumerator keeps the block, which Enumerator#size calls */
@@ -710,7 +711,8 @@ enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRB
                     MRBBC_M_REAL, MRBBC_M_IMAG, MRBBC_M_CONJ, MRBBC_M_ARG, MRBBC_M_ABS2, MRBBC_M_RECT, MRBBC_M_POLAR,
                     MRBBC_M_REAL_P, MRBBC_M_COMPARE_BY_IDENTITY, MRBBC_M_SUM, MRBBC_M_PATH, MRBBC_M_MINMAX, MRBBC_M_SVALUE, MRBBC_M_TO_INT,
                     MRBBC_M_ASCII_ONLY_P, MRBBC_M_TIMES_ARY, MRBBC_M_SUCC, MRBBC_M_ID2NAME, MRBBC_M_START,
-                    MRBBC_M_TO_R, MRBBC_M_NUMERATOR, MRBBC_M_DENOMINATOR, MRBBC_M_SINGLETON_CLASS_P, MRBBC_M_PEEK, MRBBC_M_REWIND, MRBBC_M_EACH };
+                    MRBBC_M_TO_R, MRBBC_M_NUMERATOR, MRBBC_M_DENOMINATOR, MRBBC_M_SINGLETON_CLASS_P, MRBBC_M_PEEK, MRBBC_M_REWIND, MRBBC_M_EACH,
+                    MRBBC_M_NEXT };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
