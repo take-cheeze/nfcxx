@@ -256,7 +256,7 @@ void StateImpl::free_obj(GcObj* o) {
 }
 
 void StateImpl::collect() {
-  gc_pending = false;
+  gc_pending = S.gc_stress;
   for (GcObj* o : perm) mark_obj(o);
   Object* roots[] = {global,       object_proto,  function_proto, array_proto, error_proto, string_proto,
                      number_proto, boolean_proto, symbol_proto, bigint_proto,   map_proto,   set_proto,   iter_proto};
@@ -424,6 +424,45 @@ Prop* StateImpl::find_own(Object* o, GcObj* key) {
   for (Prop& p : o->props)
     if (p.key == key) return &p;
   return nullptr;
+}
+
+// The two below answer only what needs no more than a look at the properties: everything else (an accessor, a proxy, an
+// array's or a string's `length`, a property to add) is left to get_prop / put_prop, which decide the same way.
+bool StateImpl::get_named(Object* o, Str* name, Ins* site, Value& out) {
+  // site->b: one more than where the receiver kept the property the last time this instruction ran (0: not known).
+  std::size_t at = static_cast<std::uint32_t>(site->b) - 1u;
+  if (at < o->props.size() && o->props[at].key == name && !(o->props[at].flags & P_ACCESSOR) && !o->is_proxy) {
+    out = o->props[at].v;
+    return true;
+  }
+  if (name == a_length) return false;
+  for (Object* q = o; q; q = q->proto) {
+    if (q->is_proxy) return false;
+    Prop* p = find_own(q, name);
+    if (!p) continue;
+    if (p->flags & P_ACCESSOR) return false;
+    if (q == o) site->b = static_cast<std::int32_t>(p - o->props.data()) + 1;
+    out = p->v;
+    return true;
+  }
+  out = Value();
+  return true;
+}
+
+bool StateImpl::set_named(Object* o, Str* name, Ins* site, Value v) {
+  std::size_t at = static_cast<std::uint32_t>(site->b) - 1u;
+  Prop* p;
+  if (at < o->props.size() && o->props[at].key == name) {
+    p = &o->props[at];
+  } else {
+    if (name == a_length) return false;
+    p = find_own(o, name);
+    if (!p) return false;
+    site->b = static_cast<std::int32_t>(p - o->props.data()) + 1;
+  }
+  if ((p->flags & (P_ACCESSOR | P_WRITABLE)) != P_WRITABLE || o->is_proxy) return false;
+  p->v = v;
+  return true;
 }
 
 Prop* StateImpl::add_prop(Object* o, GcObj* key, Value v, std::uint8_t flags) {
@@ -1143,18 +1182,15 @@ bool StateImpl::to_int32(Value v, std::int32_t& out) {
   double d;
   if (v.t == T_NUM) d = v.n;
   else if (!to_number(v, d)) return false;
-  if (d != d || std::isinf(d)) {
-    out = 0;
-    return true;
-  }
-  if (d >= -2147483648.0 && d <= 2147483647.0) {
-    out = static_cast<std::int32_t>(d);
-    return true;
-  }
+  out = num_to_int32(d);
+  return true;
+}
+
+std::int32_t num_to_int32_slow(double d) {
+  if (d != d || std::isinf(d)) return 0;
   double m = std::fmod(std::trunc(d), 4294967296.0);
   if (m < 0) m += 4294967296.0;
-  out = static_cast<std::int32_t>(static_cast<std::uint32_t>(m));
-  return true;
+  return static_cast<std::int32_t>(static_cast<std::uint32_t>(m));
 }
 
 bool StateImpl::to_integer(Value v, double& out) {

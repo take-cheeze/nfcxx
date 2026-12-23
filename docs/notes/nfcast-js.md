@@ -152,6 +152,42 @@ outermost `run()`, where every live value is on the value stack, in a frame, a g
 run (JavaScript called from C) does not collect. A host that keeps a value across a call that runs JavaScript pins it
 (`State::pin`, `Ref`). `NFCAST_JS_GC_STRESS=1` (`State::gc_stress`) collects at every safe point.
 
+## Speed
+
+`tests/nfcast-js/bench/run.sh` times three programs, each in one style of JavaScript, against Node.js and any other
+engine named (`NFCAST_JS_BENCH_ENGINES="quickjs-ng=/path/to/qjs"`); every engine must print the same lines. The styles
+are those of "The overhead of running JavaScript in WebAssembly" (00f.net, 2026-12-23), which measures an interpreter
+compiled to WebAssembly, the kind of engine this is, at 40 to 67 times Node's time on integer code:
+
+| Program | Style | nfcast-js | quickjs-ng | Node 22 |
+| --- | --- | --- | --- | --- |
+| `int_kernel.js` | ChaCha20 and SHA-256 over one typed array, as C compiled to JavaScript writes them | 2.77 s | 1.68 s | 0.06 s |
+| `class_tables.js` | classes, typed arrays, small loops of table lookups (matrices over GF(256)) | 0.74 s | 0.50 s | 0.05 s |
+| `objects.js` | MV-style sprites and battlers, a parser built from closures, strings | 2.35 s | 1.70 s | 0.17 s |
+
+Native x86-64, `-O2`, the whole process (Node's start is about 0.04 s of its time). Before the short cuts below the
+first column read 8.44 s, 1.00 s and 3.05 s.
+
+What the evaluator does to get there, each with the general path behind it (`tests/nfcast-js/cases/fast_paths.js` runs
+the programs that break what each one assumes):
+
+- **Number operands.** The arithmetic, bit and comparison operators of two numbers are done in the loop; anything else
+  (a string, an object with `valueOf`, a BigInt) takes the conversions as before.
+- **A property's remembered position.** `OP_GET_PROP`, `OP_SET_PROP`, `OP_GET_METHOD` and the global reads and writes
+  keep, in the instruction's `b`, where the object had the property the last time. It is used only when the key at that
+  position is still the name and the property is a data property (writable, for a store): there are no hidden classes
+  to compare, so a deleted, moved or redefined property is simply not found there. A proxy, an accessor and `length`
+  go to `get_prop` / `put_prop`.
+- **Fused pairs** (`Compiler::fuse`). The first instruction of the commonest pairs (`SET_LOCAL; POP`, two `GET_LOCAL`s,
+  `GET_LOCAL` or `PUSH_THIS` then `GET_PROP`, `PUSH_INT` then an operator) becomes one that does the work of both when
+  the operands allow it and skips the second. The second instruction stays where it was, for a jump that lands on it
+  and for the cases the fused one leaves to it, so no offset, line or stack depth changes.
+
+Not done: the value stack pointer and the instruction pointer live in memory, not in registers, across the loop; calls
+build a frame of eleven fields; the collector visits every object at each collection. An ahead-of-time lowering of a
+closed program (the core scripts are known when the game is built; a plugin's `eval` is not) is the step that the
+article's compilers show to be worth an order of magnitude, and is not started.
+
 ## What is supported
 
 - **Syntax**: `var` / `let` / `const`, functions (declarations, expressions, arrows, defaults, rest, `arguments`), closures,
@@ -249,7 +285,8 @@ For test262 what remains is a long tail (the `v` flag, Atomics, the newer import
   (`tests/nfcast-js/regen.sh`, each file as a classic script): numbers and their formatting, strings, functions, scopes,
   objects, classes and their fields and private members, control flow, destructuring, arrays, Map / Set / iterators and
   their closing, generators, promises and async functions, async generators, regular expressions, typed arrays, JSON,
-  errors, and the idioms of MV's `rpg_*.js` (`mv_style.js`). Each program runs twice: as is, and with a collection at every
+  errors, the idioms of MV's `rpg_*.js` (`mv_style.js`), and the evaluator's short cuts against the programs that break
+  them (`fast_paths.js`). Each program runs twice: as is, and with a collection at every
   safe point;
 - runs `tests/nfcast-js/modules/main.mjs` as a module (a cycle, re-exports, a namespace, top-level `await`, `import()`),
   and, when naraku's tables are built in, `tests/nfcast-js/unicode/property_escapes.js`;

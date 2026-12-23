@@ -678,6 +678,44 @@ struct Compiler {
     for (int s = 0; s < p->nlocals; s++)
       if (f.captured[s] && f.entry[s]) p->cellvars.push_back(s);
     measure(p);
+    fuse(p);
+  }
+
+  // Rewrites the first instruction of the commonest pairs to one that does the work of both (the fused instructions of
+  // nfcast_js_impl.hpp). Nothing moves: the second instruction stays, for a jump that lands on it and for the cases the
+  // fused one leaves to it, so no offset, line or stack depth changes.
+  void fuse(FuncProto* p) {
+    for (std::size_t i = 0; i + 1 < p->code.size(); i++) {
+      Ins& x = p->code[i];
+      const Ins& y = p->code[i + 1];
+      int to = -1;
+      if (x.op == OP_SET_LOCAL && y.op == OP_POP) {
+        to = OP_PUT_LOCAL;
+      } else if (x.op == OP_GET_LOCAL) {
+        if (y.op == OP_GET_LOCAL && x.a < 0x8000 && y.a < 0x8000) to = OP_GET_LOCAL2, x.a |= y.a << 16;
+        else if (y.op == OP_GET_PROP) to = OP_LOCAL_PROP;
+        else if (y.op == OP_GET_METHOD) to = OP_LOCAL_METHOD;
+      } else if (x.op == OP_PUSH_THIS && y.op == OP_GET_PROP) {
+        to = OP_THIS_PROP;
+      } else if (x.op == OP_PUSH_INT) {
+        switch (y.op) {
+          case OP_ADD: to = OP_ADD_INT; break;
+          case OP_SUB: to = OP_SUB_INT; break;
+          case OP_BAND: to = OP_BAND_INT; break;
+          case OP_BOR: to = OP_BOR_INT; break;
+          case OP_BXOR: to = OP_BXOR_INT; break;
+          case OP_SHL: to = OP_SHL_INT; break;
+          case OP_SHR: to = OP_SHR_INT; break;
+          case OP_USHR: to = OP_USHR_INT; break;
+          case OP_LT: to = OP_LT_INT; break;
+          case OP_SEQ: to = OP_SEQ_INT; break;
+          default: break;
+        }
+      }
+      if (to < 0) continue;
+      x.op = static_cast<std::uint8_t>(to);
+      i++;  // the second instruction is part of this pair
+    }
   }
 
   FuncProto* new_proto(const std::u16string& name) {
