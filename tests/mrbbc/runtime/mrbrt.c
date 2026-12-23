@@ -5918,7 +5918,8 @@ static int gem_const_hidden(const char *name) { return gem_find(gem_hidden_const
 /* STATIC_CONST (the lowering's --static-const): a constant whose defining site the program proves is read from a slot of its own,
  * written at each CLASS, MODULE or SETCONST that defines it (mrbbc_cslot_set). A slot that holds no value (the zero word: not
  * yet defined, or false) takes the read through the lookup, which raises the NameError or finds the false. A slot holds the value
- * its constant holds (the class's constant list keeps it alive), so it is no root and no epoch applies. */
+ * its constant holds, so no epoch applies. The collector marks the slots (mark_root_set): the class's constant list keeps most
+ * of them alive, but not a native member that is made anew at each read (Float::INFINITY, File::SEPARATOR; --closed-native). */
 #if MRBBC_VALUE != 16 && !MRBBC_GC_MMTK /* (the word layouts: the zero word is no value; a moving collector would leave a slot stale) */
 static MV *cslots;
 static int cslots_n;
@@ -30869,6 +30870,11 @@ static void mark_root_set(void) {
   mark_value(&loaded_features_v);
   for (i = 0; i < (size_t)inspect_depth; i++) mark_obj(inspecting[i]);
   for (i = 0; i < gc_registered_n; i++) mark_value(&gc_registered[i]);
+#if MRBBC_VALUE != 16 && !MRBBC_GC_MMTK
+  /* the slots of the constants: a native member read once at the start (--closed-native) may be in no constant list */
+  for (i = 0; i < (size_t)cslots_n; i++)
+    if (cslots[i].w != 0) mark_value(&cslots[i]);
+#endif
 #if RC_COUNT_ON || !MRBBC_GC_CONSERVATIVE
   for (i = 0; i < (size_t)rc_arena_n; i++) mark_value(&rc_arena[i]);  /* (the natives' arena: what their C locals hold) */
 #endif
