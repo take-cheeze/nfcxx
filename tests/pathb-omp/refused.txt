@@ -2,9 +2,9 @@
 omp interop init(targetsync: s)|this directive is not supported on Path B
 omp tile sizes(2, 2)|not directly inside each other
 omp tile|sizes
-omp metadirective when(user={condition(s)}: parallel)|a selector that is not known
+omp metadirective when(device={isa(avx2)}: parallel)|a selector that is not known
 omp allocate(s) align(s)|the alignment of
-omp parallel private(s) allocate(a: s)|an allocator that is not predefined
+omp task private(s) allocate(a: s)|on a task with an allocator
 omp parallel for linear(a)|which is not an integer or a pointer
 omp parallel for schedule(static) collapse(2)|collapse
 omp parallel copyin(s)|not threadprivate
@@ -13,7 +13,7 @@ omp for reduction(inscan, + : s)|without an `omp scan`
 omp parallel reduction(inscan, + : s)|inscan
 omp scan inclusive(s)|not in a loop with
 omp parallel private(nothere)|is not a variable
-omp task depend(iterator(j=0:3), in: a[j]) shared(s)|depend
+omp task depend(iterator(j), in: a[j]) shared(s)|an iterator that is not understood
 omp depobj(s) update(depobj)|update
 omp cancel for|not in a `for` construct
 omp ordered depend(source)|not in a loop with

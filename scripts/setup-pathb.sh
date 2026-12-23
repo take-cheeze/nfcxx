@@ -134,7 +134,7 @@ edit.call("statements.c", [
    "        (void)select_curr_construct_pragmas(/*add_to_list=*/FALSE);\n        nfcxx_omp_bind_stand_alone(FALSE);\n", 1],
   # the expressions of a statement's directives are scanned before it
   ["  struct_stmt_stack_top().fallthrough_statement = NULL;\n  switch(curr_token) {\n",
-   "  nfcxx_omp_prepare();\n  struct_stmt_stack_top().fallthrough_statement = NULL;\n  switch(curr_token) {\n", 1]])
+   "  nfcxx_omp_guard nfcxx_omp_around;\n  nfcxx_omp_prepare();\n  struct_stmt_stack_top().fallthrough_statement = NULL;\n  switch(curr_token) {\n", 1]])
 # the templates that make, copy and destroy objects of a class
 edit.call("decls.c", [
   [%(#include "ms_attrib.h"\n), %(#include "ms_attrib.h"\n#{inc}), 1],

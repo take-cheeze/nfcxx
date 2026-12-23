@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # OpenMP on Path B (docs/notes/pathb-openmp.md): programs compiled with -fopenmp, their output compared with NAME.out (what g++
 # prints; loops.c's `char` line is by hand: gcc 13 runs no iteration of that loop; so are scan2.out, as gcc 13's program crashes, and
-# tile*.out and directives.out, as gcc 13 does not have these directives; tile.c's order of the iterations is clang's). Needs the Path B harness and libgomp.
+# tile*.out, directives.out and meta*.out, as gcc 13 does not have these directives; tile.c's order of the iterations is clang's). Needs the Path B harness and libgomp.
 #   tests/pathb-omp/run.sh
 set -u
 cd "$(dirname "$0")/../.." || exit 2
@@ -33,7 +33,7 @@ for f in loops.c regions.c atomics.c tasks.c target.c ordered.c taskloop.c cance
          classes.cpp captures.cpp byvalue.cpp iterators.cpp reductions.c threadprivate.c threadlocal.cpp samename.cpp dependent.c repeat.cpp \
          threadobjects.cpp blockops.cpp blockopsc.c memberops.cpp firsttask.cpp implicit.cpp collapse.cpp collapse2.cpp sections.c sections2.cpp \
          scan.c scan2.cpp taskred.cpp depend2.c depend3.cpp cancel2.cpp cancel3.cpp \
-         tile.c tile2.cpp directives.c; do
+         tile.c tile2.cpp directives.c depend4.c depend5.cpp allocators.c variant.c variant2.cpp meta.c meta2.cpp; do
   for o in 0 2; do limit; one $f "${f%.*}-O$o" ./nfcxx --backend=pathb -O$o -fopenmp & done
 done
 limit; one regions.c nfcc ./nfcc -O2 -fopenmp &
@@ -48,6 +48,10 @@ limit; one captures.cpp captures-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsan
 limit; one cxx.cpp asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
 [ "$(uname -m)" = x86_64 ] && { limit; one cxx.cpp lto ./nfcxx --backend=pathb -O2 -fopenmp -flto & }
 limit; one atomics.c noexcept ./nfcxx --backend=pathb -O2 -fopenmp -fno-exceptions &
+for o in 0 2; do limit; one cancel4.cpp "cancel4-O$o" ./nfcxx --backend=pathb -O$o -fopenmp -fno-exceptions & done
+limit; one cancel4.cpp cancel4-asan ./nfcxx --backend=pathb -O1 -fopenmp -fno-exceptions -fsanitize=address &
+limit; one depend5.cpp depend5-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
+limit; one meta2.cpp meta2-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
 for o in 0 2; do limit; one plain.c "plain-O$o" ./nfcxx --backend=pathb -O$o -pthread & done
 wait
 
@@ -70,7 +74,7 @@ file_refused() {   # NAME WORDS PROGRAM
   else echo "ok $1"; fi > "$w/$1.result"
 }
 file_refused tp-auto 'not a static variable' 'template <int N> int f() {\n  int a = N;\n#pragma omp threadprivate(a)\n  return a;\n}\nint main() { return f<1>(); }\n' &
-file_refused variant "a variant that the program may" 'int g(int);\n#pragma omp declare variant(g) match(construct={parallel})\nint f(int);\nint main() { return f(0); }\n' &
+file_refused variant "a variant that the program may" 'namespace N {\nint g(int);\n#pragma omp declare variant(g) match(construct={parallel})\nint f(int);\n}\nint main() { return N::f(0); }\n' &
 file_refused error 'not before\|no statement' '#pragma omp error at(execution)\nint main() { return 0; }\n' &
 wait
 
