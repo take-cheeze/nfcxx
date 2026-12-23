@@ -611,7 +611,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (name == "new" && has_blk && k == 0 && sh.class_exec_sites.count({&c.irep, in.pc}) != 0) {
     const unsigned breg = block_reg(a, n, 0);
     const auto site = sh.struct_sites.find({&c.irep, in.pc});
-    if (site != sh.struct_sites.end() && site->second.size() == n) {
+    if (site != sh.struct_sites.end() && (site->second.size() == n || site->second.size() + 1 == n)) {
       c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + "))");
       for (const auto &m : site->second) {
         c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " " + sym_cstr(sh, std::get<0>(m)) + " " +
@@ -1212,7 +1212,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (is_new && !(new_blk_args && array_new_blk)) {
     if (is_compile) c.line("(eval (call void &\"mrbbc_regexp_compile_check\" " + c.reg(a) + "))");
     const auto site = sh.struct_sites.find({&c.irep, in.pc});
-    if (site != sh.struct_sites.end() && !has_blk && k == 0 && site->second.size() == n) {
+    if (site != sh.struct_sites.end() && !has_blk && k == 0 && (site->second.size() == n || site->second.size() + 1 == n)) {
       // Struct.new of the literal members: the class, then each member's reader and writer (mrbbc_struct_member)
       c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + "))");
       for (const auto &m : site->second) {

@@ -4207,6 +4207,8 @@ bool wide_sdef(const std::vector<mrb::Insn> &insns, std::size_t i) {
 
 // The member names of a Struct.new(:a, :b) call at insns[i] (SEND R[a] :new n): R[a] is the constant Struct, loaded just before
 // the symbols, and each argument R[a+1..a+n] is a Symbol literal loaded right before the call, in order. Empty otherwise.
+// A String literal first (`Struct.new("Point", :x, :y)`, Ruby 1.8's way to name the class Struct::Point) is skipped: the
+// names are one fewer than the arguments then, and the class is not set as a constant of Struct.
 std::vector<std::string> struct_names(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
   const mrb::Insn &in = insns[i];
   if ((in.op != mrb::OP_SEND && in.op != mrb::OP_SENDB) || sym_at(irep, in.args[1], in.pc) != "new") return {};
@@ -4223,6 +4225,10 @@ std::vector<std::string> struct_names(const mrb::Irep &irep, const std::vector<m
     if (j > 0 && ext_prefix(insns[j - 1])) --j;  // a LOADSYM(EXT2) of a symbol past 255, or the call's own prefix
     if (j == 0) return {};
     const mrb::Insn &ld = insns[--j];
+    if (k == 1 && n > 1 && ld.op == mrb::OP_STRING && ld.args[0] == in.args[0] + 1) {
+      names.erase(names.begin());
+      break;
+    }
     if ((ld.op != mrb::OP_LOADSYM && ld.op != mrb::OP_SYMBOL) || ld.args[0] != in.args[0] + k) return {};
     if (ld.op == mrb::OP_SYMBOL) {
       const mrb::Pool &pool = pool_at(irep, ld.args[1], ld.pc);

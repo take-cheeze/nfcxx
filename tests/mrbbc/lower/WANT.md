@@ -111,3 +111,6 @@ remove_method_runtime_name, undef_method_runtime_name, alias_method_runtime_name
 compact_sends is CRuby's run (the pinned mruby refuses a protected method with an explicit receiver). string_sub_hash,
 string_subclass_bang and data_instance_method are CRuby's run (a String subclass's own methods, a Hash's default proc in
 gsub, and Data are not in the pinned mruby).
+
+module_function_initialize and struct_new_named are CRuby's run: the pinned mruby has no Struct, and its
+`module_function` leaves a function named `initialize` private on the module.

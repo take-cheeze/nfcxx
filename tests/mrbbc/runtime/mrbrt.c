@@ -2441,7 +2441,8 @@ static const char *run_name(const MDef *d, int i) {
   return HDR(d)->kind == GC_RUN ? mrun_name((const MRun *)d, i) : nrun_name((const MNRun *)d, i);
 }
 
-/* the names whose methods are private wherever they are defined */
+/* the names whose methods are private wherever they are defined. module_function's copy on the module is public all the
+ * same (singleton_public): `Mod.initialize` is an ordinary call of a module function. */
 static int private_name(const char *name) {
   if (name[0] == 'i') return strcmp(name, "initialize") == 0 || strcmp(name, "initialize_copy") == 0;
   return name[0] == 'r' && strcmp(name, "respond_to_missing?") == 0;
@@ -3119,7 +3120,8 @@ void mrbbc_def_mode(const char *name, int id, long min, long max, int flags, con
 void mrbbc_def_in_mode(const MV *cls, const char *name, int id, long min, long max, int flags, const MV *mode) {
   set_def_mode(def_in(cls, name, id, min, max, flags), mode);
   /* after a bare module_function, each def is also a public singleton method of the module (CRuby's module_function mode) */
-  if (tag_of(mode) == MRBBC_INT && int_of(mode) == 3 && tag_of(cls) == MRBBC_CLS) add_def(&cls_of(cls)->sdefs, name, id, min, max, flags);
+  if (tag_of(mode) == MRBBC_INT && int_of(mode) == 3 && tag_of(cls) == MRBBC_CLS)
+    add_def(&cls_of(cls)->sdefs, name, id, min, max, flags)->visibility = 0; /* (see private_name) */
 }
 
 /* a run of rows on the list (see MRun) */
@@ -3199,6 +3201,16 @@ static void add_rows(MDef **head, const char *const *names, const unsigned char 
  * body (mrbbc_def_in_mode), 1 in a `class << self` body (mrbbc_def_singleton_mode), 2 at the top level (mrbbc_def_mode),
  * 3 in a class block (mrbbc_def_in_block), 4 `def self.name` (mrbbc_def_singleton; cls is self; mode is not read). The rows
  * stay in the tables, on the list as runs (add_rows), and mean what those calls one by one would. */
+/* module_function's copies of the rows, just added to the module's singleton methods: one named as private_name's is
+ * public there */
+static void singleton_public(MDef **list, const char *const *names, const unsigned char *info, long n) {
+  long i;
+  for (i = 0; i < n; i++) {
+    const char *name = drow_name(names, info, i);
+    if (name != sym_placeholder && private_name(name)) own_def(list, name)->visibility = 0;
+  }
+}
+
 void mrbbc_def_table_slice(const MV *cls, const char *const *names, const unsigned char *info, long start, long n,
                            const MV *mode, int how) {
   MDef **list = NULL;
@@ -3236,7 +3248,10 @@ void mrbbc_def_table_slice(const MV *cls, const char *const *names, const unsign
   add_rows(list, names, info, start, n, vis);
   for (i = 0; i < n; i++) set_owner(drow_read(names, info + rb * (size_t)i).w & 0x3fff, owner, kind);
   /* after a bare module_function, each def is also a public singleton method of the module (mrbbc_def_in_mode) */
-  if ((how == 0 || how == 3) && tag_of(mode) == MRBBC_INT && int_of(mode) == 3) add_rows(&owner->sdefs, names, info, start, n, 0);
+  if ((how == 0 || how == 3) && tag_of(mode) == MRBBC_INT && int_of(mode) == 3) {
+    add_rows(&owner->sdefs, names, info, start, n, 0);
+    singleton_public(&owner->sdefs, names, info, n);
+  }
 }
 
 void mrbbc_def_table(const MV *cls, const char *const *names, const unsigned char *info, long n, const MV *mode, int how) {
@@ -3366,7 +3381,8 @@ static void def_rom_part(const MV *cls, const void *node, const MV *mode, int ho
     if ((how == 0 || how == 3) && tag_of(cls) == MRBBC_CLS && tag_of(mode) == MRBBC_INT && int_of(mode) == 3) {
       MDef row;
       run_row(&row, (const MDef *)r, (int)i);
-      add_def(&cls_of(cls)->sdefs, name == sym_placeholder ? NULL : name, row.id, row.min, row.max, row.kd | (row.fast ? 2 : 0));
+      add_def(&cls_of(cls)->sdefs, name == sym_placeholder ? NULL : name, row.id, row.min, row.max, row.kd | (row.fast ? 2 : 0))
+          ->visibility = 0;
     }
   }
 }
