@@ -260,12 +260,62 @@ the one of its column built any other way, and all of them write the same object
 | `.text` of the program | 459,641 B | 389,281 B (-15.3%) | 379,805 B (-17.4%) |
 
 The size drops because each COMDAT function is compiled once for the whole program and the pruning sees every unit. The
-run time of this program on a small input does not change (8 to 9 ms either way). No larger program was measured.
+run time of this program on a small input does not change (8 to 9 ms either way). Two larger programs follow.
 
 Internal definitions (4,148 here, 35 of them strong) make the link half as long again for 2.2% of the module's `.text`:
 every function with one call is then inlined whatever its size, and the functions that take them in are long (147,000 IR
 forms for the longest). Making only the 35 strong definitions internal was worse on both counts (larger than with none).
 The step is on by default for the size, and `NFCXX_LTO_INTERNALIZE=0` is the faster link.
+
+### Lua and SQLite (2026-12-23)
+
+Two C programs built by `nfcc -O2` on Path B, same machine as above (4 processors, Ruby 3.3 without YJIT, the native
+helper for the IR passes). Times are the best of five runs; every binary of a program prints the same output.
+
+**Lua 5.4.9**, the stand-alone interpreter: 33 units (`build/poly-lua/src`, every `.c` but `ltests.c`, `onelua.c` and
+`luac.c`), `-DLUA_USE_POSIX -DLUA_USE_DLOPEN`. All 33 units merge.
+
+| | plain | `-flto` | `-flto`, `NFCXX_LTO_INTERNALIZE=0` |
+| --- | ---: | ---: | ---: |
+| compile of the 33 units (one after the other) | 22.5 s | 23.2 s fat, 8.2 s slim | |
+| link | 0.2 s | 12.0 s (16.8 s with `NFCXX_LTO_PARTITIONS=0`) | 11.3 s |
+| `.text` | 546,130 B | 521,784 B (-4.5%) | 555,140 B (+1.6%) |
+| `fib(34)`, recursive calls | 2,465 ms | 2,193 ms (-11%) | 2,050 ms |
+| a table of 50,000 string keys updated 3,000,000 times | 2,053 ms | 1,737 ms (-15%) | 1,822 ms |
+| 300,000 `string.format`, `gmatch`, `gsub` | 621 ms | 590 ms (-5%) | 613 ms |
+| a 700 x 700 Mandelbrot in floats | 8,936 ms | 8,500 ms (-5%) | 8,264 ms |
+| `table.sort` of 3,000,000 integers | 2,004 ms | 2,375 ms (+19%) | 2,283 ms |
+
+The sort is slower with `-flto`, and it repeats. In the plain build `sort_comp` is inlined into `auxsort` (2,264 B); in the
+merged module it is a function of its own (`auxsort` 1,547 B, `sort_comp` 625 B). The inliner's growth budget is the
+module's (`--max-growth=2.0`), and the merged module refuses 17,515 calls for it: the units that come first, and the many
+new cross-unit candidates, use the budget that `ltablib.c` had to itself as a unit. It is not only the budget's size:
+with `--max-growth=3.0` the sort is back at 2,010 ms, for a `.text` of 621,482 B (+14% over the plain build), and with
+4.0 it is at 2,381 ms again. So what a merged module inlines is not always better than what its units inlined alone.
+
+**SQLite 3.54.1**, the shell: `sqlite3.c` and `shell.c` (the amalgamation), `-DSQLITE_THREADSAFE=0
+-DSQLITE_OMIT_LOAD_EXTENSION`. The workload fills an in-memory table with 400,000 rows, builds two indexes, and runs
+aggregates, a range count, a group by, a self join, a `LIKE` scan, an update, a delete and an ordered limit.
+
+| | plain | `-flto` | `-flto`, `NFCXX_LTO_INTERNALIZE=0` |
+| --- | ---: | ---: | ---: |
+| compile of the two units | 194 s | 185 s fat, 3.4 s slim | |
+| link | 0.2 s | 99 s (143 s with `NFCXX_LTO_PARTITIONS=0`) | 98 s |
+| `.text` | 2,497,707 B | 2,414,915 B (-3.3%) | 2,471,283 B (-1.1%) |
+| the workload | 1,783 ms | 1,608 ms (-10%) | 1,802 ms (+1%) |
+
+Here the gain is the internal definitions: with two units there is little to inline across, but most of SQLite's interface
+is not used by the shell, and what stays is internal. And a build with slim objects is shorter than the plain build,
+3.4 s + 97 s against 194 s: `sqlite3.c` is one unit, which a plain compile takes through the back end on one processor,
+while the link generates the merged module's code in 12 parts.
+
+For scale, gcc 13 at `-O2` on the same sources: Lua's `.text` is 261,559 B and the five benchmarks take 396, 1,055, 420,
+767 and 1,394 ms; SQLite's `.text` is 1,406,962 B and the workload takes 846 ms (856 ms with gcc's `-flto`). The distance
+to gcc is the back end's, not the link's: on the benchmarks that run in the interpreter's loop (`fib`, the Mandelbrot)
+Path B is 6 and 11 times slower with or without `-flto`.
+
+The SQLite link found a bug that the small tests had not: a static function with `(noinline)` before its `(static)` was
+read as external by the merge (fixed, with a fixture and `outside()` of `tests/lto/src/c2.c`).
 
 ### Where the link's time went
 
