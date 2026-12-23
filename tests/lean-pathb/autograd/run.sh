@@ -21,6 +21,7 @@ fi
 ref="$root/lean/.lake/build/bin/onnx_autograd"
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/lean-pathb-autograd-XXXXXX")
+mkdir -p "$work/bundled"
 trap 'rm -rf "$work"' EXIT
 fail=0
 
@@ -74,6 +75,19 @@ for f in *.txt; do
     diff <(printf '%s\n' "$exp") <(printf '%s\n' "$c") | head -n 8
   fi
 done
+
+# The source bundle (-s): assembly and runtime, built by a plain C compiler with no Lean, Ruby or QBE in reach,
+# must give a library that answers like the one built directly.
+if ! QBE="$qbe" bash "$root/scripts/lean-pathb-run.sh" -s "$work/bundle" "$root/lean/AutogradMain.lean" \
+     Nfcxx.Autograd.differentiateText >"$work/build.log" 2>&1 ||
+   ! env -i PATH=/usr/bin:/bin sh "$work/bundle/build.sh" "$work/bundled/libonnx_autograd.so" >>"$work/build.log" 2>&1; then
+  cat "$work/build.log"; echo "FAIL: building the library from the source bundle"; fail=1
+else
+  cc -O1 -o "$work/host2" "$here/host.c" "$work/bundled/libonnx_autograd.so" -Wl,-rpath,"$work/bundled"
+  if [ "$("$work/host" conv.txt layernorm.txt 2>&1)" != "$("$work/host2" conv.txt layernorm.txt 2>&1)" ]; then
+    echo "FAIL: the library built from the source bundle answers differently"; fail=1
+  fi
+fi
 
 # One host process, many calls: the runtime's state carries over from call to call.
 many=$("$work/host" mlp.txt fanout.txt mlp.txt err_op.txt mlp.txt 2>&1 | grep -c '^ok$')

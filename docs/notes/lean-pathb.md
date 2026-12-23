@@ -647,3 +647,12 @@ refused it. Three things were behind that.
   takes the direct call (the runtime never tiered it anyway).
 
 Fixtures: `runHeadBang` and `runHeadPanic` in `tests/lean-pathb/proofs`; the self-hosting run covers the counters.
+
+## Source bundle (2026-12-23)
+
+`scripts/lean-pathb-run.sh -s DIR FILE ENTRY` stops before the C compiler and writes `DIR/module.s` (the module's
+assembly, for the architecture of the machine it ran on, named in `DIR/ARCH`), the runtime's sources in their
+relative places, and `DIR/build.sh OUT.so`, which needs a C compiler only. This is for building the library of a
+`String → String` entry inside a container that has no Lean, Ruby or QBE and an older C library than the machine
+that ran the front end (a manylinux wheel build: onnxsim ships the proved autograd this way). The bundle is built
+without GMP. `tests/lean-pathb/autograd/run.sh` builds one with an empty environment and compares its answers.

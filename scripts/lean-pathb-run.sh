@@ -2,15 +2,19 @@
 # Typecheck a Lean 4 file (verifying all proofs), export ENTRY_DECL via LeanPathB,
 # lower through lean_lower -> pathb-qbe-emit.rb -> QBE -> cc, and run it.
 #
-# Usage: scripts/lean-pathb-run.sh [-o OUT | -l OUT] FILE.lean ENTRY_DECL [ARGS...]
+# Usage: scripts/lean-pathb-run.sh [-o OUT | -l OUT | -s DIR] FILE.lean ENTRY_DECL [ARGS...]
 #   -o OUT  keep the program as OUT instead of running it (ARGS are then not allowed)
 #   -l OUT  build a shared library OUT from the module and the runtime, without the driver, for a host program:
 #           ENTRY_DECL must be a `String -> String` function, which the host calls through leanrt_call_string
 #           (tests/lean-pathb/runtime/leanrt.h)
+#   -s DIR  like -l, but stop before the C compiler: write to DIR the module's assembly (for this machine's
+#           architecture), the runtime's sources and a build.sh that makes the shared library from them. For
+#           building the library where there is a C compiler but no Lean, Ruby or QBE (a manylinux container).
 #   ARGS    the command line of the program (a `main : List String -> IO _` entry reads them)
 set -euo pipefail
 out_bin=
 out_lib=
+out_src=
 if [ "${1:-}" = -o ]; then
   out_bin=${2:?-o needs a path}
   shift 2
@@ -18,9 +22,13 @@ elif [ "${1:-}" = -l ]; then
   out_lib=${2:?-l needs a path}
   out_bin=$out_lib
   shift 2
+elif [ "${1:-}" = -s ]; then
+  out_src=${2:?-s needs a directory}
+  out_bin=$out_src
+  shift 2
 fi
 if [ "$#" -lt 2 ] || { [ -n "$out_bin" ] && [ "$#" -ne 2 ]; }; then
-  echo "usage: $0 [-o OUT | -l OUT] FILE.lean ENTRY_DECL [ARGS...]" >&2
+  echo "usage: $0 [-o OUT | -l OUT | -s DIR] FILE.lean ENTRY_DECL [ARGS...]" >&2
   exit 2
 fi
 src_file=$1
@@ -104,6 +112,26 @@ ruby_yjit=""
 "$lower_bin" "$work/out.lcnf" > "$work/out.ir"
 "$ruby_bin" $ruby_yjit "$root/scripts/pathb-qbe-emit.rb" --inline-copies "$work/out.ir" > "$work/out.ssa"
 "$qbe" "$work/out.ssa" > "$work/out.s"
+if [ -n "$out_src" ]; then
+  # The runtime keeps its place relative to the helper header it includes.
+  mkdir -p "$out_src/tests/lean-pathb/runtime" "$out_src/tools/common"
+  cp "$work/out.s" "$out_src/module.s"
+  cp "$root/tests/lean-pathb/runtime/leanrt.c" "$root/tests/lean-pathb/runtime/leanrt.h" "$out_src/tests/lean-pathb/runtime/"
+  cp "$root/tools/common/nfc_rc.h" "$out_src/tools/common/"
+  cat > "$out_src/build.sh" <<'BUILD'
+#!/bin/sh
+# Usage: build.sh OUT.so -- the shared library from the assembly and runtime beside this script (see
+# nfcxx scripts/lean-pathb-run.sh -s). GMP is not used: numbers beyond a machine word are not needed by a module
+# built this way unless it says so.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+${CC:-cc} -std=c99 -O2 -fPIC -c -o "$here/leanrt.o" "$here/tests/lean-pathb/runtime/leanrt.c"
+${CC:-cc} -shared -fPIC -Wl,-Bsymbolic -o "$1" "$here/module.s" "$here/leanrt.o" -ldl -pthread -lm
+BUILD
+  chmod +x "$out_src/build.sh"
+  uname -m > "$out_src/ARCH"
+  exit 0
+fi
 if [ -n "$out_lib" ]; then
   # The runtime as position-independent code; -Bsymbolic binds the module's calls to its own runtime, which the
   # QBE assembly (direct calls and RIP-relative data) needs in a shared object.
