@@ -209,6 +209,22 @@ on macOS (the weak attribute is what ld64 merges by).
 `tests/multi-tu` (`main.cpp a.cpp b.cpp c.cpp`), gcc backend: `.text` 182,792 B plain, 180,976 B with `-flto`;
 `tests/multi-tu/run.sh` passes with `NFCXX_LTO=1 NFCXX_BACKEND=gcc`.
 
+## Debug lines of inlined code
+
+With `-g` the IR carries `(loc "FILE" LINE)` statements, and they survive the inliner. QBE's `dbgfile` is a directive
+between functions and its `dbgloc` has a line and a column, so a function had one file and the emitter dropped the
+locations of any other: code inlined from a header, or from another unit of a link-time module, had no line.
+
+Now such a location is written `dbgloc LINE, COLUMN` with the file in the column (`DBG_FILE_BASE` plus the file's number
+in `Qbe.dbg_files`, `Fn#asan_dbgloc` of `scripts/pathb-ssa-qbe.rb`). QBE carries the column to the assembly untouched, and
+the build's pass over that assembly (`dbg_file_locs` of `scripts/pathb-ssa-build`) turns `.loc OWN LINE COLUMN` into
+`.loc FILE LINE`, numbers the files QBE did not (it numbers those that are some function's own) and moves every `.file`
+to the top, since a copy of a file's code may come before the first function of that file. The fork of QBE is unchanged.
+
+`twice()` of `tests/lto/src/c2.c`, inlined into `main` of `c1.c` and gone as a function, has its lines in the program's
+table, and `break c2.c:10` in gdb stops in `main`. Not with `--asan`, whose report reads the function's own file. The code
+is the same with and without `-g` (`tests/pathb-debug/run.sh`), and `tests/profile-ir` and `tests/nfcgrind` pass.
+
 ## What is not done
 
 - **Other targets.** The IR travels in a section of an ELF object for x86-64 or for the 32-bit x86 target, and the link
@@ -220,10 +236,6 @@ on macOS (the weak attribute is what ld64 merges by).
   toolchain at hand) and Mach-O (no macOS host at hand). A compile for those stores no IR and says so only with
   `NFCXX_LTO_VERBOSE=1`.
 - **`.cu` host units** store no IR: the host half of a CUDA unit is tied to its device image.
-- **Line numbers of inlined code.** With `-g`, the statements of a function inlined from another file carry no line of
-  their own. The IR has them (`(loc "FILE" LINE)`); the QBE fork's `dbgfile` is a directive between functions, so a
-  function has one file and the emitter drops the locations of any other (`asan_dbgloc` in `scripts/pathb-ssa-qbe.rb`).
-  The same holds inside one unit for code inlined from a header. It needs a `dbgloc` with a file in the fork (`3rd/qbe`).
 - **Partitions.** The merged module is one `pathb-cc.rb` run: its IR passes are serial, and only the e-graph pass of its SSA
   stage runs on several cores.
 - **Partitions of the IR passes.** The inliner and the other passes run on the whole module in one process; only the code

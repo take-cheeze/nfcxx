@@ -149,10 +149,16 @@ if out=$("$nfcc" -O2 -flto -c "$s/c1.c" -o c1.o 2>&1 && "$nfcc" -O2 -flto -c "$s
     ok "C: a merged module that does not compile: a message, and the link of the objects as they are"
   else bad "C: the fallback" "$out"; fi
   if out=$("$nfcc" -O2 -g -flto -c "$s/c1.c" -o g1.o 2>&1 && "$nfcc" -O2 -g -flto -c "$s/c2.c" -o g2.o 2>&1 &&
-           NFCXX_LTO_VERBOSE=1 NFCXX_LTO_INTERNALIZE=0 "$nfcc" -g -flto g1.o g2.o c3.o -o c-g 2>&1) && [ "$(./c-g)" = "c1 8 101 7" ] && grep -q 'g2.o: merged' <<<"$out" &&
-     objdump --dwarf=decodedline c-g | grep -q '^c2\.c'; then
-    ok "C: -g -flto keeps the line table of each unit"
+           NFCXX_LTO_VERBOSE=1 "$nfcc" -g -flto g1.o g2.o c3.o -o c-g 2>&1) && [ "$(./c-g)" = "c1 8 101 7" ] && grep -q 'g2.o: merged' <<<"$out" &&
+     ! nm c-g | grep -q ' [Tt] twice$' && objdump --dwarf=decodedline c-g | grep -q '^c2\.c'; then
+    # twice() of c2.c is inlined into main and gone as a function: its lines are in the table through the copy
+    ok "C: -g -flto: code inlined from another unit keeps its file and lines"
   else bad "C: -g -flto" "$out"; fi
+  printf 'static inline int in_header(int x) {\n  int y = x * 3;\n  return y + 1;\n}\n' > dg.h
+  printf '#include "dg.h"\nint main(int c, char **v) {\n  return in_header(c) - 4;\n}\n' > dg.c
+  if "$nfcc" -O2 -g dg.c -o dg 2>/dev/null && ./dg && objdump --dwarf=decodedline dg | grep -q '^dg\.h  *[23] '; then
+    ok "C: -g: code inlined from a header keeps the header's lines"
+  else bad "C: -g, a header's lines" "$(objdump --dwarf=decodedline dg 2>&1 | grep '^dg' | head -5)"; fi
 else bad "C: compile" "$out"; fi
 
 # the 32-bit x86 target (scripts/pathb-cc.rb --i386): ELF32 objects carry the IR too. No driver links them (the programs are
