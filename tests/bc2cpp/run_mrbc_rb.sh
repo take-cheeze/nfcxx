@@ -42,6 +42,7 @@ bundle exec ruby bc2cpp/tools/mrbc_rb/lib_test.rb
 bundle exec ruby bc2cpp/tools/mrbc_rb/structured_test.rb
 bundle exec ruby bc2cpp/tools/mrbc_rb/mruby_build_test.rb
 bundle exec ruby bc2cpp/tools/mrbc_rb/it_param_test.rb
+bundle exec ruby bc2cpp/tools/mrbc_rb/eval_locals_test.rb
 bundle exec ruby bc2cpp/tools/mrbc_rb/embedded_vars_test.rb
 bundle exec ruby bc2cpp/tools/mrbc_rb/mruby41_test.rb
 CMDS

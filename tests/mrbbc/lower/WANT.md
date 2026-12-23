@@ -50,6 +50,8 @@ define_method_super, define_method_block_param, define_method_yield, define_meth
 class_new_block, struct_new_block and singleton_class_alias are CRuby's run and error: the pinned mruby has no
 define_singleton_method, Struct or singleton_class, passes no block to a define_method body's super, has no zsuper error,
 differs on block_given? and yield in a define_method body made in a method, and ignores a bare private in a Class.new block.
+module_function_initialize and struct_new_named are CRuby's run: the pinned mruby has no Struct, and its
+`module_function` leaves a function named `initialize` private on the module.
 data_define, module_new_block and class_eval_block are CRuby's run: the pinned mruby has no Data, ignores a bare private or
 module_function in a block, and has no class_exec. instance_exec_block, to_enum_each, setconst_block and
 singleton_class_calls are CRuby's run too: the pinned mruby has no instance_exec, class_exec or singleton_class, and its

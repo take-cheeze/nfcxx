@@ -2466,7 +2466,8 @@ static const char *run_name(const MDef *d, int i) {
   return HDR(d)->kind == GC_RUN ? mrun_name((const MRun *)d, i) : nrun_name((const MNRun *)d, i);
 }
 
-/* the names whose methods are private wherever they are defined */
+/* the names whose methods are private wherever they are defined. module_function's copy on the module is public all the
+ * same (singleton_public): `Mod.initialize` is an ordinary call of a module function. */
 static int private_name(const char *name) {
   if (name[0] == 'i') return strcmp(name, "initialize") == 0 || strcmp(name, "initialize_copy") == 0;
   return name[0] == 'r' && strcmp(name, "respond_to_missing?") == 0;
@@ -3177,7 +3178,8 @@ void mrbbc_def_mode(const char *name, int id, long min, long max, int flags, con
 void mrbbc_def_in_mode(const MV *cls, const char *name, int id, long min, long max, int flags, const MV *mode) {
   set_def_mode(def_in(cls, name, id, min, max, flags), mode);
   /* after a bare module_function, each def is also a public singleton method of the module (CRuby's module_function mode) */
-  if (tag_of(mode) == MRBBC_INT && int_of(mode) == 3 && tag_of(cls) == MRBBC_CLS) add_def(&cls_of(cls)->sdefs, name, id, min, max, flags);
+  if (tag_of(mode) == MRBBC_INT && int_of(mode) == 3 && tag_of(cls) == MRBBC_CLS)
+    add_def(&cls_of(cls)->sdefs, name, id, min, max, flags)->visibility = 0; /* (see private_name) */
 }
 
 /* a run of rows on the list (see MRun) */
@@ -3257,6 +3259,16 @@ static void add_rows(MDef **head, const char *const *names, const unsigned char 
  * body (mrbbc_def_in_mode), 1 in a `class << self` body (mrbbc_def_singleton_mode), 2 at the top level (mrbbc_def_mode),
  * 3 in a class block (mrbbc_def_in_block), 4 `def self.name` (mrbbc_def_singleton; cls is self; mode is not read). The rows
  * stay in the tables, on the list as runs (add_rows), and mean what those calls one by one would. */
+/* module_function's copies of the rows, just added to the module's singleton methods: one named as private_name's is
+ * public there */
+static void singleton_public(MDef **list, const char *const *names, const unsigned char *info, long n) {
+  long i;
+  for (i = 0; i < n; i++) {
+    const char *name = drow_name(names, info, i);
+    if (name != sym_placeholder && private_name(name)) own_def(list, name)->visibility = 0;
+  }
+}
+
 void mrbbc_def_table_slice(const MV *cls, const char *const *names, const unsigned char *info, long start, long n,
                            const MV *mode, int how) {
   MDef **list = NULL;
@@ -3294,7 +3306,10 @@ void mrbbc_def_table_slice(const MV *cls, const char *const *names, const unsign
   add_rows(list, names, info, start, n, vis);
   for (i = 0; i < n; i++) set_owner(drow_read(names, info + rb * (size_t)i).w & 0x3fff, owner, kind);
   /* after a bare module_function, each def is also a public singleton method of the module (mrbbc_def_in_mode) */
-  if ((how == 0 || how == 3) && tag_of(mode) == MRBBC_INT && int_of(mode) == 3) add_rows(&owner->sdefs, names, info, start, n, 0);
+  if ((how == 0 || how == 3) && tag_of(mode) == MRBBC_INT && int_of(mode) == 3) {
+    add_rows(&owner->sdefs, names, info, start, n, 0);
+    singleton_public(&owner->sdefs, names, info, n);
+  }
 }
 
 void mrbbc_def_table(const MV *cls, const char *const *names, const unsigned char *info, long n, const MV *mode, int how) {
@@ -3424,7 +3439,8 @@ static void def_rom_part(const MV *cls, const void *node, const MV *mode, int ho
     if ((how == 0 || how == 3) && tag_of(cls) == MRBBC_CLS && tag_of(mode) == MRBBC_INT && int_of(mode) == 3) {
       MDef row;
       run_row(&row, (const MDef *)r, (int)i);
-      add_def(&cls_of(cls)->sdefs, name == sym_placeholder ? NULL : name, row.id, row.min, row.max, row.kd | (row.fast ? 2 : 0));
+      add_def(&cls_of(cls)->sdefs, name == sym_placeholder ? NULL : name, row.id, row.min, row.max, row.kd | (row.fast ? 2 : 0))
+          ->visibility = 0;
     }
   }
 }
@@ -4787,6 +4803,7 @@ static const char *name_prefix(const char *cname, const char *p, size_t n) {
 
 /* A class or module by its full name a[0..an), followed by "::" b[0..bn) when b is not NULL: the joined name is matched in
  * place, so a lookup takes no buffer of the C stack (a constant walk nests them). */
+static MClass *find_renamed(const char *a, size_t an);
 static MClass *find_joined(const char *a, size_t an, const char *b, size_t bn) {
   MClass *c;
   for (c = class_registry; c != NULL; c = c->next) {
@@ -4796,7 +4813,7 @@ static MClass *find_joined(const char *a, size_t an, const char *b, size_t bn) {
     if (r != NULL && b != NULL) r = r[0] == ':' && r[1] == ':' ? name_prefix(r + 2, b, bn) : NULL;
     if (r != NULL && *r == '\0') return c;
   }
-  return NULL;
+  return b == NULL ? find_renamed(a, an) : NULL;
 }
 
 /* a class or module by its full name (A::B for a nested one) */
@@ -5090,6 +5107,12 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
     memcpy(full + a, "::", 2);
     memcpy(full + a + 2, name, m + 1);
     c = find_full(full);
+  }
+  /* no class of that full name, but the scope's constant of the name holds one under another name (`Bitmap = RGSS::Bitmap`,
+   * then `class Bitmap`): that class is reopened, as CRuby, which opens what the constant names */
+  if (c == NULL) {
+    const MConst *e = const_find(outer, name);
+    if (e != NULL && tag_of(&e->val) == MRBBC_CLS) c = cls_of(&e->val);
   }
   if (c != NULL && c->is_module != is_module) {
     char msg[256];
@@ -5791,6 +5814,23 @@ static MClass *scope_class(const char *path, size_t n) {
   c = cls_of(&k->val);
   if (cut == NULL) return c;
   return find_joined(c->name, strlen(c->name), cut + 2, (size_t)(end - cut - 2));
+}
+
+/* find_joined's miss: a[0..an) is no class's full name, but its first part may be a top-level constant that holds a class of
+ * another name (`Bitmap = RGSS::Bitmap`). A body `class Bitmap` reopens that class (define_type), and its lexical scope is
+ * written "Bitmap", so the scope's class is the constant's, and the rest of the path is looked up under that class's own
+ * name. */
+static MClass *find_renamed(const char *a, size_t an) {
+  const char *cut = find_in(a, an, "::");
+  const size_t first = cut != NULL ? (size_t)(cut - a) : an;
+  const MConst *k = const_find_in_n(object_cls()->consts, a, first);
+  MClass *c;
+  if (k == NULL || tag_of(&k->val) != MRBBC_CLS) return NULL;
+  c = cls_of(&k->val);
+  /* (a class of the constant's own name was the registry's to find) */
+  if (c->anon || (strlen(c->name) == first && memcmp(c->name, a, first) == 0)) return NULL;
+  if (cut == NULL) return c;
+  return find_joined(c->name, strlen(c->name), cut + 2, an - first - 2);
 }
 
 /* SETCONST in a block: a constant of the block's lexical scope (scope, as mrbbc_getconst_lex takes it), as CRuby's cref. */
