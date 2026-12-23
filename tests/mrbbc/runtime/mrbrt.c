@@ -12342,7 +12342,50 @@ static long regex_search(const MRegex *rx, const MV *s, long start, OnigRegion *
 #endif
 
 /* A MatchData of the subject s (a String) and the groups of region: it keeps a copy of the subject's bytes. */
-static MV new_match(const MV *s, const OnigRegion *region) {
+/* The named groups of re as region matched them (MMatch.names), or NULL when re names none. A name of several groups
+ * is the last of them that matched, as CRuby's (onig_name_to_backref_number with the region). */
+typedef struct { Buf b; OnigRegion *region; } MatchNames;
+static int match_names_each(const OnigUChar *name, const OnigUChar *end, int ngroups, int *groups, OnigRegex re, void *arg) {
+  MatchNames *mn = arg;
+  char num[24];
+  int g = onig_name_to_backref_number(re, name, end, mn->region);
+  (void)ngroups, (void)groups;
+  if (g < 0 || end == name) return 0;
+  buf_put(&mn->b, (const char *)name, (size_t)(end - name));
+  buf_put(&mn->b, "", 1);
+  snprintf(num, sizeof num, "%d", g);
+  buf_put(&mn->b, num, strlen(num) + 1);
+  return 0;
+}
+static char *match_names(OnigRegex re, const OnigRegion *region) {
+  MatchNames mn = {BUF_INIT, (OnigRegion *)region};
+  char *out;
+  if (re == NULL || onig_number_of_names(re) <= 0) return NULL;
+  onig_foreach_name(re, match_names_each, &mn);
+  if (mn.b.n == 0) {
+    buf_release(&mn.b);
+    return NULL;
+  }
+  buf_put(&mn.b, "", 1);
+  out = alloc(mn.b.n);
+  memcpy(out, mn.b.p, mn.b.n);
+  buf_release(&mn.b);
+  return out;
+}
+/* the group that the name (len bytes) is in m, or -1 */
+static long match_named_group(const MMatch *m, const char *name, size_t len) {
+  const char *p = m->names;
+  if (p == NULL) return -1;
+  while (*p != '\0') {
+    size_t n = strlen(p);
+    const char *num = p + n + 1;
+    if (n == len && memcmp(p, name, len) == 0) return atol(num);
+    p = num + strlen(num) + 1;
+  }
+  return -1;
+}
+
+static MV new_match(const MV *s, const OnigRegion *region, OnigRegex re) {
   MV str = new_str_enc(str_of(s)->enc, str_of(s)->p, str_of(s)->len);
   MMatch *m;
   int mark = gc_protect(&str);
@@ -12351,27 +12394,31 @@ static MV new_match(const MV *s, const OnigRegion *region) {
   gc_unprotect(mark);
   rc_push_item(&m->str, str);
   m->n = n;
+  m->names = NULL;
   m->pos = alloc(sizeof(long) * 2 * (size_t)n);
   for (k = 0; k < n; k++) {
     m->pos[2 * k] = region->beg[k];
     m->pos[2 * k + 1] = region->end[k];
   }
+  m->names = match_names(re, region);
   return ptr_value(MRBBC_MATCH, m);
 }
 
 /* A MatchData of the subject s (a String the caller copied and no one mutates) without a copy of its bytes: the block forms
  * of sub, gsub and scan make one per match, and the shared subject keeps that linear in the matches. */
-static MV new_match_shared(const MV *s, const OnigRegion *region) {
+static MV new_match_shared(const MV *s, const OnigRegion *region, OnigRegex re) {
   MMatch *m;
   long k, n = region->num_regs;
   m = gc_alloc(GC_MATCH, sizeof *m);
   rc_push_item(&m->str, *s);
   m->n = n;
+  m->names = NULL;
   m->pos = alloc(sizeof(long) * 2 * (size_t)n);
   for (k = 0; k < n; k++) {
     m->pos[2 * k] = region->beg[k];
     m->pos[2 * k + 1] = region->end[k];
   }
+  m->names = match_names(re, region);
   return ptr_value(MRBBC_MATCH, m);
 }
 
@@ -12417,7 +12464,7 @@ static void str_regex_aref(MV *dst, const MV *recv, const MV *rxv, const MV *nth
   mark = gc_protect(&m);
   region = rx_region_new();
   at = regex_search(rx_of(rxv), recv, 0, region);
-  if (at >= 0) m = new_match(recv, region);
+  if (at >= 0) m = new_match(recv, region, rx_of(rxv)->re);
   rx_region_free(region);
   set_last_match(&m);
   if (at >= 0) {
@@ -12618,7 +12665,7 @@ static void regex_send_full(MV *dst, const MV *recv, const MV *arg, int which, l
   at = regex_search(rx_of(rxv), &text, from, region);
   if (which != MRBBC_RX_MATCH_P) {
     /* =~, === and match set the last match ($~), nil when there is none; match? does not */
-    MV m = at >= 0 ? new_match(&text, region) : nil_value();
+    MV m = at >= 0 ? new_match(&text, region, rx_of(rxv)->re) : nil_value();
     set_last_match(&m);
   }
   switch (which) {
@@ -13341,8 +13388,21 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
   }
   if (tag_of(recv) == MRBBC_MATCH) {
     long n, i;
-    if (tag_of(idx) != MRBBC_INT) mrbbc_raise("NotImplementedError", "[] with a non-integer index of a MatchData is not lowered yet");
     n = match_of(recv)->n;
+    if (tag_of(idx) == MRBBC_SYM || tag_of(idx) == MRBBC_STR) {
+      /* a named group (m[:name], m["name"]): IndexError when the pattern has no group of the name, as CRuby's */
+      const char *name = tag_of(idx) == MRBBC_SYM ? sym_of(idx) : str_of(idx)->p;
+      size_t len = tag_of(idx) == MRBBC_SYM ? strlen(name) : (size_t)str_of(idx)->len;
+      i = match_named_group(match_of(recv), name, len);
+      if (i < 0) {
+        char msg[200];
+        snprintf(msg, sizeof msg, "undefined group name reference: %.*s", (int)(len < 120 ? len : 120), name);
+        mrbbc_raise("IndexError", msg);
+      }
+      rc_fput(dst, i < n ? match_group(recv, i) : nil_value());
+      return;
+    }
+    if (tag_of(idx) != MRBBC_INT) mrbbc_raise("NotImplementedError", "[] with a non-integer index of a MatchData is not lowered yet");
     i = index_long(idx);
     if (i < 0) i += n;
     rc_fput(dst, i >= 0 && i < n ? match_group(recv, i) : nil_value());
@@ -16828,7 +16888,7 @@ void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *s
       if (from < 0) from += len;
       region = rx_region_new();
       if (from >= 0 && from <= len) at = regex_search(rx_of(first), recv, from, region);
-      if (at >= 0) m = new_match(recv, region);
+      if (at >= 0) m = new_match(recv, region, rx_of(first)->re);
       rx_region_free(region);
       set_last_match(&m);
       gc_unprotect(mark);
@@ -21118,7 +21178,24 @@ static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) {
         return;
       }
     }
-    if (method < 0 || argc != 1) mrbbc_raise("NotImplementedError", "this Symbol block call is not lowered yet");
+    /* lines of a String (map(&:lines)) */
+    if (method < 0 && argc == 1 && name != NULL && strcmp(name, "lines") == 0 && tag_of(&argv[1]) == MRBBC_STR) {
+      mrbbc_send_more(ret, &argv[1], &argv[1], 0, MRBBC_X_LINES);
+      return;
+    }
+    /* chomp and chop of a String (map(&:chomp)) */
+    if (method < 0 && argc == 1 && name != NULL && tag_of(&argv[1]) == MRBBC_STR &&
+        (strcmp(name, "chomp") == 0 || strcmp(name, "chop") == 0)) {
+      mrbbc_str_chomp(ret, &argv[1], &argv[1], 0, name[2] == 'o' && name[3] == 'm' ? MRBBC_S_CHOMP : MRBBC_S_CHOP);
+      return;
+    }
+    /* any other builtin of no arguments, by its name (map(&:strip)): the table of send(name) */
+    if (method < 0 && argc == 1 && name != NULL && mrbbc_send_zero_dyn(ret, &argv[1], sym)) return;
+    if (method < 0 || argc != 1) {
+      char msg[200];
+      snprintf(msg, sizeof msg, "the Symbol block call of %.100s is not lowered yet", name != NULL ? name : "this name");
+      mrbbc_raise("NotImplementedError", msg);
+    }
     mrbbc_send0(ret, &argv[1], method);
   }
 }
@@ -31052,7 +31129,7 @@ static void free_object(GCHdr *h) {
 #endif
       free(((MRegex *)p)->src);
       break;
-    case GC_MATCH: free(((MMatch *)p)->pos); break;
+    case GC_MATCH: free(((MMatch *)p)->pos); free(((MMatch *)p)->names); break;
     default: break;
   }
   gc_count--;
@@ -34763,10 +34840,21 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
       long idx;
       if (tag_of(recv) != MRBBC_MATCH)
         no_method(which == MRBBC_S1_MATCH_BEGIN ? "begin" : which == MRBBC_S1_MATCH_END ? "end" : "offset", recv);
-      if (tag_of(arg) != MRBBC_INT)
-        mrbbc_raise("NotImplementedError", "MatchData#begin/end/offset with a non-Integer index is not lowered yet");
       m = match_of(recv);
-      idx = (long)int_of(arg);
+      if (tag_of(arg) == MRBBC_SYM || tag_of(arg) == MRBBC_STR) {
+        /* a named group (m.begin(:name)): IndexError when the pattern has none of the name, as CRuby's */
+        const char *name = tag_of(arg) == MRBBC_SYM ? sym_of(arg) : str_of(arg)->p;
+        size_t len = tag_of(arg) == MRBBC_SYM ? strlen(name) : (size_t)str_of(arg)->len;
+        idx = match_named_group(m, name, len);
+        if (idx < 0) {
+          snprintf(msg, sizeof msg, "undefined group name reference: %.*s", (int)(len < 40 ? len : 40), name);
+          mrbbc_raise("IndexError", msg);
+        }
+      } else {
+        if (tag_of(arg) != MRBBC_INT)
+          mrbbc_raise("NotImplementedError", "MatchData#begin/end/offset with a non-Integer index is not lowered yet");
+        idx = (long)int_of(arg);
+      }
       if (idx < 0 || idx >= m->n) {
         snprintf(msg, sizeof msg, "index %ld out of matches", idx);
         mrbbc_raise("IndexError", msg);
@@ -34915,7 +35003,7 @@ static void str_sub_core(MV *dst, const MV *recv, const MV *pat, const MV *repl,
     matched = 1;
     buf_put(&b, str_of(&roots[1])->p + last, (size_t)(beg - last));
     if (blk) {
-      rc_fput(&roots[8], new_match_shared(&roots[1], region));
+      rc_fput(&roots[8], new_match_shared(&roots[1], region, rx_of(rxv)->re));
       set_last_match(&roots[8]);
       rc_fput(&roots[5], new_str_enc(enc, str_of(&roots[1])->p + beg, end - beg));
       mrbbc_yield(&roots[6], &roots[3], &roots[4], 1);
@@ -35001,7 +35089,7 @@ static void str_scan_blk(MV *dst, const MV *recv, const MV *pat, const MV *blk) 
     matched = 1;
     beg = region->beg[0];
     end = region->end[0];
-    rc_fput(&roots[8], new_match_shared(&roots[1], region));
+    rc_fput(&roots[8], new_match_shared(&roots[1], region, rx_of(rxv)->re));
     set_last_match(&roots[8]);
     if (region->num_regs == 1) {
       rc_fput(&roots[5], new_str_enc(enc, str_of(&roots[1])->p + beg, end - beg));
@@ -35154,7 +35242,7 @@ static void str_slice_bang_pattern(MV *dst, const MV *recv, const MV *pattern, c
     region = rx_region_new();
     found = regex_search(rx_of(pattern), recv, 0, region);
     if (found >= 0) {
-      m = new_match(recv, region);
+      m = new_match(recv, region, rx_of(pattern)->re);
       if (k < 0) k = k + region->num_regs > 0 ? k + region->num_regs : region->num_regs;
       if (k < region->num_regs && region->beg[k] >= 0) {
         at = region->beg[k];
@@ -35504,20 +35592,21 @@ void mrbbc_pathname_send(MV *dst, MV *argv, long argc, const char *name) {
   mrbbc_gc_leave(&frame);
 }
 
+#define MRBBC_SPLAT_MAX 256   /* (the elements a splat spreads on the stack: blocks.except(*names) of a function's blocks) */
 void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int which) {
 #ifdef MRBBC_USED_SEND_MORE
   BUILTIN_USED(MRBBC_USED_SEND_MORE, "mrbbc_send_more", which);
 #endif
   char msg[160];
   long i, n;
-  MV spread[16];
+  MV spread[MRBBC_SPLAT_MAX];
   if (nargs < 0) {
     /* a splat (dig, except, slice and values_at): the arguments are the Array's elements, copied (a default proc that runs
      * may change the Array) */
     const MV *splat = &args[0];
     if (tag_of(splat) != MRBBC_ARY) mrbbc_raise("NotImplementedError", "a splat of this kind is not lowered yet");
     nargs = ary_of(splat)->len;
-    if (nargs > 16) mrbbc_raise("NotImplementedError", "a splat of more than 16 arguments is not lowered yet");
+    if (nargs > MRBBC_SPLAT_MAX) mrbbc_raise("NotImplementedError", "a splat of more than 256 arguments is not lowered yet");
     for (i = 0; i < nargs; i++) rc_push_item(&spread[i], ary_of(splat)->items[i]);  /* (an unregistered C array: counted, as a default proc may change the Array) */
     args = spread;
   }

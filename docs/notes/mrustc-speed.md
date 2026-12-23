@@ -721,3 +721,19 @@ compiles again, and the parts are divided by size and then by index, so any Ruby
 
 A first build with a new cache directory after this: 511 to 588 ms (rustc: about 200 ms).
 
+### The translator's gaps, filled
+
+The forms the translator built with mrbbc refused, or got wrong, are now the runtime's or rewritten
+(`tests/mrbbc/lower/translator_gap_forms.rb`):
+
+- A named group of a MatchData: `m[:name]`, `m["name"]`, and `begin`, `end` and `offset` of a name. A match keeps the
+  pattern's names with the group each matched (`match_names`), so it does not need the Regexp afterwards.
+- A splat of up to 256 arguments into `except`, `values_at`, `dig` and `slice` (it was 16).
+- A Symbol block of a builtin outside the short table: `map(&:strip)` and the like go by the name, as `send(name)`
+  does, with `lines`, `chomp` and `chop` of a String beside them; the refusal that is left names the method.
+- `|v,|` as a block's parameters: mruby's compiler, which these builds use, reads it as `|v|`, so the element stayed
+  an Array and a closure was silently not specialised (two fixtures' IR differed). The translator's two uses are
+  rewritten; the compiler is as it was, so the form is still to avoid in a script built this way.
+
+`run-parts.sh`: the IR and parts of all 40 fixtures are the same from the translator built with mrbbc, none refused.
+
