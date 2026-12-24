@@ -355,7 +355,7 @@ module MonomirStd
     return nil unless t
     if ty.match?(SLICE_ITER)
       e = "#{ty.include?('7IterMut1g') ? '&mut' : '&'} #{t[:params][0]}"
-      return [[base, e], [base + 8, e]]
+      return [[base, e]] # (its end is only compared with: see layout)
     end
     return join_spots(t[:family][:parts].map { |o, x| spots(x, types, base + o) }) if t[:family]
     ref = niche_ref(ty, types)
@@ -421,6 +421,10 @@ module MonomirStd
     t = types[name]
     return nil unless t && t[:size] > 0 && t[:size] <= 4096 && t[:align] > 0 && t[:size] % t[:align] == 0
     return MonomirRecursive.layout(name, types) if t[:family]
+    # A slice's iterator: the pointer to the next element, and the end, which nothing is reached through.
+    if name.match?(SLICE_ITER) && t[:size] == 16
+      return "(borrow-layout (struct #{name.inspect}) 16 8 (field \"ptr\" 0 #{rust_type_to_pathb("&#{t[:params][0].strip}", types)}) (field \"end\" 8 unsigned_long))"
+    end
     # A container without a model: its bytes, and no pointer that a deep read would follow.
     return opaque_layout(name, t) if name.match?(FORMATTER) || (!t[:model] && contents(name, types) && !borrowing?(name, types))
     if t[:tag] && (d = described_variants(name, types)) && !niche_ref(name, types) && borrowing?(name, types) && spots(name, types)
@@ -750,6 +754,8 @@ module MonomirStd
     [/\A<core::cell::(RefCell|Cell)<.+>>::get_mut\z/, :project],
     # A Cell of references (CELL_SUMMARIES has those of scalars). Writing one through a shared loan is not a write to the
     # checker: what `set` stores is left in the cell by a may-hold (cell_effects), and what leaves the cell takes it along.
+    # The parts that monomir-iter.rb's bodies are made of.
+    [/\Anfcxx::(item|clone)\z/, :take],
     [/\A<core::cell::Cell<.+>>::new\z/, :wrap],
     [/\A<core::cell::Cell<.+>>::(get|into_inner|replace|take)\z/, :take],
     [/\A<core::cell::Cell<.+>>::set\z/, :keep],
@@ -765,6 +771,11 @@ module MonomirStd
     [/\A<alloc::string::String as core::ops::deref::Deref(Mut)?>::deref(_mut)?\z/, :project],
     [/\A<(alloc::string::String|str) as core::ops::index::Index(Mut)?<core::ops::range::Range.*>>::index(_mut)?\z/, :project],
     [/\A<str>::(trim|trim_start|trim_end|as_bytes|chars|bytes|char_indices)\z/, :project],
+    # The pieces of a str are parts of it. What is searched for is only read, except that an iterator keeps it (split_pattern).
+    [/\A<str>::r?(split|splitn|matches|match_indices)<.+>\z/m, :split],
+    [/\A<str>::(split_terminator|split_inclusive|split_once|rsplit_once|strip_prefix|strip_suffix|trim_matches|trim_start_matches|trim_end_matches)<.+>\z/m, :split],
+    [/\A<str>::(lines|split_whitespace|split_ascii_whitespace|split_at)\z/, :project],
+    [/\A<core::str::iter::R?(Split|SplitN|SplitTerminator|SplitInclusive|Lines|SplitWhitespace|SplitAsciiWhitespace|Matches|MatchIndices|CharIndices)(<.+>)? as core::iter::traits::(iterator::Iterator|double_ended::DoubleEndedIterator)>::(next|next_back)\z/m, :take],
     [/\A<core::str::iter::(Chars|Bytes|CharIndices) as core::iter::traits::iterator::Iterator>::(next|count)\z/, :keep]
   ].freeze
 
@@ -1011,7 +1022,7 @@ module MonomirStd
     ret = ret.strip
     flow = :keep if glue && library_glue?(params[0].sub(/\A&(mut |move )?\s*/, ''), types)
     return unsize_summary(name, types) if path == UNSIZE
-    return MonomirRecursive.summary(name, path, params, ret, types) if path.start_with?('nfcxx::')
+    return MonomirRecursive.summary(name, path, params, ret, types) if MonomirRecursive::HELPERS.any? { |h| path.start_with?(h) }
     flow = :project if [WHOLE, SLICE_OF].include?(path)
     sliced = path == SLICE_OF || params[0].to_s.match?(/\A&(mut )?\[.*;/)
     # An iterator is its own IntoIterator.
@@ -1019,6 +1030,15 @@ module MonomirStd
     return nil unless flow
     flow, *part = flow
     return entry_summary(name, flow, types) if %i[exchange entry fill guard].include?(flow)
+    needle = nil
+    if flow == :split
+      flow = :project
+      if borrowing?(params[-1], types)
+        # Another str. An iterator keeps it, as the second of its references (StrSearcher). A closure that captured something is refused.
+        return nil unless params[-1].strip == '&str'
+        needle = params.length - 1 if ret.include?('3str4iter')
+      end
+    end
     scalar = SCALARS.include?(ret)
     pointer = ret.start_with?('&') && !fat_rest?(ret.sub(/\A&(mut |move )?\s*/, ''), types)
     empty = ret == '()'
@@ -1083,6 +1103,9 @@ module MonomirStd
         refs.each { |o, _| clauses << "(into 0 #{o} (null))" }
       elsif pointer
         returned = flow == :project ? from : [from[0]]
+      elsif needle
+        return nil unless refs.length == 2
+        clauses << "(into 0 #{refs[0][0]} #{from[0]})" << "(into 0 #{refs[1][0]} (loaded #{needle + base} 0 exact))"
       elsif flow == :project
         refs.each { |o, _| from.each { |src| clauses << "(into 0 #{o} #{src})" } }
       else
@@ -1322,6 +1345,14 @@ module MonomirStd
       done = 0
     end
     line
+  end
+
+  def self.paths
+    @paths
+  end
+
+  def self.sigs
+    @sigs
   end
 
   def self.synthetic(path, params, ret)

@@ -449,11 +449,21 @@ def std_instance?(name)
   $std_instances ||= ($fn_path_map || {}).each_with_object({}) do |(path, fname), out|
     # (`<[T]>::first` and `<[T] as core::..>::index` too: a program implements nothing of a library's for a slice.)
     out[pb_sym(fname)] = true if path.match?(/\A(?:<?(?:&(?:'[#\w]+ )?(?:mut )?)?::"(?:core|alloc|std|hashbrown)-|<(?:& ?(?:mut )?)?\[|<str\b|<usize as ::"core-[\d_]+"::slice::index::SliceIndex)/) && !path.match?(/ as ::"bin#"::[^>]*>::/)
+    # (and a library trait's for a scalar, `<i32 as Sum<i32>>::sum::<Map<.., closure>>`, but not `<i32 as Add<bin::W>>::add`)
+    out[pb_sym(fname)] = true if path.match?(/\A<(?:[iuf]\d+|[iu]size|bool|char) as (?:(?!"bin#").)*?>::\w+(?:<.*)?\z/m)
+    # (and the methods of a raw pointer, and an index's of a slice)
+    out[pb_sym(fname)] = true if path.match?(/\A<\*(?:const|mut) .*>::\w+(?:<.*)?\z/m) && !path.include?(" as ::\"bin#\"")
+    out[pb_sym(fname)] = true if path.match?(/\A<\S+ as ::"core-[^"]*"::slice::index::SliceIndex<\[.*\],?>>::\w+/m)
+    # (and a reference to one of its own closures)
+    out[pb_sym(fname)] = true if path.match?(/\A<&(?:'\S+ )?(?:mut )?::"(?:core|alloc|std)-.* as ::"core-[^"]*"::ops::function::Fn/m)
+    # (and its impls for any closure, but for the closure's own Fn traits)
+    out[pb_sym(fname)] = true if path.match?(/\A<(?:&(?:'\S+ )?(?:mut )?)?::"bin#"::(?:\w+::)*closure#[^ ]* (?:\/\*.*?\*\/ ?)?as /) && !path.match?(/\A<::"bin#"\S* as ::"core-[^"]*"::ops::function::Fn/)
   end
   $std_instances[name]
 end
 
 def program_item?(name)
+  return true if $iter_checked && $iter_checked[pb_sym(name)] # (a library function with a body from monomir-iter.rb)
   return false if $borrow && std_instance?(name)
   name.include?("D3bin") || name == "main" || name == "main#" || name.start_with?("panic_impl")
 end
@@ -2557,6 +2567,11 @@ def borrow_layout?(name, types)
   records[name] = MonomirStd.layout(name, types) || false
   return true if records[name]
   t = types[name]
+  if t && t[:size] == 0 && t[:tag].nil?
+    # A value without bytes (a closure that captured nothing), which a call passes as an object of its own.
+    records[name] = "(borrow-layout (struct #{name.inspect}) 1 1)"
+    return true
+  end
   return false unless t && t[:size] > 0 && t[:size] <= 4096 && t[:align] > 0 && t[:size] % t[:align] == 0
   if t[:tag] && (ref = MonomirStd.niche_ref(name, types))
     # An Option<&T> is the reference, or null.
@@ -2789,6 +2804,11 @@ def mir_storage_starts(blocks, block_nums, locals)
     end
   end
   {in: inn, must: must}
+end
+
+# Whether TY is the type of a function item (`fn NAME`), which has no bytes: the type names the function.
+def fn_item?(ty)
+  ty.match?(/\A\s*fn\s+[A-Za-z_]/)
 end
 
 def is_zst_ty(ty, types)
@@ -3799,7 +3819,7 @@ def emit_call_stmt(ln, blocks, bn, body, byte_scans, clear_regs, iterator_paths,
         end
       end
     end
-    if $borrow && !quoted_callee && at && type_size_align(at, types)[0] == 0 && !program_item?(fexpr.to_s)
+    if $borrow && !quoted_callee && at && type_size_align(at, types)[0] == 0 && (fn_item?(at) || !program_item?(fexpr.to_s))
       # A zero-sized value has no storage: a byte stands for it, as for a unit argument.
       arg_vals << ["(const unsigned_char 0)", at]
       next
@@ -5191,6 +5211,7 @@ $dump_src = src
 $mir_src = src
 MonomirMemo.begin(src) if defined?(MonomirMemo)
 require_relative "monomir-std"
+require_relative "monomir-iter"
 
 types = {}
 parse_type_records(src, types)
@@ -5318,6 +5339,11 @@ end
 # of an enum is refused at its call (enums get no drop obligation, see drop_units), and a program
 # that only moves its enums is checked.
 enum_glue = []
+
+if $borrow
+  # The library functions that call closures are checked with bodies of their own (scripts/monomir-iter.rb).
+  $iter_checked = MonomirIter.expand(functions, types, MonomirStd.paths, MonomirStd.sigs, method(:program_item?), ->(n) { MonomirStd.summary(n, types) })
+end
 
 MonomirLoops.specialize(functions, statics, types) unless $borrow
 MonomirInline.fuse(functions, types) unless $borrow
@@ -5470,12 +5496,17 @@ lower_one = lambda do |fn|
     rpt = agg_ret ? rust_type_to_pathb(ret, types) : pathb_ret
     slot_lines << "(slot \"retval\" #{rpt} #{rsz} #{ral})"
   end
-  # --borrow: zero-sized locals have no storage to check, so they get no slot and no facts.
+  # --borrow: zero-sized locals have no storage to check, so they get no slot and no facts (but one passed by value is an
+  # object of the call, without a field).
   zst_locals = {}
+  zst_slots = {}
   locals.each do |n, t|
     sz, al = type_size_align(t, types)
     if $borrow && (sz == 0 || rust_type_to_pathb(t, types) == "void")
       zst_locals[n] = true
+      zst_slots[n] = "(slot #{n.inspect} #{rust_type_to_pathb(t, types)} 1 1)" if types[t.strip]
+      # (A function item's value is lowered as the function's address.)
+      zst_slots[n] = "(slot #{n.inspect} #{rust_type_to_pathb(t, types)} 8 8)" if fn_item?(t)
       next
     end
     al = 1 if al == 0
@@ -5572,6 +5603,13 @@ lower_one = lambda do |fn|
       end
       next
     end
+    if $borrow && fn_item?(t)
+      # A function item has no value: a byte stands for it (see the arguments).
+      param_reg[i] = nil
+      param_lines << "(param %#{ri} \"arg#{i}\" unsigned_char)"
+      ri += 1
+      next
+    end
     param_reg[i] = ri
     if $borrow && (fe = MonomirStd.fat_elem(t, types))
       # --borrow: a slice or str reference is passed as its two words, so that its pointer is a
@@ -5598,6 +5636,7 @@ lower_one = lambda do |fn|
     pt = rust_type_to_pathb(t, types)
     next if pt == "void"
     sz, al = type_size_align(t, types)
+    next if $borrow && fn_item?(t)
     al = 1 if al == 0
     sz = 1 if sz == 0
     slot_lines << "(slot \"arg#{i}\" #{pt} #{sz} #{al})"
@@ -5764,7 +5803,8 @@ lower_one = lambda do |fn|
           end
           # A variant without references: where another variant's are, this value has none.
           if (built = rhs.match(/\AENUM (\S+) (\d+)/)) && (at = MonomirStd.other_variant_refs(built[1], built[2].to_i, types)).any?
-            addr, regi = place_addr(place, types, locals, params, param_reg, stmts, regi)
+            addr = "$\"retval\""
+            addr, regi = place_addr(place, types, locals, params, param_reg, stmts, regi) unless place == "RETURN"
             at.each do |off, t|
               stmts << "(let %#{regi} (ptr #{t}) (offset #{addr} #{off}))"
               stmts << "(store #{t} %#{regi} (null #{t}))"
@@ -6116,7 +6156,7 @@ lower_one = lambda do |fn|
             # Test a null pointer niche as a pointer in borrow IR. Reading
             # its bits as an integer would erase the reference's provenance.
             drop_switch = $borrow && drop_switch?(sval, targets, blocks)
-            pointer_tag = !drop_switch && $borrow && nbytes == 8 && (fpt.start_with?("(ptr ") || fty.start_with?("&")) &&
+            pointer_tag = !drop_switch && $borrow && nbytes == 8 && (fpt.start_with?("(ptr ") || MonomirStd.fat_elem(fty, types)) &&
                           tag[:arms].all? { |a| a[:val] == "*" || a[:val].to_s.match?(/\A"(?:\\0|\\x00){8}"\z/) }
             if pointer_tag
               fpt = "(ptr void)"
@@ -6245,6 +6285,10 @@ lower_one = lambda do |fn|
   # definitions there win, and only this program's own functions bind here.
   # The bin main and its closures are unique to the dump either way. --linkage: as in the C route's object.
   func_text << "  #{specialized ? '(static)' : linkage_attr(name)}"
+  unless zst_slots.empty?
+    passed = stmts.join("\n").scan(/\$"(var\d+)"/).flatten.uniq
+    slot_lines.concat(passed.map { |n| zst_slots[n] }.compact)
+  end
   slot_lines.each { |s| func_text << "  #{s}" }
   ($lit_slots || []).each { |s| func_text << "  #{s}" }
   # A value with an `impl Drop` is a deep obligation: its drop may use the references it holds, so
@@ -6309,7 +6353,8 @@ leaves.finish if leaves
 if $borrow
   # Trusted summaries of the standard library functions the program calls (scripts/monomir-std.rb).
   text = lines.join("\n")
-  std_lines = text.scan(/&"([^"]+)"/).flatten.uniq.map { |n| MonomirStd.summary(n, types) }.compact
+  # (Not of a closure's `<bin::closure as core::ops::FnMut<..>>::call_mut`, nor of one that monomir-iter.rb wrote: they are checked.)
+  std_lines = text.scan(/&"([^"]+)"/).flatten.uniq.reject { |n| $iter_checked[n] || MonomirIter.closure_call?(MonomirStd.paths[n]) }.map { |n| MonomirStd.summary(n, types) }.compact
   used = (text + "\n" + std_lines.join("\n")).scan(/\(struct "([^"]+)"\)/).flatten.uniq
   used.each { |n| borrow_layout?(n, types) }
   records = $layout_records

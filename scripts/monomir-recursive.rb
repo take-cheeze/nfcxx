@@ -18,6 +18,7 @@ module MonomirRecursive
   JOIN = 'nfcxx::join'
   TAKE = 'nfcxx::take'
   UNKNOWN = 'nfcxx::unknown'
+  HELPERS = [LINK, JOIN, TAKE, UNKNOWN].freeze
 
   module_function
 
