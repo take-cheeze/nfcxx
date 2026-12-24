@@ -83,8 +83,8 @@ module PathbOmp
     x.each { |y| each_form(y, &blk) }
   end
 
-  # The scope facts of a slot (--ir-scopes) are no use of it.
-  FACTS = %w[decl scope-end].freeze
+  # The scope facts of a slot (--ir-scopes, --ir-fresh) are no use of it.
+  FACTS = %w[decl scope-end life-start life-end].freeze
 
   # without the facts of slots the function does not have
   def drop_facts!(f, code)

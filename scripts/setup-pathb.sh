@@ -81,7 +81,8 @@ grep -q '"reqd_sub_group_size", "(ci)"' "$tree/src/attribute.c" && grep -q '"uni
 
 # 1c. `#pragma omp` lines (be/nfcxx_omp_fe.h): with NFCXX_IR_OPENMP=1 they are in the IL, macro-expanded, bound to a statement
 # (INCLUDE_UNRECOGNIZED_PRAGMAS_IN_IL below), for be/nfcxx_omp.h; any other unknown pragma is dropped with EDG's warning.
-cp "$root/be/nfcxx_omp_fe.h" "$root/be/nfcxx_omp.h" "$root/be/nfcxx_nested.h" "$root/be/nfcxx_nested_ir.h" "$tree/src/"
+cp "$root/be/nfcxx_omp_fe.h" "$root/be/nfcxx_omp.h" "$root/be/nfcxx_nested.h" "$root/be/nfcxx_nested_ir.h" \
+   "$root/be/nfcxx_cint.h" "$root/be/nfcxx_cint_lower.h" "$tree/src/"
 ruby - "$src/src" "$tree/src" <<'RB'
 from, to = ARGV
 # patched: the file has edits already, and these go on top of them
@@ -90,7 +91,7 @@ edit = lambda do |file, edits, patched: false|
   edits.each do |old, new, count|
     n = text.scan(old).size
     abort "setup-pathb: patch of #{file}: #{n} matches, expected #{count}, of #{old.inspect}" unless n == count
-    text = text.gsub(old) { new }
+    text = text.gsub(old) { new.respond_to?(:call) ? new.call($~) : new }
   end
   File.unlink("#{to}/#{file}") if File.symlink?("#{to}/#{file}") # an older tree links to EDG's own file
   File.binwrite("#{to}/#{file}", text)
@@ -172,7 +173,12 @@ edit.call("lower_il.c", [
   [%(#include "sys_predef.h"\n), %(#include "sys_predef.h"\n#{inc}), 1],
   ["               is_variable_node(child) &&\n               evaluates_to_variable(child->next, node_variable(child))) {\n",
    "               is_variable_node(child) &&\n               !nfcxx_openmp_on() && !is_volatile_qualified_type(node_variable(child)->type) &&\n" \
-   "               evaluates_to_variable(child->next, node_variable(child))) {\n", 1]])
+   "               evaluates_to_variable(child->next, node_variable(child))) {\n", 1],
+  # `complex float += complex double` in C++ took the bytes of the operand and of the result where a conversion belongs
+  ["      if (C_mode()) {\n        lower_c99_cast(node);\n      }  /* if */\n",
+   "      if (C_mode()) {\n        lower_c99_cast(node);\n" \
+   "      } else if (is_complex_type(node->variant.operation.operands->type) || is_complex_type(new_type)) {\n" \
+   "        lower_c99_complex_cast(node);\n      }  /* if */\n", 1]])
 # GCC's nested functions in C (be/nfcxx_nested.h): a function body in a block, and the variables around it in that body
 nest = %(#include "nfcxx_nested.h"\n)
 edit.call("decls.c", [
@@ -226,6 +232,225 @@ edit.call("scope_stk.c", [
 edit.call("il.c", [["  check_assertion_str(vlap != NULL, \"find_vla_dimension: not found\");\n",
                     "  if (vlap == NULL && C_mode() && gnu_mode) pos_catastrophe(ec_ref_to_nested_function_var, &error_position);\n" \
                     "  check_assertion_str(vlap != NULL, \"find_vla_dimension: not found\");\n", 1]])
+# GCC's integer _Complex types (be/nfcxx_cint.h): more kinds of parts for a complex type
+cint = %(#include "nfcxx_cint.h"\n)
+kinds = %w[char schar uchar short ushort int uint long ulong llong ullong].map { |k| "  fk_ci_#{k},\n" }.join
+edit.call("il_def.h", [
+  ["  fk_std_float128,\n  fk_last\t\t/* Must be last. */\n",
+   "  fk_std_float128,\n  /* integer parts, of a tk_complex type only (nfcxx_cint.h) */\n  fk_ci_first,\n" \
+   "#{kinds.sub("  fk_ci_char,", "  fk_ci_char = fk_ci_first,")}  fk_last\t\t/* Must be last. */\n", 1],
+  ["#define is_extended_flt_kind(fk) (fk != (a_float_kind)fk_last && \\\n",
+   "#define is_cint_kind(fk) ((int)(fk) >= (int)fk_ci_first && (int)(fk) < (int)fk_last)\n" \
+   "#define is_extended_flt_kind(fk) (fk != (a_float_kind)fk_last && !is_cint_kind(fk) && \\\n", 1]])
+edit.call("il.c", [
+  [%(#include "sys_predef.h"\n), %(#include "sys_predef.h"\n#{cint}), 1],
+  ["  if (float_types[kind] != NULL) {\n", "  if (is_cint_kind(kind)) return integer_type(nfcxx_cint_int(kind));\n  if (float_types[kind] != NULL) {\n", 1],
+  ["  if (imaginary_types[kind] != NULL) {\n", "  if (is_cint_kind(kind)) return NULL;\n  if (imaginary_types[kind] != NULL) {\n", 1]], patched: true)
+edit.call("types.c", [
+  [%(#include "trans_corresp.h"\n), %(#include "trans_corresp.h"\n#{cint}), 1],
+  ["        size = flt_type_size[(int)type_ptr->variant.float_kind];\n        switch (type_ptr->variant.float_kind) {\n",
+   "        if (is_cint_kind(type_ptr->variant.float_kind)) {\n" \
+   "          get_integer_size_and_alignment(nfcxx_cint_int(type_ptr->variant.float_kind), &size, &alignment);\n" \
+   "          size *= 2;\n          break;\n        }\n" \
+   "        size = flt_type_size[(int)type_ptr->variant.float_kind];\n        switch (type_ptr->variant.float_kind) {\n", 1],
+  # g++ has no narrowing between complex types
+  ["    } else if (source_type->kind != dest_type->kind &&\n               (is_nonreal_floating(source_type) ||\n",
+   "    } else if ((source_type->kind != dest_type->kind || gpp_mode) &&\n               (is_nonreal_floating(source_type) ||\n", 1]])
+edit.call("target.c", [
+  [%(#include "target_map.h"\n), %(#include "target_map.h"\n#{cint}), 2],
+  ["  float_field_alignments[(int)fk_std_float128] = targ_float128_field_alignment;\n",
+   "  float_field_alignments[(int)fk_std_float128] = targ_float128_field_alignment;\n" \
+   "  for (int ci = (int)fk_ci_first; ci < (int)fk_last; ++ci) float_field_alignments[ci] = int_field_alignments[(int)nfcxx_cint_int(ci)];\n", 1]])
+# constants: the floating operations of float_pt.c on such parts
+two = lambda do |op|
+  "  if (is_cint_kind(kind)) {\n    nfcxx_cint_op(kind, '#{op}', value_1, value_2, result);\n    *err = *depends_on_fp_mode = FALSE;\n    return;\n  }\n"
+end
+body = ->(head) { /^#{head}\([^{;]*?\)\n\/\*[^{]*?\n\*\/\n\{\n\K/ }
+edit.call("float_pt.c", [
+  [%(#include "folding.h"\n), %(#include "folding.h"\n#{cint}), 1],
+  [body["void fp_add"], two["+"], 1], [body["void fp_subtract"], two["-"], 1], [body["void fp_multiply"], two["*"], 1],
+  [body["void fp_negate"],
+   "  if (is_cint_kind(kind)) {\n    nfcxx_cint_put(kind, 0 - nfcxx_cint_get(value_1), result);\n    *err = *depends_on_fp_mode = FALSE;\n    return;\n  }\n", 1],
+  [body["void fp_change_kind"],
+   "  if (is_cint_kind(old_kind) && is_cint_kind(new_kind)) {\n    nfcxx_cint_put(new_kind, nfcxx_cint_get(old_value), new_value);\n" \
+   "    *err = *depends_on_fp_mode = FALSE;\n    return;\n  }\n", 1],
+  [body["void fp_host_large_integer_to_float"],
+   "  if (is_cint_kind(kind)) {\n    nfcxx_cint_put(kind, (unsigned long long)int_value, float_value);\n    *err = FALSE;\n    return;\n  }\n", 1],
+  [body["void fp_host_large_unsigned_to_float"],
+   "  if (is_cint_kind(kind)) {\n    nfcxx_cint_put(kind, (unsigned long long)unsigned_value, float_value);\n    *err = FALSE;\n    return;\n  }\n", 1],
+  # to and from the floating value that the others compute with; out of range: the nearest, as gcc
+  [body["a_host_fp_value fetch_host_fp_value"],
+   "  if (is_cint_kind(kind)) {\n    a_host_fp_value ci;\n    unsigned long long v = nfcxx_cint_get(float_value);\n" \
+   "#if USE_SOFTFLOAT\n    if (nfcxx_cint_signed(kind)) i64_to_f128M((int64_t)v, &ci);\n    else ui64_to_f128M((uint64_t)v, &ci);\n" \
+   "#else\n    ci = nfcxx_cint_signed(kind) ? (a_host_fp_value)(long long)v : (a_host_fp_value)v;\n#endif\n    return ci;\n  }\n", 1],
+  [body["static void store_host_fp_value"],
+   "  if (is_cint_kind(kind)) {\n    int bits = (int)nfcxx_cint_size(kind) * 8, sg = nfcxx_cint_signed(kind);\n" \
+   "    unsigned long long v, top = ~0ULL >> (64 - bits + sg), low = sg ? ~top : 0;\n    a_host_fp_value t, l;\n" \
+   "#if USE_SOFTFLOAT\n    ui64_to_f128M((uint64_t)top, &t);\n    if (sg) i64_to_f128M((int64_t)low, &l);\n    else ui64_to_f128M(0, &l);\n" \
+   "    if (f128M_eq(&temp, &temp) == 0) v = 0;\n    else if (f128M_le(&t, &temp)) v = top;\n    else if (f128M_le(&temp, &l)) v = low;\n" \
+   "    else v = sg ? (unsigned long long)f128M_to_i64_r_minMag(&temp, FALSE) : (unsigned long long)f128M_to_ui64_r_minMag(&temp, FALSE);\n" \
+   "#else\n    t = (a_host_fp_value)top;\n    l = sg ? (a_host_fp_value)(long long)low : 0;\n" \
+   "    v = temp != temp ? 0 : temp >= t ? top : temp <= l ? low : sg ? (unsigned long long)(long long)temp : (unsigned long long)temp;\n#endif\n" \
+   "    nfcxx_cint_put(kind, v, float_value);\n    return;\n  }\n", 1],
+  [body["void cx_divide"],
+   "  if (is_cint_kind(kind)) {\n    *err = !nfcxx_cint_divide(kind, value_1, value_2, result);\n    *depends_on_fp_mode = FALSE;\n    return;\n  }\n", 1],
+  # only for the 0 and 1 of set_complex_constant
+  [body["void fp_string_to_float"],
+   "  if (is_cint_kind(kind)) {\n    nfcxx_cint_put(kind, (unsigned long long)atoi(str), float_value);\n    *err = FALSE;\n    return;\n  }\n", 1]])
+edit.call("folding.c", [
+  [%(#include "lower_name.h"\n), %(#include "lower_name.h"\n#{cint}), 1],
+  ["    check_assertion(constant_is(part, ck_float));\n    cx_val->real = part->variant.float_value;\n",
+   "    check_assertion(constant_is(part, ck_float) || constant_is(part, ck_integer));\n    cx_val->real = nfcxx_cint_part(part);\n", 1],
+  ["    check_assertion(part != NULL && constant_is(part, ck_float));\n    cx_val->imag = part->variant.float_value;\n",
+   "    check_assertion(part != NULL && (constant_is(part, ck_float) || constant_is(part, ck_integer)));\n    cx_val->imag = nfcxx_cint_part(part);\n", 1],
+  ["  *err_code = ec_no_error;\n  *err_severity = es_warning;\n\n  is_signed = int_constant_is_signed(new_constant);\n",
+   "  *err_code = ec_no_error;\n  *err_severity = es_warning;\n\n  if (is_cint_kind(float_kind)) {\n    a_constant_ptr whole = local_constant();\n" \
+   "    clear_constant(whole, (a_constant_repr_kind)ck_integer);\n    nfcxx_cint_constant(float_kind, float_value, whole);\n" \
+   "    result_value = whole->variant.integer_value;\n    release_local_constant(&whole);\n" \
+   "    trunc_and_set_integer(&result_value, new_constant, FALSE, FALSE, err_code, err_severity);\n    *depends_on_fp_mode = FALSE;\n    return;\n  }\n" \
+   "  is_signed = int_constant_is_signed(new_constant);\n", 1],
+  ["  check_assertion(is_complex_type(constant->type) &&\n                  is_real_floating_type(result->type));\n  get_complex_val(constant, &cx);\n",
+   "  get_complex_val(constant, &cx);\n  if (is_cint_kind(skip_typerefs(constant->type)->variant.float_kind)) {\n" \
+   "    nfcxx_cint_constant(skip_typerefs(constant->type)->variant.float_kind, op == (an_expr_operator_kind)eok_real_part ? &cx.real : &cx.imag,\n" \
+   "                        result);\n    return;\n  }\n" \
+   "  check_assertion(is_complex_type(constant->type) &&\n                  is_real_floating_type(result->type));\n", 1],
+  ["  set_constant_kind(result, (a_constant_repr_kind)ck_complex);\n#if 0\n  /* This is an oversimplified algorithm that can exhibit dynamic range\n",
+   "  set_constant_kind(result, (a_constant_repr_kind)ck_complex);\n  if (is_cint_kind(float_kind)) {\n    *depends_on_fp_mode = FALSE;\n" \
+   "    if (!nfcxx_cint_divide(float_kind, &cx1, &cx2, result->variant.complex_value)) {\n      *err_code = ec_divide_by_zero;\n" \
+   "      *err_severity = es_error;\n    }\n    return;\n  }\n#if 0\n  /* This is an oversimplified algorithm that can exhibit dynamic range\n", 1]])
+edit.call("interpret.c", [
+  [%(#include "templates.h"\n), %(#include "templates.h"\n#{cint}), 1],
+  # constant evaluation: a complex value keeps its parts as nfcxx_cint.h does, an integer is an an_integer_value
+  *%w[real imag].flat_map do |x|
+    [["                *fp_value(result_storage) = cx_value_at(opnd1_value)->#{x};\n",
+      "                if (!nfcxx_cint_int_part(opnd1_type, &cx_value_at(opnd1_value)->#{x}, result_storage))\n" \
+      "                *fp_value(result_storage) = cx_value_at(opnd1_value)->#{x};\n", 1],
+     ["              *fp_value(result_storage) = cx_value(opnd1_value)->#{x};\n",
+      "              if (!nfcxx_cint_int_part(opnd1_type, &cx_value(opnd1_value)->#{x}, result_storage))\n" \
+      "              *fp_value(result_storage) = cx_value(opnd1_value)->#{x};\n", 1],
+     # not `__real x = 1`: the part is no an_integer_value
+     ["                *dst = *src;\n                dst->address =\n                   (a_byte*)&((an_internal_complex_value*)dst->address)->#{x};\n",
+      "                *dst = *src;\n                if (type_is(opnd1_type, tk_complex) && is_cint_kind(opnd1_type->variant.float_kind)) {\n" \
+      "                  do_constexpr_fail(result);\n                  info_with_pos_type(ec_constexpr_type_invalid, &expr->position, opnd1_type, ips);\n" \
+      "                }\n                dst->address =\n                   (a_byte*)&((an_internal_complex_value*)dst->address)->#{x};\n", 1]]
+  end,
+  ["            } else if (type_is(tp, tk_integer) && clang_mode &&\n                       type_is(opnd1_type, tk_complex)) {\n",
+   "            } else if (type_is(opnd1_type, tk_complex) && type_is(tp, tk_integer) &&\n" \
+   "                       nfcxx_cint_int_part(opnd1_type, &cx_value(opnd1_value)->real, result_storage)) {\n" \
+   "              an_error_code ci_code;\n              an_error_severity ci_severity;\n              a_constant_ptr ci_to = local_constant();\n" \
+   "              clear_constant(ci_to, (a_constant_repr_kind)ck_integer);\n              ci_to->type = tp;\n" \
+   "              trunc_and_set_integer((an_integer_value*)result_storage, ci_to, FALSE, FALSE, &ci_code, &ci_severity);\n" \
+   "              *(an_integer_value*)result_storage = ci_to->variant.integer_value;\n              release_local_constant(&ci_to);\n" \
+   "            } else if (type_is(tp, tk_integer) && clang_mode &&\n                       type_is(opnd1_type, tk_complex)) {\n", 1],
+  ["            } else if (type_is(tp, tk_complex) && clang_mode &&\n",
+   "            } else if (type_is(tp, tk_complex) && (clang_mode || is_cint_kind(tp->variant.float_kind)) &&\n", 1],
+  ["            if (!extract_value_from_constant(ips, elem_con, elem_addr)) {\n              do_constexpr_fail(result);\n",
+   "            if (is_cint_kind(tp->variant.float_kind) && constant_is(elem_con, ck_integer)) {\n" \
+   "              *fp_value(elem_addr.address) = nfcxx_cint_part(elem_con);\n            } else\n" \
+   "            if (is_cint_kind(tp->variant.float_kind) || !extract_value_from_constant(ips, elem_con, elem_addr)) {\n              do_constexpr_fail(result);\n", 1],
+  # `complex float += complex double`: the operation is in the operand's kind, which was taken for the result's
+  [/^ +cx_(add|subtract|multiply|divide)\(tp->variant\.float_kind, dst_val,\n +cx_value\(opnd2_value\), dst_val, &err,\n +&depends_on_fp_mode\);\n/,
+   ->(m) { "                  if (!type_is(opnd2_type, tk_complex)) {\n                    do_constexpr_fail(result);\n" \
+           "                    info_with_pos_type2(ec_constexpr_invalid_type_conversion, &expr->position, opnd2_type, tp, ips);\n                    break;\n                  }\n" \
+           "                  nfcxx_cx_assign(cx_#{m[1]}, tp->variant.float_kind, opnd2_type->variant.float_kind, dst_val,\n" \
+           "                                  cx_value(opnd2_value), &err, &depends_on_fp_mode);\n" }, 4],
+  # ~x had no real part
+  ["              fp_negate(opnd1_type->variant.float_kind,\n                        &cx_value(opnd1_value)->imag,\n",
+   "              cx_value(result_storage)->real = cx_value(opnd1_value)->real;\n" \
+   "              fp_negate(opnd1_type->variant.float_kind,\n                        &cx_value(opnd1_value)->imag,\n", 1]])
+edit.call("exprutil.c", [
+  [%(#include "sys_predef.h"\n), %(#include "sys_predef.h"\n#{cint}), 1],
+  ["  flt_type_size[(int)fk_last]         = 0;\n",
+   "  flt_type_size[(int)fk_last]         = 0;\n  for (int ci = (int)fk_ci_first; ci < (int)fk_last; ++ci) flt_type_size[ci] = nfcxx_cint_size(ci);\n", 1],
+  ["    result_fkind = promoted_float_kind(fkind_1, fkind_2);\n    if (result_fkind != (a_float_kind)fk_last) {\n      /* One of the operands had a (possibly complex)",
+   "    if (is_cint_kind(fkind_1)) fkind_1 = (a_float_kind)fk_last;\n    if (is_cint_kind(fkind_2)) fkind_2 = (a_float_kind)fk_last;\n" \
+   "    result_fkind = promoted_float_kind(fkind_1, fkind_2);\n" \
+   "    if ((result_type = nfcxx_cint_common(type_1, type_2)) != NULL) {\n      /* of integer complex types */\n" \
+   "    } else if (result_fkind != (a_float_kind)fk_last) {\n      /* One of the operands had a (possibly complex)", 1]])
+edit.call("lexical.c", [
+  [%(#include "ms_metadata.h"\n), %(#include "ms_metadata.h"\n#{cint}), 1],
+  ["        if (!fetch_pp_tokens) {\n          diagnostic_at_line_pos(es_discretionary_error,\n                                 ec_complex_integral_type, curr_char_loc);\n" \
+   "        }  /* if */\n        goto end_float_accum;\n",
+   "        kind = k_octal;\n        goto int_imaginary_suffix;\n", 1],
+  ["        (ch == 'i' || ch == 'I' || ch == 'j' || ch == 'J') &&\n        !is_id_char[*(curr_char_loc+1)-CHAR_MIN]) {\n",
+   "        (ch == 'i' || ch == 'I' || ch == 'j' || ch == 'J') &&\n        nfcxx_cint_suffix(curr_char_loc) != 0) {\n      kind = k_decimal;\n", 1],
+  # 4i, 4ui, 0x4i, 4il: the constant without the i, made complex
+  [/        char saved_ch;\n        if \(!fetch_pp_tokens\) \{\n          diagnostic_at_line_pos\(es_discretionary_error,\n                                 ec_complex_integral_type, curr_char_loc\);\n.*?curr_char_loc = end_of_curr_token \+ 1;\n(?=        goto done;\n)/m,
+   "        char ci_text[8];\n        int ci_len = nfcxx_cint_suffix(curr_char_loc), ci_n = 0;\n        if (ci_len == 0 || ci_len > 7) ci_len = 1;\n" \
+   "        memcpy(ci_text, curr_char_loc, (size_t)ci_len);\n" \
+   "        for (int ci = 0; ci < ci_len; ++ci)\n          if (strchr(\"iIjJ\", ci_text[ci]) == NULL) ((char *)curr_char_loc)[ci_n++] = ci_text[ci];\n" \
+   "        end_of_curr_token = curr_char_loc + ci_n - 1;\n" \
+   "        conv_integer_literal(kind == k_hex ? 16 : kind == k_octal ? 8 : kind == k_binary ? 2 : 10, &err_code, &err_pos, FALSE);\n" \
+   "        memcpy((char *)curr_char_loc, ci_text, (size_t)ci_len);\n" \
+   "        a_type_ptr ci_type = err_code == ec_no_error ? nfcxx_cint_type(const_for_curr_token.type) : NULL;\n" \
+   "        if (ci_type == NULL) {\n          if (!fetch_pp_tokens) error_at_line_pos(err_code == ec_no_error ? ec_complex_integral_type : err_code, curr_char_loc);\n" \
+   "        } else {\n          an_internal_float_value ci_value;\n" \
+   "          { a_constant copy = const_for_curr_token;\n            ci_value = nfcxx_cint_part(&copy);\n          }\n" \
+   "          clear_constant(&const_for_curr_token, (a_constant_repr_kind)ck_complex);\n          const_for_curr_token.type = ci_type;\n" \
+   "          nfcxx_cint_put(ci_type->variant.float_kind, 0, &const_for_curr_token.variant.complex_value->real);\n" \
+   "          const_for_curr_token.variant.complex_value->imag = ci_value;\n        }\n        ctoken = tok_float_constant;\n" \
+   "        end_of_curr_token = curr_char_loc + ci_len - 1;\n        curr_char_loc = end_of_curr_token + 1;\n", 1],
+  ["  if (possible_start_of_ud_suffix == curr_char_loc) {\n    /* No numeric suffix was seen. */\n",
+   "  if (gnu_imaginary_literals_allowed && (ch == 'i' || ch == 'I' || ch == 'j' || ch == 'J') &&\n" \
+   "      nfcxx_cint_suffix(possible_start_of_ud_suffix) != 0) {\n    if (prefer_udl_over_imag_suffix) {\n      tentative_udl_lookup = TRUE;\n" \
+   "    } else {\n      curr_char_loc = possible_start_of_ud_suffix;\n      goto int_imaginary_suffix;\n    }\n  }\n" \
+   "  if (possible_start_of_ud_suffix == curr_char_loc) {\n    /* No numeric suffix was seen. */\n", 1]])
+edit.call("decl_spec.c", [
+  [%(#include "ifc_modules.h"\n), %(#include "ifc_modules.h"\n#{cint}), 1],
+  ["    if (complex_attr != cxa_none &&\n        basic_type != bt_float && basic_type != bt_double &&\n",
+   "    a_boolean nfcxx_cint_spec = gnu_mode && complex_attr == cxa_complex &&\n" \
+   "      (basic_type == bt_char || basic_type == bt_int || (basic_type == bt_none && (sign != sign_none || size != size_none)));\n" \
+   "    if (complex_attr != cxa_none && !nfcxx_cint_spec &&\n        basic_type != bt_float && basic_type != bt_double &&\n", 1],
+  ["                                   saturating_fixed_point)) {\n        err = TRUE;\n      } else {\n",
+   "                                   saturating_fixed_point)) {\n        err = TRUE;\n      } else {\n" \
+   "        if (nfcxx_cint_spec && *type_ptr != NULL && !is_error_type(*type_ptr)) {\n          *type_ptr = nfcxx_cint_type(*type_ptr);\n" \
+   "          if (*type_ptr == NULL) {\n            pos_error(ec_complex_integral_type, &error_position);\n            *type_ptr = error_type();\n          }\n        }\n", 1]])
+edit.call("il_to_str.c", [
+  [%(#include "il_walk.h"\n), %(#include "il_walk.h"\n#{cint}), 1],
+  [%(    default:              p = "**BAD-FLOAT-KIND**";\n),
+   %(    default:              p = is_cint_kind(kind) ? int_kind_name(nfcxx_cint_int(kind)) : "**BAD-FLOAT-KIND**";\n), 1]])
+edit.call("lower_name.c", [
+  [%(#include "sys_predef.h"\n), %(#include "sys_predef.h"\n#{cint}), 1],
+  ["      case tk_complex:\n        switch (type->variant.float_kind) {\n",
+   "      case tk_complex:\n        if (is_cint_kind(type->variant.float_kind)) {\n          s = nfcxx_cint_mangled(type->variant.float_kind);\n          break;\n        }\n" \
+   "        switch (type->variant.float_kind) {\n", 1],
+  [body["static void add_float_value_to_mangled_name"],
+   "  if (is_cint_kind(float_kind)) {\n    char digits[32];\n    unsigned long long v = nfcxx_cint_get(value);\n" \
+   "    int minus = nfcxx_cint_signed(float_kind) && (long long)v < 0;\n" \
+   "    (void)snprintf(digits, sizeof digits, \"%s%llu\", minus ? \"n\" : \"\", minus ? 0 - v : v);\n    add_str_to_mangled_name(digits, mctl);\n    return;\n  }\n", 1],
+  ["    check_assertion(con->variant.aggregate.first_constant->kind ==\n                                              (a_constant_repr_kind)ck_float &&\n" \
+   "                    con->variant.aggregate.last_constant->kind ==\n                                               (a_constant_repr_kind)ck_float);\n" \
+   "    *real = con->variant.aggregate.first_constant->variant.float_value;\n    *imag = con->variant.aggregate.last_constant->variant.float_value;\n",
+   "    *real = nfcxx_cint_part(con->variant.aggregate.first_constant);\n    *imag = nfcxx_cint_part(con->variant.aggregate.last_constant);\n", 1]])
+edit.call("lower_c99.c", [
+  [%(#include "exprutil.h"\n), %(#include "exprutil.h"\n#{cint}), 1],
+  ["/* Pointers to lowered versions of complex types, once allocated. */\n",
+   "static a_boolean nfcxx_cint_lower(an_expr_node_ptr expr);\nstatic a_type_ptr nfcxx_cint_types[NFCXX_CINT_KINDS];\n" \
+   "static a_const_char *const nfcxx_cint_names[NFCXX_CINT_KINDS] = {\n" \
+   "  \"_Complex_char\", \"_Complex_signed_char\", \"_Complex_unsigned_char\", \"_Complex_short\", \"_Complex_unsigned_short\", \"_Complex_int\",\n" \
+   "  \"_Complex_unsigned_int\", \"_Complex_long\", \"_Complex_unsigned_long\", \"_Complex_long_long\", \"_Complex_unsigned_long_long\"};\n" \
+   "/* Pointers to lowered versions of complex types, once allocated. */\n", 1],
+  ["  a_type_ptr  result = NULL;\n\n  fkind = map_extended_float_kinds(fkind);\n",
+   "  a_type_ptr  result = NULL;\n\n  if (is_cint_kind(fkind)) {\n    int ci = (int)fkind - (int)fk_ci_first;\n" \
+   "    if (nfcxx_cint_types[ci] == NULL) nfcxx_cint_types[ci] = make_lowered_complex_type(fkind, nfcxx_cint_names[ci]);\n" \
+   "    return nfcxx_cint_types[ci];\n  }\n  fkind = map_extended_float_kinds(fkind);\n", 1],
+  ["  lowered_complex_float16 = NULL;\n", "  lowered_complex_float16 = NULL;\n  for (int ci = 0; ci < NFCXX_CINT_KINDS; ++ci) nfcxx_cint_types[ci] = NULL;\n", 1],
+  [%(  lower_c99_complex_type((a_float_kind)fk_std_float128, "_Complex_float128");\n),
+   %(  lower_c99_complex_type((a_float_kind)fk_std_float128, "_Complex_float128");\n) \
+   "  for (int ci = 0; ci < NFCXX_CINT_KINDS; ++ci) lower_c99_complex_type((a_float_kind)((int)fk_ci_first + ci), nfcxx_cint_names[ci]);\n", 1],
+  ["  rout_name = select_name_from_float_kind(fkind, routine_names);\n  op_node = make_prototyped_runtime_call(\n",
+   "  if (is_cint_kind(fkind)) {\n    op_node = make_operator_node((an_expr_operator_kind)(op == eok_post_incr || op == eok_pre_incr ? eok_add : eok_subtract),\n" \
+   "                                 return_type, op1_for_argument);\n    (void)nfcxx_cint_lower(op_node);\n  } else {\n" \
+   "  rout_name = select_name_from_float_kind(fkind, routine_names);\n  op_node = make_prototyped_runtime_call(\n", 1],
+  ["                    return_type, return_type, return_type,\n                    op1_for_argument);\n",
+   "                    return_type, return_type, return_type,\n                    op1_for_argument);\n  }\n", 1],
+  ["static void lower_c99_jmultiply(an_expr_node_ptr  expr)\n", %(#include "nfcxx_cint_lower.h"\n\nstatic void lower_c99_jmultiply(an_expr_node_ptr  expr)\n), 1],
+  [body["void lower_c99_complex_cast"],
+   "  if (!il_identical_types(skip_typerefs(expr->variant.operation.operands->type), skip_typerefs(expr->type)) && nfcxx_cint_lower_cast(expr)) return;\n", 1],
+  *%w[c99_xnegate c99_xadd c99_xsubtract c99_xmultiply c99_xdivide c99_xeq c99_xne xconj].map do |f|
+    [body["void lower_#{f}"], "  if (nfcxx_cint_lower(expr)) return;\n", 1]
+  end,
+  ["  real_part->next = imag_part;\n\n  pair = ", "  nfcxx_cint_constant_parts(fkind, constant, real_part, imag_part);\n  real_part->next = imag_part;\n\n  pair = ", 1]])
 RB
 
 # 2. Macro config. Same lowering options as linux-gcc-release, but the C back end (and its C++ sibling) off.

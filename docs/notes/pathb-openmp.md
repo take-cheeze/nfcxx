@@ -79,7 +79,7 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
 - `declare reduction` is made into functions that are declared where the line stands (`nfcxx_omp_reduction_text`), also when it is the last line of
   a class, a namespace or the file (`nfcxx_omp_at_end`), and before the type is complete. One for a base of the item's class gets the base in
   the object, whose other parts are only made and destroyed (`nfcxx_omp_reduction_calls`). On a `_Complex` object the front end writes the
-  operation (`nfcxx_omp_complex`).
+  operation (`nfcxx_omp_complex`); an integer `_Complex` works too (`docs/notes/pathb-cint.md`).
 - A loop's variable can be a member of the object (`ir_omp_counts`).
 - Task reductions go through libgomp's registry, so a task in another function finds them: `taskgroup` and `taskloop` register the items
   (`ir_omp_reg_group`), a loop, `sections`, `scope` or `parallel` with `reduction(task, ...)` does with `GOMP_scope_start` (`ir_omp_reg_begin`), and
@@ -166,8 +166,8 @@ backend, where the pragmas have no effect, and the message says so. `nfcc` gives
 ## GCC's own tests
 
 The programs of GCC 13.3's `libgomp/testsuite` (`libgomp.c`, `libgomp.c++`, `libgomp.c-c++-common`, the last in both languages: 1064 runs)
-are a good check. They are GPL, so they are not here. In December 2026: 981 give the same exit status and output as with GCC, 7 are refused
-(5 of them for reductions of an integer `_Complex`), 61 do not build or run with GCC itself here, and 8 print something that changes from run to run.
+are a good check. They are GPL, so they are not here. In December 2026: 986 give the same exit status and output as with GCC, 2 are refused
+(`udr-6.C` and its copy, on purpose), 61 do not build or run with GCC itself here, and 8 print something that changes from run to run.
 Seven stop in Path B's bounds check, rightly: `doacross-1.c` to `-7.c` read past the end of an inner array (`b[i - 3][j + 2][k - 2]` with `j` 6 of
 8). With that condition corrected they pass. No other one fails when it runs.
 
