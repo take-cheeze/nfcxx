@@ -290,7 +290,7 @@ jobs:
           # One leg: the two suites ran about 1 and 5 min, less than a leg's fixed cost each. The only required check is
           # build-and-test, so the leg names are free to change.
           # float-to-int checks the x87 helpers of be/nfcxx_ldrt.c, which exist only on x86-64, so it stays off this runner.
-          - name: cases, freestanding lib, builtins, trace, C inputs, cc mode, driver options, determinism
+          - name: cases, freestanding lib, builtins, trace, C inputs, cc mode, driver options, determinism, -flto
             run: |
               # Path B: the default driver is Path B on every host (docs/notes/pathb-default.md).
               NFCXX_BACKEND=pathb tests/run.sh
@@ -309,6 +309,7 @@ jobs:
               tests/c/cc-mode.sh
               tests/cxx-driver/run.sh
               tests/determinism/run.sh
+              tests/lto/run.sh   # -flto (docs/notes/pathb-lto.md, "arm64 Linux")
               # the profiler's machine probe: its arm64 loops, on hardware (docs/notes/profiler-model.md)
               tests/prof/machine.sh
     name: arm64 ${{ matrix.name }}
@@ -463,6 +464,7 @@ jobs:
             tests/pathb-cg/cross.sh arm64_apple
             # tests/target only emits C (--emit-c): no back end runs there, so the backend does not change what is tested.
             NFCXX_BACKEND=gcc tests/target/run.sh
+            tests/lto/macos.sh   # -flto (docs/notes/pathb-lto.md, "macOS")
           else
             tests/lib/run.sh
             tests/target/run.sh
@@ -625,7 +627,6 @@ jobs:
             - "tools/lua54bc/**"
             - "tools/squirrelbc/**"
             - "tools/mpy/**"
-            - "tools/quickjs/**"
             - "bc2cpp/**"
             - "tests/bc2cpp/**"
             - "tools/mrbbc/**"
@@ -754,11 +755,13 @@ jobs:
         if: github.event_name != 'schedule'
         run: ruby tests/ci/scope_check.rb
 
+      # A pull request's checkout is its merge into main, so HEAD^1 is the main it was merged into. pull_request.base.sha can be
+      # older than that: the diff would then count what others merged in between as this change (the borrowck-gate too).
       - name: Select CI coverage
         if: github.event_name != 'schedule'
         id: paths
         env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
           MRBBC_CROSS: ${{ steps.filter.outputs.mrbbc_cross }}
         run: ruby scripts/ci-scope.rb
 
@@ -902,7 +905,7 @@ jobs:
       - name: Files to check
         id: files
         env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
         run: |
           if [ -z "$BASE" ] || [ -z "${BASE//0/}" ]; then base=; else base=$BASE; fi
           echo "base=$base" >> "$GITHUB_OUTPUT"

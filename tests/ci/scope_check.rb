@@ -106,6 +106,10 @@ world_scripts = Dir[File.join(repo, 'tests/bc2cpp/run_*.sh')].flat_map do |file|
   File.read(file).scan(%r{(?<![\w/.-])scripts/([A-Za-z0-9_-]+\.rb)}).flatten
 end.uniq.select { |name| File.file?(File.join(repo, 'scripts', name)) }.sort
 ci_workflow = YAML.safe_load(workflow)
+ci_bases = ci_workflow['jobs'].values.flat_map { |job| job['steps'] || [] }.filter_map { |step| step.dig('env', 'BASE') }
+check.call('every diff of a pull request starts at the main it was merged into (HEAD^1)') do
+  ci_bases.length == 2 && ci_bases.uniq == ["${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}"]
+end
 bc2cpp_filter = YAML.safe_load(ci_workflow.fetch('jobs').fetch('pathb-changes').fetch('steps')
                                           .map { |step| step.fetch('with', {})['filters'] }.compact.first)
 listed = bc2cpp_filter.fetch('bc2cpp').grep(%r{\Ascripts/[^*/]+\.rb\z}).map { |path| path.delete_prefix('scripts/') }
@@ -625,6 +629,19 @@ Dir.mktmpdir('ci-scope') do |directory|
     check.call('selector CLI: macOS for a changed line that names it, not for its neighbours') do
       selected_macos.call("#ifdef __APPLE__\nint a;\n#endif\n") == 'true' &&
         selected_macos.call("#ifdef __APPLE__\nint b;\n#endif\n") == 'false'
+    end
+    # A pull request's checkout: its branch merged into a main that has moved on since the branch started.
+    git.call('checkout', '-qfb', 'change', 'HEAD~1')
+    File.write(File.join(directory, 'lib', 'mine.c'), "int mine;\n")
+    git.call('add', '-A')
+    git.call('commit', '-qm', 'mine')
+    git.call('checkout', '-qf', '-')
+    File.write(File.join(directory, 'nfcxx'), "someone else's change\n")
+    git.call('add', '-A')
+    git.call('commit', '-qm', 'main moves on')
+    git.call('merge', '-q', '--no-ff', '-m', 'merge', 'change')
+    check.call("a pull request's diff leaves out what main gained meanwhile") do
+      CiScope.changed_paths('HEAD^1') == ['lib/mine.c']
     end
     check.call('missing base fails the diff') do
       begin

@@ -158,7 +158,7 @@ a large module set, and `IO.puts` goes through the `io` server. Booting needs th
 `:code` behaving as in a release. Taken after Gleam.
 
 **An alternative for Gleam alone.** `gleam build --target javascript` writes plain JavaScript; the repo already
-embeds QuickJS-NG (`poly.md`). That would run pure Gleam with no new runtime work, but it is not BEAM: no processes,
+embeds nfcast-js (`poly.md`). That would run pure Gleam with no new runtime work, but it is not BEAM: no processes,
 no `gleam_otp`, no OTP libraries. It is worth keeping as a cheap check on the Gleam examples and as a fallback; it is
 not what this note proposes.
 

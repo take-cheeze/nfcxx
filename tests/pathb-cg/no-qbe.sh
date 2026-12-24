@@ -57,12 +57,15 @@ runs "pathb-cc --emitter=mruby" 285 cc_run --emitter=mruby
 ir_run() { ruby "$tree/scripts/pathb-dump.rb" --ir "$work/k.cpp" > "$work/k.ir" && ruby "$tree/scripts/pathb-ssa-build" -o "$work/k.s" "$work/k.ir" && cc "$work/k.s" -o "$work/p"; }
 runs "pathb-ssa-build" 285 ir_run
 
-# what pathb-cg does not compile (here: told to compile nothing), and a QBE that is asked for
+# a QBE that is asked for, and an error of pathb-cg (here: a tool in its place that takes nothing)
 none='no QBE at [^ ]*build/qbe/qbe'
-refuses "nfcxx says what is not compiled" "$none" env NFCXX_PATHB_CG_ONLY=0,0 "$tree/nfcxx" "$work/k.cpp" -o "$work/p"
-refuses "nfcc says what is not compiled" "$none" env NFCXX_PATHB_CG_ONLY=0,0 "$tree/nfcc" "$work/a.c" -o "$work/p"
-refuses "--emitter=mruby says what is not compiled" "$none" env NFCXX_PATHB_CG_ONLY=0,0 ruby "$tree/scripts/pathb-cc.rb" --emitter=mruby -o "$work/p.o" "$work/k.cpp"
+no='pathb-cg: \$f: no such thing'
+printf '#!/bin/sh\necho "pathb-cg: \$f: no such thing" >&2\nexit 1\n' > "$work/no"; chmod +x "$work/no"
 refuses "NFCXX_PATHB_CODEGEN=qbe needs QBE" "$none.*setup-qbe" env NFCXX_PATHB_CODEGEN=qbe "$tree/nfcxx" "$work/k.cpp" -o "$work/p"
+mv "$work/no" "$tree/build/pathb-cg/pathb-cg"
+refuses "nfcxx says what is not compiled" "$no" "$tree/nfcxx" "$work/k.cpp" -o "$work/p"
+refuses "nfcc says what is not compiled" "$no" "$tree/nfcc" "$work/a.c" -o "$work/p"
+refuses "--emitter=mruby says what is not compiled" "$no" ruby "$tree/scripts/pathb-cc.rb" --emitter=mruby -o "$work/p.o" "$work/k.cpp"
 [ ! -e "$tree/build/qbe" ] || { echo "FAIL something made build/qbe"; fail=1; }
 [ $fail = 0 ] && echo "no-qbe: ok"
 exit $fail

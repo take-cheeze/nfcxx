@@ -1,0 +1,1 @@
+- CUDA: the host copy of a `.cu` file has no bodies for kernels and device-only functions, as with nvcc.
