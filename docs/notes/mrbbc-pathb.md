@@ -4215,9 +4215,10 @@ R[a+1..a+n] (b = n) and the block R[a+n+1], as `vm.c` takes them: a block of `su
 - A zsuper of a method with rest, post or keyword parameters is lowered as vm.c's ARGARY builds it: the array is the m1
   values, the elements of the rest (when it holds an Array, `mrbbc_ary_cat_array`), then the m2 post values; with keyword
   parameters (kd) R[a+1] is the method's keyword hash R(len+1) and R[a+2] the block, and the SUPER that follows is
-  `n = 15, k = 15` (the array and the hash). The keyword hash is the one the parameters left: KARG takes each keyword it
-  binds out of it, so the superclass method gets the keywords the method did not name (mruby 4.0's behaviour; CRuby passes
-  the keyword parameters' current values). tests/mrbbc/lower/zsuper_rest_kw.rb and rterr/zsuper_kw_missing.rb. One
+  `n = 15, k = 15` (the array and the hash). With named keywords the hash is a new one, as CRuby's: the `**` parameter's
+  pairs, then each named keyword with its local's current value (`named_keywords`, the method's KARGs); mruby passes the
+  hash that KARG left. mruby also clears the block there, by a LOADNIL that `keep_zsuper_blocks` takes out before the
+  lowering. tests/mrbbc/lower/zsuper_keywords.rb. One
   difference in a message: a zsuper whose keyword hash is empty, to a method without keyword parameters, that is short of
   arguments says "given n" where mruby counts the empty hash (n + 1).
 - A zsuper in a block that a method makes directly (level 1 of the ARGARY) reads the same values from the method's frame
@@ -4231,8 +4232,12 @@ R[a+1..a+n] (b = n) and the block R[a+n+1], as `vm.c` takes them: a block of `su
   made in (`block_method`, at any depth), so `super` in a block of a block finds the same superclass method. Two limits:
   the zsuper of a block made by a method is lowered (see above), and so is the zsuper of a block that a block of a method
   makes (ARGARY at level 2, which reads the method's parameters and block from the home frame: a block of the method's
-  block passes the real block, as mruby does). A super with no explicit block in such a block passes nil: its implicit
-  block is an upvar of level 2 past the method, which mruby reads as nil (see "Blocks"). Deeper blocks are refused.
+  block passes the real block, as mruby does); a zsuper in a deeper block is refused. A super with arguments and no explicit
+  block passes the method's block at any depth, as CRuby's does. Its implicit block is an upvar of a level past the
+  method, which mruby reads as nil. tests/mrbbc/lower/super_blocks.rb.
+- `def f = expr` (no parentheses) declares no local for the method's block, and its temporaries start at R(1), where a
+  super and the blocks below read the block. `reserve_block_register` moves them up by one before the lowering, which gives
+  the bytecode of `def f() = expr`. tests/mrbbc/lower/endless_def_block.rb.
 - A `super` with a splat (`super(*a)`) or with keyword arguments (`super(a: 1)`, `super(x, k: 1) { }`) is lowered. A splat
   is the array in R[a+1] with count 15 (vm.c's `CALL_MAXARGS`): the producer's `mrbbc_splat_argv` builds the argument
   vector from it and `mrbbc_ary_len` gives the count, so a zsuper (the ARGARY's array) and an explicit splat share the path.

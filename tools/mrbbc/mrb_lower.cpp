@@ -3976,6 +3976,15 @@ bool body_params(const mrb::Irep &body, Params &p) {
   return (aspec >> 24) == 0;
 }
 
+// The KARGs of a method's named keywords, in the order declared: each names its keyword and the local that holds its value.
+std::vector<mrb::Insn> named_keywords(const mrb::Irep &method) {
+  std::vector<mrb::Insn> out;
+  for (const mrb::Insn &in : decode_lowered(method)) {
+    if (in.op == mrb::OP_KARG) out.push_back(in);
+  }
+  return out;
+}
+
 // REQ_KW: the required keywords of a body, in the order declared: the KARGs whose key no KEY_P tests first (an optional
 // keyword is KEY_P, its default, then KARG).
 std::vector<std::string> required_keywords(const mrb::Irep &body) {
@@ -7322,6 +7331,75 @@ void scope_singleton_constants(mrb::Irep &irep, unsigned &site) {
 void scope_object_singleton_constants(mrb::Module &module) {
   unsigned site = 0;
   scope_singleton_constants(module.root, site);
+}
+
+namespace {
+// The operands of an instruction that name a register, a bit each.
+unsigned register_operands(int op) {
+  switch (op) {
+    case mrb::OP_NOP: case mrb::OP_JMP: case mrb::OP_JMPUW: case mrb::OP_CALL: case mrb::OP_ENTER: case mrb::OP_KEYEND:
+    case mrb::OP_RETSELF: case mrb::OP_RETNIL: case mrb::OP_RETTRUE: case mrb::OP_RETFALSE: case mrb::OP_ALIAS:
+    case mrb::OP_UNDEF: case mrb::OP_DEBUG: case mrb::OP_ERR: case mrb::OP_EXT1: case mrb::OP_EXT2: case mrb::OP_EXT3:
+    case mrb::OP_STOP:
+      return 0;
+    case mrb::OP_MOVE: case mrb::OP_RESCUE: case mrb::OP_GETIDX0: case mrb::OP_ADDILV: case mrb::OP_SUBILV:
+    case mrb::OP_ARRAY2: case mrb::OP_AREF: case mrb::OP_ASET:
+      return 3;
+    default:
+      return 1;
+  }
+}
+
+// `def f = expr` (no parentheses) declares no local for the method's block, though super and the blocks below read R(1) for it:
+// its temporaries move up by one, which is the bytecode of `def f() = expr`.
+void reserve_block_register(mrb::Irep &irep) {
+  const std::vector<mrb::Insn> insns = decode_lowered(irep);
+  if (irep.nlocals == 1 && !insns.empty() && insns[0].op == mrb::OP_ENTER && insns[0].args[0] == 0) {
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      // (the MOVE of R(1) to the block register of the super after it: the block, not a temporary)
+      const bool block = in.op == mrb::OP_MOVE && in.args[1] == 1 && i + 1 < insns.size() &&
+                         insns[i + 1].op == mrb::OP_SUPER &&
+                         in.args[0] == block_reg(insns[i + 1].args[0], insns[i + 1].args[1] & 0x0f, insns[i + 1].args[1] >> 4);
+      const unsigned regs = register_operands(in.op);
+      std::size_t at = in.pc + 1;
+      for (unsigned k = 0; k < 2 && (regs >> k) != 0; ++k) {
+        const bool wide = in.ext == 3 || in.ext == static_cast<int>(k) + 1;
+        const std::uint32_t r = in.args.at(k);
+        if (r != 0 && !(block && k == 1)) {
+          if (r + 1 > (wide ? 0xffffu : 0xffu))
+            throw Refused("refused: a def without parentheses of this many registers is not lowered yet");
+          if (wide) irep.iseq.at(at) = static_cast<std::uint8_t>((r + 1) >> 8);
+          irep.iseq.at(at + (wide ? 1 : 0)) = static_cast<std::uint8_t>(r + 1);
+        }
+        at += wide ? 2 : 1;
+      }
+    }
+    irep.nlocals = 2;
+    irep.nregs += 1;
+    if (irep.has_lv) irep.lv.insert(irep.lv.begin(), "");
+  }
+  for (mrb::Irep &child : irep.reps) reserve_block_register(child);
+}
+
+// A zsuper of a method with keywords: codegen.c clears the block that ARGARY puts in R[a+2] (a LOADNIL right after it).
+void keep_zsuper_blocks(mrb::Irep &irep) {
+  const std::vector<mrb::Insn> insns = decode_lowered(irep);
+  for (std::size_t i = 0; i + 1 < insns.size(); ++i) {
+    if (insns[i].op != mrb::OP_ARGARY || ((insns[i].args[1] >> 4) & 1) == 0) continue;
+    std::size_t j = i + 1;
+    while (j + 1 < insns.size() && ext_prefix(insns[j])) ++j;
+    if (insns[j].op != mrb::OP_LOADNIL || insns[j].args[0] != insns[i].args[0] + 2) continue;
+    for (std::size_t pc = insns[i + 1].pc; pc < insns[j].pc + insns[j].len; ++pc)
+      irep.iseq.at(pc) = static_cast<std::uint8_t>(mrb::OP_NOP);
+  }
+  for (mrb::Irep &child : irep.reps) keep_zsuper_blocks(child);
+}
+}  // namespace
+
+void repair_super_blocks(mrb::Module &module) {
+  reserve_block_register(module.root);
+  keep_zsuper_blocks(module.root);
 }
 
 std::size_t kernel_calls_as_self_calls(mrb::Module &module) {

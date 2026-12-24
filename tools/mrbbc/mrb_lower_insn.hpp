@@ -613,13 +613,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // (an overlong NUL, which no valid UTF-8 name holds): the symbol is one of its own, equal only to itself. Its to_s and
         // inspect show those bytes.
         for (std::size_t z = name.find('\0'); z != std::string::npos; z = name.find('\0', z + 2)) name.replace(z, 1, "\xC0\x80");
-        if (word_layout() && !g_no_ic) {
-          const std::string v = sym_word(c, sh, name, c.reg(x[0])), p = c.fresh();
-          c.line("(let " + p + " (ptr " + wty() + ") (offset " + c.reg(x[0]) + " 0))");
-          c.line("(store " + wty() + " " + p + " " + v + ")");
-          break;
-        }
-        c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, name) + "))");
+        emit_symbol(c, sh, c.reg(x[0]), name);
         break;
       }
       case mrb::OP_INTERN:
@@ -1409,45 +1403,19 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         if (pvf_upvar(c, idx)) break;  // (Float upvars)
         // GETUPVAR a b c: R[a] = the register b of the frame c levels out; SETUPVAR: the other way. Level 0 is the frame
         // the block was made in (%3); a deeper level would need the frame's own link, which is not lowered yet.
-        // Level 1 from a block that a method makes directly is the method's own block slot (R(arity+1)), which mruby's
-        // `super` reads when it passes the method's block to a call in the block (gen_blkmove). That read is nil in mruby
-        // 4.0.0 (the method's proc has no environment, so the upvar of its level is nil): this is lowered as nil, and
-        // only for that register.
-        if (kind == Kind::Block && x[2] == 1 && in.op == mrb::OP_GETUPVAR && sh.method_blocks.count(&irep) != 0) {
-          const mrb::Irep *method = sh.block_method.at(&irep);
-          if (static_cast<long>(x[1]) == params_of(*method).block_slot()) {
-            // a define_method body's super passes the block of the method the body was made in, as CRuby's does (the
-            // method's frame, which the body's closure keeps)
-            if (dm_body != nullptr) {
-              const std::string p = c.fresh();
-              c.line("(let " + p + " (ptr unsigned_char) (offset %3 " + num(kV() * static_cast<long long>(x[1])) + "))");
-              c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + p + ")");
-              break;
-            }
-            store_tag(c, c.reg(x[0]), kTagNil);
-            break;
+        // The block that a `super` in a block passes when it is given none: codegen.c reads the method's block slot one level too
+        // far out (level = depth), where vm.c finds nil. CRuby passes the method's block, as this does.
+        if (kind == Kind::Block && in.op == mrb::OP_GETUPVAR && static_cast<int>(x[2]) == sh.depth.at(&irep) &&
+            sh.block_method.count(&irep) != 0 &&
+            static_cast<long>(x[1]) == params_of(*sh.block_method.at(&irep)).block_slot()) {
+          if (x[2] > 1 && sh.frame_owner.at(&irep) != sh.block_method.at(&irep)) {
+            throw Refused("refused: super in a block of a frame other than its method's is not lowered yet (pc " +
+                          std::to_string(in.pc) + ")");
           }
-        }
-        // In a block that a block makes (depth 2), level 1 is the frame the chain starts in (%4, the BLOCK passes it on), and
-        // level 2 is past the method's env: the implicit block of a super there is nil, as mruby's level-2 upvar is (the
-        // method's proc has no environment above it). Only the frame's own registers (its locals) are read.
-        if (kind == Kind::Block && sh.depth.at(&irep) == 2 && x[2] == 2 && in.op == mrb::OP_GETUPVAR &&
-            sh.block_method.count(&irep) != 0 && static_cast<long>(x[1]) == params_of(*sh.block_method.at(&irep)).block_slot()) {
-          // (in a define_method body or a block in it, CRuby's block: the method's, in the home %4)
-          if (dm_body != nullptr) {
-            const std::string p = c.fresh();
-            c.line("(let " + p + " (ptr unsigned_char) (offset %4 " + num(kV() * static_cast<long long>(x[1])) + "))");
-            c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + p + ")");
-            break;
-          }
-          store_tag(c, c.reg(x[0]), kTagNil);
-          break;
-        }
-        // the same read three or more blocks deep (level = depth, past the method's env): nil too
-        if (kind == Kind::Block && sh.depth.at(&irep) >= 3 && x[2] == static_cast<unsigned>(sh.depth.at(&irep)) &&
-            in.op == mrb::OP_GETUPVAR && sh.block_method.count(&irep) != 0 &&
-            static_cast<long>(x[1]) == params_of(*sh.block_method.at(&irep)).block_slot() && dm_body == nullptr) {
-          store_tag(c, c.reg(x[0]), kTagNil);
+          const std::string p = c.fresh();
+          c.line("(let " + p + " (ptr unsigned_char) (offset " + (x[2] == 1 ? "%3" : "%4") + " " +
+                 num(kV() * static_cast<long long>(x[1])) + "))");
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + p + ")");
           break;
         }
         if (kind == Kind::Block && sh.depth.at(&irep) == 2 && x[2] == 1) {
@@ -1545,7 +1513,22 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           c.line("(eval (call void &\"mrbbc_ary_push\" " + c.reg(x[0]) + " " + param(m1 + r + 1 + i) + "))");
         }
         const unsigned after = m1 + r + m2 + 1;  // the keyword hash, or the block
-        c.line("(copy " + vsize() + " " + c.reg(x[0] + 1) + " " + param(after) + ")");
+        const std::vector<mrb::Insn> kargs = kd != 0 ? named_keywords(in_method ? irep : *sh.block_method.at(&irep))
+                                                     : std::vector<mrb::Insn>();
+        if (kargs.empty()) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0] + 1) + " " + param(after) + ")");
+        } else {
+          // the named keywords' current values, after what the `**` parameter holds (codegen.c passes the `**` hash alone, or
+          // the values the keywords had at the entry). R[a+2] holds each key until the block is put there.
+          const std::string h = c.reg(x[0] + 1), key = c.reg(x[0] + 2);
+          c.line("(eval (call void &\"mrbbc_hash_new\" " + h + " (const long " + num(static_cast<long long>(kargs.size())) + ")))");
+          if (mp.kdict) c.line("(eval (call void &\"mrbbc_hash_cat\" " + h + " " + param(after) + "))");
+          const mrb::Irep &method = in_method ? irep : *sh.block_method.at(&irep);
+          for (const mrb::Insn &k : kargs) {
+            emit_symbol(c, sh, key, sym_at(method, k.args[1], k.pc));
+            c.line("(eval (call void &\"mrbbc_hash_set\" " + h + " " + key + " " + param(k.args[0]) + "))");
+          }
+        }
         if (kd != 0) c.line("(copy " + vsize() + " " + c.reg(x[0] + 2) + " " + param(after + 1) + ")");
         break;
       }
@@ -5424,6 +5407,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       for (const mrb::Irep &child : ir.reps) {
         for (const mrb::Insn &in : decode_lowered(child)) {
           if (in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) upvar_regs.insert(in.args.at(1));
+          if (in.op == mrb::OP_ARGARY)  // (a zsuper reads every parameter)
+            for (std::uint32_t r = 1; r < irep.nlocals; ++r) upvar_regs.insert(r);
         }
         scan(child);
       }
