@@ -285,6 +285,9 @@ end
 class PathbAsmCache
   TOKEN = /[A-Za-z_.$][\w.$]*/
   COPIED = /\A(?:strlit_|bytelit_|pathb_got\.)/
+  # The labels that are numbered through the module: QBE's blocks and constants; tools/pathb-cg's, which has jump tables, shared returns and
+  # the like too (.LxjtN_M).
+  NUMBERED = /\.L(bb|fp|x[a-z]+)(\d+(?:_\d+)?)\b/
   Entry = Struct.new(:weak, :deps, :refs, :data, :text)
 
   def self.open
@@ -337,7 +340,7 @@ class PathbAsmCache
     (@restored.each_value.flat_map(&:refs) + @restored_data.each_value.flat_map(&:refs)).uniq
   end
 
-  # The module's own assembly (QBE's) and its tail (the weak marks and helpers): the entries of the lowered functions
+  # The module's own assembly (tools/pathb-cg's or QBE's) and its tail (the weak marks and helpers): the entries of the lowered functions
   # are written, and the text to append for the restored ones is the result.
   def finish(qbe_asm, tail, helper)
     functions, data, weak, tail_labels = cut(qbe_asm, tail)
@@ -382,9 +385,9 @@ class PathbAsmCache
   end
 
   # The entries of a whole assembly file that another program wrote (the compiled helper, which has no hooks):
-  # scripts/pathb-asm-store.rb. The module's tail starts at the stack note, QBE's last line.
+  # scripts/pathb-asm-store.rb. The module's tail starts at the stack note, the generator's last line.
   def store_file(asm)
-    at = asm.index("\n.section .note.GNU-stack")
+    at = asm.rindex("\n.section .note.GNU-stack")
     return false unless at && !restored?
 
     at = asm.index("\n", at + 1) || asm.size
@@ -399,28 +402,43 @@ class PathbAsmCache
 
   private
 
-  # QBE's assembly cut into its definitions, and the lowered functions stored.
+  # The assembly cut into its definitions, and the lowered functions stored.
   def cut(qbe_asm, tail)
     functions = {}
     data = {}
     floats = {}
     qbe_asm.split("\n\n").each do |block|
       if block.match?(%r{^/\* end function \S+ \*/\z})
-        # (the label, not the comment's name: QBE escapes a `$` in the label only)
+        # (the label, not the comment's name: QBE may escape a `$` in the label only)
         # (and in one spelling: a `$` of a hashed name is `_x24_` in some of QBE's lines and itself in others, which
         # the driver makes the same at the end)
         m = block.match(/^([^\s":]+):$/)
         functions[m[1].gsub("$", "_x24_")] = block if m
       elsif block.end_with?("/* end data */")
         block.scan(/^"?([^\s":]+)"?:$/) { |label,| data[label.gsub("$", "_x24_")] = block }
-      elsif (m = block.match(/^(\.Lfp\d+):$/))
-        floats[m[1]] = block.sub(%r{\A/\* floating point constants \*/\n}, "")
+      elsif block.match?(/^\.Lx?fp\d+:$/)
+        cut_floats(block, floats)
       end
     end
     weak = tail.scan(/^\.weak (\S+)$/).flatten.to_h { |n| [n.gsub("$", "_x24_"), true] }
     tail_labels = tail.scan(/^([A-Za-z_.$][\w.$]*):$/).flatten.to_h { |n| [n, true] }
     store(functions, data, floats, weak, tail_labels)
     [functions, data, weak, tail_labels]
+  end
+
+  # The constants, each with its section and alignment: QBE writes a block for each, tools/pathb-cg one for all of them, by size.
+  def cut_floats(block, floats)
+    align = label = nil
+    block.each_line do |line|
+      case line
+      when /\A\.p2align/ then align = line
+      when /\A(\.Lx?fp\d+):$/
+        label = Regexp.last_match(1)
+        floats[label] = +".section .rodata\n#{align}#{line}"
+      when /\A\t\.(?:quad|int)/ then floats[label] << line
+      else label = nil
+      end
+    end
   end
 
   def store(functions, data, floats, weak, tail_labels)
@@ -435,7 +453,7 @@ class PathbAsmCache
       end
 
       # Exception tables are the one place the emitter reads a fact of another function's body (which callees let no
-      # exception out, QBE's ehnothrow), and their labels are outside the function's text: such a function is not
+      # exception out, the IL's ehnothrow), and their labels are outside the function's text: such a function is not
       # stored. The Rust route writes none (a panic is not an unwind through tables).
       if text.match?(/\.cfi_(?:personality|lsda)|gcc_except_table/)
         @skipped << "#{@names[sym]}: exception tables"
@@ -471,7 +489,7 @@ class PathbAsmCache
       next if File.file?(path)
 
       tag = @keys[sym][0, 16]
-      rename = ->(s) { s.gsub(/\.L(bb|fp)(\d+)/) { ".L#{$1}_#{tag}_#{$2}" } }
+      rename = ->(s) { s.gsub(NUMBERED) { ".L#{$1}_#{tag}_#{$2}" } }
       blocks = plan[:data].map { |label, text| [label, text] }
       plan[:floats].each { |label| blocks << [rename.call(label), rename.call(floats[label])] }
       body = +"deps"
@@ -500,6 +518,7 @@ class PathbAsmCache
     plan = { calls: [], refs: [], data: {}, floats: [] }
     work = text.scan(TOKEN).uniq
     seen = {}
+    own_labels = text.scan(/^(\.Lx?[a-z]+\d[\d_]*):/).to_h { |label,| [label, true] }
     until work.empty?
       t = work.pop.gsub("$", "_x24_")
       next if seen[t] || t == sym
@@ -507,7 +526,7 @@ class PathbAsmCache
       seen[t] = true
       if t.start_with?(".L")
         if floats.key?(t) then plan[:floats] << t
-        elsif !t.match?(/\A\.Lbb\d+\z/) then return [nil, "label #{t}"]
+        elsif !own_labels.key?(t) then return [nil, "label #{t}"]
         end
       elsif data.key?(t)
         if t.match?(COPIED) || (own && t.start_with?(own) && !@stable[t])

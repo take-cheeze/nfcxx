@@ -152,7 +152,7 @@ fi
 # bytes change is hashed again, even with its size and modification time as they were, and the build is a miss;
 # a build without the record gives the same key.
 echo 'fn main() { println!("digests"); }' >main.rs
-cp "${NFCXX_QBE:-$root/build/qbe/qbe}" qbe-copy
+cp "${NFCXX_QBE:-$(ruby "$root/scripts/pathb-cg.rb")}" qbe-copy
 touch -d '2020-01-01 00:00:00' qbe-copy
 export NFCXX_QBE=$tmp/qbe-copy
 sleep 2.1  # the record skips a file changed in the last two seconds
