@@ -15,4 +15,12 @@ cmake -S . -B "$out/build" -G Ninja -DCMAKE_CUDA_COMPILER="$root/scripts/nfcxx-c
 cmake --build "$out/build" -j4 > "$out/build.log" 2>&1 \
   || { cat "$out/build.log"; echo "cuda cmake: FAIL (build)"; exit 1; }
 [ -f "$out/build/libkernel.a" ] || { echo "cuda cmake: FAIL (no libkernel.a)"; exit 1; }
+# CUDA_SEPARABLE_COMPILATION (docs/notes/cuda-lto.md): the program has the device link's table of each file's kernels
+cmake -S separable -B "$out/sep" -G Ninja -DCMAKE_CUDA_COMPILER="$root/scripts/nfcxx-cuda" -DCUDAToolkit_ROOT="$cuda" \
+  -DCMAKE_CUDA_COMPILER_TOOLKIT_ROOT="$cuda" > "$out/sep-configure.log" 2>&1 \
+  || { cat "$out/sep-configure.log"; echo "cuda cmake: FAIL (separable: configure)"; exit 1; }
+cmake --build "$out/sep" -j4 -v > "$out/sep.log" 2>&1 \
+  || { cat "$out/sep.log"; echo "cuda cmake: FAIL (separable: build)"; exit 1; }
+grep -q -- '-dlink' "$out/sep.log" && [ "$(nm "$out/sep/share" | grep -c ' __nfcxx_cuda_lto_')" = 2 ] \
+  || { echo "cuda cmake: FAIL (separable: no device link)"; exit 1; }
 echo "cuda cmake: ok (configure and build through scripts/nfcxx-cuda)"

@@ -1530,6 +1530,8 @@ std::string bytes_init(const std::vector<uint8_t> &b) {
   return s + "\"";
 }
 
+std::set<std::string> device_vars;  // --var=NAME
+
 int run(const std::string &src, const std::vector<std::string> &kernels, bool f2i, std::ostream &out) {
   Module m;
   m.f2i_convert = f2i;
@@ -1573,6 +1575,9 @@ int run(const std::string &src, const std::vector<std::string> &kernels, bool f2
       if (!init && xh == "init") init = &f.items[i];
     }
     if (linkage == "extern") throw Refused("global " + name + " is extern (no definition in this unit)");
+    // --var=NAME, a mutable __device__ or __constant__ variable: the host reads and writes it by its symbol, so its
+    // initial value is not a fact for the optimizer
+    const bool device_var = device_vars.count(name) != 0;
     auto bytes = init_bytes(init, size, strings);
     if (!bytes) throw Refused("global " + name + ": initializer form");
     bool zero = std::all_of(bytes->begin(), bytes->end(), [](uint8_t c) { return c == 0; });
@@ -1580,7 +1585,10 @@ int run(const std::string &src, const std::vector<std::string> &kernels, bool f2
     if (bytes->empty()) bytes->push_back(0);
     std::string al = ", align " + std::to_string(std::max(1LL, align));
     bool is_const = head_of(at(f, 2)) == "const";
-    if (zero && (linkage == "static" || (linkage == "weak" && name.rfind("_ZZ", 0) == 0)) && !is_const) {
+    if (device_var) {
+      m.data[name].as = 1;
+      m.globals.push_back(gname(name) + " = protected addrspace(1) externally_initialized global " + ty + " " + bytes_init(*bytes) + al);
+    } else if (zero && (linkage == "static" || (linkage == "weak" && name.rfind("_ZZ", 0) == 0)) && !is_const) {
       m.data[name].as = 3;
       m.globals.push_back(gname(name) + " = internal addrspace(3) global " + ty + " poison" + al);
     } else if (linkage == "static" && !zero) {
@@ -1618,7 +1626,8 @@ int run(const std::string &src, const std::vector<std::string> &kernels, bool f2
   for (const std::string &k : kernels) {
     std::vector<std::string> hits;
     for (const std::string &n : m.order_hint) {
-      if (n == k || n.rfind("_Z" + std::to_string(k.size()) + k, 0) == 0) hits.push_back(n);
+      // "=NAME": the IR name itself (--kernel-ir)
+      if (k[0] == '=' ? n == k.substr(1) : n == k || n.rfind("_Z" + std::to_string(k.size()) + k, 0) == 0) hits.push_back(n);
     }
     if (hits.empty()) throw BadIR("no function named " + k + " in the IR");
     if (hits.size() > 1) throw BadIR(std::to_string(hits.size()) + " functions named " + k + " in the IR");
@@ -1693,6 +1702,8 @@ int main(int argc, char **argv) {
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     if (a.rfind("--kernel=", 0) == 0) kernels.push_back(a.substr(9));
+    else if (a.rfind("--kernel-ir=", 0) == 0) kernels.push_back("=" + a.substr(12));
+    else if (a.rfind("--var=", 0) == 0) device_vars.insert(a.substr(6));
     else if (a == "--f2i=convert") f2i = true;
     else if (a == "--emit") {
     } else if (!a.empty() && a[0] == '-' && a != "-") {

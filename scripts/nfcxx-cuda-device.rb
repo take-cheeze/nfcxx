@@ -59,6 +59,9 @@
 # the amdgcn clang when NFCXX_AMDGPU_ARCH and NFCXX_AMDGPU_CLANG are not set, and a device image cache without --cache-key).
 
 require "digest"
+require "zlib"
+require "fileutils"
+require "stringio"
 require "etc"
 require "open3"
 require "rbconfig"
@@ -353,7 +356,8 @@ class CudaDevicePlan
   # A group of commands, in the bash's order. In text mode its commands are the plan's lines and the block only builds them.
   # In execute mode they run now, as one plan: a failure stops with fail_status (default: the command's status) and fail,
   # the bash's message on stderr. soft: the failure is returned and the bash goes on (cache store, ptxas).
-  def group(fail: nil, fail_status: nil, soft: false)
+  # err: a file for the commands' standard error (nil: this process's).
+  def group(fail: nil, fail_status: nil, soft: false, err: nil)
     unless @exec && @pending.nil?
       yield
       return 0
@@ -366,7 +370,7 @@ class CudaDevicePlan
     ensure
       @pending = nil
     end
-    st = run_group(lines)
+    st = run_group(lines, err)
     return 0 if st.zero?
     return st if soft
 
@@ -374,12 +378,12 @@ class CudaDevicePlan
     raise CudaStop.new(fail_status || st)
   end
 
-  def run_group(lines)
+  def run_group(lines, err = nil)
     return 0 if lines.empty?
 
     file = File.join(@tmp, "plan-#{@plan_n += 1}.plan")
     File.write(file, lines.join("\n") + "\n")
-    system(RbConfig.ruby, RUNNER_PATH, "--root=#{@root}", "--tmp=#{@tmp}", "--plan=#{file}")
+    system(RbConfig.ruby, RUNNER_PATH, "--root=#{@root}", "--tmp=#{@tmp}", "--plan=#{file}", **(err ? { err: err } : {}))
     $?.exitstatus || 128 + ($?.termsig || 0)
   end
 
@@ -424,8 +428,14 @@ class CudaDevicePlan
   end
 
   def execute_device_stages
+    return lto_stages if lto?
+
     prep
     kfile = "#{@dev}.kernels"
+    if File.size?(vars_file)   # device variables (docs/notes/cuda-lto.md)
+      raw_ir
+      return unit_image("#{@dev}.errors")
+    end
     return [] unless File.size?(kfile)   # the bash's [ -s "$dev.kernels" ] || return 0
 
     @kernels = File.readlines(kfile, chomp: true).reject(&:empty?)
@@ -440,24 +450,315 @@ class CudaDevicePlan
     []
   end
 
+  # ---- -flto and device variables (docs/notes/cuda-lto.md)
+
+  # -flto: the object also carries the unit's device IR, and a unit that needs other units has its image made by the link
+  def lto? = @exec && env("NFCXX_LTO") == "1"
+
+  # no image of its own whatever it calls: -fno-fat-lto-objects, or a source on a link's command line (its object is the
+  # command's own temporary), as the host code's slim objects
+  def lto_slim?
+    slim = env("NFCXX_LTO_SLIM")
+    slim ? slim == "1" : @cu_keep.empty?
+  end
+
+  # The settings that the link repeats: units are compiled together only when all of them are the same
+  def lto_settings
+    target = amd? ? { "NFCXX_CUDA_TARGET" => "amdgpu", "NFCXX_AMDGPU_ARCH" => amd_tools[0] } : { "NFCXX_SM" => @sm }
+    target.merge(
+      "NFCXX_CUDA_JIT" => env("NFCXX_CUDA_JIT", "0") == "1" ? "1" : "0", "NFCXX_INLINE_DEVICE" => env("NFCXX_INLINE_DEVICE", "1"),
+      "NFCXX_PROMOTE_SLOTS" => promote_slots, "NFCXX_UNROLL" => unroll, "NFCXX_STRUCT_SLOTS" => struct_slots,
+      "NFCXX_CUDA_FMAD" => fmad, "NFCXX_CUDA_FAST_MATH" => fast_math, "NFCXX_CUDA_CHECKS" => device_checks,
+      "NFCXX_CUDA_CHECK_MERGE" => check_merge, "NFCXX_CUDA_ASSUME_SINK" => assume_sink, "NFCXX_CUDA_HOIST_PARTS" => hoist_parts,
+      "NFCXX_CUDA_DEAD_FRAME" => dead_frame, "NFCXX_CUDA_CHECK_PROVE" => check_prove,
+      "NFCXX_CUDA_CHECK_BRANCH_FACTS" => check_branch_facts, "NFCXX_CUDA_CHECK_VOTE" => check_vote,
+      "NFCXX_CUDA_RANGE_FOLD" => range_fold, "NFCXX_CUDA_NC" => read_only_cache, "NFCXX_CUDA_UNSWITCH" => unswitch,
+      "NFCXX_CUDA_RUNTIME_UNROLL" => runtime_unroll, "NFCXX_CUDA_OCCUPANCY" => occupancy,
+      "NFCXX_CUDA_GROUP_LINES" => env("NFCXX_CUDA_GROUP_LINES", ""),
+      "NFCXX_CUDA_MAX_CONST_BYTES" => env("NFCXX_CUDA_MAX_CONST_BYTES", "65536"),
+      "NFCXX_CUDA_MAX_PTX_LINES" => env("NFCXX_CUDA_MAX_PTX_LINES", "1000000"), "IR_OPT" => @ir_opt || "inline,sroa"
+    )
+  end
+
+  # The kernel of a module that has device variables and no kernel: the emitters start from kernels
+  NO_KERNEL = "__nfcxx_no_kernel"
+  EMPTY_KERNEL = "\n(function \"#{NO_KERNEL}\"\n  (ret void)\n  (params)\n  (return))\n"
+
+  # The stages under -flto, and those of a unit with device variables (the other units: device_build and finish). The host
+  # copy, the device unit with the functions other units can call, its IR, the image when the unit is whole, then the tail.
+  def lto_stages
+    host_copy
+    errors = "#{@dev}.errors"
+    # The functions no kernel of this unit reaches are compiled for the other units only. When the device pass refuses them,
+    # the unit is built as without -flto, and a link that needs one says that no unit defines it.
+    unless device_unit(["--exports"], err: errors) && raw_ir(err: errors)
+      if env("NFCXX_LTO_VERBOSE") == "1"
+        warn "nfcxx: -flto: #{@src}: the device functions for other units are left out:\n#{File.read(errors)}"
+      end
+      device_unit([])
+      return [] unless File.size?("#{@dev}.kernels") || File.size?(vars_file)
+
+      raw_ir
+    end
+    unit_image(errors)
+  end
+
+  def vars_file = "#{@dev}.kernels.vars"
+
+  # The unit's IR, from the cache when it has it (--cache)
+  def raw_ir(err: nil)
+    @unit_key = nil
+    if cache_dir_set?
+      @unit_key = image_key("unit")
+      have = "#{@cache_dir}/cu-device/#{@unit_key}/raw"
+      if File.file?(have)
+        FileUtils.cp(have, "#{@dev}.ir")
+        return true
+      end
+    end
+    device_ir(err: err)
+  end
+
+  def unit_image(errors)
+    ir = File.binread("#{@dev}.ir")
+    return [] unless ir.match?(/^\((?:function|global) "/)
+
+    @kernels = File.readlines("#{@dev}.kernels", chomp: true).reject(&:empty?)
+    names = kernel_names(ir)
+    vars = variables(ir)
+    missing = missing_variables(ir)
+    unless lto? || missing.empty?
+      exec_fail(3, "refused: device variable #{missing[0]} is defined in no part of this unit: -flto compiles it with the unit that defines it")
+    end
+    return [] if names.empty? && vars.empty? && !lto?
+
+    # A variable is one object for all the units that name it, so with -flto the link makes the image of a unit that has one
+    whole = !lto? || (!lto_slim? && !names.empty? && vars.empty? && missing.empty?)
+    whole = false if whole && !build_image("#{@dev}.ir", names, vars.map(&:last), err: errors, any: false, key: @unit_key, raw: ir)
+    cache_put("#{@cache_dir}/cu-device/#{@unit_key}", ir, false) if @unit_key && !whole
+    group(fail_status: 1) { ensure_tool("#{@root}/tools/pathb-ptx-emit", ptx_emit) }
+    form = []
+    if lto?
+      id = lto_payload(ir, whole, names, vars.map(&:last))
+      form << "--payload=#{lto_payload_file}"
+    end
+    form += whole ? ["--groups=#{@groups_dir}", "--ext=#{image_ext}"] : ["--lto=#{id}"]
+    unless vars.empty?
+      # (the emitter's symbol of an IR name has no other characters than the name's own here)
+      File.write("#{@dev}.vars", vars.map { |host, name| "#{host}\t#{name}\n" }.join)
+      form << "--vars=#{@dev}.vars"
+    end
+    with_span("pathb-ptx-emit --embed: #{File.basename(@src)}") do
+      group do
+        app_to(@copy)
+        run_cmd(ptx_emit, "--embed", *form, "#{@dev}.embed.ir", "#{@dev}.kernels", "#{@dev}.kernels.addr")
+      end
+    end
+    []
+  end
+
+  # The IR names of the unit's kernels (the embed's rule: the plain name, or a mangled one that starts with it)
+  def kernel_names(ir)
+    heads = ir.scan(/^\(function "(?:[^"\\]|\\.)*"/)
+    File.binwrite("#{@dev}.embed.ir", heads.map { |h| "#{h})\n" }.join)   # what the embed reads of it
+    names = heads.map { |h| h[/"(.*)"/m, 1] }
+    by_plain = names.group_by { |n| n =~ /\A_Z(\d+)/ ? $'[0, $1.to_i] : n }
+    @kernels.map do |k|
+      hits = ((by_plain[k] || []) + (names.include?(k) ? [k] : [])).uniq
+      exec_fail(3, "refused: kernel #{k}: #{hits.size} device functions match") unless hits.size == 1
+      hits[0]
+    end
+  end
+
+  # The device variables that the unit defines: [[host expression, IR name], ...]. A name is as the source has it at file
+  # scope, and mangled in a namespace: _ZN1n1vE, with components of the front end's own for an internal one.
+  def variables(ir)
+    return [] unless File.size?(vars_file)
+
+    by_path = {}
+    ir.scan(/^\(global "((?:[^"\\]|\\.)*)"([^\n]*)/) do |name, rest|
+      next if rest.include?(" (extern)")
+      parts = [name]
+      if name.start_with?("_ZN")
+        parts = []
+        s = name.delete_prefix("_ZN")
+        while (n = s[/\A\d+/])
+          parts << s[n.size, n.to_i]
+          s = s[(n.size + n.to_i)..].to_s
+        end
+        parts.reject! { |x| x.start_with?("_INTERNAL_") }
+        parts.map! { |x| x.start_with?("_GLOBAL__N_") ? "-" : x }
+      end
+      by_path[parts.join("::")] ||= name
+    end
+    File.readlines(vars_file, chomp: true).filter_map do |l|
+      host, path, name = l.split("\t", -1)
+      # (the front end drops a static one that no device code names)
+      found = by_path[path.empty? ? name : "#{path}::#{name}"] and [host, found]
+    end
+  end
+
+  # The variables that the unit's code names and another unit defines
+  def missing_variables(ir)
+    ir.scan(/^\(global "((?:[^"\\]|\\.)*)"[^\n]* \(extern\)/).flatten.select { |n| ir.include?("@\"#{n}\"") }
+  end
+
+  def image_ext = amd? ? "hsaco" : @ext
+
+  # The images of the module in the file IR, in @groups_dir with groups.txt, for the kernels NAMES and the variables VARS (IR
+  # names). KEY: its entry in the cache, or nil; RAW is stored there too. Returns false as emit_groups does.
+  def build_image(ir, names, vars, err: nil, any: false, key: nil, raw: nil)
+    entry = key && "#{@cache_dir}/cu-device/#{key}"
+    if entry && File.file?("#{entry}/groups/groups.txt")
+      FileUtils.rm_rf(@groups_dir)
+      FileUtils.cp_r("#{entry}/groups", @groups_dir)
+      cache_log("== #{@base}.cu device image\nkey #{key}\nhit")
+      return true
+    end
+    if names.empty?
+      File.open(ir, "ab") { |f| f.write(EMPTY_KERNEL) }
+      names = [NO_KERNEL]
+    end
+    roots = "#{@dev}.roots"
+    File.write(roots, names.map { |k| "#{k}\n" }.join)
+    ir_opt(ir, err: err, roots: roots)
+    opts = names.map { |k| "--kernel-ir=#{k}" } + vars.map { |v| "--var=#{v}" }
+    done = amd? ? amd_image(ir, names, opts, err: err, any: any) : emit_groups(ir, opts, err: err, any: any)
+    assemble_groups(err: any ? err : nil) if done && !amd?
+    if entry
+      cache_log("== #{@base}.cu device image\nkey #{key}\nmiss")
+      cache_put(entry, raw, done)
+    end
+    done
+  end
+
+  # Adds the unit's IR (RAW) and, with GROUPS, the images to a cache entry. Each part appears at once (a rename), so a partial
+  # copy is never a hit; a failure is a miss next time.
+  def cache_put(entry, raw, groups)
+    FileUtils.mkdir_p(entry)
+    tmp = "#{entry}/tmp.#{Process.pid}"
+    if raw && !File.exist?("#{entry}/raw")
+      File.binwrite(tmp, raw)
+      File.rename(tmp, "#{entry}/raw")
+    end
+    if groups && !File.exist?("#{entry}/groups")
+      FileUtils.cp_r(@groups_dir, tmp)
+      File.rename(tmp, "#{entry}/groups")
+    end
+  rescue SystemCallError
+    FileUtils.rm_rf(tmp) if tmp
+  end
+
+  # device_key's text for the device unit in @dev.cpp, and what else these stages depend on. WHAT: a unit or a link's module.
+  def image_key(what)
+    text = "#{device_key}\n#{what} #{lto? ? 1 : 0} #{File.exist?("#{@dev}.vars.key") ? File.read("#{@dev}.vars.key") : ""}\n"
+    if amd?
+      arch, clang = amd_tools
+      emit = "#{@root}/build/pathb-amdgpu-emit"
+      text << "amdgpu #{arch}\n#{File.file?(emit) ? sha_line(emit) : "missing\n"}#{Open3.capture2e(clang, "--version")[0]}"
+    end
+    Digest::SHA256.hexdigest(text)[0, 40]
+  end
+
+  def lto_payload_file = "#{@cu_keep.empty? ? @tmp : @cu_keep}/#{@base}.lto.cu.gz"
+
+  # Writes the section's content, gzip of
+  #   nfcxx-lto-cu 2 ID whole|link     (link: the unit has no image)
+  #   the settings, NAME=VALUE separated by \x1f
+  #   the IR names of the unit's kernels, separated by \x1f
+  #   those of its device variables
+  #   the device IR, before the passes
+  # and returns ID. The ID is made of what the unit is, its host code too, so a rebuild gives the same object.
+  def lto_payload(ir, whole, names, vars)
+    head = "#{lto_settings.map { |k, v| "#{k}=#{v}" }.join("\x1f")}\n#{names.join("\x1f")}\n#{vars.join("\x1f")}\n"
+    id = Digest::SHA256.hexdigest([File.binread(@copy), @defs.join("\x1f"), head, ir].join("\0"))[0, 24]
+    text = "nfcxx-lto-cu 2 #{id} #{whole ? "whole" : "link"}\n".b + head.b + ir
+    gz = Zlib::GzipWriter.new(StringIO.new(+"".b), Zlib::BEST_SPEED)   # (no name and no time: the same bytes every time)
+    gz.mtime = 1
+    gz.write(text)
+    File.binwrite(lto_payload_file, gz.finish.string)
+    id
+  end
+
+  public
+
+  # The link's part (scripts/pathb-lto-cuda.rb): the images of the merged module IR for the kernels NAMES and the variables
+  # VARS (IR names), in DIR. Returns [the image files, {kernel or variable => index}], or nil with why in ERR.
+  def link_images(ir, names, vars, dir, err)
+    setup
+    @dev = "#{dir}/device"
+    @groups_dir = "#{dir}/groups"
+    key = nil
+    if cache_dir_set?
+      FileUtils.cp(ir, "#{@dev}.cpp")   # what device_key reads
+      File.write("#{@dev}.kernels", names.map { |k| "#{k}\n" }.join)
+      File.write("#{@dev}.vars.key", vars.join(" "))
+      key = image_key("link")
+    end
+    return nil unless build_image(ir, names, vars, err: err, any: true, key: key)
+
+    images = []
+    index = {}
+    File.foreach("#{@groups_dir}/groups.txt") do |l|
+      file, *kernels = l.split
+      next unless file
+      kernels.each { |k| index[k] = images.size }
+      if vars.any? && !amd?
+        File.binread("#{@groups_dir}/#{file}").scan(/^\.visible \.(?:global|const) \.align \d+ \.b8 ([^\s\[]+)\[/) { |(v)| index[v] = images.size }
+      end
+      images << "#{@groups_dir}/#{file.delete_suffix(".ptx")}.#{image_ext}"
+    end
+    vars.each { |v| index[v] = 0 } if amd?
+    [images, index]
+  rescue CudaStop
+    nil
+  end
+
+  private
+
   # ---- the stages (text and execute)
 
   # cu_rewrite up to the device image: the host copy, then the device unit (its kernel list is the next phase's fact).
   def prep
+    host_copy
+    device_unit([])
+  end
+
+  def host_copy
     with_span("cuda-rewrite (host copy): #{@base}.cu") do
       group do
         run_cmd("mkdir", "-p", @dir) if @compile && !@exec
         out_to(@copy)
-        run_cmd(rewriter, *@incs, *@defs, *@obf, *@rw, @src)
+        run_cmd(rewriter, *@incs, *@defs, *@obf, *@rw, *(lto? ? ["--exports"] : []), @src)
       end
     end
+  end
+
+  # The device unit. ERR: a failure is not the end (the messages go to that file); returns whether it was written.
+  def device_unit(opts, err: nil)
+    st = 0
     with_span("cuda-rewrite (device unit): #{@base}.cu") do
-      group do
+      FileUtils.rm_f(vars_file) if @exec
+      st = group(soft: !err.nil?, err: err) do
         env1("NFCXX_SM", @sm)
         out_to("#{@dev}.cpp")
-        run_cmd(rewriter, *@incs, *@defs, *fast_math_defs, *@ver, *@obf, *@hs, "--device", "--kernels=#{@dev}.kernels", @src)
+        run_cmd(rewriter, *@incs, *@defs, *fast_math_defs, *@ver, *@obf, *@hs, "--device", *opts, "--kernels=#{@dev}.kernels", @src)
       end
     end
+    st == 0
+  end
+
+  # The device unit's IR, before the passes (ERR: as device_unit's). The block's work is in the stage's span.
+  def device_ir(err: nil)
+    st = 0
+    with_span("pathb-dump --ir (device front end): #{File.basename(@src)}") do
+      st = group(fail: front_end_message, fail_status: 2, soft: !err.nil?, err: err) do
+        out_to("#{@dev}.ir")
+        run_cmd(pathb_dump, "--cuda-device", *nsw_opts, *@defs, *fast_math_defs, *@ver, "--ir", "--freestanding", "#{@dev}.cpp")
+      end
+      yield if block_given?
+    end
+    st == 0
   end
 
   # The device image cache entry of this unit (--cache-dir with the key), or nil. A hit has the IR and the groups.
@@ -486,14 +787,14 @@ class CudaDevicePlan
     end
     cache_log("== #{@base}.cu device unit\nkey #{@cache_key}\nmiss") if cache_entry
 
-    with_span("pathb-dump --ir (device front end): #{File.basename(@src)}") do
-      group(fail: front_end_message, fail_status: 2) do
-        out_to("#{@dev}.ir")
-        run_cmd(pathb_dump, "--cuda-device", *nsw_opts, *@defs, *fast_math_defs, *@ver, "--ir", "--freestanding", "#{@dev}.cpp")
-      end
-      ir_opt("#{@dev}.ir")
-    end
-    kopts = @kernels.map { |k| "--kernel=#{k}" }
+    device_ir { ir_opt("#{@dev}.ir") }
+    emit_groups("#{@dev}.ir", @kernels.map { |k| "--kernel=#{k}" })
+  end
+
+  # The PTX modules of IR for the kernels KOPTS, in @groups_dir. ERR (-flto): a file for the messages. A unit that calls a
+  # function it does not define then returns false, for the link; any other refusal is the build's end, as without it.
+  # ANY: every refusal returns false.
+  def emit_groups(ir, kopts, err: nil, any: false)
     inl = []
     inl << "--inline=off" if env("NFCXX_INLINE_DEVICE", "1") == "0"
     inl << "--promote=off" if promote_slots == "0"
@@ -511,15 +812,21 @@ class CudaDevicePlan
     inl << "--check-vote=off" if check_vote == "0"
     inl << "--range-fold=off" if range_fold == "0"
     inl << "--nc=off" if read_only_cache == "0"
+    st = 0
     with_span(-> { "pathb-ptx-emit --emit: #{File.basename(@src)} (#{groups_on_disk.size} groups)" }) do
-      group do
+      st = group(soft: !err.nil?, err: err) do
+        if err
+          ensure_tool("#{@root}/tools/pathb-ptx-emit", ptx_emit)
+          run_cmd("rm", "-rf", @groups_dir)
+        end
         # the functions are compiled by NFCXX_EMIT_JOBS threads (default 4); the text does not depend on the count
         run_cmd(ptx_emit, "--emit", "--sm=#{@sm}", "--f2i=convert", "--int=gpu", *inl, "--jobs=#{env("NFCXX_EMIT_JOBS", default_jobs)}",
                 "--groups-dir=#{@groups_dir}",
                 "--max-const-bytes=#{env("NFCXX_CUDA_MAX_CONST_BYTES", "65536")}",
-                "--max-ptx-lines=#{env("NFCXX_CUDA_MAX_PTX_LINES", "1000000")}", *group_lines, *kopts, "#{@dev}.ir")
+                "--max-ptx-lines=#{env("NFCXX_CUDA_MAX_PTX_LINES", "1000000")}", *group_lines, *kopts, ir)
       end
     end
+    emitted?(st, err, any)
   end
 
   def front_end_message
@@ -532,22 +839,7 @@ class CudaDevicePlan
     return if amd?
 
     unless cache_hit?
-      if @ext == "cubin"
-        names = @exec ? busiest_first(groups_on_disk) : @groups
-        with_span("ptxas: #{File.basename(@src)}") do
-          # one plan: the runner runs the ptxas lines after JOBS N at a time (scripts/nfcxx-run.rb run_jobs), and reports a
-          # failure of any of them as 123 (the bash's xargs -P)
-          status = group(soft: true) do
-            emit_line("JOBS", [env("NFCXX_PTXAS_JOBS", default_jobs)])
-            names.each do |g|
-              # through scripts/ptxas-occupancy.rb (NFCXX_CUDA_OCCUPANCY=0: ptxas alone)
-              pre = occupancy == "1" ? [env("RUBY", "ruby"), "#{@root}/scripts/ptxas-occupancy.rb"] : []
-              run_cmd(*pre, @ptxas, "-arch=sm_#{@sm}", "#{@groups_dir}/#{g}", "-o", "#{@groups_dir}/#{g.sub(/\.ptx\z/, "")}.cubin")
-            end
-          end
-          raise CudaStop.new(status) unless status.zero?
-        end
-      end
+      assemble_groups
       cache_store if cache_entry
     end
     with_span("pathb-ptx-emit --embed: #{File.basename(@src)}") do
@@ -556,6 +848,26 @@ class CudaDevicePlan
         run_cmd(ptx_emit, "--embed", "--groups=#{@groups_dir}", "--ext=#{@ext}", "#{@dev}.ir", "#{@dev}.kernels",
                 "#{@dev}.kernels.addr")
       end
+    end
+  end
+
+  # the cubins of the groups (NFCXX_CUDA_JIT=0; the driver's JIT takes the PTX itself)
+  def assemble_groups(err: nil)
+    return unless @ext == "cubin"
+
+    names = @exec ? busiest_first(groups_on_disk) : @groups
+    with_span("ptxas: #{File.basename(@src)}") do
+      # one plan: the runner runs the ptxas lines after JOBS N at a time (scripts/nfcxx-run.rb run_jobs), and reports a
+      # failure of any of them as 123 (the bash's xargs -P)
+      status = group(soft: true, err: err) do
+        emit_line("JOBS", [env("NFCXX_PTXAS_JOBS", default_jobs)])
+        names.each do |g|
+          # through scripts/ptxas-occupancy.rb (NFCXX_CUDA_OCCUPANCY=0: ptxas alone)
+          pre = occupancy == "1" ? [env("RUBY", "ruby"), "#{@root}/scripts/ptxas-occupancy.rb"] : []
+          run_cmd(*pre, @ptxas, "-arch=sm_#{@sm}", "#{@groups_dir}/#{g}", "-o", "#{@groups_dir}/#{g.sub(/\.ptx\z/, "")}.cubin")
+        end
+      end
+      raise CudaStop.new(status) unless status.zero?
     end
   end
 
@@ -628,7 +940,7 @@ class CudaDevicePlan
   def struct_slots = @struct_slots || env("NFCXX_STRUCT_SLOTS", "1")
 
   # ir_opt_device: the IR passes on the device IR in place; NFCXX_KEEP_DEVICE_IR keeps copies before (.pre) and after (.post).
-  def ir_opt(ir)
+  def ir_opt(ir, err: nil, roots: "#{@dev}.kernels")
     v = @ir_opt || "inline,sroa"
     return if v.empty? || v == "off"
 
@@ -640,8 +952,8 @@ class CudaDevicePlan
     opts << "--runtime-unroll" unless runtime_unroll == "0"
     # the kernels are the roots: a function they do not reach is dropped before the passes spend their time on it (most of
     # an mmq instance's IR: the other types' template instances, which a folded dispatch table named)
-    opts << "--kernel-roots=#{@dev}.kernels"
-    group(fail: "nfcxx: the IR passes failed on #{ir} (--ir-opt=off turns them off)", fail_status: 2) do
+    opts << "--kernel-roots=#{roots}"
+    group(fail: "nfcxx: the IR passes failed on #{ir} (--ir-opt=off turns them off)", fail_status: 2, err: err) do
       out_to("#{ir}.opt")
       # pathb-ir-opt.rb with its scalar replacement on forked workers (NFCXX_IR_OPT_JOBS, default the processors up to 16)
       run_cmd(env("RUBY", "ruby"), "#{@root}/scripts/pathb-ir-opt-par.rb", *opts, ir)
@@ -672,6 +984,35 @@ class CudaDevicePlan
       app_to(@copy)
       run_cmd(ptx_emit, "--embed", "#{@dev}.hsaco", "#{@dev}.ir", "#{@dev}.kernels", "#{@dev}.kernels.addr")
     end
+  end
+
+  # The hsaco of IR (build_image), as the one group of @groups_dir. Returns false as emit_groups does.
+  def amd_image(ir, names, opts, err: nil, any: false)
+    arch, clang = amd_tools
+    amd_emit = "#{@root}/build/pathb-amdgpu-emit"
+    st = group(soft: true, err: err) do
+      ensure_tool("#{@root}/tools/pathb-amdgpu-emit", amd_emit)
+      run_cmd("rm", "-rf", @groups_dir)
+      run_cmd("mkdir", "-p", @groups_dir)
+      out_to("#{@groups_dir}/g0000.ll")
+      run_cmd(amd_emit, *opts, ir)
+      run_cmd(clang, "-target", "amdgcn-amd-amdhsa", "-mcpu=#{arch}", "-O2", "-nogpulib", "#{@groups_dir}/g0000.ll",
+              "-o", "#{@groups_dir}/g0000.hsaco")
+    end
+    File.write("#{@groups_dir}/groups.txt", "g0000.ptx #{names.join(" ")}\n") if st == 0
+    emitted?(st, err, any)
+  end
+
+  # ST: an emitter's status, its messages in the file ERR (see emit_groups)
+  def emitted?(st, err, any)
+    return true if st == 0
+
+    text = err ? File.read(err) : ""
+    unless any || (lto? && text.match?(/^refused: .*not a function of this module/))
+      $stderr.write(text)
+      raise CudaStop.new(st)
+    end
+    false
   end
 
   # the architecture and the clang of cu_amd_build (scripts/amdgpu-env.rb finds them; NFCXX_AMDGPU_ARCH and NFCXX_AMDGPU_CLANG

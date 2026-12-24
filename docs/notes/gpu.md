@@ -114,8 +114,8 @@ placeholders, and each device module is registered with the runtime.
   What it took:
   - A kernel in a namespace, or one that shares its name with another function, is `extern "C" __nfcxx_k_<ns>_<name>` in
     the device unit. An anonymous namespace is an inline one there.
-  - A `__constant__` or `__device__` variable that the host writes is a `.visible` symbol with a name of its unit; the
-    host copy registers it, so `cudaMemcpyToSymbol` finds it.
+  - A `__constant__` or `__device__` variable that the host writes is a `.visible` symbol, which `cudaMemcpyToSymbol`
+    finds (`docs/notes/cuda-lto.md`, "Device variables").
   - Kernel template arguments that need the compiler (a `decltype`, a constant's member) take the two-pass route: the
     host object's symbols name the instances. The host copy has no kernel or device-only bodies, as nvcc's has none.
   - The front end prints every inline asm of a device unit as `ptx-asm`, and a bit-field access as shifts and masks
@@ -573,6 +573,8 @@ search does not cover the weak outcomes the paper's model admits. The paper's or
 Not done: scalar returns still use `.func (.reg .bNN %rv)` where nvcc uses `.param func_retval0`, so calls across nvcc-compiled
 PTX do not match at the ABI level (struct returns follow nvcc). The emitter still refuses the constructs named above (exit 3),
 and the interpreter has no floating point. Plain `<<<>>>` launches are parsed by EDG (`--cuda`; see "Launch path").
+
+Device code that spans several `.cu` files (`-flto`): `docs/notes/cuda-lto.md`.
 
 ## Kernel name obfuscation
 
