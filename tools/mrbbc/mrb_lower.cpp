@@ -875,6 +875,18 @@ struct SpecFarg {
   std::string src_d, src_flag;
 };
 
+// The register numbers of a function: the lowering's own from kFirstReg, a rescue region's record at kErrRegs plus its first pc,
+// and the text passes' from 95000 and 96000. A function of the largest programs has more registers than fit between them, so each
+// goes on in a range of its own.
+constexpr int kErrRegs = 80000, kLateRegs = 1000000;
+inline std::string err_reg(unsigned begin) {
+  return "%" + std::to_string((begin < 15000 ? kErrRegs : 2000000) + static_cast<int>(begin));
+}
+inline long reg_after(long &reg, long limit, long late) {
+  if (reg == limit) reg = late;
+  return reg++;
+}
+
 struct Ctx {
   std::function<std::string(std::size_t)> target;  // the label a jump to a pc uses at the current instruction (its region exits)
   Shared &sh;
@@ -998,9 +1010,13 @@ struct Ctx {
   }
 
   void add_slot(const std::string &name, std::size_t bytes) { slots.emplace_back(name, bytes); }
-  std::string fresh() { return "%" + std::to_string(next++); }
+  std::string fresh() { return "%" + std::to_string(number()); }
+  int number() {
+    if (next == kErrRegs) next = kLateRegs;
+    return next++;
+  }
   // a name unique in the function, for the slots of a call that is lowered more than once (the candidates of a dynamic name)
-  std::string uniq() { return "u" + std::to_string(next++); }
+  std::string uniq() { return "u" + std::to_string(number()); }
   void line(const std::string &s) { body << "  " << s << "\n"; }
 
   // The address of R(i): the frame's slot i, defined by the prologue as the register kFirstReg + i (the emitter names
@@ -5456,7 +5472,7 @@ const std::set<std::string> &implicit_call_names() {
       "initialize", "initialize_copy", "initialize_clone", "initialize_dup", "to_s", "inspect", "==", "!=", "!", "equal?",
       "hash", "eql?", "<=>", "===", "=~", "each", "each_pair", "call", "coerce", "method_missing", "respond_to_missing?",
       "respond_to?", "inherited", "included", "extended", "prepended", "append_features", "prepend_features", "extend_object", "method_added",
-      "singleton_method_added", "const_missing", "to_str", "to_ary", "to_a", "to_proc", "to_hash", "to_h", "to_int", "to_i", "to_f", "to_r", "to_c",
+      "singleton_method_added", "const_added", "const_missing", "to_str", "to_ary", "to_a", "to_proc", "to_hash", "to_h", "to_int", "to_i", "to_f", "to_r", "to_c",
       "to_sym", "succ", "size", "length", "begin", "end", "first", "last", "exclude_end?", "exception", "message",
       "backtrace", "full_message", "detailed_message", "cause", "new", "allocate", "dup", "clone", "freeze", "frozen?",
       "class", "nil?", "[]", "[]=", "+", "-", "*", "/", "%", "**", "-@", "+@", "~", "<<", ">>", "&", "|", "^", "<", ">",
@@ -6184,7 +6200,7 @@ void dyn_attr_ids(Shared &sh) {
                         std::to_string(sh.dyn_writer) + ") @\"mrbbc_dyn_shadow\"))\n");
 }
 
-// A program that defines method_added, singleton_method_added or inherited: the runtime runs the hook after each definition, from the
+// A program that defines method_added, singleton_method_added, inherited or const_added: the runtime runs the hook after each definition, from the
 // first one (mrbbc_def_hooks, mrbbc_inherit_hooks).
 void definition_hooks(Shared &sh) {
   std::string &text = sh.functions;
@@ -6194,6 +6210,8 @@ void definition_hooks(Shared &sh) {
   while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
   if (sh.def_hooks()) text.insert(body, "  (eval (call void &\"mrbbc_def_hooks\"))\n");
   if (sh.defined.count("inherited") != 0) text.insert(body, "  (eval (call void &\"mrbbc_inherit_hooks\"))\n");
+  if (sh.defined.count("const_added") != 0) text.insert(body, "  (eval (call void &\"mrbbc_const_hooks\"))\n");
+  if (sh.defined.count("__super__subclasses") != 0) text.insert(body, "  (eval (call void &\"mrbbc_alias_supers\"))\n");
 }
 
 // The nearest instruction before the call insns[idx] that sets R[reg] (literal_name's search), or null.
@@ -6515,7 +6533,7 @@ void number_sym_ids(Shared &sh) {
         "+", "-", "*", "/", "<", "<=", ">", ">=", "==", "===", "!=", "**", "%", "&", "|", "^", "<=>", ">>", "<<",
         "[]", "[]=", "each", "succ", "to_s", "to_i", "to_f", "to_a", "to_h", "to_sym", "hash", "eql?",
         "initialize", "initialize_copy", "method_missing", "respond_to_missing?", "const_missing",
-        "included", "extended", "prepended", "prepend_features", "method_added", "singleton_method_added", "inherited",
+        "included", "extended", "prepended", "prepend_features", "method_added", "singleton_method_added", "inherited", "const_added",
         "puts", "print", "write", "result"};
     for (const char *op : kProtocolNames) {
       if (sh.sym_ids.count(op) != 0) {
@@ -6842,7 +6860,7 @@ static std::string pack_method_calls(const std::string &text) {
           if (op[0] == '%' && line.find("(let " + op + " ") != std::string::npos)
             throw std::runtime_error("malformed: a method call's count is defined on its own line: " + line);
         }
-        const std::string r1 = "%" + std::to_string(reg++), r2 = "%" + std::to_string(reg++);
+        const std::string r1 = "%" + std::to_string(reg_after(reg, 96000, 3000000)), r2 = "%" + std::to_string(reg_after(reg, 96000, 3000000));
         pre += "  (let " + r1 + " long (wshl long " + argc + " (const int 2)))\n  (let " + r2 + " long (or long " + r1 + " " + kw + "))\n";
         packed = r2;
       }
@@ -6907,12 +6925,12 @@ static std::string fold_direct_unwind(const std::string &text) {
     std::string &chk = lines[i + 1];
     const std::size_t p_end = chk.find(" bool ");
     const std::string p = chk.substr(7, p_end - 7);
-    const std::string t = "%" + std::to_string(reg++);
+    const std::string t = "%" + std::to_string(reg_after(reg, 100000, 4000000));
     if (alone) {
       out += "  (let " + t + " int " + called + ")\n";
       chk = "  (let " + p + " bool (ne int " + t + " (const int 0)))";
     } else {
-      const std::string r = "%" + std::to_string(reg++);
+      const std::string r = "%" + std::to_string(reg_after(reg, 100000, 4000000));
       out += "  (let " + r + " int (const int 0))\n";
       out += l.substr(0, at) + "(let " + t + " int " + called + ") (set " + r + " " + t + ")" + l.substr(end + 1) + "\n";
       chk = "  (let " + p + " bool (ne int " + r + " (const int 0)))";

@@ -167,6 +167,17 @@ static VALUE cx_ensure(VALUE self, VALUE arg) {
   rb_gc_register_address(&cx_ensure_log);
   return rb_ensure(cx_body, arg, cx_ensurer, rb_str_new_cstr("ensured"));
 }
+/* a block's break or return passes an rb_protect (a method is called before rb_jump_tag passes it on) and an rb_ensure */
+static VALUE cx_yielder(VALUE arg) { return rb_yield(arg); }
+static VALUE cx_protect_yield(VALUE self, VALUE arg) {
+  int state = 0;
+  VALUE r = rb_protect(cx_yielder, arg, &state);
+  rb_funcall(arg, rb_intern("<<"), 1, INT2FIX(state != 0));
+  if (state) rb_jump_tag(state);
+  return r;
+}
+static VALUE cx_yield_ensurer(VALUE arg) { return rb_funcall(arg, rb_intern("<<"), 1, INT2FIX(9)); }
+static VALUE cx_ensure_yield(VALUE self, VALUE arg) { return rb_ensure(cx_yielder, arg, cx_yield_ensurer, arg); }
 static VALUE cx_ensure_log_get(VALUE self) { return cx_ensure_log; }
 
 /* ---- a class with typed data, an allocator and a mark function ---- */
@@ -351,6 +362,8 @@ void Init_cxtest(void) {
   rb_define_module_function(mCx, "protect", cx_protect, 1);
   rb_define_module_function(mCx, "rescue", cx_rescue, 1);
   rb_define_module_function(mCx, "ensure", cx_ensure, 1);
+  rb_define_module_function(mCx, "protect_yield", cx_protect_yield, 1);
+  rb_define_module_function(mCx, "ensure_yield", cx_ensure_yield, 1);
   rb_define_module_function(mCx, "ensure_log", cx_ensure_log_get, 0);
   rb_define_module_function(mCx, "keep", cx_keep, 1);
   rb_define_module_function(mCx, "kept", cx_kept, 0);

@@ -145,7 +145,9 @@ def generate(units)
       # a named class is a constant the lowering sees (its defs are the program's own); an anonymous one is the argument
       # (as does a class with a private constant in its path, which no other code may name)
       recv = anon || u['private'] ? 'k' : u['class']
-      out << "  MRBBC_EVAL_UNITS[#{key.inspect}] = lambda { |k|\n    #{recv}.#{singleton ? 'instance_eval' : 'class_eval'} {\n" \
+      # (sclass: a class_eval of the class's singleton class, which is self there: `class << self` in it is one more level up)
+      how = u['sclass'] ? 'singleton_class.class_eval' : singleton ? 'instance_eval' : 'class_eval'
+      out << "  MRBBC_EVAL_UNITS[#{key.inspect}] = lambda { |k|\n    #{recv}.#{how} {\n" \
              "#{without_caller_locals(u['body'] || u['code'])}\n    }\n  }\n"
     end
     out << "end\n"
@@ -356,6 +358,7 @@ def from_manifest(manifest)
 
       unit = { 'kind' => kind, 'class' => name, 'anon' => name ? 0 : nil, 'code' => part, 'body' => scope.rewrite(part, name, file, c.fetch('line')) }
       parts = name.to_s.split('::')
+      unit['sclass'] = true if name && kind == 'instance_eval'
       unit['private'] = true if parts.each_index.any? { |i| private_names[parts[i]] || private_paths[parts[0..i].join('::')] }
       unit
     rescue ConstantScope::Unsupported => e

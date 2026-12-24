@@ -1,1 +1,14 @@
 - mrbbc: `Kernel.raise` and the other Kernel functions called on Kernel reach Kernel's, also in a class that defines the name; `Array#grep_v`, `chunk`, `chunk_while` and `slice_when` no longer recurse without end; a blockless `reject` or `select` can end a `rescue` region; `const_defined?` takes a path, `method_defined?(:each)` is false for a class without it, `nil <=> nil` is 0, and `min`, `max`, `sort` and `sort_by` work on such values and with a block. A `def` in a block that `instance_exec` runs is the object's own method; keywords kept by `ruby2_keywords` reach `initialize` and `method_missing` through a splat; a class answers `respond_to?` and `call` by its own `respond_to_missing?` and `method_missing`; `Regexp::MULTILINE` and `Float`'s constants are found from inside their class; `index` without a block, `Dir.each_child` and `Dir.foreach` work; and a required file with no statement loads.
+- mrbbc: an open File reads by name what it reads directly (`gets(chomp:)`, `readlines(chomp:)`, `read(n)`, the modes `r:utf-8` and
+  `r:bom|utf-8`); methods of modules included into a program's subclass of String, Hash or Array run under a builtin's name;
+  `binding` (its `receiver`; the `local_variable_*` methods raise NotImplementedError); `Regexp.union` and `Regexp.escape` of a Symbol;
+  `nil.to_f`; `subclasses` of a singleton class; `BasicSocket.for_fd` and `IO#wait` with events; `super` in a class method
+  reaches the instance methods of Class and Module; a `require_relative` of a computed name.
+- `mrbbc_lower`: functions that need more registers than the ranges they were given no longer reuse them.
+- The CRuby extension layer: a `break` or `return` of a block passes `rb_protect` and `rb_ensure` with its value (psych's `parse` returned
+  nothing), `rb_io_wait` returns the events that are ready, and an extension can be required by its path.
+- `scripts/discourse-world-sources.rb --waiting` lists the application's files that the recorded boot did not load (`lib/` and the plugins'
+  `lib/`) as well, so that a request can autoload them; a gem's file whose own load failed is a missing feature.
+- mrbbc's closed world: a `super` in a method called through an alias of a subclass goes on after the class that has the method, as in
+  CRuby (it found the same method again). `scripts/mrbbc-eval-units.rb` runs a string that was evaluated in a singleton class with that
+  class as `self`.

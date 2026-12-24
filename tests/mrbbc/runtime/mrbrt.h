@@ -531,6 +531,7 @@ void mrbbc_main_object(MV *dst);
 /* a global of the program ($name, unset globals read as nil); mrbbc_getglobal also reads $stdin, $stdout, $stderr, $0 */
 void mrbbc_setglobal(const char *name, const MV *val);
 void mrbbc_setiv(const MV *self, const char *name, const MV *v);
+void mrbbc_setiv_hidden(const MV *self, const char *name, const MV *v);
 /* The same at a site of the lowered code with an inline cache, ic: a zeroed static cell of MRBBC_IVAR_IC_BYTES the site
  * owns (it holds the ivar list and the node the last lookup found there, while no collection has run since). name is the
  * site's own name string. */
@@ -1160,6 +1161,10 @@ int mrbbc_respond_to_u(MV *dst, const MV *recv, const MV *name, const MV *all, l
 /* include (which 0) and extend (which 1) of the program modules argv[1..argc] on recv (argv[0]); dst = recv. */
 /* the hooks method_added, singleton_method_added and inherited (mrbrt.c, "the hooks of a definition") */
 void mrbbc_def_hooks(void);
+void mrbbc_const_hooks(void);
+/* a super in an aliased method starts from the class that defines the method, as in CRuby, and not from the alias's, as in mruby */
+void mrbbc_alias_supers(void);
+void mrbbc_const_added(void);
 void mrbbc_inherit_hooks(void);
 void mrbbc_inherited(const MV *cls);
 void mrbbc_include(MV *dst, const MV *recv, const MV *argv, long argc, int which);

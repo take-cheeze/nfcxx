@@ -69,6 +69,19 @@ show('ensure ok') { Cx.ensure(nil) }
 show('ensure log') { Cx.ensure_log }
 show('ensure fail') { Cx.ensure(7) }
 show('ensure log 2') { Cx.ensure_log }
+def leave_protect(log)
+  Cx.protect_yield(log) { |l| return [:returned, l.size] }
+  :not_left
+end
+def leave_ensure(log)
+  Cx.ensure_yield(log) { |l| return [:returned, l.size] }
+  :not_left
+end
+show('protect yield') { log = []; [Cx.protect_yield(log) { 1 }, log] }
+show('protect return') { log = [5]; [leave_protect(log), log] }
+show('protect break') { log = []; [Cx.protect_yield(log) { break :broken }, log] }
+show('ensure return') { log = [5]; [leave_ensure(log), log] }
+show('ensure break') { log = []; [Cx.ensure_yield(log) { break :broken }, log] }
 
 c = Cx::Counter.new(5, 'hits')
 c.incr

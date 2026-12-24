@@ -219,7 +219,7 @@ static cx_data *cx_data_ensure(VALUE obj) {
   MV m = mv(made), box, o = mv(obj), nil;
   mrbbc_getiv(&box, &m, cx_data_ivar);
   if (mrbbc_tag(&box) != MRBBC_FOREIGN) return NULL;
-  mrbbc_setiv(&o, cx_data_ivar, &box);
+  mrbbc_setiv_hidden(&o, cx_data_ivar, &box); /* (pg freezes its default type map before it first reads the data) */
   mrbbc_set_nil(&nil);
   mrbbc_setiv(&m, cx_data_ivar, &nil);
   return cx_data_of(obj);
@@ -364,6 +364,16 @@ static void cx_roots_mark(void *p) {
 static VALUE cx_errinfo = Qnil;  /* $! as rb_protect and rb_rescue leave it (rb_errinfo) */
 static MrbbcCallError cx_jump_error;  /* the error rb_protect caught, for rb_jump_tag */
 static VALUE cx_jump_exc = Qnil;
+/* a pending break, next or return that ended a protected body: mrbbc_protect gives back the unwind that was pending before
+ * it, and C code calls Ruby (rb_ensure's function) before it passes the exit on, so it is held aside until then */
+typedef struct cx_exit { long kind; VALUE value; MV *home; } cx_exit;
+static cx_exit cx_jump_exit = {0, Qnil, NULL}; /* rb_protect's, for rb_jump_tag */
+static void cx_resume_exit(const cx_exit *e) __attribute__((noreturn));
+static void cx_resume_exit(const cx_exit *e) {
+  MV value = mv(e->value), *home = e->home;
+  mrbbc_unwind_release(e->kind, &value, &home);
+  cx_unwind();
+}
 static int cx_ready;
 
 void rb_cx_init(void) {
@@ -374,6 +384,7 @@ void rb_cx_init(void) {
   mrbbc_gc_register(&roots);
   rb_gc_register_address(&cx_errinfo);
   rb_gc_register_address(&cx_jump_exc);
+  rb_gc_register_address(&cx_jump_exit.value);
 #define CXC(var, name) var = cx_const_or_nil(name)
   CXC(rb_cObject, "Object"); CXC(rb_cBasicObject, "BasicObject"); CXC(rb_cModule, "Module"); CXC(rb_cClass, "Class");
   CXC(rb_cString, "String"); CXC(rb_cArray, "Array"); CXC(rb_cHash, "Hash"); CXC(rb_cInteger, "Integer");
@@ -1888,7 +1899,8 @@ VALUE rb_mod_ancestors(VALUE mod) { return rb_funcall(mod, rb_intern("ancestors"
 VALUE rb_obj_method(VALUE obj, VALUE mid) { return rb_funcall(obj, rb_intern("method"), 1, mid); }
 void rb_gc_adjust_memory_usage(ssize_t diff) { (void)diff; }
 int rb_locale_encindex(void) { return rb_utf8_encindex(); }
-/* IO#wait on the descriptor: the events that are ready, or false when the timeout (nil: none) passes first */
+/* IO#wait on the descriptor: the events that are ready, or false when the timeout (nil: none) passes first (an error or a hangup makes
+ * those asked for ready: the read or the write reports it) */
 VALUE rb_io_wait(VALUE io, VALUE events, VALUE timeout) {
   int wanted = NUM2INT(events), ms = -1, n;
   struct pollfd p = {rb_io_descriptor(io), 0, 0};
@@ -1899,7 +1911,13 @@ VALUE rb_io_wait(VALUE io, VALUE events, VALUE timeout) {
   do n = poll(&p, 1, ms);
   while (n < 0 && errno == EINTR);
   if (n < 0) rb_raise(rb_eIOError, "poll: %s", strerror(errno));
-  return n == 0 ? Qfalse : events;
+  if (n == 0) return Qfalse;
+  n = 0;
+  if (p.revents & POLLIN) n |= RUBY_IO_READABLE;
+  if (p.revents & POLLPRI) n |= RUBY_IO_PRIORITY;
+  if (p.revents & POLLOUT) n |= RUBY_IO_WRITABLE;
+  if (p.revents & ~(POLLIN | POLLPRI | POLLOUT)) n |= wanted;
+  return INT2NUM(n & wanted);
 }
 VALUE rb_current_receiver(void) {
   cx_frame *f = cx_top();
@@ -2454,6 +2472,7 @@ typedef struct cx_job {
   VALUE (*fn)(VALUE);
   VALUE arg, ret;
   int unwound;
+  cx_exit exit;
 } cx_job;
 static void cx_job_body(void *p) {
   cx_job *j = p;
@@ -2463,7 +2482,11 @@ static void cx_job_body(void *p) {
   if (setjmp(jb) == 0) {
     j->ret = j->fn(j->arg);
   } else {
+    MV value;
+    mrbbc_set_nil(&value);
     j->unwound = 1;
+    mrbbc_unwind_hold(&j->exit.kind, &value, &j->exit.home);
+    j->exit.value = val(value);
     j->ret = Qnil;
   }
   cx_jump_n = jdepth;
@@ -2484,12 +2507,13 @@ static VALUE cx_error_object(MrbbcCallError *err) {
   return val(e);
 }
 VALUE rb_protect(VALUE (*func)(VALUE), VALUE arg, int *state) {
-  cx_job j = {func, arg, Qnil, 0};
+  cx_job j = {func, arg, Qnil, 0, {0, Qnil, NULL}};
   MrbbcCallError err;
   int ok = cx_run_protected(&j, &err);
   if (ok) {
     if (state) *state = j.unwound ? TAG_THROW : 0;
-    if (j.unwound && state == NULL) cx_unwind();
+    if (j.unwound && state == NULL) cx_resume_exit(&j.exit);
+    if (j.unwound) cx_jump_exit = j.exit;
     return j.ret;
   }
   cx_errinfo = cx_jump_exc = cx_error_object(&err);
@@ -2498,7 +2522,7 @@ VALUE rb_protect(VALUE (*func)(VALUE), VALUE arg, int *state) {
   return Qnil;
 }
 void rb_jump_tag(int state) {
-  if (state == TAG_THROW) cx_unwind();
+  if (state == TAG_THROW) cx_resume_exit(&cx_jump_exit);
   MrbbcCallError err = cx_jump_error;
   err.exception = mv(cx_jump_exc);
   mrbbc_reraise(&err);
@@ -2506,7 +2530,7 @@ void rb_jump_tag(int state) {
 VALUE rb_errinfo(void) { return cx_errinfo; }
 void rb_set_errinfo(VALUE err) { cx_errinfo = err; }
 VALUE rb_ensure(VALUE (*b_proc)(VALUE), VALUE data1, VALUE (*e_proc)(VALUE), VALUE data2) {
-  cx_job j = {b_proc, data1, Qnil, 0};
+  cx_job j = {b_proc, data1, Qnil, 0, {0, Qnil, NULL}};
   MrbbcCallError err;
   int ok = cx_run_protected(&j, &err);
   volatile VALUE keep = val(err.exception);
@@ -2515,16 +2539,16 @@ VALUE rb_ensure(VALUE (*b_proc)(VALUE), VALUE data1, VALUE (*e_proc)(VALUE), VAL
     err.exception = mv(keep);
     mrbbc_reraise(&err);
   }
-  if (j.unwound) cx_unwind();
+  if (j.unwound) cx_resume_exit(&j.exit);
   return j.ret;
 }
 static VALUE cx_rescue(VALUE (*b_proc)(VALUE), VALUE data1, VALUE (*r_proc)(VALUE, VALUE), VALUE data2,
                        const VALUE *classes, int nclasses) {
-  cx_job j = {b_proc, data1, Qnil, 0};
+  cx_job j = {b_proc, data1, Qnil, 0, {0, Qnil, NULL}};
   MrbbcCallError err;
   int ok = cx_run_protected(&j, &err);
   if (ok) {
-    if (j.unwound) cx_unwind();
+    if (j.unwound) cx_resume_exit(&j.exit);
     return j.ret;
   }
   volatile VALUE exc = cx_error_object(&err);

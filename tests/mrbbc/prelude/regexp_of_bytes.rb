@@ -8,3 +8,5 @@ A = /[\x01-\x7F]/n
 TC = Regexp.union(A, T3)
 TX = /#{Regexp.union TC, T1}+/n
 p "ab\xE0\xA0\x80".b[TX].bytesize
+def escaped(x) = Regexp.escape(x)
+p escaped(:en), escaped(:"a.b"), escaped("a+b"), Regexp.quote(:"x*")

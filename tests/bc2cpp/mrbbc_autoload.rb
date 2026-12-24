@@ -20,14 +20,15 @@ raise "reference: #{err}" unless st.success?
 checks = 0
 Dir.mktmpdir('mrbbc-autoload') do |tmp|
   libs = Dir.glob('lib/**/*.rb', base: dir).sort
+  unloaded = ['lib/plain.rb'] # a file that the recorded boot did not load: it is found below the load path (later_paths)
   # what scripts/world-discover.rb records of a run (init/setup.rb is `load`ed: a script, and no feature)
   manifest = {
     'ruby' => { 'version' => RUBY_VERSION }, 'root' => dir, 'entry' => '$WORLD/main.rb', 'recorder_compilations' => [],
     'compilations' => [{ 'kind' => 'file', 'path' => '$WORLD/boot.rb', 'caller' => '$WORLD/main.rb', 'line' => 5,
                          'within' => { 'path' => '$WORLD/main.rb', 'lines' => [5] } }],
     'owner_ancestors' => [], 'final_load_path' => ['$WORLD/lib'],
-    'scripts' => ['main.rb', 'boot.rb', *libs, 'init/setup.rb'].map { |f| { 'path' => "$WORLD/#{f}" } },
-    'loaded_features' => ['boot.rb', *libs].map { |f| { 'path' => "$WORLD/#{f}", 'kind' => 'ruby' } }
+    'scripts' => ['main.rb', 'boot.rb', *(libs - unloaded), 'init/setup.rb'].map { |f| { 'path' => "$WORLD/#{f}" } },
+    'loaded_features' => ['boot.rb', *(libs - unloaded)].map { |f| { 'path' => "$WORLD/#{f}", 'kind' => 'ruby' } }
   }
   path = File.join(tmp, 'manifest.json')
   File.write(path, JSON.generate(manifest))

@@ -90,4 +90,21 @@ class Outer
   autoload :Relative, "named/relative"
 end
 p Outer::Relative.new.class
+
+# by a path that the program computes from its own file's
+%w[one].each { |name| p require_relative("lib/adapters/#{name}"), Adapters.const_get(name.capitalize).new.name }
+
+# an explicit namespace: Module#const_added sets the autoloads of what is in it before its body reads them (Zeitwerk)
+module Namespaces
+  WAITING = {}
+  def const_added(name)
+    child, path = WAITING.delete(name)
+    const_get(name, false).autoload(child, File.expand_path(path, __dir__)) if child
+    super
+  end
+  Module.prepend(self)
+end
+Object.autoload(:Chamber, lib("chamber.rb"))
+Namespaces::WAITING[:Chamber] = [:Seat, "lib/chamber/seat.rb"] # (the autoload was a const_added too)
+p Chamber.new.seats
 puts LOG

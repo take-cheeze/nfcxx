@@ -36,14 +36,22 @@ CX_FEATURE_MAP
 static struct cx_feature cx_features[] = {CX_FEATURES CX_FEATURE_MAP {NULL, NULL, 0}};
 #undef X
 #undef XA
+/* whether the path of a require_relative, below a gem's lib, is the feature's: it says .so, or the feature's name has a directory of its own
+ * (landlock/native.rb's `require_relative "landlock"`; lib/openssl alone may be openssl.rb) */
+static int cx_feature_path(const char *data, size_t size, const char *name, int so) {
+  const size_t n = strlen(name);
+  return size > n + 5 && data[0] == '/' && memcmp(data + size - n, name, n) == 0 && memcmp(data + size - n - 5, "/lib/", 5) == 0 &&
+         (so || strchr(name, '/') != NULL);
+}
 /* Kernel#require through the runtime's host hook: a feature in the table is loaded once (true), then false, as CRuby's */
 static int cx_require(MV *dst, const MV *feature) {
   const char *data;
   long size;
+  int so = 0;
   if (!mrbbc_str_view(feature, &data, &size)) return 0;
-  if (size > 3 && memcmp(data + size - 3, ".so", 3) == 0) size -= 3; /* require 'bigdecimal.so' is the feature bigdecimal */
+  if (size > 3 && memcmp(data + size - 3, ".so", 3) == 0) so = 1, size -= 3; /* require 'bigdecimal.so' is the feature bigdecimal */
   for (struct cx_feature *f = cx_features; f->name; f++) {
-    if (strlen(f->name) == (size_t)size && memcmp(f->name, data, size) == 0) {
+    if ((strlen(f->name) == (size_t)size && memcmp(f->name, data, size) == 0) || cx_feature_path(data, (size_t)size, f->name, so)) {
       if (!f->loaded) {
         static int started;
         if (!started) { started = 1; rb_cx_init(); }

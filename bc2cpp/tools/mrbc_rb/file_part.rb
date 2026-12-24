@@ -16,12 +16,12 @@ module MrbcRb
     module_function
 
     # The text of a file whose require_relative names the whole path, as require does: the lambda's file is not the caller's place
-    def absolute_requires(source, dir)
+    def absolute_requires(source, dir, name = 'require')
       edits = []
       find = lambda do |node|
         if node.is_a?(Prism::CallNode) && node.name == :require_relative && node.receiver.nil? && node.arguments
           at = node.arguments.location
-          edits << [node.message_loc.start_offset, node.message_loc.end_offset, 'require']
+          edits << [node.message_loc.start_offset, node.message_loc.end_offset, name]
           edits << [at.start_offset, at.start_offset, 'File.expand_path('] << [at.end_offset, at.end_offset, ", #{dir.dump})"]
         end
         node.compact_child_nodes.each(&find)
@@ -57,6 +57,14 @@ module MrbcRb
     # the program there).
     def read_all(inputs)
       sources = inputs.map { |input| read(input) }
+      # a require_relative of a file that waits finds it by its whole path (in a file that runs, a path that the program computes)
+      if inputs.any? { |input| input.end_with?('#D') }
+        sources.zip(inputs).each do |pair, input|
+          next if input.end_with?('#D') || !pair[0].b.include?('require_relative')
+
+          pair[0] = absolute_requires(pair[0], File.dirname(File.expand_path(pair[1])), 'require_relative')
+        end
+      end
       sources[0...-1].zip(inputs).each { |pair, input| pair[0] = leave_file(without_data(pair[0]), input) }
       sources
     end

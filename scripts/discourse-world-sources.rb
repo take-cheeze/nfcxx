@@ -27,12 +27,33 @@ module DiscourseWorldSources
   # The source that tells the program's require which features the boot could not load (MRBBC_MISSING_FEATURES: LoadError, as
   # concurrent-ruby's optional C extension has), or nil when the manifest records none. The Ruby's version in a name is any version.
   def self.missing_source(data)
-    missing = data.fetch('missing_features', [])
+    missing = data.fetch('missing_features', []) + failed_features(data)
     return if missing.empty?
 
     version = data.fetch('ruby').fetch('version')[/\A\d+\.\d+/]
     names = missing.map { |name| name.gsub("/#{version}/", '/*/') }.uniq.sort
     "# frozen_string_literal: true\nMRBBC_MISSING_FEATURES = #{names.inspect}.freeze\n"
+  end
+
+  # The names of a gem's files that ran and are no features, as their own load raised: rss/xmlparser.rb, whose require of "xmlparser"
+  # fails. A program that asks for one gets the LoadError it expects.
+  def self.failed_features(data)
+    known = data.fetch('loaded_features', []).to_h { |f| [f.fetch('path'), true] }
+    data.fetch('compilations', []).filter_map do |c|
+      c['path'][%r{\A\$GEM/[^/]+/lib/(.+)\.rb\z}, 1] if c['kind'] == 'file' && !known[c['path']]
+    end.uniq
+  end
+
+  # Directories of the load path's that hold no code of a running site: rake tasks, generators, and what needs a test framework
+  NOT_SERVED = %w[tasks generators templates spec test turbo_tests autospec discourse_dev].freeze
+
+  # The application's files that the boot did not load and a request may (Zeitwerk's autoload of lib/, a require below the load path)
+  def self.later_paths(data)
+    root = data.fetch('root')
+    known = [*data.fetch('scripts'), *data.fetch('loaded_features')].to_h { |f| [f.fetch('path'), true] }
+    data.fetch('final_load_path', []).select { |dir| dir.start_with?('$WORLD/') }.flat_map do |dir|
+      Dir.glob('**/*.rb', base: dir.sub('$WORLD', root)).sort.reject { |f| f.delete_suffix('.rb').split('/').intersect?(NOT_SERVED) }.map { |f| "#{dir}/#{f}" }
+    end.uniq.reject { |path| known[path] }
   end
 
   # The visibility of the defs after it, which a class body reopened for a later part would not have
@@ -301,6 +322,9 @@ module DiscourseWorldSources
     waits = waiting ? waiting_paths(data) : {}
     # the initializers and routes, which Rails loads by path
     features += waits.keys.select { |p| p.start_with?('$WORLD/') && features.none? { |f| f['path'] == p } }.map { |p| { 'path' => p, 'kind' => 'ruby' } } if waiting
+    later = waiting ? later_paths(data) : []
+    later.each { |path| waits[path] = true }
+    features += later.map { |path| { 'path' => path, 'kind' => 'ruby' } }
     features << { 'path' => data.fetch('entry'), 'kind' => 'ruby' } if waiting
     features.each_with_index do |feature, index|
       path = feature.fetch('path')

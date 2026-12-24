@@ -34,10 +34,28 @@ class Encoding
   def dummy? = %w[UTF-16 UTF-32 UTF-7 ISO-2022-JP ISO-2022-JP-2 ISO-2022-JP-KDDI CP50220 CP50221 IBM037].include?(to_s)
 end
 
-# A binding has no variables to read here: it is only a value to pass on, as ERB#result passes TOPLEVEL_BINDING to eval, whose compiled
-# strings depend on no binding (eval_unit_scope.rb). Its own methods (local_variable_get, receiver) are NoMethodErrors.
-class Binding; end
-TOPLEVEL_BINDING = Binding.allocate unless defined?(TOPLEVEL_BINDING)
+# A binding has no variables to read here (compiled code keeps no names of its locals): it knows its receiver, and is a value to pass on, as
+# ERB#result passes TOPLEVEL_BINDING to eval, whose compiled strings depend on no binding (eval_unit_scope.rb).
+class Binding
+  attr_reader :receiver
+
+  def __of(receiver)
+    @receiver = receiver
+    self
+  end
+
+  def local_variable_get(name) = raise(NotImplementedError, "a closed world keeps no local variables of a binding (#{name})")
+  def local_variable_set(name, _value) = local_variable_get(name)
+  def local_variable_defined?(name) = local_variable_get(name)
+  def local_variables = local_variable_get("local_variables")
+end
+
+module Kernel
+  def binding = Binding.allocate.__of(self)
+  private :binding
+end
+
+TOPLEVEL_BINDING = Binding.allocate.__of(self) unless defined?(TOPLEVEL_BINDING)
 
 # {path => lambda} of the files that run when the program requires them, not at their place in the source list (mrbc_rb's FILE#D)
 MRBBC_DEFERRED_FILES = {}
@@ -1548,6 +1566,15 @@ end
 class KeyError
   def key = (me = self; me.__error_info(:ekey))
 end
+class NameError
+  def receiver = (me = self; me.__error_info(:erecv))
+end
+class KeyError
+  def receiver = (me = self; me.__error_info(:erecv))
+end
+class FrozenError
+  def receiver = (me = self; me.__error_info(:erecv))
+end
 class NoMethodError
   def args = (me = self; me.__error_info(:eargs))
 end
@@ -1588,6 +1615,9 @@ class IO
   SEEK_SET = 0
   SEEK_CUR = 1
   SEEK_END = 2
+  READABLE = 1
+  PRIORITY = 2
+  WRITABLE = 4
   module WaitReadable
   end
 
@@ -1622,6 +1652,22 @@ class File
   def self.__super__read(path, length = nil, offset = nil, **opts) = IO.read(path, length, offset, **opts)
   def __super__external_encoding = Encoding.default_external
 
+  # (of a File read whole; one with a descriptor has the runtime's)
+  def __super__gets(chomp: false)
+    me = self
+    return if me.eof?
+
+    line = me.readline
+    chomp ? line.chomp : line
+  end
+
+  def __super__readlines(chomp: false)
+    me = self
+    lines = []
+    lines << (chomp ? me.readline.chomp : me.readline) until me.eof?
+    lines
+  end
+
   # path(name): the String of a path, or of an object with to_path
   def self.__super__path(name)
     name = name.to_path if !name.is_a?(String) && name.respond_to?(:to_path)
@@ -1634,9 +1680,9 @@ class File
 
   # foreach(path) { |line| }: each line of the file as it is read; without a block an Enumerator
   def self.__super__foreach(path, chomp: false, &block)
-    return Enumerator.new { |lines| foreach(path, chomp: chomp) { |line| lines << line } } unless block
-
     me = self
+    return Enumerator.new { |lines| me.foreach(path, chomp: chomp) { |line| lines << line } } unless block
+
     me.open(path) { |file| file.each_line { |line| block.call(chomp ? line.chomp : line) } }
     nil
   end
@@ -1684,6 +1730,8 @@ class BasicSocket
     socket
   end
 
+  def self.for_fd(fd) = __open(fd)
+
   def __adopt(fd)
     @fd = fd
     @rbuf = "".b
@@ -1706,13 +1754,37 @@ class BasicSocket
     return if @fd.nil?
     fd = @fd
     @fd = nil
-    __mrbbc_sock(4, fd)
+    __mrbbc_sock(4, fd) if @autoclose # (a descriptor that a library owns: libpq's)
     nil
   end
 
   def __check
     raise IOError, "closed stream" if @fd.nil?
   end
+
+  # wait(events, timeout): the events that are ready, or nil after the timeout; wait(timeout) is wait_readable's
+  def wait(*args)
+    return wait_readable(args[0]) if args.size != 2 || args.any?(Symbol)
+    events, timeout = args
+    __check
+    read = events.anybits?(IO::READABLE)
+    write = events.anybits?(IO::WRITABLE)
+    raise NotImplementedError, "waiting for urgent data alone is not supported" unless read || write # (IO::PRIORITY)
+    if read && write
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout if timeout
+      while (ready = __ready).zero?
+        return if deadline && Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+        wait_readable(0.01)
+      end
+      ready
+    elsif read
+      IO::READABLE if wait_readable(timeout)
+    elsif wait_writable(timeout)
+      IO::WRITABLE
+    end
+  end
+
+  def __ready = (wait_readable(0) ? IO::READABLE : 0) | (wait_writable(0) ? IO::WRITABLE : 0)
 
   def wait_readable(timeout = nil)
     __check
@@ -2029,7 +2101,6 @@ class Socket < BasicSocket
 end
 
 class TCPSocket < IPSocket
-  def self.for_fd(fd) = __open(fd)
 
   def self.open(host, port, local_host = nil, local_port = nil, connect_timeout: nil, open_timeout: nil)
     socket = __open(Socket.tcp(host, port, local_host, local_port, connect_timeout: connect_timeout || open_timeout).fileno)

@@ -12,17 +12,30 @@ inline void emit_ivar_layout(Ctx &c, Shared &sh, const mrb::Irep &body, unsigned
     c.line("(eval (call void &\"mrbbc_ivl_family\" " + c.reg(a) + " (const int " + num(g_ivar_fam.at(cref).id) + ")))");
 }
 
-// The hooks a definition runs, of a program that defines them: inherited after a CLASS that made its class (the constant has its slot by
-// then, and the class its layout, as the hook may make an instance), and the unwinding of method_added, singleton_method_added and
+// The hooks a definition runs, of a program that defines them: const_added and inherited after a CLASS that made its class (the constant
+// has its slot by then, and the class its layout, as the hook may make an instance), and the unwinding of method_added, singleton_method_added and
 // prepended, which the runtime calls itself (mrbrt.c's "the hooks of a definition").
 inline void definition_hook_calls(Ctx &c, Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx) {
   const mrb::Insn &in = insns[idx];
   bool check = false;
-  if (in.op == mrb::OP_CLASS && sh.defined.count("inherited") != 0) {
+  if (in.op == mrb::OP_CLASS && (sh.defined.count("inherited") != 0 || sh.defined.count("const_added") != 0)) {
     std::size_t next = idx + 1;
     if (next < insns.size() && ext_prefix(insns[next])) ++next;
     if (next < insns.size() && insns[next].op == mrb::OP_EXEC && insns[next].args[0] == in.args[0])
       emit_ivar_layout(c, sh, child_at(irep, insns[next].args[1], insns[next].pc), in.args[0]);
+  }
+  // const_added after the constant has its slot (and before inherited)
+  if (sh.defined.count("const_added") != 0) {
+    const bool call = in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND;
+    const std::string sent = call ? sym_at(irep, in.args[1], in.pc) : std::string();
+    if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE || in.op == mrb::OP_SETCONST || in.op == mrb::OP_SETMCNST) {
+      c.line("(eval (call void &\"mrbbc_const_added\"))");
+      emit_unwind_check(c);
+    } else if (sent == "const_set" || sent == "autoload" || sent == "__autoload_note") {
+      emit_unwind_check(c);
+    }
+  }
+  if (in.op == mrb::OP_CLASS && sh.defined.count("inherited") != 0) {
     c.line("(eval (call void &\"mrbbc_inherited\" " + c.reg(in.args[0]) + "))");
     check = true;
   } else if (in.op == mrb::OP_TDEF || in.op == mrb::OP_SDEF || in.op == mrb::OP_DEF || in.op == mrb::OP_ALIAS) {
@@ -4757,7 +4770,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       r->fn = fname + "_r" + std::to_string(h.begin) + "_" + std::to_string(owned.size());
       r->dispatch = "\"rs" + std::to_string(h.begin) + "_" + std::to_string(owned.size()) + "\"";
       r->rec = "rdata_" + std::to_string(h.begin);
-      r->errp = "%" + std::to_string(80000 + h.begin);  // a local of the region's own function (numbered apart from registers)
+      r->errp = err_reg(h.begin);  // a local of the region's own function (numbered apart from registers)
       r->ens = h.type == 1;
       r->tag = std::to_string(h.begin) + "_" + std::to_string(owned.size());
       r->ctx = std::make_unique<Ctx>(sh, irep, kind, frame_regs);
@@ -4813,7 +4826,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   Region *host = nullptr;
   std::set<const Region *> carriers;  // the host and the extra regions around it: their records carry the function's records
   if (mixed) {
-    for (Region *b : base_regions) b->errp = "%" + std::to_string(80000 + b->begin);
+    for (Region *b : base_regions) b->errp = err_reg(b->begin);
     std::vector<Region *> xs;
     for (const mrb::Catch &h : extra_catches) {
       auto r = std::make_unique<Region>();
@@ -4823,7 +4836,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       r->fn = fname + "_r" + std::to_string(h.begin) + "_" + std::to_string(owned.size());
       r->dispatch = "\"rs" + std::to_string(h.begin) + "_" + std::to_string(owned.size()) + "\"";
       r->rec = "rdata_" + std::to_string(h.begin);
-      r->errp = "%" + std::to_string(80000 + h.begin);
+      r->errp = err_reg(h.begin);
       r->ctx = std::make_unique<Ctx>(sh, irep, kind, frame_regs);
       r->ctx->given = c.given;
       r->ctx->kdict = c.kdict;
@@ -5528,6 +5541,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       case mrb::OP_SETCONST: {
         // as the SETCONST case lowers it in the main program and in a class body (not a `class << self` one)
         const bool main = kind == Kind::Main;
+        if (sh.defined.count("const_added") != 0) return false;  // (its hook runs after each one)
         if (!main && (kind != Kind::Class || sh.sclass_self.count(&irep) != 0 || sh.sclass_bodies.count(&irep) != 0)) return false;
         if (sets_own_array(sh, irep, insns, static_cast<std::size_t>(&d - insns.data()))) return false;
         const std::string cname = sym_at(irep, y[1], d.pc);
