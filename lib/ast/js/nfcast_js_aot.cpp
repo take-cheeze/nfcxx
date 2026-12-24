@@ -69,6 +69,7 @@ bool aot_attach(FuncProto* p) {
   p->aot->fn = f.fn;
   for (const Ins& in : p->code) p->aot->ops.push_back(in.op);
   for (int i = 0; i < f.n_entries; i++) p->code[f.entries[i]].op = OP_AOT;
+  if (p->plain && p->code[0].op == OP_AOT) p->direct = f.fn;
   aot_stats.attached++;
   return true;
 }
@@ -85,7 +86,7 @@ static bool meets_proxy(Value b) {
 
 int aot_get_prop(StateImpl& I, Value b, Str* name, Ins* site) {
   Value out, getter;
-  if (b.t == T_OBJ && I.get_named(as_obj(b), name, site, out)) {
+  if (b.t == T_OBJ ? I.get_named(as_obj(b), name, site, out) : I.get_named_prim(b, name, out)) {
     I.aot_ret = out;
     return S_OK;
   }
@@ -95,6 +96,21 @@ int aot_get_prop(StateImpl& I, Value b, Str* name, Ins* site) {
   if (r == 2) return S_BAIL;
   I.aot_ret = out;
   return S_OK;
+}
+
+int aot_get_method(StateImpl& I, Value b, Str* name, Ins* site) {
+  if (AOT_LIKELY(b.t == T_OBJ && as_obj(b)->shape)) {
+    Object* o = as_obj(b);
+    const StateImpl::Look* e = I.look(o->shape, o, o->proto, name);
+    if (AOT_LIKELY(e && e->at >= 0)) {
+      const Prop& p = (e->holder ? e->holder : o)->props[static_cast<std::size_t>(e->at)];
+      if (AOT_LIKELY(!(p.flags & P_ACCESSOR))) {
+        I.aot_ret = p.v;
+        return S_OK;
+      }
+    }
+  }
+  return aot_get_prop(I, b, name, site);
 }
 
 int aot_set_prop(StateImpl& I, Value b, Str* name, Ins* site, Value v, bool strict) {
@@ -167,13 +183,142 @@ int aot_equals(StateImpl& I, Value a, Value b, bool& r) {
   return I.loose_equals(a, b, r) ? S_OK : S_THROW;
 }
 
-bool aot_call(StateImpl& I, int n, bool is_new, const Value* consts, int what) {
+// Lowered functions called by lowered functions nest on the C stack, which is small on some targets and which natives need
+// too: past a quarter of what the State may use, or this many calls, the evaluator makes the call and nothing nests.
+static const int kAotNest = 64;
+
+AOT_INLINE bool may_nest(StateImpl& I) {
+  if (I.aot_depth >= kAotNest || (I.aot_depth % 4 == 0 && I.c_stack_used() > I.S.max_c_stack / 4)) return false;
+  if (aot_stress) {
+    aot_stress = aot_stress * 1664525u + 1013904223u;
+    if (aot_stress >> 30) return false;
+  }
+  return true;
+}
+
+// Runs the frame that was just entered here if it is lowered code from its start; its result is in aot_ret.
+static int run_entered(StateImpl& I) {
+  Frame* f = I.fp;
+  const FuncProto* p = f->code;
+  if (p->code[0].op != OP_AOT || f->pc != p->code.data() || f->gen || f->rk != R_NORMAL || !may_nest(I)) return A_RELOAD;
+  if (aot_poll(I)) I.collect();
+  f->pc = p->code.data() + 1;
+  I.aot_depth++;
+  int r = p->aot->fn(I, f, 0);
+  I.aot_depth--;
+  if (r != A_RETURN) return r;
+  if (f->construct && !I.construct_result(f, I.aot_ret)) return A_THROW;
+  I.fp--;
+  return A_RETURN;
+}
+
+// What enter_plain and run_entered do, for the call that lowered code makes most: a plain function, lowered from its start.
+// -1: not one, or not now; nothing was done.
+AOT_INLINE int call_direct(StateImpl& I, Function* fn, int n) {
+  FuncProto* p = fn->code;
+  if (!p || !p->direct) return -1;
+  Value* argv = I.sp - n;
+  Value thisv = argv[-1], new_target;
+  if (fn->fkind == F_NORMAL || fn->fkind == F_METHOD) {
+    if (thisv.t != T_OBJ && !p->strict) {
+      if (!thisv.is_nullish()) return -1;
+      thisv = ov(I.global);
+    }
+  } else if (fn->fkind == F_ARROW) {
+    thisv = fn->bound_this;
+    if (!fn->bound_args.empty()) new_target = fn->bound_args[0];
+  } else {
+    return -1;
+  }
+  Frame* f = I.fp + 1;
+  if (f > I.deepest || argv + p->need > I.stack_end || !may_nest(I)) return -1;
+  for (int i = n < p->nparams ? n : p->nparams; i < p->nlocals; i++) argv[i] = Value();
+  I.sp = argv + p->nlocals;
+  I.fp = f;
+  f->fn = fn;
+  f->code = p;
+  f->pc = p->code.data() + 1;
+  f->base = argv;
+  f->thisv = thisv;
+  f->new_target = new_target;
+  f->rk = R_NORMAL;
+  f->construct = f->entry = false;
+  f->aux = 0;
+  f->gen = nullptr;
+  if (aot_poll(I)) I.collect();
+  I.aot_depth++;
+  int r = p->direct(I, f, 0);
+  I.aot_depth--;
+  if (r == A_RETURN) I.fp = f - 1;
+  return r;
+}
+
+// Any other call.
+static int call_other(StateImpl& I, int n, bool is_new, const Value* consts, int what) {
   Value callee = I.sp[-n - 2];
   if (!I.is_callable(callee)) {
     std::string text = what ? utf16_to_utf8(as_str(consts[what - 1])->s) : I.inspect(callee, 1);
-    return I.throw_type("%s is not a %s", text.c_str(), is_new ? "constructor" : "function");
+    I.throw_type("%s is not a %s", text.c_str(), is_new ? "constructor" : "function");
+    return A_THROW;
   }
-  return I.do_call(n, R_NORMAL, is_new, is_new ? callee : Value());
+  Frame* f = I.fp;
+  if (!I.do_call(n, R_NORMAL, is_new, is_new ? callee : Value())) return A_THROW;
+  if (I.fp != f) return run_entered(I);
+  I.aot_ret = *--I.sp;
+  return A_RETURN;
+}
+
+int aot_new(StateImpl& I, int n, const Value* consts, int what) { return call_other(I, n, true, consts, what); }
+
+int aot_call(StateImpl& I, int n, const Value* consts, int what) {
+  Value callee = I.sp[-n - 2];
+  if (!I.is_callable(callee)) return call_other(I, n, false, consts, what);
+  Function* fn = static_cast<Function*>(as_obj(callee));
+  if (fn->fkind == F_NATIVE) {
+    if (fn->native == fn_call && n > 0 && I.is_callable(I.sp[-n - 1])) {  // f.call(t, ...) is the call of F itself
+      Value* argv = I.sp - n;
+      fn = static_cast<Function*>(as_obj(argv[-1]));
+      argv[-2] = argv[-1];
+      argv[-1] = argv[0];
+      for (int i = 1; i < n; i++) argv[i - 1] = argv[i];
+      n--, I.sp--;
+    } else if (fn->native != fn_call && fn->native != fn_apply && fn->native != gen_resume && fn->realm == I.realm && !I.c_stack_low()) {
+      // As do_call does it.
+      CallArgs a;
+      a.argv = I.sp - n;
+      a.this_val = a.argv[-1];
+      a.argc = n;
+      I.run_depth++;
+      NRes res = fn->native(I.S, a, fn->data);
+      I.run_depth--;
+      if (res.k == NRes::Err) {
+        if (!I.has_exc) I.throw_error("Error", "a native function failed without raising an error");
+        return A_THROW;
+      }
+      I.has_exc = false;
+      I.aot_ret = res.v;
+      return A_RETURN;
+    }
+  }
+  int r = call_direct(I, fn, n);
+  return r >= 0 ? r : call_other(I, n, false, consts, what);
+}
+
+void aot_init_prop(StateImpl& I, Object* o, Str* name, Value v) {
+  if (!I.add_known(o, name, v)) I.set_data(o, name, v, P_ALL);
+}
+
+bool aot_init_elem(Object* o, Value kv, Value v) {
+  std::uint32_t i;
+  if (o->cls != C_ARRAY || kv.t != T_NUM || !is_index_num(kv.n, i)) return false;
+  Array* a = static_cast<Array*>(o);
+  if (i >= a->elems.size() || a->is_proxy || a->sparse || a->frozen || !a->extensible) return false;
+  a->elems[i] = v;
+  return true;
+}
+
+Value aot_new_object(StateImpl& I, int n) {
+  return ov(I.new_object(I.object_proto, n));
 }
 
 Value aot_array(StateImpl& I, const Value* from, int n) {

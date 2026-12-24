@@ -188,6 +188,10 @@ for src in tests/pathb-borrow/summaries/*.ir; do
     options=(--infer-summaries)
     [ "$mode" = explicit ] || options+=(--infer-loan-ends)
     expected=${src%.ir}.expect
+    if [ -f "${src%.ir}.inferred.expect" ]; then # Rust IR without loan-end facts
+      [ "$mode" = inferred ] || continue
+      expected=${src%.ir}.inferred.expect
+    fi
     want=$(head -1 "$expected")
     rc=0
     scripts/mrb.rb scripts/pathb-borrowck.rb "${options[@]}" "$src" > "$tmp/out" 2>&1 || rc=$?

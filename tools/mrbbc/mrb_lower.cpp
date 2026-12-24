@@ -1236,6 +1236,10 @@ std::map<int, const mrb::Irep *> g_cf_body_of;    // a method number -> its body
 // kCoreSuper's). g_subclass_unknown: some class the gate refuses, which may be a subclass of any class.
 std::map<std::string, std::vector<std::string>> g_class_chain;
 bool g_subclass_unknown = false;
+// The names that a subclass of Array may answer with the program's method (its own, a module's or an alias), for ary_index_core;
+// unknown: the subclasses are not known, so any name the program defines (type_class_prepare).
+bool g_ary_sub_unknown = true;
+std::set<std::string> g_ary_sub_names;
 
 int ty_inst_join(int a, int b) {
   if (a == b) return a;
@@ -1723,8 +1727,8 @@ bool emit_flt_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
 constexpr int kGcStr = 1, kGcAry = 2;
 constexpr int kTagStr = 4, kTagAry = 5;
 bool ary_index_inline() { return word_layout() ? g_value_bytes == g_pointer_bytes : g_pointer_bytes == 8; }
-// Whether a site indexes a plain Array inline. The runtime's GETIDX and SETIDX take it before any program or native method of
-// the name, so a definition changes nothing; the size builds leave the code out of a program that has one.
+// Whether a site indexes an Array inline. The runtime's GETIDX and SETIDX take it before any program or native method of
+// the name but one of a subclass of Array (ary_index_core), so another definition changes nothing; the size builds leave the code out of a program that has one.
 bool ary_index_plain(const Shared &sh, const std::string &name) {
   return ary_index_inline() && (!g_shared_dispatch || (sh.defined.count(name) == 0 && sh.native_names.count(name) == 0));
 }
@@ -1830,10 +1834,12 @@ void emit_ary_fitem(Ctx &c, const std::string &p, const std::string &e, const st
 
 // dst = recv[idx] when recv is an Array and idx an Integer (in range: an index out of it gives nil, on the slow path),
 // then a jump to `done`. `idx` empty: the index is the constant idx_const (>= 0, GETIDX0's 0).
-void emit_ary_get(Ctx &c, const std::string &dst, const std::string &recv, const std::string &idx, long long idx_const,
+void ary_index_core(Ctx &c, const Shared &sh, const std::string &name, const std::string &p, int &opened);
+void emit_ary_get(Ctx &c, const Shared &sh, const std::string &dst, const std::string &recv, const std::string &idx, long long idx_const,
                   const std::string &done, const Unboxed *give = nullptr, bool fitems = false) {
   int opened = 0;
   const std::string p = open_if_ary(c, recv, opened);
+  ary_index_core(c, sh, "[]", p, opened);
   const std::string i = idx.empty() ? "(const " + ary_ity() + " " + num(idx_const) + ")" : open_if_index(c, idx, opened);
   std::string off;
   const std::string e = open_if_element(c, p, i, idx.empty(), opened, &off);
@@ -1843,11 +1849,25 @@ void emit_ary_get(Ctx &c, const std::string &dst, const std::string &recv, const
   close_ifs(c, opened);
 }
 
+// Opens an `if` block that runs when the Array at p is not of a program subclass that has the name (mrbrt.c's MULTI_SUBCLASS,
+// bits 2 and 3 of the flags). No test where the program has no such class or no method of the name.
+void ary_index_core(Ctx &c, const Shared &sh, const std::string &name, const std::string &p, int &opened) {
+  if (g_ary_sub_unknown ? sh.defined.count(name) == 0 && !sh.dyn_names : g_ary_sub_names.count(name) == 0) return;
+  std::string fp = c.fresh(), f = c.fresh(), m = c.fresh(), core = c.fresh();
+  c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kFlagsBeforeObject) + "))");
+  c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
+  c.line("(let " + m + " unsigned_char (and unsigned_char " + f + " (const unsigned_char 12)))");
+  c.line("(let " + core + " bool (ne unsigned_char " + m + " (const unsigned_char 12)))");
+  c.line("(if " + core + " (then");
+  ++opened;
+}
+
 // recv[idx] = val when recv is an Array that is not frozen and idx an Integer in range, then a jump to `done` (an index
 // past the end grows the Array, and a frozen one raises FrozenError: both on the slow path).
-void emit_ary_set(Ctx &c, const std::string &recv, const std::string &idx, const std::string &val, const std::string &done) {
+void emit_ary_set(Ctx &c, const Shared &sh, const std::string &recv, const std::string &idx, const std::string &val, const std::string &done) {
   int opened = 0;
   const std::string p = open_if_ary(c, recv, opened);
+  ary_index_core(c, sh, "[]=", p, opened);
   std::string fp = c.fresh(), f = c.fresh(), fm = c.fresh(), thawed = c.fresh();
   c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kFlagsBeforeObject) + "))");
   c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
