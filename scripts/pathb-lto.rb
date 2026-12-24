@@ -591,7 +591,7 @@ module PathbLto
   # A stamp of the tools that turn IR into an object, for the keys of the thin mode's cache
   def tool_stamp
     files = Dir[File.join(ROOT, "scripts", "pathb-*")] + Dir[File.join(ROOT, "build", "mrbbc-scripts", "*")] +
-            [File.join(ROOT, "build", "qbe", "qbe"), File.join(ROOT, "build", "x64cg", "x64cg")]
+            [File.join(ROOT, "build", "qbe", "qbe"), File.join(ROOT, "build", "pathb-cg", "pathb-cg")]
     # (and the settings that change what a compile writes: the inliner's and the passes')
     env = ENV.select { |k, _| k.start_with?("NFCXX_", "PATHB_") && !k.start_with?("NFCXX_LTO") && !k.end_with?("_JOBS", "_MRBBC_MAX", "_RUBY_YJIT") }
     env = env.sort.map { |k, v| "#{k}=#{v}" }

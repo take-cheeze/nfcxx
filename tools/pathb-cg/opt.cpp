@@ -5,7 +5,7 @@
 
 #include "ir.h"
 
-namespace x64cg {
+namespace cg {
 
 // Reachable blocks, their order, predecessors, dominators and loops. The order keeps loops together and puts what only
 // ends in a trap last.
@@ -1151,4 +1151,4 @@ void optimize(Fn &f, const Options &opt) {
   count_uses(f);
 }
 
-}  // namespace x64cg
+}  // namespace cg

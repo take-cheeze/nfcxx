@@ -1,1 +1,0 @@
-- Path B: `NFCXX_PATHB_CODEGEN=x64` compiles with a code generator of our own (`tools/x64cg`) on x86-64 Linux; a function it does not take goes to QBE, which stays the default.

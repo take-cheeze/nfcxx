@@ -1,7 +1,8 @@
 # Path B's own x86-64 code generator
 
-`tools/x64cg` can take QBE's place for x86-64 Linux: `NFCXX_PATHB_CODEGEN=x64` (`qbe`, or unset, is QBE, the default). `scripts/x64cg.rb`
-builds it into `build/x64cg` with the host's C++ compiler, at the first compile that asks for it.
+`tools/pathb-cg` makes the assembly for x86-64 Linux. `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
+(`scripts/pathb-cg.rb`) at the first compile, and uses QBE when it cannot be built, for the targets it does not have, and for
+`--avx2`. `NFCXX_PATHB_CODEGEN=qbe` is QBE, `=own` insists on this one.
 
 It reads QBE's IL and writes assembly text, as QBE does, so nothing around it changes: the emitter with its lowerings, the driver's
 work on the text, `tools/qbe-as`. That also makes the fallback simple. A function it does not compile is left in the IL that it
@@ -17,9 +18,9 @@ says. QBE is not run when nothing is left for it, and the driver does not ask fo
 - a few forms that only hand-written IL has, such as a phi in a landing pad or a remainder of floats;
 - everything, for another target than `amd64_sysv` and for an option of QBE's that it does not know (`-m16`, `-d`).
 
-`NFCXX_X64CG=stats` prints them, with the reason, on the standard error output of the tool (which the driver shows only when it
-fails). `NFCXX_X64CG=strict` makes a failure that is not such a refusal an error; without it, QBE gets that function as well.
-`NFCXX_X64CG_ONLY=A,B` compiles only the functions number A+1 to B, to search for one that is wrong.
+`NFCXX_PATHB_CG=stats` prints them, with the reason, on the standard error output of the tool (which the driver shows only when it
+fails). `NFCXX_PATHB_CG=strict` makes a failure that is not such a refusal an error; without it, QBE gets that function as well.
+`NFCXX_PATHB_CG_ONLY=A,B` compiles only the functions number A+1 to B, to search for one that is wrong.
 
 ## The stages
 
@@ -97,7 +98,7 @@ stores under a condition, and elements of two sizes (`int` to `double`). Those s
 
 40,000 passes over 4,096 elements, seconds (best of several):
 
-| loop | scalar | QBE | x64cg | gcc -O2 |
+| loop | scalar | QBE | pathb-cg | gcc -O2 |
 |---|---|---|---|---|
 | `a[i] = b[i] + c[i]`, float | 0.068 | 0.024 | 0.012 | 0.040 |
 | `a[i] += b[i] * k`, double | 0.079 | 0.049 | 0.027 | 0.045 |
@@ -113,14 +114,14 @@ stores under a condition, and elements of two sizes (`int` to `double`). Those s
 
 ## Checks
 
-`tests/pathb-x64cg/run.sh` runs QBE's own tests and `cases/` through it, and random functions (`fuzz.rb`; they throw and catch as well) through both code generators,
+`tests/pathb-cg/run.sh` runs QBE's own tests and `cases/` through it, and random functions (`fuzz.rb`; they throw and catch as well) through both code generators,
 whose programs have to print the same. Random signatures (`abi.rb`) are compiled by it, by QBE and by the C compiler, and each calls
-the others' functions: scalars and structures by value, variadic or not. `X64CG_FUZZ=3000 X64CG_SEED=5000` runs others. A NaN's sign may differ, since the order of
+the others' functions: scalars and structures by value, variadic or not. `PATHB_CG_FUZZ=3000 PATHB_CG_SEED=5000` runs others. A NaN's sign may differ, since the order of
 the operands decides it; the random functions have no NaN but the default one.
 
-Any suite can be run with it: `NFCXX_PATHB_CODEGEN=x64 NFCXX_X64CG=strict NFCXX_PATHB_FALLBACK=error` (without the last, a failed
+Any suite can be run with it: `NFCXX_PATHB_CODEGEN=own NFCXX_PATHB_CG=strict NFCXX_PATHB_FALLBACK=error` (without the last, a failed
 compile may silently be the C++ compiler's).
-`tests/pathb-qbe` and `tests/pathb-eh-tables` run `$QBE` themselves: there, `QBE` has to be a script that runs `x64cg --qbe=/bin/false "$@"`,
+`tests/pathb-qbe` and `tests/pathb-eh-tables` run `$QBE` themselves: there, `QBE` has to be a script that runs `pathb-cg --qbe=/bin/false "$@"`,
 which also shows that QBE has no part in it.
 
 The random functions found as many faults in QBE as in it. The fixes are in the fork (`test/shift-flags.ssa`, `ext-and-phi.ssa`,
@@ -130,7 +131,7 @@ The random functions found as many faults in QBE as in it. The fixes are in the 
 
 `sqlite3.c`, `-O2`, on the machine that it was written on (noisy, best of several):
 
-| | QBE | x64cg | GCC `-O2` |
+| | QBE | pathb-cg | GCC `-O2` |
 |---|---|---|---|
 | code generation (CPU) | 0.89 s | 0.51 s | |
 | functions compiled | all | all (1,690) | |
@@ -138,6 +139,6 @@ The random functions found as many faults in QBE as in it. The fixes are in the 
 | a benchmark of queries | 2.39 s | 2.21 s | 1.50 s |
 
 19 C++ programs of `tests/pathb-qbe/cases` that throw a lot or use the standard library's containers (854 functions, all compiled):
-`.text` 198,418 with QBE and 196,476 with x64cg.
+`.text` 198,418 with QBE and 196,476 with pathb-cg.
 
 What QBE does and this does not is at the end of "Loops of vectors".

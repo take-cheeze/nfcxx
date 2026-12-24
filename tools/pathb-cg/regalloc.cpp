@@ -6,7 +6,7 @@
 
 #include "ir.h"
 
-namespace x64cg {
+namespace cg {
 
 namespace {
 
@@ -1181,4 +1181,4 @@ void allocate(MFn &f) {
   a.run();
 }
 
-}  // namespace x64cg
+}  // namespace cg

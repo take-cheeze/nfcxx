@@ -1,11 +1,11 @@
-// x64cg: takes the place of the qbe command for x86-64 Linux (docs/notes/pathb-x64cg.md). It reads the same IL and writes the same kind of
+// pathb-cg: takes the place of the qbe command for x86-64 Linux (docs/notes/pathb-cg.md). It reads the same IL and writes the same kind of
 // assembly text. The functions that it does not compile go to QBE, whose text comes first.
 //
-//   x64cg --qbe=PATH [QBE's options] [-o FILE] {FILE, -}
+//   pathb-cg --qbe=PATH [QBE's options] [-o FILE] {FILE, -}
 //
 // With another target than amd64_sysv, or an option that changes code in ways it does not know, QBE gets everything.
-//   NFCXX_X64CG=strict       a function that fails (which is not one that is refused) is an error, not QBE's
-//   NFCXX_X64CG=stats        a line for each refused function on the standard error output, and the counts
+//   NFCXX_PATHB_CG=strict       a function that fails (which is not one that is refused) is an error, not QBE's
+//   NFCXX_PATHB_CG=stats        a line for each refused function on the standard error output, and the counts
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/wait.h>
@@ -17,7 +17,7 @@
 
 #include "ir.h"
 
-using namespace x64cg;
+using namespace cg;
 
 namespace {
 
@@ -54,7 +54,7 @@ int qbe(const std::string &path, const std::vector<std::string> &args, const std
     av.push_back(const_cast<char *>("-"));
     av.push_back(nullptr);
     execv(path.c_str(), av.data());
-    fprintf(stderr, "x64cg: cannot run %s\n", path.c_str());
+    fprintf(stderr, "pathb-cg: cannot run %s\n", path.c_str());
     _exit(127);
   }
   close(p[0]);
@@ -152,16 +152,16 @@ int main(int argc, char **argv) {
       } else whole = true;
     }
   }
-  std::string env = getenv("NFCXX_X64CG") ? getenv("NFCXX_X64CG") : "";
+  std::string env = getenv("NFCXX_PATHB_CG") ? getenv("NFCXX_PATHB_CG") : "";
   bool strict = env.find("strict") != env.npos, stats = env.find("stats") != env.npos;
-  std::string only = getenv("NFCXX_X64CG_ONLY") ? getenv("NFCXX_X64CG_ONLY") : "";   // (for a search: from, to)
+  std::string only = getenv("NFCXX_PATHB_CG_ONLY") ? getenv("NFCXX_PATHB_CG_ONLY") : "";   // (for a search: from, to)
   long from = 0, to = -1;
   if (!only.empty()) sscanf(only.c_str(), "%ld,%ld", &from, &to);
   std::string in;
   if (files.empty()) files.push_back("-");
   for (const std::string &f : files) {
     int fd = f == "-" ? 0 : open(f.c_str(), O_RDONLY);
-    if (fd < 0 || !readall(fd, in)) return fprintf(stderr, "x64cg: cannot read '%s'\n", f.c_str()), 1;
+    if (fd < 0 || !readall(fd, in)) return fprintf(stderr, "pathb-cg: cannot read '%s'\n", f.c_str()), 1;
     if (fd) close(fd);
   }
 
@@ -196,9 +196,9 @@ int main(int argc, char **argv) {
           done++;
           continue;
         } catch (const Refuse &r) {
-          if (stats) fprintf(stderr, "x64cg: %.*s: %s\n", (int)p.name.size(), p.name.data(), r.why.c_str());
+          if (stats) fprintf(stderr, "pathb-cg: %.*s: %s\n", (int)p.name.size(), p.name.data(), r.why.c_str());
         } catch (const Error &e) {
-          if (strict || stats) fprintf(stderr, "x64cg: %.*s: error: %s\n", (int)p.name.size(), p.name.data(), e.why.c_str());
+          if (strict || stats) fprintf(stderr, "pathb-cg: %.*s: error: %s\n", (int)p.name.size(), p.name.data(), e.why.c_str());
           if (strict) return 1;
         }
         code.resize(mark);
@@ -209,12 +209,12 @@ int main(int argc, char **argv) {
         rest.append(p.text);
       }
     } catch (const Error &e) {
-      if (strict) return fprintf(stderr, "x64cg: %s\n", e.why.c_str()), 1;
+      if (strict) return fprintf(stderr, "pathb-cg: %s\n", e.why.c_str()), 1;
       whole = true;
     }
     emit_pool(pool, code);
   }
-  if (stats) fprintf(stderr, "x64cg: %ld compiled, %ld refused%s\n", done, refused, whole ? ", all to QBE" : "");
+  if (stats) fprintf(stderr, "pathb-cg: %ld compiled, %ld refused%s\n", done, refused, whole ? ", all to QBE" : "");
   std::string out;
   if (whole || need) {
     if (int st = qbe(path, args, whole ? in : rest, out)) return st;
@@ -229,6 +229,6 @@ int main(int argc, char **argv) {
     out += code;
   }
   int fd = outfile == "-" ? 1 : open(outfile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
-  if (fd < 0 || !writeall(fd, out)) return fprintf(stderr, "x64cg: cannot write '%s'\n", outfile.c_str()), 1;
+  if (fd < 0 || !writeall(fd, out)) return fprintf(stderr, "pathb-cg: cannot write '%s'\n", outfile.c_str()), 1;
   return 0;
 }

@@ -1,14 +1,14 @@
 #!/bin/bash
-# tools/x64cg, Path B's own code generator for x86-64 Linux (docs/notes/pathb-x64cg.md): QBE's tests and those in cases/
+# tools/pathb-cg, Path B's own code generator for x86-64 Linux (docs/notes/pathb-cg.md): QBE's tests and those in cases/
 # through it; random functions (fuzz.rb), whose results have to be QBE's; random
 # signatures (abi.rb), whose callers and callees are QBE's and the C compiler's too; random loops (loops.rb), vectorized; a module of which QBE gets a part; and the
-# driver's switch, NFCXX_PATHB_CODEGEN=x64, with and without -g.
-#   tests/pathb-x64cg/run.sh   (X64CG_FUZZ: random programs of 8 functions, default 200; X64CG_SEED; JOBS)
+# driver's switch, NFCXX_PATHB_CODEGEN=own, with and without -g.
+#   tests/pathb-cg/run.sh   (PATHB_CG_FUZZ: random programs of 8 functions, default 200; PATHB_CG_SEED; JOBS)
 cd "$(dirname "$0")/../.." || exit 1
 repo=$PWD
-[ "$(uname -sm)" = "Linux x86_64" ] || { echo "pathb-x64cg: skipped (needs x86-64 Linux)"; exit 0; }
-[ -x build/qbe/qbe ] || { echo "pathb-x64cg: skipped (needs scripts/setup-qbe.sh)"; exit 0; }
-cg=$(ruby scripts/x64cg.rb) || exit 1
+[ "$(uname -sm)" = "Linux x86_64" ] || { echo "pathb-cg: skipped (needs x86-64 Linux)"; exit 0; }
+[ -x build/qbe/qbe ] || { echo "pathb-cg: skipped (needs scripts/setup-qbe.sh)"; exit 0; }
+cg=$(ruby scripts/pathb-cg.rb) || exit 1
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 jobs=${JOBS:-$(nproc)}
 fail=0
@@ -18,22 +18,22 @@ result() { # NAME LOG: ok when the log has no line that starts with FAIL
 }
 export repo work cg
 # (a function that fails, and is not one that the tool refuses, is an error)
-printf '#!/bin/sh\nNFCXX_X64CG=strict exec "%s" "--qbe=%s/build/qbe/qbe" "$@"\n' "$cg" "$repo" > "$work/x64cg"
-chmod +x "$work/x64cg"
+printf '#!/bin/sh\nNFCXX_PATHB_CG=strict exec "%s" "--qbe=%s/build/qbe/qbe" "$@"\n' "$cg" "$repo" > "$work/pathb-cg"
+chmod +x "$work/pathb-cg"
 
 # QBE's test script writes to one place in /tmp: each test gets its own
 sed -e 's|^dir=.*|dir=$repo/3rd/qbe/tools|' -e 's|^tmp=.*|tmp=$TMPDIR/qbe|' 3rd/qbe/tools/test.sh > "$work/test.sh"
 ssa() {
   TMPDIR=$(mktemp -d "$work/t.XXXXXX"); export TMPDIR
-  if out=$(cd "$repo/3rd/qbe" && bin=$work/x64cg timeout 60 sh "$work/test.sh" "$1" 2>&1); then echo "ok $1"
+  if out=$(cd "$repo/3rd/qbe" && bin=$work/pathb-cg timeout 60 sh "$work/test.sh" "$1" 2>&1); then echo "ok $1"
   else printf 'FAIL %s\n%s\n' "$1" "$out"; fi
   rm -rf "$TMPDIR"
 }
 export -f ssa
-ls "$repo"/3rd/qbe/test/[!_]*.ssa "$repo"/tests/pathb-x64cg/cases/*.ssa |
+ls "$repo"/3rd/qbe/test/[!_]*.ssa "$repo"/tests/pathb-cg/cases/*.ssa |
   xargs -P "$jobs" -I{} bash -c 'ssa "$1" > "$(mktemp "$work/ssa.XXXXXX")"' _ {}
 cat "$work"/ssa.* > "$work/ssa"; result "QBE's tests and cases/" "$work/ssa"
-mkdir "$work/v"; cp "$work/test.sh" "$work/v/"; printf '#!/bin/sh\nexec "%s" -V "$@"\n' "$work/x64cg" > "$work/v/x64cg"; chmod +x "$work/v/x64cg"
+mkdir "$work/v"; cp "$work/test.sh" "$work/v/"; printf '#!/bin/sh\nexec "%s" -V "$@"\n' "$work/pathb-cg" > "$work/v/pathb-cg"; chmod +x "$work/v/pathb-cg"
 ls "$repo"/3rd/qbe/test/vec-*.ssa "$repo"/3rd/qbe/test/{loop,sum,prime,mem1,mem2,mem3}.ssa |
   xargs -P "$jobs" -I{} bash -c 'work=$work/v ssa "$1" > "$(mktemp "$work/vssa.XXXXXX")"' _ {}
 cat "$work"/vssa.* > "$work/vssa"; result "QBE's loops, vectorized" "$work/vssa"
@@ -41,7 +41,7 @@ cat "$work"/vssa.* > "$work/vssa"; result "QBE's loops, vectorized" "$work/vssa"
 fuzz() {
   local p=$work/f$1 opt   # (every other one with an option that changes frames, addresses or registers)
   case $(($1 % 8)) in 1) opt="-G strong" ;; 3) opt="-G all" ;; 5) opt=-n ;; 7) opt=-A ;; 2) opt=-V ;; *) opt= ;; esac
-  ruby tests/pathb-x64cg/fuzz.rb "$1" 8 "$p" && build/qbe/qbe -o "$p.q.s" "$p.il" && "$work/x64cg" $opt -o "$p.x.s" "$p.il" &&
+  ruby tests/pathb-cg/fuzz.rb "$1" 8 "$p" && build/qbe/qbe -o "$p.q.s" "$p.il" && "$work/pathb-cg" $opt -o "$p.x.s" "$p.il" &&
     cc -w -no-pie -o "$p.q" "$p.c" "$p.q.s" -lstdc++ && cc -w -no-pie -o "$p.x" "$p.c" "$p.x.s" -lstdc++ || { echo "FAIL seed $1"; return; }
   timeout 20 "$p.q" > "$p.qo"; echo "status $?" >> "$p.qo"
   timeout 20 "$p.x" > "$p.xo"; echo "status $?" >> "$p.xo"
@@ -49,15 +49,15 @@ fuzz() {
   rm -f "$p".*
 }
 export -f fuzz
-from=${X64CG_SEED:-1}
-seq "$from" $((from + ${X64CG_FUZZ:-200} - 1)) |
+from=${PATHB_CG_SEED:-1}
+seq "$from" $((from + ${PATHB_CG_FUZZ:-200} - 1)) |
   xargs -P "$jobs" -I{} bash -c 'fuzz "$1" > "$work/fuzz.$1" 2>&1' _ {}
 cat "$work"/fuzz.* > "$work/fuzz"; result "random functions" "$work/fuzz"
 
 # the calling convention: the same signatures compiled by this, by QBE and by the C compiler, which call each other
 abi() {
   local p=$work/a$1 x
-  ruby tests/pathb-x64cg/abi.rb "$1" 10 "$p" && "$work/x64cg" -o "$p.x1.s" "$p.il" && "$work/x64cg" -o "$p.x2.s" "$p.2.il" &&
+  ruby tests/pathb-cg/abi.rb "$1" 10 "$p" && "$work/pathb-cg" -o "$p.x1.s" "$p.il" && "$work/pathb-cg" -o "$p.x2.s" "$p.2.il" &&
     build/qbe/qbe -o "$p.q2.s" "$p.2.il" || { echo "FAIL seed $1"; return; }
   for x in x q; do
     cc -O1 -w -no-pie -o "$p.$x" "$p.c" "$p.x1.s" "$p.${x}2.s" && timeout 20 "$p.$x" > "$p.o" || { echo "FAIL seed $1 ($x)"; head -5 "$p.o"; return; }
@@ -66,13 +66,13 @@ abi() {
   rm -f "$p".*
 }
 export -f abi
-seq "$from" $((from + ${X64CG_FUZZ:-200} / 5 - 1)) | xargs -P "$jobs" -I{} bash -c 'abi "$1" > "$work/abi.$1" 2>&1' _ {}
+seq "$from" $((from + ${PATHB_CG_FUZZ:-200} / 5 - 1)) | xargs -P "$jobs" -I{} bash -c 'abi "$1" > "$work/abi.$1" 2>&1' _ {}
 cat "$work"/abi.* > "$work/abi"; result "random signatures" "$work/abi"
 
 # loops of vectors: what they leave in memory has to be what QBE's scalar loops leave. Most are vectorized.
 loops() {
   local p=$work/l$1 n
-  ruby tests/pathb-x64cg/loops.rb "$1" 40 > "$p.il" && build/qbe/qbe -o "$p.q.s" "$p.il" && "$work/x64cg" -V -F -o "$p.x.s" "$p.il" &&
+  ruby tests/pathb-cg/loops.rb "$1" 40 > "$p.il" && build/qbe/qbe -o "$p.q.s" "$p.il" && "$work/pathb-cg" -V -F -o "$p.x.s" "$p.il" &&
     cc -no-pie -o "$p.q" "$p.q.s" 2> "$p.w" && cc -no-pie -o "$p.x" "$p.x.s" || { echo "FAIL seed $1"; return; }
   timeout 20 "$p.q" > "$p.qo"; timeout 20 "$p.x" > "$p.xo"; echo "status $?" >> "$p.xo"; echo "status 0" >> "$p.qo"
   n=$(grep -c 'movups %xmm\|pshufd \$238' "$p.x.s")
@@ -82,12 +82,12 @@ loops() {
   rm -f "$p".*
 }
 export -f loops
-seq "$from" $((from + ${X64CG_FUZZ:-200} / 5 - 1)) | xargs -P "$jobs" -I{} bash -c 'loops "$1" > "$work/loops.$1" 2>&1' _ {}
+seq "$from" $((from + ${PATHB_CG_FUZZ:-200} / 5 - 1)) | xargs -P "$jobs" -I{} bash -c 'loops "$1" > "$work/loops.$1" 2>&1' _ {}
 cat "$work"/loops.* > "$work/loops"; result "random loops" "$work/loops"
 # an index that is extended without its sign in a loop that counts with one may step by 4 GB once: no vectors
 loop() { # EXT START CC
   printf 'export function $f(l %%a, w %%s, w %%n) {\n@b\n\tjmp @h\n@h\n\t%%i =w phi @b %s, @l %%j\n\t%%c =w %s %%i, %%n\n\tjnz %%c, @l, @e\n@l\n\t%%x =l %s %%i\n\t%%o =l mul %%x, 4\n\t%%p =l add %%a, %%o\n\tstorew 7, %%p\n\t%%j =w add %%i, 1\n\tjmp @h\n@e\n\tret\n}\n' "$2" "$3" "$1" |
-    "$work/x64cg" -V | grep -c 'movups %xmm'
+    "$work/pathb-cg" -V | grep -c 'movups %xmm'
 }
 for c in "extsw %s csltw 1" "extuw %s csltw 0" "extuw 0 csltw 1" "extuw %s cultw 1" "extsw %s cultw 0" "extsw %s cnew 0"; do
   set -- $c
@@ -125,7 +125,7 @@ printf '#include <stdlib.h>\nint far; struct big { long x[9]; } copy(struct big)
 options() {
   local o out=
   for o in "" "-G strong" "-G all" -n -A; do
-    "$work/x64cg" $o -o "$work/opt.s" "$work/opt.il" && cc -no-pie -w -o "$work/opt" "$work/opt.c" "$work/opt.s" && "$work/opt" 24 || { echo "FAIL $o"; continue; }
+    "$work/pathb-cg" $o -o "$work/opt.s" "$work/opt.il" && cc -no-pie -w -o "$work/opt" "$work/opt.c" "$work/opt.s" && "$work/opt" 24 || { echo "FAIL $o"; continue; }
     case $o in
       -G*) out=$( ("$work/opt" 28) 2>&1); [ $? = 134 ] && grep -q smashing <<<"$out" ;;
       -n) ! grep -q xmm "$work/opt.s" ;;
@@ -139,7 +139,7 @@ options() {
     n.times { |i| puts "  %t#{i} =l mul %s#{i}, 3\n  %s#{i + 1} =l add %t#{i}, %x#{i}" }
     want = (0...n).reduce(0) { |s, i| (s * 3 + (i ^ 1)) % 2**64 }
     puts "  %w =w cnel %s#{n}, #{want}\n  ret %w\n}\nexport function l $id(l %x) {\n@s\n  ret %x\n}"' > "$work/opt2.il"
-  "$work/x64cg" -n -o "$work/opt.s" "$work/opt2.il" && ! grep -q xmm "$work/opt.s" && grep -q 'popq [-0-9]' "$work/opt.s" &&
+  "$work/pathb-cg" -n -o "$work/opt.s" "$work/opt2.il" && ! grep -q xmm "$work/opt.s" && grep -q 'popq [-0-9]' "$work/opt.s" &&
     cc -no-pie -o "$work/opt" "$work/opt.s" && "$work/opt" && echo "ok -n: spilled values" || echo "FAIL -n: spilled values"
 }
 options > "$work/options" 2>&1; result "options" "$work/options"
@@ -156,7 +156,7 @@ common data $c = align 4 { z 12 }
 thread data $u = { l -9223372036854775808 }
 EOF
   build/qbe/qbe "$work/data.il" | grep -v GNU-stack > "$work/data.q"
-  NFCXX_X64CG=strict "$cg" "--qbe=$work/noqbe" "$work/data.il" | grep -v GNU-stack > "$work/data.x"
+  NFCXX_PATHB_CG=strict "$cg" "--qbe=$work/noqbe" "$work/data.il" | grep -v GNU-stack > "$work/data.x"
   cmp "$work/data.q" "$work/data.x" && echo "ok data" || { echo "FAIL data"; diff "$work/data.q" "$work/data.x"; }
 }
 data > "$work/data" 2>&1; result "data" "$work/data"
@@ -178,7 +178,7 @@ export function w $main() {
 	ret %c
 }
 EOF
-if NFCXX_X64CG=strict,stats "$cg" --qbe=build/qbe/qbe -o "$work/part.s" "$work/part.il" 2> "$work/part.err" &&
+if NFCXX_PATHB_CG=strict,stats "$cg" --qbe=build/qbe/qbe -o "$work/part.s" "$work/part.il" 2> "$work/part.err" &&
    grep -q '1 compiled, 1 refused' "$work/part.err" && cc -o "$work/part" "$work/part.s" && "$work/part"; then echo "ok a part of the module"
 else echo "FAIL a part of the module"; cat "$work/part.err"; fail=1; fi
 
@@ -197,7 +197,13 @@ int main(void) {
   return 0;
 }
 EOF
-  export NFCXX_PATHB_CODEGEN=x64 NFCXX_X64CG=strict NFCXX_PATHB_FALLBACK=error QBE=$work/noqbe
+  # who makes the code: this by default, QBE when it is asked for (this one's labels are .Lxbb)
+  for c in "default::1" "own:own:1" "qbe:qbe:0"; do
+    IFS=: read -r name set own <<< "$c"
+    NFCXX_PATHB_CODEGEN=$set NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error ./nfcc -O2 -S "$work/d.c" -o "$work/w.s" 2> "$work/w.err" || cat "$work/w.err"
+    if [ "$(grep -q '\.Lxbb' "$work/w.s" && echo 1 || echo 0)" = "$own" ]; then echo "ok the choice: $name"; else echo "FAIL the choice: $name"; fail=1; fi
+  done
+  export NFCXX_PATHB_CODEGEN=own NFCXX_PATHB_CG=strict NFCXX_PATHB_FALLBACK=error QBE=$work/noqbe
   if ./nfcc -O2 -c "$work/d.c" -o "$work/d.o" 2> "$work/d.err" && ./nfcc -O2 -g -c "$work/d.c" -o "$work/dg.o" 2>> "$work/d.err" &&
      cc -o "$work/d" "$work/d.o" && [ "$("$work/d")" = 6789.5 ] && ./nfcc -O2 -S "$work/d.c" -o "$work/d.s" &&
      grep -q '\.Lxbb' "$work/d.s"; then   # (its own labels)

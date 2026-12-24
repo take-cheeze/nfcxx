@@ -4,7 +4,7 @@
 
 #include "ir.h"
 
-namespace x64cg {
+namespace cg {
 
 static bool idc(unsigned char c) {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '$' || c >= 0x80;
@@ -1094,4 +1094,4 @@ Fn parse_function(Module &m, std::string_view text) {
   return std::move(p.f);
 }
 
-}  // namespace x64cg
+}  // namespace cg

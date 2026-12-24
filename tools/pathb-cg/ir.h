@@ -1,4 +1,4 @@
-// Path B's own x86-64 code generator (docs/notes/pathb-x64cg.md): the IL's functions in SSA form, and the machine code's form.
+// Path B's own x86-64 code generator (docs/notes/pathb-cg.md): the IL's functions in SSA form, and the machine code's form.
 #pragma once
 #include <cstdint>
 #include <cstring>
@@ -6,7 +6,7 @@
 #include <string_view>
 #include <vector>
 
-namespace x64cg {
+namespace cg {
 
 // A function this back end does not compile (it goes to QBE); the text says why.
 struct Refuse {
@@ -383,4 +383,4 @@ void emit(const Module &m, MFn &f, std::string &out, int &labels, std::vector<st
 void emit_pool(const Pool &pool, std::string &out);
 void emit_ref(const std::string &name, std::string &out);
 
-}  // namespace x64cg
+}  // namespace cg

@@ -3,7 +3,7 @@
 
 #include "ir.h"
 
-namespace x64cg {
+namespace cg {
 
 namespace {
 
@@ -1096,4 +1096,4 @@ void emit_pool(const Pool &pool, std::string &out) {
   }
 }
 
-}  // namespace x64cg
+}  // namespace cg

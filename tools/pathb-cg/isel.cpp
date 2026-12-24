@@ -4,7 +4,7 @@
 
 #include "ir.h"
 
-namespace x64cg {
+namespace cg {
 
 namespace {
 
@@ -1311,4 +1311,4 @@ MFn select(Module &m, Fn &f, Pool &pool) {
   return std::move(s.mf);
 }
 
-}  // namespace x64cg
+}  // namespace cg

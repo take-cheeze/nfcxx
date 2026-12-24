@@ -89,7 +89,7 @@ covers say so.
 | [pathb-longdouble.md](notes/pathb-longdouble.md) | Path B `long double`: 16-byte objects, helper calls compiled by gcc, x87 thunks for the C calling convention; tests and named limits. |
 | [pathb-select-flags.md](notes/pathb-select-flags.md) | A select keeps its compare's flags (QBE fork `amd64/isel.c`, `3rd/qbe` at 65122ff): the branchy kernel 0.63 s to 0.48 s, checksums unchanged, the SSA-to-QBE regression passes. |
 | [pathb-qbe-as.md](notes/pathb-qbe-as.md) | Path B's assembler, `tools/qbe-as` (x86-64, i386, arm64, riscv64; `NFCXX_PATHB_AS=gas` turns it off), its encoder for JITs, what it takes, how it is kept equal to GNU as, and the fallback. `tests/qbe-as/run.sh`. |
-| [pathb-x64cg.md](notes/pathb-x64cg.md) | `tools/x64cg`: our own code generator for x86-64 Linux in QBE's place (`NFCXX_PATHB_CODEGEN=x64`; QBE stays the default and the fallback), its stages, what it refuses, how it is checked and measured. `tests/pathb-x64cg/run.sh`. |
+| [pathb-cg.md](notes/pathb-cg.md) | `tools/pathb-cg`: our own code generator in QBE's place (the default for x86-64 Linux; `NFCXX_PATHB_CODEGEN=qbe` is QBE, which stays the fallback), its stages, what it refuses, how it is checked and measured. `tests/pathb-cg/run.sh`. |
 | [pathb-default.md](notes/pathb-default.md) | Path B as the default backend on x86-64 Linux: when it is chosen, what falls back to qbe, the per-program fallback, and how to go back (`NFCXX_BACKEND=qbe`). |
 | [pathb-stage1.md](notes/pathb-stage1.md) | Path B harness: a `cpfe` with our own back end that dumps EDG's lowered IL (historical; harness still used). |
 | [pathb-stage2.md](notes/pathb-stage2.md) | The mid-level IR: structured control flow, typed three-address form, explicit checks; spec and coverage. |

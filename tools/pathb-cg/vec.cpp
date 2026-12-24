@@ -16,7 +16,7 @@
 
 #include "ir.h"
 
-namespace x64cg {
+namespace cg {
 namespace {
 
 struct Vectorizer {
@@ -589,4 +589,4 @@ bool vectorize(Fn &f, const Options &opt) {
   return any;
 }
 
-}  // namespace x64cg
+}  // namespace cg

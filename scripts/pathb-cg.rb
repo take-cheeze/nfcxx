@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 #
-# Path B's own x86-64 code generator (tools/x64cg, docs/notes/pathb-x64cg.md). Prints its path, building it with the host C++ compiler
+# Path B's own x86-64 code generator (tools/pathb-cg, docs/notes/pathb-cg.md). Prints its path, building it with the host C++ compiler
 # (CXX) first when it is missing or older than a source. Several at once build it once. A build that fails leaves FILE.failed, which
 # scripts/pathb-cc.rb looks at.
 #   --quiet   print nothing
@@ -9,9 +9,9 @@ require "fileutils"
 require "tmpdir"
 
 root = File.expand_path("..", __dir__)
-all = Dir.glob("#{root}/tools/x64cg/*.{cpp,h}").sort
-out = "#{root}/build/x64cg"
-bin = "#{out}/x64cg"
+all = Dir.glob("#{root}/tools/pathb-cg/*.{cpp,h}").sort
+out = "#{root}/build/pathb-cg"
+bin = "#{out}/pathb-cg"
 stale = -> { !File.file?(bin) || all.any? { |s| File.mtime(s) > File.mtime(bin) } }
 if stale.call
   FileUtils.mkdir_p(out)
@@ -24,11 +24,11 @@ if stale.call
       srcs = all.grep(/\.cpp\z/)
       objs = srcs.map { |s| "#{tmp}/#{File.basename(s, '.cpp')}.o" }
       ok = srcs.zip(objs).map { |s, o| Thread.new { system(*cxx, "-O2", "-std=c++17", "-c", s, "-o", o) } }.map(&:value).all?
-      unless ok && system(*cxx, "-static-libstdc++", "-static-libgcc", *objs, "-o", "#{tmp}/x64cg")
+      unless ok && system(*cxx, "-static-libstdc++", "-static-libgcc", *objs, "-o", "#{tmp}/pathb-cg")
         FileUtils.touch("#{bin}.failed")
         exit(1)
       end
-      File.rename("#{tmp}/x64cg", bin)
+      File.rename("#{tmp}/pathb-cg", bin)
       FileUtils.rm_f("#{bin}.failed")
     end
   end

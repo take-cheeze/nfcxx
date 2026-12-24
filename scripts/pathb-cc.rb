@@ -70,8 +70,9 @@ def built_tool(name, sources)
   system({ "CXX" => "c++" }, *build, err: File::NULL) && fresh.call(exe) ? exe : nil
 end
 
-# The parts of tools/x64cg, Path B's own x86-64 code generator (docs/notes/pathb-x64cg.md)
-X64CG_SOURCES = %w[ir.h main.cpp parse.cpp opt.cpp isel.cpp regalloc.cpp emit.cpp].freeze
+# The parts of tools/pathb-cg, Path B's own x86-64 code generator (docs/notes/pathb-cg.md)
+PATHB_CG_SOURCES = %w[ir.h main.cpp parse.cpp opt.cpp vec.cpp isel.cpp regalloc.cpp emit.cpp].freeze
+PATHB_CG_TARGETS = %w[amd64_sysv].freeze   # QBE's names
 
 # Assembles x86-64, i386 (--m16 too), arm64 and riscv64 ELF with tools/qbe-as, whose objects are those of "cc -c", Windows x64 COFF, as MinGW's as,
 # and Mach-O for macOS 11 and later, as clang's (MACOSX_DEPLOYMENT_TARGET leaves it to "cc -c", which knows it).
@@ -374,12 +375,6 @@ def ssa_build_status(timeout_s, args, err, size)
 end
 
 qbe = ENV["QBE"].to_s.empty? ? File.join(ROOT, "build", "qbe", "qbe") : ENV["QBE"]
-# NFCXX_PATHB_CODEGEN=x64: x86-64 Linux code from tools/x64cg, which scripts/pathb-ssa-build runs in QBE's place (qbe: the default)
-codegen = ENV["NFCXX_PATHB_CODEGEN"].to_s
-die("pathb-cc: NFCXX_PATHB_CODEGEN=#{codegen}: qbe or x64") unless ["", "qbe", "x64"].include?(codegen)
-# (x64cg runs QBE for what it refuses only)
-die("pathb-cc: no QBE at #{qbe}; run scripts/setup-qbe.sh") unless codegen == "x64" || File.executable?(qbe)
-die("pathb-cc: tools/x64cg cannot be built (scripts/x64cg.rb)") if codegen == "x64" && !built_tool("x64cg", X64CG_SOURCES)
 qbe_target_env = ENV["PATHB_QBE_TARGET"].to_s
 qbe_t = qbe_target_env.empty? ? [] : ["-t", qbe_target_env]
 qbe_target = qbe_target_env.empty? ? HostSys.qbe_target : qbe_target_env
@@ -565,6 +560,19 @@ if mingw == 1
 end
 
 die("pathb-cc: --openmp is for x86-64 and arm64 Linux, not --i386, --target=mingw64 or --target=csky") if openmp == 1 && (i386 == 1 || mingw == 1 || csky == 1)
+
+# What makes the assembly (docs/notes/pathb-cg.md). NFCXX_PATHB_CODEGEN=own: tools/pathb-cg, which scripts/pathb-ssa-build runs in QBE's
+# place and which runs QBE for a function that it refuses; =qbe: QBE. Unset: tools/pathb-cg for the targets it has, when it can be
+# built, but QBE for --avx2, which only QBE's vectorizer has.
+codegen = ENV["NFCXX_PATHB_CODEGEN"].to_s
+die("pathb-cc: NFCXX_PATHB_CODEGEN=#{codegen}: own or qbe") unless ["", "own", "qbe"].include?(codegen)
+if codegen.empty?
+  codegen = "own" if emitter == "ssa" && PATHB_CG_TARGETS.include?(qbe_target) && avx2 == 0 && built_tool("pathb-cg", PATHB_CG_SOURCES)
+elsif codegen == "own" && !built_tool("pathb-cg", PATHB_CG_SOURCES)
+  die("pathb-cc: tools/pathb-cg cannot be built (scripts/pathb-cg.rb)")
+end
+own_codegen = codegen == "own" ? ["--own-codegen"] : []   # (an option: the compiled helper cannot change ENV)
+die("pathb-cc: no QBE at #{qbe}; run scripts/setup-qbe.sh") unless (codegen == "own" && emitter == "ssa") || File.executable?(qbe)
 
 tmp = Dir.mktmpdir("pathb-cc")
 at_exit { FileUtils.rm_rf(tmp) }
@@ -878,7 +886,7 @@ if il_only
   ldopt.delete("--data-sections")
 end
 il_opts = il_only ? ["--il=#{out}", "--il-only"] : []
-ssa_args = ["--qbe=#{qbe}", "-o", s_path, *il_opts, *i386opt, *pic, *nopie, *ldopt, *safe, *asan, *prof, *prof_cxx, *debug, ir]
+ssa_args = ["--qbe=#{qbe}", "-o", s_path, *own_codegen, *il_opts, *i386opt, *pic, *nopie, *ldopt, *safe, *asan, *prof, *prof_cxx, *debug, ir]
 # A large unit: its code is generated in parts, side by side (docs/notes/pathb-lto.md, "Partitions"; scripts/pathb-lto.rb
 # --parts), as a link's merged module is. On sqlite3.c, 30 MB of IR after the passes, the SSA stage and QBE are two thirds of
 # the compile on one processor. From NFCXX_PARTS_MIN_IR bytes of function text after the passes (default 1 MiB; 0: never; the

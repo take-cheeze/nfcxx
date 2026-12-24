@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 #
-# Random counted loops over arrays, for the vectorizer of tools/x64cg: `loops.rb SEED N` prints N functions (QBE IL) and a main that runs
+# Random counted loops over arrays, for the vectorizer of tools/pathb-cg: `loops.rb SEED N` prints N functions (QBE IL) and a main that runs
 # each for many lengths, starts and distances of the arrays, and prints a checksum of all memory and of the result. Integer sums, and
 # floats that are only small integers: any order of a sum gives the same.
 seed = Integer(ARGV[0])
