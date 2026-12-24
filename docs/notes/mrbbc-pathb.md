@@ -2048,7 +2048,7 @@ collection is constant.
   compared. Not in the main program or a class body, whose literal runs (`mrbbc_lit_run`) take the loads, and not in a
   function with unboxed Floats.
 
-The rule is a closed-world rule (`ary_include_is_core` in `mrb_lower_passes.hpp`, as CASE_LIT's `case_eq_is_core`):
+The rule is a closed-world rule (`ary_operand_core` in `mrb_lower_passes.hpp`, as CASE_LIT's `case_eq_is_core`):
 `include?` of a literal Array must be the core's. Every def of the name must be an instance method of a class body other
 than Array's or one of its ancestors' (Enumerable, Comparable, Kernel, Object, BasicObject); a def in a module, at the top
 level, on a singleton or in a block turns the rule off, as do an alias, a native method or a gem's Ruby of that name,
