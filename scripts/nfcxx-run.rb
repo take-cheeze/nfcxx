@@ -22,6 +22,8 @@
 # (cmd > FILE) and APP FILE (cmd >> FILE). JOBS N runs the RUN lines after it that run one program N at a time
 # (run_jobs). RUN ensure_tool DIR OUT is the bash's ensure_tool: it builds DIR with ninja when OUT is missing or older
 # than a source of DIR, under the lock OUT.lock.
+# GATE ARGV... (-fborrowck) is a check of the unit that the next RUN compiles. The two run at the same time (run_gated): the compile
+# writes beside its -o FILE, which it becomes once the check has passed. A check that fails ends the plan with its status.
 # Blank lines and lines that start with # are skipped. A plan is read and checked in full before it runs.
 # When a plan runs, each field that is ROOT or starts with ROOT/ has ROOT replaced by --root, and TMP likewise by --tmp (also after
 # -I or --NAME=, as in -IROOT/lib and --gen_c_file_name=TMP/out.c); and a
@@ -44,7 +46,7 @@ require_relative "trace"
 
 PORT = File.expand_path("nfcxx-loop.rb", __dir__)
 ROOT_DEFAULT = File.expand_path("..", __dir__)
-KINDS = %w[ENV RUN EXEC CP CAT LN TRACE TIMELOG START SPAN SPANF ENV1 OUT APP JOBS CHECK STORE].freeze
+KINDS = %w[ENV RUN GATE EXEC CP CAT LN TRACE TIMELOG START SPAN SPANF ENV1 OUT APP JOBS CHECK STORE].freeze
 TRACE_KINDS = %w[TRACE TIMELOG START SPAN SPANF].freeze
 # ENV1, OUT and APP are the prefixes of the next RUN or EXEC (the bash's NAME=VALUE cmd, cmd > FILE and cmd >> FILE): they
 # apply to that command only. JOBS N is the bash's ptxas parallelism (run_jobs).
@@ -131,6 +133,8 @@ def parse_plan(text)
     when "CHECK"
       raise PlanError, "line #{number}: CHECK needs exit, or gcc BEFORE AFTER ARGV..." unless
         (fields == ["exit"]) || (fields.size >= 4 && fields[0] == "gcc")
+    when "GATE"
+      raise PlanError, "line #{number}: GATE needs a command" if fields.empty?
     when "STORE"
       raise PlanError, "line #{number}: STORE needs OBJ ENTRY REMOTE" unless fields.size == 3
     end
@@ -178,6 +182,38 @@ rescue SystemCallError => e
   e.is_a?(Errno::ENOENT) ? 127 : 126
 ensure
   FileUtils.rm_rf(lto_dir) if lto_dir
+end
+
+# A GATE and the RUN after it: the check GATE and the compile ARGV at once. [the check's status, the compile's]. What the compile
+# says is printed after the check's, and not at all when the check failed (its object is dropped then too, and FILE is as it was).
+def run_gated(env, gate, argv)
+  at = argv.rindex("-o")
+  dst = at && argv[at + 1]
+  # (an output that is no regular file, /dev/null, is written directly)
+  tmp = dst && (File.file?(dst) || !File.exist?(dst)) ? "#{dst}.gate#{Process.pid}.o" : nil
+  argv = argv[0..at] + [tmp] + argv[(at + 2)..] if tmp
+  dir = Dir.mktmpdir("nfcxx-gate")
+  begin
+    said = File.join(dir, "err")
+    $stdout.flush
+    $stderr.flush
+    pids = [Process.spawn(env, [gate[0], gate[0]], *gate[1..]), Process.spawn(env, [argv[0], argv[0]], *argv[1..], err: said)]
+    checked, built = pids.map do |pid|
+      Process.wait(pid)
+      $?.exitstatus || 128 + $?.termsig
+    end
+    if checked.zero?
+      $stderr.write(File.binread(said))
+      File.rename(tmp, dst) if tmp && built.zero? && File.file?(tmp)
+    end
+    [checked, built]
+  ensure
+    FileUtils.rm_rf(dir)
+    FileUtils.rm_f(tmp) if tmp
+  end
+rescue SystemCallError => e
+  $stderr.puts "nfcxx-run: #{argv[0]}: #{e.message}"
+  [e.is_a?(Errno::ENOENT) ? 127 : 126, 0]
 end
 
 # RUN ensure_tool DIR OUT: the bash's ensure_tool. OUT is fresh when it is executable and no source file of DIR (the top
@@ -329,6 +365,7 @@ def run_plan(plan, env, root, tmp, rec, state)
   vars = {}      # START variables: clock readings for SPAN
   prefix = { env: {}, out: nil }   # ENV1, OUT and APP: for the next RUN or EXEC only
   failed = 0     # the status of the last RUN when it failed (the bash's prc)
+  gate = nil     # the command of a GATE line, for the next RUN
   resume = 0     # the next line to run (past the RUN lines a JOBS line ran)
   last = -1      # the index of the last line the loop looked at
   plan.each_with_index do |(kind, fields), index|
@@ -342,6 +379,17 @@ def run_plan(plan, env, root, tmp, rec, state)
       next
     end
     args = fields.map { |field| expand(field, root, tmp) }
+    if kind == "GATE"
+      gate = args
+      next
+    end
+    if kind == "RUN" && gate
+      checked, failed = run_gated(env.merge(exported).merge(prefix[:env]), gate, args)
+      return checked unless checked.zero?
+      gate = nil
+      prefix = { env: {}, out: nil }
+      next
+    end
     if kind == "CHECK"
       prc = failed
       failed = 0

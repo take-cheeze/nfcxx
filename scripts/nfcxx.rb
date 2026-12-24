@@ -269,7 +269,7 @@ def helper_cmd(script) = NfcxxMrbbc.script_command(script, RbConfig.ruby)
 PLAN_KINDS = %w[RUN EXEC CP CAT LN ENV].freeze
 # the kinds of a Path B plan (scripts/nfcxx-pathb.rb --tabs --checks --live): its compiles and links, the CHECK after each
 # pathb-cc, and the trace and time log lines
-PATHB_KINDS = %w[RUN EXEC CP TRACE TIMELOG START SPAN SPANF CHECK].freeze
+PATHB_KINDS = %w[RUN GATE EXEC CP TRACE TIMELOG START SPAN SPANF CHECK].freeze
 
 def plan_text?(out)
   first = out.lines.first
@@ -352,7 +352,7 @@ def pathb_plan_text(text)
   cmd = NfcxxMrbbc.script_command("pathb-cc.rb", RbConfig.ruby)
   return text unless cmd.size == 1
 
-  text.gsub(%r{^RUN\tROOT/scripts/pathb-cc\.rb\t}) { "RUN\t#{cmd[0]}\t" }
+  text.gsub(%r{^(RUN|GATE)\tROOT/scripts/pathb-cc\.rb\t}) { "#{$1}\t#{cmd[0]}\t" }
 end
 
 # runs a plan text with the runner (scripts/nfcxx-run.rb --plan); returns its status

@@ -138,15 +138,14 @@ class PlanExec < StandardError
 end
 
 DRIVER = "ROOT/nfcxx".freeze
-# -fborrowck (the driver exports NFCXX_BORROWCK=1): the compile's borrow check runs first, as a gate step (pathb-cc.rb
-# --borrow-gate). A lifetime error ends the plan (CHECK exit), so the Path B compile's gcc fallback cannot build the program
-# anyway. A construct the checker refuses is a note, and the compile goes on.
+# -fborrowck (the driver exports NFCXX_BORROWCK=1): the compile after this line is checked while it runs (pathb-cc.rb
+# --borrow-gate, a GATE line of the plan: scripts/nfcxx-run.rb). A lifetime error ends the plan, so the Path B compile's gcc
+# fallback cannot build the program anyway. A construct the checker refuses is a note, and the compile's result stands.
 def borrowck_gate(lines, argv, on)
   return unless on
   gate = argv.dup
   gate.insert(1, "--borrow-gate")
-  lines << ["RUN", *gate]
-  lines << ["CHECK", "exit"]
+  lines << ["GATE", *gate]
 end
 
 def proof_gate(lines, argv, on)
@@ -688,8 +687,8 @@ class Plan
   def pathb_cc(source, dst)
     cuda = @cuda_unit ? ["--cuda"] : []   # cuda_opts of the bash: the host copy of a .cu input is compiled with --cuda
     argv = [PATHB_CC, *@pb_flags, "-std=c++#{@std}", *@cflags, *@pb_pre, *cuda, source, "-o", dst]
-    borrowck_gate(@lines, argv, borrowck_on?)
     proof_gate(@lines, argv, proof_on?)
+    borrowck_gate(@lines, argv, borrowck_on?)
     @lines << ["RUN", *argv]
     @facts.status(source)
   end

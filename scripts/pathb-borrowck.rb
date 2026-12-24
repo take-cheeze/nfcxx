@@ -579,6 +579,7 @@ class BorrowCallEffects
     copy = dup
     entries = @entries.dup
     copy.entries = entries
+    copy.log = nil
     copy.reset_virtual
     if form
       entries[name] = parse(form)[1]
@@ -1003,7 +1004,15 @@ class BorrowCallEffects
             throws: bh(f[3]) == 'may-throw', noreturn: f[3].length == 2, variadic: variadic, optional: optional, transient: transient, kept: kept, positions: positions, headers: headers, manipulator: manipulator, rends: rends}]
   end
 
+  # What lookup gave for each name asked for, while it is set (SummaryInference#clean?).
+  attr_accessor :log
+
   def lookup(name)
+    return find_entry(name) unless @log
+    @log[name] = find_entry(name)
+  end
+
+  def find_entry(name)
     entry = @entries[name]
     return callable_entry(name, entry) if entry && entry[:declared] && (SYSTEM_CALLABLE.key?(name) || SYSTEM_LFUNCTOR.key?(name))
     return entry if entry
@@ -8277,6 +8286,7 @@ class SummaryInference
     @effects = effects
     @infer_loan_ends = infer_loan_ends
     @inferred = []
+    @clean = {} # NAME => what lookup gave in each run that found nothing (clean?)
     @unsummarized = {} # NAME => the callee without a contract that its body calls
     @callees = {}
     @functions.each do |name, f|
@@ -8694,8 +8704,7 @@ class SummaryInference
       candidate = form.dup
       candidate[2] = returns
       begin
-        verified = LocalLifetime.new(f, @infer_loan_ends, @layouts, @effects.with(name, candidate), @abi_sizes)
-        verified.run
+        verified = run_with(f, name, candidate)
       rescue BorrowRefused, BadIR
         return form
       end
@@ -8747,8 +8756,7 @@ class SummaryInference
       candidate = form.dup
       candidate[2] = form[2] + members
       begin
-        verified = LocalLifetime.new(f, @infer_loan_ends, @layouts, @effects.with(name, candidate), @abi_sizes)
-        verified.run
+        verified = run_with(f, name, candidate)
       rescue BorrowRefused, BadIR
         return form
       end
@@ -8782,8 +8790,7 @@ class SummaryInference
         candidate = form.dup
         candidate[2] = form[2] + extra
         begin
-          verified = LocalLifetime.new(f, @infer_loan_ends, @layouts, @effects.with(name, candidate), @abi_sizes)
-          verified.run
+          verified = run_with(f, name, candidate)
         rescue BorrowRefused, BadIR
           next
         end
@@ -8807,8 +8814,7 @@ class SummaryInference
     candidate = form.dup
     candidate[6] = ['args'] + weaker
     begin
-      verified = LocalLifetime.new(f, @infer_loan_ends, @layouts, @effects.with(name, candidate), @abi_sizes)
-      verified.run
+      verified = run_with(f, name, candidate)
     rescue BorrowRefused, BadIR
       return form
     end
@@ -8828,8 +8834,7 @@ class SummaryInference
     candidate = found.dup
     candidate[2] = reads
     begin
-      again = LocalLifetime.new(f, @infer_loan_ends, @layouts, @effects.with(name, candidate), @abi_sizes)
-      again.run
+      again = run_with(f, name, candidate)
     rescue BorrowRefused, BadIR
       return [found, run]
     end
@@ -8856,8 +8861,7 @@ class SummaryInference
     narrowed = form.dup
     narrowed[2] = returns.reject { |g| g.is_a?(Array) && g[0] == 'held' } + kept
     begin
-      again = LocalLifetime.new(f, @infer_loan_ends, @layouts, @effects.with(name, narrowed), @abi_sizes)
-      again.run
+      again = run_with(f, name, narrowed)
     rescue BorrowRefused, BadIR
       return [nil, nil]
     end
@@ -8887,6 +8891,27 @@ class SummaryInference
 
   def verified?(checker)
     checker.errors.empty? || body_errors?(checker)
+  end
+
+  # The body checked with the summary FORM.
+  def run_with(f, name, form)
+    effects = @effects.with(name, form)
+    effects.log = {}
+    checker = LocalLifetime.new(f, @infer_loan_ends, @layouts, effects, @abi_sizes)
+    checker.run
+    note_clean(name, checker, effects)
+    checker
+  end
+
+  def note_clean(name, checker, effects)
+    (@clean[name] ||= []) << effects.log if checker.errors.empty? && !checker.vague
+    effects.log = nil
+  end
+
+  # Whether a run of the search found nothing to report in the function NAME, with every contract it asked for (its own included) as it
+  # is in the end: the check of the function would be that run again.
+  def clean?(name)
+    (@clean[name] || []).any? { |log| log.all? { |callee, entry| @effects.lookup(callee) == entry } }
   end
 
   # A body that calls a function without a contract is refused whatever its own summary says: once a candidate was refused for that,
@@ -8998,8 +9023,10 @@ class SummaryInference
       checker = nil
       begin
         candidate = @effects.with(name, form)
+        candidate.log = {}
         checker = LocalLifetime.new(f, @infer_loan_ends, @layouts, candidate, @abi_sizes)
         checker.run
+        note_clean(name, checker, candidate)
       rescue BorrowRefused, BadIR => e
         if e.is_a?(BorrowRefused) && checker && checker.no_contract
           @hopeless = checker.no_contract
@@ -10307,6 +10334,7 @@ def main(argv)
     # Refused for a call without a contract, as the search found: only the first refusal is reported.
     callee = refusal && inference && inference.unsummarized[bname(f[1])]
     next if callee && !call_effects.lookup(callee)
+    next if inference && inference.clean?(bname(f[1]))
     checker = LocalLifetime.new(f, infer, semantic_layouts, call_effects, abi_sizes)
     checker.gate = true
     begin
