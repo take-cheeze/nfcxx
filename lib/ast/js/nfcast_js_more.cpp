@@ -112,7 +112,17 @@ FN(reflect_set) {
   // (the only TypeError put_prop raises by itself for an object) into false.
   Value v, cur;
   std::uint8_t fl = 0;
+  Value recv = a.argc > 3 ? a.argv[3] : a[0];
   for (Object* p = o; p; p = p->proto) {
+    if (p->cls == C_TYPEDARRAY && (k.is_index || I.ta_no_element(p, k))) {
+      if (static_cast<TypedArrayObj*>(p)->buf->immutable) return NRes::ret(Value::boolean(false));
+      bool valid = k.is_index && k.index < ta_length(p);
+      if (recv.t == T_OBJ && as_obj(recv) == p) {
+        TRY(ta_put_index(I, p, k.is_index ? k.index : 0xffffffffu, a[2]));
+        return NRes::ret(Value::boolean(true));
+      }
+      if (!valid) return NRes::ret(Value::boolean(true));
+    }
     if (p->is_proxy) {
       int r = I.px_set(p, k, a[2], a.argc > 3 ? a.argv[3] : a[0]);
       if (r < 0) return NRes::err();
@@ -129,7 +139,6 @@ FN(reflect_set) {
     if (!(fl & P_WRITABLE)) return NRes::ret(Value::boolean(false));
     break;
   }
-  Value recv = a.argc > 3 ? a.argv[3] : a[0];
   if (recv.t != T_OBJ) return NRes::ret(Value::boolean(false));
   Object* r = as_obj(recv);
   int have = I.get_own(r, k, cur, &fl);
@@ -144,6 +153,15 @@ FN(reflect_set) {
     Value extra[2] = {I.key_value(k), ov(d)}, ok;
     TRY(I.px_call(r, "pxDefine", extra, 2, ok));
     return NRes::ret(Value::boolean(I.truthy(ok)));
+  }
+  if (r->cls == C_TYPEDARRAY && (k.is_index || I.ta_no_element(r, k))) {
+    if (have) TRY(ta_put_index(I, r, k.index, a[2]));
+    return NRes::ret(Value::boolean(have));
+  }
+  if (r->cls == C_ARRAY && !k.is_index && k.atom == I.a_length) {
+    bool ok;
+    TRY(I.set_array_length(static_cast<Array*>(r), a[2], ok));
+    return NRes::ret(Value::boolean(ok));
   }
   if (!have && !r->extensible) return NRes::ret(Value::boolean(false));
   TRY(I.define_own(r, k, a[2], have ? fl : static_cast<std::uint8_t>(P_ALL)));
@@ -200,7 +218,7 @@ FN(reflect_setPrototypeOf) {
     return NRes::ret(Value::boolean(I.truthy(r)));
   }
   if (p == o->proto) return NRes::ret(Value::boolean(true));
-  if (!o->extensible) return NRes::ret(Value::boolean(false));
+  if (!o->extensible || o == I.object_proto) return NRes::ret(Value::boolean(false));
   for (Object* q = p; q && !q->is_proxy; q = q->proto)
     if (q == o) return NRes::ret(Value::boolean(false));
   o->proto = p;

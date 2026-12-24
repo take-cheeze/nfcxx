@@ -295,6 +295,8 @@ struct FuncProto : GcObj {
   int nlocals = 0;
   int max_stack = 0;
   std::vector<int> mapped_params;  // MAPPED_ARGS: the parameters the arguments object shares
+  bool builtin = false;   // the prelude's
+  bool unmapped = false;  // its parameter list is not simple: `arguments` is as in strict code
   int rest_slot = -1, args_slot = -1, self_slot = -1, this_slot = -1;  // this_slot: DERIVED_THIS
   std::uint8_t fkind = F_NORMAL;
   bool strict = false;
@@ -372,6 +374,7 @@ bool regex_search(RegexProg* p, const std::u16string& s, std::size_t from, bool 
 struct ArrayBufferObj : Object {
   std::vector<std::uint8_t> bytes;
   bool detached = false;
+  bool immutable = false;
   bool shared = false;     // a SharedArrayBuffer: it grows instead of resizing and is never detached
   double max_length = -1;  // resizable up to this many bytes; -1: fixed
 };
@@ -390,7 +393,9 @@ struct DataViewObj : Object {
 };
 
 // nfcast_js_typed.cpp: a typed array's length now (0 when detached or out of bounds) and its elements.
+bool ta_out_of_bounds(TypedArrayObj* t);
 std::size_t ta_length(Object* o);
+bool ta_can_freeze(Object* o);  // no elements now nor later, or an immutable buffer
 bool ta_get_index(StateImpl& I, Object* o, std::uint32_t i, Value& out);  // false: no such element
 bool ta_put_index(StateImpl& I, Object* o, std::uint32_t i, Value v);  // false: the conversion threw
 void init_lib_typed(StateImpl& I);
@@ -398,6 +403,7 @@ void init_lib_typed(StateImpl& I);
 struct RegexObj : Object {
   RegexProg* prog = nullptr;
   Str *source = nullptr, *flags = nullptr;
+  bool subclass = false;  // made for a new.target other than RegExp: compile() refuses it
 };
 
 // What OP_GDECL does with a top-level name of a script (GlobalDeclarationInstantiation): first the checks of every name,
@@ -430,6 +436,7 @@ struct GenObj : Object {
     Value v, resolve, reject;
   };
   bool agen = false;
+  bool yielding = false;  // an async generator's: suspended at a yield (not in a yield*)
   bool awaiting = false;  // suspended at an await (not at a yield): a settled promise resumes it, not a request
   std::vector<Request> queue;
 };
@@ -533,7 +540,8 @@ struct StateImpl {
   // ---- intrinsics ----
   Object *global = nullptr, *object_proto = nullptr, *function_proto = nullptr, *array_proto = nullptr, *error_proto = nullptr,
          *string_proto = nullptr, *number_proto = nullptr, *boolean_proto = nullptr, *symbol_proto = nullptr, *bigint_proto = nullptr,
-         *map_proto = nullptr, *set_proto = nullptr, *iter_proto = nullptr;
+         *map_proto = nullptr, *set_proto = nullptr, *iter_proto = nullptr,  // the array iterators'
+         *map_iter_proto = nullptr, *set_iter_proto = nullptr, *string_iter_proto = nullptr;
   std::vector<std::pair<std::string, Object*>> error_protos;  // "TypeError" -> TypeError.prototype
   Symbol *sym_iterator = nullptr, *sym_asyncIterator = nullptr, *sym_hasInstance = nullptr, *sym_toPrimitive = nullptr,
          *sym_toStringTag = nullptr, *sym_species = nullptr, *sym_isConcatSpreadable = nullptr, *sym_unscopables = nullptr;
@@ -626,6 +634,9 @@ struct StateImpl {
     GcObj* fn;
     std::uint32_t at;  // where the property is in RegExp.prototype's list
   };
+  // RegExp.$1, lastMatch and the rest: the string and the captures of the last match, and RegExp.input as assigned.
+  Str *rx_last = nullptr, *rx_input = nullptr;
+  std::vector<int> rx_last_caps;
   std::vector<RxWatch> rx_orig;  // see PRISTINE (nfcast_js_regex.cpp)
   Function* new_function(std::uint8_t kind);
   Function* new_native(const char* name, NativeFn fn, int length, void* data = nullptr);
@@ -687,6 +698,14 @@ struct StateImpl {
   int put_prop(Value base, const Key& k, Value v, Value* setter = nullptr);
   bool get(Value base, GcObj* atom, Value& out) { return get_prop(base, key_atom(atom), out) >= 0; }
   bool put(Value base, GcObj* atom, Value v) { return put_prop(base, key_atom(atom), v) >= 0; }
+  bool put_strict(Value base, const Key& k, Value v);  // a refused write throws
+  // Whether Object.prototype or Array.prototype has an index property, which an array's hole then reads as.
+  bool proto_indexed() const { return object_proto_indexed || static_cast<Array*>(array_proto)->sparse || !static_cast<Array*>(array_proto)->elems.empty(); }
+  Object* iter_proto_of(IterObj* it);
+  // Whether walking V needs no call: its iterator and that iterator's `next` are the built-in ones.
+  bool plain_iteration(Object* o);
+  bool proxy_live(Object* o);  // false, with a TypeError: O is a revoked proxy
+  bool native_next(Object* proto, Value fn);  // FN is the `next` PROTO, an iterator prototype, was made with
   bool has_prop(Object* o, const Key& k) { return has_prop3(o, k) > 0; }
   int has_prop3(Object* o, const Key& k);  // -1: a proxy's trap threw
   // Proxy: the prelude's HELPER called with the proxy's target, its handler and EXTRA.

@@ -18,7 +18,9 @@ namespace js {
 Object* proto_for(StateImpl& I, const CallArgs& a, Object* dflt) {
   if (a.new_target.t == T_OBJ) {
     Value pv = I.get_data(as_obj(a.new_target), I.a_prototype);
+    if (pv.t != T_OBJ && !I.get(a.new_target, I.a_prototype, pv)) return nullptr;
     if (pv.t == T_OBJ) return as_obj(pv);
+    if (as_obj(a.new_target)->is_proxy && !I.proxy_live(as_obj(a.new_target))) return nullptr;
   }
   return dflt;
 }
@@ -49,7 +51,12 @@ static bool rel_arg(StateImpl& I, Value v, double len, double dflt, double& out)
 
 FN(object_ctor) {
   StateImpl& I = *S.I;
-  if (a[0].is_nullish()) return NRes::ret(ov(I.new_object(proto_for(I, a, I.object_proto))));
+  Prop* own = I.find_own(I.object_proto, I.a_constructor);
+  if (a[0].is_nullish() || (a.new_target.t == T_OBJ && own && a.new_target.p != own->v.p)) {  // a subclass takes no object
+    Object* proto = proto_for(I, a, I.object_proto);
+    TRY(proto);
+    return NRes::ret(ov(I.new_object(proto)));
+  }
   Object* o;
   TRY(I.to_object(a[0], o));
   return NRes::ret(ov(o));
@@ -68,7 +75,7 @@ FN(object_keys) {
   TRY(I.to_object(a[0], o));
   int what = static_cast<int>(reinterpret_cast<std::intptr_t>(data));
   std::vector<Value> keys;
-  TRY(I.own_keys(o, keys, true, true, false));
+  TRY(I.own_keys(o, keys, what == 0, true, false));
   Array* r = I.new_array();
   for (Value k : keys) {
     if (what == 0) {
@@ -76,6 +83,10 @@ FN(object_keys) {
       continue;
     }
     Value v;
+    std::uint8_t fl = 0;  // looked at one by one: a getter may change the ones after it
+    int have = I.get_own(o, I.key_of(as_str(k)), v, &fl);
+    TRY(have >= 0);
+    if (!have || !(fl & P_ENUM)) continue;
     TRY(I.get_prop(ov(o), I.key_of(as_str(k)), v) >= 0);
     if (what == 1) {
       r->elems.push_back(v);
@@ -98,13 +109,17 @@ FN(object_assign) {
     Object* src;
     TRY(I.to_object(a.argv[i], src));
     std::vector<Value> keys;
-    TRY(I.own_keys(src, keys, true, true, true));
+    TRY(I.own_keys(src, keys, false, true, true));
     for (Value kv : keys) {
       Key k;
       Value v;
       TRY(I.to_key(kv, k));
+      std::uint8_t fl = 0;
+      int have = I.get_own(src, k, v, &fl);
+      TRY(have >= 0);
+      if (!have || !(fl & P_ENUM)) continue;
       TRY(I.get_prop(ov(src), k, v) >= 0);
-      TRY(I.put_prop(ov(t), k, v) >= 0);
+      TRY(I.put_strict(ov(t), k, v));
     }
   }
   return NRes::ret(ov(t));
@@ -112,6 +127,10 @@ FN(object_assign) {
 
 // Defines K on O from a property descriptor object.
 bool define_from_desc(StateImpl& I, Object* o, const Key& k, Value desc, bool* rejected) {
+  auto same_value = [&](Value x, Value y) {
+    if (x.t == T_NUM && y.t == T_NUM) return (x.n != x.n && y.n != y.n) || (x.n == y.n && std::signbit(x.n) == std::signbit(y.n));
+    return I.strict_equals(x, y);
+  };
   if (rejected) *rejected = false;
   if (desc.t != T_OBJ) return I.throw_type("Property description must be an object: %s", I.inspect(desc, 1).c_str());
   if (o->is_proxy) {
@@ -122,6 +141,7 @@ bool define_from_desc(StateImpl& I, Object* o, const Key& k, Value desc, bool* r
     *rejected = true;
     return true;
   }
+  bool typed = o->cls == C_TYPEDARRAY && (k.is_index || I.ta_no_element(o, k));
   if (as_obj(desc)->is_proxy) {  // read once, through its traps, into a plain object
     if (!I.call(I.get_data(I.generics, I.intern_ascii("toDesc")), Value(), &desc, 1, desc)) return false;
   }
@@ -153,12 +173,24 @@ bool define_from_desc(StateImpl& I, Object* o, const Key& k, Value desc, bool* r
   if (has_value && !I.get(desc, I.a_value, value)) return false;
   // What the object refuses: a new property when it is not extensible, a change to a non-configurable one.
   bool no = false;
+  if (typed) {
+    no = !have || accessor || (fl & P_ALL) != (old & P_ALL);
+    if (!no && !(old & P_WRITABLE)) no = has_value && !same_value(value, cur);
+    else if (!no) return !has_value || ta_put_index(I, o, k.index, value);
+    if (!no) return true;
+    if (!rejected) return I.throw_type("Cannot redefine property: %s", I.inspect(I.key_value(k), 0).c_str());
+    *rejected = true;
+    return true;
+  }
   if (o->cls == C_ARRAY && !k.is_index && k.atom == I.a_length && has_value) {  // a wrong length is a RangeError before anything else
-    double n;
+    double n, again;
+    if (!I.to_number(value, again)) return false;  // converted twice, which may have changed the array
     std::uint32_t whole;
     if (!I.to_number(value, n)) return false;
     if (n != 4294967295.0 && !is_index_num(n, whole)) return I.throw_error("RangeError", "Invalid array length");
     value = Value::number(n);
+    I.get_own(o, k, cur, &old);
+    if (!I.has_prop(d, I.key_atom(I.a_writable))) fl = (fl & ~P_WRITABLE) | (old & P_WRITABLE);
   }
   if (!have) {
     no = !o->extensible || (o->cls == C_ARRAY && k.is_index && static_cast<Array*>(o)->fixed_len && k.index >= static_cast<Array*>(o)->elems.size());
@@ -169,8 +201,7 @@ bool define_from_desc(StateImpl& I, Object* o, const Key& k, Value desc, bool* r
       Accessor* acc = static_cast<Accessor*>(cur.p);
       no = (has_get && !I.strict_equals(get, acc->get)) || (has_set && !I.strict_equals(set, acc->set));
     } else if (!(old & P_WRITABLE)) {
-      bool same = !has_value || (value.t == T_NUM && cur.t == T_NUM ? (value.n != value.n && cur.n != cur.n) || (value.n == cur.n && std::signbit(value.n) == std::signbit(cur.n))
-                                                                    : I.strict_equals(value, cur));
+      bool same = !has_value || same_value(value, cur);
       no = (fl & P_WRITABLE) || !same;
     }
   }
@@ -264,8 +295,21 @@ FN(object_getPrototypeOf) {
   return NRes::ret(o ? ov(o) : Value::null());
 }
 
+// O.[[SetPrototypeOf]](P), P null for none, of an object that is no proxy: throws when it is refused.
+static bool set_proto(StateImpl& I, Object* o, Object* p) {
+  if (o->proto == p) return true;
+  if (o == I.object_proto) return I.throw_type("Immutable prototype object 'Object.prototype' cannot have their prototype set");
+  if (!o->extensible) return I.throw_type("%s is not extensible", I.inspect(ov(o), 1).c_str());
+  for (Object* q = p; q && !q->is_proxy; q = q->proto)
+    if (q == o) return I.throw_type("Cyclic __proto__ value");
+  o->proto = p;
+  return true;
+}
+
 FN(object_setPrototypeOf) {
   StateImpl& I = *S.I;
+  if (a[0].is_nullish()) return S.error("TypeError", "Object.setPrototypeOf called on null or undefined");
+  if (a[1].t != T_OBJ && !a[1].is_null()) return S.error("TypeError", "Object prototype may only be an Object or null: " + I.inspect(a[1], 1));
   if (a[0].t == T_OBJ && as_obj(a[0])->is_proxy && (a[1].t == T_OBJ || a[1].is_null())) {
     Value r, pv = a[1];
     TRY(I.px_call(as_obj(a[0]), "pxSetProto", &pv, 1, r));
@@ -273,16 +317,7 @@ FN(object_setPrototypeOf) {
     return NRes::ret(a[0]);
   }
   if (a[0].t == T_OBJ) {
-    if (a[1].t == T_OBJ) {
-      for (Object* p = as_obj(a[1]); p && !p->is_proxy; p = p->proto)
-        if (p == as_obj(a[0])) {
-          I.throw_type("Cyclic __proto__ value");
-          return NRes::err();
-        }
-      as_obj(a[0])->proto = as_obj(a[1]);
-    } else if (a[1].is_null()) {
-      as_obj(a[0])->proto = nullptr;
-    }
+    TRY(set_proto(I, as_obj(a[0]), a[1].t == T_OBJ ? as_obj(a[1]) : nullptr));
   }
   return NRes::ret(a[0]);
 }
@@ -333,6 +368,7 @@ FN(object_freeze) {
     return NRes::ret(a[0]);
   }
   if (o->cls == C_FUNCTION && !static_cast<Function*>(o)->materialized) I.materialize(static_cast<Function*>(o));
+  if (level == 3 && o->cls == C_TYPEDARRAY && !ta_can_freeze(o)) return S.error("TypeError", "Cannot freeze array buffer views with elements");
   o->extensible = false;
   if (o->cls == C_ARRAY || o->cls == C_ARGUMENTS) {
     if (level >= 2) static_cast<Array*>(o)->sealed = true;
@@ -420,6 +456,7 @@ FN(object_propertyIsEnumerable) {
 }
 
 FN(object_isPrototypeOf) {
+  if (a[0].t == T_OBJ && a.this_val.is_nullish()) return S.error("TypeError", "Cannot convert undefined or null to object");
   if (a[0].t != T_OBJ || a.this_val.t != T_OBJ) return NRes::ret(Value::boolean(false));
   Object* p = nullptr;
   TRY(S.I->get_proto(as_obj(a[0]), p));
@@ -458,7 +495,7 @@ FN(object_toString) {
       default: break;
     }
   }
-  if (a.this_val.t == T_OBJ || a.this_val.t == T_SYM) {
+  if (!a.this_val.is_nullish()) {
     Value t;
     TRY(I.get(a.this_val, I.sym_toStringTag, t));
     if (t.t == T_STR) return NRes::ret(sv(I.new_str(u"[object " + as_str(t)->s + u"]")));
@@ -475,23 +512,21 @@ FN(object_valueOf) {
 
 FN(object_proto_get) {
   StateImpl& I = *S.I;
+  if (a.this_val.is_nullish()) return S.error("TypeError", "Object.prototype.__proto__ called on null or undefined");
   Object* o = a.this_val.t == T_OBJ ? nullptr : I.proto_of(a.this_val);
   if (a.this_val.t == T_OBJ) TRY(I.get_proto(as_obj(a.this_val), o));
   return NRes::ret(o ? ov(o) : Value::null());
 }
 
 FN(object_proto_set) {
+  if (a.this_val.is_nullish()) return S.error("TypeError", "Object.prototype.__proto__ called on null or undefined");
   if (a.this_val.t == T_OBJ && as_obj(a.this_val)->is_proxy && (a[0].t == T_OBJ || a[0].is_null())) {
     Value r, pv = a[0];
     TRY(S.I->px_call(as_obj(a.this_val), "pxSetProto", &pv, 1, r));
     if (!S.I->truthy(r)) return S.error("TypeError", "'setPrototypeOf' on proxy: trap returned falsish");
     return NRes::ret();
   }
-  if (a.this_val.t == T_OBJ && (a[0].t == T_OBJ || a[0].is_null())) {
-    for (Object* p = a[0].t == T_OBJ ? as_obj(a[0]) : nullptr; p && !p->is_proxy; p = p->proto)
-      if (p == as_obj(a.this_val)) return S.error("TypeError", "Cyclic __proto__ value");
-    as_obj(a.this_val)->proto = a[0].t == T_OBJ ? as_obj(a[0]) : nullptr;
-  }
+  if (a.this_val.t == T_OBJ && (a[0].t == T_OBJ || a[0].is_null())) TRY(set_proto(*S.I, as_obj(a.this_val), a[0].t == T_OBJ ? as_obj(a[0]) : nullptr));
   return NRes::ret();
 }
 
@@ -536,8 +571,21 @@ FN(function_bind) {
   f->target = target;
   f->bound_this = a[0];
   for (int i = 1; i < a.argc; i++) f->bound_args.push_back(a.argv[i]);
-  f->length = std::max(0, target->length - std::max(0, a.argc - 1));
-  f->name = I.new_str(u"bound " + (target->name ? target->name->s.get() : std::u16string()));
+  if (!target->materialized && !target->is_proxy) {
+    f->length = std::max(0, target->length - std::max(0, a.argc - 1));
+    f->name = I.new_str(u"bound " + (target->name ? target->name->s.get() : std::u16string()));
+    return NRes::ret(ov(f));
+  }
+  double len = 0;
+  Value own, name;
+  int have = I.get_own(target, I.key_atom(I.a_length), own);
+  TRY(have >= 0);
+  if (have) TRY(I.get(a.this_val, I.a_length, own));
+  if (have && own.t == T_NUM && own.n == own.n) len = std::max(0.0, std::trunc(own.n) - std::max(0, a.argc - 1));
+  TRY(I.get(a.this_val, I.a_name, name));
+  f->name = I.new_str(u"bound " + (name.t == T_STR ? as_str(name)->s.get() : std::u16string()));
+  I.materialize(f);
+  I.set_data(f, "length", Value::number(len), P_CONFIG);
   return NRes::ret(ov(f));
 }
 
@@ -595,7 +643,8 @@ FN(function_proto_fn) { return NRes::ret(); }
 // ---- Array ----
 
 // An array whose elements are all plain data in `elems`: what the native array methods work on directly.
-static bool plain_array(Value v) {
+static bool plain_array(StateImpl& I, Value v) {
+  if (I.proto_indexed()) return false;  // a hole may read through to it
   if (v.t != T_OBJ || as_obj(v)->cls != C_ARRAY) return false;
   Array* a = static_cast<Array*>(as_obj(v));
   return !a->sparse && !a->frozen && !a->fixed_len && a->extensible;
@@ -609,16 +658,12 @@ static NRes generic(State& S, const CallArgs& a, const char* name) {
   return NRes::ret(r);
 }
 
-static Array* arr_this(StateImpl& I, const CallArgs& a, const char* method) {
-  if (a.this_val.t == T_OBJ && (as_obj(a.this_val)->cls == C_ARRAY || as_obj(a.this_val)->cls == C_ARGUMENTS)) return static_cast<Array*>(as_obj(a.this_val));
-  I.throw_type("Array.prototype.%s called on %s, which is not an array", method, I.inspect(a.this_val, 1).c_str());
-  return nullptr;
-}
-
 FN(array_ctor) {
   StateImpl& I = *S.I;
+  Object* proto = proto_for(I, a, I.array_proto);
+  TRY(proto);
   Array* r = I.new_array();
-  r->proto = proto_for(I, a, I.array_proto);
+  r->proto = proto;
   if (a.argc == 1 && a.argv[0].t == T_NUM) {
     bool ok;
     TRY(I.set_array_length(r, a.argv[0], ok));
@@ -634,21 +679,15 @@ FN(array_isArray) {
   return NRes::ret(Value::boolean(arr));
 }
 
-FN(array_of) {
-  Array* r = S.I->new_array();
-  r->elems.assign(a.argv, a.argv + a.argc);
-  return NRes::ret(ov(r));
-}
-
 FN(array_push) {
-  if (!plain_array(a.this_val)) return generic(S, a, "push");
+  if (!plain_array(*S.I, a.this_val)) return generic(S, a, "push");
   Array* t = static_cast<Array*>(as_obj(a.this_val));
   t->elems.insert(t->elems.end(), a.argv, a.argv + a.argc);
   return NRes::ret(Value::number(static_cast<double>(t->elems.size())));
 }
 
 FN(array_pop) {
-  if (!plain_array(a.this_val)) return generic(S, a, "pop");
+  if (!plain_array(*S.I, a.this_val)) return generic(S, a, "pop");
   Array* t = static_cast<Array*>(as_obj(a.this_val));
   if (t->elems.empty()) return NRes::ret();
   Value v = t->elems.back();
@@ -657,7 +696,7 @@ FN(array_pop) {
 }
 
 FN(array_shift) {
-  if (!plain_array(a.this_val)) return generic(S, a, "shift");
+  if (!plain_array(*S.I, a.this_val)) return generic(S, a, "shift");
   Array* t = static_cast<Array*>(as_obj(a.this_val));
   if (t->elems.empty()) return NRes::ret();
   Value v = t->elems.front();
@@ -666,7 +705,7 @@ FN(array_shift) {
 }
 
 FN(array_unshift) {
-  if (!plain_array(a.this_val)) return generic(S, a, "unshift");
+  if (!plain_array(*S.I, a.this_val)) return generic(S, a, "unshift");
   Array* t = static_cast<Array*>(as_obj(a.this_val));
   t->elems.insert(t->elems.begin(), a.argv, a.argv + a.argc);
   return NRes::ret(Value::number(static_cast<double>(t->elems.size())));
@@ -683,7 +722,7 @@ static bool plain_species(StateImpl& I, Object* a) {
 
 FN(array_slice) {
   StateImpl& I = *S.I;
-  if (!plain_array(a.this_val) || !plain_species(I, as_obj(a.this_val))) return generic(S, a, "slice");
+  if (!plain_array(*S.I, a.this_val) || !plain_species(I, as_obj(a.this_val))) return generic(S, a, "slice");
   Array* t = static_cast<Array*>(as_obj(a.this_val));
   double len = static_cast<double>(t->elems.size()), b, e;
   TRY(rel_arg(I, a[0], len, 0, b));
@@ -696,7 +735,7 @@ FN(array_slice) {
 
 FN(array_splice) {
   StateImpl& I = *S.I;
-  if (!plain_array(a.this_val) || !plain_species(I, as_obj(a.this_val))) return generic(S, a, "splice");
+  if (!plain_array(*S.I, a.this_val) || !plain_species(I, as_obj(a.this_val))) return generic(S, a, "splice");
   Array* t = static_cast<Array*>(as_obj(a.this_val));
   double len = static_cast<double>(t->elems.size()), b, n;
   TRY(rel_arg(I, a[0], len, 0, b));
@@ -784,7 +823,7 @@ FN(array_concat) {
 
 FN(array_join) {
   StateImpl& I = *S.I;
-  if (!plain_array(a.this_val)) return generic(S, a, "join");
+  if (!plain_array(*S.I, a.this_val)) return generic(S, a, "join");
   Array* t = static_cast<Array*>(as_obj(a.this_val));
   std::u16string sep = u",", r;
   if (!a[0].is_undefined()) {
@@ -805,7 +844,7 @@ FN(array_join) {
 }
 
 FN(array_reverse) {
-  if (!plain_array(a.this_val)) return generic(S, a, "reverse");
+  if (!plain_array(*S.I, a.this_val)) return generic(S, a, "reverse");
   Array* t = static_cast<Array*>(as_obj(a.this_val));
   std::reverse(t->elems.begin(), t->elems.end());
   return NRes::ret(a.this_val);
@@ -815,9 +854,10 @@ FN(array_reverse) {
 FN(array_indexOf) {
   StateImpl& I = *S.I;
   int what = static_cast<int>(reinterpret_cast<std::intptr_t>(data));
-  if (!plain_array(a.this_val)) return generic(S, a, what == 0 ? "indexOf" : what == 1 ? "lastIndexOf" : "includes");
+  if (!plain_array(*S.I, a.this_val)) return generic(S, a, what == 0 ? "indexOf" : what == 1 ? "lastIndexOf" : "includes");
   Array* t = static_cast<Array*>(as_obj(a.this_val));
   double len = static_cast<double>(t->elems.size()), from;
+  if (len == 0) return NRes::ret(what == 2 ? Value::boolean(false) : Value::number(-1));
   if (what == 1) {
     if (a.argc > 1) {
       TRY(I.to_integer(a[1], from));
@@ -827,7 +867,7 @@ FN(array_indexOf) {
     }
     for (double i = from; i >= 0; i--) {
       Value e = t->elems[static_cast<std::size_t>(i)];
-      if (!e.is_uninit() && I.strict_equals(e, a[0])) return NRes::ret(Value::number(i));
+      if (!e.is_uninit() && I.strict_equals(e, a[0])) return NRes::ret(Value::number(i + 0.0));
     }
     return NRes::ret(Value::number(-1));
   }
@@ -845,7 +885,7 @@ FN(array_indexOf) {
 
 FN(array_fill) {
   StateImpl& I = *S.I;
-  if (!plain_array(a.this_val)) return generic(S, a, "fill");
+  if (!plain_array(*S.I, a.this_val)) return generic(S, a, "fill");
   Array* t = static_cast<Array*>(as_obj(a.this_val));
   double len = static_cast<double>(t->elems.size()), b, e;
   TRY(rel_arg(I, a[1], len, 0, b));
@@ -856,7 +896,7 @@ FN(array_fill) {
 
 FN(array_at) {
   StateImpl& I = *S.I;
-  if (!plain_array(a.this_val)) return generic(S, a, "at");
+  if (!plain_array(*S.I, a.this_val)) return generic(S, a, "at");
   Array* t = static_cast<Array*>(as_obj(a.this_val));
   double i;
   TRY(I.to_integer(a[0], i));
@@ -868,22 +908,18 @@ FN(array_at) {
 
 FN(array_iter) {
   StateImpl& I = *S.I;
-  if (a.this_val.t == T_OBJ && as_obj(a.this_val)->cls != C_ARRAY && as_obj(a.this_val)->cls != C_ARGUMENTS) {
-    // An array-like that is not an array (a proxy of one, say): walked through its properties by the prelude.
-    Value args[2] = {a.this_val, Value::number(static_cast<double>(reinterpret_cast<std::intptr_t>(data)))}, r;
-    TRY(I.call(I.get_data(I.generics, I.intern_ascii("arrayIter")), Value(), args, 2, r));
-    return NRes::ret(r);
-  }
-  Array* t = arr_this(I, a, "values");
-  TRY(t);
-  return NRes::ret(ov(I.new_iter(IT_ARRAY, static_cast<IterWhat>(reinterpret_cast<std::intptr_t>(data)), a.this_val)));
+  Object* o;
+  TRY(I.to_object(a.this_val, o));
+  return NRes::ret(ov(I.new_iter(IT_ARRAY, static_cast<IterWhat>(reinterpret_cast<std::intptr_t>(data)), ov(o))));
 }
 
 // ---- iterators ----
 
 FN(iter_next_fn) {
   StateImpl& I = *S.I;
-  if (a.this_val.t != T_OBJ || as_obj(a.this_val)->cls != C_ITER) return S.error("TypeError", "next called on a value that is not a built-in iterator");
+  // data: which of the iterator prototypes this is the `next` of
+  if (a.this_val.t != T_OBJ || as_obj(a.this_val)->cls != C_ITER || I.iter_proto_of(static_cast<IterObj*>(as_obj(a.this_val))) != data)
+    return S.error("TypeError", "next called on an incompatible receiver " + I.inspect(a.this_val, 1));
   Value v;
   bool done;
   TRY(I.iter_step(static_cast<IterObj*>(as_obj(a.this_val)), v, done));
@@ -897,21 +933,23 @@ FN(return_this) { return NRes::ret(a.this_val); }
 
 // ---- errors ----
 
-FN(error_ctor) {
+static NRes make_error(State& S, Object* proto, Value message, Value options) {
   StateImpl& I = *S.I;
-  Object* e = I.new_error(proto_for(I, a, static_cast<Object*>(data)), nullptr);
+  if (!proto) return NRes::err();
+  Object* e = I.new_error(proto, nullptr);
   int pin = S.pin(ov(e));
   std::string header;
   bool ok = true;
-  if (!a[0].is_undefined()) {
+  if (!message.is_undefined()) {
     Str* m;
-    ok = I.to_str(a[0], m);
+    ok = I.to_str(message, m);
     if (ok) I.add_prop(e, I.a_message, sv(m), P_WRITABLE | P_CONFIG);
   }
-  if (ok && a[1].t == T_OBJ && I.has_prop(as_obj(a[1]), I.key_atom(I.a_cause))) {
+  if (ok && options.t == T_OBJ) {
+    int has = I.has_prop3(as_obj(options), I.key_atom(I.a_cause));
     Value c;
-    ok = I.get(a[1], I.a_cause, c);
-    if (ok) I.add_prop(e, I.a_cause, c, P_WRITABLE | P_CONFIG);
+    ok = has >= 0 && (!has || I.get(options, I.a_cause, c));
+    if (ok && has) I.add_prop(e, I.a_cause, c, P_WRITABLE | P_CONFIG);
   }
   Value name;
   ok = ok && I.get(ov(e), I.a_name, name);
@@ -922,6 +960,14 @@ FN(error_ctor) {
   if (msg.t == T_STR && !as_str(msg)->s.empty()) header += ": " + utf16_to_utf8(as_str(msg)->s);
   I.add_prop(e, I.sym_stack, str_of(I, header + I.stack_trace()), 0);
   return NRes::ret(ov(e));
+}
+
+FN(error_ctor) { return make_error(S, proto_for(*S.I, a, static_cast<Object*>(data)), a[0], a[1]); }
+// The prelude's makeError(newTarget, prototype, message, options), for the error classes written there.
+FN(make_error_fn) {
+  CallArgs c = a;
+  c.new_target = a[0];
+  return make_error(S, proto_for(*S.I, c, as_obj(a[1])), a[2], a[3]);
 }
 
 NRes is_constructor_fn(State& S, const CallArgs& a, void*);  // nfcast_js_more.cpp
@@ -994,6 +1040,7 @@ FN(map_ctor) {
   MapObj* m = new MapObj;
   m->cls = is_set ? C_SET : C_MAP;
   m->proto = proto_for(I, a, is_set ? I.set_proto : I.map_proto);
+  TRY(!I.has_exc);
   I.link(m, G_OBJ);
   if (!a[0].is_nullish()) {
     int pin = S.pin(ov(m));
@@ -1161,9 +1208,13 @@ FN(prelude_def) {
 // Built-ins that call back into JavaScript are written in JavaScript: their callbacks are ordinary frames, not nested runs.
 static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   'use strict';
-  var AP = Array.prototype;
+  // The globals as they are now: a program may replace them.
+  var Object = globalThis.Object, Array = globalThis.Array, String = globalThis.String, Number = globalThis.Number, Math = globalThis.Math, Symbol = globalThis.Symbol,
+      Reflect = globalThis.Reflect, Map = globalThis.Map, Set = globalThis.Set, JSON = globalThis.JSON, Error = globalThis.Error, TypeError = globalThis.TypeError,
+      RangeError = globalThis.RangeError, SyntaxError = globalThis.SyntaxError, ReferenceError = globalThis.ReferenceError, RegExp = globalThis.RegExp;
+  var AP = Array.prototype, nativeSlice = AP.slice;
   function toObj(x) { if (x === undefined || x === null) throw new TypeError('Array.prototype method called on null or undefined'); return Object(x); }
-  function toLen(x) { x = Math.trunc(Number(x)); return x > 0 ? (x < 9007199254740991 ? x : 9007199254740991) : 0; }
+  function toLen(x) { x = Math.trunc(+x); return x > 0 ? (x < 9007199254740991 ? x : 9007199254740991) : 0; }
   function rel(x, n, d) { if (x === undefined) return d; x = Math.trunc(Number(x)) || 0; return x < 0 ? (n + x > 0 ? n + x : 0) : (x < n ? x : n); }
   // The array methods over `length` and indexed properties, for receivers the native ones do not take (array-likes,
   // arrays with accessor elements or frozen ones).
@@ -1204,9 +1255,9 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   G.reverse = function () {
     var o = toObj(this), n = toLen(o.length);
     for (var lo = 0, hi = n - 1; lo < hi; lo++, hi--) {
-      var hasLo = lo in o, hasHi = hi in o, a = o[lo], b = o[hi];
-      if (hasHi) o[lo] = b; else delete o[lo];
-      if (hasLo) o[hi] = a; else delete o[hi];
+      var hasLo = lo in o, a = hasLo ? o[lo] : undefined, hasHi = hi in o, b = hasHi ? o[hi] : undefined;
+      if (hasHi) o[lo] = b; else if (hasLo) delete o[lo];
+      if (hasLo) o[hi] = a; else if (hasHi) delete o[hi];
     }
     return o;
   };
@@ -1286,9 +1337,39 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     for (var i = 0; i < n; i++) r.push(o[i]);  // push defines: no setter up the chain is asked
     return r;
   }
-  def(AP, 'toReversed', function toReversed() { var r = denseCopy(this); return r.reverse(); });
+  def(AP, 'toReversed', function toReversed() {
+    var o = toObj(this), n = toLen(o.length), r = [];
+    if (n > 4294967295) throw new RangeError('Invalid array length');
+    for (var i = n - 1; i >= 0; i--) r.push(o[i]);
+    return r;
+  });
+  def(AP, 'toLocaleString', function toLocaleString() {
+    var o = toObj(this), n = toLen(o.length), r = '';
+    for (var i = 0; i < n; i++) { if (i) r += ','; var v = o[i]; if (v !== undefined && v !== null) r += `${v.toLocaleString()}`; }
+    return r;
+  });
+  var objToString = Object.prototype.toString;
+  def(AP, 'toString', function toString() { var o = toObj(this), j = o.join; return typeof j === 'function' ? j.call(o) : objToString.call(o); });
+  def(Object.prototype, 'toLocaleString', function toLocaleString() { return this.toString(); });
   def(AP, 'toSorted', function toSorted(cmp) { if (cmp !== undefined) callable(cmp); var r = denseCopy(this); return r.sort(cmp); });
-  def(AP, 'toSpliced', function toSpliced(start, skipCount) { var r = denseCopy(this); AP.splice.apply(r, arguments); return r; });
+  def(AP, 'toSpliced', function toSpliced(start, skipCount, ...items) {
+    var o = toObj(this), n = toLen(o.length), s = rel(start, n, 0), i, r = [];
+    var skip = arguments.length === 0 ? 0 : arguments.length === 1 ? n - s : Math.min(Math.max(Math.trunc(Number(skipCount)) || 0, 0), n - s);
+    if (n + items.length - skip > 9007199254740991) throw new TypeError('Invalid array length');
+    if (n + items.length - skip > 4294967295) throw new RangeError('Invalid array length');
+    for (i = 0; i < s; i++) r.push(o[i]);
+    for (i = 0; i < items.length; i++) r.push(items[i]);
+    for (i = s + skip; i < n; i++) r.push(o[i]);
+    return r;
+  });
+  def(Array, 'of', function of(...items) {
+    var C = this, n = items.length;
+    if (typeof C !== 'function' || C === ArrayCtor || !G.isConstructor(C)) return items;
+    var A = new C(n);
+    for (var i = 0; i < n; i++) createData(A, i, items[i]);
+    A.length = n;
+    return A;
+  });
   def(AP, 'with', function (index, value) {
     var o = toObj(this), n = toLen(o.length), i = Math.trunc(Number(index)) || 0;
     if (i < 0) i += n;
@@ -1346,7 +1427,8 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     var C = arraySpecies(o), i = 0, r;
     if (C === undefined) {
       r = new ArrayCtor(n);
-      for (; i < n; i++) if (i in o) r[i] = f.call(t, o[i], i, o);
+      if (G.protoIndexed()) for (; i < n; i++) { if (i in o) createData(r, i, f.call(t, o[i], i, o)); }
+      else for (; i < n; i++) if (i in o) r[i] = f.call(t, o[i], i, o);
     } else {
       r = new C(n);
       for (; i < n; i++) if (i in o) createData(r, i, f.call(t, o[i], i, o));
@@ -1423,22 +1505,29 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     for (; i >= 0; i--) if (i in o) acc = f(acc, o[i], i, o);
     return acc;
   });
-  function flatten(out, a, depth) {
-    for (var i = 0, n = a.length; i < n; i++) {
-      if (!(i in a)) continue;
-      var v = a[i];
-      if (depth > 0 && Array.isArray(v)) flatten(out, v, depth - 1);
-      else out.push(v);
+  // FlattenIntoArray: PLAIN when A is a new array, which nothing but push has touched.
+  function flatten(A, plain, o, n, at, depth, f, t) {
+    for (var i = 0; i < n; i++) {
+      if (!(i in o)) continue;
+      var v = o[i];
+      if (f !== undefined) v = f.call(t, v, i, o);
+      if (depth > 0 && isArr(v)) at = flatten(A, plain, v, toLen(v.length), at, depth - 1);
+      else if (plain) { A.push(v); at++; }
+      else createData(A, at++, v);
     }
-    return out;
+    return at;
   }
-  def(AP, 'flat', function flat(depth = undefined) { return flatten([], this, depth === undefined ? 1 : Math.trunc(depth) || 0); });
+  def(AP, 'flat', function flat(depth = undefined) {
+    var o = toObj(this), n = toLen(o.length), d = depth === undefined ? 1 : Math.trunc(Number(depth)) || 0, C = arraySpecies(o), A = C === undefined ? [] : new C(0);
+    flatten(A, C === undefined, o, n, 0, d);
+    return A;
+  });
   def(AP, 'flatMap', function flatMap(f, t = undefined) {
     var o = toObj(this), n = toLen(o.length);
     callable(f);
-    var mapped = [];  // defined, not assigned: nothing on Array.prototype is asked
-    for (var i = 0; i < n; i++) if (i in o) createData(mapped, mapped.length, f.call(t, o[i], i, o));
-    return flatten([], mapped, 1);
+    var C = arraySpecies(o), A = C === undefined ? [] : new C(0);
+    flatten(A, C === undefined, o, n, 0, 1, f, t);
+    return A;
   });
   function byString(x, y) {
     x = String(x); y = String(y);
@@ -1448,7 +1537,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   function msort(a, cmp) {
     var n = a.length;
     if (n < 2) return a;
-    var b = new Array(n);
+    var b = nativeSlice.call(a);
     for (var w = 1; w < n; w *= 2) {
       for (var lo = 0; lo < n; lo += 2 * w) {
         var mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n, i = lo, j = mid, k = lo;
@@ -1463,7 +1552,8 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   def(AP, 'sort', function sort(cmp) {
     if (cmp !== undefined) callable(cmp);
     var o = toObj(this);
-    var vals = [], undef = 0, n = o.length, i;
+    var vals = [], undef = 0, n = toLen(o.length), i;
+    if (n < 2) return o;
     for (i = 0; i < n; i++) {
       if (!(i in o)) continue;
       var v = o[i];
@@ -1484,8 +1574,10 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     if (method !== undefined && method !== null) {
       callable(method);
       if (plain && (typeof items === 'string' || (isArr(items) && method === arrayValues))) {  // nothing to observe: walked natively
-        A = [...items];
-        if (mapping) for (; k < A.length; k++) A[k] = mapfn.call(thisArg, A[k], k);
+        if (!mapping) return [...items];
+        A = [];
+        if (typeof items === 'string') items = [...items];
+        for (; k < items.length; k++) A.push(mapfn.call(thisArg, items[k], k));  // the array may change under it
         return A;
       }
       A = plain ? [] : new C();
@@ -1517,13 +1609,16 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     A.length = n;
     return A;
   });
+  var mapEntries = Map.prototype.entries, setValues = Set.prototype.values;
   def(Map.prototype, 'forEach', function forEach(f, t = undefined) {
+    var it = mapEntries.call(this);
     callable(f);
-    for (var e of this.entries()) f.call(t, e[1], e[0], this);
+    for (var e of it) f.call(t, e[1], e[0], this);
   });
   def(Set.prototype, 'forEach', function forEach(f, t = undefined) {
+    var it = setValues.call(this);
     callable(f);
-    for (var v of this.values()) f.call(t, v, v, this);
+    for (var v of it) f.call(t, v, v, this);
   });
   // Annex B: the HTML methods of String.prototype.
   [['anchor', 'a', 'name'], ['big', 'big'], ['blink', 'blink'], ['bold', 'b'], ['fixed', 'tt'], ['fontcolor', 'font', 'color'], ['fontsize', 'font', 'size'],
@@ -1538,14 +1633,20 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     } };
     def(String.prototype, m[0], f[m[0]]);
   });
-  class AggregateError extends Error {
-    constructor(errors, message, options = undefined) {
-      super(message, options);
-      def(this, 'errors', [...errors]);
-    }
+  function errorClass(C, name) {  // a built-in subclass of Error, callable without `new`
+    Object.setPrototypeOf(C, Error);
+    Object.defineProperty(C, 'prototype', { value: Object.create(Error.prototype), writable: false, enumerable: false });
+    def(C.prototype, 'constructor', C);
+    def(C.prototype, 'name', name);
+    def(C.prototype, 'message', '');
+    def(globalThis, name, C);
   }
-  def(AggregateError.prototype, 'name', 'AggregateError');
-  def(globalThis, 'AggregateError', AggregateError);
+  function AggregateError(errors, message, options = undefined) {
+    var e = G.makeError(new.target, AggregateError.prototype, message, options);
+    def(e, 'errors', [...errors]);
+    return e;
+  }
+  errorClass(AggregateError, 'AggregateError');
   function isObj(x) { return (typeof x === 'object' && x !== null) || typeof x === 'function'; }
   function species(o, D) {
     var C = o.constructor;
@@ -1565,8 +1666,8 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     }
     static #resolvers(p) {
       var done = false;
-      return [function (v) { if (done) return; done = true; Promise.#resolve(p, v); },
-              function (r) { if (done) return; done = true; Promise.#settle(p, 2, r); }];
+      return [((v) => { if (done) return; done = true; Promise.#resolve(p, v); }),
+              ((r) => { if (done) return; done = true; Promise.#settle(p, 2, r); })];
     }
     static #resolve(p, v) {
       if (v === p) return Promise.#settle(p, 2, new TypeError('Chaining cycle detected for promise'));
@@ -1590,17 +1691,17 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       enqueue(function () {
         var h = state === 1 ? r.onF : r.onR, res;
         if (typeof h !== 'function') {
-          if (r.cap) (state === 1 ? r.cap.resolve : r.cap.reject)(value);
+          if (r.cap) (state === 1 ? (0, r.cap.resolve) : (0, r.cap.reject))(value);
           return;
         }
-        try { res = h(value); } catch (e) { if (r.cap) r.cap.reject(e); return; }
-        if (r.cap) r.cap.resolve(res);
+        try { res = h(value); } catch (e) { if (r.cap) (0, r.cap.reject)(e); return; }
+        if (r.cap) (0, r.cap.resolve)(res);
       });
     }
     static #cap(C) {
       if (typeof C !== 'function') throw new TypeError(String(C) + ' is not a constructor');
       var cap = { promise: undefined, resolve: undefined, reject: undefined };
-      cap.promise = new C(function (res, rej) {
+      cap.promise = new C((res, rej) => {
         if (cap.resolve !== undefined || cap.reject !== undefined) throw new TypeError('Promise executor has already been invoked with non-undefined arguments');
         cap.resolve = res;
         cap.reject = rej;
@@ -1623,19 +1724,21 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       if (!isObj(this)) throw new TypeError('Promise.prototype.finally called on a non-object');
       var C = species(this, Promise);
       if (typeof f !== 'function') return this.then(f, f);
-      return this.then(function (v) { return C.resolve(f()).then(function () { return v; }); },
-                       function (e) { return C.resolve(f()).then(function () { throw e; }); });
+      return this.then((v) => Promise.#of(C, f()).then([() => v][0]), (e) => Promise.#of(C, f()).then([() => { throw e; }][0]));
+    }
+    static #of(C, v) {  // PromiseResolve
+      if (isObj(v) && #state in v && v.constructor === C) return v;
+      var cap = Promise.#cap(C);
+      (0, cap.resolve)(v);
+      return cap.promise;
     }
     static resolve(v) {
       if (!isObj(this)) throw new TypeError('PromiseResolve called on non-object');
-      if (isObj(v) && #state in v && v.constructor === this) return v;
-      var cap = Promise.#cap(this);
-      cap.resolve(v);
-      return cap.promise;
+      return Promise.#of(this, v);
     }
     static reject(r) {
       var cap = Promise.#cap(this);
-      cap.reject(r);
+      (0, cap.reject)(r);
       return cap.promise;
     }
     static withResolvers() {
@@ -1644,9 +1747,9 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     }
     static try(f, ...args) {
       if (!isObj(this)) throw new TypeError('Promise.try called on non-object');
-      var cap = Promise.#cap(this);
-      try { cap.resolve(f(...args)); } catch (e) { cap.reject(e); }
-      return cap.promise;
+      var v;
+      try { v = f(...args); } catch (e) { var cap = Promise.#cap(this); (0, cap.reject)(e); return cap.promise; }
+      return Promise.#of(this, v);
     }
     // all (0), allSettled (1), any (2), race (3)
     static #combine(C, iterable, mode) {
@@ -1656,7 +1759,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
         if (typeof resolve !== 'function') throw new TypeError('Promise resolve or reject function is not callable');
         var values = [], remaining = 1, index = 0;
         var finish = function () {
-          if (mode === 2) { var err = new AggregateError([], 'All promises were rejected'); def(err, 'errors', values); cap.reject(err); }
+          if (mode === 2) { var err = new AggregateError([], 'All promises were rejected'); def(err, 'errors', values); (0, cap.reject)(err); }
           else cap.resolve(values);
         };
         for (var item of iterable) {
@@ -1667,7 +1770,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
             values.push(undefined);
             remaining++;
             var slot = function (wrap) {
-              return function (v) {
+              return (v) => {
                 if (called) return;
                 called = true;
                 values[i] = wrap ? wrap(v) : v;
@@ -1680,7 +1783,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
           })(index++);
         }
         if (mode !== 3 && --remaining === 0) finish();
-      } catch (e) { cap.reject(e); }
+      } catch (e) { (0, cap.reject)(e); }
       return cap.promise;
     }
     static all(iterable) { return Promise.#combine(this, iterable, 0); }
@@ -1698,7 +1801,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
         var finish = function () {
           var out = Object.create(null);
           for (var i = 0; i < names.length; i++) out[names[i]] = values[i];
-          cap.resolve(out);
+          (0, cap.resolve)(out);
         };
         for (var k = 0; k < keys.length; k++) {
           var d = Reflect.getOwnPropertyDescriptor(obj, keys[k]);
@@ -1710,7 +1813,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
             values.push(undefined);
             remaining++;
             var slot = function (wrap) {
-              return function (v) {
+              return (v) => {
                 if (called) return;
                 called = true;
                 values[i] = wrap ? wrap(v) : v;
@@ -1723,7 +1826,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
           })(names.length);
         }
         if (--remaining === 0) finish();
-      } catch (e) { cap.reject(e); }
+      } catch (e) { (0, cap.reject)(e); }
       return cap.promise;
     }
     static allKeyed(promises) { return Promise.#keyed(this, promises, false); }
@@ -1936,7 +2039,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     constructor(o, step) { super(o); this.#step = step; }
     static step(o) { return isObj(o) && #step in o ? o.#step : undefined; }
   }
-  var rxStringIteratorProto = Object.create(Object.getPrototypeOf([][Symbol.iterator]()), {
+  var rxStringIteratorProto = Object.create(G.IteratorPrototype, {
     next: { value: { next() {
       var step = RxIter.step(this);
       if (!step) throw new TypeError('next method called on incompatible receiver');
@@ -1996,7 +2099,22 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       var r = searchValue[Symbol.replace];
       if (r !== undefined && r !== null) return r.call(searchValue, this, replaceValue);
     }
-    return nativeReplaceAll.call(this, searchValue, replaceValue);
+    var self = this;
+    if (typeof replaceValue !== 'function') {
+      var str = `${this}`, search = `${searchValue}`, rep = `${replaceValue}`;
+      if (rep.indexOf('$') >= 0) {
+        var out = '', from = 0, step1 = search.length || 1;
+        for (var at = str.indexOf(search); at >= 0; at = at + step1 > str.length ? -1 : str.indexOf(search, at + step1)) {
+          out += str.slice(from, at) + getSubstitution(search, str, at, [], undefined, rep);
+          from = at + search.length;
+        }
+        return out + str.slice(from);
+      }
+      self = str;
+      searchValue = search;
+      replaceValue = rep;
+    }
+    return nativeReplaceAll.call(self, searchValue, replaceValue);
   });
   def(SP, 'split', function split(separator, limit) {
     if (this === undefined || this === null) strThis(this, 'split');
@@ -2004,16 +2122,25 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       var s = separator[symSplit];
       if (s !== undefined && s !== null) return s.call(separator, this, limit);
     }
-    return nativeSplit.call(this, separator, limit);
+    var str = `${this}`;
+    if (limit !== undefined) limit = +limit >>> 0;
+    return nativeSplit.call(str, separator, limit);
   });
   // ---- %TypedArray%: the methods over length and indices ----
   var TA = G.TypedArray, TP = TA.prototype, taLen = G.taLength;
+  var taLength = Object.getOwnPropertyDescriptor(TP, 'length').get, taBuffer = Object.getOwnPropertyDescriptor(TP, 'buffer').get;
+  // The length of a typed array that is about to be written to.
+  function taWrite(t) { var n = taLen(t); if (G.taInfo(t)[4]) throw new TypeError('The buffer of the typed array is immutable'); return n; }
   function taCreate(C, args) {
-    var r = new C(...args), n = taLen(r);
+    var r = new C(...args), n = taWrite(r);
     if (args.length === 1 && typeof args[0] === 'number' && n < args[0]) throw new TypeError('The species constructor returned a too short typed array');
     return r;
   }
-  function taSpecies(o, args) { return taCreate(species(o, G.taInfo(o)[1]), args); }
+  function taSpecies(o, args) {
+    var r = taCreate(species(o, G.taInfo(o)[1]), args);
+    if (G.taInfo(r)[3] !== G.taInfo(o)[3]) throw new TypeError('The species constructor returned a typed array of another content type');
+    return r;
+  }
   function numCmp(x, y) {
     if (x < y) return -1;
     if (x > y) return 1;
@@ -2023,7 +2150,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   var taMethods = {
     at(i) { var n = taLen(this); i = toInt(i); if (i < 0) i += n; return i < 0 || i >= n ? undefined : this[i]; },
     copyWithin(target, start, end = undefined) {
-      var n = taLen(this), to = rel(target, n, 0), from = rel(start, n, 0), fin = rel(end, n, n), count = Math.min(fin - from, n - to);
+      var n = taWrite(this), to = rel(target, n, 0), from = rel(start, n, 0), fin = rel(end, n, n), count = Math.min(fin - from, n - to);
       if (count > 0) {
         n = taLen(this);
         count = Math.min(count, n - from, n - to);
@@ -2036,7 +2163,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     every(f, t = undefined) { var n = taLen(this); callable(f); for (var i = 0; i < n; i++) if (!f.call(t, this[i], i, this)) return false; return true; },
     some(f, t = undefined) { var n = taLen(this); callable(f); for (var i = 0; i < n; i++) if (f.call(t, this[i], i, this)) return true; return false; },
     fill(value, start = undefined, end = undefined) {
-      var n = taLen(this);
+      var n = taWrite(this);
       value = G.taInfo(this)[3] ? G.toBigInt(value) : Number(value);
       var from = rel(start, n, 0), to = rel(end, n, n);
       to = Math.min(to, taLen(this));
@@ -2073,12 +2200,12 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       if (n === 0) return -1;
       var i = arguments.length > 1 ? toInt(from) : n - 1;
       i = i < 0 ? n + i : (i < n - 1 ? i : n - 1);
-      for (; i >= 0; i--) if (i in this && this[i] === x) return i;
+      for (; i >= 0; i--) if (i in this && this[i] === x) return i + 0;
       return -1;
     },
     join(sep) {
       var n = taLen(this), r = '';
-      sep = sep === undefined ? ',' : String(sep);
+      sep = sep === undefined ? ',' : `${sep}`;
       for (var i = 0; i < n; i++) { var v = this[i]; if (i) r += sep; if (v !== undefined) r += String(v); }
       return r;
     },
@@ -2105,15 +2232,16 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       for (; i >= 0; i--) acc = f(acc, this[i], i, this);
       return acc;
     },
-    reverse() { var n = taLen(this); for (var lo = 0, hi = n - 1; lo < hi; lo++, hi--) { var a = this[lo]; this[lo] = this[hi]; this[hi] = a; } return this; },
+    reverse() { var n = taWrite(this); for (var lo = 0, hi = n - 1; lo < hi; lo++, hi--) { var a = this[lo]; this[lo] = this[hi]; this[hi] = a; } return this; },
     set(source, offset = undefined) {
       var info = G.taInfo(this);
       if (!info[0]) throw new TypeError('TypedArray.prototype.set called on incompatible receiver');
       var at = toInt(offset);
       if (at < 0) throw new RangeError('offset is out of bounds');
-      var n = taLen(this), src = Object(source), tmp = [], count;
+      if (info[4]) throw new TypeError('The buffer of the typed array is immutable');
+      var n = taLen(this), src = toObj(source), tmp = [], count;
       if (G.taInfo(src)[0]) { count = taLen(src); if (count + at > n) throw new RangeError('offset is out of bounds'); for (var i = 0; i < count; i++) tmp.push(src[i]); }
-      else { count = toLen(src.length); if (count + at > n) throw new RangeError('offset is out of bounds'); for (i = 0; i < count; i++) tmp.push(src[i]); }
+      else { count = toLen(src.length); if (count + at > n) throw new RangeError('offset is out of bounds'); for (i = 0; i < count; i++) this[at + i] = src[i]; return; }
       for (i = 0; i < count; i++) this[at + i] = tmp[i];
     },
     slice(start, end) {
@@ -2127,20 +2255,23 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     },
     sort(cmp) {
       if (cmp !== undefined) callable(cmp);
-      var n = taLen(this), vals = [];
+      var n = taWrite(this), vals = [];
       for (var i = 0; i < n; i++) vals.push(this[i]);
       vals = msort(vals, cmp ? function (x, y) { var v = Number(cmp(x, y)); return v !== v ? 0 : v; } : numCmp);
-      n = Math.min(n, G.taInfo(this)[0] ? this.length : 0);
+      try { n = Math.min(n, taLen(this)); } catch (e) { n = 0; }  // the buffer was detached or shrunk meanwhile
       for (i = 0; i < n; i++) this[i] = vals[i];
       return this;
     },
     subarray(begin, end) {
       var info = G.taInfo(this);
       if (!info[0]) throw new TypeError('TypedArray.prototype.subarray called on incompatible receiver');
-      var n = this.length, from = rel(begin, n, 0), to = rel(end, n, n), size = this.BYTES_PER_ELEMENT;
-      var args = [this.buffer, this.byteOffset + from * G.taInfo(this)[1].BYTES_PER_ELEMENT];
+      var n = taLength.call(this), from = rel(begin, n, 0), to = rel(end, n, n);
+      var args = [taBuffer.call(this), info[5] + from * info[1].BYTES_PER_ELEMENT];
       if (!(info[2] && end === undefined)) args.push(Math.max(to - from, 0));
-      return new (species(this, info[1]))(...args);
+      var made = new (species(this, info[1]))(...args);
+      taLen(made);
+      if (G.taInfo(made)[3] !== info[3]) throw new TypeError('The species constructor returned a typed array of another content type');
+      return made;
     },
     toLocaleString() { var n = taLen(this), r = ''; for (var i = 0; i < n; i++) { var v = this[i]; if (i) r += ','; if (v !== undefined && v !== null) r += String(v.toLocaleString()); } return r; },
     toReversed() { var n = taLen(this), r = new (G.taInfo(this)[1])(n); for (var i = 0; i < n; i++) r[i] = this[n - 1 - i]; return r; },
@@ -2153,7 +2284,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     with(index, value) {
       var n = taLen(this), i = toInt(index);
       if (i < 0) i += n;
-      value = Number(value);
+      value = G.taInfo(this)[3] ? G.toBigInt(value) : Number(value);
       if (!(i >= 0 && i < taLen(this))) throw new RangeError('Invalid typed array index');
       var r = new (G.taInfo(this)[1])(n);
       for (var k = 0; k < n; k++) r[k] = k === i ? value : this[k];
@@ -2165,11 +2296,12 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   def(TA, 'from', { from(source, f = undefined, t = undefined) {
     if (typeof this !== 'function') throw new TypeError(String(this) + ' is not a constructor');
     if (f !== undefined) callable(f);
-    var m = source[Symbol.iterator], list;
+    var m = source[Symbol.iterator], list, r;
     if (m !== undefined && m !== null) { callable(m); list = []; for (var x of { [Symbol.iterator]: function () { return m.call(source); } }) list.push(x); }
-    else { var o = Object(source); list = { length: toLen(o.length) }; for (var i = 0; i < list.length; i++) list[i] = o[i]; }
-    var r = taCreate(this, [list.length]);
-    for (var k = 0; k < list.length; k++) r[k] = f ? f.call(t, list[k], k) : list[k];
+    else list = Object(source);
+    var n = toLen(list.length);
+    r = taCreate(this, [n]);
+    for (var k = 0; k < n; k++) r[k] = f ? f.call(t, list[k], k) : list[k];
     return r;
   } }.from);
   def(TA, 'of', { of() {
@@ -2225,14 +2357,16 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   }
   class FinalizationRegistry {
     #cleanup;
+    #tokens = new Set();
     constructor(cleanup) { callable(cleanup); this.#cleanup = cleanup; }
     register(target, held, token = undefined) {
       this.#cleanup;
       if (!weakKey(target)) weakFail(target, 'as FinalizationRegistry target');
       if (target === held) throw new TypeError('The held value must not be the target');
       if (token !== undefined && !weakKey(token)) weakFail(token, 'as unregister token');
+      if (token !== undefined) this.#tokens.add(token);
     }
-    unregister(token) { this.#cleanup; if (!weakKey(token)) weakFail(token, 'as unregister token'); return false; }
+    unregister(token) { this.#cleanup; if (!weakKey(token)) weakFail(token, 'as unregister token'); return this.#tokens.delete(token); }
     cleanupSome(f) { this.#cleanup; if (f !== undefined) callable(f); }
   }
   [[WeakMap, 'WeakMap'], [WeakSet, 'WeakSet'], [WeakRef, 'WeakRef'], [FinalizationRegistry, 'FinalizationRegistry']].map(function (c) {
@@ -2245,7 +2379,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       sSize = Object.getOwnPropertyDescriptor(SetP, "size").get;
   function setRecord(o) {
     if (!isObj(o)) throw new TypeError(String(o) + ' is not an object');
-    var n = Number(o.size);
+    var n = +o.size;
     if (n !== n) throw new TypeError('The size of a set-like must be a number');
     n = Math.trunc(n);
     if (n < 0) throw new RangeError('The size of a set-like must not be negative');
@@ -2274,7 +2408,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
         while (!(r = it.next()).done) if (rec.has.call(rec.o, r.value)) sAdd.call(out, r.value);
       } else {
         var d = setKeys(rec);
-        while (!(r = step(d)).done) if (sHas.call(this, r.value)) sAdd.call(out, r.value);
+        while (!(r = step(d)).done) { var x = r.value; if (sHas.call(this, x)) sAdd.call(out, x); }
       }
       return out;
     },
@@ -2293,8 +2427,9 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       sSize.call(this);
       var rec = setRecord(other), d = setKeys(rec), out = setCopy(this), r;
       while (!(r = step(d)).done) {
-        if (sHas.call(this, r.value)) sDel.call(out, r.value);
-        else sAdd.call(out, r.value);
+        var x = r.value;
+        if (sHas.call(this, x)) sDel.call(out, x);
+        else sAdd.call(out, x);
       }
       return out;
     },
@@ -2371,7 +2506,18 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     if (!isObj(o)) throw new TypeError(String(o) + ' is not an object');
     return { it: o, next: o.next };
   }
-  function iterClose(it) { var r = it.return; if (r !== undefined && r !== null) r.call(it); }
+  function iterClose(it) { var r = it.return; if (r !== undefined && r !== null && !isObj(r.call(it))) throw new TypeError('Iterator result is not an object'); }
+  function quietClose(it) { try { iterClose(it); } catch (ignored) {} }
+  // A step of D = { it, next }, which it leaves in D.done and D.value: done while the step runs, for one that throws has
+  // ended the iterator, which is then not closed.
+  function pull(d, skip) {  // skip: the value is not read
+    d.done = true;
+    var r = step(d);
+    if (r.done) return d;
+    if (!skip) d.value = r.value;
+    d.done = false;
+    return d;
+  }
   function step(d) { var r = d.next.call(d.it); if (!isObj(r)) throw new TypeError('Iterator result ' + String(r) + ' is not an object'); return r; }
   function Iterator() { if (new.target === undefined || new.target === Iterator) throw new TypeError('Abstract class Iterator not directly constructable'); }
   Iterator.prototype = IP;
@@ -2401,10 +2547,9 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
         for (var k = 0; k < parts.length; k++) {
           var it = parts[k].m.call(parts[k].o);
           if (!isObj(it)) throw new TypeError('Result of the Symbol.iterator method is not an object');
-          var d = { it: it, next: it.next }, done = false;
-          try {
-            for (;;) { var r = step(d); if (r.done) { done = true; break; } yield r.value; }
-          } finally { if (!done) iterClose(it); }
+          var d = { it: it, next: it.next, done: false };
+          try { while (!pull(d).done) yield d.value; }
+          finally { if (!d.done) iterClose(it); }
         }
       })());
     }
@@ -2443,15 +2588,15 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   Object.defineProperty(Helper.prototype, Symbol.toStringTag, { value: 'Iterator Helper', configurable: true });
   function helper(d, body) {
     return new Helper(d.it, (function* () {
-      var done = false;
-      try { yield* body(function () { var r = step(d); if (r.done) done = true; return r; }); done = true; }
-      catch (e) { if (!done) { done = true; try { iterClose(d.it); } catch (ignored) {} } throw e; }
-      finally { if (!done) iterClose(d.it); }
+      d.done = false;
+      try { yield* body(function (skip) { return pull(d, skip); }); d.done = true; }
+      catch (e) { if (!d.done) { d.done = true; quietClose(d.it); } throw e; }
+      finally { if (!d.done) iterClose(d.it); }
     })());
   }
   function closing(it, f) { try { return f(); } catch (e) { try { iterClose(it); } catch (ignored) {} throw e; } }
   function count(it, n) {
-    var v = closing(it, function () { var x = Number(n); if (x !== x) throw new RangeError(String(n) + ' must be positive'); x = Math.trunc(x); if (x < 0) throw new RangeError(String(n) + ' must be positive'); return x; });
+    var v = closing(it, function () { var x = Number(n); if (x !== x) throw new RangeError(String(n) + ' must be positive'); x = Math.trunc(x); if (x < 0 || (x > 9007199254740991 && x !== Infinity)) throw new RangeError(String(n) + ' is out of range'); return x; });
     return v;
   }
   function fnArg(it, f) { if (typeof f !== 'function') { try { iterClose(it); } catch (ignored) {} throw new TypeError(String(f) + ' is not a function'); } }
@@ -2470,13 +2615,13 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     take(n) {
       thisIter(this);
       var limit = count(this, n), d = iterDirect(this);
-      return helper(d, function* (next) { for (var left = limit; left > 0; left--) { var r = next(); if (r.done) return; yield r.value; } iterClose(d.it); });
+      return helper(d, function* (next) { for (var left = limit; left > 0; left--) { var r = next(); if (r.done) return; yield r.value; } if (!d.done) { d.done = true; iterClose(d.it); } });
     },
     drop(n) {
       thisIter(this);
       var limit = count(this, n), d = iterDirect(this);
       return helper(d, function* (next) {
-        for (var left = limit; left > 0; left--) { if (next().done) return; }
+        for (var left = limit; left > 0; left--) { if (next(true).done) return; }
         for (;;) { var r = next(); if (r.done) return; yield r.value; }
       });
     },
@@ -2492,9 +2637,10 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
           var m = inner[Symbol.iterator], it;
           if (m === undefined || m === null) it = inner;
           else { it = m.call(inner); if (!isObj(it)) throw new TypeError('Result of the Symbol.iterator method is not an object'); }
-          var di = { it: it, next: it.next }, innerDone = false;
-          try { for (;;) { var ir = step(di); if (ir.done) { innerDone = true; break; } yield ir.value; } }
-          finally { if (!innerDone) iterClose(it); }
+          var di = { it: it, next: it.next, done: false };
+          try { while (!pull(di).done) yield di.value; }
+          catch (e) { if (!di.done) { di.done = true; quietClose(it); } throw e; }
+          finally { if (!di.done) iterClose(it); }
         }
       });
     },
@@ -2600,7 +2746,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   for (var imName in ipMore) def(IP, imName, ipMore[imName]);
 
   // ---- String well-formedness, RegExp.escape ----
-  function thisStr(x) { if (x === undefined || x === null) throw new TypeError('String.prototype method called on null or undefined'); return String(x); }
+  function thisStr(x) { if (x === undefined || x === null) throw new TypeError('String.prototype method called on null or undefined'); return `${x}`; }
   var wellFormed = {
     isWellFormed() {
       var s = thisStr(this);
@@ -2641,15 +2787,13 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   } }.escape);
 
   // ---- Explicit resource management: SuppressedError, DisposableStack, AsyncDisposableStack ----
-  class SuppressedError extends Error {
-    constructor(error, suppressed, message) {
-      super(message);
-      def(this, 'error', error);
-      def(this, 'suppressed', suppressed);
-    }
+  function SuppressedError(error, suppressed, message) {
+    var e = G.makeError(new.target, SuppressedError.prototype, message);
+    def(e, 'error', error);
+    def(e, 'suppressed', suppressed);
+    return e;
   }
-  def(SuppressedError.prototype, 'name', 'SuppressedError');
-  def(globalThis, 'SuppressedError', SuppressedError);
+  errorClass(SuppressedError, 'SuppressedError');
   function disposer(v, key, what) {
     if (!isObj(v)) throw new TypeError(String(v) + ' is not an object');
     var m = v[key];
@@ -2927,21 +3071,24 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   // ---- JSON.parse's reviver and JSON.stringify's replacer, over the native text conversion ----
   var nativeParse = JSON.parse, nativeStringify = JSON.stringify, isRawJSON = JSON.isRawJSON;
   def(JSON, 'parse', { parse(text, reviver) {
-    var v = nativeParse(text);
-    if (typeof reviver !== 'function') return v;
+    if (typeof reviver !== 'function') return nativeParse(text);
+    // Each value's record is [value, its source text (a primitive's), the records of what is in it].
+    var top = G.jsonRecords(text);
     function put(o, k, nv) {
       if (nv === undefined) Reflect.deleteProperty(o, k);
       else Reflect.defineProperty(o, k, { value: nv, writable: true, enumerable: true, configurable: true });
     }
-    function walk(holder, key) {
-      var val = holder[key];
+    function walk(holder, key, rec) {
+      var val = holder[key], kids;
+      if (rec !== undefined && !Object.is(rec[0], val)) rec = undefined;  // a reviver call before this one changed it
       if (isObj(val)) {
-        if (Array.isArray(val)) { for (var i = 0, n = toLen(val.length); i < n; i++) put(val, String(i), walk(val, String(i))); }
-        else { var keys = Object.keys(val); for (var j = 0; j < keys.length; j++) put(val, keys[j], walk(val, keys[j])); }
+        kids = rec === undefined ? undefined : rec[2];
+        if (Array.isArray(val)) { for (var i = 0, n = toLen(val.length); i < n; i++) put(val, String(i), walk(val, String(i), kids && i < kids.length ? kids[i] : undefined)); }
+        else { var keys = Object.keys(val); for (var j = 0; j < keys.length; j++) put(val, keys[j], walk(val, keys[j], kids && kids[keys[j]])); }
       }
-      return reviver.call(holder, key, val, {});
+      return reviver.call(holder, key, val, rec !== undefined && rec[1] !== undefined ? { source: rec[1] } : {});
     }
-    return walk({ '': v }, '');
+    return walk({ '': top[0] }, '', top);
   } }.parse);
   def(JSON, 'stringify', { stringify(value, replacer, space) {
     var fn, list;
@@ -2952,11 +3099,12 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
         var e = replacer[i], item;
         if (typeof e === 'string') item = e;
         else if (typeof e === 'number') item = String(e);
-        else if (isObj(e) && (e instanceof String || e instanceof Number)) item = String(e);
+        else if (isObj(e) && G.boxed(e) !== undefined && G.boxed(e) !== 'boolean') item = `${e}`;
         else continue;
         if (list.indexOf(item) < 0) list.push(item);
       }
     }
+    if (isObj(space)) { var sk = G.boxed(space); if (sk === 'number') space = +space; else if (sk === 'string') space = `${space}`; }
     if (fn === undefined && list === undefined) return nativeStringify(value, undefined, space);
     // The value as the replacer leaves it, copied into plain objects and arrays the native conversion then writes.
     var stack = [];
@@ -2964,10 +3112,14 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       var v = holder[key];
       if (isObj(v) || typeof v === 'bigint') { var tj = v.toJSON; if (typeof tj === 'function') v = tj.call(v, key); }
       if (fn !== undefined) v = fn.call(holder, key, v);
+      if (typeof v === 'bigint') throw new TypeError('Do not know how to serialize a BigInt');
       if (!isObj(v)) return typeof v === 'symbol' ? undefined : v;
-      if (v instanceof Number) return Number(v);
-      if (v instanceof String) return String(v);
-      if (v instanceof Boolean) return v.valueOf();
+      var box = G.boxed(v);
+      if (box === 'number') return +v;
+      if (box === 'string') return `${v}`;
+      if (box !== undefined) v = G.unbox(v);
+      if (typeof v === 'bigint') throw new TypeError('Do not know how to serialize a BigInt');
+      if (box !== undefined) return v;
       if (typeof v === 'function') return undefined;
       if (isRawJSON(v)) return v;
       if (stack.indexOf(v) >= 0) throw new TypeError('Converting circular structure to JSON');
@@ -3499,10 +3651,10 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     function settle(r, close) {
       if (!isObj(r)) throw new TypeError('Iterator result ' + String(r) + ' is not an object');
       var done = !!r.done;
-      return Promise.resolve(r.value).then(function (v) { return { value: v, done: done }; }, done || !close ? undefined : function (e) {
-        try { var m = s.return; if (m !== undefined && m !== null) m.call(s); } catch (x) {}
-        throw e;
-      });
+      var value = r.value, closes = !done && close, p;
+      function shut() { try { var m = s.return; if (m !== undefined && m !== null) m.call(s); } catch (x) {} }
+      try { p = Promise.resolve(value); } catch (e) { if (closes) shut(); throw e; }
+      return p.then(function (v) { return { value: v, done: done }; }, closes ? function (e) { shut(); throw e; } : undefined);
     }
     return { next: function (v) {
       try {
@@ -3526,6 +3678,13 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       } catch (e) { return Promise.reject(e); }
     } };
   };
+  def(G.AsyncIteratorPrototype, Symbol.asyncDispose, { [Symbol.asyncDispose]() {
+    try {
+      var m = this.return;
+      if (m === undefined) return Promise.resolve(undefined);
+      return Promise.resolve(m.call(this)).then(function () {});
+    } catch (e) { return Promise.reject(e); }
+  } }[Symbol.asyncDispose]);
   G.delegateNoThrow = async function (it) {
     var m = it.return;
     if (m !== undefined && m !== null && !isObj(await m.call(it))) throw new TypeError('Iterator result is not an object');
@@ -3535,7 +3694,11 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   def(globalThis, 'queueMicrotask', function queueMicrotask(f) { callable(f); enqueue(f); });
   def(Object, 'fromEntries', function fromEntries(entries) {
     var o = {};
-    for (var e of entries) o[e[0]] = e[1];
+    for (var e of entries) {
+      if (!isObj(e)) throw new TypeError('Iterator value ' + String(e) + ' is not an entry object');
+      var k = e[0], v = e[1];
+      createData(o, typeof k === 'symbol' ? k : `${k}`, v);
+    }
     return o;
   });
   // ---- Error.prototype.stack (ERROR_STACK): the setter gives the receiver a `stack` property of its own ----
@@ -3651,13 +3814,13 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   defProp(AP, Symbol.unscopables, { value: unscopables, writable: false, enumerable: false, configurable: true });
   // ---- Atomics: one agent, so each operation is the plain one; wait cannot be woken ----
   var Atomics = {}, atomicKinds = [Int8Array, Uint8Array, Int16Array, Uint16Array, Int32Array, Uint32Array, BigInt64Array, BigUint64Array];
-  var sabLength = ownDesc(SharedArrayBuffer.prototype, 'byteLength').get, taBuffer = ownDesc(TP, 'buffer').get;
+  var sabLength = ownDesc(SharedArrayBuffer.prototype, 'byteLength').get;
   function atomicsShared(ta) { try { sabLength.call(taBuffer.call(ta)); return true; } catch (e) { return false; } }
-  function atomicsKind(ta, waitable) {
+  function atomicsKind(ta, waitable, writes) {
     var info = G.taInfo(ta), C = info[1], ok = false;
     if (info[0]) for (var i = 0; i < atomicKinds.length; i++) if (atomicKinds[i] === C) ok = waitable ? C === Int32Array || C === BigInt64Array : true;
     if (!ok) throw new TypeError(waitable ? 'Atomics.wait and notify need an Int32Array or a BigInt64Array' : 'Atomics operations need an integer typed array');
-    taLen(ta);
+    if (writes) taWrite(ta); else taLen(ta);
     return info;
   }
   function atomicsIndex(ta, index) {
@@ -3677,7 +3840,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   function atomicsRecheck(ta, i) { if (i >= taLen(ta)) throw new RangeError('Invalid atomic access index'); }
   function atomicsModify(op) {
     return function (typedArray, index, value) {
-      var info = atomicsKind(typedArray, false), i = atomicsIndex(typedArray, index), v = atomicsValue(info, value)[1];
+      var info = atomicsKind(typedArray, false, true), i = atomicsIndex(typedArray, index), v = atomicsValue(info, value)[1];
       atomicsRecheck(typedArray, i);
       var old = typedArray[i];
       typedArray[i] = op(old, v);
@@ -3691,7 +3854,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   def(Atomics, 'sub', atomicsModify(function (a, b) { return a - b; }));
   def(Atomics, 'xor', atomicsModify(function (a, b) { return a ^ b; }));
   def(Atomics, 'compareExchange', function compareExchange(typedArray, index, expectedValue, replacementValue) {
-    var info = atomicsKind(typedArray, false), i = atomicsIndex(typedArray, index);
+    var info = atomicsKind(typedArray, false, true), i = atomicsIndex(typedArray, index);
     var expected = atomicsValue(info, expectedValue)[1], replacement = atomicsValue(info, replacementValue)[1];
     atomicsRecheck(typedArray, i);
     var old = typedArray[i];
@@ -3706,7 +3869,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     return typedArray[i];
   });
   def(Atomics, 'store', function store(typedArray, index, value) {
-    var info = atomicsKind(typedArray, false), i = atomicsIndex(typedArray, index), v = atomicsValue(info, value)[0];
+    var info = atomicsKind(typedArray, false, true), i = atomicsIndex(typedArray, index), v = atomicsValue(info, value)[0];
     atomicsRecheck(typedArray, i);
     typedArray[i] = v;
     return v;
@@ -3824,6 +3987,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   });
   def(U8.prototype, 'setFromBase64', function setFromBase64(string, options = undefined) {
     u8This(this, 'setFromBase64');
+    if (G.taInfo(this)[4]) throw new TypeError('The buffer of the typed array is immutable');
     if (typeof string !== 'string') throw new TypeError('Uint8Array.prototype.setFromBase64 takes a string');
     var alphabet = 'base64', last = 'loose';
     if (options !== undefined) { b64Options(options); alphabet = b64Alphabet(options); last = b64Last(options); }
@@ -3858,6 +4022,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   });
   def(U8.prototype, 'setFromHex', function setFromHex(string) {
     u8This(this, 'setFromHex');
+    if (G.taInfo(this)[4]) throw new TypeError('The buffer of the typed array is immutable');
     if (typeof string !== 'string') throw new TypeError('Uint8Array.prototype.setFromHex takes a string');
     var r = hexDecode(string, taLen(this));
     for (var i = 0; i < r.bytes.length; i++) this[i] = r.bytes[i];
@@ -3922,6 +4087,9 @@ void StateImpl::init_lib() {
   map_proto = new_object();
   set_proto = new_object();
   iter_proto = new_object();
+  map_iter_proto = new_object();
+  set_iter_proto = new_object();
+  string_iter_proto = new_object();
   global = new_object();
   lexicals = new_object(nullptr);
   auto num = [](std::intptr_t n) { return reinterpret_cast<void*>(n); };
@@ -3977,7 +4145,6 @@ void StateImpl::init_lib() {
   Function* array = def_ctor(*this, "Array", array_ctor, 1, array_proto);
   array_fn = array;
   def(array, "isArray", array_isArray, 1);
-  def(array, "of", array_of, 0);
   def(array_proto, "push", array_push, 1);
   def(array_proto, "pop", array_pop, 0);
   def(array_proto, "shift", array_shift, 0);
@@ -4003,7 +4170,11 @@ void StateImpl::init_lib() {
 
   Object* iterator_proto = new_object();  // %IteratorPrototype%: the built-in iterators and the generators inherit it
   iter_proto->proto = iterator_proto;
-  def(iter_proto, "next", iter_next_fn, 0);
+  set_iter_proto->proto = map_iter_proto->proto = string_iter_proto->proto = iterator_proto;
+  for (auto& p : {std::make_pair(iter_proto, "Array Iterator"), std::make_pair(map_iter_proto, "Map Iterator"), std::make_pair(set_iter_proto, "Set Iterator"), std::make_pair(string_iter_proto, "String Iterator")}) {
+    def(p.first, "next", iter_next_fn, 0, p.first);
+    add_prop(p.first, sym_toStringTag, sv(intern_ascii(p.second)), P_CONFIG);
+  }
   add_prop(iterator_proto, sym_iterator, ov(new_native("[Symbol.iterator]", return_this, 0)), P_WRITABLE | P_CONFIG);
 
   const char* errors[] = {"Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError"};
@@ -4056,6 +4227,7 @@ void StateImpl::init_lib() {
     set_data(p, intern_ascii("size"), mk(T_OBJ, acc), P_ACCESSOR | P_CONFIG);
   }
 
+  generics = new_object(nullptr);
   init_lib_text(*this);
 
   Function* symbol = def_ctor(*this, "Symbol", symbol_ctor, 0, symbol_proto);
@@ -4071,8 +4243,22 @@ void StateImpl::init_lib() {
   init_lib_date(*this);
 
   init_lib_more(*this);
-  generics = new_object(nullptr);
   set_data(generics, "errorStackGet", ov(new_native("get stack", error_stack_get, 0)));
+  // What kind of wrapper object x is ('number', 'string', 'boolean', 'bigint'), and the primitive in it.
+  set_data(generics, "boxed", ov(new_native("boxed", [](State& S, const CallArgs& a, void*) {
+    const char* kind = nullptr;
+    if (a[0].t == T_OBJ) switch (as_obj(a[0])->cls) {
+      case C_NUMBER: kind = "number"; break;
+      case C_STRING: kind = "string"; break;
+      case C_BOOLEAN: kind = "boolean"; break;
+      case C_BIGINT: kind = "bigint"; break;
+      default: break;
+    }
+    return NRes::ret(kind ? sv(S.I->intern_ascii(kind)) : Value());
+  }, 1)));
+  set_data(generics, "unbox", ov(new_native("unbox", [](State&, const CallArgs& a, void*) { return NRes::ret(static_cast<Wrapper*>(as_obj(a[0]))->prim); }, 1)));
+  set_data(generics, "makeError", ov(new_native("makeError", make_error_fn, 4)));
+  set_data(generics, "protoIndexed", ov(new_native("protoIndexed", [](State& S, const CallArgs&, void*) { return NRes::ret(Value::boolean(S.I->proto_indexed())); }, 0)));
   set_data(generics, "isConstructor", ov(new_native("isConstructor", is_constructor_fn, 1)));
   // THROWER: one frozen function; Function.prototype's caller and arguments are accessors made of it.
   thrower = new_native("", [](State& S, const CallArgs&, void*) { return S.error("TypeError", "'caller', 'callee' and 'arguments' may not be accessed on strict mode functions or their arguments objects"); }, 0);
@@ -4099,11 +4285,12 @@ void StateImpl::init_lib() {
   def(generator_proto, "throw", gen_resume, 1, num(1));
   def(generator_proto, "return", gen_resume, 1, num(2));
   add_prop(generator_proto, sym_toStringTag, sv(intern_ascii("Generator")), P_CONFIG);
-  async_generator_proto = new_object();
+  async_generator_proto = new_object(new_object());  // over %AsyncIteratorPrototype%
+  set_data(generics, "AsyncIteratorPrototype", ov(async_generator_proto->proto));
   def(async_generator_proto, "next", agen_method, 1, num(0));
   def(async_generator_proto, "throw", agen_method, 1, num(1));
   def(async_generator_proto, "return", agen_method, 1, num(2));
-  add_prop(async_generator_proto, sym_asyncIterator, ov(new_native("[Symbol.asyncIterator]", return_this, 0)), P_WRITABLE | P_CONFIG);
+  add_prop(async_generator_proto->proto, sym_asyncIterator, ov(new_native("[Symbol.asyncIterator]", return_this, 0)), P_WRITABLE | P_CONFIG);
   add_prop(async_generator_proto, sym_toStringTag, sv(intern_ascii("AsyncGenerator")), P_CONFIG);
   // GeneratorFunction, AsyncFunction and AsyncGeneratorFunction: no globals, reached through their functions.
   struct {

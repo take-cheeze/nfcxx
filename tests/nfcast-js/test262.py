@@ -15,7 +15,7 @@ META = re.compile(r'/\*---(.*?)---\*/', re.S)
 
 def meta_of(src):
     m = META.search(src)
-    text = m.group(1) if m else ''
+    text = re.sub('\r\n?', '\n', m.group(1)) if m else ''
     def items(key):
         k = re.search(r'^\s*' + key + r':\s*(.*?)(?=^\s*\w[\w-]*:|\Z)', text, re.S | re.M)
         if not k:
@@ -49,7 +49,7 @@ def start_worker(driver, root, timeout, tmpdir):
 
 def run_one(path):
     root = W['root']
-    with open(path, encoding='utf-8', errors='replace') as f:
+    with open(path, encoding='utf-8', errors='replace', newline='') as f:  # its CRs are part of what it tests
         src = f.read()
     meta = meta_of(src)
     flags = meta['flags']
@@ -66,7 +66,7 @@ def run_one(path):
     for strict in modes:
         # A module test: the harness as a script, then the file itself as a module (its imports are relative to it).
         text = ('"use strict";\n' if strict else '') + '\n'.join(harness) + '\n' + ('' if module else src)
-        with open(W['src'], 'w', encoding='utf-8', errors='surrogatepass') as f:
+        with open(W['src'], 'w', encoding='utf-8', errors='surrogatepass', newline='') as f:
             f.write(text)
         W['proc'].stdin.write(('%s\t%s\t%s\n' % (W['src'], W['src'] if module else path, path if module else '')).encode())
         W['proc'].stdin.flush()

@@ -972,6 +972,9 @@ struct Compiler {
     for (Node* pm : fn->k) expressions |= pm->b || has_expression(pm->a);
     f.simple = !expressions && p->rest_slot < 0 && p->args_slot < 0;
     for (Node* pm : fn->k) f.simple = f.simple && pm->a->t == N_IDENT;
+    p->builtin = I.compiling_prelude;
+    p->unmapped = p->rest_slot >= 0 || expressions;
+    for (Node* pm : fn->k) p->unmapped = p->unmapped || pm->a->t != N_IDENT;
     f.args_escape = (fn->flags & FF_EVAL_BODY) != 0;
     eval_vars(FF_EVAL_PARAMS);
     if (!expressions) {
@@ -2503,6 +2506,14 @@ struct Compiler {
           emit(OP_INIT_FIELDS, 0, inside);
           break;
         }
+        // In the prelude a.push(x) appends to a, an array of the prelude's own, whatever became of Array.prototype.push and
+        // of the setters up the prototype chain. Its value is the array.
+        if (I.compiling_prelude && c->t == N_MEMBER && c->s == u"push" && n->k.size() == 1 && n->k[0]->t != N_SPREAD) {
+          expr(c->a);
+          expr(n->k[0]);
+          emit(OP_ARRAY_PUSH);
+          break;
+        }
         // DIRECT_CALL: in the built-ins written in JavaScript, f.call(t, ...) is the call of F itself (no look-up of
         // `call`, which a callback of the user's could shadow, and no second call).
         if (I.compiling_prelude && c->t == N_MEMBER && c->s == u"call" && c->a->t != N_SUPER && !(c->flags & 1) && !(n->flags & 1) && !n->k.empty()) {
@@ -2670,6 +2681,7 @@ struct Compiler {
             emit(OP_PUSH_UNDEF);
             emit(OP_SWAP);
             emit(OP_CALL, 1);
+            emit(OP_FOR_OF_INIT, 0, 2);
             emit(OP_PUSH_UNDEF);
             emit(OP_PUSH_INT, 0);
             int top = here();
@@ -2692,12 +2704,12 @@ struct Compiler {
             if (n->a) expr(n->a);
             else emit(OP_PUSH_UNDEF);
             emit(OP_YIELD, 0, 2);
-            emit(OP_YIELD);
+            emit(OP_YIELD, 0, 4);
           }
         } else if (n->flags & 1) {
           // yield*: each value the delegate gives is yielded as it is; what is sent in goes to the delegate's next()
           expr(n->a);
-          emit(OP_FOR_OF_INIT);
+          emit(OP_FOR_OF_INIT, 0, 1);
           emit(OP_PUSH_UNDEF);
           int top = here();
           int next = emit(OP_DELEGATE);

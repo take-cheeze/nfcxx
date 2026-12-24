@@ -197,6 +197,10 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
       Object* proto = object_proto;
       if (new_target.t == T_OBJ) {
         Value pv = get_data(as_obj(new_target), a_prototype);
+        if (pv.t != T_OBJ) {
+          if (!get(new_target, a_prototype, pv) || (pv.t != T_OBJ && as_obj(new_target)->is_proxy && !proxy_live(as_obj(new_target)))) return false;
+          if (pv.t != T_OBJ && p->builtin) pv = get_data(fn, a_prototype);  // a built-in class written in the prelude
+        }
         if (pv.t == T_OBJ) proto = as_obj(pv);
       }
       thisv = ov(new_object(proto));
@@ -232,7 +236,7 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
     add_prop(a, a_length, Value::number(nargs), P_WRITABLE | P_CONFIG);
     add_prop(a, sym_iterator, array_values, P_WRITABLE | P_CONFIG);
     // callee: the function in sloppy code, THROWER in strict code (and with a rest parameter)
-    if (p->strict || p->rest_slot >= 0) add_prop(a, a_callee, mk(T_OBJ, thrower_acc), P_ACCESSOR);
+    if (p->strict || p->unmapped) add_prop(a, a_callee, mk(T_OBJ, thrower_acc), P_ACCESSOR);
     else add_prop(a, a_callee, ov(fn), P_WRITABLE | P_CONFIG);
     args_obj = ov(a);
   }
@@ -330,6 +334,7 @@ bool StateImpl::resume_gen(GenObj* g, int mode, Value v, RetKind rk, int aux) {
     };
     // Suspended in yield*: throw() and return() go to the delegate first.
     Value it = g->stack.back(), m;
+    if (it.t == T_OBJ && as_obj(it)->cls == C_ITER && static_cast<IterObj*>(as_obj(it))->mode == IT_USER) it = static_cast<IterObj*>(as_obj(it))->target;
     if (it.t == T_OBJ && as_obj(it)->cls != C_ITER) {
       if (!get(it, intern_ascii(mode == 1 ? "throw" : "return"), m)) return inside();
       if (!m.is_nullish()) {
@@ -462,7 +467,13 @@ bool StateImpl::agen_step(GenObj* g, int mode, Value v) {
   g->awaiting = false;
   Value out, ignored;
   bool ok = resume_nested(g, mode, v, out);
-  if (ok && g->state != G_DONE && g->awaiting) return await_then(out, g, agen_continue);
+  while (ok && g->state != G_DONE && g->awaiting) {
+    if (await_then(out, g, agen_continue)) return true;
+    Value e = exc;  // reading the promise's constructor threw: thrown at the await
+    has_exc = false;
+    g->awaiting = false;
+    ok = resume_nested(g, 1, e, out);
+  }
   GenObj::Request r = g->queue.front();
   g->queue.erase(g->queue.begin());
   if (!ok) {
@@ -476,16 +487,50 @@ bool StateImpl::agen_step(GenObj* g, int mode, Value v) {
   return agen_drain(g);
 }
 
+// The operand of a return() that found the generator not running settled.
+static NRes agen_returned(State& S, const CallArgs& a, void* data) {
+  StateImpl& I = *S.I;
+  GenObj* g = static_cast<GenObj*>(as_obj(a.this_val));
+  GenObj::Request r = g->queue.front();
+  g->queue.erase(g->queue.begin());
+  g->awaiting = false;
+  Value ignored, res = data ? a[0] : I.iter_result(a[0], true);
+  if (!I.call(data ? r.reject : r.resolve, Value(), &res, 1, ignored) || !I.agen_drain(g)) return NRes::err();
+  return NRes::ret();
+}
+
+// The same for one suspended at a yield.
+static NRes agen_return(State& S, const CallArgs& a, void* data) {
+  if (!S.I->agen_step(static_cast<GenObj*>(as_obj(a.this_val)), data ? 1 : 2, a[0])) return NRes::err();
+  return NRes::ret();
+}
+
 bool StateImpl::agen_drain(GenObj* g) {
   while (!g->queue.empty() && g->state != G_RUNNING && !g->awaiting) {
     GenObj::Request r = g->queue.front();
     if (g->state == G_DONE || (g->state == G_START && r.mode != 0)) {
       g->state = G_DONE;
       g->stack.clear();
+      if (r.mode == 2) {  // what return() is given is awaited
+        g->awaiting = true;
+        if (await_then(r.v, g, agen_returned)) return true;
+        g->awaiting = false;
+        r.v = exc;
+        has_exc = false;
+        r.mode = 1;
+      }
       g->queue.erase(g->queue.begin());
-      Value ignored, res = r.mode == 1 ? r.v : iter_result(r.mode == 2 ? r.v : Value(), true);
+      Value ignored, res = r.mode == 1 ? r.v : iter_result(Value(), true);
       if (!call(r.mode == 1 ? r.reject : r.resolve, Value(), &res, 1, ignored)) return false;
       continue;
+    }
+    if (r.mode == 2 && g->yielding) {  // the operand of the return a yield becomes is awaited first
+      g->yielding = false;
+      g->awaiting = true;
+      if (await_then(r.v, g, agen_return)) return true;
+      Value e = exc;
+      has_exc = false;
+      return agen_step(g, 1, e);
     }
     return agen_step(g, r.mode, r.v);
   }
@@ -1919,6 +1964,7 @@ reload:
         g->state = G_SUSPENDED;
         g->delegating = in.b & 1;
         g->awaiting = in.b & 2;
+        g->yielding = in.b & 4;
         g->delegate_exit = in.a;
         RetKind rk = f->rk;
         int aux = f->aux;
@@ -2043,12 +2089,13 @@ reload:
         f->gen->raw = false;
         Value it = sp[-2], x;
         bool done;
-        if (as_obj(it)->cls == C_ITER) {
-          CHECK(iter_step(static_cast<IterObj*>(as_obj(it)), x, done));
+        IterObj* rec = static_cast<IterObj*>(as_obj(it));
+        if (rec->mode != IT_USER) {
+          CHECK(iter_step(rec, x, done));
         } else {
           f->gen->raw = true;
-          Value next, r, d;
-          CHECK(get(it, a_next, next));
+          Value next = rec->keys[0], r, d;
+          it = rec->target;
           CHECK(call(next, it, sp - 1, 1, r));
           if (r.t != T_OBJ) {
             throw_type("Iterator result %s is not an object", inspect(r, 1).c_str());
@@ -2070,11 +2117,11 @@ reload:
       }
       CASE(OP_ADELEG_CALL) {
         // [delegate, value, mode] -> [delegate, mode, what to await]
-        Value it = sp[-3], v = sp[-2], m, r;
+        IterObj* rec = static_cast<IterObj*>(as_obj(sp[-3]));
+        Value it = rec->target, v = sp[-2], m, r;
         int mode = static_cast<int>(sp[-1].n);
         if (mode == 0) {
-          CHECK(get(it, a_next, m));
-          CHECK(call(m, it, &v, 1, r));
+          CHECK(call(rec->keys[0], it, &v, 1, r));
         } else {
           CHECK(get(it, intern_ascii(mode == 1 ? "throw" : "return"), m));
           if (!m.is_nullish()) {
@@ -2537,19 +2584,23 @@ reload:
       }
       CASE(OP_FOR_OF_INIT) {
         Value v = sp[-1];
+        if (in.b == 2) {  // V is an iterator already
+          Value next;
+          CHECK(get(v, a_next, next));
+          IterObj* rec = new_iter(IT_USER, IW_VALUES, v);
+          rec->keys.push_back(next);
+          sp[-1] = ov(rec);
+          break;
+        }
         if (v.t == T_STR) {
           sp[-1] = ov(new_iter(IT_STRING, IW_VALUES, v));
           break;
         }
         if (v.t == T_OBJ) {
           Object* o = as_obj(v);
-          if (o->cls == C_ITER) break;
-          if (o->cls == C_ARRAY || o->cls == C_ARGUMENTS) {
-            sp[-1] = ov(new_iter(IT_ARRAY, IW_VALUES, v));
-            break;
-          }
-          if (o->cls == C_MAP || o->cls == C_SET) {
-            sp[-1] = ov(new_iter(IT_MAP, o->cls == C_MAP ? IW_ENTRIES : IW_VALUES, v));
+          if (plain_iteration(o)) {
+            if (o->cls == C_MAP || o->cls == C_SET) sp[-1] = ov(new_iter(IT_MAP, o->cls == C_MAP ? IW_ENTRIES : IW_VALUES, v));
+            else sp[-1] = ov(new_iter(IT_ARRAY, IW_VALUES, v));
             break;
           }
         }
@@ -2569,9 +2620,10 @@ reload:
           goto do_throw;
         }
         sp[-1] = it;
-        if (in.b && as_obj(it)->cls != C_ITER) {  // b: a loop, which reads `next` once
+        if (in.b) {  // b: a loop, which reads `next` once
           Value next;
           CHECK(get(it, a_next, next));
+          if (as_obj(it)->cls == C_ITER && native_next(as_obj(it)->proto, next)) break;
           IterObj* rec = new_iter(IT_USER, IW_VALUES, it);
           rec->keys.push_back(next);
           sp[-1] = ov(rec);
