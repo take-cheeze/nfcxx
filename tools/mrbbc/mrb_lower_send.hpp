@@ -1338,8 +1338,15 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     }
   } else if (include_call) {
     emit_send_call(c, sh, site, {"mrbbc_include", "rrvCc", name == "include" ? 0 : 1, ' ', "inc"});
+  } else if (zero && code == kMNot) {
+    // !: whether the value is nil or false, for every receiver of the builtin
+    c.line("(if " + truthy(c, c.reg(a)) + " (then");
+    store_tag(c, c.reg(a), kTagFalse);
+    c.line(") (else");
+    store_tag(c, c.reg(a), kTagTrue);
+    c.line("))");
   } else if (zero) {
-    // Array#size and length, and String#bytesize, inline (emit_ary_size); with a program's method of the name (dispatch), this is the branch
+    // size and length of an Array or a String, and String#bytesize, inline (emit_ary_size); with a program's method of the name (dispatch), this is the branch
     // its lookup did not find one in, so the receiver's is the builtin
     std::string done;
     if ((code == kMSize || code == kMLength || code == kMBytesize) && ary_index_inline()) {

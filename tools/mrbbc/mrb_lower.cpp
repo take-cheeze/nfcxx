@@ -1722,9 +1722,18 @@ bool ary_index_inline() { return word_layout() ? g_value_bytes == g_pointer_byte
 // the IR type of an index and of an Array's length
 std::string ary_ity() { return word_layout() ? wty() : i64ty(); }
 
-// Opens `if` blocks that run when the value at addr is an object of the GC kind (its tag in the 16-byte layout), adding
+// Opens `if` blocks that run when the value at addr is an object of the GC kind (its tag in the 16-byte layout), or of that
+// kind or the next one (two), adding
 // their count to `opened` (the caller closes each with "))"), and gives the object's address, a (ptr unsigned_char) register.
-std::string open_if_kind(Ctx &c, const std::string &addr, int kind, int tag, int &opened) {
+std::string open_if_kind(Ctx &c, const std::string &addr, int kind, int tag, int &opened, bool two = false) {
+  // whether the byte b is v, or v or v + 1
+  auto byte_is = [&](const std::string &b, int v, const std::string &is) {
+    if (!two) return c.line("(let " + is + " bool (eq unsigned_char " + b + " (const unsigned_char " + num(v) + ")))");
+    const std::string it = ary_ity(), n = c.fresh(), d = c.fresh();
+    c.line("(let " + n + " " + it + " (iconv " + it + " " + b + "))");
+    c.line("(let " + d + " " + it + " (wsub " + it + " " + n + " (const " + it + " " + num(v) + ")))");
+    c.line("(let " + is + " bool (lt.u " + it + " " + d + " (const " + it + " 2)))");
+  };
   std::string pp = c.fresh(), p = c.fresh();
   if (word_layout()) {
     const std::string wt = wty(), w = load_word(c, addr);
@@ -1738,12 +1747,14 @@ std::string open_if_kind(Ctx &c, const std::string &addr, int kind, int tag, int
     c.line("(let " + p + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
     c.line("(let " + kp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kKindBeforeObject) + "))");
     c.line("(let " + k + " unsigned_char (load unsigned_char " + kp + "))");
-    c.line("(let " + is + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(kind) + ")))");
+    byte_is(k, kind, is);
     c.line("(if " + is + " (then");
     opened += 3;
     return p;
   }
-  const std::string is = tag_is(c, load_tag(c, addr), tag);
+  const std::string t = load_tag(c, addr);
+  std::string is = two ? c.fresh() : tag_is(c, t, tag);
+  if (two) byte_is(t, tag, is);
   c.line("(if " + is + " (then");
   c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + addr + " 8))");
   c.line("(let " + p + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
@@ -1863,10 +1874,11 @@ void emit_str_getbyte(Ctx &c, const std::string &dst, const std::string &recv, c
   close_ifs(c, opened);
 }
 
-// dst = recv.size (or length) when recv is an Array, or recv.bytesize when it is a String (str), then a jump to `done`.
+// dst = recv.size (or length) when recv is an Array or a String (kinds 1 and 2, whose objects start with the length; a
+// String's size is its bytes', as mrbbc_send0 gives it), or recv.bytesize when it is a String (str), then a jump to `done`.
 void emit_ary_size(Ctx &c, const std::string &dst, const std::string &recv, const std::string &done, bool str = false) {
   int opened = 0;
-  const std::string p = str ? open_if_kind(c, recv, kGcStr, kTagStr, opened) : open_if_ary(c, recv, opened);
+  const std::string p = open_if_kind(c, recv, kGcStr, kTagStr, opened, !str);
   const std::string it = ary_ity();
   std::string lp = c.fresh(), len = c.fresh();
   c.line("(let " + lp + " (ptr " + it + ") (offset " + p + " 0))");

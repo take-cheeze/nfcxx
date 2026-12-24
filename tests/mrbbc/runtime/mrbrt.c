@@ -12086,7 +12086,15 @@ static void binop_rest(int op, MV *dst, const MV *a, const MV *b);
  * handled here first, in a function small enough to need no frame of its own (flt_op gives the same: Float's own
  * operators, which a top-level def does not shadow); everything else goes to binop_rest. */
 void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
-  if (tag_of(a) == MRBBC_STR && str_of(a)->sub) {
+  if ((op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) && is_str(a) && is_str(b) && !str_of(a)->sub) {
+    /* String#== and #!= of two Strings (binop_rest's test, ahead of the others): a tokenizer's `c == "("` */
+    const MStr *sa = str_of(a), *sb = str_of(b);
+    long n = sa->len;
+    int eq = n == sb->len && (n == 0 || (sa->p[0] == sb->p[0] && (n == 1 || memcmp(sa->p, sb->p, (size_t)n) == 0)));
+    mv_fstore(dst, bool_value(op == MRBBC_OP_EQ ? eq : !eq));
+    return;
+  }
+  if (is_str(a) && str_of(a)->sub) {
     /* an instance of a program's subclass of String: the class's own operator */
     int id = user_method(a, op_method(op), 1);
     if (id >= 0) {
@@ -12094,11 +12102,10 @@ void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
       return;
     }
   }
-  if ((op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) && is_str(a) && is_str(b)) {
-    /* String#== and #!= of two Strings (binop_rest's test, ahead of the others): a tokenizer's `c == "("` */
+  if ((op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) && is_str(a) && is_str(b)) { /* (the same, of a subclass with no operator) */
     const MStr *sa = str_of(a), *sb = str_of(b);
     long n = sa->len;
-    int eq = n == sb->len && (n == 0 || (sa->p[0] == sb->p[0] && (n == 1 || memcmp(sa->p, sb->p, (size_t)n) == 0)));
+    int eq = n == sb->len && (n == 0 || memcmp(sa->p, sb->p, (size_t)n) == 0);
     rc_fput(dst, bool_value(op == MRBBC_OP_EQ ? eq : !eq));
     return;
   }
