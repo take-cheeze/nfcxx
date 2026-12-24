@@ -3662,7 +3662,17 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   auto resolve = [&](const std::string &name, const std::string &scope) -> std::string {
     if (const std::size_t sep = name.find("::"); sep != std::string::npos) {
       const std::string head_name = name.substr(0, sep), tail = name.substr(sep + 2);
-      if (assigned.count(head_name) != 0) return "?";
+      if (g_const_set_names.count(head_name) != 0 || g_const_set_names.count(last(tail)) != 0) return "?";
+      // a module at the head: no other class or module of the program has its name, which an ancestor's could be
+      if (assigned.count(head_name) != 0) {
+        std::set<std::string> heads;
+        for (const auto *names : {&class_full, &module_full}) {
+          for (const std::string &n : *names) {
+            if (last(n) == head_name) heads.insert(n);
+          }
+        }
+        if (heads.size() != 1) return "?";
+      }
       std::string prefix = scope;
       for (;;) {
         const std::string head = prefix.empty() ? head_name : prefix + "::" + head_name;
@@ -5500,6 +5510,11 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
     labels.emplace(pc, l);
     return l;
   };
+  // (a loop's jump back comes after its target)
+  for (const mrb::Insn &q : e->insns) {
+    if (q.op == mrb::OP_JMP) label_of(jump_target(q, s16(q.args.at(0))));
+    else if (cond_jump(q.op)) label_of(jump_target(q, s16(q.args.at(1))));
+  }
   const std::string dst = c.reg(a);
   c.regmap = &map;
   const std::size_t synth = static_cast<std::size_t>(in.pc) * 131072 + 1;

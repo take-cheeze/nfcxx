@@ -1159,6 +1159,8 @@ module Away
   class H
     def go(o) = o.new(Z.new)
   end
+  class Q < In::Pt
+  end
 end
 host
 In.run
