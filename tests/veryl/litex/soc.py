@@ -1,7 +1,8 @@
 """The SoC of tests/veryl/litex/run.sh, with the kernels given as KERNEL.veryl files; dma:KERNEL.veryl for one that copies
-by itself.
+by itself over the bus, sdram:KERNEL.veryl for one that does over a port to the SDRAM (not in `sim`; the SoC has no L2 then).
     soc.py sim DIR KERNEL...     no CPU: the bus and the kernels' interrupts are on the pins, for sim.cpp. 4 KiB of memory.
                                  Writes DIR/soc.v and DIR/map.h
+    soc.py cpu DIR KERNEL...     the board's SoC for Verilator: VexRiscv, BIOS and a model of the SDRAM, for cpu.cpp
     soc.py board DIR KERNEL...   LiteX's own Tang Nano 20K SoC (VexRiscv, SDRAM, BIOS), built with the open tools
 """
 import os
@@ -9,7 +10,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../scripts"))
-from litex.build.generic_platform import Pins
+from litex.build.generic_platform import Pins, Subsignal
 from litex.build.gowin.platform import GowinPlatform
 from litex.soc.integration import export
 from litex.soc.integration.builder import Builder
@@ -20,9 +21,29 @@ from migen import Cat, ClockDomain
 from veryl_litex import add_kernel
 
 kind, out, *kernels = sys.argv[1:]
+direct = any(kernel.startswith("sdram:") for kernel in kernels)
 if kind == "board":
     from litex_boards.targets.sipeed_tang_nano_20k import BaseSoC
+    if direct:
+        class BaseSoC(BaseSoC):
+            def add_sdram(self, *args, **kwargs):
+                super().add_sdram(*args, **{**kwargs, "l2_cache_size": 0})
     soc = BaseSoC(toolchain="apicula", with_led_chaser=False, with_buttons=False, integrated_rom_size=0x20000, integrated_sram_size=0x2000)
+elif kind == "cpu":
+    from litedram.modules import M12L64322A
+    from litedram.phy.model import SDRAMPHYModel
+    from litex.soc.integration.soc_core import SoCCore
+    pins = [("clk", 0, Pins(1)), ("rst", 0, Pins(1)), ("serial", 0, Subsignal("tx", Pins(1)), Subsignal("rx", Pins(1)))]
+    platform = GowinPlatform("GW2AR-LV18QN88C8/I7", pins, devicename="GW2AR-18C", toolchain="apicula")
+    soc = SoCCore(platform, clk_freq=int(48e6), cpu_type="vexriscv", integrated_rom_size=0x20000, integrated_sram_size=0x2000,
+                  uart_baudrate=3000000)
+    soc.cd_sys = ClockDomain()
+    soc.comb += [soc.cd_sys.clk.eq(platform.request("clk")), soc.cd_sys.rst.eq(platform.request("rst"))]
+    soc.sdrphy = SDRAMPHYModel(M12L64322A(48e6, "1:1"), data_width=32, clk_freq=48e6, init=[0])
+    soc.add_sdram("sdram", phy=soc.sdrphy, module=M12L64322A(48e6, "1:1"), l2_cache_size=0 if direct else 128)
+    soc.add_constant("ROM_BOOT_ADDRESS", 0x40000000)
+    soc.add_constant("SDRAM_TEST_DISABLE")
+    soc.add_constant("SERIAL_BOOT_DISABLE")
 else:
     platform = GowinPlatform("GW2AR-LV18QN88C8/I7", [("clk", 0, Pins(1)), ("rst", 0, Pins(1))], devicename="GW2AR-18C", toolchain="apicula")
     soc = SoCMini(platform, clk_freq=int(1e6))
@@ -36,16 +57,20 @@ else:
     soc.add_ram("main_ram", 0x40000000, 0x1000)
 added = []
 for kernel in kernels:
-    added.append(add_kernel(soc, kernel.removeprefix("dma:"), build_dir=f"{out}/kernels", dma=kernel.startswith("dma:")))
-if kind != "board":
+    how, _, path = kernel.rpartition(":")
+    added.append(add_kernel(soc, path, build_dir=f"{out}/kernels", dma={"": False, "dma": True}.get(how, how)))
+if direct:
+    soc.add_constant("COPIES_FROM_SDRAM") # for firmware.cpp
+if kind == "sim":
     platform.add_extension([("irq", 0, Pins(len(added)))])
     soc.comb += platform.request("irq").eq(Cat(*[k.ev.irq for k in added]))
-builder = Builder(soc, output_dir=out, compile_software=kind == "board")
+builder = Builder(soc, output_dir=out, compile_software=kind != "sim", compile_gateware=kind == "board")
 if kind == "board":
     # The SDRAM's pins have no timing constraints: some placements fail the BIOS's memory test, and another seed helps.
     builder.build(build_name="soc", seed=int(os.environ.get("SEED", "1")))
 else:
     builder.build(build_name="soc", run=False)
+if kind == "sim":
     with open(f"{out}/map.h", "w") as f:
         for name, region in soc.bus.regions.items():
             f.write(f"#define {name.upper()}_BASE {region.origin:#x}\n")
