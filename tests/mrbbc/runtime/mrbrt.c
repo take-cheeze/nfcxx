@@ -1134,6 +1134,9 @@ typedef char mrbbc_kind_of_float[GC_FLT == 12 ? 1 : -1];
  * rterr/ary_index_inline_frozen checks it) */
 typedef char mrbbc_kind_of_array[GC_ARY == 2 ? 1 : -1];
 typedef char mrbbc_ary_fields[offsetof(MAry, len) == 0 && offsetof(MAry, items) == 2 * sizeof(long) ? 1 : -1];
+/* and String#getbyte and bytesize (emit_str_getbyte) read an MStr's len and p at the same offsets */
+typedef char mrbbc_kind_of_string[GC_STR == 1 && MRBBC_STR == 4 ? 1 : -1];
+typedef char mrbbc_str_fields[offsetof(MStr, len) == 0 && offsetof(MStr, p) == 2 * sizeof(long) ? 1 : -1];
 /* and the doubles of its unboxed Float items (MAry.fd, "Float items of Arrays") right after items */
 typedef char mrbbc_ary_fd_field[offsetof(MAry, fd) == 2 * sizeof(long) + sizeof(MV *) ? 1 : -1];
 void mrbbc_flt_box(MV *dst, double d) { rc_fput(dst, flt_value(d)); }
