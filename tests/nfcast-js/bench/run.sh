@@ -24,11 +24,16 @@ if [ -z "$driver" ]; then
   driver=$tmp/driver
 fi
 engines=("nfcast-js=$driver")
+# Each program with its amount of work written in front: about a second of nfcast-js. What runs is what is lowered.
+scale=${NFCAST_JS_BENCH_SCALE:-1}
+for p in int_kernel:10 class_tables:20 objects:10; do
+  { echo "var BENCH_N = $((${p#*:} * scale));"; cat "tests/nfcast-js/bench/${p%:*}.js"; } > "$tmp/${p%:*}.js"
+done
 if [ "${NFCAST_JS_AOT:-0}" = 1 ]; then
   [ -n "${1:-}" ] && { echo "NFCAST_JS_AOT=1 builds its own driver: give none"; exit 2; }
   build=("$CXX" -std=c++17 -O2 -I lib/ast/js "${extra[@]}"); engine=(); for o in "$tmp"/*.o; do [ "$o" = "$tmp/driver.o" ] || engine+=("$o"); done
   "${build[@]}" tools/nfcast-js-aot/nfcast_js_aot_gen.cpp "${engine[@]}" -o "$tmp/gen" &&
-    "$tmp/gen" --prelude --name prelude > "$tmp/aot0.cpp" && "$tmp/gen" --name programs tests/nfcast-js/bench/*.js > "$tmp/aot1.cpp" &&
+    "$tmp/gen" --prelude --name prelude > "$tmp/aot0.cpp" && "$tmp/gen" --name programs "$tmp"/*.js > "$tmp/aot1.cpp" &&
     printf '#include "nfcast_js_aot.hpp"\nextern const nfcast::js::AotTable prelude, programs;\nvoid register_aot_tables() { nfcast::js::aot_register(prelude); nfcast::js::aot_register(programs); }\n' > "$tmp/aot2.cpp" || { echo "FAIL nfcast-js bench (lowering)"; exit 1; }
   for i in 0 1 2; do ("${build[@]}" -c "$tmp/aot$i.cpp" -o "$tmp/aot$i.o" || touch "$tmp/failed") & done; wait
   [ ! -e "$tmp/failed" ] && "${build[@]}" -DNFCAST_JS_AOT tests/nfcast-js/driver.cpp "${engine[@]}" "$tmp"/aot?.o -o "$tmp/driver-aot" || { echo "FAIL nfcast-js bench (lowered code)"; exit 1; }
@@ -36,16 +41,13 @@ if [ "${NFCAST_JS_AOT:-0}" = 1 ]; then
 fi
 command -v "${NODE:-node}" > /dev/null && engines+=("node=${NODE:-node}")
 read -ra more <<< "${NFCAST_JS_BENCH_ENGINES:-}"; engines+=("${more[@]}")
-exec python3 - "$tmp" "${NFCAST_JS_BENCH_RUNS:-3}" "${NFCAST_JS_BENCH_SCALE:-1}" "${engines[@]}" <<'PY'
+exec python3 - "$tmp" "${NFCAST_JS_BENCH_RUNS:-3}" "${engines[@]}" <<'PY'
 import subprocess, sys, time
-tmp, runs, scale, engines = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), [e.split("=", 1) for e in sys.argv[4:]]
-programs = [("int_kernel", 10), ("class_tables", 20), ("objects", 10)]  # the work of each: about a second of nfcast-js
+tmp, runs, engines = sys.argv[1], int(sys.argv[2]), [e.split("=", 1) for e in sys.argv[3:]]
 fail = False
 print("%-14s" % "seconds" + "".join("%12s" % name for name, _ in engines) + "".join("%16s" % ("/ " + name) for name, _ in engines[1:]))
-for prog, n in programs:
+for prog in ("int_kernel", "class_tables", "objects"):
     path = "%s/%s.js" % (tmp, prog)
-    with open(path, "w") as out:
-        out.write("var BENCH_N = %d;\n" % (n * scale) + open("tests/nfcast-js/bench/%s.js" % prog).read())
     times, outputs = [], []
     for name, cmd in engines:
         best = None

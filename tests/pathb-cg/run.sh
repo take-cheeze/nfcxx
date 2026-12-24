@@ -94,7 +94,7 @@ for c in "extsw %s csltw 1" "extuw %s csltw 0" "extuw 0 csltw 1" "extuw %s cultw
   if [ "$(loop "$1" "$2" "$3")" = "$4" ]; then echo "ok $c"; else echo "FAIL $c"; fi
 done > "$work/index"; result "loops whose index is extended" "$work/index"
 
-# the options: -G stops a function whose array overflows, -n leaves the SSE registers alone, -A has no rip-relative address
+# the options: -G stops a function whose array overflows, -n leaves the SSE registers alone, -A has no rip-relative address, -S no tail call
 cat > "$work/opt.il" <<'EOF'
 type :big = { l 9 }
 export function w $smash(l %n) {
@@ -112,6 +112,11 @@ export function w $smash(l %n) {
 	%r =w loadub %a
 	ret %r
 }
+export function w $last(w %a) {
+@start
+	%r =w call $next(w %a)
+	ret %r
+}
 export function :big $copy(:big %x) {
 @start
 	%a =l alloc16 72
@@ -121,15 +126,17 @@ export function :big $copy(:big %x) {
 }
 data $there = { w 1 }
 EOF
-printf '#include <stdlib.h>\nint far; struct big { long x[9]; } copy(struct big); int smash(long);\nvoid see(long *p, int *t, int *f) { p[8] += *t + (f == &far); }\nint main(int c, char **v) { struct big b = {{1,2,3,4,5,6,7,8,9}}; b = copy(b); return b.x[0] != 1 || b.x[8] != 11 || smash(atoi(v[1])) != 65; }\n' > "$work/opt.c"
+printf '#include <stdlib.h>\nint far; int next(int x) { return x + 1; } int last(int); struct big { long x[9]; } copy(struct big); int smash(long);\nvoid see(long *p, int *t, int *f) { p[8] += *t + (f == &far); }\nint main(int c, char **v) { struct big b = {{1,2,3,4,5,6,7,8,9}}; b = copy(b); return b.x[0] != 1 || b.x[8] != 11 || last(4) != 5 || smash(atoi(v[1])) != 65; }\n' > "$work/opt.c"
 options() {
   local o out=
-  for o in "" "-G strong" "-G all" -n -A; do
+  for o in "" "-G strong" "-G all" -n -A -S; do
     "$work/pathb-cg" $o -o "$work/opt.s" "$work/opt.il" && cc -no-pie -w -o "$work/opt" "$work/opt.c" "$work/opt.s" && "$work/opt" 24 || { echo "FAIL $o"; continue; }
     case $o in
       -G*) out=$( ("$work/opt" 28) 2>&1); [ $? = 134 ] && grep -q smashing <<<"$out" ;;
       -n) ! grep -q xmm "$work/opt.s" ;;
       -A) grep -q 'movq \$there, ' "$work/opt.s" && grep -q 'movq \$far, ' "$work/opt.s" && ! grep -q GOTPCREL "$work/opt.s" ;;
+      -S) ! grep -q 'jmp next' "$work/opt.s" && grep -q 'callq next' "$work/opt.s" ;;
+      "") grep -q 'jmp next' "$work/opt.s" ;;
     esac && echo "ok $o" || echo "FAIL $o: ${out-}"
   done
   # (values in slots that change places)

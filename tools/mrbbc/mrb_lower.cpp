@@ -973,7 +973,8 @@ struct Ctx {
 };
 
 // Objects that do not escape: the hooks of a call site (esc_send_hook, after the lookup) and of a new (esc_new_fast).
-void esc_send_hook(Ctx &c, const std::string &id, const std::string &name, unsigned a, unsigned n);
+void esc_send_hook(Ctx &c, const std::string &id, const std::string &name, unsigned a, unsigned n, int known = -1);
+void esc_core_hook(Ctx &c, const std::string &name, unsigned a, unsigned n);
 bool esc_has_site(const Ctx &c);
 bool esc_new_fast(Ctx &c, unsigned a, unsigned n, unsigned k);
 // Objects kept on the stack: the hook of a call site (stk_send_hook, after the lookup) and the slot of a new (stk_new_rec).
@@ -1049,6 +1050,8 @@ bool g_no_flt_inline = false;
 bool g_isa_inline = true;   // ISA_INLINE (emit_isa_core)
 bool g_core_consts = true;  // CORE_CONSTS (closed_const_prepare)
 bool g_core_first = true;   // CORE_FIRST (core_first_send)
+bool g_no_core_natives = false;               // LowerOptions::no_core_natives
+std::set<std::string> g_core_first_natives;  // the names CORE_FIRST answered that a native has too
 bool g_top_direct = true;   // TOP_DIRECT (top_direct_target)
 // ENTER_INLINE (root_frame): a word-layout method with only required parameters binds its common call in its prologue.
 bool g_enter_inline = true;
@@ -1233,6 +1236,10 @@ std::map<int, const mrb::Irep *> g_cf_body_of;    // a method number -> its body
 // kCoreSuper's). g_subclass_unknown: some class the gate refuses, which may be a subclass of any class.
 std::map<std::string, std::vector<std::string>> g_class_chain;
 bool g_subclass_unknown = false;
+// The names that a subclass of Array may answer with the program's method (its own, a module's or an alias), for ary_index_core;
+// unknown: the subclasses are not known, so any name the program defines (type_class_prepare).
+bool g_ary_sub_unknown = true;
+std::set<std::string> g_ary_sub_names;
 
 int ty_inst_join(int a, int b) {
   if (a == b) return a;
@@ -1720,6 +1727,11 @@ bool emit_flt_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
 constexpr int kGcAry = 2;
 constexpr int kTagAry = 5;
 bool ary_index_inline() { return word_layout() ? g_value_bytes == g_pointer_bytes : g_pointer_bytes == 8; }
+// Whether a site indexes an Array inline. The runtime's GETIDX and SETIDX take it before any program or native method of
+// the name but one of a subclass of Array (ary_index_core), so another definition changes nothing; the size builds leave the code out of a program that has one.
+bool ary_index_plain(const Shared &sh, const std::string &name) {
+  return ary_index_inline() && (!g_shared_dispatch || (sh.defined.count(name) == 0 && sh.native_names.count(name) == 0));
+}
 // the IR type of an index and of an Array's length
 std::string ary_ity() { return word_layout() ? wty() : i64ty(); }
 
@@ -1809,10 +1821,12 @@ void emit_ary_fitem(Ctx &c, const std::string &p, const std::string &e, const st
 
 // dst = recv[idx] when recv is an Array and idx an Integer (in range: an index out of it gives nil, on the slow path),
 // then a jump to `done`. `idx` empty: the index is the constant idx_const (>= 0, GETIDX0's 0).
-void emit_ary_get(Ctx &c, const std::string &dst, const std::string &recv, const std::string &idx, long long idx_const,
+void ary_index_core(Ctx &c, const Shared &sh, const std::string &name, const std::string &p, int &opened);
+void emit_ary_get(Ctx &c, const Shared &sh, const std::string &dst, const std::string &recv, const std::string &idx, long long idx_const,
                   const std::string &done, const Unboxed *give = nullptr, bool fitems = false) {
   int opened = 0;
   const std::string p = open_if_ary(c, recv, opened);
+  ary_index_core(c, sh, "[]", p, opened);
   const std::string i = idx.empty() ? "(const " + ary_ity() + " " + num(idx_const) + ")" : open_if_index(c, idx, opened);
   std::string off;
   const std::string e = open_if_element(c, p, i, idx.empty(), opened, &off);
@@ -1822,11 +1836,25 @@ void emit_ary_get(Ctx &c, const std::string &dst, const std::string &recv, const
   close_ifs(c, opened);
 }
 
+// Opens an `if` block that runs when the Array at p is not of a program subclass that has the name (mrbrt.c's MULTI_SUBCLASS,
+// bits 2 and 3 of the flags). No test where the program has no such class or no method of the name.
+void ary_index_core(Ctx &c, const Shared &sh, const std::string &name, const std::string &p, int &opened) {
+  if (g_ary_sub_unknown ? sh.defined.count(name) == 0 && !sh.dyn_names : g_ary_sub_names.count(name) == 0) return;
+  std::string fp = c.fresh(), f = c.fresh(), m = c.fresh(), core = c.fresh();
+  c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kFlagsBeforeObject) + "))");
+  c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
+  c.line("(let " + m + " unsigned_char (and unsigned_char " + f + " (const unsigned_char 12)))");
+  c.line("(let " + core + " bool (ne unsigned_char " + m + " (const unsigned_char 12)))");
+  c.line("(if " + core + " (then");
+  ++opened;
+}
+
 // recv[idx] = val when recv is an Array that is not frozen and idx an Integer in range, then a jump to `done` (an index
 // past the end grows the Array, and a frozen one raises FrozenError: both on the slow path).
-void emit_ary_set(Ctx &c, const std::string &recv, const std::string &idx, const std::string &val, const std::string &done) {
+void emit_ary_set(Ctx &c, const Shared &sh, const std::string &recv, const std::string &idx, const std::string &val, const std::string &done) {
   int opened = 0;
   const std::string p = open_if_ary(c, recv, opened);
+  ary_index_core(c, sh, "[]=", p, opened);
   std::string fp = c.fresh(), f = c.fresh(), fm = c.fresh(), thawed = c.fresh();
   c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kFlagsBeforeObject) + "))");
   c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
@@ -5697,6 +5725,8 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_isa_inline = !options.no_isa_inline;
   g_core_consts = !options.no_core_consts;
   g_core_first = !options.no_core_first;
+  g_no_core_natives = options.no_core_natives;
+  g_core_first_natives.clear();
   g_top_direct = !options.no_top_direct;
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
@@ -5823,6 +5853,8 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_isa_inline = !options.no_isa_inline;
   g_core_consts = !options.no_core_consts;
   g_core_first = !options.no_core_first;
+  g_no_core_natives = options.no_core_natives;
+  g_core_first_natives.clear();
   g_top_direct = !options.no_top_direct;
   g_sym_ids = options.sym_ids && !options.module_mode;
   g_strip_symtab = options.strip_symtab && !options.module_mode;
@@ -5922,6 +5954,19 @@ void forbid_dynamic_mixins(Shared &sh) {
   body = text.find('\n', body) + 1;
   while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
   text.insert(body, "  (eval (call void &\"mrbbc_static_mixins\"))\n");
+}
+
+// --no-core-natives: the runtime refuses a native method of these names on a core value's class
+void check_core_natives(Shared &sh) {
+  std::string &text = sh.functions;
+  std::size_t body = text.find("(function \"mrb_irep_0\" ");
+  if (body == std::string::npos) throw std::runtime_error("--no-core-natives: the module has no mrb_irep_0");
+  body = text.find('\n', body) + 1;
+  while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
+  std::string calls;
+  for (const std::string &name : g_core_first_natives)
+    calls += "  (eval (call void &\"mrbbc_core_first_name\" @\"" + symbol_data(sh, name) + "\"))\n";
+  text.insert(body, calls);
 }
 
 // A program that calls ObjectSpace.each_object: the runtime's walk needs every object listed (under MMTk only the ones its
@@ -6702,6 +6747,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_isa_inline = !options.no_isa_inline;
   g_core_consts = !options.no_core_consts;
   g_core_first = !options.no_core_first;
+  g_no_core_natives = options.no_core_natives;
+  g_core_first_natives.clear();
   g_top_direct = !options.no_top_direct;
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
@@ -7070,6 +7117,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (g_static_dyn_sends && !g_no_sym_names && sh.functions.find("&\"mrbbc_find_dyn\"") != std::string::npos)
     static_names_table(sh);
   if (sh.static_mixins) forbid_dynamic_mixins(sh);
+  if (!g_core_first_natives.empty()) check_core_natives(sh);
   // ObjectSpace.each_object: every object goes on the runtime's list from the start (mrbbc_list_all_objects)
   if (sh.functions.find("&\"mrbbc_each_object\"") != std::string::npos) list_all_objects(sh);
   if (g_strip_symtab && g_no_sym_names) keep_listed_method_names(sh, module.root);

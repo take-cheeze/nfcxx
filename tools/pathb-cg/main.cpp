@@ -147,6 +147,7 @@ int main(int argc, char **argv) {
       args.push_back(a);
       if (a == "-n") m.opt.nofp = true;
       else if (a == "-A") m.opt.abs = true;
+      else if (a == "-S") m.opt.nosib = true;
       else if (a == "-G" && i + 1 < argc) {
         args.push_back(argv[++i]);
         m.opt.guard = args.back() == "all" ? 2 : 1;

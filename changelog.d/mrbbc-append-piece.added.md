@@ -1,0 +1,1 @@
+- mrbbc does not make a String that is only appended or added: the literal pieces of an interpolation, `s << "lit"`, `s << i.chr` and `s + "lit"` use the bytes in place (PIECE; `<<`, `chr` and `+` by a closed-world rule; docs/notes/mrbbc-pathb.md).
