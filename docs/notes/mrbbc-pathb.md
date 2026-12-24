@@ -4847,6 +4847,12 @@ them, so their tests have CRuby `.want` files):
   `alias_method` (its old name), `private`, `public`, `protected`, `module_function`, `private_class_method`, and
   `define_method` (its name replaces the def of that name). A send of one by a literal name (`send(:remove_method,
   name)`, `send(:private, name)`) counts as the call does. Other programs' symbol tables hold no such strings.
+  `--literal-respond-to` says that `respond_to?` is only given names the program wrote (a literal, wherever it came from), so a
+  computed operand of it keeps nothing; a name made at run time is then a NotImplementedError. (The flag of the same name of
+  `scripts/mrbbc-used-builtins.rb` says it to the runtime's method lists.)
+  A method whose name the runtime itself looks up (`to_ary`, `coerce`, `first`: `mrbbc_runtime_names.inc`, written by
+  `scripts/mrbbc-runtime-names.rb`) keeps its string in any mode, and so does a private or protected one, for its NoMethodError;
+  `--no-private-names` drops those (the error shows `<sym>`).
 - `method_defined?(name)` and `method_defined?(name, inherit)` of a class or module (`mrbbc_mod_query`): as CRuby's, true
   for a public or protected instance method only (the pinned mruby counts a private one too), whether the method is the
   class's own, inherited, an included module's, an `attr_*` or a `define_method` one; one made private later (`private

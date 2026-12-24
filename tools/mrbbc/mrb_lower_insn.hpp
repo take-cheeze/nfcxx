@@ -1208,9 +1208,12 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           // a single def too: the runtime keeps a table's rows in static data (a run node, not a method entry per def)
           if (def_row_fits(rows[0])) {
             c.line(def_rows_call(c, sh, how, rows, how == 4 ? c.reg(0) : std::string("$\"visibility\"")));
-            const std::string sym = sym_str_arg(sh, rows.back().name);  // (the name is in the symbol table either way)
+            for (const DefRow &row : rows) {
+              if (g_private_names && how != 4 && c.vis_guess != 0) sym_str_arg(sh, row.name);  // (a private call's NoMethodError names the method)
+              else if (g_sym_ids) sym_arg(sh, row.name);                    // (its row names it by index)
+            }
             if (!def_value_dead(insns, j, x[0], irep.nlocals))
-              c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym + "))");
+              c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, rows.back().name) + "))");
             def_run_end = j;
             break;
           }
@@ -1232,8 +1235,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         } else {
           c.line("(eval (call void &\"mrbbc_def_mode\" " + sym_cstr(sh, name) + " " + id + " $\"visibility\"))");
         }
-        const std::string sym = sym_str_arg(sh, name);  // (the name is in the symbol table either way)
-        if (!def_value_dead(insns, idx + 1, x[0], irep.nlocals)) c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym + "))");
+        if (!def_value_dead(insns, idx + 1, x[0], irep.nlocals))
+          c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, name) + "))");
         break;
       }
       case mrb::OP_LAMBDA:
@@ -2026,7 +2029,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           } else if (name == "respond_to?") {
             // CRuby's answer: false for a private or protected method (mrbbc_respond_to)
             emit_call_checked(c, "mrbbc_respond_to", c.reg(x[0]) + " " + c.reg(0) + " " + c.reg(x[0] + 1) + " " +
-                   c.reg(0) + " (const long 1)");
+                   c.reg(0) + " " + respond_count(1));
           } else {
             emit_call_checked(c, "mrbbc_reflect", c.reg(x[0]) + " " + c.reg(0) + " " + c.reg(x[0] + 1) +
                    " (const int " + num(which) + ")");
@@ -2477,7 +2480,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // receiver's; the main object's too; respond_to?(name) is a reflection method of self, above)
         if (name == "respond_to?" && sh.defined.count(name) == 0 && k == 0 && n == 2 && in.op != mrb::OP_SSENDB) {
           emit_call_checked(c, "mrbbc_respond_to", c.reg(x[0]) + " " + c.reg(0) + " " + c.reg(x[0] + 1) + " " +
-                 c.reg(x[0] + 2) + " (const long 2)");
+                 c.reg(x[0] + 2) + " " + respond_count(2));
           break;
         }
         // Kernel#putc(c) of a program that does not define putc: the character to the standard output (mrbbc_kernel_putc)

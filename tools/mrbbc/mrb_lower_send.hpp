@@ -267,6 +267,7 @@ void emit_send_call(Ctx &c, Shared &sh, const SendSite &s, const SendCall &call)
       case 'b': text += c.reg(s.blk_reg); break;
       case 'B': text += blk; break;
       case 'n': text += "(const long " + num(s.n) + ")"; break;
+      case 'w': text += respond_count(s.n); break;
       case 'N': text += "(const long " + num(s.n + 1) + ")"; break;
       case 's': text += "@\"" + symbol_data(sh, s.name) + "\""; break;
       case 'c': text += "(const int " + num(call.code) + ")"; break;
@@ -1422,7 +1423,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     else if (k > 0) push_one(emit_kw_hash(c, "pushkw" + pc, a + n + 1, k));
   } else if (reflect && name == "respond_to?") {
     // respond_to?(name) of R[a] (mrbbc_respond_to: CRuby's answer, false for a private or protected method)
-    emit_send_call(c, sh, site, {"mrbbc_respond_to", "rr1rn", 0, 'k'});
+    emit_send_call(c, sh, site, {"mrbbc_respond_to", "rr1rw", 0, 'k'});
   } else if (reflect) {
     // is_a? and kind_of? take a class or module: the call may run the program's to_s for an error message
     // (ISA_INLINE: the test of a core class decided in place for the common receivers)
@@ -1435,7 +1436,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     if (!isa_done.empty()) c.line("(label " + isa_done + ")");
   } else if (reflect2) {
     // respond_to?(name, include_all) of R[a]
-    emit_send_call(c, sh, site, {"mrbbc_respond_to", "rr12n", 0, 'k'});
+    emit_send_call(c, sh, site, {"mrbbc_respond_to", "rr12w", 0, 'k'});
   } else if (str1) {
     emit_send_call(c, sh, site, {"mrbbc_str_one", "rr1c", which, ' '});
   } else if (str_chomp) {

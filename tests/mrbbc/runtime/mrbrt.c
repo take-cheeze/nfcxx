@@ -646,13 +646,15 @@ static MClassX *cls_x(MClass *c) {
 /* The builtin codes of the program: a runtime compiled with the header of scripts/mrbbc-used-builtins.rb (-include) has
  * MRBBC_USED_<NAME>(code) for a dispatcher whose codes the program and the runtime pass are all known. Each such dispatcher
  * refuses any other code first, so the compiler drops the cases of the codes nothing passes. */
+/* a code's own number, for one that a negative value would stand for none: the dispatcher then refuses an unused one */
+#define CODE_NUMBER(code) ((code) <= -1000 ? -1000 - (code) : (code))
 #if defined(MRBBC_USED_SEND0) || defined(MRBBC_USED_SEND_MORE) || defined(MRBBC_USED_SEND1_MORE) || \
     defined(MRBBC_USED_BLK_MISC) || defined(MRBBC_USED_ITER) || defined(MRBBC_USED_CORE_MORE) || defined(MRBBC_USED_CORE_EXTRA) || \
     defined(MRBBC_USED_REFLECT)
 static void builtin_dropped(const char *dispatcher, int code) __attribute__((noreturn, cold));
 static void builtin_dropped(const char *dispatcher, int code) {
   char msg[160];
-  snprintf(msg, sizeof msg, "the builtin %d of %s is not in this build of the runtime (mrbbc-used-builtins.rb)", code,
+  snprintf(msg, sizeof msg, "the builtin %d of %s is not in this build of the runtime (mrbbc-used-builtins.rb)", CODE_NUMBER(code),
            dispatcher);
   mrbbc_raise("NotImplementedError", msg);
 }
@@ -660,7 +662,10 @@ static void builtin_dropped(const char *dispatcher, int code) {
 #define BUILTIN_USED(macro, dispatcher, code) \
   do {                                        \
     if (!macro(code)) builtin_dropped(dispatcher, code); \
+    CODE_GIVEN(code);                         \
   } while (0)
+/* a code a dispatcher was given is none of the unused ones (MRBBC_UNUSED_CODE's are negative) */
+#define CODE_GIVEN(code) do { if ((code) < 0) __builtin_unreachable(); } while (0)
 
 /* BY_NAME: a builtin that only its name reaches (a send, an alias, an inject, a super or a Symbol block of a name known at run time).
  * The header of scripts/mrbbc-used-builtins.rb has MRBBC_USED_BY_NAME_<ID> for each: whether the program has the name as a
@@ -1311,6 +1316,7 @@ static void sym_grow(void) {
 #endif
 #if MRBBC_NO_SYMTAB
 static int sym_static_p(long id) { (void)id; return 0; }
+static int name_written(const char *name) { (void)name; return 1; }
 static const char *sym_name(long id) { return DYN_NAME(id); }
 #define SYM_NAME(id) sym_name(id)
 static unsigned char sym_encoding(long id) { return dyn_encoding(id); }
@@ -1367,6 +1373,13 @@ static inline __attribute__((always_inline)) const char *sym_at_hot(long k) {
 }
 static __attribute__((noinline)) const char *sym_at(long k) { return sym_at_hot(k); }
 
+/* whether the program's symbol table has a string for name (the table may have no sorted index: symtab_install) */
+static int name_written(const char *name) {
+  for (long k = 0; symtab != NULL && k < symtab_n; k++) {
+    if (strcmp(sym_at(k), name) == 0) return 1;
+  }
+  return 0;
+}
 static int sym_static_p(long id) { return id >= SYM_STATIC_BASE && id < SYM_STATIC_BASE + symtab_total; }
 static const char *sym_name(long id) {
   return sym_static_p(id) ? (symtab != NULL && id - SYM_STATIC_BASE < symtab_n ? sym_at(id - SYM_STATIC_BASE) : sym_placeholder)
@@ -14827,6 +14840,7 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
  * are the bounds, min and max the ends a nonempty Range reaches, size the count of an Integer Range and nil for another,
  * which count iterates); 0 for another method */
 static int range_send0(MV *dst, const MV *recv, int m) {
+  CODE_GIVEN(m);
   const MRange *r = (const MRange *)ptr_of(recv);
   const int ints = tag_of(&r->first) == MRBBC_INT && tag_of(&r->last) == MRBBC_INT;
   int c;
@@ -14884,6 +14898,7 @@ static int range_send0(MV *dst, const MV *recv, int m) {
 }
 
 static void send0_full(MV *dst, const MV *recv, int m) {
+  CODE_GIVEN(m);
   MV r;
 #ifdef MRBBC_USED_SEND0
   if (!MRBBC_USED_SEND0(m)) __builtin_unreachable(); /* mrbbc_send0 refused the others: the compiler drops their cases */
@@ -21395,6 +21410,16 @@ static void reflect_respond(MV *dst, const MV *recv, const MV *arg) { reflect_fu
 void mrbbc_respond_to(MV *dst, const MV *recv, const MV *name, const MV *all, long n) {
   MDef buf;
   MV ans;
+  if (n & MRBBC_RESPOND_WRITTEN) {
+    n &= ~(long)MRBBC_RESPOND_WRITTEN;
+    if (tag_of(name) == MRBBC_SYM ? !sym_static_p(sym_index(name)) && !name_written(sym_of(name))
+                                  : tag_of(name) == MRBBC_STR && !name_written(str_of(name)->p)) {
+      char msg[160];
+      snprintf(msg, sizeof msg, "respond_to? of '%.64s', a name made at run time, is not in this build (--literal-respond-to)",
+               tag_of(name) == MRBBC_SYM ? sym_of(name) : str_of(name)->p);
+      mrbbc_raise("NotImplementedError", msg);
+    }
+  }
   respond_all = n >= 2 ? *all : bool_value(0);
   respond_all_on = 1;
   reflect_respond(&ans, recv, name);
@@ -21634,7 +21659,7 @@ static int zero_builtin_code(const char *name, int *which) {
   size_t t;
   *which = -1;
   for (t = 0; t < sizeof sym_methods / sizeof sym_methods[0]; t++)
-    if (strcmp(name, sym_methods[t].name) == 0) return sym_methods[t].code;
+    if (strcmp(name, sym_methods[t].name) == 0) return CODE_NUMBER(sym_methods[t].code);
   for (t = 0; t < sizeof sym_case / sizeof sym_case[0]; t++)
     if (strcmp(name, sym_case[t].name) == 0) {
       *which = sym_case[t].which;
@@ -21981,15 +22006,15 @@ int mrbbc_send_zero_dyn(MV *ret, const MV *recv, const MV *name) {
     return 1;
   }
   if (code < 0 && strcmp(key, "count") == 0 && (tag_of(recv) == MRBBC_ARY || tag_of(recv) == MRBBC_HASH || is_set(recv)))
-    code = MRBBC_M_SIZE;  /* Enumerable#count with no argument or block */
+    code = CODE_NUMBER(MRBBC_M_SIZE);  /* Enumerable#count with no argument or block */
   else if (code < 0 && strcmp(key, "count") == 0 && enumobj_value(recv))
-    code = MRBBC_M_COUNT;
+    code = CODE_NUMBER(MRBBC_M_COUNT);
   else if (code < 0 && strcmp(key, "clone") == 0)
-    code = MRBBC_M_CLONE;
+    code = CODE_NUMBER(MRBBC_M_CLONE);
   else if (code < 0 && strcmp(key, "frozen?") == 0)
-    code = MRBBC_M_FROZEN;
+    code = CODE_NUMBER(MRBBC_M_FROZEN);
   else if (code < 0 && strcmp(key, "object_id") == 0)
-    code = MRBBC_M_OBJECT_ID;
+    code = CODE_NUMBER(MRBBC_M_OBJECT_ID);
   if (code < 0) {
     /* round and floor with no argument (an alias of one: `alias r round`) */
     if (BY_NAME(key, ROUND, "round")) {
@@ -22055,7 +22080,7 @@ static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) {
     size_t t;
     if (name != NULL) {
       for (t = 0; t < sizeof sym_methods / sizeof sym_methods[0] && method < 0; t++)
-        if (strcmp(name, sym_methods[t].name) == 0) method = sym_methods[t].code;
+        if (strcmp(name, sym_methods[t].name) == 0) method = CODE_NUMBER(sym_methods[t].code);
       for (t = 0; t < sizeof sym_case / sizeof sym_case[0] && method < 0; t++) {
         if (strcmp(name, sym_case[t].name) == 0 && argc == 1) {
           mrbbc_str_mut(ret, &argv[1], sym_case[t].which);
@@ -22679,6 +22704,7 @@ static void enumobj_derive(MV *dst, const MV *e, const char *name, const MV *arg
 /* the zero-argument methods of an Enumerator the runtime object answers (each and map are mrbbc_iter's): next steps through the
  * values (collected at the first call), size is nil and count the number of values, the Enumerable ones of Array's run on them */
 static int enumobj_send0(MV *dst, const MV *recv, int m) {
+  CODE_GIVEN(m);
   MV roots[4];
   MrbbcGCFrame frame;
   if (m == MRBBC_M_NEXT || m == MRBBC_M_SUCC || m == MRBBC_M_PEEK) {
@@ -23845,6 +23871,7 @@ enum { KEEP_REJECT_BANG = -1 }; /* core_keep's which, beside the MRBBC_CM_* */
 static void core_keep(MV *dst, const MV *recv, const MV *blk, int which);
 
 void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
+  CODE_GIVEN(method);
 #ifdef MRBBC_USED_ITER
   BUILTIN_USED(MRBBC_USED_ITER, "mrbbc_iter", method);
 #endif
@@ -24264,6 +24291,7 @@ static void range_values(MV *dst, const MV *recv) {
 /* each_with_object yields the element/pair with extra and returns extra. Lowered closure blocks are supported;
  * Symbol blocks and blockless enumeration remain unsupported. */
 void mrbbc_iter2(MV *dst, const MV *recv, const MV *blk, const MV *extra, int method) {
+  CODE_GIVEN(method);
   MV roots[9];
   MrbbcGCFrame frame;
   long i;
@@ -35252,6 +35280,7 @@ static MV str_succ(const MStr *s) {
 }
 
 static void send0_more(MV *dst, const MV *recv, int m) {
+  CODE_GIVEN(m);
   MV roots[3];
   MrbbcGCFrame frame;
   long i;
@@ -37573,8 +37602,7 @@ static long core_count(const MV *n) {
 
 /* min and max with a count, a block or both, minmax with a block and minmax_by. The n least (greatest) elements are kept in
  * order in roots[7], each put after those that compare equal to it. */
-static void core_minmax(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which) {
-  static const char *const names[] = {"min", "max", "minmax", "minmax_by"};
+static void core_minmax(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, const char *name, int which) {
   MV roots[12];
   MrbbcGCFrame frame;
   int by = which == MRBBC_CM_MINMAX_BY, both = by || which == MRBBC_CM_MINMAX, sign = which == MRBBC_CM_MAX ? -1 : 1, stop = 0;
@@ -37589,7 +37617,7 @@ static void core_minmax(MV *dst, const MV *recv, const MV *blk, const MV *args, 
   mrbbc_gc_enter(&frame, roots, 12);
   rc_fput(&roots[0], *recv);
   rc_fput(&roots[1], *blk);
-  rc_fput(&roots[2], enum_elements(&roots[0], names[which - MRBBC_CM_MIN]));
+  rc_fput(&roots[2], enum_elements(&roots[0], name));
   rc_fput(&roots[7], new_ary_value(0));
   for (i = 0; i < ary_of(&roots[2])->len; i++) {
     rc_fput(&roots[8], ary_of(&roots[2])->items[i]);
@@ -38053,10 +38081,10 @@ void mrbbc_core_more(MV *dst, const MV *recv, const MV *blk, const MV *args, lon
       }
       core_keep(dst, recv, blk, which);
       return;
-    case MRBBC_CM_MIN:
-    case MRBBC_CM_MAX:
-    case MRBBC_CM_MINMAX:
-    case MRBBC_CM_MINMAX_BY: core_minmax(dst, recv, blk, args, nargs, which); return;
+    case MRBBC_CM_MIN: core_minmax(dst, recv, blk, args, nargs, "min", which); return;
+    case MRBBC_CM_MAX: core_minmax(dst, recv, blk, args, nargs, "max", which); return;
+    case MRBBC_CM_MINMAX: core_minmax(dst, recv, blk, args, nargs, "minmax", which); return;
+    case MRBBC_CM_MINMAX_BY: core_minmax(dst, recv, blk, args, nargs, "minmax_by", which); return;
     case MRBBC_CM_ONE_P:
     case MRBBC_CM_EACH_ENTRY: core_walk(dst, recv, blk, args, nargs, which); return;
     case MRBBC_CM_CHUNK_WHILE:
@@ -38979,6 +39007,7 @@ static int blk_compare(MV *roots, const MV *x, const MV *y, int *stop) {
 /* partition, sort_by!, max_by and min_by of an Array (a Hash's pairs for partition, max_by and min_by), and Hash#each_pair,
  * each with a block (mrbbc_blk_misc) */
 static void blk_misc_more(MV *dst, const MV *recv, const MV *blk, int which, const char *name) {
+  CODE_GIVEN(which);
   MV roots[8];
   MrbbcGCFrame frame;
   long i, n;
@@ -43145,6 +43174,7 @@ static int set_class_aref(MV *dst, const MV *cls, const MV *args, long nargs) {
 /* the SEND0 builtins of a Set receiver (mrbbc_send0); 0 for the others (class, frozen?, freeze, object_id, nil?, !, which
  * any object has, and the names Set lacks) */
 static int set_send0(MV *dst, const MV *recv, int m) {
+  CODE_GIVEN(m);
   MV r[3];
   MrbbcGCFrame frame;
   switch (m) {
@@ -43961,6 +43991,7 @@ static void rat_format(Buf *b, const MV *v, int inspect) {
 }
 
 static int rat_send0(MV *dst, const MV *recv, int m) {
+  CODE_GIVEN(m);
   MV num, den, r[3];
   MrbbcGCFrame frame;
   rat_parts(recv, &num, &den);

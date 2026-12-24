@@ -23,6 +23,11 @@
 #define MRBBC_MRBRT_H
 
 #include <stdint.h>
+
+/* An enumerator that scripts/mrbbc-used-builtins.rb's header makes this macro: a builtin code no call passes. It keeps its place in
+ * its enum; the runtime's sources, after this header, see a value no code has, so a `case` or a comparison of it is dropped. (A
+ * range of the used codes alone would not do: the compiler keeps the cases between them.) */
+#define MRBBC_UNUSED_CODE(name, n) MRBBC_UNUSED_##name = n
 #include <stddef.h>
 #ifdef __cplusplus
 extern "C" {
@@ -1134,6 +1139,9 @@ void mrbbc_match_global(MV *dst, int which);
  * since the builtin names are not listed; instance_of? is the exact class. */
 void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which);
 void mrbbc_respond_to(MV *dst, const MV *recv, const MV *name, const MV *all, long n);
+/* n with this bit: a name that is not in the program's symbol table (one made at run time) is a NotImplementedError, as the table
+ * has no string for some of the program's methods (mrbbc_lower --literal-respond-to) */
+#define MRBBC_RESPOND_WRITTEN 4
 /* mrbbc_regex_send, mrbbc_reflect and mrbbc_respond_to with the unwind flag (mrbbc_unwinding) as the result: a lowered call
  * takes it in place of a call of mrbbc_unwinding after them */
 int mrbbc_regex_send_u(MV *dst, const MV *recv, const MV *arg, int which);
@@ -1598,4 +1606,7 @@ int mrbbc_world_start(MV *ret);
  * path from its irep to the call's, the call's pc and name, and its name argument (splat: the Array of its arguments). The dump
  * lists the names each site was called with (reflective_sites); MRBBC_WORLD_DUMP_UNTIL=exit traces them to the program's end. */
 void mrbbc_world_site(int id, const char *path, long pc, const char *sym, const MV *name, int splat);
+#undef MRBBC_UNUSED_CODE
+#define MRBBC_UNUSED_CODE(name, n) (-1000 - (n))
+
 #endif /* MRBBC_MRBRT_H */

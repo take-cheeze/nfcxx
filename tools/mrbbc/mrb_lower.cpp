@@ -1252,6 +1252,8 @@ std::set<std::string> g_reopened;  // full names defined by more than one class/
 // is an instance of the one class that answers m1 (g_cf_answer, a ty_inst), so a later send of m2 on it keeps only the
 // arms of the classes on that class's chain (call_facts_send_prepare).
 bool g_call_facts = false;
+bool g_private_names = true;  // LowerOptions::private_names
+bool g_literal_respond_to = false;  // LowerOptions::literal_respond_to
 bool g_static_dyn_sends = false;  // static_dyn_computed and the static names table (the runtime's check)
 std::map<std::string, int> g_cf_answer;           // m1 -> the ty_inst of its one class K
 std::map<int, std::set<std::string>> g_cf_chain;  // a ty_inst -> the crefs on K's chain, K first
@@ -2514,6 +2516,8 @@ std::string sym_ns_arg(Shared &sh, const std::string &name) {
 }
 // Whether a send may be mrbbc_send_ic: it needs the inline cache and the name as a string, and a module's numbers are not
 // the dispatcher's.
+// mrbbc_respond_to's count of arguments, with the check of --literal-respond-to
+std::string respond_count(unsigned n) { return "(const long " + std::to_string(g_literal_respond_to ? n | 4 : n) + ")"; }
 bool compact_sends() { return g_compact && !g_no_ic && !g_no_sym_names && !g_module_mode; }
 std::string sym_ns_fn(const std::string &fn) { return g_no_sym_names ? fn + "_i" : fn; }
 
@@ -3569,6 +3573,7 @@ bool attr_ident(const std::string &s) {
 // The method names of mruby's builtin classes (the runtime's list, sorted in strcmp order).
 #include "../../tests/mrbbc/runtime/mrbbc_builtin_names.inc"
 #include "../../tests/mrbbc/runtime/mrbbc_object_names.inc"
+#include "../../tests/mrbbc/runtime/mrbbc_runtime_names.inc"
 
 // The Kernel methods CRuby defines on every object (its public and private module functions). A self call of one of these
 // names that the closed program does not define is still a call of Kernel's method: it stays a refusal rather than a
@@ -5738,6 +5743,8 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_direct_static_sends = options.direct_static_sends;
   g_call_facts = options.call_facts;
   g_static_dyn_sends = options.static_dynamic_sends;
+  g_literal_respond_to = options.literal_respond_to;
+  g_private_names = options.private_names;
   g_typed_natives = &options.typed_natives;
   g_untyped_natives = &options.untyped_natives;
   g_module_natives = &options.module_natives;
@@ -5864,6 +5871,8 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_direct_static_sends = options.direct_static_sends;
   g_call_facts = options.call_facts;
   g_static_dyn_sends = options.static_dynamic_sends;
+  g_literal_respond_to = options.literal_respond_to;
+  g_private_names = options.private_names;
   g_typed_natives = &options.typed_natives;
   g_untyped_natives = &options.untyped_natives;
   g_module_natives = &options.module_natives;
@@ -6078,7 +6087,7 @@ bool looks_up_computed_name(const mrb::Irep &irep, const std::set<std::string> &
       }
       if (!sends && testing.count(call) == 0) continue;
       if (n == 15 || !literal_name(irep, insns, i, in.args[0] + 1, lit)) {
-        if (!sends) return true;
+        if (!sends && !(call == "respond_to?" && g_literal_respond_to)) return true;
       } else if (sends && testing.count(lit) != 0) {
         return true;
       } else if (!sends) {
@@ -6311,10 +6320,9 @@ void number_sym_ids(Shared &sh) {
         sh.str_sym_names.insert(op);
       }
     }
-    // Exception's own methods, which the runtime tells from a def of the name on Object (find_chain_walk)
-    for (const char *name : {"message", "full_message", "detailed_message", "backtrace", "backtrace_locations", "cause", "exception",
-                             "set_backtrace", "inspect"}) {
-      if (sh.sym_ids.count(name) == 0 || sh.defined.count(name) == 0) continue;
+    // a method of the program with a name the runtime itself looks up (to_ary, coerce, first)
+    for (const char *name : mrbbc_runtime_names) {
+      if (sh.sym_ids.count(name) == 0 || (sh.defined.count(name) == 0 && sh.methods_named.count(name) == 0)) continue;
       symbol_data(sh, name);
       sh.str_sym_names.insert(name);
     }
@@ -6750,6 +6758,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_direct_static_sends = options.direct_static_sends;
   g_call_facts = options.call_facts;
   g_static_dyn_sends = options.static_dynamic_sends;
+  g_literal_respond_to = options.literal_respond_to;
+  g_private_names = options.private_names;
   g_typed_natives = &options.typed_natives;
   g_untyped_natives = &options.untyped_natives;
   g_module_natives = &options.module_natives;
