@@ -2629,7 +2629,20 @@ std::string host_const_name(const Shared &sh, const mrb::Irep &irep, const std::
     if (w.args[0] > reg) continue;
     if (w.args[0] != reg) return "";
     if (w.op != mrb::OP_GETCONST && w.op != mrb::OP_GETMCNST) return "";
-    const std::string name = sym_at(irep, w.args.at(1), w.pc);
+    std::string name = sym_at(irep, w.args.at(1), w.pc);
+    if (w.op == mrb::OP_GETMCNST && name == "SHA256") {
+      // `Digest::SHA256`: the GETCONST right before it put the core's Digest in the same register
+      if (j == 0 || insns[j - 1].op != mrb::OP_GETCONST || insns[j - 1].args[0] != reg ||
+          sym_at(irep, insns[j - 1].args.at(1), insns[j - 1].pc) != "Digest" || !held_on_every_path(irep, insns, j, idx, reg) ||
+          const_may_be_program(sh, irep, "Digest") || sh.native_names.count(sym_at(irep, insns[idx].args.at(1), insns[idx].pc)) != 0)
+        return "";
+      for (const mrb::Insn &in : insns) {  // (no jump to the GETMCNST)
+        if (!is_jump_op(in.op)) continue;
+        const std::uint32_t off = (in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW) ? in.args.at(0) : in.args.at(1);
+        if (jump_target(in, s16(off)) == w.pc) return "";
+      }
+      return "Digest::SHA256";
+    }
     if (name != "File" && name != "Dir" && name != "IO" && name != "FileUtils" && name != "Process" && name != "Open3" &&
         name != "Base64" && name != "SecureRandom" && name != "ObjectSpace" && name != "Marshal")
       return "";
@@ -2665,6 +2678,7 @@ bool host_class_method(const std::string &cls, const std::string &name, unsigned
            (k == 0 && n == 0 && name == "uuid");
   }
   if (k != 0) return false;
+  if (cls == "Digest::SHA256") return n == 1 && (name == "hexdigest" || name == "digest");
   if (cls == "Marshal") return (name == "dump" && (n == 1 || n == 2)) || (name == "load" && n == 1);
   if (cls == "File") {
     return (name == "dirname" && (n == 1 || n == 2)) || (name == "basename" && n == 2) || name == "join" ||

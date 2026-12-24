@@ -21719,6 +21719,7 @@ int mrbbc_send1_dyn(MV *dst, const MV *recv, const MV *name, const MV *arg) {
   else if (strcmp(key, "instance_of?") == 0) mrbbc_reflect(dst, recv, arg, MRBBC_R_INSTANCE_OF);
   else if (BY_NAME(key, RESPOND_TO, "respond_to?")) mrbbc_respond_to(dst, recv, arg, arg, 1);
   else if (strcmp(key, "key?") == 0 || strcmp(key, "has_key?") == 0 || strcmp(key, "member?") == 0) mrbbc_hash_has_key(dst, recv, arg);
+  else if (strcmp(key, "value?") == 0 || strcmp(key, "has_value?") == 0) mrbbc_hash_has_value(dst, recv, arg);
   else if (strcmp(key, "start_with?") == 0 || strcmp(key, "end_with?") == 0) {
     MV argv[2];
     MrbbcGCFrame f2;
@@ -24380,6 +24381,25 @@ void mrbbc_each_with_index(MV *dst, const MV *recv, const MV *blk) {
 void mrbbc_hash_has_key(MV *dst, const MV *recv, const MV *key) {
   if (tag_of(recv) != MRBBC_HASH) no_method("key?", recv);
   rc_fput(dst, bool_value(hash_index(hash_of(recv), key) >= 0));
+}
+
+/* recv.value?(value) and has_value? of a Hash: whether a value is == it (nil is a key too, so not key(value)). */
+void mrbbc_hash_has_value(MV *dst, const MV *recv, const MV *value) {
+  MV roots[4];
+  MrbbcGCFrame frame;
+  long i;
+  int found = 0;
+  if (tag_of(recv) != MRBBC_HASH) no_method("value?", recv);
+  mrbbc_gc_enter(&frame, roots, 4);
+  rc_fput(&roots[0], *recv);
+  rc_fput(&roots[1], *value);
+  for (i = 0; !found && i < hash_of(&roots[0])->len; i++) {
+    rc_fput(&roots[3], hash_of(&roots[0])->vals[i]);
+    mrbbc_binop(MRBBC_OP_EQ, &roots[2], &roots[3], &roots[1]);
+    found = mrbbc_truthy_ptr(&roots[2]);
+  }
+  mrbbc_gc_leave(&frame);
+  rc_fput(dst, bool_value(found));
 }
 
 /* Hash.new with a block: a new empty Hash whose default proc is the block. The receiver must be the builtin Hash class;
@@ -27446,6 +27466,9 @@ static int ruby_version_constant(MV *dst, const char *name) {
   return 0;
 }
 
+/* the runtime's own Digest module, once the program has read it (a program's or a gem's Digest is another one) */
+static MClass *digest_module;
+
 static int host_constant(MV *dst, const char *name) {
   if (ruby_version_constant(dst, name)) return 1;
   if (strcmp(name, "STDIN") == 0 || strcmp(name, "STDOUT") == 0 || strcmp(name, "STDERR") == 0) {
@@ -27510,6 +27533,12 @@ static int host_constant(MV *dst, const char *name) {
 #else
     mrbbc_raise("NotImplementedError", "ENV requires a host layer (MRBBC_HOST_IO=1)");
 #endif
+    return 1;
+  }
+  if (strcmp(name, "Digest") == 0) {
+    digest_module = host_class("Digest");
+    digest_module->is_module = 1;
+    set_obj(dst, MRBBC_CLS, digest_module);
     return 1;
   }
   if (strcmp(name, "Base64") == 0 || strcmp(name, "SecureRandom") == 0 || strcmp(name, "Marshal") == 0) {
@@ -29402,6 +29431,72 @@ void mrbbc_host_const_send_kw(MV *dst, MV *argv, long argc, const MV *kw_key, co
 }
 
 static void marshal_send(MV *dst, const MV *args, long argc, const char *name);
+/* Digest::SHA256.hexdigest(string) and .digest(string) (CRuby's digest library): FIPS 180-4, no host needed. */
+static void sha256_blocks(uint32_t h[8], const unsigned char *p, size_t blocks) {
+  static const uint32_t k[64] = {
+      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
+      0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+      0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+      0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+      0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08,
+      0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+      0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+#define SHA_ROTR(x, n) ((uint32_t)((x) >> (n) | (x) << (32 - (n))))
+  for (; blocks > 0; blocks--, p += 64) {
+    uint32_t w[64], v[8];
+    int i;
+    for (i = 0; i < 16; i++)
+      w[i] = (uint32_t)p[i * 4] << 24 | (uint32_t)p[i * 4 + 1] << 16 | (uint32_t)p[i * 4 + 2] << 8 | p[i * 4 + 3];
+    for (; i < 64; i++) {
+      const uint32_t a = w[i - 15], b = w[i - 2];
+      w[i] = w[i - 16] + (SHA_ROTR(a, 7) ^ SHA_ROTR(a, 18) ^ a >> 3) + w[i - 7] + (SHA_ROTR(b, 17) ^ SHA_ROTR(b, 19) ^ b >> 10);
+    }
+    memcpy(v, h, sizeof v);
+    for (i = 0; i < 64; i++) {
+      const uint32_t a = v[0], e = v[4];
+      const uint32_t t1 = v[7] + (SHA_ROTR(e, 6) ^ SHA_ROTR(e, 11) ^ SHA_ROTR(e, 25)) + ((e & v[5]) ^ (~e & v[6])) + k[i] + w[i];
+      const uint32_t t2 = (SHA_ROTR(a, 2) ^ SHA_ROTR(a, 13) ^ SHA_ROTR(a, 22)) + ((a & v[1]) ^ (a & v[2]) ^ (v[1] & v[2]));
+      memmove(v + 1, v, 7 * sizeof v[0]);
+      v[4] += t1;
+      v[0] = t1 + t2;
+    }
+    for (i = 0; i < 8; i++) h[i] += v[i];
+  }
+#undef SHA_ROTR
+}
+
+static void digest_send(MV *dst, const MV *args, const char *name) {
+  uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+  unsigned char tail[128] = {0};
+  char out[65];
+  const MStr *s;
+  size_t n, rest, end;
+  int i;
+  if (tag_of(&args[0]) != MRBBC_STR) {
+    char msg[128];
+    snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(&args[0]));
+    mrbbc_raise("TypeError", msg);
+  }
+  s = str_of(&args[0]);
+  n = (size_t)s->len;
+  rest = n % 64;
+  end = rest < 56 ? 64 : 128;
+  sha256_blocks(h, (const unsigned char *)s->p, n / 64);
+  if (rest > 0) memcpy(tail, s->p + (n - rest), rest);
+  tail[rest] = 0x80;
+  for (i = 0; i < 8; i++) tail[end - 1 - (size_t)i] = (unsigned char)((uint64_t)n * 8 >> (i * 8));
+  sha256_blocks(h, tail, end / 64);
+  if (name[0] == 'h') {
+    for (i = 0; i < 8; i++) snprintf(out + i * 8, 9, "%08lx", (unsigned long)h[i]);
+    rc_fput(dst, new_str_value(out, 64));
+    str_of(dst)->enc = MRBBC_ENC_USASCII;
+  } else {
+    for (i = 0; i < 32; i++) out[i] = (char)(h[i / 4] >> (24 - i % 4 * 8));
+    rc_fput(dst, new_str_value(out, 32));
+    str_of(dst)->enc = MRBBC_ENC_BINARY;
+  }
+}
+
 void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
   const MV *recv = &argv[0], *args = &argv[1];
   const char *cls = tag_of(recv) == MRBBC_CLS ? cls_of(recv)->name : "";
@@ -29420,6 +29515,10 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
   }
   if (strcmp(cls, "SecureRandom") == 0) {
     sr_dispatch(dst, recv, args, argc, NULL, NULL, name);
+    return;
+  }
+  if (strcmp(cls, "Digest::SHA256") == 0) {
+    digest_send(dst, args, name);
     return;
   }
   if (strcmp(cls, "Marshal") == 0) {
@@ -40007,6 +40106,11 @@ static int sys_const(MV *dst, const MClass *c, const char *name) {
     }
 #endif
     return 0;
+  }
+  if (digest_module != NULL && c == digest_module) {
+    if (strcmp(name, "SHA256") != 0) return 0;
+    set_obj(dst, MRBBC_CLS, host_class("Digest::SHA256"));
+    return 1;
   }
   if (strcmp(c->name, "Process") != 0 || find_class("Process") != c) return 0;
   /* Process::WNOHANG (the host's waitpid flag, Linux's 1), and with libuv Process::Status */

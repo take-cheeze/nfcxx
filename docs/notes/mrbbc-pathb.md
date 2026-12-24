@@ -549,6 +549,10 @@ followed back over an argument that branches (`Marshal.dump([a, b && c])`), as l
 between. Without a host `fork` and `IO.pipe` are NotImplementedError. `mrbbc_uv.rb`'s `processes` and `marshal` compare
 with CRuby. `scripts/monomir-parallel.rb`, compiled into the translator, is a user of all of it.
 
+`Digest::SHA256.hexdigest(string)` and `.digest(string)` are the runtime's own (`digest_send` in `mrbrt.c`), with no host.
+Only these two calls on `Digest::SHA256` as written are lowered (`host_const_name`), and only while the program defines no
+`Digest`; a program's own one wins (`tests/mrbbc/lower/digest_program_defined.rb`). There is no `new`, `<<` or `file`.
+
 ### Discourse census
 
 `bundle exec ruby tests/bc2cpp/mrbbc_discourse_census.rb [--max-refusals N] [--max-own N] [--refusals] [--require-checkout]

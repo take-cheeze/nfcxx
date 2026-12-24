@@ -152,6 +152,8 @@ const SendRow kSendRows[] = {
     {"find detect", 1, 1, 1, "mrbbc_iter2", "rrb1c", 1, 'b'},
     {"reverse_each", 1, 0, 0, "mrbbc_reverse_each", "rrb", 0, 'b'},
     {"key?", 0, 1, 1, "mrbbc_hash_has_key", "rr1", 0, ' '},
+    // (the values' == may run the program)
+    {"value? has_value?", 0, 1, 1, "mrbbc_hash_has_value", "rr1", 0, 'u'},
     // to_h of an Array of [key, value] pairs, or of a Hash
     {"to_h", 0, 0, 0, "mrbbc_ary_to_h", "rr", 0, ' '},
     {"find_index", 1, 0, 0, "mrbbc_find_index_blk", "rrb", 0, 'b'},

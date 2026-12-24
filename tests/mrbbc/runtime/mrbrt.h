@@ -1327,6 +1327,7 @@ void mrbbc_reverse_each(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_each_with_index(MV *dst, const MV *recv, const MV *blk);
 /* dst = recv.key?(key) for a Hash (NoMethodError for any other receiver). */
 void mrbbc_hash_has_key(MV *dst, const MV *recv, const MV *key);
+void mrbbc_hash_has_value(MV *dst, const MV *recv, const MV *value);
 /* Hash.new with a default block or Fiber.new with a body. */
 void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk);
 /* new(args) { ... }: NotImplementedError unless cls is a program class (its initialize takes the block) */
