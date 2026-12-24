@@ -27175,6 +27175,53 @@ static __attribute__((noinline)) void append_full(MV *dst, const MV *recv, const
   mrbbc_gc_leave(&frame);
 }
 
+/* Strings that are only appended or added (mrbrt.h, PIECE) */
+static int append_plain(const MV *v) { return is_str(v) && !str_of(v)->sub && !HDR(ptr_of(v))->frozen; }
+int mrbbc_append_lit(MV *a, const char *p, long n) {
+  if (!append_plain(a)) return 0;
+  if (n > 0) strcat_bytes(str_of(a), p, n, MRBBC_ENC_UTF8, 0);
+  return 1;
+}
+int mrbbc_append_chr(MV *a) {
+  char ch;
+  if (tag_of(a + 1) != MRBBC_INT || int_of(a + 1) < 0 || int_of(a + 1) > 127 || !append_plain(a)) return 0;
+  ch = (char)int_of(a + 1);
+  strcat_bytes(str_of(a), &ch, 1, MRBBC_ENC_USASCII, 1);
+  return 1;
+}
+void mrbbc_strcat_lit(MV *dst, const char *p, long n) {
+  MV lit[1];
+  MrbbcGCFrame frame;
+  if (is_str(dst) && !HDR(ptr_of(dst))->frozen) {
+    if (n > 0) strcat_bytes(str_of(dst), p, n, MRBBC_ENC_UTF8, 0);
+    return;
+  }
+  mrbbc_gc_enter(&frame, lit, 1);
+  mrbbc_str_new(&lit[0], p, n);
+  mrbbc_strcat(dst, &lit[0]);
+  mrbbc_gc_leave(&frame);
+}
+int mrbbc_add_lit(MV *a, const char *p, long n) {
+  const MStr *s;
+  MStr *t;
+  long len, k;
+  int ascii = 1;
+  if (!is_str(a) || str_of(a)->sub) return 0;
+  s = str_of(a);
+  len = s->len;
+  for (k = 0; k < n && ascii; k++) ascii = (unsigned char)p[k] < 0x80;
+  if ((s->enc != MRBBC_ENC_UTF8 && !ascii) || n > LONG_MAX - len) return 0; /* (str_op picks the encoding) */
+  t = new_str_storage(len + n);
+  if (len > 0) memcpy(t->p, s->p, (size_t)len);
+  if (n > 0) memcpy(t->p + len, p, (size_t)n);
+  t->p[len + n] = '\0';
+  t->len = len + n;
+  t->enc = s->enc;
+  if (ascii && str_ascii_known(s)) t->ascii_len = len + n;
+  rc_fput(a, ptr_value(MRBBC_STR, t));
+  return 1;
+}
+
 typedef struct JoinFrame {
   const MAry *array;
   const struct JoinFrame *prev;

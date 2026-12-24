@@ -1946,6 +1946,20 @@ other receiver or bound the Range is made and the ordinary code runs, so bounds 
 that a local holds is made. A receiver register that stands for an Array that is not made (a rest parameter, a parameter
 passed as values) is left alone. The closed-world conditions are those of ARY_OPERAND (`ary_operand_core` for `[]`).
 
+**Strings that are only appended or added** (PIECE, `piece_next` in `lower_irep`). A String that only the next instruction
+reads, to append it or add it, is not made:
+
+- the literal pieces of an interpolation (`"a#{x}lit"`): `mrbbc_strcat_lit` appends the bytes. A `STRCAT` of a String calls
+  no method, so this has no closed-world condition;
+- `s << "lit"` and `s << i.chr` (0 to 127): `mrbbc_append_lit` and `mrbbc_append_chr`, for a String of no program class that
+  is not frozen;
+- `s + "lit"`: `mrbbc_add_lit` makes the sum, for a String of no program class.
+
+For any other receiver or operand the String is made and the ordinary code runs. The closed-world conditions are those of
+ARY_OPERAND (`ary_operand_core` for `<<`, `chr` and `+`). The jump of an answered site passes over the operator's own code,
+so nothing after it may depend on what that code sets: the sum of a literal is never kept as an unboxed Float (`ary_rhs`),
+whose flag the operator's code would clear.
+
 **Multiple values returned without an array** (`multi_ret`). Some method bodies give a new literal array of the same n
 values (2 to 16) at every return, for example `def pair(a, b) = [a + b, a - b]`. The conditions are:
 

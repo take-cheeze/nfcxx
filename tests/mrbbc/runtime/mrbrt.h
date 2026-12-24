@@ -1023,6 +1023,13 @@ int mrbbc_vals_key_p(MV *a, const MV *src, long n, int include);
 /* a[0] = a[0][a[1]..a[2]] (... when exclude) and 1, with no Range made (the lowering's RANGE_INDEX), for a String of no
  * program class or an Array and bounds that are Integers or nil; else 0 with nothing done. */
 int mrbbc_slice_at(MV *a, int exclude);
+/* A String that is only appended or added, not made (the lowering's PIECE): the n bytes at p of a literal, or the byte of
+ * a[1].chr. a[0] is the receiver and gets the result; 0 with nothing done unless it is a String of no program class (that is
+ * not frozen, to append). mrbbc_strcat_lit is mrbbc_strcat of the literal. */
+int mrbbc_append_lit(MV *a, const char *p, long n);
+int mrbbc_append_chr(MV *a);
+int mrbbc_add_lit(MV *a, const char *p, long n);
+void mrbbc_strcat_lit(MV *dst, const char *p, long n);
 /* A character of a String that is only compared (the lowering's CHR_EQ), left as its byte: that of a[0][a[1]] and s[0], for a
  * String of no program class and an Integer in range, else -1 with nothing done. mrbbc_chr_include is *a.include? of the
  * String of the byte ch, the answer in *a, for a String or an Array whose items it can compare; -1: the caller makes the
