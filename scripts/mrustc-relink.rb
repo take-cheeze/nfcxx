@@ -625,11 +625,9 @@ class MrustcRelink
   end
 
   # After a refusal: the object and the list are kept for `start`, which makes a base with room for them in a process of
-  # its own. Not when a base made for this very need refused it too.
-  def make_later
+  # its own. This is before the driver has its answer: it links then, and removes the object when that is done.
+  def keep
     return unless @path && @crates.all? { |c| c.start_with?("/") }
-    return if @index.is_a?(Hash) && @index[:made_for] == MrustcRelink.need(Elf.new(File.binread(@object)))
-    return if MrustcRelink.read_index(@path).to_s.start_with?("no base: ")
 
     FileUtils.mkdir_p(@dir)
     @kept = File.join(@dir, "for-#{Process.pid}")
@@ -637,9 +635,25 @@ class MrustcRelink
     FileUtils.cp(@object, File.join(@kept, "prog.o"))
     File.write(File.join(@kept, "crates"), @crates.map { |c| "#{c}\n" }.join)
     true
-  rescue SystemCallError, ArgumentError
+  rescue SystemCallError
+    unkeep
+  end
+
+  def unkeep
     FileUtils.rm_rf(@kept) if @kept
-    nil
+    @kept = nil
+  end
+
+  # Whether to make a base of what was kept: not when a base made for this very need refused it too, or none can be made.
+  def make_later
+    return unless @kept
+
+    made = @index.is_a?(Hash) && @index[:made_for] == MrustcRelink.need(Elf.new(File.binread(File.join(@kept, "prog.o"))))
+    return true unless made || MrustcRelink.read_index(@path).to_s.start_with?("no base: ")
+
+    unkeep
+  rescue SystemCallError, ArgumentError
+    unkeep
   end
 
   def start
@@ -649,7 +663,7 @@ class MrustcRelink
                 in: File::NULL, out: File::NULL, err: File::NULL, pgroup: true)
     Process.detach(pid)
   rescue SystemCallError
-    FileUtils.rm_rf(@kept)
+    unkeep
   end
 end
 

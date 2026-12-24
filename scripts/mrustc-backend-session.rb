@@ -337,6 +337,7 @@ while (fields = read_request($stdin))
     relink.prepare
   when "relink"
     done = relink ? relink.link : "no request"
+    relink&.keep unless done == true
     puts(done == true ? 0 : 1)
     File.open(fields[0], "a") { |f| f.puts "mrustc-relink #{done == true ? "ok" : done}" } unless fields[0].empty?
     # (a build's own worker does it when the build has ended: its driver runs the linker now)
