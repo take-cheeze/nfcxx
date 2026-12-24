@@ -298,9 +298,14 @@ struct Compiler {
     return ends;
   }
 
+  // The property is looked for again before it is read or written (a proxy sees that, and a getter may have removed it).
+  void still_there(const std::u16string& w, const std::u16string& name) {
+    if (!is_evars(w)) emit(OP_HAS_WITH, konst(name), 1);
+  }
   void load_ident(const std::u16string& name) {
     std::vector<int> ends = with_chain(name, [&](const std::u16string& w) {
       load_plain(w);
+      still_there(w, name);
       emit(OP_GET_PROP, konst(name));
     });
     load_plain(name);
@@ -310,6 +315,7 @@ struct Compiler {
   void store_ident(const std::u16string& name) {
     std::vector<int> ends = with_chain(name, [&](const std::u16string& w) {
       load_plain(w);
+      still_there(w, name);
       emit(OP_SWAP);
       emit(OP_SET_PROP, konst(name));
     });
@@ -332,6 +338,7 @@ struct Compiler {
     emit(OP_SEQ);
     int plain = emit(OP_JMP_T);
     emit(OP_DUP);
+    emit(OP_HAS_WITH, konst(name), 1);
     emit(OP_GET_PROP, konst(name));
     int end = emit(OP_JMP);
     patch(plain);
@@ -345,13 +352,7 @@ struct Compiler {
     emit(OP_PUSH_UNDEF);
     emit(OP_SEQ);
     int plain = emit(OP_JMP_T);
-    if (fs->p->strict) {  // the binding found before the value was computed must still be there
-      emit(OP_DUP);
-      emit(OP_HAS_WITH, konst(name));
-      int ok = emit(OP_JMP_T);
-      emit(OP_THROW_CONST, konst(name), 1);
-      patch(ok);
-    }
+    emit(OP_HAS_WITH, konst(name), 1);
     emit(OP_SWAP);
     emit(OP_SET_PROP, konst(name));
     int end = emit(OP_JMP);
@@ -460,8 +461,13 @@ struct Compiler {
   // ANNEX_B: in sloppy code a plain function declared in a nested block is also a `var` of the function (or script, or
   // eval) around it, unless a lexical declaration of an enclosing block has the name. Such declarations get op 1; the
   // statement then copies the block's binding to the variable (see N_FUNCDECL in statement).
+  static Node* unlabel(Node* s) {
+    while (s && s->t == N_LABELED) s = s->a;
+    return s;
+  }
   static void lexical_set(const std::vector<Node*>& stmts, bool functions, std::vector<std::u16string>& out) {
     for (Node* s : stmts) {
+      s = unlabel(s);
       if (s->t == N_VAR && s->op != 'v') {
         for (Node* d : s->k) pattern_names(d->a, out);
       } else if (s->t == N_CLASSDECL || (s->t == N_FUNCDECL && functions)) {
@@ -486,7 +492,7 @@ struct Compiler {
     if (!n) return;
     auto inside = [&](const std::vector<Node*>& stmts) {
       for (Node* s : stmts)
-        if (s->t == N_FUNCDECL) annex_b_judge(s, outer, out);
+        if (unlabel(s)->t == N_FUNCDECL) annex_b_judge(unlabel(s), outer, out);
       outer.emplace_back();  // the list's own names bar only what is nested deeper
       lexical_set(stmts, true, outer.back());
       for (Node* s : stmts)
@@ -555,7 +561,7 @@ struct Compiler {
       for (std::size_t k = 0; k < plain; k++)
         if (!outer_var(names[k])) emit(OP_GDECL, konst(names[k]), GD_CHECK_VAR);
       for (Node* s : stmts)
-        if (s->t == N_FUNCDECL && !outer_var(s->a->s)) emit(OP_GDECL, konst(s->a->s), GD_CHECK_FUNC);
+        if ((s = unlabel(s))->t == N_FUNCDECL && !outer_var(s->a->s)) emit(OP_GDECL, konst(s->a->s), GD_CHECK_FUNC);
       for (Node* s : stmts) {
         std::vector<std::u16string> own;
         if (fs->is_eval) break;
@@ -579,7 +585,7 @@ struct Compiler {
         int slot = new_slot(fs, true);
         fs->fscope->vars[name] = VarInfo{slot, V_VAR};
       } else if (fs->fscope->vars[name].kind == V_SELF) {
-        fs->fscope->vars[name].kind = V_VAR;
+        fs->fscope->vars[name] = VarInfo{new_slot(fs, true), V_VAR};  // a variable of its own, undefined at first
       }
     }
   }
@@ -590,6 +596,7 @@ struct Compiler {
   // is a function's or script's own (FLEVEL), where functions are declared like `var`.
   static void lexical_names(const std::vector<Node*>& stmts, bool flevel, std::vector<std::pair<std::u16string, int>>& out, std::vector<int>& lines) {
     for (Node* s : stmts) {
+      s = unlabel(s);
       std::vector<std::u16string> names;
       int kind = 0;
       if (s->t == N_VAR && s->op != 'v') {
@@ -621,7 +628,7 @@ struct Compiler {
     std::vector<std::u16string> vars = extra;
     for (Node* s : stmts) {
       collect_vars(s, vars);
-      if (flevel && s->t == N_FUNCDECL) vars.push_back(s->a->s);
+      if (flevel && unlabel(s)->t == N_FUNCDECL) vars.push_back(unlabel(s)->a->s);
     }
     for (auto& v : vars)
       for (std::size_t i = 0; i < lex.size(); i++)
@@ -635,6 +642,7 @@ struct Compiler {
     check_decls(stmts, flevel, extra ? *extra : flevel ? fs->params : std::vector<std::u16string>());
     std::vector<Node*> funcs;
     for (Node* s : stmts) {
+      s = unlabel(s);
       if (s->t == N_VAR && s->op != 'v') {
         if (lex_top) continue;
         std::vector<std::u16string> names;
@@ -671,7 +679,7 @@ struct Compiler {
     jump = 0;
     switch (in.op) {
       case OP_PUSH_CONST: case OP_PUSH_INT: case OP_PUSH_UNDEF: case OP_PUSH_NULL: case OP_PUSH_TRUE: case OP_PUSH_FALSE:
-      case OP_PUSH_THIS: case OP_DUP: case OP_GET_LOCAL: case OP_GET_CELL: case OP_GET_UPVAL: case OP_GET_GLOBAL: case OP_DELETE_GLOBAL:
+      case OP_PUSH_THIS: case OP_DUP: case OP_PICK: case OP_GET_LOCAL: case OP_GET_CELL: case OP_GET_UPVAL: case OP_GET_GLOBAL: case OP_DELETE_GLOBAL:
       case OP_TYPEOF_GLOBAL: case OP_GET_METHOD: case OP_GET_SUPER: case OP_NEW_OBJECT: case OP_CLOSURE: case OP_PUSH_NEW_TARGET:
         fall = 1;
         break;
@@ -722,7 +730,10 @@ struct Compiler {
         jump = in.b ? -1 : 0;
         jumps = true;
         break;
-      case OP_CALL: case OP_NEW: case OP_DIRECT_EVAL: fall = -(in.a + 1); break;
+      case OP_DIRECT_EVAL:
+        fall = in.a < 0 ? -2 : -(in.a + 1);  // -1: the arguments are in an array
+        break;
+      case OP_CALL: case OP_NEW: fall = -(in.a + 1); break;
       case OP_SUPER_CALL: fall = 1 - in.a - in.b; break;
       case OP_SUPER_CALL_SPREAD: case OP_INIT_FIELDS: fall = -in.b; break;
       case OP_FRAME_THIS: fall = -1; break;
@@ -1151,7 +1162,7 @@ struct Compiler {
       std::vector<std::u16string> declared;
       for (Node* s : root->k) {
         collect_vars(s, declared);
-        if (s->t == N_FUNCDECL) declared.push_back(s->a->s);
+        if (unlabel(s)->t == N_FUNCDECL) declared.push_back(unlabel(s)->a->s);
       }
       for (auto& name : declared)
         for (std::size_t i = 0; i < site.names.size(); i++)
@@ -1323,21 +1334,39 @@ struct Compiler {
     emit(OP_POP);
   }
 
+  // A `finally` block whose own completion value does not count.
+  void finally_block(Node* b) {
+    int saved = fs->result_slot;
+    if (saved >= 0) {
+      fs->result_slot = new_slot(fs, false);
+      empty_result();
+      fs->fin_results.push_back({fs->ctl.size(), saved});
+    }
+    statement(b);
+    if (saved >= 0) fs->fin_results.pop_back();
+    fs->result_slot = saved;
+  }
+
   // Leaves every construct above the first KEEP: `finally` blocks run, and (POPS) the values loops keep on the stack go.
+  // Otherwise the value being returned is above them: a jump out of a `finally` block drops it all.
   void unwind(std::size_t keep, bool pops) {
+    int held = pops ? 0 : 1;
     for (std::size_t i = fs->ctl.size(); i-- > keep;) {
       if (fs->ctl[i].k == Ctl::TRY) {
         emit(OP_TRY_POP);
         if (Node* fin = fs->ctl[i].finally) {
           std::vector<Ctl> tail(std::make_move_iterator(fs->ctl.begin() + i), std::make_move_iterator(fs->ctl.end()));
           fs->ctl.resize(i);
-          statement(fin);
+          if (held) push_ctl(Ctl::HOLD, held);
+          finally_block(fin);
+          fs->ctl.resize(i);
           for (Ctl& c : tail) fs->ctl.push_back(std::move(c));
         }
       } else {
         close_loop(fs->ctl[i]);
         if (pops)
           for (int s = 0; s < fs->ctl[i].stack_slots; s++) emit(OP_POP);
+        else held += fs->ctl[i].stack_slots;
       }
     }
   }
@@ -1562,6 +1591,7 @@ struct Compiler {
           if (head->t == N_VAR && head->op != 'v') {
             std::vector<std::u16string> names;
             pattern_names(head->k[0]->a, names);
+            if (n->d) names.push_back(n->d->s);
             for (auto& name : names) slots.push_back(declare(name, head->op == 'c' ? V_CONST : V_LET, false));
           }
           for (int slot : slots) emit(OP_INIT_SLOT, slot);  // the iterable's expression sees them uninitialized
@@ -1578,7 +1608,7 @@ struct Compiler {
         }
         // `for (var x = init in obj)` is legacy syntax: the initializer runs first.
         if (head->t == N_VAR && head->k[0]->b) {
-          expr(head->k[0]->b);
+          expr(head->k[0]->b, head->k[0]->a->t == N_IDENT ? &head->k[0]->a->s : nullptr);
           destructure(head->k[0]->a, 'v');
         }
         push_scope();
@@ -1594,6 +1624,7 @@ struct Compiler {
             for (auto& v : body_vars)
               if (v == names[x]) return fail("Identifier '" + utf16_to_utf8(v) + "' has already been declared", n->line);
           }
+          if (n->d) names.push_back(n->d->s);
           for (auto& name : names) slots.push_back(declare(name, head->op == 'c' ? V_CONST : V_LET, false));
         }
         for (int slot : slots) emit(OP_INIT_SLOT, slot);  // the object's expression sees them uninitialized
@@ -1645,7 +1676,7 @@ struct Compiler {
         if (fs->is_script || fs->is_eval) return fail("Illegal return statement", n->line);
         if (n->a) expr(n->a);
         else emit(OP_PUSH_UNDEF);
-        if (fs->p->is_async && fs->p->is_generator) emit(OP_YIELD, 0, 2);  // an async generator awaits what it returns
+        if (n->a && fs->p->is_async && fs->p->is_generator) emit(OP_YIELD, 0, 2);  // an async generator awaits what it returns
         unwind(0, false);
         emit(OP_RETURN);
         break;
@@ -1704,15 +1735,7 @@ struct Compiler {
         if (n->d) {
           fs->ctl.pop_back();
           emit(OP_TRY_POP);
-          int saved = fs->result_slot;  // the block's own value does not count
-          if (saved >= 0) {
-            fs->result_slot = new_slot(fs, false);
-            empty_result();
-            fs->fin_results.push_back({fs->ctl.size(), saved});
-          }
-          statement(n->d);
-          if (saved >= 0) fs->fin_results.pop_back();
-          fs->result_slot = saved;
+          finally_block(n->d);
           int jend = emit(OP_JMP);
           patch(fin_h);
           push_ctl(Ctl::HOLD, 1);  // what was thrown stays below: a break or continue in the block drops it
@@ -1841,11 +1864,26 @@ struct Compiler {
 
   // Assigns the top of the stack (popped) to TARGET: a declaration's binding (KIND 'v', 'l', 'c') or an assignment's
   // target (0), either of which may be a pattern.
+  // Evaluates the base and key of o.p, o[k], super.p or super[k], for a later destructure(READY); gives the values pushed.
+  int target_base(Node* t) {
+    int depth = 0;
+    if (t->a->t == N_SUPER) sync_this();
+    else expr(t->a), depth++;
+    if (t->t == N_INDEX) expr(t->b), depth++;
+    return depth;
+  }
   // READY: an assignment's member target was evaluated before its value was: [base (, key), value].
   void destructure(Node* t, int kind, bool ready = false) {
     if (!err.empty()) return;
+    bool super = (t->t == N_MEMBER || t->t == N_INDEX) && t->a->t == N_SUPER;
+    if (super && !kind && !ready) {
+      sync_this();
+      if (t->t == N_INDEX) expr(t->b), emit(OP_SWAP);
+      ready = true;
+    }
     if (ready && t->t != N_ASSIGN) {
-      if (t->t == N_MEMBER) emit(OP_SET_PROP, konst(t->s));
+      if (super) super_write(t);
+      else if (t->t == N_MEMBER) emit(OP_SET_PROP, konst(t->s));
       else emit(set_op(t));
       emit(OP_POP);
       return;
@@ -1889,14 +1927,15 @@ struct Compiler {
       }
       case N_OBJECT: {
         emit(OP_CHECK_OBJ);
-        std::vector<Node*> named;
+        std::vector<std::pair<Node*, int>> named;  // and the slot that keeps a computed name for the rest property
+        bool rest = !t->k.empty() && t->k.back()->op == PK_SPREAD;
         for (Node* pr : t->k) {
           line = pr->line;
           if (pr->op == PK_SPREAD) {
             emit(OP_DUP);
-            for (Node* q : named) {
-              if (q->flags & PF_COMPUTED) expr(q->a);  // evaluated again: only side-effect-free keys are right
-              else push_str(q->a->s);
+            for (auto& q : named) {
+              if (q.second >= 0) emit(OP_GET_LOCAL, q.second);
+              else push_str(q.first->a->s);
             }
             emit(OP_NEW_ARRAY, static_cast<int>(named.size()));
             emit(OP_OBJ_REST);
@@ -1904,15 +1943,29 @@ struct Compiler {
             continue;
           }
           if (pr->op != PK_INIT) return fail("Invalid destructuring target", pr->line);
-          named.push_back(pr);
-          emit(OP_DUP);
-          if (pr->flags & PF_COMPUTED) {
+          bool computed = pr->flags & PF_COMPUTED;
+          named.push_back({pr, computed && rest ? new_slot(fs, false) : -1});
+          Node* target = pr->b->t == N_ASSIGN && pr->b->op == 0 ? pr->b->a : pr->b;
+          // o.p and o[k] are evaluated before the property is read
+          bool first = !kind && (target->t == N_MEMBER || target->t == N_INDEX);
+          if (!first) emit(OP_DUP);
+          if (computed) {
             expr(pr->a);
-            emit(OP_GET_ELEM);
-          } else {
-            emit(OP_GET_PROP, konst(pr->a->s));
+            if (rest || first) emit(OP_TO_PROPKEY);
+            if (rest) {
+              emit(OP_DUP);
+              emit(OP_INIT_LOCAL, named.back().second);
+            }
           }
-          destructure(pr->b, kind);
+          if (first) {
+            int depth = target_base(target);
+            emit(OP_PICK, depth + computed);
+            if (computed) emit(OP_PICK, depth + 1);
+          }
+          if (computed) emit(OP_GET_ELEM);
+          else emit(OP_GET_PROP, konst(pr->a->s));
+          destructure(pr->b, kind, first);
+          if (first && computed) emit(OP_POP);
         }
         emit(OP_POP);
         break;
@@ -1931,14 +1984,9 @@ struct Compiler {
           } else {
             // o.p and o[k] are evaluated before the iterator is stepped
             Node* target = e->t == N_SPREAD || (e->t == N_ASSIGN && e->op == 0) ? e->a : e;
-            int depth = 0;
-            if (!kind && (target->t == N_MEMBER || target->t == N_INDEX) && target->a->t != N_SUPER) {
-              expr(target->a);
-              depth = 1;
-              if (target->t == N_INDEX) expr(target->b), depth = 2;
-            }
-            emit(e->t == N_SPREAD ? OP_ITER_REST : OP_ITER_STEP, depth);
-            destructure(e->t == N_SPREAD ? e->a : e, kind, depth > 0);
+            bool first = !kind && (target->t == N_MEMBER || target->t == N_INDEX);
+            emit(e->t == N_SPREAD ? OP_ITER_REST : OP_ITER_STEP, first ? target_base(target) : 0);
+            destructure(e->t == N_SPREAD ? e->a : e, kind, first);
           }
         }
         emit(OP_TRY_POP);
@@ -1951,6 +1999,12 @@ struct Compiler {
         patch(j);
         break;
       }
+      case N_SEQ:  // Annex B: for (f() of x) calls f, then throws
+        if (!(t->flags & 2)) return fail("Invalid destructuring target", t->line);
+        expr(t);
+        emit(OP_POP);
+        emit(OP_POP);
+        break;
       default: fail("Invalid destructuring target", t->line);
     }
   }
@@ -2076,17 +2130,11 @@ struct Compiler {
     }
     emit(OP_CLOSURE, function(c->b, &name, false));
     emit(OP_MAKE_CLASS, c->a ? 1 : 0);
-    if (self >= 0) {
-      emit(OP_SWAP);
-      emit(OP_DUP);
-      emit(OP_INIT_LOCAL, self);
-      emit(OP_SWAP);
-    }
     struct Later {
       Node* m;
       std::u16string var;  // the class-scope variable with the computed key or the private method
     };
-    std::vector<Later> instance;
+    std::vector<Later> instance, statics;  // statics run last, in order: every name is computed before any of them
     int hidden = 0;
     auto hide = [&]() {
       std::u16string var = u"%" + utf8_to_utf16(std::to_string(hidden++));
@@ -2098,34 +2146,16 @@ struct Compiler {
       bool computed = m->flags & PF_COMPUTED, priv = m->flags & PF_PRIVATE, is_static = m->flags & PF_STATIC;
       const std::u16string* fname = computed || !m->a ? nullptr : &m->a->s;
       if (m->op == PK_STATIC_BLOCK) {
-        emit(OP_CLOSURE, synth(u"", [&] {
-          hoist_vars(m->b->k);
-          block_decls(m->b->k);
-          for (Node* st : m->b->k) statement(st);
-          emit(OP_RETURN_UNDEF);
-        }));
-        emit(OP_STATIC_BLOCK);
+        statics.push_back({m, u""});
       } else if (m->op == PK_FIELD) {
-        if (is_static) {
-          if (priv) load_ident(m->a->s);
-          else if (computed) expr(m->a);
-          else push_str(m->a->s);
-          emit(OP_CLOSURE, synth(u"", [&] {
-            if (m->b) expr(m->b, fname);
-            else emit(OP_PUSH_UNDEF);
-            emit(OP_RETURN);
-          }));
-          emit(OP_STATIC_FIELD, priv ? 1 : 0);
-        } else {
-          Later l{m, u""};
-          if (computed) {
-            l.var = hide();
-            expr(m->a);
-            emit(OP_TO_PROPKEY);
-            init_ident(l.var);
-          }
-          instance.push_back(l);
+        Later l{m, u""};
+        if (computed) {
+          l.var = hide();
+          expr(m->a);
+          emit(OP_TO_PROPKEY);
+          init_ident(l.var);
         }
+        (is_static ? statics : instance).push_back(l);
       } else if (priv) {
         int kind = m->op == PK_GET ? 2 : m->op == PK_SET ? 3 : 1;
         if (is_static) {
@@ -2179,6 +2209,36 @@ struct Compiler {
         emit(OP_RETURN_UNDEF);
       }));
       emit(OP_SET_FIELDS);
+    }
+    if (self >= 0) {
+      emit(OP_SWAP);
+      emit(OP_DUP);
+      emit(OP_INIT_LOCAL, self);
+      emit(OP_SWAP);
+    }
+    for (Later& l : statics) {
+      Node* m = l.m;
+      line = m->line;
+      if (m->op == PK_STATIC_BLOCK) {
+        emit(OP_CLOSURE, synth(u"", [&] {
+          hoist_vars(m->b->k);
+          block_decls(m->b->k);
+          for (Node* st : m->b->k) statement(st);
+          emit(OP_RETURN_UNDEF);
+        }));
+        emit(OP_STATIC_BLOCK);
+        continue;
+      }
+      bool computed = m->flags & PF_COMPUTED, priv = m->flags & PF_PRIVATE;
+      if (priv) load_ident(m->a->s);
+      else if (computed) load_ident(l.var);
+      else push_str(m->a->s);
+      emit(OP_CLOSURE, synth(u"", [&] {
+        if (m->b) expr(m->b, computed ? nullptr : &m->a->s);
+        else emit(OP_PUSH_UNDEF);
+        emit(OP_RETURN);
+      }));
+      emit(OP_STATIC_FIELD, priv ? 1 : 0);
     }
     emit(OP_POP);
     pop_scope();
@@ -2313,6 +2373,7 @@ struct Compiler {
               const std::u16string& name = n->a->s;
               std::vector<int> ends = with_chain(name, [&](const std::u16string& w) {
                 load_plain(w);
+                still_there(w, name);
                 emit(OP_GET_PROP, konst(name));
                 emit(OP_TYPEOF);
               });
@@ -2330,7 +2391,21 @@ struct Compiler {
             break;
           case O_DELETE: {
             Node* t = n->a->t == N_OPTCHAIN ? n->a->a : n->a;
-            if (t->t == N_MEMBER && t->a->t != N_SUPER) {
+            if (t != n->a && (t->t == N_MEMBER || t->t == N_INDEX) && t->a->t != N_SUPER) {  // delete a?.b: true when a is null
+              fs->opt_jumps.emplace_back();
+              expr(t->a);
+              if (t->flags & 1) opt_jump(0);
+              if (t->t == N_INDEX) expr(t->b);
+              if (t->t == N_INDEX) emit(OP_DELETE_ELEM);
+              else emit(OP_DELETE_PROP, konst(t->s));
+              int done = emit(OP_JMP);
+              std::vector<int> js = std::move(fs->opt_jumps.back());
+              fs->opt_jumps.pop_back();
+              patch_to(js, here());
+              emit(OP_POP);
+              emit(OP_PUSH_TRUE);
+              patch(done);
+            } else if (t->t == N_MEMBER && t->a->t != N_SUPER) {
               expr(t->a);
               emit(OP_DELETE_PROP, konst(t->s));
             } else if ((t->t == N_MEMBER || t->t == N_INDEX) && t->a->t == N_SUPER) {
@@ -2571,6 +2646,7 @@ struct Compiler {
               emit(OP_GET_PROP, konst(name));
               emit(OP_PUSH_UNDEF);
             } else {
+              still_there(w, name);
               emit(OP_GET_METHOD, konst(name));
             }
           });
@@ -2584,8 +2660,8 @@ struct Compiler {
         if (n->flags & 1) opt_jump(1);
         bool spread = arguments(n->k);
         line = n->line;
-        if (c->t == N_IDENT && c->s == u"eval" && !spread && !(n->flags & 1)) {
-          emit(OP_DIRECT_EVAL, static_cast<int>(n->k.size()), eval_site());
+        if (c->t == N_IDENT && c->s == u"eval" && !(n->flags & 1)) {
+          emit(OP_DIRECT_EVAL, spread ? -1 : static_cast<int>(n->k.size()), eval_site());
           break;
         }
         emit(spread ? OP_CALL_SPREAD : OP_CALL, static_cast<int>(n->k.size()), text);
@@ -2645,12 +2721,9 @@ struct Compiler {
           emit(OP_GET_HELPER, konst(n->s));
           emit(OP_PUSH_UNDEF);
           expr(n->k[0]);
-          if (n->k.size() > 1) {
-            expr(n->k[1]);
-            emit(OP_POP);
-          }
           push_str(utf8_to_utf16(referrer ? *referrer : filename ? *filename : std::string()));
-          emit(OP_CALL, 2);
+          if (n->k.size() > 1) expr(n->k[1]);
+          emit(OP_CALL, n->k.size() > 1 ? 3 : 2);
           break;
         }
         emit(OP_GET_HELPER, konst(n->s));
@@ -2852,7 +2925,7 @@ struct Compiler {
         ref_push(t->s);
         ref_load(t->s);
         int j = emit(jop);
-        expr(n->b, &t->s);
+        expr(n->b, n->flags & 1 ? nullptr : &t->s);
         ref_store(t->s);
         int jend = emit(OP_JMP);
         patch(j);
@@ -2862,7 +2935,7 @@ struct Compiler {
       } else if (t->t == N_IDENT) {
         load_ident(t->s);
         int j = emit(jop);
-        expr(n->b, &t->s);
+        expr(n->b, n->flags & 1 ? nullptr : &t->s);
         store_ident(t->s);
         patch(j);
       } else if (t->t == N_MEMBER) {

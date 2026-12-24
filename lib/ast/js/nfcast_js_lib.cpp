@@ -369,6 +369,8 @@ FN(object_freeze) {
   }
   if (o->cls == C_FUNCTION && !static_cast<Function*>(o)->materialized) I.materialize(static_cast<Function*>(o));
   if (level == 3 && o->cls == C_TYPEDARRAY && !ta_can_freeze(o)) return S.error("TypeError", "Cannot freeze array buffer views with elements");
+  if (!ta_fixed_length(o)) return S.error("TypeError", "Cannot make a typed array of a resizable buffer non-extensible");
+  if (level == 2 && o->cls == C_TYPEDARRAY && ta_length(o) > 0) return S.error("TypeError", "Cannot seal array buffer views with elements");
   o->extensible = false;
   if (o->cls == C_ARRAY || o->cls == C_ARGUMENTS) {
     if (level >= 2) static_cast<Array*>(o)->sealed = true;
@@ -570,6 +572,7 @@ FN(function_bind) {
   Function* f = I.new_function(F_BOUND);
   f->target = target;
   f->bound_this = a[0];
+  TRY(I.get_proto(target, f->proto));
   for (int i = 1; i < a.argc; i++) f->bound_args.push_back(a.argv[i]);
   if (!target->materialized && !target->is_proxy) {
     f->length = std::max(0, target->length - std::max(0, a.argc - 1));
@@ -625,7 +628,14 @@ FN(function_ctor) {
   // data: which constructor this is (Function, GeneratorFunction, AsyncFunction, AsyncGeneratorFunction)
   static const char* const kinds[] = {"function", "function*", "async function", "async function*"};
   Value r;
+  // Parameters are parsed alone too: they may not end the list, or hide its end in a comment, a string or a template.
+  if (params.find_first_of("/`(){}") != std::string::npos) TRY(run_source(I, std::string("(") + kinds[reinterpret_cast<std::intptr_t>(data)] + " anonymous(" + params + "\n) {\n})", "<Function>", r));
   TRY(run_source(I, std::string("(") + kinds[reinterpret_cast<std::intptr_t>(data)] + " anonymous(" + params + "\n) {\n" + body + "\n})", "<Function>", r));
+  if (a.new_target.t == T_OBJ && r.t == T_OBJ) {
+    Object* proto = proto_for(I, a, as_obj(r)->proto);
+    if (!proto) return NRes::err();
+    as_obj(r)->proto = proto;
+  }
   return NRes::ret(r);
 }
 
@@ -834,6 +844,7 @@ FN(array_join) {
   for (std::size_t i = 0; i < t->elems.size(); i++) {
     if (i) r += sep;
     Value v = t->elems[i];
+    if (v.is_uninit() && !I.plain_protos()) TRY(I.get_prop(a.this_val, I.key_index(static_cast<std::uint32_t>(i)), v) >= 0);
     if (v.is_uninit() || v.is_nullish()) continue;
     Str* s;
     TRY(I.to_str(v, s));
@@ -1215,7 +1226,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   var AP = Array.prototype, nativeSlice = AP.slice;
   function toObj(x) { if (x === undefined || x === null) throw new TypeError('Array.prototype method called on null or undefined'); return Object(x); }
   function toLen(x) { x = Math.trunc(+x); return x > 0 ? (x < 9007199254740991 ? x : 9007199254740991) : 0; }
-  function rel(x, n, d) { if (x === undefined) return d; x = Math.trunc(Number(x)) || 0; return x < 0 ? (n + x > 0 ? n + x : 0) : (x < n ? x : n); }
+  function rel(x, n, d) { if (x === undefined) return d; x = Math.trunc(+x) || 0; return x < 0 ? (n + x > 0 ? n + x : 0) : (x < n ? x : n); }
   // The array methods over `length` and indexed properties, for receivers the native ones do not take (array-likes,
   // arrays with accessor elements or frozen ones).
   G.push = function () {
@@ -1270,7 +1281,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   G.lastIndexOf = function (x, from) {
     var o = toObj(this), n = toLen(o.length);
     if (n === 0) return -1;
-    var i = arguments.length > 1 ? Math.trunc(Number(from)) || 0 : n - 1;
+    var i = arguments.length > 1 ? Math.trunc(+from) || 0 : n - 1;
     i = i < 0 ? n + i : (i < n - 1 ? i : n - 1);
     for (; i >= 0; i--) if (i in o && o[i] === x) return i;
     return -1;
@@ -1294,7 +1305,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   };
   G.at = function (i) {
     var o = toObj(this), n = toLen(o.length);
-    i = Math.trunc(Number(i)) || 0;
+    i = Math.trunc(+i) || 0;
     if (i < 0) i += n;
     return i < 0 || i >= n ? undefined : o[i];
   };
@@ -1308,7 +1319,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   };
   G.splice = function (start, count) {
     var o = toObj(this), n = toLen(o.length), s = rel(start, n, 0), items = arguments.length > 2 ? arguments.length - 2 : 0, i;
-    var del = arguments.length === 0 ? 0 : arguments.length === 1 ? n - s : Math.min(Math.max(Math.trunc(Number(count)) || 0, 0), n - s);
+    var del = arguments.length === 0 ? 0 : arguments.length === 1 ? n - s : Math.min(Math.max(Math.trunc(+count) || 0, 0), n - s);
     if (n + items - del > 9007199254740991) throw new TypeError('Invalid array length');
     var C = arraySpecies(o), removed = C === undefined ? new ArrayCtor(del) : new C(del);
     for (i = 0; i < del; i++) if ((s + i) in o) createData(removed, i, o[s + i]);
@@ -1354,7 +1365,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   def(AP, 'toSorted', function toSorted(cmp) { if (cmp !== undefined) callable(cmp); var r = denseCopy(this); return r.sort(cmp); });
   def(AP, 'toSpliced', function toSpliced(start, skipCount, ...items) {
     var o = toObj(this), n = toLen(o.length), s = rel(start, n, 0), i, r = [];
-    var skip = arguments.length === 0 ? 0 : arguments.length === 1 ? n - s : Math.min(Math.max(Math.trunc(Number(skipCount)) || 0, 0), n - s);
+    var skip = arguments.length === 0 ? 0 : arguments.length === 1 ? n - s : Math.min(Math.max(Math.trunc(+skipCount) || 0, 0), n - s);
     if (n + items.length - skip > 9007199254740991) throw new TypeError('Invalid array length');
     if (n + items.length - skip > 4294967295) throw new RangeError('Invalid array length');
     for (i = 0; i < s; i++) r.push(o[i]);
@@ -1371,11 +1382,12 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     return A;
   });
   def(AP, 'with', function (index, value) {
-    var o = toObj(this), n = toLen(o.length), i = Math.trunc(Number(index)) || 0;
+    var o = toObj(this), n = toLen(o.length), i = Math.trunc(+index) || 0;
     if (i < 0) i += n;
     if (i < 0 || i >= n) throw new RangeError('Invalid index : ' + index);
-    var r = new Array(n);
-    for (var k = 0; k < n; k++) r[k] = k === i ? value : o[k];
+    if (n > 4294967295) throw new RangeError('Invalid array length');
+    var r = [];
+    for (var k = 0; k < n; k++) r.push(k === i ? value : o[k]);
     return r;
   });
   def(Object, 'groupBy', function groupBy(items, f) {
@@ -1518,7 +1530,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     return at;
   }
   def(AP, 'flat', function flat(depth = undefined) {
-    var o = toObj(this), n = toLen(o.length), d = depth === undefined ? 1 : Math.trunc(Number(depth)) || 0, C = arraySpecies(o), A = C === undefined ? [] : new C(0);
+    var o = toObj(this), n = toLen(o.length), d = depth === undefined ? 1 : Math.trunc(+depth) || 0, C = arraySpecies(o), A = C === undefined ? [] : new C(0);
     flatten(A, C === undefined, o, n, 0, d);
     return A;
   });
@@ -1566,6 +1578,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     return o;
   });
   var arrayValues = AP.values;
+  var stringValues = String.prototype[Symbol.iterator];
   def(Array, 'from', function from(items, mapfn = undefined, thisArg = undefined) {
     var C = this, mapping = mapfn !== undefined;
     if (mapping) callable(mapfn);
@@ -1573,7 +1586,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     var method = items[Symbol.iterator], plain = typeof C !== 'function' || C === ArrayCtor || !G.isConstructor(C), A, k = 0, v;
     if (method !== undefined && method !== null) {
       callable(method);
-      if (plain && (typeof items === 'string' || (isArr(items) && method === arrayValues))) {  // nothing to observe: walked natively
+      if (plain && ((typeof items === 'string' && method === stringValues) || (isArr(items) && method === arrayValues))) {  // nothing to observe: walked natively
         if (!mapping) return [...items];
         A = [];
         if (typeof items === 'string') items = [...items];
@@ -1893,7 +1906,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     }
     return r;
   }
-  function toInt(x) { x = Number(x); return x !== x ? 0 : Math.trunc(x); }
+  function toInt(x) { x = +x; return x !== x ? 0 : Math.trunc(x); }
   G.rxExec = regExpExec;
   def(RP, 'toString', function toString() { rxThis(this, 'toString'); return '/' + String(this.source) + '/' + String(this.flags); });
   Object.defineProperty(RP, 'flags', { configurable: true, get: Object.getOwnPropertyDescriptor({ get flags() {
@@ -1998,7 +2011,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       }
       var flags = `${rx.flags}`, full = flags.indexOf('u') >= 0 || flags.indexOf('v') >= 0;
       var splitter = new C(rx, flags.indexOf('y') >= 0 ? flags : flags + 'y'), A = [];
-      lim = limit === undefined ? 4294967295 : Number(limit) >>> 0;
+      lim = limit === undefined ? 4294967295 : +limit >>> 0;
       if (lim === 0) return A;
       if (S.length === 0) { if (regExpExec(splitter, S) === null) A.push(S); return A; }
       var p = 0, q = 0;
@@ -2164,7 +2177,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     some(f, t = undefined) { var n = taLen(this); callable(f); for (var i = 0; i < n; i++) if (f.call(t, this[i], i, this)) return true; return false; },
     fill(value, start = undefined, end = undefined) {
       var n = taWrite(this);
-      value = G.taInfo(this)[3] ? G.toBigInt(value) : Number(value);
+      value = G.taInfo(this)[3] ? G.toBigInt(value) : +value;
       var from = rel(start, n, 0), to = rel(end, n, n);
       to = Math.min(to, taLen(this));
       for (var i = from; i < to; i++) this[i] = value;
@@ -2236,9 +2249,9 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     set(source, offset = undefined) {
       var info = G.taInfo(this);
       if (!info[0]) throw new TypeError('TypedArray.prototype.set called on incompatible receiver');
+      if (info[4]) throw new TypeError('The buffer of the typed array is immutable');
       var at = toInt(offset);
       if (at < 0) throw new RangeError('offset is out of bounds');
-      if (info[4]) throw new TypeError('The buffer of the typed array is immutable');
       var n = taLen(this), src = toObj(source), tmp = [], count;
       if (G.taInfo(src)[0]) { count = taLen(src); if (count + at > n) throw new RangeError('offset is out of bounds'); for (var i = 0; i < count; i++) tmp.push(src[i]); }
       else { count = toLen(src.length); if (count + at > n) throw new RangeError('offset is out of bounds'); for (i = 0; i < count; i++) this[at + i] = src[i]; return; }
@@ -2257,7 +2270,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       if (cmp !== undefined) callable(cmp);
       var n = taWrite(this), vals = [];
       for (var i = 0; i < n; i++) vals.push(this[i]);
-      vals = msort(vals, cmp ? function (x, y) { var v = Number(cmp(x, y)); return v !== v ? 0 : v; } : numCmp);
+      vals = msort(vals, cmp ? function (x, y) { var v = +cmp(x, y); return v !== v ? 0 : v; } : numCmp);
       try { n = Math.min(n, taLen(this)); } catch (e) { n = 0; }  // the buffer was detached or shrunk meanwhile
       for (i = 0; i < n; i++) this[i] = vals[i];
       return this;
@@ -2284,7 +2297,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     with(index, value) {
       var n = taLen(this), i = toInt(index);
       if (i < 0) i += n;
-      value = G.taInfo(this)[3] ? G.toBigInt(value) : Number(value);
+      value = G.taInfo(this)[3] ? G.toBigInt(value) : +value;
       if (!(i >= 0 && i < taLen(this))) throw new RangeError('Invalid typed array index');
       var r = new (G.taInfo(this)[1])(n);
       for (var k = 0; k < n; k++) r[k] = k === i ? value : this[k];
@@ -2596,7 +2609,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   }
   function closing(it, f) { try { return f(); } catch (e) { try { iterClose(it); } catch (ignored) {} throw e; } }
   function count(it, n) {
-    var v = closing(it, function () { var x = Number(n); if (x !== x) throw new RangeError(String(n) + ' must be positive'); x = Math.trunc(x); if (x < 0 || (x > 9007199254740991 && x !== Infinity)) throw new RangeError(String(n) + ' is out of range'); return x; });
+    var v = closing(it, function () { var x = +n; if (x !== x) throw new RangeError(String(n) + ' must be positive'); x = Math.trunc(x); if (x < 0 || (x > 9007199254740991 && x !== Infinity)) throw new RangeError(String(n) + ' is out of range'); return x; });
     return v;
   }
   function fnArg(it, f) { if (typeof f !== 'function') { try { iterClose(it); } catch (ignored) {} throw new TypeError(String(f) + ' is not a function'); } }
@@ -2846,8 +2859,8 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   def(DisposableStack.prototype, Symbol.dispose, DisposableStack.prototype.dispose, true);
   Object.defineProperty(DisposableStack.prototype, Symbol.toStringTag, { value: 'DisposableStack', configurable: true });
   def(globalThis, 'DisposableStack', DisposableStack);
-  async function disposeAll(stack) {
-    var has = false, err, needsAwait = false, awaited = false;
+  async function disposeAll(stack, has = false, err = undefined) {  // HAS, ERR: what the block threw
+    var needsAwait = false, awaited = false;
     for (var i = stack.length - 1; i >= 0; i--) {
       var r = stack[i];
       if (r.m === undefined) { needsAwait = true; continue; }
@@ -2886,7 +2899,8 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     if (u.h) throw u.e;
   };
   G.usingDoneAsync = function (u) {
-    return disposeAll(u.s).then(function () { if (u.h) throw u.e; }, function (e) { throw u.h ? new SuppressedError(e, u.e) : e; });
+    if (!u.s.length) { if (u.h) throw u.e; return; }  // nothing to await
+    return disposeAll(u.s, u.h, u.e);
   };
   class AsyncDisposableStack {
     #stack = []; #disposed = false;
@@ -3502,8 +3516,8 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     m.error = e;
     m.status = 'evaluated';
     m.order = 'done';
-    for (var i = 0; i < m.asyncParents.length; i++) modRejected(m.asyncParents[i], e);
     if (m.cap) m.cap[2](e);
+    for (var i = 0; i < m.asyncParents.length; i++) modRejected(m.asyncParents[i], e);
   }
   // Evaluates a linked module and what it imports: a promise for its completion.
   G.modEvaluate = function (m) {
@@ -3518,7 +3532,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       cap[2](e);
       return cap[0];
     }
-    if (m.order === undefined) cap[1](undefined);
+    if (typeof m.order !== 'number') cap[1](undefined);
     return cap[0];
   };
   G.modMain = function (spec, referrer) {
@@ -3560,9 +3574,9 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   };
 
   // import.defer(x): only what awaits below the module is evaluated now.
-  G.dynImportDefer = function (spec, referrer) {
+  G.dynImportDefer = function (spec, referrer, options) {
     var cap = G.promiseCap();
-    try { spec = String(spec); } catch (e) { cap[2](e); return cap[0]; }
+    try { spec = String(spec); importType(options); } catch (e) { cap[2](e); return cap[0]; }
     Promise.resolve().then(function () {
       var m = G.modLoad(spec, referrer);
       return Promise.all(modAsyncDeps(m, [], []).map(function (d) { return G.modEvaluate(d); })).then(function () { return m.deferNs(); });
@@ -3571,9 +3585,9 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   };
 
   // import.source(x): module sources are WebAssembly's; a JavaScript module has none.
-  G.dynImportSource = function (spec, referrer) {
+  G.dynImportSource = function (spec, referrer, options) {
     var cap = G.promiseCap();
-    try { spec = String(spec); } catch (e) { cap[2](e); return cap[0]; }
+    try { spec = String(spec); importType(options); } catch (e) { cap[2](e); return cap[0]; }
     cap[2](new SyntaxError('Source phase import is not available for ' + spec));
     return cap[0];
   };
@@ -4079,6 +4093,7 @@ void StateImpl::init_lib() {
   Function* fproto = new_function(F_NATIVE);
   fproto->proto = object_proto;
   fproto->native = function_proto_fn;
+  fproto->ctor = false;
   fproto->name = a_empty;
   function_proto = fproto;
   array_proto = new_array();

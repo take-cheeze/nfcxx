@@ -286,8 +286,6 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
       // The frame runs on through the parameters' defaults and patterns; GEN_START then hands the generator back.
       g->is_async = g->agen = p->is_async;
       if (g->agen) g->proto = async_generator_proto;
-      Value pv = get_data(fn, a_prototype);
-      if (pv.t == T_OBJ) g->proto = as_obj(pv);
       g->state = G_RUNNING;
       f->gen = g;
       return true;
@@ -943,6 +941,11 @@ reload:
         copy_to(lsp[0], lsp[-1]);
         lsp++;
         HNEXT;
+      HOT(OP_PICK) {
+        copy_to(*lsp, lsp[-1 - in.a]);
+        lsp++;
+        HNEXT;
+      }
       HOT(OP_DUP2)
         copy_to(lsp[0], lsp[-2]);
         copy_to(lsp[1], lsp[-1]);
@@ -1352,7 +1355,7 @@ reload:
             HNEXT;
           }
         }
-        if (b.t == T_OBJ && kv.t == T_NUM && v.t == T_NUM && as_obj(b)->cls == C_TYPEDARRAY) {
+        if (b.t == T_OBJ && kv.t == T_NUM && v.t == T_NUM && as_obj(b)->cls == C_TYPEDARRAY && !static_cast<TypedArrayObj*>(as_obj(b))->buf->immutable) {
           std::uint32_t i;
           if (is_index_num(kv.n, i)) {  // a number converts without running JavaScript; past the end nothing is stored
             HCHECK(ta_put_index(*this, as_obj(b), i, v));
@@ -1436,7 +1439,11 @@ reload:
           goto do_throw;
         }
         Value out;
-        if (home && home->proto) CHECK(get_from(home->proto, key_atom(as_str(code->consts[in.a])), f->thisv, out) >= 0);
+        if (home && !home->proto) {
+          throw_type("Cannot read properties of null (reading '%s')", utf16_to_utf8(as_str(code->consts[in.a])->s).c_str());
+          goto do_throw;
+        }
+        if (home) CHECK(get_from(home->proto, key_atom(as_str(code->consts[in.a])), f->thisv, out) >= 0);
         *sp++ = out;
         if (in.op == OP_GET_SUPER_METHOD) *sp++ = f->thisv;
         break;
@@ -1449,9 +1456,14 @@ reload:
           goto do_throw;
         }
         Key k;
+        Object* from = home ? home->proto : nullptr;  // found before the key becomes a property key
+        if (home && !from) {
+          throw_type("Cannot read properties of null");
+          goto do_throw;
+        }
         CHECK(to_key(sp[-1], k));
         Value out;
-        if (home && home->proto) CHECK(get_from(home->proto, k, f->thisv, out) >= 0);
+        if (from) CHECK(get_from(from, k, f->thisv, out) >= 0);
         sp[-1] = out;
         break;
       }
@@ -1465,10 +1477,15 @@ reload:
         }
         Key k;
         Value v = sp[-1];
+        Object* from = home ? home->proto : nullptr;
+        if (home && !from) {
+          throw_type("Cannot set properties of null");
+          goto do_throw;
+        }
         if (in.op == OP_SET_SUPER) k = key_atom(as_str(code->consts[in.a]));
         else CHECK(to_key(sp[-2], k));
         bool done = false;
-        for (Object* p = home ? home->proto : nullptr; p && !done; p = p->proto) {
+        for (Object* p = from; p && !done; p = p->proto) {
           Value cur;
           std::uint8_t fl = 0;
           int have = get_own(p, k, cur, &fl);
@@ -1767,6 +1784,10 @@ reload:
         // eval(...) as written: when the callee is the intrinsic eval and the argument a string, the code runs here, in
         // the caller's scope; any other callee is an ordinary call.
         int n = in.a;
+        if (n < 0) {
+          n = spread_args(*this);
+          CHECK(n >= 0);
+        }
         Value callee = sp[-n - 2];
         if (callee.t == T_OBJ && as_obj(callee) == eval_fn && n >= 1 && sp[-n].t == T_STR) {
           FuncProto::EvalSite& site = code->eval_sites[in.b];
@@ -1866,7 +1887,7 @@ reload:
           CHECK(n >= 0);
         }
         Value parent = ctor->proto ? ov(ctor->proto) : Value();
-        if (!is_callable(parent)) {
+        if (!is_constructor(*this, parent)) {
           throw_type("Super constructor %s of anonymous class is not a constructor", inspect(parent, 1).c_str());
           goto do_throw;
         }
@@ -1937,6 +1958,8 @@ reload:
         g->pc = static_cast<int>(pc - code->code.data());
         g->stack.assign(f->base - 2, sp);
         g->state = G_START;
+        Value pv = get_data(f->fn, a_prototype);
+        if (pv.t == T_OBJ) g->proto = as_obj(pv);
         RetKind rk = f->rk;
         int aux = f->aux;
         bool was_entry = f->entry;
@@ -2049,6 +2072,13 @@ reload:
         int found = has_prop3(as_obj(w), k);
         CHECK(found >= 0);
         bool has = found != 0;
+        if (in.b) {  // found before: the object stays; strict code throws when it no longer has the name
+          if (!has && code->strict) {
+            throw_error("ReferenceError", "%s is not defined", utf16_to_utf8(as_str(code->consts[in.a])->s).c_str());
+            goto do_throw;
+          }
+          break;
+        }
         if (has) {
           Value un, hidden;
           CHECK(get(w, sym_unscopables, un));
@@ -2352,7 +2382,7 @@ reload:
             Value pp;
             CHECK(get(sup, a_prototype, pp));
             // A host's native constructor has no prototype object: its instances are plain objects.
-            bool native = static_cast<Function*>(as_obj(sup))->fkind == F_NATIVE && pp.is_undefined();
+            bool native = static_cast<Function*>(as_obj(sup))->fkind == F_NATIVE && pp.is_undefined() && sup.p != proxy_fn;
             if (native) pp = ov(object_proto);
             if (pp.t != T_OBJ && !pp.is_null()) {
               throw_type("Class extends value does not have valid prototype property %s", inspect(pp, 1).c_str());
@@ -2520,6 +2550,10 @@ reload:
               throw_type("Cannot initialize a private static field twice");
               goto do_throw;
             }
+            if (!as_obj(ctor)->extensible) {
+              throw_type("Cannot define a private static field on a class that is not extensible");
+              goto do_throw;
+            }
             add_prop(as_obj(ctor), sp[-2].p, v, P_WRITABLE);
           } else {
             Key k;
@@ -2553,19 +2587,24 @@ reload:
           Object* o;
           CHECK(to_object(sp[-1], o));
           it->target = ov(o);
-          std::vector<Value> seen;
+          std::vector<Object*> chain;
           for (Object* q = o; q;) {
             std::size_t before = it->keys.size();
             CHECK(own_keys(q, it->keys, true, true, false));
-            if (q != o) {  // an inherited name an earlier object already gave is dropped
+            if (q != o) {  // an inherited name that an earlier object has, enumerable or not, is dropped
               std::size_t w = before;
               for (std::size_t i = before; i < it->keys.size(); i++) {
                 bool dup = false;
                 for (std::size_t j = 0; j < before && !dup; j++) dup = as_str(it->keys[j])->s == as_str(it->keys[i])->s;
+                for (std::size_t j = 0; j < chain.size() && !dup; j++) {
+                  Value cur;
+                  if (!chain[j]->is_proxy) dup = get_own(chain[j], key_of(as_str(it->keys[i])), cur) != 0;
+                }
                 if (!dup) it->keys[w++] = it->keys[i];
               }
               it->keys.resize(w);
             }
+            chain.push_back(q);
             CHECK(get_proto(q, q));
           }
         } else {
@@ -2592,7 +2631,7 @@ reload:
           sp[-1] = ov(rec);
           break;
         }
-        if (v.t == T_STR) {
+        if (v.t == T_STR && plain_string_iteration()) {
           sp[-1] = ov(new_iter(IT_STRING, IW_VALUES, v));
           break;
         }

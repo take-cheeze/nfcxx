@@ -118,6 +118,7 @@ static NRes proxy_revoke(State& S, const CallArgs& a, void*) {
 void init_lib_proxy(StateImpl& I) {
   Function* ctor = I.new_native("Proxy", proxy_ctor, 2);
   ctor->ctor = true;
+  I.proxy_fn = ctor;
   I.set_data(I.global, "Proxy", ov(ctor));
   I.set_data(I.generics, "pxRevoke", ov(I.new_native("revoke", proxy_revoke, 1)));
 }

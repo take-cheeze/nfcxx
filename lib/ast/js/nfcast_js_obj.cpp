@@ -234,6 +234,11 @@ bool StateImpl::native_next(Object* proto, Value fn) {
   return fn.t == T_OBJ && as_obj(fn)->cls == C_FUNCTION && static_cast<Function*>(as_obj(fn))->fkind == F_NATIVE && static_cast<Function*>(as_obj(fn))->data == proto;
 }
 
+bool StateImpl::plain_string_iteration() {
+  Prop* p = find_own(string_proto, sym_iterator);
+  return p && p->v.p == string_values.p && native_next(string_iter_proto, get_data(string_iter_proto, a_next));
+}
+
 bool StateImpl::plain_iteration(Object* o) {
   Object *home = nullptr, *steps = nullptr;
   if (o->cls == C_ARRAY) home = array_proto, steps = iter_proto;
@@ -380,6 +385,7 @@ void StateImpl::collect() {
   mark_obj(regexp_proto);
   mark_obj(date_proto);
   mark_obj(eval_fn);
+  mark_obj(proxy_fn);
   mark_obj(arraybuffer_proto);
   mark_obj(sharedbuffer_proto);
   mark_obj(typed_proto);
@@ -955,6 +961,10 @@ int StateImpl::put_prop(Value base, const Key& k, Value v, Value* setter) {
     }
     GcObj* atom = atom_of(k);
     for (; o; o = o->proto) {
+      if (o->is_proxy) {
+        int r = px_set(o, k, v, base);
+        return r ? r : refused(*this, strict, "'set' on proxy: trap returned falsish for property '%s'", k);
+      }
       Prop* p = find_own(o, atom);
       if (p && (p->flags & P_ACCESSOR)) {
         Accessor* acc = static_cast<Accessor*>(p->v.p);
@@ -1193,6 +1203,7 @@ bool StateImpl::own_keys(Object* o, std::vector<Value>& out, bool only_enumerabl
   if (o->cls == C_FUNCTION && !static_cast<Function*>(o)->materialized) materialize(static_cast<Function*>(o));
   if (strings) {
     char buf[16];
+    std::size_t first = out.size();
     if (has_elems(o)) {
       Array* a = static_cast<Array*>(o);
       for (std::size_t i = 0; i < a->elems.size(); i++)
@@ -1221,6 +1232,10 @@ bool StateImpl::own_keys(Object* o, std::vector<Value>& out, bool only_enumerabl
         Key k = key_of(s);
         if (k.is_index) idx.push_back({k.index, s});
       }
+    }
+    if (!idx.empty()) {  // an array holds some of its elements as properties
+      for (std::size_t i = first; i < out.size(); i++) idx.push_back({key_of(as_str(out[i])).index, as_str(out[i])});
+      out.resize(first);
     }
     std::sort(idx.begin(), idx.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
     for (auto& e : idx) out.push_back(sv(e.second));
@@ -1672,6 +1687,7 @@ bool StateImpl::iter_step(IterObj* it, Value& out, bool& done) {
     case IT_USER: break;  // stepped by iter_next
     case IT_TYPED: {
       Object* t = as_obj(it->target);
+      if (ta_out_of_bounds(static_cast<TypedArrayObj*>(t))) return throw_type("Cannot iterate a detached or out-of-bounds typed array");
       if (it->pos >= ta_length(t)) break;
       std::size_t i = it->pos++;
       Value v;
@@ -1706,7 +1722,7 @@ bool StateImpl::iter_step(IterObj* it, Value& out, bool& done) {
 }
 
 bool StateImpl::iter_open(Value v, IterObj*& out) {
-  if (v.t == T_STR) {
+  if (v.t == T_STR && plain_string_iteration()) {
     out = new_iter(IT_STRING, IW_VALUES, v);
     return true;
   }
@@ -1783,7 +1799,7 @@ bool StateImpl::iter_close(Value itv, bool quiet) {
 }
 
 bool StateImpl::iterate(Value v, std::vector<Value>& out) {
-  if (v.t == T_STR) {
+  if (v.t == T_STR && plain_string_iteration()) {
     IterObj tmp;
     tmp.mode = IT_STRING;
     tmp.target = v;

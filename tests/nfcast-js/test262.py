@@ -65,7 +65,7 @@ def run_one(path):
     modes = [False] if 'noStrict' in flags or 'raw' in flags or module else [True] if 'onlyStrict' in flags else [False, True]
     for strict in modes:
         # A module test: the harness as a script, then the file itself as a module (its imports are relative to it).
-        text = ('"use strict";\n' if strict else '') + '\n'.join(harness) + '\n' + ('' if module else src)
+        text = ('"use strict";\n' if strict else '') + ''.join(h + '\n' for h in harness) + ('' if module else src)
         with open(W['src'], 'w', encoding='utf-8', errors='surrogatepass', newline='') as f:
             f.write(text)
         W['proc'].stdin.write(('%s\t%s\t%s\n' % (W['src'], W['src'] if module else path, path if module else '')).encode())

@@ -132,7 +132,7 @@ struct Lexer {
     return p->t == TK_ID && !p->escaped && (same(p->text, "else") || same(p->text, "do") || same(p->text, "default") || same(p->text, "export"));
   }
   static bool operator_word(const std::string& w) {
-    static const std::string_view kw[] = {"return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case", "do", "else", "extends"};
+    static const std::string_view kw[] = {"return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case", "do", "else", "extends", "break", "continue"};
     for (std::string_view k : kw)
       if (w == k) return true;
     return false;
@@ -154,6 +154,8 @@ struct Lexer {
           after_head = colon_expr = false;
         }
         operand_before = !operator_word(t.text);
+        // `of` is an operator only after what a for loop assigns to: in a/of/b it is a name
+        if (!operand_before && same(t.text, "of") && !(p && (p->t == TK_ID || same(p->text, "]") || same(p->text, "}") || same(p->text, ")")))) operand_before = true;
         if (same(t.text, "yield")) operand_before = !(gen_open > 0 || pending_gen);  // YIELD_AWAIT
         if (same(t.text, "await")) operand_before = !(module || async_open > 0 || pending_async);
       } else {
@@ -782,10 +784,10 @@ struct Parser {
   // ---- using declarations: consts registered with a per-block stack (%u) that is disposed when the block is left ----
 
   int using_kind = 0;  // the statement list being parsed has `using` (1) or `await using` (2) declarations
-  bool using_ahead(std::size_t at) {
+  bool using_ahead(std::size_t at, bool of = false) {
     if (at + 1 >= toks.size()) return false;
     const Token &u = toks[at], &n = toks[at + 1];
-    return u.t == TK_ID && same(u.text, "using") && !u.escaped && n.t == TK_ID && !n.nl && !reserved(n.text) && !same(n.text, "of");
+    return u.t == TK_ID && same(u.text, "using") && !u.escaped && n.t == TK_ID && !n.nl && !reserved(n.text) && (of || !same(n.text, "of") || (at + 2 < toks.size() && toks[at + 2].t == TK_PUNCT && same(toks[at + 2].text, "=")));
   }
   Node* helper_call(const char* name, std::vector<Node*> args, int flags = 0) {
     Node* n = mk(N_HELPERCALL);
@@ -1397,7 +1399,7 @@ struct Parser {
     // for (using x of e) S is for (const %v of e) { using x = %v; S }; for (using x = e; ...) S is { using x = e; for (; ...) S }
     Node* use = nullptr;
     int outer_kind = using_kind;
-    if (using_ahead(p) || (is_kw("await") && (ctx & FF_ASYNC) && !peek().nl && using_ahead(p + 1))) {
+    if (using_ahead(p) || (is_kw("await") && (ctx & FF_ASYNC) && !peek().nl && using_ahead(p + 1, true))) {
       bool aw = is_kw("await");
       if (aw) next();
       if (aw && module && !fn_depth && !arrow_depth) ast.has_tla = true;
@@ -1438,7 +1440,9 @@ struct Parser {
       n->flags = await && is_kw("of");
       next();
       if (init->t == N_VAR && (init->k.size() != 1 || (init->k[0]->b && (n->t == N_FOROF || strict || init->op != 'v' || init->k[0]->a->t != N_IDENT)))) fail("Invalid left-hand side in for-loop");
-      if (init->t != N_VAR && !call_target(init)) {
+      if (init->t != N_VAR && call_target(init)) {
+        init->flags |= 2;
+      } else if (init->t != N_VAR) {
         if (init->t != N_IDENT && init->t != N_MEMBER && init->t != N_INDEX && init->t != N_OBJECT && init->t != N_ARRAY) fail("Invalid left-hand side in for-loop");
         check_target(init);
       }
@@ -1450,13 +1454,14 @@ struct Parser {
         Node* b = mk(N_BLOCK, line);
         b->k.push_back(use);
         b->k.push_back(n->c);
+        n->d = use->k[0]->a;  // its name is in its dead zone in the iterable's expression
         wrap_using(b, use->flags);
         n->c = b;
         using_kind = outer_kind;
       }
       return n;
     }
-    if (use && init) fail("Invalid left-hand side in for-loop");
+    if ((use && init) || await) fail("Invalid left-hand side in for-loop");
     Node* n = mk(N_FOR, line);
     n->a = init;
     expect(";");
@@ -2080,6 +2085,7 @@ struct Parser {
       Node* n = mk(N_AWAIT);
       next();
       n->a = unary();
+      if (is("**")) fail("Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence");
       return n;
     }
     Node* e = lhs();
@@ -2363,7 +2369,7 @@ struct Parser {
           expect(")");
           last_paren = e;
           // A parenthesized object or array literal is not an assignment pattern.
-          if (e->t == N_OBJECT || e->t == N_ARRAY) {
+          if (e->t == N_OBJECT || e->t == N_ARRAY || e->t == N_ASSIGN) {
             Node* s = mk(N_SEQ, e->line);
             s->k.push_back(e);
             return s;

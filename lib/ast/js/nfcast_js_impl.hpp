@@ -241,7 +241,7 @@ struct IterObj : Object {
 enum Op : std::uint8_t {
 #define NFCAST_JS_OPS(X)                                                                                                     \
   X(PUSH_CONST) X(PUSH_INT) X(PUSH_UNDEF) X(PUSH_NULL) X(PUSH_TRUE) X(PUSH_FALSE) X(PUSH_THIS)                              \
-  X(POP) X(DUP) X(DUP2) X(SWAP) X(ROT3) X(ROT4)                                                                              \
+  X(POP) X(DUP) X(DUP2) X(PICK) X(SWAP) X(ROT3) X(ROT4)                                                                              \
   X(GET_LOCAL) X(GET_CELL) X(SET_LOCAL) X(SET_CELL) X(INIT_LOCAL) X(INIT_CELL) X(INIT_SLOT) X(NEW_CELL) X(FRESH_CELL) X(NOP) \
   X(GET_UPVAL) X(SET_UPVAL) X(GET_GLOBAL) X(SET_GLOBAL) X(DEF_GLOBAL) X(DECL_GLOBAL) X(TYPEOF_GLOBAL)                       \
   X(GET_PROP) X(SET_PROP) X(GET_ELEM) X(SET_ELEM) X(GET_METHOD) X(GET_METHOD_ELEM) X(DELETE_PROP) X(DELETE_ELEM)            \
@@ -385,6 +385,13 @@ struct TypedArrayObj : Object {
   std::ptrdiff_t length = 0;  // in elements; -1: as many as the buffer has from `offset` (a resizable buffer)
   std::uint8_t kind = 0;
 };
+
+// Whether O may lose its extensibility: a typed array whose elements can come and go may not.
+inline bool ta_fixed_length(Object* o) {
+  if (o->cls != C_TYPEDARRAY) return true;
+  TypedArrayObj* t = static_cast<TypedArrayObj*>(o);
+  return t->length >= 0 && (t->buf->max_length < 0 || t->buf->shared);
+}
 
 struct DataViewObj : Object {
   ArrayBufferObj* buf = nullptr;
@@ -554,6 +561,9 @@ struct StateImpl {
   // properties. A value still uninit is in its dead zone; a const has no P_WRITABLE. Entries are never removed.
   Object* lexicals = nullptr;
   Object* array_fn = nullptr;  // the Array constructor
+  // Strings are iterated as they are unless String.prototype[Symbol.iterator] or its iterators' next was replaced.
+  bool plain_string_iteration();
+  Value string_values;
   Value array_values;  // Array.prototype.values, an arguments object's Symbol.iterator
   bool compiling_prelude = false;  // see DIRECT_CALL (nfcast_js_compile.cpp)
   // PLAIN_PROTOS: whether Array.prototype and Object.prototype have no indexed property, so that a store to an
@@ -569,6 +579,7 @@ struct StateImpl {
   Object *generator_proto = nullptr, *async_generator_proto = nullptr, *regexp_proto = nullptr;
   Symbol* sym_match = nullptr;
   Object* date_proto = nullptr;
+  Function* proxy_fn = nullptr;  // the Proxy constructor
   Function* eval_fn = nullptr;  // the intrinsic eval: a call written eval(...) that reaches it is a direct eval
   Object *arraybuffer_proto = nullptr, *sharedbuffer_proto = nullptr, *typed_proto = nullptr, *dataview_proto = nullptr;
   std::vector<Object*> typed_protos;

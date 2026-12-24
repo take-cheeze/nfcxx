@@ -296,6 +296,8 @@ FN(string_replace) {
       for (std::size_t i = 0; i < t.size(); i++) {
         if (t[i] == '$' && i + 1 < t.size() && t[i + 1] == '$') r.push_back('$'), i++;
         else if (t[i] == '$' && i + 1 < t.size() && t[i + 1] == '&') r += p, i++;
+        else if (t[i] == '$' && i + 1 < t.size() && t[i + 1] == '`') r.append(s, 0, f), i++;
+        else if (t[i] == '$' && i + 1 < t.size() && t[i + 1] == '\'') r.append(s, f + p.size(), std::u16string::npos), i++;
         else r.push_back(t[i]);
       }
     }
@@ -441,8 +443,7 @@ static std::string fixed(double d, int digits) {
     if (i < 0) head = "1" + head;
   }
   if (digits == 0) head.pop_back();
-  bool zero = head.find_first_not_of("0.") == std::string::npos;
-  return d < 0 && !zero ? "-" + head : head;
+  return d < 0 ? "-" + head : head;
 }
 
 FN(number_toFixed) {
@@ -1165,7 +1166,9 @@ void init_lib_text(StateImpl& I) {
   def(sp, "replace", string_replace, 2);
   def(sp, "replaceAll", string_replace, 2, num(1));
   def(sp, "localeCompare", string_localeCompare, 1);
-  I.add_prop(sp, I.sym_iterator, ov(I.new_native("[Symbol.iterator]", string_iter, 0)), P_WRITABLE | P_CONFIG);
+  I.string_values = ov(I.new_native("[Symbol.iterator]", string_iter, 0));
+  I.perm.push_back(I.string_values.p);
+  I.add_prop(sp, I.sym_iterator, I.string_values, P_WRITABLE | P_CONFIG);
 
   Function* number = def_ctor(I, "Number", number_ctor, 1, I.number_proto);
   def(number, "isInteger", number_is, 1, num(0));

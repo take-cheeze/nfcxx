@@ -202,7 +202,9 @@ FN(reflect_misc) {
   switch (which(data)) {
     case 0: return NRes::ret(o->proto ? ov(o->proto) : Value::null());
     case 1: return NRes::ret(Value::boolean(o->extensible));
-    default: o->extensible = false; return NRes::ret(Value::boolean(true));
+    default:
+      if (!ta_fixed_length(o)) return NRes::ret(Value::boolean(false));
+      o->extensible = false; return NRes::ret(Value::boolean(true));
   }
 }
 

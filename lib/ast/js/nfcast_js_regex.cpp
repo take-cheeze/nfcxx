@@ -751,6 +751,7 @@ struct RCompiler {
       return true;
     }
     if (!char_escape(out, true)) {
+      if (u && c == 'B') return fail("Invalid escape"), false;
       out = read_cp();
     }
     return err.empty();
