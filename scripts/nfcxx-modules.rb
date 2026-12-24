@@ -110,7 +110,8 @@ def parse(args)
     when "--emit-c" then opt[:emit_c] = true
     when "-E" then opt[:preprocess] = true
     when "-shared" then opt[:shared] = true
-    when "-fsanitize=address", "-fno-sanitize=address", "-fno-omit-frame-pointer", "-fomit-frame-pointer" then nil
+    when "-fsanitize=address", "-fno-sanitize=address", "-fno-omit-frame-pointer", "-fomit-frame-pointer",
+         "-fno-optimize-sibling-calls", "-foptimize-sibling-calls" then nil
     when /\A--module-dir=(.*)\z/
       dir = Regexp.last_match(1)
       opt[:moddir] = dir.empty? ? nil : dir

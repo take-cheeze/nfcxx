@@ -863,6 +863,15 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           c.line("(goto " + opnd_done + ")))");
           opnd_make();
         }
+        // x == :name, the Symbol loaded just before: no operand pair is two integers, so only the call (fuse_symbol_operands)
+        if (op == kOpEq && word_layout() && g_no_ic && idx > 0 && insns[idx - 1].op == mrb::OP_LOADSYM &&
+            insns[idx - 1].args.at(0) == x[0] + 1 && landing.count(in.pc) == 0 && unboxed.empty() && flt_local.count(x[0]) == 0) {
+          opsend_begin(c, in);
+          call_binop(c, op, c.reg(x[0]), c.reg(x[0]), c.reg(x[0] + 1));
+          c.op_send = 0;
+          set_cmp_from(c, cmp, c.reg(x[0]));
+          break;
+        }
         // SYM_EQ: x == :name with the Symbol loaded just before: the same word is equal, any other small integer or Symbol is
         // not; the rest (an object, whose == may be the program's) goes on below. Core's == only (case_eq_is_core).
         std::string sym_done;
@@ -1188,7 +1197,10 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           }
         }
         std::string done;
-        if (ary_index_plain(sh, "[]")) {
+        // (a Symbol loaded for this index is no Array's: the call alone, which compact_sends gives the Symbol)
+        const bool sym_idx = !zero_idx && !fgive && idx > 0 && insns[idx - 1].op == mrb::OP_LOADSYM &&
+                             insns[idx - 1].args[0] == x[0] + 1 && landing.count(in.pc) == 0;
+        if (!sym_idx && ary_index_plain(sh, "[]")) {
           done = done_label(c);
           emit_ary_get(c, sh, c.reg(x[0]), c.reg(zero_idx ? x[1] : x[0]), zero_idx ? std::string() : c.reg(x[0] + 1), 0, done,
                        fgive ? &give : nullptr, sh.fitems);
@@ -4326,7 +4338,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     // It returns the count of optional parameters given, which the ENTER jumps choose the defaults by. A method's arguments are
     // checked by the runtime (mrbbc_find); a block's are not (non-strict, and a splatted array argument is one of them).
     const bool method = kind == Kind::Method;
-    if (!method || c.heap) c.line("(copy " + vsize() + " " + c.reg(0) + " %1)");
+    // (a block that BLOCK_ENTER covers gets self with its parameters)
+    const bool block_enter = !method && !c.heap && !g_enter_inline && !g_rc_counts && !vrest.on && pr.kd == 0;
+    if ((!method || c.heap) && !block_enter) c.line("(copy " + vsize() + " " + c.reg(0) + " %1)");
     // vm.c's ENTER for a `&nil` parameter: a block given to the method is an ArgumentError (before the parameters are bound)
     if (pr.noblock) c.line("(eval (call void &\"mrbbc_noblock\" %2))");
     c.given = c.fresh();
@@ -4351,9 +4365,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       // a rest parameter that is not made (vrest_plan): its count, and its elements in the extra registers
       c.line("(let " + c.given + " long (call long &\"mrbbc_vrest_bind\" " + c.reg(1) + " " + c.reg(vrest.ext) + " %1 %3 " +
              kwop + " (const long " + std::to_string(shape) + ")))");
-    } else if (method && !c.heap && !pr.noblock) {
+    } else if (block_enter || (method && !c.heap && !pr.noblock)) {
       c.enter_given = c.given;
       c.enter_shape = shape;
+      if (!method) c.line(kBlockBindMark);
     } else if (!method && g_enter_inline && word_layout() && !g_rc_counts && !g_rc_heap && kwop == "(const long 0)" &&
                ((shape >> 6) & 0x3fffUL) == 0 && req <= 8) {
       // mrbbc_bind's common case in place (as ENTER_INLINE binds a method): a block with only required parameters that
@@ -6519,7 +6534,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     }
     rfn << pre.str();
     // the body's `$"frame"` is the function's register frame (fpv, see above); the region's own slot named frame is its roots
-    close_unwind_exit(rc);
+    close_unwind_exit(rc, true);
     std::string rbody = rc.body.str();
     const std::string frame_tok = "$\"frame\"";
     for (std::size_t at = rbody.find(frame_tok); at != std::string::npos; at = rbody.find(frame_tok, at + fpv.size())) {
@@ -6582,6 +6597,12 @@ void lower_accessor(Shared &sh, int id) {
   std::ostringstream fn;
   fn << "(function \"mrb_m" << id << "\" (ret int) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
      << kMethodParams << ")\n";
+  const std::string whole = attr_fn(sh, id);
+  if (!whole.empty()) {
+    fn << "  (let %6 int (call int &\"" << whole << "\" %0 %1 " << ivar << "))\n  (return %6))\n";
+    sh.functions += fn.str();
+    return;
+  }
   fn << "  (eval (call void &\"mrbbc_method_frame\" (const long 0)))\n";
   if (acc.second) {
     const std::string setter = slot >= 0 ? std::string("mrbbc_setiv_s") : sym_iv_fn(sh, acc.first, "mrbbc_setiv");

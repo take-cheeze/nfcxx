@@ -448,7 +448,7 @@ begin
       $stderr.puts(e.message)
       trace_route("gcc-fallback")
       ENV["NFCXX_BACKEND"] = "gcc"
-      status_code = NfcxxBody.run(ARGV, ENV)
+      status_code = NfcxxBody.run(PathbOptions::FALLBACK + ARGV, ENV)
     end
   end
 ensure
