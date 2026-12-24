@@ -70,7 +70,6 @@ bool aot_attach(FuncProto* p) {
   for (const Ins& in : p->code) p->aot->ops.push_back(in.op);
   for (int i = 0; i < f.n_entries; i++) p->code[f.entries[i]].op = OP_AOT;
   if (p->plain && p->code[0].op == OP_AOT) p->direct = f.fn;
-  p->stack_need = p->nlocals + p->max_stack + 12;
   aot_stats.attached++;
   return true;
 }
@@ -232,7 +231,7 @@ AOT_INLINE int call_direct(StateImpl& I, Function* fn, int n) {
     return -1;
   }
   Frame* f = I.fp + 1;
-  if (f >= I.frame_limit || argv + p->stack_need > I.stack_end || !may_nest(I)) return -1;
+  if (f > I.deepest || argv + p->need > I.stack_end || !may_nest(I)) return -1;
   for (int i = n < p->nparams ? n : p->nparams; i < p->nlocals; i++) argv[i] = Value();
   I.sp = argv + p->nlocals;
   I.fp = f;
@@ -283,7 +282,7 @@ int aot_call(StateImpl& I, int n, const Value* consts, int what) {
       argv[-1] = argv[0];
       for (int i = 1; i < n; i++) argv[i - 1] = argv[i];
       n--, I.sp--;
-    } else if (fn->native != fn_call && fn->native != fn_apply && fn->native != gen_resume && !I.c_stack_low()) {
+    } else if (fn->native != fn_call && fn->native != fn_apply && fn->native != gen_resume && fn->realm == I.realm && !I.c_stack_low()) {
       // As do_call does it.
       CallArgs a;
       a.argv = I.sp - n;
@@ -307,6 +306,15 @@ int aot_call(StateImpl& I, int n, const Value* consts, int what) {
 
 void aot_init_prop(StateImpl& I, Object* o, Str* name, Value v) {
   if (!I.add_known(o, name, v)) I.set_data(o, name, v, P_ALL);
+}
+
+bool aot_init_elem(Object* o, Value kv, Value v) {
+  std::uint32_t i;
+  if (o->cls != C_ARRAY || kv.t != T_NUM || !is_index_num(kv.n, i)) return false;
+  Array* a = static_cast<Array*>(o);
+  if (i >= a->elems.size() || a->is_proxy || a->sparse || a->frozen || !a->extensible) return false;
+  a->elems[i] = v;
+  return true;
 }
 
 Value aot_new_object(StateImpl& I, int n) {
@@ -355,14 +363,22 @@ bool aot_ta_num(TypedArrayObj* t, std::uint32_t i, double& out) {
 bool aot_ta_store(StateImpl& I, TypedArrayObj* t, std::uint32_t i, double v) {
   std::uint8_t* p;
   switch (t->kind) {
-    case K_U8:
-      if (!(p = aot_ta_at(t, i, 0))) return false;
-      *p = static_cast<std::uint8_t>(num_to_int32(v));
-      return true;
-    case K_F64:
-      if (!(p = aot_ta_at(t, i, 3))) return false;
-      memcpy(p, &v, 8);
-      return true;
+#define X(KIND, TYPE, SHIFT, EXPR)                   \
+  case KIND: {                                       \
+    if (!(p = aot_ta_to(t, i, SHIFT))) return false; \
+    TYPE e = static_cast<TYPE>(EXPR);                \
+    memcpy(p, &e, sizeof e);                         \
+    return true;                                     \
+  }
+    X(K_I8, std::uint8_t, 0, num_to_int32(v))
+    X(K_U8, std::uint8_t, 0, num_to_int32(v))
+    X(K_I16, std::uint16_t, 1, num_to_int32(v))
+    X(K_U16, std::uint16_t, 1, num_to_int32(v))
+    X(K_I32, std::int32_t, 2, num_to_int32(v))
+    X(K_U32, std::int32_t, 2, num_to_int32(v))
+    X(K_F32, float, 2, v)
+    X(K_F64, double, 3, v)
+#undef X
     case K_I64:
     case K_U64: return false;  // a TypeError
     default: return ta_put_index(I, t, i, Value::number(v));  // a number converts without running JavaScript

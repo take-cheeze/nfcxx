@@ -483,16 +483,32 @@ FN(typed_validate) {
 }
 
 // The prelude's taInfo(x): [is a typed array, its default constructor, whether it tracks its buffer's length].
+// taCopy(to, from, start, end): slice()'s copy of the elements, byte for byte; false when their kinds differ.
+FN(typed_copy) {
+  TypedArrayObj *to = static_cast<TypedArrayObj*>(as_obj(a[0])), *from = static_cast<TypedArrayObj*>(as_obj(a[1]));
+  if (to->kind != from->kind) return NRes::ret(Value::boolean(false));
+  std::size_t size = kKinds[to->kind].size, start = static_cast<std::size_t>(a[2].n), end = std::min(static_cast<std::size_t>(a[3].n), ta_length(from));
+  if (end <= start) return NRes::ret(Value::boolean(true));
+  std::size_t n = std::min(end - start, ta_length(to)) * size;
+  auto* d = to->buf->bytes.data() + to->offset;
+  auto* s = from->buf->bytes.data() + from->offset + start * size;
+  if (to->buf != from->buf) memcpy(d, s, n);
+  else
+    for (std::size_t i = 0; i < n; i++) d[i] = s[i];  // from the first on, which shows when they overlap
+  return NRes::ret(Value::boolean(true));
+}
+
 FN(typed_info) {
   StateImpl& I = *S.I;
-  Array* r = I.new_array(6);
+  Array* r = I.new_array(7);
   r->elems[0] = Value::boolean(is_typed(a[0]));
   if (is_typed(a[0])) {
     TypedArrayObj* t = static_cast<TypedArrayObj*>(as_obj(a[0]));
-    r->elems[1] = I.get_data(I.global, I.intern_ascii(kKinds[t->kind].name));
+    r->elems[1] = ov(I.typed_ctors[t->kind]);
     r->elems[2] = Value::boolean(t->length < 0);
     r->elems[3] = Value::boolean(t->kind >= K_I64);
     r->elems[4] = Value::boolean(t->buf->immutable);
+    r->elems[6] = Value::number(t->kind);
     r->elems[5] = Value::number(static_cast<double>(t->offset));
   }
   return NRes::ret(ov(r));
@@ -520,8 +536,9 @@ FN(dataview_ctor) {
   if (b->detached) return S.error("TypeError", "Cannot construct a DataView on a detached ArrayBuffer");
   if (offset > static_cast<double>(b->bytes.size())) return S.error("RangeError", "Start offset is outside the bounds of the buffer");
   if (!a[2].is_undefined()) {
+    double had = static_cast<double>(b->bytes.size());  // before the conversion, which may detach it
     TRY(to_index(I, a[2], length, "DataView length"));
-    if (offset + length > static_cast<double>(b->bytes.size())) return S.error("RangeError", "Invalid DataView length");
+    if (offset + length > had) return S.error("RangeError", "Invalid DataView length");
   }
   Object* proto = proto_for(I, a, I.dataview_proto);
   TRY(proto);
@@ -666,6 +683,7 @@ void init_lib_typed(StateImpl& I) {
   I.add_prop(I.typed_proto, I.sym_iterator, values, P_WRITABLE | P_CONFIG);
   I.set_data(I.generics, "TypedArray", ov(abstract));
   I.set_data(I.generics, "taLength", ov(I.new_native("taLength", typed_validate, 1)));
+  I.set_data(I.generics, "taCopy", ov(I.new_native("taCopy", typed_copy, 4)));
   I.set_data(I.generics, "taInfo", ov(I.new_native("taInfo", typed_info, 1)));
   for (int k = 0; k < K_COUNT; k++) {
     Object* proto = I.new_object(I.typed_proto);
@@ -673,6 +691,7 @@ void init_lib_typed(StateImpl& I) {
     Function* f = I.new_native(kKinds[k].name, typed_ctor, 3, num(k));
     f->ctor = true;
     I.set_proto_of(f, abstract);
+    I.typed_ctors.push_back(f);
     I.set_data(f, I.a_prototype, ov(proto), 0);
     I.set_data(proto, I.a_constructor, ov(f), P_WRITABLE | P_CONFIG);
     I.set_data(f, "BYTES_PER_ELEMENT", Value::number(kKinds[k].size), 0);

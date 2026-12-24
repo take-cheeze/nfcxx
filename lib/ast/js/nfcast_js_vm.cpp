@@ -1,6 +1,7 @@
 // nfcast-js: the evaluator (docs/notes/nfcast-js.md). One loop runs the top frame; a JavaScript call pushes a frame and the
 // loop goes on in it, so JavaScript never recurses on the C stack. Only JavaScript called from C (a native calling back, a
 // getter or toString reached from inside a helper) nests a run().
+#include <chrono>
 #include <algorithm>
 
 #include "nfcast_js_aot.hpp"
@@ -22,9 +23,70 @@ void StateImpl::ensure_stack() {
 
 static bool stack_overflow(StateImpl& I) { return I.throw_error("RangeError", "Maximum call stack size exceeded"); }
 
+void StateImpl::enter_realm(int to) {
+  if (to == realm) return;
+  Intrinsics& now = *this;
+  *realms[realm] = std::move(now);
+  now = std::move(*realms[to]);
+  realm = to;
+}
+
+int StateImpl::new_realm() {
+  KeepRealm keep(*this);
+  if (realms.empty()) {  // from here on every call goes the way that looks at the realm
+    realms.emplace_back(new Intrinsics);
+    for (GcObj* o = heap; o; o = o->next)
+      if (o->gk == G_CODE) {
+        static_cast<FuncProto*>(o)->plain = false;
+        static_cast<FuncProto*>(o)->direct = nullptr;  // aot_call too
+      }
+  }
+  int n = static_cast<int>(realms.size());
+  realms.emplace_back(new Intrinsics);
+  enter_realm(n);
+  run_depth++;  // no collection while the built-ins are half made
+  init_lib();
+  run_depth--;
+  return n;
+}
+
+bool StateImpl::foreign_array(Value v) {
+  if (realms.empty() || v.t != T_OBJ) return false;
+  int r = realm_of(as_obj(v));
+  return r >= 0 && r != realm && realms[r]->array_fn == v.p;
+}
+
+int StateImpl::realm_of(Object* o) {
+  while (o && o->cls == C_FUNCTION) {
+    Function* f = static_cast<Function*>(o);
+    if (f->fkind == F_BOUND) o = f->target;
+    else if (f->is_proxy) o = f->home;
+    else return f->realm;
+  }
+  return o ? realm : -1;
+}
+
+Object* StateImpl::counterpart(Object* o, int r) {
+  if (r == realm || r < 0 || !o) return o;
+  Intrinsics& to = *realms[r];
+  std::vector<Object*> mine, theirs;
+  each_object([&](Object* x) { mine.push_back(x); });
+  to.each_object([&](Object* x) { theirs.push_back(x); });
+  for (std::size_t i = 0; i < mine.size() && i < theirs.size(); i++)
+    if (mine[i] == o) return theirs[i];
+  if (get_data(generics, intern_ascii("IteratorPrototype")).p == o) return as_obj(get_data(to.generics, intern_ascii("IteratorPrototype")));
+  Value c = get_data(o, a_constructor);  // a class of the prelude: the other realm's global of that name
+  if (c.t == T_OBJ && as_obj(c)->cls == C_FUNCTION && static_cast<Function*>(as_obj(c))->name) {
+    c = get_data(to.global, static_cast<Function*>(as_obj(c))->name);
+    if (c.t == T_OBJ && (c = get_data(as_obj(c), a_prototype)).t == T_OBJ) return as_obj(c);
+  }
+  return o;
+}
+
 bool StateImpl::call(Value fn, Value thisv, const Value* args, int n, Value& out) {
   ensure_stack();
   CEntry entry(*this);
+  KeepRealm keep(*this);
   has_exc = false;
   if (!is_callable(fn)) return throw_type("%s is not a function", inspect(fn, 1).c_str());
   if (sp + n + 10 > stack_end || c_stack_low()) return stack_overflow(*this);
@@ -52,6 +114,7 @@ bool StateImpl::call(Value fn, Value thisv, const Value* args, int n, Value& out
 bool StateImpl::construct(Value fn, const Value* args, int n, Value& out, Value new_target) {
   ensure_stack();
   CEntry entry(*this);
+  KeepRealm keep(*this);
   if (!is_callable(fn)) return throw_type("%s is not a constructor", inspect(fn, 1).c_str());
   if (sp + n + 10 > stack_end || c_stack_low()) return stack_overflow(*this);
   Value* save = sp;
@@ -91,6 +154,7 @@ static bool forof_deliver(StateImpl& I, Value r, int exit) {
 
 static bool deliver(StateImpl& I, Value v, RetKind rk, int aux) {
   switch (rk) {
+    case R_REALMS:
     case R_NORMAL: *I.sp++ = v; return true;
     case R_SUPER:
       I.fp->thisv = v;
@@ -105,6 +169,7 @@ bool StateImpl::construct_result(Frame* f, Value& rv) {
   const FuncProto* p = f->code;
   if (rv.t != T_OBJ) {
     if (p->this_slot >= 0) {  // DERIVED_THIS
+      if (!realms.empty() && f > frames && f[-1].fn) enter_realm(f[-1].fn->realm);  // the errors are the caller's
       if (!rv.is_undefined()) return throw_type("Derived constructors may only return object or undefined");
       Value at = f->base[p->this_slot];
       f->thisv = at.t == T_CELL ? static_cast<Cell*>(at.p)->v : at;
@@ -139,6 +204,11 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
     // f.call(t, ...) and f.apply(t, args) become the call of F itself, so they do not nest a run.
     bool apply = fn->native == fn_apply;
     Value target = argv[-1], t = nargs > 0 ? argv[0] : Value(), list = nargs > 1 ? argv[1] : Value();
+    if (fn->realm != realm && (!is_callable(target) || (apply && !list.is_nullish() && list.t != T_OBJ))) {  // the errors are F.call's realm's
+      KeepRealm keep(*this);
+      enter_realm(fn->realm);
+      return is_callable(target) ? throw_type("CreateListFromArrayLike called on non-object") : throw_type("%s is not a function", inspect(target, 1).c_str());
+    }
     argv[-2] = target;
     argv[-1] = t;
     if (!apply) {
@@ -148,13 +218,13 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
       sp = argv;
       nargs = 0;
       Array* plain = list.t == T_OBJ && (as_obj(list)->cls == C_ARRAY || as_obj(list)->cls == C_ARGUMENTS) ? static_cast<Array*>(as_obj(list)) : nullptr;
-      if (plain && !plain->sparse && !plain->is_proxy) {
+      if (plain && !plain->sparse && !plain->is_proxy && elems_exact(plain)) {
         if (sp + plain->elems.size() + 10 > stack_end) return stack_overflow(*this);
         for (const Value& e : plain->elems) *sp++ = e.is_uninit() ? Value() : e;
         nargs = static_cast<int>(plain->elems.size());
       } else if (!list.is_nullish()) {
         Values items;
-        if (list.t == T_OBJ && (as_obj(list)->cls == C_ARRAY || as_obj(list)->cls == C_ARGUMENTS) && !static_cast<Array*>(as_obj(list))->sparse) {
+        if (list.t == T_OBJ && (as_obj(list)->cls == C_ARRAY || as_obj(list)->cls == C_ARGUMENTS) && !static_cast<Array*>(as_obj(list))->sparse && elems_exact(static_cast<Array*>(as_obj(list)))) {
           // an array-like is read by index, never iterated
           for (Value& e : static_cast<Array*>(as_obj(list))->elems) items.push_back(e.is_uninit() ? Value() : e);
         } else if (list.t == T_OBJ) {
@@ -185,6 +255,8 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
   }
   if (fn->fkind == F_NATIVE) {
     if (construct && !fn->ctor) return throw_type("%s is not a constructor", fn->name && !fn->name->s.empty() ? utf16_to_utf8(fn->name->s).c_str() : "function");
+    KeepRealm keep(*this);
+    if (fn->realm != realm && !fn->is_proxy) enter_realm(fn->realm);  // a proxy has no realm: its handler is called from the caller's
     if (c_stack_low()) return stack_overflow(*this);  // natives calling natives (a nested array's join) recurse on the C stack
     CallArgs a;
     a.this_val = construct ? Value() : argv[-1];
@@ -206,7 +278,9 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
   std::uint8_t kind = fn->fkind;
   if (construct) {
     if (kind == F_ARROW || kind == F_METHOD || p->is_generator || p->is_async) return throw_type("%s is not a constructor", inspect(ov(fn), 1).c_str());
-  } else if (kind == F_CLASS_BASE || kind == F_CLASS_DERIVED) {
+  }
+  if (fn->realm != realm) enter_realm(fn->realm);  // the frame's, which `reload` keeps; an exception goes back to its handler's
+  if (!construct && (kind == F_CLASS_BASE || kind == F_CLASS_DERIVED)) {
     return throw_type("Class constructor %s cannot be invoked without 'new'", fn->name ? utf16_to_utf8(fn->name->s).c_str() : "");
   }
   if (fp + 1 >= frames_end || fp - frames >= S.max_depth || argv + p->nlocals + p->max_stack + 12 > stack_end) return stack_overflow(*this);
@@ -220,7 +294,10 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
         Value pv = get_data(as_obj(new_target), a_prototype);
         if (pv.t != T_OBJ) {
           if (!get(new_target, a_prototype, pv) || (pv.t != T_OBJ && as_obj(new_target)->is_proxy && !proxy_live(as_obj(new_target)))) return false;
-          if (pv.t != T_OBJ && p->builtin) pv = get_data(fn, a_prototype);  // a built-in class written in the prelude
+          if (pv.t != T_OBJ) {
+            if (p->builtin) pv = get_data(fn, a_prototype);  // a built-in class written in the prelude
+            if (!realms.empty()) pv = ov(counterpart(pv.t == T_OBJ ? as_obj(pv) : object_proto, realm_of(as_obj(new_target))));
+          }
         }
         if (pv.t == T_OBJ) proto = as_obj(pv);
       }
@@ -292,7 +369,7 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
   f->base = argv;
   f->thisv = thisv;
   f->new_target = construct || kind == F_ARROW ? new_target : Value();
-  f->rk = rk;
+  f->rk = rk == R_NORMAL && !realms.empty() ? R_REALMS : rk;
   f->construct = construct;
   f->entry = false;
   f->aux = aux;
@@ -435,6 +512,7 @@ bool StateImpl::resume_gen(GenObj* g, int mode, Value v, RetKind rk, int aux) {
 bool StateImpl::resume_nested(GenObj* g, int mode, Value v, Value& out) {
   ensure_stack();
   CEntry entry(*this);
+  KeepRealm keep(*this);
   if (run_depth > 180 || c_stack_low()) return throw_error("RangeError", "Maximum call stack size exceeded");
   Value* save = sp;
   Frame* before = fp;
@@ -559,7 +637,20 @@ bool StateImpl::agen_drain(GenObj* g) {
   return true;
 }
 
+bool StateImpl::settle_waiter(std::size_t i, const char* how) {
+  Value resolve = waiters[i].resolve, v = sv(intern_ascii(how)), ignored;
+  waiters.erase(waiters.begin() + static_cast<std::ptrdiff_t>(i));
+  return call(resolve, Value(), &v, 1, ignored);
+}
+
 void StateImpl::run_jobs() {
+  if (!waiters.empty()) {
+    double now = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    for (std::size_t i = 0; i < waiters.size();) {
+      if (waiters[i].deadline > now) i++;
+      else settle_waiter(i, "timed-out");  // a promise's resolving function given a string: it cannot fail
+    }
+  }
   while (job_head < jobs.size()) {
     Value fn = jobs[job_head++], ignored;
     if (!call(fn, Value(), nullptr, 0, ignored)) {
@@ -913,8 +1004,11 @@ bool StateImpl::global_decl(Str* name, int what) {
     if ((gc_pending || S.gc_stress) && run_depth == 1) HS->collect(); \
   } while (0)
 
+static inline bool truth(StateImpl& I, const Value& v) { return v.t == T_BOOL ? v.b : v.t == T_OBJ || (v.t == T_NUM ? v.n == v.n && v.n != 0 : I.truthy(v)); }
+
 // The remainder: the machine's for two integers that fit (and not for -0, whose remainder is -0).
 static inline double js_mod(double x, double y) {
+  if (x > 0 && x < y) return x;
   if (x > 0 && y >= 1 && x < 2147483648.0 && y < 2147483648.0) {
     std::uint32_t i = static_cast<std::uint32_t>(static_cast<std::int32_t>(x)), j = static_cast<std::uint32_t>(static_cast<std::int32_t>(y));
     if (static_cast<double>(static_cast<std::int32_t>(i)) == x && static_cast<double>(static_cast<std::int32_t>(j)) == y) return static_cast<double>(static_cast<std::int32_t>(i % j));
@@ -935,6 +1029,34 @@ static inline void copy_to(Value& to, const Value& from) {
   std::memcpy(&bits, &from.n, sizeof bits);
   std::memcpy(&to.n, &bits, sizeof bits);
 }
+// X[Y] and X[Y] = V where a look at the operands settles it: an element that is there, of an array or a typed array.
+static inline bool elem_to(Value& to, const Value& x, const Value& y) {
+  if (x.t != T_OBJ || y.t != T_NUM) return false;
+  Object* o = as_obj(x);
+  std::uint32_t i;
+  if (o->cls == C_ARRAY) {
+    const Array* a = static_cast<const Array*>(o);
+    if (!is_index_num(y.n, i) || i >= a->elems.size() || a->elems[i].is_uninit()) return false;
+    copy_to(to, a->elems[i]);
+    return true;
+  }
+  double d;
+  if (o->cls != C_TYPEDARRAY || !is_index_num(y.n, i) || !aot_ta_num(static_cast<TypedArrayObj*>(o), i, d)) return false;
+  to = Value::number(d);
+  return true;
+}
+static inline bool elem_from(StateImpl& I, const Value& x, const Value& y, const Value& v) {
+  if (x.t != T_OBJ || y.t != T_NUM) return false;
+  Object* o = as_obj(x);
+  std::uint32_t i;
+  if (o->cls == C_ARRAY) {
+    Array* a = static_cast<Array*>(o);
+    if (!is_index_num(y.n, i) || i >= a->elems.size() || a->elems[i].is_uninit() || a->frozen) return false;
+    copy_to(a->elems[i], v);
+    return true;
+  }
+  return o->cls == C_TYPEDARRAY && v.t == T_NUM && is_index_num(y.n, i) && aot_ta_store(I, static_cast<TypedArrayObj*>(o), i, v.n);
+}
 
 bool StateImpl::run() {
 #if defined(__GNUC__)
@@ -946,12 +1068,11 @@ bool StateImpl::run() {
 #endif
   Frame* const entry = fp;
   run_depth++;
+  deepest = frames_end - 1 - frames > S.max_depth ? frames + S.max_depth : frames_end - 1;
   Frame* f;
   const Ins* pc;
   Value* lsp;
   Value* base;
-  frame_limit = S.max_depth < frames_end - frames ? frames + std::max(S.max_depth, 0) + 1 : frames_end;
-  if (frame_limit > frames_end) frame_limit = frames_end;
   FuncProto* code;
   Value rv;
   Ins left;  // OP_AOT: the instruction its entry was written over
@@ -965,6 +1086,7 @@ bool StateImpl::run() {
   } while (0)
 reload:
   f = fp;
+  if (!realms.empty() && f->fn->realm != realm) enter_realm(f->fn->realm);
   pc = f->pc;
   base = f->base;
   code = f->code;
@@ -1146,14 +1268,10 @@ reload:
       }
       HOT(OP_LOCALS_ELEM) {  // GET_LOCAL; GET_LOCAL; GET_ELEM
         const Value &x = base[in.a], &y = base[pc->a];
-        if (x.t == T_OBJ && y.t == T_NUM && as_obj(x)->cls == C_ARRAY) {
-          const Array* a = static_cast<const Array*>(as_obj(x));
-          std::uint32_t i;
-          if (is_index_num(y.n, i) && i < a->elems.size() && !a->elems[i].is_uninit()) {
-            copy_to(*lsp++, a->elems[i]);
-            pc += 2;
-            HNEXT;
-          }
+        if (elem_to(*lsp, x, y)) {
+          lsp++;
+          pc += 2;
+          HNEXT;
         }
         if (x.is_uninit()) {
           tdz(*HS, code, in.b);
@@ -1209,6 +1327,7 @@ reload:
           goto do_throw;
         }
         copy_to(c->v, lsp[-1]);
+        if (pc->op == OP_POP) pc++, lsp--;
         HNEXT;
       }
       HOT(OP_INIT_CELL) static_cast<Cell*>(base[in.a].p)->v = *--lsp; HNEXT;
@@ -1243,6 +1362,7 @@ reload:
           goto do_throw;
         }
         copy_to(c->v, lsp[-1]);
+        if (pc->op == OP_POP) pc++, lsp--;
         HNEXT;
       }
       HOT(OP_GET_GLOBAL) {
@@ -1353,6 +1473,13 @@ reload:
 
       // ---- properties ----
       HOT(OP_GET_PROP) {
+        if (lsp[-1].t == T_OBJ) {
+          const Prop* p = cached_prop(as_obj(lsp[-1]), as_str(code->consts[in.a]), ip);
+          if (p && !(p->flags & P_ACCESSOR)) {
+            copy_to(lsp[-1], p->v);
+            HNEXT;
+          }
+        }
         Value b = lsp[-1], out, getter;
         if (b.t == T_OBJ && get_named(as_obj(b), as_str(code->consts[in.a]), const_cast<Ins*>(pc - 1), out)) {
           lsp[-1] = out;
@@ -1374,16 +1501,11 @@ reload:
         HNEXT;
       }
       HOT(OP_GET_ELEM) {
-        Value b = lsp[-2], kv = lsp[-1], out, getter;
-        if (b.t == T_OBJ && kv.t == T_NUM && as_obj(b)->cls == C_ARRAY) {
-          Array* a = static_cast<Array*>(as_obj(b));
-          std::uint32_t i;
-          if (is_index_num(kv.n, i) && i < a->elems.size() && !a->elems[i].is_uninit()) {
-            copy_to(lsp[-2], a->elems[i]);
-            lsp--;
-            HNEXT;
-          }
+        if (elem_to(lsp[-2], lsp[-2], lsp[-1])) {
+          lsp--;
+          HNEXT;
         }
+        Value b = lsp[-2], kv = lsp[-1], out, getter;
         if (b.t == T_OBJ && kv.t == T_NUM && as_obj(b)->cls == C_TYPEDARRAY) {
           std::uint32_t i;
           if (is_index_num(kv.n, i)) {
@@ -1449,16 +1571,20 @@ reload:
         HNEXT;
       }
       HOT(OP_SET_ELEM) {
+        if (elem_from(*this, lsp[-3], lsp[-2], lsp[-1])) {
+          if (pc->op == OP_POP) {
+            pc++;
+            lsp -= 3;
+          } else {
+            copy_to(lsp[-3], lsp[-1]);
+            lsp -= 2;
+          }
+          HNEXT;
+        }
         Value b = lsp[-3], kv = lsp[-2], v = lsp[-1], setter;
         if (b.t == T_OBJ && kv.t == T_NUM && as_obj(b)->cls == C_ARRAY) {
           Array* a = static_cast<Array*>(as_obj(b));
           std::uint32_t i;
-          if (is_index_num(kv.n, i) && i < a->elems.size() && !a->elems[i].is_uninit() && !a->frozen) {
-            copy_to(a->elems[i], lsp[-1]);
-            copy_to(lsp[-3], lsp[-1]);
-            lsp -= 2;
-            HNEXT;
-          }
           // a hole, or the element just past the end, of an ordinary array (PLAIN_PROTOS: no setter can be in the way)
           if (is_index_num(kv.n, i) && i <= a->elems.size() && !a->frozen && !a->fixed_len && !a->sparse && a->extensible && !a->is_proxy && a->proto == array_proto && plain_protos()) {
             if (i == a->elems.size()) a->elems.push_back(v);
@@ -1498,6 +1624,15 @@ reload:
         HNEXT;
       }
       HOT(OP_GET_METHOD) {
+        if (lsp[-1].t == T_OBJ) {
+          const Prop* p = cached_prop(as_obj(lsp[-1]), as_str(code->consts[in.a]), ip);
+          if (p && !(p->flags & P_ACCESSOR)) {
+            copy_to(*lsp, lsp[-1]);
+            copy_to(lsp[-1], p->v);
+            lsp++;
+            HNEXT;
+          }
+        }
         Value b = lsp[-1], out;
         Object* from = b.t == T_OBJ ? as_obj(b) : b.t == T_STR ? string_proto : nullptr;
         if (!from || !get_named(from, as_str(code->consts[in.a]), const_cast<Ins*>(pc - 1), out))
@@ -1506,7 +1641,15 @@ reload:
         *lsp++ = b;
         HNEXT;
       }
-      CASE(OP_GET_METHOD_ELEM) {
+      HOT(OP_GET_METHOD_ELEM) {
+        Value m;
+        if (elem_to(m, lsp[-2], lsp[-1])) {
+          copy_to(lsp[-1], lsp[-2]);
+          copy_to(lsp[-2], m);
+          HNEXT;
+        }
+        sp = lsp;
+        f->pc = pc;
         Value b = sp[-2], out;
         if (b.is_nullish()) {
           throw_type("Cannot read properties of %s (reading '%s')", b.t == T_NULL ? "null" : "undefined", inspect(sp[-1], 0).c_str());
@@ -1562,36 +1705,36 @@ reload:
         break;
       }
 
-      CASE(OP_GET_SUPER_ELEM) {
+      CASE(OP_SUPER_BASE) {  // undefined where there is no home object
         Object* home = f->fn->home;
         if (f->thisv.is_uninit()) {
           tdz(*this, code, 0);
           goto do_throw;
         }
+        *sp++ = !home ? Value() : home->proto ? ov(home->proto) : Value::null();
+        break;
+      }
+      CASE(OP_GET_SUPER_ELEM) {  // [base, key]
         Key k;
-        Object* from = home ? home->proto : nullptr;  // found before the key becomes a property key
-        if (home && !from) {
+        Object* from = sp[-2].t == T_OBJ ? as_obj(sp[-2]) : nullptr;
+        if (sp[-2].is_null()) {
           throw_type("Cannot read properties of null");
           goto do_throw;
         }
         CHECK(to_key(sp[-1], k));
         Value out;
         if (from) CHECK(get_from(from, k, f->thisv, out) >= 0);
+        sp--;
         sp[-1] = out;
         break;
       }
       HOT(OP_SET_SUPER)
       CASE(OP_SET_SUPER_ELEM) {
-        // [value] or [key, value]: a setter found from the home object's prototype runs on `this`; else `this` gets the value
-        Object* home = f->fn->home;
-        if (f->thisv.is_uninit()) {
-          tdz(*this, code, 0);
-          goto do_throw;
-        }
+        // [base, value] or [base, key, value]: a setter found from the base runs on `this`; else `this` gets the value
         Key k;
-        Value v = sp[-1];
-        Object* from = home ? home->proto : nullptr;
-        if (home && !from) {
+        Value v = sp[-1], base = sp[in.op == OP_SET_SUPER ? -2 : -3];
+        Object* from = base.t == T_OBJ ? as_obj(base) : nullptr;
+        if (base.is_null()) {
           throw_type("Cannot set properties of null");
           goto do_throw;
         }
@@ -1599,9 +1742,20 @@ reload:
         else CHECK(to_key(sp[-2], k));
         bool done = false;
         for (Object* p = from; p && !done; p = p->proto) {
+          if (p->is_proxy) {  // the rest is its set trap's
+            Value extra[3] = {key_value(k), v, f->thisv}, took;
+            CHECK(px_call(p, "pxSet", extra, 3, took));
+            if (!truthy(took) && code->strict) {
+              throw_type("'set' on proxy: the trap returned a falsish value");
+              goto do_throw;
+            }
+            done = true;
+            break;
+          }
           Value cur;
           std::uint8_t fl = 0;
           int have = get_own(p, k, cur, &fl);
+          CHECK(have >= 0);
           if (!have) continue;
           done = true;
           if (have == 2) {
@@ -1634,10 +1788,8 @@ reload:
             }
           }
         }
-        if (in.op == OP_SET_SUPER_ELEM) {
-          sp[-2] = v;
-          sp--;
-        }
+        sp -= in.op == OP_SET_SUPER ? 1 : 2;
+        sp[-1] = v;
         break;
       }
       CASE(OP_PUSH_NEW_TARGET) *sp++ = f->new_target; break;
@@ -1722,7 +1874,7 @@ reload:
           lsp--;
           HNEXT;
         }
-        lsp[-2] = Value::boolean(strict_equals(lsp[-2], lsp[-1]) == (in.op == OP_SEQ));
+        lsp[-2] = Value::boolean((lsp[-2].t == lsp[-1].t && (lsp[-2].t == T_UNDEF || strict_equals(lsp[-2], lsp[-1]))) == (in.op == OP_SEQ));
         lsp--;
         HNEXT;
       HOT(OP_LT)
@@ -1766,7 +1918,7 @@ reload:
         sp--;
         break;
       }
-      HOT(OP_NOT) lsp[-1] = Value::boolean(!truthy(lsp[-1])); HNEXT;
+      HOT(OP_NOT) lsp[-1] = Value::boolean(!truth(*this, lsp[-1])); HNEXT;
       HOT(OP_NEG)
       HOT(OP_PLUS)
       HOT(OP_INC)
@@ -1838,13 +1990,13 @@ reload:
         HNEXT;
       HOT(OP_JMP_F) {
         Value c = *--lsp;
-        if (!(c.t == T_BOOL ? c.b : truthy(c))) pc = code->code.data() + in.a;
+        if (!truth(*this, c)) pc = code->code.data() + in.a;
         HGC_POLL();
         HNEXT;
       }
       HOT(OP_JMP_T) {
         Value c = *--lsp;
-        if (c.t == T_BOOL ? c.b : truthy(c)) pc = code->code.data() + in.a;
+        if (truth(*this, c)) pc = code->code.data() + in.a;
         HGC_POLL();
         HNEXT;
       }
@@ -1887,11 +2039,11 @@ reload:
         HNEXT;
       }
       HOT(OP_JMP_F_KEEP)
-        if (!truthy(lsp[-1])) pc = code->code.data() + in.a;
+        if (!truth(*this, lsp[-1])) pc = code->code.data() + in.a;
         else lsp--;
         HNEXT;
       HOT(OP_JMP_T_KEEP)
-        if (truthy(lsp[-1])) pc = code->code.data() + in.a;
+        if (truth(*this, lsp[-1])) pc = code->code.data() + in.a;
         else lsp--;
         HNEXT;
       HOT(OP_JMP_NN_KEEP)
@@ -1960,15 +2112,17 @@ reload:
         if (callee.t == T_OBJ && as_obj(callee)->cls == C_FUNCTION) {
           Function* fn = static_cast<Function*>(as_obj(callee));
           FuncProto* p = fn->code;
-          if ((fn->fkind == F_NORMAL || fn->fkind == F_METHOD) && p->plain && (p->strict || argv[-1].t == T_OBJ || argv[-1].is_nullish()) && fp + 1 < frames_end &&
-              fp - frames < S.max_depth && argv + p->nlocals + p->max_stack + 12 <= stack_end) {
+          bool arrow = fn->fkind == F_ARROW;
+          if ((arrow ? fn->bound_args.empty() : fn->fkind == F_NORMAL || fn->fkind == F_METHOD) && p->plain &&
+              fp < deepest && argv + p->need <= stack_end &&
+              (arrow || p->strict || argv[-1].t == T_OBJ || argv[-1].is_nullish())) {
             for (int i = in.a < p->nparams ? in.a : p->nparams; i < p->nlocals; i++) argv[i] = Value();
             Frame* nf = ++fp;
             nf->fn = fn;
             nf->code = p;
             nf->pc = p->code.data();
             nf->base = argv;
-            nf->thisv = p->strict || argv[-1].t == T_OBJ ? argv[-1] : ov(global);
+            nf->thisv = arrow ? fn->bound_this : p->strict || argv[-1].t == T_OBJ ? argv[-1] : ov(global);
             nf->new_target = Value();
             nf->rk = R_NORMAL;
             nf->construct = nf->entry = false;
@@ -2006,15 +2160,19 @@ reload:
         CHECK(do_call(n, R_NORMAL, is_new, is_new ? callee : Value()));
         goto reload;
       }
+      CASE(OP_SUPER_PARENT) {  // what super(...) calls, taken before the arguments; b: in an arrow function or eval of the constructor, which is on top
+        Object* ctor = in.b ? as_obj(*--sp) : f->fn;
+        *sp++ = ctor->proto ? ov(ctor->proto) : Value::null();
+        break;
+      }
       HOT(OP_SUPER_CALL)
       CASE(OP_SUPER_CALL_SPREAD) {
         int n = in.a;
-        Object* ctor = in.b ? as_obj(*--sp) : f->fn;  // b: in an arrow function or eval of the constructor, which is on top
         if (in.op == OP_SUPER_CALL_SPREAD) {
           n = spread_args(*this);
           CHECK(n >= 0);
         }
-        Value parent = ctor->proto ? ov(ctor->proto) : Value();
+        Value parent = sp[-n - 1];
         if (!is_constructor(*this, parent)) {
           throw_type("Super constructor %s of anonymous class is not a constructor", inspect(parent, 1).c_str());
           goto do_throw;
@@ -2023,9 +2181,8 @@ reload:
           stack_overflow(*this);
           goto do_throw;
         }
-        for (int i = 1; i <= n; i++) sp[2 - i] = sp[-i];
-        sp += 2;
-        sp[-n - 2] = parent;
+        for (int i = 1; i <= n; i++) sp[1 - i] = sp[-i];
+        sp++;
         sp[-n - 1] = Value();
         CHECK(do_call(n, R_SUPER, true, f->new_target));
         goto reload;
@@ -2346,10 +2503,10 @@ reload:
         *sp++ = ov(a);
         break;
       }
-      CASE(OP_ARRAY_PUSH)
-        static_cast<Array*>(as_obj(sp[-2]))->elems.push_back(sp[-1]);
-        sp--;
-        break;
+      HOT(OP_ARRAY_PUSH)
+        static_cast<Array*>(as_obj(lsp[-2]))->elems.push_back(lsp[-1]);
+        lsp--;
+        HNEXT;
       CASE(OP_ARRAY_HOLE) static_cast<Array*>(as_obj(sp[-1]))->elems.push_back(Value::uninit()); break;
       CASE(OP_ARRAY_SPREAD)
         if (in.a) {
@@ -2379,7 +2536,18 @@ reload:
         if (!add_known(as_obj(sp[-2]), as_str(code->consts[in.a]), sp[-1])) set_data(as_obj(sp[-2]), as_str(code->consts[in.a]), sp[-1], P_ALL);
         sp--;
         break;
-      CASE(OP_INIT_ELEM) {
+      HOT(OP_INIT_ELEM) {
+        if (lsp[-2].t == T_NUM && !in.b && as_obj(lsp[-3])->cls == C_ARRAY) {
+          Array* a = static_cast<Array*>(as_obj(lsp[-3]));
+          std::uint32_t i;
+          if (is_index_num(lsp[-2].n, i) && i < a->elems.size() && !a->is_proxy && !a->sparse && !a->frozen && a->extensible) {
+            a->elems[i] = lsp[-1];
+            lsp -= 2;
+            HNEXT;
+          }
+        }
+        sp = lsp;
+        f->pc = pc;
         Key k;
         CHECK(to_key(sp[-2], k));
         if (in.b) name_value(*this, sp[-1], k);
@@ -2436,7 +2604,8 @@ reload:
         }
         if (srcv.t == T_OBJ) {
           Values keys;
-          CHECK(own_keys(as_obj(srcv), keys, true, true, true));
+          bool proxy = as_obj(srcv)->is_proxy;  // asked about each property when its turn comes
+          CHECK(own_keys(as_obj(srcv), keys, !proxy, true, true));
           for (Value kv : keys) {
             Key k;
             CHECK(to_key(kv, k));
@@ -2444,6 +2613,12 @@ reload:
             for (Key& e : excluded) skip |= e.is_index == k.is_index && (k.is_index ? e.index == k.index : e.atom == k.atom);
             if (skip) continue;
             Value v;
+            if (proxy) {
+              std::uint8_t fl = 0;
+              int have = get_own(as_obj(srcv), k, v, &fl);
+              CHECK(have >= 0);
+              if (!have || !(fl & P_ENUM)) continue;
+            }
             CHECK(get_prop(srcv, k, v) >= 0);
             CHECK(define_own(target, k, v, P_ALL));
           }
@@ -2511,8 +2686,18 @@ reload:
 
       // ---- classes: private names, fields, static blocks ----
       CASE(OP_NEW_PRIVATE) {
-        Symbol* y = new_symbol(as_str(code->consts[in.a]));
-        y->priv = true;
+        Symbol* y;
+        if (compiling_prelude && next_priv < prelude_privs.size()) {
+          y = prelude_privs[next_priv++];
+        } else {
+          y = new_symbol(as_str(code->consts[in.a]));
+          y->priv = true;
+          if (compiling_prelude) {
+            prelude_privs.push_back(y);
+            perm.push_back(y);
+            next_priv++;
+          }
+        }
         *sp++ = mk(T_SYM, y);
         break;
       }
@@ -2889,6 +3074,14 @@ State::~State() {
   delete[] I->frames;
   delete I;
   cells_trim();
+}
+
+int State::create_realm() { return I->new_realm(); }
+
+int State::enter_realm(int realm) {
+  int was = I->realm;
+  I->enter_realm(realm);
+  return was;
 }
 
 Result State::exec(std::string_view src, std::string_view filename) {

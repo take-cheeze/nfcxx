@@ -231,10 +231,10 @@ FN(reflect_getOwnPropertyDescriptor) {
   StateImpl& I = *S.I;
   Object* o = nullptr;
   TRY(target(I, a, o, "getOwnPropertyDescriptor"));
-  Value f, r;
-  TRY(I.get(ov(I.global), I.intern_ascii("Object"), f));
-  TRY(I.get(f, I.intern_ascii("getOwnPropertyDescriptor"), f));
-  TRY(I.call(f, Value(), a.argv, a.argc, r));
+  Key k;
+  Value r;
+  TRY(I.to_key(a[1], k));
+  TRY(own_descriptor(I, o, k, r));
   return NRes::ret(r);
 }
 
@@ -407,9 +407,16 @@ void init_lib_more(StateImpl& I) {
             {&I.sym_toStringTag, "toStringTag"},     {&I.sym_species, "species"},           {&I.sym_isConcatSpreadable, "isConcatSpreadable"},
             {&I.sym_unscopables, "unscopables"}};
   for (auto& w : wk) I.set_data(symbol, w.name, mk(T_SYM, *w.slot), 0);
+  std::size_t others = 0;
   for (const char* name : {"match", "matchAll", "replace", "search", "split", "dispose", "asyncDispose"}) {
-    Symbol* y = I.new_symbol(I.intern_ascii((std::string("Symbol.") + name).c_str()));
-    I.perm.push_back(y);
+    Symbol* y;
+    if (I.realms.empty()) {
+      y = I.new_symbol(I.intern_ascii((std::string("Symbol.") + name).c_str()));
+      I.perm.push_back(y);
+    } else {
+      y = I.sym_other[others++];
+    }
+    if (I.realms.empty()) I.sym_other.push_back(y);
     I.set_data(symbol, name, mk(T_SYM, y), 0);
   }
   def(symbol, "for", symbol_for, 1);

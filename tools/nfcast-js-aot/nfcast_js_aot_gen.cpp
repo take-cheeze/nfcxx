@@ -167,7 +167,7 @@ struct Lower {
       case OP_EQ: case OP_NE: case OP_SEQ: case OP_SNE: case OP_LT: case OP_LE: case OP_GT: case OP_GE: case OP_NOT: case OP_NEG:
       case OP_PLUS: case OP_BNOT: case OP_TYPEOF: case OP_INC: case OP_DEC: case OP_TONUM: case OP_JMP: case OP_JMP_F: case OP_JMP_T:
       case OP_JMP_F_KEEP: case OP_JMP_T_KEEP: case OP_JMP_NN_KEEP: case OP_OPT_JMP: case OP_CALL: case OP_NEW: case OP_RETURN:
-      case OP_RETURN_UNDEF: case OP_NEW_OBJECT: case OP_NEW_ARRAY: case OP_ARRAY_PUSH: case OP_INIT_PROP: case OP_CLOSURE:
+      case OP_RETURN_UNDEF: case OP_NEW_OBJECT: case OP_NEW_ARRAY: case OP_ARRAY_PUSH: case OP_INIT_PROP: case OP_INIT_ELEM: case OP_CLOSURE:
       case OP_JF_LT: case OP_JF_LE: case OP_JF_GT: case OP_JF_GE: case OP_INC_LOCAL: case OP_INC_CELL: case OP_TO_KEY:
       case OP_PUSH_NEW_TARGET: case OP_FOR_OF_NEXT: case OP_TRY_PUSH: case OP_TRY_POP: return true;
       default: return false;
@@ -892,6 +892,10 @@ struct Lower {
         out("aot_init_prop(I, as_obj(" + use(top(2)) + "), " + name_of(i) + ", " + box(top()) + ");");
         pop();
         break;
+      case OP_INIT_ELEM:
+        out("if (!aot_init_elem(as_obj(" + use(top(3)) + "), " + box(top(2)) + ", " + box(top()) + ")) " + bail());
+        pop(2);
+        break;
       case OP_CLOSURE: push(val(), fmt("ov(I.make_closure(f, %d))", static_cast<int>(i.a))); break;
       case OP_FOR_OF_NEXT:  // a built-in's iterator; any other is the evaluator's to call
         out("{ Value t; bool done; IterObj* it = static_cast<IterObj*>(as_obj(" + use(top()) + ")); if (it->mode == IT_USER) " + bail());
@@ -966,7 +970,7 @@ struct Lower {
       if (x.op == OP_TRY_PUSH) has_try = true;
       if (x.op == OP_GET_CELL || x.op == OP_SET_CELL || x.op == OP_INIT_CELL || x.op == OP_NEW_CELL || x.op == OP_FRESH_CELL || x.op == OP_INC_CELL) in_memory[x.a] = true;
       if (x.op == OP_INIT_SLOT) tdz[x.a] = true;
-      supported_at[i] = supported(x.op);
+      supported_at[i] = supported(x.op) && !(x.op == OP_INIT_ELEM && x.b);  // b: it names a function
       all_ops[op_name(x.op)]++;
       if (!supported_at[i]) left_ops[op_name(x.op)]++;
       int fall = 0, jump = 0;
