@@ -23,7 +23,7 @@ done
 command -v rustc >/dev/null || { echo "run-all: no rustc" >&2; missing=1; }
 [ $missing = 0 ] || exit 1
 
-# The longest first. (run.sh is not here: it is of mrustc's C output, whose driver is gone.)
+# The longest first.
 suites=(
   "run-asm-cache tests/mrustc/run-asm-cache.sh"
   "borrow tests/mrustc-borrow/run.sh"

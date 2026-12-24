@@ -87,6 +87,14 @@ if scripts/mrustc-monomir.sh -O tests/mrustc/masked_sum.rs -o "$tmp/masked_sum" 
 else
   bad masked_sum "optimized slice reduction"
 fi
+# Inline assembly is not translated: the build says so, and the program stops there and prints no wrong result.
+if scripts/mrustc-monomir.sh tests/mrustc/asm.rs -o "$tmp/asm" 2>"$tmp/asm.log" && grep -q 'not translated: asm!' "$tmp/asm.log"; then
+  asm_rc=0
+  asm_out=$( ("$tmp/asm") 2>/dev/null) || asm_rc=$?
+  if [ "$asm_rc" = 134 ] && [ -z "$asm_out" ]; then ok asm; else bad asm "exit $asm_rc, output '$asm_out'"; fi
+else
+  bad asm "the build did not report it: $(tail -2 "$tmp/asm.log" | tr '\n' ' ')"
+fi
 check spinrw tests/mrustc/spinrw.rs $'[Some(3), Some(0), Some(2), Some(0), Some(1), Some(0), None, Some(0)] None 0\n[Some(6), Some(5), Some(7), None, None] 0 0'
 
 if [[ -n ${compiler_pid:-} ]]; then

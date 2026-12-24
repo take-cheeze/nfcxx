@@ -5360,8 +5360,12 @@ lower_one = lambda do |fn|
         stmts << "(unreachable)"
       elsif ln.start_with?("INCOMPLETE")
         stmts << "(unreachable)"
-      else
-        # skip
+      elsif !$borrow
+        # Inline assembly (ASM, ASM2), or a statement this does not know: as an intrinsic that is not translated, the
+        # build says so and the program stops where it is reached. (It was left out without a word: wrong results.)
+        kind = ln[/\A\w+/].to_s
+        ($unknown_intrinsics ||= {})[kind.start_with?("ASM") ? "asm!" : "the statement #{kind}"] = true
+        stmts << "(eval (call void &\"abort\"))"
       end
       # A call moves its arguments after reading them, before its goto. Its result is complete there,
       # and owes the drops of its obligations.

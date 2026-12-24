@@ -1,5 +1,5 @@
-// Inline asm through the pipeline: cproc has no inline asm, so scripts/mrustc-prep.rb outlines each statement into a
-// helper that the host C compiler builds (docs/notes/mrustc-frontend.md, section 2). The forms are portable-atomic's:
+// Inline asm. The monomir route does not translate it: the build says so and the program aborts where it is reached
+// (run-monomir.sh). Translated, it prints "42 0xf2 false true (3, 4) true false 5 6". The forms are portable-atomic's:
 // operands in named registers, operands in registers the compiler picks (with the `x` modifier), a pointer operand,
 // a byte output, and a 16-byte compare-exchange.
 use std::arch::asm;
