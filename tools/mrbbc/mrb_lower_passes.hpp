@@ -33,6 +33,23 @@ std::string const_rebind(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
   return banned.count(name) != 0 ? name : std::string();
 }
 
+// Whether a program has the name, as a symbol or a string.
+bool names_anywhere(const mrb::Irep &irep, const std::string &name) {
+  for (std::size_t i = 0; i < irep.syms.size(); ++i)
+    if (irep.syms[i] == name) return true;
+  for (const auto &p : irep.pool)
+    if (p.kind == mrb::Pool::Kind::Str && p.s == name) return true;
+  return std::any_of(irep.reps.begin(), irep.reps.end(), [&](const mrb::Irep &r) { return names_anywhere(r, name); });
+}
+
+// The lexical scope of an irep as the runtime's constant lookup takes it: its name, then "#" and the bodies (scope_chain).
+std::string const_scope(const Shared &sh, const mrb::Irep &irep) {
+  const auto scope = sh.lexical.find(&irep);
+  if (scope == sh.lexical.end() || scope->second.empty()) return std::string();
+  const auto chain = sh.scope_chain.find(&irep);
+  return chain == sh.scope_chain.end() || chain->second.empty() ? scope->second : scope->second + "#" + chain->second;
+}
+
 void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool home_prog, const mrb::Irep *method) {
   // what each child is: a method body (TDEF), a block body (BLOCK) or a class body (EXEC), and for a block whether its home
   // is not a method (the block is made by the main program, a class body, or a block of one of those)
@@ -524,6 +541,16 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     if (sclass_child.count(static_cast<std::uint32_t>(i)) != 0)
       scope = sclass_const.count(static_cast<std::uint32_t>(i)) != 0 ? sclass_const[static_cast<std::uint32_t>(i)] + "::<<" : own_scope + "::<<";
     sh.lexical[&irep.reps[i]] = scope;
+    if (sh.scope_bodies) {
+      const std::string own_chain = sh.scope_chain[&irep];
+      std::string chain = own_chain;
+      if (!own_scope.empty() && own_chain.empty()) chain.clear();
+      else if (sclass_child.count(static_cast<std::uint32_t>(i)) != 0)
+        chain = own_chain.empty() || own_chain[0] == '^' ? "" : "^" + own_chain.substr(0, own_chain.find(',')) + "," + own_chain;
+      else if (child_name.count(i) != 0)
+        chain = num(static_cast<long long>(sh.scope_chain.size())) + (own_chain.empty() ? "" : "," + own_chain);
+      sh.scope_chain[&irep.reps[i]] = chain;
+    }
     const Kind ck = child_kind[i].first;
     const mrb::Irep *cm = ck == Kind::Method ? &irep.reps[i] : ck == Kind::Block ? own : nullptr;
     if (ck == Kind::Method && sh.pruned.count(&irep.reps[i]) != 0) continue;  // never runs: its blocks are not lowered
@@ -557,7 +584,7 @@ void emit_gem_guard(Ctx &c, const std::string &recv, const std::string &name) {
 // Jumps to the function's unwind exit when pending (a bool) holds; close_unwind_exit places the exit.
 void emit_unwind_exit(Ctx &c, const std::string &pending) {
   c.unwind_exit = true;
-  c.line("(if " + pending + " (then (goto \"unwind_exit\")))");
+  c.line("(if " + pending + " (then (goto " + (c.unwind_to.empty() ? "\"unwind_exit\"" : c.unwind_to) + ")))");
 }
 
 // The end of a body whose checks jump to the unwind exit: there a pending return whose home is this frame is taken into %0
@@ -5366,7 +5393,7 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
           c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst") + "\" " + c.reg(g.args[0]) + " " + cname + "))");
         } else {
           c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst_lex") + "\" " + c.reg(g.args[0]) + " " +
-                 sym_str_arg(sh, scope->second) + " " + cname + "))");
+                 sym_str_arg(sh, const_scope(sh, body)) + " " + cname + "))");
         }
         emit_call_checked(c, "mrbbc_reflect", c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " (const int " + num(which) + ")");
         c.line("(label " + ok + ")");

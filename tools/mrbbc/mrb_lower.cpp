@@ -47,6 +47,7 @@
 #include <functional>
 #include <iterator>
 #include <map>
+#include <numeric>
 #include <memory>
 #include <optional>
 #include <set>
@@ -424,6 +425,10 @@ struct Shared {
   // A body's lexical class scope (cref), as "Outer::Inner" ("" at the top level): a class body's own name, and the scope
   // its methods and blocks are defined in. An unqualified constant reads the scopes innermost first (mrbbc_getconst_lex).
   std::map<const mrb::Irep *, std::string> lexical;
+  // SCOPE_BODY: in a program that names remove_const a class of a scope's name may not be the one the code's body opened. The
+  // chain of an irep is its enclosing class bodies' numbers, innermost first ("^" before one: its singleton class), or empty.
+  bool scope_bodies = false;
+  std::map<const mrb::Irep *, std::string> scope_chain;
   std::vector<std::pair<std::string, std::string>> aliases;  // alias name -> original name (ALIAS)
   std::map<std::string, std::vector<int>> methods_named;  // a name -> the numbers of the method bodies its TDEFs give
   // direct_static_prepare: what could subclass a class, or bind a name other than its one definition
@@ -843,6 +848,8 @@ struct Ctx {
   bool frame_in_gcf = false;  // the stack frame is in the slot "gcf", after the record (root_frame's mrbbc_method_enter_bind4)
   bool open_frame = false;  // the frame is on the stack, and a closure may outlive it (iter_open_frame: mrbbc_gc_leave_open)
   int next;            // the next fresh register number, past the frame's registers (set by the constructor)
+  unsigned super_ext = 0, super_block = 0;  // super_ext_regs: the first of them (0 for none), and the block's slot
+  std::string unwind_to;     // the label a check jumps to in place of it, "" for none (lower_super_core)
   bool unwind_exit = false;  // a check jumps to the function's one unwind exit (emit_unwind_check, close_unwind_exit)
   // a method's bind that root_frame emits with its entry (mrbbc_method_enter_bind): the count register and the shape
   std::string enter_given;
@@ -5785,6 +5792,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   if (g_module_mode) sh.native_names.insert("initialize");  // an earlier or later module's initialize is looked up too
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
+  sh.scope_bodies = !g_module_mode && names_anywhere(module.root, "remove_const");
   collect(sh, module.root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
   hint_const_attr_names(sh);
@@ -5900,6 +5908,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   if (g_module_mode) sh.native_names.insert("initialize");
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
+  sh.scope_bodies = !g_module_mode && names_anywhere(module.root, "remove_const");
   collect(sh, module.root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
   hint_const_attr_names(sh);
@@ -6802,6 +6811,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (g_module_mode) sh.native_names.insert("initialize");  // an earlier or later module's initialize is looked up too
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
+  sh.scope_bodies = !g_module_mode && names_anywhere(root, "remove_const");
   collect(sh, root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
   hint_const_attr_names(sh);

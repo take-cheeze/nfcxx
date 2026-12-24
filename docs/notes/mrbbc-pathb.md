@@ -4201,8 +4201,18 @@ names that stay lookups. Not valid where a read before an `include` or a definit
 ### `remove_const` of a class
 
 The class stays in the registry with `MClass.gone` set, which every lookup by name skips; the classes nested in it become entries
-of its constants, and assigning it to its old name brings it back. A lexical scope is a name (`"Outer::Item"`), so once a new class
-has the name, the old class's methods read a constant from the new class first and from the old one when the new has none.
+of its constants, and assigning it to its old name brings it back. A lexical scope is a name (`"Outer::Item"`), which a new class
+may have taken, so in a program that has the name `remove_const` a scope also names the class bodies it is in (SCOPE_BODY,
+`"Outer::Item#3,1"`): each body records the class it opened (`mrbbc_scope_body`), and a constant is read from those classes. A body
+that runs twice (in a loop) has one record, so its methods read the constants of the class it opened last.
+
+### `super` to a core class's builtin
+
+CORE_SUPER: a `super` in a method of an Array or Hash subclass, or of a module, that finds no program method runs the core class's
+builtin on self. The SUPER has the send of the name lowered in place, with the program's methods left out, for a call without a
+block and one with it, and `mrbbc_super_core` picks one (a splat or a bare `super` picks by its count, up to three). A `define_method`
+body, and a send that is not lowered, take the runtime's builtins by name. A builtin mrbbc does not have (`Array#assoc`) is a
+NotImplementedError, as its plain call is. A String subclass's has its own path (`str_super`).
 
 CORE_CONSTS (on with closed constants, `--no-core-consts` turns it off): the classes and modules of the core layer
 (`Array`, `String`, `Hash`, `Integer`, `Float`, `Symbol`, `Object`, `Kernel`, `Comparable`, `StandardError` and the like)
