@@ -5753,6 +5753,24 @@ void esc_send_hook(Ctx &c, const std::string &id, const std::string &name, unsig
   if (!s.prod_var.empty()) test(s.prod, s.prod_var);
 }
 
+// The hook of a builtin that CORE_FIRST runs on a core value: with small Integers for arguments the site passes no instance,
+// so none is kept. (A closure's call runs code of the program.)
+void esc_core_hook(Ctx &c, const std::string &name, unsigned a, unsigned n) {
+  if (c.esc == nullptr || name == "call") return;
+  const auto it = c.esc->sites.find(c.pc);
+  if (it == c.esc->sites.end() || !it->second.call.guarded || !it->second.tracked || it->second.call.name != name ||
+      it->second.call.a != a || it->second.call.n != n)
+    return;
+  std::string close;
+  for (unsigned i = 1; i <= n; ++i) {
+    const std::string w = load_word(c, c.reg(a + i)), is = c.fresh();
+    c.line("(let " + is + " bool " + word_is_int(c, w) + ")");
+    c.line("(if " + is + " (then");
+    close += "))";
+  }
+  c.line(esc_set(it->second.safe_var, true) + close);
+}
+
 // The new of R[a] with n arguments (no keywords, no splat) when the program has a simple initializer of that arity: the
 // runtime makes (or reuses) the instance and sets its instance variables when the class's initialize is one of them, and
 // the code goes on in an else branch that the caller closes otherwise. A site of the body's plan records that the instance

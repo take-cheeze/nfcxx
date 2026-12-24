@@ -974,6 +974,7 @@ struct Ctx {
 
 // Objects that do not escape: the hooks of a call site (esc_send_hook, after the lookup) and of a new (esc_new_fast).
 void esc_send_hook(Ctx &c, const std::string &id, const std::string &name, unsigned a, unsigned n, int known = -1);
+void esc_core_hook(Ctx &c, const std::string &name, unsigned a, unsigned n);
 bool esc_has_site(const Ctx &c);
 bool esc_new_fast(Ctx &c, unsigned a, unsigned n, unsigned k);
 // Objects kept on the stack: the hook of a call site (stk_send_hook, after the lookup) and the slot of a new (stk_new_rec).

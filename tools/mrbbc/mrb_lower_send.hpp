@@ -310,7 +310,7 @@ std::vector<int> core_first_kinds(const std::string &name, unsigned n) {
   if (n == 0 && name == "clear") return {kGcAry, kGcHash, kGcStr};
   if (n == 1 && name == "include?") return {kGcAry, kGcStr, kGcHash};
   if (n == 1 && name == "key?") return {kGcHash};
-  if (n == 1 && name == "getbyte") return {kGcStr};
+  if ((n == 1 && name == "getbyte") || (n == 2 && name == "setbyte") || (n == 0 && name == "bytesize")) return {kGcStr};
   if (n == 1 && name == "<<") return {0, kGcStr, kGcAry};
   if (n >= 1 && name == "push") return {kGcAry};
   if (name == "call") return {kGcClo};
@@ -452,10 +452,10 @@ void emit_accessor_guarded(Ctx &c, Shared &sh, int m, const std::vector<std::str
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
   // (not at a send whose arguments another rule keeps out of their registers: a literal Array argument left virtual for
-  // the callee, an escape or stack site with arguments. A site that asks a program method for an unboxed Float asks in
+  // the callee, a stack site with arguments. A site that asks a program method for an unboxed Float asks in
   // that method's branch only, so the builtin's arm leaves its value in the register as the lookup's miss does.)
   if (!c.core_first && !c.core_first_rest && mode == SendMode::kDirect && c.typed_pc != in.pc && c.recv_pc != in.pc &&
-      c.vcall == nullptr && (n == 0 || (!esc_has_site(c) && !stk_has_site(c))) && c.spec_name != name &&
+      c.vcall == nullptr && (n == 0 || !stk_has_site(c)) && c.spec_name != name &&
       (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && core_first_send(sh, name, n, k, has_blk)) {
     // the receiver's kind byte: a value of core_first_kinds takes the builtin's arm
     const std::vector<int> kinds = core_first_kinds(name, n);
@@ -480,6 +480,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("))))");
     const bool guard = c.no_recv_guard;
     c.line("(if " + is + " (then");
+    esc_core_hook(c, name, a, n);
     c.core_first = true;
     c.no_recv_guard = true;
     lower_send(c, sh, in, name, a, n, k, has_blk, mode, sfx + "c", closed_blk);

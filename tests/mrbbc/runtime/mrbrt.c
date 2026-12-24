@@ -14791,7 +14791,7 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
 #ifdef MRBBC_USED_SEND0
   BUILTIN_USED(MRBBC_USED_SEND0, "mrbbc_send0", m);
 #endif
-  /* ! and the size of a String or an Array, in a small frame, ahead of the tests of the receivers with send0s of their own
+  /* !, and size and empty? of a String or an Array, in a small frame, ahead of the tests of the receivers with send0s of their own
    * (none of which answers these differently); the rest in send0_full */
   if (m == MRBBC_M_NOT) {
     *dst = bool_value(tag_of(recv) == MRBBC_NIL || tag_of(recv) == MRBBC_FALSE);
@@ -14806,6 +14806,10 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       mv_fstore(dst, int_value(ary_of(recv)->len));
       return;
     }
+  }
+  if (m == MRBBC_M_EMPTY_P && (is_str(recv) || is_ary(recv))) {
+    mv_fstore(dst, bool_value((is_str(recv) ? str_of(recv)->len : ary_of(recv)->len) == 0));
+    return;
   }
   send0_full(dst, recv, m);
 }
@@ -16112,6 +16116,20 @@ void mrbbc_str_scrub_bang(MV *dst, const MV *recv, const MV *replacement, long n
 }
 
 static void str_one_rest(MV *dst, const MV *recv, const MV *arg, int which) __attribute__((noinline));
+/* Array#include?: an element == to the argument (str_one_rest's, ahead of its tests of Set, Module and Hash; not inline, or
+ * mrbbc_str_one would save this loop's registers for a getbyte) */
+static void ary_include(MV *dst, const MV *recv, const MV *arg) __attribute__((noinline));
+static void ary_include(MV *dst, const MV *recv, const MV *arg) {
+  long k;
+  for (k = 0; k < ary_of(recv)->len; k++) {
+    if (value_eq(&ary_of(recv)->items[k], arg)) {
+      mv_fstore(dst, bool_value(1));
+      return;
+    }
+  }
+  mv_fstore(dst, bool_value(0));
+}
+
 void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which) {
   if (which == MRBBC_S_GETBYTE && is_str(recv) && tag_of(arg) == MRBBC_INT) {
     /* getbyte(Integer), a tokenizer's every step: the byte at the index (negative wraps), or nil past the ends (as below);
@@ -16129,15 +16147,7 @@ void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which) {
     return;
   }
   if (which == MRBBC_S_INCLUDE && is_ary(recv)) {
-    /* Array#include?: an element == to the argument (str_one_rest's, ahead of its tests of Set, Module and Hash) */
-    long k;
-    for (k = 0; k < ary_of(recv)->len; k++) {
-      if (value_eq(&ary_of(recv)->items[k], arg)) {
-        mv_fstore(dst, bool_value(1));
-        return;
-      }
-    }
-    mv_fstore(dst, bool_value(0));
+    ary_include(dst, recv, arg);
     return;
   }
   str_one_rest(dst, recv, arg, which);

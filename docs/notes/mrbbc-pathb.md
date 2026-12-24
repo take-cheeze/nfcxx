@@ -4175,8 +4175,8 @@ CORE_FIRST (`--no-core-first` turns it off): a send with an explicit receiver of
 method up before the builtin runs, so one `def size` anywhere made every `x.size` a lookup. Where no definition of the
 name can be on a core value's chain, the lowered code tests the receiver's kind byte first: an Array, String, Hash or
 closure takes the arm lowered as if the program defined no such method (the builtin, inline where it has an inline
-form), and any other receiver the lookup as before. The names are `size`, `length`, `empty?`, `first`, `last`, `clear` (no
-argument), `include?`, `key?`, `getbyte`, `<<` (one; a small Integer of `<<` too), `push` and `call`, without a block,
+form), and any other receiver the lookup as before. The names are `size`, `length`, `empty?`, `first`, `last`, `clear`,
+`bytesize` (no argument), `include?`, `key?`, `getbyte`, `<<` (one; a small Integer of `<<` too), `setbyte` (two), `push` and `call`, without a block,
 keywords or a splat; each tests only the kinds that have the method. Every definition of the name
 must be an instance method of a program class whose chain is known and has no core class but Object, a method of a module
 while the program never calls `include`, a member of a `Struct.new` class, or a `def self.name` of a class body. A native
@@ -4184,8 +4184,8 @@ of the name refuses unless `--no-core-natives` is given (with `--sym-names`), wh
 names is on a core value's class; the runtime raises when one is registered. A top-level def is Object's and refuses, as
 do an alias of the name, a native of it, a run-time definition, another object's singleton method, and a program that
 `direct_static_prepare` disables (prepend, extend, refinements, eval, method removal). The rule stays off a send whose
-arguments another rule keeps out of their registers (a literal Array left virtual for the callee, an escape or stack
-site with arguments). `tests/mrbbc/lower/core_first.rb` has the static path and
+arguments another rule keeps out of their registers (a literal Array left virtual for the callee, a stack site with
+arguments). `tests/mrbbc/lower/core_first.rb` has the static path and
 `core_first_shadow.rb` a subclass of Array, a reopened String, a module included in Hash and a top-level def.
 
 An Array with an Integer index is read and written inline at GETIDX and SETIDX also in a program that defines `[]` or `[]=`,
