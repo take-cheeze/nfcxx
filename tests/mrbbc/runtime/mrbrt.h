@@ -469,6 +469,7 @@ void mrbbc_call_block(MV *ret, const MV *blk, MV *argv, long argc);
 /* Borrow argv for the lifetime of mrbbc_run. ARGV is made lazily and remains a GC root. */
 void mrbbc_set_args(int argc, char **argv);
 void mrbbc_getglobal(MV *dst, const char *name);
+void mrbbc_getglobal_plain(MV *dst, const char *name);
 /* argv[0].name(argv[1..argc]) for the host's objects: the standard streams' write, print, puts, << and flush (through
  * stdio, or libuv with MRBBC_LIBUV=1), and the optional hosted adapter's File, Dir and IO calls and $stdin.read
  * (MRBBC_LIBUV=1; without it they raise NotImplementedError, never silently use libc file I/O). */
@@ -939,6 +940,7 @@ void mrbbc_setconst_i(const MV *target, int name, const MV *val);
 void mrbbc_setmcnst_i(const MV *target, int name, const MV *val);
 void mrbbc_def_in_mode_i(const MV *cls, int name, int id, long min, long max, int flags, const MV *mode);
 void mrbbc_getglobal_i(MV *dst, int name);
+void mrbbc_getglobal_plain_i(MV *dst, int name);
 /* Intern an owned copy of a String name; NUL-bearing names are explicitly refused. */
 void mrbbc_intern(MV *dst, const MV *string);
 
@@ -1002,6 +1004,22 @@ void *mrbbc_sret_take(void);
 /* the program method an operator of an object calls (-1: mrbbc_binop's path), with a 48-byte cell of the site */
 int mrbbc_find_op(const MV *recv, const char *name, void *cell);
 void mrbbc_vals_aref(MV *dst, const MV *src, long n, const MV *idx);
+/* `[src[0], ..., src[n-1]].include?(arg)` of a literal array that is not made (the lowering's ary_fuse): Array#include?'s
+ * loop on the registers. dst may be one of the sources. */
+void mrbbc_vals_include(MV *dst, const MV *src, long n, const MV *arg);
+/* the same for a literal array of n String literals, none of which is made: tab holds each one as its length (4 bytes, low
+ * byte first) and its bytes, one after the other */
+void mrbbc_strs_include(MV *dst, const MV *arg, const char *tab, long n);
+/* A literal array that is only the right operand of an operator or the argument of a lookup, and is not made (the lowering's
+ * ARY_OPERAND): its n items are at src, or String literals in a packed table (tab, as mrbbc_strs_include's). Each answers for
+ * the receivers whose method is the core's: the answer goes to *a, the receiver's register, and 1 or 0 is returned (for ==
+ * and !=, the answer itself). -1: another receiver; nothing was done, and the caller makes the array and goes on as usual. */
+int mrbbc_vals_eq(MV *a, const MV *src, long n, int neg);
+int mrbbc_strs_eq(MV *a, const char *tab, long n, int neg);
+int mrbbc_vals_key_aref(MV *a, const MV *src, long n);
+int mrbbc_vals_key_p(MV *a, const MV *src, long n, int include);
+/* dst = the array of the n String literals of a packed table, frozen Strings when frozen */
+void mrbbc_strs_ary(MV *dst, const char *tab, long n, int frozen);
 void mrbbc_aref_spread(MV *r, long n);
 void mrbbc_vargs_ask(long pos, const MV *items, long n);
 long mrbbc_vargs_take(void);

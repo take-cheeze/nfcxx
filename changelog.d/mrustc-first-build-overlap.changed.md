@@ -1,0 +1,1 @@
+A first build on the Rust route with a new cache directory runs the frontend beside the first cache lookup, which digests the toolchain and cannot hit, and starts the background run that fills the function caches after the link. `tests/mrustc/speed.rs -O`: a median of 380 ms where it took 430.

@@ -81,7 +81,7 @@ module MonomirLoops
     base = body.scan(/^\t(\d+): \{$/).flatten.map(&:to_i).max + 1
     next_var = body.scan(/^\tlet var(\d+):/).flatten.map(&:to_i).max + 1
     names = {"arg0" => thin, "arg1" => tuple}
-    code.scan(/^\tlet (var\d+):/) do |v,|
+    code.scan(/^\tlet (var\d+):/).flatten.each do |v|   # (not `|v,|`: mruby's compiler, which mrbbc builds with, reads that as |v|)
       names[v] = "var#{next_var}"
       next_var += 1
     end

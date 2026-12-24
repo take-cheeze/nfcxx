@@ -24,9 +24,10 @@ static bool stack_overflow(StateImpl& I) { return I.throw_error("RangeError", "M
 
 bool StateImpl::call(Value fn, Value thisv, const Value* args, int n, Value& out) {
   ensure_stack();
+  CEntry entry(*this);
   has_exc = false;
   if (!is_callable(fn)) return throw_type("%s is not a function", inspect(fn, 1).c_str());
-  if (sp + n + 10 > stack_end) return stack_overflow(*this);
+  if (sp + n + 10 > stack_end || c_stack_low()) return stack_overflow(*this);
   Value* save = sp;
   *sp++ = fn;
   *sp++ = thisv;
@@ -50,8 +51,9 @@ bool StateImpl::call(Value fn, Value thisv, const Value* args, int n, Value& out
 
 bool StateImpl::construct(Value fn, const Value* args, int n, Value& out, Value new_target) {
   ensure_stack();
+  CEntry entry(*this);
   if (!is_callable(fn)) return throw_type("%s is not a constructor", inspect(fn, 1).c_str());
-  if (sp + n + 10 > stack_end) return stack_overflow(*this);
+  if (sp + n + 10 > stack_end || c_stack_low()) return stack_overflow(*this);
   Value* save = sp;
   *sp++ = fn;
   *sp++ = Value();
@@ -162,6 +164,7 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
   }
   if (fn->fkind == F_NATIVE) {
     if (construct && !fn->ctor) return throw_type("%s is not a constructor", fn->name && !fn->name->s.empty() ? utf16_to_utf8(fn->name->s).c_str() : "function");
+    if (c_stack_low()) return stack_overflow(*this);  // natives calling natives (a nested array's join) recurse on the C stack
     CallArgs a;
     a.this_val = construct ? Value() : argv[-1];
     a.argv = argv;
@@ -383,7 +386,8 @@ bool StateImpl::resume_gen(GenObj* g, int mode, Value v, RetKind rk, int aux) {
 
 bool StateImpl::resume_nested(GenObj* g, int mode, Value v, Value& out) {
   ensure_stack();
-  if (run_depth > 180) return throw_error("RangeError", "Maximum call stack size exceeded");
+  CEntry entry(*this);
+  if (run_depth > 180 || c_stack_low()) return throw_error("RangeError", "Maximum call stack size exceeded");
   Value* save = sp;
   Frame* before = fp;
   bool ok = resume_gen(g, mode, v, R_NORMAL, 0);
@@ -515,40 +519,6 @@ bool StateImpl::instance_of(Value v, Value ctor, bool& out, bool ordinary) {
 }
 
 namespace {
-
-// FAST_GET: a named property read off ordinary objects without the general lookup. 1 found (OUT), 0 absent along the
-// whole chain, -1 when something on the way needs the general path (a proxy, an accessor, a lazily made property).
-inline int fast_get(StateImpl& I, Object* o, GcObj* atom, Value& out) {
-  if (atom == I.a_length) {
-    if (o->cls != C_ARRAY) return -1;
-    out = Value::number(static_cast<double>(static_cast<Array*>(o)->elems.size()));
-    return 1;
-  }
-  for (; o; o = o->proto) {
-    if (o->is_proxy) return -1;
-    // a function's length, name, prototype, caller and arguments are made when first asked for (materialize):
-    // nothing else is missing from its list
-    if (o->cls == C_FUNCTION && !static_cast<Function*>(o)->materialized &&
-        (atom == I.a_length || atom == I.a_name || atom == I.a_prototype || atom == I.a_caller || atom == I.a_arguments))
-      return -1;
-    Prop* found = nullptr;
-    if (o->props.size() > 8) {
-      found = I.find_own(o, atom);
-    } else {
-      for (Prop& p : o->props)
-        if (p.key == atom) {
-          found = &p;
-          break;
-        }
-    }
-    if (found) {
-      if (found->flags & P_ACCESSOR) return -1;
-      out = found->v;
-      return 1;
-    }
-  }
-  return 0;
-}
 
 // The slow paths of the operators: operands at sp[-2] and sp[-1], the result replaces them.
 bool add_slow(StateImpl& I) {
@@ -794,6 +764,73 @@ reload:
         base[in.a] = sp[-1];
         break;
       case OP_INIT_LOCAL: base[in.a] = *--sp; break;
+
+      // ---- fused pairs: `pc++` skips the second instruction, whose work is done ----
+      case OP_PUT_LOCAL:  // SET_LOCAL; POP
+        if (base[in.a].is_uninit()) {
+          tdz(*this, code, in.b);
+          goto do_throw;
+        }
+        base[in.a] = *--sp;
+        pc++;
+        break;
+      case OP_GET_LOCAL2: {  // GET_LOCAL (the low half of a); GET_LOCAL (the high half)
+        const Value& x = base[in.a & 0xffff];
+        const Value& y = base[in.a >> 16];
+        if (x.is_uninit()) {
+          tdz(*this, code, in.b);
+          goto do_throw;
+        }
+        *sp++ = x;
+        if (!y.is_uninit()) {  // an uninitialized one is the second instruction's to report
+          *sp++ = y;
+          pc++;
+        }
+        break;
+      }
+      case OP_LOCAL_PROP:    // GET_LOCAL; GET_PROP
+      case OP_LOCAL_METHOD:  // GET_LOCAL; GET_METHOD
+      case OP_THIS_PROP: {   // PUSH_THIS; GET_PROP
+        // An object whose property a look settles (get_named, with the second instruction's cache). Anything else, an
+        // uninitialized binding too, is not an object: then this is the first instruction alone.
+        const Value& b = in.op == OP_THIS_PROP ? f->thisv : base[in.a];
+        Value out;
+        if (b.t == T_OBJ && get_named(as_obj(b), as_str(code->consts[pc->a]), const_cast<Ins*>(pc), out)) {
+          *sp++ = out;
+          if (in.op == OP_LOCAL_METHOD) *sp++ = b;
+          pc++;
+          break;
+        }
+        if (b.is_uninit()) {
+          if (in.op == OP_THIS_PROP) throw_error("ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor");
+          else tdz(*this, code, in.b);
+          goto do_throw;
+        }
+        *sp++ = b;
+        break;
+      }
+#define NFCAST_JS_INT_OP(OP, EXPR)                                                \
+  case OP: /* PUSH_INT; the operator */                                          \
+    if (sp[-1].t == T_NUM) {                                                      \
+      double x = sp[-1].n;                                                        \
+      (void)x;                                                                    \
+      sp[-1] = EXPR;                                                              \
+      pc++;                                                                       \
+    } else {                                                                      \
+      *sp++ = Value::number(in.a);                                                \
+    }                                                                             \
+    break;
+      NFCAST_JS_INT_OP(OP_ADD_INT, Value::number(x + in.a))
+      NFCAST_JS_INT_OP(OP_SUB_INT, Value::number(x - in.a))
+      NFCAST_JS_INT_OP(OP_BAND_INT, Value::number(num_to_int32(x) & in.a))
+      NFCAST_JS_INT_OP(OP_BOR_INT, Value::number(num_to_int32(x) | in.a))
+      NFCAST_JS_INT_OP(OP_BXOR_INT, Value::number(num_to_int32(x) ^ in.a))
+      NFCAST_JS_INT_OP(OP_SHL_INT, Value::number(static_cast<std::int32_t>(static_cast<std::uint32_t>(num_to_int32(x)) << (in.a & 31))))
+      NFCAST_JS_INT_OP(OP_SHR_INT, Value::number(num_to_int32(x) >> (in.a & 31)))
+      NFCAST_JS_INT_OP(OP_USHR_INT, Value::number(static_cast<std::uint32_t>(num_to_int32(x)) >> (in.a & 31)))
+      NFCAST_JS_INT_OP(OP_LT_INT, Value::boolean(x < in.a))
+      NFCAST_JS_INT_OP(OP_SEQ_INT, Value::boolean(x == in.a))
+#undef NFCAST_JS_INT_OP
       case OP_GET_CELL: {
         Value v = static_cast<Cell*>(base[in.a].p)->v;
         if (v.is_uninit()) {
@@ -903,13 +940,11 @@ reload:
       // ---- properties ----
       case OP_GET_PROP: {
         Value b = sp[-1], out, getter;
-        if (b.t == T_OBJ) {
-          int fast = fast_get(*this, as_obj(b), code->consts[in.a].p, out);
-          if (fast >= 0) {
-            sp[-1] = fast ? out : Value();
-            break;
-          }
-        } else if (b.t == T_STR && code->consts[in.a].p == a_length) {
+        if (b.t == T_OBJ && get_named(as_obj(b), as_str(code->consts[in.a]), const_cast<Ins*>(pc - 1), out)) {
+          sp[-1] = out;
+          break;
+        }
+        if (b.t == T_STR && code->consts[in.a].p == a_length) {
           sp[-1] = Value::number(static_cast<double>(as_str(b)->s.size()));
           break;
         }
@@ -964,20 +999,10 @@ reload:
       }
       case OP_SET_PROP: {
         Value b = sp[-2], v = sp[-1], setter;
-        if (b.t == T_OBJ && as_obj(b)->cls == C_OBJECT && !as_obj(b)->is_proxy && as_obj(b)->props.size() <= 8) {
-          // an ordinary object's own writable data property: stored in place
-          Prop* own = nullptr;
-          for (Prop& p : as_obj(b)->props)
-            if (p.key == code->consts[in.a].p) {
-              own = &p;
-              break;
-            }
-          if (own && (own->flags & (P_ACCESSOR | P_WRITABLE)) == P_WRITABLE) {
-            own->v = v;
-            sp[-2] = v;
-            sp--;
-            break;
-          }
+        if (b.t == T_OBJ && set_named(as_obj(b), as_str(code->consts[in.a]), const_cast<Ins*>(pc - 1), v)) {
+          sp[-2] = v;
+          sp--;
+          break;
         }
         strict_put = code->strict;
         int r = put_prop(b, key_atom(as_str(code->consts[in.a])), v, &setter);
@@ -1013,6 +1038,15 @@ reload:
             break;
           }
         }
+        if (b.t == T_OBJ && kv.t == T_NUM && v.t == T_NUM && as_obj(b)->cls == C_TYPEDARRAY) {
+          std::uint32_t i;
+          if (is_index_num(kv.n, i)) {  // a number converts without running JavaScript; past the end nothing is stored
+            CHECK(ta_put_index(*this, as_obj(b), i, v));
+            sp[-3] = v;
+            sp -= 2;
+            break;
+          }
+        }
         if (b.is_nullish()) {
           throw_type("Cannot set properties of %s (setting '%s')", b.t == T_NULL ? "null" : "undefined", inspect(kv, 0).c_str());
           goto do_throw;
@@ -1035,13 +1069,8 @@ reload:
       }
       case OP_GET_METHOD: {
         Value b = sp[-1], out;
-        int fast = b.t == T_OBJ ? fast_get(*this, as_obj(b), code->consts[in.a].p, out) : -1;
-        if (fast >= 0) {
-          sp[-1] = fast ? out : Value();
-          *sp++ = b;
-          break;
-        }
-        CHECK(get_prop(b, key_atom(as_str(code->consts[in.a])), out) >= 0);
+        if (b.t != T_OBJ || !get_named(as_obj(b), as_str(code->consts[in.a]), const_cast<Ins*>(pc - 1), out))
+          CHECK(get_prop(b, key_atom(as_str(code->consts[in.a])), out) >= 0);
         sp[-1] = out;
         *sp++ = b;
         break;
@@ -1214,37 +1243,30 @@ reload:
         }
         break;
       case OP_POW: CHECK(arith(*this, in.op)); break;
-      case OP_BAND:
-      case OP_BOR:
-      case OP_BXOR:
-      case OP_SHL:
-      case OP_SHR:
-      case OP_USHR: {
-        // two numbers that are int32 already: no conversion to go through
-        if (sp[-2].t == T_NUM && sp[-1].t == T_NUM) {
-          double xd = sp[-2].n, yd = sp[-1].n;
-          bool fits = xd >= -2147483648.0 && xd <= 2147483647.0 && yd >= -2147483648.0 && yd <= 2147483647.0;
-          std::int32_t x = fits ? static_cast<std::int32_t>(xd) : 0, y = fits ? static_cast<std::int32_t>(yd) : 0;
-          if (fits && x == xd && y == yd) {
-            double r;
-            switch (in.op) {
-              case OP_BAND: r = x & y; break;
-              case OP_BOR: r = x | y; break;
-              case OP_BXOR: r = x ^ y; break;
-              case OP_SHL: r = static_cast<std::int32_t>(static_cast<std::uint32_t>(x) << (y & 31)); break;
-              case OP_SHR: r = x >> (y & 31); break;
-              default: r = static_cast<std::uint32_t>(x) >> (y & 31);
-            }
-            sp[-2].n = r;
-            sp--;
-            break;
-          }
-        }
-        CHECK(bitop(*this, in.op));
-        break;
-      }
+#define NFCAST_JS_BITOP(OP, EXPR)                             \
+  case OP:                                                    \
+    if (sp[-2].t == T_NUM && sp[-1].t == T_NUM) {             \
+      std::int32_t x = num_to_int32(sp[-2].n), y = num_to_int32(sp[-1].n); \
+      sp[-2].n = EXPR;                                        \
+      sp--;                                                   \
+    } else {                                                  \
+      CHECK(bitop(*this, in.op));                             \
+    }                                                         \
+    break;
+      NFCAST_JS_BITOP(OP_BAND, x & y)
+      NFCAST_JS_BITOP(OP_BOR, x | y)
+      NFCAST_JS_BITOP(OP_BXOR, x ^ y)
+      NFCAST_JS_BITOP(OP_SHL, static_cast<std::int32_t>(static_cast<std::uint32_t>(x) << (y & 31)))
+      NFCAST_JS_BITOP(OP_SHR, x >> (y & 31))
+      NFCAST_JS_BITOP(OP_USHR, static_cast<std::uint32_t>(x) >> (y & 31))
+#undef NFCAST_JS_BITOP
       case OP_EQ:
       case OP_NE: {
+        if (sp[-2].t == T_NUM && sp[-1].t == T_NUM) {
+          sp[-2] = Value::boolean((sp[-2].n == sp[-1].n) == (in.op == OP_EQ));
+          sp--;
+          break;
+        }
         bool r;
         CHECK(loose_equals(sp[-2], sp[-1], r));
         sp[-2] = Value::boolean(r == (in.op == OP_EQ));
@@ -1253,6 +1275,11 @@ reload:
       }
       case OP_SEQ:
       case OP_SNE:
+        if (sp[-2].t == T_NUM && sp[-1].t == T_NUM) {
+          sp[-2] = Value::boolean((sp[-2].n == sp[-1].n) == (in.op == OP_SEQ));
+          sp--;
+          break;
+        }
         sp[-2] = Value::boolean(strict_equals(sp[-2], sp[-1]) == (in.op == OP_SEQ));
         sp--;
         break;
@@ -1322,6 +1349,10 @@ reload:
         break;
       }
       case OP_BNOT: {
+        if (sp[-1].t == T_NUM) {
+          sp[-1].n = ~num_to_int32(sp[-1].n);
+          break;
+        }
         std::int32_t i;
         Value nv;
         CHECK(to_numeric(sp[-1], nv));
@@ -2255,6 +2286,7 @@ State::~State() {
 
 Result State::exec(std::string_view src, std::string_view filename) {
   I->ensure_stack();
+  StateImpl::CEntry entry(*I);
   I->has_exc = false;
   FuncProto* p = I->compile(src, filename);
   if (!p) return I->error_result();

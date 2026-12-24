@@ -1,0 +1,1 @@
+- OpenMP on Path B: `declare variant` on templates and members of class templates, `begin declare variant`, and the `allocate` directive with an allocator of the program's for local variables.

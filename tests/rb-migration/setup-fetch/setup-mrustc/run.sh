@@ -11,7 +11,7 @@ setup() {
   cat > "$SB/hooks/git" <<'H'
 #!/bin/bash
 case "$*" in
-  write-tree) echo 3950e88424d246b9dd5d2050e842d85410398416 ;;
+  write-tree) echo 7337bd8685ef89ab602507a5f2e3569f708bed13 ;;
   *" commit-tree "*) echo fake-commit ;;
   checkout*) [ -z "$FAKE_CHECKOUT_FAIL" ] || exit 128 ;;
   clone*) mkdir -p "${@: -1}/.git" ;;
@@ -35,7 +35,7 @@ setup_built() {                        # the compiler and the library are built:
   printf '#!/bin/sh\n' > "$SB/repo/build/mrustc/src/bin/mrustc"
   chmod +x "$SB/repo/build/mrustc/src/bin/mrustc"
   : > "$SB/repo/build/mrustc/src/output-1.90.0/libstd.rlib.o"
-  echo 3950e88424d246b9dd5d2050e842d85410398416 > "$SB/repo/build/mrustc/built-tree"
+  echo 7337bd8685ef89ab602507a5f2e3569f708bed13 > "$SB/repo/build/mrustc/built-tree"
 }
 setup_stale() {
   setup_built_with_checkout

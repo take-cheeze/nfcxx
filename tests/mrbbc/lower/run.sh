@@ -813,6 +813,67 @@ if [ "$VALUE" != 16 ]; then
   done
 fi
 
+# ARY_INCLUDE: a literal array that is only asked include? is not made: its items are compared in place (mrbbc_vals_include),
+# and a list of String literals is a packed table (mrbbc_strs_include) whose STRINGs make nothing. A program that gives
+# Array an include? (a def in Array, in a module, at the top level or on a singleton, an alias, define_method) and --module
+# keep the array and the call; a def in another class of the program does not (ary_include_*.rb run such programs).
+printf 'def f(x) = %%w[a bb].include?(x)\ndef g(a, x) = [a, :b].include?(x.to_s)\nf("a") && g(1, 2)\n' > "$work/aryinc.rb"
+{ printf 'class Bag\n  def include?(x) = (@x = x)\nend\n'; cat "$work/aryinc.rb"; } > "$work/aryinc_other.rb"
+{ printf 'class Array\n  def include?(x) = true\nend\n'; cat "$work/aryinc.rb"; } > "$work/aryinc_own.rb"
+{ printf 'module Enumerable\n  def include?(x) = true\nend\n'; cat "$work/aryinc.rb"; } > "$work/aryinc_mod.rb"
+{ printf 'def include?(x) = true\n'; cat "$work/aryinc.rb"; } > "$work/aryinc_top.rb"
+{ printf 'class Bag\n  def self.include?(x) = true\nend\n'; cat "$work/aryinc.rb"; } > "$work/aryinc_single.rb"
+{ printf 'class Array\n  def has(x) = true\n  alias include? has\nend\n'; cat "$work/aryinc.rb"; } > "$work/aryinc_alias.rb"
+{ printf 'class Array\n  define_method(:include?) { |x| true }\nend\n'; cat "$work/aryinc.rb"; } > "$work/aryinc_dm.rb"
+aryinc_ir() {  # NAME [flags]: the IR of an aryinc program
+  local name=$1
+  shift
+  "$MRBC" -o "$work/$name.rite" "$work/$name.rb" > /dev/null 2>&1 &&
+    "$work/lower" --value="$VALUE" --pointer="$POINTER" "$@" "$work/$name.rite" 2> /dev/null
+}
+for name in aryinc aryinc_other; do
+  if ! aryinc_ir $name > "$work/aryinc.ir" || [ "$(grep -c '&"mrbbc_strs_include" ' "$work/aryinc.ir")" != 1 ] ||
+    [ "$(grep -c '&"mrbbc_vals_include" ' "$work/aryinc.ir")" != 1 ] || grep -q '&"mrbbc_ary_lit" .* (const long 2)' "$work/aryinc.ir" ||
+    grep -q '&"mrbbc_str_new" .* (const long 2)' "$work/aryinc.ir"; then
+    echo "FAIL array include: $name still makes the array or its Strings"
+    fail=1
+  fi
+done
+for form in aryinc_own aryinc_mod aryinc_top aryinc_single aryinc_alias aryinc_dm "aryinc --module=100,100"; do
+  # shellcheck disable=SC2086
+  if ! aryinc_ir $form > "$work/aryinc.ir" || grep -q '&"mrbbc_\(strs\|vals\)_include" ' "$work/aryinc.ir" ||
+    [ "$(grep -c '&"mrbbc_ary_lit" .* (const long 2)' "$work/aryinc.ir")" != 2 ]; then
+    echo "FAIL array include: $form does not make the array"
+    fail=1
+  fi
+done
+
+# ARY_OPERAND: a literal array that is only the right operand of == or !=, the index of a [], or the argument of key? or
+# include? is tried where its items are (mrbbc_vals_eq, mrbbc_strs_eq, mrbbc_vals_key_aref, mrbbc_vals_key_p) and is made only
+# after a try that does not answer: each literal has one try. A program that gives a core class the name (a def, define_method,
+# an alias, a module's or a singleton's def) and --module keep the array of that name alone; a def in the program's own class
+# does not (ary_operand*.rb run such programs).
+printf 'def e(x, a) = x == [a, 1]\ndef s(x) = x == %%w[a b]\ndef n(x, a) = x != [a, 1]\ndef g(h, a) = h[[a, 1]]\ndef k(h, a) = h.key?([a, 1])\ndef i(h, a) = h.include?([a, 1])\ne(1, 2) && s(1) && n(1, 2) && g({}, 1) && k({}, 1) && i({}, 1)\n' > "$work/aryopnd.rb"
+{ printf 'class Bag\n  def ==(o) = true\n  def !=(o) = o\n  def [](k) = k\n  def key?(k) = k\n  def include?(k) = k\nend\n'; cat "$work/aryopnd.rb"; } > "$work/aryopnd_other.rb"
+{ printf 'class Array\n  def ==(o) = true\nend\n'; cat "$work/aryopnd.rb"; } > "$work/aryopnd_eq.rb"
+{ printf 'class Hash\n  def [](k) = k\nend\n'; cat "$work/aryopnd.rb"; } > "$work/aryopnd_aref.rb"
+{ printf 'class Hash\n  define_method(:key?) { |k| k }\nend\n'; cat "$work/aryopnd.rb"; } > "$work/aryopnd_dm.rb"
+{ printf 'class Hash\n  def has(k) = k\n  alias include? has\nend\n'; cat "$work/aryopnd.rb"; } > "$work/aryopnd_alias.rb"
+{ printf 'module Lookup\n  def key?(k) = k\nend\n'; cat "$work/aryopnd.rb"; } > "$work/aryopnd_mod.rb"
+{ printf 'class Bag\n  def self.include?(k) = k\nend\n'; cat "$work/aryopnd.rb"; } > "$work/aryopnd_single.rb"
+aryopnd_counts() {  # the tries of ==/!= of values, == of Strings, [], key?/include? in an IR
+  local f
+  for f in mrbbc_vals_eq mrbbc_strs_eq mrbbc_vals_key_aref mrbbc_vals_key_p; do grep -c "&\"$f\" " "$work/aryopnd.ir"; done | tr '\n' ' '
+}
+for form in "aryopnd:2 1 1 2 " "aryopnd_other:2 1 1 2 " "aryopnd_eq:0 0 1 2 " "aryopnd_aref:2 1 0 2 " "aryopnd_dm:2 1 1 1 " \
+  "aryopnd_alias:2 1 1 1 " "aryopnd_mod:2 1 1 1 " "aryopnd_single:2 1 1 1 " "aryopnd --module=100,100:0 0 0 0 "; do
+  # shellcheck disable=SC2086
+  if ! aryinc_ir ${form%%:*} > "$work/aryopnd.ir" || [ "$(aryopnd_counts)" != "${form#*:}" ]; then
+    echo "FAIL array operand: ${form%%:*} tries [$(aryopnd_counts)], expected [${form#*:}]"
+    fail=1
+  fi
+done
+
 # --prune-uncalled leaves out the functions of the pruned bodies and their blocks (prune_uncalled: the 8 bodies and the
 # blocks of unused_helper and top_dead); --prune-uncalled=strict prunes nothing where a send's name is computed.
 # shellcheck disable=SC2086

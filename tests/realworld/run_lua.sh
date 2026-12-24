@@ -38,5 +38,18 @@ for b in $backends; do
     echo "FAIL $b lua: built, print ok, test script rc=$rc output='$got'"; fail=1; continue
   fi
   echo "ok   $b lua: built and ran (print(1+1), string/table/pcall script)"
+  [ "$b" = pathb ] || continue
+  # the 33 units as one link-time module, and thin (docs/notes/pathb-lto.md)
+  objs=(); for f in "${srcs[@]}"; do objs+=("$tmp/$(basename "$f" .c).o"); done
+  if ! printf '%s\n' "${srcs[@]}" | NFCXX_BACKEND=$b NFCC=$root/nfcc OUT=$tmp xargs -P"$(nproc)" -I{} sh -c '"$NFCC" -O2 -flto -fno-fat-lto-objects -c {} -o "$OUT/$(basename {} .c).o"' 2>"$tmp/err"; then
+    echo "FAIL $b lua -flto: compile: $(grep -m1 error "$tmp/err")"; fail=1; continue
+  fi
+  for m in -flto -flto=thin; do
+    out=$(NFCXX_BACKEND=$b NFCXX_LTO_VERBOSE=1 "$root/nfcc" $m "${objs[@]}" -lm -o "$tmp/lua$m" 2>&1); rc=$?
+    n=$(grep -c ': merged$\|: compiled with its imports$' <<<"$out")
+    got=$("$tmp/lua$m" "$root/tests/realworld/lua_test.lua" 2>&1)
+    if [ $rc -eq 0 ] && [ "$n" = ${#objs[@]} ] && [[ $got == $'lua-ok\t27\t6765\tLua 5.4' ]]; then echo "ok   $b lua $m ($n units)"
+    else echo "FAIL $b lua $m: rc=$rc, $n of ${#objs[@]} units, output='$got'"; fail=1; fi
+  done
 done
 exit $fail

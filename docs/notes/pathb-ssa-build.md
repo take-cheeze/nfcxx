@@ -156,6 +156,23 @@ converter's or optimizer's state). In a small module it is the e-graph's saturat
 interval and known-bits steps). pathb-ssa.rb, pathb-egraph.rb and pathb-ssa-qbe.rb still run in the script worlds and
 the native mrbbc build (`tests/pathb-ssa/run.sh` with the rebuilt `build/mrbbc-scripts/pathb-ssa`, `tests/mrb-mrbbc`).
 
+### The compiled helper on a large module
+
+`PATHB_SSA_TIMES=wall` prints the phases of the compiled helper too (without the collector's counts, which it does not have). For the
+20.8 MB of optimized IR of `nfcast_nodes.cpp`, as one module, byte-identical assembly:
+
+| | Time | Peak memory |
+|---|---:|---:|
+| before | 11.4 s | 665 MB |
+| a byte loop for the reader; each form is dropped after its last use | 9.5 s | 308 MB |
+| core constants read once (`scripts/nfcxx-mrbbc-core-consts.txt`) | 9.1 s | about the same |
+
+- `read_bytes` reads the text with `getbyte` and looks a token of at most 7 bytes up by the number its bytes make, with no String. A text
+  with a token that `TOKEN_RE` treats specially goes to the regex (`scan_forms`). It is faster under CRuby too (0.86 to 0.69 s for 8 MB).
+- `convert_module` cuts a function's form to its name once it is converted, and the e-graph pass drops each converted function.
+
+What is left: the e-graph 3.4 s, the conversion 2.2 s, the emitter 1.9 s, the reader 0.8 s. The first three still walk nested Arrays.
+
 ### A C port (estimate)
 
 The hottest phase is now the e-graph pass (2.3 of 5.5 s in `eh_libstdcxx_throw`, about 40% of a small module's time),

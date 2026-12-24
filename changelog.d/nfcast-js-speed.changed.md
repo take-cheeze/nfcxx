@@ -13,3 +13,7 @@
   `import.meta` as destructuring targets, a unary operator before `**`, private names outside a class), regular
   expression modifiers (`(?i:...)`), array methods that follow `Symbol.species` and `Symbol.isConcatSpreadable`. test262:
   43,437 of 54,110 files (80.3%, from 77.7%).
+- nfcast-js: the evaluator remembers where an object kept a named property, converts the operands of the bit operators in
+  its loop, stores numbers to typed arrays there, and fuses the commonest instruction pairs. On `tests/nfcast-js/bench`
+  (new: three programs timed against Node.js and other engines) an integer kernel goes from 4.2 s to about 3 s;
+  quickjs-ng takes 2.0 s. `docs/notes/nfcast-js.md`, "Speed".

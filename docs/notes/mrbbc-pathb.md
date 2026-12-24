@@ -1869,8 +1869,8 @@ no second `malloc`. `ary_inline` tells such an array apart by its items pointer.
 of their own the first time the array grows past them, and `free_object` does not free inline items. Only those two
 functions and `new_ary_value` assign or free an array's items.
 
-A literal array whose only use comes right after it never escapes (`ary_fuse` in `lower_irep`). There are three
-patterns:
+A literal array whose only use comes right after it never escapes (`ary_fuse` in `lower_irep`). There are four
+patterns (the fourth, `include?`, is under "Literal arrays that are only asked `include?`" below):
 
 - **A builtin call.** A blockless call without arguments of `min`, `max`, `sum`, `first`, `last`, `size`, `length` or
   `empty?` follows the array. Examples are `[a, b].max` and `[x, y, z].sum`. These builtins run no program code and keep
@@ -1893,6 +1893,26 @@ The `GETIDX` of an Array and an Integer is the VM's own: as in mruby, no `[]` th
 pattern, no jump lands on the call or the `GETIDX`, no protected region starts there, and it is not an ensure clause's
 exit (`plain_pc`, `pend_leave`). A literal run of the main program or a class body (`mrbbc_lit_run`) stops before such an
 array. The run's own `ARRAY` also makes one allocation (`mrbbc_ary_lit`).
+
+**Literal arrays that are only an operand** (ARY_OPERAND, `ary_operand` in `lower_irep`). The array is a temporary and the
+instruction right after it is `x == [a, b]`, `x != [a, b]`, `h[[a, b]]`, or a blockless `key?`, `has_key?`, `include?` or
+`member?` with the array as its one argument. The `ARRAY` emits nothing, so the items stay in their registers, and the
+operator first calls a function that reads them there:
+
+- `mrbbc_vals_eq` compares an Array's items with them, in order, as `value_eq` does for two Arrays. A nil, a boolean, an
+  Integer, a Symbol or a String is not equal to an array. A list of String literals is the packed table of ARY_INCLUDE
+  (`mrbbc_strs_eq`), and its `STRING`s make nothing.
+- `mrbbc_vals_key_aref` and `mrbbc_vals_key_p` look the key up in a Hash or a Set with the hash code and the comparisons
+  that an Array key has (`key_code_items`, `key_eql`).
+
+When the function returns -1, the array is made and the ordinary code of the instruction runs. That is the case for a
+program's object, an instance of a subclass, an Array of unboxed Floats, and a missing key of a Hash with a default (the
+default proc gets the array and may keep it). `h[[a, b]] = v` and the second array of `h[[a, b]] ||= v` are always made,
+because the Hash keeps them.
+
+This is a closed-world rule: `ary_operand_core` requires that no core class, module, singleton, alias, `define_method`,
+gem or native method of the program defines the name, and `--module` turns it off. A def of the name in a class of the
+program does not, as its instances take the ordinary code.
 
 mrbc never builds an array to destructure a literal. `a, b = x, y` and `a, b = [x, y]` compile to plain moves, so there
 is nothing to fuse there.
@@ -1932,6 +1952,51 @@ these cases:
 and a `min` the program does not define. `ary_literal_noescape2.rb` covers each fused builtin and the near and far
 indexes. `ary_literal_noescape3.rb` defines `sum`, `first`, `last` and `empty?` on Array, and `size` and `length` on a
 class of its own, so those calls keep the array.
+
+**Literal arrays that are only asked `include?`** (ARY_INCLUDE). `%w[if unless while].include?(tok)` builds three Strings
+and an Array at every evaluation, to answer one question. Two ideas of Wang and Wang's "Lifecycle Cost Modeling for Shared
+Enumeration and Redundant Computation Elimination" (arXiv 2612.36869, on MEMOIR and ADE) apply to it: a computation is
+simplified according to the uses of its result, and a collection that is read-only after its construction is packed into
+contiguous storage and its items located by offset and length. Here the result's only use is membership, and the
+collection is constant.
+
+- **The array is not made.** A blockless `include?` with one argument of a literal array's register is `ary_fuse`'s
+  fourth pattern (*inc*). The `SEND` comes after the instructions a far index allows (up to 16), which set the argument:
+  one `MOVE` (`[a, b].include?(x)`), or what works it out (`[a, b].include?(x.to_s)`, `.include?(list[i])`). The `ARRAY`
+  copies the items to a slot of the function, as those instructions may overwrite their registers (one item stays in its
+  register), and the `SEND` is `mrbbc_vals_include` on the items and the argument, read where the `SEND` read it. That
+  function is Array#include?'s loop (`value_eq` of each item and the argument, in order), so an item's `==` that the
+  program defines still runs, as often as before. A call whose argument another rule does not leave as a value in its
+  register, for a method of the program named `include?`, is left to that rule: a literal array, a parameter or a rest
+  parameter passed as values (`vargs_sites`), and a Float passed unboxed (`farg_at`).
+- **String literals are a packed table.** When every item is a `STRING` or `FSTRING` right before the `ARRAY`, in the
+  same straight-line code (`inc_strs`), those instructions make nothing. The literals' bytes are one data item, each
+  literal as its length (4 bytes, low byte first) and its bytes, shared by every list of the same words.
+  `mrbbc_strs_include` compares a String argument with the table (length, first byte, `memcmp`) and allocates nothing. An
+  argument that is not a String gets each literal as a String and `value_eq`, as the array's items would have been
+  compared. Not in the main program or a class body, whose literal runs (`mrbbc_lit_run`) take the loads, and not in a
+  function with unboxed Floats.
+
+The rule is a closed-world rule (`ary_include_is_core` in `mrb_lower_passes.hpp`, as CASE_LIT's `case_eq_is_core`):
+`include?` of a literal Array must be the core's. Every def of the name must be an instance method of a class body other
+than Array's or one of its ancestors' (Enumerable, Comparable, Kernel, Object, BasicObject); a def in a module, at the top
+level, on a singleton or in a block turns the rule off, as do an alias, a native method or a gem's Ruby of that name,
+`define_method` of a name that may be it, and a name made at run time. `--module` turns it off too. The name goes in
+`sh.shadow`, so a run-time accessor of that name is refused. In a function whose arithmetic is versioned, or where a jump
+lands between the `ARRAY` and the `SEND`, the array is made as before.
+
+Not done: a constant argument (`%w[a b].include?("a")`: its `STRING` is not one of the instructions a far pattern allows);
+a frozen constant list (`WORDS = %w[...].freeze` and `WORDS.include?(x)`, which makes nothing per call already but scans
+the Array); a hash or a bitmap of the items in place of the scan; and the paper's partition selection, which needs a profile of the keys in the order they are first seen.
+
+`ary_include_fuse.rb` covers both forms with items of every literal kind, registers, objects whose `==` is the program's,
+arguments of other classes than the items, a rest parameter, bytes that are not text, a 300-byte word, loops, a block and
+a rescue. `ary_arg_recv.rb` has the call that `vargs_sites` keeps.
+`ary_include_own.rb`, `ary_include_alias.rb` and `ary_include_dm.rb` give Array an `include?` (a def, an alias,
+`define_method`): the arrays are made and the program's method runs. `ary_include_other.rb` defines `include?` on classes
+of its own (one takes a Float), which keeps the rule. `run.sh` checks the IR of each form (no `mrbbc_ary_lit` and no `mrbbc_str_new` on the
+fused path; no `mrbbc_vals_include` or `mrbbc_strs_include` for a def in Array, in a module, at the top level or on a
+singleton, an alias, `define_method`, and `--module`).
 
 `MRBBC_GC_STATS=2` adds a line of the objects allocated by kind (`str`, `ary`, `obj`, `ivar`, `clo`, `flt`, ...; `vec`
 is a heap frame or a buffer of values) to `MRBBC_GC_STATS=1`'s report. It shows which allocations a change removes.
@@ -4064,6 +4129,65 @@ of `RPG2k#initialize`. A constant of a `class << x` body is `Outer::<<::NAME` an
 `const_set`, `remove_const`, `const_get` or `autoload`, or defines `const_missing`, has no closed constants.
 `--static-const-report` counts the reads by outcome and lists the
 names that stay lookups. Not valid where a read before an `include` or a definition in a method must raise.
+
+CORE_CONSTS (on with closed constants, `--no-core-consts` turns it off): the classes and modules of the core layer
+(`Array`, `String`, `Hash`, `Integer`, `Float`, `Symbol`, `Object`, `Kernel`, `Comparable`, `StandardError` and the like)
+exist before the program's first instruction and stay the objects they are, so a read of one is the same global read once
+at the start, without a `--closed-native` file. It applies where the resolution is sure the name is the core's: no
+definition of the name in a scope the read sees, or a top-level `class`/`module` that reopens it. A name the program
+assigns in any scope (`Array = x`, `M::String = y`) is left to the lookup, and so is a read the resolution only knows by
+its last name. Only the class itself is taken to exist at the start: `Object::Item` and `String::LIMIT` may be the
+program's own, defined later, so a member read through a core constant keeps its rule (the member rule above is for
+`--closed-native`'s names). In `scripts/pathb-ssa-build`, 295 of 373 reads that stayed lookups became globals.
+
+CORE_FIRST (`--no-core-first` turns it off): a send with an explicit receiver of a name the program defines looks the
+method up before the builtin runs, so one `def size` anywhere made every `x.size` a lookup. Where no definition of the
+name can be on a core value's chain, the lowered code tests the receiver's kind byte first: an Array, String, Hash or
+closure takes the arm lowered as if the program defined no such method (the builtin, inline where it has an inline
+form), and any other receiver the lookup as before. The names are `size`, `length`, `empty?`, `first`, `last` (no
+argument), `include?`, `key?` (one), `push` and `call`, without a block, keywords or a splat. Every definition of the name
+must be an instance method of a program class whose chain is known and has no core class but Object, a method of a module
+while the program never calls `include`, or a member of a `Struct.new` class. A top-level def is Object's and refuses, as
+do an alias of the name, a native of it, a run-time definition, another object's singleton method, and a program that
+`direct_static_prepare` disables (prepend, extend, refinements, eval, method removal). The rule stays off a send whose
+arguments another rule keeps out of their registers (a literal Array left virtual for the callee, an escape or stack
+site with arguments). `tests/mrbbc/lower/core_first.rb` has the static path and
+`core_first_shadow.rb` a subclass of Array, a reopened String, a module included in Hash and a top-level def.
+
+TOP_DIRECT (`--no-top-direct` turns it off): a self call of a top-level def binds direct, as a class's own methods do
+under `direct_static_prepare`. A top-level def is Object's, so a lookup from any self finds whatever precedes Object on
+that self's chain first, and the rule holds when nothing can: the name has that one definition in the whole program (no
+class, module, singleton or block defines it, no accessor or Struct member, alias, run-time definition or native has
+it), it is no builtin's name (no core class's method answers it for a core self), no class descends from BasicObject
+alone, every class's chain is known, and the proof of `direct_static_prepare` holds. The caller is a method or a
+method's block. The top-level code's own calls keep their lookup, since a def may not have run yet while the program
+loads; a method is taken to run after the defs have (as a constant read in a method is). `tests/mrbbc/lower/top_direct.rb`
+has the static path, `top_direct_shadow.rb` a class and a module singleton with the name, and
+`top_direct_basic_object.rb` a class under BasicObject.
+
+CALL_INLINE takes two more forms in a callee, which the helpers of s-expression code are made of: ISA_INLINE's pair (the
+core constant and the `is_a?` or `kind_of?` after it; the test is inline and any other receiver calls the runtime, with
+the site's unwind check), and the returns of nil, true, false and self (`return nil unless ...`).
+
+ISA_INLINE (`--no-isa-inline` turns it off): `x.is_a?(Array)`, `x.kind_of?(String)` and `x.is_a?(Hash)`, where the
+argument is the `GETCONST` just before the send and resolves to the core class (no definition of the name the read could
+see), in a closed program with a word layout as wide as a pointer. The lowered code reads the receiver's word and, for a
+heap value, its kind byte: an Array, String or Hash is of the class when its kind is the class's (an instance of a
+program subclass has the kind too), and a small Integer is of none. Every other receiver calls `mrbbc_reflect` as
+before, since an instance may be a `BasicObject` or need the full answer. The test sits in the branch of the send that is
+the builtin's: a program `is_a?` or `kind_of?` is found by the lookup before it. `tests/mrbbc/lower/isa_inline.rb` has the
+receivers and `isa_inline_shadow.rb` the programs that break each assumption (a constant of the name in a module, a
+class with its own `is_a?`, a reopened core class). An instance of a program class is of none of the three, which the
+test also decides inline while no class sits under BasicObject alone (such an instance has no `is_a?`, and
+`isa_inline_basic_object.rb` checks that the runtime still raises for it). The same test serves the class's `===`
+(`when Array`): the receiver is the `GETCONST` and the argument the `MOVE` between it and the send, the answer goes to
+the receiver's register, and a program object is always decided (a class's `===` is Module's, which every object can be
+the argument of). A program that defines `===` looks it up first (`when_core_class.rb`, `when_core_class_own.rb`).
+
+A block's frame (and the top level's) is entered inline in a word layout with `--no-enter-inline` off, as a method's is:
+one store of nil per register and the record's fields, where `mrbbc_gc_enter` was called at every yield. A block with
+only required parameters (at most eight) also binds in place when the yield gives as many arguments, which is
+`mrbbc_bind`'s first case; any other count calls it (`tests/mrbbc/lower/block_bind_inline.rb`).
 
 ### Super
 

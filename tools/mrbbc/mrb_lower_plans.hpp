@@ -553,7 +553,8 @@ std::size_t slot_values(const Ctx &c) {
 // RT_DIRECT: mrbbc_frame_link of the frame's n values in place (ENTER_INLINE). The record (MrbbcGCFrame, whose layout mrbrt.c
 // checks) is a pointer-sized word a field: prev (the runtime's gc_top), base, n, pin, alias_owner (the owner a lookup left,
 // which it takes), own, clo, error and saved_error; gc_top becomes the record.
-std::string frame_link_ir(Ctx &c, unsigned long n) {
+// take_alias false is mrbbc_gc_enter's record (a block's frame): no alias owner, and the pending one left as it is.
+std::string frame_link_ir(Ctx &c, unsigned long n, bool take_alias = true) {
   std::ostringstream o;
   const long P = g_pointer_bytes;
   auto field = [&](int k) {
@@ -563,7 +564,8 @@ std::string frame_link_ir(Ctx &c, unsigned long n) {
   };
   const std::string tp = "@\"mrbbc_rt_gc_top\"", ap = "@\"mrbbc_rt_alias_owner\"", top = c.fresh(), ao = c.fresh();
   o << "    (let " << top << " (ptr unsigned_char) (load (ptr unsigned_char) " << tp << "))\n";
-  o << "    (let " << ao << " (ptr unsigned_char) (load (ptr unsigned_char) " << ap << "))\n";
+  if (take_alias) o << "    (let " << ao << " (ptr unsigned_char) (load (ptr unsigned_char) " << ap << "))\n";
+
   const std::string f0 = c.fresh(), f1 = c.fresh(), f4 = c.fresh();
   o << "    (let " << f0 << " (ptr (ptr unsigned_char)) (offset $\"gcf\" 0))\n";
   o << "    (store (ptr unsigned_char) " << f0 << " " << top << ")\n";
@@ -573,13 +575,18 @@ std::string frame_link_ir(Ctx &c, unsigned long n) {
   o << "    (store long " << f2 << " (const long " << n << "))\n";
   const std::string f3 = field(3);
   o << "    (store long " << f3 << " (const long 0))\n";
-  o << "    (let " << f4 << " (ptr (ptr unsigned_char)) (offset $\"gcf\" " << 4 * P << "))\n";
-  o << "    (store (ptr unsigned_char) " << f4 << " " << ao << ")\n";
+  if (take_alias) {
+    o << "    (let " << f4 << " (ptr (ptr unsigned_char)) (offset $\"gcf\" " << 4 * P << "))\n";
+    o << "    (store (ptr unsigned_char) " << f4 << " " << ao << ")\n";
+  } else {
+    const std::string z = field(4);
+    o << "    (store long " << z << " (const long 0))\n";
+  }
   for (int k = 5; k < gc_frame_words(); ++k) {  // with source positions, pos_file and pos_line too
     const std::string fk = field(k);
     o << "    (store long " << fk << " (const long 0))\n";
   }
-  o << "    (store long " << ap << " (const long 0))\n";
+  if (take_alias) o << "    (store long " << ap << " (const long 0))\n";
   o << "    (store (ptr unsigned_char) " << tp << " $\"gcf\")\n";
   return o.str();
 }
@@ -700,6 +707,19 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
             << "  (let " << c.enter_given << " long (call long &\"mrbbc_bind\" " << r1 << " %1 %3 %4 (const long "
             << c.enter_shape << ")))\n";
       }
+    }
+  } else if (g_enter_inline && g_rt_direct && word_layout() && region_data.empty() && frame_regs + slot_values(c) <= kEnterInlineMax) {
+    // mrbbc_gc_enter in place, as ENTER_INLINE does a method's: a block runs it at every yield. Each register is one store
+    // of nil's word, then the record.
+    const std::size_t n = frame_regs + slot_values(c);
+    for (std::size_t i = 0; i < n; ++i) {
+      const std::string dp = c.fresh();
+      out << "  (let " << dp << " (ptr " << wty() << ") (offset $\"frame\" " << i * g_value_bytes << "))\n";
+      out << "  (store " << wty() << " " << dp << " " << wconst(word_of_tag(kTagNil)) << ")\n";
+    }
+    out << frame_link_ir(c, n, false);
+    if (errors) {
+      out << "  (eval (call void &\"mrbbc_error_roots\" $\"gcf\" $\"rerr\" $\"" << saved_error << "\"))\n";
     }
   } else {
     out << "  (eval (call void &\"mrbbc_gc_enter\" $\"gcf\" $\"frame\" (const long " << frame_regs + slot_values(c) << ")))\n";
@@ -7348,9 +7368,33 @@ std::string flt_fpin_take(Ctx &c, const Unboxed &u) {
 
 constexpr int kFretMeth = 1, kFretAcc = 2;
 struct AryFuse {
-  enum Kind { kNone, kSend, kNear, kFar } kind = kNone;
+  enum Kind { kNone, kSend, kNear, kFar, kInc } kind = kNone;
   std::string name;     // send: the method
   std::size_t at = 0;   // the index of the SEND or GETIDX
   bool konst = false;   // near: a constant index k
   long long k = 0;
+};
+// ARY_INCLUDE: the state of lower_irep's loop. An include?'s SEND (by pc) reads its items (in its register, or in a slot),
+// or the packed table of its String literals; a literal array of String literals whose STRINGs are not lowered (strs_arr:
+// the ARRAY's index, the STRINGs before skip_until are its items) is that table.
+struct AryIncFar {
+  std::string item;  // the slot's name (empty: the one item is in R[a]), or the table's data item
+  unsigned n = 0;
+  bool strs = false;
+};
+struct AryIncState {
+  std::map<std::size_t, AryIncFar> far;
+  std::size_t skip_until = 0;
+  std::size_t strs_arr = SIZE_MAX;
+  std::string strs_item;
+  bool strs_frozen = false;
+};
+// ARY_OPERAND: a literal array that is only the right operand of the ==, !=, [], key? or include? right after its ARRAY. The
+// ARRAY emits nothing: its n items stay in their registers R[at's a + 1] .. (or are String literals in the packed table
+// `strs`), and the operator tries them there first, making the array only when that does not answer.
+struct AryOperand {
+  enum Op { kNone, kEq, kNe, kAref, kKeyP, kInclude } op = kNone;
+  unsigned n = 0;
+  std::string strs;     // the table's data item, or empty
+  bool frozen = false;  // its literals are FSTRINGs
 };

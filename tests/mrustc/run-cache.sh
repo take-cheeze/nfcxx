@@ -7,6 +7,9 @@ trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 driver=$root/scripts/mrustc-monomir.sh
 unset NFCXX_CACHE NFCXX_CACHE_LOG MRUSTC_NFCC_KEEP MRUSTC_MONOMIR_OWN
+# The first checks are of the translator's and the SSA step's own function caches: with the assembly cache on, an
+# unchanged function reaches neither (it has its own checks below).
+export NFCXX_NO_ASM_CACHE=1
 check() {
   local status=$1 expected=$2
   shift 2
@@ -123,4 +126,202 @@ IR
   for entry in asm/mrustc/emission/*/*; do printf truncated >"$entry"; done
   compare_asm
 fi
+# The compiled SSA helper has no cache hooks. A cold build that used it fills the function
+# cache afterwards, so that the next edit reuses the unchanged functions.
+. "$root/scripts/nfcxx-mrbbc-fresh.sh"
+if nfcxx_mrbbc_fresh "$root" "$root/build/mrbbc-scripts/pathb-ssa-build"; then
+  cat >main.rs <<EOF
+#[inline(never)] fn unchanged(x: i32) -> i32 { x * 2 }
+#[inline(never)] fn changed(x: i32) -> i32 { x + 1 }
+fn main() { println!("{}", changed(unchanged(5))); }
+EOF
+  "$driver" --cache=warm main.rs -o program
+  [[ $(./program) == 11 ]]
+  for _ in $(seq 100); do
+    [ -n "$(ls warm/mrustc/ssa/* 2>/dev/null)" ] && break
+    sleep 0.1
+  done
+  sleep 1
+  sed -i.bak 's/x + 1/x + 2/' main.rs
+  : >cache.log
+  "$driver" --cache=warm --cache-log=cache.log main.rs -o program
+  [[ $(./program) == 12 ]]
+  grep -Eq '^mrustc-ssa hits=[1-9]' cache.log || { cat cache.log; exit 1; }
+fi
+# The digests of the input files are kept with each file's identity (objects/mrustc/file-digests). A tool whose
+# bytes change is hashed again, even with its size and modification time as they were, and the build is a miss;
+# a build without the record gives the same key.
+echo 'fn main() { println!("digests"); }' >main.rs
+cp "${NFCXX_QBE:-$root/build/qbe/qbe}" qbe-copy
+touch -d '2020-01-01 00:00:00' qbe-copy
+export NFCXX_QBE=$tmp/qbe-copy
+sleep 2.1  # the record skips a file changed in the last two seconds
+check miss digests
+check hit digests
+[ -s objects/mrustc/file-digests ] || { echo "no file-digests record"; exit 1; }
+ruby -e 'exit Marshal.load(File.binread(ARGV[0])).key?(ARGV[1]) ? 0 : 1' objects/mrustc/file-digests "$tmp/qbe-copy" ||
+  { echo "the tool is not in the file-digests record"; exit 1; }
+NFCXX_CACHE_NO_FILE_DIGESTS=1 check hit digests
+ruby -e 'File.open(ARGV[0], "r+b") { |f| f.seek(-1, IO::SEEK_END); b = f.getbyte; f.seek(-1, IO::SEEK_END); f.putc(b ^ 1) }' qbe-copy
+touch -d '2020-01-01 00:00:00' qbe-copy
+check miss digests
+check hit digests
+: >objects/mrustc/file-digests  # a damaged record is ignored and written again
+check hit digests
+unset NFCXX_QBE
+unset NFCXX_NO_ASM_CACHE
+# The assembly cache: a function whose MIR, and that of everything it calls, is as it was is not lowered again, and its
+# kept assembly is appended. Each build's output is the program's, whatever was restored.
+asm_source() {
+  cat >main.rs <<EOF
+use std::hint::black_box;
+#[inline(never)] fn leaf(x: u32, n: u32) -> u32 { let mut a = x; for i in 0..n { a = a.wrapping_mul(3).wrapping_add(i + $1); } a }
+#[inline(never)] fn caller(x: u32, n: u32) -> u32 { let mut s = 0u32; for i in 0..n { s = s.wrapping_add(leaf(x + i, 4)); } s }
+#[inline(never)] fn other(x: u32, n: u32) -> u32 { let mut a = x; for i in 0..n { a = (a ^ $2).rotate_left(i % 7); } a }
+#[inline(never)] fn text(n: u32) -> String { let mut s = String::new(); for i in 0..n { s.push_str(&format!("{}$3", i)); } s }
+static TABLE: [u32; 3] = [1, $4, 3];
+#[inline(never)] fn table(n: usize) -> u32 { let mut s = 0; for i in 0..n { s += TABLE[i % 3]; } s }
+#[inline(never)] fn half(x: f64, n: u32) -> f64 { let mut a = x; for _ in 0..n { a = a * 0.5 + 0.25; } a }
+#[inline(never)] fn fib(n: u32) -> u32 { if n < 2 { n } else { fib(n - 1).wrapping_add(fib(n - 2)) } }
+fn main() {
+    println!("{} {} {} {} {} {}", caller(black_box(1), black_box(5)), other(black_box(2), black_box(9)),
+             text(black_box(3)), table(black_box(7)), half(black_box(3.0), black_box(4)), fib(black_box(15)));
+}
+EOF
+}
+asm_hits() { sed -n 's/^mrustc-asm hits=\([0-9]*\) .*/\1/p' cache.log; }
+# (the expected output is that of a build with no cache)
+asm_check() {
+  "$driver" main.rs -o reference
+  check miss "$(./reference)"
+}
+asm_source 1 5 lit 2
+asm_check
+grep -Eq '^mrustc-asm-emit restored=0 stored=[1-9]' cache.log || { cat cache.log; exit 1; }
+# an edit of one function: the others come from their entries (text's literals, table's static and half's constants
+# with them)
+asm_source 1 6 lit 2
+asm_check
+grep -Eq '^mrustc-asm-emit restored=[1-9]' cache.log || { cat cache.log; exit 1; }
+other_hits=$(asm_hits)
+# an edit of a callee: its caller is restored and calls the new one (an entry depends on no other function's body,
+# and a recursive function has one)
+asm_source 2 6 lit 2
+asm_check
+leaf_hits=$(asm_hits)
+[ "$leaf_hits" = "$other_hits" ] || { echo "an edited callee changed what was restored ($leaf_hits, $other_hits)"; exit 1; }
+# a literal, then a static's initializer: the version covers the statics, so nothing is restored
+asm_source 2 6 LIT 2
+asm_check
+asm_source 2 6 LIT 9
+asm_check
+[ "$(asm_hits)" = 0 ] || { echo "a static changed and functions were restored"; cat cache.log; exit 1; }
+asm_source 3 6 LIT 9
+asm_check
+grep -Eq '^mrustc-asm-emit restored=[1-9][0-9]* stored=[0-9]+ statics=[1-9]' cache.log || { cat cache.log; exit 1; }
+# (the statics and the allocator shims have entries too: the SSA step sees the edited function alone)
+grep -q '^mrustc-ssa hits=0 misses=1$' cache.log || { cat cache.log; exit 1; }
+# off: nothing is restored or stored
+asm_source 4 6 LIT 9
+NFCXX_NO_ASM_CACHE=1 asm_check
+! grep -q '^mrustc-asm' cache.log || { cat cache.log; exit 1; }
+# a damaged entry is not used
+for entry in objects/mrustc/asm/*/*; do
+  case $entry in */ok) ;; *) printf x >>"$entry" ;; esac
+done
+asm_source 5 6 LIT 9
+asm_check
+[ "$(asm_hits)" = 0 ] || { echo "damaged entries were restored"; cat cache.log; exit 1; }
+# the compiled helper has no hooks: with it nothing is restored
+asm_source 6 6 LIT 9
+"$driver" main.rs -o reference
+: >cache.log
+if NFCXX_PATHB_SSA_BUILD_BACKEND=mrbbc "$driver" --cache=objects --cache-log=cache.log main.rs -o program 2>/dev/null; then
+  [[ $(./program) == "$(./reference)" ]]
+  ! grep -q '^mrustc-asm-emit' cache.log || { cat cache.log; exit 1; }
+fi
+# The first edit after a first build restores too, whichever helper built the SSA: the compiled one has no hooks, so
+# the driver stores the entries from its assembly (scripts/pathb-asm-store.rb) while the build links.
+asm_source 1 5 lit 2
+"$driver" --cache=fresh main.rs -o program
+for _ in $(seq 100); do
+  ls fresh/mrustc/asm/*/ok >/dev/null 2>&1 && break
+  sleep 0.1
+done
+asm_source 1 6 lit 2
+"$driver" main.rs -o reference
+: >cache.log
+"$driver" --cache=fresh --cache-log=cache.log main.rs -o program
+[[ $(./program) == "$(./reference)" ]]
+grep -Eq '^mrustc-asm-emit restored=[1-9]' cache.log || { cat cache.log; exit 1; }
+# one helper process serves a build's cache requests; a process per request gives the same keys
+NFCXX_CACHE_ONESHOT=1 "$driver" --cache=fresh --cache-log=cache.log main.rs -o program
+grep -q '^mrustc hit ' cache.log || { cat cache.log; exit 1; }
+# A build that goes through the Ruby stages runs both in one worker of its own, started before the frontend; with
+# NFCXX_BACKEND_WORKER=0 they are two processes, and the caches are the same ones either way.
+cat >main.rs <<EOF
+#[inline(never)] fn kept(x: i32) -> i32 { x * 3 }
+#[inline(never)] fn edited(x: i32) -> i32 { x + 1 }
+fn main() { println!("{}", edited(kept(5))); }
+EOF
+rm -rf worker
+NFCXX_PATHB_SSA_BUILD_BACKEND=ruby "$driver" --cache=worker main.rs -o program
+[[ $(./program) == 16 ]]
+sed -i.bak 's/x + 1/x + 2/' main.rs
+: >cache.log
+"$driver" --cache=worker --cache-log=cache.log main.rs -o program
+[[ $(./program) == 17 ]]
+grep -q '^mrustc-backend ' cache.log || { cat cache.log; exit 1; }
+grep -Eq '^mrustc-asm-emit restored=[1-9]' cache.log || { cat cache.log; exit 1; }
+sed -i.bak 's/x + 2/x + 3/' main.rs
+: >cache.log
+NFCXX_BACKEND_WORKER=0 "$driver" --cache=worker --cache-log=cache.log main.rs -o program
+[[ $(./program) == 18 ]]
+! grep -q '^mrustc-backend ' cache.log || { cat cache.log; exit 1; }
+grep -Eq '^mrustc-asm-emit restored=[1-9]' cache.log || { cat cache.log; exit 1; }
+# A first build, and one with no cache directory, start the translator before the frontend (scripts/monomir-preload.rb);
+# NFCXX_BACKEND_WORKER=0 starts it after. The program is the same, a failing build ends and leaves no process, and a
+# build whose translator process is gone starts the plain one.
+"$driver" main.rs -o early
+NFCXX_BACKEND_WORKER=0 "$driver" main.rs -o late
+cmp early late
+rm -rf preload
+"$driver" --cache=preload main.rs -o early
+cmp early late
+mkdir -p bin
+cat >bin/ruby <<EOF
+#!/bin/sh
+case "\$*" in *monomir-preload.rb*) echo started >>"$PWD/preload.log"; exit 1 ;; esac
+exec "$(command -v ruby)" "\$@"
+EOF
+chmod +x bin/ruby
+rm -f early
+PATH=$PWD/bin:$PATH "$driver" main.rs -o early
+grep -q started preload.log
+cmp early late
+echo 'fn main() { let x: u32 = "a"; }' >bad.rs
+! timeout 60 "$driver" bad.rs -o bad >/dev/null 2>&1 || { echo "a program with an error was built"; exit 1; }
+# With a cache directory nothing has filled the frontend runs beside the lookup: the same program, for one with a module
+# (whose key needs the dump) as well, the same cache for the next build, and an error is still an error.
+mkdir -p mods
+echo 'pub fn value() -> i32 { 31 }' >mods/part.rs
+echo 'mod part; fn main() { println!("{}", part::value()); }' >mods/main.rs
+for round in miss hit; do
+  : >cache.log
+  "$driver" --cache=beside --cache-log=cache.log mods/main.rs -o modular
+  [[ $(./modular) == 31 ]]
+  grep -q "^mrustc $round " cache.log || { cat cache.log; exit 1; }
+done
+! timeout 60 "$driver" --cache=broken bad.rs -o bad >bad.log 2>&1 || { echo "a program with an error was built"; exit 1; }
+grep -q 'mrustc failed' bad.log
+# The background run that fills the function caches starts after the link and removes the build's directory when it ends.
+mkdir -p tmps
+TMPDIR=$PWD/tmps "$driver" --cache=filled main.rs -o program
+for _ in $(seq 200); do [ -n "$(ls tmps)" ] || break; sleep 0.1; done
+[ -z "$(ls tmps)" ] || { echo "left behind: $(ls tmps)"; exit 1; }
+sed -i.bak 's/x + 3/x + 4/' main.rs
+: >cache.log
+"$driver" --cache=filled --cache-log=cache.log main.rs -o program
+[[ $(./program) == 19 ]]
+grep -Eq '^mrustc-asm-emit restored=[1-9]' cache.log || { cat cache.log; exit 1; }
 echo "mrustc cache checks passed"

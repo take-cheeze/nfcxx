@@ -418,8 +418,20 @@ since then, every captured input up to 2.4 MB is at most 5% slower natively, and
 now 2.5 MiB. The nlohmann/json unit (28.5 MB) is still about 10% slower and needs 3.8 GB, so larger inputs stay on
 CRuby.
 
-pathb-ssa-build is faster natively up to about 700 KB, about even with CRuby at 1.0 MB, and slower from 1.4 MB. Its
-default cutoff is 1 MiB. `NFCXX_IR_OPT_MRBBC_MAX` and `NFCXX_SSA_BUILD_MRBBC_MAX` change the cutoffs.
+pathb-ssa-build was faster natively up to about 700 KB, about even with CRuby at 1.0 MB, and slower from 1.4 MB. After more
+runtime work it is faster at every size, so its default cutoff is 16 MiB, for the memory (1 MiB for the merged module of a link, whose
+script forks). It is built to collect after 150 percent of the live bytes. `nfcast_nodes.cpp`'s IR after the passes (20.8 MB):
+
+| | Time | Peak memory |
+| --- | ---: | ---: |
+| CRuby 3.3 | 12.7 s | 224 MB |
+| native, 300 percent (the runtime's default) | 10.3 s | 996 MB |
+| native, 150 percent | 11.0 s | 665 MB |
+| native, 4-byte values, 300 percent | 10.9 s | 741 MB |
+| native, 4-byte values, 150 percent | 13.0 s | 537 MB |
+| native, 4-byte values, 50 percent (as pathb-ir-flat) | 17.6 s | 338 MB |
+
+The driver generates a unit of this size in 8 parts, and compiles it in 7.6 s instead of 8.6 s. `NFCXX_IR_OPT_MRBBC_MAX` and `NFCXX_SSA_BUILD_MRBBC_MAX` change the cutoffs.
 `NFCXX_PATHB_*_BACKEND=mrbbc` forces the helper at every size.
 
 Removing the cutoffs needs a faster runtime on large programs and a smaller heap. A collector that grows the threshold
@@ -449,6 +461,71 @@ Single compiles with `./nfcxx` (best of 5):
 
 `eh_libstdcxx_throw` is slower because its 2.37 MB ir-opt input is now native, where it is at par or slightly slower
 and uses 564 MB. Its 1.4 MB SSA input stays on CRuby. The suite as a whole is faster, because most units are small.
+
+## Type tests, core constants and object keys (pathb-ssa-build on Rust IR)
+
+The input is the 565 KB IR of `tests/mrustc/speed.rs -O` from the monomir route. A perf profile of the helper put 13%
+of the time in lowered code and the rest in the runtime: allocation and collection about a quarter, Hash lookups 9%,
+dispatch 7%, and `mrbbc_reflect` alone 5%. The SSA passes walk s-expressions and ask `x.is_a?(Array)`,
+`x.is_a?(String)` and `x.is_a?(Ref)` 3.2 million times in the run, each a runtime call after a lookup of the constant
+by name.
+
+- ISA_INLINE and CORE_CONSTS (`docs/notes/mrbbc-pathb.md`) decide the test against a core class inline and read core
+  constants from a global. `mrbbc_reflect_u` went from 3,204,469 calls to 603,596 (the tests against program classes
+  and Integer), and the constant lookups left the profile.
+- callgrind: 3,405 M instructions before, 2,991 M after (12% fewer), with the same assembly output. Wall time on a
+  shared 4-core host was about 520 ms before and 466 ms after in the quieter of two interleaved rounds.
+- A Hash with a key that had no code (an instance, a Struct value, a class) turned its index off and walked its keys on
+  every lookup. Those keys now have codes that follow `key_eql`. It does not show in this helper, whose keys are Strings
+  and Arrays, but 20,000 inserts and lookups by instance and by Struct value went from 51.8 s to 0.04 s.
+
+A second round on the same input, 2,991 M to 2,856 M instructions (16% below the start):
+
+- CORE_FIRST: explicit-receiver sends that went through the lookup fell from 850,269 to 383,305 a run. `f.call` on a
+  closure was 246,465 of them and `x.size` on an Array 174,518, each because the program defines a method of the name
+  somewhere else. The rest are readers of Struct members and attributes on program objects.
+- `when "text"`: a String's `===` of a String compared through `regex_send_full` and `mrbbc_binop` (432,381 times). It is
+  now a comparison of the bytes in `mrbbc_regex_send`.
+- A program global was read through `mrbbc_getglobal`, which tests the name against the runtime's own globals first
+  (seven `strcmp` calls, 251,469 reads of one global). The lowering knows a plain name and calls `mrbbc_getglobal_plain`.
+- An instance variable site's cache is keyed by the object, so reading `@op` of one object after another missed every
+  time and looked the name up in the symbol table (284,365 of 286,557 reads). The cell now keeps the name's symbol and
+  its slot in the last class's layout, checked against each object's class.
+
+A third round, 2,856 M to 2,796 M instructions (18% below the start): TOP_DIRECT binds the calls between top-level
+functions (the sends bound direct went from 1,254 to 2,075), and CALL_INLINE then lowers `head(x)` in place at 312 of
+its 378 call sites. It was called 712,325 times a run, each with a ten-register frame for three lines.
+
+A fourth round took the items that profile listed, 2,796 M to 2,432 M instructions (29% below the start):
+
+- `Hash#delete` dropped the Hash's index, and the next lookup computed a code for every key again: 9,535 deletes cost
+  596,450 of the 683,740 codes computed in a run. The index now keeps each key's code (32 bits, after its slots), so a
+  delete places the remaining keys again without reading them, and so does an index that grows.
+- A lookup with a String, Symbol or small Integer key computes its code and compares in place, in the index and in the
+  scan of a small Hash (1,078,223 lookups, 56% with String keys).
+- A block's frame is entered inline, as ENTER_INLINE does a method's: `mrbbc_gc_enter` was called 1,762,330 times.
+- `when Array`, `when String` and `when Hash` are ISA_INLINE's test on the argument, and a program object is of none of
+  the three, inline, in `is_a?` too (while no class sits under BasicObject alone). The runtime's `is_a?` reads a
+  program object's class first and answers a Struct class's test of any other value at once.
+  `mrbbc_reflect` went from 1,047,449 calls to 552,586.
+
+Then 2,432 M to 2,405 M: a block with only required parameters binds its arguments in place when it is given as many
+(`mrbbc_bind` went from 1,884,018 calls to 112,908), and CORE_FIRST also holds at a send whose value a Float operator
+reads (the site asks only a program method's branch for an unboxed Float), which was `x.size` on an Array 148,074 times.
+
+Over the series the helper went from 3,405 M to 2,405 M instructions on this input (29% fewer) with the same assembly.
+`perf stat` over nine runs on the shared host gave 633 ms of CPU time for the helper as it was and 516 ms now.
+
+What is left is spread thin. By inclusive instructions: Hash lookups 9% (about half of them scans of a Hash under 16
+keys), String allocation 5.5%, `Hash#[]=` 4.9% (the lookup, a copy of an unfrozen String key, and growth), the generic
+operator 3.9% (`==` of Arrays and mixed values, with two Rational tests a call), zero-argument builtins that
+`mrbbc_send0` does not answer in place 3.1%, iteration setup 2.6%, and the lookups of Struct member readers 2%
+(393,170 a run). malloc and free are about 7% and the collector 5%.
+
+The earlier list, before these rounds, by inclusive instructions: Hash indexing through `mrbbc_getidx` (7%, about 390
+instructions a call with the key's code and comparison), `mrbbc_binop` (4%), `mrbbc_regex_send` (3.9%, half of it
+`when SomeClass`), `mrbbc_hash_has_key` (3.9%), self sends through an inline cache (`mrbbc_find_ic_self`, 3.6%, 850,269
+calls), `mrbbc_gc_enter` (3.4%) and `mrbbc_it_begin` (3.2%).
 
 ## Reproducing
 

@@ -1,0 +1,1 @@
+mrbbc-compiled programs keep a Hash's index across `delete` and growth, look String, Symbol and small Integer keys up in place, enter a block's frame inline and decide `when Array`, `when String` and `when Hash` inline. The compiled `pathb-ssa-build` runs 29% fewer instructions on a Rust module than before this series.
