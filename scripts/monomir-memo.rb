@@ -121,7 +121,8 @@ module MonomirMemo
         st = File.stat(path)
         [path, st.ino, st.size, st.mtime.to_r, st.ctime.to_r]
       end
-      Digest::SHA256.digest(Marshal.dump(["memo-1", RUBY_DESCRIPTION, files]))
+      # (not RUBY_DESCRIPTION: turning YJIT on, as the worker does and monomir-memo-learn.rb does not, adds +YJIT to it)
+      Digest::SHA256.digest(Marshal.dump(["memo-1", RUBY_VERSION, RUBY_REVISION, RUBY_PLATFORM, files]))
     end
 
     def check(what, got, want)
