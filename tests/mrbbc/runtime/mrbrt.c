@@ -4331,27 +4331,38 @@ static int visible_arity_from(const MDef *d, const MV *caller, const MV *recv, c
   return check_arity(d, argc, kw);
 }
 
+/* Array, Hash or String when v is an instance of a program's subclass of it, else NULL */
+static MClass *value_core(const MV *v) {
+  if (tag_of(v) == MRBBC_HASH) return hash_of(v)->cls != NULL ? builtin_cls(BC_HASH) : NULL;
+  if (tag_of(v) == MRBBC_ARY) return ary_cls(v) != NULL ? builtin_cls(BC_ARRAY) : NULL;
+  if (tag_of(v) == MRBBC_STR) return str_of(v)->sub ? builtin_cls(BC_STRING) : NULL;
+  return NULL;
+}
+
+/* The method of the name on c or a superclass of it below core, with the modules each prepends and includes */
+static const MDef *find_sub(MClass *c, const MClass *core, const char *name, MDef *buf) {
+  long sym = -2;
+  for (; c != NULL && c != core; c = c->super) {
+    MHit h = {NULL, -1};
+    if (cls_xr(c)->npre != 0) h = find_in_pres_hit(c, name, NULL, &sym);
+    if (h.node == NULL) h = find_hit(c->defs, name, &sym);
+    if (h.node == NULL && cls_xr(c)->ninc != 0) h = find_in_incs_hit(c, name, NULL, &sym);
+    if (h.node != NULL) return hit_def(h, buf);
+  }
+  return NULL;
+}
+
 /* The program's method of a builtin name on the core class of a primitive value (`class Array; def sort(&b)`): a def on the
  * class itself replaces the builtin, as reopening the class does in mruby. Only the class's own methods count: a builtin of
  * the class precedes the methods of its superclasses and modules (Object's, Comparable's) of the same name. */
 static const MDef *core_override(const MV *recv, const char *name, MDef *buf) {
-  MClass *c = class_of_value(recv);
-  const MDef *d = NULL;
+  MClass *c = class_of_value(recv), *core;
+  const MDef *d;
   if (c == NULL || c == object_cls() || alias_skips(recv, name)) return NULL;
-  /* an instance of a program subclass of Hash (`class Enum < Hash`) or Array: the subclasses' own methods, then the core's */
-  if (tag_of(recv) == MRBBC_HASH) {
-    for (; c != NULL && c != builtin_cls(BC_HASH) && d == NULL; c = c->super) d = find_def(c->defs, name, buf);
-    if (d != NULL || c == NULL) return d;
-  }
-  if (tag_of(recv) == MRBBC_ARY) {
-    for (; c != NULL && c != builtin_cls(BC_ARRAY) && d == NULL; c = c->super) d = find_def(c->defs, name, buf);
-    if (d != NULL || c == NULL) return d;
-  }
-  if (tag_of(recv) == MRBBC_STR && str_of(recv)->sub) {
-    for (; c != NULL && c != builtin_cls(BC_STRING) && d == NULL; c = c->super) d = find_def(c->defs, name, buf);
-    if (d != NULL || c == NULL) return d;
-  }
-  return find_def(c->defs, name, buf);
+  /* an instance of a program subclass of Hash (`class Enum < Hash`), Array or String: the subclasses' methods, then the core's */
+  core = value_core(recv);
+  if (core != NULL && (d = find_sub(c, core, name, buf)) != NULL) return d;
+  return find_def(core != NULL ? core->defs : c->defs, name, buf);
 }
 
 static int find_send_from(const MV *caller, const MV *recv, const char *name, long argc, long kw) {
@@ -4947,7 +4958,7 @@ static int find_init_rest2(const MV *obj, long argc, long kw) {
 static MClass *find_class(const char *key) {
   MClass *c;
   for (c = class_registry; c != NULL; c = c->next) {
-    if (!c->anon && strcmp(c->name, key) == 0) return c;
+    if (!c->anon && !c->gone && strcmp(c->name, key) == 0) return c;
   }
   return NULL;
 }
@@ -4974,7 +4985,7 @@ static MClass *find_joined(const char *a, size_t an, const char *b, size_t bn) {
   MClass *c;
   for (c = class_registry; c != NULL; c = c->next) {
     const char *r;
-    if (c->anon) continue;
+    if (c->anon || c->gone) continue;
     r = name_prefix(c->name, a, an);
     if (r != NULL && b != NULL) r = r[0] == ':' && r[1] == ':' ? name_prefix(r + 2, b, bn) : NULL;
     if (r != NULL && *r == '\0') return c;
@@ -4984,9 +4995,20 @@ static MClass *find_joined(const char *a, size_t an, const char *b, size_t bn) {
 
 /* a class or module by its full name (A::B for a nested one) */
 static MClass *find_full(const char *name) { return find_joined(name, strlen(name), NULL, 0); }
-/* the class or module outer::name */
-static MClass *find_nested(const char *outer, const char *name) {
-  return find_joined(outer, strlen(outer), name, strlen(name));
+/* the class or module name in outer (a removed class has its own as entries of its constants: class_remove) */
+static MClass *find_nested(const MClass *outer, const char *name) {
+  return outer->gone ? NULL : find_joined(outer->name, strlen(outer->name), name, strlen(name));
+}
+/* The removed class of the full name a[0..an): the scope of the code in its body, when no class has the name now */
+static int classes_removed;  /* whether class_remove took any */
+static MClass *find_removed(const char *a, size_t an) {
+  MClass *c;
+  if (!classes_removed) return NULL;
+  for (c = class_registry; c != NULL; c = c->next) {
+    const char *r = c->gone ? name_prefix(c->name, a, an) : NULL;
+    if (r != NULL && *r == '\0') return c;
+  }
+  return NULL;
 }
 
 /* An error naming a constant, its message formatted here: the buffer is on the stack only when it raises, not in the
@@ -5167,6 +5189,9 @@ static int const_rom_link(MClass *c, MV *val, long k) {
   return 0;
 #endif
 }
+static void class_remove(MClass *k, int gone);
+static int named_in(const MClass *k, const MClass *c, const char *name);
+static int builtin_class_p(const MClass *c);
 static MConst *const_find(const MClass *c, const char *name) { return const_find_in(c->consts, name); }
 
 /* The names of the classes and modules of mruby's core: the program does not reopen or read them (not lowered). */
@@ -5548,7 +5573,7 @@ static int anc_const_entry(MV *dst, MClass *c, const char *name, MConst **entry,
       hit = 1;
     } else if (!mro[i]->anon && mro[i]->name != NULL) {
       /* a class or module defined in an ancestor is a constant of it too, in no constant list (entry stays NULL) */
-      MClass *nested = find_nested(mro[i]->name, name);
+      MClass *nested = find_nested(mro[i], name);
       if (nested != NULL) {
         set_obj(dst, MRBBC_CLS, nested);
         if (owner != NULL) *owner = mro[i];
@@ -5746,7 +5771,7 @@ static void getmcnst_walk(MV *dst, const MV *cbase, const char *name) {
            strcmp(name, "Class") == 0 ? builtin_cls(BC_CLASS) : strcmp(name, "Comparable") == 0 ? comparable_module() : NULL;
     if (core != NULL) { set_obj(dst, MRBBC_CLS, core); return; }
   }
-  if ((core = find_nested(c->name, name)) != NULL || (core = core_nested(c, name)) != NULL) {
+  if ((core = find_nested(c, name)) != NULL || (core = core_nested(c, name)) != NULL) {
     set_obj(dst, MRBBC_CLS, core);
     return;
   }
@@ -5780,6 +5805,7 @@ void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
     c->consts = e;
   }
   rc_set_item(&e->val, *val);
+  if (tag_of(val) == MRBBC_CLS && cls_of(val)->gone && named_in(cls_of(val), c, name)) class_remove(cls_of(val), 0);
   if (tag_of(val) == MRBBC_CLS && cls_of(val)->anon && c == object_cls()) {
     if (cls_of(val)->own_name) free((void *)cls_of(val)->name);
     cls_of(val)->own_name = 0;
@@ -5835,7 +5861,41 @@ void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val)
  * no private_constant; this is CRuby's. */
 /* a class or module defined in c (`class Err < StandardError; end` in a body) is found by its full name, not in c's list of
  * constants: the value remove_const gives for it (a program that moves it, ActiveSupport's Enumerable::SoleItemExpectedError,
- * assigns it elsewhere; the name stays readable through c, which CRuby's removal would not leave) */
+ * assigns it elsewhere) */
+static int nested_class_value(MV *out, MClass *c, const char *name);
+/* whether k's name is the one a class of the name in c has */
+static int named_in(const MClass *k, const MClass *c, const char *name) {
+  if (k->anon || k->name == NULL) return 0;
+  return c == object_cls() ? strcmp(k->name, name) == 0 : static_full_name(k->name, c->name, name);
+}
+/* k's constant is removed (gone 1: no name finds k, or a class in it, and a class of the name is a new one) or set again (0).
+ * Before a removal the classes in k, which only their names tie to it, become entries of its constants. */
+static void class_remove(MClass *k, int gone) {
+  MClass *in;
+  MConst *e;
+  const size_t n = strlen(k->name);
+  if (k->gone == (unsigned)gone || builtin_class_p(k)) return;
+  if (gone) {
+    for (in = class_registry; in != NULL; in = in->next) {
+      const char *name = in->name;
+      if (in->anon || in->gone || strncmp(name, k->name, n) != 0 || name[n] != ':' || name[n + 1] != ':' ||
+          strstr(name + n + 2, "::") != NULL || const_find(k, name + n + 2) != NULL)
+        continue;
+      e = const_alloc();
+      e->sym = intern(name + n + 2);
+      e->priv = 0;
+      e->rom = 0;
+      set_obj(&e->val, MRBBC_CLS, in);
+      e->next = k->consts;
+      k->consts = e;
+    }
+  }
+  k->gone = gone != 0;
+  classes_removed = 1;
+  for (e = k->consts; e != NULL; e = e->next) {
+    if (tag_of(&e->val) == MRBBC_CLS && named_in(cls_of(&e->val), k, sym_name(const_sym(e)))) class_remove(cls_of(&e->val), gone);
+  }
+}
 static int nested_class_value(MV *out, MClass *c, const char *name) {
   char full[600];
   MClass *nested;
@@ -5995,7 +6055,7 @@ static MClass *scope_class(const char *path, size_t n) {
   const char *mark = find_in(path, n, "::<<"), *rest, *cut, *end = path + n;
   MClass *outer, *c;
   MConst *k;
-  if (mark == NULL) return find_joined(path, n, NULL, 0);
+  if (mark == NULL) return (c = find_joined(path, n, NULL, 0)) != NULL ? c : find_removed(path, n);
   outer = find_joined(path, (size_t)(mark - path), NULL, 0);
   rest = mark + 4;
   if (outer == NULL || rest == end) return outer;
@@ -6058,6 +6118,7 @@ static MClass *scope_find(const char *scope, size_t n) {
       core_buf[n] = '\0';
       m->cls = core_class(core_buf);
     }
+    if (m->cls == NULL) m->cls = find_removed(scope, n);
     m->path = scope;
     m->n = n;
   }
@@ -6082,6 +6143,11 @@ static int lex_scopes(MV *dst, const char *path, size_t n, const char *name) {
       MClass *nested = find_joined(path, n, name, m);
       if (nested != NULL) {
         set_obj(dst, MRBBC_CLS, nested);
+        return 1;
+      }
+      /* a scope is a name: the methods of a removed class of this one read its constants */
+      if ((c = find_removed(path, n)) != NULL && (k = const_find_sym(c->consts, sym)) != NULL) {
+        rc_fput(dst, k->val);
         return 1;
       }
     }
@@ -6119,7 +6185,7 @@ static void getconst_lex_walk(MV *dst, const char *scope, size_t n, const char *
         return;
       }
       if (c != NULL) {
-        MClass *nested = find_nested(c->name, name);
+        MClass *nested = find_nested(c, name);
         if (nested != NULL) {
           set_obj(dst, MRBBC_CLS, nested);
           return;
@@ -6160,7 +6226,7 @@ static void getconst_lex_walk(MV *dst, const char *scope, size_t n, const char *
         rc_fput(dst, k->val);
         return;
       }
-      nested = find_nested(c->name, name);
+      nested = find_nested(c, name);
       if (nested != NULL) {
         set_obj(dst, MRBBC_CLS, nested);
         return;
@@ -6327,7 +6393,7 @@ static void getconst_miss(MV *dst, const char *name, ConstCache *ce, MClass *cre
         ce->scope = NULL; ce->name = name; ce->val = *dst; cc_stamp(ce);
         return;
       }
-      nested = find_nested(m->name, name);
+      nested = find_nested(m, name);
       if (nested != NULL) {
         set_obj(dst, MRBBC_CLS, nested);
         ce->scope = NULL; ce->name = name; ce->val = *dst; cc_stamp(ce);
@@ -8676,21 +8742,11 @@ void mrbbc_raise_splat(const MV *args) {
 static int user_method(const MV *recv, const char *name, long argc) {
   MDef buf;
   const MDef *d;
+  MClass *core;
   if (alias_skips(recv, name)) return -1;
-  if (tag_of(recv) == MRBBC_HASH && hash_of(recv)->cls != NULL) {
-    /* the subclasses' methods (Hash's builtin of the name precedes Object's) */
-    MClass *c;
-    for (c = hash_of(recv)->cls, d = NULL; c != NULL && c != builtin_cls(BC_HASH) && d == NULL; c = c->super) d = find_def(c->defs, name, &buf);
-    return d == NULL ? -1 : check_arity(d, argc, 0);
-  }
-  if (tag_of(recv) == MRBBC_ARY && ary_cls(recv) != NULL) {
-    MClass *c;
-    for (c = ary_cls(recv), d = NULL; c != NULL && c != builtin_cls(BC_ARRAY) && d == NULL; c = c->super) d = find_def(c->defs, name, &buf);
-    return d == NULL ? -1 : check_arity(d, argc, 0);
-  }
-  if (tag_of(recv) == MRBBC_STR && str_of(recv)->sub) {
-    MClass *c;
-    for (c = str_cls(recv), d = NULL; c != NULL && c != builtin_cls(BC_STRING) && d == NULL; c = c->super) d = find_def(c->defs, name, &buf);
+  if ((core = value_core(recv)) != NULL) {
+    /* the subclasses' methods (the core class's builtin of the name precedes Object's) */
+    d = find_sub(class_of_value(recv), core, name, &buf);
     return d == NULL ? -1 : check_arity(d, argc, 0);
   }
   if (tag_of(recv) != MRBBC_OBJ) return -1;
@@ -9531,10 +9587,16 @@ static int exc_eq(const MV *a, const MV *b) {
 }
 
 RT_SHARED int value_eq(const MV *a, const MV *b) {
-  if (is_str(a) && is_str(b)) {
+  int own;
+  if (is_str(a) && !str_of(a)->sub && is_str(b)) {
     /* two Strings (the MRBBC_STR case below, ahead of the other tests): an include? of a list of words */
     const MStr *x = str_of(a), *y = str_of(b);
     return x->len == y->len && (x->len == 0 || (x->p[0] == y->p[0] && memcmp(x->p, y->p, (size_t)x->len) == 0));
+  }
+  if (value_core(a) != NULL && (own = user_method(a, "==", 1)) >= 0) {  /* a program subclass's own == */
+    MV r = nil_value();
+    call_user(&r, own, a, b);
+    return mrbbc_truthy_ptr(&r);
   }
   if ((tag_of(a) == MRBBC_CPX || tag_of(b) == MRBBC_CPX) && tag_of(a) != MRBBC_OBJ) return cpx_eq(a, b);
   if (tag_of(a) != MRBBC_OBJ && is_rational(b)) return rat_eq(b, a);
@@ -12322,18 +12384,25 @@ void mrbbc_binop_at(int op, MV *a) { mrbbc_binop(op, a, a, a + 1); }
 
 static void binop_rest(int op, MV *dst, const MV *a, const MV *b);
 
+/* a op b for an instance of a program's subclass of String, Array or Hash with an operator of its own (or != by its own ==);
+ * 0 when it has none */
+static int core_sub_op(int op, MV *dst, const MV *a, const MV *b) {
+  int id = user_method(a, op_method(op), 1);
+  if (id >= 0) {
+    call_user(dst, id, a, b);
+    return 1;
+  }
+  if (op != MRBBC_OP_NEQ || (id = user_method(a, "==", 1)) < 0) return 0;
+  call_user(dst, id, a, b);
+  if (!mrbbc_unwinding()) rc_fput(dst, bool_value(!mrbbc_truthy_ptr(dst)));
+  return 1;
+}
+
 /* The lowered code's slow path of an operator. A Float with a Float or an Integer under + - * / and the comparisons is
  * handled here first, in a function small enough to need no frame of its own (flt_op gives the same: Float's own
  * operators, which a top-level def does not shadow); everything else goes to binop_rest. */
 void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
-  if (tag_of(a) == MRBBC_STR && str_of(a)->sub) {
-    /* an instance of a program's subclass of String: the class's own operator */
-    int id = user_method(a, op_method(op), 1);
-    if (id >= 0) {
-      call_user(dst, id, a, b);
-      return;
-    }
-  }
+  if (tag_of(a) == MRBBC_STR && str_of(a)->sub && core_sub_op(op, dst, a, b)) return;
   if ((op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) && is_str(a) && is_str(b)) {
     /* String#== and #!= of two Strings (binop_rest's test, ahead of the others): a tokenizer's `c == "("` */
     const MStr *sa = str_of(a), *sb = str_of(b);
@@ -12423,6 +12492,7 @@ __attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, c
     proc_compose(dst, a, b, 1);
     return;
   }
+  if ((tag_of(a) == MRBBC_ARY || tag_of(a) == MRBBC_HASH) && value_core(a) != NULL && core_sub_op(op, dst, a, b)) return;
   if (tag_of(a) == MRBBC_TIME) {
     time_binop(op, dst, a, b);
     return;
@@ -13792,7 +13862,7 @@ void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
   if (idx->w & 1) {
     /* Array#[] of a small Integer (the case below), with the tests on the words */
     const MAry *a = plain_ary(recv);
-    if (a != NULL) {
+    if (a != NULL && HDR(a)->multi != MULTI_SUBCLASS) {
       /* in the word's width: a long is 32 bits on ILP32, where a[2**40] would wrap to a[0] */
       SWord i = (SWord)idx->w >> 1;
       if (i < 0) i += a->len;
@@ -13801,7 +13871,7 @@ void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
     }
   }
 #endif
-  if (tag_of(recv) == MRBBC_ARY && tag_of(idx) == MRBBC_INT) {
+  if (tag_of(recv) == MRBBC_ARY && tag_of(idx) == MRBBC_INT && (ary_cls(recv) == NULL || user_method(recv, "[]", 1) < 0)) {
     const MAry *a = ary_of(recv);
     long i = index_long(idx);
     if (i < 0) i += a->len;
@@ -13859,8 +13929,7 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
     return;
   }
   /* a program's own [] on an object (the receiver's class, or a superclass of it) */
-  if ((tag_of(recv) == MRBBC_OBJ || tag_of(recv) == MRBBC_HASH || (tag_of(recv) == MRBBC_STR && str_of(recv)->sub)) &&
-      (id = user_method(recv, "[]", 1)) >= 0) {
+  if ((tag_of(recv) == MRBBC_OBJ || value_core(recv) != NULL) && (id = user_method(recv, "[]", 1)) >= 0) {
     call_user(dst, id, recv, idx);
     return;
   }
@@ -13996,7 +14065,7 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
 void mrbbc_getidx0(MV *dst, const MV *recv) {
   MV zero;
   const MAry *a = plain_ary(recv);
-  if (a != NULL) {
+  if (a != NULL && HDR(a)->multi != MULTI_SUBCLASS) {
     /* x[0] of an Array */
     rc_fput(dst, a->len > 0 ? a->items[0] : nil_value());
     return;
@@ -14052,7 +14121,8 @@ void mrbbc_setidx(const MV *recv, const MV *idx, const MV *v) {
   MAry *a;
   long i;
   MV item = *v;
-  if (tag_of(recv) == MRBBC_ARY && tag_of(idx) == MRBBC_INT && !HDR(ptr_of(recv))->frozen) {
+  if (tag_of(recv) == MRBBC_ARY && tag_of(idx) == MRBBC_INT && !HDR(ptr_of(recv))->frozen &&
+      (ary_cls(recv) == NULL || user_method(recv, "[]=", 2) < 0)) {
     a = ary_of(recv);
     i = index_long(idx);
     if ((unsigned long)i < (unsigned long)a->len) {
@@ -14065,8 +14135,8 @@ void mrbbc_setidx(const MV *recv, const MV *idx, const MV *v) {
     return;
   }
   if (fiber_storage_aset(recv, idx, v)) return;  /* Fiber[key] = v */
-  if (tag_of(recv) == MRBBC_OBJ || tag_of(recv) == MRBBC_HASH) {
-    /* a program's own []= on an object (or a Hash of a program's subclass): called with the index and the value, its result
+  if (tag_of(recv) == MRBBC_OBJ || value_core(recv) != NULL) {
+    /* a program's own []= on an object (or a Hash, Array or String of a program's subclass): called with the index and the value, its result
      * is the assignment's (ignored) */
     int id = user_method(recv, "[]=", 2);
     if (id >= 0) {
@@ -15151,25 +15221,29 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
 #ifdef MRBBC_USED_SEND0
   BUILTIN_USED(MRBBC_USED_SEND0, "mrbbc_send0", m);
 #endif
-  /* !, and size and empty? of a String or an Array, in a small frame, ahead of the tests of the receivers with send0s of their own
-   * (none of which answers these differently); the rest in send0_full */
+  /* !, nil? and the common questions to a String or an Array, in a small frame, ahead of the tests of the receivers with
+   * send0s of their own (none of which answers these differently); the rest in send0_full */
   if (m == MRBBC_M_NOT) {
     *dst = bool_value(tag_of(recv) == MRBBC_NIL || tag_of(recv) == MRBBC_FALSE);
     return;
   }
-  if (m == MRBBC_M_SIZE || m == MRBBC_M_LENGTH) {
-    if (is_str(recv)) {
-      mv_fstore(dst, int_value(str_of(recv)->len));
-      return;
+  if (is_str(recv)) {
+    switch (m) {
+      case MRBBC_M_SIZE: case MRBBC_M_LENGTH: case MRBBC_M_BYTESIZE: mv_fstore(dst, int_value(str_of(recv)->len)); return;
+      case MRBBC_M_EMPTY_P: rc_fput(dst, bool_value(str_of(recv)->len == 0)); return;
+      case MRBBC_M_TO_S:
+        if (str_of(recv)->sub) break; /* (a copy) */
+        rc_fput(dst, *recv);
+        return;
+      default: break;
     }
-    if (is_ary(recv)) {
-      mv_fstore(dst, int_value(ary_of(recv)->len));
-      return;
+  } else if (is_ary(recv)) {
+    switch (m) {
+      case MRBBC_M_SIZE: case MRBBC_M_LENGTH: mv_fstore(dst, int_value(ary_of(recv)->len)); return;
+      case MRBBC_M_EMPTY_P: rc_fput(dst, bool_value(ary_of(recv)->len == 0)); return;
+      case MRBBC_M_LAST: rc_fput(dst, ary_of(recv)->len ? ary_of(recv)->items[ary_of(recv)->len - 1] : nil_value()); return;
+      default: break;
     }
-  }
-  if (m == MRBBC_M_EMPTY_P && (is_str(recv) || is_ary(recv))) {
-    mv_fstore(dst, bool_value((is_str(recv) ? str_of(recv)->len : ary_of(recv)->len) == 0));
-    return;
   }
   send0_full(dst, recv, m);
 }
@@ -19407,7 +19481,7 @@ static void wi_class_body(WImg *w, WBuf *b, const MClass *c) {
   long i;
   wb_str(b, cls_plain_name(c));
   wb_str(b, c->name);
-  wb_byte(b, c->anon);
+  wb_byte(b, c->anon | c->gone << 1);
   wb_byte(b, c->is_module);
   wb_byte(b, c->is_struct);
   wb_byte(b, c->is_data);
@@ -20095,7 +20169,9 @@ static void ri_class_body(RImg *r, MClass *c, int fill_only) {
       return;
     }
     c->name = name;
-    c->anon = anon;
+    c->anon = anon & 1;
+    c->gone = anon >> 1;
+    if (c->gone) classes_removed = 1;
     c->is_module = is_module;
     c->is_struct = is_struct;
     c->is_data = is_data;
@@ -27899,6 +27975,61 @@ static __attribute__((noinline)) void append_full(MV *dst, const MV *recv, const
   s->p[s->len] = '\0';
   rc_fput(dst, roots[0]);
   mrbbc_gc_leave(&frame);
+}
+
+/* Strings that are only appended or added (mrbrt.h, PIECE) */
+static int append_plain(const MV *v) { return is_str(v) && !str_of(v)->sub && !HDR(ptr_of(v))->frozen; }
+int mrbbc_append_lit(MV *a, const char *p, long n) {
+  if (!append_plain(a)) return 0;
+  if (n > 0) strcat_bytes(str_of(a), p, n, MRBBC_ENC_UTF8, 0);
+  return 1;
+}
+int mrbbc_append_own(MV *a) {
+  const MStr *o;
+  if (!is_str(a + 1) || !append_plain(a)) return 0;
+  o = str_of(a + 1);
+  if (o->enc != str_of(a)->enc || o == str_of(a)) return 0;
+  strcat_bytes(str_of(a), o->p, o->len, o->enc, 1);
+  return 1;
+}
+int mrbbc_append_chr(MV *a) {
+  char ch;
+  if (tag_of(a + 1) != MRBBC_INT || int_of(a + 1) < 0 || int_of(a + 1) > 127 || !append_plain(a)) return 0;
+  ch = (char)int_of(a + 1);
+  strcat_bytes(str_of(a), &ch, 1, MRBBC_ENC_USASCII, 1);
+  return 1;
+}
+void mrbbc_strcat_lit(MV *dst, const char *p, long n) {
+  MV lit[1];
+  MrbbcGCFrame frame;
+  if (is_str(dst) && !HDR(ptr_of(dst))->frozen) {
+    if (n > 0) strcat_bytes(str_of(dst), p, n, MRBBC_ENC_UTF8, 0);
+    return;
+  }
+  mrbbc_gc_enter(&frame, lit, 1);
+  mrbbc_str_new(&lit[0], p, n);
+  mrbbc_strcat(dst, &lit[0]);
+  mrbbc_gc_leave(&frame);
+}
+int mrbbc_add_lit(MV *a, const char *p, long n) {
+  const MStr *s;
+  MStr *t;
+  long len, k;
+  int ascii = 1;
+  if (!is_str(a) || str_of(a)->sub) return 0;
+  s = str_of(a);
+  len = s->len;
+  for (k = 0; k < n && ascii; k++) ascii = (unsigned char)p[k] < 0x80;
+  if ((s->enc != MRBBC_ENC_UTF8 && !ascii) || n > LONG_MAX - len) return 0; /* (str_op picks the encoding) */
+  t = new_str_storage(len + n);
+  if (len > 0) memcpy(t->p, s->p, (size_t)len);
+  if (n > 0) memcpy(t->p + len, p, (size_t)n);
+  t->p[len + n] = '\0';
+  t->len = len + n;
+  t->enc = s->enc;
+  if (ascii && str_ascii_known(s)) t->ascii_len = len + n;
+  rc_fput(a, ptr_value(MRBBC_STR, t));
+  return 1;
 }
 
 typedef struct JoinFrame {
@@ -39689,6 +39820,7 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
           }
           rc_push_item(dst, e->val);
           *pp = (*pp)->next;
+          if (tag_of(dst) == MRBBC_CLS && named_in(cls_of(dst), cls_of(recv), key)) class_remove(cls_of(dst), 1);
           meth_epoch++; /* the constant caches */
           return;
         }
@@ -39696,6 +39828,9 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
       {
         MV v;
         if (nested_class_value(&v, cls_of(recv), key)) {
+          check_mutable(recv);
+          class_remove(cls_of(&v), 1);
+          meth_epoch++;
           rc_push_item(dst, v);
           return;
         }

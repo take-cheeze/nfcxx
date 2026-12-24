@@ -1,0 +1,4 @@
+1
+inferred: (call-effects "put" (returns void (intact 0 0)) (nothrow) (noescape) (closed) (args (write (struct "R")) (read int)))
+inferred: (call-effects "f" (returns void (intact 0 0)) (nothrow) (noescape) (closed) (args (write (struct "R"))))
+f: loan-conflict: y (Y)
