@@ -108,4 +108,7 @@ function put(a, i, v) { a[i] = v; return a.length; }
 function putStrict(a, i, v) { "use strict"; a[i] = v; return a.length; }
 const short = [1, 2]; Object.defineProperty(short, "length", { writable: false });
 log(put([1, 2], 2, 9), put(short, 2, 9), put(short, 1, 8), short); try { log(putStrict(short, 2, 9)); } catch (e) { log(e.name); }
+// Two regular expression literals in one function: each keeps its own program.
+function patterns(s) { let n = 0; for (let i = 0; i < 3; i++) { if (/^a+$/.test(s)) n += 1; if (/b/i.test(s)) n += 10; } return n; }
+log(patterns("aa"), patterns("B"), patterns("ab"), patterns("c"));
 console.log(out.join("\n"));

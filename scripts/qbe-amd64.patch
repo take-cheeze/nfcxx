@@ -143,6 +143,12 @@
 @@ -308,0 +309,2 @@
 +	fn->locs = fn->slot;	/* before spill.c adds its slots */
 +	fn->guard = fn->locs > 0 || fn->dynalloc;
+--- a/cfg.c
++++ b/cfg.c
+@@ -351 +351,2 @@ multloop(Blk *hd, Blk *b)
+-	b->loop *= 10;
++	if (b->loop <= INT_MAX / 10)
++		b->loop *= 10;
 --- a/main.c
 +++ b/main.c
 @@ -10,0 +11,27 @@

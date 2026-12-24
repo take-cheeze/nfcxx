@@ -1,0 +1,1 @@
+- Path B: a function with more than ten loops inside each other could stop QBE with an assertion (the weight of a loop did not fit in an `int`).
