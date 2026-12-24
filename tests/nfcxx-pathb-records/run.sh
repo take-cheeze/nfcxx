@@ -36,7 +36,7 @@ refuse() {
 
 # the default backend: the compile, then the rule for its status (gcc, with the driver's argv)
 exp_default="RUN	/r/scripts/pathb-cc.rb	-std=c++23	-I/x	a/foo.cc	-o	foo.o
-CHECK	gcc	nfcxx: Path B did not build a/foo.cc (status 	); building the program with the gcc backend, which compiles with C semantics (-fwrapv -fno-strict-aliasing)	env	NFCXX_BACKEND=gcc	/r/nfcxx	-c	a/foo.cc"
+CHECK	gcc	nfcxx: Path B did not build a/foo.cc (status 	); building the program with the gcc backend, which compiles with C semantics (-fwrapv -fno-strict-aliasing)	env	NFCXX_BACKEND=gcc	/r/nfcxx	-fno-omit-frame-pointer	-c	a/foo.cc"
 unset OS OUT FILES CFLAGS
 expect "default backend: no -o names the object by the source (foo.o), the gcc rule" "$exp_default"
 
@@ -48,7 +48,7 @@ unset DB
 
 # -o names the one object
 exp_o="RUN	/r/scripts/pathb-cc.rb	-std=c++23	-I/x	a/foo.cc	-o	out/x.o
-CHECK	gcc	nfcxx: Path B did not build a/foo.cc (status 	); building the program with the gcc backend, which compiles with C semantics (-fwrapv -fno-strict-aliasing)	env	NFCXX_BACKEND=gcc	/r/nfcxx	-c	a/foo.cc"
+CHECK	gcc	nfcxx: Path B did not build a/foo.cc (status 	); building the program with the gcc backend, which compiles with C semantics (-fwrapv -fno-strict-aliasing)	env	NFCXX_BACKEND=gcc	/r/nfcxx	-fno-omit-frame-pointer	-c	a/foo.cc"
 OS=1 OUT=out/x.o expect "-o: the output names the object" "$exp_o"
 unset OS OUT
 
@@ -67,7 +67,7 @@ unset DB MODOPTS
 
 # .cu inputs: their host copies are the files (the object takes the copy's basename)
 exp_cu="RUN	/r/scripts/pathb-cc.rb	-std=c++23	-I/x	/cache/k/kern.cu	-o	kern.o
-CHECK	gcc	nfcxx: Path B did not build /cache/k/kern.cu (status 	); building the program with the gcc backend, which compiles with C semantics (-fwrapv -fno-strict-aliasing)	env	NFCXX_BACKEND=gcc	/r/nfcxx	-c	a/foo.cc"
+CHECK	gcc	nfcxx: Path B did not build /cache/k/kern.cu (status 	); building the program with the gcc backend, which compiles with C semantics (-fwrapv -fno-strict-aliasing)	env	NFCXX_BACKEND=gcc	/r/nfcxx	-fno-omit-frame-pointer	-c	a/foo.cc"
 FILES="-I/x /cache/k/kern.cu" expect "a .cu copy: the object takes the copy's basename" "$exp_cu"
 unset FILES
 

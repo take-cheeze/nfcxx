@@ -292,7 +292,7 @@ def run_loop(args, state, ld_available)
     elsif a == "-fno-sanitize=address" then state.asan = 0
     elsif starts_with?(a, "-fsanitize-")
       raise NfcxxExit.new("nfcxx: #{a} is not supported (only -fsanitize=address; docs/notes/asan.md)", 2)
-    elsif a == "-fno-omit-frame-pointer" || a == "-fomit-frame-pointer" then state.asanopts << a
+    elsif PathbOptions::FRAMES.include?(a) then state.asanopts << a
     elsif starts_with?(a, "--dialect=")
       state.dialect = a[10..]
       state.dialect_asked = 1

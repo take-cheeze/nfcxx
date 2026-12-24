@@ -125,6 +125,9 @@ struct LowerOptions {
   // RECV_GUARD only in the bodies of these methods (Owner#name, or Owner.name for a singleton method) and their blocks; a
   // trailing /bK is ignored, so a hot list works as it is. Empty: everywhere. (--recv-guards-in=FILE)
   std::set<std::string> recv_guards_in;
+  // The inline path of an operator on small integers only in the bodies of these methods (named as in recv_guards_in) and their
+  // blocks; elsewhere the runtime does it, except where both operands are proved small. Empty: everywhere. (--int-inline-in=FILE)
+  std::set<std::string> int_inline_in;
   // Call facts: after x.m1 returns, x is an instance of m1's one class, so a later x.m2 keeps the arms of that class's chain
   // (call_facts_prepare, call_facts_send_prepare; codegen_call_facts.rb). On by default; --no-call-facts disables it.
   bool call_facts = true;
