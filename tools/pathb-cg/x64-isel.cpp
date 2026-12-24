@@ -673,7 +673,7 @@ struct X64Sel : Sel {
           int64_t lo = f.num(i.a), hi = f.num(i.b);
           o.op = MImm;
           if (lo || hi) {
-            o.op = MLoad;
+            o.op = MLoad;   // (a Y: 16 bytes for both halves)
             o.size = 16;
             o.mem.on = true;
             o.mem.fcon = pool.get(lo, 16, hi);
@@ -681,12 +681,37 @@ struct X64Sel : Sel {
           return out(o);
         }
         o.a = use(i.a, i.cc == VBcast ? i.acls : (uint8_t)X);
-        if (i.cc < VBcast) {
-          o.tied = true;
-          o.comm = i.cc == VAdd || i.cc == VMul || i.cc == VAnd || i.cc == VOr || i.cc == VXor || i.cc == VEq;
+        if (i.cc == VHalf && !i.aux) {
+          o.op = MMov;
+          return out(o);
         }
-        if (i.b) o.b = use(i.b, X);
-        else o.hasimm = true, o.imm = i.aux;
+        if (i.cc < VBcast || i.cc == VMull || i.cc == VPack || i.cc == VShuf2 || i.cc == VPerm2 || i.cc == VCmpf) {
+          o.tied = !f.blk[cb].wide;
+          o.comm = i.cc == VAdd || i.cc == VMul || i.cc == VAnd || i.cc == VOr || i.cc == VXor || i.cc == VEq;
+          if (Ref x = i.a, y = i.b; !o.tied && y) {   // (VEX: from any address)
+            Ins *l = loaded(y, p);
+            if (!l && (o.comm || i.cc == VMull)) l = loaded(x, p), std::swap(x, y);
+            if (l && l->cls == i.cls && l->size == o.sz && x != y) {
+              o.mem = address(l->a);
+              o.a = use(x, X);
+              o.imm = i.aux;
+              return out(o);
+            }
+          }
+        }
+        if (i.b) o.b = use(i.b, X), o.bmem = f.blk[cb].wide && !o.tied;
+        else o.hasimm = true;
+        o.imm = i.aux;
+        return out(o);
+      }
+      case Maskload: case Maskstore: {
+        const bool to = i.op == Maskstore;
+        MIns o = make(MVec, i.cls, i.to);
+        o.cc = to ? VMaskstore : VMaskload;
+        o.size = i.size;
+        o.a = use(to ? i.a : i.b, X);
+        if (to) o.b = use(i.aux, X);
+        o.mem = address(to ? i.b : i.a);
         return out(o);
       }
       case Cast: {

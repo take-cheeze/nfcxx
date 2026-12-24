@@ -253,7 +253,7 @@ void count_uses(Fn &f) {
         CallInfo &c = f.calls[i.aux];
         u(c.env);
         for (Arg &a : c.args) u(a.r);
-      } else if (i.op == Select) {
+      } else if (i.op == Select || i.op == Maskstore) {
         u(i.aux);
       }
     }
@@ -291,6 +291,8 @@ struct Opt {
     switch (i.op) {
       case Store: return second ? P : i.size == 8 ? L : W;
       case Load: case Vload: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: return second ? i.cls : P;
+      case Maskload: return second ? X : P;
+      case Maskstore: return second ? P : X;
       case Ext: return W;
       case Sar: case Shr: case Shl: return second ? W : i.cls;
       case Vec: return i.cc == VConst ? (uint8_t)L : i.cc == VBcast ? i.acls : (uint8_t)X;
@@ -687,6 +689,7 @@ struct Opt {
         clobber(i.b, i.size);
         return hold(i.b, i.size, i.cls, i.a);
       case Load: return hold(i.a, i.size, i.cls, i.to);
+      case Maskstore: return clobber(i.b, 32);
       case Blit: return clobber(i.b, i.aux);
       case Xadd: case Cmpxchg0: case Cmpxchg1:
         barrier();
@@ -770,6 +773,7 @@ struct Opt {
         i.a = find(i.a, uclass(i, false));
         i.b = find(i.b, uclass(i, true));
         if (i.op == Select) i.aux = find(i.aux, W);
+        if (i.op == Maskstore) i.aux = find(i.aux, X);
         if (i.op == Call) {
           CallInfo &c = f.calls[i.aux];
           c.env = find(c.env);
@@ -800,7 +804,7 @@ struct Opt {
         int32_t aux = i.op == Vec || i.op == Select || i.op == Tlv ? i.aux : 0;
         for (int32_t e = table[slot(key, i.a, i.b)]; e >= 0; e = ents[e].next) {
           Ent &x = ents[e];
-          if (x.key == key && x.aux == aux && x.a == i.a && x.b == i.b && dominates(x.to, bi)) {
+          if (x.key == key && x.aux == aux && x.a == i.a && x.b == i.b && dominates(x.to, bi) && (i.cls != Y || f.blk[f.tmp[x.to].blk].wide == b.wide)) {   // (a Y does not leave its loop)
             rep[i.to] = x.to;
             i.op = Nop;
             hit = true;
@@ -839,7 +843,7 @@ struct Opt {
   bool changed = false;
   static bool pure(uint8_t op) {
     switch (op) {
-      case Nop: case Load: case Vload: case Store: case Call: case Vastart: case Ehptr: case Ehsel: case Callhi: case Rethi: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: return false;
+      case Nop: case Load: case Vload: case Store: case Call: case Vastart: case Ehptr: case Ehsel: case Callhi: case Rethi: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: case Maskload: case Maskstore: return false;
     }
     return true;
   }
@@ -1227,7 +1231,7 @@ struct NullChecks {
     };
     auto args = [&](const Ins &i) {
       u(i.a), u(i.b);
-      if (i.op == Select) u(i.aux);
+      if (i.op == Select || i.op == Maskstore) u(i.aux);
     };
     for (int32_t b : f.order) {
       for (const Phi &p : f.blk[b].phi) phis[p.to] = &p;
@@ -1236,7 +1240,7 @@ struct NullChecks {
             u(f.calls[i.aux].env);
             for (const Arg &a : f.calls[i.aux].args) u(a.r);
             [[fallthrough]];
-          case Store: case Vload: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: case Vastart: args(i);
+          case Store: case Maskstore: case Vload: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: case Vastart: args(i);
         }
       u(f.blk[b].jarg);
     }
@@ -1348,9 +1352,18 @@ void optimize(Module &m, Fn &f) {
     repair(f);
     place(f);
   }
-  if (vectorize(f, opt)) {
+  if (opt.vec && !opt.nofp && heads(f)) {
     repair(f);
     place(f);
+  }
+  bool vec = false;
+  for (auto pass : {vectorize, straight})
+    if (pass(f, opt)) {
+      repair(f);
+      place(f);
+      vec = true;
+    }
+  if (vec) {
     Opt o(f, opt.ptr());
     o.gvn();
     if (o.changed) {

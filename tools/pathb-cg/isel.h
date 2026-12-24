@@ -64,7 +64,7 @@ struct Sel {
   static MIns make(uint8_t op, uint8_t c, int32_t d = 0) {
     MIns i;
     i.op = op;
-    i.sz = c == L || c == D ? 8 : c == X ? 16 : 4;
+    i.sz = c == L || c == D ? 8 : c == X ? 16 : c == Y ? 32 : 4;
     i.fp = isfp(c);
     i.d = d;
     return i;
@@ -591,7 +591,7 @@ struct Sel {
         o.mem.slot = obj[i.to];
         return out(o);
     }
-    if (i.op == Vastart || i.op == Vload || i.op == Xadd || i.op == Cmpxchg1 || need[i.to]) operation(i, p);
+    if (i.op == Vastart || i.op == Maskstore || i.op == Vload || i.op == Xadd || i.op == Cmpxchg1 || need[i.to]) operation(i, p);
   }
   void alloca(const Ins &i) {
     const int64_t unit = mf.mc->arch == CK ? 4 : 16;
@@ -667,7 +667,7 @@ struct Sel {
         const Ins &i = v[k];
         ver[b][k] = n;
         switch (i.op) {
-          case Store: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: case Vastart: n++; break;
+          case Store: case Maskstore: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: case Vastart: n++; break;
           case Call:
             n++;
             mf.twice = mf.twice || returnstwice(i.a);
@@ -795,6 +795,8 @@ struct Sel {
       q.depth = b.depth;
       q.loop = b.loop >= 0 ? pos[b.loop] : -1;
       q.cold = b.cold;
+      q.wide = b.wide != 0;
+      q.zero = b.zero;
     }
     for (size_t k = nb; k-- > 0;) {
       cb = f.order[k];

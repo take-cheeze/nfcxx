@@ -226,7 +226,7 @@ struct Emit {
     int32_t to = b;
     for (int k = 0; k < 64; k++) {
       const MBlk &x = f.blk[to];
-      if (!x.ins.empty() || x.jt != Jjmp || x.pad >= 0) return to;
+      if (!x.ins.empty() || x.zero || x.jt != Jjmp || x.pad >= 0) return to;
       to = x.s1;
     }
     return b;   // (a loop of nothing, or a chain that long)

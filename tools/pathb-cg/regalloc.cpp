@@ -171,7 +171,7 @@ struct Alloc_ {
   std::vector<Loop> loops;
 
   // (a call keeps the registers of its kind that are saved: 8 bytes of them)
-  bool kept(int32_t v) const { return f.cls[v] != X && (mc.saved & mc.regs[kind(f.cls[v])]); }
+  bool kept(int32_t v) const { return f.cls[v] < X && (mc.saved & mc.regs[kind(f.cls[v])]); }
   void entry(int32_t k) {
     const MBlk &b = f.blk[k];
     for (int c = 0; c < 2; c++) {
@@ -379,7 +379,7 @@ struct Alloc_ {
         RegSet F = fixedregs(f, x);
         if (x.op == MCall && (mc.saved & mc.regs[1]))
           for (size_t j = inr[1].size(); j-- > 0;)
-            if (int32_t v = inr[1][j]; f.cls[v] == X && stamp[v] != clock) event(i, EvictBefore, v);
+            if (int32_t v = inr[1][j]; f.cls[v] >= X && stamp[v] != clock) event(i, EvictBefore, v);
         // which operands stay in memory
         for (int32_t v : U) {
           if (inW[v] || fixed[v] == clock) continue;
@@ -388,7 +388,7 @@ struct Alloc_ {
           bool can = !remat[v] && ((only == 1 && x.amem) || (only == 2 && x.bmem));
           if (can && only == 2 && x.mem.on) can = false;
           if (can && kind(f.cls[v]) == 1 && f.cls[v] == D && x.sz == 4 && x.op != MCvt) can = false;
-          if (can && (nu[v] >= Inf || nu[v] > i + 12 || f.cls[v] == X)) stamp[v] = -clock;   // (from its slot)
+          if (can && (nu[v] >= Inf || nu[v] > i + 12 || f.cls[v] >= X)) stamp[v] = -clock;   // (from its slot)
         }
         // room: what has to be outside of F
         bool dtied = x.tied && x.d && x.fd == NoReg;
@@ -571,13 +571,13 @@ struct Alloc_ {
     std::vector<std::pair<int32_t, std::vector<Seg>>> objs;
     for (size_t i = 0; i < vals.size(); i++) {
       if (find((int32_t)i) != (int32_t)i) continue;
-      uint32_t size = f.cls[vals[i]] == X ? 16 : mc.word;   // (a phi and its arguments are of one class)
+      uint32_t size = f.cls[vals[i]] >= X ? bytes(f.cls[vals[i]]) : mc.word;   // (a phi and its arguments are of one class)
       size_t o = 0;
       size_t from = objs.size() > 64 ? objs.size() - 64 : 0;
       for (o = from; o < objs.size(); o++)
         if (!f.twice && f.objs[objs[o].first].size == size && !meet(objs[o].second, seg[i])) break;
       if (o == objs.size()) {
-        f.objs.push_back({size, size});
+        f.objs.push_back({size, std::min(size, 16u)});   // (as the frame is: 32 bytes are read and written unaligned)
         objs.push_back({(int32_t)f.objs.size() - 1, {}});
       }
       join(objs[o].second, seg[i]);
@@ -666,7 +666,7 @@ struct Alloc_ {
     reg[v] = NoReg;
   }
 
-  static uint8_t bytes(uint8_t c) { return c == L || c == D ? 8 : c == X ? 16 : 4; }
+  static uint8_t bytes(uint8_t c) { return c == L || c == D ? 8 : c == X ? 16 : c == Y ? 32 : 4; }
   void mov(int d, int s, uint8_t cls) {
     MIns i;
     bool df = isfreg(d), sf = isfreg(s);
@@ -1119,6 +1119,7 @@ struct Alloc_ {
         } else {
           MBlk x;
           x.split = true;
+          x.wide = f.blk[k].wide && t.wide;
           x.jt = Jjmp;
           x.s1 = s;
           x.pad = t.pad;   // (a landing pad of its own, with the same entry in the tables)
@@ -1196,6 +1197,11 @@ struct Alloc_ {
       }
     }
     liveness();
+    for (const MBlk &b : f.blk)
+      if (b.zero) succs(b, [&](int32_t s) {
+        for (const Live &l : bi[s].in)
+          if (f.cls[l.v] == Y) throw Error{"a vector of 32 bytes behind its loop"};
+      });
     belady();
     slots();
     assign();

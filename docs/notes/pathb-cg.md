@@ -2,7 +2,7 @@
 
 `tools/pathb-cg` makes the assembly for x86-64, arm64 and riscv64 Linux, arm64 macOS, x86-64 Windows, 32-bit x86 (real mode as well) and bare-metal C-SKY. `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
 (`scripts/pathb-cg.rb`) at the first compile, and uses QBE when it cannot be built, for the targets it does not have, and for
-`--avx2`. `NFCXX_PATHB_CODEGEN=qbe` is QBE, `=own` insists on this one.
+`--avx2` on riscv64 (QBE has vectors of RVV there). `NFCXX_PATHB_CODEGEN=qbe` is QBE, `=own` insists on this one.
 
 It reads QBE's IL and writes assembly text, as QBE does, so nothing around it changes: the emitter with its lowerings, the driver's
 work on the text, `tools/qbe-as`. That also makes the fallback simple. A function it does not compile is left in the IL that it
@@ -206,29 +206,74 @@ QBE's `rv64` has no exceptions, and stops at some functions (moves between two s
 
 ## Loops of vectors
 
-`-V` (the driver's default) turns `vec.cpp` on: a counted loop whose body is one line of blocks (after the small branches have become
-conditional moves) and works on elements of arrays gets a loop of 16-byte vectors (SSE2) in front of it, and the scalar loop does what
-is left. The head of the file has the blocks. Different from QBE's `vec.c`:
+`-V` (the driver's default) turns `vec.cpp` on: a counted loop that works on elements of arrays gets a loop of 16-byte vectors (SSE2) in
+front of it, and the scalar loop does what is left. The head of the file has the blocks. Different from QBE's `vec.c`:
 
-- The number of iterations is computed before the loop, so no comparison in it can overflow, and unsigned, pointer and `!=` tests work.
+- The number of iterations is computed before the loop, so no comparison in it can overflow, and unsigned, pointer and `!=` tests work, up or
+  down, with any step that is a power of two.
 - The addresses are copied as they are; only their step is analysed. Two arrays of which one is written are compared as the exact
-  ranges `[first, first + length)` at run time.
-- A choice between two values is a mask, whether it was a branch or a comparison used as a number.
+  ranges `[first, first + length)` at run time. A 32-bit index whose extension the loop's test does not vouch for (`a[2 * i + 1]`, or an unsigned one
+  in a loop that counts with a sign) has its last value compared before the loop.
+- The body may have branches: it becomes one line of instructions, each with the condition that it is under, and masks choose where the ways meet.
 
-Taken: `w`, `l`, `s` and `d` elements, all of one size; add, sub, mul (not `l`), div of floats, and, or, xor, shifts by constants, neg,
-comparisons of `w`, the index itself as a value, several inductions, and the reductions add, sub, and, or, xor (of floats with `-F`).
+Taken:
 
-What QBE has and this has not: 32-byte vectors (`-Y`), straight-line code as vectors (SLP), loops that count down, steps of two elements,
-stores under a condition, and elements of two sizes (`int` to `double`). Those stay scalar.
+- elements of 1, 2, 4 and 8 bytes, ints and floats. With two sizes in a loop the largest fills a vector and the others are in the low part of one:
+  `char` or `short` to `int`, `int` to `double`, and back. A loop of bytes or shorts only, of which no operation needs the high bits, has them as lanes;
+- add, sub, mul (not of 64 bits), div of floats, and, or, xor, shifts by constants, neg, the conversions, comparisons (of 64-bit ints with `-Y`),
+  the index itself as a value, several inductions;
+- the reductions add, sub, and, or, xor (of floats with `-F`), the least and the greatest of ints; also under a condition;
+- a step of one element back, in a loop either way, and of two: one element of two is read, or both are read or written.
 
-40,000 passes over 4,096 elements, seconds (best of several):
+Left scalar, because the vectors would touch memory that the scalar loop does not:
 
-| loop | scalar | QBE | pathb-cg | gcc -O2 |
-|---|---|---|---|---|
-| `a[i] = b[i] + c[i]`, float | 0.068 | 0.024 | 0.012 | 0.040 |
-| `a[i] += b[i] * k`, double | 0.079 | 0.049 | 0.027 | 0.045 |
-| `s += a[i] * 3`, int | 0.084 | 0.031 | 0.030 | (closed form) |
-| `a[i] = min(b[i], m)`, int | 0.057 | 0.050 | 0.015 | 0.043 |
+- a store under a condition with SSE2, unless the other way stores at the same address too. To write the old value back is a write that another
+  thread, or a page that is only read, sees (QBE does it all the same: `tri` in its `vec-if.ssa`, `fguard` in `vec-fif.ssa`). The same for a load under a condition whose address is not read in any case. `-Y` has
+  `vpmaskmov` for elements of 4 and 8 bytes;
+- a store at every other element (QBE writes the ones between back).
+
+And because of a lesser worth: products and signed right shifts of 64 bits, calls, loops with a second exit, an outer loop, loads by an index from an array, floats to unsigned.
+A loop whose body has a check left (`pathb_check`) has a second exit.
+
+`slp.cpp` does the same without a loop: four stores of 4 bytes side by side, or two of 8, whose values come from the same operations of loads side by side,
+constants, or one value for all. All is done at the place of the last store. Where a load stands behind one of the stores and may read what that wrote, a comparison
+of the addresses chooses between the vectors and the scalar code. There has to be an operation: a mere copy would wait for the smaller
+stores that made it. It is always 16 bytes, and SSE.
+
+With `-Y` (`--avx2`) the vectors have 32 bytes (class `Y`), and the instructions are AVX2's. Only the blocks of the vector loop, the one before it (the
+constants) and the one behind it (the sums) are written in VEX (`Blk::wide`), and the last of them ends with `vzeroupper`: no 32-byte value
+lives longer, so the calls, returns and SSE instructions of the rest never meet a register whose high half is in use, and that code is the same
+as without `-Y`. The value numbering takes no `Y` from another loop for that reason. VEX instructions have a result register of their own and
+read memory at any address, so loads become operands. The frame stays aligned on 16 bytes. A loop of a known length under one 32-byte vector, or with accesses less than that
+apart, gets 16-byte ones. One that turns out to have fewer iterations than a vector has lanes runs in the scalar code: there is no 16-byte loop between. There is no other effect: no fused multiply-add, no AVX outside of loops.
+
+40,000 passes over 4,096 elements, seconds of processor time (the best of 60 parts, on a shared machine). QBE's columns are its `-V` and `-V -Y`, gcc's `-O2`
+and `-O2 -mavx2`:
+
+| loop | scalar | QBE | pathb-cg | gcc | QBE `-Y` | pathb-cg `-Y` | gcc `-mavx2` |
+|---|---|---|---|---|---|---|---|
+| `a[i] = b[i] + c[i]`, float | 0.127 | 0.127 | 0.032 | 0.039 | 0.127 | 0.016 | 0.042 |
+| `a[i] += b[i] * k`, double | 0.108 | 0.127 | 0.052 | 0.051 | 0.127 | 0.030 | 0.061 |
+| `s += a[i] * 3`, int | 0.105 | 0.030 | 0.035 | 0.042 | 0.014 | 0.011 | 0.042 |
+| `a[i] = min(b[i], m)`, int | 0.111 | 0.145 | 0.030 | 0.043 | 0.139 | 0.015 | 0.035 |
+| `a[i] = b[i] * c[i] + i`, int | 0.213 | 0.213 | 0.055 | 0.045 | 0.213 | 0.020 | 0.045 |
+| `a[i] = b[i] * 0.5`, int to double | 0.116 | 0.070 | 0.060 | 0.042 | 0.069 | 0.030 | 0.042 |
+| `a[i] = c[i] + m`, signed char to int | 0.099 | 0.071 | 0.029 | 0.035 | 0.071 | 0.012 | 0.035 |
+| `s += u[i]`, unsigned char | 0.084 | 0.063 | 0.019 | 0.042 | 0.066 | 0.007 | 0.042 |
+| `u[i] = v[i] ^ m`, unsigned char | 0.097 | 0.085 | 0.005 | 0.035 | 0.085 | 0.003 | 0.034 |
+| `if (b[i] > m) a[i] = c[i]`, int | 0.148 | 0.132 | 0.148 | 0.101 | 0.149 | 0.017 | 0.132 |
+| `if (b[i] > m) s += c[i]`, int | 0.112 | 0.147 | 0.097 | 0.112 | 0.138 | 0.015 | 0.111 |
+| `a[i]` in 2 to 9, by `if`s, float | 0.107 | 0.085 | 0.043 | 0.065 | 0.086 | 0.022 | 0.064 |
+| `s = max(s, c[i])`, int | 0.085 | 0.043 | 0.034 | 0.083 | 0.043 | 0.017 | 0.047 |
+| `i` from `n - 1` to 0: `a[i] = b[i] + c[i]`, int | 0.127 | 0.127 | 0.032 | 0.041 | 0.125 | 0.015 | 0.041 |
+| pairs (complex numbers), float | 0.128 | 0.127 | 0.022 | 0.032 | 0.128 | 0.019 | 0.028 |
+| `a[i] = b[2 * i] + b[2 * i + 1]`, int | 0.094 | 0.063 | 0.011 | 0.018 | 0.063 | 0.007 | 0.018 |
+| four statements for `i` to `i + 3`, `i += 4`, float | 0.127 | 0.127 | 0.064 | 0.013 | 0.127 | 0.064 | 0.015 |
+| `a[i] = b[i] + m`, 13 at a time | 0.119 | 0.086 | 0.036 | 0.084 | 0.084 | 0.055 | 0.046 |
+| the same, 6 at a time | 0.100 | 0.084 | 0.071 | 0.053 | 0.084 | 0.107 | 0.053 |
+
+The four statements compare the addresses in each iteration, which gcc does once before the loop. The sum under a condition stays scalar without `-Y`, as `c[i]` may not be
+there where the condition does not hold.
 
 ## Options
 
@@ -245,6 +290,9 @@ stores under a condition, and elements of two sizes (`int` to `double`). Those s
 whose programs have to print the same. Random signatures (`abi.rb`) are compiled by it, by QBE and by the C compiler, and each calls
 the others' functions: scalars and structures by value, variadic or not. `PATHB_CG_FUZZ=3000 PATHB_CG_SEED=5000` runs others. A NaN's sign may differ, since the order of
 the operands decides it; the random functions have no NaN but the default one.
+The random loops (`loops.rb`) run with four kinds of bodies, with and without `-Y` and `-F`, against QBE's scalar code: one size of elements, the same with floats
+that show each rounding, bodies with several sizes, branches and steps (`mixed`), and straight-line groups over arrays that overlap (`straight`). `cases/vec-edge.ssa`
+has arrays next to pages without access, or that are only read, and indices that wrap.
 
 `tests/pathb-cg/cross.sh arm64`, `cross.sh rv64`, `cross.sh arm64_apple`, `cross.sh amd64_win`, `cross.sh i386`, `cross.sh i386_regparm3`, `cross.sh csky` and `cross.sh csky_fpu` do the same for those, on such a machine or with a cross compiler and qemu. For riscv64 the
 random functions that QBE cannot compile are counted apart.
