@@ -199,4 +199,28 @@ log(keyed(30000));
 // Two regular expression literals in one function: each keeps its own program.
 function patterns(s) { let n = 0; for (let i = 0; i < 3; i++) { if (/^a+$/.test(s)) n += 1; if (/b/i.test(s)) n += 10; } return n; }
 log(patterns("aa"), patterns("B"), patterns("ab"), patterns("c"));
+// Objects made and dropped over and over: with room behind them for their properties, too little of it, and none.
+function Few9(a) { this.a = a; if (a % 7 === 0) for (let i = 0; i < 20; i++) this["m" + i] = i; }
+function Late9() {} class Sub9 extends Few9 { constructor(a) { super(a); this.b = a; this.c = [a]; } }
+function churn9(n) {
+  let sum = 0, keep = [];
+  for (let i = 0; i < n; i++) {
+    const o = { x: i, y: i + 1, z: { w: i } }, p = { x: i, ...(i % 3 ? o : { q: 1 }), x: -1 }, f = new Few9(i), l = new Late9(), s = new Sub9(i);
+    l.p = i; l.q = i; l.r = o; o.late = 1; o.later = 2; if (i % 5 === 0) delete o.x;
+    sum += (o.x || 0) + p.x + Object.keys(p).length + f.a + (f.m19 || 0) + l.r.z.w + s.b + s.c[0] + o.later;
+    if (i % 1000 === 0) keep.push([o, p, f, l, s, () => o.y + i]);
+  }
+  for (const [o, p, f, l, s, g] of keep) sum += Object.keys(o).join().length + Object.keys(f).length + l.q + s.c.length + g();
+  return sum;
+}
+log(churn9(12000));
+const seventy9 = {}; for (let i = 0; i < 70; i++) seventy9["b" + i] = i;
+function lit9(i) { return { a: i, b: i, a: "again", get c() { return this.b; }, ["d" + i % 3]: 1, __proto__: { up: i }, e() { return super.up; } }; }
+for (let i = 0; i < 5; i++) { const o = lit9(i); log(Object.keys(o), o.a, o.c, o.e(), Object.keys({ ...seventy9, z: 1 }).length); }
+// More names on prototypes than LOOK_CACHE starts with, all in use at once; and more keys than the shapes' table does.
+const wide9 = []; for (let i = 0; i < 40; i++) { const c = {}; for (let j = 0; j < 60; j++) c["f" + i + "_" + j] = j; wide9.push(Object.create(Object.create(c))); }
+function readAll9(name) { const get = new Function("o", "return o." + name); return get; }
+const getters9 = wide9.map((o, i) => Array.from({ length: 60 }, (_, j) => readAll9("f" + i + "_" + j)));
+let reads = 0; for (let r = 0; r < 4; r++) for (let i = 0; i < 40; i++) for (let j = 0; j < 60; j++) reads += getters9[i][j](wide9[i]) + (getters9[i][j](wide9[(i + 1) % 40]) === undefined ? 1 : 1e6);
+log(reads); Object.getPrototypeOf(Object.getPrototypeOf(wide9[3])).f3_7 = 1000; Object.getPrototypeOf(wide9[3]).f3_8 = 2000; log(getters9[3][7](wide9[3]), getters9[3][8](wide9[3]), getters9[3][9](wide9[3]));
 console.log(out.join("\n"));

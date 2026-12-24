@@ -208,6 +208,7 @@ static int run_entered(StateImpl& I) {
   int r = p->aot->fn(I, f, 0);
   I.aot_depth--;
   if (r != A_RETURN) return r;
+  if (f->construct) I.constructed(f);
   if (f->construct && I.aot_ret.t != T_OBJ) {
     if (f->thisv.is_uninit()) {
       I.throw_error("ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor");
@@ -311,10 +312,12 @@ int aot_call(StateImpl& I, int n, const Value* consts, int what) {
   return r >= 0 ? r : call_other(I, n, false, consts, what);
 }
 
+void aot_init_prop(StateImpl& I, Object* o, Str* name, Value v) {
+  if (!I.add_known(o, name, v)) I.set_data(o, name, v, P_ALL);
+}
+
 Value aot_new_object(StateImpl& I, int n) {
-  Object* o = I.new_object();
-  if (n) o->props.reserve(static_cast<std::size_t>(n));
-  return ov(o);
+  return ov(I.new_object(I.object_proto, n));
 }
 
 Value aot_array(StateImpl& I, const Value* from, int n) {

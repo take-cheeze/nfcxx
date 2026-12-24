@@ -132,7 +132,7 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
       sp = argv;
       nargs = 0;
       if (!list.is_nullish()) {
-        std::vector<Value> items;
+        Values items;
         if (list.t == T_OBJ && (as_obj(list)->cls == C_ARRAY || as_obj(list)->cls == C_ARGUMENTS) && !static_cast<Array*>(as_obj(list))->sparse) {
           // an array-like is read by index, never iterated
           for (Value& e : static_cast<Array*>(as_obj(list))->elems) items.push_back(e.is_uninit() ? Value() : e);
@@ -199,7 +199,10 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
         Value pv = get_data(as_obj(new_target), a_prototype);
         if (pv.t == T_OBJ) proto = as_obj(pv);
       }
-      thisv = ov(new_object(proto));
+      int room = 0;
+      if (new_target.t == T_OBJ && as_obj(new_target)->cls == C_FUNCTION)
+        if (FuncProto* made_by = static_cast<Function*>(as_obj(new_target))->code) room = made_by->made;
+      thisv = ov(new_object(proto, room));
     }
   } else if (kind == F_ARROW) {
     thisv = fn->bound_this;
@@ -737,7 +740,7 @@ bool StateImpl::global_decl(Str* name, int what) {
                 // properties only ever move down, so no instruction remembers it there (the end may be where it was)
         Prop moved = *p;
         remove_prop(global, name);
-        global->props.insert(global->props.begin(), moved);
+        global->props.push_front(moved);
       }
       add_prop(lexicals, name, Value::uninit(), what == GD_LET ? P_ALL : P_ENUM);
       return true;
@@ -1703,6 +1706,7 @@ reload:
       CASE(OP_RETURN)
         rv = *--sp;
       do_return : {
+        if (f->construct) constructed(f);
         if (f->construct && rv.t != T_OBJ) {
           rv = f->thisv;
           if (rv.is_uninit()) {
@@ -1964,7 +1968,7 @@ reload:
         goto do_throw;
 
       // ---- literals ----
-      CASE(OP_NEW_OBJECT) *sp++ = ov(new_object()); break;
+      CASE(OP_NEW_OBJECT) *sp++ = ov(new_object(object_proto, in.a)); break;
       CASE(OP_NEW_ARRAY) {
         Array* a = new_array(0);
         a->elems.assign(sp - in.a, sp);
@@ -1979,8 +1983,8 @@ reload:
       CASE(OP_ARRAY_HOLE) static_cast<Array*>(as_obj(sp[-1]))->elems.push_back(Value::uninit()); break;
       CASE(OP_ARRAY_SPREAD)
         if (in.a) {
-          std::vector<Value>& from = static_cast<Array*>(as_obj(sp[-1]))->elems;
-          std::vector<Value>& to = static_cast<Array*>(as_obj(sp[-2]))->elems;
+          Values& from = static_cast<Array*>(as_obj(sp[-1]))->elems;
+          Values& to = static_cast<Array*>(as_obj(sp[-2]))->elems;
           to.insert(to.end(), from.begin(), from.end());
         } else {
           CHECK(iterate(sp[-1], static_cast<Array*>(as_obj(sp[-2]))->elems));
@@ -2002,7 +2006,7 @@ reload:
         break;
       }
       CASE(OP_INIT_PROP)
-        set_data(as_obj(sp[-2]), as_str(code->consts[in.a]), sp[-1], P_ALL);
+        if (!add_known(as_obj(sp[-2]), as_str(code->consts[in.a]), sp[-1])) set_data(as_obj(sp[-2]), as_str(code->consts[in.a]), sp[-1], P_ALL);
         sp--;
         break;
       CASE(OP_INIT_ELEM) {
@@ -2059,7 +2063,7 @@ reload:
           srcv = ov(boxed);
         }
         if (srcv.t == T_OBJ) {
-          std::vector<Value> keys;
+          Values keys;
           CHECK(own_keys(as_obj(srcv), keys, true, true, true));
           for (Value kv : keys) {
             Key k;
@@ -2304,7 +2308,7 @@ reload:
           Object* o;
           CHECK(to_object(sp[-1], o));
           it->target = ov(o);
-          std::vector<Value> seen;
+          Values seen;
           for (Object* q = o; q;) {
             std::size_t before = it->keys.size();
             CHECK(own_keys(q, it->keys, true, true, false));
@@ -2481,6 +2485,7 @@ State::~State() {
   delete[] I->stack;
   delete[] I->frames;
   delete I;
+  cells_trim();
 }
 
 Result State::exec(std::string_view src, std::string_view filename) {

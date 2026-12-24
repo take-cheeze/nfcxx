@@ -67,7 +67,7 @@ FN(object_keys) {
   Object* o;
   TRY(I.to_object(a[0], o));
   int what = static_cast<int>(reinterpret_cast<std::intptr_t>(data));
-  std::vector<Value> keys;
+  Values keys;
   TRY(I.own_keys(o, keys, true, true, false));
   Array* r = I.new_array();
   for (Value k : keys) {
@@ -97,7 +97,7 @@ FN(object_assign) {
     if (a.argv[i].is_nullish()) continue;
     Object* src;
     TRY(I.to_object(a.argv[i], src));
-    std::vector<Value> keys;
+    Values keys;
     TRY(I.own_keys(src, keys, true, true, true));
     for (Value kv : keys) {
       Key k;
@@ -224,7 +224,7 @@ static bool define_all(StateImpl& I, Object* o, Value props) {
     if (!I.to_object(props, boxed)) return false;
     props = ov(boxed);
   }
-  std::vector<Value> keys;
+  Values keys;
   if (!I.own_keys(as_obj(props), keys, true, true, true)) return false;
   for (Value kv : keys) {
     Key k;
@@ -507,7 +507,7 @@ NRes fn_call(State& S, const CallArgs& a, void*) {
 NRes fn_apply(State& S, const CallArgs& a, void*) {
   StateImpl& I = *S.I;
   // The argument list is read by index (an array-like), never iterated. do_call has the same for a call from bytecode.
-  std::vector<Value> items;
+  Values items;
   Value list = a[1];
   if (list.t == T_OBJ && (as_obj(list)->cls == C_ARRAY || as_obj(list)->cls == C_ARGUMENTS) && !static_cast<Array*>(as_obj(list))->sparse) {
     for (Value& e : static_cast<Array*>(as_obj(list))->elems) items.push_back(e.is_uninit() ? Value() : e);
@@ -732,7 +732,7 @@ FN(array_concat) {
       if (C.t == T_NULL) C = Value();
     }
     if (!C.is_undefined() && !(C.t == T_OBJ && C.p == as_obj(I.get_data(I.global, I.intern_ascii("Array"))))) {
-      std::vector<Value> args{C};
+      Values args{C};
       args.insert(args.end(), a.argv, a.argv + a.argc);
       Value f = I.get_data(I.generics, I.intern_ascii("concat")), r;
       if (!I.call(f, ov(self), args.data(), static_cast<int>(args.size()), r)) return NRes::err();

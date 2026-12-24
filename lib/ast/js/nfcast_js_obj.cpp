@@ -73,6 +73,46 @@ std::string utf16_to_utf8(std::u16string_view s) {
 
 // ---- allocation ----
 
+NFCAST_JS_THREAD_LOCAL FreeCell* free_cells[kCellMax / kCellStep + 1];
+
+void cells_trim() {
+  for (FreeCell*& head : free_cells)
+    while (FreeCell* c = head) {
+      head = c->next;
+      ::operator delete(c);
+    }
+}
+
+namespace {
+// A thread that ends gives back what its lists hold, though the State it used may live on.
+struct CellsOfThread {
+  bool used = false;
+  ~CellsOfThread() { cells_trim(); }
+};
+}  // namespace
+
+static void cells_owned() {
+  static NFCAST_JS_THREAD_LOCAL CellsOfThread owner;
+  owner.used = true;
+}
+
+void* cell_new(std::size_t n) {
+#if !defined(NFCAST_JS_NO_CELLS)
+  cells_owned();
+  if (n <= kCellMax) n = (n + kCellStep - 1) / kCellStep * kCellStep;
+#endif
+  return ::operator new(n);
+}
+
+void PropList::grow(std::size_t want) {
+  Prop* q = static_cast<Prop*>(cell_alloc(want * sizeof(Prop)));
+  for (std::uint32_t i = 0; i < n; i++) ::new (q + i) Prop(p[i]);
+  drop();
+  p = q;
+  cap = static_cast<std::uint32_t>(want);
+  inside = 0;
+}
+
 void StateImpl::link(GcObj* o, GcKind k) {
   o->gk = k;
   o->next = heap;
@@ -160,8 +200,15 @@ Symbol* StateImpl::new_symbol(Str* desc) {
   return r;
 }
 
-Object* StateImpl::new_object(Object* proto) {
-  Object* o = new Object;
+Object* StateImpl::new_object(Object* proto, int room) {
+  if (room > kMaxRoom) room = kMaxRoom;
+  Object* o = ::new (cell_alloc(sizeof(Object) + static_cast<std::size_t>(room) * sizeof(Prop))) Object;
+  if (room) {
+    o->room = static_cast<std::uint8_t>(room);
+    o->props.p = reinterpret_cast<Prop*>(o + 1);
+    o->props.cap = static_cast<std::uint32_t>(room);
+    o->props.inside = 1;
+  }
   o->proto = proto;
   o->shape = 1;
   link(o, G_OBJ);
@@ -225,6 +272,12 @@ IterObj* StateImpl::new_iter(IterMode m, IterWhat w, Value target) {
   it->target = target;
   link(it, G_OBJ);
   return it;
+}
+
+void StateImpl::constructed(Frame* f) {
+  if (f->thisv.t != T_OBJ || f->new_target.t != T_OBJ || as_obj(f->new_target)->cls != C_FUNCTION) return;
+  if (FuncProto* p = static_cast<Function*>(as_obj(f->new_target))->code)
+    p->made = static_cast<std::uint8_t>(std::min<std::size_t>(as_obj(f->thisv)->props.size(), kMaxRoom));
 }
 
 void StateImpl::materialize(Function* f) {
@@ -307,7 +360,11 @@ void StateImpl::free_obj(GcObj* o) {
           delete h;
           break;
         }
-        default: delete b;
+        default: {
+          std::size_t bytes = sizeof(Object) + b->room * sizeof(Prop);
+          b->~Object();
+          cell_free(b, bytes);
+        }
       }
     }
   }
@@ -450,6 +507,8 @@ void StateImpl::collect() {
       default: break;
     }
   }
+  cells_owned();
+  cells_trim();
   GcObj** link = &heap;
   std::size_t live = 0, freed = 0;
   while (GcObj* o = *link) {
@@ -459,7 +518,13 @@ void StateImpl::collect() {
       live++;
     } else {
       *link = o->next;
-      free_obj(o);
+      Object* plain = o->gk == G_OBJ ? static_cast<Object*>(o) : nullptr;
+      if (plain && plain->cls == C_OBJECT && !plain->index) {
+        plain->props.drop();
+        cell_free(plain, sizeof(Object) + plain->room * sizeof(Prop));
+      } else {
+        free_obj(o);
+      }
       freed++;
     }
   }
@@ -580,7 +645,44 @@ bool StateImpl::get_named_prim(Value b, Str* name, Value& out) {
   return true;
 }
 
-const StateImpl::Look* StateImpl::look_fill(Look* e, std::uint32_t shape, Object* o, Object* proto, Str* name) {
+std::uint32_t StateImpl::shape_step(std::size_t i, std::uint32_t from, GcObj* key) {
+  for (std::size_t k = 1; k < 4; k++)
+    if (shape_steps[i ^ k].from == from && shape_steps[i ^ k].key == key) {
+      std::swap(shape_steps[i], shape_steps[i ^ k]);
+      return shape_steps[i].to;
+    }
+  if (last_shape == 0xffffffffu) return 0;
+  if (++shape_fills > 2 * shape_steps.size() && shape_steps.size() < kMaxSteps) {
+    std::vector<ShapeStep> old(shape_steps.size() * 2);
+    old.swap(shape_steps);
+    shape_mask = shape_steps.size() - 1;
+    shape_fills = 0;
+    for (const ShapeStep& s : old) {
+      if (!s.from) continue;
+      std::size_t j = mix(s.from, s.key, nullptr) & shape_mask;
+      for (std::size_t k = 0; k < 4; k++)
+        if (!shape_steps[j ^ k].from) {
+          shape_steps[j ^ k] = s;
+          break;
+        }
+    }
+    i = mix(from, key, nullptr) & shape_mask;
+  }
+  std::size_t at = i ^ (shape_fills & 3);
+  for (std::size_t k = 4; k-- > 0;)
+    if (!shape_steps[i ^ k].from) at = i ^ k;
+  ShapeStep& s = shape_steps[at];
+  s.from = from;
+  s.key = key;
+  return s.to = ++last_shape;
+}
+
+const StateImpl::Look* StateImpl::look_fill(std::size_t i, std::uint32_t shape, Object* o, Object* proto, Str* name) {
+  for (std::size_t k = 2; k < 4; k++)
+    if (looks[i ^ k].is(shape, proto, name, look_gen)) {
+      std::swap(looks[i], looks[i ^ k]);
+      return &looks[i];
+    }
   if (name == a_length || starts_like_number(name)) return nullptr;
   Object* holder = nullptr;
   Prop* found = shape ? find_plain(o, name) : nullptr;
@@ -595,6 +697,17 @@ const StateImpl::Look* StateImpl::look_fill(Look* e, std::uint32_t shape, Object
       if (q == holder) break;
     }
   }
+  if (fills_gen != look_gen) fills_gen = look_gen, look_fills = 0;
+  if (++look_fills > 2 * looks.size() && looks.size() < kMaxLooks) {
+    looks.assign(looks.size() * 2, Look());
+    look_mask = looks.size() - 1;
+    look_fills = 0;
+    i = mix(shape, name, proto) & look_mask;
+  }
+  std::size_t to = i ^ (look_fills & 3);
+  for (std::size_t k = 4; k-- > 0;)
+    if (looks[i ^ k].gen != look_gen) to = i ^ k;
+  Look* e = &looks[to];
   e->shape = shape;
   e->gen = look_gen;
   e->proto = proto;
@@ -1149,11 +1262,11 @@ bool StateImpl::define_own(Object* o, const Key& k, Value v, std::uint8_t flags)
   return true;
 }
 
-bool StateImpl::own_keys(Object* o, std::vector<Value>& out, bool only_enumerable, bool strings, bool symbols) {
+bool StateImpl::own_keys(Object* o, Values& out, bool only_enumerable, bool strings, bool symbols) {
   if (o->is_proxy) {
     Value r;
     if (!px_call(o, "pxKeys", nullptr, 0, r)) return false;
-    std::vector<Value> keys = static_cast<Array*>(as_obj(r))->elems;  // the helper returns a fresh array
+    Values keys = static_cast<Array*>(as_obj(r))->elems;  // the helper returns a fresh array
     std::size_t base = out.size();
     out.push_back(r);  // kept alive while the descriptors below are asked for
     for (Value kv : keys) {
@@ -1565,7 +1678,7 @@ std::string StateImpl::inspect(Value v, int depth) {
     }
     return r + " ]";
   }
-  std::vector<Value> keys;
+  Values keys;
   own_keys(o, keys, true, true, false);
   if (keys.empty()) return "{}";
   r = "{ ";
@@ -1741,7 +1854,7 @@ bool StateImpl::iter_close(Value itv, bool quiet) {
   return ok;
 }
 
-bool StateImpl::iterate(Value v, std::vector<Value>& out) {
+bool StateImpl::iterate(Value v, Values& out) {
   if (v.t == T_STR) {
     IterObj tmp;
     tmp.mode = IT_STRING;
@@ -1922,7 +2035,7 @@ Value State::str(std::string_view utf8) { return sv(I->new_str_utf8(utf8)); }
 Value State::object() { return ov(I->new_object()); }
 Value State::array(const std::vector<Value>& items) {
   Array* a = I->new_array();
-  a->elems = items;
+  a->elems.assign(items.begin(), items.end());
   return ov(a);
 }
 Value State::native(std::string_view name, NativeFn fn, void* data, int length) {
@@ -1981,7 +2094,7 @@ bool State::to_number(Value v, double* out) { return I->to_number(v, *out); }
 std::vector<std::string> State::keys(Value obj) {
   std::vector<std::string> r;
   if (obj.t != T_OBJ) return r;
-  std::vector<Value> ks;
+  Values ks;
   I->own_keys(as_obj(obj), ks, true, true, false);
   for (Value k : ks) r.push_back(utf16_to_utf8(as_str(k)->s));
   return r;

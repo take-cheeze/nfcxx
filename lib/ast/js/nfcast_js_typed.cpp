@@ -378,7 +378,7 @@ FN(typed_ctor) {
     }
     return NRes::ret(ov(new_typed(I, kind, proto, b, static_cast<std::size_t>(offset), static_cast<std::ptrdiff_t>(length))));
   }
-  std::vector<Value> values;
+  Values values;
   if (is_typed(src)) {
     TypedArrayObj* t = static_cast<TypedArrayObj*>(as_obj(src));
     if (ta_out_of_bounds(t)) return S.error("TypeError", "Cannot construct a typed array from a detached or out-of-bounds one");

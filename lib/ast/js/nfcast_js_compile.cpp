@@ -2039,7 +2039,7 @@ struct Compiler {
         break;
       }
       case N_OBJECT:
-        emit(OP_NEW_OBJECT);
+        emit(OP_NEW_OBJECT, static_cast<int>(std::count_if(n->k.begin(), n->k.end(), [](Node* pr) { return pr->op != PK_SPREAD; })));  // its room
         for (Node* pr : n->k) {
           line = pr->line;
           bool computed = pr->flags & PF_COMPUTED;

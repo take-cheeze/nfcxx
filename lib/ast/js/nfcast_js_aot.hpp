@@ -127,19 +127,7 @@ AOT_INLINE bool aot_set_fast(Value b, Str* name, const Ins* site, Value v) {
   return true;
 }
 // A property of an object literal: the object is no one else's yet, but the literal may name a property twice.
-AOT_INLINE void aot_init_prop(StateImpl& I, Object* o, Str* name, Value v) {
-  if (AOT_LIKELY(!o->index)) {
-    for (Prop& p : o->props)
-      if (p.key == name) {
-        p.v = v;
-        p.flags = P_ALL;
-        return;
-      }
-    I.add_prop(o, name, v, P_ALL);
-  } else {
-    I.set_data(o, name, v, P_ALL);
-  }
-}
+void aot_init_prop(StateImpl& I, Object* o, Str* name, Value v);
 AOT_INLINE bool aot_length(Value b, std::uint32_t& n) {
   if (b.t == T_OBJ && as_obj(b)->cls == C_ARRAY) {
     n = static_cast<std::uint32_t>(static_cast<Array*>(as_obj(b))->elems.size());

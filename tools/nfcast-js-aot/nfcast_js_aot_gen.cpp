@@ -289,21 +289,6 @@ struct Lower {
     return r + "if (int r = " + call + ") { if (r == S_BAIL) " + bail() + " " + thrown() + " }";
   }
 
-  // About how many properties the literal that instruction AT starts will get: only how much room to make. A conditional
-  // expression in the literal puts the count of operands out, and the count ends there.
-  int literal_size(int at) const {
-    int depth = 1, count = 0;
-    for (int i = at + 1; i < n && count < 64; i++) {
-      if (code[i].op == OP_INIT_PROP && depth == 2) count++;
-      int fall = 0, jump = 0;
-      bool jumps, terminal;
-      op_effect(code[i], fall, jump, jumps, terminal);
-      depth += fall;
-      if (depth < 1 || terminal) break;
-    }
-    return count;
-  }
-
   // ---- edges ----
 
   static State settle(State st, const std::vector<bool>& l, const std::vector<bool>& mem, int nl) {
@@ -878,7 +863,7 @@ struct Lower {
         return true;
       case OP_RETURN_UNDEF: out("I.aot_ret = Value(); return A_RETURN;"); return true;
 
-      case OP_NEW_OBJECT: push(val(), fmt("aot_new_object(I, %d)", literal_size(k))); break;
+      case OP_NEW_OBJECT: push(val(), fmt("aot_new_object(I, %d)", static_cast<int>(i.a))); break;
       case OP_NEW_ARRAY: {
         std::string e;
         for (int j = i.a; j >= 1; j--) e += (e.empty() ? "" : ", ") + box(top(j));
