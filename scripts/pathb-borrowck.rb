@@ -2,6 +2,7 @@
 # --infer-loan-ends enables conservative last-use inference; default uses explicit ends.
 # --effects FILE adds trusted call-effects forms for functions the module does not describe.
 # --emitted-only checks only the functions the QBE emitter keeps (emitted_functions).
+# --lenient-init reports a read of a C++ local only where it is uninitialized on every path, not where it may be.
 # Exit 0: supported local checks passed; 1: lifetime error; 2: malformed IR;
 # 3: unsupported analysis. This is not full Rust or C++ borrow checking.
 class BadIR < StandardError; end
@@ -229,6 +230,8 @@ class BorrowLayouts
   # them (LocalLifetime#interior_write?); they are not part of the descriptors the emitters validate. A hash, struct key =>
   # nil, or for an opaque record (whose fields are not named) the [offset, size] of each cell in it ((bytes OFF SIZE)).
   attr_writer :interior
+  attr_reader :rust
+  attr_accessor :lenient_init # see LocalLifetime#unset?
   attr_writer :rust # Rust's references may refer to references and arrays (held_pointee?)
 
   def interior
@@ -2381,6 +2384,7 @@ class LocalLifetime
     facts = LAST_FACTS[1]
     @register_defs, @slot_stores, @slot_other, @slot_writers, @reg_mentions, @symbols, @register_types, @temps, @has_facts, @locs = facts
     @declared = facts[10].dup
+    @label_scopes = facts[12]
     @deep_borrows = f.any? { |x| bh(x) == 'infer-intact' } # a Rust function, see deep_borrow
     @reborrow_holds = {}
     @reborrow_keeps = {} # ID => the loans that stay needed while a loan of it is, see make_reborrow_children
@@ -2629,7 +2633,7 @@ class LocalLifetime
     own = [@summary && @summary[:throws], @summary && @summary[:success]]
     kept = LAST_FACTS[2]
     if kept && kept[0] == own
-      @eh_pad_handlers, @eh_state_of, @eh_scope_of, @eh_label_scope, @eh_pending = kept[1]
+      @eh_pad_handlers, @eh_state_of, @eh_scope_of, @eh_label_scope, @eh_pending, @eh_pointer_catch = kept[1]
       @eh_pending = [] if @eh_pending
       @guard_flags, @guard_units, @success_calls, @lets = kept[2]
       @success_keys = {}
@@ -2638,7 +2642,7 @@ class LocalLifetime
       eh_tables_setup(f.drop(4).select { |x| bh(x) == 'eh-pad' }, body, f.drop(4).find { |x| bh(x) == 'eh-types' })
       body = body.reject { |x| bh(x) == 'eh-pad' }
       guard_flags_setup(f)
-      LAST_FACTS[2] = [own, [@eh_pad_handlers, @eh_state_of, @eh_scope_of, @eh_label_scope, @eh_pending], [@guard_flags, @guard_units, @success_calls, @lets]]
+      LAST_FACTS[2] = [own, [@eh_pad_handlers, @eh_state_of, @eh_scope_of, @eh_label_scope, @eh_pending, @eh_pointer_catch], [@guard_flags, @guard_units, @success_calls, @lets]]
     end
     @entry = sequence(body, node(['function-exit'], []), nil, nil)
     eh_tables_edges
@@ -2730,6 +2734,7 @@ class LocalLifetime
     end
     f.each { |x| mentions.call(x) }
     ops = []
+    jumps = false
     scan = lambda do |x|
       @symbols[x.name] = true if x.is_a?(IRSym) && x.sig == '$'
       return unless x.is_a?(Array)
@@ -2746,6 +2751,8 @@ class LocalLifetime
         @temps[x[1].name] = true if x[1].is_a?(IRSym) && x[1].sig == '$' && x[2] == 'temp'
       when 'borrow', 'call-borrow', 'call', 'reborrow'
         ops << x
+      when 'case', 'default', 'label'
+        jumps = true
       end
       x.each { |y| scan.call(y) }
     end
@@ -2763,9 +2770,48 @@ class LocalLifetime
       x.each { |y| where.call(y) }
     end
     where.call(f)
+    @label_scopes = {}
+    label_scopes(f.drop(4)) if jumps && !f.any? { |x| bh(x) == 'infer-intact' }
     LAST_FACTS[0] = f
     LAST_FACTS[2] = nil
-    LAST_FACTS[1] = [@register_defs, @slot_stores, @slot_other, @slot_writers, @reg_mentions, @symbols, @register_types, @temps, @has_facts, @locs, @declared, ops]
+    LAST_FACTS[1] = [@register_defs, @slot_stores, @slot_other, @slot_writers, @reg_mentions, @symbols, @register_types, @temps, @has_facts, @locs, @declared, ops, @label_scopes]
+  end
+
+  # The labels and cases that a jump can reach from outside the scope of a variable declared before them (C++ lets a jump pass the
+  # declaration of an `int x;`): @label_scopes, a label's name or a case form's object id => the slots. In XS, the statements of a
+  # block, the scope of a slot is from its (decl ...) to the last statement with a (scope-end ...) of it: one before a `break` or a
+  # `return` is that path's only, and the code after it is in the scope still.
+  def label_scopes(xs)
+    xs.each_with_index do |x, i|
+      next unless x.is_a?(Array)
+      if bh(x) == 'decl' && x[2] == 'val' && x[1].is_a?(IRSym) && x[1].sig == '$'
+        name = x[1].name
+        last = xs.length - 1
+        last -= 1 while last > i && !scope_end_in?(xs[last], name)
+        last = xs.length - 1 if last == i
+        (i + 1..last).each do |j|
+          break if bh(xs[j]) == 'decl' && xs[j][1].is_a?(IRSym) && xs[j][1].name == name
+          labels_in(xs[j]) { |key| (@label_scopes[key] ||= []) << name unless (@label_scopes[key] || []).include?(name) }
+        end
+      else
+        label_scopes(x.drop(1))
+      end
+    end
+  end
+
+  def scope_end_in?(x, name)
+    return false unless x.is_a?(Array)
+    return x[1].is_a?(IRSym) && x[1].name == name if bh(x) == 'scope-end'
+    x.any? { |y| scope_end_in?(y, name) }
+  end
+
+  def labels_in(x, &block)
+    return unless x.is_a?(Array)
+    case bh(x)
+    when 'label' then block.call(bname(x[1]))
+    when 'case', 'default' then block.call(x.object_id)
+    else x.each { |y| labels_in(y, &block) }
+    end
   end
 
   # A defined function with a call-effects summary is checked against it. Each
@@ -3712,6 +3758,8 @@ class LocalLifetime
     # started in, which is not this frame's storage (no local address reaches external memory, see the
     # stores), and accesses to external memory are not tracked.
     return base if base == 'external'
+    # So is a place inside the exception object (its accesses are not tracked either, and it ends with its handler).
+    return base if base == 'eh'
     return elem_move(base, offset) if owned_loan(base)
     return origin if ranged?(origin)
     old = origin.start_with?('view:') ? @views[origin[5..-1].to_i][1] : 0
@@ -4618,6 +4666,12 @@ class LocalLifetime
 
   # Build one node per statement. Reverse construction preserves fallthrough,
   # while labels and loop targets make backward edges explicit.
+  # The jump to a case or a label (X: its form, or a label's name), whose code is at FOLLOW, past declarations whose scope it is in.
+  def enter_scopes(x, follow)
+    names = @label_scopes[x.is_a?(String) ? x : x.object_id]
+    names ? node(['enter-scopes'] + names, [follow]) : follow
+  end
+
   def sequence(xs, follow, brk, cont)
     xs.reverse_each do |x|
       h = bh(x)
@@ -4685,7 +4739,7 @@ class LocalLifetime
         raise BadIR, "#{h} outside a switch" if @switch_stack.empty?
         raise BadIR, 'case form' unless (h == 'case' && x.length == 2) || (h == 'default' && x.length == 1)
         follow = node(['join'], [follow])
-        @switch_stack.last << [h, follow]
+        @switch_stack.last << [h, enter_scopes(x, follow)]
       when 'break', 'continue'
         target = h == 'break' ? brk : cont
         raise BorrowRefused, "#{h} without a supported enclosing loop" if target.nil?
@@ -4696,7 +4750,7 @@ class LocalLifetime
         follow = node(['join'], [follow])
         @labels[label] = follow
       when 'goto'
-        follow = node(['join'], [bname(x[1])])
+        follow = enter_scopes(bname(x[1]), node(['join'], [bname(x[1])]))
       when 'return', 'unreachable'
         follow = node(x, [])
       else
@@ -4832,6 +4886,42 @@ class LocalLifetime
     end
     walk.call(body)
     @eh_pending = []
+    @eh_pointer_catch = pointer_catches(body, pads, (types || []).drop(1), defs)
+  end
+
+  # The __cxa_begin_catch calls of the handlers of pointers (catch (const char *)): those after a label that the pads go to only
+  # under a test for the typeinfo of a pointer type. The call's object id => true.
+  def pointer_catches(body, pads, types, defs)
+    by_label = {}
+    jumps = lambda do |x, pointer|
+      next unless x.is_a?(Array)
+      if bh(x) == 'goto'
+        (by_label[bname(x[1])] ||= []) << pointer
+      elsif bh(x) == 'if'
+        e = x[1].is_a?(String) ? defs[x[1]] : nil
+        ti = bh(e) == 'eq' && bh(e[3]) == 'eh-tid' ? types[e[3][1].to_s.to_i - 1] : nil
+        jumps.call(x[2], ti.is_a?(IRSym) && ti.name.start_with?('_ZTIP'))
+        jumps.call(x[3], false)
+      else
+        x.each { |y| jumps.call(y, pointer) }
+      end
+    end
+    pads.each { |p| jumps.call(p, false) }
+    found = {}
+    label = nil
+    walk = lambda do |x|
+      next unless x.is_a?(Array)
+      if bh(x) == 'label'
+        label = bname(x[1])
+      elsif direct_callee(x) == '__cxa_begin_catch'
+        found[x.object_id] = true if label && by_label[label] && by_label[label].all?
+        label = nil
+      else
+        x.each { |y| walk.call(y) }
+      end
+    end
+    body.each { |x| walk.call(x) }
+    found
   end
 
   def eh_tables_edges
@@ -4923,6 +5013,34 @@ class LocalLifetime
     return [] unless x.is_a?(Array)
     own = bh(x) == 'decl' && x[1].is_a?(IRSym) && x[1].sig == '$' ? [x[1].name] : []
     (own + x.flat_map { |y| declared_slots(y) }).uniq
+  end
+
+  # Whether a read of BYTES (from OFF) of NAME, one of which may be uninitialized, is an error. With --lenient-init it is for a local
+  # only where a byte is uninitialized on every path: C++ code sets an array in a loop, or a variable under a condition that it
+  # tests again before the read, which no state here can tell from a forgotten store. An argument's bytes are its summary's.
+  def unset?(name, bytes, off, state)
+    return true unless lenient_init?(name)
+    bytes.any? { |i| state[byte_key(name, off + i)] == ['uninitialized'] }
+  end
+
+  # The same of a read at an unknown position of the N bytes of an array at LO: an error where nothing in them was ever set.
+  def unset_array?(name, lo, n, state)
+    return true unless lenient_init?(name)
+    (0...n).all? { |i| state[byte_key(name, lo + i)] == ['uninitialized'] }
+  end
+
+  def lenient_init?(name)
+    @layouts.lenient_init && !@layouts.rust && @regions.values.none? { |r| r[:name] == name }
+  end
+
+  # A write of some of the N bytes of ROOT at LO, not known which (a store at a dynamic index, fread): with --lenient-init each may be
+  # set from here on. Without it the write initializes none.
+  def maybe_set(root, lo, n, state)
+    return unless lenient_init?(root)
+    n.times do |i|
+      k = byte_key(root, lo + i)
+      state[k] = %w[initialized uninitialized] if state[k] == ['uninitialized']
+    end
   end
 
   def diagnostic(code, place)
@@ -5036,7 +5154,7 @@ class LocalLifetime
     if required
       status = required.flat_map { |i| state[byte_key(name, off + i)] || ['dead'] }.uniq
     end
-    if read && !copying && !@bytes_unchecked && status.include?('uninitialized')
+    if read && !copying && !@bytes_unchecked && status.include?('uninitialized') && unset?(name, required || (0...width), off, state)
       raise BorrowRefused, 'read of bytes a string write may not have initialized' if str_window_cover?(name, off, width, state)
       diagnostic('uninitialized', label)
     end
@@ -5109,7 +5227,7 @@ class LocalLifetime
     status = (0...n).flat_map { |i| state[byte_key(name, lo + i)] || ['dead'] }.uniq
     diagnostic('use-after-scope', label) if status.include?('dead')
     refuse_destroyed_write(name) if !read && status.include?('dropped')
-    if read && status.include?('uninitialized')
+    if read && status.include?('uninitialized') && unset_array?(name, lo, n, state)
       raise BorrowRefused, 'read of bytes a string write may not have initialized' if str_window_cover?(name, lo, n, state)
       diagnostic('uninitialized', label)
     end
@@ -5747,7 +5865,8 @@ class LocalLifetime
       []
     when '__cxa_begin_catch'
       raise BadIR, "#{name} form" unless args.length == 1
-      ['eh']
+      # (of a thrown pointer the call returns the pointer, which is no local's address: see the store into 'eh')
+      [@eh_pointer_catch && @eh_pointer_catch[x.object_id] ? 'external' : 'eh']
     when '__cxa_end_catch'
       raise BadIR, "#{name} form" unless args.empty?
       invalidate_pointers(state, ['eh'], 'ended:exception object')
@@ -6148,6 +6267,11 @@ class LocalLifetime
     %w[C1E C2E C3E D0Ev D1Ev D2Ev].any? { |t| name.include?(t) }
   end
 
+  def atomic_result?(ty, declared)
+    size = ty.is_a?(String) && BorrowLayouts::PRIMITIVES[ty]
+    ty == 'void' || (size && size == BorrowLayouts::PRIMITIVES[declared])
+  end
+
   def apply_call_effects(x, state, returned_id = nil)
     unless x.length >= 3 && x[2].is_a?(IRSym) && x[2].sig == '&'
       raise BorrowRefused, 'contracted calls require direct function symbols'
@@ -6174,7 +6298,9 @@ class LocalLifetime
     end
     # An unknown result names no memory, so only its pointer class must agree: C++ declares strchr's result as char* or
     # const char* by overload, and the C function has one contract.
-    unless same_type?(x[1], summary[:result]) || (summary[:unknown] && bh(x[1]) == 'ptr')
+    # GCC's __atomic builtins take and give an integer of the size in their name, of the sign that the program has, or drop the result.
+    unless same_type?(x[1], summary[:result]) || (summary[:unknown] && bh(x[1]) == 'ptr') ||
+           (x[2].name.start_with?('__atomic_') && summary[:declared] && atomic_result?(x[1], summary[:result]))
       raise BadIR, 'call return type disagrees with its effect contract'
     end
     args = x.drop(3)
@@ -6741,6 +6867,7 @@ class LocalLifetime
           else
             forget_pointer_values(root, off, width, state)
             drop_str_windows(root, off, width, state)
+            maybe_set(root, off, width, state)
           end
           # snprintf with a positive size ends its output with a NUL within the first K bytes: the string starts
           # here, and its first byte is a character or that NUL. It is not known how long the string is, so the other
@@ -7514,6 +7641,13 @@ class LocalLifetime
         reset_storage(name, state, 'uninitialized')
         reset_drop_flags(name, state, 'vacant')
       end
+    when 'enter-scopes'
+      # A jump into the scope of the variables X[1..] (enter_scopes): one that was not declared is alive from here on, with no value.
+      x.drop(1).each do |name|
+        next unless (0...@slot_info[name][1]).all? { |i| state[byte_key(name, i)] == ['dead'] }
+        reset_storage(name, state, 'uninitialized')
+        reset_drop_flags(name, state, 'vacant')
+      end
     when 'scope-end'
       k = key(x[1])
       k = 'slot:' + @byval[k] if k && @byval[k] # (scope-end %N) ends a by-value parameter's copy
@@ -7611,6 +7745,7 @@ class LocalLifetime
         root, lo, n, = array_range(base_origin(dest[0]))
         raise BorrowRefused, 'store through a dynamic index into drop-obligated storage' if drops_at(root).values.any? { |d| !d[:object] && d[:root] == root }
         forget_pointer_values(root, lo, n, state)
+        maybe_set(root, lo, n, state)
         return state
       end
       a = address(dest[0])
@@ -10164,6 +10299,7 @@ def main(argv)
   infer = false
   summaries = false
   emitted_only = false
+  lenient_init = false
   effect_files = []
   while args[0] && args[0].start_with?('--')
     option = args.shift
@@ -10176,12 +10312,14 @@ def main(argv)
       summaries = true
     elsif option == '--emitted-only'
       emitted_only = true
+    elsif option == '--lenient-init'
+      lenient_init = true
     else
       raise BadIR, "unknown option #{option}"
     end
   end
   unless args.length == 1
-    raise BadIR, 'usage: scripts/mrb.rb scripts/pathb-borrowck.rb [--infer-loan-ends] [--infer-summaries] [--emitted-only] [--effects FILE]... FILE.ir'
+    raise BadIR, 'usage: scripts/mrb.rb scripts/pathb-borrowck.rb [--infer-loan-ends] [--infer-summaries] [--emitted-only] [--lenient-init] [--effects FILE]... FILE.ir'
   end
   forms = parse_forms(tokenize(File.read(args[0])))
   raise BadIR, 'missing ir-module' unless bh(forms[0]) == 'ir-module'
@@ -10260,6 +10398,7 @@ def main(argv)
     extra << form
   end
   semantic_layouts = BorrowLayouts.new(forms, BadIR, BorrowRefused)
+  semantic_layouts.lenient_init = lenient_init
   BORROW_RODATA.clear
   forms.each { |f| BORROW_RODATA[f[1].to_s] = true if bh(f) == 'data' && f[1].is_a?(IRStr) && bh(f[2]) == 'const' }
   semantic_layouts.marks!(forms)
@@ -10300,6 +10439,12 @@ def main(argv)
     SYSTEM_FUNCTIONS[bname(f[1])] = true
     entry = call_effects.entries[bname(f[1])]
     trusted[bname(f[1])] = true if entry && entry[:declared]
+  end
+  # The program's own operator new and delete have the library's contracts, but may use its globals (count what they allocate).
+  forms.each do |f|
+    next unless bh(f) == 'function' && f[1].is_a?(IRStr) && f[1].to_s.match?(/\A_Z(n[wa]|d[la])/)
+    entry = call_effects.entries[f[1].to_s]
+    entry[:open] = true if entry && entry[:declared] && !trusted[f[1].to_s]
   end
   MayFree.build(forms, SYSTEM_FUNCTIONS)
   functions = emitted_only ? emitted_functions(forms, trusted) : forms.select { |f| bh(f) == 'function' }

@@ -4177,14 +4177,19 @@ alongside the stage 1/2 tests.
 ## Driver
 
 `nfcxx -fborrowck` runs the checker on each Path B compile, in the mode the tally measures (inferred loan ends and
-summaries, the runtime, libc, string, heap, stdio, container and stdlib effects, emitted functions only). The driver takes the flag in `scripts/nfcxx.rb` and
-exports `NFCXX_BORROWCK=1`. The Path B plan (`scripts/nfcxx-pathb.rb`) then puts a gate step before each compile of a
-user source: `scripts/pathb-cc.rb --borrow-gate`, followed by `CHECK exit`. The gate runs the front end once more with
-`--borrow --ir-loc` and the checker on that IR. The object is built from the normal IR, so codegen is unchanged.
+summaries, the runtime, libc, string, heap, stdio, container and stdlib effects, emitted functions only), with `--lenient-init`
+("Valid C++", below). The driver takes the flag in `scripts/nfcxx.rb` and exports `NFCXX_BORROWCK=1`, which
+`scripts/pathb-cc.rb` reads, so every route of the driver that compiles with Path B is checked: its plan, the general route
+(`scripts/nfcxx-body.rb`: several sources, or an `NFCXX_` variable that the plan does not read), `--backend=pathb` and
+`--freestanding`. `pathb-cc.rb` then runs itself twice at the same time (`check_beside`): `--borrow-gate`, which runs the front end
+with `--borrow --ir-loc` and the checker on that IR, and the compile. The object is built from the normal IR, so it is the same
+file as without the flag. It is written beside the output and renamed once the check has passed.
 
-- A lifetime error (exit 1) or malformed IR from the front end ends the build with the diagnostic and `file:line`.
-  The gate is its own step, not a failed compile, so the gcc fallback that a failed Path B compile takes cannot build
-  the program around it.
+- A lifetime error (exit 1) or malformed IR from the front end ends the build with the diagnostic and `file:line`, and leaves an
+  older output file as it was. `pathb-cc.rb` exits 97 then, which the driver turns into status 1: the gcc fallback that another
+  failed Path B compile takes cannot build the program around it.
+- A source that the front end does not take, with or without the borrow facts, is not checked: a note says so, and the compile
+  reports the error or falls back to gcc as without the flag. So is one whose check runs over `--timeout` (300 s).
 - A refused construct (exit 3) prints a note and the program is built unchecked. The refusal is not an error, because
   the checker does not model that construct yet (the largest group is calls with no contract).
 - `-c` compiles are checked the same way. Each object is its own gate.
@@ -4196,10 +4201,44 @@ user source: `scripts/pathb-cc.rb --borrow-gate`, followed by `CHECK exit`. The 
 - Within a program, each function is checked on its own. A refusal in one function no longer hides a lifetime
   error in another: errors are reported first (exit 1), then refusals (exit 3).
 - Not checked: the gcc backend (`--backend=gcc`, `--emit-c`, a program Path B does not build, which is then built by
-  gcc unchecked), and `--cache`, which the driver refuses with the flag.
+  gcc unchecked).
+- The compile cache (`--cache`) works with the flag. Its key holds `NFCXX_BORROWCK`, `NFCXX_BORROWCK_INIT` and every file of
+  `scripts/`, the checker and its effects among them, and only a build that succeeds is stored, so an object that it gives back was
+  checked by the same checker. The notes of that check are not printed again.
 
-`tests/borrowck/run.sh` covers the clean, dangling, uninitialized, refused, `-c`, default-off, cache, unchecked-attribute
+`tests/borrowck/run.sh` covers the clean, dangling, uninitialized, refused, `-c`, default-off, cache, driver-route, valid-C++, unchecked-attribute
 and refusal-does-not-hide-error cases, and the counted writes and stdio calls (`memcpy_ok.cpp`, `memcpy_uninit.cpp`).
+
+### Valid C++
+
+A build check must not fail a valid program. Of 260 C++ programs of the test corpus 8 once failed, with an error or as malformed IR;
+one still does (see the end of this section). `tests/borrowck/cases/valid_cxx.cpp` holds most of the forms:
+
+- **A local that some path leaves unset.** `int x; if (c) x = 1; if (c) use(x);` is valid, and the checker does not relate the two
+  conditions. With `--lenient-init` a read is an error only where the byte is uninitialized on every path to it. A store at an
+  index the checker does not know may set each element, and a read at one is an error only where no byte of the array was ever set.
+  `nfcxx -fborrowck-init` asks for the strict rule: a read that any path reaches without a value is an error. Argument memory,
+  a caller's contract and Rust always have the strict rule, and so do the census and the CI gate.
+- **A jump past a declaration into its scope** (a `case` after `int x;`, a `goto`). The local exists there, without a value: the
+  checker finds the scopes that a label is in and opens their dead slots as uninitialized at the label.
+- **A temporary bound to a reference** (`const int &i = n + 1;`) lives as long as the reference: the front end puts its
+  `(scope-end)` at the reference's, not at the end of the full expression.
+- **A thrown pointer.** `catch (const char *s)` gets the pointer that was thrown, not the address of the exception object, and may
+  return it. The address of a caught object, or of its member, still ends with the handler.
+- **A program's own `operator new` and `operator delete`** and **atomics that return void**: refused, no longer malformed IR.
+
+Still reported: a pointer kept to a GNU compound literal, `T *a = (T[]){n, n}; a[0]`
+(`tests/asan/cases/clean_compound_literal_cxx.cpp`). This compiler gives the literal its block's lifetime, but g++ documents a
+temporary that ends with the full expression, so the program is not portable. Not handled: a temporary bound to a reference member
+of an aggregate (`W w{n + 1};`), whose lifetime is also extended, may be reported falsely.
+
+### Speed
+
+The check needs a second front-end run and the checker, which run beside the compile. What it adds is mostly the checker, one
+thread: on `lib/uop/nfcuop_hir.cpp` a compile of 7 s takes 17 s. The checker keeps what it derives from a function's text between
+the candidates of the summary search, and does not check a function again that the search has verified as clean. The helpers
+under `build/mrbbc-scripts` must be current (`scripts/setup-mrbbc-scripts.rb`): a stale one is replaced by the Ruby script, which is
+slower.
 
 ## Census triage: first-party errors
 

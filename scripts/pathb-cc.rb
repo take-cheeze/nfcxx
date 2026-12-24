@@ -39,6 +39,32 @@ def run!(*cmd, **io)
   exit($?.exitstatus || 127)
 end
 
+# The driver's -fborrowck (NFCXX_BORROWCK=1): this command twice at the same time, as the borrow check (--borrow-gate, below) and as
+# the compile. The status is the compile's, or 97 when the check failed: the driver ends the build then, whatever its route, and does
+# not try gcc. The compile writes beside OUT, which its object becomes once the check has passed; what it says is printed after the
+# check's, and not at all when the check failed.
+def check_beside(out)
+  # (an output that is no regular file, /dev/null, is written directly)
+  tmp = File.file?(out) || !File.exist?(out) ? "#{out}.borrowck#{Process.pid}.o" : out
+  dir = Dir.mktmpdir("pathb-cc")
+  said = File.join(dir, "err")
+  cmd = NfcxxMrbbc.script_command("pathb-cc.rb", RUBY)
+  env = { "NFCXX_BORROWCK" => "0" }
+  pids = [Process.spawn(env, *cmd, "--borrow-gate", *ARGV), Process.spawn(env, *cmd, *ARGV, "-o", tmp, err: said)]
+  checked, built = pids.map do |pid|
+    Process.wait(pid)
+    $?.exitstatus || (128 + $?.termsig)
+  end
+  if checked == 0
+    $stderr.write(File.binread(said))
+    File.rename(tmp, out) if tmp != out && built == 0 && File.file?(tmp)
+  end
+  checked == 0 ? built : 97
+ensure
+  FileUtils.rm_rf(dir) if dir
+  FileUtils.rm_f(tmp) if tmp && tmp != out
+end
+
 # NFCXX_CSKY_AS: another assembler with GNU as's command line ("gas": the toolchain's). A method, not top-level locals:
 # the compiled helper refuses the script once the top level uses a few more registers.
 def csky_assembler(prefix)
@@ -555,6 +581,8 @@ end
 
 die("pathb-cc: --openmp is for x86-64 and arm64 Linux, not --i386, --target=mingw64 or --target=csky") if openmp == 1 && (i386 == 1 || mingw == 1 || csky == 1)
 
+exit check_beside(out) if ENV["NFCXX_BORROWCK"] == "1" && borrow_gate == 0 && proof_gate == 0 && csky == 0 && !LTO[:ir] && ENV["PATHB_IR"].to_s.empty?
+
 tmp = Dir.mktmpdir("pathb-cc")
 at_exit { FileUtils.rm_rf(tmp) }
 n = stem_of(src)
@@ -634,8 +662,8 @@ else
 end
 
 # --borrow-gate (the driver's -fborrowck, docs/notes/pathb-borrowck.md): the local borrow checker on the IR the front end
-# writes with the borrow facts, then stop without an object. The driver runs this as its own step beside the Path B
-# compile, and a lifetime error ends the build; the compile itself is unchanged. The checker runs in the mode the tally
+# writes with the borrow facts, then stop without an object. It runs beside the Path B
+# compile (check_beside), and a lifetime error ends the build; the compile itself is unchanged. The checker runs in the mode the tally
 # measures (inferred loan ends and summaries, the runtime, libc, string, heap, stdio, container and stdlib effects, emitted functions only). Exit 1: a lifetime
 # error or malformed IR from the front end. Exit 0: the checks passed, or the construct is refused (a note: outside the
 # checked subset, so it is built unchecked).
@@ -644,10 +672,12 @@ if borrow_gate == 1
   said = File.join(tmp, "borrow.err")   # (its warnings are the compile's, which prints them)
   brc = tmo_status(timeout_s, *dump_cmd, "--ir", "--borrow", "--ir-loc", *dump_opts, *opts, src, out: bir, err: said)
   if brc != 0
-    # a program that is wrong without the facts too: its own diagnostics and status
-    frc = tmo_status(timeout_s, *dump_cmd, "--ir", *dump_opts, *opts, src, out: File::NULL)
-    warn("pathb-cc: #{src}: the front end ran over #{timeout_s} s (--timeout) and was stopped") if frc == 124
-    exit frc unless frc == 0
+    # A program that the front end does not take without the facts either is the compile's to report, or to build with gcc.
+    frc = tmo_status(timeout_s, *dump_cmd, "--ir", *dump_opts, *opts, src, out: File::NULL, err: File::NULL)
+    if frc != 0
+      warn("pathb-cc: #{src}: borrow check not run: the front end failed (status #{frc})")
+      exit 0
+    end
     $stderr.write(File.read(said))
   end
   die("pathb-cc: #{src}: borrow check: the front end with the borrow facts failed (status #{brc})", 1) unless brc == 0
@@ -663,11 +693,19 @@ if borrow_gate == 1
              "--effects", File.join(ROOT, "scripts", "pathb-stdio.effects"),
              "--effects", File.join(ROOT, "scripts", "pathb-sqlite.effects"),
              "--emitted-only", bir]
-  crc = status_of(*checker, out: checker_out, err: [:child, :out])
-  report = File.file?(checker_out) ? File.read(checker_out) : ""
+  # -fborrowck-init: a local that may be uninitialized where it is read is an error too, not only one that is on every path
+  checker.insert(2, "--lenient-init") unless ENV["NFCXX_BORROWCK_INIT"] == "1"
+  checker_err = File.join(tmp, "borrowck.err")
+  crc = tmo_status(timeout_s, *checker, out: checker_out, err: checker_err)
+  if crc == 124
+    warn("pathb-cc: #{src}: borrow check not run: the checker ran over #{timeout_s} s (--timeout) and was stopped")
+    exit 0
+  end
+  report = [checker_err, checker_out].map { |f| File.file?(f) ? File.read(f) : "" }.join
+  report = report.lines.reject { |l| l.start_with?("inferred:") }.join
   # [[nfcxx::unchecked]] functions are named on standard error, whatever the verdict
   report.lines.select { |l| l.start_with?("unchecked:") }.each { |l| warn("pathb-cc: #{src}: #{l.strip}") }
-  details = report.lines.reject { |l| l.start_with?("unchecked:") || l.start_with?("inferred:") }
+  details = report.lines.reject { |l| l.start_with?("unchecked:") }
   case crc
   when 0
     exit 0

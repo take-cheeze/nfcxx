@@ -2281,6 +2281,7 @@ static ir_tmp_scope *ir_tmp_cur = NULL;
 typedef struct ir_tmp_use {
   char *op;
   int uses;
+  char *ref; /* the local reference that is bound to it (ir_tmp_extend), or NULL */
   struct ir_tmp_use *next;
 } ir_tmp_use;
 static ir_tmp_use *ir_tmp_uses = NULL, **ir_tmp_uses_end = &ir_tmp_uses;
@@ -2294,6 +2295,7 @@ static ir_tmp_use *ir_tmp_use_of(const char *op)
   if (u == NULL) abort();
   u->op = ir_dup(op);
   u->uses = 0;
+  u->ref = NULL;
   u->next = NULL;
   *ir_tmp_uses_end = u;
   ir_tmp_uses_end = &u->next;
@@ -2407,6 +2409,62 @@ static void ir_tmp_widen(const char *data, size_t len)
   }
 }
 
+static int ir_line_mentions(const char *data, size_t p, size_t eol, const char *op)
+{
+  size_t n = strlen(op), k;
+  for (k = p; k + n <= eol; k++)
+    if (memcmp(data + k, op, n) == 0) return 1;
+  return 0;
+}
+
+/* `const int &i = n + 1;`: the temporary lives as long as the reference bound to it. Its address, or that of a member of it, is
+   stored in the slot of a reference ((decl DEST ref)) as it is, not as the result of a call or of a load; the store is
+     (store (ptr T) DEST TMP), or the same with a register, (let %N (ptr T) (bitcast (ptr T) TMP)) or (offset TMP OFF), before it.
+   The scope of such a temporary of one full expression ends where the reference's does (ir_tmp_write). A pointer is not enough:
+   what a pointer is set to (a GNU compound literal) dies with the full expression. */
+static void ir_tmp_extend(const char *data, size_t len)
+{
+  size_t i = 0;
+  while (i < len) {
+    size_t eol = i, p, vb, db, k;
+    ir_tmp_use *u, *val = NULL;
+    char *dest, *value;
+    while (eol < len && data[eol] != '\n') eol++;
+    p = i;
+    while (p < eol && data[p] == ' ') p++;
+    i = eol + 1;
+    if (eol - p < 12 || strncmp(data + p, "(store (ptr ", 12) != 0) continue;
+    /* (closing parentheses of the block around the statement may follow it) */
+    while (eol > p && data[eol - 1] == ')') eol--;
+    vb = eol;
+    while (vb > p && data[vb - 1] != ' ') vb--;
+    if (vb <= p + 1) continue;
+    db = vb - 1;
+    while (db > p && data[db - 1] != ' ') db--;
+    if (data[db] != '$') continue;
+    dest = ir_fmt("%.*s", (int)(vb - 1 - db), data + db);
+    value = ir_fmt("%.*s", (int)(eol - vb), data + vb);
+    if (value[0] == '%') { /* the register's definition, which comes before */
+      char *let = ir_fmt("(let %s (ptr ", value);
+      size_t n = strlen(let);
+      for (k = p; k > 0; k--)
+        if (data[k] == '(' && strncmp(data + k, let, n) == 0) break;
+      if (k == 0) continue;
+      p = k;
+      eol = k;
+      while (eol < len && data[eol] != '\n') eol++;
+      if (!ir_line_mentions(data, p, eol, ") (bitcast (ptr ") && !ir_line_mentions(data, p, eol, ") (offset $\"")) continue;
+      for (u = ir_tmp_uses; u != NULL; u = u->next)
+        if (ir_line_mentions(data, p, eol, ir_fmt(" %s)", u->op)) || ir_line_mentions(data, p, eol, ir_fmt("(offset %s ", u->op))) val = u;
+    } else {
+      for (u = ir_tmp_uses; u != NULL; u = u->next)
+        if (strcmp(u->op, value) == 0) val = u;
+    }
+    if (val != NULL && val->uses == 1 && val->ref == NULL && ir_line_mentions(data, 0, len, ir_fmt("(decl %s ref)", dest)))
+      val->ref = ir_dup(dest);
+  }
+}
+
 /* Write the function body text with its temporary facts resolved (above), and forget the function's temporaries. Text
    that followed a dropped line on the same line (a closing parenthesis) is kept, joined to the line before. */
 static void ir_tmp_widen(const char *data, size_t len);
@@ -2424,14 +2482,6 @@ typedef struct ir_reg_at {
   size_t at;
   const char *op;
 } ir_reg_at;
-
-static int ir_line_mentions(const char *data, size_t p, size_t eol, const char *op)
-{
-  size_t n = strlen(op), k;
-  for (k = p; k + n <= eol; k++)
-    if (memcmp(data + k, op, n) == 0) return 1;
-  return 0;
-}
 
 static ir_reg_at *ir_implicit_regs(const char *data, size_t len, int *count)
 {
@@ -2480,6 +2530,7 @@ static void ir_tmp_write(const char *data, size_t len, FILE *out)
   int nregs, r;
   ir_reg_at *regs;
   ir_tmp_widen(data, len);
+  ir_tmp_extend(data, len);
   regs = ir_implicit_regs(data, len, &nregs);
   while (i < len) {
     size_t eol = i, p, rest;
@@ -2500,7 +2551,7 @@ static void ir_tmp_write(const char *data, size_t len, FILE *out)
       end = fact + 1;
       while (end < eol && data[end] != '\002') end++;
       u = ir_tmp_use_of(ir_fmt("%.*s", (int)(fact - op), data + op));
-      if (u->uses == 1) {
+      if (u->uses == 1 && !(u->ref != NULL && data[fact + 2] == 's')) { /* (an extended one's (scope-end) is the reference's) */
         fputc('\n', out);
         fwrite(data + i, 1, p - i, out);
         fwrite(data + fact + 1, 1, end - fact - 1, out);
@@ -2542,6 +2593,14 @@ static void ir_tmp_write(const char *data, size_t len, FILE *out)
       continue;
     } else {
       if (i > 0) fputc('\n', out);
+      if (eol - p >= 12 && strncmp(data + p, "(scope-end $", 12) == 0) {
+        /* the reference's scope ends: the temporary's before it, on lines of their own */
+        for (u = ir_tmp_uses; u != NULL; u = u->next)
+          if (u->uses == 1 && u->ref != NULL && ir_line_mentions(data, p, eol, ir_fmt("(scope-end %s)", u->ref))) {
+            fwrite(data + i, 1, p - i, out);
+            fprintf(out, "(scope-end %s)\n", u->op);
+          }
+      }
       fwrite(data + i, 1, eol - i, out);
       i = eol + 1;
       continue;
@@ -2553,6 +2612,7 @@ static void ir_tmp_write(const char *data, size_t len, FILE *out)
   for (u = ir_tmp_uses; u != NULL; u = v) {
     v = u->next;
     free(u->op);
+    free(u->ref);
     free(u);
   }
   ir_tmp_uses = NULL;
