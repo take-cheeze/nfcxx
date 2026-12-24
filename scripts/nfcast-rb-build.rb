@@ -61,7 +61,7 @@ module NfcastRbBuild
     build_assembler(cap)
     src = File.join(ROOT, 'lib/ast/rb')
     FileUtils.mkdir_p(File.dirname(out))
-    sources = [File.join(src, 'nfcast_rb.cpp'), File.join(src, 'nfcast_rb_main.cpp')]
+    sources = [File.join(src, 'nfcast_rb.cpp'), File.join(src, 'nfcast_rb_main.cpp'), ScriptWorldMrbbcBuild::JSON_HOST]
     # the repository's tools (pathb-qbe-emit, QBE) are the compiled tier's defaults
     cap.call(cxx, '-std=c++17', '-O2', *Shellwords.split(ENV.fetch('NFCAST_RB_CXXFLAGS', '')),
              '-foptimize-sibling-calls', # the interpreter's statements tail-call each other (nfcast_rb.cpp, Stmt)
@@ -72,7 +72,7 @@ module NfcastRbBuild
     runtime = File.join(ROOT, 'tests/mrbbc/runtime')
     c_files = ['mrbrt.c', *MrbbcRuntimeCache::GEM_PARTS.values].map { |c| File.join(runtime, c) }
     c_files += MrbbcRuntimeCache.host_sources if hosted?
-    inputs = [*sources, *Dir[File.join(src, '*.{hpp,inc}')], *Dir[File.join(ROOT, 'tools/qbe-as/*.{cpp,h}')],
+    inputs = [*sources, *MrbbcRuntimeCache.includes(ScriptWorldMrbbcBuild::JSON_HOST, false), *Dir[File.join(src, '*.{hpp,inc}')], *Dir[File.join(ROOT, 'tools/qbe-as/*.{cpp,h}')],
               *ScriptWorldMrbbcBuild.c_dependencies(cc, [*cflags, "-I#{runtime}"], c_files), onig_lib,
               __FILE__, File.join(ROOT, 'bc2cpp/tools/script_world/mrbbc_build.rb'),
               File.join(ROOT, 'bc2cpp/tools/script_world/mrbbc_runtime_cache.rb')]

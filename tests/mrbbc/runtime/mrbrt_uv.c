@@ -17,6 +17,11 @@
 #include <signal.h>
 #ifndef _WIN32
 #include <sys/file.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 int mrbbc_uv_open(const char *path, int writing) {
@@ -216,6 +221,21 @@ int mrbbc_uv_realpath(const char *path, char **out) {
   return result < 0 ? result : 0;
 }
 
+int mrbbc_uv_readlink(const char *path, char **out) {
+  uv_fs_t req;
+  int result = uv_fs_readlink(NULL, &req, path, NULL);
+  *out = NULL;
+  if (result >= 0) {
+    *out = malloc(strlen(req.ptr) + 1);
+    if (*out == NULL) result = UV_ENOMEM;
+    else strcpy(*out, req.ptr);
+  }
+  uv_fs_req_cleanup(&req);
+  return result < 0 ? result : 0;
+}
+
+int mrbbc_uv_pipe(int fds[2]) { return uv_pipe(fds, 0, 0); }
+
 int mrbbc_uv_chmod(const char *path, int mode) {
   uv_fs_t req;
   int result = uv_fs_chmod(NULL, &req, path, mode, NULL);
@@ -237,11 +257,20 @@ int mrbbc_uv_fsync(int fd) {
   return result;
 }
 
-/* copy a file's bytes (FileUtils.cp), the destination created or truncated */
+/* copy a file's bytes (FileUtils.cp), the destination created or truncated; one that was there keeps its mode, as in Ruby,
+ * where libuv gives it the source's */
 int mrbbc_uv_copyfile(const char *from, const char *to) {
   uv_fs_t req;
-  int result = uv_fs_copyfile(NULL, &req, from, to, 0, NULL);
+  int had = uv_fs_stat(NULL, &req, to, NULL) == 0;
+  int mode = had ? (int)(req.statbuf.st_mode & 07777) : 0;
+  int result;
   uv_fs_req_cleanup(&req);
+  result = uv_fs_copyfile(NULL, &req, from, to, 0, NULL);
+  uv_fs_req_cleanup(&req);
+  if (result == 0 && had) {
+    result = uv_fs_chmod(NULL, &req, to, mode, NULL);
+    uv_fs_req_cleanup(&req);
+  }
   return result;
 }
 
@@ -343,6 +372,7 @@ int mrbbc_uv_fnmatch(const char *pattern, const char *name) { return fnmatch(pat
 typedef struct UvChild {
   uv_process_t proc;
   int pid, exited, closed, status;
+  int forked; /* mrbbc_uv_fork's: proc is no handle, and waitpid(2) tells its end */
   struct UvChild *next;
 } UvChild;
 static UvChild *uv_children;
@@ -461,12 +491,28 @@ static UvChild *child_start(const MrbbcUvChildOpts *o, const int fds[3], int *er
 /* Kernel#spawn: the child's standard streams are the host's; its status waits in its record for mrbbc_uv_child_wait. 0 and
  * *pid, or a negative error code (the program not found, ...). */
 int mrbbc_uv_child_spawn(const MrbbcUvChildOpts *opts, int *pid) {
-  const int fds[3] = {0, opts->out_fd, opts->err_fd};
+  const int fds[3] = {opts->in_fd, opts->out_fd, opts->err_fd};
   int err;
   UvChild *c = child_start(opts, fds, &err);
   if (c == NULL) return err;
   *pid = c->pid;
   return 0;
+}
+
+/* Ask whether a forked child has ended (waiting for it with BLOCK), and record its status. */
+static void child_reap_forked(UvChild *c, int block) {
+#ifndef _WIN32
+  int status = 0;
+  pid_t r;
+  do {
+    r = waitpid((pid_t)c->pid, &status, block ? 0 : WNOHANG);
+  } while (r < 0 && errno == EINTR);
+  if (r == 0) return;
+  c->status = r < 0 ? 0 : WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status) << 8;
+  c->exited = c->closed = 1;
+#else
+  (void)c; (void)block;
+#endif
 }
 
 /* Process.wait(pid) (pid -1: any child spawned and not waited for): 0 with *done_pid and *status (the wait status), with
@@ -475,10 +521,20 @@ int mrbbc_uv_child_wait(int pid, int nohang, int *done_pid, int *status) {
   uv_loop_t *loop = uv_default_loop();
   for (;;) {
     UvChild *c, *found = NULL;
-    int any = 0;
+    int any = 0, forked = 0, spawned = 0;
     for (c = uv_children; c != NULL; c = c->next) {
       if (pid != -1 && c->pid != pid) continue;
       any = 1;
+      if (c->forked) forked = 1;
+      else spawned = 1;
+    }
+    /* a forked child is no handle of the loop: with only such ones to wait for, the wait is waitpid's; beside spawned ones
+     * the loop's turns poll */
+    for (c = uv_children; forked && c != NULL; c = c->next) {
+      if (c->forked && !c->exited && (pid == -1 || c->pid == pid)) child_reap_forked(c, pid != -1 && !nohang);
+    }
+    for (c = uv_children; c != NULL; c = c->next) {
+      if (pid != -1 && c->pid != pid) continue;
       if (c->exited && c->closed) {
         found = c;
         break;
@@ -502,7 +558,10 @@ int mrbbc_uv_child_wait(int pid, int nohang, int *done_pid, int *status) {
       }
       continue;
     }
-    uv_run(loop, UV_RUN_ONCE);
+    if (forked) {
+      if (spawned) uv_run(loop, UV_RUN_NOWAIT);
+      uv_sleep(1);
+    } else uv_run(loop, UV_RUN_ONCE);
   }
 }
 
@@ -510,7 +569,7 @@ int mrbbc_uv_child_wait(int pid, int nohang, int *done_pid, int *status) {
  * opts->in_data: 0 with *pid and *status, or a negative error code when it could not be spawned (nothing to free then). */
 int mrbbc_uv_child_run(const MrbbcUvChildOpts *o, MrbbcUvCapture *cap, int *pid, int *status) {
   uv_loop_t *loop = uv_default_loop();
-  int in_fds[2] = {-1, -1}, out_fds[2] = {-1, -1}, err_fds[2] = {-1, -1}, fds[3] = {0, o->out_fd, o->err_fd}, err = 0, done;
+  int in_fds[2] = {-1, -1}, out_fds[2] = {-1, -1}, err_fds[2] = {-1, -1}, fds[3] = {o->in_fd, o->out_fd, o->err_fd}, err = 0, done;
   UvReader out, errr;
   UvWriter in;
   UvChild *c;
@@ -729,6 +788,7 @@ extern char **environ;
 /* libuv has no exec: the calls are the host's */
 int mrbbc_uv_exec(const MrbbcUvChildOpts *opts) {
   if (opts->cwd != NULL && chdir(opts->cwd) != 0) return -errno;
+  if (opts->in_fd != 0 && dup2(opts->in_fd, 0) < 0) return -errno;
   if (opts->out_fd != 1 && dup2(opts->out_fd, 1) < 0) return -errno;
   if (opts->err_fd != 2 && dup2(opts->err_fd, 2) < 0) return -errno;
   if (opts->env != NULL) environ = opts->env;
@@ -742,7 +802,66 @@ int mrbbc_uv_dup(int fd) {
 int mrbbc_uv_dup2(int oldfd, int newfd) {
   return dup2(oldfd, newfd) < 0 ? -errno : 0;
 }
+long mrbbc_uv_write_pipe(int fd, const char *data, unsigned int size) {
+  struct sigaction ignore, saved;
+  long result;
+  memset(&ignore, 0, sizeof ignore);
+  ignore.sa_handler = SIG_IGN;
+  sigemptyset(&ignore.sa_mask);
+  sigaction(SIGPIPE, &ignore, &saved);
+  result = mrbbc_uv_write(fd, data, size);
+  sigaction(SIGPIPE, &saved, NULL);
+  return result;
+}
+int mrbbc_uv_fd_flags(int fd) {
+  int r = fcntl(fd, F_GETFL);
+  return r < 0 ? -errno : r;
+}
+int mrbbc_uv_env_set(const char *name, const char *value) {
+  return (value != NULL ? setenv(name, value, 1) : unsetenv(name)) != 0 ? -errno : 0;
+}
+int mrbbc_uv_syscall(const long *args, int n, long *result) {
+#ifdef __linux__
+  long a[7] = {0, 0, 0, 0, 0, 0, 0};
+  int i;
+  for (i = 0; i < n && i < 7; i++) a[i] = args[i];
+  *result = syscall(a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+  return *result == -1 ? -errno : 0;
 #else
+  (void)args; (void)n; (void)result;
+  return -ENOSYS;
+#endif
+}
+/* The child keeps none of the parent's children, and its loop starts afresh (uv_loop_fork). The parent's record of the
+ * child has no libuv handle: mrbbc_uv_child_wait asks waitpid(2) for it. */
+int mrbbc_uv_fork(void) {
+  UvChild *c = calloc(1, sizeof *c);
+  pid_t pid;
+  if (c == NULL) return -ENOMEM;
+  pid = fork();
+  if (pid < 0) {
+    int e = -errno;
+    free(c);
+    return e;
+  }
+  if (pid == 0) {
+    free(c);
+    uv_children = NULL;
+    uv_loop_fork(uv_default_loop());
+    return 0;
+  }
+  c->pid = (int)pid;
+  c->forked = 1;
+  c->next = uv_children;
+  uv_children = c;
+  return (int)pid;
+}
+#else
+int mrbbc_uv_fd_flags(int fd) { (void)fd; return UV_ENOSYS; }
+long mrbbc_uv_write_pipe(int fd, const char *data, unsigned int size) { return mrbbc_uv_write(fd, data, size); }
+int mrbbc_uv_env_set(const char *name, const char *value) { return value != NULL ? uv_os_setenv(name, value) : uv_os_unsetenv(name); }
+int mrbbc_uv_syscall(const long *args, int n, long *result) { (void)args; (void)n; (void)result; return UV_ENOSYS; }
+int mrbbc_uv_fork(void) { return UV_ENOSYS; }
 int mrbbc_uv_exec(const MrbbcUvChildOpts *opts) { (void)opts; return UV_ENOSYS; }
 int mrbbc_uv_dup(int fd) { (void)fd; return UV_ENOSYS; }
 int mrbbc_uv_dup2(int oldfd, int newfd) { (void)oldfd; (void)newfd; return UV_ENOSYS; }

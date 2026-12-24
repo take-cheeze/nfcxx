@@ -1,0 +1,156 @@
+no credentials
+$ copy --to s3://private?region=eu-test-1&endpoint=localhost:PORT /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+error: cannot read 'nix-cache-info' of 's3://private': HTTP status 403 AccessDenied
+bucket GET /private/nix-cache-info 403 []
+from the environment
+$ copy --to s3://private?region=eu-test-1&endpoint=localhost:PORT&compression=none&secret-key=DIR/sec /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one /nix/store/asinc35540f0q79m1s9g7ryai30whgxx-tree
+copying 2 paths to 's3://private'...
+bucket GET /private/nix-cache-info 404 [signed]
+bucket HEAD /private/asinc35540f0q79m1s9g7ryai30whgxx.narinfo 404 [signed]
+bucket HEAD /private/sy2l3wa12f5avn84avr0viphyz87aw9r.narinfo 404 [signed]
+bucket PUT /private/asinc35540f0q79m1s9g7ryai30whgxx.narinfo 200 [signed] text/x-nix-narinfo
+bucket PUT /private/nar/FILE.nar 200 [signed] application/x-nix-nar
+bucket PUT /private/nar/FILE.nar 200 [signed] application/x-nix-nar
+bucket PUT /private/nix-cache-info 200 [signed] text/x-nix-cache-info
+bucket PUT /private/sy2l3wa12f5avn84avr0viphyz87aw9r.narinfo 200 [signed] text/x-nix-narinfo
+$ copy --to s3://private?region=eu-test-1&endpoint=localhost:PORT /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+copying 0 paths to 's3://private'...
+bucket GET /private/nix-cache-info 200 [signed]
+bucket HEAD /private/sy2l3wa12f5avn84avr0viphyz87aw9r.narinfo 200 [signed]
+$ copy --from s3://private?region=eu-test-1&endpoint=localhost:PORT /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+this path will be fetched (0.0 MiB download, 0.0 MiB unpacked)
+bucket GET /private/nar/FILE.nar 200 [signed]
+bucket GET /private/nix-cache-info 200 [signed]
+bucket GET /private/sy2l3wa12f5avn84avr0viphyz87aw9r.narinfo 200 [signed]
+$ --option trusted-public-keys KEY copy --from s3://private?region=eu-test-1&endpoint=localhost:PORT /nix/store/asinc35540f0q79m1s9g7ryai30whgxx-tree
+this path will be fetched (0.0 MiB download, 0.0 MiB unpacked)
+bucket GET /private/asinc35540f0q79m1s9g7ryai30whgxx.narinfo 200 [signed]
+bucket GET /private/nar/FILE.nar 200 [signed]
+bucket GET /private/nix-cache-info 200 [signed]
+$ path-info /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one /nix/store/asinc35540f0q79m1s9g7ryai30whgxx-tree
+/nix/store/asinc35540f0q79m1s9g7ryai30whgxx-tree
+/nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+$ copy --from s3://private?region=eu-test-1&endpoint=localhost:PORT /nix/store/0123456789abcdfghijklmnpqrsvwxyz-none
+error: path '/nix/store/0123456789abcdfghijklmnpqrsvwxyz-none' is not in 's3://private'
+bucket GET /private/0123456789abcdfghijklmnpqrsvwxyz.narinfo 404 [signed]
+bucket GET /private/nix-cache-info 200 [signed]
+wrong
+$ copy --to s3://private?region=eu-test-1&endpoint=localhost:PORT&compression=zstd /nix/store/asinc35540f0q79m1s9g7ryai30whgxx-tree
+error: cannot read 'nix-cache-info' of 's3://private': HTTP status 403 SignatureDoesNotMatch
+bucket GET /private/nix-cache-info 403 [signed]
+$ copy --from s3://private?endpoint=localhost:PORT /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+error: cannot read 'nix-cache-info' of 's3://private': HTTP status 403 AuthorizationHeaderMalformed
+bucket GET /private/nix-cache-info 403 [signed]
+$ copy --from s3://private?region=eu-test-1&endpoint=localhost:PORT /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+error: only one of AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY is set
+with a token; a redirect does not get it
+$ copy --to s3://private?region=eu-test-1&endpoint=localhost:PORT /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+copying 0 paths to 's3://private'...
+bucket GET /private/nix-cache-info 200 [signed+token]
+bucket HEAD /private/sy2l3wa12f5avn84avr0viphyz87aw9r.narinfo 200 [signed+token]
+$ copy --to s3://moved?region=eu-test-1&endpoint=localhost:PORT /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+error: cannot read 'nix-cache-info' of 's3://moved': curl: (47) Maximum (0) redirects followed: it sends us to another place. Is 'region' right?
+bucket GET /moved/nix-cache-info 307 [signed+token]
+from the files
+$ copy --from s3://private?region=eu-test-1&endpoint=localhost:PORT&profile=files /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+this path will be fetched (0.0 MiB download, 0.0 MiB unpacked)
+bucket GET /private/nar/FILE.nar 200 [signed]
+bucket GET /private/nix-cache-info 200 [signed]
+bucket GET /private/sy2l3wa12f5avn84avr0viphyz87aw9r.narinfo 200 [signed]
+$ copy --from s3://private?region=eu-test-1&endpoint=localhost:PORT&profile=temp /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+this path will be fetched (0.0 MiB download, 0.0 MiB unpacked)
+bucket GET /private/nar/FILE.nar 200 [signed+token]
+bucket GET /private/nix-cache-info 200 [signed+token]
+bucket GET /private/sy2l3wa12f5avn84avr0viphyz87aw9r.narinfo 200 [signed+token]
+$ copy --from s3://private?region=eu-test-1&endpoint=localhost:PORT&profile=sso /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+error: the AWS profile 'sso' gets its credentials by 'sso_session', which nfcxx nix does not do: put them in the environment (aws configure export-credentials --format env)
+$ copy --from s3://private?region=eu-test-1&endpoint=localhost:PORT&profile=broken /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+error: the 'credential_process' of the AWS profile 'broken' gave no credentials
+$ copy --from s3://private?region=eu-test-1&endpoint=localhost:PORT&profile=none /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+error: there is no AWS profile 'none' in ~/.aws/credentials or ~/.aws/config
+$ copy --from s3://private?region=eu-test-1&endpoint=localhost:PORT /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+this path will be fetched (0.0 MiB download, 0.0 MiB unpacked)
+bucket GET /private/nar/FILE.nar 200 [signed]
+bucket GET /private/nix-cache-info 200 [signed]
+bucket GET /private/sy2l3wa12f5avn84avr0viphyz87aw9r.narinfo 200 [signed]
+a public bucket, as a substituter too
+$ copy --from s3://public?region=eu-test-1&endpoint=localhost:PORT /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+this path will be fetched (0.0 MiB download, 0.0 MiB unpacked)
+bucket GET /public/nar/FILE.nar 200 []
+bucket GET /public/nix-cache-info 200 []
+bucket GET /public/sy2l3wa12f5avn84avr0viphyz87aw9r.narinfo 200 []
+$ --option substituters s3://nothing?region=eu-test-1&endpoint=localhost:PORT s3://public?region=eu-test-1&endpoint=localhost:PORT&priority=3 build /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one --no-link --print-out-paths
+warning: substituter 's3://nothing' is not used: 's3://nothing' is not a binary cache: it has no 'nix-cache-info'
+this path will be fetched (0.0 MiB download, 0.0 MiB unpacked)
+/nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+bucket GET /nothing/nix-cache-info 404 []
+bucket GET /public/nar/FILE.nar 200 []
+bucket GET /public/nix-cache-info 200 []
+bucket GET /public/sy2l3wa12f5avn84avr0viphyz87aw9r.narinfo 200 []
+realisations
+$ --extra-experimental-features ca-derivations copy --to s3://private?region=eu-test-1&endpoint=localhost:PORT&secret-key=DIR/sec -f ca.nix
+building '/nix/store/fbvgh7sq1j5zxgj86ycl124izn5ygy14-ca.drv'...
+copying 1 paths to 's3://private'...
+bucket GET /private/nix-cache-info 200 [signed]
+bucket HEAD /private/qkcjym7f4s8gzgna572cn811pjqm9cj4.narinfo 404 [signed]
+bucket PUT /private/nar/FILE.nar.xz 200 [signed] application/x-nix-nar
+bucket PUT /private/qkcjym7f4s8gzgna572cn811pjqm9cj4.narinfo 200 [signed] text/x-nix-narinfo
+bucket PUT /private/realisations/sha256%3Acd3fb99ab4ff9a748dba4d04fb9923d0b19103600a14c6381c1402e7419ee295%21out.doi 200 [signed] application/json
+$ --extra-experimental-features ca-derivations --option trusted-public-keys KEY --option substituters s3://private?region=eu-test-1&endpoint=localhost:PORT build -f ca.nix --no-link --print-out-paths
+this path will be fetched (0.0 MiB download, 0.0 MiB unpacked)
+/nix/store/qkcjym7f4s8gzgna572cn811pjqm9cj4-ca
+bucket GET /private/nar/FILE.nar.xz 200 [signed]
+bucket GET /private/nix-cache-info 200 [signed]
+bucket GET /private/qkcjym7f4s8gzgna572cn811pjqm9cj4.narinfo 200 [signed]
+bucket GET /private/realisations/sha256%3Acd3fb99ab4ff9a748dba4d04fb9923d0b19103600a14c6381c1402e7419ee295%21out.doi 200 [signed]
+names
+$ copy --from s3://-x /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+error: bad bucket name in 's3://-x': an S3 cache is s3://BUCKET
+$ copy --from s3://a b /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+error: bad bucket name in 's3://a b': an S3 cache is s3://BUCKET
+$ copy --from s3://b/c /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+error: bad bucket name in 's3://b/c': an S3 cache is s3://BUCKET
+$ copy --from s3://b?x=1 /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+error: parameter 'x' is not supported with '--from'
+$ copy --from s3://b?region=a/b /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+error: bad region 'a/b' of 's3://b'
+$ copy --from s3://b?endpoint=h/x /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+error: bad endpoint 'h/x' of 's3://b'
+$ copy --from s3://b?scheme=file /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+error: bad scheme 'file' of 's3://b'
+$ copy --from s3://b.c?addressing-style=virtual /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+error: the bucket name of 's3://b.c' has dots, so 'addressing-style=virtual' is not possible
+over HTTP
+$ copy --to https://localhost:PORT/plain?compression=none /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+error: cannot write 'nix-cache-info' to 'https://localhost:PORT/plain': HTTP status 401
+bucket GET /plain/nix-cache-info 404 []
+bucket PUT /plain/nix-cache-info 401 [] text/x-nix-cache-info
+$ --netrc-file DIR/netrc copy --to https://localhost:PORT/plain?compression=none /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+copying 1 paths to 'https://localhost:PORT/plain'...
+bucket GET /plain/nix-cache-info 404 [password]
+bucket HEAD /plain/sy2l3wa12f5avn84avr0viphyz87aw9r.narinfo 404 [password]
+bucket PUT /plain/nar/FILE.nar 200 [password] application/x-nix-nar
+bucket PUT /plain/nix-cache-info 200 [password] text/x-nix-cache-info
+bucket PUT /plain/sy2l3wa12f5avn84avr0viphyz87aw9r.narinfo 200 [password] text/x-nix-narinfo
+$ copy --from https://localhost:PORT/plain /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
+this path will be fetched (0.0 MiB download, 0.0 MiB unpacked)
+bucket GET /plain/nar/FILE.nar 200 []
+bucket GET /plain/sy2l3wa12f5avn84avr0viphyz87aw9r.narinfo 200 []
+from one to the other
+$ --netrc-file DIR/netrc copy --from s3://private?region=eu-test-1&endpoint=localhost:PORT --to https://localhost:PORT/plain /nix/store/asinc35540f0q79m1s9g7ryai30whgxx-tree
+copying 1 paths from 's3://private' to 'https://localhost:PORT/plain'...
+bucket GET /plain/nix-cache-info 200 [password]
+bucket GET /private/asinc35540f0q79m1s9g7ryai30whgxx.narinfo 200 [signed]
+bucket GET /private/nar/FILE.nar 200 [signed]
+bucket GET /private/nix-cache-info 200 [signed]
+bucket HEAD /plain/asinc35540f0q79m1s9g7ryai30whgxx.narinfo 404 [password]
+bucket PUT /plain/asinc35540f0q79m1s9g7ryai30whgxx.narinfo 200 [password] text/x-nix-narinfo
+bucket PUT /plain/nar/FILE.nar.xz 200 [password] application/x-nix-nar
+stock Nix
+stock: 0
+stock: 0
+these 2 paths will be fetched (0.0 MiB download, 0.0 MiB unpacked)
+/nix/store/asinc35540f0q79m1s9g7ryai30whgxx-tree
+/nix/store/yrs18s7wx6gl4pgvkyhdip3d9kmq2mg0-other
+end of stock
+secrets elsewhere: 0 0

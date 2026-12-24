@@ -1993,6 +1993,12 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           emit_unwind_check(c);
           break;
         }
+        // json_prelude.rb's parser and quoting (mrbbc_json)
+        if (name == "__mrbbc_json" && k == 0 && n != 15 && in.op != mrb::OP_SSENDB && sh.defined.count(name) == 0) {
+          const CallArgs ca = emit_call_args(c, "jsonargv" + std::to_string(in.pc), c.reg(0), x[0], n, 0);
+          c.line("(eval (call void &\"mrbbc_json\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
+          break;
+        }
         if (name == kGvarAlias) {  // the alias is collect_gvar_aliases's renaming: the call does nothing
           if (kind != Kind::Main || g_module_mode)
             throw Refused("refused: alias of a global variable outside the main program (pc " + std::to_string(in.pc) + ")");
@@ -2723,6 +2729,20 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                                                           : nil_block(c, "trapnil" + std::to_string(in.pc));
           c.line("(eval (call void &\"mrbbc_kernel_trap\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + " " + blk + "))");
           if (in.op == mrb::OP_SSENDB) emit_block_site(c, c.reg(x[0]), in.pc + in.len);
+          break;
+        }
+        // fork, with or without a block (mrbbc_fork; the block's break or return would leave the child only)
+        if (name == "fork" && sh.defined.count(name) == 0 && k == 0 && n == 0) {
+          const std::string blk = in.op == mrb::OP_SSENDB ? c.reg(block_reg(x[0], n, 0))
+                                                          : nil_block(c, "forknil" + std::to_string(in.pc));
+          c.line("(eval (call void &\"mrbbc_fork\" " + c.reg(x[0]) + " " + nil_block(c, "forkself" + std::to_string(in.pc)) + " " + blk + "))");
+          if (in.op == mrb::OP_SSENDB) emit_block_site(c, c.reg(x[0]), in.pc + in.len);
+          break;
+        }
+        // Kernel#syscall(number, args...) (mrbbc_syscall): Integers and Strings, no program code runs
+        if (name == "syscall" && sh.defined.count(name) == 0 && k == 0 && n >= 1 && in.op != mrb::OP_SSENDB) {
+          const CallArgs ca = emit_call_args(c, "scargv" + std::to_string(in.pc), c.reg(0), x[0], n, 0);
+          c.line("(eval (call void &\"mrbbc_syscall\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
           break;
         }
         if (name == "Pathname" && sh.defined.count(name) == 0 && k == 0 && n == 1 && in.op != mrb::OP_SSENDB) {

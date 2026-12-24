@@ -472,10 +472,8 @@ re-raised), and the block's value is the call's; without a block the File is the
 finalizer: an unclosed File keeps its descriptor). The writing mode opens the file
 (created or truncated) before the block, as CRuby's. `fileno` of a standard stream is its
 descriptor; `flock`, `fsync`, `chmod` and `readline` of one raise NotImplementedError. Not lowered: `reopen` (redirecting the process's own streams,
-with `File.new` and `IO#dup`), File::Stat's `mode`, `ino`, `dev`, `gid` and `nlink` and a File's own `mtime`/`stat`, `IO.popen` (process spawning; its block's `pipe.readline`
-lowers, as `readline` of any File, and the popen itself is a run-time refusal), and the sockets' `read_nonblock`,
-`write_nonblock`, `close_write`; `fileno` lowers as the standard
-streams' and a File's, but a UNIXServer and IO.pipe ends are never made (UNIXServer is no host constant, IO.pipe a run-time refusal).
+with `File.new` and `IO#dup`), File::Stat's `mode`, `ino`, `dev`, `gid` and `nlink` and a File's own `mtime`/`stat`, and the sockets' `read_nonblock` and `write_nonblock`; UNIXServer is no host constant.
+Pipes and line reads of a descriptor are in "Pipes, ENV and system calls" below.
 `tests/mrbbc/lower/file_path_methods.rb` and `rterr/file_*` (CRuby's values and errors, without the host) and
 `tests/bc2cpp/mrbbc_uv.rb` (`host_fs`, run in a fresh working directory for CRuby and for each layout, which must be empty
 afterwards, and the `fs_errors`, CRuby's message and class: `rb_file_s_stat`, `rb_file_s_lstat`, `rb_file_s_mtime`,
@@ -495,10 +493,10 @@ with CRuby 4.0's values and errors:
   tabs and exec'd, and so are several arguments (argv) and `[program, argv0]`. A leading Hash is the child's environment
   (String values set, nil removes), and the keywords `chdir:`, `unsetenv_others:` and system's `exception:` (a command
   that fails or cannot be run raises: RuntimeError "Command failed with exit 1: false", or the Errno). `out:` and `err:`
-  take the own stdout or stderr, a file (a path, `[path]` or `[path, mode]` with mode `"w"`, `"a"` or `"r"`; opened 0644
+  take the own stdout or stderr, an IO or any descriptor, a file (a path, `[path]` or `[path, mode]` with mode `"w"`, `"a"` or `"r"`; opened 0644
   before the child starts, and a file that cannot be opened is its Errno, `"No such file or directory - path"`, for system
-  too, as CRuby's) and `err: [:child, :out]`; Open3's `capture2` takes `err:` the same way. Other options (`in:`, a
-  descriptor number other than 1 or 2) raise NotImplementedError. `exec` (a self call too) takes the same command forms and
+  too, as CRuby's) and `err: [:child, :out]`; Open3's `capture2` takes `err:` the same way. `in:` takes a file or an IO, and
+  `[:out, :err] =>` one target for both. Other options raise NotImplementedError. `exec` (a self call too) takes the same command forms and
   options: the streams are flushed (CRuby drops what `$stdout` still buffers: flush first to have the same output),
   `chdir:` and the redirections are applied and the process becomes the command; the
   at_exit blocks do not run, as CRuby's do not, and a command that cannot be run raises its Errno. A command that cannot be run (no such program) is Errno::ENOENT
@@ -522,10 +520,48 @@ with CRuby 4.0's values and errors:
   (`host_const_name`), so a Queue's `wait` stays refused.
 
 Without the host each of these raises NotImplementedError and `$?` is nil (`rterr/process_unhosted`,
-`rterr/process_status_nil`, `rterr/process_status_other`). Not lowered: `IO.popen`, `Open3.popen3`/`popen2` and
-`Process.detach` (a thread), `fork`, `Process.kill`, and redirections other than the ones above. `tests/bc2cpp/mrbbc_uv.rb`'s
+`rterr/process_status_nil`, `rterr/process_status_other`). Not lowered: `Open3.popen3`/`popen2` and
+`Process.detach` (a thread), `Process.kill`, and redirections other than the ones above. `tests/bc2cpp/mrbbc_uv.rb`'s
 `children` compares backticks, system, spawn, the waits, `$?` and Open3 with CRuby (deterministic commands: `echo`,
 `true`, `false`, `sh -c 'exit 3'`, `kill -9 $$`, a missing command; pids masked), and its `cases` the errors.
+
+### Pipes, ENV and system calls
+
+The hosted runtime (libuv and posix) has, with CRuby's values and errors:
+
+- `IO.popen(command[, mode])` with modes `"r"`, `"w"` and `"r+"`, a String, an Array or an environment first, spawn's options,
+  and with or without a block; `IO.pipe` and `IO.for_fd(fd[, mode])` (the block may be `&:read`). `pid`, `close_write`,
+  `close_read` and `close` (which waits for the child and sets `$?`) work on what they return. Not covered:
+  `IO.popen("-")` and the encodings of `IO.pipe`.
+- On an IO open on its descriptor: `gets`, `readline`, `each_line`, `eof?`, `getbyte`, `readbyte`, `readpartial` and `<<`.
+  Lines are read ahead (ivars `file_buf` and `file_skip`); a write to a File after such a read raises NotImplementedError,
+  as the descriptor is then past the line. `$stdin.gets`, `readline` and `eof?` read ahead the same way. Not covered:
+  `gets(chomp: true)` and Kernel's `gets`.
+- `ENV` is a writable Hash: `ENV[k] = v`, `delete` and the rest change the process's environment, so a child sees them.
+  A name or value that is no String is a TypeError.
+- `File.readlink`, `fork` and `Process.fork` (with and without a block), and `syscall` (Linux: Integers and Strings; the kernel
+  writes into an unfrozen String).
+
+`Interrupt` and `SignalException` can be named in a `rescue`, but nothing raises them: a signal ends a compiled program.
+
+A program that defines one of these names, or a class `IO`, `File` or `Process` of its own, gets its own: the receiver
+decides at run time, and a self call binds to the host only when the program has no such method
+(`tests/mrbbc/host_io/own_methods.rb`, `reopened.rb`).
+
+### JSON
+
+A program that says `require "json"`, uses it and defines no `JSON` of its own is compiled with
+`tests/mrbbc/runtime/json_prelude.rb` before it (`ScriptWorldMrbbcBuild.json?`). The parser and the string quoting are
+nfcpoly's (`lib/poly/nfcpoly_json.hpp`), linked as `mrbrt_json.cpp`, which makes the link need the C++ library; the C runtime
+reaches it through `mrbrt_json.h`, and a program linked without it raises NotImplementedError. The nfcast-rb host links it too.
+
+`JSON.parse` (`symbolize_names:`, `max_nesting:`), `generate`, `pretty_generate`, `dump`, `load_file`, `to_json` and the error
+classes behave as CRuby's; a class's own `to_json` is used. Differences: ParserError's messages are nfcpoly's; a Float is written
+as `to_s` writes it (`1.0e+20`) and an empty container as `[]` or `{}`, where CRuby's json changed both between versions;
+comments, NaN and Infinity are not parsed, and any other option raises NotImplementedError.
+
+`bundle exec ruby tests/bc2cpp/mrbbc_host_io.rb [NAME...]` compares `tests/mrbbc/host_io/*.rb` with CRuby for both value
+layouts on libuv, and on the posix layer with a collection at every allocation.
 
 ### Discourse census
 
@@ -1203,7 +1239,7 @@ the native entry (status mode). The compiled ones, each with its world (`tests/b
   `rerun` and `run` (whose signal re-raise, `Signal.trap`/`Process.kill`, is not lowered: a second pass ended by a signal is a
   NotImplementedError there).
 
-They need three runtime additions (libuv build): `ENV`, a frozen Hash snapshot of the environment taken at its first read (a
+They need three runtime additions (libuv build): `ENV`, a Hash of the environment read at its first use (a
 write is a FrozenError where CRuby's would change the environment; child processes get the real one), `File.realpath(path)`
 (CRuby's Errno messages), and `Errno` as a module whose `Errno::ENOENT` and the other names libuv knows are the classes the
 runtime raises, so `rescue Errno::ENOENT` works (`tests/bc2cpp/mrbbc_uv.rb` checks them). The scripts were changed where the
