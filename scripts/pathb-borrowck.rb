@@ -1995,7 +1995,7 @@ module MayFree
 end
 
 class LocalLifetime
-  attr_reader :errors
+  attr_reader :errors, :vague
   # Set on the check of a function the gate reports (not a candidate summary's verification: a refusal there would end the search).
   attr_accessor :gate
 
@@ -4570,6 +4570,8 @@ class LocalLifetime
 
   def diagnostic(code, place)
     raise BorrowRefused, 'constructor or destructor call on an object with uninitialized members' if @uninit_refuses && @gate && code == 'uninitialized'
+    # A statement about a part of a recursive value, which stands for more than the program names (monomir-recursive.rb).
+    @vague = true if @approximate && @report
     msg = "#{@name}: #{code}: #{place}"
     msg += " at #{@cur_loc[0]}:#{@cur_loc[1]}" if @cur_loc
     @errors << msg if @report && !@errors.include?(msg)
@@ -7106,6 +7108,8 @@ class LocalLifetime
       # (a parameter's loan has no end in the body)
       values = values.reject { |v| (b = base_origin(v)).start_with?('loan:') && @regions.values.any? { |r| r[:name] == b[5..-1] } }
       held_places(x[1], state).each { |root, *_rest| linger(root, values, state) } unless values.empty?
+    when 'approximate'
+      @approximate = x[1] == '1'
     when 'let-go'
       # (let-go ADDR): the drop of a Vec<&T> forgets the reference stored there. That uses no reference (#[may_dangle]).
       raise BadIR, 'let-go form' unless x.length == 2
@@ -8163,7 +8167,9 @@ class SummaryInference
           tries = if kind == 'sret'
                     # A result that holds references: into an argument, or to what an argument's reference refers to.
                     reached = pointers.sort.flat_map { |o, pointee| result_sources(slots, k, o, pointee) }
-                    [binds, binds + nulls, reached, reached + nulls]
+                    # (Then without the bytes of a struct as what a `&str` or `&[u8]` refers to: its text is seldom there.)
+                    text = reached.reject { |_k, o, j, src| src[0] == 'from-arg' && unconst(pointers[o]) == 'unsigned_char' && bh(unconst(slots[j][1])) == 'struct' }
+                    [binds, binds + nulls, reached, reached + nulls, text, text + nulls]
                   else
                     # A member set on every path, or on some, or to null (Option::take).
                     maybe = pointers.keys.sort.map { |o| [k, o, nil, ['intact']] }
@@ -8343,6 +8349,29 @@ class SummaryInference
   # The candidate's (held ...) entries narrowed to the reference members the body reaches, each written only if the
   # body writes its object, so a caller lends no more than the body needs. The narrowed summary is checked again.
   def held_narrow(f, name, slots, form, checker)
+    found, run = held_reached(f, name, slots, form, checker)
+    return [found, run] unless found && f.any? { |x| bh(x) == 'infer-intact' } && names_symbol?(f.drop(4), name)
+    # A Rust function that calls itself: the call wrote what the candidate said it does. Tried again with reads.
+    reads = found[2].map { |g| g.is_a?(Array) && g[0] == 'held' && g[-1] == 'write' ? g[0..-2] + ['read'] : g }
+    return [found, run] if reads == found[2]
+    candidate = found.dup
+    candidate[2] = reads
+    begin
+      again = LocalLifetime.new(f, @infer_loan_ends, @layouts, @effects.with(name, candidate), @abi_sizes)
+      again.run
+    rescue BorrowRefused, BadIR
+      return [found, run]
+    end
+    again.errors.empty? ? [candidate, again] : [found, run]
+  end
+
+  # Whether NAME is one of the function symbols in X.
+  def names_symbol?(x, name)
+    return x.sig == '&' && x.name == name if x.is_a?(IRSym)
+    x.is_a?(Array) && x.any? { |y| names_symbol?(y, name) }
+  end
+
+  def held_reached(f, name, slots, form, checker)
     returns = form[2]
     held = returns.select { |g| g.is_a?(Array) && g[0] == 'held' }
     return [form, checker] if held.empty?
@@ -9791,6 +9820,7 @@ def main(argv)
     checker.gate = true
     begin
       checker.run
+      raise BorrowRefused, 'a loan in a recursive value may be of another part of it' if checker.vague
       errors.concat(checker.errors)
     rescue BorrowRefused => e
       refusal ||= e.message

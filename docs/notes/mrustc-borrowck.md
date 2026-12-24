@@ -116,7 +116,7 @@ The pipeline is:
      of the enum: its read of the tag is a `tag-of`, not a use of the value (`drop_switch?`). An enum with an `impl Drop` is one
      deep obligation, and moving a payload out of it is E0509. An enum of another crate but `Option` and `Result` gets no obligation. The
      drop glue of an enum is checked like a function of the program.
-   - An enum has an opaque layout record: its size, and untyped bytes. A function that returns one
+   - An enum without references has an opaque layout record: its size, and untyped bytes (one with references: "Enums" below). A function that returns one
      (through a result buffer) or takes one by value therefore gets a summary, where it had none. A struct with an enum field has the same kind of record.
      Building a variant defines every byte of the enum in the checker's input (a `zero-fill` before
      the variant's stores), since a unit-like variant writes only its tag.
@@ -153,7 +153,7 @@ pinned tree) makes the monomir dump print them. Without the variable the dump is
 | Which `&mut` is an autoref | `TWOPHASE varN;` before the `ASSIGN varN = &mut ...` of a method call's receiver, an overloaded compound assignment's left side, or the implicit reborrow of a `&mut` call argument | two-phase loans |
 | The parameters of a type | `PARAM TYPE;` lines in a struct's or an enum's record | the element type of a container; whether a library type may hold a reference (`PhantomData<&T>`) |
 | Which function a call names | `CALLEE NAME(ARGS): RET /* PATH */;` before the first call of a function: its path and the types it is called with | library functions compiled into a library object (`String::clone`, `Formatter::write_str`), which the dump does not declare |
-| Which variant of an enum a value is in | already there: `ENUM T K {...}`, `@K` downcasts and the variants' records | variant drop obligations, the enum's opaque record |
+| Which variant of an enum a value is in | already there: `ENUM T K {...}`, `@K` downcasts and the variants' records | variant drop obligations, the enum's record |
 
 The autoref flag is set where mrustc's type checker, operator expansion and reborrow pass make the
 borrow, and carried on the MIR's borrow. It is not written to crate metadata, so another crate's MIR has none;
@@ -191,8 +191,7 @@ may throw:
   may point to either of the two, so a write through it is a weak update, and the other elements' references stay.
 - **`Box<T>`** is its value, then a word that owes the allocation's release: mrustc's `*b.0 .0 .0` is the value's place, so
   `&*b` is a loan of `b`, a part can be moved out of it, and `DROP b SHALLOW` releases what is left.
-  A container that can contain itself (`struct Node { next: Option<Box<Node>> }`) has no finite record of this kind
-  and is refused.
+  A type that owns values of its own kind through these is under "Recursive types" below.
 - **`vec![a, b]`** allocates a `Box<[T; N]>` by hand and makes a `Box<[T]>` of it. The translator turns the first into a `Box::new`
   and the second into a call whose summary joins the elements.
 - **`Range<T>`** `into_iter` and `next`, and **`Option<T>`** `unwrap`, `is_some`, `is_none` (`for i in
@@ -242,24 +241,48 @@ through: a raw pointer in a type that is no known owner, a `dyn`, a function poi
   `#[may_dangle]`, so the references are let go first, except those inside a value of a program type with an `impl Drop`, also
   within an enum. The container's drop then runs that code, and uses them.
 - **Enums.** An enum of which one variant holds references has that variant's record, and the bytes of the others are
-  plain. The other variants say that no reference is there. One with references in several variants has an opaque record, and a summary
-  that needs their offsets is refused.
+  plain. The other variants say that no reference is there. One with references in several variants gets a record with its variants
+  one after another, then the tag, so every reference has a place of its own. Building a variant sets the references of the others
+  to null.
 - **`String`** is a `Vec<u8>`. A string literal's bytes are static: passing them to a program
   function reads external memory, which the checker allows as it allows a load through an external
   pointer (pathb-borrowck.md, "Closed call-effect contracts").
 
 Refused, for lack of a model or a summary: closures given to a library function (`map`, `filter`, `sort_by`), `collect`, `str::split`,
-`Rc` and `Arc` of anything that holds references, the maps and sets of references, indexing a `Box<[T]>` directly (`b[0]`),
+`Rc` and `Arc` of anything that holds references or of a recursive type, the maps and sets of references, indexing a `Box<[T]>` directly (`b[0]`),
 a slice made from an array of references (its pointer would be the first element's only), and `Cell::set` of a reference.
 A program function given a `&Vec<&T>` can read its length without using the references in it, so a dangling element
 is found only by the caller's own uses of the Vec.
+
+### Recursive types
+
+`struct Node<'a> { v: &'a i32, next: Option<Box<Node<'a>>> }`, `enum List { Cons(i32, Box<List>), Nil }` and a tree with a
+`Vec` of children own values of their own kind, which has no finite record with the contents inside. `scripts/monomir-recursive.rb`
+takes the types of such a cycle (`Node`, `Option<Box<Node>>`, its `Some`, `Box<Node>`) as a family and gives them all one record:
+each field that a member has outside the family once, and a tag. A field that is a member is the whole record, at offset 0. So `n`,
+`n.next` and `*n.next` are one place, which stands for every value that the root owns:
+
+- Nodes are made by a synthetic call that joins the references of the parts. A store into a part, or through a reference, joins
+  what is stored with what was there. Only a whole local is written over. rustc has one lifetime for the field in all
+  nodes too, so this loses little.
+- A loan of a part covers all of the value, where rustc knows that `t.left` and `t.right` are apart. The translator marks the
+  statements that use a part, or a reference to a member, with `(approximate 1)`. An error the checker finds there makes the function
+  refused, not wrong. A conflict with the use of a whole local (its assignment, move or end) stays an error.
+- A part moved out is followed by its path in the MIR (`MonomirRecursive::Moves`), since its bytes are those of the whole. A later use is
+  reported as `uninitialized`.
+- The value has no drop obligation and its drops are left out: they run no code of the program and use no reference. A cycle
+  with an `impl Drop` in it, a cell or an array of members has no such record, and its uses are refused as before.
+
+Still refused: both children borrowed at once; a link borrowed while another field is used; a `&mut` to a field of a node that is or
+holds a reference; and an iterator that moves its own reference along the list (`self.cur = n.next.as_deref()`), which is refused for
+any type, as inference has no summary for it.
 
 ### Moving values: `mem::swap`, `mem::replace`, `mem::take` and `Option`
 
 These take a value of any type whose references have fixed places: a reference, a struct or tuple of them, or an
 `Option<&T>`, a Vec. The bytes move whole, so the summary says where each reference comes from (`MonomirStd.mem_summary`): a swap
-is `(into 0 OFF (loaded 1 OFF exact))` and the reverse. A type that may hold a reference elsewhere (an enum with
-references in several variants) has no entry and is refused.
+is `(into 0 OFF (loaded 1 OFF exact))` and the reverse. The place may be a part of a recursive value, whose other nodes keep
+their references, so there the summary also says `(intact 0 OFF)`.
 
 An `Option<&T>`, or a program's enum with one reference and no other data, is one pointer that may be null
 (`MonomirStd.niche_ref`). Its layout says so, so a match on such a field follows the reference, and `None` is a null store,
@@ -302,7 +325,8 @@ mrustc also rejects some programs itself, and the driver reports those as errors
 ## Results
 
 `tests/mrustc-borrow/cases` has one program per rule, each with rustc 1.99's verdict. The suite
-checks this pipeline's verdict, and compares rustc's when one is installed. All 273 cases agree with rustc.
+checks this pipeline's verdict, and compares rustc's when one is installed. Of the 305 cases, 301 agree with rustc. The other
+four use recursive types and are refused ("Recursive types").
 
 | Verdict | Cases |
 | --- | --- |
@@ -359,5 +383,6 @@ As of October 2026:
 
 - Closures given to library functions (`map`, `sort_by`) and `collect`: the callee calls program code with what it holds.
 - `Rc` and `Arc`: clones share one value, which the element model cannot say of a value that can be written through them.
-- Several variants with references: a record for each, chosen by the tag.
+- Recursive types: loans of two parts of one value told apart by their paths, and a summary for a function that moves a reference
+  along what it refers to (a list's iterator).
 - The checker's speed on large functions: states that share the bytes of the locals that did not change.

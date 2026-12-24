@@ -448,7 +448,7 @@ end
 def std_instance?(name)
   $std_instances ||= ($fn_path_map || {}).each_with_object({}) do |(path, fname), out|
     # (`<[T]>::first` and `<[T] as core::..>::index` too: a program implements nothing of a library's for a slice.)
-    out[pb_sym(fname)] = true if path.match?(/\A(?:<?::"(?:core|alloc|std)-|<\[|<str\b)/) && !path.match?(/ as ::"bin#"::[^>]*>::/)
+    out[pb_sym(fname)] = true if path.match?(/\A(?:<?(?:&(?:'[#\w]+ )?(?:mut )?)?::"(?:core|alloc|std)-|<\[|<str\b)/) && !path.match?(/ as ::"bin#"::[^>]*>::/)
   end
   $std_instances[name]
 end
@@ -952,6 +952,7 @@ def abi_leaves(ty, types, base_off = 0)
   if types.key?(ty)
     t = types[ty]
     return [] if t[:size] == 0
+    return nil if t[:family] # (MonomirRecursive: a field may be the whole record)
     out = []
     t[:fields].each do |f|
       sub = abi_leaves(f[:type], types, base_off + f[:off])
@@ -1837,7 +1838,7 @@ def sig_fields(text, ty, types)
   all = [[nil, sig_lifetimes(text)]]
   m = text.match(/\A::"bin#"::((?:\w+::)*)(\w+)(?:<(.*)>)?(?:\/\*\S\*\/)?\z/m)
   rec = types[ty.strip]
-  return all unless m && $hir_src && rec && !rec[:tag]
+  return all unless m && $hir_src && rec && !rec[:tag] && !rec[:family]
   given = sig_split(m[3].to_s).map { |a| a[/\A'(\S+)\z/, 1] }
   return all if given.any?(&:nil?) # type parameters too
   defs = $hir_src.scan(/^\s*struct #{m[2]}(?:<[^\n]*>)?\n(?:\s*where [^\n]*\n)?\s*\{\n(.*?)^\s*\}/m)
@@ -2355,6 +2356,7 @@ def drop_units(ty, types, id, base = 0)
   else
     t = types[ty]
     return [] unless t && t[:drop]
+    return [] if t[:family] # (MonomirRecursive: its drops are left out.)
     return enum_drop_units(ty, t, types, id, base) if t[:tag]
     path = bin_type_path(ty)
     if ty.start_with?("ZRTT") || MonomirStd.model(ty, types)&.fetch(:kind) == :box || (path && !($drop_impls || []).include?(path))
@@ -2422,7 +2424,7 @@ def move_leaves(ty, types, base = 0)
     return out
   end
   if (t = types[ty])
-    return [] if t[:tag]
+    return [] if t[:tag] || t[:family]
     out = []
     t[:fields].each do |f|
       sub = move_leaves(f[:type], types, base + f[:off])
@@ -2469,7 +2471,7 @@ def padding_bytes(ty, types, base = 0)
     return n > 64 || es == 0 ? [] : n.times.flat_map { |i| padding_bytes(ty[1...k], types, base + i * es) }
   end
   t = types[ty]
-  return [] if t.nil? || t[:tag] || ty.start_with?("&", "*")
+  return [] if t.nil? || t[:tag] || t[:family] || ty.start_with?("&", "*")
   out = []
   at = 0
   t[:fields].sort_by { |f| f[:off] }.each do |f|
@@ -2572,7 +2574,7 @@ def moved_places(operands, types, locals, params)
     op = op.strip
     next unless op =~ /^(var|arg)\d+\b/
     root, off, ty = local_place(op, types, locals, params)
-    next if root.nil? || copy_type?(ty, types)
+    next if root.nil? || copy_type?(ty, types) || MonomirRecursive.part?(op, types, locals, params)
     sz, _ = type_size_align(ty, types)
     next if sz == 0
     [root, off, ty, sz]
@@ -5733,6 +5735,8 @@ lower_one = lambda do |fn|
             stmts.concat(drop_ids.call(bm[1]).select { |id| variant_unit[id] }.map { |id| "(drop-maybe #{id.inspect})" })
           end
         end
+      elsif ln.start_with?("APPROX")
+        stmts << "(approximate #{ln[/\d/]})"
       elsif ln.start_with?("SETFLAG")
         m = ln.match(/^SETFLAG df(\d+) = (!?)df?(\d*);?$/)
         if m

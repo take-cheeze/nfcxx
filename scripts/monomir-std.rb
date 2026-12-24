@@ -19,6 +19,8 @@
 #   Vec<T>, Box<[T]>, vec::IntoIter<T>   three words, then one element that stands for all of them, or
 #                                        two when T holds references (below)
 #   Box<T>                               the T, then a word that stands for the allocation (SHELL)
+#   an enum of which several variants    its variants one after the other, then its tag: a reference has an offset of its own
+#   hold references                      in each. Building one variant says that the others hold none (other_variant_refs).
 #
 # A container that can hold itself (Box<List> in List) has no finite record of this kind: it keeps its own,
 # and a use of its contents is refused.
@@ -28,6 +30,8 @@
 # the ones there. A store through a `&mut` to an element would replace the union, so such a pointer may
 # point to either of two elements, which the checker writes weakly. Both always hold the same union, so a
 # read takes the first.
+require_relative 'monomir-recursive'
+
 module MonomirStd
   SCALARS = %w[u8 i8 u16 i16 u32 i32 u64 i64 usize isize f32 f64 bool char].freeze
   VEC_TYPE = /\AZRG(?:2cF10alloc0_0_03vec3Vec2g|3cF10alloc0_0_03vec9into_iter8IntoIter2g)/
@@ -92,7 +96,10 @@ module MonomirStd
       end
       kinds[ty] = [kind, elem] unless seen[ty]
     end
-    return if kinds.empty?
+    split = {}
+    types.each { |ty, t| split[ty] = true if t[:tag] && dataful(ty, types).nil? && !niche_ref(ty, types) && splits?(ty, t, types) }
+    families = MonomirRecursive.families(types)
+    return if kinds.empty? && split.empty? && families.empty?
     done = {}
     out = {}
     relay = nil
@@ -129,9 +136,19 @@ module MonomirStd
       end
       old = t[:fields].map { |f| type_size_align(f[:type], types) }
       new = t[:fields].map { |f| size_of.call(f[:type]) }
-      next if old.each_index.all? { |i| old[i][0] == new[i][0] }
+      next if old.each_index.all? { |i| old[i][0] == new[i][0] } && !split[ty]
       fields = t[:fields].map(&:dup)
       own = t[:tag] && t[:tag][:sub].to_s.empty? ? t[:tag][:field] : nil
+      if split[ty]
+        at = 0
+        (fields.each_index.reject { |i| i == own } + [own].compact).each do |i|
+          at = up.call(at, new[i][1])
+          fields[i][:off] = at
+          at += new[i][0]
+        end
+        out[ty] = t.merge(size: up.call(at, t[:align]), fields: fields, split: true)
+        next
+      end
       overlap = fields.each_index.any? do |i|
         (0...i).any? { |j| old[i][0] > 0 && old[j][0] > 0 && fields[i][:off] < fields[j][:off] + old[j][0] && fields[j][:off] < fields[i][:off] + old[i][0] }
       end
@@ -153,6 +170,12 @@ module MonomirStd
         out[ty] = t.merge(size: up.call(t[:size] + moved, t[:align]), fields: fields)
       end
     end
+    families.each do |all|
+      # (Its other parts are laid out first: they hold none of its members.)
+      records = MonomirRecursive.records(all, types, size_of)
+      all.each { |ty| done[ty] = true }
+      out.merge!(records) if records
+    end
     types.keys.each { |ty| relay.call(ty) unless done[ty] }
     # A tag in a niche is found by a path of fields: one that enters a container is its first word, or the Box's shell.
     types.each do |ty, t|
@@ -161,6 +184,11 @@ module MonomirStd
       at = t[:fields][t[:tag][:field]][:type].strip
       kept = []
       path.each do |i|
+        if out[at] && out[at][:family]
+          kept << out[at][:fields].length - 1
+          t[:tag][:sub] = kept.join(',')
+          break
+        end
         if (kind, = kinds[at])
           kept.concat(kind == :box ? [1, 0] : [0])
           t[:tag][:sub] = kept.join(',')
@@ -214,15 +242,35 @@ module MonomirStd
     full.length == 1 ? [full[0][:off], full[0][:type].strip] : nil
   end
 
+  # Whether enum TY is laid out with its variants apart: several hold references, and each is a type with a record of fields.
+  def self.splits?(ty, t, types)
+    return false unless enum_variants(t).all? { |i| types[t[:fields][i][:type].strip] || type_size_align(t[:fields][i][:type], types)[0] == 0 }
+    enum_variants(t).count { |i| borrows_inside?(t[:fields][i][:type].strip, types) } > 1
+  end
+
+  # (By the fields: a variant's record repeats the parameters of its enum.)
+  def self.borrows_inside?(ty, types)
+    ((types[ty] || {})[:fields] || []).any? { |g| borrowing?(g[:type], types) }
+  end
+
+  # The variants of enum TY that its record describes, as [offset, type]: the one that holds references or data (dataful),
+  # or all that hold data where they are laid out apart. nil when it has no such record.
+  def self.described_variants(ty, types)
+    t = types[ty]
+    return enum_variants(t).map { |i| t[:fields][i] }.select { |f| type_size_align(f[:type], types)[0] > 0 }.map { |f| [f[:off], f[:type].strip] } if t[:split]
+    d = dataful(ty, types)
+    d && [d]
+  end
+
   # The references in a value of TY, as [offset, type]: a slice's or a str's is its first word. nil when TY may hold
-  # one that no offset names: an enum with several variants that do, or a library type that is not described.
+  # one that no offset names: a library type that is not described.
   def self.spots(ty, types, base = 0)
     ty = ty.strip
     if ty.start_with?('&')
       return fat_rest?(ty.sub(/\A&(mut |move )?\s*/, ''), types) && !fat_elem(ty, types) ? nil : [[base, ty]]
     end
     return [] if SCALARS.include?(ty) || ty == '()' || !borrowing?(ty, types)
-    if (m = model(ty, types))
+    if (m = model(ty, types)) && !types[ty][:family]
       return join_spots(m[:at].map { |o| spots(m[:elem], types, base + o) })
     end
     if (a = array_of(ty))
@@ -236,11 +284,12 @@ module MonomirStd
       e = "#{ty.include?('7IterMut1g') ? '&mut' : '&'} #{t[:params][0]}"
       return [[base, e], [base + 8, e]]
     end
+    return join_spots(t[:family][:parts].map { |o, x| spots(x, types, base + o) }) if t[:family]
     ref = niche_ref(ty, types)
     return [[base, ref]] if ref
     if t[:tag]
-      d = dataful(ty, types)
-      return d ? spots(d[1], types, base + d[0]) : nil
+      d = described_variants(ty, types)
+      return d && join_spots(d.map { |o, v| spots(v, types, base + o) })
     end
     return nil if ty.match?(OWNERS)
     join_spots(t[:fields].map { |f| spots(f[:type], types, base + f[:off]) })
@@ -248,9 +297,11 @@ module MonomirStd
 
   # The references that variant K of enum TY does not hold though the enum's record has them (dataful): [offset, Path B type].
   def self.other_variant_refs(ty, k, types)
-    d = dataful(ty, types)
-    return [] if d.nil? || niche_ref(ty, types) || types[ty][:fields][k].nil? || types[ty][:fields][k][:type].strip == d[1]
-    (spots(ty, types) || []).map { |o, t| [o, fat_elem(t, types) ? "(ptr #{fat_elem(t, types)})" : rust_type_to_pathb(t, types)] }
+    d = described_variants(ty, types)
+    return [] if d.nil? || niche_ref(ty, types) || types[ty][:fields][k].nil?
+    own = types[ty][:fields][k]
+    d = d.reject { |o, v| o == own[:off] && v == own[:type].strip }
+    d.flat_map { |o, v| spots(v, types, o) || [] }.map { |o, t| [o, fat_elem(t, types) ? "(ptr #{fat_elem(t, types)})" : rust_type_to_pathb(t, types)] }
   end
 
   def self.join_spots(parts)
@@ -296,20 +347,22 @@ module MonomirStd
     return fat_layout(name, types) if name.start_with?('&')
     t = types[name]
     return nil unless t && t[:size] > 0 && t[:size] <= 4096 && t[:align] > 0 && t[:size] % t[:align] == 0
+    return MonomirRecursive.layout(name, types) if t[:family]
     # A container without a model: its bytes, and no pointer that a deep read would follow.
     return opaque_layout(name, t) if name.match?(FORMATTER) || (!t[:model] && contents(name, types) && !borrowing?(name, types))
-    if t[:tag] && (d = dataful(name, types)) && !niche_ref(name, types) && borrowing?(name, types) && spots(name, types)
+    if t[:tag] && (d = described_variants(name, types)) && !niche_ref(name, types) && borrowing?(name, types) && spots(name, types)
       # An enum with one variant that holds data (an Option), or references: its bytes are that variant's, and the tag's.
-      return nil unless borrow_layout?(d[1], types)
+      return nil unless d.all? { |_, v| borrow_layout?(v, types) }
       own = t[:tag][:sub].to_s.empty? ? t[:fields][t[:tag][:field]] : nil
       # (The variant's own record may have the tag too.)
-      own = nil if own && types[d[1]] && types[d[1]][:fields].any? { |f| d[0] + f[:off] <= own[:off] && own[:off] < d[0] + f[:off] + type_size_align(f[:type], types)[0] }
+      own = nil if own && d.any? { |b, v| types[v] && types[v][:fields].any? { |f| b + f[:off] <= own[:off] && own[:off] < b + f[:off] + type_size_align(f[:type], types)[0] } }
       # The bytes of the other variants are its too: like an opaque record, it has no padding. (The variant's own padding may
       # hold another's payload, so a variant with some is given by its fields.)
-      parts = [["\"v\"", d[0], type_size_align(d[1], types)[0], "(struct #{d[1].inspect})"]]
-      unless padding_bytes(d[1], types).empty?
-        parts = types[d[1]][:fields].each_with_index.map { |f, i| ["\"f#{i}\"", d[0] + f[:off], type_size_align(f[:type], types)[0], rust_type_to_pathb(f[:type], types)] }
-        parts.reject! { |f| f[2] == 0 }
+      parts = d.each_with_index.flat_map do |(b, v), n|
+        n = '' if n == 0
+        next [["\"v#{n}\"", b, type_size_align(v, types)[0], "(struct #{v.inspect})"]] if padding_bytes(v, types).empty?
+        types[v][:fields].each_with_index.map { |f, i| ["\"f#{n}#{'_' unless n == ''}#{i}\"", b + f[:off], type_size_align(f[:type], types)[0], rust_type_to_pathb(f[:type], types)] }
+                         .reject { |f| f[2] == 0 }
       end
       parts << ['"tag"', own[:off], type_size_align(own[:type], types)[0], rust_type_to_pathb(own[:type], types)] if own
       at = 0
@@ -498,13 +551,21 @@ module MonomirStd
     params, ret = @sigs[name]
     return nil unless params[0].strip =~ /\A&(?:mut|move) (.+)\z/m
     ty = $1.strip
+    # (The place may be a part of a larger value of its family, whose other nodes keep their references.)
+    kept = types[ty] && types[ty][:family]
     offs = reference_offsets(ty, types)
     return nil unless offs
     pt = rust_type_to_pathb(ty, types)
     scalar = SCALARS.include?(ty)
     pointer = ty.start_with?('&')
     return nil unless scalar || pointer || pt.start_with?('(struct ')
-    into = lambda { |k, src| offs.map { |o| "(into #{k} #{o} #{src.call(o)})" } }
+    into = lambda do |k, src|
+      offs.flat_map do |o|
+        from = src.call(o)
+        stay = kept && k >= (what == 'swap' ? 0 : 1) ? ["(intact #{k} #{o})"] : []
+        stay + (from == '(null)' && !stay.empty? ? [] : ["(into #{k} #{o} #{from})"])
+      end
+    end
     returns = 'void'
     args = ["(write #{pt})"]
     case what
@@ -578,7 +639,7 @@ module MonomirStd
     [/\A<core::fmt::builders::Debug\w+>::(field|entry|key|value|entries)\z/, :wrap],
     [/\A<core::fmt::builders::Debug\w+>::(finish|finish_non_exhaustive)\z/, :keep],
     [/\A<core::option::Option<.+>>::(unwrap|expect|cloned|copied)\z/, :take],
-    [/\A<core::option::Option<.+>>::(as_ref|as_mut)\z/, :project],
+    [/\A<core::option::Option<.+>>::(as_ref|as_mut|as_deref|as_deref_mut)\z/, :project],
     [/\A<core::(option::Option|result::Result)<.+> as core::ops::try_trait::Try>::branch\z/, :take],
     [/\A<core::(option::Option|result::Result)<.+> as core::ops::try_trait::FromResidual<.+>>::from_residual\z/, :take],
     [/\A<core::result::Result<.+>>::(unwrap|expect|unwrap_err|ok|err)\z/, :take],
@@ -733,7 +794,8 @@ module MonomirStd
 
   # Whether dropping a TY runs only a library's code on values that hold references: a program's `impl Drop` may use them.
   def self.library_glue?(ty, types)
-    !!model(ty, types) || parts_of(ty, types).none? { |x| bin_type_path(x) }
+    # (The values of a recursive type run none: MonomirRecursive.)
+    !!model(ty, types) || parts_of(ty, types).none? { |x| bin_type_path(x) && !(types[x] && types[x][:family]) }
   end
 
   # Whether dropping a TY runs an `impl Drop` of the program: its own, or that of a value in it (a Vec's elements).
@@ -768,6 +830,7 @@ module MonomirStd
     ret = ret.strip
     flow = :keep if glue && library_glue?(params[0].sub(/\A&(mut |move )?\s*/, ''), types)
     return unsize_summary(name, types) if path == UNSIZE
+    return MonomirRecursive.summary(name, path, params, ret, types) if path.start_with?('nfcxx::')
     return nil unless flow
     scalar = SCALARS.include?(ret)
     pointer = ret.start_with?('&') && !fat_rest?(ret.sub(/\A&(mut |move )?\s*/, ''), types)
@@ -907,6 +970,7 @@ module MonomirStd
     return [] unless path && path.end_with?('::#drop_glue')
     x = @sigs[name][0][0].strip.sub(/\A&(mut |move )?\s*/, '')
     m = model(x, types)
+    return undropped(x, types, 0) if !m && types[x] && parts_of(x, types).any? { |y| types[y] && types[y][:family] } && !drops_program_code?(x, types)
     return [] unless m && m[:kind] == :vec && spots(x, types)
     m[:at].flat_map { |o| undropped(m[:elem], types, o) }
   end
@@ -916,14 +980,14 @@ module MonomirStd
     return [base] if ty.start_with?('&')
     path = bin_type_path(ty)
     return [] if path && ($drop_impls || []).include?(path)
+    return (spots(ty, types, base) || []).map(&:first) if types[ty] && types[ty][:family]
     if (m = model(ty, types))
       return m[:at].flat_map { |o| undropped(m[:elem], types, base + o) }
     end
     t = types[ty]
     return (spots(ty, types, base) || []).map(&:first) unless drops_program_code?(ty, types)
     if t && t[:tag]
-      d = dataful(ty, types)
-      return d ? undropped(d[1], types, base + d[0]) : []
+      return (described_variants(ty, types) || []).flat_map { |o, v| undropped(v, types, base + o) }
     end
     return [] unless t
     t[:fields].flat_map { |f| undropped(f[:type], types, base + f[:off]) }
@@ -947,8 +1011,8 @@ module MonomirStd
   def self.rewrite_boxes(body, types, locals, params)
     body = allocated_boxes(body, types, locals)
     body = unsize_boxes(body, types, locals)
-    return body unless body.include?('.0 .0)')
-    body.each_line.map { |ln| ln.include?('.0 .0)') ? box_places(ln, types, locals, params) : ln }.join
+    body = body.each_line.map { |ln| ln.include?('.0 .0)') ? box_places(ln, types, locals, params) : ln }.join if body.include?('.0 .0)')
+    MonomirRecursive.rewrite(body, types, locals, params)
   end
 
   # The innermost `(*P.0 .0 .0)` of LINE with P a modelled Box becomes `P.0`, until none is left.
