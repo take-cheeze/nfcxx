@@ -10433,9 +10433,13 @@ static inline int key_is_str(const MV *x, const MStr *s) {
 }
 
 static long hash_index_linear(const MHash *h, const MV *key);
+/* hash_index_sync, with no call when the index holds every key already (nearly every lookup) */
+static inline int hash_index_ready(MHash *h) {
+  return (h->idx_n == h->len && h->idx != NULL && !h->fl.idx_off) || hash_index_sync(h);
+}
 RT_SHARED long hash_index(const MHash *ch, const MV *key) {
   MHash *h = (MHash *)ch;
-  if (!h->fl.ident && h->len >= HASH_INDEX_MIN && hash_index_sync(h)) {
+  if (!h->fl.ident && h->len >= HASH_INDEX_MIN && hash_index_ready(h)) {
     uint64_t c;
     size_t m = (size_t)h->idx_cap - 1, i;
     const int t = tag_of(key);
@@ -14714,7 +14718,7 @@ static int key_eql_vals(const MV *x, const MV *src, long n) {
 static long hash_index_vals(MHash *h, const MV *src, long n) {
   long k;
   if (h->fl.ident) return -1; /* a new array is no key's object */
-  if (h->len >= HASH_INDEX_MIN && hash_index_sync(h)) {
+  if (h->len >= HASH_INDEX_MIN && hash_index_ready(h)) {
     uint64_t c;
     size_t m = (size_t)h->idx_cap - 1, i;
     if (!key_code_items(src, n, &c, 0)) return -1;
