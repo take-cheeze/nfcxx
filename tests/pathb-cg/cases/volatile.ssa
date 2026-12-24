@@ -50,14 +50,14 @@ export function l $sum(l %p) {
 
 # >>> driver
 # int wait(volatile int *, int *);
-# unsigned long sum(void *);
+# unsigned long long sum(void *);
 # int main(void) {
-# 	long x = 0x8182838485868788l;
-# 	unsigned long r = (long)(signed char)x + (unsigned char)x;
+# 	long long x = 0x8182838485868788ll;
+# 	unsigned long long r = (long long)(signed char)x + (unsigned char)x;
 # 	int zero = 0, v = 7;
 # 	r = r * 3 + (short)x;
 # 	r = r * 3 + (unsigned short)x;
-# 	r = r * 3 + (long)(int)x;
+# 	r = r * 3 + (long long)(int)x;
 # 	r = r * 3 + (unsigned)x;
 # 	r = r * 3 + x;
 # 	r = r * 3 + x;

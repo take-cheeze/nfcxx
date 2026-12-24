@@ -1,9 +1,9 @@
-// pathb-cg: takes the place of the qbe command for x86-64 Linux (docs/notes/pathb-cg.md). It reads the same IL and writes the same kind of
+// pathb-cg: takes the place of the qbe command (docs/notes/pathb-cg.md). It reads the same IL and writes the same kind of
 // assembly text. The functions that it does not compile go to QBE, whose text comes first.
 //
 //   pathb-cg --qbe=PATH [QBE's options] [-o FILE] {FILE, -}
 //
-// With another target than amd64_sysv, or an option that changes code in ways it does not know, QBE gets everything.
+// With a target that it does not have, or an option that changes code in ways it does not know, QBE gets everything.
 //   NFCXX_PATHB_CG=strict       a function that fails (which is not one that is refused) is an error, not QBE's
 //   NFCXX_PATHB_CG=stats        a line for each refused function on the standard error output, and the counts
 #include <fcntl.h>
@@ -123,7 +123,7 @@ int main(int argc, char **argv) {
   std::string path = "qbe", outfile = "-";
   std::vector<std::string> args, files;
   Module m;
-  bool whole = false;
+  bool whole = false, other = false, code16 = false;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     if (a.compare(0, 6, "--qbe=") == 0) path = a.substr(6);
@@ -131,7 +131,14 @@ int main(int argc, char **argv) {
     else if (a.compare(0, 2, "-t") == 0 && (a.size() > 2 || i + 1 < argc)) {
       std::string t = a.size() > 2 ? a.substr(2) : argv[++i];
       if (t == "?") return puts("amd64_sysv"), 0;
-      if (t != "amd64_sysv") whole = true;
+      m.opt.apple = t == "arm64_apple";
+      m.opt.arch = t == "arm64" || m.opt.apple ? A64 : t == "rv64" ? R64 : t.compare(0, 4, "csky") == 0 ? CK : X64;
+      m.opt.win = t == "amd64_win";
+      m.opt.regparm = t == "i386_regparm3";
+      m.opt.ia32 = t == "i386" || m.opt.regparm;
+      m.opt.hardfp = t == "csky_fpu";
+      m.opt.csky = t == "csky" || m.opt.hardfp;
+      other = !m.opt.csky && t != "amd64_sysv" && !m.opt.win && !m.opt.ia32 && t != "arm64" && t != "rv64" && !m.opt.apple;
       args.push_back("-t");
       args.push_back(t);
     } else if (a == "-U" || a == "-p" || a == "-V" || a == "-F" || a == "-Y" || a == "-R" || a == "-C") {
@@ -147,6 +154,7 @@ int main(int argc, char **argv) {
       if (a == "-n") m.opt.nofp = true;
       else if (a == "-A") m.opt.abs = true;
       else if (a == "-S") m.opt.nosib = true;
+      else if (a == "-m16") code16 = true;   // (real mode: gas adds the size prefixes)
       else if (a == "-N") m.opt.faults = true;
       else if (a == "-G" && i + 1 < argc) {
         args.push_back(argv[++i]);
@@ -154,6 +162,12 @@ int main(int argc, char **argv) {
       } else whole = true;
     }
   }
+  m.opt.code16 = code16;
+  whole = whole || other || (code16 && !m.opt.ia32);
+  if (m.opt.arch != X64) m.opt.vec = m.opt.abs = false;
+  if (m.opt.apple || m.opt.win) m.opt.guard = 0, m.opt.pic = false;   // (as QBE: no guard; what is elsewhere says so itself)
+  if (m.opt.csky) m.opt.guard = 0, m.opt.pic = m.opt.assoc = false, m.opt.nosib = true, m.opt.nofp = false;   // (as QBE's)
+  if (m.opt.ia32) m.opt.guard = 0, m.opt.pic = m.opt.vec = m.opt.unwind = false, m.opt.nofp = m.opt.abs = true;   // (as QBE's code)
   std::string env = getenv("NFCXX_PATHB_CG") ? getenv("NFCXX_PATHB_CG") : "";
   bool strict = env.find("strict") != env.npos, stats = env.find("stats") != env.npos;
   std::string only = getenv("NFCXX_PATHB_CG_ONLY") ? getenv("NFCXX_PATHB_CG_ONLY") : "";   // (for a search: from, to)
@@ -181,7 +195,7 @@ int main(int argc, char **argv) {
           parse_type(m, p.text);
           src.read(p.text);
           pre.append(p.text);
-          emit_data(p.text, data);
+          emit_data(p.text, data, m.opt);
           continue;
         }
         size_t mark = code.size();
@@ -191,6 +205,8 @@ int main(int argc, char **argv) {
           f.file = src.cur;
           build_cfg(f);
           make_ssa(f);
+          if (m.opt.csky) soften(m, f);
+          if (m.opt.words()) split_longs(m, f);
           optimize(m, f);
           MFn mf = select(m, f, pool);
           allocate(mf);
@@ -214,19 +230,20 @@ int main(int argc, char **argv) {
       if (strict) return fprintf(stderr, "pathb-cg: %s\n", e.why.c_str()), 1;
       whole = true;
     }
-    emit_pool(pool, code);
+    emit_pool(pool, code, m.opt);
   }
   if (stats) fprintf(stderr, "pathb-cg: %ld compiled, %ld refused%s\n", done, refused, whole ? ", all to QBE" : "");
   std::string out;
   if (whole || need) {
     if (int st = qbe(path, args, whole ? in : rest, out)) return st;
   } else {
+    if (code16) out = ".code16gcc\n";
     for (size_t k = 0; k < src.name.size(); k++) out += ".file " + std::to_string(k + 1) + " " + src.name[k] + "\n";
-    out += ".section .note.GNU-stack,\"\",@progbits\n";
+    if (!m.opt.apple && !m.opt.win) out += ".section .note.GNU-stack,\"\",@progbits\n";
   }
   if (!whole) {
     for (const std::string &r : refs)   // (one definition of each in the file)
-      if (out.find("\nDW.ref." + r + ":\n") == out.npos) emit_ref(r, code);
+      if (out.find("\nDW.ref." + r + ":\n") == out.npos) emit_ref(r, code, m.opt);
     out += data;
     out += code;
   }

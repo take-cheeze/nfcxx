@@ -1,0 +1,1 @@
+- Path B: on Windows x64 a C++ exception could end the program with `STATUS_INVALID_UNWIND_TARGET` where the function that catches it has a small frame. Its unwind data now has the frame's own size.
