@@ -116,7 +116,7 @@ def othersWords : Nat → Nat → Nat → List String → List String
 
 /-- Ones, one for each entry along the axis of that size: `x < x` is false everywhere, so its cast is zeros of the
 shape of `x`; summed over the other axes, plus one. -/
-def symVector (srcs : SymSrc) (e : Em) (sym : Nat) : Except String (Em × String) :=
+def symVectorAt (srcs : SymSrc) (e : Em) (sym : Nat) : Except String (Em × String) :=
   match findVec e.vecs sym with
   | some n => .ok (e, n)
   | none =>
@@ -136,6 +136,31 @@ def symVector (srcs : SymSrc) (e : Em) (sym : Nat) : Except String (Em × String
       | { pfx, next, out, vecs, shared } =>
         .ok ({ pfx := pfx, next := next, out := out, vecs := (sym, v) :: vecs, shared := shared }, v)
 
+/-- Ones along a size, which may be one no tensor has: `L-3` is then the ones of `L` without three of them, and `L+3`
+those with three more. -/
+def symVector (p : Parsed) (srcs : SymSrc) (e : Em) (sym : Nat) : Except String (Em × String) :=
+  match symVectorAt srcs e sym with
+  | .ok r => .ok r
+  | .error x =>
+    let (base, plus, minus) := shiftOf p.syms sym
+    if base = sym then .error x
+    else
+      match symVectorAt srcs e base with
+      | .error x => .error x
+      | .ok (e1, v) =>
+        let (e2, w) :=
+          if plus > minus then
+            let (e1a, more) := e1.onesConst [plus - minus]
+            e1a.op "Concat" [v, more] "axis=0"
+          else
+            let (e1a, starts) := e1.vector [toString (minus - plus)]
+            let (e1b, ends) := e1a.vector ["9223372036854775807"]
+            let (e1c, axes) := e1b.vector ["0"]
+            e1c.op "Slice" [v, starts, ends, axes] ""
+        match e2 with
+        | { pfx, next, out, vecs, shared } =>
+          .ok ({ pfx := pfx, next := next, out := out, vecs := (sym, w) :: vecs, shared := shared }, w)
+
 /-- `a` and `b` (vectors) as one vector with an entry for each pair. -/
 def outer (e : Em) (a b : String) : Em × String :=
   let (e1, col) := e.vector ["-1", "1"]
@@ -146,24 +171,24 @@ def outer (e : Em) (a b : String) : Em × String :=
   let (e6, flat) := e5.vector ["-1"]
   e6.op "Reshape" [grid, flat] ""
 
-def symLineMore (srcs : SymSrc) : Em → String → List Nat → Except String (Em × String)
+def symLineMore (p : Parsed) (srcs : SymSrc) : Em → String → List Nat → Except String (Em × String)
   | e, v, [] => .ok (e, v)
   | e, v, s :: ss =>
-    match symVector srcs e s with
+    match symVector p srcs e s with
     | .error x => .error x
     | .ok (e1, w) =>
       let (e2, v2) := outer e1 v w
-      symLineMore srcs e2 v2 ss
+      symLineMore p srcs e2 v2 ss
 
 /-- Ones along one axis whose size is the monomial `m` (which has a size in it). -/
-def symLine (srcs : SymSrc) (e : Em) (m : Mono) : Except String (Em × String) :=
+def symLine (p : Parsed) (srcs : SymSrc) (e : Em) (m : Mono) : Except String (Em × String) :=
   match m.2 with
   | [] => .error "internal: a number where a symbolic size was expected"
   | s :: ss =>
-    match symVector srcs e s with
+    match symVector p srcs e s with
     | .error x => .error x
     | .ok (e1, v) =>
-      match symLineMore srcs e1 v ss with
+      match symLineMore p srcs e1 v ss with
       | .error x => .error x
       | .ok (e2, v2) =>
         if m.1 = 1 then .ok (e2, v2)
@@ -183,7 +208,7 @@ def symOnesAxes (p : Parsed) (srcs : SymSrc) (rank : Nat) : Em → String → Sh
   | e, acc, [], _ => .ok (e, acc)
   | e, acc, d :: ds, axis =>
     if isSym d then
-      match symLine srcs e (monoOf p d) with
+      match symLine p srcs e (monoOf p d) with
       | .error x => .error x
       | .ok (e1, v) =>
         let (e2, shape) := e1.vector (axisShape rank 0 axis [])
@@ -197,15 +222,15 @@ def symOnes (p : Parsed) (srcs : SymSrc) (e : Em) (dims : Shape) : Except String
   let (e1, base) := e.onesConst (numberOr1 dims [])
   symOnesAxes p srcs dims.length e1 base dims 0
 
-def symCount (srcs : SymSrc) : Em → String → List Nat → Except String (Em × String)
+def symCount (p : Parsed) (srcs : SymSrc) : Em → String → List Nat → Except String (Em × String)
   | e, total, [] => .ok (e, total)
   | e, total, s :: ss =>
-    match symVector srcs e s with
+    match symVector p srcs e s with
     | .error x => .error x
     | .ok (e1, v) =>
       let (e2, n) := e1.op "ReduceSum" [v] "keepdims=0"
       let (e3, t) := e2.op "Mul" [total, n] ""
-      symCount srcs e3 t ss
+      symCount p srcs e3 t ss
 
 def allOnes : List Nat → Bool
   | [] => true
@@ -425,6 +450,25 @@ def constDesc (c : EmCtx) (kid : Nat) : String := c.p.consts.getD kid "?"
 
 def isDigits (s : String) : Bool := (s.toNat?).isSome
 
+/-- The bounds of the slice that leaves out `b` places, has `n` and leaves out `e`: from the ends that are numbers. -/
+def sliceBounds (b n e : Nat) : Option (String × String) :=
+  let toEnd := fun (e : Nat) => if e = 0 then "9223372036854775807" else "-" ++ toString e
+  if !isSym b && !isSym e then some (toString b, toEnd e)
+  else if !isSym b && !isSym n then some (toString b, toString (b + n))
+  else if !isSym n && !isSym e then some ("-" ++ toString (n + e), toEnd e)
+  else none
+
+/-- A tensor of zeros of that shape, as the operand of a `Concat` it is (or, unless `wanted`, no operand). -/
+def zerosAround (c : EmCtx) (e : Em) (s : Shape) (wanted : Bool) : Except String (Em × List String) :=
+  if !wanted then .ok (e, [])
+  else
+    match symOnes c.p c.srcs e s with
+    | .error x => .error x
+    | .ok (e1, ones) =>
+      let (e2, zero) := e1.scalar "float:0"
+      let (e3, z) := e2.op "Mul" [ones, zero] ""
+      .ok (e3, [z])
+
 /-- One instruction as ONNX nodes; `k` is the value it defines. -/
 def emitOp (c : EmCtx) (e : Em) (k : Nat) (op : Op) : Except String Em :=
   let out := c.nm k
@@ -484,7 +528,7 @@ def emitOp (c : EmCtx) (e : Em) (k : Nat) (op : Op) : Except String Em :=
       -- 1 over a count with a symbolic size in it: the count, from the sizes at run time.
       let m := monoOfText c.p ((desc.drop 6).splitOn "*") (1, [])
       let (e1, start) := e.scalar ("float:" ++ toString m.1)
-      match symCount c.srcs e1 start m.2 with
+      match symCount c.p c.srcs e1 start m.2 with
       | .error x => .error x
       | .ok (e2, total) =>
         let (e3, one) := e2.scalar "float:1"
@@ -496,6 +540,30 @@ def emitOp (c : EmCtx) (e : Em) (k : Nat) (op : Op) : Except String Em :=
   | .logsoftmax sa t a => .ok (e.node "LogSoftmax" out [nm a] ("axis=" ++ toString (firstDiff sa t 0)))
   | .take _ _ tb a => .ok (emTake e out (nm a) tb)
   | .put _ n tb a => .ok (emPut e out (nm a) n tb)
+  | .drop bs _ n b l _ a =>
+    match sliceBounds b n l with
+    | none => .error "refused: a slice whose ends are not numbers"
+    | some (start, stop) =>
+      let (e1, starts) := e.vector [start]
+      let (e2, ends) := e1.vector [stop]
+      let (e3, axes) := e2.vector [toString bs.length]
+      .ok (e3.node "Slice" out [nm a, starts, ends, axes] "")
+  | .pad bs _ _ b l post a =>
+    if isSym b || isSym l then
+      -- How many zeros is not a number: a tensor of them, of the sizes the graph has.
+      match zerosAround c e (bs ++ b :: post) (b != 0) with
+      | .error x => .error x
+      | .ok (e1, before) =>
+        match zerosAround c e1 (bs ++ l :: post) (l != 0) with
+        | .error x => .error x
+        | .ok (e2, after) =>
+          .ok (e2.node "Concat" out (before ++ nm a :: after) ("axis=" ++ toString bs.length))
+    else
+      let zerosBefore := replicateStr bs.length "0" []
+      let zerosAfter := replicateStr post.length "0" []
+      let (e1, pads) :=
+        e.vector (zerosBefore ++ toString b :: zerosAfter ++ zerosBefore ++ toString l :: zerosAfter)
+      .ok (e1.node "Pad" out [nm a, pads] "")
   | .rmax sa t a =>
     let axes := reducedAxes sa t 0 []
     if axes.isEmpty then .ok (e.node "Identity" out [nm a] "")
@@ -593,7 +661,7 @@ def analyzeOnce (lines : List String) (subst : List (String × String)) : Except
       | some out =>
         if p.names.any (fun n => n.startsWith p.pfx) then
           .error ("a tensor name starts with the prefix " ++ p.pfx)
-        else if !(wfProgS symBase (fun n => p.monos.getD (n - symBase) (0, [])) shp ops p.nin) then
+        else if !(wfProgS symBase (fun n => p.monos.getD (n - symBase) (0, [])) (shiftOf p.syms) shp ops p.nin) then
           .error "refused: an operand's shape does not fit its node"
         else
           let st := backward shp p.nin ops out
@@ -605,18 +673,38 @@ def hasLine : List String → String → Bool
   | [], _ => false
   | l :: ls, w => if l == w then true else hasLine ls w
 
-def hasWord : List String → String → Bool
-  | [], _ => false
-  | l :: ls, w => if l == w then true else hasWord ls w
-
-def replaceWord : List String → String → String → List String → List String
-  | [], _, _, acc => acc.reverse
-  | w :: ws, v, t, acc => replaceWord ws v t ((if w == v then t else w) :: acc)
+/-- The factors `ws` with the size `v` read as `t` (and `v-1` as `t` less 1). -/
+def replaceSize : List String → String → String → List String → Option (List String)
+  | [], _, _, acc => some acc.reverse
+  | w :: ws, v, t, acc =>
+    let (u, plus, minus) := atomOf w
+    if u == v then
+      match shiftText t plus minus with
+      | some t1 => replaceSize ws v t (t1 :: acc)
+      | none => none
+    else replaceSize ws v t (w :: acc)
 
 /-- `subst` with `v` read as `t` from here on, in the right-hand sides it already has too. -/
-def bindSize : List (String × String) → String → String → List (String × String) → List (String × String)
-  | [], v, t, acc => (v, t) :: acc.reverse
-  | (a, r) :: rest, v, t, acc => bindSize rest v t ((a, "*".intercalate (replaceWord (r.splitOn "*") v t [])) :: acc)
+def bindSize : List (String × String) → String → String → List (String × String) → Option (List (String × String))
+  | [], v, t, acc => some ((v, t) :: acc.reverse)
+  | (a, r) :: rest, v, t, acc =>
+    match replaceSize (r.splitOn "*") v t [] with
+    | some ws => bindSize rest v t ((a, "*".intercalate ws) :: acc)
+    | none => none
+
+/-- Whether size `v` is one of the factors, itself or plus or less a number. -/
+def hasSize : List String → String → Bool
+  | [], _ => false
+  | w :: ws, v => if (atomOf w).1 == v then true else hasSize ws v
+
+/-- `v` (one name, perhaps plus or less a number) made equal to `t`, when `t` does not mention it. -/
+def solveOne (subst : List (String × String)) (v t : String) : Option (List (String × String)) :=
+  let (u, plus, minus) := atomOf v
+  if hasSize (t.splitOn "*") u then none
+  else
+    match shiftText t minus plus with
+    | some t1 => bindSize subst u t1 []
+    | none => none
 
 def isSizeName (w : String) : Bool :=
   match w.toNat? with
@@ -629,9 +717,10 @@ from here on. A symbol gives way to a number, and of two symbols the second to t
 product against another, has no such reading and stays refused.
 -/
 def solveSizes (subst : List (String × String)) (ta tb : String) : Option (List (String × String)) :=
-  if isSizeName tb && !(hasWord (ta.splitOn "*") tb) then some (bindSize subst tb ta [])
-  else if isSizeName ta && !(hasWord (tb.splitOn "*") ta) then some (bindSize subst ta tb [])
-  else none
+  let first := if isSizeName tb then solveOne subst tb ta else none
+  match first with
+  | some s => some s
+  | none => if isSizeName ta then solveOne subst ta tb else none
 
 /--
 Read, check and differentiate; where two sizes that must agree are not known to, and the program has a `unify` line,

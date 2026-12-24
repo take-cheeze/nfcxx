@@ -68,7 +68,7 @@ definitions. The inliner does the unit's own calls first, every tier, then the c
 budget; the copies are not part of the unit's size, nothing is inlined into them, and they are gone after the pass.
 
 `--unit-budgets=FILE` (the merged module of `-flto`; `NFCXX_LTO_UNIT_BUDGETS=0` for none): FILE has a line `UNIT<tab>NAME` for
-each function. `--max-growth` then holds for each unit's functions by themselves, and the calls inside a unit are done
+each function (`0,2<tab>NAME` for an inline function that units 0 and 2 have: it is each one's own). `--max-growth` then holds for each unit's functions by themselves, and the calls inside a unit are done
 first, every tier, before those between units. Both options are in `pathb-ir-opt.rb` and in `pathb-ir-flat.rb`.
 
 ## A policy per call (`--inline-policy`)

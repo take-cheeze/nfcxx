@@ -22,7 +22,7 @@ slot names without the frames mode's numbering (`tmp.2` for `tmp`), and `tests/p
 The link: `scripts/pathb-ldrt.rb` prints a GNU ld input script in place of `libnfcxxld.a` when the harness has tables,
 `INPUT(libnfcxxld.a libnfcxxedg.a -lstdc++ -lgcc_s)`, so every Path B link line (which names `libC.a` after it) gets the
 lowering's helpers and libstdc++'s C++ ABI, EH runtime, RTTI and `operator new` first, and takes nothing from `libC.a`.
-`libnfcxxedg.a` is `libC.a`'s three self-contained members the lowering calls (`vla_alloc.o`, `c99_complex.o` and the
+`libnfcxxedg.a` is `libC.a`'s two self-contained members the lowering calls (`c99_complex.o` and the
 abort message of `error.o`), copied out by the script, so a link that does not name `libC.a` at all
 (`g++ x.o $(scripts/pathb-ldrt.rb)`) has everything. The driver and
 `tests/pathb-qbe/run.sh` link no EH shim then (the shim hands libstdc++'s throws to EDG's runtime).

@@ -7389,11 +7389,38 @@ struct AryIncState {
   std::string strs_item;
   bool strs_frozen = false;
 };
-// ARY_OPERAND: a literal array that is only the right operand of the ==, !=, [], key? or include? right after its ARRAY. The
+// CHR_EQ: a GETIDX or GETIDX0 whose value is only compared with a String literal (== or !=) or asked for by include? right
+// after. For a String and an Integer in range no String of one character is made: `var` holds the byte (0 to 255), and the
+// operator at `at` compares it. It is negative when the GETIDX gave its value as usual (another receiver or index, nil).
+struct ChrSite {
+  enum Op { kNone, kEq, kNe, kInclude } op = kNone;
+  std::size_t at = SIZE_MAX;  // the operator's index
+  std::string lit;            // the literal's bytes (== and !=)
+  std::string var;
+  bool zero = false;          // a GETIDX0, of R[src]
+  unsigned reg = 0, src = 0;  // the GETIDX's register
+};
+// R[r] (and cmp, unless it is empty) = whether the byte of the site is its literal, or is not (neg)
+void emit_chr_eq(Ctx &c, const ChrSite &s, unsigned r, bool neg, const std::string &cmp) {
+  const std::string t = c.fresh();
+  if (s.lit.size() == 1) {
+    c.line("(let " + t + " bool (" + (neg ? "ne" : "eq") + " int " + s.var + " (const int " +
+           num(static_cast<unsigned char>(s.lit[0])) + ")))");
+  } else {
+    c.line("(let " + t + " bool (const bool " + (neg ? "1" : "0") + "))");
+  }
+  c.line("(if " + t + " (then");
+  store_tag(c, c.reg(r), kTagTrue);
+  c.line(") (else");
+  store_tag(c, c.reg(r), kTagFalse);
+  c.line("))");
+  if (!cmp.empty()) c.line("(set " + cmp + " " + t + ")");
+}
+// ARY_OPERAND: a literal array that is only the right operand of the ==, !=, +, [], key?, include? or concat right after its ARRAY. The
 // ARRAY emits nothing: its n items stay in their registers R[at's a + 1] .. (or are String literals in the packed table
 // `strs`), and the operator tries them there first, making the array only when that does not answer.
 struct AryOperand {
-  enum Op { kNone, kEq, kNe, kAref, kKeyP, kInclude } op = kNone;
+  enum Op { kNone, kEq, kNe, kAref, kKeyP, kInclude, kAdd, kConcat } op = kNone;
   unsigned n = 0;
   std::string strs;     // the table's data item, or empty
   bool frozen = false;  // its literals are FSTRINGs

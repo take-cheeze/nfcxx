@@ -30,12 +30,15 @@ $phase_t0 = $phase_last = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 $phase_gc = $phase_times && ENV["PATHB_SSA_TIMES"] != "wall"
 $phase_objs = $phase_gc ? GC.stat(:total_allocated_objects) : 0
 
-def phase_lap(name)
+$phase_inner = 0.0   # the time in phase_lap's INNER since the last lap: a phase that alternates with this one
+def phase_lap(name, inner = nil)
   return unless $phase_times
 
   now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
   objs = $phase_gc ? GC.stat(:total_allocated_objects) : 0
-  $phase_times << [name, now - $phase_last, objs - $phase_objs]
+  $phase_times << [name, now - $phase_last - $phase_inner, objs - $phase_objs]
+  $phase_times << [inner, $phase_inner, 0] if inner
+  $phase_inner = 0.0
   $phase_last = now
   $phase_objs = objs
 end
@@ -477,7 +480,7 @@ def hidden_result_asm(il, target)
 end
 
 # Windows x64 (amd64_win): a weak definition (an inline function, a template instance, their local statics) is a COMDAT
-# section of its own, .text$SYM (.data$SYM, .bss$SYM) with `.linkonce discard`, as MinGW gcc emits it: the linker keeps one
+# section of its own, .text$SYM (.data$SYM, .rdata$SYM) with `.linkonce discard`, as MinGW gcc emits it: the linker keeps one
 # copy. A PE .weak definition is a weak external with a default (.weak.SYM.ANCHOR), which GNU ld resolves wrongly against
 # libstdc++'s COMDAT copies of the same functions (calls of std::string's inline members went astray). The section line
 # of each such symbol (the .text/.data/.bss QBE writes before its .balign/.globl/label) becomes the COMDAT one, and the
@@ -520,7 +523,8 @@ def win_comdat!(asm, il)
 
     kind = lines[j].strip.delete_prefix(".")
     kind = "rdata" if kind == "data" && rodata.key?(sym)
-    flags = { "text" => "xr", "data" => "dw", "bss" => "bw", "rdata" => "dr" }.fetch(kind)
+    kind = "data" if kind == "bss"   # as gcc: the linker keeps one copy of the section's name, and .bss$SYM is another name
+    flags = { "text" => "xr", "data" => "dw", "rdata" => "dr" }.fetch(kind)
     sect = ".section .#{kind}$#{sym},\"#{flags}\""
     cur = sect if kind == "text"
     if attr.key?(sym)
@@ -692,14 +696,14 @@ end
 # did from a process of its own, and a function it cannot convert is reported there. live: the names the module keeps (see
 # live_names): the others are not converted, since the prune below would drop them. release: a function's form is cut to its
 # name in forms once it is converted (its body is not read again, and a large module's are most of the live memory).
-def convert(forms, live, file, release)
+def convert(forms, live, file, release, optimize)
   emit = lambda do |form, conv|
-    next reform(form) unless conv
+    next [form] unless conv   # (as the reader gave it: its tokens are atoms already)
 
     if $reform_check && reform(conv.render_form) != read_forms(conv.render)
       error_exit("Converter#render_form differs from render: #{sx(form[1])}")
     end
-    reform(conv.render_form)
+    optimize ? optimize_converted(form[1], conv) : reform(conv.render_form)
   end
   output, = convert_module(forms, live, emit, release)
   error_exit("pathb-ssa.rb failed on #{file}") if output.nil?   # a function did not verify (the message is on stderr)
@@ -899,8 +903,27 @@ def assemble(il)
   [$function_sections ? with_table_sections(asm) : asm, nil]
 end
 
-# The functions as the emitter takes them: the optimized ones (what reading PathbEgraph.optimize_forms's text gives), or with
-# --no-opt a copy of the converted ones.
+# The function of converter CONV as the emitter takes it, optimized, in a list. Nothing is printed, read or copied on the way: the
+# converter's blocks are what the e-graph pass works on, and the emitter gets its instructions as they are.
+def optimize_converted(name, conv)
+  text = conv.render if $reform_check
+  header, blocks = conv.parts
+  fn = PathbEgraph::EFn.new(name, header.find { |x| head(x) == "ret" }, header.find { |x| head(x) == "params" }, header, blocks)
+  if $reform_check && PathbEgraph.render(fn) != PathbEgraph.render(PathbEgraph.parse_fn(read_forms(text)[0]))
+    error_exit("Converter#parts differs from render: #{sx(name)}")
+  end
+  t0 = $phase_times ? Process.clock_gettime(Process::CLOCK_MONOTONIC) : 0
+  out, = PathbEgraph.optimize_fn(fn)
+  $phase_inner += Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 if $phase_times
+  form = emitter_form(out)
+  if $reform_check && [form] != read_forms(PathbEgraph.render(out))
+    error_exit("emitter_form differs from render: #{sx(name)}")
+  end
+  [form]
+end
+
+# The same from a converted function's form, for the extensions that take the forms between the two passes
+# ($ssa_form_hooks: scripts/pathb-function-cache.rb keeps optimized forms, scripts/pathb-ssa-parallel.rb sends them to workers).
 def optimize_ssa_function(form)
   out, = PathbEgraph.optimize_fn(PathbEgraph.parse_fn(form))
   if $reform_check && reform(PathbEgraph.render_form(out)) != read_forms(PathbEgraph.render(out))
@@ -919,6 +942,39 @@ def optimize_ssa_functions(forms)
     i += 1
   end
   out
+end
+
+$label_atoms = {}   # a block's number or a case value => its text, as the reader gives it
+def label_atom(n) = $label_atoms[n] ||= -n.to_s
+
+# The form that PathbEgraph.render's text of a function reads as. (Its constants are normal already: the reader normalised the
+# IR's, and those that the passes make are.)
+def emitter_form(fn)
+  form = ["ssa-function", fn.name]
+  form.concat(fn.header)
+  fn.blocks.keys.sort.each do |b|
+    blk = fn.blocks[b]
+    bb = ["bb", label_atom(b)]
+    blk[:phis].each do |ph|
+      phi = ["phi", ph.name, ph.type]
+      ph.inc.keys.sort.each { |p| phi << [label_atom(p), ph.inc[p]] }
+      bb << phi
+    end
+    bb.concat(blk[:instrs])
+    t = blk[:term]
+    bb << case t[0]
+          when "br" then ["br", label_atom(t[1])]
+          when "condbr" then ["condbr", t[1], label_atom(t[2]), label_atom(t[3])]
+          when "eh-entry" then ["eh-entry"] + t.drop(1).map { |p| label_atom(p) }
+          when "switch"
+            sw = ["switch", t[1]]
+            t[2].each { |c| sw << ["case", label_atom(c[0]), label_atom(c[1])] }
+            sw << ["default", label_atom(t[3])]
+          else t
+          end
+    form << bb
+  end
+  form
 end
 
 # The text of an (asm-decl HEX) form: its hex digits as bytes, one line (a line ends with a newline for the assembler).
@@ -1071,13 +1127,14 @@ $qbe_flags << "-A" if head_text
 # costs their time for no output (the STL route timed out on it, docs/notes/library-suite-results.md).
 live = no_prune ? nil : live_names(ir_forms)
 phase_lap("live names")
-ssa_forms = convert(ld_trap ? stub_long_double(ir_forms) : ir_forms, live, file, !csky)
-phase_lap("SSA convert")
+direct = !no_opt && !$ssa_form_hooks   # each function is optimized as it is converted
+ssa_forms = convert(ld_trap ? stub_long_double(ir_forms) : ir_forms, live, file, !csky, direct)
+phase_lap("SSA convert", direct ? "egraph" : nil)
 x87_forms = ir_forms.select { |f| head(f) == "x87-thunk" }
 skipped = []
 # A global the emitter refuses is reported and left out, so it does not stop the functions that do not use it.
 globals = ssa_forms.select { |g| head(g) == "global" }.filter_map do |g|
-  Qbe.module_il([g])
+  Qbe.check_global(g)
   g
 rescue QbeUnsupported => e
   skipped << [g[1].raw.delete('"'), "global: #{e.message}"]
@@ -1109,8 +1166,8 @@ if csky
   end
   functions = functions.reject { |f| dispatch.key?(f[1].raw.delete('"')) }
 end
-fns = no_opt ? functions.flat_map { |form| reform(form) } : optimize_ssa_functions(functions)
-phase_lap("egraph")
+fns = direct ? functions : no_opt ? functions.flat_map { |form| reform(form) } : optimize_ssa_functions(functions)
+phase_lap("egraph") unless direct
 unless no_prune
   # The reachable set again, from the optimized functions: the e-graph pass and the SSA simplifier fold constant branches, so a
   # call in a dead branch is gone (the kernel's `if (IS_ENABLED(CONFIG_X) && ...)` after the inlining of a helper that returns 0),

@@ -310,8 +310,8 @@ one-line `.c` file (qbe fails, gcc backend runs it). Path B has no `_Complex` ha
   it they aborted (the gcc unwinder); `new` of a huge size on the gcc backend too (libstdc++'s `operator new`; the driver now links `libC.a`
   first). User-code throws and `std::runtime_error` constructed in user code work (`tests/pathb-qbe/cases/hosted_stdexcept.cpp`, `eh_std.cpp`).
 
-**Variable-length arrays (Path B)**: storage is EDG's `__vla_alloc`/`__vla_dealloc` pool in `libC.a`, a single global that
-is not thread safe, costing two calls and a `malloc` per VLA; subscripts of the VLA variable are bounds-checked (abort)
+**Variable-length arrays (Path B)**: storage is a pool of its own in each thread (`be/nfcxx_vla.c`, linked ahead of
+EDG's, which has one for the program and no lock), costing two calls and a `malloc` per VLA; subscripts of the VLA variable are bounds-checked (abort)
 against the run-time count, except through a run-time inner dimension or a pointer (`pathb-stage2.md` 5b, `pathb-hosted.md`;
 `tests/pathb-qbe/cases/vla_bounds.cpp`, `traps/vla_index.cpp`). Scope exit is checked single-threaded by `tests/pathb-qbe/cases/vla_scope.cpp`.
 

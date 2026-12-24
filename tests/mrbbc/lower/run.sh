@@ -874,6 +874,43 @@ for form in "aryopnd:2 1 1 2 " "aryopnd_other:2 1 1 2 " "aryopnd_eq:0 0 1 2 " "a
   fi
 done
 
+# ARY_OPERAND of + and concat: the items are appended from their registers (mrbbc_vals_add, mrbbc_vals_concat), and an x of
+# `x + [...]` keeps no unboxed Float (no mrbbc_flt_box for `v += [i]`).
+printf 'def a(x)\n  x += [1, 2]\n  x\nend\ndef c(x) = x.concat([1, 2])\na([]) && c([])\n' > "$work/aryapp.rb"
+{ printf 'class Bag\n  def +(o) = o\n  def concat(o) = o\nend\n'; cat "$work/aryapp.rb"; } > "$work/aryapp_other.rb"
+{ printf 'class Array\n  def +(o) = o\nend\n'; cat "$work/aryapp.rb"; } > "$work/aryapp_plus.rb"
+{ printf 'class Array\n  alias concat push\nend\n'; cat "$work/aryapp.rb"; } > "$work/aryapp_alias.rb"
+for form in "aryapp:1 1" "aryapp_other:1 1" "aryapp_plus:0 1" "aryapp_alias:1 0" "aryapp --module=100,100:0 0"; do
+  # shellcheck disable=SC2086
+  if ! aryinc_ir ${form%%:*} > "$work/aryapp.ir" ||
+    got="$(grep -c '&"mrbbc_vals_add" ' "$work/aryapp.ir") $(grep -c '&"mrbbc_vals_concat" ' "$work/aryapp.ir")" &&
+    [ "$got" != "${form#*:}" ]; then
+    echo "FAIL array append: ${form%%:*} tries [$got], expected [${form#*:}]"
+    fail=1
+  fi
+done
+if ! aryinc_ir aryapp > "$work/aryapp.ir" || grep -q '&"mrbbc_flt_box" ' "$work/aryapp.ir"; then
+  echo "FAIL array append: x + [...] keeps an unboxed Float"
+  fail=1
+fi
+
+# CHR_EQ: s[i] that is only compared with a literal, or asked for by include?, is tried as a byte (mrbbc_chr_at), once per
+# s[i]. A program that gives a core class the operator, or [], and --module keep the String; a def in the program's own class
+# does not turn the rule off (chr_eq*.rb run such programs). The value of an s[i] that is read otherwise is made.
+printf 'def e(s, i) = s[i] == "a"\ndef n(s, i) = s[i] != "a"\ndef c(l, s, i) = l.include?(s[i])\ndef v(s, i)\n  x = s[i]\n  x == "a"\nend\ne("a", 0) && n("a", 0) && c("a", "a", 0) && v("a", 0)\n' > "$work/chreq.rb"
+{ printf 'class Bag\n  def ==(o) = o\n  def !=(o) = o\n  def [](i) = i\n  def include?(x) = x\nend\n'; cat "$work/chreq.rb"; } > "$work/chreq_other.rb"
+{ printf 'class String\n  def [](i) = i\nend\n'; cat "$work/chreq.rb"; } > "$work/chreq_aref.rb"
+{ printf 'class String\n  def ==(o) = o\nend\n'; cat "$work/chreq.rb"; } > "$work/chreq_eq.rb"
+{ printf 'class Object\n  define_method(:!=) { |o| o }\nend\n'; cat "$work/chreq.rb"; } > "$work/chreq_dm.rb"
+{ printf 'class String\n  alias include? start_with?\nend\n'; cat "$work/chreq.rb"; } > "$work/chreq_alias.rb"
+for form in "chreq:3" "chreq_other:3" "chreq_aref:0" "chreq_eq:1" "chreq_dm:2" "chreq_alias:2" "chreq --module=100,100:0"; do
+  # shellcheck disable=SC2086
+  if ! aryinc_ir ${form%%:*} > "$work/chreq.ir" || [ "$(grep -c '&"mrbbc_chr_at" ' "$work/chreq.ir")" != "${form#*:}" ]; then
+    echo "FAIL character compare: ${form%%:*} tries $(grep -c '&"mrbbc_chr_at" ' "$work/chreq.ir"), expected ${form#*:}"
+    fail=1
+  fi
+done
+
 # --prune-uncalled leaves out the functions of the pruned bodies and their blocks (prune_uncalled: the 8 bodies and the
 # blocks of unused_helper and top_dead); --prune-uncalled=strict prunes nothing where a send's name is computed.
 # shellcheck disable=SC2086
@@ -978,6 +1015,33 @@ RUBY
     echo "FAIL untyped_natives_overload: expected both nfcx_shim_bmp_fill_rect_2 and nfcx_shim_bmp_fill_rect_5"
     fail=1
   fi
+fi
+
+# A private with more than 10 names is still read as those names: a send of another name keeps its native (pub is the table's
+# alone, not a def of the program), and one of the names (visibility_multi_arg_named) is dispatched.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ visibility_multi_arg == $MRBBC_LOWER_ONLY ]]; then
+  cat > "$work/visibility_multi_arg.rb" <<'RUBY'
+class MultiPriv
+  def m1; end; def m2; end; def m3; end; def m4; end
+  def m5; end; def m6; end; def m7; end; def m8; end
+  def m9; end; def m10; end; def m11; end; def m12; end
+  private :m1, :m2, :m3, :m4, :m5, :m6, :m7, :m8, :m9, :m10, :m11, :m12
+end
+MultiPriv.new.pub
+RUBY
+  cat > "$work/visibility_multi_arg.txt" <<'EOF'
+MultiPriv	pub	multi_priv_pub	0	public	-
+EOF
+  sed 's/:m12$/:pub/' "$work/visibility_multi_arg.rb" > "$work/visibility_multi_arg_named.rb"
+  for want in "visibility_multi_arg yes" "visibility_multi_arg_named no"; do
+    name=${want% *}
+    mrbc -o "$work/$name.rite" "$work/$name.rb" > /dev/null 2>&1
+    got=$("$work/lower" --value="$VALUE" --native-method=pub --untyped-natives="$work/visibility_multi_arg.txt" "$work/$name.rite" 2> /dev/null | grep -q 'nfcx_shim_multi_priv_pub' && echo yes || echo no)
+    if [ "$got" != "${want#* }" ]; then
+      echo "FAIL $name: a private of 12 names, calls the native: $got (${want#* } expected)"
+      fail=1
+    fi
+  done
 fi
 
 # A constant the program assigns (M2 = M) named as an ancestor (include M2, class K2 < B) makes the ancestors unknown: the

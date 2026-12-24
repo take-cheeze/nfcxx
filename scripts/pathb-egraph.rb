@@ -20,24 +20,117 @@ module PathbEgraph
   INF = Float::INFINITY
   TERMINATORS = %w[br condbr switch ret unreachable eh-entry].freeze
   TYPE_HEADS = %w[ptr struct union array fn].freeze
-  # Ops that compute a value from their operands and may be evaluated in any order (no trap, no effect).
-  COMMUTATIVE = %w[wadd wmul and or xor eq ne].freeze
   # Checked operators: they may trap, so they are never removed while they can trap. A node of one is built only
   # when its operands are pure values; it is never merged with another node of the same operator (each one keeps
   # its own site, see build_checked), and it is folded only where it cannot trap (fold_checked).
   CHECKED_OPS = %w[cdiv crem cshl cshr wshl].freeze
-  # Float operations that cannot trap (fadd and the rest; cf2i traps on NaN and on overflow, so it stays opaque).
-  FLOAT_OPS = %w[fadd fsub fmul fdiv fneg fconv i2f u2f lt.f le.f].freeze
-  # The sets above as hashes, for the lookups made per node and per iteration (apply_rules)
-  COMMUTATIVE_OP = {}
-  COMMUTATIVE.each { |o| COMMUTATIVE_OP[o] = true }
+  # The set above as a hash, for the lookups made per let
   CHECKED_OP = {}
   CHECKED_OPS.each { |o| CHECKED_OP[o] = true }
-  NO_RULES_OP = { "leaf" => true, "opaque" => true, "const" => true }.freeze
   NOT_CSE_OP = { "load" => true, "const" => true, "null" => true }.freeze   # (pure, but not a node of the e-graph)
-  KidRef = Struct.new(:i)                  # an operand of a node: the i-th class of its kids
-  Node = Struct.new(:op, :ty, :args, :kids, :cls, :value)
   EFn = Struct.new(:name, :ret, :params, :header, :blocks)   # blocks: id => { phis:, instrs:, term: }
+
+  # The operators and types of the e-graph's nodes as numbers. The order of the operators is used: ranges of them have the same
+  # rules (Optimizer#apply_rules), and those after OP_LAST_RULE have none.
+  OP_NAMES = %w[leaf opaque const wadd wmul and or xor eq ne wsub wneg not iconv lt.s le.s lt.u le.u cdiv crem cshl cshr wshl
+                fadd fsub fmul fdiv fneg fconv i2f u2f lt.f le.f offset]
+  OP_LEAF = 0
+  OP_OPAQUE = 1   # (to here: a value that is no operation, like no other node)
+  OP_CONST = 2
+  OP_WADD = 3   # (to OP_NE: commutative)
+  OP_WMUL = 4
+  OP_AND = 5
+  OP_OR = 6
+  OP_XOR = 7
+  OP_EQ = 8
+  OP_NE = 9
+  OP_WSUB = 10
+  OP_WNEG = 11
+  OP_NOT = 12
+  OP_ICONV = 13
+  OP_LT_S = 14
+  OP_LE_S = 15
+  OP_LT_U = 16
+  OP_LE_U = 17
+  OP_CDIV = 18   # (to OP_WSHL: checked)
+  OP_CREM = 19
+  OP_CSHL = 20
+  OP_CSHR = 21
+  OP_WSHL = 22
+  OP_FADD = 23   # (to OP_LE_F: float operators, only folded)
+  OP_FSUB = 24
+  OP_FMUL = 25
+  OP_FDIV = 26
+  OP_FNEG = 27
+  OP_FCONV = 28
+  OP_I2F = 29
+  OP_U2F = 30
+  OP_LT_F = 31
+  OP_LE_F = 32
+  OP_OFFSET = 33
+  OP_LAST_RULE = 33
+  OP_IDS = {}
+  OP_NAMES.each { |o| OP_IDS[o] = OP_IDS.size }
+
+  def self.op_id(name)
+    id = OP_IDS[name]
+    return id if id
+
+    OP_NAMES << name
+    OP_IDS[name] = OP_NAMES.size - 1
+  end
+
+  TYPE_IDS = {}      # a type's form, or its text => its number (two forms with the same text are one type)
+  TYPE_FORM = []
+  TYPE_INT = []      # whether it is an integer type (INT_TYPES)
+  TYPE_WIDTH = []    # bits, of an integer or a pointer; else nil
+  TYPE_SIGNED = []
+  TYPE_MASK = []     # for an integer of at most 32 bits, all its bits and its bounds; else nil
+  TYPE_LO = []
+  TYPE_HI = []
+  TYPE_PTR = []
+  TYPE_FLOAT = []
+
+  def self.type_id(t)
+    id = TYPE_IDS[t]
+    return id if id
+
+    text = sx(t)
+    id = TYPE_IDS[text]
+    unless id
+      id = TYPE_FORM.size
+      TYPE_FORM << t
+      int = t.is_a?(String) ? INT_TYPES[t] : nil
+      ptr = t.is_a?(Array) && t[0] == "ptr"
+      w = int ? int[0] : ptr ? 64 : nil
+      signed = int ? int[1] : false
+      TYPE_INT << !int.nil?
+      TYPE_WIDTH << w
+      TYPE_SIGNED << signed
+      narrow = int && w <= 32
+      TYPE_MASK << (narrow ? (1 << w) - 1 : nil)
+      TYPE_LO << (narrow ? (signed ? -(1 << (w - 1)) : 0) : nil)
+      TYPE_HI << (narrow ? (signed ? (1 << (w - 1)) - 1 : (1 << w) - 1) : nil)
+      TYPE_PTR << ptr
+      TYPE_FLOAT << float_type?(t)
+      TYPE_IDS[text] = id
+    end
+    TYPE_IDS[t] = id
+  end
+
+  TYPE_BOOL = 0
+  type_id("bool")
+
+  # canon of pathb-ssa.rb for the type with number T
+  def self.wrap(v, t)
+    lo = TYPE_LO[t]
+    if lo.nil?
+      return v if v >= 0 && v < 0x4000_0000 || v < 0 && v > -0x4000_0000 && TYPE_SIGNED[t]   # (no wide integer to make)
+    elsif v >= lo && v <= TYPE_HI[t]
+      return v
+    end
+    canon(v, TYPE_FORM[t])
+  end
 
   # ---- reader, printer and verifier ----------------------------------------------------------------------------
 
@@ -375,6 +468,7 @@ module PathbEgraph
         blk[:instrs].each { |i| @types[i[1]] = i[2] if head(i) == "let" }
       end
       @subst = {}      # a dropped let => the operand that replaces it (global; registers are unique)
+      @subst_applied = 0   # the size of @subst when apply_subst last ran
       @fresh = 0
       @stats = Hash.new(0)
       @read_slots = {}  # slot keys that some instruction reads or takes the address of (see dead_stores)
@@ -391,101 +485,123 @@ module PathbEgraph
     end
 
     def reset_egraph
-      @nodes = []
-      @nstat = []   # node id => the part of its node_key that does not change (op, type, literals), made once
-      @stat_ids ||= {}   # [op, type, literals] => a number that stands for them in a key (stat_id)
+      @n = 0        # nodes, and so classes: node N is made with class N
+      @nop = []     # node => its operator's number (OP_IDS)
+      @nty = []     # its type's number (TYPE_IDS); a class has the type of its nodes
+      @nkn = []     # how many operands it has: @nk0, @nk1, and all of them in @nkids when there are more than two
+      @nk0 = []
+      @nk1 = []
+      @nkids = []
+      @na0 = []     # the type its first literal names, or -1
+      @nargs = []   # its literals and operands in order (an operand is its index), or nil: the type @na0, then the operands
+      @noff = []    # an `offset`'s constant, or nil
+      @nsite = []   # a checked operation's site (build_checked), or nil
+      @nstat = []   # the number of the part of its key that does not change: operator, type, literals (stat_id)
+      @mnext = []   # the next node of its class, or -1. The first node of class C is node C (a merge keeps the lower number)
       @parent = []
-      @cty = {}
-      @cval = {}
-      @iv = {}
-      @kb = {}
-      @nonnull = {}
-      @members = {}
-      @memo = {}
-      @bound = {}
-      @rc = {}
+      @mtail = []   # class => its last node
+      @cval = []    # class => its constant value, or nil
+      @ivlo = []    # class => its interval, or nil
+      @ivhi = []
+      @kbz = []     # class => its bits known to be zero, and one; or nil
+      @kbo = []
+      @nonnull = []
+      @bound = []   # class => the register that holds its value here, or nil
+      @bgen = []    # class => the generation (@gen) of the two below (best)
+      @bcost = []
+      @bnode = []
+      @gen = 0
+      @stat_ids ||= {}
+      @const_ids ||= {}
+      @text_ids ||= {}
+      @nstats ||= 0
+      @memo = {}    # key (kids_key) => node
+      @rc = {}      # register => class
       @opaque = {}
       @checked = {}
-      @trail = []
+      @trail = []   # what to undo at the end of a scope: a kind and three values each (pop_scope)
       @scope_node_mark = 0
       @merged_old = false
     end
 
     def push_scope
-      mark = [@nodes.size, @trail.size, @scope_node_mark, @merged_old]
-      @scope_node_mark = @nodes.size
+      mark = [@n, @trail.size, @scope_node_mark, @merged_old]
+      @scope_node_mark = @n
       @merged_old = false
       mark
     end
 
+    UNDO_PARENT = 0
+    UNDO_MEMBERS = 1
+    UNDO_CVAL = 2
+    UNDO_IV = 3
+    UNDO_KB = 4
+    UNDO_NONNULL = 5
+    UNDO_BOUND = 6
+    UNDO_RC = 7
+    UNDO_MEMO_KEY = 8
+    UNDO_MEMO = 9
+
+    def undo(kind, a, b, c)
+      @trail << kind
+      @trail << a
+      @trail << b
+      @trail << c
+    end
+
+    # The classes made since the mark need no undoing: a new node sets all of its columns (new_node).
     def pop_scope(mark)
-      node_mark, trail_mark, prev_mark, prev_merged_old = mark
-      while @trail.size > trail_mark
-        entry = @trail.pop
-        case entry[0]
-        when :parent then @parent[entry[1]] = entry[2]
-        when :members_len then @members[entry[1]].slice!(entry[2]..-1)
-        when :members_set then @members[entry[1]] = entry[2]
-        when :cval_del then @cval.delete(entry[1])
-        when :iv_set then @iv[entry[1]] = entry[2]
-        when :iv_del then @iv.delete(entry[1])
-        when :kb_set then @kb[entry[1]] = entry[2]
-        when :kb_del then @kb.delete(entry[1])
-        when :nonnull_set then @nonnull[entry[1]] = true
-        when :nonnull_del then @nonnull.delete(entry[1])
-        when :bound_set then @bound[entry[1]] = entry[2]
-        when :bound_del then @bound.delete(entry[1])
-        when :rc_del then @rc.delete(entry[1])
-        when :rc_set then @rc[entry[1]] = entry[2]
-        when :memo_del then @memo.delete(entry[1])
-        when :memo_set then @memo[entry[1]] = entry[2]
-        when :memo_ref then @memo = entry[1]
+      trail_mark = mark[1]
+      i = @trail.size
+      while i > trail_mark
+        i -= 4
+        kind = @trail[i]
+        a = @trail[i + 1]
+        b = @trail[i + 2]
+        if kind == UNDO_MEMO_KEY then @memo.delete(a)
+        elsif kind == UNDO_RC
+          if b then @rc[a] = b
+          else @rc.delete(a)
+          end
+        elsif kind == UNDO_BOUND then @bound[a] = b
+        elsif kind == UNDO_PARENT then @parent[a] = b
+        elsif kind == UNDO_MEMBERS
+          @mtail[a] = b
+          @mnext[b] = -1
+        elsif kind == UNDO_IV
+          @ivlo[a] = b
+          @ivhi[a] = @trail[i + 3]
+        elsif kind == UNDO_KB
+          @kbz[a] = b
+          @kbo[a] = @trail[i + 3]
+        elsif kind == UNDO_CVAL then @cval[a] = nil
+        elsif kind == UNDO_NONNULL then @nonnull[a] = b
+        else @memo = a
         end
       end
-      if @nodes.size > node_mark
-        id = node_mark
-        n = @nodes.size
-        while id < n
-          @cty.delete(id)
-          @cval.delete(id)
-          @iv.delete(id)
-          @kb.delete(id)
-          @nonnull.delete(id)
-          @members.delete(id)
-          @bound.delete(id)
-          id += 1
-        end
-        @nodes.slice!(node_mark..-1)
-        @nstat.slice!(node_mark..-1) if @nstat.size > node_mark
-        @parent.slice!(node_mark..-1)
-      end
-      @scope_node_mark = prev_mark
-      @merged_old = prev_merged_old
+      @trail.slice!(trail_mark..-1) if @trail.size > trail_mark
+      @n = mark[0]
+      @scope_node_mark = mark[2]
+      @merged_old = mark[3]
     end
 
     def set_rc(r, c)
-      if @rc.key?(r)
-        @trail << [:rc_set, r, @rc[r]] if @rc[r] != c
-      else
-        @trail << [:rc_del, r]
-      end
+      old = @rc[r]
+      return if old == c
+
+      undo(UNDO_RC, r, old, nil)
       @rc[r] = c
     end
 
     def set_bound(c, r)
-      if c < @scope_node_mark
-        if @bound.key?(c)
-          @trail << [:bound_set, c, @bound[c]] if @bound[c] != r
-        else
-          @trail << [:bound_del, c]
-        end
-      end
+      undo(UNDO_BOUND, c, @bound[c], nil) if c < @scope_node_mark && @bound[c] != r
       @bound[c] = r
     end
 
     # The global passes that run after the per-block e-graphs, in this order. Each one takes the blocks and changes them
     # in place. PathbEgraph.optimize_fn can run another list (passes:), and can verify the form after each pass (check:).
     PASSES = %i[cse_dominator apply_subst hoist_invariants fold_control dce].freeze
+    KEEPS_LETS = { cse_dominator: true, apply_subst: true, hoist_invariants: true }.freeze
 
     def run(passes: PASSES, check: false)
       before = PathbEgraph.let_counts(@fn)
@@ -505,11 +621,7 @@ module PathbEgraph
       @block_nonnull = { 0 => [] }
       @edge_nonnull = {}
       @edge_local_subst = {}
-      @pred_consts = {}
-      @pred_equiv = {}
-      @pred_ivs = {}
-      @pred_kbs = {}
-      @pred_nonnull = {}
+      @pred_state = {}
       @need_snapshot = {}
       preds.each_value do |plist|
         plist.each { |p| @need_snapshot[p] = true } if plist.size > 1
@@ -528,11 +640,13 @@ module PathbEgraph
           end
         end
       end
+      lets = lets_of(out)
       passes.each do |name|
-        lets = lets_of(out)
         send(name, out)
         # Lets a pass removed, per pass: the statistics say what each one does.
-        @stats[:"removed_#{name}"] += lets - lets_of(out)
+        left = KEEPS_LETS.key?(name) ? lets : lets_of(out)
+        @stats[:"removed_#{name}"] += lets - left
+        lets = left
         verify_after(name, out) if check
       end
       efn = EFn.new(@fn.name, @fn.ret, @fn.params, @fn.header, out)
@@ -592,7 +706,7 @@ module PathbEgraph
            end
       @block_nonnull[b] = nn
       join_preds_list = preds[b].size > 1 && preds[b].size <= 8 && @rc.size <= 256 &&
-                        preds[b].all? { |p| @pred_consts.key?(p) } ? preds[b] : nil
+                        preds[b].all? { |p| @pred_state.key?(p) } ? preds[b] : nil
       out[b] = block(@fn.blocks[b], inherited, facts, ivs, nn, b, join_preds_list)
       @mem_out[b] = @mem
       record_edge_facts(b, out[b][:term])
@@ -601,104 +715,179 @@ module PathbEgraph
       pop_scope(mark)
     end
 
+    # What the blocks after a join need of predecessor B: for each register known at its end, its class and what the class
+    # knows, in columns (PRED_*), in the order of @rc.
+    PRED_ROW = 0
+    PRED_REG = 1
+    PRED_CLASS = 2
+    PRED_TYPE = 3
+    PRED_VALUE = 4
+    PRED_LO = 5
+    PRED_HI = 6
+    PRED_ZERO = 7
+    PRED_ONE = 8
+    PRED_NONNULL = 9
+
     def snapshot_pred(b)
-      consts = {}
-      equiv = {}
-      ivs = {}
-      kbs = {}
-      nns = {}
+      row = {}
+      regs = []
+      classes = []
+      types = []
+      values = []
+      los = []
+      his = []
+      zeros = []
+      ones = []
+      nns = []
       @rc.each do |r, c|
-        rc = find(c)
-        equiv[r] = rc
-        consts[r] = [@cty[rc], @cval[rc]] if @cval.key?(rc)
-        ivs[r] = @iv[rc] if @iv.key?(rc)
-        kbs[r] = @kb[rc] if @kb.key?(rc)
-        nns[r] = true if @nonnull[rc]
+        c = find(c)
+        row[r] = regs.size
+        regs << r
+        classes << c
+        types << @nty[c]
+        values << @cval[c]
+        los << @ivlo[c]
+        his << @ivhi[c]
+        zeros << @kbz[c]
+        ones << @kbo[c]
+        nns << @nonnull[c]
       end
-      @pred_consts[b] = consts
-      @pred_equiv[b] = equiv
-      @pred_ivs[b] = ivs
-      @pred_kbs[b] = kbs
-      @pred_nonnull[b] = nns
+      @pred_state[b] = [row, regs, classes, types, values, los, his, zeros, ones, nns]
     end
 
     def join_preds(plist)
-      first = plist[0]
-      rest = plist[1..]
+      states = plist.map { |p| @pred_state[p] }
+      first = states[0]
+      np = states.size
       merged = false
-      (@pred_consts[first] || {}).each do |r, cv|
-        next unless @rc.key?(r) && rest.all? { |p| @pred_consts[p][r] == cv }
+      values = first[PRED_VALUE]
+      i = -1
+      first[PRED_REG].each do |r|
+        i += 1
+        v = values[i]
+        next if v.nil? || !@rc.key?(r)
+
+        t = first[PRED_TYPE][i]
+        same = true
+        p = 1
+        while p < np
+          s = states[p]
+          j = s[PRED_ROW][r]
+          unless j && s[PRED_TYPE][j] == t && s[PRED_VALUE][j] == v
+            same = false
+            break
+          end
+          p += 1
+        end
+        next unless same
 
         c1 = find(@rc[r])
-        c2 = find(hashcons("const", cv[0], nil, [], cv[1]))
-        next if c1 == c2 || (@cval.key?(c1) && @cval[c1] != cv[1])
+        c2 = find(const_class(t, v))
+        next if c1 == c2 || (!@cval[c1].nil? && @cval[c1] != v)
 
         merged = true if merge(c1, c2)
       end
-      groups = {}
+      # the registers known here and in every predecessor, each with its row in each of them
+      regs = []
+      rows = []
+      groups = {}   # the classes in the predecessors => the registers that have them
       @rc.each_key do |r|
-        sig = plist.map { |p| @pred_equiv[p][r] }
-        next if sig.any?(&:nil?)
+        sig = []
+        states.each do |s|
+          j = s[PRED_ROW][r]
+          break unless j
 
-        (groups[sig] ||= []) << r
+          sig << j
+        end
+        next if sig.size < np
+
+        regs << r
+        p = 0
+        while p < np
+          j = sig[p]
+          rows << j
+          sig[p] = states[p][PRED_CLASS][j]
+          p += 1
+        end
+        key = np == 2 && sig[0] < 1_048_576 && sig[1] < 1_048_576 ? sig[0] * 1_048_576 + sig[1] : sig
+        g = groups[key]
+        if g then g << r
+        else groups[key] = [r]
+        end
       end
       groups.each_value do |rs|
         next if rs.size < 2
 
         c0 = find(@rc[rs[0]])
-        rs[1..].each do |r|
-          cr = find(@rc[r])
+        k = 1
+        while k < rs.size
+          cr = find(@rc[rs[k]])
+          k += 1
           next if cr == c0
-          next unless sx(@cty[c0]) == sx(@cty[cr])
-          next if @cval.key?(c0) && @cval.key?(cr) && @cval[c0] != @cval[cr]
+          next unless @nty[c0] == @nty[cr]
+          next if !@cval[c0].nil? && !@cval[cr].nil? && @cval[c0] != @cval[cr]
 
           merged = true if merge(c0, cr)
         end
       end
-      @rc.each_key do |r|
-        iv0 = @pred_ivs[first][r]
-        next unless iv0
+      n = regs.size
+      k = 0
+      while k < n
+        lo = first[PRED_LO][rows[k * np]]
+        unless lo.nil?
+          hi = first[PRED_HI][rows[k * np]]
+          p = 1
+          while p < np
+            s = states[p]
+            j = rows[k * np + p]
+            l = s[PRED_LO][j]
+            break if l.nil?
 
-        lo = iv0[0]
-        hi = iv0[1]
-        ok = true
-        rest.each do |p|
-          ivp = @pred_ivs[p][r]
-          unless ivp
-            ok = false
-            break
+            lo = l if l < lo
+            h = s[PRED_HI][j]
+            hi = h if h > hi
+            p += 1
           end
-          lo = ivp[0] if ivp[0] < lo
-          hi = ivp[1] if ivp[1] > hi
+          refine_iv(find(@rc[regs[k]]), lo, hi) if p == np
         end
-        refine_iv(find(@rc[r]), lo, hi) if ok
+        k += 1
       end
-      @rc.each_key do |r|
-        kb0 = @pred_kbs[first][r]
-        next unless kb0
+      k = 0
+      while k < n
+        z = first[PRED_ZERO][rows[k * np]]
+        unless z.nil?
+          o = first[PRED_ONE][rows[k * np]]
+          p = 1
+          while p < np
+            s = states[p]
+            j = rows[k * np + p]
+            z1 = s[PRED_ZERO][j]
+            break if z1.nil?
 
-        z = kb0[0]
-        o = kb0[1]
-        ok = true
-        rest.each do |p|
-          kbp = @pred_kbs[p][r]
-          unless kbp
-            ok = false
-            break
+            z &= z1
+            o &= s[PRED_ONE][j]
+            break if z == 0 && o == 0
+
+            p += 1
           end
-          z &= kbp[0]
-          o &= kbp[1]
-          if z == 0 && o == 0
-            ok = false
-            break
-          end
+          refine_kb(find(@rc[regs[k]]), z, o) if p == np
         end
-        refine_kb(find(@rc[r]), z, o) if ok
+        k += 1
       end
-      (@pred_nonnull[first] || {}).each_key do |r|
-        next unless @rc.key?(r) && rest.all? { |p| @pred_nonnull[p][r] }
+      nns = first[PRED_NONNULL]
+      i = -1
+      first[PRED_REG].each do |r|
+        i += 1
+        next unless nns[i] && @rc.key?(r)
 
-        mark_nonnull(@rc[r])
+        p = 1
+        while p < np
+          j = states[p][PRED_ROW][r]
+          break unless j && states[p][PRED_NONNULL][j]
+
+          p += 1
+        end
+        mark_nonnull(@rc[r]) if p == np
       end
       rebuild if merged
     end
@@ -724,7 +913,7 @@ module PathbEgraph
     def block_inner(blk, inherited, facts, ivs, nn, blk_id, join_plist)
       @out = []
       @cap = nil
-      @mem = {}        # slot key => { type:, cls:, from:, op: } the value the slot holds here (see "Memory")
+      @mem = {}        # slot key => the value the slot holds here (MEM_TYPE and the rest, see "Memory")
       inherit_memory(inherited) if inherited
       dead = dead_stores(blk[:instrs])
       @stats[:stores_removed] += dead.size
@@ -733,14 +922,14 @@ module PathbEgraph
       seed_facts(facts) unless facts.empty?
       seed_ivs(ivs) unless ivs.empty?
       seed_nonnull(nn) unless nn.empty?
-      pre_leaves = @rc.dup   # (only its keys are read: the registers known before the block; a copy, not a loop over them)
+      pre_leaves = facts.empty? ? nil : @rc.dup   # (only its keys are read)
       blk[:instrs].each do |i|
         memory_step(i)
         classify(i) if head(i) == "let"
       end
       saturate
       local_subst = build_local_subst(facts, pre_leaves)
-      @memo_best = {}
+      @gen += 1
       local_nonnull = {}
       local_bounds = {}
       post_nonnull = []
@@ -774,9 +963,8 @@ module PathbEgraph
                 next
               elsif reg?(idx_op) && @types.key?(idx_op)
                 c = find(operand_class(idx_op))
-                iv = class_iv(c)
                 lb = local_bounds[c]
-                if (iv && iv[0] >= 0 && iv[1] < lim) || (lb && lb <= lim)
+                if (class_iv?(c) && @lo >= 0 && @hi < lim) || (lb && lb <= lim)
                   @stats[:bounds_removed] += 1
                   next
                 end
@@ -794,7 +982,7 @@ module PathbEgraph
         c = find(@rc[r])
         # A checked let that is neither folded nor available here is emitted as it was written: it stays where it
         # is, and only its operands are rewritten.
-        if @opaque[r] || (@checked[r] && !@cval.key?(c) && !@bound.key?(c))
+        if @opaque[r] || (@checked[r] && @cval[c].nil? && !@bound[c])
           @out << ["let", r, t, subst_with(subst_deep(rv), local_subst)]
           set_bound(c, r)
         else
@@ -803,7 +991,7 @@ module PathbEgraph
       end
       post_nonnull.each do |c|
         fc = find(c)
-        mark_nonnull(fc) unless @cval.key?(fc) && @cval[fc] == 0
+        mark_nonnull(fc) unless @cval[fc] == 0
       end
       post_bounds.each { |c, hi| refine_iv(find(c), 0, hi) }
       term = subst_with(subst_deep(blk[:term]), local_subst)
@@ -829,12 +1017,12 @@ module PathbEgraph
       c = find(c)
       return if @nonnull[c]
 
-      if @cval.key?(c) && @cval[c] == 0
+      if @cval[c] == 0
         raise Contradiction if @in_contextual_scope
 
         return
       end
-      @trail << [:nonnull_del, c] if c < @scope_node_mark
+      undo(UNDO_NONNULL, c, false, nil) if c < @scope_node_mark
       @nonnull[c] = true
       @changed = true
     end
@@ -854,19 +1042,20 @@ module PathbEgraph
 
         c1 = find(operand_class(lhs))
         c2 = if rhs.is_a?(Array)
-               find(hashcons("const", rhs[0], nil, [], rhs[1]))
+               find(const_class(PathbEgraph.type_id(rhs[0]), rhs[1]))
              elsif reg?(rhs) && @types.key?(rhs)
                find(operand_class(rhs))
              end
         next unless c2 && c1 != c2
-        next unless sx(@cty[c1]) == sx(@cty[c2])
-        next if @cval.key?(c1) && @cval.key?(c2) && @cval[c1] != @cval[c2]
+        next unless @nty[c1] == @nty[c2]
+        next if !@cval[c1].nil? && !@cval[c2].nil? && @cval[c1] != @cval[c2]
 
         merged = true if merge(c1, c2)
       end
       rebuild if merged
     end
 
+    # PRE_LEAVES: the registers known before the block.
     def build_local_subst(facts, pre_leaves)
       return {} if facts.empty?
 
@@ -876,9 +1065,9 @@ module PathbEgraph
           next unless r.is_a?(String) && reg?(r) && @rc.key?(r)
 
           c = find(@rc[r])
-          if @cval.key?(c)
-            lsub[r] = const_op(@cty[c], @cval[c])
-          elsif @bound.key?(c) && @bound[c] != r && pre_leaves.key?(@bound[c])
+          if !@cval[c].nil?
+            lsub[r] = const_op(TYPE_FORM[@nty[c]], @cval[c])
+          elsif @bound[c] && @bound[c] != r && pre_leaves.key?(@bound[c])
             lsub[r] = @bound[c]
           end
         end
@@ -1018,8 +1207,8 @@ module PathbEgraph
     def operand_iv_in_block(ty, x)
       if (cv = const_value(ty, x))
         [cv[1], cv[1]]
-      elsif reg?(x) && @rc.key?(x)
-        class_iv(find(@rc[x]))
+      elsif reg?(x) && @rc.key?(x) && class_iv?(@rc[x])
+        [@lo, @hi]
       end
     end
 
@@ -1059,37 +1248,50 @@ module PathbEgraph
       rebuild
     end
 
-    def class_iv(c)
+    # Whether an interval is known for class C (its constant, a refined one, or its type's): @lo and @hi are it.
+    def class_iv?(c)
       c = find(c)
-      return [@cval[c], @cval[c]] if @cval.key?(c)
-      return @iv[c] if @iv.key?(c)
-
-      int_bounds(@cty[c])
+      v = @cval[c]
+      unless v.nil?
+        @lo = v
+        @hi = v
+        return true
+      end
+      @lo = @ivlo[c]
+      if @lo.nil?
+        t = @nty[c]
+        @lo = TYPE_LO[t]
+        @hi = TYPE_HI[t]
+        return !@lo.nil?
+      end
+      @hi = @ivhi[c]
+      true
     end
 
     def refine_iv(c, lo, hi)
       c = find(c)
-      bnds = int_bounds(@cty[c])
-      return unless bnds
+      t = @nty[c]
+      tlo = TYPE_LO[t]
+      return if tlo.nil?
 
-      lo = bnds[0] if lo < bnds[0]
-      hi = bnds[1] if hi > bnds[1]
+      lo = tlo if lo < tlo
+      hi = TYPE_HI[t] if hi > TYPE_HI[t]
       return if lo > hi
 
-      if @iv.key?(c)
-        lo = @iv[c][0] if @iv[c][0] > lo
-        hi = @iv[c][1] if @iv[c][1] < hi
+      old_lo = @ivlo[c]
+      unless old_lo.nil?
+        old_hi = @ivhi[c]
+        lo = old_lo if old_lo > lo
+        hi = old_hi if old_hi < hi
         return if lo > hi
-        return if @iv[c][0] == lo && @iv[c][1] == hi
-
-        @trail << [:iv_set, c, @iv[c]] if c < @scope_node_mark
-      elsif c < @scope_node_mark
-        @trail << [:iv_del, c]
+        return if old_lo == lo && old_hi == hi
       end
-      @iv[c] = [lo, hi]
+      undo(UNDO_IV, c, old_lo, old_hi) if c < @scope_node_mark
+      @ivlo[c] = lo
+      @ivhi[c] = hi
       @changed = true
       @merged_old = true if c < @scope_node_mark
-      merge_const(c, @cty[c], lo) if lo == hi && !@cval.key?(c)
+      merge_const(c, t, lo) if lo == hi && @cval[c].nil?
     end
 
     # Adds the let's value to the e-graph: a register copy shares its operand's class, a constant or a pure
@@ -1103,51 +1305,87 @@ module PathbEgraph
       if reg?(rv)
         c = operand_class(rv)
       elsif (cv = const_value(t, rv))
-        c = hashcons("const", cv[0], nil, [], cv[1])
+        c = const_class(PathbEgraph.type_id(cv[0]), cv[1])
       elsif rv.is_a?(Array) && PURE_OP.key?(head(rv)) && !NOT_CSE_OP.key?(head(rv))
         c = build_node(t, rv)
       elsif (c = build_checked(r, t, rv))
         @checked[r] = true
       end
       unless c
-        c = new_node("opaque", t, r, [])
+        c = new_node(OP_OPAQUE, PathbEgraph.type_id(t))
         @opaque[r] = true
       end
       set_rc(r, c)
       mark_nonnull(c) if always_nonnull_op?(r) || always_nonnull_op?(rv)
     end
 
+    # The class of an operand that a node can have, a register or a constant, or nil.
+    def kid_class(x)
+      return x.start_with?("%") ? operand_class(x) : nil if x.is_a?(String)
+      return nil unless x.is_a?(Array) && (x[0] == "const" || x[0] == "null")
+
+      cv = const_value(x[1], x)
+      cv && const_class(PathbEgraph.type_id(cv[0]), cv[1])
+    end
+
     def build_node(t, rv)
       args = []
       kids = []
-      rv[1..].each do |x|
-        if reg?(x) || const_operand?(x)
-          kids << operand_class(x)
-          args << KidRef.new(kids.size - 1)
+      i = 1
+      while i < rv.size
+        x = rv[i]
+        i += 1
+        k = kid_class(x)
+        if k
+          args << kids.size
+          kids << k
         elsif x.is_a?(String) || (x.is_a?(Array) && TYPE_HEADS.include?(head(x)))
           args << x
         else
           return nil
         end
       end
-      hashcons(head(rv), t, args, kids)
+      op = PathbEgraph.op_id(rv[0])
+      tid = PathbEgraph.type_id(t)
+      n = kids.size
+      a0 = args.empty? || args[0].is_a?(Integer) ? -1 : PathbEgraph.type_id(args[0])
+      if a0 >= 0 && args.size == n + 1 && n <= 3
+        args = nil
+        shape = a0 * 8 + n
+      elsif (n == 1 || n == 2) && args.size == n + 1 && args[n].is_a?(String)   # (offset P K), (index P I SIZE)
+        shape = text_id(args[n]) * 8 + 7 - n
+      else
+        shape = text_id(args.map { |a| a.is_a?(Integer) ? "#k#{a}" : sx(a) }.join(" ")) * 8 + 7
+      end
+      hashcons(op, tid, n, n > 0 ? kids[0] : 0, n > 1 ? kids[1] : 0, n > 2 ? kids : nil, a0, args, stat_id(op, tid, shape))
     end
 
+    def text_id(s) = @text_ids[s] ||= @text_ids.size
+
     # A node for a checked operation `(OP T A B)` on integer type T with register or constant operands. The site
-    # (the let's register) is part of the node's literal operands, so two checked lets never share a class by
-    # hash-consing: a trap is then never moved to, or shared with, another place. Returns nil when not applicable.
+    # (the let's register) is part of the node, so two checked lets never share a class by hash-consing: a trap is then
+    # never moved to, or shared with, another place. Returns nil when not applicable.
     def build_checked(r, t, rv)
-      return nil unless rv.is_a?(Array) && CHECKED_OPS.include?(head(rv)) && rv.size == 4 && rv[1] == t
+      return nil unless rv.is_a?(Array) && CHECKED_OP.key?(head(rv)) && rv.size == 4 && rv[1] == t
       return nil unless int_ty?(t) && t != "bool"
       return nil unless rv[2..3].all? { |x| reg?(x) || const_operand?(x) }
 
-      kids = rv[2..3].map { |x| operand_class(x) }
-      new_node(head(rv), t, [t, "site:#{r}"], kids)
+      k0 = operand_class(rv[2])
+      k1 = operand_class(rv[3])
+      tid = PathbEgraph.type_id(t)
+      c = new_node(PathbEgraph.op_id(rv[0]), tid)
+      @nkn[c] = 2
+      @nk0[c] = k0
+      @nk1[c] = k1
+      @na0[c] = tid
+      @nsite[c] = r
+      c
     end
 
     def operand_class(x)
       if reg?(x)
-        return @rc[x] if @rc.key?(x)
+        c = @rc[x]
+        return c if c
 
         c = reg_class(x)
         set_rc(x, c)
@@ -1155,7 +1393,7 @@ module PathbEgraph
       end
 
       cv = const_value(x[1], x)
-      hashcons("const", cv[0], nil, [], cv[1])
+      const_class(PathbEgraph.type_id(cv[0]), cv[1])
     end
 
     # A register from another block is a leaf. If a dominating block replaced it by a constant or by another
@@ -1166,7 +1404,7 @@ module PathbEgraph
       return operand_class(s) if reg?(s)
 
       cv = const_value(s[1], s)
-      hashcons("const", cv[0], nil, [], cv[1])
+      const_class(PathbEgraph.type_id(cv[0]), cv[1])
     end
 
     def resolve(x)
@@ -1176,7 +1414,7 @@ module PathbEgraph
 
     def leaf(reg)
       t = @types.fetch(reg) { raise Fail, "#{reg} is used but never defined" }
-      c = new_node("leaf", t, reg, [])
+      c = new_node(OP_LEAF, PathbEgraph.type_id(t))
       set_bound(c, reg)
       mark_nonnull(c) if always_nonnull_op?(reg)
       c
@@ -1218,142 +1456,183 @@ module PathbEgraph
       ["const", t, v.to_s]
     end
 
-    # Ruby hashes 0.0 and -0.0 alike, and IEEE does not: a float constant's key keeps the sign of a zero.
-    def const_key(v)
-      return v unless v.is_a?(Float)
-
-      [v, v.zero? ? (1.0 / v).negative? : v.negative?]
-    end
-
     # ---- the e-graph: classes, nodes, hash-consing, union-find ---------------------------------------------------
 
     def find(c)
-      c = @parent[c] while @parent[c] != c
+      p = @parent[c]
+      while p != c
+        c = p
+        p = @parent[c]
+      end
       c
     end
 
     def cval(k) = @cval[find(k)]
-    def cty(k) = @cty[find(k)]
+    def cty(k) = @nty[find(k)]
 
-    def new_node(op, ty, args, kids, value = nil)
-      cid = @parent.size
-      @parent << cid
-      @cty[cid] = ty
-      @members[cid] = []
-      @cval[cid] = value if op == "const"
-      @nodes << Node.new(op, ty, args, kids, cid, value)
-      @members[cid] << @nodes.size - 1
-      cid
+    # A node with no operands and no literals, and its class.
+    def new_node(op, tid)
+      c = @n
+      @n = c + 1
+      @nop[c] = op
+      @nty[c] = tid
+      @nkn[c] = 0
+      @nkids[c] = nil
+      @na0[c] = -1
+      @nargs[c] = nil
+      @noff[c] = nil
+      @nsite[c] = nil
+      @mnext[c] = -1
+      @parent[c] = c
+      @mtail[c] = c
+      @cval[c] = nil
+      @ivlo[c] = nil
+      @kbz[c] = nil
+      @nonnull[c] = false
+      @bound[c] = nil
+      @bgen[c] = -1
+      c
     end
 
-    # The class of a node, reusing an existing node with the same operator, type, operands and literals.
-    # stat: the fixed part of the key (node_stat) when the node has the op, type and literals of an existing one.
-    # The key of a node other than a constant is [stat_id, canonical kids]: one number for the op, type and literals, so
-    # that a lookup (made per node and per iteration) does not hash those strings again; a constant's is [op, type, value].
-    def hashcons(op, ty, args, kids, value = nil, stat = nil)
-      kids = kids.map { |k| find(k) }
-      if op == "const"
-        key = [op, sx(ty), const_key(value)]
-      else
-        stat ||= stat_id(op, sx(ty), args_key(args))
-        key = kids_key(stat, kids)
-      end
+    # The class of a node, reusing an existing node with the same operator, type, operands (N of them: K0, K1, and all in KIDS
+    # when more than two) and literals (A0, ARGS; STAT stands for them, the operator and the type).
+    def hashcons(op, tid, n, k0, k1, kids, a0, args, stat)
+      k0 = find(k0) if n > 0
+      k1 = find(k1) if n > 1
+      kids = kids.map { |k| find(k) } if kids
+      key = kids_key(stat, n, k0, k1, kids)
       m = @memo[key]
-      return find(@nodes[m].cls) if m
-      return nil if @cap && @nodes.size >= @cap
+      return find(m) if m
+      return nil if @cap && @n >= @cap
 
-      cid = new_node(op, ty, args, kids, value)
-      @nstat[@nodes.size - 1] = op == "const" ? key : stat
-      @trail << [:memo_del, key]
-      @memo[key] = @nodes.size - 1
+      c = new_node(op, tid)
+      @nkn[c] = n
+      @nk0[c] = k0
+      @nk1[c] = k1
+      @nkids[c] = kids
+      @na0[c] = a0
+      @nargs[c] = args
+      @noff[c] = literal_int(args[1]) if op == OP_OFFSET && n == 1 && args && args.size == 2
+      @nstat[c] = stat
+      undo(UNDO_MEMO_KEY, key, nil, nil)
+      @memo[key] = c
       @changed = true
-      cid
+      c
     end
 
-    def args_key(args) = args.map { |a| a.is_a?(KidRef) ? "#k#{a.i}" : sx(a) }.join(" ")
+    # The class of the constant V of type TID. (Ruby hashes 0.0 and -0.0 alike, and IEEE does not: a float's key has its sign.)
+    def const_class(tid, v)
+      ids = (@const_ids[tid] ||= {})
+      k = v.is_a?(Float) ? [v, v.zero? ? (1.0 / v).negative? : v.negative?] : v
+      stat = ids[k]
+      unless stat
+        stat = @nstats
+        @nstats += 1
+        ids[k] = stat
+      end
+      key = kids_key(stat, 0, 0, 0, nil)
+      m = @memo[key]
+      return find(m) if m
+      return nil if @cap && @n >= @cap
 
-    def const_class(t, v) = hashcons("const", t, nil, [], v)
+      c = new_node(OP_CONST, tid)
+      @cval[c] = v
+      @nstat[c] = stat
+      undo(UNDO_MEMO_KEY, key, nil, nil)
+      @memo[key] = c
+      @changed = true
+      c
+    end
 
     def add_equal(c, other) = (merge(c, other) if other)
 
-    def merge_const(c, t, v) = add_equal(c, const_class(t, v))
+    def merge_const(c, tid, v) = add_equal(c, const_class(tid, v))
 
-    def forward(c, x, t)
-      merge(c, x) if sx(cty(x)) == sx(t)
+    def forward(c, x, tid)
+      merge(c, x) if cty(x) == tid
     end
 
+    # Class B's own columns stay as they are: they are read again only when the merge is undone.
     def merge(a, b)
       a = find(a)
       b = find(b)
       return false if a == b
-      raise Fail, "classes of types #{sx(@cty[a])} and #{sx(@cty[b])} merged" unless sx(@cty[a]) == sx(@cty[b])
+      unless @nty[a] == @nty[b]
+        raise Fail, "classes of types #{sx(TYPE_FORM[@nty[a]])} and #{sx(TYPE_FORM[@nty[b]])} merged"
+      end
 
       a, b = b, a if b < a
-      @trail << [:parent, b, @parent[b]] if b < @scope_node_mark
+      old_a = a < @scope_node_mark
+      undo(UNDO_PARENT, b, b, nil) if b < @scope_node_mark
       @parent[b] = a
-      @trail << [:members_len, a, @members[a].size] if a < @scope_node_mark
-      b_members = @members.delete(b)
-      @trail << [:members_set, b, b_members] if b < @scope_node_mark
-      b_members.each { |nid| @members[a] << nid }
-      if @cval.key?(b)
-        if @cval.key?(a) && @cval[a] != @cval[b]
+      tail = @mtail[a]
+      undo(UNDO_MEMBERS, a, tail, nil) if old_a
+      @mnext[tail] = b
+      @mtail[a] = @mtail[b]
+      vb = @cval[b]
+      unless vb.nil?
+        va = @cval[a]
+        if va.nil?
+          undo(UNDO_CVAL, a, nil, nil) if old_a
+        elsif va != vb
           raise Contradiction if @in_contextual_scope
-          raise Fail, "constants #{@cval[a]} and #{@cval[b]} merged"
+          raise Fail, "constants #{va} and #{vb} merged"
         end
-
-        @trail << [:cval_del, a] if a < @scope_node_mark && !@cval.key?(a)
-        @cval[a] = @cval[b]
+        @cval[a] = vb
       end
-      if @bound.key?(b)
-        b_bound = @bound.delete(b)
-        @trail << [:bound_set, b, b_bound] if b < @scope_node_mark
-        unless @bound.key?(a)
-          @trail << [:bound_del, a] if a < @scope_node_mark
-          @bound[a] = b_bound
-        end
+      if @bound[b] && !@bound[a]
+        undo(UNDO_BOUND, a, nil, nil) if old_a
+        @bound[a] = @bound[b]
       end
-      if @iv.key?(a) && @iv.key?(b)
-        biv = @iv.delete(b)
-        @trail << [:iv_set, b, biv] if b < @scope_node_mark
-        lo = @iv[a][0] > biv[0] ? @iv[a][0] : biv[0]
-        hi = @iv[a][1] < biv[1] ? @iv[a][1] : biv[1]
-        if lo <= hi
-          @trail << [:iv_set, a, @iv[a]] if a < @scope_node_mark
-          @iv[a] = [lo, hi]
-        end
-      elsif @iv.key?(b)
-        biv = @iv.delete(b)
-        @trail << [:iv_set, b, biv] if b < @scope_node_mark
-        @trail << [:iv_del, a] if a < @scope_node_mark
-        @iv[a] = biv
-      end
-      if @kb.key?(a) && @kb.key?(b)
-        bkb = @kb.delete(b)
-        @trail << [:kb_set, b, bkb] if b < @scope_node_mark
-        z = @kb[a][0] | bkb[0]
-        o = @kb[a][1] | bkb[1]
-        if (z & o) != 0
-          raise Contradiction if @in_contextual_scope
+      lb = @ivlo[b]
+      unless lb.nil?
+        hb = @ivhi[b]
+        la = @ivlo[a]
+        if la.nil?
+          undo(UNDO_IV, a, nil, nil) if old_a
+          @ivlo[a] = lb
+          @ivhi[a] = hb
         else
-          @trail << [:kb_set, a, @kb[a]] if a < @scope_node_mark
-          @kb[a] = [z, o]
+          ha = @ivhi[a]
+          lo = la > lb ? la : lb
+          hi = ha < hb ? ha : hb
+          if lo <= hi
+            undo(UNDO_IV, a, la, ha) if old_a
+            @ivlo[a] = lo
+            @ivhi[a] = hi
+          end
         end
-      elsif @kb.key?(b)
-        bkb = @kb.delete(b)
-        @trail << [:kb_set, b, bkb] if b < @scope_node_mark
-        @trail << [:kb_del, a] if a < @scope_node_mark
-        @kb[a] = bkb
+      end
+      zb = @kbz[b]
+      unless zb.nil?
+        za = @kbz[a]
+        if za.nil?
+          undo(UNDO_KB, a, nil, nil) if old_a
+          @kbz[a] = zb
+          @kbo[a] = @kbo[b]
+        else
+          oa = @kbo[a]
+          z = za | zb
+          o = oa | @kbo[b]
+          if (z & o) != 0
+            raise Contradiction if @in_contextual_scope
+          else
+            undo(UNDO_KB, a, za, oa) if old_a
+            @kbz[a] = z
+            @kbo[a] = o
+          end
+        end
       end
       if @nonnull[b]
-        @nonnull.delete(b)
-        @trail << [:nonnull_set, b] if b < @scope_node_mark
-        if @cval.key?(a) && @cval[a] == 0
+        @nonnull[b] = false   # (pointer_null_step may still read it)
+        undo(UNDO_NONNULL, b, true, nil) if b < @scope_node_mark
+        if @cval[a] == 0
           raise Contradiction if @in_contextual_scope
         elsif !@nonnull[a]
-          @trail << [:nonnull_del, a] if a < @scope_node_mark
+          undo(UNDO_NONNULL, a, false, nil) if old_a
           @nonnull[a] = true
         end
-      elsif @nonnull[a] && @cval.key?(b) && @cval[b] == 0
+      elsif @nonnull[a] && vb == 0
         raise Contradiction if @in_contextual_scope
       end
       @stats[:merges] += 1
@@ -1363,28 +1642,25 @@ module PathbEgraph
     end
 
     # Congruence closure: nodes with equal operators and canonical operands are merged, until nothing changes.
+    # (A checked node with a site is like no other.)
     def rebuild
-      if !@merged_old || @nodes.size > 512
+      if !@merged_old || @n > 512
         loop do
           progressed = false
           nid = @scope_node_mark
-          n = @nodes.size
+          n = @n
           while nid < n
-            nd = @nodes[nid]
-            nid += 1
-            next if nd.op == "leaf" || nd.op == "opaque"
-
-            key = node_key(nd, nid - 1)
-            m = @memo[key]
-            if m
-              other_cls = @nodes[m].cls
-              if find(nd.cls) != find(other_cls)
-                progressed = true if merge(nd.cls, other_cls)
+            if @nop[nid] > OP_OPAQUE && !@nsite[nid]
+              key = node_key(nid)
+              m = @memo[key]
+              if m
+                progressed = true if m != nid && merge(nid, m)
+              else
+                undo(UNDO_MEMO_KEY, key, nil, nil)
+                @memo[key] = nid
               end
-            else
-              @trail << [:memo_del, key]
-              @memo[key] = nid - 1
             end
+            nid += 1
           end
           break unless progressed
         end
@@ -1394,64 +1670,69 @@ module PathbEgraph
       loop do
         memo = {}
         progressed = false
-        @nodes.each_index do |nid|
-          nd = @nodes[nid]
-          next if nd.op == "leaf" || nd.op == "opaque"
-
-          key = node_key(nd, nid)
-          m = memo[key]
-          if m
-            progressed = true if merge(nd.cls, @nodes[m].cls)
-          else
-            memo[key] = nid
+        nid = 0
+        n = @n
+        while nid < n
+          if @nop[nid] > OP_OPAQUE && !@nsite[nid]
+            key = node_key(nid)
+            m = memo[key]
+            if m
+              progressed = true if merge(nid, m)
+            else
+              memo[key] = nid
+            end
           end
+          nid += 1
         end
-        @trail << [:memo_ref, @memo]
+        undo(UNDO_MEMO, @memo, nil, nil)
         @memo = memo
         break unless progressed
       end
     end
 
-    # (the node's op, type and literals do not change: that part is made once per node, in @nstat)
-    def node_stat(nd, nid)
-      @nstat[nid] ||= nd.op == "const" ? [nd.op, sx(nd.ty), const_key(nd.value)] : stat_id(nd.op, sx(nd.ty), args_key(nd.args))
+    # A number for a node's operator, type and literals (SHAPE, see build_node; under 2**50 an exact integer in any Ruby)
+    def stat_id(op, tid, shape)
+      k = tid < 65_536 && shape < 16_777_216 ? (shape * 65_536 + tid) * 256 + op : [op, tid, shape]
+      s = @stat_ids[k]
+      return s if s
+
+      @stat_ids[k] = @nstats
+      @nstats += 1
+      @nstats - 1
     end
 
-    def stat_id(op, tk, akey)
-      s = [op, tk, akey]
-      @stat_ids[s] ||= @stat_ids.size
+    # The key of a node with canonical operands: for up to two and small numbers (most nodes) one integer.
+    def kids_key(s, n, k0, k1, kids)
+      return [s, kids] if n > 2
+
+      k0 = 0 if n == 0
+      k1 = 0 if n < 2
+      return ((s * 4 + n) * 65_536 + k0) * 65_536 + k1 if s < 65_536 && k0 < 65_536 && k1 < 65_536
+
+      [s, n, k0, k1]
     end
 
-    # [stat_id, kids], or, for up to two kids and small numbers (most nodes), one integer that holds the same: an integer
-    # key hashes faster than an array (under 2**50, an exact integer in any Ruby).
-    def kids_key(s, kids)
-      n = kids.size
-      if n <= 2 && s < 65_536
-        a = n > 0 ? kids[0] : 0
-        b = n > 1 ? kids[1] : 0
-        return ((s * 4 + n) * 65_536 + a) * 65_536 + b if a < 65_536 && b < 65_536
-      end
-      [s, kids]
-    end
+    def node_key(nid)
+      n = @nkn[nid]
+      return [@nstat[nid], @nkids[nid].map { |k| find(k) }] if n > 2
 
-    def node_key(nd, nid)
-      s = node_stat(nd, nid)
-      nd.op == "const" ? s : kids_key(s, nd.kids.map { |k| find(k) })
+      kids_key(@nstat[nid], n, n > 0 ? find(@nk0[nid]) : 0, n > 1 ? find(@nk1[nid]) : 0, nil)
     end
 
     # ---- equality saturation -----------------------------------------------------------------------------------
 
     def saturate
-      input = @nodes.size
+      input = @n
       @cap = input + @max_nodes
       iters = 0
       status = :saturated
       loop do
         @changed = false
-        nid = @merged_old && @nodes.size <= 512 ? 0 : @scope_node_mark
-        n_nodes = @nodes.size
+        nid = @merged_old && @n <= 512 ? 0 : @scope_node_mark
+        n_nodes = @n
         while nid < n_nodes
-          apply_rules(nid)
+          op = @nop[nid]
+          apply_rules(nid, op) if op > OP_CONST && op <= OP_LAST_RULE
           nid += 1
         end
         rebuild
@@ -1462,7 +1743,7 @@ module PathbEgraph
           status = :cut_iters
           break
         end
-        if @nodes.size >= @cap
+        if @n >= @cap
           status = :cut_nodes
           break
         end
@@ -1470,314 +1751,293 @@ module PathbEgraph
       @stats[status] += 1
       @stats[:iterations] += iters
       @stats[:enodes_input] += input
-      @stats[:enodes_added] += @nodes.size - input
+      @stats[:enodes_added] += @n - input
     end
 
-    def apply_rules(nid)
-      nd = @nodes[nid]
-      return if NO_RULES_OP.key?(nd.op)
+    # NID: a node whose operator has rules (OP_IDS: up to OP_LAST_RULE). K0 and K1 are its operands' classes as they were before
+    # the first of them, 0 where it has none.
+    def apply_rules(nid, op)
+      c = find(nid)
+      checked = op >= OP_CDIV && op <= OP_WSHL
+      return if !checked && !@cval[c].nil?
 
-      c = find(nd.cls)
-      return if @cval.key?(c) && !CHECKED_OP.key?(nd.op)
+      n = @nkn[nid]
+      return if n == 0 || n > 2
 
-      kids = nd.kids.map { |k| find(k) }
-      v = fold_value(nd, kids)
-      unless v.nil?
-        merge_const(c, nd.ty, v)
-        return unless CHECKED_OP.key?(nd.op)
+      k0 = find(@nk0[nid])
+      k1 = n > 1 ? find(@nk1[nid]) : 0
+      t = @nty[nid]
+      if !@cval[k0].nil? && (n == 1 || !@cval[k1].nil?)
+        v = fold_value(op, t, @na0[nid], n, k0, k1)
+        unless v.nil?
+          merge_const(c, t, v)
+          return unless checked
+        end
       end
-      if COMMUTATIVE_OP.key?(nd.op) && kids.size == 2 && kids[0] != kids[1]
-        add_equal(c, hashcons(nd.op, nd.ty, nd.args, kids.reverse, nil, node_stat(nd, nid)))
+      if op <= OP_NE && n == 2 && k0 != k1
+        add_equal(c, hashcons(op, t, 2, k1, k0, nil, @na0[nid], @nargs[nid], @nstat[nid]))
       end
-      identities(nd, c, kids)
-      checked_identities(nd, c, kids) if CHECKED_OP.key?(nd.op)
-      reassoc(nd, c, kids)
-      multiply_to_shift(nd, c, kids) if nd.op == "wmul"
-      offset_algebra(nd, c, kids) if nd.op == "offset"
-      interval_step(nid, nd, c, kids)
-      kb_step(nd, c, kids)
-      pointer_null_step(nd, c, kids)
+      if op == OP_OFFSET
+        offset_algebra(nid, c, t, k0) if n == 1
+        return
+      end
+      return if op >= OP_FADD   # (the float operators are only folded)
+
+      a0 = @na0[nid]
+      same = a0 == t && TYPE_INT[t]   # an integer operation on operands of its own type
+      identities(op, c, t, a0, same, k0, k1, n)
+      if checked
+        checked_identities(op, c, t, k0, k1) if same && t != TYPE_BOOL
+      elsif n == 2 && same
+        if op == OP_WADD || op == OP_WSUB then reassoc(op, c, t, k0, k1)
+        elsif op == OP_WMUL then multiply_to_shift(c, t, k0, k1)
+        end
+      end
+      interval_step(nid, op, c, t, a0, same, k0, k1) if n == 2
+      kb_step(op, c, t, a0, same, k0, k1, n)
+      pointer_null_step(op, c, t, a0, k0, k1) if n == 2 && (op == OP_EQ || op == OP_NE)
     end
 
-    def offset_algebra(nd, c, kids)
-      return unless kids.size == 1 && nd.args.size == 2
-
-      k2 = literal_int(nd.args[1].to_s)
+    def offset_algebra(nid, c, t, base)
+      k2 = @noff[nid]
       return unless k2
 
       if k2 == 0
-        forward(c, kids[0], nd.ty)
+        forward(c, base, t)
         return
       end
-      @members[kids[0]].dup.each do |mid|
-        m = @nodes[mid]
-        next unless m.op == "offset" && m.kids.size == 1 && m.args.size == 2
-
-        k1 = literal_int(m.args[1].to_s)
-        next unless k1
-
-        sum = k1 + k2
-        base = find(m.kids[0])
-        if sum == 0
-          forward(c, base, nd.ty)
-        else
-          add_equal(c, hashcons("offset", nd.ty, [KidRef.new(0), sum.to_s], [base]))
-        end
-      end
-    end
-
-    def pointer_null_step(nd, c, kids)
-      return unless (nd.op == "eq" || nd.op == "ne") && nd.ty == "bool" && kids.size == 2 && ptr_ty?(nd.args[0])
-
-      if (@nonnull[kids[0]] && cval(kids[1]) == 0) || (@nonnull[kids[1]] && cval(kids[0]) == 0)
-        merge_const(c, "bool", nd.op == "eq" ? 0 : 1)
-      end
-    end
-
-    def int_mask(ty)
-      return nil unless int_ty?(ty)
-
-      w, = INT_TYPES[ty]
-      return nil if w > 32
-
-      (1 << w) - 1
-    end
-
-    def class_kb(c)
-      c = find(c)
-      ty = @cty[c]
-      mask = int_mask(ty)
-      return nil unless mask
-
-      if @cval.key?(c)
-        v = @cval[c] & mask
-        return [mask ^ v, v]
-      end
-      pair = @kb[c]
-      z = pair ? pair[0] : 0
-      o = pair ? pair[1] : 0
-      if @iv.key?(c)
-        iv = @iv[c]
-        w, signed = INT_TYPES[ty]
-        if iv[0] >= 0
-          z |= (1 << (w - 1)) if signed
-          if iv[1] >= 0
-            # Any bit strictly above iv[1] is known 0 when 0 <= x <= iv[1].
-            top = 0
-            tmp = iv[1]
-            while tmp > 0
-              top = (top << 1) | 1
-              tmp >>= 1
-            end
-            z |= (mask ^ top)
+      last = @mtail[base]
+      m = base
+      loop do
+        k1 = @noff[m]
+        if k1
+          sum = k1 + k2
+          b = find(@nk0[m])
+          if sum == 0
+            forward(c, b, t)
+          else
+            text = sum.to_s
+            add_equal(c, hashcons(OP_OFFSET, t, 1, b, 0, nil, -1, [0, text], stat_id(OP_OFFSET, t, text_id(text) * 8 + 6)))
           end
         end
+        break if m == last
+
+        m = @mnext[m]
       end
-      [z & mask, o & mask]
+    end
+
+    def pointer_null_step(op, c, t, a0, k0, k1)
+      return unless t == TYPE_BOOL && a0 >= 0 && TYPE_PTR[a0]
+
+      if (@nonnull[k0] && cval(k1) == 0) || (@nonnull[k1] && cval(k0) == 0)
+        merge_const(c, TYPE_BOOL, op == OP_EQ ? 0 : 1)
+      end
+    end
+
+    # Whether the known bits of class C are tracked (its type is an integer of at most 32 bits): @zeros and @ones are them.
+    def class_kb?(c)
+      c = find(c)
+      t = @nty[c]
+      mask = TYPE_MASK[t]
+      return false if mask.nil?
+
+      v = @cval[c]
+      unless v.nil?
+        @ones = v & mask
+        @zeros = mask ^ @ones
+        return true
+      end
+      z = @kbz[c]
+      if z.nil?
+        z = 0
+        o = 0
+      else
+        o = @kbo[c]
+      end
+      lo = @ivlo[c]
+      if !lo.nil? && lo >= 0
+        z |= 1 << (TYPE_WIDTH[t] - 1) if TYPE_SIGNED[t]
+        # Any bit strictly above the upper bound is known 0.
+        top = 0
+        tmp = @ivhi[c]
+        while tmp > 0
+          top = (top << 1) | 1
+          tmp >>= 1
+        end
+        z |= mask ^ top
+      end
+      @zeros = z & mask
+      @ones = o & mask
+      true
     end
 
     def refine_kb(c, z, o)
       c = find(c)
-      mask = int_mask(@cty[c])
-      return unless mask
+      t = @nty[c]
+      mask = TYPE_MASK[t]
+      return if mask.nil?
 
       z &= mask
       o &= mask
       return if z == 0 && o == 0
 
-      if @kb.key?(c)
-        z |= @kb[c][0]
-        o |= @kb[c][1]
-        if (z & o) != 0
-          raise Contradiction if @in_contextual_scope
-
-          return
-        end
-        return if @kb[c][0] == z && @kb[c][1] == o
-
-        @trail << [:kb_set, c, @kb[c]] if c < @scope_node_mark
-      else
-        if (z & o) != 0
-          raise Contradiction if @in_contextual_scope
-
-          return
-        end
-        @trail << [:kb_del, c] if c < @scope_node_mark
+      old_z = @kbz[c]
+      old_o = nil
+      unless old_z.nil?
+        old_o = @kbo[c]
+        z |= old_z
+        o |= old_o
       end
-      @kb[c] = [z, o]
+      if (z & o) != 0
+        raise Contradiction if @in_contextual_scope
+
+        return
+      end
+      return if old_z == z && old_o == o
+
+      undo(UNDO_KB, c, old_z, old_o) if c < @scope_node_mark
+      @kbz[c] = z
+      @kbo[c] = o
       @changed = true
-      merge_const(c, @cty[c], canon(o, @cty[c])) if (z | o) == mask && !@cval.key?(c)
+      merge_const(c, t, PathbEgraph.wrap(o, t)) if (z | o) == mask && @cval[c].nil?
     end
 
-    def kb_step(nd, c, kids)
-      t = nd.ty
-      case nd.op
-      when "and", "or", "xor"
-        return unless kids.size == 2 && int_ty?(t) && nd.args[0] == t && cty(kids[0]) == t && cty(kids[1]) == t
+    def kb_step(op, c, t, a0, same, k0, k1, n)
+      if op == OP_AND || op == OP_OR || op == OP_XOR
+        return unless n == 2 && same && cty(k0) == t && cty(k1) == t
+        return unless class_kb?(k0)
 
-        k0 = class_kb(kids[0])
-        k1 = class_kb(kids[1])
-        return unless k0 && k1
+        z0 = @zeros
+        o0 = @ones
+        return unless class_kb?(k1)
 
-        z0, o0 = k0
-        z1, o1 = k1
-        case nd.op
-        when "and" then refine_kb(c, z0 | z1, o0 & o1)
-        when "or" then refine_kb(c, z0 & z1, o0 | o1)
-        when "xor" then refine_kb(c, (z0 & z1) | (o0 & o1), (z0 & o1) | (o0 & z1))
+        z1 = @zeros
+        o1 = @ones
+        if op == OP_AND then refine_kb(c, z0 | z1, o0 & o1)
+        elsif op == OP_OR then refine_kb(c, z0 & z1, o0 | o1)
+        else refine_kb(c, (z0 & z1) | (o0 & o1), (z0 & o1) | (o0 & z1))
         end
-      when "not"
-        return unless kids.size == 1 && int_ty?(t) && nd.args[0] == t && cty(kids[0]) == t
+      elsif op == OP_NOT
+        return unless n == 1 && same && cty(k0) == t
 
-        k0 = class_kb(kids[0])
-        refine_kb(c, k0[1], k0[0]) if k0
-      when "eq", "ne"
-        ot = nd.args[0]
-        return unless kids.size == 2 && t == "bool" && int_ty?(ot) && cty(kids[0]) == ot && cty(kids[1]) == ot
+        refine_kb(c, @ones, @zeros) if class_kb?(k0)
+      elsif op == OP_EQ || op == OP_NE
+        return unless n == 2 && t == TYPE_BOOL && a0 >= 0 && TYPE_INT[a0] && cty(k0) == a0 && cty(k1) == a0
+        return unless class_kb?(k0)
 
-        k0 = class_kb(kids[0])
-        k1 = class_kb(kids[1])
-        return unless k0 && k1
+        z0 = @zeros
+        o0 = @ones
+        return unless class_kb?(k1)
 
-        if ((k0[0] & k1[1]) | (k0[1] & k1[0])) != 0
-          merge_const(c, "bool", nd.op == "eq" ? 0 : 1)
-        end
+        merge_const(c, TYPE_BOOL, op == OP_EQ ? 0 : 1) if ((z0 & @ones) | (o0 & @zeros)) != 0
       end
     end
 
-    def interval_step(nid, nd, c, kids)
-      t = nd.ty
-      if CHECKED_OPS.include?(nd.op) && kids.size == 2 && int_ty?(t) && cty(kids[1]) == t
-        iv1 = class_iv(kids[1])
-        if iv1
-          w, signed = INT_TYPES[t]
-          safe = if nd.op == "cshl" || nd.op == "cshr"
-                   iv1[0] >= 0 && iv1[1] < w
-                 elsif nd.op == "cdiv" || nd.op == "crem"
-                   iv1[0] > 0 || (signed && iv1[1] < -1)
-                 else
-                   false
-                 end
-          if safe && nid >= @scope_node_mark
-            site = nd.args.find { |a| a.is_a?(String) && a.start_with?("site:") }
-            @safe_checked[site[5..]] = true if site
-          end
-        end
-        if nd.op == "cshr" && cty(kids[0]) == t && (iv0 = class_iv(kids[0])) && iv1 && iv0[0] >= 0 && iv1[0] >= 0 && iv1[1] < INT_TYPES[t][0]
-          refine_iv(c, iv0[0] >> iv1[1], iv0[1] >> iv1[0])
+    def interval_step(nid, op, c, t, a0, same, k0, k1)
+      if op >= OP_CDIV && op <= OP_WSHL
+        return unless TYPE_INT[t] && cty(k1) == t && class_iv?(k1)
+
+        l1 = @lo
+        h1 = @hi
+        safe = if op == OP_CSHL || op == OP_CSHR then l1 >= 0 && h1 < TYPE_WIDTH[t]
+               elsif op == OP_CDIV || op == OP_CREM then l1 > 0 || (TYPE_SIGNED[t] && h1 < -1)
+               else false
+               end
+        @safe_checked[@nsite[nid]] = true if safe && nid >= @scope_node_mark && @nsite[nid]
+        if op == OP_CSHR && cty(k0) == t && class_iv?(k0) && @lo >= 0 && l1 >= 0 && h1 < TYPE_WIDTH[t]
+          refine_iv(c, @lo >> h1, @hi >> l1)
         end
         return
       end
 
-      return unless kids.size == 2
+      if op == OP_WADD || op == OP_WSUB
+        return unless same && !TYPE_LO[t].nil? && cty(k0) == t && cty(k1) == t && class_iv?(k0)
 
-      case nd.op
-      when "wadd", "wsub"
-        return unless int_ty?(t) && nd.args[0] == t && cty(kids[0]) == t && cty(kids[1]) == t
+        l0 = @lo
+        h0 = @hi
+        return unless class_iv?(k1)
 
-        iv0 = class_iv(kids[0])
-        iv1 = class_iv(kids[1])
-        return unless iv0 && iv1
+        lo = op == OP_WADD ? l0 + @lo : l0 - @hi
+        hi = op == OP_WADD ? h0 + @hi : h0 - @lo
+        refine_iv(c, lo, hi) if lo >= TYPE_LO[t] && hi <= TYPE_HI[t]
+      elsif op == OP_AND
+        return unless same && cty(k0) == t && cty(k1) == t
 
-        bnds = int_bounds(t)
-        return unless bnds
-
-        lo = nd.op == "wadd" ? iv0[0] + iv1[0] : iv0[0] - iv1[1]
-        hi = nd.op == "wadd" ? iv0[1] + iv1[1] : iv0[1] - iv1[0]
-        refine_iv(c, lo, hi) if lo >= bnds[0] && hi <= bnds[1]
-      when "and"
-        return unless int_ty?(t) && nd.args[0] == t && cty(kids[0]) == t && cty(kids[1]) == t
-
-        iv0 = class_iv(kids[0])
-        iv1 = class_iv(kids[1])
-        if iv0 && iv1 && iv0[0] >= 0 && iv1[0] >= 0
-          refine_iv(c, 0, iv0[1] < iv1[1] ? iv0[1] : iv1[1])
-        elsif (c0 = cval(kids[0])) && c0 >= 0
+        h0 = nil
+        h0 = @hi if class_iv?(k0) && @lo >= 0
+        if h0 && class_iv?(k1) && @lo >= 0
+          refine_iv(c, 0, h0 < @hi ? h0 : @hi)
+        elsif (c0 = cval(k0)) && c0 >= 0
           refine_iv(c, 0, c0)
-        elsif (c1 = cval(kids[1])) && c1 >= 0
+        elsif (c1 = cval(k1)) && c1 >= 0
           refine_iv(c, 0, c1)
         end
-      when "lt.s", "le.s", "lt.u", "le.u"
-        ot = nd.args[0]
-        return unless t == "bool" && int_ty?(ot) && cty(kids[0]) == ot && cty(kids[1]) == ot
-        return unless (nd.op == "lt.s" || nd.op == "le.s") == INT_TYPES[ot][1]
+      elsif op >= OP_LT_S && op <= OP_LE_U
+        return unless t == TYPE_BOOL && a0 >= 0 && TYPE_INT[a0] && cty(k0) == a0 && cty(k1) == a0
+        return unless (op == OP_LT_S || op == OP_LE_S) == TYPE_SIGNED[a0] && class_iv?(k0)
 
-        iv0 = class_iv(kids[0])
-        iv1 = class_iv(kids[1])
-        return unless iv0 && iv1
+        l0 = @lo
+        h0 = @hi
+        return unless class_iv?(k1)
 
-        if nd.op == "lt.s" || nd.op == "lt.u"
-          merge_const(c, "bool", 1) if iv0[1] < iv1[0]
-          merge_const(c, "bool", 0) if iv0[0] >= iv1[1]
+        l1 = @lo
+        h1 = @hi
+        if op == OP_LT_S || op == OP_LT_U
+          merge_const(c, TYPE_BOOL, 1) if h0 < l1
+          merge_const(c, TYPE_BOOL, 0) if l0 >= h1
         else
-          merge_const(c, "bool", 1) if iv0[1] <= iv1[0]
-          merge_const(c, "bool", 0) if iv0[0] > iv1[1]
+          merge_const(c, TYPE_BOOL, 1) if h0 <= l1
+          merge_const(c, TYPE_BOOL, 0) if l0 > h1
         end
-      when "eq", "ne"
-        ot = nd.args[0]
-        return unless t == "bool" && int_ty?(ot) && cty(kids[0]) == ot && cty(kids[1]) == ot
+      elsif op == OP_EQ || op == OP_NE
+        return unless t == TYPE_BOOL && a0 >= 0 && TYPE_INT[a0] && cty(k0) == a0 && cty(k1) == a0 && class_iv?(k0)
 
-        iv0 = class_iv(kids[0])
-        iv1 = class_iv(kids[1])
-        return unless iv0 && iv1
+        l0 = @lo
+        h0 = @hi
+        return unless class_iv?(k1)
 
-        if iv0[1] < iv1[0] || iv1[1] < iv0[0]
-          merge_const(c, "bool", nd.op == "eq" ? 0 : 1)
-        end
+        merge_const(c, TYPE_BOOL, op == OP_EQ ? 0 : 1) if h0 < @lo || @hi < l0
       end
     end
 
-    # The value of a node whose operands are all constants, with the interpreter's semantics (canon wraps to the
-    # type); nil when it is not folded. Compares fold only when the signedness matches the operator.
-    def fold_value(nd, kids)
-      vals = kids.map { |k| cval(k) }
-      return nil if vals.empty? || vals.any?(&:nil?)
-      return fold_checked(nd, vals) if CHECKED_OPS.include?(nd.op)
-      return fold_float(nd, vals, kids) if FLOAT_OPS.include?(nd.op) || (%w[eq ne].include?(nd.op) && float_type?(nd.args[0]))
+    # The value of a node whose operands (K0, and K1 when it has two) are all constants, with the interpreter's semantics (wrap
+    # wraps to the type); nil when it is not folded. Compares fold only when the signedness matches the operator.
+    def fold_value(op, t, a0, n, k0, k1)
+      a = @cval[k0]
+      b = n > 1 ? @cval[k1] : nil
+      if op >= OP_CDIV && op <= OP_WSHL
+        return n == 2 && TYPE_INT[t] && t != TYPE_BOOL && a0 == t ? fold_checked(op, t, a, b) : nil
+      end
+      if (op >= OP_FADD && op <= OP_LE_F) || ((op == OP_EQ || op == OP_NE) && a0 >= 0 && TYPE_FLOAT[a0])
+        return fold_float(op, t, a0, n, a, b, k0)
+      end
 
-      t = nd.ty
-      case nd.op
-      when "wadd", "wsub", "wmul", "and", "or", "xor"
-        return nil unless vals.size == 2 && int_ty?(t) && nd.args[0] == t
+      if op == OP_WADD || op == OP_WSUB || op == OP_WMUL || op == OP_AND || op == OP_OR || op == OP_XOR
+        return nil unless n == 2 && TYPE_INT[t] && a0 == t
 
-        a, b = vals
-        canon(
-          case nd.op
-          when "wadd" then a + b
-          when "wsub" then a - b
-          when "wmul" then a * b
-          when "and" then a & b
-          when "or" then a | b
-          else a ^ b
-          end,
-          t
-        )
-      when "wneg"
-        return nil unless vals.size == 1 && int_ty?(t) && nd.args[0] == t
+        PathbEgraph.wrap(if op == OP_WADD then a + b
+                         elsif op == OP_WSUB then a - b
+                         elsif op == OP_WMUL then a * b
+                         elsif op == OP_AND then a & b
+                         elsif op == OP_OR then a | b
+                         else a ^ b
+                         end, t)
+      elsif op == OP_WNEG
+        n == 1 && TYPE_INT[t] && a0 == t ? PathbEgraph.wrap(-a, t) : nil
+      elsif op == OP_NOT
+        return nil unless n == 1 && TYPE_INT[t] && a0 == t
 
-        canon(-vals[0], t)
-      when "not"
-        return nil unless vals.size == 1 && int_ty?(t) && nd.args[0] == t
+        PathbEgraph.wrap(t == TYPE_BOOL ? (a == 0 ? 1 : 0) : ~a, t)
+      elsif op == OP_ICONV
+        n == 1 && TYPE_INT[t] && a0 == t && TYPE_INT[@nty[k0]] ? PathbEgraph.wrap(a, t) : nil
+      elsif op == OP_EQ || op == OP_NE || (op >= OP_LT_S && op <= OP_LE_U)
+        return nil unless n == 2 && t == TYPE_BOOL && a0 >= 0 && TYPE_INT[a0]
 
-        canon(t == "bool" ? (vals[0].zero? ? 1 : 0) : ~vals[0], t)
-      when "iconv"
-        return nil unless vals.size == 1 && int_ty?(t) && nd.args[0] == t && int_ty?(cty(kids[0]))
-
-        canon(vals[0], t)
-      when "lt.s", "le.s", "lt.u", "le.u", "eq", "ne"
-        ot = nd.args[0]
-        return nil unless vals.size == 2 && t == "bool" && int_ty?(ot)
-
-        signed = INT_TYPES[ot][1]
-        return nil if signed && nd.op.end_with?(".u")
-        return nil if !signed && nd.op.end_with?(".s")
-
-        a, b = vals
-        res = case nd.op
-              when "lt.s", "lt.u" then a < b
-              when "le.s", "le.u" then a <= b
-              when "eq" then a == b
-              else a != b
+        res = if op == OP_EQ then a == b
+              elsif op == OP_NE then a != b
+              elsif (op == OP_LT_S || op == OP_LE_S) != TYPE_SIGNED[a0] then return nil
+              elsif op == OP_LT_S || op == OP_LT_U then a < b
+              else a <= b
               end
         res ? 1 : 0
       end
@@ -1787,164 +2047,159 @@ module PathbEgraph
     # cdiv and crem: the divisor is nonzero and, for a signed type, not -1 (INT_MIN / -1 traps); the value is the
     # interpreter's: truncation toward zero, crem with the sign of the dividend (a - q*b). cshl and cshr: the count
     # is in [0, bit width); cshl wraps to the type, cshr is arithmetic for signed and logical for unsigned types.
-    def fold_checked(nd, vals)
-      t = nd.ty
-      return nil unless vals.size == 2 && int_ty?(t) && t != "bool" && nd.args[0] == t
-
-      a, b = vals
-      w, signed = INT_TYPES[t]
-      case nd.op
-      when "cshl", "cshr", "wshl"
-        return nil unless b >= 0 && b < w
-
-        canon(nd.op == "cshr" ? a >> b : a << b, t)
-      when "cdiv", "crem"
-        return nil if b.zero? || (signed && b == -1)
+    def fold_checked(op, t, a, b)
+      if op == OP_CDIV || op == OP_CREM
+        return nil if b == 0 || (TYPE_SIGNED[t] && b == -1)
 
         q = a.abs / b.abs
         q = -q if a.negative? ^ b.negative?
-        canon(nd.op == "cdiv" ? q : a - q * b, t)
+        return PathbEgraph.wrap(op == OP_CDIV ? q : a - q * b, t)
       end
+      return nil unless b >= 0 && b < TYPE_WIDTH[t]
+
+      PathbEgraph.wrap(op == OP_CSHR ? a >> b : a << b, t)
     end
 
     # Float operations on constants, with the interpreter's semantics: a float result is rounded to its type after the
     # operation, and the comparisons are IEEE's (NaN is unordered: lt.f, le.f, eq are false and ne is true). A result
     # that is not finite is not folded, since an infinity has no constant text; i2f beyond 2**53 is not folded, since
     # the interpreter does not model that conversion (see int_to_float).
-    def fold_float(nd, vals, kids)
-      t = nd.ty
-      case nd.op
-      when "fadd", "fsub", "fmul", "fdiv"
-        return nil unless vals.size == 2 && float_type?(t) && nd.args[0] == t &&
-                          vals[0].is_a?(Float) && vals[1].is_a?(Float)
+    def fold_float(op, t, a0, n, a, b, k0)
+      if op == OP_EQ || op == OP_NE || op == OP_LT_F || op == OP_LE_F
+        return nil unless n == 2 && t == TYPE_BOOL && a0 >= 0 && TYPE_FLOAT[a0] && a.is_a?(Float) && b.is_a?(Float)
 
-        a, b = vals
-        r = case nd.op
-            when "fadd" then round_float(a + b, t)
-            when "fsub" then round_float(a - b, t)
-            when "fmul" then round_float(a * b, t)
-            when "fdiv" then round_float(a / b, t)
-            end
-        r if finite_float?(r)
-      when "fneg"
-        return nil unless vals.size == 1 && float_type?(t) && nd.args[0] == t && vals[0].is_a?(Float)
-
-        -vals[0]
-      when "fconv"
-        return nil unless vals.size == 1 && float_type?(t) && vals[0].is_a?(Float)
-
-        r = round_float(vals[0], t)
-        r if finite_float?(r)
-      when "i2f", "u2f"
-        return nil unless vals.size == 1 && float_type?(t) && int_ty?(cty(kids[0])) && vals[0].is_a?(Integer)
-        return nil if vals[0].abs > 2**53
-
-        r = round_float(vals[0], t)
-        r if finite_float?(r)
-      when "lt.f", "le.f", "eq", "ne"
-        ot = nd.args[0]
-        return nil unless vals.size == 2 && t == "bool" && float_type?(ot) &&
-                          vals[0].is_a?(Float) && vals[1].is_a?(Float)
-
-        a, b = vals
-        res = case nd.op
-              when "lt.f" then a < b
-              when "le.f" then a <= b
-              when "eq" then a == b
+        res = if op == OP_LT_F then a < b
+              elsif op == OP_LE_F then a <= b
+              elsif op == OP_EQ then a == b
               else a != b
               end
-        res ? 1 : 0
+        return res ? 1 : 0
       end
+      return nil unless TYPE_FLOAT[t]
+
+      r = nil
+      if op == OP_FNEG
+        return n == 1 && a0 == t && a.is_a?(Float) ? -a : nil
+      elsif op == OP_FCONV
+        return nil unless n == 1 && a.is_a?(Float)
+
+        r = a
+      elsif op == OP_I2F || op == OP_U2F
+        return nil unless n == 1 && TYPE_INT[@nty[k0]] && a.is_a?(Integer)
+        return nil if a.abs > 2**53
+
+        r = a
+      else
+        return nil unless n == 2 && a0 == t && a.is_a?(Float) && b.is_a?(Float)
+
+        r = if op == OP_FADD then a + b
+            elsif op == OP_FSUB then a - b
+            elsif op == OP_FMUL then a * b
+            else a / b
+            end
+      end
+      r = round_float(r, TYPE_FORM[t])
+      r if finite_float?(r)
     end
 
     # Identities of checked nodes that cannot trap: x << 0 = x and x >> 0 = x (the count is in range), and x / 1 = x
     # (the divisor is not zero and not -1). A division by a variable or by -1 is left alone.
-    def checked_identities(nd, c, kids)
-      t = nd.ty
-      return unless int_ty?(t) && t != "bool" && nd.args[0] == t
-
-      a, b = kids
-      case nd.op
-      when "cshl", "cshr", "wshl" then forward(c, a, t) if cval(b) == 0
-      when "cdiv" then forward(c, a, t) if cval(b) == 1
+    def checked_identities(op, c, t, a, b)
+      if op == OP_CDIV then forward(c, a, t) if cval(b) == 1
+      elsif op != OP_CREM then forward(c, a, t) if cval(b) == 0
       end
     end
 
     # Identities that hold for every integer value (bit-exact under wrapping): x+0, x-0, x-x, x*1, x*0, x&all-ones,
     # x&0, x&x, x|0, x|all-ones, x|x, x^0, x^x, iconv to the same type, and eq/ne of a value with itself.
-    def identities(nd, c, kids)
-      t = nd.ty
-      if %w[eq ne].include?(nd.op)
-        merge_const(c, t, nd.op == "eq" ? 1 : 0) if int_ty?(nd.args[0]) && t == "bool" && kids[0] == kids[1]
+    def identities(op, c, t, a0, same, a, b, n)
+      if op == OP_EQ || op == OP_NE
+        merge_const(c, t, op == OP_EQ ? 1 : 0) if n == 2 && a == b && a0 >= 0 && TYPE_INT[a0] && t == TYPE_BOOL
         return
       end
-      return unless int_ty?(t) && nd.args[0] == t
+      return unless same
+      return (forward(c, a, t) if op == OP_ICONV) if n == 1
 
-      a, b = kids
-      case nd.op
-      when "iconv"
-        forward(c, a, t)
-      when "wadd"
+      if op == OP_WADD
         forward(c, a, t) if cval(b) == 0
         forward(c, b, t) if cval(a) == 0
-      when "wsub"
+      elsif op == OP_WSUB
         forward(c, a, t) if cval(b) == 0
         merge_const(c, t, 0) if a == b
-      when "wmul"
+      elsif op == OP_WMUL
         forward(c, a, t) if cval(b) == 1
         forward(c, b, t) if cval(a) == 1
         merge_const(c, t, 0) if cval(a) == 0 || cval(b) == 0
-      when "and"
-        ones = canon(-1, t)
+      elsif op == OP_AND
+        ones = PathbEgraph.wrap(-1, t)
         forward(c, a, t) if a == b || cval(b) == ones
         forward(c, b, t) if cval(a) == ones
         merge_const(c, t, 0) if cval(a) == 0 || cval(b) == 0
-      when "or"
-        ones = canon(-1, t)
+      elsif op == OP_OR
+        ones = PathbEgraph.wrap(-1, t)
         forward(c, a, t) if a == b || cval(b) == 0
         forward(c, b, t) if cval(a) == 0
         merge_const(c, t, ones) if cval(a) == ones || cval(b) == ones
-      when "xor"
+      elsif op == OP_XOR
         forward(c, a, t) if cval(b) == 0
         forward(c, b, t) if cval(a) == 0
         merge_const(c, t, 0) if a == b
       end
     end
 
+    # The node `(OP T A B)`.
+    def binary(op, t, a, b) = hashcons(op, t, 2, a, b, nil, t, nil, stat_id(op, t, t * 8 + 2))
+
     # Constant addends are reassociated: (x + c1) + c2 = x + (c1 + c2), and x - c = x + (-c), all wrapping.
-    def reassoc(nd, c, kids)
-      t = nd.ty
-      return unless int_ty?(t) && nd.args[0] == t
+    def reassoc(op, c, t, a, b)
+      if op == OP_WSUB
+        v = cval(b)
+        return unless v
 
-      a, b = kids
-      if nd.op == "wsub" && cval(b)
-        n = const_class(t, canon(-cval(b), t))
-        add_equal(c, hashcons("wadd", t, [t, KidRef.new(0), KidRef.new(1)], [a, n])) if n
-      elsif nd.op == "wadd"
-        [[a, b], [b, a]].each do |base, addend|
-          c2 = cval(addend)
-          next unless c2 && !cval(base)
+        n = const_class(t, PathbEgraph.wrap(-v, t))
+        add_equal(c, binary(OP_WADD, t, a, n)) if n
+        return
+      end
+      reassoc_side(c, t, a, b)
+      reassoc_side(c, t, b, a)
+    end
 
-          @members[find(base)].dup.each do |mid|
-            m = @nodes[mid]
-            next unless m.op == "wadd" && m.args[0] == t && m.kids.size == 2
+    def reassoc_side(c, t, base, addend)
+      c2 = cval(addend)
+      return if !c2 || cval(base)
 
-            j = 0
-            while j < 2
-              inner = find(m.kids[1 - j])
-              c1 = cval(m.kids[j])
-              if c1
-                n = const_class(t, canon(c1 + c2, t))
-                add_equal(c, hashcons("wadd", t, [t, KidRef.new(0), KidRef.new(1)], [inner, n])) if n
-              end
-              j += 1
+      m = find(base)
+      last = @mtail[m]
+      loop do
+        if @nop[m] == OP_WADD && @na0[m] == t && @nkn[m] == 2
+          j = 0
+          while j < 2
+            inner = find(j == 0 ? @nk1[m] : @nk0[m])
+            c1 = cval(j == 0 ? @nk0[m] : @nk1[m])
+            if c1
+              n = const_class(t, PathbEgraph.wrap(c1 + c2, t))
+              add_equal(c, binary(OP_WADD, t, inner, n)) if n
             end
+            j += 1
           end
         end
+        break if m == last
+
+        m = @mnext[m]
       end
     end
 
+    # ---- equality saturation -----------------------------------------------------------------------------------
+
     # ---- memory: the slots of a block (docs/notes/pathb-egraph.md, "Memory") ---------------------------------------
+
+    # An entry of @mem: the value's type (its number), its class or nil, whether a store put it there (else a load), the operand
+    # that is it, or nil, and the slot of the location.
+    MEM_TYPE = 0
+    MEM_CLASS = 1
+    MEM_STORED = 2
+    MEM_OP = 3
+    MEM_ROOT = 4
 
     # Operators that read or compute but never write memory; a `let` of one of them keeps the memory state.
     MEMORY_FREE = (PURE_OPS + %w[bitcast bfload cshl cshr wshl cdiv crem pdiff fconv cf2i p2i i2p lt.f le.f fadd fsub fmul
@@ -2117,14 +2372,15 @@ module PathbEgraph
 
     def root_key(k) = k.split("\u0001", 2).first
 
-    # A store through an address of slot `root` may overlap any other location of that slot: those are forgotten.
     def kill_root(root, keep)
-      @mem.keys.each { |k| @mem.delete(k) if k != keep && root_key(k) == root }
+      @mem.keys.each { |k| @mem.delete(k) if k != keep && @mem[k][MEM_ROOT] == root }
     end
 
     # The slots that escape lose their remembered values (a call or a pointer write may write them).
     def forget_escaping
-      @mem.keys.each { |k| @mem.delete(k) if @all_escape || @escaping.key?(root_key(k)) }
+      return if @mem.empty?
+
+      @mem.keys.each { |k| @mem.delete(k) if @all_escape || @escaping.key?(@mem[k][MEM_ROOT]) }
     end
 
     # True when an instruction contains a read of memory (a load of any kind, a call).
@@ -2149,17 +2405,13 @@ module PathbEgraph
 
     def forget_memory = (@mem = {})
 
-    # The memory that a block with several predecessors starts with: the locations that every predecessor holds, each
-    # with the same register and type. A register is defined once and dominates every use, so when all the predecessors
-    # hold the same register it dominates the block, and the value is the same on every path. A predecessor that is not
-    # processed yet (a back edge) gives nothing: the state is not known there.
     def merged_memory(preds)
       states = preds.map { |p| @mem_out[p] }
       return nil if preds.empty? || states.any?(&:nil?)
 
       first, *rest = states
       first.select do |k, e|
-        e[:op] && rest.all? { |s| (f = s[k]) && f[:op] == e[:op] && sx(f[:type]) == sx(e[:type]) }
+        e[MEM_OP] && rest.all? { |s| (f = s[k]) && f[MEM_OP] == e[MEM_OP] && f[MEM_TYPE] == e[MEM_TYPE] }
       end
     end
 
@@ -2168,11 +2420,11 @@ module PathbEgraph
     def inherit_memory(from)
       from.each do |k, e|
         cls = nil
-        if e[:op]
-          c = operand_class(e[:op])
-          cls = c if sx(cty(c)) == sx(e[:type])
+        if e[MEM_OP]
+          c = operand_class(e[MEM_OP])
+          cls = c if cty(c) == e[MEM_TYPE]
         end
-        @mem[k] = { type: e[:type], cls: cls, from: e[:from], op: e[:op] }
+        @mem[k] = [e[MEM_TYPE], cls, e[MEM_STORED], e[MEM_OP], e[MEM_ROOT]]
       end
     end
 
@@ -2182,29 +2434,31 @@ module PathbEgraph
       k = mem_key(ins[2])
       return unless k
 
-      t, v = ins[1], ins[3]
+      t, v = PathbEgraph.type_id(ins[1]), ins[3]
       cls = nil
+      op = nil
       if reg?(v) || const_operand?(v)
         c = operand_class(v)
-        cls = c if sx(cty(c)) == sx(t)
+        cls = c if cty(c) == t
+        op = v
       end
-      op = reg?(v) || const_operand?(v) ? v : nil
-      @mem[k] = { type: t, cls: cls, from: :store, op: op }
+      @mem[k] = [t, cls, true, op, root_key(k)]
     end
 
     # A plain load of a slot. When the slot's value is known here with the same type, the load has that value:
     # it shares the class, and no let is emitted for it (ensure_let substitutes the register). Otherwise the load
     # is an opaque value, and the slot holds it from now on.
     def classify_slot_load(r, t, k)
+      t = PathbEgraph.type_id(t)
       seen = @mem[k]
-      if seen && seen[:cls] && sx(seen[:type]) == sx(t)
-        set_rc(r, seen[:cls])
-        @stats[seen[:from] == :store ? :stores_forwarded : :loads_merged] += 1
+      if seen && seen[MEM_CLASS] && seen[MEM_TYPE] == t
+        set_rc(r, seen[MEM_CLASS])
+        @stats[seen[MEM_STORED] ? :stores_forwarded : :loads_merged] += 1
       else
-        c = new_node("opaque", t, r, [])
+        c = new_node(OP_OPAQUE, t)
         @opaque[r] = true
         set_rc(r, c)
-        @mem[k] = { type: t, cls: c, from: :load, op: r }
+        @mem[k] = [t, c, false, r, root_key(k)]
       end
     end
 
@@ -2253,59 +2507,69 @@ module PathbEgraph
 
     def ensure_let(r, c)
       c = find(c)
-      if @cval.key?(c)
-        @subst[r] = const_op(@cty[c], @cval[c])
-      elsif @bound.key?(c)
+      if !@cval[c].nil?
+        @subst[r] = const_op(TYPE_FORM[@nty[c]], @cval[c])
+      elsif @bound[c]
         @subst[r] = @bound[c]
       else
-        @memo_best = {}
+        @gen += 1
         materialize(c, r)
       end
     end
 
-    # Cheapest form of class c whose operands are available here. Constants and values already in a register cost
-    # 0; an operation costs 1 plus its operands; an opaque value that is not yet bound is unavailable.
+    # The cost of the cheapest form of class c whose operands are available here, -1 for none; @bnode[c] is its node. Constants
+    # and values already in a register cost 0; an operation costs 1 plus its operands; an opaque value that is not yet bound
+    # is unavailable. A checked node made by build_checked carries its site (its let's register) and is never extracted: its trap
+    # stays where it was written. A site-free checked node (multiply_to_shift) has a constant count in range, so it cannot
+    # trap, and extraction may choose it.
     def best(c)
       c = find(c)
-      return [const_cost(c), nil] if @cval.key?(c)
-      return [0, nil] if @bound.key?(c)
-      return @memo_best[c] if @memo_best.key?(c)
+      return const_cost(c) unless @cval[c].nil?
+      return 0 if @bound[c]
+      return @bcost[c] if @bgen[c] == @gen
 
-      @memo_best[c] = [INF, nil]
-      bestc = [INF, nil]
-      @members[c].each do |nid|
-        nd = @nodes[nid]
-        next if nd.op == "opaque" || nd.op == "leaf" || (CHECKED_OPS.include?(nd.op) && sited?(nd))
-
-        total = node_cost(nd)
-        nd.kids.each do |k|
-          kc, = best(k)
-          if kc == INF
-            total = INF
-            break
+      @bgen[c] = @gen
+      @bcost[c] = -1
+      cost = -1
+      node = nil
+      m = c
+      while m >= 0
+        op = @nop[m]
+        if op > OP_OPAQUE && !@nsite[m]
+          total = @cost == :weighted ? WEIGHTS.fetch(OP_NAMES[op], 1) : 1
+          n = @nkn[m]
+          i = 0
+          while i < n
+            k = best(n > 2 ? @nkids[m][i] : i == 0 ? @nk0[m] : @nk1[m])
+            if k < 0
+              total = -1
+              break
+            end
+            total += k
+            i += 1
           end
-          total += kc
+          if total >= 0 && (cost < 0 || total < cost)
+            cost = total
+            node = m
+          end
         end
-        bestc = [total, nid] if total < bestc[0]
+        m = @mnext[m]
       end
-      @memo_best[c] = bestc
+      @bcost[c] = cost
+      @bnode[c] = node
+      cost
     end
-
-    # A checked node made by build_checked carries its site (its let's register) and is never extracted: its trap stays
-    # where it was written. A site-free checked node (multiply_to_shift) has a constant count in range, so it cannot
-    # trap, and extraction may choose it.
-    def sited?(nd) = nd.args.any? { |a| a.is_a?(String) && a.start_with?("site:") }
 
     # x * 2^k = x << k for a constant 2^k with 1 <= k <= w-2, wrapping in both. Only under the weighted cost model,
     # where a multiply costs 3 (WEIGHTS) and a shift 1. The count is a constant of type int in range, so the new wshl
-    # cannot trap and has no site (see sited?).
-    def multiply_to_shift(nd, c, kids)
-      t = nd.ty
-      return unless @cost == :weighted && int_ty?(t) && t != "bool" && nd.args[0] == t
+    # cannot trap and has no site (see best).
+    def multiply_to_shift(c, t, k0, k1)
+      return unless @cost == :weighted && t != TYPE_BOOL
 
-      w, = INT_TYPES[t]
-      kids.each_with_index do |x, i|
-        v = cval(x)
+      i = 0
+      while i < 2
+        v = cval(i == 0 ? k0 : k1)
+        i += 1
         next unless v.is_a?(Integer) && v.positive?
 
         k = -1
@@ -2314,19 +2578,15 @@ module PathbEgraph
           tmp >>= 1
           k += 1
         end
-        next unless v == (1 << k) && k >= 1 && k <= w - 2
+        next unless v == (1 << k) && k >= 1 && k <= TYPE_WIDTH[t] - 2
 
-        n = const_class("int", k)
-        add_equal(c, hashcons("wshl", t, [t, KidRef.new(0), KidRef.new(1)], [kids[1 - i], n]))
+        n = const_class(PathbEgraph.type_id("int"), k)
+        add_equal(c, binary(OP_WSHL, t, i == 1 ? k1 : k0, n)) if n
         return
       end
     end
 
-    # The cost of one operation (the node itself, not its operands) and of a constant, under the cost model.
-    def node_cost(nd)
-      @cost == :weighted ? WEIGHTS.fetch(nd.op, 1) : 1
-    end
-
+    # The cost of a constant, under the cost model.
     def const_cost(c)
       return 0 if @cost == :nodes
       v = @cval[c]
@@ -2335,16 +2595,30 @@ module PathbEgraph
 
     def materialize(c, name = nil)
       c = find(c)
-      return const_op(@cty[c], @cval[c]) if @cval.key?(c)
-      return @bound[c] if name.nil? && @bound.key?(c)
+      return const_op(TYPE_FORM[@nty[c]], @cval[c]) unless @cval[c].nil?
+      return @bound[c] if name.nil? && @bound[c]
 
-      _cost, nid = best(c)
+      best(c)
+      nid = @bnode[c]
       raise Fail, "no form of a value is available in its block" unless nid
 
-      nd = @nodes[nid]
-      ops = nd.kids.map { |k| materialize(k) }
+      n = @nkn[nid]
+      ops = []
+      i = 0
+      while i < n
+        ops << materialize(n > 2 ? @nkids[nid][i] : i == 0 ? @nk0[nid] : @nk1[nid])
+        i += 1
+      end
       name ||= fresh
-      @out << ["let", name, nd.ty, [nd.op, *nd.args.map { |a| a.is_a?(KidRef) ? ops[a.i] : a }]]
+      rv = [OP_NAMES[@nop[nid]]]
+      args = @nargs[nid]
+      if args
+        args.each { |a| rv << (a.is_a?(Integer) ? ops[a] : a) }
+      else
+        rv << TYPE_FORM[@na0[nid]] if @na0[nid] >= 0
+        ops.each { |o| rv << o }
+      end
+      @out << ["let", name, TYPE_FORM[@nty[nid]], rv]
       set_bound(c, name)
       name
     end
@@ -2415,7 +2689,11 @@ module PathbEgraph
       efn = EFn.new(@fn.name, @fn.ret, @fn.params, @fn.header, out)
       rpo = PathbEgraph.reverse_postorder(efn)
       preds, idom = PathbEgraph.idoms(efn, rpo)
+      place = {}
+      rpo.each_with_index { |b, i| place[b] = i }
       dominates = lambda do |a, b|
+        return false if place[b] < place[a]   # (a block comes after its dominators; most edges go forward)
+
         x = b
         found = nil
         while found.nil?
@@ -2426,37 +2704,41 @@ module PathbEgraph
         end
         found
       end
-      def_block = {}
-      out.each do |id, blk|
-        blk[:phis].each { |ph| def_block[ph.name] = id }
-        blk[:instrs].each { |ins| def_block[ins[1]] = id if head(ins) == "let" }
-      end
+      def_block = nil
       out.each_key do |h|
         latches = (preds[h] || []).select { |p| dominates.call(h, p) }
         next if latches.empty?
 
-        body = [h]
+        unless def_block
+          def_block = {}
+          out.each do |id, blk|
+            blk[:phis].each { |ph| def_block[ph.name] = id }
+            blk[:instrs].each { |ins| def_block[ins[1]] = id if head(ins) == "let" }
+          end
+        end
+        body = { h => true }
         stack = latches.dup
         until stack.empty?
           b = stack.pop
-          next if body.include?(b)
+          next if body.key?(b)
 
-          body << b
+          body[b] = true
           (preds[b] || []).each { |p| stack << p }
         end
-        outside = (preds[h] || []).reject { |p| body.include?(p) }
+        outside = (preds[h] || []).reject { |p| body.key?(p) }
         next unless outside.size == 1
 
         pre = outside[0]
         next unless out[pre][:term][0] == "br" && out[pre][:term][1] == h
 
+        order = body.keys.sort
         loop do
           moved = false
-          body.sort.each do |b|
+          order.each do |b|
             keep = []
             out[b][:instrs].each do |ins|
               movable = head(ins) == "let" && HOISTABLE.include?(head(ins[3])) &&
-                PathbEgraph.regs_of(ins[3]).all? { |r| !body.include?(def_block[r]) }
+                PathbEgraph.regs_of(ins[3]).all? { |r| !body.key?(def_block[r]) }
               if movable
                 out[pre][:instrs] << ins
                 def_block[ins[1]] = pre
@@ -2548,6 +2830,9 @@ module PathbEgraph
 
     # Applies @subst (the replaced registers) to every phi argument, instruction and terminator.
     def apply_subst(out)
+      return if @subst.size == @subst_applied   # nothing was replaced since the last time
+
+      @subst_applied = @subst.size
       out.each_value do |blk|
         blk[:phis].each do |ph|
           ph.inc.each do |p, v|
@@ -2566,10 +2851,12 @@ module PathbEgraph
     # replaced phi can make a branch constant. Every edge removed takes its phi arguments with it, so each phi keeps
     # exactly one argument per predecessor.
     def fold_control(out)
+      first = true
       loop do
         changed = fold_branches(out)
         changed = true if remove_unreachable(out)
-        changed = true if prune_phi_args(out)
+        changed = true if (first || changed) && prune_phi_args(out)   # (the same edges: nothing to drop)
+        first = false
         changed = true if replace_phis(out)
         apply_subst(out)
         changed = true if remove_dead_phis(out)
@@ -2715,14 +3002,20 @@ module PathbEgraph
 
     # The phi arguments of a block are exactly its predecessors (a predecessor is a block with an edge to it).
     def prune_phi_args(out)
-      preds = Hash.new { |h, k| h[k] = [] }
-      out.each { |b, blk| succs(blk[:term]).uniq.each { |s| preds[s] << b } }
-      changed = false
+      preds = {}   # of each block with phis
+      out.each { |b, blk| preds[b] = {} unless blk[:phis].empty? }
+      return false if preds.empty?
+
       out.each do |b, blk|
-        blk[:phis].each do |ph|
-          before = ph.inc.size
-          ph.inc.keys.each { |p| ph.inc.delete(p) unless preds[b].include?(p) }
-          changed ||= ph.inc.size != before
+        succs(blk[:term]).each { |s| preds[s][b] = true if preds.key?(s) }
+      end
+      changed = false
+      preds.each do |b, from|
+        out[b][:phis].each do |ph|
+          next if ph.inc.all? { |p, _v| from.key?(p) }
+
+          ph.inc.keys.each { |p| ph.inc.delete(p) unless from.key?(p) }
+          changed = true
         end
       end
       changed
@@ -2743,32 +3036,41 @@ module PathbEgraph
       changed
     end
 
+    # Marks as live the phis that form X reads, from its operand FROM on.
+    def mark_phis(x, from, by_name, live, work)
+      n = x.is_a?(Array) ? x.size : 0
+      while from < n
+        y = x[from]
+        from += 1
+        if y.is_a?(String) then mark_phi(y, by_name, live, work)
+        elsif y.is_a?(Array) then mark_phis(y, 0, by_name, live, work)
+        end
+      end
+    end
+
+    def mark_phi(r, by_name, live, work)
+      return unless r.start_with?("%") && !live[r] && (ph = by_name[r])
+
+      live[r] = true
+      work << ph
+    end
+
     # A phi with no use is removed, as the converter's cleanup does; a phi used only by itself is kept.
     # A phi is live when a live use reads it: a use by an instruction or a terminator, or by a live phi (its operand
     # from a predecessor). A phi that is live only through a cycle of phis that nothing else reads is dead, and is removed.
     def remove_dead_phis(out)
       by_name = {}
-      live = Hash.new(false)
-      work = []
+      out.each_value { |blk| blk[:phis].each { |ph| by_name[ph.name] = ph } }
+      return false if by_name.empty?
+
+      live = {}
+      work = []   # live phis whose operands are still to be marked
       out.each_value do |blk|
-        blk[:phis].each { |ph| by_name[ph.name] = ph }
-        blk[:instrs].each do |i|
-          regs = Hash.new(0)
-          count_regs(head(i) == "let" ? i[2..] : i[1..], regs)
-          regs.each_key { |r| work << r }
-        end
-        regs = Hash.new(0)
-        count_regs(blk[:term][1..], regs)
-        regs.each_key { |r| work << r }
+        blk[:instrs].each { |i| mark_phis(i, head(i) == "let" ? 2 : 1, by_name, live, work) }
+        mark_phis(blk[:term], 1, by_name, live, work)
       end
       until work.empty?
-        r = work.pop
-        next unless by_name.key?(r) && !live[r]
-
-        live[r] = true
-        regs = Hash.new(0)
-        by_name[r].inc.each_value { |v| count_regs(v, regs) }
-        regs.each_key { |x| work << x }
+        work.pop.inc.each_value { |v| v.is_a?(String) ? mark_phi(v, by_name, live, work) : mark_phis(v, 0, by_name, live, work) }
       end
       changed = false
       out.each_value do |blk|
