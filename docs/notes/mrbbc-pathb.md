@@ -5326,7 +5326,7 @@ other receiver (so ActiveSupport's `1.day` compiles and fails at run time, as an
   CRuby's message). `Time.at(Time.at(0), 1)` and other values are `can't convert X into an exact number`.
 - Accessors: `year`, `month`/`mon`, `day`/`mday`, `hour`, `min`, `sec`, `usec`/`tv_usec`, `nsec`/`tv_nsec`, `wday`, `yday`,
   `zone`, `utc_offset`/`gmt_offset`/`gmtoff`, `utc?`/`gmt?`, `dst?`/`isdst`, `sunday?` .. `saturday?`, `to_i`/`tv_sec`,
-  `to_f` (CRuby's nanoseconds over 1e9), `to_a`, `hash`, `subsec` (0 only: a Rational otherwise), `ctime`/`asctime`.
+  `to_f` (CRuby's nanoseconds over 1e9), `to_a`, `hash`, `subsec` and `to_r` (Rationals), `ctime`/`asctime`.
 - Conversion: `utc`/`gmtime` and `localtime([zone])` (in place; FrozenError on a frozen Time), `getutc`/`getgm`,
   `getlocal([zone])`, `iso8601`/`xmlschema([digits])`, `to_s`, `inspect` (CRuby 4.0's subseconds), `strftime` (every
   directive of CRuby's strftime.c, with its flags `-`, `_`, `0`, `^`, `#`, widths, `%:z`, `%::z`, `%:::z`, `%E`/`%O`, an
@@ -5339,7 +5339,7 @@ other receiver (so ActiveSupport's `1.day` compiles and fails at run time, as an
   keys' eql?).
 - `Process.clock_gettime(id, unit)`: `:float_second`, `:float_millisecond`, `:float_microsecond`, `:second`,
   `:millisecond`, `:microsecond`, `:nanosecond`.
-- Not lowered: Rational values (`to_r`, a non-zero `subsec`, a Rational argument or offset), `Time.new` of a String,
+- Not lowered: a Rational offset, the Rational of an inexact fraction, `Time.new` of a String,
   timezone objects and `:dst`/`:std` zones, `Comparable` as a constant, the `time` library (`Time.parse`, `Time.iso8601`,
   `httpdate`) and ActiveSupport's (`Time.current`, `Time.zone`, `ago`, `to_time`). Tests: `time_utc_fields.rb`,
   `time_strftime.rb`, `time_arith.rb` and `time_errors.rb` (CRuby's values: UTC and fixed offsets only),

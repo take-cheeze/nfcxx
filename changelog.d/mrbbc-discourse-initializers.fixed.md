@@ -22,3 +22,8 @@
 - mrbbc: Active Model's attribute methods for columns the recorded boot did not have (`TEMPLATES` of `scripts/mrbbc-eval-units.rb`), `Hash#flatten`,
   a computed `send` of a name that no method of the receiver answers (NoMethodError or `method_missing`, not NotImplementedError), and
   `public_send` to a `method_missing`.
+- `scripts/discourse-world-sources.rb --waiting`: the files of a gem that only an `autoload` names and the recorded boot did not load are in the
+  world too (about 480 for Discourse: `ActiveSupport::Multibyte::Chars`, Rack's and aws-sdk's), as files that wait.
+- mrbbc: `Time#subsec` and `to_r`, and a Rational given to `Time.at`, `Time.utc`, `+` and `-`; `include(*modules)`, `extend(*modules)` and
+  `prepend(*modules)` in a program that has its own methods of those names; a constant's miss no longer walks every class once one was removed
+  (60% of the time that Discourse's eager load took).

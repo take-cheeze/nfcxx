@@ -245,13 +245,15 @@ TEMPLATES = {
         when /\Adef ([a-zA-Z_]\w*=)\(value\);  _write_attribute\('(\w+)', value\);end\z/
           name, attribute = $1, $2.freeze
           ->(k) { k.define_method(name.to_sym) { |value| _write_attribute(attribute, value) } }
-        when /\Adef ([a-zA-Z_]\w*[!?=]?)\((|value|\.\.\.)\);(?:self\.([a-zA-Z_]\w*[!?]?)\(|send\(:'(\w+[!?=]?)'(?:, (?=["v.])|(?=\))))(?:"(\w+)"(?:, (?=[v.])|(?=\))))?(|value|\.\.\.)\);end\z/
+        when /\Adef ([a-zA-Z_]\w*[!?=]?)\((|value|\.\.\.|\*\*options)\);(?:self\.([a-zA-Z_]\w*[!?]?)\(|send\(:'(\w+[!?=]?)'(?:, (?=["v.*])|(?=\))))(?:"(\w+)"(?:, (?=[v.*])|(?=\))))?(|value|\.\.\.|\*\*options)\);end\z/
           name, target, attribute = $1, ($3 || $4).to_sym, $5
           return unless $2 == $6
 
           first = attribute ? [attribute.freeze].freeze : [].freeze
           if $2 == "..."
             ->(k) { k.define_method(name.to_sym) { |*args, **options, &block| send(target, *first, *args, **options, &block) } }
+          elsif $2 == "**options"
+            ->(k) { k.define_method(name.to_sym) { |**options| send(target, *first, **options) } }
           elsif $2 == "value"
             ->(k) { k.define_method(name.to_sym) { |value| send(target, *first, value) } }
           else

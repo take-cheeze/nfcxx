@@ -56,6 +56,57 @@ module DiscourseWorldSources
     end.uniq.reject { |path| known[path] }
   end
 
+  # A file that needs a test framework
+  TEST_FILE = /(?:\A|_)test(?:_case|_helper|s)?\z|\Afixtures\z/
+
+  # The gems' files that the boot did not load and an autoload of a file it loaded names (Active Record's `autoload :QueryLogs`,
+  # Rack's `autoload :Cascade, "rack/cascade"`), with the files of the same gem that those files require or autoload in turn
+  def self.autoload_paths(data, gemroot)
+    known = [*data.fetch('scripts'), *data.fetch('loaded_features')].to_h { |f| [f.fetch('path'), true] }
+    queue = known.keys.grep(%r{\A\$GEM/.*\.rb\z})
+    found = []
+    while (path = queue.shift)
+      gem = path[%r{\A\$GEM/[^/]+/}]
+      dir = %W[#{gemroot}/gems #{gemroot}/bundler/gems].map { |d| "#{d}/#{gem.delete_prefix('$GEM/')}" }.find { |d| File.directory?(d) } or next
+      text = File.read("#{dir}#{path.delete_prefix(gem)}", encoding: Encoding::UTF_8)
+      later = found.include?(path)
+      next unless later || text.include?('autoload')
+
+      named_files(Prism.parse(text).value, later ? path.delete_prefix("#{gem}lib/") : nil).each do |name|
+        file = "#{gem}lib/#{name.delete_suffix('.rb')}.rb"
+        next if known[file] || File.basename(file, '.rb').match?(TEST_FILE) || file.include?('/testing/') || !File.file?("#{dir}#{file.delete_prefix(gem)}")
+
+        known[file] = true
+        found << file
+        queue << file
+      end
+    end
+    found
+  end
+
+  # The features that the autoloads of a file name (with only a constant, Active Support's: the path of its full name, below the
+  # directory of autoload_under), and with `file` (its own path in lib) what it requires too
+  def self.named_files(node, file, scope = [], under = [nil], names = [])
+    case node
+    when Prism::ModuleNode, Prism::ClassNode then scope = [*scope, node.constant_path.slice]
+    when Prism::CallNode
+      first, second = node.arguments&.arguments
+      under = [first.unescaped] if node.name == :autoload_under && first.is_a?(Prism::StringNode)
+      if node.name == :autoload && first.is_a?(Prism::SymbolNode)
+        if second.is_a?(Prism::StringNode) then names << second.unescaped
+        elsif second.nil?
+          name = [*scope, first.unescaped].join('/').gsub('::', '/').gsub(/([A-Z]+)(?=[A-Z][a-z])|([a-z\d])(?=[A-Z])/) { "#{$1 || $2}_" }.downcase
+          names << [*(File.dirname(name) if name.include?('/')), *under.first, File.basename(name)].join('/')
+        end
+      elsif file && node.receiver.nil? && first.is_a?(Prism::StringNode)
+        names << first.unescaped if node.name == :require
+        names << File.join(File.dirname(file), first.unescaped).delete_prefix('./') if node.name == :require_relative
+      end
+    end
+    node.compact_child_nodes.each { |child| named_files(child, file, scope, under, names) }
+    names
+  end
+
   # The visibility of the defs after it, which a class body reopened for a later part would not have
   def self.sets_visibility?(node)
     node.is_a?(Prism::CallNode) && node.receiver.nil? && node.arguments.nil? && node.block.nil? && %i[private protected module_function public].include?(node.name)
@@ -322,7 +373,7 @@ module DiscourseWorldSources
     waits = waiting ? waiting_paths(data) : {}
     # the initializers and routes, which Rails loads by path
     features += waits.keys.select { |p| p.start_with?('$WORLD/') && features.none? { |f| f['path'] == p } }.map { |p| { 'path' => p, 'kind' => 'ruby' } } if waiting
-    later = waiting ? later_paths(data) : []
+    later = waiting ? [*later_paths(data), *autoload_paths(data, gemroot)] : []
     later.each { |path| waits[path] = true }
     features += later.map { |path| { 'path' => path, 'kind' => 'ruby' } }
     features << { 'path' => data.fetch('entry'), 'kind' => 'ruby' } if waiting

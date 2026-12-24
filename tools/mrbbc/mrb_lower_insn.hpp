@@ -2823,7 +2823,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // (an include of a `class << self` body is its singleton class's: the module's included gets that class)
         const bool scl_include = name == "include" && sh.sclass_bodies.count(&irep) != 0;
         const std::string scl_self = "(eval (call void &\"mrbbc_singleton_class\" " + c.reg(x[0]) + " " + c.reg(0) + "))";
-        if ((name == "include" || name == "extend") && sh.defined.count(name) != 0 && k == 0 && n >= 1 && n != 15 &&
+        if ((name == "include" || name == "extend") && sh.defined.count(name) != 0 && k == 0 && n >= 1 &&
             in.op != mrb::OP_SSENDB) {
           if (scl_include) c.line(scl_self);
           else c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
@@ -2841,7 +2841,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         }
         // A program that defines prepend (a collection proxy's, a callback chain's) still means Module#prepend for a self that
         // has no method of the name (`class Class; prepend M; end`): the lookup on self, then the builtin (mrbbc_send_prepend)
-        if (name == "prepend" && sh.defined.count(name) != 0 && k == 0 && n >= 1 && n != 15 && in.op != mrb::OP_SSENDB &&
+        if (name == "prepend" && sh.defined.count(name) != 0 && k == 0 && n >= 1 && in.op != mrb::OP_SSENDB &&
             sh.sclass_bodies.count(&irep) == 0) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, false, SendMode::kSelf);

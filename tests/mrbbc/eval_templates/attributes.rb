@@ -15,6 +15,7 @@ class Model
   def attribute_default=(name, value)
     @attributes["#{name}_default"] = value
   end
+  def attribute_changed?(name, from: :any, to: :any) = [name, from, to]
   def heading_was = "heading"
 end
 
@@ -26,9 +27,10 @@ def writer(name) = ["def #{name}=(value)", "  _write_attribute('#{name}', value)
 generate(*reader("title"), *writer("title"), *writer("odd"), *reader("gone"))
 generate("def title_was()", 'self.attribute_was("title")', "end", "def odd?()", 'self.attribute?("odd")', "end",
          "def title_change(...)", 'self.attribute_change("title", ...)', "end",
+         "def title_changed?(**options)", 'self.attribute_changed?("title", **options)', "end",
          "def title_default=(value)", %q[send(:'attribute_default=', "title", value)], "end",
          "def old_title_was()", "self.heading_was()", "end")
-%i[title title= odd= gone title_was odd? title_change title_default= old_title_was].each do |name|
+%i[title title= odd= gone title_was odd? title_change title_changed? title_default= old_title_was].each do |name|
   Model.define_method(name, CACHE.instance_method(name))
 end
 Model.define_method(:heading=, CACHE.instance_method(:title=))
@@ -41,6 +43,7 @@ rescue KeyError => e
   p e.message
 end
 p m.title_was, m.odd?, m.old_title_was
+p m.title_changed?, m.title_changed?(to: 1)
 p m.title_change, m.title_change(1, 2, deep: true) { 3 }
 m.title_default = 4
 p m._read_attribute("title_default") { nil }

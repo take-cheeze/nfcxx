@@ -5561,13 +5561,28 @@ static MClass *find_nested(const MClass *outer, const char *name) {
   return outer->gone ? NULL : find_joined(outer->name, strlen(outer->name), name, strlen(name));
 }
 /* The removed class of the full name a[0..an): the scope of the code in its body, when no class has the name now */
-static int classes_removed;  /* whether class_remove took any */
+static MClass **removed_classes;  /* the classes that are gone, in the registry's order (a constant's miss asks here at every scope) */
+static long nremoved, removed_cap;
+static int removed_stale;  /* class_remove changed them */
 static MClass *find_removed(const char *a, size_t an) {
-  MClass *c;
-  if (!classes_removed) return NULL;
-  for (c = class_registry; c != NULL; c = c->next) {
-    const char *r = c->gone ? name_prefix(c->name, a, an) : NULL;
-    if (r != NULL && *r == '\0') return c;
+  long i;
+  if (removed_stale) {
+    MClass *c;
+    nremoved = 0;
+    for (c = class_registry; c != NULL; c = c->next) {
+      if (!c->gone) continue;
+      if (nremoved == removed_cap) {
+        removed_cap = removed_cap != 0 ? 2 * removed_cap : 8;
+        removed_classes = realloc(removed_classes, (size_t)removed_cap * sizeof *removed_classes);
+        if (removed_classes == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+      }
+      removed_classes[nremoved++] = c;
+    }
+    removed_stale = 0;
+  }
+  for (i = 0; i < nremoved; i++) {
+    const char *r = name_prefix(removed_classes[i]->name, a, an);
+    if (r != NULL && *r == '\0') return removed_classes[i];
   }
   return NULL;
 }
@@ -6542,7 +6557,7 @@ static void class_remove(MClass *k, int gone) {
     }
   }
   k->gone = gone != 0;
-  classes_removed = 1;
+  removed_stale = 1;
   for (e = k->consts; e != NULL; e = e->next) {
     if (tag_of(&e->val) == MRBBC_CLS && named_in(cls_of(&e->val), k, sym_name(const_sym(e)))) class_remove(cls_of(&e->val), gone);
   }
@@ -21519,7 +21534,7 @@ static void ri_class_body(RImg *r, MClass *c, int fill_only) {
     c->name = name;
     c->anon = anon & 1;
     c->gone = anon >> 1;
-    if (c->gone) classes_removed = 1;
+    if (c->gone) removed_stale = 1;
     c->is_module = is_module;
     c->is_struct = is_struct;
     c->is_data = is_data;
@@ -38622,6 +38637,10 @@ static void send0_more(MV *dst, const MV *recv, int m) {
       return;
     }
     case MRBBC_M_TO_R:
+      if (tag_of(recv) == MRBBC_TIME) {
+        time_send_gem(dst, recv, 0, 0, "to_r");
+        return;
+      }
       rat_to_r(dst, recv, 1);
       return;
     case MRBBC_M_NUMERATOR:
@@ -43087,6 +43106,23 @@ static long eval_part_end(const MV *src, long from) {
   return q == NULL ? -1 : q - p + 1;
 }
 
+/* the error of a source without a unit, with the words that the source has from FROM (they tell which of a loop's strings, or which
+ * method of a string of several, it is), after the comment of a first line */
+static void eval_no_unit(char *msg, size_t size, const char *name, const char *cname, const MV *src, long from) {
+  const char *p = str_of(src)->p + from;
+  long left = str_of(src)->len - from, n;
+  while (left > 0 && (*p == ' ' || *p == '\n' || *p == '\t' || *p == '#')) {
+    if (*p == '#') {
+      while (left > 0 && *p != '\n') p++, left--;
+    } else {
+      p++, left--;
+    }
+  }
+  for (n = 0; n < left && n < 60 && p[n] != '\n'; n++) {}
+  snprintf(msg, size, "%s of a String is not supported: a closed world has no eval (no compiled unit of this source for %.250s: %.*s)", name, cname,
+           (int)n, p);
+}
+
 void mrbbc_eval_string(MV *dst, const MV *recv, const char *name, const MV *src) {
   char msg[400];
   const int is_instance = strcmp(name, "instance_eval") == 0;
@@ -43111,15 +43147,7 @@ void mrbbc_eval_string(MV *dst, const MV *recv, const char *name, const MV *src)
     long idx;
     cname = eval_unit_key(cls_of(recv), is_instance);
     cn = strlen(cname);
-    {
-      /* (the source's first word or two tell which of a loop's strings has no unit) */
-      const char *p = str_of(src)->p;
-      long left = str_of(src)->len, n;
-      while (left > 0 && (*p == ' ' || *p == '\n' || *p == '\t')) p++, left--;
-      for (n = 0; n < left && n < 60 && p[n] != '\n'; n++) {}
-      snprintf(msg, sizeof msg, "%s of a String is not supported: a closed world has no eval (no compiled unit of this source for %.250s: %.*s)", name,
-               cname, (int)n, p);
-    }
+    eval_no_unit(msg, sizeof msg, name, cname, src, 0);
     if (const_lookup(&units, object_cls(), "MRBBC_EVAL_UNITS") && tag_of(&units) == MRBBC_HASH) {
       long from, to, part = 0;
       mrbbc_gc_enter(&frame, roots, 5);
@@ -43136,6 +43164,7 @@ void mrbbc_eval_string(MV *dst, const MV *recv, const char *name, const MV *src)
           if (eval_unit_find(&roots[0], &roots[1], &roots[2], from, to < 0 ? str_of(&roots[2])->len : to - 1, cname, cn,
                              cls_of(recv)->anon ? is_instance ? "s:#<anon>" : "#<anon>" : NULL) < 0) {
             part = 0;
+            eval_no_unit(msg, sizeof msg, name, cname, &roots[2], from);
             break;
           }
           part++;
@@ -47266,6 +47295,56 @@ static void flt_to_r(MV *dst, double d) {
   }
   rat_make(dst, &r[0], &r[1]);
   mrbbc_gc_leave(&frame);
+}
+
+/* A Time as a Rational (Time#to_r, subsec): sec seconds with nsec nanoseconds, or with the fraction fd when it is not negative */
+RT_SHARED void time_ratio(MV *dst, int64_t sec, int32_t nsec, double fd) {
+  MV r[3];
+  MrbbcGCFrame frame;
+  mrbbc_gc_enter(&frame, r, 3);
+  rc_fput(&r[0], int_value(sec));
+  rc_fput(&r[1], int_value(1000000000));
+  if (fd >= 0) {
+    flt_to_r(&r[2], fd);
+    if (!rat_binop(MRBBC_OP_ADD, dst, &r[2], &r[0])) rc_fput(dst, r[2]);
+  } else {
+    mrbbc_binop(MRBBC_OP_MUL, &r[0], &r[0], &r[1]);
+    rc_fput(&r[2], int_value(nsec));
+    mrbbc_binop(MRBBC_OP_ADD, &r[0], &r[0], &r[2]);
+    rat_make(dst, &r[0], &r[1]);
+  }
+  mrbbc_gc_leave(&frame);
+}
+
+/* A Rational of units of SCALE nanoseconds: 0 when v is none, 1 when it is SEC seconds and NSEC nanoseconds, 2 when REST (below 1) of a
+ * nanosecond is left, -1 when the seconds do not fit */
+RT_SHARED int time_of_ratio(const MV *v, int64_t scale, int64_t *sec, int32_t *nsec, double *rest) {
+  MV r[5], zero = int_value(0);
+  MrbbcGCFrame frame;
+  int kind = 1;
+  if (!is_rational(v)) return 0;
+  mrbbc_gc_enter(&frame, r, 5);
+  rat_parts(v, &r[0], &r[1]);
+  rc_fput(&r[2], int_value(scale));
+  mrbbc_binop(MRBBC_OP_MUL, &r[0], &r[0], &r[2]);
+  mrbbc_binop(MRBBC_OP_MOD, &r[3], &r[0], &r[1]); /* (what is left of a nanosecond, in units of 1/den) */
+  mrbbc_binop(MRBBC_OP_DIV, &r[0], &r[0], &r[1]);
+  mrbbc_binop(MRBBC_OP_EQ, &r[4], &r[3], &zero);
+  *rest = 0;
+  if (!mrbbc_truthy_ptr(&r[4])) {
+    kind = 2;
+    mrbbc_send0(&r[3], &r[3], MRBBC_M_TO_F);
+    mrbbc_binop(MRBBC_OP_DIV, &r[3], &r[3], &r[1]);
+    *rest = flt_of(&r[3]);
+  }
+  rc_fput(&r[2], int_value(1000000000));
+  mrbbc_binop(MRBBC_OP_MOD, &r[3], &r[0], &r[2]);
+  mrbbc_binop(MRBBC_OP_DIV, &r[0], &r[0], &r[2]);
+  *nsec = (int32_t)int_of(&r[3]);
+  if (tag_of(&r[0]) == MRBBC_INT) *sec = int_of(&r[0]);
+  else kind = -1;
+  mrbbc_gc_leave(&frame);
+  return kind;
 }
 
 static void str_to_r(MV *dst, const MStr *s) {

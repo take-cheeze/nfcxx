@@ -966,6 +966,8 @@ RT_SHARED MV time_from_ns(int64_t sec, int32_t nsec);
 RT_SHARED void time_binop(int op, MV *dst, const MV *a, const MV *b);
 RT_SHARED int time_class_p(const MV *v);
 RT_SHARED int time_eq_values(const MV *a, const MV *b);
+RT_SHARED void time_ratio(MV *dst, int64_t sec, int32_t nsec, double fd);
+RT_SHARED int time_of_ratio(const MV *v, int64_t scale, int64_t *sec, int32_t *nsec, double *rest);
 RT_SHARED void time_floor_ceil(MV *dst, const MV *recv, int mode);
 RT_SHARED uint64_t time_hash_code(const MV *v);
 RT_SHARED void time_init(const MV *obj, long argc, long kw);
