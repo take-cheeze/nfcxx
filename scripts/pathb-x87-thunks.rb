@@ -210,7 +210,8 @@ def x87_thunks_asm(forms, il)
         cls = sname(f[4])
         res = f[5].to_s
         headers ||= il.scan(/^(?:export )?function [^\n]*/).join("\n")
-        defined = headers.include?("$#{Qbe.symbol("__nfcxx_ldr_" + sname(f[2]))}(")
+        ldr = "$" + Qbe.symbol("__nfcxx_ldr_" + sname(f[2]))
+        defined = headers.include?(ldr + "(") || headers.include?(ldr + ".nfcxxhid(") # the second: its result is in x8 (pathb-hidden-entry)
         out << A64Thunks.entry(name, linkage, cls, res) if defined
       end
       next

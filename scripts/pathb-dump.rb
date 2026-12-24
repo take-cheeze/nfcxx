@@ -154,6 +154,19 @@ if fe_dialect == "clang" && lang == "c++"
   clang_opts = ["--clang_version=#{cv}"] if cv
 end
 
+# macOS: another unit's thread_local is reached through the wrapper _ZTW which that unit defines, as with clang
+env["NFCXX_IR_TLS_WRAPPERS"] = "1" if RUBY_PLATFORM.include?("darwin") && target.empty? && lang == "c++"
+
+# arm64 hosts: the ABI's va_list (scripts/setup-pathb.sh). Not for the x86-64 code of an Intel Mac, whose va_list is the System V one
+if target.empty? && !cuda_device && RUBY_PLATFORM.match?(/aarch64|arm64/) && !ENV["PATHB_QBE_TARGET"].to_s.start_with?("amd64")
+  if RUBY_PLATFORM.include?("darwin")
+    env["NFCXX_IR_VA_LIST"] = "pointer"
+    env["NFCXX_IR_VALIST_PTR"] = "1"
+  else
+    env["NFCXX_IR_VA_LIST"] = "aapcs64"
+  end
+end
+
 target_opts = []
 # mingw64 (Windows x64, docs/notes/pathb-windows.md) may be hosted: the headers are MinGW-w64's, as its g++ sees them
 # (NFCXX_CXX / NFCXX_CC default to x86_64-w64-mingw32-g++ / -gcc for the include list and the GNU version).
