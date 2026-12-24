@@ -4475,9 +4475,22 @@ static const char *struct_member_key(const MV *recv, const MV *idx) {
   const MClassX *x = cls_xr(obj_of(recv)->cls);
   char msg[200];
   long i;
-  if (tag_of(idx) == MRBBC_SYM || tag_of(idx) == MRBBC_STR) {
-    const char *name = tag_of(idx) == MRBBC_SYM ? sym_of(idx) : str_of(idx)->p;
-    const size_t len = tag_of(idx) == MRBBC_SYM ? strlen(name) : (size_t)str_of(idx)->len;
+  const char *name = NULL;
+  size_t len = 0;
+  switch (tag_of(idx)) {
+  case MRBBC_SYM:
+    name = sym_of(idx);
+    len = strlen(name);
+    break;
+  case MRBBC_STR: {
+    const MStr *str = str_of(idx);
+    name = str->p;
+    len = (size_t)str->len;
+    break;
+  }
+  default: break;
+  }
+  if (name != NULL) {
     for (i = 0; i < x->nsmembers; i++) {
       const char *key = x->smembers[i] + 1; /* past the @ */
       if (strlen(key) == len && memcmp(key, name, len) == 0) return x->smembers[i];
