@@ -107,6 +107,13 @@ module ScriptWorldMrbbcBuild
       ssa = File.join(dir, 'program.ssa')
       ruby_env, ruby = self.ruby
       File.binwrite(ssa, capture(ruby_env.merge(record_env), *ruby, *record, File.join(root, 'scripts/pathb-qbe-emit.rb'), ir))
+      # MRBBC_FRAME_REGS=1: the registers of the methods' frames in temporaries (its constants are MRBBC_VALUE=8's, and frames
+      # that count references (MRBBC_RC_ROOTS) need every store)
+      frame_regs = ENV['MRBBC_FRAME_REGS'] == '1' && value == '8' && !rt_cflags.include?('MRBBC_RC_ROOTS')
+      if frame_regs
+        require File.join(root, 'scripts/pathb-qbe-frame')
+        File.binwrite(ssa, PathbQbeFrame.run(File.read(ssa)))
+      end
       asm = File.join(dir, 'program.s')
       File.binwrite(asm, capture(qbe, ssa))
       runtime = File.join(root, 'tests/mrbbc/runtime')
@@ -137,6 +144,7 @@ module ScriptWorldMrbbcBuild
                                      ['mrbrt.c', *MrbbcRuntimeCache::GEM_PARTS.values, 'uv_driver.c'].map { |c| File.join(runtime, c) } +
                                        MrbbcRuntimeCache.host_sources),
                       [qbe, lower, onig_lib], lower_sources)
+        inputs << File.join(root, 'scripts/pathb-qbe-frame.rb') if frame_regs
       end
       File.rename(exe, File.join(output, target))
       File.rename(ir, ir_output) if ir_output

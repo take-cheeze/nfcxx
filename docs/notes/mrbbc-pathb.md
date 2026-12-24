@@ -5752,6 +5752,42 @@ concatenated files marked `# ---- PATH` back into them when `RT_CFLAGS` has the 
 file and its own line (`ScriptWorldMrbbcBuild.lower_ir` takes the list). `tests/mrbbc/backtrace/run.sh` is the test (the C
 backend, a two-file program, the default and the `MRBBC_BACKTRACE=1` output).
 
+### Frame registers in temporaries (`MRBBC_FRAME_REGS=1`)
+
+Off by default, a prototype. Every VM register lives in the method's frame, which the collector scans, so each bytecode instruction
+loads and stores memory: 21 % of the instructions `tools/battlesim/rpg2k.rb` runs. `scripts/pathb-qbe-frame.rb` is a pass over
+the QBE IL (after `pathb-qbe-emit.rb`, before QBE; `scripts/mrbbc-run` and the suite run it with `MRBBC_FRAME_REGS=1`, for `MRBBC_VALUE=8`)
+that gives a word of a frame a slot of its own whose address does not escape, which QBE turns into a temporary.
+
+- It assumes nothing about types or about the program (no closed-world rule). It relies on this only: a frame's memory is read by calls
+  (the collector, a callee, a helper given the register's address). The memory is brought up to date before a call where it matters, and a word that is
+  read later is loaded again after the call.
+- A call needs a word when the function loads it later, when the callee gets its address (`READS` lists the helpers that read only one or two
+  words; any other may read all the words from the address on), or when a value made from it (the object, a pointer to an Array's elements) is used after the
+  call, since the frame is what keeps that object alive. **An entry in `READS` that is too small is a miscompile**: read the helper first.
+- Any other word may keep an older value in memory: the collector has seen it at every collection since, so it is still a valid object. A store that may be a
+  word's first, and a store of nil (the live-root clears), always go to memory.
+- A function that makes a block, runs a protected region or calls `setjmp` is left alone (`CAPTURES`), and so is a frame whose address goes anywhere the
+  pass does not follow. `MRBBC_RC_ROOTS` counts the references of a frame's stores, so `mrbbc_build.rb` leaves the pass out there.
+- Each word is kept by *write-back* (stores stay in the temporary; calls write it) or by *write-through* (stores go to memory, the
+  temporary saves the loads), whichever has fewer estimated memory accesses (8 times more per loop, 16 times less on a branch to a slow path),
+  and only if it saves 40 % of them. Keeping every word made the simulator slower (1,620 battles/s to 1,120): registers live
+  over 5 to 10 calls were stored and loaded at each.
+
+QBE also needed a change (`gcm.c` in `scripts/qbe-amd64.patch`, for every program): the address of a stack slot plus a constant is made again at each
+call that takes it. It was computed once and then kept in a register, or spilled, for the whole function.
+
+| `rpg2k.rb`, battles/s on one core | |
+| --- | --- |
+| before | 1,617 |
+| the QBE change | 1,665 |
+| the pass alone | 1,610-1,660 |
+| both | 1,760 |
+
+Per step in small loops (ns, before and with both): a counting loop 2.1 and 1.45, a clamp 6.8 and 5.0, an Array read 3.3 and 2.8, a call 5.5 and 4.7. The pass
+takes about 9 s on the simulator's 790,000 lines of IL under CRuby (its build took 9 s in all), which is why it is not on by default.
+`frame_regs.rb` is its test; the suite runs that program with the pass, and collecting at each allocation, on every run.
+
 ## Deviations from mruby
 
 - **Integer overflow.** mruby promotes an integer past 64 bits (an overflowing `+ - *`, `INT_MIN / -1`) to a Bignum, and so

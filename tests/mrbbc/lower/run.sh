@@ -88,6 +88,8 @@ c_emit() {
   fi
 }
 VALUE=${MRBBC_VALUE:-8}
+# MRBBC_FRAME_REGS=1 runs scripts/pathb-qbe-frame.rb on each program's QBE IL (frame registers in temporaries)
+FRAME_REGS=${MRBBC_FRAME_REGS:-0}
 RT_CFLAGS=${RT_CFLAGS:-}
 RT_LIBS=${RT_LIBS:-}
 TARGET=${MRBBC_TARGET:-host}
@@ -253,6 +255,11 @@ build() {
   fi
   qbe_emit "$work/$base.ir" > "$work/$base.ssa" 2> "$work/$base.err" \
     || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
+  if [ "$FRAME_REGS" = 1 ]; then
+    ruby "$root/scripts/pathb-qbe-frame.rb" "$work/$base.ssa" > "$work/$base.frame.ssa" 2> "$work/$base.err" \
+      || { echo "frame registers: $(head -n 5 "$work/$base.err")"; return 1; }
+    mv "$work/$base.frame.ssa" "$work/$base.ssa"
+  fi
   "$QBE" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "qbe: $(cat "$work/$base.err")"; return 1; }
   # shellcheck disable=SC2086
   cc $RT_CFLAGS -o "$work/$base" "$work/$base.s" "$work/mrbrt.o" "$work/driver.o" "$onig_lib" -lm $RT_LIBS || { echo "link"; return 1; }
@@ -1011,6 +1018,23 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ prune_uncalled == $MRBBC_LOWER_ONLY ]]; 
      ! grep -q 'prunes nothing' "$work/prune_strict.err"; then
     echo "FAIL prune: $kept functions, $pruned with --prune-uncalled (10 fewer expected), $strict with =strict (1 expected)"
     fail=1
+  fi
+fi
+
+# MRBBC_FRAME_REGS=1 on frame_regs.rb, whatever the suite's own setting: words are kept in temporaries, and the program gives the
+# reference's value, also when each allocation collects.
+if [ "$BACKEND" = qbe ] && [ "$VALUE" = 8 ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ frame_regs == $MRBBC_LOWER_ONLY ]]; }; then
+  value_ref "$dir/frame_regs.rb" "$work/frame_regs_ref.rb"
+  "$MRUBY" "$work/frame_regs_ref.rb" > "$work/frame_regs_on.ref"
+  if ! msg=$(FRAME_REGS=1 && build "$dir/frame_regs.rb" frame_regs_on); then
+    echo "FAIL frame_regs with MRBBC_FRAME_REGS=1: $msg"
+    fail=1
+  else
+    for threshold in 1 100000; do
+      MRBBC_GC_THRESHOLD=$threshold "$work/frame_regs_on" 2>&1 | cmp -s - "$work/frame_regs_on.ref" \
+        || { echo "FAIL frame_regs with MRBBC_FRAME_REGS=1, MRBBC_GC_THRESHOLD=$threshold"; fail=1; }
+    done
+    grep -q '^	%f[0-9]* =l alloc8 8' "$work/frame_regs_on.ssa" || { echo "FAIL frame_regs: no word is kept in a temporary"; fail=1; }
   fi
 fi
 

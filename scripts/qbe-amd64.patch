@@ -417,3 +417,26 @@
 +		filluse(fn);
 +		for (n=0; n<fn->nblk; n++)
 +			packedblock(fn, fn->rpo[n]);
+diff --git a/gcm.c b/gcm.c
+--- a/gcm.c
++++ b/gcm.c
+@@ -408,0 +409,16 @@
++/* the address of a stack slot plus a
++ * constant: one lea wherever it is made */
++static int
++slotaddr(Fn *fn, Ref r)
++{
++	Ins *i, *a;
++
++	if (rtype(r) != RTmp || !(i = fn->tmp[r.val].def))
++		return 0;
++	if (i->op != Oadd || rtype(i->arg[0]) != RTmp
++	|| rtype(i->arg[1]) != RCon)
++		return 0;
++	a = fn->tmp[i->arg[0].val].def;
++	return a && isalloc(a->op);
++}
++
+@@ -424,0 +441,2 @@
++			else if (i->op == Oarg && slotaddr(fn, i->arg[0]))
++				sinkref(fn, b, &i->arg[0]);
