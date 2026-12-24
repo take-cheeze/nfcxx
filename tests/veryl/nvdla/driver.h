@@ -13,19 +13,23 @@ struct Layer {
     // Each kernel has a channel of its own as its input (c == k; its other weights are 0). With max too, the maximum of the products takes the
     // place of their sum. So weights of 1 make a pooling: of the maximum, or of the average with a multiplier and shift for 1 / (kw * kh).
     bool depthwise, max;
+    // The sum of two tensors of the same shape, each times a weight: a depthwise kernel of two rows, the first in one of them and the second
+    // in the other. depthwise is set, c == k and all of the kernel's size and stride 1. A kernel's weights are two atoms.
+    bool sum;
     int ow() const { return (left + w + right - kw) / sx + 1; }
     int oh() const { return (top + h + bottom - kh) / sy + 1; }
     int pixels() const { return image ? 8 / c : 1; }
     int atoms() const { return image ? (kw + pixels() - 1) / pixels() : depthwise ? 1 : surfaces(); } // that a step's kernel row or column needs
     int surfaces() const { return (c + 7) / 8; }
     int columns() const { return image ? 1 : kw; }                                    // steps along a kernel's row, for each of them
+    int rows() const { return sum ? 2 : kh; }
     int line() const { return image ? left + w + right : w; }                         // atoms
     int line_bytes(int k) const { return line() * (image ? 1 : depthwise ? k / 8 : surfaces()) * 8; } // in the module's memory, for k kernels
     int kernels() const { return (k + KERNELS - 1) / KERNELS * KERNELS; }
-    int kernel_bytes() const { return columns() * kh * atoms() * 8; }
+    int kernel_bytes() const { return columns() * rows() * atoms() * 8; }
     int in_bytes() const { return image ? w * h * c : w * h * surfaces() * 8; }
     int out_bytes() const { return ow() * oh() * ((k + 7) / 8) * 8; }
-    long macs() const { return (long)k * ow() * oh() * kw * kh * (depthwise ? 1 : c); }
+    long macs() const { return (long)k * ow() * oh() * kw * rows() * (depthwise ? 1 : c); }
     // Which weight of kernel n is at byte `b` of its atom `a` in column `s`: false for none, which has to be 0.
     bool weight_at(int n, int a, int s, int b, int &column, int &channel) const {
         if (depthwise) return column = s, channel = n, b == n % 8;
@@ -49,6 +53,7 @@ inline Plan plan(const Layer &l) {
         const int in_lines = FEATURES / l.line_bytes(k);
         int by_input = l.h <= in_lines ? oh : in_lines < l.kh ? 0 : (in_lines - l.kh) / l.sy + 1;
         if (l.image && l.line() * l.c > 1023) by_input = 0; // the registers of the window
+        if (l.sum) by_input = k == 8 ? in_lines / 2 : 0;    // 8 channels at a time, of both tensors
         int lines = OUTS / (ow * k);
         if (lines > by_input) lines = by_input;
         if (lines > oh) lines = oh;
@@ -96,9 +101,10 @@ inline void execute(const Run &r, Ran &ran) {
 // With `kept` the weights are in the module's memory from row weight_row on, after `load` bytes from weight went to its start
 // (those of all layers, with the first; 0 for none).
 // feature: w * h atoms for each 8 channels, without gaps, or the image; weight, operand and out as conv.cpp has them, for the whole layer.
+// other: the second tensor of a sum.
 template <typename To>
 void prepare(const Layer &l, const Plan &p, const int8_t *feature, const int8_t *weight, const int16_t *operand, int8_t *out, To to_run,
-             bool kept = false, int weight_row = 0, int load = 0) {
+             bool kept = false, int weight_row = 0, int load = 0, const int8_t *other = nullptr) {
     const int ow = l.ow(), oh = l.oh(), kernels = l.kernels(), line = l.line();
     Run r = {};
     r.arg_w = r.arg_line = line, r.arg_atoms = l.atoms(), r.arg_kw = l.columns(), r.arg_kh = l.kh, r.arg_sx = l.sx, r.arg_sy = l.sy;
@@ -129,15 +135,20 @@ void prepare(const Layer &l, const Plan &p, const int8_t *feature, const int8_t 
             // The input stays if it is all there.
             r.dma_feature_load = k > 0 && p.lines >= oh && !l.depthwise ? 0 : l.image ? (to - from) * l.w * l.c + base % 4 : (to - from) * l.w * 8;
             r.dma_out_base = (uint32_t)(out + (k * oh + y * 8) * ow), r.dma_out_store = ow * lines * 8;
+            if (l.sum) { // both strips are in the memory, one behind the other, and that is how far a kernel's rows are apart
+                r.arg_kh = 2, r.arg_h = lines + 1, r.arg_line = lines * line, r.arg_step_row = line, r.arg_surface = 0;
+                r.dma_feature_more = 1, r.dma_feature_stride = (uint32_t)other - (uint32_t)feature;
+            }
             to_run(r);
             r.dma_weight_load = r.dma_operand_load = 0;
         }
     }
 }
 
-inline Ran run_layer(const Layer &l, const Plan &p, const int8_t *feature, const int8_t *weight, const int16_t *operand, int8_t *out) {
+inline Ran run_layer(const Layer &l, const Plan &p, const int8_t *feature, const int8_t *weight, const int16_t *operand, int8_t *out,
+                     const int8_t *other = nullptr) {
     Ran ran;
-    prepare(l, p, feature, weight, operand, out, [&](const Run &r) { execute(r, ran); });
+    prepare(l, p, feature, weight, operand, out, [&](const Run &r) { execute(r, ran); }, false, 0, 0, other);
     return ran;
 }
 #endif

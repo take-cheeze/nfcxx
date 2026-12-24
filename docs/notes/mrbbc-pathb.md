@@ -1896,6 +1896,14 @@ pattern, no jump lands on the call or the `GETIDX`, no protected region starts t
 exit (`plain_pc`, `pend_leave`). A literal run of the main program or a class body (`mrbbc_lit_run`) stops before such an
 array. The run's own `ARRAY` also makes one allocation (`mrbbc_ary_lit`).
 
+**Temporaries that are not made** (`temp_read`, `core_op` in `lower_irep`). ARY_OPERAND, CHR_EQ, RANGE_INDEX and PIECE below
+are one rewrite: a value that only the operator after it reads is not made, and a runtime form of the operator reads its
+parts; for the receivers that form does not answer for, the value is made and the ordinary code runs. A rule of this kind
+asks `temp_read` whether the operator is all that reads the temporary (the same straight-line code, no other rule's operator,
+no Float left unboxed, no clears in between) and `core_op` for the operator's name, which is empty unless its method is the
+core's (the closed-world condition). `temp_answered` and `temp_ahead` in `lower_insn` emit the jump past the operator, for a
+form tried at the operator or at the instruction before it. A new rule needs only its runtime form and its table of names.
+
 **Literal arrays that are only an operand** (ARY_OPERAND, `ary_operand` in `lower_irep`). The array is a temporary and the
 instruction right after it is `x == [a, b]`, `x != [a, b]`, `x + [a, b]` (`v += [a]`), `h[[a, b]]`, or a blockless `key?`, `has_key?`,
 `include?`, `member?` or `concat` with the array as its one argument. The `ARRAY` emits nothing, so the items stay in their registers, and the
@@ -1947,6 +1955,28 @@ program class or an Array, with bounds that are Integers or nil, it gives the sl
 other receiver or bound the Range is made and the ordinary code runs, so bounds of another class raise as before. A Range
 that a local holds is made. A receiver register that stands for an Array that is not made (a rest parameter, a parameter
 passed as values) is left alone. The closed-world conditions are those of ARY_OPERAND (`ary_operand_core` for `[]`).
+
+**Strings that are only appended or added** (PIECE, `piece_next` in `lower_irep`). A String that only the next instruction
+reads, to append it or add it, is not made:
+
+- the literal pieces of an interpolation (`"a#{x}lit"`): `mrbbc_strcat_lit` appends the bytes. A `STRCAT` of a String calls
+  no method, so this has no closed-world condition;
+- `s << "lit"` and `s << i.chr` (0 to 127): `mrbbc_append_lit` and `mrbbc_append_chr`, for a String of no program class that
+  is not frozen;
+- `s + "lit"`: `mrbbc_add_lit` makes the sum, for a String of no program class.
+
+For any other receiver or operand the String is made and the ordinary code runs. The closed-world conditions are those of
+ARY_OPERAND (`ary_operand_core` for `<<`, `chr` and `+`). The jump of an answered site passes over the operator's own code,
+so nothing after it may depend on what that code sets: the sum of a literal is never kept as an unboxed Float (`ary_rhs`),
+whose flag the operator's code would clear.
+
+**Sums that append to their left operand** (OWN_SUM, `own_add` in `lower_irep`). `"(" + x + ")"` copied everything so far at
+each `+`. The String of the `STRING` is new and in a temporary, and until the `ADD` that reads it only registers above it are
+written, in the same straight-line code, so nothing else holds it. A core `+` gives a new String again or raises, and so does
+an interpolation, so each `ADD` of the chain is one that may append: `mrbbc_append_own` for two Strings of one encoding, and
+`mrbbc_append_lit` for a literal (PIECE). For another operand the ordinary code runs. A chain that starts with any other value
+(`x + "a" + y`) is left out: a program's `+` may give a String that it keeps. The closed-world condition is that `+` is the
+core's (`ary_operand_core`). As with PIECE, neither the sum nor its operands are kept as unboxed Floats (`ary_rhs`).
 
 **Multiple values returned without an array** (`multi_ret`). Some method bodies give a new literal array of the same n
 values (2 to 16) at every return, for example `def pair(a, b) = [a + b, a - b]`. The conditions are:
@@ -4159,6 +4189,12 @@ of `RPG2k#initialize`. A constant of a `class << x` body is `Outer::<<::NAME` an
 `const_set`, `remove_const`, `const_get` or `autoload`, or defines `const_missing`, has no closed constants.
 `--static-const-report` counts the reads by outcome and lists the
 names that stay lookups. Not valid where a read before an `include` or a definition in a method must raise.
+
+### `remove_const` of a class
+
+The class stays in the registry with `MClass.gone` set, which every lookup by name skips; the classes nested in it become entries
+of its constants, and assigning it to its old name brings it back. A lexical scope is a name (`"Outer::Item"`), so once a new class
+has the name, the old class's methods read a constant from the new class first and from the old one when the new has none.
 
 CORE_CONSTS (on with closed constants, `--no-core-consts` turns it off): the classes and modules of the core layer
 (`Array`, `String`, `Hash`, `Integer`, `Float`, `Symbol`, `Object`, `Kernel`, `Comparable`, `StandardError` and the like)

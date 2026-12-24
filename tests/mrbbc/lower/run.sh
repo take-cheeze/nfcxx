@@ -966,6 +966,40 @@ for form in "rngix:2" "rngix_other:2" "rngix_def:0" "rngix_alias:0" "rngix --mod
   fi
 done
 
+# PIECE: a literal or an Integer#chr that is only appended or added is tried without its String. A def or alias of the operator
+# (or of chr) in a core class and --module keep the String; the literal of an interpolation calls no method, so nothing does.
+printf 'def l(o) = o << "lit"\ndef c(o, i) = o << i.chr\ndef a(o) = o + "lit"\ndef s(x) = "a#{x}lit"\nl("".dup) + c("".dup, 65) + a("q") + s(1)\n' > "$work/piece.rb"
+{ printf 'class Bag\n  def <<(o) = o\n  def +(o) = o\n  def chr = 1\nend\n'; cat "$work/piece.rb"; } > "$work/piece_other.rb"
+{ printf 'class String\n  def <<(o) = o\nend\n'; cat "$work/piece.rb"; } > "$work/piece_app.rb"
+{ printf 'class Integer\n  alias chr to_s\nend\n'; cat "$work/piece.rb"; } > "$work/piece_chr.rb"
+{ printf 'class String\n  define_method(:+) { |o| o }\nend\n'; cat "$work/piece.rb"; } > "$work/piece_add.rb"
+for form in "piece:1 1 1 1" "piece_other:1 1 1 1" "piece_app:0 0 1 1" "piece_chr:1 0 1 1" "piece_add:1 1 0 1" "piece --module=100,100:0 0 0 1"; do
+  # shellcheck disable=SC2086
+  aryinc_ir ${form%%:*} > "$work/piece.ir" || fail=1
+  got=
+  for f in append_lit append_chr add_lit strcat_lit; do got="$got $(grep -c "&\"mrbbc_$f\" " "$work/piece.ir")"; done
+  if [ "$got" != " ${form#*:}" ]; then
+    echo "FAIL piece: ${form%%:*} has$got, expected ${form#*:}"
+    fail=1
+  fi
+done
+
+# OWN_SUM: the sums of a literal append to it. Not the first sum of another value, not across a jump, and not when a core class
+# may have a + of the program's, nor with --module.
+printf 'def par(x) = "(" + x + ")"\ndef three(x) = "#{x}:" + x + "," + x\ndef first(x, y) = x + y + x\ndef jump(x) = "[" + (x ? x : "n") + "]"\npar("a") + three("b") + first("c", "d") + jump("e")\n' > "$work/own_sum.rb"
+{ printf 'class Bag\n  def +(o) = o\nend\n'; cat "$work/own_sum.rb"; } > "$work/own_sum_other.rb"
+{ printf 'class String\n  alias plus +\n  def +(o) = plus(o)\nend\n'; cat "$work/own_sum.rb"; } > "$work/own_sum_own.rb"
+for form in "own_sum:3 2 1" "own_sum_other:3 2 1" "own_sum_own:0 0 0" "own_sum --module=100,100:0 0 0"; do
+  # shellcheck disable=SC2086
+  aryinc_ir ${form%%:*} > "$work/own_sum.ir" || fail=1
+  got=
+  for f in append_own append_lit add_lit; do got="$got $(grep -c "&\"mrbbc_$f\" " "$work/own_sum.ir")"; done
+  if [ "$got" != " ${form#*:}" ]; then
+    echo "FAIL own_sum: ${form%%:*} has$got, expected ${form#*:}"
+    fail=1
+  fi
+done
+
 # --prune-uncalled leaves out the functions of the pruned bodies and their blocks (prune_uncalled: the 8 bodies and the
 # blocks of unused_helper and top_dead); --prune-uncalled=strict prunes nothing where a send's name is computed.
 # shellcheck disable=SC2086

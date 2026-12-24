@@ -167,7 +167,7 @@ struct Lower {
       case OP_EQ: case OP_NE: case OP_SEQ: case OP_SNE: case OP_LT: case OP_LE: case OP_GT: case OP_GE: case OP_NOT: case OP_NEG:
       case OP_PLUS: case OP_BNOT: case OP_TYPEOF: case OP_INC: case OP_DEC: case OP_TONUM: case OP_JMP: case OP_JMP_F: case OP_JMP_T:
       case OP_JMP_F_KEEP: case OP_JMP_T_KEEP: case OP_JMP_NN_KEEP: case OP_OPT_JMP: case OP_CALL: case OP_NEW: case OP_RETURN:
-      case OP_RETURN_UNDEF: case OP_NEW_OBJECT: case OP_NEW_ARRAY: case OP_ARRAY_PUSH: case OP_INIT_PROP: case OP_CLOSURE:
+      case OP_RETURN_UNDEF: case OP_NEW_OBJECT: case OP_NEW_ARRAY: case OP_ARRAY_PUSH: case OP_INIT_PROP: case OP_INIT_ELEM: case OP_CLOSURE:
       case OP_JF_LT: case OP_JF_LE: case OP_JF_GT: case OP_JF_GE: case OP_INC_LOCAL: case OP_INC_CELL: case OP_TO_KEY:
       case OP_PUSH_NEW_TARGET: case OP_FOR_OF_NEXT: case OP_TRY_PUSH: case OP_TRY_POP: return true;
       default: return false;
@@ -194,6 +194,12 @@ struct Lower {
           case OP_INIT_LOCAL: case OP_INIT_SLOT: l[code[i].a] = false; break;
           case OP_SET_LOCAL: l[code[i].a] = tdz[code[i].a]; break;  // it looks whether the binding is initialized
           case OP_GET_LOCAL: case OP_INC_LOCAL: case OP_ITER_CLOSE: l[code[i].a] = true; break;
+          case OP_INIT_THIS:
+            if (!code[i].b) l[code[i].a] = true;
+            break;
+          case OP_RETURN: case OP_RETURN_UNDEF:  // DERIVED_THIS: the caller takes `this` from its variable
+            if (p->this_slot >= 0) l[p->this_slot] = true;
+            break;
           default: break;
         }
         if (l != live[i]) {
@@ -276,6 +282,11 @@ struct Lower {
     for (int i = 0; i < static_cast<int>(st.size()); i++)
       if (st[i].dirty && kept(i, st, at)) r += fmt("B[%d] = ", i) + boxed(use(i, st[i]), st[i]) + "; ";
     return r;
+  }
+  // A return from a derived class's constructor: see StateImpl::construct_result.
+  std::string store_this() {
+    int i = p->this_slot;
+    return i >= 0 && !in_memory[i] && s[i].k != DEAD && s[i].dirty ? fmt("B[%d] = ", i) + boxed(use(i, s[i]), s[i]) + "; " : std::string();
   }
   // Leaves to the evaluator at this instruction, of which nothing has been done.
   std::string bail() {
@@ -706,7 +717,7 @@ struct Lower {
       case OP_GET_METHOD: {
         std::string b = box(top());
         out("{ Value t, o = " + b + ";");
-        out("if (!AOT_LIKELY(aot_get_fast(o, " + name_of(i) + ", " + site(k) + ", t))) { " + slow("aot_get_prop(I, o, " + name_of(i) + ", " + site(k) + ")") + " t = I.aot_ret; }");
+        out("{ " + slow("aot_get_method(I, o, " + name_of(i) + ", " + site(k) + ")") + " t = I.aot_ret; }");
         pop();
         push(val(), "t");
         push(val(), "o");
@@ -850,21 +861,20 @@ struct Lower {
 
       case OP_CALL: case OP_NEW: {
         out(spill(s, k + 1) + fmt("I.sp = B + %d; f->pc = C + %d;", static_cast<int>(s.size()), k + 1));
-        out(fmt("if (!aot_call(I, %d, %s, K, %d)) return A_THROW;", static_cast<int>(i.a), i.op == OP_NEW ? "true" : "false", static_cast<int>(i.b)));
-        out("if (I.fp != f) return A_RELOAD;");
+        out(fmt("if (int r = %s(I, %d, K, %d); r != A_RETURN) return r;", i.op == OP_NEW ? "aot_new" : "aot_call", static_cast<int>(i.a), static_cast<int>(i.b)));
         for (int j = 0; j < static_cast<int>(s.size()); j++)
           if (kept(j, s, k + 1)) s[j].dirty = false;
         pop(i.a + 2);
-        push(val(), "I.sp[-1]");
+        push(val(), "I.aot_ret");
         out("I.sp = TOP;");
         break;
       }
       case OP_RETURN:
-        out("I.aot_ret = " + box(top()) + "; return A_RETURN;");
+        out(store_this() + "I.aot_ret = " + box(top()) + "; return A_RETURN;");
         return true;
-      case OP_RETURN_UNDEF: out("I.aot_ret = Value(); return A_RETURN;"); return true;
+      case OP_RETURN_UNDEF: out(store_this() + "I.aot_ret = Value(); return A_RETURN;"); return true;
 
-      case OP_NEW_OBJECT: push(val(), "ov(I.new_object())"); break;
+      case OP_NEW_OBJECT: push(val(), fmt("aot_new_object(I, %d)", static_cast<int>(i.a))); break;
       case OP_NEW_ARRAY: {
         std::string e;
         for (int j = i.a; j >= 1; j--) e += (e.empty() ? "" : ", ") + box(top(j));
@@ -879,8 +889,12 @@ struct Lower {
         pop();
         break;
       case OP_INIT_PROP:
-        out("I.set_data(as_obj(" + use(top(2)) + "), " + name_of(i) + ", " + box(top()) + ", P_ALL);");
+        out("aot_init_prop(I, as_obj(" + use(top(2)) + "), " + name_of(i) + ", " + box(top()) + ");");
         pop();
+        break;
+      case OP_INIT_ELEM:
+        out("if (!aot_init_elem(as_obj(" + use(top(3)) + "), " + box(top(2)) + ", " + box(top()) + ")) " + bail());
+        pop(2);
         break;
       case OP_CLOSURE: push(val(), fmt("ov(I.make_closure(f, %d))", static_cast<int>(i.a))); break;
       case OP_FOR_OF_NEXT:  // a built-in's iterator; any other is the evaluator's to call
@@ -931,15 +945,16 @@ struct Lower {
     flow(at, st);
   }
 
-  // Whether the lowered code is likely to win back what entering it costs: each call of a JavaScript function leaves it
-  // and enters it again, and an evaluated function has its instructions fused.
+  // Whether the lowered code is likely to win back what entering it costs. Lowered functions call each other without the
+  // evaluator, so a small one is worth it too: its callers would leave their own lowered code to have it evaluated. Not
+  // worth it is code that runs once (a script without a loop), and one mostly left to the evaluator.
   bool pays() const {
-    int calls = 0;
+    int left = 0;
     for (int i = 0; i < n; i++) {
       if ((code[i].op == OP_JMP || code[i].op == OP_JMP_T || code[i].op == OP_JMP_F) && code[i].a <= i) return true;
-      if (code[i].op == OP_CALL || code[i].op == OP_NEW || !supported(code[i].op)) calls++;
+      if (!supported(code[i].op)) left++;
     }
-    return n >= least_run * (1 + calls);
+    return !p->is_script && n >= least_run * left;
   }
 
   bool run(std::string& text, const std::string& name, std::vector<int>& at) {
@@ -955,7 +970,7 @@ struct Lower {
       if (x.op == OP_TRY_PUSH) has_try = true;
       if (x.op == OP_GET_CELL || x.op == OP_SET_CELL || x.op == OP_INIT_CELL || x.op == OP_NEW_CELL || x.op == OP_FRESH_CELL || x.op == OP_INC_CELL) in_memory[x.a] = true;
       if (x.op == OP_INIT_SLOT) tdz[x.a] = true;
-      supported_at[i] = supported(x.op);
+      supported_at[i] = supported(x.op) && !(x.op == OP_INIT_ELEM && x.b);  // b: it names a function
       all_ops[op_name(x.op)]++;
       if (!supported_at[i]) left_ops[op_name(x.op)]++;
       int fall = 0, jump = 0;
