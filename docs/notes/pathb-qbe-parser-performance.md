@@ -46,7 +46,8 @@ as elapsed time. Local logs and raw timings are under
 ## QBE's own parser (`3rd/qbe/parse.c`)
 
 The IL that `scripts/pathb-ssa-build` writes is read by QBE's parser, in `build/qbe/qbe` and in process in qbemir
-(`docs/notes/qbe-mir.md`, "Translation cost"). Most of that parser's time was bookkeeping, not parsing: on
+(`docs/notes/qbe-mir.md`, "Translation cost"; since 2026-12-24 qbemir has a reader of its own, `tools/qbe-mir/il-parse.c`,
+measured there against this one). Most of that parser's time was bookkeeping, not parsing: on
 `eh_libstdcxx_throw`'s 400 KB of IL (372 functions), 137M instructions in qbemir, 61M of them `memset`. The fork's
 `qbemir-parse-speed` branch (submodule `3rd/qbe`) removes it:
 

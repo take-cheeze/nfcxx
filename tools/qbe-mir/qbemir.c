@@ -1,7 +1,7 @@
 /* qbemir: QBE IL to MIR, compiled to machine code in this process (docs/notes/qbe-mir.md).
 
-   QBE's own parser (3rd/qbe parse.c, util.c, cfg.c, unchanged) reads the IL; each function and data definition is
-   kept, then translated through MIR's API into one MIR module per unit. MIR's generator does register allocation and
+   The reader (il.h, il-parse.c) checks the IL and hands over each function and data definition; they are kept, then
+   translated through MIR's API into one MIR module per unit. MIR's generator does register allocation and
    its own optimizations; QBE's passes do not run. Symbols the unit does not define are imports, resolved at link time
    by the other units' exports and then by dlsym in this process.
 
@@ -13,7 +13,8 @@
    - aggregates by value are classified by the target's C ABI (qbemir-<arch>.c: on x86-64 as QBE's amd64/sysv.c does),
      and passed as MIR's block arguments of the matching case (MIR_T_BLK + 1..4, or MIR_T_BLK in memory) or as their
      parts; an aggregate returned in registers is MIR's multiple results;
-   - xadd and cmpxchg are calls of small helpers here (__atomic builtins);
+   - xadd and cmpxchg are calls of small helpers here (__atomic builtins), and so are the volatile loads: MIR may merge,
+     move or drop a load of its own, not a call;
    - QBE's blit is inline loads then stores up to 64 bytes, a call of memmove above.
    - exceptions: every function's code gets an .eh_frame entry, and a function with exception tables an LSDA, both
      registered with the unwinder when MIR makes the code (see "exceptions" below);
@@ -38,17 +39,12 @@
 #include "qbemir.h"
 #include "qbemir-elf.h"
 #include "qbesljit.h"
-/* QBE after MIR: QBE's macros (R, die, ...) would change MIR's headers */
-#include "all.h"
+/* after MIR: its macros (R, INT, ...) would change MIR's headers */
+#include "il.h"
 #include "qbemir-arch.h"
 /* mmap's (MIR's mir-code-alloc.h, through mir.h, defines it as NULL) */
 #undef MAP_FAILED
 #define MAP_FAILED ((void *)-1)
-
-/* ---- what QBE's main.c provides to parse.c, util.c and cfg.c (T: qbemir-<arch>.c) ---- */
-char debug['Z'+1];
-int pic;
-void filluse(Fn *f) { (void)f; die_("qbemir", "filluse is not part of qbemir"); }   /* cfg.c's jthread, not called */
 
 static jmp_buf *failjb;
 static char failmsg[1024];
@@ -70,30 +66,6 @@ fail(const char *fmt, ...)
 	va_list ap;
 	va_start(ap, fmt);
 	failv(fmt, ap);
-}
-
-/* QBE's errors: die_ (cfg.c; util.c keeps its own, renamed at build time, for its out-of-memory cases) and parse.c's
-   err(), whose message and exit(1) parse-hooks.h sends here */
-FILE *qbemir_parse_errf;
-static char *parsemsg;
-static size_t parsemsglen;
-
-void
-qbemir_parse_exit(int status)
-{
-	char *nl;
-	(void)status;
-	fflush(qbemir_parse_errf);
-	fail("%s", (nl = strchr(parsemsg ? parsemsg : "", '\n')) ? (*nl = 0, parsemsg) : parsemsg ? parsemsg : "parse error");
-}
-
-void
-die_(char *file, char *s, ...)
-{
-	va_list ap;
-	(void)file;
-	va_start(ap, s);
-	failv(s, ap);
 }
 
 static void MIR_NO_RETURN
@@ -229,7 +201,7 @@ struct QbeMir {
 	char err[1024];
 };
 
-/* QBE's parser and the translator keep global state, and MIR's generator one state per context: one unit added, one
+/* the translator keeps global state, and MIR's generator one state per context: one unit added, one
    link and (with tiering) one function generated at a time in the process, whichever thread asks (see "tiering") */
 static pthread_mutex_t qlock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -256,6 +228,17 @@ static int64_t rt_cas_l(int64_t *p, int64_t e, int64_t d)
 	return e;
 }
 
+/* the volatile loads: the value extended to 64 bits, a float's or a double's as itself */
+static int64_t rt_vload_sb(const volatile int8_t *p) { return *p; }
+static int64_t rt_vload_ub(const volatile uint8_t *p) { return *p; }
+static int64_t rt_vload_sh(const volatile int16_t *p) { return *p; }
+static int64_t rt_vload_uh(const volatile uint16_t *p) { return *p; }
+static int64_t rt_vload_sw(const volatile int32_t *p) { return *p; }
+static int64_t rt_vload_uw(const volatile uint32_t *p) { return *p; }
+static int64_t rt_vload_l(const volatile int64_t *p) { return *p; }
+static float rt_vload_s(const volatile float *p) { return *p; }
+static double rt_vload_d(const volatile double *p) { return *p; }
+
 /* Path B's helpers (scripts/pathb-ssa-build's ASM_HELPERS, appended to its assembly as weak functions): the same here,
    after the units' own definitions. */
 static void pb_nop(void) {}
@@ -280,7 +263,7 @@ static const char *const pbframenames[3] = {"__pathb_retaddr", "__pathb_frameadd
    on x86-64: CFA = rbp + 16, rbp at CFA - 16, and each callee-saved register where the prologue put it).
 
    A function with exception tables also gets an LSDA in the Itanium C++ ABI's format, as QBE's emitter writes it
-   (3rd/qbe emit.c ehtabend): its call sites, action chains, typeinfos and exception specifications, so libstdc++'s
+   (emit.c's ehtabend): its call sites, action chains, typeinfos and exception specifications, so libstdc++'s
    own __gxx_personality_v0 decides where an exception goes. A call site's range is the code of its call insn, which
    the hook reports by the insn's prototype (each call has its own). Such calls are made through a register, so MIR's
    link does not inline their callee out of the LSDA's reach, nor a callee with exception tables (its pads with it).
@@ -491,6 +474,15 @@ static struct { const char *name; void *addr; } rtsyms[] = {
 	{"qbemir.xadd.l", (void *)rt_xadd_l},
 	{"qbemir.cas.w", (void *)rt_cas_w},
 	{"qbemir.cas.l", (void *)rt_cas_l},
+	{"qbemir.vload.sb", (void *)rt_vload_sb},
+	{"qbemir.vload.ub", (void *)rt_vload_ub},
+	{"qbemir.vload.sh", (void *)rt_vload_sh},
+	{"qbemir.vload.uh", (void *)rt_vload_uh},
+	{"qbemir.vload.sw", (void *)rt_vload_sw},
+	{"qbemir.vload.uw", (void *)rt_vload_uw},
+	{"qbemir.vload.l", (void *)rt_vload_l},
+	{"qbemir.vload.s", (void *)rt_vload_s},
+	{"qbemir.vload.d", (void *)rt_vload_d},
 };
 
 static void *findsym(QbeMir *, const char *);
@@ -1319,7 +1311,7 @@ geninit(QbeMir *q)
 		MIR_gen_set_relocatable(q->ctx, 1);
 }
 
-/* ---- the unit being collected (QBE's parser calls back with each definition) ---- */
+/* ---- the unit being collected (the reader calls back with each definition) ---- */
 typedef struct { size_t off; char *sym; int64_t add; int w; } Rel;   /* w: the reference's width, 8, 4, 2 or 1 */
 typedef struct {
 	char *name;
@@ -1337,9 +1329,8 @@ static size_t ndat;
 static Fn **fns;
 static size_t nfn;
 static uint32_t *fnfile;   /* each function's dbgfile: its number in the context's dfile + 1, or 0 */
-static uint32_t curfile;   /* the parser's last dbgfile, as fnfile has it */
-static Typ *typs;     /* a copy of QBE's typ[] (parse() frees its own at the end of the unit) */
-static int ntyps;
+static uint32_t curfile;   /* the reader's last dbgfile, as fnfile has it */
+static Il il;         /* what the reader made: the functions and the types */
 
 static void *
 xrealloc(void *p, size_t n)
@@ -1464,47 +1455,13 @@ ondata(Dat *d)
 	}
 }
 
-/* keep typ[0..max] (types refer only to earlier ones) */
-static void
-keeptyp(int max)
-{
-	Typ *t;
-	int n;
-
-	if (max < ntyps)
-		return;
-	typs = xrealloc(typs, (max+1) * sizeof typs[0]);
-	for (n = ntyps; n <= max; n++) {
-		t = &typs[n];
-		*t = typ[n];
-		t->name = strdup(typ[n].name);
-		if (typ[n].nunion) {
-			t->fields = xrealloc(0, typ[n].nunion * sizeof typ[n].fields[0]);
-			memcpy(t->fields, typ[n].fields, typ[n].nunion * sizeof typ[n].fields[0]);
-		} else
-			t->fields = 0;
-	}
-	ntyps = max + 1;
-}
-
 static void
 onfunc(Fn *fn)
 {
-	Blk *b;
-	Ins *i;
-	int max, n;
-
-	max = fn->retty;
-	for (b = fn->start; b; b = b->link)
-		for (i = b->ins; i < &b->ins[b->nins]; i++)
-			for (n = 0; n < 2; n++)
-				if (rtype(i->arg[n]) == RType && (int)i->arg[n].val > max)
-					max = i->arg[n].val;
-	keeptyp(max);
 	fns = xrealloc(fns, (nfn+1) * sizeof fns[0]);
 	fnfile = xrealloc(fnfile, (nfn+1) * sizeof fnfile[0]);
 	fnfile[nfn] = curfile;
-	fns[nfn++] = fn;   /* QBE's function pools are not freed until the unit is done */
+	fns[nfn++] = fn;
 }
 
 /* `dbgfile "NAME"`: the source file of the functions after it, for their line numbers (only when the context
@@ -1519,7 +1476,7 @@ ondbgfile(char *f)
 	if (!q || !q->gdb)
 		return;
 	size_t l = strlen(f);
-	char *nm = l >= 2 && f[0] == '"' && f[l - 1] == '"' ? strndup(f + 1, l - 2) : strdup(f);   /* (QBE keeps the quotes) */
+	char *nm = l >= 2 && f[0] == '"' && f[l - 1] == '"' ? strndup(f + 1, l - 2) : strdup(f);   /* (it comes with its quotes) */
 	f = nm;
 	for (n = 0; n < q->ndfile && strcmp(q->dfile[n], f) != 0; n++)
 		;
@@ -1535,12 +1492,12 @@ ondbgfile(char *f)
 static void
 typclass(AClass *a, int ty)
 {
-	if (ty < 0 || ty >= ntyps)
+	if (ty < 0 || ty >= il.ntyp)
 		fail("unknown aggregate type %d", ty);
-	qarch_typclass(a, typs, &typs[ty]);
+	qarch_typclass(a, il.typ, &il.typ[ty]);
 }
 
-/* the class of aggregate type ty, for qbesljit.c (its parser's types are gone by then: this file keeps them) */
+/* the class of aggregate type ty, for qbesljit.c (the reader's, which this file keeps) */
 void
 qmsl_typclass(int ty, int *inmem, int *ncls, int cls[QARCH_MAXCLS], int off[QARCH_MAXCLS], uint64_t *size,
               uint64_t *align)
@@ -1826,7 +1783,7 @@ tlslook(const char *raw, const char *fname)
 static Sym1 *
 tlssym(Con *c)
 {
-	Sym1 *s = tlslook(str(c->sym.id), fn->name);
+	Sym1 *s = tlslook(c->sym.name, fn->name);
 	if (!tlsb)
 		fail("@%s: thread-local data without the block", fn->name);
 	return s;
@@ -1851,7 +1808,7 @@ symaddr(Con *c)
 		}
 		return r;
 	}
-	nm = symname(str(c->sym.id));
+	nm = symname(c->sym.name);
 	r = newreg(MIR_T_I64);
 	EMIT(MIR_MOV, RG(r), MIR_new_ref_op(ctx, itemof(nm)));
 	free(nm);
@@ -1874,8 +1831,6 @@ opnd(Ref r, int k)
 		c = conof(r);
 		if (c->type == CAddr)
 			return RG(symaddr(c));
-		if (c->type == CUndef)
-			return k == Ks ? MIR_new_float_op(ctx, 0) : k == Kd ? MIR_new_double_op(ctx, 0) : IM(0);
 		if (k == Ks) {
 			if (c->flt == 1)
 				return MIR_new_float_op(ctx, c->bits.s);
@@ -2071,6 +2026,23 @@ helpercall(const char *name, int k, MIR_reg_t res, int nargs, MIR_op_t *argv)
 	emit_(MIR_CALL, n, ops);
 }
 
+/* a volatile load, by a helper */
+static void
+vload(Ins *i, MIR_reg_t to)
+{
+	static const char *const nm[] = {"qbemir.vload.sb", "qbemir.vload.ub", "qbemir.vload.sh", "qbemir.vload.uh",
+	                                 "qbemir.vload.sw", "qbemir.vload.uw"};
+	static const char *const bycls[] = {[Kw] = "qbemir.vload.sw", [Kl] = "qbemir.vload.l", [Ks] = "qbemir.vload.s",
+	                                    [Kd] = "qbemir.vload.d"};
+	MIR_var_t arg = {MIR_T_P, "a", 0};
+	MIR_type_t rt = kty(i->cls);
+	const char *f = i->op == Ovload ? bycls[i->cls] : nm[i->op - Ovloadsb];
+	MIR_op_t ops[4] = {MIR_new_ref_op(ctx, proto(0, 1, &rt, 1, &arg)), MIR_new_ref_op(ctx, itemof(f)), RG(to),
+	                   RG(addrreg(i->arg[0]))};
+
+	emit_(MIR_CALL, 4, ops);
+}
+
 static MIR_type_t
 argty(int op, int k)
 {
@@ -2111,7 +2083,7 @@ calleefn(Ref r, int *pbframe)
 	*pbframe = 0;
 	if (rtype(r) != RCon || (c = conof(r))->type != CAddr || c->bits.i || (c->sym.type & SThr))
 		return 0;
-	nm = symname(str(c->sym.id));
+	nm = symname(c->sym.name);
 	s = symfind(nm);
 	free(nm);
 	if (s && s->fn)
@@ -2135,7 +2107,7 @@ pbframefn(Fn *f)
 		for (Ins *i = b->ins; i < &b->ins[b->nins]; i++)
 			if (i->op == Ocall && rtype(i->arg[0]) == RCon) {
 				Con *c = &f->con[i->arg[0].val];
-				if (c->type == CAddr && !c->bits.i && pbframesym(str(c->sym.id)))
+				if (c->type == CAddr && !c->bits.i && pbframesym(c->sym.name))
 					return 1;
 			}
 	return 0;
@@ -2160,7 +2132,7 @@ nothrowcall(Ins *i)
 	if (c->type != CAddr || c->bits.i != 0)
 		return 0;
 	for (uint k = 0; k < fn->nehnothrow; k++)
-		if (fn->ehnothrow[k] == c->sym.id)
+		if (fn->ehnothrow[k] == c->sym.name)
 			return 1;
 	return 0;
 }
@@ -2279,7 +2251,7 @@ call(Ins *i, Ins *a0, Ins *a1)
 	ops[0] = MIR_new_ref_op(ctx, (entry ? newproto : proto)(vararg, nres, rt, nvar, vars));
 	if (rtype(i->arg[0]) == RCon && conof(i->arg[0])->type == CAddr && conof(i->arg[0])->bits.i == 0
 	&& !(conof(i->arg[0])->sym.type & SThr)) {
-		char *s = symname(str(conof(i->arg[0])->sym.id));
+		char *s = symname(conof(i->arg[0])->sym.name);
 		ops[1] = MIR_new_ref_op(ctx, itemof(s));
 		free(s);
 	} else
@@ -2412,6 +2384,9 @@ instr(Ins *i)
 	case Oloaduw: EMIT(MIR_MOV, RG(to), memat(MIR_T_U32, i->arg[0])); return;
 	case Oload:
 		EMIT(movk(k), RG(to), memat(k == Kw ? MIR_T_I32 : kty(k), i->arg[0]));
+		return;
+	case Ovloadsb: case Ovloadub: case Ovloadsh: case Ovloaduh: case Ovloadsw: case Ovloaduw: case Ovload:
+		vload(i, to);
 		return;
 	case Ostoreb: EMIT(MIR_MOV, memat(MIR_T_U8, i->arg[1]), opnd(i->arg[0], Kw)); return;
 	case Ostoreh: EMIT(MIR_MOV, memat(MIR_T_U16, i->arg[1]), opnd(i->arg[0], Kw)); return;
@@ -3452,16 +3427,9 @@ unitclear(void)
 	fnfile = 0;
 	curfile = 0;
 	nfn = 0;
-	for (int n = 0; n < ntyps; n++) {
-		free(typs[n].name);
-		free(typs[n].fields);
-	}
-	free(typs);
-	typs = 0;
-	ntyps = 0;
 	symclear();
 	psigclear();
-	freeall();
+	il_free(&il);
 }
 
 QbeMir *
@@ -3601,7 +3569,7 @@ startups(QbeMir *q, const char *text, size_t len, MIR_item_t *fit)
 		if (sscanf(line + sizeof key - 1, "%31s %d %511s", sect, &prio, sym) != 3)
 			continue;
 		if (strcmp(sect, ".init_array") != 0 && strcmp(sect, ".fini_array") != 0)
-			die("startup section %s is not supported", sect);
+			fail("startup section %s is not supported", sect);
 		for (n = 0; n < nfn; n++) {
 			char *s = symname(fns[n]->name);
 			int eq = strcmp(s, sym) == 0;
@@ -3610,7 +3578,7 @@ startups(QbeMir *q, const char *text, size_t len, MIR_item_t *fit)
 				break;
 		}
 		if (n == nfn)
-			die("startup function %s is not defined in the unit", sym);
+			fail("startup function %s is not defined in the unit", sym);
 		q->st = xrealloc(q->st, (q->nst + 1) * sizeof *q->st);
 		q->st[q->nst++] = (struct Startup){sect[1] == 'f', prio, q->nst, fit[n]};
 	}
@@ -3897,7 +3865,6 @@ static void *
 tiermake(QbeMir *q, struct Tier *t)
 {
 	jmp_buf jb, *old = failjb;
-	FILE *volatile f = 0;
 	char *volatile buf = 0;
 	volatile int stage = 0;   /* 1: MIR's context holds the module */
 	struct TUnit *u = &q->tunit[t->unit];
@@ -3911,13 +3878,6 @@ tiermake(QbeMir *q, struct Tier *t)
 	failjb = &jb;
 	if (setjmp(jb)) {
 		failjb = old;
-		if (f)
-			fclose(f);
-		if (qbemir_parse_errf)
-			fclose(qbemir_parse_errf);
-		qbemir_parse_errf = 0;
-		free(parsemsg);
-		parsemsg = 0;
 		unitclear();
 		tierunit = 0;
 		linking = 0;
@@ -3934,21 +3894,12 @@ tiermake(QbeMir *q, struct Tier *t)
 		fail("the unit's text does not cut into its functions");
 	geninit(q);   /* (a context loaded from the cache's image has no generator yet) */
 	size_t a = u->fn[t->n][0], len = u->fn[t->n][1] - a;
-	buf = xrealloc(0, u->ntypes + len + 1);
+	buf = xrealloc(0, u->ntypes + len);
 	if (u->ntypes)
 		memcpy(buf, u->types, u->ntypes);
 	memcpy(buf + u->ntypes, u->text + a, len);
-	f = fmemopen(buf, u->ntypes + len, "r");
-	if (!f)
-		fail("fmemopen failed");
-	qbemir_parse_errf = open_memstream(&parsemsg, &parsemsglen);
-	parse(f, "tier", ondbgfile, ondata, onfunc);
-	fclose(f);
-	f = 0;
-	fclose(qbemir_parse_errf);
-	qbemir_parse_errf = 0;
-	free(parsemsg);
-	parsemsg = 0;
+	if (il_parse(&il, buf, u->ntypes + len, ondbgfile, ondata, onfunc))
+		fail("%s", il.err);
 	if (nfn != 1 || ndat)
 		fail("%zu functions and %zu data in a function's text", nfn, ndat);
 	snprintf(mname, sizeof mname, "tier%zu", (size_t)(t - q->tier));
@@ -4138,7 +4089,6 @@ addil(QbeMir *q, const char *unit, const char *text, size_t len, int un)
 	jmp_buf jb, *old = failjb;
 	size_t ntier0 = q->ntier, ntunit0 = q->ntunit;
 	void **volatile slcode = 0;   /* the sljit tier: each function's code, or 0 for MIR's */
-	FILE *volatile f;
 	char uname[32];
 	volatile int inmodule = 0;
 
@@ -4146,23 +4096,10 @@ addil(QbeMir *q, const char *unit, const char *text, size_t len, int un)
 		snprintf(q->err, sizeof q->err, "%s: the context %s", unit, q->linked ? "is linked" : "is broken");
 		return -1;
 	}
-	f = fmemopen((void *)text, len, "r");
-	if (!f) {
-		snprintf(q->err, sizeof q->err, "%s: fmemopen failed", unit);
-		return -1;
-	}
 	ctx = q->ctx;
 	failjb = &jb;
-	qbemir_parse_errf = open_memstream(&parsemsg, &parsemsglen);
 	if (setjmp(jb)) {
 		failjb = old;
-		if (f)
-			fclose(f);
-		if (qbemir_parse_errf)
-			fclose(qbemir_parse_errf);
-		qbemir_parse_errf = 0;
-		free(parsemsg);
-		parsemsg = 0;
 		unitclear();
 		if (q->sl)
 			qbesljit_drop(q->sl);
@@ -4175,13 +4112,8 @@ addil(QbeMir *q, const char *unit, const char *text, size_t len, int un)
 	snprintf(uname, sizeof uname, "u%d", un);
 	q->nparsed++;
 	adding = q;
-	parse(f, (char *)unit, ondbgfile, ondata, onfunc);
-	fclose(f);
-	f = 0;
-	fclose(qbemir_parse_errf);
-	qbemir_parse_errf = 0;
-	free(parsemsg);
-	parsemsg = 0;
+	if (il_parse(&il, text, len, ondbgfile, ondata, onfunc))
+		fail("%s", il.err);
 	if (q->sl) {   /* the functions sljit takes: compiled now, so that MIR's code can import them by address */
 		slcode = xrealloc(0, (nfn + 1) * sizeof *slcode);
 		if (q->tierup)

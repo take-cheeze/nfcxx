@@ -1,6 +1,6 @@
 /* qbesljit's per-target pieces (docs/notes/qbe-mir.md, "Targets"): what qbesljit.c asks of the target it is built
    for, in qbesljit-<arch>.c (x86_64, riscv64, ...), which scripts/setup-qbe-mir.sh builds with it. Internal to
-   qbemir. Included after sljitLir.h, mir.h, mir-gen.h and QBE's all.h.
+   qbemir. Included after sljitLir.h, mir.h, mir-gen.h and il.h.
 
    The interface (a new target defines all of it; each item is described below):
      calls and parameters   qsl_abi, qsl_nint, qsl_nfp, qsl_valist, qsl_vafn, qsl_hidreg, Loc, qsl_aggclass (qbesljit.c's),

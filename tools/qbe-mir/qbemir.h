@@ -2,7 +2,7 @@
    no assembler, no linker, no dlopen. docs/notes/qbe-mir.md.
 
    One QbeMir is one MIR context. Add QBE IL units (and, for tests and drivers, C units through c2mir), then link
-   once; symbols are then addresses of machine code or data. QBE's parser keeps global state, so IL units are added
+   once; symbols are then addresses of machine code or data. The translator keeps global state, so IL units are added
    from one thread at a time (one QbeMir at a time). */
 #ifndef QBEMIR_H
 #define QBEMIR_H

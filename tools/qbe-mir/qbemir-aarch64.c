@@ -8,12 +8,9 @@
 
 #include "mir.h"
 #include "mir-gen.h"
-#include "all.h"
+#include "il.h"
 #include "qbemir-arch.h"
 #include "qbemir-elf.h"
-
-/* ---- what QBE's main.c provides to parse.c, util.c and cfg.c ---- */
-Target T = {.name = "arm64", .gpr0 = 1, .ngpr = 32, .fpr0 = 33, .nfpr = 32};
 
 uint64_t
 qarch_rdtsc(void)

@@ -1,6 +1,6 @@
 # qbemir: QBE IL to machine code in process, through MIR
 
-`tools/qbe-mir` compiles QBE IL (what Path B, and any other front end of `3rd/qbe`, writes) to machine code in memory,
+`tools/qbe-mir` compiles QBE IL (what Path B, and any other front end for QBE, writes) to machine code in memory,
 in the calling process, with [MIR](https://github.com/vnmakarov/mir). There is no `.s` file, assembler, linker,
 `dlopen` or child process. It is the first step towards a low-overhead JIT for nfcxx: `lib/eval` can use it (opt-in, see
 "nfceval" below); `lib/ffi` and the numeric tier of `lib/ast` run the whole `nfcxx -shared` pipeline and then `dlopen` the
@@ -10,6 +10,7 @@ result. Inline asm is assembled by `tools/qbe-as` in process, or a child `cc` (s
 scripts/setup-qbe-mir.sh        # build/qbe-mir/libqbemir.a, libqbemir.so, qbemir-run and libnfcxxld.so (MIR: the submodule 3rd/mir)
 build/qbe-mir/qbemir-run [-O N] [--eager] [--dump] [--time] [-l LIB]... [--driver X.c]... X.ssa... [-- ARGS]
 tests/qbe-mir/run.sh            # QBE's own tests (3rd/qbe/test), and tests/qbe-mir/il, through qbemir
+tests/qbe-mir/reader.sh         # the IL reader's messages, and that a volatile load is made exactly once
 tests/qbe-mir/cases.sh          # tests/cases/*.cpp: nfcxx (Path B) -> pathb-ssa-build --il -> qbemir-run
 tests/qbe-mir/gdb-jit.sh        # gdb's backtraces and breakpoints in qbemir's code (skipped without gdb)
 ```
@@ -44,10 +45,26 @@ commit.
 
 ## How it works
 
-**The parser.** QBE's own parser (`parse.c`, `util.c`, `cfg.c` of `3rd/qbe`, built as they are) reads the IL. `parse.c`'s
-`err()` calls `exit(1)`; `parse-hooks.h` is forced into it (`-include`) so that the message goes to a memory stream and
-the exit returns to `qbemir_add_il` with an error. No QBE pass runs: MIR does register allocation and its own
-optimizations. The fork's `qbemir-parse-speed` branch made the parser about 5x cheaper (see "Translation cost").
+**The reader (`il.h`, `il-parse.c`).** qbemir's own; nothing of QBE is built or read (until 2026-12-24 QBE's `parse.c`
+did this). `il.h` has the IL's data structures, which the translators use, and `il_parse`, which reads a unit and calls
+back with each `dbgfile`, data item and function:
+- It takes QBE's IL and what Path B adds: exception tables, `jtab`, `xadd` and `cmpxchg`, `dbgloc`, `thread` and `extern`
+  symbols, quoted names, volatile loads (`vloadsb` ... `vload`). There is one list of the operations (`IL_OPS`), each with
+  its operands' classes. A new operation is added there and in the `instr` of `qbemir.c` and of `qbesljit.c`.
+- It checks what the translators rely on: a function's jumps go to blocks it has, a phi has one argument for each
+  predecessor, each operand is there and of the class the operation takes, exception tables name types and pads that exist.
+- An error is the first one's message with its line (`qbemir_error`: `UNIT: line N: ...`). It turns the rest of the text
+  into its end, so the reader stops by itself, without `exit` or `longjmp`, and the context goes on taking units.
+- Everything it makes is in the `Il`'s memory, freed at once when the unit is translated. A name is looked up in one table
+  for the unit, whose entry has the temporary and the block of that name in the function being read, so that nothing is
+  cleared or copied from function to function. It has no global state (the translator does).
+
+No QBE pass runs: MIR does register allocation and its own optimizations.
+
+**Volatile loads** are made once each, in their place, also when the value is not used. MIR has no volatile access, and
+merges, moves and drops loads of its own from `-O1`, so in MIR's code each is a call of a helper (`qbemir.vload.sb` ...).
+In sljit's code it is the plain load, because that tier makes every load where it stands. (A volatile store is a call in Path B's IL.)
+`tests/qbe-mir/reader.sh` counts the loads with a page that faults.
 
 **The translator (`qbemir.c`).** Each IL unit becomes one MIR module:
 
@@ -432,6 +449,18 @@ used in between survives and keeps loading from the cache, and other files stay 
 little: an address is a 10-byte `movabs` where it could have been a 32-bit immediate.
 
 ## Translation cost
+
+qbemir's own reader (2026-12-24; see "The reader") took the place of the parser this section measures. Reading alone, on
+the same machine, best of 15:
+
+| IL | QBE's parser (`qbemir-parse-speed`) | the reader |
+|---|---:|---:|
+| `eh_libstdcxx_throw` (324 KB) | 2.0 ms, 23.3M instructions | 1.3 ms, 15.5M |
+| `eh_exception_ptr` (295 KB) | 2.0 ms | 1.2 ms |
+| parts of a large module (657 KB, 528 KB, 378 KB) | 8.1, 6.1, 3.0 ms | 3.1, 3.6, 2.2 ms |
+
+A function with many constants gains the most: QBE's `newcon` compares a new constant with each one before it. The rest of the
+section is from before.
 
 `qbemir_add_il` (the translate step: QBE's parser, then the MIR module) was mostly QBE's parser, and most of the parser was
 bookkeeping. Two workloads: `eh_libstdcxx_throw`'s IL (400 KB, 372 functions; `qbemir-run --time`) and the 500 small
@@ -832,7 +861,7 @@ exception tables: a pad catches in either version. The function's own thread-loc
 module by its offset in the block (`tiersyms` keeps it with the unit's symbols).
 
 **Threads.** `tierhot` runs in the thread whose count ran out, under `qlock`, a process-wide mutex. `qbemir_add_il` and
-`qbemir_link` take the same mutex, because QBE's parser and the translator keep global state that tier-up uses too.
+`qbemir_link` take the same mutex, because the translator keeps global state that tier-up uses too.
 MIR's generator has one state per context, so in a context with tiering, lazy generation goes through qbemir's own lazy
 interface (`lazyiface`: MIR's wrapper with a hook that calls `MIR_gen` under `qlock`), not MIR's, whose lock is
 private. So a tier-up and a lazy first call never generate at once. A function another thread tiered meanwhile is not
@@ -983,7 +1012,7 @@ rest, and frames that were already running when their function was tiered.
   written from the header, which QBE's liveness (`filllive`) gives. Costs: a second MIR function per hot loop, and a
   translation that keeps the sljit frame's layout; gains only a function called once with a long loop (the kernels'
   first calls above).
-- QBE's parser no longer dominates the sljit route (see "Translation cost"); sljit's code generation and qbesljit's
+- Reading the IL no longer dominates the sljit route (see "Translation cost"); sljit's code generation and qbesljit's
   saving of float registers around calls (`fsave`) are the larger part now.
 
 ## Targets
@@ -993,7 +1022,7 @@ each, behind a small interface:
 
 | file | interface | what it holds |
 |---|---|---|
-| `tools/qbe-mir/qbemir-<arch>.c` | `qbemir-arch.h` | QBE's `Target` for the parser; the C ABI class of an aggregate (`AClass`: in memory, or up to `QARCH_MAXCLS` parts, each of a class at an offset: AArch64's HFAs have four) and how MIR passes it (`qarch_blktype`: a block type, or `MIR_T_UNDEF` for its parts as scalars); the unwind rules of MIR's frame (CIE and FDE instructions from the code hook's `MIR_gen_frame_t`); the code cache's call relocations; the cycle counter; Path B's frame helpers (`qarch_pbframe`); and for `qbemir-elf.c` (`qbemir-elf.h`) the ELF machine, GDB's view of MIR's prologue and the inline asm object's relocations |
+| `tools/qbe-mir/qbemir-<arch>.c` | `qbemir-arch.h` | the C ABI class of an aggregate (`AClass`: in memory, or up to `QARCH_MAXCLS` parts, each of a class at an offset: AArch64's HFAs have four) and how MIR passes it (`qarch_blktype`: a block type, or `MIR_T_UNDEF` for its parts as scalars); the unwind rules of MIR's frame (CIE and FDE instructions from the code hook's `MIR_gen_frame_t`); the code cache's call relocations; the cycle counter; Path B's frame helpers (`qarch_pbframe`); and for `qbemir-elf.c` (`qbemir-elf.h`) the ELF machine, GDB's view of MIR's prologue and the inline asm object's relocations |
 | `tools/qbe-mir/qbesljit-<arch>.c` | `qbesljit-arch.h` | the sljit tier's calls and parameters beyond sljit's own (the classification, raw instructions that load and store the argument registers and call), the prologue sljit writes (read back for the FDE), sp's move below a call's stack arguments where sljit keeps its own saves at sp (`qsl_spadj`, AArch64), the test of this thread's exception flag off the thread pointer (`qsl_tpoff`, `qsl_tpload`, `qsl_tpjump`, `qsl_tpset`), the frame record's register (`qsl_fprec`), the tier-up stub (its target word, which calls through the stub's cell read too), and tierhot with the floating point scratch registers kept |
 
 Each header lists its interface at the top; a new target defines all of it. Everything else in qbemir.c, qbemir-elf.c

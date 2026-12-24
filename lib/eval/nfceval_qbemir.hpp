@@ -51,7 +51,7 @@ struct Api {
   void (*release)(void*);
 };
 
-// QBE's parser keeps global state: one context at a time takes IL, whatever engine and thread it is for. The lock also guards api().
+// qbemir's translator keeps global state: one context at a time takes IL, whatever engine and thread it is for. The lock also guards api().
 inline pthread_mutex_t& lock() {
   static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
   return m;

@@ -62,8 +62,8 @@
 #include "mir-gen.h"
 #include "qbesljit.h"
 #include "qbemir-elf.h"
-/* QBE after sljit and MIR (its macros) */
-#include "all.h"
+/* after sljit and MIR (its macros) */
+#include "il.h"
 #include "qbesljit-arch.h"
 
 extern void __register_frame(void *);
@@ -573,7 +573,7 @@ nothrowcall(Ins *i)
 	if (c->type != CAddr || c->bits.i != 0)
 		return 0;
 	for (uint k = 0; k < fn->nehnothrow; k++)
-		if (fn->ehnothrow[k] == c->sym.id)
+		if (fn->ehnothrow[k] == c->sym.name)
 			return 1;
 	return 0;
 }
@@ -700,7 +700,7 @@ eligible(Fn *f)
 				/* __builtin_return_address and __builtin_frame_address: qbemir's helpers read the caller's
 				   frame pointer, which such a function keeps where the target has a frame record (pbframe) */
 				if (rtype(a->arg[0]) == RCon && f->con[a->arg[0].val].type == CAddr) {
-					const char *nm = str(f->con[a->arg[0].val].sym.id);
+					const char *nm = f->con[a->arg[0].val].sym.name;
 					if (strcmp(nm, "__pathb_retaddr") == 0 || strcmp(nm, "__pathb_frameaddr") == 0) {
 						if (qsl_fprec == -1)
 							return refuse("a call of %s (it reads the frame pointer)", nm);
@@ -748,6 +748,7 @@ eligible(Fn *f)
 			case Oand: case Oor: case Oxor: case Osar: case Oshr: case Oshl:
 			case Ostoreb: case Ostoreh: case Ostorew: case Ostorel: case Ostores: case Ostored:
 			case Oloadsb: case Oloadub: case Oloadsh: case Oloaduh: case Oloadsw: case Oloaduw: case Oload:
+			case Ovloadsb: case Ovloadub: case Ovloadsh: case Ovloaduh: case Ovloadsw: case Ovloaduw: case Ovload:
 			case Oextsb: case Oextub: case Oextsh: case Oextuh: case Oextsw: case Oextuw:
 			case Oexts: case Otruncd: case Ostosi: case Ostoui: case Odtosi: case Odtoui:
 			case Oswtof: case Ouwtof: case Osltof: case Oultof: case Ocast: case Ocopy:
@@ -1524,7 +1525,7 @@ newref(const char *name)
 static void
 addref(Con *c, int call, struct sljit_const *k, struct sljit_jump *j)
 {
-	SRef *r = newref(str(c->sym.id));
+	SRef *r = newref(c->sym.name);
 	r->off = call ? 0 : c->bits.i;
 	r->call = call;
 	r->k = k;
@@ -1571,7 +1572,7 @@ namecon(const char *name)
 	Con c;
 	memset(&c, 0, sizeof c);
 	c.type = CAddr;
-	c.sym.id = intern((char *)name);
+	c.sym.name = (char *)name;
 	return c;
 }
 
@@ -1585,8 +1586,6 @@ iop(Ref r, sljit_s32 reg)
 	c = &fn->con[r.val];
 	if (c->type == CAddr)
 		return symreg(c, reg);
-	if (c->type == CUndef)
-		return (Opd){SLJIT_IMM, 0};
 	if (c->flt == 1) {   /* a float constant's bits (cast) */
 		uint32_t u;
 		memcpy(&u, &c->bits.s, 4);
@@ -1615,11 +1614,11 @@ fop(Ref r, int k, sljit_s32 freg)
 		return slot(r);
 	c = &fn->con[r.val];
 	if (k == Ks) {
-		float v = c->type == CUndef ? 0 : c->flt == 1 ? c->bits.s : c->flt == 2 ? (float)c->bits.d
+		float v = c->flt == 1 ? c->bits.s : c->flt == 2 ? (float)c->bits.d
 		          : (u.w = (uint32_t)c->bits.i, u.s);
 		sljit_emit_fset32(C, freg, v);
 	} else {
-		double v = c->type == CUndef ? 0 : c->flt == 2 ? c->bits.d : c->flt == 1 ? c->bits.s
+		double v = c->flt == 2 ? c->bits.d : c->flt == 1 ? c->bits.s
 		           : (u.i = c->bits.i, u.d);
 		sljit_emit_fset64(C, freg, v);
 	}
@@ -2251,7 +2250,8 @@ instr(Ins *i)
 		return;
 	}
 	lastcmp = -1;
-	switch (i->op) {
+	/* (a volatile load is a load: each one is made here where it stands, used or not, and none stands for another) */
+	switch (isvload(i->op) ? i->op - Ovloadsb + Oloadsb : i->op) {
 	case Oadd: op = SLJIT_ADD; goto bin;
 	case Osub: op = SLJIT_SUB; goto bin;
 	case Omul: op = SLJIT_MUL; goto bin;

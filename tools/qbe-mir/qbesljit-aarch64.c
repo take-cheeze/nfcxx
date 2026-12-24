@@ -11,7 +11,7 @@
 #include "sljitLir.h"
 #include "mir.h"
 #include "mir-gen.h"
-#include "all.h"
+#include "il.h"
 #include "qbesljit-arch.h"
 
 /* argument register index: 0..7 x0..x7, 8 x8 (the hidden result pointer), 9..16 v0..v7 */

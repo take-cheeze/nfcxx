@@ -2,7 +2,8 @@
 # QBE's lexer reads its input 64 KiB at a time (3rd/qbe parse.c, branch qbemir-parse-speed). A name starting with s
 # or d is first tried as a float constant (s_1.5, d_1.5); when that letter is the last byte of a buffer, the try reads
 # the next buffer and the name's fast path must not take its first letter from the buffer. Each file here puts a
-# keyword's first letter there (storew in a function, data at the top level); both build/qbe and qbemir must accept it.
+# keyword's first letter there (storew in a function, data at the top level); both build/qbe and qbemir must accept it
+# (qbemir has a reader of its own since, il-parse.c, which has no buffer to end: here for the same words).
 #   tests/qbe-mir/lex-boundary.sh          build first: scripts/setup-qbe.sh, scripts/setup-qbe-mir.sh
 # QBEMIR_ARCH (tests/qbe-mir/arch.sh): another target's qbemir-run under qemu (build/qbe is the host's either way).
 set -u

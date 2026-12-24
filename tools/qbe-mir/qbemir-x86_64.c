@@ -7,12 +7,9 @@
 
 #include "mir.h"
 #include "mir-gen.h"
-#include "all.h"
+#include "il.h"
 #include "qbemir-arch.h"
 #include "qbemir-elf.h"
-
-/* ---- what QBE's main.c provides to parse.c, util.c and cfg.c ---- */
-Target T = {.name = "amd64_sysv", .gpr0 = 1, .ngpr = 16, .fpr0 = 17, .nfpr = 16};
 
 uint64_t
 qarch_rdtsc(void)
@@ -33,8 +30,7 @@ classify(AClass *a, Typ *typs, Typ *t, uint64_t s)
 
 	for (n = 0, s1 = s; n < t->nunion; n++, s = s1)
 		for (f = t->fields[n]; f->type != FEnd; f++) {
-			if (s > 16)
-				die("aggregate classification past 16 bytes");
+			assert(s <= 16);
 			cls = &a->cls[s/8];
 			switch (f->type) {
 			case FPad: s += f->len; break;

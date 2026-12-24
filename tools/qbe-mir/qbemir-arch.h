@@ -3,10 +3,9 @@
    x86_64, riscv64, ...), which scripts/setup-qbe-mir.sh builds with the rest. Internal to qbemir.
 
    The interface (a new target defines all of it; each item is described below):
-     qbemir.c      T (QBE's Target), AClass, qarch_typclass, qarch_blktype (aggregates in calls); qarch_cie,
-                   qarch_cie_rules, qarch_fde_rules (unwind tables of MIR's code); qarch_relsize, qarch_patchcall (the
-                   code cache); qarch_rdtsc; qarch_pbframe (Path B's frame helpers);
-                   qarch_markerasm (Path B's AArch64 class-result markers)
+     qbemir.c      AClass, qarch_typclass, qarch_blktype (aggregates in calls); qarch_cie, qarch_cie_rules, qarch_fde_rules
+                   (unwind tables of MIR's code); qarch_relsize, qarch_patchcall (the code cache); qarch_rdtsc;
+                   qarch_pbframe (Path B's frame helpers); qarch_markerasm (Path B's AArch64 class-result markers)
      qbemir-elf.c  declared in qbemir-elf.h: qarch_elf_machine, qarch_elf_name; qarch_prologue, qarch_leafcie,
                    qarch_leafcielen (GDB's view of MIR's frame); qarch_asm_* (the inline asm object: the assembler's
                    flags, its relocations and their stubs)
@@ -63,14 +62,11 @@ bsleb(Bytes *x, int64_t v)
 	}
 }
 
-/* ---- for qbemir.c (MIR's and QBE's types: included after mir.h, mir-gen.h and QBE's all.h) ---- */
+/* ---- for qbemir.c (MIR's and the IL's types: included after mir.h, mir-gen.h and il.h) ---- */
 #ifdef MIR_H
 
-/* QBE's target, for its parser */
-extern Target T;
-
 /* An aggregate type's C ABI class: in memory (by a hidden pointer or a copy's address), or ncls parts in registers,
-   each of QBE class cls[n] at offset off[n] of the aggregate (at most QARCH_MAXCLS: AArch64's HFAs have 4). A
+   each of class cls[n] at offset off[n] of the aggregate (at most QARCH_MAXCLS: AArch64's HFAs have 4). A
    function returns its parts as MIR's results; an argument is a MIR block of the case qarch_blktype gives, or its
    parts as scalar arguments. */
 #define QARCH_MAXCLS 4

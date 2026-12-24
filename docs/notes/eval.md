@@ -172,7 +172,7 @@ What a shared object gave for free, and what the route does instead:
 `scripts/setup-qbe-mir.sh`, it exports only `qbemir_*`, so a host's symbols cannot interpose on QBE's or MIR's) the first
 time an engine uses the route, so a host needs nothing at build time and one that never asks for the route never loads
 it; a missing library is an `Error`. A host that would rather link it builds with `-DNFCEVAL_QBEMIR_STATIC` and links
-`build/qbe-mir/libqbemir.a -ldl -lm -lpthread` (`lib/eval/nfceval_qbemir.hpp`). QBE's parser has global state, so one
+`build/qbe-mir/libqbemir.a -ldl -lm -lpthread` (`lib/eval/nfceval_qbemir.hpp`). qbemir's translator has global state, so one
 process-wide lock covers adding IL and linking (not the calls).
 
 The route needs a Path B host (the snippet is Path B's code; the gcc backend's exceptions are EDG's, see "Errors") on

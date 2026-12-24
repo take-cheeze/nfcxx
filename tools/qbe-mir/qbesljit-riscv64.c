@@ -11,7 +11,7 @@
 #include "sljitLir.h"
 #include "mir.h"
 #include "mir-gen.h"
-#include "all.h"
+#include "il.h"
 #include "qbesljit-arch.h"
 
 const int qsl_hidreg = 0;   /* the hidden result pointer: the first integer argument register */
