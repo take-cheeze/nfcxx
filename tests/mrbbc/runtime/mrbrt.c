@@ -12256,12 +12256,19 @@ static int core_sub_op(int op, MV *dst, const MV *a, const MV *b) {
  * handled here first, in a function small enough to need no frame of its own (flt_op gives the same: Float's own
  * operators, which a top-level def does not shadow); everything else goes to binop_rest. */
 void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
-  if (tag_of(a) == MRBBC_STR && str_of(a)->sub && core_sub_op(op, dst, a, b)) return;
-  if ((op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) && is_str(a) && is_str(b)) {
+  if ((op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) && is_str(a) && is_str(b) && !str_of(a)->sub) {
     /* String#== and #!= of two Strings (binop_rest's test, ahead of the others): a tokenizer's `c == "("` */
     const MStr *sa = str_of(a), *sb = str_of(b);
     long n = sa->len;
     int eq = n == sb->len && (n == 0 || (sa->p[0] == sb->p[0] && (n == 1 || memcmp(sa->p, sb->p, (size_t)n) == 0)));
+    mv_fstore(dst, bool_value(op == MRBBC_OP_EQ ? eq : !eq));
+    return;
+  }
+  if (tag_of(a) == MRBBC_STR && str_of(a)->sub && core_sub_op(op, dst, a, b)) return;
+  if ((op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) && is_str(a) && is_str(b)) { /* (the same, of a subclass with no operator) */
+    const MStr *sa = str_of(a), *sb = str_of(b);
+    long n = sa->len;
+    int eq = n == sb->len && (n == 0 || memcmp(sa->p, sb->p, (size_t)n) == 0);
     rc_fput(dst, bool_value(op == MRBBC_OP_EQ ? eq : !eq));
     return;
   }
@@ -13674,6 +13681,20 @@ int mrbbc_slice_at(MV *a, int exclude) {
 }
 
 void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
+  if (is_hash(recv) && hash_of(recv)->cls == NULL) {
+    /* first, as most receivers here are: the lowered code reads an Array in place. getidx_full's Hash#[] of a Hash (no
+     * program subclass, so no program [] of its own: user_method's -1) */
+    const MHash *h = hash_of(recv);
+    long k = hash_index(h, idx);
+    if (k >= 0) {
+      rc_fput(dst, h->vals[k]);
+      return;
+    }
+    if (!h->fl.has_dflt && tag_of(&h->dflt) != MRBBC_BLK) {
+      rc_fput(dst, nil_value());
+      return;
+    }
+  }
 #if MRBBC_VALUE != 16
   if (idx->w & 1) {
     /* Array#[] of a small Integer (the case below), with the tests on the words */
@@ -13687,6 +13708,10 @@ void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
     }
   }
 #endif
+  if (is_str(recv) && tag_of(idx) == MRBBC_INT && !str_of(recv)->sub) {
+    str_aref_int(dst, recv, idx);  /* getidx_full's String#[] of an Integer, without its checks of other receivers */
+    return;
+  }
   if (tag_of(recv) == MRBBC_ARY && tag_of(idx) == MRBBC_INT && (ary_cls(recv) == NULL || user_method(recv, "[]", 1) < 0)) {
     const MAry *a = ary_of(recv);
     long i = index_long(idx);
@@ -13700,23 +13725,6 @@ void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
     int64_t x = int_of(recv), n = int_of(idx);
     rc_fput(dst, int_value(n < 0 ? 0 : n >= 64 ? (x < 0 ? 1 : 0) : (int64_t)(((uint64_t)x >> n) & 1)));
     return;
-  }
-  if (tag_of(recv) == MRBBC_STR && tag_of(idx) == MRBBC_INT && !str_of(recv)->sub) {
-    str_aref_int(dst, recv, idx);  /* getidx_full's String#[] of an Integer, without its checks of other receivers */
-    return;
-  }
-  if (tag_of(recv) == MRBBC_HASH && hash_of(recv)->cls == NULL) {
-    /* getidx_full's Hash#[] of a Hash (no program subclass, so no program [] of its own: user_method's -1) */
-    const MHash *h = hash_of(recv);
-    long k = hash_index(h, idx);
-    if (k >= 0) {
-      rc_fput(dst, h->vals[k]);
-      return;
-    }
-    if (!h->fl.has_dflt && tag_of(&h->dflt) != MRBBC_BLK) {
-      rc_fput(dst, nil_value());
-      return;
-    }
   }
   if (tag_of(recv) == MRBBC_CLS && set_class_aref(dst, recv, idx, 1)) return;  /* Set[x] */
   if (tag_of(recv) == MRBBC_CLS && hash_class_aref(dst, recv, idx, 1)) return;  /* Hash[x] */

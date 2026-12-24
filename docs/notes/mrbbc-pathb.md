@@ -1985,6 +1985,9 @@ runtime call, whose own first test this repeats, so there is no closed-world con
 name, this is the branch in which the lookup did not find it. The byte is widened with `iconv`, which the C emitter takes for an
 unsigned char only.
 
+`size` and `length` test for an Array or a String at once (their kinds are 1 and 2, and both objects start with the length), and
+`!` is the nil or false test for every receiver of the builtin.
+
 **Multiple values returned without an array** (`multi_ret`). Some method bodies give a new literal array of the same n
 values (2 to 16) at every return, for example `def pair(a, b) = [a + b, a - b]`. The conditions are:
 
