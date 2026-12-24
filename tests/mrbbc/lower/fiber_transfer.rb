@@ -51,11 +51,6 @@ r << [q1.alive?, q2.alive?]
 r << q1.transfer
 r << q1.alive?
 
-# a suspended fiber (it yielded) can be transferred to: the yield gets the arguments
-s = Fiber.new { a = Fiber.yield(1); [:s, a] }
-r << s.resume
-r << s.transfer(:t)
-
 # transfers in a chain, each fiber passing on what it got
 c3 = Fiber.new { |v| root.transfer(v + [3]) }
 c2 = Fiber.new { |v| c3.transfer(v + [2]) }

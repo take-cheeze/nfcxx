@@ -569,7 +569,6 @@ typedef struct MClassX {
   struct MConst *sconsts; /* the constants of its singleton class: those a `class << self` body sets (mrbbc_setconst_singleton) */
   const char **smembers;  /* the ivar keys of the members, in order (static strings of the lowered code) */
   long nsmembers;
-  uint8_t kwinit;           /* a Struct's keyword_init: 0 not given (or nil), 1 true, 2 false */
   /* the program modules `include` put in this class or module, in the order of the includes (the last is the first after
    * the class in the method lookup, as Ruby's ancestors have it), and those `extend` put in its singleton (class methods) */
   struct MClass **incs, **exts;
@@ -616,6 +615,7 @@ typedef struct MClass {
   uint8_t ivl_rom : 1;          /* ivl is const two-byte symbol indexes (see ivl) */
   uint8_t registered : 1;       /* linked into the class registry (register_class) */
   uint8_t gone : 1;             /* remove_const took its constant: no lookup by name finds it (class_remove) */
+  uint8_t kwinit : 2;           /* Struct.new's keyword_init: 0 not given (or nil), 1 true, 2 false */
   uint8_t ivl_n;
   uint8_t own_name;         /* name is the class's own buffer (a full name, A::B), freed with it */
   /* IVAR_DIRECT: the number the lowering gave the class's static layout (mrbbc_ivl_family), 0 for a class without one: the
@@ -922,6 +922,8 @@ RT_SHARED void check_mutable(const MV *v);
 RT_SHARED const char *class_name(const MV *v);
 RT_SHARED void cmp_fail(const MV *a, const MV *b);
 RT_SHARED int compare_result(int op, int c);
+RT_SHARED const MV *conv_arg(const MV *v, int tag);
+RT_SHARED int conv_obj(MV *out, const MV *v, const char *m, int tag, const char *cls);
 RT_SHARED void count_set(unsigned char table[256], const MStr *set);
 RT_SHARED void cpx_binop(int op, MV *dst, const MV *a, const MV *b);
 RT_SHARED void cpx_class_new(MV *dst, const MV *recv, const MV *args, long nargs, int polar);

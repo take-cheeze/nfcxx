@@ -19,6 +19,8 @@
 #   Vec<T>, Box<[T]>, vec::IntoIter<T>   three words, then one element that stands for all of them, or
 #                                        two when T holds references (below)
 #   Box<T>                               the T, then a word that stands for the allocation (SHELL)
+#   an enum of which several variants    its variants one after the other, then its tag: a reference has an offset of its own
+#   hold references                      in each. Building one variant says that the others hold none (other_variant_refs).
 #
 # A container that can hold itself (Box<List> in List) has no finite record of this kind: it keeps its own,
 # and a use of its contents is refused.
@@ -28,14 +30,38 @@
 # the ones there. A store through a `&mut` to an element would replace the union, so such a pointer may
 # point to either of two elements, which the checker writes weakly. Both always hold the same union, so a
 # read takes the first.
+require_relative 'monomir-recursive'
+
 module MonomirStd
   SCALARS = %w[u8 i8 u16 i16 u32 i32 u64 i64 usize isize f32 f64 bool char].freeze
   VEC_TYPE = /\AZRG(?:2cF10alloc0_0_03vec3Vec2g|3cF10alloc0_0_03vec9into_iter8IntoIter2g)/
   BOX_TYPE = /\AZRG2cF10alloc0_0_05boxed3Box2g/
+  # The collections and their by-value iterators: containers of their elements like a Vec, a map's being its pairs of a key
+  # and a value (PAIR). Rc and Arc hold the one value that all clones share: see shares_writes?.
+  SET_TYPE = /\AZRG(?:4cD8std0_0_011collections4hash3set(?:7HashSet|8IntoIter)|(?:4cF10alloc0_0_011collections5btree3set(?:8BTreeSet|8IntoIter))|\dcF10alloc0_0_011collections(?:9vec_deque(?:8VecDeque|9into_iter8IntoIter)|11binary_heap(?:10BinaryHeap|8IntoIter)|11linked_list(?:10LinkedList|8IntoIter)))\dg/
+  MAP_TYPE = /\AZRG4c(?:D8std0_0_011collections4hash3map(?:7HashMap|8IntoIter)|F10alloc0_0_011collections5btree3map(?:8BTreeMap|8IntoIter))\dg/
+  RC_TYPE = /\AZRG2cF10alloc0_0_0(?:2rc(?:2Rc|4Weak)|4sync(?:3Arc|4Weak))2g/
+  PAIR = 'nfcxx.pair:'
+  # Their iterators by reference and a map's Entry hold raw pointers into the collection: their records become the references
+  # that these stand for, k and v being the key's and the value's type, mv a `&mut` to the value.
+  VIEWS = {
+    /\AZRG4c(?:D8std0_0_011collections4hash|F10alloc0_0_011collections5btree)3map4Iter2g/ => %i[k v],
+    /\AZRG4c(?:D8std0_0_011collections4hash|F10alloc0_0_011collections5btree)3map7IterMut2g/ => %i[k mv],
+    /\AZRG4c(?:D8std0_0_011collections4hash|F10alloc0_0_011collections5btree)3map4Keys2g/ => %i[k],
+    /\AZRG4c(?:D8std0_0_011collections4hash|F10alloc0_0_011collections5btree)3map6Values2g/ => %i[v],
+    /\AZRG4c(?:D8std0_0_011collections4hash|F10alloc0_0_011collections5btree)3map9ValuesMut2g/ => %i[mv],
+    /\AZRG4c(?:D8std0_0_011collections4hash|F10alloc0_0_011collections5btree)3set4Iter1g/ => %i[k],
+    /\AZRG3cF10alloc0_0_011collections11linked_list4Iter1g/ => %i[k],
+    /\AZRG(?:4cD8std0_0_011collections4hash3map5Entry2g|5cF10alloc0_0_011collections5btree3map5entry5Entry3g)/ => %i[key mv]
+  }.freeze
+  # A RefCell's guard for a value that is no scalar: a stand-in for the value, then the reference to the cell's flag.
+  GUARD = /\AZRG2cE9core0_0_04cell(?:3Ref|6RefMut)1g/
+  ARRAY_ITER = /\AZRG3cE9core0_0_05array4iter8IntoIter/
   SLICE_ITER = /\AZRG3cE9core0_0_05slice4iter(?:4Iter|7IterMut)1g/
   FORMATTER = /\AZRG2cE9core0_0_03fmt9Formatter0g\z/
-  # Library types whose raw pointers are to memory they own: they hold what their parameters say.
-  OWNERS = /\AZRG(?:2cF10alloc0_0_0(?:2rc2Rc|2rc4Weak|4sync3Arc|4sync4Weak)|3cF10alloc0_0_011collections|\dcF10alloc0_0_011collections|\dc[A-Z]?\d+hashbrown|\dcD8std0_0_011collections|\dcD8std0_0_0(?:2fs|6thread|4time))/
+  # Library types whose raw pointers are to memory they own: they hold what their parameters say. (Not a collection's
+  # PeekMut, Drain or Range, which point into it, nor a scoped thread's handle.)
+  OWNERS = /\AZRG(?:2cF10alloc0_0_0(?:2rc2Rc|2rc4Weak|4sync3Arc|4sync4Weak)|\dc(?:F10alloc|D8std)0_0_011collections\w*?(?:7HashMap|7HashSet|8BTreeMap|8BTreeSet|8VecDeque|10BinaryHeap|10LinkedList|8IntoIter|8IntoKeys|10IntoValues)\dg|\dcD8std0_0_0(?:2fs|6thread(?!6scoped)|4time))/
   # The allocation of a Box<T>: a Box owes its drop apart from the drop of its T, as mrustc moves T out of a Box
   # and then drops what is left of it (`DROP b SHALLOW`).
   SHELL = 'nfcxx.box'
@@ -51,7 +77,14 @@ module MonomirStd
     t = types[ty]
     e = t && t[:params] && t[:params][0]
     return nil unless e
-    return [:vec, e] if ty.match?(VEC_TYPE)
+    return [:vec, e] if ty.match?(SET_TYPE)
+    return [:vec, "#{PAIR}#{e}:#{t[:params][1]}"] if ty.match?(MAP_TYPE)
+    if ty.match?(RC_TYPE)
+      e = 'u8' if e == 'str'
+      e = e[1...-1].strip if e.start_with?('[') && e.end_with?(']') && !array_of(e)
+      return e.start_with?('dyn') ? nil : [:vec, e]
+    end
+    return [:vec, e] if ty.match?(VEC_TYPE) || ty.match?(ARRAY_ITER)
     return nil unless ty.match?(BOX_TYPE)
     return [:vec, e[1...-1].strip] if e.start_with?('[') && e.end_with?(']') && !e.include?(';')
     e == 'str' || e.start_with?('dyn') ? nil : [:box, e]
@@ -74,14 +107,58 @@ module MonomirStd
     types[ty] ? types[ty][:fields].map { |f| f[:type].strip } : []
   end
 
+  # Whether a value of TY, reached by several owners, could be given a reference through one that the others then hold
+  # unseen: it holds references and a cell (Rc<RefCell<Vec<&T>>>). An Rc of such a value is not modelled, and is refused.
+  def self.shares_writes?(ty, types)
+    borrowing?(ty, types) && parts_of(ty, types).any? { |x| x.match?(UNSAFE_CELL) }
+  end
+
+  # The records of the pairs in maps, and of the views of collections (VIEWS) and guards (GUARD).
+  def self.add_views(types)
+    layout = lambda do |parts|
+      at = 0
+      fields = parts.map do |x|
+        s, al = type_size_align(x, types)
+        at = (at + al - 1) / al * al if al > 1
+        at += s
+        {off: at - s, type: x}
+      end
+      [fields, (at + 7) / 8 * 8]
+    end
+    types.keys.each do |ty|
+      t = types[ty]
+      next unless t[:params] && t[:params][0]
+      if ty.match?(MAP_TYPE)
+        k, v = t[:params]
+        fields, size = layout.call([k, v])
+        types["#{PAIR}#{k}:#{v}"] ||= {size: size, align: 8, fields: fields, params: [k, v], drop: nil, tag: nil, copy: false}
+      elsif ty.match?(GUARD)
+        e = t[:params][0]
+        flag = t[:fields].find { |f| f[:type].match?(/\AZRG2cE9core0_0_04cell(?:9BorrowRef|12BorrowRefMut)0g\z/) }
+        next if SCALARS.include?(e) || flag.nil? || !sized?(e, types) || borrowing?(e, types)
+        fields, size = layout.call([e, flag[:type]])
+        types[ty] = t.merge(size: size, align: 8, fields: fields, guard: true, was: t[:size])
+      elsif ty.match?(/\AZRG\dcF10alloc0_0_011collections(?:9vec_deque4iter(?:_mut)?|11binary_heap)(?:4Iter|7IterMut|8iter_mut7IterMut)1g/)
+        types[ty] = t.merge(view: true) # (made of slice iterators)
+      elsif (view = VIEWS.find { |re, _| re.match?(ty) })
+        k, v = t[:params]
+        parts = view[1].map { |w| {k: "& #{k}", v: "& #{v}", mv: "&mut #{v}", key: k}[w] }
+        fields, size = layout.call(parts)
+        types[ty] = t.merge(size: size, align: 8, fields: fields, tag: nil, view: view[1], was: t[:size])
+      end
+    end
+  end
+
   # Changes the records of TYPES to the model above.
   def self.remodel(types)
+    add_views(types)
     kinds = {}
     types.each_key do |ty|
       kind, elem = contents(ty, types)
       next unless kind
       size, align = type_size_align(elem, types)
       next if size == 0 || size > 4096 || align > 8 || !(sized?(elem, types))
+      next if ty.match?(RC_TYPE) && shares_writes?(elem, types)
       seen = {}
       work = [elem]
       until work.empty?
@@ -92,7 +169,10 @@ module MonomirStd
       end
       kinds[ty] = [kind, elem] unless seen[ty]
     end
-    return if kinds.empty?
+    split = {}
+    types.each { |ty, t| split[ty] = true if t[:tag] && dataful(ty, types).nil? && !niche_ref(ty, types) && splits?(ty, t, types) }
+    families = MonomirRecursive.families(types)
+    return if kinds.empty? && types.none? { |_, t| t[:was] } && split.empty? && families.empty?
     done = {}
     out = {}
     relay = nil
@@ -127,11 +207,21 @@ module MonomirStd
                           fields: words + at.map { |o| {off: o, type: elem} })
         next
       end
-      old = t[:fields].map { |f| type_size_align(f[:type], types) }
+      old = t[:fields].map { |f| (w = types[f[:type].strip] && types[f[:type].strip][:was]) ? [w, 8] : type_size_align(f[:type], types) }
       new = t[:fields].map { |f| size_of.call(f[:type]) }
-      next if old.each_index.all? { |i| old[i][0] == new[i][0] }
+      next if old.each_index.all? { |i| old[i][0] == new[i][0] } && !split[ty]
       fields = t[:fields].map(&:dup)
       own = t[:tag] && t[:tag][:sub].to_s.empty? ? t[:tag][:field] : nil
+      if split[ty]
+        at = 0
+        (fields.each_index.reject { |i| i == own } + [own].compact).each do |i|
+          at = up.call(at, new[i][1])
+          fields[i][:off] = at
+          at += new[i][0]
+        end
+        out[ty] = t.merge(size: up.call(at, t[:align]), fields: fields, split: true)
+        next
+      end
       overlap = fields.each_index.any? do |i|
         (0...i).any? { |j| old[i][0] > 0 && old[j][0] > 0 && fields[i][:off] < fields[j][:off] + old[j][0] && fields[j][:off] < fields[i][:off] + old[i][0] }
       end
@@ -153,6 +243,12 @@ module MonomirStd
         out[ty] = t.merge(size: up.call(t[:size] + moved, t[:align]), fields: fields)
       end
     end
+    families.each do |all|
+      # (Its other parts are laid out first: they hold none of its members.)
+      records = MonomirRecursive.records(all, types, size_of)
+      all.each { |ty| done[ty] = true }
+      out.merge!(records) if records
+    end
     types.keys.each { |ty| relay.call(ty) unless done[ty] }
     # A tag in a niche is found by a path of fields: one that enters a container is its first word, or the Box's shell.
     types.each do |ty, t|
@@ -161,6 +257,11 @@ module MonomirStd
       at = t[:fields][t[:tag][:field]][:type].strip
       kept = []
       path.each do |i|
+        if out[at] && out[at][:family]
+          kept << out[at][:fields].length - 1
+          t[:tag][:sub] = kept.join(',')
+          break
+        end
         if (kind, = kinds[at])
           kept.concat(kind == :box ? [1, 0] : [0])
           t[:tag][:sub] = kept.join(',')
@@ -196,7 +297,7 @@ module MonomirStd
       elsif types[x]
         # A parameter counts even where no field has its type (PhantomData<&T>). The pointers an owner is made of are its own.
         work.concat(types[x][:params] || [])
-        types[x][:fields].each { |f| work << f[:type].strip } unless x.match?(OWNERS)
+        types[x][:fields].each { |f| work << f[:type].strip } unless x.match?(OWNERS) && !types[x][:view]
       else
         return true
       end
@@ -214,15 +315,35 @@ module MonomirStd
     full.length == 1 ? [full[0][:off], full[0][:type].strip] : nil
   end
 
+  # Whether enum TY is laid out with its variants apart: several hold references, and each is a type with a record of fields.
+  def self.splits?(ty, t, types)
+    return false unless enum_variants(t).all? { |i| types[t[:fields][i][:type].strip] || type_size_align(t[:fields][i][:type], types)[0] == 0 }
+    enum_variants(t).count { |i| borrows_inside?(t[:fields][i][:type].strip, types) } > 1
+  end
+
+  # (By the fields: a variant's record repeats the parameters of its enum.)
+  def self.borrows_inside?(ty, types)
+    ((types[ty] || {})[:fields] || []).any? { |g| borrowing?(g[:type], types) }
+  end
+
+  # The variants of enum TY that its record describes, as [offset, type]: the one that holds references or data (dataful),
+  # or all that hold data where they are laid out apart. nil when it has no such record.
+  def self.described_variants(ty, types)
+    t = types[ty]
+    return enum_variants(t).map { |i| t[:fields][i] }.select { |f| type_size_align(f[:type], types)[0] > 0 }.map { |f| [f[:off], f[:type].strip] } if t[:split]
+    d = dataful(ty, types)
+    d && [d]
+  end
+
   # The references in a value of TY, as [offset, type]: a slice's or a str's is its first word. nil when TY may hold
-  # one that no offset names: an enum with several variants that do, or a library type that is not described.
+  # one that no offset names: a library type that is not described.
   def self.spots(ty, types, base = 0)
     ty = ty.strip
     if ty.start_with?('&')
       return fat_rest?(ty.sub(/\A&(mut |move )?\s*/, ''), types) && !fat_elem(ty, types) ? nil : [[base, ty]]
     end
     return [] if SCALARS.include?(ty) || ty == '()' || !borrowing?(ty, types)
-    if (m = model(ty, types))
+    if (m = model(ty, types)) && !types[ty][:family]
       return join_spots(m[:at].map { |o| spots(m[:elem], types, base + o) })
     end
     if (a = array_of(ty))
@@ -234,23 +355,26 @@ module MonomirStd
     return nil unless t
     if ty.match?(SLICE_ITER)
       e = "#{ty.include?('7IterMut1g') ? '&mut' : '&'} #{t[:params][0]}"
-      return [[base, e], [base + 8, e]]
+      return [[base, e]] # (its end is only compared with: see layout)
     end
+    return join_spots(t[:family][:parts].map { |o, x| spots(x, types, base + o) }) if t[:family]
     ref = niche_ref(ty, types)
     return [[base, ref]] if ref
     if t[:tag]
-      d = dataful(ty, types)
-      return d ? spots(d[1], types, base + d[0]) : nil
+      d = described_variants(ty, types)
+      return d && join_spots(d.map { |o, v| spots(v, types, base + o) })
     end
-    return nil if ty.match?(OWNERS)
+    return nil if ty.match?(OWNERS) && !t[:view]
     join_spots(t[:fields].map { |f| spots(f[:type], types, base + f[:off]) })
   end
 
   # The references that variant K of enum TY does not hold though the enum's record has them (dataful): [offset, Path B type].
   def self.other_variant_refs(ty, k, types)
-    d = dataful(ty, types)
-    return [] if d.nil? || niche_ref(ty, types) || types[ty][:fields][k].nil? || types[ty][:fields][k][:type].strip == d[1]
-    (spots(ty, types) || []).map { |o, t| [o, fat_elem(t, types) ? "(ptr #{fat_elem(t, types)})" : rust_type_to_pathb(t, types)] }
+    d = described_variants(ty, types)
+    return [] if d.nil? || niche_ref(ty, types) || types[ty][:fields][k].nil?
+    own = types[ty][:fields][k]
+    d = d.reject { |o, v| o == own[:off] && v == own[:type].strip }
+    d.flat_map { |o, v| spots(v, types, o) || [] }.map { |o, t| [o, fat_elem(t, types) ? "(ptr #{fat_elem(t, types)})" : rust_type_to_pathb(t, types)] }
   end
 
   def self.join_spots(parts)
@@ -296,20 +420,26 @@ module MonomirStd
     return fat_layout(name, types) if name.start_with?('&')
     t = types[name]
     return nil unless t && t[:size] > 0 && t[:size] <= 4096 && t[:align] > 0 && t[:size] % t[:align] == 0
+    return MonomirRecursive.layout(name, types) if t[:family]
+    # A slice's iterator: the pointer to the next element, and the end, which nothing is reached through.
+    if name.match?(SLICE_ITER) && t[:size] == 16
+      return "(borrow-layout (struct #{name.inspect}) 16 8 (field \"ptr\" 0 #{rust_type_to_pathb("&#{t[:params][0].strip}", types)}) (field \"end\" 8 unsigned_long))"
+    end
     # A container without a model: its bytes, and no pointer that a deep read would follow.
     return opaque_layout(name, t) if name.match?(FORMATTER) || (!t[:model] && contents(name, types) && !borrowing?(name, types))
-    if t[:tag] && (d = dataful(name, types)) && !niche_ref(name, types) && borrowing?(name, types) && spots(name, types)
+    if t[:tag] && (d = described_variants(name, types)) && !niche_ref(name, types) && borrowing?(name, types) && spots(name, types)
       # An enum with one variant that holds data (an Option), or references: its bytes are that variant's, and the tag's.
-      return nil unless borrow_layout?(d[1], types)
+      return nil unless d.all? { |_, v| borrow_layout?(v, types) }
       own = t[:tag][:sub].to_s.empty? ? t[:fields][t[:tag][:field]] : nil
       # (The variant's own record may have the tag too.)
-      own = nil if own && types[d[1]] && types[d[1]][:fields].any? { |f| d[0] + f[:off] <= own[:off] && own[:off] < d[0] + f[:off] + type_size_align(f[:type], types)[0] }
+      own = nil if own && d.any? { |b, v| types[v] && types[v][:fields].any? { |f| b + f[:off] <= own[:off] && own[:off] < b + f[:off] + type_size_align(f[:type], types)[0] } }
       # The bytes of the other variants are its too: like an opaque record, it has no padding. (The variant's own padding may
       # hold another's payload, so a variant with some is given by its fields.)
-      parts = [["\"v\"", d[0], type_size_align(d[1], types)[0], "(struct #{d[1].inspect})"]]
-      unless padding_bytes(d[1], types).empty?
-        parts = types[d[1]][:fields].each_with_index.map { |f, i| ["\"f#{i}\"", d[0] + f[:off], type_size_align(f[:type], types)[0], rust_type_to_pathb(f[:type], types)] }
-        parts.reject! { |f| f[2] == 0 }
+      parts = d.each_with_index.flat_map do |(b, v), n|
+        n = '' if n == 0
+        next [["\"v#{n}\"", b, type_size_align(v, types)[0], "(struct #{v.inspect})"]] if padding_bytes(v, types).empty?
+        types[v][:fields].each_with_index.map { |f, i| ["\"f#{n}#{'_' unless n == ''}#{i}\"", b + f[:off], type_size_align(f[:type], types)[0], rust_type_to_pathb(f[:type], types)] }
+                         .reject { |f| f[2] == 0 }
       end
       parts << ['"tag"', own[:off], type_size_align(own[:type], types)[0], rust_type_to_pathb(own[:type], types)] if own
       at = 0
@@ -323,6 +453,8 @@ module MonomirStd
     if !t[:tag] && !name.start_with?('ZRTT') && !bin_type_path(name) && borrowing?(name, types) && t[:fields].any? { |f| enum_inside?(f[:type], types) } && (at = spots(name, types)) && !at.empty?
       # A library type with a part that has no record of its own: the references in it are what the summaries speak of.
       fields = at.each_with_index.map { |(o, r), i| "(field \"r#{i}\" #{o} #{fat_elem(r, types) ? "(ptr #{fat_elem(r, types)})" : rust_type_to_pathb(r, types)})" }
+      # (The stand-in for a guard's value is all bytes, each defined where the guard is made.)
+      fields.unshift("(field \"value\" 0 (array #{at[0][0]} unsigned_char))") if t[:guard]
       return "(borrow-layout (struct #{name.inspect}) #{t[:size]} #{t[:align]} #{fields.join(' ')})"
     end
     nil
@@ -382,6 +514,54 @@ module MonomirStd
     s.strip
   end
 
+  # The program's impls of a library's trait for a library's type (`impl From<Local> for Vec<i32>`), from the HIR dump:
+  # [the type, the trait], without parameters. Their functions have paths as a library's own do, but are the program's.
+  def self.scan_impls(hir)
+    @program_impls = {}
+    hir.each_line do |ln|
+      next unless ln.match?(/\A\s*(?:unsafe )?impl\b/) && ln.include?(' for ')
+      path = normalize(ln.strip.sub(/\A(?:unsafe )?impl/, '').strip)
+      trait, type = path.split(' for ', 2)
+      # (the parameters of a generic impl come first)
+      trait = trait[(closing(trait, 0) + 1)..-1].strip if trait.start_with?('<')
+      @program_impls[[head(type), head(trait)]] = true unless head(type).start_with?('"bin#"') || head(trait).start_with?('"bin#"')
+    end
+  end
+
+  # The index of the bracket that closes the `<` at I of TEXT.
+  def self.closing(text, i)
+    depth = 0
+    (i...text.length).each do |k|
+      depth += 1 if text[k] == '<'
+      depth -= 1 if text[k] == '>' && text[k - 1] != '-'
+      return k if depth == 0
+    end
+    text.length - 1
+  end
+
+  def self.head(type)
+    type.sub(/\A(?:& ?(?:mut )?)+/, '').sub(/<.*/m, '').strip
+  end
+
+  # Whether PATH (normalized) names a function of such an impl. Its trait has a type of the program among its parameters. A library's
+  # own impl for the same type and trait may have one too (`<Vec<Local> as Extend<Local>>`): it is taken for the program's if the program has
+  # an impl of the two, which at worst refuses it.
+  def self.program_impl?(path)
+    return false if @program_impls.nil? || @program_impls.empty? || !path.start_with?('<')
+    self_and_trait = path[1...closing(path, 0)]
+    depth = 0
+    at = nil
+    self_and_trait.each_char.with_index do |c, i|
+      depth += 1 if c == '<'
+      depth -= 1 if c == '>' && self_and_trait[i - 1] != '-'
+      at = i if depth == 0 && self_and_trait[i, 4] == ' as '
+      break if at
+    end
+    return false unless at
+    trait = self_and_trait[(at + 4)..-1]
+    trait.include?('"bin#"') && !!@program_impls[[head(self_and_trait[0...at]), head(trait)]]
+  end
+
   # path: name => normalized path, from the dump's "/* PATH */" line before each fn.
   # sig: name => [param types, return type].
   # CALLEES: [NAME(PARAMS): RET, PATH] of each function called (CALLEE facts), for those that nothing in the dump declares.
@@ -389,7 +569,8 @@ module MonomirStd
     @paths = {}
     @sigs = {}
     src.scan(%r{^/\* (.*) \*/\nfn (\S+?)\((.*)\): (.+?)(?: \{| = [^\n]*;)$}) do |path, name, params, ret|
-      @paths[pb_sym(name)] = normalize(path)
+      normal = normalize(path)
+      @paths[pb_sym(name)] = normal unless program_impl?(normal)
       @sigs[pb_sym(name)] = [parse_params_str(params), ret.strip]
     end
     callees.each do |sig, path|
@@ -498,13 +679,21 @@ module MonomirStd
     params, ret = @sigs[name]
     return nil unless params[0].strip =~ /\A&(?:mut|move) (.+)\z/m
     ty = $1.strip
+    # (The place may be a part of a larger value of its family, whose other nodes keep their references.)
+    kept = types[ty] && types[ty][:family]
     offs = reference_offsets(ty, types)
     return nil unless offs
     pt = rust_type_to_pathb(ty, types)
     scalar = SCALARS.include?(ty)
     pointer = ty.start_with?('&')
     return nil unless scalar || pointer || pt.start_with?('(struct ')
-    into = lambda { |k, src| offs.map { |o| "(into #{k} #{o} #{src.call(o)})" } }
+    into = lambda do |k, src|
+      offs.flat_map do |o|
+        from = src.call(o)
+        stay = kept && k >= (what == 'swap' ? 0 : 1) ? ["(intact #{k} #{o})"] : []
+        stay + (from == '(null)' && !stay.empty? ? [] : ["(into #{k} #{o} #{from})"])
+      end
+    end
     returns = 'void'
     args = ["(write #{pt})"]
     case what
@@ -546,7 +735,12 @@ module MonomirStd
   # A method that is not here and whose result or `&mut` arguments may hold references has no summary.
   VEC = 'alloc::vec::Vec<.+>'
   SEQ = "(?:#{VEC}|\\[.+\\]|alloc::boxed::Box<\\[.+\\],.+>)"
-  ITER = '(?:core::slice::iter::Iter(?:Mut)?|alloc::vec::into_iter::IntoIter)<.+>'
+  MAP = '(?:std::collections::hash::map::HashMap|alloc::collections::btree::map::BTreeMap)<.+>'
+  SET = '(?:std::collections::hash::set::HashSet|alloc::collections::(?:btree::set::BTreeSet|vec_deque::VecDeque|binary_heap::BinaryHeap|linked_list::LinkedList))<.+>'
+  COLLECTION = "(?:#{MAP}|#{SET})"
+  COLLECTION_ITER = '(?:std|alloc)::collections::[\w:]+::(?:Iter|IterMut|IntoIter|Keys|Values|ValuesMut)<.+>'
+  RC = 'alloc::(?:rc::(?:Rc|Weak)|sync::(?:Arc|Weak))<.+>'
+  ITER = '(?:core::slice::iter::Iter(?:Mut)?|alloc::vec::into_iter::IntoIter|core::array::iter::IntoIter)<.+>'
   FLOWS = [
     [/\A<#{VEC}>::(new|with_capacity)\z/, :make],
     [/\A<#{VEC} as core::default::Default>::default\z/, :make],
@@ -560,6 +754,8 @@ module MonomirStd
     [/\A<#{VEC} as core::ops::deref::Deref(Mut)?>::deref(_mut)?\z/, :project],
     [/\A<& (mut )?#{SEQ} as core::iter::traits::collect::IntoIterator>::into_iter\z/, :project],
     [/\A<#{VEC} as core::iter::traits::collect::IntoIterator>::into_iter\z/, :take],
+    [/\A<\[.+; ?\d+[^\]]*\] as core::iter::traits::collect::IntoIterator>::into_iter\z/, :take],
+    [/\A<& (mut )?\[.+\] as core::iter::traits::collect::IntoIterator>::into_iter\z/, :project],
     [/\A<core::slice::iter::Iter(Mut)?<.+>>::new\z/, :project],
     [/\A<#{ITER} as core::iter::traits::collect::IntoIterator>::into_iter\z/, :take],
     [/\A<#{ITER} as core::iter::traits::iterator::Iterator>::next\z/, :take],
@@ -570,15 +766,53 @@ module MonomirStd
     [/\A<#{VEC}>::extend_from_slice\z/, :copy],
     [/\A<alloc::boxed::Box<.+>>::new\z/, :wrap],
     [/\Acore::mem::drop</, :keep],
-    # A Cell of references (CELL_SUMMARIES has those of scalars). Not `set`: the checker takes a write through a shared loan
-    # only where it leaves what is known of the place as it was (interior_write?), and a new reference does not.
+    [/\A<#{COLLECTION}>::(new|with_capacity|with_hasher|with_capacity_and_hasher)\z/, :make],
+    [/\A<#{COLLECTION} as core::default::Default>::default\z/, :make],
+    [/\A<#{MAP}>::insert\z/, :exchange],
+    [/\A<#{SET}>::(insert|push|push_back|push_front)\z/, :store],
+    [/\A<#{MAP}>::(get|get_mut|first_value|last_value)(<.+>)?\z/, %i[project v]],
+    [/\A<#{MAP} as core::ops::index::Index<.+>>::index\z/, %i[project v]],
+    [/\A<#{MAP}>::(get_key_value|first_key_value|last_key_value)(<.+>)?\z/, %i[project k v]],
+    [/\A<#{MAP}>::(iter|iter_mut)\z/, %i[project k v]],
+    [/\A<& (mut )?#{MAP} as core::iter::traits::collect::IntoIterator>::into_iter\z/, %i[project k v]],
+    [/\A<#{MAP}>::keys\z/, %i[project k]],
+    [/\A<#{MAP}>::(values|values_mut)\z/, %i[project v]],
+    [/\A<#{MAP}>::remove(<.+>)?\z/, %i[take v]],
+    [/\A<#{MAP}>::(remove_entry|pop_first|pop_last)(<.+>)?\z/, %i[take k v]],
+    [/\A<#{MAP}>::entry\z/, :entry],
+    [/\A<(std|alloc)::collections::(hash::map|btree::map::entry)::Entry<.+>>::(or_insert|or_default)\z/, :fill],
+    [/\A<#{SET}>::(iter|iter_mut|front|front_mut|back|back_mut|peek|first|last|as_slice|as_mut_slices|as_slices|get|get_mut)(<.+>)?\z/, :project],
+    [/\A<#{SET} as core::ops::index::Index(Mut)?<.+>>::index(_mut)?\z/, :project],
+    [/\A<& (mut )?#{SET} as core::iter::traits::collect::IntoIterator>::into_iter\z/, :project],
+    [/\A<#{SET}>::(pop|pop_front|pop_back|pop_first|pop_last|remove|take|replace|into_vec|into_sorted_vec)(<.+>)?\z/, :take],
+    [/\A<#{COLLECTION}>::(clear|reserve|shrink_to_fit|truncate|rotate_left|rotate_right|swap)\z/, :keep],
+    [/\A<#{COLLECTION} as core::iter::traits::collect::IntoIterator>::into_iter\z/, :take],
+    [/\A<#{COLLECTION} as core::clone::Clone>::clone\z/, :take],
+    [/\A<(#{COLLECTION}|#{VEC}) as core::convert::From<\[.+;.+\]>>::from\z/, :take],
+    [/\A<#{COLLECTION_ITER} as core::iter::traits::iterator::Iterator>::next\z/, :take],
+    [/\A<#{COLLECTION_ITER} as core::iter::traits::double_ended::DoubleEndedIterator>::next_back\z/, :take],
+    [/\A<#{RC}>::new\z/, :wrap],
+    [/\A<#{RC}>::(downgrade|upgrade)\z/, :take],
+    [/\A<#{RC} as core::clone::Clone>::clone\z/, :take],
+    [/\A<#{RC} as core::ops::deref::Deref>::deref\z/, :project],
+    [/\A<#{RC} as core::(convert::AsRef|borrow::Borrow)<.+>>::(as_ref|borrow)\z/, :project],
+    [/\A<#{RC}>::(get_mut|make_mut)\z/, :project],
+    [/\A<#{RC}>::(into_inner|unwrap_or_clone)\z/, :take],
+    [/\A<core::cell::RefCell<.+>>::(borrow|borrow_mut)\z/, :guard],
+    [/\A<core::cell::(Ref|RefMut)<.+> as core::ops::deref::Deref(Mut)?>::deref(_mut)?\z/, :project],
+    [/\A<core::cell::(RefCell|Cell)<.+>>::get_mut\z/, :project],
+    # A Cell of references (CELL_SUMMARIES has those of scalars). Writing one through a shared loan is not a write to the
+    # checker: what `set` stores is left in the cell by a may-hold (cell_effects), and what leaves the cell takes it along.
+    # The parts that monomir-iter.rb's bodies are made of.
+    [/\Anfcxx::(item|clone)\z/, :take],
     [/\A<core::cell::Cell<.+>>::new\z/, :wrap],
-    [/\A<core::cell::Cell<.+>>::(get|into_inner)\z/, :take],
+    [/\A<core::cell::Cell<.+>>::(get|into_inner|replace|take)\z/, :take],
+    [/\A<core::cell::Cell<.+>>::set\z/, :keep],
     [/\A<core::fmt::Formatter>::debug_\w+\z/, :wrap],
     [/\A<core::fmt::builders::Debug\w+>::(field|entry|key|value|entries)\z/, :wrap],
     [/\A<core::fmt::builders::Debug\w+>::(finish|finish_non_exhaustive)\z/, :keep],
     [/\A<core::option::Option<.+>>::(unwrap|expect|cloned|copied)\z/, :take],
-    [/\A<core::option::Option<.+>>::(as_ref|as_mut)\z/, :project],
+    [/\A<core::option::Option<.+>>::(as_ref|as_mut|as_deref|as_deref_mut)\z/, :project],
     [/\A<core::(option::Option|result::Result)<.+> as core::ops::try_trait::Try>::branch\z/, :take],
     [/\A<core::(option::Option|result::Result)<.+> as core::ops::try_trait::FromResidual<.+>>::from_residual\z/, :take],
     [/\A<core::result::Result<.+>>::(unwrap|expect|unwrap_err|ok|err)\z/, :take],
@@ -586,8 +820,59 @@ module MonomirStd
     [/\A<alloc::string::String as core::ops::deref::Deref(Mut)?>::deref(_mut)?\z/, :project],
     [/\A<(alloc::string::String|str) as core::ops::index::Index(Mut)?<core::ops::range::Range.*>>::index(_mut)?\z/, :project],
     [/\A<str>::(trim|trim_start|trim_end|as_bytes|chars|bytes|char_indices)\z/, :project],
+    # The pieces of a str are parts of it. What is searched for is only read, except that an iterator keeps it (split_pattern).
+    [/\A<str>::r?(split|splitn|matches|match_indices)<.+>\z/m, :split],
+    [/\A<str>::(split_terminator|split_inclusive|split_once|rsplit_once|strip_prefix|strip_suffix|trim_matches|trim_start_matches|trim_end_matches)<.+>\z/m, :split],
+    [/\A<str>::(lines|split_whitespace|split_ascii_whitespace|split_at)\z/, :project],
+    [/\A<core::str::iter::R?(Split|SplitN|SplitTerminator|SplitInclusive|Lines|SplitWhitespace|SplitAsciiWhitespace|Matches|MatchIndices|CharIndices)(<.+>)? as core::iter::traits::(iterator::Iterator|double_ended::DoubleEndedIterator)>::(next|next_back)\z/m, :take],
     [/\A<core::str::iter::(Chars|Bytes|CharIndices) as core::iter::traits::iterator::Iterator>::(next|count)\z/, :keep]
   ].freeze
+
+  # The offsets of the references inside the cells of the value that a `&` of type REF refers to.
+  def self.cell_spots(ref, types)
+    ty = ref.strip.sub(/\A&\s*/, '')
+    return [] if ty.start_with?('mut ', 'move ')
+    out = []
+    work = [[ty, 0]]
+    until work.empty?
+      x, at = work.pop
+      if x.match?(UNSAFE_CELL)
+        out.concat((spots(x, types, at) || []).map(&:first))
+      elsif (m = model(x, types))
+        m[:at].each { |o| work << [m[:elem], at + o] }
+      elsif (a = array_of(x))
+        step, _ = type_size_align(a[0], types)
+        [a[1], 64].min.times { |i| work << [a[0], at + i * step] }
+      elsif types[x]
+        types[x][:fields].each { |f| work << [f[:type].strip, at + f[:off]] }
+      end
+    end
+    out.uniq
+  end
+
+  CELL_OF_REFS = /\A<core::cell::Cell<.+>>::(get|into_inner|replace|take|set)\z/
+
+  # What a call of a Cell's method does with references that its summary cannot say, as may-hold statements to go before
+  # the call and after it: ARGS and DEST are the MIR's operands. nil when they are no locals, and the call is refused;
+  # [] for any other function.
+  def self.cell_effects(name, args, dest, types)
+    path = @paths && @paths[name]
+    what = path && path[CELL_OF_REFS, 1]
+    return [] unless what
+    cell = @sigs[name][0][0].strip
+    return [] unless borrowing?(cell.sub(/\A&\s*/, ''), types)
+    slots = (args + (what == 'set' ? [] : [dest])).map { |a| a.to_s == 'RETURN' ? 'retval' : a.to_s[/\A(?:var|arg)\d+\z/] }
+    return nil if slots.any?(&:nil?)
+    into = []
+    if %w[set replace].include?(what)
+      held = spots(cell.sub(/\A&\s*/, ''), types)
+      new = spots(@sigs[name][0][1], types)
+      return nil unless held && new && held.length == new.length
+      into = held.each_index.map { |i| "(may-hold (behind #{slots[0].inspect} #{held[i][0]}) (at #{slots[1].inspect} #{new[i][0]}))" }
+    end
+    out = what == 'set' ? [] : ["(may-hold (at #{slots[-1].inspect}) (#{what == 'into_inner' ? 'at' : 'behind'} #{slots[0].inspect} all))"]
+    [into, out]
+  end
 
   # The (call-effects ...) form for NAME, or nil when nothing here describes it.
   def self.summary(name, types)
@@ -707,8 +992,8 @@ module MonomirStd
     refs && refs.map { |o, _| "(loaded #{k} #{o} exact)" }
   end
 
-  # The sources of a pointer to an element of argument K, of type T: a container or a view of one.
-  def self.elements_of(t, k, types)
+  # The sources of a pointer to an element of argument K, of type T: a container or a view of one. PART: a pair's :k or :v.
+  def self.elements_of(t, k, types, part = nil)
     t = t.strip
     return ["(loaded #{k} 0 exact)"] if t.match?(SLICE_ITER)
     return nil unless t =~ /\A&(mut |move )?\s*(.*)\z/m
@@ -722,10 +1007,23 @@ module MonomirStd
     end
     if (m = model(x, types))
       offs = kind == 'exclusive' ? m[:at] : m[:at].take(1)
+      if part
+        inside = types[m[:elem]][:fields][part == :k ? 0 : 1][:off]
+        offs = offs.map { |o| o + inside }
+      end
       return offs.map { |o| "(from-arg #{k} #{at + o} #{kind})" }
     end
+    # A guard's stand-in for the value, or the value in a cell that is borrowed whole.
+    return ["(from-arg #{k} 0 #{kind})"] if types[x] && types[x][:guard]
+    if x.match?(/\AZRG2cE9core0_0_04cell(?:7RefCell|4Cell)1g/) && kind == 'exclusive'
+      cell = find_field(x, UNSAFE_CELL, types)
+      return cell && !borrowing?(x, types) ? ["(from-arg #{k} #{cell[0]} #{kind})"] : nil
+    end
     if (a = array_of(x))
-      return borrowing?(a[0], types) ? nil : ["(from-arg #{k} 0 #{kind})"]
+      return ["(from-arg #{k} 0 #{kind})"] unless borrowing?(a[0], types)
+      return nil if a[1] > 64
+      step, _ = type_size_align(a[0], types)
+      return a[1].times.map { |i| "(from-arg #{k} #{i * step} #{kind})" }
     end
     d = dataful(x, types)
     d && x.include?('6option6Option1g') ? ["(from-arg #{k} #{d[0]} #{kind})"] : nil
@@ -733,12 +1031,17 @@ module MonomirStd
 
   # Whether dropping a TY runs only a library's code on values that hold references: a program's `impl Drop` may use them.
   def self.library_glue?(ty, types)
-    !!model(ty, types) || parts_of(ty, types).none? { |x| bin_type_path(x) }
+    # (The values of a recursive type run none: MonomirRecursive.)
+    !!model(ty, types) || parts_of(ty, types).none? { |x| bin_type_path(x) && !(types[x] && types[x][:family]) }
   end
 
-  # Whether dropping a TY runs an `impl Drop` of the program: its own, or that of a value in it (a Vec's elements).
-  def self.drops_program_code?(ty, types)
-    parts_of(ty, types).any? { |x| ($drop_impls || []).include?(bin_type_path(x)) }
+  # Library types whose drop may use the references in them: a guard writes its cell's flag, and these iterators' `impl Drop`
+  # has no #[may_dangle].
+  STRICT_DROPS = /\AZRG(?:2cE9core0_0_04cell(?:3Ref|6RefMut)1g|3cE9core0_0_05array4iter8IntoIter|\dcF10alloc0_0_011collections5btree3...8IntoIter)/
+
+  # Whether the drop of a TY needs the references in it to be valid: it runs the program's code or that of STRICT_DROPS.
+  def self.drop_uses?(ty, types)
+    parts_of(ty, types).any? { |x| ($drop_impls || []).include?(bin_type_path(x)) || (x.match?(STRICT_DROPS) && borrowing?(x, types)) }
   end
 
   # TY and the types of what it owns, through fields, arrays and the parameters of library types.
@@ -761,6 +1064,40 @@ module MonomirStd
     seen.keys
   end
 
+  # Whether a parameter of type TY leads to a `Cell<&T>` through a reference that is itself behind the parameter: in a struct, in what
+  # a closure captured, in another reference. A store there is in no summary: a caller only learns of one through its own
+  # argument, by the signature (`fn put<'a>(c: &Cell<&'a T>, x: &'a T)`), so a function that makes one is refused.
+  def self.nested_cell?(ty, types)
+    reached = lambda do |x, seen|
+      next false if seen[x]
+      seen[x] = true
+      parts_of(x, types).any? do |part|
+        inner = [part] + (types[part] ? (types[part][:params] || []) + types[part][:fields].map { |f| f[:type] } : [])
+        inner.any? do |f|
+          f = f.strip
+          next false unless f.start_with?('&')
+          to = f.sub(/\A&(?:mut |move )?\s*/, '')
+          shares_writes?(to, types) || reached.call(to, seen)
+        end
+      end
+    end
+    to = ty.strip.sub(/\A&(?:mut |move )?\s*/, '')
+    return shares_writes?(to[/\A(?:&(?:mut |move )?\s*)+(.*)/m, 1], types) || reached.call(to[/\A(?:&(?:mut |move )?\s*)+(.*)/m, 1], {}) if to.start_with?('&')
+    reached.call(to, {})
+  end
+
+  # Whether a store into a cell that the function NAME got through a parameter may be unknown to its caller: see nested_cell?. So is
+  # any if the function has no signature fact SIG (a generic one, a closure).
+  def self.hidden_cell?(name, params, sig, types)
+    params.any? { |t| nested_cell?(t, types) } || (sig.nil? && takes_cell?(name, types))
+  end
+
+  # Whether the function NAME, of the program, takes a reference to a cell of references, in which it may store one.
+  def self.takes_cell?(name, types)
+    params, = @sigs[name]
+    (params || []).any? { |t| t.strip.start_with?('&') && shares_writes?(t.strip.sub(/\A&(?:mut |move )?\s*/, ''), types) }
+  end
+
   def self.flow_summary(name, path, types)
     glue = path.end_with?('::#drop_glue')
     _, flow = FLOWS.find { |re, _| re.match?(path) }
@@ -768,7 +1105,23 @@ module MonomirStd
     ret = ret.strip
     flow = :keep if glue && library_glue?(params[0].sub(/\A&(mut |move )?\s*/, ''), types)
     return unsize_summary(name, types) if path == UNSIZE
+    return MonomirRecursive.summary(name, path, params, ret, types) if MonomirRecursive::HELPERS.any? { |h| path.start_with?(h) }
+    flow = :project if [WHOLE, SLICE_OF].include?(path)
+    sliced = path == SLICE_OF || params[0].to_s.match?(/\A&(mut )?\[.*;/)
+    # An iterator is its own IntoIterator.
+    flow ||= :take if path.end_with?(' as core::iter::traits::collect::IntoIterator>::into_iter') && params[0].to_s.strip == ret && !path.start_with?('<"bin#"')
     return nil unless flow
+    flow, *part = flow
+    return entry_summary(name, flow, types) if %i[exchange entry fill guard].include?(flow)
+    needle = nil
+    if flow == :split
+      flow = :project
+      if borrowing?(params[-1], types)
+        # Another str. An iterator keeps it, as the second of its references (StrSearcher). A closure that captured something is refused.
+        return nil unless params[-1].strip == '&str'
+        needle = params.length - 1 if ret.include?('3str4iter')
+      end
+    end
     scalar = SCALARS.include?(ret)
     pointer = ret.start_with?('&') && !fat_rest?(ret.sub(/\A&(mut |move )?\s*/, ''), types)
     empty = ret == '()'
@@ -778,7 +1131,7 @@ module MonomirStd
     clauses = []
     params.each_with_index do |t, i|
       stored = flow == :store ? i > 0 : flow == :take || flow == :project ? i == 0 && !(t.match?(/\A&/) && !fat_rest?(t.sub(/\A&(mut |move )?\s*/, ''), types)) : false
-      stored = true if flow == :wrap && i == 0
+      stored = true if (flow == :wrap || sliced) && i == 0
       form, more = arg_form(t, i + base, types, stored: stored, dropped: glue)
       return nil unless form
       args << form
@@ -804,13 +1157,17 @@ module MonomirStd
     refs = empty ? [] : spots(ret, types)
     return nil unless refs
     from = case flow
-           when :project then elements_of(params[0], base, types)
+           when :project
+             part.length > 1 ? part.map { |p| elements_of(params[0], base, types, p) } : elements_of(params[0], base, types, part[0])
            when :wrap then sources_in(params[0], base, types)
            when :take
              # What a reference argument holds, or a value argument.
              t = params[0].strip
              x = t.sub(/\A&(mut |move )?\s*/, '')
-             if t.start_with?('&') && !fat_rest?(x, types)
+             if !part.empty?
+               at = part.flat_map { |p| part_spots(x, types, p) || (return nil) }
+               at.map { |o| "(loaded #{base} #{o} exact)" }
+             elsif t.start_with?('&') && !fat_rest?(x, types)
                spots(x, types)&.map { |o, _| "(loaded #{base} #{o} exact)" }
              else
                sources_in(t, base, types)
@@ -818,16 +1175,29 @@ module MonomirStd
            end
     returned = []
     if !refs.empty? && %i[project take wrap].include?(flow)
-      return nil if from.nil?
-      if from.empty?
+      return nil if from.nil? || from.any?(&:nil?)
+      if part.length > 1 && flow == :project
+        # A key's reference, then a value's.
+        return nil unless refs.length == part.length
+        refs.each_with_index { |(o, _), j| from[j].each { |src| clauses << "(into 0 #{o} #{src})" } }
+      elsif from.empty?
         # (The argument is known to hold none: the residual of a Result<&T, E> is its error.)
         return nil if flow == :project || pointer
         refs.each { |o, _| clauses << "(into 0 #{o} (null))" }
       elsif pointer
         returned = flow == :project ? from : [from[0]]
+      elsif needle
+        return nil unless refs.length == 2
+        clauses << "(into 0 #{refs[0][0]} #{from[0]})" << "(into 0 #{refs[1][0]} (loaded #{needle + base} 0 exact))"
       elsif flow == :project
         refs.each { |o, _| from.each { |src| clauses << "(into 0 #{o} #{src})" } }
       else
+        if (a = array_of(params[0].to_s)) && a[1] > 1
+          # Any of the array's elements may be what an element of the result is.
+          per = from.length / a[1]
+          refs.each_with_index { |(o, _), j| a[1].times { |i| clauses << "(into 0 #{o} #{from[i * per + j % per]})" } }
+          return form(name, 'void', clauses, args)
+        end
         n = [from.length, refs.length].min
         n = 1 if params[0].match?(SLICE_ITER) || refs.length % n != 0
         refs.each_with_index { |(o, _), j| clauses << "(into 0 #{o} #{from[j % n]})" }
@@ -837,6 +1207,81 @@ module MonomirStd
     end
     returns = scalar || pointer ? rust_type_to_pathb(ret, types) : 'void'
     form(name, returns, returned + clauses, args)
+  end
+
+  # The offsets of the references in the keys (PART :k) or the values (:v) of map type TY: of the pair that stands for all.
+  def self.part_spots(ty, types, part, at = nil)
+    m = model(ty, types)
+    return nil unless m
+    f = types[m[:elem]][:fields][part == :k ? 0 : 1]
+    spots(f[:type], types, (at || m[:at][0]) + f[:off])&.map(&:first)
+  end
+
+  # HashMap::insert, which may give the old value back (:exchange), `entry` (:entry: the result holds the key and a `&mut` to
+  # the value), Entry's or_insert and or_default (:fill), and RefCell's borrow and borrow_mut (:guard).
+  def self.entry_summary(name, flow, types)
+    params, ret = @sigs[name]
+    ret = ret.strip
+    x = params[0].strip.sub(/\A&(mut |move )?\s*/, '')
+    pointer = ret.start_with?('&')
+    return nil if pointer ? fat_rest?(ret.sub(/\A&(mut )?\s*/, ''), types) : !bytes_known?(ret, types)
+    return nil if pointer && !bytes_known?(ret, types)
+    base = pointer ? 0 : 1
+    args = pointer ? [] : ["(init #{rust_type_to_pathb(ret, types)})"]
+    clauses = []
+    params.each_with_index do |t, i|
+      form, more = arg_form(t, i + base, types, stored: i > 0)
+      return nil unless form
+      args << form
+      clauses.concat(more)
+    end
+    refs = spots(ret, types)
+    return nil unless refs
+    if flow == :guard
+      cell = types[x]
+      flag = cell && !borrowing?(x, types) && find_field(x, /\AZRG2cE9core0_0_04cell4Cell1g/, types)
+      return nil unless flag && types[ret][:guard] && refs.length == 1
+      clauses << "(into 0 #{refs[0][0]} (from-arg 1 #{flag[0]} shared))"
+      return form(name, 'void', clauses, args)
+    end
+    if flow == :fill
+      at = types[x][:view] && types[x][:fields][1][:off]
+      return nil unless at && pointer
+      if params.length > 1
+        held = spots(params[1], types)
+        new = sources_in(params[1], 1, types)
+        return nil unless held && new
+        inner = spots(ret.sub(/\A&mut\s*/, ''), types)
+        return nil unless inner && inner.length == new.length
+        unless inner.empty?
+          clauses << "(held 0 #{at} write)"
+          inner.each_with_index { |(o, _), j| clauses << "(intact 0 #{at} #{o})" << "(into 0 #{at} #{o} #{new[j]})" }
+        end
+      end
+      return form(name, rust_type_to_pathb(ret, types), ["(loaded 0 #{at} exact)"] + clauses, args)
+    end
+    m = model(x, types)
+    return nil unless m
+    kinds = flow == :entry ? [:k] : %i[k v]
+    new = []
+    kinds.each_with_index { |_p, i| new.concat(sources_in(params[i + 1], i + 1 + base, types) || (return nil)) }
+    m[:at].each do |o|
+      at = kinds.flat_map { |p| part_spots(x, types, p, o) || (return nil) }
+      return nil unless at.length == new.length
+      at.each_with_index { |a, j| clauses << "(into #{base} #{a} #{new[j]})" }
+    end
+    if flow == :entry
+      key = sources_in(params[1], 1 + base, types)
+      ref = types[ret][:view] && types[ret][:fields][1][:off]
+      return nil unless ref && refs.length == key.length + 1
+      key.each_with_index { |src, j| clauses << "(into 0 #{refs[j][0]} #{src})" }
+      elements_of(params[0], base, types, :v).each { |src| clauses << "(into 0 #{ref} #{src})" }
+    else
+      old = part_spots(x, types, :v)
+      return nil unless old && refs.length == old.length
+      refs.each_with_index { |(o, _), j| clauses << "(into 0 #{o} (loaded #{base} #{old[j]} exact))" }
+    end
+    form(name, 'void', clauses, args)
   end
 
   # Any other function of the standard library whose signature leaves it no place to keep a reference: its result holds
@@ -857,7 +1302,8 @@ module MonomirStd
     params.each_with_index do |t, i|
       t = t.strip
       x = t.sub(/\A&(mut |move )?\s*/, '')
-      return nil if holds_unsafe_cell?(x, types)
+      # (A cell of values without references may be written through a `&`: nothing the checker follows changes.)
+      return nil if holds_unsafe_cell?(x, types) && borrowing?(x, types)
       if t.start_with?('&') && !t.match?(/\A&(mut|move) /)
         return nil if x.start_with?('*') || (borrowing?(x, types) && !x.start_with?('dyn') && spots(x, types).nil?)
       elsif t.match?(ARGUMENTS_TYPE)
@@ -907,6 +1353,8 @@ module MonomirStd
     return [] unless path && path.end_with?('::#drop_glue')
     x = @sigs[name][0][0].strip.sub(/\A&(mut |move )?\s*/, '')
     m = model(x, types)
+    return [] if x.match?(STRICT_DROPS)
+    return undropped(x, types, 0) if !m && types[x] && parts_of(x, types).any? { |y| types[y] && types[y][:family] } && !drop_uses?(x, types)
     return [] unless m && m[:kind] == :vec && spots(x, types)
     m[:at].flat_map { |o| undropped(m[:elem], types, o) }
   end
@@ -914,16 +1362,17 @@ module MonomirStd
   def self.undropped(ty, types, base)
     ty = ty.strip
     return [base] if ty.start_with?('&')
+    return [] if ty.match?(STRICT_DROPS)
     path = bin_type_path(ty)
     return [] if path && ($drop_impls || []).include?(path)
+    return (spots(ty, types, base) || []).map(&:first) if types[ty] && types[ty][:family]
     if (m = model(ty, types))
       return m[:at].flat_map { |o| undropped(m[:elem], types, base + o) }
     end
     t = types[ty]
-    return (spots(ty, types, base) || []).map(&:first) unless drops_program_code?(ty, types)
+    return (spots(ty, types, base) || []).map(&:first) unless drop_uses?(ty, types)
     if t && t[:tag]
-      d = dataful(ty, types)
-      return d ? undropped(d[1], types, base + d[0]) : []
+      return (described_variants(ty, types) || []).flat_map { |o, v| undropped(v, types, base + o) }
     end
     return [] unless t
     t[:fields].flat_map { |f| undropped(f[:type], types, base + f[:off]) }
@@ -947,8 +1396,9 @@ module MonomirStd
   def self.rewrite_boxes(body, types, locals, params)
     body = allocated_boxes(body, types, locals)
     body = unsize_boxes(body, types, locals)
-    return body unless body.include?('.0 .0)')
-    body.each_line.map { |ln| ln.include?('.0 .0)') ? box_places(ln, types, locals, params) : ln }.join
+    body = slice_places(body, types, locals, params)
+    body = body.each_line.map { |ln| ln.include?('.0 .0)') ? box_places(ln, types, locals, params) : ln }.join if body.include?('.0 .0)')
+    MonomirRecursive.rewrite(body, types, locals, params)
   end
 
   # The innermost `(*P.0 .0 .0)` of LINE with P a modelled Box becomes `P.0`, until none is left.
@@ -978,6 +1428,14 @@ module MonomirStd
       done = 0
     end
     line
+  end
+
+  def self.paths
+    @paths
+  end
+
+  def self.sigs
+    @sigs
   end
 
   def self.synthetic(path, params, ret)
@@ -1024,6 +1482,57 @@ module MonomirStd
     body
   end
 
+  # Places that are elements of a container or an array for all of them, as calls of the methods that give one:
+  #   MAKEDST a, n             a slice of an array of references: it may point to any of them (SLICE_OF)
+  #   (*b.0 .0 .0)[i]          an element of a Box<[T]>, as `index` gives; and the slice itself, as `deref` does
+  SLICE_OF = 'nfcxx::slice_of'
+  WHOLE = 'nfcxx::whole'
+
+  def self.slice_places(body, types, locals, params)
+    return body unless body.include?('MAKEDST') || body.include?('.0 .0)')
+    n = 91_000
+    lets = []
+    call = lambda do |dest, name, arg|
+      n += 1
+      "\t\tCALL #{dest} = #{name}(#{arg}, ) goto #{n} else #{n}\n\t}\n\t#{n}: {\n"
+    end
+    temp = lambda do |ty|
+      n += 1
+      lets << "\tlet var#{n}: #{ty};\n"
+      "var#{n}"
+    end
+    out = body.each_line.map do |ln|
+      if (m = ln.match(/^\s*ASSIGN (var\d+) = MAKEDST (var\d+), \d+ usize;$/))
+        from = locals[m[2]].to_s.strip
+        to = locals[m[1]].to_s.strip
+        a = from.start_with?('&') && to.start_with?('&') && array_of(from.sub(/\A&(mut )?\s*/, ''))
+        next ln unless a && a[1].between?(1, 64) && borrowing?(a[0], types) && spots(a[0], types)
+        next call.call(m[1], synthetic(SLICE_OF, [from], to), m[2])
+      end
+      next ln unless ln.include?('.0 .0)') && ln.match?(/^\s*ASSIGN /)
+      before = +''
+      while (m = ln.match(/(&mut |&)?\(\*(\(\*\w+\)(?: ?\.\d+)*|\w+(?: ?\.\d+)*) ?\.0 \.0 \.0\)(\[\w+\])?/))
+        ty = place_type(m[2], types, locals, params)
+        c = ty && ty.match?(BOX_TYPE) && model(ty, types)
+        break unless c && c[:kind] == :vec
+        store = ln.match?(/^\s*ASSIGN #{Regexp.escape(m[0])}/)
+        whole = m[3].nil?
+        # A read of an element; a borrow with nothing after it is of the element (or the slice), any other of a part.
+        last = m.post_match.match?(/\A;$/)
+        break if whole && !(m[1] && last)
+        unique = store || m[1] == '&mut '
+        ref = temp.call("&#{'mut ' if unique}#{ty}")
+        before << "\t\tASSIGN #{ref} = &#{'mut ' if unique}#{m[2]};\n"
+        elem = "&#{'mut ' if unique}#{whole ? "[#{c[:elem]}]" : c[:elem]}"
+        to = temp.call(elem)
+        before << call.call(to, synthetic(WHOLE, ["&#{'mut ' if unique}#{ty}"], elem), ref)
+        ln = m.pre_match + (m[1] ? "#{m[1]}(*#{to})" : "(*#{to})") + m.post_match
+      end
+      before + ln
+    end
+    lets.join + out.join
+  end
+
   # Interior mutability (docs/notes/mrustc-borrowck.md, "Interior mutability"). The bytes of an
   # UnsafeCell<T> may be written through a shared reference. The translator marks each UnsafeCell type
   # with an (interior-mutable ...) form, and the checker accepts a write through a shared loan into those
@@ -1054,9 +1563,25 @@ module MonomirStd
     [/\A<core::cell::RefMut<(?<t>\w+)> as core::ops::deref::Deref>::deref\z/, [:read], [:alias, 0, :shared]]
   ].freeze
 
-  # The (interior-mutable ...) forms for the UnsafeCell types among NAMES, the structs given layouts.
-  def self.interior_forms(names)
-    names.select { |n| n.match?(UNSAFE_CELL) }.map { |n| "(interior-mutable (struct #{n.inspect}))" }
+  # The (interior-mutable ...) forms for the UnsafeCell types among LAID, the structs given layouts (name => record). An
+  # opaque record (an enum is inside) names no fields, so the form gives the bytes of the cells at fixed places in it.
+  def self.interior_forms(laid, types)
+    laid.filter_map do |n, record|
+      next "(interior-mutable (struct #{n.inspect}))" if n.match?(UNSAFE_CELL)
+      next unless record.include?('(field "<bytes>" ')
+      cells = cell_bytes(n, types)
+      next if cells.empty?
+      "(interior-mutable (struct #{n.inspect}) #{cells.map { |off, size| "(bytes #{off} #{size})" }.join(' ')})"
+    end
+  end
+
+  # The [offset, size] of each UnsafeCell in a value of TY that no enum holds.
+  def self.cell_bytes(ty, types, base = 0)
+    ty = ty.strip
+    t = types[ty]
+    return [] if t.nil? || t[:tag] || ty.start_with?('&', '*')
+    return t[:size] > 0 ? [[base, t[:size]]] : [] if ty.match?(UNSAFE_CELL)
+    t[:fields].flat_map { |f| cell_bytes(f[:type], types, base + f[:off]) }
   end
 
   # Whether a value of TY holds an UnsafeCell. Such a type is never Copy (UnsafeCell is not), so a use of
@@ -1076,8 +1601,8 @@ module MonomirStd
   GUARD_CALLS = [
     [/\A<#{REFCELL}>::borrow\z/, :borrow],
     [/\A<#{REFCELL}>::borrow_mut\z/, :borrow_mut],
-    [/\A<core::cell::Ref<(?<t>\w+)>>::#drop_glue\z/, :drop_ref],
-    [/\A<core::cell::RefMut<(?<t>\w+)>>::#drop_glue\z/, :drop_ref_mut]
+    [/\A<core::cell::Ref<(?<t>.+)>>::#drop_glue\z/, :drop_ref],
+    [/\A<core::cell::RefMut<(?<t>.+)>>::#drop_glue\z/, :drop_ref_mut]
   ].freeze
 
   # The kind of guard lowering for NAME, or nil.
@@ -1086,7 +1611,7 @@ module MonomirStd
     return nil unless path && @sigs[name]
     GUARD_CALLS.each do |re, kind|
       m = re.match(path)
-      return SCALARS.include?(m[:t]) ? kind : nil if m
+      return SCALARS.include?(m[:t]) || %i[drop_ref drop_ref_mut].include?(kind) ? kind : nil if m
     end
     nil
   end
@@ -1103,8 +1628,9 @@ module MonomirStd
   def self.guard_fields(guard, types)
     value = find_field(guard, /\AZRG3cE9core0_0_03ptr8non_null7NonNull/, types)
     borrow = find_field(guard, /\AZRG2cE9core0_0_04cell(9BorrowRef|12BorrowRefMut)0g\z/, types)
+    flag = borrow && find_field(borrow[1], /\A&/, types)
+    return [0, borrow[0] + flag[0], rust_type_to_pathb(flag[1], types)] if flag && types[guard][:guard]
     return nil unless value && borrow
-    flag = find_field(borrow[1], /\A&/, types)
     return nil unless flag && types[value[1]] && types[value[1]][:fields][0]
     return nil unless types[value[1]][:fields][0][:off] == 0 && flag[0] == 0
     [value[0], borrow[0] + flag[0], rust_type_to_pathb(flag[1], types)]

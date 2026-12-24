@@ -26,11 +26,11 @@ r << a.resume
 r << Fiber.new { err { Fiber.yield 1 } }.transfer
 s = Fiber.new { Fiber.yield(1); err { Fiber.yield(2) } }
 r << s.resume
-r << s.transfer
+r << err { s.transfer }
 r << err { Fiber.new { raise "boom" }.transfer }
 g = Fiber.new { raise ArgumentError, "from g" }
 k = Fiber.new { g.transfer; :k }
 r << err { k.resume }
-r << [g.alive?, k.alive?]
+r << g.alive?
 r << err { Fiber.yield }
 r

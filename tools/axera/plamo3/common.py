@@ -18,7 +18,8 @@ SNAP = os.environ.get(
     "355637cc04db67195ba87a97da85eaf1d52a22e8",
 )
 WORK = os.environ.get("PLAMO_AX_WORK", "/mnt/data/cache/claude-work/ax8850-plamo3")
-CL, NKV, HD, H = 1023, 4, 128, 2560  # cache slots (the new token is slot CL), kv heads, head dim, hidden
+CL = int(os.environ.get("PLAMO_CL", "1023"))  # cache slots (the new token is slot CL)
+NKV, HD, H = 4, 128, 2560  # kv heads, head dim, hidden
 C = 380  # the massive residual channel, kept as its own input so it gets its own quantization range
 STOP = (1, 16)
 
@@ -147,6 +148,90 @@ def block_mask(p, rows=1):
     mk[:, :p] = 0.0
     mk[:, cache:][np.tril_indices(rows)] = 0.0
     return mk
+
+
+def bulk_decode(step, prompts, order, lanes, rows, slots_seen, new):
+    """Greedy decoding of prompts[order], at most ``lanes`` of them at once, over one shared cache, for run_bulk.py.
+
+    step(spec, want, base) runs one pass of ``rows`` rows whose row r writes its K/V to slot base + r. spec[r] is
+    (token, position, text, cache slots the row sees, rows of the pass it sees) or None for a padding row; ``want`` lists the
+    rows whose greedy next token step returns, as {row: token}.
+
+    A pass may cover slots in use: the row on such a slot computes again what the slot holds (its token at its position,
+    seeing its text's slots before it), so the cache never needs compacting. Each pass takes the run of ``rows`` slots
+    with the fewest in use (the first from where the last pass ended), puts one row for every decoding text first, then
+    prompt tokens in admission order, on its free slots. A text is admitted while the expected sizes (prompt plus as many
+    new tokens, up to ``new``) of the texts held fit the ``slots_seen`` slots a pass sees. If every slot is in use, the
+    text admitted last gives up its slots and starts again later, and no text is admitted until one finishes.
+    Returns ({text: new tokens}, stats)."""
+    import collections
+
+    def expected(i):
+        return len(prompts[i]) + min(new, len(prompts[i]))
+
+    owner = [None] * slots_seen  # slot -> (text, position)
+    pending = collections.deque(order)
+    live = {}  # text -> {"toks": prompt + output, "slot": slot of each position fed so far}
+    outs = {i: [] for i in order}
+    ptr = passes = used = redone = evictions = 0
+    hold = False  # after an eviction, admit nothing until a text finishes
+
+    def drop(i):
+        for c in live.pop(i)["slot"]:
+            owner[c] = None
+
+    while pending or live:
+        while pending and len(live) < lanes and not (hold and live):
+            i = pending[0]
+            if live and sum(expected(j) for j in live) + expected(i) > slots_seen - rows:
+                break
+            pending.popleft()
+            live[i] = {"toks": list(prompts[i]) + outs[i], "slot": []}
+        busy = np.convolve(np.array([o is not None for o in owner], int), np.ones(rows, int), "valid")
+        if busy.min() == rows:
+            i = list(live)[-1]
+            drop(i)
+            pending.appendleft(i)
+            evictions, hold = evictions + 1, True
+            continue
+        cand = np.flatnonzero(busy == busy.min())
+        base = int(cand[np.searchsorted(cand, ptr) % len(cand)])
+        free = [r for r in range(rows) if owner[base + r] is None]
+        admitted = list(live)
+        news = []  # (text, position) of the new rows, in the order they get free slots
+        for i in sorted(live, key=lambda i: (len(live[i]["toks"]) - len(live[i]["slot"]) > 1, admitted.index(i))):
+            st = live[i]
+            k = min(len(st["toks"]) - len(st["slot"]), len(free) - len(news))
+            news += [(i, len(st["slot"]) + j) for j in range(k)]
+        at = dict(zip(news, free))  # (text, position) -> row
+        spec, want = [None] * rows, {}
+        for (i, p), r in at.items():
+            st = live[i]
+            spec[r] = (st["toks"][p], p, i, list(st["slot"]), [at[i, q] for q in range(len(st["slot"]), p + 1)])
+            if p == len(st["toks"]) - 1:
+                want[r] = i
+        for r in range(rows):
+            if owner[base + r] is not None:
+                i, q = owner[base + r]
+                st = live[i]
+                spec[r] = (st["toks"][q], q, i, st["slot"][:q], [r])
+                redone += 1
+        got = step(spec, sorted(want), base)
+        passes, used = passes + 1, used + len(news)
+        for (i, p), r in sorted(at.items(), key=lambda x: x[0][1]):
+            live[i]["slot"].append(base + r)
+            owner[base + r] = (i, p)
+        for r, i in want.items():
+            st = live[i]
+            t = int(got[r])
+            st["toks"].append(t)
+            outs[i].append(t)
+            if t in STOP or len(outs[i]) >= new:
+                drop(i)
+                hold = False
+        ptr = base + max(free[: len(news)], default=-1) + 1  # the rest of the window was padding: the next pass may start on it
+    return outs, {"passes": passes, "rows_per_pass": round(used / max(passes, 1), 1), "redone_per_pass": round(redone / max(passes, 1), 1),
+                  "evictions": evictions}  # fmt: skip
 
 
 def float_greedy(m, name, ids, new):

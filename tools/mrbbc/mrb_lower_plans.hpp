@@ -1722,6 +1722,77 @@ bool pvf_drops(int kind) {
          kind == kItEachValue || kind == kItEachIndex;
 }
 
+// For size, the whole of an iterator site that makes its closure from this frame alone, up to and with its mrbbc_block_site,
+// as one call of a function the sites with the same other path share: the call, or "" when `slow` (the text of that path) has
+// another shape. The shape is compared as text, so a new form of the closure or the send only stops the sharing. The last
+// argument is mrbbc_it_run's desc, 2048 when the frame is on the heap (mrbbc_clo_own_top), and the block's number from bit 12.
+std::string iter_site_call(Ctx &c, Shared &sh, const std::string &slow, const std::string &st, unsigned a, int desc, int block) {
+  const std::string blk = c.reg(a + 1), dst = c.reg(a), self = c.reg(0), id = "(const long " + num(block) + ")";
+  if (c.kind == Kind::Block || desc >= 2048 || block >= 1 << 19) return "";
+  std::size_t at = 0;
+  auto eat = [&](const std::string &t) {
+    if (slow.compare(at, t.size(), t) != 0) return false;
+    at += t.size();
+    return true;
+  };
+  auto until = [&](char end) {
+    const std::size_t from = at;
+    at = std::min(slow.find(end, at), slow.size());
+    return slow.substr(from, at - from);
+  };
+  if (!eat("  (eval (call void &\"mrbbc_block\" " + blk + " ")) return "";
+  until(' ');  // (the closure's slot, which mrbbc_block does not use)
+  if (!eat(" " + id + " " + self + " $\"frame\" $\"frame\"))\n")) return "";
+  const bool own = eat("  (eval (call void &\"mrbbc_clo_own_top\" " + blk + "))\n");
+  std::string call, sym, meta, iter;
+  if (eat("  (eval (call void &\"mrbbc_int_times\" " + dst + " " + dst + " " + blk + "))\n")) {
+    call = "  (eval (call void &\"mrbbc_int_times\" %1 %1 %6))\n";
+  } else {
+    if (!eat("  (let ")) return "";
+    const std::string r = until(' ');
+    if (!eat(" int (call int &\"mrbbc_find_and_call_blk\" (const long ")) return "";
+    meta = until(')');
+    if (!eat(") " + self + " " + dst + " " + dst + " " + blk + " ")) return "";
+    sym = until('\n');
+    if (sym.size() < 2 || sym.compare(sym.size() - 2, 2, "))") != 0) return "";
+    sym.resize(sym.size() - 2);
+    if (sym.empty() || (sym[0] == '%') || !eat("\n  (let ")) return "";
+    const std::string neg = until(' ');
+    if (!eat(" bool (lt.s int " + r + " (const int 0)))\n  (if " + neg + " (then\n  (eval (call void &\"mrbbc_iter\" " + dst + " " + dst +
+             " " + blk + " (const int "))
+      return "";
+    iter = until(')');
+    if (!eat(")))\n  ))\n")) return "";
+    call = "  (let %10 int (call int &\"mrbbc_find_and_call_blk\" (const long " + meta + ") %2 %1 %1 %6 " + sym +
+           "))\n  (let %11 bool (lt.s int %10 (const int 0)))\n  (if %11 (then\n"
+           "  (eval (call void &\"mrbbc_iter\" %1 %1 %6 (const int " + iter + ")))\n  ))\n";
+  }
+  if (at != slow.size()) return "";
+  const std::string name = "mrbbc_iter_site" + num(sh.iter_site_fns.size());
+  auto [it, fresh] = sh.iter_site_names.emplace(call, name);
+  if (fresh) {
+    sh.iter_site_fns[name] =
+        "(function \"" + name + "\" (ret int) (params (param %0 \"st\" (ptr (struct \"MV\"))) (param %1 \"dst\" (ptr (struct \"MV\")))"
+        " (param %2 \"frame\" (ptr (struct \"MV\"))) (param %3 \"fn\" (ptr unsigned_char)) (param %4 \"site\" long))\n"
+        "  (let %5 long (and long %4 (const long 2047)))\n"
+        "  (let %7 int (call int &\"mrbbc_it_run\" %0 %1 %5 %3 %2 %2 %2))\n"
+        "  (let %8 bool (eq int %7 (const int 0)))\n"
+        "  (if %8 (then\n"
+        "  (let %6 (ptr unsigned_char) (offset %1 " + num(kV()) + "))\n"
+        "  (let %12 long (cshr long %4 (const int 12)))\n"
+        "  (eval (call void &\"mrbbc_block\" %6 %0 %12 %2 %2 %2))\n"
+        "  (let %13 long (and long %4 (const long 2048)))\n"
+        "  (let %14 bool (ne long %13 (const long 0)))\n"
+        "  (if %14 (then (eval (call void &\"mrbbc_clo_own_top\" %6))))\n" +
+        call +
+        "  ))\n"
+        "  (let %15 int (call int &\"mrbbc_block_site\" %1 %2))\n"
+        "  (return %15))\n";
+  }
+  return "(call int &\"" + it->second + "\" " + st + " " + dst + " $\"frame\" &\"mrb_b" + num(block) + "\" (const long " +
+         num(desc | (own ? 2048 : 0) | (block << 12)) + "))";
+}
+
 // The site's loop, then `slow` (the closure and lower_send's call) for a receiver that is not the builtin's. A break out of
 // the block, and any other pending exit, leave the loop for the call's block site (emit_block_site), as they leave the
 // runtime's iterator.
@@ -1734,19 +1805,25 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
   // for size, the loop is the runtime's (mrbbc_it_run), which answers 0 for the other path
   if (g_shared_dispatch && word_layout() && s.vext.empty() && !s.disp &&
       (!flt_blk(sh, *s.body).ret || flt_blk(sh, *s.body).kind != s.kind)) {
-    const std::string l_after = done_label(c), r = c.fresh(), ran = c.fresh();
     const bool drops = pvf_ret(sh, *s.body) && pvf_drops(s.kind);
-    c.line("(let " + r + " int (call int &\"mrbbc_it_run\" " + st + " " + c.reg(a) + " (const int " +
-           num(s.kind | (s.pairs2 ? kItPairs2 : 0) | (s.nargs != 0 ? kItArgs : 0) | (drops ? kItDrops : 0)) + ") &\"mrb_b" +
-           num(number_of(sh.block_ids, *s.body, "block")) + "\" $\"frame\" " + c.reg(0) + " " +
-           (c.kind == Kind::Block ? "%4" : "$\"frame\"") + "))");
-    c.line("(let " + ran + " bool (ne int " + r + " (const int 0)))");
-    c.line("(if " + ran + " (then (goto " + l_after + ")))");
+    const int desc = s.kind | (s.pairs2 ? kItPairs2 : 0) | (s.nargs != 0 ? kItArgs : 0) | (drops ? kItDrops : 0);
+    const int block = number_of(sh.block_ids, *s.body, "block");
     std::ostringstream outer;
     std::swap(c.body, outer);
     slow();
     std::swap(c.body, outer);
-    c.body << without_last_site(c, outer.str());
+    const std::string other = without_last_site(c, outer.str());
+    const std::string shared = s.nargs == 0 ? iter_site_call(c, sh, other, st, a, desc, block) : "";
+    if (!shared.empty()) {
+      emit_block_site(c, c.reg(a), next_pc, shared);
+      return;
+    }
+    const std::string l_after = done_label(c), r = c.fresh(), ran = c.fresh();
+    c.line("(let " + r + " int (call int &\"mrbbc_it_run\" " + st + " " + c.reg(a) + " (const long " + num(desc) + ") &\"mrb_b" +
+           num(block) + "\" $\"frame\" " + c.reg(0) + " " + (c.kind == Kind::Block ? "%4" : "$\"frame\"") + "))");
+    c.line("(let " + ran + " bool (ne int " + r + " (const int 0)))");
+    c.line("(if " + ran + " (then (goto " + l_after + ")))");
+    c.body << other;
     c.line("(label " + l_after + ")");
     emit_block_site(c, c.reg(a), next_pc);
     return;

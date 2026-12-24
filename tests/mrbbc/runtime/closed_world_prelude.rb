@@ -1568,19 +1568,19 @@ end
 # a native extension); name resolution blocks without a time limit (resolv_timeout is not kept). A host runtime only.
 # KeyError#key and NoMethodError#args (the runtime keeps them with the error; NameError#name and receiver are its own)
 class KeyError
-  def key = (me = self; me.__error_info(:ekey))
+  def key = (me = self; me.__error_info(:name))
 end
 class NameError
-  def receiver = (me = self; me.__error_info(:erecv))
+  def receiver = (me = self; me.__error_info(:receiver))
 end
 class KeyError
-  def receiver = (me = self; me.__error_info(:erecv))
+  def receiver = (me = self; me.__error_info(:receiver))
 end
 class FrozenError
-  def receiver = (me = self; me.__error_info(:erecv))
+  def receiver = (me = self; me.__error_info(:receiver))
 end
 class NoMethodError
-  def args = (me = self; me.__error_info(:eargs))
+  def args = (me = self; me.__error_info(:args))
 end
 
 class SocketError < StandardError

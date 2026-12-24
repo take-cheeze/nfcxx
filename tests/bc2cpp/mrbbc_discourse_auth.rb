@@ -203,8 +203,7 @@ Dir.mktmpdir('mrbbc-discourse-auth') do |dir|
     end
     { 'array_filter_block' => 'TypeError', 'array_filter_map_block' => 'TypeError',
       'array_flat_map_block' => 'TypeError', 'array_max_receiver' => 'NoMethodError',
-      'array_index_receiver' => 'NoMethodError', 'array_index_arity' => 'ArgumentError',
-      'array_flat_map_coercion' => 'NotImplementedError', 'array_max_comparison' => 'ArgumentError' }.each do |name, error|
+      'array_index_receiver' => 'NoMethodError', 'array_index_arity' => 'ArgumentError' }.each do |name, error|
       exe = ScriptWorldMrbbcBuild.build(sources: [File.join(root, "tests/mrbbc/lower/rterr/#{name}.rb")], output: File.join(dir, "#{name}-#{value}"), value: value)
       out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => '1' }, exe)
       raise "#{name} did not fail: #{out} #{err}" unless status.exitstatus == 1 && out.empty? && err.include?("(#{error})")

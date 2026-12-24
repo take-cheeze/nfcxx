@@ -433,12 +433,8 @@ static int64_t time_obj2int64(const MV *v) {
     }
     return neg ? -r : r;
   }
-  if (tag_of(v) == MRBBC_INT) return int_of(v);
-  if (tag_of(v) == MRBBC_FLT) return int_arg(v);
-  if (tag_of(v) == MRBBC_NIL) mrbbc_raise("TypeError", "no implicit conversion from nil to integer");
   if (tag_of(v) == MRBBC_BIG) mrbbc_raise("NotImplementedError", "a Time past 64-bit fields is not lowered yet");
-  snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", class_name(v));
-  mrbbc_raise("TypeError", msg);
+  return int_arg(v);
 }
 /* obj2ubits: a field that must fit in bits (NUM2INT, so past 32 bits is CRuby's RangeError) */
 static int time_ubits(const MV *v, unsigned bits) {
@@ -1339,10 +1335,7 @@ RT_SHARED int time_send_gem(MV *dst, const MV *argv, long argc, long kw, const c
       const MV *fmt = &argv[1];
       Buf b = BUF_INIT;
       MV r;
-      if (tag_of(fmt) != MRBBC_STR) {
-        snprintf(msg, sizeof msg, "no implicit conversion of %s into String", class_name(fmt));
-        mrbbc_raise("TypeError", msg);
-      }
+      fmt = conv_arg(fmt, MRBBC_STR);
       time_fields(t, &f);
       if (!time_strftime(&b, str_of(fmt)->p, str_of(fmt)->len, t, &f)) {
         buf_release(&b);

@@ -92,9 +92,12 @@
 #                  inlined across translation units. -fno-lto undoes it. x86-64 Linux. On the gcc backend it is gcc's -flto.
 #                  -fno-fat-lto-objects (NFCXX_LTO_SLIM=1): the object is the IR alone, about a tenth of the compile's
 #                  time, and only a link with -flto can use it. docs/notes/pathb-lto.md, tests/lto/run.sh.
-#   -fborrowck: the local borrow checker before each Path B compile (docs/notes/pathb-borrowck.md, "Driver"): a lifetime
+#   -fborrowck: the local borrow checker beside each Path B compile (docs/notes/pathb-borrowck.md, "Driver"): a lifetime
 #                  error fails the build with its diagnostic; a construct the checker refuses is a note. -fno-borrowck is the
-#                  default. Not with --cache (a cached object would not be checked). A function marked
+#                  default. -fborrowck-init also reports a local that some path to a read leaves uninitialized
+#                  (-fborrowck: only one that every path does). -fborrowck=warn prints the errors as warnings and
+#                  builds, without the notes. With --cache a unit is checked when it is compiled, not
+#                  again when its object is taken back. A function marked
 #                  [[nfcxx::unchecked]] is skipped and named on stderr. tests/borrowck/run.sh.
 #   --freestanding: headers come only from lib/ (no EDG std headers, no hosted libc++/libstdc++),
 #                  and --gnu-version defaults to 130000. Opt-in; see docs/notes/freestanding.md.
@@ -115,16 +118,17 @@
 # compiled forms of the files they require instead of parsing them again; not for a checkout whose path has a space in it,
 # which RUBYOPT cannot carry.
 # -fborrowck / -fno-borrowck: the local borrow checker on each Path B compile (docs/notes/pathb-borrowck.md, pathb-cc.rb).
-# The driver takes the flag here, so no route has to know it, and exports it as NFCXX_BORROWCK for the children. A compile
-# that the cache would take back is not checked again, so the two are refused together.
-borrowck = ARGV.reverse.find { |a| a == "-fborrowck" || a == "-fno-borrowck" }
-ARGV.reject! { |a| a == "-fborrowck" || a == "-fno-borrowck" }
+# The driver takes the flag here, so no route has to know it, and exports it as NFCXX_BORROWCK for pathb-cc.rb, which checks. The
+# compile cache's key holds both variables and every file of scripts/, the checker's among them, and only a build that succeeds is
+# kept: an object it gives back was checked by the same checker.
+# -fborrowck=warn (NFCXX_BORROWCK=warn): a lifetime error is a warning, and the notes of what was not checked are left out.
+# -fborrowck-init is -fborrowck with the strict rule for uninitialized locals (NFCXX_BORROWCK_INIT).
+borrowck_flags = %w[-fborrowck -fborrowck=warn -fborrowck-init -fno-borrowck]
+borrowck = ARGV.reverse.find { |a| borrowck_flags.include?(a) }
+ARGV.reject! { |a| borrowck_flags.include?(a) }
 if borrowck
-  if ARGV.any? { |a| a.start_with?("--cache") } || ENV["NFCXX_CACHE"].to_s != ""
-    $stderr.puts("nfcxx: -fborrowck is not run with the compile cache (--cache, NFCXX_CACHE): a cached object would not be checked")
-    exit(2)
-  end
-  ENV["NFCXX_BORROWCK"] = borrowck == "-fborrowck" ? "1" : "0"
+  ENV["NFCXX_BORROWCK"] = { "-fno-borrowck" => nil, "-fborrowck=warn" => "warn" }.fetch(borrowck, "1")
+  ENV["NFCXX_BORROWCK_INIT"] = borrowck == "-fborrowck-init" ? "1" : nil
 end
 # -flto[=N|auto|jobserver|thin|full] / -fno-lto (the last wins): link-time optimization on Path B (docs/notes/pathb-lto.md).
 # Exported as NFCXX_LTO for scripts/pathb-cc.rb (a compile stores the unit's IR in its object) and for the Path B link, which

@@ -23,23 +23,23 @@ Dir.mktmpdir('mrbbc-string-builders') do |dir|
     end
   end
 
-  # refusal: a to_str coercion of the pad is not lowered; mrbbc refuses it at run time, before any output
-  refused = File.join(dir, 'pad_to_str.rb')
-  File.write(refused, <<~RUBY)
+  # a pad with to_str is converted with it
+  coerced = File.join(dir, 'pad_to_str.rb')
+  File.write(coerced, <<~RUBY)
     class StrPad
       def to_str
-        " "
+        "-+"
       end
     end
     $stdout.write("before\\n")
     $stdout.write("ab".ljust(5, StrPad.new) + "\\n")
     0
   RUBY
-  exe = ScriptWorldMrbbcBuild.build(sources: [refused], output: File.join(dir, 'string-builders-refused'),
+  exe = ScriptWorldMrbbcBuild.build(sources: [coerced], output: File.join(dir, 'string-builders-coerced'),
                                     return_status: true, value: '8')
   out, err, status = Open3.capture3(exe)
-  raise "pad to_str refusal: status=#{status.exitstatus} out=#{out.inspect} err=#{err}" unless
-    status.exitstatus != 0 && out == "before\n"
+  raise "pad to_str: status=#{status.exitstatus} out=#{out.inspect} err=#{err}" unless
+    status.success? && err.empty? && out == "before\nab-+-\n"
   checks += 1
 end
-puts "String builders: #{checks} differential checks passed (1 program over 3 layouts, default/stress GC; 1 pad to_str refusal)"
+puts "String builders: #{checks} differential checks passed (1 program over 3 layouts, default/stress GC; 1 pad with to_str)"

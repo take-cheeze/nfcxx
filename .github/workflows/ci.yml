@@ -298,6 +298,7 @@ jobs:
               # programs that need x86 inline assembly or the x86 long double, which this target refuses)
               tests/pathb-eh-tables/run.sh
               tests/qbe-as/run.sh
+              tests/pathb-cg/cross.sh arm64
               if [ "$GCC_BACKEND" = 1 ]; then NFCXX_BACKEND=gcc tests/run.sh; fi
               tests/lib/run.sh
               tests/target/run.sh
@@ -440,7 +441,7 @@ jobs:
         run: scripts/setup-pathb.sh
 
       # The freestanding suites (tests/lib, tests/target) run Path B on x86-64 and aarch64 Linux and arm64 macOS
-      # (docs/notes/freestanding.md); QBE is the code generator of Path B on every host.
+      # (docs/notes/freestanding.md). tools/pathb-cg is the code generator there, and QBE its fallback.
       - name: QBE
         if: steps.qbe.outputs.cache-hit != 'true'
         run: scripts/setup-qbe.sh
@@ -457,6 +458,8 @@ jobs:
           if [ "$NFCXX_BACKEND" = pathb ]; then
             # Freestanding programs take Path B on arm64 macOS too (docs/notes/freestanding.md, "Path B on macOS").
             tests/lib/run.sh
+            # Path B's own code generator (docs/notes/pathb-cg.md), its calling convention against clang's
+            tests/pathb-cg/cross.sh arm64_apple
             # tests/target only emits C (--emit-c): no back end runs there, so the backend does not change what is tested.
             NFCXX_BACKEND=gcc tests/target/run.sh
           else
@@ -789,10 +792,17 @@ jobs:
               ASAN_BACKEND=pathb tests/asan/run.sh
           - name: Path B stage 3 (IR to QBE translation validation) and hosted Path B (NFCXX_PATH=b)
             run: |
+              # tests/qbe-as and tests/pathb-cg run riscv64 programs with these, and skip them without
+              sudo apt-get install -y -q --no-install-recommends g++-riscv64-linux-gnu qemu-user
               tests/pathb-qbe/run.sh
               tests/pathb-eh-tables/run.sh --all
               tests/qbe-as/run.sh
               tests/pathb-cg/run.sh
+              tests/pathb-cg/cross.sh arm64
+              tests/pathb-cg/cross.sh rv64
+              PATHB_CG_REQUIRE=1 PATHB_CG_FUZZ=100 tests/pathb-cg/cross.sh i386
+              PATHB_CG_REQUIRE=1 PATHB_CG_FUZZ=100 tests/pathb-cg/cross.sh i386_regparm3
+              tests/pathb-cg/cross.sh arm64_apple
               tests/pathb-debug/run.sh
               tests/vectorize/run.sh
               tests/vectorize/packed.sh

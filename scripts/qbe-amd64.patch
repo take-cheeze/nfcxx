@@ -175,9 +175,27 @@
 +					"%ssg%d:\n",
 +					fn->vararg ? -184 : -8, T.asloc, id0+b->id,
 +					pic ? "@plt" : "", T.asloc, id0+b->id);
-@@ -1358,0 +1465 @@
+@@ -1293 +1399 @@
+-	uint64_t gsz, o;
++	uint64_t gsz, o, seh = 240;
+@@ -1334 +1440,7 @@
+-		fputs("\t.seh_stackalloc 240\n\t.seh_setframe %rbp, 240\n", f);
++		{
++			/* no more than the frame has: the unwinder wants the frames in their order */
++			seh = e->fsz + e->sav < 240 ? (e->fsz + e->sav) & -16 : 240;
++			if (seh)
++				fprintf(f, "\t.seh_stackalloc %"PRIu64"\n", seh);
++			fprintf(f, "\t.seh_setframe %%rbp, %"PRIu64"\n", seh);
++		}
+@@ -1341 +1453 @@
+-				fprintf(f, "\t.seh_savereg %%%s, %"PRIu64"\n", rname[*r][0], 240 - o);
++				fprintf(f, "\t.seh_savereg %%%s, %"PRIu64"\n", rname[*r][0], seh - o);
+@@ -1348 +1460 @@
+-			fprintf(f, "\t.seh_savexmm %%xmm%d, %"PRIu64"\n", xmm[n], 240 - o);
++			fprintf(f, "\t.seh_savexmm %%xmm%d, %"PRIu64"\n", xmm[n], seh - o);
+@@ -1358,0 +1471 @@
 +		e->zext = 0;
-@@ -1362,0 +1470,2 @@
+@@ -1362,0 +1476,2 @@
 +			if (zextreg(i, e))
 +				continue;
 --- a/amd64/isel.c
@@ -365,6 +383,19 @@
 @@ -699 +699 @@
 -	if (!nostack || b->jmp.type != Jret0 || !req(i1->arg[1], R))
 +	if (nosibcall || !nostack || b->jmp.type != Jret0 || !req(i1->arg[1], R))
+--- a/arm64/abi.c
++++ b/arm64/abi.c
+@@ -271 +271 @@
+-			if (!(c->class & (Cptr|Cstk)) && typ[i->arg[0].val].align > 3 && (gp-gpreg) & 1 && ngp > 0) {
++			if (!T.apple && !(c->class & (Cptr|Cstk)) && typ[i->arg[0].val].align > 3 && (gp-gpreg) & 1 && ngp > 0) {
+@@ -275,0 +276,2 @@
++			if (!(c->class & Cptr) && typ[i->arg[0].val].align > 3)
++				c->align = 16;	/* where it is on the stack */
+@@ -292,0 +295,4 @@
++			if (T.apple && c->ishfa) {	/* packed, as its members alone */
++				c->align = KWIDE(c->hfa.base) ? 8 : 4;
++				c->size = c->t->size;
++			}
 --- a/arm64/emit.c
 +++ b/arm64/emit.c
 @@ -155 +155 @@
