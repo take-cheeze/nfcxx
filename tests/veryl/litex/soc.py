@@ -14,7 +14,7 @@ from litex.build.generic_platform import Pins, Subsignal
 from litex.build.gowin.platform import GowinPlatform
 from litex.soc.integration import export
 from litex.soc.integration.builder import Builder
-from litex.soc.integration.soc import SoCIORegion
+from litex.soc.integration.soc import SoCIORegion, SoCRegion
 from litex.soc.integration.soc_core import SoCMini
 from litex.soc.interconnect import wishbone
 from migen import Cat, ClockDomain
@@ -58,13 +58,16 @@ else:
     soc.bus.add_master(name="pins", master=bus)
     soc.bus.io_regions = {"io": SoCIORegion(0x80000000, 0x80000000, cached=False)}
     soc.add_ram("main_ram", 0x40000000, 0x1000)
+    refuses = wishbone.Interface(data_width=32, address_width=32, addressing="word") # LiteX acknowledges where there is nothing
+    soc.comb += refuses.err.eq(refuses.cyc & refuses.stb)
+    soc.bus.add_slave("refuses", refuses, SoCRegion(origin=0x50000000, size=0x1000, cached=False))
 added, strided = [], {"conv": ("feature", "out")} # by the kernel's file
-window = {"conv": "feature"}
+window, overlap = {"conv": "feature"}, {"conv": "out", "chain": "out"}
 for kernel in kernels:
     how, _, path = kernel.rpartition(":")
     name = os.path.basename(path).removesuffix(".veryl")
     added.append(add_kernel(soc, path, build_dir=f"{out}/kernels", dma={"": False, "dma": True}.get(how, how),
-                            strided=strided.get(name, ()), window=window.get(name)))
+                            strided=strided.get(name, ()), window=window.get(name), overlap=overlap.get(name)))
 if direct:
     soc.add_constant("COPIES_FROM_SDRAM") # for firmware.cpp
 if kind == "sim":

@@ -110,6 +110,7 @@ void hellocpp(void) {
         for (int i = 0; i < DEPTH; i++) {
             Ran ran;
             for (int j = first[i]; j < first[i + 1]; j += 1 + runs[j].value) execute(&runs[j + 1], runs[j].value, ran);
+            finish(ran);
             const uint32_t end = now();
             cycles[i] += t - end, steps[i] += ran.steps, stopped += !ran.ok, t = end;
         }

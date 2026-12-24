@@ -45,6 +45,8 @@ changes=(
   'depthwise|end_group && depthwise|false'
   'max|(int16_t)acc##N >= (int16_t)sum##N|false'
   'max-first|max && !first1|max'
+  'first-kernel|k = first_kernel;|k = 0;'
+  'first-out|to_surface = first_out|to_surface = 0'
   'weight-row|wt = weight_row|wt = 0'
 )
 pids=() names=()
