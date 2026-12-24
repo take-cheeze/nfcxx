@@ -7409,6 +7409,16 @@ struct AryIncState {
   std::string strs_item;
   bool strs_frozen = false;
 };
+// PIECE: a String that is made only to be appended or added by the next instruction (piece_next in lower_irep). `at` is that
+// instruction; `done` the label past it, where the runtime's in-place form goes when it answered; item and len the literal of
+// a STRCAT, which has no other form.
+struct Piece {
+  enum Op { kNone, kStrcat, kAppend, kChr, kAdd };
+  std::size_t at = SIZE_MAX;
+  std::string done, item;
+  std::size_t len = 0;
+};
+
 // CHR_EQ: a GETIDX or GETIDX0 whose value is only compared with a String literal (== or !=) or asked for by include? right
 // after. For a String and an Integer in range no String of one character is made: `var` holds the byte (0 to 255), and the
 // operator at `at` compares it. It is negative when the GETIDX gave its value as usual (another receiver or index, nil).
