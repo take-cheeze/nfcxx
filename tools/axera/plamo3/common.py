@@ -203,7 +203,10 @@ def bulk_decode(step, prompts, order, lanes, rows, slots_seen, new):
             st = live[i]
             k = min(len(st["toks"]) - len(st["slot"]), len(free) - len(news))
             news += [(i, len(st["slot"]) + j) for j in range(k)]
-        at = dict(zip(news, free))  # (text, position) -> row
+        # the rows whose next token is wanted take the lowest free rows: the head reads the rows in groups (run_bulk.py)
+        wanted = [(i, p) for i, p in news if p == len(live[i]["toks"]) - 1]
+        rest = [x for x in news if x not in set(wanted)]  # noqa: C401 (news is at most a pass of rows)
+        at = dict(zip(wanted + rest, free))  # (text, position) -> row
         spec, want = [None] * rows, {}
         for (i, p), r in at.items():
             st = live[i]
