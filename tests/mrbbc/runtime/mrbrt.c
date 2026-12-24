@@ -28977,7 +28977,8 @@ static int stat_read(MV *dst, const MV *recv, const char *name) {
 }
 
 /* recv.mtime, atime, file?, directory? or symlink? of no argument, a name the program does not define: a File::Stat's
- * (stat_read); a File's (File#mtime, ...) is not lowered (NotImplementedError); anything else has no such method. */
+ * (stat_read); a File's mtime and atime are read by its path, and its others are not lowered (NotImplementedError); anything
+ * else has no such method. */
 void mrbbc_stat_send(MV *dst, const MV *recv, const char *name) {
   char msg[160];
   if (is_pathname(recv)) {
@@ -28987,6 +28988,18 @@ void mrbbc_stat_send(MV *dst, const MV *recv, const char *name) {
   }
   if (stat_read(dst, recv, name)) return;
   if (tag_of(recv) == MRBBC_OBJ && obj_of(recv)->cls != NULL && strcmp(obj_of(recv)->cls->name, "File") == 0) {
+#if MRBBC_LIBUV
+    /* File#mtime and atime: read at the call, as CRuby's fstat is (by path here: the file may be one read whole) */
+    if (strcmp(name, "mtime") == 0 || strcmp(name, "atime") == 0) {
+      MV path;
+      mrbbc_getiv(&path, recv, "@path");
+      if (tag_of(&path) == MRBBC_STR) {
+        file_stat_of(dst, host_string(&path, 1), 1, name[0] == 'm' ? "rb_file_mtime" : "rb_file_atime",
+                     name[0] == 'm' ? 2 : 1);
+        return;
+      }
+    }
+#endif
     snprintf(msg, sizeof msg, "File#%s is not lowered yet", name);
     mrbbc_raise("NotImplementedError", msg);
   }
