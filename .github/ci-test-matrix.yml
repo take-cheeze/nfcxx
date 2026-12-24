@@ -107,7 +107,7 @@
     tests/modules/run.sh
     tests/bundle/run.sh
     tests/call-abi/run.sh
-- name: nfceval, nfcffi
+- name: nfceval, nfcffi, call stack capture
   pathb: true
   ffi: true
   interp: true
@@ -120,6 +120,7 @@
     cat "$elogs/eval.log" "$elogs/ffi.log"
     rm -rf "$elogs"
     [ "$efail" = 0 ]
+    tests/backtrace/run.sh
 # tests/angelscript/run.sh fetches AngelScript from the Ubuntu archive (scripts/setup-angelscript.sh) and builds it with g++.
 - name: static reflection, AngelScript bindings (Path B and gcc)
   pathb: true

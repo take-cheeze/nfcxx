@@ -4,8 +4,9 @@
 +	char guard; /* a local lives in memory (qbe -G strong); once the frame is laid out: it has a guard word */
 +	int locs; /* the slots of the locals, before spill.c adds its own */
 +	int up; /* guarded: how far the locals move up, over the spilled registers */
-@@ -536,0 +540,3 @@
+@@ -536,0 +540,4 @@
 +extern int stackguard;
++extern int nosibcall;
 +int guardframe(Fn *);
 +int guardslot(Fn *, int);
 --- a/amd64/emit.c
@@ -86,6 +87,11 @@
 @@ -1151,0 +1165,2 @@
 +	fn->locs = fn->slot;	/* before spill.c adds its slots */
 +	fn->guard = fn->locs > 0 || fn->dynalloc;
+--- a/amd64/sysv.c
++++ b/amd64/sysv.c
+@@ -699 +699 @@
+-	if (!nostack || b->jmp.type != Jret0 || !req(i1->arg[1], R))
++	if (nosibcall || !nostack || b->jmp.type != Jret0 || !req(i1->arg[1], R))
 --- a/arm64/emit.c
 +++ b/arm64/emit.c
 @@ -155 +155 @@
@@ -145,13 +151,14 @@
 +	fn->guard = fn->locs > 0 || fn->dynalloc;
 --- a/cfg.c
 +++ b/cfg.c
-@@ -351 +351,2 @@ multloop(Blk *hd, Blk *b)
+@@ -351 +351,2 @@
 -	b->loop *= 10;
 +	if (b->loop <= INT_MAX / 10)
 +		b->loop *= 10;
 --- a/main.c
 +++ b/main.c
-@@ -10,0 +11,27 @@
+@@ -10,0 +11,28 @@
++int nosibcall;	/* -S: no tail calls, every caller keeps its frame (gcc's -fno-optimize-sibling-calls; amd64_sysv) */
 +int stackguard;	/* -G strong|all: a guard word above the locals, checked before each return (amd64_sysv, arm64) */
 +
 +/* The frame of a function with a guard word, from the bottom: the spilled registers, the locals, the guard (16 bytes).
@@ -179,10 +186,10 @@
 +		return s;
 +	return s < fn->locs ? s + fn->up : s - fn->locs;
 +}
-@@ -172 +199 @@
+@@ -172 +200 @@
 -	while ((c = getopt(ac, av, "hd:m:no:pt:UAVFRYC")) != -1)
-+	while ((c = getopt(ac, av, "hd:m:no:pt:UAVFRYCG:")) != -1)
-@@ -189,0 +217,7 @@
++	while ((c = getopt(ac, av, "hd:m:no:pt:UAVFRYCG:S")) != -1)
+@@ -189,0 +218,10 @@
 +			break;
 +		case 'G':
 +			if (strcmp(optarg, "strong") != 0 && strcmp(optarg, "all") != 0) {
@@ -190,6 +197,9 @@
 +				exit(1);
 +			}
 +			stackguard = strcmp(optarg, "all") == 0 ? 2 : 1;
++			break;
++		case 'S':
++			nosibcall = 1;
 --- a/ops.h
 +++ b/ops.h
 @@ -46,0 +47 @@
