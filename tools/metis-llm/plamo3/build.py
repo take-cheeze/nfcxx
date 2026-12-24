@@ -64,6 +64,8 @@ def main():
     ap.add_argument("--smooth-quant-alpha", type=float, default=0.8)
     ap.add_argument("--smooth-qk-alpha", type=float, default=0.5)
     ap.add_argument("--quantized", type=Path, help="reuse a saved quantized model, skip PTQ")
+    ap.add_argument("--prefill-lens", default="", help="extra prefill graph lengths, e.g. 64,128,256")
+    ap.add_argument("--num-cores", type=int, help="AI cores to compile for (the SDK's LLM path uses its default, 1)")
     ap.add_argument("--keep-float", action="store_true", help="keep the unreferenced float32 weights in model.axm")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
@@ -86,6 +88,12 @@ def main():
         )
         print(f"PTQ done in {time.time() - t:.0f}s", flush=True)
         model.save(a.out / "quantized_model")
+    model.config.prefill_lens = [int(q) for q in a.prefill_lens.split(",") if q]
+    if a.num_cores:
+        import axelera.graph_compiler.config as gcc
+
+        base = gcc.CompilerConfig
+        gcc.CompilerConfig = lambda **kw: base(**kw, num_cores=a.num_cores)
     t = time.time()
     model.compile(
         output_dir=str(a.out),

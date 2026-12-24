@@ -1,0 +1,1 @@
+mrbbc: `remove_const` of a class or module removes it: reading the name is a NameError and a later `class` of the name makes a new class, where both found the old one. A literal `send(:remove_const, ...)` turns the constant slots and closed constants off, as a plain call does.

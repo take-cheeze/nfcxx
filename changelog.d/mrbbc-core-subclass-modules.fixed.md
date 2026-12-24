@@ -1,0 +1,1 @@
+mrbbc: a program's subclass of Array, String or Hash answers with the methods of the modules it includes or prepends, and with its own `[]`, `[]=`, `+`, `==` and other operators, before the core class's; a module's self call of a builtin's name that some class defines too reaches the core method.

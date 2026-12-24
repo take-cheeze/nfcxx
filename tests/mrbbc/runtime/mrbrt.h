@@ -246,6 +246,8 @@ void mrbbc_clo_own_nested(const MV *blk, long nd);
 void mrbbc_gc_leave(MrbbcGCFrame *f);
 /* mrbbc_gc_leave with the unwind flag (mrbbc_unwinding) as the result: what a method's function returns */
 int mrbbc_gc_leave_u(MrbbcGCFrame *f);
+/* mrbbc_unwind_check of the frame f records, then mrbbc_gc_leave_u: the one exit of a function whose calls are checked */
+int mrbbc_gc_leave_take(MrbbcGCFrame *f, MV *ret);
 /* A register copy's word counted (the lowering's --rc-counts, for a runtime built with MRBBC_RC_VERIFY). */
 #ifdef MRBBC_WORD /* the word layouts only (value 8 and 4) */
 void mrbbc_rc_inc_word(MRBBC_WORD w);
@@ -281,6 +283,8 @@ long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long ar
 /* mrbbc_method_enter_bind of the frame MRBBC_GCF_FRAME_OFFSET after f, argc_kw the count and the keyword flag (argc << 2 | kw):
  * four arguments, so a method's call of it passes none on the stack */
 long mrbbc_method_enter_bind4(MrbbcGCFrame *f, const MV *argv, long argc_kw, long desc);
+/* The same for a block (mrbbc_gc_enter, self, mrbbc_bind with no keywords) */
+long mrbbc_block_enter_bind4(MrbbcGCFrame *f, const MV *argv, long argc, long desc);
 void mrbbc_frame_link(MrbbcGCFrame *f, MV *frame, long n);
 /* The runtime's state that the lowered code reads and writes by name (the lowering's RT_DIRECT, mrb_lower.cpp), so that its
  * commonest steps are loads and stores instead of calls: the innermost registered frame (mrbbc_frame_link, mrbbc_gc_leave),
@@ -1030,6 +1034,9 @@ int mrbbc_slice_at(MV *a, int exclude);
 int mrbbc_append_lit(MV *a, const char *p, long n);
 int mrbbc_append_chr(MV *a);
 int mrbbc_add_lit(MV *a, const char *p, long n);
+/* a[0] + a[1] of two Strings of one encoding, appended to a[0], which nothing else holds (the lowering's OWN_SUM), and 1;
+ * else 0 with nothing done. */
+int mrbbc_append_own(MV *a);
 void mrbbc_strcat_lit(MV *dst, const char *p, long n);
 /* A character of a String that is only compared (the lowering's CHR_EQ), left as its byte: that of a[0][a[1]] and s[0], for a
  * String of no program class and an Integer in range, else -1 with nothing done. mrbbc_chr_include is *a.include? of the
@@ -1072,6 +1079,12 @@ long mrbbc_ary_len(const MV *ary);
 void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx);
 /* mrbbc_getidx(a, a, a + 1): GETIDX's R[a] = R[a][R[a+1]] */
 void mrbbc_getidx_at(MV *a);
+/* mrbbc_sym_i of a[1], then a[0] = a[0][a[1]], or a[0] == a[1] */
+void mrbbc_getidx_sym_i(MV *a, int name);
+void mrbbc_eq_sym_i(MV *a, int name);
+/* The whole function of an attribute reader or writer (mrb_lower.cpp's lower_accessor): it returns 0, a method's flag */
+int mrbbc_attr_get_i(MV *ret, const MV *argv, int name);
+int mrbbc_attr_set_i(MV *ret, const MV *argv, int name);
 
 /* dst = recv[0] (GETIDX0). dst may alias recv. */
 void mrbbc_getidx0(MV *dst, const MV *recv);

@@ -47,6 +47,9 @@ two values to select and find too); proc_arity is CRuby's run (the pinned mruby 
 req and has no Method#parameters).
 class_block_return, rterr/class_block_return and hashcat_to_hash are CRuby's run: the pinned mruby ends a class body at a
 return in its block (CRuby raises LocalJumpError) and does not convert `**obj` with to_hash.
+super_blocks, sup_blk2_nil, sup_blk_noblock, zsuper_keywords, zsuper_kw_required, zsuper_rest_kw and endless_def_block are CRuby's run: from a block, the pinned
+mruby's super passes no block; its zsuper passes the keywords' values at the entry, or only the `**` hash, and no block when
+there are keywords; and a def without parentheses keeps no register for its block.
 define_method_super, define_method_block_param, define_method_yield, define_method_break, rterr/define_method_zsuper,
 class_new_block, struct_new_block and singleton_class_alias are CRuby's run and error: the pinned mruby has no
 define_singleton_method, Struct or singleton_class, passes no block to a define_method body's super, has no zsuper error,
@@ -124,7 +127,7 @@ method_defined_core is CRuby's value (the pinned mruby's `method_defined?` count
 compact_sends is CRuby's run (the pinned mruby refuses a protected method with an explicit receiver). string_sub_hash,
 string_subclass_bang and data_instance_method are CRuby's run (a String subclass's own methods, a Hash's default proc in
 gsub, and Data are not in the pinned mruby).
-arity_error_messages, define_method_static, send_ic_counts and rterr/new_optional_arity, rest_post_arity, arg_shape_rest_arity, kw_kd_noargs, kw_opt_count, kw_positional_arity, opt_new_many, opt_too_few, opt_too_many, prm_arity_post, vrest_arity, kw_missing, kw_unknown and vrest_kwarg are CRuby's run (the pinned mruby's arity error names the required count only, and its keyword errors name the keyword without the colon); rterr/zsuper_kw_missing is the pinned mruby's error (CRuby raises none) in that wording.
+arity_error_messages, define_method_static, send_ic_counts and rterr/new_optional_arity, rest_post_arity, arg_shape_rest_arity, kw_kd_noargs, kw_opt_count, kw_positional_arity, opt_new_many, opt_too_few, opt_too_many, prm_arity_post, vrest_arity, kw_missing, kw_unknown and vrest_kwarg are CRuby's run (the pinned mruby's arity error names the required count only, and its keyword errors name the keyword without the colon).
 exception_object_message and rterr/exception_object_message are CRuby's run.
 arity_error_keywords and rterr/arity_required_keywords are CRuby's run (the pinned mruby's arity error names the required count only).
 missing_keywords and rterr/kw_missing_all are CRuby's run (the pinned mruby names the first missing keyword only, without the colon).

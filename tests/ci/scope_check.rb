@@ -126,7 +126,7 @@ MRBBC_LEGS = ['reader and runtime (value 8)', 'Cortex-M4 (qemu) value cases'].fr
 
 def outcomes(full, pathb, bc2cpp = false, mrbbc = false, ocamlbc = false, mrustc = false)
   needs = { 'pathb-changes' => { 'result' => 'success', 'outputs' => {
-    'full_ci' => full.to_s, 'changed' => pathb.to_s,
+    'full_ci' => full.to_s, 'changed' => pathb.to_s, 'macos' => full.to_s,
     'test_matrix' => JSON.generate(LEGS.map { |name| { 'name' => name, 'run' => 'true' } }),
     'bc2cpp_changed' => bc2cpp.to_s,
     'mrbbc_changed' => mrbbc.to_s,
@@ -134,7 +134,7 @@ def outcomes(full, pathb, bc2cpp = false, mrbbc = false, ocamlbc = false, mrustc
     'ocamlbc_changed' => ocamlbc.to_s,
     'mrustc_changed' => mrustc.to_s
   } } }
-  [[CiScope::FULL_JOBS, full], [CiScope::PATHB_JOBS, pathb], [CiScope::BC2CPP_JOBS, bc2cpp],
+  [[CiScope::FULL_JOBS, full], [CiScope::MACOS_JOBS, full], [CiScope::PATHB_JOBS, pathb], [CiScope::BC2CPP_JOBS, bc2cpp],
    [CiScope::MRBBC_JOBS, mrbbc], [CiScope::OCAMLBC_JOBS, ocamlbc],
    [CiScope::MRUSTC_JOBS, mrustc]].each do |names, enabled|
     names.each { |name| needs[name] = { 'result' => enabled ? 'success' : 'skipped' } }
@@ -142,6 +142,46 @@ def outcomes(full, pathb, bc2cpp = false, mrbbc = false, ocamlbc = false, mrustc
   needs[CiScope::SELF_AOT_JOB] = { 'result' => bc2cpp ? 'success' : 'skipped' }
   needs
 end
+
+# macOS: a pull request runs its suites only for what is particular to macOS; everything else that has the general suites has them.
+macos = ->(event, paths, full = true, lines = []) { CiScope.macos?(event, paths, full) { lines } }
+%w[3rd/edg 3rd/qbe scripts/setup-qbe.sh scripts/qbe-amd64.patch scripts/nfcxx-host-libs.rb scripts/pathb-ldrt.rb
+   be/nfcxx_ldrt.c nfcxx tests/run.sh tests/lib/run.sh tests/c/a.c].each do |path|
+  check.call("macOS on a pull request: #{path}") { macos.call('pull_request', ['docs/a.md', path]) }
+end
+%w[scripts/pathb-borrowck.rb be/nfcxx_ir.c lib/uop/a.cpp tests/cases/a.cpp scripts/setup-mruby.rb nfcc/driver.c
+   .github/workflows/ci.yml tests/lib2/a tests/cpp/run.sh].each do |path|
+  check.call("no macOS on a pull request: #{path}") { !macos.call('pull_request', [path], true, ["+int x;\n"]) }
+end
+["+#ifdef __APPLE__\n", "-  if host.darwin?\n", "+    runs-on: macos-15\n", "+// Mach-O \xff\n".b].each do |line|
+  check.call("macOS on a pull request: changed line #{line.inspect}") { macos.call('pull_request', ['be/nfcxx_ir.c'], true, ["+a\n", line]) }
+end
+%w[push workflow_dispatch merge_group].each do |event|
+  check.call("macOS on #{event}") { macos.call(event, ['scripts/pathb-borrowck.rb']) }
+end
+check.call('macOS without a comparison') { macos.call('pull_request', []) }
+check.call('no macOS without the general suites') { !macos.call('pull_request', ['docs/a.md'], false, ["+macOS\n"]) && !macos.call('push', [], false) }
+left_out = outcomes(true, true)
+left_out['pathb-changes']['outputs']['macos'] = 'false'
+rejects.call('macOS left out: a job that ran anyway is a selection mismatch') { CiScope.validate(left_out, nil, 'pull_request') }
+left_out['macos-suites']['result'] = 'skipped'
+check.call('pull request: macOS may be left out') { CiScope.validate(left_out, nil, 'pull_request'); true }
+%w[push workflow_dispatch].each do |event|
+  rejects.call("#{event}: macOS may not be left out") { CiScope.validate(left_out, nil, event) }
+end
+%w[skipped failure cancelled].each do |status|
+  needs = outcomes(true, true)
+  needs['macos-suites']['result'] = status
+  rejects.call("macOS selected: job #{status}") { CiScope.validate(needs, nil, 'pull_request') }
+end
+[nil, '', 'yes'].each do |value|
+  needs = outcomes(true, true)
+  needs['pathb-changes']['outputs']['macos'] = value
+  rejects.call("invalid macos=#{value.inspect}") { CiScope.validate(needs, nil, 'pull_request') }
+end
+needs = outcomes(false, false)
+needs['pathb-changes']['outputs']['macos'] = 'true'
+rejects.call('macOS without the general suites') { CiScope.validate(needs, nil, 'pull_request') }
 
 # self-aot: a manual run starts it only with its self_aot input, so there it may be skipped even with bc2cpp selected.
 dispatch = outcomes(false, false, true)
@@ -628,6 +668,19 @@ Dir.mktmpdir('ci-scope') do |directory|
     end
     check.call('selector CLI keeps the cross legs of a pull request when their filter reports a change') do
       selected_mrbbc.call('true') == pull_mrbbc.map { |entry| entry['name'] }
+    end
+    selected_macos = lambda do |text|
+      File.write(File.join(directory, 'lib', 'platform.c'), text)
+      git.call('add', '-A')
+      git.call('commit', '-qm', 'platform')
+      File.delete(output_path) if File.exist?(output_path)
+      _, _, status = Open3.capture3(env.merge('BASE' => 'HEAD~1'), RbConfig.ruby, SCRIPT)
+      status.success? ? File.read(output_path)[/^macos=(.*)$/, 1] : nil
+    end
+    FileUtils.mkdir_p(File.join(directory, 'lib'))
+    check.call('selector CLI: macOS for a changed line that names it, not for its neighbours') do
+      selected_macos.call("#ifdef __APPLE__\nint a;\n#endif\n") == 'true' &&
+        selected_macos.call("#ifdef __APPLE__\nint b;\n#endif\n") == 'false'
     end
     check.call('missing base fails the diff') do
       begin

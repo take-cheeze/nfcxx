@@ -1,0 +1,1 @@
+- mrbbc answers `size`, `length`, `bytesize`, `empty?` and `to_s` of a String, and `size`, `length`, `empty?` and `last` of an Array, ahead of the tests for the receivers with answers of their own.

@@ -134,5 +134,9 @@ check_case "memcpy_disjoint" 0 "proved" "$cases/memcpy_overlap.cpp" --only=copy_
 check_case "memcpy_overlap" 1 "overlapping memcpy" "$cases/memcpy_overlap.cpp" --only=copy_overlap --all
 check_case "memcpy_distinct_locals" 0 "proved" "$cases/memcpy_overlap.cpp" --only=copy_distinct_locals --all
 
+# 11. Upstream proof_cpp feature: use-after-move detection (25-move/after_move)
+check_case "use_after_move_bad" 1 "use after move" "$cases/use_after_move.cpp" --only=use_after_move_bad --all
+check_case "use_after_move_reassign_ok" 0 "proved" "$cases/use_after_move.cpp" --only=use_after_move_reassign_ok --all
+
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]
