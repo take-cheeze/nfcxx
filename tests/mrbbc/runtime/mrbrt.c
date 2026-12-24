@@ -13434,6 +13434,19 @@ __attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, c
   if (tag_of(a) == MRBBC_CLS && (op == MRBBC_OP_CMP || (op >= MRBBC_OP_LT && op <= MRBBC_OP_GE))) {
     MClass *x = cls_of(a), *y;
     int below, above;
+    /* (a class's own <=>, which a sort or a key's comparison calls; a super in it is Module's) */
+    const int in_core = core_call_name != NULL && core_call_recv == ptr_of(a) && strcmp(core_call_name, "<=>") == 0;
+    const int own = op == MRBBC_OP_CMP && !in_core ? mrbbc_find_send(a, "<=>", 1, 0) : -1;
+    if (own >= 0) {
+      MV roots[2];
+      MrbbcGCFrame frame;
+      mrbbc_gc_enter(&frame, roots, 2);
+      rc_fput(&roots[0], *a);
+      rc_fput(&roots[1], *b);
+      call_user(dst, own, &roots[0], &roots[1]);
+      mrbbc_gc_leave(&frame);
+      return;
+    }
     if (tag_of(b) != MRBBC_CLS) {
       if (op == MRBBC_OP_CMP) {
         rc_fput(dst, nil_value());
@@ -15768,7 +15781,16 @@ static int sort_obj_gt(const MV *prev, const MV *key, int *gt) {
   MV roots[3];
   MrbbcGCFrame frame;
   int id;
-  if (tag_of(prev) != MRBBC_OBJ || (id = user_method(prev, "<=>", 1)) < 0) return 0;
+  /* classes in the order of their own <=> (Rails::Railtie's), else of Module#<=>, nil where neither inherits the other */
+  if (tag_of(prev) == MRBBC_CLS && (id = mrbbc_find_send(prev, "<=>", 1, 0)) < 0) {
+    MV order;
+    mrbbc_binop(MRBBC_OP_CMP, &order, prev, key);
+    if (mrbbc_unwinding()) return 2;
+    if (tag_of(&order) != MRBBC_INT) return 0;
+    *gt = int_of(&order) > 0;
+    return 1;
+  }
+  if (tag_of(prev) != MRBBC_CLS && (tag_of(prev) != MRBBC_OBJ || (id = user_method(prev, "<=>", 1)) < 0)) return 0;
   mrbbc_gc_enter(&frame, roots, 3);
   rc_fput(&roots[0], *prev);
   rc_fput(&roots[1], *key);
@@ -15815,7 +15837,7 @@ static MV vals_minmax(const MV *items, long n, int max) {
     else if (tag_of(item) == MRBBC_ARY && tag_of(&r) == MRBBC_ARY) {
       c = ary_spaceship(item, &r);
       if (c == 2) mrbbc_raise("ArgumentError", "comparison of Array with Array failed");
-    } else if (tag_of(item) == MRBBC_OBJ && tag_of(&r) == MRBBC_OBJ) {
+    } else if ((tag_of(item) == MRBBC_OBJ && tag_of(&r) == MRBBC_OBJ) || (tag_of(item) == MRBBC_CLS && tag_of(&r) == MRBBC_CLS)) {
       /* objects with a <=> (the program's, or a native extension's: Date): the one that is greater (max) or smaller (min) */
       int g = 0, oc = max ? sort_obj_gt(item, &r, &g) : sort_obj_gt(&r, item, &g);
       if (oc == 2) return nil_value();
@@ -23402,6 +23424,12 @@ static void alias_builtin_call(const char *old, MV *ret, MV *argv, MV *blk, long
     if (argc > 3) mrbbc_raise("ArgumentError", "wrong number of arguments (given 4+, expected 0..3)");
     mrbbc_raise_call(argc > 0 ? &argv[1] : &argv[0], argc, argc > 1 ? &argv[2] : &argv[0]);
   }
+  /* Time.at(sec, n, unit) and Time.at(sec, in: zone) through an alias (Active Support's at_without_coercion) */
+  if (argc > 1 && strcmp(old, "at") == 0 && time_class_p(&argv[0])) {
+    const long kw = tag_of(&argv[argc]) == MRBBC_HASH;
+    mrbbc_time_send(ret, argv, argc - kw, kw, old);
+    return;
+  }
   /* a_proc.method(:call) */
   if (tag_of(&argv[0]) == MRBBC_BLK && argc != 1 && (strcmp(old, "call") == 0 || strcmp(old, "()") == 0)) {
     mrbbc_yield(ret, &argv[0], argv, argc);
@@ -28451,7 +28479,40 @@ static int ary_spaceship(const MV *a, const MV *b) {
     }
     return n < m ? -1 : n > m;
   }
+  if (ta == MRBBC_OBJ || ta == MRBBC_CLS) {
+    /* an object's or a class's own <=>, else (a class's) Module#<=> */
+    const int id = mrbbc_find_send(a, "<=>", 1, 0);
+    if (id >= 0 || ta == MRBBC_CLS) {
+      MV roots[3];
+      MrbbcGCFrame frame;
+      int c = 2;
+      mrbbc_gc_enter(&frame, roots, 3);
+      rc_fput(&roots[0], *a);
+      rc_fput(&roots[1], *b);
+      if (id >= 0) call_user(&roots[2], id, &roots[0], &roots[1]);
+      else mrbbc_binop(MRBBC_OP_CMP, &roots[2], &roots[0], &roots[1]);
+      if (!mrbbc_unwinding() && is_num(&roots[2])) c = num_double(&roots[2]) < 0 ? -1 : num_double(&roots[2]) > 0;
+      mrbbc_gc_leave(&frame);
+      return c;
+    }
+  }
+  if (ta == tb && same_value(a, b)) return 0; /* Object#<=> */
   return 2;
+}
+
+/* whether a sort_by, min_by or max_by compares the two keys with <=> (ary_spaceship): Arrays, objects and classes that have one */
+static int key_by_spaceship(const MV *a, const MV *b) {
+  const int t = tag_of(a);
+  return (t == MRBBC_ARY && tag_of(b) == MRBBC_ARY) || t == MRBBC_CLS || (t == MRBBC_OBJ && mrbbc_find_send(a, "<=>", 1, 0) >= 0);
+}
+static int key_order(const MV *a, const MV *b) {
+  const int c = ary_spaceship(a, b);
+  if (c == 2 && !mrbbc_unwinding()) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "comparison of %s with %s failed", class_name(a), class_name(b));
+    mrbbc_raise("ArgumentError", msg);
+  }
+  return c;
 }
 
 /* Array#sort_by { |x| key }: a new Array of the elements in the order of their block values (a stable insertion sort; the
@@ -28495,10 +28556,8 @@ void mrbbc_ary_sort_by_blk(MV *dst, const MV *recv, const MV *blk) {
       rc_fput(&roots[6], ary_of(&roots[2])->items[cur]);
       rc_fput(&roots[7], ary_of(&roots[2])->items[idx[j - 1]]);
       /* key(cur) < key(previous): move it before. Array keys compare by <=> element by element (Array has no <). */
-      if (tag_of(&roots[6]) == MRBBC_ARY && tag_of(&roots[7]) == MRBBC_ARY) {
-        int c = ary_spaceship(&roots[6], &roots[7]);
-        if (c == 2) mrbbc_raise("ArgumentError", "comparison of Array with Array failed");
-        if (c >= 0) break;
+      if (key_by_spaceship(&roots[6], &roots[7])) {
+        if (key_order(&roots[6], &roots[7]) >= 0) break;
       } else {
         mrbbc_binop(MRBBC_OP_LT, &lt, &roots[6], &roots[7]);
         if (!mrbbc_truthy_ptr(&lt)) break;
@@ -41407,8 +41466,7 @@ static void blk_misc_more(MV *dst, const MV *recv, const MV *blk, int which, con
     mrbbc_gc_leave(&frame);
     return;
   }
-  /* max_by and min_by: the first element whose block value is > (<) every earlier one's (mruby's operators, so an Array
-   * value has none); nil when empty */
+  /* max_by and min_by: the first element whose block value is > (<) every earlier one's (key_order); nil when empty */
   rc_fput(&roots[2], nil_value());  /* the best element */
   rc_fput(&roots[3], nil_value());  /* its block value */
   for (i = 0; i < ary_of(&roots[0])->len; i++) {
@@ -41418,6 +41476,10 @@ static void blk_misc_more(MV *dst, const MV *recv, const MV *blk, int which, con
     if (mrbbc_unwinding()) break;
     if (i == 0) {
       better = bool_value(1);
+    } else if (key_by_spaceship(&roots[6], &roots[3])) {
+      const int c = key_order(&roots[6], &roots[3]);
+      if (mrbbc_unwinding()) break;
+      better = bool_value(which == MRBBC_B_MAX_BY ? c > 0 : c < 0);
     } else {
       mrbbc_binop(which == MRBBC_B_MAX_BY ? MRBBC_OP_GT : MRBBC_OP_LT, &better, &roots[6], &roots[3]);
       if (mrbbc_unwinding()) break;

@@ -24,3 +24,6 @@
 - mrbbc: classes are found by name through a hash index (the boot of the whole world took over 400 s, and now less than a minute).
 - mrbbc: backtraces of a program with more than 4095 files named the wrong file.
 - mrbbc: a `def` or a visibility word in a `begin`, `rescue` or `ensure` clause of a block made the lowerer emit IR that did not compile.
+- mrbbc: `sort`, `sort_by`, `min_by` and `max_by` of classes and of Arrays that hold objects use their own `<=>`; `Time.at` with a unit or
+  a zone through an alias; the keywords that a `ruby2_keywords` method passes on to an aliased builtin; a self call of a core method that
+  only the prelude has (`subclasses` in a class method) raised NoMethodError.

@@ -1711,8 +1711,10 @@ void emit_block_site(Ctx &c, const std::string &dst, std::size_t next_pc) {
 // gives a function whose mrb_get_args format has no ':' (the hash is the last argument, as check_arity counts it too).
 void emit_native_call(Ctx &c, const std::string &id, const std::string &ret, const std::string &argv, const std::string &blk,
                       const std::string &argc, const std::string &kw, unsigned k) {
+  // (a splat whose last Hash ruby2_keywords flagged gives keywords with no pair at the site: kw is that flag then)
+  const bool may_kw = k != 0 || kw.compare(0, 1, "%") == 0;
   const std::string call =
-      k == 0 ? "(eval (call void &\"mrbbc_native_user_call\" " + id + " " + ret + " " + argv + " " + blk + " " + argc + "))"
+      !may_kw ? "(eval (call void &\"mrbbc_native_user_call\" " + id + " " + ret + " " + argv + " " + blk + " " + argc + "))"
              : "(eval (call void &\"mrbbc_native_user_call_kw\" " + id + " " + ret + " " + argv + " " + blk + " " + argc + " " +
                    kw + "))";
   if (!g_module_mode) {

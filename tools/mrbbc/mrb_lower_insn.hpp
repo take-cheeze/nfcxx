@@ -2898,9 +2898,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // the core method of self or, when self's class has none, the NoMethodError of the explicit call on self. (A private
         // method of Kernel stays refused: the builtin is no method of a receiver.)
         // (One that mruby lacks, as Regexp#source, only in a method that a core class may have: a module's, a block's or its own.)
-        const bool maybe_core = home != nullptr && core_method_name(name) &&
-                                (core_self_method(sh, home) || sh.block_defs.count(home) != 0 ||
-                                 (sh.method_class.count(home) != 0 && sh.module_bodies.count(sh.method_class.at(home)) != 0));
+        // (And one that the prelude has a __super__ method of, in any body: `subclasses` in a class method.)
+        const bool maybe_core = !core_super_name(sh, name).empty() ||
+                                (home != nullptr && core_method_name(name) &&
+                                 (core_self_method(sh, home) || sh.block_defs.count(home) != 0 ||
+                                  (sh.method_class.count(home) != 0 && sh.module_bodies.count(sh.method_class.at(home)) != 0)));
         if ((g_module_mode || ((mruby_builtin_name(name) || maybe_core) && !kernel_method_name(name))) &&
             sh.defined.count(name) == 0 && !object_method(name)) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
