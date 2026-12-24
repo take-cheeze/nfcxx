@@ -335,11 +335,11 @@ void stage_bf16(const uint16_t *xb, int n, int nt, int k, uint16_t *X, float *fo
   for (int t = 0; t < nt; t++) fold[t] = 136.0f * _mm512_reduce_add_ps(f[t]);
 }
 
-// bf16 xb [n][k] -> the fused chain's input order (rows_design.py): X [k/8][8 rows][8 k], rows >= n zero
-void stage_blk(const uint16_t *xb, int n, int k, uint16_t *X) {
+// bf16 xb [n][k] -> the fused chain's input order (rows_design.py): X [k/8][nt rows][8 k], rows >= n zero
+void stage_blk(const uint16_t *xb, int n, int nt, int k, uint16_t *X) {
   for (int i = 0; i < k; i += 8)
-    for (int t = 0; t < 8; t++)
-      _mm_storeu_si128((__m128i *)(X + (size_t)i * 8 + t * 8),
+    for (int t = 0; t < nt; t++)
+      _mm_storeu_si128((__m128i *)(X + (size_t)i * nt + t * 8),
                        t < n ? _mm_loadu_si128((const __m128i *)(xb + (size_t)t * k + i)) : _mm_setzero_si128());
 }
 

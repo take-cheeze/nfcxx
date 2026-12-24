@@ -26,6 +26,7 @@ def prompt(text, target):
 
 
 def tokenizer_call(checkpoint, what, payload):
+    """encode a text (or a list of them), decode a token list (or a list of them)"""
     code = ("import importlib.util, json, os, sys\n"
             "c = sys.argv[1]\n"
             "spec = importlib.util.spec_from_file_location('tp', os.path.join(c, 'tokenization_plamo.py'))\n"
@@ -33,6 +34,7 @@ def tokenizer_call(checkpoint, what, payload):
             "t = tp.Plamo3Tokenizer(vocab_file=os.path.join(c, 'tokenizer.jsonl'))\n"
             "p = json.loads(sys.stdin.read())\n"
             "print(json.dumps(t(p, add_special_tokens=True)['input_ids'] if sys.argv[2] == 'encode' else "
+            "[t.decode(x, skip_special_tokens=True) for x in p] if p and isinstance(p[0], list) else "
             "t.decode(p, skip_special_tokens=True)))\n")
     python = os.environ.get("TOKENIZER_PYTHON", sys.executable)
     r = subprocess.run([python, "-c", code, checkpoint, what], input=json.dumps(payload), capture_output=True,

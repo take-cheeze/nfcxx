@@ -8,7 +8,7 @@ uses); activations are bf16 into the GEMVs, everything else fp32.
 | file | what |
 |---|---|
 | `chain_design.py`, `kernels/chain.cc`, `kernels/attn.cc` | decode: one launch per layer runs attention (on 4 attention cores) -> o -> norm/residual -> gate_up -> SwiGLU -> down -> norm/residual -> the next layer's qkv (or the final norm and the LM head); the 25 launches of a token queue up front. In the same xclbin, the multi-row mode (prompt and prompt-lookup verification, 8 tokens a pass, one launch per matrix, glue on the host) |
-| `rows_design.py`, `kernels/rows_chain.cc` | the fused multi-row chain: a layer's launch for 8 rows (prompt and draft-tree passes) |
+| `rows_design.py`, `kernels/rows_chain.cc` | the fused multi-row chain: a layer's launch for 16 rows (prompt, draft-tree and bulk passes) |
 | `prefill_design.py`, `kernels/gemm_rows.cc` | the multi-row kernel in an xclbin of its own (its self-test) |
 | `plamo3_chain.py` | the decoder: prompt passes, then the chain (or, with `--spec`, verify passes for prompt-lookup drafts); one KV cache the NPU and the host share (`--host-attn`: decode attention on the host) |
 | `hostops.c` | the host's share, built with gcc on first use and called through ctypes: the multi-row passes' attention, norms, bf16 staging, scales, residuals and SwiGLU |
@@ -224,33 +224,50 @@ kernel is bandwidth-bound, 8 rows cost the same as 4. The output is the same tok
 decoding.
 
 **The fused multi-row chain** (`rows_design.py`, `kernels/rows_chain.cc`; kinds rfirst, rmid, rlast). One launch a layer
-for 8 rows, as the decode chain does for one: 25 launches a pass, not 102, and only the attention is left to the host. A
-core cannot hold 8 rows' vectors (the residual stream alone is 80 KB), so each keeps its own 80 elements of it; an rms
-needs every core's sum of squares, and the 32 cores' sums are one broadcast piece through DDR. The residual stream is
-loaded and stored by every launch, so passes can interleave. The GEMM is bfp16 (`mac_8x8_8x8T`): the int4 codes go in
-as mantissas (`insert`, exact), the inputs as a hi + lo pair; ~400 cycles a chunk against ~3700 for the bf16 one, so
-the weight stream is the bound. A launch is within 1.5e-3 of float64 math with bf16 GEMM inputs. It is an xclbin of its
-own, and going back and forth between the two costs ~3.6 ms.
+for 16 rows, as the decode chain does for one: 25 launches a pass, and only the attention is left to the host. A core
+cannot hold 16 rows' vectors (the residual stream alone is 160 KB), so each keeps its own 80 elements of it; an rms needs
+every core's sum of squares, and the 32 cores' sums are one broadcast piece through DDR. The accumulators must fit too:
+gate_up runs as two halves of its rows and the LM head as 10 parts, each with the input broadcast again. The residual
+stream is loaded and stored by every launch, so passes can interleave. The GEMM is bfp16 (`mac_8x8_8x8T`): the int4 codes
+go in as mantissas (`insert`, exact), the inputs as a hi + lo pair; ~400 cycles a chunk for 8 rows against ~3700 for the
+bf16 one. A launch is within 1.5e-3 of float64 math with bf16 GEMM inputs. It is an xclbin of its own, and going back and
+forth between the two costs ~3.6 ms. The core program is 15956 B of 16384: a kernel used on two buffers is linked twice,
+so a core's vectors are one buffer.
+
+**Bulk** (`plamo3_chain.py bulk CKPT QDIR BUILD/chain IN OUT --target en`: a file's lines). A pass's 16 rows are of any
+texts: one for each text that decodes, the rest for prompts; a finished text's slot goes to the next one. Two passes
+overlap, one's attention on the host during the other's launch (more gain nothing). 64 texts (3324 prompt and 2603 output
+tokens), idle GPU, twice each:
+
+| rows a pass | output tokens/s | with prompts | ms a pass |
+|---|---|---|---|
+| 8 (before) | 112, 113 | 256, 257 | 27 |
+| 16 | 172, 180 | 392, 409 | 32 |
+
+The outputs are the same as one text at a time's. This is with 4 attention threads, `bulk`'s default (one: 117
+output tokens/s against 176, alternated).
 
 **Draft trees** (`--medusa HEADS.npz`, the heads of `npu-zenpu/plamo3/medusa_train.py`; the first two). With the fused
-kinds in the build, every decode pass checks a tree of the next token and 7 drafts, and the one-row chain (and its copy
+kinds in the build, every decode pass checks a tree of the next token and 7 drafts (`TREE_ROWS`; 15 are no better), and the one-row chain (and its copy
 of the weights) is not loaded. The drafts are made on the host from the pass's final hidden state (`draft()`, int4 with
 VNNI, ~1 ms on 8 threads): the likeliest nodes by the product of the two heads' probabilities. Drafts only come from the
 32768 most frequent output tokens, which `plamo3_chain.py shortlist HEADS.npz OUT.npz GEN.jsonl..` adds to the heads
 file. A row attends to its ancestors only, and the kept rows' keys and values move into place (`move_kv`).
 
-Four texts, 46-48 tokens each, alternated in one process (best of 2; `HOSTOPS_THREADS=4`). Another process kept the GPU
-~98% busy, which slows the weight stream (the plain step is 24.7 ms on a quieter host); not measured with an idle GPU:
+Four texts, 46-48 tokens each, alternated with plain decoding in one process (best of 3; `HOSTOPS_THREADS=4`), idle GPU.
+This is the 8-row version of the fused chain; the 16-row one with 7 drafts is only measured on a loaded host:
 
 | text | plain ms/token | `--medusa` | tokens a pass |
 |---|---|---|---|
-| GPL, en->ja | 29.5 | 24.1 | 1.52 |
-| weather, ja->en | 35.0 | 30.6 | 1.61 |
-| science news, en->ja | 35.8 | 31.0 | 1.59 |
-| an essay, ja->en | 35.9 | 28.6 | 1.70 |
+| GPL, en->ja | 24.9 | 20.6 | 1.55 |
+| weather, ja->en | 24.9 | 19.3 | 1.64 |
+| science news, en->ja | 24.9 | 19.6 | 1.62 |
+| an essay, ja->en | 25.0 | 18.1 | 1.74 |
+
+With the GPU ~98% busy, which slows the weight stream, it was 29.5-35.9 against 24.1-31.0.
 
 The tokens are plain decoding's in all four, and `--check` gives the same 11 of 11 and 43 of 44 (error 0.141, 0.186).
-A pass is ~50 ms. Before the fused chain, the 102-launch passes cost ~1.5-1.65 steps and trees gained nothing, also
+Before the fused chain, the 102-launch passes cost ~1.5-1.65 steps and trees gained nothing, also
 when run only where the drafts looked good.
 
 `hostops.c` is AVX-512 now. Against the version before, with the device's output cold in the cache: SwiGLU 241 -> 81 us for 8
