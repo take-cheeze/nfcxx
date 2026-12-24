@@ -591,6 +591,9 @@ def run_loop(args, state)
       die("#{a} is not supported (changes floating-point semantics)") unless gcconly(state, a)
     elsif matches_any?(a, GCCONLY_PATTERNS)
       die("#{a} is not supported (it changes semantics or code generation that this pipeline cannot honour)") unless gcconly(state, a)
+    elsif a == "-fno-omit-frame-pointer" || a == "-fomit-frame-pointer"
+      # no effect on Path B, whose code keeps its frame pointers; gcc's drops them unless told (lib/backtrace walks them)
+      state.gccf << a if !gccplain(state, a) && state.backend == "gcc"
     elsif a.start_with?("-f")
       if matches_any?(a[2..], FOK_PATTERNS)
         gccplain(state, a)

@@ -749,7 +749,8 @@ class Plan
 
     select_backend
     @moves = !@compile_only
-    asan_c = @asan ? ["-fsanitize=address", "-fno-omit-frame-pointer", *@asanopts] : []
+    # (without ASan the frame pointer options go to the C compiles alone: the fast walk of lib/backtrace needs them)
+    asan_c = @asan ? ["-fsanitize=address", "-fno-omit-frame-pointer", *@asanopts] : @asanopts.dup
     @asanopts = [] unless @asan
     inst_opts = instantiate_options
     sys_inc = []

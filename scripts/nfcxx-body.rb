@@ -415,8 +415,12 @@ module NfcxxBody
     if status.to_i != 0
       fail!(text, status.to_i)
     end
+    frame_opts = a("asanopts").dup
     apply(text)
     @a["asan_c"] = @state_values.fetch("asan_c", []) if @state_values.key?("asan_c")
+    # -f[no-]omit-frame-pointer without ASan: the gcc backend's C compiles take them (the fast walk of lib/backtrace needs
+    # the frame pointers; Path B has them without an option)
+    @a["asan_c"] = frame_opts if v("backend") == "gcc" && @state_values.key?("asanopts") && @a["asan_c"].to_a.empty?
     @a["asanopts"] = @state_values.fetch("asanopts", []) if @state_values.key?("asanopts")
   end
 
