@@ -26,7 +26,16 @@ module PathbLtoDevirt
   # points: offset of a base in the object => where its part of the vtable starts (the address point); words: byte offset in the
   # vtable => a function's name, or an Integer
   Vtable = Struct.new(:points, :words)
-  WORD = "long(?:_long)?"   # the type of a vtable's words: long long on Windows, whose long has 4 bytes
+  WORD = "(?:long(?:_long)?|int)"   # the type of a vtable's words: long long on Windows, whose long has 4 bytes; int on C-SKY
+
+  # The size of a pointer, from the LAYOUT line of the units (scripts/pathb-lto-merge.rb): 8, or 4 on a 32-bit target
+  def layout=(layout)
+    @word = layout.include?("(pointer 4)") ? 4 : 8
+  end
+
+  def word
+    @word || 8
+  end
 
   def vtable(text)
     v = Vtable.new({}, {})
@@ -35,7 +44,7 @@ module PathbLtoDevirt
       if kind == "scalar" then v.words[at] = number.to_i
       elsif sigil == "&" then v.words[at] = name
       else   # the typeinfo: the word before it is the offset to the top of the object, the functions follow
-        v.points[-v.words[at - 8].to_i] ||= at + 8
+        v.points[-v.words[at - word].to_i] ||= at + word
       end
     end
     v
@@ -47,7 +56,7 @@ module PathbLtoDevirt
     names = text.scan(/\(addr (\d+) \S+(?: \S+)*? @"(_ZTI(?:[^"\\]|\\.)*)" 0\)/).to_h { |at, n| [at.to_i, n] }
     return names.values.map { |n| [n, 0, false] } if kind.start_with?("si_")
     names.map do |at, n|
-      flags = text[/\(scalar #{at + 8} #{WORD} \(const #{WORD} (-?\d+)\)\)/, 1].to_i
+      flags = text[/\(scalar #{at + word} #{WORD} \(const #{WORD} (-?\d+)\)\)/, 1].to_i
       [n, flags >> 8, flags & 1 == 1]
     end
   end
@@ -106,7 +115,7 @@ module PathbLtoDevirt
   def target(all, struct, k)
     found = nil
     (all[typeinfo(struct)] || []).each do |vt, point|
-      f = vt.words[point + 8 * k]
+      f = vt.words[point + word * k]
       return nil unless f.is_a?(String)
       next if f == "__cxa_pure_virtual"   # an abstract class: no object is just that, but while it is built or destroyed
       return nil if found && found != f
@@ -149,8 +158,8 @@ module PathbLtoDevirt
   # The object a register's vtable word was loaded from, and the slot: [struct, k], or nil
   def slot_of(lets, reg)
     at = lets[reg].to_s[/\A.*\(load .* (%\d+)\)\)+\z/, 1]
-    word = at && lets[at].to_s[/\(bitcast .* (%\d+)\)\)+\z/, 1]
-    m = word && /\(index (%\d+) \(const int (\d+)\) 8\)/.match(lets[word].to_s)
+    from = at && lets[at].to_s[/\(bitcast .* (%\d+)\)\)+\z/, 1]
+    m = from && /\(index (%\d+) \(const int (\d+)\) #{word}\)/.match(lets[from].to_s)
     object = m && lets[m[1]].to_s[/\(load \(ptr \(const #{WORD}\)\) (%\d+)\)/, 1]
     struct = object && lets[object].to_s[/\A\(ptr (?:\(const )?\(struct "((?:[^"\\]|\\.)*)"\)/, 1]
     struct && [struct, m[2].to_i]
@@ -189,7 +198,7 @@ module PathbLtoDevirt
       want = rest_of(params[this].b, 7).to_a[2].to_s.sub(/\A\(const (.*)\)\z/, '\1')
       next unless want.start_with?("(ptr ") && args[this].match?(/\A%\d+\z/)
       if type
-        size = type.start_with?("(ptr ") ? 8 : SIZES[type]
+        size = type.start_with?("(ptr ") || type.match?(/\A(?:unsigned_)?long\z/) ? word : SIZES[type]
         next unless size
         slot = "$\"devirt.#{count}\""
         slots << "  (slot #{slot[1..]} #{type} #{size} #{size})\n"

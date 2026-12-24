@@ -7,11 +7,11 @@
 # status is "as gcc" (a long of 4 bytes, no weak null references ...), and one that g++ does not build is not applicable. What is
 # left must be in tests/pathb-windows/known.txt (NAME, what happens, why) or it fails.
 #
-# Usage: tests/pathb-windows/run.sh [--shared] [--lto=full|parts|thin] [NAME ...]     NAME: a part of a case's path
+# Usage: tests/pathb-windows/run.sh [--shared] [--lto=full|parts|thin|slim] [NAME ...]     NAME: a part of a case's path
 #   --shared   link against MinGW's DLLs (libstdc++-6.dll ...) instead of -static
 #   --lto=MODE link-time optimization (docs/notes/pathb-lto.md): the units, and one more so that a program of one unit is
 #              merged too, are compiled with --lto and linked by scripts/pathb-lto.rb --run. A program whose units were not
-#              merged fails.
+#              merged fails. slim: as full, from objects without code (-fno-fat-lto-objects).
 #   JOBS=N, WINE=wine, NFCXX_PATHB_AS=gas|qbe-as (scripts/pathb-cc.rb), KEEP=DIR (the objects and logs)
 # SKIP (exit 0) without MinGW-w64 (apt-get install g++-mingw-w64-x86-64-posix), Wine (wine64) or the Path B front end with its
 # mingw64 target. PATHB_WINDOWS_REQUIRE=1 (CI, .github/workflows/pathb-windows.yml): a failure instead.
@@ -29,7 +29,7 @@ for w in wine wine64 /usr/lib/wine/wine64; do [ -n "$wine" ] || ! command -v "$w
 [ -x build/pathb/cmake/bin/cpfe ] && [ -x build/qbe/qbe ] || skip "no Path B front end or QBE (scripts/setup-pathb.sh, scripts/setup-qbe.sh)"
 
 shared=0; [ "${1:-}" = --shared ] && { shared=1; shift; }
-lto=; case "${1:-}" in --lto=full | --lto=parts | --lto=thin) lto=${1#--lto=}; shift ;; --*) echo "run.sh: unknown option $1" >&2; exit 2 ;; esac
+lto=; case "${1:-}" in --lto=full | --lto=parts | --lto=thin | --lto=slim) lto=${1#--lto=}; shift ;; --*) echo "run.sh: unknown option $1" >&2; exit 2 ;; esac
 tmp=${KEEP:-$(mktemp -d)}; mkdir -p "$tmp"; tmp=$(cd "$tmp" && pwd)
 prefix=$tmp/wineprefix
 # a minimal environment: see tests/poly/win32.sh
@@ -63,6 +63,7 @@ if [ -n "$lto" ]; then
   cc+=(--lto); ld=(ruby scripts/pathb-lto.rb --run -- $cxx)
   export NFCXX_LTO_VERBOSE=1 NFCXX_LTO_PARTITIONS=0
   [ "$lto" = parts ] && export NFCXX_LTO_PARTITIONS=3 NFCXX_LTO_PART_MIN=1
+  [ "$lto" = slim ] && cc+=(--lto-slim)
   [ "$lto" = thin ] && export NFCXX_LTO_MODE=thin
 fi
 
@@ -106,7 +107,7 @@ one() {
       [ $got = $want ] && { echo "ok       $name"; rm -f "$d"/*.exe; return 0; }
       why="exit $got, EXPECT $want"
       # --lto: the same objects by their own code are the first thing to compare with
-      if [ -n "$lto" ] && $cxx "${objs[@]}" ${link[@]+"${link[@]}"} -o "$d/plain.exe" "$ldrt" -latomic -lquadmath 2> /dev/null; then
+      if [ -n "$lto" ] && [ "$lto" != slim ] && $cxx "${objs[@]}" ${link[@]+"${link[@]}"} -o "$d/plain.exe" "$ldrt" -latomic -lquadmath 2> /dev/null; then
         run_wine "$d/plain.exe" > "$d/pout" 2>&1; k=$?
         [ $k = $got ] || { echo "FAIL     $name: $why; the same objects without the link step's optimization give $k"; rm -f "$d"/*.exe; return 0; }
       fi

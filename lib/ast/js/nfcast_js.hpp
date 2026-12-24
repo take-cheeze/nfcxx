@@ -134,6 +134,10 @@ struct State {
   // ---- running ----
   // Runs a script against the global object. A value the host keeps across this call (or any other that runs JavaScript)
   // must be pinned: a collection may run.
+  // A new global object with built-ins of its own in the same heap; its number. enter_realm(N) makes it the one that exec,
+  // global(), object() and the rest work in, until the realm returned (the one before) is entered again. The first is 0.
+  int create_realm();
+  int enter_realm(int realm);
   Result exec(std::string_view src, std::string_view filename = "<script>");
   Result call(Value fn, Value this_val, const std::vector<Value>& args);
   // Loads, links and evaluates the module SPECIFIER names (as imported from REFERRER) and what it imports, through
