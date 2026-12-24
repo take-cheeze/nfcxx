@@ -179,6 +179,13 @@ check.call(on.call("def f = (a = 4; a)\n") == on.call("def f() = (a = 4; a)\n"),
 two = [["alias $a $b\n", 'a.rb'], ["p 1\n", 'b.rb']]
 check.call(MrbcRb.with_options(mruby41: true) { MrbcRb.compile_files(two) }.bytesize > 0, 'a file that ends in a global alias')
 
+# (each file of several has its own frozen_string_literal comment, as in CRuby; mrbc's first one is every file's)
+three = [["# frozen_string_literal: true\np 'a'\n", 'a.rb'], ["p 'b'\ndef m = 'c'\n", 'b.rb'], ["# frozen_string_literal: true\np 'd'\n", 'c.rb']]
+literals = ->(image) { listing.call(image).scan(/\b(F?STRING)\s+R\d+.*?;?\s*([abcd])\b/).to_h(&:reverse) }
+own = literals.call(MrbcRb.with_options(mruby41: true) { MrbcRb.compile_files(three) })
+check.call(own == { 'a' => 'FSTRING', 'b' => 'STRING', 'c' => 'STRING', 'd' => 'FSTRING' }, "frozen_string_literal of each file: #{own}")
+check.call(literals.call(MrbcRb.compile_files(three)).values.uniq == ['FSTRING'], "mrbc's frozen_string_literal of several files")
+
 # `def f = expr` keeps the register of its block, which a super or a yield reads (mrbc's gives it to the first temporary)
 src = "class B < A\n  def t = 'Row' + super\nend\n"
 check.call(listing.call(on.call(src)).match?(/STRING\s+R2\b.*\n.*MOVE\s+R4\s+R1\b.*\n.*SUPER\s+R3/), 'super after a String in an endless def')

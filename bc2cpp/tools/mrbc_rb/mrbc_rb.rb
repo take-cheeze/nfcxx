@@ -437,7 +437,7 @@ module MrbcRb
   end
 
   # One file of a multi-file program: its name and its top-level statements.
-  Unit = Struct.new(:filename, :stmts)
+  Unit = Struct.new(:filename, :stmts, :frozen)
 
   NON_TOKENS = %i[COMMENT NEWLINE IGNORED_NEWLINE EOF EMBDOC_BEGIN EMBDOC_LINE EMBDOC_END].freeze
 
@@ -446,7 +446,8 @@ module MrbcRb
   # under its own name in the debug section, and the statements are stamped with the file's own line numbers. Rules (checked
   # against `mrbc -g -v`):
   # * The frozen_string_literal comment counts only in the comments before the first token of the whole program, and its
-  #   state holds for every file (the parser's flag is read by codegen at the end).
+  #   state holds for every file (the parser's flag is read by codegen at the end). With the option mruby41 each file has its
+  #   own, as CRuby reads it.
   # * A file ends where the lexer reads the newline after its last token: it reaches the end of the file, the parser switches
   #   to the next file (line 0) and the nodes reduced with that lookahead (a node that is not complete in its last token:
   #   a variable, a string, a call without parentheses, an assignment, an operator ...) have line 0 and the previous file's
@@ -493,11 +494,13 @@ module MrbcRb
 
       stmts = language_additions(result.value, source).statements.body
       locals |= result.value.locals
-      unless token_seen
+      if options[:mruby41]
+        frozen = frozen_magic_comment?(source)
+      elsif !token_seen
         frozen = frozen_magic_comment?(source, frozen)
         token_seen = tokens?(source)
       end
-      units << Unit.new(filename, stmts)
+      units << Unit.new(filename, stmts, frozen)
       offset = 0
       next if i == files.size - 1
 
@@ -513,7 +516,7 @@ module MrbcRb
     raise Unsupported, 'no statements' if units.all? { |u| u.stmts.empty? }
 
     units.reject! { |u| u.stmts.empty? } # a file without code never switches the file
-    compiler = Compiler.new(units.first.filename, frozen_strings: frozen)
+    compiler = Compiler.new(units.first.filename, frozen_strings: options[:mruby41] ? units.first.frozen : frozen)
     compiler.compile_units(units, locals, zero)
     compiler.result
   end
@@ -895,6 +898,7 @@ module MrbcRb
     # skips an empty range and a file named like the previous one).
     def switch_file(unit)
       @unit_name = unit.filename
+      @frozen_strings = unit.frozen if MrbcRb.options[:mruby41]
       switch_to(unit.filename)
     end
 

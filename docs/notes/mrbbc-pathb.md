@@ -638,6 +638,9 @@ A file compilation event does not imply that execution of that file completed. E
 not a complete configuration snapshot; arbitrary environment values and generated eval source text are not exported.
 `ruby tests/mrbbc/discovery/run.rb` checks load order, require-once, autoload, eval, input hashes, repeatability, Bundler-style re-exec and failures
 without Discourse dependencies. The generic recorder is also available as `scripts/world-discover.rb --root DIR --output FILE`.
+A boot alone does not run the code that a request writes as a string (a serializer's attributes) or autoloads, so
+`--probe FILE` runs FILE after the entry and records that too; `discourse-discover.sh` passes `worlds/discourse/probe.rb`
+(`WORLD_PROBE=` for another one, or empty for none). A generated text that no recorded run made has no compiled unit.
 
 Method-level native coverage is available with `bundle exec ruby tests/bc2cpp/mrbbc_discourse.rb`: 36 cases compare
 Git URL normalization, tracking-query filtering and normalized paths from hash-checked snapshots of the pinned

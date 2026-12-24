@@ -86,7 +86,7 @@ module WorldDiscovery
   own.reverse_each(&:disable)
 
   class Recorder
-    def initialize(root:, entry:, output:, pin: nil, overlay: nil)
+    def initialize(root:, entry:, output:, pin: nil, overlay: nil, probe: nil)
       @root = File.realpath(root)
       @entry = File.expand_path(entry, @root)
       raise ArgumentError, 'entry must be inside the world root' unless @entry.start_with?(@root + '/')
@@ -94,6 +94,9 @@ module WorldDiscovery
       @output = File.expand_path(output)
       @pin = pin
       @overlay = overlay && File.expand_path(overlay)
+      # a script that uses what the entry booted (a request to its application), so that the code only a use generates or loads
+      # is recorded too. Its own compilation is not part of the world.
+      @probe = probe && File.realpath(probe)
       @events = []
       # The text of every eval-generated compilation, one file per SHA-256 (eval-sources/ next to the manifest): the
       # closed world compiles these statically in place of the eval.
@@ -122,6 +125,7 @@ module WorldDiscovery
           trace.enable
           absent.enable
           load @entry
+          load @probe if @probe
           completed = true
         end
       rescue Exception => error # Preserve LoadError, SyntaxError, SystemExit and the original process failure.
@@ -132,6 +136,7 @@ module WorldDiscovery
         absent.disable
         trace.disable
         calls.disable
+        @events.reject! { |event| event['path'] == @probe || (event['kind'] == 'eval' && event['caller'] == @probe) } if @probe
         write_manifest(completed, failure)
       end
     end
@@ -285,6 +290,7 @@ module WorldDiscovery
         'failure' => failure,
         'root' => @root,
         'entry' => logical(@entry),
+        'probe' => @probe && Digest::SHA256.file(@probe).hexdigest,
         'pin' => @pin,
         'ruby' => { 'engine' => RUBY_ENGINE, 'version' => RUBY_VERSION, 'platform' => RUBY_PLATFORM, 'description' => RUBY_DESCRIPTION },
         'environment' => @environment,

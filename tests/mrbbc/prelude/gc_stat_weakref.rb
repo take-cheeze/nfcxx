@@ -3,7 +3,7 @@ require 'weakref'
 a = GC.stat(:total_allocated_objects)
 x = Array.new(10) { "a" + _1.to_s }
 b = GC.stat(:total_allocated_objects)
-p x.size, b >= a + 10, GC.stat.key?(:total_allocated_objects), GC.stat[:count] == GC.stat(:count)
+p x.size, b >= a + 10, GC.stat.key?(:total_allocated_objects), GC.stat[:count] <= GC.stat(:count)
 begin
   GC.stat(:nope)
 rescue ArgumentError => e

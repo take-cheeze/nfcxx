@@ -25522,7 +25522,7 @@ static int enumerable_name(const char *key) {
 
 static int enum_mixin_value(const MV *v) {
   MClass *m;
-  if (!ENUM_MIXIN || tag_of(v) != MRBBC_OBJ || enumobj_value(v) || is_set(v)) return 0;
+  if (!ENUM_MIXIN || tag_of(v) != MRBBC_OBJ || enumobj_value(v) || is_set(v) || lazy_value(v)) return 0;
   if (obj_of(v)->cls->is_struct) return 1;
   m = enumerable_mod != NULL ? enumerable_mod : find_class("Enumerable");
   return m != NULL && (has_ancestor(obj_of(v)->cls, m) || extends_module(v, m));

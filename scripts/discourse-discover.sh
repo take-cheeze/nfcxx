@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Prepare a pinned, patched Discourse export and observe its Rails boot with the selected CRuby.
-# Usage: scripts/discourse-discover.sh [--prepare-only|--prepared] [OUTPUT_DIR]; RUBY selects the interpreter.
+# Usage: scripts/discourse-discover.sh [--prepare-only|--prepared] [OUTPUT_DIR]; RUBY selects the interpreter,
+# WORLD_PROBE a script to run (and record) after the boot; default worlds/discourse/probe.rb, empty for none.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 prepare_only=0
@@ -38,7 +39,8 @@ export BUNDLE_FROZEN=${BUNDLE_FROZEN:-true}
 export BUNDLE_WITHOUT=${BUNDLE_WITHOUT:-development:test}
 export RAILS_ENV=${RAILS_ENV:-production}
 export DISABLE_BOOTSNAP=1
+probe=${WORLD_PROBE-$root/worlds/discourse/probe.rb}
 cd "$output/source"
 exec "${RUBY:-ruby}" "$root/scripts/world-discover.rb" --root "$output/source" \
   --entry config/environment.rb --output "$output/manifest.json" --pin "$pin" \
-  --overlay "$root/worlds/discourse/overlay"
+  --overlay "$root/worlds/discourse/overlay" ${probe:+--probe "$probe"}

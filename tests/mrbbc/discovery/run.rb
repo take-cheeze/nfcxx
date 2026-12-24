@@ -57,6 +57,19 @@ Dir.mktmpdir('world-discovery') do |dir|
   assert(status.success?, err)
   assert(JSON.parse(File.read(manifest)) == first, 'same world did not produce the same manifest')
 
+  # --probe: what a use of the booted world loads and generates is recorded, and the probe itself is not
+  File.write(File.join(world, 'late.rb'), "class Late\n  def attributes = self.class.class_eval(\"def fast = 5\") && fast\nend\n")
+  File.write(entry, "autoload :Late, File.expand_path('../late.rb', __dir__)\n")
+  File.write(File.join(dir, 'probe.rb'), "eval('1')\nLate.new.attributes == 5 or raise 'probe'\n")
+  probed = [RbConfig.ruby, runner, '--root', 'world', '--output', 'observed.json', '--probe', 'probe.rb']
+  _, err, status = Open3.capture3(*probed, chdir: dir)
+  report = JSON.parse(File.read(manifest))
+  assert(status.success? && report['entry_returned'], "probe failed: #{err}")
+  events = report['compilations'].map { |event| [event['kind'], event['path'][/[a-z]+\.rb/], event['receiver']] }
+  assert(events == [['file', 'environment.rb', nil], ['file', 'late.rb', nil], ['eval', 'late.rb', 'Late']], "the probe's use is not recorded: #{events}")
+  _, _, status = run.call
+  assert(status.success? && JSON.parse(File.read(manifest))['compilations'].size == 1, 'a boot without a probe uses the world')
+
   File.write(entry, <<~'SOURCE')
     unless ENV['DISCOVERY_FIXTURE_RESTARTED']
       ENV['DISCOVERY_FIXTURE_RESTARTED'] = '1'
