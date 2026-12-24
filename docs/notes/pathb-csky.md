@@ -18,6 +18,8 @@ tar -xf Xuantie-800-gcc-elf-newlib-x86_64.tar.xz
 export CSKY_PREFIX=/path/to/extracted/bin/csky-elf-
 ```
 
+Its binutils need `libfl.so.2` (Debian and Ubuntu: `libfl2`).
+
 `scripts/setup-pathb.sh` picks it up automatically once `csky-elf-g++` is on `PATH` (via `CSKY_PREFIX`), and writes
 `lib_linux_csky/predefined_macros.txt`. Without the toolchain the front end builds but the C-SKY target's predefined
 macros are missing, so `tests/csky/run.sh` cannot run.
