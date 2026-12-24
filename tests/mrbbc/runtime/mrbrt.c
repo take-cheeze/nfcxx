@@ -3249,7 +3249,8 @@ void mrbbc_alias(const MV *target, const char *name, const char *old) {
   if (d == NULL) {
     char msg[512];
     if (builtin_name(old) || core_method_known(c, old)) {
-      /* the new name runs the builtin by its old name on the receiver (ALIAS_BUILTIN) */
+      /* the new name runs the builtin by its old name on the receiver (ALIAS_BUILTIN); an alias of its own name is that already */
+      if (strcmp(name, old) == 0) return;
       /* (any count: the builtin checks its own, alias_builtin_call) */
       MDef *e = add_def(&c->defs, name, alias_builtin_id(old), 0, -1, 0);
       e->alias_owner = c;
@@ -4393,6 +4394,7 @@ void mrbbc_alias_singleton(const MV *target, const char *name, const char *old) 
   if (d == NULL) {
     char msg[600];
     if (builtin_name(old)) {
+      if (strcmp(name, old) == 0) return;
       add_def(list, name, alias_builtin_id(old), 0, -1, 0);
       def_note(target, hook_name(name), 1);
       return;

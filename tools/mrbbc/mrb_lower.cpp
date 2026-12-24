@@ -350,6 +350,8 @@ void replace_all(std::string &text, const std::string &from, const std::string &
 // each name, and the crefs by their last name; `made` is the sizes of the tables it was made from.
 struct ClassIndex {
   std::array<std::size_t, 3> made{};
+  std::array<std::size_t, 2> modules_made{};  // (core_mixin_scope's: of module_bodies and lexical)
+  std::set<std::string> modules;
   std::set<std::string> mixins;
   std::map<std::string, std::set<std::string>> supers, by_last;
 };
@@ -6889,7 +6891,8 @@ void name_methods(Shared &sh) {
   do {
     changed = false;
     for (const auto &alias : sh.aliases) {
-      if (sh.native_names.count(alias.first) == 0 &&
+      // (`alias_method :require, :require` of a builtin defines nothing: mrbbc_alias)
+      if (alias.first != alias.second && sh.native_names.count(alias.first) == 0 &&
           (mruby_builtin_name(alias.second) || sh.native_names.count(alias.second) != 0 ||
            (sh.defined.count(alias.second) == 0 && sh.methods_named[alias.second].empty()))) {
         sh.native_names.insert(alias.first);

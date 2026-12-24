@@ -305,10 +305,12 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     if (in.op == mrb::OP_ALIAS) {
       const std::string name = sym_at(irep, in.args[0], in.pc);
       sh.aliases.emplace_back(name, sym_at(irep, in.args[1], in.pc));
-      sh.defined.insert(name);
-      if (name == "freeze") sh.freeze_other = true;
-      if (kind == Kind::Main) sh.top.insert(name);
-      else sh.in_class.insert(name);
+      if (name != sym_at(irep, in.args[1], in.pc)) {
+        sh.defined.insert(name);
+        if (name == "freeze") sh.freeze_other = true;
+        if (kind == Kind::Main) sh.top.insert(name);
+        else sh.in_class.insert(name);
+      }
     }
     // alias_method with two literal names is the same declaration as ALIAS with static names: later calls of the new
     // name dispatch to the source's bodies, while the runtime copies the definition visible when it executes
@@ -318,10 +320,12 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       std::string fresh, old;
       if (alias_method_names(irep, insns, i, fresh, old)) {
         sh.aliases.emplace_back(fresh, old);
-        sh.defined.insert(fresh);
-        if (fresh == "freeze") sh.freeze_other = true;
-        if (kind == Kind::Main) sh.top.insert(fresh);
-        else sh.in_class.insert(fresh);
+        if (fresh != old) {  // (an alias of its own name: the name's def, if the program has one, declares it)
+          sh.defined.insert(fresh);
+          if (fresh == "freeze") sh.freeze_other = true;
+          if (kind == Kind::Main) sh.top.insert(fresh);
+          else sh.in_class.insert(fresh);
+        }
       } else {
         sh.dyn_names = true;  // a name known only at run time: send looks a literal name up (lower_send_family)
       }

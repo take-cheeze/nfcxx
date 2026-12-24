@@ -29,11 +29,17 @@ bool core_mixin_scope(const Shared &sh, const mrb::Irep &irep) {
   if (sh.hash_subclass_bodies.empty()) return false;
   const auto it = sh.lexical.find(&irep);
   if (it == sh.lexical.end() || it->second.empty()) return false;
-  for (const mrb::Irep *body : sh.module_bodies) {
-    const auto b = sh.lexical.find(body);
-    if (b != sh.lexical.end() && b->second == it->second) return true;
+  ClassIndex &index = sh.class_index;
+  const std::array<std::size_t, 2> made = {sh.module_bodies.size(), sh.lexical.size()};
+  if (index.modules_made != made) {
+    index.modules_made = made;
+    index.modules.clear();
+    for (const mrb::Irep *body : sh.module_bodies) {
+      const auto b = sh.lexical.find(body);
+      if (b != sh.lexical.end()) index.modules.insert(b->second);
+    }
   }
-  return false;
+  return index.modules.count(it->second) != 0;
 }
 
 // Whether a super in the instance method may reach a builtin of Array or Hash: the method is of a program subclass of one, or
@@ -78,7 +84,9 @@ const ClassIndex &class_index(const Shared &sh) {
   ClassIndex &index = sh.class_index;
   const std::array<std::size_t, 3> made = {sh.class_super.size(), sh.mixin_bodies.size(), sh.lexical.size()};
   if (index.made == made) return index;
-  index = ClassIndex{};
+  index.mixins.clear();
+  index.supers.clear();
+  index.by_last.clear();
   index.made = made;
   for (const mrb::Irep *body : sh.mixin_bodies) index.mixins.insert(body_cref(sh, body));
   for (const auto &entry : sh.class_super) {
