@@ -9,14 +9,17 @@ class BorrowRefused < StandardError; end
 
 # Reader follows pathb-qbe-emit.rb, including quoted sigils and octal escapes.
 class IRStr
-  attr_reader :codes
-
-  def initialize(codes)
-    @codes = codes
+  # STR: the bytes as a String.
+  def initialize(str)
+    @str = str
   end
 
   def to_s
-    @str ||= @codes.pack('C*')
+    @str
+  end
+
+  def codes
+    @str.bytes
   end
 end
 
@@ -47,6 +50,7 @@ def space_byte?(c)
   SPACE_BYTE[c]
 end
 
+# The string at I (its opening quote) as a binary String, and the index after it.
 def read_string(text, i)
   i += 1
   n = text.bytesize
@@ -54,14 +58,14 @@ def read_string(text, i)
   q = text.index('"', i)
   if q
     slice = text.byteslice(i, q - i)
-    return [slice.bytes, q + 1] unless slice.include?('\\')
+    return [slice.b, q + 1] unless slice.include?('\\')
   end
   out = []
   while true
     raise BadIR, "unterminated string in IR" if i >= n
     c = text.getbyte(i)
     if c == 34
-      return [out, i + 1]
+      return [out.pack('C*'), i + 1]
     end
     if c == 92
       i += 1
@@ -111,7 +115,7 @@ def tokenize(text)
     elsif (c == 36 || c == 64 || c == 38) && i + 1 < n && text.getbyte(i + 1) == 34
       s, i = read_string(text, i + 1)
       sig = c == 36 ? SIGIL_DOLLAR : (c == 64 ? SIGIL_AT : SIGIL_AMP)
-      toks << IRSym.new(sig, s.pack('C*'))
+      toks << IRSym.new(sig, s)
     else
       j = i + 1
       while j < n
@@ -2228,10 +2232,24 @@ class BorrowState
 
   # Gives the state the bucket ENTRIES as its ID, shared.
   def put_bucket(id, entries)
-    own(id)
-    @pages[id >> 6][id & 63] = entries
+    pg = id >> 6
+    page = @pages[pg]
+    unless @own_pages[pg]
+      page = page ? page.dup : []
+      @pages[pg] = page
+      @own_pages[pg] = true
+    end
+    page[id & 63] = entries
     @own.delete(id)
+    @touched[id] = true if @touched
     entries.each_key { |k| @loans_set << k } if @seen[id] == false
+  end
+
+  # Gives the bucket of KEY the ENTRIES, which no one changes from now on.
+  def set_bucket(key, entries)
+    id = @ids[key] || @keys.add(key)
+    mine = bucket(id)
+    put_bucket(id, entries) unless mine.equal?(entries) || mine == entries
   end
 
   # Gives the bucket NAME the ENTRIES. If those are what the state OTHER holds there, it shares OTHER's bucket.
@@ -2292,6 +2310,10 @@ end
 
 class LocalLifetime
   attr_reader :errors, :vague
+  # The last function looked at and its facts (text_facts).
+  LAST_FACTS = [nil, nil, nil]
+  # The callee without a contract that a call was refused for, or nil.
+  attr_reader :no_contract
   # Set on the check of a function the gate reports (not a candidate summary's verification: a refusal there would end the search).
   attr_accessor :gate
 
@@ -2338,99 +2360,23 @@ class LocalLifetime
     @errors = []
     @report = false
     @declared = {}
-    @temps = {}
     @loans = {}
     @drops = {}
-    @register_types = {}
-    @symbols = {}
     @implicit_loans = {}
     @owned_src_loans = {} # implicit loans of an owned source: they grant the memory the container owns, not its header
     @byval = {}
     @byval_regs = {} # the by-value parameters' registers, known before the scan (see cast_place)
     f[3].drop(1).each { |p| @byval_regs[p[1]] = '*' + p[1] if bh(p) == 'param' && p.length == 4 && p[1].is_a?(String) && bh(p[3]) == 'byval' }
-    @register_defs = {}
-    @slot_stores = {}
-    defs = lambda do |x|
-      next unless x.is_a?(Array)
-      if %w[param let set].include?(bh(x)) && x.length >= 3 && x[1].is_a?(String)
-        (@register_defs[x[1]] ||= []) << x
-      end
-      # The values stored into each slot (ref_place); any other write of the slot counts as an unknown store.
-      if %w[store copy move zero-fill].include?(bh(x)) && x.length >= 4
-        dest = x[2]
-        dest = dest[1] while bh(dest) == 'offset' && dest.length == 3
-        if dest.is_a?(IRSym) && dest.sig == '$'
-          (@slot_stores[dest.name] ||= []) << (bh(x) == 'store' && x[2].equal?(dest) ? x[3] : nil)
-        end
-      end
-      x.each { |y| defs.call(y) }
-    end
-    f.each { |x| defs.call(x) }
-    # The slots an iterator argument can be a temporary of: how often each slot is named in the function, and the callee of the call whose
-    # (sret T SLOT) argument writes it (exact_iterator_owner).
-    @slot_other = {}
-    @slot_writers = {}
-    slot_sym = lambda { |y| y.is_a?(IRSym) && y.sig == '$' ? y.name : nil }
-    @reg_slot = {}
-    @reg_mentions = {}
-    mentions = lambda do |x|
-      if x.is_a?(IRSym)
-        @slot_other[x.name] = (@slot_other[x.name] || 0) + 1 if x.sig == '$'
-      elsif x.is_a?(Array)
-        h = bh(x)
-        x.each { |y| @reg_mentions[y] = (@reg_mentions[y] || 0) + 1 if y.is_a?(String) && y.start_with?('%') }
-        # (let %R T (bitcast T2 $slot)): the slot's address in a register, which only the converting constructor of an iterator may use
-        # (std::vector's iterator to const_iterator): see the writer below.
-        if h == 'let' && x.length == 4 && bh(x[3]) == 'bitcast' && x[3].length == 3 && slot_sym.call(x[3][2]) && x[1].is_a?(String)
-          @reg_slot[x[1]] = slot_sym.call(x[3][2])
-          next
-        end
-        if h == 'call' && x.length == 5 && x[2].is_a?(IRSym) && x[2].sig == '&' && x[2].name.start_with?('_ZN9__gnu_cxx17__normal_iteratorI') &&
-           x[2].name.include?('EC1I') && slot_sym.call(x[3]) && x[4].is_a?(String) && @reg_slot[x[4]]
-          (@slot_writers[slot_sym.call(x[3])] ||= []) << ['conv', @reg_slot[x[4]], x[4]]
-          next
-        end
-        if (h == 'decl' || h == 'scope-end') && x.length >= 2 && slot_sym.call(x[1])
-          x.drop(2).each { |y| mentions.call(y) }
-          next
-        end
-        if h == 'copy' && x.length == 5 && slot_sym.call(x[2]) && slot_sym.call(x[3])
-          (@slot_writers[slot_sym.call(x[2])] ||= []) << ['copy', slot_sym.call(x[3])]
-          next
-        end
-        if h == 'byval' && x.length == 3 && slot_sym.call(x[2])
-          next
-        end
-        if h == 'sret' && x.length == 3 && slot_sym.call(x[2])
-          next
-        end
-        if h == 'call' && x.length >= 3 && x[2].is_a?(IRSym) && x[2].sig == '&'
-          x.drop(3).each do |arg|
-            next unless bh(arg) == 'sret' && arg.length == 3 && slot_sym.call(arg[2])
-            (@slot_writers[slot_sym.call(arg[2])] ||= []) << ['call', x[2].name]
-          end
-        end
-        x.each { |y| mentions.call(y) }
-      end
-    end
-    f.each { |x| mentions.call(x) }
+    # What the text of the function says: the same for every candidate summary that is tried on it (text_facts).
+    text_facts unless LAST_FACTS[0].equal?(f)
+    facts = LAST_FACTS[1]
+    @register_defs, @slot_stores, @slot_other, @slot_writers, @reg_mentions, @symbols, @register_types, @temps, @has_facts, @locs = facts
+    @declared = facts[10].dup
     @deep_borrows = f.any? { |x| bh(x) == 'infer-intact' } # a Rust function, see deep_borrow
     @reborrow_holds = {}
     @reborrow_keeps = {} # ID => the loans that stay needed while a loan of it is, see make_reborrow_children
     @multi_reborrows = {} # ID => [kind, parents, offset, type, any], see reborrow_children
-    scan = lambda do |x|
-      @symbols[x.name] = true if x.is_a?(IRSym) && x.sig == '$'
-      return unless x.is_a?(Array)
-      if %w[param let set].include?(bh(x)) && x.length == 4 && x[1].is_a?(String)
-        ty = bh(x) == 'param' ? x[3] : x[2]
-        list = (@register_types[x[1]] ||= [])
-        list << ty unless list.any? { |old| same_type?(old, ty) }
-      end
-      if bh(x) == 'decl'
-        @has_facts = true
-        @declared[x[1].name] = true if x[1].is_a?(IRSym) && x[1].sig == '$'
-        @temps[x[1].name] = true if x[1].is_a?(IRSym) && x[1].sig == '$' && x[2] == 'temp'
-      end
+    facts[11].each do |x| # each borrow, call-borrow, call and reborrow, in the order of the text
       if bh(x) == 'borrow'
         raise BadIR, 'borrow form' unless x.length == 5 && bh(x[1]) == 'ptr' && x[2].is_a?(IRStr) && %w[shared exclusive two-phase].include?(x[3])
         id = bname(x[2])
@@ -2512,22 +2458,7 @@ class LocalLifetime
         end
         @loans[id] = [nil, x[3], bname(x[4]), expression_offset(x[5]), unconst(x[1][1]), unconst(x[1][1])] unless several
       end
-      x.each { |y| scan.call(y) }
     end
-    scan.call(f)
-    # (loc "FILE" LINE) statements (NFCXX_IR_LOC=1) give the place of the statements after them, in text order.
-    # Diagnostics name that place; without loc forms the messages are unchanged.
-    @locs = {}
-    cur = nil
-    where = lambda do |x|
-      next unless x.is_a?(Array)
-      if bh(x) == 'loc' && x.length == 3 && x[1].is_a?(IRStr)
-        cur = [x[1].to_s, x[2].to_s]
-      end
-      @locs[x.object_id] = cur if cur
-      x.each { |y| where.call(y) }
-    end
-    where.call(f)
     # IR printed without the flag has no facts. A function with no slot and no
     # parameter has nothing to declare either way. The exception-handling slots
     # (eh.exc, eh.sel, eh.thrown) are the front end's per-function slots, which the
@@ -2684,9 +2615,22 @@ class LocalLifetime
     @try_stack = []
     @switch_stack = []
     @exc = {}
-    eh_tables_setup(f.drop(4).select { |x| bh(x) == 'eh-pad' }, body, f.drop(4).find { |x| bh(x) == 'eh-types' })
-    body = body.reject { |x| bh(x) == 'eh-pad' }
-    guard_flags_setup(f)
+    # These two ask of a callee whether it throws and has a success condition. While candidates for one function are tried, only what
+    # a call of itself gives can change (LAST_FACTS).
+    own = [@summary && @summary[:throws], @summary && @summary[:success]]
+    kept = LAST_FACTS[2]
+    if kept && kept[0] == own
+      @eh_pad_handlers, @eh_state_of, @eh_scope_of, @eh_label_scope, @eh_pending = kept[1]
+      @eh_pending = [] if @eh_pending
+      @guard_flags, @guard_units, @success_calls, @lets = kept[2]
+      @success_keys = {}
+      body = body.reject { |x| bh(x) == 'eh-pad' }
+    else
+      eh_tables_setup(f.drop(4).select { |x| bh(x) == 'eh-pad' }, body, f.drop(4).find { |x| bh(x) == 'eh-types' })
+      body = body.reject { |x| bh(x) == 'eh-pad' }
+      guard_flags_setup(f)
+      LAST_FACTS[2] = [own, [@eh_pad_handlers, @eh_state_of, @eh_scope_of, @eh_label_scope, @eh_pending], [@guard_flags, @guard_units, @success_calls, @lets]]
+    end
     @entry = sequence(body, node(['function-exit'], []), nil, nil)
     eh_tables_edges
     @nodes.each do |n|
@@ -2699,6 +2643,120 @@ class LocalLifetime
         end
       end
     end
+  end
+
+  # The facts that the text of the function gives, whatever its summary and its callees'. The search for a summary tries many
+  # candidates on one function, so those of the last function are kept (LAST_FACTS); nothing changes them later.
+  def text_facts
+    f = @fn_form
+    @symbols = {}
+    @register_types = {}
+    @declared = {}
+    @temps = {}
+    @has_facts = false
+    @register_defs = {}
+    @slot_stores = {}
+    defs = lambda do |x|
+      next unless x.is_a?(Array)
+      if %w[param let set].include?(bh(x)) && x.length >= 3 && x[1].is_a?(String)
+        (@register_defs[x[1]] ||= []) << x
+      end
+      # The values stored into each slot (ref_place); any other write of the slot counts as an unknown store.
+      if %w[store copy move zero-fill].include?(bh(x)) && x.length >= 4
+        dest = x[2]
+        dest = dest[1] while bh(dest) == 'offset' && dest.length == 3
+        if dest.is_a?(IRSym) && dest.sig == '$'
+          (@slot_stores[dest.name] ||= []) << (bh(x) == 'store' && x[2].equal?(dest) ? x[3] : nil)
+        end
+      end
+      x.each { |y| defs.call(y) }
+    end
+    f.each { |x| defs.call(x) }
+    # The slots an iterator argument can be a temporary of: how often each slot is named in the function, and the callee of the call whose
+    # (sret T SLOT) argument writes it (exact_iterator_owner).
+    @slot_other = {}
+    @slot_writers = {}
+    slot_sym = lambda { |y| y.is_a?(IRSym) && y.sig == '$' ? y.name : nil }
+    @reg_slot = {}
+    @reg_mentions = {}
+    mentions = lambda do |x|
+      if x.is_a?(IRSym)
+        @slot_other[x.name] = (@slot_other[x.name] || 0) + 1 if x.sig == '$'
+      elsif x.is_a?(Array)
+        h = bh(x)
+        x.each { |y| @reg_mentions[y] = (@reg_mentions[y] || 0) + 1 if y.is_a?(String) && y.start_with?('%') }
+        # (let %R T (bitcast T2 $slot)): the slot's address in a register, which only the converting constructor of an iterator may use
+        # (std::vector's iterator to const_iterator): see the writer below.
+        if h == 'let' && x.length == 4 && bh(x[3]) == 'bitcast' && x[3].length == 3 && slot_sym.call(x[3][2]) && x[1].is_a?(String)
+          @reg_slot[x[1]] = slot_sym.call(x[3][2])
+          next
+        end
+        if h == 'call' && x.length == 5 && x[2].is_a?(IRSym) && x[2].sig == '&' && x[2].name.start_with?('_ZN9__gnu_cxx17__normal_iteratorI') &&
+           x[2].name.include?('EC1I') && slot_sym.call(x[3]) && x[4].is_a?(String) && @reg_slot[x[4]]
+          (@slot_writers[slot_sym.call(x[3])] ||= []) << ['conv', @reg_slot[x[4]], x[4]]
+          next
+        end
+        if (h == 'decl' || h == 'scope-end') && x.length >= 2 && slot_sym.call(x[1])
+          x.drop(2).each { |y| mentions.call(y) }
+          next
+        end
+        if h == 'copy' && x.length == 5 && slot_sym.call(x[2]) && slot_sym.call(x[3])
+          (@slot_writers[slot_sym.call(x[2])] ||= []) << ['copy', slot_sym.call(x[3])]
+          next
+        end
+        if h == 'byval' && x.length == 3 && slot_sym.call(x[2])
+          next
+        end
+        if h == 'sret' && x.length == 3 && slot_sym.call(x[2])
+          next
+        end
+        if h == 'call' && x.length >= 3 && x[2].is_a?(IRSym) && x[2].sig == '&'
+          x.drop(3).each do |arg|
+            next unless bh(arg) == 'sret' && arg.length == 3 && slot_sym.call(arg[2])
+            (@slot_writers[slot_sym.call(arg[2])] ||= []) << ['call', x[2].name]
+          end
+        end
+        x.each { |y| mentions.call(y) }
+      end
+    end
+    f.each { |x| mentions.call(x) }
+    ops = []
+    scan = lambda do |x|
+      @symbols[x.name] = true if x.is_a?(IRSym) && x.sig == '$'
+      return unless x.is_a?(Array)
+      case bh(x)
+      when 'param', 'let', 'set'
+        if x.length == 4 && x[1].is_a?(String)
+          ty = bh(x) == 'param' ? x[3] : x[2]
+          list = (@register_types[x[1]] ||= [])
+          list << ty unless list.any? { |old| same_type?(old, ty) }
+        end
+      when 'decl'
+        @has_facts = true
+        @declared[x[1].name] = true if x[1].is_a?(IRSym) && x[1].sig == '$'
+        @temps[x[1].name] = true if x[1].is_a?(IRSym) && x[1].sig == '$' && x[2] == 'temp'
+      when 'borrow', 'call-borrow', 'call', 'reborrow'
+        ops << x
+      end
+      x.each { |y| scan.call(y) }
+    end
+    scan.call(f)
+    # (loc "FILE" LINE) statements (NFCXX_IR_LOC=1) give the place of the statements after them, in text order.
+    # Diagnostics name that place; without loc forms the messages are unchanged.
+    @locs = {}
+    cur = nil
+    where = lambda do |x|
+      next unless x.is_a?(Array)
+      if bh(x) == 'loc' && x.length == 3 && x[1].is_a?(IRStr)
+        cur = [x[1].to_s, x[2].to_s]
+      end
+      @locs[x.object_id] = cur if cur
+      x.each { |y| where.call(y) }
+    end
+    where.call(f)
+    LAST_FACTS[0] = f
+    LAST_FACTS[2] = nil
+    LAST_FACTS[1] = [@register_defs, @slot_stores, @slot_other, @slot_writers, @reg_mentions, @symbols, @register_types, @temps, @has_facts, @locs, @declared, ops]
   end
 
   # A defined function with a call-effects summary is checked against it. Each
@@ -3894,11 +3952,15 @@ class LocalLifetime
     end
   end
 
+  STORAGE_STATUS = %w[dead uninitialized initialized].to_h { |s| [s, [s].freeze] }.freeze
+
   def reset_storage(root, state, status, clear_pointers = true)
     state.delete(linger_key(root)) if @deep_borrows
     drop_all_str_windows(root, state)
     forget_sym(root, 0, @slot_info[root][1], state) if @track_syms
-    @slot_info[root][1].times { |i| state[byte_key(root, i)] = [status] }
+    # A new record of the slot's bytes, shared by all states that have it.
+    fresh = ((@storage_states ||= {})[status] ||= {})[root] ||= (0...@slot_info[root][1]).to_h { |i| [byte_key(root, i), STORAGE_STATUS[status]] }
+    state.set_bucket(byte_key(root, 0), fresh)
     prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
     state.keys_in(prefix).each { |key| state[key] = ['unknown'] } if clear_pointers
   end
@@ -6089,7 +6151,10 @@ class LocalLifetime
     eh = eh_runtime_call(x, state)
     return eh if eh
     summary = @call_effects.lookup(x[2].name)
-    raise BorrowRefused, 'calls require lifetime/effect contracts' unless summary
+    unless summary
+      @no_contract = x[2].name
+      raise BorrowRefused, 'calls require lifetime/effect contracts'
+    end
     if summary[:throws] && x[2].name != @name
       # Unwinding out of this function is not a path: the runtime runs the destructors of its frames (the same
       # destructors the normal path checks at scope end), and every local dies with it. An enclosing try block of
@@ -6681,7 +6746,7 @@ class LocalLifetime
             d[:root] == root && d[:off] == off && d[:width] == width && same_type?(d[:type], ty)
           end
           raise BorrowRefused, 'consume call has no matching drop obligation' unless match
-          drop_event(['drop-state', IRStr.new(match[0].bytes)], state)
+          drop_event(['drop-state', IRStr.new(match[0])], state)
         end
       end
       end
@@ -8164,7 +8229,7 @@ end
 
 def form_text(x)
   return '(' + x.map { |y| form_text(y) }.join(' ') + ')' if x.is_a?(Array)
-  return x.sig + form_text(IRStr.new(x.name.bytes)) if x.is_a?(IRSym)
+  return x.sig + form_text(IRStr.new(x.name)) if x.is_a?(IRSym)
   return x unless x.is_a?(IRStr)
   out = '"'
   x.codes.each do |c|
@@ -8186,7 +8251,7 @@ end
 # recursive functions get no summary. Every inferred summary is re-verified when
 # its function is checked, so inference cannot make a body pass that fails.
 class SummaryInference
-  attr_reader :effects, :inferred, :errors
+  attr_reader :effects, :inferred, :errors, :unsummarized
   # The pointer fields of each argument tried as a loaded result source, at most (a struct with many pointers).
   LOADED_CANDIDATES = 8
 
@@ -8212,6 +8277,7 @@ class SummaryInference
     @effects = effects
     @infer_loan_ends = infer_loan_ends
     @inferred = []
+    @unsummarized = {} # NAME => the callee without a contract that its body calls
     @callees = {}
     @functions.each do |name, f|
       @callees[name] = []
@@ -8292,6 +8358,7 @@ class SummaryInference
   # A Rust reference argument is only external memory for a body that no other summary fits: a caller's local would not
   # do. So such a function is searched without that choice first, the pointer members it reaches included.
   def search(f)
+    @hopeless = nil
     return search_members(f) unless f.any? { |x| bh(x) == 'infer-intact' }
     @no_external = true
     begin
@@ -8822,7 +8889,10 @@ class SummaryInference
     checker.errors.empty? || body_errors?(checker)
   end
 
+  # A body that calls a function without a contract is refused whatever its own summary says: once a candidate was refused for that,
+  # no other is tried, and @unsummarized names that callee.
   def search_modes(f, name, ret, slots, sources, returned, intos = [])
+    return nil if @hopeless
     choices = slots.each_with_index.map do |(_reg, ty, desc, kind), i| # without ['external'] below, see search
       a = sources.is_a?(Array) && sources.find { |s| s[0] == i }
       if ty == 'void' && desc
@@ -8924,13 +8994,18 @@ class SummaryInference
       end
       # Verified as may-throw, so a throwing body is not a contract violation. The final form says what the
       # body does: may-throw when it calls a throwing callee (other than itself), else nothrow.
-      form = ['call-effects', IRStr.new(name.bytes), returns, ['may-throw'], ['noescape'], [open ? 'open' : 'closed'], ['args'] + args]
+      form = ['call-effects', IRStr.new(name), returns, ['may-throw'], ['noescape'], [open ? 'open' : 'closed'], ['args'] + args]
       checker = nil
       begin
         candidate = @effects.with(name, form)
         checker = LocalLifetime.new(f, @infer_loan_ends, @layouts, candidate, @abi_sizes)
         checker.run
       rescue BorrowRefused, BadIR => e
+        if e.is_a?(BorrowRefused) && checker && checker.no_contract
+          @hopeless = checker.no_contract
+          @unsummarized[name] = @hopeless
+          return nil
+        end
         # A candidate the checker refuses blames no argument. One that makes an init argument of a struct with reference
         # members refuses at the first use of a member (the object is unbound: the member holds no known pointer),
         # which another mode of that argument (write, which has them bound) does not, so that argument moves on.
@@ -9655,7 +9730,7 @@ def system_effects_instance(templates, f, layouts = {})
       ty = pk && bh(pk) == 'param' ? unconst(pk[3]) : nil
       r[0, 3] + [ty && bh(ty) == 'ptr' && bh(ty[1]) == 'const' ? 'shared' : 'exclusive']
     end
-    return ['call-effects', IRStr.new(name.bytes), ['returns', f[2][1]] + rets, t[:throws], ['noescape'], ['closed'], ['args'] + args]
+    return ['call-effects', IRStr.new(name), ['returns', f[2][1]] + rets, t[:throws], ['noescape'], ['closed'], ['args'] + args]
   end
   nil
 end
@@ -10213,6 +10288,7 @@ def main(argv)
     next unless bh(f) == 'abi-type' && f.length >= 3 && f[1].is_a?(IRStr) && f[2].is_a?(String)
     abi_sizes[f[1].to_s] = f[2].to_i if f[2].bytes.all? { |c| c >= 48 && c <= 57 }
   end
+  inference = nil
   if summaries
     inference = SummaryInference.new(functions, semantic_layouts, call_effects, infer, abi_sizes)
     call_effects = inference.effects
@@ -10228,6 +10304,9 @@ def main(argv)
   errors = signature_errors || []
   refusal = nil
   functions.each do |f|
+    # Refused for a call without a contract, as the search found: only the first refusal is reported.
+    callee = refusal && inference && inference.unsummarized[bname(f[1])]
+    next if callee && !call_effects.lookup(callee)
     checker = LocalLifetime.new(f, infer, semantic_layouts, call_effects, abi_sizes)
     checker.gate = true
     begin
