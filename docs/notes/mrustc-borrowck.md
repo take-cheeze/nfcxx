@@ -32,7 +32,8 @@ The pipeline is:
      dataflow over the blocks puts a `(decl $"varN" val|ref)` before the first write to a local that
      no path into that point has started. A loop body's locals start again on each iteration. mrustc
      ends a condition temporary's storage just before the `IF` or `SWITCH` that reads it, so those
-     ends are emitted after the read.
+     ends are emitted after the read. mrustc also drops all of a scope's locals before it ends any storage; the translator
+     ends a local that was declared later first, as Rust does (`mir_scope_order`), so a drop cannot use one that is gone.
    - `&place` and `&mut place` of a local place reached without a deref (fields and enum variants
      included) become `(borrow (ptr T) "Ln" shared|exclusive PLACE)`.
    - `&(*r).f` and `&mut (*r).f`, a borrow through the reference `r` (fields and enum variants after
@@ -193,6 +194,16 @@ may throw:
   `&*b` is a loan of `b`, a part can be moved out of it, and `DROP b SHALLOW` releases what is left.
   A container that can contain itself (`struct Node { next: Option<Box<Node>> }`) has no finite record of this kind
   and is refused.
+- **Maps, sets, `VecDeque`, `BinaryHeap` and `LinkedList`** are modelled as a Vec is, by value iterators included. A map's element
+  is the pair of its key and its value (`nfcxx.pair:K:V`), so what is borrowed is told apart by offset. Their iterators by
+  reference (`Iter`, `Keys`, `ValuesMut`) and a map's `Entry` hold raw pointers into the collection; their records become the
+  references that these stand for (`VIEWS`). `PeekMut`, `Drain`, `Range` and a match on an `Entry` are refused.
+- **`Rc<T>`, `Arc<T>` and their `Weak`** hold the shared value. Each clone holds the references that the value had when it
+  was cloned, which is sound only if no other clone can store one later. So a `T` that holds references and an
+  `UnsafeCell` (`Rc<RefCell<Vec<&T>>>`, `Rc<Cell<&T>>`) has no model and is refused (`shares_writes?`). Without references in it
+  (`Rc<RefCell<Vec<i32>>>`) nothing the checker follows can change, and it is accepted.
+- **Drops that use references.** The guards of a RefCell write its flag, and the by-value iterators of an array and a BTreeMap have no
+  `#[may_dangle]` (`STRICT_DROPS`): a value that holds one is a deep obligation, like one with a program's `impl Drop`.
 - **`vec![a, b]`** allocates a `Box<[T; N]>` by hand and makes a `Box<[T]>` of it. The translator turns the first into a `Box::new`
   and the second into a call whose summary joins the elements.
 - **`Range<T>`** `into_iter` and `next`, and **`Option<T>`** `unwrap`, `is_some`, `is_none` (`for i in
@@ -214,10 +225,11 @@ follows for any type whose references have known offsets (`MonomirStd.spots`):
 
 | Flow | Meaning | Functions |
 | --- | --- | --- |
-| `project` | the result points into argument 0 | `iter`, `iter_mut`, `first`, `last`, `get`, `split_at`, `split_at_mut`, `Index`, `IndexMut` and `Deref` of a Vec, a slice or a String, by an index or a range, `as_ref`, `as_mut`, `as_str`, `trim`, `chars`, `bytes` |
-| `take` | the result holds what argument 0 holds | `pop`, `remove`, `next`, `next_back`, `into_iter` by value, `clone`, `unwrap`, `into_boxed_slice`, the `Try` and `FromResidual` of `?`, `Cell::get` |
-| `wrap` | the result holds argument 0 itself, or what it holds | `Box::new`, `Cell::new`, `Formatter::debug_struct` and the builders' `field` |
-| `store` | argument 0 keeps the others | `push`, `insert` |
+| `project` | the result points into argument 0 | `iter`, `iter_mut`, `first`, `last`, `get`, `split_at`, `split_at_mut`, `Index`, `IndexMut` and `Deref` of a Vec, a slice or a String, by an index or a range, `as_ref`, `as_mut`, `as_str`, `trim`, `chars`, `bytes`; `get`, `front`, `peek`, `keys` and the other views of a collection; `Rc::deref`, `get_mut`, `make_mut`; the `deref` of a RefCell's guard |
+| `take` | the result holds what argument 0 holds | `pop`, `remove`, `next`, `next_back`, `into_iter` by value, `clone`, `unwrap`, `into_boxed_slice`, the `Try` and `FromResidual` of `?`, `Cell::get`, `pop_front`, a map's `remove`, `Rc::clone`, `try_unwrap`, `downgrade`, `upgrade` |
+| `wrap` | the result holds argument 0 itself, or what it holds | `Box::new`, `Rc::new`, `Cell::new`, `Formatter::debug_struct` and the builders' `field` |
+| `store` | argument 0 keeps the others | `push`, `insert`, `push_back` |
+| `exchange`, `entry`, `fill`, `guard` | a map keeps the key and value, and the result what was there; the key is kept, and the result refers to the value; the entry's value keeps the argument; the result refers to the cell | a map's `insert`; `entry`; `or_insert`, `or_default`; `RefCell::borrow`, `borrow_mut` |
 | `copy` | argument 0 keeps what a slice's elements hold | `extend_from_slice` |
 | `make` | a new value without references | `new`, `with_capacity`, `default` |
 | `keep` | argument 0 keeps what it holds | `clear`, `truncate`, `sort`, `swap`, `reverse`, `mem::drop`, drop glue |
@@ -233,9 +245,9 @@ through: a raw pointer in a type that is no known owner, a `dyn`, a function poi
   slice's own pointer. A slice of a Vec points at the Vec, of an array at the array, with the loan of
   the `&` it is made from. A program function's slice parameter is passed as its two words, so its
   pointer is a parameter that summary inference describes (`(read int) (value unsigned_long)`), and a
-  function returning a slice returns its pointer, inferred as a returned alias. A slice of an array
-  of references would lose all but the first element's pointer, so its pointer is unknown, and a use
-  is refused.
+  function returning a slice returns its pointer, inferred as a returned alias. A slice made from an array
+  of references goes through a call (`nfcxx::slice_of`) whose result may point to any element, so that a store
+  through it is a weak update; `b[i]` of a `Box<[T]>` does the same (`nfcxx::whole`).
 - **Slice iterators** hold their position as the slice's pointer, so they keep the slice's loans, and so does each item.
 - **Containers of references** (`Vec<&T>`, `Vec<&mut T>`, a Vec of structs with references) keep every element's loans live while the
   container is used, as rustc's one lifetime for the element type does. Their drop does not use them: Vec's Drop is
@@ -249,8 +261,7 @@ through: a raw pointer in a type that is no known owner, a `dyn`, a function poi
   pointer (pathb-borrowck.md, "Closed call-effect contracts").
 
 Refused, for lack of a model or a summary: closures given to a library function (`map`, `filter`, `sort_by`), `collect`, `str::split`,
-`Rc` and `Arc` of anything that holds references, the maps and sets of references, indexing a `Box<[T]>` directly (`b[0]`),
-a slice made from an array of references (its pointer would be the first element's only), and `Cell::set` of a reference.
+`Rc` and `Arc` of a value that references can be stored in through a `&` or that contains itself, a map's `range` and `append`, and a match on an `Entry`.
 A program function given a `&Vec<&T>` can read its length without using the references in it, so a dangling element
 is found only by the caller's own uses of the Vec.
 
@@ -272,23 +283,26 @@ The bytes of an `UnsafeCell<T>` may be written through a shared reference. The t
 those bytes only when it leaves the checker's state unchanged: a scalar written over initialized bytes
 that hold no pointer (pathb-borrowck.md, "Interior mutability"). Everything the checker concluded from
 the loan being shared therefore still holds, including a `read` summary of a `&T` parameter, so
-`(readonly %N)` needs no exception for the cell's bytes. Cells of primitive
-scalars have these summaries (a `Cell` of a reference only `new`, `get` and `into_inner`, since `set` changes what is known):
+`(readonly %N)` needs no exception for the cell's bytes. A record without fields (an enum is inside) gives the
+cells' bytes in the form. The summaries:
 
 - **`Cell<T>`**: `new`, `get`, `into_inner`; `set`, `replace`, `take`, whose `&self` argument is a
   `write` the checker accepts through a shared loan; `get_mut`, a returned exclusive alias of `&mut self`.
-  Cell hands out no other reference into itself, so nothing can point at the value it overwrites.
+  Cell hands out no other reference into itself, so nothing can point at the value it overwrites. For a `Cell` of a
+  reference, `set`, `replace` and `take` change what is known: the call is followed by a `may-hold` that adds the new reference to those
+  the cell may hold, whoever reaches it, and none is ever taken away (`MonomirStd.cell_effects`).
 - **`RefCell<T>`**: `new`, and `replace` (a `write`). `borrow` and `borrow_mut` initialize the
   guard's scalar storage and keep a reference to the borrow flag. The dynamic check reads and writes
   the flag through the shared reference. Drop glue also uses that reference, keeping the RefCell
   borrowed through the guard's drop. A guard that outlives its RefCell is an error (E0597), and
   moving the RefCell while a guard is live is E0505. RefCell checks simultaneous guards at runtime.
 - **`Ref::deref`**, **`RefMut::deref`** and **`RefMut::deref_mut`** return references tied to
-  the guard. The checker models the scalar as the first word of the guard. The exclusive alias
-  returned by `deref_mut` permits writes to that word while leaving the flag reference intact.
+  the guard. The checker models the value as the first part of the guard: a scalar's word, or a stand-in for a value of another
+  type without references (`GUARD`). The exclusive alias
+  returned by `deref_mut` permits writes to that part while leaving the flag reference intact.
   Using the alias after the guard drops is an error even if the RefCell is still alive.
 
-`try_borrow`, `Ref::map`, `Rc<RefCell<T>>`, atomics, and a `RefCell` of anything but a primitive scalar have
+`try_borrow`, `Ref::map`, `Ref::clone`, a Mutex's guard, and a `RefCell` of anything that holds references have
 no summaries and are refused.
 
 mrustc also rejects some programs itself, and the driver reports those as errors (exit 1):
@@ -302,7 +316,9 @@ mrustc also rejects some programs itself, and the driver reports those as errors
 ## Results
 
 `tests/mrustc-borrow/cases` has one program per rule, each with rustc 1.99's verdict. The suite
-checks this pipeline's verdict, and compares rustc's when one is installed. All 273 cases agree with rustc.
+checks this pipeline's verdict, and compares rustc's when one is installed. Of the 328 cases, 325 agree with rustc. Two are refused (references shared
+through an `Rc` of a cell), and `err_refcell_tail_temporary` is accepted: mrustc drops the temporaries of a block's last
+expression before its locals, as rustc does from the 2024 edition on, where the program is valid.
 
 | Verdict | Cases |
 | --- | --- |
@@ -358,6 +374,6 @@ As of October 2026:
 ## Next steps
 
 - Closures given to library functions (`map`, `sort_by`) and `collect`: the callee calls program code with what it holds.
-- `Rc` and `Arc`: clones share one value, which the element model cannot say of a value that can be written through them.
+- References in an `Rc<RefCell<T>>`: a store through one clone would have to reach all the others.
 - Several variants with references: a record for each, chosen by the tag.
 - The checker's speed on large functions: states that share the bytes of the locals that did not change.

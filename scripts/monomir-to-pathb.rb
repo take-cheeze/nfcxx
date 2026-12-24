@@ -448,7 +448,7 @@ end
 def std_instance?(name)
   $std_instances ||= ($fn_path_map || {}).each_with_object({}) do |(path, fname), out|
     # (`<[T]>::first` and `<[T] as core::..>::index` too: a program implements nothing of a library's for a slice.)
-    out[pb_sym(fname)] = true if path.match?(/\A(?:<?::"(?:core|alloc|std)-|<\[|<str\b)/) && !path.match?(/ as ::"bin#"::[^>]*>::/)
+    out[pb_sym(fname)] = true if path.match?(/\A(?:<?::"(?:core|alloc|std|hashbrown)-|<(?:& ?(?:mut )?)?\[|<str\b|<usize as ::"core-[\d_]+"::slice::index::SliceIndex)/) && !path.match?(/ as ::"bin#"::[^>]*>::/)
   end
   $std_instances[name]
 end
@@ -1789,7 +1789,10 @@ def sig_call_effects(name, args, dest, types, locals, params)
     kept = sig_lifetimes(inner)
     next if kept.empty?
     from = held.each_index.flat_map { |j| j == i ? [] : src.call(j, held[j].select { |_w, _off, lts| kept.any? { |l| into.call(lts, [l]) } }) }
-    before << "(may-hold (behind #{vars[i].inspect}) #{from.join(' ')})" unless from.empty?
+    next if from.empty?
+    before << "(may-hold (behind #{vars[i].inspect}) #{from.join(' ')})"
+    # A body can store through a `&Cell` what no summary tells: each reference in a cell may be any of these from then on.
+    MonomirStd.cell_spots(tys[i], types).each { |off| before << "(may-hold (behind #{vars[i].inspect} #{off}) #{from.join(' ')})" }
   end
   [before, after]
 end
@@ -2143,6 +2146,44 @@ def ast_method_receivers(name, method, lines)
     next unless site.scan(/\b#{method}\b/).size == 1
     call
   end
+end
+
+# Rust ends the storage of the locals of a scope in the reverse order of their declarations, among their drops. mrustc
+# emits the drops first and then one SCOPEEND, so that a value dropped there could use a local that is gone by then (one
+# declared later that needs no drop). Ends those locals before the drop. CONTENT is a block's text.
+def mir_scope_order(content)
+  return content unless content.include?("SCOPEEND") && content.include?("DROP")
+  out = []
+  run = []
+  content.lines.each do |line|
+    text = line.strip
+    if text.start_with?("DROP ")
+      run << line
+      next
+    end
+    if text.start_with?("SCOPEEND") && !run.empty?
+      ends = text.sub(/;$/, "").split.drop(1)
+      dropped = run.map { |d| d[/\bvar\d+/] }
+      run.each_with_index do |d, i|
+        if dropped[i] && ends.include?(dropped[i])
+          at = dropped[i][3..].to_i
+          later = dropped.drop(i)
+          early = ends.select { |v| !later.include?(v) && v.start_with?("var") && v[3..].to_i > at }
+          out << "\t\tSCOPEEND #{early.join(' ')};\n" unless early.empty?
+          ends -= early
+        end
+        out << d
+      end
+      run = []
+      out << "\t\tSCOPEEND #{ends.join(' ')};\n" unless ends.empty?
+      next
+    end
+    out.concat(run)
+    run = []
+    out << line
+  end
+  out.concat(run)
+  out.join
 end
 
 # IndexMut takes its receiver exclusively before evaluating the index.
@@ -5591,6 +5632,7 @@ lower_one = lambda do |fn|
     end
   end unless $borrow
   $loan_n = 0
+  blocks.keys.each { |b| blocks[b] = mir_scope_order(blocks[b]) if blocks[b] } if $borrow
   exclusive = mir_index_borrows(blocks) if $borrow
   storage = $borrow ? mir_storage_starts(blocks, block_nums, locals) : nil
   $two_phase = $borrow ? mir_two_phase_locals(blocks, name, exclusive) : {}
@@ -6070,7 +6112,7 @@ lower_one = lambda do |fn|
             # Test a null pointer niche as a pointer in borrow IR. Reading
             # its bits as an integer would erase the reference's provenance.
             drop_switch = $borrow && drop_switch?(sval, targets, blocks)
-            pointer_tag = !drop_switch && $borrow && nbytes == 8 && fpt.start_with?("(ptr ") &&
+            pointer_tag = !drop_switch && $borrow && nbytes == 8 && (fpt.start_with?("(ptr ") || fty.start_with?("&")) &&
                           tag[:arms].all? { |a| a[:val] == "*" || a[:val].to_s.match?(/\A"(?:\\0|\\x00){8}"\z/) }
             if pointer_tag
               fpt = "(ptr void)"
@@ -6155,6 +6197,12 @@ lower_one = lambda do |fn|
       # and owes the drops of its obligations.
       if call_moves
         sig_before, sig_kept = call_name && program_item?(call_name) ? sig_call_effects(call_name, call_moves, call_dest, types, locals, params) : [[], []]
+        cell_after = []
+        if $borrow && call_name && !program_item?(call_name) && (cell = MonomirStd.cell_effects(call_name, call_moves, call_dest, types)) != []
+          sig_before, cell_after = cell if cell
+          # (without its may-holds the call has no summary)
+          (from_call...stmts.size).each { |i| stmts[i] = stmts[i].sub("&\"#{call_name}\"", "&\"#{call_name}.cell\"") } unless cell
+        end
         regi = reborrow_result(stmts, term_start || from_call, call_dest, call_name, call_moves, types, locals, params, regi, sig_kept)
         at = ((term_start || stmts.size)...stmts.size).find { |i| stmts[i].start_with?("(goto ") } || stmts.size
         unless sig_before.empty?
@@ -6164,7 +6212,7 @@ lower_one = lambda do |fn|
             at += sig_before.size
           end
         end
-        stmts.insert(at, *(move_marks(call_moves, types, locals, params) +
+        stmts.insert(at, *(cell_after + move_marks(call_moves, types, locals, params) +
                            drop_arm.call(call_dest, drop_ids.call(call_dest), nil)))
         call_moves = nil
       end
@@ -6200,7 +6248,7 @@ lower_one = lambda do |fn|
   # A standard library type's drop here frees memory of scalars only (scripts/monomir-std.rb).
   drops.each do |n, units|
     units.each do |id, off, ty, variants|
-      deep = MonomirStd.drops_program_code?(ty, types) ? " deep" : ""
+      deep = MonomirStd.drop_uses?(ty, types) ? " deep" : ""
       deep += (variants || []).map { |g, k| " (variant #{g.inspect} #{k})" }.join
       func_text << "  (drop-obligation #{id.inspect} #{rust_type_to_pathb(ty, types)} #{local_place_text(n, off)}#{deep})"
     end
@@ -6262,7 +6310,7 @@ if $borrow
   used.each { |n| borrow_layout?(n, types) }
   records = $layout_records
   laid_out = records.select { |n, r| r && (used.include?(n) || !MonomirStd::LAYOUTS.key?(n)) }
-  layout_lines = laid_out.values + MonomirStd.interior_forms(laid_out.keys) + std_lines
+  layout_lines = laid_out.values + MonomirStd.interior_forms(laid_out, types) + std_lines
   lines.insert(1, *layout_lines) unless layout_lines.empty?
   File.write(outpath, lines.join("\n") + "\n") if outpath
   puts lines.join("\n") unless outpath

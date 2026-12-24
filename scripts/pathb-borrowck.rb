@@ -221,12 +221,13 @@ class BorrowLayouts
   end
 
   # The struct keys of (interior-mutable (struct "N")) forms: Rust's UnsafeCell<T>. Only the checker reads
-  # them (LocalLifetime#interior_write?); they are not part of the descriptors the emitters validate.
+  # them (LocalLifetime#interior_write?); they are not part of the descriptors the emitters validate. A hash, struct key =>
+  # nil, or for an opaque record (whose fields are not named) the [offset, size] of each cell in it ((bytes OFF SIZE)).
   attr_writer :interior
   attr_writer :rust # Rust's references may refer to references and arrays (held_pointee?)
 
   def interior
-    @interior || []
+    @interior || {}
   end
 
   # Field marks the C++ frontend prints beside a record (docs/notes/pathb-borrowck.md, "External fields" and
@@ -422,7 +423,10 @@ class BorrowLayouts
       nil
     end
     return [] unless desc
-    desc[:objects].flat_map { |off, k| interior.include?(k) ? (off...off + @resolved[k][:size]).to_a : [] }.uniq
+    desc[:objects].flat_map do |off, k|
+      next [] unless interior.key?(k)
+      (interior[k] || [[0, @resolved[k][:size]]]).flat_map { |o, n| (off + o...off + o + n).to_a }
+    end.uniq
   end
 
   def field_type(ty, visiting)
@@ -4774,7 +4778,11 @@ class LocalLifetime
     ok = places.all? do |p|
       a = !ranged?(p) && address(p)
       next false unless a && a[2] && @loans[a[2]][1] == 'shared'
-      next false if @drops.values.any? { |d| d[:root] == a[0] && overlaps(a[1], width, d[:off], d[:width]) }
+      # (A Rust owner that holds more than the cell, an Rc<Cell<i32>>, keeps its own drop.)
+      next false if @drops.values.any? do |d|
+        d[:root] == a[0] && overlaps(a[1], width, d[:off], d[:width]) &&
+          !(@deep_borrows && d[:off] <= a[1] && a[1] + width <= d[:off] + d[:width] && width < d[:width])
+      end
       bytes = (@interior_bytes ||= {})[a[0]] ||= @layouts.interior_bytes(@slot_info[a[0]][2])
       (a[1]...a[1] + width).all? { |i| bytes.include?(i) }
     end
@@ -5187,6 +5195,7 @@ class LocalLifetime
           next
         end
         a = address(v)
+        a ||= [nil, nil, nil] if @deep_borrows && ranged?(v) && array_range(b)
         raise BorrowRefused, 'read-through argument holds a pointer of unknown provenance' unless a
         record_loan_values([v])
         name, poff, own = a
@@ -7105,7 +7114,14 @@ class LocalLifetime
       values = held_values_of(x.drop(2), state)
       # (a parameter's loan has no end in the body)
       values = values.reject { |v| (b = base_origin(v)).start_with?('loan:') && @regions.values.any? { |r| r[:name] == b[5..-1] } }
-      held_places(x[1], state).each { |root, *_rest| linger(root, values, state) } unless values.empty?
+      # With an offset, (behind "SLOT" OFF), the pointer there may be any of them from here on, or what it was: a Cell's `set`.
+      held_places(x[1], state).each do |root, off, _width|
+        if x[1][2] && x[1][2] != 'all' && @regions.values.none? { |r| r[:name] == root }
+          key = pointer_key(root, off + @layouts.number(x[1][2]), 8)
+          state[key] = ((state[key] || ['unknown']) + values).uniq
+        end
+        linger(root, values, state)
+      end unless values.empty?
     when 'let-go'
       # (let-go ADDR): the drop of a Vec<&T> forgets the reference stored there. That uses no reference (#[may_dangle]).
       raise BadIR, 'let-go form' unless x.length == 2
@@ -7646,7 +7662,8 @@ class LocalLifetime
   # What the sources of a may-hold hold.
   def held_values_of(sources, state)
     sources.flat_map do |s|
-      held_places(s, state).flat_map { |root, off, width| s[2] == 'all' ? pointers_in(root, off, width, state) : pointers_in(root, off + @layouts.number(s[2]), 8, state) }
+      # (What was left in the place by a call, or by Cell::set, is there too.)
+      held_places(s, state).flat_map { |root, off, width| (state[linger_key(root)] || []) + (s[2] == 'all' ? pointers_in(root, off, width, state) : pointers_in(root, off + @layouts.number(s[2]), 8, state)) }
     end.uniq
   end
 
@@ -9727,11 +9744,18 @@ def main(argv)
   BORROW_RODATA.clear
   forms.each { |f| BORROW_RODATA[f[1].to_s] = true if bh(f) == 'data' && f[1].is_a?(IRStr) && bh(f[2]) == 'const' }
   semantic_layouts.marks!(forms)
-  semantic_layouts.interior = forms.select { |f| bh(f) == 'interior-mutable' }.map do |f|
-    raise BadIR, 'interior-mutable form' unless f.length == 2 && bh(f[1]) == 'struct'
+  interior = {}
+  forms.each do |f|
+    next unless bh(f) == 'interior-mutable'
+    raise BadIR, 'interior-mutable form' unless f.length >= 2 && bh(f[1]) == 'struct'
     raise BadIR, 'interior-mutable struct needs a semantic layout' unless semantic_layouts.lookup(f[1])
-    semantic_layouts.key(f[1])
+    ranges = f.drop(2).map do |b|
+      raise BadIR, 'interior-mutable bytes' unless bh(b) == 'bytes' && b.length == 3 && b.drop(1).all? { |n| n.is_a?(String) && n =~ /\A[0-9]+\z/ }
+      [b[1].to_i, b[2].to_i]
+    end
+    interior[semantic_layouts.key(f[1])] = ranges.empty? ? nil : ranges
   end
+  semantic_layouts.interior = interior
   # A file summary this module cannot state (its layouts are absent, say) is dropped rather than refusing the module:
   # a call the module makes to it is then refused at the call. A malformed file is still an error. Of several file
   # summaries of one function, the first that the module can state is used (a constructor that initializes a struct

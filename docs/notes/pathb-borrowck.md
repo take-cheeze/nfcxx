@@ -262,10 +262,10 @@ emitter erases it like the other kinds.
 
 `(interior-mutable (struct "N"))` says that the bytes of every `N` object, at any depth of a slot's or
 argument region's layout, may be written through a shared loan: Rust's `UnsafeCell<T>`. `N` needs a
-semantic layout. A store, or a call's `write` argument, through a pointer whose own loan is shared is
+semantic layout. For an `N` with an opaque record, `(bytes OFF SIZE)...` after it says which of its bytes. A store, or a call's `write` argument, through a pointer whose own loan is shared is
 then accepted when its range lies in such bytes and the write leaves the checker's state unchanged.
 That is a scalar written over bytes that are initialized on every path and hold no pointer, outside any
-drop obligation. The checker performs the write on a copy of the state and compares. The access is then
+drop obligation (in Rust's IR, inside a larger one is allowed too: an `Rc<Cell<i32>>`'s). The checker performs the write on a copy of the state and compares. The access is then
 checked as a read: the storage must be live and the loan chain active, and an exclusive loan of the bytes
 conflicts with it, but other shared loans do not. Any other write through a shared loan is
 `write-through-shared-loan` as before, and a direct write to the place still conflicts with its loans.
@@ -3665,7 +3665,8 @@ The same fact turns on these, so C++ results do not change:
   place that holds the reference, shared ones too: with `let r = &w` live, `w.r.x = 1` is E0506.
 - `(may-hold DEST SOURCE...)` says that the memory DEST may hold what the SOURCEs hold from here on, whatever the callee's body does: a
   signature's lifetimes. DEST and SOURCE are `(at "slot" [OFF|all])`, the slot's own bytes, or `(behind "slot" [OFF|all])`, those the
-  reference in the slot points to. The loans linger in DEST, and follow a move or copy of it to another slot. The same
+  reference in the slot points to. The loans linger in DEST, and follow a move or copy of it to another slot. When
+  DEST is a `behind` with an offset, the pointer there may also be any of the sources' (a weak update: `Cell::set` of a reference). The same
   source forms after the names in a reborrow's `(keeps ...)` are what a call's result keeps borrowed.
 - **What a held pointer may point to.** On the Rust route the object a pointer member refers to may be a reference or an array
   too (`&mut [&T]`), and a source may be loaded from a `byval-deep` argument. A held object that is written may be one of
