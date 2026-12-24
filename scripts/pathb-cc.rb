@@ -50,11 +50,12 @@ def check_beside(out)
   said = File.join(dir, "err")
   cmd = NfcxxMrbbc.script_command("pathb-cc.rb", RUBY)
   env = { "NFCXX_BORROWCK" => "0" }
-  pids = [Process.spawn(env, *cmd, "--borrow-gate", *ARGV), Process.spawn(env, *cmd, *ARGV, "-o", tmp, err: said)]
+  pids = [Process.spawn(*cmd, "--borrow-gate", *ARGV), Process.spawn(env, *cmd, *ARGV, "-o", tmp, err: said)]
   checked, built = pids.map do |pid|
     Process.wait(pid)
     $?.exitstatus || (128 + $?.termsig)
   end
+  checked = 0 if ENV["NFCXX_BORROWCK"] == "warn"   # (whatever became of the check, it stops no build)
   if checked == 0
     $stderr.write(File.binread(said))
     File.rename(tmp, out) if tmp != out && built == 0 && File.file?(tmp)
@@ -581,7 +582,7 @@ end
 
 die("pathb-cc: --openmp is for x86-64 and arm64 Linux, not --i386, --target=mingw64 or --target=csky") if openmp == 1 && (i386 == 1 || mingw == 1 || csky == 1)
 
-exit check_beside(out) if ENV["NFCXX_BORROWCK"] == "1" && borrow_gate == 0 && proof_gate == 0 && csky == 0 && !LTO[:ir] && ENV["PATHB_IR"].to_s.empty?
+exit check_beside(out) if %w[1 warn].include?(ENV["NFCXX_BORROWCK"]) && borrow_gate == 0 && proof_gate == 0 && csky == 0 && !LTO[:ir] && ENV["PATHB_IR"].to_s.empty?
 
 tmp = Dir.mktmpdir("pathb-cc")
 at_exit { FileUtils.rm_rf(tmp) }
@@ -668,6 +669,11 @@ end
 # error or malformed IR from the front end. Exit 0: the checks passed, or the construct is refused (a note: outside the
 # checked subset, so it is built unchecked).
 if borrow_gate == 1
+  # -fborrowck=warn: a lifetime error is a warning, and what was not checked is not named (NFCXX_BORROWCK_NOTES=1 names it)
+  warn_only = ENV["NFCXX_BORROWCK"] == "warn"
+  not_checked = lambda do |why|
+    warn("pathb-cc: #{src}: borrow check not run: #{why}") if !warn_only || ENV["NFCXX_BORROWCK_NOTES"] == "1"
+  end
   bir = File.join(tmp, "#{n}.borrow.ir")
   said = File.join(tmp, "borrow.err")   # (its warnings are the compile's, which prints them)
   brc = tmo_status(timeout_s, *dump_cmd, "--ir", "--borrow", "--ir-loc", *dump_opts, *opts, src, out: bir, err: said)
@@ -675,7 +681,7 @@ if borrow_gate == 1
     # A program that the front end does not take without the facts either is the compile's to report, or to build with gcc.
     frc = tmo_status(timeout_s, *dump_cmd, "--ir", *dump_opts, *opts, src, out: File::NULL, err: File::NULL)
     if frc != 0
-      warn("pathb-cc: #{src}: borrow check not run: the front end failed (status #{frc})")
+      not_checked.call("the front end failed (status #{frc})")
       exit 0
     end
     $stderr.write(File.read(said))
@@ -698,7 +704,7 @@ if borrow_gate == 1
   checker_err = File.join(tmp, "borrowck.err")
   crc = tmo_status(timeout_s, *checker, out: checker_out, err: checker_err)
   if crc == 124
-    warn("pathb-cc: #{src}: borrow check not run: the checker ran over #{timeout_s} s (--timeout) and was stopped")
+    not_checked.call("the checker ran over #{timeout_s} s (--timeout) and was stopped")
     exit 0
   end
   report = [checker_err, checker_out].map { |f| File.file?(f) ? File.read(f) : "" }.join
@@ -706,6 +712,14 @@ if borrow_gate == 1
   # [[nfcxx::unchecked]] functions are named on standard error, whatever the verdict
   report.lines.select { |l| l.start_with?("unchecked:") }.each { |l| warn("pathb-cc: #{src}: #{l.strip}") }
   details = report.lines.reject { |l| l.start_with?("unchecked:") }
+  if warn_only
+    unless crc == 1
+      not_checked.call("status #{crc}: #{details.first.to_s.strip}")
+      exit 0
+    end
+    $stderr.write("pathb-cc: #{src}: warning: borrow check:\n#{details.join}")
+    exit 0
+  end
   case crc
   when 0
     exit 0

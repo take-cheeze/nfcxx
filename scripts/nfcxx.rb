@@ -95,7 +95,8 @@
 #   -fborrowck: the local borrow checker beside each Path B compile (docs/notes/pathb-borrowck.md, "Driver"): a lifetime
 #                  error fails the build with its diagnostic; a construct the checker refuses is a note. -fno-borrowck is the
 #                  default. -fborrowck-init also reports a local that some path to a read leaves uninitialized
-#                  (-fborrowck: only one that every path does). With --cache a unit is checked when it is compiled, not
+#                  (-fborrowck: only one that every path does). -fborrowck=warn prints the errors as warnings and
+#                  builds, without the notes. With --cache a unit is checked when it is compiled, not
 #                  again when its object is taken back. A function marked
 #                  [[nfcxx::unchecked]] is skipped and named on stderr. tests/borrowck/run.sh.
 #   --freestanding: headers come only from lib/ (no EDG std headers, no hosted libc++/libstdc++),
@@ -120,12 +121,13 @@
 # The driver takes the flag here, so no route has to know it, and exports it as NFCXX_BORROWCK for pathb-cc.rb, which checks. The
 # compile cache's key holds both variables and every file of scripts/, the checker's among them, and only a build that succeeds is
 # kept: an object it gives back was checked by the same checker.
+# -fborrowck=warn (NFCXX_BORROWCK=warn): a lifetime error is a warning, and the notes of what was not checked are left out.
 # -fborrowck-init is -fborrowck with the strict rule for uninitialized locals (NFCXX_BORROWCK_INIT).
-borrowck_flags = %w[-fborrowck -fborrowck-init -fno-borrowck]
+borrowck_flags = %w[-fborrowck -fborrowck=warn -fborrowck-init -fno-borrowck]
 borrowck = ARGV.reverse.find { |a| borrowck_flags.include?(a) }
 ARGV.reject! { |a| borrowck_flags.include?(a) }
 if borrowck
-  ENV["NFCXX_BORROWCK"] = borrowck == "-fno-borrowck" ? nil : "1"
+  ENV["NFCXX_BORROWCK"] = { "-fno-borrowck" => nil, "-fborrowck=warn" => "warn" }.fetch(borrowck, "1")
   ENV["NFCXX_BORROWCK_INIT"] = borrowck == "-fborrowck-init" ? "1" : nil
 end
 # -flto[=N|auto|jobserver|thin|full] / -fno-lto (the last wins): link-time optimization on Path B (docs/notes/pathb-lto.md).

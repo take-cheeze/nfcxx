@@ -4190,6 +4190,9 @@ file as without the flag. It is written beside the output and renamed once the c
   failed Path B compile takes cannot build the program around it.
 - A source that the front end does not take, with or without the borrow facts, is not checked: a note says so, and the compile
   reports the error or falls back to gcc as without the flag. So is one whose check runs over `--timeout` (300 s).
+- `-fborrowck=warn` (`NFCXX_BORROWCK=warn`) prints a lifetime error as a warning and builds. What was not checked is not named, unless
+  `NFCXX_BORROWCK_NOTES=1`. Whatever becomes of the check, it stops no build. An object that the compile cache gives back repeats no
+  warning.
 - A refused construct (exit 3) prints a note and the program is built unchecked. The refusal is not an error, because
   the checker does not model that construct yet (the largest group is calls with no contract).
 - `-c` compiles are checked the same way. Each object is its own gate.
@@ -4211,8 +4214,9 @@ and refusal-does-not-hide-error cases, and the counted writes and stdio calls (`
 
 ### Valid C++
 
-A build check must not fail a valid program. Of 260 C++ programs of the test corpus 8 once failed, with an error or as malformed IR;
-one still does (see the end of this section). `tests/borrowck/cases/valid_cxx.cpp` holds most of the forms:
+A build check must not fail a valid program. Over 835 C++ programs of the test corpus (328 accepted, 355 refused, 150 that the
+front end or the platform does not build) `-fborrowck` reports two, both wrong on purpose, and over the 191 first-party files (170
+compile alone) none. `tests/borrowck/cases/valid_cxx.cpp` holds most of the forms that were once reported:
 
 - **A local that some path leaves unset.** `int x; if (c) x = 1; if (c) use(x);` is valid, and the checker does not relate the two
   conditions. With `--lenient-init` a read is an error only where the byte is uninitialized on every path to it. A store at an
@@ -4229,10 +4233,19 @@ one still does (see the end of this section). `tests/borrowck/cases/valid_cxx.cp
   spans the function, is still there in the handler: it holds a destroyed object, which the next round makes again.
 - **A program's own `operator new` and `operator delete`** and **atomics that return void**: refused, no longer malformed IR.
 
-Still reported: a pointer kept to a GNU compound literal, `T *a = (T[]){n, n}; a[0]`
-(`tests/asan/cases/clean_compound_literal_cxx.cpp`). This compiler gives the literal its block's lifetime, but g++ documents a
-temporary that ends with the full expression, so the program is not portable. Not handled: a temporary bound to a reference member
-of an aggregate (`W w{n + 1};`), whose lifetime is also extended, may be reported falsely.
+- **A temporary bound to a reference member of an aggregate** (`W w{n + 1};`) lives as long as the aggregate. One bound in a
+  constructor (`C(const int &x) : r(x)`) does not, and a pointer member extends nothing: both are still reported.
+- **A GNU compound literal** (`int *p = (int[]){n, 2};`, `P *s = &(P){n, 4};`). This compiler gives it the lifetime of its block, as
+  AddressSanitizer's facts have it; the front end ends it with the pointer it is first stored in, so one that outlives its block
+  through a pointer of an outer block is missed. g++ takes no such address. `const P *p = &(P){n, 4};` is still reported: in the
+  IR it is the address of any class temporary.
+- **A class value of a statement expression** (`({ P q; q; })`) is the block's local itself, copied after the block: for the checker
+  the block's locals end with the enclosing block.
+- **A union that a callee returns** (with `--lenient-init`): which member is set is not known, so each byte may be.
+- Marks for the inliner and the linker (`noinline`, `used`, `section`) and fences and compiler barriers no longer refuse a function.
+
+Not a false error, but not checked: a function that the checker refuses. In most programs some function is, mostly for a call
+without a contract.
 
 ### Speed
 

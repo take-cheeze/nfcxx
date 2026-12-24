@@ -50,6 +50,23 @@ static int again(int n) {
   return s;
 }
 
+// A temporary bound to a reference member of an aggregate lives as long as the aggregate.
+struct W { const int &r; int k; };
+struct V { int z; W w; };
+static int in_aggregate(int n) { W w{n + 1, 2}; V v{3, {n + 2, 4}}; return w.r + v.w.r; }
+
+// GNU: a compound literal lives as long as its block, and a class value of a statement expression is copied out of it.
+static int literal(int n) { int *p = (int[]){n, 2}; P *s = &(P){n, 4}; s->x++; const int *c = (int[]){n, n}; return p[0] + s->x + c[1] - n; }
+static int statement(int n) { P p = ({ P q{n, 1}; q.x += 10; q; }); return p.x + p.y; }
+
+// Which member of a union a callee set is not known.
+struct U { union { int a[4]; char c; struct { int pad, b; } s; }; };
+static U make_union(int n) { U u{}; u.s.b = n; return u; }
+static int from_union(int n) { U u = make_union(n), v = u; return v.s.b; }
+
+// A function that is not inlined.
+__attribute__((noinline)) static int apart(int *p) { return *p; }
+
 int main() {
   int bad = 0;
   bad += filled(1) != 4;
@@ -60,5 +77,6 @@ int main() {
   bad += same(1) != 3 || conv(2) != 4 || member(6) != 6;
   bad += leave(0) != 2 || rvalue(1) != 3;
   bad += thrown()[0] != 't' || caught(3) != 5 || again(2) != 6;
+  bad += in_aggregate(1) != 5 || literal(3) != 7 || statement(1) != 12 || from_union(9) != 9 || apart(&bad) != bad;
   return bad;
 }

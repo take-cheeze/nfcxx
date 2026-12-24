@@ -452,11 +452,11 @@ class BorrowLayouts
     return field_type(ty[1], visiting) if head(ty) == 'const' && ty.length == 2
     if ty.is_a?(String) && PRIMITIVES.key?(ty)
       n = PRIMITIVES[ty]
-      return {size: n, align: n, used: (0...n).to_a, objects: [], pointers: []}
+      return {size: n, align: n, used: (0...n).to_a, objects: [], pointers: [], unions: []}
     end
     if head(ty) == 'ptr'
       raise @bad, 'semantic pointer field type' unless ty.length == 2
-      return {size: 8, align: 8, used: (0...8).to_a, objects: [], pointers: [0]}
+      return {size: 8, align: 8, used: (0...8).to_a, objects: [], pointers: [0], unions: []}
     end
     if head(ty) == 'array'
       raise @bad, 'semantic array field type' unless ty.length == 3
@@ -467,7 +467,8 @@ class BorrowLayouts
       return {size: count * n, align: elem[:align],
               used: (0...count).flat_map { |i| elem[:used].map { |b| i * n + b } },
               objects: (0...count).flat_map { |i| elem[:objects].map { |o, t| [i * n + o, t] } },
-              pointers: (0...count).flat_map { |i| elem[:pointers].map { |o| i * n + o } }}
+              pointers: (0...count).flat_map { |i| elem[:pointers].map { |o| i * n + o } },
+              unions: elem[:unions].empty? ? [] : (0...count).flat_map { |i| elem[:unions].map { |o| i * n + o } }}
     end
     if head(ty) == 'union-of'
       # (union-of SIZE ALIGN ALT...): zero or more alternatives overlapping at offset 0. No byte is required (the active member
@@ -490,7 +491,7 @@ class BorrowLayouts
       end
       # When every alternative is a scalar that fills the union (an int64_t, a double and a pointer), whichever member is
       # active holds every byte, so the bytes are required as a scalar field's are.
-      return {size: size, align: align, used: scalar ? (0...size).to_a : [], objects: objects, pointers: []}
+      return {size: size, align: align, used: scalar ? (0...size).to_a : [], objects: objects, pointers: [], unions: scalar ? [] : (0...size).to_a}
     end
     k = key(ty)
     raise @refused, 'unsupported semantic field type' unless k
@@ -511,6 +512,7 @@ class BorrowLayouts
     ranges = []
     used = []
     pointers = []
+    unions = [] # the bytes of unions, set or not by which member is active
     objects = [[0, k]]
     f.drop(4).each do |field|
       unless head(field) == 'field' && field.length == 4 && field[1].is_a?(IRStr) && !field[1].to_s.empty?
@@ -530,6 +532,7 @@ class BorrowLayouts
       ranges << [off, n]
       used.concat(desc[:used].map { |i| off + i })
       pointers.concat(desc[:pointers].map { |i| off + i })
+      unions.concat(desc[:unions].map { |i| off + i })
       objects.concat(desc[:objects].map { |o, ty| [off + o, ty] })
     end
     # An opaque record, one field <bytes> of unsigned_char over the whole object (be/nfcxx_ir.c ir_layout_opaque: a
@@ -537,7 +540,7 @@ class BorrowLayouts
     # record (semantic_bytes), so a base class at its offset 0 may be borrowed as its own type.
     fields = f.drop(4)
     opaque = fields.length == 1 && fields[0][1].to_s == '<bytes>' && fields[0][2] == '0' && fields[0][3] == ['array', size.to_s, 'unsigned_char']
-    @resolved[k] = {size: size, align: align, used: used.sort, objects: objects, pointers: pointers.sort, opaque: opaque}
+    @resolved[k] = {size: size, align: align, used: used.sort, objects: objects, pointers: pointers.sort, unions: unions, opaque: opaque}
   end
 end
 
@@ -2624,7 +2627,7 @@ class LocalLifetime
       raise BadIR, "drop obligation #{r[:name]} collides with a contract argument" if @drops.key?(r[:name])
       @drops[r[:name]] = {root: r[:name], off: 0, width: r[:width], type: r[:type], required: r[:required]}
     end
-    body = f.drop(4).reject { |x| ['slot', 'static', 'weak', 'drop-obligation', 'constructor', 'destructor', 'system'].include?(bh(x)) || EH_TABLE_HEADER.include?(bh(x)) }
+    body = f.drop(4).reject { |x| ['slot', 'static', 'weak', 'drop-obligation', 'constructor', 'destructor', 'system'].include?(bh(x)) || CODEGEN_MARKS.include?(bh(x)) || EH_TABLE_HEADER.include?(bh(x)) }
     @try_stack = []
     @switch_stack = []
     @exc = {}
@@ -4009,6 +4012,9 @@ class LocalLifetime
     end
   end
 
+  # Marks of a function for the inliner, the linker and the pruning, which say nothing about what its body does.
+  CODEGEN_MARKS = %w[noinline always-inline used section].freeze
+
   STORAGE_STATUS = %w[dead uninitialized initialized dropped].to_h { |s| [s, [s].freeze] }.freeze
 
   def reset_storage(root, state, status, clear_pointers = true)
@@ -4751,7 +4757,7 @@ class LocalLifetime
         @labels[label] = follow
       when 'goto'
         follow = enter_scopes(bname(x[1]), node(['join'], [bname(x[1])]))
-      when 'return', 'unreachable'
+      when 'return', 'unreachable', 'trap'
         follow = node(x, [])
       else
         # __throw and __rethrow do not return; any other throwing call also continues normally.
@@ -5803,6 +5809,9 @@ class LocalLifetime
         update.call(key, 'uninitialized')
       end
     end
+    # Which member of a union the callee set is not known, so with --lenient-init each of its bytes may be set.
+    return unless initialize && lenient_init?(root) && (desc = @layouts.lookup(ty))
+    desc[:unions].each { |i| maybe_set(root, off + i, 1, state) }
   end
 
   # A C++ object is in EDG's region table while it is live, and the unwind runs its destructor: only the other
@@ -7557,7 +7566,7 @@ class LocalLifetime
     end
   end
 
-  FORM_LENGTHS = {'join'=>[1], 'function-exit'=>[1], 'drop-live'=>[2], 'drop-state'=>[2], 'drop-state-if-live'=>[2], 'drop-vacant'=>[2, 3], 'variant-is'=>[3], 'drop-maybe'=>[2], 'unreachable'=>[1], 'decl'=>[3], 'scope-end'=>[2],
+  FORM_LENGTHS = {'join'=>[1], 'function-exit'=>[1], 'drop-live'=>[2], 'drop-state'=>[2], 'drop-state-if-live'=>[2], 'drop-vacant'=>[2, 3], 'variant-is'=>[3], 'drop-maybe'=>[2], 'unreachable'=>[1], 'trap'=>[1], 'barrier'=>[1], 'fence'=>[1], 'decl'=>[3], 'scope-end'=>[2],
                   'let'=>[4], 'set'=>[3, 4], 'store'=>[4], 'return'=>[1,2],
                   'condition'=>[2], 'eval'=>[2], 'nonnull'=>[2], 'bounds'=>[3], 'rref-arg'=>[2], 'loan-end'=>[2], 'zero-fill'=>[3], 'copy'=>[4, 5], 'move'=>[3, 4], 'readonly'=>[2]}.freeze
 
@@ -7583,7 +7592,7 @@ class LocalLifetime
     when 'assume-implied', 'assume-implied-zero'
       flags = state[(bh(x) == 'assume-implied' ? 'implies:' : 'impliesz:') + x[1]]
       flags.each { |flag| guard_assume(flag, '1', state) } if flags && flags != ['#false']
-    when 'join', 'unreachable', 'loc', 'eh-state', 'eh-inline-begin', 'eh-inline-end', 'eh-state-outer'
+    when 'join', 'unreachable', 'trap', 'barrier', 'fence', 'loc', 'eh-state', 'eh-inline-begin', 'eh-inline-end', 'eh-state-outer'
       # Locations are preserved in input; diagnostics currently identify functions and slots. The exception states of
       # the tables mode are read when the CFG is built (eh_tables_setup).
     when 'assign-whole'

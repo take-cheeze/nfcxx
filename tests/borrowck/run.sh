@@ -182,6 +182,8 @@ ref_temp_past use-after-scope: tmp
 ref_temp_call inactive-loan: .*pass
 catch_object return-local-address: exception object
 throw_temp_past use-after-scope: tmp
+member_temp_past use-after-scope: tmp
+member_ptr_temp use-after-scope: tmp
 LIST
 
 # A local that only some path to its read sets: an error with -fborrowck-init, not with -fborrowck.
@@ -189,6 +191,12 @@ if $nfcxx -fborrowck "$cases/maybe_uninit.cpp" -o "$tmp/mu" 2>"$tmp/err" && "$tm
 else bad "maybe_uninit.cpp did not build and run"; cat "$tmp/err"; fi
 if $nfcxx -fborrowck-init "$cases/maybe_uninit.cpp" -o "$tmp/mui" 2>"$tmp/err"; then bad "maybe_uninit.cpp was built with -fborrowck-init"
 elif grep -q 'uninitialized: x' "$tmp/err"; then ok "a local that may not be set fails the build with -fborrowck-init"; else bad "maybe_uninit.cpp: no diagnostic"; cat "$tmp/err"; fi
+
+# -fborrowck=warn: the error is printed and the program is built; a refused construct says nothing.
+if $nfcxx -fborrowck=warn "$cases/dangle.cpp" -o "$tmp/w1" 2>"$tmp/err" && [ -x "$tmp/w1" ] && grep -q 'warning: borrow check' "$tmp/err" && grep -q 'use-after-scope: x' "$tmp/err"
+then ok "-fborrowck=warn warns and builds"; else bad "-fborrowck=warn on dangle.cpp"; cat "$tmp/err"; fi
+if $nfcxx -fborrowck=warn -c "$cases/refused.cpp" -o "$tmp/w2.o" 2>"$tmp/err" && [ -s "$tmp/w2.o" ] && [ ! -s "$tmp/err" ]
+then ok "-fborrowck=warn says nothing of a refused construct"; else bad "-fborrowck=warn on refused.cpp"; cat "$tmp/err"; fi
 
 # A failed check leaves the object that was there, and no other file.
 mkdir "$tmp/keep"; echo old > "$tmp/keep/x.o"
