@@ -590,6 +590,7 @@ struct Shared {
     const mrb::Irep *irep = nullptr;
     std::string full, sup;
     int sup_state = 0;
+    std::size_t at = 0, sup_at = 0;  // the CLASS, and the instruction that wrote its superclass
   };
   struct IncDecl {
     const mrb::Irep *irep = nullptr;
@@ -600,7 +601,8 @@ struct Shared {
   std::vector<IncDecl> inc_decls;
   bool inc_unknown = false;  // an include or prepend whose receiver, argument count or kind is not a plain `include X` of a body
   std::map<std::string, std::string> super_of;              // closed_const_prepare: class (full) -> superclass (full, or a core name; "" none, "?" not known)
-  std::set<std::string> expr_super;                        // the classes with a superclass that is an expression (Class.new(...)) in some class statement
+  std::set<std::string> expr_super;                        // the classes with a superclass that is an expression (Class.new(...)) in some class statement, but for a Struct.new
+  std::set<std::string> struct_consts;                     // the constants a site sets to the class of a Struct.new of literal members
   std::map<std::string, std::vector<std::string>> incs_of;  // class (full) -> included modules, in order
   std::map<std::string, ClosedDef> closed;
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::size_t> load_seq;
@@ -825,6 +827,18 @@ struct SpecFarg {
   std::string src_d, src_flag;
 };
 
+// ISA_INLINE: a test of a value's class, x.is_a?(C) or C === x, whose C is known (class_test). kind is the GC kind of the values of
+// a core C, kGcSmallInt for Integer, or kClassApart for a class of the program that no String, Array, Hash or Integer is of.
+constexpr int kGcHash = 3, kGcSmallInt = -1, kClassApart = 0;
+struct ClassTest {
+  std::size_t pc = SIZE_MAX;  // the send, SIZE_MAX for none
+  int kind = kClassApart;
+  bool eqq = false;           // C === x: C is R[a] and x is R[a+1]
+  std::size_t get = 0;        // the read of C
+  std::string def;            // the constant C is read from
+  bool found() const { return pc != SIZE_MAX; }
+};
+
 struct Ctx {
   std::function<std::string(std::size_t)> target;  // the label a jump to a pc uses at the current instruction (its region exits)
   Shared &sh;
@@ -914,14 +928,7 @@ struct Ctx {
   std::string typed_guard;
   // A push or << on an Array of exact class (exact_core_prepare): the instruction it is at (SIZE_MAX: none)
   std::size_t exact_arr_pc = SIZE_MAX;
-  // ISA_INLINE: the is_a? or kind_of? send whose argument is the core Array, String or Hash (isa_core_kind): the
-  // instruction it is at (SIZE_MAX: none) and the object kind of that class's values; 0 for a class of the program that no
-  // String, Array, Hash or Integer is of (isa_class_apart)
-  std::size_t isa_pc = SIZE_MAX;
-  int isa_kind = 0;
-  // the same for `Array === x` (a `when Array`): the send whose receiver is the core class and whose argument a MOVE set
-  std::size_t eqq_pc = SIZE_MAX;
-  int eqq_kind = 0;
+  ClassTest cls_test;  // ISA_INLINE: the class test that the send being lowered is (class_test)
   // Call facts (call_facts_send_prepare): the send the narrowed arms are for, and the method numbers those arms keep
   const mrb::Insn *cf_insn = nullptr;
   std::set<int> cf_keep;
@@ -1049,7 +1056,7 @@ const std::vector<ModuleNative> *g_module_natives = nullptr;  // --module-native
 std::set<std::pair<const mrb::Irep *, std::size_t>> g_direct_sites;  // the sends bound direct, by body and pc (counted)
 
 bool g_no_flt_inline = false;
-bool g_isa_inline = true;   // ISA_INLINE (emit_isa_core)
+bool g_isa_inline = true;   // ISA_INLINE (class_test, emit_class_test)
 bool g_core_consts = true;  // CORE_CONSTS (closed_const_prepare)
 bool g_core_first = true;   // CORE_FIRST (core_first_send)
 bool g_no_core_natives = false;               // LowerOptions::no_core_natives
@@ -1900,19 +1907,19 @@ void emit_ary_size(Ctx &c, const std::string &dst, const std::string &recv, cons
   close_ifs(c, opened);
 }
 
-// ISA_INLINE: r = r.is_a?(C) for C the core Array, String or Hash (kind: the GC kind of its values), then a jump to
-// `done`, when r holds a value the kind byte or the word decides: an Array, String or Hash (an instance of a program
-// subclass has the kind too) is of C when its kind is C's, and a small Integer is of none. Any other receiver falls
-// through to the caller's runtime call (an instance may be a BasicObject, which has no is_a?).
-constexpr int kGcHash = 3, kGcClo = 10;
+// ISA_INLINE: the answer of a class test (class_test) at R[a], x.is_a?(C) or C === x, to R[a], then a jump to `done`, when x
+// is a value that the kind byte or the word decides. An Array, a String or a Hash (an instance of a program subclass has the kind
+// too) is of a core C when its kind is C's, and a small Integer is of Integer alone. Any other value falls through to the
+// caller's runtime call (an instance may be a BasicObject, which has no is_a?).
+constexpr int kGcClo = 10;
 constexpr int kGcObjKind = 5;  // (GC_OBJ: a program object)
-// (r is the value tested and dst the register the answer goes to: the same one for is_a?, the class's for ===. objects:
-// an instance of a program class is of none of the three either, where every such instance has is_a? (no class under
-// BasicObject alone) or the test is the class's ===.)
-// kind 0 is a class of the program that none of the three is of (isa_class_apart), in the register cls: an instance of
-// exactly that class is of it, and any other instance goes to the call, which walks its superclasses.
-void emit_isa_core(Ctx &c, const std::string &r, const std::string &dst, int kind, const std::string &done, bool objects,
-                   const std::string &cls = "") {
+// (x is R[a] and C R[a+1] for is_a?, the other way round for ===. objects: every instance of a program class has is_a? (no
+// class sits under BasicObject alone); the === is the class's, which any object can be asked. Such an instance is of no core C.)
+// Of a class of the program that no core value is of (kClassApart), an instance of exactly that class is of it, and any other
+// instance goes to the call, which walks its superclasses.
+void emit_class_test(Ctx &c, const ClassTest &t, unsigned a, const std::string &done, bool objects) {
+  const std::string dst = c.reg(a), r = c.reg(t.eqq ? a + 1 : a);
+  if (t.eqq) objects = true;
   const std::string wt = wty(), w = load_word(c, r);
   std::string m = c.fresh(), al = c.fresh(), nz = c.fresh(), pp = c.fresh(), p = c.fresh(), kp = c.fresh(), k = c.fresh();
   c.line("(let " + m + " " + wt + " (and " + wt + " " + w + " " + wconst(7) + "))");
@@ -1928,8 +1935,8 @@ void emit_isa_core(Ctx &c, const std::string &r, const std::string &dst, int kin
     const std::string is = c.fresh();
     c.line("(let " + is + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(other) + ")))");
     c.line("(if " + is + " (then");
-    if (kind == 0 && other == kGcObjKind) {
-      const std::string op = c.fresh(), have = c.fresh(), same = c.fresh(), want = load_word(c, cls);
+    if (t.kind == kClassApart && other == kGcObjKind) {
+      const std::string op = c.fresh(), have = c.fresh(), same = c.fresh(), want = load_word(c, c.reg(t.eqq ? a : a + 1));
       c.line("(let " + op + " (ptr " + wt + ") (offset " + p + " 0))");  // (MObj.cls)
       c.line("(let " + have + " " + wt + " (load " + wt + " " + op + "))");
       c.line("(let " + same + " bool (eq " + wt + " " + have + " " + want + "))");
@@ -1939,14 +1946,14 @@ void emit_isa_core(Ctx &c, const std::string &r, const std::string &dst, int kin
       c.line("))))");
       continue;
     }
-    store_tag(c, dst, other == kind ? kTagTrue : kTagFalse);
+    store_tag(c, dst, other == t.kind ? kTagTrue : kTagFalse);
     c.line("(goto " + done + ")");
     c.line("))");
   }
   c.line("))))");
   const std::string small = word_is_int(c, w);
   c.line("(if " + small + " (then");
-  store_tag(c, dst, kTagFalse);
+  store_tag(c, dst, t.kind == kGcSmallInt ? kTagTrue : kTagFalse);
   c.line("(goto " + done + ")");
   c.line("))");
 }

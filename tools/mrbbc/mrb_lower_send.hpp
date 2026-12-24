@@ -1528,11 +1528,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     emit_send_call(c, sh, site, {"mrbbc_respond_to", "rr1rn", 0, 'k'});
   } else if (reflect) {
     // is_a? and kind_of? take a class or module: the call may run the program's to_s for an error message
-    // (ISA_INLINE: the test of a core class decided in place for the common receivers)
+    // (ISA_INLINE: the test of a known class decided in place for the common receivers)
     std::string isa_done;
-    if (c.isa_pc == in.pc) {
+    if (c.cls_test.pc == in.pc) {
       isa_done = done_label(c);
-      emit_isa_core(c, c.reg(a), c.reg(a), c.isa_kind, isa_done, !sh.basic_object, c.reg(a + 1));
+      emit_class_test(c, c.cls_test, a, isa_done, !sh.basic_object);
     }
     emit_send_call(c, sh, site, {"mrbbc_reflect", "rr1c", which, 'k'});
     if (!isa_done.empty()) c.line("(label " + isa_done + ")");
@@ -1612,10 +1612,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.line("))");
       c.line("(goto " + done + ")))");
     }
-    // (ISA_INLINE: the core class's === decided for the common arguments; an instance of a program class is of none)
-    if (c.eqq_pc == in.pc && rx_which == kRxEqq) {
+    // (ISA_INLINE: the === of a known class decided for the common arguments)
+    if (c.cls_test.pc == in.pc && rx_which == kRxEqq) {
       if (done.empty()) done = done_label(c);
-      emit_isa_core(c, c.reg(a + 1), c.reg(a), c.eqq_kind, done, true);
+      emit_class_test(c, c.cls_test, a, done, true);
     }
     emit_send_call(c, sh, site, {"mrbbc_regex_send", "rr1c", rx_which, 'k'});
     if (!done.empty()) c.line("(label " + done + ")");

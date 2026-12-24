@@ -525,16 +525,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       }
     }
     if (!lit_skip && !sh.reflect_sites.empty()) emit_reflect_site(c, sh, irep, in);
-    c.isa_pc = SIZE_MAX;
-    if (!lit_skip && idx > 0) {
-      const int kind = isa_core_kind(sh, irep, insns, landing, idx);
-      if (kind != 0 || isa_class_apart(sh, irep, insns, landing, idx)) c.isa_pc = in.pc, c.isa_kind = kind;
-    }
-    c.eqq_pc = SIZE_MAX;
-    if (!lit_skip && idx > 1) {
-      const int kind = eqq_core_kind(sh, irep, insns, landing, idx);
-      if (kind != 0) c.eqq_pc = in.pc, c.eqq_kind = kind;
-    }
+    c.cls_test = lit_skip ? ClassTest() : class_test(sh, irep, insns, landing, idx);
     // FREEZE_FOLD: a send the facts decide is its bool (freeze_fold_answer); a register that is an unboxed local keeps its send
     const int fold = !lit_skip && idx >= def_run_end && elided_pc != in.pc && fused_pc != in.pc
                          ? freeze_fold_answer(sh, irep, in, tyf[idx]) : -1;

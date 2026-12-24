@@ -4243,7 +4243,7 @@ has the static path, `top_direct_shadow.rb` a class and a module singleton with 
 `top_direct_basic_object.rb` a class under BasicObject.
 
 CALL_INLINE takes two more forms in a callee, which the helpers of s-expression code are made of: ISA_INLINE's pair (the
-core constant and the `is_a?` or `kind_of?` after it; the test is inline and any other receiver calls the runtime, with
+class's constant and the `is_a?` or `kind_of?` after it; the test is inline and any other receiver calls the runtime, with
 the site's unwind check), and the returns of nil, true, false and self (`return nil unless ...`).
 
 ISA_INLINE (`--no-isa-inline` turns it off): `x.is_a?(Array)`, `x.kind_of?(String)` and `x.is_a?(Hash)`, where the
@@ -4261,14 +4261,23 @@ test also decides inline while no class sits under BasicObject alone (such an in
 the receiver's register, and a program object is always decided (a class's `===` is Module's, which every object can be
 the argument of). A program that defines `===` looks it up first (`when_core_class.rb`, `when_core_class_own.rb`).
 
-ISA_INLINE also takes a class of the program that stands apart from the core ones (`isa_class_apart`): `x.is_a?(IRStr)` of a
+ISA_INLINE also takes a class of the program that stands apart from the core ones (`class_apart`): `x.is_a?(IRStr)` of a
 compiler pass is mostly asked of a String or an Array, and the answer is false. The class is a `class` statement that
 CLOSED_CONSTS proves the read finds, and each superclass is such a class too, up to Object or a core exception class. So no
 String, Array, Hash or Integer is of it, not even an instance of a subclass of theirs. An instance of exactly the class is
 of it (the object's class word is compared); any other object goes to the runtime, which walks its superclasses. Left to
-the runtime are a subclass of a core class, a name that the program also assigns (`Node = String`), a superclass that is
-an expression, and a core name (`class Integer` reopens the core class). `isa_program_class.rb` runs them all, and
-`run.sh` checks which ones are tested in place.
+the runtime are a subclass of a core class, a name that the program also assigns (`Node = String`), and a superclass that is
+an expression. `isa_program_class.rb` runs them all, and `run.sh` checks which ones are tested in place.
+
+One function answers for every form of the test (`class_test`): which class the send asks about, whichever way it is written
+(`x.is_a?(C)`, `kind_of?`, `C === x`, `when C`) and however the constant is read (`C`, a superclass's `C`, `A::B`). So `when
+Node` and `is_a?(Shop::Item)` have the inline test too, and so does a program class's `is_a?` in a callee that CALL_INLINE
+lowers in place. Integer is a core class of the test: a small integer is of it, and a heap Integer goes to the runtime. A
+core class that the program only reopens stays the core class; one it assigns (`String = Mine`) does not. The class of a
+`Struct.new` of literal members stands apart as well, as a constant (`Point = Struct.new(:x)`) or as a superclass
+(`class Point < Struct.new(:x)`), when `Struct` is the core's, the constant has one definition, the call's value is all that can
+reach it (`c ? Struct.new(:x) : String` is not taken) and its block has no `break`, whose value would be the call's.
+`class_test.rb`, `class_test_struct.rb` and `class_test_shadow.rb` run these and the programs that break them.
 
 A block's frame (and the top level's) is entered inline in a word layout with `--no-enter-inline` off, as a method's is:
 one store of nil per register and the record's fields, where `mrbbc_gc_enter` was called at every yield. A block with
