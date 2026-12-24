@@ -11,7 +11,7 @@ buffer) at 80,959 LUTs and 100.5 block RAMs of 36 Kbit on a ZCU102. A GW2AR-18 h
 
 `tests/veryl/nvdla/run.sh` (7 s) compares it with a naive convolution on plain arrays: 3000 random layers for the host's build
 and 2500 for the module in Verilator, each with 1, 2 and 4 kernels at a time. Everything the layouts leave open is
-filled with junk. 18 changed versions of the source, and a module made of one of them, have to fail.
+filled with junk. 27 changed versions of the source, and a module made of one of them, have to fail.
 
 ## What it does
 
@@ -31,13 +31,26 @@ line and surface strides and the shifts are arguments; bias and multiplier are 1
 With `depthwise` each group of 8 kernels takes the next surface as its input. A kernel whose only weights that are not 0 are those of its
 own channel is then a depthwise convolution, and with weights of 1 and a multiplier and shift for 1 / (width * height) the average of a
 pooling. With `max` too, the maximum of the products takes the place of their sum: a maximum pooling. All of these compute `KERNELS`
-products a cycle, not 8 times as many.
+products a cycle, not 8 times as many, or with `wide` 8.
+
+### 8 kernels a step
+
+With `KERNELS` 4, `wide` computes the sums of all 8 kernels of a group at once, in two cases:
+
+- `depthwise`: 8 products a cycle, not 4. They are the first kernel's 8 multipliers. The weights are packed, 32 bytes for a place in the 8 kernels
+  (8 of them used), not 64.
+- Weights of 4 bits: 64 products a cycle, not 32. A byte has the weights of kernels n (lower half) and n + 4, so the weights' memory is as wide
+  as before, and holds twice as many kernels. The first four use the multipliers there are, the others 32 more.
+
+Only the sums are there 8 times. Rounding, bias, multiplier and the output's memory stay for 4: the last four kernels' sums go through them a step
+behind the first four's, while the next sums begin. So a sum has to take two steps or more; `driver.h` does without `wide` for depthwise kernels
+of 1x1. A run takes one cycle more.
 
 ## Cycles
 
 `steps + 13`, checked for each layer of the test, with
 
-    steps = kernels / KERNELS * output width * output height * kernel width * kernel height * ceil(channels / 8)
+    steps = kernels / KERNELS (8 with wide) * output width * output height * kernel width * kernel height * ceil(channels / 8)
 
 (kernels rounded up to a multiple of `KERNELS`). With channels and kernels that fill the lanes that is products / (8 * KERNELS),
 the least there can be, plus 13. A 16x16x16 layer with 16 3x3 kernels and "same" padding is 73,741 cycles with 1 kernel at a
@@ -93,6 +106,7 @@ weight is used once. A plain C++ convolution on the SoC's CPU takes 12,564,000 c
 | 4 kernels at a time | 14,353 | 2,768 | 6,626 | 46 | 12 | 32 | 53.3 |
 | the same, copying while it computes | 14,507 | 2,780 | 7,498 | 46 | 12 | 32 | 55.7 |
 | the same, at 63 MHz (below) | 14,753 | 2,764 | 7,754 | 46 | 12 | 32 | 69.2 |
+| with `wide` | 16,598 | 3,080 | 8,660 | 46 | 12 | 64 | 60.8 |
 
 The MHz are nextpnr's estimate, which leaves the multipliers out. The memories hold 8 KiB of input, 8 KiB of weights for each kernel at a time, 64
 kernels' bias and multiplier and 8 KiB of output. With 4 kernels at a time every block RAM is in use, and only since the output has 4 KiB
@@ -197,8 +211,8 @@ each pixel and channel. That is exact for a maximum; an average is rounded once 
 
 The output's zero point is a part of the bias. The bias has 16 bits and a shift, the scale 16 bits and a shift, and the shifts are for a whole
 layer; the script prints what that can change of an output, for each layer. onnxruntime also scales in float32 and rounds halves to even, not
-away from zero. `tests/veryl/nvdla/onnx.sh` (2 s) computes 35 networks (LeNet, one like MobileNet, one like ResNet and others, each in four ways of
-onnxruntime's quantizer and with onnxsim's) on the host in the module's integers: no output is more than 2 steps from onnxruntime's, or 3 behind averages of 4 pixels, which are
+away from zero. `tests/veryl/nvdla/onnx.sh` (2 s) computes 37 networks (LeNet, one like MobileNet, one like ResNet and others, each in four ways of
+onnxruntime's quantizer and with onnxsim's, two also with weights of 4 bits) on the host in the module's integers: no output is more than 2 steps from onnxruntime's, or 3 behind averages of 4 pixels, which are
 often halves, and from onnxsim. That quantizes a tensor in front of a Relu as well, where onnxruntime rounds once more and the module does not:
 on two of these networks the module's outputs are nearer to the float32 network's than onnxruntime's.
 
@@ -256,6 +270,12 @@ It copies 6.6 million words of 32 bits, at most one a cycle, in 6382 runs. What 
 | the first version | 22,026,177 |
 | a layer whose weights all fit into the module at once goes strip by strip of its input through all its kernels, so the input is copied once and not for each part of the kernels; the firmware writes only the registers that change from a run to the next, from a list it makes once | 20,735,971 |
 | the copies go on while the module computes, as above | 16,752,256 |
+| the SDRAM's clock for 63 MHz, a cycle more for each read | 16,769,523 |
+| 8 depthwise kernels a step | 14,535,067 |
+| 4 bits for the 9 layers of 1x1 with 60,000 weights or more | 12,917,293 |
+| 4 bits for all 35 layers of 1x1 and the last | 10,144,226 |
+
+At 63 MHz the last three are 231, 205 and 161 ms.
 
 The test images are 2825 of Imagenette's, ten easy classes of ImageNet, so this is no accuracy on ImageNet:
 
@@ -263,9 +283,28 @@ The test images are 2825 of Imagenette's, ten easy classes of ImageNet, so this 
 | --- | --- |
 | int8, onnxruntime | 78.76 % |
 | int8, the module's integers on the host | 78.65 % |
+| 4 bits for 60,000 weights or more, onnxruntime | 79.36 % |
+| the same, the module's integers | 79.08 % |
+| 4 bits for all of 1x1, onnxruntime | 77.13 % |
+| the same, the module's integers | 77.35 % |
 
 onnxsim's calibration by the mean square error did best on 1000 other images: 776 right, 778 in float32, 765 with the zoo's own int8 file. Its
 ranges by minimum and maximum gave 749. Its equalization of weights across layers leaves depthwise layers and Relu6 out, so it does nothing here.
+
+Weights of 4 bits (`quantize.py`'s `int4`; onnxsim's quantizer has 8 bits only, and its methods of rounding are not for convolutions) for all layers
+of 1x1 lose 1.3 points: 154 images are wrong that were right, and 114 the other way round. Those with few weights are what it costs, and they are
+at the front, where the images are large and most of the time goes. For the 9 large layers alone no loss can be seen. On the 1000 other images,
+all layers of 1x1 with 4 bits:
+
+| Rounding | Right of 1000 |
+| --- | --- |
+| to nearest, the scale with the least square error of the weights | 495 |
+| the bias makes up for the mean of the change | 702 |
+| GPTQ: the weights that are still to be rounded make up for the error of those before, by how the inputs go together | 763 |
+| the scale with the least error of the output | 767 |
+| (8 bits, onnxsim) | 776 |
+
+onnxruntime's optimizations change how some layers round, for int8 by 19 of the 2825 images. The table of the 2825 is without them, that of the 1000 with.
 
 ## Not covered
 
