@@ -43,16 +43,16 @@ member is `T[1]` (`[]` and `[0]` already had no bound).
 ## The dispatch of an interpreter loop (2026-12-24)
 
 Lua's `luaV_execute` (82 handlers) was up to ten times slower than gcc's. Lua 5.4.9 on x86-64 Linux at `-O2`, before this
-work, after it, and gcc 13 (three short scripts; instructions from callgrind, for smaller ones):
+work, after its first and its second part, and gcc 13 (three short scripts; instructions from callgrind, for smaller ones):
 
-| | before | after | gcc |
-|---|---|---|---|
-| `fib` | 0.25 s | 0.076 s | 0.060 s |
-| a loop of float arithmetic | 1.33 s | 0.223 s | 0.138 s |
-| a loop over a table | 0.41 s | 0.139 s | 0.091 s |
-| `fib(18)`, whole process | | 4.44 M | 2.77 M |
-| a float loop, whole process | | 55.5 M | 34.9 M |
-| text (`size`) | | 355,787 B | 261,125 B |
+| | before | first part | second part | gcc |
+|---|---|---|---|---|
+| `fib` | 0.25 s | 0.076 s | 0.068 s | 0.059 s |
+| a loop of float arithmetic | 1.33 s | 0.223 s | 0.194 s | 0.138 s |
+| a loop over a table | 0.41 s | 0.139 s | 0.121 s | 0.092 s |
+| `fib(18)`, whole process | | 4.44 M | 3.69 M | 2.77 M |
+| a float loop, whole process | | 55.5 M | 47.3 M | 34.9 M |
+| text (`size`) | | 355,787 B | 258,948 B | 261,125 B |
 
 What closed most of the gap:
 
@@ -65,8 +65,18 @@ What closed most of the gap:
   call saves for what lives across it, and its moves are better made on the way to the call.
 - Volatile loads (Lua's `trap`) are loads, not calls.
 
-What is left against gcc: the table's range test (gcc jumps to the label's address, which it does not check), the
-trapping null checks, and values that stay in memory because the dispatch block fills the registers.
+The second part is mostly about size, which had been 36% over gcc's:
+
+- The switch is on the index of the table, not on a number loaded from it (`direct_dispatch`, docs/notes/pathb-ssa.md).
+- Null checks that the access behind them decides are the processor's (docs/notes/pathb-ssa-qbe.md): 25 KB.
+- C functions are inlined up to 1.2 times the module's size (`--max-plain-growth`, docs/notes/pathb-ir-passes.md): 38 KB.
+- Jump tables of 32-bit distances, shifts for signed divisions by powers of two and for pointer differences, compares and bit
+  tests of a field in memory, and no extension of a value whose upper half is known to be zero (scripts/qbe-amd64.patch).
+- In a loop, the side of a branch that makes a call counts as unlikely: it is placed at the end of the function, and counts
+  less when registers are given out.
+
+What is left against gcc: the table's range test (gcc jumps to the label's address, which it does not check), and values
+that are stored when they are made, for a call on an unlikely way.
 
 A copy of the dispatch in each handler, which gcc makes, was measured and left out: see
 docs/notes/pathb-rejected-optimizations.md.

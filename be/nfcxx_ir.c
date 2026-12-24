@@ -9341,6 +9341,8 @@ static void ir_decl_fresh(a_statement_ptr s)
     if (entry->entity.kind != iek_variable) continue;
     var = (a_variable_ptr)entry->entity.ptr;
     if (var_has_static_or_thread_storage_duration(var) || var->storage_class == sc_extern || var->is_vla) continue;
+    /* the two pointers of a user-declared reduction's expression, which are set before it (nfcxx_omp.h) */
+    if (var->source_corresp.name != NULL && strncmp(var->source_corresp.name, "__nfcxx_omp_", 12) == 0) continue;
     if (ir_is_ref_type(var->type) || ir_is_volatile(var->type) || ir_is_aggregate(var->type) ||
         skip_typerefs(var->type)->kind == tk_array) continue;
     get_variable_initializer(var, ir_cur_scope, &kind, &ini);

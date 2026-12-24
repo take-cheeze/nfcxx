@@ -844,6 +844,7 @@ class Converter
     @stacks = @var_types.map { |t| [zero_of(t)] }
     rename(0)
     simplify
+    direct_dispatch
     verify
     self
   end
@@ -1651,6 +1652,90 @@ class Converter
   # own check does (P = Q + i). A pointer plus a constant other than 0 is not null either: were the pointer null, the
   # sum would not be, so that check cannot fail and the one that can is on the pointer itself.
   # A phi is not null when no value that reaches it is.
+  # The dispatch of an interpreter with a table of label addresses, `goto *table[op]`: a label's address is its number
+  # (docs/notes/pathb-computed-goto.md), so this is a load of the number and a switch on it. When every way to the switch loads
+  # from the same constant table, the switch is on the index: one jump table, not two.
+  def direct_dispatch
+    return if LABEL_TABLES.empty?
+
+    lets = nil
+    @out.each_value do |blk|
+      t = blk[:term]
+      next unless head(t) == "switch" && t[1].is_a?(String) && t[2].size >= 5
+
+      if lets.nil?
+        lets = {}
+        @out.each_value { |b| b[:instrs].each { |i| lets[i[1]] = i if head(i) == "let" } }
+      end
+      v = t[1]
+      v = lets[v][3][2] if lets.key?(v) && head(lets[v][3]) == "iconv" && lets[v][2] == "unsigned_int"
+      ph = blk[:phis].find { |x| x.name == v }
+      next if ph && (uses_of(v) != 1 || uses_of(t[1]) != 1)
+
+      table = nil
+      type = nil
+      inc = {}
+      (ph ? ph.inc : { 0 => v }).each do |p, x|
+        name, index, itype = table_load(x, lets)
+        break if name.nil? || (table && (table != name || type != itype))
+
+        table = name
+        type = itype
+        inc[p] = index
+      end
+      next if inc.size != (ph ? ph.inc.size : 1) || !INDEX_TYPES.key?(type)
+
+      targets = {}
+      t[2].each { |id, b| targets[id] = b }
+      cases = []
+      LABEL_TABLES[table].each { |at, id| cases << [at, targets[id]] if targets.key?(id) }
+      # (a label that the table does not have keeps the switch as it is: its block would have no way in)
+      next unless t[2].all? { |_, b| cases.any? { |_, c| c == b } }
+
+      if ph
+        ph.inc = inc
+        ph.type = type
+        blk[:instrs] = blk[:instrs].reject { |i| i.equal?(lets[t[1]]) }
+      end
+      r = fresh
+      blk[:instrs] << (lets[r] = ["let", r, "unsigned_int", ["iconv", "unsigned_int", ph ? v : inc[0]]])
+      blk[:term] = ["switch", r, cases, t[3]]
+    end
+  end
+  INDEX_TYPES = %w[int unsigned_int short unsigned_short char signed_char unsigned_char].to_h { |t| [t, true] }
+
+  # The number of places that read register r.
+  def uses_of(r)
+    n = 0
+    @out.each_value do |blk|
+      list = []
+      blk[:instrs].each { |i| atoms(head(i) == "let" ? i[3] : i, list) }
+      atoms(blk[:term], list)
+      blk[:phis].each { |ph| ph.inc.each_value { |v| atoms(v, list) } }
+      n += list.count { |x| x == r }
+    end
+    n
+  end
+
+  # v as a load of an element of a table of labels: [the table, the index, the index's type], or nil.
+  def table_load(v, lets)
+    rv = nil
+    while v.is_a?(String) && (i = lets[v])
+      rv = i[3]
+      break unless %w[bitcast p2i].include?(head(rv))
+
+      v = rv[2]
+    end
+    return nil unless head(rv) == "load" && rv[2].is_a?(String) && (i = lets[rv[2]]) && head(i[3]) == "index"
+
+    index = i[3][2]
+    base = i[3][1]
+    base = lets[base][3][2] while base.is_a?(String) && lets[base] && head(lets[base][3]) == "bitcast"
+    return nil unless base.is_a?(Ref) && base.sigil == "@" && LABEL_SIZES[base.raw] == int_lit(i[3][3]) && index.is_a?(String) && lets[index]
+
+    [base.raw, index, lets[index][2]]
+  end
+
   def checked_pointers
     checks = {}    # register => the blocks that check it
     lets = {}
@@ -1661,6 +1746,7 @@ class Converter
       blk[:instrs].each do |i|
         if head(i) == "nonnull" then (checks[i[1]] ||= []) << b if i[1].is_a?(String)
         elsif head(i) == "let" && ADDR_STEP.key?(head(i[3])) then lets[i[1]] = i[3]
+        elsif head(i) == "let" && head(i[3]) == "wneg" && nonzero_const?(i[3][2]) then lets[i[1]] = i[3]   # p - 1
         end
       end
     end
@@ -1695,6 +1781,8 @@ class Converter
 
   ADDR_STEP = { "offset" => true, "index" => true, "bitcast" => true }.freeze
 
+  def nonzero_const?(x) = head(x) == "const" && int_literal?(x[2].to_s) && !int_lit(x[2]).zero?
+
   # Whether v is not null in block b: at its end, or with seen, after the checks of b in seen.
   def nonnull_at?(v, b, depth, seen = nil)
     return v.is_a?(Ref) && v.sigil == "$" unless v.is_a?(String)
@@ -1711,8 +1799,9 @@ class Converter
       return true if int_literal?(rv[2].to_s) && !int_lit(rv[2]).zero?
 
       nonnull_at?(rv[1], b, depth + 1, seen)
-    when "index"
-      return true if head(rv[2]) == "const" && int_literal?(rv[2][2].to_s) && !int_lit(rv[2][2]).zero?
+    when "index"   # (an element of no size, GNU C's empty struct, stays where P is)
+      return true if !int_lit(rv[3]).zero? && nonzero_const?(rv[2])
+      return true if !int_lit(rv[3]).zero? && rv[2].is_a?(String) && head(@nn_lets[rv[2]]) == "wneg"
 
       nonnull_at?(rv[1], b, depth + 1, seen)
     when "bitcast" then nonnull_at?(rv[2], b, depth + 1, seen)
@@ -1965,6 +2054,31 @@ def literal(v, type)
   end
 end
 
+# The constant arrays of label addresses (or of null pointers) of the module, `static const void *const t[] = { &&a, ... }`: the
+# name => { the index of an element => the label's number } (Converter#direct_dispatch), and the size of an element.
+LABEL_TABLES = {}
+LABEL_SIZES = {}
+def label_table(g)
+  t = g[2]
+  return unless head(t) == "array" && head(t[2]) == "const" && head(t[2][1]) == "ptr" && g.any? { |x| head(x) == "static" }
+  return if g.any? { |x| head(x) == "thread" } || !(init = g.find { |x| head(x) == "init" })
+
+  size = int_lit(g[3]) / int_lit(t[1])
+  return if size.zero?
+
+  ids = {}
+  init[1..].each do |x|
+    return nil unless head(x) == "scalar" && head(x[3]) == "const" && int_literal?(x[3][2].to_s) && (int_lit(x[1]) % size).zero?
+
+    ids[int_lit(x[1]) / size] = int_lit(x[3][2])
+  end
+  return if ids.empty?
+
+  LABEL_TABLES[g[1].raw] = ids
+  LABEL_SIZES[g[1].raw] = size
+  nil
+end
+
 def install_module(forms)
   FUNCTION_FORMS.clear
   FUNCTION_BLOCKS.clear
@@ -1972,7 +2086,9 @@ def install_module(forms)
   GLOBAL_TABLE.addr.clear
   GLOBAL_TABLE.init.clear
   GLOBAL_TABLE.unsupported.clear
+  LABEL_TABLES.clear
   gs = forms.select { |g| head(g) == "global" }
+  gs.each { |g| label_table(g) }
   top = 1 << 32
   gs.each do |g|
     size = int_lit(g[3])

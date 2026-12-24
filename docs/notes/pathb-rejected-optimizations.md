@@ -80,3 +80,18 @@ not stable across IR changes, so re-measure before relying on one.
   float loop 0.233 s against 0.223 s, the table loop 0.149 s against 0.139 s, `fib` the same; `lvm.o` 3.0 KB (8%) larger.
 - Rejected: the processor measured predicts the shared jump as well by its history, and the code is larger.
 - What would change the answer: a target whose predictor knows an indirect jump by its address alone.
+
+## Splitting the values that live across an unlikely call in a loop
+
+- Measured: each value that a loop makes and that lives across the call of an unlikely block became a copy there, so that the
+  allocator stores the copy in that block and not the value each time it is made. Lua 5.4 on x86-64: the float loop 0.185 s against
+  0.194 s, the table loop 0.131 s against 0.121 s, `fib` 0.066 s against 0.068 s; text 4.7 KB (2%) larger. Only for values from
+  phis, only for others, and only in large functions: each lost on the table loop as well.
+- Rejected: what one loop gains another loses, and the code is larger.
+- What would change the answer: an allocator that chooses the place of a store by the frequency of the blocks.
+
+## The register of a tested value for the constant 0 of a phi
+
+- Measured: `if (t) t = f();` in a loop passes 0 around the call, and the register of `t` holds that 0 already; using it saves
+  the `xor`. Lua 5.4: 0.3 to 2% fewer instructions, and the float loop 0.201 s against 0.195 s, the others the same.
+- Rejected: `xor r, r` costs the processor nothing and ends the dependency on the value tested.

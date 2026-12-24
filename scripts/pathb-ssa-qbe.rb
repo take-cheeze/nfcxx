@@ -3217,12 +3217,24 @@ end
       b = op(rv[2])
       d = fresh
       @lines << "  #{d} =#{Qbe.kp} sub #{a}, #{b}"
-      if Qbe.ptr32 && n == 1
-        @lines << "  #{dst} =#{Qbe.kp} copy #{d}"   # no division of a byte count (the image of the real-mode code is size limited)
-      elsif Qbe.ptr32 && n > 0 && (n & (n - 1)).zero?
-        shift = 0
-        shift += 1 while (1 << shift) < n
-        @lines << "  #{dst} =#{Qbe.kp} sar #{d}, #{shift}"   # the difference of two pointers into one object is a multiple of n
+      # The difference of two pointers into one object is a multiple of n: a shift, and a product with the inverse of n's odd part.
+      shift = 0
+      shift += 1 while n > 0 && (n >> shift).even?
+      odd = n >> shift
+      if n == 1
+        @lines << "  #{dst} =#{Qbe.kp} copy #{d}"
+      elsif n > 0 && odd == 1
+        @lines << "  #{dst} =#{Qbe.kp} sar #{d}, #{shift}"
+      elsif n > 0 && !Qbe.ptr32
+        if shift > 0
+          e = fresh
+          @lines << "  #{e} =l sar #{d}, #{shift}"
+          d = e
+        end
+        inv = odd   # Newton's iteration: each step doubles the correct low bits (3 to begin with)
+        5.times { inv = (inv * (2 - odd * inv)) & 0xffff_ffff_ffff_ffff }
+        inv -= 1 << 64 if inv >= 1 << 63
+        @lines << "  #{dst} =l mul #{d}, #{inv}"
       else
         @lines << "  #{dst} =#{Qbe.kp} div #{d}, #{n}"
       end

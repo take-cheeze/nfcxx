@@ -48,6 +48,9 @@ listing the slots that were removed. Slots that stay in memory keep their `(slot
 - **Null checks that cannot fail go** (`checked_pointers`): of a pointer that a dominating check covers, of an address made
   from such a pointer, of a pointer plus a constant other than 0 (a null pointer plus 16 is not null: the check that can
   fail is on the pointer), and of a phi that only such values reach. The check of an unchecked pointer plus an index stays.
+- **`goto *table[op]` switches on `op`** (`direct_dispatch`): where every way to the switch loads the label's number from the
+  same constant table, the switch has the table's indexes for cases, and the load goes. Not where the ways use different
+  tables, the table can change, or the switch has a label that the table does not.
 - **Structured interpretation is partial.** `--run` interprets integer, float and scalar pointer code (objects at addresses; `offset`, `index`, `addr`, `bounds`, `nonnull`); `goto`, calls, by-value aggregates and `static`/`weak` report
   `structured=unsupported`. A `case` or `default` marker is interpreted only at block level in the switch body (inside
   nested `block`s); a marker inside an `if` or a loop reports `structured=unsupported`, while the SSA form converts it.

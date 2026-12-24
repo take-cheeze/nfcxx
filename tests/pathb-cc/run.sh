@@ -78,13 +78,21 @@ if [ ${#oracle_default[@]} != 0 ]; then
   else pass=$((pass + 1)); echo "pass --vectorize is the default, and --no-vectorize turns it off"; fi
 fi
 # the checks of a function that fail the same way share one call of the trap helper, with -g too
+# (--no-null-faults: the checks stay, though the stores behind them would fault)
 printf '%s\n' 'struct P { int a, b; };' 'int f(P* p, P* q, P* r) { p->a = 1; q->b = 2; r->a = 3; return 0; }' > "$work/shared.cpp"
 for flag in "" " -g"; do
   want=1; mkdir -p "$work/keep${flag# }"
   # shellcheck disable=SC2086
-  "${RUBY:-ruby}" "$repo/scripts/pathb-cc.rb" $flag --keep="$work/keep${flag# }" "$work/shared.cpp" -o "$work/shared.o" >/dev/null 2>&1
+  "${RUBY:-ruby}" "$repo/scripts/pathb-cc.rb" $flag --no-null-faults --keep="$work/keep${flag# }" "$work/shared.cpp" -o "$work/shared.o" >/dev/null 2>&1
   got=$(grep -cE '^[[:space:]](callq?|bl)[[:space:]]+_?pathb_check' "$work/keep${flag# }/shared.s")
   if [ "$got" = "$want" ]; then pass=$((pass + 1)); echo "pass shared checks$flag"; else fail=$((fail + 1)); echo "FAIL shared checks$flag: $got calls, not $want"; fi
 done
+# without --no-null-faults the stores of f fault by themselves on x86-64 Linux, and no check is left
+if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
+  mkdir -p "$work/keepn"
+  "${RUBY:-ruby}" "$repo/scripts/pathb-cc.rb" --keep="$work/keepn" "$work/shared.cpp" -o "$work/shared.o" >/dev/null 2>&1
+  if [ -s "$work/keepn/shared.s" ] && ! grep -qE '^[[:space:]]callq?[[:space:]]+pathb_check' "$work/keepn/shared.s"; then pass=$((pass + 1)); echo "pass null checks left to the processor"
+  else fail=$((fail + 1)); echo "FAIL null checks left to the processor: a check is left, or no assembly"; fi
+fi
 echo "passed $pass, failed $fail"
 [ "$fail" = 0 ]

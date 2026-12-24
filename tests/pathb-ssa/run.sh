@@ -41,6 +41,12 @@ f=tests/pathb-ssa/cases/null_checks.ir
 got=$(pathb_ssa "$f" | awk '/ssa-function/ {n = $2} /\(nonnull/ {c[n]++} END {print c["\"kept\""], c["\"dropped\""]}')
 if [ "$got" = "4 1" ]; then echo "ok   null_checks: 4 needed ones kept, 1 of 3 left where a check covers the others"
 else echo "FAIL null_checks: kept and dropped have $got checks, want 4 1"; fail=1; fi
+# `goto *table[op]` from one constant table is a switch on the index (from 0) in main; "kept" has a constant index and a label
+# that its table does not have, and keeps the switches on the labels' numbers (from 1).
+f=tests/pathb-ssa/cases/dispatch_table.ir
+got=$(pathb_ssa "$f" | awk '/ssa-function/ {n = $2} /\(switch/ {c[n " " $4]++} END {print c["\"kept\" 1"], c["\"main\" 0"], length(c)}')
+if [ "$got" = "2 5 2" ]; then echo "ok   dispatch_table: 5 switches on the index, 2 on the labels' numbers"
+else echo "FAIL dispatch_table: got $got, want 2 5 2"; fail=1; fi
 for f in tests/pathb-ssa/cases/*.ir; do
   a=${f%.ir}.args
   [ -f "$a" ] || continue
