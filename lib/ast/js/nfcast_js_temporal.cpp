@@ -1,4 +1,4 @@
-// nfcast-js: Temporal (docs/notes/nfcast-js.md), with the ISO 8601 calendar. It is JavaScript like the prelude, but
+// nfcast-js: Temporal (docs/notes/nfcast-js.md). It is JavaScript like the prelude, but
 // compiled only once a program mentions it (see want_temporal), since few do and it is a large part of the built-ins.
 #include <chrono>
 
@@ -221,7 +221,7 @@ const char kTemporal[] = R"JS((function (def, G) {
     return { h: floor(s / 3600), mi: floor(s / 60) % 60, s: s % 60, ms: floor(r / 1000000), us: floor(r / 1000) % 1000, ns: r % 1000 };
   }
   var MIDNIGHT = { h: 0, mi: 0, s: 0, ms: 0, us: 0, ns: 0 };
-  function join(d, t) { return { y: d.y, m: d.m, d: d.d, h: t.h, mi: t.mi, s: t.s, ms: t.ms, us: t.us, ns: t.ns }; }
+  function join(d, t) { return { y: d.y, m: d.m, d: d.d, h: t.h, mi: t.mi, s: t.s, ms: t.ms, us: t.us, ns: t.ns, cal: d.cal }; }
   function utc(dt) { return BigInt(daysOf(dt)) * DAY + timeNs(dt); }
   function fromUtc(n) { var q = fdiv(n, DAY); return join(fromDays(Number(q)), fromNs(n - q * DAY)); }
   function cmpDT(a, b) { return cmpDate(a, b) || sgn(timeNs(a) - timeNs(b)); }
@@ -253,7 +253,17 @@ const char kTemporal[] = R"JS((function (def, G) {
   function balanceMonth(y, m) { y += floor((m - 1) / 12); m = (m - 1) % 12; return { y: y, m: (m < 0 ? m + 12 : m) + 1 }; }
   // [the time, the days it went past]
   function addTime(t, n) { n = timeNs(t) + n; var q = fdiv(n, DAY); return [fromNs(n - q * DAY), Number(q)]; }
+  // A date (or date-time) may say its calendar in `cal`: what adds to it or counts from it goes by that one.
+  var ISO = 'iso8601', CAL;
+  function cals() { return CAL || (CAL = G.loadCalendars()(epochDays, fromDays, leap)); }
+  function isISO(d) { return d.cal === undefined || d.cal === ISO; }
+  function calOf(d) { return cals().of[d.cal]; }
+  function view(d) { return d.view || (d.view = cals().view(calOf(d), daysOf(d))); }  // { y, m, d, code, day } in its calendar
   function dateAdd(d, dd, overflow) {
+    if (!isISO(d) && (dd.years || dd.months)) {
+      if (abs(dd.years) > 600000 || abs(dd.months) > 8000000) bad('The date is out of range');
+      return checkDate(addDays(fromDays(cals().add(calOf(d), view(d), dd.years, dd.months, overflow)), dd.days + 7 * dd.weeks));
+    }
     var ym = balanceMonth(d.y + dd.years, d.m + dd.months);
     if (abs(ym.y) > 300000) bad('The date is out of range');
     return checkDate(addDays(regulate(ym.y, ym.m, d.d, overflow), dd.days + 7 * dd.weeks));
@@ -264,6 +274,10 @@ const char kTemporal[] = R"JS((function (def, G) {
   function dateUntil(a, b, largest) {
     var sign = -cmpDate(a, b), years = 0, months = 0, weeks = 0, days;
     if (sign === 0) return ZERO;
+    if (!isISO(a) && (largest === 'year' || largest === 'month')) {
+      var r = cals().until(calOf(a), view(a), view({ y: b.y, m: b.m, d: b.d, cal: a.cal }), largest);
+      return dates(r[0], r[1], 0, r[2]);
+    }
     // whether N months on from a is past b (the day is not brought into the month)
     function past(n) { var ym = balanceMonth(a.y, a.m + n); return sign * (sgn(ym.y - b.y) || sgn(ym.m - b.m) || sgn(a.d - b.d)) > 0; }
     if (largest === 'year' || largest === 'month') {
@@ -389,10 +403,14 @@ const char kTemporal[] = R"JS((function (def, G) {
   function calendar(s) {
     var c = '';
     for (var i = 0; i < s.length; i++) { var u = s[i]; c += u >= 'A' && u <= 'Z' ? lower(u) : u; }
-    if (c !== 'iso8601') bad('Unknown calendar ' + s);
+    if (c !== ISO && (c = cals().id(c)) === undefined) bad('Unknown calendar ' + s);
     return c;
   }
-  function calOf(parsed) { return parsed.cal === undefined ? 'iso8601' : calendar(parsed.cal); }
+  function calIn(parsed) {
+    var c = parsed.cal === undefined ? ISO : calendar(parsed.cal);
+    if (parsed.short && c !== ISO) bad('Only a whole date can be in the calendar ' + c);
+    return c;
+  }
   function calendarArg(c) {
     if (c === undefined) return 'iso8601';
     if (typeof c !== 'string') throw new TypeError('A calendar is a string');
@@ -402,7 +420,7 @@ const char kTemporal[] = R"JS((function (def, G) {
     if (isObj(c)) { var s = getD(c) || getDT(c) || getZ(c) || getYM(c) || getMD(c); if (s) return s.cal; }
     if (typeof c !== 'string') throw new TypeError('A calendar is a string');
     var r = parseDT(c) || parseTime(c) || parseYM(c) || parseMD(c);
-    return r ? calOf(r) : calendar(c);
+    return r ? (r.cal === undefined ? ISO : calendar(r.cal)) : calendar(c);
   }
   function calendarOf(o) {
     var s = getD(o) || getDT(o) || getZ(o) || getYM(o) || getMD(o);
@@ -432,12 +450,11 @@ const char kTemporal[] = R"JS((function (def, G) {
   function fixed(tz) { return tz === 'UTC' ? 0n : tz[0] === '+' || tz[0] === '-' ? parseOffset(tz) : undefined; }
   function offsetAt(tz, ns) { var f = fixed(tz); return f !== undefined ? f : BigInt(G.tzOffset(tz, Number(fdiv(ns, SEC)))) * SEC; }
   function sameZone(a, b) { return a === b || (a[0] !== '+' && a[0] !== '-' && b[0] !== '+' && b[0] !== '-' && G.tzPrimary(a) === G.tzPrimary(b)); }
-  function localAt(tz, ns) { return fromUtc(ns + offsetAt(tz, ns)); }
+  function localAt(tz, ns, cal) { return withCal(fromUtc(ns + offsetAt(tz, ns)), cal); }
   // The instants at which the clocks of TZ show DT: none, one or two, in order.
   function possible(tz, dt) {
     var u = utc(dt), f = fixed(tz), r = [];
     if (f !== undefined) { checkDays(fromUtc(u - f)); return [checkNs(u - f)]; }
-    checkDays(dt);
     var a = offsetAt(tz, u - DAY), b = offsetAt(tz, u + DAY);
     if (offsetAt(tz, u - a) === a) r[r.length] = checkNs(u - a);
     if (b !== a && offsetAt(tz, u - b) === b) r[r.length] = checkNs(u - b);
@@ -484,7 +501,7 @@ const char kTemporal[] = R"JS((function (def, G) {
     return v;
   }
   function offsetField(v) { v = toStr(v); if (parseOffset(v) === undefined) bad('Invalid offset ' + v); return v; }
-  var CONVERT = { __proto__: null, year: toInt, month: toPos, day: toPos, monthCode: code, offset: offsetField, timeZone: toZone, hour: toInt, minute: toInt, second: toInt, millisecond: toInt, microsecond: toInt, nanosecond: toInt };
+  var CONVERT = { __proto__: null, year: toInt, month: toPos, day: toPos, monthCode: code, offset: offsetField, timeZone: toZone, hour: toInt, minute: toInt, second: toInt, millisecond: toInt, microsecond: toInt, nanosecond: toInt, era: function (v) { return `${v}`; }, eraYear: toInt };
   // The fields NAMES (in alphabetical order) of O. PARTIAL: at least one must be there; else the time's default to 0.
   function read(o, names, partial, required) {
     var r = {}, any = false;
@@ -500,6 +517,29 @@ const char kTemporal[] = R"JS((function (def, G) {
   var F_DATE = ['day', 'month', 'monthCode', 'year'], F_DT = ['day', 'hour', 'microsecond', 'millisecond', 'minute', 'month', 'monthCode', 'nanosecond', 'second', 'year'], F_YM = ['month', 'monthCode', 'year'],
       F_Z = ['day', 'hour', 'microsecond', 'millisecond', 'minute', 'month', 'monthCode', 'nanosecond', 'offset', 'second', 'timeZone', 'year'],
       F_ZWITH = ['day', 'hour', 'microsecond', 'millisecond', 'minute', 'month', 'monthCode', 'nanosecond', 'offset', 'second', 'year'];
+  // NAMES with `era` and `eraYear`, for a calendar that has eras.
+  function fieldsOf(names, cal) {
+    if (cal === ISO || names[names.length - 1] !== 'year' || !cals().of[cal].eras) return names;
+    var r = names[0] === 'day' ? ['day', 'era', 'eraYear'] : ['era', 'eraYear'];
+    for (var i = r.length - 2; i < names.length; i++) r[r.length] = names[i];
+    return r;
+  }
+  // The day of the fields F in CAL. MD: a month and day, for which the year may be missing (then undefined).
+  function dayFrom(f, overflow, cal, day, md) {
+    var C = cals().of[cal], era = C.eras && f.era !== undefined, y = f.year;
+    if (C.eras && (f.era === undefined) !== (f.eraYear === undefined)) throw new TypeError('era and eraYear go together');
+    if (y === undefined && !era && !(md && f.month === undefined)) throw new TypeError('The property year is required');
+    if (day === undefined) throw new TypeError('The property day is required');
+    if (f.month === undefined && f.monthCode === undefined) throw new TypeError('month or monthCode is required');
+    if (era) {
+      var n = cals().yearOf(C, f.era, f.eraYear);
+      if (y !== undefined && y !== n) bad('year and eraYear disagree');
+      y = n;
+    }
+    return y === undefined ? undefined : cals().day(C, y, f.month, f.monthCode, day, overflow);
+  }
+  function monthStart(d) { return isISO(d) ? { y: d.y, m: d.m, d: 1, cal: d.cal } : withCal(fromDays(daysOf(d) - view(d).d + 1), d.cal); }
+  function withCal(d, cal) { d.cal = cal; return d; }
   function monthOf(f) {
     if (f.monthCode === undefined) { if (f.month === undefined) throw new TypeError('month or monthCode is required'); return f.month; }
     var c = f.monthCode, m = +(c[1] + c[2]);
@@ -508,31 +548,41 @@ const char kTemporal[] = R"JS((function (def, G) {
     return m;
   }
   function need(f, k) { if (f[k] === undefined) throw new TypeError('The property ' + k + ' is required'); }
-  function dateFrom(f, overflow) {
+  function dateFrom(f, overflow, cal) {
+    if (cal !== ISO) return checkDate(fromDays(dayFrom(f, overflow, cal, f.day)));
     need(f, 'year'), need(f, 'day');
     var d = regulate(f.year, monthOf(f), f.day, overflow);
     return checkDate(d);
   }
-  function ymFrom(f, overflow) {
-    need(f, 'year');
-    var d = regulate(f.year, monthOf(f), 1, overflow);
+  function ymFrom(f, overflow, cal) {
+    if (cal === ISO) need(f, 'year');
+    var d = cal === ISO ? regulate(f.year, monthOf(f), 1, overflow) : fromDays(dayFrom(f, overflow, cal, 1));
     if (!validYM(d)) bad('The month is out of range');
     return d;
   }
-  function mdFrom(f, overflow) {
+  function mdFrom(f, overflow, cal) {
+    if (cal !== ISO) {
+      var n = dayFrom(f, overflow, cal, f.day, true);
+      if (n === undefined) return fromDays(cals().reference(cals().of[cal], f.monthCode, f.day, overflow));
+      return mdOf(withCal(checkDate(fromDays(n)), cal), overflow);
+    }
     need(f, 'day');
     var d = regulate(f.year === undefined ? 1972 : f.year, monthOf(f), f.day, overflow);
     return { y: 1972, m: d.m, d: d.d };
   }
+  function mdOf(d, overflow) { return isISO(d) ? { y: 1972, m: d.m, d: d.d } : fromDays(cals().reference(calOf(d), view(d).code, view(d).d, overflow || 'constrain')); }
   function timeFrom(f, overflow) { return regulateTime(f.hour, f.minute, f.second, f.millisecond, f.microsecond, f.nanosecond, overflow); }
   function merge(base, over) {
     var r = {}, k;
-    for (k in base) if (!((k === 'month' || k === 'monthCode') && (over.month !== undefined || over.monthCode !== undefined))) r[k] = base[k];
+    for (k in base) if (!((k === 'month' || k === 'monthCode') && (over.month !== undefined || over.monthCode !== undefined)) && !(k === 'year' && (over.era !== undefined || over.eraYear !== undefined))) r[k] = base[k];
     for (k in over) r[k] = over[k];
     return r;
   }
   function monthCodeOf(m) { return 'M' + pad(m, 2); }
-  function dateFields(d) { return { year: d.y, monthCode: monthCodeOf(d.m), day: d.d }; }
+  function dateFields(d) {
+    if (!isISO(d)) { var c = view(d); return { year: c.y, monthCode: c.code, day: c.d }; }
+    return { year: d.y, monthCode: monthCodeOf(d.m), day: d.d };
+  }
   function timeFields(r, t) { r.hour = t.h, r.minute = t.mi, r.second = t.s, r.millisecond = t.ms, r.microsecond = t.us, r.nanosecond = t.ns; return r; }
   // What `with` takes: an object that is none of Temporal's and names no calendar or time zone.
   function likeArg(o) {
@@ -549,11 +599,11 @@ const char kTemporal[] = R"JS((function (def, G) {
       var s = getD(x) || getDT(x), z;
       if (!s && (z = getZ(x))) s = z.local;
       if (s) { overflowOf(options(opts)); return new PlainDate(s.y, s.m, s.d, z ? z.cal : s.cal); }
-      var cal = calendarOf(x), f = read(x, F_DATE), d = dateFrom(f, overflowOf(options(opts)));
+      var cal = calendarOf(x), f = read(x, fieldsOf(F_DATE, cal)), d = dateFrom(f, overflowOf(options(opts)), cal);
       return new PlainDate(d.y, d.m, d.d, cal);
     }
     if (typeof x !== 'string') throw new TypeError('A date is an object or a string');
-    var r = parsePlain(x, 'date'), c = calOf(r);
+    var r = parsePlain(x, 'date'), c = calIn(r);
     overflowOf(options(opts));
     return new PlainDate(r.y, r.m, r.d, c);
   }
@@ -578,11 +628,11 @@ const char kTemporal[] = R"JS((function (def, G) {
     if (isObj(x)) {
       var s = getDT(x), z = s ? undefined : getZ(x), d = s || z ? undefined : getD(x);
       if (s || z || d) { overflowOf(options(opts)); return s ? makeDT(s, s.cal) : z ? makeDT(z.local, z.cal) : makeDT(join(d, MIDNIGHT), d.cal); }
-      var cal = calendarOf(x), f = read(x, F_DT), o = overflowOf(options(opts)), date = dateFrom(f, o);
+      var cal = calendarOf(x), f = read(x, fieldsOf(F_DT, cal)), o = overflowOf(options(opts)), date = dateFrom(f, o, cal);
       return makeDT(join(date, timeFrom(f, o)), cal);
     }
     if (typeof x !== 'string') throw new TypeError('A date and time are an object or a string');
-    var r = parsePlain(x, 'date and time'), c = calOf(r);
+    var r = parsePlain(x, 'date and time'), c = calIn(r);
     overflowOf(options(opts));
     return makeDT(join(r, r.time || MIDNIGHT), c);
   }
@@ -590,25 +640,29 @@ const char kTemporal[] = R"JS((function (def, G) {
     if (isObj(x)) {
       var s = getYM(x);
       if (s) { overflowOf(options(opts)); return new PlainYearMonth(s.y, s.m, s.cal, s.d); }
-      var cal = calendarOf(x), f = read(x, F_YM), d = ymFrom(f, overflowOf(options(opts)));
+      var cal = calendarOf(x), f = read(x, fieldsOf(F_YM, cal)), d = ymFrom(f, overflowOf(options(opts)), cal);
       return new PlainYearMonth(d.y, d.m, cal, d.d);
     }
     if (typeof x !== 'string') throw new TypeError('A year and month are an object or a string');
-    var r = parseYM(x) || parsePlain(x, 'year and month'), c = calOf(r);
+    var r = parseYM(x) || parsePlain(x, 'year and month'), c = calIn(r);
     overflowOf(options(opts));
-    return new PlainYearMonth(r.y, r.m, c, 1);
+    if (c !== ISO) checkDate(r);
+    r.cal = c, r = monthStart(r);
+    return new PlainYearMonth(r.y, r.m, c, r.d);
   }
   function toMD(x, opts) {
     if (isObj(x)) {
       var s = getMD(x);
       if (s) { overflowOf(options(opts)); return new PlainMonthDay(s.m, s.d, s.cal, s.y); }
-      var cal = calendarOf(x), f = read(x, F_DATE), d = mdFrom(f, overflowOf(options(opts)));
+      var cal = calendarOf(x), f = read(x, fieldsOf(F_DATE, cal)), d = mdFrom(f, overflowOf(options(opts)), cal);
       return new PlainMonthDay(d.m, d.d, cal, d.y);
     }
     if (typeof x !== 'string') throw new TypeError('A month and day are an object or a string');
-    var r = parseMD(x) || parsePlain(x, 'month and day'), c = calOf(r);
+    var r = parseMD(x) || parsePlain(x, 'month and day'), c = calIn(r);
     overflowOf(options(opts));
-    return new PlainMonthDay(r.m, r.d, c, 1972);
+    if (c !== ISO) checkDate(r);
+    r = mdOf(withCal(r, c));
+    return new PlainMonthDay(r.m, r.d, c, r.y);
   }
   function toInstant(x) {
     if (isObj(x)) { var s = getI(x) || getZ(x); if (s) return s.ns; }
@@ -629,12 +683,12 @@ const char kTemporal[] = R"JS((function (def, G) {
         return new ZonedDateTime(s.ns, s.tz, s.cal);
       }
       cal = calendarOf(x);
-      var f = read(x, F_Z, false, 'timeZone');
+      var f = read(x, fieldsOf(F_Z, cal), false, 'timeZone');
       tz = f.timeZone, offset = f.offset;
       if (offset === undefined) behaviour = 'wall';
       o = options(opts), how = option(o, 'disambiguation', DISAMB, 'compatible'), opt = option(o, 'offset', OFFSET, 'reject');
       var over = overflowOf(o);
-      d = dateFrom(f, over), time = timeFrom(f, over);
+      d = dateFrom(f, over, cal), time = timeFrom(f, over);
     } else {
       if (typeof x !== 'string') throw new TypeError('A zoned date and time are an object or a string');
       d = parseDT(x);
@@ -643,7 +697,7 @@ const char kTemporal[] = R"JS((function (def, G) {
       if (d.z) behaviour = 'exact';
       else if (offset === undefined) behaviour = 'wall';
       else minutes = !secondsIn(offset);
-      cal = calOf(d);
+      cal = calIn(d);
       o = options(opts), how = option(o, 'disambiguation', DISAMB, 'compatible'), opt = option(o, 'offset', OFFSET, 'reject'), overflowOf(o);
     }
     return new ZonedDateTime(interpret(d, time, behaviour, behaviour === 'option' ? parseOffset(offset) : 0n, tz, how, opt, minutes), tz, cal);
@@ -657,8 +711,8 @@ const char kTemporal[] = R"JS((function (def, G) {
       if ((s = getZ(x))) return [undefined, s];
       if ((s = getD(x)) || (s = getDT(x))) return [getD(new PlainDate(s.y, s.m, s.d, s.cal))];
       cal = calendarOf(x);
-      var f = read(x, F_Z);
-      d = dateFrom(f, 'constrain'), time = timeFrom(f, 'constrain'), tz = f.timeZone, offset = f.offset;
+      var f = read(x, fieldsOf(F_Z, cal));
+      d = dateFrom(f, 'constrain', cal), time = timeFrom(f, 'constrain'), tz = f.timeZone, offset = f.offset;
       if (offset === undefined) behaviour = 'wall';
     } else {
       if (typeof x !== 'string') throw new TypeError('relativeTo is an object or a string');
@@ -671,7 +725,7 @@ const char kTemporal[] = R"JS((function (def, G) {
         else if (offset === undefined) behaviour = 'wall';
         else minutes = !secondsIn(offset);
       }
-      cal = calOf(d);
+      cal = calIn(d);
     }
     if (tz === undefined) return [getD(new PlainDate(d.y, d.m, d.d, cal))];
     return [undefined, getZ(new ZonedDateTime(interpret(d, time, behaviour, behaviour === 'option' ? parseOffset(offset) : 0n, tz, 'compatible', 'reject', minutes), tz, cal))];
@@ -743,9 +797,9 @@ const char kTemporal[] = R"JS((function (def, G) {
     if (unit !== largest) { t += BigInt(dd.days) * DAY; dd = withDays(dd, 0); }
     return { dd: dd, t: t };
   }
-  function diffZoned(n1, n2, tz, largest) {
+  function diffZoned(n1, n2, tz, largest, cal) {
     if (n1 === n2) return { dd: ZERO, t: 0n };
-    var a = localAt(tz, n1), b = localAt(tz, n2), sign = n2 < n1 ? -1 : 1, days = 0, mid, t;
+    var a = localAt(tz, n1, cal), b = localAt(tz, n2), sign = n2 < n1 ? -1 : 1, days = 0, mid, t;
     if (cmpDate(a, b) === 0) return { dd: ZERO, t: n2 - n1 };
     if (sgn(timeNs(b) - timeNs(a)) === -sign) days++;
     for (var most = sign === 1 ? 2 : 1; days <= most; days++) {
@@ -823,15 +877,15 @@ const char kTemporal[] = R"JS((function (def, G) {
     return s.smallest === 'nanosecond' && s.inc === 1 ? x : roundRelative(x, utc(a), utc(b), a, undefined, s);
   }
   function diffInstants(n1, n2, s) { return { dd: ZERO, t: round(n2 - n1, LEN[s.smallest] * BigInt(s.inc), s.mode) }; }
-  function diffZonedRounded(n1, n2, tz, s) {
+  function diffZonedRounded(n1, n2, tz, s, cal) {
     if (!isDate(s.largest)) return diffInstants(n1, n2, s);
-    var x = diffZoned(n1, n2, tz, s.largest);
-    return s.smallest === 'nanosecond' && s.inc === 1 ? x : roundRelative(x, n1, n2, localAt(tz, n1), tz, s);
+    var x = diffZoned(n1, n2, tz, s.largest, cal);
+    return s.smallest === 'nanosecond' && s.inc === 1 ? x : roundRelative(x, n1, n2, localAt(tz, n1, cal), tz, s);
   }
-  function addZoned(ns, tz, x, overflow) {
+  function addZoned(ns, tz, x, overflow, cal) {
     var d = x.dd;
     if (!d.years && !d.months && !d.weeks && !d.days) return checkNs(ns + x.t);
-    var dt = localAt(tz, ns);
+    var dt = localAt(tz, ns, cal);
     return checkNs(epochOf(tz, checkDT(join(dateAdd(dt, d, overflow), dt)), 'compatible') + x.t);
   }
   function stringOptions(o) { return { digits: digitsOf(o), mode: modeOf(o, 'trunc'), smallest: unitOf(o, 'smallestUnit') }; }
@@ -877,7 +931,7 @@ const char kTemporal[] = R"JS((function (def, G) {
       for (var i = 0; i < 10; i++) if (a[DUR[i]] !== b[DUR[i]]) same = false;
       if (same) return 0;
       var la = largestOf(a), lb = largestOf(b), z = rel[1];
-      if (z && (isDate(la) || isDate(lb))) return sgn(addZoned(z.ns, z.tz, inner(a), 'constrain') - addZoned(z.ns, z.tz, inner(b), 'constrain'));
+      if (z && (isDate(la) || isDate(lb))) return sgn(addZoned(z.ns, z.tz, inner(a), 'constrain', z.cal) - addZoned(z.ns, z.tz, inner(b), 'constrain', z.cal));
       var days = function (d) {
         if (!isCal(la) && !isCal(lb)) return d.days;
         if (!rel[0]) bad('relativeTo is needed to compare years, months or weeks');
@@ -907,7 +961,7 @@ const char kTemporal[] = R"JS((function (def, G) {
       if (max !== undefined) checkInc(inc, max, false);
       if (inc > 1 && largest !== smallest && isDate(smallest)) bad('Dates are rounded to one unit unless it is the only one');
       if (rel[1]) {
-        var z = rel[1], x = diffZonedRounded(z.ns, addZoned(z.ns, z.tz, inner(v), 'constrain'), z.tz, s);
+        var z = rel[1], x = diffZonedRounded(z.ns, addZoned(z.ns, z.tz, inner(v), 'constrain', z.cal), z.tz, s, z.cal);
         return build(x, isDate(largest) ? 'hour' : largest);
       }
       if (rel[0]) {
@@ -921,9 +975,9 @@ const char kTemporal[] = R"JS((function (def, G) {
       var v = this.#v, o = unitArg(totalOf, 'unit'), rel = relativeTo(o), unit = unitOf(o, 'unit', true);
       within(unit, 0, 9);
       if (rel[1]) {
-        var z = rel[1], to = addZoned(z.ns, z.tz, inner(v), 'constrain');
+        var z = rel[1], to = addZoned(z.ns, z.tz, inner(v), 'constrain', z.cal);
         if (!isDate(unit)) return ratio(to - z.ns, LEN[unit]);
-        return totalRelative(diffZoned(z.ns, to, z.tz, unit), z.ns, to, localAt(z.tz, z.ns), z.tz, unit);
+        return totalRelative(diffZoned(z.ns, to, z.tz, unit, z.cal), z.ns, to, localAt(z.tz, z.ns, z.cal), z.tz, unit);
       }
       if (rel[0]) {
         var i = inner24(v), t = addTime(MIDNIGHT, i.t), a = join(rel[0], MIDNIGHT), b = join(dateAdd(rel[0], withDays(i.dd, t[1]), 'constrain'), t[0]);
@@ -1006,12 +1060,12 @@ const char kTemporal[] = R"JS((function (def, G) {
     }
     static from(item, options_ = undefined) { return toDate(item, options_); }
     static compare(one, two) { var a = getD(toDate(one)); return cmpDate(a, getD(toDate(two))); }
-    toPlainYearMonth() { var v = this.#v; return new PlainYearMonth(v.y, v.m, v.cal, 1); }
-    toPlainMonthDay() { var v = this.#v; return new PlainMonthDay(v.m, v.d, v.cal, 1972); }
+    toPlainYearMonth() { var v = monthStart(this.#v); return new PlainYearMonth(v.y, v.m, v.cal, v.d); }
+    toPlainMonthDay() { var v = this.#v, r = mdOf(v); return new PlainMonthDay(r.m, r.d, v.cal, r.y); }
     add(duration, options_ = undefined) { return dateAddTo(this.#v, toDuration(duration), options_); }
     subtract(duration, options_ = undefined) { return dateAddTo(this.#v, flipped(toDuration(duration)), options_); }
     with(like, options_ = undefined) {
-      var v = this.#v, f = merge(dateFields(v), read(likeArg(like), F_DATE, true)), d = dateFrom(f, overflowOf(options(options_)));
+      var v = this.#v, f = merge(dateFields(v), read(likeArg(like), fieldsOf(F_DATE, v.cal), true)), d = dateFrom(f, overflowOf(options(options_)), v.cal);
       return new PlainDate(d.y, d.m, d.d, v.cal);
     }
     withCalendar(calendar) { var v = this.#v; return new PlainDate(v.y, v.m, v.d, toCalendar(calendar)); }
@@ -1092,7 +1146,7 @@ const char kTemporal[] = R"JS((function (def, G) {
     static from(item, options_ = undefined) { return toDT(item, options_); }
     static compare(one, two) { var a = getDT(toDT(one)); return cmpDT(a, getDT(toDT(two))); }
     with(like, options_ = undefined) {
-      var v = this.#v, f = merge(timeFields(dateFields(v), v), read(likeArg(like), F_DT, true)), o = overflowOf(options(options_)), d = dateFrom(f, o);
+      var v = this.#v, f = merge(timeFields(dateFields(v), v), read(likeArg(like), fieldsOf(F_DT, v.cal), true)), o = overflowOf(options(options_)), d = dateFrom(f, o, v.cal);
       return makeDT(join(d, timeFrom(f, o)), v.cal);
     }
     withPlainTime(plainTime = undefined) { var v = this.#v; return makeDT(join(v, timeOrMidnight(plainTime)), v.cal); }
@@ -1147,7 +1201,7 @@ const char kTemporal[] = R"JS((function (def, G) {
     static from(item, options_ = undefined) { return toYM(item, options_); }
     static compare(one, two) { var a = getYM(toYM(one)); return cmpDate(a, getYM(toYM(two))); }
     with(like, options_ = undefined) {
-      var v = this.#v, f = merge({ year: v.y, monthCode: monthCodeOf(v.m) }, read(likeArg(like), F_YM, true)), d = ymFrom(f, overflowOf(options(options_)));
+      var v = this.#v, f = merge(ymFields(v), read(likeArg(like), fieldsOf(F_YM, v.cal), true)), d = ymFrom(f, overflowOf(options(options_)), v.cal);
       return new PlainYearMonth(d.y, d.m, v.cal, d.d);
     }
     add(duration, options_ = undefined) { return ymAddTo(this.#v, toDuration(duration), options_); }
@@ -1162,23 +1216,24 @@ const char kTemporal[] = R"JS((function (def, G) {
     toPlainDate(item) {
       var v = this.#v;
       if (!isObj(item)) throw new TypeError('toPlainDate needs an object with a day');
-      var f = read(item, ['day'], true), d = dateFrom({ year: v.y, monthCode: monthCodeOf(v.m), day: f.day }, 'constrain');
+      var f = read(item, ['day'], true), d = dateFrom(merge(ymFields(v), f), 'constrain', v.cal);
       return new PlainDate(d.y, d.m, d.d, v.cal);
     }
   }
+  function ymFields(v) { var f = dateFields(v); delete f.day; return f; }
   function ymText(v, show) { return yearText(v.y) + '-' + pad(v.m, 2) + (show === 'always' || show === 'critical' || v.cal !== 'iso8601' ? '-' + pad(v.d, 2) : '') + calText(v.cal, show); }
   function ymAddTo(v, d, opts) {
     var overflow = overflowOf(options(opts));
     if (d.weeks || d.days || spanNs(d) !== 0n) bad('A PlainYearMonth takes years and months only');
-    var r = dateAdd(checkDate({ y: v.y, m: v.m, d: 1 }), dates(d.years, d.months, 0, 0), overflow);
-    return new PlainYearMonth(r.y, r.m, v.cal, 1);
+    var r = dateAdd(checkDate(monthStart(v)), dates(d.years, d.months, 0, 0), overflow);
+    return new PlainYearMonth(r.y, r.m, v.cal, r.d);
   }
   function ymDiff(since, v, other, opts) {
     var o = getYM(toYM(other));
     sameCal(v.cal, o.cal);
     var s = differenceSettings(since, options(opts), 0, 3, ['week', 'day'], 'month', 'year');
     if (cmpDate(v, o) === 0) return new Duration();
-    var a = checkDate({ y: v.y, m: v.m, d: 1 }), b = checkDate({ y: o.y, m: o.m, d: 1 }), x = { dd: dateUntil(a, b, s.largest), t: 0n };
+    var a = checkDate(monthStart(v)), b = checkDate(monthStart(o)), x = { dd: dateUntil(a, b, s.largest), t: 0n };
     if (s.smallest !== 'month' || s.inc !== 1) x = roundRelative(x, utc(join(a, MIDNIGHT)), utc(join(b, MIDNIGHT)), join(a, MIDNIGHT), undefined, s);
     var r = build(x, 'day');
     return since ? flip(getU(r)) : r;
@@ -1194,7 +1249,7 @@ const char kTemporal[] = R"JS((function (def, G) {
     }
     static from(item, options_ = undefined) { return toMD(item, options_); }
     with(like, options_ = undefined) {
-      var v = this.#v, f = merge({ monthCode: monthCodeOf(v.m), day: v.d }, read(likeArg(like), F_DATE, true)), d = mdFrom(f, overflowOf(options(options_)));
+      var v = this.#v, f = merge(mdFields(v), read(likeArg(like), fieldsOf(F_DATE, v.cal), true)), d = mdFrom(f, overflowOf(options(options_)), v.cal);
       return new PlainMonthDay(d.m, d.d, v.cal, d.y);
     }
     equals(other) { var v = this.#v, o = getMD(toMD(other)); return cmpDate(v, o) === 0 && v.cal === o.cal; }
@@ -1205,15 +1260,16 @@ const char kTemporal[] = R"JS((function (def, G) {
     toPlainDate(item) {
       var v = this.#v;
       if (!isObj(item)) throw new TypeError('toPlainDate needs an object with a year');
-      var f = read(item, ['year'], true), d = dateFrom({ year: f.year, monthCode: monthCodeOf(v.m), day: v.d }, 'constrain');
+      var f = read(item, fieldsOf(['year'], v.cal), true), d = dateFrom(merge(mdFields(v), f), 'constrain', v.cal);
       return new PlainDate(d.y, d.m, d.d, v.cal);
     }
   }
+  function mdFields(v) { var f = dateFields(v); delete f.year; return f; }
   function mdText(v, show) { return (show === 'always' || show === 'critical' || v.cal !== 'iso8601' ? yearText(v.y) + '-' : '') + pad(v.m, 2) + '-' + pad(v.d, 2) + calText(v.cal, show); }
 
   class ZonedDateTime {
     #v;
-    static { getZ = (o) => { if (!(#v in o)) return undefined; var v = o.#v; if (v.local === undefined) v.local = localAt(v.tz, v.ns); return v; }; }
+    static { getZ = (o) => { if (!(#v in o)) return undefined; var v = o.#v; if (v.local === undefined) v.local = localAt(v.tz, v.ns, v.cal); return v; }; }
     constructor(epochNanoseconds, timeZone, calendar = undefined) {
       var ns = checkNs(G.toBigInt(epochNanoseconds));
       if (typeof timeZone !== 'string') throw new TypeError('A time zone is a string');
@@ -1232,8 +1288,8 @@ const char kTemporal[] = R"JS((function (def, G) {
       this.#v;
       var v = getZ(this), base = timeFields(dateFields(v.local), v.local);
       base.offset = offsetText(offsetAt(v.tz, v.ns));
-      var f = merge(base, read(likeArg(like), F_ZWITH, true)), o = options(options_), how = option(o, 'disambiguation', DISAMB, 'compatible'), opt = option(o, 'offset', OFFSET, 'prefer'), over = overflowOf(o);
-      var d = dateFrom(f, over);
+      var f = merge(base, read(likeArg(like), fieldsOf(F_ZWITH, v.cal), true)), o = options(options_), how = option(o, 'disambiguation', DISAMB, 'compatible'), opt = option(o, 'offset', OFFSET, 'prefer'), over = overflowOf(o);
+      var d = dateFrom(f, over, v.cal);
       return new ZonedDateTime(interpret(d, timeFrom(f, over), 'option', parseOffset(f.offset), v.tz, how, opt, false), v.tz, v.cal);
     }
     withPlainTime(plainTime = undefined) {
@@ -1254,7 +1310,8 @@ const char kTemporal[] = R"JS((function (def, G) {
       if (o.unit === 'nanosecond' && o.inc === 1) return new ZonedDateTime(v.ns, v.tz, v.cal);
       if (o.unit === 'day') {
         var start = startOfDay(v.tz, v.local), end = startOfDay(v.tz, addDays(v.local, 1));
-        ns = start + round(v.ns - start, end - start, o.mode);
+        var past = v.ns - start, len = end - start;
+        ns = start + round(past < len ? past : len - 1n, len, o.mode);  // the clocks may go back into this day after the next one began
       } else {
         var dt = roundDT(v.local, o.inc, o.unit, o.mode);
         ns = interpret(dt, dt, 'option', offsetAt(v.tz, v.ns), v.tz, 'compatible', 'prefer', false);
@@ -1287,7 +1344,7 @@ const char kTemporal[] = R"JS((function (def, G) {
     var o = offsetAt(v.tz, ns), dt = fromUtc(ns + o);
     return dateText(dt) + 'T' + timeText(dt, precision) + (offset === 'never' ? '' : offsetMinText(o)) + (name === 'never' ? '' : name === 'critical' ? '[!' + v.tz + ']' : '[' + v.tz + ']') + calText(v.cal, show);
   }
-  function zonedAddTo(v, d, opts) { var overflow = overflowOf(options(opts)); return new ZonedDateTime(addZoned(v.ns, v.tz, inner(d), overflow), v.tz, v.cal); }
+  function zonedAddTo(v, d, opts) { var overflow = overflowOf(options(opts)); return new ZonedDateTime(addZoned(v.ns, v.tz, inner(d), overflow, v.cal), v.tz, v.cal); }
   function zonedDiff(since, v, other, opts) {
     var o = getZ(toZDT(other)), r;
     sameCal(v.cal, o.cal);
@@ -1297,7 +1354,7 @@ const char kTemporal[] = R"JS((function (def, G) {
     } else {
       if (!sameZone(v.tz, o.tz)) bad('The time zones differ: only units of time can be counted between them');
       if (v.ns === o.ns) return new Duration();
-      r = build(diffZonedRounded(v.ns, o.ns, v.tz, s), 'hour');
+      r = build(diffZonedRounded(v.ns, o.ns, v.tz, s, v.cal), 'hour');
     }
     return since ? flip(getU(r)) : r;
   }
@@ -1311,15 +1368,25 @@ const char kTemporal[] = R"JS((function (def, G) {
     dayOfWeek: dayOfWeek, dayOfYear: dayOfYear, weekOfYear: (v) => weekOf(v)[0], yearOfWeek: (v) => weekOf(v)[1], daysInWeek: () => 7,
     daysInMonth: (v) => monthDays(v.y, v.m), daysInYear: (v) => leap(v.y) ? 366 : 365, monthsInYear: () => 12, inLeapYear: (v) => leap(v.y)
   };
+  // The same in the other calendars, given the calendar and what view gives.
+  var calFields = {
+    __proto__: null,
+    era: (C, c) => C.eras && cals().era(C, c)[0], eraYear: (C, c) => C.eras && cals().era(C, c)[1],
+    year: (C, c) => c.y, month: (C, c) => c.m, monthCode: (C, c) => c.code, day: (C, c) => c.d,
+    dayOfYear: (C, c) => c.day - cals().starts(C, c.y)[0] + 1, weekOfYear: () => undefined, yearOfWeek: () => undefined,
+    daysInMonth: (C, c) => { var s = cals().starts(C, c.y); return s[c.m] - s[c.m - 1]; }, daysInYear: (C, c) => { var s = cals().starts(C, c.y); return s[s.length - 1] - s[0]; },
+    monthsInYear: (C, c) => cals().count(C, c.y), inLeapYear: (C, c) => cals().leap(C, c.y)
+  };
   function share(C, slots, names) {
-    for (var i = 0; i < names.length; i++) (function (k, f) {
+    for (var i = 0; i < names.length; i++) (function (k, f, g) {
       var get = gopd({ get [k]() {
         var s = isObj(this) ? slots(this) : undefined;
         if (s === undefined) throw new TypeError('get Temporal.' + C.name + '.prototype.' + k + ' was called on something else');
-        return f(s.local || s, s);
+        var v = s.local || s;
+        return g !== undefined && !isISO(v) ? g(calOf(v), view(v)) : f(v, s);
       } }, k).get;
       defp(C.prototype, k, { get: get, enumerable: false, configurable: true });
-    })(names[i], fields[names[i]]);
+    })(names[i], fields[names[i]], calFields[names[i]]);
   }
   var gYM = ['calendarId', 'era', 'eraYear', 'year', 'month', 'monthCode', 'daysInMonth', 'daysInYear', 'monthsInYear', 'inLeapYear'], gD = [...gYM, 'day', 'dayOfWeek', 'dayOfYear', 'weekOfYear', 'yearOfWeek', 'daysInWeek'],
       gT = ['hour', 'minute', 'second', 'millisecond', 'microsecond', 'nanosecond'];

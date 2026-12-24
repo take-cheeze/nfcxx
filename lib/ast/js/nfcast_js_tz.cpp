@@ -239,6 +239,27 @@ static ZoneDb& db() {
   return d;
 }
 
+#ifdef NFCAST_JS_ZONEINFO
+// Other names of zones, from the database's text form.
+static const std::map<std::string, std::string>& links() {
+  ZoneDb& d = db();
+  if (d.links_read) return d.links;
+  d.links_read = true;
+  std::string text;
+  if (read_all(std::string(zone_dir()) + "/tzdata.zi", text, 1 << 22))
+    for (std::size_t b = 0; b < text.size();) {
+      std::size_t e = text.find('\n', b);
+      if (e == std::string::npos) e = text.size();
+      if (text.compare(b, 2, "L ") == 0) {
+        std::size_t sp = text.find(' ', b + 2);
+        if (sp < e) d.links[text.substr(sp + 1, e - sp - 1)] = text.substr(b + 2, sp - b - 2);
+      }
+      b = e + 1;
+    }
+  return d.links;
+}
+#endif
+
 static const ZoneDb::Entry& find_zone(const std::string& name) {
 #ifdef NFCAST_JS_ZONEINFO
   std::string low = lower(name);
@@ -256,6 +277,13 @@ static const ZoneDb::Entry& find_zone(const std::string& name) {
   std::string spelled, data;
   if (low.find("posix") == 0 || low.find("right") == 0 || low == "localtime" || low == "factory" || low.size() > 255) return *e;
   if (spell(name, spelled) && read_all(std::string(zone_dir()) + "/" + spelled, data, 1 << 20) && parse_tzif(data, e->zone)) e->name = spelled;
+  if (e->name.empty())  // an older name may be in the list of links without a file of its own
+    for (auto& l : links())
+      if (lower(l.first) == low) {
+        e->zone = find_zone(l.second).zone;
+        e->name = l.first;
+        break;
+      }
 #endif
   return *e;
 }
@@ -264,25 +292,10 @@ std::string tz_name(const std::string& name) { return find_zone(name).name; }
 
 std::string tz_primary(const std::string& name) {
 #ifdef NFCAST_JS_ZONEINFO
-  ZoneDb& d = db();
-  if (!d.links_read) {
-    d.links_read = true;
-    std::string text;
-    if (read_all(std::string(zone_dir()) + "/tzdata.zi", text, 1 << 22))
-      for (std::size_t b = 0; b < text.size();) {
-        std::size_t e = text.find('\n', b);
-        if (e == std::string::npos) e = text.size();
-        if (text.compare(b, 2, "L ") == 0) {
-          std::size_t sp = text.find(' ', b + 2);
-          if (sp < e) d.links[text.substr(sp + 1, e - sp - 1)] = text.substr(b + 2, sp - b - 2);
-        }
-        b = e + 1;
-      }
-  }
   std::string at = name;
   for (int hops = 0; hops < 8; hops++) {
-    auto it = d.links.find(at);
-    if (it == d.links.end()) break;
+    auto it = links().find(at);
+    if (it == links().end()) break;
     at = it->second;
   }
   return at == "Etc/UTC" || at == "Etc/GMT" || at == "GMT" ? "UTC" : at;

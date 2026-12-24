@@ -937,6 +937,7 @@ void init_lib_date(StateImpl& I);
 void init_lib_proxy(StateImpl& I);
 void init_lib_bigint(StateImpl& I);
 void init_lib_temporal(StateImpl& I);
+void init_lib_calendar(StateImpl& I);
 // Time zones (nfcast_js_tz.cpp). Times are in seconds since the epoch, offsets in seconds east of UTC.
 std::string tz_name(const std::string& name);  // as the database spells it; empty: there is no such zone
 std::string tz_primary(const std::string& name);  // what NAME (a tz_name) is another name of, else NAME

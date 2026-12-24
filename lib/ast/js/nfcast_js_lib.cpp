@@ -4572,6 +4572,7 @@ void StateImpl::init_lib() {
   init_lib_proxy(*this);
   init_lib_bigint(*this);
   init_lib_temporal(*this);
+  init_lib_calendar(*this);
   set_data(generics, "def", prelude_args[0]);
   Value date_ctor = get_data(global, intern_ascii("Date"));
   set_data(generics, "DateCtor", date_ctor);
