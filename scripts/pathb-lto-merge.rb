@@ -321,7 +321,8 @@ module PathbLtoMerge
           seen[[:declare, f.name]] = true
         when "global", "function", "alias"
           if f.decl
-            next if best[f.name] || seen[[:extern, f.name]]
+            # (an alias has no type: the declaration stays next to it, as in a unit that is compiled by itself)
+            next if (best[f.name] && best[f.name][2] != "alias") || seen[[:extern, f.name]]
             next if f.linkage == :weak && strong_decl[f.name]
             seen[[:extern, f.name]] = true
           elsif !internal?(f)

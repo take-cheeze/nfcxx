@@ -26,10 +26,11 @@ module PathbLtoDevirt
   # points: offset of a base in the object => where its part of the vtable starts (the address point); words: byte offset in the
   # vtable => a function's name, or an Integer
   Vtable = Struct.new(:points, :words)
+  WORD = "long(?:_long)?"   # the type of a vtable's words: long long on Windows, whose long has 4 bytes
 
   def vtable(text)
     v = Vtable.new({}, {})
-    text.scan(/\((addr|scalar) (\d+) (?:long (?:([&@])"((?:[^"\\]|\\.)*)" 0|\(const long (-?\d+)\)))\)/) do |kind, at, sigil, name, number|
+    text.scan(/\((addr|scalar) (\d+) (?:#{WORD} (?:([&@])"((?:[^"\\]|\\.)*)" 0|\(const #{WORD} (-?\d+)\)))\)/) do |kind, at, sigil, name, number|
       at = at.to_i
       if kind == "scalar" then v.words[at] = number.to_i
       elsif sigil == "&" then v.words[at] = name
@@ -46,7 +47,7 @@ module PathbLtoDevirt
     names = text.scan(/\(addr (\d+) \S+(?: \S+)*? @"(_ZTI(?:[^"\\]|\\.)*)" 0\)/).to_h { |at, n| [at.to_i, n] }
     return names.values.map { |n| [n, 0, false] } if kind.start_with?("si_")
     names.map do |at, n|
-      flags = text[/\(scalar #{at + 8} long \(const long (-?\d+)\)\)/, 1].to_i
+      flags = text[/\(scalar #{at + 8} #{WORD} \(const #{WORD} (-?\d+)\)\)/, 1].to_i
       [n, flags >> 8, flags & 1 == 1]
     end
   end
@@ -150,7 +151,7 @@ module PathbLtoDevirt
     at = lets[reg].to_s[/\A.*\(load .* (%\d+)\)\)+\z/, 1]
     word = at && lets[at].to_s[/\(bitcast .* (%\d+)\)\)+\z/, 1]
     m = word && /\(index (%\d+) \(const int (\d+)\) 8\)/.match(lets[word].to_s)
-    object = m && lets[m[1]].to_s[/\(load \(ptr \(const long\)\) (%\d+)\)/, 1]
+    object = m && lets[m[1]].to_s[/\(load \(ptr \(const #{WORD}\)\) (%\d+)\)/, 1]
     struct = object && lets[object].to_s[/\A\(ptr (?:\(const )?\(struct "((?:[^"\\]|\\.)*)"\)/, 1]
     struct && [struct, m[2].to_i]
   end

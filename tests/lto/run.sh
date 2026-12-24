@@ -334,6 +334,14 @@ if out=$("$nfcxx" -std=c++17 -flto -c "$s/x1.cpp" -o x1.o 2>&1 && "$nfcxx" -std=
       [ "${n:-0}" -ge 5 ] && ! NFCXX_LTO_DEVIRT=0 NFCXX_LTO_VERBOSE=1 "$nfcxx" $m dv1.o dv2.o -ldl -o dv-no 2>&1 | grep -q 'virtual calls' && ok "C++: $m: $n virtual calls have one known target" ||
         bad "C++: $m: the virtual calls with one target" "$out"
     done
+    # an alias of a variable has no type of its own: the declaration next to it stays in the merged module
+    printf 'extern "C" { int gv = 5; extern int gv_alias __attribute__((alias("gv"))); }\nint get_alias();\nint main() { int a = get_alias(); return a == 6 && gv == 6 && gv_alias == 6 ? 0 : 1; }\n' > al1.cpp
+    printf 'extern "C" int gv_alias;\nint get_alias() { return ++gv_alias; }\n' > al2.cpp
+    "$nfcxx" -O2 -flto -c al1.cpp -o al1.o; "$nfcxx" -O2 -flto -c al2.cpp -o al2.o
+    for m in -flto -flto=thin; do
+      if out=$(NFCXX_LTO_VERBOSE=1 "$nfcxx" $m al2.o al1.o -o al 2>&1) && ./al && [ "$(grep -cE ': (merged|compiled with its imports)$' <<<"$out")" = 2 ]; then ok "$m: an alias of a variable"
+      else bad "$m: an alias of a variable" "$out"; fi
+    done
     # thin: an inline target that the calling unit cannot import (it needs too much) is not named there: only the vtable of
     # its own unit keeps it, and the link would miss it
     printf '#include "dv.h"\n#include <cstdio>\nint main() { Fn *f = make_fn(2); std::printf("%%ld\\n", f->at(5)); delete f; }\n' > dn1.cpp

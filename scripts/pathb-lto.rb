@@ -1,6 +1,7 @@
 #!/usr/bin/env ruby
 # Path B link-time optimization, the link step (docs/notes/pathb-lto.md).
 #   scripts/pathb-lto.rb --dir=TMP [--] LINK-COMMAND...
+#   scripts/pathb-lto.rb --run [--] LINK-COMMAND...     runs that command itself, for a link without a driver of nfcxx's (MinGW's)
 # LINK-COMMAND is the link as the driver would run it (cc OBJECTS LIBRARIES OPTIONS -o OUT). Standard output: the command to
 # run instead, one argument per line. In it
 #   - the objects that carry their unit's IR (section .nfcxx.lto, written by scripts/pathb-cc.rb --lto) and were compiled with
@@ -23,6 +24,7 @@ require "zlib"
 require "stringio"
 require "fileutils"
 require "etc"
+require "tmpdir"
 require "digest"
 require_relative "pathb-nothrow"
 
@@ -39,10 +41,11 @@ module PathbLto
   # (exported_symbols). Any other option turns that step off.
   EXPORT_WL = /\A(?:-E|--(?:no-)?export-dynamic|--export-dynamic-symbol(?:-list)?(?:=.*)?|--version-script(?:=.*)?|--dynamic-list(?:=.*)?|--dynamic-list-data|--dynamic-list-cpp-new|--dynamic-list-cpp-typeinfo|--exclude-libs(?:=.*)?|-Bsymbolic|-Bsymbolic-functions|-soname(?:=.*)?|--soname(?:=.*)?|-h|--no-undefined|--dynamic-linker(?:=.*)?|-I|-Map(?:=.*)?)\z/
   # ... whose value may be the next word
-  VALUE_WL = %w[--export-dynamic-symbol --export-dynamic-symbol-list --version-script --dynamic-list --exclude-libs -soname --soname -h --dynamic-linker -I -Map -rpath -rpath-link].freeze
-  PLAIN = %w[-shared -rdynamic -pthread -pie -no-pie -static -static-pie -static-libgcc -static-libstdc++ -s -w -g -pipe -m64 -nostartfiles].freeze
+  VALUE_WL = %w[--subsystem --out-implib --stack --image-base --export-dynamic-symbol --export-dynamic-symbol-list --version-script --dynamic-list --exclude-libs -soname --soname -h --dynamic-linker -I -Map -rpath -rpath-link].freeze
+  PLAIN = %w[-shared -rdynamic -pthread -pie -no-pie -static -static-pie -static-libgcc -static-libstdc++ -s -w -g -pipe -m64 -nostartfiles
+             -mwindows -mconsole -municode -mthreads].freeze
   PLAIN_RE = /\A(?:-[LlOgWf]|-std=|-march=|-mtune=|-D|-I)/
-  PLAIN_WL = /\A(?:--gc-sections|--no-gc-sections|--as-needed|--no-as-needed|-O\d|--build-id(?:=.*)?|-rpath(?:=.*)?|-rpath-link(?:=.*)?|--enable-new-dtags|--disable-new-dtags|--start-group|--end-group|-z|relro|norelro|now|lazy|noexecstack|defs|--no-undefined|--hash-style=.*|--icf=.*|--strip-all|--strip-debug|-s|-S|--threads(?:=.*)?|--no-threads|--fatal-warnings|--no-fatal-warnings|--color-diagnostics(?:=.*)?|--sort-common|--warn-common|-Bstatic|-Bdynamic|--push-state|--pop-state|-(?:static|dy|dn))\z/
+  PLAIN_WL = /\A(?:--gc-sections|--no-gc-sections|--as-needed|--no-as-needed|-O\d|--build-id(?:=.*)?|-rpath(?:=.*)?|-rpath-link(?:=.*)?|--enable-new-dtags|--disable-new-dtags|--start-group|--end-group|-z|relro|norelro|now|lazy|noexecstack|defs|--no-undefined|--hash-style=.*|--icf=.*|--strip-all|--strip-debug|-s|-S|--threads(?:=.*)?|--no-threads|--fatal-warnings|--no-fatal-warnings|--color-diagnostics(?:=.*)?|--sort-common|--warn-common|--subsystem(?:[=,].*)?|--out-implib(?:=.*)?|--stack(?:=.*)?|--image-base(?:=.*)?|--(?:enable|disable)-(?:auto-import|runtime-pseudo-reloc)|--export-all-symbols|--exclude-all-symbols|--dynamicbase|--nxcompat|--high-entropy-va|-Bstatic|-Bdynamic|--push-state|--pop-state|-(?:static|dy|dn))\z/
 
   # The bytes of section NAME of the little-endian ELF file whose content is DATA (ELF64, or ELF32 for the i386 target), or nil
   def elf_section(data, name)
@@ -71,15 +74,41 @@ module PathbLto
     nil
   end
 
+  # Windows x64 (MinGW-w64): the first bytes of a COFF object, the prefix of its tools, the option of the units
+  COFF = "\x64\x86".b
+  MINGW = "x86_64-w64-mingw32-"
+  MINGW_FLAG = "--target=mingw64"
+
+  # The bytes of section NAME of the x86-64 COFF object whose content is DATA, or nil. A name of more than 8 bytes is in the
+  # string table, which follows the symbols (18 bytes each).
+  def coff_section(data, name)
+    return nil unless data && data.bytesize >= 20 && data.start_with?(COFF)
+    count, _time, symbols, nsyms, optional = data[2, 16].unpack("S<L<L<L<S<")
+    strings = symbols + 18 * nsyms
+    count.times do |i|
+      h = data[20 + optional + 40 * i, 40]
+      return nil if h.nil? || h.bytesize < 40
+      n = h[0, 8].sub(/\0+\z/n, "")
+      if n =~ %r{\A/(\d+)\z}
+        at = strings + Regexp.last_match(1).to_i
+        n = data[at, name.bytesize + 1] == "#{name}\0".b ? name : ""
+      end
+      size, off = h[16, 8].unpack("L<L<")
+      return data[off, size] if n == name
+    end
+    nil
+  end
+
   # The units stored in an object's bytes: [[options line, IR text, slim, vector helpers or nil], ...], empty for any other
   # file. An object that ld -r joined from several has one gzip member per unit, one after the other. slim: the object has no
   # code for the unit (-fno-fat-lto-objects, KIND 1s), so the link must compile it. The helpers are the unit's GNU vector
   # helpers, an object's bytes (section .nfcxx.lto.vh): weak hidden functions that the IR calls, which the link needs next to
   # the unit's code. Joined objects with helpers are not taken apart (the helper objects run together): no units.
   def stored_units(data)
-    raw = elf_section(data, SECTION)
+    section = data.to_s.start_with?(COFF) ? :coff_section : :elf_section
+    raw = send(section, data, SECTION)
     return [] if raw.nil? || raw.empty?
-    helpers = elf_section(data, "#{SECTION}.vh")
+    helpers = send(section, data, "#{SECTION}.vh")
     units = []
     io = StringIO.new(raw)
     until io.eof?
@@ -88,6 +117,7 @@ module PathbLto
       rest = gz.unused
       gz.finish
       io.pos -= rest.bytesize if rest
+      io.pos += 1 while raw.getbyte(io.pos) == 0   # (a COFF section is padded to a multiple of 4 bytes)
       line, ir = text.split("\n", 2)
       kind = line[MAGIC_RE, 1]
       return [] unless kind
@@ -163,6 +193,11 @@ module PathbLto
     out
   end
 
+  # A link for Windows: by MinGW-w64's compiler driver or linker
+  def mingw?(cmd)
+    File.basename(cmd[0]).start_with?(MINGW)
+  end
+
   def raw_linker?(cmd)
     File.basename(cmd[0]) =~ /\A(?:.*-)?ld(?:\.\w+)?\z/ ? true : false
   end
@@ -170,6 +205,7 @@ module PathbLto
   # Why no definition may be made internal for this command, or nil
   def export_reason(cmd)
     return "NFCXX_LTO_INTERNALIZE=0" if ENV["NFCXX_LTO_INTERNALIZE"] == "0"
+    return "a .def file" if mingw?(cmd) && cmd.any? { |a| a.end_with?(".def") }   # (an export can name another symbol)
     raw = raw_linker?(cmd)   # ld itself: its options are not behind -Wl,
     value = false            # the next linker word is the value of the one before (-Wl,-soname,x.so or -Wl,-soname -Wl,x.so)
     linker_word = lambda do |w|
@@ -223,11 +259,28 @@ module PathbLto
   # interface, less what a version script makes local; for a program, what -rdynamic or a dynamic list adds and what a
   # library of the link refers to. nil when nm fails.
   def exported_symbols(file)
+    return exported_by_dll(file) if File.binread(file, 2) == "MZ"
     text, st = Open3.capture2("nm", "-D", "-P", file, err: File::NULL)
     return nil unless st.success?
     text.each_line.to_h { |l| [l[/\A\S+/].to_s.sub(/@.*\z/, ""), true] }
   rescue SystemCallError
     nil
+  end
+
+  # ... of a Windows program or DLL: the names in its export table
+  def exported_by_dll(file)
+    text, st = Open3.capture2("#{MINGW}objdump", "-p", file, err: File::NULL)
+    return nil unless st.success?
+    names = {}
+    table = text[/^\[Ordinal\/Name Pointer\] Table.*?\n(.*?)(?:\n\n|\z)/m, 1].to_s
+    table.scan(/^\s*\[\s*\d+\].*?(\S+)$/) { |(n)| add_name(names, n) }
+    names
+  end
+
+  # Emulated thread-local storage (Windows): the symbol of the variable X is __emutls_v.X
+  def add_name(names, n)
+    names[n] = true
+    names[n.delete_prefix("__emutls_v.")] = true if n.start_with?("__emutls_v.")
   end
 
   # Run the link once into DIR with a map and --trace. Returns [files the linker read, {archive => [member, ...]}, {path of a
@@ -275,8 +328,9 @@ module PathbLto
     files.each do |f|
       head = File.binread(f, 8).to_s
       dynamic = head.start_with?("\x7fELF".b) && File.binread(f, 2, 16).to_s.unpack1("S<") == 3
-      next unless dynamic || head.start_with?("\x7fELF".b) || head == "!<arch>\n"   # a linker script names files the trace lists
-      text, st = Open3.capture2("nm", dynamic ? "-D" : "-g", "-P", f, err: File::NULL)
+      coff = head.start_with?(COFF)
+      next unless dynamic || coff || head.start_with?("\x7fELF".b) || head == "!<arch>\n"   # a linker script names files the trace lists
+      text, st = Open3.capture2(@mingw ? "#{MINGW}nm" : "nm", dynamic ? "-D" : "-g", "-P", f, err: File::NULL)
       return nil unless st.success? || !text.empty?
       skipped = skip[f] || {}
       on = true
@@ -284,7 +338,7 @@ module PathbLto
         if l =~ /\A.*\[(.+)\]:\s*\z/ then on = !skipped[Regexp.last_match(1)]
         elsif on
           n = l[/\A\S+/].to_s
-          names[n.sub(/@.*\z/, "")] = true unless n.empty?
+          add_name(names, n.sub(/@.*\z/, "")) unless n.empty?
         end
       end
     end
@@ -393,16 +447,50 @@ module PathbLto
       cache_put(objs[k], "#{part.(k)}.o")
     end
     note("#{hits.size} of #{n} parts are from the cache") if texts[0]
-    n.times do |k|
-      next unless File.size?("#{part.(k)}.globalize")
-      return "objcopy failed" unless system("objcopy", "--globalize-symbols=#{part.(k)}.globalize", "#{part.(k)}.o", err: File::NULL)
+    join(n.times.map(&part), fl, obj, "#{prefix}.p") || n
+  end
+
+  # The objects P.o of PARTS joined to OBJ (ld -r). An internal name that crosses a cut (P.globalize) is global until then, and
+  # local again after it (PREFIX.localize). Returns nil, or what failed.
+  def join(parts, fl, obj, prefix)
+    return join_coff(parts, obj, prefix) if fl.include?(MINGW_FLAG)
+    parts.each do |p|
+      next unless File.size?("#{p}.globalize")
+      return "objcopy failed" unless system("objcopy", "--globalize-symbols=#{p}.globalize", "#{p}.o", err: File::NULL)
     end
     emulation = fl.include?("--i386") || fl.include?("--target=linux_i686") ? ["-m", "elf_i386"] : []
-    return "ld -r failed" unless system("ld", "-r", *emulation, "-o", obj, *n.times.map { |k| "#{part.(k)}.o" }, err: File::NULL)
-    if File.size?("#{prefix}.p.localize")
-      return "objcopy failed" unless system("objcopy", "--localize-symbols=#{prefix}.p.localize", obj, err: File::NULL)
+    return "ld -r failed" unless system("ld", "-r", *emulation, "-o", obj, *parts.map { |p| "#{p}.o" }, err: File::NULL)
+    return nil unless File.size?("#{prefix}.localize")
+    system("objcopy", "--localize-symbols=#{prefix}.localize", obj, err: File::NULL) ? nil : "objcopy failed"
+  end
+
+  # ... for Windows: OBJ is an archive of the parts, which the link takes whole (link_words), and not one object: MinGW's
+  # ld -r sorts .pdata, the unwinder's table of functions, by addresses that are still relative to each part, and it resolves
+  # weak externals between the parts wrongly. So an internal X that crosses a cut stays global. It gets a name of its own
+  # (X.ltoN.p, N the module's), and with it the cells that the linker keeps one of by name: .refptr.X, through which the
+  # objects of other files reach their X, and __emutls_v.X, a thread-local X.
+  def join_coff(parts, obj, prefix)
+    names = File.size?("#{prefix}.localize") ? File.readlines("#{prefix}.localize", chomp: true) : []
+    unless names.empty?
+      own = ".#{File.basename(prefix)}"
+      kinds = ["", "__emutls_v.", "__emutls_t."]
+      File.write("#{prefix}.redefine", names.flat_map { |n| [*kinds, ".refptr.", ".refptr.__emutls_v."].map { |k| "#{k}#{n} #{k}#{n}#{own}\n" } }.join)
+      parts.each do |p|
+        return "objcopy failed" unless system("#{MINGW}objcopy", "--redefine-syms=#{prefix}.redefine", "#{p}.o", err: File::NULL)
+        next unless File.size?("#{p}.globalize")
+        File.write("#{p}.own", File.readlines("#{p}.globalize", chomp: true).flat_map { |n| kinds.map { |k| "#{k}#{n}#{own}\n" } }.join)
+        return "objcopy failed" unless system("#{MINGW}objcopy", "--globalize-symbols=#{p}.own", "#{p}.o", err: File::NULL)
+      end
     end
-    n
+    FileUtils.rm_f(obj)
+    system("#{MINGW}ar", "rcs", obj, *parts.map { |p| "#{p}.o" }, err: File::NULL) ? nil : "ar failed"
+  end
+
+  # The words of the link command for the compiled module OBJ
+  def link_words(cmd, obj)
+    return [obj] unless File.binread(obj, 8) == "!<arch>\n"
+    all = ["--whole-archive", obj, "--no-whole-archive"]
+    raw_linker?(cmd) ? all : ["-Wl,#{all[0]}", obj, "-Wl,#{all[2]}"]
   end
 
   # The functions of a module in parts that let no exception out: the fixed point of nothrow_callees over the parts' facts
@@ -513,11 +601,8 @@ module PathbLto
     workers.each(&:join)
     failed = done.find { |d| d != :ok }
     return failed if failed
-    emulation = fl.include?("--i386") || fl.include?("--target=linux_i686") ? ["-m", "elf_i386"] : []
-    return "ld -r failed" unless system("ld", "-r", *emulation, "-o", obj, *n.times.map { |k| "#{prefix}.t#{k}.o" }, err: File::NULL)
-    if File.size?("#{prefix}.t.localize")
-      return "objcopy failed" unless system("objcopy", "--localize-symbols=#{prefix}.t.localize", obj, err: File::NULL)
-    end
+    why = join(n.times.map { |k| "#{prefix}.t#{k}" }, fl, obj, "#{prefix}.t")
+    return why if why
     note("thin: #{n} units compiled side by side#{cached ? ", #{hits} from the cache" : ""}")
     nil
   end
@@ -526,13 +611,13 @@ module PathbLto
   def compile_module(file, flags, obj)
     # the whole module, when nothing of it changed (a part is cached by itself, parts_of)
     units = File.file?("#{file}.units") ? File.binread("#{file}.units") : ""
-    how = %w[NFCXX_LTO_PARTITIONS NFCXX_LTO_PART_MIN NFCXX_LTO_UNIT_BUDGETS NFCXX_LTO_JOBS].map { |v| ENV[v].to_s }.join(" ")
+    how = "#{@whole} " + %w[NFCXX_LTO_PARTITIONS NFCXX_LTO_PART_MIN NFCXX_LTO_UNIT_BUDGETS NFCXX_LTO_JOBS].map { |v| ENV[v].to_s }.join(" ")
     key = cache_key("module", flags, how, Etc.nprocessors.to_s, units, File.binread(file))
     if cache_get(key, obj)
       note("the module's code is from the cache")
       return nil
     end
-    why = compile_parts(file, flags, obj, obj.delete_suffix(".o"))
+    why = @whole ? "a DLL" : compile_parts(file, flags, obj, obj.delete_suffix(".o"))
     if why
       note("the module's code is generated in one piece (#{why})")
       why = compile_ir(file, flags, obj)
@@ -542,6 +627,9 @@ module PathbLto
   end
 
   def rewrite(cmd, dir)
+    @mingw = mingw?(cmd)
+    # (a DLL exports every global name unless told which, and the names that cross the cuts of a module are global there)
+    @whole = @mingw && (cmd & %w[-shared -mdll --shared -Wl,--export-all-symbols]).any?
     FileUtils.mkdir_p(dir)
     inputs = input_indices(cmd)
     objects = inputs.select { |i| cmd[i].end_with?(".o") }
@@ -641,13 +729,13 @@ module PathbLto
         list
       end
       # -flto=thin: no merge. The units are compiled each by itself with imports, and their objects joined.
-      if ENV["NFCXX_LTO_MODE"] == "thin" && units.size >= 2
+      if ENV["NFCXX_LTO_MODE"] == "thin" && units.size >= 2 && !@whole
         obj = File.join(dir, "lto#{g}.o")
         list = why_not ? nil : named_list.(units)
         why = compile_thin(units.map(&:path), flags, obj, File.join(dir, "lto#{g}"), list)
         if why.nil?
           units.each { |u| u.joined = true }
-          place[units[0].pos].push(obj, *units.map { |u| helper[u] }.compact)
+          place[units[0].pos].push(*link_words(cmd, obj), *units.map { |u| helper[u] }.compact)
           units.each { |u| note("#{u.label}: compiled with its imports") }
           next
         end
@@ -704,7 +792,7 @@ module PathbLto
           active = []
         else
           active.each { |u| u.joined = true }
-          place[active[0].pos].push(obj, *active.map { |u| helper[u] }.compact)
+          place[active[0].pos].push(*link_words(cmd, obj), *active.map { |u| helper[u] }.compact)
           note("#{internal} definitions made internal") if internal
           note("#{direct} virtual calls have one known target") if direct
         end
@@ -739,6 +827,7 @@ module PathbLto
     gone = all.group_by(&:owner).select { |_, us| us.all? { |u| u.joined || u.obj } }
     # an archive some of whose members are gone: a copy without them takes its place
     copies = {}
+    ar_tool = @mingw ? "#{MINGW}ar" : "ar"
     gone.keys.select { |o| o.size == 2 }.group_by(&:first).each_with_index do |(ar, owners), n|
       names = owners.map { |o| o[1] }
       copy = File.join(dir, "a#{n}", File.basename(ar))
@@ -746,10 +835,10 @@ module PathbLto
       ok = if tables[ar].any? { |e| e[1].nil? }
              # a thin archive names its members' files: a new one of the members that stay, by their full paths
              rest = tables[ar].map(&:first).reject { |m| names.include?(m) }.map { |m| File.expand_path(m, File.dirname(ar)) }
-             rest.empty? ? (copy = nil; true) : system("ar", "rcsT", copy, *rest, err: File::NULL)
+             rest.empty? ? (copy = nil; true) : system(ar_tool, "rcsT", copy, *rest, err: File::NULL)
            else
              FileUtils.cp(ar, copy)
-             system("ar", "d", copy, *names, err: File::NULL)
+             system(ar_tool, "d", copy, *names, err: File::NULL)
            end
       unless ok
         warn("nfcxx: -flto: ar could not rewrite #{ar}; linking the command as it is")
@@ -791,6 +880,16 @@ module PathbLto
       return 0 if why.is_a?(Integer)
       warn("pathb-lto: the unit's code is generated in one piece (#{why})") if ENV["NFCXX_LTO_VERBOSE"] == "1"
       return 3
+    end
+    if args[0] == "--run"
+      args.shift
+      args.shift if args[0] == "--"
+      return 2 if args.empty?
+      return Dir.mktmpdir("nfcxx-lto") do |tmp|
+        out = rewrite(args, tmp)
+        next 1 unless out
+        system(*out) ? 0 : ($?.exitstatus || 1)
+      end
     end
     dir = nil
     dir = args.shift.delete_prefix("--dir=") if args[0].to_s.start_with?("--dir=")

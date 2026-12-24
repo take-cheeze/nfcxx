@@ -39,8 +39,8 @@ OPTIONS are the options of `pathb-cc.rb` that change the code and that the compi
 whose checks are IR statements) are not part of it: they are already in the IR. So AddressSanitizer units merge with each
 other and not with plain units, and their module is compiled as they were (no inlining, the checks on every access).
 
-The IR is not stored, with a message, for a `.cu` host unit and for the other targets (`--i386`, `--target=mingw64`,
-`--target=csky`, Mach-O: see "What is not done").
+The IR is not stored, with a message, for a `.cu` host unit and for the other targets
+(`--target=csky`, Mach-O: see "What is not done").
 
 ## What a link does
 
@@ -421,14 +421,43 @@ to the top, since a copy of a file's code may come before the first function of 
 table, and `break c2.c:10` in gdb stops in `main`. Not with `--asan`, whose report reads the function's own file. The code
 is the same with and without `-g` (`tests/pathb-debug/run.sh`), and `tests/profile-ir` and `tests/nfcgrind` pass.
 
+## Windows x64
+
+`pathb-cc.rb --target=mingw64 --lto` (or `NFCXX_LTO=1`) stores the IR in a COFF object, in the same section with the same
+bytes, and `scripts/pathb-lto.rb` takes a link by MinGW-w64's `x86_64-w64-mingw32-g++`, `-gcc` or `-ld`. There is no nfcxx
+driver for this target, so the script runs the link itself with `--run`:
+
+```sh
+scripts/pathb-cc.rb --target=mingw64 --lto -c a.cpp -o a.o     # and b.cpp
+scripts/pathb-lto.rb --run -- x86_64-w64-mingw32-g++ a.o b.o -static -o prog.exe
+```
+
+`NFCXX_LTO_MODE=thin` is thin there. The merge, the passes and the exception to a link that fails are the same as on Linux.
+What differs:
+
+- **The section** is padded with zero bytes to a multiple of 4, which the reader skips between two units.
+- **The parts are not joined by `ld -r`.** MinGW's sorts `.pdata`, the unwinder's table of functions, by addresses that are
+  still relative to each part, so the entries of two parts mix and no longer match their relocations: the first exception ends
+  the program. It also resolves weak externals between the parts wrongly. The parts go into an archive instead, which the link
+  takes with `--whole-archive`.
+- **Internal names that cross a cut** therefore stay global, and get a name of their own (`X.ltoN.p`). So do the cells that the
+  linker keeps one of by name, `.refptr.X` and `__emutls_v.X`: without that, another file's variable `X` could be read instead.
+- **A DLL** exports every global name unless told which, so its module is merged and compiled in one piece, in thin mode too.
+  Its export table is read from the trial link. With a `.def` file, whose export can have another name than the symbol,
+  nothing is made internal.
+- **Objects are always fat** (`-fno-fat-lto-objects` is not done).
+
+Lua (33 units, linked with `-static`) runs in all three modes. `tests/pathb-windows/run.sh --lto=full|parts|thin` runs the
+corpora, each program merged with one more unit, and `tests/pathb-windows/lto.sh` has DLLs, archives and names that clash.
+All of it ran under Wine, not on Windows.
+
 ## What is not done
 
 - **Other targets.** The IR travels in a section of an ELF object for x86-64 or for the 32-bit x86 target, and the link
   step runs where a driver links with `cc`: the hosted links of nfcxx and nfcc and the `--freestanding` link. The 32-bit
   target has no driver link (its programs are free-standing, linked by `ld`), so there the step is run on the linker's
   own command, `scripts/pathb-lto.rb --dir=TMP -- ld -m elf_i386 -o prog rt.o a.o b.o`, which prints the command to run
-  (`tests/lto/run.sh`); its objects are always fat. Not done: MinGW (`--target=mingw64`: COFF objects, no driver link
-  either, and the harness has to be set up with MinGW installed), C-SKY (`scripts/nfcxx-csky.rb`, its own link, no
+  (`tests/lto/run.sh`); its objects are always fat. Windows x64 has a section above. Not done: C-SKY (`scripts/nfcxx-csky.rb`, its own link, no
   toolchain at hand) and Mach-O (no macOS host at hand). A compile for those stores no IR and says so only with
   `NFCXX_LTO_VERBOSE=1`.
 - **`.cu` host units** store no IR: the host half of a CUDA unit is tied to its device image.
