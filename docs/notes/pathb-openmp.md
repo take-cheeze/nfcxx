@@ -147,8 +147,8 @@ backend, where the pragmas have no effect, and the message says so. `nfcc` gives
 ## GCC's own tests
 
 The programs of GCC 13.3's `libgomp/testsuite` (`libgomp.c`, `libgomp.c++`, `libgomp.c-c++-common`, the last in both languages: 1064 runs)
-are a good check. They are GPL, so they are not here. In December 2026: 811 give the same exit status and output as with GCC, 184 are refused
-(most for the list above), 61 do not build or run with GCC itself here, and 8 print something that changes from run to run.
+are a good check. They are GPL, so they are not here. In December 2026: 900 give the same exit status and output as with GCC, 94 are refused
+(most for the list above), 61 do not build or run with GCC itself here, and 9 print something that changes from run to run.
 None fails when it runs.
 
 ## Tests

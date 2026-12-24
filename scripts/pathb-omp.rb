@@ -267,7 +267,7 @@ module PathbOmp
       code_of(f).each do |c|
         PathbOmp.each_form(c) do |y|
           next unless y[0] == "let" && y[3].is_a?(Array)
-          from = y[3][0] == "load" ? refs[y[3][2]] : y[3][0] == "bitcast" ? flags[y[3][2]] : nil
+          from = %w[load load.v].include?(y[3][0]) ? refs[y[3][2]] : y[3][0] == "bitcast" ? flags[y[3][2]] : nil
           flags[y[1]] = from if from
         end
       end
@@ -275,8 +275,8 @@ module PathbOmp
         PathbOmp.each_form(c) do |y|
           (y.size - 1).downto(0) do |i|
             z = y[i]
-            at = { "store" => z[2], "copy" => z[2] }[PathbOmp.head(z)] if z.is_a?(Array)
-            y.insert(i + 1, ["store", "int", flags[at], %w[const int 1]]) if at && flags[at] && z[2] != "&"
+            next unless z.is_a?(Array) && %w[store store.v copy].include?(z[0]) && flags[z[2]]
+            y.insert(i + 1, ["store", "int", flags[z[2]], %w[const int 1]])
           end
         end
       end

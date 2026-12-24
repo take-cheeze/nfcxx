@@ -3,7 +3,6 @@
 #include <string.h>
 int x = 6, n, lo = 1000, hi = -1;
 double d, e2;
-long double ld;
 float f = 3;
 unsigned char c = 9;
 struct { int a : 5, b : 11; } bf = {3, 100};
@@ -38,12 +37,6 @@ int main(void)
 #pragma omp atomic compare
   d = d == 0.0 ? 5.0 : d;
   printf("%g\n", d);
-#pragma omp atomic compare
-  ld = ld == -0.0L ? 5.0L : ld;
-  printf("%Lg\n", ld);
-#pragma omp atomic compare
-  ld = ld == 0.0L ? 5.0L : ld;
-  printf("%Lg\n", ld);
 #pragma omp atomic compare
   f = 2.5f < f ? 2.5f : f;
 #pragma omp atomic compare

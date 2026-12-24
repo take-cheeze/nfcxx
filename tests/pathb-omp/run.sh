@@ -50,6 +50,8 @@ limit; one taskred.cpp taskred-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanit
 limit; one sections2.cpp sections2-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
 limit; one captures.cpp captures-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
 limit; one cxx.cpp asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
+# long double: Path B refuses it on arm64 (docs/notes/pathb-longdouble.md)
+[ "$(uname -m)" = x86_64 ] && for o in 0 2; do limit; one atomiccmpld.c "atomiccmpld-O$o" ./nfcxx --backend=pathb -O$o -fopenmp & done
 [ "$(uname -m)" = x86_64 ] && { limit; one cxx.cpp lto ./nfcxx --backend=pathb -O2 -fopenmp -flto & }
 limit; one atomics.c noexcept ./nfcxx --backend=pathb -O2 -fopenmp -fno-exceptions &
 for o in 0 2; do limit; one cancel4.cpp "cancel4-O$o" ./nfcxx --backend=pathb -O$o -fopenmp -fno-exceptions & done

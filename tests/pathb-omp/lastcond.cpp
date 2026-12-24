@@ -47,6 +47,10 @@ int main()
   for (int i = 0; i < 30; i++) if (i % 11 == 3) d = i;
 #pragma omp simd collapse(2) lastprivate(conditional: e)
   for (int i = 0; i < 5; i++) for (int j = 0; j < 5; j++) if (i * j == 6) e = i * 10 + j;
+  volatile int vol = -7;
+#pragma omp parallel for lastprivate(conditional: vol) schedule(dynamic) num_threads(4)
+  for (int i = 0; i < 90; i++) if (i % 13 == 6) vol = i;
+  printf("%d\n", vol);
   int sum = 0, big = -1, w = -1, pre[64];
 #pragma omp parallel for reduction(inscan, +: sum) lastprivate(conditional: big, w) num_threads(4)
   for (int i = 0; i < 64; i++) {

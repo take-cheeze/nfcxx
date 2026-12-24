@@ -3845,8 +3845,11 @@ static void ir_omp_bits(an_expr_node_ptr e, an_expr_node_ptr x, ir_val at)
   b = ir_operand(e, 1);
   if (ir_omp_opk(e) == (int)eok_eq && a != NULL && b != NULL && (ir_is_float(a->type) || ir_is_x87(a->type)) && (ir_omp_same(a, x) || ir_omp_same(b, x)) && ir_omp_nsub < 31) {
     ir_val o = ir_temp(at.t), v = ir_rval(ir_omp_same(a, x) ? b : a);
-    int i, n = ir_is_x87(at.t) ? 10 : (int)ir_size_of(at.t);
+    int i, n = (int)ir_size_of(at.t);
     char *r = NULL;
+#if !defined(__aarch64__)
+    if (ir_is_x87(at.t)) n = 10;      /* the rest is padding */
+#endif
     ir_store(at.t, o.s, v.s, 0);
     for (i = 0; i < n; i += 8) {
       const char *ut = ir_uty(n - i >= 8 ? 8 : n - i), *pt = ir_fmt("(ptr %s)", ut);

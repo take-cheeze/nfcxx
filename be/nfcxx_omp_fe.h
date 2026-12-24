@@ -919,7 +919,11 @@ static void nfcxx_omp_item_as(const char *clause, const char *op, const char *it
     if (!C_mode()) (void)nfcxx_omp_hide(nfcxx_omp_key("V:", item), nfcxx_omp_cat("__builtin_addressof(", text, ")", (char *)NULL));
     if (op == NULL || !nfcxx_omp_declared(op)) return;
   }
-  if (C_mode()) { if (op != NULL) nfcxx_omp_block_reduction(op, item, text); return; }
+  if (C_mode()) {
+    if (op != NULL) nfcxx_omp_block_reduction(op, item, text);
+    if (strcmp(clause, "detach") == 0) (void)nfcxx_omp_hide(nfcxx_omp_key("D:", item), nfcxx_omp_cat("&(", item, ")", (char *)NULL));      /* the task sets it: no warning */
+    return;
+  }
   e = nfcxx_omp_hide(nfcxx_omp_key(text == item ? "V:" : "S0:", item), nfcxx_omp_cat("__builtin_addressof(", text, ")", (char *)NULL));
   t = nfcxx_omp_item_type(e);
   if (strcmp(clause, "copyin") == 0 && (v = nfcxx_omp_item_var(e)) != NULL && v->is_thread_local)
