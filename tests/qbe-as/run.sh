@@ -63,21 +63,22 @@ encoder() { # ARCH AS OBJCOPY [OPTION...]: ARCH-encode.h without text gives the 
     echo "ok $a encoder: $out"
   else echo "FAIL $a encoder: $out"; grep Error "$e.err" | head; fail=1; fi
 }
-driver_builds() { # pathb-cc.rb in a tree of its own, where it has to build the assembler
+driver_builds() { # pathb-cc.rb in a tree of its own, where it has to build the assembler and tools/pathb-cg
   local t=$work/tree c=scripts/pathb-cc.rb i pids=() ok=1
   mkdir -p "$t/build" "$t/tools" "$t/no-c++"
-  cp -r scripts "$t/scripts"; cp -r tools/qbe-as "$t/tools/qbe-as"; ln -s "$repo/build/qbe" "$repo/build/pathb" "$t/build/"
+  cp -r scripts "$t/scripts"; cp -r tools/qbe-as tools/pathb-cg "$t/tools/"; ln -s "$repo/build/qbe" "$repo/build/pathb" "$t/build/"
   for i in "$repo"/*; do [ -e "$t/$(basename "$i")" ] || ln -s "$i" "$t/"; done
   export PATHB_CPFE=${PATHB_CPFE:-$repo/build/pathb/cmake/bin/cpfe}
   printf '#!/bin/sh\necho "$0" >> "%s/cxx.log"\nexit 1\n' "$t" > "$t/no-c++/c++"; chmod +x "$t/no-c++/c++"
-  # no C++ compiler: cc assembles, it is tried once, and asking for qbe-as is an error
+  # no C++ compiler: QBE and cc do it, each tool is tried once, and asking for one is an error
   for i in 1 2; do PATH="$t/no-c++:$PATH" "$t/$c" -c "$work/a.cc" -o "$t/none$i.o" 2> "$t/err" && [ ! -s "$t/err" ] || ok=0; done
   [ -e "$t/build/qbe-as/qbe-as.failed" ] && [ ! -e "$t/build/qbe-as/qbe-as" ] || ok=0
-  [ "$(wc -l < "$t/cxx.log")" -le "$(ls tools/qbe-as/*.cpp | wc -l)" ] || ok=0
+  [ "$(wc -l < "$t/cxx.log")" -le "$(ls tools/qbe-as/*.cpp tools/pathb-cg/*.cpp | wc -l)" ] || ok=0
   NFCXX_PATHB_AS=qbe-as "$t/$c" -c "$work/a.cc" -o "$t/o.o" 2> /dev/null && ok=0
+  [ "$(uname -m)" != x86_64 ] || { NFCXX_PATHB_CODEGEN=own "$t/$c" -c "$work/a.cc" -o "$t/o.o" 2> /dev/null && ok=0; }
   [ $ok = 1 ] || { echo "FAIL the driver without a C++ compiler"; cat "$t/err"; fail=1; }
-  # several compiles at once build it once, with c++ and not CXX
-  ok=1; rm "$t/build/qbe-as/qbe-as.failed"
+  # several compiles at once build them once, with c++ and not CXX
+  ok=1; rm -f "$t/build/qbe-as/qbe-as.failed" "$t/build/pathb-cg/pathb-cg.failed"
   for i in 1 2 3 4; do CXX=/nonexistent "$t/$c" -c "$work/a.cc" -o "$t/$i.o" & pids+=($!); done
   for i in "${pids[@]}"; do wait "$i" || ok=0; done
   [ -x "$t/build/qbe-as/qbe-as" ] && ! compgen -G "$t/build/qbe-as/tmp*" > /dev/null || ok=0
