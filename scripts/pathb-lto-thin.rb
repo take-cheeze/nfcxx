@@ -183,6 +183,7 @@ module PathbLtoThin
   def plan_with_virtual_calls(mods)
     group = mods.select(&:ok)
     group = group.select { |m| m.unit.layout == group[0].unit.layout }
+    PathbLtoDevirt.layout = group[0].unit.layout if group[0]
     all = ENV["NFCXX_LTO_DEVIRT"] == "0" ? {} : PathbLtoDevirt.hierarchy(group.flat_map { |m| m.unit.forms.map(&:text) })
     if all.empty?
       plan(mods)

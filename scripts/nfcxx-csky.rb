@@ -24,6 +24,8 @@ link = []    # everything the link takes, in order: a source is replaced by its 
 sources = {} # index into link => source
 cpu = "ck803"
 float_abi = "soft"
+lto = nil    # -flto, -flto=thin: link-time optimization (docs/notes/pathb-lto.md, "C-SKY")
+fat = nil    # -ffat-lto-objects, -fno-fat-lto-objects
 until args.empty?
   a = args.shift
   case a
@@ -33,6 +35,11 @@ until args.empty?
   # floats in FPU registers across calls: the libraries here pass them in the general ones
   when "-mfloat-abi=hard", "-mhard-float" then die("--target=csky: only -mfloat-abi=soft and softfp are supported")
   when /\A-mcpu=/ then die("--target=csky: unsupported CPU #{a}")
+  when "-flto", /\A-flto=(?:auto|full|jobserver|\d+)\z/ then lto = "full"
+  when "-flto=thin" then lto = "thin"
+  when "-fno-lto" then lto = nil
+  when "-ffat-lto-objects" then fat = true
+  when "-fno-fat-lto-objects" then fat = false
   when "-c" then compile_only = true
   when "-S", "-E", "--emit-c", "-shared" then die("--target=csky: #{a} is not supported")
   when "-o" then out = args.shift or die("-o needs a file")
@@ -72,6 +79,11 @@ machine << "-mfloat-abi=#{float_abi}" if float_abi == "softfp"
 link_machine = cpu.end_with?("803e", "803ef") ? machine + ["-Wl,--no-warn-mismatch"] : machine
 front += ["--csky-cpu=#{cpu}", "--csky-float-abi=#{float_abi}"]
 pathb_cc = File.join(__dir__, "pathb-cc.rb")
+compile_env = { "CSKY_PREFIX" => prefix }
+if lto
+  compile_env["NFCXX_LTO"] = "1"
+  compile_env["NFCXX_LTO_SLIM"] = "1" if fat == false
+end
 status = 0
 Dir.mktmpdir("nfcxx-csky") do |tmp|
   sources.each do |i, src|
@@ -82,7 +94,7 @@ Dir.mktmpdir("nfcxx-csky") do |tmp|
     opts = front.dup
     # .c compiled by nfcxx is C++, as with the host targets; nfcc compiles it as C
     opts.unshift("-std=c11") if src.end_with?(".c") && opts.none? { |o| o.start_with?("-std=") } && cc_driver
-    system({ "CSKY_PREFIX" => prefix }, RbConfig.ruby, pathb_cc, "--target=csky", *opts, src, "-o", obj)
+    system(compile_env, RbConfig.ruby, pathb_cc, "--target=csky", *opts, src, "-o", obj)
     unless $?.success?
       status = $?.exitstatus || 1
       break
@@ -94,8 +106,15 @@ Dir.mktmpdir("nfcxx-csky") do |tmp|
   rt = IO.popen({ "CSKY_PREFIX" => prefix }, [RbConfig.ruby, File.join(__dir__, "csky-rt.rb")], &:read).chomp
   die("cannot build lib/csky", 1) unless $?.success?
   link << rt
-  system("#{prefix}#{cc_driver && sources.values.all? { |s| s.end_with?(".c") } ? "gcc" : "g++"}", *link_machine, *link,
-         "-o", out || "a.out")
+  command = ["#{prefix}#{cc_driver && sources.values.all? { |s| s.end_with?(".c") } ? "gcc" : "g++"}", *link_machine, *link,
+             "-o", out || "a.out"]
+  if lto
+    text = IO.popen({ "CSKY_PREFIX" => prefix, "NFCXX_LTO_MODE" => lto },
+                    [RbConfig.ruby, File.join(__dir__, "pathb-lto.rb"), "--dir=#{File.join(tmp, "lto")}", "--", *command], &:read)
+    die("the link-time optimization failed", 1) unless $?.success?
+    command = text.split("\n")
+  end
+  system(*command)
   status = $?.exitstatus || 1
 end
 exit(status)

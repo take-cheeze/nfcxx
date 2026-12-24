@@ -1,0 +1,4 @@
+1
+inferred: (call-effects "first" (returns (ptr int) (from-arg 1 0 exclusive) (from-arg 0 0 exclusive)) (nothrow) (noescape) (closed) (args (addr int) (addr int)))
+first: lifetime-signature: %1
+main: inactive-loan: B
