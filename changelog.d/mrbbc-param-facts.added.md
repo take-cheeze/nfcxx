@@ -1,0 +1,1 @@
+- Compiled Ruby drops more class checks in a closed world: a method's parameters, and instance variables with an attribute writer, take the class that every call in the program passes (`--no-param-facts` turns it off), and a method of a program class no longer tests that its own `self` is an object. The RPG Maker 2000 simulator runs 8 % more battles per second.

@@ -1,5 +1,5 @@
 main pc 35 new recv cls:Root
-main pc 38 go recv inst:Root
+main pc 38 go recv instx:Root
 main/0/go pc 4 helper recv inst:Root
 main/1/go pc 4 helper recv none
 main/2/go pc 4 helper recv inst:Kid

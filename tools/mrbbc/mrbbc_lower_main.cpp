@@ -418,6 +418,8 @@ int main(int argc, char** argv) {
       options.recv_guards = false;
     } else if (arg == "--no-call-facts") {
       options.call_facts = false;
+    } else if (arg == "--no-param-facts") {
+      options.param_facts = false;
     } else if (arg == "--no-static-dynamic-sends") {
       options.static_dynamic_sends = false;
     } else if (arg == "--static-mixins") {

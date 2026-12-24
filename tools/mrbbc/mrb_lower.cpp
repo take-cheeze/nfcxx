@@ -1216,6 +1216,14 @@ std::set<const mrb::Irep *> g_init_ireps;
 std::map<std::string, int> g_const_val_pool;
 std::map<std::string, int> g_unique_ret_fact;
 std::map<std::pair<int, std::string>, int> g_class_ret_fact;
+// - g_param_fact: a body with required parameters only -> its parameters' registers with a TyK that every call of its name
+//   passes. g_param_facts: the options allow them (nothing outside the program calls its methods).
+std::map<const mrb::Irep *, std::map<std::uint32_t, int>> g_param_fact;
+bool g_param_facts = false;
+bool param_facts_wanted(const LowerOptions &o) {
+  return o.param_facts && !o.module_mode && o.world_methods.empty() && o.entry_points.empty() && o.native_methods.empty() &&
+         o.native_owners.empty() && o.typed_natives.empty() && o.untyped_natives.empty() && o.module_natives.empty();
+}
 // A nested class a GETMCNST of it proves (type_class_prepare): (base full name, member name) -> the member's full name,
 // when A::M is a program class with an exact chain and M is assigned nowhere (A's own M wins over any ancestor's). A
 // GETMCNST in type_facts threads a cls fact through it from a class or module base fact.
@@ -5749,6 +5757,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_shared_dispatch = options.shared_dispatch;
   g_direct_static_sends = options.direct_static_sends;
   g_call_facts = options.call_facts;
+  g_param_facts = param_facts_wanted(options);
   g_static_dyn_sends = options.static_dynamic_sends;
   g_typed_natives = &options.typed_natives;
   g_untyped_natives = &options.untyped_natives;
@@ -5877,6 +5886,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_pointer_bytes = options.pointer_bytes;
   g_direct_static_sends = options.direct_static_sends;
   g_call_facts = options.call_facts;
+  g_param_facts = param_facts_wanted(options);
   g_static_dyn_sends = options.static_dynamic_sends;
   g_typed_natives = &options.typed_natives;
   g_untyped_natives = &options.untyped_natives;
@@ -5970,6 +5980,13 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
     }
   };
   walk(module.root, "main");
+  for (const auto &pf : g_param_fact) {
+    const auto mn = sh.method_names.find(pf.first);
+    for (const auto &r : pf.second)
+      out.push_back("param " + (mn == sh.method_names.end() ? std::string("?") : mn->second) + " " + std::to_string(r.first) + " " + kind_name(r.second));
+  }
+  for (const auto &iv : g_ivar_pool)
+    out.push_back("ivar " + g_fact_classes.at(static_cast<std::size_t>(iv.first.first)) + " " + iv.first.second + " " + kind_name(iv.second));
   return out;
 }
 
@@ -6771,6 +6788,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_shared_dispatch = options.shared_dispatch;
   g_direct_static_sends = options.direct_static_sends;
   g_call_facts = options.call_facts;
+  g_param_facts = param_facts_wanted(options);
   g_static_dyn_sends = options.static_dynamic_sends;
   g_typed_natives = &options.typed_natives;
   g_untyped_natives = &options.untyped_natives;

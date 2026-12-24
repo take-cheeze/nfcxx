@@ -2182,6 +2182,10 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
   const std::size_t n = insns.size();
   TypeFacts out(n);
   if (n == 0) return out;
+  if (seed == nullptr) {  // (what every call passes: the ENTER of a body with required parameters only, as a seed's)
+    const auto pf = g_param_fact.find(&irep);
+    if (pf != g_param_fact.end() && insns[0].op == mrb::OP_ENTER) seed = &pf->second;
+  }
   std::map<std::size_t, std::size_t> index;
   for (std::size_t i = 0; i < n; ++i) index[insns[i].pc] = i;
   const std::set<std::size_t> landing = landing_pcs(irep, insns);  // (a MOVE before a send reaches it only on a fallthrough)
@@ -2209,7 +2213,8 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
   }
   for (std::size_t i = 0; i < n; ++i) {
     const mrb::Insn &in = insns[i];
-    if (in.op == mrb::OP_JMPUW) top.insert(jump_target(in, s16(in.args.at(0))));
+    // (with no catch table there is no clause to run on the way: a JMP)
+    if (in.op == mrb::OP_JMPUW && !irep.catches.empty()) top.insert(jump_target(in, s16(in.args.at(0))));
     if (in.op == mrb::OP_ENTER && seed == nullptr) {
       for (std::size_t j = i + 1; j < n; ++j) {
         top.insert(insns[j].pc);
@@ -2393,8 +2398,8 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
       forget_captured();
       forget_from(a);
       if (!has_blk && !sname.empty()) {
-        if (ty_is_inst(recv_k)) {
-          const int cid = (recv_k - kTyObj) / 2;
+        if (ty_is_inst(recv_k) || ty_is_inst_x(recv_k)) {
+          const int cid = ty_is_inst(recv_k) ? (recv_k - kTyObj) / 2 : inst_x_id(recv_k);
           const auto cr = g_class_ret_fact.find({cid, sname});
           if (cr != g_class_ret_fact.end() && cr->second != kTyNone) f[a] = cr->second;
         }
@@ -2459,6 +2464,186 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
   return out;
 }
 
+// PARAM_FACTS (not a bc2cpp rule): what the program's calls of a name pass. A parameter of a method holds only what some send of its name
+// in the program passes, and an instance variable with an attribute writer only what a SETIV or a send of the writer's name
+// assigns, so long as no other call reaches the method. The names for which another may:
+// - a name the runtime calls by itself or defines (mruby_builtin_name, runtime_calls), an alias's, one a native or the
+//   embedder calls (native_names, keep_names; param_facts_wanted refuses the options that name others);
+// - a name that is a Symbol or String literal (`method(:x)`, `map(&:x)`, `send("x")`), or the value of the def or attr_accessor that
+//   makes it (`private def x`) where that may be used; a `super` in a method of the name.
+// And none at all when a name may be made at run time: a Symbol made from a String, a send family call or a lookup whose name
+// is not a literal, a list of the program's methods, Marshal, define_method or run-time accessors.
+struct ParamSites {
+  bool any = false;                 // the rule applies to the program
+  std::set<std::string> refused;    // the names it leaves out
+  struct Site {
+    const mrb::Irep *irep;
+    std::size_t idx;
+    std::uint32_t base;
+    unsigned n;
+  };
+  std::map<std::string, std::vector<Site>> sites;  // the sends of each name a method or a writer of the program has
+  bool ok(const std::string &name) const { return any && refused.count(name) == 0; }
+};
+// Whether R[a] after insns[i] is dropped: the next instruction overwrites it unread, or ends a body whose value is dropped.
+bool value_dropped(const std::vector<mrb::Insn> &insns, std::size_t i, std::uint32_t a, bool body_dropped) {
+  if (i + 1 >= insns.size()) return body_dropped;
+  const mrb::Insn &q = insns[i + 1];
+  switch (q.op) {
+    case mrb::OP_STOP: case mrb::OP_RETNIL:
+      return true;
+    case mrb::OP_RETURN:
+      return body_dropped || q.args.at(0) != a;
+    case mrb::OP_TDEF: case mrb::OP_SDEF: case mrb::OP_LOADSELF: case mrb::OP_LOADNIL: case mrb::OP_LOADTRUE: case mrb::OP_LOADFALSE:
+    case mrb::OP_LOADSYM: case mrb::OP_LOADL: case mrb::OP_GETCONST: case mrb::OP_OCLASS: case mrb::OP_STRING:
+    case mrb::OP_LOADI_0: case mrb::OP_LOADI_1: case mrb::OP_LOADI_2: case mrb::OP_LOADI_3: case mrb::OP_LOADI8:
+      return q.args.at(0) == a;
+    case mrb::OP_MOVE:
+      return q.args.at(0) == a && q.args.at(1) != a;
+    default:
+      return false;
+  }
+}
+ParamSites param_sites(Shared &sh, const mrb::Irep &root) {
+  static const std::set<std::string> runtime_calls = {
+      "initialize", "initialize_copy", "initialize_dup", "initialize_clone", "inherited", "included", "extended", "prepended",
+      "method_added", "singleton_method_added", "method_missing", "respond_to_missing?", "const_missing", "call", "result",
+      "succ", "dig", "each", "exception", "coerce", "to_proc", "to_str", "to_ary", "to_hash", "to_int", "to_path", "to_io",
+      "write", "read", "marshal_dump", "marshal_load", "_dump", "_load", "message", "full_message", "detailed_message",
+      "backtrace", "hash", "eql?", "deconstruct", "deconstruct_keys", "rand", "bytes", "to_json"};
+  static const std::set<std::string> makes_names = {
+      "to_sym", "intern", "methods", "public_methods", "private_methods", "protected_methods", "singleton_methods",
+      "instance_methods", "public_instance_methods", "private_instance_methods", "__method__", "__callee__", "all_symbols",
+      "define_method", "define_singleton_method", "to_proc", "symbolize_keys", "transform_keys", "members", "attr", "binding", "local_variables",
+      "parameters", "undefined_instance_methods", "attached_object", "local_variable_get"};
+  static const std::set<std::string> takes_name = {"send", "__send__", "public_send", "method", "public_method", "singleton_method",
+                                                   "instance_method", "public_instance_method", "respond_to?", "method_defined?"};
+  // these take the name of a method as their last (inject) or first (to_enum) argument, when they are given one
+  static const std::set<std::string> may_take_name = {"inject", "reduce", "to_enum", "enum_for"};
+  ParamSites p;
+  if (!g_param_facts || sh.dm_id >= 0 || sh.dm_dynamic || sh.dyn_names || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 ||
+      sh.singleton_alias_dyn || !sh.native_names.empty())
+    return p;
+  p.any = true;
+  p.refused.insert(sh.keep_names.begin(), sh.keep_names.end());
+  p.refused.insert(sh.direct_no_bind.begin(), sh.direct_no_bind.end());
+  p.refused.insert(runtime_calls.begin(), runtime_calls.end());
+  for (const auto &al : sh.aliases) p.refused.insert({al.first, al.second});
+  for (const auto &m : sh.methods_named) {
+    if (mruby_builtin_name(m.first)) p.refused.insert(m.first);
+  }
+  for (const auto &mn : sh.method_names) {
+    for (const mrb::Irep *irep : irep_tree(*mn.first)) {
+      for (const mrb::Insn &in : decode_lowered(*irep)) {
+        if (in.op == mrb::OP_SUPER) p.refused.insert(mn.second);
+      }
+    }
+  }
+  std::set<const mrb::Irep *> dropped{&root};  // the class bodies whose value nothing reads (and the main program)
+  for (const mrb::Irep *irep : irep_tree(root)) {
+    const std::vector<mrb::Insn> insns = decode_lowered(*irep);
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      if (insns[i].op == mrb::OP_EXEC && insns[i].args.at(1) < irep->reps.size() &&
+          value_dropped(insns, i, insns[i].args.at(0), dropped.count(irep) != 0))
+        dropped.insert(&irep->reps[insns[i].args.at(1)]);
+    }
+  }
+  for (const mrb::Irep *irep : irep_tree(root)) {
+    const std::vector<mrb::Insn> insns = decode_lowered(*irep);
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      if (in.op == mrb::OP_INTERN || in.op == mrb::OP_SYMBOL || in.op == mrb::OP_DEF) {
+        p.any = false;
+        return p;
+      }
+      if ((in.op == mrb::OP_TDEF || in.op == mrb::OP_SDEF) && !value_dropped(insns, i, in.args.at(0), dropped.count(irep) != 0))
+        p.refused.insert(sym_at(*irep, in.args.at(1), in.pc));
+      if (in.op == mrb::OP_STRING && in.args.at(1) < irep->pool.size() && irep->pool[in.args[1]].kind == mrb::Pool::Kind::Str) {
+        const std::string &text = irep->pool[in.args[1]].s;
+        if (sh.methods_named.count(text) != 0) p.refused.insert(text);
+        continue;
+      }
+      if ((in.op == mrb::OP_GETCONST || in.op == mrb::OP_GETMCNST) && sym_at(*irep, in.args.at(1), in.pc) == "Marshal") {
+        p.any = false;
+        return p;
+      }
+      if (in.op == mrb::OP_LOADSYM) {
+        // (an attribute's or a visibility call's own name calls nothing)
+        std::size_t j = i + 1;
+        while (j < insns.size() && insns[j].op == mrb::OP_LOADSYM) ++j;
+        static const std::set<std::string> declares = {"attr_reader", "attr_writer", "attr_accessor", "private", "public", "protected"};
+        // (more than 14 names are one ARRAY of the LOADSYMs' registers and a splat)
+        const std::uint32_t first = j < insns.size() && !insns[j].args.empty() ? insns[j].args[0] : 0;
+        const bool list = j + 1 < insns.size() && insns[j].op == mrb::OP_ARRAY && first != 0 && insns[j + 1].op == mrb::OP_SSEND &&
+                          insns[j + 1].args.at(0) + 1 == first && insns[j + 1].args.at(2) == 15;
+        const std::uint32_t names = list ? insns[j].args.at(1) : 0;
+        if (list) ++j;
+        const bool decl = j < insns.size() && insns[j].op == mrb::OP_SSEND &&
+                          declares.count(sym_at(*irep, insns[j].args.at(1), insns[j].pc)) != 0 &&
+                          sh.defined.count(sym_at(*irep, insns[j].args.at(1), insns[j].pc)) == 0 &&
+                          (list ? in.args.at(0) >= first && in.args[0] < first + names
+                                : (insns[j].args.at(2) & 0x0fu) < 15 && in.args.at(0) > first &&
+                                      in.args[0] <= first + (insns[j].args.at(2) & 0x0fu)) &&
+                          value_dropped(insns, j, insns[j].args[0], dropped.count(irep) != 0);
+        if (!decl) p.refused.insert(sym_at(*irep, in.args.at(1), in.pc));
+        continue;
+      }
+      if (!is_send(in.op)) continue;
+      const std::string name = sym_at(*irep, in.args.at(1), in.pc);
+      if (makes_names.count(name) != 0) {
+        p.any = false;
+        return p;
+      }
+      if (takes_name.count(name) != 0) {
+        std::string lit;
+        const bool zero = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0;
+        if (zero || (in.args.at(2) & 0x0fu) == 15 || !literal_name(*irep, insns, i, in.args.at(0) + 1, lit)) {
+          p.any = false;
+          return p;
+        }
+        p.refused.insert(lit);  // (a String literal too)
+      }
+      if (may_take_name.count(name) != 0 && (in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND) && in.args.at(2) != 0) {
+        const bool last = name == "inject" || name == "reduce";
+        std::string lit;
+        if (in.args.at(2) >= 15 || !literal_name(*irep, insns, i, in.args.at(0) + (last ? in.args.at(2) : 1), lit)) {
+          p.any = false;
+          return p;
+        }
+        p.refused.insert(lit);
+      }
+      if (sh.methods_named.count(name) == 0) continue;
+      const bool zero = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0;
+      const unsigned args = zero ? 0 : in.args.at(2);
+      if (args >= 15) p.refused.insert(name);  // a splat or keywords
+      else p.sites[name].push_back({irep, i, in.args.at(0), args});
+    }
+  }
+  return p;
+}
+
+// Whether what the block body irep does cannot reach self (or make a block that does): its creator's self has not escaped.
+bool block_leaves_self(const mrb::Irep &irep) {
+  for (const mrb::Irep *b : irep_tree(irep)) {
+    for (const mrb::Insn &in : decode_lowered(*b)) {
+      switch (in.op) {
+        case mrb::OP_LOADSELF: case mrb::OP_SSEND: case mrb::OP_SSEND0: case mrb::OP_SSENDB: case mrb::OP_SUPER: case mrb::OP_ARGARY:
+        case mrb::OP_GETIV: case mrb::OP_SETIV: case mrb::OP_RETURN_BLK: case mrb::OP_BREAK: case mrb::OP_RAISEIF:
+          return false;
+        case mrb::OP_MOVE:
+          if (in.args.at(1) == 0) return false;
+          break;
+        case mrb::OP_GETUPVAR:
+          if (in.args.at(1) == 0) return false;
+          break;
+        default:
+          break;
+      }
+    }
+  }
+  return true;
+}
+
 // Cross-method class and value pools (CLASS_POOLS: bc2cpp's codegen_class_pools.rb):
 // - g_const_val_pool: bare constants assigned by OP_SETCONST whose sites all agree on a TyK.
 // - g_ivar_pool: (class_id, ivar) pairs assured by initialize before self escapes and whose SETIVs all agree on a TyK.
@@ -2469,6 +2654,7 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
   g_const_val_pool.clear();
   g_unique_ret_fact.clear();
   g_class_ret_fact.clear();
+  g_param_fact.clear();
   if (g_module_mode || sh.direct_disabled || g_self_fact.empty()) return;
 
   bool no_complex = false;
@@ -2480,8 +2666,15 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
                    sh.native_names.count("instance_variable_get") == 0 &&
                    sh.native_names.count("remove_instance_variable") == 0;
   std::set<std::string> blacklisted_ivars;
-  for (const auto &acc : sh.accessors) {
-    if (acc.second.second) blacklisted_ivars.insert(acc.second.first);
+  const ParamSites ps = param_sites(sh, root);
+  std::map<std::string, std::set<std::string>> writer_names;  // an instance variable's attribute writers, by PARAM_FACTS
+  for (const auto &mn : sh.methods_named) {
+    for (const int id : mn.second) {
+      const auto acc = sh.accessors.find(id);
+      if (acc == sh.accessors.end() || !acc->second.second) continue;
+      if (ps.ok(mn.first) && acc->second.first[0] == '@') writer_names[acc->second.first].insert(mn.first);
+      else blacklisted_ivars.insert(acc->second.first);
+    }
   }
   std::set<std::string> non_val_consts = {"Object", "Kernel", "BasicObject", "Numeric", "Comparable", "Enumerable",
                                           "TRUE",   "FALSE",  "NIL",         "ARGV",    "ENV",        "STDIN",
@@ -2502,7 +2695,9 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
         if (g_self_fact.count(irep) == 0) blacklisted_ivars.insert(sym_at(*irep, in.args.at(1), in.pc));
       } else if (is_send(in.op) && in.args.at(1) < irep->syms.size()) {
         const std::string sname = sym_at(*irep, in.args.at(1), in.pc);
-        if (sname == "instance_variable_set" || sname == "instance_variable_get" || sname == "remove_instance_variable")
+        // (allocate gives an instance that no initialize ran on)
+        if (sname == "instance_variable_set" || sname == "instance_variable_get" || sname == "remove_instance_variable" ||
+            sname == "allocate")
           ivar_safe = false;
       }
     }
@@ -2514,9 +2709,12 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
     for (std::size_t j = 1; j < kv.second.size(); ++j) has_subclass.insert(kv.second[j]);
   }
   std::map<std::pair<int, std::string>, bool> assured_ivars;
+  std::map<int, int> inits;  // (a class with two initialize bodies runs the last)
+  for (const mrb::Irep *init : g_init_ireps) ++inits[(g_self_fact.at(init) - kTyObj) / 2];
   if (ivar_safe && !g_subclass_unknown) {
     for (const mrb::Irep *init : g_init_ireps) {
       const int cid = (g_self_fact.at(init) - kTyObj) / 2;
+      if (inits.at(cid) != 1) continue;
       const std::string &scope = g_fact_classes.at(static_cast<std::size_t>(cid));
       if (has_subclass.count(scope) != 0 || g_class_chain.count(scope) == 0) continue;
       std::set<std::string> seen_get;
@@ -2533,6 +2731,7 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
             in.op == mrb::OP_LOADI32 || in.op == mrb::OP_ARGARY || in.op == mrb::OP_GETUPVAR) {
           continue;
         }
+        if (in.op == mrb::OP_BLOCK && g_param_facts && in.args.at(1) < init->reps.size() && block_leaves_self(init->reps[in.args.at(1)])) continue;
         if (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB) {
           // A SEND (e.g. Foo.new) cannot pass self unless LOADSELF ran first.
           continue;
@@ -2555,7 +2754,29 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
   scratch.static_mixins = sh.static_mixins;
   direct_static_prepare(scratch, root);
 
-  for (int iter = 0; iter < 3; ++iter) {
+  std::map<std::string, std::vector<const mrb::Irep *>> param_bodies;  // the bodies of PARAM_FACTS, by name
+  if (ps.any) {
+    for (const auto &mn : sh.method_names) {
+      const mrb::Irep *body = mn.first;
+      if (!ps.ok(mn.second) || sh.pruned.count(body) != 0) continue;
+      const std::vector<mrb::Insn> insns = decode_lowered(*body);
+      if (insns.empty() || insns[0].op != mrb::OP_ENTER) continue;
+      const std::uint32_t spec = insns[0].args.at(0), req = (spec >> 18) & 0x1f;
+      if (req != 0 && spec == req << 18) param_bodies[mn.second].push_back(body);
+    }
+  }
+
+  for (int iter = 0; iter < (ps.any ? 24 : 3); ++iter) {
+    std::map<const mrb::Irep *, TypeFacts> site_tf;  // (this round's facts of the functions with sends that PARAM_FACTS reads)
+    auto site_facts = [&](const ParamSites::Site &s, unsigned arg) {
+      auto it = site_tf.find(s.irep);
+      if (it == site_tf.end())
+        it = site_tf.emplace(s.irep, type_facts(*s.irep, decode_lowered(*s.irep), no_complex, nullptr, nullptr)).first;
+      const auto &f = it->second[s.idx];
+      const auto r = f.find(s.base + arg);
+      return r == f.end() ? static_cast<int>(kTyNone) : r->second;
+    };
+
     // 1. Constant value pools
     std::map<std::string, int> next_consts;
     std::set<std::string> bad_consts;
@@ -2631,11 +2852,33 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
           }
         }
       }
+      // what the sends of an attribute's writer assign, in every class that has the variable
+      std::map<std::string, int> written;  // (kTyNone: nothing proved)
+      for (const auto &wn : writer_names) {
+        bool any = false;
+        int joined = kTyNone;
+        for (const std::string &name : wn.second) {
+          const auto st = ps.sites.find(name);
+          if (st == ps.sites.end()) continue;
+          for (const ParamSites::Site &s : st->second) {
+            if (s.n != 1) continue;  // (raises)
+            const int k = site_facts(s, 1);
+            joined = any ? ty_join(joined, k) : k;
+            any = true;
+          }
+        }
+        if (any) written[wn.first] = joined;
+      }
       for (const auto &[key, _] : assured_ivars) {
         const std::string &scope = g_fact_classes.at(static_cast<std::size_t>(key.first));
         const std::string &iv = key.second;
         int joined = kTyNone;
         bool ok = true, any = false;
+        if (const auto w = written.find(iv); w != written.end()) {
+          joined = w->second;
+          any = true;
+          ok = joined != kTyNone;
+        }
         for (const std::string &anc : g_class_chain.at(scope)) {
           const auto akey = std::make_pair(anc, iv);
           if (raw_bad.count(akey) != 0) {
@@ -2720,7 +2963,7 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
         const auto mn = sh.method_names.find(body);
         if (mn == sh.method_names.end()) continue;
         const std::string &mname = mn->second;
-        if (mruby_builtin_name(mname) || sh.native_names.count(mname) != 0 || sh.direct_no_bind.count(mname) != 0 ||
+        if ((mruby_builtin_name(mname) && !g_param_facts) || sh.native_names.count(mname) != 0 || sh.direct_no_bind.count(mname) != 0 ||
             sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || sh.top.count(mname) != 0)
           continue;
         const auto it = body_ret.find(body);
@@ -2728,13 +2971,53 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
         const int cid = (g_self_fact.at(body) - kTyObj) / 2;
         const std::string &scope = g_fact_classes.at(static_cast<std::size_t>(cid));
         if (has_subclass.count(scope) != 0 || sh.methods_named[mname].size() != 1) continue;
+        // (a builtin's name: the instances of the class find its own method first)
+        if (mruby_builtin_name(mname) && chain_method_on(sh, scope, mname, -1) != sh.method_ids.at(body)) continue;
         next_class_ret[{cid, mname}] = it->second;
       }
     }
 
+    // the attribute readers of the pooled variables, on the classes whose instances find them (no subclass: assured_ivars)
+    if (g_param_facts) {
+      for (const auto &mn : sh.methods_named) {
+        if (sh.top.count(mn.first) != 0) continue;
+        for (const auto &iv : next_ivars) {
+          const std::string &scope = g_fact_classes.at(static_cast<std::size_t>(iv.first.first));
+          if (iv.first.second != "@" + mn.first) continue;
+          const int id = chain_method_on(sh, scope, mn.first, 0);
+          const auto acc = sh.accessors.find(id);
+          if (id >= 0 && acc != sh.accessors.end() && !acc->second.second && acc->second.first == iv.first.second)
+            next_class_ret[{iv.first.first, mn.first}] = iv.second;
+        }
+      }
+    }
+
+    // 4. Parameter facts
+    std::map<const mrb::Irep *, std::map<std::uint32_t, int>> next_params;
+    for (const auto &pb : param_bodies) {
+      const auto st = ps.sites.find(pb.first);
+      if (st == ps.sites.end()) continue;
+      for (const mrb::Irep *body : pb.second) {
+        const unsigned req = (decode_lowered(*body)[0].args.at(0) >> 18) & 0x1f;
+        for (unsigned arg = 1; arg <= req; ++arg) {
+          int joined = kTyNone;
+          bool any = false;
+          for (const ParamSites::Site &s : st->second) {
+            if (s.n != req) continue;  // (raises: an ArgumentError before the body)
+            const int k = site_facts(s, arg);
+            joined = any ? ty_join(joined, k) : k;
+            any = true;
+            if (joined == kTyNone) break;
+          }
+          if (joined != kTyNone) next_params[body][arg] = joined;
+        }
+      }
+    }
+
     if (next_consts == g_const_val_pool && next_ivars == g_ivar_pool && next_unique_ret == g_unique_ret_fact &&
-        next_class_ret == g_class_ret_fact)
+        next_class_ret == g_class_ret_fact && next_params == g_param_fact)
       break;
+    g_param_fact = std::move(next_params);
     g_const_val_pool = std::move(next_consts);
     g_ivar_pool = std::move(next_ivars);
     g_unique_ret_fact = std::move(next_unique_ret);

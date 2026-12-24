@@ -1,4 +1,4 @@
 main pc 34 new recv cls:Leaf
-main pc 37 go recv inst:Leaf
+main pc 37 go recv instx:Leaf
 main/0/go pc 4 tag_of recv inst:Root
 main/1/go pc 4 tag_of recv inst:Leaf

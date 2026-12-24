@@ -5788,6 +5788,41 @@ Per step in small loops (ns, before and with both): a counting loop 2.1 and 1.45
 takes about 9 s on the simulator's 790,000 lines of IL under CRuby (its build took 9 s in all), which is why it is not on by default.
 `frame_regs.rb` is its test; the suite runs that program with the pass, and collecting at each allocation, on every run.
 
+### Facts from every call of a name (`PARAM_FACTS`, `--no-param-facts`)
+
+On by default. A closed-world rule of `class_pools_prepare` with no bc2cpp counterpart. The facts of a body used to start with self only, so a
+method that takes its objects as parameters (`def hit(s, u)`) proved nothing about them, and an instance variable with an `attr_writer` had no
+fact, since any call could set it. Now:
+
+- **Parameters** (`g_param_fact`): for a name N, the join of what every send of N in the program passes, whatever its receiver, holds in each body of N with
+  required parameters only. `type_facts` starts there, as it does from a `spec_call` seed (whose facts win).
+- **Attributes**: the sends of `name=` join the SETIVs of the variable, and a reader found on a class of proven receiver returns the variable's fact.
+- **self**: a body of a class whose superclasses are the program's up to Object does not test that self is an object of the plain kind
+  (`self_is_object`); the class's number and slots are still tested (`ivar_direct_guard`). A runtime class that the program reopens (`class Complex`) keeps
+  the test: its instances may be of another kind. `kRuntimeClasses` lists them, and `facts/run.sh` checks the list against the runtime's.
+
+Each round of the pools is derived from facts that hold, starting with none, so stopping at any round is sound (24 at most; the simulator needs that a class
+found in one method reaches the methods it calls, one level a round).
+
+It holds only if no other call reaches the method (`param_sites`). A name is left out when the runtime or an embedder may call it (`mruby_builtin_name`,
+`runtime_calls`, natives, `--keep-names`), when it is an alias's, when it is a Symbol or String literal anywhere (`send(:x)`, `method(:x)`, `map(&:x)`), when the value of the
+`def` or `attr_accessor` that makes it is used, when a method of the name has a `super`, and when a call of it has a splat or keywords. The rule is off for the whole program
+when a name may be made at run time (`to_sym`, an interpolated Symbol, `methods`, a `send` family call or `inject` whose name is no literal, `define_method`, Marshal), in
+module mode, and with natives, a world's methods or entry points. **A new runtime function that calls a program's method by a name that is not a builtin's must add the name to `runtime_calls`.**
+A program that calls `allocate`, or that gives a class two `initialize` bodies, has no facts for the variables they leave unset.
+
+An "Integer" fact saves no test: the fast path tests for a small integer and an overflow all the same. The gain is in receivers. Elements of an Array have no fact (`s.unit[t]`), so
+the class word is still tested there.
+
+| `rpg2k.rb`, battles/s on one core | `--no-param-facts` | default |
+| --- | --- | --- |
+| default | 1,670 | 1,805 |
+| `MRBBC_FRAME_REGS=1` | 1,777 | 1,925 |
+
+The lowered IR is 16 % shorter; lowering it takes 0.66 s instead of 0.50 s.
+
+The tests are `param_facts*.rb` (the `open` ones break the assumption), and `facts/param_facts.rb` and `facts/param_facts_dyn.rb` for what is proved.
+
 ## Deviations from mruby
 
 - **Integer overflow.** mruby promotes an integer past 64 bits (an overflowing `+ - *`, `INT_MIN / -1`) to a Bignum, and so

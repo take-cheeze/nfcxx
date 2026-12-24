@@ -4393,7 +4393,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       }
       if (need > 0) {
         c.ivar_cref = self_cls->second;
-        c.ivar_ok = ivar_direct_guard(c, g_ivar_fam.at(self_cls->second), need);
+        c.ivar_ok = ivar_direct_guard(c, g_ivar_fam.at(self_cls->second), need, self_is_object(irep));
       }
     }
   }

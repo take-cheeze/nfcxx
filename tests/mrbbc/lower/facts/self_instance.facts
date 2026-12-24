@@ -1,5 +1,6 @@
 main pc 24 new recv cls:Plane
-main pc 32 ox= recv inst:Plane
+main pc 32 ox= recv instx:Plane
 main/0/ox= pc 4 ox_helper recv inst:Plane
 main/0/ox= pc 7 ox_helper recv inst:Plane
 main/1/go pc 4 ox_helper recv inst:Tile
+param ox= 1 small

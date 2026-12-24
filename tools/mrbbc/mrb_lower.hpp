@@ -131,6 +131,9 @@ struct LowerOptions {
   // Call facts: after x.m1 returns, x is an instance of m1's one class, so a later x.m2 keeps the arms of that class's chain
   // (call_facts_prepare, call_facts_send_prepare; codegen_call_facts.rb). On by default; --no-call-facts disables it.
   bool call_facts = true;
+  // Parameter facts (on by default; --no-param-facts turns them off): what every call of a method's name in the program passes
+  // for a parameter, or an attribute writer's calls assign (param_facts_open, class_pools_prepare). Closed world only.
+  bool param_facts = true;
   // A computed send of a name the program does not use statically (send, __send__ or public_send) is not a rebinding site for the
   // facts: the runtime (mrbbc_find_dyn) refuses such a name before its lookup. --no-static-dynamic-sends disables it.
   bool static_dynamic_sends = true;

@@ -1,10 +1,10 @@
 main pc 13 new recv cls:Item
 main pc 36 new recv cls:Box
-main pc 39 run recv inst:Box
+main pc 39 run recv instx:Box
 main pc 42 make_item recv none
-main pc 45 val recv inst:Item
+main pc 45 val recv instx:Item
 main/1/initialize pc 7 new recv cls:Item
-main/1/run pc 7 val recv inst:Item
+main/1/run pc 7 val recv instx:Item
 main/1/run pc 15 push recv exact:Array
 main/1/run pc 25 is_a? recv exact:String
 main/1/run pc 25 fold false
@@ -12,5 +12,10 @@ main/1/run pc 32 nil? recv exact:Hash
 main/1/run pc 32 fold false
 main/1/run pc 38 nil? recv exact:Range
 main/1/run pc 38 fold false
-main/1/run pc 44 val recv inst:Item
+main/1/run pc 44 val recv instx:Item
 main/make_item pc 7 new recv cls:Item
+ivar Box @hsh exact:Hash
+ivar Box @item instx:Item
+ivar Box @list exact:Array
+ivar Box @rng exact:Range
+ivar Box @str exact:String

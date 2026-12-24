@@ -857,13 +857,18 @@ bool fret_reader(Shared &sh, int m) {
 // in f's and that has `need` slots or more: slot j of self is then the variable the family's layouts name there, set or
 // not (a class's layout only grows, and a variable with a slot is never on the object's list). The offsets are those
 // mrbrt.c's IVL_DIRECT_OK checks before it gives any class a number. self does not change while the body runs.
+// self_obj (self_is_object): the program proves the first part, so only the class's number and the slots are tested.
 constexpr int kGcObj = 5, kObjSlots = 24, kObjSlotBytes = 16, kObjNslot = 16, kClsFam = 68;
-std::string ivar_direct_guard(Ctx &c, const IvarFam &f, long need) {
-  const std::string ok = c.fresh(), sw = load_word(c, c.reg(0)), w = wty();
+std::string ivar_direct_guard(Ctx &c, const IvarFam &f, long need, bool self_obj) {
+  const std::string ok = c.fresh(), sw = self_obj ? std::string() : load_word(c, c.reg(0)), w = wty();
   const std::string m = c.fresh(), al = c.fresh(), nz = c.fresh(), pp = c.fresh(), o = c.fresh(), kp = c.fresh(), k = c.fresh(),
                     isobj = c.fresh(), cp = c.fresh(), cl = c.fresh(), fp = c.fresh(), fam = c.fresh(), lo = c.fresh(),
                     hi = c.fresh(), np = c.fresh(), ns = c.fresh(), few = c.fresh();
   c.line("(let " + ok + " bool (const bool 0))");
+  if (self_obj) {
+    c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + c.reg(0) + " 0))");
+    c.line("(let " + o + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
+  } else {
   c.line("(let " + m + " " + w + " (and " + w + " " + sw + " " + wconst(7) + "))");
   c.line("(let " + al + " bool (eq " + w + " " + m + " " + wconst(0) + "))");
   c.line("(let " + nz + " bool (ne " + w + " " + sw + " " + wconst(0) + "))");
@@ -874,6 +879,7 @@ std::string ivar_direct_guard(Ctx &c, const IvarFam &f, long need) {
   c.line("(let " + k + " unsigned_char (load unsigned_char " + kp + "))");
   c.line("(let " + isobj + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(kGcObj) + ")))");
   c.line("(if " + isobj + " (then");
+  }
   c.line("(let " + cp + " (ptr (ptr unsigned_char)) (offset " + o + " 0))");
   c.line("(let " + cl + " (ptr unsigned_char) (load (ptr unsigned_char) " + cp + "))");
   c.line("(let " + fp + " (ptr int) (offset " + cl + " " + num(kClsFam) + "))");
@@ -885,8 +891,43 @@ std::string ivar_direct_guard(Ctx &c, const IvarFam &f, long need) {
   c.line("(let " + few + " bool (lt.u unsigned_char " + ns + " (const unsigned_char " + num(need) + ")))");
   c.line("(if " + lo + " (then) (else (if " + hi + " (then) (else (if " + few + " (then) (else (set " + ok +
          " (const bool 1))))))))");
-  c.line("))))))");
+  if (!self_obj) c.line("))))))");
   return ok;
+}
+
+// The runtime's own classes and modules (mrbrt.c's builtin_cls and the gems'), by the outer name: `class Complex` in the program
+// reopens one, whose instances may be of a kind of their own. facts/run.sh checks that builtin_cls's names are here.
+const std::set<std::string> kRuntimeClasses = {
+    "Addrinfo", "ArgumentError", "Array", "BasicSocket", "BigDecimal", "Binding", "Chain", "Class", "Comparable", "Complex",
+    "ConditionVariable", "Data", "Date", "DateTime", "Dir", "DomainError", "EOFError", "Encoding", "EncodingError",
+    "Enumerable", "Enumerator", "Errno", "Etc", "Exception", "FalseClass", "Fiber", "FiberError", "File", "FileTest",
+    "FileUtils", "Float", "FloatDomainError", "FrozenError", "GC", "Generator", "Hash", "IO", "IOError", "IPSocket",
+    "IndexError", "Integer", "Kernel", "KeyError", "Lazy", "LocalJumpError", "MatchData", "Math", "Method", "Module",
+    "Monitor", "MonitorMixin", "Mutex", "NameError", "NilClass", "NoMatchingPatternError", "NoMethodError",
+    "NotImplementedError", "Numeric", "ObjectSpace", "OnigMatchData", "OnigRegexp", "OpenStruct", "Pathname", "Proc",
+    "Process", "Queue", "Ractor", "Random", "Range", "RangeError", "Rational", "Refinement", "Regexp", "RegexpError",
+    "RuntimeError", "ScriptError", "SecureRandom", "Separator", "Set", "Signal", "SizedQueue", "Socket", "SocketError",
+    "StandardError", "Status", "StopIteration", "String", "StringIO", "StringScanner", "Struct", "Symbol", "SystemCallError",
+    "SystemExit", "TCPServer", "TCPSocket", "Tempfile", "Thread", "ThreadError", "Time", "TracePoint", "TrueClass",
+    "TypeError", "UDPSocket", "UNIXServer", "UNIXSocket", "UnboundMethod", "UncaughtThrowError", "WeakRef", "Yielder",
+    "ZeroDivisionError"};
+// Whether self of the body irep is an object of the runtime's plain kind (GC_OBJ): the body is an instance method of a class
+// (g_self_fact) whose superclasses are the program's up to Object. An Exception's, a String's or a Struct's descendant is none,
+// nor is an instance of a class of the runtime that the program reopens (kRuntimeClasses).
+bool self_is_object(const mrb::Irep &irep) {
+  const auto sf = g_self_fact.find(&irep);
+  if (!g_param_facts || sf == g_self_fact.end() || !ty_is_inst(sf->second) || g_chain_unknown_global) return false;
+  const std::string &scope = g_fact_classes.at(static_cast<std::size_t>((sf->second - kTyObj) / 2));
+  const auto chain = g_class_chain.find(scope);
+  if (chain == g_class_chain.end() || g_chain_unknown.count(scope) != 0 || kCoreSuper.count(scope) != 0) return false;
+  bool rooted = false;
+  for (const std::string &c : chain->second) {
+    if (c == "Object") rooted = true;
+    else if (c != "BasicObject" && kCoreSuper.count(c) != 0) return false;
+    if (kRuntimeClasses.count(c.substr(0, c.find("::"))) != 0) return false;
+    if (c != "Object" && c != "BasicObject" && g_fact_classes.end() == std::find(g_fact_classes.begin(), g_fact_classes.end(), c)) return false;
+  }
+  return rooted;
 }
 
 // IVAR_DIRECT: a pointer to slot j of the object at self, under a guard.
@@ -3344,6 +3385,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   g_const_val_pool.clear();
   g_unique_ret_fact.clear();
   g_class_ret_fact.clear();
+  g_param_fact.clear();
   g_new_safe = false;
   g_new_exact = false;
   g_includes.clear();
@@ -4526,11 +4568,14 @@ int freeze_fold_answer(const Shared &sh, const mrb::Irep &irep, const mrb::Insn 
       return 0;
     return -1;
   }
-  if (!ty_is_inst(kr)) return -1;
-  const auto c1 = g_class_chain.find(g_fact_classes.at(static_cast<std::size_t>((kr - kTyObj) / 2)));
+  const bool exact = ty_is_inst_x(kr);  // (an instance of exactly C1, no descendant of it)
+  if (!exact && !ty_is_inst(kr)) return -1;
+  const auto c1 = g_class_chain.find(g_fact_classes.at(static_cast<std::size_t>(exact ? inst_x_id(kr) : (kr - kTyObj) / 2)));
   if (c1 == g_class_chain.end()) return -1;
+  if (exact && name == "instance_of?") return c1->first == c2->first ? 1 : 0;
   const auto has = [](const std::vector<std::string> &ch, const std::string &x) { return std::find(ch.begin(), ch.end(), x) != ch.end(); };
   if (name != "instance_of?" && has(c1->second, c2->first)) return 1;
+  if (exact) return 0;
   if (has(c2->second, c1->first)) return -1;  // C is C1 or a descendant of it: the answer depends on the object
   return g_subclass_unknown ? -1 : 0;
 }

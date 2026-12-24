@@ -1,46 +1,49 @@
 main pc 41 new recv cls:Plane
 main pc 50 new recv cls:Tile
 main pc 59 new recv cls:Wood
-main pc 74 nil? recv inst:Plane
+main pc 74 nil? recv instx:Plane
 main pc 74 fold false
 main pc 77 << recv exact:Array
-main pc 90 is_a? recv inst:Plane
+main pc 90 is_a? recv instx:Plane
 main pc 90 fold true
 main pc 94 << recv exact:Array
-main pc 107 is_a? recv inst:Plane
+main pc 107 is_a? recv instx:Plane
+main pc 107 fold false
 main pc 111 << recv exact:Array
-main pc 124 instance_of? recv inst:Plane
+main pc 124 instance_of? recv instx:Plane
+main pc 124 fold true
 main pc 128 << recv exact:Array
-main pc 141 instance_of? recv inst:Plane
+main pc 141 instance_of? recv instx:Plane
+main pc 141 fold false
 main pc 145 << recv exact:Array
-main pc 158 is_a? recv inst:Plane
+main pc 158 is_a? recv instx:Plane
 main pc 158 fold false
 main pc 162 << recv exact:Array
-main pc 175 is_a? recv inst:Tile
+main pc 175 is_a? recv instx:Tile
 main pc 175 fold true
 main pc 179 << recv exact:Array
-main pc 192 kind_of? recv inst:Tile
+main pc 192 kind_of? recv instx:Tile
 main pc 192 fold true
 main pc 196 << recv exact:Array
-main pc 209 instance_of? recv inst:Tile
+main pc 209 instance_of? recv instx:Tile
 main pc 209 fold false
 main pc 213 << recv exact:Array
-main pc 226 is_a? recv inst:Tile
+main pc 226 is_a? recv instx:Tile
 main pc 226 fold true
 main pc 230 << recv exact:Array
-main pc 243 is_a? recv inst:Wood
+main pc 243 is_a? recv instx:Wood
 main pc 243 fold false
 main pc 247 << recv exact:Array
-main pc 260 instance_of? recv inst:Wood
+main pc 260 instance_of? recv instx:Wood
 main pc 260 fold false
 main pc 264 << recv exact:Array
-main pc 277 is_a? recv inst:Wood
+main pc 277 is_a? recv instx:Wood
 main pc 277 fold false
 main pc 281 << recv exact:Array
-main pc 294 kind_of? recv inst:Wood
+main pc 294 kind_of? recv instx:Wood
 main pc 294 fold true
 main pc 298 << recv exact:Array
-main pc 308 frozen? recv inst:Tile
+main pc 308 frozen? recv instx:Tile
 main pc 311 << recv exact:Array
 main pc 320 frozen? recv bool
 main pc 320 fold true

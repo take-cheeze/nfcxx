@@ -18,6 +18,13 @@ if [ ! -x "$MRBC" ]; then
 fi
 bash "$root/tests/mrbbc/lower/build_lower.sh" "$work/mrbbc_lower" || exit 1
 fail=0
+# self_is_object's list of the runtime's classes holds every class builtin_cls makes
+sed -n '/^const std::set<std::string> kRuntimeClasses/,/};/p' "$root/tools/mrbbc/mrb_lower_passes.hpp" > "$work/runtime_classes"
+builtin=$(sed -n '/names\[BC_COUNT\] = {/,/};/p' "$root/tests/mrbbc/runtime/mrbrt.c" | grep -o '"[A-Za-z:]*"' | tr -d '"' | sed 's/::.*//' | sort -u)
+[ "$(echo "$builtin" | wc -l)" -gt 50 ] || { echo "FAIL kRuntimeClasses: builtin_cls's names were not found in mrbrt.c"; fail=1; }
+for name in $builtin; do
+  grep -q "\"$name\"" "$work/runtime_classes" || { echo "FAIL kRuntimeClasses: it lacks $name"; fail=1; }
+done
 for rb in "$here"/*.rb; do
   name=$(basename "$rb" .rb)
   "$MRBC" -o "$work/$name.rite" "$rb" > /dev/null 2>&1 || { echo "FAIL $name: mrbc_rb could not compile it"; fail=1; continue; }
