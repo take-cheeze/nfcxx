@@ -228,6 +228,7 @@ if hosted != "0" && uname_s == "Darwin"
   posix_def = ["-D_DARWIN_C_SOURCE", "-U__BLOCKS__"]
   darwin_opts = ["--preinclude", "#{ROOT}/lib/pathb/clang_macros.h", "-I", "#{ROOT}/lib/pathb/darwin-include"]
   darwin_opts << "-D_LIBCPP_ABI_ALTERNATE_STRING_LAYOUT" if uname_m == "arm64"
+  darwin_opts << "-D__STRICT_ANSI__=1" unless gnu_std   # as clang under -std=c++NN; EDG defines it itself on Linux only
 end
 # Hosted on Linux aarch64: an empty math-vector header stands in for GCC's AdvSIMD/SVE one
 if hosted != "0" && uname_s == "Linux" && (uname_m == "aarch64" || uname_m == "arm64")
