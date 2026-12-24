@@ -33,6 +33,20 @@ static __thread vla_record *records;
 static __thread ptrdiff_t last = -1;   /* the newest record, -1 when there is none */
 static __thread ptrdiff_t capacity;
 
+/* the end of a thread: its records (and the blocks of arrays that a longjmp left) */
+#include <pthread.h>
+static pthread_key_t key;
+static int have_key;
+static pthread_once_t once = PTHREAD_ONCE_INIT;
+static void end_of_thread(void *unused) {
+  (void)unused;
+  for (; last >= 0; last--) free(records[last].storage);
+  free(records);
+  records = NULL;
+  capacity = 0;
+}
+static void make_key(void) { have_key = pthread_key_create(&key, end_of_thread) == 0; }
+
 static void fail(const char *msg) __attribute__((noreturn));
 static void fail(const char *msg) {
   fprintf(stderr, "nfcxx: %s\n", msg);
@@ -89,6 +103,8 @@ void __vla_alloc(void *ptr, ptrdiff_t n_bytes) {
     }
     records = grown;
     capacity = n;
+    pthread_once(&once, make_key);
+    if (have_key) pthread_setspecific(key, records);
   }
   storage = malloc((size_t)n_bytes);   /* exactly n_bytes: the redzone starts right after the VLA */
   if (storage == NULL) {

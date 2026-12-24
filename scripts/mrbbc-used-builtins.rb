@@ -26,6 +26,7 @@ DISPATCHERS = {
   'mrbbc_blk_misc' => [5, 'BLK_MISC'],
   'mrbbc_iter' => [3, 'ITER'],
   'mrbbc_core_more' => [5, 'CORE_MORE'],
+  'mrbbc_core_extra' => [5, 'CORE_EXTRA'],
   'mrbbc_reflect' => [3, 'REFLECT']
 }.freeze
 

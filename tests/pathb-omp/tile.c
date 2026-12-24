@@ -13,7 +13,7 @@ int main(void) {
 #pragma omp parallel num_threads(3)
 #pragma omp for collapse(2) schedule(dynamic) reduction(+ : c)
 #pragma omp tile sizes(c + 2, 5)
-  for (int x = 0; x < 9; x++) for (int y = 0; y <= x % 1 + 11; y++) c += x * y;
+  for (int x = 0; x < 9; x++) for (int y = 0; y <= 11; y++) c += x * y;
   printf("%d\n", c);
 #pragma omp parallel for schedule(static, 1) num_threads(2) lastprivate(last)
 #pragma omp unroll partial(4)

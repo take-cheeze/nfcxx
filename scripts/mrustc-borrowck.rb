@@ -21,6 +21,12 @@ def fail_with(message, status)
 end
 
 mrustc = ENV["MRUSTC"].to_s.empty? ? File.join(Dir.pwd, "build/mrustc/src/bin/mrustc") : ENV["MRUSTC"]
+# The compiler that starts from a saved image of the bound standard library, when it is the build of this one (as in
+# scripts/mrustc-monomir.sh): the same command line and output, without loading the library.
+if ENV["MRUSTC"].to_s.empty? && ENV["NFCXX_MRUSTC_SNAPSHOT"] != "0" && File.executable?("#{mrustc}-snapshot") &&
+   File.mtime("#{mrustc}-snapshot") > File.mtime(mrustc)
+  mrustc = "#{mrustc}-snapshot"
+end
 std = ENV["MRUSTC_STD"].to_s.empty? ? File.join(Dir.pwd, "build/mrustc/src/output-1.90.0") : ENV["MRUSTC_STD"]
 
 src = nil
@@ -62,7 +68,7 @@ end
 
 def check(src, extra, mrustc, std, tmp, root)
   log = File.join(tmp, "mrustc.log")
-  env = { "MRUSTC_MMIR_SCOPE_END" => "1", "MRUSTC_TARGET_VER" => ENV["MRUSTC_TARGET_VER"].to_s.empty? ? "1.90" : ENV["MRUSTC_TARGET_VER"] }
+  env = { "MRUSTC_MMIR_SCOPE_END" => "1", "MRUSTC_MMIR_BORROW_FACTS" => "1", "MRUSTC_TARGET_VER" => ENV["MRUSTC_TARGET_VER"].to_s.empty? ? "1.90" : ENV["MRUSTC_TARGET_VER"] }
   ok = system(env, mrustc, src, "-o", File.join(tmp, "prog"), "-L", std,
               "--edition", "2021", "-C", "codegen-type=monomir", "-Z", "disable-mir-opt",
               "-Z", "dump-hir", "-Z", "dump-ast", *extra, out: log, err: [:child, :out])

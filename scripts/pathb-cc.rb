@@ -114,12 +114,12 @@ LTO = { on: false, ir: nil, flags: [], off: nil, slim: false, emit: nil, part: n
 # reads. Units merge only when these are the same (so a unit with --asan merges with the other --asan units only). An option
 # under which the IR is not stored sets LTO[:off] to it: the other targets have no section to carry the IR, and a .cu host
 # unit belongs to its device unit.
-LTO_SAME = ["--target=mingw64", "--no-pie", "--i386", "--target=linux_i686", "--regparm=3", "--m16", "--pic", "--long-double=trap", "--trap-checks",
+LTO_SAME = ["--target=mingw64", "--target=csky", "--no-pie", "--i386", "--target=linux_i686", "--regparm=3", "--m16", "--pic", "--long-double=trap", "--trap-checks",
             "--no-fp", "--no-unwind", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "-ffunction-sections",
             "-fno-function-sections", "-fdata-sections", "-fno-data-sections", "-nostdinc", "-ffreestanding", "--asan",
             "--safe-pointers", "--profile"].freeze
-LTO_SAME_PREFIX = ["--stack-protector=", "--ir-opt=", "--ir-opt-max=", "--emitter=", "--as-opt=", "--timeout=", "--profile-ir"].freeze
-LTO_OFF = ["--target=csky", "--cuda", "--borrow-gate", "--proof-gate"].freeze
+LTO_SAME_PREFIX = ["--csky-cpu=", "--csky-float-abi=", "--stack-protector=", "--ir-opt=", "--ir-opt-max=", "--emitter=", "--as-opt=", "--timeout=", "--profile-ir"].freeze
+LTO_OFF = ["--cuda", "--borrow-gate", "--proof-gate"].freeze
 def lto_scan(args)
   LTO[:on] = true if ENV["NFCXX_LTO"] == "1"   # the drivers' -flto
   LTO[:slim] = true if ENV["NFCXX_LTO_SLIM"] == "1"   # the drivers' -fno-fat-lto-objects
@@ -131,7 +131,7 @@ def lto_scan(args)
     elsif x == "--lto-fat" then LTO[:slim] = false
     elsif x.start_with?("--lto-ir=") then LTO[:ir] = x.delete_prefix("--lto-ir=")
     elsif LTO_SAME.include?(x) || LTO_SAME_PREFIX.any? { |p| x.start_with?(p) } then LTO[:flags] << x
-    elsif x == "--lto-c" then LTO[:c] = true   # the merged module of C units (--profile: no exit hook on unwind)
+    elsif x == "--lto-c" then LTO[:c] = true   # the merged module of C units (--profile: no exit hook on unwind; C-SKY: no unwind tables)
     elsif LTO_OFF.include?(x) then LTO[:off] ||= x
     elsif x =~ /\A-g(gdb)?[0-3]?\z/ then LTO[:flags] << x   # the IR's (loc "FILE" LINE) statements name their file
     end
@@ -164,8 +164,16 @@ def lto_slim_object(ir_path, out, tmp, extra, vec)
   return false unless payload
   stub = File.join(tmp, "lto.stub.s")
   helpers = vec ? ["--helpers=#{vec}"] : []
+  windows = LTO[:flags].include?("--target=mingw64")
+  csky = LTO[:flags].include?("--target=csky")
+  helpers << "--target=mingw64" if windows
+  helpers << "--target=csky" if csky
   return false unless system(RUBY, File.join(ROOT, "scripts", "pathb-lto-stub.rb"), "-o", stub, "--payload=#{payload}", *helpers, ir_path)
-  system("cc", "-c", "-o", out, stub)
+  if csky
+    cpu = LTO[:flags].find { |f| f.start_with?("--csky-cpu=") }.to_s.delete_prefix("--csky-cpu=")
+    return system("#{ENV["CSKY_PREFIX"].to_s.empty? ? "csky-elf-" : ENV["CSKY_PREFIX"]}as", "-mcpu=#{cpu.empty? ? "ck803" : cpu}", "-o", out, stub)
+  end
+  windows ? system("x86_64-w64-mingw32-as", "-o", out, stub) : system("cc", "-c", "-o", out, stub)
 end
 
 # Store the IR in the object OUT. Returns nil, or why it is not stored (the object stays a plain object).
@@ -175,7 +183,8 @@ end
 def lto_embed(ir_path, out, tmp, extra, vec)
   # (Windows x64: a COFF object, which MinGW's objcopy reads)
   objcopy = LTO[:flags].include?("--target=mingw64") ? "x86_64-w64-mingw32-objcopy" : "objcopy"
-  return "#{objcopy} is not on PATH" if ENV["PATH"].to_s.split(":").none? { |d| File.executable?(File.join(d, objcopy)) }
+  objcopy = "#{ENV["CSKY_PREFIX"].to_s.empty? ? "csky-elf-" : ENV["CSKY_PREFIX"]}objcopy" if LTO[:flags].include?("--target=csky")
+  return "#{objcopy} is not on PATH" if !objcopy.include?("/") && ENV["PATH"].to_s.split(":").none? { |d| File.executable?(File.join(d, objcopy)) }
   payload = lto_payload(ir_path, tmp, extra, "1")
   return "gzip failed" unless payload
   payload = payload.delete_suffix(".gz")
@@ -526,7 +535,7 @@ if csky == 1
     %w[HARD_FLOAT HARD_FLOAT_FPU_SF FPUV2 SOFT_FLOAT_ABI].each { |m| opts.push("-D__CSKY_#{m}__=1", "-D__csky_#{m.downcase}__=1") }
   end
   uchar = 1 unless opts.include?("-fsigned-char") || opts.include?("-fno-unsigned-char")
-  nounwind = 1 if File.extname(src) == ".c"
+  nounwind = 1 if File.extname(src) == ".c" || LTO[:c]
   vectorize = 0
   pic = []
   nopie = []
@@ -693,7 +702,7 @@ end
 # --lto --lto-slim: the object is the IR and the unit's symbols, and the compile ends here. Where the IR cannot be stored (the
 # cases of --lto below), or the caller wants the assembly kept, the unit is compiled as usual.
 if LTO[:on] && LTO[:slim] && !LTO[:ir] && !LTO[:off] && keep.empty? && ENV["PATHB_IR"].to_s.empty? && ENV["NFCXX_PATHB_IL"] != "1" &&
-   qbe_target == "amd64_sysv" && i386 == 0 && RUBY_PLATFORM.include?("linux")
+   (qbe_target == "amd64_sysv" || mingw == 1 || csky == 1) && i386 == 0 && RUBY_PLATFORM.include?("linux")
   exit 0 if lto_slim_object(ir, out, tmp, lto_extra(safe_on, asan_on, prof_on, src, ld_trap), vec_obj)
 end
 
@@ -747,6 +756,9 @@ elsif !passes.empty? && passes != "none" && passes != "off" && ENV["PATHB_IR"].t
                                                       ENV["NFCXX_LTO_UNIT_BUDGETS"] != "0"
     # csky: code is what a microcontroller is short of; the inliner's usual limits grow the engine's C++ by a sixth
     irpasses << "--max-callee=40" << "--max-growth=1.0" if passes.include?("inline") && csky == 1
+    # ... and a link's merged module has many more calls of tiny functions to take in (Lua: 0.5% over the plain link with 16,
+    # 0.9% under it with 8, and no more instructions run)
+    irpasses << "--max-tiny=8" if passes.include?("inline") && csky == 1 && LTO[:ir]
     # ... or NFCXX_CSKY_INLINE's options instead (a later option wins): a unit built for speed rather than size
     irpasses.concat(ENV.fetch("NFCXX_CSKY_INLINE", "").split) if passes.include?("inline") && csky == 1
     raw_ir = "#{ir}.raw"
@@ -989,7 +1001,7 @@ end
 if LTO[:on] && !LTO[:ir]
   why = LTO[:off] ? "not with #{LTO[:off]}" : nil
   # (ELF: x86-64, and the 32-bit x86 target's objects, which objcopy and the link step read as well; COFF: Windows x64)
-  why ||= "x86 Linux and Windows x64 only" unless uname_s == "Linux" && (qbe_target == "amd64_sysv" || mingw == 1)
+  why ||= "x86 Linux, Windows x64 and C-SKY only" unless uname_s == "Linux" && (qbe_target == "amd64_sysv" || mingw == 1 || csky == 1)
   why ||= "the IR was given (PATHB_IR)" unless ENV["PATHB_IR"].to_s.empty?
   if why.nil?
     why = lto_embed(raw == 1 ? "#{ir}.raw" : ir, out, tmp, lto_extra(safe_on, asan_on, prof_on, src, ld_trap), vec_obj)
