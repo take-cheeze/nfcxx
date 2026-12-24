@@ -191,7 +191,7 @@ struct State {
   bool set_index(Value obj, std::uint32_t i, Value v);
   bool to_string(Value v, std::string* out);  // String(v), UTF-8
   bool to_number(Value v, double* out);
-  // The own enumerable string keys of an object, in property order.
+  // The own enumerable string keys of an object, in property order; none, and an error pending, when a proxy's trap throws.
   std::vector<std::string> keys(Value obj);
   // The pending error as a Result (status Error), cleared; Done when none is pending.
   Result take_error();

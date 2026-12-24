@@ -1187,6 +1187,7 @@ bool StateImpl::own_keys(Object* o, std::vector<Value>& out, bool only_enumerabl
     std::vector<Value> keys = static_cast<Array*>(as_obj(r))->elems;  // the helper returns a fresh array
     std::size_t base = out.size();
     out.push_back(r);  // kept alive while the descriptors below are asked for
+    auto failed = [&] { return out.resize(base), false; };
     for (Value kv : keys) {
       if (kv.t == T_STR ? !strings : !symbols) continue;
       if (kv.t == T_STR) kv = sv(intern(as_str(kv)->s));
@@ -1194,9 +1195,9 @@ bool StateImpl::own_keys(Object* o, std::vector<Value>& out, bool only_enumerabl
         Key k;
         Value v;
         std::uint8_t fl = 0;
-        if (!to_key(kv, k)) return false;
+        if (!to_key(kv, k)) return failed();
         int have = get_own(o, k, v, &fl);
-        if (have < 0) return false;
+        if (have < 0) return failed();
         if (!have || !(fl & P_ENUM)) continue;
       }
       out.push_back(kv);
@@ -1585,6 +1586,10 @@ std::string StateImpl::inspect(Value v, int depth) {
     }
   }
   Object* o = as_obj(v);
+  while (o->is_proxy) {  // its target, as in Node: an error's message must not run the traps
+    o = static_cast<Function*>(o)->home;
+    if (!o) return "<Revoked Proxy>";
+  }
   if (o->cls == C_FUNCTION) {
     Function* f = static_cast<Function*>(o);
     return f->name && !f->name->s.empty() ? "[Function: " + utf16_to_utf8(f->name->s) + "]" : "[Function (anonymous)]";
@@ -2064,7 +2069,7 @@ std::vector<std::string> State::keys(Value obj) {
   std::vector<std::string> r;
   if (obj.t != T_OBJ) return r;
   std::vector<Value> ks;
-  I->own_keys(as_obj(obj), ks, true, true, false);
+  if (!I->own_keys(as_obj(obj), ks, true, true, false)) return r;
   for (Value k : ks) r.push_back(utf16_to_utf8(as_str(k)->s));
   return r;
 }
