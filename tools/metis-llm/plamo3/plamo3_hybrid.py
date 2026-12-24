@@ -1155,7 +1155,7 @@ def main():
                     help="torch's threads, each group's thread this many (run: default (cores - 1) / groups)")
     ap.add_argument("--workers", type=int, default=2,
                     help="run, a fused card: host_kernels.cpp worker threads beside the serving threads (-1: the torch code). "
-                    "More than the card wait needs slows the card calls down (h8, 5 cores: 3 lose 10%%)")
+                    "h8, 5 cores: 2 with --groups 2, 3 with --groups 3")
     ap.add_argument("--dump", help="--rows: write the generated ids here (json)")
     a = ap.parse_args()
     if a.threads is None and a.cmd == "run":  # a core for the card's runtime, the rest split over the groups:
