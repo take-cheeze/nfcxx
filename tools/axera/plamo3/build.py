@@ -19,10 +19,23 @@ import plamo3_onnx as X
 import pulsar2_docker as PD
 
 B = os.path.join(K.WORK, "builds")
-OPS = ["FullyConnected", "Mul", "Add", "Div", "Sqrt", "ReduceMean", "Sigmoid", "Softmax", "Concat", "Split", "Neg", "Slice"]
+# Every op type that must see 16-bit inputs. A tensor gets the width of the op that reads it, and what is not listed is 8-bit:
+# Identity names the graph's outputs (the logits, the new K / V slots), Silu is what Mul(x, Sigmoid(x)) is fused to, MatMul is
+# attention. Without those three layer 0's error doubles, and the logits come in steps of 0.34, so close tokens tie.
+OPS = ["Identity", "Silu", "MatMul", "FullyConnected", "Mul", "Add", "Div", "Sqrt", "ReduceMean", "Sigmoid", "Softmax", "Concat", "Split", "Neg", "Slice"]
 EXTRA = json.loads(os.environ.get("EXTRA_LAYER_CONFIGS", "[]"))
 IMAGE = os.environ.get("IMAGE", "pulsar2:7.0-lite")
 KV_SPLIT = os.environ.get("KV_SPLIT") == "1"  # one cache input / new-slot output per KV head (out_layer<L>_kvs)
+NPU_MODE = os.environ.get("NPU_MODE", "NPU1")  # NPU1 / NPU2 / NPU3: how many of the chip's three NPU cores a layer uses
+ROWS = int(os.environ.get("ROWS", "1"))  # token positions per pass: 1 = decode, more = a prefill block (out_layer<L>_kvs_r<ROWS>)
+CACHE = K.CL + 1 - ROWS  # a block sees the first CACHE slots of the same cache buffers
+SUFFIX = ("_kvs" if KV_SPLIT else "") + (f"_r{ROWS}" if ROWS > 1 else "") + ("" if NPU_MODE == "NPU1" else "_" + NPU_MODE.lower())
+# HEAD_ROWS positions per head run; DRAFT_HEADS=HEADS.npz puts DRAFT_K Medusa draft heads into the head (out_head_r8_d2_npu3)
+HEAD_ROWS, DRAFT_HEADS, DRAFT_K = int(os.environ.get("HEAD_ROWS", "1")), os.environ.get("DRAFT_HEADS"), int(os.environ.get("DRAFT_K", "2"))
+HEAD = "head" + (f"_r{HEAD_ROWS}" if HEAD_ROWS > 1 else "") + (f"_d{DRAFT_K}" if DRAFT_HEADS else "") + ("" if NPU_MODE == "NPU1" else "_" + NPU_MODE.lower())
+PER_PROMPT = int(os.environ.get("CALIB_PER_PROMPT", "48"))  # calibration samples drawn from each prompt; calibration time scales with it
+if os.environ.get("TAG"):  # keeps a trial build apart: out_layer<L>..._<TAG>
+    SUFFIX, HEAD = f"{SUFFIX}_{os.environ['TAG']}", f"{HEAD}_{os.environ['TAG']}"
 MEMORY = os.environ.get("BUILD_MEMORY", "8g")  # docker --memory per build (a layer peaks at ~3.7 GB in the container)
 m = K.model()
 srcs = [np.load(K.traj_path(n)) for n in K.CALIB]
@@ -32,6 +45,7 @@ keep = K.keep_mask()
 
 def config(ds, n):
     cfg = PD._llm_quant_config(ds, n)
+    cfg["npu_mode"] = NPU_MODE
     cfg["quant"]["layer_configs"] = [{"op_types": OPS, "data_type": "U16"}] + EXTRA
     return cfg
 
@@ -41,39 +55,41 @@ os.makedirs(os.path.join(B, "graphs"), exist_ok=True)
 os.makedirs(os.path.join(B, "config"), exist_ok=True)
 for tgt in targets:
     t0 = time.time()
-    done = "head" if tgt == "head" else (f"layer{tgt}_kvs" if KV_SPLIT else f"layer{tgt}")
+    done = HEAD if tgt == "head" else f"layer{tgt}{SUFFIX}"
     if os.path.exists(os.path.join(B, f"out_{done}", "compiled.axmodel")) and not os.environ.get("REBUILD"):
         print(done, "already built", flush=True)  # resumable: a killed run picks up where it stopped
         continue
     if tgt == "head":
-        name, onnx_rel = "head", "graphs/head_split.onnx"
-        X.build_head_split(m, os.path.join(B, onnx_rel), external=True, massive=K.C)
+        name, onnx_rel = HEAD, f"graphs/{HEAD}_split.onnx"
+        X.build_head_split(m, os.path.join(B, onnx_rel), external=True, massive=K.C, rows=HEAD_ROWS,
+                           drafts=K.draft_heads(DRAFT_HEADS, DRAFT_K) if DRAFT_HEADS else None)
         S = {"hidden_m": [], "hidden_c": []}
         for s_ in srcs:
-            for pos in sorted(rng.choice(len(s_["ids"]), size=min(48, len(s_["ids"])), replace=False)):
-                ho = s_[f"h_out{m.L - 1}"][pos]
-                S["hidden_m"].append(ho[None, keep].copy())
-                S["hidden_c"].append(ho[None, K.C : K.C + 1].copy())
+            for pos in sorted(rng.choice(len(s_["ids"]), size=min(PER_PROMPT, len(s_["ids"])), replace=False)):
+                ho = s_[f"h_out{m.L - 1}"][np.minimum(np.arange(pos, pos + HEAD_ROWS), len(s_["ids"]) - 1)]
+                S["hidden_m"].append(ho[:, keep].copy())
+                S["hidden_c"].append(ho[:, K.C : K.C + 1].copy())
     else:
         L = int(tgt)
-        name = f"layer{L}_kvs" if KV_SPLIT else f"layer{L}"
+        name = f"layer{L}{SUFFIX}"
         onnx_rel = f"graphs/{name}.onnx"
-        X.build_layer_split(m, L, os.path.join(B, onnx_rel), cache_len=K.CL, massive=K.C, kv_split=KV_SPLIT)
+        X.build_layer_split(m, L, os.path.join(B, onnx_rel), cache_len=CACHE, massive=K.C, kv_split=KV_SPLIT, rows=ROWS)
         kv_names = [f"past_{t}_{j}" for t in "kv" for j in range(K.NKV)] if KV_SPLIT else ["past_k", "past_v"]
         S = {k: [] for k in ("hidden_m", "hidden_c", "position_ids", *kv_names, "attn_mask")}
         for s_ in srcs:
-            for pos in sorted(rng.choice(len(s_["ids"]), size=min(48, len(s_["ids"])), replace=False)):
-                pk = np.zeros((K.NKV, K.CL, K.HD), np.float32)
-                pv = np.zeros((K.NKV, K.CL, K.HD), np.float32)
+            T = len(s_["ids"])
+            # the first position of each sample block; a prompt shorter than a block is padded with masked rows
+            starts = range(max(1, T - ROWS + 1))
+            for pos in sorted(rng.choice(len(starts), size=min(PER_PROMPT, len(starts)), replace=False)):
+                pk = np.zeros((K.NKV, CACHE, K.HD), np.float32)
+                pv = np.zeros((K.NKV, CACHE, K.HD), np.float32)
                 pk[:, :pos] = s_[f"k{L}"][:, :pos]
                 pv[:, :pos] = s_[f"v{L}"][:, :pos]
-                mask = np.full((1, K.CL + 1), -30.0, np.float32)
-                mask[0, :pos] = 0.0
-                mask[0, K.CL] = 0.0
-                hin = s_[f"h_in{L}"][pos]
-                S["hidden_m"].append(hin[None, keep].copy())
-                S["hidden_c"].append(hin[None, K.C : K.C + 1].copy())
-                S["position_ids"].append(np.array([pos], np.int64))
+                rows = np.minimum(np.arange(pos, pos + ROWS), T - 1)
+                hin = s_[f"h_in{L}"][rows]
+                S["hidden_m"].append(hin[:, keep].copy())
+                S["hidden_c"].append(hin[:, K.C : K.C + 1].copy())
+                S["position_ids"].append(np.arange(pos, pos + ROWS, dtype=np.int64))
                 if KV_SPLIT:
                     for j in range(K.NKV):
                         S[f"past_k_{j}"].append(pk[j : j + 1].copy())
@@ -81,7 +97,7 @@ for tgt in targets:
                 else:
                     S["past_k"].append(pk)
                     S["past_v"].append(pv)
-                S["attn_mask"].append(mask)
+                S["attn_mask"].append(K.block_mask(int(pos), ROWS))
     calib = os.path.join(B, f"calib_{name}")
     os.makedirs(calib, exist_ok=True)
     ds = {}

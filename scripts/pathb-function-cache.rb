@@ -18,6 +18,9 @@ class PathbFunctionCache
   # interior line indented. Leave other layouts to the ordinary reader.
   FUNCTION = /^\(function ("[^"\n]+")(?: .+\)$|\n(?:  [^\n]*\n)*\)$)/
 
+  # A constant array of pointers, which may be a table of label addresses.
+  LABEL_TABLE = /^(\(global "([^"\n]+)" \(array \d+ \(const \(ptr .*?)(?=^\(|\z)/m
+
   def parse(text)
     version = Digest::SHA256.new
     version << (JSON_ERRORS.empty? ? "text" : "json")
@@ -38,9 +41,13 @@ class PathbFunctionCache
     @summaries = {}
     @original = {}
     FileUtils.mkdir_p(dir)
+    tables = {}
+    text.scan(LABEL_TABLE) { |form, name| tables[%(@"#{name}")] = form }
     reduced = text.gsub(FUNCTION) do |body|
       name = Regexp.last_match(1)
-      path = File.join(dir, Digest::SHA256.hexdigest(body))
+      # (the switch of a computed goto is made from the contents of its table: Converter#direct_dispatch)
+      used = tables.empty? ? [] : tables.select { |n, _| body.include?(n) }.values
+      path = File.join(dir, Digest::SHA256.hexdigest(body + used.join))
       @paths[name] = path
       pair = read(path, name)
       next body unless pair

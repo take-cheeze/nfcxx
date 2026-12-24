@@ -28,6 +28,22 @@ check() { local n=$1; shift; if out=$("$@" 2>&1); then ok "$n"; else bad "$n" "$
 check "compile with build-system flags" \
   "$nfcxx" -std=gnu++17 -O2 -g -DNDEBUG -pthread -fPIC -fexceptions -Wall -Wextra -c "$tmp/src/a.cpp" -o "$tmp/a.o"
 
+# -std=gnu++NN has GNU's extensions and -std=c++NN is strict; a C source has gcc's default dialect
+cat > "$tmp/src/gnu.cpp" <<'EOF'
+#include <complex>
+#include <type_traits>
+#ifdef __STRICT_ANSI__
+#error strict
+#endif
+static_assert(std::is_integral<__int128>::value, "__int128");
+int main() { _Complex double z = 3.0 + 1.0i; return __real__ z == 3 && __imag__ z == 1 ? 0 : 1; }
+EOF
+for s in gnu++11 gnu++17 gnu++23; do check "-std=$s: GNU's extensions" sh -c "'$nfcxx' -std=$s '$tmp/src/gnu.cpp' -o '$tmp/gnu' && '$tmp/gnu'"; done
+if out=$("$nfcxx" -std=c++17 -c "$tmp/src/gnu.cpp" -o "$tmp/gnu.o" 2>&1); then bad "-std=c++17 is strict" "compiled"
+elif grep -q strict <<<"$out"; then ok "-std=c++17 is strict"; else bad "-std=c++17 is strict" "$(head -3 <<<"$out")"; fi
+printf '#include <unistd.h>\n#ifdef __STRICT_ANSI__\n#error strict\n#endif\nint main(void) { useconds_t u = 0; intptr_t p = 0; return (int)(u + p); }\n' > "$tmp/src/gnuc.c"
+check "a C source: gcc's default dialect" sh -c "'$nfcxx' '$tmp/src/gnuc.c' -o '$tmp/gnuc' && '$tmp/gnuc'"
+
 # 2. -isystem DIR as two arguments: the header in DIR is found
 check "-isystem DIR (separate argument)" \
   "$nfcxx" -isystem "$tmp/sys" "$tmp/src/main.cpp" -o "$tmp/main"

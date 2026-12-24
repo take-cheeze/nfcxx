@@ -273,7 +273,7 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
           system("sh -c 'echo o; echo e >&2'", out: :err, err: :out)]
     $stdout.write(r.inspect)
   RUBY
-  # fork, Process.fork and IO.pipe (mrbbc_process_fork, mrbbc_io_pipe): a child's work sent back through a pipe, how a child
+  # fork, Process.fork and IO.pipe (mrbbc_fork, mrbbc_io_open_send): a child's work sent back through a pipe, how a child
   # ends (its block's end, exit, exit!, an error, which no rescue or ensure of the parent sees, a signal), its at_exit blocks,
   # a fork without a block, a wait for any of forked and spawned children, and a pipe whose reader is gone
   processes = fixture.call('processes', <<~'RUBY')
@@ -431,7 +431,7 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     'load_huge' => ['Marshal.load("\x04\x08\"\x04\xff\xff\xff\x7f")', 'ArgumentError'],
     'load_huge_big' => ['Marshal.load("\x04\x08l+\x04\xff\xff\xff\x7f")', 'ArgumentError'],
     'dump_nested' => ['a = []; 20_000.times { a = [a] }; Marshal.dump(a)', 'ArgumentError'],
-    'popen' => ['IO.popen("true")', 'NotImplementedError']
+    'popen' => ['IO.popen("-")', 'NotImplementedError']
   }
   # what the driver's compiled helpers use (scripts/nfcxx-mrbbc.rb): out: and err: to a file (a path, [path, mode]),
   # err: [:child, :out], File::NULL, a redirection that cannot be opened (its Errno), Dir.mktmpdir(prefix), File.symlink and
@@ -512,7 +512,7 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     'backtick_missing' => ['`mrbbc-no-such-command`', 'Errno::ENOENT'],
     'wait_none' => ['Process.wait', 'Errno::ECHILD'],
     'system_type' => ['system("echo", 1)', 'TypeError'],
-    'system_option' => ['system("true", in: "/dev/null")', 'NotImplementedError'],
+    'system_option' => ['system("true", pgroup: true)', 'NotImplementedError'],
     'status_other' => ['Object.new.exitstatus', 'NoMethodError']
   }.merge(marshal_errors)
   # File, Dir and FileUtils class methods (mrbbc_host_const_send) and a File open on its descriptor (a writing mode, open(2)

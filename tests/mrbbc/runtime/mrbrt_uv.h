@@ -46,6 +46,7 @@ typedef struct {
   int in_mode, out_mode, err_mode;
   const char *in_data;
   size_t in_len;
+  int in_fd;            /* the host descriptor the child's stdin is when it is no pipe (0, or a redirection) */
   int out_fd, err_fd; /* the host descriptor an inherited stdout / stderr is (1 and 2, or a redirection: spawn(..., out: $stderr)) */
 } MrbbcUvChildOpts;
 typedef struct {
@@ -55,19 +56,22 @@ typedef struct {
 int mrbbc_uv_child_run(const MrbbcUvChildOpts *opts, MrbbcUvCapture *cap, int *pid, int *status);
 int mrbbc_uv_child_spawn(const MrbbcUvChildOpts *opts, int *pid);
 int mrbbc_uv_child_wait(int pid, int nohang, int *done_pid, int *status);
-/* fork(2): the child's pid, 0 in the child, or a negative error code. The child has no child of its own yet, and
- * mrbbc_uv_child_wait takes a forked child as it takes a spawned one. mrbbc_uv_can_fork: 1 where the host has it. */
-int mrbbc_uv_fork(void);
-int mrbbc_uv_can_fork(void);
-/* a pipe that a program the process starts does not inherit: 0 with the reading and the writing end, or a negative error
- * code. From the first pipe on, a write that no one reads is EPIPE rather than the end of the process (SIGPIPE), as CRuby's */
-int mrbbc_uv_pipe(int fds[2]);
 int mrbbc_uv_getpid(void);
 int mrbbc_uv_symlink(const char *from, const char *to);
 int mrbbc_uv_writable_dir(const char *path);   /* 1: a directory files can be made in */
 int mrbbc_uv_mkdtemp(char *tmpl);              /* mkdtemp(3): the XXXXXX of tmpl is filled in */
 /* this process becomes the command (cwd, out_fd, err_fd, env, file and args of OPTS); returns the error when it cannot */
 int mrbbc_uv_exec(const MrbbcUvChildOpts *opts);
+int mrbbc_uv_readlink(const char *path, char **out); /* malloc'd: the caller frees */
+int mrbbc_uv_fd_flags(int fd);                       /* an open descriptor's open(2) flags, or the error */
+int mrbbc_uv_pipe(int fds[2]);                       /* fds[0] reads what fds[1] writes; no child inherits either */
+/* write(2) to a pipe whose reader may be gone: -EPIPE, not SIGPIPE's end of the process */
+long mrbbc_uv_write_pipe(int fd, const char *data, unsigned int size);
+int mrbbc_uv_env_set(const char *name, const char *value); /* this process's environment (VALUE NULL: NAME is removed) */
+int mrbbc_uv_fork(void); /* fork(2): the child's pid (mrbbc_uv_child_wait waits for it), 0 in the child */
+int mrbbc_uv_can_fork(void); /* 1 where the host has it */
+/* syscall(2) of ARGS[0..n) (n <= 7; ARGS[0] is the number): 0 with its result in *RESULT, or the error */
+int mrbbc_uv_syscall(const long *args, int n, long *result);
 char **mrbbc_uv_env_merge(char *const *names, char *const *values, long n, int clear);
 void mrbbc_uv_env_free(char **env);
 int mrbbc_uv_needs_shell(const char *cmd);

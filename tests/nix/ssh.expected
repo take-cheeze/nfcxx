@@ -1,0 +1,292 @@
+copies
+$ copy --to ssh://u@there:2022?compress=true&ssh-key=/k STORE-multi-dev
+copying 3 paths to 'ssh://u@there:2022'...
+$ path-info -r STORE-multi-dev
+STORE-dep
+STORE-multi
+STORE-multi-dev
+$ copy --from ssh://there STORE-multi-dev
+copying 3 paths from 'ssh://there'...
+error: cannot add path 'STORE-dep' because it lacks a signature by a trusted key
+$ copy --from ssh://there --no-check-sigs STORE-multi-dev
+copying 3 paths from 'ssh://there'...
+$ store verify --all --no-trust
+$ copy --from ssh://there --all
+error: '--all' is not possible with 'ssh://there': the protocol of ssh:// has no such question (ssh-ng:// has)
+$ copy --from ssh://there STORE-none
+error: path 'STORE-none' is not valid in 'ssh://there'
+added 3 signatures
+as a substituter
+$ --option substituters ssh://away ssh://there --option trusted-public-keys KEY build STORE-multi-dev --no-link
+no route to away
+warning: substituter 'ssh://away' is not used: cannot connect to 'ssh://away' by ssh (exit code 255)
+warning: ignoring 'STORE-multi-dev' from 'ssh://there': it lacks a signature by a trusted key
+error: path 'STORE-multi-dev' does not exist in the store, and no binary cache has it
+$ --option substituters ssh://there --option trusted-public-keys KEY build STORE-multi-dev --no-link --print-out-paths
+these 3 paths will be fetched (0.0 MiB download, 0.0 MiB unpacked)
+STORE-multi-dev
+from one to the other
+$ copy --from ssh://there --to file://DIR/cache?compression=none STORE-multi-dev
+copying 3 paths from 'ssh://there' to 'file://DIR/cache'...
+$ copy --from file://DIR/cache --to DIR/s4 STORE-multi-dev
+copying 3 paths from 'file://DIR/cache' to 'DIR/s4'...
+error: cannot add path 'STORE-dep' because it lacks a signature by a trusted key
+$ copy --from file://DIR/cache --to DIR/s4 --no-check-sigs STORE-multi-dev
+copying 3 paths from 'file://DIR/cache' to 'DIR/s4'...
+$ copy --from DIR/s4 --to ssh://there STORE-multi-dev
+copying 3 paths from 'DIR/s4' to 'ssh://there'...
+$ path-info --all
+$ store verify --all --no-trust
+$ copy --substitute-on-destination --to ssh://there STORE-multi-dev
+these 3 paths will be fetched (0.0 MiB download, 0.0 MiB unpacked)
+copying 0 paths to 'ssh://there'...
+$ path-info --sigs STORE-multi-dev
+STORE-multi-dev	KEY
+builds there
+$ build -f b.nix --argstr x r --max-jobs 0 --builders there - - 2 -L --no-link --print-out-paths multi^*
+these 2 derivations will be built:
+  STORE-depr.drv
+  STORE-multir.drv
+building 'STORE-depr.drv' on 'ssh://there'...
+copying path 'STORE-depr' from 'ssh://there'...
+building 'STORE-multir.drv' on 'ssh://there'...
+multir> hello log
+multir> built
+copying path 'STORE-multir' from 'ssh://there'...
+copying path 'STORE-multir-dev' from 'ssh://there'...
+STORE-multir-dev
+STORE-multir
+$ log -f b.nix --argstr x r multi
+hello log
+built
+$ build -f b.nix --argstr x r --max-jobs 0 --builders there --no-link bad
+building 'STORE-badr.drv' on 'ssh://there'...
+error: build of 'STORE-badr.drv' on 'ssh://there' failed: builder for 'STORE-badr.drv' failed with exit code 3;
+       last 1 log lines:
+       > going wrong
+       For full logs, run:
+         nfcxx nix log STORE-badr.drv
+$ build -f b.nix --argstr x r --max-jobs 0 --builders there --no-link fixed
+building 'STORE-fixedr.drv' on 'ssh://there'...
+copying path 'STORE-fixedr' from 'ssh://there'...
+  STORE-ar.drv
+  STORE-br.drv
+  STORE-twor.drv
+$ build -f b.nix --argstr x r --max-jobs 0 --builders there - - 2 --no-link two
+building 'STORE-ar.drv' on 'ssh://there'...
+building 'STORE-br.drv' on 'ssh://there'...
+building 'STORE-twor.drv' on 'ssh://there'...
+copying path 'STORE-ar' from 'ssh://there'...
+copying path 'STORE-br' from 'ssh://there'...
+copying path 'STORE-twor' from 'ssh://there'...
+these 3 derivations will be built:
+$ store verify --all --no-trust
+with the substitutes that the machine finds
+STORE-depq	KEY
+$ build -f b.nix --argstr x r --rebuild --max-jobs 1 --builders there --no-link dep
+checking outputs of 'STORE-depr.drv'...
+$ build -f b.nix --max-jobs 1 --builders there aarch64-linux --no-link mixed
+building 'STORE-slow.drv'...
+building 'STORE-quick.drv' on 'ssh://there'...
+copying path 'STORE-quick' from 'ssh://there'...
+building 'STORE-after.drv' on 'ssh://there'...
+copying path 'STORE-after' from 'ssh://there'...
+building 'STORE-mixed.drv'...
+after quick slow
+choice
+[1] [a x86_64-linux; b x86_64-linux - 1 2] plain
+  1   plain on b
+  exit 0
+[1] [a x86_64-linux - 1 2; b x86_64-linux] plain
+  1   plain on a
+  exit 0
+[1] [a x86_64-linux - 1 1; b x86_64-linux - 2 1] plain
+  1   plain on a
+  exit 0
+[0] [] plain
+  exit 1
+[1] [] plain
+  1   plain here
+  exit 0
+[0] [a x86_64-linux; b x86_64-linux - 1 1 kvm] kvm
+  1   kvm on b
+  exit 0
+[0] [a x86_64-linux - 1 1 kvm kvm] plain
+  exit 1
+[1] [a x86_64-linux - 1 1 kvm kvm] plain
+  1   plain here
+  exit 0
+[1] [a x86_64-linux - 1 1 - kvm] kvm
+  1   kvm on a
+  exit 0
+[1] [a x86_64-linux; b x86_64-linux,aarch64-linux] arm
+  1   arm on b
+  exit 0
+[1] [a x86_64-linux] arm
+  exit 1
+[1] [a x86_64-linux,aarch64-linux; b aarch64-linux - 1 1 kvm,benchmark] armkvm
+  1   armkvm on b
+  exit 0
+[0] [a - - - - benchmark,kvm benchmark; b - - 1 9] bench
+  1   bench on a
+  exit 0
+[1] [a] odd
+  exit 1
+[1] [a] mine
+  1   mine here
+  exit 0
+[0] [a] mine
+  1   mine on a
+  exit 0
+[1] [a - - 0] plain
+  1   plain here
+  exit 0
+[0] [a - - 2; b - - 2] four
+  1   four on a
+  2   p on a
+  2   p on b
+  exit 0
+[0] [a - - 4 1; b - - 4 3] four
+  1   four on b
+  1   p on a
+  3   p on b
+  exit 0
+[2] [a - - 2] four
+  1   four on a
+  2   p here
+  2   p on a
+  exit 0
+[1] [a - - x] plain
+  exit 1
+[1] [a - - 1 0.5; b] plain
+  1   plain on b
+  exit 0
+[1] [away; b] plain
+  1   plain on b
+  exit 0
+[1] [away] plain
+  1   plain here
+  exit 0
+[1] [@/nonexistent] plain
+  1   plain here
+  exit 0
+[1] [@DIR/machines] plain
+  1   plain on b
+  exit 0
+what does not go
+$ copy --to ssh://-oProxyCommand=x STORE-multi-dev
+error: bad host in the store 'ssh://-oProxyCommand=x'
+$ copy --to ssh://u@-oX STORE-multi-dev
+error: bad host in the store 'ssh://u@-oX'
+$ copy --to ssh://a b STORE-multi-dev
+error: bad host in the store 'ssh://a b'
+$ copy --to ssh://h$(id) STORE-multi-dev
+error: bad host in the store 'ssh://h$(id)'
+$ copy --to ssh://h/x STORE-multi-dev
+error: the store 'ssh://h/x' has a path after its host: that is given by '?remote-store=...'
+$ copy --to ssh://h:x STORE-multi-dev
+error: bad port in the store 'ssh://h:x'
+$ copy --to ssh://h?foo=1 STORE-multi-dev
+error: parameter 'foo' of 'ssh://h' is not supported (only remote-program, remote-store, ssh-key, compress and base64-ssh-public-host-key)
+$ copy --to ssh://h?remote-program=-oX STORE-multi-dev
+error: bad 'remote-program' for 'ssh://h'
+$ copy --to ssh://away STORE-multi-dev
+no route to away
+error: cannot connect to 'ssh://away' by ssh (exit code 255)
+$ copy --to ssh://h?remote-program=echo STORE-multi-dev
+error: 'ssh://h' does not answer as 'nix-store --serve' does (does its shell print something at login?)
+$ copy --to ssh://h?remote-program=false STORE-multi-dev
+error: cannot connect to 'ssh://h': 'false' did not answer there (exit code 1)
+$ copy --to ssh-ng://h?remote-program=false STORE-multi-dev
+error: cannot connect to 'ssh-ng://h': 'false' did not answer there (exit code 1)
+$ copy --to ssh://h?base64-ssh-public-host-key=AAAA%0ABBBB STORE-multi-dev
+error: invalid base-64 string 'AAAA
+BBBB'
+$ build -f b.nix --argstr x w --builders daemon --no-link plain
+error: bad machine 'daemon' in 'builders': only ssh:// and ssh-ng:// are supported
+$ build -f b.nix --argstr x w --builders /x --no-link plain
+error: bad machine '/x' in 'builders': only ssh:// and ssh-ng:// are supported
+$ build -f b.nix --argstr x w --builders a b c d --no-link plain
+error: bad machine 'a b c d' in 'builders': the fields 4 (jobs) and 5 (speed factor) are numbers
+$ build -f b.nix --argstr x w --builders a - - 1 -1 --no-link plain
+error: bad machine 'a - - 1 -1' in 'builders': the fields 4 (jobs) and 5 (speed factor) are numbers
+$ build -f b.nix --argstr x w --builders a - - 1 1 - - - - --no-link plain
+error: bad machine 'a - - 1 1 - - - -' in 'builders': it has more than 8 fields
+$ build -f b.nix --argstr x w --builders @machines --no-link plain
+error: bad entry '@machines' in 'builders': '@' needs an absolute path
+0
+a machine that lies
+$ copy --no-check-sigs --from ssh://h?remote-program=lies STORE-x
+error: 'ssh://h' has an unsupported version of 'nix-store --serve'
+$ copy --no-check-sigs --from ssh://h?remote-program=lies STORE-x
+error: bad answer from the other side: '/nix/store/../../etc/passwd' is not a store path
+$ copy --no-check-sigs --from ssh://h?remote-program=lies STORE-x
+error: bad answer from 'ssh://h': nobody asked for 'STORE-other'
+$ copy --no-check-sigs --from ssh://h?remote-program=lies STORE-x
+error: bad answer from the other side: a string of 1152921504606846976 bytes
+$ copy --no-check-sigs --from ssh://h?remote-program=lies STORE-x
+copying 1 paths from 'ssh://h'...
+error: the archive of 'STORE-x' from 'ssh://h' is larger than announced
+$ copy --no-check-sigs --from ssh://h?remote-program=lies STORE-x
+copying 1 paths from 'ssh://h'...
+error: hash mismatch importing path 'STORE-x'
+$ copy --no-check-sigs --from ssh://h?remote-program=lies STORE-x
+copying 1 paths from 'ssh://h'...
+error: hash mismatch importing path 'STORE-x'
+$ path-info --all
+reading only
+error: adding paths is not allowed: 'nix-store --serve' was started without '--write'
+stock Nix
+stock: 0
+stock: 0
+copying 3 paths to 'ssh://there'...
+copying 3 paths from 'ssh://there'...
+copying 3 paths to 'ssh-ng://there'...
+error: 'ssh-ng://there' says: cannot add path 'STORE-dep' because it lacks a signature by a trusted key
+copying 3 paths to 'ssh-ng://there'...
+copying 3 paths from 'ssh-ng://there'...
+stock: 0
+stock: 0
+stock: 0
+stock: 0
+stock: 0
+stock: 0
+stock: 0
+stock: 1
+error: build of 'STORE-bads.drv' on 'ssh://there' failed: builder for 'STORE-bads.drv' failed with exit code 3
+these 2 derivations will be built:
+  STORE-multit.drv
+  STORE-dept.drv
+building 'STORE-dept.drv' on 'ssh://there'...
+copying path 'STORE-dept' from 'ssh://there'...
+building 'STORE-multit.drv' on 'ssh://there'...
+multit> hello log
+multit> built
+copying path 'STORE-multit' from 'ssh://there'...
+copying path 'STORE-multit-dev' from 'ssh://there'...
+error: build of 'STORE-badt.drv' on 'ssh://there' failed: Cannot build 'STORE-badt.drv'.
+Reason: builder failed with exit code 3.
+       > going wrong
+these 2 derivations will be built:
+  STORE-multit-ng.drv
+  STORE-dept-ng.drv
+building 'STORE-dept-ng.drv' on 'ssh-ng://there'...
+copying path 'STORE-dept-ng' from 'ssh-ng://there'...
+building 'STORE-multit-ng.drv' on 'ssh-ng://there'...
+multit-ng> hello log
+multit-ng> built
+copying path 'STORE-multit-ng' from 'ssh-ng://there'...
+copying path 'STORE-multit-ng-dev' from 'ssh-ng://there'...
+error: build of 'STORE-badt-ng.drv' on 'ssh-ng://there' failed: Cannot build 'STORE-badt-ng.drv'.
+Reason: builder failed with exit code 3.
+> going wrong
+end of stock
+sshd
+Host key verification failed.
+error: cannot connect to 'ssh://box' by ssh (exit code 255)
+Host key verification failed.
+error: cannot connect to 'ssh://box' by ssh (exit code 255)
+copying 3 paths to 'ssh://box'...
+copying 3 paths to 'ssh://box'...
+copying 3 paths from 'ssh://box'...
+$ store verify --all --no-trust

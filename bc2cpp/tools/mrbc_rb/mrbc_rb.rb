@@ -924,14 +924,25 @@ module MrbcRb
       self
     end
 
+    # Whether the code of a method reads the method's block slot: a super, a yield or block_given? outside a nested def or class.
+    def reads_block?(node)
+      case node
+      when nil, Prism::DefNode, Prism::ClassNode, Prism::ModuleNode, Prism::SingletonClassNode then false
+      when Prism::SuperNode, Prism::ForwardingSuperNode, Prism::YieldNode then true
+      else (node.is_a?(Prism::CallNode) && node.name == :block_given?) || node.compact_child_nodes.any? { |n| reads_block?(n) }
+      end
+    end
+
     # A method body (scope_body for def, lambda_body in codegen.c): the parameters are laid out and entered by #parameters (every
     # kind is covered: optional, rest, post-required, keywords, `**rest`, `&block`, `...`, anonymous `*` `**` `&` and
     # destructuring), then the body follows.
     def compile_method(node)
       params = node.parameters
       @in_method = true
-      @enter_label = !(params.nil? && node.equal_loc && node.lparen_loc.nil?) # the fork marks a label after ENTER of a method (see merge_strings)
-      if params.nil? && node.equal_loc && node.lparen_loc.nil?
+      # (extended: it has one where the body uses the block, or a temporary takes the register the super reads: `def f = "a" + super`)
+      no_slot = params.nil? && node.equal_loc && node.lparen_loc.nil? && !(extended? && reads_block?(node.body))
+      @enter_label = !no_slot # the fork marks a label after ENTER of a method (see merge_strings)
+      if no_slot
         # `def f = expr` has no hidden block slot (verified with mrbc -v: nlocals is 1, unlike `def f() = expr`).
         raise Unsupported, 'endless def without parameters but with locals' unless node.locals.empty?
 

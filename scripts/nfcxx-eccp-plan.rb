@@ -39,7 +39,9 @@ module NfcxxEccpPlan
       raise ArgumentError, "group #{name} needs one value" unless values.length == 1
       values[0]
     end
-    [scalar.call("eccp"), scalar.call("std"), "--#{scalar.call("dialect")}", "--wdir", "/",
+    std = scalar.call("std")   # PathbOptions.edg_std: -std=gnu++NN is EDG's --c++NN without its strict mode
+    std = std.start_with?("--gnu") ? ["--c#{std.delete_prefix("--gnu")}", "--no_strict_gnu"] : [std]
+    [scalar.call("eccp"), *std, "--#{scalar.call("dialect")}", "--wdir", "/",
      *g.call("extra"), *g.call("inst_opts"), *g.call("modopts"), *g.call("diag_opts"), *g.call("userinc"),
      *g.call("sys_inc"), *g.call("hosted_libs"),
      "--c_to_obj_option", "-O2", "--c_to_obj_option", "-fwrapv", "--c_to_obj_option", "-fno-strict-aliasing",

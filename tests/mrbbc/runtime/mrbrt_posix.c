@@ -27,6 +27,9 @@
 #include <sys/wait.h>
 #endif
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 
 extern char **environ;
 
@@ -279,9 +282,6 @@ int mrbbc_uv_child_wait(int pid, int nohang, int *done_pid, int *status) {
   (void)pid; (void)nohang; (void)done_pid; (void)status;
   return 1; /* ECHILD: no child was spawned */
 }
-int mrbbc_uv_fork(void) { return -ENOSYS; }
-int mrbbc_uv_can_fork(void) { return 0; }
-int mrbbc_uv_pipe(int fds[2]) { return pipe(fds) == 0 ? 0 : FAIL(); }
 #else
 static int posix_wait_status(int ws) {
   return WIFSIGNALED(ws) ? (WTERMSIG(ws) & 0x7f) : (WIFEXITED(ws) ? ((WEXITSTATUS(ws) & 0xff) << 8) : ws);
@@ -343,7 +343,7 @@ static int posix_spawn_impl(const MrbbcUvChildOpts *opts, int in_p[2], int out_p
     if (in_p[0] >= 0) {
       if (in_p[0] != 0 && dup2(in_p[0], 0) < 0) goto child_fail;
       posix_close_pair(in_p);
-    }
+    } else if (opts->in_fd != 0 && dup2(opts->in_fd, 0) < 0) goto child_fail;
     if (out_p[1] >= 0) {
       if (out_p[1] != 1 && dup2(out_p[1], 1) < 0) goto child_fail;
     } else if (opts->out_fd >= 0 && opts->out_fd != 1) {
@@ -497,34 +497,6 @@ int mrbbc_uv_child_wait(int pid, int nohang, int *done_pid, int *status) {
   if (status != NULL) *status = posix_wait_status(ws);
   return 0;
 }
-
-int mrbbc_uv_fork(void) {
-  pid_t pid = fork();
-  return pid < 0 ? FAIL() : (int)pid;
-}
-int mrbbc_uv_can_fork(void) { return 1; }
-
-/* (a handler, not SIG_IGN: a program the process starts gets the default action back) */
-static void pipe_signal(int sig) { (void)sig; }
-static void pipe_signal_off(void) {
-  struct sigaction now, act;
-  if (sigaction(SIGPIPE, NULL, &now) != 0 || now.sa_handler != SIG_DFL) return;
-  memset(&act, 0, sizeof act);
-  act.sa_handler = pipe_signal;
-  act.sa_flags = SA_RESTART;
-  sigaction(SIGPIPE, &act, NULL);
-}
-
-int mrbbc_uv_pipe(int fds[2]) {
-  if (pipe(fds) != 0) return FAIL();
-  if (posix_set_cloexec(fds[0]) != 0 || posix_set_cloexec(fds[1]) != 0) {
-    int e = FAIL();
-    posix_close_pair(fds);
-    return e;
-  }
-  pipe_signal_off();
-  return 0;
-}
 #endif
 
 int mrbbc_uv_getpid(void) { return (int)getpid(); }
@@ -655,12 +627,86 @@ int mrbbc_uv_dup(int fd) {
 int mrbbc_uv_dup2(int oldfd, int newfd) { return dup2(oldfd, newfd) < 0 ? FAIL() : 0; }
 int mrbbc_uv_exec(const MrbbcUvChildOpts *opts) {
   if (opts->cwd != NULL && chdir(opts->cwd) != 0) return -errno;
+  if (opts->in_fd != 0 && dup2(opts->in_fd, 0) < 0) return -errno;
   if (opts->out_fd != 1 && dup2(opts->out_fd, 1) < 0) return -errno;
   if (opts->err_fd != 2 && dup2(opts->err_fd, 2) < 0) return -errno;
   if (opts->env != NULL) environ = opts->env;
   execvp(opts->file, opts->args);
   return -errno;
 }
+
+int mrbbc_uv_readlink(const char *path, char **out) {
+  size_t cap = 256;
+  *out = NULL;
+  for (;;) {
+    char *buf = malloc(cap);
+    ssize_t n;
+    if (buf == NULL) return -ENOMEM;
+    n = readlink(path, buf, cap);
+    if (n < 0) {
+      int e = FAIL();
+      free(buf);
+      return e;
+    }
+    if ((size_t)n < cap) {
+      buf[n] = '\0';
+      *out = buf;
+      return 0;
+    }
+    free(buf);
+    cap *= 2;
+  }
+}
+long mrbbc_uv_write_pipe(int fd, const char *data, unsigned int size) {
+  struct sigaction ignore, saved;
+  long result;
+  memset(&ignore, 0, sizeof ignore);
+  ignore.sa_handler = SIG_IGN;
+  sigemptyset(&ignore.sa_mask);
+  sigaction(SIGPIPE, &ignore, &saved);
+  result = mrbbc_uv_write(fd, data, size);
+  sigaction(SIGPIPE, &saved, NULL);
+  return result;
+}
+int mrbbc_uv_fd_flags(int fd) {
+  int r = fcntl(fd, F_GETFL);
+  return r < 0 ? -errno : r;
+}
+int mrbbc_uv_env_set(const char *name, const char *value) {
+  return (value != NULL ? setenv(name, value, 1) : unsetenv(name)) != 0 ? -errno : 0;
+}
+int mrbbc_uv_syscall(const long *args, int n, long *result) {
+#ifdef __linux__
+  long a[7] = {0, 0, 0, 0, 0, 0, 0};
+  int i;
+  for (i = 0; i < n && i < 7; i++) a[i] = args[i];
+  *result = syscall(a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+  return *result == -1 ? -errno : 0;
+#else
+  (void)args; (void)n; (void)result;
+  return -ENOSYS;
+#endif
+}
+#ifdef __EMSCRIPTEN__
+int mrbbc_uv_pipe(int fds[2]) { (void)fds; return -ENOSYS; }
+int mrbbc_uv_fork(void) { return -ENOSYS; }
+int mrbbc_uv_can_fork(void) { return 0; }
+#else
+int mrbbc_uv_pipe(int fds[2]) {
+  if (pipe(fds) != 0) return FAIL();
+  if (posix_set_cloexec(fds[0]) != 0 || posix_set_cloexec(fds[1]) != 0) {
+    int e = FAIL();
+    posix_close_pair(fds);
+    return e;
+  }
+  return 0;
+}
+int mrbbc_uv_fork(void) {
+  pid_t pid = fork();
+  return pid < 0 ? FAIL() : (int)pid;
+}
+int mrbbc_uv_can_fork(void) { return 1; }
+#endif
 
 /* (no sockets on a host without libuv: Emscripten's) */
 int mrbbc_uv_resolve(const char *host, char ips[MRBBC_UV_ADDRS][MRBBC_UV_ADDR]) { (void)host; (void)ips; return -1; }

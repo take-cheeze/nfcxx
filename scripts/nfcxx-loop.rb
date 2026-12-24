@@ -317,7 +317,7 @@ def run_loop(args, state, ld_available)
       state.outset = 1
       i += 1
     elsif starts_with?(a, "-std=c++") then state.std = "--c++#{a[8..]}"
-    elsif starts_with?(a, "-std=gnu++") then state.std = "--c++#{a[10..]}"
+    elsif starts_with?(a, "-std=gnu++") then state.std = "--gnu++#{a[10..]}"
     elsif a == "-E" then state.preprocess = 1
     elsif a == "-P" then state.ppflags << "-P"
     elsif a == "-x"
@@ -330,8 +330,11 @@ def run_loop(args, state, ld_available)
     elsif a == "-fwrapv" || a == "-fno-strict-aliasing" then nil
     elsif starts_with?(a, "-fsanitize=")
       # the UBSan checks, comma-separated; the post-loop stage validates the names and takes Path B
-      value = a[11..]
-      state.sanitize = state.sanitize.empty? ? value : "#{state.sanitize},#{value}"
+      # address among the checks (-fsanitize=address,undefined) is AddressSanitizer beside the others
+      names = a[11..].split(",", -1)
+      state.asan = 1 if names.delete("address")
+      value = names.join(",")
+      state.sanitize = state.sanitize.empty? ? value : "#{state.sanitize},#{value}" unless value.empty?
     elsif a == "-fno-sanitize=all" then state.sanitize = ""
     elsif starts_with?(a, "-fno-sanitize=") || starts_with?(a, "-fsanitize-")
       raise NfcxxExit.new("nfcxx: #{a} is not supported (only -fsanitize=undefined and its checks, docs/notes/ubsan.md)", 2)
@@ -357,7 +360,7 @@ def run_loop(args, state, ld_available)
     elsif PathbOptions.front_end(state.diag_opts, a) then nil
     elsif starts_with?(a, "-W") || a == "-w" then nil
     elsif a == "-ftree-vectorize" || a == "-fno-tree-vectorize"
-      # the loop vectorizer of Path B (pathb-cc.rb --vectorize, --no-vectorize): not a file, not dumped (bash: vec_pb)
+      # the loop vectorizer of Path B (pathb-cc.rb --vectorize, --no-vectorize): not a file, dumped only when it is given
       state.vec_pb = a == "-ftree-vectorize" ? "--vectorize" : "--no-vectorize"
     elsif a == "-fassociative-math" || a == "-fno-associative-math"
       # the vectorizer may reassociate float sums (pathb-cc.rb --vectorize-assoc, qbe -F): off by default (the setup's flags)
@@ -437,6 +440,7 @@ def emit(state)
   scalars.each { |name| $stdout.write("#{name}=#{state.public_send(name)}\n") }
   # -fassociative-math (only when it is given: the frozen bash body's state has no such line otherwise)
   $stdout.write("vec_assoc=1\n") if state.vec_assoc.to_s == "1"
+  $stdout.write("vec_pb=#{state.vec_pb}\n") if state.vec_pb
   %w[files cflags cfiles cu_inputs cpp2_inputs srcs ppflags pie_opts preinc sysdirs isa diag_opts asanopts].each do |name|
     state.public_send(name).each { |x| $stdout.write("#{name}+=#{x}\n") }
   end
