@@ -27,6 +27,7 @@ struct Layer {
     int line_bytes(int k) const { return line() * (image ? 1 : depthwise ? k / 8 : surfaces()) * 8; } // in the module's memory, for k kernels
     int kernels() const { return (k + KERNELS - 1) / KERNELS * KERNELS; }
     int kernel_bytes() const { return columns() * rows() * atoms() * 8; }
+    bool weights_fit() const { return kernels() * kernel_bytes() <= WEIGHTS; } // all at once
     int in_bytes() const { return image ? w * h * c : w * h * surfaces() * 8; }
     int out_bytes() const { return ow() * oh() * ((k + 7) / 8) * 8; }
     long macs() const { return (long)k * ow() * oh() * kw * rows() * (depthwise ? 1 : c); }
@@ -60,7 +61,7 @@ inline Plan plan(const Layer &l) {
         if (lines == 0) continue;
         const long parts = (l.k + k - 1) / k, strips = (oh + lines - 1) / lines;
         const long again = strips == 1 ? 0 : (strips - 1) * (l.kh > l.sy ? l.kh - l.sy : 0); // lines two strips need
-        const long cost = (strips == 1 || l.depthwise ? 1 : parts) * (l.h + again) * line_cost + parts * strips * START;
+        const long cost = (strips == 1 || l.depthwise || l.weights_fit() ? 1 : parts) * (l.h + again) * line_cost + parts * strips * START;
         if (best.kernels == 0 || cost < least) best.kernels = k, best.lines = lines, least = cost;
     }
     return best;
@@ -75,22 +76,49 @@ struct Ran {
 
 // The registers of one run of the module.
 #define CONV_REGISTERS(X) \
-    X(arg_w) X(arg_h) X(arg_line) X(arg_surface) X(arg_atoms) X(arg_kernels) X(arg_kw) X(arg_kh) X(arg_sx) X(arg_sy) X(arg_left) \
-    X(arg_top) X(arg_ow) X(arg_oh) X(arg_out_surface) X(arg_pad) X(arg_clip) X(arg_bias_shift) X(arg_shift) X(arg_relu) X(arg_weight_row) \
-    X(arg_depthwise) X(arg_max) X(arg_step_row) X(arg_corner) \
-    X(dma_feature_base) X(dma_feature_load) X(dma_feature_more) X(dma_feature_stride) X(dma_feature_window) X(dma_feature_line) \
-    X(dma_weight_base) X(dma_weight_load) X(dma_operand_base) X(dma_operand_load) X(dma_out_base) X(dma_out_store) X(dma_out_more) \
-    X(dma_out_stride)
+    X(arg_w, ARG_W) X(arg_h, ARG_H) X(arg_line, ARG_LINE) X(arg_surface, ARG_SURFACE) X(arg_atoms, ARG_ATOMS) X(arg_kernels, ARG_KERNELS) \
+    X(arg_kw, ARG_KW) X(arg_kh, ARG_KH) X(arg_sx, ARG_SX) X(arg_sy, ARG_SY) X(arg_left, ARG_LEFT) X(arg_top, ARG_TOP) X(arg_ow, ARG_OW) \
+    X(arg_oh, ARG_OH) X(arg_out_surface, ARG_OUT_SURFACE) X(arg_pad, ARG_PAD) X(arg_clip, ARG_CLIP) X(arg_bias_shift, ARG_BIAS_SHIFT) \
+    X(arg_shift, ARG_SHIFT) X(arg_relu, ARG_RELU) X(arg_weight_row, ARG_WEIGHT_ROW) X(arg_depthwise, ARG_DEPTHWISE) X(arg_max, ARG_MAX) \
+    X(arg_step_row, ARG_STEP_ROW) X(arg_corner, ARG_CORNER) X(dma_feature_base, DMA_FEATURE_BASE) X(dma_feature_load, DMA_FEATURE_LOAD) \
+    X(dma_feature_more, DMA_FEATURE_MORE) X(dma_feature_stride, DMA_FEATURE_STRIDE) X(dma_feature_window, DMA_FEATURE_WINDOW) \
+    X(dma_feature_line, DMA_FEATURE_LINE) X(dma_weight_base, DMA_WEIGHT_BASE) X(dma_weight_load, DMA_WEIGHT_LOAD) \
+    X(dma_operand_base, DMA_OPERAND_BASE) X(dma_operand_load, DMA_OPERAND_LOAD) X(dma_out_base, DMA_OUT_BASE) \
+    X(dma_out_store, DMA_OUT_STORE) X(dma_out_more, DMA_OUT_MORE) X(dma_out_stride, DMA_OUT_STRIDE)
 struct Run {
-#define FIELD(R) uint32_t R;
+#define FIELD(R, _) uint32_t R;
     CONV_REGISTERS(FIELD)
 #undef FIELD
 };
 
 inline void execute(const Run &r, Ran &ran) {
-#define WRITE(R) conv_##R##_write(r.R);
+#define WRITE(R, _) conv_##R##_write(r.R);
     CONV_REGISTERS(WRITE)
 #undef WRITE
+    conv_start_write(1);
+    uint32_t status;
+    while ((status = conv_status_read()) == 0) {}
+    ran.ok &= status == 1, ran.steps += conv_cycles_read(), ran.runs++;
+}
+
+// Runs to execute many times: the registers whose values change from one to the next.
+struct Write {
+    uint32_t address, value;
+};
+static_assert(sizeof(Run) == 39 * 4 && CSR_CONV_DMA_OUT_STRIDE_SIZE == 1);
+// Writes to `to` what `r` changes after `before`, or all of it if there is none, and `always`, the address of a register, or 0. Returns how many.
+inline int record(const Run *before, const Run &r, Write *to, uint32_t always) {
+    const uint32_t *const now = (const uint32_t *)&r, *const then = (const uint32_t *)before;
+    int count = 0, i = 0;
+#define RECORD(_, R) \
+    if (!before || now[i] != then[i] || always == (uint32_t)CSR_CONV_##R##_ADDR) to[count++] = {(uint32_t)CSR_CONV_##R##_ADDR, now[i]}; \
+    i++;
+    CONV_REGISTERS(RECORD)
+#undef RECORD
+    return count;
+}
+inline void execute(const Write *w, int count, Ran &ran) {
+    for (const Write *const end = w + count; w != end; w++) *(volatile uint32_t *)w->address = w->value;
     conv_start_write(1);
     uint32_t status;
     while ((status = conv_status_read()) == 0) {}
@@ -114,34 +142,37 @@ void prepare(const Layer &l, const Plan &p, const int8_t *feature, const int8_t 
     r.dma_feature_more = l.image ? 0 : l.atoms() - 1, r.dma_feature_stride = l.w * l.h * 8;
     r.dma_feature_line = l.left * l.c | (l.left + l.w) * l.c << 10 | line * l.c << 20;
     r.dma_out_stride = ow * oh * 8;
-    for (int k = 0; k < kernels; k += p.kernels) {
+    // Of the two loops the one over the kernels is outside, and each part's weights are copied once, or if all of them fit at once, it is inside,
+    // and the input is copied once.
+    const bool resident = kept || l.weights_fit(), by_strip = resident && !l.depthwise;
+    const int parts = (kernels + p.kernels - 1) / p.kernels, strips = (oh + p.lines - 1) / p.lines;
+    for (int i = 0; i < parts * strips; i++) {
+        const int part = by_strip ? i % parts : i / strips, strip = by_strip ? i / parts : i % strips;
+        const int k = part * p.kernels, y = strip * p.lines;
         const int count = kernels - k < p.kernels ? kernels - k : p.kernels;
-        r.arg_kernels = count, r.arg_weight_row = kept ? weight_row + k * l.kernel_bytes() / (8 * KERNELS) : 0;
-        r.dma_weight_base = (uint32_t)(weight + (kept ? 0 : k * l.kernel_bytes()));
-        r.dma_weight_load = !kept ? count * l.kernel_bytes() : k == 0 ? load : 0;
-        r.dma_operand_base = (uint32_t)(operand + k * 2), r.dma_operand_load = count * 4;
+        r.arg_kernels = count, r.arg_weight_row = (kept ? weight_row : 0) + (resident ? k * l.kernel_bytes() / (8 * KERNELS) : 0);
+        r.dma_weight_base = (uint32_t)(weight + (resident ? 0 : k * l.kernel_bytes()));
+        r.dma_weight_load = kept ? (i == 0 ? load : 0) : resident ? (i == 0 ? kernels * l.kernel_bytes() : 0) : strip == 0 ? count * l.kernel_bytes() : 0;
+        r.dma_operand_base = (uint32_t)(operand + k * 2), r.dma_operand_load = i == 0 || (by_strip ? parts > 1 : strip == 0) ? count * 4 : 0;
         r.dma_out_more = (count + 7) / 8 - 1;
         if (l.depthwise) r.dma_feature_more = r.dma_out_more;
-        for (int y = 0; y < oh; y += p.lines) {
-            const int lines = oh - y < p.lines ? oh - y : p.lines;
-            int from = y * l.sy - l.top, to = from + (lines - 1) * l.sy + l.kh, top = 0; // lines of the input
-            if (from < 0) top = -from, from = 0;
-            if (to > l.h) to = l.h;
-            r.arg_h = to - from, r.arg_top = top, r.arg_corner = -(top * line) - r.arg_left, r.arg_oh = lines, r.arg_out_surface = ow * lines;
-            r.arg_surface = l.image ? -l.pixels() : (to - from) * l.w; // the other atoms of a kernel's row are in front of the last
-            const uint32_t base = (uint32_t)(feature + (l.depthwise ? k * l.w * l.h : 0) + from * l.w * (l.image ? l.c : 8));
-            r.dma_feature_base = base;
-            r.dma_feature_window = l.image ? l.c | (l.pad & 255) << 8 | (to - from) << 16 : 0;
-            // The input stays if it is all there.
-            r.dma_feature_load = k > 0 && p.lines >= oh && !l.depthwise ? 0 : l.image ? (to - from) * l.w * l.c + base % 4 : (to - from) * l.w * 8;
-            r.dma_out_base = (uint32_t)(out + (k * oh + y * 8) * ow), r.dma_out_store = ow * lines * 8;
-            if (l.sum) { // both strips are in the memory, one behind the other, and that is how far a kernel's rows are apart
-                r.arg_kh = 2, r.arg_h = lines + 1, r.arg_line = lines * line, r.arg_step_row = line, r.arg_surface = 0;
-                r.dma_feature_more = 1, r.dma_feature_stride = (uint32_t)other - (uint32_t)feature;
-            }
-            to_run(r);
-            r.dma_weight_load = r.dma_operand_load = 0;
+        const int lines = oh - y < p.lines ? oh - y : p.lines;
+        int from = y * l.sy - l.top, to = from + (lines - 1) * l.sy + l.kh, top = 0; // lines of the input
+        if (from < 0) top = -from, from = 0;
+        if (to > l.h) to = l.h;
+        r.arg_h = to - from, r.arg_top = top, r.arg_corner = -(top * line) - r.arg_left, r.arg_oh = lines, r.arg_out_surface = ow * lines;
+        r.arg_surface = l.image ? -l.pixels() : (to - from) * l.w; // the other atoms of a kernel's row are in front of the last
+        const uint32_t base = (uint32_t)(feature + (l.depthwise ? k * l.w * l.h : 0) + from * l.w * (l.image ? l.c : 8));
+        r.dma_feature_base = base;
+        r.dma_feature_window = l.image ? l.c | (l.pad & 255) << 8 | (to - from) << 16 : 0;
+        // The input stays if it is the last run's.
+        r.dma_feature_load = part > 0 && (by_strip || strips == 1) && !l.depthwise ? 0 : l.image ? (to - from) * l.w * l.c + base % 4 : (to - from) * l.w * 8;
+        r.dma_out_base = (uint32_t)(out + (k * oh + y * 8) * ow), r.dma_out_store = ow * lines * 8;
+        if (l.sum) { // both strips are in the memory, one behind the other, and that is how far a kernel's rows are apart
+            r.arg_kh = 2, r.arg_h = lines + 1, r.arg_line = lines * line, r.arg_step_row = line, r.arg_surface = 0;
+            r.dma_feature_more = 1, r.dma_feature_stride = (uint32_t)other - (uint32_t)feature;
         }
+        to_run(r);
     }
 }
 

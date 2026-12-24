@@ -47,6 +47,7 @@
 #include <functional>
 #include <iterator>
 #include <map>
+#include <numeric>
 #include <memory>
 #include <optional>
 #include <set>
@@ -446,6 +447,10 @@ struct Shared {
   // A body's lexical class scope (cref), as "Outer::Inner" ("" at the top level): a class body's own name, and the scope
   // its methods and blocks are defined in. An unqualified constant reads the scopes innermost first (mrbbc_getconst_lex).
   std::map<const mrb::Irep *, std::string> lexical;
+  // SCOPE_BODY: in a program that names remove_const a class of a scope's name may not be the one the code's body opened. The
+  // chain of an irep is its enclosing class bodies' numbers, innermost first ("^" before one: its singleton class), or empty.
+  bool scope_bodies = false;
+  std::map<const mrb::Irep *, std::string> scope_chain;
   std::vector<std::pair<std::string, std::string>> aliases;  // alias name -> original name (ALIAS)
   std::map<std::string, std::vector<int>> methods_named;  // a name -> the numbers of the method bodies its TDEFs give
   // direct_static_prepare: what could subclass a class, or bind a name other than its one definition
@@ -622,6 +627,7 @@ struct Shared {
   std::vector<IncDecl> inc_decls;
   bool inc_unknown = false;  // an include or prepend whose receiver, argument count or kind is not a plain `include X` of a body
   std::map<std::string, std::string> super_of;              // closed_const_prepare: class (full) -> superclass (full, or a core name; "" none, "?" not known)
+  std::set<std::string> expr_super;                        // the classes with a superclass that is an expression (Class.new(...)) in some class statement
   std::map<std::string, std::vector<std::string>> incs_of;  // class (full) -> included modules, in order
   std::map<std::string, ClosedDef> closed;
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::size_t> load_seq;
@@ -865,6 +871,8 @@ struct Ctx {
   bool frame_in_gcf = false;  // the stack frame is in the slot "gcf", after the record (root_frame's mrbbc_method_enter_bind4)
   bool open_frame = false;  // the frame is on the stack, and a closure may outlive it (iter_open_frame: mrbbc_gc_leave_open)
   int next;            // the next fresh register number, past the frame's registers (set by the constructor)
+  unsigned super_ext = 0, super_block = 0;  // super_ext_regs: the first of them (0 for none), and the block's slot
+  std::string unwind_to;     // the label a check jumps to in place of it, "" for none (lower_super_core)
   bool unwind_exit = false;  // a check jumps to the function's one unwind exit (emit_unwind_check, close_unwind_exit)
   // a method's bind that root_frame emits with its entry (mrbbc_method_enter_bind): the count register and the shape
   std::string enter_given;
@@ -938,7 +946,8 @@ struct Ctx {
   // A push or << on an Array of exact class (exact_core_prepare): the instruction it is at (SIZE_MAX: none)
   std::size_t exact_arr_pc = SIZE_MAX;
   // ISA_INLINE: the is_a? or kind_of? send whose argument is the core Array, String or Hash (isa_core_kind): the
-  // instruction it is at (SIZE_MAX: none) and the object kind of that class's values
+  // instruction it is at (SIZE_MAX: none) and the object kind of that class's values; 0 for a class of the program that no
+  // String, Array, Hash or Integer is of (isa_class_apart)
   std::size_t isa_pc = SIZE_MAX;
   int isa_kind = 0;
   // the same for `Array === x` (a `when Array`): the send whose receiver is the core class and whose argument a MOVE set
@@ -1765,9 +1774,18 @@ bool ary_index_plain(const Shared &sh, const std::string &name) {
 // the IR type of an index and of an Array's length
 std::string ary_ity() { return word_layout() ? wty() : i64ty(); }
 
-// Opens `if` blocks that run when the value at addr is an object of the GC kind (its tag in the 16-byte layout), adding
+// Opens `if` blocks that run when the value at addr is an object of the GC kind (its tag in the 16-byte layout), or of that
+// kind or the next one (two), adding
 // their count to `opened` (the caller closes each with "))"), and gives the object's address, a (ptr unsigned_char) register.
-std::string open_if_kind(Ctx &c, const std::string &addr, int kind, int tag, int &opened) {
+std::string open_if_kind(Ctx &c, const std::string &addr, int kind, int tag, int &opened, bool two = false) {
+  // whether the byte b is v, or v or v + 1
+  auto byte_is = [&](const std::string &b, int v, const std::string &is) {
+    if (!two) return c.line("(let " + is + " bool (eq unsigned_char " + b + " (const unsigned_char " + num(v) + ")))");
+    const std::string it = ary_ity(), n = c.fresh(), d = c.fresh();
+    c.line("(let " + n + " " + it + " (iconv " + it + " " + b + "))");
+    c.line("(let " + d + " " + it + " (wsub " + it + " " + n + " (const " + it + " " + num(v) + ")))");
+    c.line("(let " + is + " bool (lt.u " + it + " " + d + " (const " + it + " 2)))");
+  };
   std::string pp = c.fresh(), p = c.fresh();
   if (word_layout()) {
     const std::string wt = wty(), w = load_word(c, addr);
@@ -1781,12 +1799,14 @@ std::string open_if_kind(Ctx &c, const std::string &addr, int kind, int tag, int
     c.line("(let " + p + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
     c.line("(let " + kp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kKindBeforeObject) + "))");
     c.line("(let " + k + " unsigned_char (load unsigned_char " + kp + "))");
-    c.line("(let " + is + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(kind) + ")))");
+    byte_is(k, kind, is);
     c.line("(if " + is + " (then");
     opened += 3;
     return p;
   }
-  const std::string is = tag_is(c, load_tag(c, addr), tag);
+  const std::string t = load_tag(c, addr);
+  std::string is = two ? c.fresh() : tag_is(c, t, tag);
+  if (two) byte_is(t, tag, is);
   c.line("(if " + is + " (then");
   c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + addr + " 8))");
   c.line("(let " + p + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
@@ -1922,10 +1942,11 @@ void emit_str_getbyte(Ctx &c, const std::string &dst, const std::string &recv, c
   close_ifs(c, opened);
 }
 
-// dst = recv.size (or length) when recv is an Array, or recv.bytesize when it is a String (str), then a jump to `done`.
+// dst = recv.size (or length) when recv is an Array or a String (kinds 1 and 2, whose objects start with the length; a
+// String's size is its bytes', as mrbbc_send0 gives it), or recv.bytesize when it is a String (str), then a jump to `done`.
 void emit_ary_size(Ctx &c, const std::string &dst, const std::string &recv, const std::string &done, bool str = false) {
   int opened = 0;
-  const std::string p = str ? open_if_kind(c, recv, kGcStr, kTagStr, opened) : open_if_ary(c, recv, opened);
+  const std::string p = open_if_kind(c, recv, kGcStr, kTagStr, opened, !str);
   const std::string it = ary_ity();
   std::string lp = c.fresh(), len = c.fresh();
   c.line("(let " + lp + " (ptr " + it + ") (offset " + p + " 0))");
@@ -1945,7 +1966,10 @@ constexpr int kGcObjKind = 5;  // (GC_OBJ: a program object)
 // (r is the value tested and dst the register the answer goes to: the same one for is_a?, the class's for ===. objects:
 // an instance of a program class is of none of the three either, where every such instance has is_a? (no class under
 // BasicObject alone) or the test is the class's ===.)
-void emit_isa_core(Ctx &c, const std::string &r, const std::string &dst, int kind, const std::string &done, bool objects) {
+// kind 0 is a class of the program that none of the three is of (isa_class_apart), in the register cls: an instance of
+// exactly that class is of it, and any other instance goes to the call, which walks its superclasses.
+void emit_isa_core(Ctx &c, const std::string &r, const std::string &dst, int kind, const std::string &done, bool objects,
+                   const std::string &cls = "") {
   const std::string wt = wty(), w = load_word(c, r);
   std::string m = c.fresh(), al = c.fresh(), nz = c.fresh(), pp = c.fresh(), p = c.fresh(), kp = c.fresh(), k = c.fresh();
   c.line("(let " + m + " " + wt + " (and " + wt + " " + w + " " + wconst(7) + "))");
@@ -1961,6 +1985,17 @@ void emit_isa_core(Ctx &c, const std::string &r, const std::string &dst, int kin
     const std::string is = c.fresh();
     c.line("(let " + is + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(other) + ")))");
     c.line("(if " + is + " (then");
+    if (kind == 0 && other == kGcObjKind) {
+      const std::string op = c.fresh(), have = c.fresh(), same = c.fresh(), want = load_word(c, cls);
+      c.line("(let " + op + " (ptr " + wt + ") (offset " + p + " 0))");  // (MObj.cls)
+      c.line("(let " + have + " " + wt + " (load " + wt + " " + op + "))");
+      c.line("(let " + same + " bool (eq " + wt + " " + have + " " + want + "))");
+      c.line("(if " + same + " (then");
+      store_tag(c, dst, kTagTrue);
+      c.line("(goto " + done + ")");
+      c.line("))))");
+      continue;
+    }
     store_tag(c, dst, other == kind ? kTagTrue : kTagFalse);
     c.line("(goto " + done + ")");
     c.line("))");
@@ -5834,6 +5869,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   if (g_module_mode) sh.native_names.insert("initialize");  // an earlier or later module's initialize is looked up too
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
+  sh.scope_bodies = !g_module_mode && names_anywhere(module.root, "remove_const");
   collect(sh, module.root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
   hint_const_attr_names(sh);
@@ -5951,6 +5987,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   if (g_module_mode) sh.native_names.insert("initialize");
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
+  sh.scope_bodies = !g_module_mode && names_anywhere(module.root, "remove_const");
   collect(sh, module.root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
   hint_const_attr_names(sh);
@@ -6861,6 +6898,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (g_module_mode) sh.native_names.insert("initialize");  // an earlier or later module's initialize is looked up too
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
+  sh.scope_bodies = !g_module_mode && names_anywhere(root, "remove_const");
   collect(sh, root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
   hint_const_attr_names(sh);

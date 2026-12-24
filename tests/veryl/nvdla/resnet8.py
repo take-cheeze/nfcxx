@@ -1,8 +1,9 @@
 # MLPerf Tiny's image classification network, ResNet-8 on CIFAR-10, for scripts/onnx-nvdla.rb and tests/veryl/litex/run.sh.
 #   resnet8.py pretrainedResnet.h5 cifar-10-binary.tar.gz OUTDIR
 # The first is from https://github.com/mlcommons/tiny (benchmark/training/image_classification/trained_models), the second from
-# https://www.cs.toronto.edu/~kriz/cifar.html. Writes model.onnx, which onnxruntime quantized to int8 with images of the training set, and of the
-# 10000 test images inputs.bin, labels.bin and reference.bin, onnxruntime's outputs in front of the Softmax. Needs h5py, onnx and onnxruntime.
+# https://www.cs.toronto.edu/~kriz/cifar.html. Writes model.onnx, which onnxsim quantized to int8 with images of the training set, and of the
+# 10000 test images inputs.bin, labels.bin and reference.bin, onnxruntime's outputs in front of the Softmax. Needs h5py, onnx, onnxruntime
+# and onnxsim.
 import json
 import os
 import subprocess
@@ -14,7 +15,7 @@ import numpy as np
 import onnx
 import onnxruntime
 from onnx import TensorProto, helper, numpy_helper
-from onnxruntime.quantization import CalibrationDataReader, QuantFormat, QuantType, quantize_static
+from quantize import quantize
 
 weights, data, out = sys.argv[1:]
 os.makedirs(out, exist_ok=True)
@@ -75,24 +76,13 @@ for name, (w, b) in params.items():
     inits += [numpy_helper.from_array(w.astype(np.float32), name + "_w"), numpy_helper.from_array(b.astype(np.float32), name + "_b")]
 graph = helper.make_graph(nodes, "resnet8", [helper.make_tensor_value_info("x", TensorProto.FLOAT, [None, 3, 32, 32])],
                           [helper.make_tensor_value_info("y", TensorProto.FLOAT, [None, 10])], inits)
-onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8), f"{out}/float.onnx")
-
-
-class Data(CalibrationDataReader):
-    def __init__(self, x):
-        self.parts = iter(np.split(x, len(x) // 50))
-
-    def get_next(self):
-        part = next(self.parts, None)
-        return None if part is None else {"x": part}
-
-
-quantize_static(f"{out}/float.onnx", f"{out}/model.onnx", Data(images("data_batch_1.bin")[0][:500]), quant_format=QuantFormat.QDQ,
-                activation_type=QuantType.QInt8, weight_type=QuantType.QInt8, per_channel=True)
+model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8)
+onnx.save(model, f"{out}/float.onnx")
+onnx.save(quantize(model, images("data_batch_1.bin")[0][:500]), f"{out}/model.onnx")
 x, labels = images("test_batch.bin")
 for name in "float", "model":
     session = onnxruntime.InferenceSession(f"{out}/{name}.onnx", providers=["CPUExecutionProvider"])
-    right = sum((session.run(None, {"x": part})[0].argmax(1) == l).sum() for part, l in zip(np.split(x, 100), np.split(labels, 100)))
+    right = sum(session.run(None, {"x": image[None]})[0].argmax() == l for image, l in zip(x, labels))
     print(f"{name}.onnx: {right} of {len(x)} right in onnxruntime")
 labels.tofile(f"{out}/labels.bin")
 np.save(f"{out}/images.npy", x)

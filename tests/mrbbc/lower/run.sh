@@ -1000,6 +1000,34 @@ for form in "own_sum:3 2 1" "own_sum_other:3 2 1" "own_sum_own:0 0 0" "own_sum -
   fi
 done
 
+# ISA_INLINE of a program class (isa_class_apart): the test is in place for a class that stands apart from String, Array, Hash and
+# Integer, and stays the runtime's for a subclass of one, a name also assigned, a superclass that is an expression, a core
+# class reopened, a program that sets constants by name, --module and --no-isa-inline (isa_program_class.rb runs such programs).
+if [ "$VALUE" = "$POINTER" ] && [ "$VALUE" != 16 ]; then
+  isa_prog() { printf '%s\ndef t(x) = x.is_a?(Node)\nt(1)\n' "$2" > "$work/$1.rb"; }
+  isa_prog isacls 'class Node; end'
+  isa_prog isacls_err 'class Base < StandardError; end
+class Node < Base; end'
+  isa_prog isacls_sub 'class Base < String; end
+class Node < Base; end'
+  isa_prog isacls_assigned 'Node = String'
+  isa_prog isacls_expr 'class Node < Class.new(String); end'
+  isa_prog isacls_cset 'class Node; end
+Object.const_set(:Other, 1)'
+  printf 'class Integer\n  def two = 2\nend\ndef t(x) = x.is_a?(Integer)\nt(1)\n' > "$work/isacls_core.rb"
+  for form in "isacls:1" "isacls_err:1" "isacls_sub:0" "isacls_assigned:0" "isacls_expr:0" "isacls_cset:0" "isacls_core:0" \
+    "isacls --module=100,100:0" "isacls --no-isa-inline:0"; do
+    # the inline test jumps to a label after the runtime's call and its unwind check
+    # shellcheck disable=SC2086
+    aryinc_ir ${form%%:*} > "$work/isacls.ir" || fail=1
+    got=$(awk '/&"mrbbc_reflect(_u)?"/ { at = NR } /\(label "ok/ && at && NR - at <= 3 { n++ } END { print n + 0 }' "$work/isacls.ir")
+    if [ "$got" != "${form#*:}" ] || ! grep -q '&"mrbbc_reflect' "$work/isacls.ir"; then
+      echo "FAIL program class test: ${form%%:*} has $got in place, expected ${form#*:}"
+      fail=1
+    fi
+  done
+fi
+
 # --prune-uncalled leaves out the functions of the pruned bodies and their blocks (prune_uncalled: the 8 bodies and the
 # blocks of unused_helper and top_dead); --prune-uncalled=strict prunes nothing where a send's name is computed.
 # shellcheck disable=SC2086

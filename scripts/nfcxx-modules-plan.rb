@@ -43,7 +43,7 @@ require "rbconfig"
 require_relative "driver-state"
 require_relative "nfcxx-modscan-core"
 
-OLD_STANDARDS = %w[--c++98 --c++03 --c++11 --c++14 --c++17].freeze
+OLD_STANDARDS = %w[--c++98 --c++03 --c++11 --c++14 --c++17 --gnu++98 --gnu++03 --gnu++11 --gnu++14 --gnu++17].freeze
 
 # the child's exit status (a signal is 128 plus its number, as the shell reports it)
 def status_of(st)

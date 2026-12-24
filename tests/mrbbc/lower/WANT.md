@@ -144,3 +144,4 @@ define_method_super_none is CRuby's run (the pinned mruby refuses super in a def
 zsuper_deep_block, enum_count_block, array_max_arity, int_digits_pow, proc_curry_compose and method_builtin_object are CRuby's run (the pinned mruby's super in a block passes no block, and it has no min(n), curry, digits or Integer#method).
 exception_own_message and rterr/exception_own_message and exception_own_to_s are CRuby's run (the pinned mruby's message does not call a program's to_s).
 looked_up_name_order is CRuby's run (the pinned mruby's Integer#+ does not call coerce).
+core_subclass_super and core_subclass_super_more are CRuby's run (mruby's Array#inspect answers "[...]" to a super in inspect, and its Array subclass takes no instance variable).

@@ -880,6 +880,7 @@ class Fn
             next
           end
           raise Refused, "parameter form #{form_text(p)}" unless head_of(p) == "param"
+          raise Refused, "a nested function whose address is taken (no code can be made at run time)" if p.length == 5 && head_of(p[4]) == "static-chain"
           raise BadIR, "bad parameter #{form_text(p)}" unless p.length == 4
           if head_of(p[3]) == "byval"
             # (param %N "x" (byval (struct ...))): the address of the caller's copy (the caller makes it, see call)

@@ -1,0 +1,1 @@
+- mrbbc reads `size` and `length` of a String in place, as for an Array, decides the builtin `!` without a runtime call, and the runtime compares two Strings with `==` and `!=` ahead of its other tests.

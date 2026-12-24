@@ -1,0 +1,1 @@
+- `nfcxx -fsanitize=address,undefined` (`address` in a list with other checks) is accepted, as the two options given separately were.

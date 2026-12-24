@@ -1,0 +1,1 @@
+- Path B: `__label__ x;` without a use of `x` is no longer an error in C.

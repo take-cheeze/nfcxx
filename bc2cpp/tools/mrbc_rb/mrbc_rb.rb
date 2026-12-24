@@ -924,11 +924,13 @@ module MrbcRb
       self
     end
 
-    # Whether a method body has a super of its own (not one of a def in it).
-    def super_in?(node)
-      return false if node.nil? || node.is_a?(Prism::DefNode)
-
-      node.is_a?(Prism::SuperNode) || node.is_a?(Prism::ForwardingSuperNode) || node.compact_child_nodes.any? { |c| super_in?(c) }
+    # Whether the code of a method reads the method's block slot: a super, a yield or block_given? outside a nested def or class.
+    def reads_block?(node)
+      case node
+      when nil, Prism::DefNode, Prism::ClassNode, Prism::ModuleNode, Prism::SingletonClassNode then false
+      when Prism::SuperNode, Prism::ForwardingSuperNode, Prism::YieldNode then true
+      else (node.is_a?(Prism::CallNode) && node.name == :block_given?) || node.compact_child_nodes.any? { |n| reads_block?(n) }
+      end
     end
 
     # A method body (scope_body for def, lambda_body in codegen.c): the parameters are laid out and entered by #parameters (every
@@ -937,11 +939,10 @@ module MrbcRb
     def compile_method(node)
       params = node.parameters
       @in_method = true
-      # (extended: `def f = "a" + super` gets the block slot of any method: without it the fork's code reads the operands from
-      # the wrong registers)
-      bare_endless = params.nil? && node.equal_loc && node.lparen_loc.nil? && !(extended? && super_in?(node.body))
-      @enter_label = !bare_endless # the fork marks a label after ENTER of a method (see merge_strings)
-      if bare_endless
+      # (extended: it has one where the body uses the block, or a temporary takes the register the super reads: `def f = "a" + super`)
+      no_slot = params.nil? && node.equal_loc && node.lparen_loc.nil? && !(extended? && reads_block?(node.body))
+      @enter_label = !no_slot # the fork marks a label after ENTER of a method (see merge_strings)
+      if no_slot
         # `def f = expr` has no hidden block slot (verified with mrbc -v: nlocals is 1, unlike `def f() = expr`).
         raise Unsupported, 'endless def without parameters but with locals' unless node.locals.empty?
 

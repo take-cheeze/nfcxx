@@ -44,8 +44,10 @@ POST_MLP_OFFSET = 1.0 / 5**1.5
 class AxPlamo3Config(AxLMTransformerConfig):
     model_type = "ax_plamo3"
 
-    def __init__(self, rope_local_theta=10000.0, rope_yarn=None, sliding_window_pattern=8, **kwargs):
+    def __init__(self, rope_local_theta=10000.0, rope_yarn=None, sliding_window_pattern=8, prefill_lens=(),
+                 **kwargs):
         self.rope_local_theta = rope_local_theta
+        self.prefill_lens = list(prefill_lens)  # shorter prefill graphs, against the same max_seq_len KV cache
         self.rope_yarn = rope_yarn  # {"rope_theta", "factor", "original_max_position_embeddings", "beta_fast", ...}
         self.sliding_window_pattern = sliding_window_pattern
         super().__init__(**kwargs)
@@ -169,6 +171,19 @@ class AxPlamo3ForCausalLM(lmt.AxLMTransformerForCausalLM):
         finally:
             self._modules["backbone"] = inner
 
+    def quantize_lm_head(self):
+        """The host LM head (107520 x 2560) as a dynamic int8 Linear: reading 275 MB a token in place of 1.1 GB,
+        8.5 ms in place of 38 on a 5-thread Core 3 host."""
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            # in place: a copy of the fp32 head (1.1 GB) does not fit next to the runtime on a 6 GB host
+            self.lm_head.linear = torch.ao.quantization.quantize_dynamic(
+                nn.Sequential(self.lm_head.linear), {nn.Linear}, dtype=torch.qint8, inplace=True
+            )
+        return self
+
     def _load_runtime(self, compiled_model_dir, device_id=0):
         super()._load_runtime(compiled_model_dir, device_id)
         if isinstance(self.backbone, lmt.AxComponentRunner):
@@ -177,7 +192,9 @@ class AxPlamo3ForCausalLM(lmt.AxLMTransformerForCausalLM):
 
     def generate_compile_example_io(self):
         """Example inputs and outputs per compiled graph, as the SDK's LMTransformer makes them (a prefill and a
-        decode backbone graph per sequence length, a 1-row and a full LM head graph), with the full layers' cos/sin as two more inputs."""
+        decode backbone graph per sequence length, a 1-row and a full LM head graph), with the full layers' cos/sin
+        as two more inputs, and a shorter prefill graph per config.prefill_lens, against the same KV cache: the
+        runtime picks the smallest graph a prompt fits."""
         from axelera.transformers.utils.graph_runner import run_graph_module
 
         c, gms = self.config, self.get_components_graph_modules()
@@ -187,7 +204,8 @@ class AxPlamo3ForCausalLM(lmt.AxLMTransformerForCausalLM):
             if "backbone" in gms:
                 ins, outs = {}, {}
                 for S in c.compile_seq_lens:
-                    for name, q in (("backbone_prefill_%d" % S, S), ("backbone_decode_%d" % S, 1)):
+                    qs = [("backbone_prefill_%d_%d" % (q, S), q) for q in c.prefill_lens if 1 < q < S]
+                    for name, q in [("backbone_prefill_%d" % S, S)] + qs + [("backbone_decode_%d" % S, 1)]:
                         inp = {
                             "inputs_embeds": torch.randn(B, q, Hd, dtype=dt, device=dev),
                             "attention_mask": torch.ones(B, 1, q, S, dtype=dt, device=dev),
