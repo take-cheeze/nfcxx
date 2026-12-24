@@ -300,6 +300,7 @@ jobs:
               # programs that need x86 inline assembly or the x86 long double, which this target refuses)
               tests/pathb-eh-tables/run.sh
               tests/qbe-as/run.sh
+              tests/pathb-cg/arm64.sh
               if [ "$GCC_BACKEND" = 1 ]; then NFCXX_BACKEND=gcc tests/run.sh; fi
               tests/lib/run.sh
               tests/target/run.sh
@@ -791,6 +792,7 @@ jobs:
               tests/pathb-eh-tables/run.sh --all
               tests/qbe-as/run.sh
               tests/pathb-cg/run.sh
+              tests/pathb-cg/arm64.sh
               tests/pathb-debug/run.sh
               tests/vectorize/run.sh
               tests/vectorize/packed.sh

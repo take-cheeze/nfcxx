@@ -1,1 +1,1 @@
-- Path B: x86-64 Linux code comes from a code generator of our own (`tools/pathb-cg`) in place of QBE, which stays the fallback for a function it does not take and for `--avx2`; `NFCXX_PATHB_CODEGEN=qbe` goes back to QBE.
+- Path B: x86-64 and arm64 Linux code comes from a code generator of our own (`tools/pathb-cg`) in place of QBE, which stays the fallback for a function it does not take and for `--avx2`; `NFCXX_PATHB_CODEGEN=qbe` goes back to QBE.

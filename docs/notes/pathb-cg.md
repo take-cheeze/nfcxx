@@ -1,6 +1,6 @@
-# Path B's own x86-64 code generator
+# Path B's own code generator, for x86-64 and arm64
 
-`tools/pathb-cg` makes the assembly for x86-64 Linux. `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
+`tools/pathb-cg` makes the assembly for x86-64 and arm64 Linux. `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
 (`scripts/pathb-cg.rb`) at the first compile, and uses QBE when it cannot be built, for the targets it does not have, and for
 `--avx2`. `NFCXX_PATHB_CODEGEN=qbe` is QBE, `=own` insists on this one.
 
@@ -10,13 +10,13 @@ gives to QBE (`--qbe=PATH`), and its own text goes behind QBE's; the two parts c
 says. QBE is not run when nothing is left for it, and the driver does not ask for its binary then. The data is written here, as the same text as QBE's. The text between it and the assembler costs a few milliseconds a part; feeding
 `qbe-as`'s encoder directly is possible later.
 
-`pathb-ssa-build` uses it for the target `amd64_sysv` when `NFCXX_ASM_CACHE` is empty. The variable is part of the compile cache's key.
+`pathb-ssa-build` uses it for the targets `amd64_sysv` and `arm64` when `NFCXX_ASM_CACHE` is empty. The variable is part of the compile cache's key.
 
 ## What goes to QBE
 
 - objects larger than 2 GB;
 - a few forms that only hand-written IL has, such as a phi in a landing pad or a remainder of floats;
-- everything, for another target than `amd64_sysv` and for an option of QBE's that it does not know (`-m16`, `-d`).
+- everything, for another target than `amd64_sysv` and `arm64` and for an option of QBE's that it does not know (`-m16`, `-d`).
 
 `NFCXX_PATHB_CG=stats` prints them, with the reason, on the standard error output of the tool (which the driver shows only when it
 fails). `NFCXX_PATHB_CG=strict` makes a failure that is not such a refusal an error; without it, QBE gets that function as well.
@@ -30,12 +30,13 @@ One function at a time (`ir.h` has the data):
    instructions after it, so `-g` cannot change the code.
 2. `opt.cpp`: reachable blocks, dominators, loops; SSA form for temporaries with several definitions; value numbering with
    simplifications; divisions by constants.
-3. `isel.cpp`: selection from the end of each block to its start, which folds addresses, loads, immediates and comparisons into
-   what uses them, and calls and parameters by the System V ABI.
-4. `regalloc.cpp`: first which values are in registers at each point (spilling what is used furthest away, by loop depth), then
+3. `isel.h`: selection from the end of each block to its start, with what all targets share: calls and parameters, exceptions, copies.
+   `x64-isel.cpp` and `a64-isel.cpp` say what an instruction of the machine takes in (addresses, loads, immediates, comparisons) and
+   which registers the ABI gives to an argument.
+4. `regalloc.cpp`, for any `Machine` (`ir.h`: its registers, and which of them a call keeps): first which values are in registers at each point (spilling what is used furthest away, by loop depth), then
    registers in a walk over the dominator tree, with hints for calls, two-address forms and phis; moves on edges in parallel;
    slots shared by phis; constants made anew instead of spilled.
-5. `emit.cpp`: the frame, the order of the blocks, the text.
+5. `emit.h`: names, the order of the blocks and the exception tables; `x64-emit.cpp` and `a64-emit.cpp`: the frame and the text.
 
 A value of class `w` has zeros in the high half of its register when an instruction with a 32-bit result made it; `opt.cpp` drops
 `extuw` on that ground (`bits`). Constants of class `w` are kept sign-extended, so one that takes the place of such a value where
@@ -47,7 +48,7 @@ go through the other.
 ## Exceptions
 
 The directives are QBE's (`ehpad`, `ehunwind`, ...; `3rd/qbe/parse.c` describes them), and so is the form of the tables
-(`emit.cpp`, `tables`). What is different is that the exception's way is an edge of the control flow graph here. `split_calls`
+(`emit.h`, `tables`). What is different is that the exception's way is an edge of the control flow graph here. `split_calls`
 (`parse.cpp`) ends a block behind each call that a landing pad may follow, with an edge to the pad next to the one to the rest of
 the block. Dominators, liveness and the slots then need no rules of their own: what a pad reads is live at the end of the call.
 
@@ -78,6 +79,23 @@ the block. Dominators, liveness and the slots then need no rules of their own: w
 
 The value numbering (`opt.cpp`) also knows what memory holds: a load of what was just stored or loaded takes the value. It follows
 blocks and joins, not loops. Two symbols may be names of one object (an alias). A volatile access is a call in the IL, so it is not concerned. Stores to an object that nothing reads go.
+
+## arm64
+
+- `x16` and `v31` are the allocator's own (as `%r11` and `%xmm15` are), `x17` is the emitter's for an address or a number that an
+  instruction has no room for, and `x18` is the platform's.
+- A call keeps 8 bytes of `v8` to `v15`: floats stay in them, values of 16 bytes do not.
+- The operand that an instruction takes in is a shift or an extension of a register, a product (`madd`, `msub`), or an inverted value
+  (`bic`, `orn`, `eon`). Loads and stores next to each other become pairs in the text.
+- The frame is above `x29`: `x29` and `x30`, the saved registers, the values, the objects, the guard word. The outgoing arguments are
+  below it.
+- An aggregate of up to four floats of one size is in as many registers, another of up to 16 bytes in one or two general ones, and a
+  larger one is a copy whose address is passed. What an instruction defines is two registers at most, so the registers of such a result
+  are stored in its object as a part of the call (`MCallInfo::into`).
+- Jump tables work, but the emitter does not ask for them yet (`Qbe.jtab`): QBE, which gets what is refused, has none for arm64. The
+  same is true of the atomic instructions, which are calls of libatomic. There is no vectorizer: QBE's is not used for arm64 either.
+- QBE's `va_start` counts a general register as free that an aggregate too large for the rest of them has closed; this one does what
+  GCC does (`tests/pathb-cg/arm64.sh`, the random signatures).
 
 ## Loops of vectors
 
@@ -119,6 +137,8 @@ whose programs have to print the same. Random signatures (`abi.rb`) are compiled
 the others' functions: scalars and structures by value, variadic or not. `PATHB_CG_FUZZ=3000 PATHB_CG_SEED=5000` runs others. A NaN's sign may differ, since the order of
 the operands decides it; the random functions have no NaN but the default one.
 
+`tests/pathb-cg/arm64.sh` does the same for arm64, on such a machine or with a cross compiler and `qemu-aarch64`.
+
 Any suite can be run with it: `NFCXX_PATHB_CODEGEN=own NFCXX_PATHB_CG=strict NFCXX_PATHB_FALLBACK=error` (without the last, a failed
 compile may silently be the C++ compiler's).
 `tests/pathb-qbe` and `tests/pathb-eh-tables` run `$QBE` themselves: there, `QBE` has to be a script that runs `pathb-cg --qbe=/bin/false "$@"`,
@@ -140,5 +160,7 @@ The random functions found as many faults in QBE as in it. The fixes are in the 
 
 19 C++ programs of `tests/pathb-qbe/cases` that throw a lot or use the standard library's containers (854 functions, all compiled):
 `.text` 198,418 with QBE and 196,476 with pathb-cg.
+
+For arm64, `sqlite3.c` has a `.text` of 1,338,732 with pathb-cg, 1,939,144 with QBE and 1,005,392 with GCC `-O2`.
 
 What QBE does and this does not is at the end of "Loops of vectors".

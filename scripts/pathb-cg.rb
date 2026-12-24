@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 #
-# Path B's own x86-64 code generator (tools/pathb-cg, docs/notes/pathb-cg.md). Prints its path, building it with the host C++ compiler
+# Path B's own code generator for x86-64 and arm64 (tools/pathb-cg, docs/notes/pathb-cg.md). Prints its path, building it with the host C++ compiler
 # (CXX) first when it is missing or older than a source. Several at once build it once. A build that fails leaves FILE.failed, which
 # scripts/pathb-cc.rb looks at.
 #   --quiet   print nothing

@@ -233,7 +233,7 @@ struct A64Emit : Emit {
       case MFmov: return op("fmov"), r(i.d, i.sz), comma(), r(i.a, i.sz), nl();
       case MImm:
         if (!i.fp) return number(i.d, i.imm, i.sz);
-        if (!i.imm) return op("movi"), r(i.d, 8), t(", #0\n");
+        if (!i.imm) return op("fmov"), r(i.d, i.sz), comma(), r(0, i.sz), nl();
         {
           double x;
           float y;
