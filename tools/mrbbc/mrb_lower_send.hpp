@@ -564,15 +564,25 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (dispatch && !native && !has_blk && n == 1 && k == 0 && mode == SendMode::kDirect && sh.host_const_recv == "File" &&
       (name == "basename" || name == "extname"))
     dispatch = false;
-  // IO.popen and IO.pipe, with or without a block (and any arguments): the runtime has no child process pipes, so the call
-  // raises NotImplementedError when it runs (mrbbc_host_const_send); a program that only reaches it in a lazily called
-  // method (a processor count) is lowered
-  if (mode == SendMode::kDirect && !dispatch && (name == "popen" || name == "pipe") &&
-      (sh.host_const_recv == "IO" || (sh.host_const_recv.empty() && sh.host_const_maybe == "IO"))) {
-    const CallArgs ca = emit_call_args(c, "hcargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
+  // IO.popen, IO.pipe and IO.for_fd, with or without a block (mrbbc_io_open_send): on the core's IO its singleton method
+  // comes before any instance method of the name; when the program may define IO too, only for a name it does not define
+  // (the runtime then checks the constant's value). Process.fork the same way (mrbbc_fork).
+  const auto host_const_is = [&](const char *cls) {
+    return sh.host_const_recv == cls || (!dispatch && sh.host_const_recv.empty() && sh.host_const_maybe == cls);
+  };
+  const bool io_open = (name == "popen" && n >= 1) || (name == "pipe" && n <= 2) || (name == "for_fd" && n >= 1 && !has_blk);
+  const bool proc_fork = name == "fork" && n == 0 && k == 0;
+  if (mode == SendMode::kDirect && ((io_open && host_const_is("IO")) || (proc_fork && host_const_is("Process")))) {
+    const std::string blk = has_blk ? c.reg(block_reg(a, n, k)) : nil_block(c, "ionil" + std::to_string(in.pc) + sfx);
     sh.shadow.insert(name);
-    c.line("(eval (call void &\"mrbbc_host_const_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " @\"" +
-           symbol_data(sh, name) + "\"))");
+    if (proc_fork) {
+      c.line("(eval (call void &\"mrbbc_fork\" " + c.reg(a) + " " + c.reg(a) + " " + blk + "))");
+    } else {
+      const CallArgs ca = emit_call_args(c, "ioargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, k);
+      c.line("(eval (call void &\"mrbbc_io_open_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " + ca.kw + " " + blk +
+             " @\"" + symbol_data(sh, name) + "\"))");
+    }
+    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
     return;
   }
   // a class method of File, Dir or FileUtils (host_class_method) on that constant (host_const_name): the host's call. Its
@@ -1131,7 +1141,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
        // an open File's flock(op), fsync, fileno, stat, lstat and chmod(mode), and readline of a File.open's IO (not Kernel#readline)
        (name == "flock" && n == 1) || (n == 0 && (name == "fsync" || name == "fileno" || name == "stat" || name == "lstat")) || (name == "chmod" && n == 1) ||
        (name == "reopen" && (n == 1 || n == 2) && mode != SendMode::kSelf) ||
-       (name == "readline" && n == 0 && mode != SendMode::kSelf));
+       // (gets and readline of an IO, not Kernel's of ARGF), a popen's or a pipe's close_write and close_read
+       (n == 0 && mode != SendMode::kSelf && (name == "readline" || name == "gets")) ||
+       (n == 0 && (name == "close_write" || name == "close_read" || name == "eof?" || name == "eof" || name == "getbyte" ||
+                   name == "readbyte")) ||
+       (name == "readpartial" && n == 1));
   // a builtin of one class at a count outside its arity (String's bytesize, Array's pop, ...): mrbbc_arity_fail raises the
   // ArgumentError for the receiver's class, and NoMethodError for any other receiver (the name has no other builtin)
   if (!dispatch && !has_blk && k == 0 && n != 15 && builtin_arity_out(name, n) && !uri && !pathname_send) {

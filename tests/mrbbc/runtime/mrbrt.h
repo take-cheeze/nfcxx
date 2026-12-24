@@ -1443,6 +1443,13 @@ void mrbbc_time_send(MV *dst, const MV *argv, long argc, long kw, const char *na
 /* child processes: Kernel#` system spawn, Process.pid wait wait2 waitpid last_status, Open3.capture*, Process::Status; $? */
 void mrbbc_process_send(MV *dst, const MV *argv, long argc, long kw, const char *name);
 void mrbbc_child_status(MV *dst);
+/* IO.popen, IO.pipe and IO.for_fd (argv: the constant, argc arguments, the keyword hash when kw is 1; blk a block or nil),
+ * Kernel#fork and Process.fork (recv nil or Process), Kernel#syscall */
+void mrbbc_io_open_send(MV *dst, MV *argv, long argc, long kw, const MV *blk, const char *name);
+void mrbbc_fork(MV *dst, const MV *recv, const MV *blk);
+void mrbbc_syscall(MV *dst, MV *argv, long argc);
+/* json_prelude.rb's primitive: argv is self, the operation and its arguments */
+void mrbbc_json(MV *dst, MV *argv, long argc);
 /* recv.mtime, atime, file?, directory? or symlink? of no argument (a name the program does not define): File::Stat's;
  * NotImplementedError for a File's, NoMethodError for anything else. */
 void mrbbc_stat_send(MV *dst, const MV *recv, const char *name);
