@@ -6,7 +6,7 @@
 #     which must not change the output
 #   - the same for tests/nfcast-js/modules/main.mjs, run as a module
 #   - tests/nfcast-js/once/*.js: the same comparison, run once (too long to collect at every safe point)
-#   - the same for tests/nfcast-js/newer/after_reference.js: built-ins that Node.js does not have yet, its output checked by hand
+#   - the same for tests/nfcast-js/newer/*.js: built-ins that Node.js does not have yet, its output checked by hand
 #   - deep.py runs long and deep programs on a 256 KiB C stack: they answer or are refused, and do not crash
 #   - host.cpp checks the host API: natives, host objects, calls into JavaScript and back, errors, pinned values
 #   NFCAST_JS_SANITIZE=1   builds with -fsanitize=address,undefined
@@ -120,13 +120,15 @@ for js in tests/nfcast-js/once/*.js; do  # large tables of cases, equal to Node.
   else echo "FAIL nfcast-js $name"; "$tmp/driver" "$js" 2>&1 | diff "tests/nfcast-js/once/$name.out" - | head -10; fail=1; fi
 done
 for stress in 0 1; do  # built-ins the reference Node.js does not have yet: an output checked by hand
-  if ! (cd tests/nfcast-js/newer && NFCAST_JS_GC_STRESS=$stress "$tmp/driver" after_reference.js > "$tmp/newer.$stress.out" 2> "$tmp/newer.$stress.err") ||
-     ! cmp -s "$tmp/newer.$stress.out" tests/nfcast-js/newer/after_reference.out; then
-    echo "FAIL nfcast-js newer built-ins (gc stress $stress)"; diff tests/nfcast-js/newer/after_reference.out "$tmp/newer.$stress.out" | head -10
-    head -5 "$tmp/newer.$stress.err"; fail=1
-  else
-    echo "ok   nfcast-js newer built-ins (gc stress $stress)"
-  fi
+  for name in after_reference shadow_realm; do
+    if ! (cd tests/nfcast-js/newer && NFCAST_JS_GC_STRESS=$stress "$tmp/driver" "$name.js" > "$tmp/newer.$name.$stress.out" 2> "$tmp/newer.$name.$stress.err") ||
+       ! cmp -s "$tmp/newer.$name.$stress.out" "tests/nfcast-js/newer/$name.out"; then
+      echo "FAIL nfcast-js newer/$name (gc stress $stress)"; diff "tests/nfcast-js/newer/$name.out" "$tmp/newer.$name.$stress.out" | head -10
+      head -5 "$tmp/newer.$name.$stress.err"; fail=1
+    else
+      echo "ok   nfcast-js newer/$name (gc stress $stress)"
+    fi
+  done
 done
 for stress in 0 1; do  # modules: main.mjs and what it imports
   if ! (cd tests/nfcast-js/modules && NFCAST_JS_GC_STRESS=$stress "$tmp/driver" /dev/null --module main.mjs > "$tmp/modules.$stress.out" 2> "$tmp/modules.$stress.err") ||

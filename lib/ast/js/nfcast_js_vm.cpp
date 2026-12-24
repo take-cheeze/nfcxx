@@ -22,9 +22,67 @@ void StateImpl::ensure_stack() {
 
 static bool stack_overflow(StateImpl& I) { return I.throw_error("RangeError", "Maximum call stack size exceeded"); }
 
+void StateImpl::enter_realm(int to) {
+  if (to == realm) return;
+  Intrinsics& now = *this;
+  *realms[realm] = std::move(now);
+  now = std::move(*realms[to]);
+  realm = to;
+}
+
+int StateImpl::new_realm() {
+  KeepRealm keep(*this);
+  if (realms.empty()) {  // from here on every call goes the way that looks at the realm
+    realms.emplace_back(new Intrinsics);
+    for (GcObj* o = heap; o; o = o->next)
+      if (o->gk == G_CODE) static_cast<FuncProto*>(o)->plain = false;
+  }
+  int n = static_cast<int>(realms.size());
+  realms.emplace_back(new Intrinsics);
+  enter_realm(n);
+  run_depth++;  // no collection while the built-ins are half made
+  init_lib();
+  run_depth--;
+  return n;
+}
+
+bool StateImpl::foreign_array(Value v) {
+  if (realms.empty() || v.t != T_OBJ) return false;
+  int r = realm_of(as_obj(v));
+  return r >= 0 && r != realm && realms[r]->array_fn == v.p;
+}
+
+int StateImpl::realm_of(Object* o) {
+  while (o && o->cls == C_FUNCTION) {
+    Function* f = static_cast<Function*>(o);
+    if (f->fkind == F_BOUND) o = f->target;
+    else if (f->is_proxy) o = f->home;
+    else return f->realm;
+  }
+  return o ? realm : -1;
+}
+
+Object* StateImpl::counterpart(Object* o, int r) {
+  if (r == realm || r < 0 || !o) return o;
+  Intrinsics& to = *realms[r];
+  std::vector<Object*> mine, theirs;
+  each_object([&](Object* x) { mine.push_back(x); });
+  to.each_object([&](Object* x) { theirs.push_back(x); });
+  for (std::size_t i = 0; i < mine.size() && i < theirs.size(); i++)
+    if (mine[i] == o) return theirs[i];
+  if (get_data(generics, intern_ascii("IteratorPrototype")).p == o) return as_obj(get_data(to.generics, intern_ascii("IteratorPrototype")));
+  Value c = get_data(o, a_constructor);  // a class of the prelude: the other realm's global of that name
+  if (c.t == T_OBJ && as_obj(c)->cls == C_FUNCTION && static_cast<Function*>(as_obj(c))->name) {
+    c = get_data(to.global, static_cast<Function*>(as_obj(c))->name);
+    if (c.t == T_OBJ && (c = get_data(as_obj(c), a_prototype)).t == T_OBJ) return as_obj(c);
+  }
+  return o;
+}
+
 bool StateImpl::call(Value fn, Value thisv, const Value* args, int n, Value& out) {
   ensure_stack();
   CEntry entry(*this);
+  KeepRealm keep(*this);
   has_exc = false;
   if (!is_callable(fn)) return throw_type("%s is not a function", inspect(fn, 1).c_str());
   if (sp + n + 10 > stack_end || c_stack_low()) return stack_overflow(*this);
@@ -52,6 +110,7 @@ bool StateImpl::call(Value fn, Value thisv, const Value* args, int n, Value& out
 bool StateImpl::construct(Value fn, const Value* args, int n, Value& out, Value new_target) {
   ensure_stack();
   CEntry entry(*this);
+  KeepRealm keep(*this);
   if (!is_callable(fn)) return throw_type("%s is not a constructor", inspect(fn, 1).c_str());
   if (sp + n + 10 > stack_end || c_stack_low()) return stack_overflow(*this);
   Value* save = sp;
@@ -91,6 +150,7 @@ static bool forof_deliver(StateImpl& I, Value r, int exit) {
 
 static bool deliver(StateImpl& I, Value v, RetKind rk, int aux) {
   switch (rk) {
+    case R_REALMS:
     case R_NORMAL: *I.sp++ = v; return true;
     case R_SUPER:
       I.fp->thisv = v;
@@ -123,6 +183,11 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
     // f.call(t, ...) and f.apply(t, args) become the call of F itself, so they do not nest a run.
     bool apply = fn->native == fn_apply;
     Value target = argv[-1], t = nargs > 0 ? argv[0] : Value(), list = nargs > 1 ? argv[1] : Value();
+    if (fn->realm != realm && (!is_callable(target) || (apply && !list.is_nullish() && list.t != T_OBJ))) {  // the errors are F.call's realm's
+      KeepRealm keep(*this);
+      enter_realm(fn->realm);
+      return is_callable(target) ? throw_type("CreateListFromArrayLike called on non-object") : throw_type("%s is not a function", inspect(target, 1).c_str());
+    }
     argv[-2] = target;
     argv[-1] = t;
     if (!apply) {
@@ -132,13 +197,13 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
       sp = argv;
       nargs = 0;
       Array* plain = list.t == T_OBJ && (as_obj(list)->cls == C_ARRAY || as_obj(list)->cls == C_ARGUMENTS) ? static_cast<Array*>(as_obj(list)) : nullptr;
-      if (plain && !plain->sparse && !plain->is_proxy) {
+      if (plain && !plain->sparse && !plain->is_proxy && elems_exact(plain)) {
         if (sp + plain->elems.size() + 10 > stack_end) return stack_overflow(*this);
         for (const Value& e : plain->elems) *sp++ = e.is_uninit() ? Value() : e;
         nargs = static_cast<int>(plain->elems.size());
       } else if (!list.is_nullish()) {
         std::vector<Value> items;
-        if (list.t == T_OBJ && (as_obj(list)->cls == C_ARRAY || as_obj(list)->cls == C_ARGUMENTS) && !static_cast<Array*>(as_obj(list))->sparse) {
+        if (list.t == T_OBJ && (as_obj(list)->cls == C_ARRAY || as_obj(list)->cls == C_ARGUMENTS) && !static_cast<Array*>(as_obj(list))->sparse && elems_exact(static_cast<Array*>(as_obj(list)))) {
           // an array-like is read by index, never iterated
           for (Value& e : static_cast<Array*>(as_obj(list))->elems) items.push_back(e.is_uninit() ? Value() : e);
         } else if (list.t == T_OBJ) {
@@ -169,6 +234,8 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
   }
   if (fn->fkind == F_NATIVE) {
     if (construct && !fn->ctor) return throw_type("%s is not a constructor", fn->name && !fn->name->s.empty() ? utf16_to_utf8(fn->name->s).c_str() : "function");
+    KeepRealm keep(*this);
+    if (fn->realm != realm && !fn->is_proxy) enter_realm(fn->realm);  // a proxy has no realm: its handler is called from the caller's
     if (c_stack_low()) return stack_overflow(*this);  // natives calling natives (a nested array's join) recurse on the C stack
     CallArgs a;
     a.this_val = construct ? Value() : argv[-1];
@@ -190,7 +257,9 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
   std::uint8_t kind = fn->fkind;
   if (construct) {
     if (kind == F_ARROW || kind == F_METHOD || p->is_generator || p->is_async) return throw_type("%s is not a constructor", inspect(ov(fn), 1).c_str());
-  } else if (kind == F_CLASS_BASE || kind == F_CLASS_DERIVED) {
+  }
+  if (fn->realm != realm) enter_realm(fn->realm);  // the frame's, which `reload` keeps; an exception goes back to its handler's
+  if (!construct && (kind == F_CLASS_BASE || kind == F_CLASS_DERIVED)) {
     return throw_type("Class constructor %s cannot be invoked without 'new'", fn->name ? utf16_to_utf8(fn->name->s).c_str() : "");
   }
   if (fp + 1 >= frames_end || fp - frames >= S.max_depth || argv + p->nlocals + p->max_stack + 12 > stack_end) return stack_overflow(*this);
@@ -204,7 +273,10 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
         Value pv = get_data(as_obj(new_target), a_prototype);
         if (pv.t != T_OBJ) {
           if (!get(new_target, a_prototype, pv) || (pv.t != T_OBJ && as_obj(new_target)->is_proxy && !proxy_live(as_obj(new_target)))) return false;
-          if (pv.t != T_OBJ && p->builtin) pv = get_data(fn, a_prototype);  // a built-in class written in the prelude
+          if (pv.t != T_OBJ) {
+            if (p->builtin) pv = get_data(fn, a_prototype);  // a built-in class written in the prelude
+            if (!realms.empty()) pv = ov(counterpart(pv.t == T_OBJ ? as_obj(pv) : object_proto, realm_of(as_obj(new_target))));
+          }
         }
         if (pv.t == T_OBJ) proto = as_obj(pv);
       }
@@ -273,7 +345,7 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
   f->base = argv;
   f->thisv = thisv;
   f->new_target = construct || kind == F_ARROW ? new_target : Value();
-  f->rk = rk;
+  f->rk = rk == R_NORMAL && !realms.empty() ? R_REALMS : rk;
   f->construct = construct;
   f->entry = false;
   f->aux = aux;
@@ -416,6 +488,7 @@ bool StateImpl::resume_gen(GenObj* g, int mode, Value v, RetKind rk, int aux) {
 bool StateImpl::resume_nested(GenObj* g, int mode, Value v, Value& out) {
   ensure_stack();
   CEntry entry(*this);
+  KeepRealm keep(*this);
   if (run_depth > 180 || c_stack_low()) return throw_error("RangeError", "Maximum call stack size exceeded");
   Value* save = sp;
   Frame* before = fp;
@@ -944,6 +1017,7 @@ bool StateImpl::run() {
   } while (0)
 reload:
   f = fp;
+  if (!realms.empty() && f->fn->realm != realm) enter_realm(f->fn->realm);
   pc = f->pc;
   base = f->base;
   code = f->code;
@@ -1578,9 +1652,20 @@ reload:
         else CHECK(to_key(sp[-2], k));
         bool done = false;
         for (Object* p = from; p && !done; p = p->proto) {
+          if (p->is_proxy) {  // the rest is its set trap's
+            Value extra[3] = {key_value(k), v, f->thisv}, took;
+            CHECK(px_call(p, "pxSet", extra, 3, took));
+            if (!truthy(took) && code->strict) {
+              throw_type("'set' on proxy: the trap returned a falsish value");
+              goto do_throw;
+            }
+            done = true;
+            break;
+          }
           Value cur;
           std::uint8_t fl = 0;
           int have = get_own(p, k, cur, &fl);
+          CHECK(have >= 0);
           if (!have) continue;
           done = true;
           if (have == 2) {
@@ -2029,6 +2114,7 @@ reload:
       }
       do_return : {
         if (f->construct && rv.t != T_OBJ) {
+          if (!realms.empty() && code->this_slot >= 0 && f > frames && f[-1].fn) enter_realm(f[-1].fn->realm);  // the errors are the caller's
           if (code->this_slot >= 0) {  // DERIVED_THIS
             if (!rv.is_undefined()) {
               throw_type("Derived constructors may only return object or undefined");
@@ -2507,8 +2593,18 @@ reload:
 
       // ---- classes: private names, fields, static blocks ----
       CASE(OP_NEW_PRIVATE) {
-        Symbol* y = new_symbol(as_str(code->consts[in.a]));
-        y->priv = true;
+        Symbol* y;
+        if (compiling_prelude && next_priv < prelude_privs.size()) {
+          y = prelude_privs[next_priv++];
+        } else {
+          y = new_symbol(as_str(code->consts[in.a]));
+          y->priv = true;
+          if (compiling_prelude) {
+            prelude_privs.push_back(y);
+            perm.push_back(y);
+            next_priv++;
+          }
+        }
         *sp++ = mk(T_SYM, y);
         break;
       }
@@ -2881,6 +2977,14 @@ State::~State() {
   delete[] I->stack;
   delete[] I->frames;
   delete I;
+}
+
+int State::create_realm() { return I->new_realm(); }
+
+int State::enter_realm(int realm) {
+  int was = I->realm;
+  I->enter_realm(realm);
+  return was;
 }
 
 Result State::exec(std::string_view src, std::string_view filename) {

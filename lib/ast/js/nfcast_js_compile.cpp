@@ -830,7 +830,7 @@ struct Compiler {
     for (int s = 0; s < p->nlocals; s++)
       if (f.captured[s] && f.entry[s]) p->cellvars.push_back(s);
     measure(p);
-    p->plain = !p->is_generator && !p->is_async && p->args_slot < 0 && p->rest_slot < 0 && p->self_slot < 0 && p->cellvars.empty();
+    p->plain = !p->is_generator && !p->is_async && p->args_slot < 0 && p->rest_slot < 0 && p->self_slot < 0 && p->cellvars.empty() && I.realms.empty();
     if (!err.empty()) return;
     if (compile_observer) compile_observer(I, p);
     if (!aot_attach(p)) fuse(p);

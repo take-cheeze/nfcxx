@@ -1541,6 +1541,7 @@ static bool regex_init(StateImpl& I, RegexObj* r, Str* pattern, Str* flags) {
 RegexObj* StateImpl::new_regex(Object* proto) {
   RegexObj* r = new RegexObj;
   r->cls = C_REGEXP;
+  r->realm = static_cast<std::uint16_t>(realm);
   r->proto = proto;
   link(r, G_OBJ);
   add_prop(r, a_lastIndex, Value::number(0), P_WRITABLE);
@@ -1757,7 +1758,7 @@ FN(regexp_compile) {
   StateImpl& I = *S.I;
   RegexObj* r = regex_this(I, a.this_val, "RegExp.prototype.compile");
   TRY(r);
-  if (r->subclass) return S.error("TypeError", "RegExp.prototype.compile called on an instance of a subclass");
+  if (r->subclass || r->realm != I.realm) return S.error("TypeError", "RegExp.prototype.compile called on an instance of a subclass");
   Str *ps = I.a_empty, *fs = I.a_empty;
   if (a[0].t == T_OBJ && as_obj(a[0])->cls == C_REGEXP) {
     if (!a[1].is_undefined()) return S.error("TypeError", "Invalid flags supplied to RegExp.prototype.compile");

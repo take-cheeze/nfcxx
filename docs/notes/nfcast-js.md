@@ -348,6 +348,12 @@ And these differ from the specification on purpose or for now:
 A host object (`State::host_object` with a `HostClass`) carries a data pointer with `trace` and `finalize` hooks; its
 properties are ordinary ones.
 
+## Realms
+
+`State::create_realm` makes another global object with built-ins of its own in the same heap, and `State::enter_realm` picks
+the one the host's calls work in; a function always runs in the realm it was made in. `ShadowRealm` is the same thing from
+JavaScript. A realm costs a start-up (about 10 ms) and lives as long as the `State`; a program with one realm pays nothing.
+
 ## The way to mruby-mvjs
 
 Regular expressions, typed arrays with the host's view of their bytes, promises with `async` / `await`, generators, Date
@@ -356,7 +362,7 @@ and direct `eval` over the caller's scope (damage formulas read locals such as `
 1. rpg-maker-clone builds `mruby-mvjs` against nfcast-js behind a switch (`RPGMAKER_MVJS_ENGINE=nfcast`) and its gem
    tests pass there; a game's core scripts compared frame by frame with the QuickJS build have not been run yet.
 
-For test262 what remains is a long tail (other realms, agents, ShadowRealm, typed-array corners); the 14% of the suite that is Temporal and Intl is out of
+For test262 what remains is a long tail (agents, `Atomics.waitAsync`, corners of the language); the 14% of the suite that is Temporal and Intl is out of
 scope (QuickJS does not pass it either).
 
 ## Tests

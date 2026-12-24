@@ -197,6 +197,7 @@ Function* StateImpl::new_function(std::uint8_t kind) {
   f->cls = C_FUNCTION;
   f->fkind = kind;
   f->proto = function_proto;
+  f->realm = static_cast<std::uint16_t>(realm);
   link(f, G_OBJ);
   return f;
 }
@@ -272,6 +273,7 @@ IterObj* StateImpl::new_iter(IterMode m, IterWhat w, Value target) {
 
 void StateImpl::materialize(Function* f) {
   f->materialized = true;
+  Intrinsics& own = realms.empty() ? *this : intrinsics(f->realm);
   add_prop(f, a_length, Value::number(f->length), P_CONFIG);
   add_prop(f, a_name, sv(f->name ? f->name : a_empty), P_CONFIG);
   // A sloppy function's own caller and arguments (null: nothing is tracked) keep Function.prototype's THROWER
@@ -281,9 +283,9 @@ void StateImpl::materialize(Function* f) {
     add_prop(f, a_caller, Value::null(), 0);
   }
   if (f->code && f->code->is_generator) {
-    add_prop(f, a_prototype, ov(new_object(f->code->is_async ? async_generator_proto : generator_proto)), P_WRITABLE);  // what its generators inherit from
+    add_prop(f, a_prototype, ov(new_object(f->code->is_async ? own.async_generator_proto : own.generator_proto)), P_WRITABLE);  // what its generators inherit from
   } else if (f->fkind == F_NORMAL && !(f->code && f->code->is_async)) {
-    Object* proto = new_object();
+    Object* proto = new_object(own.object_proto);
     add_prop(proto, a_constructor, ov(f), P_WRITABLE | P_CONFIG);
     add_prop(f, a_prototype, ov(proto), P_WRITABLE);
   }
@@ -362,17 +364,25 @@ void StateImpl::free_obj(GcObj* o) {
 void StateImpl::collect() {
   gc_pending = S.gc_stress;
   for (GcObj* o : perm) mark_obj(o);
-  if (rx_last) mark_obj(rx_last);
-  if (rx_input) mark_obj(rx_input);
-  Object* roots[] = {global,       object_proto,  function_proto, array_proto, error_proto, string_proto,
-                     number_proto, boolean_proto, symbol_proto, bigint_proto,   map_proto,   set_proto,   iter_proto, map_iter_proto, set_iter_proto, string_iter_proto};
-  for (Object* o : roots) mark_obj(o);
-  for (auto& e : error_protos) mark_obj(e.second);
+  auto mark_realm = [&](Intrinsics& r) {
+    r.each_object([&](Object* o) { mark_obj(o); });
+    mark_obj(r.rx_last);
+    mark_obj(r.rx_input);
+    mark_obj(r.eval_fn);
+    mark_obj(r.proxy_fn);
+    mark_obj(r.thrower);
+    mark_obj(r.thrower_acc);
+    mark_value(r.array_values);
+    mark_value(r.string_values);
+    for (auto& w : r.rx_orig) mark_obj(w.fn);
+  };
+  mark_realm(*this);
+  for (std::size_t i = 0; i < realms.size(); i++)
+    if (static_cast<int>(i) != realm) mark_realm(*realms[i]);
   for (auto& e : sym_registry) {
     mark_obj(e.first);
     mark_obj(e.second);
   }
-  mark_obj(generics);
   for (Value* p = stack; p && p < sp; p++) mark_value(*p);
   for (Frame* f = frames ? frames + 1 : nullptr; f && f <= fp; f++) {
     mark_obj(f->fn);
@@ -384,18 +394,6 @@ void StateImpl::collect() {
   if (has_exc) mark_value(exc);
   for (Value& v : pins) mark_value(v);
   for (Value& v : jobs) mark_value(v);
-  mark_obj(lexicals);
-  mark_obj(generator_proto);
-  mark_obj(async_generator_proto);
-  mark_obj(regexp_proto);
-  mark_obj(date_proto);
-  mark_obj(eval_fn);
-  mark_obj(proxy_fn);
-  mark_obj(arraybuffer_proto);
-  mark_obj(sharedbuffer_proto);
-  mark_obj(typed_proto);
-  mark_obj(dataview_proto);
-  for (Object* o : typed_protos) mark_obj(o);
   mark_modules();
   while (!mark_stack.empty()) {
     GcObj* o = mark_stack.back();
@@ -1825,7 +1823,7 @@ bool StateImpl::iterate(Value v, std::vector<Value>& out) {
     if (has_elems(o)) {
       Value m;
       if (!get(v, sym_iterator, m)) return false;
-      if (m.t == T_OBJ && m.p == array_values.p && native_next(iter_proto, get_data(iter_proto, a_next)) && !proto_indexed() && !static_cast<Array*>(o)->sparse) {
+      if (m.t == T_OBJ && m.p == array_values.p && native_next(iter_proto, get_data(iter_proto, a_next)) && !proto_indexed() && !static_cast<Array*>(o)->sparse && elems_exact(static_cast<Array*>(o))) {
         for (Value& e : static_cast<Array*>(o)->elems) out.push_back(e.is_uninit() ? Value() : e);
         return true;
       }

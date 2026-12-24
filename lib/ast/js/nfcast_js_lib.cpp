@@ -21,6 +21,7 @@ Object* proto_for(StateImpl& I, const CallArgs& a, Object* dflt) {
     if (pv.t != T_OBJ && !I.get(a.new_target, I.a_prototype, pv)) return nullptr;
     if (pv.t == T_OBJ) return as_obj(pv);
     if (as_obj(a.new_target)->is_proxy && !I.proxy_live(as_obj(a.new_target))) return nullptr;
+    if (!I.realms.empty()) return I.counterpart(dflt, I.realm_of(as_obj(a.new_target)));
   }
   return dflt;
 }
@@ -808,11 +809,13 @@ FN(array_concat) {
   if (arr) {
     Value C;
     TRY(I.get(ov(self), I.a_constructor, C));
-    if (C.t == T_OBJ) {
+    if (I.foreign_array(C)) {
+      C = Value();
+    } else if (C.t == T_OBJ) {
       TRY(I.get(C, I.sym_species, C));
       if (C.t == T_NULL) C = Value();
     }
-    if (!C.is_undefined() && !(C.t == T_OBJ && C.p == as_obj(I.get_data(I.global, I.intern_ascii("Array"))))) {
+    if (!C.is_undefined() && !(C.t == T_OBJ && C.p == I.array_fn)) {
       std::vector<Value> args{C};
       args.insert(args.end(), a.argv, a.argv + a.argc);
       Value f = I.get_data(I.generics, I.intern_ascii("concat")), r;
@@ -1445,7 +1448,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   function arraySpecies(o) {
     if (!isArr(o)) return undefined;
     var C = o.constructor;
-    if (isObj(C)) { C = C[Symbol.species]; if (C === null) C = undefined; }
+    if (isObj(C)) { if (C !== ArrayCtor && G.foreignArray(C)) return undefined; C = C[Symbol.species]; if (C === null) C = undefined; }
     if (C === undefined || C === ArrayCtor) return undefined;
     if (typeof C !== 'function' || !G.isConstructor(C)) throw new TypeError('object.constructor[Symbol.species] is not a constructor');
     return C;
@@ -2188,7 +2191,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   // The length of a typed array that is about to be written to.
   function taWrite(t) { var n = taLen(t); if (G.taInfo(t)[4]) throw new TypeError('The buffer of the typed array is immutable'); return n; }
   function taCreate(C, args) {
-    var r = new C(...args), n = taWrite(r);
+    var c = args.length, r = c === 1 ? new C(args[0]) : c === 3 ? new C(args[0], args[1], args[2]) : c === 2 ? new C(args[0], args[1]) : new C(), n = taWrite(r);
     if (args.length === 1 && typeof args[0] === 'number' && n < args[0]) throw new TypeError('The species constructor returned a too short typed array');
     return r;
   }
@@ -2305,7 +2308,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       var r = taSpecies(this, [count]);
       if (count > 0) {
         to = Math.min(to, taLen(this));
-        for (var i = from, k = 0; i < to; i++, k++) r[k] = this[i];
+        if (!G.taCopy(r, this, from, to)) for (var i = from, k = 0; i < to; i++, k++) r[k] = this[i];
       }
       return r;
     },
@@ -3635,6 +3638,37 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     return cap[0];
   };
 
+  G.srImport = function (spec, referrer, ok, bad) { G.dynImport(spec, referrer).then(ok, bad); };
+  class ShadowRealm {
+    #realm;
+    constructor() { this.#realm = G.srNew(); }
+    evaluate(sourceText) {
+      if (!isObj(this) || !(#realm in this)) throw new TypeError('ShadowRealm.prototype.evaluate called on something that is not a ShadowRealm');
+      if (typeof sourceText !== 'string') throw new TypeError('ShadowRealm.prototype.evaluate takes a string');
+      return G.srEval(this.#realm, sourceText);
+    }
+    importValue(specifier, exportName) {
+      if (!isObj(this) || !(#realm in this)) throw new TypeError('ShadowRealm.prototype.importValue called on something that is not a ShadowRealm');
+      specifier = `${specifier}`;
+      if (typeof exportName !== 'string') throw new TypeError('ShadowRealm.prototype.importValue takes the name of an export');
+      var cap = G.promiseCap();
+      G.srLoad(this.#realm, specifier, function (ns) {
+        var v;
+        try {
+          if (!Object.prototype.hasOwnProperty.call(ns, exportName)) throw 0;
+          v = G.srWrap(ns[exportName]);
+        } catch (e) {
+          cap[2](new TypeError(`The module '${specifier}' has no export '${exportName}' that can leave the ShadowRealm`));
+          return;
+        }
+        cap[1](v);
+      }, function () { cap[2](new TypeError(`The module '${specifier}' failed to load in the ShadowRealm`)); });
+      return cap[0];
+    }
+  }
+  Object.defineProperty(ShadowRealm.prototype, Symbol.toStringTag, { value: 'ShadowRealm', configurable: true });
+  def(globalThis, 'ShadowRealm', ShadowRealm);
+
   // Iterator.prototype is %IteratorPrototype%; its constructor and toStringTag are accessors (web compatibility).
   Object.defineProperty(Iterator, 'prototype', { writable: false });
   function weirdAccessor(key, value, what) {
@@ -3950,7 +3984,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   def(globalThis, 'Atomics', Atomics);
   // ---- Uint8Array to and from base64 and hex ----
   var U8 = Uint8Array, b64Std = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/', b64Url = b64Std.slice(0, 62) + '-_', hexDigits = '0123456789abcdef';
-  function u8This(x, name) { var info = G.taInfo(x); if (!info[0] || info[1] !== U8) throw new TypeError('Uint8Array.prototype.' + name + ' called on incompatible receiver'); return x; }
+  function u8This(x, name) { var info = G.taInfo(x); if (!info[0] || info[6] !== 1) throw new TypeError('Uint8Array.prototype.' + name + ' called on incompatible receiver'); return x; }
   function b64Alphabet(options) {
     var a = options.alphabet;
     if (a === undefined) return 'base64';
@@ -4094,6 +4128,89 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   });
 }))JS";
 
+// ---- ShadowRealm: only primitives and wrapped functions cross between the realms ----
+
+// The last exception, thrown in another realm, as a TypeError of the running one.
+static bool shadow_failed(StateImpl& I) {
+  Result r = I.error_result();
+  return I.throw_type("In a ShadowRealm: %s%s%s", r.exc_type.c_str(), r.exc_type.empty() ? "" : ": ", r.message.c_str());
+}
+
+static bool shadow_wrap(StateImpl& I, Value v, Value& out);
+
+FN(shadow_call) {
+  StateImpl& I = *S.I;
+  Value target = static_cast<Function*>(data)->bound_args[0], thisv, r;
+  int to = I.realm_of(as_obj(target));
+  if (to < 0) return S.error("TypeError", "Cannot call a proxy that has been revoked");
+  std::vector<Value> args(a.argc);
+  bool ok = true;
+  {
+    StateImpl::KeepRealm keep(I);
+    I.enter_realm(to);
+    for (int i = 0; ok && i < a.argc; i++) ok = shadow_wrap(I, a.argv[i], args[i]);
+    ok = ok && shadow_wrap(I, a.this_val, thisv) && I.call(target, thisv, args.data(), a.argc, r);
+  }
+  if (!ok) TRY(shadow_failed(I));
+  TRY(shadow_wrap(I, r, r));
+  return NRes::ret(r);
+}
+
+// GetWrappedValue: V as code of the running realm may have it.
+static bool shadow_wrap(StateImpl& I, Value v, Value& out) {
+  out = v;
+  if (v.t != T_OBJ) return true;
+  if (!I.is_callable(v)) return I.throw_type("An object cannot cross the boundary of a ShadowRealm: %s", I.inspect(v, 0).c_str());
+  Value len, name, probe;
+  double n = 0;
+  int own = I.get_own(as_obj(v), I.key_atom(I.a_length), probe);
+  if (own < 0 || (own && !I.get(v, I.a_length, len)) || !I.get(v, I.a_name, name)) return shadow_failed(I);
+  if (len.t == T_NUM && len.n > 0) n = std::floor(len.n);
+  Function* f = I.new_native("", shadow_call, 0);
+  f->data = f;
+  f->bound_args.push_back(v);
+  f->materialized = true;
+  I.add_prop(f, I.a_length, Value::number(n), P_CONFIG);
+  I.add_prop(f, I.a_name, name.t == T_STR ? name : sv(I.a_empty), P_CONFIG);
+  out = ov(f);
+  return true;
+}
+
+FN(shadow_new) {
+  if (S.I->realms.size() >= 0xffff) return S.error("RangeError", "Too many realms");
+  return NRes::ret(Value::number(S.I->new_realm()));
+}
+
+FN(shadow_eval) {
+  StateImpl& I = *S.I;
+  Value r;
+  bool ok;
+  FuncProto* p = I.compile(utf16_to_utf8(as_str(a[1])->s), "<ShadowRealm>", true);  // its SyntaxError is the caller's
+  if (!p) return NRes::err();
+  {
+    StateImpl::KeepRealm keep(I);
+    I.enter_realm(static_cast<int>(a[0].n));
+    ok = I.call(ov(I.new_closure(p)), ov(I.global), nullptr, 0, r);
+  }
+  if (!ok) TRY(shadow_failed(I));
+  TRY(shadow_wrap(I, r, r));
+  return NRes::ret(r);
+}
+
+FN(shadow_load) {
+  StateImpl& I = *S.I;
+  Value args[4] = {a[1], Value(), a[2], a[3]}, ignored;
+  for (Frame* f = I.fp; f > I.frames; f--)
+    if (f->code && !f->code->builtin && f->code->referrer) {
+      args[1] = S.str(*f->code->referrer);
+      break;
+    }
+  StateImpl::KeepRealm keep(I);
+  I.enter_realm(static_cast<int>(a[0].n));
+  TRY(I.call(I.get_data(I.generics, I.intern_ascii("srImport")), Value(), args, 4, ignored));
+  return NRes::ret();
+}
+
 void StateImpl::init_lib() {
   struct {
     Str** slot;
@@ -4115,6 +4232,7 @@ void StateImpl::init_lib() {
   a_arguments = intern_ascii("arguments");
   perm.push_back(a_caller);
   perm.push_back(a_arguments);
+  if (!sym_stack) {  // the symbols are every realm's
   sym_stack = new_symbol(a_stack);
   sym_stack->priv = true;
   perm.push_back(sym_stack);
@@ -4130,6 +4248,7 @@ void StateImpl::init_lib() {
   for (auto& y : symbols) {
     *y.slot = new_symbol(intern_ascii(y.text));
     perm.push_back(*y.slot);
+  }
   }
 
   object_proto = new_object(nullptr);
@@ -4301,7 +4420,18 @@ void StateImpl::init_lib() {
   init_lib_date(*this);
 
   init_lib_more(*this);
+  // Whether x is the Array of another realm: a result made here from an array of there is this realm's.
+  set_data(generics, "foreignArray", ov(new_native("foreignArray", [](State& S, const CallArgs& a, void*) {
+    return NRes::ret(Value::boolean(S.I->foreign_array(a[0])));
+  }, 1)));
   set_data(generics, "sortPlain", ov(new_native("sortPlain", sort_plain, 2)));
+  set_data(generics, "srNew", ov(new_native("srNew", shadow_new, 0)));
+  set_data(generics, "srEval", ov(new_native("srEval", shadow_eval, 2)));
+  set_data(generics, "srLoad", ov(new_native("srLoad", shadow_load, 4)));
+  set_data(generics, "srWrap", ov(new_native("srWrap", [](State& S, const CallArgs& a, void*) {
+    Value r;
+    return shadow_wrap(*S.I, a[0], r) ? NRes::ret(r) : NRes::err();
+  }, 1)));
   set_data(generics, "errorStackGet", ov(new_native("get stack", error_stack_get, 0)));
   // What kind of wrapper object x is ('number', 'string', 'boolean', 'bigint'), and the primitive in it.
   set_data(generics, "boxed", ov(new_native("boxed", [](State& S, const CallArgs& a, void*) {
@@ -4380,9 +4510,10 @@ void StateImpl::init_lib() {
   init_lib_bigint(*this);
   init_lib_module(*this);
   compiling_prelude = true;
-  bool compiled = run_source(*this, kPrelude, "<prelude>", installer);
+  next_priv = 0;
+  bool installed = run_source(*this, kPrelude, "<prelude>", installer) && call(installer, Value(), prelude_args, 3, ignored);
   compiling_prelude = false;
-  if (!compiled || !call(installer, Value(), prelude_args, 3, ignored)) {
+  if (!installed) {
     Result r = error_result();
     fprintf(stderr, "nfcast-js: the prelude failed: %s: %s\n%s\n", r.exc_type.c_str(), r.message.c_str(), r.stack.c_str());
     abort();

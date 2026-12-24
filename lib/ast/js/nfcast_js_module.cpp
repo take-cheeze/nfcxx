@@ -10,6 +10,7 @@ namespace nfcast {
 namespace js {
 
 struct Module {
+  int realm = 0;
   std::string name;  // what the host's loader calls it: the key it is cached under
   std::string type;  // its `type` import attribute: '' for JavaScript, else 'json', 'text' or 'bytes'
   Value data;        // the default export of one that is not JavaScript
@@ -198,7 +199,7 @@ FN(mod_defer_ns) {
 
 Module* find(StateImpl& I, const std::string& name, const std::string& type) {
   for (Module* m : I.modules)
-    if (m->name == name && m->type == type) return m;
+    if (m->name == name && m->type == type && m->realm == I.realm) return m;
   return nullptr;
 }
 
@@ -227,6 +228,7 @@ Module* load(State& S, const std::string& specifier, const std::string& referrer
   }
   Ast ast;
   Module* m = new Module;
+  m->realm = I.realm;
   m->name = name;
   m->type = type;
   m->data = data;
