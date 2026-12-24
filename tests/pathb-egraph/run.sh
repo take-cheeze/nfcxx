@@ -40,4 +40,14 @@ for f in tests/pathb-egraph/cases/redundant.ir tests/pathb-egraph/cases/switch_l
   echo "ok   cli $name: $(cat "$tmp/$name.stats" | sed 's/^pathb-egraph: //')"
 done
 
+# A block that merges values of the blocks before it makes the table of nodes again (Optimizer#rebuild), and the constants must
+# stay in it: without them every iteration adds them anew, until the limit of iterations cuts the block and folds are missed.
+f=tests/pathb-egraph/cases/rebuild_keeps_consts.ir
+if pathb_ssa "$f" > "$tmp/consts.ssa" 2> /dev/null && ruby scripts/pathb-egraph.rb --stats "$tmp/consts.ssa" 2>&1 > /dev/null |
+     grep -q 'e-nodes 115 + 9 added, 14 iterations, .* cut by iterations 0,'; then
+  echo "ok   rebuild_keeps_consts: no constant is added twice"
+else
+  echo "FAIL rebuild_keeps_consts: $(ruby scripts/pathb-egraph.rb --stats "$tmp/consts.ssa" 2>&1 > /dev/null)"; fail=1
+fi
+
 exit $fail

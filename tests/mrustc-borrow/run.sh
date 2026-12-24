@@ -16,6 +16,8 @@ for src in tests/mrustc-borrow/cases/*.rs; do
   want=$(sed -n 's|^// nfcxx: \([a-z]*\).*|\1|p' "$src" | head -1)
   out=$(scripts/mrustc-borrowck.rb "$src" 2>&1); rc=$?
   case $rc in 0) got=ok ;; 1) got=error ;; 3) got=refused ;; *) got="failed($rc)" ;; esac
+  # A Ruby exception in the checker or the translator exits 1 too, and is no verdict.
+  if grep -Eq '^\s+from .*\.rb:[0-9]+:in |\.rb:[0-9]+:in .*Error\)' <<<"$out"; then got=crashed; fi
   ok=1
   [ "$got" = "$want" ] || { echo "FAIL $name: expected $want, got $got"; echo "$out" | sed 's/^/  /' | tail -5; ok=0; }
   while IFS= read -r d; do

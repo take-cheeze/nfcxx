@@ -1,0 +1,176 @@
+diff --git a/src/hir/expr.hpp b/src/hir/expr.hpp
+index b1bdcc29..2e78acca 100644
+--- a/src/hir/expr.hpp
++++ b/src/hir/expr.hpp
+@@ -434,2 +434,6 @@ struct ExprNode_Borrow:
+     bool m_is_valid_static_borrow_constant;
++    /// Set on a borrow that the compiler made of a method call's receiver, of an overloaded compound
++    /// assignment's left side, or as the reborrow of a `&mut` call argument: rustc makes such a
++    /// `&mut` a two-phase borrow.
++    bool m_is_autoref = false;
+ 
+diff --git a/src/hir_expand/reborrow.cpp b/src/hir_expand/reborrow.cpp
+index c8c02fa7..c07a2486 100644
+--- a/src/hir_expand/reborrow.cpp
++++ b/src/hir_expand/reborrow.cpp
+@@ -53,3 +53,5 @@ namespace {
+ 
+-        ::HIR::ExprNodeP do_reborrow(::HIR::ExprNodeP node_ptr)
++        /// `call_arg`: the value is a call's argument. rustc borrows such an implicit reborrow in two phases,
++        /// as it does an autoref, so the borrow is marked the same way (ExprNode_Borrow::m_is_autoref).
++        ::HIR::ExprNodeP do_reborrow(::HIR::ExprNodeP node_ptr, bool call_arg=false)
+         {
+@@ -76,2 +78,3 @@ namespace {
+                             );
++                        static_cast<::HIR::ExprNode_Borrow&>(*node_ptr).m_is_autoref = call_arg;
+                     }
+@@ -82,3 +85,3 @@ namespace {
+                         {
+-                            p->m_value_node = do_reborrow(mv$(p->m_value_node));
++                            p->m_value_node = do_reborrow(mv$(p->m_value_node), call_arg);
+                         }
+@@ -116,3 +119,3 @@ namespace {
+             for(auto& arg : node.m_args) {
+-                arg = do_reborrow(mv$(arg));
++                arg = do_reborrow(mv$(arg), /*call_arg=*/true);
+             }
+@@ -122,3 +125,3 @@ namespace {
+             for(auto& arg : node.m_args) {
+-                arg = do_reborrow(mv$(arg));
++                arg = do_reborrow(mv$(arg), /*call_arg=*/true);
+             }
+@@ -128,3 +131,3 @@ namespace {
+             for(auto& arg : node.m_args) {
+-                arg = do_reborrow(mv$(arg));
++                arg = do_reborrow(mv$(arg), /*call_arg=*/true);
+             }
+diff --git a/src/hir_expand/ufcs_everything.cpp b/src/hir_expand/ufcs_everything.cpp
+index 55a92319..ad933cbf 100644
+--- a/src/hir_expand/ufcs_everything.cpp
++++ b/src/hir_expand/ufcs_everything.cpp
+@@ -331,2 +331,3 @@ namespace {
+             args.push_back(NEWNODE( slot_type_refmut.clone(), Borrow, sp,  ::HIR::BorrowType::Unique, mv$(node.m_slot) ));
++            static_cast<::HIR::ExprNode_Borrow&>(*args.back()).m_is_autoref = true;
+             args.push_back( mv$(node.m_value) );
+diff --git a/src/hir_typeck/expr_cs.cpp b/src/hir_typeck/expr_cs.cpp
+index afdafde6..40568583 100644
+--- a/src/hir_typeck/expr_cs.cpp
++++ b/src/hir_typeck/expr_cs.cpp
+@@ -1242,2 +1242,3 @@ namespace {
+                     node.m_value = NEWNODE(mv$(ty), span, _Borrow,  bt, mv$(node.m_value) );
++                    static_cast<::HIR::ExprNode_Borrow&>(*node.m_value).m_is_autoref = true;
+                 }
+diff --git a/src/mir/from_hir.cpp b/src/mir/from_hir.cpp
+index eea83e92..795af164 100644
+--- a/src/mir/from_hir.cpp
++++ b/src/mir/from_hir.cpp
+@@ -1510,3 +1510,3 @@ namespace {
+ 
+-            m_builder.set_result( node.span(), ::MIR::RValue::make_Borrow({ node.m_type, false, mv$(val) }) );
++            m_builder.set_result( node.span(), ::MIR::RValue::make_Borrow({ node.m_type, false, mv$(val), node.m_is_autoref }) );
+         }
+diff --git a/src/mir/mir.cpp b/src/mir/mir.cpp
+index 4747efda..fac54b68 100644
+--- a/src/mir/mir.cpp
++++ b/src/mir/mir.cpp
+@@ -774,3 +774,3 @@ namespace MIR {
+     (Borrow,
+-        return ::MIR::RValue::make_Borrow({ e.type, e.is_raw, e.val.clone() });
++        return ::MIR::RValue::make_Borrow({ e.type, e.is_raw, e.val.clone(), e.is_autoref });
+         ),
+@@ -1227,3 +1227,3 @@ const Monomorphiser& MIR::Cloner::monomorphiser() const
+     TU_ARMA(Borrow, se) {
+-        return ::MIR::RValue::make_Borrow({ se.type, se.is_raw, this->clone_lval(se.val) });
++        return ::MIR::RValue::make_Borrow({ se.type, se.is_raw, this->clone_lval(se.val), se.is_autoref });
+         }
+diff --git a/src/mir/mir.hpp b/src/mir/mir.hpp
+index 657b0de3..b42c0a3c 100644
+--- a/src/mir/mir.hpp
++++ b/src/mir/mir.hpp
+@@ -522,2 +522,4 @@ TAGGED_UNION_EX(RValue, (), Tuple, (
+         LValue  val;
++        // An autoref (HIR::ExprNode_Borrow::m_is_autoref). Not in metadata: false for another crate's MIR.
++        bool is_autoref;
+         }),
+diff --git a/src/trans/codegen_mmir.cpp b/src/trans/codegen_mmir.cpp
+index 8dc794a3..6f5c0c45 100644
+--- a/src/trans/codegen_mmir.cpp
++++ b/src/trans/codegen_mmir.cpp
+@@ -320,2 +320,50 @@ namespace
+ 
++        // MRUSTC_MMIR_BORROW_FACTS: what a borrow checker needs and the monomorphised MIR has lost.
++        // - `COPY;` in the record of a type that is Copy (a use of such a value is a copy, of any other a move).
++        // - `SIG (ARGS) -> RET [where 'x: 'y, ...]` before a function: its signature as written, with its lifetimes
++        //   (elided ones named) and the lifetime bounds. Only for a signature with no generic type in it.
++        // - `TWOPHASE DST;` before the `ASSIGN DST = &mut ...` of an autoref: a method call's receiver, an overloaded
++        //   compound assignment's left side, or the implicit reborrow of a `&mut` call argument, which rustc borrows
++        //   in two phases.
++        static bool borrow_facts()
++        {
++            static const bool rv = getenv("MRUSTC_MMIR_BORROW_FACTS") != nullptr;
++            return rv;
++        }
++        void emit_copy_fact(const ::HIR::TypeRef& ty)
++        {
++            if( borrow_facts() && m_resolve.type_is_copy(sp, ty) )
++            {
++                m_of << "\tCOPY;\n";
++            }
++        }
++        void emit_sig_fact(const ::HIR::Function& item)
++        {
++            if( !borrow_facts() )
++                return ;
++            if( monomorphise_type_needed(item.m_return, /*ignore_lifetimes=*/true) )
++                return ;
++            for(const auto& a : item.m_args)
++            {
++                if( monomorphise_type_needed(a.second, /*ignore_lifetimes=*/true) )
++                    return ;
++            }
++            m_of << "SIG (";
++            for(const auto& a : item.m_args)
++            {
++                m_of << a.second << ", ";
++            }
++            m_of << ") -> " << item.m_return;
++            bool first = true;
++            for(const auto& b : item.m_params.m_bounds)
++            {
++                if( const auto* be = b.opt_Lifetime() )
++                {
++                    m_of << (first ? " where " : ", ") << be->test << ": " << be->valid_for;
++                    first = false;
++                }
++            }
++            m_of << "\n";
++        }
++
+         void emit_type(const ::HIR::TypeRef& ty) override
+@@ -339,2 +387,3 @@ namespace
+                     m_of << "\tSIZE " << repr->size << ", ALIGN " << repr->align << ";\n";
++                    emit_copy_fact(ty);
+                     if( has_drop_glue )
+@@ -463,2 +512,3 @@ namespace
+             m_of << "\tSIZE " << repr->size << ", ALIGN " << repr->align << ";\n";
++            emit_copy_fact(ty);
+             if( repr->size == SIZE_MAX )
+@@ -561,2 +611,3 @@ namespace
+             m_of << "\tSIZE " << repr->size << ", ALIGN " << repr->align << ";\n";
++            emit_copy_fact(ty);
+             if( has_drop_glue )
+@@ -590,2 +641,3 @@ namespace
+             m_of << "\tSIZE " << repr->size << ", ALIGN " << repr->align << ";\n";
++            emit_copy_fact(ty);
+             if( has_drop_glue )
+@@ -773,2 +825,3 @@ namespace
+             m_of << "/* " << p << " */\n";
++            emit_sig_fact(item);
+             m_of << "fn " << fmt(p) << "(";
+@@ -810,2 +863,6 @@ namespace
+                     TU_ARM(stmt, Assign, se) {
++                        if( borrow_facts() && se.src.is_Borrow() && se.src.as_Borrow().is_autoref && se.src.as_Borrow().type == ::HIR::BorrowType::Unique )
++                        {
++                            m_of << "TWOPHASE " << fmt(se.dst) << ";\n\t\t";
++                        }
+                         m_of << "ASSIGN " << fmt(se.dst) << " = ";
