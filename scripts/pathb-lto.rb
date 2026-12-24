@@ -671,6 +671,28 @@ module PathbLto
     system(tool("objcopy"), "--localize-symbols=#{prefix}.localize", obj, err: File::NULL) ? nil : "objcopy failed"
   end
 
+  # ... for Windows: OBJ is an archive of the parts, which the link takes whole (link_words), and not one object: MinGW's
+  # ld -r sorts .pdata, the unwinder's table of functions, by addresses that are still relative to each part, and it resolves
+  # weak externals between the parts wrongly. So an internal X that crosses a cut stays global. It gets a name of its own
+  # (X.ltoN.p, N the module's), and with it the cells that the linker keeps one of by name: .refptr.X, through which the
+  # objects of other files reach their X, and __emutls_v.X, a thread-local X.
+  def join_coff(parts, obj, prefix)
+    names = File.size?("#{prefix}.localize") ? File.readlines("#{prefix}.localize", chomp: true) : []
+    unless names.empty?
+      own = ".#{File.basename(prefix)}"
+      kinds = ["", "__emutls_v.", "__emutls_t."]
+      File.write("#{prefix}.redefine", names.flat_map { |n| [*kinds, ".refptr.", ".refptr.__emutls_v."].map { |k| "#{k}#{n} #{k}#{n}#{own}\n" } }.join)
+      parts.each do |p|
+        return "objcopy failed" unless system("#{MINGW}objcopy", "--redefine-syms=#{prefix}.redefine", "#{p}.o", err: File::NULL)
+        next unless File.size?("#{p}.globalize")
+        File.write("#{p}.own", File.readlines("#{p}.globalize", chomp: true).flat_map { |n| kinds.map { |k| "#{k}#{n}#{own}\n" } }.join)
+        return "objcopy failed" unless system("#{MINGW}objcopy", "--globalize-symbols=#{p}.own", "#{p}.o", err: File::NULL)
+      end
+    end
+    FileUtils.rm_f(obj)
+    system("#{MINGW}ar", "rcs", obj, *parts.map { |p| "#{p}.o" }, err: File::NULL) ? nil : "ar failed"
+  end
+
   # ... for macOS: an archive of the parts too, which the link takes whole. (There is no objcopy to make a name local again
   # after ld -r.) The internal names that cross a cut have names of their own by now (own_names).
   def join_macho(parts, obj)

@@ -1298,6 +1298,10 @@ if arm64_apple?(qbe_target)
     asm << "\t.no_dead_strip #{sym}\n" if asm.include?("\n#{sym}:")
   end
   asm << "\t.subsections_via_symbols\n"
+  # A weak object of zeros is in __data, as clang's: the linker of Xcode 16 merges no weak definitions in __bss, and calls the
+  # second one a duplicate symbol.
+  weak_defs = asm.scan(/^\t\.weak_definition (\S+)$/).to_h { |(s)| [s, true] }
+  asm = asm.gsub(/^\.bss\n((?:\.(?:balign|globl) [^\n]*\n)*)([^\s:]+):\n/) { |m| weak_defs[$2] ? ".data\n#{$1}#{$2}:\n" : m }
 end
 
 if output
