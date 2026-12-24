@@ -607,6 +607,7 @@ typedef struct MClass {
   uint8_t is_data : 1;          /* a class made by Data.define: its members are smembers (their plain names), its instances frozen */
   uint8_t ivl_rom : 1;          /* ivl is const two-byte symbol indexes (see ivl) */
   uint8_t registered : 1;       /* linked into the class registry (register_class) */
+  uint8_t gone : 1;             /* remove_const took its constant: no lookup by name finds it (class_remove) */
   uint8_t ivl_n;
   uint8_t own_name;         /* name is the class's own buffer (a full name, A::B), freed with it */
   /* IVAR_DIRECT: the number the lowering gave the class's static layout (mrbbc_ivl_family), 0 for a class without one: the

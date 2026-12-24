@@ -50,7 +50,7 @@ void hellocpp(void) {
         flush_cpu_dcache();
         uart_sync(); // its interrupts would be in the time
         const uint32_t t0 = now();
-        const Ran ran = run_layer(l, p, feature, weight, operand, out);
+        const Ran ran = run_layer(l, p, feature, weight, operand, out, feature + l.in_bytes());
         const uint32_t cycles = t0 - now();
         flush_cpu_dcache();
         const int errors = wrong(l, expected);
@@ -72,6 +72,6 @@ void hellocpp(void) {
         expected += l.out_bytes();
     }
     printf("%s: %d layers, %d wrong, %d were split\n", bad ? "FAIL" : "ok", LAYERS - FIRST, bad, split);
-    printf("%s\nEND\n", bad ? "TEST FAILED" : "TEST PASSED");
+    printf("%s\nEND" RUN "\n", bad ? "TEST FAILED" : "TEST PASSED");
     for (;;) {}
 }

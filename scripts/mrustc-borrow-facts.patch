@@ -93,18 +93,22 @@ index 657b0de3..b42c0a3c 100644
 +        bool is_autoref;
          }),
 diff --git a/src/trans/codegen_mmir.cpp b/src/trans/codegen_mmir.cpp
-index 8dc794a3..6f5c0c45 100644
+index 8dc794a3..080a21ec 100644
 --- a/src/trans/codegen_mmir.cpp
 +++ b/src/trans/codegen_mmir.cpp
-@@ -320,2 +320,50 @@ namespace
+@@ -320,2 +320,77 @@ namespace
  
 +        // MRUSTC_MMIR_BORROW_FACTS: what a borrow checker needs and the monomorphised MIR has lost.
 +        // - `COPY;` in the record of a type that is Copy (a use of such a value is a copy, of any other a move).
++        // - `PARAM TYPE;` in the record of a struct or enum: its type parameters in order (a container's element type).
 +        // - `SIG (ARGS) -> RET [where 'x: 'y, ...]` before a function: its signature as written, with its lifetimes
 +        //   (elided ones named) and the lifetime bounds. Only for a signature with no generic type in it.
++        // - `CALLEE NAME(ARGS): RET /* PATH */;` before the first call of a function: the types it is called with and its
++        //   path, which a function that no definition in the dump describes (one of a library's object) has nowhere else.
 +        // - `TWOPHASE DST;` before the `ASSIGN DST = &mut ...` of an autoref: a method call's receiver, an overloaded
 +        //   compound assignment's left side, or the implicit reborrow of a `&mut` call argument, which rustc borrows
 +        //   in two phases.
++        ::std::set<::std::string>   m_callees;
 +        static bool borrow_facts()
 +        {
 +            static const bool rv = getenv("MRUSTC_MMIR_BORROW_FACTS") != nullptr;
@@ -116,6 +120,29 @@ index 8dc794a3..6f5c0c45 100644
 +            {
 +                m_of << "\tCOPY;\n";
 +            }
++        }
++        void emit_param_facts(const ::HIR::GenericPath& p)
++        {
++            if( borrow_facts() )
++            {
++                for(const auto& t : p.m_params.m_types)
++                {
++                    m_of << "\tPARAM " << fmt(t) << ";\n";
++                }
++            }
++        }
++        void emit_callee_fact(const ::MIR::TypeResolve& mir_res, const ::HIR::Path& path, const ::MIR::Terminator::Data_Call& e)
++        {
++            if( !borrow_facts() || !m_callees.insert(FMT(fmt(path))).second )
++                return ;
++            m_of << "CALLEE " << fmt(path) << "(";
++            for(const auto& a : e.args)
++            {
++                ::HIR::TypeRef  tmp;
++                m_of << fmt(mir_res.get_param_type(tmp, a)) << ", ";
++            }
++            ::HIR::TypeRef  tmp;
++            m_of << "): " << fmt(mir_res.get_lvalue_type(tmp, e.ret_val)) << " /* " << path << " */;\n\t\t";
 +        }
 +        void emit_sig_fact(const ::HIR::Function& item)
 +        {
@@ -147,30 +174,39 @@ index 8dc794a3..6f5c0c45 100644
 +        }
 +
          void emit_type(const ::HIR::TypeRef& ty) override
-@@ -339,2 +387,3 @@ namespace
+@@ -339,2 +414,3 @@ namespace
                      m_of << "\tSIZE " << repr->size << ", ALIGN " << repr->align << ";\n";
 +                    emit_copy_fact(ty);
                      if( has_drop_glue )
-@@ -463,2 +512,3 @@ namespace
+@@ -463,2 +539,4 @@ namespace
              m_of << "\tSIZE " << repr->size << ", ALIGN " << repr->align << ";\n";
 +            emit_copy_fact(ty);
++            emit_param_facts(p);
              if( repr->size == SIZE_MAX )
-@@ -561,2 +611,3 @@ namespace
+@@ -561,2 +639,3 @@ namespace
              m_of << "\tSIZE " << repr->size << ", ALIGN " << repr->align << ";\n";
 +            emit_copy_fact(ty);
              if( has_drop_glue )
-@@ -590,2 +641,3 @@ namespace
+@@ -590,2 +669,4 @@ namespace
              m_of << "\tSIZE " << repr->size << ", ALIGN " << repr->align << ";\n";
 +            emit_copy_fact(ty);
++            emit_param_facts(p);
              if( has_drop_glue )
-@@ -773,2 +825,3 @@ namespace
+@@ -773,2 +854,3 @@ namespace
              m_of << "/* " << p << " */\n";
 +            emit_sig_fact(item);
              m_of << "fn " << fmt(p) << "(";
-@@ -810,2 +863,6 @@ namespace
+@@ -810,2 +892,6 @@ namespace
                      TU_ARM(stmt, Assign, se) {
 +                        if( borrow_facts() && se.src.is_Borrow() && se.src.as_Borrow().is_autoref && se.src.as_Borrow().type == ::HIR::BorrowType::Unique )
 +                        {
 +                            m_of << "TWOPHASE " << fmt(se.dst) << ";\n\t\t";
 +                        }
                          m_of << "ASSIGN " << fmt(se.dst) << " = ";
+@@ -1103,2 +1189,6 @@ namespace
+                     }
++                    if( const auto* f_p = e.fcn.opt_Path() )
++                    {
++                        emit_callee_fact(mir_res, *f_p, e);
++                    }
+                     m_of << "CALL " << fmt(e.ret_val) << " = ";
