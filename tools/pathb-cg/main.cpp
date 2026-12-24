@@ -3,7 +3,8 @@
 //
 //   pathb-cg --qbe=PATH [QBE's options] [-o FILE] {FILE, -}
 //
-// With a target that it does not have, or an option that changes code in ways it does not know, QBE gets everything.
+// With a target that it does not have, or an option that changes code in ways it does not know, QBE gets everything. Where there is no
+// QBE at PATH, a function that it does not compile is an error with its name and the reason. Without -t: the host's target, as QBE.
 //   NFCXX_PATHB_CG=strict       a function that fails (which is not one that is refused) is an error, not QBE's
 //   NFCXX_PATHB_CG=stats        a line for each refused function on the standard error output, and the counts
 #include <fcntl.h>
@@ -37,6 +38,21 @@ bool writeall(int fd, const std::string &s) {
     i += (size_t)n;
   }
   return true;
+}
+
+// QBE's name for this host, and what -t? prints.
+const char *host_target() {
+#if defined __APPLE__ && defined __aarch64__
+  return "arm64_apple";
+#elif defined __APPLE__
+  return "amd64_apple";
+#elif defined __aarch64__
+  return "arm64";
+#elif defined __riscv
+  return "rv64";
+#else
+  return "amd64_sysv";
+#endif
 }
 
 // Runs QBE on IN; its status.
@@ -124,21 +140,25 @@ int main(int argc, char **argv) {
   std::vector<std::string> args, files;
   Module m;
   bool whole = false, other = false, code16 = false;
+  auto target = [&](const std::string &t) {
+    m.opt.apple = t == "arm64_apple";
+    m.opt.arch = t == "arm64" || m.opt.apple ? A64 : t == "rv64" ? R64 : t.compare(0, 4, "csky") == 0 ? CK : X64;
+    m.opt.win = t == "amd64_win";
+    m.opt.regparm = t == "i386_regparm3";
+    m.opt.ia32 = t == "i386" || m.opt.regparm;
+    m.opt.hardfp = t == "csky_fpu";
+    m.opt.csky = t == "csky" || m.opt.hardfp;
+    other = !m.opt.csky && t != "amd64_sysv" && !m.opt.win && !m.opt.ia32 && t != "arm64" && t != "rv64" && !m.opt.apple;
+  };
+  target(host_target());
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     if (a.compare(0, 6, "--qbe=") == 0) path = a.substr(6);
     else if (a == "-o" && i + 1 < argc) outfile = argv[++i];
     else if (a.compare(0, 2, "-t") == 0 && (a.size() > 2 || i + 1 < argc)) {
       std::string t = a.size() > 2 ? a.substr(2) : argv[++i];
-      if (t == "?") return puts("amd64_sysv"), 0;
-      m.opt.apple = t == "arm64_apple";
-      m.opt.arch = t == "arm64" || m.opt.apple ? A64 : t == "rv64" ? R64 : t.compare(0, 4, "csky") == 0 ? CK : X64;
-      m.opt.win = t == "amd64_win";
-      m.opt.regparm = t == "i386_regparm3";
-      m.opt.ia32 = t == "i386" || m.opt.regparm;
-      m.opt.hardfp = t == "csky_fpu";
-      m.opt.csky = t == "csky" || m.opt.hardfp;
-      other = !m.opt.csky && t != "amd64_sysv" && !m.opt.win && !m.opt.ia32 && t != "arm64" && t != "rv64" && !m.opt.apple;
+      if (t == "?") return puts(host_target()), 0;
+      target(t);
       args.push_back("-t");
       args.push_back(t);
     } else if (a == "-U" || a == "-p" || a == "-V" || a == "-F" || a == "-Y" || a == "-R" || a == "-C") {
@@ -181,6 +201,7 @@ int main(int argc, char **argv) {
     if (fd) close(fd);
   }
 
+  std::string why;                     // (the first function that is QBE's, and why)
   std::string rest, pre, code, data;   // rest: QBE's functions, behind the types; pre: what is not a function
   std::vector<std::string> refs;
   long done = 0, refused = 0, nth = 0;
@@ -215,9 +236,11 @@ int main(int argc, char **argv) {
           continue;
         } catch (const Refuse &r) {
           if (stats) fprintf(stderr, "pathb-cg: %.*s: %s\n", (int)p.name.size(), p.name.data(), r.why.c_str());
+          if (why.empty()) why = std::string(p.name) + ": " + r.why;
         } catch (const Error &e) {
           if (strict || stats) fprintf(stderr, "pathb-cg: %.*s: error: %s\n", (int)p.name.size(), p.name.data(), e.why.c_str());
           if (strict) return 1;
+          if (why.empty()) why = std::string(p.name) + ": error: " + e.why;
         }
         code.resize(mark);
         refused++;
@@ -229,23 +252,28 @@ int main(int argc, char **argv) {
     } catch (const Error &e) {
       if (strict) return fprintf(stderr, "pathb-cg: %s\n", e.why.c_str()), 1;
       whole = true;
+      why = e.why;
     }
     emit_pool(pool, code, m.opt);
   }
   if (stats) fprintf(stderr, "pathb-cg: %ld compiled, %ld refused%s\n", done, refused, whole ? ", all to QBE" : "");
   std::string out;
   if (whole || need) {
+    if (access(path.c_str(), X_OK) != 0) {
+      if (why.empty()) why = other ? "it does not have this target" : "it does not have one of the options";
+      return fprintf(stderr, "pathb-cg: %s (and no QBE at %s to compile it)\n", why.c_str(), path.c_str()), 1;
+    }
     if (int st = qbe(path, args, whole ? in : rest, out)) return st;
   } else {
     if (code16) out = ".code16gcc\n";
     for (size_t k = 0; k < src.name.size(); k++) out += ".file " + std::to_string(k + 1) + " " + src.name[k] + "\n";
-    if (!m.opt.apple && !m.opt.win) out += ".section .note.GNU-stack,\"\",@progbits\n";
   }
   if (!whole) {
     for (const std::string &r : refs)   // (one definition of each in the file)
       if (out.find("\nDW.ref." + r + ":\n") == out.npos) emit_ref(r, code, m.opt);
     out += data;
     out += code;
+    if (!m.opt.apple && !m.opt.win) out += ".section .note.GNU-stack,\"\",@progbits\n";   // (last, as QBE's: scripts/pathb-function-cache.rb)
   }
   int fd = outfile == "-" ? 1 : open(outfile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
   if (fd < 0 || !writeall(fd, out)) return fprintf(stderr, "pathb-cg: cannot write '%s'\n", outfile.c_str()), 1;

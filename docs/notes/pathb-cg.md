@@ -4,13 +4,21 @@
 (`scripts/pathb-cg.rb`) at the first compile, and uses QBE when it cannot be built, for the targets it does not have, and for
 `--avx2`. `NFCXX_PATHB_CODEGEN=qbe` is QBE, `=own` insists on this one.
 
+No QBE binary is needed. Where there is none and something does need it (a function that is refused, below; a target or an option that is
+not here; `NFCXX_PATHB_CODEGEN=qbe`), the compile fails with a message that names the function and the reason, and `scripts/pathb-cc.rb`
+and `scripts/pathb-ssa-build` with status 98: the drivers end the build then, and do not try gcc, which would hide it.
+`tests/pathb-cg/no-qbe.sh` runs the drivers in a tree without `build/qbe`. A script that turns IL into assembly takes the generator from
+`ruby scripts/pathb-cg.rb`, which prints the path and builds it when it is missing or old: `qbe=${QBE:-$(ruby "$root/scripts/pathb-cg.rb")}`
+in a shell script, `ENV["QBE"] || PathbCg.path` in Ruby. It takes QBE's arguments, and without `-t` it compiles for the host.
+
 It reads QBE's IL and writes assembly text, as QBE does, so nothing around it changes: the emitter with its lowerings, the driver's
 work on the text, `tools/qbe-as`. That also makes the fallback simple. A function it does not compile is left in the IL that it
 gives to QBE (`--qbe=PATH`), and its own text goes behind QBE's; the two parts call each other as the ABI
-says. QBE is not run when nothing is left for it, and the driver does not ask for its binary then. The data is written here, as the same text as QBE's. The text between it and the assembler costs a few milliseconds a part; feeding
+says. QBE is not run when nothing is left for it. The data is written here, as the same text as QBE's. The text between it and the assembler costs a few milliseconds a part; feeding
 `qbe-as`'s encoder directly is possible later.
 
-`pathb-ssa-build` uses it for the targets `amd64_sysv`, `amd64_win`, `i386`, `i386_regparm3`, `arm64`, `arm64_apple`, `rv64`, `csky` and `csky_fpu` when `NFCXX_ASM_CACHE` is empty. The variable is part of the compile cache's key.
+`pathb-ssa-build` uses it for the targets `amd64_sysv`, `amd64_win`, `i386`, `i386_regparm3`, `arm64`, `arm64_apple`, `rv64`, `csky` and `csky_fpu`, unless `--qbe` or `NFCXX_QBE` names a QBE to run. `NFCXX_PATHB_CODEGEN` is part of the compile cache's key.
+The assembly cache of the Rust route ([mrustc-speed.md](mrustc-speed.md), "The assembly cache") cuts its output into functions.
 
 ## What goes to QBE
 
@@ -251,8 +259,7 @@ random functions that QBE cannot compile are counted apart.
 
 Any suite can be run with it: `NFCXX_PATHB_CODEGEN=own NFCXX_PATHB_CG=strict NFCXX_PATHB_FALLBACK=error` (without the last, a failed
 compile may silently be the C++ compiler's).
-`tests/pathb-qbe` and `tests/pathb-eh-tables` run `$QBE` themselves: there, `QBE` has to be a script that runs `pathb-cg --qbe=/bin/false "$@"`,
-which also shows that QBE has no part in it.
+`tests/pathb-qbe` and `tests/pathb-eh-tables` run it themselves, with no QBE to fall back on; `QBE=build/qbe/qbe` runs them with that.
 
 The random functions found as many faults in QBE as in it. The fixes are in the fork (`test/shift-flags.ssa`, `ext-and-phi.ssa`,
 `swap-slots.ssa`, `isel7.ssa`; `i386/slots.ssa` and `i386/ops.ssa`).

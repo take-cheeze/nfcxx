@@ -13,12 +13,10 @@ mode=${1:-check}
 work=$(mktemp -d) || exit 1
 trap 'rm -rf "$work"' EXIT
 # the cases run a copy of the repository without build/ (the driver reads ROOT/build for QBE, the EH shim and EDG's libC.a), so the
-# result does not depend on the checkout's build (the QBE stub is the only build product the copy has)
+# result does not depend on the checkout's build
 repo=$work/root
 mkdir -p "$repo" && (cd "$src" && tar --exclude=./build --exclude=./.git --exclude=./.claude --exclude=./3rd -cf - .) | (cd "$repo" && tar -xf -) || exit 1
 ln -s "$src/3rd" "$repo/3rd"   # gigabytes of sources that no case writes to
-# a QBE stub in the copy only: the Path B checks see QBE built, so the cases reach the Path B flags and the backend environment
-mkdir -p "$repo/build/qbe" && printf '#!/bin/sh\nexit 0\n' > "$repo/build/qbe/qbe" && chmod +x "$repo/build/qbe/qbe"
 mkdir -p "$work/src" "$work/tmp" "$work/stub/bin"
 printf 'int main() { return 0; }\n' > "$work/src/a.cpp"
 printf 'int b() { return 1; }\n' > "$work/src/b.cpp"

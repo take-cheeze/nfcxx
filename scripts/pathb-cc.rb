@@ -1,6 +1,6 @@
 #!/usr/bin/env ruby
 # Path B compiler: one C++ file to an object file.
-#   EDG front end (lowered IL) -> typed IR (be/nfcxx_ir.c) -> QBE IL -> QBE -> assembler
+#   EDG front end (lowered IL) -> typed IR (be/nfcxx_ir.c) -> QBE IL -> tools/pathb-cg (or QBE) -> assembler
 #   the QBE IL is the SSA route (scripts/pathb-ssa-build) by default; --emitter=mruby selects scripts/pathb-qbe-emit.rb
 #   (run by scripts/mrb.rb), and a unit the SSA route does not fully emit falls back to it with a message on stderr.
 #   The mruby pipeline is what tests/pathb-qbe/run.sh validates. Hosted by default (the host g++'s C++ library headers, see scripts/host-sys.rb).
@@ -12,9 +12,11 @@
 #   --safe-pointers, --asan, --sanitize=LIST, --ir-opt=LIST, --ir-opt-max=BYTES, --emitter=ssa|mruby, --i386, --regparm=3,
 #   --lto (NFCXX_LTO=1), --lto-slim (NFCXX_LTO_SLIM=1), --lto-ir=FILE (link-time optimization, docs/notes/pathb-lto.md),
 #   --m16, --target=mingw64 (Windows x64), --pic, --no-pie, --long-double=trap, --trap-checks, --no-fp, --as-opt=OPT, --vectorize-assoc, --no-unwind, --no-sibling-calls, --vectorize (default on amd64 Linux with the SSA emitter), --no-vectorize, --avx2, --no-null-faults.
-# Exit status: 0 done; 3 the IR has a node, type or marker the emitter refuses (reason on stderr); anything else failed.
+# Exit status: 0 done; 3 the IR has a node, type or marker the emitter refuses (reason on stderr); 98 nothing here compiles the IL (no
+# code generator, or a function that tools/pathb-cg refuses and no QBE): the drivers end the build then, not with gcc; anything else failed.
 # x86-64, i386 and arm64 Linux objects are assembled by tools/qbe-as (docs/notes/pathb-qbe-as.md); NFCXX_PATHB_AS=gas: by GNU as.
-# Needs the Path B harness (scripts/setup-pathb.sh; PATHB_CPFE, PATHB_BASE) and build/qbe/qbe (QBE).
+# Needs the Path B harness (scripts/setup-pathb.sh; PATHB_CPFE, PATHB_BASE) and a C++ compiler for tools/pathb-cg, which is built at the first
+# compile. QBE (build/qbe/qbe, or QBE=PATH) is only needed for what pathb-cg does not compile, and for NFCXX_PATHB_CODEGEN=qbe.
 require "fileutils"
 require "open3"
 require "tmpdir"
@@ -398,8 +400,19 @@ def ssa_build_status(timeout_s, args, err, size)
   end
   return tmo_status(timeout_s, *script, *args, err: err) unless exe
   rc = tmo_status(timeout_s, exe, *args, err: err)
-  return rc if [0, 3, 5, 124].include?(rc) || forced
+  return rc if [0, 3, 5, 98, 124].include?(rc) || forced
   tmo_status(timeout_s, *script, *args, err: err)
+end
+
+# Ends the compile when nothing makes assembly for TARGET. OWN: tools/pathb-cg does (it says itself what it cannot compile without QBE).
+def need_codegen(own, qbe, target, asked)
+  return if own || File.executable?(qbe)
+
+  why = if asked == "qbe" then "NFCXX_PATHB_CODEGEN=qbe"
+        elsif !PATHB_CG_TARGETS.include?(target) then "tools/pathb-cg has no #{target}"
+        else "tools/pathb-cg cannot be built (scripts/pathb-cg.rb; it needs a C++17 compiler)"
+        end
+  die("pathb-cc: no QBE at #{qbe}, and #{why}; scripts/setup-qbe.sh builds QBE", 98)
 end
 
 qbe = ENV["QBE"].to_s.empty? ? File.join(ROOT, "build", "qbe", "qbe") : ENV["QBE"]
@@ -594,18 +607,23 @@ end
 
 die("pathb-cc: --openmp is for x86-64 and arm64 Linux, not --i386, --target=mingw64 or --target=csky") if openmp == 1 && (i386 == 1 || mingw == 1 || csky == 1)
 
+# (scripts/pathb-dump.rb's message, before tools/pathb-cg is built for nothing)
+if ENV["PATHB_IR"].to_s.empty? && !LTO[:ir] && !File.executable?(ENV["PATHB_CPFE"].to_s.empty? ? File.join(ROOT, "build", "pathb", "cmake", "bin", "cpfe") : ENV["PATHB_CPFE"])
+  die("pathb-dump: harness not built; run scripts/setup-pathb.sh")
+end
+
 # What makes the assembly (docs/notes/pathb-cg.md). NFCXX_PATHB_CODEGEN=own: tools/pathb-cg, which scripts/pathb-ssa-build runs in QBE's
-# place and which runs QBE for a function that it refuses; =qbe: QBE. Unset: tools/pathb-cg for the targets it has, when it can be
+# place and which runs QBE, where there is one, for a function that it refuses; =qbe: QBE. Unset: tools/pathb-cg for the targets it has, when it can be
 # built, but QBE for --avx2, which only QBE's vectorizer has.
 codegen = ENV["NFCXX_PATHB_CODEGEN"].to_s
 die("pathb-cc: NFCXX_PATHB_CODEGEN=#{codegen}: own or qbe") unless ["", "own", "qbe"].include?(codegen)
 if codegen.empty?
-  codegen = "own" if emitter == "ssa" && PATHB_CG_TARGETS.include?(qbe_target) && avx2 == 0 && built_tool("pathb-cg", PATHB_CG_SOURCES)
+  codegen = "own" if PATHB_CG_TARGETS.include?(qbe_target) && avx2 == 0 && built_tool("pathb-cg", PATHB_CG_SOURCES)
 elsif codegen == "own" && !built_tool("pathb-cg", PATHB_CG_SOURCES)
-  die("pathb-cc: tools/pathb-cg cannot be built (scripts/pathb-cg.rb)")
+  die("pathb-cc: tools/pathb-cg cannot be built (scripts/pathb-cg.rb)", 98)
 end
 own_codegen = codegen == "own" ? ["--own-codegen"] : []   # (an option: the compiled helper cannot change ENV)
-die("pathb-cc: no QBE at #{qbe}; run scripts/setup-qbe.sh") unless (codegen == "own" && emitter == "ssa") || File.executable?(qbe)
+need_codegen(codegen == "own", qbe, qbe_target, codegen) unless ENV["NFCXX_PATHB_IL"] == "1"   # (which stops at the IL)
 
 exit check_beside(out) if %w[1 warn].include?(ENV["NFCXX_BORROWCK"]) && borrow_gate == 0 && proof_gate == 0 && csky == 0 && !LTO[:ir] && ENV["PATHB_IR"].to_s.empty?
 
@@ -996,7 +1014,7 @@ end
 ssa_timeout = timeout_given || timeout_s == "0" ? timeout_s : [timeout_s.to_i, (File.size(ir) / 25_000.0).ceil].max.to_s
 if emitter == "ssa" && !LTO[:parted]
   rc = ssa_build_status(ssa_timeout, ssa_args, emit_err, File.size(ir))
-  if rc != 0 && rc != 124 && rc != 5 && raw == 1   # the optimized IR is refused: emit the unoptimized one
+  if rc != 0 && rc != 124 && rc != 5 && rc != 98 && raw == 1   # the optimized IR is refused: emit the unoptimized one
     warn("pathb-cc: #{src}: the optimized IR is refused (#{first_line(emit_err)}), using the unoptimized IR")
     FileUtils.cp("#{ir}.raw", ir)
     rc = ssa_build_status(ssa_timeout, ssa_args, emit_err, File.size(ir))
@@ -1034,7 +1052,12 @@ if emitter == "mruby"
     end
     exit rc
   end
-  run!(qbe, *qbe_t, ssa, out: s_path)
+  if codegen == "own"
+    rc = status_of(File.join(ROOT, "build", "pathb-cg", "pathb-cg"), "--qbe=#{qbe}", "-t", qbe_target, ssa, out: s_path)
+    exit(rc == 1 && !File.executable?(qbe) ? 98 : rc) if rc != 0
+  else
+    run!(qbe, *qbe_t, ssa, out: s_path)
+  end
   # QBE has no weak linkage: .weak for the IR's (weak) definitions
   aw_err = File.join(tmp, "#{n}.aw")
   rc = qbe_emit_status("--append-weak", ssa, s_path, qbe_target, err: aw_err)

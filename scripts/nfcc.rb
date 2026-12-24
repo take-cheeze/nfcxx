@@ -52,15 +52,14 @@ def front_setup(config)
   edg = ENV["EDG_BUILD"].to_s
   env.edg_build = edg unless edg.empty?
 
-  # the backend, as nfcc chooses it: Path B on x86-64 or arm64 Linux when the harness and QBE are built, else gcc
+  # the backend, as nfcc chooses it: Path B on x86-64 or arm64 Linux when the harness is built, else gcc
   backend = ENV["NFCXX_BACKEND"].to_s
   fallback = ENV["NFCXX_PATHB_FALLBACK"].to_s
   if backend.empty?
     cpfe = ENV["PATHB_CPFE"].to_s
     cpfe = File.join(ROOT, "build/pathb/cmake/bin/cpfe") if cpfe.empty?
     pathb_ready = uname[:sysname] == "Linux" && %w[x86_64 aarch64 arm64].include?(uname[:machine]) &&
-                  File.executable?(cpfe) && File.executable?(File.join(ROOT, "build/qbe/qbe")) &&
-                  File.executable?(File.join(ROOT, "scripts/pathb-cc.rb"))
+                  File.executable?(cpfe) && File.executable?(File.join(ROOT, "scripts/pathb-cc.rb"))
     if pathb_ready
       backend = "pathb"
       fallback = "gcc" if fallback.empty?
