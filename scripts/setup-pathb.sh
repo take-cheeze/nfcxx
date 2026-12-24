@@ -102,7 +102,11 @@ edit.call("preproc.c", [
    "          strncmp(start_of_curr_token, \"omp\", 3) == 0) {\n" \
    "        pkdp = pragma_description_for_pragma_kind[(int)pk_unrecognized];\n" \
    "        (void)nfcxx_omp_note(pos_curr_token.seq, pos_curr_token.column, start_of_curr_token);\n" \
-   "      }\n", 1]])
+   "      }\n", 1],
+  # the note has the text with its macros expanded, as the pragma does
+  [/(?<=pp_dir_string_buffer\);\n)(?=#if DEBUG\n      if \(db_flag_is_set\("pragma_string"\)\) \{\n        fprintf\(f_debug, "pp-token pragma string)/,
+   "      if (nfcxx_openmp_on() && pkdp->kind == (a_pragma_kind)pk_unrecognized)\n" \
+   "        nfcxx_omp_retext(id_pos->seq, id_pos->column, ppp->pragma_text);\n", 1]])
 edit.call("pragma.c", [
   [%(#include "layout.h"\n), %(#include "layout.h"\n#define NFCXX_OMP_PRAGMAS 1\n#{inc}), 1],
   # `declare reduction` becomes functions, declared where it stands
@@ -152,7 +156,7 @@ edit.call("class_decl.c", [
   [%(#include "ms_attrib.h"\n), %(#include "ms_attrib.h"\n#define NFCXX_OMP_CLASSES 1\n#{inc}), 1],
   ["    wrapup_standard_layout_flag(class_type);\n",
    "    wrapup_standard_layout_flag(class_type);\n" \
-   "    if (nfcxx_openmp_on() && !C_mode() && nfcxx_omp_in_function() && !is_template_dependent_type(class_type))\n" \
+   "    if (nfcxx_openmp_on() && !C_mode() && !is_template_dependent_type(class_type))\n" \
    "      nfcxx_omp_mark_class(class_type);\n", 1]])
 edit.call("templates.c", [
   [%(#include "layout.h"\n), %(#include "layout.h"\n#{inc}), 1],

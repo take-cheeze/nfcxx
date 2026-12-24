@@ -18,17 +18,19 @@ fi
 cc_bin=${NFCXX_GCC:-cc}
 case $cc_bin in *cosmocc*) out=${PATHB_LDRT_OUT:-$root/build/pathb-ldrt-cosmo} ;; esac
 src=$root/be/nfcxx_ldrt.c
+vla=$root/be/nfcxx_vla.c
 lib=$out/libnfcxxld.a
-if [ ! -f "$lib" ] || [ "$src" -nt "$lib" ]; then
+if [ ! -f "$lib" ] || [ "$src" -nt "$lib" ] || [ "$vla" -nt "$lib" ]; then
   mkdir -p "$out"
   tmp=$(mktemp -d "$out/.tmp.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
   # -ffunction-sections: one helper per archive member would be better, but one object keeps the link line trivial
   "$cc_bin" -O2 -fno-strict-aliasing -fPIC $defines -c -o "$tmp/nfcxx_ldrt.o" "$src"
-  ar rcs "$tmp/libnfcxxld.a" "$tmp/nfcxx_ldrt.o"
+  "$cc_bin" -O2 -fno-strict-aliasing -fPIC -c -o "$tmp/nfcxx_vla.o" "$vla"
+  ar rcs "$tmp/libnfcxxld.a" "$tmp/nfcxx_ldrt.o" "$tmp/nfcxx_vla.o"
   mv "$tmp/libnfcxxld.a" "$lib"
 fi
 # A harness with exception tables (eh-tables beside its cpfe): a GNU ld input script in place of the archive, which puts
-# the lowering's helpers (libC.a's VLA pool, C99 complex and abort message members, copied into libnfcxxedg.a), libstdc++
+# the lowering's helpers (libC.a's C99 complex and abort message members, copied into libnfcxxedg.a), libstdc++
 # and libgcc_s ahead of the libC.a every Path B link names after it (docs/notes/pathb-zero-cost-eh.md).
 cpfe=${PATHB_CPFE:-$root/build/pathb/cmake/bin/cpfe}
 if [ -f "$(dirname "$cpfe")/eh-tables" ] && case $cc_bin in *cosmocc*) false ;; *) true ;; esac && [ "$(uname -s)" != Darwin ]; then
@@ -38,7 +40,7 @@ if [ -f "$(dirname "$cpfe")/eh-tables" ] && case $cc_bin in *cosmocc*) false ;; 
   if [ -f "$libc" ]; then
     helpers=$out/libnfcxxedg.a
     if [ ! -f "$helpers" ] || [ "$libc" -nt "$helpers" ]; then
-      members=$(ar t "$libc" | grep -x -e vla_alloc.o -e c99_complex.o -e error.o || true)
+      members=$(ar t "$libc" | grep -x -e c99_complex.o -e error.o || true)
       if [ -n "$members" ]; then
         etmp=$(mktemp -d "$out/.edg.XXXXXX")
         (cd "$etmp" && ar x "$libc" $members)

@@ -8904,6 +8904,15 @@ static const char *ir_agd_slot; /* the slot of the shared switch's selector, or 
 static int ir_agd_n;
 static a_label_ptr ir_agd_lbls[IR_AGL_MAX];
 
+/* The end of a function that has a value, without one. Undefined in C++; in C only when the caller uses the value (C11 6.9.1p12), so the
+   function returns whatever: 0. */
+static void ir_no_value(int d, a_type_ptr ret)
+{
+  if (!C_mode()) ir_line(d, ir_ubsan ? "(unreachable missing-return)" : "(unreachable)");
+  else if (ir_is_memval(ret) || ir_is_aggregate(ret)) ir_line(d, "(return)");
+  else ir_line(d, ir_fmt("(return %s)", ir_zero(ret)));
+}
+
 /* `goto *p`: a switch on the pointer's value over the ids of the address-taken labels, each case a goto. */
 static void ir_assigned_goto(a_statement_ptr s, int d)
 {
@@ -9650,7 +9659,7 @@ static void ir_stmt(a_statement_ptr s, int d)
         ir_fact_close_all(d);
         if (ir_is_void(ir_ret_type) || ir_is_memval(ir_ret_type)) ir_line(d, "(return)");
         else if (ir_in_main) ir_line(d, ir_fmt("(return %s)", ir_zero(ir_ret_type)));
-        else ir_line(d, ir_ubsan ? "(unreachable missing-return)" : "(unreachable)");
+        else ir_no_value(d, ir_ret_type);
       } else {
         /* The temporaries of the returned expression end with the locals, after the value is computed or copied. */
         ir_tmp_scope tmps;
@@ -10033,7 +10042,7 @@ static void ir_function(a_routine_ptr rout)
     if (strcmp(rout->source_corresp.name != NULL ? rout->source_corresp.name : "", "main") == 0) {
       ir_line(1, ir_fmt("(return %s)", ir_zero(ret)));
     } else {
-      ir_line(1, ir_ubsan ? "(unreachable missing-return)" : "(unreachable)");
+      ir_no_value(1, ret);
     }
   }
   ir_assigned_goto_tail(ir_is_void(ret) && !ir_ends_in_return(scope->assoc_block));

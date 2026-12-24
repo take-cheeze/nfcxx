@@ -59,6 +59,18 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   ranges too), `linear`, `ordered`, `nowait`, `num_threads`, `if`, `allocate`, and for tasks `depend` (every kind, array sections, and iterators), `in_reduction`, `final`, `untied`, `mergeable`, `priority`, `grainsize`, `num_tasks`.
 - `target` regions run on the host, through libgomp's fallback: nothing is offloaded, and `map` moves nothing. A scalar that no clause names is
   `firstprivate` in the region.
+- `collapse` also takes loops whose bounds depend on an outer loop's variable (`ir_omp_skewed`): the iterations are counted by running the
+  loops without their body, and a thread finds the first of its part the same way.
+- Task reductions go through libgomp's registry, so a task in another function finds them: `taskgroup` and `taskloop` register the items
+  (`ir_omp_reg_group`), a loop, `sections`, `scope` or `parallel` with `reduction(task, ...)` does with `GOMP_scope_start` (`ir_omp_reg_begin`), and
+  `in_reduction` asks for the thread's copy (`GOMP_task_reduction_remap`). A byte after each copy says that it has been made; the thread
+  itself looks at it too, since it can run tasks of the next loop while it is still in the barrier before that loop.
+- An array of variable length is copied by its elements, in memory from `malloc` (`ir_omp_vla`; the front end writes the count, `VN:ITEM`). A
+  task's copy is made by the thread that makes the task, and the task frees it.
+- A shared variable that a task only reads, and that nothing takes the address of, is passed by value (`only_read?` in
+  `scripts/pathb-omp.rb`) when no task writes it. GCC does the same, and programs rely on it for the variable of the loop that makes the tasks.
+- The stand-alone directives before a statement get an empty statement of their own: the front end can take the next one apart
+  (`return x;` with destructors to run).
 - `cancel` works when `OMP_CANCELLATION=true`, as with GCC. The jump runs the destructors of the objects it leaves: the cleanups of the
   exception regions between the directive and the construct's end (`ir_omp_unwind`). With `-fno-exceptions` there are no regions; the
   destructor calls are then the ones that the front end put at the ends of the blocks around the directive, after the statement that holds
@@ -104,6 +116,9 @@ An unsupported directive or clause is `(unsupported openmp "...")` in the IR, so
 (`scripts/pathb-omp.rb` stops at one that is not in a function). With the default backend `nfcxx` then builds the program with the gcc
 backend, where the pragmas have no effect, and the message says so. `nfcc` gives the unit to gcc with `-fopenmp`.
 
+- `detach`, `lastprivate(conditional:)`, `default(private)` and `default(firstprivate)`, `atomic compare`, `linear` on `distribute simd` and
+  `taskloop simd`, `declare target enter(...)`, a reduction by an operator that is named with its scope (`N::operator+`), or of a type
+  that is not arithmetic without a `declare reduction`, and loops of a `collapse` with something else between them.
 - `interop` (GCC 13's `omp.h` has no types for it).
 - `declare variant` with `append_args`, with a variant of another type, or with a selector that is not understood (unless it cannot match on
   the host); `begin declare variant` around a template or an operator, or a function that has no base outside of it. A call through a pointer
@@ -114,7 +129,15 @@ backend, where the pragmas have no effect, and the message says so. `nfcc` gives
 - `reduction(inscan, ...)` on `distribute`, with `ordered`, and with an array section, and `linear` of a class iterator: GCC refuses them too.
 - `tile` and `unroll` under a loop with `ordered(n)` or `inscan`, and `tile` of more loops than the `tile` under it makes over its tiles.
 - `novariants` and `nocontext` with something other than a number, in a file with variants.
+- A copy of an array of variable length whose elements are objects of a class.
 - `threadprivate` after the definition of an object whose constant initial value holds its own address (`std::string`); GCC refuses it too.
+
+## GCC's own tests
+
+The programs of GCC 13.3's `libgomp/testsuite` (`libgomp.c`, `libgomp.c++`, `libgomp.c-c++-common`, the last in both languages: 1064 runs)
+are a good check. They are GPL, so they are not here. In December 2026: 811 give the same exit status and output as with GCC, 184 are refused
+(most for the list above), 61 do not build or run with GCC itself here, and 8 print something that changes from run to run.
+None fails when it runs.
 
 ## Tests
 

@@ -16,7 +16,7 @@ inline int nfcxx_openmp_on(void)
   return on;
 }
 
-/* Every `omp` line of the source, by its place: the text as written (file-scope directives are read from it), and whether
+/* Every `omp` line of the source, by its place: the text (file-scope directives are read from it), and whether
    the line got a statement. passed: the front end read past it without giving it one. That also happens when it looks
    ahead to tell a declaration from an expression, and the line is bound when the tokens are read again; only a line
    passed and never bound is lost, which be/nfcxx_omp.h reports. */
@@ -51,6 +51,17 @@ inline nfcxx_omp_text *nfcxx_omp_note(unsigned long seq, unsigned long column, c
   return *t;
 }
 
+/* The text of a line, which its note has as it is written, once its macros are expanded. */
+inline void nfcxx_omp_retext(unsigned long seq, unsigned long column, const char *text)
+{
+  nfcxx_omp_text *t = nfcxx_omp_note(seq, column, text);
+  char *n = (char *)calloc(1, strlen(text) + 1);
+  if (n == NULL) abort();
+  strcpy(n, text);
+  free(t->text);
+  t->text = n;
+}
+
 /* Does an `omp` line have this word? */
 inline int nfcxx_omp_names(const char *id, size_t len)
 {
@@ -82,8 +93,8 @@ inline int nfcxx_omp_thread_marked(const void *var, int add)
   return 1;
 }
 
-/* Has a class a constructor, destructor or copy operation of its own? add: 1 when it has one, and 2 when a copy is
-   more than its bytes; -1: look it up (-1: not known). Recorded
+/* Has a class a constructor, destructor or copy operation of its own? add: 1 when it has one, 2 when a copy is
+   more than its bytes, 4 for a destructor; -1: look it up (-1: not known). Recorded
    while its symbols are there: those made in a function are gone when the back end runs. */
 inline int nfcxx_omp_class_marked(const void *type, int add)
 {
@@ -102,6 +113,7 @@ inline int nfcxx_omp_class_marked(const void *type, int add)
    names, templates, lambda captures and overloads mean what they do there. be/nfcxx_omp.h does not run them where they stand: it
    looks one up by its key when it lowers the clause. Keys (the text without spaces):
      S0:ITEM S1:ITEM   the addresses of the first and the last element of an array section in a reduction
+     VN:ITEM           how many elements an array of variable length has (or the one that a reference means)
      DV:LINE           a call of the variant that the directive of this line names for the function (nfcxx_omp_name_variants)
      E:EXPR            the value of an expression in a clause, (long)(EXPR); I:EXPR: of an if or final, 0 or 1
      L:ITEM L!:ITEM    an item of the directive allocate whose alignment is set, or cannot be
@@ -496,7 +508,7 @@ BEGIN_EDG_NAMESPACE
 static void nfcxx_omp_mark_class(a_type_ptr t)
 {
   int copy = !is_trivially_copyable_type(t);
-  (void)nfcxx_omp_class_marked(t, (copy || type_has_nontrivial_default_constructor(t) ? 1 : 0) | (copy ? 2 : 0));
+  (void)nfcxx_omp_class_marked(t, (copy || type_has_nontrivial_default_constructor(t) ? 1 : 0) | (copy ? 2 : 0) | (type_has_nontrivial_destructor(t) ? 4 : 0));
 }
 END_EDG_NAMESPACE
 #endif
@@ -515,17 +527,6 @@ static int nfcxx_omp_error(const char *p, a_source_position *pos)
   if (strstr(nfcxx_omp_key("", p), "severity(warning)") != NULL) pos_st_warning(ec_warning_directive, pos, msg);
   else pos_st_error(ec_error_directive, pos, msg);
   return 1;
-}
-END_EDG_NAMESPACE
-#endif
-
-#ifdef NFCXX_OMP_CLASSES
-BEGIN_EDG_NAMESPACE
-static int nfcxx_omp_in_function(void)
-{
-  int n;
-  for (n = depth_scope_stack; n > 0; n--) if (scope_stack[n].kind == (a_scope_kind)sck_function) return 1;
-  return 0;
 }
 END_EDG_NAMESPACE
 #endif
@@ -871,17 +872,53 @@ static void nfcxx_omp_block_reduction(const char *op, const char *item, const ch
   (void)nfcxx_omp_hide(ikey, i);
 }
 
+/* The type of the variable that a name means here, or that it refers to; NULL when it is no variable. */
+static a_type_ptr nfcxx_omp_name_type(const char *name)
+{
+  a_symbol_locator loc;
+  a_symbol_ptr sym;
+  a_variable_ptr v;
+  a_type_ptr t;
+  if (name[0] == '\0' || name[strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")] != '\0' || (name[0] >= '0' && name[0] <= '9')) return NULL;
+  clear_locator(&loc, &pos_curr_token);
+  (void)find_symbol(name, strlen(name), &loc);
+  sym = normal_id_lookup(&loc, IDL_NO_OPTIONS);
+  if (sym != NULL) reduce_projection_symbol_to_fundamental_symbol(sym);
+  if (sym == NULL || !symbol_is(sym, sk_variable) || (v = variable_for_symbol(sym)) == NULL || v->type == NULL) return NULL;
+  t = skip_typerefs(v->type);
+  return is_any_reference_type(t) ? skip_typerefs(t->variant.pointer.type) : t;
+}
+
+/* An array of variable length: the number of its elements. */
+static int nfcxx_omp_vla(const char *item)
+{
+  a_type_ptr t = nfcxx_omp_name_type(item);
+  char *e = nfcxx_omp_cat(item, (char *)NULL);
+  int vla = 0;
+  if (t == NULL || t->kind != (a_type_kind)tk_array) return 0;
+  for (; t->kind == (a_type_kind)tk_array; t = skip_typerefs(t->variant.array.element_type)) {
+    vla |= is_vla_type(t);
+    e = nfcxx_omp_cat(e, "[0]", (char *)NULL);
+  }
+  if (vla) (void)nfcxx_omp_hide(nfcxx_omp_key("VN:", item), nfcxx_omp_cat("(long)(sizeof(", item, ") / sizeof(", e, "))", (char *)NULL));
+  return vla;
+}
+
 /* The hidden statements for an item of a clause: text is the item, or the first element of an array section. */
 static void nfcxx_omp_item_as(const char *clause, const char *op, const char *item, const char *text)
 {
   static const struct { const char *clause, *fns[4]; } needs[] = {
-    { "private", { "dflt", "dtor", NULL } }, { "firstprivate", { "copy", "asgn", "dtor", NULL } }, { "lastprivate", { "dflt", "asgn", "dtor", NULL } },
+    { "private", { "dflt", "dtor", NULL } }, { "firstprivate", { "copy", "dtor", NULL } }, { "lastprivate", { "dflt", "asgn", "dtor", NULL } },
     { "copyin", { "asgn", NULL } }, { "copyprivate", { "asgn", NULL } }, { "reduction", { "dtor", NULL } }, { "inscan", { "copy", "asgn", "dtor", NULL } }, { "in_reduction", { "dtor", NULL } }, { "task_reduction", { "dtor", NULL } },
     { NULL, { NULL } } };
   a_type_ptr t;
   an_expr_node_ptr e;
   a_variable_ptr v;
   int i, k, cls;
+  if (text == item && nfcxx_omp_vla(item)) {
+    if (!C_mode()) (void)nfcxx_omp_hide(nfcxx_omp_key("V:", item), nfcxx_omp_cat("__builtin_addressof(", text, ")", (char *)NULL));
+    if (op == NULL || !nfcxx_omp_declared(op)) return;
+  }
   if (C_mode()) { if (op != NULL) nfcxx_omp_block_reduction(op, item, text); return; }
   e = nfcxx_omp_hide(nfcxx_omp_key(text == item ? "V:" : "S0:", item), nfcxx_omp_cat("__builtin_addressof(", text, ")", (char *)NULL));
   t = nfcxx_omp_item_type(e);
@@ -894,8 +931,6 @@ static void nfcxx_omp_item_as(const char *clause, const char *op, const char *it
     for (i = 0; needs[i].clause != NULL; i++)
       for (k = 0; strcmp(needs[i].clause, clause) == 0 && needs[i].fns[k] != NULL; k++) {
         const char *f = needs[i].fns[k];
-        /* a class without this operation: only a clause that uses it is wrong, and firstprivate assigns only together with lastprivate */
-        if (strcmp(clause, "firstprivate") == 0 && strcmp(f, "asgn") == 0) continue;
         (void)nfcxx_omp_hide(nfcxx_omp_key(nfcxx_omp_cat(f, ":", (char *)NULL), item),
                              nfcxx_omp_cat("::__nfcxx_omp::", f, "((__typeof__(", text, ") *)0", f[0] == 'd' ? ")" : ", (void *)0)", (char *)NULL));
       }
@@ -918,6 +953,22 @@ static void nfcxx_omp_item_as(const char *clause, const char *op, const char *it
 }
 
 static void nfcxx_omp_item(const char *clause, const char *op, const char *item) { nfcxx_omp_item_as(clause, op, item, item); }
+
+/* Does the directive dir have item in a `firstprivate`? One that is lastprivate too needs no default constructor. */
+static int nfcxx_omp_firsts(const char *dir, const char *item)
+{
+  const char *p = dir, *q, *e;
+  while ((p = strstr(p, "firstprivate")) != NULL) {
+    p += strlen("firstprivate");
+    if (*(q = p + strspn(p, " \t")) != '(') continue;
+    for (q++; *q != '\0' && *q != ')'; q = *e == ',' ? e + 1 : e) {
+      e = nfcxx_omp_upto(q, ",", 0);
+      if (strcmp(nfcxx_omp_trim(q, e), item) == 0) return 1;
+      if (e == q && *e != ',') break;
+    }
+  }
+  return 0;
+}
 
 /* An item with subscripts or array sections [FIRST : COUNT]: the texts of its base, its first and its last element. 0 when it has none. */
 static int nfcxx_omp_section(const char *item, char **base, char **first, char **last)
@@ -1025,11 +1076,13 @@ static int nfcxx_omp_maybe_private(a_variable_ptr v, const char *name)
 }
 
 /* A task or taskloop: the hidden statements for the local objects of classes that it names, and `implicit:NAMES`. same: a construct that
-   starts a region is on this statement too. */
-static void nfcxx_omp_implicit(a_pending_pragma_list *list, int same)
+   starts a region is on this statement too. target: only the arrays of variable length are looked for (VN:NAME tells the back end that a
+   reference means one). */
+static void nfcxx_omp_implicit(a_pending_pragma_list *list, int same, int target)
 {
   a_token_cache body, again;
   size_t i, n;
+  int vla;
   char *names = nfcxx_omp_cat("", (char *)NULL), *said = nfcxx_omp_cat("|", (char *)NULL);
   for (a_shared_pending_pragma &spp : *list)
     if (spp->descr_ptr->kind == (a_pragma_kind)pk_unrecognized && spp->pragma_text != NULL)
@@ -1054,16 +1107,23 @@ static void nfcxx_omp_implicit(a_pending_pragma_list *list, int same)
     sym = normal_id_lookup(&loc, IDL_NO_OPTIONS);
     if (sym != NULL) reduce_projection_symbol_to_fundamental_symbol(sym);
     if (sym == NULL || !symbol_is(sym, sk_variable) || (v = variable_for_symbol(sym)) == NULL || v->type == NULL || var_has_static_or_thread_storage_duration(v)) continue;
+    vla = (t = nfcxx_omp_name_type(name)) != NULL && t->kind == (a_type_kind)tk_array && is_vla_type(t);
+    if (target) {
+      names = nfcxx_omp_cat(names, names[0] != '\0' ? "|" : "", name, (char *)NULL);
+      if (vla) (void)nfcxx_omp_vla(name);
+      continue;
+    }
+    if (C_mode() && !vla) continue;
     t = skip_typerefs(v->type);
     if (is_any_reference_type(t)) t = skip_typerefs(t->variant.pointer.type);
     while (t->kind == (a_type_kind)tk_array) t = skip_typerefs(t->variant.array.element_type);
-    if (!is_class_struct_union_type(t) || is_template_dependent_type(t) || is_trivially_copyable_type(t)) continue;
+    if (!vla && (!is_class_struct_union_type(t) || is_template_dependent_type(t) || is_trivially_copyable_type(t))) continue;
     if (strstr(said, nfcxx_omp_cat("|", name, "|", (char *)NULL)) != NULL && strstr(said, "firstprivate") == NULL) continue;
     if (same ? strstr(nfcxx_omp_privates, nfcxx_omp_cat("|", name, "|", (char *)NULL)) == NULL : !nfcxx_omp_maybe_private(v, name)) continue;
     nfcxx_omp_item("firstprivate", NULL, name);
     names = nfcxx_omp_cat(names, names[0] != '\0' ? "|" : "", name, (char *)NULL);
   }
-  (void)nfcxx_omp_hide(nfcxx_omp_cat("implicit:", names, (char *)NULL), "0");
+  if (!target) (void)nfcxx_omp_hide(nfcxx_omp_cat("implicit:", names, (char *)NULL), "0");
 }
 
 static int nfcxx_omp_in(const char *w, const char *list) { return w[0] != '\0' && strstr(list, nfcxx_omp_cat("|", w, "|", (char *)NULL)) != NULL; }
@@ -1193,12 +1253,14 @@ static void nfcxx_omp_depend_iterators(const char *p)
       char *item = nfcxx_omp_trim(q, e), *base, *c, *last, *at;
       if (!nfcxx_omp_section(item, &base, &c, &last)) c = item;
       if (item[0] != '\0') {
-        at = strcmp(item, "omp_all_memory") == 0 ? nfcxx_omp_cat("0", (char *)NULL) : nfcxx_omp_cat("(long)(void *)&(", c, ")", (char *)NULL);
-        count = nfcxx_omp_cat(count, loops, "__nfcxx_omp_n[", k, "]++; ", (char *)NULL);
-        if (k[0] == '3')      /* an inoutset item is an omp_depend_t made here: the address and the kind */
-          fill = nfcxx_omp_cat(fill, loops, "{ __nfcxx_omp_d[__nfcxx_omp_x] = ", at, "; __nfcxx_omp_d[__nfcxx_omp_x + 1] = 5; "
+        int all = strcmp(item, "omp_all_memory") == 0;
+        const char *loops1 = all ? "" : loops, *in = all ? "3" : k;      /* all of the memory: once, which libgomp takes only as an omp_depend_t */
+        at = all ? nfcxx_omp_cat("0", (char *)NULL) : nfcxx_omp_cat("(long)(void *)&(", c, ")", (char *)NULL);
+        count = nfcxx_omp_cat(count, loops1, "__nfcxx_omp_n[", in, "]++; ", (char *)NULL);
+        if (in[0] == '3')      /* an inoutset item is an omp_depend_t made here: the address and the kind */
+          fill = nfcxx_omp_cat(fill, loops1, "{ __nfcxx_omp_d[__nfcxx_omp_x] = ", at, "; __nfcxx_omp_d[__nfcxx_omp_x + 1] = ", all ? "3" : "5", "; "
                                "__nfcxx_omp_d[__nfcxx_omp_i[3]++] = (long)(void *)&__nfcxx_omp_d[__nfcxx_omp_x]; __nfcxx_omp_x += 2; } ", (char *)NULL);
-        else fill = nfcxx_omp_cat(fill, loops, "__nfcxx_omp_d[__nfcxx_omp_i[", k, "]++] = ", at, "; ", (char *)NULL);
+        else fill = nfcxx_omp_cat(fill, loops1, "__nfcxx_omp_d[__nfcxx_omp_i[", k, "]++] = ", at, "; ", (char *)NULL);
       }
       q = e;
       if (*q != ',') break;
@@ -1301,7 +1363,7 @@ static void nfcxx_omp_clauses(const char *p, nfcxx_omp_text *line)
       for (q = a; q < b; q = *q == ',' ? q + 1 : b) {
         const char *e = nfcxx_omp_upto(q, ",", 0);
         char *item = nfcxx_omp_trim(q, e);
-        if (item[0] != '\0' && strchr(item, '[') == NULL) nfcxx_omp_item(w, op, item);
+        if (item[0] != '\0' && strchr(item, '[') == NULL) nfcxx_omp_item(strcmp(w, "lastprivate") == 0 && nfcxx_omp_firsts(dir, item) ? "copyprivate" : w, op, item);      /* assigned only */
         else if (item[0] != '\0' && op != NULL) nfcxx_omp_section_item(w, op, item);
         if (strncmp(w, "copy", 4) != 0) nfcxx_omp_privates = nfcxx_omp_cat(nfcxx_omp_privates, item, "|", (char *)NULL);
         q = e;
@@ -1817,6 +1879,19 @@ static int nfcxx_omp_rewrite_begin(a_pending_pragma_list *list, a_pending_pragma
 }
 
 /* At the start of a statement that has directives. */
+/* Is this a directive that has no statement? */
+static int nfcxx_omp_alone(const char *p)
+{
+  char *w;
+  if (p == NULL || strcmp(nfcxx_omp_word(&p), "omp") != 0) return 0;
+  w = nfcxx_omp_word(&p);
+  if (nfcxx_omp_in(w, "|barrier|taskwait|taskyield|flush|cancel|cancellation|depobj|")) return 1;
+  if (strcmp(w, "ordered") == 0) return strstr(p, "depend") != NULL || strstr(p, "doacross") != NULL;
+  if (strcmp(w, "error") == 0) return 1;
+  if (strcmp(w, "target") != 0) return 0;
+  w = nfcxx_omp_word(&p);
+  return nfcxx_omp_in(w, "|update|enter|exit|");
+}
 static void nfcxx_omp_prepare(void);
 static void nfcxx_omp_prepare(void)
 {
@@ -1868,8 +1943,8 @@ static void nfcxx_omp_prepare(void)
   if (!C_mode() && !again && nfcxx_omp_rewrite_loop(kept)) return;
   for (a_shared_pending_pragma &spp : *kept)
     if (spp->descr_ptr->kind == (a_pragma_kind)pk_unrecognized && spp->pragma_text != NULL) nfcxx_omp_clauses(spp->pragma_text, nfcxx_omp_note(spp->id_position.seq, spp->id_position.column, spp->pragma_text));
-  if (!C_mode()) {
-    int task = 0, region = 0;
+  {
+    int task = 0, region = 0, target = 0;
     for (a_shared_pending_pragma &spp : *kept) {
       const char *p = spp->pragma_text;
       if (spp->descr_ptr->kind != (a_pragma_kind)pk_unrecognized || p == NULL || strcmp(nfcxx_omp_word(&p), "omp") != 0) continue;
@@ -1877,11 +1952,13 @@ static void nfcxx_omp_prepare(void)
         char *w = nfcxx_omp_word(&p);
         if (strcmp(w, "parallel") == 0 || strcmp(w, "teams") == 0) region = 1;
         else if (strcmp(w, "task") == 0 || strcmp(w, "taskloop") == 0) task = 1;
-        else if (!nfcxx_omp_in(w, "|target|master|masked|single|for|simd|distribute|sections|")) break;
+        else if (strcmp(w, "target") == 0) target = 1;
+        else if (!nfcxx_omp_in(w, "|master|masked|single|for|simd|distribute|sections|")) break;
         if (p[strspn(p, " \t")] == '(') break;
       }
     }
-    if (task && curr_token != tok_rbrace) nfcxx_omp_implicit(kept, region);
+    if (task && curr_token != tok_rbrace) nfcxx_omp_implicit(kept, region, 0);
+    if (target && !C_mode() && curr_token != tok_rbrace) nfcxx_omp_implicit(kept, 0, 1);
     if (region) { nfcxx_omp_region = pos_curr_token; nfcxx_omp_region_scope = (long)scope_stack[depth].number; }
   }
   for (a_shared_pending_pragma &spp : *kept) {       /* the constructs that the statement is in */
@@ -1894,6 +1971,26 @@ static void nfcxx_omp_prepare(void)
         nfcxx_omp_traits = nfcxx_omp_cat(nfcxx_omp_constructs(), w, "|", (char *)NULL);
         nfcxx_omp_traits_routine = current_routine_entry();
       }
+    }
+  }
+  /* The stand-alone directives first in the list get a statement of their own: the one that follows can be taken apart by the front end's
+     lowering (`return x;` with destructors to run), which leaves the directives at its last part. */
+  {
+    a_pending_pragma_list *first = NULL, *rest = NULL;
+    for (a_shared_pending_pragma &spp : *kept) {
+      if (rest == NULL && spp->descr_ptr->kind == (a_pragma_kind)pk_unrecognized && nfcxx_omp_alone(spp->pragma_text)) {
+        if (first == NULL) first = new a_pending_pragma_list();
+        first->push_back(spp);
+      } else {
+        if (rest == NULL) rest = new a_pending_pragma_list();
+        rest->push_back(spp);
+      }
+    }
+    if (first != NULL) {
+      a_statement_ptr esp = add_statement_at_stmt_pos(stmk_empty, &pos_curr_token, /*compiler_generated=*/TRUE);
+      scope_stack[depth].curr_construct_pragmas = first;
+      process_curr_construct_pragmas((a_symbol_ptr)NULL, esp);
+      kept = rest;
     }
   }
   scope_stack[depth].curr_construct_pragmas = kept;
