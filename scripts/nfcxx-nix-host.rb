@@ -133,6 +133,15 @@ module NixUtil
     "/" + parts.join("/")
   end
 
+  # FILE is whole at any time for the processes that read it, and keeps its mode; what a link points to is written in place
+  def write_whole(file, text)
+    return File.write(file, text) if File.symlink?(file)
+    tmp = "#{File.dirname(file)}/.#{File.basename(file)}.#{Process.pid}"
+    File.write(tmp, text)
+    File.chmod(File.stat(file).mode & 0o777, tmp) if File.file?(file)
+    File.rename(tmp, file)
+  end
+
   # as lstat sees it
   def exists?(path) = File.symlink?(path) || File.exist?(path)
 

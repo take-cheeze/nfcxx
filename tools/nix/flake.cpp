@@ -181,8 +181,12 @@ LockedFlake lockFlake(const Input &ref, const LockFlags &f) {
   }
   l["update"] = Json(f.update), l["write"] = Json(f.write), l["recreate"] = Json(f.recreate), l["commit"] = Json(f.commit);
   l["updates"] = updates, l["overrides"] = overrides, l["base"] = absPath("."), l["verbose"] = Json(verbosity != 0);
+  l["reference"] = f.reference, l["output"] = f.output;
   q["input"] = ref, q["flags"] = l;
   helperOps["readFlake"] = readFlake;
+  struct End {
+    ~End() { earlyEnd(); }
+  } end;
   Json r = helperCall("lock", q);
   return {ref, fetchedFrom(*r.get("source")), r.str("dir"), r.str("description"), *r.get("lock")};
 }

@@ -156,6 +156,8 @@ P
 )"
 git add . && git commit -qm 1
 eq "lock files are stock Nix's" "$(cat $t/locks.expected)" "$(mkdir $tmp/locks; cd $tmp/locks; $t/locks.sh $N 2>&1)"
+eq "registries and lock files are stock Nix's" "$(cat $t/registry.expected)" "$(mkdir $tmp/registry; cd $tmp/registry; $t/registry.sh $N 2>&1)"
+eq "access tokens and netrc" "$(cat $t/tokens.expected)" "$(mkdir $tmp/tokens; cd $tmp/tokens; $t/tokens.sh $N 2>&1)"
 cp flake.lock ../lock1; $N flake lock 2>/dev/null; eq "lock: stable" "$(cat ../lock1)" "$(cat flake.lock)"
 q() { $N eval --json ".#info" 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(*[d[k] for k in sys.argv[1:]])' "$@"; }
 eq "inputs" "hello f hello sub raw
@@ -163,6 +165,12 @@ eq "inputs" "hello f hello sub raw
 eq "self" "$(git rev-parse HEAD) 1704164645" "$(q rev lastModified)"
 echo changed > sub/file; has "a dirty tree" "$(git rev-parse HEAD)-dirty" "$(q rev)"; eq "a dirty tree's files" "changed" "$(q raw)"
 echo > untracked; has "untracked files are not in the flake" "does not exist" "$($N eval --expr "builtins.readFile ((builtins.getFlake \"git+file://$tmp/f\") + \"/untracked\")" --impure 2>&1)"
+mkdir -p ../holds/dir; echo '{ outputs = _: { v = "ok"; s = builtins.path { path = ./.; name = "s"; }; }; }' > ../holds/flake.nix; ln -s holds ../link
+o=$(cd ../holds; NFCXX_NIX_STORE= timeout 20 $N eval --store ./dir/s .#v 2>&1; timeout 20 $N eval --store ./dir/s ../link#v 2>&1)
+eq "a store in the flake's folder is refused" "2 0" "$(grep -c "the store.*is inside it" <<<"$o") $(ls ../holds/dir/s/nix/store | grep -c source)"
+f='path: type: baseNameOf path != "dir"'
+eq "a store in a folder that a filter leaves out" "true" "$(cd ../holds; $N eval --store ./dir/s --impure --expr "builtins.pathExists (builtins.filterSource ($f) $tmp/holds)" 2>&1)"
+has "a store in a folder that a filter keeps" "is inside it" "$(cd ../holds; timeout 20 $N eval --store ./dir/s --impure --expr "builtins.filterSource (path: type: true) $tmp/holds" 2>&1)"
 (cd ../lib && git commit -q --allow-empty -m 2)
 eq "update: not without being asked" "$rev" "$(q lib)"
 $N flake update lib 2>/dev/null; eq "update" "$(git -C ../lib rev-parse HEAD)" "$(q lib)"

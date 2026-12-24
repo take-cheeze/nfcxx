@@ -140,10 +140,14 @@ struct Config {
   bool offline = false, refresh = false, showTrace = false, pure = true, allowIfd = true, warnDirty = true, substitute = true;
   StrSet systemFeatures{"benchmark", "big-parallel", "nixos-test"};
   Strs extraPlatforms, sandboxPaths;
+  StrMap accessTokens;   // HOST[/OWNER[/REPO]] and the secret: never to be shown
+  Str netrcFile = "/etc/nix/netrc";
+  bool useRegistries = true;
   void set(Str key, const Str &val);
   void load();
 };
 extern Config conf;
+Strs curlLogin();   // curl's arguments for netrc-file
 
 // --- the host agent and the namespace ---
 // nfcnix forks before it enters its namespace. The parent stays outside and runs host programs (curl, git, tar, xz) there on

@@ -8,6 +8,7 @@ require_relative "nfcxx-nix-host"
 require_relative "nfcxx-nix-profile"
 require_relative "nfcxx-nix-develop"
 require_relative "nfcxx-nix-ref"
+require_relative "nfcxx-nix-registry"
 require_relative "nfcxx-nix-fetch"
 require_relative "nfcxx-nix-lock"
 
@@ -20,7 +21,11 @@ begin
     when "parseRef" then NixRef.parse(call["ref"], call["base"], call["search"])
     when "showRef" then NixRef.show(call["input"])
     when "resolveRef" then fetcher.resolve(call["input"])
-    when "fetch" then fetcher.fetch(call["input"], false, call["verify"] == true).to_h
+    when "fetch" then fetcher.fetch(call["input"], false, call["verify"] == true, true).to_h
+    when "early" then fetcher.early(call["inputs"])
+    when "clone" then fetcher.clone_flake(call["input"], call["dest"])
+    when "overrideFlake" then fetcher.registries.override(call["from"], call["to"])
+    when "registry" then fetcher.registries.command(call)
     when "lock" then NixLocker.new(host, fetcher, call["flags"]).lock(call["input"])
     when "profile" then NixProfile.new(host, call).run
     when "develop" then NixDevelop.new(host, call).shell

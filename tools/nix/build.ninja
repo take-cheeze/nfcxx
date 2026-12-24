@@ -30,10 +30,12 @@ build $builddir/builtins.o: cxx builtins.cpp
 build $builddir/toml.o: cxx toml.cpp
 build $builddir/fetch.o: cxx fetch.cpp
 build $builddir/flake.o: cxx flake.cpp
+build $builddir/download.o: cxx download.cpp
+build $builddir/registry.o: cxx registry.cpp
 build $builddir/build.o: cxx build.cpp || $zstd/zstd.h
 build $builddir/helper.o: cxx helper.cpp
 build $builddir/shell.o: cxx shell.cpp
 build $builddir/main.o: cxx main.cpp
 build $root/build/nfcnix: link $builddir/util.o $builddir/host.o $builddir/store.o $builddir/parser.o $builddir/eval.o $builddir/builtins.o $builddir/toml.o $
-  $builddir/fetch.o $builddir/flake.o $builddir/build.o $builddir/helper.o $builddir/shell.o $builddir/main.o $sqlite/libsqlite3.a $zstd/libzstd.a
+  $builddir/fetch.o $builddir/flake.o $builddir/download.o $builddir/registry.o $builddir/build.o $builddir/helper.o $builddir/shell.o $builddir/main.o $sqlite/libsqlite3.a $zstd/libzstd.a
 default $root/build/nfcnix

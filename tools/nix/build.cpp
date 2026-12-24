@@ -170,6 +170,10 @@ std::optional<NarInfo> parseNarInfo(const Str &text, const Str &path, const Str 
   return n;
 }
 
+static Strs withLogin(Strs curl) {
+  for (auto &x : curlLogin()) curl.push_back(x);
+  return curl;
+}
 // asks the caches about PATHS, many in one curl process
 void queryNarInfos(const StrSet &paths) {
   Strs todo;
@@ -195,8 +199,8 @@ void queryNarInfos(const StrSet &paths) {
     }
     RunOpts o;
     o.input = cfg;
-    auto r = hostTry({"curl", "--silent", "--location", "--fail", "--parallel", "--parallel-max", "64", "--retry", "3", "--connect-timeout", "20", "--user-agent", "nfcxx-nix",
-                      "--write-out", "%{http_code} %{exitcode} %{url}\\n", "--config", "-"}, o);
+    auto r = hostTry(withLogin({"curl", "--silent", "--location", "--fail", "--parallel", "--parallel-max", "64", "--retry", "3", "--connect-timeout", "20", "--user-agent",
+                                "nfcxx-nix", "--write-out", "%{http_code} %{exitcode} %{url}\\n", "--config", "-"}), o);
     Strs left;
     std::unordered_map<Str, Str> code;
     for (auto &l : splitStr(r.out, '\n')) {
@@ -239,8 +243,8 @@ void download(const NarInfo &n) {
   if (verbosity) logMsg("copying path '" + p + "' from '" + n.cache + "'...");
   for (int attempt = 1;; attempt++) try {
       TmpDir t;
-      HostPipe c({"curl", "--silent", "--show-error", "--fail", "--location", "--retry", "3", "--connect-timeout", "20", "--speed-limit", "1", "--speed-time", "60",
-                  "--user-agent", "nfcxx-nix", "--", url});
+      HostPipe c(withLogin({"curl", "--silent", "--show-error", "--fail", "--location", "--retry", "3", "--connect-timeout", "20", "--speed-limit", "1", "--speed-time", "60",
+                            "--user-agent", "nfcxx-nix", "--url", url}));
       FdReader raw(c.fd);
       std::unique_ptr<Reader> dec, inner;
       std::unique_ptr<HostPipe> prog;
@@ -628,7 +632,7 @@ void fetchurlBuiltin(const Derivation &d, const Str &out, const std::function<vo
   TmpDir t;
   log("downloading '" + url + "'...\n");
   Str f = t.path + "/f";
-  hostRun({"curl", "--silent", "--show-error", "--fail", "--location", "--retry", "4", "--connect-timeout", "20", "--user-agent", "nfcxx-nix", "--output", hostPath(f), "--", url});
+  hostRun(withLogin({"curl", "--silent", "--show-error", "--fail", "--location", "--retry", "4", "--connect-timeout", "20", "--user-agent", "nfcxx-nix", "--output", hostPath(f), "--url", url}));
   if (d.get("unpack") == "1") {
     int fd = open(f.c_str(), O_RDONLY | O_CLOEXEC);
     char m[6] = {};

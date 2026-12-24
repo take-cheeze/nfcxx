@@ -1,10 +1,11 @@
-# Fetches what flake references name (docs/notes/nix.md, "Flakes"): registries, forges, tarballs, Git repositories and paths. A
-# part of scripts/nfcxx-nix-helper.rb. nfcnix does the transfers, the unpacking, the hashing and the store, and runs Git outside
+# Fetches what flake references name (docs/notes/nix.md, "Flakes"): forges, tarballs, Git repositories and paths. A part of
+# scripts/nfcxx-nix-helper.rb. nfcnix does the transfers, the unpacking, the hashing and the store, and runs Git outside
 # the namespace (tools/nix/fetch.cpp has the requests).
 require "json"
 require_relative "nfcxx-nix-host"
 require_relative "nfcxx-nix-ref"
 require_relative "nfcxx-nix-git"
+require_relative "nfcxx-nix-registry"
 
 # a tree or file in the store; LOCKED: the attributes that name exactly this content; INFO: more for sourceInfo (dirtyRev)
 class NixFetched
@@ -20,33 +21,22 @@ class NixFetched
 end
 
 class NixFetcher
+  attr_reader :registries
+
   def initialize(host)
     @host = host
-    @registries = nil
+    @registries = NixRegistries.new(host, self)
   end
 
-  # --- registries ---
-
-  # INPUT with an indirect reference looked up
-  def resolve(input)
-    from = input
-    count = 0
-    while input["type"] == "indirect"
-      count += 1
-      raise NixError, "cycle detected in flake registry for '#{NixRef.show(from)}'" if count > 100
-      found = nil
-      registries.each { |registry| found ||= lookup(registry["flakes"] || [], input) }
-      raise NixError, "cannot find flake '#{NixRef.show(input)}' in the flake registries" unless found
-      input = found
-    end
-    input
-  end
+  # through the registries (scripts/nfcxx-nix-registry.rb); LIMITED: for a flake.nix
+  def resolve(input, limited = false) = @registries.resolve(input, limited)
 
   # --- one input ---
 
   # QUIET: no warning about uncommitted changes. VERIFY: a commit that has to be signed is looked at even when its tree is here.
-  def fetch(input, quiet = false, verify = false)
-    input = resolve(input)
+  # LIMITED: for resolve().
+  def fetch(input, quiet = false, verify = false, limited = false)
+    input = resolve(input, limited)
     wanted = input["narHash"]
     if wanted && !(verify && NixGit.verify?(input))   # the content is known: it may be here already
       path = @host.ask("sourceWithHash", { "narHash" => wanted })
@@ -69,6 +59,39 @@ class NixFetcher
     end
     fetched.locked["dir"] = input["dir"] if input["dir"] && !input["dir"].empty?
     fetched
+  end
+
+  # Starts the downloads that fetch() will do for INPUTS. What cannot be known yet is left to fetch(), which also has the errors.
+  def early(inputs)
+    downloads = inputs.map { |input| early_request(input) }.compact
+    @host.ask("early", { "downloads" => downloads }) if downloads.size > 1
+    nil
+  end
+
+  # the repository of a flake as a clone for work in it, or the files of what is no repository, in the folder DEST
+  def clone_flake(input, dest)
+    input = resolve(input)
+    if NixUtil.exists?(dest) && !(File.directory?(dest) && Dir.children(dest).empty?)
+      raise NixError, "destination path '#{dest}' already exists and is not an empty directory"
+    end
+    type = input["type"]
+    unless type == "git" || NixRef::FORGES.include?(type)
+      from = fetch(input).path
+      raise NixError, "'#{NixRef.show(input)}' is not a directory" unless File.directory?(from)
+      @host.ask("copyTree", { "from" => from, "to" => dest })
+      return nil
+    end
+    raise NixError, "cloning a specific revision is not implemented" if input["rev"]
+    url = input["url"]
+    if type == "git" then url = NixUtil.percent_decode(url.delete_prefix("file://")) if url.start_with?("file://")
+    else
+      url = "https://#{forge_host(input)}/#{NixRef.need(input, "owner")}/#{NixRef.need(input, "repo")}#{type == "sourcehut" ? "" : ".git"}"
+    end
+    argv = ["git", "clone"]
+    argv += ["--branch", input["ref"].delete_prefix("refs/heads/").delete_prefix("refs/tags/")] if input["ref"]
+    NixUtil.log("cloning '#{url}' into '#{dest}'...")
+    run(argv + ["--", url, dest])
+    nil
   end
 
   # runs a program outside of the namespace; its status, out and err. FILE takes the output in place of out; INPUT is the text,
@@ -131,78 +154,68 @@ class NixFetcher
 
   private
 
-  def lookup(entries, input)
-    entries.each do |entry|
-      from = entry["from"]
-      to = entry["to"]
-      next unless from && to && from["id"] == input["id"]
-      exact = from["ref"] || from["rev"]
-      next if exact && (from["ref"] != input["ref"] || from["rev"] != input["rev"])
-      result = to.dup
-      unless exact
-        if input["ref"]
-          result["ref"] = input["ref"]
-          result.delete("rev")
-        end
-        if input["rev"]
-          result["rev"] = input["rev"]
-          result.delete("ref") unless result["type"] == "git"
-        end
-      end
-      result["dir"] = input["dir"] if input["dir"]
-      return result
+  def early_request(input)
+    if NixRef::FORGES.include?(input["type"])
+      request = forge_request(input, input["rev"] || input["ref"] || "HEAD")
+      known = cached_tree("forge:" + request["url"], !input["rev"].nil?)
+    elsif input["type"] == "tarball" || input["type"] == "file"
+      request = { "url" => NixRef.need(input, "url") }
+      known = cached_tree("#{input["type"]}:#{input["url"]}", false)
     end
+    known ? nil : request
+  rescue NixError
     nil
-  end
-
-  def registries
-    return @registries if @registries
-    result = []
-    config = ENV["XDG_CONFIG_HOME"] || ""
-    config = "#{ENV["HOME"]}/.config" if config.empty?
-    ["#{config}/nix/registry.json", "/etc/nix/registry.json"].each do |file|
-      result << JSON.parse(File.read(file)) if NixUtil.exists?(file)
-    end
-    url = @host.ask("registry")
-    if url.start_with?("/") then result << JSON.parse(File.read(url))
-    elsif !url.empty?
-      result << remembered("registry:" + url) do
-        with_tmp do |tmp|
-          @host.ask("download", { "url" => url, "dest" => "#{tmp}/r" })
-          JSON.parse(File.read("#{tmp}/r"))
-        end
-      end
-    end
-    @registries = result
   end
 
   # --- the types ---
 
-  def forge_url(input, which)
+  HOSTS = { "github" => "github.com", "gitlab" => "gitlab.com", "sourcehut" => "git.sr.ht" }.freeze
+
+  def forge_host(input)
+    host = input["host"] || HOSTS[input["type"]]
+    raise NixError, "invalid host '#{host}' in '#{NixRef.show(input)}'" unless host.match?(/\A[A-Za-z0-9.-]+(?::[0-9]+)?\z/)
+    host
+  end
+
+  # the download of the archive of a branch or commit. Its type and scope find the access token, which only nfcnix sees.
+  def forge_request(input, which)
+    request = { "type" => input["type"], "scope" => "#{forge_host(input)}/#{NixRef.need(input, "owner")}/#{NixRef.need(input, "repo")}" }
+    request["url"] = forge_url(input, which, input["type"] == "github" && @host.ask("hasToken", request))
+    request
+  end
+
+  # TOKEN: from the API, which is what takes tokens
+  def forge_url(input, which, token)
+    host = forge_host(input)
     owner = NixRef.need(input, "owner")
     repo = NixRef.need(input, "repo")
     case input["type"]
     when "github"
+      if token
+        api = host == "github.com" ? "api.github.com" : "#{host}/api/v3"
+        return "https://#{api}/repos/#{owner}/#{repo}/tarball/#{NixUtil.percent_encode(which, "/")}"
+      end
       # codeload answers both what a branch points to and what it holds, without a rate limit
-      host = input["host"] || "github.com"
       return "https://codeload.github.com/#{owner}/#{repo}/tar.gz/#{NixUtil.percent_encode(which, "/")}" if host == "github.com"
       "https://#{host}/#{owner}/#{repo}/archive/#{NixUtil.percent_encode(which, "/")}.tar.gz"
     when "gitlab"
-      "https://#{input["host"] || "gitlab.com"}/api/v4/projects/#{NixUtil.percent_encode(owner)}%2F#{NixUtil.percent_encode(repo)}" \
+      "https://#{host}/api/v4/projects/#{NixUtil.percent_encode(owner)}%2F#{NixUtil.percent_encode(repo)}" \
         "/repository/archive.tar.gz?sha=#{NixUtil.percent_encode(which)}"
-    else "https://#{input["host"] || "git.sr.ht"}/#{owner}/#{repo}/archive/#{NixUtil.percent_encode(which, "/")}.tar.gz"
+    else "https://#{host}/#{owner}/#{repo}/archive/#{NixUtil.percent_encode(which, "/")}.tar.gz"
     end
   end
 
   def forge(input)
     rev = input["rev"]
-    url = forge_url(input, rev || input["ref"] || "HEAD")
+    request = forge_request(input, rev || input["ref"] || "HEAD")
+    url = request["url"]
     known = cached_tree("forge:" + url, !rev.nil?)
     return known if known
     NixUtil.log("fetching '#{NixRef.show(input)}'...")
     with_tmp do |tmp|
       archive = "#{tmp}/a.tar.gz"
-      @host.ask("download", { "url" => url, "dest" => archive })
+      request["dest"] = archive
+      @host.ask("download", request)
       commit = @host.ask("archiveCommit", { "file" => archive })
       rev ||= commit
       raise NixError, "cannot tell the commit of '#{NixRef.show(input)}' from its archive" unless NixRef.rev?(rev)
@@ -216,7 +229,7 @@ class NixFetcher
       locked["narHash"] = nar_hash(path)
       fetched = NixFetched.new(path, locked)
       remember_tree("forge:" + url, fetched)
-      remember_tree("forge:" + forge_url(input, rev), fetched) unless input["rev"]   # the commit itself is now known too
+      remember_tree("forge:" + forge_request(input, rev)["url"], fetched) unless input["rev"]   # the commit itself is now known too
       fetched
     end
   end

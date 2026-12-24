@@ -18,6 +18,9 @@ Fetched fetchedFrom(const Json &j);
 void registerFetchOps();
 void sourceInfo(const Fetched &f, AttrsBuilder &b, bool git = false);
 Str downloadFile(const Str &url, const Str &dest, Json *immutable = nullptr);   // returns the headers
+void registerDownloadOps();
+void earlyEnd();   // waits for downloads that were started early and not used, and deletes them
+void fetchEarly(const std::vector<Input> &in);   // starts what fetchInput() will need to download for these
 Str unpackArchive(const Str &file, const Str &dir, int64_t *lastModified);
 
 struct LockNode;
@@ -34,6 +37,7 @@ struct LockFlags {
   bool update = true, write = true, recreate = false, commit = false;
   std::set<Strs> updates;
   std::map<Strs, Str> overrides;
+  Str reference, output;   // lock files to use in place of the flake's, for reading and for writing
 };
 struct LockedFlake {
   Input original;
@@ -43,3 +47,10 @@ struct LockedFlake {
 };
 LockedFlake lockFlake(const Input &ref, const LockFlags &f);
 void callFlake(const LockedFlake &f, Value &out);
+
+// --- registries (registry.cpp, scripts/nfcxx-nix-registry.rb) ---
+// --override-flake FROM TO and, with FROM "", --inputs-from TO
+void registryFlags(const std::vector<std::pair<Str, Str>> &flags);
+void registryCommand(const Strs &args, const Str &file);   // nix registry ARGS...
+void flakeClone(const Str &ref, const Str &dest);
+void flakePrefetchInputs(const LockedFlake &f);

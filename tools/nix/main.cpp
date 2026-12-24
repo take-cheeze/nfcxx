@@ -31,7 +31,8 @@ const char *usage = R"(usage: nfcxx nix [OPTIONS] COMMAND ...
   profile remove|upgrade|list|history|rollback|wipe-history
   fmt [ARGS...]                     run the flake's formatter
   print-dev-env [REF#ATTR]          what develop would source (--json)
-  flake show|metadata|lock|update|check|init|new|archive|prefetch
+  flake show|metadata|lock|update|check|init|new|archive|prefetch|prefetch-inputs|clone
+  registry list|add|remove|pin|resolve
   nix-shell -p PKG... [--run CMD] [--pure]   a shell with packages of <nixpkgs>; also: nix-shell [FILE] [-A ATTR]
   derivation show, path-info, log, hash file|path|convert, store gc|add|prefetch-file
   enter [-- CMD...]                 a shell or command that sees the private store at /nix/store
@@ -56,6 +57,9 @@ struct Args {
   std::vector<std::pair<Str, Str>> redirects;   // installable, directory
   NixShell nixShell;
   LockFlags lock;
+  bool noWriteLock = false;
+  std::vector<std::pair<Str, Str>> registry;   // --override-flake FROM TO and, with FROM "", --inputs-from TO
+  Str registryFile, dest;
   std::vector<std::pair<Str, Str>> autoArgs;   // name, expression
 };
 Args A;
@@ -796,12 +800,15 @@ int flakeArchive() {
   return 0;
 }
 int cmdFlake() {
-  if (A.pos.empty()) throw Error("'nix flake' needs a subcommand: show, metadata, lock, update, check, init, new, archive or prefetch");
+  if (A.pos.empty()) throw Error("'nix flake' needs a subcommand: show, metadata, lock, update, check, init, new, archive, prefetch, prefetch-inputs or clone");
   Str s = A.pos[0];
   A.pos.erase(A.pos.begin());
   if (s == "show") return flakeShow();
   if (s == "metadata" || s == "info") return flakeMetadata();
+  if (s == "lock" || s == "update") A.lock.write = !A.noWriteLock;   // with --override-input too
   if (s == "lock") return lockArg(refArg()), 0;
+  if (s == "clone") return flakeClone(refArg(), A.dest), 0;
+  if (s == "prefetch-inputs") return flakePrefetchInputs(lockArg(refArg())), 0;
   if (s == "update") {
     if (A.pos.empty()) A.lock.recreate = true;
     for (auto &p : A.pos) {
@@ -1206,7 +1213,18 @@ void parseArgs(Strs in) {
     else if (a == "--no-substitute") conf.substitute = false;
     else if (a == "--substituters" || a == "--extra-substituters" || a == "--trusted-public-keys" || a == "--extra-trusted-public-keys") conf.set(a.substr(2), val(a));
     else if (a == "--no-update-lock-file") A.lock.update = false;
-    else if (a == "--no-write-lock-file") A.lock.write = false;
+    else if (a == "--no-write-lock-file") A.lock.write = false, A.noWriteLock = true;
+    else if (a == "--reference-lock-file") A.lock.reference = absPath(val(a));
+    else if (a == "--output-lock-file") A.lock.output = absPath(val(a));
+    else if (a == "--inputs-from") A.registry.push_back({"", val(a)});
+    else if (a == "--override-flake") {
+      Str from = val(a);
+      if (from.empty()) throw Error("'' is not a valid flake reference");
+      A.registry.push_back({from, val(a)});
+    } else if (a == "--no-registries" || a == "--no-use-registries") conf.useRegistries = false;
+    else if (a == "--access-tokens" || a == "--extra-access-tokens" || a == "--netrc-file") conf.set(a.substr(2), val(a));
+    else if (command == "registry" && a == "--registry") A.registryFile = val(a);
+    else if (command == "flake" && !A.pos.empty() && A.pos[0] == "clone" && (a == "--dest" || a == "-f")) A.dest = val(a);
     else if (a == "--recreate-lock-file") A.lock.recreate = true;
     else if (a == "--commit-lock-file") A.lock.commit = true;
     else if (a == "--update-input") A.lock.updates.insert(inputPath(val(a)));
@@ -1300,8 +1318,10 @@ int dispatch() {
                                              {"formatter", cmdFmt}, {"print-dev-env", cmdPrintDevEnv}, {"flake", cmdFlake}, {"derivation", cmdDerivation}, {"path-info", cmdPathInfo},
                                              {"log", cmdLog}, {"hash", cmdHash}, {"enter", cmdEnter}, {"profile", cmdProfile}};
   if (command == "store") return cmdStore(lock);
+  registryFlags(A.registry);
+  if (command == "registry") return registryCommand(A.pos, A.registryFile), 0;
   auto it = cmds.find(command);
-  static const StrSet known{"registry", "upgrade-nix", "daemon", "repl", "search", "copy", "why-depends", "bundle", "key", "nar", "realisation", "edit", "config", "doctor", "channel"};
+  static const StrSet known{"upgrade-nix", "daemon", "repl", "search", "copy", "why-depends", "bundle", "key", "nar", "realisation", "edit", "config", "doctor", "channel"};
   if (known.count(command)) throw Error("'nix " + command + "' is not implemented in nfcxx nix (docs/notes/nix.md)");
   if (it == cmds.end()) throw Error("'" + command + "' is not a recognised command. See 'nfcxx nix --help'");
   return it->second();

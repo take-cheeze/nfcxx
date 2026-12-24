@@ -612,9 +612,31 @@ Str Store::addText(const Str &name, const Str &text, const StrSet &refs) {
   registerPaths({i});
   return p;
 }
+// a folder with the store in it would be copied into itself without an end
+static bool sameFile(const Str &a, const Str &b) {
+  struct stat x, y;
+  return stat(a.c_str(), &x) == 0 && stat(b.c_str(), &y) == 0 && x.st_dev == y.st_dev && x.st_ino == y.st_ino;
+}
+[[noreturn]] static void storeInside(const Str &src) {
+  throw Error("cannot copy '" + src + "' to the store, because the store ('" + storeRoot + "') is inside it: use another folder for the store (--store, NFCXX_NIX_STORE)"
+              " or, for a flake, keep it in a Git repository that does not track the store");
+}
 Str Store::addPath(const Str &name, const Str &src, bool rec, const Str &algo, const PathFilter &filter) {
+  if (!filter) {
+    for (Str d = storeRoot + "/nix/store";; d = dirName(d)) {
+      if (sameFile(d, src)) storeInside(src);
+      if (d == "/") break;
+    }
+  } else {
+    auto keep = [&](const Str &p, const char *type) {
+      if (!filter(p, type)) return false;
+      if (!strcmp(type, "directory") && sameFile(p, storeDir)) storeInside(src);
+      return true;
+    };
+    return addPathOnce(name, src, rec, algo, keep);
+  }
   // another process may write in the folder, as "nix flake lock" does: tried again
-  for (int left = filter ? 0 : 4; left > 0; left--) try {
+  for (int left = 4; left > 0; left--) try {
       return addPathOnce(name, src, rec, algo, filter);
     } catch (Error &) {
       if (!exists(src)) throw;

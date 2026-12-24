@@ -3,34 +3,11 @@
 
 #include <algorithm>
 #include <ctime>
-#include <regex>
 
 #include "build.hpp"
 #include "flake.hpp"
 #include "helper.hpp"
 
-// --- downloads ---
-static Strs curlBase() {
-  return {"curl", "--silent", "--show-error", "--fail", "--location", "--retry", "4", "--retry-connrefused", "--connect-timeout", "20", "--speed-limit", "1",
-          "--speed-time", "120", "--proto", "=https,http,ftp,file", "--user-agent", "nfcxx-nix"};
-}
-Str downloadFile(const Str &url, const Str &dest, Json *immutable) {
-  if (conf.offline) throw Error("cannot download '" + url + "' with --offline");
-  Str hdr = dest + ".headers";
-  Strs c = curlBase();
-  for (auto &x : {Str("--output"), hostPath(dest), Str("--dump-header"), hostPath(hdr), Str("--"), url}) c.push_back(x);
-  auto r = hostTry(c);
-  if (r.status) throw Error("unable to download '" + url + "': " + trim(r.err));
-  Str h = exists(hdr) ? readFile(hdr) : "";
-  unlink(hdr.c_str());
-  if (immutable) {
-    std::smatch m;
-    static const std::regex re("link:\\s*<([^>]*)>;\\s*rel=\"immutable\"", std::regex::icase);
-    for (auto &l : splitStr(h, '\n'))
-      if (std::regex_search(l, m, re)) *immutable = Json(m[1].str());
-  }
-  return h;
-}
 static int64_t newest(const Str &p, bool dirs) {   // DIRS: count the directories' own times too, as Nix does for path inputs
   struct stat st;
   if (lstat(p.c_str(), &st) < 0) sysErr("getting status of '" + p + "'");
@@ -116,6 +93,13 @@ static std::optional<Str> sourceWithHash(const Str &narHash) {
   if (store.valid(p)) return p;
   return {};
 }
+void fetchEarly(const std::vector<Input> &in) {
+  Json q = Json::object();
+  q["inputs"] = Json::array();
+  for (auto &i : in)
+    if (Str h = i.strOr("narHash", ""); h.empty() || !sourceWithHash(h)) q["inputs"].push(i);
+  if (q.get("inputs")->a.size() > 1) helperCall("early", q);
+}
 // VERIFY: a commit that has to be signed is looked at even when its tree is here
 static bool wantsSignature(const Input &i) { return i.get("publicKey") || i.get("publicKeys") || i.get("verifyCommit"); }
 Fetched fetchInput(const Input &in, bool verify) {
@@ -134,7 +118,12 @@ Fetched fetchInput(const Input &in, bool verify) {
 void registerFetchOps() {
   static std::map<Str, std::unique_ptr<TmpDir>> tmps;
   auto &o = helperOps;
-  o["registry"] = [](const Json &) { return Json(conf.flakeRegistry); };
+  registerDownloadOps();
+  o["registry"] = [](const Json &) {
+    Json r = Json::object();
+    r["url"] = conf.flakeRegistry, r["use"] = Json(conf.useRegistries);
+    return r;
+  };
   o["warnDirty"] = [](const Json &) { return Json(conf.warnDirty); };
   o["sourceWithHash"] = [](const Json &q) {
     auto p = sourceWithHash(q.str("narHash"));
@@ -154,28 +143,6 @@ void registerFetchOps() {
     return Json(p);
   };
   o["removeTmp"] = [](const Json &q) { return tmps.erase(q.str("path")), Json(); };
-  o["download"] = [](const Json &q) {
-    Json immutable;
-    downloadFile(q.str("url"), q.str("dest"), &immutable);
-    return immutable;
-  };
-  o["request"] = [](const Json &q) {   // a download with more to say: null, or what went wrong
-    if (conf.offline) return Json("not possible with --offline");
-    const Str &dest = q.str("dest");
-    Str headers;
-    for (auto &h : q.get("headers")->a) headers += h.s + "\n";
-    TmpDir t;   // the headers can have secrets, which others could see among the arguments
-    writeFile(t.path + "/headers", headers);
-    Strs c = curlBase();
-    for (auto &x : {Str("--output"), hostPath(dest), Str("--header"), "@" + hostPath(t.path + "/headers")}) c.push_back(x);
-    if (auto *body = q.get("post"); body && body->kind == Json::String) {
-      writeFile(t.path + "/body", body->s);
-      c.push_back("--data-binary"), c.push_back("@" + hostPath(t.path + "/body"));
-    }
-    c.push_back("--"), c.push_back(q.str("url"));
-    auto r = hostTry(c);
-    return r.status ? Json(trim(r.err)) : Json();
-  };
   o["archiveCommit"] = [](const Json &q) { return Json(archiveCommit(q.str("file"))); };
   o["unpack"] = [](const Json &q) {
     int64_t lm = 0;
@@ -193,6 +160,10 @@ void registerFetchOps() {
       if (!exists(to + "/" + n)) copyTree(from + "/" + n, to + "/" + n);
     }
     return Json();
+  };
+  o["copyTree"] = [](const Json &q) {   // to a new folder or an empty one
+    rmdir(q.str("to").c_str());
+    return copyTree(q.str("from"), q.str("to")), Json();
   };
   o["run"] = [](const Json &q) {   // outside of the namespace
     Strs argv;

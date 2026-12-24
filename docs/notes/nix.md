@@ -12,7 +12,8 @@ nfcxx nix develop            # the devShell of the flake here; -c CMD runs a com
 nfcxx nix develop --build    # a phase of its build; also: --unpack --configure --check --install --installcheck --phase NAME
 nfcxx nix-shell -p dosfstools mtools --run "mkfs.vfat --help"
 nfcxx nix build .#pkg        # ./result
-nfcxx nix flake lock         # also: show metadata update check init new archive prefetch
+nfcxx nix flake lock         # also: show metadata update check init new archive prefetch prefetch-inputs clone
+nfcxx nix registry add n ~/x # also: list remove pin resolve
 nfcxx nix enter -- ./result/bin/prog
 ```
 
@@ -51,9 +52,10 @@ A link named `nix` or `nix-shell` to `build/nfcnix` works as the command itself.
 - **A host that has a `/nix/store`** keeps it: programs started by `run`, `shell`, `develop` and `enter` see both.
 - **Evaluator** (`parser.cpp`, `eval.cpp`, `builtins.cpp`): lazy, 16-byte values, variables resolved when parsed, memory never
   freed (one process, one evaluation).
-- **Flakes** (`scripts/nfcxx-nix-{ref,fetch,git,lock}.rb`, `fetch.cpp`, `flake.cpp`): `github:`, `gitlab:`, `sourcehut:`, `git+...`,
+- **Flakes** (`scripts/nfcxx-nix-{ref,registry,fetch,git,lock}.rb`, `fetch.cpp`, `flake.cpp`): `github:`, `gitlab:`, `sourcehut:`, `git+...`,
   `path:`, `tarball+`, `file+`, `http(s)` and registry names; `follows`, relative path inputs, overrides, lock file version 7. A
-  GitHub branch is resolved by the commit id in its archive, not by the API: no rate limit, no token.
+  GitHub branch is resolved by the commit id in its archive, not by the API: no rate limit, no token. The archives of one flake's inputs
+  are downloaded at the same time (`download.cpp`, at most `max-substitution-jobs`) and handled in the order of their names.
 - **Building** (`build.cpp`): narinfos are asked for in one parallel curl per level of the graph; signatures are checked against
   `trusted-public-keys`. A build runs in namespaces of its own (user, mount, PID, IPC, UTS, network) as uid 1000 with its input
   closure read-only and nothing else of the host; a fixed-output derivation keeps the network. Every build is sandboxed:
@@ -91,6 +93,31 @@ the reference (`git+https://...?submodules=1&lfs=1`):
 
 Files are always those of the commit, without line-end conversion or filters.
 
+## Registries
+
+`scripts/nfcxx-nix-registry.rb`. A name such as `nixpkgs` is looked up in what `--override-flake FROM TO` and `--inputs-from FLAKE` (its locked
+inputs, by their names) say, then in `~/.config/nix/registry.json`, `/etc/nix/registry.json` and the global registry (`flake-registry`), again
+until nothing matches. As in Nix, names in a `flake.nix` do not see the user's and the system's file. `--no-use-registries` (or
+`use-registries = false`) makes every name an error, also those of the two flags.
+
+`registry add`, `remove` and `pin` change the user's file, or `--registry FILE`. They refuse a file that they cannot read, where stock Nix
+replaces it. `pin` keeps the `dir` of the reference that it pins to, which stock Nix loses when that is not the first argument.
+
+`--reference-lock-file FILE` is read, and `--output-lock-file FILE` written, in place of the flake's `flake.lock`.
+
+## Private inputs
+
+- `access-tokens` and `extra-access-tokens`, in `nix.conf` (best in a file of mode 600 that it has an `!include` for), `NIX_CONFIG` or on the
+  command line: `HOST[/OWNER[/REPO]]=TOKEN ...`, where the longest match counts. For `github:` (the archive then comes from the API),
+  `gitlab:` (`OAuth2:TOKEN` or `PAT:TOKEN`) and `sourcehut:`.
+- `netrc-file` (`/etc/nix/netrc`): names and passwords of hosts for all downloads of nfcnix, binary caches too. curl reads it.
+- Git inputs use Git's credentials, and so does `flake clone`.
+
+A token stays in nfcnix (`download.cpp`), which writes it to curl's standard input: it is in no argument, message, lock file, cache or store
+path, and the Ruby part only learns that there is one. It is sent to the server that it is for, and after a redirect only when scheme, host and port are the
+same; a redirect to something other than https is an error. Stock Nix sends a `PAT` on to the server of the redirect. The entries of the netrc file are
+curl's business: it matches host names, whatever the port.
+
 ## Several processes, and stock Nix on the same store
 
 Any number of `nfcxx nix` processes can use one store. Within one, `max-jobs` (`-j`; up to 4 by default) derivations are built and
@@ -114,7 +141,9 @@ The database is Nix's (schema 10), and so are the locks, so stock Nix and its da
 `tests/nix/run.sh` compares with recorded store paths, and with the `nix` on the PATH when there is one: derivation paths of nixpkgs
 packages, byte-equal lock files, `flake show --json`, `derivation show`, and `nix store verify` of the store it wrote.
 `locks.sh` goes through changes of inputs, overrides and updates; `locks.expected` is what stock Nix made of them.
-`git.sh` does the same for the options of Git inputs, with a web server of its own (`lfs-server.rb`).
+`git.sh` does the same for the options of Git inputs, with a web server of its own (`lfs-server.rb`), and `registry.sh` for registries, `--inputs-from`,
+other lock files and `flake clone`. `tokens.sh` shows which secret two servers of its own (`token-server.rb`, TLS) get to see, and looks for
+secrets in curl's arguments, the messages, the lock file and the store.
 `NIX_SRC=<checkout of NixOS/nix>` runs Nix's language tests. GNU hello rebuilt here equals Hydra's copy bit for bit.
 
 ## Limitations
@@ -126,10 +155,12 @@ packages, byte-equal lock files, `flake show --json`, `derivation show`, and `ni
 - **User namespaces must be allowed.** Ubuntu 23.10 and later restrict them
   (`kernel.apparmor_restrict_unprivileged_userns`), as do some containers' seccomp profiles; root with `CAP_SYS_ADMIN` needs
   none. Inside, `sudo` and other setuid programs do not work, and files of other users appear as nobody's.
-- **Not implemented** (each is an error): `repl`, `registry`, `search`, `copy`, `why-depends`, `bundle`, the daemon and its
-  protocol, remote builders, the old commands (`nix-build`, `nix-env`, `nix-store`), `nix-shell` as the interpreter of a script (`#! nix-shell -i bash`)
-  or with a URL; content-addressed and impure derivations, dynamic derivations, `builtins.fetchMercurial`, `fetchClosure`; dates in TOML; caches other than http(s) and file (`s3://`, `ssh://`); access
-  tokens for private `github:` repositories (use `git+ssh://` or `git+https://`, which use Git's credentials).
+- **Not implemented** (each is an error): `repl`, `search`, `copy`, `why-depends`, `bundle`, the daemon and its protocol, remote builders,
+  the old commands (`nix-build`, `nix-env`, `nix-store`), `nix-shell` as the interpreter of a script (`#! nix-shell -i bash`) or with a URL;
+  content-addressed and impure derivations, dynamic derivations, `builtins.fetchMercurial`, `fetchClosure`; dates in TOML; caches other than
+  http(s) and file (`s3://`, `ssh://`); `flake clone` of a specific commit (stock Nix has none either).
+- A folder that has the store in it cannot be copied to the store: a `path:` flake with `--store ./s` is refused. A Git repository that does not
+  track the store can be a flake.
 - macOS (no namespaces). aarch64 Linux is meant to work and has not been run.
 - `flake = false` added to an input that is locked already takes effect at the next lock; stock Nix waits for an update of that input.
 - A local Git repository without uncommitted changes gives the files of its commit, the same as from a server. Stock Nix takes the work tree:

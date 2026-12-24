@@ -643,6 +643,16 @@ void Config::set(Str k, const Str &v) {
   else if (k == "sandbox-paths") list(sandboxPaths);
   else if (k == "system") system = v;
   else if (k == "flake-registry") flakeRegistry = v;
+  else if (k == "use-registries") useRegistries = flag();
+  else if (k == "netrc-file") {
+    if (!v.empty() && v[0] != '/') throw Error("setting 'netrc-file' needs an absolute path, not '" + v + "'");
+    netrcFile = v;
+  } else if (k == "access-tokens") {
+    if (!extra) accessTokens.clear();
+    for (auto &w : words(v))
+      if (size_t e = w.find('='); e != Str::npos && e && e + 1 < w.size()) accessTokens[w.substr(0, e)] = w.substr(e + 1);
+      else warnMsg("ignoring an entry of 'access-tokens' that is not HOST=TOKEN");   // it may be a token: not shown
+  }
   else if (k == "max-jobs") maxJobs = num();
   else if (k == "cores") cores = num();
   else if (k == "max-substitution-jobs") downloads = std::max(1, num());
@@ -689,6 +699,11 @@ void Config::load() {
   parse(getEnv("NIX_CONFIG"), "", 0);
   // "auto" and unset both mean a few parallel builds; each may use all cores (NIX_BUILD_CORES)
   if (maxJobs <= 0) maxJobs = (int)std::min(4u, std::max(1u, std::thread::hardware_concurrency()));
+}
+
+Strs curlLogin() {
+  if (conf.netrcFile.empty() || access(conf.netrcFile.c_str(), R_OK) != 0) return {};
+  return {"--netrc-optional", "--netrc-file", conf.netrcFile};
 }
 
 void parallelFor(size_t n, int threads, const std::function<void(size_t)> &f) {

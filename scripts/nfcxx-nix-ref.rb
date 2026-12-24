@@ -72,8 +72,9 @@ module NixRef
   end
 
   # The attributes of REF. A relative path is one from BASE ("" when there can be none). SEARCH: a path is one that the user
-  # gave: the flake is there or in a directory above, and in a Git repository it is the repository's.
-  def parse(ref, base, search)
+  # gave: the flake is there or in a directory above, and in a Git repository it is the repository's. FLAKE: false for an input
+  # that is none: then a plain URL is one of a file, unless it ends as an archive's does.
+  def parse(ref, base, search, flake = true)
     at = ref.index("?")
     unless at
       input = id_attrs(ref)
@@ -93,7 +94,7 @@ module NixRef
     return forge(ref, scheme, rest, values) if FORGES.include?(scheme)
     return git(ref, scheme == "git" ? body : body[4..], values, base) if scheme == "git" || scheme.start_with?("git+")
     if scheme.start_with?("tarball+") || scheme.start_with?("file+") || %w[http https file].include?(scheme)
-      return download(ref, scheme, body, values)
+      return download(ref, scheme, body, values, flake)
     end
     if scheme == "path"
       path = NixUtil.percent_decode(rest.start_with?("//") ? rest[2..] : rest)
@@ -142,11 +143,11 @@ module NixRef
     add_query({ "type" => "git", "url" => url }, known, COMMON + GIT, ref)
   end
 
-  def download(ref, scheme, body, values)
+  def download(ref, scheme, body, values, flake)
     tarball = scheme.start_with?("tarball+")
     file = scheme.start_with?("file+")
     url = tarball || file ? body[(body.index("+") + 1)..] : body
-    type = tarball || (!file && archive?(url)) ? "tarball" : "file"
+    type = tarball || (!file && (flake || archive?(url))) ? "tarball" : "file"
     known = {}
     rest = []
     values.keys.sort.each do |key|
@@ -221,10 +222,10 @@ module NixRef
       url = input["url"] || ""
       text = url
       text = "git+" + url if type == "git" && !url.start_with?("git:")
-      text = "tarball+" + url if type == "tarball" && !archive?(url)
       git_values(input, values) if type == "git"
     end
     values["dir"] = input["dir"] if input["dir"]
+    %w[rev revCount lastModified].each { |key| values[key] = input[key].to_s if input[key] } if type == "path"
     values["narHash"] = input["narHash"] if input["narHash"] && type != "git" && type != "indirect"
     values.keys.sort.each do |key|
       text += "#{text.include?("?") ? "&" : "?"}#{key}=#{NixUtil.percent_encode(values[key], "/:")}"

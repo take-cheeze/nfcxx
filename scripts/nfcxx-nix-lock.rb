@@ -139,7 +139,7 @@ end
 
 class NixLocker
   # FLAGS: update, write, recreate, commit; updates, the paths of inputs to update; overrides, [path, reference] pairs, whose
-  # relative paths are from base
+  # relative paths are from base; reference and output, lock files to read and write in place of the flake's, or ""
   def initialize(host, fetcher, flags)
     @host = host
     @fetcher = fetcher
@@ -153,12 +153,14 @@ class NixLocker
 
   # the flake that INPUT names, its inputs locked, and its lock file written when that is asked for
   def lock(input)
+    raise NixError, "'--commit-lock-file' and '--output-lock-file' are incompatible" if @flags["commit"] && !@flags["output"].empty?
     source = @fetcher.fetch(input)
     dir = input["dir"] || ""
     dir = source.locked["dir"] || "" if dir.empty?
     flake = @host.ask("readFlake", { "original" => input, "path" => source.path, "dir" => dir, "root" => true })
     source = with_self(source, input, flake["self"])
-    file = "#{source.path}/#{dir.empty? ? "" : dir + "/"}flake.lock"
+    file = @flags["reference"]
+    file = "#{source.path}/#{dir.empty? ? "" : dir + "/"}flake.lock" if file.empty?
     old = NixUtil.exists?(file) ? NixLockFile.parse(File.read(file)) : NixLockNode.new
     root = NixLockNode.new
     # updating everything forgets this lock file, but not those of the inputs
@@ -168,23 +170,26 @@ class NixLocker
       NixUtil.warning("input '#{path[0...-1].join("/")}' has an override for a non-existent input '#{path[-1]}'")
     end
     after = NixLockFile.to_h(root)
-    if NixLockFile.to_h(old) != after
-      unless @flags["update"]
-        raise NixError, "flake '#{NixRef.show(input)}' requires lock file changes but they're not allowed due to '--no-update-lock-file'"
-      end
-      source = with_self(@fetcher.fetch(input, true), input, flake["self"]) if write(input, dir, after, NixLockFile.difference(old, root))   # it now has the new lock file
+    changed = NixLockFile.to_h(old) != after
+    if changed && !@flags["update"]
+      raise NixError, "flake '#{NixRef.show(input)}' requires lock file changes but they're not allowed due to '--no-update-lock-file'"
+    end
+    if !@flags["output"].empty? && @flags["write"] then NixUtil.write_whole(@flags["output"], NixUtil.pretty(after) + "\n")
+    elsif changed && write(input, dir, after, NixLockFile.difference(old, root))
+      source = with_self(@fetcher.fetch(input, true), input, flake["self"])   # it now has the new lock file
     end
     { "source" => source.to_h, "dir" => dir, "description" => flake["description"], "lock" => after }
   end
 
   private
 
-  # SOURCE again with what the flake says about its own fetching (inputs.self), which wins over what the reference INPUT says
-  def with_self(source, input, own)
+  # SOURCE again with what the flake says about its own fetching (inputs.self), which wins over what the reference INPUT says.
+  # LIMITED: for the fetcher.
+  def with_self(source, input, own, limited = false)
     return source if own.empty? || source.locked["type"] != "git"
     NixGit.check_options(own)
     changed = own.keys.any? { |key| (source.locked[key] == true) != own[key] }
-    again = source.locked["rev"] ? source.locked.dup : @fetcher.resolve(input).dup   # without a commit it is the work tree
+    again = source.locked["rev"] ? source.locked.dup : @fetcher.resolve(input, limited).dup   # without a commit it is the work tree
     again.delete("narHash")
     own.each { |key, value| again[key] = value }
     return @fetcher.fetch(again, true) if changed
@@ -211,14 +216,7 @@ class NixLocker
     end
     file = NixUtil.canon_path("#{base}/#{dir}/flake.lock")
     had = NixUtil.exists?(file)
-    text = NixUtil.pretty(lock) + "\n"
-    if File.symlink?(file) then File.write(file, text)
-    else   # whole at any time for the processes that read it
-      tmp = "#{File.dirname(file)}/.flake.lock.#{Process.pid}"
-      File.write(tmp, text)
-      File.chmod(File.stat(file).mode & 0o777, tmp) if File.file?(file)
-      File.rename(tmp, file)
-    end
+    NixUtil.write_whole(file, NixUtil.pretty(lock) + "\n")
     NixUtil.warning("#{had ? "updating" : "creating"} lock file '#{file}':\n#{difference.strip}")
     if at["type"] == "git"   # an untracked file would not be part of the flake
       name = dir.empty? ? "flake.lock" : "#{dir}/flake.lock"
@@ -235,7 +233,7 @@ class NixLocker
   def inputs_of(data, prefix)
     result = {}
     data.each do |name, input|
-      ref = input["url"] ? NixRef.parse(input["url"], "/", false) : input["ref"]
+      ref = input["url"] ? NixRef.parse(input["url"], "/", false, input["flake"] != false) : input["ref"]
       follows = input["follows"] && prefix + input["follows"].split("/").reject(&:empty?)
       result[name] = NixFlakeInput.new(ref, input["flake"], follows, inputs_of(input["inputs"], prefix))
     end
@@ -263,6 +261,7 @@ class NixLocker
   # from, or nil; its "follows" are from OLD_PREFIX. TRUST: INPUTS are OLD's own, so what is below them is as it was too.
   def compute(inputs, node, prefix, old, old_prefix, source, dir, trust)
     inputs.keys.sort.each { |name| add_overrides(inputs[name], prefix + [name]) }
+    wants = {}
     inputs.keys.sort.each do |name|
       input = inputs[name]
       path = prefix + [name]
@@ -274,7 +273,7 @@ class NixLocker
         ref = over.ref
         follows = over.follows
       end
-      if @cli.key?(path)
+      if follows && @cli.key?(path)
         ref = @cli[path]
         follows = nil
       end
@@ -288,9 +287,14 @@ class NixLocker
       child.flake = wanted.flake
       child.original = wanted.ref
       # an override is written in the root flake in practice: its relative path is from there
-      child.parent = over ? [] : prefix if relative?(wanted.ref)
+      child.parent = over ? [] : prefix if relative?(ref_of(wanted, path))
+      wants[name] = wanted
+    end
+    fetch_early(wants, node, prefix, old)
+    wants.each do |name, wanted|
+      path = prefix + [name]
       begin
-        lock_one(name, wanted, child, path, old, old_prefix, source, dir, trust)
+        lock_one(name, wanted, node.inputs[name], path, old, old_prefix, source, dir, trust)
       rescue NixError => e
         e.trace << "while updating the flake input '#{path.join("/")}'"
         raise e
@@ -298,18 +302,42 @@ class NixLocker
     end
   end
 
+  # what to fetch for INPUT: the lock file still says what the flake.nix has when the command line overrides it
+  def ref_of(input, path) = @cli[path] || input.ref
+
   def relative?(ref) = ref["type"] == "path" && !(ref["path"] || "").start_with?("/")
 
   def sub_dir(dir, path) = NixUtil.canon_path("/#{dir}/#{path}")[1..]
 
-  def lock_one(name, input, child, path, old, old_prefix, source, dir, trust)
-    was = nil
-    if old && !@updates.include?(path)
-      was = old.inputs[name]
-      was = nil if was.is_a?(Array)
+  # the lock of the input NAME at PATH that stays as it is, or nil
+  def kept_lock(name, input, child, path, old)
+    return nil if old.nil? || @updates.include?(path) || @cli.key?(path)
+    was = old.inputs[name]
+    return nil if was.nil? || was.is_a?(Array)
+    was.original == input.ref && was.flake == input.flake && was.parent == child.parent ? was : nil
+  end
+
+  # starts the downloads of the inputs of one flake that are to be locked anew, so that they run at the same time
+  def fetch_early(inputs, node, prefix, old)
+    return unless @flags["update"]
+    refs = []
+    inputs.each do |name, input|
+      path = prefix + [name]
+      next if relative?(ref_of(input, path)) || kept_lock(name, input, node.inputs[name], path, old)
+      begin
+        refs << @fetcher.resolve(ref_of(input, path), !@cli.key?(path))
+      rescue NixError
+        next   # said when it is its turn
+      end
     end
-    relative = relative?(input.ref)
-    if was && was.original == input.ref && was.flake == input.flake && was.parent == child.parent
+    @fetcher.early(refs) if refs.size > 1
+  end
+
+  def lock_one(name, input, child, path, old, old_prefix, source, dir, trust)
+    was = kept_lock(name, input, child, path, old)
+    ref = ref_of(input, path)
+    relative = relative?(ref)
+    if was
       child.locked = was.locked
       # its own inputs are as the lock file says, unless one below is to be updated or was a "follows" that is gone
       kept = kept_inputs(input, path, was, old_prefix, trust)
@@ -321,13 +349,14 @@ class NixLocker
     unless @flags["update"]
       raise NixError, "cannot update unlocked flake input '#{path.join("/")}' because --no-update-lock-file was given"
     end
-    from = relative ? source : @fetcher.fetch(input.ref)
-    child.locked = relative ? input.ref : from.locked
+    limited = !@cli.key?(path)   # what the command line names may be in the user's registry
+    from = relative ? source : @fetcher.fetch(ref, false, false, limited)
+    child.locked = relative ? ref : from.locked
     return unless input.flake
-    at = relative ? sub_dir(dir, input.ref["path"] || "") : from.locked["dir"] || ""
-    inputs, own = read_flake(input.ref, from, at, path)
+    at = relative ? sub_dir(dir, ref["path"] || "") : from.locked["dir"] || ""
+    inputs, own = read_flake(ref, from, at, path)
     unless relative || own.empty?
-      from = with_self(from, input.ref, own)
+      from = with_self(from, ref, own, limited)
       child.locked = from.locked
     end
     # its own lock file says what it was made with
