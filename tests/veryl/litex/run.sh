@@ -6,8 +6,8 @@
 #   TTY=/dev/ttyUSB1 tests/veryl/litex/run.sh     on a Tang Nano 20K: builds LiteX's SoC for it (VexRiscv, SDRAM), loads it into
 #                                                 SRAM with $LOADER and runs firmware.cpp on its CPU. The flash is not written
 # The SoC takes about 8 minutes to place and route; SOC=DIR keeps it there and uses it if it is already built. SEED=N is
-# nextpnr's. COPIES=dma is for copies over the bus there; sdram, a port to the SDRAM, is the default. PADS=1 puts the SDRAM's
-# registers into the pads and needs a GOWIN_PACK that can do that (docs/notes/veryl-fpga.md).
+# nextpnr's. CLOCK=N is the SoC's clock on the board in MHz, 48 or with CONV 63. COPIES=dma is for copies over the bus there;
+# sdram, a port to the SDRAM, is the default. PADS=1 puts the SDRAM's registers into the pads and needs a GOWIN_PACK that can do that (docs/notes/veryl-fpga.md).
 # MNIST=DIR with the data set, with CPU=1 or TTY=: the digit classifier of tests/veryl/onnx/mnist_model.py instead of those
 # kernels, with 8 products a cycle (LANES=4: 4), on the first IMAGES (1000 simulated, 100 on the board) of the test set. Needs
 # an $ONNX_PYTHON (default $PYTHON) with onnx, onnxruntime and numpy.
@@ -49,6 +49,7 @@ if [ -n "${MNIST:-}" ]; then
 fi
 if [ -n "${CNN:-}" ]; then CONV=${CONV:-4}; fi
 if [ -n "${CONV:-}" ]; then
+  export CLOCK=${CLOCK:-63}
   # What 1024 rows of the memories hold. With 4 the chip's 46 block RAMs are all in use, with less for the output and the SoC.
   outs=8192
   if [ "$CONV" = 4 ]; then outs=4096; export SRAM=0x1000; fi
@@ -62,7 +63,8 @@ if [ -n "${CONV:-}" ]; then
   "$tmp/answers" >"$tmp/answers.bin"
   kernels=("@$tmp/conv.veryl")
   if [ -z "$tty" ]; then parts=6; fi # most of the simulated time is the CPU's, to make the data
-  run_firmware="#define FIRST 0
+  run_firmware="${tty:+#define STRESS}
+#define FIRST 0
 #define ANSWERS \"$tmp/answers.bin\"
 $(for size in "${sizes[@]}"; do echo "#define ${size/=/ }"; done)
 #include \"$here/layers.cpp\""
