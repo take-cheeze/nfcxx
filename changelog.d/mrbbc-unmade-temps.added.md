@@ -1,0 +1,1 @@
+- mrbbc's rules for temporaries that are not made (literal arrays, characters, ranges and Strings that only the next operator reads) share one check of the site and one closed-world check of the operator (`temp_read` and `core_op`; docs/notes/mrbbc-pathb.md). The generated code is unchanged.

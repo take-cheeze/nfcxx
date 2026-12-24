@@ -16,7 +16,7 @@
 # The emitter covers the subset of the Path B IR the mrbbc lowering produces (it is not a general Path B back end): data
 # items that are char arrays, zeroed static globals (the inline-cache cells), static tables of data items' addresses, functions of scalar and pointer parameters, slots, and the statements let, set, store, eval,
 # if/then/else, label, goto and return over the operations offset (by a constant or an integer register), load, call, const, and, or, eq, ne, lt.s, le.s, lt.u,
-# le.u, wadd, wsub, wmul, wshl, cadd, csub, cmul, cdiv, crem and cshr, and on doubles fadd, fsub, fmul, fdiv, lt.f, le.f
+# le.u, wadd, wsub, wmul, wshl, cadd, csub, cmul, cdiv, crem and cshr, iconv of an unsigned char to a wider type, and on doubles fadd, fsub, fmul, fdiv, lt.f, le.f
 # and i2f (from an integer). Anything else is refused, never guessed.
 #
 # The data model. The C keeps the IR's types: int is int, long is C long, long_long is long long, a pointer is void *.
@@ -839,9 +839,16 @@ class CEmit
           end
           out << "  if ((unsigned int)p0 < #{fns.length}u) {"
           out << "    if (tbl[p0]) { tbl[p0](#{fn_args}); return; }"
-          out << "    switch (p0) {"
-          others.each { |k, c| out << "    case #{k}: #{call(c)}; return;" }
-          out << "    }"
+          # A number in range with no function is one of others: the call most of them make needs no cases of its own.
+          calls = others.transform_values { |c| call(c) }
+          usual = calls.values.tally.max_by(&:last).first
+          rare = calls.reject { |_, text| text == usual }
+          unless rare.empty?
+            out << "    switch (p0) {"
+            rare.each { |k, text| out << "    case #{k}: #{text}; return;" }
+            out << "    }"
+          end
+          out << "    #{usual}; return;"
           out << "  }"
         end
         out << "  mrbbc_native_user_call_kw(p0, p1, p2, p3, p4, p5);"
@@ -1062,6 +1069,12 @@ class CEmit
       xt = reg?(x) ? reg_type(x) : (x.is_a?(Array) && x[0] == "const" ? x[1] : nil)
       raise Refused, "i2f of #{text_of(x)}" unless %w[int long long_long].include?(xt)
       "((double)#{operand(x, xt)})"
+    when "iconv" # a byte widened (its value is kept): no other conversion
+      xt = reg?(e[2]) ? reg_type(e[2]) : nil
+      unless e[1] == t && %w[int long long_long].include?(t) && xt == "unsigned_char"
+        raise Refused, "iconv of #{text_of(e[2])} into #{text_of(t)}"
+      end
+      "((#{scalar(t)[0]})#{operand(e[2], xt)})"
     when "and", "or", "xor"
       ot = e[1]
       raise Refused, "#{e[0]} of #{text_of(ot)} into #{text_of(t)}" unless ot == t && t != "bool"
