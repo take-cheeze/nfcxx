@@ -1174,7 +1174,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         std::string done;
         if (ary_index_plain(sh, "[]")) {
           done = done_label(c);
-          emit_ary_get(c, c.reg(x[0]), c.reg(zero_idx ? x[1] : x[0]), zero_idx ? std::string() : c.reg(x[0] + 1), 0, done,
+          emit_ary_get(c, sh, c.reg(x[0]), c.reg(zero_idx ? x[1] : x[0]), zero_idx ? std::string() : c.reg(x[0] + 1), 0, done,
                        fgive ? &give : nullptr, sh.fitems);
         }
         if (site.op != ChrSite::kNone) {
@@ -1207,7 +1207,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         }
         if (ary_index_plain(sh, "[]=")) {
           if (done.empty()) done = done_label(c);
-          emit_ary_set(c, c.reg(x[0]), c.reg(x[0] + 1), c.reg(x[0] + 2), done);
+          emit_ary_set(c, sh, c.reg(x[0]), c.reg(x[0] + 1), c.reg(x[0] + 2), done);
         }
         c.line("(eval (call void &\"mrbbc_setidx\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " " + c.reg(x[0] + 2) +
                "))");
@@ -2739,6 +2739,14 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           } else {
             lower_send(c, sh, in, name, x[0], n, k, self_blk);
           }
+          break;
+        }
+        // a module's self call of a builtin's name that the program defines too, where self may be a core value: self's lookup
+        // (a private method included), then the core method
+        if (sh.defined.count(name) != 0 && mruby_builtin_name(name) && !kernel_method_name(name) && !object_method(name) && n != 15 &&
+            kind != Kind::Main && kind != Kind::Class && core_mixin_scope(sh, irep)) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          lower_send(c, sh, in, name, x[0], n, k, self_blk, SendMode::kSelf);
           break;
         }
         // new(...) of self, a name the program does not define: Class#new of self (a class method's `new(list, repeat: true)`)

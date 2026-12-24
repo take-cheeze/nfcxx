@@ -4175,6 +4175,12 @@ of `RPG2k#initialize`. A constant of a `class << x` body is `Outer::<<::NAME` an
 `--static-const-report` counts the reads by outcome and lists the
 names that stay lookups. Not valid where a read before an `include` or a definition in a method must raise.
 
+### `remove_const` of a class
+
+The class stays in the registry with `MClass.gone` set, which every lookup by name skips; the classes nested in it become entries
+of its constants, and assigning it to its old name brings it back. A lexical scope is a name (`"Outer::Item"`), so once a new class
+has the name, the old class's methods read a constant from the new class first and from the old one when the new has none.
+
 CORE_CONSTS (on with closed constants, `--no-core-consts` turns it off): the classes and modules of the core layer
 (`Array`, `String`, `Hash`, `Integer`, `Float`, `Symbol`, `Object`, `Kernel`, `Comparable`, `StandardError` and the like)
 exist before the program's first instruction and stay the objects they are, so a read of one is the same global read once
