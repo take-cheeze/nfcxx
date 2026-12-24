@@ -398,6 +398,13 @@ class BorrowLayouts
     found.select { |at, _| at % 8 == 0 && at + 8 <= desc[:size] }
   end
 
+  # Whether a value of the struct type TY has a field of type T at byte OFF, at any depth.
+  def typed_at?(ty, off, t)
+    field_type(ty, [])[:objects].any? do |o, k|
+      @raw[k] && @raw[k].drop(4).any? { |field| o + number(field[2]) == off && field[3] == t }
+    end
+  end
+
   # The pointee type of the pointer member at byte OFF of a value of TY that a loaded source may name, or nil.
   def pointer_type(ty, off)
     loaded_pointers(ty)[off]
@@ -731,11 +738,13 @@ class BorrowCallEffects
     # KIND) is a range of argument K; (owned K KIND) is memory argument K owns (see below), and its KIND may be addr, a
     # loan that grants no access; (loaded K OFF) is the object that the pointer stored at byte OFF of argument K points
     # into (the element an iterator holds a pointer to). A loaded source takes no loan: the pointer keeps its own.
-    # (loaded K OFF exact): the pointer itself, not moved within its object (a single object's pointer).
+    # (loaded K OFF exact): the pointer itself, not moved within its object (a single object's pointer), and (loaded K OFF exact+D):
+    # one to its byte D, a field of the object.
     loaded_source = lambda do |form|
+      exact = form[-1].start_with?('exact') ? (form[-1] == 'exact' ? true : layouts.number(form[-1][6..-1])) : nil
       # (loaded K OFF INNER): the pointer at INNER of the object that one refers to (Rust's `q.w.r`), which the summary holds.
-      inner = form.length > 3 && form[3] != 'exact' ? layouts.number(form[3]) : nil
-      raise bad, 'loaded source form' unless form.length == (inner ? 4 : 3) || (form.length == (inner ? 5 : 4) && form[-1] == 'exact')
+      inner = form.length > 3 && !form[3].start_with?('exact') ? layouts.number(form[3]) : nil
+      raise bad, 'loaded source form' unless form.length == (inner ? 4 : 3) || (form.length == (inner ? 5 : 4) && exact)
       index = layouts.number(form[1])
       offset = layouts.number(form[2])
       source = args[index]
@@ -743,13 +752,13 @@ class BorrowCallEffects
              (layouts.field_type(source[1], [])[:pointers].include?(offset) || layouts.pointer_type(source[1], offset))
         raise refused, 'loaded sources require a pointer held by a read, write or advance argument'
       end
-      {arg: index, offset: offset, width: 0, loaded: true, exact: form[-1] == 'exact', inner: inner}
+      {arg: index, offset: offset, width: 0, loaded: true, exact: exact, inner: inner}
     end
     if alias_result
       alias_result = alias_forms.map do |form|
         owned = form.is_a?(Array) && form[0] == 'owned'
         if form.is_a?(Array) && form[0] == 'loaded' && [3, 4, 5].include?(form.length) && result.is_a?(Array) && result[0] == 'ptr' && result.length == 2
-          raise refused, 'a loaded result has no other source' unless alias_forms.length == 1
+          raise refused, 'a loaded result has no other source' unless alias_forms.length == 1 || @rust
           next loaded_source.call(form)
         end
         # (owned K KIND (index N)) and (owned K KIND (elem N)): the element of memory argument K owns that the value
@@ -2014,7 +2023,7 @@ class LocalLifetime
   attr_reader :touched
   # The held regions (see contract_regions) that the body reaches, and those it writes: summary inference keeps
   # only those, with the modes they need.
-  attr_reader :held_used, :held_written, :into_mismatch, :span_hint, :rebound, :into_used
+  attr_reader :loaded_at, :held_used, :held_written, :into_mismatch, :span_hint, :rebound, :into_used
 
   def initialize(f, infer_loan_ends = false, semantic_layouts = nil, call_effects = nil, abi_sizes = {})
     @infer_loan_ends = infer_loan_ends
@@ -2708,6 +2717,13 @@ class LocalLifetime
     return false if name == 'null'
     if at.nil?
       return storage(p) == name unless exact
+      if @deep_borrows
+        at_byte = address(p) if storage(p) == name && !ranged?(p)
+        ((@loaded_at ||= {})[name] ||= {})[at_byte ? at_byte[1] : nil] = true
+        return false if @moved_loaded && @moved_loaded[name]
+      end
+      # To a field of the object: through the pointer, or a reborrow made of it.
+      return !at_byte.nil? && at_byte[1] == exact && !at_byte[2].nil? && (at_byte[2] == name || @ancestors[at_byte[2]].include?(name)) if exact.is_a?(Integer)
       # The stored pointer itself, or a reborrow of the whole of what it points to from its start.
       return true if p == 'loan:' + name
       child = p.start_with?('loan:') ? p[5..-1] : nil
@@ -2744,7 +2760,9 @@ class LocalLifetime
       refs.each do |p|
         next @ret_external = true if p == 'external'
         @ret_source = true
-        diagnostic('contract-return-mismatch', regions[0]) unless into_value?(p, name, nil, sources[0][:exact])
+        returned_member(p) if @deep_borrows && @report
+        next if into_value?(p, name, nil, sources[0][:exact])
+        diagnostic('contract-return-mismatch', regions[0])
       end
       return
     end
@@ -2752,6 +2770,13 @@ class LocalLifetime
       next if base_origin(p).start_with?('expired:') || base_origin(p).start_with?('ended:')
       next @ret_external = true if p == 'external'
       @ret_source = true
+      if @deep_borrows
+        # A Rust function's result may be what one of several members held (`if c { a.0 } else { a.1 }`), or a place.
+        returned_member(p) if @report
+        next if sources.each_with_index.any? do |a, j|
+          a[:loaded] && into_value?(p, regions[j] + '@' + a[:offset].to_s + (a[:inner] ? '@' + a[:inner].to_s : ''), nil, a[:exact])
+        end
+      end
       if (owner = owned_loan(base_origin(p)))
         # Memory owned by an argument: it matches an owned source of that argument.
         root = @loans[owner][0]
@@ -2796,10 +2821,22 @@ class LocalLifetime
         @returned_sources << [i, off] if i && !@returned_sources.include?([i, off])
       end
       exact = sources.each_with_index.any? do |a, j|
-        !a[:owned] && root == regions[j] && off == a[:offset] && own &&
+        !a[:owned] && !a[:loaded] && root == regions[j] && off == a[:offset] && own &&
           (a[:kind] == 'shared' || ([own] + @ancestors[own]).all? { |id| @loans[id][1] != 'shared' })
       end
       diagnostic('contract-return-mismatch', regions.include?(root) ? root : regions[0]) unless exact
+    end
+  end
+
+  # Notes the argument members that held the returned pointer P on entry, which summary inference collects.
+  def returned_member(p)
+    named = @held_regions.map { |(r, at), name| [@params.index { |q| (@regions[q[0]] || {name: @byval[q[0]]})[:name] == r }, at, name] }
+    (@summary[:alias] || []).each do |a|
+      reg = @params[a[:arg]][0]
+      named << [a[:arg], a[:offset], (@regions[reg] || {name: @byval[reg]})[:name] + '@' + a[:offset].to_s] if a[:loaded] && !a[:inner]
+    end
+    named.each do |i, at, name|
+      @returned_sources << [i, ['loaded', at]] if i && at.is_a?(Integer) && !@returned_sources.include?([i, ['loaded', at]]) && into_value?(p, name, nil)
     end
   end
 
@@ -3304,6 +3341,8 @@ class LocalLifetime
       note_span_hint(base)
       raise
     end
+    # (A Rust pointer that a callee stored or gave back is moved by 0: the pointer it was.)
+    return base if @deep_borrows && old + offset == 0 && base.start_with?('loan:')
     pair = [base, old + offset]
     unless @view_ids.key?(pair)
       @view_ids[pair] = 'view:' + @views.length.to_s
@@ -6152,7 +6191,9 @@ class LocalLifetime
     # region: the object a parameter's member refers to) may write what another such argument reaches, when the caller
     # passes both the same memory; the caller's check names places only, so it cannot see two external pointers alias.
     # The closure's own body is checked against the summary, which the caller must satisfy: refuse here.
+    # (Two references of a Rust function's parameters are never of one place that either may write: its callers are checked.)
     summary[:held].each_with_index do |h, j|
+      next if @deep_borrows && ext_held.empty?
       next unless h[:mode] == 'write' && summary[:args][h[:arg]][0] == 'byval'
       hr = held_resolved[j]
       next unless hr[2].any? { |pl| region?(pl[1]) } || ext_held.any? { |mode, owner| mode == 'write' && owner == h[:arg] }
@@ -6519,7 +6560,10 @@ class LocalLifetime
       root, at = src[1], src[2] + off
       next ['external'] if external_field?(root, at)
       held_values(root, at, state, raw) || owned_field(root) || ['unknown']
-    end.map { |p| exact || p == INIT_POINTER ? p : moved(p) }.uniq.sort
+    end.map do |p|
+      next project(p, exact) if exact.is_a?(Integer) && p != 'unknown' && p != INIT_POINTER
+      exact || p == INIT_POINTER ? p : moved(p)
+    end.uniq.sort
   end
 
   # The owner place and loan of the pointer a by-value iterator argument holds: exactly one owned pointer that nothing moved (a pointer moved by
@@ -6641,7 +6685,10 @@ class LocalLifetime
     return p if p == 'unknown' || p == INIT_POINTER
     # A loaded region's loan (contract_regions): nothing accesses the object, and only which object it is is checked,
     # so the pointer stays as it is.
-    return p if @loaded_regions.key?(storage(p).to_s)
+    if @loaded_regions.key?(storage(p).to_s)
+      (@moved_loaded ||= {})[storage(p).to_s] = true if @deep_borrows # (it is not the pointer itself: see into_value?)
+      return p
+    end
     ranged(p)
   end
 
@@ -7937,7 +7984,7 @@ class SummaryInference
     @last_refusal = nil
     form = search_plain(f)
     return form if form
-    return nil unless @last_refusal && (@last_refusal.include?('provenance') || (@no_external && @last_refusal.include?('a by-value argument holds')))
+    return nil unless @last_refusal && (@last_refusal.include?('provenance') || (@no_external && ['a by-value argument holds', 'outside its storage range'].any? { |t| @last_refusal.include?(t) }))
     members = []
     f[3].drop(1).each_with_index do |p, i|
       ty = p[3]
@@ -7991,7 +8038,10 @@ class SummaryInference
       next if j == k || kind == 'sret'
       member_offsets(ty).each { |off| out << [k, o, j, ['loaded', j.to_s, off.to_s]] } if d || kind == 'byval'
       next unless d && desc && desc[:size] > 0 && d[:size] >= desc[:size]
-      0.step(d[:size] - desc[:size], desc[:align]) do |off|
+      at = 0.step(d[:size] - desc[:size], desc[:align]).to_a
+      # (Of a type as small as a str's byte, the fields only: a String's bytes.)
+      at = at.select { |off| @layouts.typed_at?(ty, off, pointee) } if @no_external && at.length > RESULT_CANDIDATES / 2 && bh(ty) == 'struct'
+      at.each do |off|
         out << [k, o, j, ['from-arg', j.to_s, off.to_s, kind == 'readonly' ? 'shared' : 'exclusive']]
       end
     end
@@ -8163,11 +8213,20 @@ class SummaryInference
           tries = if kind == 'sret'
                     # A result that holds references: into an argument, or to what an argument's reference refers to.
                     reached = pointers.sort.flat_map { |o, pointee| result_sources(slots, k, o, pointee) }
-                    [binds, binds + nulls, reached, reached + nulls]
+                    # (What the arguments refer to first: the places of a type as small as a str's byte are too many.)
+                    held = @no_external ? reached.select { |c| c[3][0] == 'loaded' } : []
+                    [binds, binds + nulls, held, held + nulls, reached, reached + nulls]
                   else
                     # A member set on every path, or on some, or to null (Option::take).
                     maybe = pointers.keys.sort.map { |o| [k, o, nil, ['intact']] }
-                    [binds, binds.empty? ? [] : binds + maybe, binds + nulls, binds + maybe + nulls, moved, moved.empty? ? [] : moved + maybe]
+                    # Or to what a member of another argument refers to (a `Vec<&T>` that takes the items of an iterator).
+                    held = (@no_external ? pointers.sort : []).flat_map do |o, pointee|
+                      result_sources(slots, k, o, pointee).select do |c|
+                        ty = slots[c[2]][1]
+                        c[3][0] == 'loaded' && same_type?(unconst_type(@layouts.plain_pointer_type(ty, c[3][2].to_i)[0]), unconst_type(pointee))
+                      end
+                    end
+                    [binds, binds.empty? ? [] : binds + maybe, binds + nulls, binds + maybe + nulls, moved, moved.empty? ? [] : moved + maybe, held, held.empty? ? [] : held + maybe]
                   end
           tries.uniq.each do |items|
             next if items.empty? || items.length > RESULT_CANDIDATES
@@ -8226,21 +8285,39 @@ class SummaryInference
   # it loaded, not one it moved, so a caller keeps that pointer as it is (it need not point into an array). Checked
   # again with every loaded source exact; else the summary stays as it was.
   def exact_loaded(f, name, form)
-    exact = lambda { |src| bh(src) == 'loaded' && src[-1] != 'exact' ? src + ['exact'] : src }
+    exact = lambda { |src| bh(src) == 'loaded' && !src[-1].start_with?('exact') ? src + ['exact'] : src }
     returns = form[2].each_with_index.map do |g, i|
       next g if i < 2 || !g.is_a?(Array)
       bh(g) == 'into' ? g[0..-2] + [exact.call(g[-1])] : exact.call(g)
     end
     return form if returns == form[2]
-    candidate = form.dup
-    candidate[2] = returns
-    begin
-      verified = LocalLifetime.new(f, @infer_loan_ends, @layouts, @effects.with(name, candidate), @abi_sizes)
-      verified.run
-    rescue BorrowRefused, BadIR
-      return form
+    verified = nil
+    2.times do
+      candidate = form.dup
+      candidate[2] = returns
+      begin
+        verified = LocalLifetime.new(f, @infer_loan_ends, @layouts, @effects.with(name, candidate), @abi_sizes)
+        verified.run
+      rescue BorrowRefused, BadIR
+        return form
+      end
+      return candidate if verified?(verified)
+      return form unless verified.loaded_at
+      # A Rust function that gives a field of the object (`&p.name`): each source at the one byte it was seen at.
+      moved = false
+      returns = returns.map do |g|
+        src = bh(g) == 'into' ? g[-1] : g
+        next g unless bh(src) == 'loaded' && src[-1] == 'exact'
+        at = (verified.loaded_at['*' + f[3].drop(1)[src[1].to_i][1] + src[2..-2].map { |o| '@' + o }.join] || {}).keys
+        next g if at == [0] || at.empty?
+        return form if at.length > 1 || at[0].nil?
+        moved = true
+        exact_at = src[0..-2] + ["exact+#{at[0]}"]
+        bh(g) == 'into' ? g[0..-2] + [exact_at] : exact_at
+      end
+      return form unless moved
     end
-    verified?(verified) ? candidate : form
+    form
   end
 
   # A Rust function's `(infer-intact)` fact asks which plain pointer members of its write arguments the body leaves as they
@@ -8527,7 +8604,7 @@ class SummaryInference
                    when 'intact' then next true
                    when 'null' then ['null', nil]
                    when 'from-arg' then ['*' + slots[j][0], src[2].to_i]
-                   else ['*' + slots[j][0] + '@' + src[2].to_s + (src.length > 3 && src[3] != 'exact' ? '@' + src[3].to_s : ''), nil]
+                   else ['*' + slots[j][0] + '@' + src[2].to_s + (src.length > 3 && !src[3].start_with?('exact') ? '@' + src[3].to_s : ''), nil]
                    end
           checker.into_used.include?(into_place(slots, k, o) + source)
         end
@@ -8567,8 +8644,9 @@ class SummaryInference
         next if body_error?(checker, e) # no mode's doing (there is another error: see verified?)
         reg = place && place.start_with?('*%') ? register_name(place[1..-1]) : nil
         i = reg ? slots.index { |slot| slot[0] == reg } : nil
-        # A callee reaches a member that this candidate says nothing of: search_members tries it with the member.
-        @last_refusal = 'provenance of a held member' if kind == 'held-member' && @no_external
+        # A callee reaches a member that this candidate says nothing of, or the body stores a pointer into the object that a
+        # member refers to (a closure's captured `&mut Vec<&T>`): search_members tries it with the member.
+        @last_refusal = 'provenance of a held member' if @no_external && (kind == 'held-member' || (kind == 'contract-escape' && place.to_s.include?('@')))
         return nil unless i
         blamed << i unless blamed.include?(i)
         external << i if kind == 'external-argument'

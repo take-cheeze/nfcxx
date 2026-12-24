@@ -248,11 +248,33 @@ through: a raw pointer in a type that is no known owner, a `dyn`, a function poi
   function reads external memory, which the checker allows as it allows a load through an external
   pointer (pathb-borrowck.md, "Closed call-effect contracts").
 
-Refused, for lack of a model or a summary: closures given to a library function (`map`, `filter`, `sort_by`), `collect`, `str::split`,
+Refused, for lack of a model or a summary: the iterators and closures that "Closures" below lists as refused,
 `Rc` and `Arc` of anything that holds references, the maps and sets of references, indexing a `Box<[T]>` directly (`b[0]`),
 a slice made from an array of references (its pointer would be the first element's only), and `Cell::set` of a reference.
 A program function given a `&Vec<&T>` can read its length without using the references in it, so a dangling element
 is found only by the caller's own uses of the Vec.
+
+### Closures
+
+A summary cannot say what `for_each(f)` does: it calls the program's code, with what the iterator yields and what the closure
+captured. So `scripts/monomir-iter.rb` writes a small MIR body for each such library function that the program calls, and the
+checker checks it like a program function, with the closure's own inferred summary at its call. The body does what
+the function may do, any number of times: a loop takes some item (`nfcxx::item`, a trusted summary: the item holds what the
+iterator holds), and calls the closure on it. An unknown bool (`nfcxx::any`) decides whether it goes on. For a chain of adaptors, each has a
+function that gives one item, which asks the one inside it.
+
+- **Covered**: `map`, `filter`, `filter_map`, `enumerate`, `zip`, `chain`, `rev`, `take`, `skip`, `take_while`, `skip_while`, `map_while`,
+  `inspect`, `step_by`, `cloned` and `copied`, over the iterators of slices, Vecs, ranges and strs; `next`, `find`, `find_map`, `nth`, `last`,
+  `min`, `max` and their `_by` and `_by_key` forms, `for_each`, `any`, `all`, `position`, `count`, `sum`, `product`, `fold`; `collect` and `extend` into a Vec, and
+  `collect` into what holds no reference (a String); `sort_by`, `sort_by_key`, `binary_search_by`, `retain`. `Option`'s and `Result`'s closure
+  methods (`map`, `and_then`, `unwrap_or_else`) are safe code, so their own bodies are checked.
+- **Captures** are the fields of the closure, and the closure is a field of the adaptor, so what it borrows stays borrowed while the adaptor
+  is used. What the closure stores through a captured `&mut` (`v.iter().for_each(|x| out.push(x))`) is in its summary, as a pointer that the item held.
+- **`str::split`** and its variants, `lines`, `split_whitespace`, `split_once` and `split_at` give pieces that borrow the str. The iterator also keeps a
+  `&str` pattern.
+- **Refused**: `flat_map`, `flatten`, `peekable`, `by_ref`, `windows`, `chunks`, `partition`, `collect` into an Option, a Result, a map with references or a type of the
+  program, `cloned` of a program type that holds references, a closure that stores into a `Cell` or a `RefCell` of references, one that writes an element of a
+  captured array or Vec, and one whose summary inference finds no form for.
 
 ### Moving values: `mem::swap`, `mem::replace`, `mem::take` and `Option`
 
@@ -302,7 +324,7 @@ mrustc also rejects some programs itself, and the driver reports those as errors
 ## Results
 
 `tests/mrustc-borrow/cases` has one program per rule, each with rustc 1.99's verdict. The suite
-checks this pipeline's verdict, and compares rustc's when one is installed. All 273 cases agree with rustc.
+checks this pipeline's verdict, and compares rustc's when one is installed. All 310 cases agree with rustc.
 
 | Verdict | Cases |
 | --- | --- |
@@ -333,6 +355,9 @@ Standard library calls outside the tables above are refused for lack of summarie
 One known difference: rustc takes the drop of an enum as a use of the references in every variant, whichever it holds. The
 checker follows the variant, so it accepts a write to what a variant that cannot be there would have borrowed.
 
+Another: an argument that only the signature lets a result borrow from (the body never returns it) stays borrowed for a returned reference,
+but not always for a reference in a returned `Option`, when it points inside what it borrows (an element of a slice).
+
 The time grows faster than the size of a function: its state has an entry for every byte of every local. A `main` of a few dozen
 statements that build containers takes a second or so, and one of several hundred can take minutes.
 
@@ -357,7 +382,7 @@ As of October 2026:
 
 ## Next steps
 
-- Closures given to library functions (`map`, `sort_by`) and `collect`: the callee calls program code with what it holds.
+- The iterators that make iterators (`flat_map`, `peekable`), and `collect` into an Option, a Result or a map.
 - `Rc` and `Arc`: clones share one value, which the element model cannot say of a value that can be written through them.
 - Several variants with references: a record for each, chosen by the tag.
 - The checker's speed on large functions: states that share the bytes of the locals that did not change.

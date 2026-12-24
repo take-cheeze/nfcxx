@@ -165,7 +165,7 @@ module NfcxxMrbbc
   # (which tests/mrb-mrbbc checks for single-file scripts listed on worlds-mrbbc.list).
   OPT_IN_SCRIPT_LIST = [
     Helper.new(name: "monomir-to-pathb", var: "NFCXX_MONOMIR_TO_PATHB_BACKEND",
-               build: %w[scripts/monomir-no-cache.rb scripts/monomir-std.rb scripts/monomir-scalarize.rb
+               build: %w[scripts/monomir-no-cache.rb scripts/monomir-std.rb scripts/monomir-iter.rb scripts/monomir-scalarize.rb
                          scripts/monomir-loops.rb scripts/monomir-inline.rb scripts/monomir-drops.rb
                          scripts/monomir-alloc.rb scripts/monomir-offset.rb scripts/monomir-vector.rb
                          scripts/monomir-copies.rb scripts/monomir-loads.rb scripts/monomir-bytes.rb
