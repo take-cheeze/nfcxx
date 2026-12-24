@@ -636,8 +636,11 @@ class Plan
         raise NfcxxExit.new("nfcxx: #{a} is not supported (only -fsanitize=undefined and its checks, docs/notes/ubsan.md)", 2)
       elsif a.start_with?("-fsanitize=")
         # the checks are joined as the bash joins them and checked after the loop (sanitize_checks)
-        value = a.delete_prefix("-fsanitize=")
-        @sanitize = @sanitize.empty? ? value : "#{@sanitize},#{value}"
+        # address among the checks (-fsanitize=address,undefined) is AddressSanitizer beside the others
+        names = a.delete_prefix("-fsanitize=").split(",", -1)
+        @asan = true if names.delete("address")
+        value = names.join(",")
+        @sanitize = @sanitize.empty? ? value : "#{@sanitize},#{value}" unless value.empty?
       elsif a.start_with?("-fno-sanitize-")
         unported(a)
       elsif a == "-fno-safe-pointers" then nil

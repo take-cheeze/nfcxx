@@ -446,8 +446,11 @@ class Plan
         @sanitize = ""
       elsif x.start_with?("-fsanitize=")
         # the bash joins the values in order (sanitize=${sanitize:+$sanitize,}VALUE) and checks each name after the loop
-        value = x.delete_prefix("-fsanitize=")
-        @sanitize = @sanitize.to_s.empty? ? value : "#{@sanitize},#{value}"
+        # address among the checks (-fsanitize=address,undefined) is AddressSanitizer beside the others
+        names = x.delete_prefix("-fsanitize=").split(",", -1)
+        @asan = true if names.delete("address")
+        value = names.join(",")
+        @sanitize = @sanitize.to_s.empty? ? value : "#{@sanitize},#{value}" unless value.empty?
       elsif x.start_with?("-fsanitize-")
         refuse("nfcxx: #{x} is not supported (only -fsanitize=address; docs/notes/asan.md)")
       elsif x.start_with?("-fno-sanitize=")

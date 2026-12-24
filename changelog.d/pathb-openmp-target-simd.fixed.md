@@ -1,0 +1,1 @@
+- OpenMP on Path B: `firstprivate` on `target simd` is no longer refused.

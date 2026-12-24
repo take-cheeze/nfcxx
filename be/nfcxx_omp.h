@@ -4895,7 +4895,8 @@ static void ir_omp_target_do(ir_omp_dir *o, const char *rest, a_statement_ptr s,
   ir_omp_level++;
   ir_omp_in_teams = 0;
   ir_omp_push(&ctx, 0);
-  ir_omp_data(o, rest == NULL ? "|private|firstprivate|" : "|", inner);
+  ir_omp_data(o, rest == NULL ? "|private|firstprivate|" : strcmp(rest, "simd") == 0 ? "|firstprivate|" : "|", inner);
+  if (rest != NULL && strcmp(rest, "simd") == 0) drop = ir_fmt("%sfirstprivate|", drop);      /* simd has no such clause */
   if (rest != NULL && strstr(rest, "teams") == NULL) drop = ir_fmt("%sthread_limit|", drop);
   if (rest != NULL && strstr(rest, "parallel") == NULL && strstr(rest, "simd") == NULL) drop = ir_fmt("%sif|", drop);
   ir_omp_inside_of(o, rest, drop, s, p, n);
