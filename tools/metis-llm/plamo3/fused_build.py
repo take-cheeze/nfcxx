@@ -77,10 +77,10 @@ def main():
     ap.add_argument("--groups", type=int, default=2, help="sequence groups, each its own residual stream")
     ap.add_argument("--layers", type=int, default=0, help="build only this many layers (a test)")
     ap.add_argument("--chunks", type=int, help="the MLP kernel's I chunks (`swiglu_kernel.source`; default: "
-                    "1 up to 64 rows, else 4: L1 room)")
+                    "1 up to 64 rows, 4 up to 128, else 10: L1 room)")
     a = ap.parse_args()
     if a.chunks is None:
-        a.chunks = 1 if a.rows <= 64 else 4
+        a.chunks = 1 if a.rows <= 64 else 4 if a.rows <= 128 else 10
     M, C = a.rows, a.cores
     P = a.packed
     ld = lambda n: np.load(os.path.join(P, n + ".npy"))  # noqa: E731
