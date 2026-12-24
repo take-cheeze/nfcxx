@@ -107,6 +107,8 @@ eccp:
   -fkeep-static-functions
   --c_to_obj_option
   -fgnu89-inline
+  --c_to_obj_option
+  -fno-omit-frame-pointer
   <WORK>/run/2/a.cpp
   <WORK>/stub/lib/libC.a
   -o

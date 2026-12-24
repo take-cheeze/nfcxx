@@ -1,9 +1,6 @@
 # Trains a small convolutional classifier of handwritten digits, makes it int8 and writes it for tests/veryl/litex/cnn.cpp.
 #   cnn_model.py DATADIR OUTDIR
-# DATADIR has the four files of MNIST, gzipped. Written are model.onnx (QLinearConv), cnn.npz (what pack writes the files of
-# the module from, below), inputs.bin (the 10000 test images), expected.bin (the 10 outputs for each) and labels.bin.
-#   cnn_model.py pack KERNELS MODELDIR OUTDIR
-# writes weights.bin, operands.bin and cnn.h from MODELDIR/cnn.npz for a module that computes KERNELS kernels at a time.
+# DATADIR has the four files of MNIST, gzipped. Written are model.onnx (QLinearConv), inputs.bin (the 10000 test images), expected.bin (the 10 outputs for each) and labels.bin.
 import gzip
 import sys
 
@@ -12,38 +9,6 @@ import numpy as np
 #          kernels, kernel, stride, padding before and after
 LAYERS = [(16, 3, 2, (1, 1)), (32, 3, 2, (1, 1)), (32, 3, 2, (1, 1)), (10, 4, 1, (0, 0))]  # 28 -> 14 -> 7 -> 4 -> 1
 
-
-def pack(kernels, model, out):
-    model = np.load(f"{model}/cnn.npz")
-    weights, operands, text = b"", b"", ""
-    size, channels = 28, 1
-    for i, (k, kernel, stride, pad) in enumerate(LAYERS):
-        w, atoms = model[f"w{i}"], (channels + 7) // 8  # [rows][columns][channels][kernels]
-        rounded = (k + kernels - 1) // kernels * kernels
-        whole = np.zeros((kernel, kernel, atoms * 8, rounded), np.int8)
-        whole[:, :, :channels, :k] = w
-        text += (f"    {{{{{size}, {size}, {channels}, {k}, {kernel}, {kernel}, {stride}, {stride}, {pad[0]}, {pad[1]}, {pad[0]}, {pad[1]}, "
-                 f"{model[f'zero{i}']}, 0, {model[f'bias_shift{i}']}, {model[f'shift{i}']}, {'true' if i < len(LAYERS) - 1 else 'false'}}}, "
-                 f"{len(weights)}, {len(operands)}}},\n")
-        for group in range(0, rounded, 8):
-            part = whole[:, :, :, group:group + 8].reshape(kernel, kernel, atoms, 8, -1)
-            weights += part.transpose(2, 0, 1, 4, 3).tobytes()
-        operand = np.zeros((rounded, 2), np.int16)
-        operand[:k, 0], operand[:k, 1] = model[f"bias{i}"], model[f"multiplier{i}"]
-        operands += operand.tobytes()
-        size, channels = (size + sum(pad) - kernel) // stride + 1, k
-    for name, data in (("weights", weights), ("operands", operands)):
-        with open(f"{out}/{name}.bin", "wb") as f:
-            f.write(data)
-    with open(f"{out}/cnn.h", "w") as f:
-        f.write("// by cnn_model.py: each layer, and where its weights and operands begin in the files, in bytes\n"
-                f"static const struct {{ Layer l; int weight, operand; }} net[] = {{\n{text}}};\n"
-                f"#define WEIGHT_BYTES {len(weights)}\n#define OPERAND_BYTES {len(operands)}\n")
-
-
-if sys.argv[1] == "pack":
-    pack(int(sys.argv[2]), *sys.argv[3:])
-    sys.exit()
 
 import onnx
 import onnxruntime
@@ -128,7 +93,7 @@ for epoch in range(EPOCHS):
 xs = (tests.astype(np.int16) - 128).astype(np.int8)
 floating = forward(tests.astype(np.float32) / 255)
 sample = forward(images[:5000].astype(np.float32) / 255)
-model, inits, nodes = {}, [], []
+inits, nodes = [], []
 scale, zero, value, channels = 1 / 255, -128, "x", 1
 reference = xs
 for i, layer in enumerate(LAYERS):
@@ -143,8 +108,6 @@ for i, layer in enumerate(LAYERS):
     bias = params[2 * i + 1] / (scale * w_scale) - zero * q.astype(np.int64).sum(0)
     bias_shift = max(0, int(np.ceil(np.log2(np.abs(bias).max() / 32767))))
     bias = np.round(bias / 2**bias_shift).astype(np.int64)
-    model |= {f"w{i}": q.reshape(kernel, kernel, channels, k), f"bias{i}": bias, f"multiplier{i}": multiplier,
-              f"bias_shift{i}": bias_shift, f"shift{i}": shift, f"zero{i}": zero}
 
     # What the module has to answer.
     win = windows(reference, layer, zero)[1]
@@ -164,7 +127,6 @@ for i, layer in enumerate(LAYERS):
         nodes.append(helper.make_node("Relu", [value], [f"r{i}"]))
         value = f"r{i}"
     scale, zero, channels = out_scale, 0, k
-np.savez(f"{out}/cnn.npz", **model)
 graph = helper.make_graph(nodes, "cnn", [helper.make_tensor_value_info("x", TensorProto.INT8, [None, 1, 28, 28])],
                           [helper.make_tensor_value_info(value, TensorProto.INT8, [None, 10, 1, 1])], inits)
 onnx_model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=8)

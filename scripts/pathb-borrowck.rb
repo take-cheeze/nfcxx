@@ -212,9 +212,18 @@ class BorrowLayouts
     k ? @resolved[k] : nil
   end
 
+  # The bytes of an array of records that hold a value (not padding), or nil for another type.
+  def array_bytes(ty)
+    return nil unless head(ty) == 'array' && ty.length == 3
+    elem = lookup(ty[2])
+    return nil unless elem
+    (0...number(ty[1])).flat_map { |i| elem[:used].map { |b| i * elem[:size] + b } }
+  end
+
   # The struct keys of (interior-mutable (struct "N")) forms: Rust's UnsafeCell<T>. Only the checker reads
   # them (LocalLifetime#interior_write?); they are not part of the descriptors the emitters validate.
   attr_writer :interior
+  attr_writer :rust # Rust's references may refer to references and arrays (held_pointee?)
 
   def interior
     @interior || []
@@ -318,7 +327,7 @@ class BorrowLayouts
       pt = ty[1]
       c = head(pt) == 'const' && pt.length == 2
       pt = pt[1] if c
-      return (pt.is_a?(String) && PRIMITIVES.key?(pt)) || (head(pt) == 'struct' && lookup(pt)) ? [pt, c] : nil
+      return held_pointee?(pt) ? [pt, c] : nil
     end
     return nil if head(ty) != 'struct'
     return nil if held_offsets(ty).include?(off) || external_offsets(ty).include?(off)
@@ -337,11 +346,17 @@ class BorrowLayouts
         pt = t[1]
         c = head(pt) == 'const' && pt.length == 2
         pt = pt[1] if c
-        return nil unless (pt.is_a?(String) && PRIMITIVES.key?(pt)) || (head(pt) == 'struct' && lookup(pt))
+        return nil unless held_pointee?(pt)
         return [pt, c]
       end
     end
     nil
+  end
+
+  # Whether the object a plain pointer member points to is one a contract can describe.
+  def held_pointee?(pt)
+    return true if (pt.is_a?(String) && PRIMITIVES.key?(pt)) || (head(pt) == 'struct' && lookup(pt))
+    @rust && ((head(pt) == 'ptr' && pt.length == 2) || (head(pt) == 'array' && held_pointee?(pt[2]))) ? true : false
   end
 
   # The byte offsets of the plain pointer members of a value of TY (plain_pointer_type), sorted.
@@ -521,6 +536,7 @@ class BorrowCallEffects
     @bad = bad
     @refused = refused
     @rust = forms.any? { |f| f.is_a?(Array) && f[0] == 'function' && f.any? { |x| x.is_a?(Array) && x[0] == 'infer-intact' } }
+    layouts.rust = @rust
     forms.each do |f|
       next unless f.is_a?(Array) && f[0] == 'call-effects'
       begin
@@ -717,20 +733,22 @@ class BorrowCallEffects
     # into (the element an iterator holds a pointer to). A loaded source takes no loan: the pointer keeps its own.
     # (loaded K OFF exact): the pointer itself, not moved within its object (a single object's pointer).
     loaded_source = lambda do |form|
-      raise bad, 'loaded source form' unless form.length == 3 || (form.length == 4 && form[3] == 'exact')
+      # (loaded K OFF INNER): the pointer at INNER of the object that one refers to (Rust's `q.w.r`), which the summary holds.
+      inner = form.length > 3 && form[3] != 'exact' ? layouts.number(form[3]) : nil
+      raise bad, 'loaded source form' unless form.length == (inner ? 4 : 3) || (form.length == (inner ? 5 : 4) && form[-1] == 'exact')
       index = layouts.number(form[1])
       offset = layouts.number(form[2])
       source = args[index]
-      unless source && %w[read write advance byval].include?(source[0]) && source[1] != 'void' &&
+      unless source && %w[read write advance byval byval-deep].include?(source[0]) && source[1] != 'void' &&
              (layouts.field_type(source[1], [])[:pointers].include?(offset) || layouts.pointer_type(source[1], offset))
         raise refused, 'loaded sources require a pointer held by a read, write or advance argument'
       end
-      {arg: index, offset: offset, width: 0, loaded: true, exact: form.length == 4}
+      {arg: index, offset: offset, width: 0, loaded: true, exact: form[-1] == 'exact', inner: inner}
     end
     if alias_result
       alias_result = alias_forms.map do |form|
         owned = form.is_a?(Array) && form[0] == 'owned'
-        if form.is_a?(Array) && form[0] == 'loaded' && [3, 4].include?(form.length) && result.is_a?(Array) && result[0] == 'ptr' && result.length == 2
+        if form.is_a?(Array) && form[0] == 'loaded' && [3, 4, 5].include?(form.length) && result.is_a?(Array) && result[0] == 'ptr' && result.length == 2
           raise refused, 'a loaded result has no other source' unless alias_forms.length == 1
           next loaded_source.call(form)
         end
@@ -795,19 +813,33 @@ class BorrowCallEffects
     raise refused, 'into effects describe a void or scalar call' unless into_forms.empty? || !(alias_result || external_result || unknown_result) ||
                                                                                  (alias_result || []).all? { |a| a[:loaded] } && !external_result && !unknown_result # mem::replace of a reference
     into = into_forms.map do |form|
-      raise bad, 'into contract form' unless form.length == 4 && form[3].is_a?(Array) && [1, 3, 4].include?(form[3].length)
+      if form.length == 5
+        # (into K OFF INNER SOURCE): the same for a member of a held object that is written. Its sources are those of a Rust body.
+        inner = layouts.number(form[3])
+        form = form[0, 3] + [form[4]]
+        raise bad, 'into contract form' unless form[3].is_a?(Array) && %w[null loaded from-arg].include?(form[3][0])
+      else
+        inner = nil
+      end
+      raise bad, 'into contract form' unless form.length == 4 && form[3].is_a?(Array) && [1, 3, 4, 5].include?(form[3].length)
       dest = layouts.number(form[1])
       offset = layouts.number(form[2])
       target = args[dest]
+      if inner
+        outer = target && target[1] != 'void' && layouts.plain_pointer_type(target[1], offset)
+        raise refused, 'into effects name a pointer member of a written held object' unless outer && !outer[1] && layouts.plain_pointer_type(outer[0], inner)
+        target = ['write', outer[0]]
+      end
+      at_member = inner || offset
       unless target && %w[init write advance].include?(target[0]) && target[1] != 'void' &&
-             layouts.field_type(target[1], [])[:pointers].include?(offset)
+             layouts.field_type(target[1], [])[:pointers].include?(at_member)
         raise refused, 'into effects require a pointer held by an init, write or advance argument'
       end
       src = form[3]
       if src == ['external']
         # (into K OFF (external)): the callee leaves a pointer to memory no local storage reaches (sqlite3_open_v2's
         # handle, strtol-style results that name library memory). Trusted at calls only.
-        raise refused, 'into effects require a pointer held by an init, write or advance argument' unless layouts.out_pointer_type(target[1], offset)
+        raise refused, 'into effects require a pointer held by an init, write or advance argument' unless layouts.out_pointer_type(target[1], at_member)
         source = {arg: nil, offset: 0, kind: 'shared', width: 0, owned: false, external: true}
       elsif src == ['null']
         # (into K OFF (null)): the callee leaves a null pointer (Option::take leaves None), which borrows nothing.
@@ -823,7 +855,7 @@ class BorrowCallEffects
         arg = args[index]
         raise refused, 'returned aliases require an addr, read or write source argument' unless arg && %w[addr read write cstr].include?(arg[0])
         raise refused, 'exclusive returned aliases require an addr or write source argument' if src[3] == 'exclusive' && %w[read cstr].include?(arg[0])
-        pointee = layouts.out_pointer_type(target[1], offset)
+        pointee = layouts.out_pointer_type(target[1], at_member)
         raise refused, 'into effects require a pointer held by an init, write or advance argument' unless pointee
         width = pointee == 'void' ? 0 : layouts.field_type(pointee, [])[:size]
         if arg[1] == 'void' || at + width > layouts.field_type(arg[1], [])[:size]
@@ -840,7 +872,7 @@ class BorrowCallEffects
       end
       # (a Rust function may swap two references of one argument: loaded sources are read before the call's effects)
       raise refused, 'into effects take their source from another argument' if source[:arg] == dest && !(@rust && source[:loaded])
-      {arg: dest, offset: offset, source: source}
+      {arg: dest, offset: offset, source: source, inner: inner}
     end
     # (uses K OFF): the callee uses the pointer held at byte OFF of argument K, a read, write or advance argument (an
     # iterator comparison compares it), so it must not point into ended storage or through an ended loan.
@@ -853,12 +885,16 @@ class BorrowCallEffects
     # checks that access at the call, through the pointer the member holds there (docs/notes/pathb-borrowck.md,
     # "Reference members"). A const member's object is only read.
     raise refused, 'variadic calls cannot reach reference members' if variadic && !held_forms.empty?
+    # (held K OFF INNER MODE): the object that the pointer at INNER of the object at OFF refers to (a Rust `q.w.r`, where q.w is a
+    # reference itself). The first object must be held too.
+    nested_forms = held_forms.select { |form| form.length == 5 }
+    held_forms -= nested_forms
     held = held_forms.map do |form|
       raise bad, 'held contract form' unless form.length == 4 && %w[read write].include?(form[3])
       k = layouts.number(form[1])
       off = layouts.number(form[2])
       arg = args[k]
-      raise refused, 'held effects require a read or write argument (or a by-value one)' unless arg && %w[read write byval].include?(arg[0])
+      raise refused, 'held effects require a read or write argument (or a by-value one)' unless arg && %w[read write byval byval-deep].include?(arg[0])
       t = layouts.held_type(arg[1], off)
       # A plain pointer member (not a reference member): the callee reads (or writes) what it points to, and does not rebind
       # it. The caller must know the pointer, so null, unknown and dangling ones are refused where the call is made.
@@ -871,14 +907,42 @@ class BorrowCallEffects
       raise refused, 'the object a const reference member refers to is only read' if t[1] && form[3] == 'write'
       plain ? {arg: k, offset: off, mode: form[3], type: t[0], plain: true} : {arg: k, offset: off, mode: form[3], type: t[0]}
     end
+    held += nested_forms.map do |form|
+      raise bad, 'held contract form' unless %w[read write].include?(form[4])
+      k = layouts.number(form[1])
+      off = layouts.number(form[2])
+      inner = layouts.number(form[3])
+      outer = held.find { |h| h[:arg] == k && h[:offset] == off && h[:plain] }
+      t = outer && layouts.plain_pointer_type(outer[:type], inner)
+      raise refused, 'nested held effects name a pointer member of a held object' unless t
+      raise refused, 'the object a const reference member refers to is only read' if t[1] && form[4] == 'write'
+      {arg: k, offset: off, inner: inner, mode: form[4], type: t[0], plain: true}
+    end
     # (intact K OFF): the callee, which writes argument K, does not rebind the plain pointer member at OFF, so the caller knows
     # afterwards what it knew before the call. It says nothing about what the member points to.
     intact = intact_forms.map do |form|
-      raise bad, 'intact contract form' unless form.length == 3
+      raise bad, 'intact contract form' unless form.length == 3 || form.length == 4
       k = layouts.number(form[1])
       off = layouts.number(form[2])
+      if form.length == 4
+        # (intact K OFF INNER): the same for a member of a held object that is written.
+        inner = layouts.number(form[3])
+        outer = held.find { |h| h[:arg] == k && h[:offset] == off && h[:inner].nil? && h[:mode] == 'write' }
+        raise refused, 'intact effects name a pointer member of a written held object' unless outer && layouts.plain_pointer_type(outer[:type], inner)
+        next {arg: k, offset: off, inner: inner}
+      end
       raise refused, 'intact effects name a pointer member of a write argument' unless args[k] && args[k][0] == 'write' && layouts.plain_pointer_type(args[k][1], off)
       {arg: k, offset: off}
+    end
+    # What a nested form reaches through is held (and written, where the form sets a member of it).
+    ((alias_result || []) + into.map { |t| t[:source] }).each do |a|
+      next unless a[:inner]
+      outer = held.find { |h| h[:arg] == a[:arg] && h[:offset] == a[:offset] && h[:inner].nil? && h[:plain] }
+      raise refused, 'a nested loaded source names a pointer member of a held object' unless outer && layouts.plain_pointer_type(outer[:type], a[:inner])
+    end
+    into.each do |t|
+      next unless t[:inner]
+      raise refused, 'into effects name a pointer member of a written held object' unless held.any? { |h| h[:arg] == t[:arg] && h[:offset] == t[:offset] && h[:inner].nil? && h[:mode] == 'write' }
     end
     calls = calls_forms.map do |form|
       raise bad, 'calls contract form' unless form.length == 2
@@ -2055,6 +2119,7 @@ class LocalLifetime
     end
     f.each { |x| mentions.call(x) }
     @deep_borrows = f.any? { |x| bh(x) == 'infer-intact' } # a Rust function, see deep_borrow
+    @reborrow_holds = {}
     @reborrow_keeps = {} # ID => the loans that stay needed while a loan of it is, see make_reborrow_children
     @multi_reborrows = {} # ID => [kind, parents, offset, type, any], see reborrow_children
     scan = lambda do |x|
@@ -2140,13 +2205,14 @@ class LocalLifetime
       end
       if bh(x) == 'reborrow'
         several = bh(x[4]) == 'parents' && x[4].length > 1 && x[4].drop(1).all? { |p| p.is_a?(IRStr) || p == 'any' }
-        keeps = several && x.length == 7 && bh(x[6]) == 'keeps' && x[6].drop(1).all? { |p| p.is_a?(IRStr) }
+        keeps = several && x.length == 7 && bh(x[6]) == 'keeps' && x[6].drop(1).all? { |p| p.is_a?(IRStr) || %w[at behind].include?(bh(p)) }
         raise BadIR, 'reborrow form' unless (x.length == 6 || keeps) && bh(x[1]) == 'ptr' && x[2].is_a?(IRStr) && (x[4].is_a?(IRStr) || several) && %w[shared exclusive two-phase].include?(x[3])
         id = bname(x[2])
         raise BadIR, "duplicate loan #{id}" if @loans.key?(id) || @multi_reborrows.key?(id)
         if several
           @multi_reborrows[id] = [x[3], x[4].drop(1).select { |p| p.is_a?(IRStr) }.map { |p| bname(p) }, expression_offset(x[5]), unconst(x[1][1]), x[4].include?('any')]
-          @reborrow_keeps[id] = x[6].drop(1).map { |p| bname(p) } if keeps
+          @reborrow_keeps[id] = x[6].drop(1).select { |p| p.is_a?(IRStr) }.map { |p| bname(p) } if keeps
+          @reborrow_holds[id] = x[6].drop(1).reject { |p| p.is_a?(IRStr) } if keeps # (as the sources of a may-hold)
         end
         @loans[id] = [nil, x[3], bname(x[4]), expression_offset(x[5]), unconst(x[1][1]), unconst(x[1][1])] unless several
       end
@@ -2266,6 +2332,7 @@ class LocalLifetime
     end
     @ancestors = {}
     @loans.each_key { |id| resolve_loan(id, []) }
+    @found_keeps = {} # reborrow with (keeps ...) => the loans held in the memory that those it keeps borrow
     @found_parents = {} # reborrow with `any` parent => the loans its pointer was seen to hold that it does not list
     make_reborrow_children
     @loans.each_value do |loan|
@@ -2411,7 +2478,8 @@ class LocalLifetime
     # as it checks an argument of that mode. A pointer loaded from the member is that loan. A member of an argument
     # that is not read or written (a constructor's object, whose members it binds) gets no region.
     (@summary[:intact] || []).each do |t|
-      @intact[['*' + @params[t[:arg]][0], t[:offset]]] = true
+      base = '*' + @params[t[:arg]][0]
+      @intact[t[:inner] ? [base + '@' + t[:offset].to_s, t[:inner]] : [base, t[:offset]]] = true
     end
     (@summary[:held] || []).each do |h|
       reg = @params[h[:arg]] && @params[h[:arg]][0]
@@ -2420,9 +2488,11 @@ class LocalLifetime
       # members are the caller's copy's, bound to places that outlive the call, so they are held regions as an
       # argument's are.
       r = {name: @byval[reg], mode: 'read'} if r.nil? && reg && @byval[reg]
+      r = @regions[r[:name] + '@' + h[:offset].to_s] if r && h[:inner]
       next unless r && %w[read write].include?(r[:mode])
       ty = h[:type]
-      name = r[:name] + '@' + h[:offset].to_s
+      at = h[:inner] || h[:offset]
+      name = r[:name] + '@' + at.to_s
       raise BadIR, "contract argument #{name} collides with a local name" if @slots[name] || @symbols[name] || @loans.key?(name)
       desc = @layouts.lookup(ty)
       width = type_width(ty)
@@ -2431,9 +2501,9 @@ class LocalLifetime
       required = semantic_bytes(name, 0, ty) || (0...width).to_a
       @regions[name] = {name: name, mode: h[:mode], type: ty, width: width, required: required, held: true}
       @loans[name] = [name, h[:mode] == 'read' ? 'shared' : 'exclusive', nil, 0, ty, ty]
-      @held_regions[[r[:name], h[:offset]]] = name
+      @held_regions[[r[:name], at]] = name
       if h[:plain]
-        @pheld[[r[:name], h[:offset]]] = true
+        @pheld[[r[:name], at]] = true
         @pheld_regions[name] = true
       end
     end
@@ -2444,17 +2514,23 @@ class LocalLifetime
     # carries the loan is the stored pointer, moved within its object (C++ pointer arithmetic stays there).
     loaded = ((@summary[:alias] || []) + @summary[:into].map { |t| t[:source] }).select { |a| a[:loaded] }
     # A member that is left as it was or set to a source needs a name for what it was.
-    loaded += (@summary[:intact] || []).select { |i| @summary[:into].any? { |t| t[:arg] == i[:arg] && t[:offset] == i[:offset] } }
+    loaded += (@summary[:intact] || []).select { |i| @summary[:into].any? { |t| t[:arg] == i[:arg] && t[:offset] == i[:offset] && t[:inner] == i[:inner] } }
     loaded.each do |a|
       reg = @params[a[:arg]] && @params[a[:arg]][0]
       r = reg && @regions[reg]
       # A by-value argument is the callee's own copy, the synthetic slot *%N, which holds the caller's pointers on entry.
       r = {name: @byval[reg], mode: 'read', type: @slot_info[@byval[reg]][2]} if r.nil? && reg && @byval[reg]
       raise BorrowRefused, 'loaded sources require a read or write argument' unless r && %w[read write].include?(r[:mode])
-      name = r[:name] + '@' + a[:offset].to_s
-      next @loaded_regions[name] = [r[:name], a[:offset]] if @regions.key?(name)
+      at = a[:offset]
+      if a[:inner]
+        r = @regions[r[:name] + '@' + at.to_s]
+        raise BorrowRefused, 'nested loaded sources require a held object' unless r && %w[read write].include?(r[:mode])
+        at = a[:inner]
+      end
+      name = r[:name] + '@' + at.to_s
+      next @loaded_regions[name] = [r[:name], at] if @regions.key?(name)
       raise BadIR, "contract argument #{name} collides with a local name" if @slots[name] || @symbols[name] || @loans.key?(name)
-      ty = @layouts.pointer_type(r[:type], a[:offset])
+      ty = @layouts.pointer_type(r[:type], at)
       ty = 'void' unless ty && ty != 'void' && (@layouts.lookup(ty) || BorrowLayouts::PRIMITIVES.key?(ty))
       width = type_width(ty)
       @slot_info[name] = [@slots.length, width, ty, ty == 'void' ? 1 : (@layouts.lookup(ty) ? @layouts.lookup(ty)[:align] : width)]
@@ -2462,27 +2538,28 @@ class LocalLifetime
       @regions[name] = {name: name, mode: 'addr', type: ty, width: width, required: [], loaded: true}
       @addr_regions[name] = true
       @loans[name] = [name, 'shared', nil, 0, ty, ty]
-      @loaded_regions[name] = [r[:name], a[:offset]]
+      @loaded_regions[name] = [r[:name], at]
     end
     # (into K OFF (loaded J OFF2)), (into K OFF (from-arg J OFF2 KIND)): the pointer the body leaves at OFF of argument K
     # (an init or write argument), into the loaded region, or the address OFF2 of argument J itself.
     @summary[:into].each do |t|
+      at = t[:inner] || t[:offset]
+      dest = @params[t[:arg]] && @regions[@params[t[:arg]][0]]
+      dest = @regions[(dest ? dest[:name] : @byval[@params[t[:arg]][0]].to_s) + '@' + t[:offset].to_s] if t[:inner]
       if t[:source][:null] && @deep_borrows
-        dest = @regions[@params[t[:arg]][0]]
         raise BorrowRefused, 'into effects require an init or write argument' unless dest && %w[init write].include?(dest[:mode])
-        next @into_loaded << [dest[:name], t[:offset], 'null', nil, nil]
+        next @into_loaded << [dest[:name], at, 'null', nil, nil]
       end
       raise BorrowRefused, 'an external into effect is trusted at calls only' if t[:source][:external]
       src = @regions[@params[t[:source][:arg]][0]]
       # A by-value source argument is its copy, which holds the caller's pointers on entry (a loaded source only).
       src = {name: @byval[@params[t[:source][:arg]][0]]} if src.nil? && t[:source][:loaded] && @byval[@params[t[:source][:arg]][0]]
-      dest = @params[t[:arg]] && @regions[@params[t[:arg]][0]]
       raise BorrowRefused, 'into effects require an init or write argument' unless dest && %w[init write].include?(dest[:mode])
       raise BorrowRefused, 'into effects require a source argument region' unless src
       if t[:source][:loaded]
-        @into_loaded << [dest[:name], t[:offset], src[:name] + '@' + t[:source][:offset].to_s, nil, t[:source][:exact]]
+        @into_loaded << [dest[:name], at, src[:name] + '@' + t[:source][:offset].to_s + (t[:source][:inner] ? '@' + t[:source][:inner].to_s : ''), nil, t[:source][:exact]]
       else
-        @into_loaded << [dest[:name], t[:offset], src[:name], t[:source][:offset]]
+        @into_loaded << [dest[:name], at, src[:name], t[:source][:offset]]
       end
     end
   end
@@ -2660,7 +2737,7 @@ class LocalLifetime
     # no source; a pointer that does carry one is checked below. A summary's source is what a non-null result points into.
     if sources.length == 1 && sources[0][:loaded]
       # A loaded result: the pointer stored at the source on entry, anywhere in its object.
-      name = regions[0] + '@' + sources[0][:offset].to_s
+      name = regions[0] + '@' + sources[0][:offset].to_s + (sources[0][:inner] ? '@' + sources[0][:inner].to_s : '')
       # A pointer to external memory (a string literal on the not-found path: `return "";`) is no local's address and
       # never dangles; the caller still treats the result as a pointer into the source, which is the safe reading.
       # A function that returns external pointers only keeps its (external) result form (see run).
@@ -2763,7 +2840,7 @@ class LocalLifetime
   # does not list. The analysis finds them (several_reborrow), they join the list, and it runs again (run). Returns
   # whether there were any. A child loan of another reborrow is listed as that reborrow.
   def adopt_found_parents
-    return false if @found_parents.empty?
+    return false if @found_parents.empty? && @found_keeps.empty?
     of = {}
     @reborrow_children.each { |id, made| made.each_value { |child| of[child] = id } }
     added = false
@@ -2776,6 +2853,15 @@ class LocalLifetime
       end
     end
     @found_parents = {}
+    @found_keeps.each do |id, loans|
+      loans.each do |p|
+        p = of[p] || p
+        next if p == id || @reborrow_keeps[id].include?(p)
+        @reborrow_keeps[id] << p
+        added = true
+      end
+    end
+    @found_keeps = {}
     make_reborrow_children if added
     added
   end
@@ -2941,6 +3027,8 @@ class LocalLifetime
 
   def semantic_bytes(root, off, ty)
     desc = @layouts.lookup(ty)
+    # An array has its elements' padding. (A C++ array is accessed by its elements.)
+    return @layouts.array_bytes(ty) if desc.nil? && @deep_borrows && bh(ty) == 'array'
     return nil unless desc
     root_type = @slot_info[root][2]
     root_desc = @layouts.lookup(root_type)
@@ -2957,6 +3045,8 @@ class LocalLifetime
     # An empty class (no fields: an allocator, a comparator) holds no state, so a borrow of it needs no byte and names
     # no subobject's state. EDG lays an empty base out at no offset of its own, and the record omits it.
     return [] if desc[:used].empty? && desc[:objects] == [[0, @layouts.key(ty)]]
+    # A Rust enum's record describes one variant (MonomirStd.layout); a borrow of another's payload is of bytes that it leaves out.
+    root_desc = nil if root_desc && @deep_borrows && !root_desc[:objects].include?([off, @layouts.key(ty)])
     if root_desc && !root_desc[:objects].include?([off, @layouts.key(ty)])
       raise BorrowRefused, 'semantic aggregate borrow does not match a declared subobject'
     end
@@ -3265,13 +3355,32 @@ class LocalLifetime
     state[linger_key(root)] = ((state[linger_key(root)] || []) + kept).uniq.sort unless kept.empty?
   end
 
+  # A local that ends while a slot may still hold a reference to it (one a call may have left there, or one written over since):
+  # an error for the caller's memory, and for a local's where that is used again (use_slot).
+  def end_lingering(state, origins, ended)
+    origins += origins.filter_map { |o| 'expired:' + o.split(':', 2)[1] if o.start_with?('loan:') }
+    state.keys.each do |key|
+      next unless key.start_with?('linger:') && state[key].any? { |p| origins.include?(base_origin(p)) }
+      gone = state[key].select { |p| origins.include?(base_origin(p)) }
+      region = @regions.values.find { |r| linger_key(r[:name]) == key }
+      gone.each { |p| diagnostic('loan-conflict', ended.split(':', 2)[1] + ' (' + base_origin(p).split(':', 2)[1] + ')') } if region
+      state[key] = (state[key] - gone + [ended]).uniq.sort
+    end
+  end
+
   def use_slot(root, off, width, read, state)
     return if @dropping || @regions.values.any? { |r| r[:name] == root }
     whole = !read && off == 0 && width == @slot_info[root][1]
     # (a call that writes the whole local through a reference to it is a use of the reference's type, so of the local's)
     @slot_uses << root if @slot_uses && (!whole || @slot_call) && !@slot_uses.include?(root)
     return if whole
-    record_loan_values(slot_pointer_values(root, state) + (state[linger_key(root)] || []))
+    held = slot_pointer_values(root, state) + (state[linger_key(root)] || [])
+    record_loan_values(held)
+    held.each do |p|
+      id = p.start_with?('expired:') ? base_origin(p)[8..-1] : nil
+      gone = p.start_with?('ended:') ? p.split(':', 2)[1] : id && state['loan:' + id] == ['ended'] && @loans[id] && state[byte_key(@loans[id][0], 0)] == ['dead'] ? @loans[id][0] : nil
+      diagnostic('loan-conflict', gone + ' (' + root + ')') if gone
+    end
   end
 
   def forget_pointer_values(root, off, width, state)
@@ -3379,7 +3488,8 @@ class LocalLifetime
       next unless a # ended storage or an expired loan, already diagnosed
       root, off = a
       check_marked_store(root, off, width, provenance)
-      raise BorrowRefused, 'store through an aliased destination into drop-obligated storage' if @drops.values.any? { |d| !d[:object] && d[:root] == root }
+      # (In Rust a value that owes a drop is not replaced through a pointer without it: a store through a `&mut` is to a part.)
+      raise BorrowRefused, 'store through an aliased destination into drop-obligated storage' if !(@deep_borrows && base_origin(p).start_with?('loan:')) && @drops.values.any? { |d| !d[:object] && d[:root] == root }
       if provenance && @regions.values.any? { |r| r[:name] == root }
         raise BorrowRefused, 'store of unknown pointer provenance into argument memory' if provenance.include?('unknown')
         diagnostic('contract-escape', root) if provenance.any? { |q| !escape_ok?(root, off, q) }
@@ -3454,12 +3564,48 @@ class LocalLifetime
 
   # Obligations inside different variants of one enum value: (variant "GROUP" K) names the enum (GROUP) and the variant
   # (K) of each enum around the value. Two that differ in the variant of a common enum are alternatives: at most one
-  # of them holds a value, so they may share bytes. Which one does is not followed: an obligation of a variant is live
-  # where that variant was built (drop-live), vacant where another was (drop-vacant), and either where the value came
-  # from elsewhere (drop-maybe: a call's result, a move of the whole enum). Its drops are then drop-state-if-live.
+  # of them holds a value, so they may share bytes. An obligation of a variant is live where that variant was built
+  # (drop-live), `other:GROUP` where the enum GROUP holds another ((drop-vacant ID GROUP)), and either where the value came
+  # from elsewhere (drop-maybe: a call's result, a move of the whole enum, a write through a reference). In the arm of a
+  # switch on the tag, (variant-is GROUP K) says which: see variant_is. The drop of an `other` obligation does nothing.
   def variant_alternatives?(a, b)
     return false unless a && b
     a.any? { |g, k| b.any? { |g2, k2| g == g2 && k != k2 } }
+  end
+
+  # The drop flags of the obligation D, FLAGS, where the enum GROUP holds its variant K. An arm no path takes keeps no value
+  # (a variant that was not built).
+  def variant_flags(d, flags, group, k)
+    v = d[:variants]&.find { |g, _| g == group }
+    return flags unless v
+    other = 'other:' + group
+    return [other] if v[1] != k
+    known = flags - [other]
+    known.empty? ? flags : known
+  end
+
+  # (variant-is GROUP K), for the state and for what guard flags keep of it (guard_flags_setup).
+  def variant_is(x, state)
+    raise BadIR, 'variant-is form' unless x.length == 3 && x[1].is_a?(IRStr) && x[2].is_a?(String) && x[2] =~ /\A[0-9]+\z/
+    group = x[1].to_s
+    k = x[2].to_i
+    @drops.each do |id, d|
+      next unless d[:variants] && d[:variants].any? { |g, _| g == group }
+      key = drop_key(id)
+      state[key] = variant_flags(d, state[key], group, k)
+      @guard_flags.each_key do |flag|
+        %w[0 1].each do |v|
+          kept = state["guard#{v}:#{flag}:#{key}"]
+          state["guard#{v}:#{flag}:#{key}"] = variant_flags(d, kept, group, k) if kept
+        end
+      end
+    end
+    @shadow_fresh = (@shadow_fresh || []) + @guard_flags.keys
+    state
+  end
+
+  def other_variant(d)
+    'other:' + d[:variants][0][0]
   end
 
   def reset_drop_flags(root, state, status)
@@ -3482,8 +3628,10 @@ class LocalLifetime
   end
 
   # TY, when given, is the type of a typed store: one that covers the whole obligation but is not of its
-  # type writes a field of it (a struct of one field), which keeps the value.
-  def track_drop_write(root, off, width, state, ty = nil)
+  # type writes a field of it (a struct of one field), which keeps the value. AT is the pointer written through: Rust's
+  # `*r = v` drops the old value by a call of its drop glue on r, so the variable goes on owing one value.
+  def track_drop_write(root, off, width, state, ty = nil, at = nil)
+    return if @deep_borrows && at && base_origin(at).start_with?('loan:')
     @drops.each do |id, d|
       next if d[:object]
       next unless d[:root] == root && overlaps(off, width, d[:off], d[:width])
@@ -3491,7 +3639,7 @@ class LocalLifetime
       full = off <= d[:off] && off + width >= d[:off] + d[:width] && (ty.nil? || same_type?(ty, d[:type]))
       if d[:variants]
         # The write may build another variant in these bytes: the events after it say which obligations hold a value.
-        diagnostic('overwrite-live-drop', id) if full && flags == ['live']
+        diagnostic('overwrite-live-drop', id) if full && (flags == ['live'] || (@deep_borrows && flags.include?('live')))
         next
       end
       diagnostic('overwrite-live-drop', id) if full && flags.include?('live')
@@ -3509,7 +3657,7 @@ class LocalLifetime
       flags = state[drop_key(id)]
       if moving && !exact && d[:variants] && flags != ['live']
         # A value of another variant moves out of these bytes: this one held none there.
-        state[drop_key(id)] = flags.map { |f| f == 'live' ? 'vacant' : f }.uniq.sort
+        state[drop_key(id)] = flags.map { |f| f == 'live' ? (@deep_borrows ? other_variant(d) : 'vacant') : f }.uniq.sort
         next
       end
       if moving && !exact
@@ -3538,7 +3686,7 @@ class LocalLifetime
   end
 
   def drop_event(x, state)
-    unless x.length == 2 && x[1].is_a?(IRStr) && @drops.key?(x[1].to_s)
+    unless (x.length == 2 || (bh(x) == 'drop-vacant' && x.length == 3 && x[2].is_a?(IRStr))) && x[1].is_a?(IRStr) && @drops.key?(x[1].to_s)
       raise BadIR, 'drop event requires a declared obligation ID'
     end
     id = x[1].to_s
@@ -3550,7 +3698,14 @@ class LocalLifetime
     if bh(x) == 'drop-vacant' || bh(x) == 'drop-maybe'
       raise BadIR, bh(x) + ' requires an obligation inside an enum variant' unless d[:variants]
       keep = flags & ['dead']
-      state[drop_key(id)] = keep.empty? ? (bh(x) == 'drop-maybe' ? ['live', 'vacant'] : ['vacant']) : keep
+      raise BadIR, 'drop-vacant names an enum around the obligation' if x[2] && d[:variants].none? { |g, _| g == x[2].to_s }
+      state[drop_key(id)] = if !keep.empty?
+                              keep
+                            elsif bh(x) == 'drop-maybe'
+                              @deep_borrows ? (d[:variants].map { |g, _| 'other:' + g } + ['live']).sort : ['live', 'vacant']
+                            else
+                              [x[2] ? 'other:' + x[2].to_s : 'vacant']
+                            end
       return state
     end
     if bh(x) == 'drop-live'
@@ -3579,7 +3734,7 @@ class LocalLifetime
       unless state[key].include?('initialized')
         # An alternative of the variant that was dropped or moved out of these bytes: it holds no value on any path.
         if d[:variants]
-          state[drop_key(id)] = (flags - ['live'] + ['vacant']).uniq.sort
+          state[drop_key(id)] = (flags - ['live'] + [@deep_borrows ? other_variant(d) : 'vacant']).uniq.sort
           return state
         end
         raise BorrowRefused, 'drop flag initialization invariant is not established'
@@ -3589,7 +3744,7 @@ class LocalLifetime
     @dropping = true # the drop glue of one field uses no other (its references may dangle)
     access(place, guarded, true, 'exclusive', width, d[:type])
     @dropping = false
-    record_memory_loan_values(root, off, width, state)
+    record_memory_loan_values(root, off, width, state, d[:variants] ? @layouts.lookup(d[:type]) : nil)
     # A deep obligation's cleanup (a Rust Drop impl) may use what the value's pointers reach.
     read_through(root, off, width, state, []) if d[:deep]
     drop_str_windows(root, off, width, state)
@@ -3662,6 +3817,7 @@ class LocalLifetime
   # kept entries are those of the paths with that value whichever they are.
   def guard_flags_setup(f)
     @guard_flags = {} # F => [slot ...]; a success flag succ:%R has none (success_record)
+    @guard_units = {} # a Rust drop flag F => the obligations it guards: its objects are those values, not their whole slots
     @success_calls = {} # %R => [the call, its contract's success condition]
     @success_keys = {}
     @lets = {}
@@ -3691,16 +3847,20 @@ class LocalLifetime
           arm = x.find { |y| y.is_a?(Array) && bh(y) == 'then' }
           body = arm ? arm.drop(1) : []
           roots = []
+          units = []
           names = lambda do |y|
             if y.is_a?(IRSym) && y.sig == '$'
               roots << y.name
             elsif y.is_a?(Array)
-              roots << @drops[bname(y[1])][:root] if bh(y) == 'drop-state' && @drops[bname(y[1])]
+              if bh(y) == 'drop-state' && @drops[bname(y[1])]
+                roots << @drops[bname(y[1])][:root]
+                units << bname(y[1])
+              end
               y.each { |z| names.call(z) }
             end
           end
           body.each { |y| names.call(y) }
-          tests << [x[1], roots.uniq] unless roots.empty?
+          tests << [x[1], roots.uniq, units] unless roots.empty?
         end
         if bh(x) == 'block'
           walk.call(x.drop(1))
@@ -3733,11 +3893,27 @@ class LocalLifetime
     ok = flags.keys.select do |flag|
       !bad[flag] && uses[flag] == 0 && @slots[flag] && @slot_info[flag] && %w[int bool].include?(@slot_info[flag][2])
     end
-    tests.each do |reg, xs|
+    tests.each do |reg, xs, units|
       flag = guard_test(reg, ok)
       next unless flag
       xs = xs.select { |root| @slot_info[root] } - [flag]
       (@guard_flags[flag] ||= []).concat(xs - @guard_flags[flag].to_a)
+      (@guard_units[flag] ||= []).concat(units) if @deep_borrows
+    end
+    # A flag copied to another under a test of it (a Rust drop flag) keeps the other's objects too.
+    changed = @deep_borrows
+    while changed
+      changed = false
+      @guard_flags.each_key do |flag|
+        roots = @guard_flags[flag]
+        copies = roots.select { |root| @guard_flags[root] }
+        more = copies.flat_map { |root| @guard_flags[root] }.uniq - roots - [flag]
+        units = copies.flat_map { |root| @guard_units[root] }.uniq - @guard_units[flag]
+        next if more.empty? && units.empty?
+        roots.concat(more)
+        @guard_units[flag].concat(units)
+        changed = true
+      end
     end
   end
 
@@ -3800,6 +3976,7 @@ class LocalLifetime
   # gi is guard_index(state), when the caller has it.
   def guard_object_keys(flag, state, gi = nil)
     return @success_keys[flag] || [] if flag.start_with?('succ:')
+    return guard_unit_keys(flag, state, gi) if @guard_units[flag]
     roots = @guard_flags[flag]
     slot_ids = roots.map { |root| @slot_info[root][0].to_s }
     drops_cache = (@guard_flag_drops ||= {})
@@ -3821,6 +3998,23 @@ class LocalLifetime
     end
     pre = slot_ids.flat_map { |sl| ["byte:#{sl}:", "pointer:#{sl}:", "strz:#{sl}:"] }
     state.keys.select { |k| pre.any? { |p| k.start_with?(p) } } | drops
+  end
+
+  # The same for the values of the obligations a Rust drop flag guards.
+  def guard_unit_keys(flag, state, gi)
+    units = @guard_units[flag].uniq
+    out = ((@guard_unit_bytes ||= {})[flag] ||= units.flat_map { |id| d = @drops[id]; (0...d[:width]).map { |i| byte_key(d[:root], d[:off] + i) } + [drop_key(id)] }.uniq).dup
+    by_slot = guard_built(gi || guard_index(state))[:by_slot]
+    units.each do |id|
+      d = @drops[id]
+      pre = "pointer:#{@slot_info[d[:root]][0]}:"
+      (by_slot[@slot_info[d[:root]][0].to_s] || []).each do |k|
+        next unless k.start_with?(pre)
+        parts = k.split(':')
+        out << k if overlaps(d[:off], d[:width], parts[2].to_i, parts[3].to_i)
+      end
+    end
+    out.uniq
   end
 
   # The snapshot of X's entries over a state's paths where F is v: nil when there are none, :top when unknown.
@@ -4468,7 +4662,7 @@ class LocalLifetime
       # with no access through itself, so a later use of one is inactive-loan.
       expire_owned([own] + @ancestors[own], off, width, state) if (!read || borrowing == 'exclusive') && !@creating_loan
     end
-    use_slot(name, off, width, read, state) if @record_uses && @deep_borrows
+    use_slot(name, off, width, read, state) if (@record_uses || @report) && @deep_borrows
     label = off == 0 && width == @slot_info[name][1] ? name : name + '[' + off.to_s + '..' + (off + width).to_s + ']'
     @touched[name] = true
     forget_sym(name, off, width, state) if @track_syms && (!read || borrowing == 'exclusive')
@@ -4746,7 +4940,8 @@ class LocalLifetime
       raise BorrowRefused, 'move of a C++ object' if moving && @drops.values.any? { |d| d[:object] && d[:root] == root && overlaps(off, n, d[:off], d[:width]) }
       if moving
         move_drop_obligations(root, off, n, state)
-      elsif @drops.values.any? { |d| !d[:object] && d[:root] == root && overlaps(off, n, d[:off], d[:width]) }
+      elsif @drops.values.any? { |d| !d[:object] && d[:root] == root && overlaps(off, n, d[:off], d[:width]) && !(@deep_borrows && d[:variants]) }
+        # (A copy out of an enum's variant takes no value that owes a drop: those of the other variants are not there.)
         raise BorrowRefused, 'copy of drop-obligated storage requires a copy contract'
       end
       record_memory_loan_values(root, off, n, state)
@@ -4811,8 +5006,10 @@ class LocalLifetime
       end
     end
     raise BorrowRefused, 'move into a C++ object' if moving && @drops.values.any? { |d| d[:object] && d[:root] == root && overlaps(off, n, d[:off], d[:width]) }
-    if moving
-      track_drop_write(root, off, n, state)
+    over = @drops.values.select { |d| overlaps(off, n, d[:off], d[:width]) && d[:root] == root } if @deep_borrows && !moving
+    if moving || (over && over.all? { |d| d[:variants] })
+      # (A copy into an enum builds a variant there, as a store does.)
+      track_drop_write(root, off, n, state, nil, dst[0])
     elsif @drops.values.any? { |d| !d[:object] && d[:root] == root && overlaps(off, n, d[:off], d[:width]) }
       raise BorrowRefused, 'copy into drop-obligated storage requires a copy contract'
     end
@@ -4826,7 +5023,17 @@ class LocalLifetime
       key = byte_key(root, off + i)
       state[key] = bytes[i] unless (state[key] || ['dead']).include?('dead')
     end
+    if @deep_borrows && src_at
+      # The bytes copied over are the source's now, whose pointers are listed: nothing stale is left there.
+      prefix = "pointer:#{@slot_info[root][0]}:"
+      state.keys.each do |key|
+        next unless key.start_with?(prefix)
+        parts = key.split(':')
+        state.delete(key) if parts[2].to_i >= off && parts[2].to_i + parts[3].to_i <= off + n && !@regions.values.any? { |x| x[:name] == root }
+      end
+    end
     pointers.each { |o, w, v| state[pointer_key(root, off + o, w)] = v }
+    linger(root, state[linger_key(src_at[0])] || [], state) if @deep_borrows && src_at && src_at[0] != root && !pointers.empty?
   end
 
   def invalidate_pointers(state, from, to)
@@ -4864,6 +5071,35 @@ class LocalLifetime
     values
   end
 
+  # A borrow of the argument for as long as the result lives is one of what the argument's references borrow too: in
+  # `&'c mut Q<'b>`, 'b outlives 'c. So the loans held in the memory of a loan that CHILD, of the reborrow ID, keeps are kept.
+  def find_kept(id, child, state)
+    seen = []
+    work = (@kept_loans[child] || []).dup
+    held_values_of(@reborrow_holds[id] || [], state).each { |v| (b = base_origin(v)).start_with?('loan:') && work << b[5..-1] }
+    until work.empty?
+      k = work.pop
+      next if seen.include?(k) || !@loans.key?(k)
+      seen << k
+      root, _kind, _parent, off, width = @loans[k]
+      next unless @slot_info[root]
+      prefix = "pointer:#{@slot_info[root][0]}:"
+      state.each do |key, values|
+        next unless key.start_with?(prefix)
+        parts = key.split(':')
+        next unless overlaps(off, width, parts[2].to_i, parts[3].to_i)
+        values.each do |v|
+          base = base_origin(v)
+          work << base[5..-1] if base.start_with?('loan:')
+        end
+      end
+    end
+    fresh = seen - (@kept_loans[child] || []) - [child]
+    return if fresh.empty?
+    list = (@found_keeps[id] ||= [])
+    fresh.each { |l| list << l unless list.include?(l) }
+  end
+
   # The value of a reborrow with several parents (reborrow_children): for each loan the source pointer may hold, the
   # child made of it, else the pointer itself (a loan that is not one of its parents, or at another offset).
   def several_reborrow(id, sources, state)
@@ -4884,6 +5120,7 @@ class LocalLifetime
         record_loan_definition(child)
         # Making the loan uses the loans it keeps: they must not have ended by then.
         record_loan_values((@kept_loans[child] || []).map { |k| 'loan:' + k })
+        find_kept(id, child, state) if @deep_borrows && @reborrow_keeps[id]
         loan_remade(child, state)
         # The object a loaded source points into (address-only) grants no access; an access through the child is the error.
         address = @addr_regions[@loans[parent][0]]
@@ -4918,12 +5155,16 @@ class LocalLifetime
     @record_defs << id if @record_defs && !@record_defs.include?(id)
   end
 
-  def record_memory_loan_values(root, off, width, state)
+  # DESC: the record of the value that is used, when its bytes may hold another one (an enum's other variant): only the
+  # pointers of its own type are then its.
+  def record_memory_loan_values(root, off, width, state, desc = nil)
     prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
     state.each do |key, values|
       next unless key.start_with?(prefix)
       parts = key.split(':')
-      record_loan_values(values) if overlaps(off, width, parts[2].to_i, parts[3].to_i)
+      next unless overlaps(off, width, parts[2].to_i, parts[3].to_i)
+      next if desc && !desc[:opaque] && !desc[:pointers].include?(parts[2].to_i - off)
+      record_loan_values(values)
     end
   end
 
@@ -4949,7 +5190,13 @@ class LocalLifetime
         raise BorrowRefused, 'read-through argument holds a pointer of unknown provenance' unless a
         record_loan_values([v])
         name, poff, own = a
-        n = own ? @loans[own][3] + @loans[own][4] - poff : @slot_info[name][1] - poff
+        if poff.nil?
+          # An unknown position in an array (a slice's dynamic start): any of its elements may be read.
+          name, poff, n, own = array_range(b)
+          raise BorrowRefused, 'read-through argument holds a pointer of unknown provenance' unless name
+        else
+          n = own ? @loans[own][3] + @loans[own][4] - poff : @slot_info[name][1] - poff
+        end
         next if n <= 0 || seen.include?([name, poff, n])
         seen << [name, poff, n]
         access(v, state, true, nil, n, nil, true)
@@ -5467,7 +5714,7 @@ class LocalLifetime
     walk = lambda do |x|
       if x.is_a?(Array)
         h = bh(x)
-        next if %w[decl scope-end drop-live drop-state drop-vacant drop-maybe drop-obligation rref-arg].include?(h)
+        next if %w[decl scope-end drop-live drop-state drop-vacant drop-maybe variant-is drop-obligation rref-arg].include?(h)
         next if h == 'let' && x.length == 4 && x[1].is_a?(String) && regslot.key?(x[1])
         if h == 'call' && x.length >= 3 && x[2].is_a?(IRSym)
           member = x[2].name =~ /\A_ZNK?St8functionI/ ? true : false
@@ -5828,19 +6075,26 @@ class LocalLifetime
     # write), or external memory. A member whose pointer the checker does not know, or of memory it does not track (an
     # element of a vector), is refused.
     ext_held = [] # the modes of held effects that reach external or owned memory, which no place names
+    held_at = {} # [argument, offset] => the held object there, resolved, which nested ones (after it) are reached through
+    held_outside = {} # those that may be in external or owned memory
     held_resolved = (summary[:held] || []).map do |h|
-      arg = resolved[h[:arg]]
+      arg = h[:inner] ? held_at[[h[:arg], h[:offset]]] : resolved[h[:arg]]
+      if h[:inner] && held_outside[[h[:arg], h[:offset]]]
+        access('external', state, h[:mode] == 'read')
+        ext_held << [h[:mode], h[:arg]]
+      end
       # An object in external memory (a struct reached through a pointer the function was given, or loaded from external
       # memory) refers, through its reference members, to external memory too: checked code never stores a local
       # address there (the escape rule), and a member is never rebound, so the referent outlives the call.
       if arg[4] && external_only?(arg[5])
         access('external', state, h[:mode] == 'read')
         ext_held << [h[:mode], h[:arg]]
-        next [h[:mode], h[:type], [], false]
+        held_outside[[h[:arg], h[:offset]]] = true unless h[:inner]
+        next held_at[[h[:arg], h[:offset]]] = [h[:mode], h[:type], [], false]
       end
       raise BorrowRefused, 'reference member of untracked memory' if arg[4]
       places = arg[2].flat_map do |src|
-        values = held_values(src[1], src[2] + h[:offset], state)
+        values = held_values(src[1], src[2] + (h[:inner] || h[:offset]), state)
         # An argument region whose summary gives the member no held region (an init candidate during inference): the
         # body has no claim on the object, which blames the argument.
         if values.nil? && region?(src[1])
@@ -5854,6 +6108,7 @@ class LocalLifetime
           if p == 'external'
             access(p, state, h[:mode] == 'read')
             ext_held << [h[:mode], h[:arg]]
+            held_outside[[h[:arg], h[:offset]]] = true unless h[:inner]
             next nil
           end
           if b.start_with?('ended:') || b.start_with?('expired:')
@@ -5864,6 +6119,7 @@ class LocalLifetime
             # Memory a place owns (a vector's element): not tracked, but its owner's loan must be live, and exclusive for a write.
             access(p, state, h[:mode] == 'read')
             ext_held << [h[:mode], h[:arg]]
+            held_outside[[h[:arg], h[:offset]]] = true unless h[:inner]
             next nil
           end
           raise BorrowRefused, 'reference member of untracked memory' if b == 'eh' || ranged?(p)
@@ -5875,8 +6131,10 @@ class LocalLifetime
           [p, root, off, width, own, false]
         end.compact
       end
-      raise BorrowRefused, 'a written reference member may name several places' if h[:mode] == 'write' && places.length > 1
-      [h[:mode], h[:type], places, false]
+      raise BorrowRefused, 'a written reference member may name several places' if h[:mode] == 'write' && places.length > 1 && !@deep_borrows
+      out = [h[:mode], h[:type], places, false]
+      held_at[[h[:arg], h[:offset]]] = out unless h[:inner]
+      out
     end
     # An object reached in external (or owned) memory is no place, so the overlap check below cannot compare it: it may be
     # the memory another argument reaches (`f(*a, w)` with w's member bound to *b, a == b). A write of it, or any access
@@ -5937,14 +6195,20 @@ class LocalLifetime
     held_before = {} # what a member that an into effect may set held before the call, where the argument may be one of several
     if @deep_borrows
       summary[:into].each do |t|
-        places = resolved[t[:arg]][2]
+        places = (t[:inner] ? held_at[[t[:arg], t[:offset]]] : resolved[t[:arg]])[2]
         next unless places.length > 1
-        places.each { |_p, root, off, *_rest| held_before[pointer_key(root, off + t[:offset], 8)] = held_values(root, off + t[:offset], state) || ['unknown'] }
+        at = t[:inner] || t[:offset]
+        places.each { |_p, root, off, *_rest| held_before[pointer_key(root, off + at, 8)] = held_values(root, off + at, state) || ['unknown'] }
       end
     end
     loaded = {}
     ((summary[:alias] || []).map { |a| [a, false] } + summary[:into].map { |t| [t[:source], true] }).each do |a, raw|
-      loaded[a.object_id] = loaded_values(resolved[a[:arg]], a[:offset], state, a[:exact], raw) if a[:loaded]
+      next unless a[:loaded]
+      next loaded[a.object_id] = loaded_values(resolved[a[:arg]], a[:offset], state, a[:exact], raw) unless a[:inner]
+      # Through the held object: what each of its places holds, and external memory's where it may be there.
+      key = [a[:arg], a[:offset]]
+      values = held_at[key][2].empty? ? [] : loaded_values(held_at[key], a[:inner], state, a[:exact], raw)
+      loaded[a.object_id] = held_outside[key] ? (values + ['external']).uniq : values
     end
     tied = SYSTEM_TIED[x[2].name]
     check_tied_range(resolved, tied, state, args) if tied
@@ -6061,7 +6325,12 @@ class LocalLifetime
           # Nor does it rebind a plain pointer member that its own summary reaches (held K OFF MODE): its body is checked not to,
           # (check_contract_exit). The member's entry, or its absence (the held region's loan), stays as it was.
           before = @deep_borrows ? slot_pointer_values(root, state) + (state[linger_key(root)] || []) : nil
-          kept_plain = ((summary[:held] || []).select { |h| h[:plain] } + (summary[:intact] || [])).select { |h| h[:arg] == index }.map { |h| [off + h[:offset], state[pointer_key(root, off + h[:offset], 8)]] }
+          kept_plain = ((summary[:held] || []).select { |h| h[:plain] } + (summary[:intact] || [])).select { |h| h[:inner].nil? && h[:arg] == index }.map { |h| [off + h[:offset], state[pointer_key(root, off + h[:offset], 8)]] }
+          # The same for the members of a held object.
+          if index >= summary[:args].length && (outer = summary[:held][index - summary[:args].length])
+            nested = (summary[:held] + (summary[:intact] || [])).select { |h| h[:inner] && outer[:inner].nil? && h[:arg] == outer[:arg] && h[:offset] == outer[:offset] }
+            kept_plain += nested.map { |h| [off + h[:inner], state[pointer_key(root, off + h[:inner], 8)]] }
+          end
           apply_call_output(root, off, width, ty, state, false, places.length > 1)
           linger(root, before, state) if before
           kept.each { |o, v| state[pointer_key(root, o, 8)] = v if v }
@@ -6126,8 +6395,9 @@ class LocalLifetime
     # that pointer: into argument memory under a summary it is an escape, as a store there is (weak_store).
     stored = {}
     summary[:into].each_with_index do |t, k|
-      dest = resolved[t[:arg]]
-      if dest[4]
+      dest = t[:inner] ? held_at[[t[:arg], t[:offset]]] : resolved[t[:arg]]
+      at = t[:inner] || t[:offset]
+      if dest[4] || (t[:inner] && held_outside[[t[:arg], t[:offset]]])
         # The destination is memory the checker does not track (external, or owned by a place): the pointer stored there
         # outlives this call, so it may be external memory only, as for a store through external storage (a pointer to
         # a local, or one that may name one, is refused).
@@ -6144,13 +6414,13 @@ class LocalLifetime
       values = a[:null] ? [] : a[:external] ? ['external'] : a[:loaded] ? loaded[a.object_id] : source_values(a, resolved, state, implicit['into' + k.to_s])
       if @regions.values.any? { |r| r[:name] == root }
         raise BorrowRefused, 'store of unknown pointer provenance into argument memory' if values.include?('unknown')
-        diagnostic('contract-escape', root) if pointer_transfer(values).any? { |q| !escape_ok?(root, off + t[:offset], q) }
+        diagnostic('contract-escape', root) if pointer_transfer(values).any? { |q| !escape_ok?(root, off + at, q) }
       end
       # Several effects for one pointer (std::minmax's `first` may be either argument) say it may point into any of the sources: the union.
-      key = pointer_key(root, off + t[:offset], 8)
+      key = pointer_key(root, off + at, 8)
       # With (intact K OFF) too, the callee may have left the pointer as it was.
-      if (summary[:intact] || []).any? { |i| i[:arg] == t[:arg] && i[:offset] == t[:offset] }
-        values = (values + (held_values(root, off + t[:offset], state) || ['unknown'])).uniq
+      if (summary[:intact] || []).any? { |i| i[:inner] == t[:inner] && i[:arg] == t[:arg] && i[:offset] == t[:offset] }
+        values = (values + (held_values(root, off + at, state) || ['unknown'])).uniq
       end
       values = (values + held_before[key]).uniq if dest[2].length > 1
       state[key] = stored[key] ? (state[key] + values).uniq : values
@@ -6186,7 +6456,7 @@ class LocalLifetime
   def held_owned_values(a, summary, resolved, state)
     out = []
     (summary[:held] || []).each do |h|
-      next unless h[:arg] == a[:arg]
+      next unless h[:arg] == a[:arg] && h[:inner].nil?
       arg = resolved[a[:arg]]
       if arg[4] && external_only?(arg[5])
         out << 'external'
@@ -6731,6 +7001,13 @@ class LocalLifetime
         places.each { |p| scalar_read_of_pointer(p, width, state) }
         []
       end
+    when 'tag-of'
+      # The tag mrustc's cleanup of a partly moved enum tests (monomir-to-pathb's drop_switch?): no use of the value, whose
+      # moved part may hold the tag's bytes.
+      raise BadIR, 'tag-of form' unless x.length == 3 && @deep_borrows && bh(x[1]) != 'ptr'
+      borrow_scalar_type!(x[1])
+      value(x[2], state)
+      []
     when 'bitcast'
       v = value(x[2], state)
       raise BorrowRefused, 'pointer cast without provenance' if bh(x[1]) == 'ptr' && v.empty?
@@ -6782,7 +7059,7 @@ class LocalLifetime
 
   def transfer(x, state)
     @cur_loc = @locs[x.object_id]
-    arities = {'join'=>[1], 'function-exit'=>[1], 'drop-live'=>[2], 'drop-state'=>[2], 'drop-state-if-live'=>[2], 'drop-vacant'=>[2], 'drop-maybe'=>[2], 'unreachable'=>[1], 'decl'=>[3], 'scope-end'=>[2],
+    arities = {'join'=>[1], 'function-exit'=>[1], 'drop-live'=>[2], 'drop-state'=>[2], 'drop-state-if-live'=>[2], 'drop-vacant'=>[2, 3], 'variant-is'=>[3], 'drop-maybe'=>[2], 'unreachable'=>[1], 'decl'=>[3], 'scope-end'=>[2],
                'let'=>[4], 'set'=>[3, 4], 'store'=>[4], 'return'=>[1,2],
                'condition'=>[2], 'eval'=>[2], 'nonnull'=>[2], 'bounds'=>[3], 'rref-arg'=>[2], 'loan-end'=>[2], 'zero-fill'=>[3], 'copy'=>[4, 5], 'move'=>[3, 4], 'readonly'=>[2]}
     sizes = arities[bh(x)]
@@ -6794,6 +7071,8 @@ class LocalLifetime
       check_pending_drops(state)
     when 'drop-live', 'drop-state', 'drop-state-if-live', 'drop-vacant', 'drop-maybe'
       return drop_event(x, state)
+    when 'variant-is'
+      return variant_is(x, state)
     when 'assume-flag'
       # A flag known to hold the other constant on every path (a conditional temporary made on every path, stored 1 just
       # before its guarded destructor): this arm is no path, so nothing flows into it.
@@ -6813,6 +7092,20 @@ class LocalLifetime
       state.delete(linger_key(root))
       prefix = "pointer:#{@slot_info[root][0]}:"
       state.keys.each { |key| state[key] = [] if key.start_with?(prefix) }
+    when 'through-mut'
+      # (through-mut ADDR): the `&mut` stored at ADDR is written through, which needs the place that holds it to itself: a loan
+      # of that place, a shared one too, conflicts. Reading the reference there is a statement of its own.
+      raise BadIR, 'through-mut form' unless x.length == 2
+      exclusive_use(value(x[1], state), 8, state)
+    when 'may-hold'
+      # (may-hold DEST SOURCE...): the signature of the function called lets it leave the references SOURCE in DEST (or make its
+      # result, DEST, of them), whatever its body does: their loans are needed while what DEST names is used. DEST is (at "SLOT") or
+      # (behind "SLOT"), what the pointer in the slot refers to. SOURCE is the pointer at an offset of either, or all of them.
+      raise BadIR, 'may-hold form' unless x.length > 2 && x.drop(1).all? { |s| %w[at behind].include?(bh(s)) && s[1].is_a?(IRStr) }
+      values = held_values_of(x.drop(2), state)
+      # (a parameter's loan has no end in the body)
+      values = values.reject { |v| (b = base_origin(v)).start_with?('loan:') && @regions.values.any? { |r| r[:name] == b[5..-1] } }
+      held_places(x[1], state).each { |root, *_rest| linger(root, values, state) } unless values.empty?
     when 'let-go'
       # (let-go ADDR): the drop of a Vec<&T> forgets the reference stored there. That uses no reference (#[may_dangle]).
       raise BadIR, 'let-go form' unless x.length == 2
@@ -6858,6 +7151,7 @@ class LocalLifetime
         origins << 'loan:' + id
         state['loan:' + id] = ['ended']
       end
+      end_lingering(state, origins, 'ended:' + name) if @deep_borrows
       invalidate_pointers(state, origins, 'ended:' + name)
     when 'loan-end'
       raise BadIR, 'loan-end form' unless x[1].is_a?(IRStr)
@@ -6946,7 +7240,7 @@ class LocalLifetime
         raise BorrowRefused, 'store of unknown pointer provenance into argument memory' if v.include?('unknown')
         diagnostic('contract-escape', a[0]) if v.any? { |p| !escape_ok?(a[0], a[1], p) }
       end
-      track_drop_write(a[0], a[1], width, state, zero ? nil : x[1])
+      track_drop_write(a[0], a[1], width, state, zero ? nil : x[1], dest[0])
       write_memory(a[0], a[1], width, state, !zero && bh(x[1]) == 'ptr' ? v : nil)
       # the variable holds the stored value, when it is a known one (sym_value), until the next write of it
       state[sval_key(a[0], a[1], width)] = [stored_sym] if stored_sym && sval_slot(x[2]) == [a[0], a[1]]
@@ -7108,6 +7402,7 @@ class LocalLifetime
         origins << 'loan:' + id
         state['loan:' + id] = ['ended']
       end
+      end_lingering(state, origins, 'ended:' + name) if @deep_borrows
       invalidate_pointers(state, origins, 'ended:' + name)
     end
     if frame
@@ -7333,6 +7628,54 @@ class LocalLifetime
 
   def slots_live_after(id, live)
     (@nodes[id][1] + (@exc[id] || []).map(&:first)).flat_map { |succ| live[succ] || [] }.uniq
+  end
+
+  # The places that a (at "SLOT") or (behind "SLOT") of a may-hold names: [root, offset, width].
+  def held_places(form, state)
+    slot = bname(form[1])
+    raise BadIR, 'may-hold names no slot' unless @slot_info[slot]
+    return [[slot, 0, @slot_info[slot][1]]] if form[0] == 'at'
+    (state[pointer_key(slot, 0, 8)] || []).filter_map do |p|
+      next if p == 'external' || p == 'unknown' || ranged?(p) || owned_loan(base_origin(p))
+      root, off, own = address(p)
+      next unless root && @slot_info[root]
+      [root, off, own ? [@loans[own][3] + @loans[own][4] - off, 0].max : @slot_info[root][1] - off]
+    end
+  end
+
+  # What the sources of a may-hold hold.
+  def held_values_of(sources, state)
+    sources.flat_map do |s|
+      held_places(s, state).flat_map { |root, off, width| s[2] == 'all' ? pointers_in(root, off, width, state) : pointers_in(root, off + @layouts.number(s[2]), 8, state) }
+    end.uniq
+  end
+
+  # The pointers stored in WIDTH bytes at OFF of ROOT.
+  def pointers_in(root, off, width, state)
+    prefix = "pointer:#{@slot_info[root][0]}:"
+    found = []
+    state.each do |key, values|
+      next unless key.start_with?(prefix)
+      parts = key.split(':')
+      found.concat(values) if overlaps(off, width, parts[2].to_i, parts[3].to_i)
+    end
+    found.uniq
+  end
+
+  # The live loans that conflict with an exclusive use of WIDTH bytes at each of ORIGINS.
+  def exclusive_use(origins, width, state)
+    with_alternatives(origins) do
+      origins.each do |p|
+        next if p == 'external' || p == 'unknown' || ranged?(p) || owned_loan(base_origin(p))
+        name, off, own = address(p)
+        next unless name
+        @loans.each do |id, loan|
+          next if id == own || (own && @ancestors[own].include?(id)) || loan[0] != name || !(state['loan:' + id] || []).include?('active')
+          next if !overlaps(off, width, loan[3], loan[4]) || loan_kind(id, state) == 'addr' || (@alternatives && @alternatives[id])
+          diagnostic('loan-conflict', name + '[' + off.to_s + '..' + (off + width).to_s + '] (' + id + ')')
+        end
+      end
+    end
   end
 
   # The locals that a statement gives a new value or new storage whole, which ends what they held.
@@ -7616,8 +7959,22 @@ class SummaryInference
           break if form
         end
       end
+      # Then a Rust function's members of those members (`q.w.r`).
+      if form.nil? && @no_external && @last_refusal && @last_refusal.include?('provenance')
+        @ptr_nested_pass = true
+        members.each do |m|
+          @ptr_held_only = members.length > 1 ? m : nil
+          form = search_plain(f)
+          break if form
+        end
+        if form.nil? && members.length > 1
+          @ptr_held_only = nil
+          form = search_plain(f)
+        end
+      end
     ensure
       @ptr_held_pass = false
+      @ptr_nested_pass = false
       @ptr_held_only = nil
     end
     form
@@ -7696,6 +8053,7 @@ class SummaryInference
         next unless desc && kind != 'sret'
         @layouts.loaded_pointers(ty).keys.sort.first(LOADED_CANDIDATES).each { |off| aliases << [i, ['loaded', off], readonly] }
       end
+      nested_members(slots).each { |i, at, _pointee, _w| aliases << [i, ['loaded'] + at, readonly] } if @ptr_nested_pass
     elsif !(ret == 'void' || BorrowLayouts::PRIMITIVES.key?(ret))
       return nil
     end
@@ -7717,6 +8075,23 @@ class SummaryInference
     aliases.each do |a|
       form = search_modes(f, name, ret, slots, a && with_declared.call([a]), returned)
       return form if form
+    end
+    if @ptr_nested_pass && bh(ret) != 'ptr'
+      # Members of held objects that the body sets: to an argument, to what an argument's member refers to, or to null; on every
+      # path, or on some.
+      items = nested_members(slots).select { |m| m[3] }.flat_map do |k, at, pointee, _w|
+        binds = result_sources(slots, k, at, pointee)
+        slots.each_with_index.filter_map do |(_r, ty, desc, kind), j|
+          next unless j != k && desc && kind != 'byval' && kind != 'sret' && same_type?(unconst_type(ty), unconst_type(pointee))
+          binds << [k, at, j, ['from-arg', j.to_s, '0', kind == 'readonly' || slots[j][4] ? 'shared' : 'exclusive']]
+        end
+        binds.uniq + [[k, at, nil, ['null']]]
+      end
+      [items, items + items.map { |k, at, _j, _src| [k, at, nil, ['intact']] }.uniq].each do |try|
+        next if try.empty? || try.length > RESULT_CANDIDATES
+        form = search_modes(f, name, ret, slots, nil, [], try)
+        return form if form
+      end
     end
     unless bh(ret) == 'ptr'
       # A copy of pointer members from one argument, or an object of the same type within it, into another (an
@@ -7822,16 +8197,39 @@ class SummaryInference
     search_modes(f, name, ret, slots, :external, [])
   end
 
+  # The region and offset that an into effect's member O of argument K is, in a body.
+  def into_place(slots, k, o)
+    o.is_a?(Array) ? ["*#{slots[k][0]}@#{o[0]}", o[1]] : ['*' + slots[k][0], o]
+  end
+
+  # The members of the objects that the arguments' own members refer to (`q.w.r`): [argument, [OFF, INNER], pointee, writable].
+  def nested_members(slots)
+    out = []
+    slots.each_with_index do |(_reg, ty, desc, kind), i|
+      next if kind == 'sret' || !(desc || kind == 'byval')
+      member_offsets(ty).each do |off|
+        next if @ptr_held_only && @ptr_held_only != [i, off]
+        t = @layouts.plain_pointer_type(ty, off)
+        next unless t
+        @layouts.rust_pointer_offsets(t[0]).each do |inner|
+          u = @layouts.plain_pointer_type(t[0], inner)
+          out << [i, [off, inner], u[0], kind != 'readonly' && !t[1]] if u
+        end
+      end
+    end
+    out
+  end
+
   # A read or write argument whose bytes the verified body never accessed becomes addr, the weaker effect, if the body still
   # verifies with it: its callers then need not initialize what they pass (an address taken by std::addressof).
   # A summary whose loaded sources all verify as exact, (loaded K OFF exact): the body returns or stores the pointer
   # it loaded, not one it moved, so a caller keeps that pointer as it is (it need not point into an array). Checked
   # again with every loaded source exact; else the summary stays as it was.
   def exact_loaded(f, name, form)
-    exact = lambda { |src| bh(src) == 'loaded' && src.length == 3 ? src + ['exact'] : src }
+    exact = lambda { |src| bh(src) == 'loaded' && src[-1] != 'exact' ? src + ['exact'] : src }
     returns = form[2].each_with_index.map do |g, i|
       next g if i < 2 || !g.is_a?(Array)
-      bh(g) == 'into' && g.length == 4 ? g[0, 3] + [exact.call(g[3])] : exact.call(g)
+      bh(g) == 'into' ? g[0..-2] + [exact.call(g[-1])] : exact.call(g)
     end
     return form if returns == form[2]
     candidate = form.dup
@@ -7854,8 +8252,18 @@ class SummaryInference
     form[6].drop(1).each_with_index do |(mode, ty), i|
       next unless mode == 'write'
       @layouts.rust_pointer_offsets(ty).each do |off|
-        next if form[2].any? { |g| g.is_a?(Array) && %w[held into].include?(g[0]) && g[1] == i.to_s && g[2] == off.to_s }
+        next if form[2].any? { |g| g.is_a?(Array) && %w[held into].include?(g[0]) && g.length != 5 && g[1] == i.to_s && g[2] == off.to_s }
         members << ['intact', i.to_s, off.to_s]
+      end
+    end
+    # The members of the held objects that the body writes.
+    form[2].each do |g|
+      next unless g.is_a?(Array) && g[0] == 'held' && g.length == 4 && g[3] == 'write'
+      t = @layouts.plain_pointer_type(form[6][1 + g[1].to_i][1], g[2].to_i)
+      next unless t
+      @layouts.rust_pointer_offsets(t[0]).each do |inner|
+        members << ['intact', g[1], g[2], inner.to_s] unless form[2].any? { |h| h.is_a?(Array) && h.length == 5 && %w[held into].include?(h[0]) && h[1, 3] == [g[1], g[2], inner.to_s] } ||
+                                                             form[2].include?(['intact', g[1], g[2], inner.to_s])
       end
     end
     return form if members.length > INTACT_CANDIDATES
@@ -7871,7 +8279,10 @@ class SummaryInference
       end
       return candidate if verified?(verified)
       rebound = verified.rebound.map { |k| [k[0], k[1].to_s] }
-      members = members.reject { |m| rebound.include?(['*' + f[3].drop(1)[m[1].to_i][1], m[2]]) }
+      members = members.reject do |m|
+        base = '*' + f[3].drop(1)[m[1].to_i][1]
+        rebound.include?(m.length == 4 ? [base + '@' + m[2], m[3]] : [base, m[2]])
+      end
     end
     form
   end
@@ -7884,7 +8295,7 @@ class SummaryInference
     form[6].drop(1).each_with_index do |(mode, ty), i|
       next unless %w[init write].include?(mode)
       @layouts.rust_pointer_offsets(ty).each do |off|
-        next if form[2].any? { |g| g.is_a?(Array) && %w[held into intact].include?(g[0]) && g[1] == i.to_s && g[2] == off.to_s }
+        next if form[2].any? { |g| g.is_a?(Array) && %w[held into intact].include?(g[0]) && g[1] == i.to_s && g[2] == off.to_s && (g[0] == 'held' || !g[3].is_a?(String)) }
         members << [i.to_s, off.to_s, mode]
       end
     end
@@ -7936,10 +8347,10 @@ class SummaryInference
     held = returns.select { |g| g.is_a?(Array) && g[0] == 'held' }
     return [form, checker] if held.empty?
     kept = held.map do |g|
-      region = '*' + slots[g[1].to_i][0] + '@' + g[2]
+      region = '*' + slots[g[1].to_i][0] + '@' + g[2] + (g.length == 5 ? '@' + g[3] : '')
       # (a member that the summary also names as a loaded source has an entry, whose use the accesses show)
       next nil unless checker.held_used[region] || (checker.touched[region] && f.any? { |x| bh(x) == 'infer-intact' })
-      [g[0], g[1], g[2], checker.held_written[region] ? 'write' : 'read']
+      g[0..-2] + [checker.held_written[region] ? 'write' : 'read']
     end.compact
     return [form, checker] if kept == held
     narrowed = form.dup
@@ -8012,12 +8423,13 @@ class SummaryInference
     # A closure that holds the this of an argument is not returned to the caller (an into effect from an argument): the object may
     # be on the heap or freed while the closure lives, which no loan states; the caller has no contract, so it is refused.
     return nil if intos.any? { |k, o, _j, src| !%w[loaded intact null].include?(src[0]) && @layouts.this_offsets(slots[k][1]).include?(o) }
-    intos.each do |k, _o, j, src|
+    intos.each do |k, o, j, src|
       if %w[intact null].include?(src[0])
+        next if o.is_a?(Array)
         choices[k] = choices[k].select { |c| c[0] == 'write' || (src[0] == 'null' && c[0] == 'init') }
         next
       end
-      choices[k] = choices[k].select { |c| %w[init write].include?(c[0]) }
+      choices[k] = choices[k].select { |c| %w[init write].include?(c[0]) } unless o.is_a?(Array) # (the held object is written)
       if src[0] == 'loaded'
         choices[j] = choices[j].select { |c| %w[read write].include?(c[0]) } unless slots[j][3] == 'byval'
       else
@@ -8043,13 +8455,17 @@ class SummaryInference
         returns << if a[1] == 'owned'
                      ['owned', a[0].to_s, kind]
                    elsif a[1].is_a?(Array)
-                     ['loaded', a[0].to_s, a[1][1].to_s]
+                     ['loaded', a[0].to_s] + a[1].drop(1).map(&:to_s)
                    else
                      ['from-arg', a[0].to_s, a[1].to_s, kind]
                    end
       end
       # Into effects (see search): the destination initialized or written, the source read or written.
-      intos.each { |k, o, _j, src| returns << (src[0] == 'intact' ? ['intact', k.to_s, o.to_s] : ['into', k.to_s, o.to_s, src]) }
+      # (O is [OFF, INNER] for a member of a held object)
+      intos.each do |k, o, _j, src|
+        at = o.is_a?(Array) ? o.map(&:to_s) : [o.to_s]
+        returns << (src[0] == 'intact' ? ['intact', k.to_s] + at : ['into', k.to_s] + at + [src])
+      end
       returns << ['success', kinds[succ]] if succ >= 0
       # Each reference member of a read or write argument: its object is reachable, read (a const member) or written.
       # The body's run says which it reaches and writes, and the final summary keeps those only (see held_narrow).
@@ -8064,7 +8480,13 @@ class SummaryInference
         member_offsets(ty).each do |off|
           next if @ptr_held_only && @ptr_held_only != [i, off]
           t = @layouts.plain_pointer_type(ty, off)
-          returns << ['held', i.to_s, off.to_s, t[1] ? 'read' : 'write'] if t
+          next unless t
+          returns << ['held', i.to_s, off.to_s, t[1] ? 'read' : 'write']
+          next unless @ptr_nested_pass
+          @layouts.rust_pointer_offsets(t[0]).each do |inner|
+            u = @layouts.plain_pointer_type(t[0], inner)
+            returns << ['held', i.to_s, off.to_s, inner.to_s, u[1] ? 'read' : 'write'] if u
+          end
         end
       end
       # Verified as may-throw, so a throwing body is not a contract violation. The final form says what the
@@ -8105,9 +8527,9 @@ class SummaryInference
                    when 'intact' then next true
                    when 'null' then ['null', nil]
                    when 'from-arg' then ['*' + slots[j][0], src[2].to_i]
-                   else ['*' + slots[j][0] + '@' + src[2].to_s, nil]
+                   else ['*' + slots[j][0] + '@' + src[2].to_s + (src.length > 3 && src[3] != 'exact' ? '@' + src[3].to_s : ''), nil]
                    end
-          checker.into_used.include?(['*' + slots[k][0], o] + source)
+          checker.into_used.include?(into_place(slots, k, o) + source)
         end
         if used.length < intos.length && f.any? { |x| bh(x) == 'infer-intact' }
           intos = used
@@ -8127,7 +8549,7 @@ class SummaryInference
       # pointer) are dropped, and the rest tried again.
       if !intos.empty? && !checker.into_mismatch.empty? &&
          checker.errors.all? { |e| e.split(': ', 3)[1] == 'contract-into-mismatch' || body_error?(checker, e) }
-        intos = intos.reject { |k, o, _j, _src| checker.into_mismatch.include?(['*' + slots[k][0], o]) }
+        intos = intos.reject { |k, o, _j, _src| checker.into_mismatch.include?(into_place(slots, k, o)) }
         return nil if intos.empty?
         next
       end

@@ -11,14 +11,15 @@
 +	int up; /* guarded: how far the locals move up, over the spilled registers */
 @@ -533,0 +540 @@
 +extern int nullfault;   /* -N (nfcxx): page 0 is not mapped: an access through a null pointer stops the program */
-@@ -536,0 +544,3 @@
+@@ -536,0 +544,4 @@
 +extern int stackguard;
++extern int nosibcall;
 +int guardframe(Fn *);
 +int guardslot(Fn *, int);
-@@ -635,0 +646,2 @@
+@@ -635,0 +647,2 @@
 +void coldblocks(Fn *);   /* the unlikely blocks of loops (nfcxx) */
 +void linkblocks(Fn *);   /* the order of the blocks in the code (nfcxx) */
-@@ -692,0 +705,4 @@
+@@ -692,0 +706,4 @@
 +void presel(Fn *);
 +void nullck(Fn *);   /* the null checks that a fault makes needless (nfcxx, -N) */
 +int ispow2(uint64_t);
@@ -356,6 +357,11 @@
 @@ -1173 +1326 @@
 -		seljmp(b, fn);
 +		seljmp(b, num, fn);
+--- a/amd64/sysv.c
++++ b/amd64/sysv.c
+@@ -699 +699 @@
+-	if (!nostack || b->jmp.type != Jret0 || !req(i1->arg[1], R))
++	if (nosibcall || !nostack || b->jmp.type != Jret0 || !req(i1->arg[1], R))
 --- a/arm64/emit.c
 +++ b/arm64/emit.c
 @@ -155 +155 @@
@@ -513,7 +519,8 @@
 +++ b/main.c
 @@ -9,0 +10 @@
 +int nullfault;
-@@ -10,0 +12,27 @@
+@@ -10,0 +12,28 @@
++int nosibcall;	/* -S: no tail calls, every caller keeps its frame (gcc's -fno-optimize-sibling-calls; amd64_sysv) */
 +int stackguard;	/* -G strong|all: a guard word above the locals, checked before each return (amd64_sysv, arm64) */
 +
 +/* The frame of a function with a guard word, from the bottom: the spilled registers, the locals, the guard (16 bytes).
@@ -541,10 +548,10 @@
 +		return s;
 +	return s < fn->locs ? s + fn->up : s - fn->locs;
 +}
-@@ -74,2 +101,0 @@
+@@ -74,2 +102,0 @@
 -	uint n;
 -
-@@ -130,0 +157,8 @@
+@@ -130,0 +158,8 @@
 +	filluse(fn);
 +	presel(fn);
 +	filluse(fn);
@@ -553,14 +560,14 @@
 +		fillcfg(fn);
 +		filluse(fn);
 +	}
-@@ -134,0 +169,2 @@
+@@ -134,0 +170,2 @@
 +	if (strncmp(T.name, "amd64", 5) == 0)
 +		coldblocks(fn);
-@@ -135,0 +172,3 @@
+@@ -135,0 +173,3 @@
 +	if (strcmp(T.name, "amd64_sysv") == 0)
 +		for (Blk *b=fn->start; b; b=b->link)	/* an interpreter loop's dispatch keeps its addresses */
 +			b->jtrel = b->jmp.type == Jjtab && !(b->ntab >= 32 && b->loop > 1);
-@@ -142,6 +181 @@
+@@ -142,6 +182 @@
 -	for (n=0;; n++)
 -		if (n == fn->nblk-1) {
 -			fn->rpo[n]->link = 0;
@@ -568,10 +575,10 @@
 -		} else
 -			fn->rpo[n]->link = fn->rpo[n+1];
 +	linkblocks(fn);
-@@ -172 +206 @@
+@@ -172 +207 @@
 -	while ((c = getopt(ac, av, "hd:m:no:pt:UAVFRYC")) != -1)
-+	while ((c = getopt(ac, av, "hd:m:nNo:pt:UAVFRYCG:")) != -1)
-@@ -189,0 +224,10 @@
++	while ((c = getopt(ac, av, "hd:m:nNo:pt:UAVFRYCG:S")) != -1)
+@@ -189,0 +225,13 @@
 +			break;
 +		case 'G':
 +			if (strcmp(optarg, "strong") != 0 && strcmp(optarg, "all") != 0) {
@@ -582,6 +589,9 @@
 +			break;
 +		case 'N':
 +			nullfault = 1;
++			break;
++		case 'S':
++			nosibcall = 1;
 --- a/ops.h
 +++ b/ops.h
 @@ -46,0 +47 @@
