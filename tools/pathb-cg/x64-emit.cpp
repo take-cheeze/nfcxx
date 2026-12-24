@@ -21,7 +21,7 @@ struct X64Emit : Emit {
     if (ia32 && size == 8) size = 4;
     o += '%';
     if (isfreg(g)) {
-      t("xmm");
+      t(size == 32 ? "ymm" : "xmm");
       n(g - XMM0);
     } else
       t(Names[g][size == 1 ? 0 : size == 2 ? 1 : size == 4 ? 2 : 3]);
@@ -173,13 +173,16 @@ struct X64Emit : Emit {
     }
     return false;
   }
+  bool vex = false;   // in a loop of 32-byte vectors, where an instruction of SSE would wait for the high halves of the registers
+  void v(const char *s) { t(vex ? "\tv" : "\t"), t(s); }
   void move(int d, int s, int size) {
     if (d == s) return;
     if (isfreg(d - 1)) {
-      t("\tmovaps ");
-      r(s, 16);
+      v("movaps ");
+      size = size == 32 ? 32 : 16;
+      r(s, size);
       comma();
-      r(d, 16);
+      r(d, size);
     } else {
       op("mov", size);
       r(s, size);
@@ -238,21 +241,50 @@ struct X64Emit : Emit {
     if (cfi && state) t("\t.cfi_restore_state\n");
   }
 
+  void vector(const MIns &i) {   // MVec in VEX, whose result has a register of its own
+    static const char *const Names[] = {"add", "sub", "mul", "div", "and", "andn", "or", "xor", "sll", "srl", "sra", "cmpeq", "cmpgt", "unpckl"};
+    const bool w = i.size == W || i.size == S, fp = isfp(i.size);
+    const int z = i.sz;
+    switch (i.cc) {
+      case VBcast:
+        if (!fp) t(w ? "\tvmovd " : "\tvmovq "), r(i.a, w ? 4 : 8), comma(), r(i.d, 16), nl();
+        t(!fp ? w ? "\tvpbroadcastd " : "\tvpbroadcastq " : w ? "\tvbroadcastss " : z == 32 ? "\tvbroadcastsd " : "\tvmovddup ");
+        r(fp ? i.a : i.d, 16);
+        break;
+      case VShuf: t("\tvpshufd $"), n(i.imm), comma(), r(i.a, z); break;
+      case VLow:
+        if (fp) return move(i.d, i.a, 16);
+        t(w ? "\tvmovd " : "\tvmovq "), r(i.a, 16), comma(), r(i.d, w ? 4 : 8);
+        return nl();
+      case VHalf: t("\tvextracti128 $1, "), r(i.a, 32); break;
+      case VPair: t("\tvinserti128 $1, "), r(i.b, 16), comma(), r(i.a, 32); break;
+      case VMull: t("\tvpmulld "), src(i, i.b, z), comma(), r(i.a, z); break;
+      default:
+        t(fp ? "\tv" : "\tvp"), t(Names[i.cc]);
+        if (fp) t(w ? "ps " : "pd ");
+        else if (i.cc == VMul) t("udq ");
+        else if (i.cc == VUnpk) t("dq ");
+        else if (i.cc >= VAnd && i.cc <= VXor) o += ' ';
+        else t(w ? "d " : "q ");
+        src(i, i.b, z), comma(), r(i.a, z);
+    }
+    comma(), r(i.d, z), nl();
+  }
+
   void ins(const MIns &i, bool last) {
     if (ia32 && ins32(i)) return;
     switch (i.op) {
       case MMov: return move(i.d, i.a, i.sz);
       case MFmov:
-        t(i.sz == 8 ? "\tmovq " : "\tmovd ");
+        v(i.sz == 8 ? "movq " : "movd ");
         r(i.a, i.sz);
         comma();
         r(i.d, i.sz);
         return nl();
       case MImm:
         if (i.fp) {
-          t("\txorps ");
-          r(i.d, 16);
-          comma();
+          v("xorps ");
+          for (int k = vex; k >= 0; k--) r(i.d, 16), comma();
           r(i.d, 16);
           return nl();
         }
@@ -336,7 +368,7 @@ struct X64Emit : Emit {
         return nl();
       }
       case MLoad:
-        if (i.fp) t(i.size == 4 ? "\tmovss " : i.size == 8 ? "\tmovsd " : "\tmovups ");
+        if (i.fp) v(i.size == 4 ? "movss " : i.size == 8 ? "movsd " : i.sz == 32 && i.size == 16 ? "broadcasti128 " : "movups ");
         else if (i.size == 8) t("\tmovq ");
         else if (i.size == 4) t(i.sign && i.sz == 8 ? "\tmovslq " : "\tmovl ");
         else {
@@ -347,10 +379,10 @@ struct X64Emit : Emit {
         }
         mem(i.mem);
         comma();
-        r(i.d, i.sign ? i.sz : i.size == 8 ? 8 : 4);
+        r(i.d, i.fp ? i.sz : i.sign ? i.sz : i.size == 8 ? 8 : 4);
         return nl();
       case MStore:
-        if (i.fp && !i.hasimm) t(i.size == 4 ? "\tmovss " : i.size == 8 ? "\tmovsd " : "\tmovups ");
+        if (i.fp && !i.hasimm) v(i.size == 4 ? "movss " : i.size == 8 ? "movsd " : "movups ");
         else op("mov", i.size);
         if (i.hasimm) {
           o += '$';
@@ -388,16 +420,16 @@ struct X64Emit : Emit {
       case MAlu: {
         static const char *const Int[9] = {"add", "or", "", "", "and", "sub", "xor", "", "imul"};
         if (i.alu >= AluFadd) {
-          if (i.alu >= AluFxor) t(i.alu == AluFxor ? "\txorps " : "\tandps ");
+          if (i.alu >= AluFxor) v(i.alu == AluFxor ? "xorps " : "andps ");
           else {
             static const char *const Fp[4] = {"add", "sub", "mul", "div"};
-            o += '\t';
-            t(Fp[i.alu - AluFadd]);
+            v(Fp[i.alu - AluFadd]);
             t(fsuf(i.sz));
             o += ' ';
           }
           src(i, i.b, 16);
           comma();
+          if (vex) r(i.d, 16), comma();
           r(i.d, 16);
           return nl();
         }
@@ -508,6 +540,7 @@ struct X64Emit : Emit {
         else rm(i.a, i.sz);
         return nl();
       case MVec: {
+        if (vex) return vector(i);
         bool w = i.size == W, ps = i.size == S, fp = isfp(i.size);
         const char *lane = w ? "d " : "q ";
         const char *name = nullptr;
@@ -581,6 +614,7 @@ struct X64Emit : Emit {
         return nl();
       }
       case MCvt:
+        if (vex) throw Error{"a conversion among vectors of 32 bytes"};
         if (i.fp) {
           if (i.afp) t(i.size == 4 ? "\tcvtss2sd " : "\tcvtsd2ss ");
           else {
@@ -861,6 +895,7 @@ struct X64Emit : Emit {
       }
       if (b.pad >= 0) mark("p", k), t(":\n");
       pad = b.eh;
+      vex = b.wide;
       bool last = next < 0;
       for (size_t z = 0; z < b.ins.size(); z++) {
         line(b.ins[z].loc);
@@ -870,6 +905,7 @@ struct X64Emit : Emit {
       }
       keep = false;
       line(b.loc);
+      if (b.zero) t("\tvzeroupper\n");
       switch (b.jt) {
         case Jjmp:
           if (b.s1 == next) break;

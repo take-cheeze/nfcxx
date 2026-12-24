@@ -146,6 +146,7 @@ int main(int argc, char **argv) {
       if (a == "-p") m.opt.pic = true;
       if (a == "-V") m.opt.vec = true;
       if (a == "-F") m.opt.assoc = true;
+      if (a == "-Y") m.opt.avx = true;
       args.push_back(a);
     } else if (a == "-" || a[0] != '-')
       files.push_back(a);
@@ -164,6 +165,7 @@ int main(int argc, char **argv) {
   }
   m.opt.code16 = code16;
   whole = whole || other || (code16 && !m.opt.ia32);
+  m.opt.avx = m.opt.avx && m.opt.arch == X64;
   if (m.opt.arch != X64) m.opt.vec = m.opt.abs = false;
   if (m.opt.apple || m.opt.win) m.opt.guard = 0, m.opt.pic = false;   // (as QBE: no guard; what is elsewhere says so itself)
   if (m.opt.csky) m.opt.guard = 0, m.opt.pic = m.opt.assoc = false, m.opt.nosib = true, m.opt.nofp = false;   // (as QBE's)

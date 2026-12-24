@@ -673,7 +673,7 @@ struct X64Sel : Sel {
           int64_t lo = f.num(i.a), hi = f.num(i.b);
           o.op = MImm;
           if (lo || hi) {
-            o.op = MLoad;
+            o.op = MLoad;   // (a Y: 16 bytes for both halves)
             o.size = 16;
             o.mem.on = true;
             o.mem.fcon = pool.get(lo, 16, hi);
@@ -681,11 +681,24 @@ struct X64Sel : Sel {
           return out(o);
         }
         o.a = use(i.a, i.cc == VBcast ? i.acls : (uint8_t)X);
-        if (i.cc < VBcast) {
-          o.tied = true;
-          o.comm = i.cc == VAdd || i.cc == VMul || i.cc == VAnd || i.cc == VOr || i.cc == VXor || i.cc == VEq;
+        if (i.cc == VHalf && !i.aux) {
+          o.op = MMov;
+          return out(o);
         }
-        if (i.b) o.b = use(i.b, X);
+        if (i.cc < VBcast || i.cc == VMull) {
+          o.tied = !f.blk[cb].wide;
+          o.comm = i.cc == VAdd || i.cc == VMul || i.cc == VAnd || i.cc == VOr || i.cc == VXor || i.cc == VEq;
+          if (Ref x = i.a, y = i.b; !o.tied && y) {   // (VEX: from any address)
+            Ins *l = loaded(y, p);
+            if (!l && (o.comm || i.cc == VMull)) l = loaded(x, p), std::swap(x, y);
+            if (l && l->cls == i.cls && x != y) {
+              o.mem = address(l->a);
+              o.a = use(x, X);
+              return out(o);
+            }
+          }
+        }
+        if (i.b) o.b = use(i.b, X), o.bmem = f.blk[cb].wide && !o.tied;
         else o.hasimm = true, o.imm = i.aux;
         return out(o);
       }

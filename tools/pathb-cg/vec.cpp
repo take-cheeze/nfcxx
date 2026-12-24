@@ -1,4 +1,4 @@
-// The loop vectorizer: a counted loop whose body works on elements of arrays gets a loop of 16-byte vectors in front of it. The scalar
+// The loop vectorizer: a counted loop whose body works on elements of arrays gets a loop of 16-byte vectors (-Y: 32) in front of it. The scalar
 // loop stays and does what is left.
 //
 //   N:  jnz (i0 cc n), C, H
@@ -12,6 +12,9 @@
 // copied as it is, and only its step has to be known: an access is a vector's when its address goes on by the size of an element. Two
 // accesses of which one writes are of the same address (then they keep their order), a known distance of at least a vector apart, or
 // compared in C.
+//
+// 32-byte vectors (class Y) are in Q, V and R only (Blk::wide), whose instructions all are VEX ones. The end of R clears the high halves of
+// the registers (Blk::zero), so the rest of the function can stay as it is: there is no call and no return with one that is not clear.
 #include <algorithm>
 
 #include "ir.h"
@@ -55,6 +58,8 @@ struct Vectorizer {
   std::vector<int32_t> body;
   int esz = 0;             // the bytes of an element
   bool sgn = false;
+  int vs = 16;             // the bytes of a vector, and its class
+  uint8_t vc = X;
   Ref first = 0;           // the induction that the loop's test is of
 
   Ins *def(Ref r) {
@@ -214,7 +219,7 @@ struct Vectorizer {
     i.a = a;
     i.b = b;
     i.aux = aux;
-    return put(i, o == VLow ? e : (uint8_t)X);
+    return put(i, o == VLow ? e : vc);
   }
   Ref vconst(uint64_t lo, uint64_t hi) { return vec(VConst, L, f.number((int64_t)lo), f.number((int64_t)hi)); }
   static uint64_t twice(int64_t v) { return (uint64_t)(uint32_t)v | (uint64_t)v << 32; }
@@ -262,6 +267,17 @@ struct Vectorizer {
     at = was;
     return v;
   }
+  Ref ramp(uint8_t e, uint64_t c) {                // 0, c, 2 * c ...
+    int32_t was = at;
+    uint8_t w = vc;
+    at = Q, vc = X;
+    auto from = [&](uint64_t k) { return e == L ? vconst(k * c, (k + 1) * c) : vconst((uint32_t)(k * c) | (k + 1) * c << 32, (uint32_t)((k + 2) * c) | (k + 3) * c << 32); };
+    Ref r = from(0), h = w == Y ? from(e == L ? 2 : 4) : 0;
+    vc = w;
+    if (h) r = vec(VPair, L, r, h);
+    at = was;
+    return r;
+  }
   Ref value(Ref r, uint8_t e) {
     if (r > 0 && info[r].k == Mask) {
       if (!info[r].flip) return vec(VShr, W, lane[r], 0, 31);
@@ -272,8 +288,7 @@ struct Vectorizer {
       Ref v = vec(VBcast, e, clone(r, mv));
       int64_t c = info[r].coef;
       if (!c) return v;
-      Ref ramp = e == L ? fixed(0, (uint64_t)c) : fixed((uint64_t)c << 32, (uint64_t)(uint32_t)(2 * (uint64_t)c) | 3 * (uint64_t)c << 32);
-      return vec(VAdd, e, v, ramp);
+      return vec(VAdd, e, v, ramp(e, (uint64_t)c));
     }
     return steady(r, e);
   }
@@ -287,16 +302,16 @@ struct Vectorizer {
     if (i.op == Load) {
       Ins l;
       l.op = Load;
-      l.size = 16;
+      l.size = (uint8_t)vs;
       l.a = clone(i.a, mv);
-      lane[i.to] = put(l, X);
+      lane[i.to] = put(l, vc);
       return;
     }
     if (i.op == Store) {
       Ins s;
       s.op = Store;
-      s.cls = X;
-      s.size = 16;
+      s.cls = vc;
+      s.size = (uint8_t)vs;
       s.a = value(i.a, i.cls);
       s.b = clone(i.b, mv);
       s.loc = loc;
@@ -324,6 +339,10 @@ struct Vectorizer {
         Ref a = value(i.a, e), b = value(i.b, e);
         if (isfp(e)) {
           r = vec(VMul, e, a, b);
+          break;
+        }
+        if (vc == Y) {
+          r = vec(VMull, W, a, b);
           break;
         }
         // (SSE2 has the products of the lanes 0 and 2)
@@ -459,6 +478,11 @@ struct Vectorizer {
     if (!writes && red.empty()) return false;
     for (size_t i = 0; i < red.size(); i++)
       if (red[i].cur != latch[i] || red[i].op == Nop) return false;
+    Ref i0 = 0;
+    for (Ind &d : ind)
+      if (d.phi == first) i0 = d.init;
+    vs = opt.avx ? 32 : 16;
+    if (f.isnum(i0) && f.isnum(n) && (f.num(n) - f.num(i0)) / step < vs / esz) vs = 16;   // (a short loop)
     // the accesses that meet
     std::vector<std::pair<Ref, Ref>> pairs;
     for (size_t x = 0; x < acc.size(); x++)
@@ -467,6 +491,7 @@ struct Vectorizer {
         if (acc[x].root == acc[y].root) {
           int64_t d = acc[y].off - acc[x].off;
           if (d != 0 && d < 16 && d > -16) return false;
+          if (d != 0 && d < 32 && d > -32) vs = 16;
           continue;
         }
         std::pair<Ref, Ref> p{acc[x].at, acc[y].at};
@@ -474,10 +499,12 @@ struct Vectorizer {
       }
     if (pairs.size() > 8) return false;
 
-    int64_t vf = 16 / esz;
+    int64_t vf = vs / esz;
+    vc = vs == 32 ? Y : X;
     int32_t N = newblk(), C = newblk();
     Q = newblk(), V = newblk();
     int32_t R = newblk();
+    if (vc == Y) f.blk[Q].wide = f.blk[V].wide = f.blk[R].wide = H + 1, f.blk[R].zero = true;
     auto to = [&](int32_t b, Ref c, int32_t s1, int32_t s2) {
       f.blk[b].jt = Jnz, f.blk[b].jarg = c, f.blk[b].s1 = s1, f.blk[b].s2 = s2;
     };
@@ -486,9 +513,6 @@ struct Vectorizer {
     if (f.blk[P].s2 == H) f.blk[P].s2 = N;
     for (int32_t &t : f.blk[P].tab)
       if (t == H) t = N;
-    Ref i0 = 0;
-    for (Ind &d : ind)
-      if (d.phi == first) i0 = d.init;
     at = N;
     to(N, test(cc, k, i0, n), C, H);
     // C
@@ -530,8 +554,8 @@ struct Vectorizer {
     at = Q;
     for (Redn &d : red) {
       d.v0 = d.op == And ? vconst(~0ull, ~0ull) : vconst(0, 0);
-      d.v = f.newtmp(X);
-      f.blk[V].phi.push_back({d.v, X, {Q, V}, {d.v0, 0}});
+      d.v = f.newtmp(vc);
+      f.blk[V].phi.push_back({d.v, vc, {Q, V}, {d.v0, 0}});
     }
     at = V;
     for (int32_t b : body)
@@ -553,8 +577,11 @@ struct Vectorizer {
     at = R;
     for (Redn &d : red) {
       uint8_t o = d.op == Add ? VAdd : d.op == And ? VAnd : d.op == Or ? VOr : VXor;
-      Ref v = vec(o, d.cls, d.v, vec(VShuf, W, d.v, 0, 0xee));
-      if (vf == 4) v = vec(o, d.cls, v, vec(VShuf, W, v, 0, 0x55));
+      Ref v = d.v;
+      vc = X;
+      if (vs == 32) v = vec(o, d.cls, vec(VHalf, W, v), vec(VHalf, W, v, 0, 1));
+      v = vec(o, d.cls, v, vec(VShuf, W, v, 0, 0xee));
+      if (esz == 4) v = vec(o, d.cls, v, vec(VShuf, W, v, 0, 0x55));
       d.end = op(d.op, d.cls, vec(VLow, d.cls, v), d.init);
     }
     for (Ind &d : ind) d.end = d.cls == L ? d.x2 : ext(d.x2, W, false);

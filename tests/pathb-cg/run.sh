@@ -33,14 +33,18 @@ export -f ssa
 ls "$repo"/3rd/qbe/test/[!_]*.ssa "$repo"/tests/pathb-cg/cases/*.ssa |
   xargs -P "$jobs" -I{} bash -c 'ssa "$1" > "$(mktemp "$work/ssa.XXXXXX")"' _ {}
 cat "$work"/ssa.* > "$work/ssa"; result "QBE's tests and cases/" "$work/ssa"
-mkdir "$work/v"; cp "$work/test.sh" "$work/v/"; printf '#!/bin/sh\nexec "%s" -V "$@"\n' "$work/pathb-cg" > "$work/v/pathb-cg"; chmod +x "$work/v/pathb-cg"
-ls "$repo"/3rd/qbe/test/vec-*.ssa "$repo"/3rd/qbe/test/{loop,sum,prime,mem1,mem2,mem3}.ssa |
-  xargs -P "$jobs" -I{} bash -c 'work=$work/v ssa "$1" > "$(mktemp "$work/vssa.XXXXXX")"' _ {}
-cat "$work"/vssa.* > "$work/vssa"; result "QBE's loops, vectorized" "$work/vssa"
+avx=; grep -qw avx2 /proc/cpuinfo && avx=-Y || echo "skipped: loops of 32-byte vectors (needs AVX2)"
+export avx
+for y in "" $avx; do
+  v=$work/v$y; mkdir "$v"; cp "$work/test.sh" "$v/"; printf '#!/bin/sh\nexec "%s" -V -F %s "$@"\n' "$work/pathb-cg" "$y" > "$v/pathb-cg"; chmod +x "$v/pathb-cg"
+  ls "$repo"/3rd/qbe/test/vec-*.ssa "$repo"/3rd/qbe/test/{loop,sum,prime,mem1,mem2,mem3}.ssa "$repo"/tests/pathb-cg/cases/vec-*.ssa |
+    v=$v xargs -P "$jobs" -I{} bash -c 'work=$v ssa "$1" > "$(mktemp "$v/ssa.XXXXXX")"' _ {}
+  cat "$v"/ssa.* > "$v/ssa"; result "QBE's loops, vectorized${y:+ ($y)}" "$v/ssa"
+done
 
 fuzz() {
   local p=$work/f$1 opt   # (every other one with an option that changes frames, addresses or registers)
-  case $(($1 % 8)) in 1) opt="-G strong" ;; 3) opt="-G all" ;; 5) opt=-n ;; 7) opt=-A ;; 2) opt=-V ;; *) opt= ;; esac
+  case $(($1 % 8)) in 1) opt="-G strong" ;; 3) opt="-G all" ;; 5) opt=-n ;; 7) opt=-A ;; 2) opt=-V ;; 6) opt="-V $avx" ;; *) opt= ;; esac
   ruby tests/pathb-cg/fuzz.rb "$1" 8 "$p" && build/qbe/qbe -o "$p.q.s" "$p.il" && "$work/pathb-cg" $opt -o "$p.x.s" "$p.il" &&
     cc -w -no-pie -o "$p.q" "$p.c" "$p.q.s" -lstdc++ && cc -w -no-pie -o "$p.x" "$p.c" "$p.x.s" -lstdc++ || { echo "FAIL seed $1"; return; }
   timeout 20 "$p.q" > "$p.qo"; echo "status $?" >> "$p.qo"
@@ -69,14 +73,27 @@ export -f abi
 seq "$from" $((from + ${PATHB_CG_FUZZ:-200} / 5 - 1)) | xargs -P "$jobs" -I{} bash -c 'abi "$1" > "$work/abi.$1" 2>&1' _ {}
 cat "$work"/abi.* > "$work/abi"; result "random signatures" "$work/abi"
 
-# loops of vectors: what they leave in memory has to be what QBE's scalar loops leave. Most are vectorized.
+# loops of vectors: what they leave in memory has to be what QBE's scalar loops leave. Most are vectorized. With -Y: behind an
+# instruction that writes the high half of a register comes vzeroupper before a call, a return or an instruction of SSE.
+cat > "$work/dirty.awk" <<'EOF'
+/^[^ \t.#\/].*:$/ { dirty = 0 }
+/ymm/ { dirty = 1 }
+/vzeroupper/ { dirty = 0 }
+dirty && (/\t(call|ret)/ || /^\t[^v.][a-z0-9]* .*xmm/) { print FNR ": " $0; bad = 1 }
+END { exit bad }
+EOF
+as=$(ruby scripts/qbe-as.rb) || as=
+export as
 loops() {
-  local p=$work/l$1 n
-  ruby tests/pathb-cg/loops.rb "$1" 40 > "$p.il" && build/qbe/qbe -o "$p.q.s" "$p.il" && "$work/pathb-cg" -V -F -o "$p.x.s" "$p.il" &&
+  local p=$work/l$1 n opt exact=   # (without -F: the bits of the scalar loop)
+  case $(($1 % 4)) in 0) opt="-V -F" ;; 1) opt="-V $avx" exact=exact ;; 2) opt="-V -F $avx" ;; 3) opt=-V exact=exact ;; esac
+  ruby tests/pathb-cg/loops.rb "$1" 40 $exact > "$p.il" && build/qbe/qbe -o "$p.q.s" "$p.il" && "$work/pathb-cg" $opt -o "$p.x.s" "$p.il" &&
     cc -no-pie -o "$p.q" "$p.q.s" 2> "$p.w" && cc -no-pie -o "$p.x" "$p.x.s" || { echo "FAIL seed $1"; return; }
   timeout 20 "$p.q" > "$p.qo"; timeout 20 "$p.x" > "$p.xo"; echo "status $?" >> "$p.xo"; echo "status 0" >> "$p.qo"
-  n=$(grep -c 'movups %xmm\|pshufd \$238' "$p.x.s")
+  n=$(grep -c 'movups %[xy]mm\|pshufd \$238' "$p.x.s")
   if ! cmp -s "$p.qo" "$p.xo"; then echo "FAIL seed $1"; diff "$p.qo" "$p.xo" | head -6
+  elif ! awk -f "$work/dirty.awk" "$p.x.s" > "$p.w"; then echo "FAIL seed $1: no vzeroupper"; head -3 "$p.w"
+  elif [ -n "$as" ] && ! "$as" -o "$p.o" "$p.x.s" 2> "$p.w"; then echo "FAIL seed $1: qbe-as"; head -3 "$p.w"
   elif [ "$n" -lt 15 ]; then echo "FAIL seed $1: only $n vector stores and sums"
   else echo "ok seed $1"; fi
   rm -f "$p".*
@@ -227,5 +244,9 @@ EOF
     if cmp "$work/d.text" "$work/dg.text" && readelf -S "$work/dg.o" | grep -q '\.debug_line'; then echo "ok the driver"
     else echo "FAIL the driver with -g"; fail=1; fi
   else echo "FAIL the driver"; tail -5 "$work/d.err"; fail=1; fi
+  # --avx2 needs no QBE
+  echo 'void f(int *a, int *b, int n) { for (int i = 0; i < n; i++) a[i] += b[i]; }' > "$work/y.c"
+  if ruby scripts/pathb-cc.rb --vectorize --avx2 "$work/y.c" -o "$work/y.o" 2> "$work/d.err" && objdump -d "$work/y.o" | grep -q 'vpaddd.*ymm'; then echo "ok the driver: --avx2"
+  else echo "FAIL the driver: --avx2"; tail -5 "$work/d.err"; fail=1; fi
 fi
 exit $fail

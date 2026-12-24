@@ -17,7 +17,7 @@ struct Error {
   std::string why;
 };
 
-enum Cls : uint8_t { W, L, S, D, X, None };   // X: 16 bytes in an SSE register (block copies, vectors)
+enum Cls : uint8_t { W, L, S, D, X, Y, None };   // X: 16 bytes in an SSE register (block copies, vectors); Y: 32 of them (Options::avx)
 inline bool isfp(uint8_t c) { return c >= S; }
 
 // The operands of an instruction: 0 none, > 0 a temporary, < 0 the constant ~r of the function.
@@ -47,12 +47,14 @@ enum Op : uint8_t {
   Vec,                   // cc: a VOp, acls: what the lanes are, aux: a count or an order
   Fpw,                   // csky: cc: a FpOp on the bits of floats, which are words here (soften)
 };
-// The operations on vectors (class X).
+// The operations on vectors (classes X and Y).
 enum VOp : uint8_t {
   VAdd, VSub, VMul, VDiv, VAnd, VAndn, VOr, VXor, VShl, VShr, VSar, VEq, VGt,   // VMul of w: the products of the lanes 0 and 2, as l
   VUnpk,                 // the lanes 0 and 1 of a and b in turn
   VBcast, VShuf, VLow,   // of a scalar; of a; the lane 0 as a scalar
-  VConst,                // a and b: its halves
+  VConst,                // a and b: its halves, or those of both halves of a Y
+  VMull,                 // AVX: the products of all lanes of w
+  VHalf, VPair,          // AVX: a half of a Y as an X (aux: 1 the high one); a Y of two X
 };
 
 // The operations of csky's FPU: a comparison's result is 0 or 1; the last four convert between words.
@@ -123,6 +125,8 @@ struct Blk {
   int32_t idom = -1, rpo = -1, depth = 0, loop = -1;
   int32_t dpre = 0, dpost = 0;   // the dominator tree's walk
   bool cold = false;
+  int32_t wide = 0;              // the loop of 32-byte vectors that it is of (vec.cpp), or 0: its instructions are VEX ones
+  bool zero = false;             // the last of them: its end clears the high halves of the registers
   template <class F> void succs(F f) const {
     if (s1 >= 0) f(s1);
     if (s2 >= 0 && s2 != s1) f(s2);
@@ -208,6 +212,7 @@ struct Options {
   bool nofp = false;             // -n: no SSE register where the function has no float
   bool abs = false;              // -A: the address of a symbol is an immediate (gcc's kernel model)
   bool vec = false, assoc = false;   // -V, -F: vectorize loops, also sums of floats
+  bool avx = false;              // -Y: with vectors of 32 bytes (AVX2)
   uint8_t arch = 0;              // Arch
   bool apple = false;            // arm64_apple: Mach-O, and Apple's calling convention
   bool win = false;              // amd64_win: PE, and the calling convention of Windows
@@ -406,6 +411,7 @@ struct MBlk {
   int32_t eh = -1, pad = -1;     // as in Blk
   std::vector<int32_t> tab, pred;
   int32_t depth = 0, loop = -1;
+  bool wide = false, zero = false;    // as in Blk
   bool cold = false, split = false;   // split: made for the moves of an edge
 };
 

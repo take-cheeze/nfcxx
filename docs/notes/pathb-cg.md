@@ -2,7 +2,7 @@
 
 `tools/pathb-cg` makes the assembly for x86-64, arm64 and riscv64 Linux, arm64 macOS, x86-64 Windows, 32-bit x86 (real mode as well) and bare-metal C-SKY. `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
 (`scripts/pathb-cg.rb`) at the first compile, and uses QBE when it cannot be built, for the targets it does not have, and for
-`--avx2`. `NFCXX_PATHB_CODEGEN=qbe` is QBE, `=own` insists on this one.
+`--avx2` on riscv64 (QBE has vectors of RVV there). `NFCXX_PATHB_CODEGEN=qbe` is QBE, `=own` insists on this one.
 
 It reads QBE's IL and writes assembly text, as QBE does, so nothing around it changes: the emitter with its lowerings, the driver's
 work on the text, `tools/qbe-as`. That also makes the fallback simple. A function it does not compile is left in the IL that it
@@ -218,7 +218,14 @@ is left. The head of the file has the blocks. Different from QBE's `vec.c`:
 Taken: `w`, `l`, `s` and `d` elements, all of one size; add, sub, mul (not `l`), div of floats, and, or, xor, shifts by constants, neg,
 comparisons of `w`, the index itself as a value, several inductions, and the reductions add, sub, and, or, xor (of floats with `-F`).
 
-What QBE has and this has not: 32-byte vectors (`-Y`), straight-line code as vectors (SLP), loops that count down, steps of two elements,
+With `-Y` (`--avx2`) the vectors have 32 bytes (class `Y`), and the instructions are AVX2's. Only the blocks of the vector loop, the one before it (the
+constants) and the one behind it (the sums) are written in VEX (`Blk::wide`), and the last of them ends with `vzeroupper`: no 32-byte value
+lives longer, so the calls, returns and SSE instructions of the rest never meet a register whose high half is in use, and that code is the same
+as without `-Y`. The value numbering takes no `Y` from another loop for that reason. VEX instructions have a result register of their own and
+read memory at any address, so loads become operands. The frame stays aligned on 16 bytes. A loop of a known length under one 32-byte vector, or with accesses less than that
+apart, gets 16-byte ones. There is no other effect: no fused multiply-add, no AVX outside of loops.
+
+What QBE has and this has not: straight-line code as vectors (SLP), loops that count down, steps of two elements,
 stores under a condition, and elements of two sizes (`int` to `double`). Those stay scalar.
 
 40,000 passes over 4,096 elements, seconds (best of several):

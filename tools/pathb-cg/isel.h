@@ -64,7 +64,7 @@ struct Sel {
   static MIns make(uint8_t op, uint8_t c, int32_t d = 0) {
     MIns i;
     i.op = op;
-    i.sz = c == L || c == D ? 8 : c == X ? 16 : 4;
+    i.sz = c == L || c == D ? 8 : c == X ? 16 : c == Y ? 32 : 4;
     i.fp = isfp(c);
     i.d = d;
     return i;
@@ -795,6 +795,8 @@ struct Sel {
       q.depth = b.depth;
       q.loop = b.loop >= 0 ? pos[b.loop] : -1;
       q.cold = b.cold;
+      q.wide = b.wide != 0;
+      q.zero = b.zero;
     }
     for (size_t k = nb; k-- > 0;) {
       cb = f.order[k];
