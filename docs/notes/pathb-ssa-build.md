@@ -228,6 +228,28 @@ Seconds in the compiled helper, before the e-graph's change / after it / now (th
 
 The e-graph is again the largest phase (40% to 60%).
 
+### QBE and the passes after the e-graph
+
+Found with callgrind on the parts of a large module; the output is byte-identical (all modes and targets of the list above).
+
+- **QBE** (the `3rd/qbe` branch): phi placement read the whole function again for each temporary, instruction selection cleared a table
+  of all temporaries for each block, and liveness and spilling counted bitsets element by element. On the ILs of parts 0, 13 and 30 it
+  takes 66, 26 and 54 ms, from 102, 29 and 73 ms, at `-O2`; `scripts/setup-qbe.sh` now builds it with `-O3`, which takes some more off.
+- **The e-graph** does not rebuild when nothing was merged since the last rebuild, copies the facts of a predecessor by column and only
+  for a join that reads them, and does not apply a fact again that the enclosing scope applied. The dominator tree is shared by the
+  passes after it until `fold_control` changes an edge, and `dce` counts the reads once and follows the removed lets with a worklist.
+- **A global's data** is made once: `check_global` keeps the line of a global that names no other one for `module_context` (not with
+  `--safe` or `--asan`, which record objects as they go).
+- **The mrbbc runtime**: the hash code of a string key of under 8 bytes makes no call of memcpy.
+
+The stage without QBE, seconds before / after (best of 3, two rounds): part 0 0.74 / 0.62, part 13 0.46 / 0.41, part 30 0.72 / 0.63.
+`nfcc -O2 -c sqlite3.c` (medians of 5 alternating runs, compiled helpers): 33.2 / 29.5 s CPU, 12.3 / 11.7 s wall.
+
+Linking QBE and `qbe-as` into the helper would save little: a process start is about 1 ms, and `qbe-as` takes 4 to 9 ms a part.
+
+To compare two QBE builds or helpers in place, keep the time of `build/qbe/qbe` (`touch -r`): it is an input of every helper's stamp, and
+a newer one makes the driver run the Ruby scripts instead. `NFCXX_PATHB_CC_BACKEND=mrbbc` reports that.
+
 ### A C port (estimate)
 
 The hottest phase is now the e-graph pass (2.3 of 5.5 s in `eh_libstdcxx_throw`, about 40% of a small module's time),

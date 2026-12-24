@@ -140,6 +140,8 @@ AOT_INLINE std::uint8_t* aot_ta_at(TypedArrayObj* t, std::uint32_t i, unsigned s
     return t->buf->bytes.data() + t->offset + (static_cast<std::size_t>(i) << shift);
   return nullptr;
 }
+// The same for a store.
+AOT_INLINE std::uint8_t* aot_ta_to(TypedArrayObj* t, std::uint32_t i, unsigned shift) { return t->buf->immutable ? nullptr : aot_ta_at(t, i, shift); }
 AOT_INLINE bool aot_elem_fast(Value b, std::uint32_t i, Value& out) {
   if (b.t != T_OBJ) return false;
   Object* o = as_obj(b);
@@ -203,13 +205,13 @@ AOT_INLINE bool aot_store_i32(StateImpl& I, Value b, std::uint32_t i, std::int32
   if (AOT_LIKELY(o->cls == C_TYPEDARRAY)) {
     TypedArrayObj* t = static_cast<TypedArrayObj*>(o);
     if (t->kind == K_I32 || t->kind == K_U32) {
-      std::uint8_t* p = aot_ta_at(t, i, 2);
+      std::uint8_t* p = aot_ta_to(t, i, 2);
       if (!p) return false;
       memcpy(p, &v, 4);
       return true;
     }
     if (t->kind == K_U8 || t->kind == K_I8) {
-      std::uint8_t* p = aot_ta_at(t, i, 0);
+      std::uint8_t* p = aot_ta_to(t, i, 0);
       if (!p) return false;
       *p = static_cast<std::uint8_t>(v);
       return true;

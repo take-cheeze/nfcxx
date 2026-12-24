@@ -1829,6 +1829,8 @@ the class's has them (a subclass that sets a variable of its own before `super` 
 slot reads `nil`; an unboxed Float, the first set of a variable and a frozen object take the cell's call. The runtime
 gives a class its number only where it is laid out as the lowered code assumes and its sites find the layout's symbols
 (`mrbbc_ivl_family`), so a guard holds whatever `self` the body is run with. `ivar_direct.rb` has each case.
+An accessor in the arm of a receiver guard (`RECV_GUARD`) does the same with the receiver, whose class the guard has found:
+the slot is the one the variable has in the layout of each class of the arm.
 
 A method or accessor of a module has no class layout of its own: any class that includes the module (directly, through
 another module, or by a superclass) can receive it. Under `--ivar-slot-hints` (with `--no-ic --sym-ids`) its instance
@@ -1945,6 +1947,20 @@ program class or an Array, with bounds that are Integers or nil, it gives the sl
 other receiver or bound the Range is made and the ordinary code runs, so bounds of another class raise as before. A Range
 that a local holds is made. A receiver register that stands for an Array that is not made (a rest parameter, a parameter
 passed as values) is left alone. The closed-world conditions are those of ARY_OPERAND (`ary_operand_core` for `[]`).
+
+**Strings that are only appended or added** (PIECE, `piece_next` in `lower_irep`). A String that only the next instruction
+reads, to append it or add it, is not made:
+
+- the literal pieces of an interpolation (`"a#{x}lit"`): `mrbbc_strcat_lit` appends the bytes. A `STRCAT` of a String calls
+  no method, so this has no closed-world condition;
+- `s << "lit"` and `s << i.chr` (0 to 127): `mrbbc_append_lit` and `mrbbc_append_chr`, for a String of no program class that
+  is not frozen;
+- `s + "lit"`: `mrbbc_add_lit` makes the sum, for a String of no program class.
+
+For any other receiver or operand the String is made and the ordinary code runs. The closed-world conditions are those of
+ARY_OPERAND (`ary_operand_core` for `<<`, `chr` and `+`). The jump of an answered site passes over the operator's own code,
+so nothing after it may depend on what that code sets: the sum of a literal is never kept as an unboxed Float (`ary_rhs`),
+whose flag the operator's code would clear.
 
 **Multiple values returned without an array** (`multi_ret`). Some method bodies give a new literal array of the same n
 values (2 to 16) at every return, for example `def pair(a, b) = [a + b, a - b]`. The conditions are:
@@ -4173,15 +4189,21 @@ CORE_FIRST (`--no-core-first` turns it off): a send with an explicit receiver of
 method up before the builtin runs, so one `def size` anywhere made every `x.size` a lookup. Where no definition of the
 name can be on a core value's chain, the lowered code tests the receiver's kind byte first: an Array, String, Hash or
 closure takes the arm lowered as if the program defined no such method (the builtin, inline where it has an inline
-form), and any other receiver the lookup as before. The names are `size`, `length`, `empty?`, `first`, `last` (no
-argument), `include?`, `key?` (one), `push` and `call`, without a block, keywords or a splat. Every definition of the name
+form), and any other receiver the lookup as before. The names are `size`, `length`, `empty?`, `first`, `last`, `clear`,
+`bytesize` (no argument), `include?`, `key?`, `getbyte`, `<<` (one; a small Integer of `<<` too), `setbyte` (two), `push` and `call`, without a block,
+keywords or a splat; each tests only the kinds that have the method. Every definition of the name
 must be an instance method of a program class whose chain is known and has no core class but Object, a method of a module
-while the program never calls `include`, or a member of a `Struct.new` class. A top-level def is Object's and refuses, as
+while the program never calls `include`, a member of a `Struct.new` class, or a `def self.name` of a class body. A native
+of the name refuses unless `--no-core-natives` is given (with `--sym-names`), which says that no native method of these
+names is on a core value's class; the runtime raises when one is registered. A top-level def is Object's and refuses, as
 do an alias of the name, a native of it, a run-time definition, another object's singleton method, and a program that
 `direct_static_prepare` disables (prepend, extend, refinements, eval, method removal). The rule stays off a send whose
-arguments another rule keeps out of their registers (a literal Array left virtual for the callee, an escape or stack
-site with arguments). `tests/mrbbc/lower/core_first.rb` has the static path and
+arguments another rule keeps out of their registers (a literal Array left virtual for the callee, a stack site with
+arguments). `tests/mrbbc/lower/core_first.rb` has the static path and
 `core_first_shadow.rb` a subclass of Array, a reopened String, a module included in Hash and a top-level def.
+
+An Array with an Integer index is read and written inline at GETIDX and SETIDX also in a program that defines `[]` or `[]=`,
+as the runtime never looks one up for it; with `--shared-dispatch` (size builds) only in a program that defines none.
 
 TOP_DIRECT (`--no-top-direct` turns it off): a self call of a top-level def binds direct, as a class's own methods do
 under `direct_static_prepare`. A top-level def is Object's, so a lookup from any self finds whatever precedes Object on
