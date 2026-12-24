@@ -450,6 +450,52 @@ struct Emit {
         if (i.memfirst) mem(i.mem);
         else rm(i.a, i.sz);
         return nl();
+      case MVec: {
+        bool w = i.size == W, ps = i.size == S, fp = isfp(i.size);
+        const char *q = w ? "d " : "q ";
+        const char *name = nullptr;
+        switch (i.cc) {
+          case VAdd: name = fp ? "add" : "padd"; break;
+          case VSub: name = fp ? "sub" : "psub"; break;
+          case VMul: name = fp ? "mul" : "pmulu"; break;
+          case VDiv: name = "div"; break;
+          case VAnd: name = fp ? "and" : "pand "; break;
+          case VAndn: name = fp ? "andn" : "pandn "; break;
+          case VOr: name = fp ? "or" : "por "; break;
+          case VXor: name = fp ? "xor" : "pxor "; break;
+          case VShl: name = "psll"; break;
+          case VShr: name = "psrl"; break;
+          case VSar: name = "psra"; break;
+          case VEq: name = "pcmpeqd "; break;
+          case VGt: name = "pcmpgtd "; break;
+          case VUnpk: name = "punpckldq "; break;
+          case VBcast:
+            if (!fp) t(w ? "\tmovd " : "\tmovq "), r(i.a, w ? 4 : 8), comma(), r(i.d, 16), nl();
+            t(w || ps ? "\tpshufd $0, " : "\tpshufd $68, ");
+            r(fp ? i.a : i.d, 16);
+            break;
+          case VShuf:
+            t("\tpshufd $"), n(i.imm), comma(), r(i.a, 16);
+            break;
+          case VLow:
+            if (fp && i.a == i.d) return;
+            t(fp ? "\tmovaps " : w ? "\tmovd " : "\tmovq ");
+            r(i.a, 16), comma(), r(i.d, fp ? 16 : w ? 4 : 8);
+            return nl();
+        }
+        if (name) {
+          o += '\t';
+          t(name);
+          if (fp) t(ps ? "ps " : "pd ");
+          else if (i.cc == VMul) t("dq ");
+          else if (o.back() != ' ') t(q);
+          if (i.hasimm) o += '$', n(i.imm);
+          else r(i.b, 16);
+        }
+        comma();
+        r(i.d, 16);
+        return nl();
+      }
       case MCmov:
         t("\tcmov"), t(Cond[i.cc]), o += ' ';
         src(i, i.b, i.sz);
@@ -566,6 +612,25 @@ struct Emit {
       if (op != MMov && op != MFmov && op != MImm && op != MLea && op != MTls && op != MLoad && op != MStore && op != MXchg) return;
     }
     keep = b.jt == Jnz;
+  }
+  // Is the instruction Z a test of a value against 0 that the instruction before it has set the flags of?
+  static bool known(const MBlk &b, size_t z) {
+    const MIns &i = b.ins[z], &p = b.ins[z - 1];
+    if (i.op != MTest || i.a <= 0 || i.a != i.b || i.hasimm || i.mem.on || p.d != i.a || p.sz != i.sz) return false;
+    if (p.op == MAlu) {
+      if (p.alu > AluXor) return false;
+    } else if (p.op != MAdd || (p.a != p.d && p.b != p.d) || (p.hasimm && (!p.imm || p.a != p.d)) || p.mem.on)
+      return false;
+    if (p.op == MAlu && p.alu == AluAdd && p.hasimm && !p.imm) return false;
+    auto zero = [](uint8_t cc) { return cc == CcE || cc == CcNE; };
+    for (size_t k = z + 1; k < b.ins.size(); k++) {
+      const MIns &x = b.ins[k];
+      if (x.op == MCmov || x.op == MSet) {
+        if (!zero(x.cc)) return false;
+      } else if (x.op != MMov && x.op != MFmov && x.op != MImm && x.op != MLea && x.op != MTls && x.op != MLoad && x.op != MStore && x.op != MXchg)
+        return true;
+    }
+    return b.jt != Jnz || zero(b.cc);
   }
   void addimm(int d, int64_t v, int size) {
     if (!v) return;
@@ -914,6 +979,7 @@ struct Emit {
       bool last = next < 0;
       for (size_t z = 0; z < b.ins.size(); z++) {
         line(b.ins[z].loc);
+        if (z && known(b, z)) continue;
         flags(b, z);
         ins(b.ins[z], last);
       }
@@ -1025,7 +1091,7 @@ void emit_pool(const Pool &pool, std::string &out) {
       out += ".Lxfp" + std::to_string(i) + ":\n";
       if (size == 4) out += "\t.int " + std::to_string((int32_t)pool.v[i].first) + "\n";
       else out += "\t.quad " + std::to_string(pool.v[i].first) + "\n";
-      if (size == 16) out += "\t.quad 0\n";
+      if (size == 16) out += "\t.quad " + std::to_string(pool.v[i].high) + "\n";
     }
   }
 }

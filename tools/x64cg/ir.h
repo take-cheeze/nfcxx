@@ -17,7 +17,7 @@ struct Error {
   std::string why;
 };
 
-enum Cls : uint8_t { W, L, S, D, X, None };   // X: 16 bytes in an SSE register (block copies)
+enum Cls : uint8_t { W, L, S, D, X, None };   // X: 16 bytes in an SSE register (block copies, vectors)
 inline bool isfp(uint8_t c) { return c >= S; }
 
 // The operands of an instruction: 0 none, > 0 a temporary, < 0 the constant ~r of the function.
@@ -41,6 +41,14 @@ enum Op : uint8_t {
   Vastart,               // a: the va_list
   Ehptr, Ehsel,          // the exception and the selector that a landing pad is entered with
   Select,                // aux (a Ref): the condition; a when it is not 0, else b
+  Vec,                   // cc: a VOp, acls: what the lanes are, aux: a count or an order
+};
+// The operations on vectors (class X).
+enum VOp : uint8_t {
+  VAdd, VSub, VMul, VDiv, VAnd, VAndn, VOr, VXor, VShl, VShr, VSar, VEq, VGt,   // VMul of w: the products of the lanes 0 and 2, as l
+  VUnpk,                 // the lanes 0 and 1 of a and b in turn
+  VBcast, VShuf, VLow,   // of a scalar; of a; the lane 0 as a scalar
+  VConst,                // a and b: its halves
 };
 
 // Conditions: the codes of the machine's (E = 4 ...), with two for floats that need two flags.
@@ -185,6 +193,7 @@ struct Options {
   bool unwind = true, pic = false;
   bool nofp = false;             // -n: no SSE register where the function has no float
   bool abs = false;              // -A: the address of a symbol is an immediate (gcc's kernel model)
+  bool vec = false, assoc = false;   // -V, -F: vectorize loops, also sums of floats
   int guard = 0;                 // -G: a guard word above the objects of 1 the functions with one, 2 all
 };
 
@@ -214,7 +223,12 @@ Fn parse_function(Module &m, std::string_view text);
 // opt.cpp
 void build_cfg(Fn &f);
 void make_ssa(Fn &f);
-void optimize(Fn &f);
+void optimize(Fn &f, const Options &opt);
+
+// vec.cpp
+bool vectorize(Fn &f, const Options &opt);
+
+// opt.cpp
 void count_uses(Fn &f);
 
 // ---- machine code -------------------------------------------------------------------------------------------------------
@@ -252,6 +266,7 @@ enum MOp : uint8_t {
   MTls,        // d = the address of a thread-local symbol
   MEh,         // d, d2 = the exception and the selector, at the start of a landing pad
   MAlloca,     // rsp -= a or imm; d = the memory that is then free above the outgoing arguments
+  MVec,        // d = cc (a VOp) of a and b, or imm
   MXchg,      // the places d and a (registers, or slots) exchange 8 bytes
   MGone,       // (one whose value is made where it is read)
   MRet,        // reads the registers of the result (calls)
@@ -346,12 +361,17 @@ struct MFn {
   size_t locals = 0;             // the objects before the allocator's slots
 };
 
-struct Pool {                    // float constants of the module: bits and size
-  std::vector<std::pair<int64_t, int>> v;
-  int32_t get(int64_t bits, int size) {
+struct Pool {                    // float constants of the module: bits and size, and the high half of 16 bytes
+  struct Num {
+    int64_t first;
+    int second;
+    int64_t high;
+  };
+  std::vector<Num> v;
+  int32_t get(int64_t bits, int size, int64_t high = 0) {
     for (size_t i = 0; i < v.size(); i++)
-      if (v[i].first == bits && v[i].second == size) return (int32_t)i;
-    v.emplace_back(bits, size);
+      if (v[i].first == bits && v[i].second == size && v[i].high == high) return (int32_t)i;
+    v.push_back({bits, size, high});
     return (int32_t)v.size() - 1;
   }
 };

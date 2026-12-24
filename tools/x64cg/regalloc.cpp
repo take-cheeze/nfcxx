@@ -310,6 +310,7 @@ struct Alloc_ {
         if (nu[v] == Inf) dout.push_back(v);
         if (d < nu[v]) nu[v] = d;
       };
+      for (const MPhi &p : b.phi) nu[p.d] = Inf;
       succs(b, [&](int32_t s) {
         int32_t far = f.blk[s].depth < b.depth || s == b.eh ? LoopExit : 0;
         for (const Live &l : bi[s].in) low(l.v, std::min(l.dist + n + 1 + far, Inf - 1));
@@ -441,9 +442,6 @@ struct Alloc_ {
         if (x.d) nu[x.d] = Inf;
         if (x.d2) nu[x.d2] = Inf;
       }
-      // the phis of the block that comes next need their distances
-      if (k + 1 < (int32_t)f.blk.size())
-        for (const MPhi &p : f.blk[k + 1].phi) nu[p.d] = firstuse(k + 1, p.d);
       for (const MPhi &p : b.phi) nu[p.d] = Inf;
     }
     // what an edge needs from memory
@@ -476,25 +474,6 @@ struct Alloc_ {
       if (u == v && p != NoReg && p != R11 && !(x.clob & bit(p)) && p != x.fd) r = true;
     });
     return r;
-  }
-  int32_t firstuse(int32_t k, int32_t v) {
-    const MBlk &b = f.blk[k];
-    for (size_t i = 0; i < b.ins.size(); i++) {
-      bool u = false;
-      uses(b.ins[i], [&](int32_t w, int8_t, int) { u = u || w == v; });
-      if (u) return (int32_t)i;
-    }
-    int32_t d = Inf, len = (int32_t)b.ins.size() + 1;
-    if (b.jreg == v) return len - 1;
-    succs(b, [&](int32_t s) {
-      int32_t far = f.blk[s].depth < b.depth || s == b.eh ? LoopExit : 0;
-      auto it = std::lower_bound(bi[s].in.begin(), bi[s].in.end(), v, [](const Live &l, int32_t x) { return l.v < x; });
-      if (it != bi[s].in.end() && it->v == v) d = std::min(d, std::min(it->dist + len + far, Inf - 1));
-      size_t pi = predix(f.blk[s], k);
-      for (const MPhi &p : f.blk[s].phi)
-        if (p.arg[pi].v == v) d = std::min(d, len);
-    });
-    return d;
   }
 
   // ---- the slots
@@ -587,12 +566,13 @@ struct Alloc_ {
     std::vector<std::pair<int32_t, std::vector<Seg>>> objs;
     for (size_t i = 0; i < vals.size(); i++) {
       if (find((int32_t)i) != (int32_t)i) continue;
+      uint32_t size = f.cls[vals[i]] == X ? 16 : 8;   // (a phi and its arguments are of one class)
       size_t o = 0;
       size_t from = objs.size() > 64 ? objs.size() - 64 : 0;
       for (o = from; o < objs.size(); o++)
-        if (!f.twice && !meet(objs[o].second, seg[i])) break;
+        if (!f.twice && f.objs[objs[o].first].size == size && !meet(objs[o].second, seg[i])) break;
       if (o == objs.size()) {
-        f.objs.push_back({8, 8});
+        f.objs.push_back({size, size});
         objs.push_back({(int32_t)f.objs.size() - 1, {}});
       }
       join(objs[o].second, seg[i]);
@@ -608,13 +588,15 @@ struct Alloc_ {
   int32_t at[32];
 
   void hints() {
-    for (size_t k = f.blk.size(); k-- > 0;) {
-      const MBlk &b = f.blk[k];
-      succs(b, [&](int32_t s) {
+    std::vector<int32_t> deep(hintv.size(), -1);
+    for (size_t k = f.blk.size(); k-- > 0;)   // the phi of the deepest loop
+      succs(f.blk[k], [&](int32_t s) {
         size_t pi = predix(f.blk[s], (int32_t)k);
         for (const MPhi &p : f.blk[s].phi)
-          if (int32_t v = p.arg[pi].v; v && !hintv[v]) hintv[v] = p.d;
+          if (int32_t v = p.arg[pi].v; v && f.blk[k].depth > deep[v]) hintv[v] = p.d, deep[v] = f.blk[k].depth;
       });
+    for (size_t k = f.blk.size(); k-- > 0;) {
+      const MBlk &b = f.blk[k];
       for (size_t i = b.ins.size(); i-- > 0;) {
         const MIns &x = b.ins[i];
         uses(x, [&](int32_t v, int8_t r, int) {
@@ -780,11 +762,16 @@ struct Alloc_ {
     }
     int t = isfp(x.cls) ? (int)XMM15 : (int)R11;
     if (x.s.k == Loc::C) remake(t, x.s.n);
-    else if (t == held) {   // (through the other one: 8 bytes, whatever they are)
+    else if (t == held) {   // (through the other one, 8 bytes at a time, whatever they are)
       t = t == R11 ? (int)XMM15 : (int)R11;
       uint8_t c = t == R11 ? L : D;
-      load(t, x.s.n, c);
-      return store(x.d.n, t, c);
+      for (int at = 0; at < bytes(x.cls); at += 8) {
+        load(t, x.s.n, c);
+        out->back().mem.disp = at;
+        store(x.d.n, t, c);
+        out->back().mem.disp = at;
+      }
+      return;
     } else load(t, x.s.n, isfp(x.cls) ? x.cls : (uint8_t)L);
     store(x.d.n, t, x.cls);
   }
@@ -813,7 +800,7 @@ struct Alloc_ {
       if (x.b > 0) no |= bit(x.b - 1);
       if (x.mem.base > 0) no |= bit(x.mem.base - 1);
       if (x.mem.index > 0) no |= bit(x.mem.index - 1);
-      if (x.a > 0 && dead(a)) dr = x.a - 1;
+      if (x.a > 0 && dead(a) && !(x.comm && hintv[d] == b && b && x.b > 0 && dead(b) && !x.hasimm && !x.mem.on)) dr = x.a - 1;
       else if (x.comm && x.b > 0 && dead(b) && !x.hasimm && !x.mem.on) {
         std::swap(x.a, x.b);
         dr = x.a - 1;
@@ -827,7 +814,7 @@ struct Alloc_ {
     for (int32_t v : dying) unset(v);
     if (d) {
       if (!tied) {
-        if (x.op == MAdd && x.a > 0 && !(busy & bit(x.a - 1)) && !(cross[d] && !(bit(x.a - 1) & CalleeSaved)) && reg[hintv[d]] == NoReg && hint[d] == NoReg) dr = x.a - 1;
+        if (x.op == MAdd && x.a > 0 && !(busy & bit(x.a - 1)) && !(cross[d] && !(bit(x.a - 1) & CalleeSaved)) && (hintv[d] == a || (reg[hintv[d]] == NoReg && hint[d] == NoReg))) dr = x.a - 1;
         else dr = pick(d, 0);
       }
       set(d, dr);

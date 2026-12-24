@@ -1,7 +1,7 @@
 #!/bin/bash
 # tools/x64cg, Path B's own code generator for x86-64 Linux (docs/notes/pathb-x64cg.md): QBE's tests and those in cases/
 # through it; random functions (fuzz.rb), whose results have to be QBE's; random
-# signatures (abi.rb), whose callers and callees are QBE's and the C compiler's too; a module of which QBE gets a part; and the
+# signatures (abi.rb), whose callers and callees are QBE's and the C compiler's too; random loops (loops.rb), vectorized; a module of which QBE gets a part; and the
 # driver's switch, NFCXX_PATHB_CODEGEN=x64, with and without -g.
 #   tests/pathb-x64cg/run.sh   (X64CG_FUZZ: random programs of 8 functions, default 200; X64CG_SEED; JOBS)
 cd "$(dirname "$0")/../.." || exit 1
@@ -33,10 +33,14 @@ export -f ssa
 ls "$repo"/3rd/qbe/test/[!_]*.ssa "$repo"/tests/pathb-x64cg/cases/*.ssa |
   xargs -P "$jobs" -I{} bash -c 'ssa "$1" > "$(mktemp "$work/ssa.XXXXXX")"' _ {}
 cat "$work"/ssa.* > "$work/ssa"; result "QBE's tests and cases/" "$work/ssa"
+mkdir "$work/v"; cp "$work/test.sh" "$work/v/"; printf '#!/bin/sh\nexec "%s" -V "$@"\n' "$work/x64cg" > "$work/v/x64cg"; chmod +x "$work/v/x64cg"
+ls "$repo"/3rd/qbe/test/vec-*.ssa "$repo"/3rd/qbe/test/{loop,sum,prime,mem1,mem2,mem3}.ssa |
+  xargs -P "$jobs" -I{} bash -c 'work=$work/v ssa "$1" > "$(mktemp "$work/vssa.XXXXXX")"' _ {}
+cat "$work"/vssa.* > "$work/vssa"; result "QBE's loops, vectorized" "$work/vssa"
 
 fuzz() {
   local p=$work/f$1 opt   # (every other one with an option that changes frames, addresses or registers)
-  case $(($1 % 8)) in 1) opt="-G strong" ;; 3) opt="-G all" ;; 5) opt=-n ;; 7) opt=-A ;; *) opt= ;; esac
+  case $(($1 % 8)) in 1) opt="-G strong" ;; 3) opt="-G all" ;; 5) opt=-n ;; 7) opt=-A ;; 2) opt=-V ;; *) opt= ;; esac
   ruby tests/pathb-x64cg/fuzz.rb "$1" 8 "$p" && build/qbe/qbe -o "$p.q.s" "$p.il" && "$work/x64cg" $opt -o "$p.x.s" "$p.il" &&
     cc -w -no-pie -o "$p.q" "$p.c" "$p.q.s" -lstdc++ && cc -w -no-pie -o "$p.x" "$p.c" "$p.x.s" -lstdc++ || { echo "FAIL seed $1"; return; }
   timeout 20 "$p.q" > "$p.qo"; echo "status $?" >> "$p.qo"
@@ -64,6 +68,31 @@ abi() {
 export -f abi
 seq "$from" $((from + ${X64CG_FUZZ:-200} / 5 - 1)) | xargs -P "$jobs" -I{} bash -c 'abi "$1" > "$work/abi.$1" 2>&1' _ {}
 cat "$work"/abi.* > "$work/abi"; result "random signatures" "$work/abi"
+
+# loops of vectors: what they leave in memory has to be what QBE's scalar loops leave. Most are vectorized.
+loops() {
+  local p=$work/l$1 n
+  ruby tests/pathb-x64cg/loops.rb "$1" 40 > "$p.il" && build/qbe/qbe -o "$p.q.s" "$p.il" && "$work/x64cg" -V -F -o "$p.x.s" "$p.il" &&
+    cc -no-pie -o "$p.q" "$p.q.s" 2> "$p.w" && cc -no-pie -o "$p.x" "$p.x.s" || { echo "FAIL seed $1"; return; }
+  timeout 20 "$p.q" > "$p.qo"; timeout 20 "$p.x" > "$p.xo"; echo "status $?" >> "$p.xo"; echo "status 0" >> "$p.qo"
+  n=$(grep -c 'movups %xmm\|pshufd \$238' "$p.x.s")
+  if ! cmp -s "$p.qo" "$p.xo"; then echo "FAIL seed $1"; diff "$p.qo" "$p.xo" | head -6
+  elif [ "$n" -lt 15 ]; then echo "FAIL seed $1: only $n vector stores and sums"
+  else echo "ok seed $1"; fi
+  rm -f "$p".*
+}
+export -f loops
+seq "$from" $((from + ${X64CG_FUZZ:-200} / 5 - 1)) | xargs -P "$jobs" -I{} bash -c 'loops "$1" > "$work/loops.$1" 2>&1' _ {}
+cat "$work"/loops.* > "$work/loops"; result "random loops" "$work/loops"
+# an index that is extended without its sign in a loop that counts with one may step by 4 GB once: no vectors
+loop() { # EXT START CC
+  printf 'export function $f(l %%a, w %%s, w %%n) {\n@b\n\tjmp @h\n@h\n\t%%i =w phi @b %s, @l %%j\n\t%%c =w %s %%i, %%n\n\tjnz %%c, @l, @e\n@l\n\t%%x =l %s %%i\n\t%%o =l mul %%x, 4\n\t%%p =l add %%a, %%o\n\tstorew 7, %%p\n\t%%j =w add %%i, 1\n\tjmp @h\n@e\n\tret\n}\n' "$2" "$3" "$1" |
+    "$work/x64cg" -V | grep -c 'movups %xmm'
+}
+for c in "extsw %s csltw 1" "extuw %s csltw 0" "extuw 0 csltw 1" "extuw %s cultw 1" "extsw %s cultw 0" "extsw %s cnew 0"; do
+  set -- $c
+  if [ "$(loop "$1" "$2" "$3")" = "$4" ]; then echo "ok $c"; else echo "FAIL $c"; fi
+done > "$work/index"; result "loops whose index is extended" "$work/index"
 
 # the options: -G stops a function whose array overflows, -n leaves the SSE registers alone, -A has no rip-relative address
 cat > "$work/opt.il" <<'EOF'

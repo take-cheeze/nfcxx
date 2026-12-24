@@ -137,6 +137,8 @@ int main(int argc, char **argv) {
     } else if (a == "-U" || a == "-p" || a == "-V" || a == "-F" || a == "-Y" || a == "-R" || a == "-C") {
       if (a == "-U") m.opt.unwind = false;
       if (a == "-p") m.opt.pic = true;
+      if (a == "-V") m.opt.vec = true;
+      if (a == "-F") m.opt.assoc = true;
       args.push_back(a);
     } else if (a == "-" || a[0] != '-')
       files.push_back(a);
@@ -187,7 +189,7 @@ int main(int argc, char **argv) {
           f.file = src.cur;
           build_cfg(f);
           make_ssa(f);
-          optimize(f);
+          optimize(f, m.opt);
           MFn mf = select(m, f, pool);
           allocate(mf);
           emit(m, mf, code, labels, refs);

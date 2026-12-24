@@ -17,8 +17,6 @@ says. QBE is not run when nothing is left for it, and the driver does not ask fo
 - a few forms that only hand-written IL has, such as a phi in a landing pad or a remainder of floats;
 - everything, for another target than `amd64_sysv` and for an option of QBE's that it does not know (`-m16`, `-d`).
 
-The loop vectorizer is QBE's (`-V`, `-F`, `-Y`): x64cg accepts the options and compiles the loops as they are.
-
 `NFCXX_X64CG=stats` prints them, with the reason, on the standard error output of the tool (which the driver shows only when it
 fails). `NFCXX_X64CG=strict` makes a failure that is not such a refusal an error; without it, QBE gets that function as well.
 `NFCXX_X64CG_ONLY=A,B` compiles only the functions number A+1 to B, to search for one that is wrong.
@@ -80,6 +78,32 @@ the block. Dominators, liveness and the slots then need no rules of their own: w
 The value numbering (`opt.cpp`) also knows what memory holds: a load of what was just stored or loaded takes the value. It follows
 blocks and joins, not loops. Two symbols may be names of one object (an alias). A volatile access is a call in the IL, so it is not concerned. Stores to an object that nothing reads go.
 
+## Loops of vectors
+
+`-V` (the driver's default) turns `vec.cpp` on: a counted loop whose body is one line of blocks (after the small branches have become
+conditional moves) and works on elements of arrays gets a loop of 16-byte vectors (SSE2) in front of it, and the scalar loop does what
+is left. The head of the file has the blocks. Different from QBE's `vec.c`:
+
+- The number of iterations is computed before the loop, so no comparison in it can overflow, and unsigned, pointer and `!=` tests work.
+- The addresses are copied as they are; only their step is analysed. Two arrays of which one is written are compared as the exact
+  ranges `[first, first + length)` at run time.
+- A choice between two values is a mask, whether it was a branch or a comparison used as a number.
+
+Taken: `w`, `l`, `s` and `d` elements, all of one size; add, sub, mul (not `l`), div of floats, and, or, xor, shifts by constants, neg,
+comparisons of `w`, the index itself as a value, several inductions, and the reductions add, sub, and, or, xor (of floats with `-F`).
+
+What QBE has and this has not: 32-byte vectors (`-Y`), straight-line code as vectors (SLP), loops that count down, steps of two elements,
+stores under a condition, and elements of two sizes (`int` to `double`). Those stay scalar.
+
+40,000 passes over 4,096 elements, seconds (best of several):
+
+| loop | scalar | QBE | x64cg | gcc -O2 |
+|---|---|---|---|---|
+| `a[i] = b[i] + c[i]`, float | 0.068 | 0.024 | 0.012 | 0.040 |
+| `a[i] += b[i] * k`, double | 0.079 | 0.049 | 0.027 | 0.045 |
+| `s += a[i] * 3`, int | 0.084 | 0.031 | 0.030 | (closed form) |
+| `a[i] = min(b[i], m)`, int | 0.057 | 0.050 | 0.015 | 0.043 |
+
 ## Options
 
 - `-G strong|all`: the guard word is below the saved registers. The objects are below it, the largest next to it, and the spilled
@@ -110,10 +134,10 @@ The random functions found as many faults in QBE as in it. The fixes are in the 
 |---|---|---|---|
 | code generation (CPU) | 0.89 s | 0.51 s | |
 | functions compiled | all | all (1,690) | |
-| `.text` | 1,419,056 | 1,338,420 | 1,033,834 |
+| `.text` | 1,419,056 | 1,331,860 | 1,033,834 |
 | a benchmark of queries | 2.39 s | 2.21 s | 1.50 s |
 
 19 C++ programs of `tests/pathb-qbe/cases` that throw a lot or use the standard library's containers (854 functions, all compiled):
 `.text` 198,418 with QBE and 196,476 with x64cg.
 
-What QBE does and this does not: it vectorizes loops.
+What QBE does and this does not is at the end of "Loops of vectors".

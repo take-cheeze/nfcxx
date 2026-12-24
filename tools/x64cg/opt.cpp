@@ -292,6 +292,7 @@ struct Opt {
       case Load: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: return second ? i.cls : L;
       case Ext: return W;
       case Sar: case Shr: case Shl: return second ? W : i.cls;
+      case Vec: return i.cc == VConst ? (uint8_t)L : i.cc == VBcast ? i.acls : (uint8_t)X;
       case Cmp: case Exts: case Truncd: case Ftosi: case Ftoui: case Sitof: case Uitof: return i.acls;
     }
     return i.cls;
@@ -411,6 +412,7 @@ struct Opt {
 
   // Simplifies I (its operands are done); returns what its result is, when that is an operand or a constant.
   Ref simplify(Ins &i) {
+    if (i.op == Vec || i.op == Select) return 0;
     if (i.op == Copy) {
       // (a w copy of an l value is the l value: a use of class w reads its low half)
       if (i.a > 0 && isfp(f.tmp[i.a].cls) != isfp(i.cls)) return 0;
@@ -569,7 +571,7 @@ struct Opt {
   struct Ent {
     uint64_t key;
     Ref a, b, to;
-    int32_t next;
+    int32_t next, aux;
   };
   std::vector<Ent> ents;
   std::vector<int32_t> table;
@@ -760,6 +762,7 @@ struct Opt {
         Ins &i = b.ins[k];
         i.a = find(i.a, uclass(i, false));
         i.b = find(i.b, uclass(i, true));
+        if (i.op == Select) i.aux = find(i.aux, W);
         if (i.op == Call) {
           CallInfo &c = f.calls[i.aux];
           c.env = find(c.env);
@@ -787,9 +790,10 @@ struct Opt {
           for (size_t e = 0; e < ents.size(); e++) link((int32_t)e);
         }
         bool hit = false;
+        int32_t aux = i.op == Vec || i.op == Select ? i.aux : 0;
         for (int32_t e = table[slot(key, i.a, i.b)]; e >= 0; e = ents[e].next) {
           Ent &x = ents[e];
-          if (x.key == key && x.a == i.a && x.b == i.b && dominates(x.to, bi)) {
+          if (x.key == key && x.aux == aux && x.a == i.a && x.b == i.b && dominates(x.to, bi)) {
             rep[i.to] = x.to;
             i.op = Nop;
             hit = true;
@@ -797,7 +801,7 @@ struct Opt {
           }
         }
         if (hit) continue;
-        ents.push_back({key, i.a, i.b, i.to, -1});
+        ents.push_back({key, i.a, i.b, i.to, -1, aux});
         link((int32_t)ents.size() - 1);
       }
       held[bi] = now;
@@ -1110,7 +1114,7 @@ void prune_edges(Fn &f) {
 
 }  // namespace
 
-void optimize(Fn &f) {
+void optimize(Fn &f, const Options &opt) {
   {
     Opt o(f);
     o.gvn();
@@ -1133,6 +1137,16 @@ void optimize(Fn &f) {
   if (ifconvert(f)) {
     repair(f);
     place(f);
+  }
+  if (vectorize(f, opt)) {
+    repair(f);
+    place(f);
+    Opt o(f);
+    o.gvn();
+    if (o.changed) {
+      prune_edges(f);
+      repair(f);
+    }
   }
   count_uses(f);
 }

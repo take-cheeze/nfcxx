@@ -972,6 +972,30 @@ struct Sel {
         out(o);
         return extend(t, i.a, L, 4, false);
       }
+      case Vec: {
+        MIns o = make(MVec, i.cls, i.to);
+        o.cc = i.cc;
+        o.size = i.acls;
+        if (i.cc == VConst) {
+          int64_t lo = f.num(i.a), hi = f.num(i.b);
+          o.op = MImm;
+          if (lo || hi) {
+            o.op = MLoad;
+            o.size = 16;
+            o.mem.on = true;
+            o.mem.fcon = pool.get(lo, 16, hi);
+          }
+          return out(o);
+        }
+        o.a = use(i.a, i.cc == VBcast ? i.acls : (uint8_t)X);
+        if (i.cc < VBcast) {
+          o.tied = true;
+          o.comm = i.cc == VAdd || i.cc == VMul || i.cc == VAnd || i.cc == VOr || i.cc == VXor || i.cc == VEq;
+        }
+        if (i.b) o.b = use(i.b, X);
+        else o.hasimm = true, o.imm = i.aux;
+        return out(o);
+      }
       case Cast: {
         MIns o = make(MFmov, i.cls, i.to);
         o.afp = isfp(i.acls);

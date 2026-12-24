@@ -32,7 +32,7 @@ module NfcxxBody
                cache_dir cache_log_file keep_intermediates time_log instantiate promote_slots unroll struct_slots pathb_c
                ld_name obfuscate dialect dialect_asked gnu gnu_user freestanding cosmo target trace moddir asan safeptr
                sanitize shared pic rdynamic compile_only pthread preprocess xlang stdin_src depmode dfile dtarget depphony
-               ncpp nobj system_paths vec_assoc].freeze
+               ncpp nobj system_paths vec_assoc vec_pb].freeze
   ARRAYS = %w[files cflags cfiles cu_inputs cpp2_inputs srcs ppflags pie_opts preinc sysdirs isa diag_opts asanopts].freeze
 
   # a refusal or a route's exit: the status the driver ends with, its message (on standard error) first
@@ -360,6 +360,7 @@ module NfcxxBody
       @a["cflags"] = isa_defs + a("cflags")
     end
     @v["vec_assoc"] = ls.vec_assoc.to_s
+    @v["vec_pb"] = ls.vec_pb.to_s
     @state_values = {}
     @v["dialect"] = flag?("dialect_asked") ? v("dialect") : host_dialect
     @v["std"] = "--c++23" if v("std").empty?
