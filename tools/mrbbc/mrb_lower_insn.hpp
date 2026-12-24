@@ -1088,7 +1088,10 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           }
         }
         std::string done;
-        if (ary_index_inline() && sh.defined.count("[]") == 0 && sh.native_names.count("[]") == 0) {
+        // (a Symbol loaded for this index is no Array's: the call alone, which compact_sends gives the Symbol)
+        const bool sym_idx = !zero_idx && !fgive && idx > 0 && insns[idx - 1].op == mrb::OP_LOADSYM &&
+                             insns[idx - 1].args[0] == x[0] + 1 && landing.count(in.pc) == 0;
+        if (!sym_idx && ary_index_inline() && sh.defined.count("[]") == 0 && sh.native_names.count("[]") == 0) {
           done = done_label(c);
           emit_ary_get(c, c.reg(x[0]), c.reg(zero_idx ? x[1] : x[0]), zero_idx ? std::string() : c.reg(x[0] + 1), 0, done,
                        fgive ? &give : nullptr, sh.fitems);
