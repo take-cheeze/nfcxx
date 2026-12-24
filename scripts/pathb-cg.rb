@@ -24,7 +24,8 @@ if stale.call
       srcs = all.grep(/\.cpp\z/)
       objs = srcs.map { |s| "#{tmp}/#{File.basename(s, '.cpp')}.o" }
       ok = srcs.zip(objs).map { |s, o| Thread.new { system(*cxx, "-O2", "-std=c++17", "-c", s, "-o", o) } }.map(&:value).all?
-      unless ok && system(*cxx, "-static-libstdc++", "-static-libgcc", *objs, "-o", "#{tmp}/pathb-cg")
+      static = RUBY_PLATFORM.include?("darwin") ? [] : %w[-static-libstdc++ -static-libgcc] # (Apple's clang has neither)
+      unless ok && system(*cxx, *static, *objs, "-o", "#{tmp}/pathb-cg")
         FileUtils.touch("#{bin}.failed")
         exit(1)
       end
