@@ -19,15 +19,15 @@
 # given (FORWARDS); any other aborts, so a new one is looked at before a build can drop a code it passes.
 
 DISPATCHERS = {
-  # runtime entry => [the code's argument index, macro name]
-  'mrbbc_send0' => [2, 'SEND0'],
-  'mrbbc_send_more' => [4, 'SEND_MORE'],
-  'mrbbc_send1_more' => [3, 'SEND1_MORE'],
-  'mrbbc_blk_misc' => [5, 'BLK_MISC'],
-  'mrbbc_iter' => [3, 'ITER'],
-  'mrbbc_core_more' => [5, 'CORE_MORE'],
-  'mrbbc_core_extra' => [5, 'CORE_EXTRA'],
-  'mrbbc_reflect' => [3, 'REFLECT']
+  # runtime entry => [the code's argument index, macro name, the prefix of its codes in mrbrt.h]
+  'mrbbc_send0' => [2, 'SEND0', 'M'],
+  'mrbbc_send_more' => [4, 'SEND_MORE', 'X'],
+  'mrbbc_send1_more' => [3, 'SEND1_MORE', 'S1'],
+  'mrbbc_blk_misc' => [5, 'BLK_MISC', 'B'],
+  'mrbbc_iter' => [3, 'ITER', 'I'],
+  'mrbbc_core_more' => [5, 'CORE_MORE', 'CM'],
+  'mrbbc_core_extra' => [5, 'CORE_EXTRA', 'CX'],
+  'mrbbc_reflect' => [3, 'REFLECT', 'R']
 }.freeze
 
 # a dispatcher's other entries in the IR (the same arguments)
@@ -83,16 +83,39 @@ rt = ARGV[1] || File.expand_path('../tests/mrbbc/runtime', __dir__)
 
 used = Hash.new { |h, k| h[k] = [] }
 dynamic = {}
-nb_send0_forward = /\(function "mrbbc_find_and_call_nb" .*?\(let %19 long \(cshr long %0 \(const int 12\)\)\)\s*\(eval \(call void &"mrbbc_send0" %2 %2 %19\)\)/m
-ir_for_scan = ir.sub(nb_send0_forward) { |m| m.sub('(call void &"mrbbc_send0" %2 %2 %19)', '(nop)') }
+# The shared sends of --shared-dispatch: mrbbc_find_and_call_nb falls back to mrbbc_send0 of the code in its meta (bits 12 on,
+# when bit 11 is set). The metas are the constants the calls pass it and _nb4, and those of _guard's rows (mrbbc_garms).
+SHARED_SEND = /\Amrbbc_find_and_call_nb4?\z/
+ir_for_scan = ir.gsub(/^\(function "mrbbc_find_and_call_(?:nb4?|guard)" .*?(?=^\(function |\z)/m) do |body|
+  body.sub(/\(let (%\d+) long \(cshr long %0 \(const int 12\)\)\)\s*\(eval \(call void &"mrbbc_send0" %2 %2 \1\)\)/, '')
+      .sub('&"mrbbc_find_and_call_nb" %0 %1 %2 %2 %3)', '&"nb" )').sub(/&"mrbbc_find_and_call_nb" %7 %1 %2 %2 %18\)/, '&"nb" )')
+end
+note_meta = ->(m) { used['mrbbc_send0'] << (m >> 12) if (m & 2048) != 0 }
+# The bytes of a (data NAME ... (string "...")) of the IR
+def ir_data(ir, name)
+  text = ir[/^\(data "#{name}" .*?\(string "((?:[^"\\]|\\.)*)"\)/m, 1] or return nil
+  text.gsub(/\\([0-7]{1,3}|.)/mn) do
+    e = Regexp.last_match(1)
+    e =~ /\A[0-7]/ ? e.to_i(8).chr : { 'n' => "\n", 't' => "\t", 'r' => "\r" }.fetch(e, e)
+  end
+end
+if (rows = ir_data(ir, 'mrbbc_garms'))
+  # a row: meta (32 bits), selector (16), the count of arms (8); an arm: a class and a method, and an accessor's variable
+  i = 0
+  while i < rows.bytesize && rows.bytesize - i >= 7
+    meta, _, count = rows.byteslice(i, 7).unpack('VvC')
+    note_meta.call(meta)
+    i += 7
+    count.times { i += rows.byteslice(i + 2, 2).unpack1('v') >= 0x8000 ? 6 : 4 }
+  end
+  abort "#{ARGV[0]}: mrbbc_garms is not whole rows (#{i} of #{rows.bytesize} bytes)" unless [i, i + 1].include?(rows.bytesize)
+end
 ir_for_scan.scan(/\(call \S+ &"(mrbbc_[a-z0-9_]+)" /) do
   name = Regexp.last_match(1)
-  if name == 'mrbbc_find_and_call_nb' && ir_for_scan != ir
+  if name.match?(SHARED_SEND)
     args, = split_args(ir_for_scan, Regexp.last_match.begin(0), ' ')
-    meta = args[3]
-    if meta =~ /\A\(const (?:int|long) (-?\d+)\)\z/
-      m = Regexp.last_match(1).to_i
-      used['mrbbc_send0'] << (m >> 12) if (m & 2048) != 0
+    if args[3] =~ /\A\(const (?:int|long) (-?\d+)\)\z/
+      note_meta.call(Regexp.last_match(1).to_i)
     else
       dynamic['mrbbc_send0'] = true
     end
@@ -168,12 +191,26 @@ srcs.sort.each do |path|
 end
 
 puts "/* the builtin codes of #{File.basename(ARGV[0])} (scripts/mrbbc-used-builtins.rb) */"
-DISPATCHERS.each do |name, (_, macro)|
+header = File.read(File.join(rt, 'mrbrt.h')).gsub(%r{/\*.*?\*/}m, '')
+sources = Dir[File.join(rt, '*.{c,h}')].map { |f| File.binread(f) }.join
+# cycle without a block is an Enumerator the runtime makes, which runs cycle by its name later (enum_cycle)
+cycle_code = header[/enum \w+ \{\s*(MRBBC_CM_\w+\s*,.*?)\}/m, 1].to_s.split(',').map(&:strip).index('MRBBC_CM_CYCLE')
+by_name['CYCLE'] ||= dynamic['mrbbc_core_more'] || used['mrbbc_core_more'].include?(cycle_code)
+DISPATCHERS.each do |name, (_, macro, prefix)|
   next if dynamic[name]
 
   codes = used[name].uniq.sort_by(&:to_s)
   body = codes.empty? ? '0' : codes.map { |c| "(c) == #{c}" }.join(' || ')
   puts "#define MRBBC_USED_#{macro}(c) (#{body})"
+  # the other codes (MRBBC_UNUSED_CODE in mrbrt.h), but for one the runtime's sources take the place of (`m >= MRBBC_M_CHR`)
+  names = header[/enum \w+ \{\s*(MRBBC_#{prefix}_\w+\s*,.*?)\}/m, 1].to_s.split(',').map(&:strip).reject(&:empty?)
+  abort "mrbrt.h: no enum of the codes MRBBC_#{prefix}_* of #{name}, or one with values" if names.empty? || names.any? { |n| n !~ /\AMRBBC_#{prefix}_\w+\z/ }
+  names.each_with_index do |code, n|
+    next if codes.include?(code) || codes.include?(n.to_s) || codes.include?(n)
+    next if sources.match?(/(?:[<>+]|[<>]=| -) ?#{code}\b|\b#{code} ?(?:[<>+]| - )/)
+
+    puts "#define #{code} MRBBC_UNUSED_CODE(#{code.delete_prefix('MRBBC_')}, #{n})"
+  end
 end
 
 pow_used = ir.include?('"**\\000"')
