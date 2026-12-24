@@ -832,6 +832,7 @@ struct Compiler {
     for (int s = 0; s < p->nlocals; s++)
       if (f.captured[s] && f.entry[s]) p->cellvars.push_back(s);
     measure(p);
+    p->need = p->nlocals + p->max_stack + 12;
     p->plain = !p->is_generator && !p->is_async && p->args_slot < 0 && p->rest_slot < 0 && p->self_slot < 0 && p->cellvars.empty() && I.realms.empty();
     if (!err.empty()) return;
     if (compile_observer) compile_observer(I, p);
@@ -868,6 +869,8 @@ struct Compiler {
         i += 3;
         continue;
       } else if (x.op == OP_GET_LOCAL) {
+        // a, b.c: the pair to join is the second
+        if (i + 2 < p->code.size() && y.op == OP_GET_LOCAL && (p->code[i + 2].op == OP_GET_PROP || p->code[i + 2].op == OP_GET_METHOD)) continue;
         if (y.op == OP_GET_LOCAL && x.a < 0x8000 && y.a < 0x8000) to = OP_GET_LOCAL2, x.a |= y.a << 16;
         else if (y.op == OP_GET_PROP) to = OP_LOCAL_PROP;
         else if (y.op == OP_GET_METHOD) to = OP_LOCAL_METHOD;
@@ -2622,6 +2625,14 @@ struct Compiler {
           expr(c->a);
           expr(n->k[0]);
           emit(OP_ARRAY_PUSH);
+          break;
+        }
+        // a.initElem(k, x) defines an element of a. Its value is a.
+        if (I.compiling_prelude && c->t == N_MEMBER && c->s == u"initElem") {
+          expr(c->a);
+          expr(n->k[0]);
+          expr(n->k[1]);
+          emit(OP_INIT_ELEM);
           break;
         }
         // DIRECT_CALL: in the built-ins written in JavaScript, f.call(t, ...) is the call of F itself (no look-up of

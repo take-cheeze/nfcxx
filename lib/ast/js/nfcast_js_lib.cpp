@@ -1511,10 +1511,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     var C = arraySpecies(o), i = 0, r;
     if (C === undefined) {
       r = new ArrayCtor(n);
-      for (; i < n; i++) if (i in o) {
-        var v = f.call(t, o[i], i, o);
-        if (G.protoIndexed()) createData(r, i, v); else r[i] = v;  // asked each time: the callback may have made it so
-      }
+      for (; i < n; i++) if (i in o) r.initElem(i, f.call(t, o[i], i, o));
     } else {
       r = new C(n);
       for (; i < n; i++) if (i in o) createData(r, i, f.call(t, o[i], i, o));
@@ -4510,7 +4507,6 @@ void StateImpl::init_lib() {
   }, 1)));
   set_data(generics, "unbox", ov(new_native("unbox", [](State&, const CallArgs& a, void*) { return NRes::ret(static_cast<Wrapper*>(as_obj(a[0]))->prim); }, 1)));
   set_data(generics, "makeError", ov(new_native("makeError", make_error_fn, 4)));
-  set_data(generics, "protoIndexed", ov(new_native("protoIndexed", [](State& S, const CallArgs&, void*) { return NRes::ret(Value::boolean(S.I->proto_indexed())); }, 0)));
   set_data(generics, "isConstructor", ov(new_native("isConstructor", is_constructor_fn, 1)));
   // THROWER: one frozen function; Function.prototype's caller and arguments are accessors made of it.
   thrower = new_native("", [](State& S, const CallArgs&, void*) { return S.error("TypeError", "'caller', 'callee' and 'arguments' may not be accessed on strict mode functions or their arguments objects"); }, 0);

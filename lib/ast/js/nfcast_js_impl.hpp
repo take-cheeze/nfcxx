@@ -315,6 +315,7 @@ struct FuncProto : GcObj {
   int length = 0;             // the function's `length`
   int nlocals = 0;
   int max_stack = 0;
+  int need = 0;  // the stack slots a call must find free after its arguments' start
   std::vector<int> mapped_params;  // MAPPED_ARGS: the parameters the arguments object shares
   bool builtin = false;   // the prelude's
   bool unmapped = false;  // its parameter list is not simple: `arguments` is as in strict code
@@ -634,6 +635,7 @@ struct StateImpl : Intrinsics {
   Frame* frames = nullptr;
   Frame* fp = nullptr;  // the running frame; frames (the sentinel) when none
   Frame* frames_end = nullptr;
+  Frame* deepest = nullptr;  // the last frame a call may be made from (max_depth when the run was entered)
   std::vector<Handler> handlers;
   int run_depth = 0;
   bool has_exc = false;

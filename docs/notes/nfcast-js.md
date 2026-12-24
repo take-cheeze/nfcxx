@@ -21,7 +21,7 @@ nfcast::js::Result r = S.exec("[1, 2, 3].map(x => add(x, 10)).join()", "main.js"
 ```
 
 **Not a QuickJS replacement yet**: see "What is missing" and "The way to mruby-mvjs" below. On test262 (revision
-`2d7b22ad5277`, each file in sloppy and strict mode) it passes 50,491 of 54,110 files (93.3%, with naraku's tables built in), where the quickjs-ng that
+`2d7b22ad5277`, each file in sloppy and strict mode) it passes 52,268 of 54,110 files (96.6%, with naraku's tables built in), where the quickjs-ng that
 rpg-maker-clone pins passes 45,013 (83.2%); `tests/nfcast-js/test262.py` measures it.
 
 ## Layout
@@ -191,6 +191,8 @@ general path behind it (`tests/nfcast-js/cases/fast_paths.js` runs the programs 
   `GLOBAL_CACHE`: the same for a global. The position is used only when the key there is still the name and the property a
   data property (writable, for a store): a deleted, moved or redefined property is simply not found there. A store to an
   array's hole or just past its end is made in place while no prototype has an indexed property (`PLAIN_PROTOS`).
+- `elem_to` / `elem_from`: `a[i]` and `a[i] = v` for an element that is there, of an array or a typed array of numbers. In
+  the prelude `a.initElem(k, v)` defines an element, so that `map` asks no setter up the chain.
 - `THREADED`: with GCC and Clang the hot instructions jump straight to the next one's code. `PLAIN_CALL`: a call of a
   function with nothing to set up but its frame is made in the loop.
 - `EVAL_CACHE`: each place a direct `eval` is written keeps the code of the last sources it ran, compiled; a damage
@@ -209,9 +211,9 @@ general path behind it (`tests/nfcast-js/cases/fast_paths.js` runs the programs 
 - The lexer's tokens refer to the source, and syntax nodes are allocated in chunks: a 435 KB script loads in 20 ms.
 
 On 18 micro-benchmarks (calls, loops, properties, arrays, strings, JSON, regular expressions, typed arrays, `eval`) it
-takes about 0.75 of the time of the quickjs-ng that rpg-maker-clone pins, as a geometric mean: a tenth on repeated
-`eval`, a quarter on Map and Set, 0.5 to 0.8 on calls, methods, allocation and JSON, level on loops, arrays, closures,
-strings and generators, 1.1 to 1.3 on properties of one object, typed arrays, exceptions and regular expressions.
+takes about 0.63 of the time of the quickjs-ng that rpg-maker-clone pins, as a geometric mean: a tenth on repeated
+`eval`, a sixth on Map and Set, 0.5 to 0.8 on calls, methods, properties, allocation, typed arrays, JSON and regular
+expressions, level on loops, float math, array methods and strings, 1.1 on closures and generators.
 Start-up (compiling the built-ins written in JavaScript) costs about 15 ms.
 Not there: inline caches keyed on an object's shape (objects have no shapes), and a collection inside a nested run.
 
