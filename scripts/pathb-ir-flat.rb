@@ -5,7 +5,7 @@
 # same output byte for byte (tests/pathb-ir-flat/run.sh compares them). docs/notes/pathb-ir-flat.md has the measurements.
 #
 #   scripts/pathb-ir-flat.rb [--prune-unused] [--strip-leaf-eh] [--inline] [--hoist-pure] [--shrink-eh-frames] [--scope-facts]
-#                            [--max-depth=N] [--max-callee=N] [--max-caller=N] [--big-caller=N] [--max-growth=F] [--max-tiny=N] [--tiers=A,B]
+#                            [--max-depth=N] [--max-callee=N] [--max-caller=N] [--big-caller=N] [--max-growth=F] [--max-plain-growth=F] [--max-tiny=N] [--tiers=A,B]
 #                            [--nothrow-extern=NAME,NAME] [--drop-imported=FILE] [--unit-budgets=FILE] [--report]
 #                            [--parts=N [--min=BYTES] [--min-total=BYTES] --prefix=PATH] [FILE.ir | -]
 #
@@ -680,7 +680,7 @@ end
 
 # The facts of a function's header, which no inlining changes
 class FlatHead
-  attr_accessor :always, :section, :noinline, :weak_attr, :ctor, :once_ok
+  attr_accessor :always, :section, :noinline, :weak_attr, :inline, :ctor, :once_ok
 end
 
 # The facts of a function that a walk of its body gives
@@ -764,7 +764,7 @@ end
 # the size limits are those of that file: its comments say why. The rounds here visit only the calls a function has (sites), and
 # keep the facts of a rewritten function from the pieces that changed.
 class FlatInline < FlatPass
-  attr_accessor :max_callee, :max_growth, :max_caller, :big_caller, :tiers, :tiny, :scope_facts, :max_depth
+  attr_accessor :max_callee, :max_growth, :max_plain_growth, :max_caller, :big_caller, :tiers, :tiny, :scope_facts, :max_depth
   # --unit-budgets and --drop-imported: the number of a function's name -> its unit (1 more than the file's), -1 for a copy
   # of another unit's function, 0 for a function that several units have; nil without either. shares: the number of such a
   # function's name -> its units. budgets: the growth budget is each unit's own.
@@ -774,6 +774,7 @@ class FlatInline < FlatPass
     super(ir)
     @max_callee = 150
     @max_growth = 2.0
+    @max_plain_growth = 0.0
     @max_caller = 0
     @big_caller = 0
     @units = nil
@@ -891,7 +892,10 @@ class FlatInline < FlatPass
       when :noinline then h.noinline = true
       when :section then h.section = f.op[c + 1] if h.section.nil?
       when :constructor, :destructor then h.ctor = true
-      when :weak then h.weak_attr = true if f.children(c).length == 1
+      when :weak
+        if f.children(c).length == 1 then h.weak_attr = true
+        else h.inline = true   # a C++ inline function or an instance of a template (--max-plain-growth)
+        end
       end
     end
     h.once_ok = static && !flat_external_root?(f)
@@ -1309,7 +1313,7 @@ class FlatInline < FlatPass
     return false if @big_caller > 0 && @caller_size > @big_caller && g.cost > @tiny && !h.always && !body_facts(g).asm
 
     @caller_size += g.cost if @max_caller > 0 || @big_caller > 0
-    return false if @over && @tiny > 0 && g.cost > @tiny && !h.always && !@once[g.sym] && !body_facts(g).asm
+    return false if (@over || (@over_plain && !h.inline)) && @tiny > 0 && g.cost > @tiny && !h.always && !@once[g.sym] && !body_facts(g).asm
     @cap.nil? || g.cost <= @cap
   end
 
@@ -1708,12 +1712,13 @@ class FlatInline < FlatPass
   # ---- a visit of a caller ----
 
   # The function f with its calls expanded, or nil when none is.
-  def visit(f, over, cap)
+  def visit(f, over, over_plain, cap)
     op = f.op
     span = f.span
     sites = f.sites
     @from = f
     @over = over
+    @over_plain = over_plain
     @cap = cap
     @out = nil
     @next = f.top + 1
@@ -1974,6 +1979,7 @@ class FlatInline < FlatPass
       forms.each { |f| total -= f.count if f.sym && units[f.sym] == -1 }
     end
     budget = @max_growth > 0 ? total * @max_growth : nil
+    plain_budget = @max_plain_growth > 0 ? total * @max_plain_growth : nil
     sizes = nil   # --unit-budgets: each unit's functions, now and as they may become
     limits = []
     if units && @budgets && budget
@@ -2011,7 +2017,7 @@ class FlatInline < FlatPass
             over = !budget.nil? && total > budget
             over = sizes[unit] > limits[unit] if sizes
             unless over && @tiny <= 0
-              g = visit(f, over, cap)
+              g = visit(f, over, !plain_budget.nil? && total > plain_budget, cap)
               if g
                 done += 1
                 total += g.count - f.count
@@ -3031,7 +3037,7 @@ class FlatHoist < FlatRewrite
 end
 
 FLAT_USAGE = "usage: pathb-ir-flat.rb [--prune-unused] [--strip-leaf-eh] [--inline] [--hoist-pure] [--shrink-eh-frames] [--merge-functions] " \
-             "[--scope-facts] [--max-depth=N] [--max-callee=N] [--max-caller=N] [--big-caller=N] [--max-growth=F] [--max-tiny=N] [--tiers=A,B] " \
+             "[--scope-facts] [--max-depth=N] [--max-callee=N] [--max-caller=N] [--big-caller=N] [--max-growth=F] [--max-plain-growth=F] [--max-tiny=N] [--tiers=A,B] " \
              "[--nothrow-extern=NAME,NAME] [--drop-imported=FILE] [--unit-budgets=FILE] [--report] [--parts=N [--min=BYTES] [--min-total=BYTES] --prefix=PATH] [FILE.ir | -]\n"
 
 # --merge-functions: the calls of a copy of a function (an inline function or a template's instance, or a static function) that is
@@ -3599,6 +3605,7 @@ def flat_main(argv)
     elsif a.start_with?("--max-caller=") then pass.max_caller = a[13..-1].to_i
     elsif a.start_with?("--big-caller=") then pass.big_caller = a[13..-1].to_i
     elsif a.start_with?("--max-growth=") then pass.max_growth = a[13..-1].to_f
+    elsif a.start_with?("--max-plain-growth=") then pass.max_plain_growth = a[19..-1].to_f
     elsif a.start_with?("--max-tiny=") then pass.tiny = a[11..-1].to_i
     elsif a.start_with?("--tiers=") then pass.tiers = a[8..-1].split(",").map { |x| x.to_i }
     elsif a == "-" || !a.start_with?("--") then file = a
