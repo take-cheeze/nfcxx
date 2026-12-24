@@ -919,10 +919,11 @@ RUBY
   fi
 fi
 
+# A private with more than 10 names is still read as those names: a send of another name keeps its native (pub is the table's
+# alone, not a def of the program), and one of the names (visibility_multi_arg_named) is dispatched.
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ visibility_multi_arg == $MRBBC_LOWER_ONLY ]]; then
   cat > "$work/visibility_multi_arg.rb" <<'RUBY'
 class MultiPriv
-  def pub; 1; end
   def m1; end; def m2; end; def m3; end; def m4; end
   def m5; end; def m6; end; def m7; end; def m8; end
   def m9; end; def m10; end; def m11; end; def m12; end
@@ -933,11 +934,16 @@ RUBY
   cat > "$work/visibility_multi_arg.txt" <<'EOF'
 MultiPriv	pub	multi_priv_pub	0	public	-
 EOF
-  mrbc -o "$work/visibility_multi_arg.rite" "$work/visibility_multi_arg.rb" > /dev/null 2>&1
-  if ! "$work/lower" --value="$VALUE" --native-method=pub --untyped-natives="$work/visibility_multi_arg.txt" "$work/visibility_multi_arg.rite" 2> /dev/null | grep -q 'nfcx_shim_multi_priv_pub'; then
-    echo "FAIL visibility_multi_arg: 12-arg private :sym list tripped visibility_all"
-    fail=1
-  fi
+  sed 's/:m12$/:pub/' "$work/visibility_multi_arg.rb" > "$work/visibility_multi_arg_named.rb"
+  for want in "visibility_multi_arg yes" "visibility_multi_arg_named no"; do
+    name=${want% *}
+    mrbc -o "$work/$name.rite" "$work/$name.rb" > /dev/null 2>&1
+    got=$("$work/lower" --value="$VALUE" --native-method=pub --untyped-natives="$work/visibility_multi_arg.txt" "$work/$name.rite" 2> /dev/null | grep -q 'nfcx_shim_multi_priv_pub' && echo yes || echo no)
+    if [ "$got" != "${want#* }" ]; then
+      echo "FAIL $name: a private of 12 names, calls the native: $got (${want#* } expected)"
+      fail=1
+    fi
+  done
 fi
 
 # A constant the program assigns (M2 = M) named as an ancestor (include M2, class K2 < B) makes the ancestors unknown: the
