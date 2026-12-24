@@ -54,7 +54,10 @@ int aot_set_elem(StateImpl& I, Value b, Value k, Value v, bool strict);
 int aot_get_global(StateImpl& I, Str* name, Ins* site);
 int aot_binary(StateImpl& I, int op, Value a, Value b);  // OP_ADD and the relational operators
 int aot_equals(StateImpl& I, Value a, Value b, bool& r);
-bool aot_call(StateImpl& I, int n, bool is_new, const Value* consts, int what);  // the operands are on the stack
+// Calls: the operands are on the stack, and so is all that the caller still needs. A_RETURN: done, the result is on the
+// stack in their place. Any other answer is the caller's to return: another frame may be on top.
+int aot_call(StateImpl& I, int n, bool is_new, const Value* consts, int what);
+Value aot_new_object(StateImpl& I, int n);  // with room for N properties
 Value aot_array(StateImpl& I, const Value* from, int n);
 double aot_mod(double x, double y);
 bool aot_ta_num(TypedArrayObj* t, std::uint32_t i, double& out);
@@ -120,6 +123,20 @@ AOT_INLINE bool aot_set_fast(Value b, Str* name, const Ins* site, Value v) {
   if (!p || (p->flags & (P_ACCESSOR | P_WRITABLE)) != P_WRITABLE) return false;
   p->v = v;
   return true;
+}
+// A property of an object literal: the object is no one else's yet, but the literal may name a property twice.
+AOT_INLINE void aot_init_prop(StateImpl& I, Object* o, Str* name, Value v) {
+  if (AOT_LIKELY(!o->index)) {
+    for (Prop& p : o->props)
+      if (p.key == name) {
+        p.v = v;
+        p.flags = P_ALL;
+        return;
+      }
+    o->props.push_back(Prop{name, P_ALL, v});
+  } else {
+    I.set_data(o, name, v, P_ALL);
+  }
 }
 AOT_INLINE bool aot_length(Value b, std::uint32_t& n) {
   if (b.t == T_OBJ && as_obj(b)->cls == C_ARRAY) {

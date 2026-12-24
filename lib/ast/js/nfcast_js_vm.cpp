@@ -1661,29 +1661,7 @@ reload:
         }
         bool is_new = in.op == OP_NEW || in.op == OP_NEW_SPREAD;
         Value callee = sp[-n - 2];
-        // PLAIN_CALL: a function with nothing to set up but its frame; do_call has every other kind
-        if (in.op == OP_CALL && callee.t == T_OBJ && as_obj(callee)->cls == C_FUNCTION) {
-          Function* fn = static_cast<Function*>(as_obj(callee));
-          FuncProto* p = fn->code;
-          Value* argv = sp - n;
-          if ((fn->fkind == F_NORMAL || fn->fkind == F_METHOD) && p->plain && (p->strict || argv[-1].t == T_OBJ || argv[-1].is_nullish()) && fp + 1 < frames_end &&
-              fp - frames < S.max_depth && argv + p->nlocals + p->max_stack + 12 <= stack_end) {
-            for (int i = n < p->nparams ? n : p->nparams; i < p->nlocals; i++) argv[i] = Value();
-            sp = argv + p->nlocals;
-            Frame* nf = ++fp;
-            nf->fn = fn;
-            nf->code = p;
-            nf->pc = p->code.data();
-            nf->base = argv;
-            nf->thisv = p->strict || argv[-1].t == T_OBJ ? argv[-1] : ov(global);
-            nf->new_target = Value();
-            nf->rk = R_NORMAL;
-            nf->construct = nf->entry = false;
-            nf->aux = 0;
-            nf->gen = nullptr;
-            goto reload;
-          }
-        }
+        if (in.op == OP_CALL && enter_plain(callee, n)) goto reload;
         if (!is_callable(callee)) {
           std::string what = in.b ? utf16_to_utf8(as_str(code->consts[in.b - 1])->s) : inspect(callee, 1);
           throw_type("%s is not a %s", what.c_str(), is_new ? "constructor" : "function");
@@ -2420,6 +2398,9 @@ reload:
           case A_RETURN: rv = aot_ret; goto do_return;
           default:
           leave_aot:  // one instruction that the lowered code leaves to the evaluator, which goes on to the next entry
+            f = fp;  // a function that the lowered code called may be on top now
+            base = f->base;
+            code = f->code;
             pc = f->pc;
             left = *pc;
             left.op = code->aot->ops[pc - code->code.data()];

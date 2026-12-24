@@ -203,7 +203,7 @@ FN(reflect_setPrototypeOf) {
   if (!o->extensible) return NRes::ret(Value::boolean(false));
   for (Object* q = p; q && !q->is_proxy; q = q->proto)
     if (q == o) return NRes::ret(Value::boolean(false));
-  o->proto = p;
+  I.set_proto_of(o, p);
   return NRes::ret(Value::boolean(true));
 }
 

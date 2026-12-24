@@ -458,6 +458,7 @@ void StateImpl::collect() {
       freed++;
     }
   }
+  chain_gen++;  // an address in it may be another object's next
   nobjs = live;
   str_bytes = 0;
   gc_threshold = std::max<std::size_t>(20000, live * 2);
@@ -469,17 +470,15 @@ void StateImpl::collect() {
 // ---- own properties ----
 
 static void build_index(Object* o) {
-  o->index = new std::unordered_map<GcObj*, std::uint32_t>();
-  o->index->reserve(o->props.size() * 2);
-  for (std::uint32_t i = 0; i < o->props.size(); i++) (*o->index)[o->props[i].key] = i;
+  o->index = new PropIndex;
+  o->index->build(o->props);
 }
 
 Prop* StateImpl::find_own(Object* o, GcObj* key) {
   if (o->cls == C_FUNCTION && !static_cast<Function*>(o)->materialized) materialize(static_cast<Function*>(o));
   if (o->props.size() > 8) {
     if (!o->index) build_index(o);
-    auto it = o->index->find(key);
-    return it == o->index->end() ? nullptr : &o->props[it->second];
+    return o->index->find(o->props, key);
   }
   for (Prop& p : o->props)
     if (p.key == key) return &p;
@@ -515,7 +514,19 @@ bool StateImpl::get_named(Object* o, Str* name, Ins* site, Value& out) {
     out = Value::number(static_cast<double>(static_cast<Array*>(o)->elems.size()));
     return true;
   }
+  ChainEntry* e = nullptr;
   for (Object* q = o; q; q = q->proto) {
+    if (q != o && !e) {
+      std::uintptr_t h = (reinterpret_cast<std::uintptr_t>(q) >> 4) * 31 ^ reinterpret_cast<std::uintptr_t>(name) >> 4;
+      e = &chain_cache[(h ^ h >> 8) & (kChainCache - 1)];
+      if (e->from == q && e->name == name && e->gen == chain_gen) {
+        if (!e->holder) break;
+        Prop& p = e->holder->props[e->at];
+        if (p.flags & P_ACCESSOR) return false;
+        out = p.v;
+        return true;
+      }
+    }
     if (q->is_proxy || (q->cls == C_TYPEDARRAY && starts_like_number(name))) return false;
     // A function's name, prototype, caller and arguments are made when first asked for (materialize): nothing else is
     // missing from its list, so any other name leaves it as it is.
@@ -533,13 +544,27 @@ bool StateImpl::get_named(Object* o, Str* name, Ins* site, Value& out) {
         }
     }
     if (!found) continue;
+    if (e) remember_chain(e, o->proto, name, q, static_cast<std::uint32_t>(found - q->props.data()));
     if (found->flags & P_ACCESSOR) return false;
     if (q == o) site->b = static_cast<std::int32_t>(found - o->props.data()) + 1;
     out = found->v;
     return true;
   }
+  if (e && !(e->from == o->proto && e->name == name && e->gen == chain_gen)) remember_chain(e, o->proto, name, nullptr, 0);
   out = Value();
   return true;
+}
+
+void StateImpl::remember_chain(ChainEntry* e, Object* from, Str* name, Object* holder, std::uint32_t at) {
+  for (Object* q = from; q; q = q->proto) {
+    q->in_chain = true;
+    if (q == holder) break;
+  }
+  e->from = from;
+  e->name = name;
+  e->holder = holder;
+  e->at = at;
+  e->gen = chain_gen;
 }
 
 bool StateImpl::set_named(Object* o, Str* name, Ins* site, Value v) {
@@ -572,14 +597,19 @@ bool StateImpl::plain_protos() {
 
 Prop* StateImpl::add_prop(Object* o, GcObj* key, Value v, std::uint8_t flags) {
   if (o == object_proto) objproto_gen++;
-  if (o->index) (*o->index)[key] = static_cast<std::uint32_t>(o->props.size());
+  chain_changed(o);
   o->props.push_back(Prop{key, flags, v});
+  if (o->index) {
+    if (o->props.size() * 2 > o->index->slots.size()) o->index->build(o->props);
+    else o->index->put(key, static_cast<std::uint32_t>(o->props.size() - 1));
+  }
   return &o->props.back();
 }
 
 void StateImpl::remove_prop(Object* o, GcObj* key) {
   for (std::size_t i = 0; i < o->props.size(); i++)
     if (o->props[i].key == key) {
+      chain_changed(o);
       o->props.erase(o->props.begin() + i);
       delete o->index;
       o->index = nullptr;

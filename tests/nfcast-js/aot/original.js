@@ -108,4 +108,65 @@ function put(a, i, v) { a[i] = v; return a.length; }
 function putStrict(a, i, v) { "use strict"; a[i] = v; return a.length; }
 const short = [1, 2]; Object.defineProperty(short, "length", { writable: false });
 log(put([1, 2], 2, 9), put(short, 2, 9), put(short, 1, 8), short); try { log(putStrict(short, 2, 9)); } catch (e) { log(e.name); }
+// Lowered functions that call lowered functions: every way to be called, and every way to leave a nest of them.
+function plus(a, b) { return a + b + (this && this.k || 0); }
+function Point(x) { this.x = x; }
+function Odd(x) { this.x = x; return { odd: x }; }
+function Prim(x) { this.x = x; return 5; }
+class Base { constructor(x) { this.x = x; } get dbl() { return this.x * 2; } who() { return "base" + this.x; } }
+class Derived extends Base { constructor(x) { if (x < 0) return; super(x); this.y = x + 1; } who() { return super.who() + "/" + this.y; } }
+function ways(o) {
+  const arrow = d => plus.call(this, d, 1) + (new.target ? 1 : 0), bound = plus.bind({ k: 100 }, 1);
+  return [plus(1, 2), plus.call({ k: 10 }, 1, 2), plus.call(), plus.apply({ k: 20 }, [1, 2]), bound(2), arrow(3), new Point(4).x, new Odd(5).odd, new Prim(6).x, new Base(7).dbl, new Derived(8).who(), Math.max(1, 9, 3), Math.max.call(null, 2, 10), o.m(1), o["m"](2)];
+}
+log(ways.call({ k: 1000 }, { k: 5, m: plus }));
+for (const f of [() => new Derived(-1), () => ways({}), () => plus.call.call(3), () => Point.call(null, 1).x, () => new (() => 1)(), () => Base(1), () => [].reduce(plus)]) try { log(f()); } catch (e) { log(e.name, e.name === "TypeError" ? "" : e.message); }
+function thrower(n) { if (n === 0) throw new RangeError("bottom"); return thrower(n - 1) + 1; }
+function middle(n) { try { return thrower(n); } catch (e) { return e.message + n; } finally { seen = "f" + n; } }
+function outer(n) { let k = 0; for (const x of [n, n + 1, n + 70, n + 300]) { const s = middle(x); k += s.length; } return [k, seen]; }
+log(outer(1), outer(100));
+function nest(n, f) { return n === 0 ? f() : nest(n - 1, f) + 1; }  // the bottom needs the evaluator: a generator, an accessor, a spread, a native that calls back
+const viaGet = { get g() { return nest(3, () => 40); } };
+function* gen3() { yield 1; yield nest(80, () => 2); }
+log(nest(5, () => viaGet.g), nest(90, () => Math.max(...gen3())), nest(200, () => [3, 1, 2].map(x => nest(x, () => x)).join("").length), nest(1000, () => 1));
+function many(n) { const keep = []; for (let i = 0; i < n; i++) { const o = make(i, String(i)); if (i % 100 === 0) keep.push(o); } return keep.map(o => o.a + o.b + o.c.d).join(); }
+function make(i, s) { return { a: i, b: s + "!", c: { d: [i], a: i ? 1 : 2 }, a: i + 1 }; }
+log(many(500), Object.keys(make(1, "x")), JSON.stringify(make(0, "")));
+
+// Methods found along a prototype chain, and each way for the chain to change under an instruction that knew it.
+function A0() {} function B0() {} B0.prototype = Object.create(A0.prototype); class C1 extends B0 { late() { return "late"; } }
+A0.prototype.m = function () { return "A"; };
+for (let i = 0; i < 12; i++) { A0.prototype["a" + i] = i; B0.prototype["b" + i] = i; }
+function ask(o) { let r = ""; for (let i = 0; i < 2; i++) r += o.m ? o.m() : "-"; return r; }
+const c1 = new C1(), c2 = new C1(), says = [ask(c1), ask(c2)], step = f => { f(); says.push(ask(c1) + ask(c2)); };
+step(() => { B0.prototype.m = () => "B"; });
+step(() => { B0.prototype.m = () => "B2"; });
+step(() => { c1.m = () => "own"; });
+step(() => { delete c1.m; });
+step(() => { delete B0.prototype.b3; });
+step(() => { delete B0.prototype.m; });
+step(() => { Object.defineProperty(C1.prototype, "m", { get() { return () => "get"; }, configurable: true }); });
+step(() => { delete C1.prototype.m; });
+step(() => { Object.setPrototypeOf(C1.prototype, { m() { return "S"; } }); });
+step(() => { Reflect.setPrototypeOf(C1.prototype, { m() { return "R"; } }); });
+step(() => { C1.prototype.__proto__ = { m() { return "P"; } }; });
+step(() => { Object.setPrototypeOf(C1.prototype, null); });
+step(() => { Object.setPrototypeOf(C1.prototype, new Proxy({}, { get: (t, k) => k === "m" ? () => "X" : undefined })); });
+step(() => { Object.setPrototypeOf(C1.prototype, Object.prototype); });
+step(() => { Object.prototype.m = () => "O"; });
+step(() => { delete Object.prototype.m; });
+step(() => { c2.__proto__ = { m: () => "two" }; });
+log(says);
+function statics(f) { return [f.name, f.zip, f.length]; }
+class S1 { static zip() {} } class S2 extends S1 {} function plainF(a, b) {}
+log(statics(S2)[1] === S1.zip, statics(S2)[0], statics(plainF), statics(Object.create(plainF)), statics(Object.create(S2))[0]);
+function churn(n) {  // prototypes that die and whose memory the next ones take, laid out differently
+  let r = 0;
+  for (let i = 0; i < n; i++) {
+    const k = i % 3, p = k === 0 ? { f() { return 1; }, a: 0 } : k === 1 ? { a: 0, b: 0, f() { return 2; } } : { a: 0 }, o = Object.create(p);
+    if ((o.f ? o.f() : 0) !== (k + 1) % 3) r++;
+  }
+  return r;
+}
+log(churn(40000));
 console.log(out.join("\n"));

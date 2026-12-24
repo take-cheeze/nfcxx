@@ -279,9 +279,9 @@ FN(object_setPrototypeOf) {
           I.throw_type("Cyclic __proto__ value");
           return NRes::err();
         }
-      as_obj(a[0])->proto = as_obj(a[1]);
+      S.I->set_proto_of(as_obj(a[0]), as_obj(a[1]));
     } else if (a[1].is_null()) {
-      as_obj(a[0])->proto = nullptr;
+      S.I->set_proto_of(as_obj(a[0]), nullptr);
     }
   }
   return NRes::ret(a[0]);
@@ -490,7 +490,7 @@ FN(object_proto_set) {
   if (a.this_val.t == T_OBJ && (a[0].t == T_OBJ || a[0].is_null())) {
     for (Object* p = a[0].t == T_OBJ ? as_obj(a[0]) : nullptr; p && !p->is_proxy; p = p->proto)
       if (p == as_obj(a.this_val)) return S.error("TypeError", "Cyclic __proto__ value");
-    as_obj(a.this_val)->proto = a[0].t == T_OBJ ? as_obj(a[0]) : nullptr;
+    S.I->set_proto_of(as_obj(a.this_val), a[0].t == T_OBJ ? as_obj(a[0]) : nullptr);
   }
   return NRes::ret();
 }
@@ -3862,12 +3862,12 @@ void StateImpl::init_lib() {
 
   object_proto = new_object(nullptr);
   Function* fproto = new_function(F_NATIVE);
-  fproto->proto = object_proto;
+  set_proto_of(fproto, object_proto);
   fproto->native = function_proto_fn;
   fproto->name = a_empty;
   function_proto = fproto;
   array_proto = new_array();
-  array_proto->proto = object_proto;
+  set_proto_of(array_proto, object_proto);
   error_proto = new_object();
   map_proto = new_object();
   set_proto = new_object();
@@ -3952,7 +3952,7 @@ void StateImpl::init_lib() {
   add_prop(array_proto, sym_iterator, values, P_WRITABLE | P_CONFIG);
 
   Object* iterator_proto = new_object();  // %IteratorPrototype%: the built-in iterators and the generators inherit it
-  iter_proto->proto = iterator_proto;
+  set_proto_of(iter_proto, iterator_proto);
   def(iter_proto, "next", iter_next_fn, 0);
   add_prop(iterator_proto, sym_iterator, ov(new_native("[Symbol.iterator]", return_this, 0)), P_WRITABLE | P_CONFIG);
 
@@ -3962,7 +3962,7 @@ void StateImpl::init_lib() {
     Object* proto = error_ctor_fn ? new_object(error_proto) : error_proto;
     Function* f = new_native(name, error_ctor, 1, proto);
     f->ctor = true;
-    if (error_ctor_fn) f->proto = error_ctor_fn;
+    if (error_ctor_fn) set_proto_of(f, error_ctor_fn);
     else error_ctor_fn = f, def(f, "isError", error_isError, 1);
     set_data(f, a_prototype, ov(proto), 0);
     set_data(proto, a_constructor, ov(f), P_WRITABLE | P_CONFIG);
@@ -4068,7 +4068,7 @@ void StateImpl::init_lib() {
     Object* fp = new_object(function_proto);
     Function* ctor = new_native(fk.name, function_ctor, 1, num(fk.kind));
     ctor->ctor = true;
-    ctor->proto = as_obj(get_data(global, intern_ascii("Function")));
+    set_proto_of(ctor, as_obj(get_data(global, intern_ascii("Function"))));
     add_prop(ctor, a_prototype, ov(fp), 0);
     add_prop(fp, a_constructor, ov(ctor), P_CONFIG);
     add_prop(fp, sym_toStringTag, sv(intern_ascii(fk.name)), P_CONFIG);

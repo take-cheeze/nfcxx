@@ -172,13 +172,41 @@ struct Prop {
   Value v;  // the value, or (P_ACCESSOR) an Accessor
 };
 
+// Where a key is in an object's `props`, once there are many: open addressing, a slot holding the position plus one (0:
+// free). A key that is looked for along a prototype chain is mostly not there, which one or two slots tell.
+struct PropIndex {
+  std::vector<std::uint32_t> slots;  // a power of two of them, at most half in use
+  static std::size_t hash(const GcObj* key) {
+    std::uint32_t h = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(key) >> 3) * 0x9e3779b1u;
+    return h ^ h >> 15;
+  }
+  void put(const GcObj* key, std::uint32_t at) {  // KEY is not there yet
+    std::size_t mask = slots.size() - 1, i = hash(key) & mask;
+    while (slots[i]) i = (i + 1) & mask;
+    slots[i] = at + 1;
+  }
+  void build(const std::vector<Prop>& props) {
+    std::size_t n = 32;
+    while (n < props.size() * 3) n *= 2;
+    slots.assign(n, 0);
+    for (std::size_t i = 0; i < props.size(); i++) put(props[i].key, static_cast<std::uint32_t>(i));
+  }
+  Prop* find(std::vector<Prop>& props, const GcObj* key) const {
+    std::size_t mask = slots.size() - 1;
+    for (std::size_t i = hash(key) & mask; slots[i]; i = (i + 1) & mask)
+      if (props[slots[i] - 1].key == key) return &props[slots[i] - 1];
+    return nullptr;
+  }
+};
+
 struct Object : GcObj {
   Class cls = C_OBJECT;
   bool extensible = true;
+  bool in_chain = false;  // CHAIN_CACHE looked through it: a change of its keys or its prototype empties the cache
   bool is_proxy = false;  // a Function made by `new Proxy` (nfcast_js_proxy.cpp)
   Object* proto = nullptr;
   std::vector<Prop> props;
-  std::unordered_map<GcObj*, std::uint32_t>* index = nullptr;  // key -> position in props, once there are many
+  PropIndex* index = nullptr;
 };
 inline Value ov(Object* o) { return mk(T_OBJ, o); }
 inline Object* as_obj(Value v) { return static_cast<Object*>(v.p); }
@@ -558,6 +586,25 @@ struct StateImpl {
   std::uint32_t objproto_gen = 1, objproto_seen = 0;
   bool objproto_indexed = false;
   bool plain_protos();
+  // CHAIN_CACHE: where a name was found from a prototype object on (HOLDER; null: nowhere), for get_named. What an object
+  // on the way holds may change freely; its keys, its prototype and its being freed raise chain_gen.
+  struct ChainEntry {
+    Object* from = nullptr;
+    Str* name = nullptr;
+    Object* holder = nullptr;
+    std::uint32_t at = 0, gen = 0;
+  };
+  static constexpr std::size_t kChainCache = 256;
+  std::unique_ptr<ChainEntry[]> chain_cache{new ChainEntry[kChainCache]};
+  std::uint32_t chain_gen = 1;
+  void remember_chain(ChainEntry* e, Object* from, Str* name, Object* holder, std::uint32_t at);
+  void chain_changed(Object* o) {
+    if (o->in_chain) chain_gen++;
+  }
+  void set_proto_of(Object* o, Object* proto) {
+    chain_changed(o);
+    o->proto = proto;
+  }
   bool global_decl(Str* name, int what);  // GlobalDecl
   Str *a_caller = nullptr, *a_arguments = nullptr;
   // what generator, async and async generator functions inherit from (%GeneratorFunction.prototype% and the like)
@@ -607,6 +654,7 @@ struct StateImpl {
   void free_obj(GcObj* o);
 
   // Own properties by atom (no index keys, no specials).
+  int aot_depth = 0;  // lowered functions running that a lowered function called (nfcast_js_aot.cpp, aot_call)
   Value aot_ret;  // what lowered code returned (A_RETURN), and its slow paths' results (nfcast_js_aot.hpp)
   bool aot_binary(int op, Value a, Value b);  // OP_ADD and the relational operators in full: into aot_ret; false: threw
   Function* make_closure(Frame* f, int proto);  // OP_CLOSURE
@@ -747,6 +795,32 @@ struct StateImpl {
   bool construct(Value fn, const Value* args, int n, Value& out, Value new_target = Value::uninit());
   // The call at the top of the stack ([fn, this, args...]): a native runs at once, a closure gets a frame.
   bool do_call(int nargs, RetKind rk, bool construct, Value new_target, int aux = 0);
+  // PLAIN_CALL: enters a function that has nothing to set up but its frame; do_call has every other kind (false: nothing done).
+  bool enter_plain(Value callee, int n) {
+    if (callee.t != T_OBJ || as_obj(callee)->cls != C_FUNCTION) return false;
+    Function* fn = static_cast<Function*>(as_obj(callee));
+    FuncProto* p = fn->code;
+    Value* argv = sp - n;
+    bool arrow = fn->fkind == F_ARROW;
+    if ((fn->fkind != F_NORMAL && fn->fkind != F_METHOD && !arrow) || !p->plain || !(arrow || p->strict || argv[-1].t == T_OBJ || argv[-1].is_nullish()) ||
+        fp + 1 >= frames_end || fp - frames >= S.max_depth || argv + p->nlocals + p->max_stack + 12 > stack_end)
+      return false;
+    for (int i = n < p->nparams ? n : p->nparams; i < p->nlocals; i++) argv[i] = Value();
+    sp = argv + p->nlocals;
+    Frame* nf = ++fp;
+    nf->fn = fn;
+    nf->code = p;
+    nf->pc = p->code.data();
+    nf->base = argv;
+    // an arrow function's `this` and new.target are the enclosing function's
+    nf->thisv = arrow ? fn->bound_this : p->strict || argv[-1].t == T_OBJ ? argv[-1] : ov(global);
+    nf->new_target = arrow && !fn->bound_args.empty() ? fn->bound_args[0] : Value();
+    nf->rk = R_NORMAL;
+    nf->construct = nf->entry = false;
+    nf->aux = 0;
+    nf->gen = nullptr;
+    return true;
+  }
   bool run();
   // Continues a generator (MODE 0: next(V), 1: throw(V), 2: return(V)): its frame is pushed, or the result delivered.
   bool resume_gen(GenObj* g, int mode, Value v, RetKind rk, int aux);

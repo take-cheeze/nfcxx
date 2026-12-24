@@ -289,6 +289,21 @@ struct Lower {
     return r + "if (int r = " + call + ") { if (r == S_BAIL) " + bail() + " " + thrown() + " }";
   }
 
+  // About how many properties the literal that instruction AT starts will get: only how much room to make. A conditional
+  // expression in the literal puts the count of operands out, and the count ends there.
+  int literal_size(int at) const {
+    int depth = 1, count = 0;
+    for (int i = at + 1; i < n && count < 64; i++) {
+      if (code[i].op == OP_INIT_PROP && depth == 2) count++;
+      int fall = 0, jump = 0;
+      bool jumps, terminal;
+      op_effect(code[i], fall, jump, jumps, terminal);
+      depth += fall;
+      if (depth < 1 || terminal) break;
+    }
+    return count;
+  }
+
   // ---- edges ----
 
   static State settle(State st, const std::vector<bool>& l, const std::vector<bool>& mem, int nl) {
@@ -850,8 +865,7 @@ struct Lower {
 
       case OP_CALL: case OP_NEW: {
         out(spill(s, k + 1) + fmt("I.sp = B + %d; f->pc = C + %d;", static_cast<int>(s.size()), k + 1));
-        out(fmt("if (!aot_call(I, %d, %s, K, %d)) return A_THROW;", static_cast<int>(i.a), i.op == OP_NEW ? "true" : "false", static_cast<int>(i.b)));
-        out("if (I.fp != f) return A_RELOAD;");
+        out(fmt("if (int r = aot_call(I, %d, %s, K, %d); r != A_RETURN) return r;", static_cast<int>(i.a), i.op == OP_NEW ? "true" : "false", static_cast<int>(i.b)));
         for (int j = 0; j < static_cast<int>(s.size()); j++)
           if (kept(j, s, k + 1)) s[j].dirty = false;
         pop(i.a + 2);
@@ -864,7 +878,7 @@ struct Lower {
         return true;
       case OP_RETURN_UNDEF: out("I.aot_ret = Value(); return A_RETURN;"); return true;
 
-      case OP_NEW_OBJECT: push(val(), "ov(I.new_object())"); break;
+      case OP_NEW_OBJECT: push(val(), fmt("aot_new_object(I, %d)", literal_size(k))); break;
       case OP_NEW_ARRAY: {
         std::string e;
         for (int j = i.a; j >= 1; j--) e += (e.empty() ? "" : ", ") + box(top(j));
@@ -879,7 +893,7 @@ struct Lower {
         pop();
         break;
       case OP_INIT_PROP:
-        out("I.set_data(as_obj(" + use(top(2)) + "), " + name_of(i) + ", " + box(top()) + ", P_ALL);");
+        out("aot_init_prop(I, as_obj(" + use(top(2)) + "), " + name_of(i) + ", " + box(top()) + ");");
         pop();
         break;
       case OP_CLOSURE: push(val(), fmt("ov(I.make_closure(f, %d))", static_cast<int>(i.a))); break;
@@ -931,15 +945,16 @@ struct Lower {
     flow(at, st);
   }
 
-  // Whether the lowered code is likely to win back what entering it costs: each call of a JavaScript function leaves it
-  // and enters it again, and an evaluated function has its instructions fused.
+  // Whether the lowered code is likely to win back what entering it costs. Lowered functions call each other without the
+  // evaluator, so a small one is worth it too: its callers would leave their own lowered code to have it evaluated. Not
+  // worth it is code that runs once (a script without a loop), and one mostly left to the evaluator.
   bool pays() const {
-    int calls = 0;
+    int left = 0;
     for (int i = 0; i < n; i++) {
       if ((code[i].op == OP_JMP || code[i].op == OP_JMP_T || code[i].op == OP_JMP_F) && code[i].a <= i) return true;
-      if (code[i].op == OP_CALL || code[i].op == OP_NEW || !supported(code[i].op)) calls++;
+      if (!supported(code[i].op)) left++;
     }
-    return n >= least_run * (1 + calls);
+    return !p->is_script && n >= least_run * left;
   }
 
   bool run(std::string& text, const std::string& name, std::vector<int>& at) {

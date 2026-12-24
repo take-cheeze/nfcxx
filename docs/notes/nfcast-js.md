@@ -187,6 +187,12 @@ general path behind it (`tests/nfcast-js/cases/fast_paths.js` runs the programs 
   `GLOBAL_CACHE`: the same for a global. The position is used only when the key there is still the name and the property a
   data property (writable, for a store): a deleted, moved or redefined property is simply not found there. A store to an
   array's hole or just past its end is made in place while no prototype has an indexed property (`PLAIN_PROTOS`).
+- `CHAIN_CACHE`: where a name was found from a prototype object on, or that it was nowhere, in 256 entries by prototype and
+  name. Every object an entry looked through is marked (`in_chain`); adding or removing a key of a marked object, setting its
+  prototype (`set_proto_of`: use it for any object that is not new) and a collection empty the cache. Values and accessors
+  are read from the holder each time, so assigning a method needs nothing. The receiver's own properties are still looked
+  at first. An object of more than 8 properties is searched by `PropIndex`, an open-addressed table. Together: 1.6 times
+  faster on a program of small methods over four levels of constructor functions with 36 properties an instance.
 - `THREADED`: with GCC and Clang the hot instructions jump straight to the next one's code. `PLAIN_CALL`: a call of a
   function with nothing to set up but its frame is made in the loop.
 - `EVAL_CACHE`: each place a direct `eval` is written keeps the code of the last sources it ran, compiled; a damage
@@ -236,9 +242,15 @@ it makes its first State. `--prelude` lowers the built-ins written in JavaScript
   about the rest of the program, so there is no assumption for a dynamic feature to break.
 - **The shape of the lowered code.** One C++ function per `FuncProto` runs a frame until control leaves it: a call of a
   JavaScript function (`A_RELOAD`), a return, a throw, or an instruction for the evaluator (`A_INTERP`). The frame, the
-  value stack and the handlers are the evaluator's, so JavaScript calls still do not recurse on the C stack. `OP_AOT` is
+  value stack and the handlers are the evaluator's. `OP_AOT` is
   written over the instructions the code can be entered at: the start, loop heads, after a call and after what is left to
   the evaluator. A function without lowered code pays nothing.
+- **Calls.** A lowered function that calls a lowered function runs it as a C++ call (`aot_call`), after writing what it still
+  needs to the frame. The callee's frame is a frame like any other, so whatever ends the nest early (an instruction for the
+  evaluator, a throw, a call of something not lowered) only returns up through the C++ calls, and the evaluator goes on
+  from the top frame. The C stack stays bounded: at most 64 calls nest and not past a quarter of `max_c_stack`; then the
+  evaluator makes the call. Since a callee without lowered code ends the nest, small functions are lowered too; left out are
+  scripts without a loop and functions that are mostly left to the evaluator (`--all` takes them).
 - **Bails.** An instruction there is no code for, and an operand that is not what the fast code wants, leaves the frame as
   the evaluator would have it at that instruction and nothing done; the evaluator runs it and comes back at the next entry.
   No slow path called from lowered code runs JavaScript (an accessor, a proxy's trap, an object's `valueOf` are bails), so
@@ -251,19 +263,31 @@ it makes its first State. `--prelude` lowers the built-ins written in JavaScript
 - **Left to the evaluator**: generators and async functions, functions with a direct `eval` (whole); `for-in`,
   `in`, `instanceof`, `super`, private names, spread, class definitions, `throw` (the instruction).
 
-User time of the bench programs, the least and the median of 15 runs on a shared machine (x86-64, `-O2`; no WebAssembly or
-PSP build has been measured):
+User time of the bench programs, the least (and the median) of 15 runs on a shared machine, x86-64, `-O2` (`int_kernel.js`: 9).
+The times are noisy, up to a fifth either way. `methods` is a program written for this table, 172 methods over four classes
+of constructor functions that inherit from each other, as RPG Maker's do:
 
 | Program | Evaluator | Lowered | |
 | --- | --- | --- | --- |
-| `int_kernel.js` | 1.48 s (1.72) | 0.09 s (0.15) | 17 times faster |
-| `class_tables.js` | 0.38 s (0.42) | 0.22 s (0.32) | 1.8 times |
-| `objects.js` | 0.60 s (0.78) | 0.42 s (0.62) | 1.4 times by the least, 1.2 by the median |
+| `int_kernel.js` | 3.38 s (3.51) | 0.19 s (0.26) | 17 times faster |
+| `class_tables.js` | 0.60 s (0.84) | 0.31 s (0.36) | 1.9 times |
+| `objects.js` | 2.74 s (3.09) | 2.26 s (2.62) | 1.2 times |
+| `methods` | 1.01 s (1.23) | 0.95 s (1.03) | 1.1 times |
 
-What `objects.js` does (calls, allocation, adding properties) is the engine's work and is not lowered. The code is large:
-1.9 MB of text for the 214 functions chosen of the bench programs and the built-ins, twice the engine; 1.6 MB with `-Os`,
-which is about 15% slower on the first two. So a PSP build should lower the files that need it, not everything. Functions
-without a loop that are mostly calls gain nothing and are left out (`--all` takes them too).
+The same in WebAssembly (Emscripten 6.0.13, `-O2`, run by Node.js 22; the least and the median of 5 runs, with the start):
+
+| Program | Evaluator | Lowered | |
+| --- | --- | --- | --- |
+| an empty program | 0.28 s (0.30) | 0.50 s (0.54) | the lowered code is compiled by the browser |
+| `int_kernel.js` | 10.7 s (11.6) | 1.28 s (1.35) | 8 times faster |
+| `class_tables.js` | 2.66 s (2.71) | 1.55 s (1.66) | 1.7 times |
+| `objects.js` | 5.37 s (6.07) | 3.58 s (4.23) | 1.5 times |
+| `methods` | 3.39 s (3.79) | 3.37 s (3.74) | no faster |
+
+So lowering is for code that computes. Code that is mostly calls of small methods and property reads gains little: that is
+the engine's work, the same for both (see `CHAIN_CACHE`). No PSP build has been measured. The code is large: 1.9 MB of text
+for the 380 built-ins lowered (x86-64), and lowering everything takes a WebAssembly module from 1.0 to 4.3 MB. A build
+should lower the files that need it, not everything.
 
 `NFCAST_JS_AOT=1 tests/nfcast-js/run.sh` lowers every test program, the built-ins and the modules and requires the same
 output, also with a collection at every safe point and with three entries in four passed by at random

@@ -633,7 +633,7 @@ void init_lib_typed(StateImpl& I) {
     I.typed_protos.push_back(proto);
     Function* f = I.new_native(kKinds[k].name, typed_ctor, 3, num(k));
     f->ctor = true;
-    f->proto = abstract;
+    I.set_proto_of(f, abstract);
     I.set_data(f, I.a_prototype, ov(proto), 0);
     I.set_data(proto, I.a_constructor, ov(f), P_WRITABLE | P_CONFIG);
     I.set_data(f, "BYTES_PER_ELEMENT", Value::number(kKinds[k].size), 0);

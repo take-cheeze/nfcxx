@@ -167,13 +167,88 @@ int aot_equals(StateImpl& I, Value a, Value b, bool& r) {
   return I.loose_equals(a, b, r) ? S_OK : S_THROW;
 }
 
-bool aot_call(StateImpl& I, int n, bool is_new, const Value* consts, int what) {
+// Lowered functions called by lowered functions nest on the C stack, which is small on some targets and which natives need
+// too: past a quarter of what the State may use, or this many calls, the evaluator makes the call and nothing nests.
+static const int kAotNest = 64;
+
+// Runs the frame that was just entered here if it is lowered code from its start, and leaves its result on the stack.
+static int run_entered(StateImpl& I) {
+  Frame* f = I.fp;
+  const FuncProto* p = f->code;
+  if (p->code[0].op != OP_AOT || f->pc != p->code.data() || f->gen || f->rk != R_NORMAL || I.aot_depth >= kAotNest || I.c_stack_used() > I.S.max_c_stack / 4) return A_RELOAD;
+  if (aot_stress) {
+    aot_stress = aot_stress * 1664525u + 1013904223u;
+    if (aot_stress >> 30) return A_RELOAD;
+  }
+  if (aot_poll(I)) I.collect();
+  f->pc = p->code.data() + 1;
+  I.aot_depth++;
+  int r = p->aot->fn(I, f, 0);
+  I.aot_depth--;
+  if (r != A_RETURN) return r;
+  Value v = I.aot_ret;
+  if (f->construct && v.t != T_OBJ) {
+    v = f->thisv;
+    if (v.is_uninit()) {
+      I.throw_error("ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor");
+      return A_THROW;
+    }
+  }
+  I.sp = f->base - 2;
+  I.fp--;
+  *I.sp++ = v;
+  return A_RETURN;
+}
+
+int aot_call(StateImpl& I, int n, bool is_new, const Value* consts, int what) {
   Value callee = I.sp[-n - 2];
+  if (!is_new && I.enter_plain(callee, n)) return run_entered(I);
   if (!I.is_callable(callee)) {
     std::string text = what ? utf16_to_utf8(as_str(consts[what - 1])->s) : I.inspect(callee, 1);
-    return I.throw_type("%s is not a %s", text.c_str(), is_new ? "constructor" : "function");
+    I.throw_type("%s is not a %s", text.c_str(), is_new ? "constructor" : "function");
+    return A_THROW;
   }
-  return I.do_call(n, R_NORMAL, is_new, is_new ? callee : Value());
+  Function* fn = static_cast<Function*>(as_obj(callee));
+  if (fn->fkind == F_NATIVE && !is_new) {
+    if (fn->native == fn_call && n > 0) {  // f.call(t, ...) is the call of F itself
+      Value* argv = I.sp - n;
+      Value target = argv[-1];
+      if (I.is_callable(target)) {
+        argv[-2] = target;
+        argv[-1] = argv[0];
+        for (int i = 1; i < n; i++) argv[i - 1] = argv[i];
+        n--, I.sp--;
+        if (I.enter_plain(target, n)) return run_entered(I);
+      }
+    } else if (fn->native != fn_apply && fn->native != gen_resume && !I.c_stack_low()) {
+      // As do_call does it.
+      Value* argv = I.sp - n;
+      CallArgs a;
+      a.this_val = argv[-1];
+      a.argv = argv;
+      a.argc = n;
+      I.run_depth++;
+      NRes r = fn->native(I.S, a, fn->data);
+      I.run_depth--;
+      if (r.k == NRes::Err) {
+        if (!I.has_exc) I.throw_error("Error", "a native function failed without raising an error");
+        return A_THROW;
+      }
+      I.has_exc = false;
+      I.sp = argv - 2;
+      *I.sp++ = r.v;
+      return A_RETURN;
+    }
+  }
+  Frame* f = I.fp;
+  if (!I.do_call(n, R_NORMAL, is_new, is_new ? callee : Value())) return A_THROW;
+  return I.fp == f ? A_RETURN : run_entered(I);
+}
+
+Value aot_new_object(StateImpl& I, int n) {
+  Object* o = I.new_object();
+  if (n) o->props.reserve(static_cast<std::size_t>(n));
+  return ov(o);
 }
 
 Value aot_array(StateImpl& I, const Value* from, int n) {

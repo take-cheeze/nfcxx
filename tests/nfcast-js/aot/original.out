@@ -79,3 +79,17 @@ TypeError Assignment to constant variable. 3
 TypeError Assignment to constant variable. 3
 3 2 2 1,8
 TypeError
+3,13,NaN,23,103,1004,4,5,6,14,base8/9,9,10,NaN,NaN
+ReferenceError Must call super constructor in derived class before accessing 'this' or returning from derived constructor
+TypeError 
+TypeError 
+TypeError 
+TypeError 
+TypeError 
+TypeError 
+31,f301 36,f400
+48 172 203 1001
+10!0,101100!100,201200!200,301300!300,401400!400 a,b,c {"a":1,"b":"!","c":{"d":[0],"a":2}}
+AA,AA,BBBB,B2B2B2B2,ownownB2B2,B2B2B2B2,B2B2B2B2,AAAA,getgetgetget,AAAA,SSSS,RRRR,PPPP,----,XXXX,----,OOOO,----,--twotwo
+true S2 plainF,,2 plainF,,2 S2
+0
