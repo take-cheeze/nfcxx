@@ -418,8 +418,8 @@ module NfcxxBody
     frame_opts = a("asanopts").dup
     apply(text)
     @a["asan_c"] = @state_values.fetch("asan_c", []) if @state_values.key?("asan_c")
-    # -f[no-]omit-frame-pointer without ASan: the gcc backend's C compiles take them (the fast walk of lib/backtrace needs
-    # the frame pointers; Path B has them without an option)
+    # without ASan the gcc backend's C compiles take the options of PathbOptions::FRAMES too (the fast walk of lib/backtrace
+    # needs the frame pointers; Path B has them without an option)
     @a["asan_c"] = frame_opts if v("backend") == "gcc" && @state_values.key?("asanopts") && @a["asan_c"].to_a.empty?
     @a["asanopts"] = @state_values.fetch("asanopts", []) if @state_values.key?("asanopts")
   end
@@ -846,8 +846,13 @@ module NfcxxBody
   def pb_flags
     flags = a("pb_flags").dup
     flags.unshift("--ir-opt=#{v("ir_opt")}") if flag?("ir_opt_set")
-    flags.concat(PathbOptions.flags(a("files") + openmp_options) - flags)
+    flags.concat(PathbOptions.flags(a("files") + openmp_options + frame_options) - flags)
     flags
+  end
+
+  # the argument loop keeps these with the C compile's options (asanopts)
+  def frame_options
+    @argv.select { |x| PathbOptions::FRAMES.include?(x) }
   end
 
   # -fopenmp as it was given: the argument loop made it -lgomp

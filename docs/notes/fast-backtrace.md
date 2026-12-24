@@ -21,10 +21,18 @@ uint32_t m = nfcxx_backtrace_exact(0, 32, pcs);   // the same through _Unwind_Ba
 
 - **Path B**: nothing to pass. QBE sets up `%rbp` (`x29`) in every function that makes a call; a leaf without a frame is
   never on the stack above a capture.
-- **gcc backend** (`nfcxx` and `nfcc`): `-fno-omit-frame-pointer`. The drivers accepted the option and dropped it without
-  `-fsanitize=address`; they now give it, and `-fomit-frame-pointer`, to gcc.
+- **gcc backend** (`nfcxx` and `nfcc`): `-fno-omit-frame-pointer`, as with gcc itself.
+- **Fallback**: a program (or, with `NFCXX_PATHB_FALLBACK=gcc`, a C unit) that Path B does not build goes to gcc with
+  `-fno-omit-frame-pointer`, so its stacks stay whole. An explicit `-fomit-frame-pointer` still wins.
 - **Libraries**: the C library and libstdc++ are mostly built without frame pointers. A capture in a callback (`qsort`) gives
   the callback's caller and then ends, or misses frames or has a wrong entry. Use the exact one there.
+
+## Tail calls
+
+A function that ends in a call can leave its frame to the callee, and then no capture sees it: gcc does this at `-O2`, and
+Path B on x86-64 at every `-O` level (gcc: not at `-O0` and `-O1`). `-fno-optimize-sibling-calls` keeps the callers on both
+backends (`qbe -S`, `scripts/qbe-amd64.patch`); of it and `-foptimize-sibling-calls` the last wins. An inlined function has no
+frame on either backend.
 
 ## Differences from the article
 
@@ -52,5 +60,6 @@ uint32_t m = nfcxx_backtrace_exact(0, 32, pcs);   // the same through _Unwind_Ba
 `tests/backtrace/run.sh`, both backends: the two captures give the same return addresses for the program's frames through
 recursion, a virtual call, a lambda, a template and a second thread; skip and max; a capture inside `qsort` and on a
 coroutine's stack; hand-made records
-with bad links. Also run once by hand, built by gcc with frame pointers: AArch64 (qemu) and i386. Not run: macOS, and
+with bad links; the callers that tail calls leave out, with and without the option, through `nfcc` and `nfcxx`; and the fallback
+to gcc. Also run once by hand, built by gcc with frame pointers: AArch64 (qemu) and i386. Not run: macOS, and
 Path B's own AArch64 code.

@@ -641,7 +641,7 @@ class Plan
       elsif a.start_with?("-fno-sanitize-")
         unported(a)
       elsif a == "-fno-safe-pointers" then nil
-      elsif a == "-fno-omit-frame-pointer" || a == "-fomit-frame-pointer" then @asanopts << a
+      elsif PathbOptions::FRAMES.include?(a) then @asanopts << a
       elsif a == "-shared" then @shared = true; @pic = true
       elsif a == "-fPIC" || a == "-fpic" then @pic = true
       elsif a == "-rdynamic" then @rdynamic = true
@@ -749,7 +749,7 @@ class Plan
 
     select_backend
     @moves = !@compile_only
-    # (without ASan the frame pointer options go to the C compiles alone: the fast walk of lib/backtrace needs them)
+    # (without ASan the options of PathbOptions::FRAMES go to the C compiles alone: the fast walk of lib/backtrace needs them)
     asan_c = @asan ? ["-fsanitize=address", "-fno-omit-frame-pointer", *@asanopts] : @asanopts.dup
     @asanopts = [] unless @asan
     inst_opts = instantiate_options
