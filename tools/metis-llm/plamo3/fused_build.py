@@ -85,7 +85,14 @@ def main():
     ap.add_argument("--host-io", action="store_true", help="the host moves att, qkv, gmax and the last h itself "
                     "(card_dma.cpp), one group's while another computes: the graphs have no inputs or outputs, only "
                     "start_g takes h")
+    ap.add_argument("--band", action="store_true", help="kernels that multiply a row by several column blocks at once "
+                    "(`metis_gemm.source_band`): the weight stream, not the arithmetic, bounds them up to 256 rows")
     a = ap.parse_args()
+    # column blocks an IMC load; o's 10 a core make no even number of pairs, and in fives they were slower than singly
+    # (712 against 599 us at 160 rows: two big loads, nothing to overlap the first with)
+    band = {"qkv": 2, "head": 2} if a.band else {}
+    if a.band:
+        a.chunks = a.chunks or 20
     if a.chunks is None:
         a.chunks = 1 if a.rows <= 64 else 4 if a.rows <= 128 else 10
     M, C = a.rows, a.cores
@@ -105,12 +112,12 @@ def main():
         K, N = shapes[m]
         kernels[m] = str(G.build(rng.integers(-127, 128, (K, N // C), dtype=np.int8), M, os.path.join(work, m),
                                  cores=1, split=True, pipe=True, psum=True, n_out=N if m == "o" else None,
-                                 sx_pad=H // 128 if m == "qkv" else 0))
+                                 sx_pad=H // 128 if m == "qkv" else 0, band=band.get(m, 1)))
         print(f"kernel {m}: {time.time() - t:.0f}s", flush=True)
     t = time.time()
     K, N2 = shapes["gu"]
     axm, mconst, sc_off = SW.template(K, N2 // 2 // C, M, os.path.join(work, "mlp"), Nd=shapes["down"][1],
-                                      sx_pad=H // 128, chunks=a.chunks)
+                                      sx_pad=H // 128, chunks=a.chunks, band=a.band)
     kernels["mlp"] = str(axm)
     print(f"kernel mlp: {time.time() - t:.0f}s", flush=True)
     kernels["nqc"] = str(LK.compile_nq(M, H, os.path.join(work, "nqc"), 1, M // C))
@@ -135,7 +142,7 @@ def main():
         return LK.nq_consts(H, s(f"l{i}.down.s") * act[i] / OUT_SCALE, s(f"l{i}.n_post_mlp"), g2).tobytes()
 
     def gemm_pools(name, W):
-        for c, b in enumerate(G.core_blobs(W, C)):
+        for c, b in enumerate(G.core_blobs(W, C, band.get(name.split("_")[-1], 1))):
             consts[f"{name}_c{c}"] = b
 
     NB = H // 64
@@ -151,7 +158,7 @@ def main():
         gemm_pools(f"l{i}_o", ld(f"l{i}.o.q"))
         Wgu, sgu, Wd = ld(f"l{i}.gu.q"), s(f"l{i}.gu.s"), ld(f"l{i}.down.q")
         for c in range(C):
-            consts[f"l{i}_mlp_c{c}"] = SW.core_blob(mconst, sc_off, Wgu, sgu, c, C, Wd, act[i], a.chunks)
+            consts[f"l{i}_mlp_c{c}"] = SW.core_blob(mconst, sc_off, Wgu, sgu, c, C, Wd, act[i], a.chunks, a.band)
         consts[f"l{i}_nq1"], consts[f"l{i}_nq2"] = nq1(i), nq2(i)
         if i + 1 == L:
             gemm_pools("head", ld("head.q"))
@@ -202,7 +209,7 @@ def main():
     t = time.time()
     axm_graph.merge_chain(a.out, kernels, graphs, consts, barrier=("nqc", "mlp", "nqs", "qkv", "head"))
     meta = {"rows": M, "cores": C, "fused": True, "groups": a.groups, "layers": L, "o_scale": O_SCALE,
-            "head_gmax": a.gb, "act": act, "chunks": a.chunks, "split": True, "interleave": True, "psum": True,
+            "head_gmax": a.gb, "act": act, "chunks": a.chunks, "band": a.band, "split": True, "interleave": True, "psum": True,
             "shapes": {m: list(v) for m, v in shapes.items()}}
     if a.host_io:
         meta["host_io"] = Y
