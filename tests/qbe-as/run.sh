@@ -287,6 +287,10 @@ _f:\t.cfi_startproc\n\tret\n\t.cfi_endproc
 \t.set _a, _b
 \t.previous
 L
+  # no shift by the width of the type or more while it writes one (Path B's checks stop such a program)
+  if "${CXX:-g++}" -std=c++17 -O1 -fsanitize=shift -fno-sanitize-recover=shift $(ls tools/qbe-as/*.cpp | grep -v '/lib\.cpp$') -o "$work/shift" 2> /dev/null; then
+    "$work/shift" --arch=arm64 --format=macho -o "$work/s.o" tests/qbe-as/cases-macos-arm64/aliases.s || { echo "FAIL Mach-O: a shift"; fail=1; }
+  fi
   "$bin" --arch=riscv64 --format=macho -o "$work/r.o" tests/qbe-as/cases-macos-arm64/aliases.s 2> /dev/null; [ $? -eq 3 ] || { echo "FAIL Mach-O for riscv64 is not refused"; fail=1; }
 }
 code16_tests() { # i386: 16-bit code after .code16gcc

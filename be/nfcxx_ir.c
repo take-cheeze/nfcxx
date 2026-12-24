@@ -1039,11 +1039,22 @@ static ir_buf ir_slot_buf;
 static a_routine_ptr ir_weak_decls[IR_WEAK_DECL_MAX];
 static int ir_weak_decl_n;
 static void nf_put_quoted_name(const char *name);
+/* macOS (NFCXX_IR_TLS_WRAPPERS): 1 when r is the wrapper `_ZTW<name>` of a thread_local variable. The unit that defines the
+   variable defines the wrapper for all units, whether the initialization is dynamic or not, as clang does; a unit that only
+   declares the variable calls it. EDG gives each unit a wrapper that tests a weak `_ZTH<name>`: ld64 links no such undefined
+   symbol. */
+static int ir_tls_wrapper(a_routine_ptr r)
+{
+  static int on = -1;
+  if (on < 0) on = getenv("NFCXX_IR_TLS_WRAPPERS") != NULL;
+  return on && r->is_weak && r->source_corresp.name != NULL && strncmp(r->source_corresp.name, "_ZTW", 4) == 0;
+}
 static void ir_weak_decl(a_routine_ptr r)
 {
   int i;
   ir_buf g;
   if (r->is_tls_init_alias && r->storage_class != sc_extern) return; /* defined here by ir_tls_init_alias */
+  if (ir_tls_wrapper(r)) return; /* an ordinary symbol of the unit that defines the variable */
   if (r->function_def_number != NULL_function_def_number || r->is_weakref || ir_weak_decl_n >= IR_WEAK_DECL_MAX) return;
   for (i = 0; i < ir_weak_decl_n; i++)
     if (ir_weak_decls[i] == r) return;
@@ -9882,6 +9893,15 @@ static int ir_is_local_entity(a_routine_ptr rout)
 }
 
 /* Lower one routine body into the function output. Same selection as the IL dump (stage 1). */
+/* The thread_local variable of a wrapper `_ZTW<name>` */
+static a_variable_ptr ir_tls_wrapper_var(a_routine_ptr rout)
+{
+  a_variable_ptr v;
+  for (v = il_header.primary_scope->variables; v != NULL; v = v->next)
+    if (ir_var_is_thread(v) && v->init_routine.thread.wrapper == rout) return v;
+  return NULL;
+}
+
 static void ir_function(a_routine_ptr rout)
 {
   a_scope_ptr scope;
@@ -9898,11 +9918,14 @@ static void ir_function(a_routine_ptr rout)
   const char *x87_unsupported = NULL; /* a long double function whose C-convention entry thunk cannot be made */
   int x87_ints = 0;
   unsigned long long x87_stack = 0;
+  a_variable_ptr tls_var = NULL;
 
   if (ignore_routine_in_back_end(rout)) return;
   if (rout->function_def_number == NULL_function_def_number) return;
+  if (ir_tls_wrapper(rout)) tls_var = ir_tls_wrapper_var(rout);
+  if (tls_var != NULL && tls_var->storage_class == sc_extern) return; /* the unit that defines the variable has it */
 #if MAINTAIN_NEEDED_FLAGS
-  if (!rout->definition_needed) return;
+  if (!rout->definition_needed && tls_var == NULL) return;
 #endif /* MAINTAIN_NEEDED_FLAGS */
   /* A body kept only for inlining is not a stand-alone definition: a gnu_inline function (definition_for_inlining_only;
      the C library has the real one) is skipped. suppress_inline_body without that flag is an inline member of an
@@ -10149,6 +10172,8 @@ static void ir_function(a_routine_ptr rout)
   /* An explicit instantiation (template void f<16>(...);) is the one definition the program has for that instance: a
      strong symbol that is a root of pruning, as a plain function is. Its implicit instances in other units stay weak. */
   else if (rout->explicit_instantiation) ;
+  /* one unit defines it, for the others; of an inline or template variable each unit that uses it does (weak, below) */
+  else if (tls_var != NULL && tls_var->comdat_group == NULL && !tls_var->is_weak) ;
   /* Windows x64: libstdc++.a defines std::type_info::operator== as an ordinary symbol, which GNU ld rejects next to the COMDAT copy
      that C++23's inline definition makes (as with MinGW gcc 13 at -O0; later headers say always_inline). It is local to the unit. */
   else if (ir_win64() && ir_rout_sym(rout) != NULL && strcmp(ir_rout_sym(rout), "_ZNKSt9type_infoeqERKS_") == 0) fputs("\n  (static)", nf_out);

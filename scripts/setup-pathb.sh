@@ -156,6 +156,22 @@ edit.call("decls.c", [
 edit.call("sys_predef.c", [
   [/(?<=^  \} else if \(targ_supports_x86_64\) \{\n)/, "#if !defined(__aarch64__) /* nfcxx */\n", 1],
   [/^(?=  \} else \{\n    \/\* No macro definitions for the default \(32-bit version of the x86\n)/, "#endif /* !defined(__aarch64__) */\n", 1]])
+# macOS (NFCXX_IR_TLS_WRAPPERS, scripts/pathb-dump.rb): each thread_local variable has a wrapper _ZTW, as in EDG's clang mode.
+# The GNU scheme tests a weak undefined _ZTH, which ld64 refuses to link. be/nfcxx_ir.c (ir_tls_wrapper) prints the wrappers.
+edit.call("cmd_line.c", [
+  ["    all_thread_locals_have_wrappers = FALSE;\n",
+   "    all_thread_locals_have_wrappers = getenv(\"NFCXX_IR_TLS_WRAPPERS\") != NULL && !C_mode(); /* nfcxx */\n", 1]])
+# ... whose wrapper of a reference returns the address of the object it refers to (as clang's; EDG's: that of the reference)
+edit.call("lower_init.c", [
+  ["      wrapper_type = make_pointer_type(type_pointed_to(var->type));\n",
+   "      wrapper_type = type_pointed_to(var->type);\n" \
+   "      if (getenv(\"NFCXX_IR_TLS_WRAPPERS\") == NULL) wrapper_type = make_pointer_type(wrapper_type); /* nfcxx */\n", 1],
+  ["      return_stmt->expr = add_cast(return_stmt->expr, wrapper_type);\n",
+   "      if (getenv(\"NFCXX_IR_TLS_WRAPPERS\") != NULL) /* nfcxx */\n" \
+   "        return_stmt->expr = rvalue_expr_for_lvalue(add_indirection_to_node(\n" \
+   "                              add_cast(return_stmt->expr, make_pointer_type(wrapper_type))));\n" \
+   "      else\n" \
+   "        return_stmt->expr = add_cast(return_stmt->expr, wrapper_type);\n", 1]])
 # whether objects of a class are copied by code (nfcxx_omp_class_marked)
 edit.call("class_decl.c", [
   [%(#include "ms_attrib.h"\n), %(#include "ms_attrib.h"\n#define NFCXX_OMP_CLASSES 1\n#{inc}), 1],
@@ -169,6 +185,14 @@ edit.call("templates.c", [
   ["        } else if (var->is_thread_local !=\n", "        } else if (!nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1]])
 # `x = x` stays an assignment when x is volatile (the write is the program's), or with OpenMP (lastprivate(conditional: x))
 edit.call("lower_il.c", [
+  # the value of a thread_local reference is what its wrapper returns (lower_init.c above)
+  ["    new_expr = make_call_node(wrapper, (an_expr_node_ptr)NULL);\n    check_assertion(!new_expr->is_lvalue);\n",
+   "    new_expr = make_call_node(wrapper, (an_expr_node_ptr)NULL);\n    check_assertion(!new_expr->is_lvalue);\n" \
+   "    if (is_reference_type(var->type) && getenv(\"NFCXX_IR_TLS_WRAPPERS\") != NULL) { /* nfcxx */\n" \
+   "      check_assertion(!expr->is_lvalue);\n" \
+   "      overwrite_node(expr, new_expr);\n" \
+   "      return;\n" \
+   "    }  /* if */\n", 1],
   [%(#include "sys_predef.h"\n), %(#include "sys_predef.h"\n#{inc}), 1],
   ["               is_variable_node(child) &&\n               evaluates_to_variable(child->next, node_variable(child))) {\n",
    "               is_variable_node(child) &&\n               !nfcxx_openmp_on() && !is_volatile_qualified_type(node_variable(child)->type) &&\n" \
@@ -293,6 +317,13 @@ CFG
   # The largest size_t the front end represents: x86-64's, not the host's ULONG_MAX (targ_def.h's default).
   echo 'TARG_SIZE_T_MAX=18446744073709551615ULL' >> "$tree/cmake/macro-conf/nfcxx-pathb/cpfe.cmakedef"
 fi
+# wchar_t is unsigned int on arm64 Linux (AAPCS64), int on x86-64 and on macOS. The macros follow in section 3.
+if [ "$emscripten" != 1 ]; then
+  case "$(uname -s)-$(uname -m)" in
+    Linux-aarch64|Linux-arm64)
+      echo 'TARG_WCHAR_T_INT_KIND=((an_integer_kind)ik_unsigned_int)' >> "$tree/cmake/macro-conf/nfcxx-pathb/base.cmakedef" ;;
+  esac
+fi
 cat > "$tree/cmake/macro-conf/nfcxx-pathb/cpfe-cp.cmakedef" <<'CFG'
 import <linux-gcc-release/cpfe-cp>
 CFG
@@ -315,12 +346,12 @@ rm -rf "$base/include"; ln -s "$src/include_c++" "$base/include"
 case "$emscripten-$(uname -m)" in
   0-aarch64|0-arm64)
     pm=$base/lib/predefined_macros.txt
-    x86_names='__FXSR__|__MMX_WITH_SSE__|__MMX__|__SEG_FS|__SEG_GS|__SSE2_MATH__|__SSE2__|__SSE_MATH__|__SSE__|__amd64|__amd64__|__code_model_small__|__k8|__k8__|__x86_64|__x86_64__|__SIZEOF_FLOAT80__|__i386__|__i386'
+    x86_names='__FXSR__|__MMX_WITH_SSE__|__MMX__|__SEG_FS|__SEG_GS|__SSE2_MATH__|__SSE2__|__SSE_MATH__|__SSE__|__amd64|__amd64__|__code_model_small__|__k8|__k8__|__x86_64|__x86_64__|__SIZEOF_FLOAT80__|__i386__|__i386|__WCHAR_(TYPE|MAX|MIN)__'
     { grep '^#' "$pm"
       awk -v x="^($x86_names)\$" '!/^#/ && $3 !~ x' "$pm"
       cc -dM -E -x c++ /dev/null | grep -E '^#define __(aarch64|AARCH64|arm64|ARM_|ARM64_)[A-Za-z0-9_]* ' |
         grep -vE '^#define (__ARM_NEON|__ARM_ACLE|__AARCH64_SIMD__|__ARM_STATE_|__ARM_FEATURE_)' | sed 's/^#define /gnu no  /'
-      cc -dM -E -x c++ /dev/null | grep -E '^#define __(ARM_FEATURE_(CLZ|FMA|IDIV|NUMERIC_MAXMIN|UNALIGNED)|CHAR_UNSIGNED__) ' | sed 's/^#define /gnu no  /'
+      cc -dM -E -x c++ /dev/null | grep -E '^#define __(ARM_FEATURE_(CLZ|FMA|IDIV|NUMERIC_MAXMIN|UNALIGNED)|CHAR_UNSIGNED__|WCHAR_(TYPE|MAX|MIN)__) ' | sed 's/^#define /gnu no  /'
       # libstdc++ has std::abs, std::sqrt, ... of _Float128 where glibc's *f128 functions are known to exist (its os_defines.h: x86,
       # not arm64) or where long double is binary128 (by __LDBL_MANT_DIG__, which is x87's here: docs/notes/pathb-longdouble.md,
       # 8.6). glibc has the functions on arm64 too.

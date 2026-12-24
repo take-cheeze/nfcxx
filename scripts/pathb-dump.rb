@@ -145,6 +145,9 @@ if fe_dialect == "clang" && lang == "c++"
   clang_opts = ["--clang_version=#{cv}"] if cv
 end
 
+# macOS: another unit's thread_local is reached through the wrapper _ZTW which that unit defines, as with clang
+env["NFCXX_IR_TLS_WRAPPERS"] = "1" if RUBY_PLATFORM.include?("darwin") && target.empty? && lang == "c++"
+
 target_opts = []
 # mingw64 (Windows x64, docs/notes/pathb-windows.md) may be hosted: the headers are MinGW-w64's, as its g++ sees them
 # (NFCXX_CXX / NFCXX_CC default to x86_64-w64-mingw32-g++ / -gcc for the include list and the GNU version).

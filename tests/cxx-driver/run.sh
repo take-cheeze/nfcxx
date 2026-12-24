@@ -612,11 +612,12 @@ check "options: -IDIR.c is no source (C++)" sh -c "'$nfcxx' -I'$f17/inc.c' '$f17
 check "options: -IDIR.c is no source (C)" sh -c "'$nfcxx' -I'$f17/inc.c' '$f17/m.c' -o '$f17/mc' && '$f17/mc'"
 
 # 18. Path B's program is one for this machine: the macros that say which, and the sign of plain char, at run time and in a constant
-# expression, are the host compiler's; -fsigned-char and -funsigned-char change both. (stat: its symbol on macOS depends on the macros)
+# expression, are the host compiler's; -fsigned-char and -funsigned-char change both. So is the sign of wchar_t. (stat: its symbol on macOS depends on the macros)
 if [ "$NFCXX_BACKEND" = pathb ]; then
   cat > "$tmp/src/host.cpp" <<'EOC'
 #include <climits>
 #include <cstdio>
+#include <cwchar>
 #include <limits>
 #include <sys/stat.h>
 static const char table[2] = {(char)200, 'a'};
@@ -640,6 +641,9 @@ int main(int argc, char **) {
   volatile char v = (char)(199 + argc); constexpr char k = (char)200; struct { char c : 8; } s; s.c = v;
   std::printf("%d %d %d %d %d %d ", v, k, s.c, table[0], CHAR_MIN, std::numeric_limits<char>::is_signed);
   std::printf("%d %d %d %.1f ", v / 3, v >> 1, negative((char)v), (double)v);
+  volatile wchar_t w = (wchar_t)-argc; constexpr wchar_t kw = (wchar_t)-1; constexpr __WCHAR_TYPE__ same = L'\xffffffff';
+  std::printf("%d %d %d %.1f %lld ", w < 0, kw < 0, L'\xffffffff' < 0, (double)w, (long long)w);
+  std::printf("%d %lld %lld %d ", std::numeric_limits<wchar_t>::is_signed, (long long)WCHAR_MIN, (long long)WCHAR_MAX, same < 0);
   struct stat st; std::printf("%d\n", stat("/", &st) == 0 && S_ISDIR(st.st_mode));
 }
 EOC
@@ -683,6 +687,57 @@ EOC
   want=$(g++ "$tmp/src/va1.cpp" "$tmp/src/va2.cpp" -o "$tmp/vac" && "$tmp/vac")
   out=$(NFCXX_LONG_DOUBLE_ABI=aarch64 "$nfcxx" -O2 "$tmp/src/va1.cpp" "$tmp/src/va2.cpp" -o "$tmp/va" 2>&1); got=$("$tmp/va")
   if [ -n "$want" ] && [ "$got" = "$want" ]; then ok "pathb: va_arg of a long double ($got)"; else bad "pathb: va_arg of a long double" "got $got, want $want; $out"; fi
+fi
+
+# 20. thread_local variables of another unit, between objects of Path B and of the host's compiler. macOS: the unit that defines the
+# variable has its wrapper _ZTW, which clang calls by a convention that keeps the registers. Linux: a weak _ZTH
+if [ "$NFCXX_BACKEND" = pathb ]; then
+  cat > "$tmp/src/tl.h" <<'EOC'
+#include <cmath>
+#include <cstdio>
+#include <thread>
+struct M { int v; M(); ~M(); };
+extern thread_local int plain; extern thread_local M made; extern __thread int c; extern __thread int arr[4]; extern thread_local int &ref;
+extern thread_local double dyn; namespace n { extern thread_local int in; }
+struct S { static thread_local int m; static thread_local M d; };
+template <class T> struct T1 { static thread_local T t; };
+template <class T> thread_local T T1<T>::t = T(5);
+inline thread_local M inl;
+inline thread_local int inz = 3;
+int sum2(); int bump();
+EOC
+  cat > "$tmp/src/tl1.cpp" <<'EOC'
+#include "tl.h"
+static thread_local int own = 2; static thread_local M ownm;
+int sum1() { return plain + made.v + c + arr[2] + ref + n::in + S::m + S::d.v + T1<int>::t + T1<long>::t + inl.v + inz + own + ownm.v; }
+__attribute__((noinline)) double regs(double a, double b, double d, double e, int f, int g, int h, long i, long j) {
+  double s = a * b + d * e, r = a - e, q = b / (d + 1), u = std::fabs(a) + 2; long k = i * j + f, m = i - g, o = j ^ h;
+  double z = dyn; plain++; double y = dyn;
+  return s + r * 3 + q * 5 + u * 7 + z + y + a + b + d + e + k + m * 2 + o * 3 + f + g + h + i + j; }
+int main() {
+  std::printf("%.6f ", regs(1.5, 2.5, 3.5, 4.5, 1, 2, 3, 4, 5));
+  ref += 10; T1<int>::t++; inl.v++; inz++; S::m++; c++; arr[2] = 6; int a = sum1(), b = sum2(), x = 0, y = 0;
+  std::thread([&] { x = sum1(); y = sum2(); }).join();
+  std::printf("%d %d %d %d %d\n", a, b, x, y, bump()); }
+EOC
+  cat > "$tmp/src/tl2.cpp" <<'EOC'
+#include "tl.h"
+M::M() : v(7) {} M::~M() {}
+double make() { double a = std::sin(1.0), b = std::cos(2.0); return std::pow(a, b) * 3 + 14; }
+thread_local double dyn = make(); thread_local int plain = 4; thread_local M made; __thread int c = 9; __thread int arr[4] = {1, 2, 3, 4};
+static thread_local int base = 20; thread_local int &ref = base; namespace n { thread_local int in = made.v * 2; }
+thread_local int S::m; thread_local M S::d;
+int sum2() { return plain + made.v + c + arr[2] + ref + n::in + S::m + S::d.v + T1<int>::t + T1<long>::t + inl.v + inz; }
+int bump() { return ++plain + ++n::in; }
+EOC
+  out=
+  for o in -O0 -O2; do for f in tl1 tl2; do
+    c++ -std=c++17 $o -c "$tmp/src/$f.cpp" -o "$tmp/$f$o.c.o"; out+=$("$nfcxx" -std=c++17 $o -c "$tmp/src/$f.cpp" -o "$tmp/$f$o.p.o" 2>&1); done; done
+  want=$(c++ "$tmp/tl1-O0.c.o" "$tmp/tl2-O0.c.o" -pthread -o "$tmp/tl" && "$tmp/tl")
+  for o in -O0 -O2; do for p in p.p p.c c.p; do
+    rm -f "$tmp/tl"; got=$({ "$nfcxx" "$tmp/tl1$o.${p%.*}.o" "$tmp/tl2$o.${p#*.}.o" -pthread -o "$tmp/tl" && "$tmp/tl"; } 2>&1)
+    if [ -n "$want" ] && [ "$got" = "$want" ]; then ok "pathb: thread_local of another unit, $p $o"; else bad "pathb: thread_local of another unit, $p $o" "got $got, want $want; $out"; fi
+  done; done
 fi
 
 echo "pass $pass fail $fail"
