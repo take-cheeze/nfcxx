@@ -48,13 +48,18 @@ extern std::uint32_t aot_stress;  // not 0: the state of a generator that has th
 enum AotSlow : int { S_OK, S_BAIL, S_THROW };
 
 int aot_get_prop(StateImpl& I, Value b, Str* name, Ins* site);
+int aot_get_method(StateImpl& I, Value b, Str* name, Ins* site);  // the same, for a property that is likely inherited
 int aot_set_prop(StateImpl& I, Value b, Str* name, Ins* site, Value v, bool strict);
 int aot_get_elem(StateImpl& I, Value b, Value k);
 int aot_set_elem(StateImpl& I, Value b, Value k, Value v, bool strict);
 int aot_get_global(StateImpl& I, Str* name, Ins* site);
 int aot_binary(StateImpl& I, int op, Value a, Value b);  // OP_ADD and the relational operators
 int aot_equals(StateImpl& I, Value a, Value b, bool& r);
-bool aot_call(StateImpl& I, int n, bool is_new, const Value* consts, int what);  // the operands are on the stack
+// Calls: the operands are on the stack, and so is all that the caller still needs. A_RETURN: done, the result is in
+// aot_ret and the caller sets the stack. Any other answer is the caller's to return: another frame may be on top.
+int aot_call(StateImpl& I, int n, const Value* consts, int what);
+int aot_new(StateImpl& I, int n, const Value* consts, int what);
+Value aot_new_object(StateImpl& I, int n);  // with room for N properties
 Value aot_array(StateImpl& I, const Value* from, int n);
 double aot_mod(double x, double y);
 bool aot_ta_num(TypedArrayObj* t, std::uint32_t i, double& out);
@@ -121,6 +126,9 @@ AOT_INLINE bool aot_set_fast(Value b, Str* name, const Ins* site, Value v) {
   p->v = v;
   return true;
 }
+// A property of an object literal: the object is no one else's yet, but the literal may name a property twice.
+void aot_init_prop(StateImpl& I, Object* o, Str* name, Value v);
+bool aot_init_elem(Object* o, Value kv, Value v);  // false: nothing was done
 AOT_INLINE bool aot_length(Value b, std::uint32_t& n) {
   if (b.t == T_OBJ && as_obj(b)->cls == C_ARRAY) {
     n = static_cast<std::uint32_t>(static_cast<Array*>(as_obj(b))->elems.size());
