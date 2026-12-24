@@ -88,6 +88,7 @@ struct CallInfo {
   std::vector<Arg> args;
   Ref env = 0;
   bool variadic = false;
+  int32_t named = 0;             // of a variadic call: the arguments before the "..."
   int32_t rettype = -1;
 };
 
@@ -123,7 +124,7 @@ struct Blk {
 
 struct Type {
   std::string name;
-  bool dark = false;
+  bool dark = false, uni = false;   // uni: a union, or with one in it
   uint32_t size = 0, align = 1;
   // the classes of its eightbytes when it goes in registers (System V), else inmem
   bool inmem = false;
@@ -249,13 +250,17 @@ struct Machine {
   RegSet saved;          // of those what a call keeps (of a float register 8 bytes)
   int8_t itmp, ftmp;     // the moves' own; a call's address goes in itmp
   bool amode;            // instructions read and write memory and slots, and store any constant
+  RegSet near = 0;       // those with the shorter instructions, taken first, the highest of them before the others
   RegSet clobber() const { return (regs[0] | regs[1]) & ~saved; }
 };
-enum Arch : uint8_t { X64, A64 };
+enum Arch : uint8_t { X64, A64, R64 };
 constexpr Machine Mx64{X64, {bits(0, 15) & ~(bit(RSP) | bit(RBP) | bit(R11)), bits(FP0, FP0 + 14)}, {13, 15},
                        bit(RBX) | bits(R12, R15), R11, FP0 + 15, true};
 // (x16 is the moves', x17 the emitter's, x18 the platform's)
 constexpr Machine Ma64{A64, {bits(0, 15) | bits(19, 28), bits(FP0, FP0 + 30)}, {26, 31}, bits(19, 28) | bits(FP0 + 8, FP0 + 15), 16, FP0 + 31, false};
+// (the numbers are the machine's: t4 is the moves', t6 the emitter's, s0 the frame's when sp moves)
+constexpr Machine Mr64{R64, {bits(5, 7) | bit(9) | bits(10, 27) | bit(28) | bit(30), bits(FP0, FP0 + 30)}, {24, 31},
+                       bit(9) | bits(18, 27) | bits(FP0 + 8, FP0 + 9) | bits(FP0 + 18, FP0 + 27), 29, FP0 + 31, false, bits(8, 15) | bits(FP0 + 8, FP0 + 15)};
 
 enum MOp : uint8_t {
   MMov,        // d = a
@@ -273,7 +278,7 @@ enum MOp : uint8_t {
   MDiv,        // rax, rdx = a / (b | mem)
   MMulh,       // rdx = the high half of rax * b
   MCmp, MTest, // flags of a, (b | imm | mem)
-  MSet,        // d = cc
+  MSet,        // d = cc (r64, which has no flags: of the comparison of a and b or imm, of size bytes, afp)
   MCmov,       // d = cc ? b : a (tied)
   MFmov,       // d = the bits of a, between the kinds of registers
   MCvt,        // d = converted a or mem
@@ -308,6 +313,7 @@ struct Mem {
   bool on = false;
 };
 
+// r64: a MCmp is the last instruction of its block, whose jump compares its operands (b or 0).
 // Before the allocation d, d2, a, b, mem.base and mem.index are temporaries (0: none); after it registers + 1, or for an
 // a or b the spill slot n as -(n + 1).
 struct MIns {

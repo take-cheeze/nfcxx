@@ -579,7 +579,7 @@ struct Opt {
   // What memory holds: SIZE bytes at ROOT + off are the low ones of a value, which a store or a load of them left. The root is
   // a temporary, or a symbol (negative). A volatile access is a call.
   struct Held {
-    int64_t off;
+    int64_t off = 0;
     Ref root, val;
     uint8_t size, cls;
     bool operator==(const Held &o) const { return off == o.off && root == o.root && val == o.val && size == o.size && cls == o.cls; }
@@ -618,8 +618,8 @@ struct Opt {
     return (x && (b < 0 || !escaped[a])) || (y && (a < 0 || !escaped[b]));
   }
   void clobber(Ref at, int64_t size) {
-    Ref root;
-    int64_t off;
+    Ref root = 0;
+    int64_t off = 0;
     if (!where(at, &root, &off)) return now.clear();
     now.erase(std::remove_if(now.begin(), now.end(), [&](const Held &h) {
       if (h.root == root) return h.off < off + size && off < h.off + h.size;
@@ -637,8 +637,8 @@ struct Opt {
   }
   // The load I becomes its value (which is returned), or an operation on it (I is then that), or stays (0).
   Ref forward(Ins &i) {
-    Ref root;
-    int64_t off;
+    Ref root = 0;
+    int64_t off = 0;
     if (!where(i.a, &root, &off)) return 0;
     for (size_t k = now.size(); k-- > 0;) {
       const Held &h = now[k];
@@ -732,7 +732,7 @@ struct Opt {
     locals();
     for (int32_t bi : f.order)
       for (Ins &i : f.blk[bi].ins) {
-        Ref root;
+        Ref root = 0;
         int64_t off;
         if ((i.op == Store || i.op == Blit) && where(i.b, &root, &off) && root > 0 && local(root) && !escaped[root] && !isread[root]) i.op = Nop;
       }
@@ -995,6 +995,86 @@ struct Opt {
     }
     return true;
   }
+
+  // r64: a register has a w value with its sign extended to 64 bits. So a use of a w value as a long needs its zero extension, and a use of
+  // a long as a w value the sign extension of its low half where the instruction reads more than that: they become instructions. An
+  // extension that the register has already goes. After this the class of an operand means nothing.
+  void widths() {
+    std::vector<Ins> out;
+    std::vector<std::pair<Ref, Ref>> had;   // of this block: what was extended (as a long from w: positive), and to what
+    auto fit = [&](Ref r, uint8_t c, bool all) -> Ref {   // all: the high half is read as well
+      if (r <= 0 || isfp(c) || isfp(f.tmp[r].cls) || f.tmp[r].cls == c || c == X) return r;
+      if (c == L ? !(bits(r) & 0x80000000ull) : !all || !(bits(r) & ~0x7fffffffull)) return r;
+      for (auto &h : had)
+        if (h.first == r) return h.second;
+      Ref x = put(out, Ext, c, r, 0);
+      out.back().size = 4;
+      out.back().sign = c == W;
+      had.emplace_back(r, x);
+      return x;
+    };
+    size_t nt = f.tmp.size();
+    std::vector<Ref> same(nt, 0);
+    for (int32_t bi : f.order) {
+      Blk &b = f.blk[bi];
+      out.clear();
+      had.clear();
+      // (bits() reads the definitions by their places: those in this block are the old ones until its end)
+      for (size_t k = 0; k < b.ins.size(); k++) {
+        Ins i = b.ins[k];
+        loc = i.loc;
+        if (b.eh >= 0 && k + 1 == b.ins.size()) edge(b.eh, bi, fit);
+        if (i.op == Nop || i.op == Ehptr || i.op == Ehsel) {
+          out.push_back(i);
+          continue;
+        }
+        if (i.op == Call) {
+          i.a = fit(i.a, L, true);
+          CallInfo &c = f.calls[i.aux];
+          c.env = fit(c.env, L, true);
+          for (Arg &a : c.args) a.r = fit(a.r, a.type >= 0 ? (uint8_t)L : a.cls, true);
+          out.push_back(i);
+          continue;
+        }
+        bool all = i.op == Cmp || (i.op == And && !(f.isnum(i.b) && (f.num(i.b) & 0xffffffffll) >> 31 == 0)) || i.op == Or || i.op == Xor;
+        i.a = fit(i.a, uclass(i, false), all);
+        if (i.op == Sar || i.op == Shr || i.op == Shl) ;   // (the count: its low bits)
+        else i.b = fit(i.b, uclass(i, true), all);
+        out.push_back(i);
+        if (i.op == Ext && i.size == 4 && i.a > 0 && i.cls == L && f.tmp[i.a].cls == W && (i.sign || !(bits(i.a) & 0x80000000ull))) same[i.to] = i.a;
+      }
+      loc = b.loc;
+      if (b.jarg > 0 && b.jt == Jnz) b.jarg = fit(b.jarg, W, true);
+      if (b.jarg > 0 && b.jt == Jret) b.jarg = fit(b.jarg, f.rettype >= 0 ? (uint8_t)L : f.ret, true);
+      b.succs([&](int32_t s) {
+        if (s != b.eh) edge(s, bi, fit);
+      });
+      b.ins = out;
+      for (size_t k = 0; k < b.ins.size(); k++)
+        if (Ref r = b.ins[k].to; r > 0 && b.ins[k].op != Nop) f.tmp[r].blk = bi, f.tmp[r].ins = (int32_t)k;
+    }
+    auto to = [&](Ref &r) {
+      while (r > 0 && (size_t)r < nt && same[r]) r = same[r];
+    };
+    for (int32_t bi : f.order) {
+      Blk &b = f.blk[bi];
+      for (Phi &p : b.phi)
+        for (Ref &r : p.arg) to(r);
+      for (Ins &i : b.ins) {
+        to(i.a), to(i.b);
+        if (i.op == Call) {
+          to(f.calls[i.aux].env);
+          for (Arg &a : f.calls[i.aux].args) to(a.r);
+        }
+      }
+      to(b.jarg);
+    }
+  }
+  template <class F> void edge(int32_t s, int32_t from, F fit) {
+    for (Phi &p : f.blk[s].phi)
+      for (size_t a = 0; a < p.blk.size(); a++)
+        if (p.blk[a] == from) p.arg[a] = fit(p.arg[a], p.cls, true);
+  }
 };
 
 // Removes the arguments of phis for edges that went.
@@ -1014,7 +1094,8 @@ void place(Fn &f) {
 
 // Small branches that only choose values: both sides are computed, and conditional moves choose. As in QBE's ifopt.c, two
 // instructions a side and two values at most. Returns whether there was one.
-bool ifconvert(Fn &f) {
+// moves: the machine has them; else only what becomes a comparison's value changes.
+bool ifconvert(Fn &f, bool moves) {
   auto side = [&](int32_t from, int32_t x, int32_t join) {   // does X do no more than that on its way to JOIN?
     if (x == join) return true;
     const Blk &b = f.blk[x];
@@ -1045,6 +1126,8 @@ bool ifconvert(Fn &f) {
       const Ins *d = t.ins >= 0 ? &f.blk[t.blk].ins[t.ins] : nullptr;
       if (d && (d->op != Cmp || d->to != b.jarg)) d = nullptr;
       if (d && d->cc >= CcFE) ok = false;   // (two flags)
+      for (const Phi &p : to.phi)
+        ok = ok && (moves || (f.isnum(p.arg[0]) && f.isnum(p.arg[1]) && (f.num(p.arg[0]) | f.num(p.arg[1])) == 1 && (f.num(p.arg[0]) & f.num(p.arg[1])) == 0 && !(d && isfp(d->acls))));
       if (!ok) break;
       Ins cond;
       if (d) cond = *d;
@@ -1134,7 +1217,7 @@ void optimize(Fn &f, const Options &opt) {
       repair(f);
     }
   }
-  if (ifconvert(f)) {
+  if (ifconvert(f, opt.arch != R64)) {
     repair(f);
     place(f);
   }
@@ -1147,6 +1230,10 @@ void optimize(Fn &f, const Options &opt) {
       prune_edges(f);
       repair(f);
     }
+  }
+  if (opt.arch == R64) {
+    place(f);
+    Opt(f).widths();
   }
   count_uses(f);
 }

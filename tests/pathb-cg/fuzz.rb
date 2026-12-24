@@ -5,7 +5,9 @@
 # functions and what they leave in memory: PREFIX.il and PREFIX.c. The functions are defined for every input (shifts
 # below 32, divisors that are not 0 or -1, addresses inside of the 256 bytes of an object, loops of 1 to 8 turns), and
 # they negate no float, so that every NaN is the default one: two code generators have to agree on all of it.
-#   fuzz.rb SEED COUNT PREFIX [arm64: without tables of jumps, which QBE has for x86-64 only]
+#   fuzz.rb SEED COUNT PREFIX [TARGET]
+# arm64: without tables of jumps, which QBE has for x86-64 only. rv64: also without landing pads, which QBE has not for it, and
+# without floats as unsigned numbers that these cannot hold, as arm64.
 class Fuzz
   INTS = [0, 1, -1, 2, 3, 5, 7, 8, 9, 10, 12, 16, 24, 31, 32, 63, 64, 100, 127, 128, 255, 256, 1000, 4095, 65_535, 65_536,
           1_000_003, 2**31 - 1, -2**31, -7, -128, -10].freeze
@@ -16,9 +18,10 @@ class Fuzz
   FP_COMPARES = %w[eq ne ge gt le lt o uo].freeze
   PARAMS = [%w[%a w], %w[%b l], %w[%c d], %w[%d s], %w[%e w], %w[%g l]].freeze
 
-  def initialize(random, number, x86)
+  def initialize(random, number, arch)
     @r = random
-    @x86 = x86
+    @x86 = arch.nil?
+    @pads = arch != "rv64"
     @n = number
     @lines = []
     @tmps = @labels = 0
@@ -230,6 +233,8 @@ class Fuzz
   # pad, so that the pad, and what follows both, can only have the entry block's values and what is in memory: the ways
   # meet again only outside of other statements.
   def try(env, top)
+    return put("storel #{val(env, "l")}, #{address(env)}") unless @pads
+
     pad, join = label, label
     inside = env.dup
     @r.rand(1..3).times do
@@ -300,7 +305,7 @@ class Fuzz
   end
 
   def function
-    @lines = ["@s", "  ehtype 1 $_ZTIi", "  ehtype 2 $_ZTIl", "  ehnothrow $__cxa_begin_catch $__cxa_end_catch",
+    @lines = ["@s", *(["  ehtype 1 $_ZTIi", "  ehtype 2 $_ZTIl", "  ehnothrow $__cxa_begin_catch $__cxa_end_catch"] if @pads),
               "  %fr =l alloc16 256", "  %dep1 =w sub %dep, 1", "  %over =w cslew %dep, 0"]
     @entry = PARAMS.map(&:dup)
     8.times do
@@ -319,6 +324,11 @@ class Fuzz
     end
     put("ret #{hash}")
     name = "(w %a, l %b, d %c, s %d, w %e, l %g, l %pm, w %dep)"
+    unless @pads
+      return "function l $f#{@n}#{name} {\n#{@lines.join("\n")}\n}\n" \
+             "export function l $catch#{@n}#{name} {\n@s\n  %r =l call $f#{@n}#{name}\n  ret %r\n}\n"
+    end
+
     <<~IL
       function l $f#{@n}#{name} {
       #{@lines.join("\n")}
@@ -413,6 +423,6 @@ if $PROGRAM_NAME == __FILE__
   seed, count, prefix, arch = ARGV
   random = Random.new(seed.to_i)
   count = count.to_i
-  File.write("#{prefix}.il", Fuzz::THROW + Array.new(count) { |i| Fuzz.new(random, i, arch != "arm64").function }.join)
+  File.write("#{prefix}.il", (arch == "rv64" ? "" : Fuzz::THROW) + Array.new(count) { |i| Fuzz.new(random, i, arch).function }.join)
   File.write("#{prefix}.c", Fuzz.driver(count))
 end

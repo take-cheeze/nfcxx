@@ -70,9 +70,10 @@ def built_tool(name, sources)
   system({ "CXX" => "c++" }, *build, err: File::NULL) && fresh.call(exe) ? exe : nil
 end
 
-# The parts of tools/pathb-cg, Path B's own code generator for x86-64 and arm64 Linux (docs/notes/pathb-cg.md)
-PATHB_CG_SOURCES = %w[ir.h isel.h emit.h a64.h main.cpp parse.cpp opt.cpp vec.cpp regalloc.cpp x64-isel.cpp x64-emit.cpp a64-isel.cpp a64-emit.cpp].freeze
-PATHB_CG_TARGETS = %w[amd64_sysv arm64].freeze   # QBE's names
+# The parts of tools/pathb-cg, Path B's own code generator for x86-64, arm64 and riscv64 Linux (docs/notes/pathb-cg.md)
+PATHB_CG_SOURCES = %w[ir.h isel.h emit.h a64.h main.cpp parse.cpp opt.cpp vec.cpp regalloc.cpp x64-isel.cpp x64-emit.cpp a64-isel.cpp a64-emit.cpp
+                      r64-isel.cpp r64-emit.cpp].freeze
+PATHB_CG_TARGETS = %w[amd64_sysv arm64 rv64].freeze   # QBE's names
 
 # Assembles x86-64, i386 (--m16 too), arm64 and riscv64 ELF with tools/qbe-as, whose objects are those of "cc -c", Windows x64 COFF, as MinGW's as,
 # and Mach-O for macOS 11 and later, as clang's (MACOSX_DEPLOYMENT_TARGET leaves it to "cc -c", which knows it).

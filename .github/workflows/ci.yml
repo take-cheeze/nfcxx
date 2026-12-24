@@ -300,7 +300,7 @@ jobs:
               # programs that need x86 inline assembly or the x86 long double, which this target refuses)
               tests/pathb-eh-tables/run.sh
               tests/qbe-as/run.sh
-              tests/pathb-cg/arm64.sh
+              tests/pathb-cg/cross.sh arm64
               if [ "$GCC_BACKEND" = 1 ]; then NFCXX_BACKEND=gcc tests/run.sh; fi
               tests/lib/run.sh
               tests/target/run.sh
@@ -788,11 +788,14 @@ jobs:
               ASAN_BACKEND=pathb tests/asan/run.sh
           - name: Path B stage 3 (IR to QBE translation validation) and hosted Path B (NFCXX_PATH=b)
             run: |
+              # tests/qbe-as and tests/pathb-cg run riscv64 programs with these, and skip them without
+              sudo apt-get install -y -q --no-install-recommends g++-riscv64-linux-gnu qemu-user
               tests/pathb-qbe/run.sh
               tests/pathb-eh-tables/run.sh --all
               tests/qbe-as/run.sh
               tests/pathb-cg/run.sh
-              tests/pathb-cg/arm64.sh
+              tests/pathb-cg/cross.sh arm64
+              tests/pathb-cg/cross.sh rv64
               tests/pathb-debug/run.sh
               tests/vectorize/run.sh
               tests/vectorize/packed.sh

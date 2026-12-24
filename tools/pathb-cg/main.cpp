@@ -131,8 +131,8 @@ int main(int argc, char **argv) {
     else if (a.compare(0, 2, "-t") == 0 && (a.size() > 2 || i + 1 < argc)) {
       std::string t = a.size() > 2 ? a.substr(2) : argv[++i];
       if (t == "?") return puts("amd64_sysv"), 0;
-      m.opt.arch = t == "arm64" ? A64 : X64;
-      whole = t != "amd64_sysv" && t != "arm64";
+      m.opt.arch = t == "arm64" ? A64 : t == "rv64" ? R64 : X64;
+      whole = t != "amd64_sysv" && t != "arm64" && t != "rv64";
       args.push_back("-t");
       args.push_back(t);
     } else if (a == "-U" || a == "-p" || a == "-V" || a == "-F" || a == "-Y" || a == "-R" || a == "-C") {

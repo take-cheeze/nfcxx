@@ -359,6 +359,12 @@ struct Parser {
   // The next variadic argument: from the registers' save area while the offset is in it, else from the caller's stack.
   void vaarg(uint8_t c, Ref to) {
     Ref ap = ref();
+    if (m.opt.arch == R64) {   // (all in one place, the registers' area right below the stack's)
+      Ref p = read(L, ap, 8);
+      write(op(Add, L, p, f.number(8)), ap, 8);
+      read(c, p, c == L || c == D ? 8 : 4, to);
+      return;
+    }
     bool fp = isfp(c), arm = m.opt.arch == A64;   // (its offsets go up to 0 from below, and are of the end of the area)
     Ref at = op(Add, L, ap, f.number((arm ? 24 : 0) + (fp ? 4 : 0)));
     Ref off = read(L, at, 4);
@@ -502,6 +508,7 @@ struct Parser {
       if (lx.peek() == '.') {
         lx.p += 3;
         ci.variadic = true;
+        ci.named = (int32_t)ci.args.size();
       } else if (lx.peek() == 'e' && lx.e - lx.p > 4 && !strncmp(lx.p, "env ", 4)) {
         lx.word();
         ci.env = ref();
@@ -874,6 +881,7 @@ void fields(Module &m, Lexer &lx, Type &t, uint32_t &size, uint32_t &align) {
       s = m.types[sub].size;
       a = m.types[sub].align;
       if (m.types[sub].dark) t.dark = true;
+      if (m.types[sub].uni) t.uni = true;
     } else {
       std::string_view w = lx.word();
       s = w == "d" || w == "l" ? 8 : w == "s" || w == "w" ? 4 : w == "h" ? 2 : w == "b" ? 1 : 0;
@@ -1063,6 +1071,7 @@ void parse_type(Module &m, std::string_view text) {
       lx.lines();
       lx.need('}');
     } else if (lx.peek() == '{') {
+      t.uni = true;
       while (lx.eat('{')) {
         fields(m, lx, t, size, align);
         lx.lines();

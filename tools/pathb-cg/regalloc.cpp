@@ -638,6 +638,7 @@ struct Alloc_ {
     if (c && keep) free = keep & f.used ? keep & f.used : keep;
     else if (RegSet o = free & (~mc.saved | f.used)) free = o;
     if (!c && (free & ~mc.saved)) free &= ~mc.saved;
+    if (free & mc.near) return 63 - __builtin_clzll(free & mc.near);
     return __builtin_ctzll(free);
   }
   void set(int32_t v, int r) {

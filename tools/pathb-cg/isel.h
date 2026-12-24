@@ -152,7 +152,7 @@ struct Sel {
     uint32_t off, size;
   };
   struct Place {
-    Part p[4];
+    Part p[4];             // (in no register, with off: that part is on the stack)
     int n = 0;
     int32_t off = -1;
     bool ptr = false;
@@ -167,9 +167,11 @@ struct Sel {
     RegSet copyclob;
     bool sretback;         // the address of a result in memory comes back in ret
     uint32_t vasize;       // of the registers of the variadic arguments
+    bool vabelow;          // which are right below the ones on the stack
   };
   using ArgTypes = std::vector<std::pair<uint8_t, int32_t>>;   // class and type (Module::types), or -1
   const Regs *rg = nullptr;
+  int32_t named = INT32_MAX;   // of the arguments of places(): how many are not variadic
   virtual std::vector<Place> places(const ArgTypes &args, bool hidden, Taken *t) = 0;
   virtual Place result(const Type &t) = 0;
   virtual bool inmem(const Type &t) const = 0;
@@ -253,6 +255,36 @@ struct Sel {
   int32_t part(const Mem &a, const Part &p, std::vector<MIns> &made) {
     uint32_t n = p.size;
     bool fp = isfp(p.cls);
+    if (!fp && mf.mc->arch == R64 && (n == 3 || n > 4) && n != 8) {   // (no unaligned loads: of 4, 2 and 1)
+      int32_t v = 0;
+      std::vector<MIns> seq;
+      for (uint32_t at = 0; at < n;) {
+        uint8_t z = n - at >= 4 ? 4 : n - at >= 2 ? 2 : 1;
+        MIns ld = make(MLoad, L, newv(L));
+        ld.size = z;
+        ld.mem = a;
+        ld.mem.disp += p.off + at;
+        seq.push_back(ld);
+        int32_t x = ld.d;
+        if (at) {
+          MIns sh = make(MShift, L, newv(L)), o = make(MAlu, L, newv(L));
+          sh.alu = Shl;
+          sh.hasimm = true;
+          sh.imm = 8 * at;
+          sh.a = x;
+          o.alu = AluOr;
+          o.a = v;
+          o.b = sh.d;
+          seq.push_back(sh);
+          seq.push_back(o);
+          x = o.d;
+        }
+        v = x;
+        at += z;
+      }
+      made.insert(made.end(), seq.rbegin(), seq.rend());
+      return v;
+    }
     if (!fp && (n == 3 || n > 4) && n != 8) {   // two loads that overlap
       uint8_t z = n > 4 ? 4 : 2;
       int32_t v = newv(L), lo = newv(L), hi = newv(L), up = newv(L);
@@ -293,7 +325,9 @@ struct Sel {
     Taken tk;
     ArgTypes at;
     for (const Arg &a : c.args) at.emplace_back(a.cls, a.type);
+    if (c.variadic) named = c.named;
     std::vector<Place> pl = places(at, hidden, &tk);
+    named = INT32_MAX;
     int32_t idx = (int32_t)mf.calls.size();
     mf.calls.emplace_back();
     MCallInfo ci;
@@ -331,7 +365,7 @@ struct Sel {
         Place rp = result(*rt);
         for (int k = 0; k < rp.n; k++) {
           bool fp = isfp(rp.p[k].cls);
-          uint32_t sz = fp && rp.p[k].size == 4 ? 4 : 8;
+          uint32_t sz = rp.p[k].cls == W || (fp && rp.p[k].size == 4) ? rp.p[k].size : 8;
           if (!two) {   // (up to four of them, more than an instruction here defines: they are stored behind the call)
             ci.into.push_back({rp.p[k].r, slot, (int32_t)rp.p[k].off, (uint8_t)sz});
             continue;
@@ -360,6 +394,19 @@ struct Sel {
       const Arg &a = c.args[k];
       const Place &p = pl[k];
       if (a.type < 0) {
+        if (p.off < 0 && isfp(a.cls) && !isfreg(p.p[0].r)) {   // (a float in a general register)
+          uint8_t ic = a.cls == S ? W : L;
+          if (f.isnum(a.r)) {
+            ci.uses.emplace_back(use(f.number(ic == W ? (int64_t)(int32_t)f.num(a.r) : f.num(a.r)), ic), p.p[0].r);
+            continue;
+          }
+          MIns mv = make(MFmov, ic, newv(ic));
+          mv.afp = true;
+          mv.a = use(a.r, a.cls);
+          made.push_back(mv);
+          ci.uses.emplace_back(mv.d, p.p[0].r);
+          continue;
+        }
         if (p.off < 0) {
           ci.uses.emplace_back(use(a.r, a.cls), p.p[0].r);
           continue;
@@ -380,9 +427,22 @@ struct Sel {
       Mem s = address(a.r, 0);
       std::vector<MIns> am;
       am.swap(pend);
-      if (p.off < 0 && !p.ptr) {
-        for (int q = 0; q < p.n; q++) ci.uses.emplace_back(part(s, p.p[q], made), p.p[q].r);
-        for (MIns &x : am) made.push_back(x);
+      if ((p.off < 0 || p.n) && !p.ptr) {
+        for (int q = 0; q < p.n; q++) {
+          if (p.p[q].r != NoReg) {
+            ci.uses.emplace_back(part(s, p.p[q], made), p.p[q].r);
+            continue;
+          }
+          MIns st = make(MStore, L);
+          size_t k0 = stores.size();
+          stores.emplace_back();
+          st.size = 8;
+          st.a = part(s, p.p[q], stores);
+          st.mem.on = true;
+          st.mem.out = p.off;
+          stores[k0] = st;
+        }
+        for (MIns &x : am) (p.off < 0 ? made : stores).push_back(x);   // (the stores are before the rest)
         continue;
       }
       Mem to;
@@ -483,11 +543,16 @@ struct Sel {
     const Ins &i = b.ins[n - 1];
     const CallInfo &c = f.calls[i.aux];
     if (c.rettype >= 0) return false;
+    if (i.a < 0 && f.con[~i.a].sym >= 0)   // (they read this frame)
+      if (const std::string &s = m.syms[f.con[~i.a].sym]; s == "__pathb_retaddr" || s == "__pathb_frameaddr") return false;
     if (b.jarg ? b.jarg != i.to || (isfp(i.cls) ? i.cls != f.ret : isfp(f.ret)) : i.to && need[i.to]) return false;
     Taken tk;
     ArgTypes at;
     for (const Arg &a : c.args) at.emplace_back(a.cls, a.type);
-    for (const Place &p : places(at, false, &tk))
+    if (c.variadic) named = c.named;
+    std::vector<Place> pl = places(at, false, &tk);
+    named = INT32_MAX;
+    for (const Place &p : pl)
       if (p.ptr) return false;   // (it is in this frame)
     return tk.stack == 0;
   }
@@ -564,6 +629,7 @@ struct Sel {
       mf.vafp = tk.ns;
       mf.vaint = tk.ni;
       mf.vaobj = newobj(rg->vasize, 16);
+      if (rg->vabelow) mf.objs[mf.vaobj].incoming = true, mf.objs[mf.vaobj].off = -(int32_t)rg->vasize;
       over = newobj(8, 8);
       mf.objs[over].incoming = true;
       mf.objs[over].off = (int32_t)tk.stack;
@@ -576,7 +642,7 @@ struct Sel {
       allocs = true;
       // (an object of whole eightbytes: they are stored whole)
       int32_t o = obj[ps[k].r] = newobj(whole(t.size), t.align > 16 ? 16 : t.align);
-      if (pl[k].off >= 0) {
+      if (pl[k].off >= 0 && !pl[k].n) {
         mf.objs[o].incoming = true;
         mf.objs[o].off = pl[k].off;
         continue;
@@ -585,14 +651,23 @@ struct Sel {
         const Part &pt = pl[k].p[q];
         uint8_t c = !isfp(pt.cls) ? L : pt.size == 4 && !mf.mc->amode ? S : D;
         int32_t v = newv(c);
-        mf.params.emplace_back(v, pt.r);
+        if (pt.r != NoReg) mf.params.emplace_back(v, pt.r);
         MIns st = make(MStore, c);
-        st.size = st.sz;
+        st.size = pt.cls == W ? (uint8_t)pt.size : st.sz;
         st.a = v;
         st.mem.on = true;
         st.mem.slot = o;
         st.mem.disp = pt.off;
         entry.push_back(st);
+        if (pt.r == NoReg) {
+          MIns ld = make(MLoad, L, v);
+          ld.size = 8;
+          ld.mem.on = true;
+          ld.mem.slot = newobj(8, 8);
+          mf.objs[ld.mem.slot].incoming = true;
+          mf.objs[ld.mem.slot].off = pl[k].off;
+          entry.push_back(ld);
+        }
       }
     }
 
@@ -694,7 +769,15 @@ struct Sel {
               push(o);
             }
           } else if (pl[q].off < 0) {
-            if (need[ps[q].r]) mf.params.emplace_back(ps[q].r, pl[q].p[0].r);
+            if (!need[ps[q].r]) continue;
+            int8_t r = pl[q].p[0].r;
+            if (isfp(ps[q].cls) && !isfreg(r)) {   // (a float in a general register)
+              MIns mv = make(MFmov, ps[q].cls, ps[q].r);
+              mv.a = newv(L);
+              push(mv);
+              mf.params.emplace_back(mv.a, r);
+            } else
+              mf.params.emplace_back(ps[q].r, r);
           } else if (need[ps[q].r]) {
             int32_t o = newobj(8, 8);
             mf.objs[o].incoming = true;
@@ -737,5 +820,6 @@ struct Sel {
 
 std::unique_ptr<Sel> x64_sel(Module &m, Fn &f, Pool &pool);
 std::unique_ptr<Sel> a64_sel(Module &m, Fn &f, Pool &pool);
+std::unique_ptr<Sel> r64_sel(Module &m, Fn &f, Pool &pool);
 
 }  // namespace cg

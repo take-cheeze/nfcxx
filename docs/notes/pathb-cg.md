@@ -1,6 +1,6 @@
-# Path B's own code generator, for x86-64 and arm64
+# Path B's own code generator, for x86-64, arm64 and riscv64
 
-`tools/pathb-cg` makes the assembly for x86-64 and arm64 Linux. `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
+`tools/pathb-cg` makes the assembly for x86-64, arm64 and riscv64 Linux. `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
 (`scripts/pathb-cg.rb`) at the first compile, and uses QBE when it cannot be built, for the targets it does not have, and for
 `--avx2`. `NFCXX_PATHB_CODEGEN=qbe` is QBE, `=own` insists on this one.
 
@@ -10,13 +10,13 @@ gives to QBE (`--qbe=PATH`), and its own text goes behind QBE's; the two parts c
 says. QBE is not run when nothing is left for it, and the driver does not ask for its binary then. The data is written here, as the same text as QBE's. The text between it and the assembler costs a few milliseconds a part; feeding
 `qbe-as`'s encoder directly is possible later.
 
-`pathb-ssa-build` uses it for the targets `amd64_sysv` and `arm64` when `NFCXX_ASM_CACHE` is empty. The variable is part of the compile cache's key.
+`pathb-ssa-build` uses it for the targets `amd64_sysv`, `arm64` and `rv64` when `NFCXX_ASM_CACHE` is empty. The variable is part of the compile cache's key.
 
 ## What goes to QBE
 
 - objects larger than 2 GB;
 - a few forms that only hand-written IL has, such as a phi in a landing pad or a remainder of floats;
-- everything, for another target than `amd64_sysv` and `arm64` and for an option of QBE's that it does not know (`-m16`, `-d`).
+- everything, for another target than `amd64_sysv`, `arm64` and `rv64` and for an option of QBE's that it does not know (`-m16`, `-d`).
 
 `NFCXX_PATHB_CG=stats` prints them, with the reason, on the standard error output of the tool (which the driver shows only when it
 fails). `NFCXX_PATHB_CG=strict` makes a failure that is not such a refusal an error; without it, QBE gets that function as well.
@@ -95,7 +95,25 @@ blocks and joins, not loops. Two symbols may be names of one object (an alias). 
 - Jump tables work, but the emitter does not ask for them yet (`Qbe.jtab`): QBE, which gets what is refused, has none for arm64. The
   same is true of the atomic instructions, which are calls of libatomic. There is no vectorizer: QBE's is not used for arm64 either.
 - QBE's `va_start` counts a general register as free that an aggregate too large for the rest of them has closed; this one does what
-  GCC does (`tests/pathb-cg/arm64.sh`, the random signatures).
+  GCC does (`tests/pathb-cg/cross.sh arm64`, the random signatures).
+
+## riscv64
+
+- A register is numbered as the machine does. `t4` and `ft11` are the allocator's own, `t6` is the emitter's, and `s0` is only used as the
+  frame pointer of a function whose stack pointer moves. The registers with 2-byte loads and stores (`x8` to `x15`) are handed out first
+  (`Machine::near`), which makes sqlite's `.text` 5.8% smaller.
+- A value of 32 bits is held sign-extended, as the `...w` instructions leave it. `Opt::widths()` runs last: it makes each step between 32
+  and 64 bits an `Ext`, and drops those of a register that has the value already.
+- There are no flags. A comparison (`MCmp`) is the last instruction of its block and only holds the operands that the branch then
+  compares. There are no conditional moves either, so only a choice between 0 and 1 loses its branch.
+- The calling convention is lp64d: floats go in general registers when the others are used up or the argument is behind the `...`, an
+  aggregate of one or two numbers with a float among them in one register each, and the second half of an aggregate may be on the stack
+  while the first is in a register. A `va_list` is one pointer.
+- `__builtin_return_address(0)` and `__builtin_frame_address(0)` are written in place, as there is no frame pointer to find them with.
+- The same as for arm64: no jump tables or atomic instructions are asked for, and there is no vectorizer.
+- `tools/qbe-as` assembles it, unwind tables as well: the linker makes code shorter, so it computes the distances in them.
+
+QBE's `rv64` has no exceptions, and stops at some functions (moves between two spill slots, for one; `sqlite3.c` is among what it does not compile).
 
 ## Loops of vectors
 
@@ -137,7 +155,8 @@ whose programs have to print the same. Random signatures (`abi.rb`) are compiled
 the others' functions: scalars and structures by value, variadic or not. `PATHB_CG_FUZZ=3000 PATHB_CG_SEED=5000` runs others. A NaN's sign may differ, since the order of
 the operands decides it; the random functions have no NaN but the default one.
 
-`tests/pathb-cg/arm64.sh` does the same for arm64, on such a machine or with a cross compiler and `qemu-aarch64`.
+`tests/pathb-cg/cross.sh arm64` and `cross.sh rv64` do the same for those, on such a machine or with a cross compiler and qemu. For riscv64 the
+random functions that QBE cannot compile are counted apart.
 
 Any suite can be run with it: `NFCXX_PATHB_CODEGEN=own NFCXX_PATHB_CG=strict NFCXX_PATHB_FALLBACK=error` (without the last, a failed
 compile may silently be the C++ compiler's).
@@ -162,5 +181,6 @@ The random functions found as many faults in QBE as in it. The fixes are in the 
 `.text` 198,418 with QBE and 196,476 with pathb-cg.
 
 For arm64, `sqlite3.c` has a `.text` of 1,338,732 with pathb-cg, 1,939,144 with QBE and 1,005,392 with GCC `-O2`.
+For riscv64 it has 964,340 with pathb-cg and 698,682 with GCC `-O2`; QBE does not compile it.
 
 What QBE does and this does not is at the end of "Loops of vectors".

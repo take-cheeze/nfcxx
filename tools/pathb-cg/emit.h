@@ -287,5 +287,6 @@ struct Emit {
 
 void x64_emit(const Module &m, MFn &f, std::string &out, int label, std::vector<std::string> &refs);
 void a64_emit(const Module &m, MFn &f, std::string &out, int label, std::vector<std::string> &refs);
+void r64_emit(const Module &m, MFn &f, std::string &out, int label, std::vector<std::string> &refs);
 
 }  // namespace cg
