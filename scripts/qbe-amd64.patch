@@ -66,6 +66,24 @@
 +					"%ssg%d:\n",
 +					fn->vararg ? -184 : -8, T.asloc, id0+b->id,
 +					pic ? "@plt" : "", T.asloc, id0+b->id);
+@@ -1293 +1330 @@
+-	uint64_t gsz, o;
++	uint64_t gsz, o, seh = 240;
+@@ -1334 +1371,7 @@
+-		fputs("\t.seh_stackalloc 240\n\t.seh_setframe %rbp, 240\n", f);
++		{
++			/* no more than the frame has: the unwinder wants the frames in their order */
++			seh = e->fsz + e->sav < 240 ? (e->fsz + e->sav) & -16 : 240;
++			if (seh)
++				fprintf(f, "\t.seh_stackalloc %"PRIu64"\n", seh);
++			fprintf(f, "\t.seh_setframe %%rbp, %"PRIu64"\n", seh);
++		}
+@@ -1341 +1384 @@
+-				fprintf(f, "\t.seh_savereg %%%s, %"PRIu64"\n", rname[*r][0], 240 - o);
++				fprintf(f, "\t.seh_savereg %%%s, %"PRIu64"\n", rname[*r][0], seh - o);
+@@ -1348 +1391 @@
+-			fprintf(f, "\t.seh_savexmm %%xmm%d, %"PRIu64"\n", xmm[n], 240 - o);
++			fprintf(f, "\t.seh_savexmm %%xmm%d, %"PRIu64"\n", xmm[n], seh - o);
 --- a/amd64/isel.c
 +++ b/amd64/isel.c
 @@ -288,0 +289,8 @@

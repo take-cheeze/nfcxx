@@ -3,25 +3,41 @@
 # of QBE's code for the target, random signatures (abi.rb) whose callers and callees are the C compiler's too, jump tables, and the
 # stack guard. On that machine, or on x86-64 with its cross compiler (aarch64-linux-gnu-gcc, riscv64-linux-gnu-gcc) and qemu.
 # arm64_apple is macOS on arm64: there, or on Linux as arm64 is, with clang besides (apple-cc.rb).
-#   tests/pathb-cg/cross.sh arm64|rv64|arm64_apple   (PATHB_CG_FUZZ: random programs of 8 functions, default 200; PATHB_CG_SEED; JOBS)
+# amd64_win is Windows: on x86-64 Linux with MinGW-w64's gcc (win-cc.rb) and Wine (win-run.sh).
+#   tests/pathb-cg/cross.sh arm64|rv64|arm64_apple|amd64_win   (PATHB_CG_FUZZ: random programs of 8 functions, default 200; PATHB_CG_SEED; JOBS)
 cd "$(dirname "$0")/../.." || exit 1
 repo=$PWD
 arch=${1:-arm64}
-case $arch in arm64) cpu=aarch64 ;; rv64) cpu=riscv64 ;; arm64_apple) cpu=aarch64 ;; *) echo "usage: $0 arm64|rv64|arm64_apple" >&2; exit 2 ;; esac
+case $arch in arm64) cpu=aarch64 ;; rv64) cpu=riscv64 ;; arm64_apple) cpu=aarch64 ;; amd64_win) cpu=x86_64 ;; *) echo "usage: $0 arm64|rv64|arm64_apple|amd64_win" >&2; exit 2 ;; esac
 cxx=-lstdc++
+skip() {   # (PATHB_CG_REQUIRE=1: that is a failure)
+  echo "pathb-cg $arch: skipped ($1)"; [ "${PATHB_CG_REQUIRE:-0}" = 0 ]; exit
+}
 case "$(uname -sm) $arch" in
   "Darwin arm64 arm64_apple") cc=cc; run=; cxx=-lc++ ;;
   "Linux "*arm64_apple)
     cc="ruby tests/pathb-cg/apple-cc.rb"; run=qemu-aarch64; [ "$(uname -m)" = aarch64 ] && run=
-    command -v clang > /dev/null || { echo "pathb-cg $arch: skipped (no clang)"; exit 0; } ;;
+    command -v clang > /dev/null || skip "no clang" ;;
+  "Linux x86_64 amd64_win")
+    cc="ruby tests/pathb-cg/win-cc.rb"; run=tests/pathb-cg/win-run.sh
+    for t in x86_64-w64-mingw32-gcc wineserver; do
+      command -v $t > /dev/null || [ -x /usr/lib/wine/$t ] || skip "no $t"
+    done ;;
   "Linux $cpu $arch") cc=cc; run= ;;
   "Linux x86_64 $arch") cc="$cpu-linux-gnu-gcc -static"; run=qemu-$cpu ;;
-  *) echo "pathb-cg $arch: skipped (needs Linux on $cpu or x86-64)"; exit 0 ;;
+  *) skip "needs Linux on $cpu or x86-64" ;;
 esac
-command -v ${cc%% *} > /dev/null && { [ -z "$run" ] || command -v $run > /dev/null; } || { echo "pathb-cg $arch: skipped (no ${cc%% *} or $run)"; exit 0; }
-work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
-echo 'int main(void) { return 0; }' > "$work/m.c"; $cc "$work/m.c" $cxx -o "$work/m" 2> /dev/null || { echo "pathb-cg $arch: skipped (${cc%% *} has no libstdc++)"; exit 0; }
-[ -x build/qbe/qbe ] || { echo "pathb-cg $arch: skipped (needs scripts/setup-qbe.sh)"; exit 0; }
+command -v ${cc%% *} > /dev/null && { [ -z "$run" ] || command -v $run > /dev/null; } || skip "no ${cc%% *} or $run"
+work=$(mktemp -d)
+export WINEPREFIX=$work/wine
+finish() {
+  [ "$arch" != amd64_win ] || PATH=$PATH:/usr/lib/wine bash -c 'wineserver -k; :' > /dev/null 2>&1   # (Ubuntu's 9.0 aborts when it is done)
+  rm -rf "$work"
+}
+trap finish EXIT
+echo 'int main(void) { return 0; }' > "$work/m.c"; $cc "$work/m.c" $cxx -o "$work/m" 2> /dev/null || skip "${cc%% *} has no libstdc++"
+if [ "$arch" = amd64_win ]; then mkdir "$WINEPREFIX"; $run "$work/m" > "$work/m.log" 2>&1 || skip "Wine runs no program: $(tail -n1 "$work/m.log")"; fi   # (it makes its prefix)
+[ -x build/qbe/qbe ] || skip "needs scripts/setup-qbe.sh"
 cg="$(ruby scripts/pathb-cg.rb) -t $arch --qbe=$repo/build/qbe/qbe" || exit 1
 qbe="$repo/build/qbe/qbe -t $arch"
 jobs=${JOBS:-$(nproc 2> /dev/null || sysctl -n hw.ncpu)}
@@ -90,7 +106,7 @@ cat "$work"/abi.* > "$work/abi"; result "random signatures" "$work/abi"
   # the stack guard stops a function whose array overflows
   printf 'export function w $smash(l %%n) {\n@s\n\t%%a =l alloc8 24\n@l\n\t%%i =l phi @s 0, @l %%j\n\t%%p =l add %%a, %%i\n\tstoreb 65, %%p\n\t%%j =l add %%i, 1\n\t%%c =w cultl %%j, %%n\n\tjnz %%c, @l, @e\n@e\n\t%%r =w loadub %%a\n\tret %%r\n}\n' > "$work/g.il"
   printf '#include <stdlib.h>\nint smash(long);\nint main(int c, char **v) { return smash(atoi(v[1])) != 65; }\n' > "$work/g.c"
-  [ "$arch" = arm64_apple ] || for o in "-G strong" "-G all"; do   # (as QBE: none for Mach-O)
+  [ "$arch" = arm64_apple ] || [ "$arch" = amd64_win ] || for o in "-G strong" "-G all"; do   # (as QBE: none for Mach-O and PE)
     $cg $o -o "$work/g.s" "$work/g.il" && $cc -o "$work/g" "$work/g.c" "$work/g.s" && $run "$work/g" 24 && ($run "$work/g" 32) 2>&1 | grep -q smashing && echo "ok $o" || echo "FAIL $o"
   done
 } > "$work/more" 2>&1; result "jump tables and the stack guard" "$work/more"

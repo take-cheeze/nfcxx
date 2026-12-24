@@ -19,8 +19,10 @@ on:
       - "scripts/setup-pathb.sh"
       - "scripts/setup-qbe.sh"
       - "scripts/win-predef.rb"
+      - "tools/pathb-cg/**"
       - "tools/qbe-as/**"
       - "tests/cases/**"
+      - "tests/pathb-cg/**"
       - "tests/pathb-qbe/**"
       - "tests/pathb-windows/**"
       - "tests/poly/sys.cpp"
@@ -48,7 +50,7 @@ jobs:
       matrix:
         include:
           - name: corpora, static
-            run: tests/pathb-windows/run.sh
+            run: PATHB_CG_REQUIRE=1 tests/pathb-cg/cross.sh amd64_win && tests/pathb-windows/run.sh
             as: qbe-as
           - name: corpora, MinGW's DLLs and assembler
             run: tests/pathb-windows/run.sh --shared

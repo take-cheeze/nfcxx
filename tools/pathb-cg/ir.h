@@ -201,6 +201,7 @@ struct Options {
   bool vec = false, assoc = false;   // -V, -F: vectorize loops, also sums of floats
   uint8_t arch = 0;              // Arch
   bool apple = false;            // arm64_apple: Mach-O, and Apple's calling convention
+  bool win = false;              // amd64_win: PE, and the calling convention of Windows
   int guard = 0;                 // -G: a guard word above the objects of 1 the functions with one, 2 all
 };
 
@@ -224,7 +225,7 @@ struct Piece {
 };
 std::vector<Piece> split(std::string_view text);
 void parse_type(Module &m, std::string_view text);
-void emit_data(std::string_view text, std::string &out, bool apple);   // the text of the data definitions
+void emit_data(std::string_view text, std::string &out, const Options &opt);   // the text of the data definitions
 Fn parse_function(Module &m, std::string_view text);
 
 // opt.cpp
@@ -261,6 +262,8 @@ struct Machine {
 enum Arch : uint8_t { X64, A64, R64 };
 constexpr Machine Mx64{X64, {bits(0, 15) & ~(bit(RSP) | bit(RBP) | bit(R11)), bits(FP0, FP0 + 14)}, {13, 15},
                        bit(RBX) | bits(R12, R15), R11, FP0 + 15, true};
+// Windows: xmm5 is the moves' own, as a call keeps xmm15 there (and all of the 16 bytes)
+constexpr Machine Mw64{X64, {Mx64.regs[0], bits(FP0, FP0 + 15) & ~bit(FP0 + 5)}, {13, 15}, bit(RBX) | bit(RSI) | bit(RDI) | bits(R12, R15) | bits(FP0 + 6, FP0 + 15), R11, FP0 + 5, true};
 // (x16 is the moves', x17 the emitter's, x18 the platform's)
 constexpr Machine Ma64{A64, {bits(0, 15) | bits(19, 28), bits(FP0, FP0 + 30)}, {26, 31}, bits(19, 28) | bits(FP0 + 8, FP0 + 15), 16, FP0 + 31, false};
 // (the numbers are the machine's: t4 is the moves', t6 the emitter's, s0 the frame's when sp moves)
@@ -419,7 +422,7 @@ MFn select(Module &m, Fn &f, Pool &pool);     // x64-isel.cpp
 void allocate(MFn &f);                        // regalloc.cpp
 // refs: the symbols that the exception tables reach through DW.ref.NAME
 void emit(const Module &m, MFn &f, std::string &out, int &labels, std::vector<std::string> &refs);   // emit.cpp
-void emit_pool(const Pool &pool, std::string &out, bool apple);
+void emit_pool(const Pool &pool, std::string &out, const Options &opt);
 void emit_ref(const std::string &name, std::string &out);
 
 }  // namespace cg

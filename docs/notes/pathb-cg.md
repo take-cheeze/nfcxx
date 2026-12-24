@@ -1,6 +1,6 @@
-# Path B's own code generator, for x86-64, arm64 (Linux and macOS) and riscv64
+# Path B's own code generator, for x86-64 (Linux and Windows), arm64 (Linux and macOS) and riscv64
 
-`tools/pathb-cg` makes the assembly for x86-64, arm64 and riscv64 Linux and for arm64 macOS. `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
+`tools/pathb-cg` makes the assembly for x86-64, arm64 and riscv64 Linux, arm64 macOS and x86-64 Windows. `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
 (`scripts/pathb-cg.rb`) at the first compile, and uses QBE when it cannot be built, for the targets it does not have, and for
 `--avx2`. `NFCXX_PATHB_CODEGEN=qbe` is QBE, `=own` insists on this one.
 
@@ -10,13 +10,13 @@ gives to QBE (`--qbe=PATH`), and its own text goes behind QBE's; the two parts c
 says. QBE is not run when nothing is left for it, and the driver does not ask for its binary then. The data is written here, as the same text as QBE's. The text between it and the assembler costs a few milliseconds a part; feeding
 `qbe-as`'s encoder directly is possible later.
 
-`pathb-ssa-build` uses it for the targets `amd64_sysv`, `arm64`, `arm64_apple` and `rv64` when `NFCXX_ASM_CACHE` is empty. The variable is part of the compile cache's key.
+`pathb-ssa-build` uses it for the targets `amd64_sysv`, `amd64_win`, `arm64`, `arm64_apple` and `rv64` when `NFCXX_ASM_CACHE` is empty. The variable is part of the compile cache's key.
 
 ## What goes to QBE
 
 - objects larger than 2 GB;
 - a few forms that only hand-written IL has, such as a phi in a landing pad or a remainder of floats;
-- everything, for another target than `amd64_sysv`, `arm64`, `arm64_apple` and `rv64` and for an option of QBE's that it does not know (`-m16`, `-d`).
+- everything, for another target than `amd64_sysv`, `amd64_win`, `arm64`, `arm64_apple` and `rv64` and for an option of QBE's that it does not know (`-m16`, `-d`).
 
 `NFCXX_PATHB_CG=stats` prints them, with the reason, on the standard error output of the tool (which the driver shows only when it
 fails). `NFCXX_PATHB_CG=strict` makes a failure that is not such a refusal an error; without it, QBE gets that function as well.
@@ -79,6 +79,23 @@ the block. Dominators, liveness and the slots then need no rules of their own: w
 
 The value numbering (`opt.cpp`) also knows what memory holds: a load of what was just stored or loaded takes the value. It follows
 blocks and joins, not loops. Two symbols may be names of one object (an alias). A volatile access is a call in the IL, so it is not concerned. Stores to an object that nothing reads go.
+
+## x86-64 Windows
+
+`amd64_win` is the x86-64 of Linux (`Options::win`, `Mw64`) with these differences (`docs/notes/pathb-windows.md` has the rest of the target):
+
+- The first four arguments are in registers by their place, whatever their kind, and the caller leaves 32 bytes for them below those on the
+  stack. A variadic function stores its registers there, so `va_list` is one pointer; a call of one passes a float in both registers. An
+  aggregate of 1, 2, 4 or 8 bytes is a number, and of another the address of a copy is passed.
+- A call keeps `rsi`, `rdi` and `xmm6` to `xmm15`, so the allocator's own SSE register is `xmm5`.
+- The unwind tables are SEH's (`.seh_...`). They describe a frame whose base is a multiple of 16 bytes below `rbp`, up to 240, and no more
+  than the frame has: Windows wants the frames of a stack in their order, and refuses to stop at one that is below its callee's
+  (`STATUS_INVALID_UNWIND_TARGET`). No `pop` restores a register, as the unwinder takes `add`, `pop` and `ret` behind a call for the
+  function's end, where it asks for no handler. The exception tables are the Itanium ones, in the function's `.seh_handlerdata`.
+- A frame of 4096 bytes or more, and memory from `alloca`, is touched page by page (`___chkstk_ms`), which QBE does not do.
+- An external object's address comes from `.refptr.NAME`. The jump tables are behind the function, in its section. No stack guard.
+
+`cross.sh amd64_win` needs MinGW-w64's gcc (`win-cc.rb`) and Wine (`win-run.sh`).
 
 ## arm64
 
@@ -174,7 +191,7 @@ whose programs have to print the same. Random signatures (`abi.rb`) are compiled
 the others' functions: scalars and structures by value, variadic or not. `PATHB_CG_FUZZ=3000 PATHB_CG_SEED=5000` runs others. A NaN's sign may differ, since the order of
 the operands decides it; the random functions have no NaN but the default one.
 
-`tests/pathb-cg/cross.sh arm64`, `cross.sh rv64` and `cross.sh arm64_apple` do the same for those, on such a machine or with a cross compiler and qemu. For riscv64 the
+`tests/pathb-cg/cross.sh arm64`, `cross.sh rv64`, `cross.sh arm64_apple` and `cross.sh amd64_win` do the same for those, on such a machine or with a cross compiler and qemu. For riscv64 the
 random functions that QBE cannot compile are counted apart.
 
 Any suite can be run with it: `NFCXX_PATHB_CODEGEN=own NFCXX_PATHB_CG=strict NFCXX_PATHB_FALLBACK=error` (without the last, a failed

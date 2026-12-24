@@ -380,7 +380,7 @@ struct Parser {
   // The next variadic argument: from the registers' save area while the offset is in it, else from the caller's stack.
   void vaarg(uint8_t c, Ref to) {
     Ref ap = ref();
-    if (m.opt.arch == R64 || m.opt.apple) {   // (all in one place: rv64's has the registers' area right below the stack's)
+    if (m.opt.arch == R64 || m.opt.apple || m.opt.win) {   // (all in one place: rv64's has the registers' area right below the stack's)
       Ref p = read(L, ap, 8);
       write(op(Add, L, p, f.number(8)), ap, 8);
       read(c, p, c == L || c == D ? 8 : 4, to);
@@ -936,7 +936,8 @@ void fields(Module &m, Lexer &lx, Type &t, uint32_t &size, uint32_t &align) {
 
 // The "type" definitions of a piece of text that is not a function (the rest of it is QBE's).
 // The data, as QBE writes it (emit.c emitdat).
-void emit_data(std::string_view text, std::string &o, bool apple) {
+void emit_data(std::string_view text, std::string &o, const Options &opt) {
+  const bool apple = opt.apple, elf = !apple && !opt.win;
   Lexer lx(text);
   auto num = [&](int64_t v) { o += std::to_string(v); };
   for (;;) {
@@ -968,6 +969,7 @@ void emit_data(std::string_view text, std::string &o, bool apple) {
       continue;
     }
     if (w != "data") lx.fail("data, type or function expected");
+    if (thread && opt.win) lx.fail("a thread-local variable");   // (the emitter has them in its own way)
     lx.lines();
     lx.need('$');
     std::string_view name = lx.name();
@@ -1070,11 +1072,11 @@ void emit_data(std::string_view text, std::string &o, bool apple) {
     }
     if (common) {
       if (zero == -1) lx.fail("invalid common data definition");
-      o += ".comm ", sym(name), o += ',', num(zero), o += ',', num(apple ? __builtin_ctzll((uint64_t)align) : align), o += '\n';
+      o += ".comm ", sym(name), o += ',', num(zero), o += ',', num(!elf ? __builtin_ctzll((uint64_t)align) : align), o += '\n';
     } else {
       if (zero != -1) head(true), fill(zero);
-      if (!apple) o += ".type ", o += name, o += ", @object\n.size ", o += name, o += ", ";
-      if (apple) ;
+      if (elf) o += ".type ", o += name, o += ", @object\n.size ", o += name, o += ", ";
+      if (!elf) ;
       else if (zero != -1) num(zero);
       else o += ".-", o += name;
       o += '\n';

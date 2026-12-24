@@ -169,6 +169,7 @@ struct Sel {
     bool sretback;         // the address of a result in memory comes back in ret
     uint32_t vasize;       // of the registers of the variadic arguments
     bool vabelow;          // which are right below the ones on the stack
+    uint32_t shadow = 0;   // Windows: room for the four registers below the arguments on the stack, which are counted together
   };
   struct ArgType {
     uint8_t first;         // the class
@@ -261,6 +262,13 @@ struct Sel {
   int32_t part(const Mem &a, const Part &p, std::vector<MIns> &made) {
     uint32_t n = p.size;
     bool fp = isfp(p.cls);
+    if (p.cls == X) {
+      MIns ld = make(MLoad, X, newv(X));
+      ld.size = 16;
+      ld.mem = a;
+      made.push_back(ld);
+      return ld.d;
+    }
     if (!fp && mf.mc->arch == R64 && (n == 3 || n > 4) && n != 8) {   // (no unaligned loads: of 4, 2 and 1)
       int32_t v = 0;
       std::vector<MIns> seq;
@@ -376,11 +384,12 @@ struct Sel {
             ci.into.push_back({rp.p[k].r, slot, (int32_t)rp.p[k].off, (uint8_t)sz});
             continue;
           }
-          int32_t v = newv(fp ? D : L);
+          uint8_t c = rp.p[k].cls == X ? X : fp ? D : L;
+          int32_t v = newv(c);
           if (k == 0) o.d = v, o.fd = rp.p[k].r;
           else o.d2 = v, o.fd2 = rp.p[k].r;
-          MIns st = make(MStore, fp ? D : L);
-          st.size = (uint8_t)sz;
+          MIns st = make(MStore, c);
+          st.size = c == X ? 16 : (uint8_t)sz;
           st.a = v;
           st.mem.on = true;
           st.mem.slot = slot;
@@ -415,6 +424,15 @@ struct Sel {
         }
         if (p.off < 0) {
           ci.uses.emplace_back(use(a.r, a.cls), p.p[0].r);
+          if (p.n < 2) continue;   // (Windows: a float in both of its registers)
+          if (f.isnum(a.r)) ci.uses.emplace_back(use(f.number(f.num(a.r)), L), p.p[1].r);
+          else {
+            MIns mv = make(MFmov, L, newv(L));
+            mv.afp = true;
+            mv.a = use(a.r, a.cls);
+            made.push_back(mv);
+            ci.uses.emplace_back(mv.d, p.p[1].r);
+          }
           continue;
         }
         MIns st = make(MStore, a.cls);
@@ -459,7 +477,7 @@ struct Sel {
         int32_t v = newv(L);
         MIns la = make(MLea, L, v);
         la.mem.on = true;
-        la.mem.slot = to.slot = newobj(whole(t.size), t.align);
+        la.mem.slot = to.slot = newobj(whole(t.size), rg->shadow && t.size >= 16 ? 16 : t.align);
         to.out = -1;
         if (p.off >= 0) {
           MIns st = make(MStore, L);
@@ -522,12 +540,14 @@ struct Sel {
   }
   void alloca(const Ins &i) {
     MIns o = make(MAlloca, L, i.to);
+    if (rg->shadow) o.clob = bit(RAX);   // (the size is there for the function that touches the pages)
     if (f.isnum(i.a)) {
       o.hasimm = true;
       o.imm = (f.num(i.a) + 15) & ~15ll;
       return push(o);
     }
     int32_t t = newv(L), u = newv(L);   // (the stack pointer stays a multiple of 16)
+    if (rg->shadow) o.fa = RAX;
     o.a = t;
     push(o);
     MIns n = make(MAlu, L, t), p = make(MAdd, L, u);
@@ -561,7 +581,7 @@ struct Sel {
     named = INT32_MAX;
     for (const Place &p : pl)
       if (p.ptr) return false;   // (it is in this frame)
-    return tk.stack == 0;
+    return tk.stack == rg->shadow;
   }
 
   bool returnstwice(Ref r) {
@@ -642,6 +662,7 @@ struct Sel {
       over = newobj(8, 8);
       mf.objs[over].incoming = true;
       mf.objs[over].off = (int32_t)((tk.stack + 7) & ~7u);
+      if (rg->shadow) mf.vaint = tk.ni, mf.objs[over].off = 8 * tk.ni;
     }
     if (hidden) mf.params.emplace_back(sret = newv(L), rg->sret);
     std::vector<MIns> entry;

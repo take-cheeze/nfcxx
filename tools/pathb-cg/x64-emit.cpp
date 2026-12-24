@@ -114,7 +114,7 @@ struct X64Emit : Emit {
   }
 
   // (the saved registers are next to the frame's base, where pushes put them; pops are shorter from two on)
-  bool pops() const { return !leaf && !f.dynamic && saves.size() > 1; }
+  bool pops() const { return !leaf && !win && !f.dynamic && saves.size() > 1; }
   int guards = 0;
   int32_t guard = 0;   // where the guard word is
   void epilogue(bool state) {
@@ -132,6 +132,7 @@ struct X64Emit : Emit {
       if (cfi) t("\t.cfi_def_cfa %rsp, 8\n");
       return;
     }
+    for (auto &s : fsaves) t("\tmovaps "), n(s.second), t(leaf ? "(%rsp), " : "(%rbp), "), r(s.first + 1, 16), nl();
     for (auto &s : saves) {
       t("\tmovq ");
       n(s.second);
@@ -148,7 +149,7 @@ struct X64Emit : Emit {
     if (cfi) t("\t.cfi_def_cfa %rsp, 8\n");
   }
   void restore(bool state) {
-    if (m.opt.unwind && !leaf && state) t("\t.cfi_restore_state\n");
+    if (cfi && state) t("\t.cfi_restore_state\n");
   }
 
   void ins(const MIns &i, bool last) {
@@ -199,9 +200,9 @@ struct X64Emit : Emit {
           return nl();
         }
         if (a.sym >= 0 && a.thread) {
-          t("\tmovq ");
+          t(win ? "\tmovq .refptr." : "\tmovq ");
           o += m.syms[a.sym];
-          t("@GOTPCREL(%rip), ");
+          t(win ? "(%rip), " : "@GOTPCREL(%rip), ");
           r(i.d, 8);
           nl();
           if (a.disp) addimm(i.d, a.disp, 8);
@@ -384,8 +385,13 @@ struct X64Emit : Emit {
         src(i, i.b, i.sz);
         return nl();
       case MAlloca:
+        if (win) {
+          if (i.hasimm) t("\tmovl $"), n(i.imm), t(", %eax\n");
+          t("\tcallq ___chkstk_ms\n");
+        }
         t("\tsubq ");
-        if (i.hasimm) o += '$', n(i.imm);
+        if (win) t("%rax");
+        else if (i.hasimm) o += '$', n(i.imm);
         else r(i.a, 8);
         t(", %rsp\n");
         if (f.outsize) {
@@ -510,7 +516,7 @@ struct X64Emit : Emit {
         return nl();
       case MCall: {
         const MCallInfo &c = f.calls[i.call];
-        if (c.variadic) {
+        if (c.variadic && !win) {
           t(c.nfp ? "\tmovl $" : "\txorl %eax, %eax\n");
           if (c.nfp) {
             n(c.nfp);
@@ -522,7 +528,7 @@ struct X64Emit : Emit {
         t(c.tail ? "\tjmp " : "\tcallq ");
         if (c.sym >= 0) {
           o += m.syms[c.sym];
-          if (c.plt) t("@plt");
+          if (c.plt && !win) t("@plt");
         } else
           t("*%r11");
         nl();
@@ -623,6 +629,14 @@ struct X64Emit : Emit {
     nl();
   }
 
+  std::vector<std::pair<int, int32_t>> fsaves;   // Windows: as saves, of the SSE registers
+  // Windows: the unwinder has the frame's base in rbp. The stack pointer that the directives speak of is a multiple of 16 below it, up to 240:
+  // what the frame has, or 240, with the saved registers above it (7 and 10: 224 bytes). It may not be below the real one, as the
+  // unwinder wants the frames in their order.
+  int32_t sehbase() const { return std::min(frame, 240) & ~15; }
+  void sehsave(const char *d, int g, int32_t off, int size) {
+    if (seh) t(d), r(g + 1, size), comma(), n(sehbase() + off), nl();
+  }
   void layout() {
     uint32_t low = f.outsize;   // from rsp upwards: the outgoing arguments, the objects, the saved registers
     uint32_t at = 0;
@@ -634,8 +648,13 @@ struct X64Emit : Emit {
     std::vector<int> cs;
     for (int g = 0; g < 16; g++)
       if (f.used & f.mc->saved & bit(g)) cs.push_back(g);
+    std::vector<int> fs;   // (Windows)
+    for (int g = XMM0; g < XMM0 + 16; g++)
+      if (f.used & f.mc->saved & bit(g)) fs.push_back(g);
     if (!leaf) {
       for (int g : cs) saves.emplace_back(g, -(int32_t)(at += 8));
+      if (!fs.empty()) at = (at + 15) & ~15u;
+      for (int g : fs) fsaves.emplace_back(g, -(int32_t)(at += 16));
       if (f.guard) {   // below it the objects, the largest first, and then the values: what overflows meets the guard first
         guard = -(int32_t)(at += 8);
         std::stable_sort(ord.begin(), ord.end(), [&](int32_t a, int32_t b) {
@@ -659,6 +678,8 @@ struct X64Emit : Emit {
       }
       at = (at + 7) & ~7u;
       for (int g : cs) saves.emplace_back(g, (int32_t)at), at += 8;
+      if (!fs.empty()) at = (at + 15) & ~15u;
+      for (int g : fs) fsaves.emplace_back(g, (int32_t)at), at += 16;
       frame = at ? (int32_t)(((at + 7) & ~15u) + 8) : 0;
     }
   }
@@ -667,13 +688,28 @@ struct X64Emit : Emit {
     layout();
     begin(".balign 16\n");
     t("\tendbr64\n");
+    if (win && f.f->variadic && !leaf) {   // (to where the others are)
+      static const int8_t Int[4] = {RCX, RDX, R8, R9};
+      for (int k = f.vaint; k < 4; k++) t("\tmovq "), r(Int[k] + 1, 8), comma(), n(8 + 8 * k), t("(%rsp)\n");
+    }
     if (!leaf) {
       t("\tpushq %rbp\n");
+      if (seh) t("\t.seh_pushreg %rbp\n");
       if (cfi) t("\t.cfi_def_cfa_offset 16\n\t.cfi_offset %rbp, -16\n");
       t("\tmovq %rsp, %rbp\n");
       if (cfi) t("\t.cfi_def_cfa_register %rbp\n");
+      if (seh) {
+        if (int32_t k = sehbase()) t("\t.seh_stackalloc "), n(k), nl();
+        t("\t.seh_setframe %rbp, "), n(sehbase()), nl();
+      }
     }
     auto down = [&](int32_t by) {
+      if (win && by >= 4096) {   // (its pages have to be touched in their order)
+        for (const Param &p : f.f->params)
+          if (p.env) throw Refuse{"an environment and a large frame"};
+        t("\tmovl $"), n(by), t(", %eax\n\tcallq ___chkstk_ms\n\tsubq %rax, %rsp\n");
+        return;
+      }
       if (by) t("\tsubq $"), n(by), t(", %rsp\n");
     };
     if (leaf) down(frame);
@@ -693,8 +729,14 @@ struct X64Emit : Emit {
         n(s.second - 16);
         nl();
       }
+      sehsave("\t.seh_savereg ", s.first, s.second, 8);
     }
     if (!leaf) down(frame - 8 * (int32_t)saves.size());
+    for (auto &s : fsaves) {
+      t("\tmovaps "), r(s.first + 1, 16), comma(), n(s.second), t(leaf ? "(%rsp)\n" : "(%rbp)\n");
+      sehsave("\t.seh_savexmm ", s.first, s.second, 16);
+    }
+    if (seh) t("\t.seh_endprologue\n");
     if (f.guard) t("\tmovq %fs:40, %r11\n\tmovq %r11, "), n(guard), t("(%rbp)\n");
     if (f.vaobj >= 0) {   // (%al: whether there are any in the SSE registers)
       static const int8_t Int[6] = {RDI, RSI, RDX, RCX, R8, R9};
@@ -817,10 +859,11 @@ void emit_ref(const std::string &s, std::string &out) {
          ", @object\n\t.size " + d + ", 8\n" + d + ":\n\t.quad " + s + "\n\t.text\n";
 }
 
-void emit_pool(const Pool &pool, std::string &out, bool apple) {
+void emit_pool(const Pool &pool, std::string &out, const Options &opt) {
+  const bool apple = opt.apple;
   if (pool.v.empty()) return;
   out += "/* floating point constants */\n";
-  if (!apple) out += ".section .rodata\n";
+  if (!apple) out += opt.win ? ".section .rdata,\"dr\"\n" : ".section .rodata\n";
   for (int size : {16, 8, 4}) {
     bool any = false;
     for (size_t i = 0; i < pool.v.size(); i++) {

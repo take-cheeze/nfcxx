@@ -11,12 +11,12 @@ struct Emit {
   MFn &f;
   std::string &o;
   std::vector<std::string> &refs;
-  bool apple;                // Mach-O
+  bool apple, win;           // Mach-O, PE
   int label;                 // the number of the first block's label
   bool leaf;                 // it has no frame pointer
   int32_t frame = 0;         // what is subtracted from rsp
   std::vector<std::pair<int, int32_t>> saves;   // callee-saved registers and their places
-  Emit(const Module &mod, MFn &fn, std::string &s, std::vector<std::string> &rf, int l) : m(mod), f(fn), o(s), refs(rf), apple(mod.opt.apple), label(l), leaf(fn.f->leaf) {}
+  Emit(const Module &mod, MFn &fn, std::string &s, std::vector<std::string> &rf, int l) : m(mod), f(fn), o(s), refs(rf), apple(mod.opt.apple), win(mod.opt.win), label(l), leaf(fn.f->leaf) {}
 
   void t(const char *s) { o += s; }
   void n(int64_t v) {
@@ -102,7 +102,7 @@ struct Emit {
     nl();
   }
   void ref(const std::string &s) {
-    if (apple) return;   // (its assembler makes the pointer)
+    if (apple || win) return;   // (its assembler makes the pointer, or the function has one of its own)
     if (std::find(refs.begin(), refs.end(), s) == refs.end()) refs.push_back(s);
   }
   void tables() {
@@ -120,6 +120,7 @@ struct Emit {
     auto acts = [&](const Pad &p) { return p.act.size() + (p.specs.empty() && !fn.ehspec.empty() ? 1 : 0); };
     // (Mach-O: with a name that is not local before it, as clang's, or the assembler takes the functions' addresses of it for others)
     if (apple) t("\t.section __TEXT,__gcc_except_tab\n\t.p2align 2\nGCC_except_tablex"), n(label), t(":\n");
+    else if (win) t("\t.seh_handler __gxx_personality_seh0, @unwind, @except\n\t.seh_handlerdata\n\t.p2align 2\n");
     else t("\t.section .gcc_except_table,\"a\",@progbits\n\t.p2align 2\n");
     mark("L");
     t(":\n\t.byte 0xff\n");           // no LPStart: the pads are offsets from the function
@@ -184,6 +185,10 @@ struct Emit {
           t(":\n\t.long "), sym(fn.ehty[i]), t("@GOT-"), mark("Y", (int32_t)i), nl();
           continue;
         }
+        if (win) {
+          t("\t.long "), mark("Y", (int32_t)i), t("-.\n");
+          continue;
+        }
         t("\t.long DW.ref.");
         o += fn.ehty[i];
         t("-.\n");
@@ -203,6 +208,11 @@ struct Emit {
         }
     }
     t("\t.text\n");
+    if (win && types) {
+      for (size_t i = 1; i < fn.ehty.size(); i++)
+        if (!fn.ehty[i].empty()) t("\t.data\n\t.p2align 3\n"), mark("Y", (int32_t)i), t(":\n\t.quad "), o += fn.ehty[i], nl();
+      t("\t.text\n");
+    }
     ref("__gxx_personality_v0");
   }
   void speclabel(int32_t k, int32_t j) {
@@ -226,7 +236,7 @@ struct Emit {
     n(label + b);
   }
   // The function's section and label, and whether it has exception tables.
-  bool cfi = false;
+  bool cfi = false, seh = false;   // (the forms of the unwind tables)
   void begin(const char *align) {
     const Fn &fn = *f.f;
     if (!fn.sec.empty()) {
@@ -240,16 +250,19 @@ struct Emit {
     if (fn.exported) t(".globl "), sym(fn.name), nl();
     sym(fn.name);
     t(":\n");
-    cfi = m.opt.unwind && !leaf;
+    cfi = m.opt.unwind && !leaf && !win;
+    seh = m.opt.unwind && !leaf && win;
+    if (seh) t("\t.seh_proc "), o += fn.name, nl();
     if (cfi) t("\t.cfi_startproc\n");
     if (fn.ehtab && !leaf) {
-      if (!cfi) throw Refuse{"exception tables without unwind tables"};
+      if (!cfi && !seh) throw Refuse{"exception tables without unwind tables"};
       eh = fn.ehnoexc || !fn.ehspec.empty();
       for (const MBlk &b : f.blk) eh = eh || b.eh >= 0;
       for (const MCallInfo &c : f.calls) eh = eh || c.eh == EhTerm;
     }
     if (eh) {
       mark("s");
+      if (win) return t(":\n");
       // (Mach-O: the table's address in full, as clang's, which the linker's compact form of the unwind tables needs)
       t(apple ? ":\n\t.cfi_personality 0x9b, ___gxx_personality_v0\n\t.cfi_lsda 16, " : ":\n\t.cfi_personality 0x9b, DW.ref.__gxx_personality_v0\n\t.cfi_lsda 0x1b, ");
       mark("L");
@@ -294,6 +307,14 @@ struct Emit {
   void finish() {
     const Fn &fn = *f.f;
     if (cfi) t("\t.cfi_endproc\n");
+    if (win) {   // (all of it in the function's section, which may be one that the linker drops)
+      if (seh) t("\tnop\n");   // (a call at the end returns to within the function)
+      o += jumptables;
+      if (eh) tables();
+      if (seh) t("\t.seh_endproc\n");
+      t("/* end function "), o += fn.name, t(" */\n\n");
+      return;
+    }
     if (!apple) {
       t(".type "), o += fn.name, t(", @function\n");
       t(".size "), o += fn.name, t(", .-"), o += fn.name, nl();

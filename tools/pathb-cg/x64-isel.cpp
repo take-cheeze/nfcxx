@@ -10,8 +10,11 @@ inline bool near(int64_t v) { return v > -(1 << 24) && v < (1 << 24); }
 
 constexpr Sel::Regs Sysv{RAX, XMM0, RDI, RAX, {RAX, RDX}, {RDI, RSI}, bit(RDI) | bit(RSI) | bit(RCX), true, 176};
 
+constexpr Sel::Regs Win{RAX, XMM0, RCX, RAX, {RAX, RDX}, {RDI, RSI}, bit(RDI) | bit(RSI) | bit(RCX), true, 0, false, 32};
+
 struct X64Sel : Sel {
-  X64Sel(Module &mod, Fn &fn, Pool &p) : Sel(mod, fn, p, &Mx64) { rg = &Sysv; }
+  bool win;
+  X64Sel(Module &mod, Fn &fn, Pool &p) : Sel(mod, fn, p, mod.opt.win ? &Mw64 : &Mx64), win(mod.opt.win) { rg = win ? &Win : &Sysv; }
 
   // ---- addresses
 
@@ -401,8 +404,34 @@ struct X64Sel : Sel {
 
   // System V: up to 6 and 8 registers; an aggregate has each of its eightbytes in one, or all of it is on the stack.
   static constexpr int8_t intargs[6] = {RDI, RSI, RDX, RCX, R8, R9};
-  bool inmem(const Type &t) const override { return t.inmem; }
+  // Windows: four arguments in registers, of the one or the other kind by their place. An aggregate is one of them when it has the
+  // size of a number, else a copy of the caller's whose address is passed; a 128-bit integer comes back in xmm0, as gcc has it.
+  static bool number(const Type &t) { return !t.dark && (t.size == 1 || t.size == 2 || t.size == 4 || t.size == 8); }
+  static bool i128(const Type &t) { return t.name == "__nfcxx_i128"; }
+  bool inmem(const Type &t) const override { return win ? !number(t) && !i128(t) : t.inmem; }
+  std::vector<Place> winplaces(const ArgTypes &args, bool hidden, Taken *tk) {
+    static constexpr int8_t Int[4] = {RCX, RDX, R8, R9};
+    int n = hidden ? 1 : 0;
+    std::vector<Place> out;
+    for (auto &a : args) {
+      Place p;
+      bool fp = a.second < 0 && isfp(a.first);
+      p.ptr = a.second >= 0 && !number(m.types[a.second]);
+      uint32_t size = a.second >= 0 && !p.ptr ? m.types[a.second].size : 8;
+      if (n >= 4) p.off = 8 * n;
+      else if (fp) {
+        p.add(XMM0 + n, a.first, 0, 8);
+        if (named != INT32_MAX && a.first == D) p.add(Int[n], L, 0, 8);
+      } else
+        p.add(Int[n], a.second < 0 ? a.first : (uint8_t)L, 0, size);
+      n++;
+      out.push_back(p);
+    }
+    *tk = {n, 0, 8 * (uint32_t)std::max(n, 4)};
+    return out;
+  }
   std::vector<Place> places(const ArgTypes &args, bool hidden, Taken *tk) override {
+    if (win) return winplaces(args, hidden, tk);
     int ni = hidden ? 1 : 0, ns = 0;
     uint32_t off = 0;
     std::vector<Place> out;
@@ -435,6 +464,11 @@ struct X64Sel : Sel {
   }
   Place result(const Type &t) override {
     Place p;
+    if (win) {
+      if (i128(t)) p.add(XMM0, X, 0, 16);
+      else p.add(RAX, L, 0, t.size);
+      return p;
+    }
     int ni = 0, ns = 0;
     for (uint32_t k = 0; k < (t.size > 8 ? 2 : 1); k++) p.add(isfp(t.cls[k]) ? XMM0 + ns++ : ni++ ? RDX : RAX, t.cls[k], 8 * k, std::min(t.size - 8 * k, 8u));
     return p;
@@ -465,6 +499,17 @@ struct X64Sel : Sel {
         Mem a = address(i.a);
         std::vector<MIns> made;
         made.swap(pend);
+        if (win) {   // (one address: its arguments that came in registers are below the others)
+          MIns st = make(MStore, L), la = make(MLea, L, st.a = newv(L));
+          st.size = 8;
+          st.mem = a;
+          la.mem.on = true;
+          la.mem.slot = over;
+          push(st);
+          push(la);
+          pend.swap(made);
+          return flush();
+        }
         auto put = [&](uint8_t size, int32_t at) {
           MIns st = make(MStore, size == 8 ? L : W);
           st.size = size;
