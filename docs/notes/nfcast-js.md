@@ -21,8 +21,8 @@ nfcast::js::Result r = S.exec("[1, 2, 3].map(x => add(x, 10)).join()", "main.js"
 ```
 
 **Not a QuickJS replacement yet**: see "What is missing" and "The way to mruby-mvjs" below. On test262 (revision
-`2d7b22ad5277`, each file in sloppy and strict mode) it passes 44,175 of 54,110 files (81.6%, with naraku's tables built in), where the quickjs-ng that
-rpg-maker-clone pins passes 83.2%; `tests/nfcast-js/test262.py` measures it.
+`2d7b22ad5277`, each file in sloppy and strict mode) it passes 45,252 of 54,110 files (83.6%, with naraku's tables built in), where the quickjs-ng that
+rpg-maker-clone pins passes 45,013 (83.2%); `tests/nfcast-js/test262.py` measures it.
 
 ## Layout
 
@@ -190,9 +190,12 @@ general path behind it (`tests/nfcast-js/cases/fast_paths.js` runs the programs 
   array's hole or just past its end is made in place while no prototype has an indexed property (`PLAIN_PROTOS`).
 - `SHAPE`: objects and arrays carry a number for the list of their keys; adding a key leads to the same next number for all
   of them. It is 0 (nothing known) for functions, after a key is deleted, and past 128 properties. The numbers never
-  describe attributes or values, which are read from the property each time.
+  describe attributes or values, which are read from the property each time. A literal's property whose step is known is
+  added without a look for a key of that name.
 - `LOOK_CACHE`: where a name is for a receiver's shape and prototype: in the receiver, in an object of its prototype chain,
-  or nowhere, in 512 entries. A receiver without a shape has its own keys looked at first. Every object an entry looked
+  or nowhere. Its entries, like those of the shapes' table, have four places each, and the table is doubled (512 to 8,192)
+  when a program uses more than fits: which entries fall together depends on where objects are in memory, and with one
+  place each a program took up to twice as long in some runs. A receiver without a shape has its own keys looked at first. Every object an entry looked
   through is marked (`in_chain`); adding or removing a key of a marked object, setting its prototype (`set_proto_of`: use it
   for any object that is not new) and a collection empty the cache. A store that finds the name nowhere, or as a writable
   data property of a prototype, adds the property without asking the chain again. Objects of more than 8 properties are
@@ -207,11 +210,22 @@ general path behind it (`tests/nfcast-js/cases/fast_paths.js` runs the programs 
   (`\d+`, `[^>]*`, `.*?`) is one instruction that scans ahead and gives characters back by position, not at all when what
   follows can never match one of them.
 
-On 18 micro-benchmarks (calls, loops, properties, arrays, strings, JSON, regular expressions, typed arrays, `eval`) it is
-level with the quickjs-ng that rpg-maker-clone pins as a geometric mean, and 1.13 times slower leaving out the repeated
-`eval`, which the cache makes about nine times faster than QuickJS's: ahead on JSON, Map and Set and class methods, level
-on float math, exceptions and typed arrays, 1.1 times behind on calls and regular expressions, 1.3 on properties, array
-loops and allocation, 1.7 to 2.1 on arithmetic loops, array callbacks, closures, string building and generators.
+- `CELLS`: a freed block of up to 512 bytes (256 on a 32-bit target) goes on a list for its size and is given out again:
+  objects, blocks of properties, array elements, upvalues. A collection first returns to the C library what the lists still
+  hold, which is what the program did not need since the last one. The lists belong to the thread, not to the State; build
+  with an empty `NFCAST_JS_THREAD_LOCAL` for a target that has no `thread_local`. Under AddressSanitizer every block is
+  allocated by itself. A plain object's first properties are in the object's own block, with room for what its literal has
+  (the operand of `OP_NEW_OBJECT`) or for what the last object of the same constructor ended with.
+- `LOCAL_SP`: the hot instructions keep the stack pointer in a register. `Compiler::fuse` also makes one instruction of `a[i]` on two locals, of the prelude's `i in a` tests
+  and of an assignment to a property whose value is not used.
+- `SORT_PLAIN`: `sort` with no comparator over strings and numbers, or with `(a, b) => a - b` over numbers, is one
+  native stable sort: no program can tell.
+- The lexer's tokens refer to the source, and syntax nodes are allocated in chunks: a 435 KB script loads in 20 ms.
+
+On 18 micro-benchmarks (calls, loops, properties, arrays, strings, JSON, regular expressions, typed arrays, `eval`) it
+takes about 0.75 of the time of the quickjs-ng that rpg-maker-clone pins, as a geometric mean: a tenth on repeated
+`eval`, a quarter on Map and Set, 0.5 to 0.8 on calls, methods, allocation and JSON, level on loops, arrays, closures,
+strings and generators, 1.1 to 1.3 on properties of one object, typed arrays, exceptions and regular expressions.
 Start-up (compiling the built-ins written in JavaScript) costs about 15 ms.
 Not there: inline caches keyed on an object's shape (objects have no shapes), and a collection inside a nested run.
 
@@ -329,8 +343,7 @@ the evaluator's: the article's JZ gave `Math.ceil(5 / 2)` as 2 at `-O3`, and onl
 
 Each of these is a `SyntaxError` naming it, or an absent global, not a silent difference:
 
-- In modules: import attributes are read and ignored (no JSON, text or bytes modules), and there is no `import source`
-  declaration; `import.source(x)` rejects (a JavaScript module has no source object).
+- In modules: there is no `import source` declaration; `import.source(x)` rejects (a JavaScript module has no source object).
 - Temporal, Intl, `Atomics.waitAsync`.
 - Without naraku's tables (below): Unicode property escapes (`\p{...}`), the properties of strings of the `v` flag and
   `String.prototype.normalize`. `Bidi_Mirrored` and `Changes_When_NFKC_Casefolded` are never there.
@@ -340,16 +353,8 @@ Each of these is a `SyntaxError` naming it, or an absent global, not a silent di
 
 And these differ from the specification on purpose or for now:
 
-- `Function.prototype.toString` gives the source text of a function, except one written inside a template literal's
-  substitution, which reads as native code.
-- `using` in a `switch` case is rejected, and an `await using` block always awaits once when it is left.
-- A direct `eval` sees and changes the caller's variables, but a `var` or function it declares anew inside a function
-  stays local to the evaluated code (in global code it becomes a global, as specified).
-- An arrow function closes over the value `this` has when it is made: one made before `super()` returns does not see the
-  object, and `super()` cannot be called from an arrow.
-- Array species (`Symbol.species`) is not consulted by `flat` and `flatMap`. An array holds at most 2^26 elements (an index
+- An array holds at most 2^26 elements (an index
   or length past that is a RangeError; there are no sparse arrays) and a string 2^28 units.
-- An `arguments` object is not mapped to the parameters: in sloppy code a write to one does not show in the other.
 - Without naraku's tables `toUpperCase` / `toLowerCase` and case-insensitive matching cover ASCII, Latin-1, Latin
   Extended-A, basic Greek and Cyrillic and the fullwidth forms only. `localeCompare` compares code units.
 - `JSON.stringify` with a replacer writes integer-like keys first, whatever order the replacer array gives.
@@ -389,7 +394,7 @@ and direct `eval` over the caller's scope (damage formulas read locals such as `
 1. rpg-maker-clone builds `mruby-mvjs` against nfcast-js behind a switch (`RPGMAKER_MVJS_ENGINE=nfcast`) and its gem
    tests pass there; a game's core scripts compared frame by frame with the QuickJS build have not been run yet.
 
-For test262 what remains is a long tail (other realms, agents, ShadowRealm, immutable buffers, typed-array corners); the 14% of the suite that is Temporal and Intl is out of
+For test262 what remains is a long tail (other realms, agents, ShadowRealm, typed-array corners); the 14% of the suite that is Temporal and Intl is out of
 scope (QuickJS does not pass it either).
 
 ## Tests

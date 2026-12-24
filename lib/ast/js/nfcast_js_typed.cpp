@@ -67,6 +67,11 @@ std::size_t ta_length(Object* o) {
   return (t->buf->bytes.size() - t->offset) / kKinds[t->kind].size;
 }
 
+bool ta_can_freeze(Object* o) {
+  TypedArrayObj* t = static_cast<TypedArrayObj*>(o);
+  return t->buf->immutable || (t->length >= 0 && t->buf->max_length < 0 && ta_length(o) == 0);
+}
+
 static double load(const std::uint8_t* p, int kind) {
   switch (kind) {
     case K_I8: return static_cast<std::int8_t>(*p);
@@ -174,12 +179,12 @@ bool ta_put_index(StateImpl& I, Object* o, std::uint32_t i, Value v) {
     Value big;
     if (!I.to_bigint(v, big)) return false;
     std::uint64_t bits = I.bigint_to_u64(big);
-    if (i < ta_length(o)) memcpy(t->buf->bytes.data() + t->offset + static_cast<std::size_t>(i) * 8, &bits, 8);
+    if (i < ta_length(o) && !t->buf->immutable) memcpy(t->buf->bytes.data() + t->offset + static_cast<std::size_t>(i) * 8, &bits, 8);
     return true;
   }
   double d;
   if (!I.to_number(v, d)) return false;  // the conversion comes first: it may detach or shrink the buffer
-  if (i < ta_length(o)) store(t->buf->bytes.data() + t->offset + static_cast<std::size_t>(i) * kKinds[t->kind].size, t->kind, d);
+  if (i < ta_length(o) && !t->buf->immutable) store(t->buf->bytes.data() + t->offset + static_cast<std::size_t>(i) * kKinds[t->kind].size, t->kind, d);
   return true;
 }
 
@@ -238,6 +243,8 @@ FN(buffer_ctor) {
     }
   }
   Object* proto = proto_for(I, a, shared ? I.sharedbuffer_proto : I.arraybuffer_proto);
+  TRY(proto);
+  if (max > 1099511627776.0) return S.error("RangeError", "Array buffer allocation failed");
   ArrayBufferObj* b = new_buffer(I, proto, len);
   TRY(b);
   b->max_length = max;
@@ -261,7 +268,8 @@ FN(buffer_get) {
     case 0: return NRes::ret(Value::number(static_cast<double>(b->bytes.size())));
     case 1: return NRes::ret(Value::number(b->detached ? 0 : b->max_length >= 0 ? b->max_length : static_cast<double>(b->bytes.size())));
     case 2: return NRes::ret(Value::boolean(b->max_length >= 0));
-    default: return NRes::ret(Value::boolean(b->detached));
+    case 3: return NRes::ret(Value::boolean(b->detached));
+    default: return NRes::ret(Value::boolean(b->immutable));
   }
 }
 
@@ -298,6 +306,7 @@ FN(buffer_slice) {
   ArrayBufferObj* r = static_cast<ArrayBufferObj*>(as_obj(made));
   if (r->detached) return S.error("TypeError", "The species constructor returned a detached ArrayBuffer");
   if (r == b) return S.error("TypeError", "The species constructor returned the same ArrayBuffer");
+  if (r->immutable) return S.error("TypeError", "The species constructor returned an immutable ArrayBuffer");
   if (static_cast<double>(r->bytes.size()) < n) return S.error("TypeError", "The species constructor returned a too small ArrayBuffer");
   if (b->detached) return S.error("TypeError", "The ArrayBuffer was detached");
   std::size_t have = b->bytes.size(), f = static_cast<std::size_t>(from);
@@ -326,6 +335,7 @@ FN(buffer_transfer) {
   TRY(b);
   double len = static_cast<double>(b->bytes.size());
   if (!a[0].is_undefined()) TRY(to_index(I, a[0], len, "array buffer length"));
+  if (b->immutable) return S.error("TypeError", "Cannot transfer an immutable ArrayBuffer");
   if (b->detached) return S.error("TypeError", "Cannot transfer a detached ArrayBuffer");
   ArrayBufferObj* r = new_buffer(I, I.arraybuffer_proto, 0);
   TRY(r);
@@ -334,6 +344,27 @@ FN(buffer_transfer) {
   if (which(data) == 0 && b->max_length >= 0) r->max_length = b->max_length;
   if (r->max_length >= 0 && len > r->max_length) return S.error("RangeError", "Invalid array buffer length");
   b->detached = true;
+  r->immutable = which(data) == 2;
+  return NRes::ret(ov(r));
+}
+
+FN(buffer_slice_immutable) {
+  StateImpl& I = *S.I;
+  ArrayBufferObj* b = buffer_this(I, a, "sliceToImmutable");
+  TRY(b);
+  if (b->detached) return S.error("TypeError", "Cannot slice a detached ArrayBuffer");
+  double len = static_cast<double>(b->bytes.size()), from = 0, to = len;
+  if (!a[0].is_undefined()) TRY(I.to_integer(a[0], from));
+  if (!a[1].is_undefined()) TRY(I.to_integer(a[1], to));
+  from = from < 0 ? std::max(len + from, 0.0) : std::min(from, len);
+  to = to < 0 ? std::max(len + to, 0.0) : std::min(to, len);
+  double n = std::max(to - from, 0.0);
+  if (b->detached) return S.error("TypeError", "The ArrayBuffer was detached");
+  if (static_cast<double>(b->bytes.size()) < to) return S.error("RangeError", "The ArrayBuffer was shrunk below the end of the slice");
+  ArrayBufferObj* r = new_buffer(I, I.arraybuffer_proto, n);
+  TRY(r);
+  if (n > 0) memcpy(r->bytes.data(), b->bytes.data() + static_cast<std::size_t>(from), static_cast<std::size_t>(n));
+  r->immutable = true;
   return NRes::ret(ov(r));
 }
 
@@ -348,11 +379,12 @@ FN(typed_ctor) {
   int kind = which(data);
   int es = kKinds[kind].size;
   if (!a.is_construct()) return S.error("TypeError", std::string("Constructor ") + kKinds[kind].name + " requires 'new'");
-  Object* proto = proto_for(I, a, I.typed_protos[kind]);
   Value src = a[0];
+  double len = 0;
+  if (src.t != T_OBJ) TRY(to_index(I, src, len, "typed array length"));
+  Object* proto = proto_for(I, a, I.typed_protos[kind]);
+  TRY(proto);
   if (src.t != T_OBJ) {
-    double len;
-    TRY(to_index(I, src, len, "typed array length"));
     ArrayBufferObj* b = new_buffer(I, I.arraybuffer_proto, len * es);
     TRY(b);
     return NRes::ret(ov(new_typed(I, kind, proto, b, 0, static_cast<std::ptrdiff_t>(len))));
@@ -453,13 +485,15 @@ FN(typed_validate) {
 // The prelude's taInfo(x): [is a typed array, its default constructor, whether it tracks its buffer's length].
 FN(typed_info) {
   StateImpl& I = *S.I;
-  Array* r = I.new_array(4);
+  Array* r = I.new_array(6);
   r->elems[0] = Value::boolean(is_typed(a[0]));
   if (is_typed(a[0])) {
     TypedArrayObj* t = static_cast<TypedArrayObj*>(as_obj(a[0]));
     r->elems[1] = I.get_data(I.global, I.intern_ascii(kKinds[t->kind].name));
     r->elems[2] = Value::boolean(t->length < 0);
     r->elems[3] = Value::boolean(t->kind >= K_I64);
+    r->elems[4] = Value::boolean(t->buf->immutable);
+    r->elems[5] = Value::number(static_cast<double>(t->offset));
   }
   return NRes::ret(ov(r));
 }
@@ -490,6 +524,7 @@ FN(dataview_ctor) {
     if (offset + length > static_cast<double>(b->bytes.size())) return S.error("RangeError", "Invalid DataView length");
   }
   Object* proto = proto_for(I, a, I.dataview_proto);
+  TRY(proto);
   if (b->detached) return S.error("TypeError", "Cannot construct a DataView on a detached ArrayBuffer");
   if (offset > static_cast<double>(b->bytes.size()) || (length >= 0 && offset + length > static_cast<double>(b->bytes.size()))) return S.error("RangeError", "Invalid DataView length");
   DataViewObj* v = new DataViewObj;
@@ -522,7 +557,8 @@ FN(dataview_get) {
   DataViewObj* v = view_this(I, a);
   TRY(v);
   if (which(data) == 0) return NRes::ret(ov(v->buf));
-  std::size_t len;
+  std::size_t len, have = v->buf->bytes.size();
+  if (v->buf->detached || v->offset > have || (v->length >= 0 && v->offset + static_cast<std::size_t>(v->length) > have)) return NRes::ret(Value::number(0));
   TRY(view_length(I, v, len));
   return NRes::ret(Value::number(static_cast<double>(which(data) == 1 ? len : v->offset)));
 }
@@ -534,6 +570,7 @@ FN(dataview_access) {
   TRY(v);
   int kind = which(data) & 15, es = kKinds[kind].size;
   bool set = which(data) & 16;
+  if (set && v->buf->immutable) return S.error("TypeError", "The buffer of the DataView is immutable");
   double at, value = 0;
   TRY(to_index(I, a[0], at, "offset"));
   Value big;
@@ -587,11 +624,13 @@ void init_lib_typed(StateImpl& I) {
   Function* buffer = def_ctor(I, "ArrayBuffer", buffer_ctor, 1, I.arraybuffer_proto);
   def(buffer, "isView", buffer_isView, 1);
   species(buffer);
-  const char* bget[] = {"byteLength", "maxByteLength", "resizable", "detached"};
-  for (int i = 0; i < 4; i++) getter(I.arraybuffer_proto, I.intern_ascii(bget[i]), bget[i], buffer_get, num(i));
+  const char* bget[] = {"byteLength", "maxByteLength", "resizable", "detached", "immutable"};
+  for (int i = 0; i < 5; i++) getter(I.arraybuffer_proto, I.intern_ascii(bget[i]), bget[i], buffer_get, num(i));
   def(I.arraybuffer_proto, "slice", buffer_slice, 2);
   def(I.arraybuffer_proto, "resize", buffer_resize, 1);
   def(I.arraybuffer_proto, "transfer", buffer_transfer, 0, num(0));
+  def(I.arraybuffer_proto, "transferToImmutable", buffer_transfer, 0, num(2));
+  def(I.arraybuffer_proto, "sliceToImmutable", buffer_slice_immutable, 2);
   def(I.arraybuffer_proto, "transferToFixedLength", buffer_transfer, 0, num(1));
   I.add_prop(I.arraybuffer_proto, I.sym_toStringTag, sv(I.intern_ascii("ArrayBuffer")), P_CONFIG);
 

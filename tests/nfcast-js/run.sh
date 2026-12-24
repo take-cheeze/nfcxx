@@ -23,6 +23,8 @@ read -ra extra <<< "${NFCAST_JS_FLAGS:-}"; flags+=("${extra[@]}")
 naraku=3rd/naraku/src/encoding/charset/generated/char_prop_range_unicode.h
 [ -f "$naraku" ] && [ "${NFCAST_JS_NARAKU:-1}" = 1 ] && flags+=(-DNFCAST_JS_NARAKU -I 3rd/naraku)
 [ "${NFCAST_JS_SANITIZE:-0}" = 1 ] && flags+=(-O1 -fsanitize=address,undefined -fno-omit-frame-pointer)
+table_opt=-O1  # with the sanitizers GCC takes minutes to optimize a large lowered function
+[ "${NFCAST_JS_SANITIZE:-0}" = 1 ] && table_opt=-O0
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 objs=()
 # A background job that fails leaves $tmp/failed (not `wait PID`: process ids come round again on a busy machine).
@@ -48,7 +50,7 @@ if [ "${NFCAST_JS_AOT:-0}" = 1 ]; then  # one table for the built-ins and one fo
     t=t${#names[@]}; names+=("$t"); tables+=("$tmp/aot/$t.o")
     while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.05; done
     ( { if [ -n "$js" ]; then "$tmp/gen" --all --name "$t" "$js"; else "$tmp/gen" --all --prelude --name "$t"; fi; } > "$tmp/aot/$t.cpp" &&
-      "$CXX" "${flags[@]}" -g0 -O1 -c "$tmp/aot/$t.cpp" -o "$tmp/aot/$t.o") > "$tmp/aot/$t.log" 2>&1 || touch "$tmp/failed" &
+      "$CXX" "${flags[@]}" -g0 "$table_opt" -c "$tmp/aot/$t.cpp" -o "$tmp/aot/$t.o") > "$tmp/aot/$t.log" 2>&1 || touch "$tmp/failed" &
   done
   wait; [ -e "$tmp/failed" ] && fail=1
   { echo '#include "nfcast_js_aot.hpp"'; for t in "${names[@]}"; do echo "extern const nfcast::js::AotTable $t;"; done

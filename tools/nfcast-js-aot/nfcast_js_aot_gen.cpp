@@ -194,6 +194,12 @@ struct Lower {
           case OP_INIT_LOCAL: case OP_INIT_SLOT: l[code[i].a] = false; break;
           case OP_SET_LOCAL: l[code[i].a] = tdz[code[i].a]; break;  // it looks whether the binding is initialized
           case OP_GET_LOCAL: case OP_INC_LOCAL: case OP_ITER_CLOSE: l[code[i].a] = true; break;
+          case OP_INIT_THIS:
+            if (!code[i].b) l[code[i].a] = true;
+            break;
+          case OP_RETURN: case OP_RETURN_UNDEF:  // DERIVED_THIS: the caller takes `this` from its variable
+            if (p->this_slot >= 0) l[p->this_slot] = true;
+            break;
           default: break;
         }
         if (l != live[i]) {
@@ -276,6 +282,11 @@ struct Lower {
     for (int i = 0; i < static_cast<int>(st.size()); i++)
       if (st[i].dirty && kept(i, st, at)) r += fmt("B[%d] = ", i) + boxed(use(i, st[i]), st[i]) + "; ";
     return r;
+  }
+  // A return from a derived class's constructor: see StateImpl::construct_result.
+  std::string store_this() {
+    int i = p->this_slot;
+    return i >= 0 && !in_memory[i] && s[i].k != DEAD && s[i].dirty ? fmt("B[%d] = ", i) + boxed(use(i, s[i]), s[i]) + "; " : std::string();
   }
   // Leaves to the evaluator at this instruction, of which nothing has been done.
   std::string bail() {
@@ -859,9 +870,9 @@ struct Lower {
         break;
       }
       case OP_RETURN:
-        out("I.aot_ret = " + box(top()) + "; return A_RETURN;");
+        out(store_this() + "I.aot_ret = " + box(top()) + "; return A_RETURN;");
         return true;
-      case OP_RETURN_UNDEF: out("I.aot_ret = Value(); return A_RETURN;"); return true;
+      case OP_RETURN_UNDEF: out(store_this() + "I.aot_ret = Value(); return A_RETURN;"); return true;
 
       case OP_NEW_OBJECT: push(val(), fmt("aot_new_object(I, %d)", static_cast<int>(i.a))); break;
       case OP_NEW_ARRAY: {
@@ -883,8 +894,8 @@ struct Lower {
         break;
       case OP_CLOSURE: push(val(), fmt("ov(I.make_closure(f, %d))", static_cast<int>(i.a))); break;
       case OP_FOR_OF_NEXT:  // a built-in's iterator; any other is the evaluator's to call
-        out("{ Value t; bool done; if (as_obj(" + use(top()) + ")->cls != C_ITER) " + bail());
-        out("I.iter_step(static_cast<IterObj*>(as_obj(" + use(top()) + ")), t, done);");
+        out("{ Value t; bool done; IterObj* it = static_cast<IterObj*>(as_obj(" + use(top()) + ")); if (it->mode == IT_USER) " + bail());
+        out("if (!I.iter_step(it, t, done)) " + thrown());
         out("if (done) { " + go(i.a, s) + " }");
         push(val(), "t");
         out("}");

@@ -18,7 +18,7 @@ enum ROp : std::uint8_t {
   R_CLASS,    // x: the class
   R_JMP,      // x
   R_SAVE,     // x: the capture slot
-  R_BOL, R_EOL, R_WORDB, R_NWORDB,
+  R_BOL, R_EOL, R_BUF_START, R_BUF_END, R_WORDB, R_NWORDB,
   R_BACKREF,  // x: the group
   R_LOOK,     // x: where the lookaround's program ends; y: 1 negative, 2 behind
   R_MATCH,
@@ -45,6 +45,8 @@ struct RClass {
   std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
   bool negate = false;
   std::uint64_t ascii[2] = {0, 0};  // the class's ASCII characters, negation applied (seal_class)
+  mutable std::uint32_t lo = 1, hi = 0;  // the range or gap the last look-up past ASCII fell in, and its answer
+  mutable bool in = false;
 };
 
 struct Undo {
@@ -120,7 +122,19 @@ void normalize_class(RClass& k) {
 }
 
 // With the i flag a class holds every character equal to one of its own (close_case), so matching looks up C alone.
-bool class_has(const RClass& k, std::uint32_t c) { return c < 128 ? (k.ascii[c >> 6] >> (c & 63)) & 1 : in_ranges(k, c) != k.negate; }
+bool class_find(const RClass& k, std::uint32_t c) {
+  auto it = std::upper_bound(k.ranges.begin(), k.ranges.end(), std::make_pair(c, 0xffffffffu));  // the first range past C
+  std::uint32_t top = it == k.ranges.end() ? 0xffffffffu : it->first - 1;
+  bool hit = it != k.ranges.begin() && c <= it[-1].second;
+  k.lo = it == k.ranges.begin() ? 0 : hit ? it[-1].first : it[-1].second + 1;
+  k.hi = hit ? it[-1].second : top;
+  k.in = hit != k.negate;
+  return k.in;
+}
+inline bool class_has(const RClass& k, std::uint32_t c) {
+  if (c < 128) return (k.ascii[c >> 6] >> (c & 63)) & 1;
+  return c >= k.lo && c <= k.hi ? k.in : class_find(k, c);
+}
 
 void seal_class(RClass& k) {
   for (std::uint32_t c = 0; c < 128; c++)
@@ -737,6 +751,7 @@ struct RCompiler {
       return true;
     }
     if (!char_escape(out, true)) {
+      if (u && c == 'B') return fail("Invalid escape"), false;
       out = read_cp();
     }
     return err.empty();
@@ -811,6 +826,10 @@ struct RCompiler {
     } else if (c == '$') {
       i++;
       emit(R_EOL);
+      quantifiable = false;
+    } else if (c == '\\' && u && (at(i + 1) == 'A' || at(i + 1) == 'z' || at(i + 1) == 'Z')) {  // the buffer's boundaries
+      emit(at(i + 1) == 'A' ? R_BUF_START : R_BUF_END, at(i + 1) == 'Z');
+      i += 2;
       quantifiable = false;
     } else if (c == '(') {
       i++;
@@ -1115,6 +1134,14 @@ struct Matcher {
           ok = pos == n || ((in.fl & F_MULTILINE) && is_line_end(s[pos]));
           pc++;
           break;
+        case R_BUF_START:
+          ok = pos == 0;
+          pc++;
+          break;
+        case R_BUF_END:  // x: a last line terminator may follow
+          ok = pos == n || (in.x && ((pos == n - 1 && is_line_end(s[pos])) || (pos == n - 2 && s[pos] == '\r' && s[pos + 1] == '\n')));
+          pc++;
+          break;
         case R_WORDB:
         case R_NWORDB:
           ok = (word_at(pos - 1, P.unicode && (in.fl & F_ICASE)) != word_at(pos, P.unicode && (in.fl & F_ICASE))) == (in.op == R_WORDB);
@@ -1311,6 +1338,8 @@ static void first_set(RegexProg& p) {
       case R_SAVE:
       case R_BOL:
       case R_EOL:
+      case R_BUF_START:
+      case R_BUF_END:
       case R_WORDB:
       case R_NWORDB:
       case R_LOOP_INIT: todo.push_back(pc + 1); break;
@@ -1558,15 +1587,45 @@ FN(regexp_ctor) {
     if (flags.is_undefined()) TRY(I.get(pattern, I.intern_ascii("flags"), f));
   }
   Object* proto = proto_for(I, a, I.regexp_proto);
+  if (!proto) return NRes::err();
   Str *ps = I.a_empty, *fs = I.a_empty;
   if (!p.is_undefined()) TRY(I.to_str(p, ps));
   if (!f.is_undefined()) TRY(I.to_str(f, fs));
   RegexObj* r = I.new_regex(proto);
+  r->subclass = a.is_construct() && a.new_target.p != as_obj(I.get_data(I.regexp_proto, I.a_constructor));
   int pin = S.pin(ov(r));
   bool ok = regex_init(I, r, ps, fs);
   S.unpin(pin);
   TRY(ok);
   return NRes::ret(ov(r));
+}
+
+static void remember(StateImpl& I, Str* str, const std::vector<int>& caps) {
+  I.rx_last = str;
+  I.rx_input = nullptr;
+  I.rx_last_caps.assign(caps.begin(), caps.end());
+}
+
+// RegExp.$1 to $9 (data 1 to 9), lastMatch 0, input 10, lastParen 11, leftContext 12, rightContext 13; 14: input's setter.
+FN(regexp_legacy) {
+  StateImpl& I = *S.I;
+  int what = static_cast<int>(reinterpret_cast<std::intptr_t>(data));
+  if (a.this_val.t != T_OBJ || a.this_val.p != as_obj(I.get_data(I.global, I.intern_ascii("RegExp")))) return S.error("TypeError", "RegExp's legacy static properties are read from RegExp itself");
+  if (what == 14) {
+    Str* v;
+    TRY(I.to_str(a[0], v));
+    I.rx_input = v;
+    return NRes::ret();
+  }
+  if (what == 10) return NRes::ret(sv(I.rx_input ? I.rx_input : I.rx_last ? I.rx_last : I.a_empty));
+  if (!I.rx_last) return NRes::ret(sv(I.a_empty));
+  const std::vector<int>& c = I.rx_last_caps;
+  int n = static_cast<int>(c.size() / 2), from = 0, to = 0;
+  if (what == 11) what = n > 1 ? n - 1 : 99;
+  if (what == 12) to = c[0];
+  else if (what == 13) from = c[1], to = static_cast<int>(I.rx_last->s.size());
+  else if (what < n && c[what * 2] >= 0 && c[what * 2 + 1] >= 0) from = c[what * 2], to = c[what * 2 + 1];
+  return NRes::ret(sv(I.new_str(I.rx_last->s.substr(from, to - from))));
 }
 
 // RegExpBuiltinExec up to the match: lastIndex is read, and written as the flags say. FOUND: CAPS holds the match.
@@ -1587,6 +1646,7 @@ static bool exec_find(StateImpl& I, Value rx, RegexObj* r, Str* str, std::vector
     if (s[at] >= 0xdc00 && s[at] < 0xe000 && s[at - 1] >= 0xd800 && s[at - 1] < 0xdc00) last--;
   }
   found = last <= static_cast<double>(s.size()) && regex_search(r->prog, s, static_cast<std::size_t>(last), sticky, caps);
+  if (found) remember(I, str, caps);
   if (global || sticky) {
     Prop& li = r->props[0];
     if (!(li.flags & P_WRITABLE)) {
@@ -1697,6 +1757,7 @@ FN(regexp_compile) {
   StateImpl& I = *S.I;
   RegexObj* r = regex_this(I, a.this_val, "RegExp.prototype.compile");
   TRY(r);
+  if (r->subclass) return S.error("TypeError", "RegExp.prototype.compile called on an instance of a subclass");
   Str *ps = I.a_empty, *fs = I.a_empty;
   if (a[0].t == T_OBJ && as_obj(a[0])->cls == C_REGEXP) {
     if (!a[1].is_undefined()) return S.error("TypeError", "Invalid flags supplied to RegExp.prototype.compile");
@@ -1765,6 +1826,7 @@ static bool each_match(StateImpl& I, Value rx, RegexObj* r, Str* str, F each) {
   }
   const std::u16string& s = str->s;
   for (std::size_t at = 0; at <= s.size() && regex_search(r->prog, s, at, r->prog->sticky, caps);) {
+    remember(I, str, caps);
     each(caps);
     at = static_cast<std::size_t>(caps[1]);
     if (caps[0] == caps[1]) at = past(r->prog, s, at);
@@ -1923,7 +1985,19 @@ void init_lib_regex(StateImpl& I) {
   I.sym_match = static_cast<Symbol*>(I.get_data(as_obj(I.get_data(I.global, I.intern_ascii("Symbol"))), I.intern_ascii("match")).p);
   I.regexp_proto = I.new_object();
   Function* ctor = def_ctor(I, "RegExp", regexp_ctor, 2, I.regexp_proto);
-  (void)ctor;
+  static const struct {
+    const char* name;
+    int what;
+  } legacy[] = {{"$1", 1}, {"$2", 2}, {"$3", 3}, {"$4", 4}, {"$5", 5}, {"$6", 6}, {"$7", 7}, {"$8", 8}, {"$9", 9}, {"input", 10}, {"$_", 10},
+                {"lastMatch", 0}, {"$&", 0}, {"lastParen", 11}, {"$+", 11}, {"leftContext", 12}, {"$`", 12}, {"rightContext", 13}, {"$'", 13}};
+  for (auto& l : legacy) {
+    auto fn = [&](const char* kind, int what, int length) { return ov(I.new_native(kind, regexp_legacy, length, reinterpret_cast<void*>(static_cast<std::intptr_t>(what)))); };
+    Accessor* acc = new Accessor;
+    I.link(acc, G_ACC);
+    acc->get = fn("get", l.what, 0);
+    if (l.what == 10) acc->set = fn("set", 14, 1);
+    I.add_prop(ctor, I.intern_ascii(l.name), mk(T_OBJ, acc), P_ACCESSOR | P_CONFIG);
+  }
   I.set_data(I.regexp_proto, "exec", ov(I.new_native("exec", regexp_exec, 1)), P_WRITABLE | P_CONFIG);
   I.set_data(I.regexp_proto, "compile", ov(I.new_native("compile", regexp_compile, 2)), P_WRITABLE | P_CONFIG);
   struct {

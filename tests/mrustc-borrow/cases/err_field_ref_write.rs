@@ -1,0 +1,10 @@
+// rustc: E0506
+// nfcxx: error
+// A write through a struct's reference while a shared reborrow through it is live.
+struct S { x: i32, y: i32 }
+struct W<'a> { r: &'a mut S, n: i32 }
+struct R<'a> { r: &'a S, n: i32 }
+fn f(w: &mut W) -> i32 { let a = &w.r.x; w.r.x = 3; *a }
+fn main() {
+let mut s = S{x:1,y:2}; let mut w = W{r:&mut s, n:0}; println!("{}", f(&mut w)); println!("{}", s.x);
+}

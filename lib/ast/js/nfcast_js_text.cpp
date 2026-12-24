@@ -58,7 +58,9 @@ FN(string_ctor) {
     }
   }
   if (!a.is_construct()) return NRes::ret(sv(s));
-  return NRes::ret(ov(I.new_wrapper(C_STRING, proto_for(I, a, I.string_proto), sv(s))));
+  Object* proto = proto_for(I, a, I.string_proto);
+  if (!proto) return NRes::err();
+  return NRes::ret(ov(I.new_wrapper(C_STRING, proto, sv(s))));
 }
 
 FN(string_fromCharCode) {
@@ -86,11 +88,7 @@ FN(string_fromCharCode) {
   return NRes::ret(str_of(I, r));
 }
 
-FN(string_toString) {
-  STR_THIS;
-  (void)s;
-  return NRes::ret(sv(self));
-}
+FN(string_toString);
 
 // charAt (0), charCodeAt (1), codePointAt (2), at (3).
 FN(string_charAt) {
@@ -111,6 +109,11 @@ FN(string_charAt) {
 FN(string_indexOf) {
   STR_THIS;
   Str* needle;
+  if (which(data) >= 2 && a[0].t == T_OBJ) {  // includes, startsWith and endsWith take no regular expression
+    Value m;
+    TRY(I.get(a[0], I.sym_match, m));
+    if (m.is_undefined() ? as_obj(a[0])->cls == C_REGEXP : I.truthy(m)) return S.error("TypeError", "First argument must not be a regular expression");
+  }
   TRY(I.to_str(a[0], needle));
   const std::u16string& n = needle->s;
   int what = which(data);
@@ -231,6 +234,7 @@ FN(string_repeat) {
   TRY(int_arg(I, a[0], 0, n));
   if (n < 0 || std::isinf(n) || n * static_cast<double>(s.size()) > 268435456.0) return S.error("RangeError", "Invalid count value: " + S.I->inspect(a[0], 1));
   std::u16string r;
+  if (s.empty()) n = 0;
   r.reserve(s.size() * static_cast<std::size_t>(n));
   for (double i = 0; i < n; i++) r += s;
   return NRes::ret(str_of(I, r));
@@ -292,6 +296,8 @@ FN(string_replace) {
       for (std::size_t i = 0; i < t.size(); i++) {
         if (t[i] == '$' && i + 1 < t.size() && t[i + 1] == '$') r.push_back('$'), i++;
         else if (t[i] == '$' && i + 1 < t.size() && t[i + 1] == '&') r += p, i++;
+        else if (t[i] == '$' && i + 1 < t.size() && t[i + 1] == '`') r.append(s, 0, f), i++;
+        else if (t[i] == '$' && i + 1 < t.size() && t[i + 1] == '\'') r.append(s, f + p.size(), std::u16string::npos), i++;
         else r.push_back(t[i]);
       }
     }
@@ -310,7 +316,16 @@ FN(string_localeCompare) {
   STR_THIS;
   Str* o;
   TRY(I.to_str(a[0], o));
-  int c = s.compare(o->s);
+  auto ascii = [](const std::u16string& t) { return std::all_of(t.begin(), t.end(), [](char16_t u) { return u < 128; }); };
+  int c;
+  if (ascii(s) && ascii(o->s)) {
+    c = s.compare(o->s);
+  } else {  // canonically equivalent strings compare equal
+    std::u16string x, y;
+    unicode_normalize(s, false, true, x);
+    unicode_normalize(o->s, false, true, y);
+    c = x.compare(y);
+  }
   return NRes::ret(Value::number(c < 0 ? -1 : c > 0 ? 1 : 0));
 }
 
@@ -343,14 +358,18 @@ FN(number_ctor) {
     d = nv.t == T_BIGINT ? I.bigint_to_double(nv) : nv.n;
   }
   if (!a.is_construct()) return NRes::ret(Value::number(d));
-  return NRes::ret(ov(I.new_wrapper(C_NUMBER, proto_for(I, a, I.number_proto), Value::number(d))));
+  Object* proto = proto_for(I, a, I.number_proto);
+  if (!proto) return NRes::err();
+  return NRes::ret(ov(I.new_wrapper(C_NUMBER, proto, Value::number(d))));
 }
 
 FN(boolean_ctor) {
   StateImpl& I = *S.I;
   Value b = Value::boolean(I.truthy(a[0]));
   if (!a.is_construct()) return NRes::ret(b);
-  return NRes::ret(ov(I.new_wrapper(C_BOOLEAN, proto_for(I, a, I.boolean_proto), b)));
+  Object* proto = proto_for(I, a, I.boolean_proto);
+  if (!proto) return NRes::err();
+  return NRes::ret(ov(I.new_wrapper(C_BOOLEAN, proto, b)));
 }
 
 FN(boolean_toString) {
@@ -424,8 +443,7 @@ static std::string fixed(double d, int digits) {
     if (i < 0) head = "1" + head;
   }
   if (digits == 0) head.pop_back();
-  bool zero = head.find_first_not_of("0.") == std::string::npos;
-  return d < 0 && !zero ? "-" + head : head;
+  return d < 0 ? "-" + head : head;
 }
 
 FN(number_toFixed) {
@@ -439,13 +457,20 @@ FN(number_toFixed) {
   return NRes::ret(sv(I.new_str_utf8(fixed(v.n, static_cast<int>(digits)))));
 }
 
+FN(string_toString) {
+  Value v;
+  TRY(this_prim(*S.I, a, T_STR, C_STRING, v, "String"));
+  return NRes::ret(v);
+}
+
 FN(number_toPrecision) {
   StateImpl& I = *S.I;
   Value v;
   TRY(this_prim(I, a, T_NUM, C_NUMBER, v, "Number"));
+  double pd = 0;
+  if (!a[0].is_undefined()) TRY(I.to_integer(a[0], pd));
   if (a[0].is_undefined() || v.n != v.n || std::isinf(v.n)) return NRes::ret(sv(I.num_to_str(v.n)));
-  double pd;
-  TRY(I.to_integer(a[0], pd));
+  if (v.n == 0) v.n = 0.0;  // no sign for -0
   if (pd < 1 || pd > 100) return S.error("RangeError", "toPrecision() argument must be between 1 and 100");
   int p = static_cast<int>(pd);
   char buf[160];
@@ -692,13 +717,15 @@ FN(math_binary) {
 
 FN(math_hypot) {
   StateImpl& I = *S.I;
-  double sum = 0;
+  double r = 0;
+  bool inf = false;
   for (int i = 0; i < a.argc; i++) {
     double x;
     TRY(I.to_number(a.argv[i], x));
-    sum += x * x;
+    inf |= std::isinf(x);
+    r = std::hypot(r, x);
   }
-  return NRes::ret(Value::number(std::sqrt(sum)));
+  return NRes::ret(Value::number(inf ? HUGE_VAL : r));
 }
 
 FN(math_random) {
@@ -755,16 +782,31 @@ struct JsonOut {
   }
 
   // Writes V; WROTE is false when V has no JSON form (undefined, a function, a symbol).
-  bool value(Value v, bool& wrote) {
+  bool value(Value v, bool& wrote, Value key) {
     wrote = true;
-    if (v.t == T_OBJ) {
+    if (v.t == T_OBJ || v.t == T_BIGINT) {
       Value f;
       if (!I.get(v, I.a_toJSON, f)) return false;
-      if (I.is_callable(f) && !I.call(f, v, nullptr, 0, v)) return false;
+      if (I.is_callable(f)) {
+        Str* ks;
+        if (!I.to_str(key, ks)) return false;
+        Value karg = sv(ks);
+        if (!I.call(f, v, &karg, 1, v)) return false;
+      }
     }
     if (v.t == T_OBJ) {
       Object* w = as_obj(v);
-      if (w->cls == C_NUMBER || w->cls == C_STRING || w->cls == C_BOOLEAN) v = static_cast<Wrapper*>(w)->prim;
+      if (w->cls == C_NUMBER) {
+        double d;
+        if (!I.to_number(v, d)) return false;
+        v = Value::number(d);
+      } else if (w->cls == C_STRING) {
+        Str* t;
+        if (!I.to_str(v, t)) return false;
+        v = sv(t);
+      } else if (w->cls == C_BOOLEAN || w->cls == C_BIGINT) {
+        v = static_cast<Wrapper*>(w)->prim;
+      }
     }
     switch (v.t) {
       case T_NULL: out += u"null"; return true;
@@ -789,18 +831,23 @@ struct JsonOut {
     if (stack.size() > 400) return I.throw_error("RangeError", "JSON.stringify: the value nests too deeply");
     stack.push_back(o);
     std::size_t depth = stack.size();
-    if (o->cls == C_ARRAY) {
-      Array* arr = static_cast<Array*>(o);
+    bool is_arr = o->cls == C_ARRAY;
+    if (o->is_proxy && !I.is_array_deep(v, is_arr)) return false;
+    if (is_arr) {
+      Value lv;
+      double len;
+      if (!I.get(v, I.a_length, lv) || !I.to_integer(lv, len)) return false;
       out.push_back('[');
-      for (std::size_t i = 0; i < arr->elems.size(); i++) {
+      for (std::size_t i = 0; i < static_cast<std::size_t>(len); i++) {
         if (i) out.push_back(',');
         newline(depth);
         bool w;
-        Value e = arr->elems[i].is_uninit() ? Value() : arr->elems[i];
-        if (!value(e, w)) return false;
+        Value e;
+        if (I.get_prop(v, I.key_index(static_cast<std::uint32_t>(i)), e) < 0) return false;
+        if (!value(e, w, Value::number(static_cast<double>(i)))) return false;
         if (!w) out += u"null";
       }
-      if (!arr->elems.empty()) newline(depth - 1);
+      if (len > 0) newline(depth - 1);
       out.push_back(']');
     } else {
       Values keys;
@@ -817,7 +864,7 @@ struct JsonOut {
         out.push_back(':');
         if (!gap.empty()) out.push_back(' ');
         bool w;
-        if (!value(e, w)) return false;
+        if (!value(e, w, k)) return false;
         if (w) any = true;
         else out.resize(mark);
       }
@@ -834,6 +881,7 @@ struct JsonIn {
   const std::u16string& s;
   std::size_t i = 0;
   int depth = 0;
+  bool records = false;  // value() also describes what it read: see json_records
 
   bool fail() {
     if (i >= s.size()) return I.throw_error("SyntaxError", "Unexpected end of JSON input");
@@ -882,8 +930,10 @@ struct JsonIn {
       }
     }
   }
-  bool value(Value& out) {
+  bool value(Value& out, Value* rec = nullptr) {
     ws();
+    std::size_t begin = i;
+    Value inner, *sub = records ? &inner : nullptr, kids;
     if (i >= s.size()) return fail();
     if (++depth > 400) return I.throw_error("RangeError", "JSON.parse: the text nests too deeply");
     char16_t c = s[i];
@@ -891,6 +941,7 @@ struct JsonIn {
     if (c == '{') {
       Object* o = I.new_object();
       out = ov(o);
+      if (sub) kids = ov(I.new_object(nullptr));
       i++;
       ws();
       if (i < s.size() && s[i] == '}') {
@@ -905,8 +956,10 @@ struct JsonIn {
           ws();
           if (i >= s.size() || s[i] != ':') return fail();
           i++;
-          if (!value(v)) return false;
-          if (!I.define_own(o, I.key_of(I.intern(k)), v, P_ALL)) return false;
+          if (!value(v, sub)) return false;
+          Key key = I.key_of(I.intern(k));
+          if (!I.define_own(o, key, v, P_ALL)) return false;
+          if (sub && !I.define_own(as_obj(kids), key, inner, P_ALL)) return false;
           ws();
           if (i < s.size() && s[i] == ',') {
             i++;
@@ -922,6 +975,7 @@ struct JsonIn {
     } else if (c == '[') {
       Array* arr = I.new_array();
       out = ov(arr);
+      if (sub) kids = ov(I.new_array());
       i++;
       ws();
       if (i < s.size() && s[i] == ']') {
@@ -929,8 +983,9 @@ struct JsonIn {
       } else {
         for (;;) {
           Value v;
-          if (!value(v)) return false;
+          if (!value(v, sub)) return false;
           arr->elems.push_back(v);
+          if (sub) static_cast<Array*>(as_obj(kids))->elems.push_back(inner);
           ws();
           if (i < s.size() && s[i] == ',') {
             i++;
@@ -980,6 +1035,13 @@ struct JsonIn {
       out = Value::number(strtod(t.c_str(), nullptr));
     }
     depth--;
+    if (rec && ok) {
+      Array* r = I.new_array(3);
+      r->elems[0] = out;
+      r->elems[1] = out.t == T_OBJ ? Value() : sv(I.new_str(s.substr(begin, i - begin)));
+      r->elems[2] = kids;
+      *rec = ov(r);
+    }
     return ok;
   }
 };
@@ -991,7 +1053,7 @@ bool StateImpl::json_stringify(Value v, Value indent, Value& out) {
   if (indent.t == T_NUM) J.gap.assign(static_cast<std::size_t>(std::max(0.0, std::min(10.0, std::trunc(indent.n)))), ' ');
   else if (indent.t == T_STR) J.gap = as_str(indent)->s.substr(0, 10);
   bool wrote;
-  if (!J.value(v, wrote)) return false;
+  if (!J.value(v, wrote, sv(intern_ascii("")))) return false;
   out = wrote ? sv(new_str(std::move(J.out))) : Value();
   return true;
 }
@@ -1002,6 +1064,23 @@ bool StateImpl::json_parse(Str* text, Value& out) {
   J.ws();
   if (J.i < text->s.size()) return J.fail();
   return true;
+}
+
+// The prelude's jsonRecords(text): [the value, its source text when it is a primitive, the records of its parts].
+FN(json_records) {
+  StateImpl& I = *S.I;
+  Str* s;
+  TRY(I.to_str(a[0], s));
+  JsonIn J{I, s->s};
+  J.records = true;
+  Value v, rec;
+  TRY(J.value(v, &rec));
+  J.ws();
+  if (J.i < s->s.size()) {
+    J.fail();
+    return NRes::err();
+  }
+  return NRes::ret(rec);
 }
 
 FN(json_stringify_fn) {
@@ -1081,13 +1160,15 @@ void init_lib_text(StateImpl& I) {
   I.set_data(sp, "trimRight", I.get_data(sp, I.intern_ascii("trimEnd")));
   def(sp, "split", string_split, 2);
   def(sp, "repeat", string_repeat, 1);
-  def(sp, "padStart", string_pad, 2);
-  def(sp, "padEnd", string_pad, 2, num(1));
+  def(sp, "padStart", string_pad, 1);
+  def(sp, "padEnd", string_pad, 1, num(1));
   def(sp, "concat", string_concat, 1);
   def(sp, "replace", string_replace, 2);
   def(sp, "replaceAll", string_replace, 2, num(1));
   def(sp, "localeCompare", string_localeCompare, 1);
-  I.add_prop(sp, I.sym_iterator, ov(I.new_native("[Symbol.iterator]", string_iter, 0)), P_WRITABLE | P_CONFIG);
+  I.string_values = ov(I.new_native("[Symbol.iterator]", string_iter, 0));
+  I.perm.push_back(I.string_values.p);
+  I.add_prop(sp, I.sym_iterator, I.string_values, P_WRITABLE | P_CONFIG);
 
   Function* number = def_ctor(I, "Number", number_ctor, 1, I.number_proto);
   def(number, "isInteger", number_is, 1, num(0));
@@ -1153,6 +1234,7 @@ void init_lib_text(StateImpl& I) {
   I.set_data(I.global, "JSON", ov(json));
   def(json, "stringify", json_stringify_fn, 3);
   def(json, "parse", json_parse_fn, 2);
+  I.set_data(I.generics, "jsonRecords", ov(I.new_native("jsonRecords", json_records, 1)));
   def(json, "rawJSON", json_raw, 1);
   def(json, "isRawJSON", json_is_raw, 1);
 }

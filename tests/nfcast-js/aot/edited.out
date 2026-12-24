@@ -134,3 +134,35 @@ a,b,c,d0,e again 3 3 71
 a,b,c,d1,e again 4 4 71
 292800
 1000 2000 9
+ReferenceError
+ReferenceError
+{"x":1}
+{"x":1}
+ReferenceError
+ReferenceError
+{"o":1}
+{"o":1}
+TypeError
+TypeError
+{"o":2}
+{"o":2}
+ReferenceError
+ReferenceError
+{"x":3}
+{"x":3}
+{"x":72}
+{"x":72}
+{"x":5}
+{"x":5}
+{"x":4,"y":1}
+{"x":4,"y":1}
+a,,a,,a,
+b,B,b,B,b,B
+b,,b,,b,
+b,late,b,late,b,late
+TypeError
+TypeError
+TypeError
+TypeError
+TypeError
+TypeError

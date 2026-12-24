@@ -31,17 +31,17 @@
 // multiplier of each kernel. out: atoms of 8 kernels, ow in a line, oh lines, out_surface = ow * oh. `atoms` is the
 // channels / 8 and `kernels` a multiple of KERNELS: smaller inputs are filled up with zero weights. pad is the value around the
 // input. y = sat8(round(sat32(round(sum / 2**clip) + bias * 2**bias_shift) * multiplier / 2**shift)), rounding halves away from 0;
-// clip and shift are up to 31, bias_shift up to 16. |sum| has to be below 2**31, as it is with less than 2**17 weights a kernel.
+// The weights begin at row weight_row, of 8 * KERNELS bytes each. clip and shift are up to 31, bias_shift up to 16. |sum| has to be below 2**31, as it is with less than 2**17 weights a kernel.
 extern "C" void conv(const int8_t feature[], const int8_t weight[], const int16_t operand[], int8_t out[], int16_t w, int16_t h,
                      int16_t line, int16_t surface, int16_t atoms, int16_t kernels, int16_t kw, int16_t kh, int16_t sx, int16_t sy,
                      int16_t left, int16_t top, int16_t ow, int16_t oh, int16_t out_surface, int8_t pad, uint8_t clip,
-                     uint8_t bias_shift, uint8_t shift, bool relu) {
+                     uint8_t bias_shift, uint8_t shift, bool relu, int16_t weight_row) {
     const int16_t step_row = line * sy, origin = -(top * line) - left;
     int16_t s = kw, r = kh, a = atoms, x = ow, y = oh, k = 0;   // counters, but for k down to 1
     int16_t col = -left, row = -top, col0 = -left, row0 = -top; // in the input, of this step and of the kernel's corner
     int16_t at = origin, at_line = origin, at_atom = origin, at_x = origin, at_y = origin; // atoms: this one, where its loops began
     int16_t step = (kernels < 8 ? kernels : 8) >> LOG_KERNELS;
-    int16_t wt = 0, wt_k = 0, wt_group = 0; // rows of the weights: this one, this kernel's first, the group's
+    int16_t wt = weight_row, wt_k = weight_row, wt_group = weight_row; // rows of the weights: this one, this kernel's first, the group's
     int16_t to = 0, to_surface = 0;
     bool first = true, done = false;
     // What one step leaves for the next one to go on with is in a register, so these cut the arithmetic into shorter paths. The

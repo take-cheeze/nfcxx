@@ -1,0 +1,2 @@
+2
+error: drop-maybe requires an obligation inside an enum variant

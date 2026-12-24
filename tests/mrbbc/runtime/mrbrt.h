@@ -1020,6 +1020,9 @@ int mrbbc_vals_key_aref(MV *a, const MV *src, long n);
 int mrbbc_vals_add(MV *a, const MV *src, long n);
 int mrbbc_vals_concat(MV *a, const MV *src, long n);
 int mrbbc_vals_key_p(MV *a, const MV *src, long n, int include);
+/* a[0] = a[0][a[1]..a[2]] (... when exclude) and 1, with no Range made (the lowering's RANGE_INDEX), for a String of no
+ * program class or an Array and bounds that are Integers or nil; else 0 with nothing done. */
+int mrbbc_slice_at(MV *a, int exclude);
 /* A character of a String that is only compared (the lowering's CHR_EQ), left as its byte: that of a[0][a[1]] and s[0], for a
  * String of no program class and an Integer in range, else -1 with nothing done. mrbbc_chr_include is *a.include? of the
  * String of the byte ch, the answer in *a, for a String or an Array whose items it can compare; -1: the caller makes the
@@ -1557,7 +1560,8 @@ enum mrbbc_core_extra { MRBBC_CX_CAUSE, MRBBC_CX_SET_BACKTRACE, MRBBC_CX_BACKTRA
                         MRBBC_CX_PRIVATE_INSTANCE_METHODS, MRBBC_CX_DECONSTRUCT, MRBBC_CX_DECONSTRUCT_KEYS,
                         MRBBC_CX_PAT_VALUES, MRBBC_CX_EXCEPT, MRBBC_CX_LAST_MATCH,
                         MRBBC_CX_REGEXP_UNION, MRBBC_CX_REGEXP_ESCAPE,
-                        MRBBC_CX_INSTANCE_VARIABLES, MRBBC_CX_REMOVE_CONST, MRBBC_CX_CONSTANTS };
+                        MRBBC_CX_INSTANCE_VARIABLES, MRBBC_CX_REMOVE_CONST, MRBBC_CX_CONSTANTS,
+                        MRBBC_CX_RESULT /* StopIteration#result */ };
 void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
 /* MATCHERR: NoMatchingPatternError "pattern not matched" (mruby 4.1's message) unless v is truthy */
 void mrbbc_matcherr(const MV *v);

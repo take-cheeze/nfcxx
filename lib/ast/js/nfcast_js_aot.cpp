@@ -208,14 +208,7 @@ static int run_entered(StateImpl& I) {
   int r = p->aot->fn(I, f, 0);
   I.aot_depth--;
   if (r != A_RETURN) return r;
-  if (f->construct) I.constructed(f);
-  if (f->construct && I.aot_ret.t != T_OBJ) {
-    if (f->thisv.is_uninit()) {
-      I.throw_error("ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor");
-      return A_THROW;
-    }
-    I.aot_ret = f->thisv;
-  }
+  if (f->construct && !I.construct_result(f, I.aot_ret)) return A_THROW;
   I.fp--;
   return A_RETURN;
 }

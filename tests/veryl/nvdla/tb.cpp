@@ -9,7 +9,7 @@
 #ifdef NATIVE
 extern "C" void conv(const int8_t *, const int8_t *, const int16_t *, int8_t *, int16_t w, int16_t h, int16_t line, int16_t surface,
                      int16_t atoms, int16_t kernels, int16_t kw, int16_t kh, int16_t sx, int16_t sy, int16_t left, int16_t top, int16_t ow,
-                     int16_t oh, int16_t out_surface, int8_t pad, uint8_t clip, uint8_t bias_shift, uint8_t shift, bool relu);
+                     int16_t oh, int16_t out_surface, int8_t pad, uint8_t clip, uint8_t bias_shift, uint8_t shift, bool relu, int16_t weight_row);
 #else
 #include "Vhls_conv.h"
 #include "../hls/tb.h"
@@ -27,6 +27,7 @@ struct Layer {
     int w, h, c, k, kw, kh, sx, sy, left, right, top, bottom, pad, clip, bias_shift, shift;
     bool relu;
     int line_gap, surface_gap; // atoms between lines and between surfaces
+    int weight_row;            // where the weights begin
     int line() const { return w + line_gap; }
     int surface() const { return h * line() + surface_gap; }
     int ow() const { return (left + w + right - kw) / sx + 1; }
@@ -36,7 +37,7 @@ struct Layer {
     long steps() const { return (long)kernels() / KERNELS * ow() * oh() * kw * kh * atoms(); }
     bool fits() const {
         return left + w + right >= kw && top + h + bottom >= kh && surface() * atoms() * 8 <= (int)sizeof feature &&
-               kw * kh * atoms() * 8 * kernels() <= (int)sizeof weight && ow() * oh() * ((k + 7) / 8) * 8 <= (int)sizeof out &&
+               kw * kh * atoms() * 8 * kernels() + weight_row * 8 * KERNELS <= (int)sizeof weight && ow() * oh() * ((k + 7) / 8) * 8 <= (int)sizeof out &&
                steps() <= 40000;
     }
 };
@@ -60,7 +61,7 @@ static int64_t limit(int64_t v, int64_t low, int64_t high, long &below, long &ab
 static long call(const Layer &l) {
 #ifdef NATIVE
     conv(feature, weight, operand, out, l.w, l.h, l.line(), l.surface(), l.atoms(), l.kernels(), l.kw, l.kh, l.sx, l.sy, l.left, l.top,
-         l.ow(), l.oh(), l.ow() * l.oh(), l.pad, l.clip, l.bias_shift, l.shift, l.relu);
+         l.ow(), l.oh(), l.ow() * l.oh(), l.pad, l.clip, l.bias_shift, l.shift, l.relu, l.weight_row);
     return l.steps();
 #else
     static Vhls_conv dut;
@@ -69,7 +70,7 @@ static long call(const Layer &l) {
     dut.i_w = l.w, dut.i_h = l.h, dut.i_atoms = l.atoms(), dut.i_kernels = l.kernels(), dut.i_kw = l.kw, dut.i_kh = l.kh;
     dut.i_line = l.line(), dut.i_surface = l.surface(), dut.i_out_surface = l.ow() * l.oh();
     dut.i_sx = l.sx, dut.i_sy = l.sy, dut.i_left = l.left, dut.i_top = l.top, dut.i_ow = l.ow(), dut.i_oh = l.oh();
-    dut.i_pad = l.pad, dut.i_clip = l.clip, dut.i_bias_shift = l.bias_shift, dut.i_shift = l.shift, dut.i_relu = l.relu;
+    dut.i_pad = l.pad, dut.i_clip = l.clip, dut.i_bias_shift = l.bias_shift, dut.i_shift = l.shift, dut.i_relu = l.relu, dut.i_weight_row = l.weight_row;
     const long cycles = run(dut, [&] {
         const int f = dut.o_feature_addr * 8, w = dut.o_weight_addr * 8 * KERNELS, p = dut.o_operand_addr * 2 * KERNELS;
         for (int n = 0; n < KERNELS; n++)
@@ -103,7 +104,7 @@ static void check(const Layer &l, int size) { // size: of the inputs' values
     for (int c = 0; c < l.c; c++)
         for (int y = 0; y < l.h; y++)
             for (int i = 0; i < l.w; i++) feature[(c / 8 * l.surface() + y * l.line() + i) * 8 + c % 8] = x[(c * l.h + y) * l.w + i];
-    int8_t *p = weight;
+    int8_t *p = weight + l.weight_row * 8 * KERNELS;
     for (int group = 0; group < l.kernels(); group += 8)
         for (int a = 0; a < l.atoms(); a++)
             for (int r = 0; r < l.kh; r++)
@@ -169,6 +170,7 @@ int main(int argc, char **argv) {
         l.clip = pick(0, 1) ? 0 : pick(0, 20), l.bias_shift = pick(0, 1) ? 0 : pick(0, 2) ? pick(0, 16) : 16;
         l.shift = pick(0, 2) ? pick(0, 12) : pick(0, 31), l.relu = pick(0, 3) == 0;
         l.line_gap = pick(0, 2) ? 0 : pick(0, 5), l.surface_gap = pick(0, 2) ? 0 : pick(0, 9);
+        l.weight_row = pick(0, 2) ? 0 : pick(1, 500);
         if (l.fits()) check(l, pick(0, 3) ? 4 << pick(0, 4) : 128);
     }
     for (long n : {seen_high, seen_low, seen_tie, seen_negative_tie, seen_wide_high, seen_wide_low, seen_relu})

@@ -8,7 +8,8 @@
 #   ruby scripts/mrbbc-core-methods.rb
 CLASSES = %w[
   Object BasicObject Kernel Comparable Enumerable Numeric Integer Float Rational Complex String Symbol Array Hash Range
-  Proc Method UnboundMethod NilClass TrueClass FalseClass Module Class Exception Regexp MatchData Struct Data Time
+  Proc Method UnboundMethod NilClass TrueClass FalseClass Module Class Exception StandardError IndexError StopIteration
+  Regexp MatchData Struct Data Time
   Enumerator Fiber Random Random::Base Random::Formatter Set Encoding
 ].freeze
 

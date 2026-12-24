@@ -54,7 +54,7 @@ jobs:
             run: tests/pathb-windows/run.sh --shared
             as: gas
           - name: link-time optimization
-            run: tests/pathb-windows/lto.sh && tests/pathb-windows/run.sh --lto=full
+            run: tests/pathb-windows/lto.sh && tests/pathb-windows/run.sh --lto=full && tests/pathb-windows/run.sh --lto=slim
             as: qbe-as
           - name: link-time optimization, parts and thin
             run: tests/pathb-windows/run.sh --lto=parts && tests/pathb-windows/run.sh --lto=thin

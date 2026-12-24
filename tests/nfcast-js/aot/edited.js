@@ -170,6 +170,7 @@ function churn(n) {  // prototypes that die and whose memory the next ones take,
 }
 log(churn(40000));
 // Objects of one shape: the same instruction meets objects whose keys, prototypes and attributes went different ways.
+(function () {
 function px(o) { return o.p; }
 function pset(o, v) { o.p = v; return o; }
 function pcall(o) { return o.q(); }
@@ -199,7 +200,9 @@ log(keyed(30000));
 // Two regular expression literals in one function: each keeps its own program.
 function patterns(s) { let n = 0; for (let i = 0; i < 3; i++) { if (/^a+$/.test(s)) n += 1; if (/b/i.test(s)) n += 10; } return n; }
 log(patterns("aa"), patterns("B"), patterns("ab"), patterns("c"));
+})();
 // Objects made and dropped over and over: with room behind them for their properties, too little of it, and none.
+(function () {
 function Few9(a) { this.a = a; if (a % 7 === 0) for (let i = 0; i < 20; i++) this["m" + i] = i; }
 function Late9() {} class Sub9 extends Few9 { constructor(a) { super(a); this.b = a; this.c = [a]; } }
 function churn9(n) {
@@ -217,10 +220,36 @@ log(churn9(12000));
 const seventy9 = {}; for (let i = 0; i < 70; i++) seventy9["b" + i] = i;
 function lit9(i) { return { a: i, b: i, a: "again", get c() { return this.b; }, ["d" + i % 3]: 1, __proto__: { up: i }, e() { return super.up; } }; }
 for (let i = 0; i < 5; i++) { const o = lit9(i); log(Object.keys(o), o.a, o.c, o.e(), Object.keys({ ...seventy9, z: 1 }).length); }
+})();
 // More names on prototypes than LOOK_CACHE starts with, all in use at once; and more keys than the shapes' table does.
+(function () {
 const wide9 = []; for (let i = 0; i < 40; i++) { const c = {}; for (let j = 0; j < 60; j++) c["f" + i + "_" + j] = j; wide9.push(Object.create(Object.create(c))); }
 function readAll9(name) { const get = new Function("o", "return o." + name); return get; }
 const getters9 = wide9.map((o, i) => Array.from({ length: 60 }, (_, j) => readAll9("f" + i + "_" + j)));
 let reads = 0; for (let r = 0; r < 4; r++) for (let i = 0; i < 40; i++) for (let j = 0; j < 60; j++) reads += getters9[i][j](wide9[i]) + (getters9[i][j](wide9[(i + 1) % 40]) === undefined ? 1 : 1e6);
 log(reads); Object.getPrototypeOf(Object.getPrototypeOf(wide9[3])).f3_7 = 1000; Object.getPrototypeOf(wide9[3]).f3_8 = 2000; log(getters9[3][7](wide9[3]), getters9[3][8](wide9[3]), getters9[3][9](wide9[3]));
+})();
+// A derived constructor's `this` is a variable that super() sets and the return reads.
+(function () {
+class Base9 { constructor(v) { this.x = v; } }
+class Sup9 extends Base9 { constructor(c, r) { if (c > 0) super(c); if (c > 1) super(c); if (r) return r; } }
+class Arrow9 extends Base9 { constructor(c) { const f = () => super(c); if (c) f(); } }
+class Loop9 extends Base9 { constructor(n) { let t = 0; for (let i = 0; i < n; i++) t += i; super(t); for (let i = 0; i < n; i++) this.x += i; } }
+class Try9 extends Base9 { constructor(c) { try { if (c) super(c); this.y = 1; } catch (e) { if (!c) super(5); } } }
+for (const f of [() => new Sup9(0), () => new Sup9(1), () => new Sup9(2), () => new Sup9(1, { o: 1 }), () => new Sup9(1, 7), () => new Sup9(0, { o: 2 }), () => new Arrow9(0), () => new Arrow9(3), () => new Loop9(9), () => new Try9(0), () => new Try9(4)])
+  for (let i = 0; i < 2; i++) try { log(JSON.stringify(f())); } catch (e) { log(e.name); }
+})();
+// A remembered lookup when the prototype changes under it in each way there is.
+(function () {
+function hi9(o) { return [o.hi, o.bye]; }
+const pa9 = { hi: "a" }, pb9 = { hi: "b", bye: "B" }, ob9 = [Object.create(pa9), Object.create(pa9), { __proto__: pa9 }];
+log(ob9.map(hi9)); Object.setPrototypeOf(ob9[0], pb9); Reflect.setPrototypeOf(ob9[1], pb9); ob9[2].__proto__ = pb9; log(ob9.map(hi9)); Object.setPrototypeOf(pb9, { deep: 1 }); pa9.bye = "late"; Object.setPrototypeOf(pb9, null); delete pb9.bye; log(ob9.map(hi9)); Object.setPrototypeOf(pb9, pa9); log(ob9.map(hi9));
+})();
+// The text of an error about a proxy whose traps throw while it is written.
+(function () {
+for (const bad of ["getOwnPropertyDescriptor", "ownKeys"]) {
+  const px = new Proxy({ a: 1, b: 2 }, { deleteProperty() { return false; }, [bad]() { throw new RangeError("trap"); } });
+  for (let i = 0; i < 3; i++) try { (function () { "use strict"; delete px.a; })(); } catch (e) { log(e.name); }
+}
+})();
 console.log(out.join("\n"));
