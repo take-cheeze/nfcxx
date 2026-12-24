@@ -236,7 +236,8 @@ $inline_max_caller = 0
 $inline_big_caller = 0
 $inline_imported = nil     # --drop-imported: the names of the copies of other units' functions (-flto=thin)
 # --unit-budgets=FILE: the module is several units merged at link time, and FILE says which one each function came from
-# ("UNIT<tab>NAME" a line, scripts/pathb-lto-merge.rb --units): the growth budget is then each unit's own
+# ("UNIT<tab>NAME" a line, scripts/pathb-lto-merge.rb --units): the growth budget is then each unit's own. UNIT is a list
+# (0,2) for an inline function that several units had: a call of it is a call inside the unit in each of them
 $inline_unit_of = nil
 $inline_local_only = false # with either: the inliner's first phase, which takes only the calls inside a unit
 $inline_cost = :weighted
@@ -928,7 +929,7 @@ def expand_call(s, fns, st)
       return nil
     end
   end
-  if $inline_local_only && inline_unit(cname) != st[:unit]
+  if $inline_local_only && inline_unit(cname) != st[:unit] && inline_unit(cname) != "*"
     st[:refused]["another unit's: after the unit's own calls"] = (st[:refused]["another unit's: after the unit's own calls"] || 0) + 1
     return nil
   end
@@ -1347,10 +1348,12 @@ def inline_noop?(memo, f, cap, over, fns)
   memo[3].all? { |c, g, once| fns[c].equal?(g) && $inline_once[c] == once }
 end
 
-# The unit a function belongs to (--unit-budgets), or "" for the copy of another unit's (--drop-imported)
+# The unit a function belongs to (--unit-budgets), "*" for one that several units have, or "" for the copy of another unit's
+# (--drop-imported)
 def inline_unit(name)
   return "" if $inline_imported && $inline_imported[name]
-  $inline_unit_of && $inline_unit_of[name] || "0"
+  u = $inline_unit_of && $inline_unit_of[name] || "*"
+  u.include?(",") ? "*" : u
 end
 
 def inline_pass(forms, max_depth, report)
@@ -1396,7 +1399,13 @@ def inline_pass(forms, max_depth, report)
   unit_budget = {}
   if $inline_unit_of && budget
     unit_total = Hash.new(0)
-    forms.each { |f| unit_total[inline_unit(unq(f[1]))] += fn_count(f) if head(f) == "function" }
+    # (a function that several units have is a part of each one's size, as when the units are compiled alone)
+    forms.each do |f|
+      next unless head(f) == "function"
+      name = unq(f[1])
+      unit_total[inline_unit(name)] += fn_count(f)
+      $inline_unit_of[name].split(",").each { |u| unit_total[u] += fn_count(f) } if inline_unit(name) == "*" && $inline_unit_of[name]
+    end
     unit_total.each { |u, n| unit_budget[u] = n * $inline_max_growth }
   end
   $inline_total0 = total

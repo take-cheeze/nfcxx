@@ -18,8 +18,9 @@ struct Module {
   std::vector<Cell*> cells;   // by slot, once linked
   std::vector<Module*> deps;  // by request
   bool linked = false;
-  Value ns;      // the namespace object, once asked for
-  Value record;  // what the prelude's evaluator works on: { deps, async, run, ns }
+  std::vector<bool> deferred;  // by request: `import defer`
+  Value ns, defer_ns;  // the namespace objects, once asked for
+  Value record;  // what the prelude's evaluator works on: { deps, deferred, async, run, ns, deferNs }
 };
 
 void StateImpl::mark_modules() {
@@ -28,6 +29,7 @@ void StateImpl::mark_modules() {
     mark_obj(m->code.body);
     for (Cell* c : m->cells) mark_obj(c);
     mark_value(m->ns);
+    mark_value(m->defer_ns);
     mark_value(m->record);
   }
 }
@@ -55,8 +57,8 @@ int slot_of(Module* m, const std::u16string& name) {
 struct Found {
   Module* m = nullptr;
   int slot = -1;
-  bool ns = false;
-  bool same(const Found& o) const { return m == o.m && slot == o.slot && ns == o.ns; }
+  bool ns = false, defer = false;
+  bool same(const Found& o) const { return m == o.m && slot == o.slot && ns == o.ns && defer == o.defer; }
 };
 typedef std::vector<std::pair<Module*, std::u16string>> Seen;
 
@@ -82,6 +84,7 @@ int resolve(Module* m, const std::u16string& name, Seen& seen, Found& out) {
         if (i.name == u"*") {
           out.m = m->deps[i.request];
           out.ns = true;
+          out.defer = m->deferred[i.request];
           return 1;
         }
         return resolve(m->deps[i.request], i.name, seen, out);
@@ -125,9 +128,10 @@ void exported_names(Module* m, std::vector<Module*>& visited, std::vector<std::u
 
 FN(ns_get);
 
-bool name_space(StateImpl& I, Module* m, Value& out) {
-  if (m->ns.t == T_OBJ) {
-    out = m->ns;
+bool name_space(StateImpl& I, Module* m, Value& out, bool defer = false) {
+  Value& cache = defer ? m->defer_ns : m->ns;
+  if (cache.t == T_OBJ) {
+    out = cache;
     return true;
   }
   std::vector<Module*> visited;
@@ -140,9 +144,9 @@ bool name_space(StateImpl& I, Module* m, Value& out) {
     Found f;
     if (resolve(m, n, seen, f) == 1) list->elems.push_back(sv(I.new_str(n)));
   }
-  Value args[2] = {ov(list), ov(I.new_native("get", ns_get, 1, m))};
-  if (!I.call(I.get_data(I.generics, I.intern_ascii("makeNamespace")), Value(), args, 2, out)) return false;
-  m->ns = out;
+  Value args[3] = {ov(list), ov(I.new_native("get", ns_get, 1, m)), m->record};
+  if (!I.call(I.get_data(I.generics, I.intern_ascii("makeNamespace")), Value(), args, defer ? 3 : 2, out)) return false;
+  cache = out;
   return true;
 }
 
@@ -155,7 +159,7 @@ FN(ns_get) {
   if (a[0].t != T_STR || resolve(m, as_str(a[0])->s, seen, f) != 1) return NRes::ret();
   Value v;
   if (f.ns) {
-    TRY(name_space(I, f.m, v));
+    TRY(name_space(I, f.m, v, f.defer));
     return NRes::ret(v);
   }
   v = f.m->cells.empty() ? Value::uninit() : f.m->cells[f.slot]->v;
@@ -180,6 +184,12 @@ FN(mod_run) {
 FN(mod_ns) {
   Value r;
   TRY(name_space(*S.I, static_cast<Module*>(data), r));
+  return NRes::ret(r);
+}
+
+FN(mod_defer_ns) {
+  Value r;
+  TRY(name_space(*S.I, static_cast<Module*>(data), r, true));
   return NRes::ret(r);
 }
 
@@ -208,12 +218,17 @@ Module* load(State& S, const std::string& specifier, const std::string& referrer
   m->imports = ast.imports;
   m->exports = ast.exports;
   m->requests = ast.requests;
+  m->deferred = ast.deferred;
   I.modules.push_back(m);
   fresh.push_back(m);
   Object* rec = I.new_object();
   m->record = ov(rec);
   Array* deps = I.new_array();
   I.set_data(rec, "deps", ov(deps));
+  Array* deferred = I.new_array();
+  for (bool d : m->deferred) deferred->elems.push_back(Value::boolean(d));
+  I.set_data(rec, "deferred", ov(deferred));
+  I.set_data(rec, "deferNs", ov(I.new_native("deferNs", mod_defer_ns, 0, m)));
   I.set_data(rec, "async", Value::boolean(ast.has_tla));
   I.set_data(rec, "run", ov(I.new_native("run", mod_run, 0, m)));
   I.set_data(rec, "ns", ov(I.new_native("ns", mod_ns, 0, m)));
@@ -266,6 +281,7 @@ bool link(StateImpl& I, Module* root) {
       if (i.name == u"*") {
         f.m = m->deps[i.request];
         f.ns = true;
+        f.defer = m->deferred[i.request];
       } else {
         Seen seen;
         int r = resolve(m->deps[i.request], i.name, seen, f);
@@ -278,7 +294,7 @@ bool link(StateImpl& I, Module* root) {
         Cell* c = new Cell;
         I.link(c, G_CELL);
         m->cells[slot] = c;
-        if (!name_space(I, f.m, c->v)) ok = false;
+        if (!name_space(I, f.m, c->v, f.defer)) ok = false;
       } else {
         m->cells[slot] = f.m->cells[f.slot];
       }

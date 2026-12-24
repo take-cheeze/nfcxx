@@ -27,6 +27,7 @@
 # internal". Exit status: 0; 2 usage.
 require_relative "pathb-lto-merge"
 require_relative "pathb-lto-split"
+require_relative "pathb-lto-devirt"
 
 module PathbLtoThin
   module_function
@@ -175,6 +176,69 @@ module PathbLtoThin
     end
   end
 
+  # Virtual calls with one known target among the classes of all units (scripts/pathb-lto-devirt.rb), and then the plan. The
+  # target must be there for the unit that now names it: its own function, a strong one of another unit, or an inline
+  # (COMDAT) one that it imports. (In its own unit an inline function may go with the vtable that names it.) Where that
+  # import does not fit, the unit's calls stay as they were and the plan is made again. Returns how many calls changed.
+  def plan_with_virtual_calls(mods)
+    group = mods.select(&:ok)
+    group = group.select { |m| m.unit.layout == group[0].unit.layout }
+    all = ENV["NFCXX_LTO_DEVIRT"] == "0" ? {} : PathbLtoDevirt.hierarchy(group.flat_map { |m| m.unit.forms.map(&:text) })
+    if all.empty?
+      plan(mods)
+      return 0
+    end
+    shared = {}   # name => [form, signature] of a function that another unit may name
+    group.each do |m|
+      m.defs.each do |name, f|
+        next unless importable?(f) && (shared[name].nil? || f.linkage == :strong)
+        s = PathbLtoDevirt.signature(f.text)
+        shared[name] = [f, s] if s
+      end
+    end
+    before = group.to_h { |m| [m.unit.index, m.unit.forms.map(&:text)] }
+    refused = {}   # unit index => { name => true }
+    loop do
+      count = 0
+      group.each do |m|
+        sigs = Hash.new do |h, name|
+          q = "\"#{name}\""
+          mine = m.defs[q]
+          h[name] = if refused.dig(m.unit.index, q) then nil
+                    elsif mine then PathbLtoDevirt.signature(mine.text)
+                    else shared[q]&.last
+                    end
+        end
+        m.unit.forms.each do |f|
+          next unless f.head == "function" && f.text.include?("(index %")
+          got = PathbLtoDevirt.change(f.text, all, sigs)
+          next unless got
+          f.text = got[0]
+          count += got[1]
+        end
+      end
+      plan(mods)
+      missing = 0
+      group.each do |m|
+        there = m.imports.to_h { |f, _| [f.name, true] }
+        calls = {}
+        m.unit.forms.each { |f| f.text.scan(REF) { |sigil, q| calls[q] = true if sigil == "&" } if f.head == "function" }
+        calls.each_key do |q|
+          f = shared[q]&.first
+          next if f.nil? || f.linkage == :strong || m.names[q] || there[q] || refused.dig(m.unit.index, q)
+          (refused[m.unit.index] ||= {})[q] = true
+          missing += 1
+        end
+      end
+      return count if missing == 0
+      group.each { |m| m.unit.forms.zip(before[m.unit.index]) { |f, t| f.text = t } }
+      mods.each do |m|
+        m.imports.clear
+        m.exports.clear
+      end
+    end
+  end
+
   # --internalize: an external definition that no file outside the units names (NAMED) and no other unit names either,
   # its imports counted, is internal to its unit, where the pruning and the inliner then treat it as a static function.
   # Not with a unit this script cannot read or one with an inline asm block (it may spell any name).
@@ -257,7 +321,7 @@ module PathbLtoThin
       return 2
     end
     mods = files.each_with_index.map { |f, i| index(PathbLtoMerge.parse_unit(f, i)) }
-    plan(mods)
+    direct = plan_with_virtual_calls(mods)
     if named_file
       named = {}
       File.foreach(named_file) { |l| named[l.chomp] = true }
@@ -278,6 +342,7 @@ module PathbLtoThin
       puts "unit #{i}: #{fns.size} functions imported (#{fns.sum { |f, _| f.text.bytesize }} bytes), #{m.exports.size} names exported, " \
            "#{m.internal.size} definitions made internal"
     end
+    puts "virtual #{direct}" if direct.positive?
     File.write("#{prefix}.localize", localize.map { |s| "#{s}\n" }.join)
     0
   end

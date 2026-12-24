@@ -114,12 +114,12 @@ LTO = { on: false, ir: nil, flags: [], off: nil, slim: false, emit: nil, part: n
 # reads. Units merge only when these are the same (so a unit with --asan merges with the other --asan units only). An option
 # under which the IR is not stored sets LTO[:off] to it: the other targets have no section to carry the IR, and a .cu host
 # unit belongs to its device unit.
-LTO_SAME = ["--no-pie", "--i386", "--target=linux_i686", "--regparm=3", "--m16", "--pic", "--long-double=trap", "--trap-checks",
+LTO_SAME = ["--target=mingw64", "--no-pie", "--i386", "--target=linux_i686", "--regparm=3", "--m16", "--pic", "--long-double=trap", "--trap-checks",
             "--no-fp", "--no-unwind", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "-ffunction-sections",
             "-fno-function-sections", "-fdata-sections", "-fno-data-sections", "-nostdinc", "-ffreestanding", "--asan",
             "--safe-pointers", "--profile"].freeze
 LTO_SAME_PREFIX = ["--stack-protector=", "--ir-opt=", "--ir-opt-max=", "--emitter=", "--as-opt=", "--timeout=", "--profile-ir"].freeze
-LTO_OFF = ["--target=mingw64", "--target=csky", "--cuda", "--borrow-gate", "--proof-gate"].freeze
+LTO_OFF = ["--target=csky", "--cuda", "--borrow-gate", "--proof-gate"].freeze
 def lto_scan(args)
   LTO[:on] = true if ENV["NFCXX_LTO"] == "1"   # the drivers' -flto
   LTO[:slim] = true if ENV["NFCXX_LTO_SLIM"] == "1"   # the drivers' -fno-fat-lto-objects
@@ -173,13 +173,15 @@ end
 # object, weak hidden functions the IR calls), or nil: they are stored too (.nfcxx.lto.vh), and the link adds them to the
 # merged module's object.
 def lto_embed(ir_path, out, tmp, extra, vec)
-  return "objcopy is not on PATH" if ENV["PATH"].to_s.split(":").none? { |d| File.executable?(File.join(d, "objcopy")) }
+  # (Windows x64: a COFF object, which MinGW's objcopy reads)
+  objcopy = LTO[:flags].include?("--target=mingw64") ? "x86_64-w64-mingw32-objcopy" : "objcopy"
+  return "#{objcopy} is not on PATH" if ENV["PATH"].to_s.split(":").none? { |d| File.executable?(File.join(d, objcopy)) }
   payload = lto_payload(ir_path, tmp, extra, "1")
   return "gzip failed" unless payload
   payload = payload.delete_suffix(".gz")
   add = ["--add-section", ".nfcxx.lto=#{payload}.gz", "--set-section-flags", ".nfcxx.lto=exclude,readonly"]
   add.push("--add-section", ".nfcxx.lto.vh=#{vec}", "--set-section-flags", ".nfcxx.lto.vh=exclude,readonly") if vec
-  system("objcopy", *add, out) ? nil : "objcopy failed"
+  system(objcopy, *add, out) ? nil : "objcopy failed"
 end
 
 # the first line of a file (empty when there is none): head -1
@@ -940,8 +942,8 @@ end
 # --lto: the IR as the front end wrote it (before the passes) joins the object, with the unit's GNU vector helpers when it has any
 if LTO[:on] && !LTO[:ir]
   why = LTO[:off] ? "not with #{LTO[:off]}" : nil
-  # (ELF: x86-64, and the 32-bit x86 target's objects, which objcopy and the link step read as well)
-  why ||= "ELF on x86 Linux only" unless uname_s == "Linux" && qbe_target == "amd64_sysv"
+  # (ELF: x86-64, and the 32-bit x86 target's objects, which objcopy and the link step read as well; COFF: Windows x64)
+  why ||= "x86 Linux and Windows x64 only" unless uname_s == "Linux" && (qbe_target == "amd64_sysv" || mingw == 1)
   why ||= "the IR was given (PATHB_IR)" unless ENV["PATHB_IR"].to_s.empty?
   if why.nil?
     why = lto_embed(raw == 1 ? "#{ir}.raw" : ir, out, tmp, lto_extra(safe_on, asan_on, prof_on, src, ld_trap), vec_obj)

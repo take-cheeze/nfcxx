@@ -185,6 +185,8 @@ const SendRow kSendRows[] = {
     {"nan?", 0, 0, 0, "mrbbc_flt_pred", "rrc", 1, ' '},
     {"infinite?", 0, 0, 0, "mrbbc_flt_pred", "rrc", 2, ' '},
     {"floor", 0, 0, 0, "mrbbc_floor", "rr", 0, ' '},
+    {"floor", 0, 1, 1, "mrbbc_floor_digits", "rr1c", 0, ' '},
+    {"ceil", 0, 1, 1, "mrbbc_floor_digits", "rr1c", 1, ' '},
     {"to_s", 0, 1, 1, "mrbbc_int_to_s_base", "rr1", 0, ' '},
     {"first", 0, 1, 1, "mrbbc_ary_first", "rr1", 0, ' '},
     {"last", 0, 1, 1, "mrbbc_ary_last", "rr1", 0, ' '},

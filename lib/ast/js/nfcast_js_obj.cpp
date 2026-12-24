@@ -109,9 +109,7 @@ Str* StateImpl::key_name(const Key& k, const char* prefix) {
     out += num_to_str(k.index)->s.get();
   } else if (k.atom->gk == G_SYM) {
     Symbol* y = static_cast<Symbol*>(k.atom);
-    out += u'[';
-    if (y->desc) out += y->desc->s.get();
-    out += u']';
+    if (y->desc) out += u"[" + y->desc->s.get() + u"]";
   } else {
     out += static_cast<Str*>(k.atom)->s.get();
   }
@@ -333,6 +331,7 @@ void StateImpl::collect() {
   if (has_exc) mark_value(exc);
   for (Value& v : pins) mark_value(v);
   for (Value& v : jobs) mark_value(v);
+  mark_obj(lexicals);
   mark_obj(generator_proto);
   mark_obj(async_generator_proto);
   mark_obj(regexp_proto);
@@ -363,6 +362,8 @@ void StateImpl::collect() {
         FuncProto* p = static_cast<FuncProto*>(o);
         for (Value& v : p->consts) mark_value(v);
         for (FuncProto* q : p->protos) mark_obj(q);
+        for (auto& site : p->eval_sites)
+          for (auto& e : site.cache) mark_obj(e.second);
         mark_obj(p->name);
         break;
       }
@@ -710,7 +711,7 @@ int StateImpl::get_own(Object* o, const Key& k, Value& out, std::uint8_t* flags)
   } else if (k.atom == a_length) {
     if (o->cls == C_ARRAY) {
       out = Value::number(static_cast<double>(static_cast<Array*>(o)->elems.size()));
-      if (flags) *flags = static_cast<Array*>(o)->frozen ? 0 : P_WRITABLE;
+      if (flags) *flags = static_cast<Array*>(o)->frozen || static_cast<Array*>(o)->fixed_len ? 0 : P_WRITABLE;
       return 1;
     }
     if (o->cls == C_STRING) {
@@ -801,19 +802,45 @@ int StateImpl::get_from(Object* o, const Key& k, Value receiver, Value& out, Val
   return 0;
 }
 
-bool StateImpl::set_array_length(Array* a, Value v) {
-  double d;
-  if (!to_number(v, d)) return false;
+bool StateImpl::set_array_length(Array* a, Value v, bool& ok) {
+  double d, again;
+  if (!to_number(v, again) || !to_number(v, d)) return false;  // ArraySetLength converts it twice (ToUint32, ToNumber)
   std::uint32_t n = 0;
-  if (!is_index_num(d, n)) return throw_error("RangeError", "Invalid array length");
-  if (n > (1u << 28)) return throw_error("RangeError", "Array length %u is past what nfcast-js stores", static_cast<unsigned>(n));
+  if (!(d == 4294967295.0) && !is_index_num(d, n)) return throw_error("RangeError", "Invalid array length");
+  std::size_t have = a->elems.size();
+  ok = true;
+  if (a->frozen || a->fixed_len) {
+    ok = d == static_cast<double>(have);
+    return true;
+  }
+  if (d > kMaxElems) return throw_error("RangeError", "Array length %.0f is past what nfcast-js stores", d);
+  if (n < have && a->sparse) {  // from the end down to an element that cannot be deleted
+    std::uint32_t keep = n;
+    std::vector<GcObj*> gone;
+    for (Prop& p : a->props) {
+      if (p.key->gk != G_STR) continue;
+      Key k = key_of(static_cast<Str*>(p.key));
+      if (!k.is_index || k.index < n) continue;
+      if (!(p.flags & P_CONFIG)) keep = std::max(keep, k.index + 1);
+    }
+    for (Prop& p : a->props) {
+      if (p.key->gk != G_STR) continue;
+      Key k = key_of(static_cast<Str*>(p.key));
+      if (k.is_index && k.index >= keep) gone.push_back(p.key);
+    }
+    for (GcObj* g : gone) remove_prop(a, g);
+    ok = keep == n;
+    n = keep;
+  }
+  if (a->sealed && n < have) n = static_cast<std::uint32_t>(have), ok = false;
   a->elems.resize(n, Value::uninit());
   return true;
 }
 
 static bool store_elem(StateImpl& I, Array* a, std::uint32_t i, Value v) {
   if (i >= a->elems.size()) {
-    if (i > (1u << 28)) return I.throw_error("RangeError", "Array index %u is past what nfcast-js stores", static_cast<unsigned>(i));
+    if (a->fixed_len) return I.throw_type("Cannot add property %u, the array's length is not writable", static_cast<unsigned>(i));
+    if (i > kMaxElems) return I.throw_error("RangeError", "Array index %u is past what nfcast-js stores", static_cast<unsigned>(i));
     a->elems.resize(static_cast<std::size_t>(i) + 1, Value::uninit());
   }
   a->elems[i] = v;
@@ -869,12 +896,14 @@ int StateImpl::put_prop(Value base, const Key& k, Value v, Value* setter) {
       // A hole reads through the prototype chain: an inherited setter or read-only property decides the write.
       bool plain = !fresh || !a->proto || ((a->proto == array_proto || a->proto == object_proto) && !static_cast<Array*>(array_proto)->sparse && !object_proto_indexed);
       if (plain) {
-        if (fresh && !a->extensible) return refused(*this, strict, "Cannot add property %s, object is not extensible", k);
+        if (fresh && (!a->extensible || (a->fixed_len && k.index >= a->elems.size()))) return refused(*this, strict, "Cannot add property %s, object is not extensible", k);
         return store_elem(*this, a, k.index, v) ? 1 : -1;
       }
     } else if (!k.is_index && k.atom == a_length && o->cls == C_ARRAY) {
-      if (a->frozen) return refused(*this, strict, "Cannot assign to read only property '%s' of object", k);
-      return set_array_length(a, v) ? 1 : -1;
+      bool ok;
+      if (!set_array_length(a, v, ok)) return -1;
+      if (a->frozen || a->fixed_len) ok = false;
+      return ok ? 1 : refused(*this, strict, "Cannot assign to read only property '%s' of object", k);
     }
   }
   GcObj* atom = k.is_index ? atom_of(k) : k.atom;
@@ -1025,7 +1054,8 @@ bool StateImpl::define_own(Object* o, const Key& k, Value v, std::uint8_t flags)
     }
     a->sparse = true;
   } else if (!k.is_index && k.atom == a_length && o->cls == C_ARRAY) {
-    return set_array_length(static_cast<Array*>(o), v);
+    bool ok;
+    return set_array_length(static_cast<Array*>(o), v, ok) && (ok || throw_type("Cannot redefine property: length"));
   }
   if (k.is_index && (o == object_proto || o == array_proto)) object_proto_indexed = true;
   GcObj* atom = k.is_index ? atom_of(k) : k.atom;
@@ -1682,6 +1712,7 @@ bool StateImpl::iterate(Value v, std::vector<Value>& out) {
     if (!get(r, a_done, d)) return false;
     if (truthy(d)) return true;
     if (!get(r, a_value, x)) return false;
+    if (out.size() >= kMaxElems / 2) return throw_error("RangeError", "Invalid array length");
     out.push_back(x);
   }
 }

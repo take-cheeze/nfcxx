@@ -39,8 +39,8 @@ OPTIONS are the options of `pathb-cc.rb` that change the code and that the compi
 whose checks are IR statements) are not part of it: they are already in the IR. So AddressSanitizer units merge with each
 other and not with plain units, and their module is compiled as they were (no inlining, the checks on every access).
 
-The IR is not stored, with a message, for a `.cu` host unit and for the other targets (`--i386`, `--target=mingw64`,
-`--target=csky`, Mach-O: see "What is not done").
+The IR is not stored, with a message, for a `.cu` host unit and for the other targets
+(`--target=csky`, Mach-O: see "What is not done").
 
 ## What a link does
 
@@ -338,6 +338,19 @@ table above, so compare inside a row):
 The sort's loss is gone, for 4% more code than with one budget; the other rows are 2 to 5% slower than with one budget, which
 is about what the runs vary by here. SQLite: 2,340,659 B against 2,325,931 B, the workload the same.
 
+An inline function of a header is in several units, and the merge keeps one copy. It counts as each of those units' own: the
+file has `0,2<tab>NAME` for it, a call of it is a call inside the unit in all of them, and its size is a part of each one's. At
+first it went to the first unit that had it, so in every other unit the calls of small header functions came last, after the
+budget was used. That was why tinyxml2 ran slower with `-flto` than without. Instructions executed (callgrind, a smaller input
+of the benchmark under "C++ programs"; the times on this machine vary by more than the difference):
+
+| | instructions | `.text` |
+| --- | ---: | ---: |
+| plain | 305.9 M | 86,621 B |
+| `-flto`, each header function in one unit | 316.1 M | 66,400 B |
+| `-flto`, header functions in every unit that has them | 294.8 M | 64,892 B |
+| `-flto=thin` | 296.6 M | |
+
 ## Constant parameters
 
 `scripts/pathb-lto-constparam.rb`, at the end of the merge and of thin's import step: an internal function whose name stands
@@ -352,7 +365,7 @@ and to which every call in the program passes the stack index 1. `fib` and the S
 
 ## Virtual calls
 
-`scripts/pathb-lto-devirt.rb`, at the end of the merge, before the constant parameters. The module's vtables say which function
+`scripts/pathb-lto-devirt.rb`, at the end of the merge, before the constant parameters (and in thin, below). The module's vtables say which function
 each class has in each slot and its typeinfos which class derives from which (with the offsets, so multiple and virtual
 bases and their thunks are followed too). Where every class of the module that the object of a call can be has the same
 function in the slot, the call becomes
@@ -370,6 +383,10 @@ tinyxml2 had 19 such calls, 2.3% more code and the same speed; now 5 calls and 0
 | a loop of 400,000,000 virtual calls of a one-line function in another unit | 723 ms | 442 ms (-39%) |
 | tinyxml2: parse, visit and print a 60,000 element document, 12 times | 2,537 ms | 2,552 ms |
 
+Thin does the same with the classes of all units, before it chooses the imports, so that the target is imported like any small
+function that the unit calls. An inline target must be among the imports: in its own unit it may go with the vtable that names
+it. Where the import does not fit, the call stays as it was. The loop's code is the same as with `-flto`.
+
 So it pays where a small virtual function is called in a hot loop, and tinyxml2 is not such a program.
 
 ## C++ programs
@@ -385,8 +402,8 @@ splitter reads units the same way, so the code of a large unit with `<iostream>`
 | nlohmann/json, 2 units | 1,218,936 B | 811,907 B (-33%) | 1,221,312 B |
 | tinyxml2 and a benchmark | 95,328 B | 73,428 B (-23%) | 78,094 B (-18%) |
 
-The tinyxml2 benchmark is 4 to 5% slower with `-flto` than the plain build (2,552 ms against 2,450 ms) and as fast with thin.
-It is not the unit budgets, the internal definitions or the parts: turning each off by itself does not change it.
+The tinyxml2 benchmark was 4 to 5% slower with `-flto` than the plain build; "A budget for each unit in the merged module" above
+has the reason and the fix.
 
 ## Debug lines of inlined code
 
@@ -404,14 +421,43 @@ to the top, since a copy of a file's code may come before the first function of 
 table, and `break c2.c:10` in gdb stops in `main`. Not with `--asan`, whose report reads the function's own file. The code
 is the same with and without `-g` (`tests/pathb-debug/run.sh`), and `tests/profile-ir` and `tests/nfcgrind` pass.
 
+## Windows x64
+
+`pathb-cc.rb --target=mingw64 --lto` (or `NFCXX_LTO=1`) stores the IR in a COFF object, in the same section with the same
+bytes, and `scripts/pathb-lto.rb` takes a link by MinGW-w64's `x86_64-w64-mingw32-g++`, `-gcc` or `-ld`. There is no nfcxx
+driver for this target, so the script runs the link itself with `--run`:
+
+```sh
+scripts/pathb-cc.rb --target=mingw64 --lto -c a.cpp -o a.o     # and b.cpp
+scripts/pathb-lto.rb --run -- x86_64-w64-mingw32-g++ a.o b.o -static -o prog.exe
+```
+
+`NFCXX_LTO_MODE=thin` is thin there. The merge, the passes and the exception to a link that fails are the same as on Linux.
+What differs:
+
+- **The section** is padded with zero bytes to a multiple of 4, which the reader skips between two units.
+- **The parts are not joined by `ld -r`.** MinGW's sorts `.pdata`, the unwinder's table of functions, by addresses that are
+  still relative to each part, so the entries of two parts mix and no longer match their relocations: the first exception ends
+  the program. It also resolves weak externals between the parts wrongly. The parts go into an archive instead, which the link
+  takes with `--whole-archive`.
+- **Internal names that cross a cut** therefore stay global, and get a name of their own (`X.ltoN.p`). So do the cells that the
+  linker keeps one of by name, `.refptr.X` and `__emutls_v.X`: without that, another file's variable `X` could be read instead.
+- **A DLL** exports every global name unless told which, so its module is merged and compiled in one piece, in thin mode too.
+  Its export table is read from the trial link. With a `.def` file, whose export can have another name than the symbol,
+  nothing is made internal.
+- **Objects are always fat** (`-fno-fat-lto-objects` is not done).
+
+Lua (33 units, linked with `-static`) runs in all three modes. `tests/pathb-windows/run.sh --lto=full|parts|thin` runs the
+corpora, each program merged with one more unit, and `tests/pathb-windows/lto.sh` has DLLs, archives and names that clash.
+All of it ran under Wine, not on Windows.
+
 ## What is not done
 
 - **Other targets.** The IR travels in a section of an ELF object for x86-64 or for the 32-bit x86 target, and the link
   step runs where a driver links with `cc`: the hosted links of nfcxx and nfcc and the `--freestanding` link. The 32-bit
   target has no driver link (its programs are free-standing, linked by `ld`), so there the step is run on the linker's
   own command, `scripts/pathb-lto.rb --dir=TMP -- ld -m elf_i386 -o prog rt.o a.o b.o`, which prints the command to run
-  (`tests/lto/run.sh`); its objects are always fat. Not done: MinGW (`--target=mingw64`: COFF objects, no driver link
-  either, and the harness has to be set up with MinGW installed), C-SKY (`scripts/nfcxx-csky.rb`, its own link, no
+  (`tests/lto/run.sh`); its objects are always fat. Windows x64 has a section above. Not done: C-SKY (`scripts/nfcxx-csky.rb`, its own link, no
   toolchain at hand) and Mach-O (no macOS host at hand). A compile for those stores no IR and says so only with
   `NFCXX_LTO_VERBOSE=1`.
 - **`.cu` host units** store no IR: the host half of a CUDA unit is tied to its device image.
@@ -423,9 +469,8 @@ is the same with and without `-g` (`tests/pathb-debug/run.sh`), and `tests/profi
   call: what the inliner already does inside one unit.
 - **Whole-program passes.** Nothing removes a result no caller reads, or an object that is only written. Of the internal
   objects left after the passes none is only written in Lua (of 53), and two are in SQLite's module (of 361, 6 stores), so
-  that pass would do nothing there.
-- **Virtual calls with thin.** The step runs in the merge. In thin the target would have to be copied into the calling unit
-  with it (a COMDAT function that only a vtable names may go from its own unit).
+  that pass would do nothing there. The result of 4 of Lua's 389 internal functions with one is read by no call (19 calls),
+  and of about 35 of SQLite's 1,027.
 - **Thin on other back ends and shared objects.** Thin runs where the merge runs. With a linker option it does not
   know, nothing is made internal, as for the merge.
 

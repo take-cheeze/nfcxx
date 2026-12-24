@@ -1,0 +1,16 @@
+{"value":"r","done":true} inner closed
+true TypeError
+0
+5
+2 1,fixed
+TypeError
+2 set,2
+TypeError
+false 2 false
+TypeError
+RangeError
+RangeError
+key [sym] own |get |
+key [sym]
+TypeError
+return, after break 2, return, body 1, return, returned 1, return, return, continued, TypeError, return, mapping

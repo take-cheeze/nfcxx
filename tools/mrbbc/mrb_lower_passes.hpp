@@ -2672,23 +2672,51 @@ bool is_load_or_move(int op) {
 }
 
 // Whether the value of the blockless iterator call at idx (each, each_with_index, each_entry, map) must be an Enumerator, not
-// the Array that stands for it: the next instruction that uses its register copies it to a local (`e = xs.each`) or is a
-// call of next, peek, rewind or with_object on it, or a with_index or each_with_index without a block (the fused
-// `map.with_index { }` is taken before). A chained block call (`xs.each_with_index.map { }`) keeps the Array.
+// the Array that stands for it: the next instruction that uses its register keeps it (a local, an instance or other
+// variable, an element of an Array or Hash literal), hands it on (a return, an argument) or asks what it is (kAsks), or is a
+// with_index or each_with_index (the fused `map.with_index { }` is taken before). A chained block call
+// (`xs.each_with_index.map { }`) keeps the Array. Either answer is a value the program can use: this is no soundness check.
 bool kept_enum_site(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx) {
+  static const std::set<std::string> kAsks = {"next", "peek", "rewind", "with_object", "size", "class", "inspect", "to_s",
+                                              "is_a?", "kind_of?", "instance_of?"};
   const std::uint32_t r = insns[idx].args[0];
-  for (std::size_t j = idx + 1; j < insns.size() && j <= idx + 4; ++j) {
+  std::size_t j = idx + 1;
+  for (int steps = 0; j < insns.size() && steps < 32; ++steps) {
     const mrb::Insn &nx = insns[j];
+    if (nx.op == mrb::OP_JMP) {
+      // the end of a branch (`c ? xs.each : nil`): the use is after the join
+      const std::size_t to = jump_target(nx, s16(nx.args.at(0)));
+      while (j < insns.size() && insns[j].pc < to) ++j;
+      if (j >= insns.size() || insns[j].pc != to) return false;
+      continue;
+    }
+    ++j;
     if (nx.args.empty()) return false;
-    if (nx.op == mrb::OP_MOVE && nx.args[1] == r) return nx.args[0] < irep.nlocals;
-    if ((nx.op == mrb::OP_BLOCK || is_load_or_move(nx.op)) && nx.args[0] != r) continue;
-    if ((nx.op == mrb::OP_SEND0 || nx.op == mrb::OP_SEND || nx.op == mrb::OP_SENDB) && nx.args.size() >= 2 && nx.args[0] == r) {
+    const std::uint32_t a = nx.args[0];
+    if (nx.op == mrb::OP_MOVE && nx.args[1] == r) return true;
+    if (is_send(nx.op)) {
+      const bool zero = nx.op == mrb::OP_SEND0 || nx.op == mrb::OP_SSEND0;
+      const std::uint32_t n = zero ? 0 : (nx.args[2] & 0x0f), k = zero ? 0 : (nx.args[2] >> 4);
+      if (a > r) continue;
+      if (a < r) return r < a + 1 + (n == 15 ? 1 : n) + (k == 15 ? 1 : 2 * k);
       const std::string nn = sym_at(irep, nx.args[1], nx.pc);
       if (sh.defined.count(nn) != 0) return false;
-      if (nn == "next" || nn == "peek" || nn == "rewind" || nn == "with_object") return true;
-      return (nn == "with_index" || nn == "each_with_index") && nx.op != mrb::OP_SENDB;
+      return kAsks.count(nn) != 0 || nn == "with_index" || nn == "each_with_index";
     }
-    return false;
+    switch (nx.op) {
+      case mrb::OP_RETURN: case mrb::OP_RETURN_BLK: case mrb::OP_BREAK: case mrb::OP_SETIV: case mrb::OP_SETGV:
+      case mrb::OP_SETCV: case mrb::OP_SETCONST: case mrb::OP_SETUPVAR:
+        return a == r;
+      case mrb::OP_ARRAY: case mrb::OP_HASH:
+        if (a > r) continue;
+        return r < a + (nx.op == mrb::OP_HASH ? 2 : 1) * nx.args[1];
+      case mrb::OP_ARYPUSH: case mrb::OP_HASHADD:
+        if (a > r) continue;
+        return r > a && r <= a + (nx.op == mrb::OP_HASHADD ? 2 : 1) * nx.args[1];
+      default:
+        if ((nx.op == mrb::OP_BLOCK || is_load_or_move(nx.op)) && a != r) continue;
+        return false;
+    }
   }
   return false;
 }
@@ -3171,7 +3199,7 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
               for (unsigned arg = 1; arg <= n && all_syms; ++arg) {
                 const unsigned reg = base + arg;
                 bool found_sym = false;
-                for (std::size_t j = i; j-- > 0 && i - j <= 10;) {
+                for (std::size_t j = i; j-- > 0 && i - j <= n + 10;) {
                   const mrb::Insn &w = insns[j];
                   if (is_jump_op(w.op)) break;
                   if (w.args.empty() || w.args[0] != reg) continue;
