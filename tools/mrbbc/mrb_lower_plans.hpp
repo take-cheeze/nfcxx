@@ -5737,7 +5737,8 @@ EscPlan esc_plan(Shared &sh, const mrb::Irep &irep, Ctx &oc) {
 // site's safe bool says whether it is a method that keeps nothing it is passed, prod whether it hands back what it owns.
 bool esc_has_site(const Ctx &c) { return c.esc != nullptr && c.esc->sites.count(c.pc) != 0; }
 
-void esc_send_hook(Ctx &c, const std::string &id, const std::string &name, unsigned a, unsigned n) {
+// (known: the method's number when the site has proved it, and id is not read)
+void esc_send_hook(Ctx &c, const std::string &id, const std::string &name, unsigned a, unsigned n, int known) {
   if (c.esc == nullptr) return;
   const auto it = c.esc->sites.find(c.pc);
   if (it == c.esc->sites.end() || !it->second.call.guarded || it->second.call.name != name || it->second.call.a != a ||
@@ -5745,7 +5746,8 @@ void esc_send_hook(Ctx &c, const std::string &id, const std::string &name, unsig
     return;
   const EscSite &s = it->second;
   auto test = [&](const std::vector<int> &ids, const std::string &var) {
-    emit_id_in(c, id, ids, esc_set(var, true));
+    if (known < 0) emit_id_in(c, id, ids, esc_set(var, true));
+    else if (std::find(ids.begin(), ids.end(), known) != ids.end()) c.line(esc_set(var, true));
   };
   if (s.tracked) test(s.safe, s.safe_var);
   if (!s.prod_var.empty()) test(s.prod, s.prod_var);
