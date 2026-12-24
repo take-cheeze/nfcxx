@@ -167,7 +167,7 @@ index 6ac4813c..819fe36c 100644
 +extern void ConvertHIR_BindInstances(const ::HIR::Crate& crate, const ::std::vector<CachedFunction*>& fcns);
  extern void ConvertHIR_ResolveUFCS_SortImpls(::HIR::Crate& crate);
 diff --git a/src/mir/optimise.cpp b/src/mir/optimise.cpp
-index 67c0e14b..fd764601 100644
+index 67c0e14b..fdc7d877 100644
 --- a/src/mir/optimise.cpp
 +++ b/src/mir/optimise.cpp
 @@ -16,2 +16,5 @@
@@ -176,18 +176,335 @@ index 67c0e14b..fd764601 100644
 +#include <cstdio>
 +#include <unistd.h>
  #include <cmath>
-@@ -37,2 +40,5 @@ bool MIR_Optimise_BlockSimplify(::MIR::TypeResolve& state, ::MIR::Function& fcn)
+@@ -37,2 +40,7 @@ bool MIR_Optimise_BlockSimplify(::MIR::TypeResolve& state, ::MIR::Function& fcn)
  bool MIR_Optimise_Inlining(::MIR::TypeResolve& state, ::MIR::Function& fcn, bool minimal, const TransList* list=nullptr);
 +// (nfcxx) The callee-first inliner (at the end of this file): a function the inliner looks at is brought to its final
 +// form first. False: the function is being optimised further up the stack (a call cycle), and is not inlined.
 +static bool callee_first_request(const TransList_Function& ent);
++// The form of a function that its callers inline, where that is not its final one, or null.
++static const ::MIR::Function* callee_first_outline(const TransList_Function& ent);
  bool MIR_Optimise_SplitAggregates(::MIR::TypeResolve& state, ::MIR::Function& fcn);
-@@ -750,2 +756,4 @@ namespace
+@@ -750,2 +758,6 @@ namespace
                  *inline_hint = hir_fcn.m_markings.inline_type;
 +            if( !callee_first_request(*it->second) )
 +                return nullptr;
++            if( const auto* mir = callee_first_outline(*it->second) )
++                return mir;
              if( it->second->monomorphised.code ) {
-@@ -6364,2 +6372,266 @@ void MIR_OptimiseCrate(::HIR::Crate& crate, bool do_minimal_optimisation)
+@@ -1058,2 +1070,158 @@ bool MIR_Optimise_BlockSimplify(::MIR::TypeResolve& state, ::MIR::Function& fcn)
+ 
++// A lookup followed by a two-way match may call a second
++// helper on one arm (e.g. reserve on a vacant entry). Require
++// both arms to rejoin immediately after building their results.
++static bool lookup_with_fallback(const ::HIR::Path& path, const ::MIR::Function& fcn)
++{
++    const auto& blocks = fcn.blocks;
++    if( blocks.size() > 24 )
++        return false;
++    size_t statements = 0;
++    size_t calls[2], n = 0;
++    for(size_t i = 0; i < blocks.size(); ++i)
++    {
++        statements += blocks[i].statements.size();
++        if( statements > 64 )
++            return false;
++        const auto* call = blocks[i].terminator.opt_Call();
++        if( !call || call->fcn.is_Intrinsic() )
++            continue ;
++        if( n == 2 || !call->fcn.is_Path() || call->fcn.as_Path() == path )
++            return false;
++        calls[n++] = i;
++    }
++    if( n != 2 )
++        return false;
++    const auto& lookup = blocks[calls[0]].terminator.as_Call();
++    const auto& test = blocks.at(lookup.ret_block);
++    const auto* sw = test.terminator.opt_Switch();
++    if( !test.statements.empty() || !sw || sw->val != lookup.ret_val || sw->targets.size() != 2 )
++        return false;
++    if( sw->targets[0] != calls[1] && sw->targets[1] != calls[1] )
++        return false;
++    const auto fast = sw->targets[0] == calls[1] ? sw->targets[1] : sw->targets[0];
++    const auto slow = blocks[calls[1]].terminator.as_Call().ret_block;
++    const auto* a = blocks.at(fast).terminator.opt_Goto();
++    const auto* b = blocks.at(slow).terminator.opt_Goto();
++    return a && b && *a == *b && blocks.at(*a).terminator.is_Return();
++}
++
++// A small monomorphised routine can have many blocks just because
++// each intrinsic ends a block. Allow calls on diverging paths and
++// one helper around a conditional branch or a two-way switch.
++static bool small_fast_path(const ::HIR::Path& path, const ::MIR::Function& fcn, bool monomir)
++{
++    const auto& blocks = fcn.blocks;
++    if( monomir && lookup_with_fallback(path, fcn) )
++        return true;
++    if( blocks.size() > 20 )
++        return false;
++    size_t cost = 0;
++    bool guarded = false;
++    for(size_t i = 0; i < blocks.size(); ++i)
++    {
++        cost += blocks[i].statements.size();
++        if( cost > 56 )
++            return false;
++        const auto* call = blocks[i].terminator.opt_Call();
++        if( !call || call->fcn.is_Intrinsic() )
++            continue ;
++        if( !call->fcn.is_Path() || call->fcn.as_Path() == path )
++            return false;
++        if( blocks.at(call->ret_block).terminator.is_Diverge() )
++            continue ;
++        if( guarded )
++            return false;
++        for(const auto& pred : blocks)
++        {
++            if(const auto* branch = pred.terminator.opt_If())
++            {
++                if( (branch->bb_true == i && branch->bb_false == call->ret_block)
++                 || (branch->bb_false == i && branch->bb_true == call->ret_block) )
++                {
++                    guarded = true;
++                    break;
++                }
++            }
++        }
++        // The C backend has its own inliner. Keep its library
++        // builds independent of the monomir cost model.
++        if( monomir && !guarded )
++        {
++            // An enum consumer may call out in just one arm.
++            if( const auto* sw = blocks[0].terminator.opt_Switch() )
++            {
++                if( sw->targets.size() == 2 && sw->targets[0] != sw->targets[1]
++                 && (sw->targets[0] == i || sw->targets[1] == i) )
++                    guarded = true;
++            }
++            // Also expose a small wrapper that dispatches immediately
++            // on the result of its first call.
++            if( i == 0 && blocks.size() <= 8 )
++            {
++                if( const auto* sw = blocks.at(call->ret_block).terminator.opt_Switch() )
++                    guarded = sw->targets.size() == 2 && sw->val == call->ret_val;
++            }
++        }
++        cost += 12;
++        if( !guarded || cost > 56 )
++            return false;
++    }
++    return true;
++}
++
++// A body of up to three blocks: a few statements, or a call and what follows it.
++static bool small_body(const ::HIR::Path& path, const ::MIR::Function& fcn)
++{
++    if( fcn.blocks.size() == 1 )
++    {
++        return fcn.blocks[0].statements.size() < 10 && ! fcn.blocks[0].terminator.is_Goto();
++    }
++    else if( fcn.blocks.size() == 2 && fcn.blocks[0].terminator.is_Call() )
++    {
++        const auto& blk0_te = fcn.blocks[0].terminator.as_Call();
++        if( !fcn.blocks[1].terminator.is_Diverge() )
++            return false;
++        if( fcn.blocks[0].statements.size() + fcn.blocks[1].statements.size() > 10 )
++            return false;
++        // Detect and avoid simple recursion.
++        // - This won't detect mutual recursion - that also needs prevention.
++        // TODO: This is the pre-monomorph path, but we're comparing with the post-monomorph path
++        if( blk0_te.fcn.is_Path() && blk0_te.fcn.as_Path() == path )
++            return false;
++        return true;
++    }
++    else if( fcn.blocks.size() == 3 && fcn.blocks[0].terminator.is_Call() )
++    {
++        const auto& blk0_te = fcn.blocks[0].terminator.as_Call();
++        if( !(fcn.blocks[1].terminator.is_Diverge() || fcn.blocks[1].terminator.is_Return()) )
++            return false;
++        if( !(fcn.blocks[2].terminator.is_Diverge() || fcn.blocks[2].terminator.is_Return()) )
++            return false;
++        if( fcn.blocks[0].statements.size() + fcn.blocks[1].statements.size() + fcn.blocks[2].statements.size() > 10 )
++            return false;
++        // Detect and avoid simple recursion.
++        // - This won't detect mutual recursion - that also needs prevention.
++        // TODO: This is the pre-monomorph path, but we're comparing with the post-monomorph path
++        if( blk0_te.fcn.is_Path() && blk0_te.fcn.as_Path() == path )
++            return false;
++        return true;
++    }
++    return false;
++}
++
++// A leaf of some statements: what is inlined with no thought for what it does to its caller's size.
++static bool light_body(const ::MIR::Function& fcn)
++{
++    size_t statements = 0;
++    for(const auto& bb : fcn.blocks)
++    {
++        statements += bb.statements.size();
++        const auto* call = bb.terminator.opt_Call();
++        if( call && !call->fcn.is_Intrinsic() && !fcn.blocks.at(call->ret_block).terminator.is_Diverge() )
++            return false;
++    }
++    return statements <= 24;
++}
++
+ // --------------------------------------------------------------------
+@@ -1156,104 +1324,2 @@ bool MIR_Optimise_Inlining(::MIR::TypeResolve& state, ::MIR::Function& fcn, bool
+         }
+-        // A lookup followed by a two-way match may call a second
+-        // helper on one arm (e.g. reserve on a vacant entry). Require
+-        // both arms to rejoin immediately after building their results.
+-        static bool lookup_with_fallback(const ::HIR::Path& path, const ::MIR::Function& fcn)
+-        {
+-            const auto& blocks = fcn.blocks;
+-            if( blocks.size() > 24 )
+-                return false;
+-            size_t statements = 0;
+-            size_t calls[2], n = 0;
+-            for(size_t i = 0; i < blocks.size(); ++i)
+-            {
+-                statements += blocks[i].statements.size();
+-                if( statements > 64 )
+-                    return false;
+-                const auto* call = blocks[i].terminator.opt_Call();
+-                if( !call || call->fcn.is_Intrinsic() )
+-                    continue ;
+-                if( n == 2 || !call->fcn.is_Path() || call->fcn.as_Path() == path )
+-                    return false;
+-                calls[n++] = i;
+-            }
+-            if( n != 2 )
+-                return false;
+-            const auto& lookup = blocks[calls[0]].terminator.as_Call();
+-            const auto& test = blocks.at(lookup.ret_block);
+-            const auto* sw = test.terminator.opt_Switch();
+-            if( !test.statements.empty() || !sw || sw->val != lookup.ret_val || sw->targets.size() != 2 )
+-                return false;
+-            if( sw->targets[0] != calls[1] && sw->targets[1] != calls[1] )
+-                return false;
+-            const auto fast = sw->targets[0] == calls[1] ? sw->targets[1] : sw->targets[0];
+-            const auto slow = blocks[calls[1]].terminator.as_Call().ret_block;
+-            const auto* a = blocks.at(fast).terminator.opt_Goto();
+-            const auto* b = blocks.at(slow).terminator.opt_Goto();
+-            return a && b && *a == *b && blocks.at(*a).terminator.is_Return();
+-        }
+-
+-        // A small monomorphised routine can have many blocks just because
+-        // each intrinsic ends a block. Allow calls on diverging paths and
+-        // one helper around a conditional branch or a two-way switch.
+-        static bool small_fast_path(const ::HIR::Path& path, const ::MIR::Function& fcn, bool monomir)
+-        {
+-            const auto& blocks = fcn.blocks;
+-            if( monomir && lookup_with_fallback(path, fcn) )
+-                return true;
+-            if( blocks.size() > 20 )
+-                return false;
+-            size_t cost = 0;
+-            bool guarded = false;
+-            for(size_t i = 0; i < blocks.size(); ++i)
+-            {
+-                cost += blocks[i].statements.size();
+-                if( cost > 56 )
+-                    return false;
+-                const auto* call = blocks[i].terminator.opt_Call();
+-                if( !call || call->fcn.is_Intrinsic() )
+-                    continue ;
+-                if( !call->fcn.is_Path() || call->fcn.as_Path() == path )
+-                    return false;
+-                if( blocks.at(call->ret_block).terminator.is_Diverge() )
+-                    continue ;
+-                if( guarded )
+-                    return false;
+-                for(const auto& pred : blocks)
+-                {
+-                    if(const auto* branch = pred.terminator.opt_If())
+-                    {
+-                        if( (branch->bb_true == i && branch->bb_false == call->ret_block)
+-                         || (branch->bb_false == i && branch->bb_true == call->ret_block) )
+-                        {
+-                            guarded = true;
+-                            break;
+-                        }
+-                    }
+-                }
+-                // The C backend has its own inliner. Keep its library
+-                // builds independent of the monomir cost model.
+-                if( monomir && !guarded )
+-                {
+-                    // An enum consumer may call out in just one arm.
+-                    if( const auto* sw = blocks[0].terminator.opt_Switch() )
+-                    {
+-                        if( sw->targets.size() == 2 && sw->targets[0] != sw->targets[1]
+-                         && (sw->targets[0] == i || sw->targets[1] == i) )
+-                            guarded = true;
+-                    }
+-                    // Also expose a small wrapper that dispatches immediately
+-                    // on the result of its first call.
+-                    if( i == 0 && blocks.size() <= 8 )
+-                    {
+-                        if( const auto* sw = blocks.at(call->ret_block).terminator.opt_Switch() )
+-                            guarded = sw->targets.size() == 2 && sw->val == call->ret_val;
+-                    }
+-                }
+-                cost += 12;
+-                if( !guarded || cost > 56 )
+-                    return false;
+-            }
+-            return true;
+-        }
+-
+         static bool can_inline(const ::HIR::Path& path, const ::MIR::Function& fcn, const std::vector<::MIR::Param>& params, bool minimal)
+@@ -1269,40 +1335,6 @@ bool MIR_Optimise_Inlining(::MIR::TypeResolve& state, ::MIR::Function& fcn, bool
+ 
+-            // TODO: Allow functions that are just a switch on an input.
+-            if( fcn.blocks.size() == 1 )
+-            {
+-                return fcn.blocks[0].statements.size() < 10 && ! fcn.blocks[0].terminator.is_Goto();
+-            }
+-            else if( fcn.blocks.size() == 2 && fcn.blocks[0].terminator.is_Call() )
+-            {
+-                const auto& blk0_te = fcn.blocks[0].terminator.as_Call();
+-                if( !fcn.blocks[1].terminator.is_Diverge() )
+-                    return false;
+-                if( fcn.blocks[0].statements.size() + fcn.blocks[1].statements.size() > 10 )
+-                    return false;
+-                // Detect and avoid simple recursion.
+-                // - This won't detect mutual recursion - that also needs prevention.
+-                // TODO: This is the pre-monomorph path, but we're comparing with the post-monomorph path
+-                if( blk0_te.fcn.is_Path() && blk0_te.fcn.as_Path() == path )
+-                    return false;
++            if( small_body(path, fcn) )
+                 return true;
+-            }
+-            else if( fcn.blocks.size() == 3 && fcn.blocks[0].terminator.is_Call() )
+-            {
+-                const auto& blk0_te = fcn.blocks[0].terminator.as_Call();
+-                if( !(fcn.blocks[1].terminator.is_Diverge() || fcn.blocks[1].terminator.is_Return()) )
+-                    return false;
+-                if( !(fcn.blocks[2].terminator.is_Diverge() || fcn.blocks[2].terminator.is_Return()) )
+-                    return false;
+-                if( fcn.blocks[0].statements.size() + fcn.blocks[1].statements.size() + fcn.blocks[2].statements.size() > 10 )
+-                    return false;
+-                // Detect and avoid simple recursion.
+-                // - This won't detect mutual recursion - that also needs prevention.
+-                // TODO: This is the pre-monomorph path, but we're comparing with the post-monomorph path
+-                if( blk0_te.fcn.is_Path() && blk0_te.fcn.as_Path() == path )
+-                    return false;
+-                return true;
+-            }
+-            else
+-            {
+-            }
++            if( fcn.blocks.size() == 1 )
++                return false;
+ 
+@@ -1553,3 +1585,3 @@ bool MIR_Optimise_Inlining(::MIR::TypeResolve& state, ::MIR::Function& fcn, bool
+             if( !by_hint && !H::can_inline(path, *called_mir, te->args, minimal)
+-                && !(list && !minimal && H::small_fast_path(path, *called_mir, list->m_monomir)) )
++                && !(list && !minimal && small_fast_path(path, *called_mir, list->m_monomir)) )
+             {
+@@ -6364,2 +6396,323 @@ void MIR_OptimiseCrate(::HIR::Crate& crate, bool do_minimal_optimisation)
  
 +// --------------------------------------------------------------------
 +// (nfcxx) Callee-first inlining, with a cache of library instances
@@ -249,6 +566,12 @@ index 67c0e14b..fd764601 100644
 +            bool tainted = false;       // in a call cycle, or calls a function that is
 +            bool pure = false;          // an instance whose path names nothing of this crate
 +            bool cached = false;        // its MIR came from the cache
++            // A form of the function that is small enough to inline when its final form is not, because what it calls
++            // was inlined into it first: the function as it was written, or with only light callees inlined
++            // (light_body). Its callers take this form, and then what it calls, as they do when the list has them before
++            // it (HashMap::entry, which is a call and a match, and the lookup under it).
++            ::std::unique_ptr< ::MIR::Function>   outline;
++            bool takes_heavy = false;   // it calls a function that is inlined and is not light
 +        };
 +        const ::HIR::Crate* crate = nullptr;
 +        TransList*  list = nullptr;
@@ -256,6 +579,7 @@ index 67c0e14b..fd764601 100644
 +        ::std::unique_ptr< ::StaticTraitResolve>  mono_resolve;
 +        bool    do_inline = false;
 +        bool    first_phase = true;
++        bool    outlining = false;  // only light callees are inlined
 +        ::std::map<const TransList_Function*, Info>   info;
 +        ::std::vector<const TransList_Function*>  stack;
 +        ::std::string   crate_marker;
@@ -270,6 +594,7 @@ index 67c0e14b..fd764601 100644
 +            if( inf.state == 1 )
 +                return false;
 +            inf.state = 1;
++            bool small = false;
 +            auto& hir_fcn = *const_cast< ::HIR::Function*>(ent.ptr);
 +            ::std::string s = FMT(*ent.path);
 +            if( !ent.monomorphised.code && hir_fcn.m_code.m_mir && Trans_Monomorphise_Needed(ent) )
@@ -288,18 +613,30 @@ index 67c0e14b..fd764601 100644
 +                    }
 +                }
 +                Trans_Monomorphise_ListFunction(*mono_resolve, ent);
++                small = do_inline && first_phase && ent.monomorphised.code && is_small(ent);
 +            }
 +            stack.push_back(&ent);
 +            ::HIR::ItemPath ip(s);
 +            auto& mono_fcn = ent.monomorphised;
 +            if( mono_fcn.code )
 +            {
-+                for(unsigned n = 0; n < 5; n ++)
++                optimise(ip, mono_fcn);
++                // (not one in a call cycle: its callers could inline it into itself)
++                if( do_inline && first_phase && !inf.tainted && (small || inf.takes_heavy) && !is_small(ent) )
 +                {
-+                    bool did = do_inline && MIR_OptimiseInline(*resolve, ip, *mono_fcn.code, mono_fcn.arg_tys, mono_fcn.ret_ty, *list);
-+                    MIR_Cleanup(*resolve, ip, *mono_fcn.code, mono_fcn.arg_tys, mono_fcn.ret_ty);
-+                    if( !did )
-+                        break;
++                    // A function's MIR has no copy operation: it is monomorphised again
++                    auto final_form = ::std::move(ent.monomorphised);
++                    ent.monomorphised = CachedFunction();
++                    Trans_Monomorphise_ListFunction(*mono_resolve, ent);
++                    if( !small )
++                    {
++                        outlining = true;
++                        optimise(ip, ent.monomorphised);
++                        outlining = false;
++                    }
++                    if( small || is_small(ent) )
++                        inf.outline.reset(new ::MIR::Function(::std::move(*ent.monomorphised.code)));
++                    ent.monomorphised = ::std::move(final_form);
 +                }
 +            }
 +            else if( hir_fcn.m_code )
@@ -322,6 +659,21 @@ index 67c0e14b..fd764601 100644
 +            inf.state = 2;
 +            return true;
 +        }
++        void optimise(const ::HIR::ItemPath& ip, CachedFunction& fcn)
++        {
++            for(unsigned n = 0; n < 5; n ++)
++            {
++                bool did = do_inline && MIR_OptimiseInline(*resolve, ip, *fcn.code, fcn.arg_tys, fcn.ret_ty, *list);
++                MIR_Cleanup(*resolve, ip, *fcn.code, fcn.arg_tys, fcn.ret_ty);
++                if( !did )
++                    break;
++            }
++        }
++        bool is_small(const TransList_Function& ent) const
++        {
++            const auto& mir = *ent.monomorphised.code;
++            return small_body(*ent.path, mir) || small_fast_path(*ent.path, mir, list->m_monomir);
++        }
 +
 +        void save()
 +        {
@@ -333,6 +685,9 @@ index 67c0e14b..fd764601 100644
 +            {
 +                auto it = info.find(&*fcn_ent.second);
 +                if( it == info.end() || !it->second.pure || it->second.tainted || !fcn_ent.second->monomorphised.code )
++                    continue ;
++                // (the cache holds one form of a function)
++                if( it->second.outline )
 +                    continue ;
 +                if( !it->second.cached )
 +                {
@@ -423,7 +778,11 @@ index 67c0e14b..fd764601 100644
 +            }
 +        }
 +        for(auto& e : cf.info)
++        {
 +            e.second.state = 0;
++            e.second.outline.reset();
++            e.second.takes_heavy = false;
++        }
 +
 +        g_callee_first = &cf;
 +        for(auto& fcn_ent : list.m_functions)
@@ -449,12 +808,27 @@ index 67c0e14b..fd764601 100644
 +        auto& caller = cf->info[cf->stack.back()];
 +        if( !done || cf->info[&ent].tainted )
 +            caller.tainted = true;
++        if( cf->first_phase && done && ent.monomorphised.code && !light_body(*ent.monomorphised.code) )
++        {
++            if( cf->outlining )
++                return false;
++            if( cf->info[&ent].outline || cf->is_small(ent) )
++                caller.takes_heavy = true;
++        }
 +    }
 +    return done;
 +}
++static const ::MIR::Function* callee_first_outline(const TransList_Function& ent)
++{
++    auto* cf = g_callee_first;
++    if( !cf )
++        return nullptr;
++    auto it = cf->info.find(&ent);
++    return it != cf->info.end() ? it->second.outline.get() : nullptr;
++}
 +
  void MIR_OptimiseCrate_Inlining(const ::HIR::Crate& crate, TransList& list, bool post_save, bool do_inline)
-@@ -6422,2 +6694,8 @@ void MIR_OptimiseCrate_Inlining(const ::HIR::Crate& crate, TransList& list, bool
+@@ -6422,2 +6775,8 @@ void MIR_OptimiseCrate_Inlining(const ::HIR::Crate& crate, TransList& list, bool
  
 +    if( Trans_Monomorphise_Lazy(list) )
 +    {
