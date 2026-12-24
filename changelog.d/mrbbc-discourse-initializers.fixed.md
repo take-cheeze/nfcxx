@@ -42,3 +42,5 @@
   the world, as a file that waits
 - `mrbc_rb --mruby41`: a forward jump over more code than its 16 bits hold (aws-sdk-s3's endpoint rules) goes on through a nearer jump
 - mrbbc: `alias_method :require, :require` (bootsnap) of a builtin defines nothing; every `require` was a NoMethodError in a program that has one
+- In a program that names `remove_const`, the body of a `class << obj` no longer takes the constant scope of the class body around it. `itself(arg)` reaches the program's own method. `RUBY_REVISION`.
+- `scripts/pathb-c-split.rb` runs only as many functions at a time as the free memory holds, and `--resume` goes on from the objects of a stopped run.

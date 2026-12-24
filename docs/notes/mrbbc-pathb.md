@@ -681,8 +681,8 @@ region other than to its first instruction is refused.
 covered, except the overlay's class-variable guard.
 
 `tests/bc2cpp/mrbbc_classvars.rb` covers class variables (GETCV, SETCV, `@@x ||=` and `defined?(@@x)`). A
-class variable is a node on the class's list under its `@@` name, and its scope is `self`, which must be a class. So a
-method of a subclass names the subclass where CRuby names the defining class: a known difference, not covered. `@@x ||= v`
+class variable is a node on the class's list under its `@@` name, and its scope is the class or module the code is written in (`mrbbc_cvar_scope`), whatever `self`
+is; the lookup goes up its ancestors, modules included (tests/mrbbc/lower/cvar_lexical.rb). `@@x ||= v`
 compiles, as in mruby, to a handler that takes every error around GETCV. `EXCEPT` gives nil for an error class the
 runtime has no object for, so that handler works. 6 cases, 36 comparisons. `Hash#to_a` is lowered with run-time dispatch: an Array is its own `to_a`, a Hash gives its `[key, value]` pairs, and any
 other receiver raises `NotImplementedError` when reached. So `(1..3).to_a` compiles and fails at run time, not at build time
@@ -2762,6 +2762,9 @@ builtin iterator yields (`iter_inline` in `mrb_lower_plans.hpp`):
   the runtime's iterator returns at once: a `break` is taken there (its home is this frame), a `return` from the block
   passes on to the function's unwind exit, and `next` is the block's own return. An exception unwinds through the loop as
   through the runtime's. `block_given?` and `yield` in the block read the method's block slot in the frame, as before.
+- **For size** (`--shared-dispatch`), a site whose loop needs nothing of its own (no disp, no unboxed Float result, no
+  unmade rest parameter) calls `mrbbc_it_run`, which runs the same steps, and both paths share one block site. `Klass.new`
+  of a program with several `initialize`s is one call there too (`mrbbc_new_site`; tests/mrbbc/lower/size_loops_new.rb).
 - **The other path.** When `mrbbc_it_begin` answers 0 (a Hash, a Range, a Set, a String, a Lazy, an object), the `BLOCK`
   that the site left out is made there (`emit_iter_closure`, the `OP_BLOCK` case's `mrbbc_block` and `mrbbc_clo_own_top`),
   and lower_send's call runs as it did. The `OP_BLOCK` case emits nothing for a site's block.
@@ -3869,8 +3872,8 @@ In a define_method body and the blocks in it, as in CRuby:
 - A zsuper is CRuby's RuntimeError `implicit argument passing of super from method defined by define_method() is not
   supported. Specify all arguments explicitly.` (`mrbbc_dm_zsuper`, at its ARGARY). mrbc compiles a zsuper with ARGARY only
   when a method of parameters encloses it; elsewhere (a class body, a method of none) it compiles `super` as it compiles
-  `super()`, so a SUPER of no arguments there is refused (`err/define_method_super.rb`): the one raises in CRuby, the other
-  calls.
+  `super()`, and both call (`define_method_super_none.rb`). `mrbc_rb --mruby41` writes an ARGARY of no parameters for the
+  bare one, which raises (`tests/mrbbc/gem_forms/nokey_parameter.rb`).
 - `yield` and `block_given?` read the block of the method the body was made in, as any block's do (CRuby's: not the block
   the defined method's call gives, which only a `&b` parameter takes). A body made in a class body has none (its
   `block_given?` is false; its `yield` is CRuby's SyntaxError), one made in a method has that method's, also after the
@@ -3879,8 +3882,7 @@ In a define_method body and the blocks in it, as in CRuby:
   one in a block value used as the body (`define_method(:m, &b)`) too (`mrbbc_dm_call` takes a break whose target is the
   frame the block was made in).
 
-Refused in a define_method body: a `&nil` parameter, and a SUPER of no arguments where mrbc does not tell a zsuper from
-`super()` (above). A name made at run time (`define_method("#{n}?")`) is defined, but self calls of it are not
+Refused in a define_method body: a `&nil` parameter. A name made at run time (`define_method("#{n}?")`) is defined, but self calls of it are not
 lowered (the closed world needs the name); `__send__`, `send` and `public_send` reach it.
 
 `proc { ... }` (a self call with a literal block, the program not defining `proc`) is the block itself, as `Proc.new` is in
@@ -4483,7 +4485,8 @@ unlimited with a rest; a lambda or a method gives min when min == max, a proc mi
 `**` and `&` are named so. A block is a lambda when it is a `->` body or the literal block of `lambda { }` (or made
 strict by `mrbbc_lambda`). A block given as `&:name` (a Symbol here) is Symbol#to_proc's lambda: arity -2,
 `[[:req], [:rest]]`. A Method of a builtin has unnamed parameters by its arity, an accessor's by its counts.
-`lambda?` of a Method value and a block with `&nil` or `**nil` raise NotImplementedError. `proc_arity.rb` (CRuby's
+`lambda?` of a Method value and a block with `&nil` raise NotImplementedError. A `**nil` parameter (`--mruby41`) is
+`nokey`: keywords given to the body are CRuby's ArgumentError (`mrbbc_nokey`, at its KEYEND). `proc_arity.rb` (CRuby's
 output, `.want`).
 
 - `BLOCK a b` fills a 32-byte closure in a slot of the caller's frame (`mrbbc_block`: the block number, a copy of R(0)
@@ -4919,6 +4922,14 @@ other receiver is NoMethodError at run time, as with every builtin here; a name 
 - Kernel `hash` of self (a program that does not define `hash`): the explicit `self.hash`, Object#hash, the one Hash keys and
   `eql?` use (a Struct's or a Data's of its members).
 
+- By the same table (`core_more_method`), as CRuby's: `gcd`, `lcm`, `gcdlcm`, `remainder`, `pred`, `next_float`,
+  `prev_float`, `Integer.sqrt`; `hex`, `oct`, `prepend` of several, `upto` of Strings; `assoc`, `rassoc`, `fetch` with a
+  block, `repeated_permutation`, `repeated_combination`; `fetch_values`, `store`, `shift`, `replace`, `flatten`,
+  `transform_keys` with a Hash, `merge` of several; `Range#overlap?`, `cover?` of a Range (tests/mrbbc/lower/core_*_more.rb).
+- `sum` compensates its Floats as CRuby's (Kahan-Babuska from the first Float), so `[0.1, 0.2, 0.3].sum` is 0.6.
+- `Class#inherited` runs for a class body and `Class.new`, before the body (inherited_hook.rb).
+- `&x` calls `to_proc` of a Hash or of an object once, before the call (`mrbbc_to_block`, block_to_proc.rb).
+
 `core_forms_more.rb`, rterr/ary_sample_negative.rb and rterr/cvar_get_bad_name.rb (CRuby's run and errors: the pinned mruby has
 no sample or class_variable_get) cover these.
 
@@ -5002,6 +5013,12 @@ them, so their tests have CRuby `.want` files):
   `alias_method` (its old name), `private`, `public`, `protected`, `module_function`, `private_class_method`, and
   `define_method` (its name replaces the def of that name). A send of one by a literal name (`send(:remove_method,
   name)`, `send(:private, name)`) counts as the call does. Other programs' symbol tables hold no such strings.
+  `--literal-respond-to` says that `respond_to?` is only given names the program wrote (a literal, wherever it came from), so a
+  computed operand of it keeps nothing; a name made at run time is then a NotImplementedError. (The flag of the same name of
+  `scripts/mrbbc-used-builtins.rb` says it to the runtime's method lists.)
+  A method whose name the runtime itself looks up (`to_ary`, `coerce`, `first`: `mrbbc_runtime_names.inc`, written by
+  `scripts/mrbbc-runtime-names.rb`) keeps its string in any mode, and so does a private or protected one, for its NoMethodError;
+  `--no-private-names` drops those (the error shows `<sym>`).
 - `method_defined?(name)` and `method_defined?(name, inherit)` of a class or module (`mrbbc_mod_query`): as CRuby's, true
   for a public or protected instance method only (the pinned mruby counts a private one too), whether the method is the
   class's own, inherited, an included module's, an `attr_*` or a `define_method` one; one made private later (`private

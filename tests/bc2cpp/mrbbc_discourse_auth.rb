@@ -177,7 +177,7 @@ Dir.mktmpdir('mrbbc-discourse-auth') do |dir|
       end
     end
   end
-  %w[array_filter array_filter_map array_flat_map array_auth_queries].each do |name|
+  %w[array_filter array_filter_map array_flat_map array_auth_queries array_max_arity].each do |name|
     source = File.join(root, "tests/mrbbc/lower/#{name}.rb")
     lines = File.readlines(source)
     printable = File.join(dir, "#{name}.rb")

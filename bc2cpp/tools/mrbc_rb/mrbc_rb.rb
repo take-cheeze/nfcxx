@@ -4932,11 +4932,12 @@ module MrbcRb
       implicit_rest = rest.is_a?(Prism::ImplicitRestNode)
       rest = nil if implicit_rest
       keyword_rest = params&.keyword_rest
-      keyword_rest = nil if extended? && keyword_rest.is_a?(Prism::NoKeywordsParameterNode) # `**nil`
+      # `**nil`: an unnamed `**` that must be empty (a KEYEND with no named keyword: ArgumentError for one given)
+      nokey = extended? && keyword_rest.is_a?(Prism::NoKeywordsParameterNode)
       block = params&.block
       forwarding = keyword_rest.is_a?(Prism::ForwardingParameterNode)
       raise Unsupported, 'rest parameter' unless rest.nil? || rest.is_a?(Prism::RestParameterNode)
-      raise Unsupported, 'keyword rest parameter' unless keyword_rest.nil? || forwarding ||
+      raise Unsupported, 'keyword rest parameter' unless keyword_rest.nil? || forwarding || nokey ||
                                                           keyword_rest.is_a?(Prism::KeywordRestParameterNode)
       raise Unsupported, 'destructuring parameter' unless (requireds + posts).all? { |r| plain_or_marg?(r) }
       raise Unsupported, 'parameter kind' unless optionals.all?(Prism::OptionalParameterNode) &&
@@ -4945,7 +4946,7 @@ module MrbcRb
 
       rest_name = forwarding ? :* : (rest && (rest.name || :*))
       rest_name = IMPLICIT_REST_NAME if implicit_rest && extended?
-      kwrest_name = forwarding ? :** : (keyword_rest && (keyword_rest.name || :**))
+      kwrest_name = forwarding || nokey ? :** : (keyword_rest && (keyword_rest.name || :**))
       nil_block = block.is_a?(Prism::BlockParameterNode) && block.name == NIL_BLOCK_NAME.to_sym
       block_name = forwarding ? :& : (block && !nil_block ? (block.name || :&) : nil)
       required_names = numbered.positive? ? (1..numbered).map { |i| :"_#{i}" } : requireds.map { |r| r.is_a?(Prism::MultiTargetNode) ? nil : r.name }
@@ -4974,6 +4975,7 @@ module MrbcRb
       @ainfo = method_ainfo(requireds.size + optionals.size, rest_name, posts.size, keywords.empty? && !kwrest_name ? [] : [nil], block_name)
       method_optionals(optionals) unless optionals.empty?
       method_keywords(keywords, pre.size, kwrest_name) unless keywords.empty?
+      emit(:KEYEND) if nokey
       emit(:MOVE, local_register(block_name), pre.size + 1) if block_name
       requireds.each_with_index { |r, i| destructure_parameter(r, i + 1) if r.is_a?(Prism::MultiTargetNode) }
       first_post = requireds.size + optionals.size + (rest_name ? 1 : 0) + 1
@@ -6101,6 +6103,12 @@ module MrbcRb
             emit(:LOADNIL, pos + 2) if ainfo[13].zero?
           end
           @sp = pos + (ainfo.odd? ? 2 : 1) # push() for the block, whose register follows the keywords' slot
+        elsif extended? && (scope.nil? || lv.positive?)
+          # in a block, a super that passes nothing is told from `super()` by an ARGARY of no parameters: in a define_method
+          # body it is CRuby's RuntimeError
+          emit(:ARGARY, pos, lv & 0xf)
+          @nregs = [@nregs, pos + 3].max
+          @sp = pos + 1
         else
           @sp = pos
           unless literal

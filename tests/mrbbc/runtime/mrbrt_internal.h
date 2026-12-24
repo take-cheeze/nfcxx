@@ -989,6 +989,7 @@ RT_SHARED int time_responds(const char *name);
 RT_SHARED int time_send0(MV *dst, const MV *recv, int m);
 RT_SHARED int time_send_gem(MV *dst, const MV *argv, long argc, long kw, const char *name);
 RT_SHARED MV to_s_string(const MV *v);
+RT_SHARED int int_sqrt(MV *dst, const MV *recv, const char *name, const MV *n);
 RT_SHARED const char *type_text(const MV *v);
 RT_SHARED unsigned long utf8_codepoint(const char *p, long len);
 RT_SHARED int64_t utf8_decode(const unsigned char *p, long n, long *pos);
