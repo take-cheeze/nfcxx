@@ -1853,6 +1853,17 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.line("))");
     } else {
       c.line("(let " + sd_id + " int " + call + ")");
+      if (has_blk && g_shared_dispatch) {
+        // one block site after both paths: a call that finds no method (a negative id) leaves no exit pending
+        const std::string rest = without_last_site(c, fb), miss = c.fresh();
+        c.line("(let " + miss + " bool (lt.s int " + sd_id + " (const int 0)))");
+        c.line("(if " + miss + " (then");
+        c.body << rest;
+        c.line("))");
+        if (mm_guard) c.line("))");  // (rest opens it)
+        emit_block_site(c, c.reg(a), in.pc + in.len);
+        return;
+      }
       if (has_blk) {
         emit_block_site(c, c.reg(a), in.pc + in.len);
       } else if (!(direct_m >= 0 && !native && !file_io_read(name) && !g_module_mode &&

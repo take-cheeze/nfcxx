@@ -1686,6 +1686,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         const unsigned n = has_c ? (x[2] & 0x0f) : 0;
         const unsigned k = has_c ? (x[2] >> 4) : 0;
         // send(:attr_accessor, :z) in a class body is the attr_accessor of its literal name (the attr site of this call)
+        if (in.op == mrb::OP_SSENDB) emit_to_block(c, insns, idx, block_reg(x[0], n, k), blk_holds);
         std::string name = method_name(x[1]);
         if (kind == Kind::Class && sh.attr_sites.count({&irep, in.pc}) != 0) name = attr_call_name(irep, insns, idx);
         emit_gem_guard(c, c.reg(0), name);
@@ -1784,9 +1785,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           break;
         }
         // block_given? is the Kernel method that reads the frame's block: the frame's own block, or none at the top level
-        // defined?(@@x) is __defined_cvar_scope.class_variable_defined?(:@@x): the scope is self (see GETCV)
+        // defined?(@@x) is __defined_cvar_scope.class_variable_defined?(:@@x): the scope is GETCV's
         if (name == "__defined_cvar_scope" && in.op == mrb::OP_SSEND0 && sh.defined.count(name) == 0) {
-          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + emit_cvar_scope(c, sh, irep) + ")");
           break;
         }
         // global_variables, Kernel's: the globals set so far (defined?($x) is global_variables.include?(:$x))
@@ -2933,6 +2934,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         const bool has_c = in.op != mrb::OP_SEND0;
         const unsigned n = has_c ? (x[2] & 0x0f) : 0;
         const unsigned k = has_c ? (x[2] >> 4) : 0;
+        if (in.op == mrb::OP_SENDB) emit_to_block(c, insns, idx, block_reg(x[0], n, k), blk_holds);
         const std::string name = method_name(x[1]);
         emit_gem_guard(c, c.reg(x[0]), name);
         if (!g_module_mode && (kind == Kind::Main || kind == Kind::Class) && k == 0 && n != 15 &&
@@ -3266,12 +3268,13 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
       }
       case mrb::OP_GETCV:
       case mrb::OP_SETCV: {
-        // R[a] = @@Syms[b] (GETCV), or @@Syms[b] = R[a] (SETCV), with self (R(0)) as the scope (mrbbc_getcv, mrbbc_setcv)
+        // R[a] = @@Syms[b] (GETCV), or @@Syms[b] = R[a] (SETCV), of the class the body is written in (emit_cvar_scope)
+        const std::string cls = emit_cvar_scope(c, sh, irep);
         const std::string sym = "@\"" + symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\"";
         if (in.op == mrb::OP_GETCV) {
-          c.line("(eval (call void &\"mrbbc_getcv\" " + c.reg(x[0]) + " " + c.reg(0) + " " + sym + "))");
+          c.line("(eval (call void &\"mrbbc_getcv\" " + c.reg(x[0]) + " " + cls + " " + sym + "))");
         } else {
-          c.line("(eval (call void &\"mrbbc_setcv\" " + c.reg(0) + " " + sym + " " + c.reg(x[0]) + "))");
+          c.line("(eval (call void &\"mrbbc_setcv\" " + cls + " " + sym + " " + c.reg(x[0]) + "))");
         }
         break;
       }

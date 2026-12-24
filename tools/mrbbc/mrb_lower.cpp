@@ -102,7 +102,11 @@ constexpr int kXSliceBang = 0, kXRotate = 1, kXRotateBang = 2, kXUnshift = 3, kX
 constexpr int kCmBacktrace = 0, kCmException = 1, kCmReverseEach = 2, kCmClamp = 3, kCmTruncate = 4, kCmSelectBang = 5,
               kCmKeepIf = 6, kCmFilterBang = 7, kCmMin = 8, kCmMax = 9, kCmMinmax = 10, kCmMinmaxBy = 11, kCmOneP = 12,
               kCmEachEntry = 13, kCmChunkWhile = 14, kCmCycle = 15, kCmFlatten = 16, kCmFlattenBang = 17, kCmPermutation = 18,
-              kCmFdiv = 19, kCmDigits = 20, kCmPow = 21;
+              kCmFdiv = 19, kCmDigits = 20, kCmPow = 21, kCmGcd = 22, kCmLcm = 23, kCmGcdlcm = 24, kCmRemainder = 25,
+              kCmPred = 26, kCmNextFloat = 27, kCmPrevFloat = 28, kCmAssoc = 29, kCmRassoc = 30, kCmSum = 31, kCmAnyP = 32,
+              kCmFetchValues = 33, kCmTransformKeys = 34, kCmDefaultProc = 35, kCmStore = 36, kCmHex = 37, kCmOct = 38,
+              kCmOverlapP = 39, kCmIdentityP = 40, kCmUpto = 41, kCmDownto = 42, kCmPush = 43, kCmMerge = 44,
+              kCmMergeBang = 45, kCmRepPerm = 46, kCmRepComb = 47;
 // The code of a name with n arguments and a block or none, or -1: those whose other counts have a builtin of their own (min,
 // one?, flatten, ...) are here only at the counts it does not take.
 int core_more_method(const std::string &name, unsigned n, bool has_blk) {
@@ -116,7 +120,17 @@ int core_more_method(const std::string &name, unsigned n, bool has_blk) {
               {"one?", kCmOneP, 0, 1, 1}, {"each_entry", kCmEachEntry, 2, 0, 0}, {"chunk_while", kCmChunkWhile, 1, 0, 0},
               {"cycle", kCmCycle, 2, 0, 1}, {"flatten", kCmFlatten, 0, 1, 1}, {"flatten!", kCmFlattenBang, 0, 1, 1},
               {"permutation", kCmPermutation, 2, 0, 1}, {"fdiv", kCmFdiv, 0, 1, 1}, {"digits", kCmDigits, 0, 0, 1},
-              {"pow", kCmPow, 0, 1, 2}};
+              {"pow", kCmPow, 0, 1, 2}, {"gcd", kCmGcd, 0, 1, 1}, {"lcm", kCmLcm, 0, 1, 1}, {"gcdlcm", kCmGcdlcm, 0, 1, 1},
+              {"remainder", kCmRemainder, 0, 1, 1}, {"pred", kCmPred, 0, 0, 0}, {"next_float", kCmNextFloat, 0, 0, 0},
+              {"prev_float", kCmPrevFloat, 0, 0, 0}, {"assoc", kCmAssoc, 0, 1, 1}, {"rassoc", kCmRassoc, 0, 1, 1},
+              {"sum", kCmSum, 2, 1, 1}, {"any?", kCmAnyP, 1, 1, 1}, {"fetch_values", kCmFetchValues, 2, 0, 14},
+              {"transform_keys", kCmTransformKeys, 2, 1, 1}, {"default_proc", kCmDefaultProc, 0, 0, 0},
+              {"store", kCmStore, 0, 2, 2}, {"hex", kCmHex, 0, 0, 0}, {"oct", kCmOct, 0, 0, 0},
+              {"overlap?", kCmOverlapP, 0, 1, 1}, {"compare_by_identity?", kCmIdentityP, 0, 0, 0}, {"upto", kCmUpto, 0, 1, 1},
+              {"downto", kCmDownto, 0, 1, 1}, {"push", kCmPush, 0, 0, 0}, {"append", kCmPush, 0, 0, 0},
+              {"merge", kCmMerge, 2, 0, 0}, {"merge", kCmMerge, 2, 2, 14}, {"merge!", kCmMergeBang, 2, 0, 0},
+              {"merge!", kCmMergeBang, 2, 2, 14}, {"update", kCmMergeBang, 2, 0, 0}, {"update", kCmMergeBang, 2, 2, 14},
+              {"repeated_permutation", kCmRepPerm, 2, 1, 1}, {"repeated_combination", kCmRepComb, 2, 1, 1}};
   for (const auto &r : rows) {
     if (name == r.name && n >= r.lo && n <= r.hi && (r.blk == 2 || (r.blk == 1) == has_blk)) return r.code;
   }
@@ -206,7 +220,7 @@ constexpr int kModMethodDefined = 0, kModConstDefined = 1, kModPrivateMethodDefi
 // The one-argument reflection methods (enum mrbbc_reflection): is_a? and kind_of?, respond_to? and instance_of?.
 constexpr int kRIsA = 0, kRRespondTo = 1, kRInstanceOf = 2;
 // The one-argument methods of a Regexp or a MatchData (enum mrbbc_regex): =~, ===, match? and match.
-constexpr int kRxMatchOp = 0, kRxEqq = 1, kRxMatchP = 2, kRxMatch = 3;
+constexpr int kRxMatchOp = 0, kRxEqq = 1, kRxMatchP = 2, kRxMatch = 3, kRxSplatEqq = 4;
 
 
 // What a function lowers: the main program, a method body (its argv and blk parameters) or a block body (its argv, argc
@@ -707,6 +721,7 @@ struct Shared {
   std::vector<std::pair<std::size_t, std::size_t>> guard_syms;  // (place in guard_rows, a symbol's first-use number)
   std::vector<std::size_t> sym_final;                // --sym-ids: a first-use number's index (number_sym_ids)
   bool shared_init = false;
+  bool new_site = false;     // a new calls mrbbc_new_site
   // a Proc#arity, parameters or lambda? (or Method#arity, parameters) call: the parameter lists of the blocks and the methods
   // are data items (mrbbc_blk_shapes, mrbbc_meth_shapes; param_shapes_data)
   bool param_shapes = false;
@@ -975,6 +990,7 @@ struct Ctx {
   // a name unique in the function, for the slots of a call that is lowered more than once (the candidates of a dynamic name)
   std::string uniq() { return "u" + std::to_string(next++); }
   void line(const std::string &s) { body << "  " << s << "\n"; }
+  std::string last_site;  // the text of the last emit_block_site
 
   // The address of R(i): the frame's slot i, defined by the prologue as the register kFirstReg + i (the emitter names
   // registers by number only), checked against the irep's register count. With a register map (inlining), R(i) is the
@@ -3858,7 +3874,7 @@ bool reflection_method(const std::string &name, int &which) {
 bool regex_method(const std::string &name, int &which) {
   static const NameCode kCodes[] = {
       {"=~", kRxMatchOp}, {"===", kRxEqq},
-      {"__case_eqq", kRxEqq},  // mruby's case/when tests with __case_eqq
+      {"__case_eqq", kRxSplatEqq},  // `when *list` and `rescue *list`
       {"match?", kRxMatchP}, {"match", kRxMatch},
   };
   return name_code(kCodes, name, which);
@@ -7016,6 +7032,15 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
         << "  (let %8 int (const int 1))\n"
         << "  (if %6 (then (set %7 %8)))\n"
         << "  (return %7))\n";
+    if (sh.new_site) {
+      out << "(function \"mrbbc_new_site\" (ret int) (params (param %0 \"at\" (ptr (struct \"MV\")))"
+          << " (param %1 \"ret\" (ptr (struct \"MV\"))) (param %2 \"argc\" long))\n"
+          << "  (let %3 int (call int &\"mrbbc_new_make\" %0 %2))\n"
+          << "  (let %4 bool (ne int %3 (const int 0)))\n"
+          << "  (if %4 (then (return (const int 0))))\n"
+          << "  (let %5 int (call int &\"mrbbc_shared_init\" %1 %0 %2 (const long 0)))\n"
+          << "  (return %5))\n";
+    }
     sh.functions += out.str();
   }
   const std::string fc_sym_ty = sym_send_fn("") == "_i" ? "int" : "(ptr (const char))";

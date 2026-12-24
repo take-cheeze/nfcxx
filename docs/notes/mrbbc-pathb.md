@@ -645,8 +645,8 @@ region other than to its first instruction is refused.
 covered, except the overlay's class-variable guard.
 
 `tests/bc2cpp/mrbbc_classvars.rb` covers class variables (GETCV, SETCV, `@@x ||=` and `defined?(@@x)`). A
-class variable is a node on the class's list under its `@@` name, and its scope is `self`, which must be a class. So a
-method of a subclass names the subclass where CRuby names the defining class: a known difference, not covered. `@@x ||= v`
+class variable is a node on the class's list under its `@@` name, and its scope is the class or module the code is written in (`mrbbc_cvar_scope`), whatever `self`
+is; the lookup goes up its ancestors, modules included (tests/mrbbc/lower/cvar_lexical.rb). `@@x ||= v`
 compiles, as in mruby, to a handler that takes every error around GETCV. `EXCEPT` gives nil for an error class the
 runtime has no object for, so that handler works. 6 cases, 36 comparisons. `Hash#to_a` is lowered with run-time dispatch: an Array is its own `to_a`, a Hash gives its `[key, value]` pairs, and any
 other receiver raises `NotImplementedError` when reached. So `(1..3).to_a` compiles and fails at run time, not at build time
@@ -2674,6 +2674,9 @@ builtin iterator yields (`iter_inline` in `mrb_lower_plans.hpp`):
   the runtime's iterator returns at once: a `break` is taken there (its home is this frame), a `return` from the block
   passes on to the function's unwind exit, and `next` is the block's own return. An exception unwinds through the loop as
   through the runtime's. `block_given?` and `yield` in the block read the method's block slot in the frame, as before.
+- **For size** (`--shared-dispatch`), a site whose loop needs nothing of its own (no disp, no unboxed Float result, no
+  unmade rest parameter) calls `mrbbc_it_run`, which runs the same steps, and both paths share one block site. `Klass.new`
+  of a program with several `initialize`s is one call there too (`mrbbc_new_site`; tests/mrbbc/lower/size_loops_new.rb).
 - **The other path.** When `mrbbc_it_begin` answers 0 (a Hash, a Range, a Set, a String, a Lazy, an object), the `BLOCK`
   that the site left out is made there (`emit_iter_closure`, the `OP_BLOCK` case's `mrbbc_block` and `mrbbc_clo_own_top`),
   and lower_send's call runs as it did. The `OP_BLOCK` case emits nothing for a site's block.
@@ -4793,6 +4796,14 @@ other receiver is NoMethodError at run time, as with every builtin here; a name 
   broken one, where the pinned mruby gives -1), a BINARY or US-ASCII String's bytes.
 - Kernel `hash` of self (a program that does not define `hash`): the explicit `self.hash`, Object#hash, the one Hash keys and
   `eql?` use (a Struct's or a Data's of its members).
+
+- By the same table (`core_more_method`), as CRuby's: `gcd`, `lcm`, `gcdlcm`, `remainder`, `pred`, `next_float`,
+  `prev_float`, `Integer.sqrt`; `hex`, `oct`, `prepend` of several, `upto` of Strings; `assoc`, `rassoc`, `fetch` with a
+  block, `repeated_permutation`, `repeated_combination`; `fetch_values`, `store`, `shift`, `replace`, `flatten`,
+  `transform_keys` with a Hash, `merge` of several; `Range#overlap?`, `cover?` of a Range (tests/mrbbc/lower/core_*_more.rb).
+- `sum` compensates its Floats as CRuby's (Kahan-Babuska from the first Float), so `[0.1, 0.2, 0.3].sum` is 0.6.
+- `Class#inherited` runs for a class body and `Class.new`, before the body (inherited_hook.rb).
+- `&x` calls `to_proc` of a Hash or of an object once, before the call (`mrbbc_to_block`, block_to_proc.rb).
 
 `core_forms_more.rb`, rterr/ary_sample_negative.rb and rterr/cvar_get_bad_name.rb (CRuby's run and errors: the pinned mruby has
 no sample or class_variable_get) cover these.

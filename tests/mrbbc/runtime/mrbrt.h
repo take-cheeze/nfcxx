@@ -154,6 +154,8 @@ void mrbbc_ensure_reraise(const MV *pending, const MrbbcCallError *error);
 void mrbbc_ensure_save(MV *flag, MV *root, MrbbcCallError *dst, const MrbbcCallError *src);
 void mrbbc_copy_error(MrbbcCallError *dst, const MrbbcCallError *src);
 /* Class variables (mrb_lower.cpp: GETCV, SETCV and defined?(@@x) through class_variable_defined?): self is the class. */
+void mrbbc_cvar_scope(MV *dst, const MV *self, const char *scope);
+void mrbbc_cvar_scope_i(MV *dst, const MV *self, int scope);
 void mrbbc_getcv(MV *dst, const MV *self, const char *name);
 void mrbbc_setcv(const MV *self, const char *name, const MV *val);
 void mrbbc_cvar_defined(MV *dst, const MV *scope, const MV *name);
@@ -461,6 +463,7 @@ int mrbbc_enum_named(MV *ret, const MV *recv, const MV *name, const MV *blk);
 int mrbbc_is_nil_value(const MV *v);
 /* Method#arity, owner and receiver, and to_proc (a Method or a Proc itself). */
 enum mrbbc_method_query { MRBBC_MQ_ARITY, MRBBC_MQ_OWNER, MRBBC_MQ_RECEIVER, MRBBC_MQ_TO_PROC };
+void mrbbc_to_block(MV *slot);
 void mrbbc_method_query(MV *dst, const MV *recv, int which);
 /* Proc#arity (which 0), parameters (1) and lambda? (2), and Method#arity and parameters, from the lowered module's parameter
  * lists (bshapes: mrbbc_blk_shapes, a line per block; mshapes: mrbbc_meth_shapes, a line per method; mrb_lower.cpp's
@@ -815,7 +818,7 @@ enum mrbbc_modop { MRBBC_MO_SINGLETON_P, MRBBC_MO_ATTR_READER, MRBBC_MO_ATTR_WRI
 void mrbbc_undef_singleton(MV *dst, MV *argv, long argc);
 void mrbbc_mod_op(MV *dst, const MV *recv, MV *argv, long argc, int op, int rid, int wid, const char *shadow);
 /* The methods of a Regexp or a MatchData that take one argument (enum mrbbc_regex): =~, ===, match? and match. */
-enum mrbbc_regex { MRBBC_RX_MATCH_OP, MRBBC_RX_EQQ, MRBBC_RX_MATCH_P, MRBBC_RX_MATCH };
+enum mrbbc_regex { MRBBC_RX_MATCH_OP, MRBBC_RX_EQQ, MRBBC_RX_MATCH_P, MRBBC_RX_MATCH, MRBBC_RX_SPLAT_EQQ /* `when *list` */ };
 /* recv OP arg for those methods: a Regexp receiver (any String or Symbol argument, nil for =~ and match), or a String
  * receiver with a Regexp argument for =~, match and match?. Any other receiver of === is == (or kind_of? for a class). */
 void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which);
@@ -1431,12 +1434,15 @@ enum {
   MRBBC_IT_PAIRS2 = 256, MRBBC_IT_SLOTS = 10
 };
 long mrbbc_it_begin(MV *st, const MV *recv, const MV *args, const MV *self, int kind);
+typedef void (*MrbbcItBlock)(MV *ret, MV *argv, long argc, MV *frame, MV *home, MV *disp);
+int mrbbc_it_run(MV *st, MV *dst, int desc, MrbbcItBlock fn, MV *frame, const MV *self, MV *home);
 int mrbbc_it_ary(MV *st);
 int mrbbc_it_next(MV *st);
 int mrbbc_it_each(MV *st);
 int mrbbc_it_int(MV *st, int kind);
 void mrbbc_it_push(MV *st);
 int mrbbc_it_post(MV *st);
+void mrbbc_it_sum_set(MV *st, double f, double c);
 void mrbbc_it_end(MV *dst, MV *st);
 void mrbbc_it_disp(void *disp, MV *outer, const MV *pdisp, long nd);
 long mrbbc_it_vbegin(MV *st, const MV *recv, const MV *args, const MV *self, int kind, const MV *ext);
@@ -1499,6 +1505,7 @@ void mrbbc_each_line(MV *dst, const MV *recv, const MV *blk, const MV *args, lon
 void mrbbc_hash_delete_blk(MV *dst, const MV *recv, const MV *key, const MV *blk);
 /* Class.new(superclass): the kind of a new call (mrbbc_new_kind, 1 when new makes a class); and the new anonymous class
  * (named by its first constant assignment) with that superclass (Object for Class.new without one) */
+int mrbbc_new_make(MV *at, long argc);
 int mrbbc_new_kind(const MV *recv, long argc);
 void mrbbc_array_new(MV *dst, long argc, const MV *size, const MV *val);
 void mrbbc_hash_new_dflt(MV *dst, const MV *cls, const MV *val);
@@ -1570,7 +1577,12 @@ enum mrbbc_core_more { MRBBC_CM_BACKTRACE, MRBBC_CM_EXCEPTION, MRBBC_CM_REVERSE_
                        MRBBC_CM_SELECT_BANG, MRBBC_CM_KEEP_IF, MRBBC_CM_FILTER_BANG, MRBBC_CM_MIN, MRBBC_CM_MAX,
                        MRBBC_CM_MINMAX, MRBBC_CM_MINMAX_BY, MRBBC_CM_ONE_P, MRBBC_CM_EACH_ENTRY, MRBBC_CM_CHUNK_WHILE,
                        MRBBC_CM_CYCLE, MRBBC_CM_FLATTEN, MRBBC_CM_FLATTEN_BANG, MRBBC_CM_PERMUTATION, MRBBC_CM_FDIV,
-                       MRBBC_CM_DIGITS, MRBBC_CM_POW };
+                       MRBBC_CM_DIGITS, MRBBC_CM_POW, MRBBC_CM_GCD, MRBBC_CM_LCM, MRBBC_CM_GCDLCM, MRBBC_CM_REMAINDER,
+                       MRBBC_CM_PRED, MRBBC_CM_NEXT_FLOAT, MRBBC_CM_PREV_FLOAT, MRBBC_CM_ASSOC, MRBBC_CM_RASSOC,
+                       MRBBC_CM_SUM, MRBBC_CM_ANY_P, MRBBC_CM_FETCH_VALUES, MRBBC_CM_TRANSFORM_KEYS, MRBBC_CM_DEFAULT_PROC,
+                       MRBBC_CM_STORE, MRBBC_CM_HEX, MRBBC_CM_OCT, MRBBC_CM_OVERLAP_P, MRBBC_CM_IDENTITY_P, MRBBC_CM_UPTO,
+                       MRBBC_CM_DOWNTO, MRBBC_CM_PUSH, MRBBC_CM_MERGE, MRBBC_CM_MERGE_BANG, MRBBC_CM_REP_PERM,
+                       MRBBC_CM_REP_COMB };
 void mrbbc_core_more(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
 /* The CRuby core builtins of the Discourse census (mrbbc_core_extra; the codes of mrb_lower.cpp's kCx*, append only):
  * Exception#cause, set_backtrace, backtrace_locations and full_message, Thread::Backtrace::Location's lineno, label,

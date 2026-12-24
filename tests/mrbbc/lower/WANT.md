@@ -144,3 +144,7 @@ define_method_super_none is CRuby's run (the pinned mruby refuses super in a def
 zsuper_deep_block, enum_count_block, array_max_arity, int_digits_pow, proc_curry_compose and method_builtin_object are CRuby's run (the pinned mruby's super in a block passes no block, and it has no min(n), curry, digits or Integer#method).
 exception_own_message and rterr/exception_own_message and exception_own_to_s are CRuby's run (the pinned mruby's message does not call a program's to_s).
 looked_up_name_order is CRuby's run (the pinned mruby's Integer#+ does not call coerce).
+array_filter_block, array_filter_map_block, array_flat_map_block, array_reject_block, array_select_block, collection_block_before_receiver and collection_block_type of rterr/ are CRuby's errors (the pinned mruby words it `can't convert Integer into Proc`), and iter_any_pattern_block is CRuby's run.
+float_ary_sum is CRuby's run (the pinned mruby's sum does not compensate, so `[1e308, 1e308].sum` is Infinity there, NaN in CRuby).
+core_int_more, core_sum_more, core_range_more, core_hash_more, core_array_more, core_string_more and core_more_own_names are CRuby's run (the pinned mruby lacks many of the methods).
+array_case_eqq, inherited_hook, cvar_lexical, block_to_proc and size_loops_new are CRuby's run.

@@ -591,6 +591,32 @@ void emit_unwind_check(Ctx &c) {
   emit_unwind_exit(c, p);
 }
 
+// The class whose variables @@x names in a body: a class body's self, else the class or module the method or block is written
+// in (mrbbc_cvar_scope), whatever self is. At the top level it is self.
+std::string emit_cvar_scope(Ctx &c, Shared &sh, const mrb::Irep &irep) {
+  const auto scope = sh.lexical.find(&irep);
+  if (g_module_mode || c.kind == Kind::Class || scope == sh.lexical.end() || scope->second.empty()) return c.reg(0);
+  c.add_slot("cvscope", kV());
+  c.line("(eval (call void &\"" + sym_str_fn("mrbbc_cvar_scope") + "\" $\"cvscope\" " + c.reg(0) + " " + sym_str_arg(sh, scope->second) + "))");
+  return "$\"cvscope\"";
+}
+
+// The block of a call given as &x, x neither a literal block or Symbol nor the block parameter: mrbbc_to_block makes a
+// Hash's Proc, or calls the object's to_proc, as the call takes a Proc, a Symbol or nil.
+template <class Regs>
+void emit_to_block(Ctx &c, const std::vector<mrb::Insn> &insns, std::size_t idx, unsigned breg, const Regs &blk_holds) {
+  const std::size_t prev = before(insns, idx);
+  if (blk_holds.count(breg) != 0) return;
+  if (prev < insns.size() && !insns[prev].args.empty() && insns[prev].args[0] == breg) {
+    const int op = insns[prev].op;
+    if (op == mrb::OP_BLOCK || op == mrb::OP_LAMBDA || op == mrb::OP_LOADSYM || op == mrb::OP_SYMBOL || op == mrb::OP_LOADNIL ||
+        op == mrb::OP_BLKPUSH)
+      return;
+  }
+  c.line("(eval (call void &\"mrbbc_to_block\" " + c.reg(breg) + "))");
+  emit_unwind_check(c);
+}
+
 // A runtime call that an unwind check follows: F_u (mrbrt.h) instead of F, whose result is the unwind flag, tested in place
 // of a call of mrbbc_unwinding. args are the call's operands.
 void emit_call_checked(Ctx &c, const std::string &fn, const std::string &args) {
@@ -1546,12 +1572,23 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
 // the code goes on after the call. Any other pending exit passes through this frame as in emit_unwind_check.
 void emit_block_site(Ctx &c, const std::string &dst, std::size_t next_pc) {
   // mrbbc_block_site: 1 for the break it took, -2 for another pending exit, which the unwind exit takes
-  std::string s = c.fresh(), b = c.fresh(), p = c.fresh();
+  const std::string s = c.fresh(), b = c.fresh(), p = c.fresh();
+  std::ostringstream outer;
+  std::swap(c.body, outer);
   c.line("(let " + s + " int (call int &\"mrbbc_block_site\" " + dst + " $\"frame\"))");
   c.line("(let " + b + " bool (eq int " + s + " (const int 1)))");
   c.line("(if " + b + " (then (goto " + (c.target ? c.target(next_pc) : lbl(next_pc)) + ")))");
   c.line("(let " + p + " bool (eq int " + s + " (const int -2)))");
   emit_unwind_exit(c, p);
+  c.last_site = c.body.str();
+  std::swap(c.body, outer);
+  c.body << c.last_site;
+}
+// text without the block site it ends with: the caller emits one that every path reaches
+std::string without_last_site(const Ctx &c, const std::string &text) {
+  const std::string &l = c.last_site;
+  const bool ends = !l.empty() && text.size() >= l.size() && text.compare(text.size() - l.size(), l.size(), l) == 0;
+  return ends ? text.substr(0, text.size() - l.size()) : text;
 }
 
 // The call of a native method (its id, from the lookup) after the program's branches: mrbbc_native_user_call. A call with
@@ -1662,6 +1699,20 @@ void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, cons
   auto finish = [&]() {
     if (!in_place) c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + argv + "\")");
   };
+  // with a shared initialize, one call makes the value of any class (mrbbc_new_site) and answers the unwind flag
+  if (share && in_place) {
+    sh.shared_init = sh.new_site = sh.user_call_kw = true;
+    const std::string call = "(call int &\"mrbbc_new_site\" " + c.reg(a) + " $\"newret\" (const long " + num(n) + "))";
+    if (c.kind == Kind::Main && !c.sh.top_return) {
+      c.line("(eval " + call + ")");
+    } else {
+      const std::string r = c.fresh(), p = c.fresh();
+      c.line("(let " + r + " int " + call + ")");
+      c.line("(let " + p + " bool (ne int " + r + " (const int 0)))");
+      emit_unwind_exit(c, p);
+    }
+    return;
+  }
   // Class.new(superclass) (or Class.new): a new anonymous class (mrbbc_class_new); any other receiver takes the path below
   if (k == 0 && n <= 2) {
     // mrbbc_new_kind: 1 for Class.new, 2 for Hash.new(default) (one argument), 3 for Array.new (up to two arguments: the
@@ -2706,7 +2757,7 @@ bool is_load_or_move(int op) {
 
 // An iterator whose blockless call is always an Enumerator object (mrbbc_enum_kept): no Array stands for it.
 bool blockless_pick(const std::string &name) {
-  static const std::set<std::string> names = {"select", "filter", "find_all", "reject", "filter_map", "flat_map",
+  static const std::set<std::string> names = {"each_pair", "select", "filter", "find_all", "reject", "filter_map", "flat_map",
                                               "collect_concat"};
   return names.count(name) != 0;
 }
@@ -2930,8 +2981,6 @@ bool set_send_method(const std::string &name, unsigned n, unsigned k, bool has_b
       name == "eql?")
     return n == 1;
   if (name == "union" || name == "difference" || name == "intersection") return n <= 14;
-  // merge of one argument is a Hash's or a Set's (mrbbc_hash_merge); of more, a Set's
-  if (name == "merge") return n >= 2 && n <= 14;
   return false;
 }
 
