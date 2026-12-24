@@ -1,13 +1,12 @@
 // Attention on an attention core (chain_design.py): one KV head and its 6 query heads, for one decode step.
 // Each kernel is built alone (-DK_<name>).  fp32 math as hostops.c's attn_rows, with bf16 MACs:
 //   q, k: RMS norm * gain and RoPE in fp32 (three-product multiplies, relative error < 2^-16)
-//   scores q.k: q (times log2(e)/sqrt(128)) and k in bf16, fp32 accumulation
-//   softmax online over blocks of 16 positions (fp32 2^x on log2-unit scores), p and v in bf16
-// (a q or p lo half bought nothing the bf16 cache and output keep: --check is unchanged without them, a block 25%
-// faster)
-// The cache streams in as blocks of 16 positions (bf16, the host's layout too): k [64 dim pairs][16 positions][2]
-// (a vector: 16 positions x a dim pair, so scores need no lane reductions), then v [16 positions][128]; the current
-// position's block last: this position's k and v go into their slot there.
+//   scores q.k and the p-weighted sum of v: bfp16 8x8x8 matrix products (mac_8x8_8x8T, 512 MACs an instruction),
+//   each operand a hi + lo pair of bfp16 (hi hi + lo hi + hi lo: as accurate as bf16 products; hi alone is ~6x worse)
+//   softmax online over blocks of 16 positions (fp32 2^x on log2-unit scores, 64 lanes)
+// The cache streams in as blocks of 16 positions (bf16, the host's layout too): k then v, each [16 dim groups]
+// [16 positions][8 dims] (half a dim group is an 8 x 8 operand); the current position's block last: this position's k
+// and v go into their slot there.
 #include <aie_api/aie.hpp>
 #include <stdint.h>
 
@@ -20,9 +19,9 @@
 #define S_CS 32    // cos [128] | signed sin [128]
 #define S_QH 288   // bf16 q * scale [6][128] (384 words)
 #define S_KV 1056  // this position's k (normed, roped) and v: bf16 [2][128] (128 words)
-#define S_ACC 1312 // [6][128]
-#define S_M 2080   // running max [6 heads][16 lanes, the same] (the softmax stays in vector registers: scalar fp32
-#define S_L 2176   // running sum [6][16 lanes, partial sums]; 1/sum after the last block    is emulated in software)
+#define S_ACC 1312 // [16 dim groups][8 heads][8 dims] (heads 6, 7: zero)
+#define S_M 2336   // running max [8 heads][8 lanes, the same]
+#define S_L 2400   // running sum [8 heads][8 lanes, partial sums]; 1/sum after the last block (scalar fp32 is soft-float)
 // the config piece (from the per-token buffer): t0, t1 at word 32, the rope table at 64
 #define P_HDR 32
 #define P_CS 64
@@ -31,8 +30,6 @@ using v32 = aie::vector<float, 32>;
 using b32 = aie::vector<bfloat16, 32>;
 using a32 = aie::accum<accfloat, 32>;
 using v16 = aie::vector<float, 16>;
-using b16 = aie::vector<bfloat16, 16>;
-using a16 = aie::accum<accfloat, 16>;
 struct sp32 {
   b32 h, l;
 };
@@ -48,6 +45,22 @@ static inline b32 tobf(v32 a) {
   a32 acc;
   acc.from_vector(a);
   return acc.to_vector<bfloat16>();
+}
+
+// bfp16: 8 values share an exponent, 8-bit mantissas; mac_8x8_8x8T multiplies [8][8] by [8][8] transposed (512 MACs)
+using bfp64 = aie::block_vector<bfp16ebs8, 64>;
+using af64 = aie::accum<accfloat, 64>;
+using v64f = aie::vector<float, 64>;
+using bfpin = aie::block_vector_input_buffer_stream<bfp16ebs8, 64>;
+using bfpout = aie::block_vector_output_buffer_stream<bfp16ebs8, 64>;
+
+// the bfp16 of what h left of a (h times the identity is h in fp32)
+static inline bfp64 lo(af64 a, bfp64 h, bfp64 id) { return af64(msc_8x8_8x8T(h, id, a)).to_vector<bfp16ebs8>(); }
+static inline bfp64 ident() {
+  alignas(64) static const float I[72] = {1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                                          0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0,
+                                          0, 0, 0, 0, 0, 0, 0, 1};
+  return af64(aie::load_v<64>(I)).to_vector<bfp16ebs8>();
 }
 
 extern "C" {
@@ -108,11 +121,12 @@ void ain_c(const uint8_t *__restrict r0_, const uint8_t *__restrict r1_, float *
     aie::store_v(kv + i, tobf(aie::load_v<32>(tmp + i)));
     aie::store_v(kv + HD + i, tobf(aie::load_v<32>(r0 + (NQ + 1) * HD + i)));
   }
-  for (int i = 0; i < NQ * HD; i += 32) aie::store_v(sc + S_ACC + i, aie::zeros<float, 32>());
-  for (int i = 0; i < NQ * KB; i += 32) {
-    aie::store_v(sc + S_M + i, aie::broadcast<float, 32>(-1e30f));
+  for (int i = 0; i < 8 * HD; i += 32) aie::store_v(sc + S_ACC + i, aie::zeros<float, 32>());
+  for (int i = 0; i < 64; i += 32) {  // heads 6 and 7 (q = 0: all scores 0) keep m = 0
     aie::store_v(sc + S_L + i, aie::zeros<float, 32>());
+    aie::store_v(sc + S_M + i, aie::broadcast<float, 32>(-1e30f));
   }
+  aie::store_v(sc + S_M + 8 * NQ, aie::zeros<float, 16>());
 }
 #endif
 
@@ -151,146 +165,224 @@ static inline aie::vector<float, N> exp2_le0(aie::vector<float, N> x) {
 // f = x - n in [-1/2, 1/2].  2^f: c5..c2 Horner steps take one bf16 product each (their rounding reaches 2^f below
 // ~2e-5 relative: p only needs ~1e-4, the output is bf16), the last two three products.  x = -1e30 (an invalid
 // slot) gives f = 0, n = -126: 2^-126, nothing next to the block's p >= 2^-8.
-static inline v32 exp2_p(v32 x) {
-  using A = a32;
+template <unsigned N>
+static inline aie::accum<accfloat, N> exp2_p(aie::vector<float, N> x) {
+  using A = aie::accum<accfloat, N>;
+  using B = aie::vector<bfloat16, N>;
+  auto bc = [](float c) { return aie::broadcast<bfloat16, N>((bfloat16)c); };
+  auto fc = [](float c) { A a; a.from_vector(aie::broadcast<float, N>(c)); return a; };
   const float MAG = 12582912.0f;
-  v32 t = aie::add(x, MAG);
-  aie::vector<int32, 32> n = aie::max(aie::sub(t.cast_to<int32>(), (int32)0x4B400000), (int32)-126);
+  aie::vector<float, N> t = aie::add(x, MAG);
+  aie::vector<int32, N> n = aie::max(aie::sub(t.template cast_to<int32>(), (int32)0x4B400000), (int32)-126);
   A fa;
   fa.from_vector(aie::sub(x, aie::sub(t, MAG)));
-  b32 fh = fa.to_vector<bfloat16>();
-  b32 fl = aie::msc(fa, fh, aie::broadcast<bfloat16, 32>(1.0f)).to_vector<bfloat16>();
-  A q;
-  q.from_vector(aie::broadcast<float, 32>(0.009618129107628477f));
-  q = aie::mac(q, aie::broadcast<bfloat16, 32>(0.0013333558146428443f), fh);
-  b32 qh = q.to_vector<bfloat16>();
-  q.from_vector(aie::broadcast<float, 32>(0.05550410866482158f));
-  qh = aie::mac(q, qh, fh).to_vector<bfloat16>();
-  q.from_vector(aie::broadcast<float, 32>(0.2402265069591007f));
-  q = aie::mac(q, qh, fh);  // c2 + f (...), fp32 in the accumulator
+  B fh = fa.template to_vector<bfloat16>();
+  B fl = aie::msc(fa, fh, bc(1.0f)).template to_vector<bfloat16>();
+  A q = aie::mac(fc(0.009618129107628477f), bc(0.0013333558146428443f), fh);
+  q = aie::mac(fc(0.05550410866482158f), q.template to_vector<bfloat16>(), fh);
+  q = aie::mac(fc(0.2402265069591007f), q.template to_vector<bfloat16>(), fh);
   for (int k = 1; k >= 0; k--) {  // p = c_k + f p, three products
-    A u;
-    u.from_vector(q.to_vector<float>());
-    b32 ph = u.to_vector<bfloat16>();
-    b32 pl = aie::msc(u, ph, aie::broadcast<bfloat16, 32>(1.0f)).to_vector<bfloat16>();
-    q.from_vector(aie::broadcast<float, 32>(k ? 0.6931471805599453f : 1.0f));
-    q = aie::mac(aie::mac(aie::mac(q, ph, fh), ph, fl), pl, fh);
+    B ph = q.template to_vector<bfloat16>();
+    B pl = aie::msc(q, ph, bc(1.0f)).template to_vector<bfloat16>();
+    q = aie::mac(aie::mac(aie::mac(fc(k ? 0.6931471805599453f : 1.0f), ph, fh), ph, fl), pl, fh);
   }
-  return aie::add(q.to_vector<float>().cast_to<int32>(), aie::upshift(n, 23)).cast_to<float>();
+  A r;
+  r.from_vector(aie::add(q.template to_vector<float>().template cast_to<int32>(), aie::upshift(n, 23)).template cast_to<float>());
+  return r;
 }
 }
 
-static inline v32 bcast16(v16 a, v16 b) { return aie::concat(a, b); }
 static inline v16 fm16(v16 a, v16 b) { return fm(aie::concat(a, a), aie::concat(b, b)).extract<16>(0); }
 
-// one block: k [64][16][2], v [16][128] bf16, slots [v0, v1) valid: scores, the online softmax, the weighted v sum.
-// Scores and probabilities are [head][16 slots]; the running sums stay per lane until the last block.  Scores are in
-// log2 units (q carries log2 e).  A head's running max moves only when a block's max exceeds it by more than 8 (p <=
-// 2^8 otherwise): most blocks skip the rescale.
-static void block(const bfloat16 *Kt, const bfloat16 *V, int v0, int v1, float *sc, const bfloat16 *const *qb) {
-  aie::set_rounding(aie::rounding_mode::conv_even);
-  alignas(64) float s[NQ * KB];
-  alignas(64) static const int32_t iota[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
-  aie::vector<int32, 16> io = aie::load_v<16>(iota);
-  aie::mask<16> ok = aie::ge(io, v0) & aie::lt(io, v1);
-  // scores, three heads at a time (three accumulator chains interleave): lanes (slot, dim parity)
-  const v16 neg = aie::broadcast<float, 16>(-1e30f);
-  for (int g = 0; g < NQ; g += 2) {  // two heads, four chains (even and odd dim pairs; 4 accumulators fit the
-    // registers, a chain's MACs are latency-bound); q pairs pre-broadcast: loads only
-    const bfloat16 *__restrict qa = qb[g], *__restrict qc = qb[g + 1];
-    a32 A0 = aie::zeros<accfloat, 32>(), A1 = A0, B0 = A0, B1 = A0;
-    for (int dp = 0; dp < 64; dp += 2) chess_prepare_for_pipelining {
-      b32 k0 = aie::load_v<32>(Kt + dp * 32), k1 = aie::load_v<32>(Kt + dp * 32 + 32);
-      A0 = aie::mac(A0, aie::load_v<32>(qa + dp * 32), k0);
-      B0 = aie::mac(B0, aie::load_v<32>(qc + dp * 32), k0);
-      A1 = aie::mac(A1, aie::load_v<32>(qa + dp * 32 + 32), k1);
-      B1 = aie::mac(B1, aie::load_v<32>(qc + dp * 32 + 32), k1);
-    }
-    v32 ta = aie::add(A0.to_vector<float>(), A1.to_vector<float>());
-    v32 tc = aie::add(B0.to_vector<float>(), B1.to_vector<float>());
-    aie::store_v(s + g * KB, aie::select(neg, aie::add(aie::filter_even(ta, 1), aie::filter_odd(ta, 1)), ok));
-    aie::store_v(s + (g + 1) * KB, aie::select(neg, aie::add(aie::filter_even(tc, 1), aie::filter_odd(tc, 1)), ok));
-  }
-  // online softmax, a head pair a 32-lane vector.  First the rare part, in memory (values live across a branch came
-  // out wrong): a head's m moves to the block max if that exceeds it by more than 8; then l, acc *= 2^(m - m')
-  for (int q = 0; q < NQ / 2; q++) {
-    v32 x = aie::load_v<32>(s + 32 * q);
-    v32 mo = aie::load_v<32>(sc + S_M + 32 * q);
-    if (aie::gt(x, aie::add(mo, 8.0f)).empty()) continue;  // no score above m + 8: m stays (no lane reductions)
-    v32 bm = bcast16(aie::broadcast<float, 16>(aie::reduce_max(x.extract<16>(0))),
-                     aie::broadcast<float, 16>(aie::reduce_max(x.extract<16>(1))));
-    aie::mask<32> chg = aie::gt(bm, aie::add(mo, 8.0f));
-    v32 mn = aie::select(mo, bm, chg);
-    aie::store_v(sc + S_M + 32 * q, mn);
-    alignas(64) float av[32];
-    v32 al = exp2_le0<32>(aie::sub(mo, mn));
-    aie::store_v(av, al);
-    aie::store_v(sc + S_L + 32 * q, fm(aie::load_v<32>(sc + S_L + 32 * q), al));
-    for (int j = 0; j < 2; j++) {
-      if (!chg.test(16 * j)) continue;
-      sp32 as = split(aie::broadcast<float, 32>(av[16 * j]));
-      float *acc = sc + S_ACC + (2 * q + j) * HD;
-      for (int c = 0; c < 4; c++) aie::store_v(acc + 32 * c, mul3(split(aie::load_v<32>(acc + 32 * c)), as).to_vector<float>());
-    }
-  }
-  // p = 2^(s - m) (0 in invalid slots), l += p
-  alignas(64) bfloat16 ph[NQ * KB];
-  for (int q = 0; q < NQ / 2; q++) {
-    v32 e = exp2_p(aie::sub(aie::load_v<32>(s + 32 * q), aie::load_v<32>(sc + S_M + 32 * q)));
-    aie::store_v(sc + S_L + 32 * q, aie::add(aie::load_v<32>(sc + S_L + 32 * q), e));
-    aie::store_v(ph + 32 * q, tobf(e));
-  }
-  // acc += sum_i p_i v_i, the four 32-dim accumulators of a head live
+// the rare part of the softmax: a head's m moves to the block max if that exceeds it by more than 8, and its l and
+// acc shrink by 2^(m - m')
+static __attribute__((noinline)) void rescale(const float *s, float *sc) {
+  alignas(64) float al[16];
+  aie::store_v(al, aie::zeros<float, 16>());
   for (int h = 0; h < NQ; h++) {
-    float *acc = sc + S_ACC + h * HD;
-    a32 a0, a1, a2, a3;
-    a0.from_vector(aie::load_v<32>(acc));
-    a1.from_vector(aie::load_v<32>(acc + 32));
-    a2.from_vector(aie::load_v<32>(acc + 64));
-    a3.from_vector(aie::load_v<32>(acc + 96));
-#pragma clang loop unroll_count(8)
-    for (int i = 0; i < KB; i++) {
-      b32 pH = aie::broadcast<bfloat16, 32>(ph[h * KB + i]);
-      const bfloat16 *v = V + i * HD;
-      a0 = aie::mac(a0, pH, aie::load_v<32>(v));
-      a1 = aie::mac(a1, pH, aie::load_v<32>(v + 32));
-      a2 = aie::mac(a2, pH, aie::load_v<32>(v + 64));
-      a3 = aie::mac(a3, pH, aie::load_v<32>(v + 96));
+    aie::vector<float, 8> mo = aie::load_v<8>(sc + S_M + 8 * h);
+    aie::vector<float, 8> bm = aie::broadcast<float, 8>(aie::reduce_max(aie::concat(aie::load_v<8>(s + 8 * h), aie::load_v<8>(s + 64 + 8 * h))));
+    aie::mask<16> up = aie::gt(aie::concat(bm, bm), aie::add(aie::concat(mo, mo), 8.0f));
+    v16 mn = aie::select(aie::concat(mo, mo), aie::concat(bm, bm), up);
+    v16 a = exp2_le0<16>(aie::sub(aie::concat(mo, mo), mn));
+    aie::store_v(sc + S_M + 8 * h, mn.extract<8>(0));
+    aie::store_v(sc + S_L + 8 * h, fm16(aie::concat(aie::load_v<8>(sc + S_L + 8 * h), mo), a).extract<8>(0));
+    sp32 as = split(aie::concat(a, a));
+    float *acc = sc + S_ACC + h * 8;
+    for (int g = 0; g < HD / 8; g += 4, acc += 256) {
+      v32 x = aie::concat(aie::load_v<8>(acc), aie::load_v<8>(acc + 64), aie::load_v<8>(acc + 128), aie::load_v<8>(acc + 192));
+      v32 y = mul3(split(x), as).to_vector<float>();
+      aie::store_v(acc, y.extract<8>(0));
+      aie::store_v(acc + 64, y.extract<8>(1));
+      aie::store_v(acc + 128, y.extract<8>(2));
+      aie::store_v(acc + 192, y.extract<8>(3));
     }
-    aie::store_v(acc, a0.to_vector<float>());
-    aie::store_v(acc + 32, a1.to_vector<float>());
-    aie::store_v(acc + 64, a2.to_vector<float>());
-    aie::store_v(acc + 96, a3.to_vector<float>());
   }
 }
 
-// streamed block b of nb: k [64][16][2], v [16][128] bf16; slots t0 .. t1 (of all the blocks) are valid, t1 this
+// one block: k, v [16 dim groups][16 positions][8 dims] bf16, slots [v0, v1) valid: scores, the online softmax, the
+// weighted v sum.  Everything is [8 heads][8 positions] twice (the half blocks): what mac_8x8_8x8T makes of
+// q [8 heads][8 dims] and k, a 64-lane vector for the softmax, and P for the v sum.  The running sums stay per lane
+// until the last block.  Scores are in log2 units (q carries log2 e).  A head's running max moves only when a
+// block's max exceeds it by more than 8 (p <= 2^8 otherwise): most blocks skip the rescale.
+static void block(const bfloat16 *__restrict K, const bfloat16 *__restrict V, int v0, int v1, float *__restrict sc,
+                  const uint16_t *qb, bfp16ebs8 *__restrict vb) {
+  alignas(64) float s[128];
+  if (v0 > KB) v0 = KB;
+  uint32_t ok = ((1u << v1) - 1) & ~((1u << v0) - 1), o0 = (ok & 255) * 0x01010101u, o1 = (ok >> 8) * 0x01010101u;
+  const v64f neg = aie::broadcast<float, 64>(-1e30f);
+  bfpin qs((const bfp16ebs8 *)qb);
+  const bfp64 id = ident();
+  // the half blocks (and v's below) are written out: a loop over them that picks its accumulator by index came out
+  // wrong from Peano, and slow
+  af64 S0 = aie::zeros<accfloat, 64>(), S1 = S0;
+  for (int g = 0; g < HD / 8; g++) chess_prepare_for_pipelining {
+    bfp64 q = qs.pop();
+    bfp64 ql = qs.pop();
+    {
+      af64 kf(aie::load_v<64>(K));
+      K += 64;
+      bfp64 kh = kf.to_vector<bfp16ebs8>();
+      S0 = mac_8x8_8x8T(q, kh, S0);
+      S0 = mac_8x8_8x8T(ql, kh, S0);
+      S0 = mac_8x8_8x8T(q, lo(kf, kh, id), S0);
+    }
+    {
+      af64 kf(aie::load_v<64>(K));
+      K += 64;
+      bfp64 kh = kf.to_vector<bfp16ebs8>();
+      S1 = mac_8x8_8x8T(q, kh, S1);
+      S1 = mac_8x8_8x8T(ql, kh, S1);
+      S1 = mac_8x8_8x8T(q, lo(kf, kh, id), S1);
+    }
+  }
+  v64f x0 = aie::select(neg, S0.to_vector<float>(), aie::mask<64>::from_uint32(o0, o0));
+  v64f x1 = aie::select(neg, S1.to_vector<float>(), aie::mask<64>::from_uint32(o1, o1));
+  aie::store_v(s, x0);
+  aie::store_v(s + 64, x1);
+  if (!aie::gt(aie::max(x0, x1), aie::add(aie::load_v<64>(sc + S_M), 8.0f)).empty()) rescale(s, sc);
+  v64f m = aie::load_v<64>(sc + S_M);
+  af64 e0 = exp2_p<64>(aie::sub(aie::load_v<64>(s), m)), e1 = exp2_p<64>(aie::sub(aie::load_v<64>(s + 64), m));
+  aie::store_v(sc + S_L, aie::add(aie::add(e0, e1), aie::load_v<64>(sc + S_L)).to_vector<float>());
+  bfp64 P0 = e0.to_vector<bfp16ebs8>(), P1 = e1.to_vector<bfp16ebs8>();
+  bfp64 L0 = lo(e0, P0, id), L1 = lo(e1, P1, id);
+  // acc += P V: v transposed to [8 dims][8 positions], hi + lo; converted first (one loop has too few accumulator
+  // registers for the conversions and the sums: it does not pipeline)
+  {
+    bfpout vo(vb);
+    for (int g = 0; g < HD / 8; g += 4, V += 512)
+      for (int j = 0; j < 2; j++) {
+        af64 f0(aie::transpose(aie::load_v<64>(V + j * 64 + 0), 8, 8));
+        bfp64 h0 = f0.to_vector<bfp16ebs8>();
+        vo.push(h0);
+        af64 f1(aie::transpose(aie::load_v<64>(V + j * 64 + 128), 8, 8));
+        bfp64 h1 = f1.to_vector<bfp16ebs8>();
+        vo.push(h1);
+        af64 f2(aie::transpose(aie::load_v<64>(V + j * 64 + 256), 8, 8));
+        bfp64 h2 = f2.to_vector<bfp16ebs8>();
+        vo.push(h2);
+        af64 f3(aie::transpose(aie::load_v<64>(V + j * 64 + 384), 8, 8));
+        bfp64 h3 = f3.to_vector<bfp16ebs8>();
+        vo.push(h3);
+        vo.push(lo(f0, h0, id));
+        vo.push(lo(f1, h1, id));
+        vo.push(lo(f2, h2, id));
+        vo.push(lo(f3, h3, id));
+      }
+  }
+  bfpin vi(vb);
+  const float *__restrict ai = sc + S_ACC;
+  float *__restrict ao = sc + S_ACC;
+  for (int g = 0; g < HD / 8; g += 4) {  // 4 dim groups' chains interleaved: a chain's MACs are latency-bound
+    af64 a0(aie::load_v<64>(ai + 0));
+    af64 a1(aie::load_v<64>(ai + 64));
+    af64 a2(aie::load_v<64>(ai + 128));
+    af64 a3(aie::load_v<64>(ai + 192));
+    ai += 256;
+    bfp64 h00 = vi.pop();
+    bfp64 h01 = vi.pop();
+    bfp64 h02 = vi.pop();
+    bfp64 h03 = vi.pop();
+    a0 = mac_8x8_8x8T(P0, h00, a0);
+    a1 = mac_8x8_8x8T(P0, h01, a1);
+    a2 = mac_8x8_8x8T(P0, h02, a2);
+    a3 = mac_8x8_8x8T(P0, h03, a3);
+    a0 = mac_8x8_8x8T(L0, h00, a0);
+    a1 = mac_8x8_8x8T(L0, h01, a1);
+    a2 = mac_8x8_8x8T(L0, h02, a2);
+    a3 = mac_8x8_8x8T(L0, h03, a3);
+    bfp64 l00 = vi.pop();
+    bfp64 l01 = vi.pop();
+    bfp64 l02 = vi.pop();
+    bfp64 l03 = vi.pop();
+    a0 = mac_8x8_8x8T(P0, l00, a0);
+    a1 = mac_8x8_8x8T(P0, l01, a1);
+    a2 = mac_8x8_8x8T(P0, l02, a2);
+    a3 = mac_8x8_8x8T(P0, l03, a3);
+    bfp64 h10 = vi.pop();
+    bfp64 h11 = vi.pop();
+    bfp64 h12 = vi.pop();
+    bfp64 h13 = vi.pop();
+    a0 = mac_8x8_8x8T(P1, h10, a0);
+    a1 = mac_8x8_8x8T(P1, h11, a1);
+    a2 = mac_8x8_8x8T(P1, h12, a2);
+    a3 = mac_8x8_8x8T(P1, h13, a3);
+    a0 = mac_8x8_8x8T(L1, h10, a0);
+    a1 = mac_8x8_8x8T(L1, h11, a1);
+    a2 = mac_8x8_8x8T(L1, h12, a2);
+    a3 = mac_8x8_8x8T(L1, h13, a3);
+    bfp64 l10 = vi.pop();
+    bfp64 l11 = vi.pop();
+    bfp64 l12 = vi.pop();
+    bfp64 l13 = vi.pop();
+    a0 = mac_8x8_8x8T(P1, l10, a0);
+    a1 = mac_8x8_8x8T(P1, l11, a1);
+    a2 = mac_8x8_8x8T(P1, l12, a2);
+    a3 = mac_8x8_8x8T(P1, l13, a3);
+    aie::store_v(ao + 0, a0.to_vector<float>());
+    aie::store_v(ao + 64, a1.to_vector<float>());
+    aie::store_v(ao + 128, a2.to_vector<float>());
+    aie::store_v(ao + 192, a3.to_vector<float>());
+    ao += 256;
+  }
+}
+
+// streamed block b of nb: k, v [16 dim groups][16 positions][8 dims] bf16; slots t0 .. t1 (of all the blocks) are valid, t1 this
 // position's (its k and v from the scratch go in first).  After the last block: 1/sum.
-// qx (the core's xin, 20 KB) and qt (4 KB): each head's q pairs broadcast to 32 lanes [64 dim pairs][32] bf16,
-// heads 0-4 in qx, head 5 in qt, written at the first block (the scores loop then only loads)
+// qx (the core's xin, 20 KB): q as bfp16 [16 dim groups][hi, lo][8 heads][8 dims], written at the first block; at
+// 4 KB, the block's v converted
 void ablk_c(uint8_t *__restrict k, uint8_t *__restrict v, float *__restrict sc, uint16_t *__restrict qx,
-            uint32_t *__restrict qt, int32_t b, int32_t nb) {
-  const bfloat16 *qb[NQ];
-  for (int h = 0; h < NQ; h++) qb[h] = h < 5 ? (const bfloat16 *)qx + h * 64 * 32 : (const bfloat16 *)qt;
-  if (b == 0) {
-    const uint32_t *qh = (const uint32_t *)(sc + S_QH);  // [head][dim pair]
-    for (int h = 0; h < NQ; h++)
-      for (int dp = 0; dp < 64; dp++)
-        aie::store_v((bfloat16 *)qb[h] + dp * 32, aie::broadcast<uint32, 16>(qh[h * 64 + dp]).cast_to<bfloat16>());
+            int32_t b, int32_t nb) {
+  aie::set_rounding(aie::rounding_mode::conv_even);
+  if (b == 0) {  // heads 6 and 7: zero
+    const bfloat16 *qh = (const bfloat16 *)(sc + S_QH);
+    alignas(64) bfloat16 t[64];
+    aie::store_v(t + 32, aie::zeros<bfloat16, 32>());
+    bfpout qs((bfp16ebs8 *)qx);
+    for (int g = 0; g < HD / 8; g++) {
+      for (int h = 0; h < NQ; h++) aie::store_v(t + h * 8, aie::load_v<8>(qh + h * HD + g * 8));
+      af64 qf(aie::load_v<64>(t));
+      bfp64 h = qf.to_vector<bfp16ebs8>();
+      qs.push(h);
+      qs.push(lo(qf, h, ident()));
+    }
   }
   const int32_t *hd = (const int32_t *)sc;
   int t0 = hd[S_T0] - b * KB, cur = hd[S_T1] - b * KB;
   if (cur < KB) {
-    const uint32_t *kv = (const uint32_t *)(sc + S_KV);
-    uint32_t *K32 = (uint32_t *)k;
-    for (int dp = 0; dp < HD / 2; dp++) K32[dp * KB + cur] = kv[dp];
-    for (int c = 0; c < HD; c += 32)
-      aie::store_v((bfloat16 *)v + cur * HD + c, aie::load_v<32>((const bfloat16 *)(sc + S_KV) + HD + c));
+    const bfloat16 *kv = (const bfloat16 *)(sc + S_KV);
+    for (int g = 0; g < HD / 8; g++) {
+      aie::store_v((bfloat16 *)k + (g * KB + cur) * 8, aie::load_v<8>(kv + g * 8));
+      aie::store_v((bfloat16 *)v + (g * KB + cur) * 8, aie::load_v<8>(kv + HD + g * 8));
+      // v's bfp16 blocks run over 8 positions: what a dropped draft left after this one would change their exponents
+      for (int t = cur + 1; t < KB; t++) aie::store_v((bfloat16 *)v + (g * KB + t) * 8, aie::zeros<bfloat16, 8>());
+    }
   }
-  block((const bfloat16 *)k, (const bfloat16 *)v, t0 < 0 ? 0 : t0, cur < KB ? cur + 1 : KB, sc, qb);
+  block((const bfloat16 *)k, (const bfloat16 *)v, t0 < 0 ? 0 : t0, cur < KB ? cur + 1 : KB, sc, qx,
+        (bfp16ebs8 *)(qx + 2048));
   if (b != nb - 1) return;
   alignas(64) float sum[16];
-  for (int h = 0; h < NQ; h++) sum[h] = aie::reduce_add(aie::load_v<16>(sc + S_L + h * KB));
+  for (int h = 0; h < NQ; h++) sum[h] = aie::reduce_add(aie::load_v<8>(sc + S_L + h * 8));
   for (int h = NQ; h < 16; h++) sum[h] = 1.0f;
   v16 l = aie::load_v<16>(sum), r = aie::inv(l);
   for (int n = 0; n < 2; n++) r = fm16(r, aie::sub(2.0f, fm16(l, r)));  // Newton: r (2 - l r)
@@ -304,7 +396,9 @@ void aout_c(const float *__restrict sc, float *__restrict o, int32_t i) {
   aie::set_rounding(aie::rounding_mode::conv_even);
   if (i < 4 * NQ) {
     int h = i >> 2, c = i & 3;
-    v32 v = mul3(split(aie::load_v<32>(sc + S_ACC + h * HD + 32 * c)), split(aie::broadcast<float, 32>(sc[S_L + h])))
+    const float *p = sc + S_ACC + c * 4 * 64 + h * 8;
+    v32 a = aie::concat(aie::load_v<8>(p), aie::load_v<8>(p + 64), aie::load_v<8>(p + 128), aie::load_v<8>(p + 192));
+    v32 v = mul3(split(a), split(aie::broadcast<float, 32>(sc[S_L + h])))
                 .to_vector<float>();
     aie::store_v((bfloat16 *)o, tobf(v));
   } else {

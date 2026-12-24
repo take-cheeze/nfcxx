@@ -129,6 +129,7 @@ void silu_c(const float *__restrict gate, float *__restrict up) {
 
 #ifdef K_CFG
 void cfg_c(const float *__restrict p, int32_t *__restrict cfg) {
+  aie::set_rounding(aie::rounding_mode::conv_even);  // for every kernel: the mode outlives a launch (first: floor)
   const int32_t *q = (const int32_t *)p;
   for (int i = 0; i < 20; i++) cfg[i] = q[i];  // CFGN
 }

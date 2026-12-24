@@ -8,6 +8,7 @@ uses); activations are bf16 into the GEMVs, everything else fp32.
 | file | what |
 |---|---|
 | `chain_design.py`, `kernels/chain.cc`, `kernels/attn.cc` | decode: one launch per layer runs attention (on 4 attention cores) -> o -> norm/residual -> gate_up -> SwiGLU -> down -> norm/residual -> the next layer's qkv (or the final norm and the LM head); the 25 launches of a token queue up front. In the same xclbin, the multi-row mode (prompt and prompt-lookup verification, 8 tokens a pass, one launch per matrix, glue on the host) |
+| `rows_design.py`, `kernels/rows_chain.cc` | the fused multi-row chain: a layer's launch for 8 rows (prompt and draft-tree passes) |
 | `prefill_design.py`, `kernels/gemm_rows.cc` | the multi-row kernel in an xclbin of its own (its self-test) |
 | `plamo3_chain.py` | the decoder: prompt passes, then the chain (or, with `--spec`, verify passes for prompt-lookup drafts); one KV cache the NPU and the host share (`--host-attn`: decode attention on the host) |
 | `hostops.c` | the host's share, built with gcc on first use and called through ctypes: the multi-row passes' attention, norms, bf16 staging, scales, residuals and SwiGLU |
@@ -21,9 +22,9 @@ uses); activations are bf16 into the GEMVs, everything else fp32.
 ```sh
 . ./env.sh
 $PY plamo3_chain.py build BUILD/chain   # ~25 min: one xclbin, 11 instruction streams (first, mid, midf, last,
-                                        # midh, lasth; rows_qkv, _o, _gu, _d and rows_head, a sixth of the LM head);
+                                        # midh, lasth; rows_qkv, _o, _gu, _d rows_head, a sixth of the LM head);
                                         # mid, midf and last also get patch.npz (4 extra compiles each)
-TOKENIZER_PYTHON=... $PY plamo3_chain.py run CKPT QDIR BUILD/chain [--spec] --text "..." --target en --check
+TOKENIZER_PYTHON=... $PY plamo3_chain.py run CKPT QDIR BUILD/chain [--spec | --medusa HEADS.npz] --text "..." --target en --check
 ```
 
 `QDIR` holds `00.npz` .. `23.npz` (`{qkv,o,gu,d}_q` int8 codes in -8..7, `{..}_s` row scales) and `head.npz`
@@ -100,7 +101,7 @@ has no headroom to give up a core).
 - Launch k (0 = the first, k = layer k-1) gets a view of two 64 KiB-aligned blocks of one buffer: its own (gains,
   inputs, scratch) and the next, where it writes the next launch's residual and q/k/v, regrouped per KV head (the
   qkv rows are permuted at packing) next to the layer's q/k norm gains: each attention core's input is one 8 KB read.
-- The KV cache is bf16 `[KV head][block of 16 positions][k [64 dim pairs][16][2], v [16][128]]` per layer (a
+- The KV cache is bf16 `[KV head][block of 16 positions][k, v][16 dim groups][16 positions][8 dims]` per layer (a
   block is 8 KB, the attention core's two FIFO objects), one buffer the host's prompt passes write too: a step
   streams blocks lo/16 .. p/16 as one linear read (a strided k/v pattern would need a 1024-long dimension; the shim's
   are 10 bits). The core puts this position's k and v into their slot of the last block in its own memory (so no
@@ -110,7 +111,7 @@ has no headroom to give up a core).
   changed (first block, block count, last block, slot), keeps the words that differ and their coefficients, and
   checks that a combined change is predicted exactly; a step rewrites them (3 instruction buffers of ~3 KB). The
   kind's config piece (block count, valid slots, the rope table) comes from a per-token buffer.
-- The kernel: q/k RMS norm and RoPE in fp32 (three-product multiplies); q scaled by log2(e)/sqrt(128) up front and
+- The first bf16 kernel (since replaced, below): q/k RMS norm and RoPE in fp32 (three-product multiplies); q scaled by log2(e)/sqrt(128) up front and
   rounded to bf16. AIE2P has no native bf16 matrix multiply (`aie::mmul` on bf16 is emulated with 32-lane
   elementwise MACs), so the scores are elementwise MACs laid out to need no reduction: a 32-lane k vector is 16
   positions x one dim pair, a q pair is broadcast as one 32-bit word, three heads' chains run interleaved, and a
@@ -149,6 +150,25 @@ has no headroom to give up a core).
   Decode: position 1000 27.2 -> 26.4 ms, 3000 30.0 -> 28.3 ms (attention's share at 3000 ~5.1 -> ~3.5 ms); `t_att`
   3.5e-3 (worst 7.8e-3), `--check` the same. What is left is near its bounds: PV's MACs each need a p broadcast in the
   same vector slot (~40 cycles a 32 MACs), and the 2^x Horner chains are latency- and register-bound.
+- **bfp16 matrix products** replaced those elementwise MACs. AIE2P has no native bf16 matrix multiply, but it has one
+  for bfp16 (8 values share an exponent, 8-bit mantissas): `mac_8x8_8x8T` does 512 MACs an instruction against 32. The
+  second operand is taken transposed, so 8 positions x 8 dims of k as they lie in the cache are an operand, the scores
+  come out as [8 heads][8 positions], and that is the softmax's 64-lane vector and the P operand of the v sum as it is
+  (v is transposed on the core). bf16 converts to bfp16 through an accumulator. hi alone costs accuracy (each of q, k, p
+  and v adds ~6e-3; 2e-2 on the block bench against 3e-3), so each operand is hi + lo (lo = what h x identity leaves)
+  and a product is hi hi + lo hi + hi lo: 2.6e-3 to 3.1e-3, as before. The softmax runs on 64 lanes (the bf16 MAC is 64
+  wide on `dm` accumulators, not 32). A block, builds alternated: 1.09 -> 0.73 us with the NPU clock up. Decode (old and
+  new alternated, minimum of 8 x 20 steps): position 45 24.73 -> 24.68 ms, 1000 26.04 -> 25.57, 3000 28.16 -> 27.11;
+  `--check` the same (11/11 at 0.141, 43/44 at 0.187). What is left of a block (~1300 cycles by a static count): scores
+  ~200, two 2^x ~250, converting v ~270, the v sum ~190; the 8 KB stream alone is ~0.6 us. Peano traps: a loop that
+  derives its address from the counter (`p + g * 128`) does not pipeline, bumped pointers do; a loop that picks one of
+  two accumulators by its index gave wrong sums; converting v and summing in one loop runs out of accumulators.
+- Writing the buffer descriptors of a gather's fills before the wait for its drains (only the queue pushes left after
+  it) gains almost nothing: 918.7 vs 919.7 us a mid launch, the instruction streams alternated in one process. The gathers wait for the slowest
+  column, not for the controller.
+- **Do not run two processes on the NPU at once.** With another process's launches in between, a decode step's logits
+  come out wrong (off by 10-40, no error reported); most likely the residual that the GEMV cores keep in `h1` from one
+  launch to the next does not survive a hardware context switch. Accuracy checks and benches must hold the device alone.
 - The host's attention (`--host-attn`, and the multi-row passes) reads the same bf16 cache: per (row, KV head) it
   takes the 6 query heads together, block by block, converting each v row once: 0.6-0.8 ms a layer for 8 rows at
   position 500 against 3.2-4.2 ms for the fp32 per-head loop before.
@@ -203,6 +223,40 @@ the decoder takes an ordinary chain step, so prose (which rarely repeats a 2-gra
 kernel is bandwidth-bound, 8 rows cost the same as 4. The output is the same token sequence as plain greedy
 decoding.
 
+**The fused multi-row chain** (`rows_design.py`, `kernels/rows_chain.cc`; kinds rfirst, rmid, rlast). One launch a layer
+for 8 rows, as the decode chain does for one: 25 launches a pass, not 102, and only the attention is left to the host. A
+core cannot hold 8 rows' vectors (the residual stream alone is 80 KB), so each keeps its own 80 elements of it; an rms
+needs every core's sum of squares, and the 32 cores' sums are one broadcast piece through DDR. The residual stream is
+loaded and stored by every launch, so passes can interleave. The GEMM is bfp16 (`mac_8x8_8x8T`): the int4 codes go in
+as mantissas (`insert`, exact), the inputs as a hi + lo pair; ~400 cycles a chunk against ~3700 for the bf16 one, so
+the weight stream is the bound. A launch is within 1.5e-3 of float64 math with bf16 GEMM inputs. It is an xclbin of its
+own, and going back and forth between the two costs ~3.6 ms.
+
+**Draft trees** (`--medusa HEADS.npz`, the heads of `npu-zenpu/plamo3/medusa_train.py`; the first two). With the fused
+kinds in the build, every decode pass checks a tree of the next token and 7 drafts, and the one-row chain (and its copy
+of the weights) is not loaded. The drafts are made on the host from the pass's final hidden state (`draft()`, int4 with
+VNNI, ~1 ms on 8 threads): the likeliest nodes by the product of the two heads' probabilities. Drafts only come from the
+32768 most frequent output tokens, which `plamo3_chain.py shortlist HEADS.npz OUT.npz GEN.jsonl..` adds to the heads
+file. A row attends to its ancestors only, and the kept rows' keys and values move into place (`move_kv`).
+
+Four texts, 46-48 tokens each, alternated in one process (best of 2; `HOSTOPS_THREADS=4`). Another process kept the GPU
+~98% busy, which slows the weight stream (the plain step is 24.7 ms on a quieter host); not measured with an idle GPU:
+
+| text | plain ms/token | `--medusa` | tokens a pass |
+|---|---|---|---|
+| GPL, en->ja | 29.5 | 24.1 | 1.52 |
+| weather, ja->en | 35.0 | 30.6 | 1.61 |
+| science news, en->ja | 35.8 | 31.0 | 1.59 |
+| an essay, ja->en | 35.9 | 28.6 | 1.70 |
+
+The tokens are plain decoding's in all four, and `--check` gives the same 11 of 11 and 43 of 44 (error 0.141, 0.186).
+A pass is ~50 ms. Before the fused chain, the 102-launch passes cost ~1.5-1.65 steps and trees gained nothing, also
+when run only where the drafts looked good.
+
+`hostops.c` is AVX-512 now. Against the version before, with the device's output cold in the cache: SwiGLU 241 -> 81 us for 8
+rows, attention at position 1000 1.3-1.7 -> 0.5 ms for 4 rows, the others 1.2-1.9x, with the same bits in the staged
+inputs.
+
 ## Precision traps found on AIE2P
 
 - **The core's default rounding mode is floor.** fp32 -> bf16 conversions on the cores (`accum::to_vector<bfloat16>`)
@@ -211,6 +265,11 @@ decoding.
   `aie::set_rounding(aie::rounding_mode::conv_even)`; the chain then matches NumPy bf16 math to 3e-6. (Found by
   feeding exactly representable inputs, +-1 with unit gains, and recovering the device's GEMV input by least squares:
   it was 0.996 for +1 and 1.0 for -1.)
+- **The rounding mode outlives a launch**, and kernels that ran before a program's first `set_rounding` used floor: the
+  first run's logits were ~5e-3 off every later one's. The config kernels set it now. Also, the attention's bfp16 v
+  blocks share an exponent over 8 positions, so stale cache slots after the current one (dropped drafts) changed the
+  rounding of valid ones; the core clears them. Prompt passes, steps and multi-row passes now repeat bit for bit (0 of
+  572 results differ; before, nearly all did).
 - `aie::mmul<8, 8, 4, bfloat16, bfloat16>` and `<4, 8, 4>` are emulated with broadcast MACs (Peano); plain 32-lane
   bf16 MACs were 2-3x faster for 4 and 8 tokens.
 - The NPU clock moves on its own (power mode `default`; `xrt-smi configure --pmode` needs root, and the per-context QoS
