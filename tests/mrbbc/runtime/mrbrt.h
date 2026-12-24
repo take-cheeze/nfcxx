@@ -1030,7 +1030,7 @@ int mrbbc_slice_at(MV *a, int exclude);
 int mrbbc_append_lit(MV *a, const char *p, long n);
 int mrbbc_append_chr(MV *a);
 int mrbbc_add_lit(MV *a, const char *p, long n);
-/* a[0] + a[1] of two Strings of one encoding, appended to a[0], which nothing else holds (the lowering's OWN_SUM), and 1;
+/* a[0] + a[1] of two Strings of one encoding or of two Arrays, appended to a[0], which nothing else holds (the lowering's OWN_SUM), and 1;
  * else 0 with nothing done. */
 int mrbbc_append_own(MV *a);
 void mrbbc_strcat_lit(MV *dst, const char *p, long n);

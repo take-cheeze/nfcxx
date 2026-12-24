@@ -848,6 +848,20 @@ for form in aryinc_own aryinc_mod aryinc_top aryinc_single aryinc_alias aryinc_d
   fi
 done
 
+# ARY_INCLUDE further away: the argument is an instance variable, a constant, a literal, a sum of Strings, or a call with a block.
+# Not one worked out across a jump.
+printf 'K = 1\nclass P\n  def initialize = @v = 1\n  def iv(a) = [a, 2].include?(@v)\nend\ndef k(a) = [a, 2].include?(K)\ndef l(a) = [a, 2].include?("x")\ndef s(x) = %%w[a bb].include?("b" + x)\ndef b(a, x) = [a, 2].include?(x.find { |y| y })\ndef j(a, x) = [a, 2].include?(x ? 1 : a)\nP.new.iv(1) && k(1) && l(1) && s("b") && b(1, [1]) && j(1, 1)\n' > "$work/aryincfar.rb"
+{ printf 'class Array\n  def include?(x) = true\nend\n'; cat "$work/aryincfar.rb"; } > "$work/aryincfar_own.rb"
+for form in "aryincfar:4 1" "aryincfar_own:0 0" "aryincfar --module=100,100:0 0"; do
+  # shellcheck disable=SC2086
+  if ! aryinc_ir ${form%%:*} > "$work/aryinc.ir" ||
+    got="$(grep -c '&"mrbbc_vals_include" ' "$work/aryinc.ir") $(grep -c '&"mrbbc_strs_include" ' "$work/aryinc.ir")" &&
+    [ "$got" != "${form#*:}" ]; then
+    echo "FAIL array include: ${form%%:*} has $got further away, expected ${form#*:}"
+    fail=1
+  fi
+done
+
 # ARY_OPERAND: a literal array that is only the right operand of == or !=, the index of a [], or the argument of key? or
 # include? is tried where its items are (mrbbc_vals_eq, mrbbc_strs_eq, mrbbc_vals_key_aref, mrbbc_vals_key_p) and is made only
 # after a try that does not answer: each literal has one try. A program that gives a core class the name (a def, define_method,
@@ -955,6 +969,23 @@ for form in "own_sum:3 2 1" "own_sum_other:3 2 1" "own_sum_own:0 0 0" "own_sum -
   for f in append_own append_lit add_lit; do got="$got $(grep -c "&\"mrbbc_$f\" " "$work/own_sum.ir")"; done
   if [ "$got" != " ${form#*:}" ]; then
     echo "FAIL own_sum: ${form%%:*} has$got, expected ${form#*:}"
+    fail=1
+  fi
+done
+
+# OWN_SUM of arrays: the sums of a literal array append to it (mrbbc_append_own, and mrbbc_vals_concat for a literal on the
+# right). Not the first sum of another value (mrbbc_vals_add), not across a jump, not one that was stored first, and not when a
+# core class may have a + of the program's, nor with --module.
+printf 'def both(a, x, b) = [a] + x + [b]\ndef blk(x) = [0] + x.map { |y| y }\ndef first(x) = x + [1] + x\ndef jump(x) = [0] + (x ? x : [1])\ndef kept(x)\n  s = [0]\n  s + x\nend\nboth(1, [2], 3) + blk([1]) + first([1]) + jump([2]) + kept([3])\n' > "$work/own_ary.rb"
+{ printf 'class Bag\n  def +(o) = o\nend\n'; cat "$work/own_ary.rb"; } > "$work/own_ary_other.rb"
+{ printf 'class Array\n  alias plus +\n  def +(o) = plus(o)\nend\n'; cat "$work/own_ary.rb"; } > "$work/own_ary_own.rb"
+for form in "own_ary:2 1 1" "own_ary_other:2 1 1" "own_ary_own:0 0 0" "own_ary --module=100,100:0 0 0"; do
+  # shellcheck disable=SC2086
+  aryinc_ir ${form%%:*} > "$work/own_ary.ir" || fail=1
+  got=
+  for f in append_own vals_concat vals_add; do got="$got $(grep -c "&\"mrbbc_$f\" " "$work/own_ary.ir")"; done
+  if [ "$got" != " ${form#*:}" ]; then
+    echo "FAIL own_sum of arrays: ${form%%:*} has$got, expected ${form#*:}"
     fail=1
   fi
 done

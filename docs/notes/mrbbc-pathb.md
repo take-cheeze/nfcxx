@@ -1887,9 +1887,8 @@ patterns (the fourth, `include?`, is under "Literal arrays that are only asked `
   is not an Integer (a Range, ...), and then calls `mrbbc_getidx`. Both run before the index's instruction, which may
   overwrite an item.
 - **A far index.** A `GETIDX` comes after up to 16 instructions that neither read nor write the array's register, for
-  example `[a, b, c][i + 1]` or `[k, 3][k % 2]`. The register must be a temporary. The instructions may be moves, loads,
-  arithmetic, blockless sends, and `GETIDX` or `ARRAY` on registers above it. The items are copied to a slot of the
-  function, which the `GETIDX`'s `mrbbc_vals_aref` reads.
+  example `[a, b, c][i + 1]` or `[k, 3][k % 2]`. The register must be a temporary. The instructions are those that
+  `passes` allows (below). The items are copied to a slot of the function, which the `GETIDX`'s `mrbbc_vals_aref` reads.
 
 The `GETIDX` of an Array and an Integer is the VM's own: as in mruby, no `[]` the program defines is called. In every
 pattern, no jump lands on the call or the `GETIDX`, no protected region starts there, and it is not an ensure clause's
@@ -1903,6 +1902,16 @@ asks `temp_read` whether the operator is all that reads the temporary (the same 
 no Float left unboxed, no clears in between) and `core_op` for the operator's name, which is empty unless its method is the
 core's (the closed-world condition). `temp_answered` and `temp_ahead` in `lower_insn` emit the jump past the operator, for a
 form tried at the operator or at the instruction before it. A new rule needs only its runtime form and its table of names.
+A rule whose operator comes further on (a far index, ARY_INCLUDE, OWN_SUM) looks past the instructions that `passes` allows:
+those that neither read nor write the temporary, which no block sees. That is one table for every rule: moves, loads,
+arithmetic, and literals, reads of variables and constants, blocks and calls whose registers are all above the temporary.
+OWN_SUM uses `straight`, `passes` and `core_op` but not `temp_read`: its sites are found before the code is lowered, as the
+plan of the unboxed Floats needs them, and `temp_read` asks what was lowered so far.
+
+How often the operator is further on was counted over 304 scripts. For a literal array on the left it is 297 `include?` and
+103 `+` (`[a] + xs`), which have their rules. For `s[i]` compared with something other than a literal it is about 370, but
+nearly all of them index a Hash or an Array (two index a String), so CHR_EQ stays with literals. A Range (4) and an
+`Integer#chr` (11) have too few for a rule. A right operand is always made just before its operator.
 
 **Literal arrays that are only an operand** (ARY_OPERAND, `ary_operand` in `lower_irep`). The array is a temporary and the
 instruction right after it is `x == [a, b]`, `x != [a, b]`, `x + [a, b]` (`v += [a]`), `h[[a, b]]`, or a blockless `key?`, `has_key?`,
@@ -1975,7 +1984,9 @@ each `+`. The String of the `STRING` is new and in a temporary, and until the `A
 written, in the same straight-line code, so nothing else holds it. A core `+` gives a new String again or raises, and so does
 an interpolation, so each `ADD` of the chain is one that may append: `mrbbc_append_own` for two Strings of one encoding, and
 `mrbbc_append_lit` for a literal (PIECE). For another operand the ordinary code runs. A chain that starts with any other value
-(`x + "a" + y`) is left out: a program's `+` may give a String that it keeps. The closed-world condition is that `+` is the
+(`x + "a" + y`) is left out: a program's `+` may give a String that it keeps. The sums of a literal array,
+`[a] + xs + [b]`, are the same: `mrbbc_append_own` for two Arrays, and `mrbbc_vals_concat` for a literal array on the right
+(ARY_OPERAND), whose items are pushed. A loop of three such sums takes a quarter less time. The closed-world condition is that `+` is the
 core's (`ary_operand_core`). As with PIECE, neither the sum nor its operands are kept as unboxed Floats (`ary_rhs`).
 
 **Bytes of a String in place** (`emit_str_getbyte`, `emit_ary_size`). `s.getbyte(i)` and `s.bytesize` test the kind of the
@@ -2033,7 +2044,8 @@ collection is constant.
 
 - **The array is not made.** A blockless `include?` with one argument of a literal array's register is `ary_fuse`'s
   fourth pattern (*inc*). The `SEND` comes after the instructions a far index allows (up to 16), which set the argument:
-  one `MOVE` (`[a, b].include?(x)`), or what works it out (`[a, b].include?(x.to_s)`, `.include?(list[i])`). The `ARRAY`
+  one `MOVE` (`[a, b].include?(x)`), or what works it out (`[a, b].include?(x.to_s)`, `.include?(list[i])`,
+  `.include?(@v)`, `.include?(xs.find { ... })`). The `ARRAY`
   copies the items to a slot of the function, as those instructions may overwrite their registers (one item stays in its
   register), and the `SEND` is `mrbbc_vals_include` on the items and the argument, read where the `SEND` read it. That
   function is Array#include?'s loop (`value_eq` of each item and the argument, in order), so an item's `==` that the

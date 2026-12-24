@@ -258,8 +258,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     auto opnd_try = [&]() {
       const bool eq = opnd.op == AryOperand::kEq || opnd.op == AryOperand::kNe;
       const char *fn = !opnd.strs.empty() ? "mrbbc_strs_eq" : eq ? "mrbbc_vals_eq"
-                       : opnd.op == AryOperand::kAref ? "mrbbc_vals_key_aref" : opnd.op == AryOperand::kAdd ? "mrbbc_vals_add"
-                       : opnd.op == AryOperand::kConcat ? "mrbbc_vals_concat" : "mrbbc_vals_key_p";
+                       : opnd.op == AryOperand::kAref ? "mrbbc_vals_key_aref" : opnd.op == AryOperand::kAdd && own_add.count(idx) == 0 ? "mrbbc_vals_add"
+                       : opnd.op == AryOperand::kConcat || opnd.op == AryOperand::kAdd ? "mrbbc_vals_concat" : "mrbbc_vals_key_p";
       const std::string r = c.fresh();
       std::string call = "(let " + r + " int (call int &\"" + fn + "\" " + c.reg(x[0]) + " " +
                          (opnd.strs.empty() ? c.reg(x[0] + 1) : "@\"" + opnd.strs + "\"") + " (const long " + num(opnd.n) + ")";
@@ -808,7 +808,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           c.op_send = 0;
           break;
         }
-        // OWN_SUM: "(" + x (a literal on the right was tried already, PIECE)
+        // OWN_SUM: "(" + x and [a] + x (a literal on the right was tried already, PIECE and ARY_OPERAND)
         if (own_add.count(idx) != 0 && piece.at != idx) {
           const std::string got = c.fresh(), some = c.fresh();
           opnd_done = done_label(c);
@@ -5635,8 +5635,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   };
   // passes: the instruction m neither reads nor writes R[r], a temporary (which no block sees), so a rule may look past it
   // for R[r]'s reader: a move, a load, arithmetic, or a call or a literal whose registers are all above R[r].
-  // wide: also those that only OWN_SUM looks past.
-  auto passes = [&](const mrb::Insn &m, unsigned r, bool wide) {
+  auto passes = [&](const mrb::Insn &m, unsigned r) {
     if (m.args.empty()) return false;
     const unsigned u = m.args[0];
     switch (m.op) {
@@ -5647,9 +5646,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       case mrb::OP_SEND0: case mrb::OP_SEND: case mrb::OP_SSEND0: case mrb::OP_SSEND: case mrb::OP_GETIDX: case mrb::OP_ARRAY:
         return u > r;
       case mrb::OP_ARRAY2: return u > r && m.args.at(1) > r;
-      case mrb::OP_GETIDX0: return wide && u > r && m.args.at(1) != r;
+      case mrb::OP_GETIDX0: return u > r && m.args.at(1) != r;
       case mrb::OP_STRING: case mrb::OP_FSTRING: case mrb::OP_STRCAT: case mrb::OP_GETIV: case mrb::OP_GETCONST:
-      case mrb::OP_GETUPVAR: case mrb::OP_SENDB: case mrb::OP_SSENDB: case mrb::OP_BLOCK: return wide && u > r;
+      case mrb::OP_GETUPVAR: case mrb::OP_SENDB: case mrb::OP_SSENDB: case mrb::OP_BLOCK: return u > r;
       default: return loads(m.op) && u != r;
     }
   };
@@ -5662,18 +5661,19 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     const bool core = !name.empty() && ary_operand_core(sh, name) && (name != "!=" || ary_operand_core(sh, "=="));
     return core ? name : std::string();
   };
-  // OWN_SUM: the ADDs whose left operand is a String that nothing else holds. The STRING of `"(" + x + ")"` makes a new String
-  // in a temporary, and until the ADD that reads it only registers above it are written, in the same straight-line code; the
-  // sum with a core + (core_op, a closed-world rule) is a new String again, or raises. So is an interpolation
-  // (STRCAT). Such an ADD may append to its left operand in place of making the sum.
+  // OWN_SUM: the ADDs whose left operand is a String or an Array that nothing else holds. The STRING of `"(" + x + ")"`, or
+  // the ARRAY of `[a] + x + [b]`, makes a new one in a temporary, and until the ADD that reads it nothing touches that
+  // register (passes), in the same straight-line code; the sum with a core + (core_op, a closed-world rule) is a new one
+  // again, or raises. So is an interpolation (STRCAT). Such an ADD may append to its left operand in place of making the sum.
   std::set<std::size_t> own_add;
   for (std::size_t i = 0; i < insns.size(); ++i) {
-    if (insns[i].op != mrb::OP_STRING || ext_prefix(insns[i]) || insns[i].args.at(0) < irep.nlocals) continue;
+    if (insns[i].op != mrb::OP_STRING && insns[i].op != mrb::OP_ARRAY && insns[i].op != mrb::OP_ARRAY2) continue;
+    if (ext_prefix(insns[i]) || insns[i].args.at(0) < irep.nlocals) continue;
     const unsigned r = insns[i].args.at(0);
     for (std::size_t j = i + 1; j < insns.size() && straight(i, j); ++j) {
       const mrb::Insn &m = insns[j];
       if (m.op == mrb::OP_ADD && m.args[0] == r && core_op(j) == "+") own_add.insert(j);
-      else if ((m.op != mrb::OP_STRCAT || m.args[0] != r) && !passes(m, r, true)) break;
+      else if ((m.op != mrb::OP_STRCAT || m.args[0] != r) && !passes(m, r)) break;
     }
   }
   // `x + [...]` and `x + "lit"`: an ADD of the literal right before it, and a sum of OWN_SUM. Its result is never a Float, and neither is an x it
@@ -6007,7 +6007,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       }
     }
     std::size_t at = idx + 1;
-    while (at < insns.size() && at <= idx + 17 && straight(idx, at) && passes(insns[at], a, false)) ++at;
+    while (at < insns.size() && at <= idx + 17 && straight(idx, at) && passes(insns[at], a)) ++at;
     if (at == idx + 1 || at > idx + 17 || !temp_read(idx, a, at, kTempLeft | kTempClears | kTempItem)) return f;
     // (not a call whose argument is a Float passed unboxed, farg_at)
     if (insns[at].op == mrb::OP_GETIDX) f.kind = AryFuse::kFar;
