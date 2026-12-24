@@ -16,3 +16,5 @@
   `x.singleton_class.class_eval { }` (also `alias_method`, `define_method`, `remove_method`, `prepend`) defines on the singleton class when the
   program has a method of that name itself (ActiveSupport's `Kernel#class_eval`); it went to `x`. `class_eval(...)` forwards its block.
 - mrbbc: a `WeakRef` forwards the methods it has none of itself, and `respond_to?`, to its object (ActiveRecord's pool reaper).
+- `scripts/mrbbc-eval-units.rb`: the row reader that mini_sql evaluates for each list of columns has no recorded source for the columns
+  of another database; the closed world builds it from the string (`ROW_READER`).

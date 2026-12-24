@@ -43044,9 +43044,10 @@ void mrbbc_eval_string(MV *dst, const MV *recv, const char *name, const MV *src)
       mrbbc_gc_leave(&frame);
     }
     free(cname);
-    if (!is_instance) {
-      /* delegate.rb's string of forwarders (scripts/mrbbc-eval-units.rb's FORWARDERS defines the method) */
-      const int id = mrbbc_find_send(recv, "__eval_forwarders", 1, 0);
+    {
+      /* delegate.rb's string of forwarders and mini_sql's row reader (scripts/mrbbc-eval-units.rb's FORWARDERS and ROW_READER define the
+       * methods) */
+      const int id = mrbbc_find_send(recv, is_instance ? "__eval_row_reader" : "__eval_forwarders", 1, 0);
       if (id >= 0) {
         MV done = nil_value();
         call_user(&done, id, recv, src);
