@@ -745,6 +745,15 @@ struct Compiler {
       int to = -1;
       if (x.op == OP_SET_LOCAL && y.op == OP_POP) {
         to = OP_PUT_LOCAL;
+      } else if (i + 2 < p->code.size() && x.op == OP_ADD && y.op == OP_SET_LOCAL && p->code[i + 2].op == OP_POP) {
+        x.op = OP_ADD_PUT;
+        p->code[i + 1].op = OP_PUT_LOCAL;
+        i += 2;
+        continue;
+      } else if (i + 2 < p->code.size() && x.op == OP_GET_LOCAL && (y.op == OP_GET_LOCAL || y.op == OP_PUSH_INT) && p->code[i + 2].op == OP_JF_LT) {
+        x.op = y.op == OP_GET_LOCAL ? OP_LOCALS_JF_LT : OP_LOCAL_INT_JF_LT;
+        i += 2;
+        continue;
       } else if (x.op == OP_GET_LOCAL) {
         if (y.op == OP_GET_LOCAL && x.a < 0x8000 && y.a < 0x8000) to = OP_GET_LOCAL2, x.a |= y.a << 16;
         else if (y.op == OP_GET_PROP) to = OP_LOCAL_PROP;
@@ -763,6 +772,8 @@ struct Compiler {
           case OP_USHR: to = OP_USHR_INT; break;
           case OP_LT: to = OP_LT_INT; break;
           case OP_SEQ: to = OP_SEQ_INT; break;
+          case OP_MUL: to = OP_MUL_INT; break;
+          case OP_MOD: to = OP_MOD_INT; break;
           default: break;
         }
       }

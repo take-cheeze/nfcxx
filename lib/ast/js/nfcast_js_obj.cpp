@@ -73,6 +73,17 @@ std::string utf16_to_utf8(std::u16string_view s) {
 
 // ---- allocation ----
 
+void StateImpl::pool_refill(std::size_t cls) {
+  std::size_t size = cls * 16, n = 16 * 1024 / size;
+  pool_chunks.emplace_back(new unsigned char[size * n + 16]);
+  std::uintptr_t at = (reinterpret_cast<std::uintptr_t>(pool_chunks.back().get()) + 15) & ~std::uintptr_t(15);
+  for (std::size_t i = n; i-- > 0;) {
+    FreeBlock* b = reinterpret_cast<FreeBlock*>(at + i * size);
+    b->next = pool[cls];
+    pool[cls] = b;
+  }
+}
+
 void StateImpl::link(GcObj* o, GcKind k) {
   o->gk = k;
   o->next = heap;
@@ -117,7 +128,7 @@ Str* StateImpl::key_name(const Key& k, const char* prefix) {
 }
 
 Str* StateImpl::new_rope(Str* a, Str* b) {
-  Str* r = new Str;
+  Str* r = pooled<Str>();
   r->s.left = a;
   r->s.right = b;
   r->s.n = a->s.size() + b->s.size();
@@ -126,7 +137,7 @@ Str* StateImpl::new_rope(Str* a, Str* b) {
 }
 
 Str* StateImpl::new_str(std::u16string s) {
-  Str* r = new Str;
+  Str* r = pooled<Str>();
   r->s = std::move(s);
   link(r, G_STR);
   str_bytes += r->s.size() * sizeof(char16_t);
@@ -161,14 +172,14 @@ Symbol* StateImpl::new_symbol(Str* desc) {
 }
 
 Object* StateImpl::new_object(Object* proto) {
-  Object* o = new Object;
+  Object* o = pooled<Object>();
   o->proto = proto;
   link(o, G_OBJ);
   return o;
 }
 
 Array* StateImpl::new_array(std::size_t n) {
-  Array* a = new Array;
+  Array* a = pooled<Array>();
   a->cls = C_ARRAY;
   a->proto = array_proto;
   a->elems.resize(n);
@@ -177,7 +188,7 @@ Array* StateImpl::new_array(std::size_t n) {
 }
 
 Function* StateImpl::new_function(std::uint8_t kind) {
-  Function* f = new Function;
+  Function* f = pooled<Function>();
   f->cls = C_FUNCTION;
   f->fkind = kind;
   f->proto = function_proto;
@@ -263,11 +274,11 @@ void StateImpl::free_obj(GcObj* o) {
     case G_STR: {
       Str* s = static_cast<Str*>(o);
       if (s->atom) atoms.erase(std::u16string_view(s->s));
-      delete s;
+      release(s);
       break;
     }
     case G_SYM: delete static_cast<Symbol*>(o); break;
-    case G_CELL: delete static_cast<Cell*>(o); break;
+    case G_CELL: release(static_cast<Cell*>(o)); break;
     case G_ACC: delete static_cast<Accessor*>(o); break;
     case G_BIGINT: delete static_cast<BigIntObj*>(o); break;
     case G_CODE:
@@ -279,9 +290,9 @@ void StateImpl::free_obj(GcObj* o) {
       delete b->index;
       switch (b->cls) {
         case C_ARRAY:
-        case C_ARGUMENTS: delete static_cast<Array*>(b); break;
+        case C_ARGUMENTS: release(static_cast<Array*>(b)); break;
         case C_PROXY:
-        case C_FUNCTION: delete static_cast<Function*>(b); break;
+        case C_FUNCTION: release(static_cast<Function*>(b)); break;
         case C_BOOLEAN:
         case C_NUMBER:
         case C_STRING:
@@ -305,7 +316,7 @@ void StateImpl::free_obj(GcObj* o) {
           delete h;
           break;
         }
-        default: delete b;
+        default: release(b);
       }
     }
   }
@@ -510,7 +521,8 @@ bool StateImpl::get_named(Object* o, Str* name, Ins* site, Value& out) {
   // site->b: one more than where the receiver kept the property the last time this instruction ran (0: not known).
   std::size_t at = static_cast<std::uint32_t>(site->b) - 1u;
   if (at < o->props.size() && o->props[at].key == name && !(o->props[at].flags & P_ACCESSOR) && !o->is_proxy) {
-    out = o->props[at].v;
+    out.t = o->props[at].v.t;  // in two parts: see copy_to (nfcast_js_vm.cpp)
+    std::memcpy(&out.n, &o->props[at].v.n, sizeof out.n);
     return true;
   }
   if (name == a_length) {
@@ -561,6 +573,14 @@ bool StateImpl::set_named(Object* o, Str* name, Ins* site, Value v) {
   return true;
 }
 
+bool StateImpl::add_named(Object* o, Str* name, Value v) {
+  if (o->cls != C_OBJECT || !o->extensible) return false;
+  for (Object* q = o; q; q = q->proto)
+    if (q->cls != C_OBJECT || q->is_proxy || find_own(q, name)) return false;
+  add_prop(o, name, v, P_ALL);
+  return true;
+}
+
 bool StateImpl::plain_protos() {
   Array* ap = static_cast<Array*>(array_proto);
   if (!ap->elems.empty() || ap->sparse || ap->proto != object_proto || object_proto->proto) return false;
@@ -576,6 +596,7 @@ bool StateImpl::plain_protos() {
 Prop* StateImpl::add_prop(Object* o, GcObj* key, Value v, std::uint8_t flags) {
   if (o == object_proto) objproto_gen++;
   if (o->index) (*o->index)[key] = static_cast<std::uint32_t>(o->props.size());
+  if (o->props.capacity() == 0) o->props.reserve(4);
   o->props.push_back(Prop{key, flags, v});
   return &o->props.back();
 }

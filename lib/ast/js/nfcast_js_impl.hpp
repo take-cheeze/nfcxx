@@ -253,7 +253,8 @@ enum Op : std::uint8_t {
   /* Fused pairs (Compiler::fuse): the first instruction of a pair, rewritten to do the work of both when that needs no  \
      more than a look at the operands; the second one stays where it was and is skipped then, and run as it is otherwise. */ \
   X(PUT_LOCAL) X(GET_LOCAL2) X(LOCAL_PROP) X(LOCAL_METHOD) X(THIS_PROP)                                                      \
-  X(ADD_INT) X(SUB_INT) X(BAND_INT) X(BOR_INT) X(BXOR_INT) X(SHL_INT) X(SHR_INT) X(USHR_INT) X(LT_INT) X(SEQ_INT)
+  X(ADD_INT) X(SUB_INT) X(BAND_INT) X(BOR_INT) X(BXOR_INT) X(SHL_INT) X(SHR_INT) X(USHR_INT) X(LT_INT) X(SEQ_INT) \
+  X(MUL_INT) X(MOD_INT) X(ADD_PUT) X(LOCALS_JF_LT) X(LOCAL_INT_JF_LT)
 #define X(n) OP_##n,
   NFCAST_JS_OPS(X)
 #undef X
@@ -558,6 +559,39 @@ struct StateImpl {
 
   // ---- nfcast_js_obj.cpp: heap, strings, properties, conversions ----
   void link(GcObj* o, GcKind k);
+  // POOL: the commonest objects (Str, Cell, Object, Array, Function) come from free lists by size, whose blocks go back
+  // to the system with the State. A build under AddressSanitizer allocates each by itself, to see a use after a free.
+  struct FreeBlock {
+    FreeBlock* next;
+  };
+  static constexpr std::size_t kPoolMax = 320;
+  FreeBlock* pool[kPoolMax / 16 + 1] = {};
+  std::vector<std::unique_ptr<unsigned char[]>> pool_chunks;
+  void pool_refill(std::size_t cls);
+  template <class T>
+  T* pooled() {
+#if defined(__SANITIZE_ADDRESS__)
+    return new T;
+#else
+    static_assert(sizeof(T) <= kPoolMax && alignof(T) <= 16, "POOL");
+    constexpr std::size_t cls = (sizeof(T) + 15) / 16;
+    if (!pool[cls]) pool_refill(cls);
+    FreeBlock* b = pool[cls];
+    pool[cls] = b->next;
+    return new (b) T;
+#endif
+  }
+  template <class T>
+  void release(T* o) {
+#if defined(__SANITIZE_ADDRESS__)
+    delete o;
+#else
+    o->~T();
+    FreeBlock* b = reinterpret_cast<FreeBlock*>(o);
+    b->next = pool[(sizeof(T) + 15) / 16];
+    pool[(sizeof(T) + 15) / 16] = b;
+#endif
+  }
   Str* new_str(std::u16string s);
   Str* new_str_utf8(std::string_view s);
   Str* intern(std::u16string_view s);
@@ -599,6 +633,8 @@ struct StateImpl {
   // false: the general path. SITE is the instruction, whose `b` remembers where the receiver had the property.
   bool get_named(Object* o, Str* name, Ins* site, Value& out);
   bool set_named(Object* o, Str* name, Ins* site, Value v);
+  // OP_SET_PROP when it adds a property to an ordinary object that nothing on its prototype chain has a say in.
+  bool add_named(Object* o, Str* name, Value v);
   Prop* add_prop(Object* o, GcObj* key, Value v, std::uint8_t flags);
   void remove_prop(Object* o, GcObj* key);
   void set_data(Object* o, Str* key, Value v, std::uint8_t flags = P_ALL);  // define or overwrite, for setup code
