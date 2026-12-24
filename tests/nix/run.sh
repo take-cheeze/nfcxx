@@ -2,7 +2,7 @@
 # "nfcxx nix" (tools/nix, docs/notes/nix.md), the user-space Nix.
 #   - offline: the language (lang.nix), store paths that stock Nix computed (drv.nix, drv.expected), sandboxed builds (their
 #     shell is the host's, bound into the sandbox), flakes with Git and path inputs, lock files, develop, run, shell, the
-#     garbage collector, and an unprivileged user (when run as root);
+#     garbage collector, profile, and an unprivileged user (when run as root);
 #   - online (skipped without a network, or with NIX_TEST_OFFLINE=1): nixpkgs from the channel, substitution from
 #     cache.nixos.org, a rebuild compared with the cache's copy, github: inputs, templates;
 #   - with the stock nix on the PATH: derivation paths, lock files and JSON outputs compared, and its "store verify" of our store.
@@ -175,6 +175,34 @@ has "flake metadata" "Revision:" "$(git commit -qam 2; $N flake metadata 2>&1)"
 eq "flake check" 0 "$($N flake check >/dev/null 2>../err; echo $?)"
 $N flake new -t . ../new >/dev/null 2>&1; eq "flake new" changed "$(cat ../new/file)"
 has "a missing attribute" "does not provide attribute" "$($N build .#nope 2>&1)"
+
+# --- profile: commands for the PATH of a normal shell --------------------------------------------------------------------
+bin=$NFCXX_NIX_STORE/bin
+o=$($N profile add .#hello 2>&1); has "profile add: says where the commands are" "$bin" "$o"
+h() { PATH=$bin:$PATH hello "$@" 2>&1; }
+eq "profile: a command from outside" "hello a b  c \$x" "$(h a 'b  c' '$x')"
+has "profile list" "hello" "$($N profile list 2>&1)"; has "profile add twice" "already added" "$($N profile add .#hello 2>&1)"
+sed -i 's/hello \\"hello/&/; s/echo \\"hello \$/echo \\"HELLO $/' flake.nix; $N profile upgrade hello >/dev/null 2>../err; eq "profile upgrade" "HELLO x" "$(h x)"
+$N profile rollback 2>/dev/null; eq "profile rollback" "hello x" "$(h x)"; $N profile rollback --to 2 2>/dev/null; eq "profile rollback --to" "HELLO x" "$(h x)"
+has "profile history" "Version 2" "$($N profile history 2>&1)"
+cat > ../p.nix <<'F'
+let sh = name: args: script: derivation ({ inherit name; system = builtins.currentSystem; builder = "/bin/sh"; PATH = "/bin"; args = [ "-e" "-c" script ]; } // args);
+  tool = name: file: text: sh name { inherit text; } "mkdir -p $out/bin $out/share/${name}; echo \"$text\" > $out/bin/${file}; chmod +x $out/bin/${file}";
+in { a = tool "a-1" "prog" "#!/bin/sh\necho a"; b = tool "b-2" "prog" "#!/bin/sh\necho b"; sig = tool "sig" "sig" "#!/bin/sh\ntrap 'echo usr1; exit 5' USR1; echo up; while :; do sleep 0.1; done"; }
+F
+sed -i 's/\\n/\n/g' ../p.nix
+$N profile add -f ../p.nix a 2>../err; eq "profile add -f" a "$($bin/prog)"
+has "profile: a conflict" "have the file 'bin/prog'" "$($N profile add -f ../p.nix b 2>&1)"; eq "profile: a conflict changes nothing" a "$($bin/prog)"
+$N profile add -f ../p.nix b --priority 4 2>../err; eq "profile: priority" b "$($bin/prog)"
+$N profile add -f ../p.nix sig 2>../err; $bin/sig > ../sig & p=$!
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -s ../sig ] && break; sleep 0.1; done
+kill -USR1 $p; wait $p; eq "profile: signals and the exit code" "5 up usr1" "$? $(echo $(cat ../sig))"
+$bin/sig > ../sig2 & p=$!
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -s ../sig2 ] && break; sleep 0.1; done
+c=$(pgrep -P $p); kill -9 $p; wait $p 2>/dev/null; sleep 0.3; [ -n "$c" ] && [[ $(ps -o stat= -p $c) =~ ^Z?$|^Z ]] && ok "profile: a killed command leaves nothing" || bad "profile: a killed command leaves nothing" "$c"
+echo mine > $bin/keep; $N profile remove sig a b 2>/dev/null; eq "profile remove" "hello keep" "$(echo $(ls $bin))"
+$N store gc >/dev/null 2>&1; eq "profile: kept by gc" "HELLO x" "$(h x)"
+$N profile wipe-history 2>/dev/null; eq "profile wipe-history" 1 "$(ls $NFCXX_NIX_STORE/nix/var/nix/profiles | grep -c -- -link)"
 
 # --- the garbage collector ---------------------------------------------------------------------------------------------
 cd $tmp; rm -f result result-dev; b dep >/dev/null; kept=$(readlink result); lost=$($N build -f b.nix file --no-link --print-out-paths)

@@ -1,4 +1,5 @@
 // The host agent and the private /nix (docs/notes/nix.md, "Namespace").
+#include <vector>
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -64,12 +65,17 @@ static void agentHandle(const Str &msg, int *fds) {
 
 // the parent: serves requests until the child ends, then ends with the child's status
 [[noreturn]] static void agentLoop(int sock, pid_t child) {
-  signal(SIGINT, SIG_IGN);
-  signal(SIGQUIT, SIG_IGN);
   signal(SIGCHLD, SIG_DFL);
   static pid_t target;
   target = child;
-  for (int s : {SIGTERM, SIGHUP}) signal(s, [](int sig) { kill(target, sig); });
+  for (int s : {SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGUSR2}) {
+    struct sigaction a{};
+    a.sa_flags = SA_SIGINFO;
+    a.sa_sigaction = [](int sig, siginfo_t *i, void *) {
+      if (i->si_code != SI_KERNEL || sig == SIGHUP || sig == SIGTERM) kill(target, sig);   // the terminal's own reach the child too
+    };
+    sigaction(s, &a, nullptr);
+  }
   std::vector<char> buf(1 << 20);
   int st = 0;
   bool ended = false;
@@ -270,6 +276,10 @@ void enterNamespace(int, char **) {
   if (child < 0) sysErr("fork");
   if (child) {
     close(sv[1]);
+    // the profile's commands come last here: they start this tool again, which should work with the host's curl and git
+    Str bin = storeRoot + "/bin", path = getEnv("PATH");
+    Strs l = splitStr(path, ':');
+    if (std::erase(l, bin)) l.push_back(bin), setenv("PATH", joinStr(":", l).c_str(), 1);
     agentLoop(sv[0], child);
   }
   close(sv[0]);
@@ -285,7 +295,6 @@ void enterNamespace(int, char **) {
     setMaps(uid, gid, uid, gid);
   }
   buildRoot(storeRoot, mp);
-  prctl(PR_SET_PDEATHSIG, 0);
 }
 
 void execInStore(const Strs &argv, const StrMap &env) {
@@ -294,6 +303,8 @@ void execInStore(const Strs &argv, const StrMap &env) {
     if (mount("overlay", "/nix/store", "overlay", MS_RDONLY, opt.c_str()) < 0)
       warnMsg(Str("the host's own /nix/store is hidden in this environment (overlay mount: ") + strerror(errno) + ")");
   }
+  // a killed "nfcxx nix run" does not leave its program behind: the setting is the calling thread's, and outlives an exec
+  prctl(PR_SET_PDEATHSIG, SIGTERM);
   signal(SIGPIPE, SIG_DFL);
   clearenv();
   for (auto &[k, v] : env) setenv(k.c_str(), v.c_str(), 1);

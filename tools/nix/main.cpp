@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <climits>
 
 #include "build.hpp"
 #include "develop.hpp"
@@ -23,6 +24,8 @@ const char *usage = R"(usage: nfcxx nix [OPTIONS] COMMAND ...
   run [REF#ATTR] [-- ARGS...]       run an app or a package's main program
   shell REF#ATTR... [-c CMD...]     a shell with packages on the PATH
   eval [REF#ATTR]                   print a value (--json, --raw, --apply F, --expr E, -f FILE)
+  profile add REF#ATTR...           install packages; their commands go to STORE/bin, for your PATH
+  profile remove|upgrade|list|history|rollback|wipe-history
   fmt [ARGS...]                     run the flake's formatter
   print-dev-env [REF#ATTR]          what develop would source (--json)
   flake show|metadata|lock|update|check|init|new|archive|prefetch
@@ -38,6 +41,10 @@ struct Args {
   bool json = false, raw = false, noLink = false, printPaths = false, dryRun = false, rebuild = false, ignoreEnv = false, derivation = false, allSystems = false,
        legacy = false, recursive = false, closureSize = false, size = false, noBuild = false;
   std::optional<Str> expr, file, apply;
+  bool all = false;
+  std::optional<int64_t> priority;
+  std::optional<int> generation;
+  Str olderThan;
   Str outLink = "result", templ, name, flakeRef, profile, hashType = "sha256", hashFormat = "sri";
   Strs keep, unset;
   LockFlags lock;
@@ -962,6 +969,343 @@ int cmdStore(int lockFd) {
   }
   throw Error("supported 'nix store' subcommands: gc, add, add-file, prefetch-file");
 }
+// --- nix profile: a store path of links with a manifest in Nix's format, and its commands as scripts for the host's PATH ---
+const Str profDir = "/nix/var/nix/profiles", profLink = profDir + "/profile";
+Str toolPath;   // this program, on the host
+
+int generationOf(const Str &link) {   // of "profile-N-link", or 0
+  if (!startsWith(link, "profile-") || !endsWith(link, "-link")) return 0;
+  Str n = link.substr(8, link.size() - 13);
+  return !n.empty() && n.size() < 9 && n.find_first_not_of("0123456789") == Str::npos ? std::stoi(n) : 0;
+}
+Str genLink(int n) { return profDir + "/profile-" + std::to_string(n) + "-link"; }
+std::map<int, Str> generations() {
+  std::map<int, Str> r;
+  if (isDir(profDir))
+    for (auto &n : listDir(profDir))
+      if (int g = generationOf(n)) r[g] = readLink(profDir + "/" + n);
+  return r;
+}
+struct stat linkStat(const Str &p) {
+  struct stat st{};
+  lstat(p.c_str(), &st);
+  return st;
+}
+int currentGeneration() { return S_ISLNK(linkStat(profLink).st_mode) ? generationOf(readLink(profLink)) : 0; }
+Json manifestOf(const Str &path) {
+  Json m = path.empty() ? Json() : Json::parse(readFile(path + "/manifest.json"));
+  if (m.kind != Json::Object) {
+    m = Json::object();
+    m["version"] = Json(3), m["elements"] = Json::object();
+  }
+  if (!m.get("version") || m.get("version")->i != 3) throw Error("the profile '" + path + "' has a manifest of an unsupported version");
+  return m;
+}
+Json currentManifest() { return manifestOf(currentGeneration() ? readLink(genLink(currentGeneration())) : ""); }
+
+Str realPath(const Str &p) {
+  char b[PATH_MAX];
+  return realpath(p.c_str(), b) ? b : p;
+}
+struct Tree {
+  Str path;
+  int64_t prio;   // the lowest wins
+};
+// links DST to what the trees have in common places: a directory of one tree is one link
+void mergeTrees(const std::vector<Tree> &from, const Str &dst, const Str &rel) {
+  std::map<Str, std::vector<Tree>> names;
+  for (auto &t : from)
+    for (auto &n : listDir(t.path)) {
+      Str r = rel + "/" + n;
+      if (r == "/nix-support" || r == "/propagated-build-inputs" || r == "/log" || r == "/manifest.json" || r == "/manifest.nix" || endsWith(r, "/info/dir") || endsWith(r, "/perllocal.pod")) continue;
+      names[n].push_back({t.path + "/" + n, t.prio});
+    }
+  mkdirs(dst);
+  for (auto &[n, l] : names) {
+    std::stable_sort(l.begin(), l.end(), [](auto &a, auto &b) { return a.prio < b.prio; });
+    bool dir = isDir(l[0].path + "/.");
+    std::vector<Tree> same;   // what is of another kind loses, as a file of lower priority does
+    for (auto &t : l) {
+      bool d = isDir(t.path + "/.");
+      if (d && dir) same.push_back(t);
+      else if (t.path != l[0].path && t.prio == l[0].prio && realPath(t.path) != realPath(l[0].path))
+        throw Error("two packages of the profile have the file '" + (rel + "/" + n).substr(1) + "':\n         " + l[0].path + "\n         " + t.path +
+                    "\n       Install one of them with another '--priority' (the lowest number wins; the default is 5), or remove one.");
+    }
+    if (dir && (same.size() > 1 || rel.empty())) mergeTrees(same, dst + "/" + n, rel + "/" + n);
+    else if (symlink(l[0].path.c_str(), (dst + "/" + n).c_str()) < 0) sysErr("creating a link in the profile");
+  }
+}
+Str buildProfile(const Json &m) {
+  std::vector<Tree> trees;
+  StrSet refs;
+  int64_t extra = 1000;
+  for (auto &[k, e] : m.get("elements")->o)
+    if (e.get("active")->b)
+      for (auto &p : e.get("storePaths")->a)
+        if (refs.insert(p.s).second) trees.push_back({p.s, e.get("priority")->i});
+  for (size_t i = 0; i < trees.size(); i++)
+    if (Str f = trees[i].path + "/nix-support/propagated-user-env-packages"; exists(f))
+      for (auto &p : words(readFile(f)))
+        if (refs.insert(toStorePath(p)).second) trees.push_back({toStorePath(p), extra++});
+  std::erase_if(trees, [](auto &t) { return !isDir(t.path); });
+  for (auto &[k, e] : m.get("elements")->o)
+    for (auto &p : e.get("storePaths")->a) refs.insert(p.s);
+  TmpDir t;
+  Str x = t.path + "/x";
+  mergeTrees(trees, x, "");
+  writeFile(x + "/manifest.json", m.dump());
+  canonicalise(x);
+  // content-addressed, as Nix's profiles are
+  PathInfo i;
+  i.hash = narHash(x, &i.narSize), i.refs = refs, i.ultimate = true;
+  Str type = "source";
+  for (auto &r : refs) type += ":" + r;
+  i.path = makeStorePath(type, i.hash, "profile"), i.ca = "fixed:r:sha256:" + i.hash.base32();
+  if (!store.valid(i.path)) installPath(x, i.path), store.registerPaths({i});
+  return i.path;
+}
+
+// The programs of the profile name /nix/store, which only the namespace has: each gets a script that enters it.
+void writeCommands() {
+  const Str dir = storeRoot + "/bin", mark = "# Written by \"nfcxx nix profile\", which also removes it.\n";
+  mkdirs(dir);
+  StrMap want;
+  Str bin = profLink + "/bin";
+  if (currentGeneration() && isDir(bin + "/."))
+    for (auto &n : listDir(bin)) {
+      struct stat st;
+      if (stat((bin + "/" + n).c_str(), &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0111))
+        want[n] = "#!/bin/sh\n" + mark + "exec " + shellQuote(toolPath) + " --store " + shellQuote(storeRoot) + " enter -- " + shellQuote(bin + "/" + n) + " \"$@\"\n";
+    }
+  for (auto &n : listDir(dir)) {
+    Str f = dir + "/" + n;
+    if (!S_ISREG(linkStat(f).st_mode) || readFile(f).find(mark) == Str::npos) {
+      if (want.erase(n)) warnMsg("'" + f + "' is not a file of 'nfcxx nix profile'; it is left as it is");
+    } else if (!want.count(n)) unlink(f.c_str());
+  }
+  for (auto &[n, text] : want) {
+    Str f = dir + "/" + n, tmp = dir + "/.tmp-" + std::to_string(getpid());
+    if (exists(f) && readFile(f) == text) continue;
+    writeFile(tmp, text);
+    if (chmod(tmp.c_str(), 0755) < 0 || rename(tmp.c_str(), f.c_str()) < 0) sysErr("writing '" + f + "'");
+  }
+}
+void switchTo(int gen) {
+  Str tmp = profDir + "/.tmp-" + std::to_string(getpid());
+  unlink(tmp.c_str());
+  if (symlink(baseName(genLink(gen)).c_str(), tmp.c_str()) < 0 || rename(tmp.c_str(), profLink.c_str()) < 0) sysErr("switching the profile");
+  writeCommands();
+}
+void newGeneration(const Json &m) {
+  Str p = buildProfile(m);
+  auto g = generations();
+  int cur = currentGeneration();
+  if (cur && g[cur] == p) return switchTo(cur);
+  int n = g.empty() ? 1 : g.rbegin()->first + 1;
+  if (symlink(p.c_str(), genLink(n).c_str()) < 0) sysErr("creating a generation of the profile");
+  switchTo(n);
+}
+
+Str elementName(const Json &e, const Str &attr, const Input *ref, const Json &all) {
+  Str n;
+  if (!attr.empty()) n = attrPathOf(attr).back();
+  if ((n.empty() || n == "default" || n == conf.system) && ref) {   // the flake's name
+    Str u = ref->strOr("repo", ref->strOr("id", ref->strOr("dir", ref->strOr("path", ref->strOr("url", "")))));
+    n = baseName(u.substr(0, u.find('?')));
+    if (endsWith(n, ".git")) n = n.substr(0, n.size() - 4);
+  }
+  if (n.empty() || n == "default") n = e.get("storePaths")->a.empty() ? "package" : baseName(e.get("storePaths")->a[0].s).substr(33);
+  Str r = n;
+  for (int i = 1; all.get(r); i++) r = n + "-" + std::to_string(i);
+  return r;
+}
+// evaluates and builds one element: its store paths and locked URL
+void fillElement(Json &e, const Item &i, const Built &b) {
+  Json ps = Json::array();
+  StrSet s;
+  for (auto &[k, p] : b.outs) s.insert(p);
+  if (!b.plain.empty()) s.insert(b.plain);
+  for (auto &p : s) ps.push(Json(p));
+  e["storePaths"] = ps;
+  if (i.flake) e["originalUrl"] = showRef(i.flake->flake.original), e["url"] = showRef(i.flake->flake.src.locked), e["attrPath"] = i.attr;
+}
+Str describe(const Str &name, const Json &e) { return e.get("originalUrl") ? e.str("originalUrl") + "#" + e.str("attrPath") : name; }
+Str versionsOf(const Json *e) {
+  if (!e) return "∅";
+  StrSet v;
+  for (auto &p : e->get("storePaths")->a) {
+    Str n = baseName(p.s).substr(33);
+    size_t i = 0;
+    while (i + 1 < n.size() && !(n[i] == '-' && isdigit((unsigned char)n[i + 1]))) i++;
+    v.insert(i + 1 < n.size() ? n.substr(i + 1) : n);
+  }
+  return joinStr(", ", Strs(v.begin(), v.end()));
+}
+
+int cmdProfile() {
+  Str s = A.pos.empty() ? "" : A.pos[0];
+  if (!A.pos.empty()) A.pos.erase(A.pos.begin());
+  if (!A.profile.empty()) throw Error("'nfcxx nix profile' has one profile for each store: '--profile' is not supported (use '--store')");
+  mkdirs(profDir);
+  FileLock lock(profDir + "/profile.lock");
+  if (s == "add" || s == "install") {
+    Json m = currentManifest();
+    Json &els = m["elements"];
+    std::vector<std::pair<Item, Built>> add;
+    StrSet want;
+    for (auto &a : argsOr({(A.expr || A.file) ? "" : "."})) {
+      Item i = resolve(a, pkgPrefixes, pkgDefaults);
+      Built b = target(i);
+      want.merge(wantOf(b));
+      add.push_back({i, b});
+    }
+    realise(want);
+    bool changed = false;
+    for (auto &[i, b] : add) {
+      Json e = Json::object();
+      int64_t prio = 5;
+      if (i.v)
+        if (Value *x = member(*i.v, "meta"))
+          if (Value *q = member(*x, "priority"); q && q->tag() == tInt) prio = q->i;
+      e["active"] = Json(true), e["priority"] = Json(A.priority ? *A.priority : prio), e["outputs"] = Json();
+      if (i.outputs) {
+        e["outputs"] = Json::array();
+        for (auto &o : *i.outputs) e["outputs"].push(Json(o));
+      }
+      fillElement(e, i, b);
+      Str dup;
+      for (auto &[n, x] : els.o)
+        if (e.get("originalUrl") ? describe("", x) == describe("", e) && x["outputs"].dump() == e["outputs"].dump() : x["storePaths"].dump() == e["storePaths"].dump()) dup = n;
+      if (!dup.empty()) {
+        warnMsg("'" + dup + "' is already added");
+        continue;
+      }
+      els[elementName(e, i.attr, i.flake ? &i.flake->flake.original : nullptr, els)] = e;
+      changed = true;
+    }
+    if (changed) newGeneration(m);
+    else writeCommands();
+    bool onPath = false;
+    for (auto &d : splitStr(getEnv("PATH"), ':')) onPath |= d == storeRoot + "/bin";
+    if (!onPath) logMsg("the commands of the profile are in '" + storeRoot + "/bin'; to have them on your PATH, add this to your shell's start file:\n  export PATH=" + shellQuote(storeRoot + "/bin") + ":$PATH");
+    return 0;
+  }
+  if (s == "remove" || s == "upgrade") {
+    Json m = currentManifest();
+    Json &els = m["elements"];
+    if (A.pos.empty() && !A.all) throw Error("'nix profile " + s + "' needs the names of packages (see 'nix profile list') or '--all'");
+    Strs names;
+    if (A.all)
+      for (auto &[n, e] : els.o) names.push_back(n);
+    for (auto &n : A.pos)
+      if (els.get(n)) names.push_back(n);
+      else warnMsg("Package name '" + n + "' does not match any packages in the profile.");
+    if (names.empty()) return warnMsg("No packages to " + s + ". Use 'nix profile list' to see the current profile."), 0;
+    if (s == "remove") {
+      for (auto &n : names) {
+        if (auto *e = els.get(n)) logMsg("removing '" + describe(n, *e) + "'");
+        els.o.erase(n);
+      }
+      newGeneration(m);
+      return 0;
+    }
+    conf.refresh = true;
+    std::vector<std::tuple<Str, Item, Built>> up;
+    StrSet want;
+    for (auto &n : names) {
+      Json &e = els[n];
+      if (!e.get("originalUrl")) {
+        warnMsg("'" + n + "' was not installed from a flake and cannot be upgraded");
+        continue;
+      }
+      Str q = e.str("originalUrl") + "#." + percentEncode(e.str("attrPath"));
+      if (e["outputs"].kind == Json::Array) {
+        Strs o;
+        for (auto &x : e["outputs"].a) o.push_back(x.s);
+        q += "^" + joinStr(",", o);
+      }
+      Item i = resolve(q, {}, {});
+      Built b = target(i);
+      want.merge(wantOf(b));
+      up.push_back({n, i, b});
+    }
+    realise(want);
+    for (auto &[n, i, b] : up) {
+      Json before = els[n];
+      fillElement(els[n], i, b);
+      if (before["storePaths"].dump() != els[n]["storePaths"].dump()) logMsg("upgrading '" + describe(n, before) + "': " + versionsOf(&before) + " -> " + versionsOf(&els[n]));
+    }
+    newGeneration(m);
+    return 0;
+  }
+  if (s == "list") {
+    Json m = currentManifest();
+    if (A.json) return puts(m.dump().c_str()), 0;
+    bool first = true;
+    for (auto &[n, e] : m.get("elements")->o) {
+      printf("%sName:               %s\n", first ? "" : "\n", n.c_str());
+      first = false;
+      if (e.get("originalUrl")) printf("Flake attribute:    %s\nOriginal flake URL: %s\nLocked flake URL:   %s\n", e.str("attrPath").c_str(), e.str("originalUrl").c_str(), e.str("url").c_str());
+      Str ps;
+      for (auto &p : e.get("storePaths")->a) ps += " " + p.s;
+      printf("Store paths:       %s\n", ps.c_str());
+    }
+    return 0;
+  }
+  if (s == "history") {
+    Json prev = manifestOf("");
+    int last = 0;
+    for (auto &[g, p] : generations()) {
+      Json m = manifestOf(p);
+      time_t t = linkStat(genLink(g)).st_mtime;
+      char d[32];
+      strftime(d, sizeof d, "%Y-%m-%d", localtime(&t));
+      printf("%sVersion %d (%s)%s%s:\n", last ? "\n" : "", g, d, last ? (" <- " + std::to_string(last)).c_str() : "", g == currentGeneration() ? " (current)" : "");
+      StrSet names;
+      for (auto *x : {&prev, &m})
+        for (auto &[n, e] : x->get("elements")->o) names.insert(n);
+      bool any = false;
+      for (auto &n : names) {
+        auto *a = prev.get("elements")->get(n), *b = m.get("elements")->get(n);
+        if (a && b && a->get("storePaths")->dump() == b->get("storePaths")->dump()) continue;
+        any = true;
+        printf("  %s: %s -> %s\n", describe(n, b ? *b : *a).c_str(), versionsOf(a).c_str(), versionsOf(b).c_str());
+      }
+      if (!any) puts("  No changes.");
+      prev = m, last = g;
+    }
+    return 0;
+  }
+  if (s == "rollback") {
+    auto g = generations();
+    int cur = currentGeneration(), to = 0;
+    if (A.generation) to = g.count(*A.generation) ? *A.generation : throw Error("the profile has no version " + std::to_string(*A.generation));
+    else
+      for (auto &[n, p] : g)
+        if (n < cur) to = n;
+    if (!to) throw Error("the profile has no version before the current one (" + std::to_string(cur) + ")");
+    logMsg("switching profile from version " + std::to_string(cur) + " to " + std::to_string(to));
+    switchTo(to);
+    return 0;
+  }
+  if (s == "wipe-history") {
+    int64_t limit = INT64_MAX;
+    if (!A.olderThan.empty()) {
+      Str n = A.olderThan.substr(0, A.olderThan.size() - 1);
+      if (A.olderThan.back() != 'd' || n.empty() || n.size() > 6 || n.find_first_not_of("0123456789") != Str::npos) throw Error("invalid number of days '" + A.olderThan + "': expected a form such as '30d'");
+      limit = time(nullptr) - std::stoll(n) * 86400;
+    }
+    for (auto &[g, p] : generations())
+      if (g != currentGeneration() && linkStat(genLink(g)).st_mtime <= limit) {
+        logMsg(Str(A.dryRun ? "would remove" : "removing") + " profile version " + std::to_string(g));
+        if (!A.dryRun) unlink(genLink(g).c_str());
+      }
+    return 0;
+  }
+  throw Error("supported 'nix profile' subcommands: add (install), remove, upgrade, list, history, rollback, wipe-history");
+}
+
 // --- the command line ---
 Str command;
 void parseArgs(Strs in) {
@@ -1062,6 +1406,13 @@ void parseArgs(Strs in) {
     else if (a == "--name" || a == "-n") A.name = val(a);
     else if (a == "--flake") A.flakeRef = val(a);
     else if (a == "--profile") A.profile = val(a);
+    else if (command == "profile" && a == "--all") A.all = true;
+    else if (command == "profile" && (a == "--priority" || a == "--to")) {
+      Str v = val(a);
+      if (v.empty() || v.size() > 9 || v.find_first_not_of("0123456789", v[0] == '-' && v.size() > 1 ? 1 : 0) != Str::npos) throw Error("flag '" + a + "' needs a number, not '" + v + "'");
+      if (a == "--to") A.generation = std::stoi(v);
+      else A.priority = std::stoi(v);
+    } else if (command == "profile" && a == "--older-than") A.olderThan = val(a);
     else if (a == "--type" || a == "--hash-algo" || a == "--from") A.hashType = val(a);
     else if (a == "--sri") A.hashFormat = "sri";
     else if (a == "--base16" || a == "--base32" || a == "--base64") A.hashFormat = a.substr(2);
@@ -1082,10 +1433,10 @@ int dispatch() {
   makeBuiltins();
   static const std::map<Str, int (*)()> cmds{{"build", cmdBuild}, {"develop", cmdDevelop}, {"run", cmdRun}, {"shell", cmdShell}, {"env", cmdShell}, {"eval", cmdEval}, {"fmt", cmdFmt},
                                              {"formatter", cmdFmt}, {"print-dev-env", cmdPrintDevEnv}, {"flake", cmdFlake}, {"derivation", cmdDerivation}, {"path-info", cmdPathInfo},
-                                             {"log", cmdLog}, {"hash", cmdHash}, {"enter", cmdEnter}};
+                                             {"log", cmdLog}, {"hash", cmdHash}, {"enter", cmdEnter}, {"profile", cmdProfile}};
   if (command == "store") return cmdStore(lock);
   auto it = cmds.find(command);
-  static const StrSet known{"profile", "registry", "upgrade-nix", "daemon", "repl", "search", "copy", "why-depends", "bundle", "key", "nar", "realisation", "edit", "config", "doctor", "channel"};
+  static const StrSet known{"registry", "upgrade-nix", "daemon", "repl", "search", "copy", "why-depends", "bundle", "key", "nar", "realisation", "edit", "config", "doctor", "channel"};
   if (known.count(command)) throw Error("'nix " + command + "' is not implemented in nfcxx nix (docs/notes/nix.md)");
   if (it == cmds.end()) throw Error("'" + command + "' is not a recognised command. See 'nfcxx nix --help'");
   return it->second();
@@ -1118,6 +1469,7 @@ int main(int argc, char **argv) {
     parseArgs(in);
     storeRoot = absPath(storeRoot);
     if (inStore(storeRoot) || startsWith(storeRoot, "/nix/")) throw Error("the store directory may not be inside /nix");
+    toolPath = readLink("/proc/self/exe");
     enterNamespace(argc, argv);
   } catch (std::exception &e) {
     logMsg(Str("error: ") + e.what());

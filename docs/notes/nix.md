@@ -12,6 +12,14 @@ nfcxx nix flake lock         # also: show metadata update check init new archive
 nfcxx nix enter -- ./result/bin/prog
 ```
 
+Installed packages (`nix profile`):
+
+```
+nfcxx nix profile add nixpkgs#ripgrep nixpkgs#jq     # also: remove, upgrade, list, history, rollback, wipe-history
+export PATH="$HOME/.local/share/nfcxx/nix/bin:$PATH" # in the shell's start file
+rg pattern
+```
+
 A link named `nix` to `build/nfcnix` works as the command itself.
 
 ## How it works
@@ -34,6 +42,10 @@ A link named `nix` to `build/nfcnix` works as the command itself.
   `sandbox = false` is ignored and `__noChroot` refused.
 - **develop** (`develop.cpp`) builds a copy of the derivation whose script sources stdenv's setup and writes the variables and
   functions as JSON, as Nix does.
+- **profile** (`main.cpp`): a content-addressed tree of links with Nix's `manifest.json` (version 3), one generation link for each
+  change in `nix/var/nix/profiles`. The programs of the current generation get scripts in `STORE/bin` that run them through
+  `enter` (about 20 ms per start); arguments, standard streams, signals and the exit code pass through. The scripts name
+  `build/nfcnix` by its path: after moving the checkout, run any `profile add` again.
 - `nix.conf` (`/etc/nix`, `~/.config/nix`), `NIX_CONFIG` and `--option` are read; settings that do not apply are ignored.
 
 ## Checked against stock Nix 2.34.6
@@ -45,12 +57,13 @@ packages, byte-equal lock files, `flake show --json`, `derivation show`, and `ni
 ## Limitations
 
 - **Nothing in the store runs outside the namespace.** Its programs name `/nix/store/...` for their loader and libraries, which the
-  host does not have: `./result/bin/x` fails from a normal shell; `nfcxx nix run`, `shell`, `develop` and `enter` run it. For the
-  same reason `nix profile install` is not there. `result` links point to the real directory.
+  host does not have: `./result/bin/x` fails from a normal shell; `nfcxx nix run`, `shell`, `develop` and `enter` run it, and
+  so do the scripts of `nfcxx nix profile`. Of a profile only `bin` reaches the host: no man pages, completions or desktop files.
+  There is one profile for each store (no `--profile`). `result` links point to the real directory.
 - **User namespaces must be allowed.** Ubuntu 23.10 and later restrict them
   (`kernel.apparmor_restrict_unprivileged_userns`), as do some containers' seccomp profiles; root with `CAP_SYS_ADMIN` needs
   none. Inside, `sudo` and other setuid programs do not work, and files of other users appear as nobody's.
-- **Not implemented** (each is an error): `repl`, `profile`, `registry`, `search`, `copy`, `why-depends`, `bundle`, the daemon and its
+- **Not implemented** (each is an error): `repl`, `registry`, `search`, `copy`, `why-depends`, `bundle`, the daemon and its
   protocol, remote builders, the old commands (`nix-build`, `nix-shell`, `nix-env`, `nix-store`); content-addressed and impure derivations, dynamic
   derivations, `builtins.fetchMercurial`, `fetchClosure`; dates in TOML; caches other than http(s) and file (`s3://`, `ssh://`); access
   tokens for private `github:` repositories (use `git+ssh://` or `git+https://`, which use Git's credentials).
