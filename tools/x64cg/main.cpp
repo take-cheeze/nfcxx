@@ -83,7 +83,25 @@ int qbe(const std::string &path, const std::vector<std::string> &args, const std
   return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
 }
 
-bool blank(std::string_view s) {   // nothing but types and comments
+// The source files (dbgfile), numbered as QBE does: in the order in which they come, each once.
+struct Files {
+  std::vector<std::string> name;
+  int cur = 0;
+  void read(std::string_view s) {
+    for (size_t i = 0; i < s.size();) {
+      size_t e = s.find('\n', i);
+      if (e == s.npos) e = s.size();
+      if (s.substr(i, 8) == "dbgfile ") {
+        std::string l(s.substr(i + 8, e - i - 8));
+        for (cur = 0; cur < (int)name.size() && name[cur] != l;) cur++;
+        if (cur++ == (int)name.size()) name.push_back(l);
+      }
+      i = e + 1;
+    }
+  }
+};
+
+bool blank(std::string_view s) {   // nothing but types, source files and comments
   size_t i = 0;
   while (i < s.size()) {
     size_t e = s.find('\n', i);
@@ -91,7 +109,7 @@ bool blank(std::string_view s) {   // nothing but types and comments
     std::string_view l = s.substr(i, e - i);
     size_t c = l.find_first_not_of(" \t");
     if (c != l.npos && l[c] != '#') {
-      if (l.substr(0, 5) != "type " || l.back() != '}') return false;
+      if (l.substr(0, 8) != "dbgfile " && (l.substr(0, 5) != "type " || l.back() != '}')) return false;
     }
     i = e + 1;
   }
@@ -140,11 +158,11 @@ int main(int argc, char **argv) {
     if (fd < 0 || !readall(fd, in)) return fprintf(stderr, "x64cg: cannot read '%s'\n", f.c_str()), 1;
     if (fd) close(fd);
   }
-  if (in.compare(0, 8, "dbgfile ") == 0 || in.find("\ndbgfile ") != in.npos) whole = true;
 
   std::string rest, code;
   long done = 0, refused = 0, nth = 0;
   bool need = false;
+  Files src;
   if (!whole) {
     Pool pool;
     int labels = 0;
@@ -152,6 +170,7 @@ int main(int argc, char **argv) {
       for (const Piece &p : split(in)) {
         if (!p.fn) {
           parse_type(m, p.text);
+          src.read(p.text);
           rest.append(p.text);
           need = need || !blank(p.text);
           continue;
@@ -160,6 +179,7 @@ int main(int argc, char **argv) {
         try {
           if (nth++; to >= 0 && (nth <= from || nth > to)) throw Refuse{"not asked for"};
           Fn f = parse_function(m, p.text);
+          f.file = src.cur;
           build_cfg(f);
           make_ssa(f);
           optimize(f);
@@ -189,8 +209,10 @@ int main(int argc, char **argv) {
   std::string out;
   if (whole || need) {
     if (int st = qbe(path, args, whole ? in : rest, out)) return st;
-  } else
-    out = ".section .note.GNU-stack,\"\",@progbits\n";
+  } else {
+    for (size_t k = 0; k < src.name.size(); k++) out += ".file " + std::to_string(k + 1) + " " + src.name[k] + "\n";
+    out += ".section .note.GNU-stack,\"\",@progbits\n";
+  }
   if (!whole) out += code;
   int fd = outfile == "-" ? 1 : open(outfile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
   if (fd < 0 || !writeall(fd, out)) return fprintf(stderr, "x64cg: cannot write '%s'\n", outfile.c_str()), 1;

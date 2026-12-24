@@ -46,7 +46,11 @@ struct Sel {
     mf.objs.push_back({size, align});
     return (int32_t)mf.objs.size() - 1;
   }
-  void push(const MIns &i) { cur->ins.push_back(i); }
+  int32_t loc = 0;   // of what is selected
+  void push(const MIns &i) {
+    cur->ins.push_back(i);
+    cur->ins.back().loc = loc;
+  }
   void flush() {
     for (MIns &i : pend) push(i);
     pend.clear();
@@ -966,6 +970,7 @@ struct Sel {
             if (p.blk[a] == cb && p.arg[a] > 0) need[p.arg[a]] = 1;
       });
       bool tail = tailcall(b);
+      loc = cur->loc = b.loc;
       cur->tail = tail;
       if (tail) {
       } else if (b.jt == Jret) {
@@ -1016,8 +1021,12 @@ struct Sel {
         cur->jreg = newv(L);
         extend(cur->jreg, b.jarg, L, 4, false);
       }
-      for (int32_t p = end; p-- > 0;) instruction(b.ins[p], p, tail && last(b) == p);
+      for (int32_t p = end; p-- > 0;) {
+        loc = b.ins[p].loc;
+        instruction(b.ins[p], p, tail && last(b) == p);
+      }
       if (k == 0) {
+        loc = 0;
         for (MIns &x : entry) push(x);
         if (env && need[env]) mf.params.emplace_back(env, R10);
         for (size_t q = 0; q < ps.size(); q++) {

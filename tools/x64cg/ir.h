@@ -53,6 +53,7 @@ struct Ins {
   bool sign = false;
   Ref to = 0, a = 0, b = 0;
   int32_t aux = 0;       // Call: Fn::calls, Blit: the size
+  int32_t loc = 0;       // the source line (Fn::locs), or 0
 };
 
 struct Arg {
@@ -81,6 +82,7 @@ struct Blk {
   std::vector<Ins> ins;
   uint8_t jt = Jnone;
   Ref jarg = 0;
+  int32_t loc = 0;               // the jump's
   int32_t s1 = -1, s2 = -1;
   std::vector<int32_t> tab, pred;
   int32_t idom = -1, rpo = -1, depth = 0, loop = -1;
@@ -129,6 +131,10 @@ struct Fn {
   std::vector<Con> con;
   std::vector<Tmp> tmp;
   std::vector<CallInfo> calls;
+  // -g: the lines of its dbgloc directives and their columns. A line is an attribute of the instructions after it, so that
+  // it changes no code. locs[0] is none.
+  std::vector<std::pair<int32_t, int32_t>> locs{{0, 0}};
+  int file = 0;                  // the number of its source file
   bool leaf = true;
   std::vector<Ref> again;        // temporaries with more than one definition (until make_ssa)
 
@@ -249,6 +255,7 @@ struct MIns {
   int64_t imm = 0;
   uint32_t clob = 0;
   int32_t call = -1;             // MFn::calls
+  int32_t loc = 0;               // Fn::locs
 };
 
 struct MCallInfo {
@@ -272,6 +279,7 @@ struct MPhi {
 struct MBlk {
   std::vector<MPhi> phi;
   std::vector<MIns> ins;
+  int32_t loc = 0;
   uint8_t jt = Jnone, cc = 0;    // Jnz: to s1 when cc holds, else to s2
   int32_t s1 = -1, s2 = -1, jreg = 0;
   bool tail = false;

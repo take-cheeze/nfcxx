@@ -157,6 +157,18 @@ struct Emit {
     if (m.opt.unwind && !leaf && state) t("\t.cfi_restore_state\n");
   }
 
+  int32_t loc = 0;   // the line that the text is at
+  void line(int32_t l) {
+    if (!l || l == loc) return;
+    loc = l;
+    t("\t.loc ");
+    n(f.f->file);
+    o += ' ';
+    n(f.f->locs[l].first);
+    if (f.f->locs[l].second) o += ' ', n(f.f->locs[l].second);
+    nl();
+  }
+
   void ins(const MIns &i, bool last) {
     switch (i.op) {
       case MMov: return move(i.d, i.a, i.sz);
@@ -640,7 +652,11 @@ struct Emit {
         t(":\n");
       }
       bool last = next < 0;
-      for (const MIns &i : b.ins) ins(i, last);
+      for (const MIns &i : b.ins) {
+        line(i.loc);
+        ins(i, last);
+      }
+      line(b.loc);
       switch (b.jt) {
         case Jjmp:
           if (b.s1 != next) jump("mp", b.s1);

@@ -269,6 +269,28 @@ struct Opt {
     while (r > 0 && r < (Ref)rep.size() && rep[r]) r = rep[r];
     return r;
   }
+  // The same for a use of class c. A temporary of class w stands for its 32 bits extended with zeros where it is used as
+  // a long (an extuw of it may have been dropped), and constants of class w are kept with their sign extended.
+  Ref find(Ref r, uint8_t c) {
+    bool w = false;
+    for (; r > 0; r = rep[r]) {
+      w = w || f.tmp[r].cls == W;
+      if (r >= (Ref)rep.size() || !rep[r]) return r;
+    }
+    if (w && c == L && r < 0 && f.isnum(r) && f.num(r) != (int64_t)(uint32_t)f.num(r)) return f.number((int64_t)(uint32_t)f.num(r));
+    return r;
+  }
+  // The class that I uses its first (or second) operand with.
+  static uint8_t uclass(const Ins &i, bool second) {
+    switch (i.op) {
+      case Store: return second || i.size == 8 ? L : W;
+      case Load: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: return second ? i.cls : L;
+      case Ext: return W;
+      case Sar: case Shr: case Shl: return second ? W : i.cls;
+      case Cmp: case Exts: case Truncd: case Ftosi: case Ftoui: case Sitof: case Uitof: return i.acls;
+    }
+    return i.cls;
+  }
   Ins *def(Ref r) {
     if (r <= 0) return nullptr;
     Tmp &t = f.tmp[r];
@@ -433,8 +455,8 @@ struct Opt {
           if (Ins *d = def(i.a); d && d->op == Add && d->cls == i.cls && f.isnum(d->b)) {
             i.a = d->a;
             k = trunc((int64_t)((uint64_t)k + (uint64_t)f.num(d->b)), i.cls);
-            if (k == 0) return width(i, i.a);
             i.b = f.number(k);
+            if (k == 0) return width(i, i.a);
           } else if (i.a < 0 && f.con[~i.a].sym >= 0 && !f.con[~i.a].thread) {
             Con c = f.con[~i.a];
             c.v += k;
@@ -489,7 +511,7 @@ struct Opt {
         return 0;
       case Ext: {
         uint64_t x = bits(i.a), m = (1ull << (8 * i.size)) - 1;
-        if (i.size == 4 && i.cls == W) return i.a;
+        if (i.size == 4 && i.cls == W) return width(i, i.a);
         if (i.sign ? (x & ~(m >> 1)) == 0 : (x & ~m) == 0) return i.a;
         // the extension of a load that nothing else reads is the load's own
         return 0;
@@ -536,7 +558,7 @@ struct Opt {
     return 0;
   }
   // (a w operation on an l value truncates it, which the uses of the result may rely on: only for a value that is as wide)
-  Ref width(const Ins &, Ref r) { return r; }
+  Ref width(const Ins &i, Ref r) { return i.cls == W && r > 0 && f.tmp[r].cls != W ? 0 : r; }
 
   // The values computed twice.
   struct Ent {
@@ -555,7 +577,7 @@ struct Opt {
         Ref one = 0;
         bool same = true;
         for (Ref &r : p.arg) {
-          r = find(r);
+          r = find(r, p.cls);
           if (r == p.to) continue;
           if (one == 0) one = r;
           else if (one != r) same = false;
@@ -566,12 +588,12 @@ struct Opt {
       b.phi.erase(std::remove_if(b.phi.begin(), b.phi.end(), [&](Phi &p) { return rep[p.to] != 0; }), b.phi.end());
       for (size_t k = 0; k < b.ins.size(); k++) {
         Ins &i = b.ins[k];
-        i.a = find(i.a);
-        i.b = find(i.b);
+        i.a = find(i.a, uclass(i, false));
+        i.b = find(i.b, uclass(i, true));
         if (i.op == Call) {
           CallInfo &c = f.calls[i.aux];
           c.env = find(c.env);
-          for (Arg &a : c.args) a.r = find(a.r);
+          for (Arg &a : c.args) a.r = find(a.r, a.type >= 0 ? (uint8_t)L : a.cls);
           continue;
         }
         if (!pure(i.op)) continue;
@@ -601,7 +623,7 @@ struct Opt {
         link((int32_t)ents.size() - 1);
       }
       if (b.jarg) {
-        b.jarg = find(b.jarg);
+        b.jarg = find(b.jarg, b.jt == Jret && f.rettype < 0 ? f.ret : (uint8_t)W);
         if (b.jt == Jnz) {
           // jnz of a comparison with 0
           if (f.isnum(b.jarg)) {
@@ -622,7 +644,7 @@ struct Opt {
     // the arguments along back edges, and of blocks reached by a jump that is now decided
     for (int32_t bi : f.order)
       for (Phi &p : f.blk[bi].phi)
-        for (Ref &r : p.arg) r = find(r);
+        for (Ref &r : p.arg) r = find(r, p.cls);
   }
   bool changed = false;
   static bool pure(uint8_t op) {
@@ -656,6 +678,7 @@ struct Opt {
         if (i.op >= Div && i.op <= Urem && !isfp(i.cls) && f.isnum(i.b)) any = true;
       if (!any) continue;
       for (Ins &i : b.ins) {
+        loc = i.loc;
         if (!(i.op >= Div && i.op <= Urem) || isfp(i.cls) || !f.isnum(i.b) || !divide(i, out)) out.push_back(i);
       }
       b.ins = std::move(out);
@@ -666,6 +689,7 @@ struct Opt {
         }
     }
   }
+  int32_t loc = 0;   // of the division
   Ref put(std::vector<Ins> &out, uint8_t op, uint8_t cls, Ref a, Ref b, Ref to = 0) {
     Ins i;
     i.op = op;
@@ -673,6 +697,7 @@ struct Opt {
     i.a = a;
     i.b = b;
     i.to = to ? to : f.newtmp(cls);
+    i.loc = loc;
     out.push_back(i);
     return i.to;
   }

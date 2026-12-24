@@ -314,6 +314,7 @@ struct Parser {
     lx.need('{');
   }
   // (an instruction in block cur)
+  int32_t loc = 0;   // of the instructions that follow, up to the end of the block
   Ins &add(uint8_t op, uint8_t c, Ref to) {
     auto &v = f.blk[cur].ins;
     v.emplace_back();
@@ -321,6 +322,7 @@ struct Parser {
     i.op = op;
     i.cls = c;
     i.to = to;
+    i.loc = loc;
     if (to) define(to, c, cur, (int32_t)v.size() - 1);
     return i;
   }
@@ -573,7 +575,13 @@ struct Parser {
         q.tab = std::move(t);
         return;
       }
-      case "dbgloc"_k: throw Refuse{"line numbers"};
+      case "dbgloc"_k: {
+        std::pair<int32_t, int32_t> l{(int32_t)lx.number(), 0};
+        if (lx.eat(',')) l.second = (int32_t)lx.number();
+        if (f.locs.back() != l) f.locs.push_back(l);
+        loc = (int32_t)f.locs.size() - 1;
+        return;
+      }
       case "vastart"_k: throw Refuse{"variadic"};
     }
     if (w.substr(0, 2) == "eh") throw Refuse{"exception tables"};
@@ -600,9 +608,11 @@ struct Parser {
           f.blk[cur].s1 = b;
         }
         cur = b;
+        loc = 0;
       } else {
         if (cur < 0 || f.blk[cur].jt != Jnone) lx.fail("a label expected");
         line();
+        if (f.blk[cur].jt != Jnone) f.blk[cur].loc = loc;
       }
       lx.blanks();
       if (lx.p < lx.e && *lx.p != '\n') lx.fail("the end of the line expected");
