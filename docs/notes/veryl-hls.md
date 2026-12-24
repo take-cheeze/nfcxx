@@ -29,6 +29,8 @@ tests/veryl/hls/run.sh                             # simulation against the host
   before, `0` both. A loop where the product feeds its own next iteration's operands gets none.
 - A product with a constant is up to three shifted copies added or subtracted, if that is enough; else, as a product of two
   variables, a DSP block.
+- An addition whose operands have no bit in common that may be 1 is an "or" (the steps of a binary search), `a <= b` is
+  `!(b < a)`, one carry chain instead of two, and the end of a loop is tested on the counter before its addition.
 - A pointer parameter `p` is a memory port (`o_p_addr`, `i_p_rdata`, `o_p_we`, `o_p_wdata`) on a synchronous RAM of
   `--depth` elements outside the module (`--depth=64,w=1024` gives `w` another size). An index outside it stops the module with `o_error`.
 - `--unroll=N` writes out each innermost loop that always runs the same number of times, at most N (not the loops around
@@ -224,6 +226,21 @@ synchronous: `dot` 103 to 139 MHz, `matmul` 92 to 136, `fir` 93 to 117, the clas
 Every kernel here passed on the board at 81 MHz with it, the ONNX models and the classifier too (100 to 200 inputs each, the
 classifier with 8 products a cycle all 10000; but see its placement note above). `dot`, `mix`, `fir`, `matmul` and `pipe` also pass at 99 MHz. The MHz in the tables above
 are from before. LiteX's build still has the asynchronous one.
+
+### The longest path of the ONNX models
+
+It is a step of the search: the table's block RAM (2.3 ns), a 32-bit comparison and the next address, in one cycle. With the
+three rewrites above (or, one carry chain, loop end), the MHz that nextpnr with multiplier delays gives the classifier for
+seeds 1 to 3:
+
+| Products a cycle | Before | After |
+| --- | --- | --- |
+| 8 | 79.5, 74.1, 81.4 | 87.6, 87.4, 88.1 |
+| 1 | 87.4 (seed 1 only) | 92.2, 97.7, 99.4 |
+
+"After" was placed for 99 MHz and "before" for 81.
+On the board all kernels pass at 81 MHz, the one with 8 products a cycle on all 10000 images, and the one with 1 passes at
+99 MHz (1000 images, 257 us each).
 
 ## Aliasing
 
