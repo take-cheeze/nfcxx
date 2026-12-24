@@ -473,6 +473,9 @@ module Qbe
       return state[name] == :busy ? true : state[name]
     end
 
+    kept = @checked_data&.delete(name)
+    return state[name] = kept[1] if kept && kept[0].equal?(g)
+
     state[name] = :busy
     state[name] = build_data(g, by_name, state)
     withdraw_users(name, state) if state[name].nil?
@@ -4808,7 +4811,12 @@ end
   def check_global(g)
     self.sp_objects = []
     self.asan_objects = []
-    global_data(g, { g[1].raw => g }, {})
+    line = global_data(g, { g[1].raw => g }, {})
+    # The data of a global that names no other one is the same in the module: module_context need not make it again.
+    return unless line.is_a?(String) && !asan && !safe
+
+    init = g.find { |x| head(x) == "init" }
+    (@checked_data ||= {})[g[1].raw] = [g, line] if init.none? { |x| head(x) == "addr" || head(x) == "bytes" }
   end
 
   # --safe: the signature hash of a function or of a call through a pointer (pathb-qbe-emit.rb's sp_sig): the return class

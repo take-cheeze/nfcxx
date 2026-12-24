@@ -10287,9 +10287,14 @@ static uint64_t str_key_code(const char *p, size_t n) {
     c = (c ^ w) * UINT64_C(0xff51afd7ed558ccd);
     c ^= c >> 32;
   }
-  if (n > 0) {
-    w = 0;
-    memcpy(&w, p, n);
+  /* the last 1 to 7 bytes, with no call of memcpy for a length not known here: most keys are this short */
+  if (n >= 4) {
+    uint32_t lo, hi;
+    memcpy(&lo, p, 4);
+    memcpy(&hi, p + n - 4, 4);
+    c = (c ^ (lo | (uint64_t)hi << 32)) * UINT64_C(0xff51afd7ed558ccd);
+  } else if (n > 0) {
+    w = (uint64_t)(unsigned char)p[0] | (uint64_t)(unsigned char)p[n / 2] << 8 | (uint64_t)(unsigned char)p[n - 1] << 16;
     c = (c ^ w) * UINT64_C(0xff51afd7ed558ccd);
   }
   return c;
