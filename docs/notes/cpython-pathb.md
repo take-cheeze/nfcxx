@@ -17,7 +17,7 @@ layout, reference counts, type objects), and about 60,000 lines of numpy are Pyt
 MAIN.py --pycc_deps.py--> the modules it imports (NAME=FILE)
 each module: python3 py_compile (3.13 .pyc)
     -> cpy_lower: header + marshal reader (cpy_marshal) -> IR text (cpy_lower)
-    -> scripts/mrb.rb scripts/pathb-qbe-emit.rb -> QBE IL -> build/qbe/qbe -> assembly -> object
+    -> scripts/mrb.rb scripts/pathb-qbe-emit.rb -> QBE IL -> build/pathb-cg/pathb-cg -> assembly -> object
 link: the modules' objects + the module table + tests/cpython/runtime (pyc.c, pyc_import.c, driver.c) + libpython
 ```
 

@@ -6,6 +6,7 @@ require 'open3'
 require 'rbconfig'
 require 'shellwords'
 require 'tmpdir'
+require_relative '../../scripts/pathb-cg'
 
 root = File.expand_path('../..', __dir__)
 onig, onig_status = Open3.capture2(File.join(root, 'tests/mrbbc/runtime/naraku.sh'))
@@ -28,7 +29,7 @@ run = lambda do |*args|
   checks += 1
   out
 end
-qbe = ENV.fetch('QBE', File.join(root, 'build/qbe/qbe'))
+qbe = ENV['QBE'] || PathbCg.path
 cc = ENV.fetch('CC', 'cc')
 cxx = ENV.fetch('CXX', 'c++')
 extra = Shellwords.split(ENV.fetch('RT_CFLAGS', ''))

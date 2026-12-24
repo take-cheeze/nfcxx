@@ -5,6 +5,7 @@
 root = File.expand_path("../..", __dir__)
 require File.join(root, "scripts/nfcxx-body")
 require File.join(root, "scripts/nfcxx-setup")
+require File.join(root, "scripts/pathb-cg")
 require "fileutils"
 require "open3"
 require "tmpdir"
@@ -96,13 +97,13 @@ Dir.mktmpdir("driver-mrbbc") do |tree|
 end
 
 # 1b. the real stamps: each built helper's stamp lists its sources and the compiler's inputs, and in a copy of those inputs
-# (times kept) the helper is fresh, touching a bc2cpp tool source or the QBE executable makes it stale, and touching a file the
+# (times kept) the helper is fresh, touching a bc2cpp tool source or the code generator makes it stale, and touching a file the
 # build does not read (another bc2cpp file) does not. The check's cost on the driver's hot path is measured.
 NfcxxMrbbc::HELPERS.each_key do |name|
   exe = NfcxxMrbbc.exe_path(name)
   inputs = NfcxxMrbbc.stamp_inputs(exe)
   next unless inputs && NfcxxMrbbc.fresh?(name)
-  qbe = NfcxxMrbbc.stamp_name(ENV.fetch("QBE", File.join(root, "build/qbe/qbe")))
+  qbe = NfcxxMrbbc.stamp_name(ENV.fetch("QBE", File.join(root, "build/pathb-cg/pathb-cg")))
   missing = NfcxxMrbbc.sources(name) + %w[scripts/nfcxx-mrbbc.rb scripts/setup-mrbbc-scripts.rb bc2cpp/tools/bc2cpp/bc2cpp.rb
                                            bc2cpp/tools/script_world/mrbbc_build.rb scripts/pathb-qbe-emit.rb
                                            tests/mrbbc/runtime/mrbrt.c build/mrbbc/mrbbc_lower tools/mrbbc/mrb_lower.cpp
@@ -316,7 +317,7 @@ if NfcxxMrbbc.fresh?("pathb-ssa-build")
   require "open3"
   require "rbconfig"
   exe = NfcxxMrbbc.exe_path("pathb-ssa-build")
-  qbe = "--qbe=#{File.join(root, 'build/qbe/qbe')}"
+  qbe = "--qbe=#{PathbCg.path}"
   irs = Dir[File.join(root, "{tests/pathb-ir,tests/pathb-ssa/cases}/*.ir")].select { |ir| File.size(ir) < 300_000 }.sort
   Dir.mktmpdir("driver-mrbbc-ssa") do |dir|
     ruby_s = File.join(dir, "ruby.s")

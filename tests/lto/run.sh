@@ -79,9 +79,9 @@ if [ "$got" = "$want" ]; then ok "constant parameters: the ones that every call 
 else bad "constant parameters" "$got"; fi
 
 # --- the drivers --------------------------------------------------------------------------------------------------------
-if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ] || [ ! -x build/qbe/qbe ] || [ ! -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ] ||
+if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ] || [ ! -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ] ||
    ! command -v objcopy >/dev/null; then
-  echo "skip the driver tests: x86-64 Linux with the Path B harness, QBE and objcopy"
+  echo "skip the driver tests: x86-64 Linux with the Path B harness and objcopy"
   exit $fail
 fi
 export NFCXX_BACKEND=pathb

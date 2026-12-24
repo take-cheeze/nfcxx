@@ -22,7 +22,7 @@ trap 'rm -rf "$work"' EXIT
 
 native=${MRBC_RB_NATIVE:-}
 if [ -z "$native" ]; then
-  [ -x "${QBE:-build/qbe/qbe}" ] || skip "QBE is not built (scripts/setup-qbe.sh)"
+  [ -x "${QBE:-$(ruby scripts/pathb-cg.rb)}" ] || skip "no code generator (scripts/pathb-cg.rb)"
   native=$work/mrbc_rb
   start=$(date +%s)
   bundle exec ruby bc2cpp/tools/mrbc_rb/native/build.rb -o "$native" >/dev/null || { echo "FAIL: the native build failed" >&2; exit 1; }

@@ -7,6 +7,7 @@ require 'shellwords'
 require 'tmpdir'
 require_relative 'mrbbc_runtime_cache'
 require_relative 'reference_ruby'
+require_relative '../../../scripts/pathb-cg'
 
 module ScriptWorldMrbbcBuild
   def self.capture(*args, **options)
@@ -18,8 +19,8 @@ module ScriptWorldMrbbcBuild
 
   ROOT = File.expand_path('../../..', __dir__)
 
-  # the QBE and the mrbbc lowerer a build runs (QBE and BC2CPP_MRBBC_LOWER override them)
-  def self.qbe = ENV.fetch('QBE', File.join(ROOT, 'build/qbe/qbe'))
+  # the code generator (tools/pathb-cg) and the mrbbc lowerer a build runs (QBE and BC2CPP_MRBBC_LOWER override them)
+  def self.qbe = ENV['QBE'] || PathbCg.path
   def self.lower = ENV.fetch('BC2CPP_MRBBC_LOWER', File.join(ROOT, 'build/mrbbc/mrbbc_lower'))
 
   # The sources of the lowerer (scripts/setup-mrbbc.sh builds them).
@@ -105,7 +106,7 @@ module ScriptWorldMrbbcBuild
     output = File.dirname(output)
     raise ArgumentError, 'MRBBC_VALUE must be 8, 4 or 16' unless %w[8 4 16].include?(value)
     qbe = self.qbe
-    abort 'run scripts/setup-qbe.sh first (or set QBE)' unless File.executable?(qbe)
+    abort "no QBE at #{qbe}" unless File.executable?(qbe)
     uv = MrbbcRuntimeCache.host_libraries(method(:capture))
     lower = ensure_lower
     onig_inc, onig_lib = capture(File.join(root, 'tests/mrbbc/runtime/naraku.sh')).lines.map(&:chomp)

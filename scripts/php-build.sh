@@ -18,12 +18,12 @@
 # be left out: it is then the first "bin" of DIR/composer.json. It implies --defer-missing (packages call the functions
 # of extensions they test for with function_exists).
 #
-# prog.php --php with php-ast (tools/phpfe/php_ast_dump.php)--> PHP's syntax tree --tools/phpfe (php_lower)--> Path B IR --scripts/pathb-qbe-emit.rb--> QBE IL --build/qbe/qbe--> assembly
+# prog.php --php with php-ast (tools/phpfe/php_ast_dump.php)--> PHP's syntax tree --tools/phpfe (php_lower)--> Path B IR --scripts/pathb-qbe-emit.rb--> QBE IL --tools/pathb-cg--> assembly
 #   --cc (with tools/phpfe/runtime)--> prog
 #
 # --emit-ir prints the IR and stops. --keep DIR keeps the intermediate files (prog.ir, prog.ssa, prog.s) in DIR. The front
-# end and the runtime are built into build/phpfe when their sources are newer; QBE is built by scripts/setup-qbe.sh when
-# build/qbe/qbe is missing. Exit status 3: the program uses a construct outside the subset (the message names it).
+# end and the runtime are built into build/phpfe when their sources are newer; so is tools/pathb-cg
+# (scripts/pathb-cg.rb). Exit status 3: the program uses a construct outside the subset (the message names it).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 src=$root/tools/phpfe
@@ -67,6 +67,7 @@ if [ -z "$in" ] || { [ "$emit_ir" -eq 0 ] && [ -z "$out" ]; }; then
 fi
 
 mkdir -p "$build"
+[ "$emit_ir" -eq 1 ] || codegen=$(ruby "$root/scripts/pathb-cg.rb")
 # Rebuild the front end and the runtime when a source is newer than the product.
 stale() {
   local product=$1; shift
@@ -130,11 +131,10 @@ assemble() { # OBJECT SOURCE
 # driver runs them before the program.
 preludes=(spl reflection date dom random mysqli fileinfo gd curl)
 for p in "${preludes[@]}"; do
-  if stale "$build/$p.o" "$src/runtime/$p.php" "${fe_srcs[@]}" "$root"/scripts/pathb-qbe-emit.rb; then
-    [ -x "$root/build/qbe/qbe" ] || "$root/scripts/setup-qbe.sh" >&2
+  if stale "$build/$p.o" "$src/runtime/$p.php" "${fe_srcs[@]}" "$root"/scripts/pathb-qbe-emit.rb ${codegen:+"$codegen"}; then
     "$build/php_lower" --defer-missing --id "$p" "$src/runtime/$p.php" > "$build/$p.ir.tmp.$$"
     "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$build/$p.ir.tmp.$$" > "$build/$p.ssa.tmp.$$"
-    "$root/build/qbe/qbe" -o "$build/$p.s.tmp.$$" "$build/$p.ssa.tmp.$$"
+    "$codegen" -o "$build/$p.s.tmp.$$" "$build/$p.ssa.tmp.$$"
     assemble "$build/$p.o.tmp.$$" "$build/$p.s.tmp.$$"
     rm -f "$build/$p.ir.tmp.$$" "$build/$p.ssa.tmp.$$" "$build/$p.s.tmp.$$"
     mv "$build/$p.o.tmp.$$" "$build/$p.o"
@@ -145,8 +145,6 @@ if [ "$emit_ir" -eq 1 ]; then
   if [ "$strict_types" -eq 1 ]; then "$build/php_check" "$in" || exit $?; fi
   exec "$build/php_lower" $lower_flags --id 0 "$in"
 fi
-
-[ -x "$root/build/qbe/qbe" ] || "$root/scripts/setup-qbe.sh" >&2
 
 if [ -n "$keep" ]; then
   work=$keep
@@ -188,7 +186,7 @@ cache=${PHPFE_CACHE-$build/cache}
 toolkey=
 if [ -n "$cache" ]; then
   mkdir -p "$cache"
-  toolkey=$({ sha1sum "$build/php_lower" "$src/php_ast_dump.php" "$root/scripts/pathb-qbe-emit.rb" "$root/build/qbe/qbe" \
+  toolkey=$({ sha1sum "$build/php_lower" "$src/php_ast_dump.php" "$root/scripts/pathb-qbe-emit.rb" "$codegen" \
     "$root/scripts/php-build.sh" ${as_exe:+"$as_exe"}; echo "$lower_flags"; "${PHP:-php}" -r 'echo PHP_VERSION, " ", phpversion("ast");'; } |
     sha1sum | cut -c1-40)
 fi
@@ -214,21 +212,17 @@ compile_one() {
   "$build/php_lower" $lower_flags --id "$id" "$f" > "$work/$n.ir" 2> "$work/$n.err" || st=$?
   if [ "$st" -eq 0 ]; then
     { "$emit_exe" ${emit_script:+"$emit_script"} --string-data "$work/$n.ir" > "$work/$n.ssa" &&
-      "$root/build/qbe/qbe" -o "$work/$n.s.tmp" "$work/$n.ssa" &&
-      # cvtsi2sd/ss writes only the low part of its register, so it waits for the register's last writer (a false
-      # dependency, which QBE's choice of register can put on a loop's critical path): zeroed first, as C compilers do
-      sed -E 's/^([[:space:]]*)(cvtsi2s[sd][lq]?) (.+), (%xmm[0-9]+)$/\1xorps \4, \4\n\1\2 \3, \4/' \
-        "$work/$n.s.tmp" > "$work/$n.s" &&
+      "$codegen" -o "$work/$n.s" "$work/$n.ssa" &&
       assemble "$work/$n.o" "$work/$n.s"; } 2>> "$work/$n.err" || st=1
     if [ "$st" -eq 0 ] && [ -n "$cache" ] && [ "$key" != - ]; then
       cp "$work/$n.o" "$cache/$key.o.tmp.$$" && mv -f "$cache/$key.o.tmp.$$" "$cache/$key.o"
     fi
-    [ -n "$keep" ] || rm -f "$work/$n.ir" "$work/$n.ssa" "$work/$n.s.tmp" "$work/$n.s"
+    [ -n "$keep" ] || rm -f "$work/$n.ir" "$work/$n.ssa" "$work/$n.s"
   fi
   echo "$st" > "$work/$n.status"
 }
 export -f compile_one assemble
-export as_exe build root work lower_flags emit_exe emit_script cache keep
+export as_exe build root codegen work lower_flags emit_exe emit_script cache keep
 xargs -P "$jobs" -d '\n' -n 1 bash -c 'IFS=$(printf "\t") read -r n id key f <<< "$1"; compile_one "$n" "$id" "$key" "$f"' _ < "$todo"
 
 # files.c: the compiled files by path (phprt_files_init) and the entry (phprt_entry).

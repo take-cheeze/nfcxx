@@ -19,7 +19,7 @@ fi
 eval "mrbc_cmd=($(ruby "$root/bc2cpp/tools/script_world/reference_ruby.rb"))" || exit 1
 MRBC=$root/bc2cpp/tools/mrbc_rb/bin/mrbc_rb
 export MRBC_FALLBACK=/nonexistent
-QBE=$root/build/qbe/qbe
+QBE=$(ruby "$root/scripts/pathb-cg.rb") || exit 1
 qbe_emit_exe=$("$root/scripts/mrb.rb" --which "$root/scripts/pathb-qbe-emit.rb") || exit 1
 qbe_emit() {
   if [ -n "$qbe_emit_exe" ]; then env -u MRBBC_GC_THRESHOLD -u MRBBC_GC_STATS "$qbe_emit_exe" "$@"

@@ -20,7 +20,7 @@ onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
 dir=$root/tests/mrbbc/lower
 MRBC=${MRBC:-$root/bc2cpp/tools/mrbc_rb/bin/mrbc_rb}
 export MRBC_FALLBACK=${MRBC_FALLBACK:-/nonexistent}
-QBE=${QBE:-$root/build/qbe/qbe}
+QBE=${QBE:-$(ruby "$root/scripts/pathb-cg.rb")}
 LOWER_FLAGS=${LOWER_FLAGS:-}
 RT_FLAGS=${RT_FLAGS:-}
 only=${MEASURE_ONLY:-.}
@@ -29,7 +29,7 @@ mkdir -p "$work"
 trap 'rm -rf "$work"' EXIT
 
 if [ ! -x "$MRBC" ] || [ ! -x "$QBE" ] || [ ! -x /usr/bin/time ]; then
-  echo "mrbbc-measure: skipped (needs mrbc at $MRBC, QBE at $QBE and /usr/bin/time)" >&2
+  echo "mrbbc-measure: skipped (needs mrbc at $MRBC, a code generator at $QBE and /usr/bin/time)" >&2
   exit 77
 fi
 

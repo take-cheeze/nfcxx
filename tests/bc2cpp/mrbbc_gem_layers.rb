@@ -20,13 +20,14 @@ require 'rbconfig'
 require 'shellwords'
 require 'tmpdir'
 require_relative '../../bc2cpp/tools/script_world/mrbbc_runtime_cache'
+require_relative '../../scripts/pathb-cg'
 
 root = File.expand_path('../..', __dir__)
 dir = File.join(root, 'tests/mrbbc/gem_layers')
 rt = File.join(root, 'tests/mrbbc/runtime')
-qbe = ENV.fetch('QBE', File.join(root, 'build/qbe/qbe'))
+qbe = ENV['QBE'] || PathbCg.path
 lower = File.join(root, 'build/mrbbc/mrbbc_lower')
-abort 'run scripts/setup-mrbbc.sh and scripts/setup-qbe.sh first' unless [lower, qbe].all? { |p| File.executable?(p) }
+abort 'run scripts/setup-mrbbc.sh first' unless File.executable?(lower)
 onig, onig_status = Open3.capture2(File.join(rt, 'naraku.sh'))
 abort 'naraku.sh failed' unless onig_status.success?
 onig_inc, onig_lib = onig.split("\n")

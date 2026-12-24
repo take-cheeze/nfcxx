@@ -2,10 +2,10 @@
 
 `scripts/pathb-ssa-qbe.rb` emits QBE IL from the SSA text of a module (`docs/notes/pathb-ssa.md`), optionally after the
 e-graph pass (`docs/notes/pathb-egraph.md`). It is the first consumer of the optimized SSA: until now the optimized form
-was only interpreted. QBE (`build/qbe/qbe`) then assembles the IL to native code.
+was only interpreted. `tools/pathb-cg` (or QBE) then compiles the IL to native code.
 
     ruby scripts/pathb-ssa.rb FILE.ir | ruby scripts/pathb-ssa-qbe.rb - > FILE.qbe
-    build/qbe/qbe FILE.qbe > FILE.s
+    build/pathb-cg/pathb-cg FILE.qbe > FILE.s
 
 End-to-end check: `ruby tests/pathb-ssa-qbe/run.rb [CASE.ir ...]`. For each case with a `.args` file it optimizes
 `main`, emits QBE, assembles it under the name `case_main`, links it with a C driver, runs it on each input and compares

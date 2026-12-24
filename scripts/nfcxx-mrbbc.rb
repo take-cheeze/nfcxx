@@ -1,5 +1,5 @@
-# The driver's compiled helpers: some of its Ruby pieces also build as native executables through mrbbc -> Path B -> QBE
-# (scripts/setup-mrbbc-scripts.rb, into build/mrbbc-scripts; scripts/setup-mrbbc-scripts.sh, which setup-qbe.sh runs, builds
+# The driver's compiled helpers: some of its Ruby pieces also build as native executables through mrbbc -> Path B -> tools/pathb-cg
+# (scripts/setup-mrbbc-scripts.rb, into build/mrbbc-scripts; scripts/setup-mrbbc-scripts.sh builds
 # them when the prerequisites are there). The driver runs such an executable in place of its in-process Ruby when it is built
 # and fresh; otherwise it keeps the Ruby, so a checkout that never built them behaves as before. The launchers
 # scripts/nfcxx-sanitize, scripts/nfcxx-emit-hip and scripts/nfcxx-state-records make the same choice for a command-line

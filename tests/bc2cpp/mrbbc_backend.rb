@@ -2,13 +2,14 @@
 # frozen_string_literal: true
 
 # bc2cpp's standalone mrbbc route: actual lowering and runtime execution, plus refusal/CLI isolation.
-# scripts/setup-mrbbc.sh and scripts/setup-qbe.sh build the two tools; no C mrbc or mruby interpreter is needed.
+# scripts/setup-mrbbc.sh builds the first tool, scripts/pathb-cg.rb the second; no C mrbc or mruby interpreter is needed.
 require 'fileutils'
 require 'open3'
 require 'rbconfig'
 require 'tmpdir'
 require_relative '../../bc2cpp/tools/script_world/mrbbc_runtime_cache'
 require_relative '../../bc2cpp/tools/script_world/reference_ruby'
+require_relative '../../scripts/pathb-cg'
 
 root = File.expand_path('../..', __dir__)
 onig, onig_status = Open3.capture2(File.join(root, 'tests/mrbbc/runtime/naraku.sh'))
@@ -16,9 +17,8 @@ abort 'naraku.sh failed' unless onig_status.success?
 onig_inc, onig_lib = onig.split("\n")
 entry = File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb')
 lower = ENV.fetch('BC2CPP_MRBBC_LOWER', File.join(root, 'build/mrbbc/mrbbc_lower'))
-qbe = ENV.fetch('QBE', File.join(root, 'build/qbe/qbe'))
+qbe = ENV['QBE'] || PathbCg.path
 abort 'run scripts/setup-mrbbc.sh first' unless File.executable?(lower)
-abort 'run scripts/setup-qbe.sh first (or set QBE)' unless File.executable?(qbe)
 
 checks = 0
 check = lambda do |message, condition|

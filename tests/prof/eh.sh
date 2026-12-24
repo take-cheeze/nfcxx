@@ -3,8 +3,8 @@
 # tests/prof/ehprog.cpp, whose recursive descend() throws through through(), which holds an object with a destructor, and
 # main catches it. An exception that leaves a profiled function runs its exit hook (__nfcxx_prof_exit_addr) on the way out,
 # so the profile is balanced: check_any finds no thread inside a call and enters equal exits. The program prints
-# "caught 7 destructed 1": the throw reached main and the destructor ran once. Needs the Path B harness (scripts/setup-pathb.sh)
-# and QBE (scripts/setup-qbe.sh); the runtime is built here with the C compiler.
+# "caught 7 destructed 1": the throw reached main and the destructor ran once. Needs the Path B harness (scripts/setup-pathb.sh).
+# The runtime is built here with the C compiler.
 set -eu
 cd "$(dirname "$0")/../.."
 out=build/prof-eh

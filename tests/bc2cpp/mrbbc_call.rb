@@ -6,14 +6,15 @@ require 'rbconfig'
 require 'shellwords'
 require 'tmpdir'
 require_relative '../../bc2cpp/tools/script_world/mrbbc_runtime_cache'
+require_relative '../../scripts/pathb-cg'
 
 root = File.expand_path('../..', __dir__)
 onig, onig_status = Open3.capture2(File.join(root, 'tests/mrbbc/runtime/naraku.sh'))
 abort 'naraku.sh failed' unless onig_status.success?
 onig_inc, onig_lib = onig.split("\n")
 lower = File.join(root, 'build/mrbbc/mrbbc_lower')
-qbe = ENV.fetch('QBE', File.join(root, 'build/qbe/qbe'))
-abort 'run scripts/setup-mrbbc.sh and scripts/setup-qbe.sh first' unless [lower, qbe].all? { |p| File.executable?(p) }
+qbe = ENV['QBE'] || PathbCg.path
+abort 'run scripts/setup-mrbbc.sh first' unless File.executable?(lower)
 entry = File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb')
 source = File.join(root, 'tests/mrbbc/call/library.rb')
 exports = %w[sum divide answer wrong_result failed_join failed_inspect after_error]

@@ -5,7 +5,7 @@ SSA route (`scripts/pathb-ssa-build`, QBE) and the assembler, and records the `.
 not emit, and the time of each stage. It is the first step of using the learned-decision framework (`docs/notes/uop-decide.md`) on the
 inliner: it says how much any tuning of the caps could gain before a policy is worth training.
 
-    ruby scripts/pathb-inline-sweep.rb --out=sweep.json          # needs build/qbe/qbe (scripts/setup-qbe.sh); about 7 minutes on 4 cores
+    ruby scripts/pathb-inline-sweep.rb --out=sweep.json          # about 7 minutes on 4 cores
     ruby scripts/pathb-inline-sweep.rb --report=sweep.json       # the summary below
 
 The result of the run of 2026-12-18 is `tests/bench/pathb-inline/sweep-2026-12-18.json.gz`.

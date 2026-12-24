@@ -15,14 +15,14 @@
 #   - a world an image cannot hold is refused when it is taken (status 3, the reason on stderr, no image): refuse/*.rb, each
 #     with its reason in its first line; an entry never called gives no image (status 1); a --sym-ids program is refused;
 #   - the startup of heavy.rb (a boot that computes tables) booted and restored, which it prints.
-# Exit 77 (skip) without mrbc_rb (Prism; run under bundle exec), QBE or the mruby tool.
+# Exit 77 (skip) without mrbc_rb (Prism; run under bundle exec) or the mruby tool.
 set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 MRBC=${MRBC:-$root/bc2cpp/tools/mrbc_rb/bin/mrbc_rb}
 export MRBC_FALLBACK=${MRBC_FALLBACK:-/nonexistent}
-QBE=${QBE:-$root/build/qbe/qbe}
+QBE=${QBE:-$(ruby "$root/scripts/pathb-cg.rb")}
 if [ ! -x "$MRBC" ] || [ ! -x "$QBE" ] || [ ! -x "$root/build/mruby-tool/bin/mruby" ]; then
-  echo "mrbbc-world-image: skipped (needs mrbc_rb, QBE at $QBE and the mruby tool)"
+  echo "mrbbc-world-image: skipped (needs mrbc_rb, a code generator at $QBE and the mruby tool)"
   exit 77
 fi
 export MRBC

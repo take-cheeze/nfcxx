@@ -10,8 +10,8 @@
 #   Environment: QBE, BC2CPP_MRBBC_LOWER, CC, MRBBC_VALUE (8, 4 or 16) and RT_CFLAGS as for the compiled helpers
 #   (bc2cpp/tools/script_world/mrbbc_build.rb); PRISM_CFLAGS adds flags to Prism's compile (default -O2).
 #
-# The build needs CRuby with the prism gem (bundle exec) and the tools of the compiled helpers (scripts/setup-qbe.sh,
-# scripts/setup-mrbbc.sh, libuv's development files, a C compiler); the executable needs none of them.
+# The build needs CRuby with the prism gem (bundle exec) and the tools of the compiled helpers (scripts/setup-mrbbc.sh,
+# a C++ compiler for tools/pathb-cg, libuv's development files, a C compiler); the executable needs none of them.
 require 'etc'
 require 'fileutils'
 require 'open3'
@@ -131,7 +131,7 @@ module MrbcRbNative
     value = ENV.fetch('MRBBC_VALUE', '8')
     raise ArgumentError, 'MRBBC_VALUE must be 8, 4 or 16' unless %w[8 4 16].include?(value)
     qbe = ScriptWorldMrbbcBuild.qbe
-    abort 'run scripts/setup-qbe.sh first (or set QBE)' unless File.executable?(qbe)
+    abort "no QBE at #{qbe}" unless File.executable?(qbe)
     lower = ScriptWorldMrbbcBuild.ensure_lower
     cap = ScriptWorldMrbbcBuild.method(:capture)
     uv = MrbbcRuntimeCache.host_libraries(cap)

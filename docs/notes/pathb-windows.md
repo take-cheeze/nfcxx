@@ -15,7 +15,7 @@ helpers of `be/nfcxx_ldrt.c` (`long double`, `__int128`, `_Float128`) and EDG's 
 program that uses none of these links without it. Without `-static` the program uses MinGW's DLLs.
 
 It needs the Path B harness built with MinGW-w64 installed (`scripts/setup-pathb.sh` writes the target's predefined-macro table
-then; without it `pathb-dump` refuses the target) and QBE (`scripts/setup-qbe.sh`).
+then; without it `pathb-dump` refuses the target).
 
 Link-time optimization: `--lto` and `scripts/pathb-lto.rb --run` (`docs/notes/pathb-lto.md`, "Windows x64").
 

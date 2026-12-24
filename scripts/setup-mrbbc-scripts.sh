@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Build the driver's compiled helpers (scripts/nfcxx-mrbbc.rb) into build/mrbbc-scripts when their prerequisites are here,
 # else say in one line why not and succeed: the helpers are optional (the driver runs its Ruby without them), so a setup never
-# fails for want of them. scripts/setup-qbe.sh runs this at its end (not under CI; NFCXX_SETUP_MRBBC_SCRIPTS=0|1 decides).
+# fails for want of them.
 #
 # Up-to-date helpers are not rebuilt (their stamps' digests match), so a rerun takes about a second. A build needs:
-#   QBE (scripts/setup-qbe.sh), the bundler gems (bundle install: bc2cpp needs the Gemfile's prism), libuv's development files
-#   (pkg-config libuv; libuv1-dev), a C and a C++ compiler, and the 3rd/mruby-onig-regexp submodule (its Onigmo tarball).
+#   the bundler gems (bundle install: bc2cpp needs the Gemfile's prism), libuv's development files
+#   (pkg-config libuv; libuv1-dev), a C and a C++ compiler (tools/pathb-cg is built with it), and the 3rd/mruby-onig-regexp
+#   submodule (its Onigmo tarball).
 #   mrbbc_lower (scripts/setup-mrbbc.sh) and Onigmo (tests/mrbbc/runtime/onigmo.sh) are built here when missing.
 #
 #   scripts/setup-mrbbc-scripts.sh [--require]   --require (or NFCXX_SETUP_MRBBC_SCRIPTS_REQUIRE=1): a skip or a failed
@@ -28,8 +29,8 @@ if "$ruby" "$root/scripts/setup-mrbbc-scripts.rb" --all --check >/dev/null 2>&1;
   echo "setup-mrbbc-scripts: the compiled helpers are up to date ($root/build/mrbbc-scripts)"
   exit 0
 fi
-qbe=${QBE:-$root/build/qbe/qbe}
-[ -x "$qbe" ] || skip "no QBE at $qbe (scripts/setup-qbe.sh)"
+[ -n "${QBE:-}" ] || "$ruby" "$root/scripts/pathb-cg.rb" --quiet || skip "tools/pathb-cg cannot be built (scripts/pathb-cg.rb)"
+[ -z "${QBE:-}" ] || [ -x "$QBE" ] || skip "no QBE at $QBE"
 command -v "${CC:-cc}" >/dev/null 2>&1 || skip "no C compiler (${CC:-cc})"
 command -v "${CXX:-c++}" >/dev/null 2>&1 || [ -x "$root/build/mrbbc/mrbbc_lower" ] || skip "no C++ compiler for mrbbc_lower (${CXX:-c++})"
 if [ -z "${MRBBC_HOST_BACKEND:-}" ]; then
