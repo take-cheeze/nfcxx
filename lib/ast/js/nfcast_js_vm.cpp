@@ -3,7 +3,7 @@
 // getter or toString reached from inside a helper) nests a run().
 #include <algorithm>
 
-#include "nfcast_js_impl.hpp"
+#include "nfcast_js_aot.hpp"
 
 namespace nfcast {
 namespace js {
@@ -696,6 +696,30 @@ int spread_args(StateImpl& I) {
     if (!(x)) goto do_throw; \
   } while (0)
 
+Function* StateImpl::make_closure(Frame* f, int proto) {
+  FuncProto* p = f->code->protos[proto];
+  Function* fn = new_closure(p);
+  fn->upvals.reserve(p->upvals.size());
+  for (const UpvalDesc& u : p->upvals) fn->upvals.push_back(u.from_local ? static_cast<Cell*>(f->base[u.index].p) : f->fn->upvals[u.index]);
+  if (p->fkind == F_ARROW) {
+    fn->bound_this = f->thisv;
+    fn->home = f->fn->home;
+    if (!f->new_target.is_undefined()) fn->bound_args.push_back(f->new_target);
+  }
+  return fn;
+}
+
+Str* StateImpl::type_name(Value v) { return type_atom(*this, v); }
+
+bool StateImpl::aot_binary(int op, Value a, Value b) {
+  sp[0] = a;
+  sp[1] = b;
+  sp += 2;
+  if (!(op == OP_ADD ? add_slow(*this) : compare(*this, op))) return false;
+  aot_ret = *--sp;
+  return true;
+}
+
 bool StateImpl::global_decl(Str* name, int what) {
   Prop* p = find_own(global, name);
   auto taken = [&] { return throw_error("SyntaxError", "Identifier '%s' has already been declared", utf16_to_utf8(name->s).c_str()); };
@@ -709,10 +733,11 @@ bool StateImpl::global_decl(Str* name, int what) {
       return true;
     case GD_LET:
     case GD_CONST:
-      if (p) {  // it hides a property of the global object: one GLOBAL_CACHE may know, so the property moves
+      if (p) {  // it hides a property of the global object: one GLOBAL_CACHE may know, so the property moves. To the front:
+                // properties only ever move down, so no instruction remembers it there (the end may be where it was)
         Prop moved = *p;
         remove_prop(global, name);
-        add_prop(global, name, moved.v, moved.flags);
+        global->props.insert(global->props.begin(), moved);
       }
       add_prop(lexicals, name, Value::uninit(), what == GD_LET ? P_ALL : P_ENUM);
       return true;
@@ -759,6 +784,7 @@ bool StateImpl::run() {
   Value* base;
   FuncProto* code;
   Value rv;
+  Ins left;  // OP_AOT: the instruction its entry was written over
   const Ins* ip = nullptr;  // the instruction being run: read in place (`in`), not copied
 #define in (*ip)
   bool raise = has_exc;  // entered with an exception to raise in the top frame (a generator's throw() or return())
@@ -780,6 +806,7 @@ reload:
   for (;;) {
     ip = pc++;
     f->pc = pc;
+  dispatch:
     switch (in.op) {
       CASE(OP_PUSH_CONST) *sp++ = code->consts[in.a]; NEXT;
       CASE(OP_PUSH_INT) *sp++ = Value::number(in.a); NEXT;
@@ -2081,15 +2108,7 @@ reload:
         }
         break;
       CASE(OP_CLOSURE) {
-        FuncProto* p = code->protos[in.a];
-        Function* fn = new_closure(p);
-        fn->upvals.reserve(p->upvals.size());
-        for (const UpvalDesc& u : p->upvals) fn->upvals.push_back(u.from_local ? static_cast<Cell*>(base[u.index].p) : f->fn->upvals[u.index]);
-        if (p->fkind == F_ARROW) {
-          fn->bound_this = f->thisv;
-          fn->home = f->fn->home;
-          if (!f->new_target.is_undefined()) fn->bound_args.push_back(f->new_target);
-        }
+        Function* fn = make_closure(f, in.a);
         *sp++ = ov(fn);
         NEXT;
       }
@@ -2387,6 +2406,27 @@ reload:
         CHECK(do_call(0, R_FOROF, false, Value(), in.a));
         goto reload;
       }
+      CASE(OP_AOT)
+        if (aot_stress) {
+          aot_stress = aot_stress * 1664525u + 1013904223u;
+          if (aot_stress >> 30) {  // three entries in four
+            f->pc = pc - 1;
+            goto leave_aot;
+          }
+        }
+        switch (code->aot->fn(*this, f, static_cast<int>(pc - 1 - code->code.data()))) {
+          case A_RELOAD: goto reload;
+          case A_THROW: goto do_throw;
+          case A_RETURN: rv = aot_ret; goto do_return;
+          default:
+          leave_aot:  // one instruction that the lowered code leaves to the evaluator, which goes on to the next entry
+            pc = f->pc;
+            left = *pc;
+            left.op = code->aot->ops[pc - code->code.data()];
+            ip = &left;
+            f->pc = ++pc;
+            goto dispatch;
+        }
       default:
         throw_error("Error", "internal: bad opcode %d", in.op);
         goto do_throw;
