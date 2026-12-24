@@ -3560,7 +3560,7 @@ end
         else
           half = Qbe.f16?(arg_type(a))
           k = arg_cls(a)
-          k = Qbe.param_cls(arg_type(a)) if k == "w"
+          k = Qbe.param_cls(arg_type(a)) if k == "w" && Qbe.darwin
           args << (half ? f16_to_sse(op(a)) : "#{k} #{op(a)}")
           ints += 1 unless half || k == "s" || k == "d"
         end
