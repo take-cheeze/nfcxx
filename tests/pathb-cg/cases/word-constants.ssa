@@ -1,0 +1,42 @@
+# A constant that a value of class w turns out to be, where the value is used as a long: extended with zeros.
+
+export function l $folded(w %a) {
+@start
+	%n =w or 10, 1
+	%q =w div %a, %n
+	%x =l extsb %q
+	jnz 0, @one, @two
+@one
+	jmp @end
+@two
+@end
+	%p =l phi @one 0, @two %x
+	%k =w phi @one 0, @two -10
+	%c =w cugtl %x, %p
+	%y =w xor %c, %k
+	%r =l extuw %y
+	ret %r
+}
+
+# x + 1 - 1 of the low half of a long: the half, not the long and not x - 1
+export function l $half(w %a) {
+@start
+	%x =l extsw %a
+	%y =w copy %x
+	%z =w add %y, 1
+	%m =w or 256, -1
+	%s =w add %m, %z
+	%r =l extuw %s
+	ret %r
+}
+
+# >>> driver
+# extern long folded(int), half(int);
+# int main(void) {
+# 	if (folded(7) != 4294967286 || folded(-700) != 4294967286)
+# 		return 1;
+# 	if (half(-3) != 4294967293 || half(5) != 5)
+# 		return 2;
+# 	return 0;
+# }
+# <<<

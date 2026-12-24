@@ -352,7 +352,7 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     'backtick_missing' => ['`mrbbc-no-such-command`', 'Errno::ENOENT'],
     'wait_none' => ['Process.wait', 'Errno::ECHILD'],
     'system_type' => ['system("echo", 1)', 'TypeError'],
-    'system_option' => ['system("true", in: "/dev/null")', 'NotImplementedError'],
+    'system_option' => ['system("true", pgroup: true)', 'NotImplementedError'],
     'status_other' => ['Object.new.exitstatus', 'NoMethodError']
   }
   # File, Dir and FileUtils class methods (mrbbc_host_const_send) and a File open on its descriptor (a writing mode, open(2)

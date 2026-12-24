@@ -28,6 +28,8 @@ A serving load (the 64 prompts four times: 256 requests, 64 sequences in flight)
 | the same, 2 torch threads a group, a 0.2 ms GIL switch interval | 226/256 | 9074/9876 (92%) | 112.9 tok/s |
 | the same, the layer graphs' I/O in dmabufs, the groups' calls not serialized | 227/256 | 9077/9876 (92%) | 122.7 tok/s |
 | the same at 128 rows a pass (the MLP kernel in 4 chunks), `--batch 128 --ctx 256` | 228/256 | 9080/9876 (92%) | 150.7 tok/s |
+| native host kernels, common prefix once, long prompts first, groups merged at the end, `--batch 192` | 228/256 | 9080/9876 (92%) | 249.0 tok/s |
+| the same at 160 rows a pass (the MLP kernel in 10 chunks), `--batch 240` | 228/256 | 9080/9876 (92%) | 255.1 tok/s |
 
 ## The SDK path (Voyager SDK 1.9, `axelera.transformers`)
 
@@ -190,6 +192,43 @@ translations at once:
   card, and two threads calling at once overlap one's transfers with the other's compute (7.35 -> 6.49 ms a call
   alternating, outputs identical; 12 runs of the eval clean). Make the `DmaBufAllocator` once: two threads making
   their own at once lost a buffer, and that thread's prompts went unserved (a thread's exception now fails the run).
+- **The host half natively, and fuller passes** (2026-12-24, limiter off; `host_kernels.cpp`, `Hybrid.serve`): the
+  runs above lost time in three places.
+  - Passes were 65% full, mostly for a benchmark's end: the queue ran dry and a few long translations went on alone.
+    Now the longest prompts go first, the tokens all prompts start with (8 here) are run once a group, and when the
+    queue is empty and both groups fit one pass, one takes over the other's sequences (`_Merge`; the KV cache is
+    shared, so only bookkeeping moves). 279 -> 178 passes with 192 sequences in flight. 188.4 tok/s with this alone.
+  - Host work was ~170 ms of thread time a pass in torch. `host_kernels.cpp` (AVX2, built on first use) goes from the
+    card's qkv buffer to o's input buffer in one step: q/k norms, RoPE, the KV cache, attention, hi/lo int8. The KV
+    cache is fp16 (half the memory: 192 sequences in ~3.2 GB). The outputs of all 256 requests equal the torch path's.
+  - Host threads slow the card calls: a layer call took 8.9 ms with 3 workers and 7.7 alone. The host half fits
+    in the other group's card call, so 0 to 2 workers all give ~249 tok/s, 3 give 224 (`--workers`; with --host-io below 2 are best, the default).
+  - The card is now in a call 97% of the time. A 128-row layer call is 5.9 ms of kernels and ~1.8 ms of transfers and
+    fixed cost, and the two groups' calls did not overlap (one served every 7.7 ms). 160 rows a pass
+    (`fused_build.py --rows 160`, 10 chunks: ~20.5 KB of L1 a row) spread the weight stream over more rows. It
+    needs a long queue to pay off:
+
+    | 512 requests | passes | rows used | tok/s |
+    |---|---|---|---|
+    | before (torch, `--batch 128`, 128 rows) | 459 | 100.8 | 181.7 |
+    | 128 rows, `--batch 192` | 341 | 123.7 | 263.1 |
+    | 160 rows, `--batch 256` | 275 | 153.4 | 290.7 |
+    | the same with `--host-io` (below) | 275 | 153.4 | **354.2** |
+
+  - No gain: the runtime's `double_buffer` (a depth-2 pipeline: a call returns the result of the call two before) left
+    a layer call at 7.7 ms and failed a DMA transfer on this graph-type model; neither did the PCIe ASPM policy or the
+    CPU's energy preference.
+- **Transfers beside the kernels** (2026-12-24; `fused_build.py --host-io`, `card_dma.cpp`): the driver calls inside a
+  160-row layer call are upload 0.63 ms, kernels 6.55, download 0.8-0.9, ~0.5 of setup, and `run_graph` lets no
+  other thread's call in before its own download is done (two threads: 8.7 ms a call, as one). So the graphs got no
+  inputs and outputs (the runtime accepts that), each group has an att and an out buffer of its own in the pool, and
+  the host moves them with the driver's DMA ioctl on device files of its own while the other group's kernels run:
+  6.93 ms a call, the outputs bit-identical. 290.7 -> 342 tok/s with one host worker, 354 with two (one run each).
+  - The runtime does not tell the pool's address. `cd_watch` hooks libaxldev's `ioctl` for the runtime's upload of h
+    (`start_g`, the one graph input left) and notes where it goes; random rows must read back from there before
+    anything is written (`CardGemm._host_io`). This leans on the runtime's one fixed pool and on the driver's ioctl
+    ABI (SDK 1.9.0, driver 1.8.6): an update needs a look.
+  - S1, D and head are still shared by the groups: right only because the runtime runs one graph at a time.
 - Below AxScript: `taskstream/` builds the same card model from task streams of our own (the SDK's ATEX task
   model, packer and C renderer, no alto passes); `taskstream/README.md` writes up what patching the card at each
   level gave and the traps.
@@ -205,5 +244,8 @@ card_build.py PACKED_GPTQ card64h.axm --rows 64 --mlp ACT_SCALES.json --head-gma
 plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card card64h.axm --batch 64 --rows 64 --groups 2   # on the card host
 fused_build.py PACKED_GPTQ fused128.axm --act ACT_SCALES.json --rows 128 --groups 2   # 50 graphs, 2.6 GB
 plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card fused128.axm --batch 128 --rows 128 --groups 2 --ctx 256
+fused_build.py PACKED_GPTQ fused160h.axm --act ACT_SCALES.json --rows 160 --groups 2 --host-io   # the fastest for long queues
+plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card fused160h.axm --batch 256 --rows 160 --groups 2 --ctx 256
+host_kernels.py      # the native host half against torch, on random data
 layer_kernels.py nq [--mode cat|sum]      # nq alone on one core, against numpy
 ```
