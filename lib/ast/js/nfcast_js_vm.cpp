@@ -944,12 +944,15 @@ bool StateImpl::global_decl(Str* name, int what) {
   }
 }
 
-// THREADED: with the compilers that have computed goto, the hot instructions jump to the next one's code themselves (NEXT),
+// THREADED: where there is computed goto, the hot instructions jump to the next one's code themselves (NEXT),
 // which spares the loop's shared jump. A case that has locals with destructors ends with a plain break.
 // LOCAL_SP: a hot instruction (HOT ... HNEXT) keeps the stack pointer and the pc in the loop's own variables (lsp, pc);
 // the members that everything else reads, sp and f->pc, are written only before it calls out (HS, HCHECK) and on entry to
 // any other instruction (CASE). An instruction that is not hot uses sp, and lsp is taken from it when the next one starts.
-#if defined(__GNUC__)
+// WebAssembly has none: each jump would go through one more shared one. The switch is as fast in V8's optimised code and
+// faster in its baseline code, which run() stays in until it is entered again.
+#if defined(__GNUC__) && !defined(__wasm__)
+#define NFCAST_JS_THREADED 1
 #define HOT(op) \
   case op:      \
   L_##op:
@@ -1037,7 +1040,7 @@ static inline bool elem_from(StateImpl& I, const Value& x, const Value& y, const
 }
 
 bool StateImpl::run() {
-#if defined(__GNUC__)
+#ifdef NFCAST_JS_THREADED
   static void* const kNext[] = {
 #define X(n) &&L_OP_##n,
       NFCAST_JS_OPS(X)
@@ -1075,7 +1078,7 @@ reload:
   }
   for (;;) {
     lsp = sp;
-#if !defined(__GNUC__)
+#ifndef NFCAST_JS_THREADED
   next_hot:
 #endif
     ip = pc++;

@@ -115,8 +115,10 @@ static int serve(const char* out, const char* err, unsigned seconds) {
     pid_t pid = fork();
     if (pid < 0) return 2;
     if (pid == 0) {
+#ifndef __SANITIZE_ADDRESS__  // its shadow memory is address space too: ASAN_OPTIONS=hard_rss_limit_mb there
       rlimit lim = {rlim_t(2) << 30, rlim_t(2) << 30};  // a test that allocates without end fails, not the machine
       setrlimit(RLIMIT_AS, &lim);
+#endif
       alarm(seconds);
       int fo = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0600), fe = open(err, O_WRONLY | O_CREAT | O_TRUNC, 0600);
       if (fo < 0 || fe < 0) _exit(2);

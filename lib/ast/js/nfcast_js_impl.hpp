@@ -385,7 +385,7 @@ enum RetKind : std::uint8_t { R_NORMAL, R_SUPER, R_DISCARD, R_FOROF, R_REALMS };
 // A compiled regular expression (nfcast_js_regex.cpp).
 // The most elements an array holds (dense: 1 GB of them): more is a RangeError, not a failed allocation.
 constexpr std::uint32_t kMaxElems = 1u << 26;
-constexpr std::size_t kMaxStr = std::size_t(1) << 28;  // a string's length
+constexpr std::size_t kMaxStr = std::size_t(1) << (sizeof(void*) == 4 ? 27 : 28);  // a string's length: one that grows takes thrice its size, and wasm has 2 GiB
 
 struct RegexProg;
 // Null with ERR set when PATTERN / FLAGS is not a regular expression.
