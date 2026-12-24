@@ -1528,6 +1528,27 @@ loop, a local made a String or `nil` in one branch, a block (called by `each`, l
 sets a captured local, rescue, retry, ensure with break, optional parameters and the small ranges' edges;
 `reginfo_types_nocomplex.rb` (with `--without-gem=complex`) a Float chain from a parameter and odd right operands.
 
+#### Type flow
+
+The register facts of one body stop at its parameters, its instance variables and what its calls give. `TYPE_FLOW`
+(`mrb_lower_type_flow.hpp`) carries them over the whole program: the kind of each required parameter from every send that may
+reach it, of each instance variable from every store in its class's family (nil too, unless every `initialize` sets it before
+self can be read), and of each method's result from its returns. It is a least fixpoint over all bodies, so a cycle of calls
+does not hide a kind. A send to a proved class then takes the method or the variable's slot with no class test
+(`PROVEN_ARM`).
+
+It is right only while the program's own code is all that calls its methods and stores its variables, so:
+
+- a name also in a Symbol, an alias, a builtin, a hook or a native gives its parameters no kind;
+- a program that computes a call (`send`, `define_method`, `instance_variable_set`, `inject(sym)` of an unknown Symbol, ...), has
+  a `method_missing` or loads code has no type flow at all;
+- a program with natives has none either, unless it says what they do: `--native-names=FILE` (every name the natives call, and
+  `@name` for a variable they set), `--native-owners=FILE`, and `--type-flow-in=SCOPE` for each module or class whose instances
+  no native, other image or `Marshal.load` makes or changes. `--type-flow-apart=SCOPE` names the program's other modules whose code
+  never holds an object of those. The lowerer cannot check the last two. A wrong one is a miscompile.
+
+With `--type-flow-in`, a note says why there is no type flow. `--no-type-flow` turns it off, and `--report-facts` lists the kinds.
+
 #### Methods specialized by argument types
 
 MMC generates each method once per tuple of argument types. mrbbc lowers each method once (`mrb_m<n>`), and inside that

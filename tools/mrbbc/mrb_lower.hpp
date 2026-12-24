@@ -85,6 +85,17 @@ struct LowerOptions {
   // --native-owners=FILE: every class or module name the natives' C sources mention, so no other class has a native method.
   // RECV_GUARD then binds a name natives define too (`size`) for the classes that are not listed.
   std::vector<std::string> native_owners;
+  // --native-names=FILE: every method name the natives' C sources spell, and every instance variable (with its @) they may
+  // store. TYPE_FLOW needs it in a program with natives: a method the list has may get any argument, an ivar any value.
+  std::set<std::string> native_names;
+  bool native_names_given = false;
+  // --type-flow-in=SCOPE (repeatable): the modules and classes whose instances and methods no code but this program's uses (no
+  // native, no other image, no Marshal.load), with everything nested in them. TYPE_FLOW covers these only; a program with
+  // natives has none without it, any other program has it everywhere.
+  std::vector<std::string> type_flow_in;
+  // --type-flow-apart=SCOPE (repeatable): modules and classes of this program whose code never holds an object of those scopes (it
+  // may name their modules), so its calls on a value nothing is known of are none of theirs.
+  std::vector<std::string> type_flow_apart;
   // mrbgem layers (mrb_gems.hpp): the gems of the program's mruby build. gems_set: only the gems in gems (and their
   // dependencies); without_gems: gems taken out (and the gems that depend on them). The builtins and classes of a gem that
   // is out are not there for the program: a call of one is NoMethodError, a constant of one NameError. Default: every gem.
@@ -131,6 +142,9 @@ struct LowerOptions {
   // Call facts: after x.m1 returns, x is an instance of m1's one class, so a later x.m2 keeps the arms of that class's chain
   // (call_facts_prepare, call_facts_send_prepare; codegen_call_facts.rb). On by default; --no-call-facts disables it.
   bool call_facts = true;
+  // TYPE_FLOW (mrb_lower_type_flow.hpp): the kinds of parameters, instance variables and results over the whole program. On by
+  // default; --no-type-flow disables it.
+  bool type_flow = true;
   // A computed send of a name the program does not use statically (send, __send__ or public_send) is not a rebinding site for the
   // facts: the runtime (mrbbc_find_dyn) refuses such a name before its lookup. --no-static-dynamic-sends disables it.
   bool static_dynamic_sends = true;

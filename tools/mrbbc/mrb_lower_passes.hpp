@@ -3403,6 +3403,7 @@ bool static_dyn_computed(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
 
 void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   g_self_fact.clear();
+  g_const_set_names.clear();
   g_const_fact.clear();
   g_ivar_pool.clear();
   g_init_ireps.clear();
@@ -3508,6 +3509,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
         else module_full.insert(full);
         if (!body_seen.insert(full).second) g_reopened.insert(full);
         if (chain || in.op == mrb::OP_MODULE) assigned.insert(name);
+        if (chain) g_const_set_names.insert(name);
         if (in.op == mrb::OP_CLASS) {
           SuperDecl sd{full, scope, std::string(), 1};
           // R[a+1] is the superclass; the nearest write of it in straight-line code (no jump between) names it
@@ -3552,6 +3554,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
       if (in.op == mrb::OP_SETCONST || in.op == mrb::OP_SETMCNST) {
         assigned.insert(sym_at(*irep, in.args[1], in.pc));
         setconst_names.insert(sym_at(*irep, in.args[1], in.pc));
+        g_const_set_names.insert(sym_at(*irep, in.args[1], in.pc));
       }
     }
     decoded.emplace_back(irep, std::move(insns));
@@ -3664,7 +3667,8 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
     if (sh.pruned.count(body) != 0) continue;
     const std::string scope = scope_of(body);
     if (scope.empty() || class_full.count(scope) == 0 || module_full.count(scope) != 0) continue;
-    if (assigned.count(last(scope)) != 0 || g_class_chain.count(scope) == 0) continue;
+    // (a module of the same last name in another scope is no other class of this full name)
+    if (g_const_set_names.count(last(scope)) != 0 || g_class_chain.count(scope) == 0) continue;
     g_self_fact[body] = ty_inst(fact_class(scope));
   }
   // the constants: a name with exactly one definition in the program (by last segment, over class_full and
@@ -5783,6 +5787,35 @@ std::vector<std::pair<int, std::vector<std::string>>> recv_guard_arms(const Shar
     arms.push_back({m, classes});
   }
   return arms;
+}
+
+// The one program method of name every class a proven instance (kind fact) may be of finds, with those classes, or -1: an arm of
+// recv_guard_arms whose test the fact answers. The tests are the arms' own, without their limit.
+int proven_arm(const Shared &sh, int fact, const std::string &name, unsigned n, std::vector<std::string> &classes) {
+  classes.clear();
+  const bool exact = ty_is_inst_x(fact);
+  if (!exact && !ty_is_inst(fact)) return -1;
+  const std::size_t id = static_cast<std::size_t>(exact ? inst_x_id(fact) : (fact - kTyObj) / 2);
+  if (id >= g_fact_classes.size() || !g_recv_guards || !bindable_name(sh, name, !sh.native_owners.empty()) || g_chain_unknown_global ||
+      g_subclass_unknown || g_binding.foreign_singletons.count(name) != 0)
+    return -1;
+  const std::string top = g_fact_classes[id];
+  if (g_class_chain.count(top) == 0 || kCoreSuper.count(top) != 0) return -1;
+  int found = -1;
+  for (const auto &[cls, chain] : g_class_chain) {
+    if (exact ? cls != top : std::find(chain.begin(), chain.end(), top) == chain.end()) continue;
+    const int m = chain_method_on(sh, cls, name, n, true);
+    if (m < 0 || (found >= 0 && m != found) || !method_bindable(sh, m, n)) return -1;
+    std::string home = method_home_raw(sh, m);
+    for (char &ch : home) {
+      if (ch == '|') ch = ':';
+    }
+    if (home.empty() || g_class_chain.count(home) == 0 || guard_visibility_blocked(sh, cls, name) || !guard_native_free(sh, cls, name, home))
+      return -1;
+    found = m;
+    classes.push_back(cls);
+  }
+  return found;
 }
 
 // The address of cls's word in the module's one table of them (class_cells_data), as a let of c
