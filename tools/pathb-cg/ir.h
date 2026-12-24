@@ -1,0 +1,397 @@
+// Path B's own x86-64 code generator (docs/notes/pathb-cg.md): the IL's functions in SSA form, and the machine code's form.
+#pragma once
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace cg {
+
+// A function this back end does not compile (it goes to QBE); the text says why.
+struct Refuse {
+  std::string why;
+};
+// Input that is not the IL.
+struct Error {
+  std::string why;
+};
+
+enum Cls : uint8_t { W, L, S, D, X, None };   // X: 16 bytes in an SSE register (block copies, vectors)
+inline bool isfp(uint8_t c) { return c >= S; }
+
+// The operands of an instruction: 0 none, > 0 a temporary, < 0 the constant ~r of the function.
+using Ref = int32_t;
+
+struct Con {
+  int32_t sym = -1;      // a symbol (Module::syms), or -1: a number (a float's bits)
+  bool ext = false, thread = false;
+  int64_t v = 0;         // the number, or what is added to the symbol
+  bool operator==(const Con &o) const { return sym == o.sym && ext == o.ext && thread == o.thread && v == o.v; }
+};
+
+enum Op : uint8_t {
+  Nop, Add, Sub, Neg, Div, Rem, Udiv, Urem, Mul, And, Or, Xor, Sar, Shr, Shl,
+  Cmp,                   // cc, acls
+  Store,                 // size: a the value, b the address
+  Load,                  // size, sign: a the address
+  Ext,                   // size, sign: a
+  Exts, Truncd, Ftosi, Ftoui, Sitof, Uitof,   // acls: the argument's class
+  Cast, Copy, Alloc, Call, Blit, Xadd, Cmpxchg0, Cmpxchg1, Mulh,
+  Vastart,               // a: the va_list
+  Vload,                 // a volatile load: made once and in its place, also when nothing uses it
+  Ehptr, Ehsel,          // the exception and the selector that a landing pad is entered with
+  Select,                // aux (a Ref): the condition; a when it is not 0, else b
+  Vec,                   // cc: a VOp, acls: what the lanes are, aux: a count or an order
+};
+// The operations on vectors (class X).
+enum VOp : uint8_t {
+  VAdd, VSub, VMul, VDiv, VAnd, VAndn, VOr, VXor, VShl, VShr, VSar, VEq, VGt,   // VMul of w: the products of the lanes 0 and 2, as l
+  VUnpk,                 // the lanes 0 and 1 of a and b in turn
+  VBcast, VShuf, VLow,   // of a scalar; of a; the lane 0 as a scalar
+  VConst,                // a and b: its halves
+};
+
+// Conditions: the codes of the machine's (E = 4 ...), with two for floats that need two flags.
+enum Cc : uint8_t { CcO = 0, CcB = 2, CcAE, CcE, CcNE, CcBE, CcA, CcS, CcNS, CcP, CcNP, CcL, CcGE, CcLE, CcG, CcFE, CcFNE };
+inline uint8_t invert(uint8_t cc) { return cc ^ 1; }   // (CcFE and CcFNE are a pair as well)
+
+struct Ins {
+  uint8_t op = Nop, cls = W;
+  uint8_t cc = 0;        // Cmp
+  uint8_t acls = W;      // the class of the arguments, where it is not cls
+  uint8_t size = 0;      // bytes of a load, store or extension; Alloc: the alignment
+  bool sign = false;
+  Ref to = 0, a = 0, b = 0;
+  int32_t aux = 0;       // Call: Fn::calls, Blit: the size
+  int32_t loc = 0;       // the source line (Fn::locs), or 0
+};
+
+struct Arg {
+  uint8_t cls;
+  int32_t type;          // an aggregate (Module::types), or -1; r is then its address
+  Ref r;
+};
+// Where an exception goes that leaves a call: on through the function, to a landing pad (Blk::eh), nowhere (std::terminate: the call is
+// in no call site), or it is known to throw none.
+enum Eh : uint8_t { EhThrough, EhPad, EhTerm, EhNever };
+
+// A landing pad's entry in the tables.
+struct Pad {
+  bool on = false;                         // its ehpad directive was there
+  bool clean = false;                      // it runs cleanups as well
+  std::vector<int32_t> act;                // type ids of its clauses, or -K for the K-th of specs
+  std::vector<std::vector<int32_t>> specs; // exception specifications (types that may pass)
+};
+
+struct CallInfo {
+  uint8_t eh = EhThrough;
+  std::vector<Arg> args;
+  Ref env = 0;
+  bool variadic = false;
+  int32_t rettype = -1;
+};
+
+struct Phi {
+  Ref to;
+  uint8_t cls;
+  std::vector<int32_t> blk;
+  std::vector<Ref> arg;
+};
+
+enum Jump : uint8_t { Jnone, Jjmp, Jnz, Jtab, Jret, Jhlt };
+
+struct Blk {
+  std::vector<Phi> phi;
+  std::vector<Ins> ins;
+  uint8_t jt = Jnone;
+  Ref jarg = 0;
+  int32_t loc = 0;               // the jump's
+  int32_t s1 = -1, s2 = -1;
+  int32_t eh = -1;               // the landing pad of the call that ends the block (split_calls)
+  int32_t pad = -1;              // a landing pad: Fn::pads
+  std::vector<int32_t> tab, pred;
+  int32_t idom = -1, rpo = -1, depth = 0, loop = -1;
+  int32_t dpre = 0, dpost = 0;   // the dominator tree's walk
+  bool cold = false;
+  template <class F> void succs(F f) const {
+    if (s1 >= 0) f(s1);
+    if (s2 >= 0 && s2 != s1) f(s2);
+    for (int32_t t : tab) f(t);
+    if (eh >= 0) f(eh);          // (no jump goes to a landing pad)
+  }
+};
+
+struct Type {
+  std::string name;
+  bool dark = false;
+  uint32_t size = 0, align = 1;
+  // the classes of its eightbytes when it goes in registers (System V), else inmem
+  bool inmem = false;
+  uint8_t cls[2] = {None, None};
+  struct Leaf { uint32_t off, size; bool fp; };
+  std::vector<Leaf> leaves;
+};
+
+struct Param {
+  uint8_t cls;
+  int32_t type;
+  Ref r;
+  bool env;
+};
+
+struct Tmp {
+  uint8_t cls = W;
+  int32_t blk = -1, ins = -1;    // the definition: ins >= 0 an instruction, -1 a phi or a parameter
+  int32_t nuse = 0;
+};
+
+struct Fn {
+  std::string name;              // as in the text (with its quotes)
+  bool exported = false, variadic = false;
+  std::string sec, secflags;
+  uint8_t ret = None;
+  int32_t rettype = -1;
+  std::vector<Param> params;
+  std::vector<Blk> blk;          // blk[0]: the entry
+  std::vector<int32_t> order;    // the reachable blocks, in reverse postorder
+  std::vector<Con> con;
+  std::vector<Tmp> tmp;
+  std::vector<CallInfo> calls;
+  // -g: the lines of its dbgloc directives and their columns. A line is an attribute of the instructions after it, so that
+  // it changes no code. locs[0] is none.
+  std::vector<std::pair<int32_t, int32_t>> locs{{0, 0}};
+  // exception tables: the typeinfo of each type id (from 1; empty: a catch-all), the function's exception specification
+  bool ehtab = false, ehnoexc = false;
+  std::vector<Pad> pads;
+  std::vector<std::string> ehty;
+  std::vector<int32_t> ehspec;
+  int file = 0;                  // the number of its source file
+  bool leaf = true;
+  std::vector<Ref> again;        // temporaries with more than one definition (until make_ssa)
+
+  bool isnum(Ref r) const { return r < 0 && con[~r].sym < 0; }
+  int64_t num(Ref r) const { return con[~r].v; }
+  Ref addcon(const Con &c) {
+    for (size_t i = con.size(), n = 0; i-- > 0 && n < 16; n++)
+      if (con[i] == c) return ~(Ref)i;
+    con.push_back(c);
+    return ~(Ref)(con.size() - 1);
+  }
+  Ref number(int64_t v) {
+    Con c;
+    c.v = v;
+    return addcon(c);
+  }
+  Ref newtmp(uint8_t cls) {
+    tmp.emplace_back();
+    tmp.back().cls = cls;
+    return (Ref)tmp.size() - 1;
+  }
+};
+
+struct Options {
+  bool unwind = true, pic = false;
+  bool nosib = false;            // -S: no tail calls
+  bool faults = false;           // -N: the processor makes the null checks that it can
+  bool nofp = false;             // -n: no SSE register where the function has no float
+  bool abs = false;              // -A: the address of a symbol is an immediate (gcc's kernel model)
+  bool vec = false, assoc = false;   // -V, -F: vectorize loops, also sums of floats
+  int guard = 0;                 // -G: a guard word above the objects of 1 the functions with one, 2 all
+};
+
+struct Module {
+  std::vector<std::string> syms;
+  std::vector<Type> types;
+  Options opt;
+  int32_t sym(std::string_view s);
+  int32_t findtype(std::string_view s) const;
+
+ private:
+  std::vector<int32_t> hash_;
+  void grow();
+};
+
+// parse.cpp
+struct Piece {
+  std::string_view text;
+  bool fn;               // a function, else anything else (types, data, comments)
+  std::string_view name; // the function's
+};
+std::vector<Piece> split(std::string_view text);
+void parse_type(Module &m, std::string_view text);
+void emit_data(std::string_view text, std::string &out);   // the text of the data definitions
+Fn parse_function(Module &m, std::string_view text);
+
+// opt.cpp
+void build_cfg(Fn &f);
+void make_ssa(Fn &f);
+void optimize(Module &m, Fn &f);
+
+// vec.cpp
+bool vectorize(Fn &f, const Options &opt);
+
+// opt.cpp
+void count_uses(Fn &f);
+
+// ---- machine code -------------------------------------------------------------------------------------------------------
+
+enum Reg : int8_t { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15, XMM0, XMM15 = 31, NoReg = -1 };
+constexpr uint32_t bit(int r) { return 1u << r; }
+constexpr uint32_t CalleeSaved = bit(RBX) | bit(R12) | bit(R13) | bit(R14) | bit(R15);
+constexpr uint32_t IntRegs = 0xffffu & ~(bit(RSP) | bit(RBP) | bit(R11));   // R11 and XMM15 are the moves' own
+constexpr uint32_t FpRegs = 0x7fff0000u;
+constexpr uint32_t CallClobber = (IntRegs & ~CalleeSaved) | FpRegs;
+
+enum MOp : uint8_t {
+  MMov,        // d = a
+  MImm,        // d = imm
+  MLea,        // d = &mem
+  MLoad,       // d = mem (size, sign; to a register of sz)
+  MStore,      // mem = a or imm (size)
+  MAlu,        // d = a op (b | imm | mem): sub, and, or, xor, imul, addsd ... (tied: d is a's register, or gets a copy of it)
+  MAluMem,     // mem op= a or imm
+  MAdd,        // d = a + (b | imm): an addition or an lea
+  MShift,      // d = a op (cl | imm)
+  MUn,         // d = op a: neg, not
+  MMulImm,     // d = (a | mem) * imm
+  MExt,        // d = extended a (size, sign)
+  MDiv,        // rax, rdx = a / (b | mem)
+  MMulh,       // rdx = the high half of rax * b
+  MCmp, MTest, // flags of a, (b | imm | mem)
+  MSet,        // d = cc
+  MCmov,       // d = cc ? b : a (tied)
+  MFmov,       // d = the bits of a, between the kinds of registers
+  MCvt,        // d = converted a or mem
+  MSqrt,
+  MCall, MXadd, MCmpxchg,
+  MCopyBig,    // rep movsq
+  MTls,        // d = the address of a thread-local symbol
+  MEh,         // d, d2 = the exception and the selector, at the start of a landing pad
+  MAlloca,     // rsp -= a or imm; d = the memory that is then free above the outgoing arguments
+  MVec,        // d = cc (a VOp) of a and b, or imm
+  MXchg,      // the places d and a (registers, or slots) exchange 8 bytes
+  MGone,       // (one whose value is made where it is read)
+  MRet,        // reads the registers of the result (calls)
+};
+
+enum Alu : uint8_t { AluAdd, AluOr, AluAnd = 4, AluSub, AluXor, AluImul = 8, AluFadd, AluFsub, AluFmul, AluFdiv, AluFxor, AluFand };
+
+struct Mem {
+  int32_t base = 0, index = 0;   // temporaries, after the allocation registers + 1 (0: none)
+  uint8_t scale = 1;
+  int32_t slot = -1;             // a frame object (MFn::objs)
+  int32_t sym = -1;              // Module::syms
+  bool thread = false;
+  int32_t fcon = -1;             // a float constant of the pool
+  int32_t out = -1;              // the outgoing arguments' area
+  int64_t disp = 0;
+  bool on = false;
+};
+
+// Before the allocation d, d2, a, b, mem.base and mem.index are temporaries (0: none); after it registers + 1, or for an
+// a or b the spill slot n as -(n + 1).
+struct MIns {
+  uint8_t op, sz = 4;            // sz: the operation's bytes, 4 or 8 (also of S and D)
+  uint8_t alu = 0, cc = 0, size = 0;
+  bool sign = false, tied = false, comm = false, hasimm = false, early = false;
+  bool bmem = false, amem = false;   // b, or a, may be a spill slot
+  bool memfirst = false;             // MCmp, MTest: mem is the first operand, not the second
+  bool fp = false, afp = false;
+  int8_t fd = NoReg, fd2 = NoReg, fa = NoReg, fb = NoReg;
+  int32_t d = 0, d2 = 0, a = 0, b = 0;
+  Mem mem;
+  int64_t imm = 0;
+  uint32_t clob = 0;
+  int32_t call = -1;             // MFn::calls
+  int32_t loc = 0;               // Fn::locs
+};
+
+struct MCallInfo {
+  std::vector<std::pair<int32_t, int8_t>> uses;   // a temporary and its register
+  int32_t sym = -1;
+  int64_t off = 0;
+  bool plt = false, variadic = false, tail = false;
+  int nfp = 0;
+  uint8_t eh = EhThrough;
+};
+
+struct MPhiArg {
+  int32_t v = 0;                 // a temporary, or 0: the constant
+  Con con;
+  int32_t fcon = -1;             // where the pool has it, for a float that is not zero
+};
+struct MPhi {
+  int32_t d;
+  std::vector<MPhiArg> arg;      // by the block's predecessors
+};
+
+struct MBlk {
+  std::vector<MPhi> phi;
+  std::vector<MIns> ins;
+  int32_t loc = 0;
+  uint8_t jt = Jnone, cc = 0;    // Jnz: to s1 when cc holds, else to s2
+  int32_t s1 = -1, s2 = -1, jreg = 0;
+  bool tail = false;
+  int32_t eh = -1, pad = -1;     // as in Blk
+  std::vector<int32_t> tab, pred;
+  int32_t depth = 0, loop = -1;
+  bool cold = false, split = false;   // split: made for the moves of an edge
+};
+
+struct FrameObj {
+  uint32_t size, align;
+  int32_t off = 0;               // from the frame's base
+  bool incoming = false;         // off is from the incoming arguments
+  bool alloc = false;            // the IL's own, not one that the code generator needs
+};
+
+struct MFn {
+  const Fn *f;
+  std::vector<MBlk> blk;         // in the order of Fn::order
+  std::vector<uint8_t> cls;      // of the temporaries
+  std::vector<int32_t> home;     // a temporary's frame object when it has one from the start (an incoming argument), or -1
+  std::vector<MCallInfo> calls;
+  std::vector<FrameObj> objs;
+  std::vector<std::pair<int32_t, int8_t>> params;   // the temporaries that arrive in registers
+  std::vector<int32_t> layout;   // the order of the blocks in the text
+  uint32_t outsize = 0, used = 0;
+  bool hascall = false;
+  bool dynamic = false;          // rsp moves (MAlloca)
+  bool twice = false;            // it calls a function that returns twice
+  int32_t vaobj = -1;            // where the registers of the variadic arguments are kept, from these on
+  int vaint = 0, vafp = 0;
+  bool nofp = false, guard = false;
+  size_t locals = 0;             // the objects before the allocator's slots
+  // Whether object a is further away from the guard word than b: the values are, then what no pointer of the program is for (a variadic
+  // function's registers), and then the allocs as QBE has them, by alignment and in their order: the emitter gives the arrays last.
+  bool inner(int32_t a, int32_t b) const {
+    auto key = [this](int32_t k) { return (size_t)k >= locals ? 0 : objs[k].alloc ? 1 + (int)objs[k].align : 1; };
+    int x = key(a), y = key(b);
+    return x != y ? x < y : x && a < b;
+  }
+};
+
+struct Pool {                    // float constants of the module: bits and size, and the high half of 16 bytes
+  struct Num {
+    int64_t first;
+    int second;
+    int64_t high;
+  };
+  std::vector<Num> v;
+  int32_t get(int64_t bits, int size, int64_t high = 0) {
+    for (size_t i = 0; i < v.size(); i++)
+      if (v[i].first == bits && v[i].second == size && v[i].high == high) return (int32_t)i;
+    v.push_back({bits, size, high});
+    return (int32_t)v.size() - 1;
+  }
+};
+
+MFn select(Module &m, Fn &f, Pool &pool);     // isel.cpp
+void allocate(MFn &f);                        // regalloc.cpp
+// refs: the symbols that the exception tables reach through DW.ref.NAME
+void emit(const Module &m, MFn &f, std::string &out, int &labels, std::vector<std::string> &refs);   // emit.cpp
+void emit_pool(const Pool &pool, std::string &out);
+void emit_ref(const std::string &name, std::string &out);
+
+}  // namespace cg

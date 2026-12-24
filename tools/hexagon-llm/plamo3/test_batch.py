@@ -18,7 +18,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "common"))
-from run_q8b import batch_inputs, generate_batch, slot_mask  # noqa: E402
+from run_q8b import batch_inputs, batch_slot_inputs, generate_batch, shared_prefix, slot_mask  # noqa: E402
 
 
 class Model:
@@ -41,6 +41,45 @@ class Model:
             self.slots[c] = spec[r][1]
         assert int(wmask.sum()) == len(spec)
         return np.array(out)
+
+
+class SlotModel(Model):
+    """the same over batch_slot_inputs (--scatter): the pass's tokens written first, then each row reads the slots it sees"""
+
+    def __init__(self, rows, cache_len, span, shared):
+        super().__init__(rows, cache_len, span)
+        self.shared, self.at = shared, {}
+
+    def step(self, spec):
+        hidden, pos, mask, wslot = batch_slot_inputs(self.emb, spec, self.rows, self.cache_len, self.span, self.shared)
+        for r in range(self.rows):
+            self.slots[wslot[r]], self.at[wslot[r]] = int(hidden[r, 0]), pos[r]
+        out = []
+        for r in range(self.rows):
+            cs = np.nonzero(mask[r] == 0)[0]
+            assert [self.at[c] for c in cs] == list(range(pos[r] + 1))  # every earlier position once, in slot order
+            out.append(2 + zlib.crc32(np.array([self.slots[c] for c in cs], np.int64).tobytes()) % (self.vocab - 2))
+        assert out[len(spec):] == [out[len(spec) - 1]] * (self.rows - len(spec))
+        return np.array(out[: len(spec)])
+
+
+def test_shared():
+    """the prompts' common start fed once: the same outputs as each prompt alone, fewer rows, slots reused"""
+    rng = np.random.default_rng(4)
+    head = list(rng.integers(2, 900, 7))
+    prompts = [head + list(rng.integers(2, 900, rng.integers(1, 30))) for _ in range(23)]
+    rows, C = 16, 2048
+    assert shared_prefix(prompts, rows) == 7 and shared_prefix(prompts, 4) == 4 and shared_prefix(prompts[:1], rows) == 0
+    assert shared_prefix([head, head], rows) == 6  # a token of its own left to feed
+    alone = [generate_batch(Model(rows, C, C).step, [p], 1, rows, C, 30, {1})[0][0] for p in prompts]
+    used = {}
+    for shared in (0, 3, 7):
+        for batch in (4, 16):
+            m = SlotModel(rows, C, C // batch, shared)
+            outs, _, used[shared, batch] = generate_batch(m.step, prompts, batch, rows, C // batch, 30, {1}, shared)
+            assert outs == alone, (shared, batch)
+    assert all(used[0, b] - used[7, b] == 7 * 22 for b in (4, 16)), used
+    print("shared prompt start ok")
 
 
 def main():
@@ -174,5 +213,6 @@ def test_nbits():
 
 
 if __name__ == "__main__":
+    test_shared()
     test_scatter()
     test_nbits()

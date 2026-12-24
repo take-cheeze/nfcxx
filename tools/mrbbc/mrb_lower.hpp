@@ -125,6 +125,9 @@ struct LowerOptions {
   // RECV_GUARD only in the bodies of these methods (Owner#name, or Owner.name for a singleton method) and their blocks; a
   // trailing /bK is ignored, so a hot list works as it is. Empty: everywhere. (--recv-guards-in=FILE)
   std::set<std::string> recv_guards_in;
+  // The inline path of an operator on small integers only in the bodies of these methods (named as in recv_guards_in) and their
+  // blocks; elsewhere the runtime does it, except where both operands are proved small. Empty: everywhere. (--int-inline-in=FILE)
+  std::set<std::string> int_inline_in;
   // Call facts: after x.m1 returns, x is an instance of m1's one class, so a later x.m2 keeps the arms of that class's chain
   // (call_facts_prepare, call_facts_send_prepare; codegen_call_facts.rb). On by default; --no-call-facts disables it.
   bool call_facts = true;
@@ -151,8 +154,13 @@ struct LowerOptions {
   bool no_core_consts = false;
   // CORE_FIRST off (--no-core-first): a send of a name the program defines always looks the method up first. On, in a
   // closed program whose definitions of the name cannot be on a core value's chain, an Array, String, Hash or closure
-  // receiver of size, length, empty?, first, last, include?, key?, push or call runs the builtin with no lookup.
+  // receiver of size, length, empty?, first, last, include?, key?, push, clear, getbyte, << or call (a small Integer of <<)
+  // runs the builtin with no lookup.
   bool no_core_first = false;
+  // --no-core-natives: no native method of a name CORE_FIRST answers is on the class chain of an Array, String, Hash, closure or
+  // Integer, so the rule also holds for a name a native has elsewhere (File#size). The runtime raises when one is registered.
+  // With --sym-names only (the check compares names).
+  bool no_core_natives = false;
   // TOP_DIRECT off (--no-top-direct): a self call of a top-level def always looks the method up. On, in a closed program
   // where the name has that one definition and is no builtin's, a call from a method or a method's block is direct.
   bool no_top_direct = false;
@@ -203,6 +211,15 @@ struct LowerOptions {
   bool sym_ids = true;
   bool strip_symtab = true;
   bool no_sym_names = true;
+  // --literal-respond-to: the program gives respond_to? only names it wrote, whose strings the table keeps, so a name that is no
+  // literal there does not make it keep every method's name. The runtime refuses any other name (MRBBC_RESPOND_WRITTEN).
+  bool literal_respond_to = false;
+  // --no-private-names: a private or protected method keeps no string for its name, so the NoMethodError of a call that may not
+  // reach it shows <sym> in its place.
+  bool private_names = true;
+  // --no-enumerable-mixin: a class of the program that includes Enumerable gets no methods from it (a call by one of their names
+  // is the NoMethodError of an undefined method); it takes the code of mrbbc_enum_wrap out of every such call.
+  bool enumerable_mixin = true;
   // --prune-uncalled: the bodies of the methods whose name nothing can call are left out (prune_uncalled_bodies in
   // mrb_lower.cpp says when that is sound). keep_names are names called from outside the program (the natives' mrb_funcall,
   // MRB_SYM, the runtime's calls by name); prune_strict also refuses to prune when a send-like call has a non-literal name.
@@ -240,6 +257,10 @@ struct LowerOptions {
 // last written by a GETCONST of Kernel in straight-line code, the program never makes or assigns the constant Kernel,
 // and no def, singleton def or alias of the program has the name. Returns the number of calls rewritten.
 std::size_t kernel_calls_as_self_calls(mrb::Module &module);
+
+// Where mruby's codegen loses the block a super passes on, or the block of a def without parentheses (`def f = expr`), the
+// bytecode is put right in place, before any other pass.
+void repair_super_blocks(mrb::Module &module);
 
 // Renames the constants of each `class << OBJ` body of an object the enclosing body made (`OBJ = Object.new`) to names of
 // the site's own, which the lowering keeps as Object's: the body, its defs and its blocks read them as before.

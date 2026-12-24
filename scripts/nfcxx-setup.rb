@@ -334,6 +334,7 @@ module NfcxxSetup
     pb.("--ir-opt=#{opts["ir_opt"]}") if flag.("ir_opt_set")
     pb.("--asan") if flag.("asan") && backend == "pathb"
     pb.("--pic") if flag.("pic")
+    pb.(opts["vec_pb"]) if backend == "pathb" && !opts["vec_pb"].to_s.empty?
     pb.("--vectorize-assoc") if flag.("vec_assoc") && backend == "pathb"
     # -ffunction-sections, -fdata-sections: pathb-cc.rb takes the same options (the gcc backend has them from the loop)
     sections = opts.fetch("section_opts", "").split("\x1f", -1).reject(&:empty?)

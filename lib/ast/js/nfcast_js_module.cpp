@@ -279,7 +279,7 @@ bool link(StateImpl& I, Module* root) {
     m->cells.assign(m->code.names.size(), nullptr);
     for (std::size_t i = 0; i < m->cells.size(); i++) {
       if (m->code.kinds[i] == 2) continue;
-      Cell* c = I.pooled<Cell>();
+      Cell* c = new Cell;
       I.link(c, G_CELL);
       c->v = m->code.kinds[i] == 1 ? Value::uninit() : m->code.kinds[i] == 3 ? ov(I.new_object(nullptr)) : Value();
       m->cells[i] = c;
@@ -318,7 +318,7 @@ bool link(StateImpl& I, Module* root) {
         }
       }
       if (f.ns) {
-        Cell* c = I.pooled<Cell>();
+        Cell* c = new Cell;
         I.link(c, G_CELL);
         m->cells[slot] = c;
         if (!name_space(I, f.m, c->v, f.defer)) ok = false;

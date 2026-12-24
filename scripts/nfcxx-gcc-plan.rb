@@ -636,19 +636,22 @@ class Plan
         raise NfcxxExit.new("nfcxx: #{a} is not supported (only -fsanitize=undefined and its checks, docs/notes/ubsan.md)", 2)
       elsif a.start_with?("-fsanitize=")
         # the checks are joined as the bash joins them and checked after the loop (sanitize_checks)
-        value = a.delete_prefix("-fsanitize=")
-        @sanitize = @sanitize.empty? ? value : "#{@sanitize},#{value}"
+        # address among the checks (-fsanitize=address,undefined) is AddressSanitizer beside the others
+        names = a.delete_prefix("-fsanitize=").split(",", -1)
+        @asan = true if names.delete("address")
+        value = names.join(",")
+        @sanitize = @sanitize.empty? ? value : "#{@sanitize},#{value}" unless value.empty?
       elsif a.start_with?("-fno-sanitize-")
         unported(a)
       elsif a == "-fno-safe-pointers" then nil
-      elsif a == "-fno-omit-frame-pointer" || a == "-fomit-frame-pointer" then @asanopts << a
+      elsif PathbOptions::FRAMES.include?(a) then @asanopts << a
       elsif a == "-shared" then @shared = true; @pic = true
       elsif a == "-fPIC" || a == "-fpic" then @pic = true
       elsif a == "-rdynamic" then @rdynamic = true
       elsif a == "-c" then @compile_only = true; @files << "-c"
       elsif a == "-o" then @out = nxt; @outset = true; i += 1
       elsif a.start_with?("-std=c++") then @std = "--c++#{a[8..]}"
-      elsif a.start_with?("-std=gnu++") then @std = "--c++#{a[10..]}"
+      elsif a.start_with?("-std=gnu++") then @std = "--gnu++#{a[10..]}"
       elsif a == "-E" then @preprocess = true
       elsif a == "-P" then @ppflags << "-P"
       elsif a == "-x" then @xlang = nxt; i += 1
@@ -749,7 +752,8 @@ class Plan
 
     select_backend
     @moves = !@compile_only
-    asan_c = @asan ? ["-fsanitize=address", "-fno-omit-frame-pointer", *@asanopts] : []
+    # (without ASan the options of PathbOptions::FRAMES go to the C compiles alone: the fast walk of lib/backtrace needs them)
+    asan_c = @asan ? ["-fsanitize=address", "-fno-omit-frame-pointer", *@asanopts] : @asanopts.dup
     @asanopts = [] unless @asan
     inst_opts = instantiate_options
     sys_inc = []
@@ -804,7 +808,7 @@ class Plan
     emit("ENV", "EDG_OBJ_TO_EXEC_DEFAULT_OPTIONS=#{lk.join(" ")}") if lk
     emit("ENV", "EDG_CPFE_DEFAULT_OPTIONS=#{cpfe.join(" ")} ") if cpfe && !cpfe.empty?
     emit("CD", ECCP_DIR) if @moves
-    emit("RUN", ECCP, @std, "--#{@dialect}", "--wdir", "/", *inst_opts, *@diag_opts, *userinc, *sys_inc, *hosted_libs,
+    emit("RUN", ECCP, *PathbOptions.edg_std(@std), "--#{@dialect}", "--wdir", "/", *PathbOptions.strict_ansi(@std, host_darwin?), *inst_opts, *@diag_opts, *userinc, *sys_inc, *hosted_libs,
          "--c_to_obj_option", "-O2", "--c_to_obj_option", "-fwrapv", "--c_to_obj_option", "-fno-strict-aliasing",
          *keep_static, *eh_unwind, "--c_to_obj_option", "-fgnu89-inline", *picopts, *cobjs, *pre_opts, *eflist,
          *shim, *vlart, *rtlib, "-o", ecp_arg(out))

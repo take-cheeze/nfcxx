@@ -1,0 +1,339 @@
+# `nfcxx nix`: a user-space Nix
+
+`nfcxx nix ...` does what the `nix` command does with flakes, without root, without a daemon and without `/nix` on the host. The
+tool is `build/nfcnix` (C++20, `tools/nix`), built by the first run (`scripts/nfcxx-nix.rb`). It needs ninja, a C++20 compiler and the
+development files of libcrypto and liblzma to build. SQLite and zstd are the repository's own bundles (`scripts/setup-sqlite.rb`,
+`scripts/setup-zstd.rb`: pinned releases, compiled with the host's gcc and linked in), so the first build also needs `curl`, `unzip`
+and a network. `curl`, `git`, `tar` (`unzip` for zip files, `hg` for Mercurial) to run. Linux only.
+
+```
+nfcxx nix run nixpkgs#hello
+nfcxx nix develop            # the devShell of the flake here; -c CMD runs a command in it
+nfcxx nix develop --build    # a phase of its build; also: --unpack --configure --check --install --installcheck --phase NAME
+nfcxx nix-shell -p dosfstools mtools --run "mkfs.vfat --help"
+nfcxx nix build .#pkg        # ./result
+nfcxx nix flake lock         # also: show metadata update check init new archive prefetch prefetch-inputs clone
+nfcxx nix registry add n ~/x # also: list remove pin resolve
+nfcxx nix enter -- ./result/bin/prog
+nfcxx nix bundle nixpkgs#hello   # one file that runs without a store; --bundler FLAKE, -o LINK
+nfcxx nix-build -A hello '<nixpkgs>'   # also: nix-instantiate, nix-store, nix-prefetch-url, nix-collect-garbage
+```
+
+Installed packages (`nix profile`):
+
+```
+nfcxx nix profile add nixpkgs#ripgrep nixpkgs#jq     # also: remove, upgrade, list, history, rollback, wipe-history
+export PATH="$HOME/.local/share/nfcxx/nix/bin:$PATH" # in the shell's start file
+rg pattern
+```
+
+A link named `nix`, `nix-shell`, `nix-build`, `nix-instantiate`, `nix-store`, `nix-prefetch-url` or `nix-collect-garbage` to
+`build/nfcnix` works as the command itself.
+
+`develop`, `shell` (`env shell`), `run` and `enter` take `--ignore-env` (`-i`) with `--keep-env-var NAME` (`-k`), `--set-env-var NAME VALUE`
+(`-s`) and `--unset-env-var NAME` (`-u`). `develop` and `print-dev-env` take `--redirect INSTALLABLE DIR`: DIR in place of that package's store path.
+
+### `nix-shell`
+
+- `nix-shell -p EXPR...`: packages, as expressions with the attributes of `<nixpkgs>` in scope. `nix-shell [FILE] [-A ATTR]`: the derivation of
+  `shell.nix`, else `default.nix`; `-E EXPR`, a `.drv` file. `FILE` may be the URL of a tarball, `channel:NAME` or `flake:REF`.
+- `--run CMD`, `--command CMD` (stays when CMD ends with `return`), `--pure` with `--keep NAME`, `-I`, `--arg`, `--argstr`.
+  `NIX_BUILD_SHELL` is the shell.
+- `<nixpkgs>` is what `NIX_PATH` or `-I` says. Without a `NIX_PATH` it is the flake registry's `nixpkgs`;
+  channels of `nix-channel` are not looked for.
+- It is `develop` underneath: stdenv's setup runs once in a build, whose result is kept, not in each new shell. The environment has the derivation's
+  own `name` and output paths. Files of `passAsFile` are not there.
+
+### Scripts
+
+```
+#!/usr/bin/env nix-shell                      #!/usr/bin/env nix
+#! nix-shell -i python3 -p python3            #! nix shell nixpkgs#python3 --command python3
+```
+
+They need `nix-shell` or `nix` on the PATH: `ln -s .../build/nfcnix ~/bin/nix-shell`. The interpreter gets the script and its arguments.
+Lines `#! nix-shell` may be anywhere and are quoted as for a shell; `FILE` is from the script's folder, other relative paths from the
+current one. Lines `#! nix` follow the first line, with only comments between, and quote with double backquotes; relative flakes and files are
+from the script's folder. The program runs in the current folder.
+
+### `repl`
+
+`nfcxx nix repl [REF#ATTR]...`, `-f FILE`, `--expr E`: stock Nix's commands (`:?` lists them) and layout of values. Input that is not finished
+goes on in the next line; `a = 1; b = 2` gives several names. The line editor is the tool's own (`tools/nix/lineedit.cpp`): Emacs keys, completion
+with Tab (names, attributes, commands, files), search with Control-R, history in `~/.local/share/nix/repl-history`, which stock Nix uses too.
+Control-C stops an evaluation. `:u`, `:sh` and `:i` are the commands `shell`, `develop` and `profile add`, `:doc` of a built-in links to the manual.
+A list or set whose only element fails is shown with the error in it; stock Nix stops there. There is no debugger.
+
+## How it works
+
+- **The store** is a directory of the user: `$NFCXX_NIX_STORE`, `--store DIR` or `~/.local/share/nfcxx/nix`, with `nix/store` and
+  `nix/var` inside. The process enters a user and mount namespace, builds a root of bind mounts of the host's directories and binds
+  that directory at `/nix`. Store paths, and so derivation hashes and everything in the binary cache, are those of a normal
+  `/nix/store`. The layout and the database are Nix's: stock Nix opens it with `--store local?root=DIR`.
+- **Host programs** (curl, git, tar) are run by a second process that stays outside the namespace (`host.cpp`): they see the
+  host as it is, with the user's proxy, certificates and Git configuration.
+- **A host that has a `/nix/store`** keeps it: programs started by `run`, `shell`, `develop` and `enter` see both.
+- **Evaluator** (`parser.cpp`, `eval.cpp`, `builtins.cpp`): lazy, 16-byte values, variables resolved when parsed, memory never
+  freed (one process, one evaluation).
+- **Flakes** (`scripts/nfcxx-nix-{ref,registry,fetch,git,hg,lock}.rb`, `fetch.cpp`, `flake.cpp`): `github:`, `gitlab:`, `sourcehut:`, `git+...`,
+  `hg+...`, `path:`, `tarball+`, `file+`, `http(s)` and registry names; `follows`, relative path inputs, overrides, lock file version 7. A
+  GitHub branch is resolved by the commit id in its archive, not by the API: no rate limit, no token. The archives of one flake's inputs
+  are downloaded at the same time (`download.cpp`, at most `max-substitution-jobs`) and handled in the order of their names.
+- **Building** (`build.cpp`): narinfos are asked for in one parallel curl per level of the graph; signatures are checked against
+  `trusted-public-keys`. A build runs in namespaces of its own (user, mount, PID, IPC, UTS, network) as uid 1000 with its input
+  closure read-only and nothing else of the host; a fixed-output derivation keeps the network. Every build is sandboxed:
+  `sandbox = false` is ignored and `__noChroot` refused.
+- **develop** (`scripts/nfcxx-nix-develop.rb`) builds a copy of the derivation whose script (`nfcxx-nix-develop-env.bash`) sources
+  stdenv's setup and writes the variables and functions as JSON, as Nix does.
+- **profile** (`scripts/nfcxx-nix-profile.rb`): a profile is a content-addressed tree of links with Nix's `manifest.json` (version
+  3), one generation link for each change in `nix/var/nix/profiles`. The programs of the current generation get scripts in
+  `STORE/bin` that run them through `enter` (about 20 ms per start); arguments, standard streams, signals and the exit code pass
+  through. The scripts name `build/nfcnix` by its path: after moving the checkout, run any `profile add` again.
+- **Ruby parts**: `profile`, `develop`, flake references, fetching and lock files are Ruby, in one process that nfcnix starts inside
+  the namespace when it first needs it (`helper.cpp`, `scripts/nfcxx-nix-helper.rb`). The Nix language, transfers, hashing, builds and
+  the store's database stay in C++. The two sides call each other with JSON lines over two pipes, and a call may lead to one the
+  other way (`scripts/nfcxx-nix-host.rb` has the protocol): locking asks for a `flake.nix` to be evaluated, which may fetch. The
+  Ruby runs as a native program compiled by mrbbc when that build is fresh
+  (`bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-nix-helper`), else under Ruby, about 20 ms slower for each command;
+  `NFCXX_NIX_BACKEND=auto|ruby|mrbbc` picks. Locked inputs that are in the store, and commands without a flake, do not need it.
+- `nix.conf` (`/etc/nix`, `~/.config/nix`), `NIX_CONFIG` and `--option` are read; settings that do not apply are ignored.
+
+## Git
+
+Git inputs, `builtins.fetchGit` and `fetchTree { type = "git"; }` take Nix's options (`scripts/nfcxx-nix-git.rb`), as attributes or in
+the reference (`git+https://...?submodules=1&lfs=1`):
+
+- `ref`, `rev`, `allRefs`, `shallow` (the default for `fetchTree`, whose result then has no `revCount`), `name` (`fetchGit` only).
+- `submodules`: recursively, from the URLs in `.gitmodules`, relative ones too. A repository on this computer gives the commits that its
+  own checkouts have, pushed or not. A remote repository cannot name a submodule by a local path.
+- `lfs`: files that `.gitattributes` gives to Git LFS are downloaded in place of their pointers, over HTTP(S) (with Git's credentials when the
+  server asks) or for `ssh://` where `git-lfs-authenticate` says; for a local repository they come from `.git/lfs`. `git-lfs` itself is not needed.
+  Each is compared with the SHA-256 in its pointer. `.lfsconfig` is not read.
+- `exportIgnore`: leaves out what `.gitattributes` marks `export-ignore`. The default for `fetchGit` without submodules, as in Nix.
+- `verifyCommit`, `publicKey` with `keytype`, `publicKeys`: the commit must have an SSH signature by one of these keys (`ssh-keygen` checks it).
+  GPG signatures and the keys of the user's own configuration do not count. Uncommitted changes are an error then.
+- `inputs.self.submodules` and `inputs.self.lfs` in a `flake.nix`: how the flake itself is to be fetched; both win over the reference.
+
+Files are always those of the commit, without line-end conversion or filters.
+
+## Mercurial
+
+`hg+https://`, `hg+http://`, `hg+ssh://`, `hg+file://`, `type = "hg"` and `builtins.fetchMercurial` use the host's `hg`
+(`scripts/nfcxx-nix-hg.rb`). `ref` is a branch, a tag, a bookmark or the start of a changeset's id, `rev` a whole id. Files, hashes, `revCount`,
+lock files and `--commit-lock-file` are stock Nix's. A local repository with uncommitted changes gives its tracked files as they are.
+Subrepositories are not fetched, as in Nix.
+
+- A repository's own `.hg/hgrc` is not read, so its hooks, extensions and aliases do not run; stock Nix runs them. The user's configuration is. Only
+  the commit of `--commit-lock-file`, in the user's own repository, runs its hooks.
+- URLs, `ref` and `rev` cannot become options of `hg` or `ssh`: anything but a plain name or a URL of the kinds above is an error.
+- The `ref` in a lock file is the branch of the changeset. Stock Nix writes that or the `ref` asked for, depending on what it has in its cache.
+
+## fetchClosure
+
+`builtins.fetchClosure { fromStore; fromPath; toPath; inputAddressed; }` (`closure.cpp`, feature `fetch-closure`) copies a path and all that it
+refers to from an `http(s)` cache. With another `toPath` the closure is rewritten to content-addressed paths on its way into the store, and has to
+end up there: that needs no signature. `toPath = ""` is an error that says what to write. The paths of the cache do not get into the store then.
+
+## The old commands
+
+`old.cpp` and `nixstore.cpp` have as much of them as is thin: `nfcxx nix-build ...`, `nfcxx nix nix-build ...` or a link of that name.
+Output, names of links and exit codes are stock Nix's (100: a build failed).
+
+- `nix-build`, `nix-instantiate`: `[FILE|URL|<name>]...`, `-A`, `-E`, `-I`, `--arg`, `--argstr`; `-o`, `--no-out-link`, `--dry-run`; `--add-root`,
+  `--indirect`, `--eval` with `--strict`, `--json`, `--raw`; `--find-file`. `--eval --json` evaluates everything, also without `--strict`.
+- `nix-store`: `-r` (`--add-root`, `--dry-run`, `--check`), `-q` with `--outputs`, `--requisites`, `--references`, `--referrers`,
+  `--referrers-closure`, `--deriver`, `--binding`, `--hash`, `--size`; `--add`, `--dump`, `--read-log`, `--gc`, `--delete`; `--serve` ("Other machines").
+- `nix-prefetch-url`: `--type`, `--name`, `--print-path`, `--unpack`, `--executable`, an expected hash.
+- `nix-collect-garbage`: `-d`, `--delete-older-than`, `--max-freed`, `--dry-run`.
+- Not there, each an error: other operations of `nix-store` (`--tree`, `--graph`, `--roots`, `--import`, ...), `nix-instantiate --parse` and `--xml`,
+  `nix-prefetch-url -A` and `mirror://`, `nix-env`, `nix-channel`, `nix-hash`.
+
+## Registries
+
+`scripts/nfcxx-nix-registry.rb`. A name such as `nixpkgs` is looked up in what `--override-flake FROM TO` and `--inputs-from FLAKE` (its locked
+inputs, by their names) say, then in `~/.config/nix/registry.json`, `/etc/nix/registry.json` and the global registry (`flake-registry`), again
+until nothing matches. As in Nix, names in a `flake.nix` do not see the user's and the system's file. `--no-use-registries` (or
+`use-registries = false`) makes every name an error, also those of the two flags.
+
+`registry add`, `remove` and `pin` change the user's file, or `--registry FILE`. They refuse a file that they cannot read, where stock Nix
+replaces it. `pin` keeps the `dir` of the reference that it pins to, which stock Nix loses when that is not the first argument.
+
+`--reference-lock-file FILE` is read, and `--output-lock-file FILE` written, in place of the flake's `flake.lock`.
+
+## Private inputs
+
+- `access-tokens` and `extra-access-tokens`, in `nix.conf` (best in a file of mode 600 that it has an `!include` for), `NIX_CONFIG` or on the
+  command line: `HOST[/OWNER[/REPO]]=TOKEN ...`, where the longest match counts. For `github:` (the archive then comes from the API),
+  `gitlab:` (`OAuth2:TOKEN` or `PAT:TOKEN`) and `sourcehut:`.
+- `netrc-file` (`/etc/nix/netrc`): names and passwords of hosts for all downloads of nfcnix, binary caches too. curl reads it.
+- Git inputs use Git's credentials, and so does `flake clone`.
+
+A token stays in nfcnix (`download.cpp`), which writes it to curl's standard input: it is in no argument, message, lock file, cache or store
+path, and the Ruby part only learns that there is one. It is sent to the server that it is for, and after a redirect only when scheme, host and port are the
+same; a redirect to something other than https is an error. Stock Nix sends a `PAT` on to the server of the redirect. The entries of the netrc file are
+curl's business: it matches host names, whatever the port.
+
+## The store's commands
+
+`tools/nix/storecmd.cpp`, `copy.cpp` and `search.cpp`. Output and exit codes are stock Nix's unless said otherwise here.
+
+- `search INSTALLABLE REGEX... [--exclude RE] [--json]`: evaluates the packages each time, as there is no evaluation cache. The evaluator frees
+  nothing, so large sets are evaluated in child processes, 512 attributes in each, after a sample in the parent of what many packages use. All of
+  nixpkgs takes 13 seconds and 3 GB of memory on 4 cores (in one process 32 seconds and 8 GB). A child that would write to the store, or needs
+  the host or the Ruby part, gives up, and the parent does its attributes. Name a set to be faster (`nixpkgs#python3Packages`).
+- `why-depends A B [--all] [--precise] [--derivation]`, `path-info [-r] [-s] [-S] [-h] [--sigs] [--json] [--all]`,
+  `store diff-closures A B`, `store ls|cat|dump-path|path-from-hash-part|info`.
+- `store verify [--all] [-r] [--no-contents] [--no-trust] [--sigs-needed N]`: the exit code is the sum of 1 (contents changed), 2 (not
+  trusted) and 4 (cannot be checked). The paths in progress are shown with `-v` only. `store repair` takes a changed path from a binary
+  cache, or builds it again; the new files take the place of the old ones by a rename.
+- `store delete PATH... [--ignore-liveness]`: deletes all the paths, or none if a root, a running program, another path or a process that has it
+  locked needs one of them. `--ignore-liveness` ignores the roots and running programs, not the rest. `store gc --max SIZE` stops after
+  that much; files that `store optimise` linked count only at the end, so it can delete more.
+- `store add [--mode nar|flat|text] [--hash-algo A]`, `store prefetch-file [--executable] [--unpack] [--expected-hash H] [--hash-type A]`.
+- `copy --to|--from STORE`: a binary cache in a directory (`file://DIR?compression=xz|zstd|none&secret-key=FILE`, the parameters with `--to`
+  only), on the web (`https://`, `http://`; with `--to` by PUT, with the name and password of `netrc-file`) or in S3 (below), another store's directory
+  (`DIR`, `local?root=DIR`; a second `nfcnix` works there), or another machine (`ssh://`, `ssh-ng://`, below). With both `--from` and `--to`
+  the paths go from one to the other and not into this store. The receiving store wants a signature by a key in `trusted-public-keys`, also for
+  what was built here, unless the path is content-addressed; `--no-check-sigs` or `require-sigs = false` turn that off. As in Nix, binary caches
+  and `ssh://` machines take paths without a signature. `store sign -k FILE`, `key generate-secret --key-name N` and
+  `key convert-secret-to-public` make signatures; a secret key is only read from a file or standard input.
+- For installables in general: `--stdin`, `--arg-from-file N FILE`, `--arg-from-stdin N`; for JSON `--pretty` and `--no-pretty`;
+  `eval --write-to PATH` and `--read-only`; `profile remove|upgrade --regex RE`.
+
+## Other machines
+
+`remote.cpp` (the client), `serve.cpp` (the server), `builders.cpp`. The other side can be a stock Nix or this one.
+
+- `ssh://[USER@]HOST[:PORT]` for `copy --to` and `--from`, in `substituters` and in `builders`: Nix's "serve" protocol (2.7; 2.5 and later
+  are understood) with `nix-store --serve --write` there, by the host's own `ssh`: the user's configuration, keys, agent and `known_hosts`
+  count, and so does `NIX_SSHOPTS`. Parameters: `remote-program` (several words are possible: `sudo nix-store`), `remote-store`, `ssh-key`,
+  `compress`, `base64-ssh-public-host-key` (then that key and no other is accepted). Host keys are checked as ssh is set up to; nothing here
+  turns that off. `copy --substitute-on-destination` has the other machine take what it can from its own substituters.
+- `ssh-ng://`: the same with `nix-daemon --stdio` and the worker protocol (as 1.34; a Nix since 2.4 answers that). It checks signatures
+  unless told not to by a user it trusts, and `--all` works. It needs a stock Nix there: `nfcxx nix` has no daemon.
+- **A machine with only nfcxx** as the other side: a link named `nix-store` to `build/nfcnix` on the PATH that ssh gives there
+  (`remote-program=/path/of/the/link` otherwise), so that `nix-store --serve [--write]` works. Its store is that of the user who logs in
+  (`~/.local/share/nfcxx/nix`), or `remote-store=DIR`. Who may start it with `--write` can add any path and have anything built, as with
+  Nix: signatures are not asked for, only hashes. A client's limits for time, silence and log size of a build are not kept, with a warning.
+- What another machine sends is checked before it is used: that names are store paths, that nothing came that was not asked for, sizes, the
+  hash of each archive, and signatures as for a binary cache (outputs of a builder excepted). Its error messages are shown without control
+  characters.
+
+### Remote builders
+
+`builders` (`/etc/nix/machines` by default, as in Nix) or `--builders`: machines separated by `;` or line ends, `@FILE` for a file, `#`
+comments. The fields: URI (`ssh://` may be left out), systems, ssh key, jobs, speed factor, features, mandatory features, host key in
+base-64; `-` is the default.
+
+- A derivation goes to the machine with its system and `requiredSystemFeatures`, whose mandatory features it asks for, that has a job free
+  and the least load for its speed. When all of these are busy it is built here if that is possible and `max-jobs` allows, else it waits.
+  `preferLocalBuild` and builtin builders stay here, and so do `--rebuild` and `repair`. With `max-jobs = 0` nothing but builtin builders is
+  built here.
+- The inputs' closure is copied there, the derivation built, and its outputs copied back; `builders-use-substitutes` lets the machine get
+  inputs from its own substituters. Outputs need no signature: naming a machine as a builder is trusting it. Their references must be inputs
+  or outputs, and the contents of a fixed output must have its hash.
+- The log is kept here (`nix log`) and shown with `-L`. A machine that cannot be reached is reported once and gets no more builds of this
+  command.
+- Jobs are counted for all processes on the store, by locks in `nix/var/nix/current-load`.
+
+### S3
+
+`s3://BUCKET?region=&profile=&endpoint=&scheme=&addressing-style=` in `copy` and `substituters` (`webcache.cpp`), with `compression` and
+`secret-key` for `--to`. Requests are signed by curl (`--aws-sigv4`, curl 7.75 or later). `endpoint` is a host, with or without a port, or a
+URL (stock Nix wants a URL when there is a port).
+
+- Credentials: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`; else the profile (`profile=`, `AWS_PROFILE`, `default`)
+  in `~/.aws/credentials` and `~/.aws/config`, also with a `credential_process`. A profile that uses SSO or a role is an error that says so;
+  `aws configure export-credentials --format env` gives what works. The metadata services of EC2 and ECS are not asked. Without any
+  credentials requests are not signed, for public buckets.
+- The secret key and the token go to curl on its standard input: they are in no argument, message, log, cache or store path. A redirect is
+  not followed (the bucket is in another region, mostly).
+- Objects are written by one PUT each: no multipart uploads, so none above 5 GB. `storage-class`, log and listing files are not supported.
+
+## Content-addressed, impure and dynamic derivations
+
+As in stock Nix, each needs its feature in `experimental-features` (nix.conf, `NIX_CONFIG`, `--extra-experimental-features`): `ca-derivations`,
+`impure-derivations`, `dynamic-derivations`. Without it the attribute, or a derivation of that kind in the store, is an error.
+`nix-command` and `flakes` are never asked for.
+
+- **`__contentAddressed = true`**: the paths of the outputs come from their contents, so nothing knows them before the build. Strings have a
+  placeholder (a hash of the derivation and the output's name) until then. A derivation that needs such an output is *resolved* first: the paths
+  take the place of the placeholders and the input derivations, and that new derivation is built. If its outputs are there already, because the
+  change of an input made no difference, nothing is built. An ordinary derivation on top of one has no paths of its own before, either.
+- The builder writes to provisional paths. Afterwards the hash of each output is taken with zeros in place of its own hash part, and the hash
+  parts of the outputs are replaced in all files, binary or not, by the final ones. Compressed files keep the provisional ones, as in Nix.
+- What an output turned out to be is a *realisation*, in Nix's own tables, which are added to the database when the feature is first enabled.
+  It goes away with the path. `copy` takes along those of the outputs that the command names (`realisations/*.doi` in a cache; an input that is
+  not named has none there, as with stock Nix). With `secret-key` they are signed too, which stock Nix does not do.
+- A realisation from a cache says which contents stand for a derivation, and a content address cannot prove that. Stock Nix accepts any; here a
+  key in `trusted-public-keys` must have signed the realisation, or at least the path that it names (caches of stock Nix sign no more than that,
+  and then the cache is believed about which of its signed paths it is). Otherwise there is a warning and a build. `require-sigs = false`
+  turns that off.
+- `build --rebuild` of a content-addressed derivation fails if the second build has other contents; stock Nix says nothing.
+- **`store make-content-addressed [--json]`** copies installables and all they refer to, whose names are then those of their contents, so
+  that another store takes them without signatures. No feature is needed. `--from` and `--to` are errors: use `copy` with the result.
+- **`__impure = true`**: built anew by each command (once in it), with network access. Only impure and fixed-output derivations may depend on it.
+- **Dynamic derivations**: a build may make a `.drv` (`outputHashMode = "text"`, a name that ends in `.drv`). `builtins.outputOf` gives an output of
+  it, `DRV^out^out` names one on the command line, and both nest. `--dry-run` cannot list what is not made yet, and says so.
+
+## Several processes, and stock Nix on the same store
+
+Any number of `nfcxx nix` processes can use one store. Within one, `max-jobs` (`-j`; up to 4 by default) derivations are built and
+`max-substitution-jobs` (16) paths downloaded at a time; evaluation is one thread. What two processes both need is built or downloaded once.
+Profiles change under a lock, `flake.lock` is replaced as a whole, and a folder that changes while it is copied to the store is copied again.
+Two commands that give one lock file different contents (`flake update a` and `flake update b`) are not merged: the last one wins.
+
+The database is Nix's (schema 10), and so are the locks, so stock Nix and its daemon can work on the store at the same time
+(`local?root=DIR`):
+
+- `PATH.lock` beside a store path, while it is made. Downloads are registered in groups later, under the same locks again.
+- `gc.lock`: shared by each of our commands while it runs, so no collector works meanwhile; a program that `run`, `shell` or `develop`
+  started does not hold it. Our collector takes it alone, and keeps what the files in `temproots` list, which stock Nix's processes write,
+  files that are locked, and folders in `builds` that are not ours (`nfcxx-*`).
+- `db/big-lock`: shared, so that a newer Nix does not change the schema under a running command.
+
+`nfcxx nix` is no client of the daemon, so a store that only the daemon may write to (`/nix` of a multi-user installation) is not usable.
+
+## Checked against stock Nix 2.34.6
+
+`tests/nix/run.sh` compares with recorded store paths, and with the `nix` on the PATH when there is one: derivation paths of nixpkgs
+packages, byte-equal lock files, `flake show --json`, `derivation show`, the output of the store's commands, binary caches written by either, and
+`nix store verify` of the store it wrote.
+`locks.sh` goes through changes of inputs, overrides and updates; `locks.expected` is what stock Nix made of them.
+`ca.nix` has the content-addressed, impure and dynamic derivations; their derivation paths, placeholders (`ca.expected`), output paths and
+realisation ids are stock Nix's, and with `nix` there each builds from the other's store and cache.
+`git.sh` does the same for the options of Git inputs, with a web server of its own (`lfs-server.rb`), and `registry.sh` for registries, `--inputs-from`,
+other lock files and `flake clone`. `tokens.sh` shows which secret two servers of its own (`token-server.rb`, TLS) get to see, and looks for
+secrets in curl's arguments, the messages, the lock file and the store. `s3.sh` does the same with a server that checks S3 signatures (`s3-server.rb`), and has
+stock Nix read our bucket and us read its.
+`ssh.sh` has an `ssh` of its own that runs the command on this computer with another store, and a real `sshd` when run as root: copies and
+builds with stock Nix as the client and as the server, the choice of the machine for 26 settings as stock Nix made it, and a server that sends wrong answers.
+`hg.sh` is for Mercurial (skipped without `hg`) and `misc.sh` for `bundle`, `fetchClosure`, `flake metadata` with its fingerprints, and the old
+commands. `toml.json` has what stock Nix made of 358 TOML texts, with and without the feature `parse-toml-timestamps`.
+`NIX_SRC=<checkout of NixOS/nix>` runs Nix's language tests. GNU hello rebuilt here equals Hydra's copy bit for bit.
+
+## Limitations
+
+- **Nothing in the store runs outside the namespace.** Its programs name `/nix/store/...` for their loader and libraries, which the
+  host does not have: `./result/bin/x` fails from a normal shell; `nfcxx nix run`, `shell`, `develop` and `enter` run it, and
+  so do the scripts of `nfcxx nix profile`. Of a profile only `bin` reaches the host: no man pages, completions or desktop files.
+  There is one profile for each store (no `--profile`). `result` links point to the real directory.
+- **User namespaces must be allowed.** Ubuntu 23.10 and later restrict them
+  (`kernel.apparmor_restrict_unprivileged_userns`), as do some containers' seccomp profiles; root with `CAP_SYS_ADMIN` needs
+  none. Inside, `sudo` and other setuid programs do not work, and files of other users appear as nobody's.
+- **Not implemented** (each is an error): the daemon (also as the other side of `ssh-ng://`), `nix-env` and what "The old commands" names;
+  `outputHashMode = "git"`; `--store` with another machine or a cache; `copy` with the host's own `/nix`; `store copy-log`, `copy-sigs`;
+  `config show`, `realisation`, `nar`, `doctor`; `flake clone` of a specific commit (stock Nix has none either).
+- Remote builders get no content-addressed or impure derivations: these are built here, or are an error when that is not possible. What
+  depends on them can go to a builder. A realisation is not copied to `ssh://` and `ssh-ng://` stores, with a warning.
+- A folder that has the store in it cannot be copied to the store: a `path:` flake with `--store ./s` is refused. A Git repository that does not
+  track the store can be a flake.
+- `-i`, `-k`/`--keep` and `-u`/`--unset` are for the commands that start something (`develop`, `shell`, `run`, `enter`): there `-k` keeps a
+  variable, elsewhere it is `--keep-going`.
+- macOS (no namespaces). aarch64 Linux is meant to work and has not been run.
+- `flake = false` added to an input that is locked already takes effect at the next lock; stock Nix waits for an update of that input.
+- A local Git repository without uncommitted changes gives the files of its commit, the same as from a server. Stock Nix takes the work tree:
+  without the empty directories of submodules, and with converted line ends and LFS files, so its hash of such a repository can differ.
+- `develop --PHASE` exits with 0 when the phase returns an error, as in Nix; only an `exit` in the phase shows. A phase that the environment does not
+  have is an error here; Nix runs nothing. `print-dev-env --json` refuses `--redirect`, which Nix ignores there.
+- Error messages say the same things in fewer words. A hash that does not match ends with exit code 1, not 102.

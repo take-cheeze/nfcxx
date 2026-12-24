@@ -1,0 +1,1 @@
+- mrbbc reads `String#getbyte` (an Integer index in range) and `String#bytesize` in place, without a runtime call; `pathb-c-emit` takes `iconv` of an unsigned char to a wider integer (docs/notes/mrbbc-pathb.md).

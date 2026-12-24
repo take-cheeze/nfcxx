@@ -482,6 +482,9 @@ So `-flto` gains 0.9% of the code and no speed. The distance to gcc is not the l
 `luaV_execute`, where each bytecode copies dozens of stack slots to others (a 6 KB frame, 55 KB of code against gcc's 11 KB), with
 a `switch` as with computed `goto`. The x86-64 code of that function has the same shape (76 KB, a 5.8 KB frame).
 
+Since then (2026-12-24, "The dispatch of an interpreter loop" in docs/notes/pathb-computed-goto.md) the plain build has 240,770
+bytes of text and runs the script in 52.4 M instructions: 2.7 times fewer, 1.32 times gcc's. `-flto` was not measured again.
+
 `tests/csky/run.sh` with `CSKY_LTO=full|parts|thin|slim` runs the corpora, each program merged with one more unit, and
 `tests/csky/lto.sh` has virtual calls, thread-locals, archives, linker scripts and slim objects.
 
@@ -607,7 +610,7 @@ while the link generates the merged module's code in 12 parts.
 For scale, gcc 13 at `-O2` on the same sources: Lua's `.text` is 261,559 B and the five benchmarks take 396, 1,055, 420,
 767 and 1,394 ms; SQLite's `.text` is 1,406,962 B and the workload takes 846 ms (856 ms with gcc's `-flto`). The distance
 to gcc is the back end's, not the link's: on the benchmarks that run in the interpreter's loop (`fib`, the Mandelbrot)
-Path B is 6 and 11 times slower with or without `-flto`.
+Path B is 6 and 11 times slower with or without `-flto`. (No longer: docs/notes/pathb-computed-goto.md has the later numbers.)
 
 After the changes of "Compile and link time on these programs" below, on the same machine: the two units of SQLite compile
 in 95 s (175 s), and its `-flto` link takes 65 s (99 s) with the same binary; Lua's units are too small to change (24.9 s,

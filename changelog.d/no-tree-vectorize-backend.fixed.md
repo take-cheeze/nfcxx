@@ -1,0 +1,1 @@
+- The drivers: `-fno-tree-vectorize` and `-ftree-vectorize` reach Path B when it is chosen with `NFCXX_BACKEND=pathb`; they were dropped there.

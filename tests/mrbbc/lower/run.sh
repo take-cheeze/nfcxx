@@ -575,15 +575,15 @@ if [ -f "$work/wide_blob.ir" ] && ! grep -q '&"mrbbc_symtab_init_blob" .*(const 
 fi
 
 # --recv-guards-in: RECV_GUARD's class tests only in the listed methods and their blocks (a trailing /bK is ignored);
-# the class words are one table (mrbbc_clsw)
+# the class words are one table (mrbbc_clsw), which the two CLASS instructions store and each guard reads
 printf 'class H\n  def name = "h"\nend\nclass U\n  def self.s(l) = l.each { |x| x.name }\n  def a(l) = l.each { |x| x.name }\n  def b(l) = l.each { |x| x.name }\nend\nl = [H.new, 1]\nU.new.a(l); U.new.b(l); U.s(l)\n' > "$work/guards_in.rb"
 printf '# hot\nU#a/b0\nU.s\n' > "$work/guards_in.txt"
-guards() { "$work/lower" --value="$VALUE" --pointer="$POINTER" "$@" "$work/guards_in.rite" 2> /dev/null | grep -c '&"mrbbc_obj_cls_word"'; }
+guards() { "$work/lower" --value="$VALUE" --pointer="$POINTER" "$@" "$work/guards_in.rite" 2> /dev/null | grep -c '(offset @"mrbbc_clsw"'; }
 if "$MRBC" -o "$work/guards_in.rite" "$work/guards_in.rb" > /dev/null 2>&1; then
   all=$(guards) some=$(guards "--recv-guards-in=$work/guards_in.txt") none=$(guards --no-recv-guards)
-  if [ "$all $some $none" != "3 2 0" ] ||
+  if [ "$all $some $none" != "5 4 2" ] ||
     "$work/lower" --value="$VALUE" --pointer="$POINTER" "$work/guards_in.rite" 2> /dev/null | grep -q '"mrbbc_clsw[0-9]'; then
-    echo "FAIL recv guards in: guarded sites [$all $some $none], expected 3 2 0 from one table of class words"
+    echo "FAIL recv guards in: guarded sites [$all $some $none], expected 5 4 2 uses of one table of class words"
     fail=1
   fi
 else
@@ -670,6 +670,44 @@ else
   fail=1
 fi
 
+# The size-bound form (--no-ic --sym-ids --no-rt-direct --no-enter-inline): one call enters and binds a block, one takes a
+# pending return and leaves, an accessor is one call, and a Symbol goes with the [] or == it is loaded for. --int-inline-in keeps
+# the inline integer path in the methods it names (hot) and out of the others (cold). (The last two at value 4: the wider
+# layouts index an Array in place.)
+printf '%s\n' 'class C' '  attr_accessor :a' '  def hot(x, y) = x + y' '  def cold(x, y) = x + y' \
+  '  def find(h) = h.each { |k, v| return v if k == :b }' '  def get(h) = h.dup[:b]' 'end' \
+  'c = C.new' 'c.a = 1' '[c.a, c.hot(1, 2), c.cold(1, 2), c.find({ a: 1, b: 2 }), c.get({ b: 3 })]' > "$work/small.rb"
+printf 'C#hot\n' > "$work/small.hot"
+if "$MRBC" -o "$work/small.rite" "$work/small.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --no-rt-direct --no-enter-inline --shared-dispatch \
+    --no-inline-calls --no-flt-inline --int-inline-in="$work/small.hot" "$work/small.rite" > "$work/small.ir" &&
+  awk -v value="$VALUE" '
+       /^\(function "mrb_m/ { fn = $2; op[fn] = 0 }
+       /^\(function "mrb_b/ { fn = "" }
+       /mrbbc_block_enter_bind4/ { enter++ } /mrbbc_gc_leave_take/ { leave++ } /mrbbc_attr_get_i/ { get++ } /mrbbc_attr_set_i/ { set++ }
+       /mrbbc_getidx_sym_i/ { idx++ } /mrbbc_eq_sym_i/ { eq++ }
+       fn != "" && /\(wadd / { inline[fn]++ }
+       END { n = 0; for (f in inline) n++
+             exit !(enter && leave && get && set && eq && (value != 4 || (idx && n == 1))) }' "$work/small.ir"; then
+  :
+else
+  echo "FAIL small methods: expected the one-call entry, exit, accessors and Symbol operands, and inline integers in C#hot only"
+  fail=1
+fi
+
+# A method keeps its block in its frame only where something reads it from there: f copies nothing of %2, g's nested yield needs it.
+printf 'def f(x) = x\ndef g(x) = [x].map { |i| yield(i) }\n[f(1), g(2) { |v| v }]\n' > "$work/blkcopy.rb"
+if "$MRBC" -o "$work/blkcopy.rite" "$work/blkcopy.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" $RC_COUNTS "$work/blkcopy.rite" > "$work/blkcopy.ir" &&
+  awk -v rc="$RC_COUNTS" '/^\(function / { fn = $2; if (fn ~ /^"mrb_m[0-9]+"$/) reads[fn] = 0; next }
+       fn ~ /^"mrb_m[0-9]+"$/ && /%2[ )]/ { reads[fn]++ }
+       END { for (f in reads) { n++; if (reads[f]) r++ } exit !(rc != "" || (n == 2 && r == 1)) }' "$work/blkcopy.ir"; then
+  :
+else
+  echo "FAIL block copy: expected only the method whose nested block yields to keep its block"
+  fail=1
+fi
+
 # A method's function takes the count and the keyword flag in one word (argc << 2 | kw): its fourth and last parameter, and
 # a direct call passes the two as one constant.
 printf 'class C\n  def f(a, b = 2) = a + b\n  def g = f(1) + f(1, 3)\nend\nC.new.g\n' > "$work/argckw.rb"
@@ -699,6 +737,9 @@ else
   echo "FAIL direct flag: expected the methods to return the unwind flag and the direct call to test it"
   fail=1
 fi
+
+# the lowerer's list of the names the runtime looks up
+ruby "$root/scripts/mrbbc-runtime-names.rb" --check || fail=1
 
 # --sym-ids: a def table's rows name their methods by symbol-table index (the info's two more bytes), with no table of
 # name addresses (mrbbc_defn): the static run (DEF_ROM) has no names table.
@@ -848,6 +889,20 @@ for form in aryinc_own aryinc_mod aryinc_top aryinc_single aryinc_alias aryinc_d
   fi
 done
 
+# ARY_INCLUDE further away: the argument is an instance variable, a constant, a literal, a sum of Strings, or a call with a block.
+# Not one worked out across a jump.
+printf 'K = 1\nclass P\n  def initialize = @v = 1\n  def iv(a) = [a, 2].include?(@v)\nend\ndef k(a) = [a, 2].include?(K)\ndef l(a) = [a, 2].include?("x")\ndef s(x) = %%w[a bb].include?("b" + x)\ndef b(a, x) = [a, 2].include?(x.find { |y| y })\ndef j(a, x) = [a, 2].include?(x ? 1 : a)\nP.new.iv(1) && k(1) && l(1) && s("b") && b(1, [1]) && j(1, 1)\n' > "$work/aryincfar.rb"
+{ printf 'class Array\n  def include?(x) = true\nend\n'; cat "$work/aryincfar.rb"; } > "$work/aryincfar_own.rb"
+for form in "aryincfar:4 1" "aryincfar_own:0 0" "aryincfar --module=100,100:0 0"; do
+  # shellcheck disable=SC2086
+  if ! aryinc_ir ${form%%:*} > "$work/aryinc.ir" ||
+    got="$(grep -c '&"mrbbc_vals_include" ' "$work/aryinc.ir") $(grep -c '&"mrbbc_strs_include" ' "$work/aryinc.ir")" &&
+    [ "$got" != "${form#*:}" ]; then
+    echo "FAIL array include: ${form%%:*} has $got further away, expected ${form#*:}"
+    fail=1
+  fi
+done
+
 # ARY_OPERAND: a literal array that is only the right operand of == or !=, the index of a [], or the argument of key? or
 # include? is tried where its items are (mrbbc_vals_eq, mrbbc_strs_eq, mrbbc_vals_key_aref, mrbbc_vals_key_p) and is made only
 # after a try that does not answer: each literal has one try. A program that gives a core class the name (a def, define_method,
@@ -924,6 +979,115 @@ for form in "rngix:2" "rngix_other:2" "rngix_def:0" "rngix_alias:0" "rngix --mod
     fail=1
   fi
 done
+
+# PIECE: a literal or an Integer#chr that is only appended or added is tried without its String. A def or alias of the operator
+# (or of chr) in a core class and --module keep the String; the literal of an interpolation calls no method, so nothing does.
+printf 'def l(o) = o << "lit"\ndef c(o, i) = o << i.chr\ndef a(o) = o + "lit"\ndef s(x) = "a#{x}lit"\nl("".dup) + c("".dup, 65) + a("q") + s(1)\n' > "$work/piece.rb"
+{ printf 'class Bag\n  def <<(o) = o\n  def +(o) = o\n  def chr = 1\nend\n'; cat "$work/piece.rb"; } > "$work/piece_other.rb"
+{ printf 'class String\n  def <<(o) = o\nend\n'; cat "$work/piece.rb"; } > "$work/piece_app.rb"
+{ printf 'class Integer\n  alias chr to_s\nend\n'; cat "$work/piece.rb"; } > "$work/piece_chr.rb"
+{ printf 'class String\n  define_method(:+) { |o| o }\nend\n'; cat "$work/piece.rb"; } > "$work/piece_add.rb"
+for form in "piece:1 1 1 1" "piece_other:1 1 1 1" "piece_app:0 0 1 1" "piece_chr:1 0 1 1" "piece_add:1 1 0 1" "piece --module=100,100:0 0 0 1"; do
+  # shellcheck disable=SC2086
+  aryinc_ir ${form%%:*} > "$work/piece.ir" || fail=1
+  got=
+  for f in append_lit append_chr add_lit strcat_lit; do got="$got $(grep -c "&\"mrbbc_$f\" " "$work/piece.ir")"; done
+  if [ "$got" != " ${form#*:}" ]; then
+    echo "FAIL piece: ${form%%:*} has$got, expected ${form#*:}"
+    fail=1
+  fi
+done
+
+# OWN_SUM: the sums of a literal append to it. Not the first sum of another value, not across a jump, and not when a core class
+# may have a + of the program's, nor with --module.
+printf 'def par(x) = "(" + x + ")"\ndef three(x) = "#{x}:" + x + "," + x\ndef first(x, y) = x + y + x\ndef jump(x) = "[" + (x ? x : "n") + "]"\npar("a") + three("b") + first("c", "d") + jump("e")\n' > "$work/own_sum.rb"
+{ printf 'class Bag\n  def +(o) = o\nend\n'; cat "$work/own_sum.rb"; } > "$work/own_sum_other.rb"
+{ printf 'class String\n  alias plus +\n  def +(o) = plus(o)\nend\n'; cat "$work/own_sum.rb"; } > "$work/own_sum_own.rb"
+for form in "own_sum:3 2 1" "own_sum_other:3 2 1" "own_sum_own:0 0 0" "own_sum --module=100,100:0 0 0"; do
+  # shellcheck disable=SC2086
+  aryinc_ir ${form%%:*} > "$work/own_sum.ir" || fail=1
+  got=
+  for f in append_own append_lit add_lit; do got="$got $(grep -c "&\"mrbbc_$f\" " "$work/own_sum.ir")"; done
+  if [ "$got" != " ${form#*:}" ]; then
+    echo "FAIL own_sum: ${form%%:*} has$got, expected ${form#*:}"
+    fail=1
+  fi
+done
+
+# OWN_SUM of arrays: the sums of a literal array append to it (mrbbc_append_own, and mrbbc_vals_concat for a literal on the
+# right). Not the first sum of another value (mrbbc_vals_add), not across a jump, not one that was stored first, and not when a
+# core class may have a + of the program's, nor with --module.
+printf 'def both(a, x, b) = [a] + x + [b]\ndef blk(x) = [0] + x.map { |y| y }\ndef first(x) = x + [1] + x\ndef jump(x) = [0] + (x ? x : [1])\ndef kept(x)\n  s = [0]\n  s + x\nend\nboth(1, [2], 3) + blk([1]) + first([1]) + jump([2]) + kept([3])\n' > "$work/own_ary.rb"
+{ printf 'class Bag\n  def +(o) = o\nend\n'; cat "$work/own_ary.rb"; } > "$work/own_ary_other.rb"
+{ printf 'class Array\n  alias plus +\n  def +(o) = plus(o)\nend\n'; cat "$work/own_ary.rb"; } > "$work/own_ary_own.rb"
+for form in "own_ary:2 1 1" "own_ary_other:2 1 1" "own_ary_own:0 0 0" "own_ary --module=100,100:0 0 0"; do
+  # shellcheck disable=SC2086
+  aryinc_ir ${form%%:*} > "$work/own_ary.ir" || fail=1
+  got=
+  for f in append_own vals_concat vals_add; do got="$got $(grep -c "&\"mrbbc_$f\" " "$work/own_ary.ir")"; done
+  if [ "$got" != " ${form#*:}" ]; then
+    echo "FAIL own_sum of arrays: ${form%%:*} has$got, expected ${form#*:}"
+    fail=1
+  fi
+done
+
+# ISA_INLINE (class_test): x.is_a?(C) and C === x are in place for a core class, reopened or not, and for a class that stands apart
+# from the core ones, a Struct.new's and one read as A::B included. They stay the runtime's for a subclass of a core class, a name
+# also assigned, a superclass that is another expression, a Struct.new whose block breaks or that is one of two choices, a Struct
+# of the program's own, a program that sets constants by name, --module and --no-isa-inline (isa_program_class.rb and class_test*.rb
+# run such programs).
+if [ "$VALUE" = "$POINTER" ] && [ "$VALUE" != 16 ]; then
+  isa_prog() { printf '%s\ndef t(x) = x.is_a?(Node)\nt(1)\n' "$2" > "$work/$1.rb"; }
+  isa_prog isacls 'class Node; end'
+  isa_prog isacls_err 'class Base < StandardError; end
+class Node < Base; end'
+  isa_prog isacls_sub 'class Base < String; end
+class Node < Base; end'
+  isa_prog isacls_assigned 'Node = String'
+  isa_prog isacls_expr 'class Node < Class.new(String); end'
+  isa_prog isacls_struct 'Node = Struct.new(:a, :b)'
+  isa_prog isacls_ssup 'class Node < Struct.new(:a, :b); end'
+  isa_prog isacls_sbreak 'Node = Struct.new(:a) { break String }'
+  isa_prog isacls_schoice 'Node = $x ? String : Struct.new(:a)'
+  isa_prog isacls_sown 'class Struct; end
+module M
+  class Struct
+    def self.new(*a) = String
+  end
+  Node = Struct.new(:a)
+  def self.t(x) = x.is_a?(Node)
+end
+class Node < String; end
+M.t(1)'
+  isa_prog isacls_cset 'class Node; end
+Object.const_set(:Other, 1)'
+  printf 'module M\n  class Node; end\nend\ndef t(x) = x.is_a?(M::Node)\nt(1)\n' > "$work/isacls_path.rb"
+  printf 'class Node; end\ndef t(x)\n  case x\n  when Node then 1\n  end\nend\nt(1)\n' > "$work/isacls_when.rb"
+  printf 'class Node < String; end\ndef t(x)\n  case x\n  when Node then 1\n  end\nend\nt(1)\n' > "$work/isacls_whensub.rb"
+  printf 'class Integer\n  def two = 2\nend\ndef t(x) = x.is_a?(Integer)\nt(1)\n' > "$work/isacls_core.rb"
+  for form in "isacls:1" "isacls_err:1" "isacls_sub:0" "isacls_assigned:0" "isacls_expr:0" "isacls_cset:0" "isacls_core:1" \
+    "isacls_struct:1" "isacls_ssup:1" "isacls_sbreak:0" "isacls_schoice:0" "isacls_sown:0" "isacls_path:1" \
+    "isacls --module=100,100:0" "isacls --no-isa-inline:0"; do
+    # the inline test jumps to a label after the runtime's call and its unwind check
+    # shellcheck disable=SC2086
+    aryinc_ir ${form%%:*} > "$work/isacls.ir" || fail=1
+    got=$(awk '/&"mrbbc_reflect(_u)?"/ { at = NR } /\(label "ok/ && at && NR - at <= 3 { n++ } END { print n + 0 }' "$work/isacls.ir")
+    if [ "$got" != "${form#*:}" ] || ! grep -q '&"mrbbc_reflect' "$work/isacls.ir"; then
+      echo "FAIL program class test: ${form%%:*} has $got in place, expected ${form#*:}"
+      fail=1
+    fi
+  done
+  # a `when Node` in place tests the kind byte of a program object (5), which nothing else in these programs does
+  for form in "isacls_when:1" "isacls_whensub:0" "isacls_when --module=100,100:0" "isacls_when --no-isa-inline:0"; do
+    # shellcheck disable=SC2086
+    aryinc_ir ${form%%:*} > "$work/isacls.ir" || fail=1
+    got=$(grep -c 'bool (eq unsigned_char .*(const unsigned_char 5)' "$work/isacls.ir")
+    if [ "$got" != "${form#*:}" ] || ! grep -q '&"mrbbc_regex_send' "$work/isacls.ir"; then
+      echo "FAIL program class case: ${form%%:*} has $got in place, expected ${form#*:}"
+      fail=1
+    fi
+  done
+fi
 
 # --prune-uncalled leaves out the functions of the pruned bodies and their blocks (prune_uncalled: the 8 bodies and the
 # blocks of unused_helper and top_dead); --prune-uncalled=strict prunes nothing where a send's name is computed.

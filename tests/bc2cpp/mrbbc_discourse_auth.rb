@@ -177,7 +177,7 @@ Dir.mktmpdir('mrbbc-discourse-auth') do |dir|
       end
     end
   end
-  %w[array_filter array_filter_map array_flat_map array_auth_queries].each do |name|
+  %w[array_filter array_filter_map array_flat_map array_auth_queries array_max_arity].each do |name|
     source = File.join(root, "tests/mrbbc/lower/#{name}.rb")
     lines = File.readlines(source)
     printable = File.join(dir, "#{name}.rb")
@@ -194,7 +194,7 @@ Dir.mktmpdir('mrbbc-discourse-auth') do |dir|
     end
   end
   %w[8 4 16].each do |value|
-    %w[array_filter_arity array_filter_map_arity array_flat_map_arity array_max_arity].each do |name|
+    %w[array_filter_arity array_filter_map_arity array_flat_map_arity].each do |name|
       env = { 'OUT_DIR' => dir, 'OUT_SYMBOL' => 'refused', 'BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir }
       out, err, status = Open3.capture3(env, RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
                                       "--mrbbc-value=#{value}", File.join(root, "tests/mrbbc/lower/err/#{name}.rb"))
@@ -203,8 +203,7 @@ Dir.mktmpdir('mrbbc-discourse-auth') do |dir|
     end
     { 'array_filter_block' => 'TypeError', 'array_filter_map_block' => 'TypeError',
       'array_flat_map_block' => 'TypeError', 'array_max_receiver' => 'NoMethodError',
-      'array_index_receiver' => 'NoMethodError', 'array_index_arity' => 'ArgumentError',
-      'array_flat_map_coercion' => 'NotImplementedError', 'array_max_comparison' => 'NotImplementedError' }.each do |name, error|
+      'array_index_receiver' => 'NoMethodError', 'array_index_arity' => 'ArgumentError' }.each do |name, error|
       exe = ScriptWorldMrbbcBuild.build(sources: [File.join(root, "tests/mrbbc/lower/rterr/#{name}.rb")], output: File.join(dir, "#{name}-#{value}"), value: value)
       out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => '1' }, exe)
       raise "#{name} did not fail: #{out} #{err}" unless status.exitstatus == 1 && out.empty? && err.include?("(#{error})")

@@ -227,6 +227,10 @@ end
 # the callees grow with each round). 0 turns a cap off.
 $inline_max_callee = 150
 $inline_max_growth = 2.0
+# --max-plain-growth=F (0: none): past F times its size on entry the module takes in only the callees that are written to be
+# inlined, a C++ inline function or an instance of a template ((weak) without the attribute), besides the tiny ones. The functions
+# of C are the rest: their copies made SQLite's code a third larger than gcc's and no faster (docs/notes/pathb-ir-passes.md).
+$inline_max_plain_growth = 0.0
 # --max-caller=N: a caller grows by inlining up to N nodes (its own size plus what it takes in); 0: no limit
 $inline_max_caller = 0
 # --big-caller=N: a caller over N nodes (its own size plus what it has taken in) takes only tiny callees (--max-tiny) and
@@ -943,7 +947,7 @@ def expand_call(s, fns, st)
   # Past the module's growth budget only a tiny callee is inlined (an accessor or wrapper: its call costs about what its body does),
   # and on a device one that takes the address of a local (LOCAL_ARG_CALLEE_FACTOR): a unit of many kernel instances, mmvq's
   # 455, uses the budget up before the last ones are reached.
-  if !$inline_policy && st[:over] && $inline_tiny > 0 && fn_cost(fn) > $inline_tiny && !always_inline?(fn) && !$inline_once[cname] && !fn_asm_needs_constant?(fn) && !local_arg && !slot_arg_call?(call, fn, st)
+  if !$inline_policy && (st[:over] == :plain ? !inline_linkage?(fn) : st[:over]) && $inline_tiny > 0 && fn_cost(fn) > $inline_tiny && !always_inline?(fn) && !$inline_once[cname] && !fn_asm_needs_constant?(fn) && !local_arg && !slot_arg_call?(call, fn, st)
     inline_note(fn, cname, call, st, false)
     st[:refused]["module over --max-growth"] = (st[:refused]["module over --max-growth"] || 0) + 1
     return nil
@@ -987,7 +991,8 @@ def expand_call(s, fns, st)
   params.each_with_index do |p, i|
     # A class result EDG lowered into the first parameter (AArch64, marked (hidden-result)): its call passes (hidden-dest ...) and
     # goes through a thunk that takes the object in x8 (scripts/pathb-ssa-qbe.rb). Not inlined: the binding below does not know it.
-    return nil if p.drop(4).any? { |x| head(x) == "hidden-result" }
+    # Nor one that takes GCC's static chain in a register of its own (be/nfcxx_nested_ir.h): only a trampoline calls it.
+    return nil if p.drop(4).any? { |x| head(x) == "hidden-result" || head(x) == "static-chain" }
     if head(p) == "sret"
       # the result object of a struct-returning callee: the call passes (sret TYPE ADDR), and the callee's stores go to ADDR
       # (the caller copies the result from there after the call, as before the inline)
@@ -1339,6 +1344,11 @@ def inline_store_facts(forms, r, ref_cache, calls, ids)
   h[:agg] = r[7] if r[7]
 end
 
+# A C++ inline function or an instance of a template: (weak), which with an operand is the attribute (--max-plain-growth)
+def inline_linkage?(fn)
+  fn.any? { |x| head(x) == "weak" && x.length == 1 }
+end
+
 # Whether a visit of a caller by inline_pass would inline nothing again, as its last visit (memo: [form, cap, over, deps, copy
 # counter advance, refusal counts]). What expand_call decides for a call depends on the caller's form, the round's tier cap,
 # whether the module is over its growth budget, and for each callee the callee's form and whether it is called once: when none
@@ -1434,8 +1444,9 @@ def inline_pass(forms, max_depth, report)
       unit = phased ? inline_unit(unq(f[1])) : nil
       over = budget && total > budget
       over = unit_total[unit] > unit_budget[unit] if unit_total
+      over = :plain if !over && $inline_max_plain_growth > 0 && total > $inline_total0 * $inline_max_plain_growth
       over = false if $inline_policy   # the policy's hard limit (--policy-max-growth) replaces the budget
-      if over && $inline_tiny <= 0
+      if over == true && $inline_tiny <= 0
         refused["module over --max-growth"] = (refused["module over --max-growth"] || 0) + 1
         next
       end
@@ -4179,6 +4190,8 @@ def main(argv)
       $device_module = true
     elsif a.start_with?("--max-growth=")
       $inline_max_growth = a[13..-1].to_f
+    elsif a.start_with?("--max-plain-growth=")
+      $inline_max_plain_growth = a[19..-1].to_f
     elsif a.start_with?("--inline-policy=")
       v = a[16..-1]
       $inline_policy = v == "always" ? :always : (v == "never" ? :never : policy_load(v))

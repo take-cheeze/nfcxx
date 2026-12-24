@@ -32,7 +32,7 @@ module NfcxxBody
                cache_dir cache_log_file keep_intermediates time_log instantiate promote_slots unroll struct_slots pathb_c
                ld_name obfuscate dialect dialect_asked gnu gnu_user freestanding cosmo target trace moddir asan safeptr
                sanitize shared pic rdynamic compile_only pthread preprocess xlang stdin_src depmode dfile dtarget depphony
-               ncpp nobj system_paths vec_assoc].freeze
+               ncpp nobj system_paths vec_assoc vec_pb].freeze
   ARRAYS = %w[files cflags cfiles cu_inputs cpp2_inputs srcs ppflags pie_opts preinc sysdirs isa diag_opts asanopts].freeze
 
   # a refusal or a route's exit: the status the driver ends with, its message (on standard error) first
@@ -360,6 +360,7 @@ module NfcxxBody
       @a["cflags"] = isa_defs + a("cflags")
     end
     @v["vec_assoc"] = ls.vec_assoc.to_s
+    @v["vec_pb"] = ls.vec_pb.to_s
     @state_values = {}
     @v["dialect"] = flag?("dialect_asked") ? v("dialect") : host_dialect
     @v["std"] = "--c++23" if v("std").empty?
@@ -415,8 +416,12 @@ module NfcxxBody
     if status.to_i != 0
       fail!(text, status.to_i)
     end
+    frame_opts = a("asanopts").dup
     apply(text)
     @a["asan_c"] = @state_values.fetch("asan_c", []) if @state_values.key?("asan_c")
+    # without ASan the gcc backend's C compiles take the options of PathbOptions::FRAMES too (the fast walk of lib/backtrace
+    # needs the frame pointers; Path B has them without an option)
+    @a["asan_c"] = frame_opts if v("backend") == "gcc" && @state_values.key?("asanopts") && @a["asan_c"].to_a.empty?
     @a["asanopts"] = @state_values.fetch("asanopts", []) if @state_values.key?("asanopts")
   end
 
@@ -693,7 +698,9 @@ module NfcxxBody
     # the front end is started by the shell in the base directory: a missing binary is its error, status 127
     raise Exit.new(127, "No such file or directory - #{cpfe}\n") unless File.executable?(cpfe)
     tmp = temp_dir("tmp")
-    posix = `uname -s`.chomp == "Darwin" ? %w[-D_DARWIN_C_SOURCE -U__BLOCKS__] : %w[-D_POSIX_SOURCE]
+    darwin = `uname -s`.chomp == "Darwin"
+    posix = darwin ? %w[-D_DARWIN_C_SOURCE -U__BLOCKS__] : %w[-D_POSIX_SOURCE]
+    posix += PathbOptions.strict_ansi(v("std"), darwin)
     eh_tls = File.file?(File.join(edg_base, "eh-tls")) ? ["--nfcxx_eh_thread_local"] : []
     opts = {
       "edg" => edg, "base" => base, "root" => ROOT, "freestanding" => v("freestanding"), "std" => v("std"),
@@ -788,7 +795,7 @@ module NfcxxBody
       o = File.join(ctmp, "#{n}.o")
       t = trace_start
       if v("backend") == "pathb"
-        prc = pathb_cc(pb_flags + ["-std=c11", *a("cflags"), c, "-o", o])
+        prc = pathb_cc(pb_flags + ["-std=gnu17", *a("cflags"), c, "-o", o])
         if prc != 0
           fail_fallback(c, prc)
         end
@@ -842,8 +849,13 @@ module NfcxxBody
   def pb_flags
     flags = a("pb_flags").dup
     flags.unshift("--ir-opt=#{v("ir_opt")}") if flag?("ir_opt_set")
-    flags.concat(PathbOptions.flags(a("files") + openmp_options) - flags)
+    flags.concat(PathbOptions.flags(a("files") + openmp_options + frame_options) - flags)
     flags
+  end
+
+  # the argument loop keeps these with the C compile's options (asanopts)
+  def frame_options
+    @argv.select { |x| PathbOptions::FRAMES.include?(x) }
   end
 
   # -fopenmp as it was given: the argument loop made it -lgomp
@@ -958,7 +970,7 @@ module NfcxxBody
       b = File.basename(f)
       dst = b.sub(/\.[^.]*\z/, ".o")
       dst = v("out") if v("outset") == "1"
-      prc = pathb_cc(pb_flags + ["-std=c++#{v("std").delete_prefix("--c++")}", *a("cflags"), *pb_pre, *a("cuda_opts"), *a("modopts"), f, "-o", dst])
+      prc = pathb_cc(pb_flags + ["-std=#{v("std").delete_prefix("--")}", *a("cflags"), *pb_pre, *a("cuda_opts"), *a("modopts"), f, "-o", dst])
       fail_fallback(f, prc) unless prc == 0
     end
     cache_store(v("out")) if @cache_entry && a("srcs").size == 1
@@ -997,7 +1009,7 @@ module NfcxxBody
         pobjs << o
       end
     end
-    common_pb = pb_flags + ["-std=c++#{v("std").delete_prefix("--c++")}", *a("cflags"), *pb_pre, *a("cuda_opts")]
+    common_pb = pb_flags + ["-std=#{v("std").delete_prefix("--")}", *a("cflags"), *pb_pre, *a("cuda_opts")]
     # -flto with sources on the link's command line: their objects are this command's own temporaries, so they are slim
     # (docs/notes/pathb-lto.md, "Slim objects": the front end's time only) unless the command or the environment chose.
     # A unit whose code the back end refuses is then found at the link, which falls back as a refused compile does
@@ -1129,7 +1141,7 @@ module NfcxxBody
     @a["userinc"] = []
     @a["modopts"] = a("modopts")
     @a["diag_opts"] = a("diag_opts")
-    @a["inst_opts"] = a("inst_opts")
+    @a["inst_opts"] = PathbOptions.strict_ansi(v("std"), `uname -s`.chomp == "Darwin") + a("inst_opts")
     link_args
     eccp_out = v("out")
     eccp_plan_run(eccp_bin, eccp_out, eccp_dir, moves)

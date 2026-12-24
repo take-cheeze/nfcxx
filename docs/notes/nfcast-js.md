@@ -191,6 +191,21 @@ general path behind it (`tests/nfcast-js/cases/fast_paths.js` runs the programs 
   `GLOBAL_CACHE`: the same for a global. The position is used only when the key there is still the name and the property a
   data property (writable, for a store): a deleted, moved or redefined property is simply not found there. A store to an
   array's hole or just past its end is made in place while no prototype has an indexed property (`PLAIN_PROTOS`).
+- `SHAPE`: objects and arrays carry a number for the list of their keys; adding a key leads to the same next number for all
+  of them. It is 0 (nothing known) for functions, after a key is deleted, and past 128 properties. The numbers never
+  describe attributes or values, which are read from the property each time. A literal's property whose step is known is
+  added without a look for a key of that name.
+- `LOOK_CACHE`: where a name is for a receiver's shape and prototype: in the receiver, in an object of its prototype chain,
+  or nowhere. Its entries, like those of the shapes' table, have four places each, and the table is doubled (512 to 8,192)
+  when a program uses more than fits: which entries fall together depends on where objects are in memory, and with one
+  place each a program took up to twice as long in some runs. A receiver without a shape has its own keys looked at first.
+  Every object an entry looked through is marked (`in_chain`); adding or removing a key of a marked object, setting its prototype (`set_proto_of`: use it
+  for any object that is not new) and a collection empty the cache. A store that finds the name nowhere, or as a writable
+  data property of a prototype, adds the property without asking the chain again. Objects of more than 8 properties are
+  searched by `PropIndex`, an open-addressed table. An instruction remembers which entry it used last (`look(Ins*, ...)`), and a
+  getter or setter up the chain is found the same way (`look_above`).
+- `JSON`: runs of plain characters are copied at once, keys are looked up in the text itself, integers of up to 15 digits are
+  read and written without a string, and an object like the last one is filled by its shape (`add_known`).
 - `elem_to` / `elem_from`: `a[i]` and `a[i] = v` for an element that is there, of an array or a typed array of numbers. In
   the prelude `a.initElem(k, v)` defines an element, so that `map` asks no setter up the chain.
 - `THREADED`: with GCC and Clang the hot instructions jump straight to the next one's code. `PLAIN_CALL`: a call of a
@@ -203,9 +218,14 @@ general path behind it (`tests/nfcast-js/cases/fast_paths.js` runs the programs 
   (`\d+`, `[^>]*`, `.*?`) is one instruction that scans ahead and gives characters back by position, not at all when what
   follows can never match one of them.
 
-- `LOCAL_SP`: the hot instructions keep the stack pointer in a register. `POOL`: collected objects of a size are reused
-  from a free list. `Compiler::fuse` also makes one instruction of `a[i]` on two locals, of the prelude's `i in a` tests
-  and of an assignment to a property whose value is not used.
+- `CELLS`: a freed block of up to 512 bytes (256 on a 32-bit target) goes on a list for its size and is given out again:
+  objects, blocks of properties, array elements, upvalues. A collection first returns to the C library what the lists still
+  hold, which is what the program did not need since the last one. The lists belong to the thread, not to the State; build
+  with an empty `NFCAST_JS_THREAD_LOCAL` for a target that has no `thread_local`. Under AddressSanitizer every block is
+  allocated by itself. A plain object's first properties are in the object's own block, with room for what its literal has
+  (the operand of `OP_NEW_OBJECT`) or for what the last object of the same constructor ended with.
+- `LOCAL_SP`: the hot instructions keep the stack pointer in a register. `Compiler::fuse` also makes one instruction of
+  `a[i]` on two locals, of the prelude's `i in a` tests and of an assignment to a property whose value is not used.
 - `SORT_PLAIN`: `sort` with no comparator over strings and numbers, or with `(a, b) => a - b` over numbers, is one
   native stable sort: no program can tell.
 - The lexer's tokens refer to the source, and syntax nodes are allocated in chunks: a 435 KB script loads in 20 ms.
@@ -215,7 +235,7 @@ takes about 0.63 of the time of the quickjs-ng that rpg-maker-clone pins, as a g
 `eval`, a sixth on Map and Set, 0.5 to 0.8 on calls, methods, properties, allocation, typed arrays, JSON and regular
 expressions, level on loops, float math, array methods and strings, 1.1 on closures and generators.
 Start-up (compiling the built-ins written in JavaScript) costs about 15 ms.
-Not there: inline caches keyed on an object's shape (objects have no shapes), and a collection inside a nested run.
+Not there: a collection inside a nested run.
 
 `tests/nfcast-js/bench/run.sh` times three programs, each in one style of JavaScript, against Node.js and any other
 engine named (`NFCAST_JS_BENCH_ENGINES="quickjs-ng=/path/to/qjs"`); every engine must print the same lines. The styles
@@ -250,9 +270,16 @@ it makes its first State. `--prelude` lowers the built-ins written in JavaScript
   about the rest of the program, so there is no assumption for a dynamic feature to break.
 - **The shape of the lowered code.** One C++ function per `FuncProto` runs a frame until control leaves it: a call of a
   JavaScript function (`A_RELOAD`), a return, a throw, or an instruction for the evaluator (`A_INTERP`). The frame, the
-  value stack and the handlers are the evaluator's, so JavaScript calls still do not recurse on the C stack. `OP_AOT` is
+  value stack and the handlers are the evaluator's. `OP_AOT` is
   written over the instructions the code can be entered at: the start, loop heads, after a call and after what is left to
   the evaluator. A function without lowered code pays nothing.
+- **Calls.** A lowered function that calls a lowered function runs it as a C++ call (`aot_call`), after writing what it still
+  needs to the frame. The callee's frame is a frame like any other, so whatever ends the nest early (an instruction for the
+  evaluator, a throw, a call of something not lowered) only returns up through the C++ calls, and the evaluator goes on
+  from the top frame. The C stack stays bounded: at most 64 calls nest and not past a quarter of `max_c_stack`; then the
+  evaluator makes the call. Once there is a second realm it makes every call that enters a function, for it enters the
+  function's realm; lowered code then only calls the natives of its own. Since a callee without lowered code ends the nest, small functions are lowered too; left out are
+  scripts without a loop and functions that are mostly left to the evaluator (`--all` takes them).
 - **Bails.** An instruction there is no code for, and an operand that is not what the fast code wants, leaves the frame as
   the evaluator would have it at that instruction and nothing done; the evaluator runs it and comes back at the next entry.
   No slow path called from lowered code runs JavaScript (an accessor, a proxy's trap, an object's `valueOf` are bails), so
@@ -265,19 +292,35 @@ it makes its first State. `--prelude` lowers the built-ins written in JavaScript
 - **Left to the evaluator**: generators and async functions, functions with a direct `eval` (whole); `for-in`,
   `in`, `instanceof`, `super`, private names, spread, class definitions, `throw` (the instruction).
 
-User time of the bench programs, the least and the median of 15 runs on a shared machine (x86-64, `-O2`; no WebAssembly or
-PSP build has been measured):
+User time of the bench programs, the least (and the median) of 9 to 15 runs on a shared machine, x86-64, `-O2`
+(`int_kernel.js`: 3). The times are noisy, up to a fifth either way, and more for `methods`, whose time depends on where its
+objects are in memory. `methods` is a program written for this table, 172 methods over four classes of constructor
+functions that inherit from each other, as RPG Maker's do:
 
 | Program | Evaluator | Lowered | |
 | --- | --- | --- | --- |
-| `int_kernel.js` | 1.48 s (1.72) | 0.09 s (0.15) | 17 times faster |
-| `class_tables.js` | 0.38 s (0.42) | 0.22 s (0.32) | 1.8 times |
-| `objects.js` | 0.60 s (0.78) | 0.42 s (0.62) | 1.4 times by the least, 1.2 by the median |
+| `int_kernel.js` | 2.86 s (2.88) | 0.19 s (0.20) | 15 times faster |
+| `class_tables.js` | 0.65 s (0.76) | 0.23 s (0.29) | 2.8 times |
+| `objects.js` | 1.90 s (2.17) | 1.54 s (1.65) | 1.2 times |
+| `methods` | 0.50 s (0.58) | 0.31 s (0.36) | 1.6 times |
 
-What `objects.js` does (calls, allocation, adding properties) is the engine's work and is not lowered. The code is large:
-1.9 MB of text for the 214 functions chosen of the bench programs and the built-ins, twice the engine; 1.6 MB with `-Os`,
-which is about 15% slower on the first two. So a PSP build should lower the files that need it, not everything. Functions
-without a loop that are mostly calls gain nothing and are left out (`--all` takes them too).
+The same in WebAssembly (Emscripten 6.0.13, `-O2`, run by Node.js 22; 5 runs, `int_kernel.js`: 3; with the start):
+
+| Program | Evaluator | Lowered | |
+| --- | --- | --- | --- |
+| an empty program | 0.29 s (0.31) | 0.51 s (0.56) | the lowered code is compiled when it is loaded |
+| `int_kernel.js` | 10.9 s (11.2) | 1.56 s (1.65) | 7 times faster |
+| `class_tables.js` | 2.16 s (2.42) | 1.26 s (1.49) | 1.7 times |
+| `objects.js` | 4.29 s (6.06) | 3.47 s (4.08) | 1.2 times |
+| `methods` | 1.51 s (1.58) | 1.75 s (1.81) | slower: the start costs more than the program gains |
+
+Lowering is for code that computes first, then for calls of small methods. What `objects.js` does most, allocating objects
+and freeing them, is the engine's work and the same for both. No PSP build has been measured. The code is large: 1.9 MB of
+text for the 380 built-ins lowered (x86-64), and lowering everything takes a WebAssembly module from 1.0 to 4.7 MB. A build
+should lower the files that need it, not everything.
+
+A program must be lowered from the very text that runs: a line put in front changes its top-level code, which then is
+interpreted (its functions are still found).
 
 `NFCAST_JS_AOT=1 tests/nfcast-js/run.sh` lowers every test program, the built-ins and the modules and requires the same
 output, also with a collection at every safe point and with three entries in four passed by at random

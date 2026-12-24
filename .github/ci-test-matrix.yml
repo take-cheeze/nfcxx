@@ -28,13 +28,14 @@
     tests/pathb-i386/realmode.sh
     tests/determinism/run.sh
     tests/float-to-int/run.sh
-- name: driver suites (tests/driver-*, tests/nfcxx-*, tests/pathb-cc, tests/pathb-omp; Path B and gcc options)
+- name: driver suites (tests/driver-*, tests/nfcxx-*, tests/pathb-cc, tests/pathb-omp, tests/pathb-nested; Path B and gcc options)
   pathb: true
   mrbbc: true   # the driver as it is installed: with its compiled helpers
   run: |
     tests/driver-suites.sh
     bash tests/pathb-cc/run.sh
     bash tests/pathb-omp/run.sh
+    bash tests/pathb-nested/run.sh
     NFCXX_BACKEND=pathb tests/cxx-driver/run.sh
 - name: "mruby scripts and lean-pathb (Lean LCNF to Path B: runtime, tier, Lean-generated fixtures)"
   # No Path B harness on purpose: with it, tests/mruby's pathb-qbe-emit oracle (tests/mruby/oracle) refuses file-scope asm
@@ -107,7 +108,7 @@
     tests/modules/run.sh
     tests/bundle/run.sh
     tests/call-abi/run.sh
-- name: nfceval, nfcffi
+- name: nfceval, nfcffi, call stack capture
   pathb: true
   ffi: true
   interp: true
@@ -120,6 +121,7 @@
     cat "$elogs/eval.log" "$elogs/ffi.log"
     rm -rf "$elogs"
     [ "$efail" = 0 ]
+    tests/backtrace/run.sh
 # tests/angelscript/run.sh fetches AngelScript from the Ubuntu archive (scripts/setup-angelscript.sh) and builds it with g++.
 - name: static reflection, AngelScript bindings (Path B and gcc)
   pathb: true

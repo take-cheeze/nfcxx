@@ -69,7 +69,7 @@ end
 Fact = Struct.new(:modsrc, :decl, :imports, :rc, :msg)
 
 # nfcxx's module check: C++ modules need C++20 or later (--c++NN is the name nfcxx gives the standard)
-OLD_STANDARDS = %w[--c++98 --c++03 --c++11 --c++14 --c++17].freeze
+OLD_STANDARDS = %w[--c++98 --c++03 --c++11 --c++14 --c++17 --gnu++98 --gnu++03 --gnu++11 --gnu++14 --gnu++17].freeze
 # options that do not change the plan's words (checked by run.sh): they reach the compile and the link, and the port does not
 # print them. -fPIC and -fPIE go to eccp's C compile options or to pathb-cc --pic; -rdynamic and -pie to the link options.
 PLAIN_FLAG = /\A(-O[0-3sg]?|-g|-Wall|-Wextra|-pthread|-D.+|-I.+|-l.+|-L.+|-Wl,.+|-fPIC|-fpic|-fPIE|-fpie|-pie|-rdynamic|-pipe|-fexceptions|-fwrapv|-fno-strict-aliasing|-W\S*|-w|-fvisibility=\S+|-fvisibility-inlines-hidden)\z/
@@ -110,7 +110,8 @@ def parse(args)
     when "--emit-c" then opt[:emit_c] = true
     when "-E" then opt[:preprocess] = true
     when "-shared" then opt[:shared] = true
-    when "-fsanitize=address", "-fno-sanitize=address", "-fno-omit-frame-pointer", "-fomit-frame-pointer" then nil
+    when "-fsanitize=address", "-fno-sanitize=address", "-fno-omit-frame-pointer", "-fomit-frame-pointer",
+         "-fno-optimize-sibling-calls", "-foptimize-sibling-calls" then nil
     when /\A--module-dir=(.*)\z/
       dir = Regexp.last_match(1)
       opt[:moddir] = dir.empty? ? nil : dir

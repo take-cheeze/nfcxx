@@ -1,4 +1,4 @@
-/* EXPECT: 0 */
+// EXPECT: 0
 /* Eleven loops inside each other: the weight QBE gives a loop, ten times the outer one's, stays in an int. */
 #define F(v) for (int v = 0; v < n; v++)
 static int hits[4], n = 1;

@@ -44,6 +44,34 @@ class Seq:
         return [(len(self.ids) + len(self.out) - 1, self.out[-1])] if room else []
 
 
+def fits(live, rows, slots):
+    """Whether the sequences `live` never hold more than `slots` slots at once, by a forecast of the coming passes of
+    `rows` rows: [prompt tokens to feed, tokens expected to generate, slots held] each. A generating sequence takes a
+    row a pass, prompts share the rows left in order, and a sequence that ends gives its slots back. Summing every
+    sequence's final need instead would leave slots unused: they do not all end at once."""
+    live, used = [list(s) for s in live], sum(s[2] for s in live)
+    while live:
+        room = rows
+        for s in live:
+            if not s[0] and room:
+                s[1] -= 1
+                s[2] += 1
+                room -= 1
+        for s in live:
+            if s[0] and room:
+                n = min(room, s[0])
+                s[0] -= n
+                s[2] += n
+                room -= n
+                s[1] -= not s[0]  # the last prompt token's logits give the first token
+        used += rows - room
+        if used > slots:
+            return False
+        used -= sum(s[2] for s in live if not s[0] and s[1] <= 0)
+        live = [s for s in live if s[0] or s[1] > 0]
+    return True
+
+
 def translate(npu, prompts, max_new, active, shared=0, keep_logits=False):
     """Greedy translations of the token-id lists `prompts`, up to `active` at a time; `shared` first tokens common to
     all of them, fed once. Returns (outputs, the logits of each output token (with `keep_logits`; a row is 107520
@@ -58,28 +86,39 @@ def translate(npu, prompts, max_new, active, shared=0, keep_logits=False):
             npu.feed_rows(rows, [])
             passes += 1
     queue = deque(range(len(prompts)))
-    live, seqs, restarts = [], {}, 0
-    # A sequence is let in when its prompt and as many generated tokens fit in the free slots besides what the live
-    # ones still expect (a translation is about as long as its input); when a pass would find too few slots, the
-    # sequence let in last starts over later (greedy decoding gives it the same tokens again).
-    expect = lambda s: max(0, len(s.ids) - s.fed) + max(0, min(max_new, len(s.ids) - shared) - len(s.out))  # noqa: E731
+    live, seqs, restarts, crowded = [], {}, 0, False
+    # A sequence is let in when the live ones leave rows empty and the slots are forecast to suffice (fits()), with
+    # translations as long as the finished ones were for their input (at first, as long as the input). When a pass
+    # finds too few slots all the same, the sequence let in last starts over (greedy decoding gives it the same tokens
+    # again), once another has ended.
+    seen_in = seen_out = 200  # tokens of finished sequences, after a prior of 200 at one token out for one in
+
+    def forecast(s):
+        out = min(max_new, (len(s.ids) - shared) * seen_out // seen_in + 1)
+        return len(s.ids) - s.fed, max(1, out - len(s.out)), len(s.slots)
+
+    def wanted():
+        """The rows the live sequences could fill in the next pass."""
+        return sum(max(1, len(s.ids) - s.fed) for s in live)
+
     if max(len(p) - shared + max_new for p in prompts) > pool - shared:
         raise ValueError("a text needs %d slots, there are %d" % (max(len(p) for p in prompts) - shared + max_new,
                                                                   pool - shared))
     while queue or live:
-        while queue and len(live) < active:
+        while queue and len(live) < active and wanted() < S and not crowded:
             s = Seq(queue[0], prompts[queue[0]], shared)
-            if live and expect(s) + sum(map(expect, live)) > len(free):
+            if live and not fits([forecast(t) for t in live + [s]], S, len(free) + sum(len(t.slots) for t in live)):
                 break
             queue.popleft()
             seqs[s.i] = s
             live.append(s)
-        while len(free) < S and len(live) > 1:
+        while len(live) > 1 and len(free) < min(S, wanted()):
             s = live.pop()
             npu.release(s.i)
             free.extend(s.slots)
             queue.appendleft(s.i)
             restarts += 1
+            crowded = True
         rows, owner = [], []  # owner: (seq, takes the logits)
         for s in sorted(live, key=lambda s: s.fed < len(s.ids)):  # generating sequences first: one row each
             for p, tok in s.next_rows(S - len(rows)):
@@ -101,6 +140,9 @@ def translate(npu, prompts, max_new, active, shared=0, keep_logits=False):
             live.remove(s)
             npu.release(s.i)
             free.extend(s.slots)
+            seen_in += len(s.ids) - shared
+            seen_out += len(s.out)
+            crowded = False
     seconds = time.perf_counter() - t0
     if shared:
         npu.release(npu.SHARED)

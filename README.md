@@ -39,8 +39,11 @@ tests/lib/run.sh          # freestanding library tests (both backends)
 tests/builtins/run.sh     # compiler builtin probes (docs/notes/builtins.md)
 ./nfcxx -shared x.cpp -o x.so # shared object; lib/eval/ evaluates C++ snippets at run time (docs/notes/eval.md)
 tests/eval/run.sh         # nfceval library and -shared (both backends; Path B also in process through qbemir, NFCEVAL_JIT=qbemir)
+tests/backtrace/run.sh    # fast call stack capture by frame pointers, lib/backtrace (docs/notes/fast-backtrace.md)
 tests/ffi/run.sh          # nfcffi (lib/ffi): C compiled at run time, called through C++ function types (docs/notes/ffi.md)
 ./nfcxx --bundle-libs x.cpp -o x # copy libstdc++, libgcc_s and the program's own .so files into x (also -shared, nfcc; docs/notes/bundle.md)
+./nfcxx nix develop       # a user-space Nix for flakes: build, run, shell, develop, flake ... without root, daemon or /nix (docs/notes/nix.md)
+tests/nix/run.sh          # nfcxx nix: language, store paths, sandboxed builds, flakes; compared with stock nix when it is there
 tests/bundle/run.sh       # nfcbundle: bundled executables and shared objects run without their libraries (both backends)
 LIBTORCH=dir tests/bundle/torch.sh # libtorch with CUDA bundled into one 2.4 GB program, plugins through --bundle-stubs (by hand)
 ./nfcc app.c -lcuda -o app   # -lcuda (or CMake's CUDA::cuda_driver) goes through libcudart: no libcuda.so.1 to link or start (docs/notes/cuda-driver.md)
@@ -77,6 +80,7 @@ tests/multi-tu/run.sh     # several translation units sharing libstdc++ template
 tests/lto/run.sh          # -flto: the IR merge on fixtures, C and C++ programs inlined across units, objects without IR, the fallbacks
 tests/ehshim/run.sh       # exceptions thrown by libstdc++ and std::exception_ptr (lib/ehshim, docs/notes/eh-shim.md)
 scripts/setup-sqlite.sh    # SQLite 3.54.1 built with nfcc into build/sqlite (docs/notes/sqlite.md)
+scripts/setup-zstd.rb      # zstd 1.5.7 built with nfcc into build/zstd (docs/notes/zstd.md)
 tests/sqlite/run.sh       # lib/sqlcache (a TTL key-value cache on SQLite) built with nfcxx on both backends
 scripts/setup-sqlvm.sh    # SQLite with a one-instruction copy of its interpreter, for nfcast's SQL machine (build/sqlvm)
 tests/ast/sqlvm/run.sh    # SQLite bytecode (VDBE) run on the nfcast machine, checked against sqlite3_step (both backends; docs/notes/ast.md, "SQLite bytecode")
@@ -108,4 +112,4 @@ Which workflow runs which test script: `docs/README.md`, "Status matrix".
 `scripts/bc2cpp` lowers Ruby source and slot-based bytecode to Path B IR. See the supported input formats, setup
 commands, and runtime examples in the [bc2cpp guide](docs/notes/mrbbc-pathb.md#compiling-ruby-with-bc2cpp).
 
-License: nfcxx is MIT (`LICENSE`). Third-party code under `3rd/` and the SQLite bundle keeps its own license.
+License: nfcxx is MIT (`LICENSE`). Third-party code under `3rd/` and the SQLite and zstd bundles keep their own licenses.

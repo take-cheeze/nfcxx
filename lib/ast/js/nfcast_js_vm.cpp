@@ -36,7 +36,10 @@ int StateImpl::new_realm() {
   if (realms.empty()) {  // from here on every call goes the way that looks at the realm
     realms.emplace_back(new Intrinsics);
     for (GcObj* o = heap; o; o = o->next)
-      if (o->gk == G_CODE) static_cast<FuncProto*>(o)->plain = false;
+      if (o->gk == G_CODE) {
+        static_cast<FuncProto*>(o)->plain = false;
+        static_cast<FuncProto*>(o)->direct = nullptr;  // aot_call too
+      }
   }
   int n = static_cast<int>(realms.size());
   realms.emplace_back(new Intrinsics);
@@ -162,6 +165,23 @@ static bool deliver(StateImpl& I, Value v, RetKind rk, int aux) {
   }
 }
 
+bool StateImpl::construct_result(Frame* f, Value& rv) {
+  const FuncProto* p = f->code;
+  if (rv.t != T_OBJ) {
+    if (p->this_slot >= 0) {  // DERIVED_THIS
+      if (!realms.empty() && f > frames && f[-1].fn) enter_realm(f[-1].fn->realm);  // the errors are the caller's
+      if (!rv.is_undefined()) return throw_type("Derived constructors may only return object or undefined");
+      Value at = f->base[p->this_slot];
+      f->thisv = at.t == T_CELL ? static_cast<Cell*>(at.p)->v : at;
+    }
+    rv = f->thisv;
+    if (rv.is_uninit())
+      return throw_error("ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor");
+  }
+  constructed(f);
+  return true;
+}
+
 bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target, int aux) {
   Value* argv = sp - nargs;
   Function* fn;
@@ -203,7 +223,7 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
         for (const Value& e : plain->elems) *sp++ = e.is_uninit() ? Value() : e;
         nargs = static_cast<int>(plain->elems.size());
       } else if (!list.is_nullish()) {
-        std::vector<Value> items;
+        Values items;
         if (list.t == T_OBJ && (as_obj(list)->cls == C_ARRAY || as_obj(list)->cls == C_ARGUMENTS) && !static_cast<Array*>(as_obj(list))->sparse && elems_exact(static_cast<Array*>(as_obj(list)))) {
           // an array-like is read by index, never iterated
           for (Value& e : static_cast<Array*>(as_obj(list))->elems) items.push_back(e.is_uninit() ? Value() : e);
@@ -281,7 +301,10 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
         }
         if (pv.t == T_OBJ) proto = as_obj(pv);
       }
-      thisv = ov(new_object(proto));
+      int room = 0;
+      if (new_target.t == T_OBJ && as_obj(new_target)->cls == C_FUNCTION)
+        if (FuncProto* made_by = static_cast<Function*>(as_obj(new_target))->code) room = made_by->made;
+      thisv = ov(new_object(proto, room));
     }
   } else if (kind == F_ARROW) {
     thisv = fn->bound_this;
@@ -299,7 +322,7 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
     std::size_t shared = p->mapped_params.empty() ? 0 : static_cast<std::size_t>(nargs < p->nparams ? nargs : p->nparams);
     Array* a;
     if (shared) {
-      MapArgs* m = pooled<MapArgs>();
+      MapArgs* m = new MapArgs;
       link(m, G_OBJ);
       m->mapped = m->sparse = true;
       m->map.assign(shared, nullptr);
@@ -329,7 +352,7 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
   if (p->rest_slot >= 0) argv[p->rest_slot] = rest;
   if (p->self_slot >= 0) argv[p->self_slot] = ov(fn);
   for (int s : p->cellvars) {
-    Cell* c = pooled<Cell>();
+    Cell* c = new Cell;
     link(c, G_CELL);
     c->v = argv[s];
     argv[s] = mk(T_CELL, c);
@@ -690,21 +713,6 @@ void name_value(StateImpl& I, Value v, const Key& k) {
 }
 
 // The slow paths of the operators: operands at sp[-2] and sp[-1], the result replaces them.
-// D appended to OUT when it is an integer whose digits are its text.
-bool append_int(std::u16string& out, double d) {
-  if (!(d > -1e15 && d < 1e15) || d != std::floor(d)) return false;
-  std::uint64_t u = static_cast<std::uint64_t>(std::fabs(d));
-  char16_t digits[24];
-  int at = 24;
-  do {
-    digits[--at] = static_cast<char16_t>(u'0' + u % 10);
-    u /= 10;
-  } while (u);
-  if (d < 0) digits[--at] = u'-';
-  out.append(digits + at, static_cast<std::size_t>(24 - at));
-  return true;
-}
-
 bool add_slow(StateImpl& I) {
   Value a = I.sp[-2], b = I.sp[-1];
   // short text and a number: built in place
@@ -929,7 +937,7 @@ bool StateImpl::global_decl(Str* name, int what) {
                 // properties only ever move down, so no instruction remembers it there (the end may be where it was)
         Prop moved = *p;
         remove_prop(global, name);
-        global->props.insert(global->props.begin(), moved);
+        global->props.push_front(moved);
       }
       add_prop(lexicals, name, Value::uninit(), what == GD_LET ? P_ALL : P_ENUM);
       return true;
@@ -1314,14 +1322,14 @@ reload:
       HOT(OP_INIT_CELL) static_cast<Cell*>(base[in.a].p)->v = *--lsp; HNEXT;
       CASE(OP_INIT_SLOT) base[in.a] = Value::uninit(); break;
       CASE(OP_NEW_CELL) {
-        Cell* c = pooled<Cell>();
+        Cell* c = new Cell;
         link(c, G_CELL);
         c->v = Value::uninit();
         base[in.a] = mk(T_CELL, c);
         break;
       }
       CASE(OP_FRESH_CELL) {
-        Cell* c = pooled<Cell>();
+        Cell* c = new Cell;
         link(c, G_CELL);
         c->v = static_cast<Cell*>(base[in.a].p)->v;
         base[in.a] = mk(T_CELL, c);
@@ -2132,6 +2140,7 @@ reload:
         }
         bool is_new = in.op == OP_NEW || in.op == OP_NEW_SPREAD;
         Value callee = sp[-n - 2];
+        if (in.op == OP_CALL && enter_plain(callee, n)) goto reload;
         if (!is_callable(callee)) {
           std::string what = in.b ? utf16_to_utf8(as_str(code->consts[in.b - 1])->s) : inspect(callee, 1);
           throw_type("%s is not a %s", what.c_str(), is_new ? "constructor" : "function");
@@ -2187,21 +2196,7 @@ reload:
         f->pc = pc;
       }
       do_return : {
-        if (f->construct && rv.t != T_OBJ) {
-          if (!realms.empty() && code->this_slot >= 0 && f > frames && f[-1].fn) enter_realm(f[-1].fn->realm);  // the errors are the caller's
-          if (code->this_slot >= 0) {  // DERIVED_THIS
-            if (!rv.is_undefined()) {
-              throw_type("Derived constructors may only return object or undefined");
-              goto do_throw;
-            }
-            f->thisv = base[code->this_slot].t == T_CELL ? static_cast<Cell*>(base[code->this_slot].p)->v : base[code->this_slot];
-          }
-          rv = f->thisv;
-          if (rv.is_uninit()) {
-            throw_error("ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor");
-            goto do_throw;
-          }
-        }
+        if (f->construct && !construct_result(f, rv)) goto do_throw;
         RetKind rk = f->rk;
         int aux = f->aux;
         bool was_entry = f->entry;
@@ -2489,12 +2484,7 @@ reload:
         goto do_throw;
 
       // ---- literals ----
-      CASE(OP_NEW_OBJECT) {
-        Object* o = new_object();
-        if (in.a > 0) o->props.reserve(in.a < 64 ? in.a : 64);
-        *sp++ = ov(o);
-        break;
-      }
+      CASE(OP_NEW_OBJECT) *sp++ = ov(new_object(object_proto, in.a)); break;
       CASE(OP_NEW_ARRAY) {
         Array* a = new_array(0);
         a->elems.assign(sp - in.a, sp);
@@ -2509,8 +2499,8 @@ reload:
       CASE(OP_ARRAY_HOLE) static_cast<Array*>(as_obj(sp[-1]))->elems.push_back(Value::uninit()); break;
       CASE(OP_ARRAY_SPREAD)
         if (in.a) {
-          std::vector<Value>& from = static_cast<Array*>(as_obj(sp[-1]))->elems;
-          std::vector<Value>& to = static_cast<Array*>(as_obj(sp[-2]))->elems;
+          Values& from = static_cast<Array*>(as_obj(sp[-1]))->elems;
+          Values& to = static_cast<Array*>(as_obj(sp[-2]))->elems;
           to.insert(to.end(), from.begin(), from.end());
         } else {
           CHECK(iterate(sp[-1], static_cast<Array*>(as_obj(sp[-2]))->elems));
@@ -2532,7 +2522,7 @@ reload:
         break;
       }
       CASE(OP_INIT_PROP)
-        set_data(as_obj(sp[-2]), as_str(code->consts[in.a]), sp[-1], P_ALL);
+        if (!add_known(as_obj(sp[-2]), as_str(code->consts[in.a]), sp[-1])) set_data(as_obj(sp[-2]), as_str(code->consts[in.a]), sp[-1], P_ALL);
         sp--;
         break;
       HOT(OP_INIT_ELEM) {
@@ -2602,7 +2592,7 @@ reload:
           srcv = ov(boxed);
         }
         if (srcv.t == T_OBJ) {
-          std::vector<Value> keys;
+          Values keys;
           bool proxy = as_obj(srcv)->is_proxy;  // asked about each property when its turn comes
           CHECK(own_keys(as_obj(srcv), keys, !proxy, true, true));
           for (Value kv : keys) {
@@ -2990,6 +2980,9 @@ reload:
           case A_RETURN: rv = aot_ret; goto do_return;
           default:
           leave_aot:  // one instruction that the lowered code leaves to the evaluator, which goes on to the next entry
+            f = fp;  // a function that the lowered code called may be on top now
+            base = f->base;
+            code = f->code;
             pc = f->pc;
             left = *pc;
             left.op = code->aot->ops[pc - code->code.data()];
@@ -3069,6 +3062,7 @@ State::~State() {
   delete[] I->stack;
   delete[] I->frames;
   delete I;
+  cells_trim();
 }
 
 int State::create_realm() { return I->new_realm(); }

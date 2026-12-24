@@ -1,0 +1,1 @@
+can't convert TextLike to String (TextLike#to_str gives Integer) (TypeError)

@@ -664,7 +664,8 @@ MASSIVE_CHANNEL = 380
 
 
 def build_layer_split(
-    model, layer_idx, out_path, cache_len=1023, external=False, massive=MASSIVE_CHANNEL, kv_split=False
+    model, layer_idx, out_path, cache_len=1023, external=False, massive=MASSIVE_CHANNEL, kv_split=False,
+    rows=1, pv_chunk=None,
 ):
     """One decoder layer with the residual stream split into the ordinary channels and one
     ``massive`` channel, so that a quantized compile gives each its own range.
@@ -682,6 +683,14 @@ def build_layer_split(
     ``kv_split``: the caches are one input per KV head, past_k_<j> / past_v_<j> float32 [1, C, hd], and the new
     slot one output per head, k_new_<j> / v_new_<j> float32 [1, 1, hd]. Each output can then be bound straight
     into its cache buffer at slot p (the AX8850 runner does that instead of 8 device copies per layer and token).
+
+    ``rows``: that many consecutive token positions in one pass (a prefill block): the leading 1 of hidden_m / hidden_c /
+    position_ids / attn_mask and of the new slots becomes ``rows``, and attn_mask is [rows, C + rows], carrying causality
+    inside the block. The new K / V rows of a head are contiguous, so they still land in the cache with one binding.
+
+    ``pv_chunk``: the attention-weighted sum of V as one MatMul per ``pv_chunk`` slots, added up (the same sum). Pulsar2
+    7.0 cannot tile a 16-bit [rows, slots] x [slots, hd] MatMul once the slots and rows outgrow the NPU's local memory
+    (64 rows x 2048 slots fails; 32 x 1024 builds).
     """
     b = _Builder()
     c = _common(b, model)
@@ -771,8 +780,8 @@ def build_layer_split(
         3,
         axis=-1,
     )
-    shape_q = b.const("sp_shape_q", np.array([1, nh, hd], np.int64))
-    shape_kv = b.const("sp_shape_kv", np.array([1, nkv, hd], np.int64))
+    shape_q = b.const("sp_shape_q", np.array([rows, nh, hd], np.int64))
+    shape_kv = b.const("sp_shape_kv", np.array([rows, nkv, hd], np.int64))
     q = b.node("Transpose", [b.node("Reshape", [q, shape_q])], perm=[1, 0, 2])
     k = b.node("Transpose", [b.node("Reshape", [k, shape_kv])], perm=[1, 0, 2])
     v = b.node("Transpose", [b.node("Reshape", [v, shape_kv])], perm=[1, 0, 2])
@@ -789,22 +798,39 @@ def build_layer_split(
     kall = b.node("Concat", [past_k, k], axis=1)
     vall = b.node("Concat", [past_v, v], axis=1)
     qg = b.node(
-        "Reshape", [q, b.const("sp_shape_qg", np.array([nkv, g, 1, hd], np.int64))]
+        "Reshape", [q, b.const("sp_shape_qg", np.array([nkv, g, rows, hd], np.int64))]
     )
     kt = b.node("Transpose", [b.node("Unsqueeze", [kall, c["ax1"]])], perm=[0, 1, 3, 2])
     vg = b.node("Unsqueeze", [vall, c["ax1"]])
     s = b.node(
         "Add", [b.node("Mul", [b.node("MatMul", [qg, kt]), c["scale"]]), "attn_mask"]
     )
+    prob = b.node("Softmax", [s], axis=-1)
+    total = cache_len + rows
+    if pv_chunk and total > pv_chunk:
+        terms = []
+        for lo in range(0, total, pv_chunk):
+            hi = min(total, lo + pv_chunk)
+            def sl(x, ax, lo=lo, hi=hi):
+                tag = b.tmp("sp_pv")
+                ends = [b.const(f"{tag}_{n}", np.array([v], np.int64)) for n, v in (("s", lo), ("e", hi), ("a", ax))]
+                return b.node("Slice", [x, *ends])
+
+            terms.append(b.node("MatMul", [sl(prob, -1), sl(vg, -2)]))
+        pv = terms[0]
+        for t_ in terms[1:]:
+            pv = b.node("Add", [pv, t_])
+    else:
+        pv = b.node("MatMul", [prob, vg])
     att = b.node(
         "Reshape",
         [
             b.node(
                 "Transpose",
-                [b.node("MatMul", [b.node("Softmax", [s], axis=-1), vg])],
+                [pv],
                 perm=[2, 0, 1, 3],
             ),
-            b.const("sp_shape_att", np.array([1, q_dim], np.int64)),
+            b.const("sp_shape_att", np.array([rows, q_dim], np.int64)),
         ],
     )
     o = b.node(
@@ -855,13 +881,13 @@ def build_layer_split(
     b.nodes.append(h.make_node("Add", [h1m, mo_m], ["hidden_m_out"]))
     b.nodes.append(h.make_node("Add", [h1c, mo_c], ["hidden_c_out"]))
     inputs = [
-        h.make_tensor_value_info("hidden_m", T.FLOAT, [1, H - 1]),
-        h.make_tensor_value_info("hidden_c", T.FLOAT, [1, 1]),
-        h.make_tensor_value_info("position_ids", T.INT64, [1]),
+        h.make_tensor_value_info("hidden_m", T.FLOAT, [rows, H - 1]),
+        h.make_tensor_value_info("hidden_c", T.FLOAT, [rows, 1]),
+        h.make_tensor_value_info("position_ids", T.INT64, [rows]),
     ]
     outputs = [
-        h.make_tensor_value_info("hidden_m_out", T.FLOAT, [1, H - 1]),
-        h.make_tensor_value_info("hidden_c_out", T.FLOAT, [1, 1]),
+        h.make_tensor_value_info("hidden_m_out", T.FLOAT, [rows, H - 1]),
+        h.make_tensor_value_info("hidden_c_out", T.FLOAT, [rows, 1]),
     ]
     if kv_split:
         ones = b.const("sp_split_kv", np.ones(nkv, np.int64))
@@ -871,7 +897,7 @@ def build_layer_split(
                 b.nodes.append(h.make_node("Identity", [parts[j]], [f"{name}_new_{j}"]))
         for name in ("k", "v"):
             inputs += [h.make_tensor_value_info(f"past_{name}_{j}", T.FLOAT, [1, cache_len, hd]) for j in range(nkv)]
-        outputs += [h.make_tensor_value_info(f"{name}_new_{j}", T.FLOAT, [1, 1, hd]) for name in ("k", "v") for j in range(nkv)]
+        outputs += [h.make_tensor_value_info(f"{name}_new_{j}", T.FLOAT, [1, rows, hd]) for name in ("k", "v") for j in range(nkv)]
     else:
         b.nodes.append(h.make_node("Identity", [k], ["k_new"]))
         b.nodes.append(h.make_node("Identity", [v], ["v_new"]))
@@ -880,10 +906,10 @@ def build_layer_split(
             h.make_tensor_value_info("past_v", T.FLOAT, [nkv, cache_len, hd]),
         ]
         outputs += [
-            h.make_tensor_value_info("k_new", T.FLOAT, [nkv, 1, hd]),
-            h.make_tensor_value_info("v_new", T.FLOAT, [nkv, 1, hd]),
+            h.make_tensor_value_info("k_new", T.FLOAT, [nkv, rows, hd]),
+            h.make_tensor_value_info("v_new", T.FLOAT, [nkv, rows, hd]),
         ]
-    inputs.append(h.make_tensor_value_info("attn_mask", T.FLOAT, [1, cache_len + 1]))
+    inputs.append(h.make_tensor_value_info("attn_mask", T.FLOAT, [rows, cache_len + rows]))
     graph = h.make_graph(
         b.nodes, f"plamo3_layer{layer_idx}_split", inputs, outputs, b.inits
     )
@@ -892,9 +918,13 @@ def build_layer_split(
     return _save(proto, out_path, external)
 
 
-def build_head_split(model, out_path, external=False, massive=MASSIVE_CHANNEL):
+def build_head_split(model, out_path, external=False, massive=MASSIVE_CHANNEL, rows=1, drafts=None):
     """The final RMSNorm and the LM head on the split residual of ``build_layer_split``:
-    hidden_m float32 [1, H-1], hidden_c float32 [1, 1] -> logits float32 [1, vocab]."""
+    hidden_m float32 [1, H-1], hidden_c float32 [1, 1] -> logits float32 [1, vocab].
+
+    ``rows``: that many positions at once. ``drafts`` = (W [K, blocks, H, H], b [K, blocks, H]) adds K Medusa draft heads
+    (tools/npu-zenpu/plamo3/medusa_train.py; y = x, then y += silu(y @ W^T + b) per block, on the final norm's output):
+    logits is then [rows * (1 + K), vocab], row rows * (k + 1) + r being draft head k's guess after row r."""
     b = _Builder()
     c = _common(b, model)
     H, V = model.H, model.c["vocab_size"]
@@ -936,6 +966,32 @@ def build_head_split(model, out_path, external=False, massive=MASSIVE_CHANNEL):
             b.const("hd_gc", g[massive : massive + 1].copy()),
         ],
     )
+    if drafts is not None:
+        ax = b.const("hd_axl", np.array([-1], np.int64))
+
+        def cut(x, lo, hi):
+            t = b.tmp("hd_cut")
+            return b.node("Slice", [x, b.const(t + "_s", np.array([lo], np.int64)), b.const(t + "_e", np.array([hi], np.int64)), ax])
+
+        ms_, cs_ = [xm], [xc]
+        for k, (Wk, bk) in enumerate(zip(*drafts)):
+            ym, yc = xm, xc
+            for j, (Wj, bj) in enumerate(zip(Wk, bk)):
+                w = np.ascontiguousarray(Wj.T, np.float32)
+                t = b.node(
+                    "Add",
+                    [
+                        b.node("MatMul", [ym, b.const(f"hd_d{k}_{j}_m", w[keep].copy())]),
+                        b.node("Mul", [yc, b.const(f"hd_d{k}_{j}_c", w[massive : massive + 1].copy())]),
+                    ],
+                )
+                t = b.node("Add", [t, b.const(f"hd_d{k}_{j}_b", bj.astype(np.float32))])
+                t = b.node("Mul", [t, b.node("Sigmoid", [t])])
+                tm = b.node("Concat", [cut(t, 0, massive), cut(t, massive + 1, H)], axis=-1)
+                ym, yc = b.node("Add", [ym, tm]), b.node("Add", [yc, cut(t, massive, massive + 1)])
+            ms_.append(ym)
+            cs_.append(yc)
+        xm, xc = b.node("Concat", ms_, axis=0), b.node("Concat", cs_, axis=0)
     Wl = model.w("lm_head.weight").T
     logits = b.node(
         "Add",
@@ -946,10 +1002,10 @@ def build_head_split(model, out_path, external=False, massive=MASSIVE_CHANNEL):
     )
     b.nodes.append(h.make_node("Identity", [logits], ["logits"]))
     inputs = [
-        h.make_tensor_value_info("hidden_m", T.FLOAT, [1, H - 1]),
-        h.make_tensor_value_info("hidden_c", T.FLOAT, [1, 1]),
+        h.make_tensor_value_info("hidden_m", T.FLOAT, [rows, H - 1]),
+        h.make_tensor_value_info("hidden_c", T.FLOAT, [rows, 1]),
     ]
-    outputs = [h.make_tensor_value_info("logits", T.FLOAT, [1, V])]
+    outputs = [h.make_tensor_value_info("logits", T.FLOAT, [rows * (1 + (0 if drafts is None else len(drafts[0]))), V])]
     graph = h.make_graph(b.nodes, "plamo3_head_split", inputs, outputs, b.inits)
     proto = h.make_model(graph, opset_imports=[h.make_opsetid("", OPSET)])
     proto.ir_version = 9

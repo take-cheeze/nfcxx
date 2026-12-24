@@ -1,0 +1,42 @@
+# What memory holds: $b is another name of $a; %p may point to an object whose address is known elsewhere, and not to one whose is not.
+
+export
+function w $f(l %p) {
+@start
+	%own =l alloc4 4
+	%out =l alloc4 4
+	call $set(l %out)
+	storew 1, $a
+	storew 2, $b
+	%x =w loadw $a
+	storew 3, %own
+	storew 4, %out
+	%q =l call $get()
+	storew 5, %q
+	%y =w loadw %own
+	%z =w loadw %out
+	storew 258, %out
+	storeb 7, %out
+	%v =w loadw %out
+	%s =w loadsb %out
+	jnz %x, @one, @two
+@one
+	storew 8, $a
+	jmp @end
+@two
+	storew 9, $a
+@end
+	%u =w loadw $a
+	%r =w call $sum(w %x, w %y, w %z, w %v, w %s, w %u)
+	ret %r
+}
+
+# >>> driver
+# int a; extern int b __attribute__((alias("a")));
+# static int *p;
+# extern int f(int *);
+# void set(int *x) { p = x; }
+# int *get(void) { return p; }
+# int sum(int x, int y, int z, int v, int s, int u) { return !(x == 2 && y == 3 && z == 5 && v == 263 && s == 7 && u == 8); }
+# int main() { return f(&a); }
+# <<<

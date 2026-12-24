@@ -43,6 +43,10 @@ at the default depth (an 8.9 MB unit of libstdc++-heavy code went to 300 MB in 7
 - `--max-growth=F` (default 2.0): once the module has grown to F times its node count on entry, only a callee of at most
   `--max-tiny=N` (default 16, 0 for none) is inlined any more ("module over --max-growth" for the others). An accessor or
   wrapper costs about what its call does, and the first functions of the module must not use the budget up for the later ones.
+- `--max-plain-growth=F` (default 0, no limit; `pathb-cc.rb` passes 1.2 without `-flto`; `NFCXX_INLINE_PLAIN_GROWTH`): past F
+  times the size on entry, only a tiny callee and a C++ `inline` function or template (`(weak)`) are inlined. A C function
+  that the program did not mark is mostly inlined for nothing. On x86-64, text of Lua 5.4: 297.7 KB to 259.9 KB at the same
+  speed; of SQLite 3.54: 1,243 KB to 935 KB for 0.6% more instructions (gcc: 1,005 KB).
 - `--tiers=A,B` (default 16,40, empty for none): the rounds run in tiers. The first rounds take only callees that cost up to A,
   then up to B, and the last rounds take everything up to `--max-callee`. The small callees (accessors, shared_ptr and
   vector members) are inlined everywhere before the budget goes to the big ones, which the first functions of the module

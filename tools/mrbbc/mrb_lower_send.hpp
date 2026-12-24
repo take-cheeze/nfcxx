@@ -109,6 +109,7 @@ const SendRow kSendRows[] = {
     {"squeeze!", 0, 0, 14, "mrbbc_str_squeeze", "rvNc", 1, ' ', "sqz"},
     {"codepoints", 0, 0, 0, "mrbbc_str_codepoints", "rr", 0, ' '},
     {"grapheme_clusters", 0, 0, 0, "mrbbc_str_grapheme_clusters", "rr", 0, ' '},
+    {"each_grapheme_cluster", 0, 0, 0, "mrbbc_str_grapheme_clusters", "rr", 0, ' '},
     {"scrub", 0, 0, 1, "mrbbc_str_scrub", "rron", 0, ' '},
     {"scrub!", 0, 0, 1, "mrbbc_str_scrub_bang", "rron", 0, 'u'},
     {"setbyte", 0, 2, 2, "mrbbc_str_setbyte", "rr12", 0, ' '},
@@ -199,7 +200,6 @@ const SendRow kSendRows[] = {
     {"any?", 0, 0, 0, "mrbbc_any", "rr", 0, ' '},
     {"delete", 1, 1, 1, "mrbbc_hash_delete_blk", "rr1b", 0, 'u'},
     {"rindex", 1, 0, 0, "mrbbc_ary_rindex_blk", "rrb", 0, 'b'},
-    {"max", 1, 0, 0, "mrbbc_ary_max_blk", "rrb", 0, 'u'},
     {"index", 1, 0, 0, "mrbbc_ary_index_blk", "rrb", 0, 'u'},
     {"sort_by", 1, 0, 0, "mrbbc_ary_sort_by_blk", "rrb", 0, 'u'},
     // new with a block and no argument: the class is told at run time
@@ -268,6 +268,7 @@ void emit_send_call(Ctx &c, Shared &sh, const SendSite &s, const SendCall &call)
       case 'b': text += c.reg(s.blk_reg); break;
       case 'B': text += blk; break;
       case 'n': text += "(const long " + num(s.n) + ")"; break;
+      case 'w': text += respond_count(s.n); break;
       case 'N': text += "(const long " + num(s.n + 1) + ")"; break;
       case 's': text += "@\"" + symbol_data(sh, s.name) + "\""; break;
       case 'c': text += "(const int " + num(call.code) + ")"; break;
@@ -300,15 +301,28 @@ void emit_send_call(Ctx &c, Shared &sh, const SendSite &s, const SendCall &call)
 // reopened String), or of a module while the program never calls include. direct_static_prepare's proof rules out
 // prepend, extend, refinements, eval and method removal, and no alias, run-time definition, native or other object's
 // singleton method may answer the name. A top-level def is Object's and reaches every value, so it refuses. A member of
-// a Struct.new class is its instances' alone.
-// The names are builtins whose lowering with these counts is the common path (no refusal that the lookup would avoid).
+// a Struct.new class is its instances' alone, and a `def self.name` of a class body is the class's.
+// A native of the name refuses too, except with --no-core-natives (the runtime checks it: mrbbc_core_first_name).
+// core_first_kinds' names are builtins whose lowering with these counts is the common path (no refusal that the lookup would
+// avoid), each with the kinds of value that have it (0: a small Integer).
+std::vector<int> core_first_kinds(const std::string &name, unsigned n) {
+  if (n == 0 && (name == "size" || name == "length" || name == "empty?")) return {kGcAry, kGcStr, kGcHash};
+  if (n == 0 && (name == "first" || name == "last")) return {kGcAry};
+  if (n == 0 && name == "clear") return {kGcAry, kGcHash, kGcStr};
+  if (n == 1 && name == "include?") return {kGcAry, kGcStr, kGcHash};
+  if (n == 1 && name == "key?") return {kGcHash};
+  if ((n == 1 && name == "getbyte") || (n == 2 && name == "setbyte") || (n == 0 && name == "bytesize")) return {kGcStr};
+  if (n == 1 && name == "<<") return {0, kGcStr, kGcAry};
+  if (n >= 1 && name == "push") return {kGcAry};
+  if (name == "call") return {kGcClo};
+  return {};
+}
 bool core_first_send(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk) {
   if (!g_core_first || !g_direct_static_sends || g_module_mode || !word_layout() || g_value_bytes != g_pointer_bytes) return false;
   if (k != 0 || n == 15 || has_blk) return false;
-  const bool zero = name == "size" || name == "length" || name == "empty?" || name == "first" || name == "last";
-  const bool one = name == "include?" || name == "key?";
-  if (!(zero && n == 0) && !(one && n == 1) && !(name == "push" && n >= 1) && name != "call") return false;
-  if (sh.defined.count(name) == 0 || sh.native_names.count(name) != 0 || sh.top.count(name) != 0) return false;
+  if (core_first_kinds(name, n).empty() || sh.top.count(name) != 0) return false;
+  const bool native = sh.native_names.count(name) != 0;
+  if (native ? !g_no_core_natives || g_no_sym_names : sh.defined.count(name) == 0) return false;
   if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || sh.direct_no_bind.count(name) != 0 ||
       g_binding.foreign_singletons.count(name) != 0 || g_chain_unknown_global)
     return false;
@@ -316,8 +330,9 @@ bool core_first_send(const Shared &sh, const std::string &name, unsigned n, unsi
     if (al.first == name || al.second == name) return false;
   }
   const auto named = sh.methods_named.find(name);
-  if (named == sh.methods_named.end() || named->second.empty()) return false;
-  for (const int m : named->second) {
+  const std::vector<int> bodies = named == sh.methods_named.end() ? std::vector<int>() : named->second;
+  if (bodies.empty() && (!native || sh.defined.count(name) != 0)) return false;
+  for (const int m : bodies) {
     if (sh.accessors.count(m) != 0) {
       if (sh.acc_owners.count(m) == 0) {
         // a member of a Struct.new class: its instances are program objects, never a core value
@@ -327,6 +342,9 @@ bool core_first_send(const Shared &sh, const std::string &name, unsigned n, unsi
         if (!member) return false;
         continue;
       }
+    } else if (m >= 0 && static_cast<std::size_t>(m) < sh.methods.size() &&
+               sh.singleton_bodies.count(sh.methods[static_cast<std::size_t>(m)]) != 0) {
+      continue;  // (a class's or module's own: foreign_singletons has any other object's)
     } else if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.methods[static_cast<std::size_t>(m)] == nullptr ||
                sh.instance_defs.count(sh.methods[static_cast<std::size_t>(m)]) == 0) {
       return false;
@@ -350,21 +368,108 @@ bool core_first_send(const Shared &sh, const std::string &name, unsigned n, unsi
       if (scope != "Object" && scope != "BasicObject" && kCoreSuper.count(scope) != 0) return false;
     }
   }
+  if (native) g_core_first_natives.insert(name);
   return true;
+}
+
+// The class word of the value at addr (mrbbc_obj_cls_word), read in place where a word is a pointer and size is not the goal
+std::string obj_cls_word(Ctx &c, const std::string &addr) {
+  const std::string word = c.fresh();
+  if (!word_layout() || g_value_bytes != g_pointer_bytes || g_shared_dispatch) {
+    c.line("(let " + word + " long (call long &\"mrbbc_obj_cls_word\" " + addr + "))");
+    return word;
+  }
+  const std::string wt = wty(), w = load_word(c, addr), m = c.fresh(), al = c.fresh(), nz = c.fresh(), pp = c.fresh(), p = c.fresh(),
+                    kp = c.fresh(), k = c.fresh(), is = c.fresh(), cp = c.fresh(), cls = c.fresh();
+  c.line("(let " + word + " long (const long -1))");
+  c.line("(let " + m + " " + wt + " (and " + wt + " " + w + " " + wconst(7) + "))");
+  c.line("(let " + al + " bool (eq " + wt + " " + m + " " + wconst(0) + "))");
+  c.line("(let " + nz + " bool (ne " + wt + " " + w + " " + wconst(0) + "))");
+  c.line("(if " + al + " (then (if " + nz + " (then");
+  c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + addr + " 0))");
+  c.line("(let " + p + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
+  c.line("(let " + kp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kKindBeforeObject) + "))");
+  c.line("(let " + k + " unsigned_char (load unsigned_char " + kp + "))");
+  c.line("(let " + is + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(kGcObj) + ")))");
+  c.line("(if " + is + " (then");
+  c.line("(let " + cp + " (ptr long) (offset " + p + " 0))");
+  c.line("(let " + cls + " long (load long " + cp + "))");
+  c.line("(set " + word + " " + cls + ")");
+  c.line("))))))");
+  return word;
+}
+
+// The accessor m on the receiver argv[0], whose class a guard has found to be one of classes: IVAR_DIRECT's read or write of
+// the variable's slot when it is the same one in each of their layouts (a class whose layout was refused at run time has no
+// family number), else the site's cache. No lookup ran, so there is no alias's owner to take.
+void emit_accessor_guarded(Ctx &c, Shared &sh, int m, const std::vector<std::string> &classes, const std::string &ret,
+                           const std::string &argv, bool give) {
+  const auto &acc = sh.accessors.at(m);
+  long j = ivar_direct_on() && !g_shared_dispatch ? 0 : -1;
+  for (std::size_t i = 0; i < classes.size() && j >= 0; ++i) {
+    if (g_ivar_fam.count(classes[i]) == 0) {
+      j = -1;
+      break;
+    }
+    const std::vector<std::string> &lay = g_ivar_layout.at(classes[i]);
+    const auto at = std::find(lay.begin(), lay.end(), acc.first);
+    const long k = at == lay.end() ? -1 : static_cast<long>(at - lay.begin());
+    j = i == 0 || k == j ? k : -1;
+  }
+  if (j < 0) {
+    emit_accessor_inline(c, sh, m, ret, argv, give);
+    return;
+  }
+  const std::string pp = c.fresh(), o = c.fresh(), cp = c.fresh(), cl = c.fresh(), fp = c.fresh(), fam = c.fresh(), known = c.fresh(),
+                    np = c.fresh(), ns = c.fresh(), has = c.fresh(), ok = c.fresh();
+  c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + argv + " 0))");
+  c.line("(let " + o + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
+  c.line("(let " + cp + " (ptr (ptr unsigned_char)) (offset " + o + " 0))");
+  c.line("(let " + cl + " (ptr unsigned_char) (load (ptr unsigned_char) " + cp + "))");
+  c.line("(let " + fp + " (ptr int) (offset " + cl + " " + num(kClsFam) + "))");
+  c.line("(let " + fam + " int (load int " + fp + "))");
+  c.line("(let " + known + " bool (ne int " + fam + " (const int 0)))");
+  c.line("(let " + np + " (ptr unsigned_char) (offset " + o + " " + num(kObjNslot) + "))");
+  c.line("(let " + ns + " unsigned_char (load unsigned_char " + np + "))");
+  c.line("(let " + has + " bool (lt.u unsigned_char (const unsigned_char " + num(j) + ") " + ns + "))");
+  c.line("(let " + ok + " bool (const bool 0))");
+  c.line("(if " + known + " (then (if " + has + " (then (set " + ok + " (const bool 1))))))");
+  const std::string sym = sym_ns_arg(sh, acc.first), ic = ivar_ic(sh);
+  if (acc.second) {
+    const std::string v = c.fresh();
+    c.line("(let " + v + " (ptr unsigned_char) (offset " + argv + " " + std::to_string(kV()) + "))");
+    emit_setiv_direct(c, ok, argv, j, v,
+                      "(eval (call void &\"" + sym_ns_fn("mrbbc_setiv_ic") + "\" " + argv + " " + sym + " " + v + " " + ic + "))");
+    c.line("(copy " + vsize() + " " + ret + " " + v + ")");
+    return;
+  }
+  give = give && flt_inline();
+  emit_getiv_direct(c, ok, argv, j, ret,
+                    "(eval (call void &\"" + sym_ns_fn(give ? "mrbbc_getiv_ic_give" : "mrbbc_getiv_ic") + "\" " + ret + " " +
+                        argv + " " + sym + " " + ic + "))",
+                    give);
+}
+
+// the keyword_init: of the Struct.new just made in R[a]
+void emit_struct_kwinit(Ctx &c, const Shared &sh, unsigned a) {
+  const auto kw = sh.struct_kwinit.find({&c.irep, c.pc});
+  if (kw != sh.struct_kwinit.end()) c.line("(eval (call void &\"mrbbc_struct_kwinit\" " + c.reg(a) + " (const int " + num(kw->second) + ")))");
 }
 
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
   // (not at a send whose arguments another rule keeps out of their registers: a literal Array argument left virtual for
-  // the callee, an escape or stack site with arguments. A site that asks a program method for an unboxed Float asks in
+  // the callee, a stack site with arguments. A site that asks a program method for an unboxed Float asks in
   // that method's branch only, so the builtin's arm leaves its value in the register as the lookup's miss does.)
   if (!c.core_first && !c.core_first_rest && mode == SendMode::kDirect && c.typed_pc != in.pc && c.recv_pc != in.pc &&
-      c.vcall == nullptr && (n == 0 || (!esc_has_site(c) && !stk_has_site(c))) && c.spec_name != name &&
+      c.vcall == nullptr && (n == 0 || !stk_has_site(c)) && c.spec_name != name &&
       (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && core_first_send(sh, name, n, k, has_blk)) {
-    // the receiver's kind byte: an Array, String, Hash or closure takes the builtin's arm
+    // the receiver's kind byte: a value of core_first_kinds takes the builtin's arm
+    const std::vector<int> kinds = core_first_kinds(name, n);
     const std::string r = c.reg(a), wt = wty(), w = load_word(c, r), done = done_label(c);
     std::string m = c.fresh(), al = c.fresh(), nz = c.fresh(), pp = c.fresh(), p = c.fresh(), kp = c.fresh(), kd = c.fresh(), is = c.fresh();
-    c.line("(let " + is + " bool (const bool 0))");
+    if (kinds.front() == 0) c.line("(let " + is + " bool " + word_is_int(c, w) + ")");
+    else c.line("(let " + is + " bool (const bool 0))");
     c.line("(let " + m + " " + wt + " (and " + wt + " " + w + " " + wconst(7) + "))");
     c.line("(let " + al + " bool (eq " + wt + " " + m + " " + wconst(0) + "))");
     c.line("(let " + nz + " bool (ne " + wt + " " + w + " " + wconst(0) + "))");
@@ -373,7 +478,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(let " + p + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
     c.line("(let " + kp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kKindBeforeObject) + "))");
     c.line("(let " + kd + " unsigned_char (load unsigned_char " + kp + "))");
-    for (int kind : {kGcStr, kGcAry, kGcHash, kGcClo}) {
+    for (int kind : kinds) {
+      if (kind == 0) continue;
       const std::string e = c.fresh();
       c.line("(let " + e + " bool (eq unsigned_char " + kd + " (const unsigned_char " + num(kind) + ")))");
       c.line("(if " + e + " (then (set " + is + " (const bool 1))))");
@@ -381,6 +487,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("))))");
     const bool guard = c.no_recv_guard;
     c.line("(if " + is + " (then");
+    esc_core_hook(c, name, a, n);
     c.core_first = true;
     c.no_recv_guard = true;
     lower_send(c, sh, in, name, a, n, k, has_blk, mode, sfx + "c", closed_blk);
@@ -434,8 +541,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                          g_class_chain.count(owner) != 0 && g_binding.foreign_singletons.count(name) == 0 &&
                          !g_chain_unknown_global && !direct_visibility_blocked(sh, owner, name);
     if (guarded) {
-      const std::string word = c.fresh();
-      c.line("(let " + word + " long (call long &\"mrbbc_obj_cls_word\" " + c.reg(a) + "))");
+      const std::string word = obj_cls_word(c, c.reg(a));
       const std::string p = class_cell(c, owner), w = c.fresh(), eq = c.fresh();
       c.line("(let " + w + " long (load long " + p + "))");
       c.line("(let " + eq + " bool (eq long " + word + " " + w + "))");
@@ -451,12 +557,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.typed_pc = SIZE_MAX;
   }
   // MODULE_SINGLETON and RECV_GUARD: only the plain explicit-receiver call, at a site with nothing else to set up
-  const bool plain_site = mode == SendMode::kDirect && !has_blk && k == 0 && n < 15 && c.vcall == nullptr &&
-                          !stk_has_site(c) && !c.fret_meth && !c.fret_acc &&
+  const bool guard_site = mode == SendMode::kDirect && !has_blk && k == 0 && n < 15 && c.vcall == nullptr && !stk_has_site(c) &&
                           // (a specialized site may hold Float arguments unboxed, which only the dispatched branches take)
                           (c.spec_name != name || std::count(c.spec_tys.begin(), c.spec_tys.end(), kTyFlt) == 0) &&
                           c.recv_pc != in.pc && !c.no_recv_guard && (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) &&
                           (c.kind == Kind::Method || c.kind == Kind::Block);
+  const bool plain_site = guard_site && !c.fret_meth && !c.fret_acc;
   const bool plain_recv = plain_site && !esc_has_site(c);
   if (mode == SendMode::kDirect && !has_blk && k == 0 && name == "freeze" && n == 0 && !g_module_mode &&
       (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) &&
@@ -509,15 +615,15 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // with shared dispatch a guard is data (guard_thunk), so every site takes it; an inline one costs code at each site, which
   // only the listed functions pay
   const bool guard_table = guard_table_mode();
-  if (plain_recv && (c.send_fact == kTyNone || ty_is_inst(c.send_fact)) &&
+  // (an inline arm knows its method, so it tells the site's escape plan and asks for a Float as the dispatched branches do)
+  if ((guard_table ? plain_recv : guard_site) && (c.send_fact == kTyNone || ty_is_inst(c.send_fact)) &&
       (guard_table || g_recv_guards_all || g_binding.guarded.count(&c.irep) != 0)) {
     const auto arms = recv_guard_arms(sh, name, n);
     if (guard_table) {
       c.guard_arms = arms;
       if (!arms.empty()) g_direct_sites.insert({&c.irep, in.pc});
     } else if (!arms.empty()) {
-      const std::string word = c.fresh();
-      c.line("(let " + word + " long (call long &\"mrbbc_obj_cls_word\" " + c.reg(a) + "))");
+      const std::string word = obj_cls_word(c, c.reg(a));
       for (std::size_t i = 0; i < arms.size(); ++i) {
         std::string hit;
         for (const std::string &cls : arms[i].second) {
@@ -532,14 +638,16 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
         }
         const int m = arms[i].first;
         c.line("(if " + hit + " (then");
+        esc_send_hook(c, "", name, a, n, m);
         if (sh.accessors.count(m) != 0) {
           const CallArgs ca = emit_call_args(c, "gargv" + std::to_string(in.pc) + sfx + std::to_string(i), c.reg(a), a, n, 0, true);
-          emit_accessor_inline(c, sh, m, c.reg(a), ca.argv, false);
+          emit_accessor_guarded(c, sh, m, arms[i].second, c.reg(a), ca.argv, c.fret_acc && c.fret_name == name);
         } else {
           const CallArgs ca = emit_call_args(c, "gargv" + std::to_string(in.pc) + sfx + std::to_string(i), c.reg(a), a, n, 0, true);
           const std::string blk = nil_block(c, "gnil" + std::to_string(in.pc) + sfx + std::to_string(i));
           const std::string args = c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw;
-          c.line(spec_call(c, m, name, ca.argc, args, method_call(sh, m, ca.argv, args)));
+          const std::string ask = c.fret_meth && c.fret_name == name && fret_target(sh, m) ? fret_ask_ir() + " " : std::string();
+          c.line(sret_ask(c, m, name) + ask + spec_call(c, m, name, ca.argc, args, method_call(sh, m, ca.argv, args)));
           emit_unwind_check(c);
         }
         c.line(") (else");
@@ -564,15 +672,25 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (dispatch && !native && !has_blk && n == 1 && k == 0 && mode == SendMode::kDirect && sh.host_const_recv == "File" &&
       (name == "basename" || name == "extname"))
     dispatch = false;
-  // IO.popen and IO.pipe, with or without a block (and any arguments): the runtime has no child process pipes, so the call
-  // raises NotImplementedError when it runs (mrbbc_host_const_send); a program that only reaches it in a lazily called
-  // method (a processor count) is lowered
-  if (mode == SendMode::kDirect && !dispatch && (name == "popen" || name == "pipe") &&
-      (sh.host_const_recv == "IO" || (sh.host_const_recv.empty() && sh.host_const_maybe == "IO"))) {
-    const CallArgs ca = emit_call_args(c, "hcargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
+  // IO.popen, IO.pipe and IO.for_fd, with or without a block (mrbbc_io_open_send): on the core's IO its singleton method
+  // comes before any instance method of the name; when the program may define IO too, only for a name it does not define
+  // (the runtime then checks the constant's value). Process.fork the same way (mrbbc_fork).
+  const auto host_const_is = [&](const char *cls) {
+    return sh.host_const_recv == cls || (!dispatch && sh.host_const_recv.empty() && sh.host_const_maybe == cls);
+  };
+  const bool io_open = (name == "popen" && n >= 1) || (name == "pipe" && n <= 2) || (name == "for_fd" && n >= 1 && !has_blk);
+  const bool proc_fork = name == "fork" && n == 0 && k == 0;
+  if (mode == SendMode::kDirect && ((io_open && host_const_is("IO")) || (proc_fork && host_const_is("Process")))) {
+    const std::string blk = has_blk ? c.reg(block_reg(a, n, k)) : nil_block(c, "ionil" + std::to_string(in.pc) + sfx);
     sh.shadow.insert(name);
-    c.line("(eval (call void &\"mrbbc_host_const_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " @\"" +
-           symbol_data(sh, name) + "\"))");
+    if (proc_fork) {
+      c.line("(eval (call void &\"mrbbc_fork\" " + c.reg(a) + " " + c.reg(a) + " " + blk + "))");
+    } else {
+      const CallArgs ca = emit_call_args(c, "ioargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, k);
+      c.line("(eval (call void &\"mrbbc_io_open_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " + ca.kw + " " + blk +
+             " @\"" + symbol_data(sh, name) + "\"))");
+    }
+    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
     return;
   }
   // a class method of File, Dir or FileUtils (host_class_method) on that constant (host_const_name): the host's call. Its
@@ -721,8 +839,27 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   }
   // Class.new(superclass) { ... } and Struct.new(:a, ...) { ... } (class_exec_site): the new class, then its block run with
   // the class as self and its argument (mrbbc_class_new_blk, mrbbc_class_exec); a break out of the block is the call's value
-  if (name == "new" && has_blk && k == 0 && sh.class_exec_sites.count({&c.irep, in.pc}) != 0) {
-    const unsigned breg = block_reg(a, n, 0);
+  // Enumerator.new(size) { |y| ... } of a program that names Enumerator, before the new of any other class
+  if (name == "new" && has_blk && n == 1 && k == 0 && sh.enumerator && !sh.enumerator_new) {
+    const std::string made = c.fresh(), is = c.fresh();
+    c.line("(let " + made + " int (call int &\"mrbbc_enumerator_new\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " +
+           c.reg(block_reg(a, n, 0)) + "))");
+    c.line("(let " + is + " bool (eq int " + made + " (const int 0)))");
+    c.line("(if " + is + " (then");
+    sh.enumerator_new = true;
+    lower_send(c, sh, in, name, a, n, k, has_blk, mode);
+    sh.enumerator_new = false;
+    c.line("))");
+    return;
+  }
+  // gsub(pattern, "a" => "b") and its kin: the pairs are the Hash of the replacements
+  if (!dispatch && !has_blk && n == 1 && k != 0 && k != 15 && (name == "gsub" || name == "sub" || name == "gsub!" || name == "sub!")) {
+    c.line("(copy " + vsize() + " " + c.reg(a + 2) + " " + emit_kw_hash(c, "subkw" + std::to_string(in.pc) + sfx, a + 2, k) + ")");
+    lower_send(c, sh, in, name, a, 2, 0, false, mode);
+    return;
+  }
+  if (name == "new" && has_blk && k <= 1 && sh.class_exec_sites.count({&c.irep, in.pc}) != 0) {
+    const unsigned breg = block_reg(a, n, k);
     const auto site = sh.struct_sites.find({&c.irep, in.pc});
     if (site != sh.struct_sites.end() && (site->second.size() == n || site->second.size() + 1 == n)) {
       c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + "))");
@@ -731,6 +868,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                sym_cstr(sh, std::get<0>(m) + "=") + " " + sym_cstr(sh, "@" + std::get<0>(m)) + " (const long " +
                num(std::get<1>(m)) + ") (const long " + num(std::get<2>(m)) + ")))");
       }
+      emit_struct_kwinit(c, sh, a);
       c.line("(eval (call void &\"mrbbc_class_exec\" " + c.reg(a) + " " + c.reg(breg) + "))");
     } else {
       c.line("(eval (call void &\"mrbbc_class_new_blk\" " + c.reg(a) + " " + c.reg(a) + " (const long " + num(n) + ") " +
@@ -1060,8 +1198,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
          !has_blk && (n == 1 || n == 2) && name == "clamp" ? kCmClamp : !has_blk && n == 1 && name == "truncate" ? kCmTruncate :
          // (a splat of arguments, `select!(*args, &block)`: the runtime raises ArgumentError for a non-empty Array)
          has_blk && (n == 0 || n == 15) && name == "select!" ? kCmSelectBang : has_blk && (n == 0 || n == 15) && name == "keep_if" ? kCmKeepIf :
-         has_blk && (n == 0 || n == 15) && name == "filter!" ? kCmFilterBang : -1)
-      : -1;
+         has_blk && (n == 0 || n == 15) && name == "filter!" ? kCmFilterBang : core_more_method(name, n, has_blk))
+      : core_more_kw(name, n, has_blk);
+  const bool core_kw = core_more >= 0 && k != 0;
   // Exception#cause, set_backtrace, backtrace_locations and full_message, a Location's lineno and labels, the class variable
   // reflection, const_set, remove_instance_variable and instance_methods, and lazy and a Lazy's force
   // (mrbbc_core_extra)
@@ -1117,6 +1256,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool user_parameters = dispatch && name == "parameters" && sh.gems && !sh.gems->enabled("mruby-proc-ext");
   const int proc_query = (!has_blk && n == 0 && k == 0 && !user_parameters)
       ? (name == "arity" ? 0 : name == "parameters" ? 1 : name == "lambda?" ? 2 : -1) : -1;
+  // Proc#curry and curry(n), by the arity of the same lists (mrbbc_curry)
+  const bool curry = !dispatch && !has_blk && n <= 1 && k == 0 && name == "curry";
   // the host's objects (mrbbc_host_send): File, Dir and IO's class methods, and the standard streams' write, print, puts
   // and flush (a splat of arguments too: `@io.write(*args)`), an IO's close, closed? and rewind, and an open File's
   // flock, fsync, fileno, chmod and readline; a stream's << is mrbbc_append's
@@ -1131,7 +1272,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
        // an open File's flock(op), fsync, fileno, stat, lstat and chmod(mode), and readline of a File.open's IO (not Kernel#readline)
        (name == "flock" && n == 1) || (n == 0 && (name == "fsync" || name == "fileno" || name == "stat" || name == "lstat")) || (name == "chmod" && n == 1) ||
        (name == "reopen" && (n == 1 || n == 2) && mode != SendMode::kSelf) ||
-       (name == "readline" && n == 0 && mode != SendMode::kSelf));
+       // (gets and readline of an IO, not Kernel's of ARGF), a popen's or a pipe's close_write and close_read
+       (n == 0 && mode != SendMode::kSelf && (name == "readline" || name == "gets")) ||
+       (n == 0 && (name == "close_write" || name == "close_read" || name == "eof?" || name == "eof" || name == "getbyte" ||
+                   name == "readbyte")) ||
+       (name == "readpartial" && n == 1));
   // a builtin of one class at a count outside its arity (String's bytesize, Array's pop, ...): mrbbc_arity_fail raises the
   // ArgumentError for the receiver's class, and NoMethodError for any other receiver (the name has no other builtin)
   if (!dispatch && !has_blk && k == 0 && n != 15 && builtin_arity_out(name, n) && !uri && !pathname_send) {
@@ -1143,7 +1288,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       !pattern_str && !acc_fn && !host && !round_half &&
       !str1 && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !encode_kw && !mod_query && !tap &&
       !eval_blk_dyn && !inst_exec_dyn && !each_with_index && !dir_foreach && !dir_glob_blk && !dir_glob_base && !each_line && !array_new_blk && !enum_pairs && !autoload_noop && !merge_kw &&
-      send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !unbind_call && !bind_call1 && !bind_call_n && !allocate_call && proc_query < 0 && send_more < 0 &&
+      send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !unbind_call && !bind_call1 && !bind_call_n && !allocate_call && proc_query < 0 && !curry && send_more < 0 &&
       !weakref_getobj && !weakref_alive && !include_call && wi_kind < 0 && !with_index_enum && !with_object && !time_send && !stat_send && !proc_send && !uri && !set_send && !pathname_send)
   {
     // (a name that a define_singleton_method may have made on such an object is looked up instead)
@@ -1171,7 +1316,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // a builtin call of a name the program does not define never looks at the program's methods: no run-time accessor may
   // take that name (mrbbc_attr_dyn)
   if (!dispatch) sh.shadow.insert(name);
-  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !merge_bang_kw && !push && !round_half && !each_line && !dir_glob_base && random_fn < 0 && !time_send && !proc_send && !uri && !bind_call_n && core_more != kCmException) refuse("with keyword arguments is not lowered yet");
+  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !merge_bang_kw && !push && !round_half && !each_line && !dir_glob_base && random_fn < 0 && !time_send && !proc_send && !uri && !bind_call_n && !core_kw && core_more != kCmException) refuse("with keyword arguments is not lowered yet");
   // dig, except, slice, values_at, concat, insert and product take a splat's elements as their arguments (mrbbc_send_more's negative count)
   const bool splat_more = send_more == kXDig || send_more == kXExcept || send_more == kXSlice || send_more == kXValuesAt ||
                           send_more == kXConcat || send_more == kXInsert || send_more == kXProduct;
@@ -1180,7 +1325,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       core_more < 0 && !bind_call_n && !(core_extra == kCxRegexpUnion && n == 15) &&
       !(mode == SendMode::kSelf && (name == "puts" || name == "print" || name == "warn")))
     refuse("with a splat of arguments is not lowered yet");
-  if (!dispatch && !is_new && n == 15 && k != 0 && !proc_send && !bind_call_n && core_more != kCmException) refuse("with a splat and keyword arguments is not lowered yet");
+  if (!dispatch && !is_new && n == 15 && k != 0 && !proc_send && !bind_call_n && !core_kw && core_more != kCmException) refuse("with a splat and keyword arguments is not lowered yet");
 
   const std::string pc = std::to_string(in.pc) + sfx;
   // the block of the call is after the arguments and the keyword pairs
@@ -1326,7 +1471,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (is_new && !(new_blk_args && array_new_blk)) {
     if (is_compile) c.line("(eval (call void &\"mrbbc_regexp_compile_check\" " + c.reg(a) + "))");
     const auto site = sh.struct_sites.find({&c.irep, in.pc});
-    if (site != sh.struct_sites.end() && !has_blk && k == 0 && (site->second.size() == n || site->second.size() + 1 == n)) {
+    if (site != sh.struct_sites.end() && !has_blk && k <= 1 && (site->second.size() == n || site->second.size() + 1 == n)) {
       // Struct.new of the literal members: the class, then each member's reader and writer (mrbbc_struct_member)
       c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + "))");
       for (const auto &m : site->second) {
@@ -1334,18 +1479,26 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                sym_cstr(sh, std::get<0>(m) + "=") + " " + sym_cstr(sh, "@" + std::get<0>(m)) + " (const long " +
                num(std::get<1>(m)) + ") (const long " + num(std::get<2>(m)) + ")))");
       }
+      emit_struct_kwinit(c, sh, a);
     } else {
       emit_new(c, sh, a, n, k, pc, has_blk ? c.reg(block_reg(a, n, k)) : "");
     }
   } else if (include_call) {
     emit_send_call(c, sh, site, {"mrbbc_include", "rrvCc", name == "include" ? 0 : 1, ' ', "inc"});
+  } else if (zero && code == kMNot) {
+    // !: whether the value is nil or false, for every receiver of the builtin
+    c.line("(if " + truthy(c, c.reg(a)) + " (then");
+    store_tag(c, c.reg(a), kTagFalse);
+    c.line(") (else");
+    store_tag(c, c.reg(a), kTagTrue);
+    c.line("))");
   } else if (zero) {
-    // Array#size and length inline (emit_ary_size); with a program's method of the name (dispatch), this is the branch
+    // size and length of an Array or a String, and String#bytesize, inline (emit_ary_size); with a program's method of the name (dispatch), this is the branch
     // its lookup did not find one in, so the receiver's is the builtin
     std::string done;
-    if ((code == kMSize || code == kMLength) && ary_index_inline()) {
+    if ((code == kMSize || code == kMLength || code == kMBytesize) && ary_index_inline()) {
       done = done_label(c);
-      emit_ary_size(c, c.reg(a), c.reg(a), done);
+      emit_ary_size(c, c.reg(a), c.reg(a), done, code == kMBytesize);
     }
     c.line("(eval (call void &\"mrbbc_send0\" " + c.reg(a) + " " + c.reg(a) + " (const int " + num(code) + ")))");
     if (!done.empty()) c.line("(label " + done + ")");
@@ -1371,6 +1524,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.add_slot(obj, kV());
     c.line("(eval (call void &\"mrbbc_alloc\" $\"" + obj + "\" " + c.reg(a) + "))");
     c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + obj + "\")");
+  } else if (curry) {
+    sh.param_shapes = true;
+    c.line("(eval (call void &\"mrbbc_curry\" " + c.reg(a) + " " + c.reg(a) + " " + (n == 1 ? c.reg(a + 1) : nil_block(c, "curry" + pc)) +
+           " @\"mrbbc_blk_shapes\" @\"mrbbc_meth_shapes\"))");
   } else if (proc_query >= 0) {
     sh.param_shapes = true;
     c.line("(eval (call void &\"mrbbc_proc_query\" " + c.reg(a) + " " + c.reg(a) + " (const int " + num(proc_query) +
@@ -1417,22 +1574,29 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     else if (k > 0) push_one(emit_kw_hash(c, "pushkw" + pc, a + n + 1, k));
   } else if (reflect && name == "respond_to?") {
     // respond_to?(name) of R[a] (mrbbc_respond_to: CRuby's answer, false for a private or protected method)
-    emit_send_call(c, sh, site, {"mrbbc_respond_to", "rr1rn", 0, 'k'});
+    emit_send_call(c, sh, site, {"mrbbc_respond_to", "rr1rw", 0, 'k'});
   } else if (reflect) {
     // is_a? and kind_of? take a class or module: the call may run the program's to_s for an error message
-    // (ISA_INLINE: the test of a core class decided in place for the common receivers)
+    // (ISA_INLINE: the test of a known class decided in place for the common receivers)
     std::string isa_done;
-    if (c.isa_pc == in.pc) {
+    if (c.cls_test.pc == in.pc) {
       isa_done = done_label(c);
-      emit_isa_core(c, c.reg(a), c.reg(a), c.isa_kind, isa_done, !sh.basic_object);
+      emit_class_test(c, c.cls_test, a, isa_done, !sh.basic_object);
     }
     emit_send_call(c, sh, site, {"mrbbc_reflect", "rr1c", which, 'k'});
     if (!isa_done.empty()) c.line("(label " + isa_done + ")");
   } else if (reflect2) {
     // respond_to?(name, include_all) of R[a]
-    emit_send_call(c, sh, site, {"mrbbc_respond_to", "rr12n", 0, 'k'});
+    emit_send_call(c, sh, site, {"mrbbc_respond_to", "rr12w", 0, 'k'});
   } else if (str1) {
+    // String#getbyte inline (emit_str_getbyte), as mrbbc_str_one's own first test answers it
+    std::string done;
+    if (which == kStrGetbyte && ary_index_inline()) {
+      done = done_label(c);
+      emit_str_getbyte(c, c.reg(a), c.reg(a), c.reg(a + 1), done);
+    }
     emit_send_call(c, sh, site, {"mrbbc_str_one", "rr1c", which, ' '});
+    if (!done.empty()) c.line("(label " + done + ")");
   } else if (str_chomp) {
     emit_send_call(c, sh, site, {"mrbbc_str_chomp", "rronc", which, ' '});
   } else if (str_mut) {
@@ -1497,10 +1661,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.line("))");
       c.line("(goto " + done + ")))");
     }
-    // (ISA_INLINE: the core class's === decided for the common arguments; an instance of a program class is of none)
-    if (c.eqq_pc == in.pc && rx_which == kRxEqq) {
+    // (ISA_INLINE: the === of a known class decided for the common arguments)
+    if (c.cls_test.pc == in.pc && rx_which == kRxEqq) {
       if (done.empty()) done = done_label(c);
-      emit_isa_core(c, c.reg(a + 1), c.reg(a), c.eqq_kind, done, true);
+      emit_class_test(c, c.cls_test, a, done, true);
     }
     emit_send_call(c, sh, site, {"mrbbc_regex_send", "rr1c", rx_which, 'k'});
     if (!done.empty()) c.line("(label " + done + ")");
@@ -1552,7 +1716,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     SendSite args = site;
     if (n == 15) args.n = 1;
     emit_send_call(c, sh, args, {"mrbbc_core_extra", "rrronc", core_extra, ' '});
-  } else if (core_more == kCmException && (n == 15 || k != 0)) {
+  } else if ((core_more == kCmException && n == 15) || core_kw) {
     // a splat or keywords: the arguments as one Array (the count -1). Exception.exception takes its keywords as a
     // positional Hash, the last argument (CRuby's is a C function of *args); an empty `**h` is no argument
     std::string args = c.reg(a + 1);
@@ -1572,13 +1736,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
         c.line("(eval (call void &\"mrbbc_ary_push\" " + args + " " + emit_kw_hash(c, c.uniq(), kreg, k) + "))");
       }
     }
-    c.line("(eval (call void &\"mrbbc_core_more\" " + c.reg(a) + " " + c.reg(a) + " " + nil_block(c, "cmnil" + pc) + " " + args +
-           " (const long -1) (const int " + num(kCmException) + ")))");
-    emit_unwind_check(c);
+    c.line("(eval (call void &\"mrbbc_core_more\" " + c.reg(a) + " " + c.reg(a) + " " + (has_blk ? c.reg(blk_reg) : nil_block(c, "cmnil" + pc)) + " " +
+           args + " (const long -1) (const int " + num(core_more) + ")))");
+    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
+    else emit_unwind_check(c);
   } else if (core_more >= 0) {
     // the arguments are R[a+1] .. R[a+n] (a pointer to the first; with none, R[a], not read). exception(message) clones the
     // receiver, which runs the program's initialize_copy when it defines one: the unwind check follows it
-    emit_send_call(c, sh, site, {"mrbbc_core_more", "rrBonc", core_more, core_more == kCmException ? 'U' : 'B', "cm"});
+    emit_send_call(c, sh, site, {"mrbbc_core_more", "rrBonc", core_more, core_more == kCmException || core_more > kCmFilterBang ? 'U' : 'B', "cm"});
   } else if (set_send) {
     // a program's eql? and hash may run (Set membership), and synchronize yields
     emit_send_call(c, sh, site, {"mrbbc_set_send", "rvnBs", 0, 'U', "set"});
@@ -1746,6 +1911,17 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.line("))");
     } else {
       c.line("(let " + sd_id + " int " + call + ")");
+      if (has_blk && g_shared_dispatch) {
+        // one block site after both paths: a call that finds no method (a negative id) leaves no exit pending
+        const std::string rest = without_last_site(c, fb), miss = c.fresh();
+        c.line("(let " + miss + " bool (lt.s int " + sd_id + " (const int 0)))");
+        c.line("(if " + miss + " (then");
+        c.body << rest;
+        c.line("))");
+        if (mm_guard) c.line("))");  // (rest opens it)
+        emit_block_site(c, c.reg(a), in.pc + in.len);
+        return;
+      }
       if (has_blk) {
         emit_block_site(c, c.reg(a), in.pc + in.len);
       } else if (!(direct_m >= 0 && !native && !file_io_read(name) && !g_module_mode &&
@@ -1804,12 +1980,6 @@ void lower_send_family_kw(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Ir
       kw = "$\"" + h + "\"";
     }
     ca.kw = kw_flag(c, k, a + 2);
-    if (k == 15) {
-      // The splatted-name send drops an empty keyword hash before calling the target.
-      const std::string empty = c.fresh();
-      c.line("(let " + empty + " bool (eq long " + ca.kw + " (const long 2)))");
-      c.line("(if " + empty + " (then (set " + ca.kw + " (const long 0))))");
-    }
     ca.argv = c.fresh();
     c.line("(let " + ca.argv + " (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_splat_argv_name\" $\"" + slot + "\" " +
            c.reg(a) + " " + c.reg(a + 1) + " " + kw + "))");

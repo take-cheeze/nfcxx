@@ -607,6 +607,8 @@ typedef struct MClass {
   uint8_t is_data : 1;          /* a class made by Data.define: its members are smembers (their plain names), its instances frozen */
   uint8_t ivl_rom : 1;          /* ivl is const two-byte symbol indexes (see ivl) */
   uint8_t registered : 1;       /* linked into the class registry (register_class) */
+  uint8_t gone : 1;             /* remove_const took its constant: no lookup by name finds it (class_remove) */
+  uint8_t kwinit : 2;           /* Struct.new's keyword_init: 0 not given (or nil), 1 true, 2 false */
   uint8_t ivl_n;
   uint8_t own_name;         /* name is the class's own buffer (a full name, A::B), freed with it */
   /* IVAR_DIRECT: the number the lowering gave the class's static layout (mrbbc_ivl_family), 0 for a class without one: the
@@ -668,7 +670,8 @@ enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, B
        BC_UNCAUGHT_THROW_ERROR, BC_LOCATION, BC_RANDOM, BC_LAZY, BC_TIME, BC_NO_MATCHING_PATTERN_ERROR, BC_REGEXP_ERROR,
        BC_SCRIPT_ERROR, BC_NOT_IMPLEMENTED_ERROR, BC_IO_ERROR, BC_EOF_ERROR, BC_RANGE_ERROR, BC_WEAKREF,
        BC_WEAKREF_REF_ERROR, BC_FLOAT_DOMAIN_ERROR, BC_SIGNAL, BC_PATHNAME, BC_QUEUE, BC_RATIONAL, BC_ENUMERATOR,
-       BC_SYSTEM_EXIT, BC_UNBOUND_METHOD, BC_SINGLETON_CLASS, BC_KEY_ERROR, BC_STOP_ITERATION, BC_COUNT };
+       BC_SYSTEM_EXIT, BC_UNBOUND_METHOD, BC_SINGLETON_CLASS, BC_KEY_ERROR, BC_STOP_ITERATION, BC_SIGNAL_EXCEPTION, BC_INTERRUPT,
+       BC_COUNT };
 
 /* what a method's owner is: an instance method of the class, a singleton method of the class (its owner's superclass chain
  * of singleton methods is what a SUPER looks in), or a singleton method of an object (owners[id] is NULL; a SUPER looks in
@@ -807,6 +810,15 @@ static inline int is_ary(const MV *v) {
   return (w & 3) == 0 && w > MRBBC_W_TRUE && ((const GCHdr *)(uintptr_t)w - 1)->kind == GC_ARY;
 #endif
 }
+/* tag_of(v) == MRBBC_HASH, as is_str */
+static inline int is_hash(const MV *v) {
+#if MRBBC_VALUE == 16
+  return v->tag == MRBBC_HASH;
+#else
+  MRBBC_WORD w = v->w;
+  return (w & 3) == 0 && w > MRBBC_W_TRUE && ((const GCHdr *)(uintptr_t)w - 1)->kind == GC_HASH;
+#endif
+}
 /* whether a and b are both Integers held in the value itself (no boxed one): int_of reads them without a load */
 static inline int both_small_int(const MV *a, const MV *b) {
 #if MRBBC_VALUE == 16
@@ -902,6 +914,8 @@ RT_SHARED void check_mutable(const MV *v);
 RT_SHARED const char *class_name(const MV *v);
 RT_SHARED void cmp_fail(const MV *a, const MV *b);
 RT_SHARED int compare_result(int op, int c);
+RT_SHARED const MV *conv_arg(const MV *v, int tag);
+RT_SHARED int conv_obj(MV *out, const MV *v, const char *m, int tag, const char *cls);
 RT_SHARED void count_set(unsigned char table[256], const MStr *set);
 RT_SHARED void cpx_binop(int op, MV *dst, const MV *a, const MV *b);
 RT_SHARED void cpx_class_new(MV *dst, const MV *recv, const MV *args, long nargs, int polar);
@@ -965,6 +979,7 @@ RT_SHARED int time_responds(const char *name);
 RT_SHARED int time_send0(MV *dst, const MV *recv, int m);
 RT_SHARED int time_send_gem(MV *dst, const MV *argv, long argc, long kw, const char *name);
 RT_SHARED MV to_s_string(const MV *v);
+RT_SHARED int int_sqrt(MV *dst, const MV *recv, const char *name, const MV *n);
 RT_SHARED const char *type_text(const MV *v);
 RT_SHARED unsigned long utf8_codepoint(const char *p, long len);
 RT_SHARED int64_t utf8_decode(const unsigned char *p, long n, long *pos);

@@ -80,7 +80,7 @@ jobs:
         id: key
         run: |
           echo "edg=$(git rev-parse HEAD:3rd/edg)" >> "$GITHUB_OUTPUT"
-          echo "toolchain=$(git rev-parse HEAD:3rd/edg)-$(git rev-parse HEAD:3rd/qbe)" >> "$GITHUB_OUTPUT"
+          echo "toolchain=$(git rev-parse HEAD:3rd/edg)-$(git rev-parse HEAD:3rd/qbe)-${{ hashFiles('scripts/setup-qbe.sh', 'scripts/qbe-*.patch') }}" >> "$GITHUB_OUTPUT"
           echo "host=$(gcc -dumpfullversion)-$(g++ -dumpfullversion)-ruby$(ruby -e 'print RUBY_VERSION')" >> "$GITHUB_OUTPUT"
           echo "go=$(go env GOVERSION 2>/dev/null)" >> "$GITHUB_OUTPUT"
 
@@ -359,9 +359,11 @@ jobs:
         run: sccache --show-stats
 
   # macOS arm64, one job per back end (moved here from macos.yml; check names unchanged).
+  # On a pull request only when the change touches what is particular to macOS (scripts/ci-scope.rb, MACOS): hosted macOS
+  # runners are scarce. Every push to main and manual run has it.
   macos-suites:
     needs: pathb-changes
-    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.full_ci == 'true'
+    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.macos == 'true'
     name: macOS arm64 (${{ matrix.backend }} backend)
     runs-on: macos-15
     strategy:
@@ -513,6 +515,7 @@ jobs:
     outputs:
       changed: ${{ steps.paths.outputs.changed }}
       full_ci: ${{ steps.paths.outputs.full_ci }}
+      macos: ${{ steps.paths.outputs.macos }}
       test_matrix: ${{ steps.paths.outputs.test_matrix }}
       mrbbc_matrix: ${{ steps.paths.outputs.mrbbc_matrix }}
       bc2cpp_changed: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.bc2cpp == 'true' }}
@@ -573,6 +576,7 @@ jobs:
             - "scripts/mrbbc-world-dump.rb"
             - "scripts/mrbbc-world-image.rb"
             - "scripts/mrbbc-used-builtins.rb"
+            - "scripts/mrbbc-runtime-names.rb"
             - "tests/bc2cpp/fetch.sh"
             - "bc2cpp/tools/script_world/mrbbc_build.rb"
             - "bc2cpp/tools/script_world/mrbbc_runtime_cache.rb"
@@ -787,6 +791,7 @@ jobs:
               tests/pathb-qbe/run.sh
               tests/pathb-eh-tables/run.sh --all
               tests/qbe-as/run.sh
+              tests/pathb-cg/run.sh
               tests/pathb-debug/run.sh
               tests/vectorize/run.sh
               tests/vectorize/packed.sh
@@ -1196,6 +1201,7 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_each_with_object.rb
           bundle exec ruby tests/bc2cpp/mrbbc_hash_iteration.rb
           bundle exec ruby tests/bc2cpp/mrbbc_native_kwargs.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_core_natives.rb
           bundle exec ruby tests/bc2cpp/mrbbc_gem_layers.rb
           bundle exec ruby tests/bc2cpp/mrbbc_call.rb
           bundle exec ruby tests/bc2cpp/mrbbc_scripts.rb
@@ -1263,6 +1269,7 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_string_subclass.rb
           bundle exec ruby tests/bc2cpp/mrbbc_stringio.rb
           bundle exec ruby tests/bc2cpp/mrbbc_socket.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_host_io.rb
           bundle exec ruby tests/bc2cpp/mrbbc_qbe_stream.rb
           bundle exec ruby tests/bc2cpp/mrbbc_c_stream.rb
           bundle exec ruby tests/bc2cpp/mrbbc_many_symbols.rb
