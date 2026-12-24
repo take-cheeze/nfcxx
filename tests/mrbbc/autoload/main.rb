@@ -80,6 +80,9 @@ rescue LoadError => e
 end
 p $LOADED_FEATURES.include?(lib("late.rb"))
 
+# a file of no statement
+p require(lib("blank.rb")), require(lib("blank"))
+
 # by a name below the load path, as gems do
 $LOAD_PATH.unshift(File.expand_path("lib", __dir__))
 p require("named/part"), require("named/part.rb"), PART

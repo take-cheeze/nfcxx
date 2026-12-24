@@ -30,18 +30,21 @@ module() { # name, kernels at a time, source, layers
 
 # Each changes one thing: name, what, to what.
 changes=(
-  'half|+ (c##N & 1)|+ 0'
+  'half|acc##N + round##N|acc##N + 0'
   'round|(magnitude##N + 1)|(magnitude##N + 0)'
-  'sign|-half##N : half##N|~half##N : half##N'
+  'sign|acc##N < 0 ? half_below|false ? half_below'
   'padding|inside ? v##L : pad|inside ? v##L : 0'
   'saturate|> 128 ? -128|> 127 ? -127'
-  'wide-high|biased##N > (int64_t)INT32_MAX ? INT32_MAX|false ? 0'
-  'wide-low|biased##N < (int64_t)INT32_MIN ? INT32_MIN|false ? 0'
+  'wide-high|INT32_MIN : INT32_MAX;|INT32_MIN : 0;'
+  'wide-low|? INT32_MIN : INT32_MAX;|? 0 : INT32_MAX;'
   'relu|relu ? 0|false ? 0'
-  'stride|line * sy|line * sx'
+  'stride|at_y + step_row|at_y + line'
   'group|rest < 8 ? rest|rest < 0 ? rest'
   'surface|at_atom + surface|at_atom + h * line'
-  'first|first1 ? 0|first ? 0'
+  'first|before##N = first1|before##N = first'
+  'depthwise|end_group && depthwise|false'
+  'max|(int16_t)acc##N >= (int16_t)sum##N|false'
+  'max-first|max && !first1|max'
   'weight-row|wt = weight_row|wt = 0'
 )
 pids=() names=()
@@ -62,7 +65,7 @@ hardware=1
 for need in "$root/build/pathb/cmake/bin/cpfe" "$veryl"; do [ -x "$need" ] || { echo "skip the modules: no $need"; hardware=0; }; done
 command -v verilator >/dev/null || { echo "skip the modules: no verilator"; hardware=0; }
 if [ $hardware = 1 ]; then
-  for n in 1 2 4; do start module$n module module$n $n "$here/conv.cpp" 1500; done
+  for n in 1 2 4; do start module$n module module$n $n "$here/conv.cpp" 2500; done
   start not-module module not-module 1 "$tmp/half.cpp" 1500
 fi
 status=0
