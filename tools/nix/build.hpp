@@ -40,7 +40,8 @@ struct Watched {
 void stopBuilds();                          // kills the builders; those that would follow fail
 std::optional<Str> buildError(const Str &drv);   // why it failed in the last realise()
 std::map<Str, std::pair<PathInfo, uint64_t>> offered(const StrSet &paths);   // those that a cache has, and the sizes of the downloads
-extern std::atomic<bool> builderFailed;   // some builder ended with an error
+// how the old commands end, one or more of these: 100 a builder failed, 101 it took too long, 102 a wrong hash, 104 another result than before
+extern std::atomic<int> builderFailed;
 void repairPath(const Str &p);   // a valid path with other contents than when it was registered: from a cache, or built again
 Str buildLogFile(const Str &drv);
 extern bool serving;   // for another machine: builds log their output as it is, and nothing else

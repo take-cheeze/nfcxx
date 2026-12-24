@@ -11,8 +11,32 @@
 OldOpts O;
 
 bool oldCommand(const Str &c) {
-  static const StrSet all{"nix-build", "nix-instantiate", "nix-prefetch-url", "nix-collect-garbage", "nix-store"};
+  static const StrSet all{"nix-build", "nix-instantiate", "nix-prefetch-url", "nix-collect-garbage", "nix-store", "nix-hash", "nix-copy-closure"};
   return all.count(c);
+}
+// Settings are options of all old commands: "--NAME VALUE", or "--NAME" and "--no-NAME". Those that change nothing here are taken in silence,
+// as in a nix.conf.
+static bool settingFlag(const Str &a, const std::function<Str(const Str &)> &val) {
+  static const StrSet values{"timeout", "max-silent-time", "max-build-log-size", "system-features", "sandbox-paths", "extra-platforms", "netrc-file",
+                             "access-tokens", "flake-registry", "max-substitution-jobs", "http-connections", "connect-timeout", "download-attempts",
+                             "stalled-download-timeout", "log-lines", "min-free", "max-free", "build-dir", "nix-path", "allowed-uris", "trusted-users",
+                             "allowed-users", "build-users-group", "narinfo-cache-negative-ttl", "narinfo-cache-positive-ttl", "tarball-ttl",
+                             "post-build-hook", "pre-build-hook", "max-call-depth", "user-agent-suffix", "ssl-cert-file"};
+  static const StrSet flags{"keep-derivations", "keep-outputs", "keep-env-derivations", "substitute", "require-sigs", "warn-dirty", "accept-flake-config",
+                            "allow-import-from-derivation", "pure-eval", "auto-optimise-store", "use-registries", "builders-use-substitutes",
+                            "keep-build-log", "compress-build-log", "eval-cache", "http2", "fsync-metadata", "use-sqlite-wal", "keep-going", "keep-failed",
+                            "fallback", "always-allow-substitutes", "trace-verbose", "trace-function-calls", "sandbox-fallback", "use-cgroups"};
+  if (!startsWith(a, "--")) return false;
+  const Str n = a.substr(2);
+  if (n == "sandbox") return true;
+  if (n == "no-sandbox") return warnMsg("'--no-sandbox' is ignored: nfcxx nix builds in a sandbox only"), true;
+  if (n == "restrict-eval") throw Error("'--restrict-eval' is not supported by nfcxx nix");
+  if (n == "no-restrict-eval") return true;
+  if (values.count(startsWith(n, "extra-") && !values.count(n) ? n.substr(6) : n)) return conf.set(n, val(a)), true;
+  if (n == "log-format") return val(a), true;
+  if (flags.count(n)) return conf.set(n, "true"), true;
+  if (startsWith(n, "no-") && flags.count(n.substr(3))) return conf.set(n.substr(3), "false"), true;
+  return n == "readonly-mode";
 }
 bool oldFlag(const Str &command, const Str &a, const std::function<Str(const Str &)> &val) {
   if (a.size() > 2 && startsWith(a, "-j")) return conf.set("max-jobs", a.substr(2)), true;
@@ -30,12 +54,23 @@ bool oldFlag(const Str &command, const Str &a, const std::function<Str(const Str
     if (is("--out-link", "-o")) return O.link = val(a), true;
     if (is("--no-out-link", "--no-link")) return O.noLink = true;
     if (is("--check")) return O.check = true;
+    if (is("--add-drv-link", "--indirect")) return true;   // nothing in stock Nix either
+    if (is("--drv-link")) return val(a), true;
+    if (is("--run-env")) throw Error("'nix-build --run-env' is 'nix-shell'");
     if (is("--no-build-output", "-Q")) return true;   // no build output is shown without -L
   }
-  if (build || gc)
+  if (build || inst || gc)
     if (is("--dry-run")) return O.dryRun = true;
+  if (build || inst) {
+    if (is("--repair")) return O.repair = true;
+    if (is("--impure", "--pure-eval")) return O.pure = a == "--pure-eval", true;
+    if (is("--arg-from-file", "--arg-from-stdin")) return false;
+  }
   if (inst) {
-    if (is("--eval")) return O.eval = true;
+    if (is("--eval", "--eval-only")) return O.eval = true;
+    if (is("--parse", "--parse-only")) return O.parse = true;
+    if (is("--xml")) return O.xml = true;
+    if (is("--no-location")) return O.noLocation = true;
     if (is("--strict")) return O.strict = true;
     if (is("--json")) return O.json = true;
     if (is("--raw")) return O.raw = true;
@@ -43,7 +78,6 @@ bool oldFlag(const Str &command, const Str &a, const std::function<Str(const Str
     if (is("--find-file")) return O.findFile = true;
     if (is("--add-root")) return O.root = val(a), true;
     if (is("--indirect")) return true;   // all roots are
-    if (is("--parse", "--xml")) throw Error("'nix-instantiate " + a + "' is not implemented in nfcxx nix");
   }
   if (fetch) {
     if (is("--type")) return O.hashType = val(a), true;
@@ -51,14 +85,34 @@ bool oldFlag(const Str &command, const Str &a, const std::function<Str(const Str
     if (is("--unpack")) return O.unpack = true;
     if (is("--executable")) return O.executable = true;
     if (is("--name")) return O.name = val(a), true;
-    if (is("--attr", "-A")) throw Error("'nix-prefetch-url --attr' is not implemented in nfcxx nix: give it the URL");
+    if (is("--attr", "-A")) return O.attrs = {val(a)}, true;
+    if (is("--include", "-I")) return O.include.push_back(val(a)), true;
+    if (startsWith(a, "-I")) return O.include.push_back(a.substr(2)), true;
   }
   if (gc) {
     if (is("--delete-old", "-d")) return O.wipe = true;
     if (is("--delete-older-than")) return O.wipe = true, O.olderThan = val(a), true;
     if (is("--max-freed")) return O.maxFreed = val(a), true;
   }
+  if (command == "nix-hash") {
+    if (is("--flat")) return O.flat = true;
+    if (is("--truncate")) return O.truncate = true;
+    if (is("--type")) return O.hashType = val(a), O.typed = true;
+    for (Str f : {"base16", "base32", "base64", "sri"}) {
+      if (a == "--" + f) return O.format = f, true;
+      if (a == "--to-" + f) return O.convert = f, true;
+    }
+  }
+  if (command == "nix-copy-closure") {
+    if (is("--to", "--from")) return O.from = a == "--from", true;
+    if (is("--include-outputs")) return O.includeOutputs = true;
+    if (is("--use-substitutes", "-s")) return O.substitute = true;
+    if (is("--gzip")) return O.compress = true;
+    if (is("--bzip2", "--xz")) return warnMsg("'" + a + "' is not implemented, falling back to gzip"), O.compress = true;
+    if (is("--show-progress")) return warnMsg("'--show-progress' is not implemented"), true;
+  }
   if (commonFlag(a)) return false;
+  if (settingFlag(a, val)) return true;
   throw Error("unrecognised flag '" + a + "' of " + command);
 }
 
@@ -203,6 +257,7 @@ void printEval(Value &v) {
   } else if (O.json) puts(toJson(v, c, 0).dump().c_str());
   else {
     if (O.strict) forceDeep(v);
+    if (O.xml) return (void)fputs(toXmlText(v, c, 0, O.strict, !O.noLocation).c_str(), stdout);
     std::set<const void *> seen;
     puts(printOld(v, seen).c_str());
   }
@@ -214,6 +269,9 @@ int buildAll(const std::vector<Found> &found) {
     if (!store.readDrv(f.drv).outputs.count(f.output)) throw Error("derivation '" + f.drv + "' does not have an output '" + f.output + "'");
     want.insert(f.drv + "!" + f.output);
   }
+  if (O.repair && !O.dryRun)
+    for (auto &f : found)
+      if (auto p = store.outputPath(f.drv, f.output); p && store.valid(*p)) repairPath(*p);
   realise(want, {O.dryRun, O.check});
   if (O.dryRun) return 0;
   std::map<Str, size_t> number;   // outputs of one derivation share it
@@ -228,13 +286,39 @@ int buildAll(const std::vector<Found> &found) {
   return 0;
 }
 
+Str searched(const Str &name) {   // what <NAME> is
+  Value v;
+  evalText("builtins.findFile builtins.nixPath " + quotedNix(name), absPath("."), v);
+  return Str(v.sv());
+}
+bool angled(const Str &s) { return s.size() > 2 && s[0] == '<' && s.back() == '>'; }
+
+int parseOnly(const Strs &pos) {
+  for (auto &p : pos) {
+    const Str dir = absPath("."), file = angled(p) ? searched(p.substr(1, p.size() - 2)) : absPath(p);
+    if (p == "-") puts(showExpr(parseNix(readFile("/dev/stdin"), "", dir, baseStatic())).c_str());
+    else if (O.exprs) puts(showExpr(parseNix(p, "", dir, baseStatic())).c_str());
+    else {
+      const Str f = locateFile(file);
+      if (!exists(f)) throw Error("path '" + f + "' does not exist");
+      puts(showExpr(parseNix(readFile(f), f, dirName(f), baseStatic())).c_str());
+    }
+  }
+  return 0;
+}
+Value *fromArg(const Str &p) {
+  auto *v = new Value;
+  if (p == "-") evalText(readFile("/dev/stdin"), absPath("."), *v);
+  else if (O.exprs) evalText(p, absPath("."), *v);
+  else if (angled(p)) evalFile(searched(p.substr(1, p.size() - 2)), *v);
+  else if (p.find("://") != Str::npos || startsWith(p, "channel:") || startsWith(p, "flake:")) evalText("import " + urlFolder(p), absPath("."), *v);
+  else if (!exists(p)) throw Error("path '" + absPath(p) + "' does not exist");
+  else evalFile(absPath(p), *v);
+  return v;
+}
 int evaluate(bool build, Strs pos, const std::vector<std::pair<Str, Str>> &args) {
   if (O.findFile) {
-    for (auto &n : pos) {
-      Value v;
-      evalText("builtins.findFile builtins.nixPath " + quotedNix(n), absPath("."), v);
-      puts(Str(v.sv()).c_str());
-    }
+    for (auto &n : pos) puts(searched(n).c_str());
     return 0;
   }
   Evaluator ev;
@@ -244,7 +328,8 @@ int evaluate(bool build, Strs pos, const std::vector<std::pair<Str, Str>> &args)
     pos = {"default.nix"};
     if (!exists("default.nix")) throw Error("no argument specified and no 'default.nix' file found in the working directory");
   }
-  store.noDrvs = O.eval && !O.readWrite;
+  if (O.parse) return parseOnly(pos);
+  store.noDrvs = (O.eval && !O.readWrite) || (!build && O.dryRun);
   std::vector<Found> found;
   for (auto &p : pos) {
     if (!O.eval && !O.exprs && startsWith(p, "/nix/store/") && endsWith(p, ".drv")) {
@@ -253,14 +338,7 @@ int evaluate(bool build, Strs pos, const std::vector<std::pair<Str, Str>> &args)
       found.push_back({p, d.outputs.count("out") ? "out" : d.outputs.begin()->first});
       continue;
     }
-    auto *v = new Value;
-    if (p == "-") evalText(readFile("/dev/stdin"), absPath("."), *v);
-    else if (O.exprs) evalText(p, absPath("."), *v);
-    else if (p.size() > 2 && p[0] == '<' && p.back() == '>')
-      evalText("import (builtins.findFile builtins.nixPath " + quotedNix(p.substr(1, p.size() - 2)) + ")", absPath("."), *v);
-    else if (p.find("://") != Str::npos || startsWith(p, "channel:") || startsWith(p, "flake:")) evalText("import " + urlFolder(p), absPath("."), *v);
-    else if (!exists(p)) throw Error("path '" + absPath(p) + "' does not exist");
-    else evalFile(absPath(p), *v);
+    Value *v = fromArg(p);
     for (auto &a : O.attrs.empty() ? Strs{""} : O.attrs) {
       Value *x = ev.select(v, a);
       if (O.eval) {
@@ -277,7 +355,7 @@ int evaluate(bool build, Strs pos, const std::vector<std::pair<Str, Str>> &args)
   size_t n = 0;
   for (auto &f : found) {
     Str shown = f.drv;
-    if (!O.root.empty()) {
+    if (!O.root.empty() && !O.dryRun) {
       shown = absPath(O.root) + (n++ ? "-" + std::to_string(n) : "");
       store.addRoot(shown, f.drv);
     }
@@ -286,17 +364,90 @@ int evaluate(bool build, Strs pos, const std::vector<std::pair<Str, Str>> &args)
   return 0;
 }
 
-int prefetchUrl(const Strs &pos) {
-  if (pos.empty()) throw Error("you must specify a URL");
+// the places of mirror://NAME/FILE, by the list of nixpkgs; other URLs as they are
+Strs mirrored(const Str &url) {
+  if (!startsWith(url, "mirror://")) return {url};
+  const size_t e = url.find('/', 9);
+  if (e == Str::npos) throw Error("invalid mirror URL '" + url + "'");
+  const Str name = url.substr(9, e - 9);
+  Value v;
+  evalFile(searched("nixpkgs/pkgs/build-support/fetchurl/mirrors.nix"), v);
+  auto *a = forceAttrs(v, 0)->find(intern(name));
+  if (!a) throw Error("unknown mirror name '" + name + "'");
+  forceList(*a->v, a->pos);
+  Strs r;
+  for (size_t i = 0; i < a->v->size(); i++) {
+    const Str base = forceStrNoCtx(*a->v->l[i], a->pos);
+    r.push_back(base + (endsWith(base, "/") ? "" : "/") + url.substr(e + 1));
+  }
+  if (r.empty()) throw Error("mirror URL '" + url + "' did not expand to anything");
+  return r;
+}
+int prefetchUrl(const Strs &pos, const std::vector<std::pair<Str, Str>> &args) {
+  if (pos.empty() && O.attrs.empty()) throw Error("you must specify a URL");
   if (pos.size() > 2) throw Error("too many arguments");
-  if (startsWith(pos[0], "mirror://")) throw Error("'mirror://' URLs are not supported by nfcxx's nix-prefetch-url");
+  Str url = pos.empty() ? "" : pos[0];
+  if (!O.attrs.empty()) {   // of a call of fetchurl, in a file
+    Evaluator ev;
+    ev.texts = args;
+    Value *v = ev.call(ev.select(fromArg(pos.empty() ? "." : pos[0]), O.attrs[0]));
+    auto *all = forceAttrs(*v, 0);
+    auto *urls = all->find(intern("urls"));
+    if (!urls) throw Error("attribute 'urls' missing");
+    forceList(*urls->v, urls->pos);
+    if (!urls->v->size()) throw Error("'urls' list is empty");
+    url = forceStrNoCtx(*urls->v->l[0], urls->pos);
+    if (auto *m = all->find(intern("outputHashMode"))) O.unpack |= forceStrNoCtx(*m->v, m->pos) == "recursive";
+    else warnMsg("this does not look like a fetchurl call");
+  }
   S.name = O.name, S.hashType = O.hashType, S.unpack = O.unpack, S.executable = O.executable;
   if (pos.size() == 2) S.expectedHash = pos[1];
-  auto [path, hash] = prefetchFile(pos[0]);
-  if (!O.printPath) logMsg("path is '" + path + "'");
-  puts((hash.algo == "md5" ? hash.hex() : hash.base32()).c_str());
-  if (O.printPath) puts(path.c_str());
+  const Strs from = mirrored(url);
+  for (size_t i = 0;; i++) try {
+      auto [path, hash] = prefetchFile(from[i]);
+      if (!O.printPath) logMsg("path is '" + path + "'");
+      puts((hash.algo == "md5" ? hash.hex() : hash.base32()).c_str());
+      if (O.printPath) puts(path.c_str());
+      return 0;
+    } catch (Error &e) {
+      if (i + 1 == from.size()) throw;
+      warnMsg(Str(e.what()) + "; trying the next mirror");
+    }
+}
+
+int hashCommand(const Strs &pos) {
+  auto text = [](const Hash &h, const Str &f) { return f == "sri" ? h.sri() : f == "base64" ? h.base64() : f == "base32" ? h.base32() : h.hex(); };
+  for (auto &p : pos) {
+    if (!O.convert.empty()) {
+      puts(text(parseHash(p, O.typed ? O.hashType : ""), O.convert).c_str());
+      continue;
+    }
+    const Str algo = O.typed ? O.hashType : "md5";
+    Hash h = hashPathBy(O.flat ? "flat" : "nar", algo, absPath(p));
+    // cut to 20 bytes: no longer a hash that its name describes, so it is written here
+    if (O.truncate && h.bytes.size() > 20) h.bytes = folded(h);
+    puts(text(h, O.format).c_str());
+  }
   return 0;
+}
+
+int copyClosure(const Strs &pos) {
+  if (pos.empty()) throw Error("you must specify a host name");
+  const Str &host = pos[0];
+  if (host.empty() || host[0] == '-' || host.find("://") != Str::npos || host.find('?') != Str::npos) throw Error("'" + host + "' is not the name of a host");
+  if (O.from && O.includeOutputs) throw Error("'--include-outputs' is only possible with '--to'");
+  if (O.from && O.substitute) throw Error("'--use-substitutes' is only possible with '--to'");
+  StrSet paths;
+  for (size_t i = 1; i < pos.size(); i++) paths.insert(storePathOf(pos[i]));
+  if (!O.from) {
+    for (auto &p : paths) validInfo(p);
+    paths = store.closure(paths);
+    if (O.includeOutputs) paths = withOutputs(paths);
+  }
+  installablePaths = [&](const Strs &, bool, bool, bool) { return paths; };
+  (O.from ? S.from : S.to) = "ssh://" + host + (O.compress ? "?compress=true" : "");
+  S.noCheckSigs = true, S.substituteThere = O.substitute;   // as in Nix: who logs in there is trusted
+  return paths.empty() ? 0 : cmdCopy({});
 }
 }  // namespace
 
@@ -312,6 +463,8 @@ int runOld(const Str &command, const Strs &pos, const std::vector<std::pair<Str,
     return *storeCommand("store", gc, lockFd);
   }
   flock(lockFd, LOCK_SH);
-  if (command == "nix-prefetch-url") return prefetchUrl(pos);
+  if (command == "nix-prefetch-url") return prefetchUrl(pos, args);
+  if (command == "nix-hash") return hashCommand(pos);
+  if (command == "nix-copy-closure") return copyClosure(pos);
   return evaluate(command == "nix-build", pos, args);
 }

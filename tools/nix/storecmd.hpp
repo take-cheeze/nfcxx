@@ -10,6 +10,7 @@ struct StoreOpts {
   bool executable = false, unpack = false, noCheckSigs = false, substituteThere = false;
   int sigsNeeded = 0;
   std::optional<uint64_t> max;
+  Str show;   // gc: "roots", "live" or "dead" are shown and nothing is deleted
   Str name, mode, hashType, expectedHash, keyFile, keyName, from, to, outLink;
   Strs exclude, substituters;   // of search; of copy-sigs
 };
@@ -45,6 +46,7 @@ extern pid_t collectorClient;   // its arguments do not count as a use of what t
 std::pair<uint64_t, size_t> optimiseStore();   // the bytes freed, and the files that were linked
 int copyPeer();   // the other local store's side of a copy
 
+std::map<Str, StrSet> gcRoots();   // valid paths, and the links and processes that keep them
 StrSet selectedPaths(const Strs &pos, bool build);   // with --all, --recursive and --derivation
 // "path-info" of PS; OTHER: what is known of these and their closures, when it is not this store that has them
 int showPathInfo(const StrSet &ps, const std::map<Str, PathInfo> *other = nullptr);

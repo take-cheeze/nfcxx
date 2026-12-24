@@ -43,7 +43,7 @@ const char *usage = R"(usage: nfcxx nix [OPTIONS] COMMAND ...
   flake show|metadata|lock|update|check|init|new|archive|prefetch|prefetch-inputs|clone
   registry list|add|remove|pin|resolve
   nix-shell -p PKG... [--run CMD] [--pure]   a shell with packages of <nixpkgs>; also: nix-shell [FILE|URL] [-A ATTR]
-  nix-build, nix-instantiate, nix-prefetch-url, nix-collect-garbage, nix-store -q|-r   the old commands, in part
+  nix-build, nix-instantiate, nix-prefetch-url, nix-collect-garbage, nix-store, nix-hash, nix-copy-closure   the old commands
   derivation show, path-info, log, hash file|path|convert, why-depends REF#ATTR REF#ATTR
   copy --to|--from STORE [REF#ATTR]...   a binary cache (file://, https://, s3://), another machine (ssh://) or another store's directory
   store gc|delete|verify|repair|optimise|sign|make-content-addressed|add|prefetch-file|ls|cat|dump-path|diff-closures|path-from-hash-part|info
@@ -66,7 +66,7 @@ struct Args {
   std::optional<int> generation;
   Str olderThan;
   Str bundler = "github:NixOS/bundlers";
-  Str outLink = "result", templ, name, flakeRef, profile, hashType = "sha256", hashFormat = "sri";
+  Str outLink = "result", templ, name, flakeRef, profile, hashType = "sha256", hashFormat = "sri", hashMode = "nar";
   Strs keep, unset;
   StrMap set;
   Str phase;
@@ -644,7 +644,7 @@ int cmdOld(int lock) try {
   });
 } catch (std::exception &e) {
   if (!builderFailed) throw;
-  return logMsg(Str("error: ") + e.what()), 100;   // as Nix's old commands end then
+  return logMsg(Str("error: ") + e.what()), builderFailed;   // as Nix's old commands end then
 }
 int cmdNixShell() {
   Json r = developCall("develop");
@@ -1089,9 +1089,9 @@ int cmdHash() {
     Str p = A.pos[k];
     if (s == "file") printHash(hashFile(A.hashType, absPath(p)), A.hashFormat);
     else if (s == "path") {
-      Hasher h(A.hashType);
-      narDump(absPath(p), [&](const char *q, size_t n) { h.update(q, n); });
-      printHash(h.finish(), A.hashFormat);
+      if (A.hashMode == "git") needFeature("git-hashing");
+      else if (A.hashMode != "nar" && A.hashMode != "flat") throw Error("unknown mode '" + A.hashMode + "', expect 'nar', 'flat' or 'git'");
+      printHash(hashPathBy(A.hashMode, A.hashType, absPath(p)), A.hashFormat);
     } else if (s == "convert" || s == "to-sri") printHash(parseHash(p, p.find('-') == Str::npos && p.find(':') == Str::npos ? A.hashType : ""), A.hashFormat);
     else throw Error("'" + s + "' is not a supported 'nix hash' subcommand");
   }
@@ -1408,7 +1408,8 @@ void parseArgs(Strs in) {
       if (a == "--to") A.generation = std::stoi(v);
       else A.priority = std::stoi(v);
     } else if (command == "profile" && a == "--older-than") A.olderThan = val(a);
-    else if (a == "--type" || a == "--hash-algo" || a == "--from") A.hashType = val(a);
+    else if (a == "--type" || a == "--hash-algo" || a == "--from" || (command == "hash" && a == "--algo")) A.hashType = val(a);
+    else if (command == "hash" && a == "--mode") A.hashMode = val(a);
     else if (a == "--sri") A.hashFormat = "sri";
     else if (a == "--base16" || a == "--base32" || a == "--base64") A.hashFormat = a.substr(2);
     else if (a == "--format" || a == "--to") A.hashFormat = val(a);
@@ -1440,7 +1441,7 @@ int dispatch() {
   }
   if (command == "repl") conf.pure = false;
   if (command == "nix-shell") prepareNixShell();
-  if (oldCommand(command)) conf.pure = false, setSearchPath(O.include);
+  if (oldCommand(command)) conf.pure = O.pure.value_or(false), setSearchPath(O.include);
   makeBuiltins();
   registerFetchOps();
   installablePaths = pathsOf, searchRoots = searchFrom;

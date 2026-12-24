@@ -46,6 +46,8 @@ build $builddir/webcache.o: cxx webcache.cpp
 build $builddir/closure.o: cxx closure.cpp
 build $builddir/old.o: cxx old.cpp
 build $builddir/nixstore.o: cxx nixstore.cpp
+build $builddir/nixops.o: cxx nixops.cpp
+build $builddir/show.o: cxx show.cpp
 build $builddir/search.o: cxx search.cpp
 build $builddir/repl.o: cxx repl.cpp
 build $builddir/lineedit.o: cxx lineedit.cpp
@@ -54,5 +56,5 @@ build $root/build/nfcnix: link $builddir/util.o $builddir/host.o $builddir/store
   $builddir/fetch.o $builddir/flake.o $builddir/download.o $builddir/registry.o $builddir/build.o $builddir/helper.o $builddir/shell.o $
   $builddir/storecmd.o $builddir/copy.o $builddir/remote.o $builddir/elsewhere.o $builddir/serve.o $builddir/daemon.o $builddir/builders.o $
   $builddir/webcache.o $builddir/search.o $builddir/repl.o $builddir/lineedit.o $
-  $builddir/closure.o $builddir/old.o $builddir/nixstore.o $builddir/main.o $sqlite/libsqlite3.a $zstd/libzstd.a
+  $builddir/closure.o $builddir/old.o $builddir/nixstore.o $builddir/nixops.o $builddir/show.o $builddir/main.o $sqlite/libsqlite3.a $zstd/libzstd.a
 default $root/build/nfcnix

@@ -71,7 +71,7 @@ t config show system-features --option system-features "b a"; t config show time
 t realisation info "${s[@]}" -f d.nix ca; nix build "${s[@]}" --no-link -f d.nix ca 2>/dev/null; t realisation info "${s[@]}" -f d.nix ca; t realisation info "${s[@]}" --json -f d.nix ca
 
 # limits of a build
-t build "${s[@]}" --no-link -f d.nix silent --max-silent-time 1; said "timed out" | sed "s/.*\(timed out.*\)/\1/; s/;.*//"
+t build "${s[@]}" --no-link -f d.nix silent --max-silent-time 1; said "timed out" | sed "s/ of silence//; s/.*\(timed out.*\)/\1/; s/;.*//"
 t build "${s[@]}" --no-link -f d.nix slow --timeout 1; said "timed out" | sed "s/.*\(timed out.*\)/\1/; s/;.*//"
 t build "${s[@]}" --no-link -f d.nix loud --option max-build-log-size 10000
 # signed as they are built, and the hook

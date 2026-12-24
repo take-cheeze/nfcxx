@@ -1,19 +1,26 @@
-// The commands from before "nix": nix-build, nix-instantiate, nix-prefetch-url, nix-collect-garbage (old.cpp) and nix-store
-// (nixstore.cpp), as far as they are thin fronts of what the others do (docs/notes/nix.md, "The old commands").
+// The commands from before "nix": nix-build, nix-instantiate, nix-prefetch-url, nix-collect-garbage, nix-hash, nix-copy-closure (old.cpp)
+// and nix-store (nixstore.cpp, nixops.cpp), mostly as thin fronts of what the others do (docs/notes/nix.md, "The old commands").
 #pragma once
 #include "eval.hpp"
 
 struct OldOpts {
   Strs attrs, include;
-  bool exprs = false, check = false, dryRun = false, noLink = false;
+  bool exprs = false, check = false, repair = false, dryRun = false, noLink = false;
   Str link = "result", root;                                                                         // -o, --add-root
   bool eval = false, strict = false, json = false, raw = false, readWrite = false, findFile = false;   // nix-instantiate
+  bool parse = false, xml = false, noLocation = false;
   bool printPath = false, unpack = false, executable = false;                                        // nix-prefetch-url
+  bool typed = false;
   Str hashType = "sha256", name;
+  std::optional<bool> pure;
   bool wipe = false;                                                                                 // nix-collect-garbage
   Str olderThan, maxFreed;
-  Str op, query, binding;                                                                            // nix-store
-  bool useOutput = false, forceRealise = false, includeOutputs = false;
+  Str op, binding;                                                                                   // nix-store
+  Strs flags;                                                                                        // of the operation
+  bool noOutput = false, fromStdin = false;
+  bool flat = false, truncate = false;                                                               // nix-hash
+  Str format = "base16", convert;
+  bool from = false, includeOutputs = false, substitute = false, compress = false;                   // nix-copy-closure
 };
 extern OldOpts O;
 
@@ -30,4 +37,21 @@ Str quotedNix(const Str &s);                // S as a Nix string
 Str urlFolder(const Str &url);             // an expression for the unpacked tarball of a URL, channel:NAME or flake:REF
 
 bool nixStoreFlag(const Str &a, const std::function<Str(const Str &)> &val);
-int runNixStore(const Strs &pos, int lockFd);
+int runNixStore(Strs pos, int lockFd);
+Str storePathOf(const Str &arg);              // of a path in the store, or of a link to one
+StrSet withOutputs(const StrSet &closure);    // also the valid outputs of its derivations, with all that they need
+
+// nixops.cpp
+PathInfo validInfo(const Str &path);
+void showTree(const Str &path);
+void showGraph(StrSet paths, bool graphml);
+void exportPaths(const StrSet &paths);   // to standard output
+Strs importPaths(int fd);
+void dumpDb(const Strs &paths);
+// paths that are in the store's folder already, from a text of --dump-db or, without HASHES, --register-validity. AGAIN: also valid ones;
+// CANONICAL: their modes and times are set
+void registerFrom(const Str &text, bool hashes, bool again, bool canonical);
+bool verifyPath(const Str &path);
+int verifyStore(bool contents, bool repair);
+
+Str showExpr(Expr *e);   // show.cpp

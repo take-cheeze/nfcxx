@@ -33,7 +33,7 @@
 #include <unordered_map>
 
 // --- decompression ---
-std::atomic<bool> builderFailed;
+std::atomic<int> builderFailed;
 
 namespace {
 struct Reader {
@@ -1020,38 +1020,38 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
     close(p[1]);
     char b[65536];
     ssize_t n;
-    using Clock = std::chrono::steady_clock;
-    const auto start = Clock::now();
-    auto heard = start;
-    uint64_t logged = 0;
+    auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    const double start = now();
+    double heard = start;
+    uint64_t bytes = 0;
+    const bool limits = conf.timeout || conf.maxSilent;
+    auto stop = [&](const Str &why) { over = why, kill(pid, SIGKILL); };   // what it runs dies with it, and then the pipe ends
+    auto left = [&] {   // seconds until a limit is reached; stops the builder then
+      const double t = now(), all = conf.timeout ? start + (double)conf.timeout - t : 1e6, quiet = conf.maxSilent ? heard + (double)conf.maxSilent - t : 1e6;
+      if (over.empty() && std::min(all, quiet) <= 0) {
+        builderFailed |= 101;
+        stop("timed out after " + std::to_string(all <= 0 ? conf.timeout : conf.maxSilent) + " seconds" + (all <= 0 ? "" : " of silence"));
+      }
+      return over.empty() ? std::min({all, quiet, 1e6}) : 1e6;
+    };
     for (;;) {
-      if (!conf.timeout && !conf.maxSilent) {
-      } else {
-        auto left = [&](uint64_t limit, Clock::time_point from) {   // milliseconds
-          return limit ? (int64_t)limit * 1000 - std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - from).count() : INT64_MAX;
-        };
-        int64_t whole = left(conf.timeout, start), silent = left(conf.maxSilent, heard);
-        if (whole <= 0) over = "timed out after " + std::to_string(conf.timeout) + " seconds";
-        else if (silent <= 0) over = "timed out after " + std::to_string(conf.maxSilent) + " seconds";
-        if (!over.empty()) break;
-        pollfd f{p[0], POLLIN, 0};
-        if (poll(&f, 1, (int)std::min<int64_t>(std::min(whole, silent), 60000)) <= 0) continue;
-      }
-      if ((n = read(p[0], b, sizeof b)) == 0 || (n < 0 && errno != EINTR)) break;
-      if (n < 0) continue;
-      heard = Clock::now();
-      log(Str(b, (size_t)n));
-      if (conf.maxLog && (logged += (uint64_t)n) > conf.maxLog) {
-        over = "wrote more than " + std::to_string(conf.maxLog) + " bytes of log output";
-        break;
-      }
+      pollfd f{p[0], POLLIN, 0};
+      if (const double t = left(); poll(&f, 1, (int)(t * 1000) + 1) == 0) continue;
+      if ((n = read(p[0], b, sizeof b)) == 0) break;
+      if (n < 0 && errno != EINTR) break;
+      if (n < 0 || !over.empty()) continue;
+      heard = now(), bytes += (uint64_t)n, log(Str(b, (size_t)n));
+      if (conf.maxLog && bytes > conf.maxLog) stop("wrote more than " + std::to_string(conf.maxLog) + " bytes of log output");
     }
-    if (!over.empty()) kill(pid, SIGKILL);   // what runs in its namespaces ends with it
     close(p[0]);
-    siginfo_t si;
-    while (waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT) < 0 && errno == EINTR) {}
+    // without taking its number, which may be another's afterwards. The limits also count for a builder that has closed its output
+    for (siginfo_t si{};;) {
+      const int r = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT | (limits ? WNOHANG : 0));
+      if (r < 0 ? errno != EINTR : si.si_pid != 0) break;
+      if (!r) left(), usleep(5000);
+    }
     {
-      std::lock_guard<std::mutex> g(buildersMu);   // its number may be another's afterwards
+      std::lock_guard<std::mutex> g(buildersMu);
       while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
       builders.erase(pid);
     }
@@ -1070,12 +1070,12 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
     return r;
   };
   if (!over.empty()) {
-    tmp.keep = conf.keepFailed, builderFailed = true;
+    tmp.keep = conf.keepFailed;
     throw Error("builder for '" + drvPath + "' " + over + tail());
   }
   if (status) {
     tmp.keep = conf.keepFailed;
-    builderFailed = true;
+    builderFailed |= 100;
     throw Error("builder for '" + drvPath + "' failed " + (WIFEXITED(status) ? "with exit code " + std::to_string(WEXITSTATUS(status)) : "due to signal " + std::to_string(WTERMSIG(status))) + tail());
   }
 
@@ -1117,7 +1117,7 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
   }
   auto contents = [&](const Str &method, const Str &algo, const Str &k, const Str &self, const StrMap &rewrite) {   // their hash
     struct stat st;
-    if (method != "nar" && (lstat(files[k].c_str(), &st) < 0 || !S_ISREG(st.st_mode) || (st.st_mode & S_IXUSR)))
+    if (method != "nar" && method != "git" && (lstat(files[k].c_str(), &st) < 0 || !S_ISREG(st.st_mode) || (st.st_mode & S_IXUSR)))
       throw Error("output path '" + outs[k] + "' should be a non-executable regular file since recursive hashing is not enabled"
                   " (one of outputHashMode={flat,text} is true)");
     if (method == "nar" && algo == "sha256" && self.empty() && rewrite.empty()) return made[k].hash;
@@ -1128,7 +1128,7 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
     PathInfo &i = made[k];
     Hash got = contents(o.method(), o.algo(), k, "", {});
     if (got.hex() != o.hash)
-      throw Error("hash mismatch in fixed-output derivation '" + drvPath + "':\n         specified: " + parseHash(o.hash, o.algo()).sri() +
+      builderFailed |= 102, throw Error("hash mismatch in fixed-output derivation '" + drvPath + "':\n         specified: " + parseHash(o.hash, o.algo()).sri() +
                   "\n            got:    " + got.sri());
     if (!i.refs.empty()) throw Error("fixed-output derivation '" + drvPath + "' is not allowed to refer to other store paths, but its output"
         " refers to:\n  " + joinStr("\n  ", Strs(i.refs.begin(), i.refs.end())));
@@ -1166,7 +1166,7 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
       Str have = store.builtPath(drvPath, k);
       if (!repair.empty() && have != repair) continue;
       if (have != i.path || !(store.query(have)->hash == i.hash)) {
-        tmp.keep = conf.keepFailed;
+        tmp.keep = conf.keepFailed, builderFailed |= 104;
         throw Error("derivation '" + drvPath + "' may not be deterministic: output '" + have + "' differs" +
                     (tmp.keep ? " from '" + hostPath(root + outs[k]) + "'" : ""));
       }
@@ -1279,8 +1279,7 @@ BuildReply buildFor(const Str &drvPath, const Derivation &d) {
       for (auto &[k, o] : d.outputs) {
         if (o.path.empty()) throw Error("derivation '" + drv + "' has no path for its output '" + k + "'");
         if (o.hash.empty()) continue;
-        bool rec = startsWith(o.hashAlgo, "r:");
-        if (!d.fixed() || makeFixedPath(rec, parseHash(o.hash, rec ? o.hashAlgo.substr(2) : o.hashAlgo), d.name) != o.path)
+        if (!d.fixed() || makeCaPath(o.method(), parseHash(o.hash, o.algo()), d.name, {}, false) != o.path)
           throw Error("derivation '" + drv + "' has a wrong path for its output '" + k + "'");
       }
       forget.drv = drv, forget.now();

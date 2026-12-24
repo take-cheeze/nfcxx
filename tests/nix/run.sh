@@ -647,6 +647,25 @@ if [ "$(id -u)" = 0 ] && command -v setpriv >/dev/null; then
     has "unprivileged user: copy" "rc 0" "$o"; has "unprivileged user: optimise" "hard-linking" "$o"; fi
 fi
 
+# --- nix-store and other low-level commands; Git's hashes ---------------------------------------------------------------
+if [ "$(uname -m)" = x86_64 ]; then
+  eq "nix-store, nix-hash, nix-copy-closure, --parse, --xml and Git's hashes are stock Nix's" "$(cat $t/store.expected)" "$(mkdir $tmp/low; cd $tmp/low; $t/store.sh $N 2>&1)"
+  ( export NFCXX_NIX_STORE=$tmp/low/store; cd $tmp/low; drv=$($N nix-instantiate b.nix -A c 2>/dev/null)
+    into() { NFCXX_NIX_STORE=$tmp/low/$1 $N "${@:2}"; }
+    $N nix-store --export $($N nix-store -qR $drv) > drvs; into third nix-store --import < drvs | wc -l; into third nix-build $drv --no-out-link 2>/dev/null
+    # a derivation that names the output of another one
+    f=/nix/store/$(printf '%032d' 0)-x.drv; { $N nix-store --dump-db $drv; } | sed "s,^$drv$,$f," > reg
+    sed "s,/nix/store/[a-z0-9]*-c\",/nix/store/$(printf '%032d' 1)-c\",g" store$drv > store$f; $N nix-store --register-validity --reregister --hash-given < reg 2>&1
+    rm store$f; b=$($N nix-build b.nix -A b --no-out-link 2>/dev/null); echo "b: $(into far nix-store -q --size $b) $($N nix-store -q --size $b)"
+    echo "a builder that closes its output: $($N nix-build --timeout 1 -E 'derivation { name = "quiet"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "exec >&- 2>&-; while :; do :; done" ]; }' 2>&1; echo $?)" ) > low.out
+  has "a build's time ends when it has closed its output too" "timed out after 1 seconds
+101" "$(cat low.out)"
+  has "nix-store --import: derivations" "3
+/nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c" "$(cat low.out)"
+  has "nix-store --register-validity: a derivation with a wrong output" "has incorrect output" "$(cat low.out)"
+  has "nix-copy-closure --include-outputs" "b: 168 168" "$(cat low.out)"
+fi
+
 # --- bundle, fetchClosure, fingerprints, the old commands ---------------------------------------------------------------
 eq "bundle, fetchClosure, fingerprints and the old commands are stock Nix's" "$(cat $t/misc.expected)" "$(mkdir $tmp/misc; cd $tmp/misc; $t/misc.sh $N 2>&1)"
 eq "stores elsewhere, nar, config, logs, signatures and limits are stock Nix's" "$(cat $t/place.expected)" "$(mkdir $tmp/place $tmp/place-store; cd $tmp/place; NFCXX_NIX_STORE=$tmp/place-store $t/place.sh $N 2>&1)"
@@ -668,10 +687,11 @@ has "config show: no secrets" "access-tokens = github.com=(hidden)" "$($N config
 has "config check" "[PASS] The store can be written." "$($N config check)"
 cd $tmp/misc
 eq "the old commands: through nfcxx" "hi hi" "$(cat $NFCXX_NIX_STORE$($root/nfcxx nix-build --no-out-link one.nix 2>&1)) $(cat $NFCXX_NIX_STORE$($root/nfcxx nix nix-build --no-out-link one.nix 2>&1))"
-mkdir bin; for c in nix-build nix-instantiate nix-store nix-prefetch-url nix-collect-garbage; do ln -s $N bin/$c; done
+mkdir bin; for c in nix-build nix-instantiate nix-store nix-prefetch-url nix-collect-garbage nix-hash nix-copy-closure; do ln -s $N bin/$c; done
 eq "the old commands: links of their names" "$($N nix-build --no-out-link one.nix 2>&1) 5" "$(bin/nix-build --no-out-link one.nix 2>&1) $(bin/nix-instantiate --eval -A n 2>&1)"
-for l in "nix-store --tree" "nix-store --import" "nix-instantiate --parse one.nix" "nix-prefetch-url -A x" "nix-prefetch-url mirror://gnu/x" "nix-build --hash-algo md5"; do
+for l in "nix-store --tree" "nix-store --list" "nix-instantiate --restrict-eval --eval -E 1" "nix-build --run-env one.nix" "nix-copy-closure" "nix-build --hash-algo md5"; do
   o=$($N $l 2>&1); rc=$?; [ $rc = 1 ] && [[ $o == *error:* ]] && ok "$l: an error" || bad "$l: an error" "rc $rc $o"; done
+eq "the old commands: nix-hash" "$($N nix-hash one.nix) $($N nix-hash one.nix)" "$(bin/nix-hash one.nix) $($root/nfcxx nix-hash one.nix)"
 # garbage: what a link or a profile holds stays
 ( export NFCXX_NIX_STORE=$PWD/gc; $N nix-build -A a -o kept >/dev/null 2>&1; b=$($N nix-build -E "$(sed 's/-c. "echo hi/&x/;s/hi/other/' one.nix)" --no-out-link 2>/dev/null)
   $N nix-collect-garbage -d > gc.log 2>&1; echo "$? $(cat kept 2>/dev/null) $([ -e $NFCXX_NIX_STORE$b ] && echo there || echo gone)" > gc.out )

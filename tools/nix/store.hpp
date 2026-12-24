@@ -15,6 +15,8 @@ inline const Str storeDir = "/nix/store";
 void narDump(const Str &path, const Sink &sink, const PathFilter &filter = nullptr);
 void narRestore(const Source &src, const Str &dest);
 Hash narHash(const Str &path, uint64_t *size = nullptr, const PathFilter &filter = nullptr);
+Hash gitHash(const Str &path, const Str &algo);   // the id of the blob or tree that Git would have for it; a folder may be empty here
+Hash hashPathBy(const Str &method, const Str &algo, const Str &path);   // "nar", "flat", "text" or "git"
 void copyTree(const Str &from, const Str &to, const PathFilter &filter = nullptr);   // what a NAR keeps: exec bits and links
 void canonicalise(const Str &path);   // read-only modes and mtime 1
 void installPath(const Str &tmp, const Str &path);   // canonicalises TMP and moves it to PATH
@@ -30,11 +32,12 @@ Str makeStorePath(const Str &type, const Hash &sha256, const Str &name);
 Str makeOutputPath(const Str &id, const Hash &h, const Str &name);
 Str makeFixedPath(bool recursive, const Hash &h, const Str &name, const StrSet &refs = {}, bool self = false);
 Str makeTextPath(const Str &name, const Hash &h, const StrSet &refs);
-// the path and the "ca" of what has the hash H by METHOD ("nar", "flat" or "text"); one that refers to itself has SELF
+// the path and the "ca" of what has the hash H by METHOD ("nar", "flat", "text" or "git"); one that refers to itself has SELF
 Str makeCaPath(const Str &method, const Hash &h, const Str &name, const StrSet &refs, bool self);
 Str caText(const Str &method, const Hash &h);
 Str outputName(const Str &drvName, const Str &out);   // of its store path
 Str hashPart(const Str &path);
+Str folded(const Hash &h);   // in 20 bytes
 
 // Strings that stand for paths not known yet: of a derivation's own output, and of an output of REF, which is a derivation's path or,
 // for one that is itself built, "DRV!OUTPUT"
@@ -70,9 +73,10 @@ struct PathInfo {
 void checkContents(const PathInfo &i, const Str &file);   // throws when FILE is not what I's content address names
 
 struct DrvOutput {
-  // hashAlgo: with "r:" for a NAR and "text:" for a text; the hash: "" when only the build shows it, "impure" when each build may differ
+  // hashAlgo: with "r:" for a NAR, "text:" for a text and "git:" for Git's hash; the hash: "" when only the build shows it, "impure" when each build may differ
   Str path, hashAlgo, hash;
-  Str method() const { return hashAlgo.compare(0, 2, "r:") == 0 ? "nar" : hashAlgo.compare(0, 5, "text:") == 0 ? "text" : "flat"; }
+  Str method() const { return hashAlgo.compare(0, 2, "r:") == 0 ? "nar" : hashAlgo.compare(0, 5, "text:") == 0 ? "text"
+      : hashAlgo.compare(0, 4, "git:") == 0 ? "git" : "flat"; }
   Str algo() const { return hashAlgo.substr(hashAlgo.rfind(':') + 1); }
 };
 struct Realisation {   // what an output of a derivation was: ID is a hash of the derivation, not of its file
@@ -112,7 +116,7 @@ struct Store {
   void reopen();
   bool valid(const Str &path);
   std::optional<PathInfo> query(const Str &path);
-  void registerPaths(const std::vector<PathInfo> &infos);
+  void registerPaths(const std::vector<PathInfo> &infos, bool again = false);   // AGAIN: also what is valid already gets the new information
   bool noDrvs = false;   // --read-only: derivations get their paths and are not written
   StrSet referrers(const Str &path);
   size_t addSigs(const Str &path, const Strs &sigs);   // how many are new
@@ -127,7 +131,8 @@ struct Store {
   // add contents; each returns the store path
   Str addText(const Str &name, const Str &text, const StrSet &refs);
   Str addPath(const Str &name, const Str &src, bool recursive = true, const Str &algo = "sha256", const PathFilter &filter = nullptr);
-  Str addPathOnce(const Str &name, const Str &src, bool recursive, const Str &algo, const PathFilter &filter);
+  Str addPathBy(const Str &method, const Str &name, const Str &src, const Str &algo, const PathFilter &filter = nullptr);
+  Str addPathOnce(const Str &method, const Str &name, const Str &src, const Str &algo, const PathFilter &filter);
   Str addDerivation(const Derivation &d);
   const Derivation &readDrv(const Str &path);
   // hashes for output paths; an input-addressed derivation has one for all its outputs, under "". Deferred: its paths are not known

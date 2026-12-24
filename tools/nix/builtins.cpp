@@ -163,7 +163,8 @@ static void derivationStrict(ARGS) {
     StrSet outputs{"out"};
     auto setMode = [&](const Str &m) {
       if (m == "text") needFeature("dynamic-derivations", "text-hashed derivation '" + name + "', outputHashMode = \"text\"");
-      else if (m != "" && m != "flat" && m != "recursive" && m != "nar") throw EvalError("outputHashMode '" + m + "' is not supported");
+      else if (m == "git") needFeature("git-hashing");
+      else if (m != "" && m != "flat" && m != "recursive" && m != "nar") throw EvalError("invalid value '" + m + "' for 'outputHashMode' attribute");
       outMode = m;
     };
     auto setOutputs = [&](const Strs &l) {
@@ -242,10 +243,9 @@ static void derivationStrict(ARGS) {
     checkName(name);
     if (outHash) {
       if (outputs != StrSet{"out"}) throw EvalError("multiple outputs are not supported in fixed-output derivations", p);
-      bool rec = outMode == "recursive" || outMode == "nar";
+      const Str method = outMode.empty() ? "flat" : outMode == "recursive" ? "nar" : outMode;
       Hash h = parseHashAllowEmpty(*outHash, outAlgo);
-      DrvOutput x{makeCaPath(rec ? "nar" : outMode == "text" ? "text" : "flat", h, name, {}, false),
-                  (rec ? "r:" : outMode == "text" ? "text:" : "") + h.algo, h.hex()};
+      DrvOutput x{makeCaPath(method, h, name, {}, false), (method == "nar" ? "r:" : method == "flat" ? "" : method + ":") + h.algo, h.hex()};
       d.env["out"] = x.path;
       d.outputs["out"] = x;
     } else if (contentAddressed || impure) {
@@ -253,7 +253,7 @@ static void derivationStrict(ARGS) {
       const Str algo = outAlgo.empty() ? "sha256" : outAlgo;
       hashSize(algo);   // throws when there is no such one
       for (auto &x : outputs) {
-        d.outputs[x] = {"", (outMode == "flat" ? "" : outMode == "text" ? "text:" : "r:") + algo, impure ? "impure" : ""};
+        d.outputs[x] = {"", (outMode == "flat" ? "" : outMode == "text" || outMode == "git" ? outMode + ":" : "r:") + algo, impure ? "impure" : ""};
         d.env[x] = placeholder(x);
       }
     } else {
@@ -347,71 +347,88 @@ static Str xmlAttr(std::string_view s) {
     }
   return r + '"';
 }
-static void toXml(Value &v, CtxSet &ctx, Pos p, Str &r, size_t ind, StrSet &seen) {
-  force(v, p);
-  const Str in(2 * ind, ' ');
-  auto line = [&](const Str &s) { r += in + "<" + s + ">\n"; };
-  auto one = [&](const char *t, const Str &x) { line(Str(t) + " value=" + xmlAttr(x) + " /"); };
-  auto attrs = [&] {
+namespace {
+struct XmlWriter {
+  CtxSet &ctx;
+  bool deep, places;
+  Str r = "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n";
+  StrSet seen = {};   // derivations already written, by path
+
+  // <TAG ...>, with the attributes in the order of their names, as in Nix
+  void open(size_t ind, const char *tag, StrMap attrs, Pos place = 0, const char *end = "") {
+    if (places && place) {
+      const PosInfo i = posInfo(place);
+      if (!i.file.empty()) attrs["path"] = i.file;
+      if (i.line) attrs["line"] = std::to_string(i.line), attrs["column"] = std::to_string(i.col);
+    }
+    r += Str(2 * ind, ' ') + "<" + tag;
+    for (auto &[k, x] : attrs) r += " " + k + "=" + xmlAttr(x);
+    r += Str(end) + ">\n";
+  }
+  void close(size_t ind, const char *tag) { r += Str(2 * ind, ' ') + "</" + tag + ">\n"; }
+  void attrs(Value &v, size_t ind) {
     for (auto *a : v.at->sorted()) {
-      r += in + "  <attr name=" + xmlAttr(symName(a->name)) + ">\n";
-      toXml(*a->v, ctx, a->pos, r, ind + 2, seen);
-      r += in + "  </attr>\n";
+      open(ind, "attr", {{"name", symName(a->name)}}, a->pos);
+      write(*a->v, a->pos, ind + 1);
+      close(ind, "attr");
     }
-  };
-  switch (v.tag()) {
-    case tInt: one("int", std::to_string(v.i)); break;
-    case tFloat: {
-      char b[64];
-      snprintf(b, sizeof b, "%g", v.d);
-      one("float", b);
-      break;
-    }
-    case tBool: one("bool", v.i ? "true" : "false"); break;
-    case tNull: line("null /"); break;
-    case tString: addCtx(ctx, v.s), one("string", Str(v.sv())); break;
-    case tPath: one("path", Str(v.sv())); break;
-    case tAttrs:
-      if (isDerivation(v)) {
-        Str drv, h = "derivation";
+  }
+  void write(Value &v, Pos p, size_t ind) {
+    if (deep) force(v, p);
+    auto one = [&](const char *t, const Str &x) { open(ind, t, {{"value", x}}, 0, " /"); };
+    switch (v.tag()) {
+      case tInt: return one("int", std::to_string(v.i));
+      case tFloat: return one("float", printValue(v));
+      case tBool: return one("bool", v.i ? "true" : "false");
+      case tNull: return open(ind, "null", {}, 0, " /");
+      case tString: return addCtx(ctx, v.s), one("string", Str(v.sv()));
+      case tPath: return one("path", Str(v.sv()));
+      case tAttrs: {
+        if (!isDerivation(v)) {
+          open(ind, "attrs", {});
+          attrs(v, ind + 1);
+          return close(ind, "attrs");
+        }
+        StrMap m;
         for (auto *n : {"drvPath", "outPath"})
           if (auto *a = v.at->find(intern(n))) {
-            force(*a->v, a->pos);
-            if (a->v->tag() != tString) continue;
-            h += Str(" ") + n + "=" + xmlAttr(a->v->sv());
-            if (n[0] == 'd') drv = Str(a->v->sv());
+            if (deep) force(*a->v, a->pos);
+            if (a->v->tag() == tString) m[n] = Str(a->v->sv());
           }
-        line(h);
-        if (!drv.empty() && seen.insert(drv).second) attrs();
-        else r += in + "  <repeated />\n";
-        r += in + "</derivation>\n";
-      } else {
-        line("attrs");
-        attrs();
-        r += in + "</attrs>\n";
+        open(ind, "derivation", m, v.at->pos);
+        if (m.count("drvPath") && seen.insert(m["drvPath"]).second) attrs(v, ind + 1);
+        else open(ind + 1, "repeated", {}, 0, " /");
+        return close(ind, "derivation");
       }
-      break;
-    case tList:
-      line("list");
-      for (size_t i = 0; i < v.size(); i++) toXml(*v.l[i], ctx, p, r, ind + 1, seen);
-      r += in + "</list>\n";
-      break;
-    case tLambda: {
-      auto *l = v.lambda();
-      line("function");
-      if (l->hasFormals) {
-        r += in + "  <attrspat" + (l->arg ? " name=" + xmlAttr(symName(l->arg)) : "") + (l->ellipsis ? " ellipsis=\"1\"" : "") + ">\n";
-        Strs n;
-        for (auto &f : l->formals) n.push_back(symName(f.name));
-        std::sort(n.begin(), n.end());
-        for (auto &x : n) r += in + "    <attr name=" + xmlAttr(x) + " />\n";
-        r += in + "  </attrspat>\n";
-      } else r += in + "  <varpat name=" + xmlAttr(symName(l->arg)) + " />\n";
-      r += in + "</function>\n";
-      break;
+      case tList:
+        open(ind, "list", {});
+        for (size_t i = 0; i < v.size(); i++) write(*v.l[i], p, ind + 1);
+        return close(ind, "list");
+      case tLambda: {
+        auto *l = v.lambda();
+        open(ind, "function", {}, l->pos);
+        StrMap m;
+        if (l->arg) m["name"] = symName(l->arg);
+        if (l->hasFormals) {
+          if (l->ellipsis) m["ellipsis"] = "1";
+          open(ind + 1, "attrspat", m);
+          StrSet names;
+          for (auto &f : l->formals) names.insert(symName(f.name));
+          for (auto &n : names) open(ind + 2, "attr", {{"name", n}}, 0, " /");
+          close(ind + 1, "attrspat");
+        } else open(ind + 1, "varpat", m, 0, " /");
+        return close(ind, "function");
+      }
+      default: open(ind, "unevaluated", {}, 0, " /");
     }
-    default: line("unevaluated /");
   }
+};
+}  // namespace
+Str toXmlText(Value &v, CtxSet &ctx, Pos p, bool deep, bool places) {
+  XmlWriter w{ctx, deep, places};
+  force(v, p);
+  w.write(v, p, 1);
+  return w.r + "</expr>\n";
 }
 void makeBuiltins() {
   AttrsBuilder b;
@@ -1036,10 +1053,7 @@ void makeBuiltins() {
   });
   def("toXML", 1, [](ARGS) {
     CtxSet c;
-    StrSet seen;   // derivations already written, by path
-    Str r = "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n";
-    toXml(*a[0], c, p, r, 1, seen);
-    o.mkStr(r + "</expr>\n", c);
+    o.mkStr(toXmlText(*a[0], c, p, true, false), c);
   });
 
   // --- contexts ---

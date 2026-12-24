@@ -379,12 +379,12 @@ pid_t collectorClient = 0;
 namespace {
 struct Collector {
   StrSet live, busy;   // paths, closed; hash parts of paths that are being made
-  std::map<Str, Str> from;   // what a root is, and its path
-  bool add(Str p, const Str &root) {
+  std::map<Str, StrSet> links;   // the roots, with what has them there
+  bool add(Str p, const Str &from) {
     if (startsWith(p, storeRoot + "/nix/store/")) p = p.substr(storeRoot.size());
     if (!inStore(p)) return false;
     Str s = p.substr(0, p.find('/', 11));
-    if (isStorePath(s) && store.valid(s)) live.insert(s), from[root] = s;
+    if (isStorePath(s) && store.valid(s)) live.insert(s), links[s].insert(from);
     return true;
   }
   void roots(const Str &p, int depth = 0) {
@@ -394,7 +394,7 @@ struct Collector {
       for (auto &n : listDir(p)) roots(p + "/" + n, depth + 1);
     } else if (S_ISLNK(st.st_mode)) {
       Str t = readLink(p);
-      if (add(t, p)) return;
+      if (add(t, hostPath(p))) return;
       t = canonPath(t[0] == '/' ? t : dirName(p) + "/" + t);
       if (!exists(t)) {
         if (startsWith(p, "/nix/var/nix/gcroots/auto/")) unlink(p.c_str());   // its result link is gone
@@ -421,7 +421,7 @@ struct Collector {
       for (size_t p = 0; (p = all.find("/nix/store/", p)) != Str::npos; p += 11) {
         size_t e = p + 11;
         while (e < all.size() && (isalnum((unsigned char)all[e]) || (all[e] && strchr("+-._?=", all[e])))) e++;
-        add(all.substr(p, e - p), "{program:" + n + "}");
+        add(all.substr(p, e - p), "/proc/" + n);
       }
     }
   }
@@ -439,7 +439,7 @@ struct Collector {
         Str all = readFile(f);
         for (size_t p = 0, e; (e = all.find('\0', p)) != Str::npos; p = e + 1) {
           Str s = all.substr(p, e - p);
-          if (isStorePath(s)) busy.insert(s.substr(11, 32)), add(s, "{temp:" + n + "}");
+          if (isStorePath(s)) busy.insert(s.substr(11, 32)), add(s, "/nix/var/nix/temproots/" + n);
         }
       }
       close(fd);
@@ -463,6 +463,7 @@ struct Collector {
           if (auto x = store.outputPath(p, k)) keep(*x);
     }
   }
+  Collector() { roots("/nix/var/nix/gcroots"), roots("/nix/var/nix/profiles"), programs(); }   // only the roots
   // takes the collector's lock alone. IGNORE: only what processes use now counts, not the roots
   Collector(int lockFd, bool ignore, bool closed = true, bool all = false) {
     if (flock(lockFd, LOCK_EX | LOCK_NB) < 0) {
@@ -513,6 +514,7 @@ struct Collector {
   }
 };
 }  // namespace
+std::map<Str, StrSet> gcRoots() { return Collector().links; }
 
 void Collector::collect(std::optional<uint64_t> max, StrSet *gone) {
   StrSet dead;
@@ -537,12 +539,24 @@ void Collector::collect(std::optional<uint64_t> max, StrSet *gone) {
 }
 static int storeGc(int lockFd) {
   if (S.max && S.dryRun) throw Error("options --max and --dry-run cannot be combined");
+  if (!S.show.empty() && (S.max || S.dryRun)) throw Error("the roots, or what is live or dead, are shown without a limit for what to delete");
+  if (S.show == "roots") {
+    std::set<std::pair<Str, Str>> all;
+    for (auto &[p, from] : gcRoots())
+      for (auto &l : from) all.insert({l, p});
+    for (auto &[l, p] : all) printf("\"%s\" -> %s\n", l.c_str(), p.c_str());
+    return 0;
+  }
   Collector c(lockFd, false, true, true);
-  if (S.dryRun) {
+  if (S.show == "live") {
+    for (auto &p : c.live) puts(p.c_str());
+    return 0;
+  }
+  if (S.dryRun || !S.show.empty()) {
     size_t n = 0;
     for (auto &p : store.allPaths())
       if (!c.live.count(p)) puts(p.c_str()), n++;
-    printf("%zu store paths would be deleted\n", n);
+    if (S.show.empty()) printf("%zu store paths would be deleted\n", n);
     return 0;
   }
   c.collect(S.max);
@@ -568,7 +582,12 @@ static int storeDelete(const Strs &pos, int lockFd) {
   deletePaths(c, want, S.ignoreLiveness);
   return c.finish();
 }
-std::map<Str, Str> collectorRoots(int lockFd) { return Collector(lockFd, false, false).from; }
+std::map<Str, Str> collectorRoots(int lockFd) {
+  std::map<Str, Str> r;
+  for (auto &[p, from] : Collector(lockFd, false, false).links)
+    for (auto &l : from) r[startsWith(l, storeRoot + "/nix/") ? l.substr(storeRoot.size()) : l] = p;
+  return r;
+}
 Collected collectFor(Collect what, const StrSet &paths, std::optional<uint64_t> max, int lockFd) {
   Collector c(lockFd, false, true, what != Collect::these);
   Collected r;
@@ -809,22 +828,16 @@ static int storeAdd(const Str &sub, const Strs &pos) {
   if (pos.empty()) throw Error("'nix store " + sub + "' needs a path");
   Str mode = !S.mode.empty() ? S.mode : sub == "add-file" ? "flat" : "nar", algo = S.hashType.empty() ? "sha256" : S.hashType;
   hashSize(algo);
-  if (mode != "nar" && mode != "flat" && mode != "text") throw Error("unknown mode '" + mode +
-      "', expect 'nar', 'flat' or 'text' ('git' is not supported)");
+  if (mode != "nar" && mode != "flat" && mode != "text" && mode != "git") throw Error("unknown mode '" + mode + "', expect 'nar', 'flat', 'text' or 'git'");
   if (mode == "text" && algo != "sha256") throw Error("the mode 'text' needs the hash algorithm sha256");
+  if (mode == "git") needFeature("git-hashing");
   for (auto &a : pos) {
     Str p = absPath(a), name = S.name.empty() ? baseName(p) : S.name;
     if (!exists(p)) throw Error("path '" + p + "' does not exist");
-    if (mode != "nar" && isDir(p)) throw Error("'" + p + "' is a directory: the mode '" + mode + "' is for files");
+    if (mode != "nar" && mode != "git" && isDir(p)) throw Error("'" + p + "' is a directory: the mode '" + mode + "' is for files");
     checkName(name);
-    Str r;
-    if (S.dryRun) {
-      Hasher h(algo);
-      if (mode == "nar") narDump(p, [&](const char *q, size_t n) { h.update(q, n); });
-      Hash x = mode == "nar" ? h.finish() : hashFile(algo, p);
-      r = mode == "text" ? makeTextPath(name, x, {}) : makeFixedPath(mode == "nar", x, name);
-    } else r = mode == "text" ? store.addText(name, readFile(p), {}) : store.addPath(name, p, mode == "nar", algo);
-    puts(r.c_str());
+    puts((S.dryRun ? makeCaPath(mode, hashPathBy(mode, algo, p), name, {}, false) : mode == "text" ? store.addText(name, readFile(p), {})
+        : store.addPathBy(mode, name, p, algo)).c_str());
   }
   return 0;
 }

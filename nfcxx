@@ -5,7 +5,7 @@
 # here: that one cost a Ruby start with RubyGems (about 40 ms) on every compile. A RUBY other than this Ruby still runs it.
 require "rbconfig"
 # "nfcxx nix ...", "nfcxx nix-shell ..." and the other old commands: the user-space Nix (tools/nix, docs/notes/nix.md), no compile
-if %w[nix nix-shell nix-build nix-instantiate nix-store nix-prefetch-url nix-collect-garbage nix-daemon].include?(ARGV[0])
+if %w[nix nix-shell nix-build nix-instantiate nix-store nix-prefetch-url nix-collect-garbage nix-hash nix-copy-closure nix-daemon].include?(ARGV[0])
   load File.join(__dir__, "scripts", "nfcxx-nix.rb")
   exit
 end

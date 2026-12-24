@@ -265,9 +265,7 @@ bool buildRemotely(const Str &drv, const BuildPlace &p) {
         else if (!i.contentAddressed() || !startsWith(i.ca, caText(o.method(), {o.algo(), ""})))
           throw Error("the output '" + o.path + "' is not named by its contents as the derivation wants it");
         if (d.fixed()) {
-          bool rec = startsWith(o.hashAlgo, "r:");
-          i.ca = "fixed:" + Str(rec ? "r:" : "") + parseHash(o.hash, rec ? o.hashAlgo.substr(2) : o.hashAlgo).algo + ":" +
-                 parseHash(o.hash, rec ? o.hashAlgo.substr(2) : o.hashAlgo).base32();
+          i.ca = caText(o.method(), parseHash(o.hash, o.algo()));
           if (!i.refs.empty() || !i.contentAddressed()) throw Error("the output '" + o.path + "' is not what its hash says");
         }
         if (!store.valid(o.path)) {

@@ -16,7 +16,7 @@ nfcxx nix flake lock         # also: show metadata update check init new archive
 nfcxx nix registry add n ~/x # also: list remove pin resolve
 nfcxx nix enter -- ./result/bin/prog
 nfcxx nix bundle nixpkgs#hello   # one file that runs without a store; --bundler FLAKE, -o LINK
-nfcxx nix-build -A hello '<nixpkgs>'   # also: nix-instantiate, nix-store, nix-prefetch-url, nix-collect-garbage
+nfcxx nix-build -A hello '<nixpkgs>'   # also: nix-instantiate, nix-store, nix-hash, nix-copy-closure, nix-prefetch-url, nix-collect-garbage
 ```
 
 Installed packages (`nix profile`):
@@ -27,7 +27,7 @@ export PATH="$HOME/.local/share/nfcxx/nix/bin:$PATH" # in the shell's start file
 rg pattern
 ```
 
-A link named `nix`, `nix-shell`, `nix-build`, `nix-instantiate`, `nix-store`, `nix-prefetch-url` or `nix-collect-garbage` to
+A link named `nix`, `nix-shell`, `nix-build`, `nix-instantiate`, `nix-store`, `nix-prefetch-url`, `nix-hash`, `nix-copy-closure` or `nix-collect-garbage` to
 `build/nfcnix` works as the command itself.
 
 `develop`, `shell` (`env shell`), `run` and `enter` take `--ignore-env` (`-i`) with `--keep-env-var NAME` (`-k`), `--set-env-var NAME VALUE`
@@ -137,17 +137,35 @@ end up there: that needs no signature. `toPath = ""` is an error that says what 
 
 ## The old commands
 
-`old.cpp` and `nixstore.cpp` have as much of them as is thin: `nfcxx nix-build ...`, `nfcxx nix nix-build ...` or a link of that name.
-Output, names of links and exit codes are stock Nix's (100: a build failed).
+`old.cpp`, `nixstore.cpp`, `nixops.cpp` and `show.cpp`: `nfcxx nix-build ...`, `nfcxx nix nix-build ...` or a link of that name. Output, names
+of links and exit codes are stock Nix's: 100 when a builder failed, 101 when it took too long, 102 for a wrong hash of a fixed output, 104 when
+`--check` gives another result, and these combined with `-k`. The `nix` commands end with 1.
 
-- `nix-build`, `nix-instantiate`: `[FILE|URL|<name>]...`, `-A`, `-E`, `-I`, `--arg`, `--argstr`; `-o`, `--no-out-link`, `--dry-run`; `--add-root`,
-  `--indirect`, `--eval` with `--strict`, `--json`, `--raw`; `--find-file`. `--eval --json` evaluates everything, also without `--strict`.
-- `nix-store`: `-r` (`--add-root`, `--dry-run`, `--check`), `-q` with `--outputs`, `--requisites`, `--references`, `--referrers`,
-  `--referrers-closure`, `--deriver`, `--binding`, `--hash`, `--size`; `--add`, `--dump`, `--read-log`, `--gc`, `--delete`; `--serve` ("Other machines").
-- `nix-prefetch-url`: `--type`, `--name`, `--print-path`, `--unpack`, `--executable`, an expected hash.
+- `nix-build`, `nix-instantiate`: `[FILE|URL|<name>]...`, `-A`, `-E`, `-I`, `--arg`, `--argstr`, `--arg-from-file`, `--arg-from-stdin`, `--dry-run`,
+  `--repair`; `-o`, `--no-out-link`, `--check`; `--add-root`, `--eval` with `--strict`, `--json`, `--raw`, `--xml` (`--no-location`); `--find-file`.
+  `--eval --json` evaluates everything, also without `--strict`. `--parse` prints an expression in Nix's own form.
+- `nix-store`: `-r` (`--check`, `--repair`, `--ignore-unknown`, `--no-output`), `-q` with all of Nix's questions, `--add`, `--add-fixed`,
+  `--print-fixed-path`, `--dump`, `--restore`, `--export`, `--import`, `--gc` (`--print-roots`, `--print-live`, `--print-dead`, `--max-freed`), `--delete`,
+  `--verify`, `--verify-path`, `--repair-path`, `--check-validity`, `--optimise`, `--read-log`, `--print-env`, `--dump-db`, `--load-db`,
+  `--register-validity`, `--generate-binary-cache-key`, `--init`, `--stdin`; `--serve` ("Other machines").
+- `--import` takes paths without a signature and says nothing about their origin, as Nix does for who may write to the store: here that is
+  always so. `--import`, `--load-db` and `--register-validity` check names, hashes' lengths, references, and that a derivation names its own outputs.
+  `--load-db` wants the files to be there, and does not compare them with the hash (`--verify --check-contents` does).
+- `nix-hash`: `--type` (md5, sha1, sha256, sha512), `--flat`, `--truncate`, `--base16|32|64`, `--sri`, `--to-base16|32|64`, `--to-sri`.
+- `nix-copy-closure [--to|--from] [USER@]HOST PATH...`: `copy` over `ssh://`, without signatures; `--gzip`, `-s`, `--include-outputs` (which stock Nix
+  2.34 takes and ignores). `--dry-run` is an error; stock Nix takes it and copies.
+- `nix-prefetch-url`: `--type`, `--name`, `--print-path`, `--unpack`, `--executable`, an expected hash; `-A ATTR [FILE]` takes the first of the
+  `urls` there; `mirror://NAME/FILE` uses the list in `<nixpkgs>`, one place after the other (stock Nix tries the first only).
 - `nix-collect-garbage`: `-d`, `--delete-older-than`, `--max-freed`, `--dry-run`.
-- Not there, each an error: other operations of `nix-store` (`--tree`, `--graph`, `--roots`, `--import`, ...), `nix-instantiate --parse` and `--xml`,
-  `nix-prefetch-url -A` and `mirror://`, `nix-env`, `nix-channel`, `nix-hash`.
+- Settings are options of all of them (`--timeout 60`, `--no-keep-outputs`). `timeout`, `max-silent-time` and `max-build-log-size` count in `nix.conf`
+  and for the `nix` commands too, and are sent to `ssh://` builders. `--no-sandbox` has no effect, with a warning; `--restrict-eval` is an error.
+- Not there: `nix-env`, `nix-channel`, `nix-build --run-env`.
+
+## Git's hashes
+
+With the feature `git-hashing`, `outputHashMode = "git"` (fixed and content-addressed outputs), `store add --mode git` and `hash path --mode git` name a
+file or folder by the id that Git has for it as a blob or tree, with `sha1` or `sha256` (`gitHash` in `store.cpp`). Unlike in Git, empty folders
+count. Such a path refers to no others. `hash path` has `--mode nar|flat|git` and `--algo`. `builtins.path` has no such mode in Nix 2.34 either.
 
 ## Registries
 
@@ -190,7 +208,7 @@ curl's business: it matches host names, whatever the port.
 - `store delete PATH... [--ignore-liveness]`: deletes all the paths, or none if a root, a running program, another path or a process that has it
   locked needs one of them. `--ignore-liveness` ignores the roots and running programs, not the rest. `store gc --max SIZE` stops after
   that much; files that `store optimise` linked count only at the end, so it can delete more.
-- `store add [--mode nar|flat|text] [--hash-algo A]`, `store prefetch-file [--executable] [--unpack] [--expected-hash H] [--hash-type A]`.
+- `store add [--mode nar|flat|text|git] [--hash-algo A]`, `store prefetch-file [--executable] [--unpack] [--expected-hash H] [--hash-type A]`.
 - `copy --to|--from STORE`: a binary cache in a directory (`file://DIR?compression=xz|zstd|none&secret-key=FILE`, the parameters with `--to`
   only), on the web (`https://`, `http://`; with `--to` by PUT, with the name and password of `netrc-file`) or in S3 (below), another store's directory
   (`DIR`, `local?root=DIR`; a second `nfcnix` works there), or another machine (`ssh://`, `ssh-ng://`, below). With both `--from` and `--to`
@@ -294,7 +312,7 @@ nix copy --to ssh-ng://box ./result     # box starts "nix-daemon --stdio"
   paths are right, and that it is none of the obsolete requests, which end the connection with an error. Messages are sent without control
   characters.
 - The daemon speaks version 1.35 of the protocol, to which newer clients go down. The experimental features are the daemon's, not the client's.
-- **Not there**: `outputHashMode = "git"`. `--daemon` and `--process-ops` are taken and change nothing.
+- `--daemon` and `--process-ops` are taken and change nothing.
   A client's `verify` reports paths that are gone and does not forget them.
 
 ### S3
@@ -371,7 +389,8 @@ stock Nix read our bucket and us read its.
 builds with stock Nix as the client and as the server, the choice of the machine for 26 settings as stock Nix made it, and a server that sends wrong answers.
 `daemon.sh` has our daemon with this tool, stock Nix and `raw.rb`, which sends wrong requests, as clients: by a socket, by an `ssh` as above, not trusted,
 several at once, killed while they build, and as a remote builder of stock Nix.
-`hg.sh` is for Mercurial (skipped without `hg`) and `misc.sh` for `bundle`, `fetchClosure`, `flake metadata` with its fingerprints, and the old
+`hg.sh` is for Mercurial (skipped without `hg`), `store.sh` for the low-level old commands and Git's hashes (to record what stock Nix does it needs
+root, for a `/nix` of its own), and `misc.sh` for `bundle`, `fetchClosure`, `flake metadata` with its fingerprints, and the old
 commands. `toml.json` has what stock Nix made of 358 TOML texts, with and without the feature `parse-toml-timestamps`.
 `NIX_SRC=<checkout of NixOS/nix>` runs Nix's language tests. GNU hello rebuilt here equals Hydra's copy bit for bit.
 
@@ -384,8 +403,8 @@ commands. `toml.json` has what stock Nix made of 358 TOML texts, with and withou
 - **User namespaces must be allowed.** Ubuntu 23.10 and later restrict them
   (`kernel.apparmor_restrict_unprivileged_userns`), as do some containers' seccomp profiles; root with `CAP_SYS_ADMIN` needs
   none. Inside, `sudo` and other setuid programs do not work, and files of other users appear as nobody's.
-- **Not implemented** (each is an error): `nix-env` and what "The old commands" names;
-  `outputHashMode = "git"`; `store roots-daemon`; `flake clone` of a specific commit (stock Nix has none either).
+- **Not implemented** (each is an error): `nix-env` and what "The old commands" names; `store roots-daemon`; `flake clone` of a specific commit
+  (stock Nix has none either).
 - A realisation is not copied to `ssh://` stores, whose protocol has none, with a warning. `ssh-ng://` takes it.
 - A folder that has the store in it cannot be copied to the store: a `path:` flake with `--store ./s` is refused. A Git repository that does not
   track the store can be a flake.
@@ -397,4 +416,4 @@ commands. `toml.json` has what stock Nix made of 358 TOML texts, with and withou
   without the empty directories of submodules, and with converted line ends and LFS files, so its hash of such a repository can differ.
 - `develop --PHASE` exits with 0 when the phase returns an error, as in Nix; only an `exit` in the phase shows. A phase that the environment does not
   have is an error here; Nix runs nothing. `print-dev-env --json` refuses `--redirect`, which Nix ignores there.
-- Error messages say the same things in fewer words. A hash that does not match ends with exit code 1, not 102.
+- Error messages say the same things in fewer words. A hash that does not match ends `nix build` with exit code 1, not 102.
