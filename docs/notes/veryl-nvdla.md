@@ -195,7 +195,7 @@ computed. Over the 10000 test images 97.3 % of the outputs are onnxruntime's and
 
 MLPerf Tiny's network for image classification, with its published weights (`tests/veryl/nvdla/resnet8.py` makes the ONNX file, quantized to
 int8 by onnxsim): 14 layers, three of them sums, 12.6 million products, 110 KB of weights, so each layer's are copied when it starts. On the
-board an image of CIFAR-10 takes 548,393 cycles, 11.4 ms at 48 MHz, with 4 kernels at a time; the SoC's CPU alone takes 368 million, 671 times as
+board an image of CIFAR-10 takes 540,831 cycles, 11.3 ms at 48 MHz, with 4 kernels at a time; the SoC's CPU alone takes 370 million, 684 times as
 many. 200 images 20 times gave what the host computed. In simulation 1 and 2 kernels take 1,804,000 and 965,000 cycles.
 
 | 10000 test images | Right |
@@ -211,9 +211,17 @@ accuracy says more.
 ### MobileNetV2
 
 The model zoo's `mobilenetv2-12.onnx` for ImageNet, 224x224, quantized by onnxsim (`tests/veryl/nvdla/mobilenet.py`): 64 layers, 301 million
-products, 4.4 MB of weights, 1.7 MB for the layers' outputs. An image takes 22,026,177 cycles on the board, 0.46 s, of which the module computes
-in 14.4 million; the rest is copying and starting its 2753 runs. 10 images 20 times gave what the host computed. It needs 2 or 4 kernels at a
+products, 4.4 MB of weights, 1.7 MB for the layers' outputs. An image takes 20,735,971 cycles on the board, 0.43 s, of which the module
+computes in 14.4 million. 8 images 25 times gave what the host computed. It needs 2 or 4 kernels at a
 time: with 1, the weights' memory is too small for 8 kernels of 1280 channels.
+
+The rest of the time is copying, 5.3 million words of 32 bits at most one a cycle, and starting 2623 runs. It took 22,026,177 cycles until
+
+- a layer whose weights all fit into the module at once goes strip by strip of its input through all its kernels, so that the input is copied
+  once and not for each part of the kernels, and
+- the firmware wrote only the registers that change from a run to the next, from a list it makes once, not all 39.
+
+Copying while the module computes would hide most of the rest. The module has the memories' only port while it runs, and one set of registers.
 
 The test images are 2825 of Imagenette's, ten easy classes of ImageNet, so this is no accuracy on ImageNet:
 
