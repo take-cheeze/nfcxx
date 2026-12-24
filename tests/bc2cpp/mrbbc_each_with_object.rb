@@ -30,7 +30,7 @@ Dir.mktmpdir('mrbbc-each-object') do |dir|
       raise "each_with_object #{name}: #{out.inspect} #{err}" unless status.exitstatus == 1 && out.empty? && err.include?("(#{error})")
       checks += 1
     end
-    %w[iter_each_obj_arity iter_each_obj_missing iter_each_obj_noblock].each do |name|
+    %w[iter_each_obj_arity iter_each_obj_missing].each do |name|
       env = { 'OUT_DIR' => dir, 'OUT_SYMBOL' => 'refused', 'BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir }
       out, err, status = Open3.capture3(env, RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
                                       "--mrbbc-value=#{value}", File.join(root, "tests/mrbbc/lower/err/#{name}.rb"))

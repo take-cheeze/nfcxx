@@ -1,4 +1,4 @@
-def two(a, b)
-  [a, b]
+def one(x)
+  x
 end
-two(1, 2, **{})
+one(**{})

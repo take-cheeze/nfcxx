@@ -390,6 +390,8 @@ int main(int argc, char** argv) {
       options.no_sym_names = true;
     } else if (arg == "--no-private-names") {
       options.private_names = false;
+    } else if (arg == "--no-enumerable-mixin") {
+      options.enumerable_mixin = false;
     } else if (arg == "--literal-respond-to") {
       options.literal_respond_to = true;
     } else if (arg == "--no-symtab") {
