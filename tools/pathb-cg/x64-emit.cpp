@@ -241,9 +241,12 @@ struct X64Emit : Emit {
     if (cfi && state) t("\t.cfi_restore_state\n");
   }
 
+  static constexpr const char *Pack[] = {"packssdw ", "packusdw ", "packuswb "};
+  static constexpr const char *Cvt[] = {"cvtdq2pd", "cvtdq2ps", "cvttpd2dq", "cvttps2dq", "cvtps2pd", "cvtpd2ps"};
+  static constexpr const char *Unpk[2][9] = {{"", "lbw ", "lwd ", "", "ldq ", "", "", "", "lqdq "}, {"", "hbw ", "hwd ", "", "hdq ", "", "", "", "hqdq "}};
   void vector(const MIns &i) {   // MVec in VEX, whose result has a register of its own
-    static const char *const Names[] = {"add", "sub", "mul", "div", "and", "andn", "or", "xor", "sll", "srl", "sra", "cmpeq", "cmpgt", "unpckl"};
-    const bool w = i.size == W || i.size == S, fp = isfp(i.size);
+    static const char *const Names[] = {"add", "sub", "mul", "div", "and", "andn", "or", "xor", "sll", "srl", "sra", "cmpeq", "cmpgt", "unpck"};
+    const bool w = i.size == W || i.size == S, fp = i.size == S || i.size == D;
     const int z = i.sz;
     switch (i.cc) {
       case VBcast:
@@ -259,12 +262,28 @@ struct X64Emit : Emit {
       case VHalf: t("\tvextracti128 $1, "), r(i.a, 32); break;
       case VPair: t("\tvinserti128 $1, "), r(i.b, 16), comma(), r(i.a, 32); break;
       case VMull: t("\tvpmulld "), src(i, i.b, z), comma(), r(i.a, z); break;
+      case VMovx:
+        t(i.imm & 16 ? "\tvpmovsx" : "\tvpmovzx"), t((i.imm & 15) == 1 ? "bd " : (i.imm & 15) == 2 ? "wd " : "dq "), r(i.a, 16);
+        break;
+      case VPermq: t("\tvpermq $"), n(i.imm), comma(), r(i.a, z); break;
+      case VPerm2: t("\tvperm2i128 $"), n(i.imm), comma(), src(i, i.b, z), comma(), r(i.a, z); break;
+      case VShuf2: case VCmpf:
+        t(i.cc == VShuf2 ? "\tvshufps $" : w ? "\tvcmpps $" : "\tvcmppd $");
+        n(i.imm), comma(), src(i, i.b, z), comma(), r(i.a, z);
+        break;
+      case VPack: t("\tv"), t(Pack[i.imm]), src(i, i.b, z), comma(), r(i.a, z); break;
+      case VCvt: t("\tv"), t(Cvt[i.imm & 15]), o += ' ', r(i.a, i.imm & 16 ? 32 : (i.imm & 1) ? z : 16); break;
+      case VMaskload: t(i.size == 4 ? "\tvpmaskmovd " : "\tvpmaskmovq "), mem(i.mem), comma(), r(i.a, z); break;
+      case VMaskstore:
+        t(i.size == 4 ? "\tvpmaskmovd " : "\tvpmaskmovq "), r(i.a, z), comma(), r(i.b, z), comma(), mem(i.mem);
+        return nl();
       default:
         t(fp ? "\tv" : "\tvp"), t(Names[i.cc]);
         if (fp) t(w ? "ps " : "pd ");
-        else if (i.cc == VMul) t("udq ");
-        else if (i.cc == VUnpk) t("dq ");
+        else if (i.cc == VUnpk) t(Unpk[i.imm >> 4][i.imm & 15]);
         else if (i.cc >= VAnd && i.cc <= VXor) o += ' ';
+        else if (i.size >= LaneB) t(i.size == LaneB ? "b " : i.cc == VMul ? "lw " : "w ");
+        else if (i.cc == VMul) t("udq ");
         else t(w ? "d " : "q ");
         src(i, i.b, z), comma(), r(i.a, z);
     }
@@ -541,13 +560,13 @@ struct X64Emit : Emit {
         return nl();
       case MVec: {
         if (vex) return vector(i);
-        bool w = i.size == W, ps = i.size == S, fp = isfp(i.size);
-        const char *lane = w ? "d " : "q ";
+        bool w = i.size == W, ps = i.size == S, fp = ps || i.size == D;
+        const char *lane = w ? "d " : i.size == LaneB ? "b " : i.size == LaneH ? "w " : "q ";
         const char *name = nullptr;
         switch (i.cc) {
           case VAdd: name = fp ? "add" : "padd"; break;
           case VSub: name = fp ? "sub" : "psub"; break;
-          case VMul: name = fp ? "mul" : "pmulu"; break;
+          case VMul: name = fp ? "mul" : i.size == LaneH ? "pmullw " : "pmuludq "; break;
           case VDiv: name = "div"; break;
           case VAnd: name = fp ? "and" : "pand "; break;
           case VAndn: name = fp ? "andn" : "pandn "; break;
@@ -558,7 +577,10 @@ struct X64Emit : Emit {
           case VSar: name = "psra"; break;
           case VEq: name = "pcmpeqd "; break;
           case VGt: name = "pcmpgtd "; break;
-          case VUnpk: name = "punpckldq "; break;
+          case VUnpk: t("\tpunpck"), t(Unpk[i.imm >> 4][i.imm & 15]), r(i.b, 16); break;
+          case VPack: o += '\t', t(Pack[i.imm]), r(i.b, 16); break;
+          case VShuf2: case VCmpf: t(i.cc == VShuf2 ? "\tshufps $" : ps ? "\tcmpps $" : "\tcmppd $"), n(i.imm), comma(), r(i.b, 16); break;
+          case VCvt: o += '\t', t(Cvt[i.imm & 15]), o += ' ', r(i.a, 16); break;
           case VBcast:
             if (!fp) t(w ? "\tmovd " : "\tmovq "), r(i.a, w ? 4 : 8), comma(), r(i.d, 16), nl();
             t(w || ps ? "\tpshufd $0, " : "\tpshufd $68, ");
@@ -577,7 +599,6 @@ struct X64Emit : Emit {
           o += '\t';
           t(name);
           if (fp) t(ps ? "ps " : "pd ");
-          else if (i.cc == VMul) t("dq ");
           else if (o.back() != ' ') t(lane);
           if (i.hasimm) o += '$', n(i.imm);
           else r(i.b, 16);

@@ -45,17 +45,26 @@ enum Op : uint8_t {
   Select,                // aux (a Ref): the condition; a when it is not 0, else b
   Tlv,                   // the address of the thread-local variable aux (Module::syms), which Apple's systems have a function for
   Vec,                   // cc: a VOp, acls: what the lanes are, aux: a count or an order
+  Maskload, Maskstore,   // AVX: the elements (of size bytes) at a (at b, of the vector a) whose lane of the mask b (aux) has its high bit
   Fpw,                   // csky: cc: a FpOp on the bits of floats, which are words here (soften)
 };
 // The operations on vectors (classes X and Y).
 enum VOp : uint8_t {
   VAdd, VSub, VMul, VDiv, VAnd, VAndn, VOr, VXor, VShl, VShr, VSar, VEq, VGt,   // VMul of w: the products of the lanes 0 and 2, as l
-  VUnpk,                 // the lanes 0 and 1 of a and b in turn
+  VUnpk,                 // the first lanes of a and b in turn (aux: their bytes; + 16: the last ones; a Y: of each half)
   VBcast, VShuf, VLow,   // of a scalar; of a; the lane 0 as a scalar
   VConst,                // a and b: its halves, or those of both halves of a Y
   VMull,                 // AVX: the products of all lanes of w
   VHalf, VPair,          // AVX: a half of a Y as an X (aux: 1 the high one); a Y of two X
+  VPack,                 // the lanes of a, then of b, with half the bytes (aux: 0 of w, signed; 1 AVX: of w, unsigned; 2 of h, unsigned)
+  VMovx,                 // AVX: the first lanes of a, longer (aux: the bytes of one; + 16: signed)
+  VShuf2,                // shufps: two lanes of a, two of b
+  VPermq, VPerm2,        // AVX: the l lanes of a Y in the order aux; two halves of a and b
+  VCmpf,                 // cmpps, cmppd: aux the condition
+  VCvt,                  // aux: 0 w to d, 1 w to s, 2 d to w, 3 s to w, 4 s to d, 5 d to s (+ 16: a is a Y)
+  VMaskload, VMaskstore, // (of the selection: Maskload, Maskstore)
 };
+enum : uint8_t { LaneB = None + 1, LaneH };   // lanes of one or two bytes (Ins::acls of a Vec)
 
 // The operations of csky's FPU: a comparison's result is 0 or 1; the last four convert between words.
 enum FpOp : uint8_t { FpAdd, FpSub, FpMul, FpDiv, FpEq, FpNe, FpLt, FpGe, FpUn, FpOr, FpToi, FpTou, FpOfi, FpOfu };
@@ -261,6 +270,7 @@ void split_longs(Module &m, Fn &f);   // of a 32-bit machine
 void soften(Module &m, Fn &f);        // csky: floats as words, and what the machine has no instructions for as calls
 
 // vec.cpp
+bool heads(Fn &f);                    // makes the head of each loop one block; is there one that was more?
 bool vectorize(Fn &f, const Options &opt);
 
 // opt.cpp

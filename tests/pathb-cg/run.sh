@@ -85,28 +85,29 @@ EOF
 as=$(ruby scripts/qbe-as.rb) || as=
 export as
 loops() {
-  local p=$work/l$1 n opt exact=   # (without -F: the bits of the scalar loop)
-  case $(($1 % 4)) in 0) opt="-V -F" ;; 1) opt="-V $avx" exact=exact ;; 2) opt="-V -F $avx" ;; 3) opt=-V exact=exact ;; esac
+  local p=$work/l$1 n opt exact= least=15   # (without -F: the bits of the scalar loop)
+  case $(($1 % 8)) in 0) opt="-V -F" ;; 1) opt="-V $avx" exact=exact ;; 2) opt="-V -F $avx" ;; 3) opt=-V exact=exact ;; [46]) opt=-V exact=mixed least=4 ;; *) opt="-V $avx" exact=mixed least=4 ;; esac
   ruby tests/pathb-cg/loops.rb "$1" 40 $exact > "$p.il" && build/qbe/qbe -o "$p.q.s" "$p.il" && "$work/pathb-cg" $opt -o "$p.x.s" "$p.il" &&
     cc -no-pie -o "$p.q" "$p.q.s" 2> "$p.w" && cc -no-pie -o "$p.x" "$p.x.s" || { echo "FAIL seed $1"; return; }
   timeout 20 "$p.q" > "$p.qo"; timeout 20 "$p.x" > "$p.xo"; echo "status $?" >> "$p.xo"; echo "status 0" >> "$p.qo"
-  n=$(grep -c 'movups %[xy]mm\|pshufd \$238' "$p.x.s")
+  n=$(grep -c 'movups %[xy]mm\|pshufd \$238\|vpmaskmov' "$p.x.s")
   if ! cmp -s "$p.qo" "$p.xo"; then echo "FAIL seed $1"; diff "$p.qo" "$p.xo" | head -6
   elif ! awk -f "$work/dirty.awk" "$p.x.s" > "$p.w"; then echo "FAIL seed $1: no vzeroupper"; head -3 "$p.w"
   elif [ -n "$as" ] && ! "$as" -o "$p.o" "$p.x.s" 2> "$p.w"; then echo "FAIL seed $1: qbe-as"; head -3 "$p.w"
-  elif [ "$n" -lt 15 ]; then echo "FAIL seed $1: only $n vector stores and sums"
+  elif [ "$n" -lt "$least" ]; then echo "FAIL seed $1: only $n vector stores and sums"
   else echo "ok seed $1"; fi
   rm -f "$p".*
 }
 export -f loops
 seq "$from" $((from + ${PATHB_CG_FUZZ:-200} / 5 - 1)) | xargs -P "$jobs" -I{} bash -c 'loops "$1" > "$work/loops.$1" 2>&1' _ {}
 cat "$work"/loops.* > "$work/loops"; result "random loops" "$work/loops"
-# an index that is extended without its sign in a loop that counts with one may step by 4 GB once: no vectors
+# an index that is extended without its sign in a loop that counts with one may step by 4 GB once: a comparison more, of its last value (that the
+# loop is right then: cases/vec-edge.ssa)
 loop() { # EXT START CC
   printf 'export function $f(l %%a, w %%s, w %%n) {\n@b\n\tjmp @h\n@h\n\t%%i =w phi @b %s, @l %%j\n\t%%c =w %s %%i, %%n\n\tjnz %%c, @l, @e\n@l\n\t%%x =l %s %%i\n\t%%o =l mul %%x, 4\n\t%%p =l add %%a, %%o\n\tstorew 7, %%p\n\t%%j =w add %%i, 1\n\tjmp @h\n@e\n\tret\n}\n' "$2" "$3" "$1" |
-    "$work/pathb-cg" -V | grep -c 'movups %xmm'
+    "$work/pathb-cg" -V > "$work/index.s"; echo "$(grep -c 'movups %xmm' "$work/index.s")$(grep -q '^.cmpq' "$work/index.s" && echo +)"
 }
-for c in "extsw %s csltw 1" "extuw %s csltw 0" "extuw 0 csltw 1" "extuw %s cultw 1" "extsw %s cultw 0" "extsw %s cnew 0"; do
+for c in "extsw %s csltw 1" "extuw %s csltw 1+" "extuw 0 csltw 1" "extuw %s cultw 1" "extsw %s cultw 1+" "extsw %s cnew 1+"; do
   set -- $c
   if [ "$(loop "$1" "$2" "$3")" = "$4" ]; then echo "ok $c"; else echo "FAIL $c"; fi
 done > "$work/index"; result "loops whose index is extended" "$work/index"
