@@ -811,6 +811,26 @@ Tried on the link and not kept: calling mold without `cc` (3.5 ms), and the libr
 34,568 sections merged into 19 (4 ms, or 5.5 without the local symbols), as more than half of mold's time is not their
 reading. `--gc-sections` takes 8 ms more and one thread 15.
 
+## A session's first build, and large edits
+
+A session's first build took 865 ms where a standalone one takes 360: it went through the session's worker, one Ruby
+process, and so did every build of a session with no cache directory. With nothing to restore (`session_leave` in
+`scripts/mrustc-monomir.sh`: no cache directory, or one that no build has filled) a session's build now goes as a standalone
+one does, with the compiled SSA step on the module's parts, and then gives the worker the dump to learn (`session_learn`), so
+that the next build finds the memo. `speed.rs -O`, medians of four: the first build 390 ms (869), a build of a session without
+a cache 290-300 ms (555-580). The SSA step in Ruby (`NFCXX_PATHB_SSA_BUILD_BACKEND=ruby`) keeps the worker.
+
+An edit of a large function spends its time in the SSA step, where the compiled helper takes about 45 ms for the 60 KB of
+`main` and the worker's Ruby 75. `scripts/pathb-ssa-apart.rb` therefore runs the helper from the worker when the functions left
+to convert are 32 KB or more. The helper has no hooks for the assembly cache, so `--keep=FILE` tells it which names the restored
+functions refer to (its prune keeps them), and `PathbAsmCache` appends their text and stores the new entries afterwards. Leaving
+the unreachable definitions out before the helper and passing `--no-prune` is not the same: the prune runs again after the
+optimizer, which removes references. A build's own worker also no longer forks for its one request. Standalone, alternating
+with the scripts before: an edit of `main` 227 ms (255; 261 with the fork).
+
+`tests/mrustc/run-asm-cache.sh` converts the same module with both and compares the entries byte for byte (the module must be
+the same: QBE numbers its labels over it); `run-session.py` checks which builds are the worker's.
+
 ## In CI
 
 The `mrustc` job of `.github/workflows/ci.yml` runs `tests/mrustc/run-all.sh`: every suite of the route, four at a time,

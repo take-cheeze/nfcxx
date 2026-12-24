@@ -25,8 +25,9 @@ command -v rustc >/dev/null || { echo "run-all: no rustc" >&2; missing=1; }
 
 # The longest first.
 suites=(
-  "run-asm-cache tests/mrustc/run-asm-cache.sh"
   "borrow tests/mrustc-borrow/run.sh"
+  "run-asm-cache tests/mrustc/run-asm-cache.sh --half=0"
+  "run-asm-cache-1 tests/mrustc/run-asm-cache.sh --half=1"
   "run-parts tests/mrustc/run-parts.sh"
   "run-monomir-session env MONOMIR_MEMO_CHECK=1 PATHB_READ_MEMO_CHECK=1 tests/mrustc/run-monomir.sh --session"
   "run-monomir tests/mrustc/run-monomir.sh"

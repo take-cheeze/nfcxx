@@ -26,6 +26,7 @@ load File.join(ROOT, "scripts", "monomir-to-pathb.rb")
    monomir-bytes monomir-asm monomir-function-cache].each do |mod|
   require File.join(ROOT, "scripts", mod)
 end
+require File.join(ROOT, "scripts", "pathb-ssa-apart")
 MONOMIR_MAIN = method(:main)
 
 # The state a build's child inherits from the builds before it (scripts/monomir-memo.rb, scripts/pathb-read-memo.rb):
@@ -133,7 +134,28 @@ def set_or_delete_env(key, val)
   end
 end
 
+# A build's own worker (no memo: scripts/mrustc-monomir.sh, backend_start) has one request, and no state to keep from it:
+# the stages run in the worker itself. Their output goes where the child's does, and the answer to the driver after it.
+def run_here(err_log)
+  answer = $stdout.dup
+  $stdout.reopen(File::NULL, "w")
+  $stderr.reopen(err_log, "a") unless err_log.empty?
+  yield
+  0
+rescue SystemExit => e
+  e.status
+rescue StandardError, NotImplementedError => e
+  $stderr.puts e.full_message(highlight: false)
+  1
+ensure
+  $stderr.flush
+  $stdout.reopen(answer)
+  $stdout.sync = true
+end
+
 def run_forked(err_log)
+  return run_here(err_log) { yield } unless MEMO_DIR || $served
+
   pid = fork do
     $stdin.reopen(File::NULL, "r")
     $stdout.reopen(File::NULL, "w")
@@ -148,6 +170,7 @@ def run_forked(err_log)
   status.exitstatus || 1
 end
 
+$served = false   # (a second request is a build that is tried again: that one gets a process of its own)
 while (fields = read_request($stdin))
   cmd = fields.shift
   case cmd
@@ -184,7 +207,7 @@ while (fields = read_request($stdin))
     end
     puts rc
   when "compile"
-    err_log, vec, cache_dir, cache_log, tr_fn_cache, ssa_fn_cache, obj_cache, ssa_jobs, as_path, partial_ld, mir_file, ir_file, s_file, *extra_args = fields
+    err_log, vec, cache_dir, cache_log, tr_fn_cache, ssa_fn_cache, obj_cache, ssa_jobs, as_path, partial_ld, ssa_helper, mir_file, ir_file, s_file, *extra_args = fields
     sep = extra_args.index("--") || extra_args.size
     own_args = extra_args[0...sep]
     ssa_flags = extra_args[(sep + 1)..] || []
@@ -216,7 +239,9 @@ while (fields = read_request($stdin))
       require_relative "pathb-function-cache" if ssa_fn_cache == "1"
       require_relative "pathb-ssa-parallel" if use_parallel
       ENV["NFCXX_READ_MEMO_OUT"] = File.join(MEMO_DIR, "read.ir") if MEMO_DIR
-      ssa_rc = pathb_ssa_build_main([*ssa_flags, "-o", s_file, ir_file])
+      apart = ssa_fn_cache == "1" && !use_parallel &&
+              PathbSsaApart.run(ssa_helper, ssa_flags, s_file, ir_file, -> { asm_helper("check", "amd64_sysv").join("\n") + "\n" })
+      ssa_rc = apart ? 0 : pathb_ssa_build_main([*ssa_flags, "-o", s_file, ir_file])
       if ssa_rc.zero?
         # What the driver did with grep and sed after each build: QBE's escaping of a hashed symbol's `$` undone in the
         # assembly, and the objects of the dump's crates listed.
@@ -237,7 +262,14 @@ while (fields = read_request($stdin))
       File.open(cache_log, "a") { |f| f.puts "mrustc-backend #{ms}ms cpu=#{used}ms" } rescue nil
     end
     puts rc
+    $served = true
     memo_learn(mir_text, keys_text) if rc.zero?
+  when "learn"
+    # The dump of a build that this worker did not do (session_learn in mrustc-monomir.sh). It is read before the answer:
+    # the build's directory goes with the next build.
+    mir_text = MEMO_DIR ? (File.read(fields[0]) rescue nil) : nil
+    puts 0
+    memo_learn(mir_text) if mir_text
   else
     puts 2
   end

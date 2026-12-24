@@ -57,6 +57,9 @@ with tempfile.TemporaryDirectory() as tmp:
             build("failed" if expected is None else "ok")
             if expected is not None:
                 assert output() == expected
+        # The first build of a cache goes through the compiled SSA step, and the worker learns from it: the edits are its.
+        builds = log.read_text().split("mrustc miss ")[1:]
+        assert "mrustc-backend " not in builds[0] and "mrustc-backend " in builds[-1], builds
         print("session checks passed", flush=True)
 
         if args.trials:
@@ -82,3 +85,20 @@ with tempfile.TemporaryDirectory() as tmp:
                 print(mode, samples, "median ms", statistics.median(samples))
         session.stdin.close()
         assert session.wait(timeout=15) == 0
+
+    # With no cache there is nothing to restore in any build: none is the worker's.
+    log.write_text("")
+    bare = {k: v for k, v in env.items() if k != "NFCXX_CACHE"}
+    with subprocess.Popen([root / "scripts/mrustc-session.rb", src, "-o", binary],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=bare) as session:
+        for source, expected in [('fn main() { println!("a"); }', "a"), ("fn main( {", None),
+                                 ('fn main() { println!("b"); }', "b")]:
+            src.write_text(source)
+            print("build", file=session.stdin, flush=True)
+            assert session.stdout.readline().strip() == ("failed" if expected is None else "ok")
+            if expected is not None:
+                assert subprocess.check_output([binary], text=True).strip() == expected
+        session.stdin.close()
+        assert session.wait(timeout=15) == 0
+    assert "mrustc-backend " not in log.read_text()
+    print("session without a cache passed", flush=True)

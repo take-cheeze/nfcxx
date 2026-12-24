@@ -211,7 +211,27 @@ compile_frontend() {
   [ -f "$tmp/prog.mir" ] || { echo "mrustc-monomir: mrustc wrote no mir" >&2; exit 1; }
 }
 
+# A session's build with nothing to restore (no cache directory, or one that no build has filled) goes as one outside a
+# session does: the compiled SSA step on the module's parts at the same time takes less than the session's worker, which is
+# one process. session_learn then gives the worker the dump, which is what the next build finds in it.
+session_apart=""
+session_leave() {
+  [ "${NFCXX_MRUSTC_BACKEND_SESSION:-}" = 1 ] && [ ! -d "${cache:+$cache/mrustc/ssa}" ] || return 0
+  [ -z "${NFCXX_SSA_OBJECT_CACHE:-}" ] && [ "${NFCXX_SSA_JOBS:-4}" -gt 1 ] 2>/dev/null || return 0
+  [ "${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto}" != ruby ] && [ "${NFCXX_BACKEND_WORKER:-}" != 0 ] || return 0
+  . "$root/scripts/nfcxx-mrbbc-fresh.sh"
+  nfcxx_mrbbc_fresh "$root" "$root/build/mrbbc-scripts/pathb-ssa-build" || return 0
+  NFCXX_MRUSTC_BACKEND_SESSION=""
+  session_apart=1
+}
+session_learn() {
+  [ -n "$session_apart" ] && [ -n "${cache:-}" ] && [ -f "$tmp/prog.mir" ] || return 0
+  backend_in=7 backend_out=7
+  backend_request learn "$tmp/prog.mir" || true
+}
+
 cache_state=""
+[ -n "${NFCXX_CACHE:-}" ] || session_leave
 if [ -n "${NFCXX_CACHE:-}" ]; then
   cache=$NFCXX_CACHE
   case $cache in /*) ;; *) cache=$start/$cache ;; esac
@@ -225,6 +245,7 @@ if [ -n "${NFCXX_CACHE:-}" ]; then
   cache_args=("$cache" "$tmp" "$src" "$mrustc" "$std" "$REPLY" "${extra[@]}")
   link_out=$out
   [ -n "$cache_proc" ] || cache_start   # (here, not in the substitution's subshell)
+  session_leave
   frontend_start
   cache_state=$(cache_request lookup "${cache_args[@]}") || cache_state=""
   link_out=""
@@ -376,10 +397,14 @@ compile_backend() {
         tr_fn_cache=1
       fi
     fi
+    # (the compiled SSA step, for an edit that leaves much to convert: scripts/pathb-ssa-apart.rb)
+    local ssa_helper=$root/build/mrbbc-scripts/pathb-ssa-build
+    . "$root/scripts/nfcxx-mrbbc-fresh.sh"
+    [ "${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto}" = auto ] && nfcxx_mrbbc_fresh "$root" "$ssa_helper" || ssa_helper=""
     # (the session's compile request turns the assembly cache on with both function caches and no object cache)
     [ -z "${NFCXX_NO_ASM_CACHE:-}" ] || tr_fn_cache=0
     backend_request compile "${backend_err_log:-}" "$vectorize" "${NFCXX_CACHE:-}" "${NFCXX_CACHE_LOG:-}" \
-      "$tr_fn_cache" "$ssa_fn_cache" "$obj_cache" "${NFCXX_SSA_JOBS:-}" "${MRUSTC_AS:-}" "${MRUSTC_PARTIAL_LD:-}" \
+      "$tr_fn_cache" "$ssa_fn_cache" "$obj_cache" "${NFCXX_SSA_JOBS:-}" "${MRUSTC_AS:-}" "${MRUSTC_PARTIAL_LD:-}" "$ssa_helper" \
       "$tmp/prog.mir" "$tmp/prog.ir" "$tmp/prog.s" ${own[@]+"${own[@]}"} -- ${backend[@]+"${backend[@]}"} ||
       { backend_failed "backend session failed"; return; }
     asm_cache_check || { backend_failed "the assembly cache's functions were not appended"; return; }
@@ -547,5 +572,6 @@ if [ "$link_status" -eq 0 ] && [ -n "${NFCXX_CACHE:-}" ] && [ -n "$cache_state" 
   fi
   link_out=""
 fi
+session_learn
 warm_start
 exit "$link_status"

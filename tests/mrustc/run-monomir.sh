@@ -6,10 +6,11 @@ cd "$(dirname "$0")/../.."
 root=$PWD
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 # --session treats successive fixtures as edits of one file. No object
-# cache is required, so every edit can exercise the same compiler parent.
+# cache is required, so every edit can exercise the same compiler parent. A build with no cache leaves the session's
+# worker out (session_leave in the driver) unless the SSA step is asked for in Ruby, as here: its memo is what this checks.
 if [[ ${1:-} == --session ]]; then
   touch "$tmp/main.rs"
-  coproc COMPILER { scripts/mrustc-session.rb "$tmp/main.rs" -o "$tmp/program"; }
+  coproc COMPILER { NFCXX_PATHB_SSA_BUILD_BACKEND=ruby NFCXX_CACHE_LOG="$tmp/session.log" scripts/mrustc-session.rb "$tmp/main.rs" -o "$tmp/program"; }
   compiler_pid=$COMPILER_PID
   compile_test() {
     local reply
@@ -123,6 +124,7 @@ if [[ -n ${compiler_pid:-} ]]; then
   writer=${COMPILER[1]}
   exec {writer}>&-
   wait "$compiler_pid" || bad session "compiler exited unexpectedly"
+  [ "$(grep -c '^mrustc-backend ' "$tmp/session.log")" -ge 40 ] || bad session "the builds did not go through the worker"
 fi
 echo "pass $pass fail $fail"
 [ $fail -eq 0 ]
