@@ -66,10 +66,20 @@ class NixGit
       url = "file://" + local
     end
     repo = nil
-    with_repo(url, shallow) do |at|
-      repo = at
-      ref ||= local ? head_of(url) : @fetcher.remembered("githead:" + url) { head_of(url) }
-      rev = bring(repo, url, ref, rev, shallow, input["allRefs"] == true) unless rev && commit?(repo, rev)
+    if local
+      ref ||= head_of(url)
+      rev ||= local_commit(local, ref)
+      if rev && complete?(local) && commit?(local, rev)   # nothing to bring
+        repo = local
+        if git_out(local, ["rev-parse", "--is-shallow-repository"]) == "true"   # so its history says nothing, as in Nix
+          shallow = true
+          locked["shallow"] = true
+        end
+      end
+    end
+    repo ||= with_repo(url, shallow) do |at|
+      ref ||= @fetcher.remembered("githead:" + url) { head_of(url) }
+      rev = bring(at, url, ref, rev, shallow, input["allRefs"] == true) unless rev && commit?(at, rev)
     end
     verify(repo, rev, input) if NixGit.verify?(input)
     path = tree(repo, rev, url, input)
@@ -96,6 +106,19 @@ class NixGit
   def git_out(dir, args) = run(["git", "-C", outside(dir), "-c", "core.quotePath=false"] + args).strip
 
   def commit?(repo, rev) = try(["git", "-C", outside(repo), "cat-file", "-e", rev + "^{commit}"])["status"] == 0
+
+  # not a partial clone, which gets files from its server when they are read
+  def complete?(repo) = try(["git", "-C", outside(repo), "config", "--get", "extensions.partialClone"])["status"] != 0
+
+  # the commit that a branch or tag of a repository on this computer points to, or nil
+  def local_commit(repo, ref)
+    names = ref.start_with?("refs/") || ref == "HEAD" ? [ref] : ["refs/heads/" + ref, "refs/tags/" + ref]
+    names.each do |name|
+      result = try(["git", "-C", outside(repo), "rev-parse", "--quiet", "--verify", name + "^{commit}"])
+      return result["out"].strip if result["status"] == 0
+    end
+    nil
+  end
 
   # git reads URLs that start with "-" as options, and ext:: ones as commands
   def check_url(url)
@@ -334,7 +357,9 @@ class NixGit
     raise NixError, "submodule '#{path}' of '#{parent}' has the local URL '#{url}'" if url.start_with?("file:") && local.nil?
     # a checkout has the commits that are not pushed yet
     here = local && "#{local}/#{path}"
-    url = "file://" + NixUtil.percent_encode(here, "/") if here && NixUtil.exists?("#{here}/.git") && commit?(here, rev)
+    if here && NixUtil.exists?("#{here}/.git") && complete?(here) && commit?(here, rev)
+      return write_files(here, rev, "file://" + NixUtil.percent_encode(here, "/"), input, dir, to, false)
+    end
     repo = with_repo(url, true) { |at| bring(at, url, "HEAD", rev, true, true) unless commit?(at, rev) }
     write_files(repo, rev, url, input, dir, to, false)
   end

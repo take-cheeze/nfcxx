@@ -192,6 +192,8 @@ hash=$(g --raw --expr "(builtins.fetchTree { $signed }).narHash" | tail -1)
 has "a known hash is no signature" "signature verification" "$(g --expr "(builtins.fetchTree { $signed narHash = \"$hash\"; publicKey = \"$key\"; }).narHash")"
 (cd $top/sub; git checkout -q . ; git -C deep checkout -q .; echo new > new; git add .; git commit -qm local; cd ..; git checkout -q .; git commit -qam local)
 has "a submodule's commit that is not pushed" new "$(g --raw --expr "builtins.readFile (builtins.fetchGit { url = $top; submodules = true; } + \"/sub/new\")")"
+git clone -q --depth 1 file://$top $tmp/shallow
+eq "a shallow clone" "true null" "$($N flake prefetch --json git+file://$tmp/shallow 2>/dev/null | python3 -c 'import json, sys; l = json.load(sys.stdin)["locked"]; print(json.dumps(l.get("shallow")), json.dumps(l.get("revCount")))')"
 sed -i 's/^version.*/&\nbroken/; s/^oid.*/oid sha256:0000/' $top/file.big; git -C $top commit -qam broken
 has "a broken LFS pointer" "not a valid LFS pointer" "$(g --expr "(builtins.fetchGit { url = $top; lfs = true; }).narHash")"
 
