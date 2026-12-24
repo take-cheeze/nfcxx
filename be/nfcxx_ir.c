@@ -8998,11 +8998,13 @@ static void ir_assigned_goto_tail(int fell_off_void)
   if (ir_agd_slot == NULL) return;
   if (fell_off_void) ir_line(1, "(return)");
   ir_line(1, "(label \"__agd\")");
+  /* the selector is a label's id, a small number: its low 32 bits, which need one range test, not two */
   sel = ir_let("unsigned_long", ir_fmt("(load unsigned_long %s)", ir_agd_slot));
+  sel = ir_let("unsigned_int", ir_fmt("(iconv unsigned_int %s)", sel));
   ir_line(1, ir_fmt("(switch %s", sel));
   ir_line(2, "(body");
   for (i = 0; i < ir_agd_n; i++) {
-    ir_line(3, ir_fmt("(case (const unsigned_long %d))", ir_label_id((void *)ir_agd_lbls[i])));
+    ir_line(3, ir_fmt("(case (const unsigned_int %d))", ir_label_id((void *)ir_agd_lbls[i])));
     ir_line(3, ir_fmt("(goto %s)", ir_tab_get(&ir_labels, ir_agd_lbls[i], ir_name_or(ir_agd_lbls[i]->source_corresp.name, "label"), "")));
   }
   ir_line(3, "(default)");
@@ -9318,6 +9320,33 @@ static void ir_decl_zero(a_statement_ptr s)
                        (unsigned long long)ir_size_of(var->type)));
       }
     }
+  }
+}
+
+/* NFCXX_IR_FRESH=1: (life-start $"x") at the declaration of an automatic scalar with no initializer. Its value becomes
+   indeterminate each time the declaration is reached (C11 6.2.4p6; in C++ it is a new object), so in a loop what an earlier round left in
+   it is dead there, which nothing else in the IR says: the slots are the function's. The SSA conversion (scripts/pathb-ssa.rb) then
+   carries no value of it around the loop. A jump past the declaration skips it and keeps the value, as the language has it. */
+static int ir_fresh = 0;
+
+static void ir_decl_fresh(a_statement_ptr s)
+{
+  an_il_entity_list_entry_ptr entry;
+  if (!ir_fresh || IR_SCOPE_FACTS() || ir_auto_zero || ir_auto_pattern) return;
+  for (entry = s->variant.decl.entities; entry != NULL; entry = entry->next) {
+    a_variable_ptr var;
+    an_init_kind kind;
+    an_initializer_ptr ini;
+    const char *op;
+    if (entry->entity.kind != iek_variable) continue;
+    var = (a_variable_ptr)entry->entity.ptr;
+    if (var_has_static_or_thread_storage_duration(var) || var->storage_class == sc_extern || var->is_vla) continue;
+    if (ir_is_ref_type(var->type) || ir_is_volatile(var->type) || ir_is_aggregate(var->type) ||
+        skip_typerefs(var->type)->kind == tk_array) continue;
+    get_variable_initializer(var, ir_cur_scope, &kind, &ini);
+    if (kind != initk_none || ir_init_follows(s, var)) continue;
+    op = ir_var_addr(var, var->type, 0).s;
+    if (strncmp(op, "$\"", 2) == 0) ir_emit(ir_fmt("(life-start %s)", op));
   }
 }
 
@@ -9718,6 +9747,7 @@ static void ir_stmt(a_statement_ptr s, int d)
       ir_fact_decl(s, d);
       ir_decl_used_static(s);
       ir_decl_zero(s);
+      ir_decl_fresh(s);
       ir_decl_cleanup(s, d);
       return;
     case stmk_set_vla_size: {
@@ -10365,6 +10395,10 @@ void nfcxx_ir_back_end(void)
   {
     const char *sf = getenv("NFCXX_IR_SCOPES");
     ir_scopes = sf != NULL && strcmp(sf, "1") == 0;
+  }
+  {
+    const char *fr = getenv("NFCXX_IR_FRESH");
+    ir_fresh = fr != NULL && strcmp(fr, "1") == 0;
   }
   {
     const char *az = getenv("NFCXX_IR_AUTO_INIT");

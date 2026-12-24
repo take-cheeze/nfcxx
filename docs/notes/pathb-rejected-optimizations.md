@@ -72,3 +72,11 @@ not stable across IR changes, so re-measure before relying on one.
 - Exception guard frames around inlined code: 35,875 frame-record stores and 3,594 thread-local reads in the Path B object,
   against 201 stores and no thread-local reads in the gcc object. Not rejected; the next thing to measure, by how many
   frames sit around calls that cannot throw.
+
+## A copy of the dispatch in each handler of an interpreter loop
+
+- Measured: after the register allocation, each block that jumps to the dispatch block (a jump table of 32 or more targets)
+  got a copy of it, as gcc gives each computed goto its own indirect jump. Lua 5.4 on x86-64: 1.6% fewer instructions, and the
+  float loop 0.233 s against 0.223 s, the table loop 0.149 s against 0.139 s, `fib` the same; `lvm.o` 3.0 KB (8%) larger.
+- Rejected: the processor measured predicts the shared jump as well by its history, and the code is larger.
+- What would change the answer: a target whose predictor knows an indirect jump by its address alone.

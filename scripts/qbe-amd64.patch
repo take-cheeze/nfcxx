@@ -8,6 +8,10 @@
 +extern int stackguard;
 +int guardframe(Fn *);
 +int guardslot(Fn *, int);
+@@ -692,0 +699,3 @@
++void presel(Fn *);
++int ispow2(uint64_t);
++int ulog2(uint64_t);
 --- a/amd64/emit.c
 +++ b/amd64/emit.c
 @@ -107,0 +108 @@
@@ -76,14 +80,26 @@
 +		emit(Ocopy, k, r0, i.arg[0], R);
 +		fixarg(&curi->arg[0], k, curi, fn);
 +		break;
-@@ -485,0 +494,4 @@
+@@ -461 +468,0 @@
+-	case Omul:
+@@ -474,0 +482,9 @@
++		goto Emit;
++	case Omul:
++		/* a product with a power of two that no address took as its scale */
++		if (KBASE(k) == 0 && rtype(i.arg[1]) == RCon && fn->con[i.arg[1].val].type == CBits
++		&& fn->con[i.arg[1].val].bits.i > 1 && ispow2(fn->con[i.arg[1].val].bits.i)
++		&& ulog2(fn->con[i.arg[1].val].bits.i) < (KWIDE(k) ? 64 : 32)) {
++			i.op = Oshl;
++			i.arg[1] = getcon(ulog2(fn->con[i.arg[1].val].bits.i), fn);
++		}
+@@ -485,0 +502,4 @@
 +	case Ovecsubk:
 +	case Ovecandk:
 +		emiti(i); /* arg[1] is emitted from the aligned constant pool */
 +		break;
-@@ -528,0 +541 @@
+@@ -528,0 +549 @@
 +	case Ovecaddq:
-@@ -1151,0 +1165,2 @@
+@@ -1151,0 +1173,2 @@
 +	fn->locs = fn->slot;	/* before spill.c adds its slots */
 +	fn->guard = fn->locs > 0 || fn->dynalloc;
 --- a/arm64/emit.c
@@ -145,10 +161,29 @@
 +	fn->guard = fn->locs > 0 || fn->dynalloc;
 --- a/cfg.c
 +++ b/cfg.c
-@@ -351 +351,2 @@ multloop(Blk *hd, Blk *b)
+@@ -351 +351,2 @@
 -	b->loop *= 10;
 +	if (b->loop <= INT_MAX / 10)
 +		b->loop *= 10;
+--- a/csky/abi.c
++++ b/csky/abi.c
+@@ -680,0 +681 @@
++			&& !INRANGE(i->op, Ovloadsb, Ovloaduw)
+--- a/gcm.c
++++ b/gcm.c
+@@ -421 +421 @@
+-			if (isload(i->op))
++			if (isload(i->op) || INRANGE(i->op, Ovloadsb, Ovload))
+--- a/licm.c
++++ b/licm.c
+@@ -26,0 +27,7 @@
++	case Ovloadsb:	/* a volatile load: a loop that waits for one reads its other memory again each time */
++	case Ovloadub:
++	case Ovloadsh:
++	case Ovloaduh:
++	case Ovloadsw:
++	case Ovloaduw:
++	case Ovload:
 --- a/main.c
 +++ b/main.c
 @@ -10,0 +11,27 @@
@@ -179,10 +214,14 @@
 +		return s;
 +	return s < fn->locs ? s + fn->up : s - fn->locs;
 +}
-@@ -172 +199 @@
+@@ -130,0 +158,3 @@
++	filluse(fn);
++	presel(fn);
++	filluse(fn);
+@@ -172 +202 @@
 -	while ((c = getopt(ac, av, "hd:m:no:pt:UAVFRYC")) != -1)
 +	while ((c = getopt(ac, av, "hd:m:no:pt:UAVFRYCG:")) != -1)
-@@ -189,0 +217,7 @@
+@@ -189,0 +220,7 @@
 +			break;
 +		case 'G':
 +			if (strcmp(optarg, "strong") != 0 && strcmp(optarg, "all") != 0) {
@@ -194,10 +233,181 @@
 +++ b/ops.h
 @@ -46,0 +47 @@
 +O(xbsf,    T(w,l,e,e, x,x,x,x), F(0,0,0,0,0,0,0,0,0,0)) X(1,0,0) V(0)  /* amd64: bit scan forward, nonzero operand */
-@@ -285,0 +287,3 @@
+@@ -148,0 +150,10 @@
++/* Volatile loads (nfcxx), in the order of the loads: no pass knows them as loads, so each stays where it is, once; presel()
++   makes them loads before the instruction selection */
++O(vloadsb, T(m,m,e,e, x,x,e,e), F(0,0,0,0,0,0,0,0,0,1)) X(0,0,1) V(0)
++O(vloadub, T(m,m,e,e, x,x,e,e), F(0,0,0,0,0,0,0,0,0,1)) X(0,0,1) V(0)
++O(vloadsh, T(m,m,e,e, x,x,e,e), F(0,0,0,0,0,0,0,0,0,1)) X(0,0,1) V(0)
++O(vloaduh, T(m,m,e,e, x,x,e,e), F(0,0,0,0,0,0,0,0,0,1)) X(0,0,1) V(0)
++O(vloadsw, T(m,m,e,e, x,x,e,e), F(0,0,0,0,0,0,0,0,0,1)) X(0,0,1) V(0)
++O(vloaduw, T(m,m,e,e, x,x,e,e), F(0,0,0,0,0,0,0,0,0,1)) X(0,0,1) V(0)
++O(vload,   T(m,m,m,m, x,x,x,x), F(0,0,0,0,0,0,0,0,0,1)) X(0,0,1) V(0)
++
+@@ -285,0 +297,3 @@
 +O(vecaddq, T(e,e,e,d, e,e,e,d), F(0,0,0,1,0,0,0,0,0,0)) X(0,0,1) V(0)
 +O(vecsubk, T(e,e,e,d, e,e,e,l), F(0,0,0,0,0,0,0,0,0,0)) X(0,0,1) V(0)
 +O(vecandk, T(e,e,e,d, e,e,e,l), F(0,0,0,0,0,0,0,0,0,0)) X(0,0,1) V(0)
+--- a/parse.c
++++ b/parse.c
+@@ -163 +163 @@
+-	K = 1386979559, /* collision free for the keywords, with ehtype/ehpad/ehunwind/ehnoexcept/ehspec/ehnothrow (nfcxx) */
++	K = 1700381, /* collision free for the keywords, with nfcxx's (the exception tables', the volatile loads) */
+--- a/rega.c
++++ b/rega.c
+@@ -503,0 +504,37 @@
++/* The dispatch block of an interpreter loop (a jump table of
++ * 32 or more targets, in a loop) goes first, with the blocks
++ * that many handlers jump to on their way to it: every handler
++ * then takes and leaves the registers that the dispatch has,
++ * where each used to make its own choice and shuffled them on
++ * the way in and out. */
++static void
++dispatchfirst(Blk **blk, uint nblk)
++{
++	Blk *b, *p, *first[8];
++	uint n, k, u, nf;
++
++	nf = 0;
++	for (n=0; n<nblk && nf<1; n++)
++		if (blk[n]->jmp.type == Jjtab && blk[n]->ntab >= 32 && blk[n]->loop > 1)
++			first[nf++] = blk[n];
++	for (k=0; k<nf; k++) {
++		b = first[k];
++		for (u=0; u<b->npred && nf<8; u++) {
++			p = b->pred[u];
++			if (p->loop <= 1 || (p->npred < 8 && b->npred != 1))
++				continue;
++			for (n=0; n<nf && first[n]!=p; n++)
++				;
++			if (n == nf)
++				first[nf++] = p;
++		}
++	}
++	while (nf > 0) {
++		b = first[--nf];
++		for (n=0; blk[n]!=b; n++)
++			;
++		memmove(&blk[1], &blk[0], n * sizeof blk[0]);
++		blk[0] = b;
++	}
++}
++
+@@ -566,0 +604,11 @@
++static int
++hascall(Blk *b)
++{
++	Ins *i;
++
++	for (i=b->ins; i<&b->ins[b->nins]; i++)
++		if (i->op == Ocall)
++			return 1;
++	return 0;
++}
++
+@@ -573 +621 @@
+-	int j, t, r, x, rl[Tmp0];
++	int j, t, r, x, x1, rl[Tmp0];
+@@ -576 +624 @@
+-	uchar *done;
++	uchar *done, *callish;
+@@ -601,0 +650 @@
++	callish = alloc(fn->nblk * sizeof callish[0]);
+@@ -614,0 +664 @@
++	dispatchfirst(blk, fn->nblk);
+@@ -641,3 +691,21 @@
+-		for (u=0; u<nsuccslot(b); u++)
+-			if ((s=*succslot(b, u)) && done[s->id])
+-				edgewant(b, s, &beg[s->id], 0);
++		/* the successors that make no call come first: one
++		 * that does wants the registers a call saves for what
++		 * lives across it, and its moves are better made on
++		 * the way to the call than on the way around it */
++		callish[n] = hascall(b);
++		x1 = 1;
++		for (j=0; j<2; j++)
++			for (u=0; u<nsuccslot(b); u++)
++				if ((s=*succslot(b, u)) && done[s->id]
++				&& callish[s->id] == j) {
++					edgewant(b, s, &beg[s->id], 0);
++					x1 &= j;
++				} else if (s && !done[s->id])
++					x1 = 0;
++		if (x1 && b->s1)
++			callish[n] = 1;
++		/* those with a wanted register first, so that the hint
++		 * of another does not take it (nfcxx) */
++		for (j=0; j<x; j++)
++			if (want[rl[j]] != -1)
++				ralloctry(&cur, rl[j], 1);
+--- a/simpl.c
++++ b/simpl.c
+@@ -128 +128 @@
+-static int
++int
+@@ -134 +134 @@
+-static int
++int
+@@ -207,0 +208,59 @@
++	}
++}
++
++/* Before the instruction selection (nfcxx; needs use counts):
++ * - a volatile load becomes a load. One whose value nothing uses is still made: the value is stored to a slot, as the
++ *   selection drops an unused load;
++ * - the extension of a value masked to its low 8 or 16 bits is the extension of those bits, one instruction for two;
++ * - arm64: a product with a power of two is a shift (its mul takes no immediate; amd64's selection has its own rule,
++ *   after the addresses took their scales). */
++void
++presel(Fn *fn)
++{
++	Blk *b;
++	Ins *i, *d, al, st, *ni;
++	Ref slot;
++	int64_t v;
++	uint n;
++	int arm;
++
++	slot = R;
++	arm = strcmp(T.name, "arm64") == 0 || strcmp(T.name, "arm64_apple") == 0;
++	for (b=fn->start; b; b=b->link)
++		for (n=0; n<b->nins; n++) {
++			i = &b->ins[n];
++			if (INRANGE(i->op, Ovloadsb, Ovload)) {
++				i->op += Oloadsb - Ovloadsb;
++				if (rtype(i->to) != RTmp || fn->tmp[i->to.val].nuse != 0)
++					continue;
++				if (req(slot, R))
++					slot = newtmp("vld", Kl, fn);
++				st = (Ins){.op = Ostorew + i->cls, .cls = Kw, .arg = {i->to, slot}};
++				ni = vnew(b->nins+1, sizeof ni[0], PFn);
++				icpy(ni, b->ins, n+1);
++				ni[n+1] = st;
++				icpy(ni+n+2, b->ins+n+1, b->nins-n-1);
++				b->ins = ni;
++				b->nins++;
++			} else if ((i->op == Oextsw || i->op == Oextuw) && rtype(i->arg[0]) == RTmp
++			&& (d = fn->tmp[i->arg[0].val].def) && d->op == Oand && d->cls == Kw
++			&& rtype(d->arg[0]) == RTmp && isconbits(fn, d->arg[1], &v) && (v == 0xff || v == 0xffff)) {
++				i->op = v == 0xff ? Oextub : Oextuh;
++				i->arg[0] = d->arg[0];
++			} else if (arm && i->op == Omul && KBASE(i->cls) == 0
++			&& isconbits(fn, i->arg[1], &v) && v > 1 && ispow2(v)) {
++				i->op = Oshl;
++				i->arg[1] = getcon(ulog2(v), fn);
++			}
++		}
++	if (!req(slot, R)) {
++		al = (Ins){.op = Oalloc8, .cls = Kl, .to = slot, .arg = {getcon(8, fn)}};
++		b = fn->start;
++		for (n=0; n<b->nins && b->ins[n].op == Ocopy && isreg(b->ins[n].arg[0]); n++)
++			;
++		ni = vnew(b->nins+1, sizeof ni[0], PFn);
++		icpy(ni, b->ins, n);
++		ni[n] = al;
++		icpy(ni+n+1, b->ins+n, b->nins-n);
++		b->ins = ni;
++		b->nins++;
 --- a/vec.c
 +++ b/vec.c
 @@ -197,0 +198,9 @@

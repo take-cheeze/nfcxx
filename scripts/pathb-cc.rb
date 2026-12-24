@@ -606,6 +606,8 @@ if LTO[:ir]
   FileUtils.cp(LTO[:ir], ir)   # the merged module of a link: no front end, then the passes as on a unit
 elsif ENV["PATHB_IR"].to_s.empty?
   dump_opts << "--ir-noinline" if emitter == "ssa"   # the SSA route's inliner honours noinline
+  # where a local with no initializer starts anew (be/nfcxx_ir.c ir_decl_fresh). NFCXX_IR_FRESH=0: no such facts
+  dump_opts << "--ir-fresh" if emitter == "ssa" && asan_on == 0 && safe_on == 0 && proof_gate == 0 && proof_on == 0 && ENV["NFCXX_IR_FRESH"] != "0"
   if proof_gate == 0
     omp_opt = openmp == 1 ? ["--openmp"] : []
     frc = tmo_status(timeout_s, vec_env, *dump_cmd, "--ir", *omp_opt, *dump_opts, *opts, src, out: ir)

@@ -24,6 +24,23 @@ for f in tests/pathb-ir/*.ir tests/pathb-ssa/cases/*.ir; do
   summary+="$out"$'\n'
 done
 echo "ok   verify: $(printf '%s' "$summary" | awk '{f+=$2; c+=$4; p+=$6} END {printf "%d functions, %d converted, %d slots promoted", f, c, p}')"
+# (life-start $"x"): x has no value from an earlier round, so the loop's head has one phi less than without the marker
+f=tests/pathb-ssa/cases/fresh_local.ir
+with=$(pathb_ssa "$f" | grep -o '(phi ' | wc -l); without=$(pathb_ssa <(sed '/life-start/d' "$f") | grep -o '(phi ' | wc -l)
+if [ "$with" -gt 0 ] && [ "$with" -lt "$without" ]; then echo "ok   life-start ends a value: $without phis, $with with it"
+else echo "FAIL life-start: $without phis without it, $with with it"; fail=1; fi
+# Jump threading: the arms that set a constant jump over the test it decides (the test left is that of the arm that sets a
+# value), and a truth value is not tested again as a long.
+f=tests/pathb-ssa/cases/thread_jumps.ir
+out=$(pathb_ssa "$f"); n=$(grep -c '(condbr ' <<< "$out"); r=$(grep -c '(iconv long ' <<< "$out")
+if [ "$n" = 4 ] && [ "$r" = 0 ]; then echo "ok   thread_jumps: 4 tests, no truth value tested again"
+else echo "FAIL thread_jumps: $n tests (want 4), $r truth values as long (want 0)"; fail=1; fi
+# Null checks: one of a pointer that may be null stays (an unchecked base plus an index, a phi that null reaches, a base
+# checked on one path only), one of an address made from a checked pointer goes.
+f=tests/pathb-ssa/cases/null_checks.ir
+got=$(pathb_ssa "$f" | awk '/ssa-function/ {n = $2} /\(nonnull/ {c[n]++} END {print c["\"kept\""], c["\"dropped\""]}')
+if [ "$got" = "4 1" ]; then echo "ok   null_checks: 4 needed ones kept, 1 of 3 left where a check covers the others"
+else echo "FAIL null_checks: kept and dropped have $got checks, want 4 1"; fail=1; fi
 for f in tests/pathb-ssa/cases/*.ir; do
   a=${f%.ir}.args
   [ -f "$a" ] || continue

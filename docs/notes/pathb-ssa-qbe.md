@@ -53,7 +53,10 @@ with the interpreter. Cases the emitter or the interpreter does not cover are re
 - `(nonnull P)` traps on a null pointer (code 5); `(bounds I N)` traps on an index outside [0, N) (code 6), with an
   unsigned comparison so a negative index is caught too.
 - Addresses: `(addr $slot)`, `(offset P K)` and `(index P I SIZE)`; a slot of an array type is allocated at its full size.
-- Volatile accesses (`load.v`/`store.v`) call the volatile helpers the module declares, as the flat emitter does.
+- A volatile load (`load.v`) is one of QBE's `vload` operations (scripts/qbe-amd64.patch). No pass of QBE knows them as loads,
+  so each is made once, in its place; `presel` turns them into loads before the instruction selection, and stores the value
+  of one that nothing uses to a slot, since the selection drops an unused load. A volatile store, and on the 32-bit targets
+  a load of more than a word, calls a helper that the module declares, as the flat emitter does.
 - Aggregates passed or returned by value are lowered when their `abi-type` has a shape the emitter knows; an unknown shape is
   refused.
 

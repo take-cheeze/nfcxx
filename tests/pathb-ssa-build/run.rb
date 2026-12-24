@@ -146,6 +146,21 @@ Dir.mktmpdir("pathb-ssa-build-hooks") do |dir|
   end
 end
 
+# A function the converter cannot convert is not emitted, and that is reported (status 3), not left to the link.
+Dir.mktmpdir do |dir|
+  ir = File.join(dir, "u.ir")
+  File.write(ir, <<~IR)
+    (ir-module "u.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+    (function "main" (ret int) (params) (set %1 (const int 3)) (return %1))
+  IR
+  _, err, st = Open3.capture3(RbConfig.ruby, DRIVER, "--il-only", "--il=#{File.join(dir, "u.il")}", ir)
+  if st.exitstatus == 3 && err.include?("not emitted: main")
+    puts "ok   a function that is not converted is reported"
+  else
+    failures << "unconverted function: status #{st.exitstatus}: #{err}"
+  end
+end
+
 failures.each { |m| puts "FAIL #{m}" }
 puts failures.empty? ? "ok   pathb-ssa-build tests" : "FAIL pathb-ssa-build tests: #{failures.size} failure(s)"
 exit(failures.empty? ? 0 : 1)

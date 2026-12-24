@@ -25,8 +25,8 @@ rm -rf "$root/build/$p"; mkdir -p "$root/build"
 cp -r "$root/3rd/$p" "$root/build/$p"
 rm -rf "$root/build/$p/.git"
 # Zero-context hunks need exact inputs. Allow unrelated changes elsewhere in QBE.
-inputs=$(cd "$root/build/$p" && git hash-object all.h amd64/emit.c amd64/isel.c arm64/emit.c arm64/isel.c cfg.c main.c ops.h vec.c | git hash-object --stdin)
-if [ "$inputs" != "621bd7ee6c7cbd718e794e1f00342bfe3eee406e" ]; then
+inputs=$(cd "$root/build/$p" && git hash-object all.h amd64/emit.c amd64/isel.c arm64/emit.c arm64/isel.c cfg.c csky/abi.c gcm.c licm.c main.c ops.h parse.c rega.c simpl.c vec.c | git hash-object --stdin)
+if [ "$inputs" != "c4deb5b972512df04d5c0ee43ef96771d51a5789" ]; then
   echo "Refresh scripts/qbe-amd64.patch for the changed QBE sources" >&2
   exit 1
 fi
