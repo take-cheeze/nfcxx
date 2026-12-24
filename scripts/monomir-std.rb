@@ -328,6 +328,115 @@ module MonomirStd
   end
 
   # The (call-effects ...) form for NAME, or nil when no entry describes it.
+  # The offsets of the references in a value of TY: a reference itself, the fields of a struct or a tuple, or an Option
+  # of a reference (one pointer). nil when TY may hold one where no offset names it: another enum, or a container.
+  def self.reference_offsets(ty, types)
+    reference_fields(ty, types)&.map(&:first)
+  end
+
+  # The same with their types: [offset, type] of each.
+  def self.reference_fields(ty, types, base = 0)
+    ty = ty.strip
+    return fat_elem(ty, types) ? nil : [[base, ty]] if ty.start_with?('&')
+    return [] if SCALARS.include?(ty) || ty == '()'
+    ref = niche_ref(ty, types)
+    return [[base, ref]] if ref
+    t = types[ty]
+    return nil unless t && !ty.start_with?('[')
+    program = bin_type_path(ty) || ty.start_with?('ZRTT')
+    return (borrow_layout?(ty, types) && !holds_reference?(ty, types) ? [] : nil) unless program && !t[:tag]
+    t[:fields].each_with_object([]) do |f, out|
+      sub = reference_fields(f[:type], types, base + f[:off])
+      return nil unless sub
+      out.concat(sub)
+    end
+  end
+
+  # Whether the mangled name of a standard library type has a reference among its parameters (B, then s or u).
+  def self.holds_reference?(ty, _types)
+    ty.match?(/B[su]/)
+  end
+
+  # The type of the one reference that an enum of one pointer's size holds (an Option<&T>, or a program's enum of the same
+  # shape), whose other variants hold nothing: it is that reference, or null. nil for any other type.
+  def self.niche_ref(ty, types)
+    t = types[ty.strip]
+    return nil unless t && t[:tag] && t[:size] == 8
+    held = t[:fields].map { |f| f[:type].strip }.reject { |f| f == '()' || (types[f] && types[f][:size] == 0) }
+    v = held.length == 1 ? types[held[0]] : nil
+    return nil unless v && !v[:tag]
+    refs = v[:fields].reject { |f| type_size_align(f[:type], types)[0] == 0 }
+    return nil unless refs.length == 1 && refs[0][:off] == 0
+    ref = refs[0][:type].strip
+    ref.start_with?('&') && !fat_elem(ref, types) ? ref : nil
+  end
+
+  # mem::swap, mem::replace and mem::take of a value of any type whose references have offsets (reference_offsets): the
+  # bytes move whole, and each reference with them, so the summary says where each comes from.
+  # Methods of an Option that is a reference or null (niche_ref), and Option::take of any type mem::take is described for.
+  # as_ref and as_mut give a reference to the payload, which is the Option's own place; unwrap gives the reference held.
+  def self.option_summary(name, what, types)
+    params, ret = @sigs[name]
+    return mem_summary(name, 'take', types) if what == 'take'
+    ty = params[0].strip.sub(/\A&(mut |move )?/, '')
+    ref = niche_ref(ty, types)
+    return nil unless ref
+    pt = rust_type_to_pathb(ty, types)
+    head = "(call-effects #{name.inspect} "
+    tail = "(nothrow) (noescape) (closed)"
+    case what
+    when 'is_some', 'is_none'
+      "#{head}(returns bool) #{tail} (args (read #{pt})))"
+    when 'unwrap'
+      "#{head}(returns #{rust_type_to_pathb(ref, types)} (loaded 0 0 exact)) #{tail} (args (byval #{pt})))"
+    else
+      return nil unless niche_ref(ret, types)
+      mode, kind = what == 'as_mut' ? %w[write exclusive] : %w[read shared]
+      kept = what == 'as_mut' ? ' (intact 1 0)' : ''
+      "#{head}(returns void (into 0 0 (from-arg 1 0 #{kind}))#{kept}) #{tail} (args (init #{rust_type_to_pathb(ret, types)}) (#{mode} #{pt})))"
+    end
+  end
+
+  def self.mem_summary(name, what, types)
+    params, ret = @sigs[name]
+    return nil unless params[0].strip =~ /\A&(?:mut|move) (.+)\z/m
+    ty = $1.strip
+    offs = reference_offsets(ty, types)
+    return nil unless offs
+    pt = rust_type_to_pathb(ty, types)
+    scalar = SCALARS.include?(ty)
+    pointer = ty.start_with?('&')
+    return nil unless scalar || pointer || pt.start_with?('(struct ')
+    into = lambda { |k, src| offs.map { |o| "(into #{k} #{o} #{src.call(o)})" } }
+    returns = 'void'
+    args = ["(write #{pt})"]
+    case what
+    when 'swap'
+      clauses = into.call(0, ->(o) { "(loaded 1 #{o} exact)" }) + into.call(1, ->(o) { "(loaded 0 #{o} exact)" })
+      args << "(write #{pt})"
+    when 'replace'
+      if scalar
+        returns = pt
+        clauses = []
+        args << "(value #{pt})"
+      elsif pointer
+        returns = pt
+        mode = ty.match?(/\A&(mut|move) /) ? 'exclusive' : 'shared'
+        clauses = ['(loaded 0 0 exact)', "(into 0 0 (from-arg 1 0 #{mode}))"]
+        args << "(#{mode == 'exclusive' ? 'write' : 'read'} #{pt[/\A\(ptr (.*)\)\z/, 1]})"
+      else
+        clauses = into.call(0, ->(o) { "(loaded 1 #{o} exact)" }) + into.call(1, ->(o) { "(loaded 2 #{o} exact)" })
+        args = ["(init #{pt})"] + args + ["(byval #{pt})"]
+      end
+    else
+      return nil if pointer
+      returns = pt if scalar
+      clauses = scalar ? [] : into.call(0, ->(o) { "(loaded 1 #{o} exact)" }) + into.call(1, ->(_o) { '(null)' })
+      args = ["(init #{pt})"] + args unless scalar
+    end
+    "(call-effects #{name.inspect} (returns #{([returns] + clauses).join(' ')}) (nothrow) (noescape) (closed) (args #{args.join(' ')}))"
+  end
+
   def self.summary(name, types)
     return uses_summary(name) if name.start_with?(USES_PREFIX)
     if SYMBOLS[name] == :print
@@ -336,6 +445,13 @@ module MonomirStd
     end
     path = @paths && @paths[name]
     return nil unless path
+    if (m = path.match(/\Acore::mem::(swap|replace|take)</))
+      return mem_summary(name, m[1], types)
+    end
+    if (m = path.match(/\A<core::option::Option<.+>>::(take|as_ref|as_mut|unwrap|is_some|is_none)\z/)) && KEPT.none? { |re, *_rest| re.match?(path) }
+      option = option_summary(name, m[1], types)
+      return option if option
+    end
     (SUMMARIES + CELL_SUMMARIES).each do |re, effects, result|
       m = re.match(path)
       next unless m
@@ -640,7 +756,7 @@ module MonomirStd
     entry[3].each do |to, from, join|
       next unless join == :first && to[0] == :at && from == :null
       stmts << "(let %#{regi} (ptr (ptr void)) (offset #{addr} #{to[2]}))"
-      stmts << "(store (ptr void) %#{regi} (null (ptr void)))"
+      stmts << "(let-go %#{regi})"
       regi += 1
     end
     regi

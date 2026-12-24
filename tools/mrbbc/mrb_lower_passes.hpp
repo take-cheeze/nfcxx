@@ -5022,7 +5022,8 @@ std::vector<std::pair<int, std::string>> owner_call_arms(const Shared &sh, const
   if (mode == SendMode::kDirect && (sh.visibility_all || sh.visibility_names.count(name) != 0)) return {};
   if (c.kind == Kind::Class || c.kind == Kind::Block) return {};
   if (name == "new" || name == "method_missing" || name == "respond_to_missing?" || name.rfind("initialize", 0) == 0) return {};
-  if (mruby_builtin_name(name)) return {};
+  // (cause, result, lineno ...: a receiver of no arm's class may be the builtin's)
+  if (mruby_builtin_name(name) || core_extra_method(name, n) >= 0) return {};
   if (sh.native_names.count(name) != 0 || sh.direct_no_bind.count(name) != 0 || sh.top.count(name) != 0) return {};
   if (sh.methods_named.count("method_missing") != 0 || sh.native_names.count("method_missing") != 0) return {};
   if (file_io_read(name)) return {};

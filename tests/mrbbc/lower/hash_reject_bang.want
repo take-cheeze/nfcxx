@@ -1,0 +1,1 @@
+[true, nil, [[:a, 1], [:c, 3]], [:a, :b, :c], :out, [[:c, 3]], 3, nil, FrozenError]

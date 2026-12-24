@@ -42,6 +42,8 @@ Dir.chdir(src) do
       git_output("apply", "--cached", File.join(__dir__, "mrustc-frontend.patch"), env: index)
       # The callee-first inliner and its cache of library instances (docs/notes/mrustc-speed.md).
       git_output("apply", "--cached", File.join(__dir__, "mrustc-instances.patch"), env: index)
+      # The borrow checker's facts in the monomir dump (MRUSTC_MMIR_BORROW_FACTS, docs/notes/mrustc-borrowck.md).
+      git_output("apply", "--cached", File.join(__dir__, "mrustc-borrow-facts.patch"), env: index)
       # Trait lookups that were made twice or for nothing, and symbols written to strings (docs/notes/mrustc-speed.md).
       git_output("apply", "--cached", File.join(__dir__, "mrustc-lookups.patch"), env: index)
       actual = git_output("write-tree", env: index).strip
