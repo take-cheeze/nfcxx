@@ -1255,7 +1255,7 @@ and backtrace (nil for both until raised; a program's own `==` dispatches first)
 The core exception classes (StandardError, ArgumentError, NoMethodError, ...) are made on first use
 and kept outside the class registry, so `class ArgumentError` still refuses. `raise` of an exception object re-raises it.
 Re-raising preserves identity and instance variables through rescue and ensure, including under GC.
-`Kernel#loop` catches `StopIteration` subclasses and returns the exception's `result`; the Ruby sources must supply that class and accessor.
+`Kernel#loop` catches `StopIteration` subclasses and returns the exception's `result`. The class is a builtin one (an IndexError); a program may define it itself, with its accessor.
 An `ensure` alone in a method or the main program lowers a `break` or `next` out of its body past the clause (see "Ensure
 jumps" below). A region may open the main program or a class body at its first pc (pc 0; a method's or a block's pc 0 is its
 ENTER). A rescue in a class body is lowered too (one region, or several of nested mode; `defined?(Const)` is a
@@ -1923,6 +1923,28 @@ program does not, as its instances take the ordinary code.
 
 mrbc never builds an array to destructure a literal. `a, b = x, y` and `a, b = [x, y]` compile to plain moves, so there
 is nothing to fuse there.
+
+**Characters that are only compared** (CHR_EQ, `chr_site` in `lower_irep`). `s[i] == "c"` made a String of one character for
+each comparison. When the value of a `GETIDX` or `GETIDX0` is a temporary that is read only by the operator right after, the
+lowering asks `mrbbc_chr_at` for the byte first:
+
+- the operator is `==` or `!=` with a String literal, or `include?` with the character as its one argument
+  (`WS.include?(s[i])`);
+- for a String and an Integer in range the byte is compared in place with a literal of one byte (a literal of another length
+  is never equal), and `mrbbc_chr_include` looks it up in a String or an Array of Strings;
+- for any other receiver or index, and for an `include?` receiver that the runtime does not answer for (a Hash, a Set, a
+  program's object), the `GETIDX` gives its value as usual and the ordinary code of the operator runs.
+
+A character that a local keeps (`c = s[i]`) is made. The closed-world conditions are those of ARY_OPERAND
+(`ary_operand_core`, for `[]` and the operator). In `pathb-ssa`, whose scanner reads each character several times, this
+leaves out two thirds of the Strings made.
+
+**A Range that is only an index** (RANGE_INDEX, `range_site` in `lower_irep`). `s[a..b]` made a Range that only the `GETIDX`
+right after reads. The lowering asks `mrbbc_slice_at` first, which takes the bounds from their registers: for a String of no
+program class or an Array, with bounds that are Integers or nil, it gives the slice and the `GETIDX` is passed over. For any
+other receiver or bound the Range is made and the ordinary code runs, so bounds of another class raise as before. A Range
+that a local holds is made. A receiver register that stands for an Array that is not made (a rest parameter, a parameter
+passed as values) is left alone. The closed-world conditions are those of ARY_OPERAND (`ary_operand_core` for `[]`).
 
 **Multiple values returned without an array** (`multi_ret`). Some method bodies give a new literal array of the same n
 values (2 to 16) at every return, for example `def pair(a, b) = [a + b, a - b]`. The conditions are:
@@ -5146,19 +5168,19 @@ CRuby's where the pinned mruby differs or has no such method):
 - `Integer#[](n)`: the bit n of the two's complement (0 for a negative n, the sign past bit 63); a Bignum receiver and a
   non-Integer index (a Range) raise NotImplementedError. `int_bitref.rb`.
 - A blockless `map`, `each`, `select`/`filter`, `reject`, `filter_map` or `flat_map` followed by `with_index(offset)` or
-  `each_with_index` with a block (`DISPATCH.map.with_index { |args, opcode| }`). There is no Enumerator object: the lowering
+  `each_with_index` with a block (`DISPATCH.map.with_index { |args, opcode| }`). No Enumerator object is made: the lowering
   fuses the two sends (the blockless one emits nothing when the next instruction past the block literal and loads of
   other registers, with no jump landing between, is that with_index on the same register) into one loop,
   `mrbbc_with_index`, which yields each element (a Hash's pairs, a Range's Integers) and its index plus the offset.
-  `each` gives the receiver, `select` and `reject` of a Hash give a Hash. Any other use of a blockless map is refused
-  (but a kept one, below); `each_with_index.map { }` is lowered (the blockless `each_with_index` is the Array of pairs).
+  `each` gives the receiver, `select` and `reject` of a Hash give a Hash. Any other use is an Enumerator (below); `each_with_index.map { }` is lowered (the blockless `each_with_index` is the Array of pairs).
   `with_index_fused.rb`.
 - A blockless `each`, `each_with_index`, `each_entry` or `map` whose value is kept or stepped is a real Enumerator
-  (`kept_enum_site`: the next use of its register is a copy to a local, `e = xs.each`, or a `next`, `peek`, `rewind` or
-  `with_object` call, or a blockless `with_index` or `each_with_index`). `mrbbc_enum_kept` makes it, as `to_enum(:name)`
+  (`kept_enum_site`: the next use of its register is a copy to a local, `e = xs.each`, a return, an argument or a store, or
+  a call that asks for an Enumerator, as `next`, `with_object` or `inspect`). A blockless `select`, `reject`, `filter_map` or
+  `flat_map` (and their aliases) always is one: `each` with a block gives what the method gives. `mrbbc_enum_kept` makes it, as `to_enum(:name)`
   does, for an Array, a Hash or a Range with no method of the program by that name, with the collection's `size`; any
-  other receiver takes the site's ordinary call. Elsewhere (a chained block call, a returned or passed value) the Array
-  still stands for it, and `next` on that Array is NoMethodError. `enum_kept_collection.rb`.
+  other receiver takes the site's ordinary call. Elsewhere (a chained block call) the Array still stands for it.
+  `enum_kept_collection.rb`, `blockless_select.rb`.
 - The blockless `each_with_index` (of an Array, a Hash or an Integer Range) is the Array of `[element, index]` pairs, and
   `to_enum(:name)` the Array of the values the method yields, but the Enumerator they stand for yields the element and the
   index as two values. CRuby's Enumerable hands those to a block in two ways: `map`, `flat_map`, `each`, `filter_map`,

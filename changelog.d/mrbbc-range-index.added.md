@@ -1,0 +1,1 @@
+- mrbbc does not make the Range of `s[a..b]` when the receiver is a String or an Array and the bounds are Integers or nil; any other receiver or bound goes the ordinary way (RANGE_INDEX, a closed-world rule; docs/notes/mrbbc-pathb.md).

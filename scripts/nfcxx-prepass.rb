@@ -28,7 +28,7 @@
 # is listed as a file fact (the facts list what exists). The input sources are read from the disk, relative to the
 # working directory: their existence, their directory, their full path (realpath) and whether they include <sycl/...>.
 #
-# The option loop is the driver's, in the driver's case order: a pattern earlier in the loop wins (so -Ifoo.c is a .c
+# The option loop is the driver's, in the driver's case order: a pattern earlier in the loop wins (so -Ifoo.o is a .o
 # input, and -foo.o an object). Options the loop only passes on (-fPIC, -MD, -Wl,..., the back-end flags) change nothing
 # here. The driver's setup before the loop is modelled too: -fsyntax-only (the driver runs itself again: the port runs
 # the same plan for that run), the wrappers (--cuda-driver= is taken out; a --bundle-* option is not covered), and
@@ -219,7 +219,7 @@ def parse_args(argv)
     when a == "-MF", a == "-MT", a == "-MQ" then value_of!(argv, i); i += 1
     when a == "-include", a == "-isystem" then value_of!(argv, i); i += 1
     when glob?(a, "-isystem?*") then nil
-    when glob?(a, "*.c") then st[:ncfiles] += 1
+    when !a.start_with?("-") && glob?(a, "*.c") then st[:ncfiles] += 1 # not -IDIR.c
     when glob?(a, "-I?*"), glob?(a, "-D?*"), glob?(a, "-U?*") then nil
     when a == "-I", a == "-D", a == "-U"
       raise Stop.new(2, "nfcxx: #{a} needs an argument") if i + 1 >= argv.size

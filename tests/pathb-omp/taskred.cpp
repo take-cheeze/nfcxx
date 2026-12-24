@@ -14,7 +14,7 @@ int main() { int s = 1, a[6] = { 0 }; std::vector<int> v; long t = 0; int g = 0;
 #pragma omp parallel
 #pragma omp for reduction(task, + : t, a[0:6])
   for (int i = 0; i < 12; i++) { t += i; a[i % 6]++;
-#pragma omp task in_reduction(+ : t, a[1:3])
+#pragma omp task in_reduction(+ : t, a[0:6])
     { t += 1000; a[1 + i % 3] += 10; } }
   printf("%ld %d %d %d %d\n", t, a[0], a[1], a[3], a[5]);
 #pragma omp parallel reduction(+ : g)
