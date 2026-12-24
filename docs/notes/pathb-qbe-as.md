@@ -16,8 +16,6 @@ tried again until a source changes (`build/qbe-as/qbe-as.failed`). `NFCXX_PATHB_
 `--target=mingw64` takes it too, with `x86_64-w64-mingw32-as` for what it refuses; `NFCXX_MINGW_AS` names another assembler to run instead.
 
 `--target=csky` and the other hosts keep their assemblers (`csky`'s is the tree's own, `tools/csky-as`). The linker is still the toolchain's.
-Path B has no riscv64 text for its own helpers (`ASM_HELPERS` in `scripts/pathb-ssa-build`: `pathb_check` and others), so a unit that
-needs one is refused here and by `cc` alike.
 
 The PHP front end (`scripts/php-build.sh`) uses it the same way, on x86-64 and arm64 Linux.
 
@@ -113,11 +111,11 @@ SME, symbols as immediates, LEB128 in code, and alignment after data that is not
 On i386 it takes the same instructions less those of 64-bit mode. Not: the GOT and thread-local operands (QBE's `i386` writes
 none), 16-bit code.
 
-For riscv64 it takes RV64IMAFD with the CSR instructions, the macros QBE and compilers write (`li`, `lla`, `lga`, `call`, `tail`, a load or
-store of a symbol) and `%hi`, `%lo`, `%pcrel_*`, `%got_pcrel_hi` and `%tprel_*`. Its objects are those of `cc -c` for `rv64gc`: the
+For riscv64 it takes RV64IMAFD with the CSR instructions, the macros QBE and compilers write (`li`, `lla`, `lga`, `la.tls.ie`, `call`, `tail`, a load or
+store of a symbol), `.cfi_*` and `%hi`, `%lo`, `%pcrel_*`, `%got_pcrel_hi` and `%tprel_*`. Its objects are those of `cc -c` for `rv64gc`: the
 compressed form of an instruction where GNU as takes it, and `R_RISCV_RELAX` and `R_RISCV_ALIGN` for the linker's relaxation. With
 `-mno-relax`, and in the library (for a loader that does not relax), it has neither, as `as -mno-relax` with GNU as's own default
-`-march`. Not: compressed instructions by their names (`c.nop`), vector instructions, `.option`, `la`, `.cfi_*`, `.loc` (QBE's `rv64` writes none), and LEB128 of symbols.
+`-march`. Not: compressed instructions by their names (`c.nop`), vector instructions, `.option`, `la`, `.loc`, and `.sleb128` of symbols.
 
 The parts for one architecture are `x86.cpp` and `x86-encode.h` (both x86 ones), `arm64.cpp` and `riscv64.cpp`; `parse.cpp`, `object.cpp` and `dwarf.cpp` are shared.
 
@@ -143,6 +141,9 @@ The parts for one architecture are `x86.cpp` and `x86-encode.h` (both x86 ones),
   linker may move code. A difference is an `ADD`/`SUB` pair unless both symbols are in one data section. Mapping symbols are in code
   sections only, and the first `$x` of a section names the architecture. A conditional branch to another section, a weak or an
   undefined symbol, or beyond 4 KiB is the inverse one over a `jal`.
+- In riscv64's `.eh_frame` the length of a function is an `ADD32`/`SUB32` pair, and so is a step between two `.cfi_*` (`SET6`/`SUB6`, `SET8`/`SUB8`, ...)
+  unless both are in one of GNU as's frags. GNU as also writes the pair where its buffer was full between the two. `scripts/qbe-as-check.rb` lets those pass
+  when nothing in between can shrink. A `.uleb128` of a difference is a `SET_ULEB128`/`SUB_ULEB128` pair (binutils 2.41 and later read them).
 - With compressed instructions an alignment is as many nops as the worst place needs and an `R_RISCV_ALIGN`, whatever its maximum says,
   and code sections end with zeros up to their alignment. Whether an instruction is compressed depends on the mnemonic, not only on its
   bits: `mv a0, a1` is, `add a0, a1, zero` is not (`riscv_compress`).

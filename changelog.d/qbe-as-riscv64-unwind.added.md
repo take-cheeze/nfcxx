@@ -1,0 +1,1 @@
+- `tools/qbe-as` takes riscv64's `.cfi_*` directives, `.uleb128` of a difference of symbols and `la.tls.ie`, so it assembles C++ with exceptions for riscv64.
