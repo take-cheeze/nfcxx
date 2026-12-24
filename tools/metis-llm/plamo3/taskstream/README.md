@@ -206,8 +206,9 @@ one graph a layer), not from kernel schedules.
   or queued graph API. Overlap comes from threads instead: a second thread does its host work while the card
   runs the first thread's graph.
 - **`double_buffer=1`:** this instance property cuts the fixed cost to ~0.19 ms, but sync `run()` then returns
-  wrong outputs: 5 of 5 calls with changing inputs were wrong, and not simply the previous call's result. Do not
-  use it.
+  wrong outputs: 5 of 5 calls with changing inputs were wrong, and not simply the previous call's result (the SDK
+  documents a depth-2 pipeline: a call returns the result of the call two before). On the fused graph-type model it
+  saved nothing and failed a DMA transfer. Do not use it.
 - **dmabuf I/O:** the `input_dmabuf`/`output_dmabuf` properties gave nothing on ResNet50 (1155 against 1181
   img/s). They are untested here.
 
