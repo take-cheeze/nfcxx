@@ -173,7 +173,7 @@ void Asm::data_value(const Value &v, int size, uint8_t rel) {
 		map('d');
 	if (arch == Arch::RISCV64 && (rel || (size < 4 && v.add && !v.sub)))
 		refuse("relocation not supported in data");
-	if (rel == R_GOT_HERE && size == 4)
+	if ((rel == R_GOT_HERE || (rel == R_GOTPCREL && format == Format::MACHO)) && size == 4)
 		return fixup(v, size, R_GOT_HERE);
 	if (elf32() && (rel || (size == 8 && !v.constant())))
 		refuse("relocation not supported in data");

@@ -512,6 +512,25 @@ struct X64Sel : Sel {
 
   void operation(const Ins &i, int32_t p) override {
     switch (i.op) {
+      case Tlv: {   // the function that the variable's descriptor starts with, called with the descriptor's address
+        MIns o = make(MCall, L, i.to), fn = make(MLoad, L, newv(L)), at = make(MTls, L, newv(L));
+        o.fd = rg->ret;
+        o.call = (int32_t)mf.calls.size();
+        o.clob = mf.mc->clobber();
+        at.mem.on = at.mem.thread = true;
+        at.mem.sym = i.aux;
+        fn.size = 8;
+        fn.mem.on = true;
+        fn.mem.base = at.d;
+        MCallInfo ci;
+        ci.eh = EhNever;
+        ci.uses = {{at.d, (int8_t)RDI}, {fn.d, mf.mc->itmp}};
+        mf.calls.push_back(std::move(ci));
+        mf.hascall = true;
+        push(o);
+        push(fn);
+        return push(at);
+      }
       case Xadd: {
         MIns o = make(MXadd, i.cls, i.to);
         o.tied = true;

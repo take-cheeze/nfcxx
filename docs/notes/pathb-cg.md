@@ -1,13 +1,13 @@
-# Path B's own code generator, for x86-64 (Linux and Windows), 32-bit x86, arm64 (Linux and macOS), riscv64 and C-SKY
+# Path B's own code generator, for x86-64 (Linux, macOS and Windows), 32-bit x86, arm64 (Linux and macOS), riscv64 and C-SKY
 
-`tools/pathb-cg` makes the assembly for x86-64, arm64 and riscv64 Linux, arm64 macOS, x86-64 Windows, 32-bit x86 (real mode as well) and bare-metal C-SKY. `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
+`tools/pathb-cg` makes the assembly for x86-64, arm64 and riscv64 Linux, x86-64 and arm64 macOS, x86-64 Windows, 32-bit x86 (real mode as well) and bare-metal C-SKY. `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
 (`scripts/pathb-cg.rb`) at the first compile, and uses QBE when it cannot be built, and for `--avx2`. `NFCXX_PATHB_CODEGEN=qbe` is QBE, `=own` insists on this one.
 
 It reads QBE's IL and writes assembly text, as QBE does, so nothing around it changes: the emitter with its lowerings, the driver's
 work on the text, `tools/qbe-as`. The data is written as the same text as QBE's. The text between it and the assembler costs a few milliseconds a part; feeding
 `qbe-as`'s encoder directly is possible later.
 
-`pathb-ssa-build` uses it for the targets `amd64_sysv`, `amd64_win`, `i386`, `i386_regparm3`, `arm64`, `arm64_apple`, `rv64`, `csky` and `csky_fpu` when `NFCXX_ASM_CACHE` is empty. The variable is part of the compile cache's key.
+`pathb-ssa-build` uses it for the targets `amd64_sysv`, `amd64_apple`, `amd64_win`, `i386`, `i386_regparm3`, `arm64`, `arm64_apple`, `rv64`, `csky` and `csky_fpu` when `NFCXX_ASM_CACHE` is empty. The variable is part of the compile cache's key.
 
 ## What it takes
 
@@ -187,6 +187,17 @@ of 49 of the cases in `tests/c` and `tests/cases` with `-Os`: 51,698 bytes, 62,4
 `cross.sh arm64_apple` runs on macOS, and on Linux with clang and `tests/pathb-cg/apple-cc.rb`. That compiles the C parts for macOS, checks
 that clang assembles each file as Mach-O, and then translates the assembly to ELF's terms to run it.
 
+## x86-64 macOS
+
+`amd64_apple` is the x86-64 of Linux in Mach-O's terms: the names, local labels, sections, thread-local variables and exception tables of
+`arm64_apple` (a type is `NAME@GOTPCREL+4` there), no `endbr64`, `@plt` or stack guard. The calling convention is that of Linux.
+
+QBE has no unwind tables there, and so no exceptions; here they are as elsewhere, but without the directives of an epilogue, and with the saved
+registers after the pushes, the lowest first. Then the frame has a compact form (`__compact_unwind`), which the assembler makes from the order of
+the directives without a look at the offsets.
+
+`cross.sh amd64_apple` is as that of `arm64_apple`; the random functions are compared with QBE's code for Linux.
+
 ## riscv64
 
 - A register is numbered as the machine does. `t4` and `ft11` are the allocator's own, `t6` is the emitter's, and `s0` is only used as the
@@ -248,7 +259,7 @@ values that change places far away in a frame, and input that is not the IL has 
 the others' functions: scalars and structures by value, variadic or not. `PATHB_CG_FUZZ=3000 PATHB_CG_SEED=5000` runs others. A NaN's sign may differ, since the order of
 the operands decides it; the random functions have no NaN but the default one.
 
-`tests/pathb-cg/cross.sh arm64`, `cross.sh rv64`, `cross.sh arm64_apple`, `cross.sh amd64_win`, `cross.sh i386`, `cross.sh i386_regparm3`, `cross.sh csky` and `cross.sh csky_fpu` do the same for those, on such a machine or with a cross compiler and qemu. For riscv64 the
+`tests/pathb-cg/cross.sh arm64`, `cross.sh rv64`, `cross.sh arm64_apple`, `cross.sh amd64_apple`, `cross.sh amd64_win`, `cross.sh i386`, `cross.sh i386_regparm3`, `cross.sh csky` and `cross.sh csky_fpu` do the same for those, on such a machine or with a cross compiler and qemu. For riscv64 the
 random functions that QBE cannot compile are counted apart.
 
 Any suite can be run with it: `NFCXX_PATHB_CODEGEN=own NFCXX_PATHB_FALLBACK=error` (without the last, a failed

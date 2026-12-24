@@ -208,7 +208,7 @@ struct Options {
   bool abs = false;              // -A: the address of a symbol is an immediate (gcc's kernel model)
   bool vec = false, assoc = false;   // -V, -F: vectorize loops, also sums of floats
   uint8_t arch = 0;              // Arch
-  bool apple = false;            // arm64_apple: Mach-O, and Apple's calling convention
+  bool apple = false;            // arm64_apple and amd64_apple: Mach-O; on arm64, Apple's calling convention
   bool win = false;              // amd64_win: PE, and the calling convention of Windows
   bool ia32 = false;             // i386: words are the only class behind split_longs
   bool code16 = false;           // i386: real mode, whose code has to be small: no aligned loops

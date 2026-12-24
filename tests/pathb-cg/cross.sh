@@ -2,15 +2,15 @@
 # tools/pathb-cg for arm64 and riscv64 Linux: QBE's tests and those in cases/, random functions (fuzz.rb) whose results have to be those
 # of QBE's code for the target, random signatures (abi.rb) whose callers and callees are the C compiler's too, jump tables, and the
 # stack guard. On that machine, or on x86-64 with its cross compiler (aarch64-linux-gnu-gcc, riscv64-linux-gnu-gcc) and qemu.
-# arm64_apple is macOS on arm64: there, or on Linux as arm64 is, with clang besides (apple-cc.rb).
+# arm64_apple and amd64_apple are macOS: there, or on Linux as that processor is, with clang besides (apple-cc.rb).
 # amd64_win is Windows: on x86-64 Linux with MinGW-w64's gcc (win-cc.rb) and Wine (win-run.sh).
 # i386 and i386_regparm3 are 32-bit x86: on x86-64 Linux with gcc -m32, which needs no 32-bit C library (ia32-cc.rb).
 # csky and csky_fpu are C-SKY's CK803: on Linux with CSKY_CC, a csky-elf-gcc, and CSKY_QEMU, XuanTie's qemu-cskyv2 (csky-cc.rb).
-#   tests/pathb-cg/cross.sh arm64|rv64|arm64_apple|amd64_win|i386|i386_regparm3|csky|csky_fpu   (PATHB_CG_FUZZ: random programs of 8 functions, default 200; PATHB_CG_SEED; JOBS)
+#   tests/pathb-cg/cross.sh arm64|rv64|arm64_apple|amd64_apple|amd64_win|i386|i386_regparm3|csky|csky_fpu   (PATHB_CG_FUZZ: random programs of 8 functions, default 200; PATHB_CG_SEED; JOBS)
 cd "$(dirname "$0")/../.." || exit 1
 repo=$PWD
 arch=${1:-arm64}
-case $arch in arm64) cpu=aarch64 ;; rv64) cpu=riscv64 ;; arm64_apple) cpu=aarch64 ;; amd64_win | i386 | i386_regparm3) cpu=x86_64 ;; csky*) cpu=csky ;; *) echo "usage: $0 arm64|rv64|arm64_apple|amd64_win|i386|i386_regparm3|csky|csky_fpu" >&2; exit 2 ;; esac
+case $arch in arm64) cpu=aarch64 ;; rv64) cpu=riscv64 ;; arm64_apple) cpu=aarch64 ;; amd64_apple | amd64_win | i386 | i386_regparm3) cpu=x86_64 ;; csky*) cpu=csky ;; *) echo "usage: $0 arm64|rv64|arm64_apple|amd64_apple|amd64_win|i386|i386_regparm3|csky|csky_fpu" >&2; exit 2 ;; esac
 cxx=-lstdc++
 skip() {   # (PATHB_CG_REQUIRE=1: that is a failure)
   echo "pathb-cg $arch: skipped ($1)"; [ "${PATHB_CG_REQUIRE:-0}" = 0 ]; exit
@@ -18,7 +18,11 @@ skip() {   # (PATHB_CG_REQUIRE=1: that is a failure)
 case "$(uname -sm) $arch" in
   "Darwin arm64 arm64_apple") cc=cc; run=; cxx=-lc++ ;;
   "Linux "*arm64_apple)
-    cc="ruby tests/pathb-cg/apple-cc.rb"; run=qemu-aarch64; [ "$(uname -m)" = aarch64 ] && run=
+    cc="ruby tests/pathb-cg/apple-cc.rb"; run=qemu-aarch64; cxx="-lstdc++ -latomic"; [ "$(uname -m)" = aarch64 ] && run=
+    command -v clang > /dev/null || skip "no clang" ;;
+  "Darwin x86_64 amd64_apple") cc=cc; run=; cxx=-lc++ ;;
+  "Linux "*amd64_apple)
+    cc="ruby tests/pathb-cg/apple-cc.rb --x86_64"; run=qemu-x86_64 cxx="-lstdc++ -latomic"; [ "$(uname -m)" = x86_64 ] && run=
     command -v clang > /dev/null || skip "no clang" ;;
   "Linux x86_64 amd64_win")
     cc="ruby tests/pathb-cg/win-cc.rb"; run=tests/pathb-cg/win-run.sh
@@ -51,7 +55,8 @@ if [ "$arch" = amd64_win ]; then mkdir "$WINEPREFIX"; $run "$work/m" > "$work/m.
 [ -x build/qbe/qbe ] || skip "needs scripts/setup-qbe.sh"
 tool=$(ruby scripts/pathb-cg.rb) || exit 1
 cg="$tool -t $arch"
-qbe="$repo/build/qbe/qbe -t $arch"
+qbe="$repo/build/qbe/qbe -t $arch" qcc=$cc
+[ "$arch" != amd64_apple ] || [ "$(uname)" = Darwin ] || qbe="$repo/build/qbe/qbe -t amd64_sysv" qcc="${cpu}-linux-gnu-gcc -static"   # (QBE has no landing pads there; Linux has the same calls)
 jobs=${JOBS:-$(nproc 2> /dev/null || sysctl -n hw.ncpu)}
 command -v timeout > /dev/null || { timeout() { shift; "$@"; }; export -f timeout; }   # (macOS has none)
 fail=0
@@ -59,7 +64,7 @@ result() { # NAME LOG: ok when the log has no line that starts with FAIL
   if grep -q '^FAIL' "$2"; then grep -A12 '^FAIL' "$2" | head -40; echo "FAIL $arch $1"; fail=1
   else echo "ok $arch $1: $(grep -c '^ok' "$2") pass$(grep -c '^none' "$2" | sed -n 's/^[1-9].*/, & that QBE cannot compile/p')"; fi
 }
-export arch repo work cg qbe cc cxx run
+export arch repo work cg qbe cc qcc cxx run
 
 part() { # the text of a test between "# >>> NAME" and "# <<<"
   sed -n "/^# >>> $1/,/^# <<</p" "$2" | sed -e '1d;$d' -e 's/^# //' -e 's/#$//'
@@ -83,7 +88,7 @@ fuzz() {
     return
   fi
   $cg $opt -o "$p.x.s" "$p.il" &&
-    $cc -w -o "$p.q" "$p.c" "$p.q.s" $cxx && $cc -w -o "$p.x" "$p.c" "$p.x.s" $cxx || { echo "FAIL seed $1"; return; }
+    $qcc -w -o "$p.q" "$p.c" "$p.q.s" $cxx && $cc -w -o "$p.x" "$p.c" "$p.x.s" $cxx || { echo "FAIL seed $1"; return; }
   timeout 60 $run "$p.q" > "$p.qo"; echo "status $?" >> "$p.qo"
   timeout 60 $run "$p.x" > "$p.xo"; echo "status $?" >> "$p.xo"
   if cmp -s "$p.qo" "$p.xo"; then echo "ok seed $1"; else echo "FAIL seed $1"; diff "$p.qo" "$p.xo" | head -6; fi
@@ -113,8 +118,8 @@ i386*)   # (QBE's tests of it have a runner of their own, for both conventions)
   result "QBE's tests" "$work/ssa" ;;
 *)
 # (what has x86's atomic instructions or registers; apple-cc.rb has no sigaction)
-skip=; case $cc in *apple-cc*) skip='|conaddr' ;; esac
-ls "$repo"/3rd/qbe/test/[!_]*.ssa "$repo"/tests/pathb-cg/cases/*.ssa | grep -Ev "/(atomic_index|cmpxchg|callee-saved$skip)\.ssa\$" |
+skip='callee-saved'; case $arch in amd64_apple) ;; *) skip="$skip|atomic_index|cmpxchg" ;; esac; case $cc in *apple-cc*) skip="$skip|conaddr" ;; esac
+ls "$repo"/3rd/qbe/test/[!_]*.ssa "$repo"/tests/pathb-cg/cases/*.ssa | grep -Ev "/($skip)\.ssa\$" |
   xargs grep -LE "^# skip.* $arch( |\$)" | xargs -P "$jobs" -I{} bash -c 'ssa "$1" > "$(mktemp "$work/ssa.XXXXXX")" 2>&1' _ {}
 cat "$work"/ssa.* > "$work/ssa"; result "QBE's tests and cases/" "$work/ssa" ;;
 esac
@@ -150,12 +155,13 @@ cat "$work"/abi.* > "$work/abi"; result "random signatures" "$work/abi"
     done ;;
   esac
 } > "$work/more" 2>&1; result "jump tables, the stack guard, exchanges and landing pads" "$work/more"
-if [ "$arch" = arm64_apple ] && [ -x build/pathb/cmake/bin/cpfe ]; then
-  # the emitter's part of the calling convention, against clang
-  for c in own qbe; do
-    d=$work/$c; mkdir -p "$d"
-    NFCXX_PATHB_CODEGEN=$c PATHB_QBE_TARGET=$arch PATHB_KEEP=$d scripts/pathb-cc.rb -O2 -c -o "$d/abi.o" tests/pathb-cg/apple/abi.cpp > "$d/log" 2>&1
-    [ -s "$d/abi.s" ] && $cc -O1 -w -o "$d/abi" tests/pathb-cg/apple/abi.c "$d/abi.s" && $run "$d/abi" > "$d/out" && echo "ok $c" || { echo "FAIL $c"; tail -3 "$d/log" "$d/out"; }
-  done > "$work/drv" 2>&1; result "the driver's calls" "$work/drv"
-fi
+case $arch in *_apple) if [ -x build/pathb/cmake/bin/cpfe ]; then
+  # the emitter's part of the calling convention, against clang; and what the driver adds to a unit (QBE has no landing pads for x86-64's)
+  drv() { # CODEGEN NAME [C FILE]
+    local d=$work/$1; mkdir -p "$d"
+    NFCXX_PATHB_CODEGEN=$1 PATHB_QBE_TARGET=$arch PATHB_KEEP=$d scripts/pathb-cc.rb -O2 -c -o "$d/$2.o" tests/pathb-cg/apple/$2.cpp > "$d/log" 2>&1
+    [ -s "$d/$2.s" ] && $cc -O1 -w -o "$d/$2" ${3-} "$d/$2.s" $cxx && $run "$d/$2" > "$d/out" && echo "ok $*" || { echo "FAIL $*"; tail -n3 "$d/log" "$d/out"; }
+  }
+  { drv own abi tests/pathb-cg/apple/abi.c; drv qbe abi tests/pathb-cg/apple/abi.c; drv own unit; } > "$work/drv" 2>&1; result "the driver's calls" "$work/drv"
+fi ;; esac
 exit $fail

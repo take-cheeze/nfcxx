@@ -184,7 +184,9 @@ struct Emit {
         ref(fn.ehty[i]);
         if (apple) {   // the pointer that the linker makes, relative to here
           mark("Y", (int32_t)i);
-          t(":\n\t.long "), sym(fn.ehty[i]), t("@GOT-"), mark("Y", (int32_t)i), nl();
+          t(":\n\t.long "), sym(fn.ehty[i]);
+          if (m.opt.arch == X64) t("@GOTPCREL+4\n");
+          else t("@GOT-"), mark("Y", (int32_t)i), nl();
           continue;
         }
         if (win) {

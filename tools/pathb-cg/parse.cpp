@@ -457,7 +457,7 @@ struct Parser {
       read(c, p, n, to);
       return;
     }
-    if (m.opt.arch == R64 || m.opt.apple || m.opt.win) {   // (all in one place: rv64's has the registers' area right below the stack's)
+    if (m.opt.arch == R64 || (m.opt.apple && m.opt.arch == A64) || m.opt.win) {   // (all in one place: rv64's has the registers' area right below the stack's)
       Ref p = read(L, ap, 8);
       write(op(Add, L, p, f.number(8)), ap, 8);
       read(c, p, c == L || c == D ? 8 : 4, to);

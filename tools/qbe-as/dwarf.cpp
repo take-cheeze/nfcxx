@@ -391,13 +391,41 @@ void Asm::write_frames() {
 	}
 }
 
-// Of __TEXT,__eh_frame and __LD,__compact_unwind on arm64
+// Of __TEXT,__eh_frame and __LD,__compact_unwind
 
 // The unwinder's own form of a frame, or that of one that needs the table.
-static uint32_t compact_frame(const Fde &f) {
-	const uint32_t table = 0x03000000, frameless = 0x02000000, frame = 0x04000000;
+static uint32_t compact_frame(const Fde &f, bool arm) {
+	const uint32_t table = arm ? 0x03000000 : 0x04000000, frameless = 0x02000000, frame = arm ? 0x04000000 : 0x01000000;
 	if (!f.insns.empty() && f.per.add && f.per.add->name != "___gxx_personality_v0" && f.per.add->name != "___objc_personality_v0")
 		return table;
+	if (!arm) { // rbp, then the registers below it, the lowest first: clang believes the order of the directives
+		uint32_t regs = 0, n = 0;
+		int64_t stack = 0, top = INT64_MAX;
+		bool rbp = false, others = false;
+		for (const CfiInsn &i : f.insns)
+			if (i.op == 0x0d) {
+				if (i.a != 6)
+					return table;
+				rbp = true, others = false, regs = n = 0, top = INT64_MAX;
+			} else if (i.op == 0x0e)
+				stack = i.a / 8;
+			else if (i.op == OFFSET) {
+				if (n == 6)
+					return table;
+				const uint32_t k = i.a == 3 ? 1 : i.a >= 12 && i.a <= 15 ? (uint32_t)i.a - 10 : i.a == 6 ? 6 : 0;
+				others = others || !k;
+				regs |= k << 3 * n++;
+				top = std::min(top, i.b < 0 ? -i.b : i.b);
+			} else if (i.op != ADVANCE)
+				return table;
+		if (rbp)
+			return (n && top != 24) || others ? table : frame | n << 16 | (regs & 0x7fff);
+		if (f.insns.empty())
+			return 0;
+		if (n || stack > 255)
+			refuse("a frame without %rbp");
+		return frameless | (uint32_t)stack << 16;
+	}
 	std::vector<const CfiInsn *> n;
 	for (const CfiInsn &i : f.insns)
 		if (i.op != ADVANCE)
@@ -444,7 +472,8 @@ static uint32_t compact_frame(const Fde &f) {
 void Asm::write_macho_frames() {
 	if (fdes.empty())
 		return;
-	const uint32_t table = 0x03000000;
+	const bool arm = arch == Arch::ARM64; // (on x86-64 all are in the table, too)
+	const uint32_t table = arm ? 0x03000000 : 0x04000000;
 	auto pointer = [&](Sym *s) {
 		Value v;
 		v.add = s;
@@ -452,17 +481,19 @@ void Asm::write_macho_frames() {
 	};
 	std::vector<uint32_t> form;
 	std::vector<const Fde *> left;
-	cur = macho_section("__LD,__compact_unwind", 0x02000000);
-	cur->align = 8;
 	for (const Fde &f : fdes) {
 		line = f.line;
 		if ((f.lsda_enc != 0xff) != (f.per_enc != 0xff))
 			refuse(".cfi_lsda without .cfi_personality");
 		if (f.lsda.c || f.per.c)
 			refuse("symbol expected");
-		uint32_t e = compact_frame(f);
-		if (e == table)
+		uint32_t e = compact_frame(f, arm);
+		if (e == table || !arm)
 			left.push_back(&f);
+		if (!e) // (nothing to say)
+			continue;
+		cur = macho_section("__LD,__compact_unwind", 0x02000000);
+		cur->align = 8;
 		const bool own = e != table;
 		pointer(f.start);
 		emit(addr(f.end) - addr(f.start), 4);
@@ -510,24 +541,30 @@ void Asm::write_macho_frames() {
 			byte(0);
 			uleb(*this, 1);
 			sleb(*this, -8);
-			byte(30);
+			byte(arm ? 30 : 16);
 			uleb(*this, f.per.add ? 7 : 1);
 			if (f.per.add) {
 				byte(f.per_enc);
-				fixup(here(f.per.add), 4, R_GOT_HERE);
+				Value v = here(f.per.add);
+				if (!arm)
+					v.sub = nullptr, v.c = 4;
+				fixup(v, 4, R_GOT_HERE);
 				byte(f.lsda_enc);
 			}
 			byte(0x10); // pcrel
-			w.insn({0x0c, 31, 0, nullptr, false, {}});
+			if (arm)
+				w.insn({0x0c, 31, 0, nullptr, false, {}});
+			else
+				w.insn({0x0c, 7, 8, nullptr, false, {}}), w.insn({OFFSET, 16, -8, nullptr, false, {}});
 			pad(cie, 4);
 		}
 		size_t p = w.begin();
 		emit(p + 4 - cie, 4);
-		fixup(here(f.start), 8, R_64);
+		fixup(here(f.start), 8, arm ? R_64 : R_HERE);
 		emit(addr(f.end) - addr(f.start), 8);
 		uleb(*this, f.lsda.add ? 8 : 0);
 		if (f.lsda.add)
-			fixup(here(f.lsda.add), 8, R_64);
+			fixup(here(f.lsda.add), 8, arm ? R_64 : R_HERE);
 		w.at = addr(f.start);
 		for (const CfiInsn &i : f.insns)
 			w.insn(i);
