@@ -28692,6 +28692,11 @@ static int host_constant(MV *dst, const char *name) {
     set_obj(dst, MRBBC_CLS, host_class("File"));
     return 1;
   }
+  /* so is one that the program reopened (`class IO; def self.pipe`), for its own methods */
+  if (find_class(name) != NULL) {
+    set_obj(dst, MRBBC_CLS, find_class(name));
+    return 1;
+  }
   mrbbc_raise("NotImplementedError", "host I/O requires a host layer (MRBBC_HOST_IO=1)");
 #endif
   return 1;
@@ -32562,7 +32567,7 @@ static void marshal_take(MarshalIn *m, char *to, long n) {
 }
 
 static int marshal_byte(MarshalIn *m) {
-  char c;
+  char c = 0;
   marshal_take(m, &c, 1);
   return (unsigned char)c;
 }
