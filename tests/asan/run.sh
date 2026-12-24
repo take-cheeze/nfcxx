@@ -51,6 +51,17 @@ for f in tests/asan/cases/*.cpp tests/asan/cases/*.c; do
   fi
 done
 
+# address in a list with other checks: both report, in either order
+printf 'int main(int c, char **) { int *p = new int[3]; return p[c + 2]; }\n' >"$tmp/both_a.cpp"
+printf 'int main(int c, char **) { int m = 2147483647; m += c; return m > 0; }\n' >"$tmp/both_u.cpp"
+for l in address,undefined undefined,address; do
+  if "$nfcxx" --backend=$B -fsanitize=$l "$tmp/both_a.cpp" -o "$tmp/both_a" 2>"$tmp/err" && "$nfcxx" --backend=$B -fsanitize=$l "$tmp/both_u.cpp" -o "$tmp/both_u" 2>"$tmp/err"; then
+    ASAN_OPTIONS=detect_leaks=0 "$tmp/both_a" >/dev/null 2>"$tmp/rep"
+    { "$tmp/both_u"; } >/dev/null 2>&1; rc=$?
+    if grep -q "heap-buffer-overflow" "$tmp/rep" && [ $rc -gt 1 ]; then ok "-fsanitize=$l"; else bad "-fsanitize=$l" "overflow exit $rc: $(head -2 "$tmp/rep" | tr '\n' ' ')"; fi
+  else bad "-fsanitize=$l" "compile: $(head -1 "$tmp/err")"; fi
+done
+
 # The report names the source line of the faulting access (gcc: EDG #line directives).
 if true; then
   "$nfcxx" --backend=gcc -fsanitize=address -g tests/asan/cases/heap_overflow.cpp -o "$tmp/h" 2>/dev/null

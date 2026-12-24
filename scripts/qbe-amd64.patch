@@ -182,6 +182,9 @@
 +				continue;
 --- a/amd64/isel.c
 +++ b/amd64/isel.c
+@@ -262 +262 @@
+-		assert(k != Kw);
++		/* also Kw: loop rotation copies a test with constants (1 < 1) to the end of the loop */
 @@ -288,0 +289,8 @@
 +	case Oxbsf:
 +		if (rtype(i.arg[0]) != RCon)

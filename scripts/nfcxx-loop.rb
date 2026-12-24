@@ -317,7 +317,7 @@ def run_loop(args, state, ld_available)
       state.outset = 1
       i += 1
     elsif starts_with?(a, "-std=c++") then state.std = "--c++#{a[8..]}"
-    elsif starts_with?(a, "-std=gnu++") then state.std = "--c++#{a[10..]}"
+    elsif starts_with?(a, "-std=gnu++") then state.std = "--gnu++#{a[10..]}"
     elsif a == "-E" then state.preprocess = 1
     elsif a == "-P" then state.ppflags << "-P"
     elsif a == "-x"
@@ -330,8 +330,11 @@ def run_loop(args, state, ld_available)
     elsif a == "-fwrapv" || a == "-fno-strict-aliasing" then nil
     elsif starts_with?(a, "-fsanitize=")
       # the UBSan checks, comma-separated; the post-loop stage validates the names and takes Path B
-      value = a[11..]
-      state.sanitize = state.sanitize.empty? ? value : "#{state.sanitize},#{value}"
+      # address among the checks (-fsanitize=address,undefined) is AddressSanitizer beside the others
+      names = a[11..].split(",", -1)
+      state.asan = 1 if names.delete("address")
+      value = names.join(",")
+      state.sanitize = state.sanitize.empty? ? value : "#{state.sanitize},#{value}" unless value.empty?
     elsif a == "-fno-sanitize=all" then state.sanitize = ""
     elsif starts_with?(a, "-fno-sanitize=") || starts_with?(a, "-fsanitize-")
       raise NfcxxExit.new("nfcxx: #{a} is not supported (only -fsanitize=undefined and its checks, docs/notes/ubsan.md)", 2)

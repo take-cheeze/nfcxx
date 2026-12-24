@@ -170,7 +170,7 @@ class LoopState
   attr_accessor :mode, :asm, :out, :sawout, :lang, :depmode, :dfile, :dp, :optlvl, :spon, :pathb_pic, :pathb_pie
   attr_accessor :pb_m16, :pb_regparm, :nofp, :nounwind, :wchar16
   attr_accessor :backend, :passthrough, :host_gnu_gcc
-  attr_accessor :k, :pb_std, :pb_gnu, :pb_opts, :pb_reason
+  attr_accessor :k, :pb_std, :pb_opts, :pb_reason
   attr_reader :pp, :ld, :inputs, :dts, :dbg, :asf, :isa, :picf, :spguard, :gccf, :kqf, :pbf, :needgcc
 
   def initialize(backend, passthrough, host_gnu_gcc)
@@ -208,8 +208,7 @@ class LoopState
     @pbf = []
     @needgcc = []
     @k = 0
-    @pb_std = "-std=c11"
-    @pb_gnu = 1
+    @pb_std = "-std=gnu17"
     @pb_opts = []
     @pb_reason = ""
   end
@@ -759,8 +758,7 @@ end
 # nfcc's pathb_reason: sets state.pb_opts and state.pb_std; returns the reason the unit cannot go to Path B, or "" when it can.
 def pathb_reason(state, env, extra, csrc = nil)
   state.pb_opts = []
-  state.pb_std = "-std=c11"
-  state.pb_gnu = 1
+  state.pb_std = "-std=gnu17"
   return "#{state.needgcc.join(' ')}: not honoured by Path B" unless state.needgcc.empty?
   if state.pathb_pie == 1 && state.nofp == 1
     return "-fPIE with -mno-sse: Path B's data is absolute relocations a position-independent boot image cannot carry"
@@ -791,15 +789,12 @@ def pathb_reason(state, env, extra, csrc = nil)
       state.pb_opts << "-include" << o[8..]
     elsif PB_STD_DIRECT.include?(o)
       state.pb_std = o
-      state.pb_gnu = 0
     elsif PB_STD_GNU.include?(o)
-      state.pb_std = "-std=c#{o[8..]}"
+      state.pb_std = o
     elsif PB_STD_C89.include?(o)
       state.pb_std = "-std=c89"
-      state.pb_gnu = 0
     elsif o == "-std=iso9899:2011"
       state.pb_std = "-std=c11"
-      state.pb_gnu = 0
     else
       return "#{o}: not honoured by Path B"
     end
@@ -810,7 +805,6 @@ def pathb_reason(state, env, extra, csrc = nil)
     state.pb_opts << "-I" << extra[index + 1]
     index += 2
   end
-  state.pb_opts.unshift("-D_DEFAULT_SOURCE") if state.pb_gnu != 0
   state.pb_opts << "--pic" if state.pathb_pic != 0
   # -g (the last -g option, unless -g0): the object's line table (scripts/pathb-cc.rb)
   state.pb_opts << "-g" unless state.dbg.empty? || %w[-g0 -ggdb0].include?(state.dbg.last)
