@@ -723,7 +723,8 @@ for l in $s/nix/var/nix/profiles/channels-*-link; do echo $l; done | wc -l > n; 
 x="file://$PWD/srv"; mkdir -p srv/{link,up,abs} up; ln -s /etc srv/up/top; tar cJf srv/link/nixexprs.tar.xz -C srv/up top; echo > up/f
 tar cJPf srv/up/nixexprs.tar.xz -C up ../up/f; tar cJPf srv/abs/nixexprs.tar.xz $PWD/up/f; rm -r up
 for a in link up abs; do $N nix-channel --add $x/$a h > /dev/null; $N nix-channel --update h > out 2>&1; rc=$?; l=$(readlink $s$(readlink $s/nix/var/nix/profiles/$(readlink $s/nix/var/nix/profiles/channels))/h)
-  [ ! -e up ] && [ -z "$(find "$s$l" -type l 2>/dev/null)" ] && ok "nix-channel: a tarball with '$a' stays in its place" || bad "nix-channel: a tarball with '$a' stays in its place" "$rc $l $(cat out)"; done
+  # refused (GNU tar), or unpacked without what leads out (a tar that rewrites such names)
+  if [ -n "$l" ]; then [ -z "$(find "$s$l" -type l)" ]; else [ $rc != 0 ] && grep -q "^error: " out; fi && [ ! -e up ] && ok "nix-channel: a tarball with '$a' stays in its place" || bad "nix-channel: a tarball with '$a' stays in its place" "$rc $l $(cat out)"; done
 printf 'file:///x ../../x\n' > $HOME/.nix-channels; has "nix-channel: a name in the file" "invalid channel identifier" "$($N nix-channel --update 2>&1)"
 printf -- '--output=/x y\n' > $HOME/.nix-channels; has "nix-channel: a URL in the file" "invalid channel URL" "$($N nix-channel --update 2>&1)"; rm $HOME/.nix-channels
 cd $tmp/misc; export NFCXX_NIX_STORE=$before
