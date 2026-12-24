@@ -77,5 +77,14 @@ if [ ${#oracle_default[@]} != 0 ]; then
     fail=$((fail + 1)); echo "FAIL default: not the object of --vectorize"
   else pass=$((pass + 1)); echo "pass --vectorize is the default, and --no-vectorize turns it off"; fi
 fi
+# the checks of a function that fail the same way share one call of the trap helper, with -g too
+printf '%s\n' 'struct P { int a, b; };' 'int f(P* p, P* q, P* r) { p->a = 1; q->b = 2; r->a = 3; return 0; }' > "$work/shared.cpp"
+for flag in "" " -g"; do
+  want=1; mkdir -p "$work/keep${flag# }"
+  # shellcheck disable=SC2086
+  "${RUBY:-ruby}" "$repo/scripts/pathb-cc.rb" $flag --keep="$work/keep${flag# }" "$work/shared.cpp" -o "$work/shared.o" >/dev/null 2>&1
+  got=$(grep -cE '^[[:space:]](callq?|bl)[[:space:]]+_?pathb_check' "$work/keep${flag# }/shared.s")
+  if [ "$got" = "$want" ]; then pass=$((pass + 1)); echo "pass shared checks$flag"; else fail=$((fail + 1)); echo "FAIL shared checks$flag: $got calls, not $want"; fi
+done
 echo "passed $pass, failed $fail"
 [ "$fail" = 0 ]

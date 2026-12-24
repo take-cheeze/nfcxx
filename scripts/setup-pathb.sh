@@ -113,6 +113,7 @@ edit.call("pragma.c", [
   [/(?<=\/\*expand_macros=\*\/)FALSE(?=,[^\n]*Do not change\. \*\/$)/, "TRUE", 1],
   ["    ppp->il_pragma_entry = pp;\n",
    "    ppp->il_pragma_entry = pp;\n" \
+   "    if (nfcxx_openmp_on() && entity_kind == iek_routine) nfcxx_omp_varies((void *)entity_ptr, ppp->id_position.seq, ppp->pragma_text);\n" \
    "    if (nfcxx_openmp_on() && ppp->descr_ptr->kind == (a_pragma_kind)pk_unrecognized)\n" \
    "      nfcxx_omp_note(ppp->id_position.seq, ppp->id_position.column, ppp->pragma_text)->bound = 1;\n", 1],
   # reading past the line is no error yet: it may be a look-ahead

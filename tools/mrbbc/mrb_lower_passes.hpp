@@ -2223,8 +2223,9 @@ ClosedRes closed_const(Shared &sh, const mrb::Irep &irep, std::size_t pc, const 
   switch (r.kind) {
     case CKind::Lexical: def = r.def; break;
     case CKind::Top:
-      // a core class the program reopens is read from the start's global, not from the reopening
-      def = g_closed_native.count(name) != 0 ? "\x01native:" + name : r.def;
+      // a core class the program reopens is read from the start's global, not from the reopening; one it assigns
+      // (`String = Mine`) is the program's
+      def = g_closed_native.count(name) != 0 && sh.def_nonclass.count(r.def) == 0 ? "\x01native:" + name : r.def;
       break;
     case CKind::Ancestor: def = closed_ancestor_def(sh, irep, name, none.why); break;
     case CKind::Native:
@@ -2303,7 +2304,7 @@ ClosedRes closed_mcnst(Shared &sh, const mrb::Irep &irep, const std::vector<mrb:
     if (def.empty() && i > 0 && insns[pi].op == mrb::OP_OCLASS && insns[pi].args[0] == insns[i].args[0] && landing.count(insns[i].pc) == 0) {
       const std::string name = sym_at(irep, insns[i].args.at(1), insns[i].pc);
       const auto d = sh.const_defs.find(name);
-      if (g_closed_native.count(name) != 0) def = "\x01native:" + name;
+      if (g_closed_native.count(name) != 0 && sh.def_nonclass.count(name) == 0) def = "\x01native:" + name;
       else if (d != sh.const_defs.end() && d->second.count("?") == 0 && d->second.count(name) != 0) def = name;
     }
   }
@@ -4486,15 +4487,13 @@ bool case_eq_is_core(Shared &sh) {
   return ok;
 }
 
-// ARY_INCLUDE: `include?` of a literal Array is the core's Array#include?, so a literal array that is only asked that needs
-// not be made (ary_fuse's inc kind). A closed-world rule, as CASE_LIT's: every def of the name must be an instance
-// method of a class body (not of a module, a singleton or a block, whose receivers the lowering does not follow) other than
-// Array's or one of its ancestors', and nothing may give the name another way (an alias, a native, a gem's Ruby,
-// define_method, a name made at run time). Module mode turns it off: another module may define the method.
-bool ary_include_is_core(Shared &sh) {
-  if (sh.ary_include_core >= 0) return sh.ary_include_core != 0;
-  static const std::set<std::string> core = {"BasicObject", "Object", "Kernel", "Comparable", "Enumerable", "Array"};
-  const char *const name = "include?";
+// Whether the method `name` of the core classes `core` is the core's own. A closed-world rule, as CASE_LIT's: every def of the
+// name must be an instance method of a class body (not of a module, a singleton or a block, whose receivers the lowering does
+// not follow) other than those classes', and nothing may give the name another way (an alias, a native, a gem's Ruby,
+// define_method, a name made at run time). Module mode turns it off: another module may define the method. A name is always
+// asked with the same classes (the answer is kept by name).
+bool core_name(Shared &sh, const std::string &name, const std::set<std::string> &core) {
+  if (const auto it = sh.core_names.find(name); it != sh.core_names.end()) return it->second;
   bool ok = !g_module_mode && !sh.dm_dynamic && !sh.dyn_names && !sh.singleton_alias_dyn;
   ok = ok && sh.native_names.count(name) == 0 && sh.top.count(name) == 0 && (!sh.gems || sh.gems->tokens(name).empty());
   for (const auto &al : sh.aliases) ok = ok && al.first != name;
@@ -4515,9 +4514,19 @@ bool ary_include_is_core(Shared &sh) {
     ok = ok && !lx->second.empty() && core.count(cut == std::string::npos ? lx->second : lx->second.substr(cut + 2)) == 0;
   }
   if (!found && sh.defined.count(name) != 0) ok = false;  // (a name given some other way)
-  sh.ary_include_core = ok ? 1 : 0;
+  sh.core_names[name] = ok;
   return ok;
 }
+
+// ARY_INCLUDE and ARY_OPERAND: a call of `name` on an Array, a Hash or a Set (and, for == and !=, on a value of the other
+// core classes that no Array equals) is the core's, so a literal array it only reads needs not be made.
+bool ary_operand_core(Shared &sh, const std::string &name) {
+  static const std::set<std::string> core = {"BasicObject", "Object", "Kernel", "Comparable", "Enumerable", "Array", "Hash",
+                                             "Set", "String", "Symbol", "Numeric", "Integer", "NilClass", "TrueClass",
+                                             "FalseClass"};
+  return core_name(sh, name, core);
+}
+bool ary_include_is_core(Shared &sh) { return ary_operand_core(sh, "include?"); }
 
 // The literal of a `when` that CASE_LIT tests in place.
 enum CaseLit : int { kCaseNone = 0, kCaseSym, kCaseWord, kCaseInt, kCaseStr };

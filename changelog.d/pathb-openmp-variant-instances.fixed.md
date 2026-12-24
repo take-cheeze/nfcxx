@@ -1,0 +1,1 @@
+- OpenMP on Path B: a `declare variant` in a class template applied to the member of one instance only; the calls of the others silently kept the base function.

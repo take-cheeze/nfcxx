@@ -198,6 +198,8 @@ module Bc2cppNative
     lower_args << "--gems=#{ENV['BC2CPP_MRBBC_GEMS']}" if ENV.key?('BC2CPP_MRBBC_GEMS')
     ENV.fetch('BC2CPP_MRBBC_WITHOUT_GEMS', '').split(',').reject(&:empty?).each { |g| lower_args << "--without-gem=#{g}" }
     lower_args << '--without-unused-gems' if ENV['BC2CPP_MRBBC_UNUSED_GEMS'] == '1'
+    core = ENV['BC2CPP_MRBBC_CLOSED_NATIVE'].to_s
+    lower_args << "--closed-native=#{core}" unless core.empty?
     lower_and_emit(root, lower, lower_args + [bytecode], emit)
   end
 

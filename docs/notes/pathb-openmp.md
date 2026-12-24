@@ -73,16 +73,26 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   for what it captured, by copy or by reference, unless a parallel region of the lambda is around the task (`ir_omp_implicit_firsts`).
 - A loop with `reduction(inscan, ...)` that is shared out runs twice: the part of the body that adds to the variables, each iteration into an
   element of a buffer, then the running totals by one thread, then the part that reads them (`ir_omp_scan_for`).
-- `tile` makes loops over the tiles (`ir_omp_tiles`), which a loop directive before it shares out; `unroll partial(N)` before a loop is a
+- In C++ the parts of such a body, before and after the `scan` line, become blocks (`nfcxx_omp_part_scan`), so an object made in one is
+  destroyed at its end.
+- `tile` makes loops over the tiles (`ir_omp_tiles`), which a loop directive, a `taskloop` or another `tile` before it takes; `unroll partial(N)` before a loop is a
   tile of one loop, and any other `unroll` leaves the loop as it is.
+- A template's variant is named in the body of each instance, as a hidden call with the function's parameters (`nfcxx_omp_name_variants`), so
+  `v<T>` is instantiated and means what it does there. A line with a function whose variant is not known is refused (`ir_omp_unvaried`).
+- `begin declare variant`: when the selector cannot match, the tokens up to the end are left out. Else each function defined there gets a
+  name of its own (`nfcxx_omp_between_lines`), and is a variant of the function with the old name and its type.
+- `dispatch` adds its construct to the selectors for its own call only, not for calls in the arguments; `novariants` and `nocontext` turn the
+  choice or that off. `adjust_args` changes nothing on the host.
 - `metadirective` is replaced by the directive it chooses in the front end (`nfcxx_omp_choose`). Selectors: `device={kind, arch}`,
-  `implementation={vendor}` (`gnu`), `construct={...}` (the constructs around the statement in its function, which the front end tracks
+  `isa` (x86: what gcc's macros, such as `__AVX2__`, say), `implementation={vendor}` (`gnu`), `construct={...}` (the constructs around the statement in its function, which the front end tracks
   while it reads statements: `nfcxx_omp_guard`) and `user={condition}`. With a condition that is not constant the statement is written
   once for each directive that can be chosen, `if (C1) { S } else if (C2) { S } else { S }`, before it is parsed
-  (`nfcxx_omp_rewrite_meta`); so a label or a static variable in it is one per copy.
+  (`nfcxx_omp_rewrite_meta`; the statements between `begin metadirective` and `end metadirective` are made one first); so a label or a static variable in it is one per copy.
 - The predefined allocators of `allocate` all give the memory that the variable has anyway, with the alignment asked for. With an
   allocator of the program's in the clause, a private copy is memory from `GOMP_alloc`, given back with `GOMP_free` at the end of the
-  construct.
+  construct. On a task the copy is made in the task, from the one in its data.
+  The directive with one makes a local variable such memory from there on (`ir_omp_allocate_var`). It is freed on each way out of the
+  variable's scope, as for the attribute `cleanup`, but not when an exception ends the scope.
 - `error` is a message of the compiler, or of libgomp with `at(execution)`. (The default backend then still builds the program with gcc, see
   below; `--backend=pathb` stops.)
 - `simd` runs the loop as it is written: it does not ask for vector code.
@@ -94,15 +104,16 @@ An unsupported directive or clause is `(unsupported openmp "...")` in the IR, so
 (`scripts/pathb-omp.rb` stops at one that is not in a function). With the default backend `nfcxx` then builds the program with the gcc
 backend, where the pragmas have no effect, and the message says so. `nfcc` gives the unit to gcc with `-fopenmp`.
 
-- `interop` (GCC 13's `omp.h` has no types for it), and `begin metadirective`.
-- `declare variant` for a template, with `adjust_args` or `append_args`, with a variant of another type, or with a selector that is not
-  understood (unless it cannot match on the host), and `begin declare variant`. A call through a pointer or a virtual call chooses none.
-- `metadirective` with an `isa` or another selector that is not known; one with a condition that is not constant and no statement after it.
-- The `allocate` directive with an allocator that is not predefined, and outside of a function with an `align` that is not a number; the
-  clause with such an allocator, or with `align`, on a task.
-- `reduction(inscan, ...)` where the block that `scan` divides declares an object of a class, with an array section, or on `distribute`; `tile` and
-  `unroll` under `taskloop` or `distribute parallel for`, under each other, and with `ordered` or `inscan`.
-- `linear` of a class iterator.
+- `interop` (GCC 13's `omp.h` has no types for it).
+- `declare variant` with `append_args`, with a variant of another type, or with a selector that is not understood (unless it cannot match on
+  the host); `begin declare variant` around a template or an operator, or a function that has no base outside of it. A call through a pointer
+  or a virtual call chooses no variant.
+- `metadirective` with a selector that is not known (on arm64 also `isa`); one with a condition that is not constant and no statement after it.
+- The `allocate` directive with an allocator that is not predefined for a variable that is static, a reference, an array of variable length or
+  an object of a class with a constructor, destructor or copy operation; outside of a function an `align` that is not a number.
+- `reduction(inscan, ...)` on `distribute`, with `ordered`, and with an array section, and `linear` of a class iterator: GCC refuses them too.
+- `tile` and `unroll` under a loop with `ordered(n)` or `inscan`, and `tile` of more loops than the `tile` under it makes over its tiles.
+- `novariants` and `nocontext` with something other than a number, in a file with variants.
 - `threadprivate` after the definition of an object whose constant initial value holds its own address (`std::string`); GCC refuses it too.
 
 ## Tests

@@ -634,7 +634,7 @@ struct Shared {
   std::vector<std::pair<std::string, std::string>> dm_name_candidates;  // (the method's name, define_method or the singleton one)
   bool dm_dynamic = false;
   int case_eq_core = -1;  // case_eq_is_core's answer (-1: not asked yet)
-  int ary_include_core = -1;  // ary_include_is_core's answer (-1: not asked yet)
+  std::map<std::string, bool> core_names;  // core_name's answers
   // some class has BasicObject as its superclass: its instances answer no Object/Kernel method (mrbbc_mm_wanted), so a call of one
   // is guarded too (their method_missing's)
   bool basic_object = false;

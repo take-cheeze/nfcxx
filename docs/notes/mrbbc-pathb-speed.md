@@ -418,8 +418,20 @@ since then, every captured input up to 2.4 MB is at most 5% slower natively, and
 now 2.5 MiB. The nlohmann/json unit (28.5 MB) is still about 10% slower and needs 3.8 GB, so larger inputs stay on
 CRuby.
 
-pathb-ssa-build is faster natively up to about 700 KB, about even with CRuby at 1.0 MB, and slower from 1.4 MB. Its
-default cutoff is 1 MiB. `NFCXX_IR_OPT_MRBBC_MAX` and `NFCXX_SSA_BUILD_MRBBC_MAX` change the cutoffs.
+pathb-ssa-build was faster natively up to about 700 KB, about even with CRuby at 1.0 MB, and slower from 1.4 MB. After more
+runtime work it is faster at every size, so its default cutoff is 16 MiB, for the memory (1 MiB for the merged module of a link, whose
+script forks). It is built to collect after 150 percent of the live bytes. `nfcast_nodes.cpp`'s IR after the passes (20.8 MB):
+
+| | Time | Peak memory |
+| --- | ---: | ---: |
+| CRuby 3.3 | 12.7 s | 224 MB |
+| native, 300 percent (the runtime's default) | 10.3 s | 996 MB |
+| native, 150 percent | 11.0 s | 665 MB |
+| native, 4-byte values, 300 percent | 10.9 s | 741 MB |
+| native, 4-byte values, 150 percent | 13.0 s | 537 MB |
+| native, 4-byte values, 50 percent (as pathb-ir-flat) | 17.6 s | 338 MB |
+
+The driver generates a unit of this size in 8 parts, and compiles it in 7.6 s instead of 8.6 s. `NFCXX_IR_OPT_MRBBC_MAX` and `NFCXX_SSA_BUILD_MRBBC_MAX` change the cutoffs.
 `NFCXX_PATHB_*_BACKEND=mrbbc` forces the helper at every size.
 
 Removing the cutoffs needs a faster runtime on large programs and a smaller heap. A collector that grows the threshold
