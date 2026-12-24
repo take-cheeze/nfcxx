@@ -45,15 +45,11 @@ static void push_cp(std::u16string& s, std::uint32_t cp) {
   }
 }
 
-// The parser asks these of every token many times over: a mismatch is told from the first character, without
-// measuring WORD (a token's text has no NUL in it).
-bool same(const std::string& text, const char* word) {
-  const char* t = text.c_str();
-  while (*word && *t == *word) t++, word++;
-  return !*word && !*t;
+// The parser asks these of every token many times over: WORD's length is known, so a mismatch is mostly one comparison.
+template <std::size_t N>
+inline bool same(std::string_view text, const char (&word)[N]) {
+  return text.size() == N - 1 && memcmp(text.data(), word, N - 1) == 0;
 }
-
-inline bool same(std::string_view text, const char* word) { return text == word; }
 
 struct Lexer {
   bool module = false;  // module code has no HTML-like comments
@@ -136,9 +132,9 @@ struct Lexer {
     return p->t == TK_ID && !p->escaped && (same(p->text, "else") || same(p->text, "do") || same(p->text, "default") || same(p->text, "export"));
   }
   static bool operator_word(const std::string& w) {
-    static const char* const kw[] = {"return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case", "do", "else", "extends"};
-    for (const char* k : kw)
-      if (same(w, k)) return true;
+    static const std::string_view kw[] = {"return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case", "do", "else", "extends"};
+    for (std::string_view k : kw)
+      if (w == k) return true;
     return false;
   }
   void track(const Token& t) {
@@ -390,7 +386,7 @@ struct Lexer {
 
   // SUB: a template's substitution; ends at the } that closes it.
   void run(bool sub = false) {
-    static const char* const puncts[] = {">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "?\?=", "=>", "==", "!=",
+    static const std::string_view puncts[] = {">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "?\?=", "=>", "==", "!=",
                                          "<=",   ">=",  "&&",  "||",  "??",  "?.",  "++",  "--",  "+=",  "-=",  "*=",   "/=", "%=", "&=",
                                          "|=",   "^=",  "<<",  ">>",  "**",  "{",   "}",   "(",   ")",   "[",   "]",    ";",  ",",  "<",
                                          ">",    "+",   "-",   "*",   "/",   "%",   "&",   "|",   "^",   "!",   "~",    "?",  ":",  "=",
@@ -480,7 +476,9 @@ struct Lexer {
             t.escaped = true;
             continue;
           }
-          t.text.push_back(src[i++]);
+          std::size_t b = i++;
+          while (i < src.size() && static_cast<unsigned char>(src[i]) < 0x80 && id_part(static_cast<unsigned char>(src[i]))) i++;
+          t.text.append(src, b, i - b);
         }
         if (t.text.empty() || same(t.text, "#")) return fail("Invalid or unexpected token");
       } else if (c == '"' || c == '\'') {
@@ -488,7 +486,7 @@ struct Lexer {
         i++;
         std::size_t b = i;
         for (;;) {
-          if (i >= src.size() || src[i] == '\n') return fail("Unterminated string");
+          if (i >= src.size() || src[i] == '\n' || src[i] == '\r') return fail("Unterminated string");
           if (src[i] == static_cast<char>(c)) break;
           if (src[i] == '\\') {
             t.str += utf8_to_utf16(src.substr(b, i - b));
@@ -511,21 +509,22 @@ struct Lexer {
         std::u16string cur;
         bool bad = false;
         std::size_t b = i, raw0 = i;
-        auto raw = [&](std::size_t end) {
-          std::u16string r = utf8_to_utf16(src.substr(raw0, end - raw0));
-          for (std::size_t k = 0; k < r.size(); k++)  // CR LF and CR read as LF in the raw text too
+        auto text = [&](std::size_t from, std::size_t end) {
+          std::u16string r = utf8_to_utf16(src.substr(from, end - from));
+          for (std::size_t k = 0; k < r.size(); k++)  // CR LF and CR read as LF
             if (r[k] == '\r') {
               if (k + 1 < r.size() && r[k + 1] == '\n') r.erase(k, 1);
               else r[k] = '\n';
             }
-          t.tpl->raws.push_back(r);
+          return r;
         };
+        auto raw = [&](std::size_t end) { t.tpl->raws.push_back(text(raw0, end)); };
         for (;;) {
           if (i >= src.size()) return fail("Unterminated template literal");
           char d = src[i];
           if (d == '`') break;
           if (d == '\\') {
-            cur += utf8_to_utf16(src.substr(b, i - b));
+            cur += text(b, i);
             i++;
             legacy_escape = false;
             std::size_t from = i;
@@ -537,7 +536,7 @@ struct Lexer {
             }
             b = i;
           } else if (d == '$' && at(i + 1) == '{') {
-            cur += utf8_to_utf16(src.substr(b, i - b));
+            cur += text(b, i);
             t.tpl->strs.push_back(cur);
             raw(i);
             cur.clear();
@@ -552,7 +551,7 @@ struct Lexer {
             i++;
           }
         }
-        cur += utf8_to_utf16(src.substr(b, i - b));
+        cur += text(b, i);
         t.tpl->strs.push_back(cur);
         t.tpl->bad.push_back(bad);
         raw(i);
@@ -580,9 +579,9 @@ struct Lexer {
         while (i < src.size() && id_part(static_cast<unsigned char>(src[i])) && id_cp(i)) t.text.push_back(src[i++]);
       } else {
         t.t = TK_PUNCT;
-        for (const char* p : puncts) {
+        for (std::string_view p : puncts) {
           if (static_cast<unsigned char>(p[0]) != c) continue;
-          std::size_t n = strlen(p);
+          std::size_t n = p.size();
           if (src.compare(i, n, p) == 0) {
             if (n == 2 && p[0] == '?' && p[1] == '.' && at(i + 2) >= '0' && at(i + 2) <= '9') continue;  // a ? .5 : b
             t.text = p;
@@ -632,15 +631,20 @@ struct Parser {
   void next() {
     if (p + 1 < toks.size()) p++;
   }
-  bool is(const char* punct) { return tok().t == TK_PUNCT && same(tok().text, punct); }
-  bool is_kw(const char* kw) { return tok().t == TK_ID && !tok().escaped && same(tok().text, kw); }
-  bool peek_is(const char* punct, std::size_t n = 1) { return peek(n).t == TK_PUNCT && same(peek(n).text, punct); }
-  bool eat(const char* punct) {
+  template <std::size_t N>
+  bool is(const char (&punct)[N]) { return tok().t == TK_PUNCT && same(tok().text, punct); }
+  template <std::size_t N>
+  bool is_kw(const char (&kw)[N]) { return tok().t == TK_ID && !tok().escaped && same(tok().text, kw); }
+  template <std::size_t N>
+  bool peek_is(const char (&punct)[N], std::size_t n = 1) { return peek(n).t == TK_PUNCT && same(peek(n).text, punct); }
+  template <std::size_t N>
+  bool eat(const char (&punct)[N]) {
     if (!is(punct)) return false;
     next();
     return true;
   }
-  bool eat_kw(const char* kw) {
+  template <std::size_t N>
+  bool eat_kw(const char (&kw)[N]) {
     if (!is_kw(kw)) return false;
     next();
     return true;
@@ -665,11 +669,13 @@ struct Parser {
     }
   }
   void unexpected() { fail("Unexpected " + describe()); }
-  void expect(const char* punct) {
+  template <std::size_t N>
+  void expect(const char (&punct)[N]) {
     if (!eat(punct)) fail("Unexpected " + describe() + ", expected '" + punct + "'");
   }
   // A list goes on: not at its closing punctuator, the end of input or an error.
-  bool more(const char* close) { return !failed() && !eof() && !is(close); }
+  template <std::size_t N>
+  bool more(const char (&close)[N]) { return !failed() && !eof() && !is(close); }
   Node* mk(NodeType t, int line = -1) {
     ast.nodes.emplace_back(new Node);
     Node* n = ast.nodes.back().get();
@@ -698,9 +704,9 @@ struct Parser {
   };
 
   static bool strict_reserved(const std::string& s) {
-    static const char* const kw[] = {"implements", "interface", "let", "package", "private", "protected", "public", "static", "yield"};
-    for (const char* k : kw)
-      if (same(s, k)) return true;
+    static const std::string_view kw[] = {"implements", "interface", "let", "package", "private", "protected", "public", "static", "yield"};
+    for (std::string_view k : kw)
+      if (s == k) return true;
     return false;
   }
 
@@ -744,12 +750,13 @@ struct Parser {
   }
 
   static bool reserved(const std::string& s) {
-    static const char* const kw[] = {"break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do",
+    static const std::string_view kw[] = {"break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do",
                                      "else", "export", "extends", "finally", "for", "function", "if", "import", "in", "instanceof",
                                      "new", "return", "super", "switch", "this", "throw", "try", "typeof", "var", "void",
                                      "while", "with", "null", "true", "false", "enum"};
-    for (const char* k : kw)
-      if (same(s, k)) return true;
+    if (s.size() < 2 || s.size() > 10 || s[0] < 'b' || s[0] > 'w') return false;
+    for (std::string_view k : kw)
+      if (s == k) return true;
     return false;
   }
 
@@ -1638,10 +1645,11 @@ struct Parser {
   }
 
   // `get` / `set` / `static` / `async` here is a modifier, not the member's own name.
-  bool modifier(const char* kw) {
+  template <std::size_t N>
+  bool modifier(const char (&kw)[N]) {
     if (!is_kw(kw)) return false;
     Token& n = peek();
-    if (n.nl && n.t == TK_PUNCT && same(n.text, "*") && !same(std::string_view(kw), "static")) return false;
+    if (n.nl && n.t == TK_PUNCT && same(n.text, "*") && !same(kw, "static")) return false;
     return !(n.t == TK_PUNCT && (same(n.text, "(") || same(n.text, ",") || same(n.text, ":") || same(n.text, "}") || same(n.text, "=") || same(n.text, ";")));
   }
 
