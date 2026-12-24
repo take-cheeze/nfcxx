@@ -32,7 +32,8 @@ the phi keeps a single predecessor.
 A dense switch (a 32-bit operand, at least five case labels, a span of at most eight entries per label, at most 1024
 entries) lowers to QBE's `jtab`: `jtab (x - lo)` with one block per slot. Each slot jumps to one shared block per target,
 so a target has one predecessor in the IL and a phi names that block. Holes and out-of-range values go to the default.
-QBE checks the count and dispatches through a relocated table (amd64, `.data.rel.ro`); other targets refuse `jtab`.
+QBE checks the count and dispatches through a table: on x86-64 Linux one of 32-bit distances from the table to the blocks
+(`.rodata`, no relocation at load time), else on amd64 one of relocated addresses. Other targets refuse `jtab`.
 
 ## A 64-bit operand
 

@@ -929,25 +929,13 @@ module MrbcRb
       self
     end
 
-    # Whether `def f = expr` needs the hidden block slot of `def f() = expr`, which the fork leaves out: its body then writes over the
-    # block (R1) before a later `yield`, `super` or `block_given?` reads it (`def f = xs.each { |x| yield x }` is a LocalJumpError
-    # there), and its local variables have no place. Under --mruby41 such a body is laid out as `def f()`'s, so it does what CRuby does; a body that
-    # reads the block first (`def f = yield 1`) keeps the fork's layout.
-    def block_slot_needed?(node)
-      return true unless node.locals.empty?
-
-      body = node.body
-      first = body.is_a?(Prism::StatementsNode) && body.body.size == 1 ? body.body.first : nil
-      reads = 0
-      queue = [body].compact
-      while (n = queue.shift)
-        next if n.is_a?(Prism::DefNode) || n.is_a?(Prism::ClassNode) || n.is_a?(Prism::ModuleNode) || n.is_a?(Prism::SingletonClassNode)
-
-        reads += 1 if n.is_a?(Prism::YieldNode) || n.is_a?(Prism::SuperNode) || n.is_a?(Prism::ForwardingSuperNode) ||
-                      (n.is_a?(Prism::CallNode) && n.receiver.nil? && n.name == :block_given?)
-        queue.concat(n.compact_child_nodes)
+    # Whether the code of a method reads the method's block slot: a super, a yield or block_given? outside a nested def or class.
+    def reads_block?(node)
+      case node
+      when nil, Prism::DefNode, Prism::ClassNode, Prism::ModuleNode, Prism::SingletonClassNode then false
+      when Prism::SuperNode, Prism::ForwardingSuperNode, Prism::YieldNode then true
+      else (node.is_a?(Prism::CallNode) && node.name == :block_given?) || node.compact_child_nodes.any? { |n| reads_block?(n) }
       end
-      reads > 1 || (reads == 1 && !(first.is_a?(Prism::YieldNode) || first.is_a?(Prism::SuperNode) || first.is_a?(Prism::ForwardingSuperNode)))
     end
 
     # A method body (scope_body for def, lambda_body in codegen.c): the parameters are laid out and entered by #parameters (every
@@ -956,9 +944,11 @@ module MrbcRb
     def compile_method(node)
       params = node.parameters
       @in_method = true
-      slotless = params.nil? && node.equal_loc && node.lparen_loc.nil? && !(extended? && block_slot_needed?(node))
-      @enter_label = !slotless # the fork marks a label after ENTER of a method (see merge_strings)
-      if slotless
+      # (extended: it has one where the body uses the block, or a temporary takes the register the super reads: `def f = "a" + super`; its
+      # local variables have no place without it either)
+      no_slot = params.nil? && node.equal_loc && node.lparen_loc.nil? && !(extended? && (!node.locals.empty? || reads_block?(node.body)))
+      @enter_label = !no_slot # the fork marks a label after ENTER of a method (see merge_strings)
+      if no_slot
         # `def f = expr` has no hidden block slot (verified with mrbc -v: nlocals is 1, unlike `def f() = expr`).
         raise Unsupported, 'endless def without parameters but with locals' unless node.locals.empty?
 

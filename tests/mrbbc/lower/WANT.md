@@ -145,3 +145,4 @@ hash_select_block_args, hash_reject_bang and stop_iteration_builtin are CRuby's 
 hash_enumerable, range_enumerable, struct_index and singleton_computed_name are CRuby's run.
 core_method_lists is CRuby's run.
 sym_name_builtins is CRuby's run.
+core_subclass_super and core_subclass_super_more are CRuby's run (mruby's Array#inspect answers "[...]" to a super in inspect, and its Array subclass takes no instance variable).

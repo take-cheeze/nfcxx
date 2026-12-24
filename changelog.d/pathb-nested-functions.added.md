@@ -1,0 +1,1 @@
+- Path B: GCC's nested functions in C, also with OpenMP and as function pointers (x86-64 and arm64 Linux; `docs/notes/pathb-nested.md`).

@@ -180,5 +180,10 @@ check.call(on.call("def f = yield 1\n") == off.call("def f = yield 1\n"), 'endle
 two = [["alias $a $b\n", 'a.rb'], ["p 1\n", 'b.rb']]
 check.call(MrbcRb.with_options(mruby41: true) { MrbcRb.compile_files(two) }.bytesize > 0, 'a file that ends in a global alias')
 
+# `def f = expr` keeps the register of its block, which a super or a yield reads (mrbc's gives it to the first temporary)
+src = "class B < A\n  def t = 'Row' + super\nend\n"
+check.call(listing.call(on.call(src)).match?(/STRING\s+R2\b.*\n.*MOVE\s+R4\s+R1\b.*\n.*SUPER\s+R3/), 'super after a String in an endless def')
+check.call(listing.call(on.call("def y = 'a' + yield\n")).match?(/STRING\s+R2\b.*\n.*BLKPUSH\s+R3/), 'yield after a String in an endless def')
+
 puts "mrbc_rb mruby41: #{checks} checks, #{failures} failures"
 exit(failures.zero? ? 0 : 1)

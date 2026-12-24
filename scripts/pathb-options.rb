@@ -41,6 +41,16 @@ module PathbOptions
     true
   end
 
+  # EDG's options for a driver standard: --c++NN is strict (__STRICT_ANSI__), and --gnu++NN (-std=gnu++NN) is it with GNU's extensions
+  def edg_std(std)
+    std.start_with?("--gnu") ? ["--c#{std.delete_prefix("--gnu")}", "--no_strict_gnu"] : [std]
+  end
+
+  # EDG defines __STRICT_ANSI__ for a strict standard on Linux only; on macOS the driver does, as clang under -std=c++NN
+  def strict_ansi(std, darwin)
+    darwin && !std.start_with?("--gnu") ? ["-D__STRICT_ANSI__=1"] : []
+  end
+
   # the options of DIAG that a C input compiled by gcc (the gcc back end's) needs to have the C++ side's layout
   def c_options(diag)
     diag.filter_map do |d|
@@ -87,6 +97,9 @@ module PathbOptions
     out << init if init
     trapv = options.reverse.find { |x| x == "-ftrapv" || x == "-fno-trapv" }
     out << "--overflow=trap" if trapv == "-ftrapv"
+    # a program for a machine where page 0 can be mapped: the null checks stay tests, not faults (pathb-cc.rb)
+    nulls = options.reverse.find { |x| x == "-fno-delete-null-pointer-checks" || x == "-fdelete-null-pointer-checks" }
+    out << "--no-null-faults" if nulls == "-fno-delete-null-pointer-checks"
     out << "--openmp" if openmp?(options)
     sibling = options.reverse.find { |x| x.end_with?("optimize-sibling-calls") }
     out << "--no-sibling-calls" if sibling == "-fno-optimize-sibling-calls"

@@ -860,3 +860,34 @@ NFCXX_ATOMIC_RMW(8, uint64_t)
 int __isinfl(long double x) { return __builtin_isinf_sign(x); }
 int __finitel(long double x) { return __builtin_isfinite(x); }
 #endif
+
+/* ---- trampolines: the address of a nested C function that uses variables of the function around it (docs/notes/pathb-nested.md) ----
+
+   env is the function's environment, in the frame of the function around it, and starts with 48 bytes for this code: load env into
+   the register of QBE's `env` parameter (rax; x9 on AArch64) and jump to fn. The page is made executable, as gcc's libgcc does for the
+   same purpose. The code that is there already is left as it is: another thread can be running it. */
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+void *__nfcxx_trampoline(void *env, void *fn) {
+#if defined(__x86_64__)
+  unsigned char code[23] = {0x49, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0x41, 0xff, 0xe3};
+  memcpy(code + 2, &fn, 8);          /* movabs $fn, %r11; movabs $env, %rax; jmp *%r11 */
+  memcpy(code + 12, &env, 8);
+#else
+  uint32_t code[8] = {0x58000089, 0x580000b0, 0xd61f0200, 0xd503201f};
+  memcpy(code + 4, &env, 8);         /* ldr x9, env; ldr x16, fn; br x16; nop; env; fn */
+  memcpy(code + 6, &fn, 8);
+#endif
+  if (memcmp(env, code, sizeof code) != 0) {
+    uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE), from = (uintptr_t)env & -page;
+    if (mprotect((void *)from, (uintptr_t)env + sizeof code - from, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) abort();
+    memcpy(env, code, sizeof code);
+    __builtin___clear_cache((char *)env, (char *)env + sizeof code);
+  }
+  return env;
+}
+#endif

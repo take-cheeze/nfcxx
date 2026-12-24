@@ -1,0 +1,1 @@
+- QBE for x86-64: a loop whose test becomes one of two constants no longer stops the compiler with an assertion (Path B then used the slower unoptimized code).

@@ -21,7 +21,7 @@ nfcast::js::Result r = S.exec("[1, 2, 3].map(x => add(x, 10)).join()", "main.js"
 ```
 
 **Not a QuickJS replacement yet**: see "What is missing" and "The way to mruby-mvjs" below. On test262 (revision
-`2d7b22ad5277`, each file in sloppy and strict mode) it passes 52,268 of 54,110 files (96.6%, with naraku's tables built in), where the quickjs-ng that
+`2d7b22ad5277`, each file in sloppy and strict mode) it passes 52,269 of 54,110 files (96.6%, with naraku's tables built in), where the quickjs-ng that
 rpg-maker-clone pins passes 45,013 (83.2%); `tests/nfcast-js/test262.py` measures it.
 
 ## Layout
@@ -202,7 +202,10 @@ general path behind it (`tests/nfcast-js/cases/fast_paths.js` runs the programs 
   Every object an entry looked through is marked (`in_chain`); adding or removing a key of a marked object, setting its prototype (`set_proto_of`: use it
   for any object that is not new) and a collection empty the cache. A store that finds the name nowhere, or as a writable
   data property of a prototype, adds the property without asking the chain again. Objects of more than 8 properties are
-  searched by `PropIndex`, an open-addressed table.
+  searched by `PropIndex`, an open-addressed table. An instruction remembers which entry it used last (`look(Ins*, ...)`), and a
+  getter or setter up the chain is found the same way (`look_above`).
+- `JSON`: runs of plain characters are copied at once, keys are looked up in the text itself, integers of up to 15 digits are
+  read and written without a string, and an object like the last one is filled by its shape (`add_known`).
 - `elem_to` / `elem_from`: `a[i]` and `a[i] = v` for an element that is there, of an array or a typed array of numbers. In
   the prelude `a.initElem(k, v)` defines an element, so that `map` asks no setter up the chain.
 - `THREADED`: with GCC and Clang the hot instructions jump straight to the next one's code. `PLAIN_CALL`: a call of a
@@ -398,7 +401,8 @@ And these differ from the specification on purpose or for now:
 | `JS_ExecutePendingJob` | `exec` and `call` drain the job queue before they return; with `jobs_on_return` off only `run_jobs` does, as a host that pumps jobs once a frame expects |
 
 A host object (`State::host_object` with a `HostClass`) carries a data pointer with `trace` and `finalize` hooks; its
-properties are ordinary ones.
+properties are ordinary ones, and its prototype may be given. `State::job_error` gets the error of a promise job (a line on
+`err` otherwise), and `Result::parse_error` tells a source that was refused from a `SyntaxError` it threw.
 
 ## Realms
 

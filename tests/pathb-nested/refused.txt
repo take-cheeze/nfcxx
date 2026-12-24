@@ -1,0 +1,6 @@
+# TEXT OF THE MESSAGE | PROGRAM
+label "out" was referenced but not defined | int f(void) { __label__ out; int g(void) { goto out; } g(); out: return 1; }
+function "b" was referenced but not defined | int f(void) { auto int b(int); return b(1); }
+function "b" has already been defined | int f(void) { int b(int x) { return x; } int b(int x) { return x + 1; } return b(1); }
+reference to local variable of enclosing function is not allowed | int f(int n) { int a[n]; int g(void) { return sizeof a; } return g(); }
+reference to local variable of enclosing function is not allowed | int f(int n) { typedef int T[n]; int g(void) { T x; x[0] = 1; return x[0]; } return g(); }

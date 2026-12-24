@@ -127,6 +127,23 @@ std::string const_rebind(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
   return banned.count(name) != 0 ? name : std::string();
 }
 
+// Whether a program has the name, as a symbol or a string.
+bool names_anywhere(const mrb::Irep &irep, const std::string &name) {
+  for (std::size_t i = 0; i < irep.syms.size(); ++i)
+    if (irep.syms[i] == name) return true;
+  for (const auto &p : irep.pool)
+    if (p.kind == mrb::Pool::Kind::Str && p.s == name) return true;
+  return std::any_of(irep.reps.begin(), irep.reps.end(), [&](const mrb::Irep &r) { return names_anywhere(r, name); });
+}
+
+// The lexical scope of an irep as the runtime's constant lookup takes it: its name, then "#" and the bodies (scope_chain).
+std::string const_scope(const Shared &sh, const mrb::Irep &irep) {
+  const auto scope = sh.lexical.find(&irep);
+  if (scope == sh.lexical.end() || scope->second.empty()) return std::string();
+  const auto chain = sh.scope_chain.find(&irep);
+  return chain == sh.scope_chain.end() || chain->second.empty() ? scope->second : scope->second + "#" + chain->second;
+}
+
 void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool home_prog, const mrb::Irep *method) {
   if (kind == Kind::Main && sh.type_paths.empty()) {
     collect_type_paths(sh, irep, std::string());
@@ -683,6 +700,16 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     if (sclass_child.count(static_cast<std::uint32_t>(i)) != 0)
       scope = sclass_const.count(static_cast<std::uint32_t>(i)) != 0 ? sclass_const[static_cast<std::uint32_t>(i)] + "::<<" : own_scope + "::<<";
     sh.lexical[&irep.reps[i]] = scope;
+    if (sh.scope_bodies) {
+      const std::string own_chain = sh.scope_chain[&irep];
+      std::string chain = own_chain;
+      if (!own_scope.empty() && own_chain.empty()) chain.clear();
+      else if (sclass_child.count(static_cast<std::uint32_t>(i)) != 0)
+        chain = own_chain.empty() || own_chain[0] == '^' ? "" : "^" + own_chain.substr(0, own_chain.find(',')) + "," + own_chain;
+      else if (child_name.count(i) != 0)
+        chain = num(static_cast<long long>(sh.scope_chain.size())) + (own_chain.empty() ? "" : "," + own_chain);
+      sh.scope_chain[&irep.reps[i]] = chain;
+    }
     const Kind ck = child_kind[i].first;
     const mrb::Irep *cm = ck == Kind::Method ? &irep.reps[i] : ck == Kind::Block ? own : nullptr;
     if (ck == Kind::Method && sh.pruned.count(&irep.reps[i]) != 0) continue;  // never runs: its blocks are not lowered
@@ -716,7 +743,7 @@ void emit_gem_guard(Ctx &c, const std::string &recv, const std::string &name) {
 // Jumps to the function's unwind exit when pending (a bool) holds; close_unwind_exit places the exit.
 void emit_unwind_exit(Ctx &c, const std::string &pending) {
   c.unwind_exit = true;
-  c.line("(if " + pending + " (then (goto \"unwind_exit\")))");
+  c.line("(if " + pending + " (then (goto " + (c.unwind_to.empty() ? "\"unwind_exit\"" : c.unwind_to) + ")))");
 }
 
 // The end of a body whose checks jump to the unwind exit: there a pending return whose home is this frame is taken into %0
@@ -2670,6 +2697,42 @@ int isa_core_kind(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb
   return kind;
 }
 
+// ISA_INLINE for a class of the program: whether the send at insns[idx] is x.is_a?(C) (or kind_of?) for a C that no String,
+// Array, Hash or Integer is of, an instance of a subclass of theirs included. C is the GETCONST just before the send, of a class
+// statement that CLOSED_CONSTS proves the read finds, not of a core name (a `class String` reopens the core class), and
+// its superclasses are such classes too, up to Object or a core exception class. A class of an expression (Struct.new(...),
+// Class.new(String)) or one that the program also assigns is not known.
+bool isa_class_apart(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
+                     const std::set<std::size_t> &landing, std::size_t idx) {
+  if (!g_isa_inline || !sh.closed_world_consts || !word_layout() || g_value_bytes != g_pointer_bytes) return false;
+  const mrb::Insn &in = insns[idx], &prev = insns[idx - 1];
+  if (in.op != mrb::OP_SEND || in.ext != 0 || in.args.size() < 3 || in.args[2] != 1) return false;
+  const std::string name = sym_at(irep, in.args[1], in.pc);
+  if (name != "is_a?" && name != "kind_of?") return false;
+  if (prev.op != mrb::OP_GETCONST || prev.ext != 0 || prev.args.size() < 2 || prev.args[0] != in.args[0] + 1 ||
+      landing.count(in.pc) != 0)
+    return false;
+  const CRes r = const_resolve(sh, irep, sym_at(irep, prev.args[1], prev.pc));
+  if (r.kind != CKind::Lexical && r.kind != CKind::Top) return false;
+  const auto cd = sh.closed.find(r.def);
+  if (cd == sh.closed.end() || !cd->second.eligible || cd->second.imm) return false;
+  const auto u = sh.load_seq.find({&irep, prev.pc});
+  if (u != sh.load_seq.end() && u->second <= cd->second.first) return false;
+  static const std::set<std::string> core = {"String", "Array", "Hash", "Integer", "Numeric", "Object", "BasicObject"};
+  static const std::set<std::string> ends = {"", "Object", "Exception", "StandardError", "RuntimeError", "ArgumentError"};
+  std::string at = r.def;
+  for (int depth = 0; depth < 32; ++depth) {
+    const std::size_t sep = at.rfind("::");
+    if (core.count(sep == std::string::npos ? at : at.substr(sep + 2)) != 0 || sh.def_nonclass.count(at) != 0) return false;
+    const auto up = sh.super_of.find(at);
+    if (up == sh.super_of.end() || up->second == "?") return false;
+    if (sh.expr_super.count(at) != 0) return false;
+    if (ends.count(up->second) != 0 && sh.super_of.count(up->second) == 0) return true;
+    at = up->second;
+  }
+  return false;
+}
+
 // ISA_INLINE for a class's ===: the GC kind of the core class whose === (or __case_eqq, a `when`'s) the send at insns[idx]
 // is, or 0. The receiver is a GETCONST of Array, String or Hash that resolves to the core class, and the argument the
 // MOVE between the two instructions.
@@ -2698,6 +2761,7 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
   sh.load_seq.clear();
   sh.cslot_id.clear();
   sh.super_of.clear();
+  sh.expr_super.clear();
   sh.incs_of.clear();
   if (g_module_mode || !word_layout() || g_rc_counts) return;
   for (const char *hook : {"const_missing", "remove_const", "const_set"}) {
@@ -2751,6 +2815,7 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
     };
     for (const Shared::ClassDecl &cd : sh.class_decls) {
       const std::string sup = cd.sup_state == 1 ? def_of(*cd.irep, cd.sup) : cd.sup_state == 3 ? std::string("?") : std::string();
+      if (cd.sup_state != 0 && cd.sup_state != 1) sh.expr_super.insert(cd.full);
       const auto old = sh.super_of.find(cd.full);
       if (old == sh.super_of.end()) sh.super_of[cd.full] = sup;
       else if (old->second != sup) old->second = "?";
@@ -5673,7 +5738,7 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
           c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst") + "\" " + c.reg(g.args[0]) + " " + cname + "))");
         } else {
           c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst_lex") + "\" " + c.reg(g.args[0]) + " " +
-                 sym_str_arg(sh, scope->second) + " " + cname + "))");
+                 sym_str_arg(sh, const_scope(sh, body)) + " " + cname + "))");
         }
         emit_call_checked(c, "mrbbc_reflect", c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " (const int " + num(which) + ")");
         c.line("(label " + ok + ")");
