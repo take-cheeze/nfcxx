@@ -1480,6 +1480,9 @@ end
           # The symbol's address goes into the cell although the template names the symbol: the reference keeps a static
           # object that only the asm uses from being pruned.
           @lines << "  store#{kp} #{op(o[:arg])}, #{slot}"
+        elsif o[:size] > 8 && %w[in out inout].include?(o[:kind])
+          # a vector: the cell has the address of the value, which the helper reads and writes itself
+          @lines << "  store#{kp} #{op(o[:arg])}, #{slot}"
         elsif %w[in inout mem].include?(o[:kind])
           v = op(o[:arg])
           val = v
@@ -1515,7 +1518,7 @@ end
       end
       @lines << "  call $#{name}(#{kp} #{blk})"
       ops.each_with_index do |o, i|
-        next unless %w[out inout flag gsel].include?(o[:kind])
+        next unless %w[out inout flag gsel].include?(o[:kind]) && o[:size] <= 8
 
         slot = fresh
         @lines << "  #{slot} =#{kp} add #{blk}, #{ws * i}"
@@ -4102,7 +4105,9 @@ end
       raise QbeUnsupported, "asm: a flag output named in the template"
     end
     return "(%#{reg})" if o[:code] == "m" || letter == "a"
-    return "%#{reg}" if o[:code] == "x"
+    # (x and t: the 16- and 32-byte names)
+    return letter == "t" || (letter.empty? && o[:size] == 32) ? "%y#{reg[1..]}" : "%#{reg}" if o[:code] == "x"
+    raise QbeUnsupported, "asm: modifier %#{letter} on a general register" if letter == "x" || letter == "t"
     return "%#{ASM_HIGH.fetch(reg) { raise QbeUnsupported, "asm: no second byte of #{reg}" }}" if letter == "h"
     raise QbeUnsupported, "asm: modifier %#{letter} on a register" if letter == "c" || letter == "P" || letter == "n"
 
@@ -4433,8 +4438,9 @@ end
     [sym, lines.join("\n") + "\n"]
   end
 
-  # A code may also be a register's own name (r8, xmm3: Rust's operands name them), or Q, one of the four registers that
-  # have a name for their second byte.
+  # A code may also be a register's own name (r8, xmm3, ymm3: Rust's operands name them), or Q, one of the four registers
+  # that have a name for their second byte. An operand of 16 or 32 bytes is a vector, in a register of code x, and the block
+  # has its address.
   def self.asm_block(hex, ops, clobbers = [], labels = [], section = nil)
     tpl = [hex].pack("H*")
     codes = ops.map { |o| o[:code] }
@@ -4448,10 +4454,11 @@ end
       clob[r] = true
     end
     ops.each_with_index do |o, i|
-      if o[:code].start_with?("xmm")
-        regs[i] = o[:code]
+      if o[:code].start_with?("xmm", "ymm")
+        regs[i] = "x#{o[:code][1..]}"
         o[:code] = "x"
       end
+      raise QbeUnsupported, "asm: an operand of #{o[:size]} bytes in a register of code #{o[:code]}" if o[:size] > 8 && (o[:code] != "x" || ![16, 32].include?(o[:size]))
       next unless (r = ASM_FIXED[o[:code]] || (ASM_REGS.key?(o[:code]) ? o[:code] : nil))
 
       regs[i] = r
@@ -4515,7 +4522,7 @@ end
       end
       # %[MODIFIER](DIGITS | [NAME]) at i
       j = i + 1
-      letter = %w[b h w k q c P n a l].include?(tpl[j]) ? tpl[j] : ""
+      letter = %w[b h w k q c P n a l x t].include?(tpl[j]) ? tpl[j] : ""
       j += letter.size
       idx = nil
       if tpl[j] == "["
@@ -4574,8 +4581,18 @@ end
     saved.each { |r| lines << "\tpushq %#{r}" }
     # 6 pushes (8 on Windows) and the return address leave %rsp 8 mod 16: 24 more bytes make it 16-aligned for a call in the template.
     lines << "\tsubq $#{win ? 56 : 24}, %rsp" << "\tmovq #{win ? "%rcx" : "%rdi"}, #{slot}" << "\tmovq #{slot}, %r11"
+    # A vector is read and written through its address, for which %r11 leaves the block and comes back.
+    vector = lambda do |i, store|
+      name = ops[i][:size] == 32 ? "%y#{regs[i][1..]}" : "%#{regs[i]}"
+      move = ops[i][:size] == 32 ? "vmovups" : "movups"
+      ["\tmovq #{8 * i}(%r11), %r11", store ? "\t#{move} #{name}, (%r11)" : "\t#{move} (%r11), #{name}", "\tmovq #{slot}, %r11"]
+    end
     ops.each_with_index do |o, i|
-      if %w[in inout mem].include?(o[:kind])
+      if o[:size] > 8 && %w[in inout].include?(o[:kind])
+        lines.concat(vector.call(i, false))
+      elsif o[:size] > 8 && o[:kind] == "out"
+        next
+      elsif %w[in inout mem].include?(o[:kind])
         lines << (o[:code] == "x" ? "\t#{o[:size] == 4 ? "movss" : "movsd"} #{8 * i}(%r11), %#{regs[i]}" : "\tmovq #{8 * i}(%r11), %#{regs[i]}")
       end
     end
@@ -4592,6 +4609,8 @@ end
     lines << "\tmovq #{slot}, %r11"
     ops.each_with_index do |o, i|
       next unless %w[out inout flag gsel].include?(o[:kind])
+
+      next lines.concat(vector.call(i, true)) if o[:size] > 8
 
       lines << (o[:code] == "x" ? "\t#{o[:size] == 4 ? "movss" : "movsd"} %#{regs[i]}, #{8 * i}(%r11)" : "\tmovq %#{regs[i]}, #{8 * i}(%r11)")
     end

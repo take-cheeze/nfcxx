@@ -1,3 +1,87 @@
+diff --git a/src/expand/asm.cpp b/src/expand/asm.cpp
+index 9a707f87..49b166e7 100644
+--- a/src/expand/asm.cpp
++++ b/src/expand/asm.cpp
+@@ -288,2 +288,4 @@ public:
+         AsmCommon::Options  options;
++        bool raw = false;   // (nfcxx) options(raw): the text has no operands, and its braces are its own
++        bool clobbers_c_abi = false;    // (nfcxx) clobber_abi("C")
+         while( tok.type() == TOK_COMMA )
+@@ -331,2 +333,6 @@ public:
+                     }
++                    else if(tok.ident().name == "raw") {
++                        if(raw) ERROR(lex.point_span(), E0000, "Duplicate specification of option `" << tok.ident().name << "`");
++                        raw = true;
++                    }
+                     else {
+@@ -346,2 +352,23 @@ public:
+ 
++            // (nfcxx) The registers that a call of the ABI's functions does not keep: x86-64's System V only
++            if(v == "clobber_abi" && Target_GetCurSpec().m_arch.m_name == "x86_64") {
++                GET_CHECK_TOK(tok, lex, TOK_PAREN_OPEN);
++                do {
++                    GET_CHECK_TOK(tok, lex, TOK_STRING);
++                    const auto abi = tok.str();
++                    if( abi != "C" && abi != "system" && abi != "sysv64" && abi != "cdecl" )
++                        ERROR(lex.point_span(), E0000, "Unsupported ABI for `clobber_abi` - \"" << abi << "\"");
++                    clobbers_c_abi = true;
++                    if(lex.lookahead(0) == TOK_PAREN_CLOSE) {
++                        GET_TOK(tok, lex);
++                        break;
++                    }
++                } while(GET_TOK(tok, lex) == TOK_COMMA && lex.lookahead(0) != TOK_PAREN_CLOSE);
++                if( tok.type() == TOK_COMMA )
++                    GET_TOK(tok, lex);
++                CHECK_TOK(tok, TOK_PAREN_CLOSE);
++                GET_TOK(tok, lex);
++                continue ;
++            }
++
+             if(lex.lookahead(0) == TOK_EQUAL) {
+@@ -472,2 +499,8 @@ public:
+             std::string cur_string;
++            if( raw )
++            {
++                line.trailing = text;
++                lines.push_back(std::move(line));
++                continue ;
++            }
+             while(*c)
+@@ -552,2 +585,34 @@ public:
+ 
++        // (nfcxx) `clobber_abi`: an output that is discarded for each register that no operand names (after the text's
++        // operands have been counted). The ABI keeps no vector register, so those are only what the operands use.
++        if( clobbers_c_abi )
++        {
++            auto whole = [](const std::string& n)->std::string {
++                static const char* const names[][5] = {
++                    {"rax", "eax", "ax", "al", "ah"}, {"rcx", "ecx", "cx", "cl", "ch"}, {"rdx", "edx", "dx", "dl", "dh"},
++                    {"rsi", "esi", "si", "sil", ""}, {"rdi", "edi", "di", "dil", ""},
++                    {"r8", "r8d", "r8w", "r8b", ""}, {"r9", "r9d", "r9w", "r9b", ""},
++                    {"r10", "r10d", "r10w", "r10b", ""}, {"r11", "r11d", "r11w", "r11b", ""},
++                    };
++                for(const auto& r : names)
++                    for(const auto* x : r)
++                        if( *x && n == x )
++                            return r[0];
++                return n;
++                };
++            std::vector<std::string>    named;
++            for(const auto& p : params)
++            {
++                const AsmCommon::RegisterSpec* spec = p.is_Reg() ? &p.as_Reg().spec : p.is_RegSingle() ? &p.as_RegSingle().spec : nullptr;
++                if( spec && spec->is_Explicit() )
++                    named.push_back( whole(spec->as_Explicit()) );
++            }
++            for(const char* r : { "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11" })
++            {
++                if( std::find(named.begin(), named.end(), r) == named.end() )
++                    params.push_back(AST::ExprNode_Asm2::Param::make_Reg({
++                        AsmCommon::Direction::LateOut, AsmCommon::RegisterSpec::make_Explicit(r), nullptr, nullptr }));
++            }
++        }
++
+         // - Sanity-check register modifiers
 diff --git a/src/hir/asm.hpp b/src/hir/asm.hpp
 index 5c73fdb5..e133d7db 100644
 --- a/src/hir/asm.hpp

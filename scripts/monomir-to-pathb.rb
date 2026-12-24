@@ -774,7 +774,7 @@ end
 # asm! (scripts/monomir-asm.rb): each operand that is written has a cell of its own, which the block writes and which is
 # copied to the place after it, so an operand may be read from one place and written to another, or be discarded. The next
 # register, or nil, with nothing added, when the statement is not translated.
-def emit_asm(line, types, locals, params, param_reg, stmts, regi, pathb_ret)
+def emit_asm(line, types, locals, params, param_reg, stmts, regi, pathb_ret, ret)
   asm = MonomirAsm.parse(line)
   return nil unless asm
 
@@ -783,6 +783,13 @@ def emit_asm(line, types, locals, params, param_reg, stmts, regi, pathb_ret)
     pt = ty && rust_type_to_pathb(ty, types)
     size = ty ? type_size_align(ty, types)[0] : 0
     pt && !pt.start_with?("(struct", "(array") && pt != "void" && [1, 2, 4, 8].include?(size) ? [pt, size] : nil
+  end
+  # The size of a place that is moved as bytes: a vector (__m128i), or a MaybeUninit of what a register holds.
+  bytes = lambda do |place|
+    ty = place == "RETURN" ? ($agg_ret ? ret : nil) : place_type(place, types, locals, params)
+    pt = ty && rust_type_to_pathb(ty, types)
+    size = pt && pt.start_with?("(struct") ? type_size_align(ty, types)[0] : 0
+    [1, 2, 4, 8, 16, 32].include?(size) ? size : nil
   end
   before = stmts.size
   numbers = []
@@ -803,9 +810,34 @@ def emit_asm(line, types, locals, params, param_reg, stmts, regi, pathb_ret)
       numbers << operands.size
       operands << "(opnd sym \"i\" 8 #{$statics_names && $statics_names.include?(param[:value]) ? "@" : "&"}\"#{name}\")"
       next
-    elsif param[:clobber] && (param[:code].nil? || MonomirAsm::REGS[param[:code]] || param[:code].start_with?("xmm"))
+    elsif param[:clobber]
       numbers << nil
-      clobbers << param[:code] if param[:code] && !param[:code].start_with?("xmm")
+      clobbers << param[:code] if param[:code] && !MonomirAsm.vector?(param[:code])
+      next
+    end
+    whole = (param[:input] && bytes.call(param[:input])) || (param[:output] && bytes.call(param[:output]))
+    if whole
+      # (both places then have the one type, but for a discarded one; a vector takes a vector register, and it alone)
+      return fail.call if [param[:input], param[:output]].compact.any? { |place| bytes.call(place) != whole }
+      return fail.call if whole > 8 && !MonomirAsm.vector?(param[:code])
+
+      cell = "asmtmp#{($lit_slots ||= []).size}"
+      $lit_slots << "(slot #{cell.inspect} (array #{[whole / 8, 1].max} unsigned_long) #{[whole, 8].max} 8)"
+      if param[:input]
+        from, regi = place_addr(param[:input], types, locals, params, param_reg, stmts, regi)
+        stmts << "(copy #{whole} $#{cell.inspect} #{from})"
+      end
+      numbers << operands.size
+      kind = param[:input].nil? ? "out" : param[:output] || whole > 8 ? "inout" : nil
+      if kind
+        operands << "(opnd #{kind} #{param[:code].inspect} #{whole} $#{cell.inspect})"
+      else
+        word = { 1 => "unsigned_char", 2 => "unsigned_short", 4 => "unsigned_int", 8 => "unsigned_long" }.fetch(whole)
+        stmts << "(let %#{regi} #{word} (load #{word} $#{cell.inspect}))"
+        operands << "(opnd in #{param[:code].inspect} #{whole} %#{regi})"
+        regi += 1
+      end
+      results << [cell, param[:output], whole] if param[:output]
       next
     end
     input = output = nil
@@ -845,6 +877,12 @@ def emit_asm(line, types, locals, params, param_reg, stmts, regi, pathb_ret)
 
   stmts << "(asm-block \"#{text.unpack1("H*")}\" #{(operands + clobbers.map { |c| "(clobber #{c.inspect})" }).join(" ")})".sub(" )", ")")
   results.each do |cell, place, pt|
+    if pt.is_a?(Integer)
+      to = "$\"retval\""
+      to, regi = place_addr(place, types, locals, params, param_reg, stmts, regi) unless place == "RETURN"
+      stmts << "(copy #{pt} #{to} $#{cell.inspect})"
+      next
+    end
     value = regi
     regi += 1
     stmts << "(let %#{value} #{pt} (load #{pt} $#{cell.inspect}))"
@@ -5456,7 +5494,7 @@ lower_one = lambda do |fn|
       elsif ln.start_with?("INCOMPLETE")
         stmts << "(unreachable)"
       elsif !$borrow && ln.start_with?("ASM2 ") &&
-            (after_asm = emit_asm(ln, types, locals, params, param_reg, stmts, regi, pathb_ret))
+            (after_asm = emit_asm(ln, types, locals, params, param_reg, stmts, regi, pathb_ret, ret))
         regi = after_asm
       elsif !$borrow
         # An asm! of a form that is not translated, or a statement this does not know: as an intrinsic that is not

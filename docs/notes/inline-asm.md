@@ -203,18 +203,22 @@ reaches a form that is not translated, and the build names it (`not translated: 
 
 - Each operand that is written has a cell of eight bytes: its input is stored there, the block's operand is the cell, and
   its output is copied to its place after the block. So `inout(reg) a => b`, `=> _` and `out(reg) _` need no form of their own.
-- Classes: `reg`, `reg_abcd` (code `Q`), `reg_byte` and `xmm_reg` of integers, pointers, `f32` and `f64`; the names of the
-  general registers but `r11`, `rbp` and `rsp`, and `xmm0`-`xmm15`. A register's own name is a code of the block's
+- Classes: `reg`, `reg_abcd` (code `Q`), `reg_byte`, `xmm_reg` and `ymm_reg` of integers, pointers, `f32`, `f64`, vectors of
+  16 and 32 bytes, and `MaybeUninit` of these (moved as bytes); the names of the general registers but `r11`, `rbp` and
+  `rsp`, and `xmm0`-`xmm15` and `ymm0`-`ymm15`. For a vector (an operand of 16 or 32 bytes) the block has the address of the
+  cell, and the helper reads and writes it with `movups` or `vmovups`. A register's own name is a code of the block's
   (`r8`, `xmm3`), beside C's letters. `out("r11") _`, and a discarded vector or mask register, is a clobber or nothing.
 - An operand without a modifier is the 64-bit register, or the byte of `reg_byte`, whatever its type is, as in rustc; `:e`
-  `:x` `:l` `:h` `:r` are GNU's `k` `w` `b` `h` `q`.
+  `:x` `:l` `:h` `:r` are GNU's `k` `w` `b` `h` `q`, and `:x` `:y` of a vector register `x` `t`.
 - The text is Intel's syntax unless `options(att_syntax)`: it stands between `.intel_syntax noprefix` and `.att_syntax
   prefix`. (The assembler takes the helper's `%rax` in either.) `const` and `sym` operands are bare in both.
 - `options(noreturn)` ends the block in the dump. The other options only allow what a call of a helper does not need.
 - The rewrites of the MIR look for what an `ASSIGN` or a `CALL` writes. A function with an `asm!` is not given to them.
 - mrustc: `sym` paths are resolved, and a `const` operand is evaluated as an inline `const { }` block
-  (`scripts/mrustc-instances.patch`). It refuses `clobber_abi` and `label` operands.
-- Not translated: vectors (`__m128`), `MaybeUninit` operands, `ymm`/`zmm`/`kreg`/x87 operands, `global_asm!` (mrustc stops
-  there) and any target but x86-64.
+  (`scripts/mrustc-instances.patch`). `clobber_abi` of the C ABI is an output that is discarded for each register that a
+  call changes and no operand names; `options(raw)` leaves the text as it is. It refuses `label` operands.
+- Not translated: `zmm`, `kreg` and x87 operands, `global_asm!` (mrustc stops there) and any target but x86-64. The
+  intrinsics that most of `std::arch`'s vector functions are made of (`simd_*`) are not either, asm or not.
 
-`tests/mrustc/asm.rs`, `asm_forms.rs` and `asm_edges.rs` (`run-monomir.sh`); rustc prints the same for the last two.
+`tests/mrustc/asm.rs`, `asm_forms.rs`, `asm_edges.rs` and `asm_vectors.rs` (`run-monomir.sh`); rustc prints the same for the
+last three.

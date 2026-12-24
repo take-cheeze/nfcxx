@@ -18,9 +18,14 @@ module MonomirAsm
   end.freeze
 
   # The operand classes: the block's code, and the modifier of an operand that is written without one.
-  CLASSES = { "reg" => ["r", "q"], "reg_abcd" => ["Q", "q"], "reg_byte" => ["r", "b"], "xmm_reg" => ["x", ""] }.freeze
+  CLASSES = { "reg" => ["r", "q"], "reg_abcd" => ["Q", "q"], "reg_byte" => ["r", "b"], "xmm_reg" => ["x", "x"],
+              "ymm_reg" => ["x", "t"] }.freeze
   # Rust's modifiers of a general register as GNU's.
   MODIFIERS = { "r" => "q", "e" => "k", "x" => "w", "l" => "b", "h" => "h" }.freeze
+  # And of a vector register: its xmm or its ymm name.
+  VECTOR_MODIFIERS = { "x" => "x", "y" => "t" }.freeze
+
+  def vector?(code) = code == "x" || code.start_with?("xmm", "ymm")
 
   # {lines:, params:, options:}, a parameter being {kind: "const" or "sym", value:} or
   # {kind: "reg", dir:, code:, default:, input:, output:} (input and output are nil for `_`), or nil.
@@ -66,8 +71,8 @@ module MonomirAsm
 
     code, default = CLASSES[m[3]] if m[3]
     if m[2]
-      code = REGS[m[2]] || m[2][/\Axmm(?:\d|1[0-5])\z/]
-      default = code && code.start_with?("xmm") ? "" : "q"
+      code = REGS[m[2]] || m[2][/\A[xy]mm(?:\d|1[0-5])\z/]
+      default = !code || !vector?(code) ? "q" : code.start_with?("x") ? "x" : "t"
     end
     # (a register that the call of the block clobbers in any case, and that no operand can take)
     clobber = m[2] && m[4] == "_" && m[5] == "_"
@@ -101,9 +106,7 @@ module MonomirAsm
         case param[:kind]
         when "const", "sym" then "%c#{number}"   # (bare in either syntax: AT&T's `$` is the text's own)
         else
-          gnu = letter ? MODIFIERS[letter] : param[:default]
-          # (an SSE register has one name here: xmmN)
-          gnu = letter.nil? || letter == "x" ? "" : nil if param[:code] == "x" || param[:code].start_with?("xmm")
+          gnu = letter ? (vector?(param[:code]) ? VECTOR_MODIFIERS : MODIFIERS)[letter] : param[:default]
           ok = false unless gnu
           "%#{gnu}#{number}"
         end

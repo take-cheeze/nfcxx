@@ -101,19 +101,21 @@ if compile_test tests/mrustc/asm_edges.rs "$tmp/asm_edges" >"$tmp/asm.log" 2>&1;
 else
   bad asm_edges "build: $(tail -2 "$tmp/asm.log" | tr '\n' ' ')"
 fi
-# An operand that is not translated (a vector): the build says so, and the program stops there and prints no wrong result.
-cat >"$tmp/asm_vector.rs" <<'EOF'
-use std::arch::{asm, x86_64::__m128i};
+check asm_vectors tests/mrustc/asm_vectors.rs $'[2, 4, 6, 4294967294] [10.5, 20.5, 30.5, 40.5] 10.5\n42 (304, 22) 5\ntrue'
+# An operand that is not translated (a mask register): the build says so, and the program stops there and prints no wrong
+# result.
+cat >"$tmp/asm_mask.rs" <<'EOF'
+use std::arch::asm;
 #[inline(never)]
-fn twice(mut v: __m128i) -> __m128i { unsafe { asm!("paddd {0}, {0}", inout(xmm_reg) v) }; v }
-fn main() { let v: [u32; 4] = unsafe { std::mem::transmute(twice(std::mem::transmute([1u32, 2, 3, 4]))) }; println!("{:?}", v); }
+fn mask(x: u16) -> u32 { let r: u32; unsafe { asm!("kmovw {0:e}, {1}", out(reg) r, in(kreg) x) }; r }
+fn main() { println!("{}", mask(3)); }
 EOF
-if scripts/mrustc-monomir.sh "$tmp/asm_vector.rs" -o "$tmp/asm_vector" 2>"$tmp/asm.log" && grep -q 'not translated: asm!' "$tmp/asm.log"; then
+if scripts/mrustc-monomir.sh "$tmp/asm_mask.rs" -o "$tmp/asm_mask" 2>"$tmp/asm.log" && grep -q 'not translated: asm!' "$tmp/asm.log"; then
   asm_rc=0
-  asm_out=$( ("$tmp/asm_vector") 2>/dev/null) || asm_rc=$?
-  if [ "$asm_rc" = 134 ] && [ -z "$asm_out" ]; then ok asm_vector; else bad asm_vector "exit $asm_rc, output '$asm_out'"; fi
+  asm_out=$( ("$tmp/asm_mask") 2>/dev/null) || asm_rc=$?
+  if [ "$asm_rc" = 134 ] && [ -z "$asm_out" ]; then ok asm_mask; else bad asm_mask "exit $asm_rc, output '$asm_out'"; fi
 else
-  bad asm_vector "the build did not report it: $(tail -2 "$tmp/asm.log" | tr '\n' ' ')"
+  bad asm_mask "the build did not report it: $(tail -2 "$tmp/asm.log" | tr '\n' ' ')"
 fi
 check spinrw tests/mrustc/spinrw.rs $'[Some(3), Some(0), Some(2), Some(0), Some(1), Some(0), None, Some(0)] None 0\n[Some(6), Some(5), Some(7), None, None] 0 0'
 
