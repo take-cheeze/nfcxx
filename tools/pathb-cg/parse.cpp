@@ -188,10 +188,13 @@ struct Names {   // the temporaries' or blocks' names of a function
 
 uint32_t up(uint32_t n, uint32_t a) { return (n + a - 1) & ~(a - 1); }
 
-int32_t type(const Module &m, Lexer &lx) {   // the name of one that is defined
+constexpr uint32_t maxsize = UINT32_MAX / 2;   // of a type
+
+int32_t type(const Module &m, Lexer &lx, bool value = true) {   // the name of one that is defined
   std::string_view w = lx.word();
   int32_t i = m.findtype(w);
   if (i < 0) lx.fail("undefined type :" + std::string(w), w.data());
+  if (value && m.types[i].huge) lx.fail("a value of 2 GB or more", w.data());
   return i;
 }
 
@@ -1149,11 +1152,12 @@ void fields(Module &m, Lexer &lx, Type &t, uint64_t &size, uint32_t &align) {
     bool fp = false;
     if (lx.peek() == ':') {
       lx.p++;
-      sub = type(m, lx);
+      sub = type(m, lx, false);
       s = m.types[sub].size;
       a = m.types[sub].align;
       if (m.types[sub].dark) t.dark = true;
       if (m.types[sub].uni) t.uni = true;
+      if (m.types[sub].huge) t.huge = true;
     } else {
       std::string_view w = lx.word();
       s = w == "d" || w == "l" ? 8 : w == "s" || w == "w" ? 4 : w == "h" ? 2 : w == "b" ? 1 : 0;
@@ -1166,7 +1170,7 @@ void fields(Module &m, Lexer &lx, Type &t, uint64_t &size, uint32_t &align) {
     off = (off + a - 1) & ~(uint64_t)(a - 1);
     lx.lines();
     int64_t n = lx.digit() ? lx.number() : 1;
-    if (n < 0 || n > UINT32_MAX) lx.fail("invalid number of fields");
+    if (n < 0 || n > maxsize) t.huge = t.huge || s, n = 0;
     for (int64_t i = 0; i < n && off + i * s < 40; i++) {   // (the classes matter to 16 bytes, on arm64 whether all are up to 4 floats)
       uint32_t at = (uint32_t)(off + i * s);
       if (sub >= 0)
@@ -1175,7 +1179,7 @@ void fields(Module &m, Lexer &lx, Type &t, uint64_t &size, uint32_t &align) {
       if (!s) break;
     }
     off += n * s;
-    if (off > UINT32_MAX / 2) lx.fail("a type of 2 GB or more");
+    if (off > maxsize) t.huge = true, off = 0;
     lx.lines();
     if (lx.eat('}')) break;
     lx.need(',');
@@ -1342,7 +1346,7 @@ void type_def(Module &m, Lexer &lx) {
   if (lx.digit()) {
     t.dark = true;
     int64_t n = lx.number();
-    if (n < 0 || n > UINT32_MAX / 2) lx.fail("invalid size");
+    if (n < 0 || n > maxsize) t.huge = true, n = 0;
     if (!aligned) lx.fail("dark types need alignment");
     size = (uint64_t)n;
     lx.lines();

@@ -229,7 +229,7 @@ pads > "$work/pads.log" 2>&1; result "landing pads" "$work/pads.log"
 bad() { # LINE MESSAGE TEXT (with \n and \t)
   printf "$3" > "$work/bad.il"; rm -f "$work/bad.s"
   if "$cg" ${4-} -o "$work/bad.s" "$work/bad.il" 2> "$work/bad.err" || [ -e "$work/bad.s" ] || ! grep -q "^pathb-cg: $work/bad.il:$1: .*$2" "$work/bad.err"; then echo "FAIL $2 ($3): $(cat "$work/bad.err")"
-  elif build/qbe/qbe ${4-} "$work/bad.il" > /dev/null 2>&1; then echo "FAIL $2 ($3): QBE takes it"
+  elif [ -z "${QBE_TAKES-}" ] && build/qbe/qbe ${4-} "$work/bad.il" > /dev/null 2>&1; then echo "FAIL $2 ($3): QBE takes it"
   else echo "ok $2"; fi
 }
 {
@@ -243,6 +243,7 @@ bad() { # LINE MESSAGE TEXT (with \n and \t)
   bad 1 "invalid alignment" 'data $a = align 3 { w 1 }\n'
   bad 1 "unterminated string" 'data $a = { b "a }\n'
   bad 3 "undefined type :b" 'type :a = { w }\n\nfunction $f(:b %%x) {\n@s\n ret\n}\n'
+  QBE_TAKES=1 bad 5 "a value of 2 GB or more" 'type :a = align 1 { 9223372036854775807 }\ntype :b = { w, l 9223372036854775807, :a 3 }\nfunction $f(l %%x) {\n@s\n call $g(:b %%x)\n ret\n}\n'   # (a crash of its program)
   bad 1 "dark types need alignment" 'type :a = { 8 }\n'
   bad 3 "unknown keyword frob" "$f"' %%b =w frob %%a\n ret %%b\n}\n'
   bad 3 "%b has no definition" "$f"' ret %%b\n}\n'

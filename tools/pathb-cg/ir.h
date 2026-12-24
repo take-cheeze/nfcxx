@@ -147,6 +147,7 @@ struct Blk {
 struct Type {
   std::string name;
   bool dark = false, uni = false;   // uni: a union, or with one in it
+  bool huge = false;                // 2 GB or more (size is not right then): no value has it, but Rust's modules name such types
   uint32_t size = 0, align = 1;
   // the classes of its eightbytes when it goes in registers (System V), else inmem
   bool inmem = false;
