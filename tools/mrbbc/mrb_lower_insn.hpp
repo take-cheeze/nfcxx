@@ -4370,6 +4370,20 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // the word of a region's record that holds its error record's address (nested mode): word 64, or 88 in a block, whose
   // words 40..80 hold the block's argc, frame, home, disp, retval and rethome (emit_protect)
   const std::size_t errw = kind == Kind::Block ? 88 : 64;
+  // A block with a def or a visibility call (`included do ... begin; def ...`): its regions reach the block's visibility slot
+  // through word 120 of the record, which is then 128 bytes.
+  bool block_vis = false;
+  for (const mrb::Insn &in : insns) {
+    if (kind != Kind::Block || block_vis) break;
+    if (in.op == mrb::OP_DEF || in.op == mrb::OP_TDEF) {
+      block_vis = true;
+    } else if (in.op == mrb::OP_SSEND || in.op == mrb::OP_SSENDB || in.op == mrb::OP_SEND || in.op == mrb::OP_SENDB) {
+      const std::string called = sym_at(irep, in.args[1], in.pc);
+      block_vis = called == "private" || called == "public" || called == "protected" || called == "module_function" ||
+                  called.compare(0, 4, "attr") == 0;
+    }
+  }
+  const std::size_t rec_size = block_vis ? 128 : 96, carrier_size = block_vis ? 128 : 120;
   // The protected regions. A rescue (or an ensure) of the method is region 1: the body [rb, re), whose handler is at rt. Its
   // code is a separate function (fname_r) that mrbbc_protect runs. With two, region 2 is the rescue clause's [rb2, re2) (fname_r2),
   // which the handler starts before. The ensure clause is at ens (for an ensure alone, ens is the handler, rt).
@@ -4986,6 +5000,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       oc.line("(store (ptr (struct \"MV\")) " + at(48) + " %3)");
       oc.line("(store (ptr (struct \"MV\")) " + at(56) + " %4)");
       oc.line("(store (ptr (struct \"MV\")) " + at(64) + " %5)");
+      if (block_vis) oc.line("(store (ptr unsigned_char) " + at(120) + " $\"visibility\")");
     } else if (kind == Kind::Class) {
       // a class body's words: blk (%2), and the address of its visibility slot, which the region's defs read ($"visibility"
       // in a region function is word 48, see the region functions)
@@ -5059,6 +5074,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       pc.line("(store (ptr (struct \"MV\")) " + at(48) + " %3)");
       pc.line("(store (ptr (struct \"MV\")) " + at(56) + " %4)");
       pc.line("(store (ptr (struct \"MV\")) " + at(64) + " %5)");
+      if (block_vis) pc.line("(store (ptr unsigned_char) " + at(120) + " $\"visibility\")");
     } else if (kind == Kind::Class) {
       pc.line("(store (ptr (struct \"MV\")) " + at(40) + " %2)");
       pc.line("(store (ptr unsigned_char) " + at(48) + " $\"visibility\")");
@@ -6535,7 +6551,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     // the record mrbbc_protect's region reads and writes (96 bytes: status, the frame, ret, argv, then the kind's words: blk,
     // argc, kw for a method; argc, frame, home, disp and the addresses of retval and rethome for a block) and the error
     // mrbbc_protect records (MrbbcCallError, 96 + 256 bytes and one value); rsave keeps the body's error while the rescue clause runs
-    fn << "  (slot \"rdata\" (struct \"MV\") 96 8)\n";
+    fn << "  (slot \"rdata\" (struct \"MV\") " << rec_size << " 8)\n";
     fn << "  (slot \"rerr\" (struct \"MV\") " << (err_slot ? static_cast<std::size_t>(g_pointer_bytes) : g_call_error_bytes + kV()) << " 8)\n";
     if (ensure) fn << "  (slot \"retpend\" (struct \"MV\") 8 8)\n";
     if (two) fn << "  (slot \"rsave\" (struct \"MV\") " << g_call_error_bytes + kV() << " 8)\n";
@@ -6548,7 +6564,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   if (mixed && !two) fn << "  (slot \"nerr\" (struct \"MV\") " << g_call_error_bytes + kV() << " 8)\n";
   if (nest || mixed) {
     for (const Region *ch : regions) {
-      if (ch->parent == nullptr && !ch->rec.empty()) fn << "  (slot \"" << ch->rec << "\" (struct \"MV\") " << (carriers.count(ch) != 0 ? 120 : 96) << " 8)\n";
+      if (ch->parent == nullptr && !ch->rec.empty()) fn << "  (slot \"" << ch->rec << "\" (struct \"MV\") " << (carriers.count(ch) != 0 ? carrier_size : rec_size) << " 8)\n";
       if (ch->parent == nullptr && ch->ens) fn << "  (slot \"esave_" << ch->tag << "\" (struct \"MV\") " << g_call_error_bytes + kV() << " 8)\n";
     }
   }
@@ -6601,7 +6617,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     rfn << "  (slot \"gcf\" (struct \"MV\") @@GCF@@ " << g_pointer_bytes << ")\n";
     if (nest || mixed) {
       for (const Region *ch : regions) {
-        if (ch->parent == r && !ch->rec.empty()) rfn << "  (slot \"" << ch->rec << "\" (struct \"MV\") " << (carriers.count(ch) != 0 ? 120 : 96) << " 8)\n";
+        if (ch->parent == r && !ch->rec.empty()) rfn << "  (slot \"" << ch->rec << "\" (struct \"MV\") " << (carriers.count(ch) != 0 ? carrier_size : rec_size) << " 8)\n";
         if (ch->parent == r && ch->ens) rfn << "  (slot \"esave_" << ch->tag << "\" (struct \"MV\") " << g_call_error_bytes + kV() << " 8)\n";
       }
     }
@@ -6621,11 +6637,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         rbody.replace(at, rsave_tok.size(), sv);
       }
     }
-    if (kind == Kind::Class || kind == Kind::Main) {
-      // a class body's (or the main program's) visibility slot is the outer function's (word 48 of the record, %3)
-      const std::string vis_tok = "$\"visibility\"";
-      for (std::size_t at = rbody.find(vis_tok); at != std::string::npos; at = rbody.find(vis_tok, at + 2)) {
-        rbody.replace(at, vis_tok.size(), "%3");
+    if (kind == Kind::Class || kind == Kind::Main || block_vis) {
+      // a class body's (or the main program's) visibility slot is the outer function's (word 48 of the record, %3), and a
+      // block's too (word 120)
+      const std::string vis_tok = "$\"visibility\"", slot = block_vis ? rc.fresh() : std::string("%3");
+      if (block_vis) rfn << "  (let " << slot << " (ptr unsigned_char) (load (ptr unsigned_char) (offset " << kData << " 120)))\n";
+      for (std::size_t at = rbody.find(vis_tok); at != std::string::npos; at = rbody.find(vis_tok, at + slot.size())) {
+        rbody.replace(at, vis_tok.size(), slot);
       }
     }
     if (nest || mixed) {

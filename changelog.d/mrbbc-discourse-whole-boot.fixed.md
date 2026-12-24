@@ -23,3 +23,4 @@
   included modules in `const_get`; regexps of bytes joined and interpolated; Ranges stepped by Rationals; `0.1r` is exact.
 - mrbbc: classes are found by name through a hash index (the boot of the whole world took over 400 s, and now less than a minute).
 - mrbbc: backtraces of a program with more than 4095 files named the wrong file.
+- mrbbc: a `def` or a visibility word in a `begin`, `rescue` or `ensure` clause of a block made the lowerer emit IR that did not compile.
