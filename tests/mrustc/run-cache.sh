@@ -348,6 +348,8 @@ for _ in $(seq 100); do [ -n "$(ls tmps)" ] || break; sleep 0.1; done
 # An edit's worker starts with what the last build of the source knew of its dump, left in the cache once that build had
 # ended. MONOMIR_MEMO_CHECK=1 computes each such value plainly as well and stops the build if the two differ. A state that is
 # damaged, or another translator's, is not used, and the program is the same with it, without it and with none kept.
+# (The linker makes these programs: one that was patched has another layout, run-relink.sh.)
+export NFCXX_RELINK=0
 mkdir -p learn
 memo_settled() {
   for _ in $(seq 200); do

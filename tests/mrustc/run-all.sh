@@ -32,6 +32,7 @@ suites=(
   "run-monomir-session env MONOMIR_MEMO_CHECK=1 PATHB_READ_MEMO_CHECK=1 tests/mrustc/run-monomir.sh --session"
   "run-monomir tests/mrustc/run-monomir.sh"
   "run-cache tests/mrustc/run-cache.sh"
+  "run-relink tests/mrustc/run-relink.sh"
   "run-snapshot tests/mrustc/run-snapshot.sh"
   "run-instances tests/mrustc/run-instances.sh"
   "run-session python3 tests/mrustc/run-session.py --trials 3"

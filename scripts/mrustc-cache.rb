@@ -115,7 +115,7 @@ def key(tmp, src, compiler, std, assembler, args, cache = nil)
            "scripts/monomir-to-pathb.rb", "scripts/monomir-scalarize.rb", "scripts/monomir-loops.rb", "scripts/monomir-inline.rb", "scripts/monomir-drops.rb",
            "scripts/monomir-alloc.rb", "scripts/monomir-offset.rb",
            "scripts/monomir-vector.rb", "scripts/monomir-copies.rb", "scripts/monomir-loads.rb", "scripts/monomir-bytes.rb", "scripts/monomir-asm.rb",
-           "scripts/monomir-std.rb", "scripts/monomir-function-cache.rb", "scripts/monomir-parallel.rb", "scripts/monomir-preload.rb", "scripts/monomir-memo.rb", "scripts/mrustc-backend-session.rb", "scripts/pathb-ssa-build"]
+           "scripts/monomir-std.rb", "scripts/monomir-function-cache.rb", "scripts/monomir-parallel.rb", "scripts/monomir-preload.rb", "scripts/monomir-memo.rb", "scripts/mrustc-relink.rb", "scripts/mrustc-backend-session.rb", "scripts/pathb-ssa-build"]
   files << ENV["MRUSTC_PARTIAL_LD"] if ENV["MRUSTC_PARTIAL_LD"]
   files.concat(Dir["scripts/pathb-*.rb"])
   standalone = self_contained?(src, args)
@@ -202,6 +202,7 @@ def link_lookup(cache, hash, tmp, link_out, link_ld, link_cc)
     end
   end
   File.chmod(mode, tmp_out)
+  FileUtils.rm_f(link_out)   # (ext4 writes a file out to the disk at once when a rename puts it in another's place)
   File.rename(tmp_out, link_out)
   true
 rescue SystemCallError

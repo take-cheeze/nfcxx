@@ -849,13 +849,42 @@ of the assembly cache that the translator has read and checked are not read agai
 `main` 190 (207). The translator's part goes from 34 to 15 ms and from 46 to 28.
 
 What an edit still does whole: mrustc's frontend up to the dump, the edited function itself (translated, converted and
-assembled from its first statement: about 60 ms for the 60 KB of `main`), and the link. A trace with bash's `set -x` shows
+assembled from its first statement: about 60 ms for the 60 KB of `main`), and the link (the next section). A trace with bash's `set -x` shows
 the last cache request at 14 ms; without the trace it takes 2.5.
+
+## The link of an edit
+
+Relax compiles into the running process: an edit there never links the library. Here each edit linked 13 MB of the library's
+objects again, 40 ms with mold (32 without the `cc` command around it), for an object of 40 KB. `scripts/mrustc-relink.rb`
+links the library once with a hole, an object that reserves room for a program's: code, data, `.bss`, unwind records and
+their entries in the sorted table, dynamic relocations, symbols and their names. An edit's program is a copy of that base
+with the object written into the hole:
+
+- The names it refers to are the base's, by a sorted index. A C library function is called through the base's GOT slot for it.
+- What the crates take from a program (`main`, the allocator's shims, `panic_impl`) are jumps in the hole; the crates' three data
+  words of a program have their places there.
+- An instance that the program and a crate both have: the program calls its own and the crates call theirs; data is the crate's.
+- The table of the unwind records, the relocations and the symbols end up as a linker would have written them, so unwinding,
+  `perf`, a debugger and a backtrace work. The build ID is the object's digest.
+
+The linker still does whatever this is not known to do right: another kind of relocation or section, a thread local, an
+executable stack, a name that a library or a crate has as well, a C library function that the base does not import, or more
+than there is room for. The cache log says which (`mrustc-relink ok`, or the reason). After the last two, and when there is no
+base or its files have changed (the stat stamps of every file that the linker read), a process that starts when the build has
+ended makes a base with twice what the program took. A first build leaves one, in about 0.35 s. `NFCXX_RELINK=0` turns it off. It
+is only for x86-64 Linux.
+
+The worker copies the base beside the output while `as` runs, so the driver waits for about 3 ms. ext4 writes a file out to the
+disk when a rename puts it in another's place, which took 5 ms: the old output is removed first, here and where the cache
+restores a program.
+
+`speed.rs -O`, medians of 15 alternating edits with `NFCXX_RELINK=0`: a leaf function 131 ms (158), `main` 172 (196).
+`tests/mrustc/run-relink.sh` builds every fixture as an edit and compares it with the linked program, and checks each refusal.
 
 ## In CI
 
 The `mrustc` job of `.github/workflows/ci.yml` runs `tests/mrustc/run-all.sh`: every suite of the route, four at a time,
-with the output of one that fails (25 suites, under three minutes on four cores). It is an error there when the snapshot
+with the output of one that fails (27 suites, under three minutes on four cores). It is an error there when the snapshot
 compiler, the session or a compiled helper is missing, where a suite alone would check less. The job runs when a path of
 the `mrustc` filter changes and the `build-and-test` gate requires it then; `tests/ci/scope_check.rb` checks that the
 filter covers the scripts that the route names and that `run-all.sh` runs every suite of the directory.

@@ -151,6 +151,24 @@ backend_start() {
   NFCXX_MRUSTC_BACKEND_SESSION=1
 }
 
+# The link of an edit (scripts/mrustc-relink.rb): the worker writes the object into a copy of a program that was linked
+# with room for it. relink_ready lets it make the copy while `as` runs, and has no answer; relink fails when the linker has
+# to do it (the worker then makes a base that the next build can use, once this one has ended). NFCXX_RELINK=0 turns it off.
+link_libs=(-lutil -lrt -lpthread -lm -ldl -lc -lgcc_s -latomic)
+relink_on() {
+  [ "${NFCXX_RELINK:-}" != 0 ] && [[ $OSTYPE == linux* && $HOSTTYPE == x86_64 ]] && [ -n "${cache:-}" ]
+}
+relink_ready() {
+  relink_on || return 0
+  local to=$out
+  case $to in /*) ;; *) to=$PWD/$to ;; esac
+  set -- relink-ready "$cache/mrustc/base" "$tmp/prog.o" "$to" "$tmp/crates" ${NFCXX_LD:+"-fuse-ld=$NFCXX_LD"} "${link_libs[@]}"
+  printf '%s\0' "$#" "$@" >&"$backend_out" && : >"$tmp/relink" || true
+}
+relink() {
+  [ -f "$tmp/relink" ] && backend_request relink "${NFCXX_CACHE_LOG:-}"
+}
+
 # Any other build (a first one, or one with no cache directory) starts the translator alone before the frontend, for the
 # same reason (scripts/monomir-preload.rb). translator_run: 0 when it translated, 1 when it failed, 2 when it is not there.
 translator_ready=""
@@ -275,8 +293,9 @@ warm_ssa_cache() {
   printf '%s\0' "$NFCXX_CACHE" "${ssa[@]}" "${entry[@]}" "$root/scripts/pathb-ssa-build" "$@" >"$tmp/warm" || true
 }
 # After the link, so that it takes no core from it, and in the build's own directory, which it then removes.
+# (A first build whose SSA step had the cache's hooks has no such run, but leaves the memo and the link's base as well.)
 warm_start() {
-  [ -f "$tmp/warm" ] || return 0
+  [ -f "$tmp/warm" ] || { [ -n "$store_key" ] && [ "$cache_state" != hit ] && [ -z "${NFCXX_MRUSTC_BACKEND_SESSION:-}" ]; } || return 0
   local dir=$tmp
   memo_path
   if [ -n "${NFCXX_BUILD_TMP:-}" ]; then
@@ -289,19 +308,27 @@ warm_start() {
     [ "$cache_proc" != own ] || exec 4<&- 5>&-
     [ ! -e "$dir/translate-in" ] || exec 12>&- 13<&-
     fields=()
-    while IFS= read -r -d '' field; do fields+=("$field"); done <"$dir/warm"
-    export NFCXX_CACHE="${fields[0]}"
-    if [ -f "$dir/asm-keys" ]; then
+    [ ! -f "$dir/warm" ] || while IFS= read -r -d '' field; do fields+=("$field"); done <"$dir/warm"
+    [ ${#fields[@]} = 0 ] || export NFCXX_CACHE="${fields[0]}"
+    if [ -f "$dir/warm" ] && [ -f "$dir/asm-keys" ]; then
       # The entries from the helper's own assembly first (one file, or one for each part of a build in parts): that
       # takes a moment, the run below a second. (The run then converts only the functions without an entry; if nothing
       # was stored, it stores.)
       ruby --disable-gems "$root/scripts/pathb-asm-store.rb" "$dir" "$dir/prog.ir" "$dir"/prog*.s ||
         export NFCXX_ASM_CACHE="$dir"
     fi
+    # An edit may follow at once: it can use what is there (backend_start looks for this directory), and the base for its
+    # link and the memo do not wait for the long run.
+    mkdir -p "$cache/mrustc/ssa"
     if [ -n "$REPLY" ] && [ -f "$dir/prog.mir" ]; then
-      nice ruby --disable-gems -r"$root/scripts/nfcxx-iseq-cache.rb" "$root/scripts/monomir-memo-learn.rb" "$REPLY" "$dir/prog.mir"
+      nice ruby --disable-gems -r"$root/scripts/nfcxx-iseq-cache.rb" "$root/scripts/monomir-memo-learn.rb" "$REPLY" "$dir/prog.mir" &
     fi
-    nice "${fields[@]:1}" -o "$dir/prog.s" "$dir/prog.ir"
+    if relink_on && [ -f "$dir/prog.o" ] && [ -f "$dir/crates" ]; then
+      nice ruby --disable-gems -r"$root/scripts/nfcxx-iseq-cache.rb" "$root/scripts/mrustc-relink.rb" \
+        "$cache/mrustc/base" "$dir/prog.o" "$dir/crates" ${NFCXX_LD:+"-fuse-ld=$NFCXX_LD"} "${link_libs[@]}" &
+    fi
+    [ ! -f "$dir/warm" ] || nice "${fields[@]:1}" -o "$dir/prog.s" "$dir/prog.ir"
+    wait
     rm -rf "$dir" ) </dev/null >/dev/null 2>&1 &
 }
 
@@ -426,6 +453,7 @@ compile_backend() {
       { backend_failed "backend session failed"; return; }
     asm_cache_check || { backend_failed "the assembly cache's functions were not appended"; return; }
     # (the worker has undone QBE's escaping of hashed symbols in prog.s and written the crates' list)
+    relink_ready
     as "$tmp/prog.s" -o "$tmp/prog.o" || { backend_failed "as failed"; return; }
     shopt -s nullglob
     local parts=("$tmp"/leaf-*.o "$tmp"/parts/*.o)
@@ -574,9 +602,12 @@ if [ -n "$store_key" ]; then
   cache_request "$store_key" "${cache_args[@]}" &
   store_pid=$!
 fi
+# (the object is the cache's after an edit that leaves the dump as it was, a comment's: the worker is there, with no request)
+[ "$cache_state" != hit ] || [ -z "${NFCXX_MRUSTC_BACKEND_SESSION:-}" ] || relink_ready
 link_status=0
-cc ${NFCXX_LD:+"-fuse-ld=$NFCXX_LD"} -o "$out" "$tmp/prog.o" "${crate_objs[@]}" \
-  -lutil -lrt -lpthread -lm -ldl -lc -lgcc_s -latomic || link_status=$?
+if ! relink; then
+  cc ${NFCXX_LD:+"-fuse-ld=$NFCXX_LD"} -o "$out" "$tmp/prog.o" "${crate_objs[@]}" "${link_libs[@]}" || link_status=$?
+fi
 if [ -n "$store_key" ]; then
   wait "$store_pid" || true
 fi

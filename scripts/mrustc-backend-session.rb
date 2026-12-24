@@ -27,6 +27,7 @@ load File.join(ROOT, "scripts", "monomir-to-pathb.rb")
   require File.join(ROOT, "scripts", mod)
 end
 require File.join(ROOT, "scripts", "pathb-ssa-apart")
+require File.join(ROOT, "scripts", "mrustc-relink")
 MONOMIR_MAIN = method(:main)
 
 # The state a build's child inherits from the builds before it (scripts/monomir-memo.rb, scripts/pathb-read-memo.rb):
@@ -197,6 +198,8 @@ def run_forked(err_log)
 end
 
 left = nil        # the dump of a build's own worker, to learn once the build has ended
+relink = nil      # the link that a build has announced
+unmade = []       # those that found no base to use
 $served = false   # (a second request is a build that is tried again: that one gets a process of its own)
 while (fields = read_request($stdin))
   cmd = fields.shift
@@ -293,6 +296,18 @@ while (fields = read_request($stdin))
     MonomirMemo.disable if defined?(MonomirMemo) && MEMO_DIR.nil?   # (its values were the translation's: not for a second one)
     memo_learn(mir_text, keys_text) if rc.zero?
     left = mir_text if MEMO_DIR.nil?
+  when "relink-ready"   # (no answer: the driver goes on to the assembler)
+    relink&.drop
+    relink = MrustcRelink.new(*fields.first(4), fields.drop(4))
+    relink.prepare
+  when "relink"
+    done = relink ? relink.link : "no request"
+    puts(done == true ? 0 : 1)
+    File.open(fields[0], "a") { |f| f.puts "mrustc-relink #{done == true ? "ok" : done}" } unless fields[0].empty?
+    # (a build's own worker does it when the build has ended: its driver runs the linker now)
+    unmade << relink if done != true && relink&.make_later
+    relink = nil
+    unmade.shift.start if MEMO_DIR && !unmade.empty?
   when "learn"
     # The dump of a build that this worker did not do (session_learn in mrustc-monomir.sh). It is read before the answer:
     # the build's directory goes with the next build.
@@ -303,4 +318,6 @@ while (fields = read_request($stdin))
     puts 2
   end
 end
+relink&.drop
+unmade.each(&:start)
 leave_memo(left) if left
