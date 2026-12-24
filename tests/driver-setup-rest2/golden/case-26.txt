@@ -37,6 +37,8 @@ eccp:
   -fgnu89-inline
   --c_to_obj_option
   -fPIC
+  --c_to_obj_option
+  -fno-omit-frame-pointer
   <WORK>/run/26/a.cpp
   -o
   <WORK>/run/26/a.so

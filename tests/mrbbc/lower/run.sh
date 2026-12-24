@@ -670,6 +670,31 @@ else
   fail=1
 fi
 
+# The size-bound form (--no-ic --sym-ids --no-rt-direct --no-enter-inline): one call enters and binds a block, one takes a
+# pending return and leaves, an accessor is one call, and a Symbol goes with the [] or == it is loaded for. --int-inline-in keeps
+# the inline integer path in the methods it names (hot) and out of the others (cold). (The last two at value 4: the wider
+# layouts index an Array in place.)
+printf '%s\n' 'class C' '  attr_accessor :a' '  def hot(x, y) = x + y' '  def cold(x, y) = x + y' \
+  '  def find(h) = h.each { |k, v| return v if k == :b }' '  def get(h) = h.dup[:b]' 'end' \
+  'c = C.new' 'c.a = 1' '[c.a, c.hot(1, 2), c.cold(1, 2), c.find({ a: 1, b: 2 }), c.get({ b: 3 })]' > "$work/small.rb"
+printf 'C#hot\n' > "$work/small.hot"
+if "$MRBC" -o "$work/small.rite" "$work/small.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --no-rt-direct --no-enter-inline --shared-dispatch \
+    --no-inline-calls --no-flt-inline --int-inline-in="$work/small.hot" "$work/small.rite" > "$work/small.ir" &&
+  awk -v value="$VALUE" '
+       /^\(function "mrb_m/ { fn = $2; op[fn] = 0 }
+       /^\(function "mrb_b/ { fn = "" }
+       /mrbbc_block_enter_bind4/ { enter++ } /mrbbc_gc_leave_take/ { leave++ } /mrbbc_attr_get_i/ { get++ } /mrbbc_attr_set_i/ { set++ }
+       /mrbbc_getidx_sym_i/ { idx++ } /mrbbc_eq_sym_i/ { eq++ }
+       fn != "" && /\(wadd / { inline[fn]++ }
+       END { n = 0; for (f in inline) n++
+             exit !(enter && leave && get && set && eq && (value != 4 || (idx && n == 1))) }' "$work/small.ir"; then
+  :
+else
+  echo "FAIL small methods: expected the one-call entry, exit, accessors and Symbol operands, and inline integers in C#hot only"
+  fail=1
+fi
+
 # A method's function takes the count and the keyword flag in one word (argc << 2 | kw): its fourth and last parameter, and
 # a direct call passes the two as one constant.
 printf 'class C\n  def f(a, b = 2) = a + b\n  def g = f(1) + f(1, 3)\nend\nC.new.g\n' > "$work/argckw.rb"
