@@ -3,9 +3,18 @@
 root = File.expand_path("..", __dir__)
 tool = File.join(root, "build", "nfcnix")
 dir = File.join(root, "tools", "nix")
-built = File.file?(tool) && File.mtime(tool)
-stale = !built || [*Dir[File.join(dir, "*.{cpp,hpp,ninja}")], *Dir[File.join(__dir__, "setup-{sqlite,zstd}.rb")]].any? { |f| File.mtime(f) > built }
-if stale
+stale = lambda do
+  built = File.file?(tool) && File.mtime(tool)
+  !built || [*Dir[File.join(dir, "*.{cpp,hpp,ninja}")], *Dir[File.join(__dir__, "setup-{sqlite,zstd}.rb")]].any? { |f| File.mtime(f) > built }
+end
+if stale.call
+  # one at a time: the others find it built
+  require "fileutils"
+  FileUtils.mkdir_p(File.dirname(tool))
+  lock = File.open("#{tool}.lock", File::RDWR | File::CREAT, 0o644)
+  lock.flock(File::LOCK_EX)
+end
+if stale.call
   warn "nfcxx nix: building build/nfcnix (once)"
   ok = system("ninja", "-C", dir, out: File::NULL)
   unless ok
@@ -16,4 +25,5 @@ if stale
           "liblzma-dev)"
   end
 end
+lock&.close
 exec(tool, *ARGV.drop(1))

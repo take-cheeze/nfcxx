@@ -613,6 +613,16 @@ Str Store::addText(const Str &name, const Str &text, const StrSet &refs) {
   return p;
 }
 Str Store::addPath(const Str &name, const Str &src, bool rec, const Str &algo, const PathFilter &filter) {
+  // another process may write in the folder, as "nix flake lock" does: tried again
+  for (int left = filter ? 0 : 4; left > 0; left--) try {
+      return addPathOnce(name, src, rec, algo, filter);
+    } catch (Error &) {
+      if (!exists(src)) throw;
+      usleep(50000);
+    }
+  return addPathOnce(name, src, rec, algo, filter);
+}
+Str Store::addPathOnce(const Str &name, const Str &src, bool rec, const Str &algo, const PathFilter &filter) {
   // hashed first without a copy: a source that is already in the store costs one read
   PathInfo i;
   Hash nh = narHash(src, &i.narSize, filter);

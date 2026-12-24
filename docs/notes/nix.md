@@ -79,6 +79,8 @@ Files are always those of the commit, without line-end conversion or filters.
 
 Any number of `nfcxx nix` processes can use one store. Within one, `max-jobs` (`-j`; up to 4 by default) derivations are built and
 `max-substitution-jobs` (16) paths downloaded at a time; evaluation is one thread. What two processes both need is built or downloaded once.
+Profiles change under a lock, `flake.lock` is replaced as a whole, and a folder that changes while it is copied to the store is copied again.
+Two commands that give one lock file different contents (`flake update a` and `flake update b`) are not merged: the last one wins.
 
 The database is Nix's (schema 10), and so are the locks, so stock Nix and its daemon can work on the store at the same time
 (`local?root=DIR`):

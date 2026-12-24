@@ -72,6 +72,7 @@ struct Store {
   // add contents; each returns the store path
   Str addText(const Str &name, const Str &text, const StrSet &refs);
   Str addPath(const Str &name, const Str &src, bool recursive = true, const Str &algo = "sha256", const PathFilter &filter = nullptr);
+  Str addPathOnce(const Str &name, const Str &src, bool recursive, const Str &algo, const PathFilter &filter);
   Str addDerivation(const Derivation &d);
   const Derivation &readDrv(const Str &path);
   // hashes for output paths; an input-addressed derivation has one for all its outputs, under ""

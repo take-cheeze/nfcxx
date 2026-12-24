@@ -211,7 +211,14 @@ class NixLocker
     end
     file = NixUtil.canon_path("#{base}/#{dir}/flake.lock")
     had = NixUtil.exists?(file)
-    File.write(file, NixUtil.pretty(lock) + "\n")
+    text = NixUtil.pretty(lock) + "\n"
+    if File.symlink?(file) then File.write(file, text)
+    else   # whole at any time for the processes that read it
+      tmp = "#{File.dirname(file)}/.flake.lock.#{Process.pid}"
+      File.write(tmp, text)
+      File.chmod(File.stat(file).mode & 0o777, tmp) if File.file?(file)
+      File.rename(tmp, file)
+    end
     NixUtil.warning("#{had ? "updating" : "creating"} lock file '#{file}':\n#{difference.strip}")
     if at["type"] == "git"   # an untracked file would not be part of the flake
       name = dir.empty? ? "flake.lock" : "#{dir}/flake.lock"

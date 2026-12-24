@@ -246,6 +246,19 @@ n: let sh = name: script: derivation { inherit name; system = builtins.currentSy
   same = sh "same${n}" "sleep 1; echo ${n} > $out";
   long = sh "long${n}" "read x < ${dep}; sleep 3; read x < ${dep}; echo $x > $out"; }
 F
+# commands at the same time that write one lock file, one profile and one result link
+for k in path git; do
+  mkdir -p many-$k/dep; echo '{ outputs = _: { v = 1; }; }' > many-$k/dep/flake.nix
+  cat > many-$k/flake.nix <<'F'
+{ inputs.dep.url = "path:./dep"; outputs = { self, dep }: { packages.x = builtins.listToAttrs (map (i: { name = "p${toString i}"; value = derivation {
+  name = "p${toString i}"; system = builtins.currentSystem or "x86_64-linux"; builder = "/bin/sh"; PATH = "/bin"; args = [ "-c" "mkdir -p $out/bin; echo > $out/bin/p${toString i}; chmod +x $out/bin/p${toString i}" ]; }; }) [ 1 2 3 4 5 6 7 8 ]); }; }
+F
+  [ $k = path ] || (cd many-$k; git init -q; git add .; git commit -qm a)
+  js=(); for i in 1 2 3 4 5 6 7 8; do $N eval ./many-$k#inputs.dep.v > m$i 2> me$i & js+=($!); done; wait "${js[@]}"
+  eq "at once: lock file, $k" "11111111 0" "$(cat m? | tr -d '\n') $(cat me? | grep -c error)"
+done
+js=(); for i in 1 2 3 4 5 6 7 8; do ($N profile add --impure ./many-git#packages.x.p$i; $N build --impure -o m.link ./many-git#packages.x.p$i) > m$i 2>&1 & js+=($!); done; wait "${js[@]}"
+eq "at once: profile and result link" "8 0 yes" "$(ls $NFCXX_NIX_STORE/bin | grep -c '^p[1-8]$') $(cat m? | grep -c error) $([ -e m.link ] && echo yes)"
 st=$NFCXX_NIX_STORE/nix; ours() { $N build --no-link --print-out-paths --impure --expr "(import $tmp/s.nix \"$1\").$2" 2>&1; }
 # Nix's lock of a path: we wait for it, also when its holder deletes the file as Nix does
 p=$($N eval --raw --impure --expr "(import $tmp/s.nix \"a\").same.outPath"); l=$NFCXX_NIX_STORE$p.lock
