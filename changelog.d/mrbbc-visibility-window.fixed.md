@@ -1,0 +1,1 @@
+- `mrbbc_lower`: widen the backward `OP_LOADSYM` scan for `private`/`protected`/`module_function`/`private_class_method` from `i - j <= 10` to `i - j <= n + 10` so calls with 11–14 symbol arguments no longer falsely set `visibility_all`.

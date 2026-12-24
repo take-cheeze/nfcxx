@@ -3199,7 +3199,7 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
               for (unsigned arg = 1; arg <= n && all_syms; ++arg) {
                 const unsigned reg = base + arg;
                 bool found_sym = false;
-                for (std::size_t j = i; j-- > 0 && i - j <= 10;) {
+                for (std::size_t j = i; j-- > 0 && i - j <= n + 10;) {
                   const mrb::Insn &w = insns[j];
                   if (is_jump_op(w.op)) break;
                   if (w.args.empty() || w.args[0] != reg) continue;
