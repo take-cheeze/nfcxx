@@ -349,6 +349,7 @@ module PathbLtoMerge
         out << (text.end_with?("\n") ? text : "#{text}\n")
       end
     end
+    PathbLtoDevirt.layout = joined[0].layout
     direct = PathbLtoDevirt.run(out)
     PathbLtoConstParam.run(out)
     [out.join, nil, internalized, direct]
