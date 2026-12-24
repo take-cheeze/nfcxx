@@ -216,8 +216,8 @@ general path behind it (`tests/nfcast-js/cases/fast_paths.js` runs the programs 
   with an empty `NFCAST_JS_THREAD_LOCAL` for a target that has no `thread_local`. Under AddressSanitizer every block is
   allocated by itself. A plain object's first properties are in the object's own block, with room for what its literal has
   (the operand of `OP_NEW_OBJECT`) or for what the last object of the same constructor ended with.
-- `LOCAL_SP`: the hot instructions keep the stack pointer in a register. `Compiler::fuse` also makes one instruction of `a[i]` on two locals, of the prelude's `i in a` tests
-  and of an assignment to a property whose value is not used.
+- `LOCAL_SP`: the hot instructions keep the stack pointer in a register. `Compiler::fuse` also makes one instruction of
+  `a[i]` on two locals, of the prelude's `i in a` tests and of an assignment to a property whose value is not used.
 - `SORT_PLAIN`: `sort` with no comparator over strings and numbers, or with `(a, b) => a - b` over numbers, is one
   native stable sort: no program can tell.
 - The lexer's tokens refer to the source, and syntax nodes are allocated in chunks: a 435 KB script loads in 20 ms.
@@ -227,7 +227,7 @@ takes about 0.75 of the time of the quickjs-ng that rpg-maker-clone pins, as a g
 `eval`, a quarter on Map and Set, 0.5 to 0.8 on calls, methods, allocation and JSON, level on loops, arrays, closures,
 strings and generators, 1.1 to 1.3 on properties of one object, typed arrays, exceptions and regular expressions.
 Start-up (compiling the built-ins written in JavaScript) costs about 15 ms.
-Not there: inline caches keyed on an object's shape (objects have no shapes), and a collection inside a nested run.
+Not there: a collection inside a nested run.
 
 `tests/nfcast-js/bench/run.sh` times three programs, each in one style of JavaScript, against Node.js and any other
 engine named (`NFCAST_JS_BENCH_ENGINES="quickjs-ng=/path/to/qjs"`); every engine must print the same lines. The styles
@@ -283,26 +283,27 @@ it makes its first State. `--prelude` lowers the built-ins written in JavaScript
 - **Left to the evaluator**: generators and async functions, functions with a direct `eval` (whole); `for-in`,
   `in`, `instanceof`, `super`, private names, spread, class definitions, `throw` (the instruction).
 
-User time of the bench programs, the least (and the median) of 7 runs on a shared machine, x86-64, `-O2` (`int_kernel.js`: 3).
-The times are noisy, up to a fifth either way. `methods` is a program written for this table, 172 methods over four classes
-of constructor functions that inherit from each other, as RPG Maker's do:
+User time of the bench programs, the least (and the median) of 9 to 15 runs on a shared machine, x86-64, `-O2`
+(`int_kernel.js`: 3). The times are noisy, up to a fifth either way, and more for `methods`, whose time depends on where its
+objects are in memory. `methods` is a program written for this table, 172 methods over four classes of constructor
+functions that inherit from each other, as RPG Maker's do:
 
 | Program | Evaluator | Lowered | |
 | --- | --- | --- | --- |
-| `int_kernel.js` | 3.07 s (3.13) | 0.18 s (0.18) | 17 times faster |
-| `class_tables.js` | 0.69 s (0.73) | 0.26 s (0.27) | 2.7 times |
-| `objects.js` | 2.75 s (2.98) | 2.23 s (2.44) | 1.2 times |
-| `methods` | 0.57 s (0.78) | 0.32 s (0.37) | 1.8 times |
+| `int_kernel.js` | 2.86 s (2.88) | 0.19 s (0.20) | 15 times faster |
+| `class_tables.js` | 0.65 s (0.76) | 0.23 s (0.29) | 2.8 times |
+| `objects.js` | 1.90 s (2.17) | 1.54 s (1.65) | 1.2 times |
+| `methods` | 0.50 s (0.58) | 0.31 s (0.36) | 1.6 times |
 
-The same in WebAssembly (Emscripten 6.0.13, `-O2`, run by Node.js 22; 4 runs, with the start):
+The same in WebAssembly (Emscripten 6.0.13, `-O2`, run by Node.js 22; 5 runs, `int_kernel.js`: 3; with the start):
 
 | Program | Evaluator | Lowered | |
 | --- | --- | --- | --- |
-| an empty program | 0.23 s (0.25) | 0.45 s (0.46) | the lowered code is compiled when it is loaded |
-| `int_kernel.js` | 9.92 s (10.3) | 1.24 s (1.27) | 8 times faster |
-| `class_tables.js` | 2.00 s (2.08) | 1.19 s (1.29) | 1.7 times |
-| `objects.js` | 4.82 s (4.88) | 3.50 s (3.55) | 1.4 times |
-| `methods` | 1.84 s (1.86) | 1.61 s (1.63) | 1.1 times; 1.4 without the start |
+| an empty program | 0.29 s (0.31) | 0.51 s (0.56) | the lowered code is compiled when it is loaded |
+| `int_kernel.js` | 10.9 s (11.2) | 1.56 s (1.65) | 7 times faster |
+| `class_tables.js` | 2.16 s (2.42) | 1.26 s (1.49) | 1.7 times |
+| `objects.js` | 4.29 s (6.06) | 3.47 s (4.08) | 1.2 times |
+| `methods` | 1.51 s (1.58) | 1.75 s (1.81) | slower: the start costs more than the program gains |
 
 Lowering is for code that computes first, then for calls of small methods. What `objects.js` does most, allocating objects
 and freeing them, is the engine's work and the same for both. No PSP build has been measured. The code is large: 1.9 MB of
