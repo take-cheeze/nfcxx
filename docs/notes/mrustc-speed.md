@@ -396,9 +396,15 @@ source that is not self-contained (no `mir-context`) and the compiled SSA helper
 
 What an entry's key covers:
 
-- The version: `mir-context` (the toolchain, the scripts, the options and the library metadata), the types, every
-  function header, the drop plans and forwarders (the context of the translator's own function cache), and the statics'
-  names and types. A change to any of these restores nothing.
+- The version: `mir-context` (the toolchain, the scripts, the options and the library metadata). A change to it
+  restores nothing.
+- What the function can reach of the module's types, statics' types, function headers, linked names, drop plans and
+  forwarders (`MonomirScope`): the records of the names in its text, of the names in those records, and so on. All of
+  these tables were in the version at first, so an edit that added a function, a type or another instance of a library's
+  generic lowered every function again. The lowering looks things up by mangled name (or by a path in its own text)
+  and walks over no table, which `tests/mrustc/check-scope.rb` checks by tracing every lookup for every function of the test
+  programs. A name in no mangled form (`main#`) is in the version. The digests are kept in `<cache>/mrustc/scope/`, by a
+  digest of the tables, since most edits change none of them (4 ms for the keys of `speed.rs` in place of 10 to 15).
 - Not a static's initializer (it was in the version at first, so an edit of any string literal in the program lowered
   everything again). A text names a static and holds none of its contents; what a rewrite reads of one (the methods of a
   closure's vtable, `scripts/monomir-loops.rb`) is in the function's MIR by the time the key is made.
@@ -434,7 +440,20 @@ the rest are the edited function's chain and the translator's fixed shims. `test
 function cache removes: the translator still reads the dump and runs its module passes (about 100 ms), and the SSA step
 starts, reads the data and builds the module context (about 150 ms).
 
-Tests: `tests/mrustc/run-cache.sh` (an edit of one function, of a callee, of a static, a damaged entry, the switch) and
+Edits of `speed.rs` in the standalone driver before and after the keys were scoped to what a function reaches, medians of
+six, twice each, alternating:
+
+| the edit | before, ms | after, ms | functions restored |
+| --- | --- | --- | --- |
+| the text of a `println!` in `main` | 158, 147 | 161, 148 | 54 of 66 (before too) |
+| a new function, called in `main` | 442, 412 | 231, 217 | 53 of 67 (before 0) |
+| a new struct and a function that returns it | 507, 545 | 246, 229 | 53 of 67 (before 0) |
+| a `Vec` of another element type | 598, 533 | 268, 287 | 54 of 71 (before 0) |
+
+Eleven of the functions that are not restored are ones that nothing refers to, which the SSA step drops and so never stores.
+
+Tests: `tests/mrustc/run-cache.sh` (an edit of one function, of a callee, of a static, of a type or a signature, a new
+function, type or library instance, a damaged entry, the switch), `tests/mrustc/check-scope.rb` and
 `tests/mrustc/run-asm-cache.sh`, which builds every fixture with no cache, with every entry restored and with half of
 them removed, and compares the programs' output (40 programs, 2,434 restored functions, the fixed shims among them).
 

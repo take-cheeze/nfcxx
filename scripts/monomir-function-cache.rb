@@ -14,7 +14,7 @@ module MonomirCacheKey
 
   def add(out, value)
     case value
-    when String then out << "s" << value.bytesize.to_s << ":" << value
+    when String then out << "s" << value.bytesize.to_s << ":" << value << ";"   # (`;`: MonomirScope finds names in this)
     when Array
       out << "a" << value.size.to_s << ":"
       value.each { |item| add(out, item) }
@@ -26,7 +26,7 @@ module MonomirCacheKey
       end
     when Symbol
       name = value.to_s
-      out << "y" << name.bytesize.to_s << ":" << name
+      out << "y" << name.bytesize.to_s << ":" << name << ";"
     when Integer then out << "i" << value.to_s << ";"
     when nil then out << "n"
     when true then out << "t"
@@ -46,29 +46,152 @@ module MonomirCacheKey
   end
 end
 
-class MonomirFunctionCache
-  def self.open(input, context, maps = nil)
-    root = ENV["NFCXX_CACHE"].to_s
-    return nil if root.empty?
+# What the lowering of a function can read of its module, by name: the records of the names in the function's text, of the
+# names in those records, and so on. A record has all that the module says of one name: the type and its fields, a static's
+# type, a function's header lines, the name it is linked by, the drop plan of a glue, the wrappers that forward to a call.
+# Two modules that agree on these lower the function to the same text, whatever else they have: a new type or function
+# is in the keys of those that can reach it only. (tests/mrustc/check-scope.rb traces the lowering's reads.)
+#
+# Most edits leave the tables as they are, so the digests are kept in the cache under one of the tables (`load`, `save`):
+# the next build computes those of the functions with another text only.
+class MonomirScope
+  # Every name of a dump is mangled. One that is not is read as if every function named it (`rest`), but the source path
+  # of a function is read for an operand `fn PATH` alone, which has it in its text.
+  NAME = /ZR[\w$]+/
+  PATH_OPERAND = /\bfn (?!ZR|\()/
 
-    stamp = File.read(File.join(File.dirname(input), "mir-context"))
-    version = MonomirCacheKey.digest([stamp, context, ENV["MRUSTC_MONOMIR_BSF"], ENV["MRUSTC_MONOMIR_VECTORIZE"]])
-    new(File.join(root, "mrustc", "lowered", version), maps)
+  def initialize(types:, statics:, static_types:, externs:, paths:, iterators:, drop_plans:, forwarders:, lines:)
+    @tables = [types, statics, static_types, externs, paths, iterators, drop_plans, forwarders, lines]
+    @last = {}   # what the last build kept, by the digest of the text
+    @kept = {}   # and this one
+    @types = types
+    @statics = {}
+    statics.each { |name| @statics[name] = true }
+    @static_types = static_types
+    @externs = externs
+    @paths = paths
+    @iterators = iterators
+    @drop_plans = drop_plans
+    @wrappers = {}
+    forwarders.each { |key, target| (@wrappers[key[0]] ||= []) << [key, target] }
+    @lines = {}
+    lines.each { |line| (@lines[line[/\Afn ([^\s(:]+)/, 1].to_s] ||= []) << line }
+    @records = {}
+    @refs = {}
+  end
+
+  # The digests of the last build whose tables and translator (mir-context, beside INPUT) were these.
+  def load(input)
+    root = ENV["NFCXX_CACHE"].to_s
+    return if root.empty?
+
+    dir = File.join(root, "mrustc", "scope")
+    FileUtils.mkdir_p(dir)
+    @file = File.join(dir, MonomirCacheKey.digest([File.read(File.join(File.dirname(input), "mir-context")), @tables]))
+    return unless File.file?(@file)
+
+    checksum, text = File.read(@file).split("\n", 2)
+    return unless text && checksum == Digest::SHA256.hexdigest(text)
+
+    text.each_line(chomp: true) do |line|
+      key, digest = line.split(" ", 2)
+      @last[key] = digest
+    end
   rescue SystemCallError
     nil
   end
 
-  def initialize(dir, maps = nil)
-    @dir = dir
-    @maps = maps
-    if maps
-      @rev_paths = {}
-      maps[:fn_path_map].each { |k, v| @rev_paths[v] ||= k }
-      @fwd_by_wrapper = Hash.new { |h, k| h[k] = [] }
-      maps[:forwarders].each { |key, val| @fwd_by_wrapper[key[0]] << [key, val] }
-      @drop_glues = {}
-      maps[:drop_plans].each_key { |g| @drop_glues[g] = true }
+  def save
+    return unless @file && @added
+
+    text = @kept.map { |key, digest| "#{key} #{digest}\n" }.join
+    MonomirCacheKey.store(@file, Digest::SHA256.hexdigest(text) + "\n" + text)
+    @added = false
+  end
+
+  # A digest of the records of the names that no function's text can be searched for.
+  def rest
+    keep("rest") { rest_digest }
+  end
+
+  # The part of the module that a function or a static with TEXTS depends on, as a string for its key.
+  def digest(*texts)
+    keep(Digest::SHA256.hexdigest(texts.join("\0"))) { texts_digest(texts) }
+  end
+
+  private def rest_digest
+    names = [@types, @statics, @static_types, @iterators, @drop_plans, @wrappers, @lines].flat_map(&:keys)
+    names += @externs.keys.map { |name| name.gsub("__DOLLAR__", "$") }
+    names = names.uniq.reject { |name| name.match?(/\AZR[\w$]+\z/) }
+    MonomirCacheKey.digest(names.map { |name| record(name) })
+  end
+
+  # The names that TEXTS can reach (those without a record too), in an order that depends on the texts and records alone.
+  def names(*texts, named: operands(texts))
+    seen = {}
+    queue = []
+    texts.each { |text| text.scan(NAME).uniq.each { |name| seen[name] ||= queue << name } }
+    named.each { |_, name| seen[name] ||= queue << name }
+    at = 0
+    while (name = queue[at])
+      at += 1
+      refs(name).each { |ref| seen[ref] ||= queue << ref }
     end
+    queue
+  end
+
+  private
+
+  def keep(key)
+    @kept[key] ||= @last[key] || begin
+      @added = true
+      yield
+    end
+  end
+
+  def texts_digest(texts)
+    out = +""
+    named = operands(texts)
+    named.each { |path, name| MonomirCacheKey.add(out, [path, name]) }
+    names(*texts, named: named).each { |name| out << record(name) }
+    Digest::SHA256.hexdigest(out)
+  end
+
+  # The functions that an operand `fn PATH` of TEXTS can be, by path.
+  def operands(texts)
+    texts = texts.select { |text| text.match?(PATH_OPERAND) }
+    texts.empty? ? [] : @paths.select { |path, _| texts.any? { |text| text.include?(path) } }.to_a
+  end
+
+  def record(name)
+    @records[name] || begin
+      linked = @externs[name.include?("$") ? name.gsub("$", "__DOLLAR__") : name]
+      parts = [@types[name], @statics[name], @static_types[name], linked, @paths[name], @iterators[name],
+               @drop_plans[name], @wrappers[name], @lines[name]]
+      @records[name] = parts.all?(&:nil?) ? "" : MonomirCacheKey.add(+"", [name, parts])
+    end
+  end
+
+  def refs(name)
+    @refs[name] ||= record(name).scan(NAME).uniq
+  end
+end
+
+class MonomirFunctionCache
+  def self.open(input, scope)
+    root = ENV["NFCXX_CACHE"].to_s
+    return nil if root.empty?
+
+    stamp = File.read(File.join(File.dirname(input), "mir-context"))
+    version = MonomirCacheKey.digest([stamp, scope.rest, ENV["MRUSTC_MONOMIR_BSF"], ENV["MRUSTC_MONOMIR_VECTORIZE"]])
+    new(File.join(root, "mrustc", "lowered", version), scope)
+  rescue SystemCallError
+    nil
+  end
+
+  def initialize(dir, scope)
+    @dir = dir
+    @scope = scope
     FileUtils.mkdir_p(dir)
     @hits = @misses = 0
   end
@@ -87,7 +210,7 @@ class MonomirFunctionCache
       @counts = counts
       @prefix = MonomirCacheKey.digest([$array_types.keys, $literal_names.values])
     end
-    key = MonomirCacheKey.digest([@prefix, fn, @maps && scoped_maps(fn)])
+    key = MonomirCacheKey.digest([@prefix, fn, @scope.digest(fn[:header], fn[:body])])
     @path = File.join(@dir, key)
     return unless File.file?(@path)
 
@@ -133,74 +256,36 @@ class MonomirFunctionCache
   def fingerprint(text)
     Digest::SHA256.hexdigest(File.basename(@path) + text)
   end
-
-  def scoped_maps(fn)
-    extern_map = @maps[:extern_map]
-    iter_paths = @maps[:iterator_paths]
-    drop_plans = @maps[:drop_plans]
-    fn_sigs = @maps[:fn_sigs]
-    ids = {}
-    fn[:header].scan(/[A-Za-z_][A-Za-z0-9_$]*/) { |id| ids[id] = true }
-    fn[:body].scan(/[A-Za-z_][A-Za-z0-9_$]*/) { |id| ids[id] = true }
-    ext = []; iters = []; paths = []; sigs = []; fwds = []; drops = []
-    queue = []
-    seen_drops = {}
-    ids.each_key do |id|
-      ext << [id, extern_map[id]] if extern_map.key?(id)
-      iters << [id, iter_paths[id]] if iter_paths.key?(id)
-      paths << [id, @rev_paths[id]] if @rev_paths.key?(id)
-      sigs << [id, fn_sigs[id]] if fn_sigs.key?(id)
-      if @fwd_by_wrapper.key?(id)
-        @fwd_by_wrapper[id].each { |pair| fwds << pair }
-      end
-      if @drop_glues.key?(id) && !seen_drops[id]
-        seen_drops[id] = true
-        queue << id
-      end
-    end
-    until queue.empty?
-      g = queue.shift
-      plan = drop_plans[g]
-      next unless plan
-      drops << [g, plan]
-      plan.each do |target, _|
-        if @drop_glues.key?(target) && !seen_drops[target]
-          seen_drops[target] = true
-          queue << target
-        end
-      end
-    end
-    [ext.sort, iters.sort, paths.sort, sigs.sort, fwds.sort_by(&:first), drops.sort_by(&:first)]
-  end
 end
 
 # The assembly of a function, kept by a key of its MIR (docs/notes/mrustc-speed.md, "The assembly cache"). A function
 # whose entry is found is not lowered: the SSA step (PathbAsmCache in scripts/pathb-function-cache.rb) appends the kept
 # text to the module's assembly, and writes the entries of the functions that were lowered.
 #
-# The key of a function is the digest of its MIR after the whole-module rewrites, under a version that covers the
-# toolchain and options (mir-context), the types, every function header, the drop plans and forwarders (the context of
-# MonomirFunctionCache) with the statics' names and types. A callee's body is not in it: the text depends on one only
-# through those rewrites, and through the exception tables' analysis, which is why the SSA step stores no function that has
-# tables. Nor is a static's initializer, for the same reason: the text names the static, and what a rewrite took from the
-# initializer (a method of a vtable, MonomirLoops) is in the MIR by then. (An entry's `deps` line can name functions that must still have their key; none is written now.)
+# The key of a function is the digest of its MIR after the whole-module rewrites and of what that can reach of the module's
+# types, headers and tables (MonomirScope), under a version that covers the toolchain and options (mir-context). A
+# callee's body is not in it: the text depends on one only through those rewrites, and through the exception tables'
+# analysis, which is why the SSA step stores no function that has tables. Nor is a static's initializer, for the same
+# reason: the text names the static, and what a rewrite took from the initializer (a method of a vtable, MonomirLoops) is in
+# the MIR by then. (An entry's `deps` line can name functions that must still have their key; none is written now.)
 class MonomirAsmCache
-  FORMAT = "asm-2"
+  FORMAT = "asm-3"
 
-  def self.open(input, context)
+  def self.open(input, scope)
     tmp = File.dirname(input)
     return nil unless ENV["NFCXX_ASM_CACHE"] == tmp
 
     stamp = File.read(File.join(tmp, "mir-context"))
-    version = MonomirCacheKey.digest([FORMAT, stamp, context,
+    version = MonomirCacheKey.digest([FORMAT, stamp, scope.rest,
                                       ENV["MRUSTC_MONOMIR_BSF"], ENV["MRUSTC_MONOMIR_VECTORIZE"]])
-    new(tmp, File.join(ENV.fetch("NFCXX_CACHE"), "mrustc", "asm", version))
+    new(tmp, File.join(ENV.fetch("NFCXX_CACHE"), "mrustc", "asm", version), scope)
   rescue SystemCallError, KeyError
     nil
   end
 
-  def initialize(tmp, dir)
+  def initialize(tmp, dir, scope)
     @tmp = tmp
+    @scope = scope
     @dir = dir
     @version = File.basename(dir)
     @keys = {}
@@ -218,24 +303,23 @@ class MonomirAsmCache
     if @keys.key?(name) || !sound || name.match?(/\s/)
       @keys[name] = nil
     else
-      @keys[name] = MonomirCacheKey.digest([@version, fn])
+      @keys[name] = MonomirCacheKey.digest([@version, fn, @scope.digest(fn[:header], fn[:body])])
     end
   end
 
-  # A definition the translator writes itself, the same in every module of this version (the allocator shims, main):
+  # A definition the translator writes itself, the same in every module (the allocator shims, main):
   # the functions get a key by their name, for the entries that call them, and the globals are named as stable.
   def fixed(functions, globals)
     functions.each { |name| @keys[name] = Digest::SHA256.hexdigest(@version + "fixed " + name) }
     @stable = globals.map { |name| name.gsub("__DOLLAR__", "$") }
   end
 
-  # A static (init: its initializer): its text depends on that, and on its type and the names it refers to, which are in
-  # the version. True when the entry holds, and the static's lines are to be left out of the IR.
+  # A static (init: its initializer): its text depends on that, and on its type and the names it refers to. True when the entry holds, and the static's lines are to be left out of the IR.
   def restore_static(name, init)
-    name = name.gsub("__DOLLAR__", "$")
+    raw = name = name.gsub("__DOLLAR__", "$")
     return false if name.match?(/\s/) || @keys.key?(name)
 
-    @keys[name] = key = MonomirCacheKey.digest([@version, "static", name, init])
+    @keys[name] = key = MonomirCacheKey.digest([@version, "static", name, init, @scope.digest(raw, init)])
     @state[name] = "D"
     return false unless @restore && entry?(key)
 

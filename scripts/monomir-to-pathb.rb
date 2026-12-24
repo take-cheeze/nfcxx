@@ -5406,26 +5406,26 @@ drop_plans = MonomirDrops.plans(functions, types) unless $borrow
 MonomirAlloc.prune(drop_plans, functions) unless $borrow
 forwarders = MonomirScalarize.forwarding_arms(functions, types) unless $borrow
 if defined?(MonomirFunctionCache) && !$borrow && !$lib && !$linkage
-  fn_sigs = {}
-  memo_scan(src, MONOMIR_RE_FN_SIG).each { |n, p| fn_sigs[n] = p }
-  lowered = MonomirFunctionCache.open(input, [types, $statics_names, $statics_types],
-    { extern_map: $extern_map, fn_path_map: fn_path_map, iterator_paths: iterator_paths,
-      drop_plans: drop_plans, forwarders: forwarders, fn_sigs: fn_sigs })
+  # (a type's record is its text in the dump, unless some come from another crate's)
+  scope = MonomirScope.new(types: foreign.empty? ? memo_scan(src, MONOMIR_RE_TYPE).to_h : types,
+                           statics: $statics_names, static_types: $statics_types, externs: $extern_map, paths: fn_path_map, iterators: iterator_paths,
+                           drop_plans: drop_plans, forwarders: forwarders, lines: memo_scan(src, MONOMIR_RE_FN_LINE))
+  scope.load(input)
+  lowered = MonomirFunctionCache.open(input, scope)
 end
 leaves = RustLeafCache.open(File.dirname(input)) if defined?(RustLeafCache) && !$borrow && !$lib && !$linkage
 # The assembly cache (MonomirAsmCache): a function whose entry holds is left out of the IR. Its key is sound where the
 # lowered text depends on the function and the context alone, which is where MonomirFunctionCache keeps it too.
 asm_cache = nil
 if lowered && !leaves && defined?(MonomirAsmCache)
-  asm_cache = MonomirAsmCache.open(input, [types, $statics_names, $statics_types,
-    $extern_map, fn_path_map, iterator_paths, drop_plans, forwarders, memo_scan(src, MONOMIR_RE_FN_LINE)])
+  asm_cache = MonomirAsmCache.open(input, scope)
 end
 if asm_cache
   functions.each do |fn|
     next if fn[:body].nil?
 
     name, = parse_fn_header(fn[:header])
-    # (a function-valued operand reads its callee's parameter list from the dump: the headers are in the context)
+    # (a function-valued operand reads its callee's parameter list from the dump: the headers it can reach are in its key)
     plain = !(name == "main" || name.start_with?("panic_impl"))
     name = $extern_map[name] if $extern_map[name]
     asm_cache.declare(name, fn, plain)
@@ -6387,7 +6387,10 @@ if lower_jobs >= 2 && bodies.size >= 2 * lower_jobs && defined?(MonomirParallel)
 end
 functions.each { |fn| lower_one.call(fn) } unless lowered_apart
 
-lowered.report if lowered
+if lowered
+  scope.save
+  lowered.report
+end
 leaves.finish if leaves
 
 if $borrow

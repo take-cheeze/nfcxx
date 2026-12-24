@@ -84,8 +84,8 @@ Dir.mktmpdir do |dir|
     env = {"NFCXX_CACHE" => dir, "NFCXX_CACHE_LOG" => log, "MRUSTC_MONOMIR_VECTORIZE" => vectorize}
     File.write(log, "")
     actual = translate.call(text, env, "-r./scripts/monomir-function-cache.rb")
-    hits = File.read(log).match(/mrustc-lowered hits=(\d+)/) or abort "missing translation statistics"
-    abort "unexpected translation reuse" unless hits[1].to_i.positive? == reuse
+    hits = File.read(log).match(/mrustc-lowered hits=(\d+) misses=(\d+)/) or abort "missing translation statistics"
+    abort "unexpected translation reuse" unless hits[1].to_i.positive? == reuse && hits[2].to_i.positive?
     abort "cached translation differs" unless translate.call(text, env) == actual
     actual
   end
@@ -93,9 +93,9 @@ Dir.mktmpdir do |dir|
   changed = speed.sub("<< +13 i32", "<< +12 i32")
   abort "unchanged shift" if cached.call(changed, "1", true) == original
   cached.call(speed, "0", false)
-  # mrustc may repeat a layout later in the dump. Change every copy.
+  # mrustc may repeat a layout later in the dump. Change every copy. The functions that cannot reach the type are kept.
   layout = speed[/^type [^\n]+ \{\n\tSIZE 8, ALIGN 8;/] or abort "missing layout"
-  cached.call(speed.gsub(layout, layout.sub("SIZE 8", "SIZE 16")), "1", false)
+  cached.call(speed.gsub(layout, layout.sub("SIZE 8", "SIZE 16")), "1", true)
 
   packet = fn.call(translate.call(compile.call("word_clear")), "packet")
   abort "word-sized enum tag used zero-fill" if packet.include?("(zero-fill 8 ")

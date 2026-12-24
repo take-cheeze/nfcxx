@@ -235,6 +235,42 @@ fn main() { let k = black_box(9u32); let mut f = |x: u32| $closure | (k & 0); pr
 EOF
   asm_check
 done
+# What an edit adds or changes is in the keys of the functions that can reach it alone (MonomirScope): the others, `kept` and
+# its loop among them, are restored; and a function whose own text is the same is lowered again where a type, a callee's
+# signature or a static's type that it uses is another.
+scope_source() {   # FIELD EXTRA-ITEMS EXTRA-STATEMENTS STATIC-TYPE CALLEE-TYPE
+  cat >main.rs <<EOF
+use std::hint::black_box;
+struct Pair { $1, b: u16 }
+static TABLE: [$4; 4] = [1, 2, 3, 4];
+#[inline(never)] fn kept(n: u32) -> u32 { if n < 2 { n } else { kept(n - 1).wrapping_mul(3) ^ kept(n - 2) } }
+#[inline(never)] fn sum(p: &Pair, n: u32) -> u32 { if n == 0 { p.a as u32 + p.b as u32 } else { sum(p, n - 1) + 1 } }
+#[inline(never)] fn look(i: usize) -> u64 { if i > 3 { look(i - 4) } else { TABLE[i] as u64 } }
+#[inline(never)] fn callee(x: $5) -> $5 { if x > 100 { callee(x - 100) } else { x + 1 } }
+#[inline(never)] fn caller(n: u32) -> u64 { if n > 50 { caller(n - 50) } else { callee(n as _) as u64 } }
+$2
+fn main() {
+  let p = Pair { a: black_box(7), b: 9 };
+  println!("{} {} {} {}", kept(black_box(9)), sum(&p, 3), look(black_box(6)), caller(black_box(77)));
+  $3
+}
+EOF
+}
+scope_edit() {   # LEAST-HITS, then scope_source's
+  least=$1; shift
+  scope_source "$@"
+  asm_check
+  [ "$(asm_hits)" -ge "$least" ] || { echo "only $(asm_hits) restored: $*"; cat cache.log; exit 1; }
+}
+scope_edit 0 'a: u32' '' '' u32 u32
+scope_edit 5 'a: u32' '#[inline(never)] fn more(n: u32) -> u32 { if n > 9 { more(n / 2) } else { n } }' 'println!("{}", more(black_box(70)));' u32 u32
+scope_edit 5 'a: u32' 'struct New { x: u8, y: u64 } #[inline(never)] fn new(n: u64) -> New { if n > 9 { new(n / 2) } else { New { x: 1, y: n } } }' \
+  'let n = new(black_box(70)); println!("{} {}", n.x, n.y);' u32 u32
+scope_edit 5 'a: u32' '' 'let mut v: Vec<[u8; 5]> = Vec::new(); v.push(black_box([1; 5])); println!("{}", v.len());' u32 u32
+scope_edit 4 'a: u64' '' '' u32 u32
+scope_edit 4 'a: u32' '' '' u8 u32
+scope_edit 4 'a: u32' '' '' u32 u8
+scope_edit 4 'a: u32' '' '' u32 u64
 # off: nothing is restored or stored
 asm_source 4 6 LIT 9
 NFCXX_NO_ASM_CACHE=1 asm_check
