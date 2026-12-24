@@ -18,7 +18,7 @@ cases = {
   'initialize_hook' => ['class E < StandardError; def initialize(x); end; end; raise E, "x"', 'E (E)'],
   'inherited_hook' => ['class E < StandardError; def initialize(x); end; end; class F < E; end; raise F, "x"', 'F (F)'],
   'exception_hook' => ['class E < StandardError; def self.exception(x); nil; end; end; raise E, "x"', '(NotImplementedError)'],
-  'format_hook' => ['class E < StandardError; def to_s; "custom"; end; end; raise E', '(NotImplementedError)'],
+  'format_hook' => ['class E < StandardError; def to_s; "custom"; end; end; raise E', 'custom (E)'],
   'object' => ['raise StandardError.new("constructed")', 'constructed (StandardError)'],
   'nonstring' => ['raise StandardError, 123', '123 (StandardError)']
 }
