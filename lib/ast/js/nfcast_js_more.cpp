@@ -146,9 +146,9 @@ FN(reflect_set) {
   if (have == 2 || (have == 1 && !(fl & P_WRITABLE))) return NRes::ret(Value::boolean(false));
   if (r->is_proxy) {  // the receiver's own defineProperty trap decides
     Object* d = I.new_object();
-    I.add_prop(d, I.a_value, a[2], P_ALL);
+    I.add_prop(d, I.a_value, a[2], P_DATA);
     if (!have) {
-      for (Str* name : {I.a_writable, I.a_enumerable, I.a_configurable}) I.add_prop(d, name, Value::boolean(true), P_ALL);
+      for (Str* name : {I.a_writable, I.a_enumerable, I.a_configurable}) I.add_prop(d, name, Value::boolean(true), P_DATA);
     }
     Value extra[2] = {I.key_value(k), ov(d)}, ok;
     TRY(I.px_call(r, "pxDefine", extra, 2, ok));
@@ -164,7 +164,7 @@ FN(reflect_set) {
     return NRes::ret(Value::boolean(ok));
   }
   if (!have && !r->extensible) return NRes::ret(Value::boolean(false));
-  TRY(I.define_own(r, k, a[2], have ? fl : static_cast<std::uint8_t>(P_ALL)));
+  TRY(I.define_own(r, k, a[2], have ? fl : static_cast<std::uint8_t>(P_DATA)));
   return NRes::ret(Value::boolean(true));
 }
 
