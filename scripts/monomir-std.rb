@@ -1,3 +1,16 @@
+# Integer#bit_length, which mrbbc's runtime has for small integers only (the translator's and its passes').
+def int_bit_length(n)
+  return 0 if n == 0
+  return n.bit_length if n > 0 && n <= 0x3fffffff
+  k = 0
+  v = n < 0 ? -n - 1 : n
+  while v > 0
+    v >>= 1
+    k += 1
+  end
+  k
+end
+
 # Summaries of the standard library functions that small Rust programs call, for
 # scripts/monomir-to-pathb.rb --borrow (docs/notes/mrustc-borrowck.md, "Standard library calls").
 #

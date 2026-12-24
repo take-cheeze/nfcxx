@@ -611,7 +611,18 @@ off, and then twice in each of two passes over all of them with one cache file, 
 of the program before it and then its own; the 44 fixtures' dumps are byte for byte the same (6,515 cached instances
 used), and `tests/mrustc/run-snapshot.sh` compares the snapshot compiler, cache on, with the plain one. The callee-first
 order itself changes the MIR (241,002 bytes to 240,986 for `speed.rs`); the 42 programs of `run-monomir.sh` pass and
-the benchmark's kernels take what they took (10.7, 0.83 and 9.7 ms).
+the kernels of `speed.rs` take what they took (10.7, 0.83 and 9.7 ms). `bench/hash.rs` did not, which was found later:
+
+A function that is small enough to inline can stop being so once what it calls has been inlined into it, and callee
+first that always happens before a caller looks at it. `HashMap::entry` is a call and a match, but by then held the
+lookup too (72 statements in 26 blocks), so it stayed a call and `bench/hash.rs` ran 364.7 million instructions where
+mrustc's order gives 223.3. Such a function now has a second form for its callers (`outline` in `mir/optimise.cpp`): as
+it was written, or with only light callees inlined into it (leaves of up to 24 statements), when that form is small and
+the final one is not. The callers then inline what it calls themselves, as they do in mrustc's order. With it
+`bench/hash.rs` runs 223.3 million again, the other four benchmarks the counts they had, and the dumps of the 49 fixtures
+and benchmarks add up to 9.349 MB against 9.347 in mrustc's order. The instance cache holds one form of a function, so
+one with two is made at each build: one function of 73 to 213 in three programs, and no difference in the frontend's time
+that shows. `check-loops.rb` had the check for it, but nothing ran it.
 
 The frontend's CPU time for `speed.rs -O`, 25 runs each, twice: mrustc's loop 78 to 93 ms, callee first 78 to 79 ms,
 callee first with the instances cached 59 to 66 ms. A session edit of a leaf function, ten edits each, alternated: 217
@@ -782,3 +793,15 @@ Tried on the SSA step, and not kept:
   instructions where it took 573.
 - The runtime of the helpers at `-O3`, with `-march=native` and with a profile of the translator's run: 90 to 104 ms of CPU
   for a part in each, and 96 to 102 as it is. The profile of the helper is flat (the first function, malloc's, has 3%).
+
+## In CI
+
+The `mrustc` job of `.github/workflows/ci.yml` runs `tests/mrustc/run-all.sh`: every suite of the route, four at a time,
+with the output of one that fails (25 suites, under three minutes on four cores). It is an error there when the snapshot
+compiler, the session or a compiled helper is missing, where a suite alone would check less. The job runs when a path of
+the `mrustc` filter changes and the `build-and-test` gate requires it then; `tests/ci/scope_check.rb` checks that the
+filter covers the scripts that the route names and that `run-all.sh` runs every suite of the directory.
+
+The pinned compiler and its library take about ten minutes and 6.7 GB to build. `scripts/ci/trim-mrustc.sh` keeps what
+the route uses of them, 66 MB without the debug information, and the job caches that by the pinned tree's inputs; the
+session and snapshot compilers are linked from it at each run (9 s).

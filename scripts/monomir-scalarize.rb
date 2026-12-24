@@ -1,3 +1,5 @@
+require_relative "monomir-std"   # (int_bit_length)
+
 # Local optimizations of monomorphised MIR before Path B SSA.
 # Borrow checking always sees the unmodified program.
 module MonomirScalarize

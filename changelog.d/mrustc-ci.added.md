@@ -1,0 +1,1 @@
+CI runs the Rust route's suites (the `mrustc` job, `tests/mrustc/run-all.sh`) when a path of the route changes. Four of its checks had come to fail unseen: three for a helper that `scripts/monomir-scalarize.rb` did not load, and one for the inlining above.

@@ -1,5 +1,6 @@
 # Reuse Path B function text only after whole-module MIR rewrites. Never
 # deserialize objects from disk. The cache contains checksummed IR text.
+require "digest"
 require "fileutils"
 require "tempfile"
 
