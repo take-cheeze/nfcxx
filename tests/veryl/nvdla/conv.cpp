@@ -130,6 +130,6 @@ extern "C" void conv(const int8_t feature[], const int8_t weight[], const int16_
         y = end_y ? oh : end_x ? y - 1 : y;
         first = end_a;
         done = done || (end_y && rest <= 0);
-        k = end_y ? next_k : k;
+        k = end_y && rest > 0 ? next_k : k; // after the last it stays, as operand is still read there
     }
 }
