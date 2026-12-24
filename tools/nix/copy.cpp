@@ -9,12 +9,14 @@
 #include <zstd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <mutex>
 
 #include "build.hpp"
 #include "helper.hpp"
+#include "side.hpp"
 #include "storecmd.hpp"
 
 namespace {
@@ -208,7 +210,8 @@ struct CacheWriter {
           "' is for the store directory '" + trim(l.substr(9)) + "'");
   }
   void place(const Str &name, const Str &text, const Str &type) {   // whole or not at all
-    Str t = (dir.empty() ? tmp.path + "/" + baseName(name) : dir + "/" + name) + ".tmp-" + std::to_string(getpid());
+    static std::atomic<int> n{0};
+    Str t = (dir.empty() ? tmp.path + "/" + baseName(name) : dir + "/" + name) + ".tmp-" + std::to_string(getpid()) + "-" + std::to_string(n++);
     writeFile(t, text);
     if (dir.empty()) webPut(web, name, t, type), unlink(t.c_str());
     else if (rename(t.c_str(), (dir + "/" + name).c_str()) < 0) sysErr("creating '" + dir + "/" + name + "'");
@@ -219,6 +222,21 @@ struct CacheWriter {
     for (auto &k : keys)
       if (Str s = k.sign(x.fingerprint()); std::find(x.sigs.begin(), x.sigs.end(), s) == x.sigs.end()) x.sigs.push_back(s);
     place("realisations/" + x.id + "!" + x.out + ".doi", x.json().dump(), "application/json");
+  }
+  std::optional<Str> read(const Str &name) {
+    if (dir.empty()) return webGet(web, name);
+    return exists(dir + "/" + name) ? std::optional<Str>(readFile(dir + "/" + name)) : std::nullopt;
+  }
+  void addSigs(const Str &p, const Strs &sigs) {
+    auto t = read(infoFile(p));
+    if (!t) throw Error("path '" + p + "' is not in '" + web.name + "'");
+    if (!t->empty() && t->back() != '\n') *t += '\n';
+    for (auto &s : sigs) *t += "Sig: " + s + "\n";
+    placeInfo(p, *t);
+  }
+  void placeLog(const Str &drv, const Str &text) {
+    if (!dir.empty()) mkdirs(dir + "/log");
+    place("log/" + baseName(drv), text, "text/plain; charset=utf-8");
   }
   void placeInfo(const Str &p, const Str &text) { place(infoFile(p), text, "text/x-nix-narinfo"); }
   StrSet have(const StrSet &paths) {
@@ -297,7 +315,9 @@ void copyToCache(const Str &uri, const StrSet &paths) {
   });
   for (auto &r : topRealisations) to.placeRealisation(r);   // of what the command names, as stock Nix has it
 }
-StrSet allOfCache(const Str &dir) {
+}  // namespace
+StrSet allOfCache(const Str &uri) {
+  const Str dir = cacheDir(webCache(uri).base);
   StrSet r;
   for (auto &n : listDir(dir))
     if (endsWith(n, ".narinfo"))
@@ -307,27 +327,19 @@ StrSet allOfCache(const Str &dir) {
 }
 
 // --- the two ends of a copy, for all but this store and a cache ---
-struct Side {
-  Str name;
-  virtual ~Side() = default;
-  virtual std::map<Str, PathInfo> infos(const StrSet &top, bool closure, bool all) = 0;   // of those that are there
-  virtual StrSet have(const StrSet &paths) = 0;
-  virtual void get(const PathInfo &i, const std::function<void(const Source &)> &use) = 0;
-  virtual void put(const PathInfo &i, const Give &give) = 0;
-  virtual void realisation(const Realisation &r) {
-    warnMsg("'" + name + "' does not get to know that '" + r.path + "' is output '" + r.out + "' of a content-addressed derivation");
-  }
-  // the archive in one go, for put()
-  virtual void give(const PathInfo &i, const Sink &to) {
-    get(i, [&](const Source &s) {
-      char b[65536];
-      for (uint64_t left = i.narSize; left;) {
-        size_t k = (size_t)std::min<uint64_t>(left, sizeof b);
-        s(b, k), to(b, k), left -= k;
-      }
-    });
-  }
-};
+void Side::realisation(const Realisation &r) {
+  warnMsg("'" + name + "' does not get to know that '" + r.path + "' is output '" + r.out + "' of a content-addressed derivation");
+}
+void Side::give(const PathInfo &i, const Sink &to) {
+  get(i, [&](const Source &s) {
+    char b[65536];
+    for (uint64_t left = i.narSize; left;) {
+      size_t k = (size_t)std::min<uint64_t>(left, sizeof b);
+      s(b, k), to(b, k), left -= k;
+    }
+  });
+}
+namespace {
 struct ThisStore : Side {
   ThisStore() { name = storeRoot; }
   std::map<Str, PathInfo> infos(const StrSet &top, bool closure, bool all) override {
@@ -344,7 +356,13 @@ struct ThisStore : Side {
   }
   void get(const PathInfo &, const std::function<void(const Source &)> &) override { throw Error("a store is not copied to itself"); }
   void give(const PathInfo &i, const Sink &to) override { narDump(i.path, to); }
-  void put(const PathInfo &, const Give &) override { throw Error("a store is not copied to itself"); }
+  void put(const PathInfo &i, const Give &) override { throw Error("a store is not copied to itself: '" + i.path + "'"); }
+  std::optional<Str> log(const Str &drv) override {
+    Str l = buildLog(drv);
+    return l.empty() ? std::nullopt : std::optional<Str>(l);
+  }
+  void putLog(const Str &drv, const Str &text) override { keepLog(drv, text); }
+  void addSigs(const PathInfo &i, const Strs &sigs) override { store.addSigs(i.path, sigs); }
 };
 struct OtherDir : Side {
   Peer peer;
@@ -383,6 +401,21 @@ struct OtherDir : Side {
     q["op"] = "realisation", q["info"] = r.json();
     peer.say(q), peer.answer();
   }
+  std::optional<Str> log(const Str &drv) override {
+    Json q = Json::object();
+    q["op"] = "log", q["path"] = drv;
+    peer.say(q);
+    uint64_t n = (uint64_t)peer.answer().get("size")->i;
+    if (!n) return {};
+    Str s(n, '\0');
+    peer.in.read(s.data(), n);
+    return s;
+  }
+  void putLog(const Str &drv, const Str &text) override {
+    Json q = Json::object();
+    q["op"] = "put-log", q["path"] = drv, q["size"] = Json((uint64_t)text.size());
+    peer.say(q), writeAll(peer.to, text.data(), text.size()), peer.answer();
+  }
 };
 struct OtherMachine : Side {
   std::unique_ptr<RemoteStore> r;
@@ -391,6 +424,10 @@ struct OtherMachine : Side {
   StrSet have(const StrSet &paths) override { return r->have(paths, S.substituteThere); }
   void get(const PathInfo &i, const std::function<void(const Source &)> &use) override { r->get(i, use); }
   void put(const PathInfo &i, const Give &give) override { r->put(i, give); }
+  void putLog(const Str &drv, const Str &text) override { r->putLog(drv, text); }
+  void addSigs(const PathInfo &i, const Strs &sigs) override { r->addSigs(i.path, sigs); }
+  void build(const Strs &want) override { r->buildAll(want); }
+  Json about() override { return r->about(); }
 };
 struct Cache : Side {   // as the one end when the other is not this store
   Str uri;
@@ -404,7 +441,15 @@ struct Cache : Side {   // as the one end when the other is not this store
   StrSet have(const StrSet &paths) override { return w->have(paths); }
   void get(const PathInfo &i, const std::function<void(const Source &)> &use) override { cacheArchive(i.path, use); }
   void put(const PathInfo &i, const Give &give) override { w->placeInfo(i.path, w->archive(i, give)); }
+  std::optional<Str> log(const Str &drv) override { return webGet(webCache(uri, &rest), "log/" + baseName(drv)); }
+  void putLog(const Str &drv, const Str &text) override { writer().placeLog(drv, text); }
+  void addSigs(const PathInfo &i, const Strs &sigs) override { writer().addSigs(i.path, sigs); }
+  CacheWriter &writer() {
+    if (!w) w = std::make_unique<CacheWriter>(uri);
+    return *w;
+  }
 };
+}  // namespace
 
 bool isCache(const Str &uri) {
   for (auto *x : {"file://", "https://", "http://", "s3://"})
@@ -412,15 +457,13 @@ bool isCache(const Str &uri) {
   return false;
 }
 // the directory of a local store
-Str localStore(const Str &uri) {
+static Str localStore(const Str &uri) {
   UriParts u = parseStoreUri(uri);
-  if (u.base == "daemon" || u.base == "auto" || startsWith(u.base, "unix://")) throw Error("the store '" + uri +
-      "' is not supported: nfcxx nix is no client of the daemon");
   if (u.base != "local" && u.base != "local://" && u.base.find("://") != Str::npos) throw Error("the store '" + u.base +
-      "' is not supported: only directories, 'local?root=DIR', other machines (ssh://, ssh-ng://) "
+      "' is not supported: only directories, 'local?root=DIR', other machines (ssh://, ssh-ng://), 'daemon' "
       "and binary caches (file://, https://, http://, s3://)");
   Str dir = storeDirArg(uri);
-  if (dir == "/" || dir == "/nix" || startsWith(dir, "/nix/")) throw Error("the host's own store is not supported in 'nix copy'");
+  if (dir == "/" || dir == "/nix" || startsWith(dir, "/nix/")) throw Error("the host's own store is 'daemon' in 'nix copy'");
   return dir;
 }
 std::unique_ptr<Side> sideOf(const Str &uri, bool write) {
@@ -431,7 +474,6 @@ std::unique_ptr<Side> sideOf(const Str &uri, bool write) {
   if (!write && !exists(dir + "/nix/var/nix/db/db.sqlite")) throw Error("there is no Nix store in '" + dir + "'");
   return std::make_unique<OtherDir>(dir);
 }
-}  // namespace
 
 int copyPeer() {
   Input in{0, {}};
@@ -471,6 +513,15 @@ int copyPeer() {
             "') because neither it nor its path has a signature by a trusted key");
         store.addRealisation(r);
         say(a);
+      } else if (op == "log") {
+        Str l = buildLog(q->str("path"));
+        a["size"] = Json((uint64_t)l.size());
+        say(a), writeAll(1, l.data(), l.size());
+      } else if (op == "put-log") {
+        Str l((size_t)q->get("size")->i, '\0');
+        in.read(l.data(), l.size());
+        keepLog(q->str("path"), l);
+        say(a);
       } else throw Error("unknown request");
     } catch (Error &e) {
       Json a = Json::object();
@@ -480,7 +531,31 @@ int copyPeer() {
   return 0;
 }
 
+void copyBetween(Side &from, Side &to, std::map<Str, PathInfo> &infos, const Str &where) {
+  StrSet want, seen;
+  for (auto &[p, i] : infos) want.insert(p);
+  const StrSet have = to.have(want);
+  Strs order;
+  std::function<void(const Str &)> visit = [&](const Str &p) {
+    auto i = infos.find(p);
+    if (i == infos.end() || !seen.insert(p).second) return;
+    for (auto &r : i->second.refs) visit(r);
+    if (!have.count(p)) order.push_back(p);
+  };
+  for (auto &[p, i] : infos) visit(p);
+  const bool here = dynamic_cast<ThisStore *>(&to);
+  logMsg("copying " + std::to_string(order.size()) + " paths " + where + "...");
+  for (auto &p : order) {
+    if (verbosity) logMsg("copying path '" + p + "' " + where + "...");
+    const PathInfo &i = infos[p];
+    if (here) mayAdd(i), from.get(i, [&](const Source &s) { receivePath(i, s); });
+    else to.put(i, [&](const Sink &s) { from.give(i, s); });
+  }
+}
+
 int cmdCopy(const Strs &pos) {
+  // --store is the end that is not named, as in stock Nix
+  if (!elsewhere.empty()) (S.from.empty() ? S.from : S.to.empty() ? S.to : throw Error("'nix copy' takes '--from' and '--to', or one of them and '--store'")) = elsewhere;
   if (S.from.empty() && S.to.empty()) throw Error("you must pass '--from' or '--to'");
   if (S.noCheckSigs) conf.requireSigs = false;
   if (S.substituteThere && !isRemoteUri(S.to)) throw Error("'--substitute-on-destination' is for copies to ssh:// and ssh-ng:// stores");
@@ -499,7 +574,7 @@ int cmdCopy(const Strs &pos) {
   if (!S.to.empty() && !(S.from.empty() && isCache(S.to))) to = sideOf(S.to, true);
   StrSet top;
   if (!S.all) top = installablePaths(pos, S.from.empty(), S.derivation, !S.fromStdin);
-  else if (isCache(S.from)) top = allOfCache(cacheDir(webCache(S.from).base));
+  else if (isCache(S.from)) top = allOfCache(S.from);
   auto links = [&] {
     size_t n = 0;
     if (!S.outLink.empty())
@@ -520,30 +595,14 @@ int cmdCopy(const Strs &pos) {
   if (isCache(S.from) && !here) conf.requireSigs = false;   // the receiving store decides, and was told to
   auto from = sideOf(S.from, false);
   auto infos = from->infos(top, !S.noRecursive, S.all && !isCache(S.from));
-  StrSet missing, want;
+  StrSet missing;
   for (auto &p : top)
     if (!infos.count(p)) missing.insert(p);
   if (!missing.empty())
     for (auto have = to->have(missing); auto &p : missing)
       if (!have.count(p)) throw Error("path '" + p + "' is not valid in '" + from->name + "'");
-  for (auto &[p, i] : infos) want.insert(p);
-  StrSet have = to->have(want), seen;
-  Strs order;
-  std::function<void(const Str &)> visit = [&](const Str &p) {
-    auto i = infos.find(p);
-    if (i == infos.end() || !seen.insert(p).second) return;
-    for (auto &r : i->second.refs) visit(r);
-    if (!have.count(p)) order.push_back(p);
-  };
-  for (auto &[p, i] : infos) visit(p);
-  const Str where = here ? "from '" + from->name + "'" : S.from.empty() ? "to '" + to->name + "'" : "from '" + from->name + "' to '" + to->name + "'";
-  logMsg("copying " + std::to_string(order.size()) + " paths " + where + "...");
-  for (auto &p : order) {
-    if (verbosity) logMsg("copying path '" + p + "' " + where + "...");
-    const PathInfo &i = infos[p];
-    if (here) mayAdd(i), from->get(i, [&](const Source &s) { receivePath(i, s); });
-    else to->put(i, [&](const Sink &s) { from->give(i, s); });
-  }
+  copyBetween(*from, *to, infos, here ? "from '" + from->name + "'" : S.from.empty() ? "to '" + to->name + "'"
+      : "from '" + from->name + "' to '" + to->name + "'");
   if (S.from.empty())
     for (auto &r : topRealisations) to->realisation(r);
   if (S.all)

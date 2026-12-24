@@ -50,7 +50,7 @@ class NixDevelop
     bash = @args["hostBash"].empty? ? @bash : @args["hostBash"]
     bash = @old["shell"] if @old && !@old["shell"].empty?
     start = @old && @old["pure"] ? "" : "[ -n \"$PS1\" ] && [ -e ~/.bashrc ] && source ~/.bashrc\n"
-    out.write(start + remove + script + "SHELL=#{NixUtil.shell_quote(bash)}\n" + (@old ? prompt : ""))
+    out.write(start + remove + script + "SHELL=#{NixUtil.shell_quote(bash)}\n" + (@old ? prompt : settings_prompt))
     out.close
     { "command" => [bash, "--rcfile", file], "env" => { "SHELL" => bash } }
   end
@@ -77,6 +77,15 @@ class NixDevelop
   end
 
   # nix-shell's, and its --command: that ends the shell unless it returns
+  # bash-prompt, bash-prompt-prefix and bash-prompt-suffix, also of the flake itself
+  def settings_prompt
+    set = "[ -n \"$PS1\" ] && "
+    text = @args["prompt"].nil? ? "" : set + "PS1=#{NixUtil.shell_quote(@args["prompt"])}\n"
+    text += set + "PS1=#{NixUtil.shell_quote(@args["promptPrefix"])}\"$PS1\"\n" unless @args["promptPrefix"].empty?
+    text += set + "PS1+=#{NixUtil.shell_quote(@args["promptSuffix"])}\n" unless @args["promptSuffix"].empty?
+    text
+  end
+
   def prompt
     text = "[ -n \"${NIX_SHELL_PRESERVE_PROMPT-}\" ] || PS1='\\n\\[\\e[1;32m\\][nix-shell:\\w]\\$\\[\\e[0m\\] '\n"
     @old["command"] ? text + @old["command"] + "\nexit\n" : text

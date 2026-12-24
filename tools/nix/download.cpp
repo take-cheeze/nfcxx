@@ -11,7 +11,7 @@
 #include "helper.hpp"
 
 Strs curlBase() {
-  Strs c{"curl", "--silent", "--show-error", "--fail", "--location", "--retry", "4", "--retry-connrefused", "--connect-timeout", "20", "--speed-limit", "1",
+  Strs c{"curl", "--silent", "--show-error", "--fail", "--location", "--retry", std::to_string(conf.attempts - 1), "--retry-connrefused", "--connect-timeout", std::to_string(conf.connectTimeout), "--speed-limit", "1",
          "--speed-time", "120", "--proto", "=https,http,ftp,file", "--user-agent", "nfcxx-nix"};
   for (auto &x : curlLogin()) c.push_back(x);
   return c;

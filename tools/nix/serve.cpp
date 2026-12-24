@@ -39,8 +39,8 @@ int serveStore(bool write) {
     uint64_t silence = w.num(), time = w.num(), log = w.num(), repeats = minor >= 3 ? w.num() : 0;
     if (minor >= 3) w.num();
     conf.keepFailed = minor >= 7 && w.num();
-    if (silence || time || log || repeats)
-      warnMsg("limits of a build's time, silence and log, and repeated builds, are not supported by the machine's nfcxx nix");
+    conf.maxSilent = silence, conf.timeout = time, conf.maxLog = log;
+    if (repeats) warnMsg("repeated builds are not supported by the machine's nfcxx nix");
   };
   if (w.num() != serveMagic1) throw Error("this is not a client of 'nix-store --serve'");
   w.put(serveMagic2).put(serveVersion).flush();

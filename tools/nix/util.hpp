@@ -163,10 +163,18 @@ struct Config {
   bool useRegistries = true;
   Str builders = "@/etc/nix/machines";
   bool buildersUseSubstitutes = false;
+  uint64_t timeout = 0, maxSilent = 0, maxLog = 0;   // of a build: seconds, seconds and bytes; 0: no limit
+  int logLines = 25, tarballTtl = 3600, connectTimeout = 15, attempts = 5;
+  bool keepOutputs = false, keepDerivations = true;   // for the garbage collector
+  Strs secretKeys;                                    // files: what is built here is signed with them
+  Str postBuildHook, commitSummary;
+  std::optional<Str> bashPrompt;
+  Str bashPromptPrefix, bashPromptSuffix;
   StrSet features;   // experimental-features: only some change anything here, as flakes are always on
   bool feature(const Str &name) const { return features.count(name) != 0; }
   void set(Str key, const Str &val);
   void load();
+  std::vector<std::pair<Str, Json>> show() const;   // all settings that this program knows, in order; secrets are left out
 };
 extern Config conf;
 void needFeature(const Str &name, const Str &why = "");   // throws when it is not enabled

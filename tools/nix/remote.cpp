@@ -1,6 +1,7 @@
 // The client's side of ssh:// (Nix's "serve" protocol, to "nix-store --serve --write") and ssh-ng:// (its worker protocol, to
 // "nix-daemon --stdio"), both through the user's own ssh. What the other side sends is checked: sizes, names of paths, and hashes and
 // signatures where a path is added to this store.
+#include "helper.hpp"
 #include "remote.hpp"
 
 #include <fcntl.h>
@@ -181,6 +182,13 @@ struct Ssh {
   std::unique_ptr<HostPipe> p;
   std::thread logger;
   int status = -1;
+  // the daemon of the host's own Nix, or of a socket: from outside of the namespace, where /nix is the host's
+  Ssh(const UriParts &u, const std::function<void(const Str &)> &log) : name(u.base) {
+    for (auto &[k, v] : u.params) throw Error("parameter '" + k + "' of '" + name + "' is not supported");
+    Str socket = u.base == "daemon" ? getEnv("NIX_DAEMON_SOCKET_PATH", "/nix/var/nix/daemon-socket/socket") : u.base.substr(7);
+    if (socket.empty() || socket[0] != '/') throw Error("the store '" + name + "' needs an absolute path");
+    start({toolPath, "__relay", socket}, log);
+  }
   Ssh(const UriParts &u, const Str &program, const Strs &args, const std::function<void(const Str &)> &log) : name(u.base) {
     SshTarget t(u.base);
     Str prog = program, there;
@@ -214,6 +222,9 @@ struct Ssh {
     for (auto &x : command) x = remoteWord(x);
     c.insert(c.end(), {"--", t.text(), joinStr(" ", command)});
     if (conf.offline) throw Error("cannot connect to '" + name + "' with --offline");
+    start(c, log);
+  }
+  void start(const Strs &c, const std::function<void(const Str &)> &log) {
     int in[2], err[2] = {-1, 2};
     if (pipe2(in, O_CLOEXEC) < 0 || (log && pipe2(err, O_CLOEXEC) < 0)) sysErr("creating a pipe");
     p = std::make_unique<HostPipe>(c, in[0], err[1]);
@@ -262,14 +273,15 @@ struct Connection : RemoteStore {
   bool up = false, broken = false;
   Connection(const UriParts &u, const Str &program, const Strs &args, const std::function<void(const Str &)> &log) {
     name = u.base;
-    ssh = std::make_unique<Ssh>(u, program, args, log);
+    const bool local = !startsWith(u.base, "ssh");
+    ssh = local ? std::make_unique<Ssh>(u, log) : std::make_unique<Ssh>(u, program, args, log);
     w.in = ssh->p->fd, w.out = ssh->to;
     auto p = u.params.find("remote-program");
-    w.ended = [this, prog = p == u.params.end() ? program : p->second] {
+    w.ended = [this, local, prog = p == u.params.end() ? program : p->second] {
       broken = true;
       int s = ssh->finish();
       Str end = s ? " (exit code " + std::to_string(s) + ")" : "";
-      if (!up) return "cannot connect to '" + name + "'" + (s == 255 ? " by ssh" : ": '" + prog + "' did not answer there") + end;
+      if (!up) return "cannot connect to '" + name + "'" + (local ? "" : s == 255 ? " by ssh" : ": '" + prog + "' did not answer there") + end;
       return "the connection to '" + name + "' ended early" + end;
     };
   }
@@ -309,6 +321,10 @@ struct Serve : Connection {
     if (v >> 8 != 2 || (v & 255) < 5) throw Error("'" + name + "' has an unsupported version of 'nix-store --serve'");
     minor = std::min(v, serveVersion) & 255;
     up = true;
+  }
+  void limits() {   // then: rebuilds, and whether they must agree; keep a failed build's directory
+    w.put(conf.maxSilent).put(conf.timeout).put(conf.maxLog).put((uint64_t)0).put((uint64_t)0);
+    if (minor >= 7) w.put((uint64_t)conf.keepFailed);
   }
   StrSet have(const StrSet &paths, bool substitute) override {
     usable();
@@ -352,9 +368,7 @@ struct Serve : Connection {
     usable();
     w.put((uint64_t)8).put(drv);
     putDerivation(w, d);
-    // no limits: silence, time, the log's size; rebuilds, and whether they must agree; keep a failed build's directory
-    w.put((uint64_t)0).put((uint64_t)0).put((uint64_t)0).put((uint64_t)0).put((uint64_t)0);
-    if (minor >= 7) w.put((uint64_t)conf.keepFailed);
+    limits();
     w.flush();
     BuildReply r;
     r.status = w.num(), r.error = why(w.str());
@@ -363,12 +377,21 @@ struct Serve : Connection {
       for (uint64_t n = w.num(); n; n--) w.str(), w.str();
     return r;
   }
+  void buildAll(const Strs &want) override {
+    usable();
+    w.put((uint64_t)6).putAll(want);
+    limits();
+    w.flush();
+    if (w.num()) throw Error("'" + name + "' says: " + why(w.str()));
+  }
 };
 
-// --- "nix-daemon --stdio" ---
+// --- "nix-daemon --stdio", or a daemon's socket ---
 struct Worker : Connection {
-  static const uint64_t version = 0x122;   // 1.34: before feature sets, and what every Nix since 2.8 speaks
+  static const uint64_t version = 0x123;   // 1.35: before feature sets, and what every Nix since 2.13 speaks
   uint64_t minor = 0;
+  Json said;
+  Json about() override { return said; }
   std::function<void(const Str &)> log;
   Worker(const UriParts &u, const std::function<void(const Str &)> &l) : Connection(u, "nix-daemon", {"--stdio"}, l), log(l) {
     w.put((uint64_t)0x6e697863).flush();
@@ -377,9 +400,21 @@ struct Worker : Connection {
     if (v >> 8 != 1 || (v & 255) < 32) throw Error("the Nix of '" + name + "' is too old for ssh-ng:// here: use ssh://");
     minor = std::min(v, version) & 255;
     w.put(version).put((uint64_t)0).put((uint64_t)0).flush();
-    if (minor >= 33) w.str();
+    Str nix = minor >= 33 ? w.str() : "";
+    uint64_t trusted = minor >= 35 ? w.num() : 0;
+    said = Json::object();
+    if (!nix.empty()) said["version"] = why(nix);
+    if (trusted) said["trusted"] = Json(trusted == 1);
     answer();
     up = true;
+    if (!conf.maxSilent && !conf.timeout && !conf.maxLog) return;
+    // options: keep-failed, keep-going, fallback, verbosity, jobs, silence, (hook), verbose builds, (2 unused), cores, substitute; others by name
+    w.put((uint64_t)19);
+    for (uint64_t x : {(uint64_t)conf.keepFailed, (uint64_t)conf.keepGoing, (uint64_t)conf.fallback, (uint64_t)3, (uint64_t)conf.maxJobs, conf.maxSilent,
+                       (uint64_t)1, (uint64_t)0, (uint64_t)0, (uint64_t)0, (uint64_t)conf.cores, (uint64_t)conf.substitute})
+      w.put(x);
+    w.put((uint64_t)2).put(Str("timeout")).put(std::to_string(conf.timeout)).put(Str("max-build-log-size")).put(std::to_string(conf.maxLog)).flush();
+    answer();
   }
   void fields() {
     for (uint64_t n = w.num(); n; n--)
@@ -487,12 +522,34 @@ struct Worker : Connection {
     for (uint64_t n = w.num(); n; n--) w.str(), w.str();
     return r;
   }
+  void buildAll(const Strs &want) override {
+    usable();
+    w.put((uint64_t)9).putAll(want).put((uint64_t)0).flush();
+    answer(), w.num();
+  }
+  void addSigs(const Str &path, const Strs &sigs) override {
+    usable();
+    w.put((uint64_t)37).put(path).putAll(sigs).flush();
+    answer(), w.num();
+  }
+  void putLog(const Str &drv, const Str &text) override {
+    usable();
+    w.put((uint64_t)45).put(baseName(drv));
+    for (size_t o = 0; o < text.size(); o += 32768) {   // in parts, each after its size
+      size_t n = std::min<size_t>(text.size() - o, 32768);
+      w.put((uint64_t)n).raw(text.data() + o, n);
+    }
+    w.put((uint64_t)0).flush();
+    answer(), w.num();
+  }
 };
 }  // namespace
 
-bool isRemoteUri(const Str &uri) { return startsWith(uri, "ssh://") || startsWith(uri, "ssh-ng://"); }
+bool isRemoteUri(const Str &uri) {
+  return startsWith(uri, "ssh://") || startsWith(uri, "ssh-ng://") || uri == "daemon" || startsWith(uri, "unix://");
+}
 std::unique_ptr<RemoteStore> connectRemote(const Str &uri, const std::function<void(const Str &)> &log) {
   UriParts u = parseStoreUri(uri);
-  if (startsWith(u.base, "ssh-ng://")) return std::make_unique<Worker>(u, log);
+  if (!startsWith(u.base, "ssh://")) return std::make_unique<Worker>(u, log);
   return std::make_unique<Serve>(u, log);
 }

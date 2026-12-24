@@ -11,7 +11,7 @@ struct StoreOpts {
   int sigsNeeded = 0;
   std::optional<uint64_t> max;
   Str name, mode, hashType, expectedHash, keyFile, keyName, from, to, outLink;
-  Strs exclude;
+  Strs exclude, substituters;   // of search; of copy-sigs
 };
 extern StoreOpts S;
 
@@ -36,6 +36,8 @@ void serveArgs(Strs &in);   // "nix-store --serve [--write]" as a subcommand of 
 int copyPeer();   // the other local store's side of a copy
 
 StrSet selectedPaths(const Strs &pos, bool build);   // with --all, --recursive and --derivation
+// "path-info" of PS; OTHER: what is known of these and their closures, when it is not this store that has them
+int showPathInfo(const StrSet &ps, const std::map<Str, PathInfo> *other = nullptr);
 std::pair<Str, Hash> prefetchFile(const Str &url);   // "store prefetch-file": the store path and the hash
 Strs inOrder(const StrSet &paths);                   // each after those that it refers to
 Str showSize(int64_t bytes);                         // "1.5 MiB"

@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <lzma.h>
 #include <net/if.h>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/ioctl.h>
@@ -24,6 +25,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -125,6 +127,7 @@ struct NarInfo {
   PathInfo info;
   Str cache, url, compression;
   uint64_t fileSize = 0;
+  Str fileHash;
 };
 std::unordered_map<Str, std::optional<NarInfo>> narInfos;
 bool onlyCopy = false, copyRefs = true;   // set by copyFromCache()
@@ -147,6 +150,7 @@ std::optional<NarInfo> parseNarInfo(const Str &text, const Str &path, const Str 
       if (k == "StorePath") n.info.path = v;
       else if (k == "URL") n.url = v;
       else if (k == "Compression") n.compression = v;
+      else if (k == "FileHash") n.fileHash = v;
       else if (k == "FileSize") n.fileSize = std::stoull(v);
       else if (k == "NarHash") n.info.hash = parseHash(v);
       else if (k == "NarSize") n.info.narSize = std::stoull(v);
@@ -213,7 +217,7 @@ void queryNarInfos(const StrSet &paths) {
     }
     RunOpts o;
     o.input = cfg;
-    auto r = hostTry(withArgs(web.args, {"curl", "--silent", "--fail", "--parallel", "--parallel-max", "64", "--retry", "3", "--connect-timeout", "20", "--user-agent",
+    auto r = hostTry(withArgs(web.args, {"curl", "--silent", "--fail", "--parallel", "--parallel-max", "64", "--retry", std::to_string(conf.attempts - 1), "--connect-timeout", std::to_string(conf.connectTimeout), "--user-agent",
                                 "nfcxx-nix", "--write-out", "%{http_code} %{exitcode} %{url}\\n", "--config", "-"}), o);
     Strs left;
     std::unordered_map<Str, Str> code;
@@ -266,8 +270,8 @@ void queryRealisations(const StrSet &ids) {
       RunOpts o;
       o.input = cfg;
       RunResult r;
-      if (!startsWith(cache, "s3://")) r = hostTry(withLogin({"curl", "--silent", "--location", "--fail", "--parallel", "--parallel-max", "64", "--retry", "3",
-                                  "--connect-timeout", "20", "--user-agent", "nfcxx-nix", "--write-out", "%{exitcode} %{url}\\n",
+      if (!startsWith(cache, "s3://")) r = hostTry(withLogin({"curl", "--silent", "--location", "--fail", "--parallel", "--parallel-max", "64", "--retry", std::to_string(conf.attempts - 1),
+                                  "--connect-timeout", std::to_string(conf.connectTimeout), "--user-agent", "nfcxx-nix", "--write-out", "%{exitcode} %{url}\\n",
                                   "--config", "-"}), o);
       StrSet whole;
       for (auto &l : splitStr(r.out, '\n'))
@@ -354,7 +358,7 @@ void readArchive(const NarInfo &n, const std::function<void(const Source &)> &us
   Str cfg = web.config + curlLine("url", url);   // may have secrets, so it is no argument
   bool sent = cfg.size() < 32768 && write(in[1], cfg.data(), cfg.size()) == (ssize_t)cfg.size();   // fits into the pipe
   close(in[1]);
-  Strs args{"curl", "--silent", "--show-error", "--fail", "--retry", "3", "--connect-timeout", "20", "--speed-limit", "1", "--speed-time", "60",
+  Strs args{"curl", "--silent", "--show-error", "--fail", "--retry", std::to_string(conf.attempts - 1), "--connect-timeout", std::to_string(conf.connectTimeout), "--speed-limit", "1", "--speed-time", "60",
             "--user-agent", "nfcxx-nix", "--config", "-"};
   HostPipe c(withArgs(web.args, args), in[0]);
   close(in[0]);
@@ -764,7 +768,7 @@ void fetchurlBuiltin(const Derivation &d, const Str &out, const std::function<vo
   TmpDir t;
   log("downloading '" + url + "'...\n");
   Str f = t.path + "/f";
-  hostRun(withLogin({"curl", "--silent", "--show-error", "--fail", "--location", "--retry", "4", "--connect-timeout", "20", "--user-agent", "nfcxx-nix", "--output", hostPath(f), "--url", url}));
+  hostRun(withLogin({"curl", "--silent", "--show-error", "--fail", "--location", "--retry", std::to_string(conf.attempts - 1), "--connect-timeout", std::to_string(conf.connectTimeout), "--user-agent", "nfcxx-nix", "--output", hostPath(f), "--url", url}));
   if (d.get("unpack") == "1") {
     int fd = open(f.c_str(), O_RDONLY | O_CLOEXEC);
     char m[6] = {};
@@ -806,6 +810,16 @@ void noteRealisations(const Str &drv) {   // of the outputs that are there; stoc
 }
 
 // DRVPATH is one that does not have to be resolved
+// post-build-hook: a program of the host, for which an "nfcxx nix" that it starts has this store
+void postBuild(const Str &drv, const Strs &made) {
+  if (conf.postBuildHook.empty()) return;
+  RunOpts o;
+  o.env = {{"DRV_PATH", drv}, {"OUT_PATHS", joinStr(" ", made)}, {"NFCXX_NIX_STORE", storeRoot}};
+  RunResult r = hostTry({conf.postBuildHook}, o);
+  for (auto &l : splitStr(r.out + r.err, '\n'))
+    if (!l.empty() && (r.status || conf.printLogs || verbosity)) logMsg("post-build-hook: " + l);
+  if (r.status) throw Error("program '" + conf.postBuildHook + "' (the post-build-hook) failed with exit code " + std::to_string(r.status));
+}
 void buildDrv(const Str &drvPath, bool check, const Str &repair) {
   const Derivation &d = store.readDrv(drvPath);
   const bool floating = d.floating();
@@ -863,12 +877,13 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
       if (!startsWith(line, "@nix ")) {
         if (conf.printLogs || serving) logMsg(serving ? line : d.name + "> " + line);
         last.push_back(line);
-        if (last.size() > 25) last.pop_front();
+        if (last.size() > (size_t)conf.logLines) last.pop_front();
       }
       line.clear();
     }
   };
   int status = 0;
+  Str stopped;   // the limit that the builder went over
   if (isBuiltin) {
     if (d.builder != "builtin:fetchurl") throw Error("unsupported builtin builder '" + d.builder.substr(8) + "'");
     mkdirs(root + storeDir);
@@ -975,10 +990,33 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
     close(p[1]);
     char b[65536];
     ssize_t n;
-    while ((n = read(p[0], b, sizeof b)) != 0) {
-      if (n > 0) log(Str(b, (size_t)n));
-      else if (errno != EINTR) break;
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    auto heard = start;
+    uint64_t logged = 0;
+    for (;;) {
+      if (!conf.timeout && !conf.maxSilent) {
+      } else {
+        auto left = [&](uint64_t limit, Clock::time_point from) {   // milliseconds
+          return limit ? (int64_t)limit * 1000 - std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - from).count() : INT64_MAX;
+        };
+        int64_t whole = left(conf.timeout, start), silent = left(conf.maxSilent, heard);
+        if (whole <= 0) stopped = "timed out after " + std::to_string(conf.timeout) + " seconds";
+        else if (silent <= 0) stopped = "timed out after " + std::to_string(conf.maxSilent) + " seconds";
+        if (!stopped.empty()) break;
+        pollfd f{p[0], POLLIN, 0};
+        if (poll(&f, 1, (int)std::min<int64_t>(std::min(whole, silent), 60000)) <= 0) continue;
+      }
+      if ((n = read(p[0], b, sizeof b)) == 0 || (n < 0 && errno != EINTR)) break;
+      if (n < 0) continue;
+      heard = Clock::now();
+      log(Str(b, (size_t)n));
+      if (conf.maxLog && (logged += (uint64_t)n) > conf.maxLog) {
+        stopped = "wrote more than " + std::to_string(conf.maxLog) + " bytes of log output";
+        break;
+      }
     }
+    if (!stopped.empty()) kill(pid, SIGKILL);   // what runs in its namespaces ends with it
     close(p[0]);
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     if (!line.empty()) log("\n");
@@ -995,6 +1033,10 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
     if (tmp.keep) r += "\n       the build directory was kept: " + hostPath(root + "/build");
     return r;
   };
+  if (!stopped.empty()) {
+    tmp.keep = conf.keepFailed, builderFailed = true;
+    throw Error("builder for '" + drvPath + "' " + stopped + tail());
+  }
   if (status) {
     tmp.keep = conf.keepFailed;
     builderFailed = true;
@@ -1097,6 +1139,10 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
     return;
   }
   for (auto &[k, i] : made) checkRefs(at, k, i, made);
+  for (auto &f : conf.secretKeys)
+    for (auto k = SecretKey::parse(readFile(f)); auto &[o, i] : made) i.sigs.push_back(k.sign(i.fingerprint()));
+  Strs built;   // for the hook
+  for (auto &[k, i] : made) built.push_back(i.path);
   if (floating) {   // other derivations may have the same outputs
     for (auto &k : order) {
       PathInfo &i = made[k];
@@ -1106,6 +1152,7 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
     for (auto &[k, i] : made)
       if (d.impure()) store.noteImpure(drvPath, k, i.path);
       else store.addRealisation({store.realisationId(drvPath, k), k, i.path, {}});
+    postBuild(drvPath, built);
     return;
   }
   std::vector<PathInfo> reg;
@@ -1113,6 +1160,7 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
     if (!store.valid(i.path)) installPath(files[k], i.path), reg.push_back(i);
   store.registerPaths(reg);
   noteRealisations(drvPath);
+  postBuild(drvPath, built);
 }
 }  // namespace
 
@@ -1262,6 +1310,21 @@ void repairPath(const Str &p) {
   throw Error("cannot repair path '" + p + "': no binary cache has it, and the derivation that made it is not in the store");
 }
 
+void keepLog(const Str &drv, const Str &text) {
+  if (!isStorePath(drv) || !endsWith(drv, ".drv")) throw Error("'" + drv + "' is not a derivation");
+  Str f = logFile(drv), t = f + ".tmp-" + std::to_string(getpid());
+  mkdirs(dirName(f));
+  writeFile(t, text);
+  if (rename(t.c_str(), f.c_str()) < 0) sysErr("creating '" + f + "'");
+}
+Json inCacheAs(const Str &path) {
+  Json j = Json::object();
+  auto n = narInfos.find(path);
+  if (n == narInfos.end() || !n->second) return j;
+  j["url"] = n->second->url, j["compression"] = n->second->compression, j["downloadSize"] = Json(n->second->fileSize);
+  if (!n->second->fileHash.empty()) j["downloadHash"] = parseHash(n->second->fileHash, "sha256").sri();
+  return j;
+}
 Str buildLog(const Str &drv) {
   Str f = logFile(drv);
   return exists(f) ? readFile(f) : "";

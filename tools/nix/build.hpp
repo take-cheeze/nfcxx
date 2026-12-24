@@ -25,5 +25,7 @@ void substitutePaths(const StrSet &paths);   // those that a cache has
 std::map<Str, PathInfo> cacheInfos(const Str &url, const StrSet &paths, bool refs);
 void cacheArchive(const Str &path, const std::function<void(const Source &)> &use);
 bool trustedRealisation(const Realisation &r);   // as far as conf asks for it
+void keepLog(const Str &drv, const Str &text);               // as if it had been built here
+Json inCacheAs(const Str &path);                             // how the cache of cacheInfos() has it: url, downloadSize, ...
 Str buildLog(const Str &drv);                                // the kept log, or ""
 void unzstd(const Str &from, const Str &to);                  // files

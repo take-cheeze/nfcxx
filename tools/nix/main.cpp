@@ -17,6 +17,7 @@
 #include "old.hpp"
 #include "repl.hpp"
 #include "shell.hpp"
+#include "side.hpp"
 #include "storecmd.hpp"
 
 extern char **environ;
@@ -339,9 +340,14 @@ int cmdBuild() {
     bs.push_back(target(resolve(a, pkgPrefixes, pkgDefaults)));
     want.merge(wantOf(bs.back()));
   }
-  realise(want, {A.dryRun, A.rebuild});
+  const bool there = !elsewhere.empty();
+  if (there) {
+    if (A.dryRun || A.rebuild) throw Error("'--dry-run' and '--rebuild' do not go with '--store " + elsewhere + "'");
+    buildElsewhere(Strs(want.begin(), want.end()));
+    A.noLink = true;   // there is nothing here that it could name
+  } else realise(want, {A.dryRun, A.rebuild});
   if (A.dryRun && !A.json) return 0;
-  if (!A.dryRun)
+  if (!A.dryRun && !there)
     for (auto &b : bs) paths(b);
   Json j = Json::array();
   int n = 0;
@@ -585,6 +591,7 @@ Json developCall(const Str &what) {
   helperOps["addRoot"] = [](const Json &q) { return store.addRoot(q.str("link"), q.str("path")), Json(); };
   Json c = Json::object();
   c["drv"] = drvOf(i, true);
+  c["prompt"] = conf.bashPrompt ? Json(*conf.bashPrompt) : Json(), c["promptPrefix"] = conf.bashPromptPrefix, c["promptSuffix"] = conf.bashPromptSuffix;
   c["profile"] = A.profile, c["json"] = Json(A.json), c["hostBash"] = hostProgram("bash"), c["command"] = Json();
   for (auto &a : A.command) c["command"].push(Json(a));
   c["phase"] = A.phase, c["redirects"] = Json::array(), c["nixShell"] = Json();
@@ -1061,7 +1068,8 @@ int cmdLog() {
       d = store.resolveDrv(d);   // which was built in its place
     } catch (Error &) {
     }
-  Str l = d.empty() ? "" : buildLog(d);
+  Str l = d.empty() || !elsewhere.empty() ? "" : buildLog(d);
+  if (l.empty() && !d.empty()) l = logElsewhere(d).value_or("");
   if (l.empty()) throw Error("build log of '" + i.text + "' is not available");
   fwrite(l.data(), 1, l.size(), stdout);
   return 0;
@@ -1286,7 +1294,12 @@ void parseArgs(Strs in) {
     if (storeFlag(command, A.pos, a, [&] { return val(a); })) continue;
     if (a == "--help" || a == "-h") fputs(usage, stdout), exit(0);
     else if (a == "--version") printf("nix (nfcxx) 2.34.6\n"), exit(0);
-    else if (a == "--store") storeRoot = storeDirArg(val(a));
+    else if (a == "--store") {
+      Str u = val(a);
+      if (elsewhere = isRemoteUri(u) || isCache(u) ? u : ""; elsewhere.empty()) storeRoot = storeDirArg(u);
+    } else if (a == "--eval-store") {
+      if (Str u = val(a); u != "auto") throw Error("'--eval-store " + u + "' is not supported: evaluations always use the store of this command");
+    }
     else if (a == "--option") {
       Str k = val(a);
       conf.set(k, val(a));
@@ -1309,6 +1322,7 @@ void parseArgs(Strs in) {
     else if (a == "--no-warn-dirty") conf.warnDirty = false;
     else if (a == "--no-substitute") conf.substitute = false;
     else if (a == "--substituters" || a == "--extra-substituters" || a == "--trusted-public-keys" || a == "--extra-trusted-public-keys") conf.set(a.substr(2), val(a));
+    else if (a == "--timeout" || a == "--max-silent-time" || a == "--log-lines") conf.set(a.substr(2), val(a));
     else if (a == "--builders") conf.set("builders", val(a));
     else if (a == "--no-update-lock-file") A.lock.update = false;
     else if (a == "--no-write-lock-file") A.lock.write = false, A.noWriteLock = true;
@@ -1428,7 +1442,11 @@ int dispatch() {
   registerFetchOps();
   installablePaths = pathsOf, searchRoots = searchFrom;
   if (!A.registry.empty()) flock(lock, LOCK_SH), registryFlags(A.registry);
-  if (oldCommand(command)) return cmdOld(lock);
+  if (oldCommand(command)) {
+    if (!elsewhere.empty()) elsewhereCan(command, A.pos);
+    return cmdOld(lock);
+  }
+  if (!elsewhere.empty()) elsewhereCan(command, A.pos);
   if (auto r = storeCommand(command, A.pos, lock)) return *r;
   flock(lock, LOCK_SH);
   if (command == "registry") return registryCommand(A.pos, A.registryFile), 0;
@@ -1437,7 +1455,9 @@ int dispatch() {
                                              {"formatter", cmdFmt}, {"print-dev-env", cmdPrintDevEnv}, {"flake", cmdFlake}, {"derivation", cmdDerivation},
                                              {"log", cmdLog}, {"hash", cmdHash}, {"enter", cmdEnter}, {"profile", cmdProfile}};
   auto it = cmds.find(command);
-  static const StrSet known{"upgrade-nix", "daemon", "nar", "realisation", "config", "doctor", "channel"};
+  static const StrSet known{"daemon", "channel"};
+  if (command == "doctor") return cmdConfig({"check"});
+  if (command == "upgrade-nix") throw Error("'nfcxx nix' is part of the nfcxx repository: update that, and the next start builds it");
   if (known.count(command)) throw Error("'nix " + command + "' is not implemented in nfcxx nix (docs/notes/nix.md)");
   if (it == cmds.end()) throw Error("'" + command + "' is not a recognised command. See 'nfcxx nix --help'");
   return it->second();
@@ -1460,6 +1480,7 @@ int main(int argc, char **argv) {
   Strs in(argv + 1, argv + argc);
   if (Str name = Str(argv[0]).substr(Str(argv[0]).rfind('/') + 1); name == "nix-shell" || oldCommand(name))
     in.insert(in.begin(), name);   // a link of that name
+  if (in.size() == 2 && in[0] == "__relay") return relay(in[1]);
   if (in.empty()) return fputs(usage, stderr), 1;
   serveArgs(in);   // "nix-store --serve"
   signal(SIGPIPE, SIG_IGN);

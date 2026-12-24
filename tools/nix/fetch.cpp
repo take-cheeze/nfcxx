@@ -70,7 +70,7 @@ static std::optional<Json> cached(const Str &key, bool forever) {
   if (conf.refresh && !forever) return {};
   Str f = cacheFile(key);
   struct stat st;
-  if (stat(f.c_str(), &st) < 0 || (!forever && !conf.offline && st.st_mtime + 3600 < time(nullptr))) return {};
+  if (stat(f.c_str(), &st) < 0 || (!forever && !conf.offline && st.st_mtime + conf.tarballTtl < time(nullptr))) return {};
   try {
     return Json::parse(readFile(f));
   } catch (Error &) {

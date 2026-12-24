@@ -97,6 +97,7 @@ A list or set whose only element fails is shown with the error in it; stock Nix 
   (`bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-nix-helper`), else under Ruby, about 20 ms slower for each command;
   `NFCXX_NIX_BACKEND=auto|ruby|mrbbc` picks. Locked inputs that are in the store, and commands without a flake, do not need it.
 - `nix.conf` (`/etc/nix`, `~/.config/nix`), `NIX_CONFIG` and `--option` are read; settings that do not apply are ignored.
+  `config show [NAME] [--json]` prints those that do, with the secrets of `access-tokens` left out (stock Nix shows them); see "Settings".
 
 ## Git
 
@@ -200,6 +201,32 @@ curl's business: it matches host names, whatever the port.
 - For installables in general: `--stdin`, `--arg-from-file N FILE`, `--arg-from-stdin N`; for JSON `--pretty` and `--no-pretty`;
   `eval --write-to PATH` and `--read-only`; `profile remove|upgrade --regex RE`.
 
+### Stores elsewhere
+
+`--store URI` for a store that is not a directory here (`tools/nix/elsewhere.cpp`): another machine (`ssh://`, `ssh-ng://`), a daemon of this host, or
+a binary cache (`file://`, `https://`, `http://`, `s3://`).
+
+- `daemon` is the host's own `/nix`, by its daemon's socket (`NIX_DAEMON_SOCKET_PATH`), or without a daemon by the host's `nix-daemon --stdio`;
+  `unix://SOCKET` is another socket. Both are also for `copy --to` and `--from`: `nfcxx nix copy --from daemon PATH` takes what a stock Nix has.
+- `path-info`, `store info|ls|cat|dump-path|verify|sign|copy-sigs|copy-log` and `log` ask or change that store. `ls`, `cat` and `verify`
+  read the whole archive of the path (`.ls` files of caches are not used).
+- `build` evaluates here, copies the derivations there and has them built there (not in a cache). The outputs stay there: there is no `result`.
+- `copy` has it for the end that is not named. Other commands are an error; what only evaluates uses the user's own store in any case
+  (`--eval-store auto`, the only one).
+- `store copy-log --from|--to STORE`, `store copy-sigs -s STORE`; `log` asks the caches too. Logs cannot be read from other machines and daemons:
+  their protocols have no such question.
+
+`nar ls|cat|pack`, `realisation info`, `config check`. `upgrade-nix` is an error: the tool is updated with the repository.
+
+### Settings
+
+Those that `config show` lists have an effect. Besides the usual ones: `timeout`, `max-silent-time` and `max-build-log-size` (a build over
+one of them is stopped, with all that it started), `log-lines`, `secret-key-files` (what is built here is signed), `post-build-hook` (a program of the
+host that gets `DRV_PATH`, `OUT_PATHS` and `NFCXX_NIX_STORE`, so that an `nfcxx nix copy` in it finds the store; its output is shown with `-L` or when it
+fails), `keep-derivations` (on, as in Nix) and `keep-outputs` for the garbage collector, `tarball-ttl`, `connect-timeout`, `download-attempts`,
+`commit-lock-file-summary`, and `bash-prompt`, `bash-prompt-prefix` and `bash-prompt-suffix` for `develop`. A flake's own `nixConfig` may
+set the last four without `--accept-flake-config`. The older names of settings (`build-timeout`, `gc-keep-outputs`, ...) work.
+
 ## Other machines
 
 `remote.cpp` (the client), `serve.cpp` (the server), `builders.cpp`. The other side can be a stock Nix or this one.
@@ -214,7 +241,7 @@ curl's business: it matches host names, whatever the port.
 - **A machine with only nfcxx** as the other side: a link named `nix-store` to `build/nfcnix` on the PATH that ssh gives there
   (`remote-program=/path/of/the/link` otherwise), so that `nix-store --serve [--write]` works. Its store is that of the user who logs in
   (`~/.local/share/nfcxx/nix`), or `remote-store=DIR`. Who may start it with `--write` can add any path and have anything built, as with
-  Nix: signatures are not asked for, only hashes. A client's limits for time, silence and log size of a build are not kept, with a warning.
+  Nix: signatures are not asked for, only hashes. A client's limits for time, silence and log size of a build are kept.
 - What another machine sends is checked before it is used: that names are store paths, that nothing came that was not asked for, sizes, the
   hash of each archive, and signatures as for a binary cache (outputs of a builder excepted). Its error messages are shown without control
   characters.
@@ -322,8 +349,7 @@ commands. `toml.json` has what stock Nix made of 358 TOML texts, with and withou
   (`kernel.apparmor_restrict_unprivileged_userns`), as do some containers' seccomp profiles; root with `CAP_SYS_ADMIN` needs
   none. Inside, `sudo` and other setuid programs do not work, and files of other users appear as nobody's.
 - **Not implemented** (each is an error): the daemon (also as the other side of `ssh-ng://`), `nix-env` and what "The old commands" names;
-  `outputHashMode = "git"`; `--store` with another machine or a cache; `copy` with the host's own `/nix`; `store copy-log`, `copy-sigs`;
-  `config show`, `realisation`, `nar`, `doctor`; `flake clone` of a specific commit (stock Nix has none either).
+  `outputHashMode = "git"`; `store roots-daemon`; `flake clone` of a specific commit (stock Nix has none either).
 - Remote builders get no content-addressed or impure derivations: these are built here, or are an error when that is not possible. What
   depends on them can go to a builder. A realisation is not copied to `ssh://` and `ssh-ng://` stores, with a warning.
 - A folder that has the store in it cannot be copied to the store: a `path:` flake with `--store ./s` is refused. A Git repository that does not

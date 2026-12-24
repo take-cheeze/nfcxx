@@ -250,6 +250,9 @@ eq "develop: phases" "unpacked rc 0 conf rc 0 made 1 $PWD/outputs/out rc 0 rc 0 
 has "develop: a phase that is not there" "no phase 'nope'" "$($N develop -f shell.nix --phase nope 2>&1)"
 has "develop: a phase and a command" "both '--command' and '--phase'" "$($N develop -f shell.nix --build -c true 2>&1)"; has "phases are develop's" "unrecognised flag" "$($N build --check 2>&1)"
 o=$($N develop -f shell.nix --redirect t ./mine -c bash -c 'echo "t=$t"' 2>&1); has "develop: redirect" "t=$PWD/mine" "$o"; has "develop: redirect says so" "redirecting '/nix/store/" "$o"
+if command -v script >/dev/null; then
+  has "develop: the prompt's settings" "[pre PS post]" "$(echo exit | script -qec "$N develop -f shell.nix --option bash-prompt PS --option bash-prompt-prefix '[pre ' --option bash-prompt-suffix ' post]'" /dev/null 2>&1)"
+fi
 has "print-dev-env: redirect" "t='$PWD/mine'" "$($N print-dev-env -f shell.nix --redirect t mine 2>&1)"
 has "redirect: a path that is not used" "is not used" "$($N print-dev-env -f shell.nix --redirect alt mine 2>&1)"; has "redirect and --json" "does not apply" "$($N print-dev-env -f shell.nix --json --redirect t mine 2>&1)"
 n() { $root/nfcxx nix-shell "$@" </dev/null 2>err || { local rc=$?; cat err; return $rc; }; }   # its messages only when it fails
@@ -434,10 +437,10 @@ has "copy --to DIR: no signature" "lacks a signature by a trusted key" "$($N cop
 $N copy --to "local?root=$s3" --no-check-sigs $top 2>err; eq "copy --to DIR" "$($N path-info -r $top) 0" "$($N --store $s3 path-info -r $top 2>&1) $($N --store $s3 store verify --all --no-trust >err 2>&1; echo $?)"
 $N --store $PWD/s4 copy --from $s3 --all --no-check-sigs 2>err; eq "copy --from DIR" "$($N path-info -r $top)" "$($N --store $PWD/s4 path-info --all 2>&1)"
 $N copy --from $s3 --to "$u/two?compression=none" --no-check-sigs $top 2>err; eq "copy --from DIR --to file://" "$(ls cache-none/*.narinfo | xargs -n1 basename) StoreDir: /nix/store" "$(ls two/*.narinfo | xargs -n1 basename) $(cat two/nix-cache-info)"
-for x in "--to ftp://h|the store 'ftp://h' is not supported" "--to s3://b/c|bad bucket name" "--from $s3 --to unix:///x|no client of the daemon" "|you must pass" "--to $u/z?x=1|parameter 'x'" \
+for x in "--to ftp://h|the store 'ftp://h' is not supported" "--to s3://b/c|bad bucket name" "--from $s3 --to unix:///x|cannot connect to 'unix:///x'" "|you must pass" "--to $u/z?x=1|parameter 'x'" \
   "--substitute-on-destination --to $s3|is for copies to ssh://"; do
   has "copy ${x%%|*}" "${x#*|}" "$($N copy ${x%%|*} $d 2>&1)"; done
-has "--store URL" "is not supported" "$($N --store https://example.org path-info $d 2>&1)"; [ ! -e https: ] && ok "--store URL makes no folder" || bad "--store URL makes no folder"
+has "--store URL" "is not supported" "$($N --store ftp://example.org path-info $d 2>&1)"; [ ! -e ftp: ] && ok "--store URL makes no folder" || bad "--store URL makes no folder"
 # damage: verify, repair from a cache and by a build, optimise, delete
 harm() { chmod u+w $s2$1 $s2$1/s; echo bad >> $s2$1/s; }; w() { $N --store $s2 "${own[@]}" "$@" 2>&1; }
 harm $d; o=$(w store verify $d; echo rc $?); has "store verify" "was modified! expected hash" "$o"; has "store verify: status" "rc 1" "$o"
@@ -618,6 +621,12 @@ build-users-group ="; exec $X daemon > daemon.log 2>&1) & daemon=$!
   js=(); for i in 1 2 3 4; do ours $i same > o$i & js+=($!); theirs $i same > t$i & js+=($!); done; wait "${js[@]}"
   eq "daemon: the same path at once" "$(for i in 1 2 3 4; do tail -n1 o$i; done)" "$(for i in 1 2 3 4; do tail -n1 t$i; done)"
   eq "daemon: built by one of the two" 1111 "$(for i in 1 2 3 4; do cat o$i t$i | grep -c "^building" | tr -d '\n'; done)"
+  u=unix://$NIX_DAEMON_SOCKET_PATH; e="(import $tmp/s.nix \"z\").same"
+  has "--store of a daemon: info" "Trusted: 1" "$($N --store $u store info 2>&1)"
+  o=$(NFCXX_NIX_STORE=$tmp/away $N build --store $u --print-out-paths --impure --expr "$e" 2>/dev/null)
+  eq "--store of a daemon: built there" "$o there not-here" "$($N eval --raw --impure --expr "$e.outPath") $([ -e "$NFCXX_NIX_STORE$o" ] && echo there) $([ -n "$o" ] && [ ! -e "$tmp/away$o" ] && echo not-here)"
+  eq "--store of a daemon: path-info, log" "$o yes" "$($N path-info --store $u $o) $(NFCXX_NIX_STORE=$tmp/away $N copy --from $u --no-check-sigs $o 2>/dev/null; [ -e "$tmp/away$o" ] && echo yes)"
+  has "--store of a daemon: limits" "timed out after 1 seconds" "$($N build --store $u --timeout 1 --impure --expr "(import $tmp/s.nix \"y\").long" 2>&1)"
   theirs g long > t & j=$!; until grep -q "building.*long" t; do sleep 0.1; done; sleep 0.5; $N store gc > gc.out 2>&1; wait $j
   has "daemon: our gc during its build" "-longg" "$(tail -n1 t)"
   ours h long > o & j=$!; until grep -q "building.*long" o; do sleep 0.1; done; $X store gc --store "unix://$NIX_DAEMON_SOCKET_PATH" > gc.out 2>&1; wait $j
@@ -639,6 +648,16 @@ fi
 
 # --- bundle, fetchClosure, fingerprints, the old commands ---------------------------------------------------------------
 eq "bundle, fetchClosure, fingerprints and the old commands are stock Nix's" "$(cat $t/misc.expected)" "$(mkdir $tmp/misc; cd $tmp/misc; $t/misc.sh $N 2>&1)"
+eq "stores elsewhere, nar, config, logs, signatures and limits are stock Nix's" "$(cat $t/place.expected)" "$(mkdir $tmp/place $tmp/place-store; cd $tmp/place; NFCXX_NIX_STORE=$tmp/place-store $t/place.sh $N 2>&1)"
+cd $tmp/place; mkdir there bin; ln -s $N bin/nix-store   # another machine that has only nfcxx: an ssh that stays here
+printf '#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done; shift 2; exec sh -c "$*"\n' > bin/ssh; chmod +x bin/ssh
+u="ssh://x?remote-store=$PWD/there"; o=$(PATH=$PWD/bin:$PATH $N build --store "$u" -f d.nix b --print-out-paths 2>err)
+eq "build --store ssh://" "$o yes no" "$($N eval --raw -f d.nix b.outPath) $([ -n "$o" ] && [ -e there$o ] && echo yes) $([ -e $NFCXX_NIX_STORE$o ] || echo no)"
+has "build --store ssh://: limits go along" "timed out after 1 seconds" "$(PATH=$PWD/bin:$PATH $N build --store "$u" -f d.nix slow --timeout 1 2>&1)"
+has "build --store: a failure there" "rc 1" "$(PATH=$PWD/bin:$PATH $N build --store "$u" --expr 'derivation { name = "f"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "exit 3" ]; }' --impure 2>&1; echo rc $?)"
+has "--store elsewhere: not for all commands" "does not work with '--store file:///x'" "$($N develop --store file:///x 2>&1)"
+has "config show: no secrets" "access-tokens = github.com=(hidden)" "$($N config show --access-tokens github.com=SECRET)"
+has "config check" "[PASS] The store can be written." "$($N config check)"
 cd $tmp/misc
 eq "the old commands: through nfcxx" "hi hi" "$(cat $NFCXX_NIX_STORE$($root/nfcxx nix-build --no-out-link one.nix 2>&1)) $(cat $NFCXX_NIX_STORE$($root/nfcxx nix nix-build --no-out-link one.nix 2>&1))"
 mkdir bin; for c in nix-build nix-instantiate nix-store nix-prefetch-url nix-collect-garbage; do ln -s $N bin/$c; done

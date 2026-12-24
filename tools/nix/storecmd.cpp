@@ -11,6 +11,7 @@
 
 #include "build.hpp"
 #include "flake.hpp"
+#include "side.hpp"
 
 StoreOpts S;
 std::vector<Realisation> topRealisations;
@@ -19,12 +20,12 @@ std::function<std::vector<std::pair<Strs, Value *>>(const Str &)> searchRoots;
 
 // --- options ---
 bool storeFlag(const Str &command, Strs &pos, const Str &a, const std::function<Str()> &val) {
-  static const StrSet mine{"store", "copy", "path-info", "why-depends", "key", "search"};
+  static const StrSet mine{"store", "copy", "path-info", "why-depends", "key", "search", "nar", "config", "realisation"};
   if (!mine.count(command)) return false;
   Str sub = command != "store" ? command : pos.empty() ? "" : pos[0];
   auto is = [&](std::initializer_list<const char *> l) { return std::find(l.begin(), l.end(), sub) != l.end(); };
   auto opt = [&](const char *x, const char *y = nullptr) { return a == x || (y && a == y); };
-  bool many = is({"copy", "path-info", "verify", "sign", "delete", "repair", "make-content-addressed"});
+  bool many = is({"copy", "path-info", "verify", "sign", "delete", "repair", "make-content-addressed", "copy-sigs", "copy-log", "realisation"});
   bool files = is({"add", "add-path", "add-file", "prefetch-file"});
   if (many || is({"dump-path"})) {
     if (opt("--stdin")) {
@@ -37,6 +38,17 @@ bool storeFlag(const Str &command, Strs &pos, const Str &a, const std::function<
     if (opt("--recursive", "-r")) return S.recursive = true;
     if (opt("--no-recursive")) return S.noRecursive = true;
     if (opt("--all")) return S.all = true;
+  }
+  if (is({"copy-log"})) {
+    if (opt("--from")) return S.from = val(), true;
+    if (opt("--to")) return S.to = val(), true;
+  }
+  if (is({"copy-sigs"}) && opt("--substituter", "-s")) return S.substituters.push_back(val()), true;
+  if (is({"nar", "config", "realisation"}) && opt("--json")) return S.json = true;
+  if (is({"nar"})) {
+    if (opt("--long", "-l")) return S.longList = true;
+    if (opt("--recursive", "-R")) return S.recursive = true;
+    if (opt("--directory", "-d")) return S.directory = true;
   }
   if (is({"make-content-addressed"}) && (opt("--from") || opt("--to")))
     throw Error("'" + a + "' is not supported: 'nix copy' takes the rewritten paths to another store");
@@ -142,9 +154,11 @@ Str storeDirArg(const Str &uri) {
   auto u = parseStoreUri(uri);
   bool local = u.base == "local" || u.base == "local://";
   if (!local && u.base.find("://") == Str::npos) return absPath(uri);
+  if ((local || u.base == "auto") && u.params.empty()) return storeRoot;
   if (local && u.params.size() == 1 && u.params.count("root")) return absPath(u.params["root"]);
   throw Error("the store '" + u.base +
-      "' is not supported: '--store' takes a directory, or 'local?root=DIR' (for binary caches there is 'nix copy --from' and '--to')");
+      "' is not supported: '--store' takes a directory, 'local?root=DIR', another machine (ssh://, ssh-ng://), 'daemon', unix://SOCKET "
+      "or a binary cache (file://, https://, http://, s3://)");
 }
 
 // --- shared ---
@@ -182,17 +196,33 @@ static const Str &only(const Strs &pos, const char *what) {
 }
 
 // --- path-info ---
-static int cmdPathInfo(const Strs &pos) {
-  StrSet ps = selectedPaths(pos, false);
-  auto closureSize = [](const Str &p) {
+int showPathInfo(const StrSet &ps, const std::map<Str, PathInfo> *other) {
+  auto query = [&](const Str &p) -> std::optional<PathInfo> {
+    if (!other) return store.query(p);
+    auto i = other->find(p);
+    return i == other->end() ? std::nullopt : std::optional<PathInfo>(i->second);
+  };
+  auto closed = [&](const Str &p) {   // the closure, each after what it refers to
+    Strs r;
+    StrSet seen;
+    std::function<void(const Str &)> visit = [&](const Str &x) {
+      auto i = seen.insert(x).second ? query(x) : std::nullopt;
+      if (!i) return;
+      for (auto &y : i->refs) visit(y);
+      r.push_back(x);
+    };
+    visit(p);
+    return r;
+  };
+  auto closureSize = [&](const Str &p) {
     uint64_t c = 0;
-    for (auto &x : store.closure({p})) c += store.query(x)->narSize;
+    for (auto &x : closed(p)) c += query(x)->narSize;
     return c;
   };
   if (S.json) {
     Json j = Json::object();
     for (auto &p : ps) {
-      auto i = store.query(p);
+      auto i = query(p);
       if (!i) {
         j[p] = Json();
         continue;
@@ -204,8 +234,15 @@ static int cmdPathInfo(const Strs &pos) {
       std::sort(i->sigs.begin(), i->sigs.end());
       for (auto &r : i->sigs) x["signatures"].push(Json(r));
       x["deriver"] = i->deriver.empty() ? Json() : Json(i->deriver), x["ca"] = i->ca.empty() ? Json() : Json(i->ca);
-      x["registrationTime"] = Json(i->time), x["storeDir"] = storeDir, x["version"] = Json(1);
+      x["registrationTime"] = i->time ? Json(i->time) : Json(), x["storeDir"] = storeDir, x["version"] = Json(1);
       if (S.closureSize) x["closureSize"] = Json(closureSize(p));
+      if (other)
+        if (Json file = inCacheAs(p); !file.o.empty()) {
+          x.o.insert(file.o.begin(), file.o.end());
+          int64_t n = 0;
+          for (auto &c : closed(p)) n += inCacheAs(c).get("downloadSize")->i;
+          if (S.closureSize) x["closureDownloadSize"] = Json(n);
+        }
       j[p] = x;
     }
     puts(jsonText(j).c_str());
@@ -214,8 +251,18 @@ static int cmdPathInfo(const Strs &pos) {
   size_t width = 0;
   if (S.size || S.closureSize || S.sigs)
     for (auto &p : ps) width = std::max(width, p.size());
-  for (auto &p : inOrder(ps)) {
-    auto i = store.query(p);
+  Strs order;
+  if (other && S.all) order.assign(ps.begin(), ps.end());
+  else if (other) {
+    StrSet done;
+    for (auto &p : ps) {
+      if (!query(p)) throw Error("path '" + p + "' is not valid");
+      for (auto &x : closed(p))
+        if (ps.count(x) && done.insert(x).second) order.push_back(x);
+    }
+  } else order = inOrder(ps);
+  for (auto &p : order) {
+    auto i = query(p);
     if (!i) throw Error("path '" + p + "' is not valid");
     printf("%-*s", (int)width, p.c_str());
     auto num = [&](uint64_t n) { S.human ? printf("\t%10s", showSize((int64_t)n).c_str()) : printf("\t%11llu", (unsigned long long)n); };
@@ -233,6 +280,7 @@ static int cmdPathInfo(const Strs &pos) {
   }
   return 0;
 }
+static int cmdPathInfo(const Strs &pos) { return showPathInfo(selectedPaths(pos, false)); }
 
 // --- why-depends ---
 static int cmdWhyDepends(const Strs &pos) {
@@ -395,8 +443,26 @@ struct Collector {
       close(fd);
     }
   }
+  // keep-derivations and keep-outputs: what made a live path, and what a live derivation made
+  void related() {
+    Strs todo(live.begin(), live.end());
+    auto keep = [&](const Str &p) {
+      if (p.empty() || live.count(p) || !store.valid(p)) return;
+      for (auto &x : store.closure({p}))
+        if (live.insert(x).second) todo.push_back(x);
+    };
+    while (!todo.empty()) {
+      const Str p = todo.back();
+      todo.pop_back();
+      if (!endsWith(p, ".drv")) {
+        if (auto i = store.query(p); i && conf.keepDerivations) keep(i->deriver), keep(store.outputDeriver(p));
+      } else if (conf.keepOutputs)
+        for (auto &[k, o] : store.readDrv(p).outputs)
+          if (auto x = store.outputPath(p, k)) keep(*x);
+    }
+  }
   // takes the collector's lock alone. IGNORE: only what processes use now counts, not the roots
-  Collector(int lockFd, bool ignore) {
+  Collector(int lockFd, bool ignore, bool all = false) {
     if (flock(lockFd, LOCK_EX | LOCK_NB) < 0) {
       logMsg("waiting for other nix processes to end...");
       flock(lockFd, LOCK_EX);
@@ -404,6 +470,7 @@ struct Collector {
     if (!ignore) roots("/nix/var/nix/gcroots"), roots("/nix/var/nix/profiles"), programs();
     temporary();
     live = store.closure(live);
+    if (all) related();
   }
   static bool locked(const Str &p) {
     int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
@@ -442,7 +509,7 @@ struct Collector {
 
 static int storeGc(int lockFd) {
   if (S.max && S.dryRun) throw Error("options --max and --dry-run cannot be combined");
-  Collector c(lockFd, false);
+  Collector c(lockFd, false, true);
   StrSet dead;
   for (auto &p : store.allPaths())
     if (!c.live.count(p)) dead.insert(p);
@@ -831,7 +898,7 @@ static int storeInfo() {
     Json j = Json::object();
     j["url"] = url, j["version"] = "2.34.6", j["trusted"] = Json(true);
     puts(jsonText(j).c_str());
-  } else printf("Store URL: %s\nVersion: 2.34.6\nTrusted: 1\n", url.c_str());
+  } else logMsg("Store URL: " + url + "\nVersion: 2.34.6\nTrusted: 1");
   return 0;
 }
 static int storeHashPart(const Strs &pos) {
@@ -862,12 +929,18 @@ std::optional<int> storeCommand(const Str &command, const Strs &args, int lockFd
   if (command == "store") {
     s = pos.empty() ? "" : pos[0];
     if (!pos.empty()) pos.erase(pos.begin());
-  } else if (command != "path-info" && command != "why-depends" && command != "copy" && command != "key" && command != "search") return {};
+  } else if (command != "path-info" && command != "why-depends" && command != "copy" && command != "key" && command != "search" && command != "nar" && command != "config" &&
+      command != "realisation") return {};
   auto none = [&] {
     if (!pos.empty()) throw Error("unexpected argument '" + pos[0] + "'");
   };
   if (s == "gc") return none(), storeGc(lockFd);
   flock(lockFd, LOCK_SH);
+  if (command == "nar") return cmdNar(pos);
+  if (command == "config") return cmdConfig(pos);
+  if (command == "realisation") return cmdRealisation(pos);
+  if (!elsewhere.empty())
+    if (auto r = elsewhereCommand(command == "store" ? "store " + s : command, pos)) return r;
   if (command != "store")
     return s == "path-info" ? cmdPathInfo(pos) : s == "why-depends" ? cmdWhyDepends(pos) : s == "copy" ? cmdCopy(pos) : s == "key" ? cmdKey(pos)
         : cmdSearch(pos);
@@ -876,6 +949,8 @@ std::optional<int> storeCommand(const Str &command, const Strs &args, int lockFd
   if (s == "prefetch-file") return storePrefetch(pos);
   if (s == "verify") return storeVerify(pos);
   if (s == "sign") return storeSign(pos);
+  if (s == "copy-sigs") return copySigs(pos);
+  if (s == "copy-log") return copyLog(pos);
   if (s == "make-content-addressed") return storeMakeContentAddressed(pos);
   if (s == "repair") {
     for (auto &p : selectedPaths(pos, false)) repairPath(p);
@@ -890,8 +965,8 @@ std::optional<int> storeCommand(const Str &command, const Strs &args, int lockFd
   if (s == "path-from-hash-part") return storeHashPart(pos);
   if (s == "__copy-peer") return copyPeer();
   if (s == "__serve") return serveStore(pos == Strs{"write"});
-  static const StrSet known{"copy-log", "copy-sigs", "roots-daemon"};
+  static const StrSet known{"roots-daemon"};
   if (known.count(s)) throw Error("'nix store " + s + "' is not implemented in nfcxx nix (docs/notes/nix.md)");
-  throw Error("supported 'nix store' subcommands: add, add-file, add-path, cat, delete, diff-closures, dump-path, gc, "
+  throw Error("supported 'nix store' subcommands: add, add-file, add-path, cat, copy-log, copy-sigs, delete, diff-closures, dump-path, gc, "
               "info, ls, make-content-addressed, optimise, path-from-hash-part, prefetch-file, repair, sign, verify");
 }

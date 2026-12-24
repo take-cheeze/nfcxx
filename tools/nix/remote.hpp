@@ -47,8 +47,12 @@ struct RemoteStore {
   virtual void get(const PathInfo &i, const std::function<void(const Source &)> &use) = 0;
   virtual void put(const PathInfo &i, const std::function<void(const Sink &)> &give) = 0;
   virtual BuildReply build(const Str &drv, const Derivation &d) = 0;
+  virtual void buildAll(const Strs &want) = 0;   // paths, and DRV!OUTPUT of derivations that are there; throws when one fails
+  virtual void putLog(const Str &, const Str &) { throw Error("build logs cannot be copied to '" + name + "' (ssh-ng:// can)"); }
+  virtual void addSigs(const Str &, const Strs &) { throw Error("signatures cannot be added in '" + name + "' (ssh-ng:// can)"); }
+  virtual Json about() { return Json::object(); }
 };
-bool isRemoteUri(const Str &uri);
+bool isRemoteUri(const Str &uri);   // also "daemon" and unix://SOCKET, for a daemon of this host
 // LOG gets the lines that the other side writes to its standard error; without it they go to ours
 std::unique_ptr<RemoteStore> connectRemote(const Str &uri, const std::function<void(const Str &)> &log = nullptr);
 
