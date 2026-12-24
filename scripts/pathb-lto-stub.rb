@@ -1,6 +1,6 @@
 #!/usr/bin/env ruby
 # Path B link-time optimization: the assembly of a slim object (-fno-fat-lto-objects, docs/notes/pathb-lto.md).
-#   scripts/pathb-lto-stub.rb -o OUT.s --payload=FILE.gz [--helpers=FILE.o] UNIT.ir
+#   scripts/pathb-lto-stub.rb -o OUT.s --payload=FILE.gz [--helpers=FILE.o] [--target=mingw64] UNIT.ir
 # A slim object has the unit's IR (section .nfcxx.lto, the bytes of FILE.gz) and no code: the link compiles it. What it does
 # have is the unit's symbols, so that the linker treats it as it would the compiled object when scripts/pathb-lto.rb asks it
 # which archive members a link takes and which files name which symbols:
@@ -9,6 +9,7 @@
 #     that never runs), weak when the unit declares it weak.
 # Only what an external definition reaches counts, as scripts/pathb-ir-opt.rb --prune-unused keeps it: an inline function
 # of a header that nothing uses is not compiled, so what it refers to is not needed.
+# --target=mingw64: the assembly of a COFF object (coff below).
 # Exit status: 0 written; 3 the IR has a form the merge does not know (the caller then builds an ordinary object); 2 usage.
 require_relative "pathb-lto-merge"
 
@@ -21,15 +22,44 @@ module PathbLtoStub
     quoted   # the IR quotes names as the assembler does
   end
 
+  # The stub for Windows x64. DEFS: [name, kind, linkage, read-only] of each definition; REFS: name => weak; TLS: the names
+  # that are thread-local. As scripts/pathb-ssa-build has them for the compiled object: an inline definition is a COMDAT section
+  # of its own (the linker keeps one of a section's name, so the name must be g++'s too), an __attribute__((weak)) one a weak
+  # external, a thread-local variable X is __emutls_v.X. An undefined symbol is a word of data with its address, which a DLL's
+  # variable can fill as well.
+  def coff(defs, refs, tls)
+    name = ->(n) { tls[n] ? "\"__emutls_v.#{n[1..]}" : n }
+    s = +""
+    # (gas names a weak external after the unit's first global symbol: a strong one is in no other unit)
+    defs.sort_by.with_index { |d, i| [d[2] == :strong ? 0 : 1, i] }.each do |n, kind, linkage, readonly|
+      n = name.(n)
+      if linkage == :weak
+        section = kind == :function ? "text" : (readonly ? "rdata" : "data")
+        flags = { "text" => "xr", "data" => "dw", "rdata" => "dr" }.fetch(section)
+        s << "\t.section \".#{section}$#{n[1...-1]}\",\"#{flags}\"\n\t.linkonce discard\n"
+      else
+        s << (kind == :function ? "\t.text\n" : "\t.data\n")
+      end
+      s << "\t#{linkage == :weakattr ? ".weak" : ".globl"} #{n}\n"
+      s << "\t.def #{n}\n\t.scl 2\n\t.type 32\n\t.endef\n" if kind == :function
+      s << "#{n}:\n" << (kind == :function ? "\tret\n" : "\t.zero 8\n")
+    end
+    s << "\t.data\n"
+    refs.each { |n, weak| s << (weak ? "\t.weak #{name.(n)}\n" : "") << "\t.quad #{name.(n)}\n" }
+    s << "\t.quad #{NEEDS_FLTO}\n"
+  end
+
   def main(argv)
     out = nil
     payload = nil
     helpers = nil
     file = nil
+    windows = false
     argv.each_with_index do |a, i|
       if a == "-o" then out = argv[i + 1]
       elsif a.start_with?("--payload=") then payload = a.delete_prefix("--payload=")
       elsif a.start_with?("--helpers=") then helpers = a.delete_prefix("--helpers=")
+      elsif a == "--target=mingw64" then windows = true
       elsif i > 0 && argv[i - 1] == "-o" then nil
       else file = a
       end
@@ -90,6 +120,27 @@ module PathbLtoStub
         else refs[name] = true
         end
       end
+    end
+    if windows
+      # (an x87 thunk is not in this target's IR)
+      made = {}
+      list = []
+      unit.forms.each do |f|
+        if %w[function global].include?(f.head)
+          next if f.decl || f.linkage == :static || !seen[f.name] || made[f.name]
+          first = f.text[/\A[^\n]*/].gsub(PathbLtoMerge::STRING, "S")
+          list << [f.name, f.head == "function" ? :function : :object, f.linkage, first.include?(" (rodata)")]
+        elsif f.head == "alias" && !made[f.name]
+          list << [f.name, f.text.include?(" object") ? :object : :function, f.linkage == :weak ? :weakattr : :strong, false]
+        else next
+        end
+        made[f.name] = true
+      end
+      s = +"\t.section .nfcxx.lto,\"e\"\n\t.incbin \"#{payload}\"\n"
+      s << "\t.section .nfcxx.lto.vh,\"e\"\n\t.incbin \"#{helpers}\"\n" if helpers
+      s << coff(list, refs.keys.reject { |n| made[n] }.to_h { |n| [n, weak_decl[n]] }, thread)
+      File.binwrite(out, s)
+      return 0
     end
     s = +"\t.section .nfcxx.lto,\"e\",@progbits\n\t.incbin \"#{payload}\"\n"
     s << "\t.section .nfcxx.lto.vh,\"e\",@progbits\n\t.incbin \"#{helpers}\"\n" if helpers

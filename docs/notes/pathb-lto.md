@@ -445,9 +445,12 @@ What differs:
 - **A DLL** exports every global name unless told which, so its module is merged and compiled in one piece, in thin mode too.
   Its export table is read from the trial link. With a `.def` file, whose export can have another name than the symbol,
   nothing is made internal.
-- **Objects are always fat** (`-fno-fat-lto-objects` is not done).
+- **Slim objects** (`--lto-slim`; "Slim objects" below) have an inline definition in a COMDAT section of its own, under the name
+  that g++ uses, a thread-local `X` as `__emutls_v.X`, and an undefined symbol as a word of data with its address, which a
+  DLL's variable can fill. For Lua's 33 units (4 cores) the compile takes 2.9 s, not 5.7 s, and the objects have 927 KB, not
+  1,565 KB (709 KB without `--lto`). The link takes the same time (8.3 s) and gives the same program.
 
-Lua (33 units, linked with `-static`) runs in all three modes. `tests/pathb-windows/run.sh --lto=full|parts|thin` runs the
+Lua (33 units, linked with `-static`) runs in all three modes. `tests/pathb-windows/run.sh --lto=full|parts|thin|slim` runs the
 corpora, each program merged with one more unit, and `tests/pathb-windows/lto.sh` has DLLs, archives and names that clash.
 All of it ran under Wine, not on Windows.
 

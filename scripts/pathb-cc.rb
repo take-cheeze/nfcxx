@@ -164,8 +164,10 @@ def lto_slim_object(ir_path, out, tmp, extra, vec)
   return false unless payload
   stub = File.join(tmp, "lto.stub.s")
   helpers = vec ? ["--helpers=#{vec}"] : []
+  windows = LTO[:flags].include?("--target=mingw64")
+  helpers << "--target=mingw64" if windows
   return false unless system(RUBY, File.join(ROOT, "scripts", "pathb-lto-stub.rb"), "-o", stub, "--payload=#{payload}", *helpers, ir_path)
-  system("cc", "-c", "-o", out, stub)
+  windows ? system("x86_64-w64-mingw32-as", "-o", out, stub) : system("cc", "-c", "-o", out, stub)
 end
 
 # Store the IR in the object OUT. Returns nil, or why it is not stored (the object stays a plain object).
@@ -671,7 +673,7 @@ end
 # --lto --lto-slim: the object is the IR and the unit's symbols, and the compile ends here. Where the IR cannot be stored (the
 # cases of --lto below), or the caller wants the assembly kept, the unit is compiled as usual.
 if LTO[:on] && LTO[:slim] && !LTO[:ir] && !LTO[:off] && keep.empty? && ENV["PATHB_IR"].to_s.empty? && ENV["NFCXX_PATHB_IL"] != "1" &&
-   qbe_target == "amd64_sysv" && i386 == 0 && RUBY_PLATFORM.include?("linux")
+   (qbe_target == "amd64_sysv" || mingw == 1) && i386 == 0 && RUBY_PLATFORM.include?("linux")
   exit 0 if lto_slim_object(ir, out, tmp, lto_extra(safe_on, asan_on, prof_on, src, ld_trap), vec_obj)
 end
 
