@@ -48,6 +48,8 @@ Dir.chdir(src) do
       git_output("apply", "--cached", File.join(__dir__, "mrustc-lookups.patch"), env: index)
       # What is left of a partly moved enum is dropped, and `r = &mut *r` reads the old reference before it is replaced.
       git_output("apply", "--cached", File.join(__dir__, "mrustc-drops.patch"), env: index)
+      # Checks, lookups and optimiser passes that had nothing to find (docs/notes/mrustc-speed.md).
+      git_output("apply", "--cached", File.join(__dir__, "mrustc-passes.patch"), env: index)
       actual = git_output("write-tree", env: index).strip
       abort "setup-mrustc: unexpected source tree #{actual}" unless actual == tree
     end

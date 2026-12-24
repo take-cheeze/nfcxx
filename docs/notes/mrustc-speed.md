@@ -1001,6 +1001,32 @@ What an edit of `main` still does whole, in ms: the compiler 50 (flat: trait loo
 20, the SSA step and QBE 30 to 35, the assembler 8. Keeping the lowered text of the blocks that an edit left alone would save at most half of the
 lowering, since the passes before it and the SSA step see the whole function; not done.
 
+## The compiler's passes, once each
+
+The compiler was 50 ms of an edit, and its profile has no peak: the largest function has 4% of the time. What it had was work whose
+answer was known (`scripts/mrustc-passes.patch`):
+
+- The optimiser repeats its thirteen passes until a round changes nothing, so the last round is one that finds nothing. Each
+  pass now remembers the state of the function in which it found nothing to do, and is not run again on that. Three passes change a
+  function without saying so (which would make another round, and other code): they set `s_quiet_change` there. A build that
+  compared the function's text around every pass found those places, and none other in 646 compilations of the tests' programs.
+- A lookup tried every impl of a trait with the full matcher. Most differ from the type in the outermost form
+  (`certainly_unequal`): 20,639 tests for 1,150 lookups in `speed.rs`.
+- The cache of an impl's checked bounds was one per resolver, and most lookups make a new resolver. For types without parameters there is
+  now one for the program, from the enumeration on, when no new types are resolved. An impl without bounds is not cached: the text of the
+  key cost more than the check.
+- The validator ran twice in a row on a monomorphised function, copied types to look for something that is not there, and merged
+  the states of variables one at a time (four to a byte, mostly equal).
+- The visitors took their callback by value, which copies a `std::function` at every level of a type.
+- The enumerator looked up a type that it had visited by its order among all types; types share their data, so the address is enough.
+
+The dumps of the 323 programs of `tests/mrustc` and `tests/mrustc-borrow`, with and without `-O`, are the same bytes as before (five
+programs are errors to the compiler, as before), and so are the libraries' files. An edit of `speed.rs`, alternating, 80 each, best quarter: 39.5 ms (45.8), median 43.6 (49.3).
+A whole edit, old and new compiler alternating under the same driver, 50 each, best quarter: a session 163 ms (169), the plain driver 175
+(180).
+
+Tried without gain: a profile-guided build of the compiler (GCC, trained on twelve of the tests' programs) was as fast as the plain one.
+
 ## In CI
 
 The `mrustc` job of `.github/workflows/ci.yml` runs `tests/mrustc/run-all.sh`: every suite of the route, four at a time,

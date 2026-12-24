@@ -1,0 +1,618 @@
+diff --git a/src/hir/hir_ops.cpp b/src/hir/hir_ops.cpp
+index 4d16253..17b2182 100644
+--- a/src/hir/hir_ops.cpp
++++ b/src/hir/hir_ops.cpp
+@@ -54,2 +54,33 @@ namespace {
+ 
++    // (nfcxx) Whether `MatchGenerics::cmp_type` is certain to say Unequal, from the types' outer forms alone. A lookup
++    // compares a type with every impl of the trait for a type that has no name, and most differ at the first look.
++    bool certainly_unequal(const ::HIR::TypeRef& l, const ::HIR::TypeRef& r)
++    {
++        const auto& ld = l.data();
++        const auto& rd = r.data();
++        if( ld.is_Generic() || ld.is_Infer() || rd.is_Generic() || rd.is_Infer() )
++            return false;
++        const auto* lp = ld.opt_Path();
++        const auto* rp = rd.opt_Path();
++        if( (lp && (lp->binding.is_Unbound() || lp->binding.is_Opaque())) || (rp && (rp->binding.is_Unbound() || rp->binding.is_Opaque())) )
++            return false;
++        if( ld.tag() != rd.tag() )
++            return true;
++        if( const auto* e = ld.opt_Primitive() )
++            return *e != rd.as_Primitive();
++        if( const auto* e = ld.opt_Borrow() )
++            return e->type != rd.as_Borrow().type || certainly_unequal(e->inner, rd.as_Borrow().inner);
++        if( const auto* e = ld.opt_Pointer() )
++            return e->type != rd.as_Pointer().type || certainly_unequal(e->inner, rd.as_Pointer().inner);
++        if( const auto* e = ld.opt_Slice() )
++            return certainly_unequal(e->inner, rd.as_Slice().inner);
++        if( const auto* e = ld.opt_Tuple() )
++            return e->size() != rd.as_Tuple().size();
++        if( const auto* e = ld.opt_Function() )
++            return e->m_arg_types.size() != rd.as_Function().m_arg_types.size();
++        if( lp && lp->path.m_data.is_Generic() && rp->path.m_data.is_Generic() )
++            return lp->path.m_data.as_Generic().m_path != rp->path.m_data.as_Generic().m_path;
++        return false;
++    }
++
+     bool matches_type_root(const ::HIR::GenericParams& params, const ::HIR::TypeRef& impl_ty, const ::HIR::TypeRef& match_type, ::HIR::t_cb_resolve_type ty_res)
+@@ -59,2 +90,5 @@ namespace {
+         }
++        if( certainly_unequal(impl_ty, match_type) ) {
++            return false;
++        }
+         #if 1
+@@ -881,3 +915,3 @@ namespace
+     template<typename ImplType>
+-    bool find_impls_list(const typename ::HIR::Crate::ImplGroup<::std::unique_ptr<ImplType>>::list_t& impl_list, const ::HIR::TypeRef& type, ::HIR::t_cb_resolve_type ty_res, ::std::function<bool(const ImplType&)> callback)
++    bool find_impls_list(const typename ::HIR::Crate::ImplGroup<::std::unique_ptr<ImplType>>::list_t& impl_list, const ::HIR::TypeRef& type, ::HIR::t_cb_resolve_type ty_res, const ::std::function<bool(const ImplType&)>& callback)
+     {
+@@ -896,3 +930,3 @@ namespace
+     template<typename ImplType>
+-    bool find_impls_list(const typename ::HIR::Crate::ImplGroup<const ImplType*>::list_t& impl_list, const ::HIR::TypeRef& type, ::HIR::t_cb_resolve_type ty_res, ::std::function<bool(const ImplType&)> callback)
++    bool find_impls_list(const typename ::HIR::Crate::ImplGroup<const ImplType*>::list_t& impl_list, const ::HIR::TypeRef& type, ::HIR::t_cb_resolve_type ty_res, const ::std::function<bool(const ImplType&)>& callback)
+     {
+diff --git a/src/hir_typeck/common.cpp b/src/hir_typeck/common.cpp
+index 0410257..2554e54 100644
+--- a/src/hir_typeck/common.cpp
++++ b/src/hir_typeck/common.cpp
+@@ -174,3 +174,4 @@ struct TyVisitorCbConst: TyVisitor<WConst>
+ {
+-    t_cb_visit_ty   callback;
++    const t_cb_visit_ty&    callback;
++    TyVisitorCbConst(const t_cb_visit_ty& callback): callback(callback) {}
+     const HIR::TypeData& get_ty_data(const HIR::TypeRef& ty) const override {
+@@ -187,18 +188,15 @@ struct TyVisitorCbConst: TyVisitor<WConst>
+ 
+-bool visit_ty_with(const ::HIR::TypeRef& ty, t_cb_visit_ty callback)
++bool visit_ty_with(const ::HIR::TypeRef& ty, const t_cb_visit_ty& callback)
+ {
+-    TyVisitorCbConst v;
+-    v.callback = callback;
++    TyVisitorCbConst v { callback };
+     return v.visit_type(ty);
+ }
+-bool visit_trait_path_tys_with(const ::HIR::TraitPath& path, t_cb_visit_ty callback)
++bool visit_trait_path_tys_with(const ::HIR::TraitPath& path, const t_cb_visit_ty& callback)
+ {
+-    TyVisitorCbConst v;
+-    v.callback = callback;
++    TyVisitorCbConst v { callback };
+     return v.visit_trait_path(path);
+ }
+-bool visit_path_tys_with(const ::HIR::Path& path, t_cb_visit_ty callback)
++bool visit_path_tys_with(const ::HIR::Path& path, const t_cb_visit_ty& callback)
+ {
+-    TyVisitorCbConst v;
+-    v.callback = callback;
++    TyVisitorCbConst v { callback };
+     return v.visit_path(path);
+diff --git a/src/hir_typeck/common.hpp b/src/hir_typeck/common.hpp
+index 29e4e9a..5f22c24 100644
+--- a/src/hir_typeck/common.hpp
++++ b/src/hir_typeck/common.hpp
+@@ -17,5 +17,5 @@ typedef ::std::function<bool(const ::HIR::TypeRef&)> t_cb_visit_ty;
+ /// If the callback returns `true`, no further types are visited and the function returns `true`.
+-extern bool visit_ty_with(const ::HIR::TypeRef& , t_cb_visit_ty callback);
+-extern bool visit_trait_path_tys_with(const ::HIR::TraitPath& , t_cb_visit_ty callback);
+-extern bool visit_path_tys_with(const ::HIR::Path& , t_cb_visit_ty callback);
++extern bool visit_ty_with(const ::HIR::TypeRef& , const t_cb_visit_ty& callback);
++extern bool visit_trait_path_tys_with(const ::HIR::TraitPath& , const t_cb_visit_ty& callback);
++extern bool visit_path_tys_with(const ::HIR::Path& , const t_cb_visit_ty& callback);
+ 
+diff --git a/src/hir_typeck/static.cpp b/src/hir_typeck/static.cpp
+index 164c03a..41699e0 100644
+--- a/src/hir_typeck/static.cpp
++++ b/src/hir_typeck/static.cpp
+@@ -1014,2 +1014,39 @@ namespace {
+ 
++bool StaticTraitResolve::s_share_impl_checks = false;
++::std::unordered_map< std::string, std::pair<HIR::PathParams,HIR::Compare> >    StaticTraitResolve::s_shared_impl_checks;
++
++namespace {
++    // Whether a type names a parameter, a placeholder, or anything else that depends on where it is looked at.
++    bool has_params(const ::HIR::TypeRef& ty)
++    {
++        return visit_ty_with(ty, [](const ::HIR::TypeRef& t) {
++            if( const auto* e = t.data().opt_Path() ) {
++                // (only a plain path: it has no values that are not known, and names no trait)
++                if( e->binding.is_Unbound() || e->binding.is_Opaque() || !e->path.m_data.is_Generic() )
++                    return true;
++                for(const auto& v : e->path.m_data.as_Generic().m_params.m_values) {
++                    if( !v.is_Evaluated() )
++                        return true;
++                }
++            }
++            if( const auto* e = t.data().opt_Array() ) {
++                if( e->size.is_Unevaluated() )
++                    return true;
++            }
++            return t.data().is_Generic() || t.data().is_Infer() || t.data().is_ErasedType();
++            });
++    }
++    bool has_params(const ::HIR::PathParams& pp)
++    {
++        for(const auto& v : pp.m_values) {
++            if( !v.is_Evaluated() )
++                return true;
++        }
++        for(const auto& t : pp.m_types) {
++            if( has_params(t) )
++                return true;
++        }
++        return false;
++    }
++}
+ bool StaticTraitResolve::find_impl__check_crate_raw(
+@@ -1024,8 +1061,14 @@ bool StaticTraitResolve::find_impl__check_crate_raw(
+ 
++    // (nfcxx) The cheap tests are first: most calls end at one, or have an impl without bounds, where there is nothing
++    // that a cache would save.
++    const bool use_cache = !impl_params_def.m_bounds.empty();
+     // Cache the result of this function
+     // 100% required for 1.90's librustc_session - "Trans Monomorph" took 20mins without that
+-    std::string cache_key; {
++    std::string cache_key;
++    bool shared = false;
++    if( use_cache )
++    {
++        // (the impl's address stands for its text: impls stay where they are, and are never removed)
+         ::std::stringstream ss;
+-        ss << "impl" << impl_params_def.fmt_args() << " " << des_trait_path << impl_trait_params << " for " << impl_type << impl_params_def.fmt_bounds();
+-        ss << " vs ";
++        ss << static_cast<const void*>(&impl_params_def) << " " << des_trait_path << " vs ";
+         if(des_trait_params) {
+@@ -1038,4 +1081,3 @@ bool StaticTraitResolve::find_impl__check_crate_raw(
+         cache_key = ss.str();
+-    }
+-    {
++
+         auto it = m_cached_impl_checks.find(cache_key);
+@@ -1046,2 +1088,12 @@ bool StaticTraitResolve::find_impl__check_crate_raw(
+         }
++        // Once the program's types are known, the answer for a type without parameters is the same everywhere.
++        shared = s_share_impl_checks && !has_params(des_type) && !(des_trait_params && has_params(*des_trait_params));
++        if( shared ) {
++            it = s_shared_impl_checks.find(cache_key);
++            if( it != s_shared_impl_checks.end() ) {
++                return found_cb(it->second.first.clone(), it->second.second);
++            }
++            // (with bounds of its own in scope, an answer may be due to those)
++            shared = !m_impl_generics && !m_item_generics;
++        }
+     }
+@@ -1481,6 +1533,5 @@ bool StaticTraitResolve::find_impl__check_crate_raw(
+ 
+-    // TODO: Can this be cached?
+-    // - Needs to cache the result
++    if( use_cache )
+     {
+-        m_cached_impl_checks.insert(::std::make_pair( cache_key, std::make_pair(impl_params.clone(), match) ));
++        (shared ? s_shared_impl_checks : m_cached_impl_checks).insert(::std::make_pair( cache_key, std::make_pair(impl_params.clone(), match) ));
+     }
+diff --git a/src/hir_typeck/static.hpp b/src/hir_typeck/static.hpp
+index 151fc44..548c20b 100644
+--- a/src/hir_typeck/static.hpp
++++ b/src/hir_typeck/static.hpp
+@@ -8,2 +8,3 @@
+ #pragma once
++#include <unordered_map>
+ 
+@@ -45,5 +46,11 @@ class StaticTraitResolve:
+     /// Cache of the result of find_impl__check_crate_raw
+-    mutable ::std::map< std::string, std::pair<HIR::PathParams,HIR::Compare> >   m_cached_impl_checks;
++    mutable ::std::unordered_map< std::string, std::pair<HIR::PathParams,HIR::Compare> >   m_cached_impl_checks;
++    /// (nfcxx) The same for types without parameters, of all instances (which mostly live for one lookup)
++    static ::std::unordered_map< std::string, std::pair<HIR::PathParams,HIR::Compare> >   s_shared_impl_checks;
++    static bool s_share_impl_checks;
+ 
+ public:
++    /// From here on, no pass changes a type or an impl's bounds
++    static void share_impl_checks() { s_share_impl_checks = true; }
++
+     explicit StaticTraitResolve(const ::HIR::Crate& crate):
+diff --git a/src/main.cpp b/src/main.cpp
+index 5b8468b..9df9048 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -21,2 +21,3 @@
+ #include "resolve/main_bindings.hpp"
++#include "hir_typeck/static.hpp"
+ #include "hir/main_bindings.hpp"
+@@ -784,2 +785,3 @@ int main(int argc, char *argv[])
+         // Enumerate items to be passed to codegen
++        StaticTraitResolve::share_impl_checks();
+         TransList items = CompilePhase<TransList>("Trans Enumerate", [&]() {
+diff --git a/src/mir/check.cpp b/src/mir/check.cpp
+index 2333eca..e702ff8 100644
+--- a/src/mir/check.cpp
++++ b/src/mir/check.cpp
+@@ -367,6 +367,9 @@ void MIR_Validate_ValState(::MIR::TypeResolve& state, const ::MIR::Function& fcn
+             assert( a.size() == b.size() );
+-            // TODO: This is a really hot bit of code (according to valgrind), need to find a way of cooling it
+-            for(unsigned int i = 0; i < a.size(); i++)
++            // (nfcxx) A byte of four states at a time: most are the same, and are left as they are.
++            for(size_t i = 0; i < a.v.size(); i++)
+             {
+-                rv |= merge_state(a[i].get(), b[i].get());
++                if( a.v[i] == b.v[i] )
++                    continue;
++                for(size_t j = i * 4; j < i * 4 + 4 && j < a.size(); j ++)
++                    rv |= merge_state(a[j].get(), b[j].get());
+             }
+@@ -396,3 +399,8 @@ void MIR_Validate_ValState(::MIR::TypeResolve& state, const ::MIR::Function& fcn
+         // 3), and every queued block holds a copy: keep the most recent blocks only.
++        // (nfcxx) Only for messages that are only printed when debugging: otherwise it is empty.
+         static const size_t MAX_PATH = 256;
++        if( !debug_enabled() ) {
++            to_visit_blocks.push_back( ToVisit { idx, {}, (can_move ? mv$(vs) : ValStates(vs)) } );
++            return ;
++        }
+         if( src_path.size() >= MAX_PATH ) {
+@@ -578,18 +586,5 @@ void MIR_Validate_ValState(::MIR::TypeResolve& state, const ::MIR::Function& fcn
+             val_state.ensure_valid( state, ::MIR::LValue::new_Return() );
+-            // Ensure that no other non-Copy values are valid
+-            for(unsigned int i = 0; i < val_state.locals.size(); i ++)
+-            {
+-                if( val_state.locals[i] == ValStates::State::Invalid )
+-                {
+-                }
+-                else if( state.m_resolve.type_is_copy(state.sp, fcn.locals[i]) )
+-                {
+-                }
+-                else
+-                {
+-                    // TODO: Error, becuase this has just been leaked
+-                    // Can't error, as this doesn't know if the value has been partially moved out of (as this code doesn't track that detailed)
+-                    //MIR_BUG(state, "Value _" << i << ": " << fcn.locals[i] << " still valid?");
+-                }
+-            }
++            // TODO: Ensure that no other non-Copy values are valid (they have just been leaked)
++            // Can't error, as this doesn't know if the value has been partially moved out of (as this code doesn't track that detailed)
++            // (nfcxx) The loop that found them and did nothing asked for `Copy` of every local of every return.
+             }
+@@ -664,3 +659,9 @@ void MIR_Validate(const StaticTraitResolve& resolve, const ::HIR::ItemPath& path
+             }
+-            m.monomorph_type(sp, ty, /*allow_infer=*/false);
++            // (nfcxx) This is for its checks. The one that applies to a type without parameters does not need a copy.
++            if( monomorphise_type_needed(ty) ) {
++                m.monomorph_type(sp, ty, /*allow_infer=*/false);
++            }
++            else {
++                MIR_ASSERT(state, !visit_ty_with(ty, [](const ::HIR::TypeRef& t){ return t.data().is_Infer(); }), "Unexpected ivar seen - " << ty);
++            }
+         }
+diff --git a/src/mir/helpers.cpp b/src/mir/helpers.cpp
+index 75de132..a10141b 100644
+--- a/src/mir/helpers.cpp
++++ b/src/mir/helpers.cpp
+@@ -484,3 +484,3 @@ namespace visit {
+ 
+-    bool visit_mir_lvalue(const ::MIR::LValue& lv, ValUsage u, ::std::function<bool(const ::MIR::LValue& , ValUsage)> cb)
++    bool visit_mir_lvalue(const ::MIR::LValue& lv, ValUsage u, const ::std::function<bool(const ::MIR::LValue& , ValUsage)>& cb)
+     {
+@@ -490,3 +490,3 @@ namespace visit {
+ 
+-    bool visit_mir_lvalue(const ::MIR::Param& p, ValUsage u, ::std::function<bool(const ::MIR::LValue& , ValUsage)> cb)
++    bool visit_mir_lvalue(const ::MIR::Param& p, ValUsage u, const ::std::function<bool(const ::MIR::LValue& , ValUsage)>& cb)
+     {
+@@ -496,3 +496,3 @@ namespace visit {
+ 
+-    bool visit_mir_lvalues(const ::MIR::RValue& rval, ::std::function<bool(const ::MIR::LValue& , ValUsage)> cb)
++    bool visit_mir_lvalues(const ::MIR::RValue& rval, const ::std::function<bool(const ::MIR::LValue& , ValUsage)>& cb)
+     {
+@@ -502,3 +502,3 @@ namespace visit {
+ 
+-    bool visit_mir_lvalues(const ::MIR::Statement& stmt, ::std::function<bool(const ::MIR::LValue& , ValUsage)> cb)
++    bool visit_mir_lvalues(const ::MIR::Statement& stmt, const ::std::function<bool(const ::MIR::LValue& , ValUsage)>& cb)
+     {
+@@ -508,3 +508,3 @@ namespace visit {
+ 
+-    bool visit_mir_lvalues(const ::MIR::Terminator& term, ::std::function<bool(const ::MIR::LValue& , ValUsage)> cb)
++    bool visit_mir_lvalues(const ::MIR::Terminator& term, const ::std::function<bool(const ::MIR::LValue& , ValUsage)>& cb)
+     {
+@@ -514,3 +514,3 @@ namespace visit {
+     /*
+-    void visit_mir_lvalues_mut(::MIR::TypeResolve& state, ::MIR::Function& fcn, ::std::function<bool(::MIR::LValue& , ValUsage)> cb)
++    void visit_mir_lvalues_mut(::MIR::TypeResolve& state, ::MIR::Function& fcn, const ::std::function<bool(::MIR::LValue& , ValUsage)>& cb)
+     {
+@@ -530,3 +530,3 @@ namespace visit {
+     }
+-    void visit_mir_lvalues(::MIR::TypeResolve& state, const ::MIR::Function& fcn, ::std::function<bool(const ::MIR::LValue& , ValUsage)> cb)
++    void visit_mir_lvalues(::MIR::TypeResolve& state, const ::MIR::Function& fcn, const ::std::function<bool(const ::MIR::LValue& , ValUsage)>& cb)
+     {
+@@ -536,3 +536,3 @@ namespace visit {
+ 
+-    void visit_terminator_target_mut(::MIR::Terminator& term, ::std::function<void(::MIR::BasicBlockId&)> cb) {
++    void visit_terminator_target_mut(::MIR::Terminator& term, const ::std::function<void(::MIR::BasicBlockId&)>& cb) {
+         struct TermCbVisitorMut:
+@@ -550,3 +550,3 @@ namespace visit {
+     }
+-    void visit_terminator_target(const ::MIR::Terminator& term, ::std::function<void(const ::MIR::BasicBlockId&)> cb) {
++    void visit_terminator_target(const ::MIR::Terminator& term, const ::std::function<void(const ::MIR::BasicBlockId&)>& cb) {
+         visit_terminator_target_mut(const_cast<::MIR::Terminator&>(term), cb);
+diff --git a/src/mir/helpers.hpp b/src/mir/helpers.hpp
+index 51a2efe..0e8b561 100644
+--- a/src/mir/helpers.hpp
++++ b/src/mir/helpers.hpp
+@@ -220,10 +220,10 @@ namespace visit {
+ 
+-    extern bool visit_mir_lvalue(const ::MIR::LValue& lv, ValUsage u, ::std::function<bool(const ::MIR::LValue& , ValUsage)> cb);
+-    extern bool visit_mir_lvalue(const ::MIR::Param& p, ValUsage u, ::std::function<bool(const ::MIR::LValue& , ValUsage)> cb);
+-    extern bool visit_mir_lvalues(const ::MIR::RValue& rval, ::std::function<bool(const ::MIR::LValue& , ValUsage)> cb);
+-    extern bool visit_mir_lvalues(const ::MIR::Statement& stmt, ::std::function<bool(const ::MIR::LValue& , ValUsage)> cb);
+-    extern bool visit_mir_lvalues(const ::MIR::Terminator& term, ::std::function<bool(const ::MIR::LValue& , ValUsage)> cb);
+-
+-    extern void visit_terminator_target_mut(::MIR::Terminator& term, ::std::function<void(::MIR::BasicBlockId&)> cb);
+-    extern void visit_terminator_target(const ::MIR::Terminator& term, ::std::function<void(const ::MIR::BasicBlockId&)> cb);
++    extern bool visit_mir_lvalue(const ::MIR::LValue& lv, ValUsage u, const ::std::function<bool(const ::MIR::LValue& , ValUsage)>& cb);
++    extern bool visit_mir_lvalue(const ::MIR::Param& p, ValUsage u, const ::std::function<bool(const ::MIR::LValue& , ValUsage)>& cb);
++    extern bool visit_mir_lvalues(const ::MIR::RValue& rval, const ::std::function<bool(const ::MIR::LValue& , ValUsage)>& cb);
++    extern bool visit_mir_lvalues(const ::MIR::Statement& stmt, const ::std::function<bool(const ::MIR::LValue& , ValUsage)>& cb);
++    extern bool visit_mir_lvalues(const ::MIR::Terminator& term, const ::std::function<bool(const ::MIR::LValue& , ValUsage)>& cb);
++
++    extern void visit_terminator_target_mut(::MIR::Terminator& term, const ::std::function<void(::MIR::BasicBlockId&)>& cb);
++    extern void visit_terminator_target(const ::MIR::Terminator& term, const ::std::function<void(const ::MIR::BasicBlockId&)>& cb);
+ 
+diff --git a/src/mir/optimise.cpp b/src/mir/optimise.cpp
+index 5d1c779..f7f9254 100644
+--- a/src/mir/optimise.cpp
++++ b/src/mir/optimise.cpp
+@@ -38,2 +38,5 @@
+ // ----
++// (nfcxx) Set by a pass that changes a function in a way that it does not return true for (which would make another round):
++// passes that had nothing to do before may have now.
++static bool s_quiet_change = false;
+ bool MIR_Optimise_BlockSimplify(::MIR::TypeResolve& state, ::MIR::Function& fcn);
+@@ -175,2 +178,32 @@ void MIR_Optimise(const StaticTraitResolve& resolve, const ::HIR::ItemPath& path
+ 
++    // (nfcxx) A pass that found nothing to do has nothing to do until another one changes the function: the last round, in
++    // which none does, is then the passes before the last change.
++    unsigned int version = 1;
++    unsigned int nothing_at[16] = {0};
++    auto run = [&](unsigned int slot, bool (*pass)(::MIR::TypeResolve&, ::MIR::Function&))->bool {
++        if( nothing_at[slot] == version )
++            return false;
++#ifdef NFCXX_CHECK_PASSES
++        std::stringstream before, after; MIR_Dump_Fcn(before, fcn);
++        s_quiet_change = false;
++        const bool rv = pass(state, fcn);
++        MIR_Dump_Fcn(after, fcn);
++        if( !rv && !s_quiet_change && before.str() != after.str() ) fprintf(stderr, "@@silent change by pass %u\n", slot);
++        if( rv && before.str() == after.str() ) fprintf(stderr, "@@no change by pass %u\n", slot);
++        if( rv ) {
++#else
++        s_quiet_change = false;
++        if( pass(state, fcn) ) {
++#endif
++            version ++;
++            return true;
++        }
++        if( s_quiet_change ) {
++            version ++;
++            return false;
++        }
++        nothing_at[slot] = version;
++        return false;
++        };
++
+     bool change_happened;
+@@ -185,3 +218,3 @@ void MIR_Optimise(const StaticTraitResolve& resolve, const ::HIR::ItemPath& path
+         // >> Simplify call graph (removes gotos to blocks with a single use)
+-        if( MIR_Optimise_BlockSimplify(state, fcn) )
++        if( run(0, MIR_Optimise_BlockSimplify) )
+         {
+@@ -198,3 +231,3 @@ void MIR_Optimise(const StaticTraitResolve& resolve, const ::HIR::ItemPath& path
+         // >> Apply known constants
+-        if( MIR_Optimise_ConstPropagate(state, fcn) )
++        if( run(1, MIR_Optimise_ConstPropagate) )
+         {
+@@ -210,6 +243,6 @@ void MIR_Optimise(const StaticTraitResolve& resolve, const ::HIR::ItemPath& path
+         // >> Attempt to remove useless temporaries
+-        if( MIR_Optimise_DeTemporary(state, fcn) )
++        if( run(2, MIR_Optimise_DeTemporary) )
+         {
+             // - Run until no changes
+-            while( MIR_Optimise_DeTemporary(state, fcn) )
++            while( run(2, MIR_Optimise_DeTemporary) )
+             {
+@@ -230,3 +263,3 @@ void MIR_Optimise(const StaticTraitResolve& resolve, const ::HIR::ItemPath& path
+         // >> Split apart aggregates that are never used such (Written once, never used directly)
+-        if( MIR_Optimise_SplitAggregates(state, fcn) )
++        if( run(3, MIR_Optimise_SplitAggregates) )
+         {
+@@ -244,3 +277,3 @@ void MIR_Optimise(const StaticTraitResolve& resolve, const ::HIR::ItemPath& path
+         //   - Undoes the inefficiencies from the `match (a, b) { ... }` pattern
+-        if( MIR_Optimise_PropagateKnownValues(state, fcn) )
++        if( run(4, MIR_Optimise_PropagateKnownValues) )
+         {
+@@ -259,6 +292,6 @@ void MIR_Optimise(const StaticTraitResolve& resolve, const ::HIR::ItemPath& path
+         // >> Propagate/remove dead assignments
+-        if( MIR_Optimise_PropagateSingleAssignments(state, fcn) )
++        if( run(5, MIR_Optimise_PropagateSingleAssignments) )
+         {
+             // - Run until no changes
+-            while( MIR_Optimise_PropagateSingleAssignments(state, fcn) )
++            while( run(5, MIR_Optimise_PropagateSingleAssignments) )
+             {
+@@ -285,3 +318,3 @@ void MIR_Optimise(const StaticTraitResolve& resolve, const ::HIR::ItemPath& path
+         // >> Combine Duplicate Blocks
+-        if( MIR_Optimise_UnifyBlocks(state, fcn) )
++        if( run(6, MIR_Optimise_UnifyBlocks) )
+         {
+@@ -296,3 +329,3 @@ void MIR_Optimise(const StaticTraitResolve& resolve, const ::HIR::ItemPath& path
+         // >> Remove assignments of unsed drop flags
+-        if( MIR_Optimise_DeadDropFlags(state, fcn) )
++        if( run(7, MIR_Optimise_DeadDropFlags) )
+         {
+@@ -307,3 +340,3 @@ void MIR_Optimise(const StaticTraitResolve& resolve, const ::HIR::ItemPath& path
+         // >> Remove assignments that are never read
+-        if( MIR_Optimise_DeadAssignments(state, fcn) )
++        if( run(8, MIR_Optimise_DeadAssignments) )
+         {
+@@ -318,3 +351,3 @@ void MIR_Optimise(const StaticTraitResolve& resolve, const ::HIR::ItemPath& path
+         // >> Remove no-op assignments
+-        if( MIR_Optimise_NoopRemoval(state, fcn) )
++        if( run(9, MIR_Optimise_NoopRemoval) )
+         {
+@@ -330,3 +363,3 @@ void MIR_Optimise(const StaticTraitResolve& resolve, const ::HIR::ItemPath& path
+         // >> Remove re-borrow operations that don't need to exist
+-        if( MIR_Optimise_UselessReborrows(state, fcn) )
++        if( run(10, MIR_Optimise_UselessReborrows) )
+         {
+@@ -342,3 +375,3 @@ void MIR_Optimise(const StaticTraitResolve& resolve, const ::HIR::ItemPath& path
+         // >> If the first statement of a block is an assignment, and the last op of the previous is to that assignment's source, move up.
+-        if( MIR_Optimise_GotoAssign(state, fcn) )
++        if( run(11, MIR_Optimise_GotoAssign) )
+         {
+@@ -360,2 +393,3 @@ void MIR_Optimise(const StaticTraitResolve& resolve, const ::HIR::ItemPath& path
+                 MIR_Cleanup(resolve, path, fcn, args, ret_type);
++                version ++;
+                 //MIR_Dump_Fcn(::std::cout, fcn);
+@@ -384,3 +418,3 @@ void MIR_Optimise(const StaticTraitResolve& resolve, const ::HIR::ItemPath& path
+ 
+-        if( MIR_Optimise_GarbageCollect_Partial(state, fcn) )
++        if( run(12, MIR_Optimise_GarbageCollect_Partial) )
+         {
+@@ -452,3 +486,3 @@ namespace
+ 
+-    bool visit_mir_lvalues_inner(const ::MIR::LValue& lv, ValUsage u, ::std::function<bool(const ::MIR::LValue& , ValUsage)> cb)
++    bool visit_mir_lvalues_inner(const ::MIR::LValue& lv, ValUsage u, const ::std::function<bool(const ::MIR::LValue& , ValUsage)>& cb)
+     {
+@@ -468,3 +502,3 @@ namespace
+     }
+-    bool visit_mir_lvalue_mut(::MIR::LValue& lv, ValUsage u, ::std::function<bool(::MIR::LValue::MRef& , ValUsage)> cb)
++    bool visit_mir_lvalue_mut(::MIR::LValue& lv, ValUsage u, const ::std::function<bool(::MIR::LValue::MRef& , ValUsage)>& cb)
+     {
+@@ -506,3 +540,3 @@ namespace
+     }
+-    bool visit_mir_lvalue_raw_mut(::MIR::LValue& lv, ValUsage u, ::std::function<bool(::MIR::LValue& , ValUsage)> cb)
++    bool visit_mir_lvalue_raw_mut(::MIR::LValue& lv, ValUsage u, const ::std::function<bool(::MIR::LValue& , ValUsage)>& cb)
+     {
+@@ -511,3 +545,3 @@ namespace
+ 
+-    bool visit_mir_lvalue_mut(::MIR::Param& p, ValUsage u, ::std::function<bool(::MIR::LValue& , ValUsage)> cb)
++    bool visit_mir_lvalue_mut(::MIR::Param& p, ValUsage u, const ::std::function<bool(::MIR::LValue& , ValUsage)>& cb)
+     {
+@@ -523,3 +557,3 @@ namespace
+ 
+-    bool visit_mir_lvalues_mut(::MIR::RValue& rval, ::std::function<bool(::MIR::LValue& , ValUsage)> cb)
++    bool visit_mir_lvalues_mut(::MIR::RValue& rval, const ::std::function<bool(::MIR::LValue& , ValUsage)>& cb)
+     {
+@@ -580,3 +614,3 @@ namespace
+     }
+-    bool visit_mir_lvalues(const ::MIR::RValue& rval, ::std::function<bool(const ::MIR::LValue& , ValUsage)> cb)
++    bool visit_mir_lvalues(const ::MIR::RValue& rval, const ::std::function<bool(const ::MIR::LValue& , ValUsage)>& cb)
+     {
+@@ -585,3 +619,3 @@ namespace
+ 
+-    bool visit_mir_lvalues_mut(::MIR::Statement& stmt, ::std::function<bool(::MIR::LValue& , ValUsage)> cb)
++    bool visit_mir_lvalues_mut(::MIR::Statement& stmt, const ::std::function<bool(::MIR::LValue& , ValUsage)>& cb)
+     {
+@@ -631,3 +665,3 @@ namespace
+     }
+-    bool visit_mir_lvalues(const ::MIR::Statement& stmt, ::std::function<bool(const ::MIR::LValue& , ValUsage)> cb)
++    bool visit_mir_lvalues(const ::MIR::Statement& stmt, const ::std::function<bool(const ::MIR::LValue& , ValUsage)>& cb)
+     {
+@@ -636,3 +670,3 @@ namespace
+ 
+-    bool visit_mir_lvalues_mut(::MIR::Terminator& term, ::std::function<bool(::MIR::LValue& , ValUsage)> cb)
++    bool visit_mir_lvalues_mut(::MIR::Terminator& term, const ::std::function<bool(::MIR::LValue& , ValUsage)>& cb)
+     {
+@@ -670,3 +704,3 @@ namespace
+     }
+-    bool visit_mir_lvalues(const ::MIR::Terminator& term, ::std::function<bool(const ::MIR::LValue& , ValUsage)> cb)
++    bool visit_mir_lvalues(const ::MIR::Terminator& term, const ::std::function<bool(const ::MIR::LValue& , ValUsage)>& cb)
+     {
+@@ -675,3 +709,3 @@ namespace
+ 
+-    void visit_mir_lvalues_mut(::MIR::TypeResolve& state, ::MIR::Function& fcn, ::std::function<bool(::MIR::LValue& , ValUsage)> cb)
++    void visit_mir_lvalues_mut(::MIR::TypeResolve& state, ::MIR::Function& fcn, const ::std::function<bool(::MIR::LValue& , ValUsage)>& cb)
+     {
+@@ -691,3 +725,3 @@ namespace
+     }
+-    void visit_mir_lvalues(::MIR::TypeResolve& state, const ::MIR::Function& fcn, ::std::function<bool(const ::MIR::LValue& , ValUsage)> cb)
++    void visit_mir_lvalues(::MIR::TypeResolve& state, const ::MIR::Function& fcn, const ::std::function<bool(const ::MIR::LValue& , ValUsage)>& cb)
+     {
+@@ -818,3 +852,3 @@ namespace
+ 
+-    void visit_terminator_target_mut(::MIR::Terminator& term, ::std::function<void(::MIR::BasicBlockId&)> cb) {
++    void visit_terminator_target_mut(::MIR::Terminator& term, const ::std::function<void(::MIR::BasicBlockId&)>& cb) {
+         TU_MATCH_HDRA( (term), {)
+@@ -851,3 +885,3 @@ namespace
+     }
+-    void visit_terminator_target(const ::MIR::Terminator& term, ::std::function<void(const ::MIR::BasicBlockId&)> cb) {
++    void visit_terminator_target(const ::MIR::Terminator& term, const ::std::function<void(const ::MIR::BasicBlockId&)>& cb) {
+         visit_terminator_target_mut(const_cast<::MIR::Terminator&>(term), cb);
+@@ -873,3 +907,3 @@ namespace
+ 
+-    void visit_blocks_mut(::MIR::TypeResolve& state, ::MIR::Function& fcn, ::std::function<void(::MIR::BasicBlockId, ::MIR::BasicBlock&)> cb)
++    void visit_blocks_mut(::MIR::TypeResolve& state, ::MIR::Function& fcn, const ::std::function<void(::MIR::BasicBlockId, ::MIR::BasicBlock&)>& cb)
+     {
+@@ -893,3 +927,3 @@ namespace
+     }
+-    void visit_blocks(::MIR::TypeResolve& state, const ::MIR::Function& fcn, ::std::function<void(::MIR::BasicBlockId, const ::MIR::BasicBlock&)> cb) {
++    void visit_blocks(::MIR::TypeResolve& state, const ::MIR::Function& fcn, const ::std::function<void(::MIR::BasicBlockId, const ::MIR::BasicBlock&)>& cb) {
+         visit_blocks_mut(state, const_cast<::MIR::Function&>(fcn), [cb](auto id, auto& blk){ cb(id, blk); });
+@@ -1088,4 +1122,4 @@ bool MIR_Optimise_BlockSimplify(::MIR::TypeResolve& state, ::MIR::Function& fcn)
+ 
+-    // NOTE: Not strictly true, but these can't trigger other optimisations
+-    return false;
++    // NOTE: These can't trigger other optimisations (the caller does not count them as a change that needs another round)
++    return changed;
+ }
+@@ -4380,2 +4414,3 @@ bool MIR_Optimise_ConstPropagate(::MIR::TypeResolve& state, ::MIR::Function& fcn
+                     {
++                        s_quiet_change = true;
+                         if( it->second ) {
+@@ -5317,2 +5352,3 @@ bool MIR_Optimise_PropagateSingleAssignments(::MIR::TypeResolve& state, ::MIR::F
+                             DEBUG(state << se->dst << " set to itself, removing write");
++                            s_quiet_change = true;
+                             it = block.statements.erase(it)-1;
+@@ -5328,2 +5364,3 @@ bool MIR_Optimise_PropagateSingleAssignments(::MIR::TypeResolve& state, ::MIR::F
+                             DEBUG(state << se->dst << " only written, removing write");
++                            s_quiet_change = true;
+                             it = block.statements.erase(it)-1;
+@@ -5577,2 +5614,3 @@ bool MIR_Optimise_NoopRemoval(::MIR::TypeResolve& state, ::MIR::Function& fcn)
+                             it2->as_Assign().src = std::move(src_lv);
++                            s_quiet_change = true;
+                             break;
+@@ -5613,2 +5651,3 @@ bool MIR_Optimise_NoopRemoval(::MIR::TypeResolve& state, ::MIR::Function& fcn)
+                             it2->as_Assign().src = src_lv.clone();
++                            s_quiet_change = true;
+                             break;
+diff --git a/src/trans/enumerate.cpp b/src/trans/enumerate.cpp
+index 077770a..ec49990 100644
+--- a/src/trans/enumerate.cpp
++++ b/src/trans/enumerate.cpp
+@@ -9,2 +9,3 @@
+  */
++#include <unordered_map>
+ #include "main_bindings.hpp"
+@@ -872,2 +873,5 @@ namespace
+         ::std::set< const ::HIR::TypeRef*, PtrComp> active_set;
++        // (nfcxx) The types that need no further visit, by their (shared) data: most visits are of one of them. The
++        // reference keeps the data where it is.
++        ::std::unordered_map<const void*, ::HIR::TypeRef>   done;
+ 
+@@ -936,2 +940,5 @@ namespace
+         {
++            if( done.count(&ty.data()) ) {
++                return ;
++            }
+             Span    sp;
+@@ -945,2 +952,4 @@ namespace
+                     {
++                        if( it->second == false )
++                            done.insert(::std::make_pair( static_cast<const void*>(&ty.data()), ty.clone() ));
+                         // Return early
+diff --git a/src/trans/monomorphise.cpp b/src/trans/monomorphise.cpp
+index 568ed09..22643ed 100644
+--- a/src/trans/monomorphise.cpp
++++ b/src/trans/monomorphise.cpp
+@@ -150,4 +150,4 @@ void Trans_Monomorphise_ListFunction(::StaticTraitResolve& resolve, TransList_Fu
+         MIR_Cleanup(resolve, ip, *mir, args, ret_type);
++        // (its last step is to validate the result)
+         MIR_Optimise(resolve, ip, *mir, args, ret_type, /*do_inline*/false);
+-        MIR_Validate(resolve, ip, *mir, args, ret_type);
+ 
