@@ -1113,7 +1113,11 @@ end
 module RbConfig
   CONFIG = {
     "host_os" => "linux", "target_os" => "linux", "arch" => "x86_64-linux", "ruby_version" => "4.0.0", "MAJOR" => "4",
-    "MINOR" => "0", "TEENY" => "0", "libdir" => "/usr/local/lib", "bindir" => "/usr/local/bin", "EXEEXT" => "",
+    "MINOR" => "0", "TEENY" => "0", "libdir" => "/usr/local/lib", "prefix" => "/usr/local",
+    "exec_prefix" => "/usr/local", "rubylibprefix" => "/usr/local/lib/ruby", "rubylibdir" => "/usr/local/lib/ruby/4.0.0",
+    "rubyarchdir" => "/usr/local/lib/ruby/4.0.0/x86_64-linux", "archdir" => "/usr/local/lib/ruby/4.0.0/x86_64-linux",
+    "sitelibdir" => "/usr/local/lib/ruby/site_ruby/4.0.0", "vendorlibdir" => "/usr/local/lib/ruby/vendor_ruby/4.0.0", "SOEXT" => "so",
+    "bindir" => "/usr/local/bin", "EXEEXT" => "",
     "ruby_install_name" => "ruby", "RUBY_INSTALL_NAME" => "ruby", "DLEXT" => "so",
     "host_cpu" => "x86_64", "target_cpu" => "x86_64", "RUBY_SO_NAME" => "ruby", "EXECUTABLE_EXTS" => "", "UNICODE_VERSION" => "17.0.0"
   }.freeze
@@ -2617,17 +2621,780 @@ module Gem
   end
 end
 
-# Marshal: the runtime has none (mruby-marshal is a C gem it does not link): the constant exists, so a gem that lists it
-# (ActiveSupport::Messages::Metadata's ENVELOPE_SERIALIZERS) loads, and a dump or a load raises NotImplementedError
+# Marshal (CRuby's marshal.c, format 4.8): the bytes that CRuby writes and reads. The classes and the instance variables that a load names
+# are looked up at run time, on the dynamic path (const_get, instance_variable_set), and what it allocates runs no initialize, as in CRuby.
+# Not dumped: an Encoding, a Random, the locations of a raised exception, and an extended module that has no method of its own.
 module Marshal
   MAJOR_VERSION = 4
   MINOR_VERSION = 8
 
-  def self.dump(object, *args) = raise(NotImplementedError, "Marshal.dump is not in a closed program")
-  def self.load(source, *args) = raise(NotImplementedError, "Marshal.load is not in a closed program")
+  def self.dump(object, io = nil, limit = nil)
+    if io.nil? || Integer === io
+      limit = io unless io.nil?
+      io = nil
+    elsif !io.respond_to?(:write)
+      raise TypeError, "instance of IO needed"
+    end
+    bytes = Dumper.new.dump(object, limit || -1)
+    return bytes if io.nil?
+
+    io.binmode if io.respond_to?(:binmode)
+    io.write(bytes)
+    io
+  end
+
+  def self.load(source, proc = nil, freeze: false)
+    if source.respond_to?(:to_str)
+      source = source.to_str
+    elsif source.respond_to?(:getbyte) && source.respond_to?(:read)
+      return Loader.new(nil, source, proc, freeze).load
+    else
+      raise TypeError, "instance of IO needed"
+    end
+    Loader.new(source, nil, proc, freeze).load
+  end
+
   class << self
     alias restore load
   end
+
+  # (included nowhere: a closed program may define none of these names, and a send of a name that no method has does not lower)
+  module Hooks
+    def marshal_dump = nil
+    def marshal_load(value) = value
+    def _dump(limit) = limit
+    def _load(text) = text
+  end
+
+  class Dumper
+    def initialize
+      @out = "".b
+      @symbols = {}
+      @objects = {}.compare_by_identity
+      @count = 0
+      @shared = {}
+    end
+
+    def dump(object, limit)
+      @out << 4 << 8
+      write(object, limit)
+      @out
+    end
+
+    private
+
+    def long(n)
+      if n == 0 then @out << 0
+      elsif n > 0 && n < 123 then @out << n + 5
+      elsif n < 0 && n > -124 then @out << ((n - 5) & 255)
+      else
+        bytes = []
+        rest = n
+        until rest == 0 || rest == -1
+          bytes << (rest & 255)
+          rest >>= 8
+        end
+        @out << (n < 0 ? 256 - bytes.size : bytes.size)
+        bytes.each { |b| @out << b }
+      end
+    end
+
+    def bytes(string)
+      long(string.bytesize)
+      @out << string.b
+    end
+
+    def symbol(sym)
+      index = @symbols[sym]
+      if index
+        @out << ";"
+        return long(index)
+      end
+      text = sym.name
+      @symbols[sym] = @symbols.size
+      wide = !text.ascii_only? && text.encoding != Encoding::BINARY
+      @out << "I" if wide
+      @out << ":"
+      bytes(text)
+      return unless wide
+
+      long(1)
+      encoding(text, -1)
+    end
+
+    # (a name String that CRuby has one of: an encoding's, a time zone's)
+    def shared(text) = (@shared[text] ||= text.dup)
+
+    def encoding(string, limit)
+      case string.encoding
+      when Encoding::UTF_8
+        symbol(:E)
+        @out << "T"
+      when Encoding::US_ASCII
+        symbol(:E)
+        @out << "F"
+      else
+        symbol(:encoding)
+        write(shared(string.encoding.to_s.b), limit)
+      end
+    end
+
+    def class_name(klass)
+      name = klass.name
+      raise TypeError, "can't dump anonymous #{Class === klass ? "class" : "module"} #{klass.inspect}" if name.nil?
+
+      name
+    end
+
+    def entry(object)
+      @objects[object] = @count
+      @count += 1
+    end
+
+    def extensions(object)
+      return if object.singleton_methods.empty?
+      raise TypeError, "singleton can't be dumped" unless object.singleton_methods(false).empty?
+
+      (object.singleton_class.ancestors - object.class.ancestors).each do |mod|
+        next if Class === mod
+
+        @out << "e"
+        symbol(class_name(mod).to_sym)
+      end
+    end
+
+    def head(object, type)
+      extensions(object)
+      @out << type
+      symbol(class_name(object.class).to_sym)
+    end
+
+    def ivars(object, names, limit)
+      names.each do |name|
+        symbol(name)
+        write(object.instance_variable_get(name), limit)
+      end
+    end
+
+    # an object of a core type: its bytes between I and the variables, a String's or a Regexp's encoding among them
+    def core(object, base, limit, text = nil)
+      names = object.frozen? && object.instance_of?(base) ? [] : object.instance_variables
+      encoded = text && text.encoding != Encoding::BINARY
+      @out << "I" if encoded || !names.empty?
+      extensions(object) unless object.instance_of?(base)
+      unless object.instance_of?(base)
+        @out << "C"
+        symbol(class_name(object.class).to_sym)
+      end
+      yield
+      return unless encoded || !names.empty?
+
+      long(names.size + (encoded ? 1 : 0))
+      encoding(text, limit) if encoded
+      ivars(object, names, limit)
+    end
+
+    def integer(n)
+      return (@out << "i"; long(n)) if n >= -0x40000000 && n < 0x40000000
+
+      @count += 1 if n >= -(1 << 62) && n < (1 << 62)
+      entry(n) unless n >= -(1 << 62) && n < (1 << 62)
+      @out << "l" << (n < 0 ? "-" : "+")
+      n = n.abs
+      shorts = []
+      while n > 0
+        shorts << (n & 0xffff)
+        n >>= 16
+      end
+      long(shorts.size)
+      shorts.each { |s| @out << (s & 255) << (s >> 8) }
+    end
+
+    def float(f)
+      return "nan" if f.nan?
+      return f > 0 ? "inf" : "-inf" if f.infinite?
+
+      text = f.to_s
+      sign = text.start_with?("-") ? "-" : ""
+      number, exponent = text.delete_prefix("-").split("e")
+      whole, part = number.split(".")
+      digits = whole + part
+      point = whole.size + exponent.to_i
+      stripped = digits.sub(/\A0+/, "")
+      point -= digits.size - stripped.size
+      digits = stripped.sub(/0+\z/, "")
+      return sign + "0" if digits.empty?
+
+      if point < -3 || point > digits.size
+        sign + digits[0] + (digits.size > 1 ? "." + digits[1..] : "") + "e#{point - 1}"
+      elsif point > 0
+        sign + digits[0, point] + (digits.size > point ? "." + digits[point..] : "")
+      else
+        sign + "0." + "0" * -point + digits
+      end
+    end
+
+    def time(t, limit)
+      utc = t.getutc
+      year = utc.year - 1900
+      raise ArgumentError, "year too big to marshal: #{utc.year} UTC" unless year.between?(0, 0xffff)
+
+      high = 1 << 31 | (t.utc? ? 1 << 30 : 0) | year << 14 | (utc.month - 1) << 10 | utc.day << 5 | utc.hour
+      low = utc.min << 26 | utc.sec << 20 | utc.usec
+      nano = utc.nsec % 1000
+      extra = []
+      extra << [:offset, t.utc_offset] unless t.utc?
+      if nano != 0
+        digits = [(nano / 100) << 4 | nano / 10 % 10, (nano % 10) << 4]
+        digits.pop if digits[1] == 0
+        extra << [:nano_num, nano] << [:nano_den, 1] << [:submicro, digits.pack("C*")]
+      end
+      zone = t.zone
+      extra << [:zone, zone && shared(zone.dup.force_encoding(zone.ascii_only? ? "US-ASCII" : "UTF-8"))]
+      names = t.instance_variables
+      @out << "I"
+      head(t, "u")
+      bytes([high, low].pack("VV"))
+      long(names.size + extra.size)
+      ivars(t, names, limit)
+      extra.each do |name, value|
+        symbol(name)
+        write(value, limit)
+      end
+      entry(t)
+    end
+
+    def plain(object, limit)
+      extra =
+        case object
+        when Range then [[:excl, object.exclude_end?], [:begin, object.begin], [:end, object.end]]
+        when Exception
+          more = [[:mesg, object.message.equal?(object.class.name) ? nil : object.message], [:bt, object.backtrace]]
+          more << [:name, object.name] if NameError === object
+          more
+        else []
+        end
+      names = object.instance_variables
+      head(object, "o")
+      long(names.size + extra.size)
+      extra.each do |name, value|
+        symbol(name)
+        write(value, limit)
+      end
+      ivars(object, names, limit)
+    end
+
+    def set(object, limit)
+      names = object.instance_variables
+      head(object, "o")
+      long(names.size + 1)
+      symbol(:@hash)
+      @out << "}"
+      @count += 1
+      long(object.size)
+      object.each do |value|
+        write(value, limit)
+        @out << "T"
+      end
+      @out << "F"
+      ivars(object, names, limit)
+    end
+
+    def struct(object, limit)
+      names = object.frozen? ? [] : object.instance_variables
+      members = object.to_h
+      @out << "I" unless names.empty?
+      head(object, "S")
+      long(members.size)
+      members.each do |name, value|
+        symbol(name)
+        write(value, limit)
+      end
+      return if names.empty?
+
+      long(names.size)
+      ivars(object, names, limit)
+    end
+
+    def hash(object, limit)
+      raise TypeError, "can't dump hash with default proc" if object.default_proc
+
+      if object.compare_by_identity?
+        @out << "C"
+        symbol(:Hash)
+      end
+      default = object.default
+      @out << (default.nil? ? "{" : "}")
+      long(object.size)
+      object.each_pair do |key, value|
+        write(key, limit)
+        write(value, limit)
+      end
+      write(default, limit) unless default.nil?
+    end
+
+    def write(object, limit)
+      raise ArgumentError, "exceed depth limit" if limit == 0
+
+      case object
+      when nil then return @out << "0"
+      when true then return @out << "T"
+      when false then return @out << "F"
+      when Symbol then return symbol(object)
+      when Integer
+        return integer(object) if object >= -0x40000000 && object < (1 << 62)
+      end
+      index = @objects[object]
+      if index
+        @out << "@"
+        return long(index)
+      end
+      return integer(object) if Integer === object
+
+      limit -= 1
+      if Float === object
+        entry(object)
+        @out << "f"
+        return bytes(float(object))
+      end
+      if object.respond_to?(:marshal_dump, true)
+        entry(object)
+        value = object.__send__(:marshal_dump)
+        head(object, "U")
+        return write(value, limit)
+      end
+      return time(object, limit) if Time === object
+
+      if object.respond_to?(:_dump, true)
+        value = object.__send__(:_dump, limit)
+        raise TypeError, "_dump() must return string" unless String === value
+
+        names = value.instance_variables
+        encoded = value.encoding != Encoding::BINARY
+        @out << "I" if encoded || !names.empty?
+        head(object, "u")
+        bytes(value)
+        if encoded || !names.empty?
+          long(names.size + (encoded ? 1 : 0))
+          encoding(value, limit) if encoded
+          ivars(value, names, limit)
+        end
+        return entry(object)
+      end
+      entry(object)
+      case object
+      when String
+        core(object, String, limit, object) do
+          @out << '"'
+          bytes(object)
+        end
+      when Array
+        core(object, Array, limit) do
+          @out << "["
+          long(object.size)
+          object.each { |value| write(value, limit) }
+        end
+      when Hash
+        core(object, Hash, limit) { hash(object, limit) }
+      when Regexp
+        source = object.source
+        source = source.dup.force_encoding("US-ASCII") if source.ascii_only? && object.options & 16 == 0
+        core(object, Regexp, limit, source) do
+          @out << "/"
+          bytes(source)
+          @out << (source.ascii_only? ? object.options : object.options | 16)
+        end
+      when Class, Module
+        raise TypeError, "singleton class can't be dumped" if Class === object && object.singleton_class?
+
+        name = class_name(object)
+        @out << (Class === object ? "c" : "m")
+        bytes(name)
+      when Rational, Complex
+        @out << "U"
+        symbol(object.class.name.to_sym)
+        write(Rational === object ? [object.numerator, object.denominator] : [object.real, object.imaginary], limit)
+      when Struct, Data then struct(object, limit)
+      when Set then set(object, limit)
+      when IO, MatchData then raise TypeError, "can't dump #{class_name(object.class)}"
+      when Proc, Method, UnboundMethod, Thread, Thread::Mutex, Thread::Queue, ConditionVariable, Enumerator, Encoding, Random, Binding, Fiber
+        raise TypeError, "no _dump_data is defined for class #{class_name(object.class)}"
+      else plain(object, limit)
+      end
+    end
+  end
+
+  class Loader
+    def initialize(source, io, proc, freeze)
+      @source = source
+      @io = io
+      @at = 0
+      @proc = proc
+      @freeze = freeze
+      @symbols = []
+      @objects = []
+    end
+
+    def load
+      major = byte
+      minor = byte
+      if major != MAJOR_VERSION || minor > MINOR_VERSION
+        raise TypeError, "incompatible marshal file format (can't be read)\n\tformat version 4.8 required; #{major}.#{minor} given"
+      end
+      read
+    end
+
+    private
+
+    def short = raise(ArgumentError, "marshal data too short")
+
+    def byte
+      return @io.getbyte || raise(EOFError, "end of file reached") if @io
+
+      b = @source.getbyte(@at) || short
+      @at += 1
+      b
+    end
+
+    def take(count)
+      return "".b if count == 0
+
+      if @io
+        text = @io.read(count)
+        short if text.nil? || text.bytesize < count
+        return text.b
+      end
+      short if @at + count > @source.bytesize
+      text = @source.byteslice(@at, count).b
+      @at += count
+      text
+    end
+
+    def long
+      c = byte
+      c -= 256 if c > 127
+      return 0 if c == 0
+      return c - 5 if c > 4
+      return c + 5 if c < -4
+
+      n = c > 0 ? 0 : -1 << (8 * -c)
+      c.abs.times { |i| n |= byte << (8 * i) }
+      n
+    end
+
+    def bytes = take(long)
+
+    def symbol
+      case type = byte
+      when 0x49 # I
+        raise ArgumentError, "dump format error for symbol(0x#{type.to_s(16)})" unless byte == 0x3a
+
+        new_symbol(true)
+      when 0x3a then new_symbol(false)
+      when 0x3b then symbol_link
+      else raise ArgumentError, "dump format error for symbol(0x#{type.to_s(16)})"
+      end
+    end
+
+    def symbol_link
+      index = long
+      raise ArgumentError, "bad symbol" if index < 0 || index >= @symbols.size
+
+      @symbols[index]
+    end
+
+    def new_symbol(ivars)
+      text = bytes
+      index = @symbols.size
+      @symbols << nil
+      if ivars
+        long.times { encode(text, symbol, read_plain) }
+      elsif text.ascii_only?
+        text.force_encoding("US-ASCII")
+      end
+      @symbols[index] = text.to_sym
+    end
+
+    def encode(text, name, value)
+      if name == :E then text.force_encoding(value ? "UTF-8" : "US-ASCII")
+      elsif name == :encoding then text.force_encoding(value)
+      else return false
+      end
+      true
+    end
+
+    def constant(name)
+      path = name.to_s
+      done = nil
+      path.split("::").inject(Object) do |scope, part|
+        done = done ? "#{done}::#{part}" : part
+        begin
+          scope.const_get(part)
+        rescue NameError
+          raise ArgumentError, "undefined class/module #{done}"
+        end
+      end
+    end
+
+    def class_of(name)
+      klass = constant(name)
+      raise ArgumentError, "#{name} does not refer to class" unless Class === klass
+
+      klass
+    end
+
+    def ivars_to(object)
+      long.times do
+        name = symbol
+        value = read
+        next if String === object && encode(object, name, value)
+
+        object.instance_variable_set(name, value)
+      end
+    end
+
+    def slot
+      @objects << nil
+      @objects.size - 1
+    end
+
+    # (without the proc or the freezing: the value of an encoding)
+    def read_plain
+      proc = @proc
+      freeze = @freeze
+      @proc = nil
+      @freeze = false
+      read
+    ensure
+      @proc = proc
+      @freeze = freeze
+    end
+
+    def done(value, partial, index = nil)
+      return value if partial
+
+      value = value.freeze if @freeze && !(Module === value)
+      value = @proc.call(value) if @proc
+      @objects[index] = value if index
+      value
+    end
+
+    def read(partial = false, ivars = nil, klass = nil, modules = nil)
+      type = byte
+      case type
+      when 0x30 then done(nil, false)
+      when 0x54 then done(true, false)
+      when 0x46 then done(false, false)
+      when 0x69 then done(long, false)
+      when 0x3a
+        value = new_symbol(ivars && ivars[0])
+        ivars[0] = false if ivars
+        done(value, partial)
+      when 0x3b then done(symbol_link, partial)
+      when 0x40
+        index = long
+        raise ArgumentError, "dump format error (unlinked)" if index < 0 || index >= @objects.size
+
+        value = @objects[index]
+        @proc ? @proc.call(value) : value
+      when 0x49
+        more = [true]
+        index = @objects.size
+        value = read(true, more, klass, modules)
+        ivars_to(value) if more[0]
+        done(value, partial, Symbol === value || index >= @objects.size ? nil : more[1] || index)
+      when 0x65
+        name = symbol
+        mod = constant(name)
+        raise ArgumentError, "#{name} does not refer to module" unless Module === mod && !(Class === mod)
+
+        read(partial, ivars, klass, (modules || []) << mod)
+      when 0x43 then read(partial, ivars, class_of(symbol), modules)
+      else
+        index = type == 0x75 ? nil : slot
+        value = value_of(type, index, ivars, klass, modules)
+        if index.nil?
+          index = slot
+          ivars[1] = index if ivars
+        end
+        @objects[index] = value
+        done(value, partial, index)
+      end
+    end
+
+    def extended(value, modules)
+      modules&.reverse_each { |mod| value.extend(mod) }
+      value
+    end
+
+    def value_of(type, index, ivars, klass, modules)
+      case type
+      when 0x22
+        value = bytes
+        value = klass.allocate.replace(value) if klass
+        extended(value, modules)
+      when 0x66 then to_float(bytes)
+      when 0x6c
+        negative = byte == 0x2d
+        n = 0
+        (long * 2).times { |i| n |= byte << (8 * i) }
+        negative ? -n : n
+      when 0x5b
+        value = klass ? klass.allocate : []
+        @objects[index] = extended(value, modules)
+        long.times { value << read }
+        value
+      when 0x7b, 0x7d
+        value = klass && klass != Hash ? klass.allocate : {}
+        value.compare_by_identity if klass == Hash
+        @objects[index] = extended(value, modules)
+        long.times do
+          key = read
+          value[key] = read
+        end
+        value.default = read if type == 0x7d
+        value
+      when 0x2f
+        source = bytes
+        options = byte
+        if ivars && ivars[0]
+          ivars_to(source)
+          ivars[0] = false
+        end
+        (klass || Regexp).new(source, options)
+      when 0x63, 0x6d, 0x4d
+        name = bytes
+        value = constant(name)
+        raise ArgumentError, "#{name} does not refer to class" if type == 0x63 && !(Class === value)
+        raise ArgumentError, "#{name} does not refer to module" if type == 0x6d && Class === value
+
+        value
+      when 0x53 then read_struct(index, class_of(symbol), modules)
+      when 0x6f then read_object(index, class_of(symbol), modules)
+      when 0x55
+        name = symbol
+        if name == :Rational || name == :Complex
+          one, other = read_plain
+          return name == :Rational ? Rational(one, other) : Complex(one, other)
+        end
+
+        value = extended(class_of(name).allocate, modules)
+        raise TypeError, "instance of #{name} needs to have method 'marshal_load'" unless value.respond_to?(:marshal_load, true)
+
+        @objects[index] = value
+        value.__send__(:marshal_load, read)
+        value
+      when 0x75
+        name = symbol
+        data = bytes
+        return read_time(data, ivars) if name == :Time
+
+        klass = class_of(name)
+        if ivars && ivars[0]
+          ivars_to(data)
+          ivars[0] = false
+        end
+        raise TypeError, "class #{name} needs to have method '_load'" unless klass.respond_to?(:_load, true)
+
+        klass.__send__(:_load, data)
+      else raise ArgumentError, "dump format error(0x#{type.to_s(16)})"
+      end
+    end
+
+    def to_float(text)
+      case text
+      when "nan" then Float::NAN
+      when "inf" then Float::INFINITY
+      when "-inf" then -Float::INFINITY
+      else text.to_f
+      end
+    end
+
+    def read_struct(index, klass, modules)
+      values = {}
+      if klass < Data
+        long.times do
+          name = symbol
+          values[name] = read
+        end
+        return extended(klass.new(**values), modules)
+      end
+      value = extended(klass.allocate, modules)
+      @objects[index] = value
+      count = long
+      raise TypeError, "struct #{klass} not compatible (struct size differs)" if count != klass.members.size
+
+      klass.members.each do |member|
+        name = symbol
+        raise TypeError, "struct #{klass} not compatible (:#{name} for :#{member})" if name != member
+
+        value[member] = read
+      end
+      value
+    end
+
+    def read_object(index, klass, modules)
+      if klass == Range
+        parts = {}
+        long.times do
+          name = symbol
+          parts[name] = read
+        end
+        return Range.new(parts[:begin], parts[:end], parts[:excl])
+      end
+      value = extended(klass.allocate, modules)
+      @objects[index] = value
+      return read_exception(value) if Exception === value
+
+      long.times do
+        name = symbol
+        if name == :@hash && Set === value
+          read_plain.each_key { |key| value.add(key) }
+        else
+          value.instance_variable_set(name, read)
+        end
+      end
+      value
+    end
+
+    def read_exception(value)
+      trace = nil
+      names = {}
+      long.times do
+        name = symbol
+        part = read
+        case name
+        when :mesg then value = value.exception(part) unless part.nil?
+        when :bt then trace = part
+        else names[name] = part if name.start_with?("@")
+        end
+      end
+      names.each_pair { |name, part| value.instance_variable_set(name, part) }
+      value.set_backtrace(trace)
+      value
+    end
+
+    def read_time(data, ivars)
+      more = {}
+      if ivars && ivars[0]
+        long.times do
+          name = symbol
+          more[name] = read_plain
+        end
+        ivars[0] = false
+      end
+      high, low = data.unpack("VV")
+      nano = (low & 0xfffff) * 1000 + (more[:nano_num] || 0) / (more[:nano_den] || 1)
+      utc = Time.utc((high >> 14 & 0xffff) + 1900, (high >> 10 & 15) + 1, high >> 5 & 31, high & 31, low >> 26 & 63, low >> 20 & 63)
+      time = Time.at(utc.to_i, nano, :nsec)
+      if high >> 30 & 1 == 1 then time = time.utc
+      elsif more[:offset] then time = time.localtime(more[:offset]) unless time.utc_offset == more[:offset] && time.zone == more[:zone]
+      end
+      more.each_pair { |name, value| time.instance_variable_set(name, value) if name.start_with?("@") }
+      time
+    end
+  end
+  private_constant :Hooks, :Dumper, :Loader
 end
 
 # OpenSSL: the runtime has no libcrypto. The constants a gem names at load exist (ActiveSupport::MessageEncryptor rescues

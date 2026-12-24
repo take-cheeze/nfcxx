@@ -310,6 +310,46 @@ def private_constants(files)
   [paths, names]
 end
 
+# The strings that Active Support's Module#delegate evaluates (active_support/delegation.rb) for a class body's calls of literal names, in
+# the files that the recorded boot did not run: [{class, line, code}, ...]. A call with a prefix, or whose text depends on what the
+# target is, has none here (its module_eval is refused at run time).
+DELEGATE_RESERVED = %w[class self _ arg args block].freeze
+def delegate_strings(file)
+  found = []
+  visit = lambda do |node, scope|
+    case node
+    when Prism::DefNode, Prism::SingletonClassNode then next
+    when Prism::ClassNode, Prism::ModuleNode
+      inner = node.constant_path.slice
+      scope = inner.start_with?('::') ? inner.delete_prefix('::') : [scope, inner].compact.join('::')
+    when Prism::CallNode
+      *names, options = node.name == :delegate && node.receiver.nil? && scope ? node.arguments&.arguments.to_a : []
+      options = options.is_a?(Prism::KeywordHashNode) ? options.elements.to_h { |e| e.is_a?(Prism::AssocNode) ? [e.key.slice, e.value] : [nil, nil] } : {}
+      target = options['to:']
+      if target.is_a?(Prism::SymbolNode) && !DELEGATE_RESERVED.include?(target.unescaped) && names.any? && names.all?(Prism::SymbolNode) &&
+         (options.keys - %w[to: allow_nil: private:]).empty? && [options['allow_nil:'], options['private:']].compact.all? { |v| %w[true false].include?(v.slice) }
+        to = target.unescaped
+        lines = options['private:']&.slice == 'true' ? ['self.private'] : []
+        names.map(&:unescaped).each do |name|
+          args = name.match?(/[^\]]=\z/) ? 'arg' : '...'
+          lines << "def #{name}(#{args})" << "  _ = #{to}"
+          lines.concat(if options['allow_nil:']&.slice == 'true'
+                         ["  if !_.nil? || nil.respond_to?(:#{name})", "    _.#{name}(#{args})", '  end', 'end']
+                       else
+                         ["  _.#{name}(#{args})", 'rescue ::NoMethodError => e', "  if _.nil? && e.name == :#{name}",
+                          "    ::Kernel.raise ::ActiveSupport::DelegationError.nil_target(:#{name}, :'#{to}')", '  else', '    ::Kernel.raise', '  end', 'end']
+                       end)
+        end
+        found << { class: scope, line: node.location.start_line, code: lines.join(';') }
+      end
+    end
+    node.compact_child_nodes.each { |child| visit.(child, scope) }
+  end
+  text = File.read(file, encoding: Encoding::UTF_8)
+  visit.(Prism.parse(text).value, nil) if text.include?('delegate')
+  found
+end
+
 # The units of a recorded boot's manifest: [units, {reason => count} of the strings left out]
 def from_manifest(manifest)
   require_relative 'discourse-world-sources'
@@ -324,6 +364,8 @@ def from_manifest(manifest)
     %W[#{gemroot}/gems #{gemroot}/bundler/gems #{RbConfig::CONFIG['prefix']}/lib/ruby/gems/#{RbConfig::CONFIG['ruby_version']}/gems].map { |d| File.join(d, path.delete_prefix('$GEM/')) }.find { |f| File.file?(f) }
   end
   files, = DiscourseWorldSources.list(manifest)
+  waiting = DiscourseWorldSources.autoload_paths(data, gemroot).map(&place)
+  files += waiting
   compiled = files.to_h { |f| [f, true] }
   ancestors = data.fetch('owner_ancestors').to_h { |o| [o['owner'], o['ancestors']] }.select { |name, _| name.match?(/\A[A-Z]/) }
   scope = ConstantScope.new(files.drop(1), ancestors)
@@ -336,17 +378,23 @@ def from_manifest(manifest)
     nil
   end
   rows = [*data['recorder_compilations'], *data.fetch('compilations')]
+  waiting.each do |file|
+    delegate_strings(file).each do |d|
+      rows << { 'kind' => 'eval', 'receiver_kind' => 'module', 'receiver' => d[:class], 'caller' => file, 'path' => file, 'line' => d[:line], 'text' => d[:code] }
+    end
+  end
+  text = ->(c) { c['text'] || File.read(File.join(base, c.fetch('source')), encoding: Encoding::UTF_8) }
   # (a string's own classes and constants, which later strings and the string itself read)
   rows.each do |c|
     next unless c['kind'] == 'eval'
     if c['receiver_kind'] == 'instance'
       # (the classes it opens are named from the top)
-      scope.add(File.read(File.join(base, c.fetch('source')), encoding: Encoding::UTF_8), nil)
+      scope.add(text.(c), nil)
       next
     end
     next unless c['receiver_kind'] == 'module' && c['receiver'].match?(/\A[A-Z]\w*(::[A-Z]\w*)*\z/)
 
-    code = File.read(File.join(base, c.fetch('source')), encoding: Encoding::UTF_8)
+    code = text.(c)
     scope.add(code, c['receiver']) if code.match?(DEFINES)
   end
   units = rows.flat_map do |c|
@@ -360,7 +408,7 @@ def from_manifest(manifest)
     next skip.('its caller is not in the world') unless compiled.key?(file)
 
     if plain
-      code = File.read(File.join(base, c.fetch('source')), encoding: Encoding::UTF_8)
+      code = text.(c)
       begin
         line = c.fetch('line')
         body = c.fetch('caller') == PLAIN_EVAL ? scope.rewrite(code, 'Forwardable', file, line) : scope.rewrite_plain(code, file, line)
@@ -379,7 +427,7 @@ def from_manifest(manifest)
       name = c.fetch('receiver')
       next skip.('not a class name') unless name.match?(/\A[A-Z]\w*(::[A-Z]\w*)*\z/)
 
-      code = File.read(File.join(base, c.fetch('source')), encoding: Encoding::UTF_8)
+      code = text.(c)
       next if seen[[:instance, name, code]]
 
       seen[[:instance, name, code]] = true
@@ -404,7 +452,7 @@ def from_manifest(manifest)
       next skip.('not a class name')
     end
 
-    code = File.read(File.join(base, c.fetch('source')), encoding: Encoding::UTF_8)
+    code = text.(c)
     # (a string of several methods is a unit for each: mrbrt.c's mrbbc_eval_string finds them in any order)
     # A delegate.rb string is left whole: FORWARDERS.
     (code.gsub(FORWARDER, '').empty? ? [code] : ConstantScope.method_parts(code)).filter_map do |part|

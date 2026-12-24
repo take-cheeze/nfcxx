@@ -12,6 +12,7 @@
  * each call. Every call this layer makes into Ruby (a method, a block) checks it after, and jumps out to the innermost
  * boundary of this layer (cx_unwind): the hook, which returns to the runtime with the unwind still pending, or the body of
  * an rb_protect, rb_ensure or rb_rescue, which ends the body there (an ensure function then runs, as under CRuby). */
+#include <limits.h>
 #include <errno.h>
 #include <poll.h>
 #include <setjmp.h>
@@ -1513,11 +1514,6 @@ void rb_ivar_foreach(VALUE obj, rb_ivar_foreach_func *func, st_data_t arg) {
 VALUE rb_obj_method_arity(VALUE obj, ID id) {
   return rb_funcall(rb_funcall(obj, rb_intern("method"), 1, rb_id2sym(id)), rb_intern("arity"), 0);
 }
-/* Rational, Complex and a Time from a timespec: the runtime has none of them as the C API builds them (not approximated) */
-VALUE rb_time_timespec_new(const struct timespec *ts, int offset) {
-  (void)ts; (void)offset;
-  rb_raise(rb_eNotImpError, "rb_time_timespec_new is not in the mrbbc runtime");
-}
 /* a method of Time by name: the runtime's own, also where the program calls none of that name */
 static VALUE cx_time_call(const char *name, long argc, VALUE recv, VALUE a, VALUE b) {
   MV args[3], d;
@@ -1548,8 +1544,24 @@ VALUE rb_time_new(time_t sec, long usec) {
   return cx_time_call("at", 2, rb_cTime, LONG2NUM((long)sec), LONG2NUM(usec));
 }
 VALUE rb_time_nano_new(time_t sec, long nsec) {
-  (void)sec; (void)nsec;
-  rb_raise(rb_eNotImpError, "Time.at with nanoseconds is not in the C API of the mrbbc runtime");
+  MV args[4], d;
+  args[0] = mv(rb_cTime);
+  args[1] = mv(LONG2NUM((long)sec));
+  args[2] = mv(LONG2NUM(nsec));
+  args[3] = mv(ID2SYM(rb_intern("nanosecond")));
+  mrbbc_set_nil(&d);
+  mrbbc_time_send(&d, args, 3, 0, "at");
+  return val(d);
+}
+/* offset: seconds east of UTC, INT_MAX for the local time, INT_MAX - 1 for UTC */
+VALUE rb_time_timespec_new(const struct timespec *ts, int offset) {
+  VALUE time;
+  if (offset < -86399 || (offset > 86399 && offset < INT_MAX - 1)) rb_raise(rb_eArgError, "utc_offset out of range");
+  if (ts->tv_nsec < 0 || ts->tv_nsec >= 1000000000) rb_raise(rb_eArgError, "nsec out of range");
+  time = rb_time_nano_new(ts->tv_sec, ts->tv_nsec);
+  if (offset == INT_MAX) return time;
+  if (offset == INT_MAX - 1) return cx_time_call("getutc", 0, time, Qnil, Qnil);
+  return cx_time_call("getlocal", 1, time, INT2FIX(offset), Qnil);
 }
 /* Rational: the runtime has no Rational class of its own, so it is the program's: Kernel#Rational (the test's app.rb defines
  * a stand-in before it requires the extension, as CRuby's Rational is what CRuby's side uses) */

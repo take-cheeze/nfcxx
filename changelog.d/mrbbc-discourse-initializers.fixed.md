@@ -28,3 +28,15 @@
   `prepend(*modules)` in a program that has its own methods of those names; a constant's miss no longer walks every class once one was removed
   (60% of the time that Discourse's eager load took).
 - `mrbc_rb`: a `for` over an Array literal of more than one line.
+- mrbbc: `Marshal.dump` and `Marshal.load` write and read CRuby's format 4.8 (hooks, structs, subclasses, links, times, `proc:` and `freeze:`)
+- mrbbc: `Range.new`, `Set.allocate`, `singleton_class.ancestors` of an object, and `Struct#instance_variables` without the members
+- mrbbc: a `method_missing` proxy answers `each` and the other iterators, a method that forwards `(...)` to a core method of its name runs it, and a
+  computed send reaches a C extension's method
+- mrbbc: the strings that `delegate` evaluates in files that only an autoload loads are compiled
+- cruby_compat: `rb_time_nano_new` and `rb_time_timespec_new`
+- mrbbc: `(class << x; self; end)` is `x`'s singleton class (it was `x`), `define_method(name, ->(a) { super(a) })` reaches the defined method's
+  superclass, `initialize_dup` and `initialize_clone`, `super` in an `initialize_copy` of a core subclass, a subclass's own `self.[]`, `Array[a, b]`
+- mrbbc: `Integer()`, `Float()` and `Array()` of a program's objects, `String#to_r` with text after the number, `attr_accessor` called on a class
+  that has a `method_missing`, and RbConfig's library directories
+- `scripts/discourse-world-sources.rb --waiting`: a gem's file that the application requires only in a method (`require: false` in the Gemfile) is in
+  the world, as a file that waits

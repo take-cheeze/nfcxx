@@ -573,6 +573,11 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
           const std::size_t p = before(insns, i);
           if (p < insns.size() && insns[p].op == mrb::OP_BLOCK && insns[p].args[0] == block_reg(in.args[0], dn, dk))
             body = &child_at(irep, insns[p].args[1], insns[p].pc);
+        } else if ((in.op == mrb::OP_SSEND || in.op == mrb::OP_SEND) && nargs == 2 && sym_at(irep, in.args[1], in.pc) == call) {
+          // define_method(:name, ->(x) { super(x) }): a literal lambda that nothing else holds is the method's body, as a block is
+          const std::size_t p = before(insns, i);
+          if (p < insns.size() && insns[p].op == mrb::OP_LAMBDA && insns[p].args[0] == static_cast<unsigned>(in.args[0]) + 2)
+            body = &child_at(irep, insns[p].args[1], insns[p].pc);
         }
         sh.dm_candidates.emplace_back(&irep, in.pc, body, call);
         std::string mname;
@@ -3349,7 +3354,7 @@ void lower_define_method(Ctx &c, Shared &sh, const mrb::Insn &in, const std::str
   const unsigned body = has_blk ? block_reg(a, n, 0) : a + 2;
   long min = -1, max = -1;
   bool kd = false;  // the literal block has keyword parameters: the call's keywords are its (mrbbc_dm_kw)
-  auto site = has_blk ? sh.dm_sites.find({&c.irep, in.pc}) : sh.dm_sites.end();
+  auto site = sh.dm_sites.find({&c.irep, in.pc});
   if (site != sh.dm_sites.end()) {
     Params lp;
     const std::vector<mrb::Insn> b = decode_lowered(*site->second);
@@ -3464,6 +3469,10 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
         }
         case mrb::OP_MODULE:
           sh.direct_no_subclass.insert(sym_at(*irep, in.args[1], in.pc));
+          break;
+        case mrb::OP_RETSELF:
+          // (class << x; self; end): the singleton class as a value, as singleton_class gives it
+          if (sh.sclass_bodies.count(irep) != 0) sh.direct_disabled = true;
           break;
         case mrb::OP_ALIAS:
           sh.direct_no_bind.insert(sym_at(*irep, in.args[0], in.pc));
@@ -3725,6 +3734,8 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
             !static_dyn_computed(*irep, insns, i, name))
           return;
       }
+      // (class << x; self; end): the singleton class as a value, as a singleton_class call (rebinding)
+      if (in.op == mrb::OP_RETSELF && sh.sclass_bodies.count(irep) != 0) return;
       if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) {
         const std::string name = sym_at(*irep, in.args[1], in.pc);
         const std::string full = scope.empty() ? name : scope + "::" + name;

@@ -134,3 +134,10 @@ Pair = Struct.new(*KEYS) do
   def both = [norm1, other]
 end
 show('run-time accessor beside an extension\'s name') { [Pair.new(1, 2).both, Pair.new(3).norm1] }
+# a writer of the extension that only a computed name sends (pg's Coder#initialize)
+show('computed send of a writer') { k = Cx::Counter.new; { step: 4 }.each { |key, value| k.send("#{key}=", value) }; k.count }
+show('times') do
+  [[1_700_000_000, 123_456_789, nil], [1_700_000_000, 5, 32_400], [-1, 0, -3600]].map { |a| t = Cx.time(*a); [t.to_i, t.nsec, t.utc?, t.utc_offset, t.hour] } +
+    [Cx.time_nano(7, 9).nsec]
+end
+show('a time out of range') { Cx.time(0, 0, 90_000) }

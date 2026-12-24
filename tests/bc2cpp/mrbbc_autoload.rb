@@ -52,10 +52,30 @@ Dir.mktmpdir('mrbbc-autoload') do |tmp|
 end
 
 # A gem's autoloads that the recorded boot did not reach (autoload_paths): each file that one names, and what that file requires or
-# autoloads in turn; not a file for tests, nor one that only a name in a comment has
+# autoloads in turn; not a file for tests, nor one that only a name in a comment has. The strings that Module#delegate evaluates there are
+# units, though the recorded boot did not run them (mrbbc-eval-units.rb's delegate_strings; delegate.rb below writes Active Support's text)
 Dir.mktmpdir('mrbbc-autoload-gem') do |tmp|
   gem = File.join(tmp, "gems/ruby/#{RbConfig::CONFIG['ruby_version']}/gems/parts-1.0")
-  { 'parts.rb' => <<~RUBY, 'parts/named.rb' => <<~RUBY, 'parts/deep/base.rb' => <<~RUBY, 'parts/deep/html_part.rb' => <<~RUBY, 'parts/test_case.rb' => "raise\n",
+  { 'delegate.rb' => <<~'RUBY', 'parts.rb' => <<~RUBY, 'parts/named.rb' => <<~RUBY, 'parts/deep/base.rb' => <<~RUBY, 'parts/deep/html_part.rb' => <<~RUBY, 'parts/test_case.rb' => "raise\n",
+      module ActiveSupport
+        class DelegationError < NoMethodError
+          def self.nil_target(name, to) = new("#{name} delegated to #{to}, but #{to} is nil")
+        end
+      end
+      class Module
+        def delegate(*names, to:, allow_nil: nil)
+          code = names.flat_map do |name|
+            args = name.match?(/[^\]]=\z/) ? "arg" : "..."
+            next ["def #{name}(#{args})", "  _ = #{to}", "  if !_.nil? || nil.respond_to?(:#{name})", "    _.#{name}(#{args})", "  end", "end"] if allow_nil
+
+            ["def #{name}(#{args})", "  _ = #{to}", "  _.#{name}(#{args})", "rescue ::NoMethodError => e", "  if _.nil? && e.name == :#{name}",
+             "    ::Kernel.raise ::ActiveSupport::DelegationError.nil_target(:#{name}, :'#{to}')", "  else", "    ::Kernel.raise", "  end", "end"]
+          end
+          module_eval(code.join(";"), "delegate", 1)
+        end
+      end
+    RUBY
+      require "delegate"
       module Named
         def autoload(name, path = nil) = super(name, path || "parts/\#{@under}\#{name.to_s.gsub(/([A-Z]+)([A-Z][a-z])/, '\\1_\\2').downcase}")
         def autoload_under(path)
@@ -74,6 +94,9 @@ Dir.mktmpdir('mrbbc-autoload-gem') do |tmp|
       module Parts
         class Named
           autoload :Late, "parts/late"
+          attr_accessor :text
+          delegate :<=>, :=~, :match?, :default=, to: :text
+          delegate :size, to: :text, allow_nil: true
           def late = Late.new.name
         end
       end
@@ -91,27 +114,42 @@ Dir.mktmpdir('mrbbc-autoload-gem') do |tmp|
     FileUtils.mkdir_p(File.dirname(file))
     File.write(file, text)
   end
+  # (a gem of `require: false`: only a method of the application requires it, main.rb's lazy)
+  lazy = gem.sub('parts-1.0', 'lazy_part-2.0')
+  FileUtils.mkdir_p(File.join(lazy, 'lib/lazy_part/in'))
+  File.write(File.join(lazy, 'lib/lazy_part.rb'), %(module LazyPart\n  puts "loaded"\nend\nrequire "lazy_part/in/parser"\n))
+  File.write(File.join(lazy, 'lib/lazy_part/in/parser.rb'), %(require_relative "../../lazy_part/../lazy_part/version"\nclass LazyPart::Parser\n  def parse(s) = [s, LazyPart::VERSION]\nend\n))
+  File.write(File.join(lazy, 'lib/lazy_part/version.rb'), %(module LazyPart\n  VERSION = "2.0"\nend\n))
   main = File.join(tmp, 'main.rb')
-  File.write(main, "require_relative 'boot'\np Parts::Named.new.late, Parts::HTMLPart.new.name\n")
+  File.write(main, "require_relative 'boot'\ndef lazy(s)\n  require \"lazy_part\"\n  LazyPart::Parser.new.parse(s)\nend\n" \
+                   "p defined?(LazyPart), lazy('en'), lazy('fr')\np Parts::Named.new.late, Parts::HTMLPart.new.name\n" \
+                   "n = Parts::Named.new\np n.size\nn.text = 'abc'\np n =~ /c/, n.size, n.match?(/x/), n <=> 'abd'\nn.text = {}\nn.default = 4\n" \
+                   "p n.text[:a]\nn.text = nil\nbegin\n  n.match?(/x/)\nrescue ActiveSupport::DelegationError => e\n  p e.message\nend\n")
   File.write(File.join(tmp, 'boot.rb'), "require 'parts'\n")
-  expected, err, st = Open3.capture3(RbConfig.ruby, '-I', File.join(gem, 'lib'), main)
+  expected, err, st = Open3.capture3(RbConfig.ruby, '-I', File.join(gem, 'lib'), '-I', File.join(lazy, 'lib'), main)
   raise "reference: #{err}" unless st.success?
 
   manifest = {
     'ruby' => { 'version' => RUBY_VERSION }, 'root' => tmp, 'entry' => '$WORLD/main.rb', 'recorder_compilations' => [],
-    'compilations' => [{ 'kind' => 'file', 'path' => '$GEM/parts-1.0/lib/parts.rb', 'caller' => '$WORLD/boot.rb', 'line' => 1,
-                         'within' => { 'path' => '$WORLD/boot.rb', 'lines' => [1] } }],
-    'owner_ancestors' => [], 'final_load_path' => ['$GEM/parts-1.0/lib'],
-    'scripts' => %w[$WORLD/main.rb $WORLD/boot.rb $GEM/parts-1.0/lib/parts.rb].map { |f| { 'path' => f } },
-    'loaded_features' => %w[$GEM/parts-1.0/lib/parts.rb $WORLD/boot.rb].map { |f| { 'path' => f, 'kind' => 'ruby' } }
+    'compilations' => [['$GEM/parts-1.0/lib/parts.rb', '$WORLD/boot.rb'], ['$GEM/parts-1.0/lib/delegate.rb', '$GEM/parts-1.0/lib/parts.rb']].map do |file, from|
+      { 'kind' => 'file', 'path' => file, 'caller' => from, 'line' => 1, 'within' => { 'path' => from, 'lines' => [1] } }
+    end,
+    'owner_ancestors' => [], 'final_load_path' => %w[$GEM/parts-1.0/lib $GEM/lazy_part-2.0/lib],
+    'scripts' => %w[$WORLD/main.rb $WORLD/boot.rb $GEM/parts-1.0/lib/parts.rb $GEM/parts-1.0/lib/delegate.rb].map { |f| { 'path' => f } },
+    'loaded_features' => %w[$GEM/parts-1.0/lib/delegate.rb $GEM/parts-1.0/lib/parts.rb $WORLD/boot.rb].map { |f| { 'path' => f, 'kind' => 'ruby' } }
   }
   path = File.join(tmp, 'manifest.json')
   File.write(path, JSON.generate(manifest))
   files, = DiscourseWorldSources.list(path, split: true, defer: true, waiting: File.join(tmp, 'waiting.rb'))
-  waits = files.grep(/#D\z/).map { |f| f.delete_prefix("#{gem}/lib/").delete_suffix('#D') }.sort
-  raise "gem files: #{waits}" unless waits == %w[parts/deep/base.rb parts/deep/html_part.rb parts/late.rb parts/named.rb]
+  waits = files.grep(/#D\z/).map { |f| f.delete_prefix("#{gem}/lib/").delete_prefix("#{lazy}/lib/").delete_suffix('#D') }.sort
+  raise "gem files: #{waits}" unless waits == %w[lazy_part.rb lazy_part/in/parser.rb lazy_part/version.rb parts/deep/base.rb parts/deep/html_part.rb parts/late.rb parts/named.rb]
 
-  exe = ScriptWorldMrbbcBuild.build(sources: files, output: File.join(tmp, 'parts'), value: '8')
+  units = File.join(tmp, 'units')
+  [['manifest', path, '-o', "#{units}.json"], ['generate', "#{units}.json", '-o', "#{units}.rb"]].each do |args|
+    _, err, st = Open3.capture3(RbConfig.ruby, File.expand_path('../../scripts/mrbbc-eval-units.rb', __dir__), *args)
+    raise "units: #{err}" unless st.success?
+  end
+  exe = ScriptWorldMrbbcBuild.build(sources: ["#{units}.rb", *files], output: File.join(tmp, 'parts'), value: '8')
   out, err, st = Open3.capture3(exe)
   raise "gem autoload:\n#{out}#{err}\nwant:\n#{expected}" unless st.success? && err.empty? && out == expected
 

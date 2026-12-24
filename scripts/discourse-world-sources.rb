@@ -11,6 +11,7 @@
 # that booted: $RUBY paths resolve against this interpreter's library. A file the manifest names that is not on disk is an error.
 require 'json'
 require 'optparse'
+require 'pathname'
 require 'rbconfig'
 require_relative 'mrbbc-gem-sources'
 
@@ -59,12 +60,41 @@ module DiscourseWorldSources
   # A file that needs a test framework
   TEST_FILE = /(?:\A|_)test(?:_case|_helper|s)?\z|\Afixtures\z/
 
+  # The gems' files that a file of the application requires by a literal name and the boot did not load: a require in a method, of a gem
+  # that the Gemfile lists with `require: false` (`require "http_accept_language"` in lib/http_language_parser.rb)
+  def self.required_paths(data, gemroot)
+    recorded = [*data.fetch('scripts'), *data.fetch('loaded_features')].map { |f| f.fetch('path') }
+    provided = [*recorded, *data.fetch('recorder_features', []).map { |f| f.fetch('path') }].to_h { |path| [path[%r{/(?:lib|rubylibdir)/(.+)\.rb\z}, 1], true] }
+    libs = Dir.glob("#{gemroot}/{gems,bundler/gems}/*/lib").sort
+    [*recorded.grep(%r{\A\$WORLD/.*\.rb\z}), *later_paths(data)].uniq.flat_map do |path|
+      file = path.sub('$WORLD', data.fetch('root'))
+      text = File.file?(file) ? File.read(file, encoding: Encoding::UTF_8) : ''
+      text.match?(/\brequire\b/) ? required_names(Prism.parse(text).value) : []
+    end.uniq.filter_map do |name|
+      name = name.delete_suffix('.rb')
+      next if provided[name]
+
+      lib = libs.find { |dir| File.file?("#{dir}/#{name}.rb") }
+      "$GEM/#{File.basename(File.dirname(lib))}/lib/#{name}.rb" if lib
+    end
+  end
+
+  def self.required_names(node, names = [])
+    first = node.arguments&.arguments&.first if node.is_a?(Prism::CallNode) && node.receiver.nil? && node.name == :require
+    names << first.unescaped if first.is_a?(Prism::StringNode)
+    node.compact_child_nodes.each { |child| required_names(child, names) }
+    names
+  end
+
   # The gems' files that the boot did not load and an autoload of a file it loaded names (Active Record's `autoload :QueryLogs`,
-  # Rack's `autoload :Cascade, "rack/cascade"`), with the files of the same gem that those files require or autoload in turn
+  # Rack's `autoload :Cascade, "rack/cascade"`) or the application requires (required_paths), with the files of the same gem that those
+  # files require or autoload in turn
   def self.autoload_paths(data, gemroot)
     known = [*data.fetch('scripts'), *data.fetch('loaded_features')].to_h { |f| [f.fetch('path'), true] }
     queue = known.keys.grep(%r{\A\$GEM/.*\.rb\z})
-    found = []
+    found = required_paths(data, gemroot).reject { |path| known[path] }
+    found.each { |path| known[path] = true }
+    queue.concat(found)
     while (path = queue.shift)
       gem = path[%r{\A\$GEM/[^/]+/}]
       dir = %W[#{gemroot}/gems #{gemroot}/bundler/gems].map { |d| "#{d}/#{gem.delete_prefix('$GEM/')}" }.find { |d| File.directory?(d) } or next
@@ -100,7 +130,7 @@ module DiscourseWorldSources
         end
       elsif file && node.receiver.nil? && first.is_a?(Prism::StringNode)
         names << first.unescaped if node.name == :require
-        names << File.join(File.dirname(file), first.unescaped).delete_prefix('./') if node.name == :require_relative
+        names << Pathname.new(File.join(File.dirname(file), first.unescaped)).cleanpath.to_s if node.name == :require_relative
       end
     end
     node.compact_child_nodes.each { |child| named_files(child, file, scope, under, names) }

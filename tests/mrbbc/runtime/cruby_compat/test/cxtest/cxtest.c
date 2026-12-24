@@ -213,6 +213,17 @@ static VALUE counter_incr(VALUE self) {
   if (rb_block_given_p()) rb_yield(LONG2NUM(c->count));
   return self;
 }
+static VALUE counter_set_step(VALUE self, VALUE step) {
+  counter_get(self)->count += NUM2LONG(step);
+  return step;
+}
+static VALUE cx_time(VALUE self, VALUE sec, VALUE nsec, VALUE offset) {
+  struct timespec ts;
+  ts.tv_sec = NUM2LONG(sec);
+  ts.tv_nsec = NUM2LONG(nsec);
+  return rb_time_timespec_new(&ts, NIL_P(offset) ? INT_MAX - 1 : NUM2INT(offset));
+}
+static VALUE cx_time_nano(VALUE self, VALUE sec, VALUE nsec) { return rb_time_nano_new(NUM2LONG(sec), NUM2LONG(nsec)); }
 static VALUE counter_count(VALUE self) { return LONG2NUM(counter_get(self)->count); }
 static VALUE counter_to_s(VALUE self) {
   counter_t *c = counter_get(self);
@@ -380,12 +391,15 @@ void Init_cxtest(void) {
   rb_define_module_function(mCx, "catch_it", cx_catch_it, 1);
   rb_define_module_function(mCx, "throw_it", cx_throw_it, 2);
   rb_define_module_function(mCx, "gc_words", cx_gc_words, 0);
+  rb_define_module_function(mCx, "time", cx_time, 3);
+  rb_define_module_function(mCx, "time_nano", cx_time_nano, 2);
 
   cCounter = rb_define_class_under(mCx, "Counter", rb_cObject);
   rb_define_alloc_func(cCounter, counter_alloc);
   rb_define_method(cCounter, "initialize", counter_init, -1);
   rb_define_method(cCounter, "incr", counter_incr, 0);
   rb_define_method(cCounter, "count", counter_count, 0);
+  rb_define_method(cCounter, "step=", counter_set_step, 1);
   rb_define_method(cCounter, "to_s", counter_to_s, 0);
   rb_define_singleton_method(cCounter, "make", counter_make, 1);
   rb_define_alias(cCounter, "value", "count");

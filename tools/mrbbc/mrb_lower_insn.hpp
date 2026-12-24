@@ -3298,7 +3298,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             }
           }
           if (fused != SIZE_MAX) {
-            sh.shadow.insert(name);
+            if (sh.defined.count(name) == 0) sh.shadow.insert(name);
             sh.with_index_sites[{&irep, insns[fused].pc}] = wk;
             break;
           }
@@ -4070,7 +4070,11 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         // self is R(0) in every irep: the main object at the top level, the class in a class body
         if (kind == Kind::Main) emit_reopened_words(c);
         emit_pops(c, pops(in.pc, SIZE_MAX));
-        c.line("(copy " + vsize() + " %0 " + c.reg(0) + ")");
+        // (class << x; self; end) is x's singleton class (the body runs with x itself as self)
+        if (kind == Kind::Class && sh.sclass_bodies.count(&irep) != 0)
+          c.line("(eval (call void &\"mrbbc_singleton_class\" %0 " + c.reg(0) + "))");
+        else
+          c.line("(copy " + vsize() + " %0 " + c.reg(0) + ")");
         c.line("(return)");
         break;
       case mrb::OP_RETNIL:
