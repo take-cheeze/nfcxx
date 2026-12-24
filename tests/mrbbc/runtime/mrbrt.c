@@ -2856,13 +2856,14 @@ static long def_reqkw_key(const MDef *d);
  * CRuby raises nothing) is not in it, as in mruby's message. */
 /* (out of line: its message buffer would give every check_arity, a send's hot path, a stack frame and a canary) */
 static void arity_error(const MDef *d, long given) __attribute__((noreturn, noinline));
-static void arity_error(const MDef *d, long given) {
+static void arity_raise(long given, long min, long max, const char *kw) __attribute__((noreturn));
+static void arity_error(const MDef *d, long given) { arity_raise(given, d->min, d->max, d->kd ? reqkw_find(def_reqkw_key(d)) : NULL); }
+static void arity_raise(long given, long min, long max, const char *kw) {
   char msg[256];
-  const char *kw = d->kd ? reqkw_find(def_reqkw_key(d)) : NULL;
   int n;
-  if (d->max < 0) n = snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld+", given, (long)d->min);
-  else if (d->max == d->min) n = snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld", given, (long)d->min);
-  else n = snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld..%ld", given, (long)d->min, (long)d->max);
+  if (max < 0) n = snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld+", given, min);
+  else if (max == min) n = snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld", given, min);
+  else n = snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld..%ld", given, min, max);
   if (kw != NULL) {
     const char *end = strchr(kw, ';');
     n += snprintf(msg + n, sizeof msg - (size_t)n, "; required keyword%s: ", memchr(kw, ',', (size_t)(end - kw)) != NULL ? "s" : "");
@@ -7365,12 +7366,13 @@ void mrbbc_setiv_s(const MV *self, int name, const MV *val, int j) {
  * lowering reserves, is not used). A closure is yielded while its frame is alive: a block is passed to a method and not
  * kept (a block parameter is refused). home is the frame of the method the block was made in (the frame a return out of
  * the block leaves). */
+enum { LAMBDA_KD = 2 };
 typedef struct Clo {
   long id;
   MV self;
   MV *frame;
   MV *home;
-  /* a lambda (strict arity): lam_max is -1 for a rest; a lambda has no frame of its creator (mrbbc_lambda) */
+  /* a lambda (strict arity; LAMBDA_KD: with keyword parameters): lam_max is -1 for a rest; a lambda has no frame of its creator (mrbbc_lambda) */
   long lambda, lam_min, lam_max;
   /* lambda { } whose body has a return (mrbbc_lambda_returns): the yield that runs it takes a return of its home as the value */
   long returns_here;
@@ -7594,12 +7596,12 @@ void mrbbc_lambda(MV *dst, void *clo, long id, const MV *self, long min, long ma
 }
 
 /* A `->` lambda that is made as a block (it reads the frame it is made in, mrbbc_block): mrbbc_yield checks the arguments
- * against min..max as for mrbbc_lambda's. */
-void mrbbc_lambda_arity(const MV *blk, long min, long max) {
+ * against min..max as for mrbbc_lambda's. kd: it takes keywords (a method it is the body of passes them on). */
+void mrbbc_lambda_arity(const MV *blk, long min, long max, long kd) {
   Clo *c;
   if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("ArgumentError", "tried to create Proc object without a block");
   c = clo_of(blk);
-  c->lambda = 1;
+  c->lambda = kd ? LAMBDA_KD : 1;
   c->lam_min = min;
   c->lam_max = max;
 }
@@ -8800,6 +8802,24 @@ static void obj_default_inspect(Buf *b, const MV *v) {
   else buf_char(b, '>');
 }
 
+/* Enumerator#inspect: #<Enumerator: receiver:method(arguments)> */
+static void enumobj_inspect(Buf *b, const MV *v) {
+  MV argv = nil_value();
+  const MAry *a;
+  long i;
+  mrbbc_getiv(&argv, v, "argv");
+  a = ary_of(&argv);
+  buf_str(b, "#<Enumerator: ");
+  inspect_value(b, &a->items[0]);
+  buf_char(b, ':');
+  buf_str(b, sym_of(&a->items[1]));
+  for (i = 2; i < a->len; i++) {
+    buf_str(b, i == 2 ? "(" : ", ");
+    inspect_value(b, &a->items[i]);
+  }
+  buf_str(b, a->len > 2 ? ")>" : ">");
+}
+
 static void data_inspect(Buf *b, const MV *v) {
   const MClass *c = obj_of(v)->cls;
   long i;
@@ -8928,7 +8948,8 @@ RT_SHARED void inspect_value(Buf *b, const MV *v) {
         break;
       }
       if (id < 0) {
-        obj_default_inspect(b, v);
+        if (enumobj_value(v)) enumobj_inspect(b, v);
+        else obj_default_inspect(b, v);
         break;
       }
       call_user(&r, id, v, NULL);
@@ -14563,6 +14584,28 @@ int mrbbc_strs_eq(MV *a, const char *tab, long n, int neg) {
   rc_fput(a, bool_value(eq != neg));
   return eq != neg;
 }
+/* *a + the array of the n values at src, for an Array: one new Array of both (ary_op's) */
+int mrbbc_vals_add(MV *a, const MV *src, long n) {
+  const MAry *x = plain_ary(a);
+  MV r;
+  MAry *z;
+  long k;
+  if (x == NULL || ary_cls(a) != NULL) return -1;
+  r = new_ary_value(x->len + n);
+  z = ary_of(&r);
+  for (k = 0; k < x->len; k++) rc_push_item(&z->items[z->len++], x->items[k]);
+  for (k = 0; k < n; k++) rc_push_item(&z->items[z->len++], src[k]);
+  rc_fput(a, r);
+  return 1;
+}
+/* (*a).concat(the array): the values pushed onto an Array that is not frozen, which stays in *a */
+int mrbbc_vals_concat(MV *a, const MV *src, long n) {
+  const MAry *x = plain_ary(a);
+  long k;
+  if (x == NULL || ary_cls(a) != NULL || HDR(x)->frozen) return -1;
+  for (k = 0; k < n; k++) mrbbc_ary_push(a, &src[k]);
+  return 1;
+}
 void mrbbc_strs_ary(MV *dst, const char *tab, long n, int frozen) {
   const unsigned char *t = (const unsigned char *)tab;
   MrbbcGCFrame frame;
@@ -15179,7 +15222,7 @@ static void send0_full(MV *dst, const MV *recv, int m) {
     case MRBBC_M_TRUNCATE:
       /* Float#truncate (toward zero, as to_i; a FloatDomainError for NaN and the infinities) and Integer#truncate (itself) */
       if (tag_of(recv) == MRBBC_FLT) r = flo_to_int(flt_of(recv));
-      else if (tag_of(recv) == MRBBC_INT) r = *recv;
+      else if (tag_of(recv) == MRBBC_INT || tag_of(recv) == MRBBC_BIG) r = *recv;
       else no_method("truncate", recv);
       break;
     case MRBBC_M_NAN_P:
@@ -15611,10 +15654,117 @@ static void send0_full(MV *dst, const MV *recv, int m) {
   rc_fput(dst, r);
 }
 
-/* recv.round(digits) (flo_round in mruby's numeric.c). An Integer's round is itself. A Float rounds half away from zero to
+/* the digits argument of truncate (NUM2INT: an Integer, or a Float truncated), bounded so that no power overflows */
+static long digits_arg(const MV *v) {
+  int64_t d;
+  if (tag_of(v) == MRBBC_NIL) mrbbc_raise("TypeError", "no implicit conversion from nil to integer");
+  if (tag_of(v) != MRBBC_INT && tag_of(v) != MRBBC_FLT) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer",
+             tag_of(v) == MRBBC_TRUE ? "true" : tag_of(v) == MRBBC_FALSE ? "false" : class_name(v));
+    mrbbc_raise("TypeError", msg);
+  }
+  d = int_arg(v);
+  return d > 4000 ? 4000 : d < -4000 ? -4000 : (long)d;
+}
+
+static void core_truncate(MV *dst, const MV *recv, const MV *digits);
+
+/* The modes of round_digits: round's half: (up, even, down), then floor, ceil and truncate */
+enum { ROUND_UP, ROUND_EVEN, ROUND_DOWN, ROUND_FLOOR, ROUND_CEIL, ROUND_TRUNCATE };
+
+/* An Integer or a Bignum x to nd (< 0) digits: x less its remainder of 10 ** -nd, or the next multiple up (CRuby's
+ * rb_int_round, rb_int_floor, rb_int_ceil and rb_int_truncate) */
+static void int_round_digits(MV *dst, const MV *x, long nd, int mode) {
+  MV v[5]; /* x, 10 ** -nd, the remainder, the multiple below and scratch */
+  MrbbcGCFrame frame;
+  int neg, up;
+  if (nd <= -4000 && !(tag_of(x) == MRBBC_INT && int_of(x) == 0))
+    mrbbc_raise("NotImplementedError", "rounding to this many digits is not lowered yet");
+  mrbbc_gc_enter(&frame, v, 5);
+  rc_fput(&v[0], *x);
+  rc_fput(&v[1], int_value(0));
+  mrbbc_binop(MRBBC_OP_LT, &v[4], &v[0], &v[1]);
+  neg = tag_of(&v[4]) == MRBBC_TRUE;
+  rc_fput(&v[1], int_value(10));
+  rc_fput(&v[4], int_value(-nd));
+  mrbbc_binop(MRBBC_OP_POW, &v[1], &v[1], &v[4]);
+  mrbbc_binop(MRBBC_OP_MOD, &v[2], &v[0], &v[1]);
+  mrbbc_binop(MRBBC_OP_SUB, &v[3], &v[0], &v[2]);
+  if (tag_of(&v[2]) == MRBBC_INT && int_of(&v[2]) == 0) up = 0;
+  else if (mode == ROUND_FLOOR || mode == ROUND_CEIL) up = mode == ROUND_CEIL;
+  else if (mode == ROUND_TRUNCATE) up = neg;
+  else {
+    mrbbc_binop(MRBBC_OP_ADD, &v[4], &v[2], &v[2]);
+    mrbbc_binop(MRBBC_OP_CMP, &v[4], &v[4], &v[1]);
+    up = (int)int_of(&v[4]);
+    if (up == 0 && mode == ROUND_EVEN) {
+      /* the multiple below is an even one of 10 ** -nd unless it leaves a remainder of twice that */
+      mrbbc_binop(MRBBC_OP_ADD, &v[4], &v[1], &v[1]);
+      mrbbc_binop(MRBBC_OP_MOD, &v[4], &v[3], &v[4]);
+      up = !(tag_of(&v[4]) == MRBBC_INT && int_of(&v[4]) == 0);
+    } else if (up == 0) {
+      up = (mode == ROUND_UP) != neg;
+    }
+  }
+  if (up > 0) mrbbc_binop(MRBBC_OP_ADD, &v[3], &v[3], &v[1]);
+  rc_fput(dst, v[3]);
+  mrbbc_gc_leave(&frame);
+}
+
+static int round_number_p(const MV *v) {
+  return tag_of(v) == MRBBC_INT || tag_of(v) == MRBBC_BIG || tag_of(v) == MRBBC_FLT;
+}
+
+/* floor, ceil or truncate (mode) of a number to nd digits: CRuby's rb_float_floor and rb_float_ceil, with their correction
+ * of the scaled product and their checks of a precision the Float already has or cannot reach */
+static void round_digits(MV *dst, const MV *recv, long nd, int mode) {
+  double number, f, mul, res;
+  int binexp;
+  if (tag_of(recv) != MRBBC_FLT) {
+    if (nd >= 0) rc_fput(dst, *recv);
+    else int_round_digits(dst, recv, nd, mode);
+    return;
+  }
+  number = flt_of(recv);
+  if (mode == ROUND_TRUNCATE) mode = signbit(number) != 0 ? ROUND_CEIL : ROUND_FLOOR;
+  if (nd <= 0) {
+    MV i = flo_to_int(mode == ROUND_FLOOR ? floor(number) : ceil(number));
+    if (nd == 0) rc_fput(dst, i);
+    else int_round_digits(dst, &i, nd, mode);
+    return;
+  }
+  if (number == 0.0 || !isfinite(number)) {
+    rc_fput(dst, *recv);
+    return;
+  }
+  frexp(number, &binexp);
+  /* float_round_overflow: the Float has no more digits than ndigits; float_round_underflow: all of them are cut */
+  if (nd >= (DBL_DIG + 2) - (binexp > 0 ? binexp / 4 : binexp / 3 - 1)) {
+    rc_fput(dst, *recv);
+    return;
+  }
+  if (nd < -(binexp > 0 ? binexp / 3 + 1 : binexp / 4) && (mode == ROUND_FLOOR) == (number > 0.0)) {
+    rc_fput(dst, flt_value(0.0));
+    return;
+  }
+  f = pow(10, (double)nd);
+  if (mode == ROUND_FLOOR) {
+    mul = floor(number * f);
+    res = (mul + 1) / f;
+    if (res > number) res = mul / f;
+  } else {
+    mul = ceil(number * f);
+    res = (mul - 1) / f;
+    if (res < number) res = mul / f;
+  }
+  rc_fput(dst, flt_value(res));
+}
+
+/* recv.round(digits) (flo_round in mruby's numeric.c). An Integer's round is itself, or a multiple of 10 ** -digits. A Float rounds half away from zero to
  * digits decimal places (a Float when there are more than 0, an Integer when there are none, or a Float when the Integer would
  * not fit 64 bits); a Float digits argument is truncated. dst may alias recv. */
-/* half: 0 rounds a half away from zero (the default), 1 to the even neighbour, 2 toward zero */
+/* half: ROUND_UP (the default, a half away from zero), ROUND_EVEN or ROUND_DOWN */
 /* round_num: the round of a number, without Time's (a caller that sees only numbers does not link Time) */
 static void round_num(MV *dst, const MV *recv, long n, const MV *digits, int half) {
   MV self = *recv;
@@ -15635,8 +15785,11 @@ static void round_num(MV *dst, const MV *recv, long n, const MV *digits, int hal
       mrbbc_raise("NotImplementedError", "round with a non-number argument is not lowered yet");
     }
   }
-  if (tag_of(&self) == MRBBC_INT) {
-    rc_fput(dst, self);
+  if (nd < -4000) nd = -4000;
+  if (tag_of(&self) == MRBBC_FLT && nd < 0) self = flo_to_int(flt_of(&self));
+  if (tag_of(&self) == MRBBC_INT || tag_of(&self) == MRBBC_BIG) {
+    if (nd < 0) int_round_digits(dst, &self, (long)nd, half);
+    else rc_fput(dst, self);
     return;
   }
   if (tag_of(&self) != MRBBC_FLT) mrbbc_raise("NotImplementedError", "round of this value is not lowered yet");
@@ -15651,26 +15804,22 @@ static void round_num(MV *dst, const MV *recv, long n, const MV *digits, int hal
     rc_fput(dst, self);
     return;
   }
-  /* f = 10 ** |nd| (an infinite f stays infinite, so the loop stops there) */
-  i = nd >= 0 ? nd : (nd < -400 ? 400 : -nd);
+  /* f = 10 ** nd (an infinite f stays infinite, so the loop stops there) */
+  i = nd;
   f = 1.0;
   while (--i >= 0 && !isinf(f)) f = f * 10.0;
-  if (isinf(f)) {
-    if (nd < 0) number = 0;
-  } else {
+  if (!isinf(f)) {
     double d;
-    if (nd < 0) number /= f;
-    else number *= f;
+    number *= f;
     /* a half rounds away from zero (as mruby's home-made round does), to even, or toward zero, by half */
     if (number != 0.0) {
       double m = fabs(number), frac;
       d = floor(m);
       frac = m - d;
-      if (frac > 0.5 || (frac == 0.5 && (half == 0 || (half == 1 && fmod(d, 2.0) != 0.0)))) d += 1.0;
+      if (frac > 0.5 || (frac == 0.5 && (half == ROUND_UP || (half == ROUND_EVEN && fmod(d, 2.0) != 0.0)))) d += 1.0;
       number = number < 0.0 ? -d : d;
     }
-    if (nd < 0) number *= f;
-    else number /= f;
+    number /= f;
   }
   if (nd > 0) {
     if (!isfinite(number)) {
@@ -15705,9 +15854,9 @@ void mrbbc_round_half(MV *dst, const MV *recv, long n, const MV *digits, const M
     buf_release(&b);
     mrbbc_raise("ArgumentError", msg);
   }
-  if (tag_of(mode) == MRBBC_NIL || (tag_of(mode) == MRBBC_SYM && strcmp(sym_of(mode), "up") == 0)) half = 0;
-  else if (tag_of(mode) == MRBBC_SYM && strcmp(sym_of(mode), "even") == 0) half = 1;
-  else if (tag_of(mode) == MRBBC_SYM && strcmp(sym_of(mode), "down") == 0) half = 2;
+  if (tag_of(mode) == MRBBC_NIL || (tag_of(mode) == MRBBC_SYM && strcmp(sym_of(mode), "up") == 0)) half = ROUND_UP;
+  else if (tag_of(mode) == MRBBC_SYM && strcmp(sym_of(mode), "even") == 0) half = ROUND_EVEN;
+  else if (tag_of(mode) == MRBBC_SYM && strcmp(sym_of(mode), "down") == 0) half = ROUND_DOWN;
   else if (tag_of(mode) == MRBBC_SYM) {
     snprintf(msg, sizeof msg, "invalid rounding mode: %.100s", sym_of(mode));
     mrbbc_raise("ArgumentError", msg);
@@ -17766,8 +17915,8 @@ int mrbbc_find_ic_self(const MV *self, const MV *recv, const char *name, long ar
   return find_ic_from(1, self, recv, name, argc, kw, cell);
 }
 
-/* A computed send's name (mrbbc_find_dyn) is a builtin or a name the module emits (mrbbc_static_names_init), and not a
- * rebinder: the lowering's type_class_prepare relies on it. Literal sends do not come here. */
+/* A computed send's name (mrbbc_find_dyn) is a builtin, a name the module emits (mrbbc_static_names_init) or a
+ * define_method's (computed_def), and not a rebinder: the lowering's type_class_prepare relies on it. Literal sends do not come here. */
 static const char *const *static_names;
 static long static_nnames;
 
@@ -17785,10 +17934,19 @@ static int in_sorted(const char *const *tbl, size_t n, const char *key) {
   return bsearch(&k, tbl, n, sizeof tbl[0], cmp_builtin_name) != NULL;
 }
 
-static void static_dyn_check(const char *key) {
+/* recv's method of the name is one define_method made at run time. Calling it under a name the lowering does not see is sound:
+ * a program with a define_method has no type_class_prepare facts. */
+static int computed_def(const MV *recv, const char *name) {
+  MDef buf;
+  const MDef *d = tag_of(recv) == MRBBC_CLS ? find_sdef_chain(cls_of(recv), name, &buf) : find_obj_sdef(recv, name, &buf);
+  if (d == NULL && class_of_value(recv) != NULL) d = find_chain(class_of_value(recv), name, NULL, &buf);
+  return d != NULL && d->has_proc;
+}
+
+static void static_dyn_check(const MV *recv, const char *key) {
   if (!in_sorted(rebinders, sizeof rebinders / sizeof rebinders[0], key) &&
       (builtin_name(key) || (static_nnames > 0 && in_sorted(static_names, (size_t)static_nnames, key)) ||
-       (static_nnames == 0 && sym_static_find(key) >= 0)))
+       (static_nnames == 0 && sym_static_find(key) >= 0) || computed_def(recv, key)))
     return;
   char msg[320];
   snprintf(msg, sizeof msg, "a dynamic send to a name the program does not use statically is not supported ('%s')", key);
@@ -17930,7 +18088,7 @@ int mrbbc_find_dyn(const MV *recv, const MV *name, long argc, long kw, int pub) 
 #endif
   char buf[256];
   const char *key = name_cstr(name, buf, sizeof buf);
-  static_dyn_check(key);
+  static_dyn_check(recv, key);
   int id = pub ? mrbbc_find_send(recv, key, argc, kw) : mrbbc_find_any(recv, key, argc, kw);
   if (id < 0 && gem_nlayers != 0 && gem_removed_dyn(recv, key)) no_method(key, recv);
   return id;
@@ -20507,7 +20665,7 @@ void mrbbc_define_method(MV *dst, const MV *self, const MV *name, const MV *body
   if (tag_of(&roots[0]) == MRBBC_CLS) list = singleton ? &cls_of(&roots[0])->sdefs : &cls_of(&roots[0])->defs;
   else if (singleton) list = &obj_x(obj_of(&roots[0]))->sdefs;
   else list = &object_cls()->defs;
-  d = add_def(list, s, id, min, max, (flags & 2) ? 1 : 0);
+  d = add_def(list, s, id, min, max, (flags & 2) || clo_of(&roots[1])->lambda == LAMBDA_KD ? 1 : 0);
   d->has_proc = 1;
   rc_set_item(&d->proc, roots[1]);
   d->dm_sym = intern(s);
@@ -21448,6 +21606,9 @@ int mrbbc_send1_dyn(MV *dst, const MV *recv, const MV *name, const MV *arg) {
     mrbbc_gc_leave(&f2);
   }
   else if (BY_NAME(key, ROUND, "round")) mrbbc_round(dst, recv, 1, arg);
+  else if (BY_NAME(key, FLOOR, "floor")) mrbbc_floor_digits(dst, recv, arg, 0);
+  else if (BY_NAME(key, CEIL, "ceil")) mrbbc_floor_digits(dst, recv, arg, 1);
+  else if (BY_NAME(key, TRUNCATE, "truncate")) core_truncate(dst, recv, arg);
   else if (strcmp(key, "count") == 0) mrbbc_send1_more(dst, recv, arg, MRBBC_S1_COUNT);
   else if (strcmp(key, "take") == 0) mrbbc_send1_more(dst, recv, arg, MRBBC_S1_TAKE);
   else if (strcmp(key, "any?") == 0) mrbbc_send1_more(dst, recv, arg, MRBBC_S1_ANY_P);
@@ -21690,6 +21851,14 @@ int mrbbc_send_zero_dyn(MV *ret, const MV *recv, const MV *name) {
       mrbbc_floor(ret, recv);
       return 1;
     }
+    if (BY_NAME(key, CEIL, "ceil")) {
+      mrbbc_send_more(ret, recv, recv, 0, MRBBC_X_CEIL);
+      return 1;
+    }
+    if (strcmp(key, "itself") == 0) {
+      rc_fput(ret, *recv);
+      return 1;
+    }
     /* one? and all? with no block of an Array */
     if (tag_of(recv) == MRBBC_ARY && (strcmp(key, "one?") == 0 || strcmp(key, "all?") == 0)) {
       mrbbc_send_more(ret, recv, recv, 0, key[0] == 'o' ? MRBBC_X_ONE_P : MRBBC_X_ALL_P);
@@ -21794,11 +21963,8 @@ static void yield_spread(MV *ret, const MV *blk, MV *given, MV *argv, long argc)
 
 static void lambda_arity_error(const Clo *c, long argc) __attribute__((noreturn, noinline, cold));
 static void lambda_arity_error(const Clo *c, long argc) {
-  char msg[96];
-  if (c->lam_max == c->lam_min) snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld)", argc, c->lam_min);
-  else if (c->lam_max < 0) snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld+)", argc, c->lam_min);
-  else snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld..%ld)", argc, c->lam_min, c->lam_max);
-  mrbbc_raise("ArgumentError", msg);
+  dm_entry_kw = 0; /* the prologue that takes the call's keywords does not run */
+  arity_raise(argc, c->lam_min, c->lam_max, reqkw_find(2 * (long)c->id + 1));
 }
 
 static void yield_type_error(const MV *blk) __attribute__((noreturn, noinline, cold));
@@ -22088,13 +22254,14 @@ static void enumobj_take_n(MV *dst, const MV *e, const MV *count, const char *wh
  * each_slice(n) / each_cons(n) of an Enumerator, "abc".to_enum(:each_char), 3.to_enum(:times) ----
  * The values come from the receiver (an Array, a Hash's pairs, a Range of Integers, a Set, a String's characters, bytes or
  * lines, an Integer's times) or, for another Enumerator, from its own producer as they are made (enumobj_walk). */
-enum { EB_EACH, EB_EWI, EB_WI, EB_WO, EB_SLICE, EB_CONS, EB_MAP };
+enum { EB_EACH, EB_EWI, EB_WI, EB_WO, EB_SLICE, EB_CONS, EB_MAP, EB_FLAT_MAP, EB_FILTER_MAP, EB_SELECT, EB_REJECT };
 typedef struct EnumBi {
   int kind;
   const MV *blk;
   long n;
   int64_t off, idx;
-  MV *st; /* st[0] the slice or window, st[1] the object of with_object, st[2] the result of the block */
+  int hash; /* select and reject of a Hash: the block gets the key and the value, and the method's value is a Hash */
+  MV *st; /* st[0] the slice, the window or the method's value, st[1] the object of with_object, st[2] the result of the block */
 } EnumBi;
 
 static int enumbi_kind(const char *key, long nargs) {
@@ -22104,7 +22271,11 @@ static int enumbi_kind(const char *key, long nargs) {
                      strcmp(key, "each_value") == 0 || strcmp(key, "times") == 0))
     return EB_EACH;
   if (nargs == 0 && strcmp(key, "each_with_index") == 0) return EB_EWI;
-  if (nargs == 0 && strcmp(key, "map") == 0) return EB_MAP;
+  if (nargs == 0 && (strcmp(key, "map") == 0 || strcmp(key, "collect") == 0)) return EB_MAP;
+  if (nargs == 0 && (strcmp(key, "flat_map") == 0 || strcmp(key, "collect_concat") == 0)) return EB_FLAT_MAP;
+  if (nargs == 0 && strcmp(key, "filter_map") == 0) return EB_FILTER_MAP;
+  if (nargs == 0 && (strcmp(key, "select") == 0 || strcmp(key, "filter") == 0 || strcmp(key, "find_all") == 0)) return EB_SELECT;
+  if (nargs == 0 && strcmp(key, "reject") == 0) return EB_REJECT;
   if (nargs <= 1 && strcmp(key, "with_index") == 0) return EB_WI;
   if (nargs == 1 && (strcmp(key, "with_object") == 0 || strcmp(key, "each_with_object") == 0)) return EB_WO;
   if (nargs == 1 && strcmp(key, "each_slice") == 0) return EB_SLICE;
@@ -22122,6 +22293,8 @@ static int enumbi_known(const MV *recv, const char *key, long nargs) {
     return 0;
   if (strcmp(key, "each_key") == 0 || strcmp(key, "each_value") == 0 || strcmp(key, "each_pair") == 0) return tag_of(recv) == MRBBC_HASH;
   if (strcmp(key, "each_index") == 0) return tag_of(recv) == MRBBC_ARY;
+  /* (a Set's is a Set, a Lazy's a Lazy) */
+  if ((kind == EB_SELECT || kind == EB_REJECT) && (is_set(recv) || lazy_value(recv))) return 0;
   if (tag_of(recv) == MRBBC_ARY || tag_of(recv) == MRBBC_HASH || tag_of(recv) == MRBBC_RANGE || is_set(recv)) return 1;
   return enumobj_value(recv) && strcmp(key, "reverse_each") != 0;
 }
@@ -22183,6 +22356,17 @@ static int enumbi_call(MV *out, const MV *blk, const MV *a, const MV *b, int arg
   return pending;
 }
 
+/* flat_map's block value v onto the Array dst: an Array's elements, else v itself (both rooted by the caller) */
+static void flat_push(MV *dst, const MV *v) {
+  long k;
+  if (tag_of(v) == MRBBC_ARY) {
+    for (k = 0; k < ary_of(v)->len; k++) mrbbc_ary_push(dst, &ary_of(v)->items[k]);
+    return;
+  }
+  if (user_method(v, "to_ary", 0) >= 0) mrbbc_raise("NotImplementedError", "flat_map to_ary coercion is not lowered yet");
+  mrbbc_ary_push(dst, v);
+}
+
 /* one value of the producer to the block, as the method hands it over: 0 go on, 2 an exit is pending */
 static int enumbi_emit(EnumBi *b, const MV *item) {
   MV count;
@@ -22193,6 +22377,23 @@ static int enumbi_emit(EnumBi *b, const MV *item) {
       /* the block's values, in st[0] (the method's value) */
       if (enumbi_call(&b->st[2], b->blk, item, NULL, 1)) return 2;
       mrbbc_ary_push(&b->st[0], &b->st[2]);
+      return 0;
+    case EB_FLAT_MAP:
+    case EB_FILTER_MAP:
+      if (enumbi_call(&b->st[2], b->blk, item, NULL, 1)) return 2;
+      if (b->kind == EB_FLAT_MAP) flat_push(&b->st[0], &b->st[2]);
+      else if (mrbbc_truthy_ptr(&b->st[2])) mrbbc_ary_push(&b->st[0], &b->st[2]);
+      return 0;
+    case EB_SELECT:
+    case EB_REJECT:
+      if (b->hash) {
+        if (enumbi_call(&b->st[2], b->blk, &ary_of(item)->items[0], &ary_of(item)->items[1], 2)) return 2;
+        if (mrbbc_truthy_ptr(&b->st[2]) == (b->kind == EB_SELECT))
+          mrbbc_hash_set(&b->st[0], &ary_of(item)->items[0], &ary_of(item)->items[1]);
+        return 0;
+      }
+      if (enumbi_call(&b->st[2], b->blk, item, NULL, 1)) return 2;
+      if (mrbbc_truthy_ptr(&b->st[2]) == (b->kind == EB_SELECT)) mrbbc_ary_push(&b->st[0], item);
       return 0;
     case EB_EWI:
     case EB_WI:
@@ -22254,6 +22455,8 @@ static void enumbi_run(MV *dst, const MV *recv, const char *key, const MV *args,
   rc_fput(&roots[5], nil_value());
   b.kind = kind;
   b.blk = blk;
+  b.hash = (kind == EB_SELECT || kind == EB_REJECT) && tag_of(recv) == MRBBC_HASH && strcmp(key, "find_all") != 0;
+  if (b.hash) mrbbc_hash_new(&roots[1], 0);
   b.n = 0;
   b.off = 0;
   b.idx = 0;
@@ -22295,7 +22498,7 @@ static void enumbi_run(MV *dst, const MV *recv, const char *key, const MV *args,
   }
   if (!mrbbc_unwinding()) {
     if (kind == EB_WO) rc_fput(dst, roots[2]);
-    else if (kind == EB_MAP) rc_fput(dst, roots[1]);
+    else if (kind >= EB_MAP) rc_fput(dst, roots[1]);
     else rc_fput(dst, roots[5]);
   }
   mrbbc_gc_leave(&frame);
@@ -22415,21 +22618,27 @@ void mrbbc_to_enum(MV *ret, MV *argv, long argc) {
 }
 
 /* A blockless each, each_with_index, each_entry or map whose Enumerator the program keeps or steps (the lowering's
- * kept_enum_site): for an Array, a Hash or a Range with no method of the program by the name, recv becomes the Enumerator of
+ * kept_enum_site), and every blockless select, reject, filter_map and flat_map: for an Array, a Hash or a Range with no method of the program by the name, recv becomes the Enumerator of
  * to_enum(name), with the collection's size; 0 for any other receiver, whose call the site then makes. */
 long mrbbc_enum_kept(MV *recv, const char *name) {
   MV roots[3];
   MrbbcGCFrame frame;
-  if (tag_of(recv) != MRBBC_ARY && tag_of(recv) != MRBBC_HASH && tag_of(recv) != MRBBC_RANGE) return 0;
-  if ((tag_of(recv) == MRBBC_ARY && (ary_cls(recv) != NULL || HDR(ptr_of(recv))->multi != 0)) ||
-      (tag_of(recv) == MRBBC_HASH && hash_of(recv)->cls != NULL))
+  int pick = enumbi_kind(name, 0) >= EB_FLAT_MAP; /* any receiver enumbi_known takes: no builtin call stands for it */
+  int sized = 1;
+  if (!pick && tag_of(recv) != MRBBC_ARY && tag_of(recv) != MRBBC_HASH && tag_of(recv) != MRBBC_RANGE) return 0;
+  if (!pick && ((tag_of(recv) == MRBBC_ARY && (ary_cls(recv) != NULL || HDR(ptr_of(recv))->multi != 0)) ||
+      (tag_of(recv) == MRBBC_HASH && hash_of(recv)->cls != NULL)))
     return 0;
   if (user_method(recv, name, 0) >= 0 || !enumbi_known(recv, name, 0)) return 0;
   mrbbc_gc_enter(&frame, roots, 3);
   rc_fput(&roots[0], *recv);
+  if (enumobj_value(recv)) {
+    mrbbc_getiv(&roots[1], recv, "sized");
+    sized = tag_of(&roots[1]) == MRBBC_TRUE;
+  }
   roots[1] = sym_value(intern(name));
   mrbbc_to_enum(&roots[2], roots, 1);
-  if (enumobj_value(&roots[2])) {
+  if (sized && enumobj_value(&roots[2])) {
     roots[1] = bool_value(1);
     mrbbc_setiv(&roots[2], "sized", &roots[1]);
   }
@@ -23768,17 +23977,7 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
         (method == MRBBC_I_FILTER_MAP && tag_of(&roots[4]) != MRBBC_NIL && tag_of(&roots[4]) != MRBBC_FALSE))
       mrbbc_ary_push(&roots[2], &roots[4]);
     if (method == MRBBC_I_FLAT_MAP) {
-      if (tag_of(&roots[4]) == MRBBC_ARY) {
-        long j;
-        for (j = 0; j < ary_of(&roots[4])->len; j++) {
-          rc_fput(&roots[5], ary_of(&roots[4])->items[j]);
-          mrbbc_ary_push(&roots[2], &roots[5]);
-        }
-      } else {
-        if (user_method(&roots[4], "to_ary", 0) >= 0)
-          mrbbc_raise("NotImplementedError", "flat_map to_ary coercion is not lowered yet");
-        mrbbc_ary_push(&roots[2], &roots[4]);
-      }
+      flat_push(&roots[2], &roots[4]);
     }
     if (method == MRBBC_I_MAP_BANG) {
       rc_fput(&roots[5], int_value(i));
@@ -24020,7 +24219,7 @@ void mrbbc_each_with_index(MV *dst, const MV *recv, const MV *blk) {
     mrbbc_gc_enter(&ef, er, 2);
     rc_fput(&er[0], *recv);
     enumbi_run(&er[1], &er[0], "each_with_index", NULL, 0, blk);
-    if (!mrbbc_unwinding()) rc_fput(dst, er[0]);
+    if (!mrbbc_unwinding()) rc_fput(dst, er[1]); /* the producer's value */
     mrbbc_gc_leave(&ef);
     return;
   }
@@ -26310,7 +26509,6 @@ void mrbbc_flt_pred(MV *dst, const MV *recv, int which) {
 
 /* Numeric#floor with no argument: an Integer receiver is itself; a Float gives the Integer below it. */
 void mrbbc_floor(MV *dst, const MV *recv) {
-  double f;
   if (tag_of(recv) == MRBBC_INT) { rc_fput(dst, *recv); return; }
   if (tag_of(recv) == MRBBC_TIME) { time_floor_ceil(dst, recv, 1); return; }
   if (is_rational(recv)) {
@@ -26319,10 +26517,21 @@ void mrbbc_floor(MV *dst, const MV *recv) {
     mrbbc_binop(MRBBC_OP_DIV, dst, &num, &den);
     return;
   }
-  if (tag_of(recv) != MRBBC_FLT) mrbbc_no_method(recv, "floor");
-  f = floor(flt_of(recv));
-  if (f != f || f >= 9223372036854775808.0 || f < -9223372036854775808.0) mrbbc_raise("FloatDomainError", "float out of range of integer");
-  rc_fput(dst, int_value((int64_t)f));
+  if (!round_number_p(recv)) mrbbc_no_method(recv, "floor");
+  round_digits(dst, recv, 0, ROUND_FLOOR);
+}
+
+/* floor(digits) (which 0) and ceil(digits) (1) of a number, or a Time's */
+void mrbbc_floor_digits(MV *dst, const MV *recv, const MV *digits, int which) {
+  if (tag_of(recv) == MRBBC_TIME) {
+    MV v[2];
+    mv_store_counted(&v[0], *recv);
+    mv_store_counted(&v[1], *digits);
+    mrbbc_time_send(dst, v, 1, 0, which ? "ceil" : "floor");
+    return;
+  }
+  if (!round_number_p(recv)) mrbbc_no_method(recv, which ? "ceil" : "floor");
+  round_digits(dst, recv, digits_arg(digits), which ? ROUND_CEIL : ROUND_FLOOR);
 }
 
 /* The exit of a run of mrbbc_run_status (see there): run_status_depth counts the runs in progress, run_status_guard is the
@@ -36337,20 +36546,12 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
     }
     case MRBBC_X_CEIL: {
       /* Integer#ceil and Float#ceil without digits: the least Integer not below the receiver (Time#ceil: Time's) */
-      double f;
       if (tag_of(recv) == MRBBC_TIME) {
         time_floor_ceil(dst, recv, 2);
         return;
       }
-      if (tag_of(recv) == MRBBC_INT) {
-        rc_fput(dst, *recv);
-        return;
-      }
-      if (tag_of(recv) != MRBBC_FLT) no_method("ceil", recv);
-      f = ceil(flt_of(recv));
-      if (f != f || f >= 9223372036854775808.0 || f < -9223372036854775808.0)
-        mrbbc_raise("FloatDomainError", "float out of range of integer");
-      rc_fput(dst, int_value((int64_t)f));
+      if (!round_number_p(recv)) no_method("ceil", recv);
+      round_digits(dst, recv, 0, ROUND_CEIL);
       return;
     }
     case MRBBC_X_DIG: {
@@ -36984,82 +37185,10 @@ static void core_clamp(MV *dst, const MV *recv, const MV *args, long nargs) {
   rc_fput(dst, *recv);
 }
 
-/* the digits argument of truncate (NUM2INT: an Integer, or a Float truncated), bounded so that no power overflows */
-static long digits_arg(const MV *v) {
-  int64_t d;
-  if (tag_of(v) == MRBBC_NIL) mrbbc_raise("TypeError", "no implicit conversion from nil to integer");
-  if (tag_of(v) != MRBBC_INT && tag_of(v) != MRBBC_FLT) {
-    char msg[160];
-    snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer",
-             tag_of(v) == MRBBC_TRUE ? "true" : tag_of(v) == MRBBC_FALSE ? "false" : class_name(v));
-    mrbbc_raise("TypeError", msg);
-  }
-  d = int_arg(v);
-  return d > 4000 ? 4000 : d < -4000 ? -4000 : (long)d;
-}
-
-/* An Integer truncated to nd (< 0) digits: toward zero to a multiple of 10 ** -nd, 0 past 18 digits (rb_int_truncate) */
-static MV int_truncate_digits(int64_t x, long nd) {
-  uint64_t ux, y = 1;
-  int neg = x < 0, i;
-  if (-nd >= 19) return int_value(0);
-  for (i = 0; i < -nd; i++) y *= 10;
-  ux = neg ? (uint64_t)0 - (uint64_t)x : (uint64_t)x;
-  ux = ux / y * y;
-  return int_value(neg ? (int64_t)((uint64_t)0 - ux) : (int64_t)ux);
-}
-
-/* Integer#truncate(ndigits) and Float#truncate(ndigits) (CRuby's int_truncate and flo_truncate: a Float's is its floor when
- * positive and its ceil when negative, to ndigits decimal places, with rb_float_floor's and rb_float_ceil's correction of
- * the scaled product and their checks of a precision the Float already has or cannot reach) */
+/* Integer#truncate(ndigits) and Float#truncate(ndigits) */
 static void core_truncate(MV *dst, const MV *recv, const MV *digits) {
-  long nd = digits_arg(digits);
-  double number, f, mul, res;
-  int binexp, neg;
-  if (tag_of(recv) == MRBBC_INT) {
-    rc_fput(dst, nd >= 0 ? *recv : int_truncate_digits(int_of(recv), nd));
-    return;
-  }
-  if (tag_of(recv) == MRBBC_BIG) {
-    if (nd >= 0) {
-      rc_fput(dst, *recv);
-      return;
-    }
-    mrbbc_raise("NotImplementedError", "truncate of a Bignum to negative digits is not lowered yet");
-  }
-  if (tag_of(recv) != MRBBC_FLT) no_method("truncate", recv);
-  number = flt_of(recv);
-  neg = signbit(number) != 0;
-  if (nd <= 0) {
-    MV i = flo_to_int(number);
-    rc_fput(dst, nd == 0 ? i : int_truncate_digits(int_of(&i), nd));
-    return;
-  }
-  if (number == 0.0 || !isfinite(number)) {
-    rc_fput(dst, *recv);
-    return;
-  }
-  frexp(number, &binexp);
-  /* float_round_overflow: the Float has no more digits than ndigits; float_round_underflow: all of them are cut */
-  if (nd >= (DBL_DIG + 2) - (binexp > 0 ? binexp / 4 : binexp / 3 - 1)) {
-    rc_fput(dst, *recv);
-    return;
-  }
-  if (nd < -(binexp > 0 ? binexp / 3 + 1 : binexp / 4)) {
-    rc_fput(dst, flt_value(neg ? -0.0 : 0.0));
-    return;
-  }
-  f = pow(10, (double)nd);
-  if (!neg) {
-    mul = floor(number * f);
-    res = (mul + 1) / f;
-    if (res > number) res = mul / f;
-  } else {
-    mul = ceil(number * f);
-    res = (mul - 1) / f;
-    if (res < number) res = mul / f;
-  }
-  rc_fput(dst, flt_value(res));
+  if (!round_number_p(recv)) no_method("truncate", recv);
+  round_digits(dst, recv, digits_arg(digits), ROUND_TRUNCATE);
 }
 
 /* Array#select!, keep_if and filter!, and Hash#select!, keep_if and filter! with a block: the entries the block is falsy

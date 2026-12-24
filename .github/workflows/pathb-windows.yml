@@ -53,6 +53,12 @@ jobs:
           - name: corpora, MinGW's DLLs and assembler
             run: tests/pathb-windows/run.sh --shared
             as: gas
+          - name: link-time optimization
+            run: tests/pathb-windows/lto.sh && tests/pathb-windows/run.sh --lto=full
+            as: qbe-as
+          - name: link-time optimization, parts and thin
+            run: tests/pathb-windows/run.sh --lto=parts && tests/pathb-windows/run.sh --lto=thin
+            as: qbe-as
           - name: nfcpoly Win32 host
             run: tests/poly/win32.sh
     env:

@@ -17,6 +17,8 @@ program that uses none of these links without it. Without `-static` the program 
 It needs the Path B harness built with MinGW-w64 installed (`scripts/setup-pathb.sh` writes the target's predefined-macro table
 then; without it `pathb-dump` refuses the target) and QBE (`scripts/setup-qbe.sh`).
 
+Link-time optimization: `--lto` and `scripts/pathb-lto.rb --run` (`docs/notes/pathb-lto.md`, "Windows x64").
+
 ## The pieces
 
 **Front end (EDG).** `mingw64` is a target configuration of its own
@@ -58,7 +60,7 @@ reads 8-byte slots. An aggregate of 1, 2, 4 or 8 bytes is in its slot; any other
 **SSA route (`scripts/pathb-ssa-build`).** An IR whose first line has `(long 4)` and `(pointer 8)` is LLP64, and the QBE target must be `amd64_win` (`PATHB_QBE_TARGET`, set by `pathb-cc.rb`).
 
 - **Weak definitions** (inline functions, template instances, their local statics, the assembly helpers) are COMDAT sections,
-  `.text$SYM` / `.data$SYM` / `.rdata$SYM` / `.bss$SYM` with `.linkonce discard`, as MinGW gcc emits them (`win_comdat!`). A PE `.weak`
+  `.text$SYM` / `.data$SYM` / `.rdata$SYM` with `.linkonce discard`, as MinGW gcc emits them (`win_comdat!`). A PE `.weak`
   definition is a weak external with a default (`.weak.SYM.ANCHOR`). GNU ld resolved those wrongly against libstdc++'s COMDAT
   copies of the same functions: `std::string`'s constructor overflowed the stack, and `std::vector` crashed in the demangler.
   The unwind data of a function in a COMDAT section goes into sections associated with it (gas does this).

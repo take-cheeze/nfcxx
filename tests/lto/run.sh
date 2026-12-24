@@ -45,6 +45,12 @@ else bad "merge: --internalize" "status $rc; $out"; fi
 out=$(ruby $merge -o "$tmp/one.ir" $d/merge/a.ir); rc=$?
 [ $rc = 3 ] && ok "merge: one unit is nothing to merge" || bad "merge: one unit" "status $rc; $out"
 
+# --units: an inline function that both units have belongs to both, any other to its own
+ruby $merge --units="$tmp/ab.units" -o "$tmp/ab2.ir" $d/merge/a.ir $d/merge/b.ir > /dev/null
+if [ "$(grep -c '^0,1' "$tmp/ab.units")" -ge 1 ] && grep -q "^0,1$(printf '\t')tmpl$" "$tmp/ab.units" && grep -q "^0$(printf '\t')main$" "$tmp/ab.units"; then
+  ok "merge: --units"
+else bad "merge: --units" "$(cat "$tmp/ab.units")"; fi
+
 # file-scope asm: .globl NAME lines (libstdc++'s <iostream> has one) are kept, once, and their names stay external; a unit
 # with any other asm is left out
 hex() { printf "$1" | od -An -v -tx1 | tr -d ' \n'; }
@@ -145,6 +151,26 @@ if out=$("$nfcc" -O2 -flto -c "$s/c1.c" -o c1.o 2>&1 && "$nfcc" -O2 -flto -c "$s
      [ "$(nm -g --defined-only c-part | awk '{print $3}' | sort)" = "$(nm -g --defined-only c-whole | awk '{print $3}' | sort)" ] &&
      nm c-part | grep -q ' [tdb] .*\.lto[01]$'; then ok "C: the module's code generated in parts: the same program and the same external symbols"
   else bad "C: code generation in parts" "$out"; fi
+  # an ordinary compile in parts (NFCXX_PARTS_MIN_IR): the IR passes write the parts, and the code is that of a module cut by
+  # pathb-lto-split.rb (--ir-opt=none: no passes); when a part does not compile, the object is that of the unit in one piece
+  cat > big.c <<'C'
+#include <stdio.h>
+static int n = 3;
+static const char *name(int i) { return i > 1 ? "many" : "one"; }
+__attribute__((noinline)) static int f(int a) { return a * n; }
+__attribute__((noinline)) int g(int a) { n++; return f(a) + 1; }
+int main(void) { int a = g(4); int b = f(2); printf("%d %d %s\n", a, b, name(a)); return 0; }
+C
+  if out=$(NFCXX_PARTS_MIN_IR=1 NFCXX_LTO_PART_MIN=1 NFCXX_LTO_PARTITIONS=3 NFCXX_LTO_JOBS=2 NFCXX_LTO_VERBOSE=1 "$nfcc" -O2 -c big.c -o big-part.o 2>&1) &&
+     ! grep -q "one piece" <<<"$out" && "$nfcc" big-part.o -o big-part 2>/dev/null && [ "$(./big-part)" = "17 8 many" ] &&
+     NFCXX_LTO_PARTITIONS=0 "$nfcc" -O2 -c big.c -o big-whole.o 2>/dev/null && ! cmp -s big-part.o big-whole.o &&
+     [ "$(nm big-part.o | awk '$2 != "r" { print $2, $3 }' | sort)" = "$(nm big-whole.o | awk '$2 != "r" { print $2, $3 }' | sort)" ]; then
+    ok "C: a unit compiled in parts: the same program and symbols"
+  else bad "C: a unit compiled in parts" "$out"; fi
+  if out=$(NFCXX_PATHB_CC=/bin/false NFCXX_PARTS_MIN_IR=1 NFCXX_LTO_PART_MIN=1 NFCXX_LTO_PARTITIONS=3 NFCXX_LTO_JOBS=2 NFCXX_LTO_VERBOSE=1 \
+           "$nfcc" -O2 -c big.c -o big-fail.o 2>&1) && grep -q "one piece (part" <<<"$out" && cmp big-fail.o big-whole.o; then
+    ok "C: a unit whose parts do not compile is compiled whole"
+  else bad "C: a unit whose parts do not compile" "$out"; fi
   # an object that ld -r joined from two units, and a thin archive (its member is a file of its own)
   if ld -r c1.o c2.o -o c12.o && out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto c12.o c3.o -o c-r 2>&1) && [ "$(./c-r)" = "c1 8 101 7" ] &&
      grep -q 'c12.o\[2\]: merged' <<<"$out" && [ "$(calls c-r main twice)" = 0 ]; then ok "C: an object joined by ld -r has its two units merged"
@@ -323,9 +349,28 @@ if out=$("$nfcxx" -std=c++17 -flto -c "$s/x1.cpp" -o x1.o 2>&1 && "$nfcxx" -std=
       [ -n "$want" ] && [ "$got" = "$want"$'\nexit 0' ] && grep -q 'plugin 1007' <<<"$got" && ok "C++: $m with virtual calls, and a class that only dlopen brings" ||
         bad "C++: $m, virtual calls: $got, want $want" "$out"
     done
-    out=$(NFCXX_LTO_VERBOSE=1 "$nfcxx" -flto dv1.o dv2.o -ldl -o dv-lto 2>&1); n=$(sed -n 's/^nfcxx: -flto: \([0-9]*\) virtual calls.*/\1/p' <<<"$out")
-    [ "${n:-0}" -ge 5 ] && ! NFCXX_LTO_DEVIRT=0 NFCXX_LTO_VERBOSE=1 "$nfcxx" -flto dv1.o dv2.o -ldl -o dv-no 2>&1 | grep -q 'virtual calls' && ok "C++: $n virtual calls have one known target" ||
-      bad "C++: the virtual calls with one target" "$out"
+    for m in -flto -flto=thin; do
+      out=$(NFCXX_LTO_VERBOSE=1 "$nfcxx" $m dv1.o dv2.o -ldl -o dv-lto 2>&1); n=$(sed -n 's/^nfcxx: -flto: \([0-9]*\) virtual calls.*/\1/p' <<<"$out")
+      [ "${n:-0}" -ge 5 ] && ! NFCXX_LTO_DEVIRT=0 NFCXX_LTO_VERBOSE=1 "$nfcxx" $m dv1.o dv2.o -ldl -o dv-no 2>&1 | grep -q 'virtual calls' && ok "C++: $m: $n virtual calls have one known target" ||
+        bad "C++: $m: the virtual calls with one target" "$out"
+    done
+    # an alias of a variable has no type of its own: the declaration next to it stays in the merged module
+    printf 'extern "C" { int gv = 5; extern int gv_alias __attribute__((alias("gv"))); }\nint get_alias();\nint main() { int a = get_alias(); return a == 6 && gv == 6 && gv_alias == 6 ? 0 : 1; }\n' > al1.cpp
+    printf 'extern "C" int gv_alias;\nint get_alias() { return ++gv_alias; }\n' > al2.cpp
+    "$nfcxx" -O2 -flto -c al1.cpp -o al1.o; "$nfcxx" -O2 -flto -c al2.cpp -o al2.o
+    for m in -flto -flto=thin; do
+      if out=$(NFCXX_LTO_VERBOSE=1 "$nfcxx" $m al2.o al1.o -o al 2>&1) && ./al && [ "$(grep -cE ': (merged|compiled with its imports)$' <<<"$out")" = 2 ]; then ok "$m: an alias of a variable"
+      else bad "$m: an alias of a variable" "$out"; fi
+    done
+    # thin: an inline target that the calling unit cannot import (it needs too much) is not named there: only the vtable of
+    # its own unit keeps it, and the link would miss it
+    printf '#include "dv.h"\n#include <cstdio>\nint main() { Fn *f = make_fn(2); std::printf("%%ld\\n", f->at(5)); delete f; }\n' > dn1.cpp
+    { echo '#include "dv.h"'; echo 'inline __attribute__((noinline)) long far_away(long x) { return x + 7; }'
+      echo 'struct Lin : Fn { long k; Lin(long k) : k(k) {} long at(long x) const override { return far_away(x) * k; } };'
+      echo 'Fn *make_fn(long k) { return new Lin(k); }'; } > dn2.cpp
+    if out=$("$nfcxx" -O2 -flto -c dn1.cpp -o dn1.o 2>&1 && "$nfcxx" -O2 -flto -c dn2.cpp -o dn2.o 2>&1 && NFCXX_LTO_VERBOSE=1 "$nfcxx" -flto=thin dn1.o dn2.o -o dn 2>&1) &&
+       [ "$(./dn)" = 24 ] && ! grep -q 'dn1.o: merged' <<<"$out" && ! grep -q 'virtual calls' <<<"$out"; then ok "C++: -flto=thin leaves a virtual call whose target cannot be imported"
+    else bad "C++: -flto=thin, a target that cannot be imported" "$out"; fi
   else bad "C++: the units with virtual calls" "$out"; fi
   # GNU vector helpers (a native object per unit) go into the link next to the merged module
   if out=$("$nfcxx" -O2 -flto -c "$s/v1.cpp" -o v1.o 2>&1 && "$nfcxx" -O2 -flto -c "$s/v2.cpp" -o v2.o 2>&1) && readelf -SW v1.o | grep -q '\.nfcxx\.lto\.vh'; then

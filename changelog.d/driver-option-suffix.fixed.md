@@ -1,0 +1,1 @@
+- `nfcxx`, `nfcc`: an option that ends in `.c` or `.cpp`, such as `-Isrc/lib.c`, is not taken for a source (`tests/cxx-driver/run.sh`, 17).

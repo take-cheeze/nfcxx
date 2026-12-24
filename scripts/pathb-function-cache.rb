@@ -638,10 +638,10 @@ module PathbIncrementalBuild
   end
 
   # (release cuts the converted entries of the array it is given: prepare's own, and the cache keeps the forms itself)
-  def convert(forms, live, file, release)
+  def convert(forms, live, *rest)
     return super unless @function_cache
 
-    super(@function_cache.prepare(forms, live), live, file, release)
+    super(@function_cache.prepare(forms, live), live, *rest)
   end
 
   def optimize_ssa_function(form)
@@ -654,4 +654,5 @@ module PathbIncrementalBuild
   end
 end
 
+$ssa_form_hooks = true   # the converted functions are passed on as forms (scripts/pathb-ssa-build)
 extend PathbIncrementalBuild

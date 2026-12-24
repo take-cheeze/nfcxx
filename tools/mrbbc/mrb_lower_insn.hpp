@@ -235,12 +235,13 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     auto opnd_try = [&]() {
       const bool eq = opnd.op == AryOperand::kEq || opnd.op == AryOperand::kNe;
       const char *fn = !opnd.strs.empty() ? "mrbbc_strs_eq" : eq ? "mrbbc_vals_eq"
-                       : opnd.op == AryOperand::kAref ? "mrbbc_vals_key_aref" : "mrbbc_vals_key_p";
+                       : opnd.op == AryOperand::kAref ? "mrbbc_vals_key_aref" : opnd.op == AryOperand::kAdd ? "mrbbc_vals_add"
+                       : opnd.op == AryOperand::kConcat ? "mrbbc_vals_concat" : "mrbbc_vals_key_p";
       const std::string r = c.fresh();
       std::string call = "(let " + r + " int (call int &\"" + fn + "\" " + c.reg(x[0]) + " " +
                          (opnd.strs.empty() ? c.reg(x[0] + 1) : "@\"" + opnd.strs + "\"") + " (const long " + num(opnd.n) + ")";
       if (eq) call += " (const int " + num(opnd.op == AryOperand::kNe ? 1 : 0) + ")";
-      else if (opnd.op != AryOperand::kAref) call += " (const int " + num(opnd.op == AryOperand::kInclude ? 1 : 0) + ")";
+      else if (opnd.op == AryOperand::kKeyP || opnd.op == AryOperand::kInclude) call += " (const int " + num(opnd.op == AryOperand::kInclude ? 1 : 0) + ")";
       c.line(call + "))");
       return r;
     };
@@ -721,6 +722,13 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         const int op = in.op == mrb::OP_ADD ? kOpAdd : in.op == mrb::OP_SUB ? kOpSub : in.op == mrb::OP_MUL ? kOpMul
                      : in.op == mrb::OP_DIV ? kOpDiv : in.op == mrb::OP_EQ ? kOpEq : in.op == mrb::OP_LT ? kOpLt
                      : in.op == mrb::OP_LE ? kOpLe : in.op == mrb::OP_GT ? kOpGt : kOpGe;
+        // ARY_OPERAND: x + [...] for an x that is not an Array: no operand is a number, so only the call
+        if (opnd.op == AryOperand::kAdd) {
+          opsend_begin(c, in);
+          call_binop(c, op, c.reg(x[0]), c.reg(x[0]), c.reg(x[0] + 1));
+          c.op_send = 0;
+          break;
+        }
         // KnownInts: the right operand's constant, when R[a+1] holds one here
         const auto k = known[idx].find(x[0] + 1);
         const long long *rhs_known = k != known[idx].end() ? &k->second : nullptr;
@@ -1249,7 +1257,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // its parameters bound as a method's (no splat of one Array argument: the prologue's strict bind). A return or a break
         // in its own body leaves the lambda (the RETURN_BLK and BREAK cases); a return in a block within it is refused.
         Params lam_params;
-        const bool lam_arity = in.op == mrb::OP_LAMBDA && body_params(body, lam_params) && lam_params.kd == 0 && !lam_params.kdict;
+        const bool lam_arity = in.op == mrb::OP_LAMBDA && body_params(body, lam_params);
         if (in.op == mrb::OP_LAMBDA) {
           for (const mrb::Insn &b : decode_lowered(body)) {
             // OP_RETURN with b == 0 is the body's final value (every body ends with one); any other return kind is explicit
@@ -1282,7 +1290,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         if (lam_arity) {
           const long min = lam_params.req + lam_params.post, max = lam_params.rest != 0 ? -1 : lam_params.len();
           c.line("(eval (call void &\"mrbbc_lambda_arity\" " + c.reg(x[0]) + " (const long " + num(min) + ") (const long " +
-                 num(max) + ")))");
+                 num(max) + ") (const long " + num(lam_params.kd) + ")))");
         }
         break;
       }
@@ -2258,10 +2266,10 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           }
           const bool sd = self_dispatch_open(c.reg(breg), true);
           Params lit_params;
-          if (lam && body_params(*lam, lit_params) && lit_params.kd == 0 && !lit_params.kdict) {
+          if (lam && body_params(*lam, lit_params)) {
             const long min = lit_params.req + lit_params.post, max = lit_params.rest != 0 ? -1 : lit_params.len();
             c.line("(eval (call void &\"mrbbc_lambda_arity\" " + c.reg(breg) + " (const long " + num(min) + ") (const long " +
-                   num(max) + ")))");
+                   num(max) + ") (const long " + num(lit_params.kd) + ")))");
           }
           if (symbol) {
             c.line("(eval (call void &\"mrbbc_sym_lambda\" " + c.reg(x[0]) + " " + c.reg(breg) + "))");
@@ -2939,7 +2947,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // on it is with_index(offset) or each_with_index with a block (`xs.map.with_index { |x, i| }`), the two are one loop
         // (mrbbc_with_index, at the with_index's site): the blockless call emits nothing, its register keeps the receiver. Only
         // the block literal and loads of other registers may come between, with no jump landing there. Any other use of the
-        // blockless call is refused, as before.
+        // blockless call is an Enumerator (below).
         // (each_line also beside a program's own, as StringIO's: mrbbc_with_index refuses a receiver that is not a String)
         if ((in.op == mrb::OP_SEND0 || (in.op == mrb::OP_SEND && n == 0)) && k == 0 &&
             (sh.defined.count(name) == 0 || name == "each_line")) {
@@ -2978,14 +2986,18 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         }
         // A blockless each, each_with_index, each_entry or map whose Enumerator is kept in a local or stepped (kept_enum_site):
         // the Enumerator of to_enum(:name) for an Array, a Hash or a Range (mrbbc_enum_kept; any other receiver, or one with a
-        // method of the program by the name, takes the call below). A map or each_entry the program does not define has no call below.
+        // method of the program by the name, takes the call below). A blockless select, reject, filter_map or flat_map (and their
+        // aliases) always is: no Array stands for it. What the program does not define, but for each and each_with_index, has no
+        // call below.
+        const bool pick = blockless_pick(name);
         if ((in.op == mrb::OP_SEND0 || (in.op == mrb::OP_SEND && n == 0)) && k == 0 &&
-            (name == "each" || name == "each_with_index" || name == "each_entry" || name == "map") &&
-            kept_enum_site(sh, irep, insns, idx)) {
+            (name == "each" || name == "each_with_index" || name == "each_entry" || name == "map" || name == "collect" ||
+             pick) &&
+            (pick || kept_enum_site(sh, irep, insns, idx))) {
           const std::string kept = c.fresh(), isk = c.fresh();
           c.line("(let " + kept + " long (call long &\"mrbbc_enum_kept\" " + c.reg(x[0]) + " " + sym_cstr(sh, name) + "))");
           c.line("(let " + isk + " bool (ne long " + kept + " (const long 0)))");
-          if ((name == "map" || name == "each_entry") && sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 && !g_module_mode) {
+          if (name != "each" && name != "each_with_index" && sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 && !g_module_mode) {
             // (any other receiver: to_enum's own refusal)
             sh.shadow.insert(name);
             c.line("(if " + isk + " (then) (else");
@@ -3870,6 +3882,10 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           fused_ctx = &c;
         }
       }
+    }
+    if (!opnd_done.empty()) {  // (ARY_OPERAND: past the code of the call whose operand answered)
+      c.line("(label " + opnd_done + ")");
+      opnd_done.clear();
     }
     if (oc.esc != nullptr && esc.post.count(idx) != 0) c.body << esc.post.at(idx);
     if (fret_here) {
@@ -5482,8 +5498,15 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   auto farg_at = [&](std::size_t j, unsigned R) {
     return insns[j].pc != pend_leave && vsites.calls.count(j) == 0 && spec_farg_site(oc, insns[j], tyf[j], R);
   };
+  // `x + [...]`: an ADD of the literal array right before it. Its result is never a Float, and neither is an x it takes, so
+  // neither is kept unboxed for it.
+  auto ary_rhs = [&](std::size_t j) {
+    return j > 0 && insns[j].op == mrb::OP_ADD && insns[j - 1].op == mrb::OP_ARRAY &&
+           insns[j - 1].args.at(0) == insns[j].args.at(0) + 1 && plain_pc(insns[j - 1].pc, insns[j].pc);
+  };
   auto unboxed_reader = [&](std::size_t idx, unsigned R, bool to_local, bool ops_only = false) -> std::size_t {
     const mrb::Insn &p = insns[idx];
+    if (ary_rhs(idx)) return SIZE_MAX;
     const bool fset_prod = !ops_only && (p.op == mrb::OP_ADD || p.op == mrb::OP_SUB || p.op == mrb::OP_MUL ||
                                          p.op == mrb::OP_DIV);  // (Float items of Arrays: fset_at)
     for (std::size_t j = idx + 1; j < insns.size(); ++j) {
@@ -5493,6 +5516,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       if (!plain_pc(p.pc, in.pc) || ext_prefix(in)) return SIZE_MAX;
       const unsigned a = in.args.empty() ? 0 : in.args[0];
       if (float_operator(in.op)) {
+        if (ary_rhs(j) && (a == R || a + 1 == R)) return SIZE_MAX;
         if (a == R) return j;                       // the reader writes R too
         if (a + 1 == R) return dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;
       } else if (in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI) {
@@ -5829,8 +5853,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // with unboxed Floats about (as a STRING left to its EQ).
   AryIncState ary_inc;
   // ARY_OPERAND: what the instruction right after the ARRAY at idx does with its array, when that is all that is done with it:
-  // the array is the operand R[a+1] of an EQ or a GETIDX of R[a], or the one argument of a blockless !=, key?, has_key?,
-  // include? or member? of R[a], whose method is the core's for the receivers the runtime answers for (ary_operand_core, a
+  // the array is the operand R[a+1] of an EQ, an ADD or a GETIDX of R[a], or the one argument of a blockless !=, key?,
+  // has_key?, include?, member? or concat of R[a], whose method is the core's for the receivers the runtime answers for (ary_operand_core, a
   // closed-world rule; the others get the array). R[a+1] is a temporary, which dies there, and so do the items' registers.
   std::map<std::size_t, AryOperand> ary_opnds;  // by the operator's pc
   std::string opnd_done;                        // the label past the operator being lowered, when its operand may answer
@@ -5849,6 +5873,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     AryOperand::Op op = AryOperand::kNone;
     if (m.op == mrb::OP_EQ) {
       if (ary_operand_core(sh, "==")) op = AryOperand::kEq;
+    } else if (m.op == mrb::OP_ADD) {
+      if (ary_operand_core(sh, "+")) op = AryOperand::kAdd;
     } else if (m.op == mrb::OP_GETIDX) {
       if (!fidx_site(idx + 1) && ary_operand_core(sh, "[]")) op = AryOperand::kAref;
     } else if (m.op == mrb::OP_SEND && m.args.at(2) == 1 && fret_site(idx + 1) == 0) {
@@ -5859,6 +5885,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (ary_operand_core(sh, name)) op = AryOperand::kKeyP;
       } else if (name == "include?" || name == "member?") {
         if (ary_operand_core(sh, name)) op = AryOperand::kInclude;
+      } else if (name == "concat") {
+        if (ary_operand_core(sh, name)) op = AryOperand::kConcat;
       }
     }
     o.op = op;
@@ -5976,11 +6004,6 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     if (vrest.on) idx = vrest_step(idx);
     lower_insn(plans, idx);
-    if (!opnd_done.empty()) {  // (ARY_OPERAND: past the code of the call whose operand answered)
-      Region *r = region_at(insns[idx].pc);
-      (r != nullptr ? *r->ctx : oc).line("(label " + opnd_done + ")");
-      opnd_done.clear();
-    }
   }
   if (vrest.on && vrest_step(insns.size()) != insns.size()) {
     throw std::runtime_error("malformed: the forwarding call of " + fname + " ends the body");

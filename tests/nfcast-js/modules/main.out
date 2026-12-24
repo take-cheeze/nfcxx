@@ -1,10 +1,14 @@
 b runs function
 c runs
+body,end 1,body,end 2
 the default 1 y function h
 2 2 default,inc,x,y Module object
 7 Named
 TypeError
 c [Function: default] c,default
+lazy undefined [object Deferred Module]
+loaded true undefined
 function
 rejected ReferenceError
+true loaded
 true false 3

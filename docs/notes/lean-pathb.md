@@ -799,6 +799,26 @@ product, a declared shape against the worked-out one, the kept axes of a `Concat
 of two symbols the second to the first; `N` against `2*N`, or one product against another, has no such reading and
 stays refused. Cases: `unify_*.txt`, `err_unify_*.txt`.
 
-Not done, and why: sums of sizes (`N+1`). Every op that makes one -- `Concat`, `Pad`, a convolution's output --
-has a gradient that is an index table along that axis, which needs numbers; so a sum could be written down and
-still not used. That needs gradients without tables (`Slice`/`Pad`/`ConvTranspose` in the emitted graph) first.
+## Parts of an axis whose size is not known (2026-12-23)
+
+`logits[:, :-1]` with a symbolic length was refused: the gradient of a slice was an index table, which needs numbers.
+Two instructions now do without one, `drop` (leave out the first `b` and last `e` places of an axis, `n` are left) and
+its adjoint `pad` (zeros in their place). `dot_drop1` is the whole argument, one sum split in three, and it asks
+nothing of the sizes. They are used along a symbolic axis only: a slice of a known size still goes through a table, so
+no static answer changed.
+
+- **Sizes.** What is left of `L` is written `L-1`, also accepted in a shape. In the shape check a size is another one
+  plus and less a number (`Shift`, `moreBy`); of `b`, `n` and `e` one may be such a size (`addsUp`), and
+  `backward_correct_sym` holds for the runs in which it is (`ShiftsHold`: `L` is at least 1 for `L-1`).
+- **Printing.** A `drop` is an ONNX `Slice`, its bounds counted from the ends that are numbers. A `pad` is a `Pad`
+  when both amounts are, else a `Concat` with zeros, whose size is read off a tensor that has it (`symVector`, which
+  now also makes `L-3` out of `L`).
+- **On top of that:** `x[:, -3:]`, one place (`x[:, 0]`), a `Gather` of several constant places (the stretch they are
+  in, then a table), `Concat` with one operand of unknown size, `Split` before a symbolic axis.
+- **Names that say nothing.** Shape inference makes a name up for such a size (`unk__0`). A name no input of the slice
+  has is read as what the program works out there (`translateOpen`); a name an input has is a claim, and is checked.
+- **Still refused:** two unknown sizes along the axis of a `Concat` (a slice back would have no constant bound), steps,
+  and windows.
+
+Cases: `sym_next_token`, `sym_first_three`, `sym_last_three`, `sym_pick_first_last`, `sym_gather_some`, `sym_concat`,
+`sym_pad_slice`, `sym_made_up_name`, `unify_shifted`, `err_sym_concat_two`.

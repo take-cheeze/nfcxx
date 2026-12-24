@@ -84,25 +84,51 @@ flush_cpu_dcache();                 // c changed behind the CPU's data cache
 - A word takes 2 cycles on a bus whose memory answers in one.
 - In the simulation's SoC the copier of `matmul` is about 530 LUT4 and 200 flip-flops, so it is an option of each kernel.
 
+With `dma="sdram"` the copies use a port of their own to LiteDRAM: the same registers, and a word a cycle. The arrays have to be
+in `main_ram` (elsewhere is status 3), its data has to be 32 bits a cycle, and the SoC must have no L2 cache
+(`add_sdram(l2_cache_size=0)`), as the copies would go behind its back. LiteX gives this board a write-back L2 of 128 bytes. Over
+the bus every fourth word misses in it, and a line that is about to be overwritten is read first: 512 bytes to and from the
+SDRAM take about 940 cycles. Over the port they take about 190. LiteX's options for bursts in the L2 save only 20 of the 940.
+
 `tests/veryl/litex/run.sh` checks all of it over the bus in Verilator, and with `TTY=` on the board. There LiteX's own SoC for the
 Tang Nano 20K (VexRiscv at 48 MHz, 8 MiB SDRAM, BIOS) with `matmul` (and its copier), `pipe` and `dot` in it builds with Yosys,
-nextpnr and Apycula in about 7 minutes. It takes 49% of the LUTs, 26 of 46 block RAMs and 8 of 48 multipliers; LiteX alone 31%, 26
+nextpnr and Apycula in about 7 minutes. It takes about half of the LUTs, 26 of 46 block RAMs and 8 of 48 multipliers; LiteX alone 31%, 26
 and 4. Firmware built by GCC runs 200 random trials of each right. An 8x8 `matmul`, in cycles of the 48 MHz clock:
 
 | | Cycles |
 | --- | --- |
-| on the CPU | 6636 |
-| the kernel alone | 915 |
-| the kernel, the CPU copying 512 bytes | 2660 to 3060, with where the compiler puts the loops |
-| the kernel copying, from `start` to the end of the interrupt | 1439 |
-| the cache flush after that | 141 |
+| on the CPU | 6153 to 6199 |
+| the kernel alone | 519 |
+| the kernel, the CPU copying 512 bytes from and to the SoC's RAM | 2262 |
 
-These are from before loop nests were flattened ([veryl-hls.md](veryl-hls.md)). Since then `matmul` takes 519 cycles in
-the simulation's SoC and 785 with its copies; on the board, 519 and 1195 from `start` to the end
-of the interrupt, or 2665 with the CPU copying.
+| The kernel copying | until its status changes | until its interrupt has been served |
+| --- | --- | --- |
+| over the bus, from and to the SoC's RAM | 827 | 1086 |
+| over the bus, from and to the SDRAM | 1459 | 1721 |
+| over its port to the SDRAM | 704 | 992 |
 
-The SDRAM's pins have no timing constraints in LiteX's SoC with these tools. One of five builds here did not pass the BIOS's
-memory test, and the same netlist placed with another seed did: `SEED=N` for `run.sh`, which says so when it happens.
+The interrupt is 260 to 290 cycles of software. Earlier versions of this page had 1195 and 1439 cycles with the interrupt. Those were
+for the SoC's RAM, where LiteX's linker script puts the firmware's arrays, and with the serial port's interrupts for the line
+printed before in them; the firmware now waits for the port before it times something.
+
+`CPU=1 tests/veryl/litex/run.sh` runs the same firmware in Verilator on this SoC with a model of the SDRAM, in under a minute. Its
+times are within 4% of the board's.
+
+The SDRAM's pins have no timing constraints in LiteX's SoC with these tools, and their flip-flops end up anywhere on the chip, up
+to 63 tiles from the pin. Of 12 placements of one netlist three did not pass the BIOS's memory test, one of them with a single
+wrong word of 524288. `SEED=N` for `run.sh` tries another, and `run.sh` says so when it happens.
+
+`PADS=1` for `run.sh` (`registers_in_pads()` in `scripts/veryl_litex.py`) puts these flip-flops into the pads instead. The same 12
+seeds then all passed, and the estimated MHz are the same (69 to 77 with, 68 to 78 without). Not in the pads:
+
+- the output enable of the data, one flip-flop for 32 pins, which `gowin_pack` does not support there
+- `serial_tx` and `O_sdram_cke`, whose flip-flops have a set input, the first an enable as well. With all of them in the pads the
+  serial port sent little but zeros, so what the SDRAM did then is not known. The cause was not looked into
+
+It is not the default because no release of Apycula can do it. nextpnr 0.11.1 puts the flip-flops there, but `gowin_pack` up to 0.36
+leaves them switched off without a word; [the fix](https://github.com/YosysHQ/apicula/pull/690) is from 2026-12-17. Until the next
+release, `GOWIN_PACK` can be a script that runs `apycula/*.py` of its git with the `*.msgpack.xz` files of the 0.36 package next to
+them; tried with commit 2b32dff.
 
 The board's USB serial bridge can stop answering, for any design, until the board is plugged in again (JTAG goes on). It
 happened with four builds of the SoC with the flattened `matmul` and its copier, in the middle of the BIOS's banner, and
