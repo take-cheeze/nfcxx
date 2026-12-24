@@ -4249,11 +4249,17 @@ without a contract.
 
 ### Speed
 
-The check needs a second front-end run and the checker, which run beside the compile. What it adds is mostly the checker, one
-thread: on `lib/uop/nfcuop_hir.cpp` a compile of 7 s takes 17 s. The checker keeps what it derives from a function's text between
-the candidates of the summary search, and does not check a function again that the search has verified as clean. The helpers
-under `build/mrbbc-scripts` must be current (`scripts/setup-mrbbc-scripts.rb`): a stale one is replaced by the Ruby script, which is
-slower.
+The check runs beside the compile. One parse serves both: with `--borrow-out=FILE` (`NFCXX_IR_BORROW_OUT`) the front end forks before
+it prints, and the child writes the checker's IR to FILE while the parent prints the compile's; the check waits for that file and
+runs the front end itself when there is none (the front end failed, or `-fopenmp`, where the check sees another program).
+
+What is left is mostly the checker, one thread. The search for a summary dominates it. It keeps what it derives from a function's text
+between candidates, does not check a function again that it has verified as clean, and leaves out the result sources that no earlier run
+saw the body return. Library contracts are looked up by name instead of matched one by one. CPU seconds of the native checker before and
+after these: nfcast_js_proxy 1.4 and 0.5, sq_lower 4.5 and 1.4, dwarf 4.4 and 3.4, nfcast_js_regex 7.4 and 6.4, nfcuop_hir 8.7 and 7.0.
+
+The native checker (`build/mrbbc-scripts/pathb-borrowck`, built by `scripts/setup-mrbbc-scripts.rb --all`) must be current: a stale or
+missing one is replaced by the Ruby script, which is slower.
 
 ## Census triage: first-party errors
 

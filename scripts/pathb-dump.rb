@@ -56,6 +56,8 @@ while i < args.size
   when "--ir-fresh" then env["NFCXX_IR_FRESH"] = "1"
   when "--ir-noinline" then env["NFCXX_IR_NOINLINE"] = "1"
   when "--borrow" then env["NFCXX_PATHB_BORROW"] = "1"
+  # --borrow-out=FILE: what --borrow --ir-loc prints goes to FILE besides, from the same parse (be/nfcxx_ir.c nfcxx_ir_back_end)
+  when /\A--borrow-out=/ then env["NFCXX_IR_BORROW_OUT"] = HostSys.abs_path(arg.delete_prefix("--borrow-out="))
   when "--proof"
     env["NFCXX_IR_PROOF"] = "1"
     env["NFCXX_IR_NSW"] = "1"

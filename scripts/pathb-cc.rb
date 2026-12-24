@@ -50,11 +50,17 @@ def check_beside(out)
   said = File.join(dir, "err")
   cmd = NfcxxMrbbc.script_command("pathb-cc.rb", RUBY)
   env = { "NFCXX_BORROWCK" => "0" }
-  pids = [Process.spawn(*cmd, "--borrow-gate", *ARGV), Process.spawn(env, *cmd, *ARGV, "-o", tmp, err: said)]
-  checked, built = pids.map do |pid|
+  # One parse serves both: the compile's front end also writes the IR that the check waits for (borrow_ir_from).
+  shared = File.join(dir, "borrow.ir")
+  check = Process.spawn(*cmd, "--borrow-gate", "--borrow-in=#{shared}", *ARGV)
+  build = Process.spawn(env, *cmd, "--borrow-out=#{shared}", *ARGV, "-o", tmp, err: said)
+  status = lambda do |pid|
     Process.wait(pid)
     $?.exitstatus || (128 + $?.termsig)
   end
+  built = status.call(build)
+  File.write("#{shared}.none", "") unless File.file?(shared)
+  checked = status.call(check)
   checked = 0 if ENV["NFCXX_BORROWCK"] == "warn"   # (whatever became of the check, it stops no build)
   if checked == 0
     $stderr.write(File.binread(said))
@@ -64,6 +70,20 @@ def check_beside(out)
 ensure
   FileUtils.rm_rf(dir) if dir
   FileUtils.rm_f(tmp) if tmp && tmp != out
+end
+
+# --borrow-in=FILE: waits for the compile beside this check to have written FILE. False when it wrote none (its front end failed, or
+# does not write it), or when the build is gone (its directory, or for an hour): the check then runs the front end itself.
+def borrow_ir_from(file)
+  return false if file.empty?
+
+  720_000.times do
+    return true if File.file?(file)
+    return false if File.file?("#{file}.none") || !File.directory?(File.dirname(file))
+
+    sleep 0.005
+  end
+  false
 end
 
 # NFCXX_CSKY_AS: another assembler with GNU as's command line ("gas": the toolchain's). A method, not top-level locals:
@@ -439,6 +459,8 @@ trapimp = 0
 uchar = 0
 openmp = 0        # --openmp: OpenMP (docs/notes/pathb-openmp.md), hosted x86-64 and arm64 Linux
 borrow_gate = 0   # --borrow-gate
+borrow_in = ""    # --borrow-in=FILE, --borrow-out=FILE: see check_beside
+borrow_out = ""
 proof_gate = 0    # --proof-gate (check with pathb-proof and stop)
 proof_on = 0      # --proof (check with pathb-proof before compiling)
 proof_opts = []
@@ -462,6 +484,8 @@ while !args.empty?
   x = args.shift
   case x
   when "-o" then out = args.shift.to_s
+  when /\A--borrow-in=/ then borrow_in = x.delete_prefix("--borrow-in=")
+  when /\A--borrow-out=/ then borrow_out = x.delete_prefix("--borrow-out=")
   when "--borrow-gate" then borrow_gate = 1   # the driver's -fborrowck gate: check, then stop (no object)
   when "--proof-gate" then proof_gate = 1
   when "--proof" then proof_on = 1
@@ -665,7 +689,10 @@ elsif ENV["PATHB_IR"].to_s.empty?
   dump_opts << "--ir-fresh" if emitter == "ssa" && asan_on == 0 && safe_on == 0 && proof_gate == 0 && borrow_gate == 0 && proof_on == 0 && ENV["NFCXX_IR_FRESH"] != "0"
   if proof_gate == 0 && borrow_gate == 0
     omp_opt = openmp == 1 ? ["--openmp"] : []
-    frc = tmo_status(timeout_s, vec_env, *dump_cmd, "--ir", *omp_opt, *dump_opts, *opts, src, out: ir)
+    # (with --openmp the check sees the program without it, so it is another parse)
+    shared_opt = borrow_out.empty? || openmp == 1 ? [] : ["--borrow-out=#{borrow_out}.part"]
+    frc = tmo_status(timeout_s, vec_env, *dump_cmd, "--ir", *shared_opt, *omp_opt, *dump_opts, *opts, src, out: ir)
+    File.rename("#{borrow_out}.part", borrow_out) if frc == 0 && !shared_opt.empty? && File.file?("#{borrow_out}.part")
     warn("pathb-cc: #{src}: the front end ran over #{timeout_s} s (--timeout) and was stopped") if frc == 124
     exit frc unless frc == 0
     if openmp == 1   # the code that other threads run becomes functions of its own, before anything else reads the IR
@@ -704,7 +731,9 @@ if borrow_gate == 1
   end
   bir = File.join(tmp, "#{n}.borrow.ir")
   said = File.join(tmp, "borrow.err")   # (its warnings are the compile's, which prints them)
-  brc = tmo_status(timeout_s, *dump_cmd, "--ir", "--borrow", "--ir-loc", *dump_opts, *opts, src, out: bir, err: said)
+  shared = borrow_ir_from(borrow_in)
+  bir = borrow_in if shared
+  brc = shared ? 0 : tmo_status(timeout_s, *dump_cmd, "--ir", "--borrow", "--ir-loc", *dump_opts, *opts, src, out: bir, err: said)
   if brc != 0
     # A program that the front end does not take without the facts either is the compile's to report, or to build with gcc.
     frc = tmo_status(timeout_s, *dump_cmd, "--ir", *dump_opts, *opts, src, out: File::NULL, err: File::NULL)

@@ -2785,16 +2785,29 @@ class LocalLifetime
   # block, the scope of a slot is from its (decl ...) to the last statement with a (scope-end ...) of it: one before a `break` or a
   # `return` is that path's only, and the code after it is in the scope still.
   def label_scopes(xs)
+    labels = nil # [index in XS, label] of each label in XS
+    ends = {} # slot => the index of the last statement with a scope-end of it
+    decls = {} # slot => the indexes of its declarations
     xs.each_with_index do |x, i|
       next unless x.is_a?(Array)
       if bh(x) == 'decl' && x[2] == 'val' && x[1].is_a?(IRSym) && x[1].sig == '$'
         name = x[1].name
-        last = xs.length - 1
-        last -= 1 while last > i && !scope_end_in?(xs[last], name)
-        last = xs.length - 1 if last == i
-        (i + 1..last).each do |j|
-          break if bh(xs[j]) == 'decl' && xs[j][1].is_a?(IRSym) && xs[j][1].name == name
-          labels_in(xs[j]) { |key| (@label_scopes[key] ||= []) << name unless (@label_scopes[key] || []).include?(name) }
+        unless labels
+          labels = []
+          xs.each_with_index do |y, j|
+            labels_and_ends(y, j, labels, ends)
+            (decls[y[1].name] ||= []) << j if bh(y) == 'decl' && y[1].is_a?(IRSym)
+          end
+        end
+        next if labels.empty?
+        last = ends[name]
+        last = xs.length - 1 unless last && last > i
+        again = decls[name].find { |j| j > i }
+        last = again - 1 if again && again <= last
+        labels.each do |j, key|
+          next if j <= i
+          break if j > last
+          (@label_scopes[key] ||= []) << name unless (@label_scopes[key] || []).include?(name)
         end
       else
         label_scopes(x.drop(1))
@@ -2802,19 +2815,22 @@ class LocalLifetime
     end
   end
 
-  def scope_end_in?(x, name)
-    return false unless x.is_a?(Array)
-    return x[1].is_a?(IRSym) && x[1].name == name if bh(x) == 'scope-end'
-    x.any? { |y| scope_end_in?(y, name) }
-  end
-
-  def labels_in(x, &block)
+  def labels_and_ends(x, j, labels, ends)
     return unless x.is_a?(Array)
     case bh(x)
-    when 'label' then block.call(bname(x[1]))
-    when 'case', 'default' then block.call(x.object_id)
-    else x.each { |y| labels_in(y, &block) }
+    when 'label' then labels << [j, bname(x[1])]
+    when 'case', 'default'
+      labels << [j, x.object_id]
+      x.each { |y| ends_in(y, j, ends) }
+    when 'scope-end' then ends[x[1].name] = j if x[1].is_a?(IRSym)
+    else x.each { |y| labels_and_ends(y, j, labels, ends) }
     end
+  end
+
+  def ends_in(x, j, ends)
+    return unless x.is_a?(Array)
+    return (ends[x[1].name] = j if x[1].is_a?(IRSym)) if bh(x) == 'scope-end'
+    x.each { |y| ends_in(y, j, ends) }
   end
 
   # A defined function with a call-effects summary is checked against it. Each
@@ -8675,9 +8691,18 @@ class SummaryInference
       near = aliases.select { |a| a && declared.include?(a[0]) }
       aliases = near + (aliases - near)
     end
+    # What the runs so far say of the other offsets into an argument: the body returns the RETURNED ones whatever candidate it is
+    # checked against, so an offset that is none of them does not verify, and a body refused for something other than its result is
+    # refused for each offset into the same argument, which the candidates give the same modes. This holds for offsets only: a run
+    # sees a pointer that an argument holds or owns only when its candidate declares that source.
+    refused = {}
     aliases.each do |a|
+      offset = a && a[1].is_a?(Integer)
+      next if offset && (refused[a[0]] || (!returned.empty? && !returned.include?(a[0, 2])))
+      @only_refused = nil
       form = search_modes(f, name, ret, slots, a && with_declared.call([a]), returned)
       return form if form
+      refused[a[0]] = true if offset && @only_refused
     end
     if @ptr_nested_pass && bh(ret) != 'ptr'
       # Members of held objects that the body sets: to an argument, to what an argument's member refers to, or to null; on every
@@ -9195,12 +9220,14 @@ class SummaryInference
           end
         end
         # (a Rust function's later candidates do not hide that one was refused for a pointer member)
+        @only_refused = !e.message.include?('return') if @only_refused != false
         @last_refusal = e.message if e.is_a?(BorrowRefused) && !(@no_external && @last_refusal && @last_refusal.include?('provenance'))
         i = e.is_a?(BorrowRefused) ? slots.each_index.find { |k| index[k] + 1 < choices[k].length && choices[k][index[k]][0] == 'init' && (!@layouts.held_offsets(slots[k][1]).empty? || (@ptr_held_pass && !@layouts.plain_pointer_offsets(slots[k][1]).empty?)) } : nil
         return nil unless i
         index[i] += 1
         next
       end
+      @only_refused = false
       checker.returned_sources.each { |s| returned << s unless returned.include?(s) }
       if verified?(checker)
         # A Rust body that never stores one of the sources offered: the summary is without it.
@@ -9636,12 +9663,30 @@ def system_effects_lookup_name(name)
   '_ZN' + name[(i + n)..-1]
 end
 
-def system_effects_instance(templates, f, layouts = {})
+# The templates by prefix, and the lengths that the prefixes have.
+def system_effects_index(templates)
+  by_prefix = {}
+  templates.each_with_index { |t, i| (by_prefix[t[:prefix]] ||= []) << i }
+  {templates: templates, by_prefix: by_prefix, lengths: by_prefix.keys.map(&:length).uniq.sort}
+end
+
+# The templates whose prefix the name LNAME starts with, in the files' order.
+def system_effects_candidates(index, lname)
+  found = []
+  index[:lengths].each do |n|
+    break if n > lname.length
+    at = index[:by_prefix][lname[0, n]]
+    found.concat(at) if at
+  end
+  found.sort.map { |i| index[:templates][i] }
+end
+
+def system_effects_instance(index, f, layouts = {})
   name = f[1].to_s
   lname = system_effects_lookup_name(name)
   params = f[3].drop(1)
-  templates.each do |t|
-    next unless lname.start_with?(t[:prefix]) && lname.index(t[:infix], t[:prefix].length)
+  system_effects_candidates(index, lname).each do |t|
+    next unless lname.index(t[:infix], t[:prefix].length)
     next unless params.length == t[:modes].length && params.all? { |p| bh(p) == 'param' || (bh(p) == 'sret' && p.length == 3) }
     # A template without `result` or `(init "PREFIX")` names the object as its first argument. When the first argument is not of the
     # template's class (a std::function's operator() declares `std::string *` first) and the second is, the first is the
@@ -10402,9 +10447,10 @@ def main(argv)
     (CLOSURE_OPS[cname] ||= []) << f[1].to_s
   end
   system_effects_note_copiers(forms)
+  template_index = system_effects_index(templates)
   forms.each do |f|
     next unless bh(f) == 'function' && f[1].is_a?(IRStr) && !own[f[1].to_s] && f.any? { |x| x.is_a?(Array) && bh(x) == 'system' }
-    form = system_effects_instance(templates, f, struct_fields)
+    form = system_effects_instance(template_index, f, struct_fields)
     next unless form
     own[f[1].to_s] = true
     extra << form

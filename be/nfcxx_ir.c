@@ -31,6 +31,11 @@ Anything not lowered prints an (unsupported KIND NAME) marker, counted by NFCXX_
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#if !defined(_WIN32)
+#include <errno.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#endif
 
 USING_NAMESPACE_EDG
 
@@ -10561,8 +10566,47 @@ static void ir_contracts(a_scope_ptr scope, const char *primary)
   fclose(f);
 }
 
-/* Entry point. Called by back_end() when NFCXX_PATHB_MODE=ir. */
+static void ir_print_module(void);
+
+/* Entry point. Called by back_end() when NFCXX_PATHB_MODE=ir.
+   NFCXX_IR_BORROW_OUT=PATH (pathb-dump.rb --borrow-out): the module is printed twice from the one parse, by two processes: a
+   child writes what `--borrow --ir-loc` prints to PATH (-fborrowck, docs/notes/pathb-borrowck.md, "Speed"), and this one prints the compile's IR as
+   usual. The printer's state is all set below here, so the child's output is that of a run of its own. The child's messages
+   are the compile's own, so they are dropped. PATH is removed when the child fails. */
 void nfcxx_ir_back_end(void)
+{
+#if !defined(_WIN32)
+  const char *borrow_out = getenv("NFCXX_IR_BORROW_OUT");
+  pid_t child = -1;
+  if (borrow_out != NULL && borrow_out[0] != 0) {
+    fflush(stdout);
+    fflush(stderr);
+    child = fork();
+    if (child == 0) {
+      setenv("NFCXX_PATHB_BORROW", "1", 1);
+      setenv("NFCXX_IR_LOC", "1", 1);
+      unsetenv("NFCXX_IR_FRESH");
+      unsetenv("NFCXX_IR_NOINLINE");
+      unsetenv("NFCXX_IR_VEC_HELPERS");
+      unsetenv("NFCXX_PATHB_STATS");
+      if (freopen("/dev/null", "w", stderr) == NULL || freopen(borrow_out, "w", stdout) == NULL) _exit(EXIT_FAILURE);
+      ir_print_module();
+      _exit(fflush(stdout) == 0 && !ferror(stdout) ? 0 : EXIT_FAILURE); /* (not exit: the front end's files are the parent's) */
+    }
+  }
+#endif
+  ir_print_module();
+#if !defined(_WIN32)
+  if (child > 0) {
+    int status = 0;
+    pid_t got;
+    do got = waitpid(child, &status, 0); while (got < 0 && errno == EINTR);
+    if (got != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0) unlink(borrow_out);
+  }
+#endif
+}
+
+static void ir_print_module(void)
 {
   a_scope_ptr scope = il_header.primary_scope;
   const char *file_name = il_header.primary_source_file->file_name;

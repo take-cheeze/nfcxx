@@ -198,6 +198,15 @@ then ok "-fborrowck=warn warns and builds"; else bad "-fborrowck=warn on dangle.
 if $nfcxx -fborrowck=warn -c "$cases/refused.cpp" -o "$tmp/w2.o" 2>"$tmp/err" && [ -s "$tmp/w2.o" ] && [ ! -s "$tmp/err" ]
 then ok "-fborrowck=warn says nothing of a refused construct"; else bad "-fborrowck=warn on refused.cpp"; cat "$tmp/err"; fi
 
+# One parse prints both IRs (pathb-dump.rb --borrow-out): each is what a run of its own prints.
+dump() { scripts/pathb-dump.rb --ir "$@" "$cases/valid_cxx.cpp" 2>/dev/null; }
+dump --ir-fresh --ir-noinline >"$tmp/ir1"; dump --borrow --ir-loc >"$tmp/ir2"; dump --ir-fresh --ir-noinline --borrow-out="$tmp/ir4" >"$tmp/ir3"
+if [ -s "$tmp/ir1" ] && [ -s "$tmp/ir2" ] && cmp -s "$tmp/ir1" "$tmp/ir3" && cmp -s "$tmp/ir2" "$tmp/ir4"
+then ok "one parse prints the compile's IR and the checker's"; else bad "--borrow-out differs from two runs"; fi
+# With -fopenmp the check has a parse of its own.
+if $nfcxx -fborrowck -fopenmp "$cases/valid_cxx.cpp" -o "$tmp/omp" 2>"$tmp/err" && "$tmp/omp"; then ok "-fopenmp"; else bad "-fopenmp on valid_cxx.cpp"; cat "$tmp/err"; fi
+if $nfcxx -fborrowck -fopenmp -c "$cases/dangle.cpp" -o "$tmp/omp.o" 2>/dev/null; then bad "-fopenmp: dangle.cpp was built"; else ok "-fopenmp: a lifetime error"; fi
+
 # A failed check leaves the object that was there, and no other file.
 mkdir "$tmp/keep"; echo old > "$tmp/keep/x.o"
 $nfcxx -fborrowck -c "$cases/dangle.cpp" -o "$tmp/keep/x.o" 2>/dev/null && bad "dangle.cpp was built"
