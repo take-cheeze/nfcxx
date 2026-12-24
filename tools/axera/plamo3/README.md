@@ -9,7 +9,11 @@ layers and the head.
 | --- | --- | --- |
 | float trajectories for calibration | `traj.py <prompt>` | `traj_<prompt>.npz` |
 | Pulsar2 builds | `KV_SPLIT=1 build.py 0 1 ... 23 head` | `builds/out_layer<L>[_kvs]`, `builds/out_head` |
-| decode on the card | `run_card.py tokyo --kvs` | `card_tokyo.json` |
+| 32-row, three-core layers | `ROWS=32 NPU_MODE=NPU3 KV_SPLIT=1 build.py 0 1 ... 23` | `builds/out_layer<L>_kvs_r32_npu3` |
+| head with draft heads | `HEAD_ROWS=8 NPU_MODE=NPU3 BUILD_MEMORY=18g DRAFT_HEADS=HEADS.npz build.py head` | `builds/out_head_r8_d2_npu3` |
+| decode with draft trees | `run_tree.py tokyo library train battery` | `tree.json` |
+| decode on the card, one row a pass | `run_card.py tokyo --kvs` | `card_tokyo.json` |
+| one layer's time and error per build | `layer_bench.py layer0_kvs layer0_kvs_r32_npu3` | |
 | split vs unsplit layer | `kvs_check.py --layer L` | |
 | plan timing variants | `plan_profile.py --layers N` | |
 
@@ -24,7 +28,46 @@ each target; before that they piled up at ~440 MB a layer, 6.3 GB after 7 layers
 Pulsar2 intermediates). Run builds as memory-capped `systemd-run --user` units; systemd-oomd acts on the pressure of the
 whole user session, not on a unit's own cap, so keep other large jobs off the machine while they run.
 
-## Measured (Tokyo prompt, 33 prompt tokens, AXCL 3.6.5)
+## Rows are almost free, so use them
+
+A layer pass reads the layer's 109 MB of weights whatever it computes. Layer 0 on the card, Tokyo prompt:
+
+| build | exec ms | per row | error vs float (median / max) |
+| --- | --- | --- | --- |
+| `kvs` (NPU1, 1 row) | 6.65 | 6.65 | 1.70% / 5.1% |
+| `kvs_npu3` (NPU3, 1 row) | 5.3-5.9 | 5.3-5.9 | 1.70% / 5.1% |
+| `kvs_r32_npu3` (NPU3, 32 rows) | 5.6-5.8 | 0.18 | 1.54% / 3.5% |
+
+One row is 0.4% of the 10.13 TOPS measured on this card with convolutions, 32 rows 12%, while `axcl-smi` shows ~75% in
+both cases. So one set of 32-row layers does everything:
+
+- **Prefill** in blocks of 32 positions.
+- **Decode** with draft trees (`run_tree.py`): the token just chosen plus up to 7 guesses of two Medusa draft heads
+  (`tools/npu-zenpu/plamo3/medusa_train.py`; the runs below used `h_ab_qat.npz`), which run inside the LM head's graph. Rejected
+  rows stay in the cache as masked slots, so nothing is copied; a decode ends when fewer than 32 of the 1023 slots are left.
+
+Four held-out prompts (33-52 tokens), one model load, 2026-12-24; both columns use these layers and this head:
+
+| prompt | prefill ms | plain ms/token | draft tree ms/token | tokens per pass | same tokens |
+| --- | --- | --- | --- | --- | --- |
+| tokyo | 323 | 171.9 | 97.5 | 1.80 | yes |
+| library | 311 | 166.6 | 117.2 | 1.47 | yes |
+| train | 323 | 169.2 | 123.5 | 1.41 | yes |
+| battery | 341 | 168.5 | 107.1 | 1.63 | yes |
+
+Over the four: 1.53 tokens per pass, 114 ms/token (8.8 tok/s). "Same tokens" compares with plain decoding on the card, not with
+the float model.
+
+Traps:
+
+- Pulsar2 narrows `position_ids` to int32. Writing int64 works for one row (little endian) and gives every second row
+  position 0 with more.
+- Builds: with transparent huge pages on (`madvise`), numpy in the container stalled in compaction and a layer took 9-10 min, up
+  to 77% of it kernel time. `pulsar2_docker.build` turns them off and keeps freed memory in malloc: 2.5-4.5 min a layer with four
+  builds at once. `CONCURRENCY=8` in the container changes nothing.
+- A quarter of the calibration samples (`CALIB_PER_PROMPT=12`) doubled layer 0's error (3.2% median, 16.8% max).
+
+## One row a pass, one core (Tokyo prompt, 33 prompt tokens, AXCL 3.6.5)
 
 | layout | decode ms/token | of which NPU exec | tok/s |
 | --- | --- | --- | --- |
