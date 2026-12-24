@@ -13381,12 +13381,30 @@ static int ary_index(const MAry *a, long idx, long *out) {
 
 /* Integer Range slicing is byte based for String, like the pinned non-UTF8 mruby build. Clamp before adding one
  * to an inclusive upper bound, so INT64_MAX and negative/endless bounds cannot overflow. */
+/* The part of n items that the range first..last (each an Integer or nil) picks: 0 when it starts outside of them */
+static int slice_bounds(const MV *rfirst, const MV *rlast, int exclude, long n, long *off, long *len) {
+  int64_t first, end;
+  first = tag_of(rfirst) == MRBBC_NIL ? 0 : int_of(rfirst);
+  if (first < 0) first += n;
+  if (first < 0 || first > n) return 0;
+  if (tag_of(rlast) == MRBBC_NIL) end = n;
+  else {
+    end = int_of(rlast);
+    if (end < 0) end += n;
+    if (end >= n) end = n;
+    else if (!exclude) end++;
+  }
+  if (end < first) end = first;
+  *off = (long)first;
+  *len = (long)(end - first);
+  return 1;
+}
+
 static void range_slice(MV *dst, const MV *recv, const MV *index) {
   MV roots[3];
   MrbbcGCFrame frame;
   const MRange *range;
-  int64_t first, end;
-  long n, i;
+  long n, i, off, len;
   mrbbc_gc_enter(&frame, roots, 3);
   rc_fput(&roots[0], *recv);
   rc_fput(&roots[1], *index);
@@ -13397,21 +13415,11 @@ static void range_slice(MV *dst, const MV *recv, const MV *index) {
       (tag_of(&range->last) == MRBBC_INT && int_of(&range->last) == INT64_MIN))
     mrbbc_raise("RangeError", "integer out of range");
   n = tag_of(&roots[0]) == MRBBC_STR ? str_of(&roots[0])->len : ary_of(&roots[0])->len;
-  first = tag_of(&range->first) == MRBBC_NIL ? 0 : int_of(&range->first);
-  if (first < 0) first += n;
-  if (first >= 0 && first <= n) {
-    if (tag_of(&range->last) == MRBBC_NIL) end = n;
+  if (slice_bounds(&range->first, &range->last, range->exclude, n, &off, &len)) {
+    if (tag_of(&roots[0]) == MRBBC_STR) mv_fstore(&roots[2], str_part(str_of(&roots[0]), off, len));
     else {
-      end = int_of(&range->last);
-      if (end < 0) end += n;
-      if (end >= n) end = n;
-      else if (!range->exclude) end++;
-    }
-    if (end < first) end = first;
-    if (tag_of(&roots[0]) == MRBBC_STR) mv_fstore(&roots[2], str_part(str_of(&roots[0]), (long)first, (long)(end - first)));
-    else {
-      rc_fput(&roots[2], new_ary_value((long)(end - first)));
-      for (i = (long)first; i < end; i++) mrbbc_ary_push(&roots[2], &ary_of(&roots[0])->items[i]);
+      rc_fput(&roots[2], new_ary_value(len));
+      for (i = off; i < off + len; i++) mrbbc_ary_push(&roots[2], &ary_of(&roots[0])->items[i]);
     }
   }
   rc_fput(dst, roots[2]);
@@ -13454,6 +13462,28 @@ static inline const MAry *plain_ary(const MV *recv) {
   const GCHdr *h = (const GCHdr *)(uintptr_t)w - 1;
   return (w & 3) == 0 && w > MRBBC_W_TRUE && h->kind == GC_ARY && !h->fitems ? (const MAry *)(uintptr_t)w : NULL;
 #endif
+}
+
+/* a[0] = a[0][a[1]..a[2]] with no Range made (mrbrt.h, RANGE_INDEX). The three registers root the values. */
+static int slice_bound(const MV *v) {
+  return tag_of(v) == MRBBC_NIL || (tag_of(v) == MRBBC_INT && int_of(v) != INT64_MIN);
+}
+int mrbbc_slice_at(MV *a, int exclude) {
+  const MAry *x = NULL;
+  long off, len, i;
+  if (!slice_bound(a + 1) || !slice_bound(a + 2)) return 0;
+  if (is_str(a) ? str_of(a)->sub != 0 : (x = plain_ary(a)) == NULL || ary_cls(a) != NULL) return 0;
+  if (!slice_bounds(a + 1, a + 2, exclude, x != NULL ? x->len : str_of(a)->len, &off, &len)) {
+    rc_fput(a, nil_value());
+  } else if (x == NULL) {
+    mv_fstore(a, str_part(str_of(a), off, len));
+  } else {
+    rc_fput(a + 1, new_ary_value(len));
+    for (i = off; i < off + len; i++) mrbbc_ary_push(a + 1, &ary_of(a)->items[i]);
+    rc_fput(a, a[1]);
+    rc_fput(a + 1, nil_value());
+  }
+  return 1;
 }
 
 void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {

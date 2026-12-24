@@ -1939,6 +1939,13 @@ A character that a local keeps (`c = s[i]`) is made. The closed-world conditions
 (`ary_operand_core`, for `[]` and the operator). In `pathb-ssa`, whose scanner reads each character several times, this
 leaves out two thirds of the Strings made.
 
+**A Range that is only an index** (RANGE_INDEX, `range_site` in `lower_irep`). `s[a..b]` made a Range that only the `GETIDX`
+right after reads. The lowering asks `mrbbc_slice_at` first, which takes the bounds from their registers: for a String of no
+program class or an Array, with bounds that are Integers or nil, it gives the slice and the `GETIDX` is passed over. For any
+other receiver or bound the Range is made and the ordinary code runs, so bounds of another class raise as before. A Range
+that a local holds is made. A receiver register that stands for an Array that is not made (a rest parameter, a parameter
+passed as values) is left alone. The closed-world conditions are those of ARY_OPERAND (`ary_operand_core` for `[]`).
+
 **Multiple values returned without an array** (`multi_ret`). Some method bodies give a new literal array of the same n
 values (2 to 16) at every return, for example `def pair(a, b) = [a + b, a - b]`. The conditions are:
 
