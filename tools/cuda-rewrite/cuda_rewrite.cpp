@@ -19,6 +19,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sstream>
+#include <unistd.h>
 #include <string>
 #include <vector>
 #include <map>
@@ -44,7 +46,23 @@ bool ident_c(int c) {
   return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
 }
 
+// While the kernel instances are read from the text (main sets it), a refusal starts the rewriter again with
+// --host-instances=MSG: the kernel templates' instances then all come from the host compile's symbols (g_unresolved),
+// as they do for a template that is only called with deduced arguments. MSG is the refusal of a unit that cannot be
+// built that way (a launch that names a kernel template), so such a unit is refused for the first reason.
+char **g_retry_argv = nullptr;
+bool g_host_instances = false;
+std::string g_host_instances_why;
+
 [[noreturn]] void refuse(const std::string &msg) {
+  if (g_retry_argv) {
+    std::vector<char *> args;
+    for (char **a = g_retry_argv; *a; a++) args.push_back(*a);
+    std::string opt = "--host-instances=" + msg;
+    args.push_back(opt.data());
+    args.push_back(nullptr);
+    execv("/proc/self/exe", args.data());
+  }
   std::fprintf(stderr, "refused: %s\n", msg.c_str());
   std::exit(3);
 }
@@ -1749,6 +1767,47 @@ std::string paste_tokens(const std::string &s) {
   return out;
 }
 
+// A file-scope line that is only the name of an object-like macro whose text has declarations (`REGISTER_UNIT`, no
+// semicolon) is replaced by that text on one line, so the declarations are pieces of their own.
+std::string expand_declaration_macros(const std::string &text) {
+  std::map<std::string, std::string> bodies;
+  std::string out;
+  long last = 0;
+  for (const auto &pc : top_pieces(text)) {
+    if (pc.kind == "pp") {
+      std::string t = sl(text, pc.st, pc.en);
+      for (size_t q; (q = t.find("\\\n")) != std::string::npos;) t.replace(q, 2, " ");
+      t = strip(t);
+      if (t.empty() || t[0] != '#') continue;
+      t = strip(t.substr(1));
+      if (t.compare(0, 6, "define") != 0 && t.compare(0, 5, "undef") != 0) continue;
+      const bool def = t[0] == 'd';
+      t = strip(t.substr(def ? 6 : 5));
+      long k = 0;
+      while (k < (long)t.size() && ident_c(ch(t, k))) k += 1;
+      bodies.erase(sl(t, 0, k));
+      const std::string body = strip(sl(t, k, (long)t.size()));
+      if (def && ch(t, k) != '(' && body.find(';') != std::string::npos) bodies[sl(t, 0, k)] = body;
+      continue;
+    }
+    // the macro's line, at the start of the piece that follows (it has no semicolon of its own)
+    long i = pc.st;
+    while (i < pc.en) {
+      while (i < pc.en && white_c(ch(text, i))) i += 1;
+      long j = i;
+      while (j < pc.en && ident_c(ch(text, j))) j += 1;
+      auto it = bodies.find(sl(text, i, j));
+      if (it == bodies.end()) break;
+      long k = j;
+      while (k < pc.en && (ch(text, k) == ' ' || ch(text, k) == '\t' || ch(text, k) == '\r')) k += 1;
+      if (k < (long)text.size() && ch(text, k) != '\n') break;
+      out += sl(text, last, i) + it->second;
+      last = i = j;
+    }
+  }
+  return out + sl(text, last, (long)text.size());
+}
+
 // Ruby expand_launch_macros (line 1227): expands the calls of the launch macros in code, nested calls included.
 std::string expand_launch_macros(const std::string &text, int depth) {
   auto macros = launch_macros(text);
@@ -1985,6 +2044,7 @@ static bool scalar_device_const(const std::string &text) {
   size_t eq = text.find('=');
   if (eq == std::string::npos) return false;
   std::string head = text.substr(0, eq);
+  if (head.find('*') != std::string::npos) return false;  // a pointer (to const): a variable
   std::vector<std::string> words;
   std::string w;
   for (char c : head) {
@@ -3242,6 +3302,7 @@ std::string rewrite(const std::string &text, const std::string &orig) {
     add_decl(key, "static void " + w + "(" + decl + ");\n");
   }
   for (const auto &at_line : dependent_decls(dl, text)) add_decl(at_line.first, at_line.second);
+  g_retry_argv = nullptr;
   std::map<long, long> dirs = directive_ends(text);
   while (i < n) {
     auto dit = decls_at.find(i);
@@ -3650,7 +3711,8 @@ bool system_path(const std::string &path) {
   }
   // lib/cuda/host holds the host shims (cub/cub.cuh): the device unit has their definitions, so they are not inlined.
   return p.compare(0, 5, "/usr/") == 0 || p.compare(0, 5, "/opt/") == 0 || p.compare(0, 16, "/usr/local/cuda/") == 0 ||
-         p.find("/lib/cuda/host/") != std::string::npos;
+         (p.find("/lib/cuda/host/") != std::string::npos &&
+          p.find("/lib/cuda/host/cub/device/device_select.cuh") == std::string::npos);  // it has a kernel (see there)
 }
 
 // Ruby find_include (line 2128): the file a quoted or angle-bracket include names, when it exists and is not a system path.
@@ -4078,7 +4140,26 @@ std::string resolve_conditionals(const std::string &text, Defs &defs) {
 }
 
 // Ruby tag_after (line 2498): the identifier written right after the first whole-word occurrence of kw, or "" (nil).
+std::string tag_after_plain(const std::string &t, const std::string &kw);
+// `struct a::b {` names b (a definition, or an explicit specialization, of a member of a).
 std::string tag_after(const std::string &t, const std::string &kw) {
+  const std::string tag = tag_after_plain(t, kw);
+  if (tag.empty()) return tag;
+  for (long i = 0; (i = str_index(t, tag, i)) >= 0; i += 1) {
+    if (i > 0 && ident_c(ch(t, i - 1))) continue;
+    std::string last = tag;
+    long k = i + (long)tag.size();
+    while (sl_n(t, k, 2) == "::" && ident_c(ch(t, k + 2))) {
+      long b = k + 2;
+      k = b;
+      while (k < (long)t.size() && ident_c(ch(t, k))) k += 1;
+      last = sl(t, b, k);
+    }
+    return last;
+  }
+  return tag;
+}
+std::string tag_after_plain(const std::string &t, const std::string &kw) {
   long i = 0;
   while (true) {
     long j = str_index(t, kw, i);
@@ -4176,13 +4257,15 @@ bool function_head(const std::string &t) {
 }
 
 // Ruby device_constant_decl? (line 2567): a host const or constexpr declaration that device code may read as a value.
-bool device_constant_decl(const std::string &t) {
+// A constexpr one always has its value at compile time, whatever its initializer calls.
+bool device_constant_decl(const std::string &t, bool is_constexpr = false) {
   long eq = str_index(t, "=", 0);
   long cut = (long)t.size();
   for (long c : {eq, str_index(t, "[", 0), str_index(t, ";", 0)})
     if (c >= 0 && c < cut) cut = c;
   std::string head = sl(t, 0, cut);
   if (head.find('&') != std::string::npos || head.find('*') != std::string::npos) return false;
+  if (is_constexpr) return true;
   if (eq < 0 || eq >= (long)t.size()) return true;
   std::string init = sl(t, eq + 1, (long)t.size());
   long semi = str_index(init, ";", 0);
@@ -4208,7 +4291,9 @@ bool linkage_block(const std::string &t, long &open_out, long &close_out) {
   long f = 0;
   while (f < (long)t.size() && white_c(ch(t, f))) f += 1;
   std::string s = sl(t, f, (long)t.size());
-  if (!(s.compare(0, 8, "extern \"") == 0 || s.compare(0, 10, "namespace ") == 0)) return false;
+  // `namespace {` and `namespace` with its name or brace on the next line too
+  const bool ns = s.compare(0, 9, "namespace") == 0 && !ident_c(ch(s, 9));
+  if (!(s.compare(0, 8, "extern \"") == 0 || ns)) return false;
   long b = str_index(s, "{", 0);
   if (b < 0) return false;
   std::string h = sl(s, 0, b);
@@ -4264,7 +4349,13 @@ std::vector<UnitPiece> flatten_linkage(const std::string &text, const std::vecto
       std::string iw0 = inn.has_wrap ? inn.wo : std::string();
       std::string iw1 = inn.has_wrap ? inn.wc : std::string();
       np.has_wrap = true;
-      np.wo = wo + iw0;
+      // An anonymous namespace becomes an inline one: its kernels have external linkage in the device unit (the front end
+      // drops an internal function that nothing calls), and its names are used unqualified as before.
+      std::string opener = wo;
+      const long nsp = str_index(wo, "namespace", 0);
+      if (nsp >= 0 && strip(sl(wo, nsp + 9, open)).empty())
+        opener = sl(wo, 0, nsp) + "inline namespace __nfcxx_anonymous" + sl(wo, nsp + 9, (long)wo.size());
+      np.wo = opener + iw0;
       np.wc = iw1 + wc;
       out.push_back(np);
     }
@@ -4283,6 +4374,13 @@ static const char *const GRID_DEF =
     "__device__ unsigned __nfcxx_grid_gen;\n"
     "namespace cooperative_groups {\n"
     "struct grid_group {\n"
+    "  unsigned long long thread_rank(void) const {\n"
+    "    unsigned long long b = ((unsigned long long)blockIdx.z * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;\n"
+    "    return b * (blockDim.x * blockDim.y * blockDim.z) + (threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x;\n"
+    "  }\n"
+    "  unsigned long long size(void) const {\n"
+    "    return (unsigned long long)(gridDim.x * blockDim.x) * (gridDim.y * blockDim.y) * (gridDim.z * blockDim.z);\n"
+    "  }\n"
     "  void sync(void) const {\n"
     "    __nfcxx_syncthreads();\n"
     "    if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {\n"
@@ -5159,6 +5257,53 @@ std::string instance_targs(const std::string &text, long pos, const std::string 
 // `#pragma unroll [N]` in front of a `for`, in the device unit: the pragma line becomes a call of __nfcxx_unroll(), which
 // pathb-ptx-emit reads as the request to unroll that loop (Fn::unroll_loop). EDG does not know the pragma and drops it
 // (3rd/edg src/preproc.c: an unrecognized pragma is ignored). A pragma in front of anything but a `for` is dropped.
+// The end (one past the last character) of the statement that starts at s[from], or -1.
+long statement_end(const std::string &s, long from) {
+  const long n = (long)s.size();
+  long i = from;
+  auto space = [&]() {
+    while (i < n) {
+      if (white_c(ch(s, i))) i += 1;
+      else if (sl_n(s, i, 2) == "//") while (i < n && ch(s, i) != '\n') i += 1;
+      else if (sl_n(s, i, 2) == "/*") { i = str_index(s, "*/", i); if (i < 0) i = n; else i += 2; }
+      else break;
+    }
+  };
+  space();
+  if (ch(s, i) == '#') return -1;
+  if (ch(s, i) == '{') {
+    long c = matching_brace(s, i);
+    return c < 0 ? -1 : c + 1;
+  }
+  for (const char *w : {"for", "while", "if"}) {
+    if (!word_at(s, i, w)) continue;
+    i += (long)std::string(w).size();
+    space();
+    if (word_at(s, i, "constexpr")) { i += 9; space(); }
+    if (ch(s, i) != '(') return -1;
+    long c = matching_paren(s, i);
+    if (c < 0) return -1;
+    long e = statement_end(s, c + 1);
+    if (e < 0 || w[0] != 'i') return e;
+    i = e;
+    space();
+    return word_at(s, i, "else") ? statement_end(s, i + 4) : e;
+  }
+  if (word_at(s, i, "do")) return -1;
+  long depth = 0;
+  while (i < n) {
+    long e = skip_literal(s, i);
+    if (e >= 0) { i = e; continue; }
+    const int c = ch(s, i);
+    if (c == '(' || c == '[' || c == '{') depth += 1;
+    if (c == ')' || c == ']' || c == '}') depth -= 1;
+    if (depth < 0) return -1;
+    if (depth == 0 && c == ';') return i + 1;
+    i += 1;
+  }
+  return -1;
+}
+
 std::string unroll_markers(const std::string &text) {
   auto blank = [](const std::string &l) { return l.find_first_not_of(" \t\r") == std::string::npos; };
   auto trimmed = [](const std::string &l) {
@@ -5187,6 +5332,24 @@ std::string unroll_markers(const std::string &text) {
     // (a copy: two lines[i] in one expression are two exclusive borrows of the vector to the borrow checker)
     const std::string cur = lines[i];
     lines[i] = before_for ? cur.substr(0, cur.find('#')) + "__nfcxx_unroll();" : std::string();
+    if (!before_for) continue;
+    // The loop as the body of a statement without braces (`for (...)`, `else`): the marker and the loop are two
+    // statements, so they get braces.
+    size_t b = i;
+    std::string before;
+    while (b > 0 && before.empty()) before = trimmed(lines[--b]);
+    const bool nested = !before.empty() && (before.back() == ')' || before == "else" || before == "do" ||
+                                            (before.size() > 4 && before.compare(before.size() - 4, 4, "else") == 0 &&
+                                             !ident_c((unsigned char)before[before.size() - 5])));
+    if (!nested) continue;
+    std::string rest_text;
+    for (size_t k = j; k < lines.size(); k++) rest_text += lines[k] + "\n";
+    long end = statement_end(rest_text, 0);
+    if (end < 0) refuse("#pragma unroll: the end of the loop below it is not found");
+    lines[i] = cur.substr(0, cur.find('#')) + "{ __nfcxx_unroll();";
+    size_t k = j;
+    for (; end > (long)lines[k].size(); k++) end -= (long)lines[k].size() + 1;
+    lines[k].insert((size_t)end, " }");
   }
   std::string out;
   for (size_t i = 0; i < lines.size(); i++) {
@@ -5194,6 +5357,93 @@ std::string unroll_markers(const std::string &text) {
     out += lines[i];
   }
   return out;
+}
+
+// Where a function's name stands in its definition: right before its parameter list. Or -1.
+long function_name_position(const std::string &text, const std::string &name) {
+  for (long i = 0; i < (long)text.size();) {
+    long e = skip_literal(text, i);
+    if (e >= 0) { i = e; continue; }
+    if (word_at(text, i, name)) {
+      long k = i + (long)name.size();
+      while (white_c(ch(text, k))) k += 1;
+      if (ch(text, k) == '(') return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+std::string one_line(std::string s) {
+  s = blank_comments(s);
+  for (char &c : s)
+    if (white_c((unsigned char)c)) c = ' ';
+  return s;
+}
+
+// The names of the namespaces a piece is in, as a prefix: `a::b::`. An anonymous one has no name.
+std::string namespace_prefix(const UnitPiece &u) {
+  std::string out;
+  if (!u.has_wrap) return out;
+  const std::vector<std::string> t = tokens_of(u.wo);
+  for (size_t i = 0; i + 1 < t.size(); i++)
+    if (t[i] == "namespace" && t[i + 1] != "namespace" && t[i + 1] != "__nfcxx_anonymous") out += t[i + 1] + "::";
+  // `namespace a::b {`
+  if (u.wo.find("::") != std::string::npos) {
+    out.clear();
+    for (long i = 0; (i = str_index(u.wo, "namespace", i)) >= 0;) {
+      long b = str_index(u.wo, "{", i);
+      if (b < 0) break;
+      const std::string nm = strip(sl(u.wo, i + 9, b));
+      if (!nm.empty() && nm != "__nfcxx_anonymous") out += nm + "::";
+      i = b;
+    }
+  }
+  return out;
+}
+
+// True when a function piece named like a builtin min, max or abs is an overload beside it: its first parameter is of a
+// type that is no scalar, or a namespace holds it.
+bool other_overload(const DevPiece &pc, const std::string &name) {
+  static const std::set<std::string> overloaded = {"min", "max", "abs"};
+  static const std::set<std::string> scalars = {"int", "unsigned", "signed", "long", "short", "char", "float", "double",
+                                                "bool", "half", "__half"};
+  if (!overloaded.count(name) || pc.macro || !pc.body) return false;
+  if (!namespace_prefix(pc.u).empty()) return true;
+  if (!pc.toks.empty() && pc.toks.front() == "template") return false;
+  const long at = str_index(pc.text, name, 0);
+  const long lp = at < 0 ? -1 : str_index(pc.text, "(", at);
+  const long rp = lp < 0 ? -1 : matching_paren(pc.text, lp);
+  if (rp < 0) return false;
+  for (const auto &t : tokens_of(sl(pc.text, lp + 1, rp))) {
+    if (t == "const") continue;
+    return !scalars.count(t) && !(t.size() > 2 && t.compare(t.size() - 2, 2, "_t") == 0);
+  }
+  return false;
+}
+
+// A `__constant__` or `__device__` variable that the host writes (cudaMemcpyToSymbol): a file-scope variable of the device
+// unit under a C name of its own (`#define NAME __nfcxx_cvar_TAG_NAME`), so the loaded image has a symbol to look up. The
+// host copy keeps the variable, whose address names it, and registers the symbol (__nfcxx_var_init, nfcxx_cuda.h). TAG
+// tells apart the static variables of two units: it hashes the unit's text and its -D options.
+std::string g_unit_tag;
+
+bool runtime_variable(const DevPiece &pc, std::string &name, std::string &symbol) {
+  if (pc.kind == "pp" || pc.body) return false;
+  const auto &tk = pc.toks;
+  const bool constant = std::find(tk.begin(), tk.end(), "__constant__") != tk.end();
+  if (!constant && std::find(tk.begin(), tk.end(), "__device__") == tk.end()) return false;
+  if (tk.front() == "extern" || tk.front() == "template" || tk.front() == "typedef" || tk.front() == "using") return false;
+  const std::string t = blank_comments(pc.text);
+  if (scalar_device_const(t)) return false;
+  const std::string head = sl(t, 0, (long)std::min({t.find('='), t.find('['), t.find('{'), t.find(';')}));
+  if (head.find('(') != std::string::npos) return false;
+  if (split_top(sl(t, 0, (long)t.find(';'))).size() != 1) return false;
+  const std::vector<std::string> ht = tokens_of(head);
+  if (ht.size() < 3) return false;
+  name = ht.back();
+  symbol = (constant ? "__nfcxx_cvar_" : "__nfcxx_dvar_") + g_unit_tag + "_" + name;
+  return true;
 }
 
 std::pair<std::string, std::vector<std::string>> device_tu(const std::string &text) {
@@ -5267,7 +5517,13 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
   std::set<std::string> launched;
   for (const auto &site : g_sites) launched.insert(site.wrapper);
   auto add_addr = [&](const std::string &host, const std::string &w) {
-    g_addr_table.push_back({host, w});
+    std::string ns;
+    const std::string bare = sl(host, 0, str_index(host, "<", 0));
+    for (const auto &pc : pieces)
+      if (pc.device && pc.body && !namespace_prefix(pc.u).empty() &&
+          function_name(remove_words(pc.text, DEVICE_QUALIFIERS)) == bare)
+        ns = namespace_prefix(pc.u);
+    g_addr_table.push_back({ns + host, w});
     if (launched.count(w)) g_addr_table.push_back({w, w});
   };
   // a directive (a #define body too) is not code: its uses are seen where the macro is expanded
@@ -5277,7 +5533,15 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
   for (const auto &d : addr_dirs)
     for (long k = d.first; k < d.second && k < (long)code_text.size(); k++)
       if (code_text[k] != '\n') code_text[k] = ' ';
-  for (long i = 0; i < (long)text.size();) {
+  if (g_host_instances) {
+    for (const auto &pc : pieces) {
+      if (pc.toks.empty() || pc.toks.front() != "template" || !pc.device || !pc.body) continue;
+      if (std::find(pc.toks.begin(), pc.toks.end(), "__global__") == pc.toks.end()) continue;
+      const std::string name = function_name(remove_words(pc.text, DEVICE_QUALIFIERS));
+      if (!name.empty()) g_unresolved.insert(name);
+    }
+  }
+  for (long i = 0; !g_host_instances && i < (long)text.size();) {
     auto dit = addr_dirs.find(i);
     if (dit != addr_dirs.end()) { i = dit->second; continue; }
     long e = skip_literal(text, i);
@@ -5357,6 +5621,15 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
   };
   for (auto &pc : pieces) {
     if (pc.kind == "pp") continue;
+    std::string var, sym;
+    if (runtime_variable(pc, var, sym)) {
+      std::vector<std::string> words = dq;
+      for (const char *w : {"static", "inline", "__constant__"}) words.push_back(w);
+      pc.text = "\n#define " + var + " " + sym + "\nextern \"C\" {" + remove_words(pc.text, words) + "}";
+      pc.fn = true;  // kept when the device code names it
+      pc.defined = {var};
+      continue;
+    }
     if (!pc.device) continue;
     if (str_index(pc.text, "__device__", 0) >= 0 && !pc.body && str_index(pc.text, "(", 0) < 0 &&
         !scalar_device_const(pc.text))
@@ -5367,6 +5640,32 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
       std::string name = function_name(remove_words(pc.text, DEVICE_QUALIFIERS));
       if (kernel) {
         if (name.empty()) refuse("kernel without a name: " + sl(strip(pc.text), 0, 60));
+        // A kernel of a namespace, or one that shares its name with another function, gets a C name of its own in the
+        // device unit, which the table gives for the host function's address.
+        bool shared_name = false;
+        for (const auto &q : pieces)
+          if (&q != &pc && q.kind != "pp" && q.body && q.toks.size() > 1 && function_head(blank_comments(q.text)) &&
+              function_name(remove_words(q.text, DEVICE_QUALIFIERS)) == name)
+            shared_name = true;
+        if (shared_name || (pc.u.has_wrap && pc.u.wo.find("namespace") != std::string::npos)) {
+          const std::string ns = namespace_prefix(pc.u);
+          std::string cname = "__nfcxx_k_" + sanitize(ns + name);
+          std::string host = ns + name;
+          long at = function_name_position(pc.text, name);
+          if (at < 0) refuse("kernel " + name + ": its name is not found in its declaration");
+          if (shared_name) {
+            const long lp = str_index(pc.text, "(", at);
+            host = "*static_cast<void (*)" + one_line(remove_words(sl(pc.text, lp, matching_paren(pc.text, lp) + 1),
+                                                                   {"__grid_constant__"})) + ">(&" + host + ")";
+            if (std::find(kernels.begin(), kernels.end(), cname) != kernels.end())
+              cname += "_" + std::to_string(kernels.size());
+          }
+          if (std::find(kernels.begin(), kernels.end(), cname) != kernels.end())
+            refuse("two kernels are named " + ns + name);
+          pc.text = "extern \"C\" " + sl(pc.text, 0, at) + cname + sl(pc.text, at + (long)name.size(), (long)pc.text.size());
+          g_addr_table.push_back({host, cname});
+          name = cname;
+        }
         kernels.push_back(name);
       }
       bool fn = !kernel && !has_tag(pc.toks) && !name.empty() && name != "operator" && str_index(pc.text, "(", 0) >= 0;
@@ -5428,10 +5727,20 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
   // not a device function: its const branch below names it, so device code can use it (`__device__ const float a = 1.f;`).
   for (auto &pc : pieces) {
     if (pc.keep || (pc.device && !device_variable_piece(pc))) continue;
+    if (pc.fn && !pc.body && !pc.defined.empty()) continue;  // a runtime variable (above)
     std::string t = blank_comments(pc.text);
     const auto &toks = pc.toks;
     if (pc.kind == "pp") continue;  // Ruby: both branches are `next`
     if (toks.empty()) continue;
+    // A host constexpr function: a constant of the device code may call it (nvcc allows it in a constant expression).
+    if (pc.body && has_tok(toks, "constexpr") && !has_tok(toks, "__host__") && function_head(t)) {
+      const std::string name = function_name(pc.text);
+      if (!name.empty() && name != "operator") {
+        pc.defined = {name};
+        pc.fn = true;
+      }
+      continue;
+    }
     if (pc.body && str_index(t, "(", 0) >= 0 && !has_tok(toks, "struct") && !has_tok(toks, "class") &&
         !has_tok(toks, "union") && !has_tok(toks, "enum"))
       continue;
@@ -5454,6 +5763,9 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
       long u = alias_head_index(toks);
       pc.defined.clear();
       if ((size_t)u + 1 < toks.size()) pc.defined.push_back(toks[(size_t)u + 1]);
+      // `using n::name;` names `name`
+      if (str_index(t, "=", 0) < 0 && str_index(t, "::", 0) >= 0 && toks[(size_t)u + 1] != "namespace")
+        pc.defined = {toks.back()};
     } else {
       std::string kw;
       for (const auto &tk : toks)
@@ -5472,7 +5784,7 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
           for (const auto &en : enum_enumerators(t)) pc.defined.push_back(en);
       } else if (pc.body) {
         continue;
-      } else if ((has_tok(toks, "const") || has_tok(toks, "constexpr")) && device_constant_decl(t)) {
+      } else if ((has_tok(toks, "const") || has_tok(toks, "constexpr")) && device_constant_decl(t, has_tok(toks, "constexpr"))) {
         // a constant: device code may read it; other host variables are not reachable from device code.
         long eq = str_index(t, "=", 0), lb = str_index(t, "[", 0), sc = str_index(t, ";", 0);
         long cut = (long)t.size();
@@ -5482,9 +5794,49 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
         std::vector<std::string> tt = tokens_of(sl(t, 0, cut));
         pc.defined.clear();
         if (!tt.empty()) pc.defined.push_back(tt.back());
+        // `constexpr int a = 1, b = 2;` defines b too
+        const std::vector<std::string> decls = split_top(sl(t, 0, sc >= 0 ? sc : (long)t.size()));
+        for (size_t k = 1; k < decls.size(); k++) {
+          std::vector<std::string> dt = tokens_of(sl(decls[k], 0, (long)std::min(decls[k].find('='), decls[k].find('['))));
+          if (!dt.empty()) pc.defined.push_back(dt.back());
+        }
       }
     }
   }
+
+  // The template arguments of an instance are written where the host names it: a local value (`count.value`,
+  // `decltype(b)::value`) or a name of another namespace means nothing at the wrapper. The host compile's symbols give the
+  // same instances with their values and full names, so the unit is built from those.
+  if (g_retry_argv) {
+    std::map<std::string, std::vector<std::string>> scopes;  // the namespaces that define a name
+    for (const auto &pc : pieces)
+      for (const auto &d : pc.defined) scopes[d].push_back(namespace_prefix(pc.u));
+    for (const auto &site : g_sites) {
+      std::string kernel_ns;
+      for (const auto &pc : pieces)
+        if (pc.device && pc.body && function_name(pc.text) == site.name) kernel_ns = namespace_prefix(pc.u);
+      const std::string &a = site.targs;
+      bool local = false;
+      for (long i = 0; i < (long)a.size();) {
+        if (!ident_c(ch(a, i))) { i += 1; continue; }
+        long j = i;
+        while (j < (long)a.size() && ident_c(ch(a, j))) j += 1;
+        const std::string w = sl(a, i, j);
+        const bool digit = ch(a, i) >= '0' && ch(a, i) <= '9';
+        if (w == "decltype" || (!digit && ch(a, j) == '.')) local = true;
+        const bool qualified = i > 0 && ch(a, i - 1) == ':';
+        if (!digit && !qualified && scopes.count(w)) {
+          bool seen = false;
+          for (const auto &p : scopes[w])
+            if (kernel_ns.compare(0, p.size(), p) == 0) seen = true;
+          if (!seen) local = true;
+        }
+        i = j;
+      }
+      if (local) refuse("the template arguments of the launch of " + site.name + "<" + a + "> are not known at file scope");
+    }
+  }
+  g_retry_argv = nullptr;  // the instances are known: a later refusal is of the device code itself
 
   // Fixed point: a host declaration is carried over when the unit refers to a name it defines.
   // The wrappers (see template_site) name their template arguments and parameters: a macro or constant among them is
@@ -5556,7 +5908,7 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
   {
     std::set<std::string> host_vars;
     for (const auto &pc : pieces) {
-      if (pc.keep || pc.device || pc.body || pc.kind == "pp" || pc.toks.empty()) continue;
+      if (pc.keep || pc.device || pc.fn || pc.body || pc.kind == "pp" || pc.toks.empty()) continue;
       const std::string &f = pc.toks.front();
       if (f == "typedef" || f == "using" || f == "struct" || f == "class" || f == "union" || f == "enum" ||
           f == "namespace" || f == "template" || f == "extern" || f == "static_assert")
@@ -5658,9 +6010,11 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
   std::set<std::string> emitted_defs;
   for (const auto &kv : builtin_defs_table()) {
     if (!needed[kv.first]) continue;
+    // The unit's own definition replaces the builtin, unless it is another overload: a function for a class type
+    // (`vec3 max(vec3, vec3)`), or one in a named namespace.
     bool defined_here = false;
     for (const auto &pc : pieces)
-      if (pc.keep && has_tok(pc.defined, kv.first)) defined_here = true;
+      if (pc.keep && has_tok(pc.defined, kv.first) && !other_overload(pc, kv.first)) defined_here = true;
     if (defined_here) continue;
     if (!emitted_defs.insert(kv.second).second) continue;
     out += kv.second;
@@ -5679,8 +6033,15 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
     out += "\n";
   }
   for (const auto &site : g_sites) {
-    out += "extern \"C\" void " + site.wrapper + "(" + site.decl + ") { " + site.name + "<" + site.targs + ">(" +
-           join(site.call, ", ") + "); }\n";
+    std::string wo, wc;
+    for (const auto &pc : pieces)
+      if (pc.keep && pc.device && pc.body && pc.u.has_wrap && !namespace_prefix(pc.u).empty() &&
+          function_name(pc.text) == site.name) {
+        wo = pc.u.wo;
+        wc = pc.u.wc;
+      }
+    out += wo + "extern \"C\" void " + site.wrapper + "(" + site.decl + ") { " + site.name + "<" + site.targs + ">(" +
+           join(site.call, ", ") + "); }" + wc + "\n";
     kernels.push_back(site.wrapper);
   }
   // Ruby kernels.uniq (first occurrences kept)
@@ -5690,9 +6051,31 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
   return {unroll_markers(out), uniq};
 }
 
+// The host copy's registrations of the runtime variables (see runtime_variable).
+std::string variable_registrations(const std::string &text) {
+  std::vector<UnitPiece> raw;
+  for (const auto &pc : top_pieces(text)) raw.push_back(UnitPiece{pc.st, pc.en, pc.kind, pc.body, false, "", ""});
+  std::string out;
+  for (const auto &u : flatten_linkage(text, raw)) {
+    DevPiece d;
+    d.u = u;
+    d.text = sl(text, u.st, u.en);
+    d.kind = u.kind;
+    d.body = u.body;
+    d.toks = tokens_of(d.text);
+    std::string var, sym;
+    if (d.toks.empty() || !runtime_variable(d, var, sym)) continue;
+    out += "static const __nfcxx_var_init __nfcxx_init" + sym + "(&" + namespace_prefix(u) + var + ", \"" + sym + "\");\n";
+  }
+  return out;
+}
+
 // Ruby rewrite_is_same_v (line 2824): std::is_same_v<A, B> is read through the struct form std::is_same<A, B>::value.
+// std::int8_t and the other <cstdint> names are the prelude's global ones.
 std::string rewrite_is_same_v(const std::string &s) {
   const std::string key = "std::is_same_v<";
+  static const std::set<std::string> plain = {"int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t",
+                                              "int64_t", "uint64_t", "size_t", "uintptr_t"};
   std::string out;
   long i = 0;
   long n = (long)s.size();
@@ -5702,6 +6085,14 @@ std::string rewrite_is_same_v(const std::string &s) {
       out += sl(s, i, e);
       i = e;
       continue;
+    }
+    if (sl_n(s, i, 5) == "std::" && !(i > 0 && (ident_c(ch(s, i - 1)) || ch(s, i - 1) == ':'))) {
+      long j = i + 5;
+      while (j < n && ident_c(ch(s, j))) j += 1;
+      if (plain.count(sl(s, i + 5, j))) {
+        i += 5;
+        continue;
+      }
     }
     if (sl_n(s, i, (long)key.size()) == key && !(i > 0 && ident_c(ch(s, i - 1)))) {
       long j = i + (long)key.size();
@@ -5905,18 +6296,28 @@ public:
     for (int n = 0; n < ITEMS_PER_THREAD; n++) output[threadIdx.x * ITEMS_PER_THREAD + n] = items[n];
   }
 };
-template <typename T, int BLOCK_THREADS>
+enum BlockScanAlgorithm { BLOCK_SCAN_RAKING, BLOCK_SCAN_RAKING_MEMOIZE, BLOCK_SCAN_WARP_SCANS };
+enum BlockReduceAlgorithm { BLOCK_REDUCE_RAKING, BLOCK_REDUCE_WARP_REDUCTIONS };
+struct Sum { template <typename T> __device__ T operator()(const T &a, const T &b) const { return a + b; } };
+struct Max { template <typename T> __device__ T operator()(const T &a, const T &b) const { return a < b ? b : a; } };
+struct Min { template <typename T> __device__ T operator()(const T &a, const T &b) const { return b < a ? b : a; } };
+__device__ int __nfcxx_block_tid(void) { return (threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x; }
+// Threads in x-major order; BLOCK_THREADS (x * y * z) is a multiple of 32, as every full warp shuffles.
+template <typename T, int DIM_X, BlockScanAlgorithm ALGORITHM = BLOCK_SCAN_RAKING, int DIM_Y = 1, int DIM_Z = 1>
 class BlockScan {
+  enum { THREADS = DIM_X * DIM_Y * DIM_Z, WARPS = THREADS / 32 };
+  static_assert(THREADS % 32 == 0, "cub::BlockScan: a partial warp is not lowered");
 public:
-  struct TempStorage { T warp_totals[BLOCK_THREADS / 32]; };
+  struct TempStorage { T warp_totals[WARPS]; };
   __device__ BlockScan(TempStorage &temp) : temp_(temp) {}
   __device__ void InclusiveSum(T input, T &output) {
     T aggregate;
     InclusiveSum(input, output, aggregate);
   }
   __device__ void InclusiveSum(T input, T &output, T &block_aggregate) {
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
+    const int tid = __nfcxx_block_tid();
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
     T v = input;
     for (int off = 1; off < 32; off <<= 1) {
       T u = __shfl_up_sync(0xffffffffu, v, off);
@@ -5927,11 +6328,61 @@ public:
     T prefix = T(0);
     for (int w = 0; w < warp; w++) prefix += temp_.warp_totals[w];
     T total = T(0);
-    for (int w = 0; w < BLOCK_THREADS / 32; w++) total += temp_.warp_totals[w];
+    for (int w = 0; w < WARPS; w++) total += temp_.warp_totals[w];
     output = v + prefix;
     block_aggregate = total;
     __syncthreads();
   }
+  // integers only: the sum before a thread is its inclusive sum less its own value (a float would round)
+  __device__ void ExclusiveSum(T input, T &output) {
+    T aggregate;
+    ExclusiveSum(input, output, aggregate);
+  }
+  __device__ void ExclusiveSum(T input, T &output, T &block_aggregate) {
+    static_assert(T(1) / T(2) == T(0), "cub::BlockScan::ExclusiveSum: only integers are lowered");
+    T inclusive;
+    InclusiveSum(input, inclusive, block_aggregate);
+    output = inclusive - input;
+  }
+  // N items per thread, a thread's items in a row
+  template <int N> __device__ void ExclusiveSum(T (&input)[N], T (&output)[N], T &block_aggregate) {
+    T own = T(0);
+    for (int k = 0; k < N; k++) own += input[k];
+    T at;
+    ExclusiveSum(own, at, block_aggregate);
+    for (int k = 0; k < N; k++) {
+      const T v = input[k];  // input and output may be one array
+      output[k] = at;
+      at += v;
+    }
+  }
+  template <int N> __device__ void ExclusiveSum(T (&input)[N], T (&output)[N]) {
+    T aggregate;
+    ExclusiveSum(input, output, aggregate);
+  }
+private:
+  TempStorage &temp_;
+};
+// CUB gives the result to thread 0 and leaves the others' undefined; here every thread gets it.
+template <typename T, int DIM_X, BlockReduceAlgorithm ALGORITHM = BLOCK_REDUCE_RAKING, int DIM_Y = 1, int DIM_Z = 1>
+class BlockReduce {
+  enum { THREADS = DIM_X * DIM_Y * DIM_Z, WARPS = THREADS / 32 };
+  static_assert(THREADS % 32 == 0, "cub::BlockReduce: a partial warp is not lowered");
+public:
+  struct TempStorage { T warp_totals[WARPS]; };
+  __device__ BlockReduce(TempStorage &temp) : temp_(temp) {}
+  template <typename Op> __device__ T Reduce(T input, Op op) {
+    const int tid = __nfcxx_block_tid();
+    T v = input;
+    for (int off = 16; off > 0; off >>= 1) v = op(v, __shfl_xor_sync(0xffffffffu, v, off));
+    if ((tid & 31) == 0) temp_.warp_totals[tid >> 5] = v;
+    __syncthreads();
+    T total = temp_.warp_totals[0];
+    for (int w = 1; w < WARPS; w++) total = op(total, temp_.warp_totals[w]);
+    __syncthreads();
+    return total;
+  }
+  __device__ T Sum(T input) { return Reduce(input, cub::Sum()); }
 private:
   TempStorage &temp_;
 };
@@ -5959,7 +6410,9 @@ void refuse_unlowered_cccl(const std::string &s) {
         std::string member = s.substr((size_t)k, (size_t)(m - k));
         static const std::set<std::string> lowered = {"BlockScan", "BlockLoad", "BlockStore", "BLOCK_LOAD_DIRECT",
                                                       "BLOCK_LOAD_WARP_TRANSPOSE", "BLOCK_STORE_DIRECT",
-                                                      "BLOCK_STORE_WARP_TRANSPOSE"};
+                                                      "BLOCK_STORE_WARP_TRANSPOSE", "BlockReduce", "Sum", "Max", "Min",
+                                                      "BLOCK_SCAN_RAKING", "BLOCK_SCAN_RAKING_MEMOIZE", "BLOCK_SCAN_WARP_SCANS",
+                                                      "BLOCK_REDUCE_RAKING", "BLOCK_REDUCE_WARP_REDUCTIONS"};
         if (!lowered.count(member)) {
           long line = 1;
           for (long q = 0; q < i; q++)
@@ -6408,6 +6861,115 @@ bool in_class_body(const std::string &out) {
   return false;
 }
 
+// The host copy never runs a kernel or a device-only function, and nvcc does not compile their bodies for the host, so
+// they are emptied: `{}` for a kernel (its stub, whose address the launch passes), `{ __builtin_trap(); }` for a
+// device-only function. A body stays when the host may need it (a __host__ function; a constexpr one, whose value can be
+// a template argument) or the declaration does (a deduced return type; a lambda; a constructor with an initializer list).
+std::string drop_device_bodies(const std::string &text) {
+  const std::map<long, long> dirs = directive_ends(text);
+  std::string out;
+  const long n = (long)text.size();
+  long decl = 0;  // where the current declaration starts
+  long i = 0;
+  while (i < n) {
+    auto d = dirs.find(i);
+    if (d != dirs.end() && d->second > i) {
+      out += sl(text, i, d->second);
+      i = decl = d->second;
+      continue;
+    }
+    long e = skip_literal(text, i);
+    if (e >= 0) {
+      out += sl(text, i, e);
+      i = e;
+      continue;
+    }
+    const int c = ch(text, i);
+    if (c == ';' || c == '{' || c == '}') decl = i + 1;
+    const bool global = word_at(text, i, "__global__");
+    if (!global && !word_at(text, i, "__device__")) {
+      out.push_back((char)c);
+      i += 1;
+      continue;
+    }
+    // the parameter list, then the body: neither may be preceded by the end of the declaration
+    long lp = -1, depth = 0;
+    for (long k = i; k < n && lp < 0; k++) {
+      long q = skip_literal(text, k);
+      if (q >= 0) { k = q - 1; continue; }
+      if (word_at(text, k, "operator")) {  // its symbol may be `()`, `[]` or `=`
+        k += 8;
+        while (k < n && white_c(ch(text, k))) k += 1;
+        if (ch(text, k) == '(') k = matching_paren(text, k) + 1;
+        while (k < n && ch(text, k) != '(') k += 1;
+      }
+      const int x = ch(text, k);
+      if (x == ';' || x == '{' || x == '}' || x == '=' || x == ']') break;
+      if (x != '(') continue;
+      // `__align__(8)`, `__attribute__((...))`: a qualifier's arguments, not the parameters
+      long w = k;
+      while (w > i && ident_c(ch(text, w - 1))) w -= 1;
+      const std::string head = sl(text, w, k);
+      long rp = matching_paren(text, k);
+      if (rp < 0) break;
+      if (head == "__align__" || head == "__attribute__" || head == "alignas" || head == "__launch_bounds__") k = rp;
+      else lp = k;
+    }
+    long open = -1;
+    if (lp >= 0) {
+      const long rp = matching_paren(text, lp);
+      bool init_list = false;
+      for (long k = rp < 0 ? n : rp + 1; k < n; k++) {
+        long q = skip_literal(text, k);
+        if (q >= 0) { k = q - 1; continue; }
+        const int x = ch(text, k);
+        if (x == ':' && ch(text, k + 1) == ':') { k += 1; continue; }
+        if (x == ':') init_list = true;
+        if (x == '(') depth += 1;
+        if (x == ')') depth -= 1;
+        if (depth == 0 && (x == ';' || x == '}' || x == '=')) break;
+        if (depth == 0 && x == '{') { open = k; break; }
+      }
+      if (init_list) open = -1;
+    }
+    const long close = open >= 0 ? matching_brace(text, open) : -1;
+    if (close >= 0) {
+      const std::vector<std::string> toks = tokens_of(sl(text, decl, open));
+      long at = i - 1;
+      while (at >= 0 && white_c(ch(text, at))) at -= 1;
+      bool keep = at >= 0 && ch(text, at) == ']';
+      for (const auto &t : toks)
+        if (t == "__host__" || t == "constexpr" || t == "consteval" || t == "auto") keep = true;
+      // a body with a macro the rest of the unit may use, or with a part of a conditional (an #ifdef whose branches
+      // each open the function), stays: its directives go with it
+      long nest = 0;
+      for (auto s = dirs.lower_bound(i); s != dirs.end() && s->first < close && !keep; ++s) {
+        const std::string line = sl(text, s->first, s->second);
+        long k = str_index(line, "#", 0) + 1;
+        while (white_c(ch(line, k))) k += 1;
+        long m = k;
+        while (ident_c(ch(line, m))) m += 1;
+        const std::string word = sl(line, k, m);
+        if (word.compare(0, 2, "if") == 0) nest += 1;
+        else if (word == "endif") nest -= 1;
+        if (word == "define" || word == "undef" || nest < 0 || (nest == 0 && word.compare(0, 2, "el") == 0)) keep = true;
+      }
+      if (nest != 0) keep = true;
+      if (!keep) {
+        out += sl(text, i, open) + (global ? "{" : "{ __builtin_trap(); ");
+        for (long k = open; k < close; k++)
+          if (ch(text, k) == '\n') out.push_back('\n');
+        out.push_back('}');
+        i = decl = close + 1;
+        continue;
+      }
+    }
+    out += sl(text, i, i + 10);
+    i += 10;
+  }
+  return out;
+}
+
 // Ruby host_linkage (line 3291): the host copy of a unit: kernels and __device__ functions get internal linkage.
 std::string host_linkage(const std::string &text) {
   std::string out;
@@ -6574,9 +7136,29 @@ const std::vector<std::pair<std::string, std::string>> &vector_defs_table() {
       table_vec(VECTOR_DEFS_TBL, sizeof(VECTOR_DEFS_TBL) / sizeof(VECTOR_DEFS_TBL[0]));
   return v;
 }
+// The hand-written builtins (builtins.inc): one text for the space-separated names of its key.
+static const TblEntry BUILTINS_HAND[] = {
+#include "builtins.inc"
+};
 const std::vector<std::pair<std::string, std::string>> &builtin_defs_table() {
-  static const std::vector<std::pair<std::string, std::string>> &v =
-      table_vec(BUILTIN_DEFS_TBL, sizeof(BUILTIN_DEFS_TBL) / sizeof(BUILTIN_DEFS_TBL[0]));
+  static const std::vector<std::pair<std::string, std::string>> v = [] {
+    auto t = table_vec(BUILTIN_DEFS_TBL, sizeof(BUILTIN_DEFS_TBL) / sizeof(BUILTIN_DEFS_TBL[0]));
+    for (const TblEntry &e : BUILTINS_HAND) {
+      std::istringstream names(e.key);
+      for (std::string name; names >> name;) {
+        auto it = std::find_if(t.begin(), t.end(), [&](const auto &kv) { return kv.first == name; });
+        // a text about half2 comes after the type's own definition
+        const bool half2 = std::string(e.val).find("__half2") != std::string::npos;
+        if (it != t.end() && !half2) {
+          it->second = e.val;
+        } else {
+          if (it != t.end()) t.erase(it);
+          t.push_back({name, e.val});
+        }
+      }
+    }
+    return t;
+  }();
   return v;
 }
 const std::vector<std::pair<std::string, std::string>> &device_builtins_table() {
@@ -7466,6 +8048,26 @@ int emit_hip(const std::string &text, const std::string &path) {
   return 0;
 }
 
+// --host-instances: every launch must be plain (`f<<<...>>>(...)`, f a function or a pointer), which the front end
+// takes. A launch that names a kernel template needs a wrapper per instance from the text, so it is refused.
+void refuse_template_launches(const std::string &text) {
+  const std::map<long, long> dirs = directive_ends(text);
+  for (long i = 0; i < (long)text.size();) {
+    auto d = dirs.find(i);
+    if (d != dirs.end() && d->second > i) { i = d->second; continue; }
+    long e = skip_literal(text, i);
+    if (e >= 0) { i = e; continue; }
+    if (sl_n(text, i, 3) != "<<<") { i++; continue; }
+    long j = i - 1;
+    while (j >= 0 && white_c(ch(text, j))) j -= 1;
+    long b = j + 1;
+    while (b > 0 && ident_c(ch(text, b - 1))) b -= 1;
+    KernelTemplate kt;
+    if (ch(text, j) == '>' || kernel_template(sl(text, b, j + 1), kt)) refuse(g_host_instances_why);
+    i += 3;
+  }
+}
+
 int main(int argc, char **argv) {
   bool device = false;
   bool hip = false;
@@ -7500,6 +8102,9 @@ int main(int argc, char **argv) {
         return 1;
       }
       g_host_symbols = ruby_split_nl(syms);
+    } else if (arg.compare(0, 17, "--host-instances=") == 0) {
+      g_host_instances = true;
+      g_host_instances_why = arg.substr(17);
     } else if (arg.compare(0, 12, "--obfuscate=") == 0) {
       has_obfuscate = true;
       obfuscate_seed = arg.substr(12);
@@ -7522,8 +8127,23 @@ int main(int argc, char **argv) {
   std::map<std::string, bool> seen;
   g_expanded = expand_includes(text, dirname_of(path), 0, seen);
   if (device) g_expanded = expand_table_macros(g_expanded);
-  g_expanded = inline_generic_lambdas(g_expanded);
-  g_expanded = launch_prepare(g_expanded);
+  {
+    unsigned long long h = 14695981039346656037ull;  // FNV-1a
+    auto add = [&](const std::string &x) { for (unsigned char c : x + '\n') h = (h ^ c) * 1099511628211ull; };
+    add(text);
+    for (int k = 1; k < argc; k++) if (std::string(argv[k]).compare(0, 2, "-D") == 0) add(argv[k]);
+    char buf[17];
+    std::snprintf(buf, sizeof buf, "%016llx", h);
+    g_unit_tag = buf;
+  }
+  g_expanded = expand_declaration_macros(g_expanded);
+  if (g_host_instances) {
+    refuse_template_launches(g_expanded);
+  } else {
+    if (g_edg_launches || device) g_retry_argv = argv;
+    g_expanded = inline_generic_lambdas(g_expanded);
+    g_expanded = launch_prepare(g_expanded);
+  }
   if (has_obfuscate) g_expanded = obfuscate_kernels(g_expanded, obfuscate_seed);
   std::string result;
   if (device) {
@@ -7589,7 +8209,9 @@ int main(int argc, char **argv) {
     result = dk.first;
   } else {
     // The host copy has the local headers expanded too: their launches are in the host unit as well.
-    result = host_linkage(rewrite(g_expanded, path));
+    result = host_linkage(drop_device_bodies(rewrite(g_expanded, path)));
+    const std::string vars = variable_registrations(g_expanded);
+    if (!vars.empty()) result += "\n" + vars;
   }
   std::fwrite(result.data(), 1, result.size(), stdout);
   return 0;

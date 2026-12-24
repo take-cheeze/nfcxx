@@ -7,8 +7,13 @@
 // The results are CUB's: the sum and the scan accumulate in float (the scan of bf16 rounds each output once), and the
 // sorts are stable and order the keys as CUB's radix sort does (each float's bits mapped to an unsigned key, so
 // -0 < +0 and NaNs sort past the infinities). Descending sorts invert the mapped key, so equal keys keep their order.
-// Speed is not the aim: the sum and the scan are one block, the sort is a bottom-up merge sort (log2(n) passes).
+// Speed is not the aim there: the sum and the scan are one block, the sort is a bottom-up merge sort (log2(n) passes).
+//
+// The integer algorithms below (DeviceScan of 4- and 8-byte integers, DeviceSelect of indices, DeviceRadixSort of
+// unsigned keys on a bit range) split the input over up to 1024 blocks: a reduction per block, a scan of the blocks'
+// totals, then the output pass.
 #include <cuda_runtime.h>
+#include <cub/cub.cuh>
 #include <stddef.h>
 
 static const int kThreads = 1024;
@@ -168,7 +173,238 @@ static __global__ void cub_sort_merge(const unsigned *keys, const int *vals, uns
   ovals[pos] = vals[i];
 }
 
+// ---- integers: reduce, scan the totals, write ------------------------------------------------------------------
+
+static const int kTileThreads = 256;
+static const int kMaxTiles = 1024;
+
+// The items of a block: `tile` consecutive ones, a multiple of kTileThreads.
+struct Tiles {
+  int blocks;
+  long long tile;
+};
+static Tiles tiles_for(long long n) {
+  const long long least = kTileThreads * 16;
+  long long blocks = (n + least - 1) / least;
+  if (blocks > kMaxTiles) blocks = kMaxTiles;
+  if (blocks < 1) blocks = 1;
+  const long long chunks = (n + blocks * kTileThreads - 1) / (blocks * kTileThreads);
+  return {(int)blocks, (chunks < 1 ? 1 : chunks) * kTileThreads};
+}
+
+// What an item adds to the sum: its value, or 1 for a flag that is set.
+template <typename T> static __device__ T addend(T v) { return v; }
+template <typename T> static __device__ T addend(unsigned char v) { return v != 0 ? T(1) : T(0); }
+
+template <typename T, typename In>
+static __global__ void cub_tile_sum(const In *in, T *totals, long long n, long long tile) {
+  typedef cub::BlockReduce<T, kTileThreads> Reduce;
+  __shared__ typename Reduce::TempStorage temp;
+  const long long begin = blockIdx.x * tile, end = begin + tile < n ? begin + tile : n;
+  T acc = T(0);
+  for (long long i = begin + threadIdx.x; i < end; i += kTileThreads) acc += addend<T>(in[i]);
+  acc = Reduce(temp).Sum(acc);
+  if (threadIdx.x == 0) totals[blockIdx.x] = acc;
+}
+
+// One block: each total becomes the sum of the totals before it, and *sum (when given) the sum of all.
+template <typename T>
+static __global__ void cub_totals_scan(T *totals, int blocks, T *sum) {
+  typedef cub::BlockScan<T, kMaxTiles> Scan;
+  __shared__ typename Scan::TempStorage temp;
+  const bool valid = (int)threadIdx.x < blocks;
+  T before, all;
+  Scan(temp).ExclusiveSum(valid ? totals[threadIdx.x] : T(0), before, all);
+  if (valid) totals[threadIdx.x] = before;
+  if (threadIdx.x == 0 && sum != nullptr) *sum = all;
+}
+
+// in and out may be the same array: each item is read and then written by one thread.
+template <typename T>
+static __global__ void cub_tile_scan(const T *in, T *out, const T *totals, long long n, long long tile, int inclusive) {
+  typedef cub::BlockScan<T, kTileThreads> Scan;
+  __shared__ typename Scan::TempStorage temp;
+  const long long begin = blockIdx.x * tile, end = begin + tile < n ? begin + tile : n;
+  T carry = totals[blockIdx.x];
+  for (long long base = begin; base < end; base += kTileThreads) {
+    const long long i = base + threadIdx.x;
+    const T v = i < end ? in[i] : T(0);
+    T s, all;
+    Scan(temp).InclusiveSum(v, s, all);
+    if (i < end) out[i] = carry + (inclusive ? s : s - v);
+    carry += all;
+  }
+}
+
+// out gets first + i for each item i whose flag is set, in order
+static __global__ void cub_tile_select(const unsigned char *flags, long long first, long long *out, const long long *totals,
+                                       long long n, long long tile) {
+  typedef cub::BlockScan<unsigned, kTileThreads> Scan;
+  __shared__ typename Scan::TempStorage temp;
+  const long long begin = blockIdx.x * tile, end = begin + tile < n ? begin + tile : n;
+  long long carry = totals[blockIdx.x];
+  for (long long base = begin; base < end; base += kTileThreads) {
+    const long long i = base + threadIdx.x;
+    const bool set = i < end && flags[i] != 0;
+    unsigned before, all;
+    Scan(temp).ExclusiveSum(set ? 1u : 0u, before, all);
+    if (set) out[carry + before] = first + i;
+    carry += all;
+  }
+}
+
+// ---- radix sort: one pass per digit of up to 4 bits, stable ----------------------------------------------------
+
+static const int kDigits = 16;
+
+// counts[d * blocks + b]: the keys of block b with digit d
+static __global__ void cub_radix_count(const unsigned *keys, unsigned *counts, long long n, long long tile, int shift,
+                                       unsigned mask) {
+  __shared__ unsigned hist[kDigits];
+  const long long begin = blockIdx.x * tile, end = begin + tile < n ? begin + tile : n;
+  if (threadIdx.x < kDigits) hist[threadIdx.x] = 0u;
+  __syncthreads();
+  for (long long i = begin + threadIdx.x; i < end; i += kTileThreads) atomicAdd(&hist[(keys[i] >> shift) & mask], 1u);
+  __syncthreads();
+  if (threadIdx.x < kDigits) counts[(long long)threadIdx.x * gridDim.x + blockIdx.x] = hist[threadIdx.x];
+}
+
+// places: the scanned counts, so places[d * blocks + b] is where the first key of block b with digit d goes
+static __global__ void cub_radix_scatter(const unsigned *keys, const unsigned *vals, unsigned *okeys, unsigned *ovals,
+                                         const unsigned *places, long long n, long long tile, int shift, unsigned mask) {
+  const int warps = kTileThreads / 32;
+  __shared__ unsigned place[kDigits];
+  __shared__ unsigned warp_count[kTileThreads / 32 * kDigits];
+  const long long begin = blockIdx.x * tile, end = begin + tile < n ? begin + tile : n;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  if (tid < kDigits) place[tid] = places[(long long)tid * gridDim.x + blockIdx.x];
+  for (long long base = begin; base < end; base += kTileThreads) {
+    if (tid < warps * kDigits) warp_count[tid] = 0u;
+    __syncthreads();
+    const long long i = base + tid;
+    const bool valid = i < end;
+    const unsigned key = valid ? keys[i] : 0u;
+    const unsigned d = (key >> shift) & mask;
+    unsigned same = __ballot_sync(0xffffffffu, valid);  // the lanes with this lane's digit
+    for (int b = 0; b < 4; b++) {
+      const unsigned ones = __ballot_sync(0xffffffffu, (d >> b) & 1u);
+      same &= ((d >> b) & 1u) != 0u ? ones : ~ones;
+    }
+    const unsigned rank = __popc(same & ((1u << lane) - 1u));
+    if (valid && rank == 0u) warp_count[warp * kDigits + d] = __popc(same);
+    __syncthreads();
+    if (valid) {
+      unsigned at = place[d] + rank;
+      for (int w = 0; w < warp; w++) at += warp_count[w * kDigits + d];
+      okeys[at] = key;
+      ovals[at] = vals[i];
+    }
+    __syncthreads();
+    if (tid < kDigits) {
+      unsigned all = 0u;
+      for (int w = 0; w < warps; w++) all += warp_count[w * kDigits + tid];
+      place[tid] += all;
+    }
+    __syncthreads();
+  }
+}
+
+static __global__ void cub_copy_pairs(const unsigned *keys, const unsigned *vals, unsigned *okeys, unsigned *ovals, long long n) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  okeys[i] = keys[i];
+  ovals[i] = vals[i];
+}
+
 static long long blocks_for(long long n) { return (n + 255) / 256; }
+
+// totals: kMaxTiles items
+template <typename T>
+static cudaError_t scan_integers(T *totals, const T *in, T *out, long long n, int inclusive, cudaStream_t stream) {
+  const Tiles t = tiles_for(n);
+  void (*sum)(const T *, T *, long long, long long) = cub_tile_sum<T, T>;
+  void (*scan)(T *, int, T *) = cub_totals_scan<T>;
+  void (*write)(const T *, T *, const T *, long long, long long, int) = cub_tile_scan<T>;
+  sum<<<t.blocks, kTileThreads, 0, stream>>>(in, totals, n, t.tile);
+  scan<<<1, kMaxTiles, 0, stream>>>(totals, t.blocks, nullptr);
+  write<<<t.blocks, kTileThreads, 0, stream>>>(in, out, totals, n, t.tile, inclusive);
+  return cudaGetLastError();
+}
+
+template <typename T>
+static cudaError_t scan_call(void *tmp, size_t *bytes, const T *in, T *out, long long n, int inclusive, cudaStream_t stream) {
+  const size_t need = kMaxTiles * sizeof(T);
+  if (tmp == nullptr) {
+    *bytes = need;
+    return cudaSuccess;
+  }
+  if (*bytes < need) return cudaErrorInvalidValue;
+  if (n <= 0) return cudaSuccess;
+  return scan_integers<T>((T *)tmp, in, out, n, inclusive, stream);
+}
+
+extern "C" cudaError_t __nfcxx_cub_scan_sum_u32(void *tmp, size_t *bytes, const unsigned *in, unsigned *out, long long n,
+                                                int inclusive, cudaStream_t stream) {
+  return scan_call<unsigned>(tmp, bytes, in, out, n, inclusive, stream);
+}
+
+extern "C" cudaError_t __nfcxx_cub_scan_sum_u64(void *tmp, size_t *bytes, const unsigned long long *in,
+                                                unsigned long long *out, long long n, int inclusive, cudaStream_t stream) {
+  return scan_call<unsigned long long>(tmp, bytes, in, out, n, inclusive, stream);
+}
+
+extern "C" cudaError_t __nfcxx_cub_select_index(void *tmp, size_t *bytes, long long first, const unsigned char *flags,
+                                                long long *out, long long *count, long long n, cudaStream_t stream) {
+  const size_t need = kMaxTiles * sizeof(long long);
+  if (tmp == nullptr) {
+    *bytes = need;
+    return cudaSuccess;
+  }
+  if (*bytes < need) return cudaErrorInvalidValue;
+  const Tiles t = tiles_for(n);
+  long long *totals = (long long *)tmp;
+  void (*sum)(const unsigned char *, long long *, long long, long long) = cub_tile_sum<long long, unsigned char>;
+  void (*scan)(long long *, int, long long *) = cub_totals_scan<long long>;
+  if (n > 0) sum<<<t.blocks, kTileThreads, 0, stream>>>(flags, totals, n, t.tile);
+  scan<<<1, kMaxTiles, 0, stream>>>(totals, n > 0 ? t.blocks : 0, count);
+  if (n > 0) cub_tile_select<<<t.blocks, kTileThreads, 0, stream>>>(flags, first, out, totals, n, t.tile);
+  return cudaGetLastError();
+}
+
+// Bits [begin_bit, end_bit) of the keys order the pairs; pairs that are equal there keep their order. The inputs are not
+// written, and do not overlap the outputs. n is below 2^32 (the places are 32 bits).
+extern "C" cudaError_t __nfcxx_cub_sort_pairs_u32_u32(void *tmp, size_t *bytes, const unsigned *kin, unsigned *kout,
+                                                      const unsigned *vin, unsigned *vout, long long n, int begin_bit,
+                                                      int end_bit, cudaStream_t stream) {
+  if (begin_bit < 0 || end_bit > 32 || begin_bit > end_bit || n >= (1ll << 32)) return cudaErrorInvalidValue;
+  const Tiles t = tiles_for(n);
+  const size_t items = (size_t)(n > 0 ? n : 1), counts_n = (size_t)t.blocks * kDigits;
+  const size_t need = (items * 2 + counts_n + kMaxTiles) * sizeof(unsigned);
+  if (tmp == nullptr) {
+    *bytes = need;
+    return cudaSuccess;
+  }
+  if (*bytes < need) return cudaErrorInvalidValue;
+  if (n <= 0) return cudaSuccess;
+  unsigned *kt = (unsigned *)tmp, *vt = kt + items, *counts = vt + items, *totals = counts + counts_n;
+  const int passes = (end_bit - begin_bit + 3) / 4;
+  if (passes == 0) cub_copy_pairs<<<(unsigned)blocks_for(n), 256, 0, stream>>>(kin, vin, kout, vout, n);
+  const unsigned *ks = kin, *vs = vin;
+  for (int p = 0; p < passes; p++) {
+    // the last pass writes the output, the ones before it take turns
+    const bool to_out = (passes - p) % 2 == 1;
+    unsigned *kd = to_out ? kout : kt, *vd = to_out ? vout : vt;
+    const int shift = begin_bit + 4 * p;
+    const unsigned mask = end_bit - shift >= 4 ? 15u : (1u << (end_bit - shift)) - 1u;
+    cub_radix_count<<<t.blocks, kTileThreads, 0, stream>>>(ks, counts, n, t.tile, shift, mask);
+    const cudaError_t err = scan_integers<unsigned>(totals, counts, counts, (long long)counts_n, 0, stream);
+    if (err != cudaSuccess) return err;
+    cub_radix_scatter<<<t.blocks, kTileThreads, 0, stream>>>(ks, vs, kd, vd, counts, n, t.tile, shift, mask);
+    ks = kd;
+    vs = vd;
+  }
+  return cudaGetLastError();
+}
 
 extern "C" cudaError_t __nfcxx_cub_reduce_sum_f32(void *tmp, size_t *bytes, const float *in, float *out, long long n,
                                                   cudaStream_t stream) {

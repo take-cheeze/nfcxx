@@ -1138,6 +1138,58 @@ static void ir_copy(a_type_ptr t, const char *dst, const char *src)
 /* A scalar loaded from an address. An aggregate is already its address. */
 static ir_val ir_temp(a_type_ptr t);
 
+/* The device unit of a .cu file (NFCXX_IR_DEVICE, scripts/pathb-dump.rb): the PTX emitter has no bit-field forms, so an
+   access is a load of the storage unit, shifts and masks, and a store. The arithmetic is in 32 bits when the unit and the
+   declared type fit, else in 64. */
+static int ir_bf_split(ir_val a)
+{
+  static int device = -1;
+  if (device < 0) device = getenv("NFCXX_IR_DEVICE") != NULL;
+  return device && a.bf_unit <= 8 && a.bf_boff + a.bf_width <= 8 * a.bf_unit;
+}
+
+static const char *ir_bf_unit_type(unsigned unit)
+{
+  return unit == 1 ? "unsigned_char" : unit == 2 ? "unsigned_short" : unit == 4 ? "unsigned_int" : "unsigned_long";
+}
+
+static char *ir_bf_unit(ir_val a, const char *w)
+{
+  const char *u = ir_bf_unit_type(a.bf_unit);
+  char *r = ir_let(u, ir_fmt("(load%s %s %s)", a.vol ? ".v" : "", u, a.s));
+  return strcmp(u, w) == 0 ? r : ir_let(w, ir_fmt("(iconv %s %s)", w, r));
+}
+
+static char *ir_bf_load(ir_val a)
+{
+  const int wide = a.bf_unit == 8;
+  const unsigned bits = wide ? 64 : 32;
+  const char *w = wide ? "unsigned_long" : "unsigned_int";
+  const int sign = strncmp(a.bf_ty, "unsigned", 8) != 0 && strcmp(a.bf_ty, "bool") != 0;
+  const char *s = sign ? (wide ? "long" : "int") : w;
+  char *r = ir_bf_unit(a, w);
+  if (bits != a.bf_boff + a.bf_width) r = ir_let(w, ir_fmt("(cshl %s %s (const int %u))", w, r, bits - a.bf_boff - a.bf_width));
+  if (s != w) r = ir_let(s, ir_fmt("(iconv %s %s)", s, r));
+  if (bits != a.bf_width) r = ir_let(s, ir_fmt("(cshr %s %s (const int %u))", s, r, bits - a.bf_width));
+  if (strcmp(a.bf_ty, "bool") == 0) return ir_let("bool", ir_fmt("(ne %s %s (const %s 0))", s, r, s));
+  return strcmp(a.bf_ty, s) == 0 ? r : ir_let(a.bf_ty, ir_fmt("(iconv %s %s)", a.bf_ty, r));
+}
+
+static void ir_bf_store(ir_val a, const char *val)
+{
+  const char *u = ir_bf_unit_type(a.bf_unit), *w = a.bf_unit == 8 ? "unsigned_long" : "unsigned_int";
+  const unsigned long long ones = a.bf_width >= 64 ? ~0ULL : (1ULL << a.bf_width) - 1;
+  const unsigned long long all = a.bf_unit == 8 ? ~0ULL : 0xffffffffULL;
+  char *old = ir_bf_unit(a, w);
+  char *v = strcmp(a.bf_ty, w) == 0 ? (char *)val : ir_let(w, ir_fmt("(iconv %s %s)", w, val));
+  v = ir_let(w, ir_fmt("(and %s %s (const %s %llu))", w, v, w, ones));
+  if (a.bf_boff != 0) v = ir_let(w, ir_fmt("(cshl %s %s (const int %u))", w, v, a.bf_boff));
+  old = ir_let(w, ir_fmt("(and %s %s (const %s %llu))", w, old, w, ~(ones << a.bf_boff) & all));
+  v = ir_let(w, ir_fmt("(or %s %s %s)", w, old, v));
+  if (strcmp(u, w) != 0) v = ir_let(u, ir_fmt("(iconv %s %s)", u, v));
+  ir_emit(ir_fmt("(store%s %s %s %s)", a.vol ? ".v" : "", u, a.s, v));
+}
+
 static ir_val ir_load(ir_val a)
 {
   char *r;
@@ -1147,6 +1199,7 @@ static ir_val ir_load(ir_val a)
                                  a.bf_width, a.bf_sign));
     return ir_mk_value(t.s, a.t);
   }
+  if (a.bf_unit != 0 && ir_bf_split(a)) return ir_mk_value(ir_bf_load(a), a.t);
   if (a.bf_unit != 0) { /* bit-field: read the storage unit and extract the field */
     r = ir_let(a.bf_ty, ir_fmt("(bfload%s %s %u %s %u %u)", a.vol ? ".v" : "", a.bf_ty, a.bf_unit, a.s, a.bf_boff,
                                a.bf_width));
@@ -2926,6 +2979,10 @@ static void ir_store_lv(ir_val lhs, const char *val)
 {
   if (lhs.bf_unit != 0 && ir_is_i128(lhs.t)) {
     ir_i128_call("bfset", ir_fmt("%s (const unsigned_long %u) (const int %u) %s", lhs.s, lhs.bf_boff, lhs.bf_width, val));
+    return;
+  }
+  if (lhs.bf_unit != 0 && ir_bf_split(lhs)) {
+    ir_bf_store(lhs, val);
     return;
   }
   if (lhs.bf_unit != 0) {
@@ -8428,7 +8485,7 @@ static int ir_asm_ptx(an_asm_entry_ptr ae, int d)
   int pi;
   an_asm_operand_ptr op;
   int nops = 0, bad = 0;
-  char buf[8192];
+  char buf[8192], flat[4096];
   size_t m = 0;
   if (ae == NULL || ae->asm_string == NULL || ae->asm_string->kind != ck_string) return 0;
   if (getenv("NFCXX_IR_CSKY_BUILTINS") != NULL) return 0; /* csky's ld.w and st.w are not PTX */
@@ -8438,8 +8495,20 @@ static int ir_asm_ptx(an_asm_entry_ptr ae, int d)
     size_t l = strlen(prefixes[pi]);
     if (n >= l && strncmp(tx, prefixes[pi], l) == 0) plen = l;
   }
-  if (plen == 0) return 0;
   while (n > 0 && tx[n - 1] == '\0') n--; /* the length counts the terminator */
+  /* The device unit of a .cu file (NFCXX_IR_DEVICE, scripts/pathb-dump.rb): every template with text is PTX. Its line
+     ends and tabs are blanks in PTX, which the one-line form needs; a // comment would then take the rest. */
+  if (plen == 0 && getenv("NFCXX_IR_DEVICE") != NULL && ir_asm_class(ae->asm_string, ae->gnu_asm_form) != IR_ASM_EMPTY &&
+      n < sizeof flat) {
+    for (k = 0; k < n; k++) {
+      flat[k] = (tx[k] == '\n' || tx[k] == '\t' || tx[k] == '\r') ? ' ' : tx[k];
+      if (k > 0 && tx[k] == '/' && tx[k - 1] == '/') bad = 1;
+    }
+    flat[n] = '\0';
+    tx = flat;
+    plen = 1;
+  }
+  if (plen == 0) return 0;
   for (k = 0; k < n; k++) if (tx[k] == '"' || tx[k] == '\\' || (unsigned char)tx[k] < 32) bad = 1;
   for (op = ae->operands; op != NULL && !bad; op = op->next, nops++) {
     a_type_ptr ot = op->expression != NULL ? op->expression->type : NULL;
