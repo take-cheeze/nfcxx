@@ -2472,6 +2472,17 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
   return out;
 }
 
+// Whether a block of the body returns from it (`xs.each { |x| return x }`): the body's own returns are then not all of them
+bool block_returns(const mrb::Irep &body) {
+  for (const mrb::Irep &child : body.reps) {
+    for (const mrb::Insn &in : decode_lowered(child)) {
+      if (in.op == mrb::OP_RETURN_BLK) return true;
+    }
+    if (block_returns(child)) return true;
+  }
+  return false;
+}
+
 // Cross-method class and value pools (CLASS_POOLS: bc2cpp's codegen_class_pools.rb):
 // - g_const_val_pool: bare constants assigned by OP_SETCONST whose sites all agree on a TyK.
 // - g_ivar_pool: (class_id, ivar) pairs assured by initialize before self escapes and whose SETIVs all agree on a TyK.
@@ -2674,7 +2685,7 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
     std::map<std::pair<int, std::string>, int> next_class_ret;
     std::map<const mrb::Irep *, int> body_ret;
     for (const mrb::Irep *body : sh.methods) {
-      if (body == nullptr || sh.pruned.count(body) != 0 || !body->catches.empty()) continue;
+      if (body == nullptr || sh.pruned.count(body) != 0 || !body->catches.empty() || block_returns(*body)) continue;
       const std::vector<mrb::Insn> insns = decode_lowered(*body);
       const TypeFacts tf = type_facts(*body, insns, no_complex, nullptr, nullptr);
       int rty = kTyNone;
