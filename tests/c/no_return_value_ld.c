@@ -1,5 +1,4 @@
 // LONG-DOUBLE-16: needs a 16-byte long double (x87 extended or IEEE quad); Apple arm64 long double is double
-// ARM64-XFAIL-pathb: Path B on aarch64 Linux refuses the long double calling convention (docs/notes/pathb-longdouble.md, "Linux aarch64")
 /* EXPECT: 0 */
 /* no_return_value.c for a long double result. */
 static int g;

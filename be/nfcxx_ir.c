@@ -257,13 +257,14 @@ static int ir_is_pointer(a_type_ptr t)
 
 /* long double (docs/notes/pathb-longdouble.md): QBE has no 80-bit type, so the IR holds one in a 16-byte object and the
    value of an expression of that type is the address of such an object, like an aggregate's. Every operation is a call
-   of a helper in be/nfcxx_ldrt.c. ir_is_float is false for it, so no code path meant for float and double takes it. */
+   of a helper in be/nfcxx_ldrt.c. ir_is_float is false for it, so no code path meant for float and double takes it.
+   Where long double has double's format (targ_ldbl_mant_dig 53: macOS on arm64) it is a double, here and in the IR. */
 static int ir_is_x87(a_type_ptr t)
 {
   a_type_ptr s;
   if (t == NULL) return 0;
   s = skip_typerefs(t);
-  return s->kind == tk_float && s->variant.float_kind == fk_long_double;
+  return s->kind == tk_float && s->variant.float_kind == fk_long_double && targ_ldbl_mant_dig != 53;
 }
 
 /* _Float128 and std::float128_t (docs/notes/pathb-float128.md): a 16-byte object of IEEE binary128 bits, operated on by the
@@ -325,7 +326,7 @@ static int ir_is_complex_x87(a_type_ptr t)
   if (t == NULL) return 0;
   s = skip_typerefs(t);
   return (s->kind == tk_struct || s->kind == tk_class) && s->source_corresp.name != NULL &&
-         strcmp(s->source_corresp.name, "_Complex_long_double") == 0;
+         strcmp(s->source_corresp.name, "_Complex_long_double") == 0 && targ_ldbl_mant_dig != 53;
 }
 
 /* The kind of x87 result of a function returning t: 1 for a long double (st(0)), 2 for a _Complex long double (st(0) and
@@ -725,14 +726,12 @@ static int ir_x87_rout_kind(a_routine_ptr r)
 #define IR_A64_ABI 0
 #endif
 
-/* The thunk-based AArch64 convention is opt-in: NFCXX_LONG_DOUBLE_ABI=aarch64. Until EDG's long double model is the binary128
-   one (its constants, limits and macros are the x86 long double's, see docs/notes/pathb-longdouble.md, "Linux aarch64"), a
-   program that needs it is refused by name and the driver builds it with gcc, instead of running with x87 precision.
-   The constant conversion (ir_x87_bytes) is not gated: it is the layout of the target. */
+/* The thunk-based AArch64 convention, on by default: EDG's long double is binary128 on this host (scripts/setup-pathb.sh). With
+   NFCXX_LONG_DOUBLE_ABI=off a program that needs it is refused by name, and the driver builds it with gcc. */
 static int ir_a64_on(void)
 {
   const char *e = getenv("NFCXX_LONG_DOUBLE_ABI");
-  return IR_A64_ABI && e != NULL && strcmp(e, "aarch64") == 0;
+  return IR_A64_ABI && !(e != NULL && strcmp(e, "off") == 0);
 }
 
 static int ir_a64_small_int(a_type_ptr t);
@@ -3009,10 +3008,10 @@ static void ir_x87_bytes(a_constant_ptr c, unsigned long long *lo, unsigned long
   unsigned long long w[2];
   memset(b, 0, sizeof b);
   /* a _Float128 constant is EDG's __float128 host value: the 16 bytes of the IEEE binary128 format. A long double is the
-     80-bit x87 value in the low 10 bytes (EDG's own format on every host), except on Linux aarch64, where it is binary128 */
-  memcpy(b, c->variant.float_value.bytes, ir_is_f128(c->type) ? 16 : 10);
+     80-bit x87 value in the low 10 bytes, or binary128 where the target's is (targ_ldbl_mant_dig: Linux aarch64) */
+  memcpy(b, c->variant.float_value.bytes, ir_is_f128(c->type) || targ_ldbl_mant_dig == 113 ? 16 : 10);
   memcpy(w, b, sizeof w);
-  if (IR_A64_ABI && !ir_is_f128(c->type)) {
+  if (IR_A64_ABI && targ_ldbl_mant_dig == 64 && !ir_is_f128(c->type)) {
     /* x87 -> binary128: the same sign and exponent (bias 16383), the explicit integer bit dropped, and the 63-bit fraction
        placed in the 112-bit one (the bits above the 15 that go to the high word shift down by 15) */
     unsigned long long frac = w[0] & 0x7FFFFFFFFFFFFFFFULL;
@@ -6335,7 +6334,7 @@ static ir_val ir_call_to(an_expr_node_ptr e)
   const char *obj_op = NULL;       /* the first argument, when it is a whole local object of class type (flag only) */
   a_variable_ptr obj_var = NULL;
   if (IR_A64_ABI && !ir_a64_on() && ir_a64_refuse_sig(ir_callee_fn_type(f)))
-    return ir_gap(e->type, "call of a long double function on aarch64 (the C convention is opt-in: NFCXX_LONG_DOUBLE_ABI=aarch64)", 0, (int)eok_call);
+    return ir_gap(e->type, "call of a long double function on aarch64 (NFCXX_LONG_DOUBLE_ABI=off)", 0, (int)eok_call);
   if (f->kind == enk_routine) {
     /* a `__builtin_` name the unit defines itself (mrustc's C defines __builtin_ctz64 and __builtin_clz64) is the
        unit's own function, not a built-in */
@@ -6481,10 +6480,10 @@ static ir_val ir_call_to(an_expr_node_ptr e)
     if (ir_a64_on() && a64_ldarg && a64_var) {
       /* a variadic call with a long double argument: its own call thunk (the C convention of every argument) */
       if (indirect_fp != NULL) return ir_gap(e->type, "call through a pointer to a variadic function with a long double argument", 0, (int)eok_call);
-      if (f->kind == enk_routine && f->variant.routine.ptr->function_def_number != NULL_function_def_number)
-        /* a variadic function defined here (a template instance of a header, say) is not emitted when its only uses are
-           through the thunk; the call is refused rather than linked to a missing symbol */
-        return ir_gap(e->type, "call of a variadic function defined here with a long double argument (AArch64)", 0, (int)eok_call);
+      /* a function defined here takes its arguments in the C convention too: QBE's prologue saves q0 to q7 for va_arg. One with a
+         named long double has no such definition (ir_function refuses it) */
+      if (f->kind == enk_routine && f->variant.routine.ptr->function_def_number != NULL_function_def_number && ir_a64_refuse_sig(a64_ft))
+        return ir_gap(e->type, "call of a variadic function defined here with a long double parameter (AArch64)", 0, (int)eok_call);
       if (thunk_sym == NULL) thunk_sym = ir_name_or(a64_cname, "fn");
       vthunk = 1;
     }
@@ -10005,7 +10004,8 @@ static void ir_function(a_routine_ptr rout)
   if (ir_a64_on() && x87_unsupported == NULL && fn_type->variant.routine.extra_info != NULL &&
       fn_type->variant.routine.extra_info->has_ellipsis) {
     /* AArch64: the named parameters of a variadic function are in the C convention, which the thunks of a variadic call
-       do not change; a long double among them is not described */
+       do not change; a long double among them is not described, and no thunk moves a long double result to q0 */
+    if (ir_x87_kind(ret)) x87_unsupported = "variadic function that returns long double";
     for (param = scope->variant.routine.parameters; param != NULL; param = param->next) {
       char c = 0;
       if (ir_a64_letter(param->type, &c) && (c == 'L' || c == 'C')) x87_unsupported = "variadic function with a long double parameter";
@@ -10039,7 +10039,7 @@ static void ir_function(a_routine_ptr rout)
   ir_eh_begin(rout);
 #endif
   if (IR_A64_ABI && !ir_a64_on() && ir_a64_refuse_sig(fn_type))
-    ir_emit("(unsupported long double calling convention on aarch64: set NFCXX_LONG_DOUBLE_ABI=aarch64)");
+    ir_emit("(unsupported long double calling convention on aarch64: NFCXX_LONG_DOUBLE_ABI=off)");
   free(ir_loc_file);
   ir_loc_file = NULL;
   if (ir_borrow) {

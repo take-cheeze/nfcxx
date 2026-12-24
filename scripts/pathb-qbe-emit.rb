@@ -4012,6 +4012,7 @@ def check_layout(header)
     part.drop(1).each do |item|
       name = pstr(item[0])
       size = as_int(item[1])
+      next if name == "long_double" && size == 8 # an arm64 Mac: the IR names it double
       if LP64.key?(name) && LP64[name] != size
         raise Refused, "layout: #{name} is #{size} bytes, the emitter assumes LP64 (#{LP64[name]})"
       end

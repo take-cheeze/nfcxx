@@ -317,11 +317,24 @@ CFG
   # The largest size_t the front end represents: x86-64's, not the host's ULONG_MAX (targ_def.h's default).
   echo 'TARG_SIZE_T_MAX=18446744073709551615ULL' >> "$tree/cmake/macro-conf/nfcxx-pathb/cpfe.cmakedef"
 fi
-# wchar_t is unsigned int on arm64 Linux (AAPCS64), int on x86-64 and on macOS. The macros follow in section 3.
+# arm64 Linux (AAPCS64): wchar_t is unsigned int, not int as on x86-64 and on macOS, and long double is IEEE binary128, not x87's
+# format. On an arm64 Mac long double is double. The macros follow in section 3.
 if [ "$emscripten" != 1 ]; then
   case "$(uname -s)-$(uname -m)" in
     Linux-aarch64|Linux-arm64)
-      echo 'TARG_WCHAR_T_INT_KIND=((an_integer_kind)ik_unsigned_int)' >> "$tree/cmake/macro-conf/nfcxx-pathb/base.cmakedef" ;;
+      cat >> "$tree/cmake/macro-conf/nfcxx-pathb/base.cmakedef" <<'CFG' ;;
+TARG_WCHAR_T_INT_KIND=((an_integer_kind)ik_unsigned_int)
+FP_LONG_DOUBLE_IS_80BIT_EXTENDED=0
+FP_LONG_DOUBLE_IS_BINARY128=1
+CFG
+    Darwin-arm64)
+      cat >> "$tree/cmake/macro-conf/nfcxx-pathb/base.cmakedef" <<'CFG' ;;
+FP_LONG_DOUBLE_IS_80BIT_EXTENDED=0
+FP_LONG_DOUBLE_IS_BINARY64=1
+TARG_SIZEOF_LONG_DOUBLE=8
+TARG_ALIGNOF_LONG_DOUBLE=8
+TARG_LONG_DOUBLE_FIELD_ALIGNMENT=8
+CFG
   esac
 fi
 cat > "$tree/cmake/macro-conf/nfcxx-pathb/cpfe-cp.cmakedef" <<'CFG'
@@ -342,22 +355,31 @@ rm -rf "$base/include"; ln -s "$src/include_c++" "$base/include"
 # ones a program compiled its x86 code, and Apple's headers gave stat the x86-64 symbol stat$INODE64, which arm64 does not have.
 # Not __ARM_NEON and the optional __ARM_FEATURE_* (crypto, dot product, ...): code under them includes <arm_neon.h> or
 # <arm_acle.h>, whose builtin types EDG does not know, and without them it takes its portable path. __CHAR_UNSIGNED__
-# is arm64 Linux's (scripts/pathb-cc.rb has the code follow it); Apple's plain char is signed.
+# is arm64 Linux's (scripts/pathb-cc.rb has the code follow it); Apple's plain char is signed. On Linux the limits of long double
+# and _Float64x are binary128's.
 case "$emscripten-$(uname -m)" in
   0-aarch64|0-arm64)
     pm=$base/lib/predefined_macros.txt
     x86_names='__FXSR__|__MMX_WITH_SSE__|__MMX__|__SEG_FS|__SEG_GS|__SSE2_MATH__|__SSE2__|__SSE_MATH__|__SSE__|__amd64|__amd64__|__code_model_small__|__k8|__k8__|__x86_64|__x86_64__|__SIZEOF_FLOAT80__|__i386__|__i386|__WCHAR_(TYPE|MAX|MIN)__'
+    fp_names=
+    if [ "$(uname -s)" = Linux ]; then fp_names='|(LDBL|FLT64X)_[A-Z0-9_]*|DECIMAL_DIG__'; x86_names="$x86_names|__(LDBL|FLT64X)_[A-Z0-9_]*|__DECIMAL_DIG__"; fi
     { grep '^#' "$pm"
       awk -v x="^($x86_names)\$" '!/^#/ && $3 !~ x' "$pm"
       cc -dM -E -x c++ /dev/null | grep -E '^#define __(aarch64|AARCH64|arm64|ARM_|ARM64_)[A-Za-z0-9_]* ' |
         grep -vE '^#define (__ARM_NEON|__ARM_ACLE|__AARCH64_SIMD__|__ARM_STATE_|__ARM_FEATURE_)' | sed 's/^#define /gnu no  /'
-      cc -dM -E -x c++ /dev/null | grep -E '^#define __(ARM_FEATURE_(CLZ|FMA|IDIV|NUMERIC_MAXMIN|UNALIGNED)|CHAR_UNSIGNED__|WCHAR_(TYPE|MAX|MIN)__) ' | sed 's/^#define /gnu no  /'
-      # libstdc++ has std::abs, std::sqrt, ... of _Float128 where glibc's *f128 functions are known to exist (its os_defines.h: x86,
-      # not arm64) or where long double is binary128 (by __LDBL_MANT_DIG__, which is x87's here: docs/notes/pathb-longdouble.md,
-      # 8.6). glibc has the functions on arm64 too.
-      if [ "$(uname -s)" = Linux ]; then echo 'gnu no  _GLIBCXX_HAVE_FLOAT128_MATH 1'; fi
+      cc -dM -E -x c++ /dev/null | grep -E '^#define __(ARM_FEATURE_(CLZ|FMA|IDIV|NUMERIC_MAXMIN|UNALIGNED)|CHAR_UNSIGNED__|WCHAR_(TYPE|MAX|MIN)__'"$fp_names"') ' | sed 's/^#define /gnu no  /'
     } > "$pm.new" && mv "$pm.new" "$pm" ;;
 esac
+# On macOS the program is no Linux one (__linux__, __ELF__, ...), and the limits of long double, the types and limits of <stdint.h>'s
+# types and __USER_LABEL_PREFIX__ are the host compiler's.
+if [ "$emscripten" != 1 ] && [ "$(uname -s)" = Darwin ]; then
+  pm=$base/lib/predefined_macros.txt
+  host_names='__LDBL_[A-Z0-9_]*|__DECIMAL_DIG__|__SIZEOF_LONG_DOUBLE__|__WINT_(TYPE|MAX|WIDTH)__|__U?INT(_FAST|_LEAST)?(8|16|32|64)_(TYPE|MAX|WIDTH)__|__USER_LABEL_PREFIX__'
+  { awk -v x="^(linux|__linux|__linux__|__gnu_linux__|unix|__unix|__unix__|__ELF__|_GNU_SOURCE|_STDC_PREDEF_H|__code_model_small__|$host_names)\$" \
+      '/^#/ || $3 !~ x' "$pm"
+    cc -dM -E -x c++ /dev/null | grep -E "^#define ($host_names)( |\$)" | sed 's/^#define /gnu no  /'
+  } > "$pm.new" && mv "$pm.new" "$pm"
+fi
 # mingw64 (--target=mingw64, Path B for Windows x64): MinGW-w64 gcc's predefined macros (scripts/win-predef.rb), as in
 # scripts/setup-edg.sh; without MinGW the target has no table and pathb-dump refuses it.
 if command -v x86_64-w64-mingw32-gcc >/dev/null; then

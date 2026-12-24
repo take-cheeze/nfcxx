@@ -994,7 +994,8 @@ elsif own_assembler?(cc32.empty? ? qbe_target : "i386", asopt, s_path, out, File
   # done
 else
   asw = asopt.map { |x| "-Wa,#{x}" }
-  run!("cc", *cc32, "-c", *asw, "-o", out, s_path)
+  arch = { "amd64_apple" => %w[-arch x86_64], "arm64_apple" => %w[-arch arm64] }[qbe_target] || []   # (the other Mac's code too)
+  run!("cc", *cc32, *arch, "-c", *asw, "-o", out, s_path)
 end
 
 # the vector helpers join the object (a relocatable link)

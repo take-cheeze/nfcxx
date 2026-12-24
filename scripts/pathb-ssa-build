@@ -371,14 +371,14 @@ def weak_lines(sym, target, defined = true)
   ["\t.globl _#{sym}", "\t.weak_definition _#{sym}"]
 end
 
-# Refusals of a target's object format. Windows x64: an ifunc alias. Apple (arm64_apple): an ifunc alias (Mach-O has no indirect function symbol) and a file-scope asm block (its text is
+# Refusals of a target's object format. Windows x64: an ifunc alias. Apple: an ifunc alias (Mach-O has no indirect function symbol) and a file-scope asm block (its text is
 # ELF). The driver refuses the unit with status 3, as it refuses the constructs this route does not emit. nil when none.
 def apple_refusal(il, target)
   if target == "amd64_win"
     ifunc = il.scan(/^# pathb-alias ifunc (\S+) /).flatten.first
     return ifunc ? "ifunc #{ifunc}: PE has no indirect function symbol" : nil
   end
-  return nil unless arm64_apple?(target)
+  return nil unless target.end_with?("_apple")
 
   ifunc = il.scan(/^# pathb-alias ifunc (\S+) /).flatten.first
   return "ifunc #{ifunc}: Mach-O has no indirect function symbol" if ifunc
@@ -440,7 +440,18 @@ def asm_helper(name, target)
     # (sp: the caller's %rsp is also below the shadow space of this call)
     return lines.map { |l| l.sub("testl %edi, %edi", "testl %ecx, %ecx").sub("subq $8, %rsp", "subq $40, %rsp").sub("leaq 8(%rsp), %rax", "leaq 40(%rsp), %rax") }
   end
-  return ASM_HELPERS.fetch(name) { error_exit("no assembly helper for #{name}") } unless arm64_target?(target)
+  unless arm64_target?(target)
+    lines = ASM_HELPERS.fetch(name) { error_exit("no assembly helper for #{name}") }
+    return lines unless target == "amd64_apple"
+
+    # Mach-O: no ELF symbol type or size, an underscore before each name, and L, not .L, for a local label
+    sym = lines.find { |l| l.start_with?("\t.weak ") }.split[1]
+    return lines.reject { |l| l.start_with?("\t.type ", "\t.size ") }.flat_map do |l|
+      next ["\t.globl _#{sym}", "\t.weak_definition _#{sym}"] if l == "\t.weak #{sym}"
+
+      [l == "#{sym}:" ? "_#{l}" : l.sub("call abort", "callq _abort").gsub(".Lpathb", "Lpathb")]
+    end
+  end
   sym, body = ARM64_HELPERS.fetch(name) { error_exit("no arm64 assembly helper for #{name}") }
   apple = arm64_apple?(target)
   s = apple ? "_" + sym : sym
@@ -454,7 +465,7 @@ end
 
 # AArch64, the result object of a call whose class EDG lowered into a first parameter (scripts/pathb-ssa-qbe.rb: header and
 # call_parts). The AAPCS64 entry of such a function is `# pathb-hidden-entry NAME N KIND`: it takes the result object in x8 and
-# passes it in x N, the register after the N integer arguments, to the body NAME.nfcxxhid. `# pathb-hidden-thunk NAME N` is the
+# passes it in x N, the register after the N integer arguments (or x9), to the body NAME.nfcxxhid. `# pathb-hidden-thunk NAME N` is the
 # thunk a caller uses: it moves x N into x8 and branches to NAME. `# pathb-hidden-ind N` is the thunk of a call through a pointer:
 # the pointer is in x N+1 and the result object in x N. Apple's symbols carry the underscore.
 def hidden_result_asm(il, target)
@@ -589,7 +600,7 @@ end
 # thread-local accessor, which keeps them itself, those that the body names are enough.
 def tls_wrapper_entries(asm, arm64)
   return asm unless asm.include?("\n.globl __ZTW")
-  asm.gsub(/^\.globl (__ZTW\S+)\n\1:\n(.*?^\t\.cfi_endproc\n)/m) do
+  asm.gsub(%r{^\.globl (__ZTW\S+)\n\1:\n(.*?^/\* end function [^\n]*\n)}m) do
     name, body = $1, $2
     ".globl #{name}\n#{name}:\n" + (arm64 ? tls_entry_arm64(name, body) : tls_entry_x86_64(name)) +
       (arm64 ? ".balign 4\n" : ".balign 16\n") + "#{name}$body:\n#{body}"
@@ -621,19 +632,19 @@ end
 def marker_asm(il, target, qbe_asm)
   # Apple: a weak name the unit defines (a label of the assembly, or an alias) is .weak_definition, else .weak_reference.
   defined = {}
-  if arm64_apple?(target)
+  if target.end_with?("_apple")
     qbe_asm.each_line { |l| defined[l.chomp.chop] = true if l.end_with?(":\n") && !l.start_with?("\t") }
     il.scan(/^# pathb-alias \S+ (\S+) /).flatten.each { |name| defined["_" + name] = true }
     il.scan(/^# pathb-hidden-entry (\S+) /).flatten.each { |name| defined["_" + name] = true }
   end
   comdat = target == "amd64_win" ? win_comdat!(qbe_asm, il) : {}
   weak = il.scan(/^# pathb-weak (\S+)$/).flatten.uniq.reject { |sym| comdat.key?(sym) }
-  weak = weak.flat_map { |sym| weak_lines(sym, target, defined.key?("_" + sym) || !arm64_apple?(target)) }
+  weak = weak.flat_map { |sym| weak_lines(sym, target, defined.key?("_" + sym) || !target.end_with?("_apple")) }
   helpers = il.scan(/^# pathb-asm (\S+)$/).flatten.uniq.flat_map { |h| asm_helper(h, target) }
   # `# pathb-alias KIND NAME TARGET [weak]` (one per IR alias form, from scripts/pathb-qbe-emit.rb's append_weak): a
   # global symbol NAME that is TARGET, typed by KIND (function, object or ifunc). QBE has no aliases, so this is the .set.
   # Apple: the same .set on the underscore names, no .type (an ifunc is refused by apple_refusal).
-  apple = arm64_apple?(target)
+  apple = target.end_with?("_apple")
   aliases = il.scan(/^# pathb-alias (\S+) (\S+) (\S+)( weak)?$/).flat_map do |kind, name, alias_target, weak|
     if apple
       next ["\t.globl _#{name}", "\t.set _#{name}, _#{alias_target}"] + (weak ? ["\t.weak_definition _#{name}"] : [])
@@ -809,6 +820,20 @@ def live_names(forms)
     entry = f[2].raw.delete('"')
     x87_entries[entry] = ["x87-entry", Ref.new("@", "\"__nfcxx_ldr_#{entry}\"")]
     defs[entry] = x87_entries[entry]
+  end
+  # A call thunk names the function it calls, which may be defined here with no other reference to it (a variadic function that
+  # is called with a long double on arm64 Linux; as prune_pass of scripts/pathb-ir-opt.rb).
+  forms.each do |f|
+    next unless head(f) == "x87-thunk" && %w[call callc callv callvc].include?(f[1].to_s)
+
+    callee = f[2].raw.delete('"')
+    thunk = if f[1].to_s.start_with?("callv")
+              "__nfcxx_x87cv_#{callee}" + (f[3].is_a?(Str) ? "_A#{f[3].raw.delete('"')}R#{f[4]}" : "_I#{f[3]}S#{f[4]}V#{f[5]}")
+            else
+              "__nfcxx_x87c_#{callee}"
+            end
+    x87_entries[thunk] = ["x87-call", Ref.new("&", f[2].raw)]
+    defs[thunk] = x87_entries[thunk]
   end
   live = {}
   work = []

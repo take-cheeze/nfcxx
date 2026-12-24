@@ -852,11 +852,14 @@ module Qbe
         end
       end
       if @hidden_name
-        raise QbeUnsupported, "hidden result of a variadic function" if @variadic
-        raise QbeUnsupported, "hidden result after an aggregate of an unknown integer size" if @ints_unknown
-        raise QbeUnsupported, "hidden result after #{@ints} integer arguments (x8 entry needs x#{@ints} free)" if @ints > 7
-        sig << "l %p#{@hidden_name}"
-        @hidden_ints = @ints
+        if @variadic || @ints_unknown || @ints > 7
+          # No integer argument register is known to be free: x9, QBE's environment parameter, which is no argument's.
+          sig.unshift("env %p#{@hidden_name}")
+          @hidden_ints = 9
+        else
+          sig << "l %p#{@hidden_name}"
+          @hidden_ints = @ints
+        end
       end
       ret = if @sret && @sret.shape != "empty" then "#{@sret.tn} "
             elsif @sret || @ret[1] == "void" then ""
@@ -3575,15 +3578,21 @@ end
         # arguments into x8 and branches to the callee's entry (scripts/pathb-ssa-build assembles it). A call through a
         # pointer goes through a thunk that also takes the pointer (in the register after the result) and branches via x16.
         raise QbeUnsupported, "hidden result with --safe" if Qbe.safe
-        raise QbeUnsupported, "hidden result after an aggregate of an unknown integer size" if ints_unknown
-        raise QbeUnsupported, "hidden result with #{ints} integer arguments" if ints > 7
+        # Without a register that is free for certain it is x9, QBE's environment argument. So for each variadic callee: its calls
+        # share a thunk, and differ in the number of arguments.
         Qbe.hidden_thunks ||= {}
         if f.is_a?(Ref) && f.sigil == "&"
           sym = Qbe.symbol(f.raw)
+          if ints_unknown || ints > 7 || args.include?("...")
+            ints = 9
+            args.unshift("env #{hdest}")
+          else
+            args << "l #{hdest}"
+          end
           Qbe.hidden_thunks[["direct", sym, ints]] = true
-          args << "l #{hdest}"
           callee = "$#{sym}.nfcxxx8"
         else
+          raise QbeUnsupported, "hidden result through a pointer after an aggregate of an unknown integer size" if ints_unknown
           raise QbeUnsupported, "hidden result through a pointer with #{ints} integer arguments" if ints > 6
           Qbe.hidden_thunks[["ind", nil, ints]] = true
           args << "l #{hdest}" << "l #{callee}"
