@@ -13509,6 +13509,20 @@ int mrbbc_slice_at(MV *a, int exclude) {
 }
 
 void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
+  if (is_hash(recv) && hash_of(recv)->cls == NULL) {
+    /* first, as most receivers here are: the lowered code reads an Array in place. getidx_full's Hash#[] of a Hash (no
+     * program subclass, so no program [] of its own: user_method's -1) */
+    const MHash *h = hash_of(recv);
+    long k = hash_index(h, idx);
+    if (k >= 0) {
+      rc_fput(dst, h->vals[k]);
+      return;
+    }
+    if (!h->fl.has_dflt && tag_of(&h->dflt) != MRBBC_BLK) {
+      rc_fput(dst, nil_value());
+      return;
+    }
+  }
 #if MRBBC_VALUE != 16
   if (idx->w & 1) {
     /* Array#[] of a small Integer (the case below), with the tests on the words */
@@ -13522,6 +13536,10 @@ void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
     }
   }
 #endif
+  if (is_str(recv) && tag_of(idx) == MRBBC_INT && !str_of(recv)->sub) {
+    str_aref_int(dst, recv, idx);  /* getidx_full's String#[] of an Integer, without its checks of other receivers */
+    return;
+  }
   if (tag_of(recv) == MRBBC_ARY && tag_of(idx) == MRBBC_INT) {
     const MAry *a = ary_of(recv);
     long i = index_long(idx);
@@ -13535,23 +13553,6 @@ void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
     int64_t x = int_of(recv), n = int_of(idx);
     rc_fput(dst, int_value(n < 0 ? 0 : n >= 64 ? (x < 0 ? 1 : 0) : (int64_t)(((uint64_t)x >> n) & 1)));
     return;
-  }
-  if (tag_of(recv) == MRBBC_STR && tag_of(idx) == MRBBC_INT && !str_of(recv)->sub) {
-    str_aref_int(dst, recv, idx);  /* getidx_full's String#[] of an Integer, without its checks of other receivers */
-    return;
-  }
-  if (tag_of(recv) == MRBBC_HASH && hash_of(recv)->cls == NULL) {
-    /* getidx_full's Hash#[] of a Hash (no program subclass, so no program [] of its own: user_method's -1) */
-    const MHash *h = hash_of(recv);
-    long k = hash_index(h, idx);
-    if (k >= 0) {
-      rc_fput(dst, h->vals[k]);
-      return;
-    }
-    if (!h->fl.has_dflt && tag_of(&h->dflt) != MRBBC_BLK) {
-      rc_fput(dst, nil_value());
-      return;
-    }
   }
   if (tag_of(recv) == MRBBC_CLS && set_class_aref(dst, recv, idx, 1)) return;  /* Set[x] */
   if (tag_of(recv) == MRBBC_CLS && hash_class_aref(dst, recv, idx, 1)) return;  /* Hash[x] */

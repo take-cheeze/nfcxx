@@ -1,0 +1,1 @@
+- The runtime of mrbbc answers `x[i]` of a Hash, and then of a String with an Integer, ahead of its tests of the other receivers.
