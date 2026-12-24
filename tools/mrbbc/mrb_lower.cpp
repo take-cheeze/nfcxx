@@ -540,6 +540,14 @@ struct Shared {
   // singleton_class calls, which leave obj in their register, and the alias_method calls, an alias among obj's singleton
   // methods of names known at run time (mrbbc_alias_singleton_dyn), by their sites
   std::set<std::pair<const mrb::Irep *, std::size_t>> singleton_class_sites, singleton_alias_sites;
+  // each singleton_class_sites entry with the call it pairs with (its irep and pc) and that call's name (prune_singleton_pairs)
+  struct SingletonPair {
+    const mrb::Irep *irep;
+    std::size_t made, call;
+    std::string name;
+    const mrb::Irep *block;
+  };
+  std::vector<SingletonPair> singleton_pairs;
   // the other calls on such a singleton class (singleton_alias_site's kind, kSclRemove, kSclEval, kSclDefine), by their sites
   std::map<std::pair<const mrb::Irep *, std::size_t>, int> singleton_calls;
   bool singleton_alias_dyn = false;
@@ -4348,12 +4356,16 @@ void collect_gvar_aliases(const mrb::Irep &root) {
     const mrb::Irep *irep = todo.back();
     todo.pop_back();
     for (std::size_t r = 0; r < irep->reps.size(); ++r) todo.push_back(&irep->reps[r]);
-    const std::vector<mrb::Insn> insns = decode_lowered(*irep);
+    std::vector<mrb::Insn> insns = decode_lowered(*irep);
+    // (a symbol past the first 256 of the program has its load widened by an EXT instruction)
+    insns.erase(std::remove_if(insns.begin(), insns.end(),
+                               [](const mrb::Insn &in) { return in.op == mrb::OP_EXT1 || in.op == mrb::OP_EXT2 || in.op == mrb::OP_EXT3; }),
+                insns.end());
     for (std::size_t i = 2; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
-      if (in.op != mrb::OP_SSEND || in.args[2] != 2 || sym_at(*irep, in.args[1], in.pc) != kGvarAlias ||
-          insns[i - 2].op != mrb::OP_LOADSYM || insns[i - 1].op != mrb::OP_LOADSYM)
-        continue;
+      if (in.op != mrb::OP_SSEND || in.args[2] != 2 || sym_at(*irep, in.args[1], in.pc) != kGvarAlias) continue;
+      if (insns[i - 2].op != mrb::OP_LOADSYM || insns[i - 1].op != mrb::OP_LOADSYM)
+        throw std::runtime_error("malformed: the names of a global variable's alias at pc " + std::to_string(in.pc));
       const std::string name = sym_at(*irep, insns[i - 2].args[1], insns[i - 2].pc);
       const std::string old = sym_at(*irep, insns[i - 1].args[1], insns[i - 1].pc);
       const auto put = direct.emplace(name, old);
@@ -4981,6 +4993,19 @@ void own_attr_prepare(Shared &sh) {
   }
 }
 // What the collected names ask for before the plans.
+// singleton_class and the call on it are lowered as one (singleton_alias_site) only when neither name is a method of the program: such
+// a call is dispatched on the real singleton class (ActiveSupport defines Kernel#class_eval).
+void prune_singleton_pairs(Shared &sh) {
+  const auto dispatched = [&](const std::string &name) { return sh.defined.count(name) != 0 || sh.native_names.count(name) != 0; };
+  for (const Shared::SingletonPair &p : sh.singleton_pairs) {
+    if (!dispatched("singleton_class") && !dispatched(p.name)) continue;
+    sh.singleton_class_sites.erase({p.irep, p.made});
+    sh.singleton_alias_sites.erase({p.irep, p.call});
+    sh.singleton_calls.erase({p.irep, p.call});
+    if (p.block != nullptr) sh.instance_blocks.erase(p.block);
+  }
+  sh.singleton_pairs.clear();
+}
 void after_collect(Shared &sh) {
   // (an extension's method_missing answers calls as the program's does: google-protobuf's messages)
   if (sh.native_names.count("method_missing") != 0) sh.defined.insert("method_missing");
@@ -5973,6 +5998,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   after_collect(sh);
   core_super_aliases(sh);
   collect_define_methods(sh);
+  prune_singleton_pairs(sh);
   hint_const_attr_names(sh);
   sh.static_mixins = options.static_mixins;
   const_scope_prepare(sh, module.root);
@@ -6090,6 +6116,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   after_collect(sh);
   core_super_aliases(sh);
   collect_define_methods(sh);
+  prune_singleton_pairs(sh);
   hint_const_attr_names(sh);
   sh.static_mixins = options.static_mixins;
   const_scope_prepare(sh, module.root);
@@ -7019,6 +7046,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   after_collect(sh);
   core_super_aliases(sh);
   collect_define_methods(sh);
+  prune_singleton_pairs(sh);
   hint_const_attr_names(sh);
   sh.static_mixins = options.static_mixins;
   const_scope_prepare(sh, module.root);

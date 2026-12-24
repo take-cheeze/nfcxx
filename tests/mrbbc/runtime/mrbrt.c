@@ -22329,6 +22329,8 @@ void mrbbc_send_core(MV *ret, MV *argv, MV *blk, long argc, long kw, const char 
   const int in_core = core_call_name != NULL && strcmp(core_call_name, name) == 0;
   const MDef *d = !in_core ? find_core_super_of(&argv[0], name, &buf) : NULL;
   int id;
+  /* (the empty keywords of a call of `(...)` are none) */
+  if (kw == 1 && tag_of(&argv[argc + 1]) == MRBBC_HASH && hash_of(&argv[argc + 1])->len == 0) kw = 0;
   if (tag_of(&argv[0]) == MRBBC_CLS && strcmp(name, "[]") == 0 && hash_class_aref(ret, &argv[0], argv + 1, argc + (kw == 1))) return;
   if (d == NULL && host_class_call(ret, argv, argc, kw, name)) return;
   if (d == NULL && module_op_call(ret, argv, argc, kw, name)) return;

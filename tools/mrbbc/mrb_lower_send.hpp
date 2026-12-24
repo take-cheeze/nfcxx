@@ -1829,7 +1829,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     compact_miss = mode == SendMode::kDirect || mode == SendMode::kSelf ? 2 : 3;
   } else if ((mode == SendMode::kDirect || mode == SendMode::kSelf) &&
              (name == "new" || !core_super_name(sh, name).empty() || core_module_method(sh, name) || (!has_blk && k == 0 && n >= 1 && module_op_name(name)) ||
-              (n == 15 && k == 0 && (name == "class_eval" || name == "module_eval" || name == "class_exec" || name == "module_exec")) ||
+              (n == 15 && (name == "class_eval" || name == "module_eval" || name == "class_exec" || name == "module_exec")) ||
               (!has_blk && k == 0 && (host_class_method("File", name, n, k) || host_class_method("Dir", name, n, k) ||
                                       host_class_method("FileUtils", name, n, k))))) {
     // a core method called in a form no builtin call takes ({}.merge(a, b)): its __super__ method, or the one that the program gives

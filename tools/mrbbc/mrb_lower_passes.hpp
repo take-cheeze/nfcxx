@@ -403,6 +403,8 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     int scl = -1;
     if (const std::size_t j = singleton_alias_site(irep, insns, i, &scl)) {
       sh.singleton_class_sites.insert({&irep, in.pc});
+      sh.singleton_pairs.push_back({&irep, in.pc, insns[j].pc, sym_at(irep, insns[j].args[1], insns[j].pc),
+                                    scl == kSclEval ? &child_at(irep, insns[j - 1].args[1], insns[j - 1].pc) : nullptr});
       if (scl == kSclAlias) {
         sh.singleton_alias_sites.insert({&irep, insns[j].pc});
         sh.singleton_alias_dyn = sh.dyn_names = true;
