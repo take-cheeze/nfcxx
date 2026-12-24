@@ -392,6 +392,28 @@ def to_ir(model, input_precision=None, output_precision=None):
                 axes = list(range(len(shapes[ins[0]][0])))
             emit(node, "ReduceMean", "opset1", dict(keep_dims="true" if a.get("keepdims", 1) else "false"),
                  [value(ins[0]), i64(axes)])
+        elif op in ("ReduceSum", "ReduceL2"):
+            axes = a.get("axes") if "axes" in a else (consts[ins[1]].tolist() if len(ins) > 1 and ins[1] else None)
+            if axes is None:
+                axes = list(range(len(shapes[ins[0]][0])))
+            emit(node, op, "opset4" if op == "ReduceL2" else "opset1",
+                 dict(keep_dims="true" if a.get("keepdims", 1) else "false"), [value(ins[0]), i64(axes)])
+        elif op == "Gelu":
+            approx = a.get("approximate", b"none")
+            approx = approx.decode() if isinstance(approx, bytes) else approx
+            emit(node, "Gelu", "opset7", dict(approximation_mode="TANH" if approx == "tanh" else "ERF"), [value(ins[0])])
+        elif op == "LayerNormalization":
+            shape, etype = shapes[ins[0]]
+            axis = a.get("axis", -1) % len(shape)
+            y = w.add("MVN", "opset6", dict(normalize_variance="true", eps=a.get("epsilon", 1e-5), eps_mode="inside_sqrt"),
+                      [value(ins[0]), i64(range(axis, len(shape)))], [(shape, etype, None)])[0]
+            last = node.output[0]
+            for kind, n in (("Multiply", ins[1]), ("Add", ins[2] if len(ins) > 2 else "")):
+                if n:
+                    y = w.add(kind, "opset1", dict(auto_broadcast="numpy"), [y, value(n)], [(shape, etype, None)])[0]
+            w.layers[y.layer]["outputs"] = [(q, t, e, last) for q, t, e, _ in w.layers[y.layer]["outputs"]]
+            w.layers[y.layer]["name"] = last
+            vals[last] = y
         elif op == "Softmax":
             emit(node, "SoftMax", "opset8", dict(axis=a.get("axis", -1)), [value(ins[0])])
         elif op == "Transpose":
