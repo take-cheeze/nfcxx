@@ -1356,9 +1356,14 @@ void optimize(Module &m, Fn &f) {
     repair(f);
     place(f);
   }
-  if (vectorize(f, opt)) {
-    repair(f);
-    place(f);
+  bool vec = false;
+  for (auto pass : {vectorize, straight})
+    if (pass(f, opt)) {
+      repair(f);
+      place(f);
+      vec = true;
+    }
+  if (vec) {
     Opt o(f, opt.ptr());
     o.gvn();
     if (o.changed) {

@@ -6,10 +6,12 @@
 # floats that are only small integers: any order of a sum gives the same (-F). With `loops.rb SEED N exact` the floats are fractions and are
 # divided too, so that each other order or a product that is not rounded shows. A NaN counts as one whatever its bits are.
 # `loops.rb SEED N mixed`: loops with elements of several sizes and conversions, branches with stores and loads, steps of two, that count
-# down, or that read an array backwards; floats as with exact, and sums of integers only (no -F).
+# down, or that read an array backwards; floats as with exact, and sums of integers only (no -F). `loops.rb SEED N straight`: the same with a
+# body of statements for elements side by side (a[i], a[i + 1] ...), which are vectors without a loop, and arrays that overlap by any distance.
 seed = Integer(ARGV[0])
 count = Integer(ARGV[1])
-MIXED = ARGV[2] == "mixed"
+STRAIGHT = ARGV[2] == "straight"
+MIXED = ARGV[2] == "mixed" || STRAIGHT
 EXACT = ARGV[2] == "exact" || MIXED
 
 class Loop
@@ -256,7 +258,10 @@ class Mixed
     ix = @ic == "l" ? "%i" : emit("l", "ext#{@sign ? 'sw' : 'uw'} %i")
     a = Array.new(2) { |j| at(k, ix, 2 * bytes(t), j * bytes(t)) }
     a.reverse! if one?(2)
-    a.each { |x| store(x, t) }
+    store(a[0], t)
+    v = one?(2) ? emit(%w[b h].include?(t) ? "w" : t, "load#{%w[b h].include?(t) ? "u#{t}" : t} #{pick(*a)}") : nil   # (what is between the two)
+    store(a[1], t)
+    @out << "\tstore#{t} #{v}, #{address(t, scale: 1)}" if v
   end
 
   def branch(depth)
@@ -356,11 +361,100 @@ class Mixed
   end
 end
 
+class Straight < Mixed
+  # element K + OFF of an array
+  def element(t, arr, off)
+    if @ic == "w"
+      ix = @wrap && off != 0 ? emit("l", "extsw #{emit('w', "add %i, #{off}")}") : emit("l", "extsw %i")
+      off = 0 if @wrap
+    else
+      ix = "%i"
+    end
+    at(arr, ix, bytes(t), off * bytes(t))
+  end
+
+  # an expression: what makes its value for lane K
+  def tree(t, depth)
+    fp = %w[s d].include?(t)
+    k = depth.zero? ? 9 : @r.rand(10)
+    case k
+    when 0..3
+      arr = "#{ { 's' => '%f', 'd' => '%d' }.fetch(t, '%p')}#{@r.rand(fp ? 2 : 3)}"
+      off = pick(0, 0, 0, 1, 4, -1)
+      odd = one?(30)
+      ->(l) { emit(t, "load#{t} #{element(t, arr, off + (odd && l == 1 ? 0 : l))}") }
+    when 4
+      c = Array.new(4) { fp ? "#{t}_#{pick(0, 1, -1.5, 0.1, 3)}" : pick(0, 1, -1, 5, 70_000).to_s }
+      c = [c[0]] * 4 if one?(2)
+      ->(l) { c[l] }
+    when 5 then ->(_) { { "w" => "%x", "l" => "%xl", "s" => "%xs", "d" => "%xd" }[t] }
+    when 6
+      a = tree(t, depth + 1)
+      op = fp ? "neg %s" : pick("neg %s", "shl %s, 3", "shr %s, 7", t == "w" ? "sar %s, 5" : "shr %s, 40")
+      ->(l) { emit(t, op.sub("%s") { a.(l) }) }
+    else
+      a = tree(t, depth + 1 + @r.rand(2))
+      b = tree(t, depth + 1 + @r.rand(2))
+      op = fp ? pick("add", "sub", "mul", "div") : pick("add", "sub", "and", "or", "xor", *(t == "w" ? ["mul"] : []))
+      other = one?(30) ? "sub" : op
+      ->(l) { emit(t, "#{l == 1 ? other : op} #{a.(l)}, #{b.(l)}") }
+    end
+  end
+
+  def statements
+    t = pick("w", "w", "s", "s", "l", "d")
+    n = 16 / bytes(t)
+    e = one?(8) ? tree(t, 5) : tree(t, 0)
+    arr = "#{ { 's' => '%f', 'd' => '%d' }.fetch(t, '%p')}#{@r.rand(t =~ /[sd]/ ? 2 : 3)}"
+    order = one?(4) ? (0...n).to_a.shuffle(random: @r) : (0...n).to_a
+    off = pick(0, 0, 0, 1, 2)
+    put = ->(l, v) { @out << "\tstore#{t} #{v}, #{element(t, arr, off + l)}" }
+    if one?(3)
+      v = order.map { |l| e.(l) }
+      order.each_with_index { |l, j| put.(l, v[j]) }
+    else
+      j = one?(4) ? @r.rand(n) : n   # (a load between the stores, of one of the elements)
+      v = nil
+      order.each_with_index do |l, k|
+        v = emit(t, "load#{t} #{element(t, arr.sub(/\d/, @r.rand(2).to_s), off + @r.rand(n))}") if k == j
+        put.(l, e.(l))
+      end
+      put.(n + 4, v) if v
+    end
+  end
+
+  def function
+    @ic = pick("w", "l")
+    @wrap = one?(2)
+    @down = false
+    (1 + @r.rand(3)).times { statements }
+    <<~IL
+      function l $#{@name}(l %p0, l %p1, l %p2, l %f0, l %f1, l %d0, l %d1, #{@ic} %from, #{@ic} %n, w %x) {
+      @start
+      	%xl =l extsw %x
+      	%xs =s swtof %x
+      	%xd =d swtof %x
+      	jmp @head
+      @head
+      	%i =#{@ic} phi @start %from, @body %i2
+      	%c =w cslt#{@ic} %i, %n
+      	jnz %c, @body, @end
+      @body
+      #{@out.join("\n")}
+      	%i2 =#{@ic} add %i, #{pick(1, 2, 4)}
+      	jmp @head
+      @end
+      	ret 0
+      }
+    IL
+  end
+end
+
 rng = Random.new(seed)
 SIZE = MIXED ? 6144 : 2048
 puts "data $buf = align 16 { z #{SIZE} }", "data $fmt = { b \"%d %016lx\\n\", b 0 }"
 loops = Array.new(count) do |k|
-  l = (MIXED ? Mixed : Loop).new(rng, "f#{k}")
+  l = (STRAIGHT ? Straight : MIXED ? Mixed : Loop).new(rng, "f#{k}")
   puts l.function
   l
 end
@@ -369,7 +463,7 @@ end
 loops.each_with_index do |l, k|
   if MIXED
     puts "function l $run#{k}() {", "@start", "\t%h0 =l copy 1469598103934665603"
-    calls = [[64, 640, 1100], [64, 64, 640], [64, 72, 640], [96, 64, 76], [640, 1100, 704], [66, 65, 640]].flat_map do |o|
+    calls = [*(STRAIGHT ? [[64, 68, 80], [68, 64, 48], [96, 88, 99], [80, 100, 70]] : []), [64, 640, 1100], [64, 64, 640], [64, 72, 640], [96, 64, 76], [640, 1100, 704], [66, 65, 640]].flat_map do |o|
       [[0, 0], [0, 1], [0, 3], [0, 4], [0, 9], [3, 20], [1, 17], [5, 2], [0, 33], [2, 58]].map { |r| [o, l.down ? r.reverse : r] }
     end
     calls.each_with_index do |(o, (from, n)), c|

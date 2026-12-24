@@ -273,6 +273,9 @@ void soften(Module &m, Fn &f);        // csky: floats as words, and what the mac
 bool heads(Fn &f);                    // makes the head of each loop one block; is there one that was more?
 bool vectorize(Fn &f, const Options &opt);
 
+// slp.cpp
+bool straight(Fn &f, const Options &opt);
+
 // opt.cpp
 void count_uses(Fn &f);
 
