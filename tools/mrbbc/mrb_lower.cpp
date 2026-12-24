@@ -1754,8 +1754,8 @@ bool emit_flt_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
 // is GC_ARY, and whose next byte holds the frozen bit (bit 1); mrbrt.c checks both. The word layouts read the object
 // where a word is a pointer (as for the Floats, flt_inline). The 16-byte layout reads the tag byte and the address at
 // offset 8 on an LP64 target, where the C long of the length is as wide as the int64 of the index.
-constexpr int kGcAry = 2;
-constexpr int kTagAry = 5;
+constexpr int kGcStr = 1, kGcAry = 2;
+constexpr int kTagStr = 4, kTagAry = 5;
 bool ary_index_inline() { return word_layout() ? g_value_bytes == g_pointer_bytes : g_pointer_bytes == 8; }
 // Whether a site indexes an Array inline. The runtime's GETIDX and SETIDX take it before any program or native method of
 // the name but one of a subclass of Array (ary_index_core), so another definition changes nothing; the size builds leave the code out of a program that has one.
@@ -1765,9 +1765,9 @@ bool ary_index_plain(const Shared &sh, const std::string &name) {
 // the IR type of an index and of an Array's length
 std::string ary_ity() { return word_layout() ? wty() : i64ty(); }
 
-// Opens `if` blocks that run when the value at addr is an Array, adding their count to `opened` (the caller closes each
-// with "))"), and gives the MAry's address, a (ptr unsigned_char) register.
-std::string open_if_ary(Ctx &c, const std::string &addr, int &opened) {
+// Opens `if` blocks that run when the value at addr is an object of the GC kind (its tag in the 16-byte layout), adding
+// their count to `opened` (the caller closes each with "))"), and gives the object's address, a (ptr unsigned_char) register.
+std::string open_if_kind(Ctx &c, const std::string &addr, int kind, int tag, int &opened) {
   std::string pp = c.fresh(), p = c.fresh();
   if (word_layout()) {
     const std::string wt = wty(), w = load_word(c, addr);
@@ -1781,18 +1781,20 @@ std::string open_if_ary(Ctx &c, const std::string &addr, int &opened) {
     c.line("(let " + p + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
     c.line("(let " + kp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kKindBeforeObject) + "))");
     c.line("(let " + k + " unsigned_char (load unsigned_char " + kp + "))");
-    c.line("(let " + is + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(kGcAry) + ")))");
+    c.line("(let " + is + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(kind) + ")))");
     c.line("(if " + is + " (then");
     opened += 3;
     return p;
   }
-  const std::string is = tag_is(c, load_tag(c, addr), kTagAry);
+  const std::string is = tag_is(c, load_tag(c, addr), tag);
   c.line("(if " + is + " (then");
   c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + addr + " 8))");
   c.line("(let " + p + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
   opened += 1;
   return p;
 }
+
+std::string open_if_ary(Ctx &c, const std::string &addr, int &opened) { return open_if_kind(c, addr, kGcAry, kTagAry, opened); }
 
 // Opens an `if` block that runs when the value at addr is an Integer of the inline range (a small one in a word layout),
 // adding it to `opened`, and gives the integer (of ary_ity()).
@@ -1812,7 +1814,7 @@ std::string open_if_index(Ctx &c, const std::string &addr, int &opened) {
 // and Array#[]= take it. Opens an `if` block that runs when it is in range, adding it to `opened`. `idx_const` is set for
 // a constant index i >= 0 (GETIDX0's), which needs no adjustment.
 std::string open_if_element(Ctx &c, const std::string &p, const std::string &i, bool idx_const, int &opened,
-                            std::string *off_out = nullptr) {
+                            std::string *off_out = nullptr, const std::string &bytes = vsize()) {
   const std::string it = ary_ity();
   std::string lp = c.fresh(), len = c.fresh(), j = i, in = c.fresh();
   c.line("(let " + lp + " (ptr " + it + ") (offset " + p + " 0))");
@@ -1833,7 +1835,7 @@ std::string open_if_element(Ctx &c, const std::string &p, const std::string &i, 
   std::string ipp = c.fresh(), items = c.fresh(), off = c.fresh(), e = c.fresh();
   c.line("(let " + ipp + " (ptr (ptr unsigned_char)) (offset " + p + " " + num(2 * g_pointer_bytes) + "))");
   c.line("(let " + items + " (ptr unsigned_char) (load (ptr unsigned_char) " + ipp + "))");
-  c.line("(let " + off + " " + it + " (wmul " + it + " " + j + " (const " + it + " " + vsize() + ")))");
+  c.line("(let " + off + " " + it + " (wmul " + it + " " + j + " (const " + it + " " + bytes + ")))");
   c.line("(let " + e + " (ptr unsigned_char) (offset " + items + " " + off + "))");
   if (off_out != nullptr) *off_out = off;
   return e;
@@ -1905,10 +1907,25 @@ void emit_ary_set(Ctx &c, const Shared &sh, const std::string &recv, const std::
   close_ifs(c, opened);
 }
 
-// dst = recv.size (or length) when recv is an Array, then a jump to `done`.
-void emit_ary_size(Ctx &c, const std::string &dst, const std::string &recv, const std::string &done) {
+// dst = recv.getbyte(idx) when recv is a String and idx an Integer in range, then a jump to `done`. An MStr has its length
+// and the address of its bytes where an MAry has its length and its items' (mrbrt.c checks it).
+void emit_str_getbyte(Ctx &c, const std::string &dst, const std::string &recv, const std::string &idx, const std::string &done) {
   int opened = 0;
-  const std::string p = open_if_ary(c, recv, opened);
+  const std::string p = open_if_kind(c, recv, kGcStr, kTagStr, opened);
+  const std::string i = open_if_index(c, idx, opened);
+  const std::string e = open_if_element(c, p, i, false, opened, nullptr, "1"), it = ary_ity(), b = c.fresh(), v = c.fresh();
+  c.line("(let " + b + " unsigned_char (load unsigned_char " + e + "))");
+  c.line("(let " + v + " " + it + " (iconv " + it + " " + b + "))");
+  if (word_layout()) store_small(c, dst, v);
+  else store_int(c, dst, v);
+  c.line("(goto " + done + ")");
+  close_ifs(c, opened);
+}
+
+// dst = recv.size (or length) when recv is an Array, or recv.bytesize when it is a String (str), then a jump to `done`.
+void emit_ary_size(Ctx &c, const std::string &dst, const std::string &recv, const std::string &done, bool str = false) {
+  int opened = 0;
+  const std::string p = str ? open_if_kind(c, recv, kGcStr, kTagStr, opened) : open_if_ary(c, recv, opened);
   const std::string it = ary_ity();
   std::string lp = c.fresh(), len = c.fresh();
   c.line("(let " + lp + " (ptr " + it + ") (offset " + p + " 0))");
@@ -1923,7 +1940,7 @@ void emit_ary_size(Ctx &c, const std::string &dst, const std::string &recv, cons
 // `done`, when r holds a value the kind byte or the word decides: an Array, String or Hash (an instance of a program
 // subclass has the kind too) is of C when its kind is C's, and a small Integer is of none. Any other receiver falls
 // through to the caller's runtime call (an instance may be a BasicObject, which has no is_a?).
-constexpr int kGcStr = 1, kGcHash = 3, kGcClo = 10;
+constexpr int kGcHash = 3, kGcClo = 10;
 constexpr int kGcObjKind = 5;  // (GC_OBJ: a program object)
 // (r is the value tested and dst the register the answer goes to: the same one for is_a?, the class's for ===. objects:
 // an instance of a program class is of none of the three either, where every such instance has is_a? (no class under
