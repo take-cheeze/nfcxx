@@ -202,7 +202,10 @@ general path behind it (`tests/nfcast-js/cases/fast_paths.js` runs the programs 
   Every object an entry looked through is marked (`in_chain`); adding or removing a key of a marked object, setting its prototype (`set_proto_of`: use it
   for any object that is not new) and a collection empty the cache. A store that finds the name nowhere, or as a writable
   data property of a prototype, adds the property without asking the chain again. Objects of more than 8 properties are
-  searched by `PropIndex`, an open-addressed table.
+  searched by `PropIndex`, an open-addressed table. An instruction remembers which entry it used last (`look(Ins*, ...)`), and a
+  getter or setter up the chain is found the same way (`look_above`).
+- `JSON`: runs of plain characters are copied at once, keys are looked up in the text itself, integers of up to 15 digits are
+  read and written without a string, and an object like the last one is filled by its shape (`add_known`).
 - `elem_to` / `elem_from`: `a[i]` and `a[i] = v` for an element that is there, of an array or a typed array of numbers. In
   the prelude `a.initElem(k, v)` defines an element, so that `map` asks no setter up the chain.
 - `THREADED`: with GCC and Clang the hot instructions jump straight to the next one's code. `PLAIN_CALL`: a call of a
