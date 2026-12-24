@@ -1441,11 +1441,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         }
         break;
       case mrb::OP_HASHCAT:
-        // R[a] takes the pairs of R[a+1], a hash or nil (vm.c's mrb_hash_merge of the splat `**h`; nil raises TypeError). In a
-        // program that defines to_hash, an object whose class has it is converted with it first, as CRuby's `**obj` does
-        // (mrbbc_hash_cat_conv: the result must be a Hash; the pinned mruby does not convert)
-        c.line("(eval (call void &\"" + std::string(sh.defined.count("to_hash") != 0 ? "mrbbc_hash_cat_conv" : "mrbbc_hash_cat") +
-               "\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
+        // R[a] takes the pairs of R[a+1], a hash or an object with to_hash (vm.c's mrb_hash_merge of the splat `**h`; nil and
+        // any other value raise TypeError)
+        c.line("(eval (call void &\"mrbbc_hash_cat\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
         break;
       case mrb::OP_KEY_P:
       case mrb::OP_KARG: {
@@ -1733,6 +1731,24 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         if (in.op == mrb::OP_SSENDB) emit_to_block(c, insns, idx, block_reg(x[0], n, k), blk_holds);
         std::string name = method_name(x[1]);
         if (kind == Kind::Class && sh.attr_sites.count({&irep, in.pc}) != 0) name = attr_call_name(irep, insns, idx);
+        // a call on self that Enumerable's method answers: a call on the Enumerator of self's each, the other path left as it is
+        struct SelfWrap {
+          Ctx &c;
+          bool on = false;
+          ~SelfWrap() {
+            if (on) c.line("))");
+          }
+        } self_wrap{c};
+        if (enumerable_call(sh, name) && (kind == Kind::Method || kind == Kind::Block)) {
+          const std::string wrapped = c.fresh(), is = c.fresh();
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          c.line("(let " + wrapped + " long (call long &\"mrbbc_enum_wrap\" " + c.reg(x[0]) + " " + sym_cstr(sh, name) + "))");
+          c.line("(let " + is + " bool (ne long " + wrapped + " (const long 0)))");
+          c.line("(if " + is + " (then");
+          lower_send(c, sh, in, name, x[0], n, k, in.op == mrb::OP_SSENDB);
+          c.line(") (else");
+          self_wrap.on = true;
+        }
         emit_gem_guard(c, c.reg(0), name);
         // a call in a `class << obj` body that sclass_call does not take: a call on the singleton class of self
         if ((kind == Kind::Class && sclass_singleton_call(sh, irep, insns, idx)) || sclass_block_eval(sh, irep, kind, in)) {
@@ -2489,6 +2505,13 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           c.line("(eval (call void &\"mrbbc_kernel_hash\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
           break;
         }
+        // Kernel#String of one argument (mrbbc_kernel_string)
+        if (name == "String" && sh.defined.count(name) == 0 && k == 0 && n == 1 && in.op != mrb::OP_SSENDB) {
+          const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+          c.line("(eval (call void &\"mrbbc_kernel_string\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
+          emit_unwind_check(c);
+          break;
+        }
         // Kernel#sleep of a time (mrbbc_kernel_sleep); sleep with no argument would sleep for ever (not lowered)
         if (name == "sleep" && sh.defined.count(name) == 0 && k == 0 && n <= 1 && in.op != mrb::OP_SSENDB) {
           const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
@@ -2990,6 +3013,16 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         const unsigned k = has_c ? (x[2] >> 4) : 0;
         if (in.op == mrb::OP_SENDB) emit_to_block(c, insns, idx, block_reg(x[0], n, k), blk_holds);
         const std::string name = method_name(x[1]);
+        if (enumerable_call(sh, name)) {
+          c.line("(eval (call long &\"mrbbc_enum_wrap\" " + c.reg(x[0]) + " " + sym_cstr(sh, name) + "))");
+          emit_unwind_check(c);
+        }
+        SendMode by_name = SendMode::kDirect;
+        if (g_enumerable_mixin && (sh.enumerable || sh.structs) && sh.defined.count(name) == 0 && send_family(name, by_name) && n >= 1 &&
+            n != 15) {
+          c.line("(eval (call long &\"mrbbc_enum_wrap_dyn\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
+          emit_unwind_check(c);
+        }
         emit_gem_guard(c, c.reg(x[0]), name);
         if (!g_module_mode && (kind == Kind::Main || kind == Kind::Class) && k == 0 && n != 15 &&
             in.op != mrb::OP_SENDB && vsites.calls.count(idx) == 0 &&

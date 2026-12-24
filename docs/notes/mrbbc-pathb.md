@@ -2666,9 +2666,8 @@ A mutation (`a << x`, `a.shift`), `each`, `map`, a return of `a` and passing `a`
 Array there, and then the Array is the rest from that point on. The callers do not change, so `send`,
 `method_missing`, `Method#call` and every runtime path that calls a method bind the same way.
 
-A splat call with an empty `**h`, which `...` passes, does not count the hash: vm.c takes a packed call off `ENTER`'s fast
-path, so an empty hash never counts as a positional argument there. A splat call's flag comes from
-`mrbbc_kw_flag_splat`, which gives 0 for an empty hash.
+An empty `**h`, which `...` passes too, is no argument, as in CRuby (vm.c counts it as a positional one on `ENTER`'s fast
+path): `mrbbc_kw_flag` gives 0 for it.
 
 `vrest_noescape.rb` checks each use with 0 to 10 arguments, across the eight registers: indices (negative, out of
 range, a Range), the five builtins, optional and post parameters, keywords with the rest, forwarding with a block, with
@@ -2714,6 +2713,8 @@ builtin iterator yields (`iter_inline` in `mrb_lower_plans.hpp`):
 - **For size** (`--shared-dispatch`), a site whose loop needs nothing of its own (no disp, no unboxed Float result, no
   unmade rest parameter) calls `mrbbc_it_run`, which runs the same steps, and both paths share one block site. `Klass.new`
   of a program with several `initialize`s is one call there too (`mrbbc_new_site`; tests/mrbbc/lower/size_loops_new.rb).
+  Sites of one shape share a generated function (`iter_site_call`: `mrbbc_iter_siteN(st, dst, frame, fn, site)`) that runs
+  `mrbbc_it_run`, the other path and the block site; the site passes its block function and its packed description.
 - **The other path.** When `mrbbc_it_begin` answers 0 (a Hash, a Range, a Set, a String, a Lazy, an object), the `BLOCK`
   that the site left out is made there (`emit_iter_closure`, the `OP_BLOCK` case's `mrbbc_block` and `mrbbc_clo_own_top`),
   and lower_send's call runs as it did. The `OP_BLOCK` case emits nothing for a site's block.
@@ -3740,13 +3741,10 @@ A `**` parameter is the keyword hash itself (R(len+1), the `kd` of the prologue)
 parameters take their keys out of it (`KARG`), as vm.c does. A `&nil` parameter makes a block given to the method an
 ArgumentError `no block accepted` on entry (`mrbbc_noblock`). A `**h` splat in a call is built as vm.c's codegen builds
 it: `HASH` (an empty hash), then `HASHCAT` (`mrbbc_hash_cat`: the pairs of a hash, later keys winning; nil or another
-value is a TypeError; in a program that defines `to_hash`, an object whose class has it is converted with it first, as
-CRuby does, `mrbbc_hash_cat_conv`, and a result that is not a Hash is CRuby's TypeError `can't convert D to Hash (D#to_hash
+value is a TypeError; an object whose class has `to_hash` is converted with it first, as CRuby does, and a result that is not a Hash is CRuby's TypeError `can't convert D to Hash (D#to_hash
 gives Integer)`; the pinned mruby does not convert, so `hashcat_to_hash.rb` carries CRuby's value),
-then the `HASHADD` of the pairs after it. The call's keyword flag is `mrbbc_kw_flag`: 1 when the hash has a key, 2 when it
-is empty. A flag of 2 is a positional hash only for a method of only required parameters (vm.c's ENTER fast path, the
-TDEF's flag bit 1; `mrbbc_bind` and `check_arity` take it so), and nothing for the others: `one(**{})` binds `{}` to
-`def one(x)`, while `def m(a, b = 1)` gets no hash.
+then the `HASHADD` of the pairs after it. The call's keyword flag is `mrbbc_kw_flag`: 1 when the hash has a key,
+0 when it is empty, so `one(**{})` passes no argument, as in CRuby (vm.c's ENTER fast path binds `{}` to `def one(x)`).
 
 Optional parameters (vm.c's `ENTER`, `ci->pc += ...`): after ENTER come n+1 JMPs, the one at index k for k optional
 arguments given (k = argc - required, clamped to 0..n), and the last one jumps past all the defaults. The producer's
@@ -4563,10 +4561,11 @@ runtime iterator (`times`, `each`, `map`) yields to, suspends every C frame betw
 - Exceptions: the block runs inside `mrbbc_protect` on the fiber's stack. An error that leaves it ends the fiber (`alive?`
   is false) and the resume raises it again in the resumer (the error's class and message, as every runtime error is
   carried). A `break` out of the block is mruby's `break from proc-closure (LocalJumpError)`; a `return` is a LocalJumpError.
-  Errors are mruby's: `resuming dead fiber` (a resume or transfer), `attempt to resume the current fiber`, `double resume`
-  (resuming a fiber that is resuming another, the root among them), `resuming transferred fiber`, `attempt to transfer to
-  a resuming fiber`, `attempt to yield on a not resumed fiber` (on the root, in a fiber a transfer entered) (FiberError),
-  and `no block given` (ArgumentError) for `Fiber.new` with none. mruby's `can't cross C function boundary` has no
+  Errors are CRuby's: `attempt to resume a terminated fiber`, `dead fiber called` (a transfer), `attempt to resume
+  the current fiber`, `attempt to resume a resumed fiber (double resume)`, `attempt to resume a resuming fiber`, `attempt
+  to resume a transferring fiber`, `attempt to transfer to a resuming fiber`, `attempt to yield on a not resumed
+  fiber` (on the root, in a fiber a transfer entered) (FiberError),
+  and `tried to create Proc object without a block` (ArgumentError) for `Fiber.new` with none. mruby's `can't cross C function boundary` has no
   counterpart: every switch is stackful.
 - The collector: the running context's roots are the globals, as without fibers. The contexts switched out on the way to the
   running one (its resumer, the resumer's resumer, ...) and the root (which a transfer may have left) are always roots:
@@ -4608,34 +4607,30 @@ byte outside printable ASCII), a symbol as `:name`, and an array as `[e1, e2]` w
 
 An uncaught error exits 1, and the last stderr line is `NAME: MESSAGE (CLASS)`. The suite compares the text after the
 last `: ` of that line with the same text from mruby (its last line is `file:line: MESSAGE (CLASS)`, or
-`file:line:in OP: MESSAGE (CLASS)`). The messages of mruby 4.0.0 that the runtime reproduces (probed, not taken from the
-sources):
+`file:line:in OP: MESSAGE (CLASS)`). The messages follow CRuby's, with a method error's receiver named by its
+class (probed, not taken from the sources):
 
 | Case | Message |
 | --- | --- |
 | nil, true or false receiver of `+ - * / < <= > >=` | `undefined method '+' for NilClass` (NoMethodError); the class names are `NilClass`, `TrueClass`, `FalseClass` |
 | integer `/` by zero | `divided by 0` (ZeroDivisionError) |
-| integer `+` or `-` with nil | `can't convert nil into Float` (TypeError) |
-| integer `+` or `-` with true or false | `true cannot be converted to Float` (TypeError) |
-| integer `*` or `/` with nil, true or false | `can't convert nil into Integer` (TypeError) |
-| integer `<` (and the other comparisons) with nil, true, false, a string, an array or a symbol | `comparison of Integer with NilClass failed` (ArgumentError); the class name, as `comparison of Integer with String failed` |
-| integer `+` or `-` with a string, an array or a symbol | `String cannot be converted to Float` (TypeError); the class name |
-| integer `*` or `/` with nil, true or false | `can't convert nil into Integer`, `can't convert true into Integer` (TypeError) |
-| integer `*` or `/` with a string, an array or a symbol | `can't convert String into Integer` (TypeError) |
-| string `+` with anything but a string | `Integer cannot be converted to String` (TypeError); nil, true and false by their names: `nil cannot be converted to String` |
-| string `*` with a negative integer | `negative argument` (ArgumentError) |
-| Float `+ - * / **` with nil | `can't convert nil into Float` (TypeError); a string, an array or a symbol: `String cannot be converted to Float` |
-| Float `< <= > >=` with a non-number | `comparison of Float with NilClass failed` (ArgumentError); the class name otherwise |
+| integer `+ - * /` with nil, true or false | `nil can't be coerced into Integer` (TypeError) |
+| integer `+ - * /` with a string, an array or a symbol | `String can't be coerced into Integer` (TypeError); the class name |
+| integer `<` (and the other comparisons) with a non-number | `comparison of Integer with nil failed`, `comparison of Integer with String failed` (ArgumentError) |
+| Float `+ - * / **` with a non-number | `nil can't be coerced into Float`, `String can't be coerced into Float` (TypeError) |
+| Float `< <= > >=` with a non-number | `comparison of Float with nil failed` (ArgumentError); the class name for a string, an array or a symbol |
 | Float `to_i` or `round` of NaN or an infinity | `NaN`, `Infinity` or `-Infinity` (FloatDomainError) |
-| string `*` with a non-integer | `nil cannot be converted to Integer` (TypeError); a class name otherwise: `Array cannot be converted to Integer` |
-| string `<` (and the other comparisons) with anything but a string | `comparison of String with NilClass failed` (ArgumentError) |
+| string `+` with anything but a string | `no implicit conversion of Integer into String` (TypeError); nil, true and false by their names |
+| string `*` with a negative integer | `negative argument` (ArgumentError) |
+| string `*` with a non-integer | `no implicit conversion from nil to integer`, `no implicit conversion of Array into Integer` (TypeError) |
+| string `<` (and the other comparisons) with anything but a string | `comparison of String with nil failed`, `comparison of String with 1 failed` (ArgumentError) |
 | string `-` and `/` | `undefined method '-' for String` (NoMethodError) |
-| array `+` with anything but an array | `nil cannot be converted to Array` (TypeError); `Integer cannot be converted to Array` |
+| array `+` with anything but an array | `no implicit conversion of Integer into Array` (TypeError) |
 | array `/` and the comparisons | `undefined method '/' for Array` (NoMethodError) |
 | symbol `+` and the other arithmetic | `undefined method '+' for Symbol` (NoMethodError) |
-| symbol `<` (and the other comparisons) with a non-symbol | `comparison of Symbol with Integer failed` (ArgumentError) |
+| symbol `<` (and the other comparisons) with a non-symbol | `comparison of Symbol with 1 failed` (ArgumentError) |
 | `[]` on nil, true, false or an integer | `undefined method '[]' for NilClass` (NoMethodError) |
-| `[]=` (SETIDX) with a negative index below the start of an array | `index -3 out of array` (IndexError) |
+| `[]=` (SETIDX) with a negative index below the start of an array | `index -3 too small for array; minimum: -2` (IndexError) |
 | `size` or `length` on nil, true or false, and `length` on an integer | `undefined method 'size' for NilClass` (NoMethodError) |
 
 `==` never raises on these values.
@@ -4735,19 +4730,19 @@ offset, byte-based), `byteslice` (one or two Integers), `partition` (one String)
 (one String, nil for any other). Also lowered: `Array#join` with a separator (`mrbbc_join`; nil, or a String, as
 `mrb_get_args "|S!"` gives, between every element past the first at every level, as `join_ary` does; a block is ignored,
 as mruby's does). An Array receiver is required (NoMethodError otherwise); a non-String separator is
-`X cannot be converted to String` (TypeError). A String receiver is required (NoMethodError otherwise); a non-String argument is
-`X cannot be converted to String` (TypeError) and a non-Integer index `X cannot be converted to Integer`, while a Float
+`no implicit conversion of X into String` (TypeError). A String receiver is required (NoMethodError otherwise); a non-String argument is
+`no implicit conversion of X into String` (TypeError) and a non-Integer index `no implicit conversion of X into Integer`, while a Float
 index truncates (RangeError out of range for NaN, infinite and huge ones). `string_*.rb` and their `rterr` cases check
 these paths, including a program-defined name (the explicit call still takes the builtin) and dynamic `send` names.
 
 Lowered Hash and Array accessors (`mrbbc_acc_fn`): `Hash#fetch` (a key and an optional default; a missing key without one
-is `Key not found: ...` (KeyError), as the hash-ext fetch gives) and `Hash#delete` (the value, nil when missing; a frozen
+is `key not found: ...` (KeyError)) and `Hash#delete` (the value, nil when missing; a frozen
 hash cannot be modified, as `hash_modify` gives), each without a block; `Array#fetch` (an index and an optional default,
 `index %i outside of array bounds: %i...%i` (IndexError) without one, as `__fetch` gives) and `Array#delete` (the last `==`
 element, nil when none; no frozen check, as `mrb_ary_delete` gives), each without a block; and two-argument `Array#[]`
 (beg and len, as `mrb_ary_aget` gives). A block form of fetch and delete would run it, so the lowering refuses one; a
 block given to `[]` is ignored, as mruby's does. A Hash or Array receiver is required (NoMethodError otherwise); a
-non-Integer slice index is `X cannot be converted to Integer` (TypeError) and a Float one truncates (RangeError out of
+non-Integer slice index is `no implicit conversion of X into Integer` (TypeError) and a Float one truncates (RangeError out of
 range). `acc_*.rb` and their `rterr`/`err` cases check these paths.
 
 Also lowered: `Array#include?` using the runtime's existing element equality (including a program object's `==` and
@@ -4937,6 +4932,10 @@ them, so their tests have CRuby `.want` files):
   A method whose name the runtime itself looks up (`to_ary`, `coerce`, `first`: `mrbbc_runtime_names.inc`, written by
   `scripts/mrbbc-runtime-names.rb`) keeps its string in any mode, and so does a private or protected one, for its NoMethodError;
   `--no-private-names` drops those (the error shows `<sym>`).
+- `--no-enumerable-mixin` leaves out the forwarding methods a program class that includes Enumerable gets, for a world whose
+  classes only call them where the lowering sees it; a call that needs one is then a NoMethodError.
+- On a Thumb target, `mrbbc_user_call_kw`'s table holds an `attr_*` method as `(name << 3) | 2` (reader) or `| 6` (writer)
+  in place of a function's address (whose bit 0 is set), so an accessor needs no function of its own there.
 - `method_defined?(name)` and `method_defined?(name, inherit)` of a class or module (`mrbbc_mod_query`): as CRuby's, true
   for a public or protected instance method only (the pinned mruby counts a private one too), whether the method is the
   class's own, inherited, an included module's, an `attr_*` or a `define_method` one; one made private later (`private
@@ -5228,11 +5227,10 @@ CRuby's where the pinned mruby differs or has no such method):
 - Integer shifts. `Integer#<<` and `Integer#>>` of an Integer or a Bignum receiver, as mruby 4.0's `int_lshift` and
   `int_rshift` (`int_shift` in mrbrt.c): a negative count shifts the other way, a result past 64 bits is a Bignum, and `>>`
   floors (a negative number rounds toward minus infinity, to -1 at the most). The count is an Integer or a Float truncated
-  (`1 << 1.5` is 2); a Bignum count, or a Float past int64, is `integer out of range`, NaN and the infinities `float NaN
-  out of range` and the like (RangeError), any other value `X cannot be converted to Integer` (TypeError; `to_int` is not
-  called, as in mruby), and the least int64 count `integer overflow in bit shift` (RangeError). A zero count or a zero
+  (`1 << 1.5` is 2), NaN and the infinities are a FloatDomainError, and any other value converts with `to_int` or is
+  `no implicit conversion of X into Integer` (TypeError). A right shift by a Bignum gives 0 or -1. A zero count or a zero
   receiver gives the receiver. A left shift is bounded as mruby's bigint is: past 2^30 bits (the receiver's 32-bit limbs
-  and the count) it is `shift width too large` (RangeError), raised before anything is allocated. The same holds for
+  and the count) it is `shift width too big` (RangeError), raised before anything is allocated. The same holds for
   `inject(:<<)` and `inject(:>>)`. `int_shift.rb`, `int_shift_floor.rb`, `rterr/int_shift_*.rb`, `rterr/int_rshift_*.rb`.
 - Bigint literals. `LOADL` of an Integer constant past 64 bits (decimal, `0x`, `0o` and `0b`, negative ones too) builds the
   runtime's Bignum from the pool's record (the length byte, the base byte, negative for a negative number, then the
@@ -5793,9 +5791,8 @@ backend, a two-file program, the default and the `MRBBC_BACKTRACE=1` output).
   block yields bytes).
 - **Collection forms.** A blockless iterator is not always an Enumerator: `reverse_each`, `each_slice(n)` and
   `Integer#step` give the Array of the values (the Enumerator's `to_a`), as `each` and `each_with_index` do where the value
-  is not kept in a local or stepped (`kept_enum_site`), and others (`select`, `upto`) are refused. The lowered `<<` builtin covers
-  Array, String and Integer receivers (an Integer's is the shift). String append checks its argument
-  directly rather than invoking `to_str`, as mruby does.
+  is not kept in a local or stepped (`kept_enum_site`). The lowered `<<` builtin covers
+  Array, String and Integer receivers (an Integer's is the shift).
 - **Fibers.** Stackful, with a fixed stack of `MRBBC_FIBER_STACK` bytes per fiber (see "Fiber"); `Thread.current[]` is
   shared by the fibers, a yield or transfer never raises `can't cross C function boundary`, and `Fiber#inspect` is the
   default `#<Fiber:0x...>`.

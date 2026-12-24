@@ -148,3 +148,8 @@ array_filter_block, array_filter_map_block, array_flat_map_block, array_reject_b
 float_ary_sum is CRuby's run (the pinned mruby's sum does not compensate, so `[1e308, 1e308].sum` is Infinity there, NaN in CRuby).
 core_int_more, core_sum_more, core_range_more, core_hash_more, core_array_more, core_string_more and core_more_own_names are CRuby's run (the pinned mruby lacks many of the methods).
 array_case_eqq, inherited_hook, cvar_lexical, block_to_proc and size_loops_new are CRuby's run.
+core_batch_enum, core_batch_values, exception_fields, implicit_conv, enumerable_mixin and builtin_errors are CRuby's run (3.4's inspect; a NoMethodError names the receiver's class).
+array_drop_coercion, array_flat_map_coercion, enum_flat_map_coercion, int_shift_object, kwsplat_nil, array_max_comparison, max_by_array, int_rshift_float_range and int_shift_overflow are CRuby's values (the pinned mruby raises).
+The rterr/ programs whose .want is a conversion, frozen, index, shift, fiber or comparison message are CRuby's errors.
+nil_range, ensure_int, fiber_exception, fiber_transfer_errors, join_mruby_coercion, kwsplat_empty and local_jump_error_rescue are CRuby's runs (its `__to_int` and `&nil` lines aside).
+join_strs has CRuby's error message, and range_values its `(nil..nil)`; the rest of both is the pinned mruby's (sizes count bytes there).

@@ -40,6 +40,7 @@ FORWARDS = [
   %w[mrbbc_send0 enumobj_send0 m], # mrbbc_send0's own m (a to_enum Enumerator's Array methods)
   %w[mrbbc_send0 cpx_send0 m], # mrbbc_send0's own m (Complex's parts)
   %w[mrbbc_send0 rat_send0 m], # mrbbc_send0's own m (Rational's parts)
+  %w[mrbbc_send0 send0_more m], # mrbbc_send0's own m (compact of an Enumerator or a Range)
   %w[mrbbc_send_more mrbbc_send_more which],
   %w[mrbbc_send1_more mrbbc_send1_more which],
   %w[mrbbc_blk_misc mrbbc_blk_misc which],
@@ -175,10 +176,10 @@ srcs.sort.each do |path|
         used[name] << 'MRBBC_M_CLONE' if fn == 'mrbbc_send_zero_dyn' && symbols.include?('clone')
         table = text[/sym_methods\[\] = \{(.*?)\};/m, 1] or abort "#{path}: no sym_methods table in yield_symbol"
         table.scan(/\{"([^"]+)", (MRBBC_M_\w+)\}/) { |n, c| used[name] << c if symbols.include?(n) }
-      elsif fn == 'mrbbc_send1_dyn' && code =~ /\A(\w+)\[t\]\.which\z/
-        # a by-name table of mrbbc_send1_dyn (a send, an inject or an alias of a name known at run time): the names the
-        # program has as symbols
-        table = text[/\b#{Regexp.last_match(1)}\[\] = \{(.*?)\};/m, 1] or abort "#{path}: no #{Regexp.last_match(1)} table in mrbbc_send1_dyn"
+      elsif (fn == 'mrbbc_send1_dyn' && code =~ /\A(\w+)\[t\]\.which\z/) || (fn == 'enum_super' && code =~ /\A(iters)\[k\]\.kind\z/)
+        # a by-name table of mrbbc_send1_dyn (a send, an inject or an alias of a name known at run time) or of a super to
+        # Enumerable: the names the program has as symbols
+        table = text[/\b#{Regexp.last_match(1)}\[\] = \{(.*?)\};/m, 1] or abort "#{path}: no #{Regexp.last_match(1)} table in #{fn}"
         table.scan(/\{"([^"]+)", (MRBBC_\w+)\}/) { |n, c| used[name] << c if symbols.include?(n) }
       elsif FORWARDS.include?([name, fn, code])
         next
@@ -245,6 +246,9 @@ time_used = ir.include?('"Time\\000"') ||
             ir.include?('"birthtime\\000"')
 puts "#define MRBBC_USED_COMPLEX #{cpx_used ? 1 : 0}"
 puts "#define MRBBC_USED_TIME #{time_used ? 1 : 0}"
+# mrbrt.c's ENUM_MIXIN and ENUM_CONST
+puts "#define MRBBC_USED_ENUM_MIXIN #{ir.include?('"mrbbc_enum_wrap') ? 1 : 0}"
+puts "#define MRBBC_USED_ENUM_CONST #{ir.include?('"Enumerator\\000"') ? 1 : 0}"
 puts '#define MRBBC_USED_BY_NAME 1'
 by_name.sort.each { |id, kept| puts "#define MRBBC_USED_BY_NAME_#{id} #{kept ? 1 : 0}" }
 # mrbbc_core_methods.inc's table, each list cut down to the program's symbols (a class keeps its line and its ancestors).
