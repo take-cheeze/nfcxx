@@ -18,7 +18,7 @@ from litex.soc.integration.soc import SoCIORegion
 from litex.soc.integration.soc_core import SoCMini
 from litex.soc.interconnect import wishbone
 from migen import Cat, ClockDomain
-from veryl_litex import add_kernel
+from veryl_litex import add_kernel, registers_in_pads
 
 kind, out, *kernels = sys.argv[1:]
 direct = any(kernel.startswith("sdram:") for kernel in kernels)
@@ -29,6 +29,8 @@ if kind == "board":
             def add_sdram(self, *args, **kwargs):
                 super().add_sdram(*args, **{**kwargs, "l2_cache_size": 0})
     soc = BaseSoC(toolchain="apicula", with_led_chaser=False, with_buttons=False, integrated_rom_size=0x20000, integrated_sram_size=0x2000)
+    if "PADS" in os.environ:
+        registers_in_pads(soc.platform, ["serial_tx", "serial_rx", "O_sdram_cke"])
 elif kind == "cpu":
     from litedram.modules import M12L64322A
     from litedram.phy.model import SDRAMPHYModel

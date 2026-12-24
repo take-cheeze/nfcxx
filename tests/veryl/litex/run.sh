@@ -6,9 +6,10 @@
 #   TTY=/dev/ttyUSB1 tests/veryl/litex/run.sh     on a Tang Nano 20K: builds LiteX's SoC for it (VexRiscv, SDRAM), loads it into
 #                                                 SRAM with $LOADER and runs firmware.cpp on its CPU. The flash is not written
 # The SoC takes about 8 minutes to place and route; SOC=DIR keeps it there and uses it if it is already built. SEED=N is
-# nextpnr's. COPIES=dma is for copies over the bus there; sdram, a port to the SDRAM, is the default.
-# Skips unless scripts/setup-pathb.sh and setup-veryl.rb have run and $PYTHON (default python3) has litex (with CPU or on the board also
-# litex-boards, litedram, the VexRiscv, picolibc and compiler-rt packages, meson, ninja and a riscv64-unknown-elf-gcc in PATH).
+# nextpnr's. COPIES=dma is for copies over the bus there; sdram, a port to the SDRAM, is the default. PADS=1 puts the SDRAM's
+# registers into the pads and needs a GOWIN_PACK that can do that (docs/notes/veryl-fpga.md).
+# Skips unless scripts/setup-pathb.sh and setup-veryl.rb have run and $PYTHON (default python3) has litex (with CPU or on the board
+# also litex-boards, litedram, the VexRiscv, picolibc and compiler-rt packages, meson, ninja and a riscv64-unknown-elf-gcc in PATH).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
@@ -95,7 +96,11 @@ exec "$root/build/veryl/venv/bin/yowasp-yosys" "\$@"
 EOF
 chmod +x "$tmp/bin/yosys"
 ln -s "$root/build/veryl/venv/bin/yowasp-nextpnr-himbaechel-gowin" "$tmp/bin/nextpnr-himbaechel"
-ln -s "$root/build/veryl/venv/bin/gowin_pack" "$tmp/bin/gowin_pack"
+if [ -n "${PADS:-}" ] && [ -z "${GOWIN_PACK:-}" ]; then
+  echo "PADS=1 needs GOWIN_PACK: the gowin_pack that setup-veryl.rb installs leaves such registers switched off"
+  exit 1
+fi
+ln -s "${GOWIN_PACK:-$root/build/veryl/venv/bin/gowin_pack}" "$tmp/bin/gowin_pack"
 PATH=$tmp/bin:$(dirname "$(command -v "$python")"):$PATH
 soc=${SOC:-$tmp/soc}
 if [ ! -f "$soc/gateware/soc.fs" ]; then

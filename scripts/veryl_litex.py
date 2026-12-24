@@ -29,6 +29,7 @@ import subprocess
 
 from migen.genlib.fsm import FSM, NextState, NextValue
 from migen import Cat, If, Instance, ClockSignal, ResetSignal, Memory, NO_CHANGE, Signal, Mux, Array, log2_int, Replicate
+from litex.build.yosys_wrapper import YosysWrapper
 from litex.gen import LiteXModule
 from litex.soc.interconnect import stream, wishbone
 from litex.soc.interconnect.csr import CSR, CSRStatus, CSRStorage
@@ -307,3 +308,15 @@ def add_kernel(soc, veryl, build_dir="build/kernels", dma=False):
     for m, ram in kernel.rams.items():
         soc.bus.add_slave(name=f"{kernel.kernel}_{m}", slave=ram.bus, region=SoCRegion(size=ram.size, cached=False))
     return kernel
+
+
+def registers_in_pads(platform, fabric=()):
+    """For a SoC on a GW2A with the open tools: put the flip-flop at each pin into its pad, but for the pins in `fabric`. The
+    SDRAM's signals then take the same time in every layout; else their flip-flops are anywhere on the chip, and nothing tells
+    nextpnr when they have to arrive. gowin_pack has to be later than Apycula 0.36: that and older ones leave the flip-flops in
+    the pads switched off, without a word. Those with a set input or an enable did not work with the later one either."""
+    toolchain = platform.toolchain
+    toolchain._pnr_opts += "--vopt ireg_in_iob --vopt oreg_in_iob --vopt ioreg_in_iob "
+    template = toolchain._yosys_template or YosysWrapper._default_template
+    keep_out = [f"setattr -set NOIOBFF 1 w:{pin} %ci1:+OBUF[O] w:{pin} %co1:+IBUF[I] %u t:*BUF %i" for pin in fabric]
+    toolchain._yosys_template = template[:-1] + keep_out + template[-1:] # before it writes the netlist
