@@ -495,6 +495,13 @@ struct X64Emit : Emit {
         r(i.d, i.sz);
         return nl();
       case MUn:
+        if (i.alu == Bsf) {
+          op("bsf", i.sz);
+          r(i.a, i.sz);
+          comma();
+          r(i.d, i.sz);
+          return nl();
+        }
         op("neg", i.sz);
         r(i.d, i.sz);
         return nl();

@@ -128,17 +128,19 @@ end
 LEGS = ['cases (QBE and gcc backends)', 'uop core and numpy (QBE backend)'].freeze
 MRBBC_LEGS = ['reader and runtime (value 8)', 'Cortex-M4 (qemu) value cases'].freeze
 
-def outcomes(full, pathb, bc2cpp = false, mrbbc = false, ocamlbc = false)
+def outcomes(full, pathb, bc2cpp = false, mrbbc = false, ocamlbc = false, mrustc = false)
   needs = { 'pathb-changes' => { 'result' => 'success', 'outputs' => {
     'full_ci' => full.to_s, 'changed' => pathb.to_s, 'macos' => full.to_s,
     'test_matrix' => JSON.generate(LEGS.map { |name| { 'name' => name, 'run' => 'true' } }),
     'bc2cpp_changed' => bc2cpp.to_s,
     'mrbbc_changed' => mrbbc.to_s,
     'mrbbc_matrix' => JSON.generate(MRBBC_LEGS.map { |name| { 'name' => name, 'run' => 'true' } }),
-    'ocamlbc_changed' => ocamlbc.to_s
+    'ocamlbc_changed' => ocamlbc.to_s,
+    'mrustc_changed' => mrustc.to_s
   } } }
   [[CiScope::FULL_JOBS, full], [CiScope::MACOS_JOBS, full], [CiScope::PATHB_JOBS, pathb], [CiScope::BC2CPP_JOBS, bc2cpp],
-   [CiScope::MRBBC_JOBS, mrbbc], [CiScope::OCAMLBC_JOBS, ocamlbc]].each do |names, enabled|
+   [CiScope::MRBBC_JOBS, mrbbc], [CiScope::OCAMLBC_JOBS, ocamlbc],
+   [CiScope::MRUSTC_JOBS, mrustc]].each do |names, enabled|
     names.each { |name| needs[name] = { 'result' => enabled ? 'success' : 'skipped' } }
   end
   needs[CiScope::SELF_AOT_JOB] = { 'result' => bc2cpp ? 'success' : 'skipped' }
@@ -256,6 +258,61 @@ check.call('the ocamlbc job runs tests/ocamlbc/run.sh') do
   ci_workflow.fetch('jobs').fetch('ocamlbc').fetch('steps').any? { |step| step['run'].to_s.include?('tests/ocamlbc/run.sh') }
 end
 check.call('no separate ocamlbc workflow') { !File.exist?(File.join(repo, '.github/workflows/ocamlbc.yml')) }
+
+# mrustc: as ocamlbc, its job is selected by its own filter and must have run when selected.
+check.call('mrustc change alone: its job is required') { CiScope.validate(outcomes(false, false, false, false, false, true), nil, 'pull_request'); true }
+%w[skipped failure cancelled].each do |status|
+  needs = outcomes(false, false, false, false, false, true)
+  needs['mrustc']['result'] = status
+  rejects.call("mrustc change: job #{status}") { CiScope.validate(needs, nil, 'pull_request') }
+end
+needs = outcomes(false, false)
+needs['mrustc']['result'] = 'success'
+rejects.call('no mrustc change: a job that ran anyway is a selection mismatch') { CiScope.validate(needs, nil, 'pull_request') }
+['', 'unknown', nil, true].each do |value|
+  needs = outcomes(false, false, false, false, false, true)
+  needs['pathb-changes']['outputs']['mrustc_changed'] = value
+  rejects.call("invalid mrustc changed=#{value.inspect}") { CiScope.validate(needs) }
+end
+mrustc_filter = YAML.safe_load(ci_workflow.fetch('jobs').fetch('pathb-changes').fetch('steps')
+                                          .map { |step| step.fetch('with', {})['filters'] }.compact.first).fetch('mrustc')
+mrustc_matches = lambda do |path|
+  mrustc_filter.any? do |glob|
+    glob.end_with?('/**') ? path.start_with?(glob.delete_suffix('**')) : File.fnmatch?(glob, path, File::FNM_PATHNAME)
+  end
+end
+# The scripts that the driver, the session and the setup name, and the ones the two compiled helpers are built from.
+mrustc_sources = Dir[File.join(repo, 'scripts/{mrustc-*.{sh,rb},monomir-*.rb,setup-mrustc*}')]
+mrustc_read = mrustc_sources.flat_map do |file|
+  File.read(file).scan(%r{(?<![\w/.-])scripts/([\w.-]+\.(?:rb|sh|cpp|hpp|patch))}).flatten.map { |name| "scripts/#{name}" } +
+    File.read(file).scan(/require_relative "([\w-]+)"/).flatten.map { |name| "scripts/#{name}.rb" }
+end
+mrustc_read += (NfcxxMrbbc::HELPER_LIST + NfcxxMrbbc::MRB_SCRIPT_LIST)
+               .select { |h| %w[pathb-ssa-build monomir-to-pathb].include?(h.name) }.flat_map(&:build)
+mrustc_read = mrustc_read.uniq.select { |path| File.file?(File.join(repo, path)) }
+# (the helpers' build itself has its suites in the mrbbc and bc2cpp jobs; the rest are other routes that a comment names)
+mrustc_other = %w[scripts/setup-mrbbc-scripts.sh scripts/setup-mrbbc-scripts.rb scripts/pathb-cc.rb scripts/pathb-qbe-emit.rb
+                  scripts/pathb-ldrt.rb]
+check.call('the mrustc scripts name repository paths') { mrustc_read.length > 20 }
+mrustc_missing = mrustc_read.reject(&mrustc_matches) - mrustc_other
+check.call("the mrustc filter covers what the route runs (#{mrustc_missing.join(' ')})") { mrustc_missing.empty? }
+%w[tests/mrustc/speed.rs tests/mrustc/bench/hash.rs scripts/mrustc-instances.patch scripts/pathb-ssa-build 3rd/qbe
+   scripts/ci/trim-mrustc.sh .github/workflows/ci.yml].each do |path|
+  check.call("the mrustc filter covers #{path}") { mrustc_matches.call(path) }
+end
+%w[scripts/pathb-wasm-emit.rb tools/mrbbc/mrb_lower.cpp docs/notes/mrustc-speed.md].each do |path|
+  check.call("the mrustc filter leaves out #{path}") { !mrustc_matches.call(path) }
+end
+# Every suite in tests/mrustc is run by run-all.sh, which the job runs.
+mrustc_all = File.read(File.join(repo, 'tests/mrustc/run-all.sh'))
+mrustc_suites = Dir[File.join(repo, 'tests/mrustc/run-*.{sh,py}')].map { |file| File.basename(file) } - %w[run-all.sh]
+check.call('tests/mrustc has suites') { mrustc_suites.length >= 8 }
+check.call("run-all.sh runs every suite (#{mrustc_suites.reject { |name| mrustc_all.include?("tests/mrustc/#{name}") }.join(' ')})") do
+  mrustc_suites.all? { |name| mrustc_all.include?("tests/mrustc/#{name}") } && mrustc_all.include?('tests/mrustc/check-*.rb')
+end
+check.call('the mrustc job runs tests/mrustc/run-all.sh') do
+  ci_workflow.fetch('jobs').fetch('mrustc').fetch('steps').any? { |step| step['run'].to_s.include?('tests/mrustc/run-all.sh') }
+end
 
 # The mrbbc filter (ci.yml, pathb-changes) covers what the suites read: every repository path a tests/mrbbc/*/run.sh names as
 # $root/PATH, and, for a build output, the scripts and submodules that build it. The job runs every suite, and the lowering

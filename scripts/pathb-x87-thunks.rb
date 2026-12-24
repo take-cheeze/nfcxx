@@ -156,7 +156,12 @@ end
 def pathb_host_config(key)
   return RbConfig::CONFIG[key] if defined?(RbConfig)
 
-  $pathb_uname ||= Open3.capture3("uname", "-s", "-m")[0].split
+  # Linux 6.1 and later have the machine's name in a file; else `uname` says it, a process of its own.
+  if $pathb_uname.nil?
+    names = %w[/proc/sys/kernel/ostype /proc/sys/kernel/arch]
+    $pathb_uname = names.map { |name| File.read(name).strip } if names.all? { |name| File.file?(name) }
+    $pathb_uname = Open3.capture3("uname", "-s", "-m")[0].split if $pathb_uname.nil? || $pathb_uname.any?(&:empty?)
+  end
   key == "host_os" ? $pathb_uname[0].to_s.downcase : $pathb_uname[1].to_s
 end
 
@@ -210,7 +215,8 @@ def x87_thunks_asm(forms, il)
         cls = sname(f[4])
         res = f[5].to_s
         headers ||= il.scan(/^(?:export )?function [^\n]*/).join("\n")
-        defined = headers.include?("$#{Qbe.symbol("__nfcxx_ldr_" + sname(f[2]))}(")
+        ldr = "$" + Qbe.symbol("__nfcxx_ldr_" + sname(f[2]))
+        defined = headers.include?(ldr + "(") || headers.include?(ldr + ".nfcxxhid(") # the second: its result is in x8 (pathb-hidden-entry)
         out << A64Thunks.entry(name, linkage, cls, res) if defined
       end
       next

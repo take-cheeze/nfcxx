@@ -342,6 +342,7 @@ struct Opt {
     if (!d || depth > 4) return ~0ull;
     switch (d->op) {
       case Cmp: return 1;
+      case Bsf: return 63;
       case Load: return d->sign && !(d->cls == W && d->size == 4) ? (d->cls == W ? 0xffffffffull : ~0ull) : d->size == 8 ? ~0ull : (1ull << (8 * d->size)) - 1;
       case Ext: {
         uint64_t m = d->size == 8 ? ~0ull : (1ull << (8 * d->size)) - 1, x = bits(d->a, depth + 1);
@@ -386,6 +387,10 @@ struct Opt {
       case Or: v = ua | ub; break;
       case Xor: v = ua ^ ub; break;
       case Neg: v = 0 - ua; break;
+      case Bsf:
+        if (!ua) return false;
+        v = (uint64_t)__builtin_ctzll(ua);
+        break;
       case Mulh:
         if (!w) return false;
         v = i.sign ? (uint64_t)((sa * sb) >> 32) : (ua * ub) >> 32;

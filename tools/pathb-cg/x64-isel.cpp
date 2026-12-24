@@ -629,6 +629,12 @@ struct X64Sel : Sel {
         o.a = use(i.a, i.cls);
         return out(o);
       }
+      case Bsf: {
+        MIns o = make(MUn, i.cls, i.to);
+        o.alu = Bsf;
+        o.a = use(i.a, i.cls);
+        return out(o);
+      }
       case Mulh: {
         MIns o = make(MMulh, i.cls, i.to);
         o.sign = i.sign;

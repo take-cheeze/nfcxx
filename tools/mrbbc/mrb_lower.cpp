@@ -3708,7 +3708,7 @@ bool kernel_method_name(const std::string &name) {
   static const char *const names[] = {
       "Array", "Complex", "Float", "Hash", "Integer", "Rational", "String", "__callee__", "__dir__", "__method__", "abort",
       "at_exit", "autoload", "autoload?", "binding", "block_given?", "caller", "caller_locations", "catch", "eval", "exit",
-      "exit!", "fail", "format", "gets", "global_variables", "iterator?", "lambda", "load", "local_variables", "loop", "open",
+      "exit!", "fail", "fork", "format", "gets", "global_variables", "iterator?", "lambda", "load", "local_variables", "loop", "open",
       "p", "pp", "print", "printf", "proc", "putc", "puts", "raise", "rand", "readline", "readlines", "require",
       "require_relative", "select", "set_trace_func", "sleep", "spawn", "sprintf", "srand", "syscall", "system", "test",
       "throw", "trace_var", "trap", "untrace_var", "warn"};

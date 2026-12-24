@@ -18,14 +18,13 @@ module PathbCg
 
   def stale? = !File.file?(BIN) || sources.any? { |s| File.mtime(s) > File.mtime(BIN) }
 
-  # What compiles the IL in this environment (scripts/pathb-ssa-build chooses so): the files a cache of its output depends on. A QBE that is
-  # there compiles what pathb-cg refuses.
+  # What compiles the IL in this environment (scripts/pathb-ssa-build chooses so): the files a cache of its output depends on.
   def used
     qbe = "#{ROOT}/build/qbe/qbe"
     return [ENV["NFCXX_QBE"]] unless ENV["NFCXX_QBE"].to_s.empty?
     return [qbe] if ENV["NFCXX_PATHB_CODEGEN"] == "qbe"
 
-    File.executable?(qbe) ? [BIN, qbe] : [BIN]
+    [BIN]
   end
 
   # The executable's path, built when needed; a build that fails ends the program (the compiler has said why).

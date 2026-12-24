@@ -206,6 +206,8 @@ if [ -x "$cpfe" ]; then
       */traps/*) NFCXX_IR_OVERFLOW=trap "$root/scripts/pathb-dump.rb" --ir "$f" >"$tmp/ir/$b.ir" 2>/dev/null || continue ;;
       *) "$root/scripts/pathb-dump.rb" --ir "$f" >"$tmp/ir/$b.ir" 2>/dev/null || continue ;;
     esac
+    # an arm64 Mac's 8-byte long double (double in the IR) is newer than the oracle, which knows the layout with 16 bytes
+    perl -pi -e 's/\(long_double 8\)/(long_double 16)/ if $. == 1' "$tmp/ir/$b.ir"
     gen=$((gen + 1))
     emit_file "${f#$root/tests/}" "$tmp/ir/$b.ir"
   done
@@ -269,6 +271,10 @@ echo '# no marks' >"$tmp/w.none.ssa"
 "$mrb" "$root/scripts/pathb-qbe-emit.rb" --append-weak "$tmp/w.none.ssa" "$tmp/w.none2.s"
 if cmp -s "$tmp/w.none.s" "$tmp/w.none2.s" && [ "$(cat "$tmp/w.none2.s")" = x ]; then report ok "pathb-qbe-emit --append-weak without marks leaves the assembly alone"
 else report fail "pathb-qbe-emit --append-weak without marks"; fi
+# An 8-byte long double (an arm64 Mac's, which the IR names double) is accepted; the original knew only x87's 16 bytes.
+printf '%s\n' '(ir-module "l.cpp" (layout (int 4) (long_double 8)))' '(function "main" (ret int) (params) (return (const int 0)))' >"$tmp/ld8.ir"
+if "$mrb" "$root/scripts/pathb-qbe-emit.rb" "$tmp/ld8.ir" >"$tmp/ld8.out" 2>&1 && grep -q 'function w \$main' "$tmp/ld8.out"; then report ok "pathb-qbe-emit takes an 8-byte long double"
+else report fail "pathb-qbe-emit takes an 8-byte long double: $(head -1 "$tmp/ld8.out")"; fi
 # One deliberate difference: a string constant "(" or ")" in the IR. The Python original compares the token
 # (a str subclass) with "(" and so reads the string as a parenthesis (an "unbalanced" error); the port does not.
 printf '%s\n' '(ir-module "p.cpp" (layout (int 4)))' '(data "p" (array 2 (const char)) (string "("))' \

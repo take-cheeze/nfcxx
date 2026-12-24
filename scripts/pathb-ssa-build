@@ -518,7 +518,7 @@ end
 
 # AArch64, the result object of a call whose class EDG lowered into a first parameter (scripts/pathb-ssa-qbe.rb: header and
 # call_parts). The AAPCS64 entry of such a function is `# pathb-hidden-entry NAME N KIND`: it takes the result object in x8 and
-# passes it in x N, the register after the N integer arguments, to the body NAME.nfcxxhid. `# pathb-hidden-thunk NAME N` is the
+# passes it in x N, the register after the N integer arguments (or x9), to the body NAME.nfcxxhid. `# pathb-hidden-thunk NAME N` is the
 # thunk a caller uses: it moves x N into x8 and branches to NAME. `# pathb-hidden-ind N` is the thunk of a call through a pointer:
 # the pointer is in x N+1 and the result object in x N. Apple's symbols carry the underscore.
 def hidden_result_asm(il, target)
@@ -645,6 +645,41 @@ def dbg_file_locs(asm)
     n ? "\t.loc #{n} #{line}" : Regexp.last_match(0)
   end
   added + body
+end
+
+# Apple: clang calls the wrapper _ZTW<name> of a thread_local variable by a convention of its own (LLVM's cxx_fast_tlscc): the
+# callee keeps every register but x0, x9 and x15 to x18 (of v0 to v31 the low halves); on x86-64 all general ones but rax and
+# rdi. A wrapper that other units see gets an entry which saves them and calls the body, X$body. If the body calls nothing but the
+# thread-local accessor, which keeps them itself, those that the body names are enough.
+def tls_wrapper_entries(asm, arm64)
+  return asm unless asm.include?("\n.globl __ZTW")
+  asm.gsub(%r{^\.globl (__ZTW\S+)\n\1:\n(.*?^/\* end function [^\n]*\n)}m) do
+    name, body = $1, $2
+    ".globl #{name}\n#{name}:\n" + (arm64 ? tls_entry_arm64(name, body) : tls_entry_x86_64(name)) +
+      (arm64 ? ".balign 4\n" : ".balign 16\n") + "#{name}$body:\n#{body}"
+  end
+end
+
+def tls_entry_arm64(name, body)
+  x = [*1..8, *10..14]
+  d = [*0..7, *16..31]
+  if !body.match?(/^\tbl?\t_/) && body.scan(/^\tblr\t/).size == body.scan(/@tlvppageoff/).size
+    x &= body.scan(/\b[xw](\d+)\b/).map { |(n)| n.to_i }
+    d &= body.scan(/\b[bhsdqv](\d+)\b/).map { |(n)| n.to_i }
+  end
+  regs = x.map { |n| "x#{n}" } + d.map { |n| "d#{n}" }
+  size = 16 + (regs.size + 1) / 2 * 16
+  at = regs.each_with_index.map { |r, i| "#{r}, [x29, #{16 + i * 8}]" }
+  ["\t.cfi_startproc", "\thint\t#34", "\tstp\tx29, x30, [sp, -#{size}]!", "\tmov\tx29, sp", "\t.cfi_def_cfa x29, #{size}",
+   "\t.cfi_offset x29, -#{size}", "\t.cfi_offset x30, -#{size - 8}", *at.map { |a| "\tstr\t#{a}" }, "\tbl\t#{name}$body",
+   *at.map { |a| "\tldr\t#{a}" }, "\tldp\tx29, x30, [sp], #{size}", "\tret", "\t.cfi_endproc"].join("\n") + "\n"
+end
+
+def tls_entry_x86_64(name)
+  regs = %w[rcx rdx rsi r8 r9 r10 r11]
+  ["\t.cfi_startproc", "\tpushq %rbp", "\t.cfi_def_cfa_offset 16", "\t.cfi_offset %rbp, -16", "\tmovq %rsp, %rbp",
+   "\t.cfi_def_cfa_register %rbp", *regs.map { |r| "\tpushq %#{r}" }, "\tsubq $8, %rsp", "\tcallq #{name}$body", "\taddq $8, %rsp",
+   *regs.reverse.map { |r| "\tpopq %#{r}" }, "\tpopq %rbp", "\tretq", "\t.cfi_endproc"].join("\n") + "\n"
 end
 
 def marker_asm(il, target, qbe_asm)
@@ -824,6 +859,9 @@ def vtable_roots_of(defs)
   out
 end
 
+# $keep: more roots, by name (--keep=FILE, a name a line): what a text that is added to the assembly later refers to.
+$keep = {}
+
 def live_names(forms)
   defs = {}
   forms.each do |f|
@@ -839,12 +877,26 @@ def live_names(forms)
     x87_entries[entry] = ["x87-entry", Ref.new("@", "\"__nfcxx_ldr_#{entry}\"")]
     defs[entry] = x87_entries[entry]
   end
+  # A call thunk names the function it calls, which may be defined here with no other reference to it (a variadic function that
+  # is called with a long double on arm64 Linux; as prune_pass of scripts/pathb-ir-opt.rb).
+  forms.each do |f|
+    next unless head(f) == "x87-thunk" && %w[call callc callv callvc].include?(f[1].to_s)
+
+    callee = f[2].raw.delete('"')
+    thunk = if f[1].to_s.start_with?("callv")
+              "__nfcxx_x87cv_#{callee}" + (f[3].is_a?(Str) ? "_A#{f[3].raw.delete('"')}R#{f[4]}" : "_I#{f[3]}S#{f[4]}V#{f[5]}")
+            else
+              "__nfcxx_x87c_#{callee}"
+            end
+    x87_entries[thunk] = ["x87-call", Ref.new("&", f[2].raw)]
+    defs[thunk] = x87_entries[thunk]
+  end
   live = {}
   work = []
   vtables = vtable_roots_of(defs)
   defs.each do |name, f|
     next if x87_entries.key?(name)
-    next unless linked_or_startup?(f) || vtables.key?(name)
+    next unless linked_or_startup?(f) || vtables.key?(name) || $keep.key?(name)
 
     live[name] = true
     work << name
@@ -1096,6 +1148,7 @@ while args.first&.start_with?("-") && args.first != "-"
   when "--no-opt" then no_opt = true
   when "--own-codegen" then $own_codegen = true
   when "--no-prune" then no_prune = true
+  when /\A--keep=(.+)\z/ then File.read($1).split("\n").each { |name| $keep[name] = true }
   when /\A--nothrow-exchange=/ then nothrow_exchange = flag.delete_prefix("--nothrow-exchange=")
   when "--long-double=trap" then ld_trap = true
   when "--no-fp" then no_fp = true; $qbe_flags << "-n"
@@ -1351,8 +1404,8 @@ end
 asm, qbe_err, il = assemble_split(il, file)
 phase_lap("QBE (process)")
 if asm.nil?
-  own = pathb_cg_binary
-  warn "pathb-ssa-build: #{own ? "" : "QBE failed: "}#{qbe_err.lines.first&.strip}"
+  own = pathb_cg_binary && !qbe_err.include?("not supported on i386")   # (a refusal: NFCXX_PATHB_FALLBACK=gcc has gcc for it)
+  warn "pathb-ssa-build: #{pathb_cg_binary ? "" : "QBE failed: "}#{qbe_err.lines.first&.strip}"
   return own ? EXIT_CODEGEN : EXIT_ERROR
 end
 # -mno-sse: QBE has no switch to avoid SSE and x87 (-n only keeps integer moves out of %xmm15), so the code it wrote is checked, as
@@ -1366,6 +1419,7 @@ if (why = apple_refusal(il, qbe_target))
   return EXIT_PARTIAL
 end
 asm = dbg_file_locs(asm)
+asm = tls_wrapper_entries(asm, arm64_apple?(qbe_target)) if qbe_target.end_with?("_apple")
 asm += marker_asm(il, qbe_target, asm)
 asm += qbe_target == "amd64_apple" ? macho_lines(x87_asm.lines(chomp: true)).map { |l| "#{l}\n" }.join : x87_asm
 if arm64_apple?(qbe_target)

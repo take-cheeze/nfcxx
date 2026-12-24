@@ -648,6 +648,7 @@ struct Parser {
       case "add"_k: case "sub"_k: case "neg"_k: case "div"_k: case "mul"_k: case "load"_k: case "loadl"_k: case "loads"_k: case "loadd"_k:
       case "vload"_k: case "cast"_k: case "copy"_k: case "call"_k: case "vaarg"_k: case "phi"_k: return any;
       case "extsw"_k: case "extuw"_k: case "aloadl"_k: return 1 << L;
+      case "xbsf"_k: return ints;
       case "aloadub"_k: case "aloaduh"_k: case "aloadw"_k: return 1 << W;
       case "exts"_k: return 1 << D;
       case "truncd"_k: return 1 << S;
@@ -664,6 +665,9 @@ struct Parser {
       case "add"_k: return binary(Add, c, to);
       case "sub"_k: return binary(Sub, c, to);
       case "neg"_k: return unary(Neg, c, to, c);
+      case "xbsf"_k:
+        if (m.opt.arch != X64 || m.opt.ia32) lx.fail("xbsf is for x86-64", w.data());
+        return unary(Bsf, c, to, c);
       case "div"_k: return binary(Div, c, to);
       case "rem"_k: return binary(Rem, c, to);
       case "udiv"_k: return binary(Udiv, c, to);

@@ -37,6 +37,7 @@ enum Op : uint8_t {
   Ext,                   // size, sign: a
   Exts, Truncd, Ftosi, Ftoui, Sitof, Uitof,   // acls: the argument's class
   Cast, Copy, Alloc, Call, Blit, Xadd, Cmpxchg0, Cmpxchg1, Mulh,
+  Bsf,                   // x86-64: the number of the lowest bit that is set in a, which is not 0
   Vastart,               // a: the va_list
   Vload,                 // a volatile load: made once and in its place, also when nothing uses it
   Ehptr, Ehsel,          // the exception and the selector that a landing pad is entered with
@@ -333,7 +334,7 @@ enum MOp : uint8_t {
   MAluMem,     // mem op= a or imm
   MAdd,        // d = a + (b | imm): an addition or an lea
   MShift,      // d = a op (cl | imm)
-  MUn,         // d = op a: neg, not
+  MUn,         // d = op a: neg; alu == Bsf: bsf
   MMulImm,     // d = (a | mem) * imm
   MExt,        // d = extended a (size, sign)
   MDiv,        // rax, rdx = a / (b | mem)

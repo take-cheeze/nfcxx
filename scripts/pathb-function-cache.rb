@@ -552,7 +552,7 @@ class PathbAsmCache
 
   def read(key)
     path = File.join(@dir, key)
-    body = $nfcxx_asm_entries && $nfcxx_asm_entries[path]
+    body = ($nfcxx_asm_entries && $nfcxx_asm_entries[path]) || ($nfcxx_asm_read && $nfcxx_asm_read[path])
     unless body
       checksum, body = File.binread(path).split("\n", 2)
       return nil unless body && checksum == Digest::SHA256.hexdigest(body)
@@ -663,6 +663,7 @@ module PathbIncrementalBuild
     end
   end
 
+  # (release cuts the converted entries of the array it is given: prepare's own, and the cache keeps the forms itself)
   def convert(forms, live, *rest)
     return super unless @function_cache
 

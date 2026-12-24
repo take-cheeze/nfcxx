@@ -1,0 +1,1 @@
+- The mrustc compiler takes about 14% less time for an edit on the mrustc route (39.5 ms, 45.8 before, for `tests/mrustc/speed.rs`), with the same output: optimiser passes are not repeated where they had nothing to do, and trait lookups drop unrelated impls early and share their results.

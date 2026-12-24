@@ -2,6 +2,7 @@
 # frozen_string_literal: true
 
 # Real host I/O through the optional libuv runtime, compared with Ruby in every value layout under GC stress.
+# MRBBC_UV_VALUES picks the layouts (default "8 4 16").
 require 'open3'
 require 'rbconfig'
 require 'shellwords'
@@ -275,6 +276,166 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
           system("sh -c 'echo o; echo e >&2'", out: :err, err: :out)]
     $stdout.write(r.inspect)
   RUBY
+  # fork, Process.fork and IO.pipe (mrbbc_fork, mrbbc_io_open_send): a child's work sent back through a pipe, how a child
+  # ends (its block's end, exit, exit!, an error, which no rescue or ensure of the parent sees, a signal), its at_exit blocks,
+  # a fork without a block, a wait for any of forked and spawned children, and a pipe whose reader is gone
+  processes = fixture.call('processes', <<~'RUBY')
+    $stdout.sync = true
+    r = []
+    kids = (1..4).map do |i|
+      reader, writer = IO.pipe
+      pid = fork do
+        reader.close
+        writer.binmode
+        writer.write(Marshal.dump([i, (1..i * 20_000).to_a, "part #{i}", {sum: i * 0.5}]))
+        writer.close
+        exit!(0)
+      end
+      writer.close
+      [reader, pid]
+    end
+    r << kids.map { |reader, pid|
+      data = reader.binmode.read
+      reader.close
+      Process.wait(pid)
+      i, list, text, h = Marshal.load(data)
+      [i, list.size, list.sum, text, h[:sum], $?.success?, reader.closed?, data.encoding.to_s]
+    }
+    status = ->(pid) { Process.wait2(pid)[1].exitstatus }
+    x = 1
+    r << [status.(fork { x = 2 }), x, status.(fork { exit 3 }), status.(fork { exit!(4) }), status.(fork { exit! }), status.(Process.fork { exit(false) })]
+    begin
+      r << status.(fork { $stderr.reopen("/dev/null", "w"); raise ArgumentError, "in the child" })
+      r << status.(fork { begin; raise "a"; rescue => e; exit!(e.message == "a" ? 7 : 8); end })
+    rescue => e
+      r << [:parent_rescue, e.message]
+    ensure
+      $stdout.write("ensure once\n")
+    end
+    pid = fork
+    exit!(9) if pid.nil?
+    r << [pid.is_a?(Integer), status.(pid)]
+    pid = Process.fork
+    exit!(5) unless pid
+    r << status.(pid)
+    pid = fork { system("kill -9 #{Process.pid}") }
+    Process.wait(pid)
+    r << [$?.signaled?, $?.termsig]
+    r << status.(fork { exit!(status.(fork { exit!(6) }) + 1) })
+    r << status.(fork { exit!(system("sh -c 'exit 5'") ? 0 : $?.exitstatus) })
+    some = [fork { exit!(11) }, spawn("sh", "-c", "exit 12"), fork { exit!(13) }]
+    r << some.map { Process.wait2(-1) }.map { |q, st| [some.include?(q), st.exitstatus] }.sort_by(&:last)
+    r << (begin; Process.wait; rescue => e; e.class; end)
+    pid = fork { sleep 0.05 }
+    r << [Process.wait(pid, 1), Process.wait(pid) == pid]
+    r << (begin; Process.wait(pid); rescue => e; e.class; end)
+    r << Process.respond_to?(:fork)
+    def twice(&work) = 2.times.map { fork(&work) }.map { |q| Process.wait2(q)[1].exitstatus }
+    r << twice { exit!(21) }
+
+    a, b = IO.pipe
+    r << [a.class, b.class, a.fileno.is_a?(Integer), b.write("one\n", "two"), b.print("3"), b.puts("4", [5]), b.close, a.read(3), a.read, a.read, a.read(1), a.close]
+    r << (begin; a.read; rescue IOError => e; e.message; end)
+    a, b = IO.pipe
+    r << (begin; a.write("x"); rescue IOError => e; e.message; end) << (begin; b.read; rescue IOError => e; e.message; end)
+    a.close
+    r << (begin; b.write("x"); rescue => e; e.class; end)
+    b.close
+    kept = nil
+    r << IO.pipe { |q, w| kept = [q, w]; w << "block"; w.close; q.read } << kept.map { |io| io.closed? }
+    r << (begin; IO.pipe { |q, w| kept = [q, w]; raise "out" }; rescue => e; e.message; end) << kept.map { |io| io.closed? }
+    # a branch or a rescue in an argument: the receiver is the constant still
+    one = r.size > 3 && 1
+    r << Marshal.load(Marshal.dump([one && one + 1, one ? :yes : :no, one || 5, (raise "a" rescue 7), (begin; Integer("x"); rescue; 8; end)]))
+    # ... and not where a branch chose the receiver
+    other = Object.new
+    def other.dump(v) = [:other, v]
+    r << (one ? other : Marshal).dump(one && 4) << (one.nil? ? Marshal : other).dump(one ? 3 : 2)
+    def leave(kept) = IO.pipe { |q, w| kept.replace([q, w]); return :left }
+    r << leave(kept) << kept.map { |io| io.closed? } << IO.pipe { |q, w| kept = [q, w]; break :broken } << kept.map { |io| io.closed? }
+    # a program the parent starts has no end of the pipe, so the reader sees its end while that program runs
+    a, b = IO.pipe
+    pid = spawn("sleep", "0.3")
+    b.close
+    r << [a.read, Process.wait(pid, 1)]
+    Process.wait(pid)
+    # one value at a time through a pipe
+    a, b = IO.pipe
+    pid = fork { a.close; 3.times { |i| Marshal.dump({i => "v#{i}"}, b) }; exit!(0) }
+    b.close
+    r << 3.times.map { Marshal.load(a).to_a } << (begin; Marshal.load(a); rescue EOFError => e; e.message; end)
+    Process.wait(pid)
+    at_exit { $stdout.write("at_exit #{x}\n") }
+    r << status.(fork { x = 5 }) << status.(fork { x = 6; exit!(0) })
+    $stdout.write(r.inspect + "\n")
+  RUBY
+  # Marshal.dump and Marshal.load of plain data: CRuby's bytes (as hex), and its values back, an object used twice being one
+  marshal = fixture.call('marshal', <<~'RUBY')
+    out = []
+    hex = ->(v) { Marshal.dump(v).unpack1("H*") }
+    s = "ab"
+    a = [1]
+    e = "\u00e9"
+    big = 2**100
+    h = Hash.new(5)
+    h[:k] = 1
+    values = [nil, true, false, :a, :"\u00e9", "", s, e, "\xff\x00".b, "a".encode("US-ASCII"), [], {}, [s, s, a, a], [1.5, 1.5, s, s],
+              [e, "b".b, s, :a, :b, :a, :E], [:"\u00e9", :"\u00e9", :E, "q"], [1e200, 1e200, s, s], [2**40, 2**40, s, s], [big, big, -big, s, s],
+              [big, -(2**64), 2**64 - 1, 2**63, 2**63 - 1, -(2**63), 2**48, 2**47, 2**32, 2**31],
+              [-(2**30), 2**30, -(2**30) - 1, 2**30 - 1],
+              [0, 1, -1, 122, 123, 255, 256, -123, -124, -256, -257, 65535, 65536, -65536, -65537, 2**24, -(2**24), -(2**24) - 1],
+              [1e100, 1e15, 1e16, 123456789012345680.0, 0.0001, 0.00012, 0.00001, 0.0, -0.0, 1.0, 100.0, 123.0, 120.0, 0.1, -2.5,
+               Float::INFINITY, -Float::INFINITY, 5e-324, 1.7976931348623157e308, 1.0 / 3, 2.0**-256, 2.0**-255, 2.0**256],
+              {"k" => [1, {x: nil}], 2 => 3.5, nil => :a, [1] => {}}, h, (0...300).map { |i| "s#{i}" * 3 } * 2, "x" * 70_000]
+    values.each do |v|
+      out << hex.(v)
+      back = Marshal.load(Marshal.dump(v))
+      out << (back == v) << back.class << (hex.(back) == hex.(v))
+    end
+    out << hex.([0.0 / 0.0]) << Marshal.load(Marshal.dump(0.0 / 0.0)).nan?
+    back = Marshal.load(Marshal.dump([s, s, a, a]))
+    out << back[0].equal?(back[1]) << back[2].equal?(back[3]) << back[0].equal?(s) << back[0].frozen?
+    out << (back[0] << "c") << back[1] << s
+    out << Marshal.load(Marshal.dump(h))[:none] << Marshal.load(Marshal.dump(-0.0)).to_s
+    out << [e, "b".b, "a".encode("US-ASCII"), :a].map { |v| Marshal.load(Marshal.dump(v)).encoding.to_s } << Marshal.dump(1).encoding.to_s
+    out << Marshal.load(Marshal.dump(:"\u00e9")).to_s.bytes << Marshal.load(Marshal.dump(["abc".to_sym]))[0].equal?(:abc)
+    loop_ = [1]
+    loop_ << loop_ << {loop_: loop_}
+    out << hex.(loop_)
+    back = Marshal.load(Marshal.dump(loop_))
+    out << back[1].equal?(back) << back[2][:loop_].equal?(back)
+    deep = []
+    2000.times { deep = [deep] }
+    out << hex.(deep).size << hex.(Marshal.load(Marshal.dump(deep))).size
+    many = (0...20_000).map { |i| [i, "s#{i}", :"y#{i % 7}", i * 0.25] }
+    out << (Marshal.load(Marshal.dump(many)) == many)
+    k = Marshal.load(Marshal.dump({"key" => 1})).keys[0]
+    out << k.frozen? << k
+    # refused, or damaged
+    try = ->(&b) { begin; b.call; rescue => err; [err.class, err.message]; end }
+    out << try.() { Marshal.dump(proc {}) } << try.() { Marshal.dump([Hash.new { 1 }]) } << try.() { Marshal.load(5) }
+    out << try.() { Marshal.dump($stdout) }
+    ["", "\x04", "\x04\x08", "\x04\x08[", "\x04\x08[\x07i\x06", "\x03\x00i\x00", "\x04\x09i\x00", "\x04\x08?", "\x04\x08@\x06",
+     "\x04\x08;\x06", "\x04\x08\"\x0aab", "\x04\x08[\x03\xff\xff\xff", "\x04\x08{\x06i\x06"].each { |d| out << try.() { Marshal.load(d) } }
+    $stdout.write(out.map(&:inspect).join("\n"))
+  RUBY
+  # a closed program makes no object from a class name in the data, and does not write one either; nor does it follow data
+  # nested without an end
+  marshal_errors = {
+    'object' => ['class Pt; def initialize; @x = 1; end; end; Marshal.dump(Pt.new)', 'NotImplementedError'],
+    'struct' => ['Pt = Struct.new(:x); Marshal.dump([Pt.new(1)])', 'NotImplementedError'],
+    'sub_ary' => ['class Li < Array; end; Marshal.dump(Li.new)', 'NotImplementedError'],
+    'load_object' => ['class Pt; attr_reader :x; end; Marshal.load("\x04\x08o:\x07Pt\x06:\x07@xi\x06")', 'NotImplementedError'],
+    'load_class' => ['Marshal.load("\x04\x08c\x0bString")', 'NotImplementedError'],
+    'load_ivar' => ['Marshal.load("\x04\x08I\"\x06a\x06:\x07@xi\x06")', 'NotImplementedError'],
+    'load_nested' => ['Marshal.load("\x04\x08" + "[\x06" * 200_000)', 'ArgumentError'],
+    'load_nested_ivar' => ['Marshal.load("\x04\x08" + "I:\x06a\x06" * 200_000)', 'ArgumentError'],
+    'load_symbol_loop' => ['Marshal.load("\x04\x08I:\x06a\x06;\x00T")', 'NotImplementedError'],
+    'load_huge' => ['Marshal.load("\x04\x08\"\x04\xff\xff\xff\x7f")', 'ArgumentError'],
+    'load_huge_big' => ['Marshal.load("\x04\x08l+\x04\xff\xff\xff\x7f")', 'ArgumentError'],
+    'dump_nested' => ['a = []; 20_000.times { a = [a] }; Marshal.dump(a)', 'ArgumentError'],
+    'popen' => ['IO.popen("-")', 'NotImplementedError']
+  }
   # what the driver's compiled helpers use (scripts/nfcxx-mrbbc.rb): out: and err: to a file (a path, [path, mode]),
   # err: [:child, :out], File::NULL, a redirection that cannot be opened (its Errno), Dir.mktmpdir(prefix), File.symlink and
   # its Errno, and exec, which replaces the process without running the at_exit blocks. ARGV[0] is an empty directory, which
@@ -355,7 +516,7 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     'system_type' => ['system("echo", 1)', 'TypeError'],
     'system_option' => ['system("true", pgroup: true)', 'NotImplementedError'],
     'status_other' => ['Object.new.exitstatus', 'NoMethodError']
-  }
+  }.merge(marshal_errors)
   # File, Dir and FileUtils class methods (mrbbc_host_const_send) and a File open on its descriptor (a writing mode, open(2)
   # flags, permission bits: write, puts, read, flock, fsync, fileno, chmod, closed when its block returns, breaks or raises),
   # each run in a working directory of its own (the program removes what it makes: the directory must be empty after)
@@ -452,8 +613,9 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     File.write(File.join(path, 'f'), '')
     File.write(File.join(path, 'd', 'x'), 'x')
   end
-  fs_message = ->(text) { text.lines.first.to_s.chomp.sub(/\A.*?:\d+:in '[^']*': /, '').sub(/\A[^:]*: /, '') }
-  %w[8 4 16].each do |value|
+  fs_message = ->(text) { text.lines.first.to_s.chomp.sub(/\A.*?:\d+:in [`'][^']*': /, '').sub(/\A[^:]*: /, '').tr('`', "'") }   # (CRuby 3.3 quotes `so')
+  # (MRBBC_UV_VALUES=4 checks one value layout: three runs side by side take a third of the time)
+  ENV.fetch('MRBBC_UV_VALUES', '8 4 16').split.each do |value|
     exe = build.call(value, "state#{value}", [state, harness])
     path = File.join(dir, "records#{value}")
     args = [path, dir, "space argument", "日本語", ""]
@@ -476,6 +638,7 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
      [own_read, "own_read#{value}", [rom_file, lines_file]],
      [path_mutation, "path_mutation#{value}", [File.join(dir, "mutable#{value}.dat")]],
      [file_lines, "file_lines#{value}", [lines_file]], [children, "children#{value}", []],
+     [processes, "processes#{value}", []], [marshal, "marshal#{value}", []],
      [driver_host, "driver_host#{value}", [FileUtils.mkdir_p(File.join(dir, "driver_host_cwd#{value}"))[0]]],
      [at_exit_order, "at_exit_order#{value}", []]].each do |src, name, args2|
       exe = build.call(value, name, [src], natives: name.start_with?('byte_io') ? %w[getbyte readbyte eof? eof pos tell pos= seek size read each_line getc] : [])
@@ -526,6 +689,10 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     exe = build.call(value, "unhosted_child#{value}", [src], false)
     out, err, result = Open3.capture3(exe)
     check.call('unhosted child was not refused', result.exitstatus == 1 && out == 'nil' && err.include?('MRBBC_HOST_IO=1'))
+    src = fixture.call('unhosted_fork', '$stdout.write(Process.respond_to?(:fork).inspect)' + "\n" + 'fork { exit!(0) }')
+    exe = build.call(value, "unhosted_fork#{value}", [src], false)
+    out, err, result = Open3.capture3(exe)
+    check.call("unhosted fork was not refused: #{[out, err]}", result.exitstatus == 1 && out == 'false' && err.include?('MRBBC_HOST_IO=1'))
   end
 end
 puts "bc2cpp mrbbc libuv runtime: #{checks} checks passed"

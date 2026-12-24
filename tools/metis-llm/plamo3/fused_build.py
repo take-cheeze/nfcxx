@@ -17,8 +17,8 @@ kernel has zero weights: O = 0, so nq's x = h). The host keeps attention: each l
 and gets qkv (dot products times OUT_SCALE and the row scale, before the column scales). nq (`layer_kernels.py`) works in float18 on the DPU, so the residual stream is float18 / fp16
 (simulate with `plamo3_hybrid.py sim --resid card`).
 
-One pool io: [att | out (qkv_0..3 or gmax_0..3) (a pair per group with --host-io) | S1 = q1 sx1 x | D_0..3 |
-head_0..3 | per group: h, O = q2, sx2].
+One pool io: [att | out (qkv_0..3 or gmax_0..3) (a pair per group with --host-io) | D_0..3 | S1 = x q1 sx1 |
+head_0..3 | per group: O, h, q2, sx2]: an nq kernel's inputs lie side by side, one copy (`layer_kernels.nq_source`).
 Every buffer nq reads or writes is row-major at 5120 bytes a row (H = 2560; the row scales padded to that), so a
 core's nq call, its arguments c M / 4 rows further, takes rows c M / 4 ..: o's program declares the full width
 and writes its quarter of the columns at its offset (`metis_gemm.source(n_out=)`).
@@ -61,11 +61,12 @@ def layout(M, H, C, K_att, N_qkv, N_head, GB, groups, host_io=False):
         put(f"out{g}", max(C * Y["qkv_c"], C * Y["gmax_c"]))
     for g in range(1, groups if not host_io else 0):  # one pair for all groups
         Y[f"att{g}"], Y[f"out{g}"] = Y["att0"], Y["out0"]
-    put("S1", 3 * Y["rows"])  # nq's q1 | sx1 | x
-    put("D", C * Y["D_c"])  # nq reads [x | D_0..3]
+    put("D", C * Y["D_c"])  # nq reads [D_0..3 | x]
+    put("S1", 3 * Y["rows"])  # nq's x | q1 | sx1
     put("head", C * Y["head_c"])
     for g in range(groups):
-        put(f"B{g}", 3 * Y["rows"])  # h_g | O_g (later q2) | sx2: nq writes [x | q | sx] here
+        put(f"O{g}", Y["rows"])  # nq reads [O_g | h_g]
+        put(f"B{g}", 3 * Y["rows"])  # h_g | q2 | sx2: nq writes [x | q | sx] here
     assert all(v % 64 == 0 for v in Y.values()), Y
     return Y
 
@@ -85,7 +86,14 @@ def main():
     ap.add_argument("--host-io", action="store_true", help="the host moves att, qkv, gmax and the last h itself "
                     "(card_dma.cpp), one group's while another computes: the graphs have no inputs or outputs, only "
                     "start_g takes h")
+    ap.add_argument("--band", action="store_true", help="kernels that multiply a row by several column blocks at once "
+                    "(`metis_gemm.source_band`): the weight stream, not the arithmetic, bounds them up to 256 rows")
     a = ap.parse_args()
+    # column blocks an IMC load; o's 10 a core make no even number of pairs, and in fives they were slower than singly
+    # (712 against 599 us at 160 rows: two big loads, nothing to overlap the first with)
+    band = {"qkv": 2, "head": 2} if a.band else {}
+    if a.band:
+        a.chunks = a.chunks or 20
     if a.chunks is None:
         a.chunks = 1 if a.rows <= 64 else 4 if a.rows <= 128 else 10
     M, C = a.rows, a.cores
@@ -105,16 +113,17 @@ def main():
         K, N = shapes[m]
         kernels[m] = str(G.build(rng.integers(-127, 128, (K, N // C), dtype=np.int8), M, os.path.join(work, m),
                                  cores=1, split=True, pipe=True, psum=True, n_out=N if m == "o" else None,
-                                 sx_pad=H // 128 if m == "qkv" else 0))
+                                 sx_pad=H // 128 if m == "qkv" else 0, band=band.get(m, 1)))
         print(f"kernel {m}: {time.time() - t:.0f}s", flush=True)
     t = time.time()
     K, N2 = shapes["gu"]
     axm, mconst, sc_off = SW.template(K, N2 // 2 // C, M, os.path.join(work, "mlp"), Nd=shapes["down"][1],
-                                      sx_pad=H // 128, chunks=a.chunks)
+                                      sx_pad=H // 128, chunks=a.chunks, band=a.band)
     kernels["mlp"] = str(axm)
     print(f"kernel mlp: {time.time() - t:.0f}s", flush=True)
-    kernels["nqc"] = str(LK.compile_nq(M, H, os.path.join(work, "nqc"), 1, M // C))
-    kernels["nqs"] = str(LK.compile_nq(M, H, os.path.join(work, "nqs"), C, M // C, x_first=True))
+    nqch = LK.nq_chunks(M // C)
+    kernels["nqc"] = str(LK.compile_nq(M, H, os.path.join(work, "nqc"), 1, M // C, chunks=nqch))
+    kernels["nqs"] = str(LK.compile_nq(M, H, os.path.join(work, "nqs"), C, M // C, chunks=nqch))
     kernels["gmax"] = str(post_kernels.compile_gmax(M, shapes["head"][1] // C, a.gb, os.path.join(work, "gmax")))
     ins = {i["name"].rsplit("_", 1)[0]: i["offset"] for i in axm_graph.kernel_info(kernels["qkv"])["inputs"]}
     assert ins == {"x": 0, "sx": M * 2 * H}, f"qkv inputs at {ins}: not [q | sx] as nq writes them"
@@ -135,7 +144,7 @@ def main():
         return LK.nq_consts(H, s(f"l{i}.down.s") * act[i] / OUT_SCALE, s(f"l{i}.n_post_mlp"), g2).tobytes()
 
     def gemm_pools(name, W):
-        for c, b in enumerate(G.core_blobs(W, C)):
+        for c, b in enumerate(G.core_blobs(W, C, band.get(name.split("_")[-1], 1))):
             consts[f"{name}_c{c}"] = b
 
     NB = H // 64
@@ -151,7 +160,7 @@ def main():
         gemm_pools(f"l{i}_o", ld(f"l{i}.o.q"))
         Wgu, sgu, Wd = ld(f"l{i}.gu.q"), s(f"l{i}.gu.s"), ld(f"l{i}.down.q")
         for c in range(C):
-            consts[f"l{i}_mlp_c{c}"] = SW.core_blob(mconst, sc_off, Wgu, sgu, c, C, Wd, act[i], a.chunks)
+            consts[f"l{i}_mlp_c{c}"] = SW.core_blob(mconst, sc_off, Wgu, sgu, c, C, Wd, act[i], a.chunks, a.band)
         consts[f"l{i}_nq1"], consts[f"l{i}_nq2"] = nq1(i), nq2(i)
         if i + 1 == L:
             gemm_pools("head", ld("head.q"))
@@ -164,25 +173,25 @@ def main():
         B, ATT, OUT = Y[f"B{g}"], Y[f"att{g}"], Y[f"out{g}"]
         qkv_out = ("qkv", io, OUT, C * Y["qkv_c"], (C, M, shapes["qkv"][1] // C // 64, 64), "float16")
         gmax_out = ("gmax", io, OUT, C * Y["gmax_c"], (C, M, G_, 64), "float16")
-        q2 = (io, B + Y["rows"])
-        o = lambda c, w: ("o", {"ddr_input": (io, ATT), "ddr_output": (io, B + Y["rows"] + c * Y["O_c"]),  # noqa: E731
+        q1, q2 = (io, Y["S1"] + Y["rows"]), (io, B + Y["rows"])
+        o = lambda c, w: ("o", {"ddr_input": (io, ATT), "ddr_output": (io, Y[f"O{g}"] + c * Y["O_c"]),  # noqa: E731
                                 "ddr_constant": w})
-        nqc = lambda c, k: ("nqc", {"ddr_input": (io, B + c * RS), "ddr_output": (io, Y["S1"] + c * RS),  # noqa: E731
+        nqc = lambda c, k: ("nqc", {"ddr_input": (io, Y[f"O{g}"] + c * RS), "ddr_output": (io, Y["S1"] + c * RS),  # noqa: E731
                                     "ddr_constant": k})
         qkv = lambda c, src, i: ("qkv", {"ddr_input": src, "ddr_output": (io, OUT + c * Y["qkv_c"]),  # noqa: E731
                                          "ddr_constant": f"l{i}_qkv_c{c}"})
         graphs[f"start_g{g}"] = {
             "inputs": [("h", io, B, Y["rows"], (M, NB, 64), "float16")],
             "outputs": [] if a.host_io else [qkv_out],
-            "calls": [[o(c, "zero_o"), nqc(c, "start_nq"), qkv(c, (io, Y["S1"]), 0)] for c in range(C)]}
+            "calls": [[o(c, "zero_o"), nqc(c, "start_nq"), qkv(c, q1, 0)] for c in range(C)]}
         for i in range(L):
             last = i + 1 == L
             calls = []
             for c in range(C):
                 chain = [o(c, f"l{i}_o_c{c}"), nqc(c, f"l{i}_nq1"),
-                         ("mlp", {"ddr_input": (io, Y["S1"]), "ddr_output": (io, Y["D"] + c * Y["D_c"]),
+                         ("mlp", {"ddr_input": q1, "ddr_output": (io, Y["D"] + c * Y["D_c"]),
                                   "ddr_constant": f"l{i}_mlp_c{c}"}),
-                         ("nqs", {"ddr_input": (io, Y["S1"] + 2 * Y["rows"] + c * RS),
+                         ("nqs", {"ddr_input": (io, Y["D"] + c * RS),
                                   "ddr_output": (io, B + c * RS), "ddr_constant": f"l{i}_nq2"})]
                 if last:
                     ho = (io, Y["head"] + c * Y["head_c"])
@@ -202,7 +211,7 @@ def main():
     t = time.time()
     axm_graph.merge_chain(a.out, kernels, graphs, consts, barrier=("nqc", "mlp", "nqs", "qkv", "head"))
     meta = {"rows": M, "cores": C, "fused": True, "groups": a.groups, "layers": L, "o_scale": O_SCALE,
-            "head_gmax": a.gb, "act": act, "chunks": a.chunks, "split": True, "interleave": True, "psum": True,
+            "head_gmax": a.gb, "act": act, "chunks": a.chunks, "band": a.band, "split": True, "interleave": True, "psum": True,
             "shapes": {m: list(v) for m, v in shapes.items()}}
     if a.host_io:
         meta["host_io"] = Y

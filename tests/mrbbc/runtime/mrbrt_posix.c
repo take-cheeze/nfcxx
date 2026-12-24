@@ -690,6 +690,7 @@ int mrbbc_uv_syscall(const long *args, int n, long *result) {
 #ifdef __EMSCRIPTEN__
 int mrbbc_uv_pipe(int fds[2]) { (void)fds; return -ENOSYS; }
 int mrbbc_uv_fork(void) { return -ENOSYS; }
+int mrbbc_uv_can_fork(void) { return 0; }
 #else
 int mrbbc_uv_pipe(int fds[2]) {
   if (pipe(fds) != 0) return FAIL();
@@ -704,6 +705,7 @@ int mrbbc_uv_fork(void) {
   pid_t pid = fork();
   return pid < 0 ? FAIL() : (int)pid;
 }
+int mrbbc_uv_can_fork(void) { return 1; }
 #endif
 
 /* (no sockets on a host without libuv: Emscripten's) */

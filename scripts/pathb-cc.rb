@@ -807,7 +807,13 @@ if proof_gate == 1 || proof_on == 1
   exit 0 if proof_gate == 1
 end
 
-# -funsigned-char: the IR's plain char is renamed unsigned_char, outside the quoted names and strings
+# -funsigned-char: the IR's plain char is renamed unsigned_char, outside the quoted names and strings. arm64 Linux: plain char is
+# unsigned by the ABI (the front end folds constants that way already), unless -fsigned-char. An IR file that is given says what
+# it means: a merged module (--lto-ir) has units of both kinds.
+if qbe_target == "arm64" && RUBY_PLATFORM.match?(/\A(?:aarch64|arm64).*linux/) && i386 == 0 && !LTO[:ir] && ENV["PATHB_IR"].to_s.empty? &&
+   !(opts.include?("-fsigned-char") || opts.include?("-fno-unsigned-char"))
+  uchar = 1
+end
 if uchar == 1
   text = File.read(ir)
   text = text.gsub(/"(?:[^"\\]|\\.)*"|(?<![\w:.$&%@])char(?!\w)/) { |m| m == "char" ? "unsigned_char" : m }
@@ -1142,7 +1148,8 @@ elsif own_assembler?(cc32.empty? ? qbe_target : "i386", asopt, s_path, out, File
   # done
 else
   asw = asopt.map { |x| "-Wa,#{x}" }
-  run!("cc", *cc32, "-c", *asw, "-o", out, s_path)
+  arch = { "amd64_apple" => %w[-arch x86_64], "arm64_apple" => %w[-arch arm64] }[qbe_target] || []   # (the other Mac's code too)
+  run!("cc", *cc32, *arch, "-c", *asw, "-o", out, s_path)
 end
 
 # the vector helpers join the object (a relocatable link)
