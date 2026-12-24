@@ -163,9 +163,19 @@ each pixel and channel. That is exact for a maximum; an average is rounded once 
 
 The output's zero point is a part of the bias. The bias has 16 bits and a shift, the scale 16 bits and a shift, and the shifts are for a whole
 layer; the script prints what that can change of an output, for each layer. onnxruntime also scales in float32 and rounds halves to even, not
-away from zero. `tests/veryl/nvdla/onnx.sh` (2 s) computes 28 networks (LeNet, one like MobileNet, one like ResNet and others, each in four ways of
-quantizing) on the host in the module's integers: no output is more than 2 steps from onnxruntime's, or 3 behind averages of 4 pixels, which are
-often halves.
+away from zero. `tests/veryl/nvdla/onnx.sh` (2 s) computes 35 networks (LeNet, one like MobileNet, one like ResNet and others, each in four ways of
+onnxruntime's quantizer and with onnxsim's) on the host in the module's integers: no output is more than 2 steps from onnxruntime's, or 3 behind averages of 4 pixels, which are
+often halves, and from onnxsim. That quantizes a tensor in front of a Relu as well, where onnxruntime rounds once more and the module does not:
+on two of these networks the module's outputs are nearer to the float32 network's than onnxruntime's.
+
+`tests/veryl/nvdla/quantize.py` quantizes a float32 network with [onnxsim](https://github.com/onnxsim/onnxsim) in the form the script takes.
+
+A layer has one shift for all its multipliers and one for its biases, which is little where the kernels' scales are far apart, as in depthwise
+layers. So the script computes the output's zero point in the bias with the rounded multiplier, which then cancels exactly, and gives the few
+kernels whose biases would need a larger shift smaller weights and a larger multiplier. In MobileNetV2 the most that rounding can change of an
+output went from 11 steps to 0.6.
+
+The outputs of the layers share one piece of memory, `NET_BYTES`, in which a place is free again after the last layer that reads it.
 
 The network above goes this way too, and its files are byte for byte what a script of its own made before. `ONNX=FILE` with `CNN=DIR` runs
 another network of digits. The [model zoo](https://github.com/onnx/models)'s `mnist-12-int8.onnx` (5x5 convolutions of 8 and 16 kernels, two
@@ -184,19 +194,36 @@ computed. Over the 10000 test images 97.3 % of the outputs are onnxruntime's and
 ### ResNet-8
 
 MLPerf Tiny's network for image classification, with its published weights (`tests/veryl/nvdla/resnet8.py` makes the ONNX file, quantized to
-int8 by onnxruntime): 14 layers, three of them sums, 12.6 million products, 110 KB of weights, so each layer's are copied when it starts. On the
-board an image of CIFAR-10 takes 547,818 cycles, 11.4 ms at 48 MHz, with 4 kernels at a time; the SoC's CPU alone takes 366 million, 668 times as
+int8 by onnxsim): 14 layers, three of them sums, 12.6 million products, 110 KB of weights, so each layer's are copied when it starts. On the
+board an image of CIFAR-10 takes 548,393 cycles, 11.4 ms at 48 MHz, with 4 kernels at a time; the SoC's CPU alone takes 368 million, 671 times as
 many. 200 images 20 times gave what the host computed. In simulation 1 and 2 kernels take 1,804,000 and 965,000 cycles.
 
 | 10000 test images | Right |
 | --- | --- |
 | float32, onnxruntime | 87.19 % |
-| int8, onnxruntime | 86.85 % |
-| int8, the module's integers on the host | 87.01 % |
+| int8, onnxruntime | 87.21 % |
+| int8, the module's integers on the host | 87.16 % |
 
-The outputs are up to 10 steps from onnxruntime's, 1.9 in the root mean square, without a bias. That is rounding which grows through the layers:
-with onnxruntime's own tensor as its input no layer is off by more than 1, and at least 99.4 % of its outputs are the same. So `run.sh` takes
-`OFF=10` here, and the accuracy says more.
+The outputs are up to 5 steps from onnxruntime's. That is rounding which grows through the layers: with onnxruntime's own tensor as its input no
+layer was off by more than 1 (looked at with another quantization of this network and of MobileNetV2). So `run.sh` takes `OFF=10` here, and the
+accuracy says more.
+
+### MobileNetV2
+
+The model zoo's `mobilenetv2-12.onnx` for ImageNet, 224x224, quantized by onnxsim (`tests/veryl/nvdla/mobilenet.py`): 64 layers, 301 million
+products, 4.4 MB of weights, 1.7 MB for the layers' outputs. An image takes 22,026,177 cycles on the board, 0.46 s, of which the module computes
+in 14.4 million; the rest is copying and starting its 2753 runs. 10 images 20 times gave what the host computed. It needs 2 or 4 kernels at a
+time: with 1, the weights' memory is too small for 8 kernels of 1280 channels.
+
+The test images are 2825 of Imagenette's, ten easy classes of ImageNet, so this is no accuracy on ImageNet:
+
+| Of 2825 images | Right |
+| --- | --- |
+| int8, onnxruntime | 78.76 % |
+| int8, the module's integers on the host | 78.65 % |
+
+onnxsim's calibration by the mean square error did best on 1000 other images: 776 right, 778 in float32, 765 with the zoo's own int8 file. Its
+ranges by minimum and maximum gave 749. Its equalization of weights across layers leaves depthwise layers and Relu6 out, so it does nothing here.
 
 ## Not covered
 
