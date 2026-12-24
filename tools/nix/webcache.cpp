@@ -173,10 +173,12 @@ WebCache webCache(const Str &uri, StrMap *rest) {
 static Str curlSaid(const WebCache &c, const RunResult &r) {
   return trim(r.err) + (c.s3 && r.status == 47 ? ": it sends us to another place. Is 'region' right?" : "");
 }
+// S3 signs the encoded form of a name, whatever is sent
+static Str urlOf(const WebCache &c, const Str &name) { return c.base + "/" + (c.s3 ? percentEncode(name, "/") : name); }
 std::optional<Str> webGet(const WebCache &c, const Str &name) {
   TmpDir t;
   RunOpts o;
-  o.input = c.config + curlLine("url", c.base + "/" + name);
+  o.input = c.config + curlLine("url", urlOf(c, name));
   auto r = hostTry(curlFor(c, {"--retry", "3", "--output", hostPath(t.path + "/f"), "--max-filesize", "10485760", "--write-out", "%{http_code}"}), o);
   Str body = exists(t.path + "/f") ? readFile(t.path + "/f") : "";
   if (webCode(r, "404")) return {};
@@ -201,7 +203,7 @@ StrSet webHas(const WebCache &c, const Strs &names) {
   TmpDir t;
   RunOpts o;
   o.input = c.config;
-  for (auto &n : names) o.input += curlLine("url", c.base + "/" + n) + curlLine("output", hostPath(t.path + "/f"));
+  for (auto &n : names) o.input += curlLine("url", urlOf(c, n)) + curlLine("output", hostPath(t.path + "/f"));
   auto r = hostTry(curlFor(c, {"--head", "--parallel", "--parallel-max", "32", "--retry", "3", "--write-out",
                                "%{http_code} %{exitcode} %{url}\\n"}), o);
   size_t answers = 0;
@@ -219,7 +221,7 @@ StrSet webHas(const WebCache &c, const Strs &names) {
 void webPut(const WebCache &c, const Str &name, const Str &file, const Str &type) {
   TmpDir t;
   RunOpts o;
-  o.input = c.config + curlLine("url", c.base + "/" + name) + curlLine("upload-file", hostPath(file)) + curlLine("header", "Content-Type: " + type);
+  o.input = c.config + curlLine("url", urlOf(c, name)) + curlLine("upload-file", hostPath(file)) + curlLine("header", "Content-Type: " + type);
   if (c.s3) o.input += curlLine("header", "x-amz-content-sha256: " + hashFile("sha256", file).hex());   // the signature is for these contents
   auto r = hostTry(curlFor(c, {"--retry", "3", "--output", hostPath(t.path + "/f"), "--write-out", "%{http_code}"}), o);
   Str body = exists(t.path + "/f") ? readFile(t.path + "/f") : "";

@@ -63,7 +63,7 @@ static const Attr *need(Attrs *at, const char *n, Pos p) {
   throw EvalError("attribute '" + Str(n) + "' missing", p);
 }
 
-void realiseCtx(const CtxSet &ctx) {
+Str realiseCtx(const CtxSet &ctx, Str s) {
   StrSet want;
   for (auto &e : ctx) {
     Str d, out;
@@ -74,9 +74,16 @@ void realiseCtx(const CtxSet &ctx) {
   }
   bool any = false;
   for (auto &w : want) any |= w.find('!') != Str::npos;
-  if (want.empty()) return;
+  if (want.empty()) return s;
   if (any && !conf.allowIfd) throw EvalError("cannot build '" + *want.begin() + "' during evaluation because the option 'allow-import-from-derivation' is disabled");
   buildPaths(want);
+  for (auto &w : want)
+    if (size_t e = w.rfind('!'); e != Str::npos && s.find('/') != Str::npos) {
+      Str d = w.substr(0, e), o = w.substr(e + 1);
+      if (d.find('!') != Str::npos || store.readDrv(d).outputs.at(o).path.empty())
+        s = replaceAll(s, upstreamPlaceholder(d, o), store.builtPath(d, o));
+    }
+  return s;
 }
 
 // --- versions ---
@@ -152,7 +159,13 @@ static void derivationStrict(ARGS) {
     Json js = Json::object();
     std::optional<Str> outHash;
     Str outAlgo, outMode;
+    bool contentAddressed = false, impure = false;
     StrSet outputs{"out"};
+    auto setMode = [&](const Str &m) {
+      if (m == "text") needFeature("dynamic-derivations", "text-hashed derivation '" + name + "', outputHashMode = \"text\"");
+      else if (m != "" && m != "flat" && m != "recursive" && m != "nar") throw EvalError("outputHashMode '" + m + "' is not supported");
+      outMode = m;
+    };
     auto setOutputs = [&](const Strs &l) {
       outputs.clear();
       for (auto &x : l) {
@@ -169,9 +182,12 @@ static void derivationStrict(ARGS) {
           force(*i->v, i->pos);
           if (i->v->tag() == tNull) continue;
         }
-        if (k == "__contentAddressed" && forceBool(*i->v, i->pos)) throw EvalError("content-addressed derivations are not supported");
-        if (k == "__impure" && forceBool(*i->v, i->pos)) throw EvalError("impure derivations are not supported");
-        if (k == "args") {
+        if (k == "__contentAddressed" || k == "__impure") {   // neither is in the environment, whatever it says
+          if (!forceBool(*i->v, i->pos)) continue;
+          needFeature(k == "__impure" ? "impure-derivations" : "ca-derivations");
+          (k == "__impure" ? impure : contentAddressed) = true;
+        }
+        else if (k == "args") {
           forceList(*i->v, i->pos);
           for (size_t n = 0; n < i->v->size(); n++) d.args.push_back(coerceStr(*i->v->l[n], ctx, i->pos, true));
         } else if (structured) {
@@ -181,7 +197,7 @@ static void derivationStrict(ARGS) {
           else if (k == "system") d.system = forceStrNoCtx(*i->v, i->pos);
           else if (k == "outputHash") outHash = forceStrNoCtx(*i->v, i->pos);
           else if (k == "outputHashAlgo") outAlgo = forceStrNoCtx(*i->v, i->pos);
-          else if (k == "outputHashMode") outMode = forceStrNoCtx(*i->v, i->pos);
+          else if (k == "outputHashMode") setMode(forceStrNoCtx(*i->v, i->pos));
           else if (k == "outputs") {
             forceList(*i->v, i->pos);
             Strs l;
@@ -194,13 +210,15 @@ static void derivationStrict(ARGS) {
           else if (k == "system") d.system = s;
           else if (k == "outputHash") outHash = s;
           else if (k == "outputHashAlgo") outAlgo = s;
-          else if (k == "outputHashMode") outMode = s;
+          else if (k == "outputHashMode") setMode(s);
           else if (k == "outputs") setOutputs(words(s));
           d.env[k] = s;
         }
       } catch (EvalError &x) {
         x.trace.push_back("while evaluating attribute '" + k + "' of derivation '" + name + "'");
         throw;
+      } catch (Error &x) {
+        throw EvalError(Str(x.what()) + "\n       … while evaluating attribute '" + k + "' of derivation '" + name + "'", i->pos);
       }
     }
     if (structured) d.env["__json"] = js.dump();
@@ -219,17 +237,25 @@ static void derivationStrict(ARGS) {
     }
     if (d.builder.empty()) throw EvalError("required attribute 'builder' missing", p);
     if (d.system.empty()) throw EvalError("required attribute 'system' missing", p);
-    if (endsWith(name, ".drv")) throw EvalError("derivation names are allowed to end in '.drv' only if they produce a single derivation file", p);
+    if (endsWith(name, ".drv") && !(outMode == "text" && outputs == StrSet{"out"}))
+      throw EvalError("derivation names are allowed to end in '.drv' only if they produce a single derivation file", p);
     checkName(name);
     if (outHash) {
       if (outputs != StrSet{"out"}) throw EvalError("multiple outputs are not supported in fixed-output derivations", p);
-      if (outMode != "" && outMode != "flat" && outMode != "recursive" && outMode != "nar")
-        throw EvalError("outputHashMode '" + outMode + "' is not supported", p);
       bool rec = outMode == "recursive" || outMode == "nar";
       Hash h = parseHashAllowEmpty(*outHash, outAlgo);
-      DrvOutput x{makeFixedPath(rec, h, name), (rec ? "r:" : "") + h.algo, h.hex()};
+      DrvOutput x{makeCaPath(rec ? "nar" : outMode == "text" ? "text" : "flat", h, name, {}, false),
+                  (rec ? "r:" : outMode == "text" ? "text:" : "") + h.algo, h.hex()};
       d.env["out"] = x.path;
       d.outputs["out"] = x;
+    } else if (contentAddressed || impure) {
+      if (contentAddressed && impure) throw EvalError("derivation cannot be both content-addressed and impure", p);
+      const Str algo = outAlgo.empty() ? "sha256" : outAlgo;
+      hashSize(algo);   // throws when there is no such one
+      for (auto &x : outputs) {
+        d.outputs[x] = {"", (outMode == "flat" ? "" : outMode == "text" ? "text:" : "r:") + algo, impure ? "impure" : ""};
+        d.env[x] = placeholder(x);
+      }
     } else {
       for (auto &x : outputs) d.outputs[x] = {};
       store.fillOutputs(d);
@@ -237,7 +263,7 @@ static void derivationStrict(ARGS) {
     Str drv = store.addDerivation(d);
     AttrsBuilder b;
     b.add("drvPath").mkStr(drv, CtxSet{"=" + drv});
-    for (auto &[k, x] : d.outputs) b.add(k).mkStr(x.path, CtxSet{"!" + k + "!" + drv});
+    for (auto &[k, x] : d.outputs) b.add(k).mkStr(x.path.empty() ? upstreamPlaceholder(drv, k) : x.path, CtxSet{"!" + k + "!" + drv});
     b.into(o);
   } catch (EvalError &x) {
     x.trace.push_back("while evaluating derivation '" + name + "' at " + posStr(na->pos));
@@ -954,7 +980,34 @@ void makeBuiltins() {
     else if (f == "sri") o.mkStr(r.sri());
     else throw EvalError("unknown hash format '" + f + "', expect 'base16', 'base32', 'base64', or 'sri'", p);
   });
-  def("placeholder", 1, [](ARGS) { o.mkStr("/" + hashString("sha256", "nix-output:" + forceStrNoCtx(*a[0], p)).base32()); });
+  def("placeholder", 1, [](ARGS) { o.mkStr(placeholder(forceStrNoCtx(*a[0], p))); });
+  if (conf.features.count("dynamic-derivations"))
+    def("outputOf", 2, [](ARGS) {   // an output of the derivation that a string names, which may itself be an output
+      CtxSet c;
+      Str s = Str(forceStr(*a[0], c, p)), out = forceStrNoCtx(*a[1], p), ref, o1;
+      if (c.size() != 1) throw EvalError("string '" + s + "' has " +
+          (c.empty() ? "no context" : std::to_string(c.size()) + " entries in its context") +
+          ", but builtins.outputOf needs one: the derivation", p);
+      char k;
+      parseDrvCtx(*c.begin(), ref, o1, k);
+      if (k == 'd') throw EvalError("string '" + s + "' has a context which refers to a complete source and binary closure."
+          " This is not supported at this time", p);
+      Str is = ref;
+      bool known = false;
+      if (k == 'b') {
+        known = ref.find('!') == Str::npos && !store.readDrv(ref).outputs.at(o1).path.empty();
+        is = known ? store.readDrv(ref).outputs.at(o1).path : upstreamPlaceholder(ref, o1), ref += "!" + o1;
+      }
+      if (is != s) throw EvalError("string '" + s + "' is not what its context stands for: '" + is + "'", p);
+      if (k == 'p' && !endsWith(ref, ".drv")) throw EvalError("path '" + ref + "' is not a derivation", p);
+      Str path;
+      if (k == 'p') {
+        auto &outs = store.readDrv(ref).outputs;
+        if (!outs.count(out)) throw EvalError("derivation '" + ref + "' does not have output '" + out + "'", p);
+        path = outs.at(out).path;
+      }
+      o.mkStr(path.empty() ? upstreamPlaceholder(ref, out) : path, CtxSet{outputCtx(ref, out)});
+    });
   def("toJSON", 1, [](ARGS) {
     CtxSet c;
     Str s = toJson(*a[0], c, p).dump();
@@ -1022,6 +1075,8 @@ void makeBuiltins() {
       Str d, out;
       char k;
       parseDrvCtx(e, d, out, k);
+      if (d.find('!') != Str::npos) throw EvalError("cannot say in an attribute set that a string depends on an output of the derivation '" +
+          replaceAll(d, "!", "^") + "', which is not built yet", p);
       auto &i = m[d];
       if (k == 'p') i.path = true;
       else if (k == 'd') i.all = true;

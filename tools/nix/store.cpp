@@ -253,14 +253,20 @@ Str toStorePath(const Str &p) {
 }
 Str storeName(const Str &p) { return p.substr(11 + 33); }
 
+Str hashPart(const Str &p) { return p.substr(11, 32); }
+
+static Str folded(const Hash &x) {   // 20 bytes
+  Str c(20, '\0');
+  for (size_t i = 0; i < x.bytes.size(); i++) c[i % 20] = (char)(c[i % 20] ^ x.bytes[i]);
+  return c;
+}
 Str makeStorePath(const Str &type, const Hash &h, const Str &name) {
   checkName(name);
   Hash x = hashString("sha256", type + ":" + h.algo + ":" + h.hex() + ":" + storeDir + ":" + name);
-  Str c(20, '\0');
-  for (size_t i = 0; i < 32; i++) c[i % 20] = (char)(c[i % 20] ^ x.bytes[i]);
-  return storeDir + "/" + toBase32(c) + "-" + name;
+  return storeDir + "/" + toBase32(folded(x)) + "-" + name;
 }
-Str makeOutputPath(const Str &id, const Hash &h, const Str &name) { return makeStorePath("output:" + id, h, id == "out" ? name : name + "-" + id); }
+Str outputName(const Str &name, const Str &out) { return out == "out" ? name : name + "-" + out; }
+Str makeOutputPath(const Str &id, const Hash &h, const Str &name) { return makeStorePath("output:" + id, h, outputName(name, id)); }
 static Str withRefs(Str type, const StrSet &refs, bool self) {
   for (auto &r : refs) type += ":" + r;
   return self ? type + ":self" : type;
@@ -271,20 +277,114 @@ Str makeFixedPath(bool rec, const Hash &h, const Str &name, const StrSet &refs, 
 }
 Str makeTextPath(const Str &name, const Hash &h, const StrSet &refs) { return makeStorePath(withRefs("text", refs, false), h, name); }
 
+Str makeCaPath(const Str &method, const Hash &h, const Str &name, const StrSet &refs, bool self) {
+  if (method == "text") {
+    if (self) throw Error("'" + name + "' is content-addressed as a text, so it may not refer to itself");
+    if (h.algo != "sha256") throw Error("'" + name + "' is content-addressed as a text, so its hash must be SHA-256, not '" + h.algo + "'");
+    return makeTextPath(name, h, refs);
+  }
+  bool rec = method == "nar";
+  if ((!refs.empty() || self) && !(rec && h.algo == "sha256"))
+    throw Error("the output '" + name + "' is not allowed to refer to other store paths or itself, because its hash is not that of a NAR by SHA-256"
+        " (outputHashMode = \"recursive\" and outputHashAlgo = \"sha256\")");
+  return makeFixedPath(rec, h, name, refs, self);
+}
+Str caText(const Str &method, const Hash &h) {
+  return (method == "text" ? "text:" : method == "nar" ? "fixed:r:" : "fixed:") + h.algo + ":" + h.base32();
+}
+
+Str placeholder(const Str &out) { return "/" + hashString("sha256", "nix-output:" + out).base32(); }
+static Hash upstreamHash(const Str &ref, const Str &out) {
+  if (size_t e = ref.rfind('!'); e != Str::npos) {
+    needFeature("dynamic-derivations");
+    return hashString("sha256", "nix-computed-output:" + toBase32(folded(upstreamHash(ref.substr(0, e), ref.substr(e + 1)))) + ":" + out);
+  }
+  needFeature("ca-derivations");
+  Str n = storeName(ref);
+  return hashString("sha256", "nix-upstream-output:" + hashPart(ref) + ":" + outputName(n.substr(0, n.size() - 4), out));
+}
+Str upstreamPlaceholder(const Str &ref, const Str &out) { return "/" + upstreamHash(ref, out).base32(); }
+
+// --- hash parts in files ---
+void HashRewriter::flush(size_t keep) {
+  for (auto &[a, b] : map)
+    for (size_t p = 0; (p = buf.find(a, p)) != Str::npos; p += a.size()) buf.replace(p, a.size(), b);
+  if (buf.size() <= keep) return;
+  size_t n = buf.size() - keep;
+  out(buf.data(), n);
+  buf.erase(0, n);
+}
+void HashRewriter::add(const char *p, size_t n) {
+  buf.append(p, n);
+  if (buf.size() > 65536) flush(31);   // the start of another may be in the last 31
+}
+void HashRewriter::finish() { flush(0); }
+
+static void readAll(const Str &f, const Sink &k) {
+  int fd = open(f.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) sysErr("opening file '" + f + "'");
+  char b[65536];
+  ssize_t n;
+  while ((n = read(fd, b, sizeof b)) > 0 || (n < 0 && errno == EINTR))
+    if (n > 0) k(b, (size_t)n);
+  close(fd);
+  if (n < 0) sysErr("reading file '" + f + "'");
+}
+Hash hashModulo(const Str &method, const Str &algo, const Str &f, const Str &self, const StrMap &rewrite) {
+  Hasher h(algo);
+  HashRewriter r{rewrite, [&](const char *p, size_t n) { h.update(p, n); }, {}};
+  if (!self.empty()) r.map[self] = Str(self.size(), '\0');
+  Sink k = [&](const char *p, size_t n) { r.add(p, n); };
+  if (method == "nar") narDump(f, k);
+  else readAll(f, k);
+  r.finish();
+  return h.finish();
+}
+static Str rewritten(Str s, const StrMap &m) {
+  for (auto &[a, b] : m) s = replaceAll(s, a, b);
+  return s;
+}
+void rewriteTree(const Str &from, const Str &to, const StrMap &m) {
+  struct stat st;
+  if (lstat(from.c_str(), &st) < 0) sysErr("getting status of '" + from + "'");
+  if (S_ISLNK(st.st_mode)) {
+    if (symlink(rewritten(readLink(from), m).c_str(), to.c_str()) < 0) sysErr("creating symlink '" + to + "'");
+  } else if (S_ISDIR(st.st_mode)) {
+    if (mkdir(to.c_str(), 0777) < 0) sysErr("creating directory '" + to + "'");
+    for (auto &n : listDir(from)) rewriteTree(from + "/" + n, to + "/" + rewritten(n, m), m);
+  } else {
+    int fd = open(to.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, st.st_mode & S_IXUSR ? 0777 : 0666);
+    if (fd < 0) sysErr("creating file '" + to + "'");
+    HashRewriter r{m, [&](const char *p, size_t n) {
+      while (n) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0 && errno != EINTR) sysErr("writing file '" + to + "'");
+        if (w > 0) p += w, n -= (size_t)w;
+      }
+    }, {}};
+    readAll(from, [&](const char *p, size_t n) { r.add(p, n); });
+    r.finish();
+    close(fd);
+  }
+}
+
 Str PathInfo::fingerprint() const {
   return "1;" + path + ";sha256:" + hash.base32() + ";" + std::to_string(narSize) + ";" + joinStr(",", Strs(refs.begin(), refs.end()));
 }
 
+// the method and the hash of a "ca"
+static std::pair<Str, Hash> parseCa(const Str &c) {
+  Str m = startsWith(c, "text:") ? "text" : startsWith(c, "fixed:r:") ? "nar" : startsWith(c, "fixed:") ? "flat" : "";
+  if (m.empty()) throw Error("unknown content address '" + c + "'");
+  return {m, parseHash(c.substr(m == "text" ? 5 : m == "nar" ? 8 : 6))};
+}
 bool PathInfo::contentAddressed() const {
-  if (ca.empty() || refs.count(path)) return false;
+  if (ca.empty()) return false;
   try {
-    Str c = ca;
-    bool text = startsWith(c, "text:"), rec = startsWith(c, "fixed:r:");
-    if (!text && !startsWith(c, "fixed:")) return false;
-    Hash h = parseHash(c.substr(text ? 5 : rec ? 8 : 6));
-    if (text) return h.algo == "sha256" && makeTextPath(storeName(path), h, refs) == path;
-    if (!refs.empty() && !(rec && h.algo == "sha256")) return false;
-    return makeFixedPath(rec, h, storeName(path), refs) == path;
+    auto [m, h] = parseCa(ca);
+    StrSet others = refs;
+    bool self = others.erase(path);
+    return makeCaPath(m, h, storeName(path), others, self) == path;
   } catch (Error &) {
     return false;
   }
@@ -292,15 +392,11 @@ bool PathInfo::contentAddressed() const {
 // a content-addressed path is trusted without a signature, so its contents must be those that its address names
 void checkContents(const PathInfo &i, const Str &file) {
   if (!i.contentAddressed()) return;
-  bool rec = startsWith(i.ca, "fixed:r:");
-  Hash want = parseHash(i.ca.substr(rec ? 8 : startsWith(i.ca, "text:") ? 5 : 6));
-  Hasher h(want.algo);
-  if (rec) narDump(file, [&](const char *p, size_t n) { h.update(p, n); });
-  if (!((rec ? h.finish() : hashFile(want.algo, file)) == want)) throw Error("content address mismatch importing path '" + i.path + "'");
+  auto [m, want] = parseCa(i.ca);
+  if (!(hashModulo(m, want.algo, file, i.refs.count(i.path) ? hashPart(i.path) : "") == want))
+    throw Error("content address mismatch importing path '" + i.path + "'");
 }
-size_t PathInfo::trustedSigs() const {
-  if (contentAddressed()) return SIZE_MAX;
-  Str fp = fingerprint();
+static size_t countSigs(const Strs &sigs, const Str &fp) {
   StrSet by;
   for (auto &s : sigs) {
     size_t c = s.find(':');
@@ -313,6 +409,30 @@ size_t PathInfo::trustedSigs() const {
   }
   return by.size();
 }
+size_t PathInfo::trustedSigs(bool byCa) const { return byCa && contentAddressed() ? SIZE_MAX : countSigs(sigs, fingerprint()); }
+
+// --- realisations ---
+Json Realisation::json() const {
+  Json j = Json::object(), s = Json::array();
+  for (auto &x : sigs) s.push(Json(x));
+  j["dependentRealisations"] = Json::object(), j["id"] = id + "!" + out, j["outPath"] = baseName(path), j["signatures"] = s;
+  return j;
+}
+Realisation Realisation::parse(const Json &j) {
+  const Str &i = j.str("id");
+  size_t e = i.find('!');
+  Realisation r{i.substr(0, e), e == Str::npos ? "" : i.substr(e + 1), storeDir + "/" + j.str("outPath"), {}};
+  if (r.out.empty() || !startsWith(r.id, "sha256:") || !isStorePath(r.path)) throw Error("bad realisation '" + i + "'");
+  if (auto *s = j.get("signatures"))
+    for (auto &x : s->a) r.sigs.push_back(x.s);
+  return r;
+}
+Str Realisation::fingerprint() const {
+  Json j = json();
+  j.o.erase("signatures");
+  return j.dump();
+}
+bool Realisation::trusted() const { return countSigs(sigs, fingerprint()) > 0; }
 
 // --- derivations ---
 static void aterm(Str &o, const Str &s) {
@@ -337,8 +457,44 @@ template <class C> static void atermList(Str &o, const C &c) {
   }
   o += ']';
 }
+bool Derivation::dynamic() const {
+  for (auto &[k, v] : inputDrvs)
+    if (k.find('!') != Str::npos) return true;
+  return false;
+}
+bool Derivation::needsResolve() const {
+  if (deferred() || dynamic()) return true;
+  return !inputDrvs.empty() && (floating() || (fixed() && (conf.features.count("ca-derivations") || conf.features.count("impure-derivations"))));
+}
+std::vector<std::pair<Str, bool>> inputNodes(const std::map<Str, StrSet> &in, const Str &above) {
+  std::vector<std::pair<Str, bool>> r;
+  for (auto it = above.empty() ? in.begin() : in.lower_bound(above + "!"); it != in.end(); ++it) {
+    const Str &k = it->first;
+    if (!above.empty() && !startsWith(k, above + "!")) break;
+    size_t e = k.find('!', above.empty() ? 0 : above.size() + 1);
+    Str n = k.substr(0, e);
+    if (r.empty() || r.back().first != n) r.push_back({n, false});
+    r.back().second |= e != Str::npos;
+  }
+  return r;
+}
+// the outputs of NODE and, if CHILDREN, what is wanted of the derivations that these are
+static void atermNode(Str &o, const std::map<Str, StrSet> &in, const Str &node, bool children) {
+  auto it = in.find(node);
+  const StrSet &outs = it == in.end() ? StrSet() : it->second;
+  if (!children) return atermList(o, outs);
+  o += '(', atermList(o, outs), o += ",[";
+  bool first = true;
+  for (auto &[n, more] : inputNodes(in, node)) {
+    if (!first) o += ',';
+    first = false;
+    o += '(', aterm(o, n.substr(node.size() + 1)), o += ',', atermNode(o, in, n, more), o += ')';
+  }
+  o += "])";
+}
 Str Derivation::unparse(bool mask, const std::map<Str, StrSet> *in) const {
-  Str o = "Derive([";
+  const auto &inputs = in ? *in : inputDrvs;
+  Str o = dynamic() ? "DrvWithVersion(\"xp-dyn-drv\",[" : "Derive([";
   bool first = true;
   for (auto &[k, v] : outputs) {
     if (!first) o += ',';
@@ -349,11 +505,11 @@ Str Derivation::unparse(bool mask, const std::map<Str, StrSet> *in) const {
   }
   o += "],[";
   first = true;
-  for (auto &[k, v] : in ? *in : inputDrvs) {
+  for (auto &[k, more] : inputNodes(inputs, "")) {
     if (!first) o += ',';
     first = false;
     o += '(';
-    aterm(o, k), o += ',', atermList(o, v);
+    aterm(o, k), o += ',', atermNode(o, inputs, k, more);
     o += ')';
   }
   o += "],";
@@ -409,7 +565,22 @@ Derivation Derivation::parse(const Str &t, const Str &name) {
   Derivation d;
   d.name = name;
   DrvParser p{t};
-  p.lit("Derive(");
+  if (startsWith(t, "DrvWithVersion(")) {
+    p.lit("DrvWithVersion(");
+    if (Str v = p.str(); v != "xp-dyn-drv") throw Error("the derivation '" + name + "' has the unknown format '" + v + "'");
+    p.lit(",");
+  } else p.lit("Derive(");
+  std::function<void(const Str &)> node = [&](const Str &k) {
+    auto outs = [&] { p.list([&] { d.inputDrvs[k].insert(p.str()); }); };
+    if (!p.at('(')) return d.inputDrvs[k], outs();
+    p.lit("("), outs(), p.lit(",");
+    p.list([&] {
+      p.lit("(");
+      Str n = k + "!" + p.str();
+      p.lit(","), node(n), p.lit(")");
+    });
+    p.lit(")");
+  };
   p.list([&] {
     p.lit("(");
     Str id = p.str();
@@ -419,10 +590,8 @@ Derivation Derivation::parse(const Str &t, const Str &name) {
   p.lit(",");
   p.list([&] {
     p.lit("(");
-    auto &o = d.inputDrvs[p.str()];
-    p.lit(",");
-    p.list([&] { o.insert(p.str()); });
-    p.lit(")");
+    Str k = p.str();
+    p.lit(","), node(k), p.lit(")");
   });
   p.lit(","), p.list([&] { d.inputSrcs.insert(p.str()); });
   p.lit(","), d.system = p.str(), p.lit(","), d.builder = p.str(), p.lit(",");
@@ -474,10 +643,13 @@ static void sql(void *db, const char *q) {
   }
 }
 // a connection of its own for a child process that only evaluates: one may not be used, nor closed, on both sides of a fork
+static bool hasTable(void *db) { return Stmt(db, "select 1 from sqlite_master where type = 'table' and name = 'Realisations'").step(); }
 void Store::reopen() {
   if (sqlite3_open_v2("/nix/var/nix/db/db.sqlite", (sqlite3 **)&db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) throw Error("cannot open the store's database");
   sqlite3_busy_timeout((sqlite3 *)db, 60000);
+  realisations = hasTable(db);
 }
+static void makeSchema(void *db);
 void Store::open() {
   Str d = "/nix/var/nix/db";
   mkdirs(d);
@@ -498,7 +670,45 @@ void Store::open() {
   db = h;
   sqlite3_busy_timeout(h, 60000);
   sql(db, "pragma foreign_keys = 1; pragma journal_mode = wal; pragma synchronous = normal;");
-  if (exists(schema)) return;
+  if (!exists(schema)) {
+    makeSchema(db);
+    writeFile(schema, "10");
+  }
+  realisations = hasTable(db);
+  if (realisations || !conf.features.count("ca-derivations")) return;
+  // stock Nix adds these tables too, when the feature is first enabled
+  sql(db, R"(
+begin immediate;
+create table if not exists Realisations (
+    id integer primary key autoincrement not null,
+    drvPath text not null,
+    outputName text not null,
+    outputPath integer not null,
+    signatures text,
+    foreign key (outputPath) references ValidPaths(id) on delete cascade
+);
+create index if not exists IndexRealisations on Realisations(drvPath, outputName);
+create table if not exists RealisationsRefs (
+    referrer integer not null,
+    realisationReference integer,
+    foreign key (referrer) references Realisations(id) on delete cascade,
+    foreign key (realisationReference) references Realisations(id) on delete restrict
+);
+create trigger if not exists DeleteSelfRefsViaRealisations before delete on ValidPaths
+  begin
+    delete from RealisationsRefs where realisationReference in (
+      select id from Realisations where outputPath = old.id
+    );
+  end;
+create index if not exists IndexRealisationsRefsRealisationReference on RealisationsRefs(realisationReference);
+create index if not exists IndexRealisationsRefs on RealisationsRefs(referrer);
+create index if not exists IndexRealisationsRefsOnOutputPath on Realisations(outputPath);
+insert or ignore into SchemaMigrations values ('20220326-ca-derivations');
+commit;
+)");
+  realisations = true;
+}
+static void makeSchema(void *db) {
   sql(db, R"(
 create table if not exists ValidPaths (
     id               integer primary key autoincrement not null,
@@ -534,7 +744,6 @@ create table if not exists DerivationOutputs (
 create index if not exists IndexDerivationOutputs on DerivationOutputs(path);
 create table if not exists SchemaMigrations (migration text primary key not null);
 )");
-  writeFile(schema, "10");
 }
 bool Store::valid(const Str &p) {
   std::lock_guard<std::recursive_mutex> g(mu);
@@ -652,6 +861,36 @@ StrSet Store::closure(const StrSet &paths) {
   }
   return seen;
 }
+std::optional<Realisation> Store::realisation(const Str &id, const Str &out) {
+  std::lock_guard<std::recursive_mutex> g(mu);
+  if (!realisations) return {};
+  Stmt s(db, "select v.path, r.signatures from Realisations r join ValidPaths v on r.outputPath = v.id"
+             " where r.drvPath = ? and r.outputName = ? order by r.id");
+  if (!s(id)(out).step()) return {};
+  return Realisation{id, out, s.text(0), words(s.text(1))};
+}
+void Store::addRealisation(const Realisation &r) {
+  std::lock_guard<std::recursive_mutex> g(mu);
+  if (!realisations) return;
+  if (auto old = realisation(r.id, r.out); old && (old->path != r.path || r.sigs.empty())) return;
+  sql(db, "begin immediate");
+  try {
+    auto old = realisation(r.id, r.out);
+    Strs sigs = old ? old->sigs : Strs{};
+    for (auto &x : r.sigs)
+      if (std::find(sigs.begin(), sigs.end(), x) == sigs.end()) sigs.push_back(x);
+    if (!old) {
+      if (!valid(r.path)) throw Error("path '" + r.path + "' is not valid");
+      Stmt(db, "insert into Realisations (drvPath, outputName, outputPath, signatures) values (?, ?, (select id from ValidPaths where path = ?), ?)")
+          (r.id)(r.out)(r.path)(joinStr(" ", sigs)).step();
+    } else if (old->path == r.path)
+      Stmt(db, "update Realisations set signatures = ? where drvPath = ? and outputName = ?")(joinStr(" ", sigs))(r.id)(r.out).step();
+    sql(db, "commit");
+  } catch (...) {
+    sqlite3_exec((sqlite3 *)db, "rollback", nullptr, nullptr, nullptr);
+    throw;
+  }
+}
 Str Store::outputDeriver(const Str &p) {
   std::lock_guard<std::recursive_mutex> g(mu);
   Stmt s(db, "select v.path from DerivationOutputs d join ValidPaths v on d.drv = v.id where d.path = ?");
@@ -761,7 +1000,7 @@ Str Store::addPathOnce(const Str &name, const Str &src, bool rec, const Str &alg
 }
 Str Store::addDerivation(const Derivation &d) {
   StrSet refs = d.inputSrcs;
-  for (auto &[k, v] : d.inputDrvs) refs.insert(k);
+  for (auto &[k, v] : d.inputDrvs) refs.insert(k.substr(0, k.find('!')));
   Str p = noDrvs ? makeTextPath(d.name + ".drv", hashString("sha256", d.unparse()), refs) : addText(d.name + ".drv", d.unparse(), refs);
   std::lock_guard<std::recursive_mutex> g(mu);
   drvs.emplace(p, d);
@@ -773,35 +1012,102 @@ const Derivation &Store::readDrv(const Str &p) {
   if (it != drvs.end()) return it->second;
   if (!endsWith(p, ".drv")) throw Error("path '" + p + "' is not a derivation");
   Str n = storeName(p);
-  return drvs.emplace(p, Derivation::parse(readFile(p), n.substr(0, n.size() - 4))).first->second;
+  Derivation d = Derivation::parse(readFile(p), n.substr(0, n.size() - 4));
+  if (d.impure()) needFeature("impure-derivations");
+  else if (d.floating()) needFeature("ca-derivations");
+  if (d.dynamic()) needFeature("dynamic-derivations");
+  for (auto &[k, o] : d.outputs)
+    if (o.method() == "text") needFeature("dynamic-derivations", "text-hashed derivation output");
+  return drvs.emplace(p, std::move(d)).first->second;
 }
-static Hash modulo(Store &s, const Derivation &d, bool mask) {
+static Hash modulo(Store &s, const Derivation &d, bool mask, bool &deferred) {
   std::map<Str, StrSet> in;
-  for (auto &[k, outs] : d.inputDrvs) {
+  for (auto &[ref, outs] : d.inputDrvs) {
+    const Str k = ref.substr(0, ref.find('!'));
     auto &h = s.drvHashes(k);
+    deferred |= h.deferred;
+    if (k != ref) continue;   // of a derivation that is not known yet: only the placeholders in D tell which
     for (auto &o : outs) {
-      auto it = h.find("");
-      if (it == h.end() && (it = h.find(o)) == h.end()) throw Error("derivation '" + k + "' does not have output '" + o + "'");
+      auto it = h.by.find("");
+      if (it == h.by.end() && (it = h.by.find(o)) == h.by.end()) throw Error("derivation '" + k + "' does not have output '" + o + "'");
       in[it->second].insert(o);
     }
   }
   return hashString("sha256", d.unparse(mask, &in));
 }
-const StrMap &Store::drvHashes(const Str &p) {
+static Hash fixedHash(const DrvOutput &o) { return hashString("sha256", "fixed:out:" + o.hashAlgo + ":" + o.hash + ":" + o.path); }
+const Store::DrvHashes &Store::drvHashes(const Str &p) {
   std::lock_guard<std::recursive_mutex> g(mu);
   auto it = hashes.find(p);
   if (it != hashes.end()) return it->second;
   const Derivation &d = readDrv(p);
-  StrMap r;
+  DrvHashes r;
   if (d.fixed())
-    for (auto &[k, o] : d.outputs) r[k] = hashString("sha256", "fixed:out:" + o.hashAlgo + ":" + o.hash + ":" + o.path).hex();
-  else r[""] = modulo(*this, d, false).hex();
+    for (auto &[k, o] : d.outputs) r.by[k] = fixedHash(o).hex();
+  else if (d.impure()) r.by[""] = hashString("sha256", "impure").hex(), r.deferred = true;
+  else r.deferred = d.floating(), r.by[""] = modulo(*this, d, false, r.deferred).hex();
   return hashes.emplace(p, r).first->second;
 }
 void Store::fillOutputs(Derivation &d) {
   for (auto &[k, o] : d.outputs) d.env[k] = "", o = {};
-  Hash h = modulo(*this, d, true);
+  bool deferred = false;
+  Hash h = modulo(*this, d, true, deferred);
+  if (deferred) return;
   for (auto &[k, o] : d.outputs) d.env[k] = o.path = makeOutputPath(k, h, d.name);
+}
+Str Store::realisationId(const Str &p, const Str &out) {
+  std::lock_guard<std::recursive_mutex> g(mu);
+  const Derivation &d = readDrv(p);
+  if (d.fixed()) return "sha256:" + fixedHash(d.outputs.at(out)).hex();
+  auto it = ids.find(p);
+  bool x = false;
+  if (it == ids.end()) it = ids.emplace(p, "sha256:" + modulo(*this, d, true, x).hex()).first;
+  return it->second;
+}
+std::optional<Str> Store::outputPath(const Str &ref, const Str &out) {
+  std::lock_guard<std::recursive_mutex> g(mu);
+  Str drv = ref;
+  if (size_t e = ref.rfind('!'); e != Str::npos) {
+    auto p = outputPath(ref.substr(0, e), ref.substr(e + 1));
+    if (!p || !valid(*p)) return {};
+    drv = *p;
+  }
+  const Derivation &d = readDrv(drv);
+  auto it = d.outputs.find(out);
+  if (it == d.outputs.end()) throw Error("derivation '" + drv + "' does not have wanted output '" + out + "'");
+  if (!it->second.path.empty()) return it->second.path;
+  if (d.impure()) {
+    auto m = impureOutputs.find(drv + "!" + out);
+    if (m == impureOutputs.end()) return {};
+    return m->second;
+  }
+  auto r = realisation(realisationId(drv, out), out);
+  if (!r) return {};
+  return r->path;
+}
+Str Store::builtPath(const Str &ref, const Str &out) {
+  auto p = outputPath(ref, out);
+  if (!p) throw Error("cannot operate on output '" + out + "' of the unbuilt derivation '" + replaceAll(ref, "!", "^") + "'");
+  return *p;
+}
+Str Store::resolveDrv(const Str &p) {
+  std::lock_guard<std::recursive_mutex> g(mu);
+  Derivation d = readDrv(p);
+  StrMap to;
+  for (auto &[k, outs] : d.inputDrvs)
+    for (auto &o : outs) {
+      Str x = builtPath(k, o);
+      d.inputSrcs.insert(x);
+      if (k.find('!') != Str::npos || readDrv(k).outputs.at(o).path.empty()) to[upstreamPlaceholder(k, o)] = x;
+    }
+  d.inputDrvs.clear();
+  d.builder = rewritten(d.builder, to);
+  for (auto &a : d.args) a = rewritten(a, to);
+  StrMap env;
+  for (auto &[k, v] : d.env) env[rewritten(k, to)] = rewritten(v, to);
+  d.env = env;
+  if (d.deferred()) fillOutputs(d);
+  return addDerivation(d);
 }
 void Store::addRoot(const Str &link, const Str &target) {
   Str l = absPath(link), tmp = l + ".tmp-" + std::to_string(getpid());

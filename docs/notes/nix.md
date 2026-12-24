@@ -215,6 +215,32 @@ URL (stock Nix wants a URL when there is a port).
   not followed (the bucket is in another region, mostly).
 - Objects are written by one PUT each: no multipart uploads, so none above 5 GB. `storage-class`, log and listing files are not supported.
 
+## Content-addressed, impure and dynamic derivations
+
+As in stock Nix, each needs its feature in `experimental-features` (nix.conf, `NIX_CONFIG`, `--extra-experimental-features`): `ca-derivations`,
+`impure-derivations`, `dynamic-derivations`. Without it the attribute, or a derivation of that kind in the store, is an error.
+`nix-command` and `flakes` are never asked for.
+
+- **`__contentAddressed = true`**: the paths of the outputs come from their contents, so nothing knows them before the build. Strings have a
+  placeholder (a hash of the derivation and the output's name) until then. A derivation that needs such an output is *resolved* first: the paths
+  take the place of the placeholders and the input derivations, and that new derivation is built. If its outputs are there already, because the
+  change of an input made no difference, nothing is built. An ordinary derivation on top of one has no paths of its own before, either.
+- The builder writes to provisional paths. Afterwards the hash of each output is taken with zeros in place of its own hash part, and the hash
+  parts of the outputs are replaced in all files, binary or not, by the final ones. Compressed files keep the provisional ones, as in Nix.
+- What an output turned out to be is a *realisation*, in Nix's own tables, which are added to the database when the feature is first enabled.
+  It goes away with the path. `copy` takes along those of the outputs that the command names (`realisations/*.doi` in a cache; an input that is
+  not named has none there, as with stock Nix). With `secret-key` they are signed too, which stock Nix does not do.
+- A realisation from a cache says which contents stand for a derivation, and a content address cannot prove that. Stock Nix accepts any; here a
+  key in `trusted-public-keys` must have signed the realisation, or at least the path that it names (caches of stock Nix sign no more than that,
+  and then the cache is believed about which of its signed paths it is). Otherwise there is a warning and a build. `require-sigs = false`
+  turns that off.
+- `build --rebuild` of a content-addressed derivation fails if the second build has other contents; stock Nix says nothing.
+- **`store make-content-addressed [--json]`** copies installables and all they refer to, whose names are then those of their contents, so
+  that another store takes them without signatures. No feature is needed. `--from` and `--to` are errors: use `copy` with the result.
+- **`__impure = true`**: built anew by each command (once in it), with network access. Only impure and fixed-output derivations may depend on it.
+- **Dynamic derivations**: a build may make a `.drv` (`outputHashMode = "text"`, a name that ends in `.drv`). `builtins.outputOf` gives an output of
+  it, `DRV^out^out` names one on the command line, and both nest. `--dry-run` cannot list what is not made yet, and says so.
+
 ## Several processes, and stock Nix on the same store
 
 Any number of `nfcxx nix` processes can use one store. Within one, `max-jobs` (`-j`; up to 4 by default) derivations are built and
@@ -239,6 +265,8 @@ The database is Nix's (schema 10), and so are the locks, so stock Nix and its da
 packages, byte-equal lock files, `flake show --json`, `derivation show`, the output of the store's commands, binary caches written by either, and
 `nix store verify` of the store it wrote.
 `locks.sh` goes through changes of inputs, overrides and updates; `locks.expected` is what stock Nix made of them.
+`ca.nix` has the content-addressed, impure and dynamic derivations; their derivation paths, placeholders (`ca.expected`), output paths and
+realisation ids are stock Nix's, and with `nix` there each builds from the other's store and cache.
 `git.sh` does the same for the options of Git inputs, with a web server of its own (`lfs-server.rb`), and `registry.sh` for registries, `--inputs-from`,
 other lock files and `flake clone`. `tokens.sh` shows which secret two servers of its own (`token-server.rb`, TLS) get to see, and looks for
 secrets in curl's arguments, the messages, the lock file and the store. `s3.sh` does the same with a server that checks S3 signatures (`s3-server.rb`), and has
@@ -257,10 +285,11 @@ builds with stock Nix as the client and as the server, the choice of the machine
   (`kernel.apparmor_restrict_unprivileged_userns`), as do some containers' seccomp profiles; root with `CAP_SYS_ADMIN` needs
   none. Inside, `sudo` and other setuid programs do not work, and files of other users appear as nobody's.
 - **Not implemented** (each is an error): `bundle`, the daemon (also as the other side of `ssh-ng://`), the old commands (`nix-build`,
-  `nix-env`, `nix-store` but for `--serve`), `nix-shell` with a URL; content-addressed and impure derivations, dynamic derivations,
-  `builtins.fetchMercurial`, `fetchClosure`; dates in TOML; `--store` with another machine or a cache; `copy` with the host's own `/nix`;
-  `store copy-log`, `copy-sigs`,
-  `make-content-addressed`; `flake clone` of a specific commit (stock Nix has none either).
+  `nix-env`, `nix-store` but for `--serve`), `nix-shell` with a URL; `outputHashMode = "git"`, `builtins.fetchMercurial`,
+  `fetchClosure`; dates in TOML; `--store` with another machine or a cache; `copy` with the host's own `/nix`; `store copy-log`, `copy-sigs`;
+  `flake clone` of a specific commit (stock Nix has none either).
+- Remote builders get no content-addressed or impure derivations: these are built here, or are an error when that is not possible. What
+  depends on them can go to a builder. A realisation is not copied to `ssh://` and `ssh-ng://` stores, with a warning.
 - A folder that has the store in it cannot be copied to the store: a `path:` flake with `--store ./s` is refused. A Git repository that does not
   track the store can be a flake.
 - `-i`, `-k`/`--keep` and `-u`/`--unset` are for the commands that start something (`develop`, `shell`, `run`, `enter`): there `-k` keeps a

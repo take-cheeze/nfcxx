@@ -105,7 +105,7 @@ struct Peer {
     if (pipe2(fd, O_CLOEXEC) < 0) sysErr("creating a pipe");
     auto flag = [](bool b) { return Str(b ? "true" : "false"); };
     p = std::make_unique<HostPipe>(Strs{toolPath, "--store", dir, "--option", "trusted-public-keys", joinStr(" ", conf.trustedKeys), "--option",
-        "require-sigs", flag(conf.requireSigs),
+        "require-sigs", flag(conf.requireSigs), "--option", "experimental-features", joinStr(" ", Strs(conf.features.begin(), conf.features.end())),
                                         "store", "__copy-peer"}, fd[0]);
     close(fd[0]);
     to = fd[1], in.fd = p->fd;
@@ -214,6 +214,12 @@ struct CacheWriter {
     else if (rename(t.c_str(), (dir + "/" + name).c_str()) < 0) sysErr("creating '" + dir + "/" + name + "'");
   }
   static Str infoFile(const Str &p) { return p.substr(11, 32) + ".narinfo"; }
+  void placeRealisation(Realisation x) {
+    if (!dir.empty()) mkdirs(dir + "/realisations");
+    for (auto &k : keys)
+      if (Str s = k.sign(x.fingerprint()); std::find(x.sigs.begin(), x.sigs.end(), s) == x.sigs.end()) x.sigs.push_back(s);
+    place("realisations/" + x.id + "!" + x.out + ".doi", x.json().dump(), "application/json");
+  }
   void placeInfo(const Str &p, const Str &text) { place(infoFile(p), text, "text/x-nix-narinfo"); }
   StrSet have(const StrSet &paths) {
     StrSet r, there;
@@ -289,6 +295,7 @@ void copyToCache(const Str &uri, const StrSet &paths) {
     texts[p] = text;
     for (; written < todo.size() && texts.count(todo[written]); written++) to.placeInfo(todo[written], texts[todo[written]]);
   });
+  for (auto &r : topRealisations) to.placeRealisation(r);   // of what the command names, as stock Nix has it
 }
 StrSet allOfCache(const Str &dir) {
   StrSet r;
@@ -307,6 +314,9 @@ struct Side {
   virtual StrSet have(const StrSet &paths) = 0;
   virtual void get(const PathInfo &i, const std::function<void(const Source &)> &use) = 0;
   virtual void put(const PathInfo &i, const Give &give) = 0;
+  virtual void realisation(const Realisation &r) {
+    warnMsg("'" + name + "' does not get to know that '" + r.path + "' is output '" + r.out + "' of a content-addressed derivation");
+  }
   // the archive in one go, for put()
   virtual void give(const PathInfo &i, const Sink &to) {
     get(i, [&](const Source &s) {
@@ -367,6 +377,11 @@ struct OtherDir : Side {
       throw;
     }
     peer.answer();
+  }
+  void realisation(const Realisation &r) override {
+    Json q = Json::object();
+    q["op"] = "realisation", q["info"] = r.json();
+    peer.say(q), peer.answer();
   }
 };
 struct OtherMachine : Side {
@@ -450,6 +465,12 @@ int copyPeer() {
           return 1;
         }
         say(a);
+      } else if (op == "realisation") {
+        auto r = Realisation::parse(*q->get("info"));
+        if (!trustedRealisation(r)) throw Error("cannot register realisation '" + r.id + "!" + r.out + "' ('" + r.path +
+            "') because neither it nor its path has a signature by a trusted key");
+        store.addRealisation(r);
+        say(a);
       } else throw Error("unknown request");
     } catch (Error &e) {
       Json a = Json::object();
@@ -523,6 +544,8 @@ int cmdCopy(const Strs &pos) {
     if (here) mayAdd(i), from->get(i, [&](const Source &s) { receivePath(i, s); });
     else to->put(i, [&](const Sink &s) { from->give(i, s); });
   }
+  if (S.from.empty())
+    for (auto &r : topRealisations) to->realisation(r);
   if (S.all)
     for (auto &[p, i] : infos) top.insert(p);
   return links();

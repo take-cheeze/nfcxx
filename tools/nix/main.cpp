@@ -41,7 +41,7 @@ const char *usage = R"(usage: nfcxx nix [OPTIONS] COMMAND ...
   nix-shell -p PKG... [--run CMD] [--pure]   a shell with packages of <nixpkgs>; also: nix-shell [FILE] [-A ATTR]
   derivation show, path-info, log, hash file|path|convert, why-depends REF#ATTR REF#ATTR
   copy --to|--from STORE [REF#ATTR]...   a binary cache (file://, https://, s3://), another machine (ssh://) or another store's directory
-  store gc|delete|verify|repair|optimise|sign|add|prefetch-file|ls|cat|dump-path|diff-closures|path-from-hash-part|info
+  store gc|delete|verify|repair|optimise|sign|make-content-addressed|add|prefetch-file|ls|cat|dump-path|diff-closures|path-from-hash-part|info
   key generate-secret|convert-secret-to-public
   enter [-- CMD...]                 a shell or command that sees the private store at /nix/store
 
@@ -109,6 +109,7 @@ struct Item {   // one installable
   Value *v = nullptr;
   std::optional<Strs> outputs;   // after ^
   Str storePath;             // instead of a value
+  Str drv;                   // P.drv^out^dev: the derivation "P.drv!out", whose outputs are asked for
   std::shared_ptr<LockedFlake> flake;
 };
 std::map<Str, std::pair<std::shared_ptr<LockedFlake>, Value *>> openFlakes;
@@ -162,7 +163,15 @@ Item resolve(const Str &arg, const Strs &prefixes, const Strs &defaults) {
     return r;
   }
   if (hash == Str::npos && (inStore(s) || (exists(s) && !isDir(s + "/.") && !exists(s + "/flake.nix")))) {
-    if (inStore(s)) return r.storePath = toStorePath(s), r;
+    if (inStore(s)) {
+      if (Strs l = splitStr(s, '^'); l.size() > 1 && r.outputs) {   // /nix/store/P.drv^OUTPUT^...
+        needFeature("dynamic-derivations");
+        for (auto &x : l)
+          if (x.empty() || x == "*" || x.find(',') != Str::npos) throw Error("'" + arg + "': all but the last '^' need the name of one output");
+        r.drv = joinStr("!", l), s = l[0];
+      }
+      return r.storePath = toStorePath(s), r;
+    }
   }
   if (hash == Str::npos && exists(s)) {   // ./result
     struct stat st;
@@ -209,8 +218,8 @@ Str drvPathOf(Value &v) {
   return coerceStr(*d, c, 0);
 }
 struct Built {
-  Str drv;
-  std::map<Str, Str> outs;   // the wanted outputs
+  Str drv;                   // or "DRV!OUTPUT" for one that is itself built
+  std::map<Str, Str> outs;   // the wanted outputs; no path: only the build will show it
   Str plain;                 // a store path that is not a derivation's output
 };
 StrSet wantOf(const Built &b) {
@@ -219,34 +228,60 @@ StrSet wantOf(const Built &b) {
   if (!b.plain.empty()) r.insert(b.plain);
   return r;
 }
+Built &paths(Built &b) {   // of a build that is done
+  for (auto &[k, p] : b.outs) p = store.builtPath(b.drv, k);
+  return b;
+}
+Json drvRefJson(const Str &ref) {   // the path, or how to get it
+  size_t e = ref.rfind('!');
+  if (e == Str::npos) return Json(ref);
+  Json j = Json::object();
+  Str d = ref.substr(0, e), o = ref.substr(e + 1);
+  auto p = store.outputPath(d, o);
+  j["drvPath"] = drvRefJson(d), j["output"] = o, j["outputPath"] = p ? Json(*p) : Json();
+  return j;
+}
 Built target(const Item &i) {
   Built b;
+  auto want = [&](const Str &o) { b.outs[o] = store.outputPath(b.drv, o).value_or(""); };
   if (!i.storePath.empty()) {
-    if (endsWith(i.storePath, ".drv") && i.outputs) {
+    if (!i.drv.empty()) {
+      b.drv = i.drv;
+      size_t e = b.drv.rfind('!');
+      Str from = b.drv.substr(0, e), out = b.drv.substr(e + 1);
+      for (auto &o : *i.outputs)
+        if (o != "*") want(o);
+        else {   // its outputs are only known when it is there
+          if (auto p = store.outputPath(from, out); !p || !store.valid(*p)) realise({from + "!" + out});
+          for (auto &[k, x] : store.readDrv(store.builtPath(from, out)).outputs) want(k);
+        }
+    } else if (endsWith(i.storePath, ".drv") && i.outputs) {
       b.drv = i.storePath;
-      for (auto &[k, o] : store.readDrv(b.drv).outputs)
-        if (i.outputs->at(0) == "*" || std::count(i.outputs->begin(), i.outputs->end(), k)) b.outs[k] = o.path;
+      auto &all = store.readDrv(b.drv).outputs;
+      for (auto &o : *i.outputs)
+        if (o != "*") want(o);
+        else
+          for (auto &[k, x] : all) want(k);
     } else b.plain = i.storePath;
     return b;
   }
   if (isDerivation(*i.v)) {
     b.drv = drvPathOf(*i.v);
     auto &d = store.readDrv(b.drv);
-    Strs want;
+    Strs names;
     Value *spec = member(*i.v, "outputSpecified");
-    if (i.outputs) want = *i.outputs;
-    else if (spec && spec->tag() == tBool && spec->i) want = {Str(forceStr(*member(*i.v, "outputName"), 0))};
+    if (i.outputs) names = *i.outputs;
+    else if (spec && spec->tag() == tBool && spec->i) names = {Str(forceStr(*member(*i.v, "outputName"), 0))};
     else if (Value *m = member(*i.v, "meta"))
       if (Value *o = member(*m, "outputsToInstall"); o && o->tag() == tList)
-        for (size_t k = 0; k < o->size(); k++) want.push_back(forceStrNoCtx(*o->l[k], 0));
-    if (want.empty()) want = {d.outputs.count("out") ? "out" : d.outputs.begin()->first};
-    for (auto &o : want) {
+        for (size_t k = 0; k < o->size(); k++) names.push_back(forceStrNoCtx(*o->l[k], 0));
+    if (names.empty()) names = {d.outputs.count("out") ? "out" : d.outputs.begin()->first};
+    for (auto &o : names) {
       if (o == "*") {
-        for (auto &[k, x] : d.outputs) b.outs[k] = x.path;
+        for (auto &[k, x] : d.outputs) want(k);
         break;
       }
-      if (!d.outputs.count(o)) throw Error("derivation '" + b.drv + "' does not have wanted output '" + o + "'");
-      b.outs[o] = d.outputs.at(o).path;
+      want(o);
     }
     return b;
   }
@@ -257,7 +292,7 @@ Built target(const Item &i) {
       Str out;
       char k;
       parseDrvCtx(*c.begin(), b.drv, out, k);
-      if (k == 'b') b.outs[out] = store.readDrv(b.drv).outputs.at(out).path;
+      if (k == 'b') want(out);
       else b.plain = b.drv, b.drv.clear();
       return b;
     }
@@ -300,6 +335,8 @@ int cmdBuild() {
   }
   realise(want, {A.dryRun, A.rebuild});
   if (A.dryRun && !A.json) return 0;
+  if (!A.dryRun)
+    for (auto &b : bs) paths(b);
   Json j = Json::array();
   int n = 0;
   for (auto &b : bs) {
@@ -312,8 +349,8 @@ int cmdBuild() {
     if (A.json) {
       Json x = Json::object();
       if (!b.drv.empty()) {
-        x["drvPath"] = b.drv, x["outputs"] = Json::object();
-        for (auto &[k, p] : b.outs) x["outputs"][k] = p;
+        x["drvPath"] = drvRefJson(b.drv), x["outputs"] = Json::object();
+        for (auto &[k, p] : b.outs) x["outputs"][k] = p.empty() ? Json() : Json(p);
       } else x["path"] = b.plain;
       j.push(x);
     } else if (A.printPaths) {
@@ -391,13 +428,13 @@ Str mainProgram(Value &v) {
       if (!p) throw Error("app '" + i.attr + "' lacks attribute 'program'");
       CtxSet c;
       prog = coerceStr(*p, c, 0);
-      realiseCtx(c);
+      prog = realiseCtx(c, prog);
     } else if (isDerivation(*i.v)) {
       Built b;
       b.drv = drvPathOf(*i.v);
       Str o = Str(forceStr(*member(*i.v, "outputName"), 0));
-      b.outs[o] = store.readDrv(b.drv).outputs.at(o).path;
-      realise(wantOf(b));
+      b.outs[o] = "";
+      realise(wantOf(b)), paths(b);
       prog = b.outs[o] + "/bin/" + mainProgram(*i.v);
     } else throw Error("attribute '" + i.attr + "' is neither an app nor a package");
   } else throw Error("cannot run the store path '" + i.storePath + "'");
@@ -419,13 +456,16 @@ int cmdFmt() {
 int cmdShell() {
   StrSet want;
   Strs outs;
+  std::vector<Built> bs;
   for (auto &a : argsOr({(A.expr || A.file) ? "" : "."})) {
-    Built b = target(resolve(a, pkgPrefixes, pkgDefaults));
-    want.merge(wantOf(b));
-    for (auto &[k, p] : b.outs) outs.push_back(p);
-    if (!b.plain.empty()) outs.push_back(b.plain);
+    bs.push_back(target(resolve(a, pkgPrefixes, pkgDefaults)));
+    want.merge(wantOf(bs.back()));
   }
   realise(want);
+  for (auto &b : bs) {
+    for (auto &[k, p] : paths(b).outs) outs.push_back(p);
+    if (!b.plain.empty()) outs.push_back(b.plain);
+  }
   Strs path;
   StrSet seen;
   for (size_t i = 0; i < outs.size(); i++) {
@@ -456,9 +496,22 @@ Json buildCopy(const Json &q) {
   Str p = store.addDerivation(d);
   StrSet want;
   Json r = Json::object();
-  for (auto &[k, o] : d.outputs) want.insert(p + "!" + k), r[k] = o.path;
+  for (auto &[k, o] : d.outputs) want.insert(p + "!" + k);
   realise(want);
+  for (auto &[k, o] : d.outputs) r[k] = store.builtPath(p, k);
   return r;
+}
+// of what it names, or of what made the store path; "" when that is not known
+Str drvOf(const Item &i, bool build = false) {
+  if (i.v) return drvPathOf(*i.v);
+  if (!i.drv.empty()) {
+    size_t e = i.drv.rfind('!');
+    if (build) realise({i.drv});
+    return store.builtPath(i.drv.substr(0, e), i.drv.substr(e + 1));
+  }
+  if (endsWith(i.storePath, ".drv")) return i.storePath;
+  auto q = store.query(i.storePath);
+  return q ? q->deriver : store.outputDeriver(i.storePath);
 }
 Json developCall(const Str &what) {
   Item i = resolve(A.pos.empty() ? ((A.expr || A.file) ? "" : ".") : A.pos[0], shellPrefixes, shellDefaults);
@@ -468,20 +521,20 @@ Json developCall(const Str &what) {
     auto &d = store.readDrv(q.str("path"));
     Json r = Json::object(), env = Json::array(), outs = Json::object();
     for (auto &[k, v] : d.env) env.push(Json(k));
-    for (auto &[k, o] : d.outputs) outs[k] = o.path;
+    for (auto &[k, o] : d.outputs) outs[k] = o.path.empty() ? placeholder(k) : o.path;
     r["outputs"] = outs;
     r["name"] = d.name, r["builder"] = d.builder, r["env"] = env, r["json"] = d.env.count("__json") ? Json(d.env.at("__json")) : Json();
     return r;
   };
   helperOps["addRoot"] = [](const Json &q) { return store.addRoot(q.str("link"), q.str("path")), Json(); };
   Json c = Json::object();
-  c["drv"] = i.storePath.empty() ? drvPathOf(*i.v) : endsWith(i.storePath, ".drv") ? i.storePath : store.query(i.storePath)->deriver;
+  c["drv"] = drvOf(i, true);
   c["profile"] = A.profile, c["json"] = Json(A.json), c["hostBash"] = hostProgram("bash"), c["command"] = Json();
   for (auto &a : A.command) c["command"].push(Json(a));
   c["phase"] = A.phase, c["redirects"] = Json::array(), c["nixShell"] = Json();
   for (auto &[name, dir] : A.redirects) {
     Built b = target(resolve(name, shellPrefixes, shellDefaults));
-    if (!b.plain.empty()) b.outs[""] = b.plain;
+    if (paths(b); !b.plain.empty()) b.outs[""] = b.plain;
     for (auto &[k, p] : b.outs) {
       Json x = Json::object();
       x["name"] = name, x["path"] = p, x["dir"] = absPath(dir);
@@ -892,23 +945,26 @@ Json drvJson(const Derivation &d) {   // version 4 of Nix's format: store paths 
   Json srcs = Json::array(), drvs = Json::object();
   for (auto &a : d.args) j["args"].push(Json(a));
   for (auto &a : d.inputSrcs) srcs.push(Json(baseName(a)));
-  for (auto &[k, v] : d.inputDrvs) {
+  std::function<Json(const Str &)> node = [&](const Str &ref) {   // the outputs of REF, and those of the derivations that these are
     Json o = Json::array(), x = Json::object();
-    for (auto &n : v) o.push(Json(n));
+    if (auto it = d.inputDrvs.find(ref); it != d.inputDrvs.end())
+      for (auto &n : it->second) o.push(Json(n));
     x["dynamicOutputs"] = Json::object(), x["outputs"] = o;
-    drvs[baseName(k)] = x;
-  }
+    for (auto &[n, more] : inputNodes(d.inputDrvs, ref)) x["dynamicOutputs"][n.substr(ref.size() + 1)] = node(n);
+    return x;
+  };
+  for (auto &[k, more] : inputNodes(d.inputDrvs, "")) drvs[baseName(k)] = node(k);
   j["inputs"]["srcs"] = srcs, j["inputs"]["drvs"] = drvs;
   for (auto &[k, v] : d.env)
     if (k == "__json") j["structuredAttrs"] = Json::parse(v);
     else j["env"][k] = v;
   for (auto &[k, o] : d.outputs) {
     Json x = Json::object();
-    if (o.hash.empty()) x["path"] = baseName(o.path);
-    else {
-      bool rec = startsWith(o.hashAlgo, "r:");
-      x["method"] = Str(rec ? "nar" : "flat"), x["hash"] = parseHash(o.hash, o.hashAlgo.substr(rec ? 2 : 0)).sri();
-    }
+    if (!o.hashAlgo.empty()) x["method"] = o.method();
+    if (d.fixed()) x["hash"] = parseHash(o.hash, o.algo()).sri();
+    else if (d.floating()) x["hashAlgo"] = o.algo();
+    else if (!o.path.empty()) x["path"] = baseName(o.path);
+    if (d.impure()) x["impure"] = Json(true);
     j["outputs"][k] = x;
   }
   return j;
@@ -919,7 +975,7 @@ int cmdDerivation() {
   Json j = Json::object();
   for (auto &a : argsOr({(A.expr || A.file) ? "" : "."})) {
     Item i = resolve(a, pkgPrefixes, pkgDefaults);
-    StrSet d{!i.storePath.empty() ? (endsWith(i.storePath, ".drv") ? i.storePath : store.query(i.storePath)->deriver) : drvPathOf(*i.v)};
+    StrSet d{drvOf(i)};
     if (A.recursive) d = store.closure(d);
     for (auto &p : d)
       if (endsWith(p, ".drv")) j[baseName(p)] = drvJson(store.readDrv(p));
@@ -931,7 +987,11 @@ int cmdDerivation() {
 }
 int cmdLog() {
   Item i = resolve(A.pos.empty() ? "." : A.pos[0], pkgPrefixes, pkgDefaults);
-  Str d = !i.storePath.empty() ? (endsWith(i.storePath, ".drv") ? i.storePath : store.query(i.storePath) ? store.query(i.storePath)->deriver : store.outputDeriver(i.storePath)) : drvPathOf(*i.v);
+  Str d = drvOf(i);
+  if (!d.empty() && store.valid(d) && store.readDrv(d).needsResolve()) try {
+      d = store.resolveDrv(d);   // which was built in its place
+    } catch (Error &) {
+    }
   Str l = d.empty() ? "" : buildLog(d);
   if (l.empty()) throw Error("build log of '" + i.text + "' is not available");
   fwrite(l.data(), 1, l.size(), stdout);
@@ -963,20 +1023,30 @@ int cmdHash() {
 // --- for storecmd.cpp ---
 StrSet pathsOf(const Strs &args, bool build, bool drv, bool def) {
   StrSet want, r;
+  std::vector<Built> bs;
+  topRealisations.clear();
   for (auto &a : args.empty() && def ? Strs{(A.expr || A.file) ? "" : "."} : args) {
     Item i = resolve(a, pkgPrefixes, pkgDefaults);
     if (drv) {
-      Str d = i.v ? drvPathOf(*i.v) : endsWith(i.storePath, ".drv") ? i.storePath : store.query(i.storePath) ? store.query(i.storePath)->deriver : "";
+      Str d = drvOf(i);
       if (d.empty() || (!i.v && !store.valid(d))) throw Error("the derivation that made '" + i.storePath + "' is not in the store");
       r.insert(d);
       continue;
     }
-    Built b = target(i);
-    want.merge(wantOf(b));
-    for (auto &[k, p] : b.outs) r.insert(p);
-    if (!b.plain.empty()) r.insert(b.plain);
+    bs.push_back(target(i));
+    want.merge(wantOf(bs.back()));
   }
   if (build) realise(want);
+  for (auto &b : bs) {
+    if (!b.plain.empty()) r.insert(b.plain);
+    for (auto &[k, p] : paths(b).outs) {
+      r.insert(p);
+      Str d = b.drv;
+      if (size_t e = d.rfind('!'); e != Str::npos) d = store.builtPath(d.substr(0, e), d.substr(e + 1));
+      if (store.realisations && !store.readDrv(d).impure())
+        if (auto x = store.realisation(store.realisationId(d, k), k)) topRealisations.push_back(*x);
+    }
+  }
   return r;
 }
 std::vector<std::pair<Strs, Value *>> searchFrom(const Str &arg) {
@@ -1036,6 +1106,7 @@ Json profileBuild(const Json &q) {
   realise(want);
   Json r = Json::array();
   for (auto &[i, b] : items) {
+    paths(b);
     Json e = Json::object();
     int64_t prio = 5;
     if (i.v)
@@ -1149,7 +1220,7 @@ void parseArgs(Strs in) {
     else if (a == "--option") {
       Str k = val(a);
       conf.set(k, val(a));
-    } else if (a == "--extra-experimental-features" || a == "--experimental-features") val(a);
+    } else if (a == "--extra-experimental-features" || a == "--experimental-features") conf.set(a.substr(2), val(a));
     else if (a == "--impure") conf.pure = false;
     else if (a == "--pure-eval") conf.pure = true;
     else if (a == "--offline") conf.offline = true;

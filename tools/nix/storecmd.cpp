@@ -13,6 +13,7 @@
 #include "flake.hpp"
 
 StoreOpts S;
+std::vector<Realisation> topRealisations;
 std::function<StrSet(const Strs &, bool, bool, bool)> installablePaths;
 std::function<std::vector<std::pair<Strs, Value *>>(const Str &)> searchRoots;
 
@@ -23,7 +24,8 @@ bool storeFlag(const Str &command, Strs &pos, const Str &a, const std::function<
   Str sub = command != "store" ? command : pos.empty() ? "" : pos[0];
   auto is = [&](std::initializer_list<const char *> l) { return std::find(l.begin(), l.end(), sub) != l.end(); };
   auto opt = [&](const char *x, const char *y = nullptr) { return a == x || (y && a == y); };
-  bool many = is({"copy", "path-info", "verify", "sign", "delete", "repair"}), files = is({"add", "add-path", "add-file", "prefetch-file"});
+  bool many = is({"copy", "path-info", "verify", "sign", "delete", "repair", "make-content-addressed"});
+  bool files = is({"add", "add-path", "add-file", "prefetch-file"});
   if (many || is({"dump-path"})) {
     if (opt("--stdin")) {
       for (auto &w : words(readFile("/dev/stdin"))) pos.push_back(w);
@@ -36,7 +38,9 @@ bool storeFlag(const Str &command, Strs &pos, const Str &a, const std::function<
     if (opt("--no-recursive")) return S.noRecursive = true;
     if (opt("--all")) return S.all = true;
   }
-  if (is({"path-info", "ls", "info", "ping", "prefetch-file", "search"}) && opt("--json")) return S.json = true;
+  if (is({"make-content-addressed"}) && (opt("--from") || opt("--to")))
+    throw Error("'" + a + "' is not supported: 'nix copy' takes the rewritten paths to another store");
+  if (is({"make-content-addressed", "path-info", "ls", "info", "ping", "prefetch-file", "search"}) && opt("--json")) return S.json = true;
   if (is({"path-info"})) {
     if (opt("--size", "-s")) return S.size = true;
     if (opt("--closure-size", "-S")) return S.closureSize = true;
@@ -528,6 +532,45 @@ static int storeSign(const Strs &pos) {
   logMsg("added " + std::to_string(n) + " signatures");
   return 0;
 }
+// copies of paths and of all that they refer to, whose names are those of their contents
+static int storeMakeContentAddressed(const Strs &pos) {
+  StrSet top = selectedPaths(pos, true);
+  StrMap made;
+  for (auto &p : inOrder(store.closure(top))) {
+    auto i = store.query(p);
+    if (!(narHash(p) == i->hash))
+      throw Error("the contents of path '" + p + "' have changed since it was registered; see 'nix store verify' and 'repair'");
+    const Str was = hashPart(p);
+    StrMap to;
+    PathInfo n;
+    bool self = i->refs.erase(p);
+    for (auto &r : i->refs) {
+      const Str &x = made.at(r);
+      n.refs.insert(x);
+      if (x != r) to[hashPart(r)] = hashPart(x);
+    }
+    Hash h = hashModulo("nar", "sha256", p, self ? was : "", to);
+    n.path = makeCaPath("nar", h, storeName(p), n.refs, self), n.ca = caText("nar", h);
+    made[p] = n.path;
+    logMsg("rewriting '" + p + "' to '" + n.path + "'");
+    PathLock l(n.path);
+    if (store.valid(n.path)) continue;
+    if (self) to[was] = hashPart(n.path), n.refs.insert(n.path);
+    TmpDir t;
+    rewriteTree(p, t.path + "/x", to);
+    n.hash = narHash(t.path + "/x", &n.narSize);
+    installPath(t.path + "/x", n.path);
+    store.registerPaths({n});
+  }
+  Json j = Json::object();
+  j["rewrites"] = Json::object();
+  for (auto &p : top) {
+    if (S.json) j["rewrites"][p] = made.at(p);
+    else logMsg("rewrote '" + p + "' to '" + made.at(p) + "'");
+  }
+  if (S.json) puts(jsonText(j).c_str());
+  return 0;
+}
 static int storeOptimise() {
   const Str links = "/nix/store/.links";
   mkdirs(links);
@@ -816,6 +859,7 @@ std::optional<int> storeCommand(const Str &command, const Strs &args, int lockFd
   if (s == "prefetch-file") return storePrefetch(pos);
   if (s == "verify") return storeVerify(pos);
   if (s == "sign") return storeSign(pos);
+  if (s == "make-content-addressed") return storeMakeContentAddressed(pos);
   if (s == "repair") {
     for (auto &p : selectedPaths(pos, false)) repairPath(p);
     return 0;
@@ -829,8 +873,8 @@ std::optional<int> storeCommand(const Str &command, const Strs &args, int lockFd
   if (s == "path-from-hash-part") return storeHashPart(pos);
   if (s == "__copy-peer") return copyPeer();
   if (s == "__serve") return serveStore(pos == Strs{"write"});
-  static const StrSet known{"copy-log", "copy-sigs", "make-content-addressed", "roots-daemon"};
+  static const StrSet known{"copy-log", "copy-sigs", "roots-daemon"};
   if (known.count(s)) throw Error("'nix store " + s + "' is not implemented in nfcxx nix (docs/notes/nix.md)");
   throw Error("supported 'nix store' subcommands: add, add-file, add-path, cat, delete, diff-closures, dump-path, gc, "
-              "info, ls, optimise, path-from-hash-part, prefetch-file, repair, sign, verify");
+              "info, ls, make-content-addressed, optimise, path-from-hash-part, prefetch-file, repair, sign, verify");
 }

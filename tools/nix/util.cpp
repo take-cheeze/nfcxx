@@ -721,10 +721,17 @@ void Config::set(Str k, const Str &v) {
   else if (k == "accept-flake-config") acceptFlakeConfig = flag();
   else if (k == "allow-import-from-derivation") allowIfd = flag();
   else if (k == "pure-eval") pure = flag();
-  else if (k == "system-features") {
+  else if (k == "experimental-features") {
+    if (!extra) features.clear();
+    for (auto &w : words(v)) features.insert(w);
+  } else if (k == "system-features") {
     if (!extra) systemFeatures.clear();
     for (auto &w : words(v)) systemFeatures.insert(w);
   }
+}
+void needFeature(const Str &f, const Str &why) {
+  if (!conf.features.count(f)) throw Error("experimental Nix feature '" + f + "' is disabled" + (why.empty() ? "" : " (" + why + ")") +
+      "; add '--extra-experimental-features " + f + "' to enable it");
 }
 void Config::load() {
   utsname u;

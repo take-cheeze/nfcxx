@@ -3,6 +3,7 @@
 #   - offline: the language (lang.nix), store paths that stock Nix computed (drv.nix, drv.expected), sandboxed builds (their
 #     shell is the host's, bound into the sandbox), flakes with Git and path inputs, lock files, develop, nix-shell, run, shell, the
 #     garbage collector, profile, and an unprivileged user (when run as root);
+#   - offline too: content-addressed, impure and dynamic derivations (ca.nix; ca.expected and the paths in run.sh are stock Nix's);
 #   - online (skipped without a network, or with NIX_TEST_OFFLINE=1): nixpkgs from the channel, substitution from
 #     cache.nixos.org, a rebuild compared with the cache's copy, github: inputs, templates;
 #   - with the stock nix on the PATH: derivation paths, lock files and JSON outputs compared, and its "store verify" of our store.
@@ -470,6 +471,107 @@ if command -v nix >/dev/null; then
   eq "stock: verifies what we copied" 0 "$($X store verify --all --no-trust --store "local?root=$s2" >err 2>&1; echo $?)"
 fi
 cd $tmp
+
+# --- outputs named after their contents, impure derivations, derivations from derivations ------------------------------------
+cd $tmp; cp $t/ca.nix .; plainconf=$NIX_CONFIG
+export NIX_CONFIG="$NIX_CONFIG
+experimental-features = nix-command flakes ca-derivations impure-derivations dynamic-derivations"
+all='one self multi^* big^* flat text1 c1 c2 fixed structured dyn'
+c() { $N build --impure -f ca.nix --no-link --print-out-paths "$@" 2>err; }; ce() { c "$@"; cat err; }
+cat > ca-eval.nix <<'F'
+let c = import ./ca.nix { system = "x86_64-linux"; }; s = builtins.unsafeDiscardStringContext; in builtins.concatStringsSep "\n" (map (k: "${k} ${s c.${k}.drvPath} ${s c.${k}.outPath}")
+  [ "one" "self" "multi" "big" "flat" "text1" "user" "user2" "c1" "c2" "fixed" "structured" "off" "plain" "imp" "on" "pureOn" "fixedOn" "make" "make2" "dyn" "dynIa" ]
+  ++ map (k: "${k} ${s c.${k}}") [ "s1" "s2" "known" ])
+F
+eq "ca: derivations and placeholders are Nix's" "$(cat $t/ca.expected)" "$($N eval --impure --raw -f ca-eval.nix 2>&1)"
+has "ca: a path that is not known" '"outputs":{"out":null}' "$(c user --dry-run --json)"; has "path-info: not built" "cannot operate on output 'out' of the unbuilt" "$($N path-info --impure -f ca.nix one 2>&1)"
+cat > ca.paths <<'F'
+0lgm292wgidazvb073gc0ii9vxgbr876-multi-lib
+14l5k2wjnsxilz4k1kbwpwcqk52hv3wa-text
+18jsr3g9x033b6l6xgl3w9cl2vdl8lvg-multi
+2s81c8lvj13nx10ag51hc823z6k7zx2i-structured
+44fx5dr1z4aympw4bh44nfsksbpglh2p-flat
+6r2iy86mpsrlyhz18a9ydvsf3qsybjw2-one
+as0kbcp1jl3aj82fkr7dpfqx9kv8s95d-cutuser
+as0kbcp1jl3aj82fkr7dpfqx9kv8s95d-cutuser
+b4m0ynh65kai3ywcc4haqk8nrzxysify-big-dev
+bzvkarvcxbhjsw3dyx2cas620r2zgwif-multi-dev
+jcyldrhhqipwbwaq5va37gxhkkhi304l-dyn
+kgar6m8v4nip4jmy7mbd1rcszi70h09p-big
+wzb1x3l10laaqb9813xbg46kfz8ja2cx-self
+y426wd1pghg2mbs5yjjn9dbvmyimfngc-fixed
+F
+eq "ca: the paths are Nix's" "$(cat ca.paths)" "$(c $all | sed 's,.*/,,' | sort)"
+eq "ca: the same input again builds nothing" "1 2" "$(grep -c '^building.*-cutuser' err) $(grep -c '^building.*-cutdep' err)"
+u=$(c user user2 dynIa); eq "ca: input-addressed on top" "/nix/store/6r2iy86mpsrlyhz18a9ydvsf3qsybjw2-one /nix/store/bzvkarvcxbhjsw3dyx2cas620r2zgwif-multi-dev" "$(cat $NFCXX_NIX_STORE$(head -n1 <<<"$u"))"
+eq "ca: nothing to do" "" "$(ce $all user | grep building)"; eq "ca: import, readFile" '"one\nimported"' "$($N eval --impure -f ca.nix read 2>/dev/null)"
+eq "ca: run" ran "$($N run --impure -f ca.nix run 2>/dev/null)"; has "ca: log of what was built instead" "a" "$($N log --impure -f ca.nix c1.dep 2>&1)"
+has "ca: path-info" '"ca":"fixed:r:sha256:1vmsig1vfm7vday48i24601v2blx4n1kmjkrkngx9rzng4d3a75l"' "$($N path-info --json --impure -f ca.nix self)"
+has "ca: --rebuild" "may not be deterministic" "$(c random >/dev/null; ce random --rebuild)"; eq "ca: --rebuild, the same" 0 "$(c self big user --rebuild >/dev/null; echo $?)"
+f=$NFCXX_NIX_STORE/nix/store/wzb1x3l10laaqb9813xbg46kfz8ja2cx-self/x; chmod u+w $f; echo bad > $f; $N store repair /nix/store/wzb1x3l10laaqb9813xbg46kfz8ja2cx-self 2>/dev/null
+eq "ca: repair" /nix/store/wzb1x3l10laaqb9813xbg46kfz8ja2cx-self/x "$(cat $f)"
+has "ca: flat with references" "not allowed to refer to other store paths" "$(ce flatref)"; has "ca: text with itself" "may not refer to itself" "$(ce textself)"
+has "ca: flat folder" "should be a non-executable regular file" "$(ce flatdir)"; has "ca: cycle" "cycle detected in build" "$(ce cycle)"; has "ca: disallowedReferences" "is not allowed to refer" "$(ce refs)"
+off() { NIX_CONFIG=$plainconf $N "$@" 2>&1; }
+for x in one:ca imp:impure; do has "feature off: ${x#*:}" "experimental Nix feature '${x#*:}-derivations' is disabled" "$(off eval --impure -f ca.nix ${x%:*}.drvPath)"; done
+has "feature off: dynamic" "(text-hashed derivation 'hello.drv', outputHashMode = \"text\")" "$(off --extra-experimental-features ca-derivations eval --impure -f ca.nix make.drvPath)"
+eq "feature off: outputOf" false "$(off eval --expr 'builtins ? outputOf')"; has "feature off: a derivation of the store" "'ca-derivations' is disabled" "$(off build $($N eval --impure --raw -f ca.nix one.drvPath)^out)"
+# caches, copies and the collector
+$N key generate-secret --key-name k-1 > ca.key; key=$($N key convert-secret-to-public < ca.key)
+$N copy --to "file://$tmp/ca-cache?secret-key=$tmp/ca.key" --impure -f ca.nix one user 'multi^*' 2>err || bad "ca: copy to a cache" "$(cat err)"
+if [ "$(uname -m)" = x86_64 ]; then
+  eq "ca: realisations in a cache" "$(for x in 2dbe67ae7efe5fe94580c60b8bc21a6fac3ffa12882595fcb9fc9fd9ba723273:out {5b24aee20259bf93b8a74a65bd567d7e4cc367b8c7202f746c296a10f8f44e0a:out,d2a9bc2bd6ed16f7bbaeb0d2f483cc58925ba61f7f9b1633e8949f44271ad378:{dev,lib,out}}; do echo "sha256:${x%:*}!${x#*:}.doi"; done)" "$(ls ca-cache/realisations | sort)"
+fi
+from() { NFCXX_NIX_STORE=$tmp/$1 $N build --impure -f ca.nix --no-link --print-out-paths --option substituters "file://$tmp/ca-cache" "${@:2}" 2>&1; }
+o=$(from ca2 one user --option trusted-public-keys "$key"); has "ca: from a cache" "$(head -n1 <<<"$u")" "$o"; eq "ca: from a cache, no build" 0 "$(grep -c ^building <<<"$o")"
+o=$(from ca3 one); has "ca: a realisation without a trusted signature" "neither that nor the path has a signature" "$o"; has "ca: builds it then" "building" "$o"
+has "ca: copy wants a signature" "signature by a trusted key" "$($N copy --to $tmp/ca4 --impure -f ca.nix one 2>&1)"; $N copy --no-check-sigs --to $tmp/ca4 --impure -f ca.nix one user 2>/dev/null
+eq "ca: copied, no build" "" "$(NFCXX_NIX_STORE=$tmp/ca4 ce user | grep building)"
+$N build --impure -f ca.nix self -o ca-self 2>/dev/null; $N store gc >/dev/null 2>&1; o=$(ce self one)
+eq "ca: gc keeps a root and what is known of it" "1 one" "$(grep -c ^building <<<"$o") $(sed -n 's/^building.*-\(.*\)\.drv.*/\1/p' <<<"$o")"
+# rewriting
+c top >/dev/null; $N store make-content-addressed --impure -f ca.nix top ia > rew 2>&1; r=$(sed -n "s/^rewrote '.*-top' to '\(.*\)'/\1/p" rew); i=$(sed -n "s/^rewrote '.*-ia' to '\(.*\)'/\1/p" rew)
+if [ "$(uname -m)" = x86_64 ]; then eq "make-content-addressed" /nix/store/ycdg1bsixnsdfvkwhfwnp4wvj369607l-top "$r"; fi
+has "make-content-addressed: references" "$i /nix/store/" "$(cat $NFCXX_NIX_STORE$r)"; has "make-content-addressed: itself" "$i/x /nix/store/bxmmr41x9c9n77x15xklpqwpv1rrma88-leaf" "$(cat $NFCXX_NIX_STORE$i/x)"
+has "make-content-addressed --json" "\"/nix/store/${r##*/}\"}}" "$($N store make-content-addressed --json --impure -f ca.nix top 2>/dev/null)"; has "make-content-addressed --to" "is not supported" "$($N store make-content-addressed --to x $r 2>&1)"
+eq "make-content-addressed: trusted by the contents" 0 "$($N copy --to $tmp/ca5 $r >/dev/null 2>&1; echo $?)"
+# impure
+a=$(c imp on fixedOn -L); eq "impure: the network" "$(cut -d: -f1 /proc/net/dev | sed 1,2d | xargs)" "$(sed -n 's/^imp> *\([^ |]*\)$/\1/p' err | xargs)"; b=$(c imp on); eq "impure: one build for all" "$(cat $NFCXX_NIX_STORE$(sed -n 1p <<<"$b"))" "$(cat $NFCXX_NIX_STORE$(sed -n 2p <<<"$b"))"
+[ "$(sed -n 1p <<<"$a")" != "$(sed -n 1p <<<"$b")" ] && ok "impure: built each time" || bad "impure: built each time" "$a"
+eq "impure: a fixed one is kept" "/nix/store/y426wd1pghg2mbs5yjjn9dbvmyimfngc-fixed" "$(c fixedOn)"; has "impure: input of a pure one" "depends on impure derivation" "$(ce pureOn)"
+has "impure and content-addressed" "cannot be both content-addressed and impure" "$(ce both)"
+# derivations made by builds
+m=$($N eval --impure --raw -f ca.nix make2.drvPath); $N store gc >/dev/null 2>&1; m=$($N eval --impure --raw -f ca.nix make2.drvPath)
+o=$($N build --no-link --json "$m^out^out^*" 2>/dev/null); has "dynamic: DRV^out^out^*" '"output":"out","outputPath":"/nix/store/' "$o"; has "dynamic: the output" '"outputs":{"out":"/nix/store/gwina1sjk7g95wq6fxc6b7s1hza53h74-hello"}' "$o"
+eq "dynamic: outputOf" "/nix/store/gwina1sjk7g95wq6fxc6b7s1hza53h74-hello" "$(c s2)"; eq "dynamic: as an input" "hello hello dyn" "$(xargs < $NFCXX_NIX_STORE$(c dyn))"
+eq "dynamic: path-info" "/nix/store/gwina1sjk7g95wq6fxc6b7s1hza53h74-hello" "$($N path-info "$m^out^out^out" 2>&1)"; has "dynamic: a wrong output" "does not have wanted output 'dev'" "$($N build --no-link "$m^out^dev" 2>&1)"
+has "dynamic: outputOf of a string" "needs one: the derivation" "$($N eval --expr 'builtins.outputOf "x" "out"' 2>&1)"
+js=(); for i in 1 2 3 4; do (NFCXX_NIX_STORE=$tmp/ca6 $N build --impure -f ca.nix $all user dynIa --no-link --print-out-paths > co$i 2> ce$i) & js+=($!); done; wait "${js[@]}"
+eq "ca: four processes at once" "1 15 0" "$(cat co? | sort | uniq -c | awk '{ print $1 / 4 }' | sort -u | head -n1) $(sort -u co? | wc -l) $(cat ce? | grep '^building' | sort | uniq -d | wc -l)"
+# with a builder: it gets what has paths of its own once its inputs are there, and nothing else
+mkdir -p ca-ssh/bin ca-ssh/there; ln -s $N ca-ssh/there/nix-store
+printf '#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done; shift 2\nexport NFCXX_NIX_STORE=%s PATH=%s:$PATH\nexec sh -c "$*"\n' $tmp/ca-there $tmp/ca-ssh/there > ca-ssh/bin/ssh; chmod +x ca-ssh/bin/ssh
+o=$(PATH=$tmp/ca-ssh/bin:$PATH NFCXX_NIX_STORE=$tmp/ca7 ce one user user2 'multi^*' c1 c2 --builders "there $($N eval --impure --raw --expr builtins.currentSystem) - 2" --max-jobs 2)
+eq "ca: with a builder" "$(c one user user2 'multi^*' c1 c2)" "$(grep ^/nix/store/ <<<"$o" | head -n 9)"
+eq "ca: what the builder gets" "user on 'ssh://there'" "$(sed -n "s/^building '.*-\([a-z0-9]*\)\.drv' on/\1 on/p" <<<"$o" | sed 's/\.\.\.$//')"
+has "ca: no build here" "which remote builders do not get" "$(PATH=$tmp/ca-ssh/bin:$PATH NFCXX_NIX_STORE=$tmp/ca8 ce one --builders there --max-jobs 0)"
+has "ca: copy by ssh" "does not get to know that '/nix/store/6r2iy86mpsrlyhz18a9ydvsf3qsybjw2-one'" "$(PATH=$tmp/ca-ssh/bin:$PATH $N copy --to ssh://there --impure -f ca.nix one 2>&1)"
+eq "ca: the store is whole" 0 "$($N store verify --all --no-trust > verify 2>&1; echo $?)"
+if command -v nix >/dev/null; then
+  S() { nix --option build-users-group "" "$@"; }; ours="local?root=$NFCXX_NIX_STORE"; theirs="local?root=$tmp/ca-stock"
+  eq "stock: ca, derivations" "$(S eval --store "$theirs" --impure --raw -f ca-eval.nix 2>/dev/null)" "$($N eval --impure --raw -f ca-eval.nix)"
+  eq "stock: ca, paths" "$(S build --store "$theirs" --impure -f ca.nix $all user user2 --no-link --print-out-paths 2>/dev/null | sort)" "$(c $all user user2 | sort)"
+  eq "stock: ca, derivation show" "$(S derivation show --store "$theirs" -f ca.nix multi user imp dyn 2>/dev/null)" "$($N derivation show -f ca.nix multi user imp dyn)"
+  eq "stock: ca, knows what we built" "" "$(S build --store "$ours" --impure -f ca.nix $all user --no-link 2>&1 | grep building)"
+  o=$(NFCXX_NIX_STORE=$tmp/ca-stock ce $all user user2); eq "stock: ca, we know what it built" "" "$(grep building <<<"$o")"
+  S copy --store "$theirs" --to "file://$tmp/ca-theirs" --impure -f ca.nix one user 'multi^*' 2>/dev/null
+  eq "stock: ca, the cache's realisations" "$(cat ca-theirs/realisations/* | sed 's/"signatures":.*//')" "$(cat ca-cache/realisations/* | sed 's/"signatures":.*//')"
+  eq "stock: ca, substitutes from our cache" "" "$(S build --store "local?root=$tmp/ca-stock2" --impure -f ca.nix one user --no-link --option substituters "file://$tmp/ca-cache" --option trusted-public-keys "$key" 2>&1 | grep building)"
+  S build --store "$theirs" --impure -f ca.nix top --no-link 2>/dev/null
+  eq "stock: make-content-addressed" "$(S store make-content-addressed --store "$theirs" --json --impure -f ca.nix top 2>/dev/null)" "$($N store make-content-addressed --json --impure -f ca.nix top 2>/dev/null)"
+  eq "stock: ca, verify our store" 0 "$(S store verify --all --no-trust --store "$ours" > verify 2>&1; echo $?)"
+fi
+export NIX_CONFIG=$plainconf
 
 # --- one store for several processes, stock Nix's too -------------------------------------------------------------------
 cat > s.nix <<'F'

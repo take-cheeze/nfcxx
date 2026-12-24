@@ -188,7 +188,7 @@ bool buildRemotely(const Str &drv, const BuildPlace &p) {
   for (auto &o : outs) locks.push_back(std::make_unique<PathLock>(o));
   if (std::all_of(outs.begin(), outs.end(), [](auto &o) { return store.valid(o); })) return true;
   for (auto &[k, os] : d.inputDrvs)
-    for (auto &o : os) inputs.insert(store.readDrv(k).outputs.at(o).path);
+    for (auto &o : os) inputs.insert(store.builtPath(k, o));
   inputs = store.closure(inputs);
 
   Log log(drv, d.name);

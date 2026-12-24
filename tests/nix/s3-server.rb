@@ -34,7 +34,9 @@ check = lambda do |method, path, headers, body|
   next "RequestTimeTooSkewed" unless date.start_with?(day) && (Time.now - Time.strptime(date, "%Y%m%dT%H%M%S%z")).abs < 900
   sum = headers["x-amz-content-sha256"].to_s
   next "XAmzContentSHA256Mismatch" unless (sum == "UNSIGNED-PAYLOAD" && kind != "private") || sum == OpenSSL::Digest::SHA256.hexdigest(body)
-  canonical = [method, path, "", *names.map { |n| "#{n}:#{headers[n].strip}" }, "", signed, sum].join("\n")
+  # the canonical path is the encoded one of the key, not what was sent
+  key = path.gsub(/%(\h\h)/) { $1.hex.chr }.gsub(%r{[^A-Za-z0-9\-._~/]}) { |c| format("%%%02X", c.ord) }
+  canonical = [method, key, "", *names.map { |n| "#{n}:#{headers[n].strip}" }, "", signed, sum].join("\n")
   scope = "#{day}/#{region}/s3/aws4_request"
   text = ["AWS4-HMAC-SHA256", date, scope, OpenSSL::Digest::SHA256.hexdigest(canonical)].join("\n")
   k = [day, region, "s3", "aws4_request"].reduce("AWS4#{secret}") { |a, b| OpenSSL::HMAC.digest("SHA256", a, b) }
@@ -51,7 +53,7 @@ serve = lambda do |which, client|
   client.write("HTTP/1.1 100 Continue\r\n\r\n") if headers["expect"]
   body = client.read(headers["content-length"].to_i)
   kind = path.split("/")[1]
-  file = File.join(dir, path)
+  file = File.join(dir, path.gsub(/%(\h\h)/) { $1.hex.chr })
   answer = ""
   status =
     if which == 1 then "404 Not Found"

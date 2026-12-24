@@ -23,6 +23,7 @@ std::optional<int> storeCommand(const Str &command, const Strs &pos, int lockFd)
 
 // from main.cpp: the store paths of installables, built first if BUILD, or their derivations; without ARGS the default one if DEF
 extern std::function<StrSet(const Strs &args, bool build, bool drv, bool def)> installablePaths;
+extern std::vector<Realisation> topRealisations;   // of the outputs that it gave last
 // the sets and packages that "search" starts from, with their attribute paths
 extern std::function<std::vector<std::pair<Strs, Value *>>(const Str &installable)> searchRoots;
 

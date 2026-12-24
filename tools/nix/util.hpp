@@ -163,10 +163,12 @@ struct Config {
   bool useRegistries = true;
   Str builders = "@/etc/nix/machines";
   bool buildersUseSubstitutes = false;
+  StrSet features;   // experimental-features: only those that change what a derivation or the store may hold are looked at
   void set(Str key, const Str &val);
   void load();
 };
 extern Config conf;
+void needFeature(const Str &name, const Str &why = "");   // throws when it is not enabled
 Strs curlLogin();   // curl's arguments for netrc-file
 
 // --- the host agent and the namespace ---

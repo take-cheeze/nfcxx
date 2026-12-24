@@ -98,7 +98,7 @@ at $T/s1 copy --from ssh://there --all
 at $T/s1 copy --from ssh://there /nix/store/0123456789abcdfghijklmnpqrsvwxyz-none
 NFCXX_NIX_STORE=$T/other "$TOOL" store sign -k sec -r $m
 echo "as a substituter"
-at $T/s2 --option substituters "ssh://away ssh://there" --option trusted-public-keys "$(cat pub | sed 's/:./:A/')" build $m --no-link
+at $T/s2 --option substituters "ssh://away ssh://there" --option trusted-public-keys "$(cat pub | sed 's/:A/:B/;t;s/:./:A/')" build $m --no-link
 at $T/s2 --option substituters "ssh://there" --option trusted-public-keys "$(cat pub)" build $m --no-link --print-out-paths | sed 's/t-1:[^ ]*/KEY/'
 echo "from one to the other"
 at $T/s3 copy --from ssh://there --to "file://$T/cache?compression=none" $m

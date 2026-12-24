@@ -77,6 +77,12 @@ void parseDrvCtx(const Str &e, Str &drv, Str &out, char &kind) {
   else if (e[0] == '!') {
     size_t p = e.find('!', 1);
     kind = 'b', out = e.substr(1, p - 1), drv = e.substr(p + 1);
+    if (drv[0] == '!') {   // an output of a derivation that is an output: "!B!!A!DRV" is DRV!A and B
+      Str a;
+      char k;
+      parseDrvCtx(Str(drv), drv, a, k);
+      drv += "!" + a;
+    }
   } else kind = 'p', drv = e;
 }
 
@@ -743,7 +749,7 @@ Str coercePath(Value &v, CtxSet &ctx, Pos p) {
   CtxSet c;
   Str s = coerceStr(v, c, p, false, false, true);
   if (s.empty() || s[0] != '/') throw EvalError("string '" + s + "' doesn't represent an absolute path", p);
-  realiseCtx(c);
+  s = realiseCtx(c, s);
   ctx.insert(c.begin(), c.end());
   return s;
 }

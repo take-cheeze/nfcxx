@@ -67,6 +67,13 @@ echo "a public bucket, as a substituter too"
 cp -r objects/private objects/public
 NFCXX_NIX_STORE=$T/s3 try copy --from "s3://public?$at" $p
 NFCXX_NIX_STORE=$T/s4 try --option substituters "s3://nothing?$at s3://public?$at&priority=3" build $p --no-link --print-out-paths
+echo "realisations"
+cat > ca.nix <<'E'
+derivation { name = "ca"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo ca > $out" ]; __contentAddressed = true; outputHashMode = "recursive"; outputHashAlgo = "sha256"; }
+E
+ca=(--extra-experimental-features ca-derivations)
+AWS_PROFILE=files try "${ca[@]}" copy --to "s3://private?$at&secret-key=$T/sec" -f ca.nix
+AWS_PROFILE=files NFCXX_NIX_STORE=$T/s8 try "${ca[@]}" "${own[@]}" --option substituters "s3://private?$at" build -f ca.nix --no-link --print-out-paths
 echo "names"
 for u in "s3://-x" "s3://a b" "s3://b/c" "s3://b?x=1" "s3://b?region=a/b" "s3://b?endpoint=h/x" "s3://b?scheme=file" "s3://b.c?addressing-style=virtual"; do try copy --from "$u" $p; done
 echo "over HTTP"

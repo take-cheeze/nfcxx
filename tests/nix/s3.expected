@@ -87,6 +87,22 @@ bucket GET /nothing/nix-cache-info 404 []
 bucket GET /public/nar/FILE.nar 200 []
 bucket GET /public/nix-cache-info 200 []
 bucket GET /public/sy2l3wa12f5avn84avr0viphyz87aw9r.narinfo 200 []
+realisations
+$ --extra-experimental-features ca-derivations copy --to s3://private?region=eu-test-1&endpoint=localhost:PORT&secret-key=DIR/sec -f ca.nix
+building '/nix/store/fbvgh7sq1j5zxgj86ycl124izn5ygy14-ca.drv'...
+copying 1 paths to 's3://private'...
+bucket GET /private/nix-cache-info 200 [signed]
+bucket HEAD /private/qkcjym7f4s8gzgna572cn811pjqm9cj4.narinfo 404 [signed]
+bucket PUT /private/nar/FILE.nar.xz 200 [signed] application/x-nix-nar
+bucket PUT /private/qkcjym7f4s8gzgna572cn811pjqm9cj4.narinfo 200 [signed] text/x-nix-narinfo
+bucket PUT /private/realisations/sha256%3Acd3fb99ab4ff9a748dba4d04fb9923d0b19103600a14c6381c1402e7419ee295%21out.doi 200 [signed] application/json
+$ --extra-experimental-features ca-derivations --option trusted-public-keys KEY --option substituters s3://private?region=eu-test-1&endpoint=localhost:PORT build -f ca.nix --no-link --print-out-paths
+this path will be fetched (0.0 MiB download, 0.0 MiB unpacked)
+/nix/store/qkcjym7f4s8gzgna572cn811pjqm9cj4-ca
+bucket GET /private/nar/FILE.nar.xz 200 [signed]
+bucket GET /private/nix-cache-info 200 [signed]
+bucket GET /private/qkcjym7f4s8gzgna572cn811pjqm9cj4.narinfo 200 [signed]
+bucket GET /private/realisations/sha256%3Acd3fb99ab4ff9a748dba4d04fb9923d0b19103600a14c6381c1402e7419ee295%21out.doi 200 [signed]
 names
 $ copy --from s3://-x /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
 error: bad bucket name in 's3://-x': an S3 cache is s3://BUCKET

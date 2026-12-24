@@ -17,5 +17,6 @@ void substitutePaths(const StrSet &paths);   // those that a cache has
 // for "copy" from a cache to another place than this store
 std::map<Str, PathInfo> cacheInfos(const Str &url, const StrSet &paths, bool refs);
 void cacheArchive(const Str &path, const std::function<void(const Source &)> &use);
+bool trustedRealisation(const Realisation &r);   // as far as conf asks for it
 Str buildLog(const Str &drv);                                // the kept log, or ""
 void unzstd(const Str &from, const Str &to);                  // files

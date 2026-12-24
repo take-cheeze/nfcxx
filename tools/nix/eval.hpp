@@ -299,8 +299,14 @@ void evalText(const Str &text, const Str &baseDir, Value &out);
 Expr *parseLine(const Str &text, const Str &dir, StaticEnv *senv, bool &binds);   // for "nix repl"
 void forgetFiles();   // evalFile() reads them again
 extern volatile sig_atomic_t interrupted;   // set by "nix repl" when the user presses Control-C
-void parseDrvCtx(const Str &e, Str &drv, Str &output, char &kind);   // kind: 'p' path, 'd' deep, 'b' built output
-void realiseCtx(const CtxSet &ctx);   // builds what the strings refer to (import from derivation)
+// kind: 'p' path, 'd' deep, 'b' built output, of DRV or, when that is an output of a derivation itself, of "DRV!OUTPUT"
+void parseDrvCtx(const Str &e, Str &drv, Str &output, char &kind);
+inline Str outputCtx(const Str &ref, const Str &out) {   // the element for it
+  size_t e = ref.rfind('!');
+  return "!" + out + "!" + (e == Str::npos ? ref : outputCtx(ref.substr(0, e), ref.substr(e + 1)));
+}
+// builds what a string refers to (import from derivation), and gives it with the paths in place of their placeholders
+Str realiseCtx(const CtxSet &ctx, Str s = "");
 void checkAccess(const Str &path);    // pure evaluation reads the store only
 Str printValue(Value &v, int depth = 1000, bool drvAsPath = true);
 Str printName(const Str &s);   // an attribute name, quoted if it has to be
