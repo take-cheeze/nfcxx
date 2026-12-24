@@ -70,6 +70,7 @@ cat > $tmp/b.nix <<'F'
 let sh = name: args: script: derivation ({ inherit name; system = builtins.currentSystem; builder = "/bin/sh"; PATH = "/bin"; args = [ "-e" "-c" script ]; } // args);
 in rec {
   dep = sh "dep" { } "echo dep > $out";
+  modes = sh "modes" { } "mkdir -p $out/a/b; echo > $out/a/f; chmod 111 $out/a/b; chmod 555 $out/a $out";
   multi = sh "multi" { outputs = [ "out" "dev" ]; inherit dep; } "echo $dep > $out; mkdir -p $dev; ln -s $out $dev/out; echo built";
   iso = sh "iso" { inherit dep; } "id -u; cut -d: -f1 /proc/net/dev | sed 1,2d; ls -d /home /root /etc/shadow || true; touch $dep.x || echo no-write; (echo x >> $dep) || echo ro; ls /nix/store; echo $HOME $PWD > $out";
   file = sh "file" { passAsFile = [ "big" ]; big = "BIG"; } "cat $bigPath > $out";
@@ -93,6 +94,7 @@ b()   { $N build -f $tmp/b.nix "$@" 2>&1; }
 out() { cat "$NFCXX_NIX_STORE$($N build -f $tmp/b.nix "$1" --no-link --print-out-paths 2>$tmp/err)" 2>/dev/null || cat $tmp/err; }
 cd $tmp
 o=$(b 'multi^*' -L); has "build" "multi> built" "$o"
+eq "folders of an output are 555" "555 555 555 444" "$(cd "$NFCXX_NIX_STORE$($N build -f $tmp/b.nix modes --no-link --print-out-paths)" && stat -c %a . a a/b a/f | xargs)"
 has "result link" "$NFCXX_NIX_STORE/nix/store/" "$(readlink $tmp/result)"; has "result link of an output" "-multi-dev" "$(readlink $tmp/result-dev)"
 has "references" "-dep" "$($N path-info -r $tmp/result 2>&1)"
 o=$(b iso --no-link -L)

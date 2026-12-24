@@ -214,7 +214,7 @@ void canonicalise(const Str &path) {
   struct stat st;
   if (lstat(path.c_str(), &st) < 0) sysErr("getting status of '" + path + "'");
   if (S_ISDIR(st.st_mode)) {
-    if ((st.st_mode & 0700) != 0700) chmod(path.c_str(), 0700);
+    if ((st.st_mode & 0500) != 0500 && chmod(path.c_str(), st.st_mode = S_IFDIR | 0700) < 0) sysErr("changing mode of '" + path + "'");
     for (auto &n : listDir(path)) canonicalise(path + "/" + n);
   } else if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) throw Error("file '" + path + "' has an unsupported type");
   if (!S_ISLNK(st.st_mode)) {
