@@ -1353,7 +1353,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       case mrb::OP_KEYEND:
         // ArgumentError "unknown keyword" for a key the call gave and the body did not take (vm.c's KEYEND)
         if (c.kdict == 0) throw std::runtime_error("malformed: KEYEND in a body with no keyword parameters");
-        c.line("(eval (call void &\"mrbbc_keyend\" " + c.reg(c.kdict) + "))");
+        c.line("(eval (call void &\"" + std::string(nokey_body(irep) ? "mrbbc_nokey" : "mrbbc_keyend") + "\" " + c.reg(c.kdict) + "))");
         break;
       case mrb::OP_BLKPUSH: {
         // R[a] = the block of this method (vm.c: a nil block is "unexpected yield"); the method's own block (level 0) is %2.
@@ -1468,7 +1468,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // the required and the optional parameters (codegen puts both in it), r is the rest and m2 the post parameters: the
         // array is the m1 values, the elements of the rest (when it holds an array), then the m2 values. The values are the
         // parameters' current values: in a method, its registers 1..; in a block that a method makes directly (level 1, the
-        // method's frame is %3) or a block of such a block (level 2, the home %4), the method's registers, which the block
+        // method's frame is %3) or a deeper one (level 2 and on, the home %4), the method's registers, which the block
         // shares. The keyword hash and the block are the method's R(len+1) and R(len+2) (R(len+1), the block, without
         // keywords), where its prologue leaves them.
         const unsigned m1 = (x[1] >> 11) & 0x3f, r = (x[1] >> 10) & 1, m2 = (x[1] >> 5) & 0x1f, kd = (x[1] >> 4) & 1,
@@ -1478,8 +1478,6 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           c.line("(eval (call void &\"mrbbc_dm_zsuper\"))");
           break;
         }
-        // The method is read at level 1 from a block that a method makes (its frame is %3) and at level 2 from a block that a
-        // block of a method makes (its frame is %4, the home): vm.c's uvenv(lv-1) is the method's env in both.
         if (kind != Kind::Method && (kind != Kind::Block || sh.block_method.count(&irep) == 0)) {
           // outside a method: vm.c's ARGARY raises like SUPER does, at run time
           c.line("(eval (call void &\"mrbbc_no_super\"))");
@@ -1487,7 +1485,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         }
         const bool in_method = kind == Kind::Method && lv == 0;
         const bool in_block = kind == Kind::Block && lv == 1 && sh.depth.at(&irep) == 1 && sh.method_blocks.count(&irep) != 0;
-        const bool in_block2 = kind == Kind::Block && lv == 2 && sh.depth.at(&irep) == 2 && sh.block_method.count(&irep) != 0;
+        const bool in_block2 = kind == Kind::Block && lv >= 2 && static_cast<int>(lv) == sh.depth.at(&irep) &&
+                               sh.frame_owner.at(&irep) == sh.block_method.at(&irep);
         // the counts must be the method's parameters
         const bool plain = in_method || in_block || in_block2;
         const Params mp = plain ? params_of(in_method ? irep : *sh.block_method.at(&irep)) : Params();
@@ -1547,14 +1546,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           // define_method defined it on (mrbbc_dm_super finds the call of the body by its frame), called through the program's
           // dispatcher with the keyword flag
           const unsigned n = x[1] & 0x0f, k = x[1] >> 4;
-          // mrbc compiles a zsuper where no method of parameters encloses it (a class body's block, a method of none) as
-          // super() is (codegen.c's NODE_ZSUPER with ainfo 0): CRuby raises for the one and calls for the other
-          auto bm = sh.block_method.find(&irep);
-          const Params mp = bm != sh.block_method.end() ? params_of(*bm->second) : Params();
-          if (n == 0 && k == 0 && mp.len() + mp.kd == 0) {
-            throw Refused("refused: SUPER of no arguments in a define_method body (super or super(), which the bytecode does "
-                          "not tell apart here) is not lowered yet (pc " + std::to_string(in.pc) + ")");
-          }
+          // (mrbc compiles a zsuper where no method of parameters encloses it as super() is, codegen.c's NODE_ZSUPER with ainfo
+          // 0: both call the superclass method with no arguments, as mruby does. mrbc_rb --mruby41 gives the zsuper an ARGARY,
+          // which raises CRuby's RuntimeError above)
           const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           const unsigned blk = block_reg(x[0], n, k);
           const std::string id = c.fresh(), neg = c.fresh();
@@ -6499,9 +6493,9 @@ void emit_i64_exports(Shared &sh, const LowerOptions &options) {
 }
 
 // The parameter list of a block or a method body, for Proc#arity, parameters and lambda? and Method#arity and parameters
-// (mrbbc_proc_query): "L" (a lambda's or a method's), "P" (a proc's) or "U" (a form it does not describe: `&nil`, `**nil`), then
+// (mrbbc_proc_query): "L" (a lambda's or a method's), "P" (a proc's) or "U" (a form it does not describe: `&nil`), then
 // " kind" or " kind:name" per parameter in order, the kinds and names of CRuby's Method#parameters (req, opt, rest, keyreq,
-// key, keyrest, block; a destructured parameter has no name). The keywords are the body's KARGs in order, a keyword
+// key, keyrest, nokey, block; a destructured parameter has no name). The keywords are the body's KARGs in order, a keyword
 // without a KEY_P test of its name being required.
 std::string param_shape(const mrb::Irep *body, bool lambda) {
   if (body == nullptr) return "U";
@@ -6543,7 +6537,9 @@ std::string param_shape(const mrb::Irep *body, bool lambda) {
     for (const auto &ka : kargs) {
       if (optional.count(ka.second) != 0) out += " key:" + ka.second;
     }
-    if (p.kdict) {
+    if (nokey_body(*body)) {
+      out += " nokey";
+    } else if (p.kdict) {
       const std::string nm = name_of(reg);
       out += " keyrest" + (nm.empty() ? std::string(":**") : nm);
     }

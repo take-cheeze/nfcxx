@@ -924,14 +924,24 @@ module MrbcRb
       self
     end
 
+    # Whether a method body has a super of its own (not one of a def in it).
+    def super_in?(node)
+      return false if node.nil? || node.is_a?(Prism::DefNode)
+
+      node.is_a?(Prism::SuperNode) || node.is_a?(Prism::ForwardingSuperNode) || node.compact_child_nodes.any? { |c| super_in?(c) }
+    end
+
     # A method body (scope_body for def, lambda_body in codegen.c): the parameters are laid out and entered by #parameters (every
     # kind is covered: optional, rest, post-required, keywords, `**rest`, `&block`, `...`, anonymous `*` `**` `&` and
     # destructuring), then the body follows.
     def compile_method(node)
       params = node.parameters
       @in_method = true
-      @enter_label = !(params.nil? && node.equal_loc && node.lparen_loc.nil?) # the fork marks a label after ENTER of a method (see merge_strings)
-      if params.nil? && node.equal_loc && node.lparen_loc.nil?
+      # (extended: `def f = "a" + super` gets the block slot of any method: without it the fork's code reads the operands from
+      # the wrong registers)
+      bare_endless = params.nil? && node.equal_loc && node.lparen_loc.nil? && !(extended? && super_in?(node.body))
+      @enter_label = !bare_endless # the fork marks a label after ENTER of a method (see merge_strings)
+      if bare_endless
         # `def f = expr` has no hidden block slot (verified with mrbc -v: nlocals is 1, unlike `def f() = expr`).
         raise Unsupported, 'endless def without parameters but with locals' unless node.locals.empty?
 
@@ -4867,11 +4877,12 @@ module MrbcRb
       rest = params&.rest
       rest = nil if rest.is_a?(Prism::ImplicitRestNode) # `|a,|` adds nothing
       keyword_rest = params&.keyword_rest
-      keyword_rest = nil if extended? && keyword_rest.is_a?(Prism::NoKeywordsParameterNode) # `**nil`
+      # `**nil`: an unnamed `**` that must be empty (a KEYEND with no named keyword: ArgumentError for one given)
+      nokey = extended? && keyword_rest.is_a?(Prism::NoKeywordsParameterNode)
       block = params&.block
       forwarding = keyword_rest.is_a?(Prism::ForwardingParameterNode)
       raise Unsupported, 'rest parameter' unless rest.nil? || rest.is_a?(Prism::RestParameterNode)
-      raise Unsupported, 'keyword rest parameter' unless keyword_rest.nil? || forwarding ||
+      raise Unsupported, 'keyword rest parameter' unless keyword_rest.nil? || forwarding || nokey ||
                                                           keyword_rest.is_a?(Prism::KeywordRestParameterNode)
       raise Unsupported, 'destructuring parameter' unless (requireds + posts).all? { |r| plain_or_marg?(r) }
       raise Unsupported, 'parameter kind' unless optionals.all?(Prism::OptionalParameterNode) &&
@@ -4879,7 +4890,7 @@ module MrbcRb
       raise Unsupported, 'too many parameters' if [requireds, optionals, posts, keywords].any? { |l| l.size > 0x1f } || numbered > 0x1f
 
       rest_name = forwarding ? :* : (rest && (rest.name || :*))
-      kwrest_name = forwarding ? :** : (keyword_rest && (keyword_rest.name || :**))
+      kwrest_name = forwarding || nokey ? :** : (keyword_rest && (keyword_rest.name || :**))
       nil_block = block.is_a?(Prism::BlockParameterNode) && block.name == NIL_BLOCK_NAME.to_sym
       block_name = forwarding ? :& : (block && !nil_block ? (block.name || :&) : nil)
       required_names = numbered.positive? ? (1..numbered).map { |i| :"_#{i}" } : requireds.map { |r| r.is_a?(Prism::MultiTargetNode) ? nil : r.name }
@@ -4908,6 +4919,7 @@ module MrbcRb
       @ainfo = method_ainfo(requireds.size + optionals.size, rest_name, posts.size, keywords.empty? && !kwrest_name ? [] : [nil], block_name)
       method_optionals(optionals) unless optionals.empty?
       method_keywords(keywords, pre.size, kwrest_name) unless keywords.empty?
+      emit(:KEYEND) if nokey
       emit(:MOVE, local_register(block_name), pre.size + 1) if block_name
       requireds.each_with_index { |r, i| destructure_parameter(r, i + 1) if r.is_a?(Prism::MultiTargetNode) }
       first_post = requireds.size + optionals.size + (rest_name ? 1 : 0) + 1
@@ -6019,6 +6031,12 @@ module MrbcRb
             emit(:LOADNIL, pos + 2) if ainfo[13].zero?
           end
           @sp = pos + (ainfo.odd? ? 2 : 1) # push() for the block, whose register follows the keywords' slot
+        elsif extended? && (scope.nil? || lv.positive?)
+          # in a block, a super that passes nothing is told from `super()` by an ARGARY of no parameters: in a define_method
+          # body it is CRuby's RuntimeError
+          emit(:ARGARY, pos, lv & 0xf)
+          @nregs = [@nregs, pos + 3].max
+          @sp = pos + 1
         else
           @sp = pos
           unless literal

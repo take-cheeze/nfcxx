@@ -97,9 +97,31 @@ constexpr int kXSliceBang = 0, kXRotate = 1, kXRotateBang = 2, kXUnshift = 3, kX
               kXOneP = 34, kXAllP = 35, kXToHash = 36, kXLines = 37, kXCeil = 38, kXConcat = 39, kXInsert = 40, kXProduct = 41,
               kXReverseBang = 42;
 // The mruby core builtins of the Discourse census that no other helper takes (enum mrbbc_core_more): backtrace, exception,
-// a blockless reverse_each, clamp, truncate with digits, and select!, keep_if and filter! with a block.
+// a blockless reverse_each, clamp, truncate with digits, and select!, keep_if and filter! with a block; and the Enumerable and
+// Integer methods of a count, a block or a pattern (core_more_method).
 constexpr int kCmBacktrace = 0, kCmException = 1, kCmReverseEach = 2, kCmClamp = 3, kCmTruncate = 4, kCmSelectBang = 5,
-              kCmKeepIf = 6, kCmFilterBang = 7;
+              kCmKeepIf = 6, kCmFilterBang = 7, kCmMin = 8, kCmMax = 9, kCmMinmax = 10, kCmMinmaxBy = 11, kCmOneP = 12,
+              kCmEachEntry = 13, kCmChunkWhile = 14, kCmCycle = 15, kCmFlatten = 16, kCmFlattenBang = 17, kCmPermutation = 18,
+              kCmFdiv = 19, kCmDigits = 20, kCmPow = 21;
+// The code of a name with n arguments and a block or none, or -1: those whose other counts have a builtin of their own (min,
+// one?, flatten, ...) are here only at the counts it does not take.
+int core_more_method(const std::string &name, unsigned n, bool has_blk) {
+  static const struct {
+    const char *name;
+    int code;
+    char blk;  // 0: without a block, 1: with one, 2: either
+    unsigned lo, hi;
+  } rows[] = {{"min", kCmMin, 1, 0, 1}, {"min", kCmMin, 0, 1, 1}, {"max", kCmMax, 1, 0, 1}, {"max", kCmMax, 0, 1, 1},
+              {"minmax", kCmMinmax, 1, 0, 0}, {"minmax_by", kCmMinmaxBy, 1, 0, 0}, {"one?", kCmOneP, 1, 0, 0},
+              {"one?", kCmOneP, 0, 1, 1}, {"each_entry", kCmEachEntry, 2, 0, 0}, {"chunk_while", kCmChunkWhile, 1, 0, 0},
+              {"cycle", kCmCycle, 2, 0, 1}, {"flatten", kCmFlatten, 0, 1, 1}, {"flatten!", kCmFlattenBang, 0, 1, 1},
+              {"permutation", kCmPermutation, 2, 0, 1}, {"fdiv", kCmFdiv, 0, 1, 1}, {"digits", kCmDigits, 0, 0, 1},
+              {"pow", kCmPow, 0, 1, 2}};
+  for (const auto &r : rows) {
+    if (name == r.name && n >= r.lo && n <= r.hi && (r.blk == 2 || (r.blk == 1) == has_blk)) return r.code;
+  }
+  return -1;
+}
 // The CRuby core builtins of the Discourse census (enum mrbbc_core_extra; append only).
 constexpr int kCxCause = 0, kCxSetBacktrace = 1, kCxBacktraceLocations = 2, kCxFullMessage = 3, kCxLineno = 4, kCxLabel = 5,
               kCxBaseLabel = 6, kCxAbsolutePath = 7, kCxCaller = 8, kCxCallerLocations = 9, kCxCvarGet = 10,
@@ -3976,6 +3998,17 @@ bool body_params(const mrb::Irep &body, Params &p) {
   return (aspec >> 24) == 0;
 }
 
+// Whether a body has a `**nil` parameter: mrbc_rb --mruby41 makes it a `**` parameter whose Hash must be empty, a KEYEND with no
+// named keyword (one with names and a `**` has no KEYEND).
+bool nokey_body(const mrb::Irep &body) {
+  Params p;
+  if (!body_params(body, p) || !p.kdict) return false;
+  for (const mrb::Insn &in : decode_lowered(body)) {
+    if (in.op == mrb::OP_KEYEND) return true;
+  }
+  return false;
+}
+
 // The KARGs of a method's named keywords, in the order declared: each names its keyword and the local that holds its value.
 std::vector<mrb::Insn> named_keywords(const mrb::Irep &method) {
   std::vector<mrb::Insn> out;
@@ -6277,6 +6310,13 @@ void number_sym_ids(Shared &sh) {
         symbol_data(sh, op);
         sh.str_sym_names.insert(op);
       }
+    }
+    // Exception's own methods, which the runtime tells from a def of the name on Object (find_chain_walk)
+    for (const char *name : {"message", "full_message", "detailed_message", "backtrace", "backtrace_locations", "cause", "exception",
+                             "set_backtrace", "inspect"}) {
+      if (sh.sym_ids.count(name) == 0 || sh.defined.count(name) == 0) continue;
+      symbol_data(sh, name);
+      sh.str_sym_names.insert(name);
     }
     auto it = std::stable_partition(order.begin(), order.end(), [&](std::size_t idx) {
       return sh.str_sym_names.count(sh.sym_id_items[idx]) != 0;

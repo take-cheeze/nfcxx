@@ -140,3 +140,6 @@ hash_select_block_args, hash_reject_bang and stop_iteration_builtin are CRuby's 
 hash_enumerable, range_enumerable, struct_index and singleton_computed_name are CRuby's run.
 core_method_lists is CRuby's run.
 sym_name_builtins is CRuby's run.
+define_method_super_none is CRuby's run (the pinned mruby refuses super in a define_method body of a class body; a bare `super` there is lowered as `super()`, since mrbc writes both alike).
+zsuper_deep_block, enum_count_block, array_max_arity, int_digits_pow, proc_curry_compose and method_builtin_object are CRuby's run (the pinned mruby's super in a block passes no block, and it has no min(n), curry, digits or Integer#method).
+exception_own_message and rterr/exception_own_message and exception_own_to_s are CRuby's run (the pinned mruby's message does not call a program's to_s).

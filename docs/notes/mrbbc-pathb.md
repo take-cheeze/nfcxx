@@ -3757,8 +3757,8 @@ In a define_method body and the blocks in it, as in CRuby:
 - A zsuper is CRuby's RuntimeError `implicit argument passing of super from method defined by define_method() is not
   supported. Specify all arguments explicitly.` (`mrbbc_dm_zsuper`, at its ARGARY). mrbc compiles a zsuper with ARGARY only
   when a method of parameters encloses it; elsewhere (a class body, a method of none) it compiles `super` as it compiles
-  `super()`, so a SUPER of no arguments there is refused (`err/define_method_super.rb`): the one raises in CRuby, the other
-  calls.
+  `super()`, and both call (`define_method_super_none.rb`). `mrbc_rb --mruby41` writes an ARGARY of no parameters for the
+  bare one, which raises (`tests/mrbbc/gem_forms/nokey_parameter.rb`).
 - `yield` and `block_given?` read the block of the method the body was made in, as any block's do (CRuby's: not the block
   the defined method's call gives, which only a `&b` parameter takes). A body made in a class body has none (its
   `block_given?` is false; its `yield` is CRuby's SyntaxError), one made in a method has that method's, also after the
@@ -3767,8 +3767,7 @@ In a define_method body and the blocks in it, as in CRuby:
   one in a block value used as the body (`define_method(:m, &b)`) too (`mrbbc_dm_call` takes a break whose target is the
   frame the block was made in).
 
-Refused in a define_method body: a `&nil` parameter, and a SUPER of no arguments where mrbc does not tell a zsuper from
-`super()` (above). A name made at run time (`define_method("#{n}?")`) is defined, but self calls of it are not
+Refused in a define_method body: a `&nil` parameter. A name made at run time (`define_method("#{n}?")`) is defined, but self calls of it are not
 lowered (the closed world needs the name); `__send__`, `send` and `public_send` reach it.
 
 `proc { ... }` (a self call with a literal block, the program not defining `proc`) is the block itself, as `Proc.new` is in
@@ -4328,7 +4327,8 @@ unlimited with a rest; a lambda or a method gives min when min == max, a proc mi
 `**` and `&` are named so. A block is a lambda when it is a `->` body or the literal block of `lambda { }` (or made
 strict by `mrbbc_lambda`). A block given as `&:name` (a Symbol here) is Symbol#to_proc's lambda: arity -2,
 `[[:req], [:rest]]`. A Method of a builtin has unnamed parameters by its arity, an accessor's by its counts.
-`lambda?` of a Method value and a block with `&nil` or `**nil` raise NotImplementedError. `proc_arity.rb` (CRuby's
+`lambda?` of a Method value and a block with `&nil` raise NotImplementedError. A `**nil` parameter (`--mruby41`) is
+`nokey`: keywords given to the body are CRuby's ArgumentError (`mrbbc_nokey`, at its KEYEND). `proc_arity.rb` (CRuby's
 output, `.want`).
 
 - `BLOCK a b` fills a 32-byte closure in a slot of the caller's frame (`mrbbc_block`: the block number, a copy of R(0)

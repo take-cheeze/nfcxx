@@ -461,6 +461,8 @@ void mrbbc_method_query(MV *dst, const MV *recv, int which);
  * lists (bshapes: mrbbc_blk_shapes, a line per block; mshapes: mrbbc_meth_shapes, a line per method; mrb_lower.cpp's
  * param_shape). */
 void mrbbc_proc_query(MV *dst, const MV *recv, int which, const char *bshapes, const char *mshapes);
+/* Proc#curry(count) (count nil: the arity's required arguments), with the shapes mrbbc_proc_query reads */
+void mrbbc_curry(MV *dst, const MV *recv, const MV *count, const char *bshapes, const char *mshapes);
 /* argv[0][] and argv[0][argv[1], ..., argv[argc]] for a count no builtin [] takes (0, or 3 and more): a Proc's or a Method's
  * call; ArgumentError for an Array, a String or a Hash, NoMethodError for any other value. */
 void mrbbc_aref_any(MV *dst, MV *argv, long argc);
@@ -602,6 +604,7 @@ void mrbbc_ary_elt(MV *dst, const MV *ary, long i);
 void mrbbc_key_p(MV *dst, const MV *kdict, const char *name);
 void mrbbc_karg(MV *dst, const MV *kdict, const char *name);
 void mrbbc_keyend(const MV *kdict);
+void mrbbc_nokey(const MV *kdict); /* a body with `**nil` was given keywords */
 void mrbbc_karg_req(MV *dst, const MV *kdict, const char *name, long body);
 void mrbbc_reqkw(const char *table);
 
@@ -1462,7 +1465,6 @@ void mrbbc_hash_update(MV *dst, const MV *recv, const MV *other);
 void mrbbc_hash_merge(MV *dst, const MV *recv, const MV *other);
 void mrbbc_hash_merge_blk(MV *dst, const MV *recv, const MV *other, const MV *blk, int bang);
 void mrbbc_bigint_lit(MV *dst, const unsigned char *rec, long len);
-void mrbbc_ary_max_blk(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_ary_index_blk(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_ary_rindex_blk(MV *dst, const MV *recv, const MV *blk);
 /* Dir.foreach(path) { |entry| }: Dir.entries(path) yielded one at a time, then nil. argv is the receiver and the path. */
@@ -1543,9 +1545,13 @@ long mrbbc_splat_name_argc(const MV *ary);
  * backtrace (one String, the program's name: the runtime keeps no locations) and Exception#exception (itself, or a clone with
  * a String message), reverse_each without a block (an Array of the elements from the last, as the other blockless
  * iterators), Comparable#clamp(min, max) and clamp(range) of an Integer, a Float or a String, Integer#truncate and
- * Float#truncate with digits, and select!, keep_if and filter! with a block (blk: the block, or nil; args are R[a+1] on). */
+ * Float#truncate with digits, select!, keep_if and filter! with a block, and from MRBBC_CM_MIN the forms of a count, a block
+ * or a pattern (min(n), one? { }, flatten(n) ...; core_more_method in mrb_lower.cpp). blk: the block, or nil; args are R[a+1] on. */
 enum mrbbc_core_more { MRBBC_CM_BACKTRACE, MRBBC_CM_EXCEPTION, MRBBC_CM_REVERSE_EACH, MRBBC_CM_CLAMP, MRBBC_CM_TRUNCATE,
-                       MRBBC_CM_SELECT_BANG, MRBBC_CM_KEEP_IF, MRBBC_CM_FILTER_BANG };
+                       MRBBC_CM_SELECT_BANG, MRBBC_CM_KEEP_IF, MRBBC_CM_FILTER_BANG, MRBBC_CM_MIN, MRBBC_CM_MAX,
+                       MRBBC_CM_MINMAX, MRBBC_CM_MINMAX_BY, MRBBC_CM_ONE_P, MRBBC_CM_EACH_ENTRY, MRBBC_CM_CHUNK_WHILE,
+                       MRBBC_CM_CYCLE, MRBBC_CM_FLATTEN, MRBBC_CM_FLATTEN_BANG, MRBBC_CM_PERMUTATION, MRBBC_CM_FDIV,
+                       MRBBC_CM_DIGITS, MRBBC_CM_POW };
 void mrbbc_core_more(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
 /* The CRuby core builtins of the Discourse census (mrbbc_core_extra; the codes of mrb_lower.cpp's kCx*, append only):
  * Exception#cause, set_backtrace, backtrace_locations and full_message, Thread::Backtrace::Location's lineno, label,
