@@ -142,6 +142,9 @@ module NfcxxMrbbc
                          scripts/pathb-a64-thunks.rb scripts/pathb-x87-thunks.rb scripts/pathb-ssa-split.rb
                          scripts/pathb-ssa-build],
                stale: [], status: false, script: "pathb-ssa-build"),
+    # the profile half of "nfcxx nix" (docs/notes/nix.md), which build/nfcnix starts through scripts/nfcxx-nix-profile
+    Helper.new(name: "nfcxx-nix-profile", var: "NFCXX_NIX_PROFILE_BACKEND", build: %w[scripts/nfcxx-nix-profile.rb], stale: [],
+               status: false, script: "nfcxx-nix-profile.rb"),
     # (add further helpers here, one entry each)
   ].freeze
 

@@ -44,7 +44,11 @@ A link named `nix` to `build/nfcnix` works as the command itself.
   `sandbox = false` is ignored and `__noChroot` refused.
 - **develop** (`develop.cpp`) builds a copy of the derivation whose script sources stdenv's setup and writes the variables and
   functions as JSON, as Nix does.
-- **profile** (`main.cpp`): a content-addressed tree of links with Nix's `manifest.json` (version 3), one generation link for each
+- **profile** (`scripts/nfcxx-nix-profile.rb`, Ruby): nfcnix starts it inside the namespace and answers its requests, "build
+  these" and "install this tree", as JSON lines over two pipes (the protocol is at the head of the script; `Helper` in
+  `main.cpp`). The Nix language, the builds and the store's database stay in C++. The script runs as a native program compiled
+  by mrbbc when that build is fresh (`bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-nix-profile`), else under
+  Ruby, about 15 ms slower for each command; `NFCXX_NIX_PROFILE_BACKEND=auto|ruby|mrbbc` picks. A profile is a content-addressed tree of links with Nix's `manifest.json` (version 3), one generation link for each
   change in `nix/var/nix/profiles`. The programs of the current generation get scripts in `STORE/bin` that run them through
   `enter` (about 20 ms per start); arguments, standard streams, signals and the exit code pass through. The scripts name
   `build/nfcnix` by its path: after moving the checkout, run any `profile add` again.

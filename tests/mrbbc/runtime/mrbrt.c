@@ -5275,6 +5275,8 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "FrozenError") == 0) return builtin_cls(BC_FROZEN_ERROR);
   if (strcmp(name, "Exception") == 0) return builtin_cls(BC_EXCEPTION);
   if (strcmp(name, "SystemExit") == 0) return builtin_cls(BC_SYSTEM_EXIT);
+  if (strcmp(name, "SignalException") == 0) return builtin_cls(BC_SIGNAL_EXCEPTION);
+  if (strcmp(name, "Interrupt") == 0) return builtin_cls(BC_INTERRUPT);
   if (strcmp(name, "StandardError") == 0) return builtin_cls(BC_STANDARD_ERROR);
   if (strcmp(name, "RuntimeError") == 0) return builtin_cls(BC_RUNTIME_ERROR);
   if (strcmp(name, "Encoding") == 0) return builtin_cls(BC_ENCODING);
@@ -14072,7 +14074,7 @@ RT_SHARED MClass *builtin_cls(int k) {
                                                 "NoMatchingPatternError", "RegexpError", "ScriptError",
                                                 "NotImplementedError", "IOError", "EOFError", "RangeError", "WeakRef", "WeakRef::RefError",
                                                 "FloatDomainError", "Signal", "Pathname", "Thread::Queue", "Rational", "Enumerator",
-                                                "SystemExit", "UnboundMethod", "Class", "KeyError"};
+                                                "SystemExit", "UnboundMethod", "Class", "KeyError", "SignalException", "Interrupt"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER || k == BC_FLOAT || k == BC_COMPLEX || k == BC_RATIONAL ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -14096,6 +14098,9 @@ RT_SHARED MClass *builtin_cls(int k) {
   if (k == BC_SCRIPT_ERROR) sup = builtin_cls(BC_EXCEPTION);
   /* exit's, outside StandardError too */
   if (k == BC_SYSTEM_EXIT) sup = builtin_cls(BC_EXCEPTION);
+  /* only for a rescue that names them: a signal ends a compiled program, nothing raises them */
+  if (k == BC_SIGNAL_EXCEPTION) sup = builtin_cls(BC_EXCEPTION);
+  if (k == BC_INTERRUPT) sup = builtin_cls(BC_SIGNAL_EXCEPTION);
   if (k == BC_NOT_IMPLEMENTED_ERROR) sup = builtin_cls(BC_SCRIPT_ERROR);
   /* the singleton class values (mrbbc_singleton_class): objects of a hidden class that is a Class for the lookup of methods
    * (those the program defines on Module, Class and Object) and reports Class as its own */

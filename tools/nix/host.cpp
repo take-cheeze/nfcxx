@@ -297,12 +297,20 @@ void enterNamespace(int, char **) {
   buildRoot(storeRoot, mp);
 }
 
-void execInStore(const Strs &argv, const StrMap &env) {
+static void overlayHostStore() {
   if (hostHasStore) {
     Str opt = "lowerdir=/nix/store:/.host-nix/store";
     if (mount("overlay", "/nix/store", "overlay", MS_RDONLY, opt.c_str()) < 0)
       warnMsg(Str("the host's own /nix/store is hidden in this environment (overlay mount: ") + strerror(errno) + ")");
   }
+}
+// for a child of this process: its own mount namespace, so that this one keeps writing to the store
+void showHostStore() {
+  if (hostHasStore && unshare(CLONE_NEWNS) == 0) overlayHostStore();
+}
+
+void execInStore(const Strs &argv, const StrMap &env) {
+  overlayHostStore();
   // a killed "nfcxx nix run" does not leave its program behind: the setting is the calling thread's, and outlives an exec
   prctl(PR_SET_PDEATHSIG, SIGTERM);
   signal(SIGPIPE, SIG_DFL);

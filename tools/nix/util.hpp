@@ -146,6 +146,7 @@ extern bool hostHasStore;   // the host has a populated /nix/store of its own
 Str hostPath(const Str &p);   // a path as host programs see it: /nix/... is under storeRoot
 void enterNamespace(int argc, char **argv);   // returns in the child only
 [[noreturn]] void execInStore(const Strs &argv, const StrMap &env);   // the last step of run, shell and develop
+void showHostStore();   // in a forked child that runs a host program inside the namespace: the host's store under ours
 struct RunResult {
   int status = 0;
   Str out, err;

@@ -542,6 +542,8 @@ The hosted runtime (libuv and posix) has, with CRuby's values and errors:
 - `File.readlink`, `fork` and `Process.fork` (with and without a block), and `syscall` (Linux: Integers and Strings; the kernel
   writes into an unfrozen String).
 
+`Interrupt` and `SignalException` can be named in a `rescue`, but nothing raises them: a signal ends a compiled program.
+
 A program that defines one of these names, or a class `IO`, `File` or `Process` of its own, gets its own: the receiver
 decides at run time, and a self call binds to the host only when the program has no such method
 (`tests/mrbbc/host_io/own_methods.rb`, `reopened.rb`).
