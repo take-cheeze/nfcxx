@@ -111,7 +111,7 @@ rescue SystemCallError
 end
 
 BSF_SUPPORTED = probe_bsf
-GC.compact if GC.respond_to?(:compact)
+GC.compact if GC.respond_to?(:compact) && MEMO_DIR   # (for the builds to come: a build's own worker has one)
 
 def read_request(io)
   count = io.gets("\0")

@@ -126,7 +126,7 @@ backend_request() {
 # runs, and both stages then run in that one process, where they were two started one after the other. It keeps nothing
 # between builds (no memo) and ends with this one. NFCXX_BACKEND_WORKER=0 gives the two processes back.
 backend_start() {
-  [ "${NFCXX_BACKEND_WORKER:-}" != 0 ] && [ -z "${NFCXX_MRUSTC_BACKEND_SESSION:-}" ] && [ -n "$cache_state" ] || return 0
+  [ "${NFCXX_BACKEND_WORKER:-}" != 0 ] && [ -z "${NFCXX_MRUSTC_BACKEND_SESSION:-}" ] && [ -n "${cache:-}" ] || return 0
   [ -d "$cache/mrustc/ssa" ] && [ "${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto}" = auto ] || return 0
   [ -z "${NFCXX_CACHE_ONESHOT:-}" ] && [ -z "${NFCXX_SSA_OBJECT_CACHE:-}" ] && [ "${BASH_VERSINFO[0]}" -ge 4 ] || return 0
   tool_path mkfifo && "$REPLY" "$tmp/backend-in" "$tmp/backend-out" 2>/dev/null || return 0
@@ -161,20 +161,31 @@ translator_run() {
 }
 
 # The program: mrustc writes the monomir dump ($1/prog.mir); the binary it also builds is not used.
+# $2 is empty, or exec in a subshell of its own (so that a signal to it is one to mrustc).
 run_mrustc() {
-  MRUSTC_TARGET_VER=${MRUSTC_TARGET_VER:-1.90} "$mrustc" "$src" -o "$1/prog" -L "$std" --edition 2021 \
+  # shellcheck disable=SC2086
+  MRUSTC_TARGET_VER=${MRUSTC_TARGET_VER:-1.90} ${2:-} "$mrustc" "$src" -o "$1/prog" -L "$std" --edition 2021 \
     -C codegen-type=monomir ${extra[@]+"${extra[@]}"} >"$tmp/mrustc.log" 2>&1
 }
-# With a cache directory that nothing has filled, the lookup cannot hit, and it digests megabytes of toolchain and
-# library for the first time: the frontend runs beside it. (In a directory of its own: the lookup of a program with
-# modules looks for prog.mir.)
+# The frontend runs beside the lookup where that will miss. With a cache directory that nothing has filled it cannot hit
+# (and it digests megabytes of toolchain and library for the first time); a source that is newer than the program is an
+# edit, and when it hits after all (a file that was only touched, or an edit taken back) frontend_stop ends what was
+# started. (In a directory of its own: the lookup of a program with modules looks for prog.mir.)
 early_frontend=""
 frontend_start() {
-  [ ! -e "$cache/mrustc" ] && [ -z "${NFCXX_MRUSTC_SESSION_DIR:-}" ] || return 0
+  [ -z "${NFCXX_MRUSTC_SESSION_DIR:-}" ] && [ -z "${MRUSTC_NFCC_KEEP:-}" ] || return 0
+  [ ! -e "$cache/mrustc" ] || { [ -f "$out" ] && [ "$src" -nt "$out" ]; } || return 0
   mkdir "$tmp/early" || return 0
+  backend_start
   translator_start
-  run_mrustc "$tmp/early" &
+  run_mrustc "$tmp/early" exec &
   early_frontend=$!
+}
+frontend_stop() {
+  [ -n "$early_frontend" ] || return 0
+  kill "$early_frontend" 2>/dev/null || true
+  wait "$early_frontend" 2>/dev/null || true   # (it writes into the directory that the end of this build removes)
+  early_frontend=""
 }
 compile_frontend() {
   if [ -n "${NFCXX_MRUSTC_SESSION_DIR:-}" ]; then
@@ -217,6 +228,7 @@ if [ -n "${NFCXX_CACHE:-}" ]; then
   frontend_start
   cache_state=$(cache_request lookup "${cache_args[@]}") || cache_state=""
   link_out=""
+  case $cache_state in hit|hit_linked) frontend_stop ;; esac
   [ "$cache_state" != hit_linked ] || exit 0
 fi
 

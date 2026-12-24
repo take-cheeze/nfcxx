@@ -1,0 +1,1 @@
+A standalone edit build on the Rust route starts the frontend and its worker beside the cache lookup when the source is newer than the program. An edit of a leaf function of `tests/mrustc/speed.rs -O` takes a median of 185 ms where it took 206, and one of `main` 268 ms where it took 289.

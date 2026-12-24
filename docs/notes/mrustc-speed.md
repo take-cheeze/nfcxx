@@ -794,6 +794,23 @@ Tried on the SSA step, and not kept:
 - The runtime of the helpers at `-O3`, with `-march=native` and with a profile of the translator's run: 90 to 104 ms of CPU
   for a part in each, and 96 to 102 as it is. The profile of the helper is flat (the first function, malloc's, has 3%).
 
+## Around the stages of an edit
+
+A standalone edit's trace (a leaf function of `speed.rs -O`, about 205 ms): the lookup 18 to 27 ms, the frontend 50, the
+translator 36 and the SSA step 18 in the build's worker, the assembler 7, the link 40. An edit of `main` adds about 75, as
+`main` is the largest function: 45 to 50 ms and 75 to 83 for the two stages, with a flat profile.
+
+- A source that is newer than the program is an edit, so the frontend and the worker start beside the lookup
+  (`frontend_start`). When it hits after all, a file that was only touched or an edit taken back, `frontend_stop` ends them.
+- A build's own worker does not compact its heap, which is for the builds that a session's worker has to come.
+
+Eleven alternated edits of each kind (rustc: about 170 ms), medians: a leaf function 185 ms against 206, `main` 268 against
+289. A hit takes 46 ms as before, touched or not.
+
+Tried on the link and not kept: calling mold without `cc` (3.5 ms), and the library's 20 objects linked into one with their
+34,568 sections merged into 19 (4 ms, or 5.5 without the local symbols), as more than half of mold's time is not their
+reading. `--gc-sections` takes 8 ms more and one thread 15.
+
 ## In CI
 
 The `mrustc` job of `.github/workflows/ci.yml` runs `tests/mrustc/run-all.sh`: every suite of the route, four at a time,

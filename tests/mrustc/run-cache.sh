@@ -324,4 +324,25 @@ sed -i.bak 's/x + 3/x + 4/' main.rs
 "$driver" --cache=filled --cache-log=cache.log main.rs -o program
 [[ $(./program) == 19 ]]
 grep -Eq '^mrustc-asm-emit restored=[1-9]' cache.log || { cat cache.log; exit 1; }
+# A source that is newer than the program starts the frontend beside the lookup. When the lookup hits after all, a file that
+# was only touched or an edit taken back, the program is the cache's and nothing that was started is left.
+cp main.rs kept.rs
+for change in none touch edit back; do
+  case $change in
+    touch) touch main.rs ;;
+    edit) sed -i.bak 's/x + 4/x + 5/' main.rs ;;
+    back) cp kept.rs main.rs ;;
+  esac
+  : >cache.log
+  TMPDIR=$PWD/tmps "$driver" --cache=filled --cache-log=cache.log main.rs -o program
+  if [ $change = edit ]; then
+    grep -q '^mrustc miss ' cache.log
+    [[ $(./program) == 20 ]]
+  else
+    grep -q '^mrustc hit ' cache.log || { cat cache.log; exit 1; }
+    [[ $(./program) == 19 ]]
+  fi
+done
+for _ in $(seq 100); do [ -n "$(ls tmps)" ] || break; sleep 0.1; done
+[ -z "$(ls tmps)" ] || { echo "left behind: $(ls tmps)"; exit 1; }
 echo "mrustc cache checks passed"
