@@ -18,3 +18,4 @@
 - mrbbc: a `WeakRef` forwards the methods it has none of itself, and `respond_to?`, to its object (ActiveRecord's pool reaper).
 - `scripts/mrbbc-eval-units.rb`: the row reader that mini_sql evaluates for each list of columns has no recorded source for the columns
   of another database; the closed world builds it from the string (`ROW_READER`).
+- mrbbc: `super` in a program's own `freeze`, and `remove_const` of a constant whose autoload still waits (it loads nothing).

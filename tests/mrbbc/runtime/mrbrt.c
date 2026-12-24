@@ -4934,6 +4934,11 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
     super_builtin_name = name;
     return -1;
   }
+  /* Kernel#freeze (delegate.rb's Delegator#freeze, a value object's that freezes its parts first): mrbbc_super_builtin */
+  if (strcmp(name, "freeze") == 0 && argc == 0 && kw == 0 && kind == OWNER_INSTANCE) {
+    super_builtin_name = name;
+    return -1;
+  }
   /* super in a program's respond_to?(name[, include_all]): Object's (the builtin: mrbbc_super_builtin) */
   if (strcmp(name, "respond_to?") == 0 && (argc == 1 || argc == 2) && kw == 0 && kind == OWNER_INSTANCE) {
     super_builtin_name = name;
@@ -28557,6 +28562,10 @@ void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw) {
     rc_fput(dst, bool_value(0));
     return;
   }
+  if (strcmp(name, "freeze") == 0) {
+    mrbbc_send0(dst, &argv[0], MRBBC_M_FREEZE);
+    return;
+  }
   if (BY_NAME(name, RESPOND_TO, "respond_to?")) {
     mrbbc_respond_to(dst, &argv[0], &argv[1], argc >= 2 ? &argv[2] : NULL, argc);
     return;
@@ -41845,6 +41854,17 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
           class_remove(cls_of(&v), 1);
           meth_epoch++;
           rc_push_item(dst, v);
+          return;
+        }
+      }
+      {
+        /* an autoload whose file waits is forgotten, and nothing is loaded (Sidekiq replaces ActiveJob's adapter) */
+        MConst *e = autoload_entry(cls_of(recv), key);
+        if (e != NULL) {
+          check_mutable(recv);
+          rc_set_item(&e->val, nil_value());
+          autoloads_waiting--;
+          rc_fput(dst, nil_value());
           return;
         }
       }

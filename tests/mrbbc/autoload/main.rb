@@ -107,4 +107,11 @@ end
 Object.autoload(:Chamber, lib("chamber.rb"))
 Namespaces::WAITING[:Chamber] = [:Seat, "lib/chamber/seat.rb"] # (the autoload was a const_added too)
 p Chamber.new.seats
+# remove_const of a constant whose file waits loads nothing, and a class of the name is a new one
+Object.autoload(:Unwanted, lib("never.rb"))
+p Object.const_defined?(:Unwanted), Object.send(:remove_const, :Unwanted), Object.const_defined?(:Unwanted)
+class Unwanted
+  def self.own = :own
+end
+p Unwanted.own
 puts LOG
