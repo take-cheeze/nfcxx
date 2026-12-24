@@ -247,7 +247,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // the file's index in the module's table (root_frame) above the line's 20 bits
         std::uint16_t file = 0;
         const int line = mrb::dbg_line(irep, in.pc, &file);
-        if (line > 0 && line < (1 << 20)) store_int_const(c, c.reg(c.nregs - 1), (static_cast<long long>(c.bt_label) << 32) | (static_cast<long long>(file) << 20) | line);
+        if (line > 0 && line < (1 << 20)) store_int_const(c, c.reg(c.nregs - 1), (static_cast<long long>(c.bt_label) << 40) | (static_cast<long long>(file) << 20) | line);
       }
     }
     const std::vector<std::uint32_t> &x = in.args;
@@ -1071,10 +1071,12 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         break;
       }
       case mrb::OP_UNDEF: {
-        if (kind != Kind::Main && kind != Kind::Class && !(kind == Kind::Block && sh.class_blocks.count(&irep) != 0))
+        // (a block of no method, as ALIAS's: self's method when self is a class at run time)
+        const bool loose_block = kind == Kind::Block && sh.class_blocks.count(&irep) == 0 && sh.block_method.count(&irep) == 0;
+        if (kind != Kind::Main && kind != Kind::Class && !(kind == Kind::Block && sh.class_blocks.count(&irep) != 0) && !loose_block)
           throw Refused("refused: UNDEF outside a class body or the main program (pc " + std::to_string(in.pc) + ")");
         const std::string name = sym_at(irep, x[0], in.pc);
-        const int singleton = sh.sclass_bodies.count(&irep) != 0 ? 1 : 0;
+        const int singleton = sh.sclass_bodies.count(&irep) != 0 || (loose_block && sh.instance_blocks.count(&irep) != 0) ? 1 : 0;
         c.line("(eval (call void &\"mrbbc_undef\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" (const int " +
                num(singleton) + ")))");
         break;
@@ -1156,7 +1158,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                                ") (const int " + num(flags) + ")";
         if (singleton) {
           c.line("(eval (call void &\"mrbbc_def_singleton\" " + c.reg(sdef_recv) + " " + sym_cstr(sh, name) + " " + id + "))");
-        } else if (class_block) {
+        } else if (class_block || block_def) {
           c.line("(eval (call void &\"mrbbc_def_in_block\" " + c.reg(0) + " " + sym_cstr(sh, name) + " " + id +
                  " $\"visibility\"))");
         } else if (sh.sclass_bodies.count(&irep) != 0) {
@@ -2528,17 +2530,22 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         }
         // A program that defines include or extend (Concurrent::ReInclude) still means the builtin for a self that has no
         // method of the name (a class body): the call is looked up on self as an explicit one, then the builtin answers.
+        // (an include of a `class << self` body is its singleton class's: the module's included gets that class)
+        const bool scl_include = name == "include" && sh.sclass_bodies.count(&irep) != 0;
+        const std::string scl_self = "(eval (call void &\"mrbbc_singleton_class\" " + c.reg(x[0]) + " " + c.reg(0) + "))";
         if ((name == "include" || name == "extend") && sh.defined.count(name) != 0 && k == 0 && n >= 1 && n != 15 &&
             in.op != mrb::OP_SSENDB) {
-          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          if (scl_include) c.line(scl_self);
+          else c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, false);
           break;
         }
         if ((name == "include" || name == "extend") && sh.defined.count(name) == 0 && k == 0 && n >= 1 &&
             in.op != mrb::OP_SSENDB) {
-          const int mode = (name == "extend" || (name == "include" && sh.sclass_bodies.count(&irep) != 0)) ? 1 : 0;
+          const int mode = name == "extend" ? 1 : 0;
           const CallArgs ca = emit_call_args(c, "incargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
-          c.line("(eval (call void &\"mrbbc_include\" " + c.reg(x[0]) + " " + c.reg(0) + " " + ca.argv + " " + ca.argc +
+          if (scl_include) c.line(scl_self);
+          c.line("(eval (call void &\"mrbbc_include\" " + c.reg(x[0]) + " " + c.reg(scl_include ? x[0] : 0) + " " + ca.argv + " " + ca.argc +
                  " (const int " + num(mode) + ")))");
           break;
         }
@@ -2597,7 +2604,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // deep_merge! merge!, autoload's name, mattr_reader's singleton_class?): the program defines none, so self's call of
         // one is the core method, and a self with none raises NoMethodError, as CRuby's.
         const bool core_self_name = name == "merge!" || name == "slice" || name == "name" || name == "singleton_class?" ||
-                                    name == "__autoload_note";
+                                    name == "__autoload_note" || name == "__autoload_path";
         // (a builtin's name the program defines for other classes too: the call looks the name up on self at run time, as an
         // explicit call does, and the core method answers when no def of the core class does)
         if ((sh.defined.count(name) == 0 || (mruby_builtin_name(name) && core_class_scope(sh, irep))) && kind != Kind::Main &&
@@ -3404,8 +3411,10 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           c.line("(eval (call void &\"mrbbc_setconst_object\" " + sym_cstr(sh, cn) + " " + c.reg(x[0]) + "))");
           break;
         }
+        const bool own_ary = sets_own_array(sh, irep, insns, idx);
+        if (own_ary) c.line("(eval (call void &\"mrbbc_ary_own\" " + c.reg(x[0]) + "))");
         // Syms[b] = R[a] in the class body (self is the class), or at the top level (the object's constants)
-        if (const_rom) {
+        if (const_rom && !own_ary) {
           // CONST_ROM: R[a] holds an immediate the lowering knows (an Integer it tracks, or the nil, true or false loaded
           // just before), so the constant may be a static node (mrbbc_setconst_rom checks the value it is given)
           std::uint64_t w = 0;
@@ -5152,6 +5161,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // as the SETCONST case lowers it in the main program and in a class body (not a `class << self` one)
         const bool main = kind == Kind::Main;
         if (!main && (kind != Kind::Class || sh.sclass_self.count(&irep) != 0 || sh.sclass_bodies.count(&irep) != 0)) return false;
+        if (sets_own_array(sh, irep, insns, static_cast<std::size_t>(&d - insns.data()))) return false;
         const std::string cname = sym_at(irep, y[1], d.pc);
         const int k = lit_name(sh, symbol_data(sh, cname));
         if (k > 0xffff) return false;
@@ -6381,7 +6391,11 @@ std::string param_shape(const mrb::Irep *body, bool lambda) {
   long reg = 1;
   for (long i = 0; i < p.req; ++i) out += " req" + name_of(reg++);
   for (long i = 0; i < p.opt; ++i) out += " opt" + name_of(reg++);
-  if (p.rest != 0) out += " rest" + name_of(reg++);
+  if (p.rest != 0) {
+    // (the rest that `|a,|` stands for is no parameter)
+    const std::string nm = name_of(reg++);
+    if (nm != ":,") out += " rest" + nm;
+  }
   for (long i = 0; i < p.post; ++i) out += " req" + name_of(reg++);
   if (p.kd != 0) {
     std::set<std::string> optional;

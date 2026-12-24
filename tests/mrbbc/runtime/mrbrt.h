@@ -778,6 +778,7 @@ void mrbbc_instance_exec(MV *dst, MV *argv, long argc, const MV *blk);
 int mrbbc_instance_exec_kw(MV *dst, MV *argv, long argc, const MV *blk, long kw, const char *bshapes);
 /* recv.call(args, **kw) of a block value or a Method: as mrbbc_instance_exec_kw, with the block's own self. */
 int mrbbc_call_kw(MV *dst, MV *argv, long argc, const MV *recv, long kw, const char *bshapes);
+int mrbbc_call_kw_blk(MV *dst, MV *argv, long argc, const MV *recv, long kw, const char *bshapes, const MV *given);
 /* Array#sort! of no block (in place; *dst gets the receiver), Array#push(*ary), Kernel#rand (argv[1..argc]) and Array#sample
  * (argv[1..argc]: none or a count). */
 void mrbbc_ary_sort_bang(MV *dst, const MV *recv);
@@ -1040,6 +1041,7 @@ long mrbbc_ary_len(const MV *ary);
 void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx);
 /* mrbbc_getidx(a, a, a + 1): GETIDX's R[a] = R[a][R[a+1]] */
 void mrbbc_getidx_at(MV *a);
+void mrbbc_ary_own(MV *v);
 
 /* dst = recv[0] (GETIDX0). dst may alias recv. */
 void mrbbc_getidx0(MV *dst, const MV *recv);
@@ -1393,7 +1395,8 @@ void mrbbc_struct_new_dyn(MV *dst, MV *argv, long argc, long kw, int rid, int wi
 void mrbbc_minmax_n(MV *dst, const MV *recv, const MV *count, int max);
 void mrbbc_sum_init(MV *dst, const MV *recv, const MV *init, const MV *blk);
 void mrbbc_core_named(MV *dst, const MV *recv, const char *name);
-void mrbbc_autoload_note(MV *dst, const MV *recv, const MV *name);
+void mrbbc_autoload_note(MV *dst, const MV *recv, const MV *name, const MV *path);
+void mrbbc_autoload_path(MV *dst, const MV *recv, const MV *name);
 /* Float#finite? (which 0), nan? (1) and infinite? (2) */
 void mrbbc_flt_pred(MV *dst, const MV *recv, int which);
 /* Integer#times with a block: the block gets each integer below the receiver */
@@ -1568,7 +1571,8 @@ enum mrbbc_core_extra { MRBBC_CX_CAUSE, MRBBC_CX_SET_BACKTRACE, MRBBC_CX_BACKTRA
                         MRBBC_CX_REGEXP_UNION, MRBBC_CX_REGEXP_ESCAPE,
                         MRBBC_CX_INSTANCE_VARIABLES, MRBBC_CX_REMOVE_CONST, MRBBC_CX_CONSTANTS,
                         MRBBC_CX_SINGLETON_METHODS, MRBBC_CX_METHODS, MRBBC_CX_PROTECTED_INSTANCE_METHODS, MRBBC_CX_PUBLIC_METHODS,
-                        MRBBC_CX_PRIVATE_METHODS, MRBBC_CX_PROTECTED_METHODS };
+                        MRBBC_CX_PRIVATE_METHODS, MRBBC_CX_PROTECTED_METHODS, MRBBC_CX_ERROR_INFO,
+                        MRBBC_CX_SET_ERROR_INFO };
 void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
 /* MATCHERR: NoMatchingPatternError "pattern not matched" (mruby 4.1's message) unless v is truthy */
 void mrbbc_matcherr(const MV *v);

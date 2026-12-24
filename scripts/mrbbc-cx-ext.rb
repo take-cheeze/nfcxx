@@ -53,6 +53,8 @@ module MrbbcCxExt
             note: 'zlib 3.2.1 against the system libz: crc32, adler32, Deflate, Inflate, gzip and gunzip of Strings'),
     Ext.new(name: 'strscan', row: 'strscan', features: [%w[strscan strscan]], inline: [], natives: [],
             note: 'strscan 3.1.8: StringScanner (tzinfo\'s POSIX time zone parser)'),
+    Ext.new(name: 'psych', row: 'psych', features: [%w[psych psych]], inline: [], natives: [],
+            note: 'psych 5.3.1 against the system libyaml: the C half (its Ruby half is the program\'s)'),
     Ext.new(name: 'json_parser', row: 'json_parser', features: [%w[json/ext/parser parser]], inline: [], natives: [],
             note: 'json: JSON::Ext::Parser (its Ruby half is the program\'s)'),
     Ext.new(name: 'json_generator', row: 'json_generator', features: [%w[json/ext/generator generator]], inline: [], natives: [],
@@ -78,6 +80,8 @@ module MrbbcCxExt
             natives: [], note: 'smarter_json 1.2.6: the C half'),
     Ext.new(name: 'ed25519', row: 'ed25519', features: [%w[ed25519_ref10 ed25519_ref10]], inline: [], natives: [],
             note: 'ed25519 1.4.0: the ref10 implementation'),
+    Ext.new(name: 'landlock', row: 'landlock', features: [['landlock/landlock', 'landlock']], inline: [], natives: [],
+            note: 'landlock 0.6.0: the Linux sandbox calls'),
     Ext.new(name: 'ffi', row: 'ffi', features: [['ffi_c', 'ffi_c'], ['4.0/ffi_c', 'ffi_c']], inline: [],
             # (AbstractMemory's accessors, whose names its macros put together)
             natives: %w[int8 uint8 int16 uint16 int32 uint32 int64 uint64 long ulong char uchar short ushort int uint long_long ulong_long
@@ -104,8 +108,7 @@ module MrbbcCxExt
     'json/ext/parser' => 'runtime builtin: JSON (mruby-json)', 'json/ext/generator' => 'runtime builtin: JSON (mruby-json)',
     'cgi/escape' => 'not needed: cgi/util.rb has the Ruby escapeHTML (the layer\'s test cgi_escape runs the C one)',
     'io/nonblock' => 'not provided: IO#nonblock= (openssl/ssl.rb requires it, which the boot never runs)',
-    'socket' => 'not provided: Socket.gethostname, ipaddr\'s AF_INET constants (stub as constants, see the audit note)',
-    'psych' => 'not provided: YAML (see the audit note: load-time calls are Psych.load_tags / add_builtin_type / dump_tags)'
+    'socket' => 'not provided: Socket.gethostname, ipaddr\'s AF_INET constants (stub as constants, see the audit note)'
   }.freeze
 
   Row = Struct.new(:test, :gem, :version, :sha, :dir, :init, :srcs, :flags)

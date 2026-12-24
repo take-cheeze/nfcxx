@@ -34,9 +34,12 @@ pg          pg             1.7.0  f7b536501284e883d4c9ef86dbde0313063e4aaafc2357
 rinku       rinku          2.0.6  8b60670e3143f3db2b37efa262971ce3619ec23092045498ef9f077d82828d7d ext/rinku rinku -
 smarter_json smarter_json  1.2.6  6638a2d23954e26d268212b4c8f5b9871d31b72f3d169371cca1082c1a722b45 ext/smarter_json smarter_json -
 ed25519     ed25519        1.4.0  16e97f5198689a154247169f3453ef4cfd3f7a47481fde0ae33206cdfdcac506 ext/ed25519_ref10 ed25519_ref10 -
+landlock    landlock       0.6.0  fb8ae70640636a170770dcd28c77a5a0e29d4edce29f9f421b6d641f02f6f3b6 ext/landlock landlock landlock.c -D_GNU_SOURCE -DHAVE_LINUX_LANDLOCK_H -DHAVE_LINUX_SECCOMP_H -DHAVE_LINUX_FILTER_H -DHAVE_SYS_PRCTL_H -DHAVE_SYS_SYSCALL_H -DHAVE_SYS_RESOURCE_H -DHAVE_FCNTL_H
 erb_escape  erb        6.0.7  c5ca6dc25b0ef974a44dc8f59fe847577122483b1968a38dec305c60bf91ee92 ext/erb/escape escape -
 # nokogiri: against the system's libxml2 and libxslt, and the gem's own Gumbo parser
 nokogiri    nokogiri       1.19.7 abe94507c54cb18f872777b16bdca4aad32b1abdc4c52fe843f1c80fbdf992b8 ext/nokogiri nokogiri *.c,../../gumbo-parser/src/*.c -I@GEM@/gumbo-parser/src -I/usr/include/libxml2 -DHAVE_RB_CATEGORY_WARNING -DNOKOGIRI_OTHER_LIBRARY_VERSIONS=\"\" -lexslt -lxslt -lxml2
+# psych: against the system's libyaml
+psych       psych          5.3.1 eb7a57cef10c9d70173ff74e739d843ac3b2c019a003de48447b2963d81b1974 ext/psych psych - -lyaml
 # google-protobuf: its C half with the bundled upb and utf8_range
 protobuf    google-protobuf 4.36.2 2f8daff50ae14aad36ab0ccdcf284065fa71d726c444efe114e6db82ffe62494 ext/google/protobuf_c protobuf_c protobuf.c,convert.c,defs.c,message.c,repeated_field.c,map.c,ruby-upb.c,shared_convert.c,shared_message.c,third_party/utf8_range/utf8_range.c -DNDEBUG -D_GNU_SOURCE -I@GEM@/ext/google/protobuf_c/third_party/utf8_range
 # mini_racer: V8 is the static library of the libv8-node gem, which has to be beside it (the test is left out where it is not)

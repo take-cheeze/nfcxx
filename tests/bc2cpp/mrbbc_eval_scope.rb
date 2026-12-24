@@ -13,6 +13,7 @@ require 'rbconfig'
 require 'tmpdir'
 require_relative '../../bc2cpp/tools/script_world/mrbbc_build'
 require_relative '../../scripts/eval_unit_scope'
+require_relative '../../scripts/mrbbc-eval-units'
 
 root = File.expand_path('../..', __dir__)
 tool = File.join(root, 'scripts/mrbbc-eval-units.rb')
@@ -147,6 +148,29 @@ Dir.mktmpdir('mrbbc-eval-anonymous') do |dir|
     end
     out, err, st = Open3.capture3(exe, 'third')
     raise "a third copy: #{out}#{err}" unless st.success? && out == "#{expected}NotImplementedError\n"
+    checks += 1
+  end
+end
+# a class with a private constant in its path: its unit takes the class, and the runtime runs it in the class that evaluates the string
+Dir.mktmpdir('mrbbc-eval-private') do |dir|
+  program = File.join(root, 'tests/mrbbc/eval_scope/private.rb')
+  paths, names = private_constants([program])
+  raise "private constants: #{paths.keys} #{names.keys}" unless paths.keys == ['Outer::Hidden'] && names.keys == ['Generated']
+
+  units = [['Outer::Hidden', 'def one = LIMIT', 'def one = ::Outer::LIMIT'], ['Outer::Generated', 'def two = 2', 'def two = 2']].map do |name, code, body|
+    { 'kind' => 'class_eval', 'class' => name, 'anon' => 0, 'code' => code, 'body' => body, 'private' => true }
+  end
+  File.write(File.join(dir, 'units.json'), JSON.generate(units))
+  unit_rb = File.join(dir, 'units.rb')
+  _, err, st = Open3.capture3(RbConfig.ruby, tool, 'generate', File.join(dir, 'units.json'), '-o', unit_rb)
+  raise "generate: #{err}" unless st.success?
+  expected, err, st = Open3.capture3(RbConfig.ruby, program)
+  raise "reference: #{err}" unless st.success?
+
+  %w[8 4].each do |value|
+    exe = ScriptWorldMrbbcBuild.build(sources: [unit_rb, program], output: File.join(dir, "private-#{value}"), value: value)
+    out, err, st = Open3.capture3(exe)
+    raise "private layout=#{value}:\n#{out}#{err}\nwant:\n#{expected}" unless st.success? && err.empty? && out == expected
     checks += 1
   end
 end

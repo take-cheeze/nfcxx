@@ -170,6 +170,16 @@ int mrbbc_uv_realpath(const char *path, char **out) {
   return *out == NULL ? FAIL() : 0;
 }
 
+int mrbbc_uv_readlink(const char *path, char **out) {
+  char buf[4097];
+  ssize_t n = readlink(path, buf, sizeof buf - 1);
+  *out = NULL;
+  if (n < 0) return FAIL();
+  buf[n] = '\0';
+  *out = strdup(buf);
+  return *out == NULL ? FAIL() : 0;
+}
+
 int mrbbc_uv_copyfile(const char *from, const char *to) {
   char buf[65536];
   int in = open(from, O_RDONLY), out, err = 0;

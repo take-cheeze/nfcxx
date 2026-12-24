@@ -263,6 +263,8 @@ module MrbcRb
   # * `for (a, b), c in x`: the fork's grammar takes the list of targets whose first one is parenthesized, Prism reads the
   #   parentheses as the start of an expression (a syntax error). Parentheses around the whole list are the same list.
   NIL_BLOCK_NAME = '__nil_block__'
+  # the name of the rest that `|a,|` stands for (parameters)
+  IMPLICIT_REST_NAME = :','
 
   # ENTER holds 31 keyword parameters. A `def` with more (Stripe's generated request classes) is rewritten to take `**` and assign
   # each local from it, in order (a default may read an earlier one), with CRuby's missing and unknown keyword errors. Only the
@@ -796,6 +798,8 @@ module MrbcRb
       @nregs = 0
       @sp = 0 # the register stack pointer: the first free register; see #call
       @pool = []
+      @pool_at = {} # an entry's index in @pool (no entry is in it twice), and a symbol's in @syms
+      @sym_at = {}
       @syms = []
       @children = [] # child ireps of class and module bodies, in the order EXEC refers to them
       @labels = [] # pcs that a jump lands on: the peepholes do not work across them (no_peephole in codegen.c)
@@ -863,8 +867,9 @@ module MrbcRb
       return if @segments.last && @segments.last[0] == @segment_name
 
       # mrb_debug_info_append_file copies the lines of its range when it is called: a later rewrite of that code (a folded
-      # load) is not seen by the record.
-      @segments << [@segment_name, @segment_start, @code.size, @lines[@segment_start...@code.size]]
+      # load) is not seen by the record. (Copied one by one: a slice shares the whole array, so each file of a large program would keep
+      # a copy of all the lines before it.)
+      @segments << [@segment_name, @segment_start, @code.size, (@segment_start...@code.size).map { |pc| @lines[pc] }]
     end
 
     # A child irep for a class or module body (scope_body in codegen.c): its own locals, registers, code and tables. It
@@ -3624,9 +3629,7 @@ module MrbcRb
 
     # Symbols are numbered in order of first use, as the fork's new_sym does.
     def sym_index(name)
-      index = @syms.index(name) || (@syms << name).size - 1
-
-      index
+      @sym_at[name] ||= (@syms << name).size - 1
     end
 
     # The fork's gen_return: a MOVE or a constant load right before RETURN is folded into the return.
@@ -4770,9 +4773,7 @@ module MrbcRb
 
     # Pool entries are deduplicated in order of first use, as the fork's new_lit_int does.
     def pool_index(i)
-      index = @pool.index(i) || (@pool << i).size - 1
-
-      index
+      @pool_at[i] ||= (@pool << i).size - 1
     end
 
     def local_register(name)
@@ -4857,7 +4858,10 @@ module MrbcRb
       posts = params ? params.posts : []
       keywords = params ? params.keywords : []
       rest = params&.rest
-      rest = nil if rest.is_a?(Prism::ImplicitRestNode) # `|a,|` adds nothing
+      # `|a,|`: an anonymous rest, so that the block takes an Array apart (CRuby's); its name says that it is no parameter
+      # (arity and parameters leave it out). mruby's own compiler adds nothing, and so does the emitter's mruby mode
+      implicit_rest = rest.is_a?(Prism::ImplicitRestNode)
+      rest = nil if implicit_rest
       keyword_rest = params&.keyword_rest
       keyword_rest = nil if extended? && keyword_rest.is_a?(Prism::NoKeywordsParameterNode) # `**nil`
       block = params&.block
@@ -4871,6 +4875,7 @@ module MrbcRb
       raise Unsupported, 'too many parameters' if [requireds, optionals, posts, keywords].any? { |l| l.size > 0x1f } || numbered > 0x1f
 
       rest_name = forwarding ? :* : (rest && (rest.name || :*))
+      rest_name = IMPLICIT_REST_NAME if implicit_rest && extended?
       kwrest_name = forwarding ? :** : (keyword_rest && (keyword_rest.name || :**))
       nil_block = block.is_a?(Prism::BlockParameterNode) && block.name == NIL_BLOCK_NAME.to_sym
       block_name = forwarding ? :& : (block && !nil_block ? (block.name || :&) : nil)
@@ -5528,8 +5533,17 @@ module MrbcRb
       negative = top && node.location.slice.start_with?('-')
       reach(a + 1)
       if node.is_a?(Prism::RationalNode)
-        numeric_literal_at(node, a + 1)
         argc = 1
+        # `0.1r` is 1/10 exactly, not the Rational of a Float as the fork's (CRuby programs: --mruby41)
+        whole = node.numerator.abs
+        if extended? && node.denominator != 1 && whole <= INT32_MAX && node.denominator <= INT32_MAX
+          load_int(whole, a + 1)
+          reach(a + 2)
+          load_int(node.denominator, a + 2)
+          argc = 2
+        else
+          numeric_literal_at(node, a + 1)
+        end
         name = :Rational
       else
         emit(:LOADI_0, a + 1)
@@ -7070,20 +7084,24 @@ module MrbcRb
         used |= 2 if ops[1] == b2
       end
       joined = @pool[b1][1] + @pool[b2][1]
-      off = @pool.index([:str, joined])
+      entry = [:str, joined]
+      off = @pool_at[entry]
       if off.nil?
         case used
         when 0, 2
           off = b1
-          @pool[b1] = [:str, joined]
-          @pool.pop if b1 != b2 && used.zero? && b2 + 1 == @pool.size
+          @pool_at.delete(@pool[b1])
+          @pool[b1] = entry
+          @pool_at.delete(@pool.pop) if b1 != b2 && used.zero? && b2 + 1 == @pool.size
         when 1
           off = b2
-          @pool[b2] = [:str, joined]
+          @pool_at.delete(@pool[b2])
+          @pool[b2] = entry
         else
-          @pool << [:str, joined]
+          @pool << entry
           off = @pool.size - 1
         end
+        @pool_at[entry] = off
       end
       @code.slice!(first[2]..)
       @lines.slice!(first[2]..)

@@ -34,7 +34,7 @@ module MrbcRb
 
     # [source, name] of FILE#D, its lines where they were
     def deferred(file)
-      source = absolute_requires(File.binread(file), File.dirname(file)).b
+      source = without_data(absolute_requires(File.binread(file), File.dirname(file))).b
       source << "\n" unless source.end_with?("\n")
       first = Prism.parse(source).value.statements.body.first
       return [source, file] unless first

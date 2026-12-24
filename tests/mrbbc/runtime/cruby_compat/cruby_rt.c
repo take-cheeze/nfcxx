@@ -1210,10 +1210,19 @@ int rb_const_defined(VALUE klass, ID id) {
 }
 int rb_const_defined_at(VALUE klass, ID id) { return rb_const_defined(klass, id); }
 VALUE rb_path2class(const char *path) {
-  MV dst, mod = mv(rb_cObject), name = mv(rb_str_new_cstr(path));
-  mrbbc_const_get(&dst, &mod, &name);
-  if (tag(val(dst)) != MRBBC_CLS) rb_raise(rb_eTypeError, "%s does not refer to class/module", path);
-  return val(dst);
+  VALUE at = rb_cObject;
+  const char *p = path;
+  for (;;) {
+    const char *end = strstr(p, "::");
+    const size_t n = end != NULL ? (size_t)(end - p) : strlen(p);
+    ID id = n > 0 && !(*p >= 'a' && *p <= 'z') ? rb_intern2(p, (long)n) : 0;
+    /* (CRuby's message has the path as far as it read) */
+    if (id == 0 || !rb_const_defined(at, id)) rb_raise(rb_eArgError, "undefined class/module %.*s", (int)(p - path + (long)n + (end != NULL ? 2 : 0)), path);
+    at = rb_const_get(at, id);
+    if (tag(at) != MRBBC_CLS) rb_raise(rb_eTypeError, "%.*s does not refer to class/module", (int)(p - path + (long)n), path);
+    if (end == NULL) return at;
+    p = end + 2;
+  }
 }
 /* the runtime has one thread, which holds the GVL: a mutex is an Object that is never contended (the runtime has no Thread::Mutex
  * value to ask: a closed program may define one of its own, or none) */
@@ -1808,6 +1817,12 @@ static VALUE cx_call(VALUE recv, ID mid, int argc, const VALUE *argv, VALUE blk)
     cx_frame_n = depth < cx_frame_n ? depth : cx_frame_n;
     cx_check_unwind();
     if (val(ret) != rb_id2sym(rb_intern("__nfcx_cruby_nosend__"))) return val(ret);
+  }
+  /* a core method that the closed world's prelude has (def __super__NAME) */
+  if (strlen(name) < 100 && strncmp(name, "__super__", 9) != 0) {
+    char own[112];
+    snprintf(own, sizeof own, "__super__%s", name);
+    if (mrbbc_find_any(&r, own, argc, 0) >= 0) return cx_call(recv, rb_intern(own), argc, argv, blk);
   }
   mrbbc_no_method(&r, name);
 }

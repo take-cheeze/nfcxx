@@ -168,8 +168,9 @@ const SendRow kSendRows[] = {
     {"min", 0, 1, 1, "mrbbc_minmax_n", "rr1c", 0, 'u'},
     {"max", 0, 1, 1, "mrbbc_minmax_n", "rr1c", 1, 'u'},
     {"sum", 2, 1, 1, "mrbbc_sum_init", "rr1B", 0, 'u', "sum"},
-    {"itself regexp default default_proc compare_by_identity? next_float prev_float subclasses", 0, 0, 0, "mrbbc_core_named", "rrs", 0, ' '},
-    {"__autoload_note", 0, 1, 1, "mrbbc_autoload_note", "rr1", 0, ' '},
+    {"itself regexp default default_proc compare_by_identity? next_float prev_float subclasses attached_object", 0, 0, 0, "mrbbc_core_named", "rrs", 0, ' '},
+    {"__autoload_note", 0, 2, 2, "mrbbc_autoload_note", "rr12", 0, ' '},
+    {"__autoload_path", 0, 1, 1, "mrbbc_autoload_path", "rr1", 0, ' '},
     // each_char, each_line and times without a block: the Array an Enumerator of them would give
     {"each_char", 0, 0, 0, "mrbbc_str_chars", "rr", 0, ' '},
     {"each_line", 0, 0, 0, "mrbbc_str_lines", "rr", 0, ' '},
@@ -773,20 +774,21 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // recv.call(args, **kw) of a block value or a Method (Proc#call with keyword arguments): mrbbc_call_kw runs a block (its
   // keyword parameters take them), or gives the number of the program method of a Method, called here with the keyword flag
   // (recv[args, **kw] too, when it has an argument: a Proc's or a Method's [] is its call)
-  const auto proc_call_kw = [&] {
+  const auto proc_call_kw = [&] {  // (with the block of the call, if it gives one)
     const CallArgs ca = emit_call_args(c, "ckargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, k);
     const std::string id = c.fresh(), go = c.fresh();
     sh.param_shapes = true;
     sh.user_call_kw = true;
-    c.line("(let " + id + " int (call int &\"mrbbc_call_kw\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " + c.reg(a) +
-           " " + ca.kw + " @\"mrbbc_blk_shapes\"))");
-    const std::string nb = nil_block(c, "cknil" + std::to_string(in.pc) + sfx);
+    c.line("(let " + id + " int (call int &\"" + (has_blk ? "mrbbc_call_kw_blk" : "mrbbc_call_kw") + "\" " + c.reg(a) + " " + ca.argv + " " +
+           ca.argc + " " + c.reg(a) + " " + ca.kw + " @\"mrbbc_blk_shapes\"" + (has_blk ? " " + c.reg(block_reg(a, n, k)) : "") + "))");
+    const std::string nb = has_blk ? c.reg(block_reg(a, n, k)) : nil_block(c, "cknil" + std::to_string(in.pc) + sfx);
     c.line("(let " + go + " bool (lt.s int " + id + " (const int 0)))");
     c.line("(if " + go + " (then) (else (eval (call void &\"mrbbc_user_call_kw\" " + id + " " + c.reg(a) + " " + ca.argv + " " +
            nb + " " + ca.argc + " " + ca.kw + "))))");
-    emit_unwind_check(c);
+    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
+    else emit_unwind_check(c);
   };
-  if ((name == "call" || (name == "[]" && n >= 1)) && k != 0 && !has_blk && !dispatch) {
+  if ((name == "call" || (name == "[]" && n >= 1)) && k != 0 && !dispatch) {
     proc_call_kw();
     return;
   }
@@ -794,7 +796,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // before the program's methods are looked up (mrbbc_proc_p: one that the program gives Proc itself goes the way of the others)
   static const std::string kNotProc = "np";
   if (dispatch && mode == SendMode::kDirect && ((name == "call" && (k != 0 || n == 15)) || (name == "[]" && n >= 1 && k != 0)) &&
-      !(has_blk && k != 0) && sfx.find(kNotProc) == std::string::npos) {
+      sfx.find(kNotProc) == std::string::npos) {
     const std::string proc_done = done_label(c);
     const std::string blk = c.fresh(), is_blk = c.fresh();
     c.line("(let " + blk + " int (call int &\"mrbbc_proc_p\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\"))");
@@ -1988,6 +1990,8 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
                         "[]", "reverse", "key?", "private", "public", "protected"}) {
     if (lowered_builtin(b, n - 1)) cands.push_back(b);
   }
+  // (singleton_class.send(:ruby2_keywords, name) beside a define_method of a run-time name)
+  if (literal == "ruby2_keywords" && n > 1) cands.push_back(literal);
   std::size_t open = 0;
   for (const std::string &cand : cands) {
     const std::string t = c.fresh(), hit = c.fresh();

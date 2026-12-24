@@ -993,10 +993,18 @@ been rebuilt since.
 - **Refinements** are not scoped: `refine` adds the methods to the class for all files, so one that replaces an existing method is refused.
 - **Keep-going probes.** Wrapping each part in a `begin`/`rescue` that prints the failure shows many blockers in one build. Most lines of
   such a log follow from a few causes, so fix the first of each kind and build again.
-- **How far it goes.** A build of the first 2400 of 9398 parts loads Active Model, the whole of `ActiveRecord::Base`, net/protocol and the
-  mail gem, and stops in the ffi gem (part 1108), whose extension was not linked then.
+- **How far it goes.** The whole world with the keep-going wrapper (2026-12-24: 9427 parts, each run at its place in the recorded load order)
+  compiles in about 11 minutes and runs to its end in under a minute; 82 parts fail, against 512 in the build before. 47 of them are
+  one cause: Discourse's own attribute types (`:array`, `:symbol`) are registered in `config/initializers/`, which Rails `load`s, so the
+  recorder lists those files among its scripts and not among the loaded features, and the world had none of them. Others are models that
+  want a database, and `GitUtils`, which needs child process pipes. No request has been served.
+- **Files that wait.** `scripts/discourse-world-sources.rb --waiting FILE` follows Rails' order instead: what
+  `Rails.application.initialize!` loads (the initializers, the routes, `app/`, `lib/`, the plugins: 6300 parts) is written as `FILE#D`, then
+  `config/environment.rb`. The runtime runs such a file at the first use of its constant (`Module#autoload`, which Zeitwerk calls), at its
+  `require`, or at each `load`. FILE is a source that names them below the load path (`MRBBC_DEFERRED_FEATURES`). `tests/mrbbc/autoload`
+  covers this; the world has not been built with it yet.
 
 Open: `lambda { }` in a program that defines a `lambda` method makes a plain block; `exit` and `abort` cannot be rescued as SystemExit;
-`Kernel#open`, `select`, `pp` and `printf` as functions; `undef_method` of `dup`/`hash` on an object with `method_missing` runs the builtin; `NoMethodError#name`; reopening Fiber or
+`Kernel#open`, `select`, `pp` and `printf` as functions; `undef_method` of `dup`/`hash` on an object with `method_missing` runs the builtin; reopening Fiber or
 Method; UTF-8 in `String#inspect`; `String#size` and `length` count bytes, not characters; an `OpenStruct` loads but `OpenStruct.new` with
-members stops at its alias of `define_singleton_method`; the extensions that are not linked (psych, prism, socket and others).
+members stops at its alias of `define_singleton_method`; the extensions that are not linked (prism, socket, io/console and others).

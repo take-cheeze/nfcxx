@@ -58,4 +58,4 @@
   instance variable tables, the source positions and the core class lookup are gone. `tests/bc2cpp/mrbbc_prelude.rb` runs its programs in
   parallel (`MRBBC_PRELUDE_JOBS`), takes names to run alone, and reports every failure.
 - `scripts/discourse-world-sources.rb --namespaces DIR`: a source for each module that Zeitwerk makes for a directory without a file of
-  its own (`lib/second_factor/` is `SecondFactor`); the Discourse world has 57 of them.
+  its own (`lib/second_factor/` is `SecondFactor`); the Discourse world has 55 of them.

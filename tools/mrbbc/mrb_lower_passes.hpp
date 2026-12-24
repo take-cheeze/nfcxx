@@ -152,6 +152,13 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
   std::map<std::uint32_t, std::string> sclass_const;  // the children that are `class << Const` bodies: the constant
   for (std::size_t i = 0; i < insns.size(); ++i) {
     const mrb::Insn &in = insns[i];
+    if ((in.op == mrb::OP_SDEF || in.op == mrb::OP_SCLASS) && i > 0) {
+      const std::size_t p = before(insns, i);
+      if (p < insns.size() && insns[p].op == mrb::OP_GETCONST && insns[p].args.at(0) == in.args.at(0))
+        sh.sdef_consts.insert(sym_at(irep, insns[p].args.at(1), insns[p].pc));
+      if (p < insns.size() && insns[p].op == mrb::OP_GETCONST && in.op == mrb::OP_SDEF)
+        sh.const_sdefs.insert(&child_at(irep, in.args.at(2), in.pc));
+    }
     if (in.op == mrb::OP_RETURN_BLK && kind == Kind::Block && home_prog) sh.top_return = true;
     if (in.op == mrb::OP_SSENDB || in.op == mrb::OP_SENDB) {
       const std::string call = sym_at(irep, in.args[1], in.pc);
@@ -2805,7 +2812,7 @@ bool host_class_method(const std::string &cls, const std::string &name, unsigned
     return (name == "dirname" && (n == 1 || n == 2)) || (name == "basename" && n == 2) || name == "join" ||
            (name == "split" && n == 1) || ((name == "expand_path" || name == "absolute_path") && (n == 1 || n == 2)) ||
            ((name == "absolute_path?" || name == "size" || name == "size?" || name == "zero?" || name == "empty?" ||
-             name == "symlink?" || name == "readlines" || name == "realpath" || name == "stat" || name == "lstat" ||
+             name == "symlink?" || name == "readlines" || name == "realpath" || name == "readlink" || name == "stat" || name == "lstat" ||
              name == "mtime" ||
              name == "atime") && n == 1) ||
            (name == "utime" && n >= 2) ||

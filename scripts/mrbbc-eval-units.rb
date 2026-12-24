@@ -143,7 +143,8 @@ def generate(units)
         next
       end
       # a named class is a constant the lowering sees (its defs are the program's own); an anonymous one is the argument
-      recv = anon ? 'k' : u['class']
+      # (as does a class with a private constant in its path, which no other code may name)
+      recv = anon || u['private'] ? 'k' : u['class']
       out << "  MRBBC_EVAL_UNITS[#{key.inspect}] = lambda { |k|\n    #{recv}.#{singleton ? 'instance_eval' : 'class_eval'} {\n" \
              "#{without_caller_locals(u['body'] || u['code'])}\n    }\n  }\n"
     end
@@ -203,6 +204,35 @@ end
 # A string that may define a class, a module or a constant
 DEFINES = /^\s*(?:class|module)\s+[A-Z:]|^\s*[A-Z]\w*\s*(?:\|\|)?=/
 
+# The constants that the sources give to private_constant: [paths, names]. A call in a class body is of that class's constant; a call in
+# a method (Active Record's `const_set(:GeneratedAssociationMethods, mod); private_constant :GeneratedAssociationMethods`) is of any
+# class's constant of the name.
+def private_constants(files)
+  require 'prism'
+  paths = {}
+  names = {}
+  visit = lambda do |node, scope, in_def|
+    case node
+    when Prism::ClassNode, Prism::ModuleNode
+      inner = node.constant_path.slice
+      scope = inner.start_with?('::') ? inner.delete_prefix('::') : [scope, inner].reject { |part| part.nil? || part.empty? }.join('::')
+    when Prism::DefNode then in_def = true
+    when Prism::CallNode
+      if node.name == :private_constant && (node.receiver.nil? || node.receiver.is_a?(Prism::SelfNode))
+        (node.arguments&.arguments || []).grep(Prism::SymbolNode) do |arg|
+          in_def ? names[arg.unescaped] = true : paths[[scope, arg.unescaped].compact.join('::')] = true
+        end
+      end
+    end
+    node.compact_child_nodes.each { |child| visit.(child, scope, in_def) }
+  end
+  files.each do |file|
+    text = File.binread(file)
+    visit.(Prism.parse(text).value, nil, false) if text.include?('private_constant')
+  end
+  [paths, names]
+end
+
 # The units of a recorded boot's manifest: [units, {reason => count} of the strings left out]
 def from_manifest(manifest)
   require_relative 'discourse-world-sources'
@@ -220,6 +250,7 @@ def from_manifest(manifest)
   compiled = files.to_h { |f| [f, true] }
   ancestors = data.fetch('owner_ancestors').to_h { |o| [o['owner'], o['ancestors']] }.select { |name, _| name.match?(/\A[A-Z]/) }
   scope = ConstantScope.new(files.drop(1), ancestors)
+  private_paths, private_names = private_constants(compiled.keys.select { |f| File.file?(f) })
   left = Hash.new(0)
   seen = {}
   homes = {} # an anonymous receiver that a string defines modules in => the number of the module that stands for it
@@ -323,7 +354,10 @@ def from_manifest(manifest)
         next { 'kind' => kind, 'class' => name, 'anon' => 0, 'code' => part, 'body' => body, 'open' => open }
       end
 
-      { 'kind' => kind, 'class' => name, 'anon' => name ? 0 : nil, 'code' => part, 'body' => scope.rewrite(part, name, file, c.fetch('line')) }
+      unit = { 'kind' => kind, 'class' => name, 'anon' => name ? 0 : nil, 'code' => part, 'body' => scope.rewrite(part, name, file, c.fetch('line')) }
+      parts = name.to_s.split('::')
+      unit['private'] = true if parts.each_index.any? { |i| private_names[parts[i]] || private_paths[parts[0..i].join('::')] }
+      unit
     rescue ConstantScope::Unsupported => e
       skip.(e.message)
     end
@@ -417,6 +451,8 @@ def discover_interp(program, out, args, max_rounds: 20)
   end
   abort "discover --interp: no fixed point after #{max_rounds} rounds (#{units.size} units)"
 end
+
+return unless $PROGRAM_NAME == __FILE__ # (required by a test)
 
 mode = ARGV.shift
 output = nil

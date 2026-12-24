@@ -56,7 +56,8 @@ the program (`test/NAME/app.rb`) under CRuby and lowered, and the two outputs mu
   side of `Racc::Parser` as a stub in the program), and ffi (its `ffi_c`, against the system libffi: the program calls libc's
   functions through `FFI::Function`, a real libffi call), and raindrops (its core `Raindrops` class only: the Linux-only Init,
   which is inet_diag and tcp_info, needs `Socket` and real sockets, so `-U__linux__` leaves it out), and nokogiri (against the system libxml2 and libxslt, with the gem's own Gumbo parser), and google-protobuf
-  (its single `protobuf.c` with the bundled upb and utf8_range), and mini_racer (with the static V8 of the libv8-node gem; its test runs only
+  (its single `protobuf.c` with the bundled upb and utf8_range), psych (its C half, against the system libyaml), landlock (its
+  constants and the calls that change nothing), and mini_racer (with the static V8 of the libv8-node gem; its test runs only
   where that gem lies beside it; `mini_racer_loader.c` stands for the gem's loader, which opens a shared library). `test/gems.txt` pins each gem's version and the SHA-256 of its `.gem`;
   `run.sh` fetches it from rubygems.org once (into `build/cruby_compat/gems`, or `CRUBY_COMPAT_GEMS`). Neither side runs
   the gem's `extconf.rb`: CRuby's build is a generated `create_makefile`, and the configuration results are `gems.txt`'s

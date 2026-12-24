@@ -419,6 +419,10 @@ typedef gid_t rb_gid_t;
 #define UIDT2NUM(v) UINT2NUM(v)
 #define GIDT2NUM(v) UINT2NUM(v)
 #define NUM2UIDT(v) ((rb_uid_t)NUM2UINT(v))
+#define NUM2PIDT(v) ((pid_t)NUM2INT(v))
+#define PIDT2NUM(v) INT2NUM((int)(v))
+/* whether a descriptor is one the VM keeps for itself: this runtime keeps none */
+#define rb_reserved_fd_p(fd) ((void)(fd), 0)
 #define NUM2GIDT(v) ((rb_gid_t)NUM2UINT(v))
 #define NUM2SHORT(v) rb_num2short(v)
 #define NUM2USHORT(v) rb_num2ushort(v)

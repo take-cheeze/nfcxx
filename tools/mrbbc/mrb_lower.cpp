@@ -110,7 +110,7 @@ constexpr int kCxCause = 0, kCxSetBacktrace = 1, kCxBacktraceLocations = 2, kCxF
               kCxPatValues = 23, kCxExcept = 24, kCxLastMatch = 25,
               kCxRegexpUnion = 26, kCxRegexpEscape = 27, kCxInstanceVariables = 28,
               kCxRemoveConst = 29, kCxConstants = 30, kCxSingletonMethods = 31, kCxMethods = 32, kCxProtectedInstanceMethods = 33,
-              kCxPublicMethods = 34, kCxPrivateMethods = 35, kCxProtectedMethods = 36;
+              kCxPublicMethods = 34, kCxPrivateMethods = 35, kCxProtectedMethods = 36, kCxErrorInfo = 37, kCxSetErrorInfo = 38;
 // Kernel#rand and srand, a generator's rand, Random#seed, Array#shuffle, shuffle! and sample (enum mrbbc_random; append only)
 constexpr int kRndKernelRand = 0, kRndRand = 1, kRndSrand = 2, kRndSeed = 3, kRndShuffle = 4, kRndShuffleBang = 5,
               kRndSample = 6, kRndKernelSrand = 7;
@@ -118,6 +118,9 @@ constexpr int kRndKernelRand = 0, kRndRand = 1, kRndSrand = 2, kRndSeed = 3, kRn
 int core_extra_method(const std::string &name, unsigned n) {
   if (n == 0 && name == "cause") return kCxCause;
   if (n == 1 && name == "set_backtrace") return kCxSetBacktrace;
+  // (closed_world_prelude.rb's: what an error is about, NameError#name and the like)
+  if (n == 1 && name == "__error_info") return kCxErrorInfo;
+  if (n == 2 && name == "__set_error_info") return kCxSetErrorInfo;
   if (n == 0 && name == "backtrace_locations") return kCxBacktraceLocations;
   if (n == 0 && name == "full_message") return kCxFullMessage;
   if (n == 0 && name == "lineno") return kCxLineno;
@@ -340,6 +343,14 @@ void replace_all(std::string &text, const std::string &from, const std::string &
   text = std::move(out);
 }
 
+// The classes of the program by cref: those whose body includes, prepends or extends a module, the superclasses that the openings of
+// each name, and the crefs by their last name; `made` is the sizes of the tables it was made from.
+struct ClassIndex {
+  std::array<std::size_t, 3> made{};
+  std::set<std::string> mixins;
+  std::map<std::string, std::set<std::string>> supers, by_last;
+};
+
 // The state shared by the functions of a module: the data items (string literals and symbol names), the methods (the
 // child ireps that a TDEF defines) and the blocks (the child ireps that a BLOCK makes), numbered in the order they are
 // found, the names the program defines, and the function definitions written so far.
@@ -372,8 +383,7 @@ struct Shared {
   // frame's name blob (mrbbc_source_positions)
   std::vector<std::string> bt_labels;
   std::string position_names;  // the data item of the file names and labels (root_frame), once it is written
-  mutable std::map<std::string, bool> core_owner;  // core_self_method's answer by class, while the counts of core_owner_classes hold
-  mutable std::array<std::size_t, 3> core_owner_classes{};
+  mutable ClassIndex class_index;  // (class_index)
   std::map<std::string, int> bt_index;
   std::vector<std::string> def_names;            // parallel tables for mrbbc_def_table_slice
   std::map<std::string, std::size_t> symtab_at;  // --sym-ids: a name item's index in mrbbc_symtab (number_sym_ids)
@@ -656,6 +666,10 @@ struct Shared {
   // mrbbc_dyn_shadow).
   int dm_id = -1;
   std::set<const mrb::Irep *> dm_bodies;
+  // the constants that a `def C.name` or `class << C` gives singleton methods: an Array literal set to one is made with room for a
+  // class of its own (mrbbc_ary_own)
+  std::set<std::string> sdef_consts;
+  std::set<const mrb::Irep *> const_sdefs;  // the bodies of those `def C.name`: self may be a core value
   std::map<std::pair<const mrb::Irep *, std::size_t>, const mrb::Irep *> dm_sites;
   // a define_method site (class body, pc) whose body is a method of its own: a static def row, not mrbbc_define_method (see
   // static_dm_body); the body is the method (method_ids) and its name is method_names
@@ -722,6 +736,7 @@ struct Shared {
   // Objects that do not escape (esc_prepare): the bodies' summaries, the simple initializers by method number, and whether a
   // new site reads their table (mrbbc_sinits, esc_sinit_data)
   std::map<const mrb::Irep *, EscSummary> esc;
+  const std::map<std::string, std::size_t> *esc_named = nullptr;  // while esc_prepare runs: the names with a producer, by their count
   std::map<int, SimpleInit> sinits;
   bool sinit_used = false;
   // Objects kept on the stack (stk_prepare): the parameter positions of each body that a stack object may be passed at
@@ -4719,6 +4734,13 @@ bool sclass_block_eval(const Shared &sh, const mrb::Irep &irep, Kind kind, const
     return false;
   const std::string &name = sym_at(irep, in.args[1], in.pc);
   return name == "class_eval" || name == "module_eval";
+}
+
+// Whether the SETCONST insns[i] names an Array literal made just before it, of a constant with singleton methods (sdef_consts)
+bool sets_own_array(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
+  if (sh.sdef_consts.empty() || i == 0 || sh.sdef_consts.count(sym_at(irep, insns[i].args.at(1), insns[i].pc)) == 0) return false;
+  const mrb::Insn &made = insns[i - 1];
+  return (made.op == mrb::OP_ARRAY || made.op == mrb::OP_ARRAY2) && made.args.at(0) == insns[i].args.at(0);
 }
 
 // A self call in a `class << obj` body that is none of the calls sclass_call lowers (attr_*, private ...) and none of the

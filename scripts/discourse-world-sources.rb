@@ -3,7 +3,7 @@
 
 # The closed-world SOURCE LIST of the Discourse production boot: the app, its plugins and every Gemfile dependency the boot loads.
 #
-#   ruby scripts/discourse-world-sources.rb [--manifest FILE] [--native-requires DIR] [--missing-features FILE] [--gem-specs FILE] [--split-requires] [--defer-evaluated] [-o sources.txt]
+#   ruby scripts/discourse-world-sources.rb [--manifest FILE] [--native-requires DIR] [--missing-features FILE] [--gem-specs FILE] [--split-requires] [--defer-evaluated] [--waiting FILE] [-o sources.txt]
 #
 # Reads the manifest scripts/discourse-discover.sh writes (default build/discourse-discovery/manifest.json) and prints the Ruby
 # files of its loaded features in load order, one absolute path a line, after the closed-world prelude. The exclusions are
@@ -193,6 +193,37 @@ module DiscourseWorldSources
     end
   end
 
+  # {path => true} of the files the boot loaded after the last file its entry (config/environment.rb) requires itself, so while the rest
+  # of the entry ran: what Rails.application.initialize! loads, with the initializers and routes, which are `load`ed and are no features.
+  # The features are in the order their loads ended, so all of config/application.rb's come before it.
+  def self.waiting_paths(data)
+    require 'prism'
+    entry = data.fetch('entry')
+    own = Prism.parse_file(entry.sub('$WORLD', data.fetch('root'))).value.statements.body.select { |node| plain_require?(node) }
+    own = own.map { |node| File.join(File.dirname(entry), "#{node.arguments.arguments.first.unescaped.delete_suffix('.rb')}.rb") }
+    features = data.fetch('loaded_features').map { |f| f.fetch('path') }
+    last = features.rindex { |path| own.include?(path) } or abort "no require of #{entry} among the features"
+    began = data.fetch('scripts').each_with_index.to_h { |script, i| [script.fetch('path'), i] }
+    after = began.fetch(features[last])
+    first = features.first(last + 1).filter_map { |path| began[path] }.max
+    known = features.to_h { |path| [path, true] }
+    loaded = began.keys.select { |path| !known[path] && began[path] > [after, first].max && path.start_with?('$WORLD/') }
+    [*features.drop(last + 1), *loaded].to_h { |path| [path, true] }
+  end
+
+  # The source that tells the program the files that wait by the names a require may use, those below a directory of the load path:
+  # MRBBC_DEFERRED_FEATURES, {"active_record/base" => path}
+  def self.waiting_source(data, names, waiting)
+    paths = data.fetch('final_load_path', []).map { |dir| "#{dir.delete_suffix('/')}/" }
+    rows = waiting.filter_map { |path| [path, names[path]] if names[path] }.flat_map do |path, full|
+      paths.select { |dir| path.start_with?(dir) }.map { |dir| [path.delete_prefix(dir).delete_suffix('.rb'), full] }
+    end
+    # (the first directory of the load path has the name)
+    order = paths.each_with_index.to_h
+    rows = rows.sort_by.with_index { |(name, full), i| [order.find { |dir, _| full.end_with?("#{dir.sub(/\A\$\w+/, '')}#{name}.rb") }&.last || order.size, i] }.uniq(&:first)
+    "# frozen_string_literal: true\n#{rows.map { |name, full| "MRBBC_DEFERRED_FEATURES[#{name.dump}] = #{full.dump}\n" }.join}"
+  end
+
   # [files, dropped {reason => count}]. missing_features: a file to write missing_source to, which stands after the prelude.
   # A stub whose next file requires the extension by its name is left out: nothing stands between them, and that file starts the
   # extension where CRuby does, in the middle of its own code (racc/parser.rb requires racc/cparse, whose Init names Racc::Parser, in
@@ -238,7 +269,7 @@ module DiscourseWorldSources
   # required file before its requirer, so without them the extension would start after the files that need it.
   # namespaces: a directory for the sources of with_namespaces.
   # gem_specs: a file to write specs_source to, which stands after Gem::Version's.
-  def self.list(manifest = MANIFEST, native_requires: nil, missing_features: nil, gem_specs: nil, namespaces: nil, split: false, defer: false)
+  def self.list(manifest = MANIFEST, native_requires: nil, missing_features: nil, gem_specs: nil, namespaces: nil, split: false, defer: false, waiting: nil)
     data = JSON.parse(File.read(manifest, encoding: Encoding::UTF_8))
     booted = data.fetch('ruby').fetch('version')
     abort "the boot ran Ruby #{booted}, this is #{RUBY_VERSION}: run with the Ruby that booted" unless booted == RUBY_VERSION
@@ -266,10 +297,18 @@ module DiscourseWorldSources
     # The recorder's own libraries (json, digest, fileutils) were loaded before the boot asked for them, so its features lack them:
     # they come first. The rest of what the recorder had is the host Ruby's (rubygems, did_you_mean, its core .so files).
     before = data.fetch('recorder_features', []).select { |f| f.fetch('path').start_with?('$GEM/', '$RUBY/rubylibdir/fileutils.rb') }
-    [*before, *data.fetch('loaded_features')].uniq { |f| f.fetch('path') }.each do |feature|
+    features = [*before, *data.fetch('loaded_features')].uniq { |f| f.fetch('path') }
+    waits = waiting ? waiting_paths(data) : {}
+    # the initializers and routes, which Rails loads by path
+    features += waits.keys.select { |p| p.start_with?('$WORLD/') && features.none? { |f| f['path'] == p } }.map { |p| { 'path' => p, 'kind' => 'ruby' } } if waiting
+    features << { 'path' => data.fetch('entry'), 'kind' => 'ruby' } if waiting
+    features.each_with_index do |feature, index|
       path = feature.fetch('path')
       if feature['kind'] != 'ruby'
         dropped['native extension'] += 1
+        # (an extension of files that wait starts when they require it: the next file is its requirer, or one of the same load)
+        next if waiting && waits.key?(features[index + 1..].find { |f| f['kind'] == 'ruby' }&.fetch('path'))
+
         if native_requires && path.end_with?('.so')
           name = native_feature(path)
           stub = File.join(native_requires, "#{name.gsub(/\W/, '_')}.rb")
@@ -301,13 +340,21 @@ module DiscourseWorldSources
     end
     drop_own_requires(files, native_requires) if native_requires
     deferred = defer ? names.values_at(*deferred_paths(data).keys).compact.to_h { |file| [file, true] } : {}
+    if waiting
+      names.values_at(*waits.keys).compact.each { |file| deferred[file] = true }
+      File.write(waiting, waiting_source(data, names, waits.keys))
+      files.insert(1, waiting)
+    end
     if split
       within = names.filter_map { |path, full| [full, [names[sites[path]['path']], sites[path]['lines']]] if sites[path] && names[sites[path]['path']] }.to_h
       deferred.each_key { |file| within.delete(file) }
       files = split_requires(files, started, within)
     end
+    # (a file that waits is defined before the ones that run, so any of them may require it)
+    files = files.partition { |file| !deferred.include?(file) }.then { |run, wait| [*run.first(2), *wait, *run.drop(2)] } if waiting
     files.map! { |file| deferred.include?(file) ? "#{file}#D" : file }
-    files = with_namespaces(files, namespaces) if namespaces
+    # (Zeitwerk makes the namespaces itself when the files wait)
+    files = with_namespaces(files, namespaces) if namespaces && !waiting
     [files, dropped]
   end
 end
@@ -315,7 +362,7 @@ end
 if $PROGRAM_NAME == __FILE__
   manifest = DiscourseWorldSources::MANIFEST
   out = nil
-  native = missing = specs = namespaces = nil
+  native = missing = specs = namespaces = waiting = nil
   split = defer = false
   OptionParser.new do |o|
     o.on('--manifest FILE') { |v| manifest = File.expand_path(v) }
@@ -325,9 +372,11 @@ if $PROGRAM_NAME == __FILE__
     o.on('--namespaces DIR', 'write the modules Zeitwerk makes for a directory without a file of its own') { |v| namespaces = File.expand_path(v) }
     o.on('--split-requires', 'write a file that loads another one after code of its own as parts, FILE#L1-20, for mrbc_rb --mruby41') { split = true }
     o.on('--defer-evaluated', 'write a file that an evaluated string loads as FILE#D, which runs when that string requires it') { defer = true }
+    o.on('--waiting FILE', "what the entry's own run loads (Rails.application.initialize!) as FILE#D, each file run by its require, autoload or load, " \
+                           'then the entry; FILE names them') { |v| waiting = File.expand_path(v) }
     o.on('-o FILE') { |v| out = v }
   end.parse!
-  files, dropped = DiscourseWorldSources.list(manifest, native_requires: native, missing_features: missing, gem_specs: specs, namespaces: namespaces, split: split, defer: defer)
+  files, dropped = DiscourseWorldSources.list(manifest, native_requires: native, missing_features: missing, gem_specs: specs, namespaces: namespaces, split: split, defer: defer, waiting: waiting)
   text = files.join("\n") + "\n"
   out ? File.write(out, text) : print(text)
   warn "discourse-world-sources: #{files.size} files; left out #{dropped.map { |k, v| "#{k} #{v}" }.join(', ')}"

@@ -47,35 +47,48 @@ bool super_matches(const std::string &c, const std::string &super) {
   return n.size() >= super.size() + 2 && n.compare(n.size() - super.size() - 2, super.size() + 2, "::" + super) == 0;
 }
 
+// The program's classes by cref (Shared::class_index), made again when a class or a body was recorded since.
+const ClassIndex &class_index(const Shared &sh) {
+  ClassIndex &index = sh.class_index;
+  const std::array<std::size_t, 3> made = {sh.class_super.size(), sh.mixin_bodies.size(), sh.lexical.size()};
+  if (index.made == made) return index;
+  index = ClassIndex{};
+  index.made = made;
+  for (const mrb::Irep *body : sh.mixin_bodies) index.mixins.insert(body_cref(sh, body));
+  for (const auto &entry : sh.class_super) {
+    const std::string c = body_cref(sh, entry.first);
+    index.supers[c].insert(entry.second);
+    if (c != "?") index.by_last[cref_last(c)].insert(c);
+  }
+  return index;
+}
+
 // class_chain: the classes a class's instances look methods up in, by cref, itself first, through the program's classes to
 // Object. False when a class on it is not known: a superclass that is no program class (or more than one, or an expression),
 // a class with no superclass recorded, a class that includes, prepends or extends a module, or the openings of one class that
 // give different superclasses.
 bool class_chain(const Shared &sh, const std::string &start, std::vector<std::string> &chain) {
+  const ClassIndex &index = class_index(sh);
   std::string cref = start;
   for (;;) {
     if (cref == "?" || std::find(chain.begin(), chain.end(), cref) != chain.end()) return false;
     chain.push_back(cref);
-    for (const mrb::Irep *body : sh.mixin_bodies) {
-      if (body_cref(sh, body) == cref) return false;
-    }
-    std::string super;
-    bool have_super = false;
-    for (const auto &entry : sh.class_super) {
-      if (body_cref(sh, entry.first) != cref) continue;
-      if (have_super && entry.second != super) return false;
-      super = entry.second;
-      have_super = true;
-    }
-    if (!have_super || super == "?") return false;
+    if (index.mixins.count(cref) != 0) return false;
+    const auto own = index.supers.find(cref);
+    if (own == index.supers.end() || own->second.size() != 1) return false;
+    const std::string &super = *own->second.begin();
+    if (super == "?") return false;
     if (super.empty()) return true;  // no superclass: Object
-    std::set<std::string> matches;
-    for (const auto &entry : sh.class_super) {
-      const std::string c = body_cref(sh, entry.first);
-      if (c != "?" && super_matches(c, super)) matches.insert(c);
+    const auto named = index.by_last.find(cref_last(super));
+    if (named == index.by_last.end()) return false;
+    const std::string *match = nullptr;
+    for (const std::string &c : named->second) {
+      if (!super_matches(c, super)) continue;
+      if (match != nullptr) return false;
+      match = &c;
     }
-    if (matches.size() != 1) return false;
-    cref = *matches.begin();
+    if (match == nullptr) return false;
+    cref = *match;
   }
 }
 
@@ -325,23 +338,15 @@ bool core_self_method(const Shared &sh, const mrb::Irep *method) {
   static const std::set<std::string> kCore = {"Array", "Hash", "String", "Symbol", "Integer", "Float", "Numeric", "Range", "Proc", "Regexp",
                                               "MatchData", "Struct", "Data", "Exception", "Time", "Set", "Enumerator", "NilClass", "TrueClass",
                                               "FalseClass", "Object", "Kernel", "Enumerable", "Comparable", "Method", "Rational", "Complex"};
+  if (sh.const_sdefs.count(method) != 0) return true;  // (def CONST.name: the constant may hold an Array, a String, ...)
   const auto cls = sh.method_class.find(method);
   if (cls == sh.method_class.end()) return false;
+  if (sh.sclass_bodies.count(cls->second) != 0 && sh.sclass_self.count(cls->second) == 0) return true;  // class << CONST
   const std::string owner = sclass_base(body_cref(sh, cls->second));
   if (kCore.count(owner) != 0) return true;
-  // (the walk reads every class of the program for each step: kept by class, for as long as no class is recorded)
-  const std::array<std::size_t, 3> classes = {sh.class_super.size(), sh.mixin_bodies.size(), sh.lexical.size()};
-  if (sh.core_owner_classes != classes) {
-    sh.core_owner_classes = classes;
-    sh.core_owner.clear();
-  }
-  const auto known = sh.core_owner.find(owner);
-  if (known != sh.core_owner.end()) return known->second;
   std::vector<std::string> chain;
   class_chain(sh, owner, chain);
-  const bool core = std::any_of(chain.begin(), chain.end(), [&](const std::string &c) { return c != "Object" && c != "Kernel" && kCore.count(c) != 0; });
-  sh.core_owner.emplace(owner, core);
-  return core;
+  return std::any_of(chain.begin(), chain.end(), [&](const std::string &c) { return c != "Object" && c != "Kernel" && kCore.count(c) != 0; });
 }
 
 // whether a class body of the program is Enumerable's or Comparable's: the modules whose methods a core value's lookup passes
@@ -3739,8 +3744,8 @@ VerLoops ver_regions(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::I
              op == mrb::OP_RETURN_BLK;
     };
     auto stored = [](const mrb::Insn &in) { return in.args.at(0) + (in.op == mrb::OP_SETIDX ? 2u : 0u); };
-    while (e > p && e + 1 < n0 && takes_unboxed(insns[e + 1].op) && stored(insns[e + 1]) == insns[e].args.at(0) &&
-           ver_math(insns[e].op))
+    while (e > p && e + 1 < n0 && takes_unboxed(insns[e + 1].op) && ver_math(insns[e].op) &&
+           stored(insns[e + 1]) == insns[e].args.at(0))
       --e;
     need_gen();
     // a cheap bound first: two operand tests at least that a fact does not take out already
@@ -4820,20 +4825,43 @@ struct LiveClears {
 // subtree reads or writes (GETUPVAR, SETUPVAR) and the parameters and the block (a block's yield, zsuper's ARGARY and
 // BLKPUSH read those of their method's frame). An irep with a catch table is left alone (its handlers read registers after
 // a raise from any pc of a protected region, and its regions run in functions of their own).
+struct RegSet {  // a set of registers, united a word at a time (the top level of a large program has 10^5 instructions)
+  std::vector<std::uint64_t> words;
+  struct Bit {
+    std::uint64_t &word;
+    std::uint64_t mask;
+    Bit &operator=(bool on) {
+      word = on ? word | mask : word & ~mask;
+      return *this;
+    }
+    operator bool() const { return (word & mask) != 0; }
+  };
+  RegSet() = default;
+  RegSet(std::size_t n, bool on) { assign(n, on); }
+  void assign(std::size_t n, bool on) {
+    words.assign((n + 63) / 64, on ? ~std::uint64_t{0} : 0);
+    if (on && n % 64 != 0) words.back() = (std::uint64_t{1} << (n % 64)) - 1;
+  }
+  Bit operator[](std::size_t i) { return Bit{words[i / 64], std::uint64_t{1} << (i % 64)}; }
+  bool operator[](std::size_t i) const { return (words[i / 64] >> (i % 64) & 1) != 0; }
+  bool operator!=(const RegSet &other) const { return words != other.words; }
+  bool unite(const RegSet &other) {
+    std::uint64_t added = 0;
+    for (std::size_t i = 0; i < words.size(); ++i) {
+      added |= other.words[i] & ~words[i];
+      words[i] |= other.words[i];
+    }
+    return added != 0;
+  }
+};
 LiveClears live_clears(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, bool heap) {
   LiveClears out;
   if (!g_live_roots || !irep.catches.empty() || insns.empty()) return out;
   const unsigned N = irep.nregs;
   const std::size_t n = insns.size();
   if (N < 2) return out;
-  using Set = std::vector<bool>;
-  auto unite = [](Set &a, const Set &b) {
-    bool changed = false;
-    for (std::size_t i = 0; i < a.size(); ++i) {
-      if (b[i] && !a[i]) a[i] = changed = true;
-    }
-    return changed;
-  };
+  using Set = RegSet;
+  auto unite = [](Set &a, const Set &b) { return a.unite(b); };
   std::map<std::size_t, std::size_t> at;  // pc -> index; the iseq end is n
   for (std::size_t i = 0; i < n; ++i) at[insns[i].pc] = i;
   at[irep.iseq.size()] = n;
@@ -5325,7 +5353,7 @@ EscFlow esc_flow(const Shared &sh, const mrb::Irep &irep, std::uint64_t params) 
     opsend_esc_call(sh, irep, in, f.call[i]);  // (ADD .. DIV of an operator the program defines)
     const EscCall &cl = f.call[i];
     // the sources: a new of a simple initializer's arity, a guarded call of a name with a producer
-    const bool source = (cl.fresh && esc_has_sinit(sh, cl.n)) || (cl.guarded && !esc_producers(sh, cl.name).empty());
+    const bool source = (cl.fresh && esc_has_sinit(sh, cl.n)) || (cl.guarded && (sh.esc_named != nullptr ? sh.esc_named->count(cl.name) != 0 : !esc_producers(sh, cl.name).empty()));
     if (source && next_bit < 64 && cl.a < N) f.bit[i] = static_cast<int>(next_bit++);
     if (f.bit[i] >= 0 && opsend_name(in.op) != nullptr) opbits |= std::uint64_t{1} << f.bit[i];  // (an operator's: opsend_*)
     auto edge = [&](std::size_t pc) {
@@ -5449,12 +5477,46 @@ void esc_prepare(Shared &sh) {
       if (simple_init(*sh.methods[m], si)) sh.sinits[m] = si;
     }
   }
+  // A body's summary depends on the others only by which of the names it calls have a producer (esc_producers): it is made again when
+  // one of them got its first or lost its last since. producers: the names' producers; flips: when a name last changed so.
+  std::map<std::string, std::size_t> producers;
+  std::map<std::string, std::size_t> flips;
+  std::map<const mrb::Irep *, std::vector<const std::string *>> names;  // the names that the body answers, as esc_producers has them
+  for (const auto &named_as : sh.methods_named) {
+    for (int m : named_as.second) {
+      if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.methods[m] == nullptr || sh.accessors.count(m) != 0 ||
+          sh.pruned.count(sh.methods[m]) != 0)
+        continue;
+      names[sh.methods[m]].push_back(&named_as.first);
+    }
+  }
+  struct Seen {
+    std::size_t at = 0;
+    std::vector<std::string> calls;
+  };
+  std::map<const mrb::Irep *, Seen> seen;
+  std::size_t now = 0;
+  sh.esc_named = &producers;
   for (bool changed = true; changed;) {
     changed = false;
     for (const mrb::Irep *body : sh.methods) {
       if (body == nullptr) continue;
+      Seen &last = seen[body];
+      if (last.at != 0 && std::none_of(last.calls.begin(), last.calls.end(), [&](const std::string &name) {
+            const auto flip = flips.find(name);
+            return flip != flips.end() && flip->second > last.at;
+          }))
+        continue;
       const std::uint64_t params = esc_param_bits(*body);
       const EscFlow f = esc_flow(sh, *body, params);
+      if (last.at == 0) {
+        std::set<std::string> calls;
+        for (const EscCall &call : f.call) {
+          if (call.guarded) calls.insert(call.name);
+        }
+        last.calls.assign(calls.begin(), calls.end());
+      }
+      last.at = ++now;
       EscSummary s;
       s.ok = f.ok;
       if (f.ok) {
@@ -5465,9 +5527,20 @@ void esc_prepare(Shared &sh) {
       }
       EscSummary &old = sh.esc[body];
       if (old.ok != s.ok || old.producer != s.producer || old.keeps != s.keeps) changed = true;
+      if ((old.ok && old.producer) != (s.ok && s.producer)) {
+        ++now;
+        const auto of = names.find(body);
+        for (std::size_t i = 0; of != names.end() && i < of->second.size(); ++i) {
+          const std::string &name = *of->second[i];
+          const std::size_t count = s.ok && s.producer ? ++producers[name] : --producers[name];
+          if (count == 0) producers.erase(name);
+          if (count <= 1) flips[name] = now;
+        }
+      }
       old = s;
     }
   }
+  sh.esc_named = nullptr;
 }
 
 // The table of the simple initializers (mrbbc_sinits) that new sites read: per initialize a descriptor "id count i0 i1 ..."

@@ -42,6 +42,32 @@ TOPLEVEL_BINDING = Binding.allocate unless defined?(TOPLEVEL_BINDING)
 # {path => lambda} of the files that run when the program requires them, not at their place in the source list (mrbc_rb's FILE#D)
 MRBBC_DEFERRED_FILES = {}
 
+# {feature => path} of those that a require may name below the load path (scripts/discourse-world-sources.rb --waiting)
+MRBBC_DEFERRED_FEATURES = {}
+
+module Kernel
+  # the path of an autoload when its file waits, or it is a directory
+  def self.__deferred_path(path)
+    return if MRBBC_DEFERRED_FILES.empty?
+
+    path = path.to_s
+    file = path.start_with?("/") ? path : MRBBC_DEFERRED_FEATURES.fetch(path.delete_suffix(".rb"), path)
+    return path if MRBBC_DEFERRED_FILES.key?(file) || MRBBC_DEFERRED_FILES.key?("#{file}.rb")
+
+    path if path.start_with?("/") && !path.end_with?(".rb") && File.directory?(path)
+  end
+
+  # load of a file of the program that waits (a Rails initializer, config/routes.rb): it runs at each load
+  def load(path, _wrap = false)
+    body = MRBBC_DEFERRED_FILES[File.expand_path(path)]
+    raise LoadError, "cannot load such file -- #{path}" unless body
+
+    (body.is_a?(Array) ? body[0] : body).call
+    true
+  end
+  private :load
+end
+
 MRBBC_REFINED = [] # the names that refinements gave to classes
 
 module Kernel
@@ -84,18 +110,24 @@ class Module
     @__refinements = nil
   end
 
-  # nothing is left to load: every source is compiled in, and `require` is a no-op, so an autoload never has a file to
-  # fetch. ActiveSupport::Autoload#autoload calls `super` into this one. The name is kept for a private_constant of it.
-  def autoload(name, _path) = __autoload_note(name)
+  # Every source is compiled in. The constant's file waits when it is a deferred one (MRBBC_DEFERRED_FILES), or a directory (Zeitwerk's
+  # namespaces): the first use of the constant requires it. Any other file has run, and the name is only kept for a private_constant of
+  # it. ActiveSupport::Autoload#autoload calls `super` into this one.
+  def autoload(name, path) = __autoload_note(name, Kernel.__deferred_path(path))
 
-  def autoload?(_name, _inherit = true) = nil
+  def autoload?(name, inherit = true)
+    found = __autoload_path(name)
+    return found if found || !inherit || !is_a?(Class)
+
+    superclass&.autoload?(name)
+  end
 end
 
 class Object
   # Kernel#autoload (a plain `autoload :A, 'a'` at the top level or in a method) is private
-  private def autoload(_name, _path) = nil
+  private def autoload(name, path) = Object.__autoload_note(name, Kernel.__deferred_path(path))
 
-  private def autoload?(_name, _inherit = true) = nil
+  private def autoload?(name, _inherit = true) = Object.__autoload_path(name)
 end
 
 # The core methods the runtime has no builtin for. A builtin of the same name on another class still answers its receivers:
@@ -1108,10 +1140,11 @@ module ObjectSpace
   end
 end
 
+# STAND-IN psych (scripts/mrbbc-cx-ext.rb --prepare leaves it out of the prelude of a build that links the extension)
 # psych.so's classes (the C part of Psych, over libyaml): psych's Ruby files name them at load (Psych::Parser::ANY in
 # nodes/stream.rb, `class Emitter < Psych::Handler`, the visitors' bases) and psych.rb reads LIBYAML_VERSION. Nothing at load
-# parses or dumps a document, so the classes exist and the entry points that need libyaml raise NotImplementedError (the
-# closed world has no libyaml; a program that loads YAML needs the extension linked: docs/notes/discourse-closed-world-audit.md).
+# parses or dumps a document, so the classes exist and the entry points that need libyaml raise NotImplementedError (a
+# program that reads YAML links the extension: scripts/mrbbc-cx-ext.rb's psych).
 module Psych
   LIBYAML_VERSION = "0.2.5"
 
@@ -1170,6 +1203,8 @@ module Psych
   end
 end
 
+# END STAND-IN
+
 # Thread.each_caller_location (Ruby 3.2+; ActiveSupport::BacktraceCleaner picks its implementation by its arity): the frames
 # caller_locations has, which are the one stand-in frame of a closed program
 def Thread.each_caller_location
@@ -1209,6 +1244,14 @@ end
 # TCP client sockets: the part of socket.so (left out of a closed program's sources) that Discourse's clients use (redis-client,
 # net-http, net-imap, net-pop, excon), over the runtime's mrbbc_sock. No servers, no UDP or Unix sockets and no TLS (OpenSSL is
 # a native extension); name resolution blocks without a time limit (resolv_timeout is not kept). A host runtime only.
+# KeyError#key and NoMethodError#args (the runtime keeps them with the error; NameError#name and receiver are its own)
+class KeyError
+  def key = (me = self; me.__error_info(:ekey))
+end
+class NoMethodError
+  def args = (me = self; me.__error_info(:eargs))
+end
+
 class SocketError < StandardError
 end
 
@@ -1239,6 +1282,9 @@ class IO
     text.force_encoding(named)
   end
 
+  # (the runtime keeps no encoding of a file: the one a file opened to be read as text has)
+  def __super__external_encoding = Encoding.default_external
+
   SEEK_SET = 0
   SEEK_CUR = 1
   SEEK_END = 2
@@ -1268,9 +1314,23 @@ class IO
   EWOULDBLOCKWaitWritable = EAGAINWaitWritable
 end
 
+# ARGF as a value to compare with or to tell apart (csv/parser.rb); reading from it is not supported
+ARGF = Object.new unless defined?(ARGF)
+
 # (the runtime's File does not inherit IO's class methods)
 class File
   def self.__super__read(path, length = nil, offset = nil, **opts) = IO.read(path, length, offset, **opts)
+  def __super__external_encoding = Encoding.default_external
+
+  # path(name): the String of a path, or of an object with to_path
+  def self.__super__path(name)
+    name = name.to_path if !name.is_a?(String) && name.respond_to?(:to_path)
+    name = name.to_str if !name.is_a?(String) && name.respond_to?(:to_str)
+    raise TypeError, "no implicit conversion of #{name.nil? ? "nil" : name.class} into String" unless name.is_a?(String)
+    raise ArgumentError, "path name contains null byte" if name.include?("\0")
+
+    name
+  end
 
   # foreach(path) { |line| }: each line of the file as it is read; without a block an Enumerator
   def self.__super__foreach(path, chomp: false, &block)
@@ -2361,6 +2421,7 @@ end
 class Class
   def __super__subclasses; me = self; me.__core__subclasses; end
   def __super__superclass; me = self; me.__core__superclass; end
+  def __super__attached_object; me = self; me.__core__attached_object; end
   def __super__allocate; me = self; me.__core__allocate; end
 end
 

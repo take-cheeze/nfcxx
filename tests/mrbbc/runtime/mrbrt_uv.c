@@ -216,6 +216,21 @@ int mrbbc_uv_realpath(const char *path, char **out) {
   return result < 0 ? result : 0;
 }
 
+/* readlink(2) of path through libuv: as mrbbc_uv_realpath */
+int mrbbc_uv_readlink(const char *path, char **out) {
+  uv_fs_t req;
+  int result = uv_fs_readlink(NULL, &req, path, NULL);
+  *out = NULL;
+  if (result >= 0) {
+    const char *p = req.ptr;
+    *out = malloc(strlen(p) + 1);
+    if (*out == NULL) result = UV_ENOMEM;
+    else strcpy(*out, p);
+  }
+  uv_fs_req_cleanup(&req);
+  return result < 0 ? result : 0;
+}
+
 int mrbbc_uv_chmod(const char *path, int mode) {
   uv_fs_t req;
   int result = uv_fs_chmod(NULL, &req, path, mode, NULL);
