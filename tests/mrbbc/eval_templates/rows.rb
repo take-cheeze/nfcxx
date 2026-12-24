@@ -1,4 +1,4 @@
-# The string that mini_sql evaluates for each list of columns (scripts/mrbbc-eval-units.rb's ROW_READER), of columns no unit has, and a
+# The string that mini_sql evaluates for each list of columns (scripts/mrbbc-eval-units.rb's TEMPLATES), of columns no unit has, and a
 # string evaluated in the singleton class of a named class (a unit with 'sclass'). Given an argument, a string that is neither.
 class Result
   def initialize(fields, rows)

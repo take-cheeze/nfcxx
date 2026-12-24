@@ -1466,7 +1466,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // mrbbc_mm_wanted_self)
   // (a dispatch site's miss runs it too: a name some other class defines, a WeakMap's size, does not make this receiver's
   // method_missing unreachable)
-  const bool mm_guard = !is_new && (mode == SendMode::kDirect || sh.basic_object || (dispatch && mode == SendMode::kSelf)) &&
+  const bool mm_guard = !is_new && (mode == SendMode::kDirect || mode == SendMode::kPublic || sh.basic_object || (dispatch && mode == SendMode::kSelf)) &&
                         (k == 0 || mode == SendMode::kDirect) && n != 15 && !g_module_mode && (sh.defined.count("method_missing") != 0 || sh.basic_object) &&
                         (!mruby_object_method_name(name) || kernel_method_name(name) || (sh.basic_object && !basic_object_method_name(name)));
   if (mm_guard && !compact) {
@@ -1475,7 +1475,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     const CallArgs ca = emit_call_args(c, "mgargv" + pc, c.reg(a), a, n, k, true);
     const std::string blk = has_blk ? c.reg(block_reg(a, n, k)) : nil_block(c, "mgnil" + pc);
     const std::string w = c.fresh(), t = c.fresh();
-    const bool self_only = mode != SendMode::kDirect && !dispatch;
+    const bool self_only = mode != SendMode::kDirect && mode != SendMode::kPublic && !dispatch;
     // (without keywords the test and the call are one runtime call)
     c.line("(let " + w + " int (call int &\"" +
            (k == 0 ? std::string(self_only ? "mrbbc_mm_try_self" : "mrbbc_mm_try") + "\" " + c.reg(a) + " " + blk + " " + ca.argc
@@ -1852,8 +1852,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     else emit_unwind_check(c);
   } else if (mode == SendMode::kDirect || mode == SendMode::kSelf) {
     emit_send_call(c, sh, site, {"mrbbc_no_method", "rs", 0, ' '});
-  } else if (!core_super_name(sh, name).empty()) {
-    // send(:[], *args) of a core method, as above
+  } else if (!core_super_name(sh, name).empty() || method_missing_forwards(sh, n)) {
+    // send(:[], *args) of a core method, as above; public_send of a name the receiver's method_missing may answer
     const CallArgs ca = emit_call_args(c, "csargv" + pc, c.reg(a), a, n, k, false, true);
     const std::string blk = has_blk ? c.reg(blk_reg) : nil_block(c, "csnil" + pc);
     sh.user_call_kw = true;
@@ -1869,7 +1869,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     const std::string fb = c.body.str();
     std::swap(c.body, saved_body);
     emit_send_ic(c, sd_id, mode == SendMode::kSend || mode == SendMode::kSelf ? 0 : 1, compact_miss, mode == SendMode::kPublic,
-                 !mm_guard ? 0 : mode != SendMode::kDirect && !dispatch ? 2 : 1, name, c.reg(a), compact_ca, n, k, sd_blk);
+                 !mm_guard ? 0 : mode != SendMode::kDirect && mode != SendMode::kPublic && !dispatch ? 2 : 1, name, c.reg(a), compact_ca, n, k, sd_blk);
     esc_send_hook(c, sd_id, name, a, n);
     emit_send_ic_tail(c, sd_id, has_blk, c.reg(a), in.pc + in.len, fb);
     return;

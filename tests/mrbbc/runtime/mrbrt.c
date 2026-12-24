@@ -19855,13 +19855,21 @@ static int in_sorted(const char *const *tbl, size_t n, const char *key) {
 
 static const MDef *dyn_attr_def(const MV *recv, const char *key, MDef *buf);
 static const MDef *dyn_made_def(const MV *recv, const char *key, MDef *buf);
-/* recv's method of the name is one define_method made at run time. Calling it under a name the lowering does not see is sound:
- * a program with a define_method has no type_class_prepare facts. */
+/* recv's method of the name in the program's tables, or NULL */
+static const MDef *dyn_def(const MV *recv, const char *name, MDef *buf) {
+  const MDef *d = tag_of(recv) == MRBBC_CLS ? find_sdef_chain(cls_of(recv), name, buf) : find_obj_sdef(recv, name, buf);
+  if (d == NULL && class_of_value(recv) != NULL) d = find_chain(class_of_value(recv), name, NULL, buf);
+  return d;
+}
+
+/* recv's method of the name is one define_method made at run time (calling it under a name the lowering does not see is sound: a
+ * program with a define_method has no type_class_prepare facts), or recv has no method of the name: no code of the program runs
+ * under it, and the send raises NoMethodError or goes to method_missing (Arel's visitor asks for the methods of a class, rescues
+ * the error and tries its superclass's). */
 static int computed_def(const MV *recv, const char *name) {
   MDef buf;
-  const MDef *d = tag_of(recv) == MRBBC_CLS ? find_sdef_chain(cls_of(recv), name, &buf) : find_obj_sdef(recv, name, &buf);
-  if (d == NULL && class_of_value(recv) != NULL) d = find_chain(class_of_value(recv), name, NULL, &buf);
-  return d != NULL && d->has_proc;
+  const MDef *d = dyn_def(recv, name, &buf);
+  return d == NULL || d->has_proc;
 }
 
 static void static_dyn_check(const MV *recv, const char *key) {
@@ -22228,7 +22236,7 @@ void mrbbc_method_missing_kw(MV *ret, const MV *argv, MV *blk, long argc, long k
     MrbbcGCFrame frame;
     mrbbc_gc_enter(&frame, local, n + 2);
     rc_fput(&local[0], *recv);
-    rc_fput(&local[1], sym_value(intern(name)));
+    rc_fput(&local[1], sym_value(intern(persist_name(name))));
     for (k = 0; k < n; k++) rc_fput(&local[k + 2], argv[k + 1]);
     if (kw != 0) mrbbc_user_call_kw(d->id, ret, local, blk, argc + 1, kw);
     else mrbbc_user_call(d->id, ret, local, blk, argc + 1);
@@ -22237,7 +22245,7 @@ void mrbbc_method_missing_kw(MV *ret, const MV *argv, MV *blk, long argc, long k
   }
   v = gc_alloc(GC_VEC, (size_t)(n + 2) * sizeof(MV));
   mv_store_counted(&v[0], *recv);
-  mv_store_counted(&v[1], sym_value(intern(name)));
+  mv_store_counted(&v[1], sym_value(intern(persist_name(name))));
   for (k = 0; k < n; k++) mv_store_counted(&v[k + 2], argv[k + 1]);
   if (gc_top != NULL) gc_top->pin = v;
   if (kw != 0) mrbbc_user_call_kw(d->id, ret, v, blk, argc + 1, kw);
@@ -22416,6 +22424,16 @@ void mrbbc_send_core(MV *ret, MV *argv, MV *blk, long argc, long kw, const char 
 }
 /* the same for send(:name, ...) and, with pub, public_send, whose name no method of the program answers */
 static int host_object_call(MV *ret, MV *argv, long argc, const char *name);
+/* Whether send(name) (public_send: pub) of a name that no method of recv answers is its method_missing's. Kernel's functions are private
+ * methods, which send reaches. */
+static int named_missing(const MV *recv, const char *name, int pub) {
+  MDef buf;
+  if (builtin_name(name)) return mrbbc_mm_wanted(recv, name) && (pub || !kernel_function_name(name));
+  if (tag_of(recv) == MRBBC_CLS) return find_sdef_chain(cls_of(recv), "method_missing", &buf) != NULL;
+  if (find_obj_sdef(recv, "method_missing", &buf) != NULL) return 1;
+  return class_of_value(recv) != NULL && find_chain(class_of_value(recv), "method_missing", NULL, &buf) != NULL;
+}
+
 void mrbbc_send_core_named(MV *ret, MV *argv, MV *blk, long argc, long kw, const char *name, int pub) {
   MDef buf;
   if (pub) {
@@ -22425,7 +22443,13 @@ void mrbbc_send_core_named(MV *ret, MV *argv, MV *blk, long argc, long kw, const
   if (host_class_call(ret, argv, argc, kw, name)) return;
   if (module_op_call(ret, argv, argc, kw, name)) return;
   if (!kw && host_object_call(ret, argv, argc, name)) return;
-  if (find_core_super_of(&argv[0], name, &buf) == NULL) send_fail(&argv[0], name, pub, CORE_LISTS_CUT);
+  if (find_core_super_of(&argv[0], name, &buf) == NULL) {
+    if (named_missing(&argv[0], name, pub)) {
+      mrbbc_method_missing_kw(ret, argv, blk, argc, kw, name);
+      return;
+    }
+    send_fail(&argv[0], name, pub, CORE_LISTS_CUT);
+  }
   mrbbc_send_core(ret, argv, blk, argc, kw, name);
 }
 void mrbbc_send_core_dyn(MV *ret, MV *argv, MV *blk, long argc, long kw, const MV *name, int pub) {
@@ -38733,6 +38757,21 @@ static void send0_more(MV *dst, const MV *recv, int m) {
         mrbbc_gc_leave(&frame);
         return;
       }
+      if (m == MRBBC_M_FLATTEN && tag_of(recv) == MRBBC_HASH) {
+        /* Hash#flatten: the keys and values in turn, an Array among them whole */
+        mrbbc_gc_enter(&frame, roots, 3);
+        rc_fput(&roots[0], *recv);
+        rc_fput(&roots[1], new_ary_value(2 * hash_of(&roots[0])->len));
+        for (i = 0; i < hash_of(&roots[0])->len; i++) {
+          rc_fput(&roots[2], hash_of(&roots[0])->keys[i]);
+          mrbbc_ary_push(&roots[1], &roots[2]);
+          rc_fput(&roots[2], hash_of(&roots[0])->vals[i]);
+          mrbbc_ary_push(&roots[1], &roots[2]);
+        }
+        rc_fput(dst, roots[1]);
+        mrbbc_gc_leave(&frame);
+        return;
+      }
       if (tag_of(recv) != MRBBC_ARY) no_method(m == MRBBC_M_FLATTEN ? "flatten" : "compact", recv);
       mrbbc_gc_enter(&frame, roots, 3);
       rc_fput(&roots[0], *recv);
@@ -43124,11 +43163,14 @@ void mrbbc_eval_string(MV *dst, const MV *recv, const char *name, const MV *src)
     }
     free(cname);
     {
-      /* delegate.rb's string of forwarders and mini_sql's row reader (scripts/mrbbc-eval-units.rb's FORWARDERS and ROW_READER define the
-       * methods) */
-      const int id = mrbbc_find_send(recv, is_instance ? "__eval_row_reader" : "__eval_forwarders", 1, 0);
-      if (id >= 0) {
+      /* the strings that scripts/mrbbc-eval-units.rb's TEMPLATES define a method for: delegate.rb's forwarders, Active Model's
+       * attribute methods, mini_sql's row reader */
+      static const char *const templates[] = {"__eval_forwarders", "__eval_attribute_methods", "__eval_row_reader"};
+      size_t t;
+      for (t = is_instance ? 2 : 0; t < (is_instance ? 3 : 2); t++) {
+        const int id = mrbbc_find_send(recv, templates[t], 1, 0);
         MV done = nil_value();
+        if (id < 0) continue;
         call_user(&done, id, recv, src);
         if (mrbbc_unwinding() || mrbbc_truthy_ptr(&done)) {
           rc_fput(dst, nil_value());

@@ -1,1 +1,1 @@
-a dynamic send to a name the program does not use statically is not supported ('zztop') (NotImplementedError)
+undefined method 'zztop' for K (NoMethodError)

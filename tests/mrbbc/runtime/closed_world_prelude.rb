@@ -2749,6 +2749,7 @@ class Hash
   def __super__freeze; me = self; me.__core__freeze; end
   def __super__invert; me = self; me.__core__invert; end
   def __super__compact; me = self; me.__core__compact; end
+  def __super__flatten(depth = 1) = to_a.flatten(depth)
   def __super__to_hash; me = self; me.__core__to_hash; end
   def __super__compare_by_identity; me = self; me.__core__compare_by_identity; end
   def __super__any?(&block); me = self; block ? me.__core__any?(&block) : me.__core__any?; end

@@ -17,5 +17,8 @@
   program has a method of that name itself (ActiveSupport's `Kernel#class_eval`); it went to `x`. `class_eval(...)` forwards its block.
 - mrbbc: a `WeakRef` forwards the methods it has none of itself, and `respond_to?`, to its object (ActiveRecord's pool reaper).
 - `scripts/mrbbc-eval-units.rb`: the row reader that mini_sql evaluates for each list of columns has no recorded source for the columns
-  of another database; the closed world builds it from the string (`ROW_READER`).
+  of another database; the closed world builds it from the string (`TEMPLATES`).
 - mrbbc: `super` in a program's own `freeze`, and `remove_const` of a constant whose autoload still waits (it loads nothing).
+- mrbbc: Active Model's attribute methods for columns the recorded boot did not have (`TEMPLATES` of `scripts/mrbbc-eval-units.rb`), `Hash#flatten`,
+  a computed `send` of a name that no method of the receiver answers (NoMethodError or `method_missing`, not NotImplementedError), and
+  `public_send` to a `method_missing`.

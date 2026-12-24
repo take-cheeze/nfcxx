@@ -155,7 +155,7 @@ def generate(units)
   end
   names = units.select { |u| u['forwarders'] }.flat_map { |u| u['code'].scan(/def (\w+[!?]?)\(/) }.flatten.uniq
   out << forwarders(names) if names.any?
-  out << ROW_READER if templates.any?
+  templates.each { |u| out << TEMPLATES.fetch(u['template']).last }
   out << "MRBBC_EVAL_UNITS.freeze\n"
 end
 
@@ -192,31 +192,76 @@ def forwarders(names)
   FORWARDERS.sub(/^ *KNOWN\n/) { known.join }
 end
 
-# mini_sql's row reader: DeserializerCache evaluates one string for each list of columns a query answers, which depends on what the
-# database holds, so the recorded ones are not all. The runtime (mrbbc_eval_string) gives an instance_eval's string without a unit to this
-# method, which defines the same singleton method and answers false for any other string.
-ROW_READER_FILE = %r{/mini_sql-[^/]*/lib/mini_sql/postgres/deserializer_cache\.rb\z}
-ROW_READER = <<~'RUBY'
-  class Module
-    def __eval_row_reader(source)
-      sets = source[/\A\s*def materialize\(pg_result, index\)\n\s*r = self\.new\n\s*(\S.*)\n\s*r\n\s*end\s*\z/, 1]
-      return false unless sets
+# Strings whose text depends on what a database holds (its tables' columns), so the recorded ones are not all: [the file that evaluates
+# them, a method that the runtime (mrbbc_eval_string) gives a string without a unit]. Each defines the methods that the string's source
+# does, and answers false for any other string.
+TEMPLATES = {
+  # mini_sql's DeserializerCache: instance_eval of one string for each list of columns that a query answers
+  'row_reader' => [%r{/mini_sql-[^/]*/lib/mini_sql/postgres/deserializer_cache\.rb\z}, <<~'RUBY'],
+    class Module
+      def __eval_row_reader(source)
+        sets = source[/\A\s*def materialize\(pg_result, index\)\n\s*r = self\.new\n\s*(\S.*)\n\s*r\n\s*end\s*\z/, 1]
+        return false unless sets
 
-      writers = sets.split("; ").map.with_index do |set, column|
-        name = set[/\Ar\.([a-z_]\w*) = pg_result\.getvalue\(index, (?:\d+)\)\z/, 1]
-        return false unless name && set.end_with?("(index, #{column})")
+        writers = sets.split("; ").map.with_index do |set, column|
+          name = set[/\Ar\.([a-z_]\w*) = pg_result\.getvalue\(index, (?:\d+)\)\z/, 1]
+          return false unless name && set.end_with?("(index, #{column})")
 
-        :"#{name}="
+          :"#{name}="
+        end
+        define_singleton_method(:materialize) do |pg_result, index|
+          r = new
+          writers.each_with_index { |writer, column| r.public_send(writer, pg_result.getvalue(index, column)) }
+          r
+        end
+        true
       end
-      define_singleton_method(:materialize) do |pg_result, index|
-        r = new
-        writers.each_with_index { |writer, column| r.public_send(writer, pg_result.getvalue(index, column)) }
-        r
-      end
-      true
     end
-  end
-RUBY
+  RUBY
+  # Active Support's CodeGenerator::MethodSet: module_eval of the attribute methods of a model, the reader, the writer and the
+  # calls of an attribute's or another attribute's method. A method that has a unit is that one.
+  'attribute_methods' => [%r{/activesupport-[^/]*/lib/active_support/code_generator\.rb\z}, <<~'RUBY'],
+    class Module
+      def __eval_attribute_methods(source)
+        magic = "# frozen_string_literal: true\n"
+        return false unless source.start_with?(magic + "def ")
+
+        parts = source.delete_prefix(magic).split(";def ").map.with_index { |part, index| index == 0 ? part : "def " + part }
+        bodies = parts.map do |part|
+          body = MRBBC_EVAL_UNITS["#<anon>\0" + part] || MRBBC_EVAL_UNITS["#<anon>\0" + magic + part] || __attribute_method(part)
+          return false unless body
+
+          body
+        end
+        bodies.each { |body| body.call(self) }
+        true
+      end
+
+      def __attribute_method(source)
+        case source
+        when /\Adef ([a-zA-Z_]\w*);  _read_attribute\('(\w+)'\) \{ \|n\| missing_attribute\(n, caller\) \};end\z/
+          name, attribute = $1, $2.freeze
+          ->(k) { k.define_method(name.to_sym) { _read_attribute(attribute) { |n| missing_attribute(n, caller) } } }
+        when /\Adef ([a-zA-Z_]\w*=)\(value\);  _write_attribute\('(\w+)', value\);end\z/
+          name, attribute = $1, $2.freeze
+          ->(k) { k.define_method(name.to_sym) { |value| _write_attribute(attribute, value) } }
+        when /\Adef ([a-zA-Z_]\w*[!?=]?)\((|value|\.\.\.)\);(?:self\.([a-zA-Z_]\w*[!?]?)\(|send\(:'(\w+[!?=]?)'(?:, (?=["v.])|(?=\))))(?:"(\w+)"(?:, (?=[v.])|(?=\))))?(|value|\.\.\.)\);end\z/
+          name, target, attribute = $1, ($3 || $4).to_sym, $5
+          return unless $2 == $6
+
+          first = attribute ? [attribute.freeze].freeze : [].freeze
+          if $2 == "..."
+            ->(k) { k.define_method(name.to_sym) { |*args, **options, &block| send(target, *first, *args, **options, &block) } }
+          elsif $2 == "value"
+            ->(k) { k.define_method(name.to_sym) { |value| send(target, *first, value) } }
+          else
+            ->(k) { k.define_method(name.to_sym) { || send(target, *first) } }
+          end
+        end
+      end
+    end
+  RUBY
+}.freeze
 
 # The file whose Kernel#eval makes a Proc of a `def` (its self calls are that method's). The strings that other files give to eval have
 # units when they do not depend on the caller (ConstantScope#rewrite_plain).
@@ -393,7 +438,7 @@ def from_manifest(manifest)
       skip.(e.message)
     end
   end.compact
-  units << { 'kind' => 'template', 'template' => 'row_reader' } if compiled.keys.any? { |f| f.match?(ROW_READER_FILE) }
+  TEMPLATES.each { |name, (file, _)| units << { 'kind' => 'template', 'template' => name } if compiled.keys.any? { |f| f.match?(file) } }
   [units, left]
 end
 
