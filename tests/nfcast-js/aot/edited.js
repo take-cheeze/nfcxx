@@ -169,4 +169,7 @@ function churn(n) {  // prototypes that die and whose memory the next ones take,
   return r;
 }
 log(churn(40000));
+// Two regular expression literals in one function: each keeps its own program.
+function patterns(s) { let n = 0; for (let i = 0; i < 3; i++) { if (/^a+$/.test(s)) n += 1; if (/b/i.test(s)) n += 10; } return n; }
+log(patterns("aa"), patterns("B"), patterns("ab"), patterns("c"));
 console.log(out.join("\n"));

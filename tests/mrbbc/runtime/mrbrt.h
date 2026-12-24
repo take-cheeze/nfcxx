@@ -1020,6 +1020,13 @@ int mrbbc_vals_key_aref(MV *a, const MV *src, long n);
 int mrbbc_vals_add(MV *a, const MV *src, long n);
 int mrbbc_vals_concat(MV *a, const MV *src, long n);
 int mrbbc_vals_key_p(MV *a, const MV *src, long n, int include);
+/* A character of a String that is only compared (the lowering's CHR_EQ), left as its byte: that of a[0][a[1]] and s[0], for a
+ * String of no program class and an Integer in range, else -1 with nothing done. mrbbc_chr_include is *a.include? of the
+ * String of the byte ch, the answer in *a, for a String or an Array whose items it can compare; -1: the caller makes the
+ * String and goes on as usual. */
+int mrbbc_chr_at(const MV *a);
+int mrbbc_chr_at0(const MV *s);
+int mrbbc_chr_include(MV *a, int ch);
 /* dst = the array of the n String literals of a packed table, frozen Strings when frozen */
 void mrbbc_strs_ary(MV *dst, const char *tab, long n, int frozen);
 void mrbbc_aref_spread(MV *r, long n);

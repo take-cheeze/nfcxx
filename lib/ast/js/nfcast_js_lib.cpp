@@ -1743,7 +1743,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   }
   Object.defineProperty(Promise.prototype, Symbol.toStringTag, { value: 'Promise', configurable: true });
   // ---- RegExp: the methods over RegExp.prototype.exec, as the specification words them ----
-  var RP = RegExp.prototype, SP = String.prototype, builtinExec = RP.exec, rxFastFlags = G.rxFlags, rxExecAll = G.rxExecAll;
+  var RP = RegExp.prototype, SP = String.prototype, builtinExec = RP.exec, rxRun = G.rxRun;
   function advance(s, i, unicode) {
     if (!unicode || i + 1 >= s.length) return i + 1;
     var c = s.charCodeAt(i);
@@ -1751,8 +1751,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     var d = s.charCodeAt(i + 1);
     return d >= 0xDC00 && d <= 0xDFFF ? i + 2 : i + 1;
   }
-  function regExpExec(R, S, pristine) {
-    if (pristine) return builtinExec.call(R, S);
+  function regExpExec(R, S) {
     var exec = R.exec;
     if (typeof exec === 'function') {
       var r = exec.call(R, S);
@@ -1792,7 +1791,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     return r;
   }
   function toInt(x) { x = Number(x); return x !== x ? 0 : Math.trunc(x); }
-  def(RP, 'test', function test(s) { return regExpExec(rxThis(this, 'test'), String(s)) !== null; });
+  G.rxExec = regExpExec;
   def(RP, 'toString', function toString() { rxThis(this, 'toString'); return '/' + String(this.source) + '/' + String(this.flags); });
   Object.defineProperty(RP, 'flags', { configurable: true, get: Object.getOwnPropertyDescriptor({ get flags() {
     rxThis(this, 'flags');
@@ -1808,55 +1807,69 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     return r;
   } }, 'flags').get });
   var rxMethods = {
+    // rxRun and rxSplit do the work for a RegExp nobody has changed (PRISTINE, nfcast_js_regex.cpp), and give undefined
+    // for any other: the rest of each method is the specification's algorithm.
     match(string) {
-      // PRISTINE (nfcast_js_regex.cpp): the flags without running their getters, exec without looking it up
-      var rx = rxThis(this, '@@match'), S = String(string), fast = rxFastFlags(rx), pristine = fast !== undefined, flags = pristine ? fast : String(rx.flags);
-      if (flags.indexOf('g') < 0) return regExpExec(rx, S, pristine);
-      if (pristine) { var all = rxExecAll(rx, S, 2); return all.length ? all : null; }
+      var rx = this === null || typeof this !== 'object' ? rxThis(this, '@@match') : this, S = typeof string === 'string' ? string : `${string}`, quick = rxRun(0, rx, S);
+      if (quick !== undefined) return quick;
+      var flags = `${rx.flags}`;
+      if (flags.indexOf('g') < 0) return regExpExec(rx, S);
       var full = flags.indexOf('u') >= 0 || flags.indexOf('v') >= 0, A = [], n = 0;
       rx.lastIndex = 0;
       for (;;) {
-        var r = regExpExec(rx, S, pristine);
+        var r = regExpExec(rx, S);
         if (r === null) return n === 0 ? null : A;
-        var m = String(r[0]);
-        A[n++] = m;
+        var m = `${r[0]}`;
+        createData(A, n++, m);
         if (m === '') rx.lastIndex = advance(S, toLen(rx.lastIndex), full);
       }
     },
     replace(string, replaceValue) {
-      var rx = rxThis(this, '@@replace'), S = String(string), functional = typeof replaceValue === 'function';
-      if (!functional) replaceValue = String(replaceValue);
-      var fast = rxFastFlags(rx), pristine = fast !== undefined;
-      var flags = pristine ? fast : String(rx.flags), global = flags.indexOf('g') >= 0, full = false, results = [], r;
-      if (pristine) results = rxExecAll(rx, S, global ? 1 : 0);
-      else {
-        if (global) { full = flags.indexOf('u') >= 0 || flags.indexOf('v') >= 0; rx.lastIndex = 0; }
-        for (;;) {
-          r = regExpExec(rx, S);
-          if (r === null) break;
-          results.push(r);
-          if (!global) break;
-          if (String(r[0]) === '') rx.lastIndex = advance(S, toLen(rx.lastIndex), full);
+      var rx = this === null || typeof this !== 'object' ? rxThis(this, '@@replace') : this, S = typeof string === 'string' ? string : `${string}`, functional = typeof replaceValue === 'function', acc = [], next = 0, k, pos, rep;
+      if (!functional) replaceValue = `${replaceValue}`;
+      var quick = rxRun(functional ? 2 : 1, rx, S, replaceValue);
+      if (quick !== undefined) {
+        if (!functional) return quick;
+        for (var w = quick[0], end = quick.length, k = 1; k < end; k += w) {
+          pos = quick[k];
+          var text = quick[k + 1];
+          if (w === 2) rep = replaceValue(text, pos, S);
+          else if (w === 3) rep = replaceValue(text, quick[k + 2], pos, S);
+          else if (w === 4) rep = replaceValue(text, quick[k + 2], quick[k + 3], pos, S);
+          else {
+            var list = [];
+            for (var q = 1; q < w; q++) list.push(quick[k + q]);
+            list.push(pos, S);
+            rep = replaceValue.apply(undefined, list);
+          }
+          acc.push(S.slice(next, pos), typeof rep === 'string' ? rep : `${rep}`);
+          next = pos + text.length;
         }
+        if (next === 0 && end === 1) return S;
+        acc.push(S.slice(next));
+        return acc.join('');
       }
-      var acc = [], next = 0;  // the pieces, joined once: appending to a string would copy it for every match
-      for (var k = 0; k < results.length; k++) {
+      var flags = `${rx.flags}`, global = flags.indexOf('g') >= 0, full = false, results = [], r;
+      if (global) { full = flags.indexOf('u') >= 0 || flags.indexOf('v') >= 0; rx.lastIndex = 0; }
+      for (;;) {
+        r = regExpExec(rx, S);
+        if (r === null) break;
+        results.push(r);
+        if (!global) break;
+        if (`${r[0]}` === '') rx.lastIndex = advance(S, toLen(rx.lastIndex), full);
+      }
+      for (k = 0; k < results.length; k++) {
         r = results[k];
-        var n, matched, pos, caps;
-        if (pristine) {  // the built-in exec's own arrays: nothing in them to convert
-          n = r.length; matched = r[0]; pos = r.index; caps = [];
-          for (var j = 1; j < n; j++) caps[j - 1] = r[j];
-        } else {
-          n = toLen(r.length); matched = String(r[0]); pos = Math.max(Math.min(toInt(r.index), S.length), 0); caps = [];
-          for (var j = 1; j < n; j++) { var c = r[j]; caps.push(c === undefined ? c : String(c)); }
-        }
-        var named = r.groups, rep;
+        var n = toLen(r.length), matched = `${r[0]}`, caps = [];
+        pos = Math.max(Math.min(toInt(r.index), S.length), 0);
+        for (var j = 1; j < n; j++) { var c = r[j]; caps.push(c === undefined ? c : `${c}`); }
+        var named = r.groups;
         if (functional) {
           var args = [matched].concat(caps, pos, S);
           if (named !== undefined) args.push(named);
-          rep = String(replaceValue.apply(undefined, args));
+          rep = `${replaceValue.apply(undefined, args)}`;
         } else {
-          if (named !== undefined) named = Object(named);
+          if (named !== undefined) named = toObj(named);
           rep = getSubstitution(matched, S, pos, caps, named, replaceValue);
         }
         if (pos >= next) { acc.push(S.slice(next, pos), rep); next = pos + matched.length; }
@@ -1865,17 +1878,24 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       return acc.join('');
     },
     search(string) {
-      var rx = rxThis(this, '@@search'), S = String(string), previous = rx.lastIndex;
+      var rx = this === null || typeof this !== 'object' ? rxThis(this, '@@search') : this, S = typeof string === 'string' ? string : `${string}`, quick = rxRun(3, rx, S);
+      if (quick !== undefined) return quick;
+      var previous = rx.lastIndex;
       if (!Object.is(previous, 0)) rx.lastIndex = 0;
       var r = regExpExec(rx, S), current = rx.lastIndex;
       if (!Object.is(current, previous)) rx.lastIndex = previous;
       return r === null ? -1 : r.index;
     },
     split(string, limit) {
-      var rx = rxThis(this, '@@split'), S = String(string), C = species(rx, RegExp), flags = String(rx.flags);
-      var full = flags.indexOf('u') >= 0 || flags.indexOf('v') >= 0;
+      var rx = rxThis(this, '@@split'), S = `${string}`, C = species(rx, RegExp), lim;
+      if (C === RegExp && (limit === undefined || typeof limit === 'number')) {
+        lim = limit === undefined ? 4294967295 : limit >>> 0;
+        var quick = lim === 0 ? undefined : G.rxSplit(rx, S, lim);
+        if (quick !== undefined) return quick;
+      }
+      var flags = `${rx.flags}`, full = flags.indexOf('u') >= 0 || flags.indexOf('v') >= 0;
       var splitter = new C(rx, flags.indexOf('y') >= 0 ? flags : flags + 'y'), A = [];
-      var lim = limit === undefined ? 4294967295 : Number(limit) >>> 0;
+      lim = limit === undefined ? 4294967295 : Number(limit) >>> 0;
       if (lim === 0) return A;
       if (S.length === 0) { if (regExpExec(splitter, S) === null) A.push(S); return A; }
       var p = 0, q = 0;
@@ -1899,9 +1919,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       var matcher = new C(rx, flags), global = flags.indexOf('g') >= 0, full = flags.indexOf('u') >= 0 || flags.indexOf('v') >= 0, done = false;
       matcher.lastIndex = toLen(rx.lastIndex);
       var it = Object.create(rxStringIteratorProto);
-      it.next = undefined;
-      delete it.next;
-      rxIterState.set(it, function () {
+      new RxIter(it, function () {
         if (done) return { value: undefined, done: true };
         var r = regExpExec(matcher, S);
         if (r === null) { done = true; return { value: undefined, done: true }; }
@@ -1912,10 +1930,15 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       return it;
     }
   };
-  var rxIterState = new Map();  // matchAll iterators -> their step (they stay alive: nfcast-js has no weak maps yet)
+  // A matchAll iterator's step, in a private field put on the object the constructor returns.
+  class RxIter extends (function (o) { return o; }) {
+    #step;
+    constructor(o, step) { super(o); this.#step = step; }
+    static step(o) { return isObj(o) && #step in o ? o.#step : undefined; }
+  }
   var rxStringIteratorProto = Object.create(Object.getPrototypeOf([][Symbol.iterator]()), {
     next: { value: { next() {
-      var step = rxIterState.get(this);
+      var step = RxIter.step(this);
       if (!step) throw new TypeError('next method called on incompatible receiver');
       return step();
     } }.next, writable: true, configurable: true }
@@ -1929,19 +1952,22 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   G.rxSeal();
   function strThis(x, name) { if (x === undefined || x === null) throw new TypeError('String.prototype.' + name + ' called on null or undefined'); return x; }
   var nativeReplace = SP.replace, nativeReplaceAll = SP.replaceAll, nativeSplit = SP.split;
-  function viaSymbol(sym, fallbackFlags) {
-    return function (o, regexp) {
-      if (isObj(regexp)) {  // a primitive's Symbol.match and the like are not looked up
-        var m = regexp[sym];
-        if (m !== undefined && m !== null) return m.call(regexp, o);
-      }
-      var S = String(o), rx = fallbackFlags === undefined ? new RegExp(regexp) : new RegExp(regexp, fallbackFlags);
-      return rx[sym](S);
-    };
+  // Only an object's Symbol.match and the like are looked up. The tests are written out: these run for every note tag.
+  var symMatch = Symbol.match, symReplace = Symbol.replace, symSearch = Symbol.search, symSplit = Symbol.split, symMatchAll = Symbol.matchAll;
+  function viaSymbol(o, regexp, sym, flags) {
+    if (isObj(regexp)) {
+      var m = regexp[sym];
+      if (m !== undefined && m !== null) return m.call(regexp, o);
+    }
+    var S = `${o}`, rx = flags === undefined ? new RegExp(regexp) : new RegExp(regexp, flags);
+    return rx[sym](S);
   }
-  var doMatch = viaSymbol(Symbol.match), doSearch = viaSymbol(Symbol.search), doMatchAll = viaSymbol(Symbol.matchAll, 'g');
-  def(SP, 'match', function match(regexp) { return doMatch(strThis(this, 'match'), regexp); });
-  def(SP, 'search', function search(regexp) { return doSearch(strThis(this, 'search'), regexp); });
+  def(SP, 'match', function match(regexp) {
+    if (this === undefined || this === null) strThis(this, 'match');
+    if (typeof regexp === 'object' && regexp !== null) { var m = regexp[symMatch]; if (m !== undefined && m !== null) return m.call(regexp, this); }
+    return viaSymbol(this, regexp, symMatch);
+  });
+  def(SP, 'search', function search(regexp) { return viaSymbol(strThis(this, 'search'), regexp, symSearch); });
   def(SP, 'matchAll', function matchAll(regexp) {
     strThis(this, 'matchAll');
     if (isObj(regexp) && isRegExp(regexp)) {
@@ -1949,12 +1975,12 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       if (flags === undefined || flags === null) throw new TypeError('The flags of the regular expression are undefined');
       if (String(flags).indexOf('g') < 0) throw new TypeError('String.prototype.matchAll called with a non-global RegExp argument');
     }
-    return doMatchAll(this, regexp);
+    return viaSymbol(this, regexp, symMatchAll, 'g');
   });
   def(SP, 'replace', function replace(searchValue, replaceValue) {
-    strThis(this, 'replace');
-    if (isObj(searchValue)) {
-      var r = searchValue[Symbol.replace];
+    if (this === undefined || this === null) strThis(this, 'replace');
+    if (typeof searchValue === 'object' && searchValue !== null || typeof searchValue === 'function') {
+      var r = searchValue[symReplace];
       if (r !== undefined && r !== null) return r.call(searchValue, this, replaceValue);
     }
     return nativeReplace.call(this, searchValue, replaceValue);
@@ -1973,9 +1999,9 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     return nativeReplaceAll.call(this, searchValue, replaceValue);
   });
   def(SP, 'split', function split(separator, limit) {
-    strThis(this, 'split');
-    if (isObj(separator)) {
-      var s = separator[Symbol.split];
+    if (this === undefined || this === null) strThis(this, 'split');
+    if (typeof separator === 'object' && separator !== null || typeof separator === 'function') {
+      var s = separator[symSplit];
       if (s !== undefined && s !== null) return s.call(separator, this, limit);
     }
     return nativeSplit.call(this, separator, limit);

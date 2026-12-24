@@ -894,6 +894,23 @@ if ! aryinc_ir aryapp > "$work/aryapp.ir" || grep -q '&"mrbbc_flt_box" ' "$work/
   fail=1
 fi
 
+# CHR_EQ: s[i] that is only compared with a literal, or asked for by include?, is tried as a byte (mrbbc_chr_at), once per
+# s[i]. A program that gives a core class the operator, or [], and --module keep the String; a def in the program's own class
+# does not turn the rule off (chr_eq*.rb run such programs). The value of an s[i] that is read otherwise is made.
+printf 'def e(s, i) = s[i] == "a"\ndef n(s, i) = s[i] != "a"\ndef c(l, s, i) = l.include?(s[i])\ndef v(s, i)\n  x = s[i]\n  x == "a"\nend\ne("a", 0) && n("a", 0) && c("a", "a", 0) && v("a", 0)\n' > "$work/chreq.rb"
+{ printf 'class Bag\n  def ==(o) = o\n  def !=(o) = o\n  def [](i) = i\n  def include?(x) = x\nend\n'; cat "$work/chreq.rb"; } > "$work/chreq_other.rb"
+{ printf 'class String\n  def [](i) = i\nend\n'; cat "$work/chreq.rb"; } > "$work/chreq_aref.rb"
+{ printf 'class String\n  def ==(o) = o\nend\n'; cat "$work/chreq.rb"; } > "$work/chreq_eq.rb"
+{ printf 'class Object\n  define_method(:!=) { |o| o }\nend\n'; cat "$work/chreq.rb"; } > "$work/chreq_dm.rb"
+{ printf 'class String\n  alias include? start_with?\nend\n'; cat "$work/chreq.rb"; } > "$work/chreq_alias.rb"
+for form in "chreq:3" "chreq_other:3" "chreq_aref:0" "chreq_eq:1" "chreq_dm:2" "chreq_alias:2" "chreq --module=100,100:0"; do
+  # shellcheck disable=SC2086
+  if ! aryinc_ir ${form%%:*} > "$work/chreq.ir" || [ "$(grep -c '&"mrbbc_chr_at" ' "$work/chreq.ir")" != "${form#*:}" ]; then
+    echo "FAIL character compare: ${form%%:*} tries $(grep -c '&"mrbbc_chr_at" ' "$work/chreq.ir"), expected ${form#*:}"
+    fail=1
+  fi
+done
+
 # --prune-uncalled leaves out the functions of the pruned bodies and their blocks (prune_uncalled: the 8 bodies and the
 # blocks of unused_helper and top_dead); --prune-uncalled=strict prunes nothing where a send's name is computed.
 # shellcheck disable=SC2086

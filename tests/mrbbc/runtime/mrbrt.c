@@ -14624,6 +14624,44 @@ void mrbbc_strs_ary(MV *dst, const char *tab, long n, int frozen) {
   rc_fput(dst, roots[0]);
   mrbbc_gc_leave(&frame);
 }
+/* A character left as its byte (mrbrt.h, CHR_EQ): str_aref_int's, with no String made */
+int mrbbc_chr_at(const MV *a) {
+  const MStr *s;
+  long i;
+  if (!is_str(a) || tag_of(a + 1) != MRBBC_INT) return -1;
+  s = str_of(a);
+  i = index_long(a + 1);
+  if (i < 0) i += s->len;
+  return s->sub || i < 0 || i >= s->len ? -1 : (unsigned char)s->p[i];
+}
+int mrbbc_chr_at0(const MV *s) {
+  return is_str(s) && !str_of(s)->sub && str_of(s)->len > 0 ? (unsigned char)str_of(s)->p[0] : -1;
+}
+int mrbbc_chr_include(MV *a, int ch) {
+  int hit = 0;
+  if (is_str(a)) {
+    const MStr *s = str_of(a);
+    if (s->sub) return -1;
+    hit = s->len > 0 && memchr(s->p, ch, (size_t)s->len) != NULL;
+  } else {
+    const MAry *x = plain_ary(a);
+    long k;
+    if (x == NULL || ary_cls(a) != NULL) return -1;
+    for (k = 0; k < x->len && !hit; k++) {
+      const MV *v = &x->items[k];
+      switch (tag_of(v)) {
+        case MRBBC_STR:
+          if (str_of(v)->sub) return -1;
+          hit = str_of(v)->len == 1 && (unsigned char)str_of(v)->p[0] == ch;
+          break;
+        case MRBBC_NIL: case MRBBC_TRUE: case MRBBC_FALSE: case MRBBC_INT: case MRBBC_SYM: break;
+        default: return -1; /* its == may be the program's */
+      }
+    }
+  }
+  rc_fput(a, bool_value(hit));
+  return hit;
+}
 /* the key x of a Hash is eql? to the array of the n values at src (key_eql of two Arrays) */
 static int key_eql_vals(const MV *x, const MV *src, long n) {
   long i;
@@ -28939,7 +28977,8 @@ static int stat_read(MV *dst, const MV *recv, const char *name) {
 }
 
 /* recv.mtime, atime, file?, directory? or symlink? of no argument, a name the program does not define: a File::Stat's
- * (stat_read); a File's (File#mtime, ...) is not lowered (NotImplementedError); anything else has no such method. */
+ * (stat_read); a File's mtime and atime are read by its path, and its others are not lowered (NotImplementedError); anything
+ * else has no such method. */
 void mrbbc_stat_send(MV *dst, const MV *recv, const char *name) {
   char msg[160];
   if (is_pathname(recv)) {
@@ -28949,6 +28988,18 @@ void mrbbc_stat_send(MV *dst, const MV *recv, const char *name) {
   }
   if (stat_read(dst, recv, name)) return;
   if (tag_of(recv) == MRBBC_OBJ && obj_of(recv)->cls != NULL && strcmp(obj_of(recv)->cls->name, "File") == 0) {
+#if MRBBC_LIBUV
+    /* File#mtime and atime: read at the call, as CRuby's fstat is (by path here: the file may be one read whole) */
+    if (strcmp(name, "mtime") == 0 || strcmp(name, "atime") == 0) {
+      MV path;
+      mrbbc_getiv(&path, recv, "@path");
+      if (tag_of(&path) == MRBBC_STR) {
+        file_stat_of(dst, host_string(&path, 1), 1, name[0] == 'm' ? "rb_file_mtime" : "rb_file_atime",
+                     name[0] == 'm' ? 2 : 1);
+        return;
+      }
+    }
+#endif
     snprintf(msg, sizeof msg, "File#%s is not lowered yet", name);
     mrbbc_raise("NotImplementedError", msg);
   }

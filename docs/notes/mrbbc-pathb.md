@@ -1924,6 +1924,21 @@ program does not, as its instances take the ordinary code.
 mrbc never builds an array to destructure a literal. `a, b = x, y` and `a, b = [x, y]` compile to plain moves, so there
 is nothing to fuse there.
 
+**Characters that are only compared** (CHR_EQ, `chr_site` in `lower_irep`). `s[i] == "c"` made a String of one character for
+each comparison. When the value of a `GETIDX` or `GETIDX0` is a temporary that is read only by the operator right after, the
+lowering asks `mrbbc_chr_at` for the byte first:
+
+- the operator is `==` or `!=` with a String literal, or `include?` with the character as its one argument
+  (`WS.include?(s[i])`);
+- for a String and an Integer in range the byte is compared in place with a literal of one byte (a literal of another length
+  is never equal), and `mrbbc_chr_include` looks it up in a String or an Array of Strings;
+- for any other receiver or index, and for an `include?` receiver that the runtime does not answer for (a Hash, a Set, a
+  program's object), the `GETIDX` gives its value as usual and the ordinary code of the operator runs.
+
+A character that a local keeps (`c = s[i]`) is made. The closed-world conditions are those of ARY_OPERAND
+(`ary_operand_core`, for `[]` and the operator). In `pathb-ssa`, whose scanner reads each character several times, this
+leaves out two thirds of the Strings made.
+
 **Multiple values returned without an array** (`multi_ret`). Some method bodies give a new literal array of the same n
 values (2 to 16) at every return, for example `def pair(a, b) = [a + b, a - b]`. The conditions are:
 
