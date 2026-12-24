@@ -414,6 +414,7 @@ struct Sel {
     o.a = use(a, W);
     out(o);
   }
+  int32_t result = 0;   // the value that the block returns
   void shift(int32_t to, Ref a, uint8_t cls, uint8_t op, int64_t n) {
     MIns o = make(MShift, cls, to);
     o.alu = op;
@@ -909,6 +910,12 @@ struct Sel {
         return out(o);
       }
       case Shl: case Shr: case Sar: {
+        if (i.op == Shl && f.isnum(i.b) && f.num(i.b) == 1 && i.to == result) {   // (into the result's register at once)
+          MIns o = make(MLea, i.cls, i.to);
+          o.mem.on = true;
+          o.mem.base = o.mem.index = use(i.a, i.cls);
+          return out(o);
+        }
         if (f.isnum(i.b)) return shift(i.to, i.a, i.cls, i.op, f.num(i.b));
         MIns o = make(MShift, i.cls, i.to);
         o.alu = i.op;
@@ -1065,6 +1072,7 @@ struct Sel {
               break;
             }
             obj[i.to] = newobj((uint32_t)f.num(i.a), i.size);
+            mf.objs[obj[i.to]].alloc = true;
             break;
         }
       }
@@ -1149,6 +1157,7 @@ struct Sel {
           for (size_t a = 0; a < p.blk.size(); a++)
             if (p.blk[a] == cb && p.arg[a] > 0) need[p.arg[a]] = 1;
       });
+      result = b.jt == Jret && b.jarg > 0 ? b.jarg : 0;
       bool tail = tailcall(b);
       loc = cur->loc = b.loc;
       cur->tail = tail;
