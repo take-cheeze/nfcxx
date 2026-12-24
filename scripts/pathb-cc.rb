@@ -482,9 +482,9 @@ while !args.empty?
   when "--modules" then opts << "--modules"
   when "--modules_directory", "--create_module_interface" then opts.push(x, args.shift.to_s)
   when "-include" then opts.push("-include", args.shift.to_s)
-  when /\A-[IDU]./, /\A-std=c\+\+/, "-std=c89", "-std=c99", "-std=c11", "-std=c17", "-std=c18", "-std=c23",
+  when /\A-[IDU]./, /\A-std=(c|gnu)\+\+/, /\A-std=(c|gnu)(89|99|11|17|18|23)\z/,
        "--freestanding", "--eh-runtime", "--cuda"
-    proof_std = x.delete_prefix("-std=") if x.start_with?("-std=c++")
+    proof_std = x.delete_prefix("-std=").sub("gnu", "c") if x.include?("++") && x.start_with?("-std=")
     opts << x
   when /\A-/ then nil
   else src = x

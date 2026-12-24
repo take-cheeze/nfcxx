@@ -44,6 +44,10 @@ long f(const struct stat *s) { return (long)s->st_atim.tv_sec; }
 EOF2
 check "gnu99 sees st_atim" pb -std=gnu99 -c "$tmp/st.c" -o "$tmp/st.o"
 check "default mode sees st_atim" pb -c "$tmp/st.c" -o "$tmp/st2.o"
+printf '#ifdef __STRICT_ANSI__\n#error strict\n#endif\n_Static_assert(__STDC_VERSION__ == VER, "version");\n' > "$tmp/ansi.c"
+check "default mode is gnu17 and not strict" pb -DVER=201710L -c "$tmp/ansi.c" -o "$tmp/ansi.o"
+check "gnu99 is not strict" pb -std=gnu99 '-D_Static_assert(a,b)=' -DVER=1 -c "$tmp/ansi.c" -o "$tmp/ansi.o"
+refuses "-std=c17 is strict" "strict" pb -std=c17 -DVER=201710L -c "$tmp/ansi.c" -o "$tmp/ansi.o"
 refuses "-std=c99 hides st_atim (as gcc)" "st_atim" pb -std=c99 -c "$tmp/st.c" -o "$tmp/st3.o"
 # A static function has internal linkage: two objects define `helper`, and the link finds one symbol each (mruby's libmruby has a static
 # inline mrb_type in every unit).
@@ -121,7 +125,7 @@ fi
 
 # gcc's default dialect is gnu17: glibc's _DEFAULT_SOURCE (clock_gettime and CLOCK_MONOTONIC, ssize_t from <stdint.h>-only
 # code, the POSIX.1-2008 declarations) is on without a -D. EDG's C mode defines _POSIX_SOURCE only, which turns the implied
-# default off; nfcc adds -D_DEFAULT_SOURCE for the gnu dialects (ASTro's runtime/precise_gc/gc.h needs both names).
+# default off; the gnu dialects are read without it (scripts/pathb-dump.rb) (ASTro's runtime/precise_gc/gc.h needs both names).
 cat > "$tmp/posix.c" <<'EOF2'
 #include <time.h>
 #include <sys/types.h>

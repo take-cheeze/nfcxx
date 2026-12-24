@@ -51,8 +51,8 @@ classes and never drops one that changes what the program means:
 `-fPIC`, `-fpic` and `-shared` pass `--pic` to `scripts/pathb-cc` (`nfcxx` does too for `-shared` and `-fPIC`): the object is meant for a
 shared object, so the address of an exported function is read from a pointer cell and the address of an exported or extern data
 object through the GOT, never as a PC-relative reference (`ld`: "relocation R_X86_64_PC32 ... can not be used when making a shared
-object"). The gnu dialects (gcc's default, `-std=gnuNN`) also get `-D_DEFAULT_SOURCE`, which glibc implies for gcc but EDG's C mode
-turns off with its `_POSIX_SOURCE`; a strict `-std=cNN` does not.
+object"). The gnu dialects (gcc's default, `-std=gnu17`, and `-std=gnuNN`) are EDG's `--no_strict_gnu`: `__STRICT_ANSI__` is not defined, nor the
+`_POSIX_SOURCE` that a strict `-std=cNN` gets, so glibc gives its default set of names as it does for gcc.
 
 A translation unit Path B itself refuses (an unsupported construct, or SSE code under `-mno-sse`) exits with Path B's
 status (3, 5, ...) and a `pathb-cc: FILE: SSA route: ...` line, so a build system sees a failed compile. With

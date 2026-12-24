@@ -788,7 +788,7 @@ module NfcxxBody
       o = File.join(ctmp, "#{n}.o")
       t = trace_start
       if v("backend") == "pathb"
-        prc = pathb_cc(pb_flags + ["-std=c11", *a("cflags"), c, "-o", o])
+        prc = pathb_cc(pb_flags + ["-std=gnu17", *a("cflags"), c, "-o", o])
         if prc != 0
           fail_fallback(c, prc)
         end
@@ -958,7 +958,7 @@ module NfcxxBody
       b = File.basename(f)
       dst = b.sub(/\.[^.]*\z/, ".o")
       dst = v("out") if v("outset") == "1"
-      prc = pathb_cc(pb_flags + ["-std=c++#{v("std").delete_prefix("--c++")}", *a("cflags"), *pb_pre, *a("cuda_opts"), *a("modopts"), f, "-o", dst])
+      prc = pathb_cc(pb_flags + ["-std=#{v("std").delete_prefix("--")}", *a("cflags"), *pb_pre, *a("cuda_opts"), *a("modopts"), f, "-o", dst])
       fail_fallback(f, prc) unless prc == 0
     end
     cache_store(v("out")) if @cache_entry && a("srcs").size == 1
@@ -997,7 +997,7 @@ module NfcxxBody
         pobjs << o
       end
     end
-    common_pb = pb_flags + ["-std=c++#{v("std").delete_prefix("--c++")}", *a("cflags"), *pb_pre, *a("cuda_opts")]
+    common_pb = pb_flags + ["-std=#{v("std").delete_prefix("--")}", *a("cflags"), *pb_pre, *a("cuda_opts")]
     # -flto with sources on the link's command line: their objects are this command's own temporaries, so they are slim
     # (docs/notes/pathb-lto.md, "Slim objects": the front end's time only) unless the command or the environment chose.
     # A unit whose code the back end refuses is then found at the link, which falls back as a refused compile does

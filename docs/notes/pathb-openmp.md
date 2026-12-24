@@ -162,7 +162,7 @@ backend, where the pragmas have no effect, and the message says so. `nfcc` gives
 ## GCC's own tests
 
 The programs of GCC 13.3's `libgomp/testsuite` (`libgomp.c`, `libgomp.c++`, `libgomp.c-c++-common`, the last in both languages: 1064 runs)
-are a good check. They are GPL, so they are not here. In December 2026: 958 give the same exit status and output as with GCC, 30 are refused
+are a good check. They are GPL, so they are not here. In December 2026: 964 give the same exit status and output as with GCC, 24 are refused
 (13 of them for GCC's nested functions, which EDG does not have), 61 do not build or run with GCC itself here, and 8 print something that changes from run to run.
 Seven stop in Path B's bounds check, rightly: `doacross-1.c` to `-7.c` read past the end of an inner array (`b[i - 3][j + 2][k - 2]` with `j` 6 of
 8). With that condition corrected they pass. No other one fails when it runs.

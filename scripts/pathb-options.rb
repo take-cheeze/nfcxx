@@ -41,6 +41,11 @@ module PathbOptions
     true
   end
 
+  # EDG's options for a driver standard: --c++NN is strict (__STRICT_ANSI__), and --gnu++NN (-std=gnu++NN) is it with GNU's extensions
+  def edg_std(std)
+    std.start_with?("--gnu") ? ["--c#{std.delete_prefix("--gnu")}", "--no_strict_gnu"] : [std]
+  end
+
   # the options of DIAG that a C input compiled by gcc (the gcc back end's) needs to have the C++ side's layout
   def c_options(diag)
     diag.filter_map do |d|

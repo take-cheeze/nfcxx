@@ -317,7 +317,7 @@ def run_loop(args, state, ld_available)
       state.outset = 1
       i += 1
     elsif starts_with?(a, "-std=c++") then state.std = "--c++#{a[8..]}"
-    elsif starts_with?(a, "-std=gnu++") then state.std = "--c++#{a[10..]}"
+    elsif starts_with?(a, "-std=gnu++") then state.std = "--gnu++#{a[10..]}"
     elsif a == "-E" then state.preprocess = 1
     elsif a == "-P" then state.ppflags << "-P"
     elsif a == "-x"

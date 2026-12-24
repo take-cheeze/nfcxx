@@ -310,7 +310,7 @@ class Plan
     @compile_only = false
     @outset = false
     @out = "a.out"
-    @std = "23"
+    @std = "c++23"
     @xlang = ""
     @pic = false
     @shared = false
@@ -470,9 +470,9 @@ class Plan
         @outset = true
         i += 1
       elsif x.start_with?("-std=c++")
-        @std = x.delete_prefix("-std=c++")
+        @std = x.delete_prefix("-std=")
       elsif x.start_with?("-std=gnu++")
-        @std = x.delete_prefix("-std=gnu++")
+        @std = x.delete_prefix("-std=")
       elsif x == "-E"
         @preprocess = true
       elsif x == "-P"
@@ -633,7 +633,7 @@ class Plan
   # The -E exec of the bash: g++ preprocesses with the options in its order (-std, -x, -P, the -I/-D/-U, -isystem, -include,
   # the sources, - for stdin, -o). The C sources are not in it (the bash keeps them out of its source list).
   def preprocess_exec
-    argv = ["-E", "-std=c++#{@std}"]
+    argv = ["-E", "-std=#{@std}"]
     argv += ["-x", @xlang] unless @xlang.empty?
     argv += @ppflags
     argv += @cflags
@@ -687,7 +687,7 @@ class Plan
 
   def pathb_cc(source, dst)
     cuda = @cuda_unit ? ["--cuda"] : []   # cuda_opts of the bash: the host copy of a .cu input is compiled with --cuda
-    argv = [PATHB_CC, *@pb_flags, "-std=c++#{@std}", *@cflags, *@pb_pre, *cuda, source, "-o", dst]
+    argv = [PATHB_CC, *@pb_flags, "-std=#{@std}", *@cflags, *@pb_pre, *cuda, source, "-o", dst]
     borrowck_gate(@lines, argv, borrowck_on?)
     proof_gate(@lines, argv, proof_on?)
     @lines << ["RUN", *argv]
@@ -727,7 +727,7 @@ class Plan
   def compile_c_files
     @cfiles.each_with_index do |c, n|
       dst = "TMP/#{n}.o"
-      argv = [PATHB_CC, *@pb_flags, "-std=c11", *@cflags, c, "-o", dst]
+      argv = [PATHB_CC, *@pb_flags, "-std=gnu17", *@cflags, c, "-o", dst]
       borrowck_gate(@lines, argv, borrowck_on?)
       @lines << ["RUN", *argv]
       check_status(c, @facts.status(c))
@@ -951,7 +951,7 @@ class CompilePlan
       next if f.start_with?("-") || f.end_with?(".o", ".a", ".so")
 
       dst = scalar("outset") == "1" ? scalar("out") : NfcxxObjname.object_name(f).to_s
-      argv = ["#{root}/scripts/pathb-cc.rb", *list("pb_flags"), "-std=c++#{scalar("std").delete_prefix("--c++")}",
+      argv = ["#{root}/scripts/pathb-cc.rb", *list("pb_flags"), "-std=#{scalar("std").delete_prefix("--")}",
               *list("cflags"), *list("pb_pre"), *list("cuda_opts"), *module_opts, f, "-o", dst]
       borrowck_gate(@lines, argv, borrowck_on?)
       @lines << ["RUN", *argv]

@@ -648,7 +648,7 @@ class Plan
       elsif a == "-c" then @compile_only = true; @files << "-c"
       elsif a == "-o" then @out = nxt; @outset = true; i += 1
       elsif a.start_with?("-std=c++") then @std = "--c++#{a[8..]}"
-      elsif a.start_with?("-std=gnu++") then @std = "--c++#{a[10..]}"
+      elsif a.start_with?("-std=gnu++") then @std = "--gnu++#{a[10..]}"
       elsif a == "-E" then @preprocess = true
       elsif a == "-P" then @ppflags << "-P"
       elsif a == "-x" then @xlang = nxt; i += 1
@@ -804,7 +804,7 @@ class Plan
     emit("ENV", "EDG_OBJ_TO_EXEC_DEFAULT_OPTIONS=#{lk.join(" ")}") if lk
     emit("ENV", "EDG_CPFE_DEFAULT_OPTIONS=#{cpfe.join(" ")} ") if cpfe && !cpfe.empty?
     emit("CD", ECCP_DIR) if @moves
-    emit("RUN", ECCP, @std, "--#{@dialect}", "--wdir", "/", *inst_opts, *@diag_opts, *userinc, *sys_inc, *hosted_libs,
+    emit("RUN", ECCP, *PathbOptions.edg_std(@std), "--#{@dialect}", "--wdir", "/", *inst_opts, *@diag_opts, *userinc, *sys_inc, *hosted_libs,
          "--c_to_obj_option", "-O2", "--c_to_obj_option", "-fwrapv", "--c_to_obj_option", "-fno-strict-aliasing",
          *keep_static, *eh_unwind, "--c_to_obj_option", "-fgnu89-inline", *picopts, *cobjs, *pre_opts, *eflist,
          *shim, *vlart, *rtlib, "-o", ecp_arg(out))
