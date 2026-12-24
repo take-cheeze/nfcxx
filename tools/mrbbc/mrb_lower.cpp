@@ -801,6 +801,8 @@ void set_module_options(const LowerOptions &options) {
 // `return` in it leaves), and a method has %4 the keyword flag (1 when the call gave keyword arguments). The registers are
 // numbered from kFirstReg.
 constexpr int kFirstReg = 6;
+// Where a block's body binds its parameters when its entry does not (root_frame, BLOCK_ENTER)
+constexpr const char *kBlockBindMark = "(block_bind)";
 // A method's function takes the count and the keyword flag in one word, %5 = argc << 2 | kw (pack_method_calls), so its
 // parameters are four and none is passed on the stack; its body unpacks them into %3 and %4.
 constexpr const char *kMethodParams = " (param %1 \"argv\" (ptr (struct \"MV\"))) (param %2 \"blk\" (ptr (struct \"MV\")))"
@@ -1069,6 +1071,10 @@ constexpr unsigned long kEnterInlineMax = 64;
 // MRBBC_SYMTAB_HEAD (mrbrt.h): the indexes a two-byte Thumb movs loads
 constexpr std::size_t kSymtabHead = 256;
 bool g_no_mul_inline = false;
+// LowerOptions::int_inline_in: the bodies whose operators test for small integers in place
+bool g_int_inline_all = true;
+std::set<const mrb::Irep *> g_int_inline;
+bool int_inline_here(const Ctx &c) { return g_int_inline_all || g_int_inline.count(&c.irep) != 0; }
 // COMPACT (--compact, the default for a very large program): a site is a call of the runtime where the lowering would write
 // its fast path in place. A send is one call (mrbbc_send_ic: the lookup, the call through the program's dispatcher, the miss
 // and the unwind flag), an instance variable's read or write is mrbbc_getiv_ic or mrbbc_setiv_ic, and the inline forms that
@@ -2167,7 +2173,8 @@ void emit_int_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
   if (word_layout()) {
     const std::string done = done_label(c);
     bool always = false;
-    if (A != kTyFlt && B != kTyFlt && !(g_no_mul_inline && op == kOpMul))
+    if (A != kTyFlt && B != kTyFlt && !(g_no_mul_inline && op == kOpMul) &&
+        (int_inline_here(c) || (A == kTySmall && B == kTySmall)))
       always = emit_word_op(c, op, dst, lhs, rhs_reg, imm, done, cmp);
     if (!always) always = emit_flt_op(c, op, dst, lhs, is_imm ? std::string() : rhs_reg, imm, done, cmp);
     if (!always) slow();
@@ -2272,7 +2279,7 @@ void emit_binop_fast(Ctx &c, int op, const std::string &dst, const std::string &
   const bool test_a = c.ty_a != kTySmall, test_b = !k && c.ty_b != kTySmall;
   const bool open = test_a || test_b;
   bool always = false;
-  if (c.ty_a != kTyFlt && (k || c.ty_b != kTyFlt)) {
+  if (c.ty_a != kTyFlt && (k || c.ty_b != kTyFlt) && (!open || int_inline_here(c))) {
     const std::string va = load_word(c, lhs);
     const std::string vb =
         k ? wconst(static_cast<long long>(static_cast<unsigned long long>(*known) << 1) | 1) : load_word(c, rhs);
@@ -6799,6 +6806,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     for (auto &e : sh.bt_index) e.second = ++n, sh.bt_labels.push_back(e.first);
   }
   recv_guards_prepare(sh, options.recv_guards_in);
+  g_int_inline_all = options.int_inline_in.empty();
+  g_int_inline = named_bodies(sh, options.int_inline_in);
   if (options.call_facts) call_facts_prepare(sh, module.root);
   class_pools_prepare(sh, module.root);
   if (options.trace_reflection) trace_reflection_sites(sh);

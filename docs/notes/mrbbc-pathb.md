@@ -5522,6 +5522,16 @@ Two reductions apply without the switch. A test of the method number against mor
 arguments?) is a search of a shared table (`mrbbc_id_in`) instead of a comparison each. And `mrbbc_mm_try` is
 `mrbbc_mm_wanted` and `mrbbc_method_missing` in one call.
 
+A size-bound program also gets smaller functions:
+
+- `--no-rt-direct`: `mrbbc_gc_leave_take` is the one exit of a function whose calls are checked. It does `mrbbc_unwind_check` on the
+  record's own frame, then `mrbbc_gc_leave_u`.
+- `--no-enter-inline`: `mrbbc_block_enter_bind4` enters and binds a block, as `mrbbc_method_enter_bind4` does a method.
+- `--no-ic`: an accessor's function is `mrbbc_attr_get_i` or `mrbbc_attr_set_i`; under `--sym-ids`, a Symbol loaded right before
+  `[]` or `==` goes with the call (`mrbbc_getidx_sym_i`, `mrbbc_eq_sym_i`).
+- `--int-inline-in=FILE`: the operators test for small integers in place only in the methods that FILE names (as in
+  `--recv-guards-in`) and their blocks. Elsewhere `mrbbc_binop` does it, unless both operands are proved small.
+
 ### Splitting the C
 
 `scripts/pathb-c-split.rb --cc="gcc -Os ..." FILE.ir DIR` writes the `--stream` C as many files and compiles them in parallel, for

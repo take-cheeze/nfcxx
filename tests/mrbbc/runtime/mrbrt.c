@@ -13628,6 +13628,14 @@ static void str_aref_int(MV *dst, const MV *recv, const MV *idx) {
 }
 /* the common case here, in a small frame (Array#[] of an Integer; getidx_full's other checks are of other receivers) */
 void mrbbc_getidx_at(MV *a) { mrbbc_getidx(a, a, a + 1); }
+void mrbbc_getidx_sym_i(MV *a, int name) {
+  mrbbc_sym_i(a + 1, name);
+  mrbbc_getidx(a, a, a + 1);
+}
+void mrbbc_eq_sym_i(MV *a, int name) {
+  mrbbc_sym_i(a + 1, name);
+  mrbbc_binop(MRBBC_OP_EQ, a, a, a + 1);
+}
 
 /* recv's Array when it is one whose items are boxed (ary_of's test), tested on the header; NULL otherwise */
 static inline const MAry *plain_ary(const MV *recv) {
@@ -31016,6 +31024,14 @@ long mrbbc_method_enter_bind4(MrbbcGCFrame *f, const MV *argv, long argc_kw, lon
   return mrbbc_method_enter_bind(f, (MV *)(void *)((char *)f + MRBBC_GCF_FRAME_OFFSET), argv, argc_kw >> 2, argc_kw & 3, desc);
 }
 
+long mrbbc_block_enter_bind4(MrbbcGCFrame *f, const MV *argv, long argc, long desc) {
+  const unsigned long ud = (unsigned long)desc;
+  MV *frame = (MV *)(void *)((char *)f + MRBBC_GCF_FRAME_OFFSET);
+  mrbbc_gc_enter(f, frame, (long)(ud >> 22));
+  rc_fput(&frame[0], argv[0]);
+  return mrbbc_bind(frame + 1, argv, argc, 0, (long)(ud & 0x3fffffUL));
+}
+
 /* ENTER_INLINE (mrb_lower.cpp root_frame): a method's prologue binds its common call itself (self, the arguments, nil in
  * every other register) and registers the frame here, as mrbbc_method_enter_bind's common case does. */
 /* RT_DIRECT (mrb_lower.cpp's frame_link_ir) writes a record in place: a pointer-sized word a field, n a long as wide */
@@ -31260,6 +31276,10 @@ int mrbbc_gc_leave_u(MrbbcGCFrame *f) {
   mrbbc_gc_leave(f);
   return unwind_pending;
 }
+int mrbbc_gc_leave_take(MrbbcGCFrame *f, MV *ret) {
+  if (unwind_pending) mrbbc_unwind_take(ret, f->base);
+  return mrbbc_gc_leave_u(f);
+}
 
 /* Closures opened on a frame on the stack (mrb_lower.cpp's iter_open_frame). The other path of a map, select or reject loop
  * gives its block to a call that may keep it (a Lazy's map keeps it in the Enumerator) while the frame of the method or the
@@ -31350,6 +31370,17 @@ void mrbbc_gc_leave_open(MrbbcGCFrame *f) {
 void mrbbc_method_frame(MrbbcGCFrame *f) {
   if (f != NULL) f->alias_owner = pending_alias_owner;
   pending_alias_owner = NULL;
+}
+int mrbbc_attr_get_i(MV *ret, const MV *argv, int name) {
+  mrbbc_method_frame(NULL);
+  mrbbc_getiv_i(ret, argv, name);
+  return 0;
+}
+int mrbbc_attr_set_i(MV *ret, const MV *argv, int name) {
+  mrbbc_method_frame(NULL);
+  mrbbc_setiv_i(argv, name, &argv[1]);
+  rc_fput(ret, argv[1]);
+  return 0;
 }
 
 /* The method-level rescue of the lowering (mrbrt.h). The class of a recorded error is looked up by its name: a nested name
