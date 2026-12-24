@@ -665,7 +665,7 @@ MASSIVE_CHANNEL = 380
 
 def build_layer_split(
     model, layer_idx, out_path, cache_len=1023, external=False, massive=MASSIVE_CHANNEL, kv_split=False,
-    rows=1,
+    rows=1, pv_chunk=None,
 ):
     """One decoder layer with the residual stream split into the ordinary channels and one
     ``massive`` channel, so that a quantized compile gives each its own range.
@@ -687,6 +687,10 @@ def build_layer_split(
     ``rows``: that many consecutive token positions in one pass (a prefill block): the leading 1 of hidden_m / hidden_c /
     position_ids / attn_mask and of the new slots becomes ``rows``, and attn_mask is [rows, C + rows], carrying causality
     inside the block. The new K / V rows of a head are contiguous, so they still land in the cache with one binding.
+
+    ``pv_chunk``: the attention-weighted sum of V as one MatMul per ``pv_chunk`` slots, added up (the same sum). Pulsar2
+    7.0 cannot tile a 16-bit [rows, slots] x [slots, hd] MatMul once the slots and rows outgrow the NPU's local memory
+    (64 rows x 2048 slots fails; 32 x 1024 builds).
     """
     b = _Builder()
     c = _common(b, model)
@@ -801,12 +805,29 @@ def build_layer_split(
     s = b.node(
         "Add", [b.node("Mul", [b.node("MatMul", [qg, kt]), c["scale"]]), "attn_mask"]
     )
+    prob = b.node("Softmax", [s], axis=-1)
+    total = cache_len + rows
+    if pv_chunk and total > pv_chunk:
+        terms = []
+        for lo in range(0, total, pv_chunk):
+            hi = min(total, lo + pv_chunk)
+            def sl(x, ax, lo=lo, hi=hi):
+                tag = b.tmp("sp_pv")
+                ends = [b.const(f"{tag}_{n}", np.array([v], np.int64)) for n, v in (("s", lo), ("e", hi), ("a", ax))]
+                return b.node("Slice", [x, *ends])
+
+            terms.append(b.node("MatMul", [sl(prob, -1), sl(vg, -2)]))
+        pv = terms[0]
+        for t_ in terms[1:]:
+            pv = b.node("Add", [pv, t_])
+    else:
+        pv = b.node("MatMul", [prob, vg])
     att = b.node(
         "Reshape",
         [
             b.node(
                 "Transpose",
-                [b.node("MatMul", [b.node("Softmax", [s], axis=-1), vg])],
+                [pv],
                 perm=[2, 0, 1, 3],
             ),
             b.const("sp_shape_att", np.array([rows, q_dim], np.int64)),

@@ -14,8 +14,6 @@ constexpr int32_t Inf = INT32_MAX / 2;
 constexpr int32_t LoopExit = 100000;
 
 inline int kind(uint8_t cls) { return isfp(cls) ? 1 : 0; }
-constexpr uint32_t Regs[2] = {IntRegs, FpRegs};
-constexpr int Count[2] = {13, 15};
 
 enum Ev : uint8_t { EvictBefore, Reload, EvictAfter, Die };
 struct Event {
@@ -48,6 +46,7 @@ struct Move {
 
 struct Alloc_ {
   MFn &f;
+  const Machine &mc;
   int32_t nv;
   std::vector<BlkInfo> bi;
   std::vector<char> spilled, cross;
@@ -56,7 +55,7 @@ struct Alloc_ {
   std::vector<MIns> made;
   std::vector<int8_t> reg, hint;
   std::vector<int32_t> hintv;
-  explicit Alloc_(MFn &fn) : f(fn), nv((int32_t)fn.cls.size()), bi(fn.blk.size()) {
+  explicit Alloc_(MFn &fn) : f(fn), mc(*fn.mc), nv((int32_t)fn.cls.size()), bi(fn.blk.size()) {
     spilled.assign(nv, 0);
     cross.assign(nv, 0);
     slot.assign(nv, -1);
@@ -171,6 +170,8 @@ struct Alloc_ {
   };
   std::vector<Loop> loops;
 
+  // (a call keeps the registers of its kind that are saved: 8 bytes of them)
+  bool kept(int32_t v) const { return f.cls[v] != X && (mc.saved & mc.regs[kind(f.cls[v])]); }
   void entry(int32_t k) {
     const MBlk &b = f.blk[k];
     for (int c = 0; c < 2; c++) {
@@ -201,8 +202,8 @@ struct Alloc_ {
       if (header) {
         if (dist >= LoopExit) {   // not read in the loop: only where the loop has room
           const Loop &l = loops[k];
-          if (l.call ? c == 1 || l.press[c] > 5 : l.press[c] > Count[c] - 2) return;
-        } else if (c == 1 && loops[k].call && dist > 24)
+          if (l.call ? !kept(v) || l.press[c] > __builtin_popcountll(mc.saved & mc.regs[c]) : l.press[c] > mc.count[c] - 2) return;
+        } else if (c == 1 && !kept(v) && loops[k].call && dist > 24)
           return;
       } else {
         if (!in) return;
@@ -230,7 +231,7 @@ struct Alloc_ {
       int32_t d = nu[p.d];
       if (d >= Inf) d = Inf - 1;
       int c = kind(f.cls[p.d]);
-      if (header ? d < LoopExit || loops[k].press[c] < Count[c] : in > 0 || d < 32) cand[c].push_back({p.d, d});
+      if (header ? d < LoopExit || loops[k].press[c] < mc.count[c] : in > 0 || d < 32) cand[c].push_back({p.d, d});
     }
     if (!header)
       for (int32_t p : b.pred)
@@ -239,7 +240,7 @@ struct Alloc_ {
     for (int c = 0; c < 2; c++) {
       std::sort(cand[c].begin(), cand[c].end(), [](const Cand &a, const Cand &d) { return a.key < d.key || (a.key == d.key && a.v < d.v); });
       for (const Cand &x : cand[c]) {
-        if ((int)inr[c].size() >= Count[c]) break;
+        if ((int)inr[c].size() >= mc.count[c]) break;
         take(x.v);
       }
     }
@@ -273,15 +274,15 @@ struct Alloc_ {
     }
   }
 
-  static uint32_t fixedregs(const MFn &f, const MIns &i) {
-    uint32_t F = i.clob;
+  RegSet fixedregs(const MFn &f, const MIns &i) const {
+    RegSet F = i.clob;
     if (i.fa != NoReg) F |= bit(i.fa);
     if (i.fb != NoReg) F |= bit(i.fb);
     if (i.fd != NoReg) F |= bit(i.fd);
     if (i.fd2 != NoReg) F |= bit(i.fd2);
     if (i.call >= 0)
       for (auto &u : f.calls[i.call].uses) F |= bit(u.second);
-    return F & ~bit(R11);
+    return F & ~bit(mc.itmp);
   }
 
   // Takes the one that is read last out of the registers, of those of class c that fn accepts.
@@ -375,7 +376,10 @@ struct Alloc_ {
           }
           if (r == NoReg) fixed[v] = -1;
         });
-        uint32_t F = fixedregs(f, x);
+        RegSet F = fixedregs(f, x);
+        if (x.op == MCall && (mc.saved & mc.regs[1]))
+          for (size_t j = inr[1].size(); j-- > 0;)
+            if (int32_t v = inr[1][j]; f.cls[v] == X && stamp[v] != clock) event(i, EvictBefore, v);
         // which operands stay in memory
         for (int32_t v : U) {
           if (inW[v] || fixed[v] == clock) continue;
@@ -389,7 +393,7 @@ struct Alloc_ {
         // room: what has to be outside of F
         bool dtied = x.tied && x.d && x.fd == NoReg;
         for (int c = 0; c < 2; c++) {
-          int cap = Count[c] - __builtin_popcount(F & Regs[c]);
+          int cap = mc.count[c] - __builtin_popcountll(F & mc.regs[c]);
           int want = 0;
           for (int32_t v : U)
             if (kind(f.cls[v]) == c && stamp[v] == clock && fixed[v] != clock && !inW[v]) want++;   // reloads
@@ -419,10 +423,11 @@ struct Alloc_ {
           if (nu[v] >= Inf) event(i, Die, v);
         for (int c = 0; c < 2; c++) {
           int nd = (x.d && kind(f.cls[x.d]) == c) + (x.d2 && kind(f.cls[x.d2]) == c);
-          while ((int)inr[c].size() + nd > Count[c]) event(i, EvictAfter, farthest(c, [&](int32_t) { return true; }));
+          while ((int)inr[c].size() + nd > mc.count[c]) event(i, EvictAfter, farthest(c, [&](int32_t) { return true; }));
         }
         if (x.op == MCall)
-          for (int32_t v : inr[0]) cross[v] = 1;
+          for (auto &w : inr)
+            for (int32_t v : w) cross[v] = 1;
         if (x.d) {
           nu[x.d] = dn;
           if (dn < Inf) take(x.d);
@@ -471,7 +476,7 @@ struct Alloc_ {
   bool stays(const MIns &x, int32_t v) const {
     bool r = false;
     uses(x, [&](int32_t u, int8_t p, int) {
-      if (u == v && p != NoReg && p != R11 && !(x.clob & bit(p)) && p != x.fd) r = true;
+      if (u == v && p != NoReg && p != mc.itmp && !(x.clob & bit(p)) && p != x.fd) r = true;
     });
     return r;
   }
@@ -566,7 +571,7 @@ struct Alloc_ {
     std::vector<std::pair<int32_t, std::vector<Seg>>> objs;
     for (size_t i = 0; i < vals.size(); i++) {
       if (find((int32_t)i) != (int32_t)i) continue;
-      uint32_t size = f.cls[vals[i]] == X ? 16 : 8;   // (a phi and its arguments are of one class)
+      uint32_t size = f.cls[vals[i]] == X ? 16 : mc.word;   // (a phi and its arguments are of one class)
       size_t o = 0;
       size_t from = objs.size() > 64 ? objs.size() - 64 : 0;
       for (o = from; o < objs.size(); o++)
@@ -584,8 +589,8 @@ struct Alloc_ {
   // ---- the registers
 
   std::vector<MIns> *out = nullptr;
-  uint32_t busy = 0;
-  int32_t at[32];
+  RegSet busy = 0;
+  int32_t at[64];
 
   void hints() {
     std::vector<int32_t> deep(hintv.size(), -1);
@@ -600,7 +605,7 @@ struct Alloc_ {
       for (size_t i = b.ins.size(); i-- > 0;) {
         const MIns &x = b.ins[i];
         uses(x, [&](int32_t v, int8_t r, int) {
-          if (r != NoReg && r != R11) hint[v] = r;
+          if (r != NoReg && r != mc.itmp) hint[v] = r;
         });
         if ((x.tied || x.op == MAdd || x.op == MMov) && x.a && x.d) {
           if (hint[x.d] != NoReg && hint[x.a] == NoReg) hint[x.a] = hint[x.d];
@@ -615,25 +620,39 @@ struct Alloc_ {
             if (a.v && hint[a.v] != NoReg) hint[p.d] = hint[a.v];
   }
 
+  std::vector<char> bytewise;   // mc.byte: the values whose low byte is read or written
+  void bytewise_values() {
+    bytewise.assign(nv, 0);
+    if (!mc.byte) return;
+    for (const MBlk &b : f.blk)
+      for (const MIns &i : b.ins) {
+        if (i.op == MSet) bytewise[i.d] = 1;
+        if (i.a && i.size == 1 && (i.op == MStore || i.op == MAluMem || i.op == MExt)) bytewise[i.a] = 1;
+      }
+  }
+
   // (a register that is picked is written to, also when its value is gone behind the instruction)
-  int pick(int32_t v, uint32_t no) {
+  int pick(int32_t v, RegSet no) {
     int r = choose(v, no);
     f.used |= bit(r);
     return r;
   }
-  int choose(int32_t v, uint32_t no) {
-    uint32_t free = Regs[kind(f.cls[v])] & ~busy & ~no;
+  int choose(int32_t v, RegSet no) {
+    RegSet free = mc.regs[kind(f.cls[v])] & ~busy & ~no;
     if (!free) throw Error{"the register allocation lost count"};
-    uint32_t keep = free & CalleeSaved;
+    RegSet keep = free & mc.saved;
     bool c = cross[v];
-    auto good = [&](int r) { return r != NoReg && (free >> r & 1) && (!c || (bit(r) & CalleeSaved)); };
+    auto good = [&](int r) { return r != NoReg && (free >> r & 1) && (!c || (bit(r) & mc.saved)); };
     if (hintv[v] && good(reg[hintv[v]])) return reg[hintv[v]];
     if (good(hint[v])) return hint[v];
     if (hintv[v] && good(hint[hintv[v]])) return hint[hintv[v]];
     if (c && keep) free = keep & f.used ? keep & f.used : keep;
-    else if (uint32_t o = free & (~CalleeSaved | f.used)) free = o;
-    if (!c && (free & ~CalleeSaved)) free &= ~CalleeSaved;
-    return __builtin_ctz(free);
+    else if (RegSet o = free & (~mc.saved | f.used)) free = o;
+    if (!c && (free & ~mc.saved)) free &= ~mc.saved;
+    if (mc.byte && (free & mc.byte) && bytewise[v]) free &= mc.byte;
+    else if (mc.byte && (free & ~mc.byte)) free &= ~mc.byte;
+    if (free & mc.near) return 63 - __builtin_clzll(free & mc.near);
+    return __builtin_ctzll(free);
   }
   void set(int32_t v, int r) {
     reg[v] = (int8_t)r;
@@ -650,7 +669,7 @@ struct Alloc_ {
   static uint8_t bytes(uint8_t c) { return c == L || c == D ? 8 : c == X ? 16 : 4; }
   void mov(int d, int s, uint8_t cls) {
     MIns i;
-    bool df = d >= 16, sf = s >= 16;
+    bool df = isfreg(d), sf = isfreg(s);
     i.op = df == sf ? MMov : MFmov;
     i.fp = df;
     i.afp = sf;
@@ -662,7 +681,7 @@ struct Alloc_ {
   void load(int d, int32_t obj, uint8_t cls) {
     MIns i;
     i.op = MLoad;
-    i.fp = d >= 16;
+    i.fp = isfreg(d);
     i.sz = i.size = bytes(cls);
     i.d = d + 1;
     i.mem.on = true;
@@ -672,7 +691,7 @@ struct Alloc_ {
   void store(int32_t obj, int s, uint8_t cls) {
     MIns i;
     i.op = MStore;
-    i.fp = s >= 16;
+    i.fp = isfreg(s);
     i.sz = i.size = isfp(cls) ? bytes(cls) : 8;
     i.a = s + 1;
     i.mem.on = true;
@@ -695,7 +714,7 @@ struct Alloc_ {
     m.erase(std::remove_if(m.begin(), m.end(), [](const Move &x) { return x.d == x.s; }), m.end());
     bool mem = false;
     for (const Move &x : m)
-      if (x.d.k == Loc::M || x.s.k == Loc::M || x.d == Loc{Loc::R, R11}) mem = true;
+      if (x.d.k == Loc::M || x.s.k == Loc::M || x.d == Loc{Loc::R, mc.itmp}) mem = true;
     while (!m.empty()) {
       bool any = false;
       for (size_t i = 0; i < m.size();) {
@@ -712,7 +731,7 @@ struct Alloc_ {
       }
       if (any) continue;
       // a cycle: the first one's source aside
-      if (f.nofp && mem && !isfp(m[0].cls)) {   // (R11 may be taken, XMM15 is not to be used)
+      if (mc.word == 4 || (f.nofp && mem && !isfp(m[0].cls))) {   // (mc.itmp may be taken, XMM15 is not to be used)
         Loc d = m[0].d, s = m[0].s;
         MIns i;
         i.op = MXchg;
@@ -726,10 +745,10 @@ struct Alloc_ {
         continue;
       }
       Move &x = m[0];
-      int t = !mem && x.s.n < 16 ? (int)R11 : (int)XMM15;
+      int t = !mem && !isfreg(x.s.n) ? (int)mc.itmp : (int)mc.ftmp;
       Loc s = x.s;
       if (s.k == Loc::R) mov(t, s.n, isfp(x.cls) ? x.cls : (uint8_t)L);
-      else load(t, s.n, isfp(x.cls) ? x.cls : (uint8_t)(t >= 16 ? D : L));
+      else load(t, s.n, isfp(x.cls) ? x.cls : (uint8_t)(isfreg(t) ? D : L));
       for (Move &y : m)
         if (y.s == s) y.s = {Loc::R, t};
       held = t;
@@ -746,10 +765,10 @@ struct Alloc_ {
       return;
     }
     if (x.s.k == Loc::R) {
-      store(x.d.n, x.s.n, x.s.n >= 16 && !isfp(x.cls) ? (uint8_t)D : x.cls);
+      store(x.d.n, x.s.n, isfreg(x.s.n) && !isfp(x.cls) ? (uint8_t)D : x.cls);
       return;
     }
-    if (x.s.k == Loc::C && made[x.s.n].op == MImm && !made[x.s.n].fp && (int32_t)made[x.s.n].imm == made[x.s.n].imm) {
+    if (x.s.k == Loc::C && made[x.s.n].op == MImm && !made[x.s.n].fp && (mc.amode ? (int32_t)made[x.s.n].imm == made[x.s.n].imm : !made[x.s.n].imm)) {
       MIns i;
       i.op = MStore;
       i.sz = i.size = 8;
@@ -760,11 +779,20 @@ struct Alloc_ {
       out->push_back(i);
       return;
     }
-    int t = isfp(x.cls) ? (int)XMM15 : (int)R11;
+    if (mc.word == 4) {   // (without a register: the emitter's push and pop)
+      MIns i;
+      if (x.s.k == Loc::C) i = made[x.s.n];
+      else i.op = MMov, i.a = -(x.s.n + 1);
+      i.sz = 4;
+      i.d = -(x.d.n + 1);
+      out->push_back(i);
+      return;
+    }
+    int t = isfp(x.cls) ? (int)mc.ftmp : (int)mc.itmp;
     if (x.s.k == Loc::C) remake(t, x.s.n);
     else if (t == held) {   // (through the other one, 8 bytes at a time, whatever they are)
-      t = t == R11 ? (int)XMM15 : (int)R11;
-      uint8_t c = t == R11 ? L : D;
+      t = t == mc.itmp ? (int)mc.ftmp : (int)mc.itmp;
+      uint8_t c = t == mc.itmp ? L : D;
       for (int at = 0; at < bytes(x.cls); at += 8) {
         load(t, x.s.n, c);
         out->back().mem.disp = at;
@@ -796,7 +824,7 @@ struct Alloc_ {
     bool tied = x.tied && d;
     int dr = NoReg;
     if (tied) {
-      uint32_t no = 0;
+      RegSet no = 0;
       if (x.b > 0) no |= bit(x.b - 1);
       if (x.mem.base > 0) no |= bit(x.mem.base - 1);
       if (x.mem.index > 0) no |= bit(x.mem.index - 1);
@@ -814,7 +842,7 @@ struct Alloc_ {
     for (int32_t v : dying) unset(v);
     if (d) {
       if (!tied) {
-        if (x.op == MAdd && x.a > 0 && !(busy & bit(x.a - 1)) && !(cross[d] && !(bit(x.a - 1) & CalleeSaved)) && (hintv[d] == a || (reg[hintv[d]] == NoReg && hint[d] == NoReg))) dr = x.a - 1;
+        if (x.op == MAdd && x.a > 0 && !(busy & bit(x.a - 1)) && !(cross[d] && !(bit(x.a - 1) & mc.saved)) && (hintv[d] == a || (reg[hintv[d]] == NoReg && hint[d] == NoReg))) dr = x.a - 1;
         else dr = pick(d, 0);
       }
       set(d, dr);
@@ -826,7 +854,7 @@ struct Alloc_ {
   bool dead(int32_t v) const { return std::find(dying.begin(), dying.end(), v) != dying.end(); }
   std::vector<int32_t> dying;
 
-  void constrained(MIns &x, uint32_t F) {
+  void constrained(MIns &x, RegSet F) {
     std::vector<Move> mv;
     // what stays or is read in any register: outside of F
     std::vector<int32_t> keep;
@@ -837,10 +865,10 @@ struct Alloc_ {
       if (r != NoReg) fix.emplace_back(v, r);
       else loose[nl++] = v;
     });
-    uint32_t taken = 0;
+    RegSet taken = 0;
     std::vector<int32_t> move;
-    for (uint32_t m = busy; m; m &= m - 1) {
-      int r = __builtin_ctz(m);
+    for (RegSet m = busy; m; m &= m - 1) {
+      int r = __builtin_ctzll(m);
       int32_t v = at[r];
       bool ls = false;
       for (int i = 0; i < nl; i++) ls = ls || loose[i] == v;
@@ -849,7 +877,7 @@ struct Alloc_ {
         int8_t home = NoReg;
         if (stays(x, v))
           for (auto &u : fix)
-            if (u.first == v && u.second != R11 && !(x.clob & bit(u.second)) && u.second != x.fd) home = u.second;
+            if (u.first == v && u.second != mc.itmp && !(x.clob & bit(u.second)) && u.second != x.fd) home = u.second;
         if (home != NoReg) {
           newreg.emplace_back(v, home);
           continue;
@@ -861,7 +889,7 @@ struct Alloc_ {
         newreg.emplace_back(v, (int8_t)r);
       }
     }
-    uint32_t was = busy;
+    RegSet was = busy;
     for (int32_t v : reload) move.push_back(v);
     for (int32_t v : move) {
       busy = taken;
@@ -906,7 +934,7 @@ struct Alloc_ {
     place(x.mem.index, NoReg);
     parallel(mv);
     // behind it
-    for (uint32_t m = busy; m; m &= m - 1) reg[at[__builtin_ctz(m)]] = NoReg;
+    for (RegSet m = busy; m; m &= m - 1) reg[at[__builtin_ctzll(m)]] = NoReg;
     busy = 0;
     for (auto &p : newreg)
       if (!dead(p.first) && std::find(after.begin(), after.end(), p.first) == after.end()) set(p.first, p.second);
@@ -929,13 +957,14 @@ struct Alloc_ {
 
   void assign() {
     hints();
+    bytewise_values();
     std::vector<MIns> o;
     for (int32_t k = 0; k < (int32_t)f.blk.size(); k++) {
       MBlk &b = f.blk[k];
       BlkInfo &q = bi[k];
       o.clear();
       out = &o;
-      for (uint32_t m = busy; m; m &= m - 1) reg[at[__builtin_ctz(m)]] = NoReg;
+      for (RegSet m = busy; m; m &= m - 1) reg[at[__builtin_ctzll(m)]] = NoReg;
       busy = 0;
       if (k == 0) {
         std::vector<Move> mv;
@@ -957,7 +986,7 @@ struct Alloc_ {
         for (auto &p : bi[from].rexit) mark[p.first] = p.second;
         for (int32_t v : q.wentry) {
           int r = mark[v];
-          if (r != NoReg && !(cross[v] && !(bit(r) & CalleeSaved) && b.loop == k)) set(v, r);
+          if (r != NoReg && !(cross[v] && !(bit(r) & mc.saved) && b.loop == k)) set(v, r);
           else rest.push_back(v);
         }
         size_t pi = predix(b, from);
@@ -966,7 +995,7 @@ struct Alloc_ {
           if (it == rest.end()) continue;
           int32_t v = p.arg[pi].v;
           int r = v ? mark[v] : NoReg;
-          if (r == NoReg || (busy & bit(r)) || (cross[p.d] && !(bit(r) & CalleeSaved))) continue;
+          if (r == NoReg || (busy & bit(r)) || (cross[p.d] && !(bit(r) & mc.saved))) continue;
           if (hintv[p.d] && reg[hintv[p.d]] != NoReg) continue;
           rest.erase(it);
           set(p.d, r);
@@ -981,7 +1010,7 @@ struct Alloc_ {
       for (int32_t i = 0; i < (int32_t)b.ins.size(); i++) {
         MIns x = b.ins[i];
         if (x.op == MGone) continue;
-        uint32_t F = fixedregs(f, x);
+        RegSet F = fixedregs(f, x);
         bool fixed = F || x.op == MCall || x.op == MRet;
         dying.clear();
         after.clear();

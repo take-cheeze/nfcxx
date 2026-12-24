@@ -212,6 +212,7 @@ class CEmit
     @data = {}        # name => C identifier of a data item
     @data_used = {}
     @fns = {}         # name => [ret type, params] of the functions the IR defines
+    @accessors = {}   # name => the Thumb table entry of the methods that are one accessor call (note_accessor)
   end
 
   def ident?(s)
@@ -353,6 +354,7 @@ class CEmit
       raise BadIR, "function #{name}: (ret T) (params ...)" unless ret.is_a?(Array) && ret[0] == "ret" && params.is_a?(Array) && params[0] == "params"
       raise Refused, "a second definition of #{name}" if @fns.key?(name.to_s)
       @fns[name.to_s] = [ret[1], params[1, params.length - 1]]
+      note_accessor(name.to_s, f)
     end
     datas.each do |d|
       name = d[1].to_s
@@ -635,6 +637,20 @@ class CEmit
     "static union { unsigned char b[#{size}]; long long l; double d; void *p; } g_#{mangle(g[1].to_s)};"
   end
 
+  # A method that only calls mrbbc_attr_get_i or mrbbc_attr_set_i of its own arguments: on Thumb the dispatcher's table holds
+  # the name number instead of a function (emit_fn), told apart by bit 0, which every Thumb function address has set.
+  ACCESSOR_KIND = { "mrbbc_attr_get_i" => 2, "mrbbc_attr_set_i" => 6 }.freeze
+  def note_accessor(name, f)
+    let, ret = f[4], f[5]
+    return unless f.length == 6 && let.is_a?(Array) && let[0] == "let" && ret == ["return", let[1]]
+    call = let[3]
+    return unless call.is_a?(Array) && call.length == 6 && call[0] == "call" && call[2].is_a?(IRSym) && call[3] == "%0" && call[4] == "%1"
+    kind = ACCESSOR_KIND[call[2].name]
+    id = call[5]
+    return unless kind && id.is_a?(Array) && id[0, 2] == %w[const int] && id[2].to_i.between?(0, 0xffff)
+    @accessors[name] = (id[2].to_i << 3) | kind
+  end
+
   def prototype(name)
     ret, params = @fns[name]
     ps = params.map do |p|
@@ -821,12 +837,31 @@ class CEmit
           out << "    tbl[p0].fn(#{fn_args}); return;"
           out << "  }"
         else
-          out << "  static #{fn_type.sub("(*fn)", "(*const tbl[#{fns.length}])")} = {"
-          fns.each_slice(8) { |sl| out << "    #{sl.join(", ")}," }
-          out << "  };"
+          acc = pk.positive? && fns.any? { |fn| @accessors.key?(fn) }
+          plain = ["  static #{fn_type.sub("(*fn)", "(*const tbl[#{fns.length}])")} = {",
+                   *fns.each_slice(8).map { |sl| "    #{sl.join(", ")}," }, "  };"]
+          if acc
+            out << "#ifdef __thumb__"
+            out << "  static const union { #{fn_type}; unsigned long acc; } entries[#{fns.length}] = {"
+            fns.each_slice(8) do |sl|
+              out << "    #{sl.map { |fn| @accessors.key?(fn) ? "{ .acc = #{@accessors[fn]}UL }" : fn == "0" ? "{ 0 }" : "{ #{fn} }" }.join(", ")},"
+            end
+            out << "  };"
+            out << "  if ((unsigned int)p0 < #{fns.length}u && entries[p0].acc != 0) {"
+            out << "    const unsigned long e = entries[p0].acc;"
+            out << "    if ((e & 1) != 0) entries[p0].fn(#{fn_args});"
+            out << "    else if ((e & 4) != 0) mrbbc_attr_set_i(p1, p2, (int)(e >> 3));"
+            out << "    else mrbbc_attr_get_i(p1, p2, (int)(e >> 3));"
+            out << "    return;"
+            out << "  }"
+            out << "#else"
+          end
+          out.concat(plain)
+          out << "#endif" if acc
         end
+        unless_thumb = ->(line) { acc ? ["#ifndef __thumb__", line, "#endif"] : [line] }
         if !pruned && others.empty?
-          out << "  if ((unsigned int)p0 < #{fns.length}u) { tbl[p0](#{fn_args}); return; }"
+          out.concat(unless_thumb.call("  if ((unsigned int)p0 < #{fns.length}u) { tbl[p0](#{fn_args}); return; }"))
         elsif !pruned
           used = others.values.flat_map { |c| c[3..].select { |a| reg?(a) } }.uniq
           used.each do |r|
@@ -838,7 +873,7 @@ class CEmit
             out << (ptr_type?(t) ? "  void *r#{r[1..]} = (void *)p#{r[1..]};" : "  #{reg_ctype(t)} r#{r[1..]} = p#{r[1..]};")
           end
           out << "  if ((unsigned int)p0 < #{fns.length}u) {"
-          out << "    if (tbl[p0]) { tbl[p0](#{fn_args}); return; }"
+          out.concat(unless_thumb.call("    if (tbl[p0]) { tbl[p0](#{fn_args}); return; }"))
           # A number in range with no function is one of others: the call most of them make needs no cases of its own.
           calls = others.transform_values { |c| call(c) }
           usual = calls.values.tally.max_by(&:last).first

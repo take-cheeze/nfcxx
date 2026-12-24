@@ -90,6 +90,23 @@ in `main_ram` (elsewhere is status 3), its data has to be 32 bits a cycle, and t
 the bus every fourth word misses in it, and a line that is about to be overwritten is read first: 512 bytes to and from the
 SDRAM take about 940 cycles. Over the port they take about 190. LiteX's options for bursts in the L2 save only 20 of the 940.
 
+With `overlap="out"` as well, for a kernel that only writes the memory `out` and only reads its others, the copies for the runs before and
+after go on while the kernel runs. Each memory then has one port for the kernel and one for the copier, in as many block RAMs as before, and
+none for the CPU: the kernel's memories are not on the bus.
+
+```
+while (!conv_ready_read()) {}       // the registers are free: the run before has begun
+...                                 // the registers of the next run
+conv_start_write(1);                // it is in line now: it loads, and begins when the run before is finished
+...
+while (!conv_status_read()) {}      // all runs are finished and stored; 2 or 3 if one had an error since this last ended
+```
+
+What a run loads must not go where the run before it still reads, and its output not where that one's still waits to be stored. So
+`conv_dma_NAME_at` puts a copy anywhere in the kernel's memory, and the kernel needs arguments for where to begin. A run that cannot do that
+writes `conv_dma_wait` before its start: 1 to load only after the run before is finished, 2 only after that is stored too.
+`conv_cycles` counts on over all runs. A run with `o_error` is not stored, but the runs behind it go on.
+
 `tests/veryl/litex/run.sh` checks all of it over the bus in Verilator, and with `TTY=` on the board. There LiteX's own SoC for the
 Tang Nano 20K (VexRiscv at 48 MHz, 8 MiB SDRAM, BIOS) with `matmul` (and its copier), `pipe` and `dot` in it builds with Yosys,
 nextpnr and Apycula in about 7 minutes. It takes about half of the LUTs, 26 of 46 block RAMs and 8 of 48 multipliers; LiteX alone 31%, 26

@@ -109,6 +109,7 @@ const SendRow kSendRows[] = {
     {"squeeze!", 0, 0, 14, "mrbbc_str_squeeze", "rvNc", 1, ' ', "sqz"},
     {"codepoints", 0, 0, 0, "mrbbc_str_codepoints", "rr", 0, ' '},
     {"grapheme_clusters", 0, 0, 0, "mrbbc_str_grapheme_clusters", "rr", 0, ' '},
+    {"each_grapheme_cluster", 0, 0, 0, "mrbbc_str_grapheme_clusters", "rr", 0, ' '},
     {"scrub", 0, 0, 1, "mrbbc_str_scrub", "rron", 0, ' '},
     {"scrub!", 0, 0, 1, "mrbbc_str_scrub_bang", "rron", 0, 'u'},
     {"setbyte", 0, 2, 2, "mrbbc_str_setbyte", "rr12", 0, ' '},
@@ -447,6 +448,12 @@ void emit_accessor_guarded(Ctx &c, Shared &sh, int m, const std::vector<std::str
                     "(eval (call void &\"" + sym_ns_fn(give ? "mrbbc_getiv_ic_give" : "mrbbc_getiv_ic") + "\" " + ret + " " +
                         argv + " " + sym + " " + ic + "))",
                     give);
+}
+
+// the keyword_init: of the Struct.new just made in R[a]
+void emit_struct_kwinit(Ctx &c, const Shared &sh, unsigned a) {
+  const auto kw = sh.struct_kwinit.find({&c.irep, c.pc});
+  if (kw != sh.struct_kwinit.end()) c.line("(eval (call void &\"mrbbc_struct_kwinit\" " + c.reg(a) + " (const int " + num(kw->second) + ")))");
 }
 
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
@@ -847,8 +854,27 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   }
   // Class.new(superclass) { ... } and Struct.new(:a, ...) { ... } (class_exec_site): the new class, then its block run with
   // the class as self and its argument (mrbbc_class_new_blk, mrbbc_class_exec); a break out of the block is the call's value
-  if (name == "new" && has_blk && k == 0 && sh.class_exec_sites.count({&c.irep, in.pc}) != 0) {
-    const unsigned breg = block_reg(a, n, 0);
+  // Enumerator.new(size) { |y| ... } of a program that names Enumerator, before the new of any other class
+  if (name == "new" && has_blk && n == 1 && k == 0 && sh.enumerator && !sh.enumerator_new) {
+    const std::string made = c.fresh(), is = c.fresh();
+    c.line("(let " + made + " int (call int &\"mrbbc_enumerator_new\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " +
+           c.reg(block_reg(a, n, 0)) + "))");
+    c.line("(let " + is + " bool (eq int " + made + " (const int 0)))");
+    c.line("(if " + is + " (then");
+    sh.enumerator_new = true;
+    lower_send(c, sh, in, name, a, n, k, has_blk, mode);
+    sh.enumerator_new = false;
+    c.line("))");
+    return;
+  }
+  // gsub(pattern, "a" => "b") and its kin: the pairs are the Hash of the replacements
+  if (!dispatch && !has_blk && n == 1 && k != 0 && k != 15 && (name == "gsub" || name == "sub" || name == "gsub!" || name == "sub!")) {
+    c.line("(copy " + vsize() + " " + c.reg(a + 2) + " " + emit_kw_hash(c, "subkw" + std::to_string(in.pc) + sfx, a + 2, k) + ")");
+    lower_send(c, sh, in, name, a, 2, 0, false, mode);
+    return;
+  }
+  if (name == "new" && has_blk && k <= 1 && sh.class_exec_sites.count({&c.irep, in.pc}) != 0) {
+    const unsigned breg = block_reg(a, n, k);
     const auto site = sh.struct_sites.find({&c.irep, in.pc});
     if (site != sh.struct_sites.end() && (site->second.size() == n || site->second.size() + 1 == n)) {
       c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + "))");
@@ -857,6 +883,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                sym_cstr(sh, std::get<0>(m) + "=") + " " + sym_cstr(sh, "@" + std::get<0>(m)) + " (const long " +
                num(std::get<1>(m)) + ") (const long " + num(std::get<2>(m)) + ")))");
       }
+      emit_struct_kwinit(c, sh, a);
       c.line("(eval (call void &\"mrbbc_class_exec\" " + c.reg(a) + " " + c.reg(breg) + "))");
     } else {
       c.line("(eval (call void &\"mrbbc_class_new_blk\" " + c.reg(a) + " " + c.reg(a) + " (const long " + num(n) + ") " +
@@ -1187,7 +1214,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
          // (a splat of arguments, `select!(*args, &block)`: the runtime raises ArgumentError for a non-empty Array)
          has_blk && (n == 0 || n == 15) && name == "select!" ? kCmSelectBang : has_blk && (n == 0 || n == 15) && name == "keep_if" ? kCmKeepIf :
          has_blk && (n == 0 || n == 15) && name == "filter!" ? kCmFilterBang : core_more_method(name, n, has_blk))
-      : -1;
+      : core_more_kw(name, n, has_blk);
+  const bool core_kw = core_more >= 0 && k != 0;
   // Exception#cause, set_backtrace, backtrace_locations and full_message, a Location's lineno and labels, the class variable
   // reflection, const_set, remove_instance_variable and instance_methods, and lazy and a Lazy's force
   // (mrbbc_core_extra)
@@ -1303,7 +1331,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // a builtin call of a name the program does not define never looks at the program's methods: no run-time accessor may
   // take that name (mrbbc_attr_dyn)
   if (!dispatch) sh.shadow.insert(name);
-  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !merge_bang_kw && !push && !round_half && !each_line && !dir_glob_base && random_fn < 0 && !time_send && !proc_send && !uri && !bind_call_n && core_more != kCmException) refuse("with keyword arguments is not lowered yet");
+  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !merge_bang_kw && !push && !round_half && !each_line && !dir_glob_base && random_fn < 0 && !time_send && !proc_send && !uri && !bind_call_n && !core_kw && core_more != kCmException) refuse("with keyword arguments is not lowered yet");
   // dig, except, slice, values_at, concat, insert and product take a splat's elements as their arguments (mrbbc_send_more's negative count)
   const bool splat_more = send_more == kXDig || send_more == kXExcept || send_more == kXSlice || send_more == kXValuesAt ||
                           send_more == kXConcat || send_more == kXInsert || send_more == kXProduct;
@@ -1312,7 +1340,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       core_more < 0 && !bind_call_n && !(core_extra == kCxRegexpUnion && n == 15) &&
       !(mode == SendMode::kSelf && (name == "puts" || name == "print" || name == "warn")))
     refuse("with a splat of arguments is not lowered yet");
-  if (!dispatch && !is_new && n == 15 && k != 0 && !proc_send && !bind_call_n && core_more != kCmException) refuse("with a splat and keyword arguments is not lowered yet");
+  if (!dispatch && !is_new && n == 15 && k != 0 && !proc_send && !bind_call_n && !core_kw && core_more != kCmException) refuse("with a splat and keyword arguments is not lowered yet");
 
   const std::string pc = std::to_string(in.pc) + sfx;
   // the block of the call is after the arguments and the keyword pairs
@@ -1458,7 +1486,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (is_new && !(new_blk_args && array_new_blk)) {
     if (is_compile) c.line("(eval (call void &\"mrbbc_regexp_compile_check\" " + c.reg(a) + "))");
     const auto site = sh.struct_sites.find({&c.irep, in.pc});
-    if (site != sh.struct_sites.end() && !has_blk && k == 0 && (site->second.size() == n || site->second.size() + 1 == n)) {
+    if (site != sh.struct_sites.end() && !has_blk && k <= 1 && (site->second.size() == n || site->second.size() + 1 == n)) {
       // Struct.new of the literal members: the class, then each member's reader and writer (mrbbc_struct_member)
       c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + "))");
       for (const auto &m : site->second) {
@@ -1466,6 +1494,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                sym_cstr(sh, std::get<0>(m) + "=") + " " + sym_cstr(sh, "@" + std::get<0>(m)) + " (const long " +
                num(std::get<1>(m)) + ") (const long " + num(std::get<2>(m)) + ")))");
       }
+      emit_struct_kwinit(c, sh, a);
     } else {
       emit_new(c, sh, a, n, k, pc, has_blk ? c.reg(block_reg(a, n, k)) : "");
     }
@@ -1702,7 +1731,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     SendSite args = site;
     if (n == 15) args.n = 1;
     emit_send_call(c, sh, args, {"mrbbc_core_extra", "rrronc", core_extra, ' '});
-  } else if (core_more == kCmException && (n == 15 || k != 0)) {
+  } else if ((core_more == kCmException && n == 15) || core_kw) {
     // a splat or keywords: the arguments as one Array (the count -1). Exception.exception takes its keywords as a
     // positional Hash, the last argument (CRuby's is a C function of *args); an empty `**h` is no argument
     std::string args = c.reg(a + 1);
@@ -1722,9 +1751,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
         c.line("(eval (call void &\"mrbbc_ary_push\" " + args + " " + emit_kw_hash(c, c.uniq(), kreg, k) + "))");
       }
     }
-    c.line("(eval (call void &\"mrbbc_core_more\" " + c.reg(a) + " " + c.reg(a) + " " + nil_block(c, "cmnil" + pc) + " " + args +
-           " (const long -1) (const int " + num(kCmException) + ")))");
-    emit_unwind_check(c);
+    c.line("(eval (call void &\"mrbbc_core_more\" " + c.reg(a) + " " + c.reg(a) + " " + (has_blk ? c.reg(blk_reg) : nil_block(c, "cmnil" + pc)) + " " +
+           args + " (const long -1) (const int " + num(core_more) + ")))");
+    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
+    else emit_unwind_check(c);
   } else if (core_more >= 0) {
     // the arguments are R[a+1] .. R[a+n] (a pointer to the first; with none, R[a], not read). exception(message) clones the
     // receiver, which runs the program's initialize_copy when it defines one: the unwind check follows it
@@ -1965,12 +1995,6 @@ void lower_send_family_kw(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Ir
       kw = "$\"" + h + "\"";
     }
     ca.kw = kw_flag(c, k, a + 2);
-    if (k == 15) {
-      // The splatted-name send drops an empty keyword hash before calling the target.
-      const std::string empty = c.fresh();
-      c.line("(let " + empty + " bool (eq long " + ca.kw + " (const long 2)))");
-      c.line("(if " + empty + " (then (set " + ca.kw + " (const long 0))))");
-    }
     ca.argv = c.fresh();
     c.line("(let " + ca.argv + " (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_splat_argv_name\" $\"" + slot + "\" " +
            c.reg(a) + " " + c.reg(a + 1) + " " + kw + "))");

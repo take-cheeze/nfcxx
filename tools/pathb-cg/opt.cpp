@@ -268,7 +268,8 @@ int64_t trunc(int64_t v, uint8_t c) { return c == W ? (int64_t)(int32_t)v : v; }
 struct Opt {
   Fn &f;
   std::vector<Ref> rep;   // what a temporary is replaced by (0: itself)
-  explicit Opt(Fn &fn) : f(fn), rep(fn.tmp.size(), 0) {}
+  const uint8_t P;        // the class of an address
+  Opt(Fn &fn, uint8_t p) : f(fn), rep(fn.tmp.size(), 0), P(p) {}
 
   Ref find(Ref r) {
     while (r > 0 && r < (Ref)rep.size() && rep[r]) r = rep[r];
@@ -286,10 +287,10 @@ struct Opt {
     return r;
   }
   // The class that I uses its first (or second) operand with.
-  static uint8_t uclass(const Ins &i, bool second) {
+  uint8_t uclass(const Ins &i, bool second) {
     switch (i.op) {
-      case Store: return second || i.size == 8 ? L : W;
-      case Load: case Vload: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: return second ? i.cls : L;
+      case Store: return second ? P : i.size == 8 ? L : W;
+      case Load: case Vload: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: return second ? i.cls : P;
       case Ext: return W;
       case Sar: case Shr: case Shl: return second ? W : i.cls;
       case Vec: return i.cc == VConst ? (uint8_t)L : i.cc == VBcast ? i.acls : (uint8_t)X;
@@ -358,6 +359,10 @@ struct Opt {
       case Or: v = ua | ub; break;
       case Xor: v = ua ^ ub; break;
       case Neg: v = 0 - ua; break;
+      case Mulh:
+        if (!w) return false;
+        v = i.sign ? (uint64_t)((sa * sb) >> 32) : (ua * ub) >> 32;
+        break;
       case Shl: v = ua << sh; break;
       case Shr: v = ua >> sh; break;
       case Sar: v = (uint64_t)(sa >> sh); break;
@@ -513,6 +518,7 @@ struct Opt {
           return sh ? 0 : f.number(0);
         }
         return 0;
+      case Mulh: return nb && k == 0 ? f.number(0) : 0;
       case Div:
         if (nb && k == 1) return width(i, i.a);
         return 0;
@@ -593,7 +599,7 @@ struct Opt {
     *off = 0;
     for (r = find(r); r > 0; r = find(r)) {
       Ins *d = def(r);
-      if (!d || d->op != Add || d->cls != L || !f.isnum(find(d->b))) break;
+      if (!d || d->op != Add || d->cls != P || !f.isnum(find(d->b))) break;
       *off += f.num(find(d->b));
       r = d->a;
     }
@@ -603,6 +609,7 @@ struct Opt {
       *off += c.v;
       r = -(Ref)c.sym - 1;
     }
+    if (P == W) *off = (int32_t)*off;
     *root = r;
     return r != 0;
   }
@@ -651,7 +658,7 @@ struct Opt {
         if (h.val < 0) return find(h.val, i.cls);
         return f.tmp[h.val].cls == i.cls ? h.val : 0;
       } else if (i.size == 4 && i.cls == W) {
-        return h.val < 0 ? f.isnum(h.val) ? f.number((int32_t)f.num(h.val)) : 0 : f.tmp[h.val].cls == W ? h.val : 0;
+        return h.val < 0 ? f.isnum(h.val) ? f.number((int32_t)f.num(h.val)) : P == W ? h.val : 0 : f.tmp[h.val].cls == W ? h.val : 0;
       } else {
         i.op = Ext;
         i.acls = W;
@@ -766,7 +773,7 @@ struct Opt {
         if (i.op == Call) {
           CallInfo &c = f.calls[i.aux];
           c.env = find(c.env);
-          for (Arg &a : c.args) a.r = find(a.r, a.type >= 0 ? (uint8_t)L : a.cls);
+          for (Arg &a : c.args) a.r = find(a.r, a.type >= 0 ? P : a.cls);
           barrier();
           continue;
         }
@@ -790,7 +797,7 @@ struct Opt {
           for (size_t e = 0; e < ents.size(); e++) link((int32_t)e);
         }
         bool hit = false;
-        int32_t aux = i.op == Vec || i.op == Select ? i.aux : 0;
+        int32_t aux = i.op == Vec || i.op == Select || i.op == Tlv ? i.aux : 0;
         for (int32_t e = table[slot(key, i.a, i.b)]; e >= 0; e = ents[e].next) {
           Ent &x = ents[e];
           if (x.key == key && x.aux == aux && x.a == i.a && x.b == i.b && dominates(x.to, bi)) {
@@ -832,7 +839,7 @@ struct Opt {
   bool changed = false;
   static bool pure(uint8_t op) {
     switch (op) {
-      case Nop: case Load: case Vload: case Store: case Call: case Vastart: case Ehptr: case Ehsel: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: return false;
+      case Nop: case Load: case Vload: case Store: case Call: case Vastart: case Ehptr: case Ehsel: case Callhi: case Rethi: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: return false;
     }
     return true;
   }
@@ -923,7 +930,7 @@ struct Opt {
       } while (pw <= nc * (ud - (uint64_t)(pw % ud)));
       uint64_t M = (uint64_t)((pw + ud - (uint64_t)(pw % ud)) / ud);
       int s = p - n;
-      if (w) {
+      if (w && P == L) {
         int64_t mm = (int64_t)(int32_t)(uint32_t)M;
         Ref xl = ext(out, x, true);
         Ref h = put(out, Mul, L, xl, f.number(mm));
@@ -936,12 +943,13 @@ struct Opt {
         Ref t = put(out, Shr, W, x, f.number(31));
         q = put(out, Add, W, h, t, qto);
       } else {
-        Ref h = put(out, Mulh, L, x, f.number((int64_t)M));
+        int64_t mm = trunc((int64_t)M, i.cls);
+        Ref h = put(out, Mulh, i.cls, x, f.number(mm));
         out.back().sign = true;
-        if ((int64_t)M < 0) h = put(out, Add, L, h, x);
-        if (s) h = put(out, Sar, L, h, f.number(s));
-        Ref t = put(out, Shr, L, x, f.number(63));
-        q = put(out, Add, L, h, t, qto);
+        if (mm < 0) h = put(out, Add, i.cls, h, x);
+        if (s) h = put(out, Sar, i.cls, h, f.number(s));
+        Ref t = put(out, Shr, i.cls, x, f.number(n - 1));
+        q = put(out, Add, i.cls, h, t, qto);
       }
     } else {
       // an inverse of n + 1 bits needs an addition that may overflow, unless d is even
@@ -956,7 +964,7 @@ struct Opt {
       while (s > 0 && lo / 2 < hi / 2) lo /= 2, hi /= 2, s--;
       if (hi >> n) return w ? wide(i, out, x, ud, l, qto, rem) : false;
       uint64_t M = (uint64_t)hi;
-      if (w) {
+      if (w && P == L) {
         Ref xl = ext(out, x, false);
         // (M has up to 32 bits: the product is exact in 64)
         Ref h = put(out, Mul, L, xl, f.number((int64_t)M));
@@ -968,9 +976,9 @@ struct Opt {
           return true;
         }
       } else {
-        Ref h = put(out, Mulh, L, x, f.number((int64_t)M));
+        Ref h = put(out, Mulh, i.cls, x, f.number(trunc((int64_t)M, i.cls)));
         out.back().sign = false;
-        q = put(out, Shr, L, h, f.number(s), qto);
+        q = put(out, Shr, i.cls, h, f.number(s), qto);
       }
     }
     if (rem) {
@@ -982,9 +990,12 @@ struct Opt {
   // w: the inverse has 33 bits: q = (((x - h) >> 1) + h) >> (l - 1), h the high half of the product with its low 32
   bool wide(const Ins &i, std::vector<Ins> &out, Ref x, uint64_t ud, int l, Ref qto, bool rem) {
     uint64_t M = (uint64_t)((((unsigned __int128)1 << (32 + l)) + ud - 1) / ud) & 0xffffffffull;
-    Ref xl = ext(out, x, false);
-    Ref h = put(out, Mul, L, xl, f.number((int64_t)M));
-    h = put(out, Shr, L, h, f.number(32));
+    Ref h;
+    if (P == W) h = put(out, Mulh, W, x, f.number(trunc((int64_t)M, W)));
+    else {
+      h = put(out, Mul, L, ext(out, x, false), f.number((int64_t)M));
+      h = put(out, Shr, L, h, f.number(32));
+    }
     Ref t = put(out, Sub, W, x, h);
     t = put(out, Shr, W, t, f.number(1));
     t = put(out, Add, W, t, h);
@@ -994,6 +1005,86 @@ struct Opt {
       put(out, Sub, W, x, m, i.to);
     }
     return true;
+  }
+
+  // r64: a register has a w value with its sign extended to 64 bits. So a use of a w value as a long needs its zero extension, and a use of
+  // a long as a w value the sign extension of its low half where the instruction reads more than that: they become instructions. An
+  // extension that the register has already goes. After this the class of an operand means nothing.
+  void widths() {
+    std::vector<Ins> out;
+    std::vector<std::pair<Ref, Ref>> had;   // of this block: what was extended (as a long from w: positive), and to what
+    auto fit = [&](Ref r, uint8_t c, bool all) -> Ref {   // all: the high half is read as well
+      if (r <= 0 || isfp(c) || isfp(f.tmp[r].cls) || f.tmp[r].cls == c || c == X) return r;
+      if (c == L ? !(bits(r) & 0x80000000ull) : !all || !(bits(r) & ~0x7fffffffull)) return r;
+      for (auto &h : had)
+        if (h.first == r) return h.second;
+      Ref x = put(out, Ext, c, r, 0);
+      out.back().size = 4;
+      out.back().sign = c == W;
+      had.emplace_back(r, x);
+      return x;
+    };
+    size_t nt = f.tmp.size();
+    std::vector<Ref> same(nt, 0);
+    for (int32_t bi : f.order) {
+      Blk &b = f.blk[bi];
+      out.clear();
+      had.clear();
+      // (bits() reads the definitions by their places: those in this block are the old ones until its end)
+      for (size_t k = 0; k < b.ins.size(); k++) {
+        Ins i = b.ins[k];
+        loc = i.loc;
+        if (b.eh >= 0 && k + 1 == b.ins.size()) edge(b.eh, bi, fit);
+        if (i.op == Nop || i.op == Ehptr || i.op == Ehsel) {
+          out.push_back(i);
+          continue;
+        }
+        if (i.op == Call) {
+          i.a = fit(i.a, L, true);
+          CallInfo &c = f.calls[i.aux];
+          c.env = fit(c.env, L, true);
+          for (Arg &a : c.args) a.r = fit(a.r, a.type >= 0 ? (uint8_t)L : a.cls, true);
+          out.push_back(i);
+          continue;
+        }
+        bool all = i.op == Cmp || (i.op == And && !(f.isnum(i.b) && (f.num(i.b) & 0xffffffffll) >> 31 == 0)) || i.op == Or || i.op == Xor;
+        i.a = fit(i.a, uclass(i, false), all);
+        if (i.op == Sar || i.op == Shr || i.op == Shl) ;   // (the count: its low bits)
+        else i.b = fit(i.b, uclass(i, true), all);
+        out.push_back(i);
+        if (i.op == Ext && i.size == 4 && i.a > 0 && i.cls == L && f.tmp[i.a].cls == W && (i.sign || !(bits(i.a) & 0x80000000ull))) same[i.to] = i.a;
+      }
+      loc = b.loc;
+      if (b.jarg > 0 && b.jt == Jnz) b.jarg = fit(b.jarg, W, true);
+      if (b.jarg > 0 && b.jt == Jret) b.jarg = fit(b.jarg, f.rettype >= 0 ? (uint8_t)L : f.ret, true);
+      b.succs([&](int32_t s) {
+        if (s != b.eh) edge(s, bi, fit);
+      });
+      b.ins = out;
+      for (size_t k = 0; k < b.ins.size(); k++)
+        if (Ref r = b.ins[k].to; r > 0 && b.ins[k].op != Nop) f.tmp[r].blk = bi, f.tmp[r].ins = (int32_t)k;
+    }
+    auto to = [&](Ref &r) {
+      while (r > 0 && (size_t)r < nt && same[r]) r = same[r];
+    };
+    for (int32_t bi : f.order) {
+      Blk &b = f.blk[bi];
+      for (Phi &p : b.phi)
+        for (Ref &r : p.arg) to(r);
+      for (Ins &i : b.ins) {
+        to(i.a), to(i.b);
+        if (i.op == Call) {
+          to(f.calls[i.aux].env);
+          for (Arg &a : f.calls[i.aux].args) to(a.r);
+        }
+      }
+      to(b.jarg);
+    }
+  }
+  template <class F> void edge(int32_t s, int32_t from, F fit) {
+    for (Phi &p : f.blk[s].phi)
+      for (size_t a = 0; a < p.blk.size(); a++)
+        if (p.blk[a] == from) p.arg[a] = fit(p.arg[a], p.cls, true);
   }
 };
 
@@ -1014,7 +1105,8 @@ void place(Fn &f) {
 
 // Small branches that only choose values: both sides are computed, and conditional moves choose. As in QBE's ifopt.c, two
 // instructions a side and two values at most. Returns whether there was one.
-bool ifconvert(Fn &f) {
+// moves: the machine has them; else only what becomes a comparison's value changes.
+bool ifconvert(Fn &f, bool moves) {
   auto side = [&](int32_t from, int32_t x, int32_t join) {   // does X do no more than that on its way to JOIN?
     if (x == join) return true;
     const Blk &b = f.blk[x];
@@ -1045,6 +1137,8 @@ bool ifconvert(Fn &f) {
       const Ins *d = t.ins >= 0 ? &f.blk[t.blk].ins[t.ins] : nullptr;
       if (d && (d->op != Cmp || d->to != b.jarg)) d = nullptr;
       if (d && d->cc >= CcFE) ok = false;   // (two flags)
+      for (const Phi &p : to.phi)
+        ok = ok && (moves || (f.isnum(p.arg[0]) && f.isnum(p.arg[1]) && (f.num(p.arg[0]) | f.num(p.arg[1])) == 1 && (f.num(p.arg[0]) & f.num(p.arg[1])) == 0 && !(d && isfp(d->acls))));
       if (!ok) break;
       Ins cond;
       if (d) cond = *d;
@@ -1232,7 +1326,7 @@ struct NullChecks {
 void optimize(Module &m, Fn &f) {
   const Options &opt = m.opt;
   {
-    Opt o(f);
+    Opt o(f, opt.ptr());
     o.gvn();
     if (o.changed) {
       prune_edges(f);
@@ -1240,8 +1334,8 @@ void optimize(Module &m, Fn &f) {
     }
   }
   {
-    Opt o(f);
-    o.divisions();
+    Opt o(f, opt.ptr());
+    if (!opt.csky) o.divisions();   // (which has an instruction for them and none for the high half of a product)
     o.rep.resize(f.tmp.size(), 0);
     o.gvn();
     o.unread();
@@ -1250,19 +1344,23 @@ void optimize(Module &m, Fn &f) {
       repair(f);
     }
   }
-  if (ifconvert(f)) {
+  if (ifconvert(f, opt.arch != R64 && !opt.words())) {
     repair(f);
     place(f);
   }
   if (vectorize(f, opt)) {
     repair(f);
     place(f);
-    Opt o(f);
+    Opt o(f, opt.ptr());
     o.gvn();
     if (o.changed) {
       prune_edges(f);
       repair(f);
     }
+  }
+  if (opt.arch == R64) {
+    place(f);
+    Opt(f, L).widths();
   }
   if (opt.faults && NullChecks{m, f, {}}.run()) {
     prune_edges(f);

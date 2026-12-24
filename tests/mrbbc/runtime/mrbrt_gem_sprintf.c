@@ -12,6 +12,8 @@
  * without a sign flag are not lowered. */
 static int64_t fmt_int_arg(const MV *v) {
   char msg[160];
+  MV made = nil_value();
+  if (conv_obj(&made, v, "to_int", MRBBC_INT, "Integer") || conv_obj(&made, v, "to_i", MRBBC_INT, "Integer")) return int_of(&made);
   if (tag_of(v) == MRBBC_INT) return int_of(v);
   if (tag_of(v) == MRBBC_FLT) {
     double d = flt_of(v);
@@ -117,10 +119,7 @@ static void format_into(MV *dst, const MV *fmt, const MV *args) {
   const char *style = NULL;
   unsigned char enc;
   char msg[128];
-  if (tag_of(fmt) != MRBBC_STR) {
-    snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(fmt));
-    mrbbc_raise("TypeError", msg);
-  }
+  fmt = conv_arg(fmt, MRBBC_STR);
   enc = str_of(fmt)->enc;
   mrbbc_gc_enter(&frame, roots, 2);
   mv_fstore(&roots[0], *fmt);
@@ -390,7 +389,9 @@ RT_SHARED void str_format(MV *dst, const MV *fmt, const MV *arg) {
     MV copy = *arg;
     format_into(dst, fmt, &copy);
   } else {
-    mrbbc_format(dst, fmt, arg);
+    MV made = nil_value();
+    if (conv_obj(&made, arg, "to_ary", MRBBC_ARY, "Array")) format_into(dst, fmt, &made);
+    else mrbbc_format(dst, fmt, arg);
   }
 }
 #endif

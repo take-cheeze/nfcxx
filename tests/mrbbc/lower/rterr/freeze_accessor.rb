@@ -1,4 +1,8 @@
 class FrozenAccessor
+  def inspect
+    "frozen"
+  end
+
   attr_accessor :value
 end
 x = FrozenAccessor.new

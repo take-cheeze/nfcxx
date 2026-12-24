@@ -1122,11 +1122,11 @@ end
 # --arm64-abi (set by tests/pathb-qbe/run.sh on arm64): an aggregate with 16-byte alignment that is passed in integer registers
 # starts at an even one (AAPCS64 C.8). QBE's arm64 ABI skips the register but leaves it live through the call (spill.c's
 # assertion), so the emitter takes the skipped register itself: a zero integer argument before the aggregate, and an unused
-# integer parameter before it in the definition (the same as pathb-ssa-qbe.rb's even_pad?).
+# integer parameter before it in the definition (the same as pathb-ssa-qbe.rb's even_pad?). Darwin's convention skips none.
 $arm64_abi = false
 $arm64_apple = false
 def even_pad?(info, ints)
-  $arm64_abi && info.shape == "leaves" && info.align == 16 && info.ints.to_i > 0 && ints.odd? && ints + info.ints <= 8
+  $arm64_abi && !$arm64_apple && info.shape == "leaves" && info.align == 16 && info.ints.to_i > 0 && ints.odd? && ints + info.ints <= 8
 end
 
 LEAF_SIZE = { "b" => 1, "h" => 2, "w" => 4, "l" => 8, "s" => 4, "d" => 8 }
@@ -2397,9 +2397,7 @@ def r_call(fn, x)
           args << nil
         else
           if even_pad?(info, cints)
-            # the register AAPCS64 skips (even_pad?). A pad before the "..." boundary is a named argument, so the boundary moves;
-            # on Darwin a variadic aggregate is passed on the stack, so no register is skipped and the call is refused
-            raise Refused, "variadic call on Darwin with a 16-byte aligned aggregate after an odd number of integer arguments" if nfixed && $arm64_apple
+            # the register AAPCS64 skips (even_pad?). A pad before the "..." boundary is a named argument, so the boundary moves
             nfixed += 1 if nfixed && args.size < nfixed
             args << [Val.new("0", "l", nil), nil]
             cints += 1
@@ -4417,7 +4415,7 @@ def main(argv)
   end
   if !args.empty? && args[0] == "--arm64-abi"
     # AArch64 targets: the 16-byte aligned aggregates start at an even integer register (even_pad?). --arm64-abi-apple: Darwin,
-    # where a variadic aggregate is passed on the stack.
+    # where they start at any.
     $arm64_abi = true
     args = args.drop(1)
     if !args.empty? && args[0] == "--arm64-abi-apple"
