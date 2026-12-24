@@ -67,33 +67,38 @@ void hellocpp(void) {
     timer0_load_write(~0u);
     timer0_en_write(1);
     // The rest of the SDRAM is for what is too large for the SoC's own RAM: this and the runs.
-    struct Rest { Plan plans[DEPTH]; uint64_t cycles[DEPTH], steps[DEPTH]; int first[DEPTH + 1]; Run runs[]; };
+    struct Rest { Plan plans[DEPTH]; uint64_t cycles[DEPTH], steps[DEPTH]; int first[DEPTH + 1]; Write runs[]; };
     Rest *const rest = (Rest *)(((uint32_t)_edata_rom + 7) / 8 * 8);
     const int bytes = MAIN_RAM_BASE + MAIN_RAM_SIZE - (NET_BYTES + 7) / 8 * 8 - (uint32_t)rest;
     if (bytes < (int)sizeof(Rest)) {
         printf("FAIL: the SDRAM is too small, by more than %d bytes: fewer IMAGES\nTEST FAILED\nEND" RUN "\n", (int)sizeof(Rest) - bytes);
         for (;;) {}
     }
-    const int MOST = (bytes - (int)sizeof(Rest)) / (int)sizeof(Run);
+    const int MOST = (bytes - (int)sizeof(Rest)) / (int)sizeof(Write);
     Plan *const plans = rest->plans;
     uint64_t *const cycles = rest->cycles, *const steps = rest->steps;
-    int *const first = rest->first; // of each layer in runs
+    int *const first = rest->first; // of each layer in runs, where each run is a number of writes and then those
     for (int i = 0; i < DEPTH; i++) cycles[i] = steps[i] = 0;
     first[0] = 0;
-    static Run few[16];
-    Run *runs = rest->runs;
-    int count = 0;
+    const int FEW = 280;
+    static Write few[FEW];
+    Write *runs = rest->runs;
+    int count = 0, writes = 0;
     long products = 0;
     bool ok = true;
     for (int i = 0; i < DEPTH; i++) plans[i] = plan(net[i].l), ok &= plans[i].kernels != 0, products += net[i].l.macs();
+    Run before;
     for (int i = 0; ok && i < DEPTH; i++) {
         prepare(net[i].l, plans[i], cube(net[i].from), KEPT ? weights : weights + net[i].weight, (const int16_t *)(operands + net[i].operand),
-                cube(i + 1), [&](const Run &r) { if (count < MOST) runs[count++] = r; else ok = false; },
-                KEPT, net[i].weight / (8 * KERNELS), i == 0 ? WEIGHT_BYTES : 0, cube(net[i].with));
-        first[i + 1] = count;
+                cube(i + 1), [&](const Run &r) {
+                    if (writes + 1 + (int)(sizeof(Run) / 4) > MOST) { ok = false; return; }
+                    const int n = record(count ? &before : nullptr, r, &runs[writes + 1], net[i].from == 0 ? CSR_CONV_DMA_FEATURE_BASE_ADDR : 0);
+                    runs[writes].value = n, writes += 1 + n, before = r, count++;
+                }, KEPT, net[i].weight / (8 * KERNELS), i == 0 ? WEIGHT_BYTES : 0, cube(net[i].with));
+        first[i + 1] = writes;
     }
-    if (count <= 16) { // they fit into the SoC's own RAM, which is quicker
-        for (int j = 0; j < count; j++) few[j] = runs[j];
+    if (writes <= FEW) { // they fit into the SoC's own RAM, which is quicker
+        for (int j = 0; j < writes; j++) few[j] = runs[j];
         runs = few;
     }
     int wrong = 0, stopped = 0, right = 0;
@@ -104,14 +109,16 @@ void hellocpp(void) {
         uint32_t t = t0;
         for (int i = 0; i < DEPTH; i++) {
             Ran ran;
-            for (int j = first[i]; j < first[i + 1]; j++) execute(runs[j], ran);
+            for (int j = first[i]; j < first[i + 1]; j += 1 + runs[j].value) execute(&runs[j + 1], runs[j].value, ran);
             const uint32_t end = now();
             cycles[i] += t - end, steps[i] += ran.steps, stopped += !ran.ok, t = end;
         }
         all += t0 - t;
-        for (int i = 0; i < DEPTH; i++) for (int j = first[i]; net[i].from == 0 && j < first[i + 1]; j++)
-            runs[j].dma_feature_base += n < IMAGES - 1 ? NET_IN : -(NET_IN) * (IMAGES - 1); // the next image
-        if (KEPT) runs[0].dma_weight_load = 0;
+        for (int i = 0; i < DEPTH; i++) for (int j = first[i]; net[i].from == 0 && j < first[i + 1]; j += 1 + runs[j].value)
+            for (int w = j + 1; w <= j + (int)runs[j].value; w++)
+                if (runs[w].address == CSR_CONV_DMA_FEATURE_BASE_ADDR) runs[w].value += n < IMAGES - 1 ? NET_IN : -(NET_IN) * (IMAGES - 1); // the next image
+        for (int w = 1; KEPT && w <= (int)runs[0].value; w++)
+            if (runs[w].address == CSR_CONV_DMA_WEIGHT_LOAD_ADDR) runs[w].value = 0;
         flush_cpu_dcache();
         int best = 0;
         const int bad = apart(&expected[n * NET_OUT], best);
