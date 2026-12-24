@@ -738,6 +738,9 @@ else
   fail=1
 fi
 
+# the lowerer's list of the names the runtime looks up
+ruby "$root/scripts/mrbbc-runtime-names.rb" --check || fail=1
+
 # --sym-ids: a def table's rows name their methods by symbol-table index (the info's two more bytes), with no table of
 # name addresses (mrbbc_defn): the static run (DEF_ROM) has no names table.
 printf 'class C\n  def a = 1\n  def b = 2\nend\nC.new.a + C.new.b\n' > "$work/defidx.rb"

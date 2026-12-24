@@ -1,0 +1,1 @@
+[5, nil, [[2, 3], 3], :none, 3.5, 20, [4, 5], [[1, :a], [2, :b]], [4], [1], [0, 1, 2], [3, 0], [4, 1], 2, 6, 8, true, false, 4.0, 3, [7, 2, -8, 1, 2, 3, 3, 2], "in 1", [], [nil, nil], [0, 0], 4, Own, Plain, Bare, Object, "s", "no", ArgumentError, "wrong number of arguments (given 0, expected 1..2)", NoMethodError]

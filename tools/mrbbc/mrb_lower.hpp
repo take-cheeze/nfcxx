@@ -211,6 +211,12 @@ struct LowerOptions {
   bool sym_ids = true;
   bool strip_symtab = true;
   bool no_sym_names = true;
+  // --literal-respond-to: the program gives respond_to? only names it wrote, whose strings the table keeps, so a name that is no
+  // literal there does not make it keep every method's name. The runtime refuses any other name (MRBBC_RESPOND_WRITTEN).
+  bool literal_respond_to = false;
+  // --no-private-names: a private or protected method keeps no string for its name, so the NoMethodError of a call that may not
+  // reach it shows <sym> in its place.
+  bool private_names = true;
   // --prune-uncalled: the bodies of the methods whose name nothing can call are left out (prune_uncalled_bodies in
   // mrb_lower.cpp says when that is sound). keep_names are names called from outside the program (the natives' mrb_funcall,
   // MRB_SYM, the runtime's calls by name); prune_strict also refuses to prune when a send-like call has a non-literal name.

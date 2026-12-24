@@ -201,7 +201,6 @@ const SendRow kSendRows[] = {
     {"any?", 0, 0, 0, "mrbbc_any", "rr", 0, ' '},
     {"delete", 1, 1, 1, "mrbbc_hash_delete_blk", "rr1b", 0, 'u'},
     {"rindex", 1, 0, 0, "mrbbc_ary_rindex_blk", "rrb", 0, 'b'},
-    {"max", 1, 0, 0, "mrbbc_ary_max_blk", "rrb", 0, 'u'},
     {"index", 1, 0, 0, "mrbbc_ary_index_blk", "rrb", 0, 'u'},
     {"sort_by", 1, 0, 0, "mrbbc_ary_sort_by_blk", "rrb", 0, 'u'},
     // new with a block and no argument: the class is told at run time
@@ -270,6 +269,7 @@ void emit_send_call(Ctx &c, Shared &sh, const SendSite &s, const SendCall &call)
       case 'b': text += c.reg(s.blk_reg); break;
       case 'B': text += blk; break;
       case 'n': text += "(const long " + num(s.n) + ")"; break;
+      case 'w': text += respond_count(s.n); break;
       case 'N': text += "(const long " + num(s.n + 1) + ")"; break;
       case 's': text += "@\"" + symbol_data(sh, s.name) + "\""; break;
       case 'c': text += "(const int " + num(call.code) + ")"; break;
@@ -1173,7 +1173,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
          !has_blk && (n == 1 || n == 2) && name == "clamp" ? kCmClamp : !has_blk && n == 1 && name == "truncate" ? kCmTruncate :
          // (a splat of arguments, `select!(*args, &block)`: the runtime raises ArgumentError for a non-empty Array)
          has_blk && (n == 0 || n == 15) && name == "select!" ? kCmSelectBang : has_blk && (n == 0 || n == 15) && name == "keep_if" ? kCmKeepIf :
-         has_blk && (n == 0 || n == 15) && name == "filter!" ? kCmFilterBang : -1)
+         has_blk && (n == 0 || n == 15) && name == "filter!" ? kCmFilterBang : core_more_method(name, n, has_blk))
       : -1;
   // Exception#cause, set_backtrace, backtrace_locations and full_message, a Location's lineno and labels, the class variable
   // reflection, const_set, remove_instance_variable and instance_methods, and lazy and a Lazy's force
@@ -1230,6 +1230,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool user_parameters = dispatch && name == "parameters" && sh.gems && !sh.gems->enabled("mruby-proc-ext");
   const int proc_query = (!has_blk && n == 0 && k == 0 && !user_parameters)
       ? (name == "arity" ? 0 : name == "parameters" ? 1 : name == "lambda?" ? 2 : -1) : -1;
+  // Proc#curry and curry(n), by the arity of the same lists (mrbbc_curry)
+  const bool curry = !dispatch && !has_blk && n <= 1 && k == 0 && name == "curry";
   // the host's objects (mrbbc_host_send): File, Dir and IO's class methods, and the standard streams' write, print, puts
   // and flush (a splat of arguments too: `@io.write(*args)`), an IO's close, closed? and rewind, and an open File's
   // flock, fsync, fileno, chmod and readline; a stream's << is mrbbc_append's
@@ -1260,7 +1262,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       !pattern_str && !acc_fn && !host && !round_half &&
       !str1 && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !encode_kw && !mod_query && !tap &&
       !eval_blk_dyn && !inst_exec_dyn && !each_with_index && !dir_foreach && !dir_glob_blk && !dir_glob_base && !each_line && !array_new_blk && !enum_pairs && !autoload_noop && !merge_kw &&
-      send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !unbind_call && !bind_call1 && !bind_call_n && !allocate_call && proc_query < 0 && send_more < 0 &&
+      send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !unbind_call && !bind_call1 && !bind_call_n && !allocate_call && proc_query < 0 && !curry && send_more < 0 &&
       !weakref_getobj && !weakref_alive && !include_call && wi_kind < 0 && !with_index_enum && !with_object && !time_send && !stat_send && !proc_send && !uri && !set_send && !pathname_send)
   {
     // (a name that a define_singleton_method may have made on such an object is looked up instead)
@@ -1495,6 +1497,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.add_slot(obj, kV());
     c.line("(eval (call void &\"mrbbc_alloc\" $\"" + obj + "\" " + c.reg(a) + "))");
     c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + obj + "\")");
+  } else if (curry) {
+    sh.param_shapes = true;
+    c.line("(eval (call void &\"mrbbc_curry\" " + c.reg(a) + " " + c.reg(a) + " " + (n == 1 ? c.reg(a + 1) : nil_block(c, "curry" + pc)) +
+           " @\"mrbbc_blk_shapes\" @\"mrbbc_meth_shapes\"))");
   } else if (proc_query >= 0) {
     sh.param_shapes = true;
     c.line("(eval (call void &\"mrbbc_proc_query\" " + c.reg(a) + " " + c.reg(a) + " (const int " + num(proc_query) +
@@ -1541,7 +1547,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     else if (k > 0) push_one(emit_kw_hash(c, "pushkw" + pc, a + n + 1, k));
   } else if (reflect && name == "respond_to?") {
     // respond_to?(name) of R[a] (mrbbc_respond_to: CRuby's answer, false for a private or protected method)
-    emit_send_call(c, sh, site, {"mrbbc_respond_to", "rr1rn", 0, 'k'});
+    emit_send_call(c, sh, site, {"mrbbc_respond_to", "rr1rw", 0, 'k'});
   } else if (reflect) {
     // is_a? and kind_of? take a class or module: the call may run the program's to_s for an error message
     // (ISA_INLINE: the test of a known class decided in place for the common receivers)
@@ -1554,7 +1560,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     if (!isa_done.empty()) c.line("(label " + isa_done + ")");
   } else if (reflect2) {
     // respond_to?(name, include_all) of R[a]
-    emit_send_call(c, sh, site, {"mrbbc_respond_to", "rr12n", 0, 'k'});
+    emit_send_call(c, sh, site, {"mrbbc_respond_to", "rr12w", 0, 'k'});
   } else if (str1) {
     // String#getbyte inline (emit_str_getbyte), as mrbbc_str_one's own first test answers it
     std::string done;
@@ -1709,7 +1715,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (core_more >= 0) {
     // the arguments are R[a+1] .. R[a+n] (a pointer to the first; with none, R[a], not read). exception(message) clones the
     // receiver, which runs the program's initialize_copy when it defines one: the unwind check follows it
-    emit_send_call(c, sh, site, {"mrbbc_core_more", "rrBonc", core_more, core_more == kCmException ? 'U' : 'B', "cm"});
+    emit_send_call(c, sh, site, {"mrbbc_core_more", "rrBonc", core_more, core_more == kCmException || core_more > kCmFilterBang ? 'U' : 'B', "cm"});
   } else if (set_send) {
     // a program's eql? and hash may run (Set membership), and synchronize yields
     emit_send_call(c, sh, site, {"mrbbc_set_send", "rvnBs", 0, 'U', "set"});
@@ -1877,6 +1883,17 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.line("))");
     } else {
       c.line("(let " + sd_id + " int " + call + ")");
+      if (has_blk && g_shared_dispatch) {
+        // one block site after both paths: a call that finds no method (a negative id) leaves no exit pending
+        const std::string rest = without_last_site(c, fb), miss = c.fresh();
+        c.line("(let " + miss + " bool (lt.s int " + sd_id + " (const int 0)))");
+        c.line("(if " + miss + " (then");
+        c.body << rest;
+        c.line("))");
+        if (mm_guard) c.line("))");  // (rest opens it)
+        emit_block_site(c, c.reg(a), in.pc + in.len);
+        return;
+      }
       if (has_blk) {
         emit_block_site(c, c.reg(a), in.pc + in.len);
       } else if (!(direct_m >= 0 && !native && !file_io_read(name) && !g_module_mode &&
