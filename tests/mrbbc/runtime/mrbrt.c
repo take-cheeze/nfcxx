@@ -29372,6 +29372,10 @@ static void file_io_define(MClass *file) {
   size_t i;
   if (done[0] == file || done[1] == file) return;
   done[done[0] != NULL] = file;
+  /* a File read whole may never have these set, and the symbol caches keep no name that is not interned: every read of a byte
+   * asks for both */
+  intern("file_fd");
+  intern("file_closed");
   for (i = 0; i < sizeof file_io_methods / sizeof file_io_methods[0]; i++) {
     if (find_def(file->defs, file_io_methods[i].name, &buf) == NULL)
       add_def(&file->defs, file_io_methods[i].name, MRBBC_FILE_IO_ID_BASE + (int)i, file_io_methods[i].min,
