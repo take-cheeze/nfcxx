@@ -1,39 +1,13 @@
-# "nfcxx nix profile" (docs/notes/nix.md): the packages installed for the commands of a normal shell. build/nfcnix starts this
-# program in its namespace, where /nix is the private store, through scripts/nfcxx-nix-profile, which takes the native build
-# (NfcxxMrbbc::HELPER_LIST) when it is fresh. nfcnix keeps the Nix language, the builds and the store's database, and answers
-# over two pipes, one JSON object a line (serveProfile in tools/nix/main.cpp):
-#   nfcnix's first line   the command line: sub, names, all, json, dryRun, priority, to, olderThan; store (the host directory),
-#                         tool (nfcnix itself), tmp (a directory that nfcnix removes)
-#   {"op":"build"}        items, installables as text (upgrade: false) or as {url, attrPath, outputs} (upgrade: true), are
-#                         evaluated and built; the answer's items have storePaths, outputs, priority, name and, for a flake's,
-#                         originalUrl, url and attrPath
-#   {"op":"install"}      moves the tree at path, whose references are refs, into the store; the answer has its store path
-# When nfcnix fails it reports the error itself and closes the pipes: this program then ends quietly.
-# A profile is a store path of links with a manifest in Nix's format (version 3), and its commands are scripts in STORE/bin.
+# "nfcxx nix profile" (docs/notes/nix.md): the packages installed for the commands of a normal shell. A part of
+# scripts/nfcxx-nix-helper.rb. A profile is a store path of links with a manifest in Nix's format (version 3), and its commands
+# are scripts in STORE/bin. The requests to nfcnix (tools/nix/main.cpp):
+#   profileBuild     items, installables as text (upgrade: false) or as {url, attrPath, outputs} (upgrade: true), are evaluated
+#                    and built; the answer has storePaths, outputs, priority, name and, for a flake's, originalUrl, url and
+#                    attrPath of each
+#   profileInstall   moves the tree at path, whose references are refs, into the store; the answer is its store path
 require "fileutils"
 require "json"
-
-class ProfileError < StandardError; end
-class HostGone < StandardError; end
-
-class NixHost
-  def initialize(input, output)
-    @input = input
-    @output = output
-  end
-
-  def read
-    line = @input.gets
-    raise HostGone, "nfcnix has ended" if line.nil?
-    JSON.parse(line)
-  end
-
-  def ask(request)
-    @output.write(JSON.generate(request) + "\n")
-    @output.flush
-    read
-  end
-end
+require_relative "nfcxx-nix-host"
 
 class NixProfile
   DIR = "/nix/var/nix/profiles"
@@ -53,13 +27,25 @@ class NixProfile
     end
   end
 
+  # ARGS, the command line: sub, names, all, json, dryRun, priority, to, olderThan, and tmp, a directory that nfcnix removes
   def initialize(host, args)
     @host = host
     @args = args
-    @store = args["store"]
+    @store = host.info["store"]
   end
 
   def run
+    FileUtils.mkdir_p(DIR)
+    File.open("#{DIR}/profile.lock", File::RDWR | File::CREAT, 0o600) do |lock|
+      lock.flock(File::LOCK_EX)
+      command
+    end
+    nil
+  end
+
+  private
+
+  def command
     case @args["sub"]
     when "add", "install" then add
     when "remove" then remove
@@ -68,19 +54,13 @@ class NixProfile
     when "history" then history
     when "rollback" then rollback
     when "wipe-history" then wipe_history
-    else raise ProfileError, "supported 'nix profile' subcommands: add (install), remove, upgrade, list, history, rollback, wipe-history"
+    else raise NixError, "supported 'nix profile' subcommands: add (install), remove, upgrade, list, history, rollback, wipe-history"
     end
   end
 
-  private
+  def log(text) = NixUtil.log(text)
 
-  def log(text)
-    $stderr.write(text + "\n")
-  end
-
-  def warning(text)
-    log("warning: " + text)
-  end
+  def warning(text) = NixUtil.warning(text)
 
   # --- generations: profile-N-link for each, and profile, which links to the current one ---
 
@@ -105,7 +85,7 @@ class NixProfile
   def manifest_of(path)
     manifest = JSON.parse(File.read("#{path}/manifest.json"))
     manifest = empty_manifest unless manifest.is_a?(Hash)
-    raise ProfileError, "the profile '#{path}' has a manifest of an unsupported version" unless manifest["version"] == 3
+    raise NixError, "the profile '#{path}' has a manifest of an unsupported version" unless manifest["version"] == 3
     manifest
   end
 
@@ -114,17 +94,8 @@ class NixProfile
     number == 0 ? empty_manifest : manifest_of(File.readlink(generation_link(number)))
   end
 
-  # keys in order, as Nix writes them: the manifest's bytes decide the store path
-  def sorted(value)
-    case value
-    when Hash
-      result = {}
-      value.keys.sort.each { |key| result[key] = sorted(value[key]) }
-      result
-    when Array then value.map { |item| sorted(item) }
-    else value
-    end
-  end
+  # the manifest's bytes decide the store path
+  def sorted(value) = NixUtil.sorted(value)
 
   # --- the tree of links ---
 
@@ -161,7 +132,7 @@ class NixProfile
       if directory && File.directory?(tree.path)
         same << tree
       elsif tree.path != best.path && tree.priority == best.priority && real_path(tree.path) != real_path(best.path)
-        raise ProfileError, "two packages of the profile have the file '#{rel.delete_prefix("/")}':\n" \
+        raise NixError, "two packages of the profile have the file '#{rel.delete_prefix("/")}':\n" \
                             "         #{best.path}\n         #{tree.path}\n" \
                             "       Install one of them with another '--priority' (the lowest number wins; the default is 5), or remove one."
       end
@@ -172,7 +143,7 @@ class NixProfile
   end
 
   def store_path(path)
-    raise ProfileError, "path '#{path}' is not in the Nix store" unless path.start_with?(STORE)
+    raise NixError, "path '#{path}' is not in the Nix store" unless path.start_with?(STORE)
     STORE + path.delete_prefix(STORE).split("/")[0]
   end
 
@@ -207,12 +178,12 @@ class NixProfile
     dest = "#{@args["tmp"]}/profile"
     merge(trees, dest, "")
     File.write("#{dest}/manifest.json", JSON.generate(sorted(manifest)))
-    @host.ask({ "op" => "install", "path" => dest, "refs" => refs.keys })["path"]
+    @host.ask("profileInstall", { "path" => dest, "refs" => refs.keys })
   end
 
   # --- the commands: the programs name /nix/store, which only the namespace has, so each gets a script that enters it ---
 
-  def quote(text) = "'" + text.gsub("'") { "'\\''" } + "'"
+  def quote(text) = NixUtil.shell_quote(text)
 
   def commands
     wanted = {}
@@ -221,7 +192,7 @@ class NixProfile
     Dir.children(bin).sort.each do |name|
       path = "#{bin}/#{name}"
       next unless File.file?(path) && File.executable?(path)
-      wanted[name] = "#!/bin/sh\n#{MARK}exec #{quote(@args["tool"])} --store #{quote(@store)} enter -- #{quote(path)} \"$@\"\n"
+      wanted[name] = "#!/bin/sh\n#{MARK}exec #{quote(@host.info["tool"])} --store #{quote(@store)} enter -- #{quote(path)} \"$@\"\n"
     end
     wanted
   end
@@ -314,7 +285,7 @@ class NixProfile
     manifest = current_manifest
     elements = manifest["elements"]
     changed = false
-    @host.ask({ "op" => "build", "upgrade" => false, "items" => @args["names"] })["items"].each do |built|
+    @host.ask("profileBuild", { "upgrade" => false, "items" => @args["names"] }).each do |built|
       element = { "active" => true, "priority" => @args["priority"] || built["priority"], "outputs" => built["outputs"] }
       fill(element, built)
       twin = elements.keys.sort.find { |name| same_package?(element, elements[name]) }
@@ -337,7 +308,7 @@ class NixProfile
     sub = @args["sub"]
     given = @args["names"]
     if given.empty? && !@args["all"]
-      raise ProfileError, "'nix profile #{sub}' needs the names of packages (see 'nix profile list') or '--all'"
+      raise NixError, "'nix profile #{sub}' needs the names of packages (see 'nix profile list') or '--all'"
     end
     names = @args["all"] ? elements.keys.sort : []
     given.each do |name|
@@ -377,7 +348,7 @@ class NixProfile
         element = elements[name]
         { "url" => element["originalUrl"], "attrPath" => element["attrPath"], "outputs" => element["outputs"] }
       end
-      built = @host.ask({ "op" => "build", "upgrade" => true, "items" => items })["items"]
+      built = @host.ask("profileBuild", { "upgrade" => true, "items" => items })
       names.each_with_index do |name, i|
         element = elements[name]
         paths = element["storePaths"]
@@ -434,10 +405,10 @@ class NixProfile
     now = current
     to = @args["to"]
     if to
-      raise ProfileError, "the profile has no version #{to}" unless all.include?(to)
+      raise NixError, "the profile has no version #{to}" unless all.include?(to)
     else
       to = all.select { |number| number < now }.last
-      raise ProfileError, "the profile has no version before the current one (#{now})" if to.nil?
+      raise NixError, "the profile has no version before the current one (#{now})" if to.nil?
     end
     log("switching profile from version #{now} to #{to}")
     switch_to(to)
@@ -447,7 +418,7 @@ class NixProfile
     limit = nil
     unless @args["olderThan"].empty?
       days = /\A([0-9]{1,6})d\z/.match(@args["olderThan"])
-      raise ProfileError, "invalid number of days '#{@args["olderThan"]}': expected a form such as '30d'" unless days
+      raise NixError, "invalid number of days '#{@args["olderThan"]}': expected a form such as '30d'" unless days
       limit = Time.now.to_i - days[1].to_i * 86_400
     end
     now = current
@@ -458,21 +429,4 @@ class NixProfile
       File.delete(link) unless @args["dryRun"]
     end
   end
-end
-
-begin
-  abort "nfcxx-nix-profile: 'nfcxx nix profile' starts this program" unless ARGV.size == 2
-  host = NixHost.new(IO.for_fd(ARGV[0].to_i, "r"), IO.for_fd(ARGV[1].to_i, "w"))
-  args = host.read
-  FileUtils.mkdir_p(NixProfile::DIR)
-  File.open("#{NixProfile::DIR}/profile.lock", File::RDWR | File::CREAT, 0o600) do |lock|
-    lock.flock(File::LOCK_EX)
-    NixProfile.new(host, args).run
-  end
-rescue HostGone, Interrupt
-  exit 1
-rescue ProfileError, JSON::JSONError, SystemCallError => e
-  $stdout.flush
-  $stderr.write("error: #{e.message}\n")
-  exit 1
 end

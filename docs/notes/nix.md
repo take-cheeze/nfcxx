@@ -35,29 +35,33 @@ A link named `nix` to `build/nfcnix` works as the command itself.
 - **A host that has a `/nix/store`** keeps it: programs started by `run`, `shell`, `develop` and `enter` see both.
 - **Evaluator** (`parser.cpp`, `eval.cpp`, `builtins.cpp`): lazy, 16-byte values, variables resolved when parsed, memory never
   freed (one process, one evaluation).
-- **Flakes** (`fetch.cpp`, `flake.cpp`): `github:`, `gitlab:`, `sourcehut:`, `git+...`, `path:`, `tarball+`, `file+`, `http(s)` and
-  registry names; `follows`, relative path inputs, overrides, lock file version 7. A GitHub branch is resolved by the commit id
-  in its archive, not by the API: no rate limit, no token.
+- **Flakes** (`scripts/nfcxx-nix-{ref,fetch,lock}.rb`, `fetch.cpp`, `flake.cpp`): `github:`, `gitlab:`, `sourcehut:`, `git+...`,
+  `path:`, `tarball+`, `file+`, `http(s)` and registry names; `follows`, relative path inputs, overrides, lock file version 7. A
+  GitHub branch is resolved by the commit id in its archive, not by the API: no rate limit, no token.
 - **Building** (`build.cpp`): narinfos are asked for in one parallel curl per level of the graph; signatures are checked against
   `trusted-public-keys`. A build runs in namespaces of its own (user, mount, PID, IPC, UTS, network) as uid 1000 with its input
   closure read-only and nothing else of the host; a fixed-output derivation keeps the network. Every build is sandboxed:
   `sandbox = false` is ignored and `__noChroot` refused.
-- **develop** (`develop.cpp`) builds a copy of the derivation whose script sources stdenv's setup and writes the variables and
-  functions as JSON, as Nix does.
-- **profile** (`scripts/nfcxx-nix-profile.rb`, Ruby): nfcnix starts it inside the namespace and answers its requests, "build
-  these" and "install this tree", as JSON lines over two pipes (the protocol is at the head of the script; `Helper` in
-  `main.cpp`). The Nix language, the builds and the store's database stay in C++. The script runs as a native program compiled
-  by mrbbc when that build is fresh (`bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-nix-profile`), else under
-  Ruby, about 15 ms slower for each command; `NFCXX_NIX_PROFILE_BACKEND=auto|ruby|mrbbc` picks. A profile is a content-addressed tree of links with Nix's `manifest.json` (version 3), one generation link for each
-  change in `nix/var/nix/profiles`. The programs of the current generation get scripts in `STORE/bin` that run them through
-  `enter` (about 20 ms per start); arguments, standard streams, signals and the exit code pass through. The scripts name
-  `build/nfcnix` by its path: after moving the checkout, run any `profile add` again.
+- **develop** (`scripts/nfcxx-nix-develop.rb`) builds a copy of the derivation whose script (`nfcxx-nix-develop-env.bash`) sources
+  stdenv's setup and writes the variables and functions as JSON, as Nix does.
+- **profile** (`scripts/nfcxx-nix-profile.rb`): a profile is a content-addressed tree of links with Nix's `manifest.json` (version
+  3), one generation link for each change in `nix/var/nix/profiles`. The programs of the current generation get scripts in
+  `STORE/bin` that run them through `enter` (about 20 ms per start); arguments, standard streams, signals and the exit code pass
+  through. The scripts name `build/nfcnix` by its path: after moving the checkout, run any `profile add` again.
+- **Ruby parts**: `profile`, `develop`, flake references, fetching and lock files are Ruby, in one process that nfcnix starts inside
+  the namespace when it first needs it (`helper.cpp`, `scripts/nfcxx-nix-helper.rb`). The Nix language, transfers, hashing, builds and
+  the store's database stay in C++. The two sides call each other with JSON lines over two pipes, and a call may lead to one the
+  other way (`scripts/nfcxx-nix-host.rb` has the protocol): locking asks for a `flake.nix` to be evaluated, which may fetch. The
+  Ruby runs as a native program compiled by mrbbc when that build is fresh
+  (`bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-nix-helper`), else under Ruby, about 20 ms slower for each command;
+  `NFCXX_NIX_BACKEND=auto|ruby|mrbbc` picks. Locked inputs that are in the store, and commands without a flake, do not need it.
 - `nix.conf` (`/etc/nix`, `~/.config/nix`), `NIX_CONFIG` and `--option` are read; settings that do not apply are ignored.
 
 ## Checked against stock Nix 2.34.6
 
 `tests/nix/run.sh` compares with recorded store paths, and with the `nix` on the PATH when there is one: derivation paths of nixpkgs
 packages, byte-equal lock files, `flake show --json`, `derivation show`, and `nix store verify` of the store it wrote.
+`locks.sh` goes through changes of inputs, overrides and updates; `locks.expected` is what stock Nix made of them.
 `NIX_SRC=<checkout of NixOS/nix>` runs Nix's language tests. GNU hello rebuilt here equals Hydra's copy bit for bit.
 
 ## Limitations
@@ -74,4 +78,5 @@ packages, byte-equal lock files, `flake show --json`, `derivation show`, and `ni
   derivations, `builtins.fetchMercurial`, `fetchClosure`; dates in TOML; caches other than http(s) and file (`s3://`, `ssh://`); access
   tokens for private `github:` repositories (use `git+ssh://` or `git+https://`, which use Git's credentials).
 - macOS (no namespaces). aarch64 Linux is meant to work and has not been run.
+- `flake = false` added to an input that is locked already takes effect at the next lock; stock Nix waits for an update of that input.
 - Error messages say the same things in fewer words; `flake metadata` prints no fingerprint.

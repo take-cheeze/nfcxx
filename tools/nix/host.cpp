@@ -16,7 +16,7 @@
 #include <cerrno>
 #include <cstring>
 
-#include "util.hpp"
+#include "helper.hpp"
 
 extern char **environ;
 Str storeRoot;
@@ -310,6 +310,7 @@ void showHostStore() {
 }
 
 void execInStore(const Strs &argv, const StrMap &env) {
+  helperEnd();
   overlayHostStore();
   // a killed "nfcxx nix run" does not leave its program behind: the setting is the calling thread's, and outlives an exec
   prctl(PR_SET_PDEATHSIG, SIGTERM);

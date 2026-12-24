@@ -4,17 +4,15 @@
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/mman.h>
-#include <sys/prctl.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <climits>
 
 #include "build.hpp"
-#include "develop.hpp"
 #include "flake.hpp"
+#include "helper.hpp"
 
 extern char **environ;
 
@@ -163,7 +161,7 @@ Item resolve(const Str &arg, const Strs &prefixes, const Strs &defaults) {
     t = sys(t);
     if (Value *v = findPath(root, attrPathOf(t))) return r.v = v, r.attr = t, r;
   }
-  throw Error("flake '" + showRef(r.flake->flake.original) + "' does not provide attribute '" + joinStr("' or '", tried) + "'");
+  throw Error("flake '" + showRef(r.flake->original) + "' does not provide attribute '" + joinStr("' or '", tried) + "'");
 }
 const Strs pkgPrefixes{"packages.@.", "legacyPackages.@."}, pkgDefaults{"packages.@.default", "defaultPackage.@"};
 const Strs shellPrefixes{"devShells.@.", "packages.@.", "legacyPackages.@."}, shellDefaults{"devShells.@.default", "devShell.@", "packages.@.default", "defaultPackage.@"};
@@ -400,46 +398,50 @@ int cmdShell() {
   execInStore(A.command.empty() ? Strs{sh} : A.command, env);
 }
 
-DevEnv devEnvOf() {
+// --- develop, print-dev-env (scripts/nfcxx-nix-develop.rb) ---
+// builds a derivation like PATH's with another name, SCRIPT as the only argument of its builder, and the environment changed by SET and UNSET
+Json buildCopy(const Json &q) {
+  Derivation d = store.readDrv(q.str("path"));
+  Str script = store.addText("nfcxx-get-env.sh", q.str("script"), {});
+  d.name = q.str("name"), d.args = {script};
+  d.inputSrcs.insert(script);
+  for (auto &k : q.get("unset")->a) d.env.erase(k.s);
+  for (auto &[k, v] : q.get("set")->o) d.env[k] = v.s;
+  store.fillOutputs(d);
+  Str p = store.addDerivation(d);
+  StrSet want;
+  Json r = Json::object();
+  for (auto &[k, o] : d.outputs) want.insert(p + "!" + k), r[k] = o.path;
+  realise(want);
+  return r;
+}
+Json developCall(const Str &what) {
   Item i = resolve(A.pos.empty() ? ((A.expr || A.file) ? "" : ".") : A.pos[0], shellPrefixes, shellDefaults);
-  if (!i.storePath.empty()) return devEnv(endsWith(i.storePath, ".drv") ? i.storePath : store.query(i.storePath)->deriver);
-  if (!isDerivation(*i.v)) throw Error("'" + i.attr + "' is not a derivation");
-  DevEnv e = devEnv(drvPathOf(*i.v));
-  if (!A.profile.empty()) store.addRoot(A.profile, e.path);
-  return e;
+  if (i.storePath.empty() && !isDerivation(*i.v)) throw Error("'" + i.attr + "' is not a derivation");
+  helperOps["buildCopy"] = buildCopy;
+  helperOps["derivation"] = [](const Json &q) {
+    auto &d = store.readDrv(q.str("path"));
+    Json r = Json::object(), env = Json::array();
+    for (auto &[k, v] : d.env) env.push(Json(k));
+    r["name"] = d.name, r["builder"] = d.builder, r["env"] = env, r["json"] = d.env.count("__json") ? Json(d.env.at("__json")) : Json();
+    return r;
+  };
+  helperOps["addRoot"] = [](const Json &q) { return store.addRoot(q.str("link"), q.str("path")), Json(); };
+  Json c = Json::object();
+  c["drv"] = i.storePath.empty() ? drvPathOf(*i.v) : endsWith(i.storePath, ".drv") ? i.storePath : store.query(i.storePath)->deriver;
+  c["profile"] = A.profile, c["json"] = Json(A.json), c["hostBash"] = hostProgram("bash"), c["command"] = Json();
+  for (auto &a : A.command) c["command"].push(Json(a));
+  return helperCall(what, c);
 }
 int cmdDevelop() {
-  DevEnv e = devEnvOf();
-  Str script = devScript(e, true);
+  Json r = developCall("develop");
   StrMap env = shellEnv();
-  Str dir = "/nix/var/nix/tmp/rc.XXXXXX";
-  int fd = mkstemp(dir.data());
-  if (fd < 0) sysErr("creating the shell's start file");
-  close(fd);
+  for (auto &[k, v] : r.get("env")->o) env[k] = v.s;
   Strs cmd;
-  if (A.haveCommand) {
-    script += "rm -f " + shellQuote(dir) + "\nexec";
-    for (auto &a : A.command) script += " " + shellQuote(a);
-    script += "\n";
-    cmd = {e.bash, dir};
-  } else {
-    script = "[ -n \"$PS1\" ] && [ -e ~/.bashrc ] && source ~/.bashrc\nrm -f " + shellQuote(dir) + "\n" + script;
-    // the interactive shell is the host's bash when there is one: stdenv's has no line editing
-    Str bash = hostProgram("bash");
-    if (bash.empty()) bash = e.bash;
-    env["SHELL"] = bash;
-    script += "SHELL=" + shellQuote(bash) + "\n";
-    cmd = {bash, "--rcfile", dir};
-  }
-  writeFile(dir, script);
+  for (auto &a : r.get("command")->a) cmd.push_back(a.s);
   execInStore(cmd, env);
 }
-int cmdPrintDevEnv() {
-  DevEnv e = devEnvOf();
-  Str s = A.json ? e.json.dump(2) + "\n" : devScript(e, true);
-  fwrite(s.data(), 1, s.size(), stdout);
-  return 0;
-}
+int cmdPrintDevEnv() { return developCall("print-dev-env"), 0; }
 int cmdEnter() {
   Strs c = A.pos;
   c.insert(c.end(), A.command.begin(), A.command.end());
@@ -454,28 +456,28 @@ LockedFlake lockArg(const Str &r) { return lockFlake(parseRef(r, absPath("."), t
 int flakeMetadata() {
   Str r = refArg();
   LockedFlake f = lockArg(r);
-  Input res = resolveRef(f.flake.original);
-  auto &l = f.flake.src.locked;
+  Input res = resolveRef(f.original);
+  auto &l = f.src.locked;
   bool locked = l.get("rev") || l.strOr("type", "") == "path" || l.strOr("type", "") == "tarball";
   if (A.json) {
     Json j = Json::object();
-    if (!f.flake.description.empty()) j["description"] = f.flake.description;
-    j["original"] = f.flake.original, j["originalUrl"] = showRef(f.flake.original);
+    if (!f.description.empty()) j["description"] = f.description;
+    j["original"] = f.original, j["originalUrl"] = showRef(f.original);
     j["resolved"] = res, j["resolvedUrl"] = showRef(res);
     if (locked) j["locked"] = l;
-    j["url"] = showRef(l), j["path"] = f.flake.src.path;
+    j["url"] = showRef(l), j["path"] = f.src.path;
     if (l.get("rev")) j["revision"] = l.str("rev");
-    if (auto *d = f.flake.src.info.get("dirtyRev")) j["dirtyRevision"] = d->s;
+    if (auto *d = f.src.info.get("dirtyRev")) j["dirtyRevision"] = d->s;
     for (auto *k : {"revCount", "lastModified"})
       if (l.get(k)) j[k] = *l.get(k);
-    j["locks"] = f.lock.toJson();
+    j["locks"] = f.lock;
     puts(j.dump().c_str());
     return 0;
   }
   printf("Resolved URL:  %s\n", showRef(res).c_str());
   if (locked) printf("Locked URL:    %s\n", showRef(l).c_str());
-  if (!f.flake.description.empty()) printf("Description:   %s\n", f.flake.description.c_str());
-  printf("Path:          %s\n", f.flake.src.path.c_str());
+  if (!f.description.empty()) printf("Description:   %s\n", f.description.c_str());
+  printf("Path:          %s\n", f.src.path.c_str());
   if (l.get("rev")) printf("Revision:      %s\n", l.str("rev").c_str());
   if (l.get("revCount")) printf("Revisions:     %s\n", l.get("revCount")->dump().c_str());
   auto date = [](const Json &x) {
@@ -485,7 +487,7 @@ int flakeMetadata() {
     return Str(b);
   };
   if (auto *m = l.get("lastModified")) printf("Last modified: %s\n", date(*m).c_str());
-  if (!f.lock.root->inputs.empty()) puts("Inputs:");
+  if (!lockTree(f.lock)->inputs.empty()) puts("Inputs:");
   std::function<void(const LockNode &, const Str &)> show = [&](const LockNode &n, const Str &pre) {
     size_t k = 0;
     for (auto &[id, e] : n.inputs) {
@@ -499,7 +501,7 @@ int flakeMetadata() {
       if (e.node) show(*e.node, pre + (last ? "    " : "│   "));
     }
   };
-  show(*f.lock.root, "");
+  show(*lockTree(f.lock), "");
   return 0;
 }
 
@@ -595,7 +597,7 @@ int flakeShow() {
   Node n;
   walk(*outs, {}, top, n);
   if (A.json) return puts(top.dump().c_str()), 0;
-  printf("%s\n", showRef(fl->flake.src.locked).c_str());
+  printf("%s\n", showRef(fl->src.locked).c_str());
   std::function<void(const Node &, const Str &)> print = [&](const Node &x, const Str &pre) {
     for (size_t i = 0; i < x.kids.size(); i++) {
       bool last = i + 1 == x.kids.size();
@@ -735,7 +737,7 @@ int flakeArchive() {
     return j;
   };
   Json j = Json::object();
-  j["path"] = f.flake.src.path, j["inputs"] = go(*f.lock.root);
+  j["path"] = f.src.path, j["inputs"] = go(*lockTree(f.lock));
   if (A.json) puts(j.dump().c_str());
   return 0;
 }
@@ -972,14 +974,13 @@ int cmdStore(int lockFd) {
   throw Error("supported 'nix store' subcommands: gc, add, add-file, prefetch-file");
 }
 // --- nix profile: scripts/nfcxx-nix-profile.rb, which has the protocol; here is what needs the evaluator and the store ---
-Str toolPath;   // this program, on the host
 
 // the name of a new element: the last part of its attribute path, or its flake's; "" when neither says one
 Str elementName(const Item &i) {
   Str n;
   if (!i.attr.empty()) n = attrPathOf(i.attr).back();
   if ((n.empty() || n == "default" || n == conf.system) && i.flake) {
-    auto &ref = i.flake->flake.original;
+    auto &ref = i.flake->original;
     Str u = ref.strOr("repo", ref.strOr("id", ref.strOr("dir", ref.strOr("path", ref.strOr("url", "")))));
     n = baseName(u.substr(0, u.find('?')));
     if (endsWith(n, ".git")) n = n.substr(0, n.size() - 4);
@@ -1026,12 +1027,10 @@ Json profileBuild(const Json &q) {
     for (auto &[k, p] : b.outs) ps.insert(p);
     if (!b.plain.empty()) ps.insert(b.plain);
     for (auto &p : ps) e["storePaths"].push(Json(p));
-    if (i.flake) e["originalUrl"] = showRef(i.flake->flake.original), e["url"] = showRef(i.flake->flake.src.locked), e["attrPath"] = i.attr;
+    if (i.flake) e["originalUrl"] = showRef(i.flake->original), e["url"] = showRef(i.flake->src.locked), e["attrPath"] = i.attr;
     r.push(e);
   }
-  Json a = Json::object();
-  a["items"] = r;
-  return a;
+  return r;
 }
 Json profileInstall(const Json &q) {
   const Str &x = q.str("path");
@@ -1044,70 +1043,8 @@ Json profileInstall(const Json &q) {
   for (auto &r : i.refs) type += ":" + r;
   i.path = makeStorePath(type, i.hash, "profile"), i.ca = "fixed:r:sha256:" + i.hash.base32();
   if (!store.valid(i.path)) installPath(x, i.path), store.registerPaths({i});
-  Json a = Json::object();
-  a["path"] = Json(i.path);
-  return a;
+  return Json(i.path);
 }
-
-// a program of this repository that asks for work over two pipes, one JSON object a line
-struct Helper {
-  pid_t pid = -1;
-  int in = -1, out = -1;   // requests, answers
-  Str buf;
-  explicit Helper(const Str &script) {
-    Str path = dirName(dirName(toolPath)) + "/scripts/" + script;
-    if (!exists(path)) throw Error("'" + path + "' is missing: nfcnix runs from the build directory of a checkout");
-    int q[2], a[2];
-    if (pipe2(q, O_CLOEXEC) < 0) sysErr("pipe");
-    if (pipe2(a, O_CLOEXEC) < 0) sysErr("pipe");
-    Str r = std::to_string(a[0]), w = std::to_string(q[1]);
-    pid = fork();
-    if (pid < 0) sysErr("fork");
-    if (!pid) {
-      fcntl(a[0], F_SETFD, 0), fcntl(q[1], F_SETFD, 0);
-      prctl(PR_SET_PDEATHSIG, SIGTERM);
-      signal(SIGPIPE, SIG_DFL);
-      showHostStore();
-      execl(path.c_str(), path.c_str(), r.c_str(), w.c_str(), nullptr);
-      logMsg("error: cannot run '" + path + "': " + strerror(errno));
-      _exit(127);
-    }
-    close(q[1]), close(a[0]);
-    in = q[0], out = a[1];
-  }
-  void send(const Json &j) {
-    Str s = j.dump() + "\n";
-    for (size_t o = 0; o < s.size();) {
-      ssize_t n = write(out, s.data() + o, s.size() - o);
-      if (n < 0 && errno == EINTR) continue;
-      if (n <= 0) return;   // it has ended: its status tells
-      o += (size_t)n;
-    }
-  }
-  std::optional<Json> next() {
-    for (;;) {
-      if (size_t e = buf.find('\n'); e != Str::npos) {
-        Json j = Json::parse(std::string_view(buf).substr(0, e));
-        buf.erase(0, e + 1);
-        return j;
-      }
-      char b[65536];
-      ssize_t n = read(in, b, sizeof b);
-      if (n < 0 && errno == EINTR) continue;
-      if (n <= 0) return {};
-      buf.append(b, (size_t)n);
-    }
-  }
-  int finish() {
-    if (pid < 0) return 1;
-    close(in), close(out);
-    int st = 0;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-    pid = -1;
-    return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
-  }
-  ~Helper() { finish(); }
-};
 
 int cmdProfile() {
   if (!A.profile.empty()) throw Error("'nfcxx nix profile' has one profile for each store: '--profile' is not supported (use '--store')");
@@ -1116,16 +1053,10 @@ int cmdProfile() {
   for (size_t i = 1; i < A.pos.size(); i++) names.push(Json(A.pos[i]));
   c["sub"] = Json(A.pos.empty() ? "" : A.pos[0]), c["names"] = names, c["all"] = Json(A.all), c["json"] = Json(A.json), c["dryRun"] = Json(A.dryRun);
   c["priority"] = A.priority ? Json(*A.priority) : Json(), c["to"] = A.generation ? Json(*A.generation) : Json(), c["olderThan"] = Json(A.olderThan);
-  c["store"] = Json(storeRoot), c["tool"] = Json(toolPath), c["tmp"] = Json(tmp.path);
-  Helper h("nfcxx-nix-profile");
-  h.send(c);
-  while (auto q = h.next()) {
-    const Str &op = q->str("op");
-    if (op == "build") h.send(profileBuild(*q));
-    else if (op == "install") h.send(profileInstall(*q));
-    else throw Error("unknown request '" + op + "' of nfcxx-nix-profile");
-  }
-  return h.finish();
+  c["tmp"] = Json(tmp.path);
+  helperOps["profileBuild"] = profileBuild, helperOps["profileInstall"] = profileInstall;
+  helperCall("profile", c);
+  return 0;
 }
 
 // --- the command line ---
@@ -1193,7 +1124,7 @@ void parseArgs(Strs in) {
     else if (a == "--update-input") A.lock.updates.insert(inputPath(val(a)));
     else if (a == "--override-input") {
       Strs p = inputPath(val(a));
-      A.lock.overrides[p] = parseRef(val(a), absPath("."), true);
+      A.lock.overrides[p] = val(a);
       A.lock.write = false;
     } else if (a == "--json") A.json = true;
     else if (a == "--raw") A.raw = true;
@@ -1253,6 +1184,7 @@ int dispatch() {
     if (A.file) conf.pure = false;   // as in Nix, --file reads the file system
   }
   makeBuiltins();
+  registerFetchOps();
   static const std::map<Str, int (*)()> cmds{{"build", cmdBuild}, {"develop", cmdDevelop}, {"run", cmdRun}, {"shell", cmdShell}, {"env", cmdShell}, {"eval", cmdEval}, {"fmt", cmdFmt},
                                              {"formatter", cmdFmt}, {"print-dev-env", cmdPrintDevEnv}, {"flake", cmdFlake}, {"derivation", cmdDerivation}, {"path-info", cmdPathInfo},
                                              {"log", cmdLog}, {"hash", cmdHash}, {"enter", cmdEnter}, {"profile", cmdProfile}};
@@ -1309,6 +1241,7 @@ int main(int argc, char **argv) {
         return nullptr;
       }, nullptr)) return logMsg("error: cannot start the evaluator"), 1;
   pthread_join(t, nullptr);
+  helperEnd();
   fflush(stdout);
   _exit(rc);
 }
