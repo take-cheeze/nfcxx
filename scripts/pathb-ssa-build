@@ -265,6 +265,16 @@ def qbe_binary
   $qbe_path || ENV.fetch("NFCXX_QBE") { File.expand_path("../build/qbe/qbe", __dir__) }
 end
 
+# NFCXX_PATHB_CODEGEN=x64: x86-64 Linux code comes from tools/x64cg (docs/notes/pathb-x64cg.md), which gives QBE what it does not
+# compile. Other targets are QBE's, and so is a compile that stores its functions' assembly (NFCXX_ASM_CACHE), which knows QBE's labels.
+def x64cg_binary
+  return nil unless ENV["NFCXX_PATHB_CODEGEN"] == "x64" && ENV["NFCXX_ASM_CACHE"].to_s.empty? && qbe_target == "amd64_sysv"
+
+  exe = File.expand_path("../build/x64cg/x64cg", __dir__)
+  error_exit("NFCXX_PATHB_CODEGEN=x64: no #{exe} (scripts/x64cg.rb builds it)") unless File.executable?(exe)
+  exe
+end
+
 # The helpers the emitter names in "# pathb-asm NAME" comments, appended to the assembly once each (the same text as
 # scripts/pathb-qbe-emit.rb's ASM_HELPERS, as weak functions). QBE has no fence, and a barrier is an empty call.
 ASM_HELPERS = {
@@ -897,7 +907,12 @@ def assemble(il)
   File.write(ENV["PATHB_SSA_KEEP_QBE"], il) unless ENV["PATHB_SSA_KEEP_QBE"].to_s.empty?   # debugging: the QBE input
   qbe_args = (ENV.key?("PATHB_QBE_TARGET") || $target_win) && !$target32 ? ["-t", qbe_target] : []
   qbe_args += $qbe_flags
-  asm, err, st = Open3.capture3(qbe_binary, *qbe_args, "-", stdin_data: il)
+  codegen = qbe_binary
+  if (own = x64cg_binary)
+    qbe_args.unshift("--qbe=#{codegen}")
+    codegen = own
+  end
+  asm, err, st = Open3.capture3(codegen, *qbe_args, "-", stdin_data: il)
   return [nil, err] unless st.success?
 
   [$function_sections ? with_table_sections(asm) : asm, nil]

@@ -1,0 +1,198 @@
+// x64cg: takes the place of the qbe command for x86-64 Linux (docs/notes/pathb-x64cg.md). It reads the same IL and writes the same kind of
+// assembly text. The functions that it does not compile, and the data, go to QBE, whose text comes first.
+//
+//   x64cg --qbe=PATH [QBE's options] [-o FILE] {FILE, -}
+//
+// With another target than amd64_sysv, or an option that changes code in ways it does not know, QBE gets everything.
+//   NFCXX_X64CG=strict       a function that fails (which is not one that is refused) is an error, not QBE's
+//   NFCXX_X64CG=stats        a line for each refused function on the standard error output, and the counts
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+
+#include "ir.h"
+
+using namespace x64cg;
+
+namespace {
+
+bool readall(int fd, std::string &s) {
+  char buf[1 << 16];
+  for (;;) {
+    ssize_t n = read(fd, buf, sizeof buf);
+    if (n < 0) return false;
+    if (n == 0) return true;
+    s.append(buf, (size_t)n);
+  }
+}
+bool writeall(int fd, const std::string &s) {
+  for (size_t i = 0; i < s.size();) {
+    ssize_t n = write(fd, s.data() + i, s.size() - i);
+    if (n <= 0) return false;
+    i += (size_t)n;
+  }
+  return true;
+}
+
+// Runs QBE on IN; its status.
+int qbe(const std::string &path, const std::vector<std::string> &args, const std::string &in, std::string &out) {
+  int p[2], q[2];
+  if (pipe(p) || pipe(q)) return 127;
+  pid_t pid = fork();
+  if (pid < 0) return 127;
+  if (pid == 0) {
+    dup2(p[0], 0);
+    dup2(q[1], 1);
+    for (int fd : {p[0], p[1], q[0], q[1]}) close(fd);
+    std::vector<char *> av{const_cast<char *>(path.c_str())};
+    for (const std::string &a : args) av.push_back(const_cast<char *>(a.c_str()));
+    av.push_back(const_cast<char *>("-"));
+    av.push_back(nullptr);
+    execv(path.c_str(), av.data());
+    fprintf(stderr, "x64cg: cannot run %s\n", path.c_str());
+    _exit(127);
+  }
+  close(p[0]);
+  close(q[1]);
+  fcntl(p[1], F_SETFL, O_NONBLOCK);
+  size_t at = 0;
+  char buf[1 << 16];
+  for (bool open = true; open;) {
+    pollfd fds[2] = {{q[0], POLLIN, 0}, {p[1], POLLOUT, 0}};
+    if (poll(fds, p[1] >= 0 ? 2 : 1, -1) < 0) break;
+    if (p[1] >= 0 && fds[1].revents) {
+      ssize_t n = write(p[1], in.data() + at, in.size() - at);
+      if (n > 0) at += (size_t)n;
+      if (n < 0 || at == in.size()) close(p[1]), p[1] = -1;
+    }
+    if (fds[0].revents) {
+      ssize_t n = read(q[0], buf, sizeof buf);
+      if (n <= 0) open = false;
+      else out.append(buf, (size_t)n);
+    }
+  }
+  if (p[1] >= 0) close(p[1]);
+  close(q[0]);
+  int st;
+  if (waitpid(pid, &st, 0) < 0) return 127;
+  return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+}
+
+bool blank(std::string_view s) {   // nothing but types and comments
+  size_t i = 0;
+  while (i < s.size()) {
+    size_t e = s.find('\n', i);
+    if (e == s.npos) e = s.size();
+    std::string_view l = s.substr(i, e - i);
+    size_t c = l.find_first_not_of(" \t");
+    if (c != l.npos && l[c] != '#') {
+      if (l.substr(0, 5) != "type " || l.back() != '}') return false;
+    }
+    i = e + 1;
+  }
+  return true;
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+  signal(SIGPIPE, SIG_IGN);
+  std::string path = "qbe", outfile = "-";
+  std::vector<std::string> args, files;
+  Module m;
+  bool whole = false;
+  for (int i = 1; i < argc; i++) {
+    std::string a = argv[i];
+    if (a.compare(0, 6, "--qbe=") == 0) path = a.substr(6);
+    else if (a == "-o" && i + 1 < argc) outfile = argv[++i];
+    else if (a.compare(0, 2, "-t") == 0 && (a.size() > 2 || i + 1 < argc)) {
+      std::string t = a.size() > 2 ? a.substr(2) : argv[++i];
+      if (t == "?") return puts("amd64_sysv"), 0;
+      if (t != "amd64_sysv") whole = true;
+      args.push_back("-t");
+      args.push_back(t);
+    } else if (a == "-U" || a == "-p" || a == "-V" || a == "-F" || a == "-Y" || a == "-R" || a == "-C") {
+      if (a == "-U") m.opt.unwind = false;
+      if (a == "-p") m.opt.pic = true;
+      args.push_back(a);
+    } else if (a == "-" || a[0] != '-')
+      files.push_back(a);
+    else {
+      whole = true;
+      args.push_back(a);
+      if (a == "-G" && i + 1 < argc) args.push_back(argv[++i]);
+    }
+  }
+  std::string env = getenv("NFCXX_X64CG") ? getenv("NFCXX_X64CG") : "";
+  bool strict = env.find("strict") != env.npos, stats = env.find("stats") != env.npos;
+  std::string only = getenv("NFCXX_X64CG_ONLY") ? getenv("NFCXX_X64CG_ONLY") : "";   // (for a search: from, to)
+  long from = 0, to = -1;
+  if (!only.empty()) sscanf(only.c_str(), "%ld,%ld", &from, &to);
+  std::string in;
+  if (files.empty()) files.push_back("-");
+  for (const std::string &f : files) {
+    int fd = f == "-" ? 0 : open(f.c_str(), O_RDONLY);
+    if (fd < 0 || !readall(fd, in)) return fprintf(stderr, "x64cg: cannot read '%s'\n", f.c_str()), 1;
+    if (fd) close(fd);
+  }
+  if (in.compare(0, 8, "dbgfile ") == 0 || in.find("\ndbgfile ") != in.npos) whole = true;
+
+  std::string rest, code;
+  long done = 0, refused = 0, nth = 0;
+  bool need = false;
+  if (!whole) {
+    Pool pool;
+    int labels = 0;
+    try {
+      for (const Piece &p : split(in)) {
+        if (!p.fn) {
+          parse_type(m, p.text);
+          rest.append(p.text);
+          need = need || !blank(p.text);
+          continue;
+        }
+        size_t mark = code.size();
+        try {
+          if (nth++; to >= 0 && (nth <= from || nth > to)) throw Refuse{"not asked for"};
+          Fn f = parse_function(m, p.text);
+          build_cfg(f);
+          make_ssa(f);
+          optimize(f);
+          MFn mf = select(m, f, pool);
+          allocate(mf);
+          emit(m, mf, code, labels);
+          done++;
+          continue;
+        } catch (const Refuse &r) {
+          if (stats) fprintf(stderr, "x64cg: %.*s: %s\n", (int)p.name.size(), p.name.data(), r.why.c_str());
+        } catch (const Error &e) {
+          if (strict || stats) fprintf(stderr, "x64cg: %.*s: error: %s\n", (int)p.name.size(), p.name.data(), e.why.c_str());
+          if (strict) return 1;
+        }
+        code.resize(mark);
+        refused++;
+        need = true;
+        rest.append(p.text);
+      }
+    } catch (const Error &e) {
+      if (strict) return fprintf(stderr, "x64cg: %s\n", e.why.c_str()), 1;
+      whole = true;
+    }
+    emit_pool(pool, code);
+  }
+  if (stats) fprintf(stderr, "x64cg: %ld compiled, %ld refused%s\n", done, refused, whole ? ", all to QBE" : "");
+  std::string out;
+  if (whole || need) {
+    if (int st = qbe(path, args, whole ? in : rest, out)) return st;
+  } else
+    out = ".section .note.GNU-stack,\"\",@progbits\n";
+  if (!whole) out += code;
+  int fd = outfile == "-" ? 1 : open(outfile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+  if (fd < 0 || !writeall(fd, out)) return fprintf(stderr, "x64cg: cannot write '%s'\n", outfile.c_str()), 1;
+  return 0;
+}

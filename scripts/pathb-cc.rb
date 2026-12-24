@@ -56,16 +56,22 @@ QBE_AS_SOURCES = %w[base.h qbe-as.h x86-encode.h x86-avx512.h arm64-encode.h ris
 # The path of tools/qbe-as's executable, built first when a source is newer, or nil when it cannot be had (no C++ compiler, a
 # tree that cannot be written). A failed build is not tried again until a source changes (build/qbe-as/qbe-as.failed). It is always
 # a build of the host's c++ for this machine: CXX may be a cross compiler, or nfcxx, which would come back here.
-def qbe_as_executable
-  exe = File.join(ROOT, "build", "qbe-as", "qbe-as")
-  srcs = QBE_AS_SOURCES.map { |f| File.join(ROOT, "tools", "qbe-as", f) }.select { |f| File.file?(f) }
+def qbe_as_executable = built_tool("qbe-as", QBE_AS_SOURCES)
+
+# The same for tools/NAME, which scripts/NAME.rb builds as build/NAME/NAME.
+def built_tool(name, sources)
+  exe = File.join(ROOT, "build", name, name)
+  srcs = sources.map { |f| File.join(ROOT, "tools", name, f) }.select { |f| File.file?(f) }
   fresh = ->(path) { File.file?(path) && srcs.none? { |f| File.mtime(f) > File.mtime(path) } }
   return exe if fresh.call(exe)
   return nil if srcs.empty? || fresh.call("#{exe}.failed")
 
-  build = [RUBY, File.join(ROOT, "scripts", "qbe-as.rb"), "--quiet"]
+  build = [RUBY, File.join(ROOT, "scripts", "#{name}.rb"), "--quiet"]
   system({ "CXX" => "c++" }, *build, err: File::NULL) && fresh.call(exe) ? exe : nil
 end
+
+# The parts of tools/x64cg, Path B's own x86-64 code generator (docs/notes/pathb-x64cg.md)
+X64CG_SOURCES = %w[ir.h main.cpp parse.cpp opt.cpp isel.cpp regalloc.cpp emit.cpp].freeze
 
 # Assembles x86-64, i386 (--m16 too), arm64 and riscv64 ELF with tools/qbe-as, whose objects are those of "cc -c", Windows x64 COFF, as MinGW's as,
 # and Mach-O for macOS 11 and later, as clang's (MACOSX_DEPLOYMENT_TARGET leaves it to "cc -c", which knows it).
@@ -360,6 +366,10 @@ end
 
 qbe = ENV["QBE"].to_s.empty? ? File.join(ROOT, "build", "qbe", "qbe") : ENV["QBE"]
 die("pathb-cc: no QBE at #{qbe}; run scripts/setup-qbe.sh") unless File.executable?(qbe)
+# NFCXX_PATHB_CODEGEN=x64: x86-64 Linux code from tools/x64cg, which scripts/pathb-ssa-build runs in QBE's place (qbe: the default)
+codegen = ENV["NFCXX_PATHB_CODEGEN"].to_s
+die("pathb-cc: NFCXX_PATHB_CODEGEN=#{codegen}: qbe or x64") unless ["", "qbe", "x64"].include?(codegen)
+die("pathb-cc: tools/x64cg cannot be built (scripts/x64cg.rb)") if codegen == "x64" && !built_tool("x64cg", X64CG_SOURCES)
 qbe_target_env = ENV["PATHB_QBE_TARGET"].to_s
 qbe_t = qbe_target_env.empty? ? [] : ["-t", qbe_target_env]
 qbe_target = qbe_target_env.empty? ? HostSys.qbe_target : qbe_target_env

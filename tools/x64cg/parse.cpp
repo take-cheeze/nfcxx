@@ -1,0 +1,720 @@
+// The IL's text: its split into functions and the rest, the aggregate types, and a function in SSA form.
+#include <cstdlib>
+
+#include "ir.h"
+
+namespace x64cg {
+
+static bool idc(unsigned char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '$' || c >= 0x80;
+}
+
+static uint32_t hashof(std::string_view s) {
+  uint32_t h = 2166136261u;
+  for (unsigned char c : s) h = (h ^ c) * 16777619u;
+  return h ^ (h >> 15);
+}
+
+void Module::grow() {
+  size_t n = hash_.empty() ? 1024 : hash_.size() * 2;
+  hash_.assign(n, -1);
+  for (size_t i = 0; i < syms.size(); i++) {
+    size_t k = hashof(syms[i]) & (n - 1);
+    while (hash_[k] >= 0) k = (k + 1) & (n - 1);
+    hash_[k] = (int32_t)i;
+  }
+}
+
+int32_t Module::sym(std::string_view s) {
+  if (hash_.size() < 2 * (syms.size() + 1)) grow();
+  size_t k = hashof(s) & (hash_.size() - 1);
+  while (hash_[k] >= 0) {
+    if (syms[hash_[k]] == s) return hash_[k];
+    k = (k + 1) & (hash_.size() - 1);
+  }
+  hash_[k] = (int32_t)syms.size();
+  syms.emplace_back(s);
+  return hash_[k];
+}
+
+int32_t Module::findtype(std::string_view s) const {
+  for (size_t i = types.size(); i-- > 0;)
+    if (types[i].name == s) return (int32_t)i;
+  throw Error{"unknown type :" + std::string(s)};
+}
+
+// The definitions are line by line: each starts at the first column, and a function ends at a line "}".
+std::vector<Piece> split(std::string_view t) {
+  std::vector<Piece> out;
+  size_t i = 0, start = 0;
+  while (i < t.size()) {
+    size_t e = t.find('\n', i);
+    if (e == t.npos) e = t.size();
+    std::string_view line = t.substr(i, e - i);
+    size_t f = t.npos;
+    // (a "function" at the start of the line or behind linkage words, which are on its line or on lines before it)
+    if (!line.empty() && (line[0] == 'f' || line[0] == 'e' || line[0] == 's')) {
+      if (line.substr(0, 9) == "function ") f = 0;
+      else if (line.substr(0, 7) == "export " || line.substr(0, 8) == "section ") {
+        f = line.find(" function ");
+        size_t q = line.find('$');
+        if (f != t.npos && q != t.npos && f > q) f = t.npos;
+      }
+    }
+    if (f == t.npos) {
+      i = e + 1;
+      continue;
+    }
+    size_t b = i;
+    // linkage on lines of its own ("export\n", "section ...\n") belongs to the function
+    while (b > start) {
+      size_t p = b >= 2 ? t.rfind('\n', b - 2) : t.npos;
+      p = p == t.npos ? 0 : p + 1;
+      std::string_view prev = t.substr(p, b - 1 - p);
+      if (p < start || !(prev == "export" || (prev.substr(0, 8) == "section " && prev.find('{') == prev.npos && prev.find(" data ") == prev.npos))) break;
+      b = p;
+    }
+    size_t z = t.find("\n}", e == t.size() ? e : e - 1);
+    if (z == t.npos) throw Error{"a function without an end"};
+    z = t.find('\n', z + 1);
+    z = z == t.npos ? t.size() : z + 1;
+    if (b > start) out.push_back({t.substr(start, b - start), false, {}});
+    size_t d = t.find('$', i);
+    size_t n = d + 1;
+    if (n < z && t[n] == '"') n = t.find('"', n + 1) + 1;
+    else while (n < z && idc(t[n])) n++;
+    out.push_back({t.substr(b, z - b), true, t.substr(d + 1, n - d - 1)});
+    start = i = z;
+  }
+  if (start < t.size()) out.push_back({t.substr(start), false, {}});
+  return out;
+}
+
+namespace {
+
+struct Lexer {
+  const char *p, *e;
+  explicit Lexer(std::string_view s) : p(s.data()), e(s.data() + s.size()) {}
+
+  void blanks() {
+    while (p < e && (*p == ' ' || *p == '\t')) p++;
+    if (p < e && *p == '#')
+      while (p < e && *p != '\n') p++;
+  }
+  void lines() {
+    for (;;) {
+      blanks();
+      if (p < e && *p == '\n') p++;
+      else return;
+    }
+  }
+  bool eat(char c) {
+    blanks();
+    if (p < e && *p == c) {
+      p++;
+      return true;
+    }
+    return false;
+  }
+  void need(char c) {
+    if (!eat(c)) fail(std::string("'") + c + "' expected");
+  }
+  [[noreturn]] void fail(std::string s) {
+    const char *z = p;
+    while (z < e && *z != '\n' && z - p < 60) z++;
+    throw Error{s + " at: " + std::string(p, z)};
+  }
+  char peek() {
+    blanks();
+    return p < e ? *p : '\0';
+  }
+  std::string_view word() {
+    blanks();
+    const char *b = p;
+    while (p < e && idc((unsigned char)*p)) p++;
+    if (b == p) fail("a word expected");
+    return {b, (size_t)(p - b)};
+  }
+  std::string_view name() {   // after a sigil: "quoted" with its quotes, or a word
+    if (p < e && *p == '"') return quoted();
+    return word();
+  }
+  std::string_view quoted() {
+    blanks();
+    const char *b = p;
+    if (p >= e || *p != '"') fail("a string expected");
+    for (p++; p < e && *p != '"'; p++)
+      if (*p == '\\') p++;
+    if (p >= e) fail("unterminated string");
+    p++;
+    return {b, (size_t)(p - b)};
+  }
+  int64_t number() {
+    blanks();
+    bool neg = p < e && *p == '-';
+    if (neg) p++;
+    if (p >= e || *p < '0' || *p > '9') fail("a number expected");
+    uint64_t v = 0;
+    while (p < e && *p >= '0' && *p <= '9') v = v * 10 + (uint64_t)(*p++ - '0');
+    return (int64_t)(neg ? 0 - v : v);
+  }
+};
+
+constexpr uint32_t key(const char *s, size_t n) {
+  uint32_t h = 2166136261u;
+  for (size_t i = 0; i < n; i++) h = (h ^ (unsigned char)s[i]) * 16777619u;
+  return h;
+}
+constexpr uint32_t operator""_k(const char *s, size_t n) { return key(s, n); }
+
+struct Names {   // the temporaries' or blocks' names of a function
+  std::vector<std::pair<std::string_view, int32_t>> h{256};
+  size_t n = 0;
+  int32_t *find(std::string_view s) {
+    if (n * 2 >= h.size()) {
+      std::vector<std::pair<std::string_view, int32_t>> o(h.size() * 4);
+      o.swap(h);
+      for (auto &x : o)
+        if (!x.first.empty()) *slot(x.first) = x;
+    }
+    auto *x = slot(s);
+    if (x->first.empty()) {
+      *x = {s, 0};
+      n++;
+    }
+    return &x->second;
+  }
+  std::pair<std::string_view, int32_t> *slot(std::string_view s) {
+    size_t k = hashof(s) & (h.size() - 1);
+    while (!h[k].first.empty() && h[k].first != s) k = (k + 1) & (h.size() - 1);
+    return &h[k];
+  }
+};
+
+struct Parser {
+  Module &m;
+  Lexer lx;
+  Fn f;
+  Names tmps, blks;
+  int cur = -1;
+  Parser(Module &mod, std::string_view s) : m(mod), lx(s) {}
+
+  Ref tmpref(std::string_view s) {
+    int32_t *x = tmps.find(s);
+    if (*x == 0) *x = f.newtmp(None);
+    return *x;
+  }
+  int32_t block() {
+    lx.need('@');
+    int32_t *x = blks.find(lx.word());
+    if (*x == 0) {
+      f.blk.emplace_back();
+      *x = (int32_t)f.blk.size();
+    }
+    return *x - 1;
+  }
+  Ref ref() {
+    char c = lx.peek();
+    if (c == '%') {
+      lx.p++;
+      return tmpref(lx.word());
+    }
+    Con k;
+    if (c == '-' || (c >= '0' && c <= '9')) {
+      k.v = lx.number();
+      return f.addcon(k);
+    }
+    if ((c == 's' || c == 'd') && lx.p + 1 < lx.e && lx.p[1] == '_') {
+      std::string t;
+      const char *q = lx.p + 2;
+      while (q < lx.e && *q != ' ' && *q != ',' && *q != '\n' && *q != ')' && *q != '\t') t += *q++;
+      lx.p = q;
+      if (c == 's') {
+        float x = strtof(t.c_str(), nullptr);
+        uint32_t u;
+        memcpy(&u, &x, 4);
+        k.v = u;
+      } else {
+        double x = strtod(t.c_str(), nullptr);
+        memcpy(&k.v, &x, 8);
+      }
+      return f.addcon(k);
+    }
+    while (c != '$') {
+      std::string_view w = lx.word();
+      if (w == "extern") k.ext = true;
+      else if (w == "thread") k.thread = true;
+      else lx.fail("an operand expected");
+      c = lx.peek();
+    }
+    lx.p++;
+    k.sym = m.sym(lx.name());
+    if (k.thread && m.opt.pic) k.ext = true;
+    return f.addcon(k);
+  }
+  // a class, or an aggregate type (*type)
+  uint8_t cls(int32_t *type) {
+    *type = -1;
+    if (lx.peek() == ':') {
+      lx.p++;
+      *type = m.findtype(lx.word());
+      return L;
+    }
+    std::string_view w = lx.word();
+    if (w == "w" || w == "sb" || w == "ub" || w == "sh" || w == "uh") return W;
+    if (w == "l") return L;
+    if (w == "s") return S;
+    if (w == "d") return D;
+    lx.fail("a class expected");
+  }
+  void define(Ref r, uint8_t c, int32_t b, int32_t i) {
+    Tmp &t = f.tmp[r];
+    if (t.cls != None) {
+      if (t.cls != c) throw Refuse{"a temporary of two classes"};
+      f.again.push_back(r);
+    }
+    t.cls = c;
+    t.blk = b;
+    t.ins = i;
+  }
+  void header() {
+    for (;;) {
+      lx.lines();
+      std::string_view w = lx.word();
+      if (w == "export") f.exported = true;
+      else if (w == "section") {
+        f.sec = lx.quoted();
+        if (lx.peek() == '"') f.secflags = lx.quoted();
+      } else if (w == "function") break;
+      else lx.fail("function expected");
+    }
+    if (lx.peek() != '$') f.ret = cls(&f.rettype);
+    lx.need('$');
+    f.name = lx.name();
+    lx.need('(');
+    while (!lx.eat(')')) {
+      if (lx.peek() == '.') {
+        f.variadic = true;
+        lx.p += 3;
+      } else {
+        Param q{L, -1, 0, false};
+        if (lx.peek() == 'e') {
+          lx.word();
+          q.env = true;
+        } else
+          q.cls = cls(&q.type);
+        lx.need('%');
+        q.r = tmpref(lx.word());
+        define(q.r, q.cls, 0, -1);
+        f.params.push_back(q);
+      }
+      lx.eat(',');
+    }
+    lx.lines();
+    lx.need('{');
+  }
+  // (an instruction in block cur)
+  Ins &add(uint8_t op, uint8_t c, Ref to) {
+    auto &v = f.blk[cur].ins;
+    v.emplace_back();
+    Ins &i = v.back();
+    i.op = op;
+    i.cls = c;
+    i.to = to;
+    if (to) define(to, c, cur, (int32_t)v.size() - 1);
+    return i;
+  }
+  void unary(uint8_t op, uint8_t c, Ref to, uint8_t acls) {
+    Ref a = ref();
+    Ins &i = add(op, c, to);
+    i.a = a;
+    i.acls = acls;
+  }
+  void binary(uint8_t op, uint8_t c, Ref to) {
+    Ref a = ref();
+    lx.need(',');
+    Ref b = ref();
+    Ins &i = add(op, c, to);
+    i.a = a;
+    i.b = b;
+    i.acls = c;
+  }
+  void load(uint8_t c, Ref to, uint8_t size, bool sign) {
+    Ref a = ref();
+    Ins &i = add(Load, c, to);
+    i.a = a;
+    i.size = size;
+    i.sign = sign;
+  }
+  void store(uint8_t size, uint8_t c) {
+    Ref a = ref();
+    lx.need(',');
+    Ref b = ref();
+    Ins &i = add(Store, c, 0);
+    i.a = a;
+    i.b = b;
+    i.size = size;
+  }
+  void ext(uint8_t c, Ref to, uint8_t size, bool sign) {
+    Ref a = ref();
+    Ins &i = add(Ext, c, to);
+    i.a = a;
+    i.size = size;
+    i.sign = sign;
+  }
+  void compare(std::string_view w, Ref to) {
+    // c eq|ne|sge|...|uo then the arguments' class
+    uint8_t ac;
+    switch (w.back()) {
+      case 'w': ac = W; break;
+      case 'l': ac = L; break;
+      case 's': ac = S; break;
+      case 'd': ac = D; break;
+      default: lx.fail("unknown instruction");
+    }
+    std::string_view k = w.substr(1, w.size() - 2);
+    uint8_t cc;
+    if (isfp(ac)) {
+      if (k == "eq") cc = CcFE;
+      else if (k == "ne") cc = CcFNE;
+      else if (k == "ge") cc = CcAE;
+      else if (k == "gt") cc = CcA;
+      else if (k == "le") cc = CcBE;   // (the selection exchanges the arguments: an unordered pair sets the carry)
+      else if (k == "lt") cc = CcB;
+      else if (k == "o") cc = CcNP;
+      else if (k == "uo") cc = CcP;
+      else lx.fail("unknown comparison");
+    } else {
+      if (k == "eq") cc = CcE;
+      else if (k == "ne") cc = CcNE;
+      else if (k == "sge") cc = CcGE;
+      else if (k == "sgt") cc = CcG;
+      else if (k == "sle") cc = CcLE;
+      else if (k == "slt") cc = CcL;
+      else if (k == "uge") cc = CcAE;
+      else if (k == "ugt") cc = CcA;
+      else if (k == "ule") cc = CcBE;
+      else if (k == "ult") cc = CcB;
+      else lx.fail("unknown comparison");
+    }
+    binary(Cmp, rescls, to);
+    f.blk[cur].ins.back().cc = cc;
+    f.blk[cur].ins.back().acls = ac;
+  }
+  uint8_t rescls = W;
+
+  void call(uint8_t c, int32_t type, Ref to) {
+    CallInfo ci;
+    ci.rettype = type;
+    Ref callee = ref();
+    lx.need('(');
+    while (!lx.eat(')')) {
+      if (lx.peek() == '.') {
+        lx.p += 3;
+        ci.variadic = true;
+      } else if (lx.peek() == 'e' && lx.e - lx.p > 4 && !strncmp(lx.p, "env ", 4)) {
+        lx.word();
+        ci.env = ref();
+      } else {
+        Arg a;
+        a.cls = cls(&a.type);
+        a.r = ref();
+        ci.args.push_back(a);
+      }
+      lx.eat(',');
+    }
+    f.leaf = false;
+    f.calls.push_back(std::move(ci));
+    Ins &i = add(Call, c, to);
+    i.a = callee;
+    i.aux = (int32_t)f.calls.size() - 1;
+  }
+
+  void instruction(std::string_view w, uint8_t c, int32_t type, Ref to) {
+    rescls = c;
+    switch (key(w.data(), w.size())) {
+      case "add"_k: return binary(Add, c, to);
+      case "sub"_k: return binary(Sub, c, to);
+      case "neg"_k: return unary(Neg, c, to, c);
+      case "div"_k: return binary(Div, c, to);
+      case "rem"_k: return binary(Rem, c, to);
+      case "udiv"_k: return binary(Udiv, c, to);
+      case "urem"_k: return binary(Urem, c, to);
+      case "mul"_k: return binary(Mul, c, to);
+      case "and"_k: return binary(And, c, to);
+      case "or"_k: return binary(Or, c, to);
+      case "xor"_k: return binary(Xor, c, to);
+      case "sar"_k: return binary(Sar, c, to);
+      case "shr"_k: return binary(Shr, c, to);
+      case "shl"_k: return binary(Shl, c, to);
+      case "xadd"_k: return binary(Xadd, c, to);
+      case "cmpxchg0"_k: return binary(Cmpxchg0, c, to);
+      case "cmpxchg1"_k: return binary(Cmpxchg1, c, to);
+      case "loadsb"_k: return load(c, to, 1, true);
+      case "loadub"_k: return load(c, to, 1, false);
+      case "loadsh"_k: return load(c, to, 2, true);
+      case "loaduh"_k: return load(c, to, 2, false);
+      case "loadsw"_k: case "loadw"_k: return load(c, to, 4, true);
+      case "loaduw"_k: return load(c, to, 4, false);
+      case "loadl"_k: case "loads"_k: case "loadd"_k: case "load"_k: return load(c, to, c == L || c == D ? 8 : 4, false);
+      case "extsb"_k: return ext(c, to, 1, true);
+      case "extub"_k: return ext(c, to, 1, false);
+      case "extsh"_k: return ext(c, to, 2, true);
+      case "extuh"_k: return ext(c, to, 2, false);
+      case "extsw"_k: return ext(c, to, 4, true);
+      case "extuw"_k: return ext(c, to, 4, false);
+      case "exts"_k: return unary(Exts, c, to, S);
+      case "truncd"_k: return unary(Truncd, c, to, D);
+      case "stosi"_k: return unary(Ftosi, c, to, S);
+      case "dtosi"_k: return unary(Ftosi, c, to, D);
+      case "stoui"_k: return unary(Ftoui, c, to, S);
+      case "dtoui"_k: return unary(Ftoui, c, to, D);
+      case "swtof"_k: return unary(Sitof, c, to, W);
+      case "sltof"_k: return unary(Sitof, c, to, L);
+      case "uwtof"_k: return unary(Uitof, c, to, W);
+      case "ultof"_k: return unary(Uitof, c, to, L);
+      case "cast"_k: return unary(Cast, c, to, c == W ? S : c == L ? D : c == S ? W : L);
+      case "copy"_k: return unary(Copy, c, to, c);
+      case "alloc1"_k: case "alloc2"_k: case "alloc4"_k: return alloc(to, 4);
+      case "alloc8"_k: return alloc(to, 8);
+      case "alloc16"_k: return alloc(to, 16);
+      case "call"_k: return call(c, type, to);
+      case "vaarg"_k: throw Refuse{"vaarg"};
+      case "ehptr"_k: case "ehsel"_k: throw Refuse{"exception tables"};
+    }
+    if (w[0] == 'c' && w.size() >= 3) return compare(w, to);
+    throw Refuse{"instruction " + std::string(w)};
+  }
+  void alloc(Ref to, uint8_t align) {
+    unary(Alloc, L, to, L);
+    f.blk[cur].ins.back().size = align;
+  }
+
+  void line() {
+    char c = lx.peek();
+    if (c == '%') {
+      lx.p++;
+      Ref to = tmpref(lx.word());
+      lx.need('=');
+      int32_t type;
+      uint8_t k = cls(&type);
+      std::string_view w = lx.word();
+      if (w == "phi") {
+        Phi ph{to, k, {}, {}};
+        do {
+          ph.blk.push_back(block());
+          ph.arg.push_back(ref());
+        } while (lx.eat(','));
+        define(to, k, cur, -1);
+        f.blk[cur].phi.push_back(std::move(ph));
+      } else
+        instruction(w, k, type, to);
+      return;
+    }
+    std::string_view w = lx.word();
+    Blk *b = &f.blk[cur];
+    switch (key(w.data(), w.size())) {
+      case "storeb"_k: return store(1, W);
+      case "storeh"_k: return store(2, W);
+      case "storew"_k: return store(4, W);
+      case "storel"_k: return store(8, L);
+      case "stores"_k: return store(4, S);
+      case "stored"_k: return store(8, D);
+      case "call"_k: return call(W, -1, 0);
+      case "blit"_k: {
+        Ref a = ref();
+        lx.need(',');
+        Ref d = ref();
+        lx.need(',');
+        int64_t n = lx.number();
+        Ins &i = add(Blit, L, 0);
+        i.a = a;
+        i.b = d;
+        i.aux = (int32_t)n;
+        return;
+      }
+      case "ret"_k:
+        b->jt = Jret;
+        if (lx.peek() != '\n') {
+          Ref r = ref();
+          f.blk[cur].jarg = r;
+        }
+        return;
+      case "hlt"_k: b->jt = Jhlt; return;
+      case "jmp"_k: {
+        int32_t s = block();
+        f.blk[cur].jt = Jjmp;
+        f.blk[cur].s1 = s;
+        return;
+      }
+      case "jnz"_k: {
+        Ref r = ref();
+        lx.need(',');
+        int32_t s = block();
+        lx.need(',');
+        int32_t t = block();
+        Blk &q = f.blk[cur];
+        q.jt = Jnz;
+        q.jarg = r;
+        q.s1 = s;
+        q.s2 = t;
+        return;
+      }
+      case "jtab"_k: {
+        Ref r = ref();
+        lx.need(',');
+        int32_t s = block();
+        std::vector<int32_t> t;
+        while (lx.eat(',')) t.push_back(block());
+        Blk &q = f.blk[cur];
+        q.jt = Jtab;
+        q.jarg = r;
+        q.s1 = s;
+        q.tab = std::move(t);
+        return;
+      }
+      case "dbgloc"_k: throw Refuse{"line numbers"};
+      case "vastart"_k: throw Refuse{"variadic"};
+    }
+    if (w.substr(0, 2) == "eh") throw Refuse{"exception tables"};
+    throw Refuse{"instruction " + std::string(w)};
+  }
+
+  void body() {
+    f.tmp.emplace_back();   // (no temporary has the number 0)
+    header();
+    if (f.variadic) throw Refuse{"variadic"};
+    std::vector<int32_t> seen;
+    for (;;) {
+      lx.lines();
+      if (lx.p >= lx.e) lx.fail("} expected");
+      if (*lx.p == '}') break;
+      if (*lx.p == '@') {
+        int32_t b = block();
+        if ((int32_t)seen.size() <= b) seen.resize(b + 1);
+        if (seen[b]) lx.fail("a block defined twice");
+        seen[b] = 1;
+        if (cur < 0 && b != 0) throw Refuse{"the entry block"};
+        if (cur >= 0 && f.blk[cur].jt == Jnone) {
+          f.blk[cur].jt = Jjmp;
+          f.blk[cur].s1 = b;
+        }
+        cur = b;
+      } else {
+        if (cur < 0 || f.blk[cur].jt != Jnone) lx.fail("a label expected");
+        line();
+      }
+      lx.blanks();
+      if (lx.p < lx.e && *lx.p != '\n') lx.fail("the end of the line expected");
+    }
+    seen.resize(f.blk.size());
+    for (size_t i = 0; i < f.blk.size(); i++)
+      if (!seen[i] || f.blk[i].jt == Jnone) throw Error{"a block without a definition or an end in " + f.name};
+  }
+};
+
+uint32_t up(uint32_t n, uint32_t a) { return (n + a - 1) & ~(a - 1); }
+
+void fields(Module &m, Lexer &lx, Type &t, uint32_t &size, uint32_t &align) {
+  uint32_t off = 0;
+  lx.lines();
+  while (!lx.eat('}')) {
+    uint32_t s, a;
+    int32_t sub = -1;
+    bool fp = false;
+    if (lx.peek() == ':') {
+      lx.p++;
+      sub = m.findtype(lx.word());
+      s = m.types[sub].size;
+      a = m.types[sub].align;
+      if (m.types[sub].dark) t.dark = true;
+    } else {
+      std::string_view w = lx.word();
+      s = w == "d" || w == "l" ? 8 : w == "s" || w == "w" ? 4 : w == "h" ? 2 : w == "b" ? 1 : 0;
+      if (!s) lx.fail("a field expected");
+      fp = w == "d" || w == "s";
+      a = s;
+    }
+    if (a > align) align = a;
+    off = up(off, a);
+    lx.lines();
+    int64_t n = lx.peek() >= '0' && lx.peek() <= '9' ? lx.number() : 1;
+    for (int64_t i = 0; i < n; i++, off += s) {
+      if (off >= 16) continue;   // (the classes matter to 16 bytes)
+      if (sub >= 0)
+        for (auto &l : m.types[sub].leaves) t.leaves.push_back({off + l.off, l.size, l.fp});
+      else t.leaves.push_back({off, s, fp});
+    }
+    lx.lines();
+    lx.eat(',');
+    lx.lines();
+  }
+  if (off > size) size = off;
+}
+
+}  // namespace
+
+// The "type" definitions of a piece of text that is not a function (the rest of it is QBE's).
+void parse_type(Module &m, std::string_view text) {
+  size_t i = 0;
+  while (i < text.size()) {
+    size_t e = text.find('\n', i);
+    if (e == text.npos) e = text.size();
+    if (text.substr(i, 5) != "type ") {
+      i = e + 1;
+      continue;
+    }
+    Lexer lx(text.substr(i + 5));
+    Type t;
+    lx.need(':');
+    t.name = lx.word();
+    lx.lines();
+    lx.need('=');
+    lx.lines();
+    uint32_t size = 0, align = 1;
+    if (lx.peek() == 'a') {
+      lx.word();
+      align = (uint32_t)lx.number();
+      lx.lines();
+    }
+    lx.need('{');
+    lx.lines();
+    if (lx.peek() >= '0' && lx.peek() <= '9') {
+      t.dark = true;
+      size = (uint32_t)lx.number();
+      lx.lines();
+      lx.need('}');
+    } else if (lx.peek() == '{') {
+      while (lx.eat('{')) {
+        fields(m, lx, t, size, align);
+        lx.lines();
+      }
+      lx.need('}');
+    } else
+      fields(m, lx, t, size, align);
+    t.size = up(size, align);
+    t.align = align;
+    uint32_t sz = up(t.size, align < 8 ? 8 : align);
+    t.inmem = t.dark || sz > 16 || sz == 0;
+    if (!t.inmem) {
+      for (uint32_t k = 0; k * 8 < sz; k++) t.cls[k] = D;
+      for (auto &l : t.leaves) {
+        if (l.off % l.size) t.inmem = true;
+        if (!l.fp && l.off < 16) t.cls[l.off / 8] = L;
+      }
+    }
+    m.types.push_back(std::move(t));
+    i = (size_t)(lx.p - text.data());
+    e = text.find('\n', i);
+    if (e == text.npos) break;
+    i = e + 1;
+  }
+}
+
+Fn parse_function(Module &m, std::string_view text) {
+  Parser p(m, text);
+  p.body();
+  return std::move(p.f);
+}
+
+}  // namespace x64cg

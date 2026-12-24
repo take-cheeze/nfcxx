@@ -83,7 +83,7 @@
 +		break;
 @@ -528,0 +541 @@
 +	case Ovecaddq:
-@@ -1151,0 +1165,2 @@
+@@ -1169,0 +1183,2 @@
 +	fn->locs = fn->slot;	/* before spill.c adds its slots */
 +	fn->guard = fn->locs > 0 || fn->dynalloc;
 --- a/arm64/emit.c
