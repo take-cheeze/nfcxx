@@ -172,6 +172,9 @@ struct Prop {
   Value v;  // the value, or (P_ACCESSOR) an Accessor
 };
 
+// A private member's: no integrity level reaches it.
+inline bool is_private(const Prop& p) { return p.key->gk == G_SYM && static_cast<Symbol*>(p.key)->priv; }
+
 struct Object : GcObj {
   Class cls = C_OBJECT;
   bool extensible = true;
@@ -245,12 +248,12 @@ enum Op : std::uint8_t {
   X(GET_LOCAL) X(GET_CELL) X(SET_LOCAL) X(SET_CELL) X(INIT_LOCAL) X(INIT_CELL) X(INIT_SLOT) X(NEW_CELL) X(FRESH_CELL) X(NOP) \
   X(GET_UPVAL) X(SET_UPVAL) X(GET_GLOBAL) X(SET_GLOBAL) X(DEF_GLOBAL) X(DECL_GLOBAL) X(TYPEOF_GLOBAL)                       \
   X(GET_PROP) X(SET_PROP) X(GET_ELEM) X(SET_ELEM) X(GET_METHOD) X(GET_METHOD_ELEM) X(DELETE_PROP) X(DELETE_ELEM)            \
-  X(GET_SUPER) X(GET_SUPER_METHOD) X(GET_SUPER_ELEM) X(SET_SUPER) X(SET_SUPER_ELEM) X(PUSH_NEW_TARGET) \
+  X(GET_SUPER) X(GET_SUPER_METHOD) X(GET_SUPER_ELEM) X(SUPER_BASE) X(SET_SUPER) X(SET_SUPER_ELEM) X(PUSH_NEW_TARGET) \
   X(ADD) X(SUB) X(MUL) X(DIV) X(MOD) X(POW) X(BAND) X(BOR) X(BXOR) X(SHL) X(SHR) X(USHR)                                    \
   X(EQ) X(NE) X(SEQ) X(SNE) X(LT) X(LE) X(GT) X(GE) X(IN) X(INSTANCEOF)                                                      \
   X(NOT) X(NEG) X(PLUS) X(BNOT) X(TYPEOF) X(INC) X(DEC) X(TONUM) X(TOSTR) X(CONCAT)                                                    \
   X(JMP) X(JMP_F) X(JMP_T) X(JMP_F_KEEP) X(JMP_T_KEEP) X(JMP_NN_KEEP) X(OPT_JMP)                                             \
-  X(CALL) X(NEW) X(CALL_SPREAD) X(NEW_SPREAD) X(SUPER_CALL) X(SUPER_CALL_SPREAD) X(RETURN) X(RETURN_UNDEF) X(THROW)          \
+  X(CALL) X(NEW) X(CALL_SPREAD) X(NEW_SPREAD) X(SUPER_PARENT) X(SUPER_CALL) X(SUPER_CALL_SPREAD) X(RETURN) X(RETURN_UNDEF) X(THROW)          \
   X(NEW_OBJECT) X(NEW_ARRAY) X(ARRAY_PUSH) X(ARRAY_HOLE) X(ARRAY_SPREAD) X(TO_ARRAY) X(SLICE_FROM)                           \
   X(INIT_PROP) X(INIT_ELEM) X(DEFINE_MEMBER) X(OBJ_SPREAD) X(SET_PROTO) X(OBJ_REST) X(CHECK_OBJ)                             \
   X(CLOSURE) X(MAKE_CLASS) X(TRY_PUSH) X(TRY_POP) X(FOR_IN_INIT) X(FOR_IN_NEXT) X(FOR_OF_INIT) X(FOR_OF_NEXT) X(THROW_CONST) \
@@ -312,6 +315,7 @@ struct FuncProto : GcObj {
   int length = 0;             // the function's `length`
   int nlocals = 0;
   int max_stack = 0;
+  int need = 0;  // the stack slots a call must find free after its arguments' start
   std::vector<int> mapped_params;  // MAPPED_ARGS: the parameters the arguments object shares
   bool builtin = false;   // the prelude's
   bool unmapped = false;  // its parameter list is not simple: `arguments` is as in strict code
@@ -359,6 +363,7 @@ struct ModuleCode {
 struct Function : Object {
   std::uint8_t fkind = F_NORMAL;
   bool ctor = true;           // F_NATIVE: `new` may call it
+  std::uint16_t realm = 0;    // REALM
   bool materialized = false;  // `length`, `name` and `prototype` are made at the first property operation on the function
   FuncProto* code = nullptr;
   std::vector<Cell*> upvals;
@@ -374,7 +379,8 @@ struct Function : Object {
 };
 
 // What the caller does with a frame's result.
-enum RetKind : std::uint8_t { R_NORMAL, R_SUPER, R_DISCARD, R_FOROF };
+// R_REALMS: R_NORMAL where there is more than one realm, for the return to go the way that enters the caller's.
+enum RetKind : std::uint8_t { R_NORMAL, R_SUPER, R_DISCARD, R_FOROF, R_REALMS };
 
 // A compiled regular expression (nfcast_js_regex.cpp).
 // The most elements an array holds (dense: 1 GB of them): more is a RangeError, not a failed allocation.
@@ -433,6 +439,7 @@ struct RegexObj : Object {
   RegexProg* prog = nullptr;
   Str *source = nullptr, *flags = nullptr;
   bool subclass = false;  // made for a new.target other than RegExp: compile() refuses it
+  std::uint16_t realm = 0;  // as it refuses one of another realm
 };
 
 // What OP_GDECL does with a top-level name of a script (GlobalDeclarationInstantiation): first the checks of every name,
@@ -506,9 +513,79 @@ struct U16Hash {
   }
 };
 
-struct StateImpl {
+// REALM: a global object with its own built-ins. StateImpl has those of the running code as its base; the others wait in
+// StateImpl::realms, and entering a function of another realm swaps them (enter_realm).
+struct Intrinsics {
+  bool has_temporal = false;  // see want_temporal
+  Object *global = nullptr, *object_proto = nullptr, *function_proto = nullptr, *array_proto = nullptr, *error_proto = nullptr,
+         *string_proto = nullptr, *number_proto = nullptr, *boolean_proto = nullptr, *symbol_proto = nullptr, *bigint_proto = nullptr,
+         *map_proto = nullptr, *set_proto = nullptr, *iter_proto = nullptr,  // the array iterators'
+         *map_iter_proto = nullptr, *set_iter_proto = nullptr, *string_iter_proto = nullptr;
+  std::vector<std::pair<std::string, Object*>> error_protos;  // "TypeError" -> TypeError.prototype
+  // THROWER: %ThrowTypeError%, and the accessor made of it that every strict arguments object has as `callee`.
+  Function* thrower = nullptr;
+  Accessor* thrower_acc = nullptr;
+  // SCRIPT_LEX: the scripts' top-level let, const and class: names all scripts see that are not the global object's
+  // properties. A value still uninit is in its dead zone; a const has no P_WRITABLE. Entries are never removed.
+  Object* lexicals = nullptr;
+  Object* array_fn = nullptr;  // the Array constructor
+  bool object_proto_indexed = false;  // Object.prototype or Array.prototype got an index property: holes may inherit
+  Value string_values;
+  Value array_values;  // Array.prototype.values, an arguments object's Symbol.iterator
+  std::uint32_t objproto_gen = 1, objproto_seen = 0;
+  bool objproto_indexed = false;
+  // what generator, async and async generator functions inherit from (%GeneratorFunction.prototype% and the like)
+  Object *generator_function_proto = nullptr, *async_function_proto = nullptr, *async_generator_function_proto = nullptr;
+  Object *generator_proto = nullptr, *async_generator_proto = nullptr, *regexp_proto = nullptr;
+  Object* date_proto = nullptr;
+  Function* proxy_fn = nullptr;  // the Proxy constructor
+  Function* eval_fn = nullptr;  // the intrinsic eval: a call written eval(...) that reaches it is a direct eval
+  Object *arraybuffer_proto = nullptr, *sharedbuffer_proto = nullptr, *typed_proto = nullptr, *dataview_proto = nullptr;
+  std::vector<Object*> typed_protos, typed_ctors;
+  Object* generics = nullptr;  // the prelude's array methods for receivers that are not arrays
+  struct RxWatch {
+    Str* key;
+    GcObj* fn;
+    std::uint32_t at;  // where the property is in RegExp.prototype's list
+  };
+  // RegExp.$1, lastMatch and the rest: the string and the captures of the last match, and RegExp.input as assigned.
+  Str *rx_last = nullptr, *rx_input = nullptr;
+  std::vector<int> rx_last_caps;
+  std::vector<RxWatch> rx_orig;  // see PRISTINE (nfcast_js_regex.cpp)
+  // Calls F with every Object* field (the vectors' too), in an order that is the same for every realm.
+  template <class F>
+  void each_object(F f) {
+    Object** fields[] = {&global, &object_proto, &function_proto, &array_proto, &error_proto, &string_proto, &number_proto, &boolean_proto,
+                         &symbol_proto, &bigint_proto, &map_proto, &set_proto, &iter_proto, &map_iter_proto, &set_iter_proto, &string_iter_proto,
+                         &lexicals, &array_fn, &generator_function_proto, &async_function_proto, &async_generator_function_proto,
+                         &generator_proto, &async_generator_proto, &regexp_proto, &date_proto, &arraybuffer_proto, &sharedbuffer_proto,
+                         &typed_proto, &dataview_proto, &generics};
+    for (Object** p : fields) f(*p);
+    for (auto& e : error_protos) f(e.second);
+    for (Object*& p : typed_protos) f(p);
+    for (Object*& p : typed_ctors) f(p);
+  }
+};
+
+struct StateImpl : Intrinsics {
   State& S;
   explicit StateImpl(State& s) : S(s) {}
+  std::vector<std::unique_ptr<Intrinsics>> realms;  // empty while there is one realm; the running realm's place is stale
+  int realm = 0;                                    // which one runs
+  void enter_realm(int to);
+  int new_realm();  // makes one and returns its number; the running one stays
+  bool foreign_array(Value v);  // V is the Array of another realm
+  int realm_of(Object* fn);  // GetFunctionRealm; -1: a revoked proxy
+  Intrinsics& intrinsics(int r) { return r == realm ? *this : *realms[r]; }
+  Object* counterpart(Object* o, int r);  // the built-in object of realm R that O is in the running one
+  struct KeepRealm {  // back to the realm that runs now when the scope is left
+    StateImpl& I;
+    int was;
+    explicit KeepRealm(StateImpl& i) : I(i), was(i.realm) {}
+    ~KeepRealm() {
+      if (I.realm != was) I.enter_realm(was);
+    }
+  };
 
   // ---- heap ----
   GcObj* heap = nullptr;
@@ -558,56 +635,41 @@ struct StateImpl {
   Frame* frames = nullptr;
   Frame* fp = nullptr;  // the running frame; frames (the sentinel) when none
   Frame* frames_end = nullptr;
+  Frame* deepest = nullptr;  // the last frame a call may be made from (max_depth when the run was entered)
   std::vector<Handler> handlers;
   int run_depth = 0;
   bool has_exc = false;
   Value exc;
   std::uint64_t rng = 0x2545f4914f6cdd1dull;  // Math.random
-  bool object_proto_indexed = false;  // Object.prototype or Array.prototype got an index property: holes may inherit
   bool strict_put = false;  // set by strict code for one put_prop: a write that cannot be made throws
 
   // ---- intrinsics ----
-  Object *global = nullptr, *object_proto = nullptr, *function_proto = nullptr, *array_proto = nullptr, *error_proto = nullptr,
-         *string_proto = nullptr, *number_proto = nullptr, *boolean_proto = nullptr, *symbol_proto = nullptr, *bigint_proto = nullptr,
-         *map_proto = nullptr, *set_proto = nullptr, *iter_proto = nullptr,  // the array iterators'
-         *map_iter_proto = nullptr, *set_iter_proto = nullptr, *string_iter_proto = nullptr;
-  std::vector<std::pair<std::string, Object*>> error_protos;  // "TypeError" -> TypeError.prototype
   Symbol *sym_iterator = nullptr, *sym_asyncIterator = nullptr, *sym_hasInstance = nullptr, *sym_toPrimitive = nullptr,
          *sym_toStringTag = nullptr, *sym_species = nullptr, *sym_isConcatSpreadable = nullptr, *sym_unscopables = nullptr;
   Symbol* sym_stack = nullptr;  // ERROR_STACK: the private name an error's trace is kept under
   Symbol* sym_rawjson = nullptr;  // marks what JSON.rawJSON made: the serializer writes its text as it is
-  // THROWER: %ThrowTypeError%, and the accessor made of it that every strict arguments object has as `callee`.
-  Function* thrower = nullptr;
-  Accessor* thrower_acc = nullptr;
-  // SCRIPT_LEX: the scripts' top-level let, const and class: names all scripts see that are not the global object's
-  // properties. A value still uninit is in its dead zone; a const has no P_WRITABLE. Entries are never removed.
-  Object* lexicals = nullptr;
-  Object* array_fn = nullptr;  // the Array constructor
   // Strings are iterated as they are unless String.prototype[Symbol.iterator] or its iterators' next was replaced.
   bool plain_string_iteration();
-  Value string_values;
-  Value array_values;  // Array.prototype.values, an arguments object's Symbol.iterator
   bool compiling_prelude = false;  // see DIRECT_CALL (nfcast_js_compile.cpp)
   // PLAIN_PROTOS: whether Array.prototype and Object.prototype have no indexed property, so that a store to an
   // array's hole or just past its end cannot meet a setter. objproto_gen counts the changes to Object.prototype's list.
-  std::uint32_t objproto_gen = 1, objproto_seen = 0;
-  bool objproto_indexed = false;
   bool plain_protos();
   bool global_decl(Str* name, int what);  // GlobalDecl
   Str *a_caller = nullptr, *a_arguments = nullptr;
-  // what generator, async and async generator functions inherit from (%GeneratorFunction.prototype% and the like)
-  Object *generator_function_proto = nullptr, *async_function_proto = nullptr, *async_generator_function_proto = nullptr;
   std::vector<std::pair<Str*, Symbol*>> sym_registry;  // Symbol.for
-  Object *generator_proto = nullptr, *async_generator_proto = nullptr, *regexp_proto = nullptr;
   Symbol* sym_match = nullptr;
-  Object* date_proto = nullptr;
-  Function* proxy_fn = nullptr;  // the Proxy constructor
-  Function* eval_fn = nullptr;  // the intrinsic eval: a call written eval(...) that reaches it is a direct eval
-  Object *arraybuffer_proto = nullptr, *sharedbuffer_proto = nullptr, *typed_proto = nullptr, *dataview_proto = nullptr;
-  std::vector<Object*> typed_protos;
+  std::vector<Symbol*> prelude_privs;  // the private names of the prelude's classes, every realm's: one knows the others' promises
+  std::size_t next_priv = 0;           // while a prelude runs: which is next
+  std::size_t main_privs = 0;          // how many are the main prelude's: Temporal's follow
+  std::vector<Symbol*> sym_other;  // the well-known ones without a name here, in init_lib_more's order
   std::vector<Value> jobs;  // the promise job queue
   std::size_t job_head = 0;
-  Object* generics = nullptr;  // the prelude's array methods for receivers that are not arrays
+  // Atomics.waitAsync's: settled by a notify, or once DEADLINE has passed (run_jobs looks).
+  struct Waiter {
+    Value buffer, resolve;
+    double at, deadline;
+  };
+  std::vector<Waiter> waiters;
   Str *a_length, *a_prototype, *a_constructor, *a_name, *a_message, *a_stack, *a_toString, *a_valueOf, *a_next, *a_done,
       *a_value, *a_get, *a_set, *a_enumerable, *a_configurable, *a_writable, *a_empty, *a_undefined, *a_null, *a_true,
       *a_false, *a_object, *a_function, *a_number, *a_string, *a_boolean, *a_symbol, *a_callee, *a_toJSON, *a_proto,
@@ -662,15 +724,6 @@ struct StateImpl {
   std::unordered_map<std::u16string, RegexProg*> regex_cache;
   RegexProg* regex_cached(const std::u16string& pattern, const std::u16string& flags, std::string& err);
   void regex_cache_clear();
-  struct RxWatch {
-    Str* key;
-    GcObj* fn;
-    std::uint32_t at;  // where the property is in RegExp.prototype's list
-  };
-  // RegExp.$1, lastMatch and the rest: the string and the captures of the last match, and RegExp.input as assigned.
-  Str *rx_last = nullptr, *rx_input = nullptr;
-  std::vector<int> rx_last_caps;
-  std::vector<RxWatch> rx_orig;  // see PRISTINE (nfcast_js_regex.cpp)
   Function* new_function(std::uint8_t kind);
   Function* new_native(const char* name, NativeFn fn, int length, void* data = nullptr);
   Function* new_closure(FuncProto* p);
@@ -796,6 +849,12 @@ struct StateImpl {
   // One step of a built-in iterator: DONE, or OUT.
   bool iter_step(IterObj* it, Value& out, bool& done);
   // An iterator record for what V iterates as (destructuring): built-in ones are walked without calls.
+  // Whether A's elements are its indices below `length`: an arguments object's `length` may be set to anything.
+  bool elems_exact(Array* a) {
+    if (a->cls != C_ARGUMENTS) return true;
+    Prop* p = find_own(a, a_length);
+    return p && p->v.t == T_NUM && p->v.n == static_cast<double>(a->elems.size());
+  }
   bool iter_open(Value v, IterObj*& out);
   // One step of a record, calling the program's next() for IT_USER (false when it threw).
   bool iter_next(IterObj* it, Value& out, bool& done);
@@ -821,6 +880,9 @@ struct StateImpl {
   // ---- nfcast_js_compile.cpp ----
   // The script's code, or null with the SyntaxError pending.
   FuncProto* compile(std::string_view src, std::string_view filename, bool is_eval = false);
+  // Makes the global Temporal if SRC, about to be compiled, mentions it (Date.prototype.toTemporalInstant too).
+  void want_temporal(std::string_view src);
+  void make_temporal();
   std::vector<Module*> modules;  // every module loaded (nfcast_js_module.cpp), kept for the State's life
   void mark_modules();
   void free_modules();
@@ -845,6 +907,7 @@ struct StateImpl {
   bool agen_drain(GenObj* g);
   bool await_then(Value v, GenObj* co, NativeFn continuation);
   void run_jobs();
+  bool settle_waiter(std::size_t i, const char* how);
   RegexObj* new_regex(Object* proto);
   // A regular expression literal's value (false with the SyntaxError pending).
   bool regex_literal(Str* pattern, Str* flags, RegexProg*& known, Value& out);
@@ -870,10 +933,21 @@ void init_lib_more(StateImpl& I);
 // Defines K on O from a property descriptor object. A change the object refuses throws a TypeError, or with REJECTED
 // given sets it and returns true.
 bool define_from_desc(StateImpl& I, Object* o, const Key& k, Value desc, bool* rejected);
+bool own_descriptor(StateImpl& I, Object* o, const Key& k, Value& out);
 // nfcast_js_date.cpp: Date.
 void init_lib_date(StateImpl& I);
 void init_lib_proxy(StateImpl& I);
 void init_lib_bigint(StateImpl& I);
+void init_lib_temporal(StateImpl& I);
+void init_lib_calendar(StateImpl& I);
+// Time zones (nfcast_js_tz.cpp). Times are in seconds since the epoch, offsets in seconds east of UTC.
+std::string tz_name(const std::string& name);  // as the database spells it; empty: there is no such zone
+std::string tz_primary(const std::string& name);  // what NAME (a tz_name) is another name of, else NAME
+std::string tz_local();
+std::int64_t tz_local_offset(std::int64_t t);
+std::string tz_local_label(std::int64_t t);  // what to call the local time at T, empty if there is nothing
+std::int64_t tz_offset(const std::string& name, std::int64_t t);
+bool tz_transition(const std::string& name, std::int64_t t, bool next, std::int64_t& out);  // the nearest change of offset after or before T
 void init_lib_module(StateImpl& I);
 // nfcast_js_unicode.cpp: the data of \p{...}, present when built with naraku's tables.
 bool unicode_tables();

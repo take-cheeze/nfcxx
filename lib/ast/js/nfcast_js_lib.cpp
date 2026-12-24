@@ -21,6 +21,7 @@ Object* proto_for(StateImpl& I, const CallArgs& a, Object* dflt) {
     if (pv.t != T_OBJ && !I.get(a.new_target, I.a_prototype, pv)) return nullptr;
     if (pv.t == T_OBJ) return as_obj(pv);
     if (as_obj(a.new_target)->is_proxy && !I.proxy_live(as_obj(a.new_target))) return nullptr;
+    if (!I.realms.empty()) return I.counterpart(dflt, I.realm_of(as_obj(a.new_target)));
   }
   return dflt;
 }
@@ -256,11 +257,19 @@ static bool define_all(StateImpl& I, Object* o, Value props) {
     props = ov(boxed);
   }
   std::vector<Value> keys;
-  if (!I.own_keys(as_obj(props), keys, true, true, true)) return false;
+  bool proxy = as_obj(props)->is_proxy;  // asked about each property when its turn comes
+  if (!I.own_keys(as_obj(props), keys, !proxy, true, true)) return false;
   for (Value kv : keys) {
     Key k;
     Value d;
-    if (!I.to_key(kv, k) || I.get_prop(props, k, d) < 0 || !define_from_desc(I, o, k, d, nullptr)) return false;
+    if (!I.to_key(kv, k)) return false;
+    if (proxy) {
+      std::uint8_t fl = 0;
+      int have = I.get_own(as_obj(props), k, d, &fl);
+      if (have < 0) return false;
+      if (!have || !(fl & P_ENUM)) continue;
+    }
+    if (I.get_prop(props, k, d) < 0 || !define_from_desc(I, o, k, d, nullptr)) return false;
   }
   return true;
 }
@@ -332,17 +341,14 @@ FN(object_getOwnPropertyNames) {
   return NRes::ret(ov(r));
 }
 
-FN(object_getOwnPropertyDescriptor) {
-  StateImpl& I = *S.I;
-  Object* o;
-  Key k;
-  TRY(I.to_object(a[0], o));
-  TRY(I.to_key(a[1], k));
+// The descriptor object of O's own K, or undefined.
+bool own_descriptor(StateImpl& I, Object* o, const Key& k, Value& out) {
   Value v;
   std::uint8_t fl = 0;
   int r = I.get_own(o, k, v, &fl);
-  if (r < 0) return NRes::err();
-  if (!r) return NRes::ret();
+  if (r < 0) return false;
+  out = Value();
+  if (!r) return true;
   Object* d = I.new_object();
   if (r == 2) {
     I.add_prop(d, I.a_get, static_cast<Accessor*>(v.p)->get, P_ALL);
@@ -353,7 +359,17 @@ FN(object_getOwnPropertyDescriptor) {
   }
   I.add_prop(d, I.a_enumerable, Value::boolean(fl & P_ENUM), P_ALL);
   I.add_prop(d, I.a_configurable, Value::boolean(fl & P_CONFIG), P_ALL);
-  return NRes::ret(ov(d));
+  out = ov(d);
+  return true;
+}
+FN(object_getOwnPropertyDescriptor) {
+  Object* o;
+  Key k;
+  Value r;
+  TRY(S.I->to_object(a[0], o));
+  TRY(S.I->to_key(a[1], k));
+  TRY(own_descriptor(*S.I, o, k, r));
+  return NRes::ret(r);
 }
 
 // Object.freeze (data 3), seal (2), preventExtensions (1): array elements stay writable (they have no attributes).
@@ -368,6 +384,7 @@ FN(object_freeze) {
     return NRes::ret(a[0]);
   }
   if (o->cls == C_FUNCTION && !static_cast<Function*>(o)->materialized) I.materialize(static_cast<Function*>(o));
+  if (level >= 2 && ta_fixed_length(o) && o->cls == C_TYPEDARRAY && ta_length(o) > 0) o->extensible = false;  // what comes before the failure below stays
   if (level == 3 && o->cls == C_TYPEDARRAY && !ta_can_freeze(o)) return S.error("TypeError", "Cannot freeze array buffer views with elements");
   if (!ta_fixed_length(o)) return S.error("TypeError", "Cannot make a typed array of a resizable buffer non-extensible");
   if (level == 2 && o->cls == C_TYPEDARRAY && ta_length(o) > 0) return S.error("TypeError", "Cannot seal array buffer views with elements");
@@ -378,6 +395,7 @@ FN(object_freeze) {
   }
   if (level >= 2)
     for (Prop& p : o->props) {
+      if (is_private(p)) continue;
       p.flags &= ~P_CONFIG;
       if (level == 3 && !(p.flags & P_ACCESSOR)) p.flags &= ~P_WRITABLE;
     }
@@ -403,7 +421,9 @@ FN(object_isFrozen) {
     if (any && !(level == 3 ? arr->frozen : arr->sealed)) r = false;
     if (level == 3 && o->cls == C_ARRAY && !arr->frozen) r = false;
   }
+  if (o->cls == C_TYPEDARRAY && ta_length(o) > 0) r = false;
   for (Prop& p : o->props) {
+    if (is_private(p)) continue;
     if (p.flags & P_CONFIG) r = false;
     if (level == 3 && !(p.flags & P_ACCESSOR) && (p.flags & P_WRITABLE)) r = false;
   }
@@ -762,14 +782,21 @@ static bool plain_species(StateImpl& I, Object* a) {
   return c && c->v.t == T_OBJ && c->v.p == I.array_fn;
 }
 
+// Whether converting an argument from the one at FIRST on may run code of the program, which may change the array: that is the
+// generic method's, whose steps are the specification's.
+static bool runs_code(const CallArgs& a, int first, int last) {
+  for (int i = first; i <= last; i++)
+    if (a[i].t == T_OBJ) return true;
+  return false;
+}
+
 FN(array_slice) {
   StateImpl& I = *S.I;
-  if (!plain_array(*S.I, a.this_val) || !plain_species(I, as_obj(a.this_val))) return generic(S, a, "slice");
+  if (!plain_array(*S.I, a.this_val) || runs_code(a, 0, 1) || !plain_species(I, as_obj(a.this_val))) return generic(S, a, "slice");
   Array* t = static_cast<Array*>(as_obj(a.this_val));
   double len = static_cast<double>(t->elems.size()), b, e;
   TRY(rel_arg(I, a[0], len, 0, b));
   TRY(rel_arg(I, a[1], len, len, e));
-  e = std::min(e, static_cast<double>(t->elems.size()));  // converting the arguments may have shortened it
   Array* r = I.new_array();
   if (b < e) r->elems.assign(t->elems.begin() + static_cast<std::size_t>(b), t->elems.begin() + static_cast<std::size_t>(e));
   return NRes::ret(ov(r));
@@ -777,7 +804,7 @@ FN(array_slice) {
 
 FN(array_splice) {
   StateImpl& I = *S.I;
-  if (!plain_array(*S.I, a.this_val) || !plain_species(I, as_obj(a.this_val))) return generic(S, a, "splice");
+  if (!plain_array(*S.I, a.this_val) || runs_code(a, 0, 1) || !plain_species(I, as_obj(a.this_val))) return generic(S, a, "splice");
   Array* t = static_cast<Array*>(as_obj(a.this_val));
   double len = static_cast<double>(t->elems.size()), b, n;
   TRY(rel_arg(I, a[0], len, 0, b));
@@ -808,11 +835,13 @@ FN(array_concat) {
   if (arr) {
     Value C;
     TRY(I.get(ov(self), I.a_constructor, C));
-    if (C.t == T_OBJ) {
+    if (I.foreign_array(C)) {
+      C = Value();
+    } else if (C.t == T_OBJ) {
       TRY(I.get(C, I.sym_species, C));
       if (C.t == T_NULL) C = Value();
     }
-    if (!C.is_undefined() && !(C.t == T_OBJ && C.p == as_obj(I.get_data(I.global, I.intern_ascii("Array"))))) {
+    if (!C.is_undefined() && !(C.t == T_OBJ && C.p == I.array_fn)) {
       std::vector<Value> args{C};
       args.insert(args.end(), a.argv, a.argv + a.argc);
       Value f = I.get_data(I.generics, I.intern_ascii("concat")), r;
@@ -908,7 +937,7 @@ FN(array_reverse) {
 FN(array_indexOf) {
   StateImpl& I = *S.I;
   int what = static_cast<int>(reinterpret_cast<std::intptr_t>(data));
-  if (!plain_array(*S.I, a.this_val)) return generic(S, a, what == 0 ? "indexOf" : what == 1 ? "lastIndexOf" : "includes");
+  if (!plain_array(*S.I, a.this_val) || runs_code(a, 1, 1)) return generic(S, a, what == 0 ? "indexOf" : what == 1 ? "lastIndexOf" : "includes");
   Array* t = static_cast<Array*>(as_obj(a.this_val));
   double len = static_cast<double>(t->elems.size()), from;
   if (len == 0) return NRes::ret(what == 2 ? Value::boolean(false) : Value::number(-1));
@@ -939,7 +968,7 @@ FN(array_indexOf) {
 
 FN(array_fill) {
   StateImpl& I = *S.I;
-  if (!plain_array(*S.I, a.this_val)) return generic(S, a, "fill");
+  if (!plain_array(*S.I, a.this_val) || runs_code(a, 1, 2)) return generic(S, a, "fill");
   Array* t = static_cast<Array*>(as_obj(a.this_val));
   double len = static_cast<double>(t->elems.size()), b, e;
   TRY(rel_arg(I, a[1], len, 0, b));
@@ -950,7 +979,7 @@ FN(array_fill) {
 
 FN(array_at) {
   StateImpl& I = *S.I;
-  if (!plain_array(*S.I, a.this_val)) return generic(S, a, "at");
+  if (!plain_array(*S.I, a.this_val) || runs_code(a, 0, 0)) return generic(S, a, "at");
   Array* t = static_cast<Array*>(as_obj(a.this_val));
   double i;
   TRY(I.to_integer(a[0], i));
@@ -1445,7 +1474,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   function arraySpecies(o) {
     if (!isArr(o)) return undefined;
     var C = o.constructor;
-    if (isObj(C)) { C = C[Symbol.species]; if (C === null) C = undefined; }
+    if (isObj(C)) { if (C !== ArrayCtor && G.foreignArray(C)) return undefined; C = C[Symbol.species]; if (C === null) C = undefined; }
     if (C === undefined || C === ArrayCtor) return undefined;
     if (typeof C !== 'function' || !G.isConstructor(C)) throw new TypeError('object.constructor[Symbol.species] is not a constructor');
     return C;
@@ -1482,8 +1511,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     var C = arraySpecies(o), i = 0, r;
     if (C === undefined) {
       r = new ArrayCtor(n);
-      if (G.protoIndexed()) for (; i < n; i++) { if (i in o) createData(r, i, f.call(t, o[i], i, o)); }
-      else for (; i < n; i++) if (i in o) r[i] = f.call(t, o[i], i, o);
+      for (; i < n; i++) if (i in o) r.initElem(i, f.call(t, o[i], i, o));
     } else {
       r = new C(n);
       for (; i < n; i++) if (i in o) createData(r, i, f.call(t, o[i], i, o));
@@ -1629,7 +1657,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     var method = items[Symbol.iterator], plain = typeof C !== 'function' || C === ArrayCtor || !G.isConstructor(C), A, k = 0, v;
     if (method !== undefined && method !== null) {
       callable(method);
-      if (plain && ((typeof items === 'string' && method === stringValues) || (isArr(items) && method === arrayValues))) {  // nothing to observe: walked natively
+      if (plain && ((typeof items === 'string' && method === stringValues) || (G.rawArray(items) && method === arrayValues))) {  // nothing to observe: walked natively
         if (!mapping) return [...items];
         A = [];
         if (typeof items === 'string') items = [...items];
@@ -1644,8 +1672,8 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
         var r = next.call(it);
         if (!isObj(r)) throw new TypeError('Iterator result ' + String(r) + ' is not an object');
         if (r.done) { A.length = k; return A; }
+        v = r.value;
         try {
-          v = r.value;
           if (mapping) v = mapfn.call(thisArg, v, k);
           if (plain) A[k] = v; else createData(A, k, v);
         } catch (e) {
@@ -2188,7 +2216,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   // The length of a typed array that is about to be written to.
   function taWrite(t) { var n = taLen(t); if (G.taInfo(t)[4]) throw new TypeError('The buffer of the typed array is immutable'); return n; }
   function taCreate(C, args) {
-    var r = new C(...args), n = taWrite(r);
+    var c = args.length, r = c === 1 ? new C(args[0]) : c === 3 ? new C(args[0], args[1], args[2]) : c === 2 ? new C(args[0], args[1]) : new C(), n = taWrite(r);
     if (args.length === 1 && typeof args[0] === 'number' && n < args[0]) throw new TypeError('The species constructor returned a too short typed array');
     return r;
   }
@@ -2305,7 +2333,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       var r = taSpecies(this, [count]);
       if (count > 0) {
         to = Math.min(to, taLen(this));
-        for (var i = from, k = 0; i < to; i++, k++) r[k] = this[i];
+        if (!G.taCopy(r, this, from, to)) for (var i = from, k = 0; i < to; i++, k++) r[k] = this[i];
       }
       return r;
     },
@@ -2341,7 +2369,9 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       var n = taLen(this), i = toInt(index);
       if (i < 0) i += n;
       value = G.taInfo(this)[3] ? G.toBigInt(value) : +value;
-      if (!(i >= 0 && i < taLen(this))) throw new RangeError('Invalid typed array index');
+      var now = 0;
+      try { now = taLen(this); } catch (e) {}  // detached by the conversion: no index is valid
+      if (!(i >= 0 && i < now)) throw new RangeError('Invalid typed array index');
       var r = new (G.taInfo(this)[1])(n);
       for (var k = 0; k < n; k++) r[k] = k === i ? value : this[k];
       return r;
@@ -2587,8 +2617,9 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
         if (m === undefined || m === null) it = o;
         else { it = m.call(o); if (!isObj(it)) throw new TypeError('Result of the Symbol.iterator method is not an object'); }
       }
+      var next = it.next;
       if (IP.isPrototypeOf(it)) return it;
-      return new Wrap(it, it.next);
+      return new Wrap(it, next);
     },
     concat(...items) {
       var parts = [];
@@ -2617,7 +2648,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     #it; #next;
     constructor(it, next) { super(); this.#it = it; this.#next = next; }
     next() { return this.#next.call(this.#it); }
-    return() { var it = this.#it, r = it.return; if (r === undefined) return { value: undefined, done: true }; return r.call(it); }
+    return() { var it = this.#it, r = it.return; if (r === undefined || r === null) return { value: undefined, done: true }; return r.call(it); }
   }
   delete Wrap.prototype.constructor;
   // An iterator helper: a generator over the underlying iterator, which a return() before the first next() closes.
@@ -3304,8 +3335,8 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   G.pxDefine = function (t, h, k, desc) {
     var trap = trapOf(h, 'defineProperty');
     if (trap === undefined) return Reflect.defineProperty(t, k, desc);
-    var given = toDesc(desc), shown = {};
-    for (var f in given) shown[f] = given[f];
+    var given = toDesc(desc), shown = {}, order = ['value', 'writable', 'get', 'set', 'enumerable', 'configurable'];
+    for (var i = 0; i < 6; i++) if (order[i] in given) shown[order[i]] = given[order[i]];
     if (!trap.call(h, t, k, shown)) return false;
     var d = Reflect.getOwnPropertyDescriptor(t, k), ext = Reflect.isExtensible(t), nonConfig = given.configurable === false;
     if (d === undefined) {
@@ -3635,6 +3666,37 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     return cap[0];
   };
 
+  G.srImport = function (spec, referrer, ok, bad) { G.dynImport(spec, referrer).then(ok, bad); };
+  class ShadowRealm {
+    #realm;
+    constructor() { this.#realm = G.srNew(); }
+    evaluate(sourceText) {
+      if (!isObj(this) || !(#realm in this)) throw new TypeError('ShadowRealm.prototype.evaluate called on something that is not a ShadowRealm');
+      if (typeof sourceText !== 'string') throw new TypeError('ShadowRealm.prototype.evaluate takes a string');
+      return G.srEval(this.#realm, sourceText);
+    }
+    importValue(specifier, exportName) {
+      if (!isObj(this) || !(#realm in this)) throw new TypeError('ShadowRealm.prototype.importValue called on something that is not a ShadowRealm');
+      specifier = `${specifier}`;
+      if (typeof exportName !== 'string') throw new TypeError('ShadowRealm.prototype.importValue takes the name of an export');
+      var cap = G.promiseCap();
+      G.srLoad(this.#realm, specifier, function (ns) {
+        var v;
+        try {
+          if (!Object.prototype.hasOwnProperty.call(ns, exportName)) throw 0;
+          v = G.srWrap(ns[exportName]);
+        } catch (e) {
+          cap[2](new TypeError(`The module '${specifier}' has no export '${exportName}' that can leave the ShadowRealm`));
+          return;
+        }
+        cap[1](v);
+      }, function () { cap[2](new TypeError(`The module '${specifier}' failed to load in the ShadowRealm`)); });
+      return cap[0];
+    }
+  }
+  Object.defineProperty(ShadowRealm.prototype, Symbol.toStringTag, { value: 'ShadowRealm', configurable: true });
+  def(globalThis, 'ShadowRealm', ShadowRealm);
+
   // Iterator.prototype is %IteratorPrototype%; its constructor and toStringTag are accessors (web compatibility).
   Object.defineProperty(Iterator, 'prototype', { writable: false });
   function weirdAccessor(key, value, what) {
@@ -3869,7 +3931,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   var unscopables = Object.create(null);
   ['at', 'copyWithin', 'entries', 'fill', 'find', 'findIndex', 'findLast', 'findLastIndex', 'flat', 'flatMap', 'includes', 'keys', 'toReversed', 'toSorted', 'toSpliced', 'values'].forEach(function (k) { unscopables[k] = true; });
   defProp(AP, Symbol.unscopables, { value: unscopables, writable: false, enumerable: false, configurable: true });
-  // ---- Atomics: one agent, so each operation is the plain one; wait cannot be woken ----
+  // ---- Atomics: one agent, so each operation is the plain one; wait cannot be woken, waitAsync by the program itself ----
   var Atomics = {}, atomicKinds = [Int8Array, Uint8Array, Int16Array, Uint16Array, Int32Array, Uint32Array, BigInt64Array, BigUint64Array];
   var sabLength = ownDesc(SharedArrayBuffer.prototype, 'byteLength').get;
   function atomicsShared(ta) { try { sabLength.call(taBuffer.call(ta)); return true; } catch (e) { return false; } }
@@ -3933,9 +3995,10 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   });
   def(Atomics, 'notify', function notify(typedArray, index, count) {
     atomicsKind(typedArray, true);
-    atomicsIndex(typedArray, index);
-    if (count !== undefined) { var c = +count; c = c !== c ? 0 : Math.trunc(c); }
-    return 0;  // nobody can be waiting
+    var i = atomicsIndex(typedArray, index), c;
+    if (count !== undefined) { c = +count; c = c !== c ? 0 : Math.trunc(c); }
+    else c = Infinity;
+    return atomicsShared(typedArray) ? G.wake(typedArray.buffer, typedArray.byteOffset + i * typedArray.BYTES_PER_ELEMENT, c > 0 ? c : 0) : 0;
   });
   def(Atomics, 'pause', function pause(N = undefined) {
     if (N !== undefined && !(typeof N === 'number' && Number.isInteger(N))) throw new TypeError('Atomics.pause takes an integral number');
@@ -3946,11 +4009,21 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     var i = atomicsIndex(typedArray, index), v = info[3] ? G.toBigInt(value) : (+value) | 0, t = +timeout;
     return typedArray[i] !== v ? 'not-equal' : 'timed-out';
   });
+  def(Atomics, 'waitAsync', function waitAsync(typedArray, index, value, timeout) {
+    var info = atomicsKind(typedArray, true);
+    if (!atomicsShared(typedArray)) throw new TypeError('Atomics.waitAsync needs a typed array over a SharedArrayBuffer');
+    var i = atomicsIndex(typedArray, index), v = info[3] ? G.toBigInt(value) : (+value) | 0, t = +timeout;
+    if (typedArray[i] !== v) return { async: false, value: 'not-equal' };
+    if (t <= 0) return { async: false, value: 'timed-out' };
+    return { async: true, value: new Promise(function (resolve) {
+      G.waiter(typedArray.buffer, resolve, typedArray.byteOffset + i * typedArray.BYTES_PER_ELEMENT, t !== t ? Infinity : t);
+    }) };
+  });
   defProp(Atomics, Symbol.toStringTag, { value: 'Atomics', writable: false, enumerable: false, configurable: true });
   def(globalThis, 'Atomics', Atomics);
   // ---- Uint8Array to and from base64 and hex ----
   var U8 = Uint8Array, b64Std = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/', b64Url = b64Std.slice(0, 62) + '-_', hexDigits = '0123456789abcdef';
-  function u8This(x, name) { var info = G.taInfo(x); if (!info[0] || info[1] !== U8) throw new TypeError('Uint8Array.prototype.' + name + ' called on incompatible receiver'); return x; }
+  function u8This(x, name) { var info = G.taInfo(x); if (!info[0] || info[6] !== 1) throw new TypeError('Uint8Array.prototype.' + name + ' called on incompatible receiver'); return x; }
   function b64Alphabet(options) {
     var a = options.alphabet;
     if (a === undefined) return 'base64';
@@ -4094,6 +4167,89 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   });
 }))JS";
 
+// ---- ShadowRealm: only primitives and wrapped functions cross between the realms ----
+
+// The last exception, thrown in another realm, as a TypeError of the running one.
+static bool shadow_failed(StateImpl& I) {
+  Result r = I.error_result();
+  return I.throw_type("In a ShadowRealm: %s%s%s", r.exc_type.c_str(), r.exc_type.empty() ? "" : ": ", r.message.c_str());
+}
+
+static bool shadow_wrap(StateImpl& I, Value v, Value& out);
+
+FN(shadow_call) {
+  StateImpl& I = *S.I;
+  Value target = static_cast<Function*>(data)->bound_args[0], thisv, r;
+  int to = I.realm_of(as_obj(target));
+  if (to < 0) return S.error("TypeError", "Cannot call a proxy that has been revoked");
+  std::vector<Value> args(a.argc);
+  bool ok = true;
+  {
+    StateImpl::KeepRealm keep(I);
+    I.enter_realm(to);
+    for (int i = 0; ok && i < a.argc; i++) ok = shadow_wrap(I, a.argv[i], args[i]);
+    ok = ok && shadow_wrap(I, a.this_val, thisv) && I.call(target, thisv, args.data(), a.argc, r);
+  }
+  if (!ok) TRY(shadow_failed(I));
+  TRY(shadow_wrap(I, r, r));
+  return NRes::ret(r);
+}
+
+// GetWrappedValue: V as code of the running realm may have it.
+static bool shadow_wrap(StateImpl& I, Value v, Value& out) {
+  out = v;
+  if (v.t != T_OBJ) return true;
+  if (!I.is_callable(v)) return I.throw_type("An object cannot cross the boundary of a ShadowRealm: %s", I.inspect(v, 0).c_str());
+  Value len, name, probe;
+  double n = 0;
+  int own = I.get_own(as_obj(v), I.key_atom(I.a_length), probe);
+  if (own < 0 || (own && !I.get(v, I.a_length, len)) || !I.get(v, I.a_name, name)) return shadow_failed(I);
+  if (len.t == T_NUM && len.n > 0) n = std::floor(len.n);
+  Function* f = I.new_native("", shadow_call, 0);
+  f->data = f;
+  f->bound_args.push_back(v);
+  f->materialized = true;
+  I.add_prop(f, I.a_length, Value::number(n), P_CONFIG);
+  I.add_prop(f, I.a_name, name.t == T_STR ? name : sv(I.a_empty), P_CONFIG);
+  out = ov(f);
+  return true;
+}
+
+FN(shadow_new) {
+  if (S.I->realms.size() >= 0xffff) return S.error("RangeError", "Too many realms");
+  return NRes::ret(Value::number(S.I->new_realm()));
+}
+
+FN(shadow_eval) {
+  StateImpl& I = *S.I;
+  Value r;
+  bool ok;
+  FuncProto* p = I.compile(utf16_to_utf8(as_str(a[1])->s), "<ShadowRealm>", true);  // its SyntaxError is the caller's
+  if (!p) return NRes::err();
+  {
+    StateImpl::KeepRealm keep(I);
+    I.enter_realm(static_cast<int>(a[0].n));
+    ok = I.call(ov(I.new_closure(p)), ov(I.global), nullptr, 0, r);
+  }
+  if (!ok) TRY(shadow_failed(I));
+  TRY(shadow_wrap(I, r, r));
+  return NRes::ret(r);
+}
+
+FN(shadow_load) {
+  StateImpl& I = *S.I;
+  Value args[4] = {a[1], Value(), a[2], a[3]}, ignored;
+  for (Frame* f = I.fp; f > I.frames; f--)
+    if (f->code && !f->code->builtin && f->code->referrer) {
+      args[1] = S.str(*f->code->referrer);
+      break;
+    }
+  StateImpl::KeepRealm keep(I);
+  I.enter_realm(static_cast<int>(a[0].n));
+  TRY(I.call(I.get_data(I.generics, I.intern_ascii("srImport")), Value(), args, 4, ignored));
+  return NRes::ret();
+}
+
 void StateImpl::init_lib() {
   struct {
     Str** slot;
@@ -4115,6 +4271,7 @@ void StateImpl::init_lib() {
   a_arguments = intern_ascii("arguments");
   perm.push_back(a_caller);
   perm.push_back(a_arguments);
+  if (!sym_stack) {  // the symbols are every realm's
   sym_stack = new_symbol(a_stack);
   sym_stack->priv = true;
   perm.push_back(sym_stack);
@@ -4130,6 +4287,7 @@ void StateImpl::init_lib() {
   for (auto& y : symbols) {
     *y.slot = new_symbol(intern_ascii(y.text));
     perm.push_back(*y.slot);
+  }
   }
 
   object_proto = new_object(nullptr);
@@ -4301,7 +4459,39 @@ void StateImpl::init_lib() {
   init_lib_date(*this);
 
   init_lib_more(*this);
+  // Whether x is the Array of another realm: a result made here from an array of there is this realm's.
+  set_data(generics, "waiter", ov(new_native("waiter", [](State& S, const CallArgs& a, void*) {
+    double now = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    S.I->waiters.push_back({a[0], a[1], a[2].n, now + a[3].n});
+    return NRes::ret();
+  }, 4)));
+  set_data(generics, "wake", ov(new_native("wake", [](State& S, const CallArgs& a, void*) {
+    StateImpl& I = *S.I;
+    double woken = 0;
+    for (std::size_t i = 0; i < I.waiters.size() && woken < a[2].n;) {
+      if (I.waiters[i].buffer.p != a[0].p || I.waiters[i].at != a[1].n) {
+        i++;
+        continue;
+      }
+      TRY(I.settle_waiter(i, "ok"));
+      woken++;
+    }
+    return NRes::ret(Value::number(woken));
+  }, 3)));
+  set_data(generics, "rawArray", ov(new_native("rawArray", [](State&, const CallArgs& a, void*) {  // an array, and no proxy of one
+    return NRes::ret(Value::boolean(a[0].t == T_OBJ && as_obj(a[0])->cls == C_ARRAY));
+  }, 1)));
+  set_data(generics, "foreignArray", ov(new_native("foreignArray", [](State& S, const CallArgs& a, void*) {
+    return NRes::ret(Value::boolean(S.I->foreign_array(a[0])));
+  }, 1)));
   set_data(generics, "sortPlain", ov(new_native("sortPlain", sort_plain, 2)));
+  set_data(generics, "srNew", ov(new_native("srNew", shadow_new, 0)));
+  set_data(generics, "srEval", ov(new_native("srEval", shadow_eval, 2)));
+  set_data(generics, "srLoad", ov(new_native("srLoad", shadow_load, 4)));
+  set_data(generics, "srWrap", ov(new_native("srWrap", [](State& S, const CallArgs& a, void*) {
+    Value r;
+    return shadow_wrap(*S.I, a[0], r) ? NRes::ret(r) : NRes::err();
+  }, 1)));
   set_data(generics, "errorStackGet", ov(new_native("get stack", error_stack_get, 0)));
   // What kind of wrapper object x is ('number', 'string', 'boolean', 'bigint'), and the primitive in it.
   set_data(generics, "boxed", ov(new_native("boxed", [](State& S, const CallArgs& a, void*) {
@@ -4317,7 +4507,6 @@ void StateImpl::init_lib() {
   }, 1)));
   set_data(generics, "unbox", ov(new_native("unbox", [](State&, const CallArgs& a, void*) { return NRes::ret(static_cast<Wrapper*>(as_obj(a[0]))->prim); }, 1)));
   set_data(generics, "makeError", ov(new_native("makeError", make_error_fn, 4)));
-  set_data(generics, "protoIndexed", ov(new_native("protoIndexed", [](State& S, const CallArgs&, void*) { return NRes::ret(Value::boolean(S.I->proto_indexed())); }, 0)));
   set_data(generics, "isConstructor", ov(new_native("isConstructor", is_constructor_fn, 1)));
   // THROWER: one frozen function; Function.prototype's caller and arguments are accessors made of it.
   thrower = new_native("", [](State& S, const CallArgs&, void*) { return S.error("TypeError", "'caller', 'callee' and 'arguments' may not be accessed on strict mode functions or their arguments objects"); }, 0);
@@ -4378,11 +4567,19 @@ void StateImpl::init_lib() {
   Value prelude_args[3] = {ov(new_native("def", prelude_def, 3)), ov(generics), ov(new_native("enqueue", prelude_enqueue, 1))};
   init_lib_proxy(*this);
   init_lib_bigint(*this);
+  init_lib_temporal(*this);
+  init_lib_calendar(*this);
+  set_data(generics, "def", prelude_args[0]);
+  Value date_ctor = get_data(global, intern_ascii("Date"));
+  set_data(generics, "DateCtor", date_ctor);
+  set_data(generics, "getTime", get_data(as_obj(get_data(as_obj(date_ctor), a_prototype)), intern_ascii("getTime")));
   init_lib_module(*this);
   compiling_prelude = true;
-  bool compiled = run_source(*this, kPrelude, "<prelude>", installer);
+  next_priv = 0;
+  bool installed = run_source(*this, kPrelude, "<prelude>", installer) && call(installer, Value(), prelude_args, 3, ignored);
   compiling_prelude = false;
-  if (!compiled || !call(installer, Value(), prelude_args, 3, ignored)) {
+  main_privs = next_priv;
+  if (!installed) {
     Result r = error_result();
     fprintf(stderr, "nfcast-js: the prelude failed: %s: %s\n%s\n", r.exc_type.c_str(), r.message.c_str(), r.stack.c_str());
     abort();

@@ -10,6 +10,7 @@ namespace nfcast {
 namespace js {
 
 struct Module {
+  int realm = 0;
   std::string name;  // what the host's loader calls it: the key it is cached under
   std::string type;  // its `type` import attribute: '' for JavaScript, else 'json', 'text' or 'bytes'
   Value data;        // the default export of one that is not JavaScript
@@ -73,7 +74,7 @@ int resolve(Module* m, const std::u16string& name, Seen& seen, Found& out) {
   for (auto& e : m->exports) {
     if (e.exported != name || e.exported.empty()) continue;
     if (e.request >= 0) {
-      if (e.name == u"*") {
+      if (e.name == kNamespace) {
         out.m = m->deps[e.request];
         out.ns = true;
         return 1;
@@ -84,7 +85,7 @@ int resolve(Module* m, const std::u16string& name, Seen& seen, Found& out) {
     if (slot >= 0 && m->code.kinds[slot] == 2) {  // an import exported again: the binding it names
       for (auto& i : m->imports) {
         if (i.local != e.local) continue;
-        if (i.name == u"*") {
+        if (i.name == kNamespace) {
           out.m = m->deps[i.request];
           out.ns = true;
           out.defer = m->deferred[i.request];
@@ -198,7 +199,7 @@ FN(mod_defer_ns) {
 
 Module* find(StateImpl& I, const std::string& name, const std::string& type) {
   for (Module* m : I.modules)
-    if (m->name == name && m->type == type) return m;
+    if (m->name == name && m->type == type && m->realm == I.realm) return m;
   return nullptr;
 }
 
@@ -227,6 +228,7 @@ Module* load(State& S, const std::string& specifier, const std::string& referrer
   }
   Ast ast;
   Module* m = new Module;
+  m->realm = I.realm;
   m->name = name;
   m->type = type;
   m->data = data;
@@ -293,7 +295,7 @@ bool link(StateImpl& I, Module* root) {
   };
   for (Module* m : todo) {
     for (auto& e : m->exports) {
-      if (!ok || e.request < 0 || e.exported.empty() || e.name == u"*") continue;
+      if (!ok || e.request < 0 || e.exported.empty() || e.name == kNamespace) continue;
       Seen seen;
       Found f;
       int r = resolve(m, e.exported, seen, f);
@@ -303,7 +305,7 @@ bool link(StateImpl& I, Module* root) {
       if (!ok) break;
       int slot = slot_of(m, i.local);
       Found f;
-      if (i.name == u"*") {
+      if (i.name == kNamespace) {
         f.m = m->deps[i.request];
         f.ns = true;
         f.defer = m->deferred[i.request];

@@ -1007,25 +1007,31 @@ std::string ivar_direct_guard(Ctx &c, const IvarFam &f, long need) {
   return ok;
 }
 
-// IVAR_DIRECT: a pointer to slot j of self, under the body's guard.
-std::string ivar_direct_slot(Ctx &c, long j, std::string &o) {
+// IVAR_DIRECT: a pointer to slot j of the object at self, under a guard.
+std::string ivar_direct_slot(Ctx &c, long j, const std::string &self, std::string &o) {
   const std::string pp = c.fresh(), vp = c.fresh();
   o = c.fresh();
-  c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + c.reg(0) + " 0))");
+  c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + self + " 0))");
   c.line("(let " + o + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
   c.line("(let " + vp + " (ptr " + wty() + ") (offset " + o + " " + num(kObjSlots + kObjSlotBytes * j) + "))");
   return vp;
 }
 
-// IVAR_DIRECT's GETIV of slot j into dst: the slot's word, nil for an unset one; an unboxed Float is left to `call`, which
-// boxes it (or gives it to a Float reader).
-void emit_getiv_direct(Ctx &c, long j, const std::string &dst, const std::string &call) {
+// IVAR_DIRECT's GETIV of slot j of self into dst, under the guard ok: the slot's word, nil for an unset one; an unboxed Float
+// is given to a Float reader (give), else left to `call`, which boxes it.
+void emit_getiv_direct(Ctx &c, const std::string &ok, const std::string &self, long j, const std::string &dst,
+                       const std::string &call, bool give) {
   const std::string done = done_label(c), w = wty();
   std::string o;
-  c.line("(if " + c.ivar_ok + " (then");
-  const std::string vp = ivar_direct_slot(c, j, o), v = c.fresh(), isf = c.fresh(), un = c.fresh(), dp = c.fresh();
+  c.line("(if " + ok + " (then");
+  const std::string vp = ivar_direct_slot(c, j, self, o), v = c.fresh(), isf = c.fresh(), un = c.fresh(), dp = c.fresh();
   c.line("(let " + v + " " + w + " (load " + w + " " + vp + "))");
   c.line("(let " + isf + " bool (eq " + w + " " + v + " " + wconst(8) + "))");
+  if (give) {
+    const std::string fp = c.fresh(), fd = c.fresh();
+    c.line("(if " + isf + " (then (let " + fp + " (ptr double) (offset " + o + " " + num(kObjSlots + kObjSlotBytes * j + 8) +
+           ")) (let " + fd + " double (load double " + fp + ")) " + fret_give_ir(fd) + " (goto " + done + ")))");
+  }
   c.line("(if " + isf + " (then) (else");
   c.line("(let " + un + " bool (eq " + w + " " + v + " " + wconst(12) + "))");
   c.line("(let " + dp + " (ptr " + w + ") (offset " + dst + " 0))");
@@ -1036,13 +1042,14 @@ void emit_getiv_direct(Ctx &c, long j, const std::string &dst, const std::string
   c.line("(label " + done + ")");
 }
 
-// IVAR_DIRECT's SETIV of val into slot j: stored when self is not frozen and the slot is set already (the first set of a
+// IVAR_DIRECT's SETIV of val into slot j of self, under the guard ok: stored when self is not frozen and the slot is set already (the first set of a
 // variable keeps the object's order, which `call` does).
-void emit_setiv_direct(Ctx &c, long j, const std::string &val, const std::string &call) {
+void emit_setiv_direct(Ctx &c, const std::string &ok, const std::string &self, long j, const std::string &val,
+                       const std::string &call) {
   const std::string done = done_label(c), w = wty();
   std::string o;
-  c.line("(if " + c.ivar_ok + " (then");
-  const std::string vp = ivar_direct_slot(c, j, o), fp = c.fresh(), f = c.fresh(), fm = c.fresh(), frozen = c.fresh(),
+  c.line("(if " + ok + " (then");
+  const std::string vp = ivar_direct_slot(c, j, self, o), fp = c.fresh(), f = c.fresh(), fm = c.fresh(), frozen = c.fresh(),
                     old = c.fresh(), un = c.fresh();
   c.line("(let " + fp + " (ptr unsigned_char) (offset " + o + " -" + std::to_string(kFlagsBeforeObject) + "))");
   c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
@@ -5692,9 +5699,10 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
       case mrb::OP_GETIDX0: {
         const bool zero_idx = q.op == mrb::OP_GETIDX0;
         std::string done;
-        if (ary_index_inline() && sh.defined.count("[]") == 0 && sh.native_names.count("[]") == 0) {
+        if (ary_index_plain(sh, "[]")) {
           done = done_label(c);
-          emit_ary_get(c, c.reg(x[0]), c.reg(zero_idx ? x[1] : x[0]), zero_idx ? std::string() : c.reg(x[0] + 1), 0, done);
+          emit_ary_get(c, c.reg(x[0]), c.reg(zero_idx ? x[1] : x[0]), zero_idx ? std::string() : c.reg(x[0] + 1), 0, done,
+                       ary_index_own(sh, "[]"));
         }
         if (zero_idx) c.line("(eval (call void &\"mrbbc_getidx0\" " + c.reg(x[0]) + " " + c.reg(x[1]) + "))");
         else c.line("(eval (call void &\"mrbbc_getidx_at\" " + c.reg(x[0]) + "))");
@@ -5703,9 +5711,9 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
       }
       case mrb::OP_SETIDX: {
         std::string done;
-        if (ary_index_inline() && sh.defined.count("[]=") == 0 && sh.native_names.count("[]=") == 0) {
+        if (ary_index_plain(sh, "[]=")) {
           done = done_label(c);
-          emit_ary_set(c, c.reg(x[0]), c.reg(x[0] + 1), c.reg(x[0] + 2), done);
+          emit_ary_set(c, c.reg(x[0]), c.reg(x[0] + 1), c.reg(x[0] + 2), done, ary_index_own(sh, "[]="));
         }
         c.line("(eval (call void &\"mrbbc_setidx\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " " + c.reg(x[0] + 2) +
                "))");

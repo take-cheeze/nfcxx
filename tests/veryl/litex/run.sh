@@ -11,9 +11,10 @@
 # MNIST=DIR with the data set, with CPU=1 or TTY=: the digit classifier of tests/veryl/onnx/mnist_model.py instead of those
 # kernels, with 8 products a cycle (LANES=4: 4), on the first IMAGES (1000 simulated, 100 on the board) of the test set. Needs
 # an $ONNX_PYTHON (default $PYTHON) with onnx, onnxruntime and numpy.
-# CONV=1, 2 or 4 with CPU=1 or TTY=: the convolution of tests/veryl/nvdla with that many kernels at a time instead, on LAYERS layers.
+# CONV=1, 2 or 4 with CPU=1 or TTY=: the convolution of tests/veryl/nvdla with that many kernels at a time instead, on LAYERS (60)
+# layers.
 # CNN=DIR with the data set, too: the network of tests/veryl/nvdla/cnn_model.py on that module (CONV=4 if not given), on the first IMAGES
-# (100 simulated, 1000 on the board) of the test set. Needs $ONNX_PYTHON as well. MODEL=DIR keeps the trained one there.
+# (100 simulated, 1000 on the board) of the test set, PASSES (1) times. Needs $ONNX_PYTHON as well. MODEL=DIR keeps the trained one there.
 # Skips unless scripts/setup-pathb.sh and setup-veryl.rb have run and $PYTHON (default python3) has litex (with CPU or on the board
 # also litex-boards, litedram, the VexRiscv, picolibc and compiler-rt packages, meson, ninja and a riscv64-unknown-elf-gcc in PATH).
 set -euo pipefail
@@ -31,7 +32,7 @@ command -v "$tool" >/dev/null || { echo "skip: no $tool"; exit 0; }
 [ -z "$tty${CPU:-}" ] || command -v riscv64-unknown-elf-gcc >/dev/null || { echo "skip: no riscv64-unknown-elf-gcc"; exit 0; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-kernels=() run_firmware="#include \"$here/firmware.cpp\""
+kernels=() parts=1 run_firmware="#include \"$here/firmware.cpp\""
 if [ -n "${MNIST:-}" ]; then
   mkdir "$tmp/model"
   "${ONNX_PYTHON:-$python}" "$root/tests/veryl/onnx/mnist_model.py" "$MNIST" "$tmp/model"
@@ -49,7 +50,7 @@ if [ -n "${CONV:-}" ]; then
   # What 1024 rows of the memories hold. With 4 the chip's 46 block RAMs are all in use, with less for the output and the SoC.
   outs=8192
   if [ "$CONV" = 4 ]; then outs=4096; export SRAM=0x1000; fi
-  sizes=(FEATURES=8192 WEIGHTS=$((8192 * CONV)) OPERANDS=128 OUTS=$outs KERNELS=$CONV LAYERS=${LAYERS:-40})
+  sizes=(FEATURES=8192 WEIGHTS=$((8192 * CONV)) OPERANDS=128 OUTS=$outs KERNELS=$CONV LAYERS=${LAYERS:-60})
   lanes=feature=8,weight=$((8 * CONV)),operand=$((2 * CONV))
   if [ "$CONV" != 1 ]; then lanes+=,out=$CONV; fi
   ruby "$root/scripts/pathb-dump.rb" --ir "-DKERNELS=$CONV" "$here/../nvdla/conv.cpp" >"$tmp/conv.ir"
@@ -58,10 +59,13 @@ if [ -n "${CONV:-}" ]; then
   "${CXX:-g++}" -std=c++20 -O2 -DEXPECTED "${sizes[@]/#/-D}" -x c++ "$here/../nvdla/layers.h" -o "$tmp/answers"
   "$tmp/answers" >"$tmp/answers.bin"
   kernels=("@$tmp/conv.veryl")
-  run_firmware="#define ANSWERS \"$tmp/answers.bin\"
+  if [ -z "$tty" ]; then parts=6; fi # most of the simulated time is the CPU's, to make the data
+  run_firmware="#define FIRST 0
+#define ANSWERS \"$tmp/answers.bin\"
 $(for size in "${sizes[@]}"; do echo "#define ${size/=/ }"; done)
 #include \"$here/layers.cpp\""
   if [ -n "${CNN:-}" ]; then
+    parts=1
     model=$(realpath -m "${MODEL:-$tmp/model}")
     mkdir -p "$model"
     [ -f "$model/cnn.npz" ] || "${ONNX_PYTHON:-$python}" "$here/../nvdla/cnn_model.py" "$CNN" "$model"
@@ -71,6 +75,7 @@ $(for size in "${sizes[@]}"; do echo "#define ${size/=/ }"; done)
 #define DIR \"$tmp\"
 #define NET \"$tmp/cnn.h\"
 #define IMAGES ${IMAGES:-$([ -n "$tty" ] && echo 1000 || echo 100)}
+#define PASSES ${PASSES:-1}
 #include \"$here/cnn.cpp\""
   fi
 fi
@@ -100,17 +105,30 @@ simulate() {
   local dir=$tmp/$1 cpu
   mkdir "$dir"
   "$python" -W ignore "$here/soc.py" cpu "$dir/soc" "${kernels[@]/#@/$1:}" >"$dir/log" 2>&1 || { tail -20 "$dir/log"; return 1; }
-  firmware "$dir/soc" "$dir" || return 1
-  # The firmware is in the SDRAM from the start: 256 words of each of the 4 banks in turn.
-  ruby -e 'words = File.binread(ARGV[0]).unpack("V*").each_slice(256).to_a
+  local part pids=() status=0 whole=$run_firmware
+  for ((part = 0; part < parts; part++)); do
+    mkdir "$dir/$part"
+    if [ $parts != 1 ]; then # an equal share of the layers
+      local all=${LAYERS:-60}
+      run_firmware=$(sed "s/^#define FIRST .*/#define FIRST $((all * part / parts))/; s/^#define LAYERS .*/#define LAYERS $((all * (part + 1) / parts))/" <<<"$whole")
+    fi
+    firmware "$dir/soc" "$dir/$part" || return 1
+    cp "$dir"/soc/gateware/*.init "$dir/$part"
+    # The firmware is in the SDRAM from the start: 256 words of each of the 4 banks in turn.
+    ruby -e 'words = File.binread(ARGV[0]).unpack("V*").each_slice(256).to_a
     4.times { |b| File.write("#{ARGV[1]}/soc_mem#{"_#{b}" if b > 0}.init", words.each_slice(4).flat_map { |r| (r[b] || []) + [0] * (256 - (r[b] || []).size) }.map { |w| "%08x\n" % w }.join) }' \
-    "$dir/demo/demo.bin" "$dir/soc/gateware"
+    "$dir/$part/demo/demo.bin" "$dir/$part"
+  done
   cpu=$("$python" -c 'import pythondata_cpu_vexriscv as v; print(v.data_location)')/VexRiscv.v
   verilator --cc --exe --build -j 8 -O3 -Wno-fatal --top-module soc --Mdir "$dir/obj" -CFLAGS "-O2 -std=c++20" \
     "$dir/soc/gateware/soc.v" "$cpu" "$dir"/soc/kernels/*/target/*.sv "$here/cpu.cpp" >"$dir/log" 2>&1 || { tail -20 "$dir/log"; return 1; }
-  (cd "$dir/soc/gateware" && "$dir/obj/Vsoc") >"$dir/out" || true
-  grep -aE '^(ok|FAIL|matmul|digits|layer|cnn|TEST)' "$dir/out" | sed "s/^/$1: /"
-  grep -aq '^TEST PASSED' "$dir/out"
+  for ((part = 0; part < parts; part++)); do (cd "$dir/$part" && "$dir/obj/Vsoc") >"$dir/$part/out" & pids+=($!); done
+  for ((part = 0; part < parts; part++)); do
+    wait "${pids[$part]}" || true
+    grep -aE '^(ok|FAIL|matmul|digits|layer|cnn|TEST)' "$dir/$part/out" | sed "s/^/$1: /"
+    grep -aq '^TEST PASSED' "$dir/$part/out" || status=1
+  done
+  return $status
 }
 
 if [ -z "$tty" ] && [ -n "${CPU:-}" ]; then
@@ -138,10 +156,11 @@ fi
 mkdir "$tmp/bin"
 # nextpnr 0.11.1 has timing for LUT4 only, and more than half of the LUTs LiteX's script leaves are smaller: it would
 # place them without regard to their paths and report 110 MHz for a SoC that is at 75. scripts/veryl-lut4.v makes them LUT4.
+# Without -nowidelut Yosys spends LUTs on fewer levels: 7165 LUT4 and 3122 multiplexers for the convolution of 4 kernels, not 4548 and 0.
 cat >"$tmp/bin/yosys" <<EOF
 #!/bin/sh
 for script; do :; done
-sed -i "s|^write_json|techmap -map $root/scripts/veryl-lut4.v\nopt_clean\nwrite_json|" "\$script"
+sed -i "s/^synth_gowin /synth_gowin -nowidelut /; s|^write_json|techmap -map $root/scripts/veryl-lut4.v\nopt_clean\nwrite_json|" "\$script"
 exec "$root/build/veryl/venv/bin/yowasp-yosys" "\$@"
 EOF
 chmod +x "$tmp/bin/yosys"
