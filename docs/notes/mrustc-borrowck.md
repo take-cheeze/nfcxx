@@ -54,6 +54,9 @@ The pipeline is:
      ends with `any`: the checker adds the loans it finds the reference to hold.
    - A borrow through a reference in memory (`&mut (*(*arg0).0).0`, `w.r.x` for a field `r: &mut S`) is a reborrow
      with `(parents any)` of the pointer loaded from there.
+   - Every function gets `(infer-intact)`: summaries say which references in a `&mut` argument the function leaves alone, and
+     borrows are deep (pathb-borrowck.md, "Members a callee leaves alone, and deep borrows"). So a method can call other methods
+     on `self`, and the caller still knows what `self.r` refers to.
    - A program function's reference result is a reborrow too, `"R<n>"`, that keeps the loans of the arguments the
      signature lets it borrow from (`(keeps "V4")`; pathb-borrowck.md, "Call results").
    - A `&mut` of a local place is `two-phase` instead of `exclusive` when the dump marks it as an
@@ -269,7 +272,7 @@ mrustc also rejects some programs itself, and the driver reports those as errors
 ## Results
 
 `tests/mrustc-borrow/cases` has one program per rule, each with rustc 1.99's verdict. The suite
-checks this pipeline's verdict, and compares rustc's when one is installed. All 147 cases agree with rustc.
+checks this pipeline's verdict, and compares rustc's when one is installed. All 168 cases agree with rustc.
 
 | Verdict | Cases |
 | --- | --- |
@@ -322,9 +325,10 @@ As of October 2026:
 - Enums: following which variant a place holds (a switch on the tag refines it), so that a missing
   or doubled drop of a payload is an error as it is for a struct; enums with an `impl Drop`; and a
   fix in mrustc for the missing drop of a partly moved match scrutinee.
-- A function that is passed a `&mut W` it hands on gets a `write` summary, after which the caller no longer knows
-  what `w.r` refers to, so a later use of it is refused. The same goes for by-value structs of references and
-  `&mut &mut S` parameters.
+- A function that assigns a struct's reference on some paths only (`if c { w.r = t; }`) gets no summary, and a call of it is
+  refused. The same goes for one that swaps two such structs.
+- After `w.r = &mut t`, directly or in a call, the old referent is free again here. rustc keeps it borrowed while `w` is used,
+  since `w`'s type has one lifetime for both.
 - A result whose lifetime is one *inside* an argument's type (`fn pick<'a>(w: &R<'a>, o: &'a i32) -> &'a i32 { o }`)
   keeps borrowed only what the body returns, not what `w` holds, where rustc keeps both.
 - mrustc's MIR validation rejects `r = &mut *r` in a loop as a use of a moved value; rustc accepts it.

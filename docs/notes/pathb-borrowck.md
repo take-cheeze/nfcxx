@@ -3614,6 +3614,25 @@ allows it, even if the body only reads, so callers can write through the result.
 preferred over several, since every source stays borrowed at a call. The C++ `std::max` and `std::min`
 of libstdc++ get two-source summaries this way.
 
+### Members a callee leaves alone, and deep borrows
+
+A `write` argument may have any of its pointers replaced, so after the call the caller no longer knows what they
+point to. `(intact K OFF)` says that the callee does not rebind the plain pointer member at `OFF` of its write argument `K`
+(`contract-rebound` where a return may find it changed), and the caller keeps what it knew. It claims nothing
+about the object the member points to; `(held K OFF MODE)` does, and implies it.
+
+Inference looks for these where a function has the `(infer-intact)` fact, which the Rust route puts on every function.
+The fact also changes the search for a summary: `external` is tried last, since no caller of a Rust function
+could satisfy it with a local; pointer members of by-value arguments and pointers behind a `&mut &mut T` are offered as
+held members too; and a callee that reaches a member the candidate does not mention starts that search. C++ functions
+do not have the fact, and their summaries are as before.
+
+In such a function, borrows are deep, as in Rust. A borrow of all of `w`, or a move of it, conflicts with a live borrow made
+through a `&mut` reference inside it: with `a = &mut w.r.x` live, `g(w)` is an error whether or not `g` goes there. Loans made
+through a pointer stored in the borrowed bytes are found as descendants of the loan that pointer holds, and so on
+through what it points to. A call's result is left to the loans it `keeps`. `tests/pathb-borrow/summaries/intact_*.ir` are
+the cases.
+
 ### Declared result sources
 
 `(result-sources %N...)` in a function states what its signature promises: a pointer result borrows

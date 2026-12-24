@@ -5837,6 +5837,7 @@ lower_one = lambda do |fn|
       thin = rust_type_to_pathb(t, types).start_with?("(ptr ") || fat_len_reg[i]
       func_text << "  (readonly %#{r})" if r && t.strip =~ /^&(?!mut |move )/ && thin
     end
+    func_text << "  (infer-intact)"
     # The parameters the signature's lifetimes let a reference result borrow from (sig_result_sources).
     if (sources = sig_result_sources($sig_facts[name], ret, params.size))
       regs = sources.map { |i| param_reg[i] }.compact
