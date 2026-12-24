@@ -1,3 +1,4 @@
+# skip amd64_win arm64_apple csky csky_fpu (mmap as Linux has it, and 64 bits)
 # Loops of vectors (-V, -V -Y) that may not touch more memory than the scalar ones: arrays that end where the next page has no access, elements
 # that a condition leaves out in memory that is not there or only read, and an index of 32 bits that leaves its range in the loop.
 
@@ -337,7 +338,7 @@ function $wrapo(l %p, w %f, w %n) {
 # long evend(long *, int), shorts(short *, int);
 # void widen(int *, double *, int), narrow(int *, char *, int), pick(int *, int *, int *, int), pickd(double *, double *, double *, int);
 # void wrapo(int *, int, int), wraps(int *, int, int), wrapu(int *, unsigned, unsigned);
-# enum { P = 4096 };
+# enum { P = 65536 };
 # static char *map(size_t n, int how) { return mmap(0, n, how, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); }
 # static char *end(char fill) { char *p = map(2 * P, PROT_READ | PROT_WRITE); memset(p, fill, P); mprotect(p + P, P, PROT_NONE); return p + P; }
 # static char *begin(char fill) { char *p = map(2 * P, PROT_READ | PROT_WRITE); memset(p + P, fill, P); mprotect(p, P, PROT_NONE); return p + P; }
