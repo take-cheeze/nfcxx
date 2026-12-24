@@ -173,6 +173,33 @@ the native mrbbc build (`tests/pathb-ssa/run.sh` with the rebuilt `build/mrbbc-s
 
 What is left: the e-graph 3.4 s, the conversion 2.2 s, the emitter 1.9 s, the reader 0.8 s. The first three still walk nested Arrays.
 
+### The e-graph on flat arrays
+
+The first part of moving this stage to flat arrays (as `pathb-ir-flat.rb` did for the IR passes): the graph itself, in
+`PathbEgraph::Optimizer`. The functions are nested forms still, before and after it.
+
+- A node and the class made with it have one number, and each of their properties is an array with that index (`@nop`, `@nk0`,
+  `@cval`, `@ivlo`...). An operator and a type are numbers too (`OP_IDS`, `TYPE_IDS`), so a rule compares numbers where it compared
+  strings or printed two types, and the ranges of operators say which rules a node has.
+- A class's nodes are a list through `@mnext`: a merge links two lists, and undoing it cuts the link. The undo trail is one array of
+  integers, four to an entry. The end of a scope sets the node count back; a new node sets all of its properties.
+- Interval and known-bits queries leave their answer in two instance variables, not in a new pair.
+- What a join needs of its predecessors is one table for each (`snapshot_pred`), not five hashes.
+
+The passes after the graph no longer repeat work: `apply_subst` returns when nothing was replaced since its last run, phi arguments
+are only pruned after an edge went away, dead phis are found with no hash for each instruction, and a loop's body is a set.
+
+Seconds in the compiled helper, before / after, for three of 40 parts of `sqlite3.c` (byte-identical IL for all 40, and for 12 parts of
+`nfcast_nodes.cpp`):
+
+| | part 0 | part 13 | part 30 |
+|---|---:|---:|---:|
+| e-graph | 0.56 / 0.34 | 0.45 / 0.30 | 0.70 / 0.39 |
+| the stage without QBE | 1.15 / 0.89 | 0.71 / 0.59 | 1.25 / 0.92 |
+
+What is left there is walks over the forms, which is also what the conversion and the emitter do: those need the functions
+themselves as flat arrays, from the reader to the emitter.
+
 ### A C port (estimate)
 
 The hottest phase is now the e-graph pass (2.3 of 5.5 s in `eh_libstdcxx_throw`, about 40% of a small module's time),
