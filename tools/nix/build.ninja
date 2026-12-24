@@ -1,0 +1,30 @@
+# Builds build/nfcnix, "nfcxx nix" (docs/notes/nix.md). Run: ninja -C tools/nix
+# CXX and CXXFLAGS come from the environment. Needs the development files of OpenSSL's libcrypto, SQLite and liblzma.
+ninja_required_version = 1.7
+root = ../..
+builddir = $root/build/nfcnix.o
+
+rule cxx
+  command = $${CXX:-g++} $${CXXFLAGS:--std=c++20 -O2 -Wall -Wextra} -MD -MF $out.d -c -o $out $in
+  description = CXX $out
+  depfile = $out.d
+  deps = gcc
+rule link
+  command = $${CXX:-g++} $${LDFLAGS:-} -o $out.tmp $in -lcrypto -lsqlite3 -llzma -ldl -pthread && mv -f $out.tmp $out
+  description = LINK $out
+
+build $builddir/util.o: cxx util.cpp
+build $builddir/host.o: cxx host.cpp
+build $builddir/store.o: cxx store.cpp
+build $builddir/parser.o: cxx parser.cpp
+build $builddir/eval.o: cxx eval.cpp
+build $builddir/builtins.o: cxx builtins.cpp
+build $builddir/toml.o: cxx toml.cpp
+build $builddir/fetch.o: cxx fetch.cpp
+build $builddir/flake.o: cxx flake.cpp
+build $builddir/build.o: cxx build.cpp
+build $builddir/develop.o: cxx develop.cpp
+build $builddir/main.o: cxx main.cpp
+build $root/build/nfcnix: link $builddir/util.o $builddir/host.o $builddir/store.o $builddir/parser.o $builddir/eval.o $builddir/builtins.o $builddir/toml.o $
+  $builddir/fetch.o $builddir/flake.o $builddir/build.o $builddir/develop.o $builddir/main.o
+default $root/build/nfcnix

@@ -1,0 +1,1050 @@
+#include "build.hpp"
+
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <lzma.h>
+#include <net/if.h>
+#include <sched.h>
+#include <signal.h>
+#include <sys/ioctl.h>
+#include <sys/mount.h>
+#include <sys/personality.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <thread>
+#include <unordered_map>
+
+// --- decompression ---
+namespace {
+struct Reader {
+  virtual ~Reader() = default;
+  virtual size_t read(char *b, size_t n) = 0;   // 0 at the end
+};
+struct FdReader : Reader {
+  int fd;
+  explicit FdReader(int f) : fd(f) {}
+  size_t read(char *b, size_t n) override {
+    for (;;) {
+      ssize_t r = ::read(fd, b, n);
+      if (r >= 0) return (size_t)r;
+      if (errno != EINTR) sysErr("reading a download");
+    }
+  }
+};
+struct XzReader : Reader {
+  Reader &in;
+  lzma_stream s = LZMA_STREAM_INIT;
+  char buf[65536];
+  bool eof = false, done = false;
+  explicit XzReader(Reader &r) : in(r) {
+    if (lzma_stream_decoder(&s, UINT64_MAX, LZMA_CONCATENATED) != LZMA_OK) throw Error("cannot start the xz decoder");
+  }
+  ~XzReader() override { lzma_end(&s); }
+  size_t read(char *b, size_t n) override {
+    s.next_out = (uint8_t *)b, s.avail_out = n;
+    while (!done && s.avail_out == n) {
+      if (!s.avail_in && !eof) {
+        s.next_in = (uint8_t *)buf;
+        s.avail_in = in.read(buf, sizeof buf);
+        eof = !s.avail_in;
+      }
+      lzma_ret r = lzma_code(&s, eof ? LZMA_FINISH : LZMA_RUN);
+      if (r == LZMA_STREAM_END) done = true;
+      else if (r != LZMA_OK) throw Error("error while decompressing an xz file (truncated or damaged)");
+    }
+    return n - s.avail_out;
+  }
+};
+// libzstd's streaming interface, loaded when a cache serves zstd: its development files are not a build dependency
+struct ZstdReader : Reader {
+  struct In { const void *p; size_t size, pos; };
+  struct Out { void *p; size_t size, pos; };
+  Reader &in;
+  void *d = nullptr;
+  size_t (*step)(void *, Out *, In *) = nullptr, (*freeD)(void *) = nullptr;
+  unsigned (*isErr)(size_t) = nullptr;
+  char buf[65536];
+  In ib{buf, 0, 0};
+  size_t last = 0;
+  bool eof = false;
+  static bool available() { return dlopen("libzstd.so.1", RTLD_NOW); }
+  explicit ZstdReader(Reader &r) : in(r) {
+    void *h = dlopen("libzstd.so.1", RTLD_NOW);
+    if (!h) throw Error("libzstd.so.1 is needed for this binary cache");
+    auto mk = (void *(*)())dlsym(h, "ZSTD_createDStream");
+    step = (decltype(step))dlsym(h, "ZSTD_decompressStream");
+    freeD = (decltype(freeD))dlsym(h, "ZSTD_freeDStream");
+    isErr = (decltype(isErr))dlsym(h, "ZSTD_isError");
+    if (!mk || !step || !freeD || !isErr || !(d = mk())) throw Error("cannot start the zstd decoder");
+  }
+  ~ZstdReader() override { if (d) freeD(d); }
+  size_t read(char *b, size_t n) override {
+    Out o{b, n, 0};
+    while (!o.pos) {
+      if (ib.pos == ib.size && !eof) {
+        ib = {buf, in.read(buf, sizeof buf), 0};
+        eof = !ib.size;
+      }
+      if (eof) {
+        if (last) throw Error("error while decompressing a zstd file (truncated)");
+        return 0;
+      }
+      last = step(d, &o, &ib);
+      if (isErr(last)) throw Error("error while decompressing a zstd file");
+    }
+    return o.pos;
+  }
+};
+Source sourceOf(Reader &r, Hasher *h = nullptr) {
+  // buffered: a NAR is read in many small pieces
+  auto buf = std::make_shared<std::vector<char>>(65536);
+  auto pos = std::make_shared<std::pair<size_t, size_t>>(0, 0);
+  return [&r, h, buf, pos](char *b, size_t n) {
+    while (n) {
+      if (pos->first == pos->second) {
+        pos->first = 0;
+        pos->second = r.read(buf->data(), buf->size());
+        if (!pos->second) throw Error("unexpected end of the archive");
+        if (h) h->update(buf->data(), pos->second);
+      }
+      size_t k = std::min(n, pos->second - pos->first);
+      memcpy(b, buf->data() + pos->first, k);
+      b += k, n -= k, pos->first += k;
+    }
+  };
+}
+
+// --- binary caches ---
+struct NarInfo {
+  PathInfo info;
+  Str cache, url, compression;
+  uint64_t fileSize = 0;
+};
+std::unordered_map<Str, std::optional<NarInfo>> narInfos;
+
+std::optional<NarInfo> parseNarInfo(const Str &text, const Str &path, const Str &cache) {
+  NarInfo n;
+  n.cache = cache;
+  n.compression = "bzip2";
+  bool sig = false;
+  try {
+    for (auto &l : splitStr(text, '\n')) {
+      size_t c = l.find(": ");
+      if (c == Str::npos) continue;
+      Str k = l.substr(0, c), v = trim(l.substr(c + 2));
+      if (k == "StorePath") n.info.path = v;
+      else if (k == "URL") n.url = v;
+      else if (k == "Compression") n.compression = v;
+      else if (k == "FileSize") n.fileSize = std::stoull(v);
+      else if (k == "NarHash") n.info.hash = parseHash(v);
+      else if (k == "NarSize") n.info.narSize = std::stoull(v);
+      else if (k == "References") {
+        for (auto &r : words(v)) n.info.refs.insert(storeDir + "/" + r);
+      } else if (k == "Deriver" && v != "unknown-deriver") n.info.deriver = storeDir + "/" + v;
+      else if (k == "Sig") n.info.sigs.push_back(v);
+      else if (k == "CA") n.info.ca = v;
+    }
+  } catch (std::exception &) {
+    warnMsg("bad .narinfo for '" + path + "' in " + cache);
+    return {};
+  }
+  for (auto &r : n.info.refs)
+    if (!isStorePath(r)) return {};
+  if (n.info.path != path || n.url.empty() || n.info.hash.algo != "sha256") return {};
+  Str fp = n.info.fingerprint();
+  for (auto &s : n.info.sigs) {
+    size_t c = s.find(':');
+    if (c == Str::npos) continue;
+    for (auto &k : conf.trustedKeys) try {
+        if (k.compare(0, c + 1, s, 0, c + 1) == 0 && verifyEd25519(fromBase64(k.substr(c + 1)), fromBase64(s.substr(c + 1)), fp)) sig = true;
+      } catch (Error &) {
+      }
+  }
+  if (!sig) {
+    warnMsg("ignoring '" + path + "' from '" + cache + "': it lacks a signature by a trusted key");
+    return {};
+  }
+  return n;
+}
+
+// asks the caches about PATHS, many in one curl process
+void queryNarInfos(const StrSet &paths) {
+  Strs todo;
+  for (auto &p : paths)
+    if (!narInfos.count(p)) todo.push_back(p);
+  if (conf.offline || !conf.substitute) {
+    for (auto &p : todo) narInfos[p] = {};
+    return;
+  }
+  for (auto &cache : conf.substituters) {
+    if (todo.empty()) break;
+    if (!startsWith(cache, "http://") && !startsWith(cache, "https://") && !startsWith(cache, "file://")) {
+      static StrSet told;
+      if (told.insert(cache).second) warnMsg("substituter '" + cache + "' is not supported (only http, https and file)");
+      continue;
+    }
+    Str base = cache.substr(0, cache.find('?'));
+    TmpDir t;
+    Str cfg;
+    for (auto &p : todo) {
+      Str h = p.substr(11, 32);
+      cfg += "url = \"" + base + "/" + h + ".narinfo\"\noutput = \"" + hostPath(t.path) + "/" + h + "\"\n";
+    }
+    RunOpts o;
+    o.input = cfg;
+    auto r = hostTry({"curl", "--silent", "--location", "--fail", "--parallel", "--parallel-max", "64", "--retry", "3", "--connect-timeout", "20", "--user-agent", "nfcxx-nix",
+                      "--write-out", "%{http_code} %{exitcode} %{url}\\n", "--config", "-"}, o);
+    Strs left;
+    std::unordered_map<Str, Str> code;
+    for (auto &l : splitStr(r.out, '\n')) {
+      auto w = words(l);
+      if (w.size() == 3) code[baseName(w[2]).substr(0, 32)] = w[0] + " " + w[1];
+    }
+    Str bad;
+    for (auto &p : todo) {
+      Str h = p.substr(11, 32), f = t.path + "/" + h;
+      auto &c = code[h];
+      if (endsWith(c, " 0") && exists(f)) {
+        if (auto n = parseNarInfo(readFile(f), p, base)) {
+          narInfos[p] = n;
+          continue;
+        }
+      } else if (!startsWith(c, "404") && !startsWith(c, "403") && !startsWith(c, "410") && !(startsWith(base, "file://") && endsWith(c, " 37"))) bad = c;
+      left.push_back(p);
+    }
+    if (!bad.empty()) warnMsg("cannot ask the binary cache '" + base + "' about some paths (HTTP status and curl exit code: " + bad + ")");
+    todo = left;
+  }
+  for (auto &p : todo) narInfos[p] = {};
+}
+
+Str lockFor(const Str &p) { return "/nix/var/nix/nfcxx-lock/" + p.substr(11, 32); }
+
+void download(const NarInfo &n) {
+  const Str &p = n.info.path;
+  FileLock l(lockFor(p));
+  if (store.valid(p)) return;
+  if (exists(p)) {   // copied by a run that was stopped before it registered the path
+    uint64_t size;
+    if (narHash(p, &size) == n.info.hash) return canonicalise(p);
+  }
+  Str url = n.url.find("://") == Str::npos ? n.cache + "/" + n.url : n.url;
+  if (verbosity) logMsg("copying path '" + p + "' from '" + n.cache + "'...");
+  for (int attempt = 1;; attempt++) try {
+      TmpDir t;
+      HostPipe c({"curl", "--silent", "--show-error", "--fail", "--location", "--retry", "3", "--connect-timeout", "20", "--speed-limit", "1", "--speed-time", "60",
+                  "--user-agent", "nfcxx-nix", "--", url});
+      FdReader raw(c.fd);
+      std::unique_ptr<Reader> dec, inner;
+      std::unique_ptr<HostPipe> prog;
+      Reader *r = &raw;
+      const Str &z = n.compression;
+      if (z == "xz") dec = std::make_unique<XzReader>(raw), r = dec.get();
+      else if (z == "zstd" && ZstdReader::available()) dec = std::make_unique<ZstdReader>(raw), r = dec.get();
+      else if (z == "bzip2" || z == "gzip" || z == "zstd" || z == "br") {
+        prog = std::make_unique<HostPipe>(Strs{z == "br" ? "brotli" : z, "-dc"}, c.fd);
+        dec = std::make_unique<FdReader>(prog->fd), r = dec.get();
+      } else if (z != "none") throw Error("unknown compression '" + z + "'");
+      Hasher h("sha256");
+      Error bad("");
+      bool failed = false;
+      try {
+        narRestore(sourceOf(*r, &h), t.path + "/x");
+        char b[4096];
+        while (size_t k = r->read(b, sizeof b)) h.update(b, k);
+      } catch (Error &e) {
+        bad = e, failed = true;
+      }
+      if (int st = c.wait()) throw Error("unable to download '" + url + "' (curl exit code " + std::to_string(st) + ")");
+      if (failed) throw bad;
+      if (h.size != n.info.narSize || !(h.finish() == n.info.hash)) throw Error("hash mismatch importing path '" + p + "' from '" + n.cache + "'");
+      installPath(t.path + "/x", p);
+      return;
+    } catch (Error &e) {
+      if (attempt == 3) throw Error("cannot copy '" + p + "' from '" + n.cache + "': " + e.what());
+      sleep((unsigned)attempt);
+    }
+}
+
+// --- the sandbox ---
+// The static busybox that Nix's own releases use as the sandbox's /bin/sh.
+Str sandboxShell() {
+  if (conf.system == "x86_64-linux" || conf.system == "i686-linux") return "/nix/store/l34zf9300cgydgsimmnxvjl9ivjn2yjc-busybox-1.36.1";
+  return "";
+}
+
+struct Mount {
+  Str from, to;
+  bool readOnly;
+};
+[[noreturn]] void childFail(const Str &m) {
+  dprintf(2, "nfcxx nix: setting up the build environment: %s: %s\n", m.c_str(), strerror(errno));
+  _exit(125);
+}
+void bindTo(const Mount &m) {
+  struct stat st;
+  if (lstat(m.from.c_str(), &st) < 0) childFail(m.from);
+  if (S_ISLNK(st.st_mode)) {
+    if (symlink(readLink(m.from).c_str(), m.to.c_str()) < 0) childFail(m.to);
+    return;
+  }
+  if (S_ISDIR(st.st_mode)) {
+    if (mkdir(m.to.c_str(), 0755) < 0 && errno != EEXIST) childFail(m.to);
+  } else {
+    int fd = open(m.to.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
+    if (fd < 0) childFail(m.to);
+    close(fd);
+  }
+  if (mount(m.from.c_str(), m.to.c_str(), nullptr, MS_BIND | MS_REC, nullptr) < 0) childFail("binding " + m.from);
+  if (m.readOnly) {
+    // the builder has the store owner's user id: only the mount keeps it from changing its inputs
+    struct statvfs v;
+    unsigned long f = MS_REMOUNT | MS_BIND | MS_RDONLY;
+    if (statvfs(m.to.c_str(), &v) == 0)
+      f |= (v.f_flag & ST_NOSUID ? MS_NOSUID : 0) | (v.f_flag & ST_NODEV ? MS_NODEV : 0) | (v.f_flag & ST_NOEXEC ? MS_NOEXEC : 0) |
+           (v.f_flag & ST_NOATIME ? MS_NOATIME : 0) | (v.f_flag & ST_RELATIME ? MS_RELATIME : 0);
+    if (mount(nullptr, m.to.c_str(), nullptr, f, nullptr) < 0) childFail("making " + m.from + " read-only");
+  }
+}
+struct Sandbox {
+  Str root, builder;
+  Strs args;
+  StrMap env;
+  std::vector<Mount> mounts;
+  bool network = false, linux32 = false, kvm = false;
+};
+[[noreturn]] void sandboxChild(const Sandbox &s, int logFd) {
+  dup2(logFd, 1), dup2(logFd, 2);
+  int uid = (int)getuid(), gid = (int)getgid();
+  prctl(PR_SET_PDEATHSIG, SIGKILL);
+  setsid();
+  if (unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWIPC | CLONE_NEWUTS | (s.network ? 0 : CLONE_NEWNET)) < 0) childFail("creating namespaces");
+  try {
+    setMaps(uid, gid, 1000, 100);
+  } catch (Error &e) {
+    childFail(e.what());
+  }
+  pid_t pid = fork();
+  if (pid < 0) childFail("fork");
+  if (pid) {
+    int st;
+    close(logFd), close(1), close(2);
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    _exit(WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
+  }
+  prctl(PR_SET_PDEATHSIG, SIGKILL);
+  if (!s.network) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    ifreq r{};
+    strcpy(r.ifr_name, "lo");
+    r.ifr_flags = IFF_UP | IFF_LOOPBACK | IFF_RUNNING;
+    if (fd >= 0) ioctl(fd, SIOCSIFFLAGS, &r), close(fd);
+  }
+  if (sethostname("localhost", 9) < 0 || setdomainname("(none)", 6) < 0) childFail("setting the host name");
+  if (mount("none", "/", nullptr, MS_REC | MS_PRIVATE, nullptr) < 0) childFail("making mounts private");
+  if (mount(s.root.c_str(), s.root.c_str(), nullptr, MS_BIND, nullptr) < 0) childFail("binding the root");
+  for (auto &m : s.mounts) bindTo(m);
+  Str dev = s.root + "/dev";
+  for (auto *d : {"null", "zero", "full", "random", "urandom", "tty"}) bindTo({Str("/dev/") + d, dev + "/" + d, false});
+  if (s.kvm && access("/dev/kvm", F_OK) == 0) bindTo({"/dev/kvm", dev + "/kvm", false});
+  mkdir((dev + "/shm").c_str(), 0777);
+  if (mount("none", (dev + "/shm").c_str(), "tmpfs", 0, "size=50%") < 0) childFail("mounting /dev/shm");
+  mkdir((dev + "/pts").c_str(), 0755);
+  if (mount("none", (dev + "/pts").c_str(), "devpts", 0, "newinstance,mode=0620,ptmxmode=0666") == 0) {
+    if (symlink("pts/ptmx", (dev + "/ptmx").c_str()) < 0) childFail("ptmx");
+  }
+  for (auto [a, b] : {std::pair{"/proc/self/fd", "/fd"}, {"/proc/self/fd/0", "/stdin"}, {"/proc/self/fd/1", "/stdout"}, {"/proc/self/fd/2", "/stderr"}})
+    if (symlink(a, (dev + b).c_str()) < 0) childFail(b);
+  // a container that masks parts of /proc does not allow a new one: the host's is bound then
+  if (mount("none", (s.root + "/proc").c_str(), "proc", 0, nullptr) < 0 && mount("/proc", (s.root + "/proc").c_str(), nullptr, MS_BIND | MS_REC, nullptr) < 0)
+    childFail("mounting /proc");
+  if (chdir(s.root.c_str()) < 0 || syscall(SYS_pivot_root, ".", ".") < 0 || umount2(".", MNT_DETACH) < 0 || chdir("/build") < 0) childFail("entering the root");
+  if (s.linux32) personality(PER_LINUX32);
+  int cur = personality(0xffffffff);
+  if (cur != -1) personality((unsigned long)cur | ADDR_NO_RANDOMIZE);
+  rlimit none{0, RLIM_INFINITY};
+  setrlimit(RLIMIT_CORE, &none);
+  prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+  umask(022);
+  int nul = open("/dev/null", O_RDONLY);
+  dup2(nul, 0);
+  syscall(SYS_close_range, 3u, ~0u, 0u);
+  signal(SIGPIPE, SIG_DFL);
+  sigset_t none2;
+  sigemptyset(&none2);
+  sigprocmask(SIG_SETMASK, &none2, nullptr);
+  std::vector<Str> e;
+  for (auto &[k, v] : s.env) e.push_back(k + "=" + v);
+  std::vector<char *> ev, av;
+  for (auto &x : e) ev.push_back(x.data());
+  ev.push_back(nullptr);
+  Str b = s.builder, b0 = baseName(b);
+  Strs args = s.args;
+  av.push_back(b0.data());
+  for (auto &x : args) av.push_back(x.data());
+  av.push_back(nullptr);
+  execve(b.c_str(), av.data(), ev.data());
+  dprintf(2, "nfcxx nix: executing '%s': %s\n", b.c_str(), strerror(errno));
+  _exit(1);
+}
+
+// the store paths whose hash part occurs in a NAR
+struct RefScan {
+  const std::unordered_map<std::string_view, const Str *> &want;
+  StrSet found;
+  Str tail;
+  static bool b32(unsigned char c) {
+    static const auto t = [] {
+      std::array<bool, 256> a{};
+      for (char x : Str("0123456789abcdfghijklmnpqrsvwxyz")) a[(unsigned char)x] = true;
+      return a;
+    }();
+    return t[c];
+  }
+  void scan(std::string_view s) {
+    for (size_t i = 0; i + 32 <= s.size();) {
+      size_t j = 32;
+      while (j && b32((unsigned char)s[i + j - 1])) j--;
+      if (j) {
+        i += j;
+        continue;
+      }
+      auto it = want.find(s.substr(i, 32));
+      if (it != want.end()) found.insert(*it->second);
+      i++;
+    }
+  }
+  void add(const char *p, size_t n) {
+    Str edge = tail + Str(p, std::min<size_t>(n, 31));
+    scan(edge);
+    scan({p, n});
+    if (n >= 31) tail.assign(p + n - 31, 31);
+    else {
+      tail.append(p, n);
+      if (tail.size() > 31) tail.erase(0, tail.size() - 31);
+    }
+  }
+};
+
+// --- attributes of a derivation, from its environment or its structured attributes ---
+struct DrvAttrs {
+  const Derivation &d;
+  std::optional<Json> js;
+  explicit DrvAttrs(const Derivation &x) : d(x) {
+    if (d.env.count("__json")) js = Json::parse(d.get("__json"));
+  }
+  bool flag(const Str &k, bool def = false) const {
+    if (js) {
+      auto *j = js->get(k);
+      return j && j->kind == Json::Bool ? j->b : def;
+    }
+    return d.env.count(k) ? d.get(k) == "1" : def;
+  }
+  std::optional<Strs> list(const Str &k) const {
+    if (js) {
+      auto *j = js->get(k);
+      if (!j || j->kind != Json::Array) return {};
+      Strs r;
+      for (auto &x : j->a) r.push_back(x.s);
+      return r;
+    }
+    if (!d.env.count(k)) return {};
+    return words(d.get(k));
+  }
+};
+
+Str registrationText(const StrSet &paths) {
+  Str r;
+  for (auto &p : paths) {
+    auto i = store.query(p);
+    r += p + "\n\n" + std::to_string(i->refs.size()) + "\n";
+    for (auto &x : i->refs) r += x + "\n";
+  }
+  return r;
+}
+Json closureJson(const StrSet &paths) {
+  Json l = Json::array();
+  for (auto &p : paths) {
+    auto i = store.query(p);
+    Json j = Json::object();
+    j["path"] = p, j["narHash"] = "sha256:" + i->hash.base32(), j["narSize"] = Json(i->narSize), j["valid"] = Json(true);
+    Json r = Json::array();
+    for (auto &x : i->refs) r.push(Json(x));
+    j["references"] = r;
+    uint64_t c = 0;
+    for (auto &x : store.closure({p})) c += store.query(x)->narSize;
+    j["closureSize"] = Json(c);
+    if (!i->ca.empty()) j["ca"] = i->ca;
+    l.push(j);
+  }
+  return l;
+}
+Str attrsShell(const Json &js) {
+  auto simple = [](const Json &j) -> std::optional<Str> {
+    switch (j.kind) {
+      case Json::String: return shellQuote(j.s);
+      case Json::Int: return std::to_string(j.i);
+      case Json::Float:
+        if (j.d == (double)(int64_t)j.d) return std::to_string((int64_t)j.d);
+        return {};
+      case Json::Null: return "''";
+      case Json::Bool: return j.b ? "1" : "";
+      default: return {};
+    }
+  };
+  Str r;
+  for (auto &[k, v] : js.o) {
+    if (k.empty() || isdigit((unsigned char)k[0]) || !std::all_of(k.begin(), k.end(), [](unsigned char c) { return isalnum(c) || c == '_'; })) continue;
+    if (auto s = simple(v)) r += "declare " + k + "=" + *s + "\n";
+    else if (v.kind == Json::Array || v.kind == Json::Object) {
+      Str x;
+      bool ok = true;
+      for (auto &e : v.a) {
+        auto s2 = simple(e);
+        if (!(ok = ok && s2)) break;
+        x += *s2 + " ";
+      }
+      if (ok)
+        for (auto &[n, e] : v.o) {
+          auto s2 = simple(e);
+          if (!(ok = ok && s2)) break;
+          x += "[" + shellQuote(n) + "]=" + *s2 + " ";
+        }
+      if (ok) r += Str("declare ") + (v.kind == Json::Array ? "-a " : "-A ") + k + "=(" + x + ")\n";
+    }
+  }
+  return r;
+}
+
+Str logFile(const Str &drv) {
+  Str b = baseName(drv);
+  return "/nix/var/log/nix/drvs/" + b.substr(0, 2) + "/" + b.substr(2);
+}
+
+Str locateLink(Str p) {   // follows a chain of links: /etc/resolv.conf often is one
+  struct stat st;
+  for (int i = 0; i < 40 && lstat(p.c_str(), &st) == 0 && S_ISLNK(st.st_mode); i++) {
+    Str t = readLink(p);
+    p = canonPath(t[0] == '/' ? t : dirName(p) + "/" + t);
+  }
+  return p;
+}
+
+struct TmpBuild {   // kept when asked: a failed build's directory
+  Str path;
+  bool keep = false;
+  TmpBuild() {
+    mkdirs("/nix/var/nix/builds");
+    Str t = "/nix/var/nix/builds/nix-build-XXXXXX";
+    if (!mkdtemp(t.data())) sysErr("creating a build directory");
+    path = t;
+  }
+  ~TmpBuild() {
+    if (!keep) try {
+        removeAll(path);
+      } catch (std::exception &) {
+      }
+  }
+};
+
+void checkRefs(const DrvAttrs &at, const Derivation &d, const Str &output, const PathInfo &info, const std::map<Str, PathInfo> &made) {
+  auto closure = [&] {
+    StrSet seen;
+    Strs todo{info.path};
+    while (!todo.empty()) {
+      Str p = todo.back();
+      todo.pop_back();
+      if (!seen.insert(p).second) continue;
+      const StrSet *refs = nullptr;
+      std::optional<PathInfo> q;
+      for (auto &[k, m] : made)
+        if (m.path == p) refs = &m.refs;
+      if (!refs) q = store.query(p), refs = &q->refs;
+      todo.insert(todo.end(), refs->begin(), refs->end());
+    }
+    return seen;
+  };
+  auto resolve = [&](const Strs &l) {
+    StrSet r;
+    for (auto &x : l) r.insert(d.outputs.count(x) ? d.outputs.at(x).path : x);
+    return r;
+  };
+  auto check = [&](const std::optional<Strs> &l, bool allowed, bool recursive, const char *name) {
+    if (!l) return;
+    StrSet spec = resolve(*l), have = recursive ? closure() : info.refs;
+    if (recursive && !allowed) have.erase(info.path);
+    if (recursive && allowed) have.erase(info.path);
+    Strs bad;
+    for (auto &r : have)
+      if ((spec.count(r) > 0) != allowed) bad.push_back(r);
+    if (!bad.empty()) throw Error("output '" + info.path + "' is not allowed to refer to the following paths (" + name + "):\n  " + joinStr("\n  ", bad));
+  };
+  auto run = [&](auto get) {
+    check(get("allowedReferences"), true, false, "allowedReferences");
+    check(get("disallowedReferences"), false, false, "disallowedReferences");
+    check(get("allowedRequisites"), true, true, "allowedRequisites");
+    check(get("disallowedRequisites"), false, true, "disallowedRequisites");
+  };
+  if (!at.js) return run([&](const char *k) { return at.list(k); });
+  auto *oc = at.js->get("outputChecks");
+  auto *c = oc ? oc->get(output) : nullptr;
+  if (!c) return;
+  run([&](const char *k) -> std::optional<Strs> {
+    auto *j = c->get(k);
+    if (!j || j->kind != Json::Array) return {};
+    Strs r;
+    for (auto &x : j->a) r.push_back(x.s);
+    return r;
+  });
+  if (auto *m = c->get("maxSize"); m && (int64_t)info.narSize > m->i) throw Error("path '" + info.path + "' is too large at " + std::to_string(info.narSize) + " bytes; limit is " + std::to_string(m->i));
+}
+
+void fetchurlBuiltin(const Derivation &d, const Str &out, const std::function<void(const Str &)> &log) {
+  Str url = d.get("url");
+  TmpDir t;
+  log("downloading '" + url + "'...\n");
+  Str f = t.path + "/f";
+  hostRun({"curl", "--silent", "--show-error", "--fail", "--location", "--retry", "4", "--connect-timeout", "20", "--user-agent", "nfcxx-nix", "--output", hostPath(f), "--", url});
+  if (d.get("unpack") == "1") {
+    int fd = open(f.c_str(), O_RDONLY | O_CLOEXEC);
+    char m[6] = {};
+    if (fd < 0 || pread(fd, m, 6, 0) < 0) sysErr("opening '" + f + "'");
+    FdReader raw(fd);
+    std::unique_ptr<XzReader> x;
+    if (!memcmp(m, "\xfd" "7zXZ", 5)) x = std::make_unique<XzReader>(raw);
+    narRestore(sourceOf(x ? (Reader &)*x : raw), out);
+    close(fd);
+  } else {
+    copyTree(f, out);
+    chmod(out.c_str(), d.get("executable") == "1" ? 0755 : 0644);
+  }
+}
+
+void buildDrv(const Str &drvPath) {
+  const Derivation &d = store.readDrv(drvPath);
+  std::vector<std::unique_ptr<FileLock>> locks;
+  {
+    std::map<Str, Str> l;
+    for (auto &[k, o] : d.outputs) l[lockFor(o.path)];
+    for (auto &[f, x] : l) locks.push_back(std::make_unique<FileLock>(f));
+  }
+  bool all = true;
+  for (auto &[k, o] : d.outputs) all &= store.valid(o.path);
+  if (all) return;
+  DrvAttrs at(d);
+  bool isBuiltin = startsWith(d.builder, "builtin:");
+  if (!isBuiltin) {
+    if (d.system != conf.system && std::find(conf.extraPlatforms.begin(), conf.extraPlatforms.end(), d.system) == conf.extraPlatforms.end())
+      throw Error("a '" + d.system + "' is required to build '" + drvPath + "', but I am a '" + conf.system + "'");
+    if (auto fs = at.list("requiredSystemFeatures"))
+      for (auto &f : *fs)
+        if (!conf.systemFeatures.count(f)) throw Error("the system feature '" + f + "' is required to build '" + drvPath + "', but it is not in 'system-features'");
+    if (at.flag("__noChroot")) throw Error("derivation '" + drvPath + "' has '__noChroot' set, which nfcxx nix does not support: every build is sandboxed");
+  }
+  logMsg("building '" + drvPath + "'...");
+
+  StrSet inputs = d.inputSrcs;
+  for (auto &[k, outs] : d.inputDrvs)
+    for (auto &o : outs) inputs.insert(store.readDrv(k).outputs.at(o).path);
+  inputs = store.closure(inputs);
+
+  TmpBuild tmp;
+  Str root = tmp.path + "/root";
+  mkdirs("/nix/var/log/nix/drvs/" + baseName(drvPath).substr(0, 2));
+  int lf = open(logFile(drvPath).c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  std::deque<Str> last;
+  Str line;
+  auto log = [&](const Str &s) {
+    if (lf >= 0 && write(lf, s.data(), s.size()) < 0) {}
+    for (char c : s) {
+      if (c != '\n') {
+        line += c;
+        continue;
+      }
+      size_t cr = line.rfind('\r');
+      if (cr != Str::npos) line = line.substr(cr + 1);
+      if (!startsWith(line, "@nix ")) {
+        if (conf.printLogs) logMsg(d.name + "> " + line);
+        last.push_back(line);
+        if (last.size() > 25) last.pop_front();
+      }
+      line.clear();
+    }
+  };
+  int status = 0;
+  if (isBuiltin) {
+    if (d.builder != "builtin:fetchurl") throw Error("unsupported builtin builder '" + d.builder.substr(8) + "'");
+    mkdirs(root + storeDir);
+    fetchurlBuiltin(d, root + d.outputs.at("out").path, log);
+  } else {
+    Sandbox s;
+    s.root = root;
+    s.network = d.fixed();
+    s.linux32 = d.system == "i686-linux" && conf.system != "i686-linux";
+    if (auto fs = at.list("requiredSystemFeatures")) s.kvm = std::count(fs->begin(), fs->end(), "kvm");
+    for (auto *x : {"/nix/store", "/build", "/tmp", "/etc", "/dev", "/proc", "/bin", "/usr"}) mkdirs(root + x);
+    chmod((root + "/tmp").c_str(), 01777);
+    writeFile(root + "/etc/passwd", "root:x:0:0:Nix build user:/build:/noshell\nnixbld:x:1000:100:Nix build user:/build:/noshell\nnobody:x:65534:65534:Nobody:/:/noshell\n");
+    writeFile(root + "/etc/group", "root:x:0:\nnixbld:!:100:\nnogroup:x:65534:\n");
+    writeFile(root + "/etc/hosts", "127.0.0.1 localhost\n::1 localhost\n");
+    if (d.fixed()) {
+      for (auto *f : {"resolv.conf", "services", "nsswitch.conf"})
+        if (access((Str("/etc/") + f).c_str(), R_OK) == 0) copyTree(locateLink(Str("/etc/") + f), root + "/etc/" + f);
+      unlink((root + "/etc/hosts").c_str());
+      copyTree(locateLink("/etc/hosts"), root + "/etc/hosts");
+    }
+    for (auto &p : inputs) s.mounts.push_back({p, root + p, true});
+    bool haveSh = false;
+    for (auto &x : conf.sandboxPaths) {
+      size_t e = x.find('=');
+      Str to = e == Str::npos ? x : x.substr(0, e), from = e == Str::npos ? x : x.substr(e + 1);
+      if (endsWith(from, "?")) {
+        from.pop_back();
+        if (e == Str::npos) to = from;
+        if (!exists(from)) continue;
+      }
+      mkdirs(dirName(root + to));
+      s.mounts.push_back({from, root + to, true});
+      haveSh |= to == "/bin/sh";
+    }
+    Str sh = sandboxShell();
+    if (!haveSh && !sh.empty() && store.valid(sh)) s.mounts.push_back({sh + "/bin/busybox", root + "/bin/sh", true});
+
+    // the environment
+    int cores = conf.cores > 0 ? conf.cores : (int)std::max(1u, std::thread::hardware_concurrency());
+    s.env = {{"PATH", "/path-not-set"}, {"HOME", "/homeless-shelter"}, {"NIX_STORE", storeDir}, {"NIX_BUILD_CORES", std::to_string(cores)}};
+    StrMap rewrite;
+    for (auto &[k, o] : d.outputs) rewrite["/" + hashString("sha256", "nix-output:" + k).base32()] = o.path;
+    auto rw = [&](Str x) {
+      for (auto &[a, b] : rewrite) x = replaceAll(x, a, b);
+      return x;
+    };
+    if (at.js) {
+      Json js = *at.js;
+      Json outs = Json::object();
+      for (auto &[k, o] : d.outputs) outs[k] = o.path;
+      js["outputs"] = outs;
+      if (auto *g = js.get("exportReferencesGraph"); g && g->kind == Json::Object)
+        for (auto &[k, v] : std::map<Str, Json>(g->o)) {
+          StrSet ps;
+          if (v.kind == Json::Array)
+            for (auto &x : v.a) ps.insert(toStorePath(x.s));
+          else ps.insert(toStorePath(v.s));
+          js[k] = closureJson(store.closure(ps));
+        }
+      js = Json::parse(rw(js.dump()));
+      writeFile(root + "/build/.attrs.json", js.dump());
+      writeFile(root + "/build/.attrs.sh", attrsShell(js));
+      s.env["NIX_ATTRS_JSON_FILE"] = "/build/.attrs.json", s.env["NIX_ATTRS_SH_FILE"] = "/build/.attrs.sh";
+    } else {
+      StrSet asFile;
+      for (auto &x : words(d.get("passAsFile"))) asFile.insert(x);
+      for (auto &[k, v] : d.env)
+        if (asFile.count(k)) {
+          Str n = ".attr-" + hashString("sha256", k).base32();
+          writeFile(root + "/build/" + n, rw(v));
+          s.env[k + "Path"] = "/build/" + n;
+        } else s.env[k] = rw(v);
+      auto g = words(d.get("exportReferencesGraph"));
+      for (size_t i = 0; i + 1 < g.size(); i += 2) {
+        if (g[i].find('/') != Str::npos) throw Error("invalid file name '" + g[i] + "' in 'exportReferencesGraph'");
+        writeFile(root + "/build/" + g[i], registrationText(store.closure({toStorePath(g[i + 1])})));
+      }
+    }
+    for (auto *k : {"NIX_BUILD_TOP", "TMPDIR", "TEMPDIR", "TMP", "TEMP", "PWD"}) s.env[k] = "/build";
+    s.env["NIX_LOG_FD"] = "2", s.env["TERM"] = "xterm-256color";
+    if (d.fixed()) {
+      s.env["NIX_OUTPUT_CHECKED"] = "1";
+      if (auto vars = at.list("impureEnvVars"))
+        for (auto &v : *vars)
+          if (const char *x = getenv(v.c_str())) s.env[v] = x;
+      // the host's certificates, when it has its own (a proxy that ends TLS), at a path the sandbox can hold
+      for (auto *v : {"NIX_SSL_CERT_FILE", "SSL_CERT_FILE"}) {
+        const char *x = getenv(v);
+        if (!x || access(x, R_OK) != 0) continue;
+        mkdirs(root + "/etc/ssl/certs");
+        writeFile(root + "/etc/ssl/certs/ca-certificates.crt", readFile(x));
+        s.env["NIX_SSL_CERT_FILE"] = s.env["SSL_CERT_FILE"] = "/etc/ssl/certs/ca-certificates.crt";
+        break;
+      }
+    }
+    s.builder = rw(d.builder);
+    for (auto &a : d.args) s.args.push_back(rw(a));
+
+    int p[2];
+    if (pipe2(p, O_CLOEXEC) < 0) sysErr("creating a pipe");
+    pid_t pid = fork();
+    if (pid < 0) sysErr("fork");
+    if (!pid) sandboxChild(s, p[1]);
+    close(p[1]);
+    char b[65536];
+    ssize_t n;
+    while ((n = read(p[0], b, sizeof b)) != 0) {
+      if (n > 0) log(Str(b, (size_t)n));
+      else if (errno != EINTR) break;
+    }
+    close(p[0]);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (!line.empty()) log("\n");
+  }
+  if (lf >= 0) close(lf);
+  auto tail = [&] {
+    Str r;
+    if (!conf.printLogs && !last.empty()) {
+      r = ";\n       last " + std::to_string(last.size()) + " log lines:";
+      for (auto &l : last) r += "\n       > " + l;
+      r += "\n       For full logs, run:\n         nfcxx nix log " + drvPath;
+    }
+    if (tmp.keep) r += "\n       the build directory was kept: " + hostPath(root + "/build");
+    return r;
+  };
+  if (status) {
+    tmp.keep = conf.keepFailed;
+    throw Error("builder for '" + drvPath + "' failed " + (WIFEXITED(status) ? "with exit code " + std::to_string(WEXITSTATUS(status)) : "due to signal " + std::to_string(WTERMSIG(status))) + tail());
+  }
+
+  // the outputs
+  std::unordered_map<std::string_view, const Str *> cand;
+  for (auto &p : inputs) cand[std::string_view(p).substr(11, 32)] = &p;
+  for (auto &[k, o] : d.outputs) cand[std::string_view(o.path).substr(11, 32)] = &o.path;
+  std::map<Str, PathInfo> made;
+  for (auto &[k, o] : d.outputs) {
+    Str f = root + o.path;
+    if (!exists(f)) throw Error("builder for '" + drvPath + "' failed to produce output path for output '" + k + "' at '" + o.path + "'" + tail());
+    canonicalise(f);
+    PathInfo i;
+    i.path = o.path, i.deriver = drvPath, i.ultimate = true;
+    RefScan scan{cand, {}, {}};
+    Hasher h("sha256");
+    narDump(f, [&](const char *p, size_t n) { h.update(p, n), scan.add(p, n); });
+    i.narSize = h.size, i.hash = h.finish(), i.refs = scan.found;
+    if (d.fixed()) {
+      bool rec = startsWith(o.hashAlgo, "r:");
+      Str algo = rec ? o.hashAlgo.substr(2) : o.hashAlgo;
+      struct stat st;
+      if (!rec && (lstat(f.c_str(), &st) < 0 || !S_ISREG(st.st_mode) || (st.st_mode & S_IXUSR)))
+        throw Error("output path '" + o.path + "' should be a non-executable regular file since recursive hashing is not enabled (one of outputHashMode={flat,text} is true)");
+      Hash got = !rec ? hashFile(algo, f) : algo == "sha256" ? i.hash : [&] {
+        Hasher x(algo);
+        narDump(f, [&](const char *p, size_t n) { x.update(p, n); });
+        return x.finish();
+      }();
+      if (got.hex() != o.hash)
+        throw Error("hash mismatch in fixed-output derivation '" + drvPath + "':\n         specified: " + parseHash(o.hash, algo).sri() + "\n            got:    " + got.sri());
+      if (!i.refs.empty()) throw Error("fixed-output derivation '" + drvPath + "' is not allowed to refer to other store paths, but its output refers to:\n  " + joinStr("\n  ", Strs(i.refs.begin(), i.refs.end())));
+      i.ca = "fixed:" + Str(rec ? "r:" : "") + algo + ":" + got.base32();
+    }
+    made[k] = i;
+  }
+  std::vector<PathInfo> reg;
+  for (auto &[k, i] : made) checkRefs(at, d, k, i, made);
+  for (auto &[k, i] : made)
+    if (!store.valid(i.path)) installPath(root + i.path, i.path), reg.push_back(i);
+  store.registerPaths(reg);
+}
+}  // namespace
+
+Str buildLog(const Str &drv) {
+  Str f = logFile(drv);
+  return exists(f) ? readFile(f) : "";
+}
+
+static Str mib(uint64_t n) {
+  char b[32];
+  snprintf(b, sizeof b, "%.1f MiB", (double)n / 1048576);
+  return b;
+}
+
+void realise(const StrSet &want, const BuildOpts &opt) {
+  // what to copy and what to build: one round of questions to the caches for each level of the graph
+  std::map<Str, StrSet> todoDrv;   // derivation -> outputs
+  StrSet todoPath, copy, seenPath;
+  std::map<Str, StrSet> asked;
+  std::set<Str> build;
+  auto needDrv = [&](const Str &drv, const Str &o) {
+    if (asked[drv].insert(o).second) todoDrv[drv].insert(o);
+  };
+  auto needPath = [&](const Str &p) {
+    if (seenPath.insert(p).second) todoPath.insert(p);
+  };
+  for (auto &w : want) {
+    size_t e = w.find('!');
+    if (e == Str::npos) needPath(w);
+    else needDrv(w.substr(0, e), w.substr(e + 1));
+  }
+  auto planBuild = [&](const Str &drv) {
+    if (!build.insert(drv).second) return;
+    const Derivation &d = store.readDrv(drv);
+    for (auto &[k, outs] : d.inputDrvs)
+      for (auto &o : outs) needDrv(k, o);
+    for (auto &p : d.inputSrcs) needPath(p);
+    if (!startsWith(d.builder, "builtin:") && conf.sandboxPaths.empty()) {
+      Str sh = sandboxShell();
+      if (!sh.empty() && !conf.offline) needPath(sh);
+    }
+  };
+  while (!todoDrv.empty() || !todoPath.empty()) {
+    auto drvs = std::move(todoDrv);
+    auto paths = std::move(todoPath);
+    todoDrv.clear(), todoPath.clear();
+    StrSet query;
+    std::vector<std::pair<Str, StrSet>> open;   // derivations with outputs that are not here
+    for (auto &[drv, outs] : drvs) {
+      if (!store.valid(drv)) throw Error("derivation '" + drv + "' is not in the store");
+      const Derivation &d = store.readDrv(drv);
+      StrSet missing;
+      for (auto &o : outs) {
+        auto it = d.outputs.find(o);
+        if (it == d.outputs.end()) throw Error("derivation '" + drv + "' does not have wanted output '" + o + "'");
+        if (!store.valid(it->second.path)) missing.insert(it->second.path);
+      }
+      if (missing.empty()) continue;
+      DrvAttrs at(d);
+      if (at.flag("allowSubstitutes", true)) query.insert(missing.begin(), missing.end());
+      else
+        for (auto &m : missing) narInfos.emplace(m, std::nullopt);
+      open.push_back({drv, missing});
+    }
+    StrSet absent;
+    for (auto &p : paths)
+      if (!store.valid(p)) query.insert(p), absent.insert(p);
+    queryNarInfos(query);
+    auto take = [&](const Str &p) {
+      copy.insert(p);
+      for (auto &r : narInfos[p]->info.refs)
+        if (r != p) needPath(r);
+    };
+    for (auto &[drv, missing] : open) {
+      bool have = true;
+      for (auto &m : missing) have &= narInfos[m].has_value();
+      if (have)
+        for (auto &m : missing) take(m);
+      else planBuild(drv);
+    }
+    for (auto &p : absent) {
+      if (narInfos[p]) take(p);
+      else if (Str dr = store.outputDeriver(p); !dr.empty()) planBuild(dr);
+      else if (p != sandboxShell()) throw Error("path '" + p + "' does not exist in the store, and no binary cache has it");
+    }
+  }
+  // an output that is built and was also found in a cache is not copied
+  for (auto &b : build)
+    for (auto &[k, o] : store.readDrv(b).outputs) copy.erase(o.path);
+
+  if (!build.empty() && (opt.dryRun || verbosity || build.size() > 1)) {
+    Str m = build.size() == 1 ? "this derivation will be built:" : "these " + std::to_string(build.size()) + " derivations will be built:";
+    for (auto &b : build) m += "\n  " + b;
+    logMsg(m);
+  }
+  if (!copy.empty()) {
+    uint64_t dl = 0, un = 0;
+    for (auto &p : copy) dl += narInfos[p]->fileSize, un += narInfos[p]->info.narSize;
+    Str m = (copy.size() == 1 ? "this path" : "these " + std::to_string(copy.size()) + " paths") + " will be fetched (" + mib(dl) + " download, " + mib(un) + " unpacked)";
+    if (opt.dryRun || verbosity) {
+      m += ":";
+      for (auto &p : copy) m += "\n  " + p;
+    }
+    logMsg(m);
+  }
+  if (opt.dryRun) return;
+
+  if (!copy.empty()) {
+    // copied in parallel; a path is registered once all that it refers to is
+    std::vector<Str> order(copy.begin(), copy.end());
+    std::stable_sort(order.begin(), order.end(), [](auto &a, auto &b) { return narInfos[a]->fileSize > narInfos[b]->fileSize; });   // large ones first
+    std::mutex mu;
+    StrSet done;
+    std::function<void()> flush = [&] {
+      std::vector<PathInfo> reg;
+      bool more = true;
+      StrSet now;
+      while (more) {
+        more = false;
+        for (auto &p : done) {
+          if (now.count(p)) continue;
+          auto &i = narInfos[p]->info;
+          bool ok = true;
+          for (auto &r : i.refs) ok &= r == p || now.count(r) || !copy.count(r);
+          if (ok) reg.push_back(i), now.insert(p), more = true;
+        }
+      }
+      if (reg.empty()) return;
+      store.registerPaths(reg);
+      for (auto &p : now) done.erase(p), copy.erase(p);
+    };
+    size_t left = order.size();
+    try {
+      parallelFor(order.size(), conf.downloads, [&](size_t i) {
+        download(*narInfos.at(order[i]));
+        std::lock_guard<std::mutex> g(mu);
+        done.insert(order[i]);
+        if (--left % 16 == 0) flush();
+      });
+    } catch (...) {
+      flush();   // what is complete stays
+      throw;
+    }
+    if (!done.empty()) throw Error("the binary cache's references form a cycle");
+  }
+  if (build.empty()) return;
+
+  // builds, each when its inputs are there
+  std::map<Str, StrSet> waits, users;
+  for (auto &b : build)
+    for (auto &[k, outs] : store.readDrv(b).inputDrvs)
+      if (build.count(k)) waits[b].insert(k), users[k].insert(b);
+  std::deque<Str> ready;
+  for (auto &b : build)
+    if (!waits.count(b)) ready.push_back(b);
+  std::mutex mu;
+  std::condition_variable cv;
+  size_t running = 0;
+  Strs errors;
+  auto work = [&] {
+    std::unique_lock<std::mutex> l(mu);
+    for (;;) {
+      cv.wait(l, [&] { return !ready.empty() || !running; });
+      if (ready.empty()) return;
+      Str b = ready.front();
+      ready.pop_front();
+      running++;
+      l.unlock();
+      Str err;
+      try {
+        buildDrv(b);
+      } catch (std::exception &e) {
+        err = e.what();
+      }
+      l.lock();
+      running--;
+      if (err.empty()) {
+        for (auto &u : users[b])
+          if (waits[u].erase(b), waits[u].empty()) ready.push_back(u);
+      } else {
+        errors.push_back(err);
+        if (!conf.keepGoing) ready.clear();
+      }
+      cv.notify_all();
+    }
+  };
+  std::vector<std::thread> t;
+  for (size_t i = 1; i < std::min<size_t>(build.size(), (size_t)conf.maxJobs); i++) t.emplace_back(work);
+  work();
+  for (auto &x : t) x.join();
+  if (!errors.empty()) throw Error(joinStr("\nerror: ", errors));
+}
