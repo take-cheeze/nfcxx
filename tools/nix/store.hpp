@@ -18,6 +18,7 @@ Hash narHash(const Str &path, uint64_t *size = nullptr, const PathFilter &filter
 void copyTree(const Str &from, const Str &to, const PathFilter &filter = nullptr);   // what a NAR keeps: exec bits and links
 void canonicalise(const Str &path);   // read-only modes and mtime 1
 void installPath(const Str &tmp, const Str &path);   // canonicalises TMP and moves it to PATH
+void replacePath(const Str &tmp, const Str &path);   // the same where a valid path is: it is away for a moment only
 
 bool isStorePath(const Str &p);        // exactly /nix/store/<hash>-<name>
 Str toStorePath(const Str &p);         // the store path that P is in, or throws
@@ -39,7 +40,11 @@ struct PathInfo {
   bool ultimate = false;
   int64_t time = 0;   // of registration
   Str fingerprint() const;
+  bool contentAddressed() const;   // the path is the one of its "ca"; one that refers to itself does not count
+  size_t trustedSigs() const;      // by how many of the trusted keys it is signed; SIZE_MAX when it is content-addressed
 };
+
+void checkContents(const PathInfo &i, const Str &file);   // throws when FILE is not what I's content address names
 
 struct DrvOutput {
   Str path, hashAlgo, hash;   // hashAlgo has the "r:" prefix for recursive fixed outputs
@@ -65,6 +70,10 @@ struct Store {
   bool valid(const Str &path);
   std::optional<PathInfo> query(const Str &path);
   void registerPaths(const std::vector<PathInfo> &infos);
+  bool noDrvs = false;   // --read-only: derivations get their paths and are not written
+  StrSet referrers(const Str &path);
+  size_t addSigs(const Str &path, const Strs &sigs);   // how many are new
+  void update(const PathInfo &i);                      // its contents: for a path that was repaired
   void remove(const StrSet &paths);   // unregisters and deletes
   StrSet allPaths();
   StrSet closure(const StrSet &paths);

@@ -9,17 +9,20 @@
 
 #include <algorithm>
 #include <climits>
+#include <regex>
 
 #include "build.hpp"
 #include "flake.hpp"
 #include "helper.hpp"
 #include "shell.hpp"
+#include "storecmd.hpp"
 
 extern char **environ;
 
 namespace {
 const char *usage = R"(usage: nfcxx nix [OPTIONS] COMMAND ...
 
+  search REF REGEX...               find packages by name and description (--exclude RE)
   build [REF#ATTR[^OUTPUTS]]...     build packages; ./result links to them
   develop [REF#ATTR] [-c CMD...]    a shell with a package's or devShell's build environment
     --phase NAME, or --unpack --configure --build --check --install --installcheck: run a phase of the build there
@@ -34,7 +37,10 @@ const char *usage = R"(usage: nfcxx nix [OPTIONS] COMMAND ...
   flake show|metadata|lock|update|check|init|new|archive|prefetch|prefetch-inputs|clone
   registry list|add|remove|pin|resolve
   nix-shell -p PKG... [--run CMD] [--pure]   a shell with packages of <nixpkgs>; also: nix-shell [FILE] [-A ATTR]
-  derivation show, path-info, log, hash file|path|convert, store gc|add|prefetch-file
+  derivation show, path-info, log, hash file|path|convert, why-depends REF#ATTR REF#ATTR
+  copy --to|--from STORE [REF#ATTR]...   a file:// binary cache (--from: also https://) or another store's directory
+  store gc|delete|verify|repair|optimise|sign|add|prefetch-file|ls|cat|dump-path|diff-closures|path-from-hash-part|info
+  key generate-secret|convert-secret-to-public
   enter [-- CMD...]                 a shell or command that sees the private store at /nix/store
 
 The store is in $NFCXX_NIX_STORE, or --store DIR, or ~/.local/share/nfcxx/nix. No daemon and no root are needed.
@@ -61,6 +67,9 @@ struct Args {
   std::vector<std::pair<Str, Str>> registry;   // --override-flake FROM TO and, with FROM "", --inputs-from TO
   Str registryFile, dest;
   std::vector<std::pair<Str, Str>> autoArgs;   // name, expression
+  bool fromStdin = false;
+  Str writeTo;
+  Strs regex;
 };
 Args A;
 Str command;
@@ -249,7 +258,7 @@ Built target(const Item &i) {
   }
   throw Error("'" + i.text + "' (" + i.attr + ") is not a derivation or a store path but " + typeName(*i.v));
 }
-Strs argsOr(const Strs &def) { return A.pos.empty() ? def : A.pos; }
+Strs argsOr(const Strs &def) { return A.pos.empty() && !A.fromStdin ? def : A.pos; }
 
 StrMap environment() {
   StrMap r;
@@ -306,7 +315,7 @@ int cmdBuild() {
       if (!b.plain.empty()) puts(b.plain.c_str());
     }
   }
-  if (A.json) puts(j.dump().c_str());
+  if (A.json) puts(jsonText(j).c_str());
   return 0;
 }
 
@@ -321,10 +330,26 @@ int cmdEval() {
     v = new Value(r);
   }
   CtxSet c;
-  if (A.raw) {
+  if (!A.writeTo.empty()) {
+    if (A.raw || A.json) throw Error("--write-to cannot be combined with --raw or --json");
+    if (exists(A.writeTo)) throw Error("path '" + A.writeTo + "' already exists");
+    std::function<void(Value &, const Str &)> write = [&](Value &x, const Str &p) {
+      force(x);
+      if (x.tag() == tString) return writeFile(p, x.sv());
+      if (x.tag() != tAttrs) throw Error("value for '" + p + "' is not a string or an attribute set but " + typeName(x));
+      if (mkdir(p.c_str(), 0777) < 0) sysErr("creating directory '" + p + "'");
+      for (auto *a : x.at->sorted()) {
+        Str n = symName(a->name);
+        if (n.empty() || n == "." || n == ".." || n.find('/') != Str::npos || n.find('\0') != Str::npos) throw Error("'" + n +
+            "' is not a file name");
+        write(*a->v, p + "/" + n);
+      }
+    };
+    write(*v, A.writeTo);
+  } else if (A.raw) {
     Str s = coerceStr(*v, c, 0);
     fwrite(s.data(), 1, s.size(), stdout);
-  } else if (A.json) puts(toJson(*v, c, 0).dump().c_str());
+  } else if (A.json) puts(jsonText(toJson(*v, c, 0)).c_str());
   else {
     if (!isDerivation(*v)) {
       std::set<const void *> seen;
@@ -529,7 +554,7 @@ int flakeMetadata() {
     for (auto *k : {"revCount", "lastModified"})
       if (l.get(k)) j[k] = *l.get(k);
     j["locks"] = f.lock;
-    puts(j.dump().c_str());
+    puts(jsonText(j).c_str());
     return 0;
   }
   printf("Resolved URL:  %s\n", showRef(res).c_str());
@@ -654,7 +679,7 @@ int flakeShow() {
   };
   Node n;
   walk(*outs, {}, top, n);
-  if (A.json) return puts(top.dump().c_str()), 0;
+  if (A.json) return puts(jsonText(top).c_str()), 0;
   printf("%s\n", showRef(fl->src.locked).c_str());
   std::function<void(const Node &, const Str &)> print = [&](const Node &x, const Str &pre) {
     for (size_t i = 0; i < x.kids.size(); i++) {
@@ -796,7 +821,7 @@ int flakeArchive() {
   };
   Json j = Json::object();
   j["path"] = f.src.path, j["inputs"] = go(*lockTree(f.lock));
-  if (A.json) puts(j.dump().c_str());
+  if (A.json) puts(jsonText(j).c_str());
   return 0;
 }
 int cmdFlake() {
@@ -831,7 +856,7 @@ int cmdFlake() {
     Json j = Json::object();
     j["storePath"] = f.path, j["hash"] = store.query(f.path)->hash.sri(), j["locked"] = f.locked, j["original"] = in;
     j["locked"].o.erase("narHash");
-    if (A.json) puts(j.dump().c_str());
+    if (A.json) puts(jsonText(j).c_str());
     else logMsg("Downloaded '" + showRef(f.locked) + "' to '" + f.path + "' (hash '" + j.str("hash") + "').");
     return 0;
   }
@@ -880,44 +905,7 @@ int cmdDerivation() {
   }
   Json r = Json::object();
   r["derivations"] = j, r["version"] = Json(4);
-  puts(r.dump(isatty(1) ? 2 : -1).c_str());
-  return 0;
-}
-int cmdPathInfo() {
-  StrSet ps;
-  for (auto &a : argsOr({(A.expr || A.file) ? "" : "."})) {
-    Item i = resolve(a, pkgPrefixes, pkgDefaults);
-    if (A.derivation && i.v) ps.insert(drvPathOf(*i.v));
-    else {
-      Built b = target(i);
-      for (auto &[k, p] : b.outs) ps.insert(p);
-      if (!b.plain.empty()) ps.insert(b.plain);
-    }
-  }
-  if (A.recursive) ps = store.closure(ps);
-  Json j = Json::object();
-  for (auto &p : ps) {
-    auto i = store.query(p);
-    if (!i && A.json) {
-      j[p] = Json();
-      continue;
-    }
-    if (!i) throw Error("path '" + p + "' is not valid");
-    uint64_t c = 0;
-    if (A.closureSize)
-      for (auto &x : store.closure({p})) c += store.query(x)->narSize;
-    if (A.json) {
-      Json x = Json::object();
-      x["narHash"] = i->hash.sri(), x["narSize"] = Json(i->narSize), x["references"] = Json::array(), x["ultimate"] = Json(i->ultimate), x["signatures"] = Json::array();
-      for (auto &r : i->refs) x["references"].push(Json(r));
-      for (auto &r : i->sigs) x["signatures"].push(Json(r));
-      x["deriver"] = i->deriver.empty() ? Json() : Json(i->deriver), x["ca"] = i->ca.empty() ? Json() : Json(i->ca);
-      x["registrationTime"] = Json(i->time), x["storeDir"] = storeDir, x["version"] = Json(1);
-      if (A.closureSize) x["closureSize"] = Json(c);
-      j[p] = x;
-    } else printf("%s%s%s\n", p.c_str(), A.size ? ("\t" + std::to_string(i->narSize)).c_str() : "", A.closureSize ? ("\t" + std::to_string(c)).c_str() : "");
-  }
-  if (A.json) puts(j.dump().c_str());
+  puts(jsonText(r).c_str());
   return 0;
 }
 int cmdLog() {
@@ -951,115 +939,42 @@ int cmdHash() {
   return 0;
 }
 
-int storeGc(int lockFd) {
-  if (flock(lockFd, LOCK_EX | LOCK_NB) < 0) {
-    logMsg("waiting for other nix processes to end...");
-    flock(lockFd, LOCK_EX);
-  }
-  StrSet live;
-  auto add = [&](Str p) {
-    if (startsWith(p, storeRoot + "/nix/store/")) p = p.substr(storeRoot.size());
-    if (!inStore(p)) return false;
-    Str s = p.substr(0, p.find('/', 11));
-    if (isStorePath(s) && store.valid(s)) live.insert(s);
-    return true;
-  };
-  std::function<void(const Str &, int)> roots = [&](const Str &p, int depth) {
-    struct stat st;
-    if (depth > 10 || lstat(p.c_str(), &st) < 0) return;
-    if (S_ISDIR(st.st_mode)) {
-      for (auto &n : listDir(p)) roots(p + "/" + n, depth + 1);
-    } else if (S_ISLNK(st.st_mode)) {
-      Str t = readLink(p);
-      if (add(t)) return;
-      t = canonPath(t[0] == '/' ? t : dirName(p) + "/" + t);
-      if (!exists(t)) {
-        if (startsWith(p, "/nix/var/nix/gcroots/auto/")) unlink(p.c_str());   // its result link is gone
-      } else roots(t, depth + 1);
+// --- for storecmd.cpp ---
+StrSet pathsOf(const Strs &args, bool build, bool drv, bool def) {
+  StrSet want, r;
+  for (auto &a : args.empty() && def ? Strs{(A.expr || A.file) ? "" : "."} : args) {
+    Item i = resolve(a, pkgPrefixes, pkgDefaults);
+    if (drv) {
+      Str d = i.v ? drvPathOf(*i.v) : endsWith(i.storePath, ".drv") ? i.storePath : store.query(i.storePath) ? store.query(i.storePath)->deriver : "";
+      if (d.empty() || (!i.v && !store.valid(d))) throw Error("the derivation that made '" + i.storePath + "' is not in the store");
+      r.insert(d);
+      continue;
     }
-  };
-  roots("/nix/var/nix/gcroots", 0);
-  roots("/nix/var/nix/profiles", 0);
-  // what running programs use: their mappings, programs and environments
-  for (auto &n : listDir("/proc")) {
-    if (n.find_first_not_of("0123456789") != Str::npos) continue;
-    Str all;
-    for (auto *f : {"/maps", "/environ", "/cmdline"}) try {
-        all += readFile("/proc/" + n + f) + "\n";
-      } catch (Error &) {
-      }
-    for (size_t p = 0; (p = all.find("/nix/store/", p)) != Str::npos; p += 11) {
-      size_t e = p + 11;
-      while (e < all.size() && (isalnum((unsigned char)all[e]) || (all[e] && strchr("+-._?=", all[e])))) e++;
-      add(all.substr(p, e - p));
-    }
+    Built b = target(i);
+    want.merge(wantOf(b));
+    for (auto &[k, p] : b.outs) r.insert(p);
+    if (!b.plain.empty()) r.insert(b.plain);
   }
-  // what running processes of stock Nix use: each has a list of paths, locked while it lives. They add to it only while nobody
-  // collects. A path can be one that is being made, with files beside it that have the same hash part in their names.
-  StrSet busy;
-  for (auto &n : listDir("/nix/var/nix/temproots")) {
-    Str f = "/nix/var/nix/temproots/" + n;
-    int fd = open(f.c_str(), O_RDWR | O_CLOEXEC);
-    if (fd < 0) continue;
-    if (flock(fd, LOCK_EX | LOCK_NB) == 0) {   // its process is gone
-      unlink(f.c_str());
-      if (write(fd, "d", 1) < 0) {}
-    } else {
-      Str all = readFile(f);
-      for (size_t p = 0, e; (e = all.find('\0', p)) != Str::npos; p = e + 1) {
-        Str s = all.substr(p, e - p);
-        if (isStorePath(s)) busy.insert(s.substr(11, 32)), add(s);
-      }
-    }
-    close(fd);
-  }
-  auto locked = [](const Str &p) {
-    int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    bool r = fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) < 0;
-    if (fd >= 0) close(fd);
-    return r;
-  };
-  live = store.closure(live);
-  StrSet dead;
-  uint64_t bytes = 0;
-  for (auto &p : store.allPaths())
-    if (!live.count(p)) dead.insert(p), bytes += store.query(p)->narSize;
-  if (A.dryRun) {
-    for (auto &p : dead) puts(p.c_str());
-  } else {
-    store.remove(dead);
-    for (auto &n : listDir(storeDir))   // left by interrupted runs
-      if (n != ".links" && !live.count(storeDir + "/" + n) && !busy.count(n.substr(0, 32)) && !locked(storeDir + "/" + n)) removeAll(storeDir + "/" + n);
-    for (Str d : {"/nix/var/nix/tmp/", "/nix/var/nix/builds/nfcxx-"})   // stock Nix has its own folders in builds
-      if (exists(dirName(d + "x")))
-        for (auto &n : listDir(dirName(d + "x")))
-          if (Str f = dirName(d + "x") + "/" + n; startsWith(f, d)) removeAll(f);
-  }
-  printf("%zu store paths %s, %.1f MiB\n", dead.size(), A.dryRun ? "would be deleted" : "deleted", (double)bytes / 1048576);
-  return 0;
+  if (build) realise(want);
+  return r;
 }
-int cmdStore(int lockFd) {
-  Str s = A.pos.empty() ? "" : A.pos[0];
-  if (!A.pos.empty()) A.pos.erase(A.pos.begin());
-  if (s == "gc") return storeGc(lockFd);
-  if (s == "add" || s == "add-path" || s == "add-file") {
-    for (auto &p : A.pos) puts(store.addPath(A.name.empty() ? baseName(absPath(p)) : A.name, absPath(p), s != "add-file").c_str());
-    return 0;
+std::vector<std::pair<Strs, Value *>> searchFrom(const Str &arg) {
+  size_t hash = arg.find('#');
+  if (A.expr || A.file) return {{attrPathOf(arg), resolve(arg, {}, {}).v}};
+  Str frag = hash == Str::npos ? "" : percentDecode(arg.substr(hash + 1));
+  Value *root;
+  auto fl = openFlake(hash == 0 ? "." : arg.substr(0, hash), root);
+  Strs tried{"packages.@", "legacyPackages.@"};
+  if (!frag.empty()) tried = frag[0] == '.' ? Strs{frag.substr(1)} : Strs{"packages.@." + frag, "legacyPackages.@." + frag, frag};
+  std::vector<std::pair<Strs, Value *>> r;
+  for (auto &t : tried) {
+    t = replaceAll(t, "@", conf.system);
+    if (Value *v = findPath(root, attrPathOf(t))) r.push_back({attrPathOf(t), v});
   }
-  if (s == "prefetch-file" && !A.pos.empty()) {
-    TmpDir t;
-    downloadFile(A.pos[0], t.path + "/a");
-    Str p = store.addPath(A.name.empty() ? baseName(A.pos[0]) : A.name, t.path + "/a", false);
-    Str h = hashFile("sha256", p).sri();
-    if (A.json) {
-      Json j = Json::object();
-      j["hash"] = h, j["storePath"] = p;
-      puts(j.dump().c_str());
-    } else logMsg("Downloaded '" + A.pos[0] + "' to '" + p + "' (hash '" + h + "').");
-    return 0;
-  }
-  throw Error("supported 'nix store' subcommands: gc, add, add-file, prefetch-file");
+  if (r.empty()) throw Error("flake '" + showRef(fl->original) + "' does not provide attribute '" + joinStr("' or '", tried) + "'");
+  return r;
 }
+
 // --- nix profile: scripts/nfcxx-nix-profile.rb, which has the protocol; here is what needs the evaluator and the store ---
 
 // the name of a new element: the last part of its attribute path, or its flake's; "" when neither says one
@@ -1096,7 +1011,7 @@ Json profileBuild(const Json &q) {
       }
       one(text);
     }
-  if (!upgrade && items.empty()) one((A.expr || A.file) ? "" : ".");
+  if (!upgrade && items.empty() && !A.fromStdin) one((A.expr || A.file) ? "" : ".");
   realise(want);
   Json r = Json::array();
   for (auto &[i, b] : items) {
@@ -1141,7 +1056,20 @@ int cmdProfile() {
   for (size_t i = 1; i < A.pos.size(); i++) names.push(Json(A.pos[i]));
   c["sub"] = Json(A.pos.empty() ? "" : A.pos[0]), c["names"] = names, c["all"] = Json(A.all), c["json"] = Json(A.json), c["dryRun"] = Json(A.dryRun);
   c["priority"] = A.priority ? Json(*A.priority) : Json(), c["to"] = A.generation ? Json(*A.generation) : Json(), c["olderThan"] = Json(A.olderThan);
+  c["regex"] = Json::array(), c["pretty"] = Json(jsonPretty < 0 ? (bool)isatty(1) : jsonPretty > 0);
+  for (auto &r : A.regex) c["regex"].push(Json(r));
   c["tmp"] = Json(tmp.path);
+  helperOps["profileMatch"] = [](const Json &q) {   // the names that a regular expression matches as a whole
+    Json r = Json::array();
+    try {
+      std::regex re(q.str("regex"), std::regex::extended | std::regex::icase);
+      for (auto &n : q.get("names")->a)
+        if (std::regex_match(n.s, re)) r.push(n);
+    } catch (std::regex_error &e) {
+      throw Error("invalid regular expression '" + q.str("regex") + "': " + e.what());
+    }
+    return r;
+  };
   helperOps["profileBuild"] = profileBuild, helperOps["profileInstall"] = profileInstall;
   helperCall("profile", c);
   return 0;
@@ -1161,6 +1089,12 @@ void parseArgs(Strs in) {
     return in[++i];
   };
   for (; i < in.size(); i++) {
+    // -rS is -r -S; nix-shell has -IPATH
+    if (Str f = in[i]; command != "nix-shell" && f.size() > 2 && f[0] == '-' &&
+                       std::all_of(f.begin() + 1, f.end(), [](char c) { return isalpha((unsigned char)c); })) {
+      in[i] = f.substr(0, 2);
+      for (size_t k = f.size() - 1; k > 1; k--) in.insert(in.begin() + (long)i + 1, Str("-") + f[k]);
+    }
     const Str a = in[i];
     if (command == "nix-shell" && a.size() > 1 && a[0] == '-' && a != "--" && nixShellFlag(A.nixShell, a, val)) continue;
     const bool withEnv = command == "develop" || command == "shell" || command == "env" || command == "run" || command == "enter";
@@ -1187,9 +1121,10 @@ void parseArgs(Strs in) {
         if (!x.empty()) r.push_back(x);
       return r;
     };
+    if (storeFlag(command, A.pos, a, [&] { return val(a); })) continue;
     if (a == "--help" || a == "-h") fputs(usage, stdout), exit(0);
     else if (a == "--version") printf("nix (nfcxx) 2.34.6\n"), exit(0);
-    else if (a == "--store") storeRoot = absPath(val(a));
+    else if (a == "--store") storeRoot = storeDirArg(val(a));
     else if (a == "--option") {
       Str k = val(a);
       conf.set(k, val(a));
@@ -1240,11 +1175,18 @@ void parseArgs(Strs in) {
     else if (a == "--arg") {
       Str k = val(a);
       A.autoArgs.push_back({k, val(a)});
-    } else if (a == "--argstr") {
+    } else if (a == "--argstr" || a == "--arg-from-file" || a == "--arg-from-stdin") {
       Str k = val(a), v;
-      jsonQuote(v, val(a));
-      A.autoArgs.push_back({k, replaceAll(v, "${", "\\${")});
-    } else if (a == "--out-link" || a == "-o") A.outLink = val(a);
+      jsonQuote(v, a == "--argstr" ? val(a) : readFile(a == "--arg-from-stdin" ? "/dev/stdin" : absPath(val(a))));
+      A.autoArgs.push_back({k, replaceAll(v, "$", "\\$")});
+    } else if (a == "--pretty" || a == "--no-pretty") jsonPretty = a == "--pretty";
+    else if (a == "--stdin" && StrSet{"build", "shell", "env", "derivation", "profile"}.count(command)) {
+      for (auto &w : words(readFile("/dev/stdin"))) A.pos.push_back(w);
+      A.fromStdin = true;
+    } else if (command == "eval" && a == "--write-to") A.writeTo = absPath(val(a));
+    else if (command == "eval" && a == "--read-only") store.noDrvs = true;
+    else if (command == "profile" && a == "--regex") A.regex.push_back(val(a));
+    else if (a == "--out-link" || a == "-o") A.outLink = val(a);
     else if (a == "--no-link") A.noLink = true;
     else if (a == "--print-out-paths") A.printPaths = true;
     else if (a == "--dry-run") A.dryRun = true;
@@ -1306,7 +1248,6 @@ int dispatch() {
   store.open();
   int lock = open("/nix/var/nix/gc.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
   if (lock < 0) sysErr("opening the garbage collector's lock");
-  if (command != "store") flock(lock, LOCK_SH);
   buildPaths = [](const StrSet &w) { realise(w); };
   if (!conf.pure || A.file || A.expr) {
     if (A.file) conf.pure = false;   // as in Nix, --file reads the file system
@@ -1314,14 +1255,16 @@ int dispatch() {
   if (command == "nix-shell") prepareNixShell();
   makeBuiltins();
   registerFetchOps();
-  static const std::map<Str, int (*)()> cmds{{"build", cmdBuild}, {"develop", cmdDevelop}, {"run", cmdRun}, {"shell", cmdShell}, {"nix-shell", cmdNixShell}, {"eval", cmdEval}, {"fmt", cmdFmt},
-                                             {"formatter", cmdFmt}, {"print-dev-env", cmdPrintDevEnv}, {"flake", cmdFlake}, {"derivation", cmdDerivation}, {"path-info", cmdPathInfo},
-                                             {"log", cmdLog}, {"hash", cmdHash}, {"enter", cmdEnter}, {"profile", cmdProfile}};
-  if (command == "store") return cmdStore(lock);
-  registryFlags(A.registry);
+  installablePaths = pathsOf, searchRoots = searchFrom;
+  if (!A.registry.empty()) flock(lock, LOCK_SH), registryFlags(A.registry);
+  if (auto r = storeCommand(command, A.pos, lock)) return *r;
+  flock(lock, LOCK_SH);
   if (command == "registry") return registryCommand(A.pos, A.registryFile), 0;
+  static const std::map<Str, int (*)()> cmds{{"build", cmdBuild}, {"develop", cmdDevelop}, {"run", cmdRun}, {"shell", cmdShell}, {"nix-shell", cmdNixShell}, {"eval", cmdEval}, {"fmt", cmdFmt},
+                                             {"formatter", cmdFmt}, {"print-dev-env", cmdPrintDevEnv}, {"flake", cmdFlake}, {"derivation", cmdDerivation},
+                                             {"log", cmdLog}, {"hash", cmdHash}, {"enter", cmdEnter}, {"profile", cmdProfile}};
   auto it = cmds.find(command);
-  static const StrSet known{"upgrade-nix", "daemon", "repl", "search", "copy", "why-depends", "bundle", "key", "nar", "realisation", "edit", "config", "doctor", "channel"};
+  static const StrSet known{"upgrade-nix", "daemon", "repl", "bundle", "nar", "realisation", "edit", "config", "doctor", "channel"};
   if (known.count(command)) throw Error("'nix " + command + "' is not implemented in nfcxx nix (docs/notes/nix.md)");
   if (it == cmds.end()) throw Error("'" + command + "' is not a recognised command. See 'nfcxx nix --help'");
   return it->second();

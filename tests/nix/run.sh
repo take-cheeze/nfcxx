@@ -223,6 +223,7 @@ has "redirect: a path that is not used" "is not used" "$($N print-dev-env -f she
 n() { $root/nfcxx nix-shell "$@" </dev/null 2>err || { local rc=$?; cat err; return $rc; }; }   # its messages only when it fails
 eq "nix-shell -p" "t1 a b t2 my" "$(echo $(n -p t1 sub.t2 'tool "my"' --run 't1 a b; t2; my'))"
 eq "nix-shell --arg" "cfg" "$(n -p named --arg config '{ name = "cfg"; }' --run cfg)"
+mkdir incl; echo '"inc"' > incl/i.nix; eq "nix-shell -IDIR in one word" "inc" "$(n -Iincl -E 'with import <nixpkgs> { }; mk { y = import <i.nix>; }' --run 'echo $y')"
 eq "nix-shell --pure" "pure none 1 /bin 3" "$(X=1 Y=2 n --pure --keep X -p --run 'echo $IN_NIX_SHELL ${Y-none} $X $PATH') $(n -p --run 'exit 3' >/dev/null; echo $?)"
 shells() {
   for a in '-p "x"|echo $buildInputs $out $name $IN_NIX_SHELL' '|echo $y $inNixShell $e $out' '--argstr y z|echo $y $out' '-A alt shell.nix|echo $y $out' '--pure|echo $e' '-E import(./shell.nix){y="E";}|echo $y'; do
@@ -305,6 +306,109 @@ $N store gc > gc.out 2>&1
 [ -e "$kept" ] && [ ! -e "$NFCXX_NIX_STORE$lost" ] && ok "gc" || bad "gc" "$(cat gc.out)"
 eq "build after gc" BIG "$(out file)"
 
+# --- the store's commands: path-info, why-depends, search, store, copy, key ----------------------------------------------
+mkdir c; cd c
+cat > d.nix <<'F'
+let sh = name: deps: derivation { inherit name deps; system = builtins.currentSystem; builder = "/bin/sh"; PATH = "/bin"; args = [ "-e" "-c"
+  "mkdir $out; for d in $deps; do echo x$d-$d > $out/\${d##*-}; echo again $d > $out/z\${d##*-}; done; ln -s \${deps%% *} $out/l; echo same > $out/s" ]; };
+in rec { d = sh "d-1" [ ]; b = sh "b-1.2" [ d ]; c = sh "c" [ d ]; a = sh "a" [ b c d ]; top = sh "top-3" [ a b ]; }
+F
+mkdir ../c-flake; cat > ../c-flake/flake.nix <<'F'
+{ outputs = _: let
+  d = name: description: { type = "derivation"; inherit name; drvPath = throw "no"; outPath = throw "no"; meta = { inherit description; }; };
+  systems = f: builtins.listToAttrs (map (name: { inherit name; value = f; }) [ "x86_64-linux" "aarch64-linux" ]); in {
+  packages = systems { foo = d "foo-1.2" "A foo tool"; bar = d "bar-2" "helps foo\nsecond line"; baz = { type = "derivation"; name = "baz"; }; sub = { recurseForDerivations = true; x = d "x-3" "foo"; }; };
+  legacyPackages = systems { set = { recurseForDerivations = true; foo = d "foo-1" "legacy foo"; bad = throw "x"; }; noset.foo = d "foo-9" "hidden"; top = d "topfoo-1" "Foo foo FOO"; };
+}; }
+F
+$N build -f d.nix top 2>err; $N build -f d.nix d -o d 2>>err; $N build -f ../b.nix multi -o m 2>>err
+in=$NFCXX_NIX_STORE; at() { local p; p=$(readlink "$1"); echo "${p#"$in"}"; }; top=$(at result) d=$(at d) multi=$(at m)
+json() { ruby -rjson -e 'puts eval(ARGV[0], binding)' "$1"; }
+eq "path-info --size -h" "$d 0.3 KiB" "$(echo $($N path-info -sh $d 2>&1))"; has "path-info --sigs" "ultimate" "$($N path-info --sigs $d 2>&1)"
+eq "path-info --closure-size" "$($N path-info -rs $top | awk '{ n += $2 } END { print n }')" "$($N path-info -S $top | awk '{ print $2 }')"
+eq "--stdin" "$($N path-info $d $top | xargs)" "$(echo $(printf '%s\n' $top $d | $N path-info --stdin 2>&1))"; eq "--stdin: nothing" "0" "$($N build --stdin < /dev/null 2>&1; echo $?)"
+has "--stdin: not for eval" "unrecognised flag '--stdin'" "$($N eval --stdin 2>&1)"; has "store gc: no --json" "unrecognised flag '--json' for 'nix store gc'" "$($N store gc --json 2>&1)"
+eq "why-depends" "$(printf '%s\n└───%s\e[0m\n    └───%s\e[0m' $top "$(sed -n 's/^again //p' $in$top/z* | LC_ALL=C sort | head -1)" $d)" "$($N why-depends $top $d 2>&1)"
+has "why-depends --precise" $'z1: …again /nix/store/\e[32;1m' "$($N why-depends --all --precise $top $d 2>&1)"
+eq "why-depends: it does not" "'$d' does not depend on '$top'" "$($N why-depends $d $top 2>&1)"
+o=$($N search path:$tmp/c-flake foo 2>&1); has "search" $'.\e[32;1mfoo\e[0;1m\e[0m (1.2)\n  A \e[32;1mfoo\e[0m tool' "$o"; has "search: legacyPackages" "set." "$o"
+if [[ $o == *noset* || $o == *sub* ]]; then bad "search: only sets that ask for it" "$o"; else ok "search: only sets that ask for it"; fi
+eq "search --json --exclude" "bar" "$($N search path:$tmp/c-flake foo second --exclude legacy --json 2>&1 | grep -o '"pname":"[^"]*' | cut -d'"' -f4)"
+mkdir $tmp/from; echo "{ inputs.cf.url = \"path:$tmp/c-flake\"; outputs = _: { }; }" > $tmp/from/flake.nix
+has "search --inputs-from" '"pname":"foo"' "$($N search --inputs-from path:$tmp/from cf tool --json 2>&1)"
+eq "search: nothing" "error: no results for the given search term(s)! 1" "$(echo $($N search path:$tmp/c-flake foo nowhere 2>&1; echo $?))"
+has "search: a bad regular expression" "invalid regular expression '('" "$($N search path:$tmp/c-flake '(' 2>&1)"; has "search: no regular expression" "at least one" "$($N search path:$tmp/c-flake 2>&1)"
+has "store ls" "-r--r--r--" "$($N store ls -lR $top 2>&1)"; eq "store cat" same "$($N store cat $top/s 2>&1)"; eq "store ls: not through links" 1 "$($N store ls $top/l/s >/dev/null 2>&1; echo $?)"
+eq "store dump-path" "$($N path-info --json --json-format 1 $top | grep -o 'sha256-[^"]*')" "$($N store dump-path $top 2>/dev/null | openssl dgst -sha256 -binary | base64 | sed 's/^/sha256-/')"
+h=${d#/nix/store/}; eq "store path-from-hash-part" "$d" "$($N store path-from-hash-part ${h:0:32} 2>&1)"
+has "store diff-closures" "top: ∅ → 3" "$($N store diff-closures $d $top 2>&1)"
+mkdir -p x/dir; echo f > x/dir/f; tar czf x.tgz x; echo hi > "x y"; u=file://$PWD
+eq "prefetch-file --unpack" "$($N store add x --name x.tgz 2>&1)" "$($N store prefetch-file --unpack --json $u/x.tgz 2>&1 | json 'JSON.parse($stdin.read)["storePath"]')"
+has "prefetch-file: a wrong hash" "hash mismatch" "$($N store prefetch-file --name xy --expected-hash sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= $u/x%20y 2>&1)"
+$N store prefetch-file --name xy --executable $u/x%20y 2> pre; has "prefetch-file --executable" "-xy'" "$(cat pre)"
+eq "prefetch-file --expected-hash" "$(cat pre)" "$(mkdir gone; $N store prefetch-file --name xy --executable --expected-hash "$(grep -o 'sha256-[^)]*' pre | tr -d "'")" $u/x%20y 2>&1)"
+has "store add --mode" "is for files" "$($N store add --mode flat x 2>&1)"; eq "store add --mode text" "$($N eval --raw --expr 'toString (builtins.toFile "xy" "hi\n")')" "$($N store add --mode text --name xy 'x y' 2>&1)"
+# keys and signatures; a key's text shows in no message
+$N key generate-secret --key-name t-1 > sec; $N key convert-secret-to-public < sec > pub; has "key" "t-1:" "$(cat pub)"
+eq "store sign" "added 1 signatures added 0 signatures" "$(echo $($N store sign -k sec $d 2>&1) $($N store sign -k sec $d 2>&1))"
+own=(--option trusted-public-keys "$(cat pub)")
+eq "store verify --sigs-needed" "0 2 2" "$($N store verify -n 1 "${own[@]}" $d 2>&1 >&2; echo $?) $($N store verify -n 1 $d >/dev/null 2>&1; echo $?) $($N store verify -n 2 "${own[@]}" $d > /dev/null 2>&1; echo $?)"
+o=$(sed 's/t-1:/t-1:x/' sec > bad; $N store sign -k bad $d 2>&1); eq "a key that is not one" "error: secret key is not valid" "$o"
+# copy: a binary cache in a directory
+s1=$PWD/s1 s2=$PWD/s2 s3=$PWD/s3; for k in xz zstd none; do $N copy --to "$u/cache-$k?compression=$k" $top 2>err || bad "copy --to file://, $k" "$(cat err)"; done
+has "copy --from: no signature" "lacks a signature by a trusted key" "$($N --store $s1 copy --from $u/cache-xz $top 2>&1)"
+for k in xz zstd none; do $N --store $PWD/s-$k copy --no-check-sigs --from $u/cache-$k $top 2>err; eq "copy: file://, $k" "$($N path-info -rs $top) 0" "$($N --store $PWD/s-$k path-info -rs $top 2>&1) $($N --store $PWD/s-$k store verify --all --no-trust > err 2>&1; echo $?)"; done
+$N copy --to "$u/signed?secret-key=$PWD/sec" $top $multi 2>err; $N --store $s1 "${own[@]}" copy --from $u/signed $top -o got 2>err; eq "copy: signed" "$s1$top" "$(readlink got)"
+eq "copy --from --all" "$(ls signed/*.narinfo | wc -l)" "$($N --store $s2 "${own[@]}" copy --from $u/signed --all 2>err; $N --store $s2 path-info --all 2>&1 | wc -l)"
+has "copy --to: references come first" "is not valid" "$($N copy --to $u/part --no-recursive $top 2>&1)"; has "copy --from: not in the cache" "is not in '$u/cache-xz'" "$($N copy --from $u/cache-xz /nix/store/0123456789abcdfghijklmnpqrsvwxyz-x 2>&1)"
+# content addresses need no signature, and must be true
+$N copy --to "$u/ca?compression=none" "$($N store add-file --name xy 'x y')" 2>err; eq "copy: content-addressed" 0 "$($N --store $PWD/s-ca copy --from $u/ca --all 2>err; echo $?)"
+n=$(grep -l '^CA:' ca/*.narinfo); cp -r ca forged; f=forged/$(sed -n 's/^URL: //p' $n); sed 's/hi$/ho/' $f > f.nar; cp f.nar $f; for k in FileHash NarHash; do sed -i "s|^$k: .*|$k: sha256:$(openssl dgst -sha256 -r f.nar | cut -d' ' -f1)|" forged/${n#*/}; done
+has "copy: a false content address" "content address mismatch" "$($N --store $PWD/s-forged copy --from $u/forged --all 2>&1)"
+# copy: another store
+has "copy --to DIR: no signature" "lacks a signature by a trusted key" "$($N copy --to $s3 $top 2>&1)"
+$N copy --to "local?root=$s3" --no-check-sigs $top 2>err; eq "copy --to DIR" "$($N path-info -r $top) 0" "$($N --store $s3 path-info -r $top 2>&1) $($N --store $s3 store verify --all --no-trust >err 2>&1; echo $?)"
+$N --store $PWD/s4 copy --from $s3 --all --no-check-sigs 2>err; eq "copy --from DIR" "$($N path-info -r $top)" "$($N --store $PWD/s4 path-info --all 2>&1)"
+for x in "--to ssh://h|the store 'ssh://h' is not supported" "--to s3://b|the store 's3://b' is not supported" "--from $s3 --to $u/z|together are not supported" "|you must pass" "--to $u/z?x=1|parameter 'x'"; do
+  has "copy ${x%%|*}" "${x#*|}" "$($N copy ${x%%|*} $d 2>&1)"; done
+has "--store URL" "is not supported" "$($N --store https://example.org path-info $d 2>&1)"; [ ! -e https: ] && ok "--store URL makes no folder" || bad "--store URL makes no folder"
+# damage: verify, repair from a cache and by a build, optimise, delete
+harm() { chmod u+w $s2$1 $s2$1/s; echo bad >> $s2$1/s; }; w() { $N --store $s2 "${own[@]}" "$@" 2>&1; }
+harm $d; o=$(w store verify $d; echo rc $?); has "store verify" "was modified! expected hash" "$o"; has "store verify: status" "rc 1" "$o"
+has "store repair: nothing has it" "cannot repair path" "$(w store repair $d)"; w store repair $d --option substituters $u/signed > err; eq "store repair: from a cache" " 0" "$(w store verify $d) $?"
+chmod u+w $in$d $in$d/s; echo bad >> $in$d/s; $N store repair $d 2>err; eq "store repair: by a build" "same 0" "$(cat $in$d/s) $($N store verify $d >/dev/null 2>&1; echo $?)"
+has "store optimise" "KiB freed by hard-linking" "$(w store optimise)"; eq "store optimise: one file" "6 0" "$(stat -c %h $s2$d/s) $(w store verify --all --no-trust >/dev/null; echo $?)"
+eq "store optimise: folders stay read-only" "555 1" "$(stat -c '%a %Y' $s2$d)"; has "store optimise: again" "0 files" "$(w store optimise)"
+has "store delete: a root" "since it is still alive" "$($N store delete $d 2>&1)"; has "store delete: in use" "refers to it" "$(w store delete $d)"
+(exec 9<>$s2$top.lock; flock 9; touch lk; until [ -e unlk ]; do sleep 0.05; done) & until [ -e lk ]; do sleep 0.05; done
+has "store delete: locked" "has it locked" "$(w store delete $top)"; touch unlk; wait $!; has "store delete" "1 store paths deleted" "$(w store delete $top)"; [ ! -e $s2$top ] && ok "store delete: it is gone" || bad "store delete: it is gone"
+has "store gc --max" "1 store paths deleted" "$($N --store $s3 store gc --max 1 2>&1)"
+$N copy --to $s2 --no-check-sigs $multi 2>err; ln -s $multi $s2/nix/var/nix/gcroots/keep; eq "store delete --ignore-liveness" "1 0" "$(w store delete $multi >/dev/null; echo $?) $(w store delete --ignore-liveness $multi > /dev/null; echo $?)"
+w store gc >/dev/null; eq "store gc: optimise's links go too" "" "$(ls -A $s2/nix/store/.links)"
+# eval --write-to, --read-only; --arg-from-file, --arg-from-stdin; --pretty
+$N eval --write-to w --expr '{ a = "x"; b.c = "y"; }' 2>err; eq "eval --write-to" "x y" "$(cat w/a) $(cat w/b/c)"; has "eval --write-to: it exists" "already exists" "$($N eval --write-to w --expr '"a"' 2>&1)"
+has "eval --write-to: a file name" "is not a file name" "$($N eval --write-to w2 --expr '{ ".." = "a"; }' 2>&1)"
+p=$($N eval --raw --read-only --impure --expr '(derivation { name = "ro"; system = "x"; builder = "b"; }).drvPath' 2>&1); [ -n "$p" ] && [ ! -e "$in$p" ] && ok "eval --read-only" || bad "eval --read-only" "$p"
+printf '%s' '"$x${y}$${z}' > arg; echo '{ a }: { x = a; }' > arg.nix; eq "--arg-from-file" "$(cat arg)" "$($N eval --raw -f arg.nix x --arg-from-file a arg 2>&1)"; eq "--arg-from-stdin" "$(cat arg)" "$($N eval --raw -f arg.nix x --arg-from-stdin a < arg 2>&1)"
+eq "--pretty" $'{\n  "a": 1\n}' "$($N eval --json --pretty --expr '{ a = 1; }')"
+echo $top | $N profile add --stdin 2>err; has "profile --regex" "does not match any packages" "$($N profile remove --regex 'TO' 2>&1)"
+has "profile --regex: a match" "removing 'top" "$($N profile remove --regex 'TO.*' 2>&1)"; has "profile --regex: a bad one" "invalid regular expression" "$($N profile remove --regex '(' 2>&1)"
+if command -v nix >/dev/null; then
+  X="nix --extra-experimental-features nix-command --extra-experimental-features flakes --option eval-cache false"
+  alike() { eq "stock: ${*//\/nix\/store\//}" "$($X "$@" --store "local?root=$in" 2>/dev/null; echo $?)" "$($N "$@" 2>/dev/null; echo $?)"; }
+  alike path-info -rsSh --sigs $top; alike path-info --json --json-format 1 -S -r $top
+  for o in "" --all --precise "--all --precise" --derivation; do alike why-depends $o $top $d; done
+  for o in "ls -lR" "ls --json -R"; do alike store $o $top; done; alike store verify --all; alike store verify -n 1 $top; alike store diff-closures $d $top; alike store info --json
+  for o in "" "--mode flat" "--mode text" "--hash-algo sha1"; do alike store add $o arg; done; alike store prefetch-file --json --unpack $u/x.tgz; alike store prefetch-file --json --hash-type sha512 $u/x.tgz
+  for o in "foo" "^" "foo --json" "Fo tool" "foo -e legacy" "zz"; do alike search path:$tmp/c-flake $o; done
+  eq "stock: key" "$(cat pub)" "$($X key convert-secret-to-public < sec)"
+  $X copy --to "$u/theirs?secret-key=$PWD/sec" --store "local?root=$in" $top 2>err; f='grep -hv ^File\|^URL'
+  $N copy --to "$u/ours?secret-key=$PWD/sec" $top 2>err; eq "stock: a binary cache" "$(cat theirs/nix-cache-info; $f theirs/*.narinfo)" "$(cat ours/nix-cache-info; $f ours/*.narinfo)"
+  eq "stock: copies from our cache" 0 "$($X copy "${own[@]}" --from $u/ours --store "local?root=$PWD/s5" $top >err 2>&1; echo $?)"
+  eq "stock: verifies what we copied" 0 "$($X store verify --all --no-trust --store "local?root=$s2" >err 2>&1; echo $?)"
+fi
+cd $tmp
+
 # --- one store for several processes, stock Nix's too -------------------------------------------------------------------
 cat > s.nix <<'F'
 n: let sh = name: script: derivation { inherit name; system = builtins.currentSystem; builder = "/bin/sh"; PATH = "/bin"; args = [ "-e" "-c" script ]; };
@@ -360,7 +464,10 @@ if [ "$(id -u)" = 0 ] && command -v setpriv >/dev/null; then
   u=$tmp/user; mkdir $u; cp $N b.nix $u/; chown -R 65534:65534 $u; chmod 755 $tmp
   o=$(cd $u && setpriv --reuid 65534 --regid 65534 --clear-groups env -u NFCXX_NIX_STORE HOME=$u ./nfcnix build -f b.nix multi -L 2>&1)
   if [[ $o == *"user namespace"* ]]; then echo "SKIP unprivileged user: $o"
-  else has "unprivileged user" "multi> built" "$o"; has "unprivileged user: the default store" "$u/.local/share/nfcxx/nix/nix/store/" "$(readlink $u/result)"; fi
+  else has "unprivileged user" "multi> built" "$o"; has "unprivileged user: the default store" "$u/.local/share/nfcxx/nix/nix/store/" "$(readlink $u/result)"
+    asu() { (cd $u && setpriv --reuid 65534 --regid 65534 --clear-groups env -u NFCXX_NIX_STORE HOME=$u ./nfcnix "$@"); }
+    o=$(asu copy --to $u/other --no-check-sigs ./result 2>&1; asu --store $u/other store verify --all --no-trust 2>&1; echo "rc $?"; asu --store $u/other store optimise 2>&1)
+    has "unprivileged user: copy" "rc 0" "$o"; has "unprivileged user: optimise" "hard-linking" "$o"; fi
 fi
 
 # --- online ------------------------------------------------------------------------------------------------------------

@@ -4,7 +4,11 @@
 
 struct BuildOpts {
   bool dryRun = false, rebuild = false;
+  Str repair = {};   // this path is put in place again by a rebuild
 };
 void realise(const StrSet &want, const BuildOpts &o = {});   // "drv!output" or plain store paths
+// "nix copy --from": PATHS, and what they refer to if REFS, from one binary cache and by no build
+void copyFromCache(const Str &url, const StrSet &paths, bool refs);
+void repairPath(const Str &p);   // a valid path with other contents than when it was registered: from a cache, or built again
 Str buildLog(const Str &drv);                                // the kept log, or ""
 void unzstd(const Str &from, const Str &to);                  // files

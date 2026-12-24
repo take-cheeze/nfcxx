@@ -98,6 +98,16 @@ Str toBase32(std::string_view s);
 Str toBase64(std::string_view s);
 Str fromBase64(std::string_view s);
 bool verifyEd25519(const Str &pub, const Str &sig, const Str &msg);
+// Nix's secret keys: the name, ":" and in base-64 the 32 bytes that make the key and its public key
+struct SecretKey {
+  Str name, seed;
+  static SecretKey generate(const Str &name);
+  static SecretKey parse(const Str &text);
+  Str pub() const;
+  Str text() const;
+  Str publicText() const;
+  Str sign(const Str &msg) const;   // "name:signature"
+};
 
 // --- JSON (lock files, registries, output) ---
 struct Json {
@@ -128,6 +138,8 @@ struct Json {
   bool operator==(const Json &) const = default;
 };
 void jsonQuote(Str &out, std::string_view s);
+extern int jsonPretty;           // --pretty 1, --no-pretty 0; -1: when the output is a terminal
+Str jsonText(const Json &j);     // as a command prints it
 Str jsonFloat(double d);
 
 // --- configuration (nix.conf, NIX_CONFIG, --option) ---
@@ -136,7 +148,7 @@ struct Config {
   Strs trustedKeys{"cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="};
   Str system, flakeRegistry = "https://channels.nixos.org/flake-registry.json";
   int maxJobs = 0, cores = 0, downloads = 16;
-  bool sandbox = true, keepFailed = false, keepGoing = false, printLogs = false, fallback = false, acceptFlakeConfig = false;
+  bool requireSigs = true, sandbox = true, keepFailed = false, keepGoing = false, printLogs = false, fallback = false, acceptFlakeConfig = false;
   bool offline = false, refresh = false, showTrace = false, pure = true, allowIfd = true, warnDirty = true, substitute = true;
   StrSet systemFeatures{"benchmark", "big-parallel", "nixos-test"};
   Strs extraPlatforms, sandboxPaths;

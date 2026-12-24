@@ -10,6 +10,7 @@ namespace {
 struct SrcText {
   Str file, text;
   uint32_t base;
+  std::vector<uint32_t> lines = {};   // where each starts; made by the first posInfo()
 };
 std::vector<SrcText> &sources() {
   static std::vector<SrcText> s;
@@ -837,13 +838,14 @@ PosInfo posInfo(Pos p) {
   auto it = std::upper_bound(v.begin(), v.end(), p, [](Pos x, const SrcText &s) { return x < s.base; });
   if (!p || it == v.begin()) return {};
   --it;
-  PosInfo r{it->file, 1, 1};
-  size_t off = std::min<size_t>(p - it->base, it->text.size());
-  for (size_t i = 0; i < off; i++) {
-    if (it->text[i] == '\n') r.line++, r.col = 1;
-    else r.col++;
+  auto &l = it->lines;
+  if (l.empty()) {
+    l.push_back(0);
+    for (size_t i = 0; (i = it->text.find('\n', i)) != Str::npos;) l.push_back((uint32_t)++i);
   }
-  return r;
+  uint32_t off = (uint32_t)std::min<size_t>(p - it->base, it->text.size());
+  auto n = std::upper_bound(l.begin(), l.end(), off) - l.begin();
+  return {it->file, (int)n, (int)(off - l[(size_t)n - 1]) + 1};
 }
 Str posStr(Pos p) {
   auto i = posInfo(p);

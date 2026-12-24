@@ -1,0 +1,41 @@
+// The commands about store paths (docs/notes/nix.md, "The store's commands"): store, copy, path-info, why-depends, key and search.
+// They have their options here; main.cpp has what installables need.
+#pragma once
+#include "eval.hpp"
+
+struct StoreOpts {
+  bool json = false, dryRun = false, recursive = false, noRecursive = false, all = false, derivation = false, fromStdin = false;
+  bool size = false, closureSize = false, sigs = false, human = false;                        // path-info
+  bool noContents = false, noTrust = false, ignoreLiveness = false, longList = false, directory = false, precise = false;
+  bool executable = false, unpack = false, noCheckSigs = false;
+  int sigsNeeded = 0;
+  std::optional<uint64_t> max;
+  Str name, mode, hashType, expectedHash, keyFile, keyName, from, to, outLink;
+  Strs exclude;
+};
+extern StoreOpts S;
+
+// whether A is an option of COMMAND that is known here; VAL gives its argument. POS: the arguments so far
+bool storeFlag(const Str &command, Strs &pos, const Str &a, const std::function<Str()> &val);
+Str storeDirArg(const Str &uri);   // the directory of a --store
+// runs COMMAND if it is one of these; LOCKFD is the garbage collector's lock, not yet held
+std::optional<int> storeCommand(const Str &command, const Strs &pos, int lockFd);
+
+// from main.cpp: the store paths of installables, built first if BUILD, or their derivations; without ARGS the default one if DEF
+extern std::function<StrSet(const Strs &args, bool build, bool drv, bool def)> installablePaths;
+// the sets and packages that "search" starts from, with their attribute paths
+extern std::function<std::vector<std::pair<Strs, Value *>>(const Str &installable)> searchRoots;
+
+// search.cpp, copy.cpp
+int cmdSearch(const Strs &pos);
+int cmdCopy(const Strs &pos);
+int copyPeer();   // the other local store's side of a copy
+
+StrSet selectedPaths(const Strs &pos, bool build);   // with --all, --recursive and --derivation
+Strs inOrder(const StrSet &paths);                   // each after those that it refers to
+Str showSize(int64_t bytes);                         // "1.5 MiB"
+struct UriParts {
+  Str base;
+  StrMap params;
+};
+UriParts parseStoreUri(const Str &uri);   // params: decoded

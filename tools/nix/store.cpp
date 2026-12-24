@@ -275,6 +275,45 @@ Str PathInfo::fingerprint() const {
   return "1;" + path + ";sha256:" + hash.base32() + ";" + std::to_string(narSize) + ";" + joinStr(",", Strs(refs.begin(), refs.end()));
 }
 
+bool PathInfo::contentAddressed() const {
+  if (ca.empty() || refs.count(path)) return false;
+  try {
+    Str c = ca;
+    bool text = startsWith(c, "text:"), rec = startsWith(c, "fixed:r:");
+    if (!text && !startsWith(c, "fixed:")) return false;
+    Hash h = parseHash(c.substr(text ? 5 : rec ? 8 : 6));
+    if (text) return h.algo == "sha256" && makeTextPath(storeName(path), h, refs) == path;
+    if (!refs.empty() && !(rec && h.algo == "sha256")) return false;
+    return makeFixedPath(rec, h, storeName(path), refs) == path;
+  } catch (Error &) {
+    return false;
+  }
+}
+// a content-addressed path is trusted without a signature, so its contents must be those that its address names
+void checkContents(const PathInfo &i, const Str &file) {
+  if (!i.contentAddressed()) return;
+  bool rec = startsWith(i.ca, "fixed:r:");
+  Hash want = parseHash(i.ca.substr(rec ? 8 : startsWith(i.ca, "text:") ? 5 : 6));
+  Hasher h(want.algo);
+  if (rec) narDump(file, [&](const char *p, size_t n) { h.update(p, n); });
+  if (!((rec ? h.finish() : hashFile(want.algo, file)) == want)) throw Error("content address mismatch importing path '" + i.path + "'");
+}
+size_t PathInfo::trustedSigs() const {
+  if (contentAddressed()) return SIZE_MAX;
+  Str fp = fingerprint();
+  StrSet by;
+  for (auto &s : sigs) {
+    size_t c = s.find(':');
+    if (c == Str::npos) continue;
+    for (auto &k : conf.trustedKeys) try {
+        if (k.compare(0, c + 1, s, 0, c + 1)) continue;
+        if (verifyEd25519(fromBase64(k.substr(c + 1)), fromBase64(s.substr(c + 1)), fp)) by.insert(s.substr(0, c));
+      } catch (Error &) {
+      }
+  }
+  return by.size();
+}
+
 // --- derivations ---
 static void aterm(Str &o, const Str &s) {
   o += '"';
@@ -545,6 +584,39 @@ void Store::registerPaths(const std::vector<PathInfo> &infos) {
     throw;
   }
 }
+StrSet Store::referrers(const Str &p) {
+  std::lock_guard<std::recursive_mutex> g(mu);
+  StrSet r;
+  Stmt s(db, "select path from Refs join ValidPaths on referrer = id where reference = (select id from ValidPaths where path = ?)");
+  s(p);
+  while (s.step()) r.insert(s.text(0));
+  return r;
+}
+size_t Store::addSigs(const Str &p, const Strs &sigs) {
+  std::lock_guard<std::recursive_mutex> g(mu);
+  sql(db, "begin immediate");
+  try {
+    auto i = query(p);
+    if (!i) throw Error("path '" + p + "' is not valid");
+    size_t n = 0;
+    for (auto &s : sigs)
+      if (std::find(i->sigs.begin(), i->sigs.end(), s) == i->sigs.end()) i->sigs.push_back(s), n++;
+    if (n) Stmt(db, "update ValidPaths set sigs = ? where path = ?")(joinStr(" ", i->sigs))(p).step();
+    sql(db, "commit");
+    return n;
+  } catch (...) {
+    sqlite3_exec((sqlite3 *)db, "rollback", nullptr, nullptr, nullptr);
+    throw;
+  }
+}
+void Store::update(const PathInfo &i) {
+  std::lock_guard<std::recursive_mutex> g(mu);
+  Stmt s(db, "update ValidPaths set hash = ?, narSize = ?, ultimate = ?, sigs = ?, ca = ? where path = ?");
+  s("sha256:" + i.hash.hex())((int64_t)i.narSize);
+  if (i.ultimate) s(1);
+  else s.null();
+  s.opt(joinStr(" ", i.sigs)).opt(i.ca)(i.path).step();
+}
 void Store::remove(const StrSet &paths) {
   std::lock_guard<std::recursive_mutex> g(mu);
   sql(db, "begin immediate");
@@ -594,6 +666,16 @@ void installPath(const Str &tmp, const Str &path) {
     timespec t[2] = {{1, 0}, {1, 0}};
     utimensat(AT_FDCWD, path.c_str(), t, AT_SYMLINK_NOFOLLOW);
   }
+}
+void replacePath(const Str &tmp, const Str &path) {
+  canonicalise(tmp);
+  TmpDir old;
+  struct stat st;
+  if (lstat(path.c_str(), &st) == 0) {
+    if (S_ISDIR(st.st_mode)) chmod(path.c_str(), 0755);
+    if (rename(path.c_str(), (old.path + "/x").c_str()) < 0) sysErr("moving '" + path + "' away");
+  }
+  installPath(tmp, path);
 }
 Str Store::addText(const Str &name, const Str &text, const StrSet &refs) {
   Hash h = hashString("sha256", text);
@@ -674,7 +756,7 @@ Str Store::addPathOnce(const Str &name, const Str &src, bool rec, const Str &alg
 Str Store::addDerivation(const Derivation &d) {
   StrSet refs = d.inputSrcs;
   for (auto &[k, v] : d.inputDrvs) refs.insert(k);
-  Str p = addText(d.name + ".drv", d.unparse(), refs);
+  Str p = noDrvs ? makeTextPath(d.name + ".drv", hashString("sha256", d.unparse()), refs) : addText(d.name + ".drv", d.unparse(), refs);
   std::lock_guard<std::recursive_mutex> g(mu);
   drvs.emplace(p, d);
   return p;

@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <openssl/evp.h>
+#include <openssl/rand.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
@@ -400,7 +401,55 @@ bool verifyEd25519(const Str &pub, const Str &sig, const Str &msg) {
   return ok;
 }
 
+static EVP_PKEY *privateKey(const Str &seed) {
+  EVP_PKEY *k = seed.size() == 32 ? EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr, (const unsigned char *)seed.data(), 32) : nullptr;
+  if (!k) throw Error("secret key is not valid");
+  return k;
+}
+SecretKey SecretKey::generate(const Str &name) {
+  if (name.empty() || name.find_first_of(" \t\r\n") != Str::npos) throw Error("'" + name + "' is not a valid name for a key");
+  SecretKey k{name, Str(32, '\0')};
+  if (RAND_priv_bytes((unsigned char *)k.seed.data(), 32) != 1) throw Error("cannot get random bytes for a key");
+  return k;
+}
+SecretKey SecretKey::parse(const Str &t) {   // its messages do not show the text
+  Str s = trim(t), raw;
+  size_t c = s.rfind(':');   // a name may have one too; base-64 does not
+  if (c == Str::npos || !c) throw Error("secret key is corrupt");
+  try {
+    raw = fromBase64(std::string_view(s).substr(c + 1));
+  } catch (Error &) {
+  }
+  if (raw.size() != 64) throw Error("secret key is not valid");
+  return {s.substr(0, c), raw.substr(0, 32)};
+}
+Str SecretKey::pub() const {
+  EVP_PKEY *k = privateKey(seed);
+  Str r(32, '\0');
+  size_t n = 32;
+  bool ok = EVP_PKEY_get_raw_public_key(k, (unsigned char *)r.data(), &n) == 1;
+  EVP_PKEY_free(k);
+  if (!ok) throw Error("secret key is not valid");
+  return r;
+}
+Str SecretKey::text() const { return name + ":" + toBase64(seed + pub()); }
+Str SecretKey::publicText() const { return name + ":" + toBase64(pub()); }
+Str SecretKey::sign(const Str &msg) const {
+  EVP_PKEY *k = privateKey(seed);
+  EVP_MD_CTX *c = EVP_MD_CTX_new();
+  Str r(64, '\0');
+  size_t n = 64;
+  bool ok = EVP_DigestSignInit(c, nullptr, nullptr, nullptr, k) == 1 &&
+            EVP_DigestSign(c, (unsigned char *)r.data(), &n, (const unsigned char *)msg.data(), msg.size()) == 1;
+  EVP_MD_CTX_free(c);
+  EVP_PKEY_free(k);
+  if (!ok) throw Error("cannot sign with the key '" + name + "'");
+  return name + ":" + toBase64(r);
+}
+
 // --- JSON ---
+int jsonPretty = -1;
+Str jsonText(const Json &j) { return j.dump((jsonPretty < 0 ? isatty(1) : jsonPretty) ? 2 : -1); }
 static bool isUtf8(std::string_view s) {
   for (size_t i = 0; i < s.size();) {
     unsigned char c = (unsigned char)s[i];
@@ -656,6 +705,7 @@ void Config::set(Str k, const Str &v) {
   else if (k == "max-jobs") maxJobs = num();
   else if (k == "cores") cores = num();
   else if (k == "max-substitution-jobs") downloads = std::max(1, num());
+  else if (k == "require-sigs") requireSigs = flag();
   else if (k == "sandbox") sandbox = v == "relaxed" || flag();
   else if (k == "substitute") substitute = flag();
   else if (k == "fallback") fallback = flag();

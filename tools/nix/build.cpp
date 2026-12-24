@@ -124,12 +124,12 @@ struct NarInfo {
   uint64_t fileSize = 0;
 };
 std::unordered_map<Str, std::optional<NarInfo>> narInfos;
+bool onlyCopy = false, copyRefs = true;   // set by copyFromCache()
 
 std::optional<NarInfo> parseNarInfo(const Str &text, const Str &path, const Str &cache) {
   NarInfo n;
   n.cache = cache;
   n.compression = "bzip2";
-  bool sig = false;
   try {
     for (auto &l : splitStr(text, '\n')) {
       size_t c = l.find(": ");
@@ -154,16 +154,8 @@ std::optional<NarInfo> parseNarInfo(const Str &text, const Str &path, const Str 
   for (auto &r : n.info.refs)
     if (!isStorePath(r)) return {};
   if (n.info.path != path || n.url.empty() || n.info.hash.algo != "sha256") return {};
-  Str fp = n.info.fingerprint();
-  for (auto &s : n.info.sigs) {
-    size_t c = s.find(':');
-    if (c == Str::npos) continue;
-    for (auto &k : conf.trustedKeys) try {
-        if (k.compare(0, c + 1, s, 0, c + 1) == 0 && verifyEd25519(fromBase64(k.substr(c + 1)), fromBase64(s.substr(c + 1)), fp)) sig = true;
-      } catch (Error &) {
-      }
-  }
-  if (!sig) {
+  if (conf.requireSigs && !n.info.trustedSigs()) {
+    if (onlyCopy) throw Error("cannot add path '" + path + "' because it lacks a signature by a trusted key");
     warnMsg("ignoring '" + path + "' from '" + cache + "': it lacks a signature by a trusted key");
     return {};
   }
@@ -230,12 +222,12 @@ ino_t inodeOf(const Str &p) {
   return lstat(p.c_str(), &st) < 0 ? 0 : st.st_ino;
 }
 
-// puts the path in place; registerCopies() makes it valid
-void download(const NarInfo &n) {
+// puts the path in place; registerCopies() makes it valid. REPAIR: it is, and gets new contents
+void download(const NarInfo &n, bool repair = false) {
   const Str &p = n.info.path;
   PathLock l(p);
-  if (store.valid(p)) return;
-  if (exists(p)) {   // copied by a run that was stopped before it registered the path
+  if (!repair && store.valid(p)) return;
+  if (!repair && exists(p)) {   // copied by a run that was stopped before it registered the path
     uint64_t size;
     if (narHash(p, &size) == n.info.hash) return canonicalise(p);
   }
@@ -269,7 +261,9 @@ void download(const NarInfo &n) {
       if (int st = c.wait()) throw Error("unable to download '" + url + "' (curl exit code " + std::to_string(st) + ")");
       if (failed) throw bad;
       if (h.size != n.info.narSize || !(h.finish() == n.info.hash)) throw Error("hash mismatch importing path '" + p + "' from '" + n.cache + "'");
-      installPath(t.path + "/x", p);
+      checkContents(n.info, t.path + "/x");
+      if (repair) replacePath(t.path + "/x", p), store.update(n.info);
+      else installPath(t.path + "/x", p);
       return;
     } catch (Error &e) {
       if (attempt == 3) throw Error("cannot copy '" + p + "' from '" + n.cache + "': " + e.what());
@@ -648,7 +642,7 @@ void fetchurlBuiltin(const Derivation &d, const Str &out, const std::function<vo
   }
 }
 
-void buildDrv(const Str &drvPath, bool check) {
+void buildDrv(const Str &drvPath, bool check, const Str &repair) {
   const Derivation &d = store.readDrv(drvPath);
   std::vector<std::unique_ptr<PathLock>> locks;
   {
@@ -659,7 +653,7 @@ void buildDrv(const Str &drvPath, bool check) {
   bool all = true;
   for (auto &[k, o] : d.outputs) all &= store.valid(o.path);
   if (all && !check) return;
-  if (check && !all) throw Error("some outputs of '" + drvPath + "' are not valid, so checking is not possible");
+  if (check && !all && repair.empty()) throw Error("some outputs of '" + drvPath + "' are not valid, so checking is not possible");
   DrvAttrs at(d);
   bool isBuiltin = startsWith(d.builder, "builtin:");
   if (!isBuiltin) {
@@ -867,10 +861,12 @@ void buildDrv(const Str &drvPath, bool check) {
   }
   if (check) {
     for (auto &[k, i] : made)
-      if (!(store.query(i.path)->hash == i.hash)) {
+      if (repair.empty() || i.path == repair)
+        if (!(store.query(i.path)->hash == i.hash)) {
         tmp.keep = conf.keepFailed;
         throw Error("derivation '" + drvPath + "' may not be deterministic: output '" + i.path + "' differs" + (tmp.keep ? " from '" + hostPath(root + i.path) + "'" : ""));
       }
+    if (!repair.empty()) replacePath(root + repair, repair);
     return;
   }
   std::vector<PathInfo> reg;
@@ -914,6 +910,33 @@ void unzstd(const Str &from, const Str &to) {
       if (w > 0) k += (size_t)w;
     }
   close(in), close(out);
+}
+
+void copyFromCache(const Str &url, const StrSet &paths, bool refs) {
+  conf.substituters = {url}, conf.substitute = true, onlyCopy = true, copyRefs = refs;
+  if (startsWith(url, "file://")) conf.offline = false;
+  narInfos.clear();
+  realise(paths);
+}
+void repairPath(const Str &p) {
+  auto have = store.query(p);
+  if (!have) throw Error("path '" + p + "' is not valid");
+  if (exists(p)) try {
+      if (narHash(p) == have->hash) return;
+    } catch (Error &) {   // a file that is no longer readable, or not of a kind that a store has
+    }
+  queryNarInfos({p});
+  auto &n = narInfos[p];
+  if (n && n->info.refs == have->refs) {
+    logMsg("copying path '" + p + "' from '" + n->cache + "'...");
+    return download(*n, true);
+  }
+  Str d = have->deriver;
+  if (d.empty() || !store.valid(d)) d = store.outputDeriver(p);
+  if (!d.empty())
+    for (auto &[k, o] : store.readDrv(d).outputs)
+      if (o.path == p) return realise({d + "!" + k}, {.rebuild = true, .repair = p});
+  throw Error("cannot repair path '" + p + "': no binary cache has it, and the derivation that made it is not in the store");
 }
 
 Str buildLog(const Str &drv) {
@@ -999,7 +1022,7 @@ static void realiseOnce(const StrSet &want, const BuildOpts &opt) {
     auto take = [&](const Str &p) {
       copy.insert(p);
       for (auto &r : narInfos[p]->info.refs)
-        if (r != p) needPath(r);
+        if (r != p && copyRefs) needPath(r);
     };
     for (auto &[drv, missing] : open) {
       bool have = true;
@@ -1010,8 +1033,9 @@ static void realiseOnce(const StrSet &want, const BuildOpts &opt) {
     }
     for (auto &p : absent) {
       if (narInfos[p]) take(p);
-      else if (Str dr = store.outputDeriver(p); !dr.empty()) planBuild(dr);
-      else if (p != sandboxShell()) throw Error("path '" + p + "' does not exist in the store, and no binary cache has it");
+      else if (Str dr = onlyCopy ? "" : store.outputDeriver(p); !dr.empty()) planBuild(dr);
+      else if (p != sandboxShell()) throw Error("path '" + p + (onlyCopy ? "' is not in '" + conf.substituters[0] + "'"
+          : "' does not exist in the store, and no binary cache has it"));
     }
   }
   // an output that is built and was also found in a cache is not copied
@@ -1109,7 +1133,7 @@ static void realiseOnce(const StrSet &want, const BuildOpts &opt) {
       l.unlock();
       Str err;
       try {
-        buildDrv(b, rebuild.count(b));
+        buildDrv(b, rebuild.count(b), rebuild.count(b) ? opt.repair : "");
       } catch (std::exception &e) {
         err = e.what();
       }

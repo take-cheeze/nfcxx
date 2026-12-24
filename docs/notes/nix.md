@@ -118,6 +118,30 @@ path, and the Ruby part only learns that there is one. It is sent to the server 
 same; a redirect to something other than https is an error. Stock Nix sends a `PAT` on to the server of the redirect. The entries of the netrc file are
 curl's business: it matches host names, whatever the port.
 
+## The store's commands
+
+`tools/nix/storecmd.cpp`, `copy.cpp` and `search.cpp`. Output and exit codes are stock Nix's unless said otherwise here.
+
+- `search INSTALLABLE REGEX... [--exclude RE] [--json]`: evaluates the packages each time, as there is no evaluation cache. All of nixpkgs
+  takes about 20 seconds and 8.5 GB of memory (stock Nix without its cache: at least 38 seconds, 4.5 GB); name a set to be fast
+  (`nixpkgs#python3Packages`).
+- `why-depends A B [--all] [--precise] [--derivation]`, `path-info [-r] [-s] [-S] [-h] [--sigs] [--json] [--all]`,
+  `store diff-closures A B`, `store ls|cat|dump-path|path-from-hash-part|info`.
+- `store verify [--all] [-r] [--no-contents] [--no-trust] [--sigs-needed N]`: the exit code is the sum of 1 (contents changed), 2 (not
+  trusted) and 4 (cannot be checked). The paths in progress are shown with `-v` only. `store repair` takes a changed path from a binary
+  cache, or builds it again; the new files take the place of the old ones by a rename.
+- `store delete PATH... [--ignore-liveness]`: deletes all the paths, or none if a root, a running program, another path or a process that has it
+  locked needs one of them. `--ignore-liveness` ignores the roots and running programs, not the rest. `store gc --max SIZE` stops after
+  that much; files that `store optimise` linked count only at the end, so it can delete more.
+- `store add [--mode nar|flat|text] [--hash-algo A]`, `store prefetch-file [--executable] [--unpack] [--expected-hash H] [--hash-type A]`.
+- `copy --to|--from STORE`: a binary cache in a directory (`file://DIR?compression=xz|zstd|none&secret-key=FILE`, the parameters with `--to`
+  only), one on the web (`--from https://...`), or another store's directory (`DIR`, `local?root=DIR`; a second `nfcnix` works there). The
+  receiving store wants a signature by a key in `trusted-public-keys`, also for what was built here, unless the path is content-addressed;
+  `--no-check-sigs` or `require-sigs = false` turn that off. `store sign -k FILE`, `key generate-secret --key-name N` and
+  `key convert-secret-to-public` make signatures; a secret key is only read from a file or standard input.
+- For installables in general: `--stdin`, `--arg-from-file N FILE`, `--arg-from-stdin N`; for JSON `--pretty` and `--no-pretty`;
+  `eval --write-to PATH` and `--read-only`; `profile remove|upgrade --regex RE`.
+
 ## Several processes, and stock Nix on the same store
 
 Any number of `nfcxx nix` processes can use one store. Within one, `max-jobs` (`-j`; up to 4 by default) derivations are built and
@@ -139,7 +163,8 @@ The database is Nix's (schema 10), and so are the locks, so stock Nix and its da
 ## Checked against stock Nix 2.34.6
 
 `tests/nix/run.sh` compares with recorded store paths, and with the `nix` on the PATH when there is one: derivation paths of nixpkgs
-packages, byte-equal lock files, `flake show --json`, `derivation show`, and `nix store verify` of the store it wrote.
+packages, byte-equal lock files, `flake show --json`, `derivation show`, the output of the store's commands, binary caches written by either, and
+`nix store verify` of the store it wrote.
 `locks.sh` goes through changes of inputs, overrides and updates; `locks.expected` is what stock Nix made of them.
 `git.sh` does the same for the options of Git inputs, with a web server of its own (`lfs-server.rb`), and `registry.sh` for registries, `--inputs-from`,
 other lock files and `flake clone`. `tokens.sh` shows which secret two servers of its own (`token-server.rb`, TLS) get to see, and looks for
@@ -155,12 +180,15 @@ secrets in curl's arguments, the messages, the lock file and the store.
 - **User namespaces must be allowed.** Ubuntu 23.10 and later restrict them
   (`kernel.apparmor_restrict_unprivileged_userns`), as do some containers' seccomp profiles; root with `CAP_SYS_ADMIN` needs
   none. Inside, `sudo` and other setuid programs do not work, and files of other users appear as nobody's.
-- **Not implemented** (each is an error): `repl`, `search`, `copy`, `why-depends`, `bundle`, the daemon and its protocol, remote builders,
-  the old commands (`nix-build`, `nix-env`, `nix-store`), `nix-shell` as the interpreter of a script (`#! nix-shell -i bash`) or with a URL;
-  content-addressed and impure derivations, dynamic derivations, `builtins.fetchMercurial`, `fetchClosure`; dates in TOML; caches other than
-  http(s) and file (`s3://`, `ssh://`); `flake clone` of a specific commit (stock Nix has none either).
+- **Not implemented** (each is an error): `repl`, `bundle`, the daemon and its protocol, remote builders, the old commands (`nix-build`,
+  `nix-env`, `nix-store`), `nix-shell` as the interpreter of a script (`#! nix-shell -i bash`) or with a URL; content-addressed and impure
+  derivations, dynamic derivations, `builtins.fetchMercurial`, `fetchClosure`; dates in TOML; caches other than http(s) and file (`s3://`,
+  `ssh://`); `copy` with both `--from` and `--to`, to a cache on the web or with the host's own `/nix`; `store copy-log`, `copy-sigs`,
+  `make-content-addressed`; `flake clone` of a specific commit (stock Nix has none either).
 - A folder that has the store in it cannot be copied to the store: a `path:` flake with `--store ./s` is refused. A Git repository that does not
   track the store can be a flake.
+- `-i`, `-k`/`--keep` and `-u`/`--unset` are for the commands that start something (`develop`, `shell`, `run`, `enter`): there `-k` keeps a
+  variable, elsewhere it is `--keep-going`.
 - macOS (no namespaces). aarch64 Linux is meant to work and has not been run.
 - `flake = false` added to an input that is locked already takes effect at the next lock; stock Nix waits for an update of that input.
 - A local Git repository without uncommitted changes gives the files of its commit, the same as from a server. Stock Nix takes the work tree:

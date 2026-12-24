@@ -1,6 +1,7 @@
 # "nfcxx nix profile" (docs/notes/nix.md): the packages installed for the commands of a normal shell. A part of
 # scripts/nfcxx-nix-helper.rb. A profile is a store path of links with a manifest in Nix's format (version 3), and its commands
 # are scripts in STORE/bin. The requests to nfcnix (tools/nix/main.cpp):
+#   profileMatch     the names that the regular expression matches
 #   profileBuild     items, installables as text (upgrade: false) or as {url, attrPath, outputs} (upgrade: true), are evaluated
 #                    and built; the answer has storePaths, outputs, priority, name and, for a flake's, originalUrl, url and
 #                    attrPath of each
@@ -27,7 +28,7 @@ class NixProfile
     end
   end
 
-  # ARGS, the command line: sub, names, all, json, dryRun, priority, to, olderThan, and tmp, a directory that nfcnix removes
+  # ARGS, the command line: sub, names, regex, all, json, pretty, dryRun, priority, to, olderThan, and tmp, a directory that nfcnix removes
   def initialize(host, args)
     @host = host
     @args = args
@@ -307,14 +308,19 @@ class NixProfile
   def selected(elements)
     sub = @args["sub"]
     given = @args["names"]
-    if given.empty? && !@args["all"]
-      raise NixError, "'nix profile #{sub}' needs the names of packages (see 'nix profile list') or '--all'"
+    if given.empty? && @args["regex"].empty? && !@args["all"]
+      raise NixError, "'nix profile #{sub}' needs the names of packages (see 'nix profile list'), '--regex' or '--all'"
     end
     names = @args["all"] ? elements.keys.sort : []
     given.each do |name|
       if elements.key?(name) then names << name
       else warning("Package name '#{name}' does not match any packages in the profile.")
       end
+    end
+    @args["regex"].each do |regex|
+      matched = @host.ask("profileMatch", { "regex" => regex, "names" => elements.keys.sort })
+      warning("Regex '#{regex}' does not match any packages in the profile.") if matched.empty?
+      matched.each { |name| names << name }
     end
     return names.uniq unless names.empty?
     warning("No packages to #{sub}. Use 'nix profile list' to see the current profile.")
@@ -363,7 +369,7 @@ class NixProfile
 
   def list
     manifest = sorted(current_manifest)
-    return puts(JSON.generate(manifest)) if @args["json"]
+    return puts(@args["pretty"] ? NixUtil.pretty(manifest) : JSON.generate(manifest)) if @args["json"]
     first = true
     manifest["elements"].each do |name, element|
       puts unless first
