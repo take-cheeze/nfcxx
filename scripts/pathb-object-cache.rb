@@ -3,6 +3,7 @@
 require "digest"
 require "fileutils"
 require "tempfile"
+require_relative "pathb-cg"
 
 # The Rust driver fingerprints the source path, compiler, backend, flags and
 # libraries in mir-context. A scalar leaf depends only on that context and
@@ -81,7 +82,7 @@ module PathbObjectCache
     weak = il.scan(/^# pathb-weak (\S+)$/).flatten.to_h { |n| [n, true] }
     types = il.lines.grep(/^type /).join
     version = Digest::SHA256.new
-    [__FILE__, qbe_binary, ENV.fetch("MRUSTC_AS")].each { |f| version << Digest::SHA256.file(f).digest }
+    [__FILE__, *PathbCg.used, ENV.fetch("MRUSTC_AS")].each { |f| version << Digest::SHA256.file(f).digest }
     version << Marshal.dump($qbe_flags) << types
     dir = File.join(ENV.fetch("NFCXX_CACHE"), "mrustc", "objects", version.hexdigest)
     FileUtils.mkdir_p(dir)
@@ -120,7 +121,7 @@ module PathbObjectCache
     return super if objects.empty? && early.zero?
 
     rest = rest.gsub(/^# pathb-weak (\S+)$/) { |line| objects.key?(Regexp.last_match(1)) ? "" : line }
-    asm, err, full = PathbObjectCache.timed(:qbe) { super(rest, file) }
+    asm, err, full = PathbObjectCache.timed(:codegen) { super(rest, file) }
     return super unless asm
 
     # Publish the object directory only after every part is available. The driver
@@ -137,7 +138,7 @@ module PathbObjectCache
   end
 
   def compile_object(path, il, marker)
-    asm, = PathbObjectCache.timed(:split_qbe) { assemble(il) }
+    asm, = PathbObjectCache.timed(:split_codegen) { assemble(il) }
     return false unless asm
 
     # When this leaf is reused before MIR translation, the module may no

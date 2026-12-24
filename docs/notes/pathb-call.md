@@ -82,7 +82,6 @@ Request an explicit integer boundary for a top-level Ruby method:
 
 ```sh
 scripts/setup-mrbbc.sh
-scripts/setup-qbe.sh
 mkdir -p build/call-library
 OUT_DIR=build/call-library OUT_SYMBOL=library \
   bundle exec ruby bc2cpp/tools/bc2cpp/bc2cpp.rb \

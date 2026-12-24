@@ -10,7 +10,7 @@ floating-point value. The runner rejects a mismatch on any pass.
 
 ## Reproduce
 
-Build QBE and mrustc with the project setup scripts. Build Relax at the linked revision
+Build mrustc with the project setup script (`tools/pathb-cg` builds itself). Build Relax at the linked revision
 with `cargo build --release -p relax-runner --bin relax` in its checkout. Keep that checkout
 in place so Relax can find its library sources. Run from nfcxx with Python 3.
 
@@ -21,7 +21,7 @@ python3 tests/mrustc/compare-speed.py --relax /path/to/relax/target/release/rela
 
 To include an older driver, add `--baseline /path/to/older/scripts/mrustc-monomir.sh`.
 Set `MRUSTC`, `MRUSTC_STD` and `NFCXX_QBE` to absolute paths to share the same tools across
-both checkouts. Leave `NFCXX_QBE` unset to compare each checkout's own QBE.
+both checkouts. Leave `NFCXX_QBE` unset to compare each checkout's own code generator.
 `--optimized` passes `-O` to both mrustc drivers. Omit it to measure their default flags.
 On Linux x86-64 the driver prefers LLD when installed. Add `--linker bfd` to
 measure a separate row with GNU ld.bfd on systems that provide it.
@@ -402,14 +402,16 @@ What an entry's key covers:
 - The function's MIR after the whole-module rewrites, which is where the translator's inlining and specialization show.
 - Not a callee's body. A function's text depends on a callee in two ways only: the translator's inlining and
   specialization, which are in the function's own MIR by then, and the exception tables' analysis (which callees let no
-  exception out, QBE's `ehnothrow`), which the emitter does for a function that has tables. A function with tables is
+  exception out, the IL's `ehnothrow`), which the emitter does for a function that has tables. A function with tables is
   not stored, and the Rust route writes none. So an edited callee leaves its callers' entries in use, and a recursive
   function has one. (The first version listed the key of every function an entry reached, and lowered `main` again at
   every edit, since it reaches all of them.)
 
 What an entry holds besides the function's text: the string and byte literals and the address cells it refers to (named
-by their content or their target, so a second copy is dropped by its label) and its floating point constants. QBE numbers
-its labels through the module, so `.LbbN` and `.LfpN` are renamed by the key. Every other symbol the text names is one
+by their content or their target, so a second copy is dropped by its label) and its floating point constants. The code generator
+numbers its labels through the module, so those the text defines (`.LbbN`; `tools/pathb-cg`'s `.LxbbN`, jump tables `.LxjtN_M`,
+shared returns `.LxretN`) and the constants' (`.LfpN`, `.LxfpN`) are renamed by the key. `tools/pathb-cg` writes the constants as one
+pool; the cache cuts it, with each constant's alignment, so an entry has only its own (`tests/mrustc/check-asm-cut.rb`). Every other symbol the text names is one
 that each module of the version defines (a static, the allocator shims, another function) or a library's. A function is
 not stored when its text names any other local symbol, a helper of the module's tail other than `pathb_check`, a 128-bit
 helper or a TypeId object (which the translator writes only when it lowers a user of one) or a function with no key, or
@@ -465,7 +467,7 @@ the session's forked worker).
 
 An edit of a leaf function (`mix` in `tests/mrustc/speed.rs`) lowers that function alone, 45 of 46 stored functions being
 restored: 404 to 460 ms in the standalone driver, against 467 to 544 ms while entries listed their callees. A symbol
-with a `$` (a cut name's hash) is `_x24_` in some of QBE's lines and itself in others; the cache compares names in one
+with a `$` (a cut name's hash) is `_x24_` in some of QBE's lines and itself in others (`tools/pathb-cg` writes it as it is); the cache compares names in one
 spelling, without which `main` and the functions with such names were never stored.
 
 ## A session's memo

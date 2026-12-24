@@ -91,7 +91,7 @@ jobs:
       - uses: ./.github/actions/toolchain
         with:
           packages: ruby rake
-          qbe: "false"
+          pathb-cg: "false"
 
       - name: Install clang-19 and qemu-user (Hexagon)
         run: sudo apt-get install -y --no-install-recommends clang-19 qemu-user-static

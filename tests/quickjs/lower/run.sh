@@ -3,7 +3,7 @@
 #
 # Each program lower/*.js is compiled to QuickJS bytecode (tools/quickjs/qjs_compile, built from the same source as the
 # reference qjs), lowered to IR (qjs_lower), emitted to QBE IL by scripts/pathb-qbe-emit.rb (run by scripts/mrb.rb),
-# assembled by build/qbe/qbe, linked with the runtime in tests/quickjs/runtime, and run. Three kinds of program:
+# compiled by tools/pathb-cg, linked with the runtime in tests/quickjs/runtime, and run. Three kinds of program:
 #   lower/*.js         the value of the global `result` (one line) and the exit status (0) must equal the reference's: the
 #                      reference is qjs run on the same source with `console.log(result)` appended.
 #   lower/rterr/*.js   a run-time error: the exit status (1) and the last line of the reference's stderr must appear in the
@@ -23,10 +23,7 @@ work=${TMPDIR:-/tmp}/quickjs-lower.$$
 mkdir -p "$work"
 trap 'rm -rf "$work"' EXIT
 
-if [ ! -x "$root/build/qbe/qbe" ]; then
-  echo "quickjs-lower: build/qbe/qbe is missing (scripts/setup-qbe.sh)"
-  exit 1
-fi
+codegen=$(ruby "$root/scripts/pathb-cg.rb") || exit 1
 
 # The reference qjs and the library the compile driver links: built from the submodule's source in a copy.
 if [ -z "${QJS:-}" ]; then
@@ -62,7 +59,7 @@ build() {
   "$work/qjs_lower" "$work/$base.qjsbc" > "$work/$base.ir" 2> "$work/$base.err" || { echo "lowering refused: $(cat "$work/$base.err")"; return 1; }
   "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$work/$base.ir" > "$work/$base.ssa" 2> "$work/$base.err" \
     || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
-  "$root/build/qbe/qbe" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "qbe: $(cat "$work/$base.err")"; return 1; }
+  "$codegen" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "pathb-cg: $(cat "$work/$base.err")"; return 1; }
   cc -o "$work/$base" "$work/$base.s" "$work/qjrt.o" "$work/driver.o" -lm || { echo "link"; return 1; }
 }
 

@@ -3,7 +3,8 @@
 #
 # Opt-in Path B driver (docs/notes/pathb-ssa-build.md): a Path B IR file (the `pathb-dump --ir` text, see
 # docs/notes/pathb-stage2.md) through the SSA converter (scripts/pathb-ssa.rb), the e-graph pass
-# (scripts/pathb-egraph.rb) and the QBE emitter (scripts/pathb-ssa-qbe.rb), then QBE (build/qbe/qbe) to assembly.
+# (scripts/pathb-egraph.rb) and the QBE emitter (scripts/pathb-ssa-qbe.rb), then tools/pathb-cg to assembly
+# (docs/notes/pathb-cg.md).
 # Nothing calls this by default; the default Path B flow does not use it.
 #
 #   scripts/pathb-ssa-build [-o OUT.s] [--no-opt] FILE.ir
@@ -13,9 +14,10 @@
 # that was not emitted get an undefined symbol at link time, so status 3 output is not a complete program.
 #
 # Exit status: 0 every function emitted; 1 error (conversion, optimization, or QBE failed); 2 usage;
-# 3 some functions not emitted (listed on stderr; the assembly has the others).
+# 3 some functions not emitted (listed on stderr; the assembly has the others); 98 tools/pathb-cg does not compile a function and there is no QBE.
 #
-# --qbe=PATH (or NFCXX_QBE) overrides the QBE binary (default build/qbe/qbe under the repository root); the flag wins.
+# --qbe=PATH (or NFCXX_QBE; the flag wins) runs that QBE instead, or with --own-codegen only for what tools/pathb-cg does not compile.
+# NFCXX_PATHB_CODEGEN=qbe is build/qbe/qbe under the repository root.
 
 # YJIT, where the Ruby has it (3.3 or later, built with it): about a quarter less time (docs/notes/pathb-ssa-build.md,
 # "Performance"). PATHB_SSA_NO_YJIT=1 keeps the interpreter. A Ruby without YJIT runs as before.
@@ -240,6 +242,7 @@ EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_USAGE = 2
 EXIT_PARTIAL = 3
+EXIT_CODEGEN = 98   # (scripts/pathb-cc.rb passes it on, and the drivers do not try gcc then)
 EXIT_NOFP = 5   # --no-fp: the code QBE wrote uses SSE or x87 (nfcc's -mno-sse; scripts/pathb-cc.rb does not retry this one)
 
 def usage_exit
@@ -265,13 +268,20 @@ def qbe_binary
   $qbe_path || ENV.fetch("NFCXX_QBE") { File.expand_path("../build/qbe/qbe", __dir__) }
 end
 
-# --own-codegen: the code of the targets that tools/pathb-cg has comes from it (docs/notes/pathb-cg.md). Other targets are QBE's, and so is a compile that stores its functions' assembly (NFCXX_ASM_CACHE), which knows QBE's labels.
+# The code of the targets that tools/pathb-cg has comes from it (docs/notes/pathb-cg.md), unless a QBE is asked for and --own-codegen is not;
+# what it does not compile is an error.
 $own_codegen = false
+def own_codegen?
+  $own_codegen || ($qbe_path.nil? && ENV["NFCXX_QBE"].to_s.empty? && ENV["NFCXX_PATHB_CODEGEN"] != "qbe")
+end
+
 def pathb_cg_binary
-  return nil unless $own_codegen && ENV["NFCXX_ASM_CACHE"].to_s.empty? && %w[amd64_sysv amd64_apple amd64_win arm64 arm64_apple rv64 i386 i386_regparm3 csky csky_fpu].include?(qbe_target)
+  return nil unless own_codegen? && %w[amd64_sysv amd64_apple amd64_win arm64 arm64_apple rv64 i386 i386_regparm3 csky csky_fpu].include?(qbe_target)
 
   exe = File.expand_path("../build/pathb-cg/pathb-cg", __dir__)
-  error_exit("--own-codegen: no #{exe} (scripts/pathb-cg.rb builds it)") unless File.executable?(exe)
+  # (scripts/pathb-cc.rb has built it and looked at its sources' times)
+  Open3.capture3("ruby", File.expand_path("pathb-cg.rb", __dir__), "--quiet") unless File.executable?(exe)
+  error_exit("no #{exe}, and scripts/pathb-cg.rb cannot build it") unless File.executable?(exe)
   exe
 end
 
@@ -1337,7 +1347,11 @@ if $il_only
 end
 asm, qbe_err, il = assemble_split(il, file)
 phase_lap("QBE (process)")
-error_exit("QBE failed: #{qbe_err.lines.first&.strip}") if asm.nil?
+if asm.nil?
+  none = pathb_cg_binary && !File.executable?(qbe_binary)
+  warn "pathb-ssa-build: #{none ? "" : "QBE failed: "}#{qbe_err.lines.first&.strip}"
+  return none ? EXIT_CODEGEN : EXIT_ERROR
+end
 # -mno-sse: QBE has no switch to avoid SSE and x87 (-n only keeps integer moves out of %xmm15), so the code it wrote is checked, as
 # scripts/qbe-cc does. The inline asm thunks and the long double helpers appended below are the program's own, as with gcc.
 if no_fp && (hit = asm.lines.grep(/%[xyz]mm\d|%st\b|%st\(|^\s+f[a-z]+\s/).first)

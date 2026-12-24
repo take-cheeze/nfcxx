@@ -8,7 +8,7 @@
 2. `scripts/pathb-egraph.rb` optimizes the SSA (`docs/notes/pathb-egraph.md`). `--no-opt` skips this step.
 3. `scripts/pathb-ssa-qbe.rb` emits QBE IL (`docs/notes/pathb-ssa-qbe.md`). The globals' data is emitted once, and each
    function is emitted on its own.
-4. `build/qbe/qbe` (or `NFCXX_QBE`) assembles the IL. The assembly goes to `-o OUT.s`, or stdout.
+4. `tools/pathb-cg` ([pathb-cg.md](pathb-cg.md)), or the QBE that `--qbe`, `NFCXX_QBE` or `NFCXX_PATHB_CODEGEN=qbe` names, turns the IL into assembly. The assembly goes to `-o OUT.s`, or stdout.
 
 The driver does not link. The caller links the assembly with the runtime it needs.
 
@@ -247,7 +247,7 @@ The stage without QBE, seconds before / after (best of 3, two rounds): part 0 0.
 
 Linking QBE and `qbe-as` into the helper would save little: a process start is about 1 ms, and `qbe-as` takes 4 to 9 ms a part.
 
-To compare two QBE builds or helpers in place, keep the time of `build/qbe/qbe` (`touch -r`): it is an input of every helper's stamp, and
+To compare two builds of the code generator or helpers in place, keep the time of `build/pathb-cg/pathb-cg` (`touch -r`): it is an input of every helper's stamp, and
 a newer one makes the driver run the Ruby scripts instead. `NFCXX_PATHB_CC_BACKEND=mrbbc` reports that.
 
 ### A C port (estimate)

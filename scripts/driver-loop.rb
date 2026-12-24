@@ -906,8 +906,9 @@ def compile_one(state, env, kind, src, obj)
         pathb_log(env, "pathb #{src}")
         return
       end
-      # a unit Path B refuses: gcc, when NFCXX_PATHB_FALLBACK=gcc; otherwise nfcc exits with that status
-      raise PathbExit.new(status) unless env.pathb_fallback
+      # a unit Path B refuses: gcc, when NFCXX_PATHB_FALLBACK=gcc; otherwise nfcc exits with that status. So it does when nothing compiles
+      # the IL (98, need_codegen of scripts/pathb-cc.rb), which gcc's object would hide.
+      raise PathbExit.new(status) if status == 98 || !env.pathb_fallback
 
       reason = "Path B refused it (status #{status})"
     end

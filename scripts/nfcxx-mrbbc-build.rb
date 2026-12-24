@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# Building a Ruby program into a native executable through mrbbc -> Path B -> QBE (ScriptWorldMrbbcBuild) and writing its
+# Building a Ruby program into a native executable through mrbbc -> Path B -> tools/pathb-cg (ScriptWorldMrbbcBuild) and writing its
 # stamp (scripts/nfcxx-mrbbc.rb: the build's inputs and their digest). Shared by scripts/setup-mrbbc-scripts.rb (the driver's
 # helpers) and scripts/mrbbc-run.rb (any script, cached). Needs bc2cpp's gems (the Gemfile's prism): run under bundle exec.
 require 'open3'
@@ -44,7 +44,7 @@ module NfcxxMrbbcBuild
   end
 
   # the stamp's inputs out of PATHS: files of the repository (gems installed under it excluded: Gemfile.lock stands for them),
-  # the QBE and lowerer executables wherever they are, and KEEP (absolute paths kept as they are: a script outside the repository)
+  # the code generator and lowerer executables wherever they are, and KEEP (absolute paths kept as they are: a script outside the repository)
   def stamp_inputs(paths, keep: [])
     tools = [ScriptWorldMrbbcBuild.qbe, ScriptWorldMrbbcBuild.lower].map { |p| NfcxxMrbbc.stamp_name(p) }
     kept = keep.map { |p| NfcxxMrbbc.stamp_name(p) }

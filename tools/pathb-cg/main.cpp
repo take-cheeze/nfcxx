@@ -37,12 +37,27 @@ bool writeall(int fd, const std::string &s) {
 
 constexpr const char *targets[] = {"amd64_sysv", "amd64_apple", "amd64_win", "i386", "i386_regparm3", "arm64", "arm64_apple", "rv64", "csky", "csky_fpu"};
 
+// QBE's name for this host, the target without -t.
+const char *host_target() {
+#if defined __APPLE__ && defined __aarch64__
+  return "arm64_apple";
+#elif defined __APPLE__
+  return "amd64_apple";
+#elif defined __aarch64__
+  return "arm64";
+#elif defined __riscv
+  return "rv64";
+#else
+  return "amd64_sysv";
+#endif
+}
+
 void usage(FILE *f) {
   fputs("pathb-cg [OPTIONS] {FILE, -}\n"
         "  -h           this help\n"
         "  -o FILE      the output, instead of the standard one\n"
         "  -t TARGET    one of:", f);
-  for (const char *t : targets) fprintf(f, " %s%s", t, t == targets[0] ? " (default)" : "");
+  for (const char *t : targets) fprintf(f, " %s%s", t, std::string(t) == host_target() ? " (default)" : "");
   fputs("\n  -p           position independent, for a shared object\n"
         "  -A           the address of a symbol is an immediate\n"
         "  -G KIND      a stack guard: strong (functions with memory on the stack), all\n"
@@ -88,6 +103,7 @@ int main(int argc, char **argv) {
   std::string outfile = "-";
   std::vector<File> files;
   Module m;
+  target(host_target(), m.opt);
   bool code16 = false;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
@@ -102,7 +118,7 @@ int main(int argc, char **argv) {
     else if (a.compare(0, 6, "--qbe=") == 0) ;   // (of the time when QBE got what was not compiled here)
     else if (a.compare(0, 2, "-o") == 0 && value(outfile)) ;
     else if (a.compare(0, 2, "-t") == 0 && value(v)) {
-      if (v == "?") return puts(targets[0]), 0;
+      if (v == "?") return puts(host_target()), 0;
       if (!target(v, m.opt)) return fprintf(stderr, "pathb-cg: unknown target '%s'\n", v.c_str()), 1;
     } else if (a.compare(0, 2, "-G") == 0 && value(v)) {
       if (v != "strong" && v != "all") return fprintf(stderr, "pathb-cg: unknown option -G %s\n", v.c_str()), 1;
@@ -149,6 +165,7 @@ int main(int argc, char **argv) {
       name = f.name;
       build_cfg(f);
       make_ssa(f);
+      promote(f);
       if (m.opt.csky) soften(m, f);
       if (m.opt.words()) split_longs(m, f);
       optimize(m, f);
@@ -166,10 +183,10 @@ int main(int argc, char **argv) {
   std::string out;
   if (code16) out = ".code16gcc\n";
   for (size_t k = 0; k < src.files.size(); k++) out += ".file " + std::to_string(k + 1) + " " + src.files[k] + "\n";
-  if (!m.opt.apple && !m.opt.win) out += ".section .note.GNU-stack,\"\",@progbits\n";
   for (const std::string &r : refs) emit_ref(r, code, m.opt);
   out += data;
   out += code;
+  if (!m.opt.apple && !m.opt.win) out += ".section .note.GNU-stack,\"\",@progbits\n";
   int fd = outfile == "-" ? 1 : open(outfile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
   if (fd < 0 || !writeall(fd, out)) return fprintf(stderr, "pathb-cg: cannot write '%s'\n", outfile.c_str()), 1;
   return 0;

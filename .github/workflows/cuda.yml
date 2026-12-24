@@ -68,7 +68,7 @@ jobs:
           submodules: true
 
       # ruby and rake bootstrap the mruby build (the rewriter's reference and the helper scripts); python3-pip fetches
-      # the NVIDIA wheels. QBE is the default back end the driver compiles with.
+      # the NVIDIA wheels. Path B is the default back end the driver compiles with.
       - uses: ./.github/actions/toolchain
         with:
           packages: ruby rake python3-pip

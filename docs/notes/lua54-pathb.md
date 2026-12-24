@@ -19,7 +19,7 @@ luac-format chunk (Lua 5.4.9)            tools/lua54bc/lua54_chunk.cpp      read
   -> Path B IR text (s-expressions)      tools/lua54bc/lua54_lower.cpp      op table, one template per opcode
   -> QBE IL                              scripts/pathb-qbe-emit.rb          the existing emitter, unchanged except
                                                                              that it accepts the (producer ...) form
-  -> assembly                            build/qbe/qbe
+  -> assembly                            build/pathb-cg/pathb-cg
   -> executable                          with tests/lua54bc/runtime/        runtime helpers and a driver
 ```
 

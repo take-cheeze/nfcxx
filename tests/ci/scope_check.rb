@@ -241,7 +241,7 @@ check.call("the ocamlbc filter covers what the suite reads (#{ocamlbc_read.rejec
   ocamlbc_read.all?(&ocamlbc_matches)
 end
 %w[tools/ocamlbc/ocaml_lower.cpp tools/ocamlbc/runtime/ocamlrt_ox.c tests/ocamlbc/progs-ox/effects.ml
-   scripts/nfcxx-ocaml.rb scripts/pathb-qbe-emit.rb scripts/setup-qbe.sh 3rd/qbe scripts/mrb.rb
+   scripts/nfcxx-ocaml.rb scripts/pathb-qbe-emit.rb scripts/pathb-cg.rb tools/pathb-cg/main.cpp scripts/mrb.rb
    .github/workflows/ci.yml scripts/ci-scope.rb].each do |path|
   check.call("the ocamlbc filter covers #{path}") { ocamlbc_matches.call(path) }
 end
@@ -260,7 +260,7 @@ mrbbc_filter = YAML.safe_load(ci_workflow.fetch('jobs').fetch('pathb-changes').f
                                          .map { |step| step.fetch('with', {})['filters'] }.compact.first).fetch('mrbbc')
 mrbbc_built_by = { 'build/mruby-tool' => %w[scripts/setup-mruby.sh scripts/mruby-tool-config.rb scripts/mruby-ninja.rb
                                             3rd/mruby-onig-regexp 3rd/mruby-json],
-                   'build/qbe' => %w[scripts/setup-qbe.sh 3rd/qbe],
+                   'build/pathb-cg' => %w[scripts/pathb-cg.rb tools/pathb-cg/main.cpp],
                    # the bc2cpp world (tests/mrbbc/world_dump/run.sh checks bc2cpp's side of a trace when it is fetched)
                    'build/bc2cpp' => %w[tests/bc2cpp/fetch.sh],
                    # the Naraku cross builds of the C backend's targets (armhf, the Wio's Cortex-M4F)
@@ -386,7 +386,7 @@ end
    scripts/pathb-c-emit.rb 3rd/naraku tools/common/pathb_text.hpp .github/ci-mrbbc-matrix.yml].each do |path|
   check.call("the mrbbc cross filter covers #{path}") { mrbbc_cross_matches.call(path) }
 end
-%w[.github/workflows/ci.yml scripts/ci-scope.rb Gemfile 3rd/qbe scripts/setup-qbe.sh scripts/pathb-qbe-emit.rb
+%w[.github/workflows/ci.yml scripts/ci-scope.rb Gemfile scripts/pathb-cg.rb tools/pathb-cg/main.cpp scripts/pathb-qbe-emit.rb
    lib/ast/rb/nfcast_rb.cpp tools/qbe-as/main.c scripts/mrbbc-world-dump.rb].each do |path|
   check.call("the mrbbc cross filter leaves out #{path} (the host legs cover it)") do
     mrbbc_matches.call(path) && !mrbbc_cross_matches.call(path)

@@ -10,7 +10,7 @@
 # runs). The oneMKL calls (gemm, gemm_batch, trsm_batch) are lib/sycl-ggml/oneapi/mkl.hpp's reference kernels. The macros
 # are tests/gpu/ggml/sweep.sh's. A compile that fails is listed with its first error and the link is not run (exit 1).
 # Objects are kept in OUTDIR/obj and rebuilt when missing or older than their source, a header of lib/sycl or
-# lib/sycl-ggml, or the compilers (build/pathb, build/edg, build/qbe and their scripts).
+# lib/sycl-ggml, or the compilers (build/pathb, build/edg, tools/pathb-cg and their scripts).
 # Env: GGML_SRC (the ggml-sycl source dir), GGML_BUILD (the bin dir with libggml-base.so), SPIRV_TOOLS_BIN.
 require "fileutils"
 $stdout.sync = true
@@ -93,7 +93,7 @@ stubs = File.join(root, "lib/sycl-ggml/stubs")
 stamp = File.join(outdir, "obj", ".inputs")
 inputs = [
   "lib/sycl", "lib/sycl-ggml", "scripts/sycl-build.rb", "scripts/pathb-spirv-emit.rb",
-  "build/pathb/cmake/bin/cpfe", "build/edg/bin/cpfe", "build/qbe/qbe",
+  "build/pathb/cmake/bin/cpfe", "build/edg/bin/cpfe", "tools/pathb-cg",
   "scripts/weak-symbols.rb", "tools/weak-symbols/weak_symbols.cpp", "nfcxx"
 ].flat_map { |p| files_under(File.join(root, p)) }
 newest_entry = inputs.map { |f| [File.mtime(f).to_f, f] }.max

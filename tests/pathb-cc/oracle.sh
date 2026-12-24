@@ -31,11 +31,11 @@
 #                    becomes a stub that aborts when run. long double itself is supported (docs/notes/pathb-longdouble.md): link the
 #                    object with $(scripts/pathb-ldrt.rb) (the helpers in be/nfcxx_ldrt.c; the driver and the test scripts do)
 # Exit status: 0 done; 3 the IR has a node, type or marker the emitter refuses (reason on stderr); anything else failed.
-# Needs the Path B harness (scripts/setup-pathb.sh; PATHB_CPFE, PATHB_BASE) and build/qbe/qbe (QBE).
+# Needs the Path B harness (scripts/setup-pathb.sh; PATHB_CPFE, PATHB_BASE) and a code generator (tools/pathb-cg, or QBE=PATH).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
-qbe=${QBE:-$root/build/qbe/qbe}
-[ -x "$qbe" ] || { echo "pathb-cc: no QBE at $qbe; run scripts/setup-qbe.sh" >&2; exit 2; }
+qbe=${QBE:-$(ruby "$root/scripts/pathb-cg.rb")}
+[ -x "$qbe" ] || { echo "pathb-cc: no code generator (QBE, or scripts/pathb-cg.rb)" >&2; exit 2; }
 # The QBE target (PATHB_QBE_TARGET, else the host's): the append step takes the helpers of that target (scripts/host-sys.rb).
 . "$root/scripts/host-sys.sh"
 qbe_t=(); [ -n "${PATHB_QBE_TARGET:-}" ] && qbe_t=(-t "$PATHB_QBE_TARGET")

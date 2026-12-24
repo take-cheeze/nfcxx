@@ -23,7 +23,6 @@ producer=ocaml-4.14-bytecode
 "$OCAMLC" -version | grep -q '+ox' && producer=oxcaml-bytecode
 progdirs=("$dir/progs")
 [ "$producer" = oxcaml-bytecode ] && progdirs+=("$dir/progs-ox")
-[ -x "$root/build/qbe/qbe" ] || "$root/scripts/setup-qbe.sh" >/dev/null || exit 1
 work=$(mktemp -d "${TMPDIR:-/tmp}/ocamlbc.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 

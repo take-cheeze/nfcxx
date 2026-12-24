@@ -121,7 +121,30 @@ class Fuzz
     [let("l", "call $f#{@r.rand(@n)}(#{args}, #{@p} %pm, w %dep1)"), "l"]
   end
 
+  # variables in slots of their own, which only loads and stores use (promote.cpp makes temporaries of them): name, the store, the loads,
+  # the class. (No loadsw and loaduw: QBE takes the value for its own extension when that is a constant or the copy of a long.
+  # cases/slots.ssa has them.)
+  VARS = [["%vb", "storeb", %w[loadsb loadub], "w"], ["%vh", "storeh", %w[loadsh loaduh], "w"], ["%vw", "storew", %w[loadw], "w"],
+          ["%vl", "storel", %w[loadl], "l"], ["%vd", "stored", %w[loadd loadd loadl], "d"], ["%vs", "stores", %w[loads loads loadw], "s"]].freeze
+
+  def variable(env)
+    name, store, loads, cls = pick(@vars)
+    loads = loads.first(2) if @csky && cls == "d"   # (QBE stops at a double's slot that is read as a long there)
+    return put("#{store} #{val(env, cls)}, #{name}") if @r.rand < 0.5
+
+    load = pick(loads)
+    as = case load
+         when "loadl" then "l"
+         when "loads", "loadd" then cls
+         when "loadw" then "w"
+         else pick(%w[w l])
+         end
+    env << [let(as, "#{load} #{name}"), as]
+  end
+
   def instruction(env)
+    return variable(env) if @vars && @r.rand < 0.2
+
     if @r.rand < 0.15 && !@ia32
       cls = pick(%w[s d])
       env << [float(env, cls), cls]
@@ -245,7 +268,7 @@ class Fuzz
   # pad, so that the pad, and what follows both, can only have the entry block's values and what is in memory: the ways
   # meet again only outside of other statements.
   def try(env, top)
-    return put("storel #{val(env, "l")}, #{address(env)}") unless @pads
+    return put("storel #{val(env, "l")}, #{address(env)}") if !@pads || @vars   # (QBE has the wrong value of a variable in a pad)
 
     pad, join = label, label
     inside = env.dup
@@ -319,6 +342,8 @@ class Fuzz
   def function
     @lines = ["@s", *(["  ehtype 1 $_ZTIi", "  ehtype 2 $_ZTIl", "  ehnothrow $__cxa_begin_catch $__cxa_end_catch"] if @pads),
               "  %fr =#{@p} alloc16 256", "  %dep1 =w sub %dep, 1", "  %over =w cslew %dep, 0"]
+    @vars = (@ia32 ? VARS.reject { |v| %w[%vd %vs].include?(v[0]) } : VARS if @r.rand < 0.5)
+    @vars&.each { |v| @lines << "  #{v[0]} =#{@p} #{%w[l d].include?(v[3]) ? "alloc8 8" : "alloc4 4"}" }
     @entry = @params.map(&:dup)
     8.times do
       cls = flat(pick(%w[w l l d]))
@@ -327,6 +352,7 @@ class Fuzz
     @lines.push("  jnz %over, @no, @go", "@no", "  ret %b", "@go")
     (0...256).step(8) { |o| put("storel #{o * 7919}, #{let(@p, "add %fr, #{o}", "%z#{o}")}") }
     env = @entry.dup
+    @vars&.each { |v| put("#{v[1]} #{val(env, v[3])}, #{v[0]}") }
     body(env, pick([0, 1, 2, 2, 3]), true)
     hash = "0"
     (env.last(14) + env.first(6)).each do |v, cls|

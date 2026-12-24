@@ -264,6 +264,9 @@ void build_cfg(Fn &f);
 void make_ssa(Fn &f);
 void optimize(Module &m, Fn &f);
 
+// promote.cpp
+void promote(Fn &f);       // slots as values
+
 // long.cpp
 void split_longs(Module &m, Fn &f);   // of a 32-bit machine
 

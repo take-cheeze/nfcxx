@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build the QBE back end (3rd/qbe) into build/qbe. QBE is the code generator of Path B (scripts/pathb-ssa-build).
+# Build the QBE back end (3rd/qbe) into build/qbe. Path B's code generator is tools/pathb-cg; QBE is what its tests compare it with, the IL's
+# parser of tools/qbe-mir, and NFCXX_PATHB_CODEGEN=qbe.
 # The build happens in a copy of the source so the submodule stays clean. The cproc C front end is gone (it was the qbe
 # backend's front end); docs/notes/cproc-removal.md has the history.
 #
@@ -13,8 +14,8 @@ cc_wrap=cc; command -v ccache >/dev/null && cc_wrap="ccache cc"
 git -C "$root" submodule update --init 3rd/qbe
 
 p=qbe
-# a rebuild that gives the same executable keeps its time: the compiled helpers built with it (scripts/setup-mrbbc-scripts.rb,
-# whose freshness check compares times) stay fresh, rather than being run under CRuby until they are refreshed
+# a rebuild that gives the same executable keeps its time: what was built with it (QBE=... scripts/setup-mrbbc-scripts.rb, whose
+# freshness check compares times) stays fresh
 prev=
 if [ -f "$root/build/$p/$p" ]; then
   prev=$root/build/.$p-prev.$$
@@ -41,10 +42,3 @@ if [ -n "$prev" ] && cmp -s "$prev" "$root/build/qbe/qbe"; then
   touch -r "$prev" "$root/build/qbe/qbe"
 fi
 echo "built: $root/build/qbe/qbe"
-# The driver's compiled helpers (scripts/nfcxx-mrbbc.rb) are built with this QBE: build them now when their prerequisites are
-# here. scripts/setup-mrbbc-scripts.sh says in one line why not otherwise, never fails this setup, and only refreshes helpers
-# whose inputs are unchanged (a rebuilt QBE is the same bytes). NFCXX_SETUP_MRBBC_SCRIPTS=1|0 overrides the default: on, except
-# under CI (CI set), where the jobs that use the helpers build them themselves (.github/workflows/ci.yml).
-if [ "${NFCXX_SETUP_MRBBC_SCRIPTS:-$([ -n "${CI:-}" ] && echo 0 || echo 1)}" = 1 ]; then
-  "$root/scripts/setup-mrbbc-scripts.sh" || true
-fi

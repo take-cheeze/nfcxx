@@ -234,7 +234,7 @@ This is a record of what was done, not a script that has been run end to end.
 ### erts built with nfcc
 
 `nfcc` (Path B and QBE) was set up in the same session (`git submodule update --init --depth 1 3rd/qbe 3rd/edg`,
-`scripts/setup-qbe.sh`, `scripts/setup-pathb.sh`, `scripts/setup-edg.sh`; the last gives the `libC.a` that nfcc links
+`scripts/setup-pathb.sh`, `scripts/setup-edg.sh`; the last gives the `libC.a` that nfcc links
 with) and pointed at the OTP-29.2 emulator: `make ... CC=nfcc EMU_CC=nfcc`. The emulator's Makefile hard-codes
 `EMU_CC = gcc` for `beam_emu.c`, the interpreter loop, so that one needs the override too.
 

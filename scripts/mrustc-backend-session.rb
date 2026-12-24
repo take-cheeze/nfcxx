@@ -9,6 +9,7 @@ require "rbconfig"
 require "json"   # (the function cache's, which a child would load at every build)
 require "tmpdir"
 require "fileutils"
+require_relative "pathb-cg"
 
 $stdout.sync = true
 ROOT = File.expand_path("..", __dir__)
@@ -101,9 +102,7 @@ def probe_bsf
   target = RbConfig::CONFIG["host_cpu"] if target.to_s.empty?
   return "0" unless target.start_with?("amd64", "x86_64")
 
-  qbe = ENV["NFCXX_QBE"]
-  qbe = File.join(ROOT, "build", "qbe", "qbe") if qbe.to_s.empty?
-  _, _, st = Open3.capture3(qbe, "-t", "amd64_sysv", "-",
+  _, _, st = Open3.capture3(PathbCg.used.first, "-t", "amd64_sysv", "-",
                             stdin_data: "function l $probe(l %x) {\n@start\n %n =l xbsf %x\n ret %n\n}\n")
   st.success? ? "1" : "0"
 rescue SystemCallError

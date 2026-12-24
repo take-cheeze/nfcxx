@@ -415,5 +415,5 @@ if [ "$emscripten" = 1 ]; then
 else
   echo "Path B cpfe built: $out/cmake/bin/cpfe (base dir: $base)"
   ruby "$root/scripts/qbe-as.rb" --quiet || echo "setup-pathb: tools/qbe-as not built: cc assembles" >&2   # else on the first compile
-  [ "$(uname -s)" != Linux ] || ruby "$root/scripts/pathb-cg.rb" --quiet || echo "setup-pathb: tools/pathb-cg not built: QBE makes the code" >&2
+  [ "$(uname -s)" != Linux ] || ruby "$root/scripts/pathb-cg.rb" --quiet || echo "setup-pathb: tools/pathb-cg not built" >&2
 fi

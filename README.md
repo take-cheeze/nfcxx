@@ -6,8 +6,8 @@ indexes the notes and gives the current status and known limitations, test by te
 ```
 git submodule update --init --depth 1   # fetch 3rd/edg
 scripts/setup-edg.sh      # build EDG (3rd/edg submodule) into build/edg (~3 min)
-scripts/setup-qbe.sh      # build QBE (3rd/qbe) into build/ (the code generator of Path B)
-                          # ... then scripts/setup-mrbbc-scripts.sh: the driver's compiled helpers, when bundler's gems and libuv-dev are there (docs/notes/mrbbc-pathb.md)
+scripts/setup-mrbbc-scripts.sh # the driver's compiled helpers, when bundler's gems and libuv-dev are there (docs/notes/mrbbc-pathb.md)
+                          # Path B's code generator (tools/pathb-cg) builds itself at the first compile (docs/notes/pathb-cg.md)
                           # the helper scripts run under CRuby (scripts/mrb.rb), or as their native mrbbc builds when fresh
 scripts/setup-cppfront.sh # cppfront v0.8.2 (Cpp2 to C++1) into build/, for .cpp2 inputs (experimental; docs/notes/cpp2.md)
 ./nfcxx hello.cpp2 -o hello  # Cpp2: cppfront translates it, then the C++ pipeline above (experimental)
@@ -17,10 +17,10 @@ scripts/setup-microhs.sh  # MicroHs v0.17.8.0 (Haskell to C) and containers/mtl 
 tests/hs/run.sh           # Haskell inputs: modules, the FFI, packages, nfcxx with C++, -c then link, .lhs (both backends)
 scripts/setup-antt.sh     # AnTT (proof assistant, cubical type theory; anthropics/rattle antt/) into build/antt, ~15 min (docs/notes/antt.md)
 tests/antt/run.sh         # the AnTT proofs in antt/: antt check, the slow kernel antt-core, a wrong proof refused (skips without antt)
-./nfcxx hello.cpp -o hello   # default on x86-64 Linux: C++ -> EDG IL -> Path B IR -> QBE -> asm (docs/notes/pathb-default.md)
+./nfcxx hello.cpp -o hello   # default on x86-64 Linux: C++ -> EDG IL -> Path B IR -> tools/pathb-cg -> asm (docs/notes/pathb-default.md)
 ./nfcxx --backend=gcc ...    # C++ -> C -> gcc -O2 -fwrapv -fno-strict-aliasing (the default where Path B is not built)
 ./nfcxx --emit-c hello.cpp   # print the generated C
-./nfcxx x.cpp -o x           # loop vectorizer of the QBE back end, on by default on amd64 Linux (SSE2; 3rd/qbe/doc/vectorize.md)
+./nfcxx x.cpp -o x           # loop vectorizer of tools/pathb-cg, on by default on amd64 Linux (SSE2; docs/notes/pathb-cg.md)
 ./nfcxx -fno-tree-vectorize x.cpp -o x # the same without the vectorizer
 ./nfcxx -fassociative-math x.cpp -o x # also vectorize float sums: they are reassociated, so the last bits can change (tests/vectorize/assoc/run.sh)
 ./nfcxx -fsanitize=address x.cpp -o x # AddressSanitizer via the gcc backend (docs/notes/asan.md); tests/asan/run.sh
@@ -92,9 +92,9 @@ scripts/build-libclang-edg.rb # build/libclang-edg/libclang-edg.so, a libclang-c
 tests/libclang-edg/run.sh # the library against the system libclang, through the C API and clang.cindex
 ninja -C tools/gc7000         # build/gc7000: Vivante GC7000 shaders for yakogl: dis/asm, compile (GLSL via glslang), check (docs/notes/gc7000.md)
 tests/gc7000/run.sh          # the assembler both ways and its refusals; YAKOGL_TREE=dir adds yakogl's tables and the compiler check
-./nfcxx prog.php -o prog     # PHP 8.3 subset -> Path B IR -> QBE (tools/phpfe; also scripts/php-build.sh; docs/notes/php-pathb.md)
+./nfcxx prog.php -o prog     # PHP 8.3 subset -> Path B IR -> asm (tools/phpfe; also scripts/php-build.sh; docs/notes/php-pathb.md)
 tests/phpfe/run.sh        # PHP programs against the php CLI: output, exit status, runtime errors, refusals
-./nfcxx prog.ml -o prog      # OCaml: ocamlc 4.14 or OxCaml bytecode (the standard library too) -> Path B IR -> QBE, on OCaml's runtime (tools/ocamlbc; docs/notes/ocaml-pathb.md)
+./nfcxx prog.ml -o prog      # OCaml: ocamlc 4.14 or OxCaml bytecode (the standard library too) -> Path B IR -> asm, on OCaml's runtime (tools/ocamlbc; docs/notes/ocaml-pathb.md)
 tests/ocamlbc/run.sh      # OCaml programs against ocamlrun: stdout, stderr, exit status, backtraces with -g (needs ocaml-nox 4.14, or OxCaml via OCAMLC)
 scripts/setup-qbe-mir.sh  # qbemir: QBE IL to machine code in memory through MIR, no assembler or linker (docs/notes/qbe-mir.md)
 tests/qbe-mir/run.sh      # QBE's own tests through qbemir (IL + c2mir-built drivers in one process)

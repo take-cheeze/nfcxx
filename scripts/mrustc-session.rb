@@ -4,6 +4,7 @@ require "tmpdir"
 require "fileutils"
 require "io/nonblock"
 require "socket"
+require_relative "pathb-cg"
 
 abort "usage: #{$0} main.rs -o program [crate flags]" unless ARGV.size >= 3 && ARGV[1] == "-o"
 root = File.expand_path("..", __dir__)
@@ -11,6 +12,7 @@ src, out = ARGV.values_at(0, 2).map { |arg| File.absolute_path(arg) }
 # The parent and every driver invocation must agree on the arguments.
 # Keep library lookup inside the directory watched by snapshot below.
 flags = ARGV.drop(3)
+PathbCg.path if ENV["NFCXX_QBE"].to_s.empty?   # (built before the workers ask it what it has)
 compiler = File.absolute_path(ENV.fetch("MRUSTC", "#{root}/build/mrustc/src/bin/mrustc"))
 server = File.join(File.dirname(compiler), "mrustc-session")
 std = File.absolute_path(ENV.fetch("MRUSTC_STD", "#{root}/build/mrustc/src/output-1.90.0"))
