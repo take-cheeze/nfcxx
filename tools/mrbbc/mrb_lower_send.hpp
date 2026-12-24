@@ -452,10 +452,12 @@ void emit_accessor_guarded(Ctx &c, Shared &sh, int m, const std::vector<std::str
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
   // (not at a send whose arguments another rule keeps out of their registers: a literal Array argument left virtual for
-  // the callee, a stack site with arguments. A site that asks a program method for an unboxed Float asks in
-  // that method's branch only, so the builtin's arm leaves its value in the register as the lookup's miss does.)
+  // the callee, a stack site with arguments, a specialized site that may hold a Float unboxed. A site that asks a program
+  // method for an unboxed Float asks in that method's branch only, so the builtin's arm leaves its value in the register as
+  // the lookup's miss does.)
   if (!c.core_first && !c.core_first_rest && mode == SendMode::kDirect && c.typed_pc != in.pc && c.recv_pc != in.pc &&
-      c.vcall == nullptr && (n == 0 || !stk_has_site(c)) && c.spec_name != name &&
+      c.vcall == nullptr && (n == 0 || !stk_has_site(c)) &&
+      (c.spec_name != name || std::count(c.spec_tys.begin(), c.spec_tys.end(), kTyFlt) == 0) &&
       (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && core_first_send(sh, name, n, k, has_blk)) {
     // the receiver's kind byte: a value of core_first_kinds takes the builtin's arm
     const std::vector<int> kinds = core_first_kinds(name, n);
