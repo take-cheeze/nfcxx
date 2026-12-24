@@ -401,16 +401,18 @@ int main(int argc, char** argv) {
           true;  // (the default; kept so existing command lines still work)
     } else if (arg == "--no-direct-static-sends") {
       options.direct_static_sends = false;
-    } else if (arg.compare(0, 17, "--recv-guards-in=") == 0) {
-      std::ifstream names(arg.substr(17));
+    } else if (arg.compare(0, 17, "--recv-guards-in=") == 0 || arg.compare(0, 16, "--int-inline-in=") == 0) {
+      const std::string file = arg.substr(arg.find('=') + 1);
+      std::set<std::string> &into = arg[2] == 'r' ? options.recv_guards_in : options.int_inline_in;
+      std::ifstream names(file);
       if (!names) {
-        std::fprintf(stderr, "%s: cannot open\n", arg.substr(17).c_str());
+        std::fprintf(stderr, "%s: cannot open\n", file.c_str());
         return 1;
       }
       for (std::string line; std::getline(names, line);) {
         // a comment is a whole line: a name has a '#' of its own
         if (line.empty() || line[0] == '#') continue;
-        options.recv_guards_in.insert(line.substr(0, line.find("/b")));
+        into.insert(line.substr(0, line.find("/b")));
       }
     } else if (arg == "--no-recv-guards") {
       options.recv_guards = false;
@@ -606,7 +608,7 @@ int main(int argc, char** argv) {
   if (!dump_layer.empty() && !usage)
     return dump_gem_layer(dump_layer);
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-static-const] [--static-const-only=FILE] [--static-const-list=FILE] [--static-const-report] [--call-error-bytes=N] [--no-live-roots] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--no-direct-static-sends] [--no-closed-consts] [--no-recv-guards] [--no-static-mixins] [--recv-guards-in=FILE] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-inline-calls] [--no-def-rom] [--no-const-rom] [--no-rt-direct] [--no-mul-inline] [--compact|--no-compact] [--ivar-slot-hints] [--no-ivar-direct] [--no-isa-inline] [--no-core-consts] [--no-core-first] [--no-top-direct] [--no-accessor-slot-hints] [--def-rows3] [--sym-ids|--strip-symtab|--sym-names|--no-sym-names|--no-symtab] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module-natives=FILE] [--native-owners=FILE] [--typed-natives=FILE] [--untyped-natives=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]|--no-prune-uncalled] [--entry-point=OWNER#METHOD[/ARGC] ...] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all|--report-owners] [--world-methods=FILE] program.rite\n"
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-static-const] [--static-const-only=FILE] [--static-const-list=FILE] [--static-const-report] [--call-error-bytes=N] [--no-live-roots] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--no-direct-static-sends] [--no-closed-consts] [--no-recv-guards] [--no-static-mixins] [--recv-guards-in=FILE] [--int-inline-in=FILE] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-inline-calls] [--no-def-rom] [--no-const-rom] [--no-rt-direct] [--no-mul-inline] [--compact|--no-compact] [--ivar-slot-hints] [--no-ivar-direct] [--no-isa-inline] [--no-core-consts] [--no-core-first] [--no-top-direct] [--no-accessor-slot-hints] [--def-rows3] [--sym-ids|--strip-symtab|--sym-names|--no-sym-names|--no-symtab] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module-natives=FILE] [--native-owners=FILE] [--typed-natives=FILE] [--untyped-natives=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]|--no-prune-uncalled] [--entry-point=OWNER#METHOD[/ARGC] ...] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all|--report-owners] [--world-methods=FILE] program.rite\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] (--unused-gems | --without-unused-gems --list-gems) program.rite\n"
                  "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0], argv[0]);
@@ -624,6 +626,7 @@ int main(int argc, char** argv) {
                                   std::istreambuf_iterator<char>());
   try {
     mrb::Module m = mrb::read_module(bytes.data(), bytes.size());
+    mrbbc::repair_super_blocks(m);
     mrbbc::kernel_calls_as_self_calls(m);
     mrbbc::scope_object_singleton_constants(m);
     if (unused_gems || without_unused) {

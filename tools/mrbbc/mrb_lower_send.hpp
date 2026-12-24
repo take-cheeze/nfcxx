@@ -1441,12 +1441,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (include_call) {
     emit_send_call(c, sh, site, {"mrbbc_include", "rrvCc", name == "include" ? 0 : 1, ' ', "inc"});
   } else if (zero) {
-    // Array#size and length inline (emit_ary_size); with a program's method of the name (dispatch), this is the branch
+    // Array#size and length, and String#bytesize, inline (emit_ary_size); with a program's method of the name (dispatch), this is the branch
     // its lookup did not find one in, so the receiver's is the builtin
     std::string done;
-    if ((code == kMSize || code == kMLength) && ary_index_inline()) {
+    if ((code == kMSize || code == kMLength || code == kMBytesize) && ary_index_inline()) {
       done = done_label(c);
-      emit_ary_size(c, c.reg(a), c.reg(a), done);
+      emit_ary_size(c, c.reg(a), c.reg(a), done, code == kMBytesize);
     }
     c.line("(eval (call void &\"mrbbc_send0\" " + c.reg(a) + " " + c.reg(a) + " (const int " + num(code) + ")))");
     if (!done.empty()) c.line("(label " + done + ")");
@@ -1533,7 +1533,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     // respond_to?(name, include_all) of R[a]
     emit_send_call(c, sh, site, {"mrbbc_respond_to", "rr12n", 0, 'k'});
   } else if (str1) {
+    // String#getbyte inline (emit_str_getbyte), as mrbbc_str_one's own first test answers it
+    std::string done;
+    if (which == kStrGetbyte && ary_index_inline()) {
+      done = done_label(c);
+      emit_str_getbyte(c, c.reg(a), c.reg(a), c.reg(a + 1), done);
+    }
     emit_send_call(c, sh, site, {"mrbbc_str_one", "rr1c", which, ' '});
+    if (!done.empty()) c.line("(label " + done + ")");
   } else if (str_chomp) {
     emit_send_call(c, sh, site, {"mrbbc_str_chomp", "rronc", which, ' '});
   } else if (str_mut) {

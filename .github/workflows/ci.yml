@@ -361,9 +361,11 @@ jobs:
         run: sccache --show-stats
 
   # macOS arm64, one job per back end (moved here from macos.yml; check names unchanged).
+  # On a pull request only when the change touches what is particular to macOS (scripts/ci-scope.rb, MACOS): hosted macOS
+  # runners are scarce. Every push to main and manual run has it.
   macos-suites:
     needs: pathb-changes
-    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.full_ci == 'true'
+    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.macos == 'true'
     name: macOS arm64 (${{ matrix.backend }} backend)
     runs-on: macos-15
     strategy:
@@ -515,6 +517,7 @@ jobs:
     outputs:
       changed: ${{ steps.paths.outputs.changed }}
       full_ci: ${{ steps.paths.outputs.full_ci }}
+      macos: ${{ steps.paths.outputs.macos }}
       test_matrix: ${{ steps.paths.outputs.test_matrix }}
       mrbbc_matrix: ${{ steps.paths.outputs.mrbbc_matrix }}
       bc2cpp_changed: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.bc2cpp == 'true' }}
