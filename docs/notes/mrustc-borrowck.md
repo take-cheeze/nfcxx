@@ -97,33 +97,27 @@ The pipeline is:
      registered (`drop-live`) after the ASSIGN or CALL that writes it whole, and a by-value
      parameter at entry. mrustc elaborates drops itself: a moved value has no DROP, and one moved on
      some paths is dropped under a drop flag (`DROP var0 IF df0`). `DROP` of a place holding
-     obligations becomes `drop-state` for each. Under a flag that is only ever assigned constants it
+     obligations becomes `drop-state` for each. Under a flag it
      is `(if %R (then (drop-state ID)))` with `%R` the flag's value: the checker follows such a flag
      (pathb-borrowck.md, "Drop flags"), so the value must be live wherever mrustc left the flag set
-     and gone wherever it cleared it. A flag copied from another (`SETFLAG df1 = !df0`) is not
-     followed, and its drop is `drop-state-if-live`, which consumes the paths where the value is
-     still live and trusts the flag. The checker then rejects a use after the drop, a drop after a move,
+     and gone wherever it cleared it. A flag copied from another (`SETFLAG df1 = !df0`) becomes a test of `df0` that
+     stores a constant to `df1` in each arm, which the checker follows too. The checker then rejects a use after the drop, a drop after a move,
      a drop with a live loan of the value, and a return or storage end that leaves one owed. Before lowering a field
      move to a byte copy, the translator reports E0509 if the enclosing obligation has a user
      destructor. Reading a Copy field remains valid.
    - An enum owes the drops of the values inside its variants: one obligation for each field with
      drop glue of each variant, `varN@K.I`, marked `(variant "varN" K)` (pathb-borrowck.md, "Enum
-     variants"). The obligations of different variants share bytes. Which variant an enum holds is
-     not followed, so the translator says what the MIR shows: `ASSIGN e = ENUM T K {...}` makes
-     variant K's obligations live and the others vacant, and any other write of the whole enum (a
-     move, a call's result, a by-value parameter) leaves each of them possibly live. A `DROP` of the
-     enum drops each where it is still owed. So does the end of the enum's storage (and a return, for
-     a by-value parameter), which is where Rust drops what is left: mrustc's drop elaboration does
-     not drop a match scrutinee that one arm moves out of, on any arm (`match o { Some(v) if c =>
-     take(v), _ => 0 }` leaks `v` when `c` is false), and that is a code generation defect, not a
-     borrow error. What this checks is the drop against loans: a reference into an enum's payload
-     that outlives the enum (E0597), or is live when the enum is moved into a call (E0505). A missing
-     or doubled drop of a payload is not reported. This covers the program's enums without an `impl
-     Drop`, and `Option` and `Result`. An enum with an `impl Drop`, or of another crate, gets no
-     obligation: its DROP stays a call of its drop glue, which has no summary, so it is refused. A
-     struct with an enum field has no layout and gets none either.
+     variants"). The obligations of different variants share bytes. `ASSIGN e = ENUM T K {...}` makes
+     variant K's obligations live and says that the others are of another variant, and any other write of the whole enum (a
+     move, a call's result, a by-value parameter, a `&mut` borrow of it) leaves each of them possibly live. Each arm of a
+     `SWITCH` on a local enum says which variant it is (`variant-is`), so a payload dropped twice or not at all is an error, as for
+     a struct's field. A `DROP` of the enum drops the values of whichever variant it holds. What a match arm leaves of an enum it
+     moved a payload out of is dropped by code that `scripts/mrustc-drops.patch` adds (below), a `SWITCH` whose arms only drop parts
+     of the enum: its read of the tag is a `tag-of`, not a use of the value (`drop_switch?`). An enum with an `impl Drop` is one
+     deep obligation, and moving a payload out of it is E0509. An enum of another crate but `Option` and `Result` gets no obligation. The
+     drop glue of an enum is checked like a function of the program.
    - An enum has an opaque layout record: its size, and untyped bytes. A function that returns one
-     (through a result buffer) or takes one by value therefore gets a summary, where it had none.
+     (through a result buffer) or takes one by value therefore gets a summary, where it had none. A struct with an enum field has the same kind of record.
      Building a variant defines every byte of the enum in the checker's input (a `zero-fill` before
      the variant's stores), since a unit-like variant writes only its tag.
    - A `&T` parameter gets `(readonly %N)`, which keeps summary inference to read-only modes. The
@@ -135,6 +129,10 @@ The pipeline is:
      result and reports a body that returns a borrow of any other parameter (pathb-borrowck.md,
      "Declared result sources"). A generic signature has no `SIG`, and a result whose lifetime the
      signature does not bind gets no fact; such a function's summary is inferred from its body alone.
+   - The same `SIG` says what a call may leave borrowed beyond that (`sig_call_effects`), with the struct definitions of the HIR
+     dump to tell which fields have which lifetime. For `fn pick<'a>(w: &R<'a>, o: &'a i32) -> &'a i32`, the result keeps what `w.r`
+     refers to. For `fn put<'a>(w: &mut R<'a>, t: &'a i32)`, `w` may hold `t` from the call on, stored or not. These are
+     `keeps` sources and `may-hold` statements at the call (pathb-borrowck.md, "Members a callee may set").
    - `(borrow-layout ...)` records for the structs the functions use come from the dump's `type`
      records. Enums (overlapping variants) get none. Each `UnsafeCell<T>` with a record also gets
      `(interior-mutable (struct ...))` (below, "Interior mutability").
@@ -144,7 +142,7 @@ The pipeline is:
 
 ## What the dump carries
 
-mrustc's MIR is monomorphised and typed for code generation, and four things a borrow checker needs
+mrustc's MIR is monomorphised and typed for code generation, and some things a borrow checker needs
 are gone from it. `MRUSTC_MMIR_BORROW_FACTS=1` (`scripts/mrustc-borrow-facts.patch`, part of the
 pinned tree) makes the monomir dump print them. Without the variable the dump is unchanged.
 
@@ -153,6 +151,8 @@ pinned tree) makes the monomir dump print them. Without the variable the dump is
 | Lifetimes of a signature, and their bounds | `SIG (ARGS) -> RET [where 'x: 'y, ...]` before the function: the signature as written, elided lifetimes named (`'M0`), impl-level ones too (`'I0`). Not for a signature with a generic type in it. | `(result-sources ...)`: what a result may borrow from |
 | Whether a use moves or copies | `COPY;` in the record of a type that is Copy | move marks (E0505, E0382) |
 | Which `&mut` is an autoref | `TWOPHASE varN;` before the `ASSIGN varN = &mut ...` of a method call's receiver, an overloaded compound assignment's left side, or the implicit reborrow of a `&mut` call argument | two-phase loans |
+| The parameters of a type | `PARAM TYPE;` lines in a struct's or an enum's record | the element type of a container; whether a library type may hold a reference (`PhantomData<&T>`) |
+| Which function a call names | `CALLEE NAME(ARGS): RET /* PATH */;` before the first call of a function: its path and the types it is called with | library functions compiled into a library object (`String::clone`, `Formatter::write_str`), which the dump does not declare |
 | Which variant of an enum a value is in | already there: `ENUM T K {...}`, `@K` downcasts and the variants' records | variant drop obligations, the enum's opaque record |
 
 The autoref flag is set where mrustc's type checker, operator expansion and reborrow pass make the
@@ -162,8 +162,19 @@ the text before parsing, so the rest of it reads a dump with them as one without
 
 Still erased: lifetimes inside the body (a local's type has none), the lifetimes of generic
 functions (checked as their instances), and the lifetime parameters of types (`W<'a>` in a
-signature is read for the names it mentions, but a reference stored in a returned struct is still an
-inferred `into` effect, not a declared one).
+signature is matched with the fields by the struct's definition in the HIR dump).
+
+A second patch, `scripts/mrustc-drops.patch`, changes the code mrustc generates. What is left of an enum after a `match` arm
+moved part of it was never dropped (a leak); it is now, by a switch on the variant at the end of the enum's scope. If
+the enum may never have been set at all, nothing is dropped, as before. The patch also accepts `r = &mut *r`, which mrustc's MIR
+validation rejected as a use of a moved value. With the borrow facts on, it also keeps a block's local in its block when the
+block's value borrows it (`let p = { let t = 5; &t };`, E0597): mrustc extends such a local's storage to the enclosing scope,
+which hid the error. (Only `super let`, in `pin!`, needs that extension, and mrustc does not parse it.) `tests/mrustc/partial_enum_drop.rs` compares the drops with rustc's.
+
+The patch also fixes two double drops in compiled programs. A function with drop flags that is inlined into a loop
+has the flags set to their initial values each time (before, a flag kept its value from the last iteration, whose value was
+dropped again): `tests/mrustc/loop_drop_flags.rs`. And `DROP b SHALLOW`, what is left of a `Box` whose contents were moved
+out, names the function that frees the box, which the translator calls in place of the drop glue: `tests/mrustc/box_move.rs`.
 
 ## Standard library calls
 
@@ -173,15 +184,17 @@ lifetimes). The translator emits a `call-effects` form for each called function 
 summary says what the borrow checker needs, and a panic aborts (mrustc links `panic_abort`), so none
 may throw:
 
-- **`Vec<T>`**: `new`, `with_capacity` (initialize the result); `push`, `pop`, `clear`, `truncate`
-  (`write` the Vec); `len`, `is_empty`, `capacity` (`read`); `Index::index` and
-  `IndexMut::index_mut`, whose result is a returned alias at offset 0 of the Vec, shared or exclusive.
-  The elements are on the heap, which the checker does not track, so a reference to one is modelled
-  as one into the Vec itself, with the Vec's loan: the loan rustc gives it too. Drop glue is a `write`
-  of the Vec, which conflicts with any loan of it still live; a local Vec's drop is its obligation's
-  `drop-state` instead, which conflicts the same way.
-- **`Box<T>`**: `new` and drop glue. The translator treats a Box as holding its value in its own place:
-  mrustc's `*b.0 .0 .0` is the Box's address, so `&*b` is a loan of `b`, as in rustc.
+- **`Vec<T>`, `Box<[T]>` and `vec::IntoIter<T>`** are modelled with their elements inside (`MonomirStd.remodel` changes the type's
+  record before the translation): three words, then one element, or two when `T` holds references. An element's place
+  stands for all of them. A reference to an element is one into the container itself, with the container's
+  loan, which is the loan rustc gives it. Storing an element joins its references with those there. A `&mut` to an element
+  may point to either of the two, so a write through it is a weak update, and the other elements' references stay.
+- **`Box<T>`** is its value, then a word that owes the allocation's release: mrustc's `*b.0 .0 .0` is the value's place, so
+  `&*b` is a loan of `b`, a part can be moved out of it, and `DROP b SHALLOW` releases what is left.
+  A container that can contain itself (`struct Node { next: Option<Box<Node>> }`) has no finite record of this kind
+  and is refused.
+- **`vec![a, b]`** allocates a `Box<[T; N]>` by hand and makes a `Box<[T]>` of it. The translator turns the first into a `Box::new`
+  and the second into a call whose summary joins the elements.
 - **`Range<T>`** `into_iter` and `next`, and **`Option<T>`** `unwrap`, `is_some`, `is_none` (`for i in
   0..n`). An Option of a scalar holds no pointer; it gets a layout of one byte array.
 - **`mem::drop` and `mem::forget`** of a struct take it by value and keep nothing. The value is
@@ -196,12 +209,23 @@ may throw:
   mrustc ends the storage of format_args!'s array of `Argument`s before the Arguments that points to
   it is used; the translator keeps that array's storage to the end of the function.
 
-The summaries above cover primitive scalar elements: such an element holds no reference, so a Vec
-or Box of one keeps no borrow and its drop reads only its own place. A summary keeps no pointer, so
-views and containers of references are table entries with *keeps* (`KEPT` in monomir-std.rb): the
-call gets a summary for its accesses, and the translator follows it with stores of the pointers its
-result or an argument keeps, read before the call (a call that writes its argument forgets the
-pointers in it).
+What a function does with references is one of a few *flows* (`FLOWS` in monomir-std.rb), from which the summary
+follows for any type whose references have known offsets (`MonomirStd.spots`):
+
+| Flow | Meaning | Functions |
+| --- | --- | --- |
+| `project` | the result points into argument 0 | `iter`, `iter_mut`, `first`, `last`, `get`, `split_at`, `split_at_mut`, `Index`, `IndexMut` and `Deref` of a Vec, a slice or a String, by an index or a range, `as_ref`, `as_mut`, `as_str`, `trim`, `chars`, `bytes` |
+| `take` | the result holds what argument 0 holds | `pop`, `remove`, `next`, `next_back`, `into_iter` by value, `clone`, `unwrap`, `into_boxed_slice`, the `Try` and `FromResidual` of `?`, `Cell::get` |
+| `wrap` | the result holds argument 0 itself, or what it holds | `Box::new`, `Cell::new`, `Formatter::debug_struct` and the builders' `field` |
+| `store` | argument 0 keeps the others | `push`, `insert` |
+| `copy` | argument 0 keeps what a slice's elements hold | `extend_from_slice` |
+| `make` | a new value without references | `new`, `with_capacity`, `default` |
+| `keep` | argument 0 keeps what it holds | `clear`, `truncate`, `sort`, `swap`, `reverse`, `mem::drop`, drop glue |
+
+A library function that is in no table has a summary all the same when its result, its `&mut` arguments and its by-value
+arguments can hold no reference: it reads what its `&` arguments refer to and writes its `&mut` ones (`free_summary`;
+`String::push_str`, `Vec<i32>::extend_from_slice`, `Formatter::write_str`). `borrowing?` decides that. It answers yes for anything it cannot see
+through: a raw pointer in a type that is no known owner, a `dyn`, a function pointer.
 
 - **Slices and `&str`** are two words, the address of the first element and the length, with a
   layout of a pointer and an `unsigned_long`. The pointer carries the loans; the length is a scalar.
@@ -212,35 +236,30 @@ pointers in it).
   function returning a slice returns its pointer, inferred as a returned alias. A slice of an array
   of references would lose all but the first element's pointer, so its pointer is unknown, and a use
   is refused.
-- **`Vec<T>`** `as_slice`, `as_mut_slice`, `Deref`, `DerefMut`, `<&Vec<T>>::into_iter`; **`[T]`**
-  `len`, `is_empty`, `iter`, `first`, `last`, `<&[T]>::into_iter`; **`slice::Iter<T>`** `into_iter`
-  and `next`, whose `Option<&T>` (one pointer) is the iterator's pointer; `Option<&T>` `unwrap`,
-  `is_some`, `is_none`. The Iter holds the slice's pointer, so it keeps the slice's loans.
-- **`Vec<&T>`** keeps the references pushed into it, at offset 8 of the Vec. Each push joins the new
-  reference with the ones there, so every element's loans stay live while the Vec is used, as
-  rustc's one lifetime for the element type does. `new`, `push`, `pop`, `len`, `is_empty`, `clear`,
-  `truncate` and `Index::index` also read what the Vec holds (a byval-deep read of it), so a use of
-  the Vec after an element's referent is gone is an error (E0597). Its drop glue does not: Vec's Drop
-  is `#[may_dangle]`, so the references are cleared first. A write of one element would replace the
-  joined references, so `index_mut`, `as_mut_slice` and `iter_mut` of a `Vec<&T>` have no entries.
-- **`String`**: `new`, `push_str`, `push`, `clear`, `len`, `is_empty`, `capacity`, `clone`, `as_str`
-  and `Deref` (a `&str` into the String, like a Vec's slice), drop glue, `String::from(&str)` and
-  `str::to_string`, and `str::len`. A string literal's bytes are static: passing them to a program
+- **Slice iterators** hold their position as the slice's pointer, so they keep the slice's loans, and so does each item.
+- **Containers of references** (`Vec<&T>`, `Vec<&mut T>`, a Vec of structs with references) keep every element's loans live while the
+  container is used, as rustc's one lifetime for the element type does. Their drop does not use them: Vec's Drop is
+  `#[may_dangle]`, so the references are let go first, except those inside a value of a program type with an `impl Drop`, also
+  within an enum. The container's drop then runs that code, and uses them.
+- **Enums.** An enum of which one variant holds references has that variant's record, and the bytes of the others are
+  plain. The other variants say that no reference is there. One with references in several variants has an opaque record, and a summary
+  that needs their offsets is refused.
+- **`String`** is a `Vec<u8>`. A string literal's bytes are static: passing them to a program
   function reads external memory, which the checker allows as it allows a load through an external
   pointer (pathb-borrowck.md, "Closed call-effect contracts").
 
-`vec![]` (`Box<[T]>`), subslices (`&v[1..]`), mutable iterators, containers of `&mut T` or of
-structs, and a user `impl Display` (its `fmt` calls `Formatter::write_fmt` and the `?` operator's
-`Try` impls) have no entries and are refused. A program function given a `&Vec<&T>` can read its
-length without using the references in it, so a dangling element is found only by the caller's own
-uses of the Vec.
+Refused, for lack of a model or a summary: closures given to a library function (`map`, `filter`, `sort_by`), `collect`, `str::split`,
+`Rc` and `Arc` of anything that holds references, the maps and sets of references, indexing a `Box<[T]>` directly (`b[0]`),
+a slice made from an array of references (its pointer would be the first element's only), and `Cell::set` of a reference.
+A program function given a `&Vec<&T>` can read its length without using the references in it, so a dangling element
+is found only by the caller's own uses of the Vec.
 
 ### Moving values: `mem::swap`, `mem::replace`, `mem::take` and `Option`
 
 These take a value of any type whose references have fixed places: a reference, a struct or tuple of them, or an
-`Option<&T>`. The bytes move whole, so the summary says where each reference comes from (`MonomirStd.mem_summary`): a swap
-is `(into 0 OFF (loaded 1 OFF exact))` and the reverse. A type that may hold a reference elsewhere (another enum, a `Vec<&T>`) has
-no entry and is refused.
+`Option<&T>`, a Vec. The bytes move whole, so the summary says where each reference comes from (`MonomirStd.mem_summary`): a swap
+is `(into 0 OFF (loaded 1 OFF exact))` and the reverse. A type that may hold a reference elsewhere (an enum with
+references in several variants) has no entry and is refused.
 
 An `Option<&T>`, or a program's enum with one reference and no other data, is one pointer that may be null
 (`MonomirStd.niche_ref`). Its layout says so, so a match on such a field follows the reference, and `None` is a null store,
@@ -253,8 +272,8 @@ The bytes of an `UnsafeCell<T>` may be written through a shared reference. The t
 those bytes only when it leaves the checker's state unchanged: a scalar written over initialized bytes
 that hold no pointer (pathb-borrowck.md, "Interior mutability"). Everything the checker concluded from
 the loan being shared therefore still holds, including a `read` summary of a `&T` parameter, so
-`(readonly %N)` needs no exception for the cell's bytes. As for containers, only cells of primitive
-scalars have summaries:
+`(readonly %N)` needs no exception for the cell's bytes. Cells of primitive
+scalars have these summaries (a `Cell` of a reference only `new`, `get` and `into_inner`, since `set` changes what is known):
 
 - **`Cell<T>`**: `new`, `get`, `into_inner`; `set`, `replace`, `take`, whose `&self` argument is a
   `write` the checker accepts through a shared loan; `get_mut`, a returned exclusive alias of `&mut self`.
@@ -269,7 +288,7 @@ scalars have summaries:
   returned by `deref_mut` permits writes to that word while leaving the flag reference intact.
   Using the alias after the guard drops is an error even if the RefCell is still alive.
 
-`try_borrow`, `Ref::map`, `Rc<RefCell<T>>`, atomics, and cells of anything but a primitive scalar have
+`try_borrow`, `Ref::map`, `Rc<RefCell<T>>`, atomics, and a `RefCell` of anything but a primitive scalar have
 no summaries and are refused.
 
 mrustc also rejects some programs itself, and the driver reports those as errors (exit 1):
@@ -283,7 +302,7 @@ mrustc also rejects some programs itself, and the driver reports those as errors
 ## Results
 
 `tests/mrustc-borrow/cases` has one program per rule, each with rustc 1.99's verdict. The suite
-checks this pipeline's verdict, and compares rustc's when one is installed. All 212 cases agree with rustc.
+checks this pipeline's verdict, and compares rustc's when one is installed. All 273 cases agree with rustc.
 
 | Verdict | Cases |
 | --- | --- |
@@ -309,8 +328,13 @@ consumed: a RefCell guard updates its flag through the reference it keeps, and a
 its references first (Vec's Drop is `#[may_dangle]`).
 
 Generic functions are checked only as the instances the program uses, after monomorphisation.
-Standard library calls outside the tables above are refused for lack of summaries. A drop of an enum
-with an `impl Drop` is refused (above).
+Standard library calls outside the tables above are refused for lack of summaries.
+
+One known difference: rustc takes the drop of an enum as a use of the references in every variant, whichever it holds. The
+checker follows the variant, so it accepts a write to what a variant that cannot be there would have borrowed.
+
+The time grows faster than the size of a function: its state has an entry for every byte of every local. A `main` of a few dozen
+statements that build containers takes a second or so, and one of several hundred can take minutes.
 
 ## How this compares with other implementations
 
@@ -333,14 +357,7 @@ As of October 2026:
 
 ## Next steps
 
-- Enums: following which variant a place holds (a switch on the tag refines it), so that a missing
-  or doubled drop of a payload is an error as it is for a struct; enums with an `impl Drop`; and a
-  fix in mrustc for the missing drop of a partly moved match scrutinee.
-- A result whose lifetime is one *inside* an argument's type (`fn pick<'a>(w: &R<'a>, o: &'a i32) -> &'a i32 { o }`)
-  keeps borrowed only what the body returns, not what `w` holds, where rustc keeps both.
-- mrustc's MIR validation rejects `r = &mut *r` in a loop as a use of a moved value; rustc accepts it.
-- Drop flags copied from other flags are still trusted (`drop-state-if-live`).
-- Declared `into` effects: a reference stored in a returned struct (`W<'a>`) or pushed into an
-  argument (`&mut Vec<&'a T>`), from the signature's lifetimes, as `result-sources` does for results.
-- More standard library entries: subslices, `vec![]`, mutable iterators, containers of `&mut T` and of
-  structs, and `impl Display` (`Formatter::write_fmt` and the `Try` impls of `?`).
+- Closures given to library functions (`map`, `sort_by`) and `collect`: the callee calls program code with what it holds.
+- `Rc` and `Arc`: clones share one value, which the element model cannot say of a value that can be written through them.
+- Several variants with references: a record for each, chosen by the tag.
+- The checker's speed on large functions: states that share the bytes of the locals that did not change.

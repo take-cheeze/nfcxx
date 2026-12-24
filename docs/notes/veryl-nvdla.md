@@ -137,15 +137,73 @@ may begin at any row (`weight_row`).
 
 Earlier the CPU made an atom of each pixel and a step took one of them: 32,354 cycles an image, 15,730 of them for that and layer 0.
 
-The ONNX model written beside it has the same weights and scales. onnxruntime, which scales in float32, answers 18 of the 10000 images
-with an output that is off by 1.
+onnxruntime, which scales in float32, answers 18 of the 10000 images with an output that is off by 1.
+
+## From ONNX
+
+`scripts/onnx-nvdla.rb [--kernels=N] MODEL.onnx OUTDIR` makes the driver's layers, their weights and operands of a quantized network, in either
+format onnxruntime's quantizer writes (`QLinearConv` and the like, or `DequantizeLinear` and `QuantizeLinear` around float operators), with int8 or
+uint8 activations and one scale for all weights or one for each kernel. It takes a network of:
+
+- `Conv` (also depthwise), `Gemm` and `MatMul` by constants; a fully connected layer is a convolution as large as its input,
+- `MaxPool`, `AveragePool`, `GlobalAveragePool`,
+- `Add` of two tensors of one shape, so residual connections; a tensor may have several uses,
+- behind each the addition of a constant, `Relu` and `Clip`, which become the bias and the saturation,
+- `Flatten` and `Reshape` to a vector, which cost nothing. A `Softmax` or `ArgMax` at the end is left to the CPU.
+
+Anything else is refused with a reason: other branches, broadcasting, dilations, groups other than depthwise, weights with a zero point,
+averages that leave the padding out. An input of 1 to 4 channels has to go into a convolution, as an image.
+
+The module needs nothing new for a sum: it is a depthwise convolution with a kernel of two rows, one in each tensor. The copier puts a strip of
+both behind each other into the feature memory, as if they were two of a layer's surfaces, and the kernel's rows are a strip apart instead of a
+line. The two weights are the whole numbers up to 127 whose ratio is nearest to that of the tensors' scales.
+
+Pooling with a window of more than 64 pixels goes along the rows first and then along the columns, since a window takes 8 bytes of weights for
+each pixel and channel. That is exact for a maximum; an average is rounded once more.
+
+The output's zero point is a part of the bias. The bias has 16 bits and a shift, the scale 16 bits and a shift, and the shifts are for a whole
+layer; the script prints what that can change of an output, for each layer. onnxruntime also scales in float32 and rounds halves to even, not
+away from zero. `tests/veryl/nvdla/onnx.sh` (2 s) computes 28 networks (LeNet, one like MobileNet, one like ResNet and others, each in four ways of
+quantizing) on the host in the module's integers: no output is more than 2 steps from onnxruntime's, or 3 behind averages of 4 pixels, which are
+often halves.
+
+The network above goes this way too, and its files are byte for byte what a script of its own made before. `ONNX=FILE` with `CNN=DIR` runs
+another network of digits. The [model zoo](https://github.com/onnx/models)'s `mnist-12-int8.onnx` (5x5 convolutions of 8 and 16 kernels, two
+maximum poolings, a matrix product) on the board: 39,288 cycles (0.82 ms) an image, 1000 images 20 times with all outputs what the host
+computed. Over the 10000 test images 97.3 % of the outputs are onnxruntime's and the others off by 1. Plain C++ on the SoC's CPU takes
+45,586,000 cycles.
+
+| | Cycles | Computing | Products |
+| --- | --- | --- | --- |
+| 28x28x1, an image, 5x5 to 28x28x8 | 11,482 | 7,868 | 156,800 |
+| maximum of 2x2 | 4,089 | 1,582 | 6,272 |
+| 14x14x8, 5x5 to 14x14x16 | 21,304 | 19,614 | 627,200 |
+| maximum of 3x3 | 1,812 | 590 | 2,304 |
+| to 10 | 598 | 110 | 2,560 |
+
+### ResNet-8
+
+MLPerf Tiny's network for image classification, with its published weights (`tests/veryl/nvdla/resnet8.py` makes the ONNX file, quantized to
+int8 by onnxruntime): 14 layers, three of them sums, 12.6 million products, 110 KB of weights, so each layer's are copied when it starts. On the
+board an image of CIFAR-10 takes 547,818 cycles, 11.4 ms at 48 MHz, with 4 kernels at a time; the SoC's CPU alone takes 366 million, 668 times as
+many. 200 images 20 times gave what the host computed. In simulation 1 and 2 kernels take 1,804,000 and 965,000 cycles.
+
+| 10000 test images | Right |
+| --- | --- |
+| float32, onnxruntime | 87.19 % |
+| int8, onnxruntime | 86.85 % |
+| int8, the module's integers on the host | 87.01 % |
+
+The outputs are up to 10 steps from onnxruntime's, 1.9 in the root mean square, without a bias. That is rounding which grows through the layers:
+with onnxruntime's own tensor as its input no layer is off by more than 1, and at least 99.4 % of its outputs are the same. So `run.sh` takes
+`OFF=10` here, and the accuracy says more.
 
 ## Not covered
 
 - Of the convolution: dilation, Winograd, compressed weights, image input, deconvolution, batches, int16 and fp16, the input
   convertor (offset and scale). The driver does not split a layer's width or its channels: as many lines of the input as the kernel is high
   have to fit into 8 KiB, and one kernel into the weights.
-- Of the post-processing: bias or multiplier for each element, PReLU, tables, element-wise operations, the output's
+- Of the post-processing: bias or multiplier for each element, PReLU, tables, element-wise operations but the sum, the output's
   offset and scale.
 - Pooling of the minimum, and averages that leave the padding out; normalization (CDP), reshaping (Rubik), the bridge DMA, the register interface (CSB) with its two sets of registers,
   interrupts and the memory interface.
