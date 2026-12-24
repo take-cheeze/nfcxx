@@ -1430,7 +1430,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     std::string isa_done;
     if (c.isa_pc == in.pc) {
       isa_done = done_label(c);
-      emit_isa_core(c, c.reg(a), c.reg(a), c.isa_kind, isa_done, !sh.basic_object);
+      emit_isa_core(c, c.reg(a), c.reg(a), c.isa_kind, isa_done, !sh.basic_object, c.reg(a + 1));
     }
     emit_send_call(c, sh, site, {"mrbbc_reflect", "rr1c", which, 'k'});
     if (!isa_done.empty()) c.line("(label " + isa_done + ")");

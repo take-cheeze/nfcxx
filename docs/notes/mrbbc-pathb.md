@@ -4253,6 +4253,15 @@ test also decides inline while no class sits under BasicObject alone (such an in
 the receiver's register, and a program object is always decided (a class's `===` is Module's, which every object can be
 the argument of). A program that defines `===` looks it up first (`when_core_class.rb`, `when_core_class_own.rb`).
 
+ISA_INLINE also takes a class of the program that stands apart from the core ones (`isa_class_apart`): `x.is_a?(IRStr)` of a
+compiler pass is mostly asked of a String or an Array, and the answer is false. The class is a `class` statement that
+CLOSED_CONSTS proves the read finds, and each superclass is such a class too, up to Object or a core exception class. So no
+String, Array, Hash or Integer is of it, not even an instance of a subclass of theirs. An instance of exactly the class is
+of it (the object's class word is compared); any other object goes to the runtime, which walks its superclasses. Left to
+the runtime are a subclass of a core class, a name that the program also assigns (`Node = String`), a superclass that is
+an expression, and a core name (`class Integer` reopens the core class). `isa_program_class.rb` runs them all, and
+`run.sh` checks which ones are tested in place.
+
 A block's frame (and the top level's) is entered inline in a word layout with `--no-enter-inline` off, as a method's is:
 one store of nil per register and the record's fields, where `mrbbc_gc_enter` was called at every yield. A block with
 only required parameters (at most eight) also binds in place when the yield gives as many arguments, which is

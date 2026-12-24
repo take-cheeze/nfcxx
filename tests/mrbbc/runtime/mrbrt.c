@@ -39067,7 +39067,7 @@ void mrbbc_ary_splice(MV *dst, const MV *recv, const MV *start, const MV *length
     }
 #endif
     memmove(&a->items[st + vlen], &a->items[st + cut], (size_t)tail * sizeof(MV));
-    memcpy(&a->items[st], v->items, (size_t)vlen * sizeof(MV));
+    if (vlen > 0) memcpy(&a->items[st], v->items, (size_t)vlen * sizeof(MV));  /* (an empty Array may have no items) */
     a->len = (long)nlen;
     rc_fput(dst, *value);
     return;

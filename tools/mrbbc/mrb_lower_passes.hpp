@@ -2343,6 +2343,42 @@ int isa_core_kind(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb
   return kind;
 }
 
+// ISA_INLINE for a class of the program: whether the send at insns[idx] is x.is_a?(C) (or kind_of?) for a C that no String,
+// Array, Hash or Integer is of, an instance of a subclass of theirs included. C is the GETCONST just before the send, of a class
+// statement that CLOSED_CONSTS proves the read finds, not of a core name (a `class String` reopens the core class), and
+// its superclasses are such classes too, up to Object or a core exception class. A class of an expression (Struct.new(...),
+// Class.new(String)) or one that the program also assigns is not known.
+bool isa_class_apart(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
+                     const std::set<std::size_t> &landing, std::size_t idx) {
+  if (!g_isa_inline || !sh.closed_world_consts || !word_layout() || g_value_bytes != g_pointer_bytes) return false;
+  const mrb::Insn &in = insns[idx], &prev = insns[idx - 1];
+  if (in.op != mrb::OP_SEND || in.ext != 0 || in.args.size() < 3 || in.args[2] != 1) return false;
+  const std::string name = sym_at(irep, in.args[1], in.pc);
+  if (name != "is_a?" && name != "kind_of?") return false;
+  if (prev.op != mrb::OP_GETCONST || prev.ext != 0 || prev.args.size() < 2 || prev.args[0] != in.args[0] + 1 ||
+      landing.count(in.pc) != 0)
+    return false;
+  const CRes r = const_resolve(sh, irep, sym_at(irep, prev.args[1], prev.pc));
+  if (r.kind != CKind::Lexical && r.kind != CKind::Top) return false;
+  const auto cd = sh.closed.find(r.def);
+  if (cd == sh.closed.end() || !cd->second.eligible || cd->second.imm) return false;
+  const auto u = sh.load_seq.find({&irep, prev.pc});
+  if (u != sh.load_seq.end() && u->second <= cd->second.first) return false;
+  static const std::set<std::string> core = {"String", "Array", "Hash", "Integer", "Numeric", "Object", "BasicObject"};
+  static const std::set<std::string> ends = {"", "Object", "Exception", "StandardError", "RuntimeError", "ArgumentError"};
+  std::string at = r.def;
+  for (int depth = 0; depth < 32; ++depth) {
+    const std::size_t sep = at.rfind("::");
+    if (core.count(sep == std::string::npos ? at : at.substr(sep + 2)) != 0 || sh.def_nonclass.count(at) != 0) return false;
+    const auto up = sh.super_of.find(at);
+    if (up == sh.super_of.end() || up->second == "?") return false;
+    if (sh.expr_super.count(at) != 0) return false;
+    if (ends.count(up->second) != 0 && sh.super_of.count(up->second) == 0) return true;
+    at = up->second;
+  }
+  return false;
+}
+
 // ISA_INLINE for a class's ===: the GC kind of the core class whose === (or __case_eqq, a `when`'s) the send at insns[idx]
 // is, or 0. The receiver is a GETCONST of Array, String or Hash that resolves to the core class, and the argument the
 // MOVE between the two instructions.
@@ -2371,6 +2407,7 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
   sh.load_seq.clear();
   sh.cslot_id.clear();
   sh.super_of.clear();
+  sh.expr_super.clear();
   sh.incs_of.clear();
   if (g_module_mode || !word_layout() || g_rc_counts) return;
   static const std::set<std::string> banned = {"const_set", "remove_const", "const_missing", "autoload", "const_get"};
@@ -2424,6 +2461,7 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
     };
     for (const Shared::ClassDecl &cd : sh.class_decls) {
       const std::string sup = cd.sup_state == 1 ? def_of(*cd.irep, cd.sup) : cd.sup_state == 3 ? std::string("?") : std::string();
+      if (cd.sup_state != 0 && cd.sup_state != 1) sh.expr_super.insert(cd.full);
       const auto old = sh.super_of.find(cd.full);
       if (old == sh.super_of.end()) sh.super_of[cd.full] = sup;
       else if (old->second != sup) old->second = "?";
