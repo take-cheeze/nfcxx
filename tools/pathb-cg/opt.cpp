@@ -579,7 +579,7 @@ struct Opt {
   // What memory holds: SIZE bytes at ROOT + off are the low ones of a value, which a store or a load of them left. The root is
   // a temporary, or a symbol (negative). A volatile access is a call.
   struct Held {
-    int64_t off;
+    int64_t off = 0;
     Ref root, val;
     uint8_t size, cls;
     bool operator==(const Held &o) const { return off == o.off && root == o.root && val == o.val && size == o.size && cls == o.cls; }
@@ -618,8 +618,8 @@ struct Opt {
     return (x && (b < 0 || !escaped[a])) || (y && (a < 0 || !escaped[b]));
   }
   void clobber(Ref at, int64_t size) {
-    Ref root;
-    int64_t off;
+    Ref root = 0;
+    int64_t off = 0;
     if (!where(at, &root, &off)) return now.clear();
     now.erase(std::remove_if(now.begin(), now.end(), [&](const Held &h) {
       if (h.root == root) return h.off < off + size && off < h.off + h.size;
@@ -637,8 +637,8 @@ struct Opt {
   }
   // The load I becomes its value (which is returned), or an operation on it (I is then that), or stays (0).
   Ref forward(Ins &i) {
-    Ref root;
-    int64_t off;
+    Ref root = 0;
+    int64_t off = 0;
     if (!where(i.a, &root, &off)) return 0;
     for (size_t k = now.size(); k-- > 0;) {
       const Held &h = now[k];
@@ -732,7 +732,7 @@ struct Opt {
     locals();
     for (int32_t bi : f.order)
       for (Ins &i : f.blk[bi].ins) {
-        Ref root;
+        Ref root = 0;
         int64_t off;
         if ((i.op == Store || i.op == Blit) && where(i.b, &root, &off) && root > 0 && local(root) && !escaped[root] && !isread[root]) i.op = Nop;
       }
