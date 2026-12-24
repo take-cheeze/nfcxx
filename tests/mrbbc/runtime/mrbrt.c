@@ -1622,10 +1622,19 @@ static int str_ascii_only(const MStr *s) {
   long k;
   if (s->len == 0) return 1; /* (with no write: a static String's cache is set already, and cannot be written) */
   if (!str_is_view(s) && s->ascii_len == s->len) return 1;
-  for (k = 0; k < s->len; k++)
+  for (k = 0; s->len - k >= 8; k += 8) {
+    uint64_t w;
+    memcpy(&w, s->p + k, 8);
+    if (w & UINT64_C(0x8080808080808080)) return 0;
+  }
+  for (; k < s->len; k++)
     if ((unsigned char)s->p[k] >= 0x80) return 0;
   if (!str_is_view(s)) ((MStr *)s)->ascii_len = s->len;  /* (a view keeps its owner there) */
   return 1;
+}
+/* whether that is known already, or a few bytes away: for a new String made of others, which can then keep it */
+static int str_ascii_known(const MStr *s) {
+  return (!str_is_view(s) && s->ascii_len == s->len) || (s->len <= 16 && str_ascii_only(s));
 }
 
 static MStr *new_str_storage_big(long n) __attribute__((noinline));
@@ -3156,12 +3165,50 @@ void mrbbc_def(const char *name, int id, long min, long max, int flags) {
   set_owner(id, object_cls(), OWNER_INSTANCE);
 }
 
+/* --no-core-natives: the names CORE_FIRST answers with no lookup, which no native method on a core value's class may have.
+ * Checked when the program starts, and again when a native method is defined or a module included later. */
+static const char *core_first_names[16];
+static int core_first_n;
+static int is_native_id(int id) { return id >= MRBBC_NATIVE_ID_BASE && id < MRBBC_FILE_IO_ID_BASE; }
+static void core_first_check(MClass *c) {
+  static const int core[] = {BC_ARRAY, BC_STRING, BC_HASH, BC_PROC, BC_INTEGER};
+  const int n = (int)(sizeof core / sizeof core[0]);
+  int i, k;
+  for (i = 0; i <= n; i++) {
+    MClass *at = i < n ? builtin_cls(core[i]) : NULL;
+    if (i == n) {
+      /* c is a class of core values too when it descends from one of theirs */
+      const MClass *up;
+      for (up = c; up != NULL && at == NULL; up = up->super) {
+        for (k = 0; k < n; k++) at = up == builtin_cls(core[k]) ? c : at;
+      }
+      if (at == NULL) break;
+    }
+    for (k = 0; k < core_first_n; k++) {
+      MDef buf;
+      const MDef *d = find_chain(at, core_first_names[k], NULL, &buf);
+      if (d != NULL && is_native_id(d->id)) {
+        char msg[200];
+        snprintf(msg, sizeof msg, "a native method '%s' on the class %s (the program is lowered with --no-core-natives)",
+                 core_first_names[k], at->name);
+        mrbbc_raise("NotImplementedError", msg);
+      }
+    }
+  }
+}
+void mrbbc_core_first_name(const char *name) {
+  if (core_first_n == (int)(sizeof core_first_names / sizeof core_first_names[0])) mrbbc_raise("RuntimeError", "core_first_names is full");
+  core_first_names[core_first_n++] = name;
+  core_first_check(NULL);
+}
+
 static MDef *def_in(const MV *cls, const char *name, int id, long min, long max, int flags) {
   MDef *d;
   if (tag_of(cls) != MRBBC_CLS) mrbbc_raise("TypeError", "a method is defined on a class");
   check_mutable(cls);
   d = add_def(&cls_of(cls)->defs, name, id, min, max, flags);
   set_owner(id, cls_of(cls), OWNER_INSTANCE);
+  if (core_first_n > 0 && is_native_id(id)) core_first_check(cls_of(cls));
   return d;
 }
 
@@ -3503,6 +3550,7 @@ void mrbbc_def_rows(const MV *target, int singleton, const MrbbcRowFormat *fmt, 
     from = i + 1;
   }
   for (i = 0; i < n; i++) set_owner(id_base + (int)i, owner, kind);
+  if (core_first_n > 0 && !singleton) core_first_check(owner);
 }
 
 /* A straight run of literal loads (the lowering's lit_run), on the frame's registers r as the VM does them; tmp is a GC-rooted
@@ -3841,6 +3889,7 @@ static void include_native(MClass *target, MClass *m) {
   if (has_ancestor(m, target)) mrbbc_raise("ArgumentError", "cyclic include detected");
   if (has_ancestor(target, m)) return;
   cls_list_add(&cls_x(target)->incs, &cls_x(target)->ninc, m);
+  if (core_first_n > 0) core_first_check(target);
 }
 /* include M1, M2, ... (which 0) and extend M1, M2, ... (which 1) of recv, the modules in argv[1..argc] (argv[0] is recv).
  * Each argument must be a module (TypeError otherwise, as mruby's "wrong argument type C (expected Module)"); they are
@@ -10278,9 +10327,14 @@ static uint64_t str_key_code(const char *p, size_t n) {
     c = (c ^ w) * UINT64_C(0xff51afd7ed558ccd);
     c ^= c >> 32;
   }
-  if (n > 0) {
-    w = 0;
-    memcpy(&w, p, n);
+  /* the last 1 to 7 bytes, with no call of memcpy for a length not known here: most keys are this short */
+  if (n >= 4) {
+    uint32_t lo, hi;
+    memcpy(&lo, p, 4);
+    memcpy(&hi, p + n - 4, 4);
+    c = (c ^ (lo | (uint64_t)hi << 32)) * UINT64_C(0xff51afd7ed558ccd);
+  } else if (n > 0) {
+    w = (uint64_t)(unsigned char)p[0] | (uint64_t)(unsigned char)p[n / 2] << 8 | (uint64_t)(unsigned char)p[n - 1] << 16;
     c = (c ^ w) * UINT64_C(0xff51afd7ed558ccd);
   }
   return c;
@@ -10469,9 +10523,13 @@ static inline int key_is_str(const MV *x, const MStr *s) {
 }
 
 static long hash_index_linear(const MHash *h, const MV *key);
+/* hash_index_sync, with no call when the index holds every key already (nearly every lookup) */
+static inline int hash_index_ready(MHash *h) {
+  return (h->idx_n == h->len && h->idx != NULL && !h->fl.idx_off) || hash_index_sync(h);
+}
 RT_SHARED long hash_index(const MHash *ch, const MV *key) {
   MHash *h = (MHash *)ch;
-  if (!h->fl.ident && h->len >= HASH_INDEX_MIN && hash_index_sync(h)) {
+  if (!h->fl.ident && h->len >= HASH_INDEX_MIN && hash_index_ready(h)) {
     uint64_t c;
     size_t m = (size_t)h->idx_cap - 1, i;
     const int t = tag_of(key);
@@ -11736,6 +11794,7 @@ static void str_op(int op, MV *dst, const MV *a, const MV *b) {
     t->p[la + lb] = '\0';
     t->len = la + lb;
     t->enc = enc;
+    if (str_ascii_known(str_of(a)) && str_ascii_known(str_of(b))) t->ascii_len = la + lb;
     out = ptr_value(MRBBC_STR, t);
     rc_fput(dst, out);
     return;
@@ -13428,12 +13487,30 @@ static int ary_index(const MAry *a, long idx, long *out) {
 
 /* Integer Range slicing is byte based for String, like the pinned non-UTF8 mruby build. Clamp before adding one
  * to an inclusive upper bound, so INT64_MAX and negative/endless bounds cannot overflow. */
+/* The part of n items that the range first..last (each an Integer or nil) picks: 0 when it starts outside of them */
+static int slice_bounds(const MV *rfirst, const MV *rlast, int exclude, long n, long *off, long *len) {
+  int64_t first, end;
+  first = tag_of(rfirst) == MRBBC_NIL ? 0 : int_of(rfirst);
+  if (first < 0) first += n;
+  if (first < 0 || first > n) return 0;
+  if (tag_of(rlast) == MRBBC_NIL) end = n;
+  else {
+    end = int_of(rlast);
+    if (end < 0) end += n;
+    if (end >= n) end = n;
+    else if (!exclude) end++;
+  }
+  if (end < first) end = first;
+  *off = (long)first;
+  *len = (long)(end - first);
+  return 1;
+}
+
 static void range_slice(MV *dst, const MV *recv, const MV *index) {
   MV roots[3];
   MrbbcGCFrame frame;
   const MRange *range;
-  int64_t first, end;
-  long n, i;
+  long n, i, off, len;
   mrbbc_gc_enter(&frame, roots, 3);
   rc_fput(&roots[0], *recv);
   rc_fput(&roots[1], *index);
@@ -13444,21 +13521,11 @@ static void range_slice(MV *dst, const MV *recv, const MV *index) {
       (tag_of(&range->last) == MRBBC_INT && int_of(&range->last) == INT64_MIN))
     mrbbc_raise("RangeError", "integer out of range");
   n = tag_of(&roots[0]) == MRBBC_STR ? str_of(&roots[0])->len : ary_of(&roots[0])->len;
-  first = tag_of(&range->first) == MRBBC_NIL ? 0 : int_of(&range->first);
-  if (first < 0) first += n;
-  if (first >= 0 && first <= n) {
-    if (tag_of(&range->last) == MRBBC_NIL) end = n;
+  if (slice_bounds(&range->first, &range->last, range->exclude, n, &off, &len)) {
+    if (tag_of(&roots[0]) == MRBBC_STR) mv_fstore(&roots[2], str_part(str_of(&roots[0]), off, len));
     else {
-      end = int_of(&range->last);
-      if (end < 0) end += n;
-      if (end >= n) end = n;
-      else if (!range->exclude) end++;
-    }
-    if (end < first) end = first;
-    if (tag_of(&roots[0]) == MRBBC_STR) mv_fstore(&roots[2], str_part(str_of(&roots[0]), (long)first, (long)(end - first)));
-    else {
-      rc_fput(&roots[2], new_ary_value((long)(end - first)));
-      for (i = (long)first; i < end; i++) mrbbc_ary_push(&roots[2], &ary_of(&roots[0])->items[i]);
+      rc_fput(&roots[2], new_ary_value(len));
+      for (i = off; i < off + len; i++) mrbbc_ary_push(&roots[2], &ary_of(&roots[0])->items[i]);
     }
   }
   rc_fput(dst, roots[2]);
@@ -13509,6 +13576,28 @@ static inline const MAry *plain_ary(const MV *recv) {
   const GCHdr *h = (const GCHdr *)(uintptr_t)w - 1;
   return (w & 3) == 0 && w > MRBBC_W_TRUE && h->kind == GC_ARY && !h->fitems ? (const MAry *)(uintptr_t)w : NULL;
 #endif
+}
+
+/* a[0] = a[0][a[1]..a[2]] with no Range made (mrbrt.h, RANGE_INDEX). The three registers root the values. */
+static int slice_bound(const MV *v) {
+  return tag_of(v) == MRBBC_NIL || (tag_of(v) == MRBBC_INT && int_of(v) != INT64_MIN);
+}
+int mrbbc_slice_at(MV *a, int exclude) {
+  const MAry *x = NULL;
+  long off, len, i;
+  if (!slice_bound(a + 1) || !slice_bound(a + 2)) return 0;
+  if (is_str(a) ? str_of(a)->sub != 0 : (x = plain_ary(a)) == NULL || ary_cls(a) != NULL) return 0;
+  if (!slice_bounds(a + 1, a + 2, exclude, x != NULL ? x->len : str_of(a)->len, &off, &len)) {
+    rc_fput(a, nil_value());
+  } else if (x == NULL) {
+    mv_fstore(a, str_part(str_of(a), off, len));
+  } else {
+    rc_fput(a + 1, new_ary_value(len));
+    for (i = off; i < off + len; i++) mrbbc_ary_push(a + 1, &ary_of(a)->items[i]);
+    rc_fput(a, a[1]);
+    rc_fput(a + 1, nil_value());
+  }
+  return 1;
 }
 
 void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
@@ -14694,6 +14783,44 @@ void mrbbc_strs_ary(MV *dst, const char *tab, long n, int frozen) {
   rc_fput(dst, roots[0]);
   mrbbc_gc_leave(&frame);
 }
+/* A character left as its byte (mrbrt.h, CHR_EQ): str_aref_int's, with no String made */
+int mrbbc_chr_at(const MV *a) {
+  const MStr *s;
+  long i;
+  if (!is_str(a) || tag_of(a + 1) != MRBBC_INT) return -1;
+  s = str_of(a);
+  i = index_long(a + 1);
+  if (i < 0) i += s->len;
+  return s->sub || i < 0 || i >= s->len ? -1 : (unsigned char)s->p[i];
+}
+int mrbbc_chr_at0(const MV *s) {
+  return is_str(s) && !str_of(s)->sub && str_of(s)->len > 0 ? (unsigned char)str_of(s)->p[0] : -1;
+}
+int mrbbc_chr_include(MV *a, int ch) {
+  int hit = 0;
+  if (is_str(a)) {
+    const MStr *s = str_of(a);
+    if (s->sub) return -1;
+    hit = s->len > 0 && memchr(s->p, ch, (size_t)s->len) != NULL;
+  } else {
+    const MAry *x = plain_ary(a);
+    long k;
+    if (x == NULL || ary_cls(a) != NULL) return -1;
+    for (k = 0; k < x->len && !hit; k++) {
+      const MV *v = &x->items[k];
+      switch (tag_of(v)) {
+        case MRBBC_STR:
+          if (str_of(v)->sub) return -1;
+          hit = str_of(v)->len == 1 && (unsigned char)str_of(v)->p[0] == ch;
+          break;
+        case MRBBC_NIL: case MRBBC_TRUE: case MRBBC_FALSE: case MRBBC_INT: case MRBBC_SYM: break;
+        default: return -1; /* its == may be the program's */
+      }
+    }
+  }
+  rc_fput(a, bool_value(hit));
+  return hit;
+}
 /* the key x of a Hash is eql? to the array of the n values at src (key_eql of two Arrays) */
 static int key_eql_vals(const MV *x, const MV *src, long n) {
   long i;
@@ -14706,7 +14833,7 @@ static int key_eql_vals(const MV *x, const MV *src, long n) {
 static long hash_index_vals(MHash *h, const MV *src, long n) {
   long k;
   if (h->fl.ident) return -1; /* a new array is no key's object */
-  if (h->len >= HASH_INDEX_MIN && hash_index_sync(h)) {
+  if (h->len >= HASH_INDEX_MIN && hash_index_ready(h)) {
     uint64_t c;
     size_t m = (size_t)h->idx_cap - 1, i;
     if (!key_code_items(src, n, &c, 0)) return -1;
@@ -14751,7 +14878,7 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
 #ifdef MRBBC_USED_SEND0
   BUILTIN_USED(MRBBC_USED_SEND0, "mrbbc_send0", m);
 #endif
-  /* ! and the size of a String or an Array, in a small frame, ahead of the tests of the receivers with send0s of their own
+  /* !, and size and empty? of a String or an Array, in a small frame, ahead of the tests of the receivers with send0s of their own
    * (none of which answers these differently); the rest in send0_full */
   if (m == MRBBC_M_NOT) {
     *dst = bool_value(tag_of(recv) == MRBBC_NIL || tag_of(recv) == MRBBC_FALSE);
@@ -14766,6 +14893,10 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       mv_fstore(dst, int_value(ary_of(recv)->len));
       return;
     }
+  }
+  if (m == MRBBC_M_EMPTY_P && (is_str(recv) || is_ary(recv))) {
+    mv_fstore(dst, bool_value((is_str(recv) ? str_of(recv)->len : ary_of(recv)->len) == 0));
+    return;
   }
   send0_full(dst, recv, m);
 }
@@ -16081,6 +16212,20 @@ void mrbbc_str_scrub_bang(MV *dst, const MV *recv, const MV *replacement, long n
 }
 
 static void str_one_rest(MV *dst, const MV *recv, const MV *arg, int which) __attribute__((noinline));
+/* Array#include?: an element == to the argument (str_one_rest's, ahead of its tests of Set, Module and Hash; not inline, or
+ * mrbbc_str_one would save this loop's registers for a getbyte) */
+static void ary_include(MV *dst, const MV *recv, const MV *arg) __attribute__((noinline));
+static void ary_include(MV *dst, const MV *recv, const MV *arg) {
+  long k;
+  for (k = 0; k < ary_of(recv)->len; k++) {
+    if (value_eq(&ary_of(recv)->items[k], arg)) {
+      mv_fstore(dst, bool_value(1));
+      return;
+    }
+  }
+  mv_fstore(dst, bool_value(0));
+}
+
 void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which) {
   if (which == MRBBC_S_GETBYTE && is_str(recv) && tag_of(arg) == MRBBC_INT) {
     /* getbyte(Integer), a tokenizer's every step: the byte at the index (negative wraps), or nil past the ends (as below);
@@ -16098,15 +16243,7 @@ void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which) {
     return;
   }
   if (which == MRBBC_S_INCLUDE && is_ary(recv)) {
-    /* Array#include?: an element == to the argument (str_one_rest's, ahead of its tests of Set, Module and Hash) */
-    long k;
-    for (k = 0; k < ary_of(recv)->len; k++) {
-      if (value_eq(&ary_of(recv)->items[k], arg)) {
-        mv_fstore(dst, bool_value(1));
-        return;
-      }
-    }
-    mv_fstore(dst, bool_value(0));
+    ary_include(dst, recv, arg);
     return;
   }
   str_one_rest(dst, recv, arg, which);
@@ -27289,10 +27426,58 @@ static void join_into(Buf *buffer, const MV *value, const JoinFrame *prev, const
   mrbbc_gc_leave(&frame);
 }
 
+/* The join of an Array whose items are all Strings of no program class: its length is the sum of theirs, so the result is
+ * made once and filled, with no buffer. 0 with nothing done for any other Array. sep: NULL for none. */
+static int join_strs(MV *dst, const MV *recv, const MStr *sep) {
+  const MAry *a = ary_of(recv);
+  JoinEnc je = {MRBBC_ENC_USASCII, 0, 0};
+  MV root;
+  MrbbcGCFrame frame;
+  MStr *t;
+  char *p;
+  long i, len = 0;
+  const long gap = sep != NULL ? sep->len : 0;
+  if (a->len == 0) return 0;
+  for (i = 0; i < a->len; i++) {
+    const MV *v = &a->items[i];
+    long n;
+    if (tag_of(v) != MRBBC_STR || str_of(v)->sub) return 0;
+    n = str_of(v)->len;
+    if (n > LONG_MAX - gap || len > LONG_MAX - gap - n) return 0;
+    len += n + (i > 0 ? gap : 0);
+  }
+  for (i = 0; i < a->len; i++) {
+    if (i > 0 && sep != NULL) join_enc_piece(&je, sep);
+    join_enc_piece(&je, str_of(&a->items[i]));
+  }
+  mrbbc_gc_enter(&frame, &root, 1);
+  rc_fput(&root, *recv);
+  t = new_str_storage(len);
+  p = t->p;
+  for (i = 0; i < a->len; i++) {
+    const MStr *s = str_of(&a->items[i]);
+    if (i > 0 && gap == 1) *p++ = sep->p[0];
+    else if (i > 0 && gap > 0) {
+      memcpy(p, sep->p, (size_t)gap);
+      p += gap;
+    }
+    if (s->len > 0) memcpy(p, s->p, (size_t)s->len);
+    p += s->len;
+  }
+  *p = '\0';
+  t->len = len;
+  t->enc = je.enc;
+  if (!je.hi) t->ascii_len = len;
+  rc_fput(dst, ptr_value(MRBBC_STR, t));
+  mrbbc_gc_leave(&frame);
+  return 1;
+}
+
 static void join_value(MV *dst, const MV *recv) {
   Buf buffer = BUF_INIT;
   JoinEnc je = {MRBBC_ENC_USASCII, 0, 0};
   if (tag_of(recv) != MRBBC_ARY) no_method("join", recv);
+  if (join_strs(dst, recv, NULL)) return;
   join_enc_start(&je, recv);
   join_into(&buffer, recv, NULL, NULL, &je);
   if (!mrbbc_unwinding()) rc_fput(dst, new_str_enc(je.enc, buffer.p ? buffer.p : "", (long)buffer.n));
@@ -27329,6 +27514,7 @@ void mrbbc_join(MV *dst, const MV *recv, const MV *sep) {
     }
     s = str_of(sep);
   }
+  if (join_strs(dst, recv, s)) return;
   join_enc_start(&je, recv);
   join_into(&buffer, recv, NULL, s, &je);
   if (!mrbbc_unwinding()) rc_fput(dst, new_str_enc(je.enc, buffer.p ? buffer.p : "", (long)buffer.n));
@@ -29030,7 +29216,8 @@ static int stat_read(MV *dst, const MV *recv, const char *name) {
 }
 
 /* recv.mtime, atime, file?, directory? or symlink? of no argument, a name the program does not define: a File::Stat's
- * (stat_read); a File's (File#mtime, ...) is not lowered (NotImplementedError); anything else has no such method. */
+ * (stat_read); a File's mtime and atime are read by its path, and its others are not lowered (NotImplementedError); anything
+ * else has no such method. */
 void mrbbc_stat_send(MV *dst, const MV *recv, const char *name) {
   char msg[160];
   if (is_pathname(recv)) {
@@ -29040,6 +29227,18 @@ void mrbbc_stat_send(MV *dst, const MV *recv, const char *name) {
   }
   if (stat_read(dst, recv, name)) return;
   if (tag_of(recv) == MRBBC_OBJ && obj_of(recv)->cls != NULL && strcmp(obj_of(recv)->cls->name, "File") == 0) {
+#if MRBBC_LIBUV
+    /* File#mtime and atime: read at the call, as CRuby's fstat is (by path here: the file may be one read whole) */
+    if (strcmp(name, "mtime") == 0 || strcmp(name, "atime") == 0) {
+      MV path;
+      mrbbc_getiv(&path, recv, "@path");
+      if (tag_of(&path) == MRBBC_STR) {
+        file_stat_of(dst, host_string(&path, 1), 1, name[0] == 'm' ? "rb_file_mtime" : "rb_file_atime",
+                     name[0] == 'm' ? 2 : 1);
+        return;
+      }
+    }
+#endif
     snprintf(msg, sizeof msg, "File#%s is not lowered yet", name);
     mrbbc_raise("NotImplementedError", msg);
   }

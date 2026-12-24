@@ -14,6 +14,8 @@ bool StateImpl::px_call(Object* o, const char* helper, const Value* extra, int n
   return call(get_data(generics, intern_ascii(helper)), Value(), args, n + 2, out);
 }
 
+bool StateImpl::proxy_live(Object* o) { return static_cast<Function*>(o)->home || throw_type("Cannot use a proxy that has been revoked"); }
+
 // The descriptor object a trap or Reflect.getOwnPropertyDescriptor gave, as get_own reports a property.
 int StateImpl::px_get_own(Object* o, const Key& k, Value& out, std::uint8_t* flags) {
   Value kv = key_value(k), d, e, c;
@@ -116,6 +118,7 @@ static NRes proxy_revoke(State& S, const CallArgs& a, void*) {
 void init_lib_proxy(StateImpl& I) {
   Function* ctor = I.new_native("Proxy", proxy_ctor, 2);
   ctor->ctor = true;
+  I.proxy_fn = ctor;
   I.set_data(I.global, "Proxy", ov(ctor));
   I.set_data(I.generics, "pxRevoke", ov(I.new_native("revoke", proxy_revoke, 1)));
 }

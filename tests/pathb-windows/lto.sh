@@ -94,12 +94,28 @@ for m in merged parts thin; do
   else bad "$m: got '$got', want '$want'" "$out"; fi
 done
 
+# slim objects (-fno-fat-lto-objects): the IR and the symbols, no code; the same program as from the fat ones
+mkdir -p slim && for f in main impl lib; do cc --lto-slim -c $f.cpp -o slim/$f.o & done; wait
+x86_64-w64-mingw32-ar rcs slim/libw.a slim/lib.o
+if x86_64-w64-mingw32-objdump -d slim/impl.o | grep -q 'call'; then bad "a slim object has code"; else ok "slim objects: $(cat slim/*.o | wc -c) bytes, the fat ones $(cat main.o impl.o lib.o | wc -c)"; fi
+for m in merged parts thin; do
+  out=$(link $m slim/main.o slim/impl.o gnu.o slim/libw.a -static -o s$m.exe); got=$(run_wine s$m.exe)
+  # (the date in the header differs: the sections are compared)
+  if [ "$got" = "$want" ] && [ "$(x86_64-w64-mingw32-objdump -s $m.exe | tail -n +4 | cksum)" = "$(x86_64-w64-mingw32-objdump -s s$m.exe | tail -n +4 | cksum)" ]; then ok "$m: slim objects link to the program the fat ones give"
+  else bad "$m: slim objects: got '$got', want '$want'" "$out"; fi
+done
+out=$(link merged slim/main.o impl.o gnu.o libw.a -static -o s1.exe); [ "$(run_wine s1.exe)" = "$want" ] && ok "slim and fat objects in one link" || bad "slim and fat objects in one link" "$out"
+cc --lto-slim --no-fp -c lib.cpp -o alone.o; out=$(link merged slim/main.o slim/impl.o gnu.o alone.o -static -o s2.exe)
+[ "$(run_wine s2.exe)" = "$want" ] && grep -q 'alone.o: compiled alone' <<< "$out" && ok "a slim object with other code options is compiled alone" || bad "a slim object alone" "$out"
+if out=$($cxx slim/main.o slim/impl.o gnu.o slim/libw.a -static -o s3.exe 2>&1); then bad "slim objects linked without the link step" "the link succeeded"
+elif grep -q '__nfcxx_slim_object_link_with_flto' <<< "$out"; then ok "slim objects do not link without the link step"; else bad "slim objects without the link step" "$out"; fi
+
 # a DLL: its exports stay
 printf 'static int hidden(int x) { return x * 3; }\nint inner(int);\nextern "C" int api(int x) { return hidden(x) + inner(x); }\n' > d1.cpp
 printf 'int inner(int x) { return x + 1; }\nextern "C" int api2(int x) { return x - 1; }\n' > d2.cpp
 printf 'EXPORTS\n  renamed = api2\n  api\n' > d.def
 printf '#include <cstdio>\nextern "C" int api(int); extern "C" int EXTRA(int);\nint main() { std::printf("%%d %%d\\n", api(5), EXTRA(5)); }\n' > use.cpp
-cc -c d1.cpp -o d1.o; cc -c d2.cpp -o d2.o
+cc -c d1.cpp -o d1.o; cc -c d2.cpp -o d2.o; cc --lto-slim -c d1.cpp -o slim/d1.o; cc --lto-slim -c d2.cpp -o slim/d2.o
 exports() { x86_64-w64-mingw32-objdump -p "$1" | sed -n '/^\[Ordinal\/Name Pointer\]/,/^$/p' | awk 'NF > 1 && /\[ *[0-9]+\]/ { print $NF }' | sort | tr '\n' ' '; }
 $cxx -shared d1.o d2.o -static -o p.dll; $cxx -shared d1.o d2.o d.def -static -o pdef.dll
 for m in merged parts thin; do
@@ -110,5 +126,7 @@ for m in merged parts thin; do
   else bad "$m: DLLs: '$(run_wine ux.exe)' '$(run_wine uy.exe)', plain exports $(exports p.dll)/ $(exports pdef.dll), exports $(exports x.dll)/ $(exports y.dll)" "$out
 $out2"; fi
 done
+out=$(link merged -shared slim/d1.o slim/d2.o -static -o z.dll); $cxx -DEXTRA=api2 use.cpp z.dll -static -o uz.exe
+[ "$(run_wine uz.exe)" = "21 4" ] && [ "$(exports z.dll)" = "$(exports p.dll)" ] && ok "a DLL of slim objects" || bad "a DLL of slim objects: exports $(exports z.dll)" "$out"
 [ $fail = 0 ] && echo "pathb-windows lto: all passed" || echo "pathb-windows lto: failures"
 exit $fail

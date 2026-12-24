@@ -50,7 +50,7 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
 ## What is supported
 
 - Directives: `parallel`, `for`, `simd`, `loop`, `sections`, `single`, `master`, `masked`, `scope`, `critical`, `atomic`, `barrier`, `flush`, `ordered`
-  (also with `depend(source)` and `depend(sink: ...)`), `task`, `taskloop`, `taskgroup`, `taskwait`, `taskyield`, `cancel`, `cancellation point`,
+  (also with `depend(source)`, `depend(sink: ...)`, and `doacross(...)` with `omp_cur_iteration`), `task`, `taskloop`, `taskgroup`, `taskwait`, `taskyield`, `cancel`, `cancellation point`,
   `teams`, `distribute`, `target` and its `data`, `enter data`, `exit data` and `update` forms, `threadprivate`, `declare reduction`,
   `declare target`, `declare mapper`, `declare variant`, `depobj`, `scan`, `tile`, `unroll`, `metadirective`, `dispatch`, `allocate`, `error`, `assume`, `nothing`,
   and the combined forms.
@@ -61,6 +61,14 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   `firstprivate` in the region.
 - `collapse` also takes loops whose bounds depend on an outer loop's variable (`ir_omp_skewed`): the iterations are counted by running the
   loops without their body, and a thread finds the first of its part the same way.
+- The step of a loop may be a sum (`i = i - 12 + 2`, `i = 1 - 6 + 7 + i`: `ir_omp_sum`), a call or a volatile variable. It is computed once.
+- Loops over class iterators and ranges are written again in the front end as loops over a number (`nfcxx_omp_rewrite_loop`), when the first
+  value has a class type.
+- After `loop` and `simd` the loop's variable has its value after the loop, as with `lastprivate`; for a class iterator the front end adds that
+  clause (`nfcxx_omp_last_by_rule`). A `loop` without `bind` belongs to the `teams` or `parallel` that is directly around it in the function,
+  else to the thread that meets it (`ir_omp_in_teams`).
+- `ordered(n)` with `collapse(m)`: libgomp counts the m loops as one, so the iteration it is given is that of the m loops together
+  (`ir_omp_across_join`). `ordered` alone with `ordered doacross(...)` inside is `ordered(1)`.
 - Task reductions go through libgomp's registry, so a task in another function finds them: `taskgroup` and `taskloop` register the items
   (`ir_omp_reg_group`), a loop, `sections`, `scope` or `parallel` with `reduction(task, ...)` does with `GOMP_scope_start` (`ir_omp_reg_begin`), and
   `in_reduction` asks for the thread's copy (`GOMP_task_reduction_remap`). A byte after each copy says that it has been made; the thread
@@ -130,7 +138,8 @@ backend, where the pragmas have no effect, and the message says so. `nfcc` gives
 - `lastprivate(conditional:)` on `distribute` and `taskloop`, and of something that is not a scalar; `default(private)` and
   `default(firstprivate)` on `parallel master` and `parallel masked`; `linear` on `distribute simd` of a variable that is not the loop's;
   `declare target enter(...)`, a reduction by an operator that is named with its scope (`N::operator+`), or of a type
-  that is not arithmetic without a `declare reduction`, and loops of a `collapse` with something else between them.
+  that is not arithmetic without a `declare reduction`, loops of a `collapse` with something else between them, a member of a class as the loop's variable, and
+  `ordered(n)` over class iterators.
 - `interop` (GCC 13's `omp.h` has no types for it).
 - `declare variant` with `append_args`, with a variant of another type, or with a selector that is not understood (unless it cannot match on
   the host); `begin declare variant` around a template or an operator, or a function that has no base outside of it. A call through a pointer
@@ -147,9 +156,10 @@ backend, where the pragmas have no effect, and the message says so. `nfcc` gives
 ## GCC's own tests
 
 The programs of GCC 13.3's `libgomp/testsuite` (`libgomp.c`, `libgomp.c++`, `libgomp.c-c++-common`, the last in both languages: 1064 runs)
-are a good check. They are GPL, so they are not here. In December 2026: 900 give the same exit status and output as with GCC, 94 are refused
+are a good check. They are GPL, so they are not here. In December 2026: 924 give the same exit status and output as with GCC, 63 are refused
 (most for the list above), 61 do not build or run with GCC itself here, and 9 print something that changes from run to run.
-None fails when it runs.
+Seven stop in Path B's bounds check, rightly: `doacross-1.c` to `-7.c` read past the end of an inner array (`b[i - 3][j + 2][k - 2]` with `j` 6 of
+8). With that condition corrected they pass. No other one fails when it runs.
 
 ## Tests
 
