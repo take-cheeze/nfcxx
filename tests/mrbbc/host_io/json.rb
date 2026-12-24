@@ -45,7 +45,8 @@ puts JSON.dump({ "x" => [1] }), JSON.generate("x"), JSON.generate([1, { "a" => 2
 ["", "[1,]", "{\"a\" 1}", "[1", "nul", "{\"a\":1,}", "[1] x", "\"\n\"", "[01]", "[1.]"].each { |bad| error(bad.inspect) { JSON.parse(bad) } }
 error("nil") { JSON.parse(nil) }
 error("NaN") { JSON.generate([0.0 / 0.0]) }
-error("deep parse") { JSON.parse("[" * 101 + "]" * 101) }
+# json 2.18 (Ruby 4.0) lets 101 pass, json 2.7 does not
+error("deep parse") { JSON.parse("[" * 102 + "]" * 102) }
 p JSON.parse("[" * 100 + "]" * 100).size
 error("utf-8") { JSON.generate("\xff") }
 deep = []
