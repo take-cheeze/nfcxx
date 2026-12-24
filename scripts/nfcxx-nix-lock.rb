@@ -157,6 +157,7 @@ class NixLocker
     dir = input["dir"] || ""
     dir = source.locked["dir"] || "" if dir.empty?
     flake = @host.ask("readFlake", { "original" => input, "path" => source.path, "dir" => dir, "root" => true })
+    source = with_self(source, input, flake["self"])
     file = "#{source.path}/#{dir.empty? ? "" : dir + "/"}flake.lock"
     old = NixUtil.exists?(file) ? NixLockFile.parse(File.read(file)) : NixLockNode.new
     root = NixLockNode.new
@@ -171,12 +172,25 @@ class NixLocker
       unless @flags["update"]
         raise NixError, "flake '#{NixRef.show(input)}' requires lock file changes but they're not allowed due to '--no-update-lock-file'"
       end
-      source = @fetcher.fetch(input, true) if write(input, dir, after, NixLockFile.difference(old, root))   # it now has the new lock file
+      source = with_self(@fetcher.fetch(input, true), input, flake["self"]) if write(input, dir, after, NixLockFile.difference(old, root))   # it now has the new lock file
     end
     { "source" => source.to_h, "dir" => dir, "description" => flake["description"], "lock" => after }
   end
 
   private
+
+  # SOURCE again with what the flake says about its own fetching (inputs.self), which wins over what the reference INPUT says
+  def with_self(source, input, own)
+    return source if own.empty? || source.locked["type"] != "git"
+    NixGit.check_options(own)
+    changed = own.keys.any? { |key| (source.locked[key] == true) != own[key] }
+    again = source.locked["rev"] ? source.locked.dup : @fetcher.resolve(input).dup   # without a commit it is the work tree
+    again.delete("narHash")
+    own.each { |key, value| again[key] = value }
+    return @fetcher.fetch(again, true) if changed
+    own.each { |key, value| source.locked[key] = value }
+    source
+  end
 
   # whether the lock file was written
   def write(input, dir, lock, difference)
@@ -223,7 +237,7 @@ class NixLocker
 
   def read_flake(ref, source, dir, path)
     flake = @host.ask("readFlake", { "original" => ref, "path" => source.path, "dir" => dir, "root" => false })
-    inputs_of(flake["inputs"], path)
+    [inputs_of(flake["inputs"], path), flake["self"]]
   end
 
   # an outer flake's override is there first and wins
@@ -295,7 +309,7 @@ class NixLocker
       return unless input.flake
       from = relative ? source : NixLater.new(@fetcher, child.locked)
       at = relative ? sub_dir(dir, child.locked["path"]) : child.locked["dir"] || ""
-      return compute(kept || read_flake(input.ref, from, at, path), child, path, was, old_prefix, from, at, !kept.nil?)
+      return compute(kept || read_flake(input.ref, from, at, path)[0], child, path, was, old_prefix, from, at, !kept.nil?)
     end
     unless @flags["update"]
       raise NixError, "cannot update unlocked flake input '#{path.join("/")}' because --no-update-lock-file was given"
@@ -304,7 +318,11 @@ class NixLocker
     child.locked = relative ? input.ref : from.locked
     return unless input.flake
     at = relative ? sub_dir(dir, input.ref["path"] || "") : from.locked["dir"] || ""
-    inputs = read_flake(input.ref, from, at, path)
+    inputs, own = read_flake(input.ref, from, at, path)
+    unless relative || own.empty?
+      from = with_self(from, input.ref, own)
+      child.locked = from.locked
+    end
     # its own lock file says what it was made with
     file = "#{from.path}/#{at.empty? ? "" : at + "/"}flake.lock"
     own = NixUtil.exists?(file) ? NixLockFile.parse(File.read(file)) : NixLockNode.new

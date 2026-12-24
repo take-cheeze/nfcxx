@@ -20,7 +20,7 @@ begin
     when "parseRef" then NixRef.parse(call["ref"], call["base"], call["search"])
     when "showRef" then NixRef.show(call["input"])
     when "resolveRef" then fetcher.resolve(call["input"])
-    when "fetch" then fetcher.fetch(call["input"]).to_h
+    when "fetch" then fetcher.fetch(call["input"], false, call["verify"] == true).to_h
     when "lock" then NixLocker.new(host, fetcher, call["flags"]).lock(call["input"])
     when "profile" then NixProfile.new(host, call).run
     when "develop" then NixDevelop.new(host, call).shell

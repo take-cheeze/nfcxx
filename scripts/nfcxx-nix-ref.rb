@@ -1,14 +1,17 @@
 # Flake references (docs/notes/nix.md, "Flakes"): text such as github:owner/repo?dir=x, and the attributes that Nix keeps for one,
 # {"type" => "github", "owner" => ...}. A part of scripts/nfcxx-nix-helper.rb.
+require "json"
 require_relative "nfcxx-nix-host"
 
 module NixRef
   ARCHIVES = %w[.zip .tar .tgz .tar.gz .tar.xz .tar.bz2 .tar.zst .tbz2 .txz .tzst].freeze
   FORGES = %w[github gitlab sourcehut].freeze
   COMMON = %w[dir narHash rev ref revCount lastModified].freeze
-  GIT = %w[submodules shallow allRefs lfs exportIgnore name].freeze
+  GIT = %w[submodules shallow allRefs lfs exportIgnore verifyCommit keytype publicKey publicKeys].freeze
   NUMBERS = %w[revCount lastModified].freeze
-  FLAGS = %w[submodules shallow allRefs lfs exportIgnore].freeze
+  FLAGS = %w[submodules shallow allRefs lfs exportIgnore verifyCommit].freeze
+  SHOWN = %w[submodules shallow lfs exportIgnore verifyCommit].freeze
+  KEY_TYPE = "ssh-ed25519"
   ID = %r{\A([a-zA-Z][a-zA-Z0-9_-]*)(?:/([a-zA-Z0-9@][a-zA-Z0-9_.@/+-]*))?\z}
 
   module_function
@@ -171,7 +174,36 @@ module NixRef
     end
     input = { "type" => "git", "url" => "file://" + NixUtil.percent_encode(top, "/") }
     input["dir"] = dir[(top == "/" ? 1 : top.length + 1)..] unless dir == top
-    add_query(input, values, %w[dir ref rev submodules shallow narHash], ref)
+    add_query(input, values, COMMON + GIT, ref)
+  end
+
+  # the keys that can sign a commit of a Git input: [{type, key}]
+  def public_keys(input)
+    keys = []
+    if input["publicKeys"]
+      begin
+        keys = JSON.parse(input["publicKeys"])
+      rescue JSON::JSONError
+        keys = nil
+      end
+      unless keys.is_a?(Array) && keys.all? { |key| key.is_a?(Hash) && key["key"].is_a?(String) }
+        raise NixError, "input attribute 'publicKeys' is not a list of public keys"
+      end
+    end
+    keys += [{ "type" => input["keytype"] || KEY_TYPE, "key" => input["publicKey"] }] if input["publicKey"]
+    keys
+  end
+
+  def git_values(input, values)
+    %w[ref rev].each { |key| values[key] = input[key] if input[key] }
+    SHOWN.each { |key| values[key] = "1" if input[key] == true }
+    keys = public_keys(input)
+    if keys.size == 1
+      values["keytype"] = keys[0]["type"] || KEY_TYPE
+      values["publicKey"] = keys[0]["key"]
+    elsif keys.size > 1
+      values["publicKeys"] = JSON.generate(keys.map { |key| { "key" => key["key"], "type" => key["type"] || KEY_TYPE } })
+    end
   end
 
   # the text of a reference
@@ -190,8 +222,7 @@ module NixRef
       text = url
       text = "git+" + url if type == "git" && !url.start_with?("git:")
       text = "tarball+" + url if type == "tarball" && !archive?(url)
-      %w[ref rev].each { |key| values[key] = input[key] if input[key] } if type == "git"
-      values["submodules"] = "1" if input["submodules"] == true
+      git_values(input, values) if type == "git"
     end
     values["dir"] = input["dir"] if input["dir"]
     values["narHash"] = input["narHash"] if input["narHash"] && type != "git" && type != "indirect"

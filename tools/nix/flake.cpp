@@ -77,6 +77,12 @@ static Json readInput(Value &v, Pos p) {
         case tString: attrs[k] = forceStrNoCtx(*x->v, x->pos); break;
         case tInt: attrs[k] = Json(x->v->i); break;
         case tBool: attrs[k] = Json(x->v->i != 0); break;
+        case tList:
+          if (k == "publicKeys") {
+            attrs[k] = publicKeysText(*x->v, x->pos);
+            break;
+          }
+          [[fallthrough]];
         default: throw EvalError("flake input attribute '" + k + "' is " + typeName(*x->v) + " while a string, Boolean, or integer is expected", x->pos);
       }
     }
@@ -90,7 +96,20 @@ static Json readInput(Value &v, Pos p) {
 }
 static Json readInputs(Value &v, Pos p) {
   Json r = Json::object();
-  for (auto *x : forceAttrs(v, p)->sorted()) r[symName(x->name)] = readInput(*x->v, x->pos);
+  for (auto *x : forceAttrs(v, p)->sorted())
+    if (symName(x->name) != "self") r[symName(x->name)] = readInput(*x->v, x->pos);
+  return r;
+}
+// inputs.self: how the flake itself is to be fetched
+static Json readSelf(Value &v, Pos p) {
+  Json r = Json::object();
+  for (auto *x : forceAttrs(v, p)->sorted()) {
+    auto &k = symName(x->name);
+    if (k != "submodules" && k != "lfs") throw EvalError("flake 'self' attribute '" + k + "' is not supported", x->pos);
+    force(*x->v, x->pos);
+    if (x->v->tag() != tBool) throw EvalError("input attribute '" + k + "' is not a Boolean", x->pos);
+    r[k] = Json(x->v->i != 0);
+  }
   return r;
 }
 static void applyConfig(Value &config);
@@ -103,20 +122,22 @@ static Json readFlake(const Json &q) {
   Value v;
   evalFile(file, v);
   Json r = Json::object();
-  r["inputs"] = Json::object(), r["description"] = "";
+  r["inputs"] = Json::object(), r["self"] = Json::object(), r["description"] = "";
   Value *outputs = nullptr, *config = nullptr;
   for (auto *x : forceAttrs(v, 0)->sorted()) {
     auto &k = symName(x->name);
     if (k == "description") r["description"] = forceStrNoCtx(*x->v, x->pos);
-    else if (k == "inputs") r["inputs"] = readInputs(*x->v, x->pos);
-    else if (k == "outputs") outputs = x->v;
+    else if (k == "inputs") {
+      for (auto *i : forceAttrs(*x->v, x->pos)->sorted())
+        if (symName(i->name) == "self") r["self"] = readSelf(*i->v, i->pos);
+      r["inputs"] = readInputs(*x->v, x->pos);
+    } else if (k == "outputs") outputs = x->v;
     else if (k == "nixConfig") config = x->v;
     else throw EvalError("flake " + name() + " has an unsupported attribute '" + k + "'", x->pos);
   }
   if (!outputs) throw Error("flake " + name() + " lacks attribute 'outputs'");
   force(*outputs);
   Json &in = r["inputs"];
-  in.o.erase("self");
   if (outputs->tag() == tLambda)
     for (auto &a : outputs->lambda()->formals)
       if (auto &n = symName(a.name); n != "self" && !in.get(n)) {

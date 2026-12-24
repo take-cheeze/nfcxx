@@ -35,7 +35,7 @@ A link named `nix` to `build/nfcnix` works as the command itself.
 - **A host that has a `/nix/store`** keeps it: programs started by `run`, `shell`, `develop` and `enter` see both.
 - **Evaluator** (`parser.cpp`, `eval.cpp`, `builtins.cpp`): lazy, 16-byte values, variables resolved when parsed, memory never
   freed (one process, one evaluation).
-- **Flakes** (`scripts/nfcxx-nix-{ref,fetch,lock}.rb`, `fetch.cpp`, `flake.cpp`): `github:`, `gitlab:`, `sourcehut:`, `git+...`,
+- **Flakes** (`scripts/nfcxx-nix-{ref,fetch,git,lock}.rb`, `fetch.cpp`, `flake.cpp`): `github:`, `gitlab:`, `sourcehut:`, `git+...`,
   `path:`, `tarball+`, `file+`, `http(s)` and registry names; `follows`, relative path inputs, overrides, lock file version 7. A
   GitHub branch is resolved by the commit id in its archive, not by the API: no rate limit, no token.
 - **Building** (`build.cpp`): narinfos are asked for in one parallel curl per level of the graph; signatures are checked against
@@ -57,11 +57,30 @@ A link named `nix` to `build/nfcnix` works as the command itself.
   `NFCXX_NIX_BACKEND=auto|ruby|mrbbc` picks. Locked inputs that are in the store, and commands without a flake, do not need it.
 - `nix.conf` (`/etc/nix`, `~/.config/nix`), `NIX_CONFIG` and `--option` are read; settings that do not apply are ignored.
 
+## Git
+
+Git inputs, `builtins.fetchGit` and `fetchTree { type = "git"; }` take Nix's options (`scripts/nfcxx-nix-git.rb`), as attributes or in
+the reference (`git+https://...?submodules=1&lfs=1`):
+
+- `ref`, `rev`, `allRefs`, `shallow` (the default for `fetchTree`, whose result then has no `revCount`), `name` (`fetchGit` only).
+- `submodules`: recursively, from the URLs in `.gitmodules`, relative ones too. A repository on this computer gives the commits that its
+  own checkouts have, pushed or not. A remote repository cannot name a submodule by a local path.
+- `lfs`: files that `.gitattributes` gives to Git LFS are downloaded in place of their pointers, over HTTP(S) (with Git's credentials when the
+  server asks) or for `ssh://` where `git-lfs-authenticate` says; for a local repository they come from `.git/lfs`. `git-lfs` itself is not needed.
+  Each is compared with the SHA-256 in its pointer. `.lfsconfig` is not read.
+- `exportIgnore`: leaves out what `.gitattributes` marks `export-ignore`. The default for `fetchGit` without submodules, as in Nix.
+- `verifyCommit`, `publicKey` with `keytype`, `publicKeys`: the commit must have an SSH signature by one of these keys (`ssh-keygen` checks it).
+  GPG signatures and the keys of the user's own configuration do not count. Uncommitted changes are an error then.
+- `inputs.self.submodules` and `inputs.self.lfs` in a `flake.nix`: how the flake itself is to be fetched; both win over the reference.
+
+Files are always those of the commit, without line-end conversion or filters.
+
 ## Checked against stock Nix 2.34.6
 
 `tests/nix/run.sh` compares with recorded store paths, and with the `nix` on the PATH when there is one: derivation paths of nixpkgs
 packages, byte-equal lock files, `flake show --json`, `derivation show`, and `nix store verify` of the store it wrote.
 `locks.sh` goes through changes of inputs, overrides and updates; `locks.expected` is what stock Nix made of them.
+`git.sh` does the same for the options of Git inputs, with a web server of its own (`lfs-server.rb`).
 `NIX_SRC=<checkout of NixOS/nix>` runs Nix's language tests. GNU hello rebuilt here equals Hydra's copy bit for bit.
 
 ## Limitations
@@ -79,4 +98,6 @@ packages, byte-equal lock files, `flake show --json`, `derivation show`, and `ni
   tokens for private `github:` repositories (use `git+ssh://` or `git+https://`, which use Git's credentials).
 - macOS (no namespaces). aarch64 Linux is meant to work and has not been run.
 - `flake = false` added to an input that is locked already takes effect at the next lock; stock Nix waits for an update of that input.
+- A local Git repository without uncommitted changes gives the files of its commit, the same as from a server. Stock Nix takes the work tree:
+  without the empty directories of submodules, and with converted line ends and LFS files, so its hash of such a repository can differ.
 - Error messages say the same things in fewer words; `flake metadata` prints no fingerprint.

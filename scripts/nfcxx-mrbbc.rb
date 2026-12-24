@@ -145,7 +145,7 @@ module NfcxxMrbbc
     # the Ruby parts of "nfcxx nix" (docs/notes/nix.md), which build/nfcnix starts through scripts/nfcxx-nix-helper
     Helper.new(name: "nfcxx-nix-helper", var: "NFCXX_NIX_BACKEND",
                build: %w[scripts/nfcxx-nix-host.rb scripts/nfcxx-nix-profile.rb scripts/nfcxx-nix-develop.rb
-                         scripts/nfcxx-nix-ref.rb scripts/nfcxx-nix-fetch.rb scripts/nfcxx-nix-lock.rb
+                         scripts/nfcxx-nix-ref.rb scripts/nfcxx-nix-git.rb scripts/nfcxx-nix-fetch.rb scripts/nfcxx-nix-lock.rb
                          scripts/nfcxx-nix-helper.rb], stale: [], status: false, script: "nfcxx-nix-helper.rb"),
     # (add further helpers here, one entry each)
   ].freeze

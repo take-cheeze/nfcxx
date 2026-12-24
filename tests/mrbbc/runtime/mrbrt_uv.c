@@ -257,11 +257,20 @@ int mrbbc_uv_fsync(int fd) {
   return result;
 }
 
-/* copy a file's bytes (FileUtils.cp), the destination created or truncated */
+/* copy a file's bytes (FileUtils.cp), the destination created or truncated; one that was there keeps its mode, as in Ruby,
+ * where libuv gives it the source's */
 int mrbbc_uv_copyfile(const char *from, const char *to) {
   uv_fs_t req;
-  int result = uv_fs_copyfile(NULL, &req, from, to, 0, NULL);
+  int had = uv_fs_stat(NULL, &req, to, NULL) == 0;
+  int mode = had ? (int)(req.statbuf.st_mode & 07777) : 0;
+  int result;
   uv_fs_req_cleanup(&req);
+  result = uv_fs_copyfile(NULL, &req, from, to, 0, NULL);
+  uv_fs_req_cleanup(&req);
+  if (result == 0 && had) {
+    result = uv_fs_chmod(NULL, &req, to, mode, NULL);
+    uv_fs_req_cleanup(&req);
+  }
   return result;
 }
 

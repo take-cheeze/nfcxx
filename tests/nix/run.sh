@@ -177,6 +177,24 @@ eq "flake check" 0 "$($N flake check >/dev/null 2>../err; echo $?)"
 $N flake new -t . ../new >/dev/null 2>&1; eq "flake new" changed "$(cat ../new/file)"
 has "a missing attribute" "does not provide attribute" "$($N build .#nope 2>&1)"
 
+# --- Git inputs ---------------------------------------------------------------------------------------------------------------
+eq "Git options are stock Nix's" "$(cat $t/git.expected)" "$(mkdir $tmp/git; cd $tmp/git; MORE=1 $t/git.sh $N 2>&1)"
+export GIT_CONFIG_NOSYSTEM=1   # no filters and hooks of git-lfs
+g() { GIT_CONFIG_GLOBAL=$tmp/git/gitconfig $N eval --impure "$@" 2>&1; }
+top=$tmp/git/main key=$(cut -d' ' -f2 $tmp/git/key2.pub)
+(cd $top; echo dirty >> secret; echo dirty > sub/sub.txt; echo dirty > sub/deep/deep.txt)
+names='builtins.concatStringsSep " " (builtins.attrNames (builtins.readDir f))'
+has "a dirty tree: export-ignore" ".gitattributes .gitmodules file.big flake.nix inside rules run.big subst text.crlf" "$(g --raw --expr "let f = builtins.fetchGit $top; in $names")"
+has "a dirty tree: submodules" "dirty dirty" "$(g --raw --expr "let f = builtins.fetchGit { url = $top; submodules = true; }; r = n: builtins.substring 0 5 (builtins.readFile (f + n)); in r \"/sub/sub.txt\" + \" \" + r \"/sub/deep/deep.txt\"")"
+has "a dirty tree has no signature" "but it's dirty" "$(g --expr "(builtins.fetchGit { url = $top; publicKey = \"$key\"; }).narHash")"
+signed="type = \"git\"; url = \"file://$top\"; rev = \"$(git -C $top log --format=%H --grep=signed --max-count=1 HEAD)\";"
+hash=$(g --raw --expr "(builtins.fetchTree { $signed }).narHash" | tail -1)
+has "a known hash is no signature" "signature verification" "$(g --expr "(builtins.fetchTree { $signed narHash = \"$hash\"; publicKey = \"$key\"; }).narHash")"
+(cd $top/sub; git checkout -q . ; git -C deep checkout -q .; echo new > new; git add .; git commit -qm local; cd ..; git checkout -q .; git commit -qam local)
+has "a submodule's commit that is not pushed" new "$(g --raw --expr "builtins.readFile (builtins.fetchGit { url = $top; submodules = true; } + \"/sub/new\")")"
+sed -i 's/^version.*/&\nbroken/; s/^oid.*/oid sha256:0000/' $top/file.big; git -C $top commit -qam broken
+has "a broken LFS pointer" "not a valid LFS pointer" "$(g --expr "(builtins.fetchGit { url = $top; lfs = true; }).narHash")"
+
 # --- zstd: the bundled decoder, on a tarball of 200 lines ------------------------------------------------------------------
 base64 -d > ../x.tar.zst <<< KLUv/WAAJzUDAJJEDxGgb0iux4xIVcdutdXwVPFiCgzWlLfbdLUXeyrB0UzKI/LH/Uw7Q+LumKak/M3H/PGBkJd3woP/0WChogwPIFAtuRm09l6kKfUXWNUgAzgYRgewAn2KA0p8CdwAJIApgPFU3g==
 eq "a .tar.zst" "200 packed with zstd" "$($N eval --impure --raw --expr 'let l = builtins.filter builtins.isString (builtins.split "\n" (builtins.readFile (fetchTarball "file://'"$(realpath ..)"'/x.tar.zst" + "/a.txt"))); in "${toString (builtins.length l - 1)} ${builtins.head l}"' 2>../err)"

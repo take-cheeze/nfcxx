@@ -12,7 +12,8 @@ struct Fetched {
 Input parseRef(const Str &ref, const Str &base, bool search = false);
 Str showRef(const Input &in);
 Input resolveRef(const Input &in);   // through the registries
-Fetched fetchInput(const Input &in);
+Fetched fetchInput(const Input &in, bool verify = false);
+Str publicKeysText(Value &v, Pos p);   // the list of an input as the text that it is kept as
 Fetched fetchedFrom(const Json &j);
 void registerFetchOps();
 void sourceInfo(const Fetched &f, AttrsBuilder &b, bool git = false);

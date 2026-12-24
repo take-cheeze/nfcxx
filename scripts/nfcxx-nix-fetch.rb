@@ -1,10 +1,10 @@
 # Fetches what flake references name (docs/notes/nix.md, "Flakes"): registries, forges, tarballs, Git repositories and paths. A
 # part of scripts/nfcxx-nix-helper.rb. nfcnix does the transfers, the unpacking, the hashing and the store, and runs Git outside
 # the namespace (tools/nix/fetch.cpp has the requests).
-require "fileutils"
 require "json"
 require_relative "nfcxx-nix-host"
 require_relative "nfcxx-nix-ref"
+require_relative "nfcxx-nix-git"
 
 # a tree or file in the store; LOCKED: the attributes that name exactly this content; INFO: more for sourceInfo (dirtyRev)
 class NixFetched
@@ -20,10 +20,6 @@ class NixFetched
 end
 
 class NixFetcher
-  CACHE = "/nix/var/nix/nfcxx-cache"
-  # files are taken as committed: no line-end conversion and no filters, whatever .gitattributes says
-  PLAIN = "* -text -eol -crlf -ident -filter -working-tree-encoding -export-ignore -export-subst\n"
-
   def initialize(host)
     @host = host
     @registries = nil
@@ -48,11 +44,11 @@ class NixFetcher
 
   # --- one input ---
 
-  # QUIET: no warning about uncommitted changes
-  def fetch(input, quiet = false)
+  # QUIET: no warning about uncommitted changes. VERIFY: a commit that has to be signed is looked at even when its tree is here.
+  def fetch(input, quiet = false, verify = false)
     input = resolve(input)
     wanted = input["narHash"]
-    if wanted   # the content is known: it may be here already
+    if wanted && !(verify && NixGit.verify?(input))   # the content is known: it may be here already
       path = @host.ask("sourceWithHash", { "narHash" => wanted })
       return NixFetched.new(path, input) if path
     end
@@ -61,7 +57,9 @@ class NixFetcher
       case type
       when "github", "gitlab", "sourcehut" then forge(input)
       when "tarball", "file" then download(input)
-      when "git" then git(input, quiet)
+      when "git"
+        found = (@git ||= NixGit.new(@host, self)).fetch(input, quiet)
+        NixFetched.new(found["path"], found["locked"], found["info"])
       when "path" then path(input)
       when "mercurial", "hg" then raise NixError, "Mercurial inputs are not supported"
       else raise NixError, "input type '#{type}' is not supported"
@@ -73,19 +71,62 @@ class NixFetcher
     fetched
   end
 
-  # runs a program outside of the namespace; its status, out and err. FILE takes the output in place of out.
-  def try(argv, cwd: "", env: {}, file: "")
-    @host.ask("run", { "argv" => argv, "cwd" => cwd, "env" => env, "file" => file, "try" => true })
+  # runs a program outside of the namespace; its status, out and err. FILE takes the output in place of out; INPUT is the text,
+  # and INPUT_FILE the file, that it reads.
+  def try(argv, cwd: "", env: {}, file: "", input: "", input_file: "")
+    @host.ask("run", { "argv" => argv, "cwd" => cwd, "env" => env, "file" => file, "input" => input, "inputFile" => input_file,
+                       "try" => true })
   end
 
   # its output; an error when it fails
-  def run(argv, cwd: "", env: {}, file: "")
-    @host.ask("run", { "argv" => argv, "cwd" => cwd, "env" => env, "file" => file, "try" => false })["out"]
+  def run(argv, cwd: "", env: {}, file: "", input_file: "")
+    @host.ask("run", { "argv" => argv, "cwd" => cwd, "env" => env, "file" => file, "input" => "", "inputFile" => input_file,
+                       "try" => false })["out"]
   end
 
   # a path as programs outside of the namespace see it
   def outside(path)
     path == "/nix" || path.start_with?("/nix/") ? @host.info["store"] + path : path
+  end
+
+  # --- what mutable references pointed to, for an hour as in Nix (tarball-ttl); FOREVER: what cannot change ---
+
+  def cached(key, forever = false) = @host.ask("cached", { "key" => key, "forever" => forever })
+
+  def remember(key, value) = @host.ask("remember", { "key" => key, "value" => value })
+
+  def remembered(key)
+    value = cached(key)
+    if value.nil?
+      value = yield
+      remember(key, value)
+    end
+    value
+  end
+
+  def cached_tree(key, forever)
+    entry = cached(key, forever)
+    entry && valid?(entry["path"]) ? NixFetched.new(entry["path"], entry["locked"]) : nil
+  end
+
+  def remember_tree(key, fetched) = remember(key, { "path" => fetched.path, "locked" => fetched.locked })
+
+  # --- the store ---
+
+  def valid?(path) = @host.ask("valid", { "path" => path })
+
+  # adds a tree or file: its store path
+  def add(path) = @host.ask("addSource", { "path" => path })
+
+  def nar_hash(path) = @host.ask("narHash", { "path" => path })
+
+  def with_tmp
+    tmp = @host.ask("makeTmp")
+    begin
+      yield tmp
+    ensure
+      @host.ask("removeTmp", { "path" => tmp })
+    end
   end
 
   private
@@ -133,46 +174,6 @@ class NixFetcher
       end
     end
     @registries = result
-  end
-
-  # --- what mutable references pointed to, for an hour as in Nix (tarball-ttl); FOREVER: what cannot change ---
-
-  def cached(key, forever = false) = @host.ask("cached", { "key" => key, "forever" => forever })
-
-  def remember(key, value) = @host.ask("remember", { "key" => key, "value" => value })
-
-  def remembered(key)
-    value = cached(key)
-    if value.nil?
-      value = yield
-      remember(key, value)
-    end
-    value
-  end
-
-  def cached_tree(key, forever)
-    entry = cached(key, forever)
-    entry && valid?(entry["path"]) ? NixFetched.new(entry["path"], entry["locked"]) : nil
-  end
-
-  def remember_tree(key, fetched) = remember(key, { "path" => fetched.path, "locked" => fetched.locked })
-
-  # --- the store ---
-
-  def valid?(path) = @host.ask("valid", { "path" => path })
-
-  # adds a tree or file: its store path
-  def add(path) = @host.ask("addSource", { "path" => path })
-
-  def nar_hash(path) = @host.ask("narHash", { "path" => path })
-
-  def with_tmp
-    tmp = @host.ask("makeTmp")
-    begin
-      yield tmp
-    ensure
-      @host.ask("removeTmp", { "path" => tmp })
-    end
   end
 
   # --- the types ---
@@ -264,158 +265,5 @@ class NixFetcher
     locked["narHash"] = nar_hash(tree)
     locked["lastModified"] = @host.ask("newest", { "path" => path }) unless locked["lastModified"]
     NixFetched.new(tree, locked)
-  end
-
-  # --- Git ---
-
-  def git_out(dir, args) = run(["git", "-C", outside(dir), "-c", "core.quotePath=false"] + args).strip
-
-  def commit?(repo, rev) = try(["git", "-C", outside(repo), "cat-file", "-e", rev + "^{commit}"])["status"] == 0
-
-  def git(input, quiet)
-    url = NixRef.need(input, "url")
-    rev = input["rev"]
-    ref = input["ref"]
-    submodules = input["submodules"] == true
-    shallow = input["shallow"] == true
-    url = "file://" + url if url.start_with?("/")
-    # git reads URLs that start with "-" as options, and ext:: ones as commands
-    raise NixError, "invalid Git URL '#{url}'" if url.empty? || url.start_with?("-") || url.include?("::")
-    if ref && (ref.start_with?("-") || ref.include?("..") || ref.match?(/[ ~^:?*\[\\\n]/))
-      raise NixError, "invalid Git branch/tag name '#{ref}'"
-    end
-    raise NixError, "'#{rev}' is not a Git commit hash" if rev && !NixRef.rev?(rev)
-    locked = { "type" => "git", "url" => url }
-    locked["submodules"] = true if submodules
-    locked["shallow"] = true if shallow
-    local = url.start_with?("file://") ? NixUtil.percent_decode(url.delete_prefix("file://")).split("?", 2)[0] : nil
-    asked = !ref.nil?
-    if local && ref.nil? && rev.nil? && NixUtil.exists?("#{local}/.git")
-      head = try(["git", "-C", outside(local), "rev-parse", "--verify", "HEAD^{commit}"])
-      rev = head["out"].strip if head["status"] == 0
-      status = ["status", "--porcelain", "--untracked-files=no", submodules ? "--ignore-submodules=none" : "--ignore-submodules=all"]
-      return dirty_tree(local, rev, locked, submodules, quiet) if rev.nil? || !git_out(local, status).empty?
-      branch = try(["git", "-C", outside(local), "symbolic-ref", "HEAD"])
-      ref = branch["status"] == 0 ? branch["out"].strip : "HEAD"
-      url = "file://" + local
-    end
-    repo = "#{CACHE}/git/#{@host.ask("sha256", { "text" => url })[0, 32]}"
-    FileUtils.mkdir_p("#{CACHE}/git")
-    File.open("#{repo}.lock", File::RDWR | File::CREAT, 0o600) do |lock|
-      lock.flock(File::LOCK_EX)
-      unless File.exist?("#{repo}/HEAD")
-        run(["git", "init", "--quiet", "--bare", outside(repo)])
-        FileUtils.mkdir_p("#{repo}/info")
-        File.write("#{repo}/info/attributes", PLAIN)
-      end
-      source = local ? outside(local) : url
-      ref ||= remembered("githead:" + url) do
-        out = run(["git", "ls-remote", "--symref", "--", source, "HEAD"])
-        out.start_with?("ref: ") ? out.delete_prefix("ref: ").split(/[\t\n]/)[0] : "HEAD"
-      end
-      rev = git_fetch(repo, url, source, ref, rev, shallow) unless rev && commit?(repo, rev)
-      path = git_tree(repo, rev, url, source, submodules)
-      locked["ref"] = ref if ref != "HEAD" || asked
-      locked["rev"] = rev
-      locked["narHash"] = nar_hash(path)
-      locked["lastModified"] = git_out(repo, ["log", "-1", "--format=%ct", "--no-show-signature", rev]).to_i
-      locked["revCount"] = git_out(repo, ["rev-list", "--count", rev]).to_i unless shallow
-      NixFetched.new(path, locked)
-    end
-  end
-
-  # the files that Git knows, as they are now
-  def dirty_tree(local, rev, locked, submodules, quiet)
-    NixUtil.warning("Git tree '#{local}' is dirty") if !quiet && @host.ask("warnDirty")
-    path = with_tmp do |tmp|
-      list = ["git", "-C", outside(local), "ls-files", "-z", "--cached"]
-      list << "--recurse-submodules" if submodules
-      run(list, file: "#{tmp}/list")
-      @host.ask("copyFiles", { "from" => local, "list" => "#{tmp}/list", "to" => "#{tmp}/x" })
-      add("#{tmp}/x")
-    end
-    locked["narHash"] = nar_hash(path)
-    locked["lastModified"] = 0
-    return NixFetched.new(path, locked) if rev.nil?
-    locked["lastModified"] = git_out(local, ["log", "-1", "--format=%ct", "--no-show-signature", "HEAD"]).to_i
-    NixFetched.new(path, locked, { "dirtyRev" => rev + "-dirty", "dirtyShortRev" => rev[0, 7] + "-dirty" })
-  end
-
-  # brings REV, or else what REF points to, into REPO: the commit
-  def git_fetch(repo, url, source, ref, rev, shallow)
-    key = "gitref:#{url} #{ref}"
-    unless rev
-      known = cached(key)
-      return known if known && commit?(repo, known)
-    end
-    NixUtil.log("fetching Git repository '#{url}'...")
-    command = ["git", "-C", outside(repo), "fetch", "--quiet", "--force", "--no-write-fetch-head"]
-    command << "--depth=1" if shallow
-    command += ["--", source]
-    full = ref.start_with?("refs/") || ref == "HEAD" ? ref : "refs/heads/" + ref
-    result = try(command + [rev && shallow ? rev : full + ":refs/nfcxx/head"])
-    if result["status"] != 0 && full != ref   # a tag
-      tag = try(command + ["refs/tags/#{ref}:refs/nfcxx/head"])
-      result = tag if tag["status"] == 0
-    end
-    if rev.nil?
-      raise NixError, "cannot fetch '#{ref}' of Git repository '#{url}': #{result["err"].strip}" if result["status"] != 0
-      rev = git_out(repo, ["rev-parse", "refs/nfcxx/head^{commit}"])
-      remember(key, rev)
-    elsif !commit?(repo, rev)
-      result = try(command + [rev])
-      if result["status"] != 0
-        raise NixError, "Git revision '#{rev}' does not exist in ref '#{ref}' of '#{url}': #{result["err"].strip}"
-      end
-    end
-    rev
-  end
-
-  # the files of commit REV, in the store
-  def git_tree(repo, rev, url, source, submodules)
-    key = "gitrev:#{rev}#{submodules ? ":sub:" + url : ""}"
-    known = cached(key, true)
-    return known if known && valid?(known)
-    path = with_tmp do |tmp|
-      Dir.mkdir("#{tmp}/x")
-      submodules ? checkout_all(repo, rev, url, source, tmp) : checkout(repo, rev, tmp)
-      add("#{tmp}/x")
-    end
-    remember(key, path)
-    path
-  end
-
-  # files as they are in the repository: a private git directory, whose own attributes turn all conversions off
-  def checkout(repo, rev, tmp)
-    run(["git", "init", "--quiet", "--bare", "--template=", outside("#{tmp}/g")])
-    FileUtils.mkdir_p("#{tmp}/g/info")
-    FileUtils.mkdir_p("#{tmp}/g/objects/info")
-    objects = git_out(repo, ["rev-parse", "--path-format=absolute", "--git-path", "objects"])
-    File.write("#{tmp}/g/objects/info/alternates", objects + "\n")
-    File.write("#{tmp}/g/info/attributes", PLAIN)
-    command = ["git", "--git-dir=" + outside("#{tmp}/g"), "--work-tree=" + outside("#{tmp}/x"), "-c", "core.autocrlf=false",
-               "-c", "core.symlinks=true"]
-    env = { "GIT_INDEX_FILE" => outside("#{tmp}/index") }
-    run(command + ["read-tree", rev], cwd: "#{tmp}/x", env: env)
-    run(command + ["checkout-index", "--all"], cwd: "#{tmp}/x", env: env)
-  end
-
-  def checkout_all(repo, rev, url, source, tmp)
-    git = ["git", "-C", outside("#{tmp}/x")]
-    run(["git", "init", "--quiet", outside("#{tmp}/x")])
-    run(git + ["fetch", "--quiet", outside(repo), "+refs/*:refs/*"])
-    run(git + ["remote", "add", "origin", source])
-    run(git + ["-c", "advice.detachedHead=false", "checkout", "--quiet", rev])
-    run(git + ["submodule", "--quiet", "update", "--init", "--recursive"])
-    strip_git("#{tmp}/x")
-  end
-
-  def strip_git(dir)
-    Dir.children(dir).each do |name|
-      path = "#{dir}/#{name}"
-      if name == ".git" then FileUtils.rm_rf(path)
-      elsif File.directory?(path) && !File.symlink?(path) then strip_git(path)
-      end
-    end
   end
 end

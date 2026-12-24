@@ -116,7 +116,14 @@ static std::optional<Str> sourceWithHash(const Str &narHash) {
   if (store.valid(p)) return p;
   return {};
 }
-Fetched fetchInput(const Input &in) {
+// VERIFY: a commit that has to be signed is looked at even when its tree is here
+static bool wantsSignature(const Input &i) { return i.get("publicKey") || i.get("publicKeys") || i.get("verifyCommit"); }
+Fetched fetchInput(const Input &in, bool verify) {
+  if (verify && wantsSignature(in)) {
+    Json q = Json::object();
+    q["input"] = in, q["verify"] = Json(true);
+    return fetchedFrom(helperCall("fetch", q));
+  }
   // the usual case, an input that is locked and here, needs no helper
   if (Str h = in.strOr("narHash", ""), t = in.strOr("type", "indirect"); !h.empty() && t != "indirect")
     if (auto p = sourceWithHash(h)) return {*p, in, Json::object()};
@@ -136,7 +143,7 @@ void registerFetchOps() {
   o["valid"] = [](const Json &q) { return Json(store.valid(q.str("path"))); };
   o["narHash"] = [](const Json &q) { return Json(treeHash(q.str("path"))); };
   o["addSource"] = [](const Json &q) { return Json(store.addPath("source", q.str("path"))); };
-  o["sha256"] = [](const Json &q) { return Json(hashString("sha256", q.str("text")).hex()); };
+  o["sha256"] = [](const Json &q) { return Json((q.get("file") ? hashFile("sha256", q.str("file")) : hashString("sha256", q.str("text"))).hex()); };
   o["cached"] = [](const Json &q) { return cached(q.str("key"), q.get("forever")->b).value_or(Json()); };
   o["remember"] = [](const Json &q) { return remember(q.str("key"), *q.get("value")), Json(); };
   o["newest"] = [](const Json &q) { return Json(newest(q.str("path"), true)); };
@@ -151,6 +158,23 @@ void registerFetchOps() {
     Json immutable;
     downloadFile(q.str("url"), q.str("dest"), &immutable);
     return immutable;
+  };
+  o["request"] = [](const Json &q) {   // a download with more to say: null, or what went wrong
+    if (conf.offline) return Json("not possible with --offline");
+    const Str &dest = q.str("dest");
+    Str headers;
+    for (auto &h : q.get("headers")->a) headers += h.s + "\n";
+    TmpDir t;   // the headers can have secrets, which others could see among the arguments
+    writeFile(t.path + "/headers", headers);
+    Strs c = curlBase();
+    for (auto &x : {Str("--output"), hostPath(dest), Str("--header"), "@" + hostPath(t.path + "/headers")}) c.push_back(x);
+    if (auto *body = q.get("post"); body && body->kind == Json::String) {
+      writeFile(t.path + "/body", body->s);
+      c.push_back("--data-binary"), c.push_back("@" + hostPath(t.path + "/body"));
+    }
+    c.push_back("--"), c.push_back(q.str("url"));
+    auto r = hostTry(c);
+    return r.status ? Json(trim(r.err)) : Json();
   };
   o["archiveCommit"] = [](const Json &q) { return Json(archiveCommit(q.str("file"))); };
   o["unpack"] = [](const Json &q) {
@@ -174,7 +198,8 @@ void registerFetchOps() {
     Strs argv;
     for (auto &a : q.get("argv")->a) argv.push_back(a.s);
     RunOpts opt;
-    opt.cwd = q.str("cwd"), opt.stdoutFile = q.str("file");
+    opt.cwd = q.str("cwd"), opt.stdoutFile = q.str("file"), opt.input = q.str("input");
+    if (const Str &f = q.str("inputFile"); !f.empty()) opt.input = readFile(f);
     for (auto &[k, v] : q.get("env")->o) opt.env[k] = v.s;
     RunResult r;
     if (q.get("try")->b) r = hostTry(argv, opt);
@@ -210,7 +235,11 @@ static bool lockedInput(const Input &i) {
   Str t = i.strOr("type", "");
   return i.get("narHash") || (i.get("rev") && (t == "git" || t == "github" || t == "gitlab" || t == "sourcehut"));
 }
-static Input inputFromValue(Value &v, Pos p) {
+Str publicKeysText(Value &v, Pos p) {
+  CtxSet c;
+  return toJson(v, c, p).dump();
+}
+static Input inputFromValue(Value &v, Pos p, bool fetching = false) {
   Input i = Json::object();
   for (auto *x : forceAttrs(v, p)->sorted()) {
     force(*x->v, x->pos);
@@ -221,6 +250,12 @@ static Input inputFromValue(Value &v, Pos p) {
       case tPath: i[k] = coerceStr(*x->v, c, x->pos, false, false); break;
       case tInt: i[k] = Json(x->v->i); break;
       case tBool: i[k] = Json(x->v->i != 0); break;
+      case tList:
+        if (fetching && k == "publicKeys") {
+          i[k] = publicKeysText(*x->v, x->pos);
+          break;
+        }
+        [[fallthrough]];
       default: throw EvalError("fetchTree argument '" + k + "' is " + typeName(*x->v) + " while a string, Boolean or integer is expected", x->pos);
     }
   }
@@ -240,20 +275,24 @@ void registerFetchers(AttrsBuilder &b) {
     force(*a[0], p);
     Input i;
     if (a[0]->tag() == tAttrs) {
-      i = inputFromValue(*a[0], p);
+      i = inputFromValue(*a[0], p, true);
       if (!i.get("type")) throw EvalError("argument to 'fetchTree' needs a 'type' attribute", p);
+      if (i.get("name")) throw EvalError("argument 'name' isn’t supported in call to 'fetchTree'", p);
+      if (i.str("type") == "git" && !i.get("shallow")) i["shallow"] = Json(true);   // so it has no revCount, as in Nix
     } else i = parseRef(forceStrNoCtx(*a[0], p), "");
     if (conf.pure && !lockedInput(i)) throw EvalError("in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input '" + showRef(i) + "'", p);
     AttrsBuilder r;
-    sourceInfo(fetchInput(i), r);
+    sourceInfo(fetchInput(i, true), r);
     r.into(o);
   });
   addPrimOp(b, "fetchGit", 1, [](Value **a, Pos p, Value &o) {
     force(*a[0], p);
+    Str name = "source";
     Input i = Json::object();
     if (a[0]->tag() == tAttrs) {
-      i = inputFromValue(*a[0], p);
-      i.o.erase("name"), i.o.erase("allRefs");
+      i = inputFromValue(*a[0], p, true);
+      name = i.strOr("name", name), i.o.erase("name");
+      checkName(name);
     } else {
       CtxSet c;
       i["url"] = coerceStr(*a[0], c, p, false, false);
@@ -264,9 +303,12 @@ void registerFetchers(AttrsBuilder &b) {
       size_t c = u.find(':');
       i["url"] = "ssh://" + u.substr(0, c) + "/" + u.substr(c + 1);
     }
+    if (auto *s = i.get("submodules"); !i.get("exportIgnore") && !(s && s->b)) i["exportIgnore"] = Json(true);
     if (conf.pure && !lockedInput(i)) throw EvalError("in pure evaluation mode, 'fetchGit' doesn't fetch unlocked input '" + showRef(i) + "'", p);
     AttrsBuilder r;
-    sourceInfo(fetchInput(i), r, true);
+    Fetched f = fetchInput(i, true);
+    if (name != "source") f.path = store.addPath(name, f.path);
+    sourceInfo(f, r, true);
     r.into(o);
   });
   auto fetch = [](bool unpack) {
