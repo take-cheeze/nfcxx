@@ -23,10 +23,12 @@
 #include <fcntl.h>
 #include <new>
 #include <sys/mman.h>
+#include <sys/single_threaded.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <dirent.h>
 #include <unistd.h>
+#include <algorithm>
 #include <functional>
 #include <map>
 #include <set>
@@ -76,7 +78,7 @@ const size_t PAGE = 4096;
 const unsigned SMALL_CLASSES = 64;                  // 16, 32, ... 1024 bytes
 const unsigned CLASSES = SMALL_CLASSES + 4 * 28;    // then four steps per doubling
 const uint64_t ALIGNED = uint64_t(1) << 63;         // header of an over-aligned block
-const size_t TRIM_SIZE = size_t(256) << 10;         // freed blocks this large give pages back
+const unsigned TRIM_CLASS = SMALL_CLASSES + 4 * 8 - 1;   // freed blocks of 256 KB and more give pages back
 
 struct Heap {
     char* base;
@@ -130,9 +132,11 @@ void heap_init(Heap& h)
     h.ready = true;
 }
 
+// (the compiler has one thread, and the C library says whether another one was ever started)
 struct Lock {
-    Lock() { while (__atomic_test_and_set(&heap_lock, __ATOMIC_ACQUIRE)) {} }
-    ~Lock() { __atomic_clear(&heap_lock, __ATOMIC_RELEASE); }
+    const bool needed = !__libc_single_threaded;
+    Lock() { while (needed && __atomic_test_and_set(&heap_lock, __ATOMIC_ACQUIRE)) {} }
+    ~Lock() { if (needed) __atomic_clear(&heap_lock, __ATOMIC_RELEASE); }
 };
 
 // The size of a block of each class, and the class of the smallest block of at least `size` bytes.
@@ -222,10 +226,10 @@ void heap_free(void* ptr)
     uint64_t header;
     memcpy(&header, block, 8);
     unsigned cls = unsigned(header);
-    size_t size = class_size(cls);
     if (!compiling)
-        memset(block + 8, 0, size - 8);
-    if (size >= TRIM_SIZE) {
+        memset(block + 8, 0, class_size(cls) - 8);
+    if (cls >= TRIM_CLASS) {
+        const size_t size = class_size(cls);
         // Keep the page with the header and the list link.
         uintptr_t from = (reinterpret_cast<uintptr_t>(block) + 16 + PAGE - 1) & ~(PAGE - 1);
         uintptr_t to = (reinterpret_cast<uintptr_t>(block) + size) & ~(PAGE - 1);
@@ -507,6 +511,58 @@ uint64_t key_hash(const Request& req)
 // optimised MIR of the library instances the last build used. It holds for one image, one compiler and one set of
 // options, so the file is named after the image with a hash of the other two, and the files of an image that had to
 // be prepared again are removed. NFCXX_MRUSTC_INSTANCES=0 turns it off; a path given by the caller is kept.
+//
+// The compiler keeps the instances of one build in a file, so each source has its own (<image>.<options>.<source>.inst):
+// with one for all, two programs built in turn dropped each other's. The file without a source has what the last build
+// that added an instance left, and a source seen for the first time starts from that.
+std::string instances_shared, instances_own;
+struct stat instances_before;
+const size_t INSTANCE_FILES = 64;   // for one image; the oldest go first
+
+void link_instances(const std::string& from, const std::string& to)
+{
+    // (the sum goes first and comes last: a file with another one's sum is not read)
+    const std::string tmp = to + ".tmp" + std::to_string(long(getpid()));
+    unlink((to + ".sum").c_str());
+    if (!link(from.c_str(), tmp.c_str()) && !rename(tmp.c_str(), to.c_str())) {
+        unlink(tmp.c_str());   // (a rename onto the same file leaves both names)
+        if (!link((from + ".sum").c_str(), tmp.c_str()))
+            rename(tmp.c_str(), (to + ".sum").c_str());
+    }
+    unlink(tmp.c_str());
+}
+
+void drop_old_instances(const std::string& dir, const std::string& base)
+{
+    std::vector<std::pair<int64_t, std::string>> files;
+    if (DIR* d = opendir(dir.c_str())) {
+        while (const dirent* e = readdir(d)) {
+            const std::string name = e->d_name, path = dir + "/" + name;
+            struct stat st;
+            if (!name.compare(0, base.size() + 1, base + ".") && has_suffix(name.c_str(), ".inst") && !stat(path.c_str(), &st))
+                files.emplace_back(int64_t(st.st_mtime), path);
+        }
+        closedir(d);
+    }
+    if (files.size() < INSTANCE_FILES)
+        return;
+    std::sort(files.begin(), files.end());
+    for (size_t i = 0; i <= files.size() - INSTANCE_FILES; i++) {
+        unlink((files[i].second + ".sum").c_str());
+        unlink(files[i].second.c_str());
+    }
+}
+
+// After the compile: what it added is what a new source starts from.
+void share_instances()
+{
+    struct stat st;
+    if (instances_own.empty() || stat(instances_own.c_str(), &st) ||
+        (st.st_ino == instances_before.st_ino && st.st_dev == instances_before.st_dev))
+        return;
+    link_instances(instances_own, instances_shared);
+}
+
 void instance_cache(const char* image, bool restored, const Stamp& exe, uint64_t entry, int argc, char** argv)
 {
     const char* off = getenv("NFCXX_MRUSTC_INSTANCES");
@@ -527,17 +583,31 @@ void instance_cache(const char* image, bool restored, const Stamp& exe, uint64_t
             closedir(d);
         }
     }
-    uint64_t h = mix(entry, &exe, sizeof exe);
+    uint64_t h = mix(entry, &exe, sizeof exe), source = 0;
     for (int i = 1; i < argc; i++) {
         // (not the source and the output: the instances are the libraries')
         if (!strcmp(argv[i], "-o")) { i++; continue; }
-        if (has_suffix(argv[i], ".rs"))
+        if (has_suffix(argv[i], ".rs")) {
+            char cwd[PATH_MAX];
+            if (argv[i][0] != '/' && getcwd(cwd, sizeof cwd))
+                source = mix_str(source, cwd);
+            source = mix_str(source, argv[i]);
             continue;
+        }
         h = mix_str(h, argv[i]);
     }
-    char name[32];
+    char name[48];
     snprintf(name, sizeof name, ".%016llx.inst", (unsigned long long)h);
-    setenv("MRUSTC_INSTANCE_CACHE", (std::string(image) + name).c_str(), 1);
+    instances_shared = std::string(image) + name;
+    snprintf(name, sizeof name, ".%016llx.%016llx.inst", (unsigned long long)h, (unsigned long long)source);
+    instances_own = std::string(image) + name;
+    if (stat(instances_own.c_str(), &instances_before)) {
+        drop_old_instances(dir, base);
+        link_instances(instances_shared, instances_own);
+        if (stat(instances_own.c_str(), &instances_before))
+            memset(&instances_before, 0, sizeof instances_before);
+    }
+    setenv("MRUSTC_INSTANCE_CACHE", instances_own.c_str(), 1);
 }
 
 bool image_path(const Request& req, uint64_t key, char* out, size_t cap, const char* suffix)
@@ -787,6 +857,12 @@ void wrap_cfg_cb(std::string name, CfgCallback cb)
     real_cfg_cb(std::move(name), std::move(cb));
 }
 
+// A static program's start-up code (crtbeginT.o) registers the whole of .eh_frame with the unwinder, which then reads it
+// all at the start and sorts it at the first throw: 1 to 2 ms of each compile. The link asks for a sorted table instead
+// (--eh-frame-hdr), which the unwinder searches when nothing is registered.
+extern "C" void __wrap___register_frame_info(const void*, void*) {}
+extern "C" void* __wrap___deregister_frame_info(const void*) { return nullptr; }
+
 extern "C" int __real_main(int, char**);
 extern "C" int __wrap_main(int argc, char** argv)
 {
@@ -883,6 +959,7 @@ extern "C" int __wrap_main(int argc, char** argv)
     }
     compiling = true;
     int rc = __real_main(argc, argv);
+    share_instances();
     // Crates the program did not use are left to the kernel, like the bound graph.
     for (auto& lib : libraries)
         new HIR::CratePtr(std::move(lib.second));

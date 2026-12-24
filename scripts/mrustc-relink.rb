@@ -644,6 +644,7 @@ class MrustcRelink
 
   def start
     iseq = File.join(__dir__, "nfcxx-iseq-cache.rb")
+    require "rbconfig"
     pid = spawn("nice", RbConfig.ruby, "--disable-gems", "-r#{iseq}", __FILE__, "--remove", @dir, File.join(@kept, "prog.o"), File.join(@kept, "crates"), *@cc,
                 in: File::NULL, out: File::NULL, err: File::NULL, pgroup: true)
     Process.detach(pid)

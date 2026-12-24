@@ -4,14 +4,33 @@
 # Preloads monomir-to-pathb.rb and pathb-ssa-build once, then forks an isolated
 # child per translate/ssa request so per-build state never leaks across builds.
 
-require "open3"
-require "rbconfig"
-require "json"   # (the function cache's, which a child would load at every build)
-require "tmpdir"
 require "fileutils"
 
 $stdout.sync = true
 ROOT = File.expand_path("..", __dir__)
+
+# Whether the QBE has `bsf`: a small function is given to it, while this process loads. BSF_PROBE: its pid, nil or false.
+def probe_bsf
+  target = ENV["PATHB_QBE_TARGET"].to_s
+  target = RUBY_PLATFORM if target.empty?
+  return nil unless target.start_with?("amd64", "x86_64")
+
+  qbe = ENV["NFCXX_QBE"].to_s
+  qbe = File.join(ROOT, "build", "qbe", "qbe") if qbe.empty?
+  from, to = IO.pipe
+  pid = spawn([qbe, qbe], "-t", "amd64_sysv", "-", in: from, out: File::NULL, err: File::NULL)
+  from.close
+  to.write("function l $probe(l %x) {\n@start\n %n =l xbsf %x\n ret %n\n}\n")
+  pid
+rescue SystemCallError
+  nil
+ensure
+  to&.close
+end
+BSF_PROBE = probe_bsf
+def bsf_supported
+  $bsf_supported ||= BSF_PROBE && Process.wait2(BSF_PROBE).last.success? ? "1" : "0"
+end
 
 if defined?(RubyVM::YJIT) && RubyVM::YJIT.respond_to?(:enable) && ENV["PATHB_SSA_NO_YJIT"].to_s.empty?
   RubyVM::YJIT.enable
@@ -19,7 +38,6 @@ end
 
 $monomir_preload_only = true
 $pathb_ssa_build_preload_only = true
-load File.join(ROOT, "scripts", "pathb-ssa-build")
 load File.join(ROOT, "scripts", "monomir-to-pathb.rb")
 %w[monomir-std monomir-scalarize monomir-loops monomir-inline monomir-drops
    monomir-alloc monomir-offset monomir-vector monomir-copies monomir-loads
@@ -27,13 +45,15 @@ load File.join(ROOT, "scripts", "monomir-to-pathb.rb")
   require File.join(ROOT, "scripts", mod)
 end
 require File.join(ROOT, "scripts", "pathb-ssa-apart")
-require File.join(ROOT, "scripts", "mrustc-relink")
-MONOMIR_MAIN = method(:main)
+MONOMIR_MAIN = method(:main)   # (the SSA step has a main too)
 
 # The state a build's child inherits from the builds before it (scripts/monomir-memo.rb, scripts/pathb-read-memo.rb):
 # the scans of the dump and the forms of the IR that an edit left as they were. The worker learns a build's dump and
 # IR after it has answered, so the next build finds them; NFCXX_SESSION_MEMO=0 turns the state off.
-MEMO_DIR = ENV["NFCXX_SESSION_MEMO"] == "0" ? nil : Dir.mktmpdir("nfcxx-memo-")
+MEMO_DIR = if ENV["NFCXX_SESSION_MEMO"] != "0"
+             require "tmpdir"
+             Dir.mktmpdir("nfcxx-memo-")
+           end
 if MEMO_DIR
   at_exit { FileUtils.rm_rf(MEMO_DIR) if Process.pid == MEMO_OWNER }
   MEMO_OWNER = Process.pid
@@ -109,6 +129,7 @@ def leave_memo(mir_text)
   # (whoever reads the build's output does not wait for this)
   [$stdin, $stdout, $stderr].each { |io| io.reopen(File::NULL, io == $stdin ? "r" : "w") }
   Process.setpriority(Process::PRIO_PROCESS, 0, 10)
+  require "rbconfig"
   system(RbConfig.ruby, "--disable-gems", "-r#{File.join(ROOT, "scripts", "nfcxx-iseq-cache.rb")}",
          File.join(ROOT, "scripts", "monomir-memo-learn.rb"), MEMO_FILE, dump)
 rescue SystemCallError
@@ -117,28 +138,31 @@ ensure
   FileUtils.rm_f(dump) if dump
 end
 
-# (the files' digests one after another, as PathbFunctionCache#parse adds them itself: a worker's builds and a plain
-# build's then share the SSA function cache's version, which a build's own worker relies on, scripts/mrustc-monomir.sh)
-$pathb_ssa_source_digest =
-  %w[pathb-ssa-build pathb-ssa.rb pathb-egraph.rb pathb-ssa-qbe.rb pathb-nothrow.rb pathb-function-cache.rb].map do |name|
-    Digest::SHA256.file(File.join(ROOT, "scripts", name)).digest
-  end.join
-
-def probe_bsf
-  target = ENV["PATHB_QBE_TARGET"]
-  target = RbConfig::CONFIG["host_cpu"] if target.to_s.empty?
-  return "0" unless target.start_with?("amd64", "x86_64")
-
-  qbe = ENV["NFCXX_QBE"]
-  qbe = File.join(ROOT, "build", "qbe", "qbe") if qbe.to_s.empty?
-  _, _, st = Open3.capture3(qbe, "-t", "amd64_sysv", "-",
-                            stdin_data: "function l $probe(l %x) {\n@start\n %n =l xbsf %x\n ret %n\n}\n")
-  st.success? ? "1" : "0"
-rescue SystemCallError
-  "0"
+# The SSA step, in pieces. A session's worker loads them now. A build's own worker needs the translator first, and is asked
+# for it when the frontend ends: it loads the pieces until then, one by one, and what is still missing where it is needed
+# (nothing, when the compiled helper does the step: scripts/pathb-ssa-apart.rb).
+SSA_PIECES = [
+  *%w[pathb-ssa pathb-nothrow pathb-egraph pathb-ssa-qbe].map { |name| -> { require File.join(ROOT, "scripts", name) } },
+  -> { load File.join(ROOT, "scripts", "pathb-ssa-build") },
+  lambda do
+    # (the files' digests one after another, as PathbFunctionCache#parse adds them itself: a worker's builds and a plain
+    # build's then share the SSA function cache's version, which a build's own worker relies on, scripts/mrustc-monomir.sh)
+    $pathb_ssa_source_digest =
+      %w[pathb-ssa-build pathb-ssa.rb pathb-egraph.rb pathb-ssa-qbe.rb pathb-nothrow.rb pathb-function-cache.rb].map do |name|
+        Digest::SHA256.file(File.join(ROOT, "scripts", name)).digest
+      end.join
+  end,
+  -> { require File.join(ROOT, "scripts", "mrustc-relink") },
+  -> { require "json" }   # (the function cache's, which a child would load at every build)
+]
+def load_ssa
+  SSA_PIECES.shift.call until SSA_PIECES.empty?
 end
 
-BSF_SUPPORTED = probe_bsf
+if MEMO_DIR
+  load_ssa
+  bsf_supported
+end
 GC.compact if GC.respond_to?(:compact) && MEMO_DIR   # (for the builds to come: a build's own worker has one)
 
 def read_request(io)
@@ -201,11 +225,12 @@ left = nil        # the dump of a build's own worker, to learn once the build ha
 relink = nil      # the link that a build has announced
 unmade = []       # those that found no base to use
 $served = false   # (a second request is a build that is tried again: that one gets a process of its own)
+SSA_PIECES.shift.call until SSA_PIECES.empty? || $stdin.wait_readable(0)
 while (fields = read_request($stdin))
   cmd = fields.shift
   case cmd
   when "bsf"
-    puts BSF_SUPPORTED
+    puts bsf_supported
   when "translate"
     err_log, vec, bsf, cache_dir, cache_log, fn_cache, obj_cache, as_path, partial_ld, *args = fields
     rc = run_forked(err_log) do
@@ -230,6 +255,7 @@ while (fields = read_request($stdin))
       ENV.delete("NFCXX_ASM_CACHE")
       set_or_delete_env("MRUSTC_AS", as_path)
       set_or_delete_env("MRUSTC_PARTIAL_LD", partial_ld)
+      load_ssa
       require_relative "pathb-function-cache" if fn_cache == "1"
       require_relative "pathb-object-cache" if obj_cache == "1"
       require_relative "pathb-ssa-parallel" if parallel == "1"
@@ -248,7 +274,7 @@ while (fields = read_request($stdin))
       # collection marks the whole inherited heap, the memo with it (NFCXX_SESSION_GC=1 keeps the collector on).
       GC.disable if ENV["NFCXX_SESSION_GC"].to_s.empty? && (File.size?(mir_file) || 0) < 1_000_000
       ENV["MRUSTC_MONOMIR_VECTORIZE"] = vec
-      ENV["MRUSTC_MONOMIR_BSF"] = BSF_SUPPORTED
+      ENV["MRUSTC_MONOMIR_BSF"] = bsf_supported
       set_or_delete_env("NFCXX_CACHE", cache_dir)
       set_or_delete_env("NFCXX_CACHE_LOG", cache_log)
       set_or_delete_env("NFCXX_SSA_JOBS", ssa_jobs)
@@ -266,11 +292,19 @@ while (fields = read_request($stdin))
       exit(tr_rc) if tr_rc != 0
       # Match mrustc-monomir.sh: only run parallel SSA when IR is large enough.
       use_parallel = File.size(ir_file) >= 262_144 && ssa_jobs != "1"
+      # (their methods are looked up when they are called, so the function cache can be there before the SSA step)
       require_relative "pathb-function-cache" if ssa_fn_cache == "1"
-      require_relative "pathb-ssa-parallel" if use_parallel
+      if use_parallel
+        load_ssa
+        require_relative "pathb-ssa-parallel"
+      end
       ENV["NFCXX_READ_MEMO_OUT"] = File.join(MEMO_DIR, "read.ir") if MEMO_DIR
       apart = ssa_fn_cache == "1" && !use_parallel &&
-              PathbSsaApart.run(ssa_helper, ssa_flags, s_file, ir_file, -> { asm_helper("check", "amd64_sysv").join("\n") + "\n" })
+              PathbSsaApart.run(ssa_helper, ssa_flags, s_file, ir_file, lambda do
+                                  load_ssa
+                                  asm_helper("check", "amd64_sysv").join("\n") + "\n"
+                                end)
+      load_ssa unless apart
       ssa_rc = apart ? 0 : pathb_ssa_build_main([*ssa_flags, "-o", s_file, ir_file])
       if ssa_rc.zero?
         # What the driver did with grep and sed after each build: QBE's escaping of a hashed symbol's `$` undone in the
@@ -298,6 +332,7 @@ while (fields = read_request($stdin))
     left = mir_text if MEMO_DIR.nil?
   when "relink-ready"   # (no answer: the driver goes on to the assembler)
     relink&.drop
+    require_relative "mrustc-relink"
     relink = MrustcRelink.new(*fields.first(4), fields.drop(4))
     relink.prepare
   when "relink"

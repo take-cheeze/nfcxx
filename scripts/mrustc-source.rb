@@ -42,6 +42,8 @@ Dir.chdir(src) do
       git_output("apply", "--cached", File.join(__dir__, "mrustc-frontend.patch"), env: index)
       # The callee-first inliner and its cache of library instances (docs/notes/mrustc-speed.md).
       git_output("apply", "--cached", File.join(__dir__, "mrustc-instances.patch"), env: index)
+      # Trait lookups that were made twice or for nothing, and symbols written to strings (docs/notes/mrustc-speed.md).
+      git_output("apply", "--cached", File.join(__dir__, "mrustc-lookups.patch"), env: index)
       actual = git_output("write-tree", env: index).strip
       abort "setup-mrustc: unexpected source tree #{actual}" unless actual == tree
     end

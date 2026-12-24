@@ -67,7 +67,11 @@ tool_path() {
 if [ -n "${NFCXX_BUILD_TMP:-}" ] && [ -d "$NFCXX_BUILD_TMP" ]; then
   tmp=$NFCXX_BUILD_TMP
 else
-  tmp=$(mktemp -d)
+  # One process makes the build's directory and the one of the early frontend, which waits for them (mktemp and mkdir
+  # were two, one after the other). mkdir fails when the name is there already, a link too, and then mktemp finds one.
+  tmp=${TMPDIR:-/tmp}/nfcxx.$$.${EPOCHREALTIME:-}.$RANDOM$RANDOM
+  case $tmp in /*) ;; *) tmp=$start/$tmp ;; esac
+  mkdir -m 700 "$tmp" "$tmp/early" 2>/dev/null || { tmp=$(mktemp -d); mkdir "$tmp/early"; }
   # MRUSTC_NFCC_KEEP=1 keeps the intermediate files (the mir, the Path B IR, the QBE) for debugging.
   [ -n "${MRUSTC_NFCC_KEEP:-}" ] || trap 'rm -rf "$tmp"' EXIT
 fi
@@ -206,11 +210,13 @@ early_frontend=""
 frontend_start() {
   [ -z "${NFCXX_MRUSTC_SESSION_DIR:-}" ] && [ -z "${MRUSTC_NFCC_KEEP:-}" ] || return 0
   [ ! -e "$cache/mrustc" ] || { [ -f "$out" ] && [ "$src" -nt "$out" ]; } || return 0
-  mkdir "$tmp/early" || return 0
-  backend_start
-  translator_start
+  [ -d "$tmp/early" ] || mkdir "$tmp/early" || return 0   # (a session's directory is empty)
+  # First of all: the build waits for it, and for the others only where they are not up by the time it ends.
   run_mrustc "$tmp/early" exec &
   early_frontend=$!
+  [ -n "$cache_proc" ] || cache_start   # (here, not in a substitution's subshell)
+  backend_start
+  translator_start
 }
 frontend_stop() {
   [ -n "$early_frontend" ] || return 0
@@ -275,9 +281,9 @@ if [ -n "${NFCXX_CACHE:-}" ]; then
   tool_path as || true
   cache_args=("$cache" "$tmp" "$src" "$mrustc" "$std" "$REPLY" "${extra[@]}")
   link_out=$out
-  [ -n "$cache_proc" ] || cache_start   # (here, not in the substitution's subshell)
   session_leave
   frontend_start
+  [ -n "$cache_proc" ] || cache_start   # (here, not in the substitution's subshell)
   cache_state=$(cache_request lookup "${cache_args[@]}") || cache_state=""
   link_out=""
   case $cache_state in hit|hit_linked) frontend_stop ;; esac

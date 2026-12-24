@@ -601,8 +601,8 @@ changes the order for the monomir back end (the C back end, which builds the sta
 The file's size and a hash of its bytes are kept beside it (`.sum`), and a file that does not match is not read: the
 metadata reader stops the compiler on input it does not expect, which a file cut short or changed would be.
 
-The snapshot compiler names the file (`MRUSTC_INSTANCE_CACHE`) after the image it starts from, with a hash of the
-compiler and of the options, and removes the files of an image it has to prepare again; `NFCXX_MRUSTC_INSTANCES=0`
+The snapshot compiler names the file (`MRUSTC_INSTANCE_CACHE`) after the image it starts from, with hashes of the
+compiler with the options and of the source's path, and removes the files of an image it has to prepare again; `NFCXX_MRUSTC_INSTANCES=0`
 turns the cache off, `MRUSTC_INLINE_ORDER=list` gives mrustc's loop back, and `MRUSTC_INSTANCE_STATS=1` prints what the
 cache did (`mrustc-instances functions=87 pure=73 cached=73 cyclic=0 kept=73`).
 
@@ -880,6 +880,34 @@ restores a program.
 
 `speed.rs -O`, medians of 15 alternating edits with `NFCXX_RELINK=0`: a leaf function 131 ms (158), `main` 172 (196).
 `tests/mrustc/run-relink.sh` builds every fixture as an edit and compares it with the linked program, and checks each refusal.
+
+## Starting up, and the frontend's lookups
+
+An edit's first 60 ms were the driver, the frontend and a worker that was not ready when the frontend ended. A profile of each:
+
+- The driver ran `mktemp`, `mkdir` and `mkfifo` one after another before the frontend, 1.3 ms each. One `mkdir` makes the
+  directories, and the frontend is started before the helpers.
+- The snapshot compiler is a static program, whose start-up code registers `.eh_frame` with the unwinder: that read all of it at
+  the start and sorted it at the first throw (the parser's, at the end of the file). It is linked with the sorted table
+  (`--eh-frame-hdr`) and registers nothing. An empty program: 8.5 ms to 7.2. Its allocator takes no lock while there is one thread.
+- The build's own worker loaded the SSA step before the translator, ran QBE to see whether it has `bsf`, and only then read its
+  request, 60 to 66 ms after its start. It now loads the translator first, QBE answers meanwhile, and the SSA step is loaded in
+  pieces until the request is there; the rest of it only where it is used (not when the compiled helper does the step).
+- The compiled SSA helper ran `uname` for the host's name, which Linux 6.1 and later have in `/proc/sys/kernel`.
+
+In the frontend (`scripts/mrustc-lookups.patch`; the dumps of the 52 programs in `tests/mrustc`, with and without `-O`, are byte
+for byte the same):
+
+- The inliner resolved the impl parameters of every callee, a trait lookup, and used them for the few that it inlines. It
+  resolves them for those.
+- The enumeration after the inlining looked every function up again that the first one had found. It remembers them.
+- A symbol was written to a stream piece by piece. It is written to a string.
+
+The instance cache was one file for all programs with the same options, so two that were built in turn dropped each other's
+instances: `speed.rs` between builds of `bench/hash.rs` took 79 ms, and takes 48 with a file for each source (64 at most for an
+image; a new source starts from the last build's). `speed.rs` alone: 50.7 ms to 46.5 (medians of 40, alternating).
+
+What is left is flat. The compiler's checks of its own MIR (`MIR_Validate`) are 12%, and stay.
 
 ## In CI
 
