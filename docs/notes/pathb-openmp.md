@@ -56,7 +56,7 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   and the combined forms.
 - Clauses: `private`, `firstprivate`, `lastprivate`, `shared`, `default`, `reduction` (`+ - * & | ^ && || min max` and the program's own, on scalars,
   objects, arrays and array sections; also `task` and `inscan`), `copyin`, `copyprivate`, `schedule`, `collapse` (over class iterators and
-  ranges too), `linear`, `ordered`, `nowait`, `num_threads`, `if`, `allocate`, and for tasks `depend` (every kind, array sections, and iterators), `in_reduction`, `final`, `untied`, `mergeable`, `priority`, `grainsize`, `num_tasks`.
+  ranges too), `linear`, `ordered`, `nowait`, `num_threads`, `if`, `allocate`, and for tasks `depend` (every kind, array sections, and iterators), `in_reduction`, `final`, `untied`, `mergeable`, `priority`, `grainsize`, `num_tasks`, `detach`.
 - `target` regions run on the host, through libgomp's fallback: nothing is offloaded, and `map` moves nothing. A scalar that no clause names is
   `firstprivate` in the region.
 - `collapse` also takes loops whose bounds depend on an outer loop's variable (`ir_omp_skewed`): the iterations are counted by running the
@@ -100,15 +100,26 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   while it reads statements: `nfcxx_omp_guard`) and `user={condition}`. With a condition that is not constant the statement is written
   once for each directive that can be chosen, `if (C1) { S } else if (C2) { S } else { S }`, before it is parsed
   (`nfcxx_omp_rewrite_meta`; the statements between `begin metadirective` and `end metadirective` are made one first); so a label or a static variable in it is one per copy.
+- `detach(e)`: libgomp writes the event at the start of the task's data, so `e` is a `firstprivate` item whose field is the first one.
+- `lastprivate(conditional: x)`: `scripts/pathb-omp.rb` sets a flag after each store to the thread's copy (`(omp-track SLOT FLAG)`), and
+  after an iteration the program notes its number. At the end the threads compare theirs under libgomp's lock, with a number in memory
+  that they share. A write through a pointer to `x` or in a function that is called does not count (the standard leaves it undefined).
+  With `scan` the two passes over the loop are merged one after the other.
+- `default(private)` and `default(firstprivate)` on `parallel` and `teams` both give each thread the value from before; for `private` it is
+  no defined value anyway. An object of a class with operations of its own needs a clause that names it.
 - The predefined allocators of `allocate` all give the memory that the variable has anyway, with the alignment asked for. With an
-  allocator of the program's in the clause, a private copy is memory from `GOMP_alloc`, given back with `GOMP_free` at the end of the
+  allocator of the program's in the clause, or none (then it is the default one, which `omp_set_default_allocator` changes), a private copy is memory from `GOMP_alloc`, given back with `GOMP_free` at the end of the
   construct. On a task the copy is made in the task, from the one in its data.
   The directive with one makes a local variable such memory from there on (`ir_omp_allocate_var`). It is freed on each way out of the
   variable's scope, as for the attribute `cleanup`, but not when an exception ends the scope.
 - `error` is a message of the compiler, or of libgomp with `at(execution)`. (The default backend then still builds the program with gcc, see
   below; `--backend=pathb` stops.)
 - `simd` runs the loop as it is written: it does not ask for vector code.
-- An `atomic` on 1, 2, 4 or 8 bytes is a compare-exchange loop (`__atomic_*_N`); a larger scalar uses libgomp's lock.
+- An `atomic` on 1, 2, 4 or 8 bytes is a compare-exchange loop (`__atomic_*_N`); a larger scalar and
+  a bit-field use libgomp's lock. Any other form that changes one object, and those of `compare`, run as they are written on a copy of the
+  object in that loop (`ir_omp_atomic_any`); what does not depend on the object is computed before. `x == e` in a `compare` compares the
+  bytes, so `0.0` is not `-0.0`, as with GCC.
+- EDG's lowering makes `x = x` an expression without the write. `scripts/setup-pathb.sh` takes that out when `x` is `volatile`, and with OpenMP.
 
 ## What is refused
 
@@ -116,8 +127,9 @@ An unsupported directive or clause is `(unsupported openmp "...")` in the IR, so
 (`scripts/pathb-omp.rb` stops at one that is not in a function). With the default backend `nfcxx` then builds the program with the gcc
 backend, where the pragmas have no effect, and the message says so. `nfcc` gives the unit to gcc with `-fopenmp`.
 
-- `detach`, `lastprivate(conditional:)`, `default(private)` and `default(firstprivate)`, `atomic compare`, `linear` on `distribute simd` and
-  `taskloop simd`, `declare target enter(...)`, a reduction by an operator that is named with its scope (`N::operator+`), or of a type
+- `lastprivate(conditional:)` on `distribute` and `taskloop`, and of something that is not a scalar; `default(private)` and
+  `default(firstprivate)` on `parallel master` and `parallel masked`; `linear` on `distribute simd` of a variable that is not the loop's;
+  `declare target enter(...)`, a reduction by an operator that is named with its scope (`N::operator+`), or of a type
   that is not arithmetic without a `declare reduction`, and loops of a `collapse` with something else between them.
 - `interop` (GCC 13's `omp.h` has no types for it).
 - `declare variant` with `append_args`, with a variant of another type, or with a selector that is not understood (unless it cannot match on

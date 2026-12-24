@@ -162,6 +162,12 @@ edit.call("templates.c", [
   [%(#include "layout.h"\n), %(#include "layout.h"\n#{inc}), 1],
   ["             var->is_thread_local !=\n", "             !nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1],
   ["        } else if (var->is_thread_local !=\n", "        } else if (!nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1]])
+# `x = x` stays an assignment when x is volatile (the write is the program's), or with OpenMP (lastprivate(conditional: x))
+edit.call("lower_il.c", [
+  [%(#include "sys_predef.h"\n), %(#include "sys_predef.h"\n#{inc}), 1],
+  ["               is_variable_node(child) &&\n               evaluates_to_variable(child->next, node_variable(child))) {\n",
+   "               is_variable_node(child) &&\n               !nfcxx_openmp_on() && !is_volatile_qualified_type(node_variable(child)->type) &&\n" \
+   "               evaluates_to_variable(child->next, node_variable(child))) {\n", 1]])
 RB
 
 # 2. Macro config. Same lowering options as linux-gcc-release, but the C back end (and its C++ sibling) off.

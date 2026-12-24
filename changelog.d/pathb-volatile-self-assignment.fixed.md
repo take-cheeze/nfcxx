@@ -1,0 +1,1 @@
+- Path B: `x = x` with a `volatile` `x` writes `x` again; the front end's lowering dropped the write.

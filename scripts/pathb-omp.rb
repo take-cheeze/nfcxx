@@ -230,6 +230,7 @@ module PathbOmp
     # f (taken apart) without its constructs, and the functions made of them. The innermost is done first: the code around it
     # then has only its call, and names in it still mean what its own outer list says.
     def outline(f)
+      track!(f)
       made = []
       top = f.name
       tag = 0
@@ -250,6 +251,35 @@ module PathbOmp
       code_of(f).each { |c| PathbOmp.each_form(c) { |y| y.reject! { |z| PathbOmp.head(z) == "omp-directive" } } }
       keep_ids!(f)
       made
+    end
+
+    # (omp-track SLOT FLAG): each store to SLOT sets the int FLAG (lastprivate(conditional: x)). (omp-track-ref SLOT FLAG): to the object
+    # whose address is in SLOT.
+    def track!(f)
+      flags = {}
+      refs = {}
+      code_of(f).each do |c|
+        PathbOmp.each_form(c) do |y|
+          y.reject! { |z| (to = { "omp-track" => flags, "omp-track-ref" => refs }[PathbOmp.head(z)]) && (to[z[1]] = z[2]) }
+        end
+      end
+      return if flags.empty?
+      code_of(f).each do |c|
+        PathbOmp.each_form(c) do |y|
+          next unless y[0] == "let" && y[3].is_a?(Array)
+          from = y[3][0] == "load" ? refs[y[3][2]] : y[3][0] == "bitcast" ? flags[y[3][2]] : nil
+          flags[y[1]] = from if from
+        end
+      end
+      code_of(f).each do |c|
+        PathbOmp.each_form(c) do |y|
+          (y.size - 1).downto(0) do |i|
+            z = y[i]
+            at = { "store" => z[2], "copy" => z[2] }[PathbOmp.head(z)] if z.is_a?(Array)
+            y.insert(i + 1, ["store", "int", flags[at], %w[const int 1]]) if at && flags[at] && z[2] != "&"
+          end
+        end
+      end
     end
 
     def code_of(f) = [f.body, *f.pads.values.map(&:last), *f.nodes.map(&:last)]
@@ -350,6 +380,7 @@ module PathbOmp
       fields = []         # [operand, how, type, size, align]: how is addr, copy or value
       map = {}            # operand => the object in the new function
       range = kind == "taskloop" ? args[5] : nil
+      event = kind == "task" ? args[5] : nil      # detach(EVENT): libgomp writes the event at the start of the data
       used[range] = true if range
       used.each_key do |a|
         v = vars[a]
@@ -392,7 +423,8 @@ module PathbOmp
       entry = []
       objects = []
       data = "\"omp.data.#{@count - 1}\""
-      fields.sort_by! { |fd| fd[1] == :range ? -1000 : -fd[4] }
+      fields << [event, :room, "unsigned_long", 8, 8] if event && fields.none? { |fd| fd[0] == event }
+      fields.sort_by! { |fd| fd[0] == event ? -2000 : fd[1] == :range ? -1000 : -fd[4] }
       fields.each do |a, how, t, size, align, ref|
         off = (off + align - 1) / align * align
         total_align = [total_align, align].max
@@ -404,6 +436,7 @@ module PathbOmp
           entry << ["let", p2, ["ptr", t], ["offset", arg, off.to_s]]
           n.slots << slots[a]
           entry << ["copy", size.to_s, a, p2, align.to_s]
+        elsif how == :room then before.pop
         elsif how == :ref
           from = id
           before << ["let", from, ref, ["load", ref, a]] << ["copy", size.to_s, p1, from, align.to_s]
@@ -491,7 +524,7 @@ module PathbOmp
                ["GOMP_target_ext", %w[const int -1], fn, %w[const unsigned_long 0], ptr, null, null, %w[const unsigned_int 0], args[1], "$#{none}"]
              when "taskloop"
                ["GOMP_taskloop", fn, ptr, copier, *ext, args[1], args[2], args[3], %w[const long 0], args[4], %w[const long 1]]
-             else ["GOMP_task", fn, ptr, copier, *ext, args[1], args[2], args[3], args[4], null]
+             else ["GOMP_task", fn, ptr, copier, *ext, args[1], args[2], args[3], args[4], event || null]
              end
       before << ["eval", ["call", "void", "&\"#{call[0]}\"", *call[1..]]]
       before

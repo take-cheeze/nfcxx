@@ -1352,14 +1352,17 @@ static void nfcxx_omp_clauses(const char *p, nfcxx_omp_text *line)
     b = nfcxx_omp_upto(p, "", 0);
     if (*b != ')') return;
     p = b + 1;
-    if (nfcxx_omp_in(w, "|private|firstprivate|lastprivate|copyin|copyprivate|reduction|in_reduction|task_reduction|")) {
+    if (nfcxx_omp_in(w, "|private|firstprivate|lastprivate|copyin|copyprivate|reduction|in_reduction|task_reduction|detach|")) {
       if (strstr(w, "reduction") != NULL) {
         q = nfcxx_omp_upto(a, ",:", 0);
         if (*q == ',' && *nfcxx_omp_upto(a, ":", 0) == ':') { if (strcmp(nfcxx_omp_trim(a, q), "inscan") == 0) w = nfcxx_omp_cat("inscan", (char *)NULL); a = q + 1; q = nfcxx_omp_upto(a, ":", 0); }     /* reduction(default, +: ...) */
         if (*q != ':') continue;
         op = nfcxx_omp_key("", nfcxx_omp_trim(a, q));
         a = q + 1;
-      } else if (*nfcxx_omp_upto(a, ":", 0) == ':') continue;
+      } else if (*(q = nfcxx_omp_upto(a, ":", 0)) == ':') {
+        if (strcmp(w, "lastprivate") != 0) continue;
+        a = q + 1;                                                      /* lastprivate(conditional: ...) */
+      }
       for (q = a; q < b; q = *q == ',' ? q + 1 : b) {
         const char *e = nfcxx_omp_upto(q, ",", 0);
         char *item = nfcxx_omp_trim(q, e);

@@ -36,7 +36,8 @@ for f in loops.c regions.c atomics.c tasks.c target.c ordered.c taskloop.c cance
          scan.c scan2.cpp taskred.cpp depend2.c depend3.cpp cancel2.cpp cancel3.cpp \
          tile.c tile2.cpp directives.c depend4.c depend5.cpp allocators.c variant.c variant2.cpp meta.c meta2.cpp captured.cpp \
          tile3.cpp taskalloc.cpp scan3.cpp meta3.c variant3.cpp variant4.cpp allocate.c \
-         vla.c waitreturn.cpp refglobal.cpp allmemory.c taskred2.c simdvar.cpp nonrect.c firstlast.cpp vlaref.cpp macros.cpp; do
+         vla.c waitreturn.cpp refglobal.cpp allmemory.c taskred2.c simdvar.cpp nonrect.c firstlast.cpp vlaref.cpp macros.cpp \
+         detach.c lastcond.cpp lastcondsec.c atomiccmp.c atomicany.cpp atomicbool.c defpriv.cpp lineartask.c allocvla.c; do
   for o in 0 2; do limit; one $f "${f%.*}-O$o" ./nfcxx --backend=pathb -O$o -fopenmp & done
 done
 limit; one regions.c nfcc ./nfcc -O2 -fopenmp &
@@ -60,7 +61,7 @@ limit; one captured.cpp captured-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsan
 for o in 0 2; do limit; one plain.c "plain-O$o" ./nfcxx --backend=pathb -O$o -pthread & done
 for o in 0 2; do limit; one vlathreads.c "vlathreads-O$o" ./nfcxx --backend=pathb -O$o -pthread & done
 limit; one vlathreads.c vlathreads-nfcc ./nfcc -O2 -pthread &
-for f in vla.c vlaref.cpp vlathreads.c firstlast.cpp refglobal.cpp; do limit; one $f "${f%.*}-asan" ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address & done
+for f in vla.c vlaref.cpp vlathreads.c firstlast.cpp refglobal.cpp detach.c lastcond.cpp allocvla.c; do limit; one $f "${f%.*}-asan" ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address & done
 wait
 
 n=0

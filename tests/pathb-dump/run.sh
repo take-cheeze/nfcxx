@@ -53,5 +53,10 @@ if PATHB_BASE=$work/base ruby "$repo/scripts/pathb-dump.rb" --ir tmpl.cc > "$wor
    ls -lR "$work/base" | cmp -s - "$work/base.before"; then pass=$((pass + 1)); echo "pass read-only-base"
 else fail=$((fail + 1)); echo "FAIL read-only-base: $(head -3 "$work/ro.err")"; fi
 chmod u+w "$work/base"
+# EDG's lowering drops the write of `x = x`; one of a volatile object is the program's (scripts/setup-pathb.sh)
+printf 'volatile int q; int z;\nvoid f() { q = q; z = z; }\n' > self.cc
+ruby "$repo/scripts/pathb-dump.rb" --ir self.cc > "$work/self.out" 2>&1
+if grep -q '(store.v int @"q" ' "$work/self.out" && ! grep -q '(store int @"z" ' "$work/self.out"; then pass=$((pass + 1)); echo "pass volatile-self-assignment"
+else fail=$((fail + 1)); echo "FAIL volatile-self-assignment"; grep '@"[qz]"' "$work/self.out"; fi
 echo "passed $pass, failed $fail"
 [ "$fail" = 0 ]
