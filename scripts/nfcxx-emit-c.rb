@@ -32,7 +32,9 @@ module NfcxxEmitC
     inc = inc(base: base, root: opts.fetch("root", ""), freestanding: opts.fetch("freestanding", "0"),
               sys_inc: words["sys_inc"], files: words["files"])
     cpfe = File.join(opts.fetch("edg", ""), "cpfe")
-    args = [cpfe, *words["posix_def"], "-D__CHAR_BIT__=8", opts.fetch("std", ""), "--#{opts.fetch("dialect", "")}",
+    std = opts.fetch("std", "")   # PathbOptions.edg_std: -std=gnu++NN is EDG's --c++NN without its strict mode
+    std = std.start_with?("--gnu") ? ["--c#{std.delete_prefix("--gnu")}", "--no_strict_gnu"] : [std]
+    args = [cpfe, *words["posix_def"], "-D__CHAR_BIT__=8", *std, "--#{opts.fetch("dialect", "")}",
             *words["eh_tls"], *words["gnu_opts"], *words["diag_opts"], *inc,
             "--gen_c_file_name=#{opts.fetch("tmp", "")}/out.c", opts.fetch("file", "")]
     t = NfccxxTrace.start(env)

@@ -5,6 +5,7 @@ buffer overflows, use after free, use after scope, use after return, double free
 (LeakSanitizer, on by default in libasan) leaks at exit. The checks are gcc's on the gcc backend and libasan's `__asan_load*`/`__asan_store*` calls, emitted by the SSA emitter, on Path B (the default; section "Path B"). The qbe backend's own
 instrumentation (cproc's) is retired: `--backend=qbe -fsanitize=address` is an error (below). The report names the C++ source line: gcc's from the `#line`
 directives of EDG's generated C, Path B's from the IR's `(loc ...)` lines. `ASAN_OPTIONS` works as usual (`detect_leaks=0`, `abort_on_error=1`, ...).
+`address` may stand in a list with the checks of `docs/notes/ubsan.md` (`-fsanitize=address,undefined`).
 
 ## qbe backend (retired)
 

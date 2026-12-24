@@ -1,0 +1,1 @@
+- OpenMP on Path B: the variable of a `simd` loop has its first value after a loop without iterations; it was left unset.
