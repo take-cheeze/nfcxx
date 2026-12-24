@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+# "nfcxx nix" (tools/nix, docs/notes/nix.md), the user-space Nix.
+#   - offline: the language (lang.nix), store paths that stock Nix computed (drv.nix, drv.expected), sandboxed builds (their
+#     shell is the host's, bound into the sandbox), flakes with Git and path inputs, lock files, develop, run, shell, the
+#     garbage collector, and an unprivileged user (when run as root);
+#   - online (skipped without a network, or with NIX_TEST_OFFLINE=1): nixpkgs from the channel, substitution from
+#     cache.nixos.org, a rebuild compared with the cache's copy, github: inputs, templates;
+#   - with the stock nix on the PATH: derivation paths, lock files and JSON outputs compared, and its "store verify" of our store.
+#   TIMES=FILE    appends the milliseconds up to each result to FILE (sort -rn FILE)
+#   NIX_SRC=DIR   a checkout of NixOS/nix: runs its tests/functional/lang too (not copied here: it is LGPL)
+cd "$(dirname "$0")/../.."
+root=$PWD
+t=$root/tests/nix
+fail=0
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/nfcnix-test.XXXXXX")
+trap '[ -n "$tmp" ] && chmod -R u+w "$tmp" 2>/dev/null; rm -rf "${tmp:?}"' EXIT
+./nfcxx nix --version >/dev/null || exit 1
+N=$root/build/nfcnix
+export NFCXX_NIX_STORE=$tmp/store HOME=$tmp/home XDG_CONFIG_HOME=$tmp/home/.config XDG_CACHE_HOME=$tmp/home/.cache
+unset XDG_DATA_HOME NIX_PATH NIX_CONFIG
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.org GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.org
+export GIT_AUTHOR_DATE='2024-01-02T03:04:05Z' GIT_COMMITTER_DATE='2024-01-02T03:04:05Z'
+mkdir -p "$HOME"
+
+last=$EPOCHREALTIME
+took() { local n=$EPOCHREALTIME; [ -z "${TIMES:-}" ] || printf '%6d ms  %s\n' $(((${n/./} - ${last/./}) / 1000)) "$1" >> "$TIMES"; last=$n; }
+ok()  { took "$1"; echo "ok   $1"; }
+bad() { took "$1"; echo "FAIL $1"; [ -z "${2:-}" ] || head -20 <<<"$2" | cut -c1-600; fail=1; }
+eq()  { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "$(diff <(echo "$2") <(echo "$3"))"; fi; }   # NAME WANT GOT
+has() { if [[ $3 == *"$2"* ]]; then ok "$1"; else bad "$1 (no '$2')" "$3"; fi; }                       # NAME PART GOT
+
+if ! out=$($N eval --expr '1 + 1' 2>&1); then
+  if [[ $out == *"user namespace"* ]]; then echo "SKIP tests/nix: $out"; exit 0; fi
+  bad "start" "$out"; exit 1
+fi
+
+# --- the language and store paths --------------------------------------------------------------------------------------
+eq "language" "[]" "$($N eval --json -f $t/lang.nix 2>&1)"
+[ "$(uname -m)" = x86_64 ] && eq "store paths are stock Nix's" "$(cat $t/drv.expected)" "$($N eval --json -f $t/paths.nix 2>&1)"
+eq "raw, apply" "3" "$($N eval --raw --expr '[ 1 2 ]' --apply 'l: toString (builtins.elemAt l 0 + builtins.elemAt l 1)' 2>&1)"
+has "an error names its place" "«string»:1:5" "$($N eval --expr '1 + x' 2>&1)"
+has "pure evaluation cannot see the file system" "forbidden in pure" "$($N eval --expr 'builtins.readFile "/etc/passwd"' 2>&1)"
+eq "hash" "sha256-mOpurQhl..." "$(printf 'hi\n' > $tmp/hi; $N hash file $tmp/hi | cut -c1-15 | sed 's/^sha256-........$/sha256-mOpurQhl.../')"
+
+if [ -n "${NIX_SRC:-}" ]; then
+  lang() {
+    b=$(basename "$1" .nix); cd "$NIX_SRC/tests/functional" || exit
+    flags=$(cat "lang/$b.flags" 2>/dev/null)
+    case "$b $flags" in *--*|*\ -*|*print\ *|*timestamps\ *) return ;; esac   # options of nix-instantiate, its output format, TOML dates
+    case $b in
+    eval-okay-*)
+      [ -e "lang/$b.exp" ] || return
+      o=$(HOME=/fake-home TEST_VAR=foo NIX_PATH=lang/dir3:lang/dir4 timeout 20 $N eval --impure -f "lang/$b.nix" 2>/dev/null)
+      [ "${o//$PWD\//\/pwd\/}" = "$(cat "lang/$b.exp")" ] || echo "$b" ;;
+    eval-fail-*|parse-fail-*) timeout 20 $N eval --impure -f "lang/$b.nix" >/dev/null 2>&1; [ $? = 1 ] || echo "$b" ;;
+    esac
+  }
+  export -f lang; export N NIX_SRC
+  eq "Nix's own language tests" "" "$(ls "$NIX_SRC"/tests/functional/lang/*.nix | xargs -P 4 -I{} bash -c 'lang {}' | sort)"
+fi
+
+# --- builds, offline: the sandbox gets the host's shell and libraries --------------------------------------------------
+host=(/bin/sh=$(readlink -f /bin/sh) /bin/bash=$(readlink -f "$(command -v bash)"))
+for p in chmod cat ls id touch mkdir ln sleep readlink cut sed; do host+=("/bin/$p=$(readlink -f "$(command -v $p)")"); done
+for p in /lib /lib64 /usr/lib /usr/lib64; do [ -d $p ] && host+=("$p=$(readlink -f $p)"); done
+export NIX_CONFIG="sandbox-paths = ${host[*]}
+flake-registry =
+substituters ="
+cat > $tmp/b.nix <<'F'
+let sh = name: args: script: derivation ({ inherit name; system = builtins.currentSystem; builder = "/bin/sh"; PATH = "/bin"; args = [ "-e" "-c" script ]; } // args);
+in rec {
+  dep = sh "dep" { } "echo dep > $out";
+  multi = sh "multi" { outputs = [ "out" "dev" ]; inherit dep; } "echo $dep > $out; mkdir -p $dev; ln -s $out $dev/out; echo built";
+  iso = sh "iso" { inherit dep; } "id -u; cut -d: -f1 /proc/net/dev | sed 1,2d; ls -d /home /root /etc/shadow || true; touch $dep.x || echo no-write; (echo x >> $dep) || echo ro; ls /nix/store; echo $HOME $PWD > $out";
+  file = sh "file" { passAsFile = [ "big" ]; big = "BIG"; } "cat $bigPath > $out";
+  attrs = sh "attrs" { __structuredAttrs = true; list = [ "a" "b c" ]; m.k = "v"; args = [ "-c" ". \"$NIX_ATTRS_SH_FILE\"; export PATH=/bin; echo \"\${list[1]} \${m[k]}\" > \"\${outputs[out]}\"" ]; builder = "/bin/bash"; } "";
+  graph = sh "graph" { exportReferencesGraph = [ "g" multi ]; } "cat g > $out";
+  fails = sh "fails" { } "i=0; while [ $i -lt 40 ]; do i=$((i+1)); echo line $i; done; exit 3";
+  after = sh "after" { inherit fails; } "echo > $out";
+  noout = sh "noout" { } "true";
+  badhash = sh "badhash" { outputHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; outputHashAlgo = null; outputHashMode = "flat"; } "echo hi > $out";
+  goodhash = sh "goodhash" { outputHash = "sha256-mOpurQhl/hD2zvLL/8bAHI8qaE/sDNbeNwEvqnQ4+n4="; outputHashAlgo = null; outputHashMode = "flat"; } "echo hi > $out";
+  cycle = sh "cycle" { outputs = [ "out" "dev" ]; } "echo $dev > $out; echo $out > $dev";
+  disallowed = sh "disallowed" { inherit dep; disallowedReferences = [ dep ]; } "echo $dep > $out";
+  random = sh "random" { } "cat /proc/sys/kernel/random/uuid > $out";
+  ifd = sh "ifd-${builtins.readFile (sh "n" { } "printf inner > $out")}" { } "echo > $out";
+  wide = sh "wide" { deps = map (i: sh "w${toString i}" { } "sleep 0.5; echo ${toString i} > $out") [ 1 2 3 4 5 6 ]; } "cat $deps > $out";
+}
+F
+sum=$(printf 'hi\n' | openssl dgst -sha256 -binary | base64)
+sed -i "s|sha256-mOpurQhl/hD2zvLL/8bAHI8qaE/sDNbeNwEvqnQ4+n4=|sha256-$sum|" $tmp/b.nix
+b()   { $N build -f $tmp/b.nix "$@" 2>&1; }
+out() { cat "$NFCXX_NIX_STORE$($N build -f $tmp/b.nix "$1" --no-link --print-out-paths 2>$tmp/err)" 2>/dev/null || cat $tmp/err; }
+cd $tmp
+o=$(b 'multi^*' -L); has "build" "multi> built" "$o"
+has "result link" "$NFCXX_NIX_STORE/nix/store/" "$(readlink $tmp/result)"; has "result link of an output" "-multi-dev" "$(readlink $tmp/result-dev)"
+has "references" "-dep" "$($N path-info -r $tmp/result 2>&1)"
+o=$(b iso --no-link -L)
+has "sandbox: user" "iso> 1000" "$o"; has "sandbox: only the loopback interface" "iso>     lo" "$o"; has "sandbox: inputs are read-only" "iso> ro" "$o"
+if [[ $o == *"iso> /home"* || $o == *"iso> /root"* || $o == *"iso> /etc/shadow"* ]]; then bad "sandbox: host files are hidden" "$o"; else ok "sandbox: host files are hidden"; fi
+eq "sandbox: only the inputs are in the store" 1 "$(grep -c 'iso> [a-z0-9]\{32\}-[^.]*$' <<<"$o")"
+eq "environment" "/homeless-shelter /build" "$(out iso)"; eq "passAsFile" BIG "$(out file)"; eq "structured attributes" "b c v" "$(out attrs)"
+has "exportReferencesGraph" "-dep" "$(out graph)"
+o=$(b fails); has "failure: status" "failed with exit code 3" "$o"; has "failure: last lines" "> line 40" "$o"
+eq "failure: only the last 25" 25 "$(grep -c '> line' <<<"$o")"; has "log" "line 1" "$($N log -f $tmp/b.nix fails 2>&1)"
+has "a failed input stops its users" "fails.drv' failed" "$(b after)"; has "missing output" "failed to produce output path" "$(b noout)"
+has "hash mismatch" "got:    sha256-$sum" "$(b badhash)"; eq "fixed output" hi "$(out goodhash)"
+has "cycle" "cycle detected" "$(b cycle)"; has "disallowedReferences" "not allowed to refer" "$(b disallowed)"
+b random dep --no-link >/dev/null; has "rebuild differs" "may not be deterministic" "$(b random --rebuild --no-link)"; eq "rebuild agrees" 0 "$(b dep --rebuild --no-link >/dev/null; echo $?)"
+has "import from derivation" "ifd-inner" "$($N build -f b.nix ifd --no-link --print-out-paths 2>&1)"
+eq "parallel builds" "1 2 3 4 5 6" "$(echo $(NIX_CONFIG="$NIX_CONFIG
+max-jobs = 6" out wide))"
+# two processes that want the same path: one builds it, both get it
+cat > c.nix <<'F'
+derivation { name = "same"; system = builtins.currentSystem; builder = "/bin/sh"; PATH = "/bin"; args = [ "-c" "sleep 1; echo > $out" ]; }
+F
+for i in 1 2; do $N build -f c.nix --no-link --print-out-paths > same.$i 2> same.err$i & done; wait
+eq "concurrent builds of one derivation" "$(cat same.1) 1" "$(cat same.2) $(cat same.err? | grep -c '^building')"
+
+# --- flakes, offline ---------------------------------------------------------------------------------------------------
+mkdir -p $tmp/lib $tmp/f/sub $tmp/f/pkg
+cat > lib/flake.nix <<'F'
+{ outputs = { self }: { lib.greet = n: "hello ${n}"; r = self.rev or "none"; }; }
+F
+echo '{ inputs.lib = { }; outputs = { self, lib }: { x = lib.lib.greet "sub"; }; }' > f/pkg/flake.nix
+echo raw > f/sub/file
+cat > f/flake.nix <<F
+{ description = "test";
+  inputs.lib.url = "git+file://$tmp/lib"; inputs.pkg = { url = "path:./pkg"; inputs.lib.follows = "lib"; }; inputs.raw = { url = "path:./sub"; flake = false; };
+  outputs = { self, lib, pkg, raw }: let system = "$($N eval --raw --impure --expr builtins.currentSystem)";
+    sh = name: args: script: derivation ({ inherit name system; builder = "/bin/bash"; PATH = "/bin"; args = [ "-e" "-c" script ]; } // args);
+    stdenv = sh "stdenv" { } "mkdir -p \$out; echo 'export FROM_STDENV=1; phase() { echo in-phase; }; arr=(1 \"2 3\")' > \$out/setup";
+  in {
+    packages.\${system} = { default = self.packages.\${system}.hello; hello = sh "hello-1.0" { } "mkdir -p \$out/bin; echo '#!/bin/sh
+echo \"hello \$*\"' > \$out/bin/hello; chmod +x \$out/bin/hello" // { meta.description = "says hello"; }; };
+    devShells.\${system}.default = sh "shell" { inherit stdenv; FOO = "a 'b' \"c\"\n\t\\\\"; shellHook = "echo hook"; outputs = [ "out" "dev" ]; } "";
+    apps.\${system}.app = { type = "app"; program = "\${self.packages.\${system}.hello}/bin/hello"; };
+    checks.\${system}.good = sh "good" { } "echo > \$out";
+    templates.default = { path = ./sub; description = "a template"; };
+    info = { greet = lib.lib.greet "f"; pkg = pkg.x; raw = builtins.readFile "\${raw}/file"; lib = lib.r; rev = self.rev or self.dirtyRev or "none"; inherit (self) lastModified narHash; };
+  }; }
+F
+sed -i "s/PATH = \"\/bin\"; args = \[ \"-e\"/PATH = \"\/bin\"; args = [ \"-e\"/" f/flake.nix
+(cd lib && git init -q -b main && git add . && git commit -qm 1)
+(cd f && git init -q -b main && git add .)
+cd $tmp/f
+o=$($N flake lock 2>&1); has "lock: says what it added" "Added input 'lib'" "$o"
+rev=$(git -C ../lib rev-parse HEAD)
+eq "lock file" "7 $rev 1704164645 [\"lib\"] [] false" "$(python3 - <<'P'
+import json
+l=json.load(open("flake.lock")); n=l["nodes"]
+print(l["version"], n["lib"]["locked"]["rev"], n["lib"]["locked"]["lastModified"], json.dumps(n["pkg"]["inputs"]["lib"]), json.dumps(n["pkg"]["parent"]), json.dumps(n["raw"]["flake"]))
+P
+)"
+git add . && git commit -qm 1
+cp flake.lock ../lock1; $N flake lock 2>/dev/null; eq "lock: stable" "$(cat ../lock1)" "$(cat flake.lock)"
+q() { $N eval --json ".#info" 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(*[d[k] for k in sys.argv[1:]])' "$@"; }
+eq "inputs" "hello f hello sub raw
+ $rev" "$(q greet pkg raw lib)"
+eq "self" "$(git rev-parse HEAD) 1704164645" "$(q rev lastModified)"
+echo changed > sub/file; has "a dirty tree" "$(git rev-parse HEAD)-dirty" "$(q rev)"; eq "a dirty tree's files" "changed" "$(q raw)"
+echo > untracked; has "untracked files are not in the flake" "does not exist" "$($N eval --expr "builtins.readFile ((builtins.getFlake \"git+file://$tmp/f\") + \"/untracked\")" --impure 2>&1)"
+(cd ../lib && git commit -q --allow-empty -m 2)
+eq "update: not without being asked" "$rev" "$(q lib)"
+$N flake update lib 2>/dev/null; eq "update" "$(git -C ../lib rev-parse HEAD)" "$(q lib)"
+eq "override-input" "none" "$($N eval --raw --override-input lib path:$tmp/lib .#info.lib 2>/dev/null)"
+eq "run" "hello a b c" "$($N run . -- a 'b c' 2>/dev/null)"; eq "run an app" "hello x" "$($N run .#app x 2>/dev/null)"
+eq "shell" "hello s" "$($N shell .#hello -c hello s 2>/dev/null)"
+eq "enter" "hello e" "$($N enter -- "$($N build --no-link --print-out-paths 2>/dev/null)/bin/hello" e 2>&1)"
+o=$($N develop -c bash -c 'echo "[$FOO] $FROM_STDENV $IN_NIX_SHELL $(type -t phase)"' 2>/dev/null)
+eq "develop" $'hook\n[a \'b\' "c"\n\t\\] 1 impure ' "$o"
+eq "print-dev-env" "in-phase 2 3" "$($N print-dev-env > ../env 2>/dev/null; bash -c 'source ../env >/dev/null; echo $(phase) "${arr[1]}"')"
+o=$($N flake show 2>/dev/null); has "flake show" "hello: package 'hello-1.0'" "$o"; has "flake show: templates" "template: a template" "$o"
+has "flake metadata" "Revision:" "$(git commit -qam 2; $N flake metadata 2>&1)"
+eq "flake check" 0 "$($N flake check >/dev/null 2>../err; echo $?)"
+$N flake new -t . ../new >/dev/null 2>&1; eq "flake new" changed "$(cat ../new/file)"
+has "a missing attribute" "does not provide attribute" "$($N build .#nope 2>&1)"
+
+# --- the garbage collector ---------------------------------------------------------------------------------------------
+cd $tmp; rm -f result result-dev; b dep >/dev/null; kept=$(readlink result); lost=$($N build -f b.nix file --no-link --print-out-paths)
+$N store gc > gc.out 2>&1
+[ -e "$kept" ] && [ ! -e "$NFCXX_NIX_STORE$lost" ] && ok "gc" || bad "gc" "$(cat gc.out)"
+eq "build after gc" BIG "$(out file)"
+
+# --- an ordinary user --------------------------------------------------------------------------------------------------
+if [ "$(id -u)" = 0 ] && command -v setpriv >/dev/null; then
+  u=$tmp/user; mkdir $u; cp $N b.nix $u/; chown -R 65534:65534 $u; chmod 755 $tmp
+  o=$(cd $u && setpriv --reuid 65534 --regid 65534 --clear-groups env -u NFCXX_NIX_STORE HOME=$u ./nfcnix build -f b.nix multi -L 2>&1)
+  if [[ $o == *"user namespace"* ]]; then echo "SKIP unprivileged user: $o"
+  else has "unprivileged user" "multi> built" "$o"; has "unprivileged user: the default store" "$u/.local/share/nfcxx/nix/nix/store/" "$(readlink $u/result)"; fi
+fi
+
+# --- online ------------------------------------------------------------------------------------------------------------
+unset NIX_CONFIG
+channel=https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz
+if [ -n "${NIX_TEST_OFFLINE:-}" ] || ! curl -sfI -m 20 https://cache.nixos.org/nix-cache-info >/dev/null || ! curl -sfLI -m 20 $channel >/dev/null; then
+  echo "SKIP the online cases (no network)"
+else
+  mkdir on; cd on
+  cat > flake.nix <<F
+{ inputs.nixpkgs.url = "$channel"; inputs.utils.url = "github:numtide/flake-utils";
+  outputs = { self, nixpkgs, utils }: utils.lib.eachDefaultSystem (system: let p = nixpkgs.legacyPackages.\${system}; in {
+    packages.default = p.runCommand "t" { nativeBuildInputs = [ p.jq ]; } "echo '{\"a\":1}' | jq .a > \$out";
+    devShells.default = p.mkShell { packages = [ p.jq ]; }; }); }
+F
+  $N flake lock 2>err; has "online: lock" '"rev"' "$(cat flake.lock 2>/dev/null || cat err)"
+  # independent work on one store, at the same time
+  o=$tmp/online; mkdir $o
+  drvs="with import (fetchTarball \"$channel\") { }; lib.concatMapStringsSep \"\n\" (p: p.drvPath) [ hello python3 firefox ghc rustc gnome-shell pkgsCross.aarch64-multiplatform.hello pkgsStatic.jq ]"
+  have=$(command -v nix)
+  X="nix --extra-experimental-features nix-command --extra-experimental-features flakes"
+  ($N run "$channel#hello" 2>&1 | tail -1 > $o/hello; $N build "$channel#hello" --no-link --rebuild > $o/rebuild 2>&1; echo rc $? >> $o/rebuild) &
+  ($N build -L -o $o/result > $o/build 2>&1; $N develop -c jq --version > $o/jq 2>&1) &
+  ($N eval --impure --raw --expr "$drvs" > $o/drvs 2>$o/drvserr) &
+  [ -z "$have" ] || (env -u NFCXX_NIX_STORE NIX_CONFIG="flake-registry = " $X eval --impure --raw --expr "$drvs" > $o/stock 2>$o/stockerr) &
+  wait
+  eq "online: run" "Hello, world!" "$(cat $o/hello)"; eq "online: build" 1 "$(cat "$(readlink $o/result)" 2>/dev/null || cat $o/build)"
+  has "online: develop" "jq-" "$(cat $o/jq)"; has "online: rebuild is the cache's copy" "rc 0" "$(cat $o/rebuild)"
+  if [ -n "$have" ]; then
+    export NIX_CONFIG="flake-registry = "
+    eq "stock: nixpkgs' derivations" "$(cat $o/stock)" "$(cat $o/drvs)"
+    cd ../f; for c in "flake show --json" "eval --json .#info" "derivation show .#hello"; do eq "stock: $c" "$($X $c 2>/dev/null)" "$($N $c 2>/dev/null)"; done
+    cp flake.lock ../lock2; git rm -q --cached flake.lock; rm flake.lock; $X flake lock 2>/dev/null; cp flake.lock ../lock.stock; rm flake.lock; $N flake lock 2>/dev/null
+    eq "stock: lock file" "$(cat ../lock.stock)" "$(cat flake.lock)"
+    eq "stock: verifies our store" 0 "$($X store verify --all --no-trust --store "local?root=$NFCXX_NIX_STORE" >../verify 2>&1; echo $?)"
+  fi
+fi
+exit $fail

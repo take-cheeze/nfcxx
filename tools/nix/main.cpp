@@ -26,7 +26,7 @@ const char *usage = R"(usage: nfcxx nix [OPTIONS] COMMAND ...
   fmt [ARGS...]                     run the flake's formatter
   print-dev-env [REF#ATTR]          what develop would source (--json)
   flake show|metadata|lock|update|check|init|new|archive|prefetch
-  derivation show, path-info, log, hash file|path|convert, store gc|add|prefetch-file, registry list
+  derivation show, path-info, log, hash file|path|convert, store gc|add|prefetch-file
   enter [-- CMD...]                 a shell or command that sees the private store at /nix/store
 
 The store is in $NFCXX_NIX_STORE, or --store DIR, or ~/.local/share/nfcxx/nix. No daemon and no root are needed.
@@ -468,19 +468,24 @@ int flakeMetadata() {
   if (!f.flake.description.empty()) printf("Description:   %s\n", f.flake.description.c_str());
   printf("Path:          %s\n", f.flake.src.path.c_str());
   if (l.get("rev")) printf("Revision:      %s\n", l.str("rev").c_str());
-  if (auto *m = l.get("lastModified")) {
-    time_t t = m->i;
+  if (l.get("revCount")) printf("Revisions:     %s\n", l.get("revCount")->dump().c_str());
+  auto date = [](const Json &x) {
+    time_t t = x.i;
     char b[32];
     strftime(b, sizeof b, "%Y-%m-%d %H:%M:%S", localtime(&t));
-    printf("Last modified: %s\n", b);
-  }
+    return Str(b);
+  };
+  if (auto *m = l.get("lastModified")) printf("Last modified: %s\n", date(*m).c_str());
   if (!f.lock.root->inputs.empty()) puts("Inputs:");
   std::function<void(const LockNode &, const Str &)> show = [&](const LockNode &n, const Str &pre) {
     size_t k = 0;
     for (auto &[id, e] : n.inputs) {
       bool last = ++k == n.inputs.size();
       Str line = pre + (last ? "└───" : "├───") + id;
-      if (e.node) printf("%s: %s\n", line.c_str(), showRef(e.node->locked).c_str());
+      if (e.node) {
+        auto *m = e.node->locked.get("lastModified");
+        printf("%s: %s%s\n", line.c_str(), showRef(e.node->locked).c_str(), m ? (" (" + date(*m) + ")").c_str() : "");
+      }
       else printf("%s follows input '%s'\n", line.c_str(), joinStr("/", e.follows).c_str());
       if (e.node) show(*e.node, pre + (last ? "    " : "│   "));
     }
@@ -529,7 +534,7 @@ int flakeShow() {
       Str name = forceStrNoCtx(*member(v, "name"), 0), desc;
       if (Value *m = member(v, "meta"))
         if (Value *x = member(*m, "description"); x && x->tag() == tString) desc = Str(x->sv());
-      return leaf("derivation", (startsWith(kind, "devShell") ? "development environment '" : kind == "checks" ? "derivation '" : "package '") + name + "'" + (desc.empty() ? "" : " - '" + desc.substr(0, 80) + "'"), name, desc);
+      return leaf("derivation", (startsWith(kind, "devShell") ? "development environment '" : kind == "checks" ? "derivation '" : "package '") + name + "'" + (desc.empty() || !isatty(1) ? "" : " - '" + desc.substr(0, 80) + "'"), name, desc);
     };
     if (!d) return recurse();
     if (d == 1 && !perSystem.count(kind) && kind != "templates" && kind != "nixosConfigurations" && kind != "nixosModules" && kind != "overlays") {
@@ -749,9 +754,11 @@ int cmdFlake() {
   if (s == "new") return flakeInit(true);
   if (s == "archive") return flakeArchive();
   if (s == "prefetch") {
-    Fetched f = fetchInput(parseRef(refArg(), absPath("."), true));
+    Input in = parseRef(refArg(), absPath("."), true);
+    Fetched f = fetchInput(resolveRef(in));
     Json j = Json::object();
-    j["storePath"] = f.path, j["hash"] = store.query(f.path)->hash.sri(), j["locked"] = f.locked;
+    j["storePath"] = f.path, j["hash"] = store.query(f.path)->hash.sri(), j["locked"] = f.locked, j["original"] = in;
+    j["locked"].o.erase("narHash");
     if (A.json) puts(j.dump().c_str());
     else logMsg("Downloaded '" + showRef(f.locked) + "' to '" + f.path + "' (hash '" + j.str("hash") + "').");
     return 0;
@@ -760,22 +767,31 @@ int cmdFlake() {
 }
 
 // --- the store ---
-Json drvJson(const Derivation &d) {
+Json drvJson(const Derivation &d) {   // version 4 of Nix's format: store paths without the directory
   Json j = Json::object();
-  j["name"] = d.name, j["system"] = d.system, j["builder"] = d.builder;
-  j["args"] = Json::array(), j["inputSrcs"] = Json::array(), j["inputDrvs"] = Json::object(), j["env"] = Json::object(), j["outputs"] = Json::object();
+  j["name"] = d.name, j["system"] = d.system, j["builder"] = d.builder, j["version"] = Json(4);
+  j["args"] = Json::array(), j["env"] = Json::object(), j["outputs"] = Json::object(), j["inputs"] = Json::object();
+  Json srcs = Json::array(), drvs = Json::object();
   for (auto &a : d.args) j["args"].push(Json(a));
-  for (auto &a : d.inputSrcs) j["inputSrcs"].push(Json(a));
+  for (auto &a : d.inputSrcs) srcs.push(Json(baseName(a)));
   for (auto &[k, v] : d.inputDrvs) {
-    Json o = Json::array();
-    for (auto &x : v) o.push(Json(x));
-    j["inputDrvs"][k] = o;
+    Json o = Json::array(), x = Json::object();
+    for (auto &n : v) o.push(Json(n));
+    x["dynamicOutputs"] = Json::object(), x["outputs"] = o;
+    drvs[baseName(k)] = x;
   }
-  for (auto &[k, v] : d.env) j["env"][k] = v;
+  j["inputs"]["srcs"] = srcs, j["inputs"]["drvs"] = drvs;
+  for (auto &[k, v] : d.env)
+    if (k == "__json") j["structuredAttrs"] = Json::parse(v);
+    else j["env"][k] = v;
   for (auto &[k, o] : d.outputs) {
-    j["outputs"][k] = Json::object();
-    j["outputs"][k]["path"] = o.path;
-    if (!o.hash.empty()) j["outputs"][k]["hash"] = o.hash, j["outputs"][k]["hashAlgo"] = o.hashAlgo;
+    Json x = Json::object();
+    if (o.hash.empty()) x["path"] = baseName(o.path);
+    else {
+      bool rec = startsWith(o.hashAlgo, "r:");
+      x["method"] = Str(rec ? "nar" : "flat"), x["hash"] = parseHash(o.hash, o.hashAlgo.substr(rec ? 2 : 0)).sri();
+    }
+    j["outputs"][k] = x;
   }
   return j;
 }
@@ -788,9 +804,11 @@ int cmdDerivation() {
     StrSet d{!i.storePath.empty() ? (endsWith(i.storePath, ".drv") ? i.storePath : store.query(i.storePath)->deriver) : drvPathOf(*i.v)};
     if (A.recursive) d = store.closure(d);
     for (auto &p : d)
-      if (endsWith(p, ".drv")) j[p] = drvJson(store.readDrv(p));
+      if (endsWith(p, ".drv")) j[baseName(p)] = drvJson(store.readDrv(p));
   }
-  puts(j.dump(2).c_str());
+  Json r = Json::object();
+  r["derivations"] = j, r["version"] = Json(4);
+  puts(r.dump(isatty(1) ? 2 : -1).c_str());
   return 0;
 }
 int cmdPathInfo() {
@@ -808,6 +826,10 @@ int cmdPathInfo() {
   Json j = Json::object();
   for (auto &p : ps) {
     auto i = store.query(p);
+    if (!i && A.json) {
+      j[p] = Json();
+      continue;
+    }
     if (!i) throw Error("path '" + p + "' is not valid");
     uint64_t c = 0;
     if (A.closureSize)
@@ -818,6 +840,7 @@ int cmdPathInfo() {
       for (auto &r : i->refs) x["references"].push(Json(r));
       for (auto &r : i->sigs) x["signatures"].push(Json(r));
       x["deriver"] = i->deriver.empty() ? Json() : Json(i->deriver), x["ca"] = i->ca.empty() ? Json() : Json(i->ca);
+      x["registrationTime"] = Json(i->time), x["storeDir"] = storeDir, x["version"] = Json(1);
       if (A.closureSize) x["closureSize"] = Json(c);
       j[p] = x;
     } else printf("%s%s%s\n", p.c_str(), A.size ? ("\t" + std::to_string(i->narSize)).c_str() : "", A.closureSize ? ("\t" + std::to_string(c)).c_str() : "");
@@ -939,11 +962,6 @@ int cmdStore(int lockFd) {
   }
   throw Error("supported 'nix store' subcommands: gc, add, add-file, prefetch-file");
 }
-int cmdRegistry() {
-  if (A.pos.empty() || A.pos[0] != "list") throw Error("only 'nix registry list' is supported");
-  throw Error("'nix registry list' is not implemented; the registries read are ~/.config/nix/registry.json, /etc/nix/registry.json and " + conf.flakeRegistry);
-}
-
 // --- the command line ---
 Str command;
 void parseArgs(Strs in) {
@@ -1027,11 +1045,14 @@ void parseArgs(Strs in) {
     else if (a == "--no-link") A.noLink = true;
     else if (a == "--print-out-paths") A.printPaths = true;
     else if (a == "--dry-run") A.dryRun = true;
+    else if (a == "--rebuild") A.rebuild = true;
     else if (a == "--ignore-environment" || a == "--ignore-env" || a == "-i") A.ignoreEnv = true;
     else if (a == "--keep" || a == "-k") A.keep.push_back(val(a));
     else if (a == "--unset" || a == "-u") A.unset.push_back(val(a));
     else if (a == "--derivation") A.derivation = true;
-    else if (a == "--all-systems") A.allSystems = true;
+    else if (a == "--json-format") {
+      if (val(a) != "1") throw Error("only '--json-format 1' is supported");
+    } else if (a == "--all-systems") A.allSystems = true;
     else if (a == "--legacy") A.legacy = true;
     else if (a == "--recursive" || a == "-r") A.recursive = true;
     else if (a == "--closure-size" || a == "-S") A.closureSize = true;
@@ -1061,10 +1082,12 @@ int dispatch() {
   makeBuiltins();
   static const std::map<Str, int (*)()> cmds{{"build", cmdBuild}, {"develop", cmdDevelop}, {"run", cmdRun}, {"shell", cmdShell}, {"env", cmdShell}, {"eval", cmdEval}, {"fmt", cmdFmt},
                                              {"formatter", cmdFmt}, {"print-dev-env", cmdPrintDevEnv}, {"flake", cmdFlake}, {"derivation", cmdDerivation}, {"path-info", cmdPathInfo},
-                                             {"log", cmdLog}, {"hash", cmdHash}, {"registry", cmdRegistry}, {"enter", cmdEnter}};
+                                             {"log", cmdLog}, {"hash", cmdHash}, {"enter", cmdEnter}};
   if (command == "store") return cmdStore(lock);
   auto it = cmds.find(command);
-  if (it == cmds.end()) throw Error("'" + command + "' is not a supported command. See 'nfcxx nix --help'");
+  static const StrSet known{"profile", "registry", "upgrade-nix", "daemon", "repl", "search", "copy", "why-depends", "bundle", "key", "nar", "realisation", "edit", "config", "doctor", "channel"};
+  if (known.count(command)) throw Error("'nix " + command + "' is not implemented in nfcxx nix (docs/notes/nix.md)");
+  if (it == cmds.end()) throw Error("'" + command + "' is not a recognised command. See 'nfcxx nix --help'");
   return it->second();
 }
 int guarded(int (*f)()) {

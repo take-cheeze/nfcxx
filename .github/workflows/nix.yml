@@ -1,0 +1,32 @@
+name: nix
+
+# "nfcxx nix", the user-space Nix (tools/nix, docs/notes/nix.md): tests/nix/run.sh, with Nix's own language tests. It needs neither EDG
+# nor QBE. The runner has no stock nix, so the comparisons with it are left out; the recorded store paths are compared.
+on:
+  pull_request:
+    paths:
+      - "tools/nix/**"
+      - "tests/nix/**"
+      - "scripts/nfcxx-nix.rb"
+      - "nfcxx"
+      - ".github/workflows/nix.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build libssl-dev libsqlite3-dev liblzma-dev
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: git clone -q --depth 1 --branch 2.34.6 https://github.com/NixOS/nix "$RUNNER_TEMP/nix"
+      - run: NIX_SRC=$RUNNER_TEMP/nix tests/nix/run.sh

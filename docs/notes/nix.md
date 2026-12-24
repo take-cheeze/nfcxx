@@ -1,0 +1,58 @@
+# `nfcxx nix`: a user-space Nix
+
+`nfcxx nix ...` does what the `nix` command does with flakes, without root, without a daemon and without `/nix` on the host. The
+tool is `build/nfcnix` (C++20, `tools/nix`), built by the first run (`scripts/nfcxx-nix.rb`). It needs ninja, a C++20 compiler and the
+development files of libcrypto, SQLite and liblzma to build; `curl`, `git`, `tar` (and `unzip` for zip files) to run. Linux only.
+
+```
+nfcxx nix run nixpkgs#hello
+nfcxx nix develop            # the devShell of the flake here; -c CMD runs a command in it
+nfcxx nix build .#pkg        # ./result
+nfcxx nix flake lock         # also: show metadata update check init new archive prefetch
+nfcxx nix enter -- ./result/bin/prog
+```
+
+A link named `nix` to `build/nfcnix` works as the command itself.
+
+## How it works
+
+- **The store** is a directory of the user: `$NFCXX_NIX_STORE`, `--store DIR` or `~/.local/share/nfcxx/nix`, with `nix/store` and
+  `nix/var` inside. The process enters a user and mount namespace, builds a root of bind mounts of the host's directories and binds
+  that directory at `/nix`. Store paths, and so derivation hashes and everything in the binary cache, are those of a normal
+  `/nix/store`. The layout and the database are Nix's: stock Nix opens it with `--store local?root=DIR`.
+- **Host programs** (curl, git, tar) are run by a second process that stays outside the namespace (`host.cpp`): they see the
+  host as it is, with the user's proxy, certificates and Git configuration.
+- **A host that has a `/nix/store`** keeps it: programs started by `run`, `shell`, `develop` and `enter` see both.
+- **Evaluator** (`parser.cpp`, `eval.cpp`, `builtins.cpp`): lazy, 16-byte values, variables resolved when parsed, memory never
+  freed (one process, one evaluation).
+- **Flakes** (`fetch.cpp`, `flake.cpp`): `github:`, `gitlab:`, `sourcehut:`, `git+...`, `path:`, `tarball+`, `file+`, `http(s)` and
+  registry names; `follows`, relative path inputs, overrides, lock file version 7. A GitHub branch is resolved by the commit id
+  in its archive, not by the API: no rate limit, no token.
+- **Building** (`build.cpp`): narinfos are asked for in one parallel curl per level of the graph; signatures are checked against
+  `trusted-public-keys`. A build runs in namespaces of its own (user, mount, PID, IPC, UTS, network) as uid 1000 with its input
+  closure read-only and nothing else of the host; a fixed-output derivation keeps the network. Every build is sandboxed:
+  `sandbox = false` is ignored and `__noChroot` refused.
+- **develop** (`develop.cpp`) builds a copy of the derivation whose script sources stdenv's setup and writes the variables and
+  functions as JSON, as Nix does.
+- `nix.conf` (`/etc/nix`, `~/.config/nix`), `NIX_CONFIG` and `--option` are read; settings that do not apply are ignored.
+
+## Checked against stock Nix 2.34.6
+
+`tests/nix/run.sh` compares with recorded store paths, and with the `nix` on the PATH when there is one: derivation paths of nixpkgs
+packages, byte-equal lock files, `flake show --json`, `derivation show`, and `nix store verify` of the store it wrote.
+`NIX_SRC=<checkout of NixOS/nix>` runs Nix's language tests. GNU hello rebuilt here equals Hydra's copy bit for bit.
+
+## Limitations
+
+- **Nothing in the store runs outside the namespace.** Its programs name `/nix/store/...` for their loader and libraries, which the
+  host does not have: `./result/bin/x` fails from a normal shell; `nfcxx nix run`, `shell`, `develop` and `enter` run it. For the
+  same reason `nix profile install` is not there. `result` links point to the real directory.
+- **User namespaces must be allowed.** Ubuntu 23.10 and later restrict them
+  (`kernel.apparmor_restrict_unprivileged_userns`), as do some containers' seccomp profiles; root with `CAP_SYS_ADMIN` needs
+  none. Inside, `sudo` and other setuid programs do not work, and files of other users appear as nobody's.
+- **Not implemented** (each is an error): `repl`, `profile`, `registry`, `search`, `copy`, `why-depends`, `bundle`, the daemon and its
+  protocol, remote builders, the old commands (`nix-build`, `nix-shell`, `nix-env`, `nix-store`); content-addressed and impure derivations, dynamic
+  derivations, `builtins.fetchMercurial`, `fetchClosure`; dates in TOML; caches other than http(s) and file (`s3://`, `ssh://`); access
+  tokens for private `github:` repositories (use `git+ssh://` or `git+https://`, which use Git's credentials).
+- macOS (no namespaces). aarch64 Linux is meant to work and has not been run.
+- Error messages say the same things in fewer words; `flake metadata` prints no fingerprint.

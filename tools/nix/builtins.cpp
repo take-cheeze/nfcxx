@@ -281,6 +281,7 @@ static void addPathTo(const Str &path, const Str &name, Value *filter, bool rec,
 
 static const char *fileType(mode_t m) { return S_ISREG(m) ? "regular" : S_ISDIR(m) ? "directory" : S_ISLNK(m) ? "symlink" : "unknown"; }
 
+Str searchPathUrl(const Str &url);
 static void findFile(Value **a, Pos p, Value &o) {
   forceList(*a[0], p);
   Str n = Str(forceStr(*a[1], p));
@@ -296,6 +297,7 @@ static void findFile(Value **a, Pos p, Value &o) {
     else if (n == pre) suffix = "";
     else if (startsWith(n, pre + "/")) suffix = n.substr(pre.size());
     else continue;
+    if (path.find(':') != Str::npos) path = searchPathUrl(path);
     Str r = canonPath(path + suffix);
     if (exists(r)) return o.mkPath(r);
   }
@@ -404,16 +406,22 @@ void makeBuiltins() {
     b.add("currentSystem").mkStr(conf.system);
   }
   {
-    Strs l = conf.pure ? Strs() : splitStr(getEnv("NIX_PATH"), ':');
+    Strs l;
+    static const StrSet schemes{"http", "https", "file", "channel", "flake"};
+    for (auto &x : conf.pure ? Strs() : splitStr(getEnv("NIX_PATH"), ':')) {   // "nixpkgs=flake:nixpkgs:/dir": some colons do not separate
+      if (!l.empty() && schemes.count(l.back().substr(l.back().find('=') + 1))) l.back() += ":" + x;
+      else l.push_back(x);
+    }
     std::vector<Value *> v;
     for (auto &e : l) {
       if (e.empty()) continue;
       size_t q = e.find('=');
       Str pre = q == Str::npos ? "" : e.substr(0, q), path = q == Str::npos ? e : e.substr(q + 1);
-      if (path.find(':') != Str::npos || !exists(absPath(path))) continue;
+      bool url = path.find(':') != Str::npos;   // fetched when it is looked at
+      if (!url && !exists(absPath(path))) continue;
       AttrsBuilder x;
       x.add("prefix").mkStr(pre);
-      x.add("path").mkStr(absPath(path));
+      x.add("path").mkStr(url ? path : absPath(path));
       x.into(*v.emplace_back(newValue()));
     }
     Value **r = allocList(v.size());
@@ -1084,6 +1092,7 @@ void makeBuiltins() {
     Str f = canonPath(coercePath(*a[0], c, p));
     checkAccess(f);
     auto *v = virtualFile(f);
+    if (!v && !exists(f)) throw EvalError("path '" + f + "' does not exist", p);
     Str s = v ? *v : readFile(f);
     if (s.find('\0') != Str::npos) throw EvalError("the contents of the file '" + f + "' cannot be represented as a Nix string", p);
     if (inStore(f)) {

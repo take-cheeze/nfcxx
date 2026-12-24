@@ -282,9 +282,10 @@ void download(const NarInfo &n) {
 }
 
 // --- the sandbox ---
-// The static busybox that Nix's own releases use as the sandbox's /bin/sh.
+// The sandbox's /bin/sh: a static busybox (x86-64: the one of Nix's own releases; aarch64: nixpkgs' busybox-sandbox-shell).
 Str sandboxShell() {
   if (conf.system == "x86_64-linux" || conf.system == "i686-linux") return "/nix/store/l34zf9300cgydgsimmnxvjl9ivjn2yjc-busybox-1.36.1";
+  if (conf.system == "aarch64-linux") return "/nix/store/h066cf54yyb9h1zsps6wlqiabr5j065w-busybox-1.37.0";
   return "";
 }
 
@@ -635,7 +636,7 @@ void fetchurlBuiltin(const Derivation &d, const Str &out, const std::function<vo
   }
 }
 
-void buildDrv(const Str &drvPath) {
+void buildDrv(const Str &drvPath, bool check) {
   const Derivation &d = store.readDrv(drvPath);
   std::vector<std::unique_ptr<FileLock>> locks;
   {
@@ -645,7 +646,8 @@ void buildDrv(const Str &drvPath) {
   }
   bool all = true;
   for (auto &[k, o] : d.outputs) all &= store.valid(o.path);
-  if (all) return;
+  if (all && !check) return;
+  if (check && !all) throw Error("some outputs of '" + drvPath + "' are not valid, so checking is not possible");
   DrvAttrs at(d);
   bool isBuiltin = startsWith(d.builder, "builtin:");
   if (!isBuiltin) {
@@ -656,7 +658,7 @@ void buildDrv(const Str &drvPath) {
         if (!conf.systemFeatures.count(f)) throw Error("the system feature '" + f + "' is required to build '" + drvPath + "', but it is not in 'system-features'");
     if (at.flag("__noChroot")) throw Error("derivation '" + drvPath + "' has '__noChroot' set, which nfcxx nix does not support: every build is sandboxed");
   }
-  logMsg("building '" + drvPath + "'...");
+  logMsg((check ? "checking outputs of '" : "building '") + drvPath + "'...");
 
   StrSet inputs = d.inputSrcs;
   for (auto &[k, outs] : d.inputDrvs)
@@ -851,13 +853,56 @@ void buildDrv(const Str &drvPath) {
     }
     made[k] = i;
   }
+  if (check) {
+    for (auto &[k, i] : made)
+      if (!(store.query(i.path)->hash == i.hash)) {
+        tmp.keep = conf.keepFailed;
+        throw Error("derivation '" + drvPath + "' may not be deterministic: output '" + i.path + "' differs" + (tmp.keep ? " from '" + hostPath(root + i.path) + "'" : ""));
+      }
+    return;
+  }
   std::vector<PathInfo> reg;
   for (auto &[k, i] : made) checkRefs(at, d, k, i, made);
+  {   // outputs that refer to each other in a circle could never be deleted or copied one by one
+    std::map<Str, StrSet> left;
+    for (auto &[k, i] : made)
+      for (auto &[k2, i2] : made)
+        if (k != k2 && i.refs.count(i2.path)) left[k].insert(k2);
+    for (bool more = true; more;) {
+      more = false;
+      for (auto it = left.begin(); it != left.end(); it++) {
+        std::erase_if(it->second, [&](const Str &x) { return !left.count(x); });
+        if (it->second.empty()) {
+          left.erase(it), more = true;
+          break;
+        }
+      }
+    }
+    if (!left.empty()) {
+      auto &[k, to] = *left.begin();
+      throw Error("cycle detected in build of '" + drvPath + "' in the references of output '" + k + "' from output '" + *to.begin() + "'");
+    }
+  }
   for (auto &[k, i] : made)
     if (!store.valid(i.path)) installPath(root + i.path, i.path), reg.push_back(i);
   store.registerPaths(reg);
 }
 }  // namespace
+
+void unzstd(const Str &from, const Str &to) {
+  int in = open(from.c_str(), O_RDONLY | O_CLOEXEC), out = open(to.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  if (in < 0 || out < 0) sysErr("opening '" + (in < 0 ? from : to) + "'");
+  FdReader raw(in);
+  ZstdReader z(raw);
+  std::vector<char> b(1 << 17);
+  while (size_t n = z.read(b.data(), b.size()))
+    for (size_t k = 0; k < n;) {
+      ssize_t w = write(out, b.data() + k, n - k);
+      if (w < 0 && errno != EINTR) sysErr("writing '" + to + "'");
+      if (w > 0) k += (size_t)w;
+    }
+  close(in), close(out);
+}
 
 Str buildLog(const Str &drv) {
   Str f = logFile(drv);
@@ -870,7 +915,18 @@ static Str mib(uint64_t n) {
   return b;
 }
 
+static std::atomic<bool> copyFailed;
+static void realiseOnce(const StrSet &want, const BuildOpts &opt);
 void realise(const StrSet &want, const BuildOpts &opt) {
+  for (;;) try {
+      copyFailed = false;
+      return realiseOnce(want, opt);
+    } catch (Error &e) {
+      if (!copyFailed || !conf.fallback) throw;
+      warnMsg(Str(e.what()) + "; building instead");   // the path that failed is no longer in narInfos
+    }
+}
+static void realiseOnce(const StrSet &want, const BuildOpts &opt) {
   // what to copy and what to build: one round of questions to the caches for each level of the graph
   std::map<Str, StrSet> todoDrv;   // derivation -> outputs
   StrSet todoPath, copy, seenPath;
@@ -898,6 +954,10 @@ void realise(const StrSet &want, const BuildOpts &opt) {
       if (!sh.empty() && !conf.offline) needPath(sh);
     }
   };
+  StrSet rebuild;
+  if (opt.rebuild)
+    for (auto &w : want)
+      if (size_t e = w.find('!'); e != Str::npos) rebuild.insert(w.substr(0, e)), planBuild(w.substr(0, e));
   while (!todoDrv.empty() || !todoPath.empty()) {
     auto drvs = std::move(todoDrv);
     auto paths = std::move(todoPath);
@@ -969,6 +1029,7 @@ void realise(const StrSet &want, const BuildOpts &opt) {
     std::stable_sort(order.begin(), order.end(), [](auto &a, auto &b) { return narInfos[a]->fileSize > narInfos[b]->fileSize; });   // large ones first
     std::mutex mu;
     StrSet done;
+    Strs failedCopies;
     std::function<void()> flush = [&] {
       std::vector<PathInfo> reg;
       bool more = true;
@@ -990,13 +1051,21 @@ void realise(const StrSet &want, const BuildOpts &opt) {
     size_t left = order.size();
     try {
       parallelFor(order.size(), conf.downloads, [&](size_t i) {
-        download(*narInfos.at(order[i]));
+        try {
+          download(*narInfos.at(order[i]));
+        } catch (Error &) {
+          std::lock_guard<std::mutex> g(mu);
+          failedCopies.push_back(order[i]);
+          throw;
+        }
         std::lock_guard<std::mutex> g(mu);
         done.insert(order[i]);
         if (--left % 16 == 0) flush();
       });
     } catch (...) {
       flush();   // what is complete stays
+      for (auto &p : failedCopies) narInfos[p] = {};
+      copyFailed = !failedCopies.empty();
       throw;
     }
     if (!done.empty()) throw Error("the binary cache's references form a cycle");
@@ -1026,7 +1095,7 @@ void realise(const StrSet &want, const BuildOpts &opt) {
       l.unlock();
       Str err;
       try {
-        buildDrv(b);
+        buildDrv(b, rebuild.count(b));
       } catch (std::exception &e) {
         err = e.what();
       }

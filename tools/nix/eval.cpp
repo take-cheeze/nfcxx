@@ -251,7 +251,13 @@ static Env *recEnv(ExprAttrs *x, Env *env) {
   Env *n = allocEnv(x->attrs.size());
   n->up = env;
   Env *f = x->fromEnv(n);
-  for (auto &[k, d] : x->attrs) n->v[d.displ] = d.e->thunk(d.kind == ExprAttrs::Inherited ? env : d.kind == ExprAttrs::From ? f : n);
+  // __overrides replaces slots after this: "y = x" may not take the value of x's slot now
+  static const Sym sOverrides = intern("__overrides");
+  bool late = x->rec && x->attrs.count(sOverrides);
+  for (auto &[k, d] : x->attrs) {
+    Env *in = d.kind == ExprAttrs::Inherited ? env : d.kind == ExprAttrs::From ? f : n;
+    n->v[d.displ] = late ? d.e->Expr::thunk(in) : d.e->thunk(in);
+  }
   return n;
 }
 void ExprAttrs::eval(Env *env, Value &o) {

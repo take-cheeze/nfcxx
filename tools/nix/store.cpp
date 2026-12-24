@@ -489,7 +489,7 @@ bool Store::valid(const Str &p) {
 }
 std::optional<PathInfo> Store::query(const Str &p) {
   std::lock_guard<std::recursive_mutex> g(mu);
-  Stmt s(db, "select id, hash, deriver, narSize, ultimate, sigs, ca from ValidPaths where path = ?");
+  Stmt s(db, "select id, hash, deriver, narSize, ultimate, sigs, ca, registrationTime from ValidPaths where path = ?");
   if (!s(p).step()) return {};
   PathInfo i;
   i.path = p;
@@ -499,6 +499,7 @@ std::optional<PathInfo> Store::query(const Str &p) {
   i.ultimate = s.num(4) == 1;
   i.sigs = words(s.text(5));
   i.ca = s.text(6);
+  i.time = s.num(7);
   Stmt r(db, "select path from Refs join ValidPaths on reference = id where referrer = ?");
   r(s.num(0));
   while (r.step()) i.refs.insert(r.text(0));
@@ -619,9 +620,12 @@ Str Store::addPath(const Str &name, const Str &src, bool rec, const Str &algo, c
   FileLock l(lockName(p));
   if (valid(p)) return p;
   TmpDir t;
-  copyTree(src, t.path + "/x", filter);
-  if (!rec) chmod((t.path + "/x").c_str(), 0444);
-  i.hash = narHash(t.path + "/x", &i.narSize);
+  if (rec && !filter && startsWith(src, "/nix/var/nix/tmp/") && rename(src.c_str(), (t.path + "/x").c_str()) == 0) i.hash = nh;   // a download of ours: moved
+  else {
+    copyTree(src, t.path + "/x", filter);
+    if (!rec) chmod((t.path + "/x").c_str(), 0444);
+    i.hash = narHash(t.path + "/x", &i.narSize);
+  }
   if (rec && !(i.hash == nh)) throw Error("path '" + src + "' changed while it was copied to the store");
   installPath(t.path + "/x", p);
   i.path = p;

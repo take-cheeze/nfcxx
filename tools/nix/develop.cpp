@@ -32,18 +32,28 @@ __nfc_quote() {
   printf '"%s"' "$s"
 }
 __nfc_dump() {
-  local __n __d __f __k __s=
+  local __n __d __f __k __c __names= __s=
+  # nixpkgs' plain bash has no compgen; a line of a value that looks like a declaration is sorted out below
+  while IFS= read -r __c; do
+    [[ $__c =~ ^declare\ -[a-zA-Z-]+\ ([a-zA-Z_][a-zA-Z0-9_]*)(=|$) ]] && __names+=${BASH_REMATCH[1]}$'\n'
+  done < <(declare -p)
+  __f=$'\n'
+  __c=$__names __names=
+  while IFS= read -r __n; do
+    [[ $__f == *$'\n'"$__n"$'\n'* ]] || __f+=$__n$'\n' __names+=$__n$'\n'
+  done <<< "$__c"
   printf '{"bashFunctions":{'
   while IFS= read -r __n; do
+    __n=${__n#declare -* }
     [[ $__n == __nfc_* ]] && continue
     __d=$(declare -f "$__n")
     printf '%s' "$__s"; __s=,
-    __nfc_quote "$__n"; printf ':'; __nfc_quote "${__d#*$'\n'}"
-  done < <(compgen -A function)
+    __nfc_quote "$__n"; printf ':'; __d=${__d#*$'\n{'}; __nfc_quote "${__d%\}}"
+  done < <(declare -F)
   printf '},"variables":{'
   __s=
   while IFS= read -r __n; do
-    case $__n in __n|__d|__f|__k|__s|_|BASH*|FUNCNAME|DIRSTACK|GROUPS|PIPESTATUS|COMP_*|LINENO|RANDOM|SRANDOM|SECONDS|EPOCH*|HISTCMD|OPTIND|OPTERR) continue ;; esac
+    case $__n in ''|__n|__d|__f|__k|__s|__c|__names|__nfc_*|_|BASH*|FUNCNAME|DIRSTACK|GROUPS|PIPESTATUS|COMP_*|LINENO|RANDOM|SRANDOM|SECONDS|EPOCH*|HISTCMD|OPTIND|OPTERR|HOSTNAME|PWD|SHLVL) continue ;; esac
     __d=$(declare -p "$__n" 2>/dev/null) || continue
     [[ $__d == "declare -"*=* ]] || continue
     __f=${__d#declare -}; __f=${__f%% *}
@@ -69,7 +79,7 @@ __nfc_dump() {
       __nfc_quote "${!__n}"
       printf '}'
     fi
-  done < <(compgen -v)
+  done <<< "$__names"
   printf '}'
   if [[ -n ${NIX_ATTRS_JSON_FILE-} && -e ${NIX_ATTRS_JSON_FILE-} ]]; then
     printf ',"structuredAttrs":{".attrs.json":'; __nfc_quote "$(<"$NIX_ATTRS_JSON_FILE")"
@@ -82,7 +92,8 @@ if [[ $(declare -p outputs 2>/dev/null) == "declare -A"* ]]; then
 else
   for __nfc_o in ${outputs:-out}; do __nfc_outs+=("${!__nfc_o}"); done
 fi
-for __nfc_o in "${__nfc_outs[@]}"; do __nfc_dump > "$__nfc_o"; done
+__nfc_dump > "${__nfc_outs[0]}"   # one output: two that name each other would be a cycle
+for __nfc_o in "${__nfc_outs[@]:1}"; do : > "$__nfc_o"; done
 )SH";
 
 DevEnv devEnv(const Str &drvPath) {
@@ -110,8 +121,10 @@ DevEnv devEnv(const Str &drvPath) {
   StrSet want;
   for (auto &[k, o] : d.outputs) want.insert(p + "!" + k), r.outputs[k] = o.path;
   realise(want);
-  r.path = d.outputs.begin()->second.path;
-  r.json = Json::parse(readFile(r.path));
+  Str text;
+  for (auto &[k, o] : d.outputs)
+    if (Str t = readFile(o.path); !t.empty()) r.path = o.path, text = t;
+  r.json = Json::parse(text);
   return r;
 }
 
@@ -135,7 +148,7 @@ Str devScript(const DevEnv &e, bool redirectOutputs) {
       if (t == "exported") o += "export " + k + "\n";
     }
   }
-  for (auto &[k, v] : e.json.get("bashFunctions")->o) o += k + " ()\n" + v.s + "\n";
+  for (auto &[k, v] : e.json.get("bashFunctions")->o) o += k + " ()\n{" + v.s + "}\n";
   for (auto &v : saved) o += v + "=\"$" + v + "${nfcxx_saved_" + v + ":+:$nfcxx_saved_" + v + "}\"\n";
   o += "export NIX_BUILD_TOP=\"$(mktemp -d -t nix-shell.XXXXXX)\"\n";
   for (auto *v : {"TMP", "TMPDIR", "TEMP", "TEMPDIR"}) o += Str("export ") + v + "=\"$NIX_BUILD_TOP\"\n";

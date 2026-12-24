@@ -7,3 +7,4 @@ struct BuildOpts {
 };
 void realise(const StrSet &want, const BuildOpts &o = {});   // "drv!output" or plain store paths
 Str buildLog(const Str &drv);                                // the kept log, or ""
+void unzstd(const Str &from, const Str &to);                  // files

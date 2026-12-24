@@ -37,6 +37,7 @@ struct PathInfo {
   StrSet refs;
   Strs sigs;
   bool ultimate = false;
+  int64_t time = 0;   // of registration
   Str fingerprint() const;
 };
 

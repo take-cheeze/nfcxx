@@ -5,6 +5,7 @@
 #include <ctime>
 #include <regex>
 
+#include "build.hpp"
 #include "flake.hpp"
 
 // --- downloads ---
@@ -29,12 +30,12 @@ Str downloadFile(const Str &url, const Str &dest, Json *immutable) {
   }
   return h;
 }
-static int64_t newest(const Str &p) {
+static int64_t newest(const Str &p, bool dirs) {   // DIRS: count the directories' own times too, as Nix does for path inputs
   struct stat st;
   if (lstat(p.c_str(), &st) < 0) sysErr("getting status of '" + p + "'");
-  int64_t t = S_ISDIR(st.st_mode) ? 0 : st.st_mtime;
+  int64_t t = S_ISDIR(st.st_mode) && !dirs ? 0 : st.st_mtime;
   if (S_ISDIR(st.st_mode))
-    for (auto &n : listDir(p)) t = std::max(t, newest(p + "/" + n));
+    for (auto &n : listDir(p)) t = std::max(t, newest(p + "/" + n, dirs));
   return t;
 }
 Str unpackArchive(const Str &file, const Str &dir, int64_t *lastModified) {
@@ -45,11 +46,14 @@ Str unpackArchive(const Str &file, const Str &dir, int64_t *lastModified) {
     char b[4];
     if (f) head.assign(b, fread(b, 1, 4, f)), fclose(f);
   }
+  Str src = file;
+  TmpDir t;
+  if (head == "\x28\xb5\x2f\xfd") unzstd(file, src = t.path + "/tar");   // tar would need the zstd program
   if (head == "PK\3\4") hostRun({"unzip", "-q", hostPath(file), "-d", hostPath(dir)});
-  else hostRun({"tar", "--extract", "--no-same-owner", "--no-same-permissions", "--file", hostPath(file), "--directory", hostPath(dir)});
+  else hostRun({"tar", "--extract", "--no-same-owner", "--no-same-permissions", "--file", hostPath(src), "--directory", hostPath(dir)});
   auto l = listDir(dir);
   Str top = l.size() == 1 && isDir(dir + "/" + l[0]) ? dir + "/" + l[0] : dir;
-  if (lastModified) *lastModified = newest(top);
+  if (lastModified) *lastModified = newest(top, false);
   return top;
 }
 // git archive writes the commit into a global pax header; GitHub, GitLab and SourceHut serve git archive's output, so one download
@@ -166,6 +170,7 @@ Input parseRef(const Str &ref, const Str &base, bool up) {
   }
   if (sch == "path") {
     i["type"] = "path", i["path"] = percentDecode(startsWith(rest, "//") ? rest.substr(2) : rest);
+    if (up && i.str("path")[0] != '/') i["path"] = absPath(base + "/" + i.str("path"));
     queryAttrs(i, q, common, ref);
     return i;
   }
@@ -217,7 +222,7 @@ Str showRef(const Input &in) {
     Str u = in.strOr("url", "");
     r = t == "git" && !startsWith(u, "git:") ? "git+" + u : t == "tarball" && !archiveName(u) ? "tarball+" + u : u;
     for (auto *k : {"ref", "rev"})
-      if (in.get(k)) q[k] = in.str(k);
+      if (t == "git" && in.get(k)) q[k] = in.str(k);
     if (auto *x = in.get("submodules"); x && x->b) q["submodules"] = "1";
   }
   if (in.get("dir")) q["dir"] = in.str("dir");
@@ -472,8 +477,22 @@ static Fetched fetchGit(const Input &in) {
     RunOpts o;
     o.env["GIT_INDEX_FILE"] = hostPath(tmp.path + "/index");
     if (!subs) {
-      hostRun({"git", "-C", hostPath(repo), "read-tree", rev}, o);
-      hostRun({"git", "-C", hostPath(repo), "-c", "core.autocrlf=false", "-c", "core.symlinks=true", "checkout-index", "--all", "--prefix=" + hostPath(x) + "/"}, o);
+      // files as they are in the repository: a private git directory, whose own attributes turn all conversions off
+      Str g = hostPath(tmp.path + "/g");
+      hostRun({"git", "init", "--quiet", "--bare", "--template=", g});
+      mkdirs(tmp.path + "/g/info");
+      mkdirs(tmp.path + "/g/objects/info");
+      writeFile(tmp.path + "/g/objects/info/alternates", gitOut(repo, {"rev-parse", "--path-format=absolute", "--git-path", "objects"}) + "\n");
+      writeFile(tmp.path + "/g/info/attributes", "* -text -eol -crlf -ident -filter -working-tree-encoding\n");
+      Strs git{"git", "--git-dir=" + g, "--work-tree=" + hostPath(x), "-c", "core.autocrlf=false", "-c", "core.symlinks=true"};
+      auto run = [&](Strs a) {
+        Strs c = git;
+        c.insert(c.end(), a.begin(), a.end());
+        o.cwd = hostPath(x);
+        hostRun(c, o);
+      };
+      run({"read-tree", rev});
+      run({"checkout-index", "--all"});
     } else {
       Str h = hostPath(x);
       hostRun({"git", "init", "--quiet", h});
@@ -525,7 +544,7 @@ Fetched fetchInput(const Input &in0) {
     }
     f.locked = in;
     f.locked["narHash"] = treeHash(f.path);
-    if (!f.locked.get("lastModified")) f.locked["lastModified"] = Json(newest(p));
+    if (!f.locked.get("lastModified")) f.locked["lastModified"] = Json(newest(p, true));
   } else if (t == "mercurial" || t == "hg") throw Error("Mercurial inputs are not supported");
   else throw Error("input type '" + t + "' is not supported");
   if (!nh.empty() && f.locked.str("narHash") != nh)
@@ -575,6 +594,15 @@ static Input inputFromValue(Value &v, Pos p) {
     }
   }
   return i;
+}
+Str searchPathUrl(const Str &url) {   // an entry of NIX_PATH
+  static std::map<Str, Str> seen;
+  auto &r = seen[url];
+  if (r.empty()) {
+    if (startsWith(url, "flake:")) r = fetchInput(resolveRef(parseRef(url.substr(6), ""))).path;
+    else r = fetchInput(parseRef("tarball+" + (startsWith(url, "channel:") ? "https://channels.nixos.org/" + url.substr(8) + "/nixexprs.tar.xz" : url), "")).path;
+  }
+  return r;
 }
 void registerFetchers(AttrsBuilder &b) {
   addPrimOp(b, "fetchTree", 1, [](Value **a, Pos p, Value &o) {
