@@ -581,6 +581,8 @@ jobs:
             - "scripts/nfcxx-iseq-cache.rb"
             - "scripts/nfcxx-mrbbc-fresh.sh"
             - "scripts/nfcxx-mrbbc.rb"
+            - "scripts/pathb-cg.rb"
+            - "tools/pathb-cg/**"
             - "scripts/setup-qbe.sh"
             - "scripts/qbe-*.patch"
             - "3rd/qbe"

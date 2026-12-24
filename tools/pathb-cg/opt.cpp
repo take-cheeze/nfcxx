@@ -456,7 +456,7 @@ struct Opt {
       return i.a;
     }
     bool na = f.isnum(i.a), nb = f.isnum(i.b);
-    if (na && (nb || i.op == Neg || i.op == Ext)) {
+    if (na && (nb || i.op == Neg || i.op == Ext || i.op == Bsf)) {
       int64_t v;
       if (eval(i, f.num(i.a), nb ? f.num(i.b) : 0, &v)) return f.number(v);
     }
