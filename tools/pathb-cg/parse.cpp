@@ -550,6 +550,18 @@ struct Parser {
     i.b = b;
     i.size = size;
   }
+  // An atomic load of SIZE bytes at p, or a store of a value to it (arm64 and rv64; x86's own are that already): an Xadd to the optimizer
+  void atomic(uint8_t size, uint8_t c, Ref to, const char *at) {
+    if (m.opt.arch != A64 && m.opt.arch != R64) lx.fail("atomic loads and stores are for arm64 and rv64", at);
+    Ref v = 0;
+    if (!to) v = ref(c), lx.need(',');
+    Ref p = ref(ptr());
+    Ins &i = add(Xadd, c, to);
+    i.a = p;
+    i.b = v;
+    i.size = size;
+    i.aux = to ? 1 : 2;
+  }
   void ext(uint8_t c, Ref to, uint8_t size, bool sign) {
     Ref a = ref(W);
     Ins &i = add(Ext, c, to);
@@ -632,7 +644,8 @@ struct Parser {
     switch (key(w.data(), w.size())) {
       case "add"_k: case "sub"_k: case "neg"_k: case "div"_k: case "mul"_k: case "load"_k: case "loadl"_k: case "loads"_k: case "loadd"_k:
       case "vload"_k: case "cast"_k: case "copy"_k: case "call"_k: case "vaarg"_k: case "phi"_k: return any;
-      case "extsw"_k: case "extuw"_k: return 1 << L;
+      case "extsw"_k: case "extuw"_k: case "aloadl"_k: return 1 << L;
+      case "aloadub"_k: case "aloaduh"_k: case "aloadw"_k: return 1 << W;
       case "exts"_k: return 1 << D;
       case "truncd"_k: return 1 << S;
       case "swtof"_k: case "uwtof"_k: case "sltof"_k: case "ultof"_k: return fp;
@@ -662,6 +675,10 @@ struct Parser {
       case "xadd"_k: return binary(Xadd, c, to, ptr(), c);
       case "cmpxchg0"_k: return binary(Cmpxchg0, c, to, ptr(), c);
       case "cmpxchg1"_k: return binary(Cmpxchg1, c, to);
+      case "aloadub"_k: return atomic(1, c, to, w.data());
+      case "aloaduh"_k: return atomic(2, c, to, w.data());
+      case "aloadw"_k: return atomic(4, c, to, w.data());
+      case "aloadl"_k: return atomic(8, c, to, w.data());
       case "vloadsb"_k: return load(c, to, 1, true, Vload);
       case "vloadub"_k: return load(c, to, 1, false, Vload);
       case "vloadsh"_k: return load(c, to, 2, true, Vload);
@@ -778,6 +795,10 @@ struct Parser {
       case "storel"_k: return store(8, L);
       case "stores"_k: return store(4, S);
       case "stored"_k: return store(8, D);
+      case "astoreb"_k: return atomic(1, W, 0, w.data());
+      case "astoreh"_k: return atomic(2, W, 0, w.data());
+      case "astorew"_k: return atomic(4, W, 0, w.data());
+      case "astorel"_k: return atomic(8, L, 0, w.data());
       case "call"_k: return call(W, -1, 0);
       case "blit"_k: {
         Ref a = ref(ptr());

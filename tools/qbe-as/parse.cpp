@@ -1010,6 +1010,7 @@ void Asm::run(const char *src) {
 	rvc &= arch == Arch::RISCV64;
 	symtab.reserve(4096);
 	if (format == Format::MACHO)
+		lse = crc = true, // (Apple's processors have them)
 		text = cur = macho_section("__TEXT,__text", 0x80000000);
 	else {
 		text = cur = section(".text", "", 1, 6, 0);

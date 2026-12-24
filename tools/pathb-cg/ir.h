@@ -4,6 +4,7 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace cg {
@@ -11,7 +12,8 @@ namespace cg {
 // Input that is not the IL, or that no machine can have; AT: where, when it is known.
 struct Error {
   std::string why;
-  const char *at = nullptr;
+  const char *at;
+  explicit Error(std::string w, const char *a = nullptr) : why(std::move(w)), at(a) {}
 };
 
 enum Cls : uint8_t { W, L, S, D, X, None };   // X: 16 bytes in an SSE register (block copies, vectors)
@@ -321,7 +323,9 @@ enum MOp : uint8_t {
   MCvt,        // d = converted a or mem
   MSqrt,
   MFpw,        // csky: d = alu (a FpOp) of a and b
-  MCall, MXadd, MCmpxchg,
+  MCall,
+  MXadd,       // d = [mem], which gets a added (x64: tied); a64, r64: cc 1: d = [mem] of size bytes, 2: [mem] = a
+  MCmpxchg,    // d = [mem], which becomes b if it is a
   MCopyBig,    // rep movsq
   MTls,        // d = the address of a thread-local symbol
   MEh,         // d, d2 = the exception and the selector, at the start of a landing pad

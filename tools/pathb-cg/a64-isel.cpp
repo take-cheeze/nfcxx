@@ -641,6 +641,7 @@ struct A64Sel : Sel {
         cur->ins[at].cc = cc;
         return;
       }
+      case Xadd: case Cmpxchg1: return atomic(i);
       case Load: case Vload: return load(i.to, i.cls, i, i.sign);
       case Ext:
         if (Ins *l = loaded(i.a, p); l && l->size == i.size && !isfp(l->cls)) return load(i.to, i.cls, *l, i.sign);

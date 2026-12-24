@@ -315,7 +315,7 @@ struct Opt {
   uint8_t uclass(const Ins &i, bool second) {
     switch (i.op) {
       case Store: return second ? P : i.size == 8 ? L : W;
-      case Load: case Vload: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: return second ? i.cls : P;
+      case Load: case Vload: case Blit: case Xadd: case Cmpxchg0: return second ? i.cls : P;
       case Ext: return W;
       case Sar: case Shr: case Shl: return second ? W : i.cls;
       case Vec: return i.cc == VConst ? (uint8_t)L : i.cc == VBcast ? i.acls : (uint8_t)X;
@@ -1072,7 +1072,7 @@ struct Opt {
           out.push_back(i);
           continue;
         }
-        bool all = i.op == Cmp || (i.op == And && !(f.isnum(i.b) && (f.num(i.b) & 0xffffffffll) >> 31 == 0)) || i.op == Or || i.op == Xor;
+        bool all = i.op == Cmp || i.op == Cmpxchg0 || (i.op == And && !(f.isnum(i.b) && (f.num(i.b) & 0xffffffffll) >> 31 == 0)) || i.op == Or || i.op == Xor;
         i.a = fit(i.a, uclass(i, false), all);
         if (i.op == Sar || i.op == Shr || i.op == Shl) ;   // (the count: its low bits)
         else i.b = fit(i.b, uclass(i, true), all);

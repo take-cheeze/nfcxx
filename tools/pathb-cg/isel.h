@@ -342,6 +342,19 @@ struct Sel {
     return v;
   }
 
+  // a64, r64: xadd, cmpxchg1 and the atomic loads and stores, at an address without an offset
+  void atomic(const Ins &i) {
+    const Ins *e = i.op == Cmpxchg1 ? def(i.a) : &i;
+    if (!e || (i.op == Cmpxchg1 && e->op != Cmpxchg0)) throw Error{"a cmpxchg1 whose first operand is no cmpxchg0"};
+    MIns o = make(i.op == Xadd ? MXadd : MCmpxchg, i.cls, i.to);
+    if (i.op == Xadd) o.cc = (uint8_t)i.aux, o.size = i.size;
+    if (e->b) o.a = use(e->b, i.cls);
+    if (i.op == Cmpxchg1) o.b = use(i.b, i.cls);
+    o.mem.on = true;
+    o.mem.base = use(e->a, L);
+    if (o.d && !need[o.d] && !o.cc && !m.opt.apple) o.d = 0;   // (ldaddal to xzr would acquire nothing)
+    out(o);
+  }
   // csky: N bytes, by a call when they are many
   void move(const Mem &d, const Mem &s, uint32_t n, std::vector<MIns> &to) {
     if (n <= (uint32_t)most) return copy(d, s, n, to, true);

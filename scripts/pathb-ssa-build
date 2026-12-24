@@ -265,8 +265,7 @@ def qbe_binary
   $qbe_path || ENV.fetch("NFCXX_QBE") { File.expand_path("../build/qbe/qbe", __dir__) }
 end
 
-# --own-codegen: the code of the targets that tools/pathb-cg has comes from it (docs/notes/pathb-cg.md); it gives QBE what it does not
-# compile. Other targets are QBE's, and so is a compile that stores its functions' assembly (NFCXX_ASM_CACHE), which knows QBE's labels.
+# --own-codegen: the code of the targets that tools/pathb-cg has comes from it (docs/notes/pathb-cg.md). Other targets are QBE's, and so is a compile that stores its functions' assembly (NFCXX_ASM_CACHE), which knows QBE's labels.
 $own_codegen = false
 def pathb_cg_binary
   return nil unless $own_codegen && ENV["NFCXX_ASM_CACHE"].to_s.empty? && %w[amd64_sysv amd64_apple amd64_win arm64 arm64_apple rv64 i386 i386_regparm3 csky csky_fpu].include?(qbe_target)
@@ -955,7 +954,6 @@ def assemble(il)
   codegen = qbe_binary
   if (own = pathb_cg_binary)
     qbe_args.unshift("-t", qbe_target) unless qbe_args[0] == "-t"
-    qbe_args.unshift("--qbe=#{codegen}")
     codegen = own
   end
   asm, err, st = Open3.capture3(codegen, *qbe_args, "-", stdin_data: il)
@@ -1139,11 +1137,10 @@ Qbe.aarch64 = %w[aarch64 arm64].include?(pathb_host_config("host_cpu")) || arm64
 Qbe.win64 = qbe_target == "amd64_win"
 rv64 = qbe_target == "rv64"
 Qbe.got_extern = Qbe.darwin || Qbe.aarch64 || Qbe.win64 || rv64
-# QBE's xadd (a locked add) is amd64 only: the arm64 backend has no op for it, so the atomics go through libatomic there.
-Qbe.xadd = !Qbe.aarch64 && !rv64
-Qbe.cmpxchg = !Qbe.aarch64 && !rv64   # the fork's cmpxchg0/cmpxchg1 pair (3rd/qbe 44b4eb5 or later), amd64 lock cmpxchg
-# QBE's jtab (a jump table) is amd64 only (the arm64 backend refuses it): other targets keep the decision tree.
-Qbe.jtab = !Qbe.aarch64 && !rv64
+# Where a plain load is no acquire and a plain store no release. tools/pathb-cg has atomic operations and jump tables there; QBE has
+# neither: libatomic and the decision tree.
+Qbe.weak_order = arm64_target?(qbe_target) || rv64
+Qbe.xadd = Qbe.cmpxchg = Qbe.jtab = !Qbe.weak_order || !pathb_cg_binary.nil?
 
 file = args.first
 # A 32-bit module (the front end's --target=linux_i686: its layout has (pointer 4)) goes to QBE's i386 targets: pointers are of class w

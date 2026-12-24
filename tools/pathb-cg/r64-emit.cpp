@@ -51,6 +51,8 @@ struct R64Emit : Emit {
     three(size == 4 ? "addw" : "add", d, a, T6 + 1);
   }
 
+  void at(int base) { t(", ("), r(base), o += ')'; }
+
   // ---- memory
 
   int32_t whole = 0;         // the frame
@@ -311,6 +313,24 @@ struct R64Emit : Emit {
         if (y > 0) move(x, y, 8), move(y, T6 + 1, 8);
         else load(x, slot(y), 8, false, 8), store(T6 + 1, slot(y), 8);
         return;
+      }
+      // (sequentially consistent, as the psABI has them; a result may be in an operand's register)
+      case MXadd: {
+        const char *sz = i.sz == 8 ? "d" : "w";
+        if (!i.cc) return op("amoadd.", sz), o.back() = '.', t("aqrl\t"), r(i.d), comma(), r(i.a), at(i.mem.base), nl();
+        t(i.cc == 1 ? "\tfence\trw, rw\n" : "\tfence\trw, w\n");
+        op(i.cc == 1 ? "l" : "s", i.size == 8 ? "d" : i.size == 4 ? "w" : i.size == 2 ? i.cc == 1 ? "hu" : "h" : i.cc == 1 ? "bu" : "b");
+        r(i.cc == 1 ? i.d : i.a), t(", 0("), r(i.mem.base), t(i.cc == 1 ? ")\n\tfence\tr, rw\n" : ")\n\tfence\trw, rw\n");
+        return;
+      }
+      case MCmpxchg: {
+        const char *sz = i.sz == 8 ? "d" : "w";
+        std::string l = ".Lxat" + std::to_string(label) + "_" + std::to_string(copies++);
+        o += l, t(":\n"), op("lr.", sz), o.back() = '.', t("aqrl\tt6"), at(i.mem.base), nl();
+        op("bne"), t("t6, "), r(i.a), comma(), o += l, t("e\n");
+        op("sc.", sz), o.back() = '.', t("rl\tt4, "), r(i.b), at(i.mem.base), t("\n\tbnez\tt4, "), o += l, nl();
+        o += l, t("e:\n");
+        return i.d ? move(i.d, T6 + 1, 8) : void();
       }
       case MRet: case MEh: return;
       case MCmp: throw Error{"a comparison before the end of its block"};

@@ -595,7 +595,7 @@ end
 die("pathb-cc: --openmp is for x86-64 and arm64 Linux, not --i386, --target=mingw64 or --target=csky") if openmp == 1 && (i386 == 1 || mingw == 1 || csky == 1)
 
 # What makes the assembly (docs/notes/pathb-cg.md). NFCXX_PATHB_CODEGEN=own: tools/pathb-cg, which scripts/pathb-ssa-build runs in QBE's
-# place and which runs QBE for a function that it refuses; =qbe: QBE. Unset: tools/pathb-cg for the targets it has, when it can be
+# place; =qbe: QBE. Unset: tools/pathb-cg for the targets it has, when it can be
 # built, but QBE for --avx2, which only QBE's vectorizer has.
 codegen = ENV["NFCXX_PATHB_CODEGEN"].to_s
 die("pathb-cc: NFCXX_PATHB_CODEGEN=#{codegen}: own or qbe") unless ["", "own", "qbe"].include?(codegen)

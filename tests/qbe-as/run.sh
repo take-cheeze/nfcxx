@@ -281,7 +281,7 @@ macos_x86_64_tests() {
   refuses x86_64 --format=macho <<'L'
 \t.size _f, 1
 \t.section .text
-_f:\t.cfi_startproc\n\tret\n\t.cfi_endproc
+_f:\t.cfi_startproc\n\tret
 \tcallq _f@PLT
 \tvaddps %zmm1, %zmm2, %zmm3
 \tvaddps %ymm9, %ymm1, %ymm2

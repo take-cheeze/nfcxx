@@ -164,8 +164,13 @@ of 49 of the cases in `tests/c` and `tests/cases` with `-Os`: 51,698 bytes, 62,4
 - An aggregate of up to four floats of one size is in as many registers, another of up to 16 bytes in one or two general ones, and a
   larger one is a copy whose address is passed. What an instruction defines is two registers at most, so the registers of such a result
   are stored in its object as a part of the call (`MCallInfo::into`).
-- Jump tables work, but the emitter does not ask for them yet (`Qbe.jtab`): QBE, which gets what is refused, has none for arm64. The
-  same is true of the atomic instructions, which are calls of libatomic. There is no vectorizer: QBE's is not used for arm64 either.
+- Loads and stores have no order here (`Qbe.weak_order`), so the emitter asks for atomic ones: `aloadub`, `aloaduh`, `aloadw`, `aloadl`
+  `%p` and `astoreb`, `astoreh`, `astorew`, `astorel` `%v, %p`, which are this generator's own (arm64 and rv64; to the optimizer they
+  are an `Xadd`, a barrier). They are `ldar` and `stlr`. `xadd` and `cmpxchg` are loops of `ldaxr` and `stlxr`, or `ldaddal` and `casal`
+  for macOS, whose processors all have them. All are sequentially consistent, whatever order was asked for; a relaxed load or store is
+  a plain one. A thread fence is a call of `__pathb_fence` (`dmb ish`). What else is atomic is libatomic's. For QBE, which has no atomic
+  operations and no jump tables on arm64, the emitter leaves all of them to libatomic, and writes decision trees.
+- There is no vectorizer: QBE's is not used for arm64 either.
 - QBE's `va_start` counts a general register as free that an aggregate too large for the rest of them has closed; this one does what
   GCC does (`tests/pathb-cg/cross.sh arm64`, the random signatures).
 
@@ -211,7 +216,8 @@ the directives without a look at the offsets.
   aggregate of one or two numbers with a float among them in one register each, and the second half of an aggregate may be on the stack
   while the first is in a register. A `va_list` is one pointer.
 - `__builtin_return_address(0)` and `__builtin_frame_address(0)` are written in place, as there is no frame pointer to find them with.
-- The same as for arm64: no jump tables or atomic instructions are asked for, and there is no vectorizer.
+- Atomic operations as for arm64: loads and stores between `fence`s, `amoadd.aqrl`, a loop of `lr.aqrl` and `sc.rl` (the psABI's mapping,
+  so that they agree with GCC's code). There is no vectorizer.
 - `tools/qbe-as` assembles it, unwind tables as well: the linker makes code shorter, so it computes the distances in them.
 
 QBE's `rv64` has no exceptions, and stops at some functions (moves between two spill slots, for one; `sqlite3.c` is among what it does not compile).

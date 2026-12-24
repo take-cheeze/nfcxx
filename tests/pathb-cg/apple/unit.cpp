@@ -60,6 +60,8 @@ int main() {
   if (al.add(3) != 5 || al.v != 8 || !al.cas(8, 1l << 40) || al.cas(8, 1) || al.v != 1l << 40) return 3;
   if (ai.add(-1) != 0 || !ai.cas(-1, 7) || ai.cas(-1, 3) || ai.v != 7) return 4;
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  __atomic_store_n(&al.v, -9l, __ATOMIC_RELEASE), __atomic_store_n(&ai.v, 6, __ATOMIC_SEQ_CST);
+  if (__atomic_load_n(&al.v, __ATOMIC_ACQUIRE) != -9 || __atomic_load_n(&ai.v, __ATOMIC_SEQ_CST) != 6) return 10;
   if (sum(2, 1l, 3, 4.0, 5, 6.0) != 18) return 5;
   if (sw(0) + sw(3) + sw(6) != 19 || sw(7) || sw(-1)) return 6;
   if (tr(1) != 1 || tr(8) != 9) return 7;

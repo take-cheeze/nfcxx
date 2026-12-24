@@ -117,8 +117,8 @@ i386*)   # (QBE's tests of it have a runner of their own, for both conventions)
   grep -q '^ok' "$work/ssa" || { echo "FAIL"; tail -5 "$work/own"; } >> "$work/ssa"
   result "QBE's tests" "$work/ssa" ;;
 *)
-# (what has x86's atomic instructions or registers; apple-cc.rb has no sigaction)
-skip='callee-saved'; case $arch in amd64_apple) ;; *) skip="$skip|atomic_index|cmpxchg" ;; esac; case $cc in *apple-cc*) skip="$skip|conaddr" ;; esac
+# (what has x86's registers; win-cc.rb has no pthreads; apple-cc.rb has no sigaction)
+skip='callee-saved'; case $arch in amd64_win) skip="$skip|atomic_index|cmpxchg" ;; esac; case $cc in *apple-cc*) skip="$skip|conaddr" ;; esac
 ls "$repo"/3rd/qbe/test/[!_]*.ssa "$repo"/tests/pathb-cg/cases/*.ssa | grep -Ev "/($skip)\.ssa\$" |
   xargs grep -LE "^# skip.* $arch( |\$)" | xargs -P "$jobs" -I{} bash -c 'ssa "$1" > "$(mktemp "$work/ssa.XXXXXX")" 2>&1' _ {}
 cat "$work"/ssa.* > "$work/ssa"; result "QBE's tests and cases/" "$work/ssa" ;;
@@ -155,13 +155,20 @@ cat "$work"/abi.* > "$work/abi"; result "random signatures" "$work/abi"
     done ;;
   esac
 } > "$work/more" 2>&1; result "jump tables, the stack guard, exchanges and landing pads" "$work/more"
-case $arch in *_apple) if [ -x build/pathb/cmake/bin/cpfe ]; then
-  # the emitter's part of the calling convention, against clang; and what the driver adds to a unit (QBE has no landing pads for x86-64's)
+case $arch in *_apple | arm64 | rv64) if [ -x build/pathb/cmake/bin/cpfe ]; then
+  # the emitter's part of the calling convention, against clang; and what the driver adds to a unit (QBE has no landing pads for x86-64
+  # macOS and rv64, and no atomic operations and jump tables but for x86-64)
   drv() { # CODEGEN NAME [C FILE]
     local d=$work/$1; mkdir -p "$d"
     NFCXX_PATHB_CODEGEN=$1 PATHB_QBE_TARGET=$arch PATHB_KEEP=$d scripts/pathb-cc.rb -O2 -c -o "$d/$2.o" tests/pathb-cg/apple/$2.cpp > "$d/log" 2>&1
     [ -s "$d/$2.s" ] && $cc -O1 -w -o "$d/$2" ${3-} "$d/$2.s" $cxx && $run "$d/$2" > "$d/out" && echo "ok $*" || { echo "FAIL $*"; tail -n3 "$d/log" "$d/out"; }
   }
-  { drv own abi tests/pathb-cg/apple/abi.c; drv qbe abi tests/pathb-cg/apple/abi.c; drv own unit; } > "$work/drv" 2>&1; result "the driver's calls" "$work/drv"
+  has() { grep -q "$2" "$work/$1/unit.s" && echo "ok $1 has $2" || echo "FAIL $1 has no $2"; }
+  hasnt() { grep "$2" "$work/$1/unit.s" | sed "s/^/FAIL $1: /" | grep . || echo "ok $1 has no $2"; }
+  case $arch in arm64 | rv64) cxx="$cxx -latomic" ;; esac
+  { case $arch in *_apple) drv own abi tests/pathb-cg/apple/abi.c; drv qbe abi tests/pathb-cg/apple/abi.c ;; esac
+    drv own unit; hasnt own "__atomic_\(load\|store\|fetch_add\|compare\)"; has own '^[.]*[lL]xjt'
+    case $arch in amd64*) ;; *) has own "__pathb_fence:" ;; esac
+    case $arch in arm64*) drv qbe unit; has qbe "__atomic_load_8"; has qbe "__atomic_store_8" ;; esac; } > "$work/drv" 2>&1; result "the driver's calls" "$work/drv"
 fi ;; esac
 exit $fail

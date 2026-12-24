@@ -131,7 +131,7 @@ Dir.mktmpdir do |dir|
     end
     run(*TARGET, "-c", "-o", "#{p}.macho", f) if f.end_with?(".s")
     File.write("#{p}.e.s", Elf.new.convert(text))
-    run("#{PREFIX}gcc", "-c", "-o", "#{p}.o", "#{p}.e.s")
+    run("#{PREFIX}gcc", *(X64 ? [] : ["-march=armv8.1-a"]), "-c", "-o", "#{p}.o", "#{p}.e.s")
     names = run("#{PREFIX}nm", "-j", "#{p}.o").split.uniq.select { |s| s.start_with?("_", "DW.ref._") }
     File.write("#{p}.map", names.map { |s| t = s.sub(/\A(DW\.ref\.)?_/, '\1'); "#{s} #{VARIADIC.include?(t) ? "mac_#{t}" : t}\n" }.join)
     run("#{PREFIX}objcopy", "--redefine-syms=#{p}.map", "#{p}.o")
