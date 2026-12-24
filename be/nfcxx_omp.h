@@ -60,7 +60,7 @@ static a_variable_ptr ir_omp_var(const char *name)
   for (r = ir_omp_scopes; r != NULL; r = r->prev) {
     if ((v = ir_omp_in_list(r->scope->nonstatic_variables, name)) != NULL) return v;
     if ((v = ir_omp_in_list(r->scope->variables, name)) != NULL) return v;
-    if (r->scope == ir_cur_scope && (v = ir_omp_in_list(r->scope->variant.routine.parameters, name)) != NULL) return v;
+    if (r->scope->kind == sck_function && (v = ir_omp_in_list(r->scope->variant.routine.parameters, name)) != NULL) return v;
   }
   return ir_omp_in_list(il_header.primary_scope->variables, name);
 }
@@ -1923,6 +1923,7 @@ static void ir_omp_outer_statics(ir_omp_dir *o, a_scope_ptr scope)
     if (!ns->is_namespace_alias && ns->variant.assoc_scope != NULL) ir_omp_outer_statics(o, ns->variant.assoc_scope);
 }
 
+static void ir_nest_omp_outer(void);
 static void ir_omp_outer(ir_omp_dir *o, int kind)
 {
   ir_omp_scope *r;
@@ -1943,6 +1944,7 @@ static void ir_omp_outer(ir_omp_dir *o, int kind)
     v = ir_omp_first->v[i];
     if (ir_omp_object_of(v) != NULL || (var_has_static_or_thread_storage_duration(v) && ir_omp_copy_of(v) == NULL)) ir_omp_outer_var(o, v, 0, kind);
   }
+  ir_nest_omp_outer();
   for (i = 0; task && i < o->ncl; i++) {      /* a static pointer to a section of in_reduction: its value now */
     int a, e, br, k;
     if (strcmp(o->cl[i].name, "in_reduction") != 0) continue;

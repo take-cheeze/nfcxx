@@ -824,6 +824,12 @@ module Qbe
               @params_set[p[1]] = true
               @sp_objs << ["%p#{p[1][1..]}", info.size + Qbe::SP_NOPAD] if Qbe.safe
             end
+          elsif p.drop(4).any? { |x| head(x) == "static-chain" }
+            # the second entry of a nested C function (be/nfcxx_nested_ir.h): QBE's env parameter, in rax (x9 on AArch64)
+            raise QbeUnsupported, "a static chain that is not the first parameter" unless sig.empty?
+            @types[p[1]] = p[3]
+            sig << "env %p#{p[1][1..]}"
+            @params_set[p[1]] = true
           elsif Qbe.f16?(p[3])
             # A _Float16 arrives in the low 16 bits of an SSE register: its pattern is taken from there.
             @types[p[1]] = p[3]

@@ -987,7 +987,8 @@ def expand_call(s, fns, st)
   params.each_with_index do |p, i|
     # A class result EDG lowered into the first parameter (AArch64, marked (hidden-result)): its call passes (hidden-dest ...) and
     # goes through a thunk that takes the object in x8 (scripts/pathb-ssa-qbe.rb). Not inlined: the binding below does not know it.
-    return nil if p.drop(4).any? { |x| head(x) == "hidden-result" }
+    # Nor one that takes GCC's static chain in a register of its own (be/nfcxx_nested_ir.h): only a trampoline calls it.
+    return nil if p.drop(4).any? { |x| head(x) == "hidden-result" || head(x) == "static-chain" }
     if head(p) == "sret"
       # the result object of a struct-returning callee: the call passes (sret TYPE ADDR), and the callee's stores go to ADDR
       # (the caller copies the result from there after the call, as before the inline)
