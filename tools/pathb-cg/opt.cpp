@@ -66,7 +66,7 @@ void build_cfg(Fn &f) {
         }
       ph.blk.resize(k);
       ph.arg.resize(k);
-      if (k != f.blk[b].pred.size()) throw Refuse{"a phi without an argument for each predecessor"};
+      if (k != f.blk[b].pred.size()) throw Error{"a phi without an argument for each predecessor"};
     }
   // dominators
   for (Blk &b : f.blk) b.idom = -1;
@@ -147,9 +147,34 @@ void build_cfg(Fn &f) {
   walk(true);
 }
 
+// Adds to Fn::again those with one definition that does not come before each use (on some way there is none, and any value will do).
+static void astray(Fn &f) {
+  for (int32_t b : f.order) {
+    const Blk &k = f.blk[b];
+    auto use = [&](Ref r, int32_t in, int32_t at) {   // at the instruction AT of the block IN, or its end
+      if (r <= 0) return;
+      const Tmp &t = f.tmp[r];
+      if (t.blk == in ? t.ins < at : f.blk[t.blk].rpo >= 0 && f.blk[t.blk].dpre <= f.blk[in].dpre && f.blk[in].dpre < f.blk[t.blk].dpost) return;
+      f.again.push_back(r);
+    };
+    for (const Phi &p : k.phi)
+      for (size_t i = 0; i < p.arg.size(); i++) use(p.arg[i], p.blk[i], INT32_MAX);
+    for (size_t i = 0; i < k.ins.size(); i++) {
+      use(k.ins[i].a, b, (int32_t)i);
+      use(k.ins[i].b, b, (int32_t)i);
+      if (k.ins[i].op != Call) continue;
+      const CallInfo &c = f.calls[k.ins[i].aux];
+      use(c.env, b, (int32_t)i);
+      for (const Arg &a : c.args) use(a.r, b, (int32_t)i);
+    }
+    use(k.jarg, b, INT32_MAX);
+  }
+}
+
 // Phis for the temporaries that the IL defines more than once (the emitter's has none; hand-written IL does). One at each join where the
 // value is live: the optimizer takes the needless ones out.
 void make_ssa(Fn &f) {
+  astray(f);
   if (f.again.empty()) return;
   std::sort(f.again.begin(), f.again.end());
   f.again.erase(std::unique(f.again.begin(), f.again.end()), f.again.end());
@@ -290,7 +315,7 @@ struct Opt {
   uint8_t uclass(const Ins &i, bool second) {
     switch (i.op) {
       case Store: return second ? P : i.size == 8 ? L : W;
-      case Load: case Vload: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: return second ? i.cls : P;
+      case Load: case Vload: case Blit: case Xadd: case Cmpxchg0: return second ? i.cls : P;
       case Maskload: return second ? X : P;
       case Maskstore: return second ? P : X;
       case Ext: return W;
@@ -1051,7 +1076,7 @@ struct Opt {
           out.push_back(i);
           continue;
         }
-        bool all = i.op == Cmp || (i.op == And && !(f.isnum(i.b) && (f.num(i.b) & 0xffffffffll) >> 31 == 0)) || i.op == Or || i.op == Xor;
+        bool all = i.op == Cmp || i.op == Cmpxchg0 || (i.op == And && !(f.isnum(i.b) && (f.num(i.b) & 0xffffffffll) >> 31 == 0)) || i.op == Or || i.op == Xor;
         i.a = fit(i.a, uclass(i, false), all);
         if (i.op == Sar || i.op == Shr || i.op == Shl) ;   // (the count: its low bits)
         else i.b = fit(i.b, uclass(i, true), all);

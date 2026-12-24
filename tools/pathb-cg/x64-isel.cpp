@@ -210,13 +210,12 @@ struct X64Sel : Sel {
   }
 
   void add(const Ins &i, int32_t p) {
-    if (f.con.size() && i.a < 0 && f.con[~i.a].sym >= 0 && !f.isnum(i.b) && i.b < 0) throw Refuse{"a sum of symbols"};
     if (Ins *l = loaded(i.b, p, i.cls)) return alu(i, AluAdd, i.a, l);
     if (Ins *l = loaded(i.a, p, i.cls); l && !f.isnum(i.b)) return alu(i, AluAdd, i.b, l);
     Mem a;
     a.on = true;
     bool low = i.cls == W;
-    if (addr(i.b, a, 1, 1, low) && addr(i.a, a, 1, 1, low)) {
+    if (!(i.a < 0 && i.b < 0) && addr(i.b, a, 1, 1, low) && addr(i.a, a, 1, 1, low)) {   // (two symbols: no address has room for both)
       if (a.slot >= 0 || a.sym >= 0 || (a.index && (a.scale > 1 || a.disp || !a.base))) return lea(i, a);
       MIns o = make(MAdd, i.cls, i.to);
       if (a.base && a.index) {
@@ -295,7 +294,7 @@ struct X64Sel : Sel {
   }
   void divide(const Ins &i, int32_t p) {
     if (isfp(i.cls)) {
-      if (i.op != Div) throw Refuse{"a remainder of floats"};
+      if (i.op != Div) throw Error{"a remainder of floats"};
       return binary(i, p, AluFdiv, false);
     }
     MIns o = make(MDiv, i.cls, i.to);
@@ -513,6 +512,25 @@ struct X64Sel : Sel {
 
   void operation(const Ins &i, int32_t p) override {
     switch (i.op) {
+      case Tlv: {   // the function that the variable's descriptor starts with, called with the descriptor's address
+        MIns o = make(MCall, L, i.to), fn = make(MLoad, L, newv(L)), at = make(MTls, L, newv(L));
+        o.fd = rg->ret;
+        o.call = (int32_t)mf.calls.size();
+        o.clob = mf.mc->clobber();
+        at.mem.on = at.mem.thread = true;
+        at.mem.sym = i.aux;
+        fn.size = 8;
+        fn.mem.on = true;
+        fn.mem.base = at.d;
+        MCallInfo ci;
+        ci.eh = EhNever;
+        ci.uses = {{at.d, (int8_t)RDI}, {fn.d, mf.mc->itmp}};
+        mf.calls.push_back(std::move(ci));
+        mf.hascall = true;
+        push(o);
+        push(fn);
+        return push(at);
+      }
       case Xadd: {
         MIns o = make(MXadd, i.cls, i.to);
         o.tied = true;
@@ -522,7 +540,7 @@ struct X64Sel : Sel {
       }
       case Cmpxchg1: {
         Ins *e = def(i.a);
-        if (!e || e->op != Cmpxchg0) throw Refuse{"cmpxchg1 without its cmpxchg0"};
+        if (!e || e->op != Cmpxchg0) throw Error{"a cmpxchg1 whose first operand is no cmpxchg0"};
         MIns o = make(MCmpxchg, i.cls, i.to);
         o.fa = RAX;
         o.fd = RAX;
@@ -649,7 +667,7 @@ struct X64Sel : Sel {
       }
       case Exts: case Truncd: case Ftosi: case Sitof: return convert(i, p);
       case Ftoui: {
-        if (i.cls != W) throw Refuse{"a conversion to an unsigned 64-bit integer"};
+        if (i.cls != W) throw Error{"a conversion to an unsigned 64-bit integer"};
         MIns o = make(MCvt, L, i.to);
         o.afp = true;
         o.size = i.acls == D ? 8 : 4;
@@ -657,7 +675,7 @@ struct X64Sel : Sel {
         return out(o);
       }
       case Uitof: {
-        if (i.acls != W) throw Refuse{"a conversion of an unsigned 64-bit integer"};
+        if (i.acls != W) throw Error{"a conversion of an unsigned 64-bit integer"};
         int32_t t = newv(L);
         MIns o = make(MCvt, i.cls, i.to);
         o.size = 8;
@@ -721,7 +739,7 @@ struct X64Sel : Sel {
         return out(o);
       }
     }
-    throw Refuse{"an operation without a selection (" + std::to_string(i.op) + ")"};
+    throw Error{"an operation without a selection (" + std::to_string(i.op) + ")"};
   }
 };
 

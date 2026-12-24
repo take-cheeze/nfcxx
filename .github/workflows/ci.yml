@@ -803,6 +803,7 @@ jobs:
               PATHB_CG_REQUIRE=1 PATHB_CG_FUZZ=100 tests/pathb-cg/cross.sh i386
               PATHB_CG_REQUIRE=1 PATHB_CG_FUZZ=100 tests/pathb-cg/cross.sh i386_regparm3
               tests/pathb-cg/cross.sh arm64_apple
+              PATHB_CG_FUZZ=100 tests/pathb-cg/cross.sh amd64_apple
               tests/pathb-debug/run.sh
               tests/vectorize/run.sh
               tests/vectorize/packed.sh

@@ -88,6 +88,15 @@ struct A64Emit : Emit {
     if (u & 4095) op(s), r(d, size), comma(), r(a, size), imm((int64_t)(u & 4095)), nl();
   }
 
+  // ---- atomic operations
+
+  int copies = 0;
+  void retry() { local("Lxat"), n(label), o += '_', n(copies); }
+  void at(int base) { t(", ["), r(base, 8), o += ']'; }
+  void exclusive(int s, const MIns &i) {   // back when another processor was faster
+    op("stlxr"), r(17, 4), comma(), r(s, i.sz), at(i.mem.base), t("\n\tcbnz\tw16, "), retry(), nl();
+  }
+
   // ---- memory
 
   int32_t whole = 0;         // the frame above x29, or a leaf's above sp
@@ -404,12 +413,54 @@ struct A64Emit : Emit {
         };
         int32_t x = i.d, y = i.a;
         if (x < 0) std::swap(x, y);
-        if (x < 0 || (y < 0 && !reach(at(slot(y)).disp, 8))) throw Refuse{"an exchange of slots"};
+        if (x < 0 || (y < 0 && !reach(at(slot(y)).disp, 8))) {   // (x17 is for an address: two others, or one, are free once they are saved)
+          int g = x == 10 ? 11 : 10;   // x9, or x10
+          Mem v = slot(y), u = x < 0 ? slot(x) : v;
+          if (leaf) u.disp += 16, v.disp += 16;
+          t(x < 0 ? "\tstp\tx9, x10, [sp, #-16]!\n" : g == 10 ? "\tstr\tx9, [sp, #-16]!\n" : "\tstr\tx10, [sp, #-16]!\n");
+          if (x < 0) load(10, u, 8, false, 8), load(11, v, 8, false, 8), store(10, v, 8), store(11, u, 8), t("\tldp\tx9, x10, [sp], #16\n");
+          else move(g, x, 8), load(x, v, 8, false, 8), store(g, v, 8), t(g == 10 ? "\tldr\tx9, [sp], #16\n" : "\tldr\tx10, [sp], #16\n");
+          return;
+        }
         move(Scratch + 1, x, 8);
         if (y > 0) move(x, y, 8), move(y, Scratch + 1, 8);
         else load(x, slot(y), 8, false, 8), store(Scratch + 1, slot(y), 8);
         return;
       }
+      // (sequentially consistent, as gcc's and clang's; the emitter's registers only, so that a result may be in an operand's. Apple's
+      // processors all have the instructions of ARMv8.1)
+      case MXadd:
+        if (i.cc) {
+          op(i.cc == 1 ? "ldar" : "stlr");
+          if (i.size < 4) o.insert(o.size() - 1, i.size == 1 ? "b" : "h");
+          r(i.cc == 1 ? i.d : i.a, i.sz), at(i.mem.base), nl();
+          return;
+        }
+        if (apple) {
+          op("ldaddal"), r(i.a, i.sz), comma(), r(i.d, i.sz), at(i.mem.base), nl();
+          return;
+        }
+        retry(), t(":\n");
+        op("ldaxr"), r(Scratch + 1, i.sz), at(i.mem.base), nl();
+        three("add", Scratch + 1, Scratch + 1, i.a, i.sz), nl();
+        exclusive(Scratch + 1, i);
+        copies++;
+        if (i.d) three("sub", i.d, Scratch + 1, i.a, i.sz), nl();
+        return;
+      case MCmpxchg:
+        if (apple) {
+          move(Scratch + 1, i.a, i.sz);
+          op("casal"), r(Scratch + 1, i.sz), comma(), r(i.b, i.sz), at(i.mem.base), nl();
+          return i.d ? move(i.d, Scratch + 1, i.sz) : void();
+        }
+        retry(), t(":\n");
+        op("ldaxr"), r(Scratch + 1, i.sz), at(i.mem.base), nl();
+        op("cmp"), r(Scratch + 1, i.sz), comma(), r(i.a, i.sz), nl();
+        t("\tb.ne\t"), retry(), t("e\n");
+        exclusive(i.b, i);
+        retry(), t("e:\n");
+        copies++;
+        return i.d ? move(i.d, Scratch + 1, i.sz) : void();
       case MRet: case MEh: return;
       case MCopyBig: {   // from [x10] to [x9]
         std::string l = (apple ? "Lxcp" : ".Lxcp") + std::to_string(label) + "_" + std::to_string(copies++);
@@ -425,7 +476,6 @@ struct A64Emit : Emit {
     }
     throw Error{"an instruction without a text"};
   }
-  int copies = 0;
 
   // From x29 (a leaf's sp) upwards: x29 and x30, the saved registers, the values, the objects; below it the outgoing arguments.
   void layout() {

@@ -6,6 +6,8 @@
 
 namespace cg {
 
+inline std::string dwref(const std::string &s) { return s[0] == '"' ? "\"DW.ref." + s.substr(1) : "DW.ref." + s; }   // (as emit_ref defines it)
+
 struct Emit {
   const Module &m;
   MFn &f;
@@ -120,7 +122,7 @@ struct Emit {
     auto acts = [&](const Pad &p) { return p.act.size() + (p.specs.empty() && !fn.ehspec.empty() ? 1 : 0); };
     // (Mach-O: with a name that is not local before it, as clang's, or the assembler takes the functions' addresses of it for others)
     if (apple) t("\t.section __TEXT,__gcc_except_tab\n\t.p2align 2\nGCC_except_tablex"), n(label), t(":\n");
-    else if (win) t("\t.seh_handler __gxx_personality_seh0, @unwind, @except\n\t.seh_handlerdata\n\t.p2align 2\n");
+    else if (win) t("\t.seh_handler "), t(fn.ehc ? "__gcc" : "__gxx"), t("_personality_seh0, @unwind, @except\n\t.seh_handlerdata\n\t.p2align 2\n");
     else t("\t.section .gcc_except_table,\"a\",@progbits\n\t.p2align 2\n");
     mark("L");
     t(":\n\t.byte 0xff\n");           // no LPStart: the pads are offsets from the function
@@ -182,15 +184,17 @@ struct Emit {
         ref(fn.ehty[i]);
         if (apple) {   // the pointer that the linker makes, relative to here
           mark("Y", (int32_t)i);
-          t(":\n\t.long "), sym(fn.ehty[i]), t("@GOT-"), mark("Y", (int32_t)i), nl();
+          t(":\n\t.long "), sym(fn.ehty[i]);
+          if (m.opt.arch == X64) t("@GOTPCREL+4\n");
+          else t("@GOT-"), mark("Y", (int32_t)i), nl();
           continue;
         }
         if (win) {
           t("\t.long "), mark("Y", (int32_t)i), t("-.\n");
           continue;
         }
-        t("\t.long DW.ref.");
-        o += fn.ehty[i];
+        t("\t.long ");
+        o += dwref(fn.ehty[i]);
         t("-.\n");
       }
       mark("T");
@@ -213,7 +217,7 @@ struct Emit {
         if (!fn.ehty[i].empty()) t("\t.data\n\t.p2align 3\n"), mark("Y", (int32_t)i), t(":\n\t.quad "), o += fn.ehty[i], nl();
       t("\t.text\n");
     }
-    ref("__gxx_personality_v0");
+    ref(fn.ehc ? "__gcc_personality_v0" : "__gxx_personality_v0");
   }
   void speclabel(int32_t k, int32_t j) {
     mark("S", k);
@@ -256,12 +260,11 @@ struct Emit {
     if (fn.exported) t(".globl "), sym(fn.name), nl();
     sym(fn.name);
     t(":\n");
-    cfi = m.opt.unwind && !leaf && !win;
-    seh = m.opt.unwind && !leaf && win;
+    cfi = (m.opt.unwind || fn.ehtab) && !leaf && !win;   // (nothing gets to a landing pad without them)
+    seh = (m.opt.unwind || fn.ehtab) && !leaf && win;
     if (seh) t("\t.seh_proc "), o += fn.name, nl();
     if (cfi) t("\t.cfi_startproc\n");
     if (fn.ehtab && !leaf) {
-      if (!cfi && !seh) throw Refuse{"exception tables without unwind tables"};
       eh = fn.ehnoexc || !fn.ehspec.empty();
       for (const MBlk &b : f.blk) eh = eh || b.eh >= 0;
       for (const MCallInfo &c : f.calls) eh = eh || c.eh == EhTerm;
@@ -271,7 +274,9 @@ struct Emit {
       if (win) t(":\n");
       else {
         // (Mach-O: the table's address in full, as clang's, which the linker's compact form of the unwind tables needs)
-        t(apple ? ":\n\t.cfi_personality 0x9b, ___gxx_personality_v0\n\t.cfi_lsda 16, " : ":\n\t.cfi_personality 0x9b, DW.ref.__gxx_personality_v0\n\t.cfi_lsda 0x1b, ");
+        t(apple ? ":\n\t.cfi_personality 0x9b, ___gxx_personality_v0\n\t.cfi_lsda 16, "
+          : fn.ehc ? ":\n\t.cfi_personality 0x9b, DW.ref.__gcc_personality_v0\n\t.cfi_lsda 0x1b, "
+                   : ":\n\t.cfi_personality 0x9b, DW.ref.__gxx_personality_v0\n\t.cfi_lsda 0x1b, ");
         mark("L");
         nl();
       }

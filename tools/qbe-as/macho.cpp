@@ -222,7 +222,7 @@ bool Asm::macho_directive(std::string_view d) {
 	for (const char *s : same)
 		if (d == s)
 			return false;
-	if (d.substr(0, 5) == ".cfi_" && arch == Arch::ARM64 && d != ".cfi_adjust_cfa_offset" && d != ".cfi_rel_offset")
+	if (d.substr(0, 5) == ".cfi_" && d != ".cfi_adjust_cfa_offset" && d != ".cfi_rel_offset")
 		return false;
 	if (macro_directive(d))
 		return true;
@@ -274,6 +274,17 @@ void Asm::macho_reloc(Section &s, uint64_t at, Value v, int size, uint8_t type, 
 			refuse("a local label just before another symbol: " + std::string(x->name));
 		return x->atom;
 	};
+	if (type == R_HERE) { // (within the object: the difference is known)
+		if (!v.add || !v.add->sec || !v.sub || v.c || v.sub->sec != &s)
+			refuse("relocation not supported");
+		return store(v.add->sec->address + addr(v.add) - s.address - addr(v.sub));
+	}
+	if (type == R_GOT_HERE && !arm) { // sym@GOTPCREL+4
+		if (!v.add || v.sub || v.add->temp())
+			refuse("relocation not supported");
+		store((uint64_t)v.c);
+		return put(4, true, log2, v.add);
+	}
 	if (type == R_GOT_HERE) {
 		if (!v.add || !v.sub || v.c || v.sub->sec != &s || addr(v.sub) != at || !arm || v.add->temp())
 			refuse("relocation not supported");

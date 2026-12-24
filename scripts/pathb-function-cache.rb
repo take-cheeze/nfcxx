@@ -224,7 +224,7 @@ module PathbCachedEmission
   end
 
   def emission_directory(ctx)
-    inputs = [@emission_version, module_has_data, got_extern, pic, no_pie, trap_checks, xadd, cmpxchg, jtab]
+    inputs = [@emission_version, module_has_data, got_extern, pic, no_pie, trap_checks, xadd, cmpxchg, jtab, weak_order]
     version = Digest::SHA256.hexdigest(Marshal.dump(inputs))
     @abi_digest = Digest::SHA256.digest(Marshal.dump(ctx[:abi]))
     extra_link = ctx[:link].reject { |k, _| k == :funcs || k == :asm_texts || k == :ubfiles }

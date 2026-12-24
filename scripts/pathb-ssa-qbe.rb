@@ -194,7 +194,7 @@ module Qbe
     # a symbol of a shared object (R_X86_64_PC32 "can not be used when making a shared object").
     # darwin: the module is for a Darwin target (the builder sets it from the host; a closed script world has no RbConfig).
     # win64: the QBE target is amd64_win (docs/notes/pathb-windows.md).
-    attr_accessor :ptr32, :csky, :hardfp, :regparm3, :xadd, :cmpxchg, :jtab, :safe, :asan, :prof, :darwin, :got_extern, :pic, :win64
+    attr_accessor :ptr32, :csky, :hardfp, :regparm3, :xadd, :cmpxchg, :jtab, :weak_order, :safe, :asan, :prof, :darwin, :got_extern, :pic, :win64
     attr_accessor :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :weak_funcs, :nothrow, :extern_nothrow, :debug_lines, :cxx, :guard
     attr_accessor :dbg_files
   end
@@ -2364,6 +2364,11 @@ end
         special = builtin_call?(item[1])
         return if special && nonzero_scan?(item[1])
 
+        # A thread fence (be/nfcxx_ir.c: an `or` of 0 to a word of its own, that returns void) orders nothing but itself there.
+        if special && Qbe.weak_order && unqual(item[1][1]) == "void" && item[1][2].raw.delete('"') == "__atomic_fetch_or_4"
+          fence_lines
+          return
+        end
         # A fetch-and-add whose old value is discarded (a shared_ptr's count) is the same locked xadd, not a libatomic call.
         if special && atomic_fetch?(item[1])
           atomic_fetch_lines(fresh, nil, item[1])
@@ -2608,7 +2613,7 @@ end
           @lines << "  #{raw} =s #{call_text(rv)}"
           f16_from_sse(dst, raw)
         elsif special && atomic_load?(rv)
-          @lines << "  #{dst} =#{ATOMIC_LOAD_OP[rv[2].raw.delete('"')[-1]]} #{op(rv[3])}"
+          @lines << "  #{dst} =#{atomic_load_op(rv)} #{op(rv[3])}"
         elsif special && atomic_small_result?(rv)
           # A 1- or 2-byte __atomic_* result is defined in its low bits only (the ABI): extend it to the object's type.
           raw = fresh
@@ -3696,7 +3701,8 @@ end
     # __atomic_load_N (N = 1, 2, 4 or 8): a plain load, which on x86 is already acquire (and sequentially consistent with the
     # locked stores and exchanges the lowering uses), whatever the memory order: a load has no order that x86 must fence. The
     # order is not evaluated then, so it must have no call in it (a std::atomic::load with a runtime order passes a variable).
-    # Only without --safe.
+    # Only without --safe. Where loads are weaker (Qbe.weak_order), only a relaxed one is plain: the others are tools/pathb-cg's aload
+    # (sequentially consistent), or libatomic's for QBE.
     ATOMIC_LOAD = %w[__atomic_load_1 __atomic_load_2 __atomic_load_4 __atomic_load_8].freeze
     ATOMIC_LOAD_OP = { "1" => "w loadub", "2" => "w loaduh", "4" => "w loadw", "8" => "l loadl" }.freeze
 
@@ -3704,12 +3710,20 @@ end
       f = c[2]
       return false if Qbe.safe || !f.is_a?(Ref) || f.sigil != "&"
       return false unless ATOMIC_LOAD.include?(f.raw.delete('"')) && c.length == 5
+      return false if Qbe.weak_order && !Qbe.xadd && !atomic_relaxed?(c[4])
 
       # A load is plain for every order (x86 loads are acquire), so a non-constant order (a std::atomic member function
       # emitted out of line, whose order is a parameter) is a plain load too, unless the order holds a call: the order is not
       # evaluated, so a call in it would lose its effects.
       return !contains_call?(c[4]) unless head(c[4]) == "const"
       %w[0 1 2 3 4 5].include?(c[4][2].to_s)
+    end
+
+    def atomic_relaxed?(order) = head(order) == "const" && order[2].to_s == "0"
+
+    def atomic_load_op(c)
+      o = ATOMIC_LOAD_OP[c[2].raw.delete('"')[-1]]
+      Qbe.weak_order && !atomic_relaxed?(c[4]) ? "#{o[0, 2]}a#{o[2..]}" : o
     end
 
     # Whether a form (an operand or an expression) holds a call, which may have effects that dropping the call would lose.
@@ -3723,6 +3737,7 @@ end
     # __atomic_store_N (N = 1, 2, 4, 8) with a constant order: a plain store, which on x86 is already a release store. A
     # sequentially consistent store (order 5) needs a full barrier after it: a locked add of 0 (xadd) on the object, or for 1 and
     # 2 bytes on the aligned 4-byte word that holds it (adding 0 changes no byte; the word is in the object's page).
+    # Qbe.weak_order: an astore, unless it is relaxed.
     ATOMIC_STORE_OP = { "1" => "storeb", "2" => "storeh", "4" => "storew", "8" => "storel" }.freeze
 
     def atomic_store?(c)
@@ -3749,8 +3764,9 @@ end
     def atomic_store_lines(c)
       size = c[2].raw.delete('"')[-1]
       addr = op(c[3])
-      @lines << "  #{ATOMIC_STORE_OP[size]} #{op(c[4])}, #{addr}"
-      return unless atomic_store_seq_cst?(c)
+      a = Qbe.weak_order && !atomic_relaxed?(c[5]) ? "a" : ""
+      @lines << "  #{a}#{ATOMIC_STORE_OP[size]} #{op(c[4])}, #{addr}"
+      return if Qbe.weak_order || !atomic_store_seq_cst?(c)
 
       if size == "1" || size == "2"
         word = fresh

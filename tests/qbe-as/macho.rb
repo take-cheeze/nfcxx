@@ -58,14 +58,14 @@ count.to_i.times do |k|
   end
   function = lambda do |f|
     r = "#{"\t.globl\t#{f}\n#{"\t.weak_definition #{f}\n" if rand < 0.3}" if rand < 0.7}\t.p2align 2\n#{define.(f)}"
-    cfi = arm && rand < 0.7
+    cfi = rand < 0.7
     body = -> { rand(1..5).times { r << code.() } }
     if cfi
       r << "\t.cfi_startproc\n"
       lsda = rand < 0.3
       r << "\t.cfi_personality 155, #{%w[___gxx_personality_v0 ___other].sample}\n\t.cfi_lsda 16, Lda#{f}\n" if lsda
       body.()
-      case rand(4)
+      case arm ? rand(4) : rand(4) + 4
       when 0 then r << "\t.cfi_def_cfa_offset #{[16, 32, 48, 65_520, 65_536].sample}\n"
       when 1
         at = rand(2..6) * 16
@@ -77,6 +77,14 @@ count.to_i.times do |k|
           r << "\t.cfi_offset #{c}#{a}, -#{at + 8}\n\t.cfi_offset #{c}#{b}, -#{at += 16}\n"
         end
       when 2 then r << "\t.cfi_def_cfa x29, 32\n\t.cfi_offset x29, -32\n\t.cfi_offset x30, -24\n\t.cfi_remember_state\n\tnop\n\t.cfi_offset x19, -8\n\t.cfi_restore_state\n"
+      when 4 then r << "\tsubq $24, %rsp\n\t.cfi_def_cfa_offset #{[8, 32, 2040].sample}\n"
+      when 5, 6
+        r << "\tpushq %rbp\n\t.cfi_def_cfa_offset 16\n\t.cfi_offset %rbp, -16\n\tmovq %rsp, %rbp\n\t.cfi_def_cfa_register %#{rand < 0.9 ? "rbp" : "rbx"}\n"
+        body.()
+        regs = %w[rbx r12 r13 r14 r15].shuffle.take(rand(6))
+        regs << "rsi" if rand < 0.1
+        regs.each_with_index { |x, k| r << "\t.cfi_offset %#{x}, -#{(regs.size - k) * 8 + 16}\n" }
+        r << "\t.cfi_remember_state\n\tnop\n\t.cfi_def_cfa %rsp, 8\n\t.cfi_restore_state\n" if rand < 0.2
       end
       body.()
       r << "\tret\n\t.cfi_endproc\n"

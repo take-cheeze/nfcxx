@@ -89,8 +89,8 @@ For Windows (`coff.cpp`) the reference is MinGW's `as` 2.41. It takes `.section`
 reference to a place inside another COMDAT section (GNU as adds the offset twice).
 
 For macOS (`macho.cpp`) the reference is the assembler in LLVM's clang 18, for macOS 11. It takes what QBE's Apple targets write: sections with their types,
-`@PAGE`, `@PAGEOFF`, `@GOTPAGE`, `@TLVPPAGE` and `@GOTPCREL` operands, `.subsections_via_symbols`, `.weak_definition`, `.comm`, `.zerofill`, and on
-arm64 `.cfi_*`, as compact unwind entries and `__eh_frame`. Not: ELF directives, `.cfi_*` on x86-64 (QBE has no exceptions there), `.loc`, literal
+`@PAGE`, `@PAGEOFF`, `@GOTPAGE`, `@TLVPPAGE` and `@GOTPCREL` operands, `.subsections_via_symbols`, `.weak_definition`, `.comm`, `.zerofill`, and
+`.cfi_*`, as compact unwind entries and `__eh_frame`. Not: ELF directives, a frame on x86-64 that saves registers and has no `%rbp`, `.loc`, literal
 pools, AVX-512, and an AVX form whose operands clang exchanges. `pathb-cc.rb` leaves the unit to `cc -c` when `MACOSX_DEPLOYMENT_TARGET` is set, as
 the object names the version. No such object has run on a Mac yet: they are the same as clang's, and `ld64.lld` links them to the same files.
 

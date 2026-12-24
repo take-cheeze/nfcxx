@@ -155,7 +155,7 @@ struct R64Sel : Sel {
     o.a = o.afp ? use(a, k) : reg(a, k);
     out(o);
   }
-  void select1(MIns &, const Ins &) override { throw Refuse{"a conditional move"}; }
+  void select1(MIns &, const Ins &) override { throw Error{"a conditional move"}; }
 
   // ---- instructions
 
@@ -193,7 +193,6 @@ struct R64Sel : Sel {
         return out(o);
       }
     }
-    if (a < 0 && b < 0) throw Refuse{"a sum of symbols"};
     int32_t y = use(b, i.cls), x = use(a, i.cls);
     binary(MAdd, 0, i.cls, i.to, x, y);
   }
@@ -267,7 +266,7 @@ struct R64Sel : Sel {
   }
   void divide(const Ins &i) {
     if (isfp(i.cls)) {
-      if (i.op != Div) throw Refuse{"a remainder of floats"};
+      if (i.op != Div) throw Error{"a remainder of floats"};
       return alu(i, AluFdiv);
     }
     MIns o = make(MDiv, i.cls, i.to);
@@ -433,7 +432,7 @@ struct R64Sel : Sel {
         return binary(MShift, i.op, i.cls, i.to, x, y);
       }
       case Mulh: {
-        if (i.cls != L) throw Refuse{"the high half of a product of words"};
+        if (i.cls != L) throw Error{"the high half of a product of words"};
         MIns o = make(MMulh, L, i.to);
         o.sign = i.sign;
         o.b = use(i.b, L);
@@ -441,6 +440,7 @@ struct R64Sel : Sel {
         return out(o);
       }
       case Cmp: return compare(i.to, i.a, i.b, i.acls, i.cc);
+      case Xadd: case Cmpxchg1: return atomic(i);
       case Load: case Vload: return load(i.to, i.cls, i, i.sign);
       case Ext:
         if (Ins *l = loaded(i.a, p); l && l->size == i.size && !isfp(l->cls)) return load(i.to, i.cls, *l, i.sign || (i.size == 4 && i.cls == W));
@@ -460,7 +460,7 @@ struct R64Sel : Sel {
         return out(o);
       }
     }
-    throw Refuse{"an operation without a selection (" + std::to_string(i.op) + ")"};
+    throw Error{"an operation without a selection (" + std::to_string(i.op) + ")"};
   }
   void load(int32_t to, uint8_t cls, const Ins &l, bool sign) {
     MIns o = make(MLoad, cls, to);
