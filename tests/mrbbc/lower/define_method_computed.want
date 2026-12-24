@@ -1,0 +1,1 @@
+["aa", "bb", 3, true, false, "aa", "bb", [:foo, :get_a, :get_b, :sum_x, :tt_x, :tt_y], 5, 5, ["p", 1], ["q", 2], ["p", 3], [ArgumentError, "wrong number of "], [NoMethodError, "undefined method"]]

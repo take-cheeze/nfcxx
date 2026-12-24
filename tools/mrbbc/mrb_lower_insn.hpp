@@ -1249,7 +1249,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // its parameters bound as a method's (no splat of one Array argument: the prologue's strict bind). A return or a break
         // in its own body leaves the lambda (the RETURN_BLK and BREAK cases); a return in a block within it is refused.
         Params lam_params;
-        const bool lam_arity = in.op == mrb::OP_LAMBDA && body_params(body, lam_params) && lam_params.kd == 0 && !lam_params.kdict;
+        const bool lam_arity = in.op == mrb::OP_LAMBDA && body_params(body, lam_params);
         if (in.op == mrb::OP_LAMBDA) {
           for (const mrb::Insn &b : decode_lowered(body)) {
             // OP_RETURN with b == 0 is the body's final value (every body ends with one); any other return kind is explicit
@@ -1282,7 +1282,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         if (lam_arity) {
           const long min = lam_params.req + lam_params.post, max = lam_params.rest != 0 ? -1 : lam_params.len();
           c.line("(eval (call void &\"mrbbc_lambda_arity\" " + c.reg(x[0]) + " (const long " + num(min) + ") (const long " +
-                 num(max) + ")))");
+                 num(max) + ") (const long " + num(lam_params.kd) + ")))");
         }
         break;
       }
@@ -2258,10 +2258,10 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           }
           const bool sd = self_dispatch_open(c.reg(breg), true);
           Params lit_params;
-          if (lam && body_params(*lam, lit_params) && lit_params.kd == 0 && !lit_params.kdict) {
+          if (lam && body_params(*lam, lit_params)) {
             const long min = lit_params.req + lit_params.post, max = lit_params.rest != 0 ? -1 : lit_params.len();
             c.line("(eval (call void &\"mrbbc_lambda_arity\" " + c.reg(breg) + " (const long " + num(min) + ") (const long " +
-                   num(max) + ")))");
+                   num(max) + ") (const long " + num(lit_params.kd) + ")))");
           }
           if (symbol) {
             c.line("(eval (call void &\"mrbbc_sym_lambda\" " + c.reg(x[0]) + " " + c.reg(breg) + "))");
