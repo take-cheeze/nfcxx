@@ -40,7 +40,7 @@ whose checks are IR statements) are not part of it: they are already in the IR. 
 other and not with plain units, and their module is compiled as they were (no inlining, the checks on every access).
 
 The IR is not stored, with a message, for a `.cu` host unit and for the other targets
-(`--target=csky`, Mach-O: see "What is not done").
+(Mach-O: see "What is not done").
 
 ## What a link does
 
@@ -454,14 +454,42 @@ Lua (33 units, linked with `-static`) runs in all three modes. `tests/pathb-wind
 corpora, each program merged with one more unit, and `tests/pathb-windows/lto.sh` has DLLs, archives and names that clash.
 All of it ran under Wine, not on Windows.
 
+## C-SKY
+
+`nfcxx --target=csky -flto` (and `nfcc`; `-flto=thin`, `-fno-fat-lto-objects`) works as on Linux: the same section in an ELF32
+object, the toolchain's own binutils (`CSKY_PREFIX`), the same merge and passes. What differs:
+
+- **Pointers have 4 bytes**, so "Virtual calls" reads class tables of 4-byte words (the units' layout line says which).
+- **A linker script** (`-T FILE`) can name a symbol in `ENTRY`, `KEEP` or an expression. Every word of the script that can be a
+  name keeps its definition external. With a script that cannot be read, or that has an `INCLUDE`, nothing is made internal.
+- **Unwind tables** are data in a program's image. C has none here, and neither has a merged module of C units only.
+- **The inliner's limits** are those of a C-SKY compile, with `--max-tiny=8`: inlining for size.
+- **Units for another CPU** or float ABI are other groups, as are units with other options.
+
+Lua (33 units, `-Os`, 4 cores) on qemu-cskyv2, a script of calls, string formatting, sorting and matching:
+
+| | text | data | instructions |
+|---|---|---|---|
+| nfcc | 275,214 | 5,032 | 140.4 M |
+| nfcc `-flto` | 272,654 | 5,020 | 140.0 M |
+| nfcc `-flto=thin` | 274,562 | 5,028 | 140.6 M |
+| csky-elf-gcc | 217,230 | 1,816 | 39.8 M |
+
+So `-flto` gains 0.9% of the code and no speed. The distance to gcc is not the link's: 136 M of the instructions are in
+`luaV_execute`, where each bytecode copies dozens of stack slots to others (a 6 KB frame, 55 KB of code against gcc's 11 KB), with
+a `switch` as with computed `goto`. The x86-64 code of that function has the same shape (76 KB, a 5.8 KB frame).
+
+`tests/csky/run.sh` with `CSKY_LTO=full|parts|thin|slim` runs the corpora, each program merged with one more unit, and
+`tests/csky/lto.sh` has virtual calls, thread-locals, archives, linker scripts and slim objects.
+
 ## What is not done
 
 - **Other targets.** The IR travels in a section of an ELF object for x86-64 or for the 32-bit x86 target, and the link
   step runs where a driver links with `cc`: the hosted links of nfcxx and nfcc and the `--freestanding` link. The 32-bit
   target has no driver link (its programs are free-standing, linked by `ld`), so there the step is run on the linker's
   own command, `scripts/pathb-lto.rb --dir=TMP -- ld -m elf_i386 -o prog rt.o a.o b.o`, which prints the command to run
-  (`tests/lto/run.sh`); its objects are always fat. Windows x64 has a section above. Not done: C-SKY (`scripts/nfcxx-csky.rb`, its own link, no
-  toolchain at hand) and Mach-O (no macOS host at hand). A compile for those stores no IR and says so only with
+  (`tests/lto/run.sh`); its objects are always fat. Windows x64 and C-SKY have sections above. Not done: Mach-O
+  (no macOS host at hand). A compile for it stores no IR and says so only with
   `NFCXX_LTO_VERBOSE=1`.
 - **`.cu` host units** store no IR: the host half of a CUDA unit is tied to its device image.
 - **Partitions of the IR passes.** The inliner and the other passes run on the whole module in one process; only the code

@@ -7,6 +7,7 @@ on:
       - "tests/csky/**"
       - "lib/csky/**"
       - "scripts/*csky*"
+      - "scripts/pathb-lto*"
       - "be/**"
       - "3rd/qbe/csky/**"
       - ".github/workflows/csky.yml"
@@ -15,6 +16,7 @@ on:
       - "tests/csky/**"
       - "lib/csky/**"
       - "scripts/*csky*"
+      - "scripts/pathb-lto*"
       - "be/**"
       - "3rd/qbe/csky/**"
       - ".github/workflows/csky.yml"
@@ -24,9 +26,20 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # XuanTie's QEMU, the only one with a user mode for C-SKY ABI v2
+  QEMU_REPO: https://github.com/XUANTIE-RV/qemu
+  QEMU_COMMIT: 0258f62b9436e72a8d6710f924ff09b6e54d4abf
+
 jobs:
   csky:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # the suite as it is, and by link-time optimization (docs/notes/pathb-lto.md, "C-SKY")
+        lto: ["", full, parts, thin, slim]
+    name: csky${{ matrix.lto && format(' (lto {0})', matrix.lto) }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -34,7 +47,7 @@ jobs:
 
       - uses: ./.github/actions/toolchain
         with:
-          packages: python3 ruby rake
+          packages: python3 python3-venv python3-distlib ruby rake pkg-config libglib2.0-dev
 
       - name: Download the C-SKY toolchain
         run: |
@@ -43,8 +56,37 @@ jobs:
           tar -xf /tmp/csky/toolchain.tar.xz -C /tmp/csky
           echo "CSKY_PREFIX=/tmp/csky/Xuantie-800-gcc-elf-newlib-x86_64/bin/csky-unknown-elf-" >> "$GITHUB_ENV"
 
+      - name: Restore qemu-cskyv2
+        id: qemu
+        uses: actions/cache@v6
+        with:
+          path: ~/qemu-csky
+          key: qemu-cskyv2-ubuntu-24.04-${{ env.QEMU_COMMIT }}
+
+      - name: Build qemu-cskyv2
+        if: steps.qemu.outputs.cache-hit != 'true'
+        run: |
+          git init -q /tmp/qemu && cd /tmp/qemu
+          git fetch -q --depth 1 "$QEMU_REPO" "$QEMU_COMMIT" && git checkout -q FETCH_HEAD
+          mkdir build && cd build
+          ../configure --target-list=cskyv2-linux-user --disable-docs --disable-tools --disable-system --disable-werror
+          ninja qemu-cskyv2
+          mkdir -p ~/qemu-csky && cp qemu-cskyv2 ~/qemu-csky/
+
+      - name: Use qemu-cskyv2
+        run: |
+          ~/qemu-csky/qemu-cskyv2 --version
+          echo "CSKY_QEMU=$HOME/qemu-csky/qemu-cskyv2" >> "$GITHUB_ENV"
+          echo "CSKY_REQUIRED=1" >> "$GITHUB_ENV"
+
       - name: Build the Path B harness
         run: scripts/setup-pathb.sh
 
       - name: Run the C-SKY tests
+        env:
+          CSKY_LTO: ${{ matrix.lto }}
         run: tests/csky/run.sh
+
+      - name: Run the C-SKY LTO tests
+        if: matrix.lto == 'full'
+        run: tests/csky/lto.sh

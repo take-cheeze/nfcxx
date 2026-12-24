@@ -41,11 +41,11 @@ module PathbLto
   # (exported_symbols). Any other option turns that step off.
   EXPORT_WL = /\A(?:-E|--(?:no-)?export-dynamic|--export-dynamic-symbol(?:-list)?(?:=.*)?|--version-script(?:=.*)?|--dynamic-list(?:=.*)?|--dynamic-list-data|--dynamic-list-cpp-new|--dynamic-list-cpp-typeinfo|--exclude-libs(?:=.*)?|-Bsymbolic|-Bsymbolic-functions|-soname(?:=.*)?|--soname(?:=.*)?|-h|--no-undefined|--dynamic-linker(?:=.*)?|-I|-Map(?:=.*)?)\z/
   # ... whose value may be the next word
-  VALUE_WL = %w[--subsystem --out-implib --stack --image-base --export-dynamic-symbol --export-dynamic-symbol-list --version-script --dynamic-list --exclude-libs -soname --soname -h --dynamic-linker -I -Map -rpath -rpath-link].freeze
+  VALUE_WL = %w[-T --subsystem --out-implib --stack --image-base --export-dynamic-symbol --export-dynamic-symbol-list --version-script --dynamic-list --exclude-libs -soname --soname -h --dynamic-linker -I -Map -rpath -rpath-link].freeze
   PLAIN = %w[-shared -rdynamic -pthread -pie -no-pie -static -static-pie -static-libgcc -static-libstdc++ -s -w -g -pipe -m64 -nostartfiles
-             -mwindows -mconsole -municode -mthreads].freeze
-  PLAIN_RE = /\A(?:-[LlOgWf]|-std=|-march=|-mtune=|-D|-I)/
-  PLAIN_WL = /\A(?:--gc-sections|--no-gc-sections|--as-needed|--no-as-needed|-O\d|--build-id(?:=.*)?|-rpath(?:=.*)?|-rpath-link(?:=.*)?|--enable-new-dtags|--disable-new-dtags|--start-group|--end-group|-z|relro|norelro|now|lazy|noexecstack|defs|--no-undefined|--hash-style=.*|--icf=.*|--strip-all|--strip-debug|-s|-S|--threads(?:=.*)?|--no-threads|--fatal-warnings|--no-fatal-warnings|--color-diagnostics(?:=.*)?|--sort-common|--warn-common|--subsystem(?:[=,].*)?|--out-implib(?:=.*)?|--stack(?:=.*)?|--image-base(?:=.*)?|--(?:enable|disable)-(?:auto-import|runtime-pseudo-reloc)|--export-all-symbols|--exclude-all-symbols|--dynamicbase|--nxcompat|--high-entropy-va|-Bstatic|-Bdynamic|--push-state|--pop-state|-(?:static|dy|dn))\z/
+             -nostdlib -nodefaultlibs -mlittle-endian -msoft-float -mwindows -mconsole -municode -mthreads].freeze
+  PLAIN_RE = /\A(?:-[LlOgWf]|-mcpu=|-mfloat-abi=|-std=|-march=|-mtune=|-D|-I)/
+  PLAIN_WL = /\A(?:--gc-sections|--no-gc-sections|--as-needed|--no-as-needed|-O\d|--build-id(?:=.*)?|-rpath(?:=.*)?|-rpath-link(?:=.*)?|--enable-new-dtags|--disable-new-dtags|--start-group|--end-group|-z|relro|norelro|now|lazy|noexecstack|defs|--no-undefined|--hash-style=.*|--icf=.*|--strip-all|--strip-debug|-s|-S|--threads(?:=.*)?|--no-threads|--fatal-warnings|--no-fatal-warnings|--color-diagnostics(?:=.*)?|--sort-common|--warn-common|--(?:no-)?warn-(?:rwx-segments|mismatch|execstack)|--print-memory-usage|-T|-T(?:text|data|bss|rodata-segment|ldata-segment)\S*|--subsystem(?:[=,].*)?|--out-implib(?:=.*)?|--stack(?:=.*)?|--image-base(?:=.*)?|--(?:enable|disable)-(?:auto-import|runtime-pseudo-reloc)|--export-all-symbols|--exclude-all-symbols|--dynamicbase|--nxcompat|--high-entropy-va|-Bstatic|-Bdynamic|--push-state|--pop-state|-(?:static|dy|dn))\z/
 
   # The bytes of section NAME of the little-endian ELF file whose content is DATA (ELF64, or ELF32 for the i386 target), or nil
   def elf_section(data, name)
@@ -193,6 +193,43 @@ module PathbLto
     out
   end
 
+  # The binutils of the link: the host's, or those next to a cross compiler (x86_64-w64-mingw32-g++, csky-elf-g++)
+  def tool(name)
+    "#{@prefix}#{name}"
+  end
+
+  def cross_prefix(cmd)
+    return MINGW if mingw?(cmd)
+    csky?(cmd) ? cmd[0][/\A(.*-)[^-\/]+\z/, 1] : ""
+  end
+
+  # A link for bare-metal C-SKY (docs/notes/pathb-csky.md): by its toolchain's compiler driver or linker
+  def csky?(cmd)
+    File.basename(cmd[0]).match?(/\Acsky[\w-]*-(?:g\+\+|gcc|c\+\+|ld)\z/)
+  end
+
+  # The linker scripts of the command (-T FILE, as one word or two, or behind -Wl,)
+  def linker_scripts(cmd)
+    words = cmd.flat_map { |a| a.start_with?("-Wl,") ? a.split(",").drop(1) : [a] }
+    words.each_with_index.filter_map do |a, i|
+      if a == "-T" then words[i + 1]
+      elsif a.start_with?("-T") && !a.match?(/\A-T(?:text|data|bss|rodata-segment|ldata-segment)/) then a.delete_prefix("-T")
+      end
+    end
+  end
+
+  # Every word of the linker scripts that can be a symbol (ENTRY, KEEP, PROVIDE, an expression): {name => true}, or nil when
+  # one cannot be read here, or takes another file in
+  def script_names(cmd)
+    names = {}
+    linker_scripts(cmd).each do |f|
+      text = f && File.file?(f) ? File.read(f).scrub : nil
+      return nil if text.nil? || text.match?(/\bINCLUDE\b/)
+      text.scan(/[A-Za-z_.$][\w.$]*/) { |n| names[n] = true }
+    end
+    names
+  end
+
   # A link for Windows: by MinGW-w64's compiler driver or linker
   def mingw?(cmd)
     File.basename(cmd[0]).start_with?(MINGW)
@@ -220,6 +257,8 @@ module PathbLto
     cmd.each do |a|
       if skip then skip = false
       elsif raw && value then value = false
+      elsif a == "-T" then skip = true   # a linker script: what it names stays external (script_names)
+      elsif a.match?(/\A-T./) then nil
       elsif a == "-o" || a == "-L" || a == "-l" || a == "-z" || (raw && a == "-m") then skip = true
       elsif raw && a.start_with?("-") && (a =~ /\A-[Ll]./ || a == "-nostdlib" || linker_word.(a)) then nil
       elsif !a.start_with?("-") || PLAIN.include?(a) then nil
@@ -260,7 +299,7 @@ module PathbLto
   # library of the link refers to. nil when nm fails.
   def exported_symbols(file)
     return exported_by_dll(file) if File.binread(file, 2) == "MZ"
-    text, st = Open3.capture2("nm", "-D", "-P", file, err: File::NULL)
+    text, st = Open3.capture2(tool("nm"), "-D", "-P", file, err: File::NULL)
     return nil unless st.success?
     text.each_line.to_h { |l| [l[/\A\S+/].to_s.sub(/@.*\z/, ""), true] }
   rescue SystemCallError
@@ -330,7 +369,7 @@ module PathbLto
       dynamic = head.start_with?("\x7fELF".b) && File.binread(f, 2, 16).to_s.unpack1("S<") == 3
       coff = head.start_with?(COFF)
       next unless dynamic || coff || head.start_with?("\x7fELF".b) || head == "!<arch>\n"   # a linker script names files the trace lists
-      text, st = Open3.capture2(@mingw ? "#{MINGW}nm" : "nm", dynamic ? "-D" : "-g", "-P", f, err: File::NULL)
+      text, st = Open3.capture2(tool("nm"), dynamic ? "-D" : "-g", "-P", f, err: File::NULL)
       return nil unless st.success? || !text.empty?
       skipped = skip[f] || {}
       on = true
@@ -355,6 +394,14 @@ module PathbLto
   # [archive, member]); joined: it is part of a merged module; obj: the object compiled from it alone (a slim unit that did
   # not join).
   Unit = Struct.new(:pos, :label, :ir, :member, :helpers, :slim, :owner, :path, :joined, :obj, :why)
+
+  # FLAGS for the compile of UNITS. C-SKY: C alone gets no unwind tables, as in its own compile (they are data that a
+  # program's image carries); a module with a C++ unit in it has them for all its functions.
+  def c_flags(flags, units)
+    list = flags.split("\x1f")
+    return flags if !list.include?("--target=csky") || list.include?("--lto-c")
+    units.all? { |u| u.ir[0, 4096][/\A\(ir-module "((?:[^"\\]|\\.)*)"/, 1].to_s.end_with?(".c") } ? "#{flags}\x1f--lto-c" : flags
+  end
 
   def pathb_cc
     ENV["NFCXX_PATHB_CC"].to_s.empty? ? [RbConfig.ruby, File.join(ROOT, "scripts", "pathb-cc.rb")] : [ENV["NFCXX_PATHB_CC"]]
@@ -456,12 +503,13 @@ module PathbLto
     return join_coff(parts, obj, prefix) if fl.include?(MINGW_FLAG)
     parts.each do |p|
       next unless File.size?("#{p}.globalize")
-      return "objcopy failed" unless system("objcopy", "--globalize-symbols=#{p}.globalize", "#{p}.o", err: File::NULL)
+      return "objcopy failed" unless system(tool("objcopy"), "--globalize-symbols=#{p}.globalize", "#{p}.o", err: File::NULL)
     end
     emulation = fl.include?("--i386") || fl.include?("--target=linux_i686") ? ["-m", "elf_i386"] : []
-    return "ld -r failed" unless system("ld", "-r", *emulation, "-o", obj, *parts.map { |p| "#{p}.o" }, err: File::NULL)
+    emulation << "--no-warn-mismatch" if fl.any? { |f| f.match?(/\A--csky-cpu=ck803ef?\z/) }   # (scripts/nfcxx-csky.rb)
+    return "ld -r failed" unless system(tool("ld"), "-r", *emulation, "-o", obj, *parts.map { |p| "#{p}.o" }, err: File::NULL)
     return nil unless File.size?("#{prefix}.localize")
-    system("objcopy", "--localize-symbols=#{prefix}.localize", obj, err: File::NULL) ? nil : "objcopy failed"
+    system(tool("objcopy"), "--localize-symbols=#{prefix}.localize", obj, err: File::NULL) ? nil : "objcopy failed"
   end
 
   # ... for Windows: OBJ is an archive of the parts, which the link takes whole (link_words), and not one object: MinGW's
@@ -628,6 +676,8 @@ module PathbLto
 
   def rewrite(cmd, dir)
     @mingw = mingw?(cmd)
+    @prefix = cross_prefix(cmd)
+    ENV["CSKY_PREFIX"] = @prefix if csky?(cmd)   # (the units' compiles take the same toolchain)
     # (a DLL exports every global name unless told which, and the names that cross the cuts of a module are global there)
     @whole = @mingw && (cmd & %w[-shared -mdll --shared -Wl,--export-all-symbols]).any?
     FileUtils.mkdir_p(dir)
@@ -695,6 +745,7 @@ module PathbLto
     place = Hash.new { |h, k| h[k] = [] }   # position => the objects that go there
     failed = false
     groups.each_with_index do |(flags, units), g|
+      flags = c_flags(flags, units)
       units = units.sort_by.with_index { |u, k| [u.pos, k] }   # the link's order
       units.each_with_index do |u, k|
         u.path = File.join(dir, "g#{g}u#{k}.ir")
@@ -723,7 +774,10 @@ module PathbLto
         named = named_symbols(files.reject { |f| own[f] } + set.map { |u| helper[u] }.compact, skip)
         exported = exported_symbols(File.join(dir, "trace.out"))
         next nil unless named && exported
+        scripts = script_names(cmd)
+        next nil unless scripts
         named.merge!(exported)
+        named.merge!(scripts)
         list = File.join(dir, "lto#{g}.named")
         File.write(list, named.keys.join("\n") + "\n")
         list
@@ -755,7 +809,7 @@ module PathbLto
           break
         end
         list = why_not ? nil : named_list.(active)
-        note("nm failed on a file of the link: no definition is made internal") if !why_not && list.nil?
+        note("nm failed on a file of the link, or a linker script could not be read whole: no definition is made internal") if !why_not && list.nil?
         report, st = merge_cmd(merged, active.map(&:path), list ? ["--internalize=#{list}"] : [])
         lines = report.lines.map(&:chomp)
         ok = []
@@ -804,7 +858,7 @@ module PathbLto
         Thread.new do
           while (u = queue.shift)
             obj = "#{u.path.delete_suffix(".ir")}.o"
-            err = compile_ir(u.path, flags, obj)
+            err = compile_ir(u.path, c_flags(flags, [u]), obj)
             if err
               warn("nfcxx: -flto: #{u.label}: its IR did not compile (#{err}), and the object has no code (-fno-fat-lto-objects)")
               failed = true
@@ -827,7 +881,7 @@ module PathbLto
     gone = all.group_by(&:owner).select { |_, us| us.all? { |u| u.joined || u.obj } }
     # an archive some of whose members are gone: a copy without them takes its place
     copies = {}
-    ar_tool = @mingw ? "#{MINGW}ar" : "ar"
+    ar_tool = tool("ar")
     gone.keys.select { |o| o.size == 2 }.group_by(&:first).each_with_index do |(ar, owners), n|
       names = owners.map { |o| o[1] }
       copy = File.join(dir, "a#{n}", File.basename(ar))

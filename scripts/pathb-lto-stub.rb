@@ -1,6 +1,6 @@
 #!/usr/bin/env ruby
 # Path B link-time optimization: the assembly of a slim object (-fno-fat-lto-objects, docs/notes/pathb-lto.md).
-#   scripts/pathb-lto-stub.rb -o OUT.s --payload=FILE.gz [--helpers=FILE.o] [--target=mingw64] UNIT.ir
+#   scripts/pathb-lto-stub.rb -o OUT.s --payload=FILE.gz [--helpers=FILE.o] [--target=mingw64|csky] UNIT.ir
 # A slim object has the unit's IR (section .nfcxx.lto, the bytes of FILE.gz) and no code: the link compiles it. What it does
 # have is the unit's symbols, so that the linker treats it as it would the compiled object when scripts/pathb-lto.rb asks it
 # which archive members a link takes and which files name which symbols:
@@ -9,7 +9,8 @@
 #     that never runs), weak when the unit declares it weak.
 # Only what an external definition reaches counts, as scripts/pathb-ir-opt.rb --prune-unused keeps it: an inline function
 # of a header that nothing uses is not compiled, so what it refers to is not needed.
-# --target=mingw64: the assembly of a COFF object (coff below).
+# --target=mingw64: the assembly of a COFF object (coff below). --target=csky: bare-metal C-SKY,
+# where an undefined symbol is a word of data and a thread-local X is __emutls_v.X.
 # Exit status: 0 written; 3 the IR has a form the merge does not know (the caller then builds an ordinary object); 2 usage.
 require_relative "pathb-lto-merge"
 
@@ -55,11 +56,13 @@ module PathbLtoStub
     helpers = nil
     file = nil
     windows = false
+    csky = false
     argv.each_with_index do |a, i|
       if a == "-o" then out = argv[i + 1]
       elsif a.start_with?("--payload=") then payload = a.delete_prefix("--payload=")
       elsif a.start_with?("--helpers=") then helpers = a.delete_prefix("--helpers=")
       elsif a == "--target=mingw64" then windows = true
+      elsif a == "--target=csky" then csky = true
       elsif i > 0 && argv[i - 1] == "-o" then nil
       else file = a
       end
@@ -148,6 +151,10 @@ module PathbLtoStub
     data = +""
     tdata = +""
     emit = lambda do |name, kind, weak|
+      if csky && kind == :tls
+        kind = :object
+        name = "\"__emutls_v.#{name[1..]}"
+      end
       into = kind == :function ? text : (kind == :tls ? tdata : data)
       type = kind == :function ? "@function" : (kind == :tls ? "@tls_object" : "@object")
       into << "\t#{weak ? ".weak" : ".globl"} #{sym(name)}\n\t.type #{sym(name)}, #{type}\n#{sym(name)}:\n"
@@ -180,13 +187,20 @@ module PathbLtoStub
     end
     refs.each_key do |name|
       next if defined[name]
+      if csky
+        name = "\"__emutls_v.#{name[1..]}" if thread[name]
+        data << (weak_decl[name] ? "\t.weak #{sym(name)}\n" : "") << "\t.balign 4\n\t.long #{sym(name)}\n"
+        next
+      end
       text << "\t.weak #{sym(name)}\n" if weak_decl[name]
       text << "\tmovq #{sym(name)}@#{thread[name] ? "gottpoff" : "GOTPCREL"}(%rip), %rax\n"
     end
     # A slim object linked as it is would give a program of empty functions. This symbol, which nothing defines, makes such
     # a link fail by name; scripts/pathb-lto.rb defines it for the one link it runs on the slim objects themselves.
-    text << "\tmovq #{NEEDS_FLTO}@GOTPCREL(%rip), %rax\n"
-    s << "\t.text\n" << text << "\tret\n"
+    if csky then data << "\t.balign 4\n\t.long #{NEEDS_FLTO}\n"
+    else text << "\tmovq #{NEEDS_FLTO}@GOTPCREL(%rip), %rax\n"
+    end
+    s << "\t.text\n" << text << (csky ? "\trts\n" : "\tret\n")
     s << "\t.data\n" << data unless data.empty?
     s << "\t.section .tdata,\"awT\",@progbits\n" << tdata unless tdata.empty?
     s << "\t.section .note.GNU-stack,\"\",@progbits\n"

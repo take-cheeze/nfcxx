@@ -27,7 +27,8 @@ The front end is EDG's `linux_csky` target configuration (3rd/edg): ILP32, plain
 
 The driver takes `-c`, `-o`, `-I -D -U -include -isystem -std= -g` and, when linking, what csky-elf-g++ takes (objects,
 `-T`, `-nostartfiles`, `-l`, `-L`, `-Wl,`). It adds `libnfcxxcsky.a` (`lib/csky`). Startup code, the linker script and
-system calls are the program's.
+system calls are the program's. `-flto`, `-flto=thin` and `-fno-fat-lto-objects` optimize at the link
+(`docs/notes/pathb-lto.md`, "C-SKY").
 
 ## DSP and FPU
 
@@ -69,4 +70,15 @@ Define `nfcxx_atomic_lock` and `nfcxx_atomic_unlock` to lock differently.
 ## Tests
 
 `tests/csky/run.sh` builds tests/cases and tests/c with nfcxx and with csky-elf-g++ and runs both on XuanTie's
-qemu-cskyv2 (user mode: `CSKY_QEMU`).
+qemu-cskyv2 (user mode: `CSKY_QEMU`). Without the emulator or the toolchain it is skipped, or fails when `CSKY_REQUIRED` is
+set, as in CI. The emulator is XuanTie's fork of QEMU, built in about a minute (it needs glib and Python's `distlib`):
+
+```sh
+git clone --depth 1 https://github.com/XUANTIE-RV/qemu && mkdir qemu/build && cd qemu/build
+../configure --target-list=cskyv2-linux-user --disable-docs --disable-tools --disable-system --disable-werror
+ninja qemu-cskyv2 && export CSKY_QEMU=$PWD/qemu-cskyv2
+```
+
+The prebuilt toolchain above is configured with `--enable-sjlj-exceptions`: its libraries have no `_Unwind_Resume` and no
+`__gxx_personality_v0`, which the code of nfcxx for a C++ function with a cleanup or a handler calls. A program that needs them
+does not link with it, and the suite counts it as `no-eh` (13 cases), not as passed.
