@@ -892,7 +892,7 @@ int cmdHash() {
 
 int storeGc(int lockFd) {
   if (flock(lockFd, LOCK_EX | LOCK_NB) < 0) {
-    logMsg("waiting for other nfcxx nix processes to end...");
+    logMsg("waiting for other nix processes to end...");
     flock(lockFd, LOCK_EX);
   }
   StrSet live;
@@ -933,6 +933,31 @@ int storeGc(int lockFd) {
       add(all.substr(p, e - p));
     }
   }
+  // what running processes of stock Nix use: each has a list of paths, locked while it lives. They add to it only while nobody
+  // collects. A path can be one that is being made, with files beside it that have the same hash part in their names.
+  StrSet busy;
+  for (auto &n : listDir("/nix/var/nix/temproots")) {
+    Str f = "/nix/var/nix/temproots/" + n;
+    int fd = open(f.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) continue;
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) {   // its process is gone
+      unlink(f.c_str());
+      if (write(fd, "d", 1) < 0) {}
+    } else {
+      Str all = readFile(f);
+      for (size_t p = 0, e; (e = all.find('\0', p)) != Str::npos; p = e + 1) {
+        Str s = all.substr(p, e - p);
+        if (isStorePath(s)) busy.insert(s.substr(11, 32)), add(s);
+      }
+    }
+    close(fd);
+  }
+  auto locked = [](const Str &p) {
+    int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    bool r = fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) < 0;
+    if (fd >= 0) close(fd);
+    return r;
+  };
   live = store.closure(live);
   StrSet dead;
   uint64_t bytes = 0;
@@ -943,10 +968,11 @@ int storeGc(int lockFd) {
   } else {
     store.remove(dead);
     for (auto &n : listDir(storeDir))   // left by interrupted runs
-      if (n != ".links" && !live.count(storeDir + "/" + n)) removeAll(storeDir + "/" + n);
-    for (auto *d : {"/nix/var/nix/tmp", "/nix/var/nix/builds"})
-      if (exists(d))
-        for (auto &n : listDir(d)) removeAll(Str(d) + "/" + n);
+      if (n != ".links" && !live.count(storeDir + "/" + n) && !busy.count(n.substr(0, 32)) && !locked(storeDir + "/" + n)) removeAll(storeDir + "/" + n);
+    for (Str d : {"/nix/var/nix/tmp/", "/nix/var/nix/builds/nfcxx-"})   // stock Nix has its own folders in builds
+      if (exists(dirName(d + "x")))
+        for (auto &n : listDir(dirName(d + "x")))
+          if (Str f = dirName(d + "x") + "/" + n; startsWith(f, d)) removeAll(f);
   }
   printf("%zu store paths %s, %.1f MiB\n", dead.size(), A.dryRun ? "would be deleted" : "deleted", (double)bytes / 1048576);
   return 0;
@@ -1042,6 +1068,7 @@ Json profileInstall(const Json &q) {
   Str type = "source";
   for (auto &r : i.refs) type += ":" + r;
   i.path = makeStorePath(type, i.hash, "profile"), i.ca = "fixed:r:sha256:" + i.hash.base32();
+  PathLock l(i.path);
   if (!store.valid(i.path)) installPath(x, i.path), store.registerPaths({i});
   return Json(i.path);
 }

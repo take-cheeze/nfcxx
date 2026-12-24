@@ -235,6 +235,22 @@ FileLock::FileLock(const Str &path) {
 FileLock::~FileLock() {
   if (fd >= 0) close(fd);
 }
+PathLock::PathLock(const Str &storePath) : path(storePath + ".lock") {
+  for (;;) {
+    fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) sysErr("opening lock file '" + path + "'");
+    while (flock(fd, LOCK_EX) < 0)
+      if (errno != EINTR) sysErr("locking '" + path + "'");
+    struct stat st;
+    if (fstat(fd, &st) == 0 && !st.st_size && st.st_nlink) return;
+    close(fd);   // its holder deleted it while we waited
+  }
+}
+PathLock::~PathLock() {
+  unlink(path.c_str());
+  if (write(fd, "d", 1) < 0) {}   // tells who waits for this file that it is not the lock any more
+  close(fd);
+}
 
 // --- hashes ---
 static const char b32chars[] = "0123456789abcdfghijklmnpqrsvwxyz";

@@ -75,6 +75,22 @@ the reference (`git+https://...?submodules=1&lfs=1`):
 
 Files are always those of the commit, without line-end conversion or filters.
 
+## Several processes, and stock Nix on the same store
+
+Any number of `nfcxx nix` processes can use one store. Within one, `max-jobs` (`-j`; up to 4 by default) derivations are built and
+`max-substitution-jobs` (16) paths downloaded at a time; evaluation is one thread. What two processes both need is built or downloaded once.
+
+The database is Nix's (schema 10), and so are the locks, so stock Nix and its daemon can work on the store at the same time
+(`local?root=DIR`):
+
+- `PATH.lock` beside a store path, while it is made. Downloads are registered in groups later, under the same locks again.
+- `gc.lock`: shared by each of our commands while it runs, so no collector works meanwhile; a program that `run`, `shell` or `develop`
+  started does not hold it. Our collector takes it alone, and keeps what the files in `temproots` list, which stock Nix's processes write,
+  files that are locked, and folders in `builds` that are not ours (`nfcxx-*`).
+- `db/big-lock`: shared, so that a newer Nix does not change the schema under a running command.
+
+`nfcxx nix` is no client of the daemon, so a store that only the daemon may write to (`/nix` of a multi-user installation) is not usable.
+
 ## Checked against stock Nix 2.34.6
 
 `tests/nix/run.sh` compares with recorded store paths, and with the `nix` on the PATH when there is one: derivation paths of nixpkgs

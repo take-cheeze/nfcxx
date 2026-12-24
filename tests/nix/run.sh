@@ -239,6 +239,43 @@ $N store gc > gc.out 2>&1
 [ -e "$kept" ] && [ ! -e "$NFCXX_NIX_STORE$lost" ] && ok "gc" || bad "gc" "$(cat gc.out)"
 eq "build after gc" BIG "$(out file)"
 
+# --- one store for several processes, stock Nix's too -------------------------------------------------------------------
+cat > s.nix <<'F'
+n: let sh = name: script: derivation { inherit name; system = builtins.currentSystem; builder = "/bin/sh"; PATH = "/bin"; args = [ "-e" "-c" script ]; };
+  dep = sh "dep${n}" "echo ${n} > $out"; in {
+  same = sh "same${n}" "sleep 1; echo ${n} > $out";
+  long = sh "long${n}" "read x < ${dep}; sleep 3; read x < ${dep}; echo $x > $out"; }
+F
+st=$NFCXX_NIX_STORE/nix; ours() { $N build --no-link --print-out-paths --impure --expr "(import $tmp/s.nix \"$1\").$2" 2>&1; }
+# Nix's lock of a path: we wait for it, also when its holder deletes the file as Nix does
+p=$($N eval --raw --impure --expr "(import $tmp/s.nix \"a\").same.outPath"); l=$NFCXX_NIX_STORE$p.lock
+(exec 9<>$l; flock 9; touch held; sleep 2; touch freed; rm $l; printf d >&9) & until [ -e held ]; do sleep 0.05; done
+ours a same > same.out; [ -e freed ] && ok "waits for Nix's lock" || bad "waits for Nix's lock" "$(cat same.out)"
+[ -z "$(ls $st/store | grep 'lock$')" ] && ok "no lock is left" || bad "no lock is left" "$(ls $st/store | grep 'lock$')"
+wait
+# what a Nix process lists as in use, its unfinished files, and what it left
+a=$($N store add-file s.nix); b=$($N store add-file b.nix); h=0123456789abcdfghijklmnpqrsvwxyz; mkdir -p $st/var/nix/builds/nix-1-2 $st/store/tmp-1-2 $st/store/tmp-3-4
+printf '%s\0' "$a" "/nix/store/$h-x" > $st/var/nix/temproots/1; printf '%s\0' "$b" > $st/var/nix/temproots/2; touch $st/store/$h-x.lock $st/store/${h/01/10}-y.lock
+flock $st/var/nix/temproots/1 flock $st/store/tmp-1-2 $N store gc > gc.out 2>&1
+eq "gc and stock Nix's processes" "kept kept kept kept gone gone gone gone" "$(for f in store/${a##*/} store/$h-x.lock store/tmp-1-2 var/nix/builds/nix-1-2 store/${b##*/} store/${h/01/10}-y.lock store/tmp-3-4 var/nix/temproots/2; do [ -e $st/$f ] && echo kept || echo gone; done | xargs)"
+rm -r $st/var/nix/temproots/1 $st/var/nix/builds/nix-1-2 $st/store/tmp-1-2
+if command -v nix >/dev/null; then   # its daemon
+  X="nix --extra-experimental-features nix-command"; export NIX_DAEMON_SOCKET_PATH=$tmp/sock
+  (export NIX_REMOTE="local?root=$NFCXX_NIX_STORE" NIX_CONFIG="$NIX_CONFIG
+build-users-group ="; exec $X daemon > daemon.log 2>&1) & daemon=$!
+  until [ -S sock ] || ! kill -0 $daemon; do sleep 0.1; done
+  theirs() { $X build --store "unix://$NIX_DAEMON_SOCKET_PATH" --no-link --print-out-paths --impure --expr "(import $tmp/s.nix \"$1\").$2" 2>&1; }
+  js=(); for i in 1 2 3 4; do ours $i same > o$i & js+=($!); theirs $i same > t$i & js+=($!); done; wait "${js[@]}"
+  eq "daemon: the same path at once" "$(for i in 1 2 3 4; do tail -n1 o$i; done)" "$(for i in 1 2 3 4; do tail -n1 t$i; done)"
+  eq "daemon: built by one of the two" 1111 "$(for i in 1 2 3 4; do cat o$i t$i | grep -c "^building" | tr -d '\n'; done)"
+  theirs g long > t & j=$!; until grep -q "building.*long" t; do sleep 0.1; done; sleep 0.5; $N store gc > gc.out 2>&1; wait $j
+  has "daemon: our gc during its build" "-longg" "$(tail -n1 t)"
+  ours h long > o & j=$!; until grep -q "building.*long" o; do sleep 0.1; done; $X store gc --store "unix://$NIX_DAEMON_SOCKET_PATH" > gc.out 2>&1; wait $j
+  has "daemon: its gc during our build" "-longh" "$(tail -n1 o)"
+  kill $daemon; unset NIX_DAEMON_SOCKET_PATH
+  eq "daemon: the store is whole" 0 "$($X store verify --all --no-trust --store "local?root=$NFCXX_NIX_STORE" > verify 2>&1; echo $?)"
+fi
+
 # --- an ordinary user --------------------------------------------------------------------------------------------------
 if [ "$(id -u)" = 0 ] && command -v setpriv >/dev/null; then
   u=$tmp/user; mkdir $u; cp $N b.nix $u/; chown -R 65534:65534 $u; chmod 755 $tmp

@@ -221,11 +221,15 @@ void queryNarInfos(const StrSet &paths) {
   for (auto &p : todo) narInfos[p] = {};
 }
 
-Str lockFor(const Str &p) { return "/nix/var/nix/nfcxx-lock/" + p.substr(11, 32); }
+ino_t inodeOf(const Str &p) {
+  struct stat st;
+  return lstat(p.c_str(), &st) < 0 ? 0 : st.st_ino;
+}
 
+// puts the path in place; registerCopies() makes it valid
 void download(const NarInfo &n) {
   const Str &p = n.info.path;
-  FileLock l(lockFor(p));
+  PathLock l(p);
   if (store.valid(p)) return;
   if (exists(p)) {   // copied by a run that was stopped before it registered the path
     uint64_t size;
@@ -267,6 +271,22 @@ void download(const NarInfo &n) {
       if (attempt == 3) throw Error("cannot copy '" + p + "' from '" + n.cache + "': " + e.what());
       sleep((unsigned)attempt);
     }
+}
+
+// Registers downloaded paths, given in the order of their references, with the inode of each. They were not locked since
+// the download, so another process, not knowing them, can have replaced them.
+void registerCopies(const std::vector<PathInfo> &infos, const std::map<Str, ino_t> &inodes) {
+  const size_t part = 64;   // locks, so open files, at a time
+  for (size_t from = 0; from < infos.size(); from += part) {
+    std::vector<PathInfo> now(infos.begin() + (long)from, infos.begin() + (long)std::min(from + part, infos.size()));
+    std::map<Str, std::unique_ptr<PathLock>> locks;   // taken in the order of their names, as everywhere
+    for (auto &i : now) locks[i.path];
+    for (auto &[p, l] : locks) l = std::make_unique<PathLock>(p);
+    std::erase_if(now, [](const PathInfo &i) { return store.valid(i.path); });
+    for (auto &i : now)
+      if (inodeOf(i.path) != inodes.at(i.path)) throw Error("path '" + i.path + "' was replaced by another process while it was copied; run the command again");
+    store.registerPaths(now);
+  }
 }
 
 // --- the sandbox ---
@@ -539,7 +559,7 @@ struct TmpBuild {   // kept when asked: a failed build's directory
   bool keep = false;
   TmpBuild() {
     mkdirs("/nix/var/nix/builds");
-    Str t = "/nix/var/nix/builds/nix-build-XXXXXX";
+    Str t = "/nix/var/nix/builds/nfcxx-XXXXXX";
     if (!mkdtemp(t.data())) sysErr("creating a build directory");
     path = t;
   }
@@ -626,11 +646,11 @@ void fetchurlBuiltin(const Derivation &d, const Str &out, const std::function<vo
 
 void buildDrv(const Str &drvPath, bool check) {
   const Derivation &d = store.readDrv(drvPath);
-  std::vector<std::unique_ptr<FileLock>> locks;
+  std::vector<std::unique_ptr<PathLock>> locks;
   {
-    std::map<Str, Str> l;
-    for (auto &[k, o] : d.outputs) l[lockFor(o.path)];
-    for (auto &[f, x] : l) locks.push_back(std::make_unique<FileLock>(f));
+    StrSet l;
+    for (auto &[k, o] : d.outputs) l.insert(o.path);
+    for (auto &p : l) locks.push_back(std::make_unique<PathLock>(p));
   }
   bool all = true;
   for (auto &[k, o] : d.outputs) all &= store.valid(o.path);
@@ -1017,6 +1037,7 @@ static void realiseOnce(const StrSet &want, const BuildOpts &opt) {
     std::stable_sort(order.begin(), order.end(), [](auto &a, auto &b) { return narInfos[a]->fileSize > narInfos[b]->fileSize; });   // large ones first
     std::mutex mu;
     StrSet done;
+    std::map<Str, ino_t> inodes;
     Strs failedCopies;
     std::function<void()> flush = [&] {
       std::vector<PathInfo> reg;
@@ -1033,7 +1054,7 @@ static void realiseOnce(const StrSet &want, const BuildOpts &opt) {
         }
       }
       if (reg.empty()) return;
-      store.registerPaths(reg);
+      registerCopies(reg, inodes);
       for (auto &p : now) done.erase(p), copy.erase(p);
     };
     size_t left = order.size();
@@ -1047,6 +1068,7 @@ static void realiseOnce(const StrSet &want, const BuildOpts &opt) {
           throw;
         }
         std::lock_guard<std::mutex> g(mu);
+        inodes[order[i]] = inodeOf(order[i]);
         done.insert(order[i]);
         if (--left % 16 == 0) flush();
       });

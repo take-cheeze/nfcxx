@@ -61,6 +61,13 @@ struct FileLock {   // an advisory lock between processes, held for the object's
   explicit FileLock(const Str &path);
   ~FileLock();
 };
+struct PathLock {   // Nix's own lock on a store path, which its daemon takes too: PATH.lock, gone when it is released
+  Str path;
+  int fd = -1;
+  explicit PathLock(const Str &storePath);
+  ~PathLock();
+  PathLock(const PathLock &) = delete;
+};
 
 // --- hashes ---
 struct Hash {

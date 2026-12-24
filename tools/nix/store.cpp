@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <sqlite3.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -438,6 +439,13 @@ void Store::open() {
   for (auto *s : {"/nix/var/nix/gcroots/auto", "/nix/var/nix/profiles", "/nix/var/nix/temproots"}) mkdirs(s);
   Str schema = d + "/schema";
   FileLock l("/nix/var/nix/nfcxx-lock/db");
+  // shared as long as this process runs: a newer Nix wants it alone to change the schema
+  int big = ::open((d + "/big-lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (big < 0) sysErr("opening the store database's lock");
+  if (flock(big, LOCK_SH | LOCK_NB) < 0) {
+    logMsg("waiting for the store's database to be upgraded...");
+    flock(big, LOCK_SH);
+  }
   if (exists(schema) && trim(readFile(schema)) != "10") throw Error("the store's database has schema version " + trim(readFile(schema)) + ", not 10");
   sqlite3 *h;
   if (sqlite3_open_v2((d + "/db.sqlite").c_str(), &h, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK)
@@ -587,13 +595,11 @@ void installPath(const Str &tmp, const Str &path) {
     utimensat(AT_FDCWD, path.c_str(), t, AT_SYMLINK_NOFOLLOW);
   }
 }
-static Str lockName(const Str &p) { return "/nix/var/nix/nfcxx-lock/" + baseName(p).substr(0, 32); }
-
 Str Store::addText(const Str &name, const Str &text, const StrSet &refs) {
   Hash h = hashString("sha256", text);
   Str p = makeTextPath(name, h, refs);
   if (valid(p)) return p;
-  FileLock l(lockName(p));
+  PathLock l(p);
   if (valid(p)) return p;
   TmpDir t;
   writeFile(t.path + "/x", text);
@@ -617,7 +623,7 @@ Str Store::addPath(const Str &name, const Str &src, bool rec, const Str &algo, c
   }();
   Str p = makeFixedPath(rec, h, name);
   if (valid(p)) return p;
-  FileLock l(lockName(p));
+  PathLock l(p);
   if (valid(p)) return p;
   TmpDir t;
   if (rec && !filter && startsWith(src, "/nix/var/nix/tmp/") && rename(src.c_str(), (t.path + "/x").c_str()) == 0) i.hash = nh;   // a download of ours: moved
