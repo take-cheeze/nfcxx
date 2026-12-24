@@ -821,7 +821,8 @@ static BigLink *big_objects = NULL;
 static char **pool_chunks = NULL; /* every chunk, the current one last (its cells end at pool_next) */
 static size_t pool_nchunks = 0, pool_cap = 0;
 
-static int pool_chunk_add(char *c) {
+/* room for one more in pool_chunks */
+static int pool_chunk_room(void) {
   if (pool_nchunks == pool_cap) {
     size_t cap = pool_cap ? pool_cap * 2 : 16;
     char **n = realloc(pool_chunks, cap * sizeof *n);
@@ -829,9 +830,47 @@ static int pool_chunk_add(char *c) {
     pool_chunks = n;
     pool_cap = cap;
   }
-  pool_chunks[pool_nchunks++] = c;
   return 1;
 }
+
+/* POOL_BLOCKS: past the first POOL_BLOCKS_AFTER bytes a program on Linux cuts its chunks from blocks of a huge page's size and
+ * alignment, which the kernel is asked to back with one: a page fault for each 4 KiB was a seventh of the time of the
+ * translator scripts/monomir-to-pathb.rb. The walking pool gives no chunk back, so none has to be malloc's own.
+ * -DMRBBC_POOL_BLOCKS=0 takes every chunk from malloc. */
+#ifndef MRBBC_POOL_BLOCKS
+#if defined(__linux__) && UINTPTR_MAX > 0xffffffffu
+#define MRBBC_POOL_BLOCKS 1
+#else
+#define MRBBC_POOL_BLOCKS 0
+#endif
+#endif
+#if MRBBC_POOL_BLOCKS
+#include <sys/mman.h>
+#define POOL_BLOCK ((size_t)2 << 20)
+#ifndef MRBBC_POOL_BLOCKS_AFTER
+#define MRBBC_POOL_BLOCKS_AFTER ((size_t)4 << 20)
+#endif
+static char *pool_chunk_new(void) {
+  static char *next, *end;
+  char *c;
+  if ((size_t)(end - next) < POOL_CHUNK && pool_nchunks * POOL_CHUNK + 1 > MRBBC_POOL_BLOCKS_AFTER && POOL_CHUNK <= POOL_BLOCK) {
+    void *b = NULL;
+    if (posix_memalign(&b, POOL_BLOCK, POOL_BLOCK) == 0) {
+#ifdef MADV_HUGEPAGE
+      (void)madvise(b, POOL_BLOCK, MADV_HUGEPAGE);  /* (a kernel without huge pages gives the small ones) */
+#endif
+      next = b;
+      end = next + POOL_BLOCK;
+    }
+  }
+  if ((size_t)(end - next) < POOL_CHUNK) return malloc(POOL_CHUNK);
+  c = next;
+  next += POOL_CHUNK;
+  return c;
+}
+#else
+static char *pool_chunk_new(void) { return malloc(POOL_CHUNK); }
+#endif
 
 static void *raw_alloc(size_t n, unsigned *block) {
   size_t k, sz;
@@ -851,12 +890,9 @@ static void *raw_alloc(size_t n, unsigned *block) {
     return p;
   }
   if ((size_t)(pool_end - pool_next) < sz) {
-    char *chunk = malloc(POOL_CHUNK);
-    if (chunk == NULL) return NULL;
-    if (!pool_chunk_add(chunk)) {
-      free(chunk);
-      return NULL;
-    }
+    char *chunk;
+    if (!pool_chunk_room() || (chunk = pool_chunk_new()) == NULL) return NULL;
+    pool_chunks[pool_nchunks++] = chunk;
     /* the rest of the old chunk: free cells (kind 0, their size in block) of the sizes it holds, the biggest first */
     while ((size_t)(pool_end - pool_next) >= POOL_G) {
       size_t left = (size_t)(pool_end - pool_next) / POOL_G, j = left > POOL_SMALL / POOL_G ? POOL_SMALL / POOL_G : left;
