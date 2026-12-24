@@ -1,0 +1,98 @@
+// The layers layers.cpp runs, their data, and a plain convolution of them. The host computes the answers with this too
+// (-DEXPECTED: a program that writes them), so that the board gets only those.
+#include "driver.h"
+
+static uint32_t random_state = 1;
+static uint32_t random_bits() {
+    random_state ^= random_state << 13, random_state ^= random_state >> 17, random_state ^= random_state << 5;
+    return random_state;
+}
+static int pick(int low, int high) { return low + (int)(random_bits() % (uint32_t)(high - low + 1)); }
+
+struct Named {
+    const char *name;
+    Layer l;
+};
+//    width height channels kernels kw kh sx sy left right top bottom pad clip bias_shift shift relu
+static const Named named[] = {
+    {"3x3, 16 to 16 channels", {16, 16, 16, 16, 3, 3, 1, 1, 1, 1, 1, 1, 0, 0, 0, 10, true}},
+    {"3x3, 1 to 8, stride 2", {28, 28, 1, 8, 3, 3, 2, 2, 1, 1, 1, 1, -128, 0, 2, 9, true}},
+    {"3x3, 32 to 32", {32, 32, 32, 32, 3, 3, 1, 1, 1, 1, 1, 1, 0, 0, 0, 11, true}},   // split by lines
+    {"3x3, 64 to 64", {8, 8, 64, 64, 3, 3, 1, 1, 1, 1, 1, 1, 0, 2, 0, 9, false}},     // split by kernels
+    {"1x1, 64 to 64", {28, 28, 64, 64, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 9, true}},    // by both
+    {"5x3, 13 to 11, stride 2 1", {40, 33, 13, 11, 5, 3, 2, 1, 2, 1, 0, 2, -5, 1, 3, 9, false}},
+    {"1x1, 512 to 10", {1, 1, 512, 10, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 4, 12, false}},  // fully connected
+};
+static const int NAMED = sizeof named / sizeof *named;
+
+static Layer layer(int i) {
+    if (i < NAMED) return named[i].l;
+    for (;;) {
+        Layer l{pick(1, 40), pick(1, 40), pick(1, 40), pick(1, 40), pick(1, 5), pick(1, 5), pick(1, 3), pick(1, 3)};
+        l.left = pick(0, l.kw - 1), l.right = pick(0, l.kw - 1), l.top = pick(0, l.kh - 1), l.bottom = pick(0, l.kh - 1);
+        l.pad = pick(-128, 127), l.clip = pick(0, 3), l.bias_shift = pick(0, 5), l.shift = pick(5, 12), l.relu = pick(0, 1);
+        if (l.left + l.w + l.right >= l.kw && l.top + l.h + l.bottom >= l.kh && l.macs() < 1000000 && plan(l).kernels) return l;
+    }
+}
+
+static void fill(const Layer &l, int8_t *feature, int8_t *weight, int16_t *operand) {
+    for (int i = 0; i < l.in_bytes(); i++) feature[i] = random_bits() >> 8;
+    for (int group = 0; group < l.kernels(); group += 8)
+        for (int a = 0; a < l.atoms(); a++)
+            for (int rs = 0; rs < l.kh * l.kw; rs++)
+                for (int k = group; k < group + 8 && k < l.kernels(); k++)
+                    for (int c = a * 8; c < a * 8 + 8; c++) *weight++ = k < l.k && c < l.c ? random_bits() >> 8 : 0;
+    for (int k = 0; k < l.kernels(); k++) operand[2 * k] = pick(-300, 300), operand[2 * k + 1] = pick(1, 20);
+}
+
+static int64_t divide(int64_t v, int n) { // by 2**n to nearest, halves away from zero
+    const int64_t half = n ? (int64_t)1 << (n - 1) : 0;
+    return v < 0 ? -((-v + half) >> n) : (v + half) >> n;
+}
+
+// One layer the usual way, on the same layouts.
+static void plain(const Layer &l, const int8_t *feature, const int8_t *weight, const int16_t *operand, int8_t *out) {
+    const int ow = l.ow(), oh = l.oh();
+    for (int k = 0; k < l.k; k++) {
+        const int group = k & ~7, in_group = l.kernels() - group < 8 ? l.kernels() - group : 8;
+        const int8_t *w0 = weight + group * l.kernel_bytes() + (k - group) * 8;
+        for (int oy = 0; oy < oh; oy++)
+            for (int ox = 0; ox < ow; ox++) {
+                int32_t sum = 0;
+                const int8_t *w = w0;
+                for (int c = 0; c < l.c; c += 8) {
+                    const int some = l.c - c < 8 ? l.c - c : 8;
+                    for (int r = 0; r < l.kh; r++)
+                        for (int s = 0; s < l.kw; s++, w += in_group * 8) {
+                            const int y = oy * l.sy - l.top + r, x = ox * l.sx - l.left + s;
+                            if (y < 0 || y >= l.h || x < 0 || x >= l.w) {
+                                for (int i = 0; i < some; i++) sum += l.pad * w[i];
+                            } else {
+                                const int8_t *f = feature + ((c / 8 * l.h + y) * l.w + x) * 8;
+                                for (int i = 0; i < some; i++) sum += f[i] * w[i];
+                            }
+                        }
+                }
+                int64_t v = divide(sum, l.clip) + operand[2 * k] * ((int32_t)1 << l.bias_shift);
+                v = divide(v * operand[2 * k + 1], l.shift);
+                if (l.relu && v < 0) v = 0;
+                out[((k / 8 * oh + oy) * ow + ox) * 8 + k % 8] = v < -128 ? -128 : v > 127 ? 127 : v;
+            }
+    }
+}
+
+#ifdef EXPECTED
+#include <cstdio>
+#include <vector>
+int main() {
+    for (int i = 0; i < LAYERS; i++) {
+        const Layer l = layer(i);
+        if (!plan(l).kernels) return std::fprintf(stderr, "layer %d does not fit\n", i), 1;
+        std::vector<int8_t> feature(l.in_bytes()), weight(l.kernels() * l.kernel_bytes()), out(l.out_bytes());
+        std::vector<int16_t> operand(l.kernels() * 2);
+        fill(l, feature.data(), weight.data(), operand.data());
+        plain(l, feature.data(), weight.data(), operand.data(), out.data());
+        std::fwrite(out.data(), 1, out.size(), stdout);
+    }
+}
+#endif

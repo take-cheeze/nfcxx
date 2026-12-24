@@ -159,6 +159,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
   auto &opnd_done = std::get<116>(plans);
   auto &chr_site = std::get<117>(plans);
   auto &chr = std::get<118>(plans);
+  auto &range_site = std::get<119>(plans);
+  auto &range_got = std::get<120>(plans);
     const mrb::Insn &in = insns[idx];
     // CASE_LIT: the kind of the literal of a `when` at i (its load, a MOVE of the subject and the send of ===, one straight run
     // of the same function or region), or kCaseNone
@@ -290,6 +292,12 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       c.line("(let " + some + " bool (ne int " + r + " (const int -1)))");
       c.line("(if " + some + " (then (goto " + opnd_done + ")))");
       opnd_make();
+    }
+    // RANGE_INDEX: the GETIDX whose value the RANGE before it gave
+    if (!range_got.empty() && in.op == mrb::OP_GETIDX) {
+      opnd_done = done_label(c);
+      c.line("(if " + range_got + " (then (goto " + opnd_done + ")))");
+      range_got.clear();
     }
     // CHR_EQ: the operator that reads a character left as a byte. When it answers, the rest of its code is passed over; an
     // include? of a receiver that needs the String gets it from the GETIDX, whose registers are as they were.
@@ -1006,10 +1014,22 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         break;
       }
       case mrb::OP_RANGE_INC:
-      case mrb::OP_RANGE_EXC:
+      case mrb::OP_RANGE_EXC: {
+        const bool sliced = range_site(idx);
+        if (sliced) {
+          const std::string got = c.fresh(), none = c.fresh();
+          range_got = c.fresh();
+          c.line("(let " + got + " int (call int &\"mrbbc_slice_at\" " + c.reg(x[0] - 1) + " (const int " +
+                 num(in.op == mrb::OP_RANGE_EXC ? 1 : 0) + ")))");
+          c.line("(let " + range_got + " bool (ne int " + got + " (const int 0)))");
+          c.line("(let " + none + " bool (eq int " + got + " (const int 0)))");
+          c.line("(if " + none + " (then");
+        }
         c.line("(eval (call void &\"mrbbc_range_new\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) +
                " (const int " + num(in.op == mrb::OP_RANGE_EXC ? 1 : 0) + ")))");
+        if (sliced) c.line("))");
         break;
+      }
       case mrb::OP_ARRAY:
       case mrb::OP_ARRAY2: {
         // R[a] = [R[a] .. R[a+b-1]] (ARRAY), [R[b] .. R[b+c-1]] (ARRAY2)
@@ -4123,7 +4143,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
       }
     }
     if (chr_lit) c.line("))");
-    if (!opnd_done.empty()) {  // (ARY_OPERAND, CHR_EQ: past the code of the call whose operand answered)
+    if (!opnd_done.empty()) {  // (ARY_OPERAND, CHR_EQ, RANGE_INDEX: past the code of the call whose operand answered)
       c.line("(label " + opnd_done + ")");
       opnd_done.clear();
     }
@@ -6141,6 +6161,21 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     o.n = in.args.at(1);
     return o;
   };
+  // RANGE_INDEX: the RANGE at idx makes a temporary R[b] that is only the index of the GETIDX right after, `R[b - 1][a..b]`,
+  // in the same straight-line code. [] is the core's for the receivers the runtime answers for (ary_operand_core).
+  std::string range_got;
+  auto range_site = [&](std::size_t idx) {
+    const mrb::Insn &in = insns[idx];
+    if ((in.op != mrb::OP_RANGE_INC && in.op != mrb::OP_RANGE_EXC) || idx + 1 >= insns.size()) return false;
+    const unsigned b = in.args.at(0);
+    const mrb::Insn &m = insns[idx + 1];
+    // (not where R[b - 1] stands for an Array that is not made: a rest parameter's count, a parameter passed as values)
+    if (vrest.on && vrest.getidx.count(m.pc) != 0) return false;
+    if (const VargsBody &vb = vargs_body(sh, irep); vb.uses.count(m.pc) != 0) return false;
+    return m.op == mrb::OP_GETIDX && !ext_prefix(m) && m.args.at(0) + 1 == b && b - 1 >= irep.nlocals &&
+           plain_pc(in.pc, m.pc) && m.pc != pend_leave && unboxed.count(b - 1) == 0 && !fidx_site(idx + 1) &&
+           far_getidx.count(m.pc) == 0 && live_nil.fall.count(m.pc) == 0 && ary_operand_core(sh, "[]");
+  };
   // CHR_EQ: the operator that is all that reads the value of the GETIDX or GETIDX0 at idx, a temporary R[b]: `R[b] == lit` or
   // `R[b] != lit` with the literal loaded just before it, or `R[b - 1].include?(R[b])`, in the same straight-line code. The
   // methods are the core's for the receivers the runtime answers for (ary_operand_core, a closed-world rule).
@@ -6151,6 +6186,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     const unsigned b = in.args.at(0);
     if ((in.op != mrb::OP_GETIDX && in.op != mrb::OP_GETIDX0) || kind == Kind::Main || kind == Kind::Class) return s;
     if (b == 0 || b < irep.nlocals || idx + 1 >= insns.size() || fidx_site(idx) || far_getidx.count(in.pc) != 0) return s;
+    if (idx > 0 && (insns[idx - 1].op == mrb::OP_RANGE_INC || insns[idx - 1].op == mrb::OP_RANGE_EXC)) return s;  // (s[a..b])
     const mrb::Insn &lit = insns[idx + 1];
     const bool cmp = lit.op == mrb::OP_STRING || lit.op == mrb::OP_FSTRING;
     const std::size_t at = cmp ? idx + 2 : idx + 1;
@@ -6287,7 +6323,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     return idx;
   };
   // the plans lower_insn reads, tied once (lower_insn binds them in this order)
-  auto plans = std::tie(ary_fuse, base_exit_ok, blk_flow, clause_end, clause_starts_at, clo_reuse, def_run, def_run_end, dm_body, elided_pc, emit_direct_self_def, emit_pending_exit, emit_pops, emit_protect, emit_protect_nested, emit_return, ends, ens, ensure, ensure_at, ensure_end, ensure_errinfo_unknown, ensure_pops, ensure_raise, esc, far_getidx, farg_at, farg_src, fidx_site, float_operator, float_unbox, flt_local, flt_region_edge, flt_rfret, flt_rret, flt_switch, fname, fnew_site, fparams, fpin, frame_regs, fret_fold, fret_fold_emit, fret_site, fset_move, fused_ctx, fused_pc, fused_var, getiv_site, hc, host, insns, irep, iter_blocks, iter_sites, kind, known, landing, lit_code, lit_run_end, live_nil, loads, make_run_stops, materialize, mixed, mname, move_unbox, mret_arefs, mret_site, nest, ntok, oc, opt, pend_leave, pend_leave_check, pend_targets, pops, pr, pvf_expose_reads, pvf_held_until, pvf_own, pvf_return, pvf_upvar, reg2, reg_overwritten, region_at, regions, rescue, rt, run_stops, self_copy, sh, single, starts, strlit_eq_idx, strlit_frozen, strlit_item, strlit_len, two, two_pcs, ty_of, tyf, unboxed, unknown_rt, ver, vr_failed, vrest, vsites, xclause_at, lit_words, const_rom, case_site, ary_inc, inc_strs, ary_operand, ary_opnds, opnd_done, chr_site, chr);
+  auto plans = std::tie(ary_fuse, base_exit_ok, blk_flow, clause_end, clause_starts_at, clo_reuse, def_run, def_run_end, dm_body, elided_pc, emit_direct_self_def, emit_pending_exit, emit_pops, emit_protect, emit_protect_nested, emit_return, ends, ens, ensure, ensure_at, ensure_end, ensure_errinfo_unknown, ensure_pops, ensure_raise, esc, far_getidx, farg_at, farg_src, fidx_site, float_operator, float_unbox, flt_local, flt_region_edge, flt_rfret, flt_rret, flt_switch, fname, fnew_site, fparams, fpin, frame_regs, fret_fold, fret_fold_emit, fret_site, fset_move, fused_ctx, fused_pc, fused_var, getiv_site, hc, host, insns, irep, iter_blocks, iter_sites, kind, known, landing, lit_code, lit_run_end, live_nil, loads, make_run_stops, materialize, mixed, mname, move_unbox, mret_arefs, mret_site, nest, ntok, oc, opt, pend_leave, pend_leave_check, pend_targets, pops, pr, pvf_expose_reads, pvf_held_until, pvf_own, pvf_return, pvf_upvar, reg2, reg_overwritten, region_at, regions, rescue, rt, run_stops, self_copy, sh, single, starts, strlit_eq_idx, strlit_frozen, strlit_item, strlit_len, two, two_pcs, ty_of, tyf, unboxed, unknown_rt, ver, vr_failed, vrest, vsites, xclause_at, lit_words, const_rom, case_site, ary_inc, inc_strs, ary_operand, ary_opnds, opnd_done, chr_site, chr, range_site, range_got);
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     if (vrest.on) idx = vrest_step(idx);
     lower_insn(plans, idx);

@@ -299,7 +299,9 @@ FN(date_ctor) {
   } else {
     TRY(from_fields(I, a, t));
   }
-  return NRes::ret(ov(I.new_wrapper(C_DATE, proto_for(I, a, I.date_proto), Value::number(t))));
+  Object* proto = proto_for(I, a, I.date_proto);
+  if (!proto) return NRes::err();
+  return NRes::ret(ov(I.new_wrapper(C_DATE, proto, Value::number(t))));
 }
 
 FN(date_now) { return NRes::ret(Value::number(now_ms())); }
