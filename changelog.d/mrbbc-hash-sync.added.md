@@ -1,0 +1,1 @@
+- mrbbc's Hash lookup checks in place that the index holds every key, instead of calling a function for it.

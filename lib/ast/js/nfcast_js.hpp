@@ -106,6 +106,7 @@ struct Result {
   std::string exc_type;  // Error: the error's name ("TypeError"); empty when a non-Error value was thrown
   std::string message;   // Error: its message, or the thrown value as a string
   std::string stack;     // Error: "    at FUNC (FILE:LINE)" lines, innermost first, of where an Error object was made
+  bool parse_error = false;  // Error: exec refused the source, and none of it ran
   bool ok() const { return status == Done; }
 };
 
@@ -134,6 +135,10 @@ struct State {
   // ---- running ----
   // Runs a script against the global object. A value the host keeps across this call (or any other that runs JavaScript)
   // must be pinned: a collection may run.
+  // A new global object with built-ins of its own in the same heap; its number. enter_realm(N) makes it the one that exec,
+  // global(), object() and the rest work in, until the realm returned (the one before) is entered again. The first is 0.
+  int create_realm();
+  int enter_realm(int realm);
   Result exec(std::string_view src, std::string_view filename = "<script>");
   Result call(Value fn, Value this_val, const std::vector<Value>& args);
   // Loads, links and evaluates the module SPECIFIER names (as imported from REFERRER) and what it imports, through
@@ -160,7 +165,8 @@ struct State {
   std::uint8_t* buffer_bytes(Value v, std::size_t* size, int* bytes_per_element = nullptr);
   // Detaches an ArrayBuffer (its bytes are freed, its views become empty); false when V is not one.
   bool detach_buffer(Value v);
-  Value host_object(HostClass* cls, void* data);
+  // PROTO: the object's prototype; Object.prototype when it is not an object.
+  Value host_object(HostClass* cls, void* data, Value proto = Value());
   void* host_data(Value v);  // null when V is not a host object
   HostClass* host_class(Value v);
   Value global();
@@ -170,17 +176,22 @@ struct State {
   std::size_t length(Value v);    // an array's length, a string's (UTF-16 units); 0 for others
   bool truthy(Value v);
   bool strict_equal(Value a, Value b);
+  // An object like {} or JSON.parse's: no exotic kind (Map, Date, Proxy, a host object ...), and its prototype is null or
+  // an object without a prototype of its own (Object.prototype).
+  bool plain_object(Value v);
 
   // ---- operations that may run JavaScript (getters, toString) ----
   // Each returns false when it threw: the error stays pending. A native then returns NRes::err(); a host outside a native
   // takes it with take_error().
   bool get(Value obj, std::string_view name, Value* out);
   bool set(Value obj, std::string_view name, Value v);
+  // Defines an own data property, past setters and "__proto__".
+  bool define(Value obj, std::string_view name, Value v, bool enumerable = true);
   bool get_index(Value obj, std::uint32_t i, Value* out);
   bool set_index(Value obj, std::uint32_t i, Value v);
   bool to_string(Value v, std::string* out);  // String(v), UTF-8
   bool to_number(Value v, double* out);
-  // The own enumerable string keys of an object, in property order.
+  // The own enumerable string keys of an object, in property order; none, and an error pending, when a proxy's trap throws.
   std::vector<std::string> keys(Value obj);
   // The pending error as a Result (status Error), cleared; Done when none is pending.
   Result take_error();
@@ -205,6 +216,8 @@ struct State {
   // ---- host sinks and limits ----
   std::function<void(std::string_view)> out;  // console.log / print; default stdout
   std::function<void(std::string_view)> err;  // console.error / console.warn; default stderr
+  // A promise job (or queueMicrotask callback) that threw; default: a line on err.
+  std::function<void(const Result&)> job_error;
   int max_depth = 2000;                       // JavaScript frames (RangeError past it)
   std::size_t stack_slots = 1 << 16;          // values on the evaluator's stack, fixed when the State first runs
   // Bytes of the C stack the State may use below where the host entered it: what the parser and the compiler recurse on,

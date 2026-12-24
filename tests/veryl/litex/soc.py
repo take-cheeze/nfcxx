@@ -58,10 +58,11 @@ else:
     soc.bus.add_master(name="pins", master=bus)
     soc.bus.io_regions = {"io": SoCIORegion(0x80000000, 0x80000000, cached=False)}
     soc.add_ram("main_ram", 0x40000000, 0x1000)
-added = []
+added, strided = [], {"conv": ("feature", "out")} # by the kernel's file
 for kernel in kernels:
     how, _, path = kernel.rpartition(":")
-    added.append(add_kernel(soc, path, build_dir=f"{out}/kernels", dma={"": False, "dma": True}.get(how, how)))
+    added.append(add_kernel(soc, path, build_dir=f"{out}/kernels", dma={"": False, "dma": True}.get(how, how),
+                            strided=strided.get(os.path.basename(path).removesuffix(".veryl"), ())))
 if direct:
     soc.add_constant("COPIES_FROM_SDRAM") # for firmware.cpp
 if kind == "sim":

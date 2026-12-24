@@ -368,6 +368,21 @@ typedef struct RuntimeGuard {
     mrbbc_gc_leave(&set_f_);                                        \
   } while (0)
 
+/* The same for an Enumerable method of a Hash (its [key, value] pairs) or a Range: CALL runs with enum_ary_, enum_elements' Array */
+#define ENUM_AS_ARRAY(recv, name, self_value, CALL)                  \
+  do {                                                              \
+    MV enum_r_[2];                                                  \
+    MrbbcGCFrame enum_f_;                                           \
+    const MV *enum_ary_ = &enum_r_[1];                              \
+    mrbbc_gc_enter(&enum_f_, enum_r_, 2);                           \
+    mv_store_counted(&enum_r_[0], *(recv));                         \
+    mv_store_counted(&enum_r_[1], enum_elements(&enum_r_[0], name)); \
+    CALL;                                                           \
+    if (self_value) mv_store_counted(dst, enum_r_[0]);              \
+    mrbbc_gc_leave(&enum_f_);                                       \
+  } while (0)
+#define HASH_OR_RANGE(v) (tag_of(v) == MRBBC_HASH || tag_of(v) == MRBBC_RANGE)
+
 enum { LZ_MAP, LZ_SELECT, LZ_REJECT, LZ_FILTER_MAP, LZ_TAKE_WHILE, LZ_TAKE, LZ_EACH_SLICE, LZ_DROP_WHILE, LZ_WITH_INDEX };
 /* A walk over the values a to_enum Enumerator's producer yields (enumobj_walk): fn gets each value and answers 0 (go on), 1
  * (stop: the producer is left by a break, so its ensure clauses run) or 2 (stop with an unwind of the callback's own pending). */

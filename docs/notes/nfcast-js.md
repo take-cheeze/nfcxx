@@ -21,8 +21,8 @@ nfcast::js::Result r = S.exec("[1, 2, 3].map(x => add(x, 10)).join()", "main.js"
 ```
 
 **Not a QuickJS replacement yet**: see "What is missing" and "The way to mruby-mvjs" below. On test262 (revision
-`2d7b22ad5277`, each file in sloppy and strict mode) it passes 44,175 of 54,110 files (81.6%, with naraku's tables built in), where the quickjs-ng that
-rpg-maker-clone pins passes 83.2%; `tests/nfcast-js/test262.py` measures it.
+`2d7b22ad5277`, each file in sloppy and strict mode) it passes 52,269 of 54,110 files (96.6%, with naraku's tables built in), where the quickjs-ng that
+rpg-maker-clone pins passes 45,013 (83.2%); `tests/nfcast-js/test262.py` measures it.
 
 ## Layout
 
@@ -40,6 +40,9 @@ rpg-maker-clone pins passes 83.2%; `tests/nfcast-js/test262.py` measures it.
 | `nfcast_js_regex.cpp` | the regular expression compiler and matcher, RegExp objects |
 | `nfcast_js_typed.cpp` | ArrayBuffer, the typed arrays, DataView |
 | `nfcast_js_date.cpp` | Date |
+| `nfcast_js_temporal.cpp` | Temporal, in JavaScript, compiled when a program first mentions it |
+| `nfcast_js_calendar.cpp` | Temporal's calendars other than `iso8601`, in JavaScript, compiled when a program names one |
+| `nfcast_js_tz.cpp` | time zones, from the system's TZif files |
 | `nfcast_js_proxy.cpp` | Proxy: where the object model hands an operation to a handler's trap |
 | `nfcast_js_unicode.cpp`, `nfcast_js_unicode_names.inc` | the code points of `\p{...}`: naraku's tables, under the names ECMA-262 allows |
 | `nfcast_js_module.cpp` | modules: loading through the host, linking imports to the exporters' cells, namespace objects |
@@ -188,6 +191,8 @@ general path behind it (`tests/nfcast-js/cases/fast_paths.js` runs the programs 
   `GLOBAL_CACHE`: the same for a global. The position is used only when the key there is still the name and the property a
   data property (writable, for a store): a deleted, moved or redefined property is simply not found there. A store to an
   array's hole or just past its end is made in place while no prototype has an indexed property (`PLAIN_PROTOS`).
+- `elem_to` / `elem_from`: `a[i]` and `a[i] = v` for an element that is there, of an array or a typed array of numbers. In
+  the prelude `a.initElem(k, v)` defines an element, so that `map` asks no setter up the chain.
 - `THREADED`: with GCC and Clang the hot instructions jump straight to the next one's code. `PLAIN_CALL`: a call of a
   function with nothing to set up but its frame is made in the loop.
 - `EVAL_CACHE`: each place a direct `eval` is written keeps the code of the last sources it ran, compiled; a damage
@@ -198,11 +203,17 @@ general path behind it (`tests/nfcast-js/cases/fast_paths.js` runs the programs 
   (`\d+`, `[^>]*`, `.*?`) is one instruction that scans ahead and gives characters back by position, not at all when what
   follows can never match one of them.
 
-On 18 micro-benchmarks (calls, loops, properties, arrays, strings, JSON, regular expressions, typed arrays, `eval`) it is
-level with the quickjs-ng that rpg-maker-clone pins as a geometric mean, and 1.13 times slower leaving out the repeated
-`eval`, which the cache makes about nine times faster than QuickJS's: ahead on JSON, Map and Set and class methods, level
-on float math, exceptions and typed arrays, 1.1 times behind on calls and regular expressions, 1.3 on properties, array
-loops and allocation, 1.7 to 2.1 on arithmetic loops, array callbacks, closures, string building and generators.
+- `LOCAL_SP`: the hot instructions keep the stack pointer in a register. `POOL`: collected objects of a size are reused
+  from a free list. `Compiler::fuse` also makes one instruction of `a[i]` on two locals, of the prelude's `i in a` tests
+  and of an assignment to a property whose value is not used.
+- `SORT_PLAIN`: `sort` with no comparator over strings and numbers, or with `(a, b) => a - b` over numbers, is one
+  native stable sort: no program can tell.
+- The lexer's tokens refer to the source, and syntax nodes are allocated in chunks: a 435 KB script loads in 20 ms.
+
+On 18 micro-benchmarks (calls, loops, properties, arrays, strings, JSON, regular expressions, typed arrays, `eval`) it
+takes about 0.63 of the time of the quickjs-ng that rpg-maker-clone pins, as a geometric mean: a tenth on repeated
+`eval`, a sixth on Map and Set, 0.5 to 0.8 on calls, methods, properties, allocation, typed arrays, JSON and regular
+expressions, level on loops, float math, array methods and strings, 1.1 on closures and generators.
 Start-up (compiling the built-ins written in JavaScript) costs about 15 ms.
 Not there: inline caches keyed on an object's shape (objects have no shapes), and a collection inside a nested run.
 
@@ -289,8 +300,8 @@ the evaluator's: the article's JZ gave `Math.ceil(5 / 2)` as 2 at `-O3`, and onl
 - **Built-ins**: Object, Function (call, apply, bind, the `Function` constructor), Array, String, Number, Boolean, Symbol
   (the registry and the well-known symbols `iterator`, `asyncIterator`, `hasInstance`, `toPrimitive`, `toStringTag`,
   `species`, `dispose`, `asyncDispose`), Math, JSON, Map, Set (with the set-algebra methods), Promise, RegExp, Date,
-  ArrayBuffer (resizable too), SharedArrayBuffer and Atomics (one thread: `wait` never blocks and `waitAsync` is not
-  there), the typed arrays (BigInt64Array and BigUint64Array too; `Uint8Array` to and from base64 and hex), DataView, Reflect, BigInt (a result past about two million bits is a RangeError),
+  ArrayBuffer (resizable too), SharedArrayBuffer and Atomics (one thread: `wait` never blocks, `waitAsync`'s
+  time limit is looked at when the host runs promise jobs), the typed arrays (BigInt64Array and BigUint64Array too; `Uint8Array` to and from base64 and hex), DataView, Reflect, BigInt (a result past about two million bits is a RangeError),
   DisposableStack / AsyncDisposableStack / SuppressedError, Proxy (every trap, with its invariants),
   Iterator and the iterator helpers, WeakMap / WeakSet / WeakRef / FinalizationRegistry (see below), the iteration protocol, Error and its subtypes (`cause`, `stack`, AggregateError), the URI functions, `parseInt`,
   `parseFloat`, `isNaN`, `isFinite`, `globalThis`, `console`, `queueMicrotask`.
@@ -299,9 +310,8 @@ the evaluator's: the article's JZ gave `Math.ceil(5 / 2)` as 2 at `-O3`, and onl
 
 Each of these is a `SyntaxError` naming it, or an absent global, not a silent difference:
 
-- In modules: import attributes are read and ignored (no JSON, text or bytes modules), and there is no `import source`
-  declaration; `import.source(x)` rejects (a JavaScript module has no source object).
-- Temporal, Intl, `Atomics.waitAsync`.
+- In modules: there is no `import source` declaration; `import.source(x)` rejects (a JavaScript module has no source object).
+- Intl. Temporal has every calendar, but its `toLocaleString` is `toString`.
 - Without naraku's tables (below): Unicode property escapes (`\p{...}`), the properties of strings of the `v` flag and
   `String.prototype.normalize`. `Bidi_Mirrored` and `Changes_When_NFKC_Casefolded` are never there.
 - Some early errors: the common ones are checked (redeclarations, strict-mode names and literals, parameter lists,
@@ -310,16 +320,8 @@ Each of these is a `SyntaxError` naming it, or an absent global, not a silent di
 
 And these differ from the specification on purpose or for now:
 
-- `Function.prototype.toString` gives the source text of a function, except one written inside a template literal's
-  substitution, which reads as native code.
-- `using` in a `switch` case is rejected, and an `await using` block always awaits once when it is left.
-- A direct `eval` sees and changes the caller's variables, but a `var` or function it declares anew inside a function
-  stays local to the evaluated code (in global code it becomes a global, as specified).
-- An arrow function closes over the value `this` has when it is made: one made before `super()` returns does not see the
-  object, and `super()` cannot be called from an arrow.
-- Array species (`Symbol.species`) is not consulted by `flat` and `flatMap`. An array holds at most 2^26 elements (an index
+- An array holds at most 2^26 elements (an index
   or length past that is a RangeError; there are no sparse arrays) and a string 2^28 units.
-- An `arguments` object is not mapped to the parameters: in sloppy code a write to one does not show in the other.
 - Without naraku's tables `toUpperCase` / `toLowerCase` and case-insensitive matching cover ASCII, Latin-1, Latin
   Extended-A, basic Greek and Cyrillic and the fullwidth forms only. `localeCompare` compares code units.
 - `JSON.stringify` with a replacer writes integer-like keys first, whatever order the replacer array gives.
@@ -328,7 +330,14 @@ And these differ from the specification on purpose or for now:
 - The weak collections hold their keys strongly (the collector has no weak references): a WeakMap entry lives as long
   as the map, a WeakRef never clears, a FinalizationRegistry never calls back. The matchAll iterators are kept alive by a
   map for the same reason.
-- Date has no time zone database: local time is UTC and `getTimezoneOffset()` is 0.
+- Temporal appears when source text containing the word is compiled: a name put together at run time
+  (`globalThis['Temp' + 'oral']`) finds it only if some source spelled it out before.
+- Time zones come from the system's database (`$TZDIR`, else `/usr/share/zoneinfo`). Where there is none Temporal knows UTC
+  and the offsets only, and Date asks the C library for the local time. The local zone is looked up once a thread.
+- The Chinese and Korean calendars follow the new moons and solar terms as computed (with an ephemeris) for 1900 to 2100 and
+  1900 to 2050; other years come from their mean motion, and are only near what was in use. ICU is a day or a month off in some
+  of those years.
+- The `toLocaleString` family of Date writes what `en-US` does, whatever locale is asked for; Temporal's is `toString`.
 
 ## The host API, next to the QuickJS calls mruby-mvjs makes
 
@@ -349,7 +358,14 @@ And these differ from the specification on purpose or for now:
 | `JS_ExecutePendingJob` | `exec` and `call` drain the job queue before they return; with `jobs_on_return` off only `run_jobs` does, as a host that pumps jobs once a frame expects |
 
 A host object (`State::host_object` with a `HostClass`) carries a data pointer with `trace` and `finalize` hooks; its
-properties are ordinary ones.
+properties are ordinary ones, and its prototype may be given. `State::job_error` gets the error of a promise job (a line on
+`err` otherwise), and `Result::parse_error` tells a source that was refused from a `SyntaxError` it threw.
+
+## Realms
+
+`State::create_realm` makes another global object with built-ins of its own in the same heap, and `State::enter_realm` picks
+the one the host's calls work in; a function always runs in the realm it was made in. `ShadowRealm` is the same thing from
+JavaScript. A realm costs a start-up (about 10 ms) and lives as long as the `State`; a program with one realm pays nothing.
 
 ## The way to mruby-mvjs
 
@@ -359,8 +375,7 @@ and direct `eval` over the caller's scope (damage formulas read locals such as `
 1. rpg-maker-clone builds `mruby-mvjs` against nfcast-js behind a switch (`RPGMAKER_MVJS_ENGINE=nfcast`) and its gem
    tests pass there; a game's core scripts compared frame by frame with the QuickJS build have not been run yet.
 
-For test262 what remains is a long tail (other realms, agents, ShadowRealm, immutable buffers, typed-array corners); the 14% of the suite that is Temporal and Intl is out of
-scope (QuickJS does not pass it either).
+For test262 what remains is a long tail (agents, corners of the language); the 3% of the suite that needs Intl is out of scope (QuickJS does not pass it either).
 
 ## Tests
 
