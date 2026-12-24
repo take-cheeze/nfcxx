@@ -1848,6 +1848,8 @@ void const_scope_prepare(Shared &sh, const mrb::Irep &root) {
           Shared::ClassDecl cd;
           cd.irep = &irep;
           cd.full = full;
+          cd.at = i;
+          cd.sup_at = w;
           if (w < insns.size() && insns[w].op == mrb::OP_GETCONST) cd.sup_state = 1, cd.sup = sup;
           else if (w < insns.size() && insns[w].op == mrb::OP_LOADNIL) cd.sup_state = 0;
           else if (sup.empty() && w < insns.size() && (insns[w].op == mrb::OP_SEND || insns[w].op == mrb::OP_SENDB)) cd.sup_state = 2;
@@ -2390,50 +2392,38 @@ ClosedRes closed_mcnst(Shared &sh, const mrb::Irep &irep, const std::vector<mrb:
   return closed_for_def(sh, irep, insns[i].pc, def);
 }
 
-// ISA_INLINE: the GC kind of the core class an is_a? or kind_of? send at insns[idx] tests (0: no such send). The argument
-// is the GETCONST just before it, of Array, String or Hash, in a closed program that defines no constant of the name in
-// any scope the read could see (const_resolve: Native), so the constant is the core class. Whether the receiver's is_a? is
-// the builtin is lower_send's question, which reaches the inline test only in its builtin branch.
-int isa_core_kind(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
-                  const std::set<std::size_t> &landing, std::size_t idx) {
-  if (!g_isa_inline || !sh.closed_world_consts || !word_layout() || g_value_bytes != g_pointer_bytes) return 0;
-  const mrb::Insn &in = insns[idx], &prev = insns[idx - 1];
-  if (in.op != mrb::OP_SEND || in.ext != 0 || in.args.size() < 3 || in.args[2] != 1) return 0;
-  const std::string name = sym_at(irep, in.args[1], in.pc);
-  if (name != "is_a?" && name != "kind_of?") return 0;
-  if (prev.op != mrb::OP_GETCONST || prev.ext != 0 || prev.args.size() < 2 || prev.args[0] != in.args[0] + 1 ||
-      landing.count(in.pc) != 0)
-    return 0;
-  const std::string cls = sym_at(irep, prev.args[1], prev.pc);
-  const int kind = cls == "Array" ? kGcAry : cls == "String" ? kGcStr : cls == "Hash" ? kGcHash : 0;
-  if (kind == 0 || const_resolve(sh, irep, cls).kind != CKind::Native) return 0;
-  return kind;
+// ISA_INLINE: the class the read at insns[i] (a GETCONST or a GETMCNST) gives: "\x01native:Name" for a core class of a name in
+// `cores`, which the program may reopen but never defines anew, else the full name of the one definition the read finds, "" when
+// that is not proven.
+std::string class_read_def(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
+                           const std::set<std::size_t> &landing, std::size_t i, const std::map<std::string, int> &cores) {
+  const mrb::Insn &get = insns[i];
+  if (get.op == mrb::OP_GETMCNST) return mcnst_static_def(sh, irep, insns, landing, i);
+  if (get.op != mrb::OP_GETCONST) return std::string();
+  const std::string name = sym_at(irep, get.args.at(1), get.pc);
+  const CRes r = const_resolve(sh, irep, name);
+  const bool core = cores.count(name) != 0;
+  if (r.kind == CKind::Native) return core ? "\x01native:" + name : std::string();
+  if (r.kind == CKind::Lexical || r.kind == CKind::Top)
+    return core && r.def == name && sh.def_nonclass.count(name) == 0 ? "\x01native:" + name : r.def;
+  std::string why;
+  return r.kind == CKind::Ancestor ? closed_ancestor_def(sh, irep, name, why) : std::string();
 }
 
-// ISA_INLINE for a class of the program: whether the send at insns[idx] is x.is_a?(C) (or kind_of?) for a C that no String,
-// Array, Hash or Integer is of, an instance of a subclass of theirs included. C is the GETCONST just before the send, of a class
-// statement that CLOSED_CONSTS proves the read finds, not of a core name (a `class String` reopens the core class), and
-// its superclasses are such classes too, up to Object or a core exception class. A class of an expression (Struct.new(...),
-// Class.new(String)) or one that the program also assigns is not known.
-bool isa_class_apart(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
-                     const std::set<std::size_t> &landing, std::size_t idx) {
-  if (!g_isa_inline || !sh.closed_world_consts || !word_layout() || g_value_bytes != g_pointer_bytes) return false;
-  const mrb::Insn &in = insns[idx], &prev = insns[idx - 1];
-  if (in.op != mrb::OP_SEND || in.ext != 0 || in.args.size() < 3 || in.args[2] != 1) return false;
-  const std::string name = sym_at(irep, in.args[1], in.pc);
-  if (name != "is_a?" && name != "kind_of?") return false;
-  if (prev.op != mrb::OP_GETCONST || prev.ext != 0 || prev.args.size() < 2 || prev.args[0] != in.args[0] + 1 ||
-      landing.count(in.pc) != 0)
-    return false;
-  const CRes r = const_resolve(sh, irep, sym_at(irep, prev.args[1], prev.pc));
-  if (r.kind != CKind::Lexical && r.kind != CKind::Top) return false;
-  const auto cd = sh.closed.find(r.def);
+// ISA_INLINE: whether no String, Array, Hash or Integer is of the class of the constant def, an instance of a subclass of theirs
+// included, for a read at pc. def is the constant of a class statement or of one Struct.new, that CLOSED_CONSTS proves the read
+// finds, and not of a core name (a `class String` reopens the core class). Its superclasses are such classes too, up to
+// Object, a core exception class or a Struct.new. A superclass of any other expression (Class.new(String)) is not known, and
+// neither is a constant the program assigns anything else to.
+bool class_apart(const Shared &sh, const mrb::Irep &irep, std::size_t pc, const std::string &def) {
+  const auto cd = sh.closed.find(def);
   if (cd == sh.closed.end() || !cd->second.eligible || cd->second.imm) return false;
-  const auto u = sh.load_seq.find({&irep, prev.pc});
+  const auto u = sh.load_seq.find({&irep, pc});
   if (u != sh.load_seq.end() && u->second <= cd->second.first) return false;
   static const std::set<std::string> core = {"String", "Array", "Hash", "Integer", "Numeric", "Object", "BasicObject"};
   static const std::set<std::string> ends = {"", "Object", "Exception", "StandardError", "RuntimeError", "ArgumentError"};
-  std::string at = r.def;
+  if (sh.struct_consts.count(def) != 0) return true;
+  std::string at = def;
   for (int depth = 0; depth < 32; ++depth) {
     const std::size_t sep = at.rfind("::");
     if (core.count(sep == std::string::npos ? at : at.substr(sep + 2)) != 0 || sh.def_nonclass.count(at) != 0) return false;
@@ -2446,25 +2436,57 @@ bool isa_class_apart(const Shared &sh, const mrb::Irep &irep, const std::vector<
   return false;
 }
 
-// ISA_INLINE for a class's ===: the GC kind of the core class whose === (or __case_eqq, a `when`'s) the send at insns[idx]
-// is, or 0. The receiver is a GETCONST of Array, String or Hash that resolves to the core class, and the argument the
-// MOVE between the two instructions.
-int eqq_core_kind(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
-                  const std::set<std::size_t> &landing, std::size_t idx) {
-  if (!g_isa_inline || !sh.closed_world_consts || !word_layout() || g_value_bytes != g_pointer_bytes || idx < 2) return 0;
-  const mrb::Insn &in = insns[idx], &mv = insns[idx - 1], &get = insns[idx - 2];
-  if (in.op != mrb::OP_SEND || in.ext != 0 || in.args.size() < 3 || in.args[2] != 1) return 0;
-  const std::string name = sym_at(irep, in.args[1], in.pc);
-  if (name != "===" && name != "__case_eqq") return 0;
-  if (mv.op != mrb::OP_MOVE || mv.ext != 0 || mv.args.size() < 2 || mv.args[0] != in.args[0] + 1 || mv.args[1] == in.args[0])
-    return 0;
-  if (get.op != mrb::OP_GETCONST || get.ext != 0 || get.args.size() < 2 || get.args[0] != in.args[0] ||
-      landing.count(in.pc) != 0 || landing.count(mv.pc) != 0)
-    return 0;
-  const std::string cls = sym_at(irep, get.args[1], get.pc);
-  const int kind = cls == "Array" ? kGcAry : cls == "String" ? kGcStr : cls == "Hash" ? kGcHash : 0;
-  if (kind == 0 || const_resolve(sh, irep, cls).kind != CKind::Native) return 0;
-  return kind;
+// ISA_INLINE: the test of a value's class that the send at insns[idx] is, x.is_a?(C) (or kind_of?) or C === x (or __case_eqq,
+// a `when C`), when its answer for the common values is known from what C is: the core Array, String, Hash or Integer, or a
+// class of the program that stands apart from them (class_apart). C is a constant (class_read_def) read just before an
+// is_a?, or before the MOVE that sets the argument of a ===. Whether the method is the builtin is lower_send's question, which
+// reaches the inline test only in its builtin branch.
+ClassTest class_test(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
+                     const std::set<std::size_t> &landing, std::size_t idx) {
+  static const std::map<std::string, int> cores = {{"Array", kGcAry}, {"String", kGcStr}, {"Hash", kGcHash}, {"Integer", kGcSmallInt}};
+  ClassTest t;
+  if (!g_isa_inline || !sh.closed_world_consts || !word_layout() || g_value_bytes != g_pointer_bytes || idx == 0) return t;
+  const mrb::Insn &in = insns[idx];
+  if (in.op != mrb::OP_SEND || in.args.size() < 3 || in.args[2] != 1) return t;
+  const std::string &name = sym_at(irep, in.args[1], in.pc);
+  const bool eqq = name == "===" || name == "__case_eqq";
+  if (!eqq && name != "is_a?" && name != "kind_of?") return t;
+  const unsigned a = in.args[0];
+  std::size_t i = before(insns, idx);
+  if (eqq) {
+    if (i >= insns.size()) return t;
+    const mrb::Insn &mv = insns[i];
+    if (mv.op != mrb::OP_MOVE || mv.args[0] != a + 1 || mv.args[1] == a) return t;
+    i = before(insns, i);
+  }
+  if (i >= insns.size() || insns[i].args.empty() || insns[i].args[0] != (eqq ? a : a + 1)) return t;
+  for (std::size_t j = i + 1; j <= idx; ++j)
+    if (landing.count(insns[j].pc) != 0) return t;
+  const std::string def = class_read_def(sh, irep, insns, landing, i, cores);
+  if (def.empty()) return t;
+  if (def[0] == '\x01') t.kind = cores.at(def.substr(def.find(':') + 1));
+  else if (class_apart(sh, irep, insns[i].pc, def)) t.kind = kClassApart;
+  else return t;
+  t.pc = in.pc;
+  t.eqq = eqq;
+  t.get = i;
+  t.def = def;
+  return t;
+}
+
+// ISA_INLINE: whether insns[i] is a Struct.new of literal members, of the core Struct, whose value the instruction at `to` right
+// after it reads: always a new class under Struct. Not with a block that breaks, whose value is the call's.
+bool struct_new_value(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i, std::size_t to) {
+  if (i >= insns.size() || before(insns, to) != i || (insns[i].op != mrb::OP_SEND && insns[i].op != mrb::OP_SENDB)) return false;
+  if (struct_names(irep, insns, i).empty() || const_resolve(sh, irep, "Struct").kind != CKind::Native) return false;
+  const std::set<std::size_t> landing = landing_pcs(irep, insns);
+  for (std::size_t j = i; j <= to; ++j)
+    if (landing.count(insns[j].pc) != 0) return false;
+  if (insns[i].op == mrb::OP_SENDB) {
+    for (const mrb::Insn &b : decode_lowered(child_at(irep, insns[i - 1].args[1], insns[i - 1].pc)))
+      if (b.op == mrb::OP_BREAK) return false;
+  }
+  return true;
 }
 
 void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
@@ -2475,6 +2497,7 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
   sh.cslot_id.clear();
   sh.super_of.clear();
   sh.expr_super.clear();
+  sh.struct_consts.clear();
   sh.incs_of.clear();
   if (g_module_mode || !word_layout() || g_rc_counts) return;
   for (const char *hook : {"const_missing", "remove_const", "const_set"}) {
@@ -2528,7 +2551,10 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
     };
     for (const Shared::ClassDecl &cd : sh.class_decls) {
       const std::string sup = cd.sup_state == 1 ? def_of(*cd.irep, cd.sup) : cd.sup_state == 3 ? std::string("?") : std::string();
-      if (cd.sup_state != 0 && cd.sup_state != 1) sh.expr_super.insert(cd.full);
+      // (a Struct.new is a class under Struct alone: no core value is of it)
+      if (cd.sup_state != 0 && cd.sup_state != 1 &&
+          !(cd.sup_state == 2 && struct_new_value(sh, *cd.irep, decode_lowered(*cd.irep), cd.sup_at, cd.at)))
+        sh.expr_super.insert(cd.full);
       const auto old = sh.super_of.find(cd.full);
       if (old == sh.super_of.end()) sh.super_of[cd.full] = sup;
       else if (old->second != sup) old->second = "?";
@@ -2581,8 +2607,14 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
         Site &st = sites[site->second];
         const bool uncond = ctx && !conditional(in.pc);
         ++st.sites;
-        if (in.op == mrb::OP_SETCONST) ++st.sets;
-        else ++st.classes;
+        if (in.op == mrb::OP_SETCONST) {
+          ++st.sets;
+          const std::size_t w = before(insns, i);
+          if (w < insns.size() && !insns[w].args.empty() && insns[w].args[0] == in.args[0] && struct_new_value(sh, irep, insns, w, i))
+            sh.struct_consts.insert(site->second);
+        } else {
+          ++st.classes;
+        }
         if (uncond) {
           ++st.uncond;
           st.first = std::min(st.first, seq);
@@ -4687,7 +4719,6 @@ bool ary_operand_core(Shared &sh, const std::string &name) {
                                              "FalseClass"};
   return core_name(sh, name, core);
 }
-bool ary_include_is_core(Shared &sh) { return ary_operand_core(sh, "include?"); }
 
 // The literal of a `when` that CASE_LIT tests in place.
 enum CaseLit : int { kCaseNone = 0, kCaseSym, kCaseWord, kCaseInt, kCaseStr };
@@ -5327,13 +5358,15 @@ const Shared::InlCallee *inline_callee(Shared &sh, int m) {
       case mrb::OP_JMP: case mrb::OP_JMPIF: case mrb::OP_JMPNOT: case mrb::OP_JMPNIL:
       case mrb::OP_RETURN: case mrb::OP_RETNIL: case mrb::OP_RETTRUE: case mrb::OP_RETFALSE: case mrb::OP_RETSELF:
         break;
-      // ISA_INLINE's pair (isa_core_kind): the core constant, read only by the is_a? or kind_of? after it. The test is
-      // inline for the common receivers and a call of the runtime for the rest, which the site's unwind check follows.
-      case mrb::OP_GETCONST:
-        if (i + 1 >= insns.size() || isa_core_kind(sh, *body, insns, landing, i + 1) == 0) return refute();
+      // ISA_INLINE's pair (class_test): the constant, read only by the is_a? or kind_of? after it. The test is inline for the
+      // common receivers and a call of the runtime for the rest, which the site's unwind check follows.
+      case mrb::OP_GETCONST: {
+        const ClassTest t = i + 1 < insns.size() ? class_test(sh, *body, insns, landing, i + 1) : ClassTest();
+        if (!t.found() || t.eqq || t.get != i) return refute();
         break;
+      }
       case mrb::OP_SEND:
-        if (i == 0 || isa_core_kind(sh, *body, insns, landing, i) == 0) return refute();
+        if (const ClassTest t = class_test(sh, *body, insns, landing, i); !t.found() || t.eqq || t.get + 1 != i) return refute();
         break;
       default:
         return refute();
@@ -5416,22 +5449,24 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
       case mrb::OP_NOP:
         break;
       case mrb::OP_GETCONST:
-        break;  // (the type test after it reads the constant in its slow path)
+        break;  // (the type test after it reads the constant, a core class's only in its slow path)
       case mrb::OP_SEND: {
-        // is_a? or kind_of? of the core class the instruction before names (inline_callee checked the pair)
+        // is_a? or kind_of? of the class the instruction before names (inline_callee checked the pair)
         const mrb::Insn &g = e->insns[qi - 1];
-        const int kind = isa_core_kind(sh, body, e->insns, landing_pcs(body, e->insns), qi);
+        const ClassTest t = class_test(sh, body, e->insns, landing_pcs(body, e->insns), qi);
         const std::string ok = done_label(c);
         int which = 0;
         reflection_method(sym_at(body, x[1], q.pc), which);
-        emit_isa_core(c, c.reg(x[0]), c.reg(x[0]), kind, ok, !sh.basic_object);
+        const std::string cname = sym_at(body, g.args[1], g.pc);
+        const bool ready = t.kind == kClassApart && emit_closed(c, closed_const(sh, body, g.pc, cname), g.args[0]);
+        if (ready || t.kind != kClassApart) emit_class_test(c, t, x[0], ok, !sh.basic_object);
         const auto scope = sh.lexical.find(&body);
-        const std::string cname = sym_str_arg(sh, sym_at(body, g.args[1], g.pc));
-        if (scope == sh.lexical.end() || scope->second.empty()) {
-          c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst") + "\" " + c.reg(g.args[0]) + " " + cname + "))");
+        if (ready) {
+        } else if (scope == sh.lexical.end() || scope->second.empty()) {
+          c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst") + "\" " + c.reg(g.args[0]) + " " + sym_str_arg(sh, cname) + "))");
         } else {
           c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst_lex") + "\" " + c.reg(g.args[0]) + " " +
-                 sym_str_arg(sh, const_scope(sh, body)) + " " + cname + "))");
+                 sym_str_arg(sh, const_scope(sh, body)) + " " + sym_str_arg(sh, cname) + "))");
         }
         emit_call_checked(c, "mrbbc_reflect", c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " (const int " + num(which) + ")");
         c.line("(label " + ok + ")");
