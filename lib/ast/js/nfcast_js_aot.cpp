@@ -218,14 +218,22 @@ bool aot_ta_num(TypedArrayObj* t, std::uint32_t i, double& out) {
 bool aot_ta_store(StateImpl& I, TypedArrayObj* t, std::uint32_t i, double v) {
   std::uint8_t* p;
   switch (t->kind) {
-    case K_U8:
-      if (!(p = aot_ta_at(t, i, 0))) return false;
-      *p = static_cast<std::uint8_t>(num_to_int32(v));
-      return true;
-    case K_F64:
-      if (!(p = aot_ta_at(t, i, 3))) return false;
-      memcpy(p, &v, 8);
-      return true;
+#define X(KIND, TYPE, SHIFT, EXPR)                   \
+  case KIND: {                                       \
+    if (!(p = aot_ta_to(t, i, SHIFT))) return false; \
+    TYPE e = static_cast<TYPE>(EXPR);                \
+    memcpy(p, &e, sizeof e);                         \
+    return true;                                     \
+  }
+    X(K_I8, std::uint8_t, 0, num_to_int32(v))
+    X(K_U8, std::uint8_t, 0, num_to_int32(v))
+    X(K_I16, std::uint16_t, 1, num_to_int32(v))
+    X(K_U16, std::uint16_t, 1, num_to_int32(v))
+    X(K_I32, std::int32_t, 2, num_to_int32(v))
+    X(K_U32, std::int32_t, 2, num_to_int32(v))
+    X(K_F32, float, 2, v)
+    X(K_F64, double, 3, v)
+#undef X
     case K_I64:
     case K_U64: return false;  // a TypeError
     default: return ta_put_index(I, t, i, Value::number(v));  // a number converts without running JavaScript

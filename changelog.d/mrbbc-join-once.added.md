@@ -1,0 +1,1 @@
+- mrbbc's `Array#join` of Strings makes its result in one piece, with no buffer, and a join or a `String#+` of ASCII-only Strings remembers that it is ASCII, so nested joins do not scan their text again at each level.

@@ -1,0 +1,1 @@
+[5, 7, 5, 5, 7, 12, [7, 5], [NameError, "no member 'z' in struct"], [NameError, "no member 'z' in struct"], [IndexError, "offset 4 too large for struct(size:2)"], [IndexError, "offset -3 too small for struct(size:2)"], [TypeError, "no implicit conversion from nil to integer"], [FrozenError, nil], [1, nil], [1, 2], [3, 4], 8]

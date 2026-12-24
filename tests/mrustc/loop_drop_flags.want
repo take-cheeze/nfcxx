@@ -1,0 +1,56 @@
+== 0
+all
+drop 0
+drop 1
+== 1
+all
+drop 10
+drop 11
+drop 12
+== 2
+all
+drop 10
+true
+drop 0
+drop 1
+drop 11
+false
+drop 12
+true
+drop 2
+drop 3
+drop 13
+false
+drop 100
+m 101
+drop 102
+m 103
+drop 102
+m 105
+drop 104
+m 107
+drop 20
+drop 30
+u -1
+drop 21
+drop 31
+u 21
+drop 22
+drop 32
+u -1
+drop 23
+drop 33
+u -1
+l 3
+l 1
+drop 100
+l 100
+bs 50
+drop 50
+bs 51
+drop 51
+bb 60
+o 70
+drop 70
+drop 71
+drop 60

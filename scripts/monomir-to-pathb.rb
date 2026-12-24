@@ -435,7 +435,8 @@ end
 # program's (`<Vec<i32> as bin::Trait>::f`).
 def std_instance?(name)
   $std_instances ||= ($fn_path_map || {}).each_with_object({}) do |(path, fname), out|
-    out[pb_sym(fname)] = true if path.match?(/\A<?::"(?:core|alloc|std)-/) && !path.match?(/ as ::"bin#"::[^>]*>::/)
+    # (`<[T]>::first` and `<[T] as core::..>::index` too: a program implements nothing of a library's for a slice.)
+    out[pb_sym(fname)] = true if path.match?(/\A(?:<?::"(?:core|alloc|std)-|<\[|<str\b)/) && !path.match?(/ as ::"bin#"::[^>]*>::/)
   end
   $std_instances[name]
 end
@@ -702,15 +703,9 @@ def place_addr(expr, types, locals, params, param_reg, stmts, regi, want_type = 
   addr_ty = cur_ty
   slice_elem = false
   elem_base = false
-  # --borrow: a Box<T> of a scalar holds its value in its own place (scripts/monomir-std.rb). mrustc
-  # derefs a Box as `(*b.0 .0 .0)`, its pointer field, which is then the Box's own address.
-  boxed = $borrow && MonomirStd.box_scalar(cur_ty, types) ? [addr, MonomirStd.box_scalar(cur_ty, types)] : nil
   (p[:ops] || p[:wrappers]).each do |w|
-    if w[:k] == :deref && boxed
-      addr, cur_ty = boxed
-      addr_ty = cur_ty
-      boxed = nil
-    elsif w[:k] == :deref
+    if w[:k] == :deref
+      $mut_derefs << addr if $mut_derefs && cur_ty.to_s.match?(/\A&(?:mut|move)\s/)
       inner, kind = type_deref_once(cur_ty || "", types)
       if inner.nil?
         r = regi; regi += 1
@@ -753,14 +748,27 @@ def place_addr(expr, types, locals, params, param_reg, stmts, regi, want_type = 
     end
     slice_elem = false unless w[:k] == :deref
     elem_base = w[:k] == :deref && (kind == :slice_elem || kind == :array_elem)
-    next if boxed && w[:k] == :field && w[:idx] == 0
-    inner = $borrow && MonomirStd.box_scalar(cur_ty, types)
-    boxed = inner ? [addr, inner] : nil
   end
   if want_type
     return [addr, addr_ty, regi]
   end
   [addr, regi]
+end
+
+# --borrow: PLACE is written, or borrowed as &mut. Where it is reached through a `&mut` stored in a place that may be borrowed
+# (`w.r.x = 1`, w.r a `&mut S`), that is a mutation of the place that holds the reference: (through-mut ADDR) for each.
+# BODY is the function's text; a local that it never borrows can have no loan.
+def through_mut(place, body, types, locals, params, param_reg, stmts, regi)
+  return regi unless place.include?("*")
+  root = parse_place(place)[:root]
+  only_local = place.count("*") == 1 && place.match?(/\(?\*#{root}\b/)
+  return regi if only_local && !body.match?(/&(?:mut |move )?\(*#{root}\b/)
+  $mut_derefs = []
+  _, regi = place_addr(place, types, locals, params, param_reg, stmts, regi)
+  found = $mut_derefs
+  $mut_derefs = nil
+  found.each { |addr| stmts << "(through-mut #{addr})" }
+  regi
 end
 
 def place_load(expr, types, locals, params, param_reg, stmts, regi)
@@ -1636,6 +1644,10 @@ def eval_rvalue_operand(expr, types, locals, params, param_reg, stmts, regi, lin
   if expr.start_with?("&mut ") || expr.start_with?("&move ") || expr.start_with?("&")
     place = expr.sub(/^&mut\s+|^&move\s+|^&\s*/, "").strip
     p = parse_place(place)
+    if $borrow && p[:ops].size >= 1 && p[:ops].last[:k] == :deref
+      wide, regi = wide_reborrow(expr, place, p, types, locals, params, param_reg, stmts, regi)
+      return [wide, regi] if wide
+    end
     if p[:ops].size >= 1 && p[:ops].first[:k] == :deref
       root_ty = local_type(p[:root], locals, params)
       if root_ty
@@ -1794,9 +1806,6 @@ def borrow_loan(expr, place, types, locals, params, stmts, regi, param_reg = nil
     end
   end
   off = 0
-  # A Box<T> of a scalar holds its value in its own place (scripts/monomir-std.rb), so `&*b`, which
-  # mrustc writes `&(*b.0 .0 .0)`, borrows the Box's own place.
-  boxed = MonomirStd.box_scalar(ty, types) ? [off, MonomirStd.box_scalar(ty, types)] : nil
   p[:ops].each do |w|
     case w[:k]
     when :field
@@ -1807,15 +1816,9 @@ def borrow_loan(expr, place, types, locals, params, stmts, regi, param_reg = nil
       vf = types[ty] && types[ty][:fields][w[:idx]]
       return nil unless vf
       off += vf[:off]; ty = vf[:type].strip
-    when :deref
-      return nil unless boxed
-      off, ty = boxed
     else
       return nil
     end
-    next if boxed && w[:k] == :field && w[:idx] == 0
-    inner = MonomirStd.box_scalar(ty, types)
-    boxed = inner ? [off, inner] : nil
   end
   sz, _ = type_size_align(ty, types)
   return nil if sz == 0
@@ -1834,15 +1837,16 @@ end
 # arguments the signature lets the result borrow from (sig_result_sources). They stay borrowed while the
 # result is used even where the pointer is not into them: `fn g<'b>(w: &'b mut W) -> &'b mut i32 { &mut
 # w.r.x }` returns a borrow of what w.r refers to. FROM is where the call's statements start.
-def reborrow_result(stmts, from, dest, name, args, types, locals, params, regi)
+def reborrow_result(stmts, from, dest, name, args, types, locals, params, regi, held = [])
   return regi unless name && program_item?(name) && dest && dest =~ /\Avar\d+\z/
   ty = local_type(dest, locals, params).to_s.strip
   fields = MonomirStd.reference_fields(ty, types)
   return regi if fields.nil? || fields.empty?
   sources = sig_result_sources($sig_facts[name], args.size)
-  return regi unless sources && !sources.empty?
+  return regi unless sources && !(sources.empty? && held.empty?)
   keeps = sources.flat_map { |i| (n = args[i].to_s[/\A(?:var|arg)\d+\z/]) ? reborrow_parent_set(n) : [] }.uniq
-  return regi if keeps.empty?
+  return regi if keeps.empty? && held.empty?
+  kept = ["keeps", *keeps.map(&:inspect), *held].join(' ')
   unless ty.start_with?("&")
     # A result that holds references (an Option<&mut T>, a struct): each is reborrowed in its place.
     at = (from...stmts.size).find { |i| stmts[i].start_with?("(eval (call void &\"#{name}\" ") }
@@ -1854,7 +1858,7 @@ def reborrow_result(stmts, from, dest, name, args, types, locals, params, regi)
       kind = ref.match?(/\A&(mut|move)\s/) ? "exclusive" : "shared"
       regi += 2
       ["(let %#{regi - 2} #{pt} (load #{pt} #{place}))",
-       "(let %#{regi - 1} #{pt} (reborrow #{pt} \"R#{$loan_n}\" #{kind} (parents any) %#{regi - 2} (keeps #{keeps.map(&:inspect).join(' ')})))",
+       "(let %#{regi - 1} #{pt} (reborrow #{pt} \"R#{$loan_n}\" #{kind} (parents any) %#{regi - 2} (#{kept})))",
        "(store #{pt} #{place} %#{regi - 1})"]
     end
     stmts.insert(at + 1, *added)
@@ -1868,8 +1872,124 @@ def reborrow_result(stmts, from, dest, name, args, types, locals, params, regi)
   kind = ty.match?(/\A&(mut|move)\s/) ? "exclusive" : "shared"
   new = "%#{regi}"
   (at + 1...stmts.size).each { |i| stmts[i] = stmts[i].gsub(/#{reg}(?!\d)/) { new } }
-  stmts.insert(at + 1, "(let #{new} #{pt} (reborrow #{pt} \"R#{$loan_n}\" #{kind} (parents any) #{reg} (keeps #{keeps.map(&:inspect).join(' ')})))")
+  stmts.insert(at + 1, "(let #{new} #{pt} (reborrow #{pt} \"R#{$loan_n}\" #{kind} (parents any) #{reg} (#{kept})))")
   regi + 1
+end
+
+# --borrow: what a signature's lifetimes say of a call beyond its result's own sources (sig_result_sources), as rustc does
+# whatever the body does. A reference held in what an argument refers to, or in a by-value argument, whose lifetime
+# outlives one of the result's: `fn pick<'a>(w: &R<'a>, o: &'a i32) -> &'a i32` keeps what w.r borrows while the result is used.
+# A `&mut` argument's type is invariant in its lifetimes: `fn put<'a>(v: &mut W<'a>, t: &'a i32)` may store t in *v, so *v
+# holds t's loan from then on, stored or not. The statements for before the call, and what the result keeps (reborrow_result).
+def sig_call_effects(name, args, dest, types, locals, params)
+  f = sig_parts($sig_facts[name], args.size)
+  return [[], []] unless f
+  vars = args.map { |a| a.to_s[/\A(?:var|arg)\d+\z/] }
+  tys = vars.map { |v| v && local_type(v, locals, params).to_s.strip }
+  held = args.each_index.map { |i| tys[i] ? sig_refs(f[:args][i], tys[i], types) : [] }
+  into = lambda { |lts, wanted| !lts.empty? && lts.all? { |l| sig_outlives(f[:where], wanted).include?(l) } }
+  src = lambda do |i, refs|
+    refs.map { |where, off, _lts| "(#{where} #{vars[i].inspect} #{off || 'all'})" }
+  end
+  after = [] # for the reborrow of the result (reborrow_result)
+  result = sig_lifetimes(f[:ret])
+  if dest && dest =~ /\Avar\d+\z/ && !result.empty?
+    after = held.each_index.flat_map { |i| src.call(i, held[i].select { |w, off, lts| !(w == "at" && off == 0 && tys[i].start_with?("&")) && into.call(lts, result) }) }
+  end
+  before = []
+  args.each_index do |i|
+    next unless tys[i] && (inner = f[:args][i][/\A&'\S+ (?:mut|move) (.*)\z/m, 1] || f[:args][i][/\A&'\S+ (.*(?:::cell::(?:Ref)?Cell<).*)\z/m, 1])
+    kept = sig_lifetimes(inner)
+    next if kept.empty?
+    from = held.each_index.flat_map { |j| j == i ? [] : src.call(j, held[j].select { |_w, _off, lts| kept.any? { |l| into.call(lts, [l]) } }) }
+    before << "(may-hold (behind #{vars[i].inspect}) #{from.join(' ')})" unless from.empty?
+  end
+  [before, after]
+end
+
+# The arguments, result and bounds of a signature fact for NPARAMS parameters, or nil.
+def sig_parts(sig, nparams)
+  m = sig && sig.match(/\A\((.*)\) -> (.*?)(?: where (.*))?\z/m)
+  return nil unless m
+  args = sig_split(m[1])
+  return nil unless args.size == nparams
+  {args: args, ret: m[2], where: (m[3] || "").scan(/'([A-Za-z0-9_#]+): '([A-Za-z0-9_#]+)/)}
+end
+
+# The lifetimes a signature binds that a type names.
+def sig_lifetimes(text)
+  text.scan(/'([MI]\d+)\b/).flatten.uniq
+end
+
+# WANTED and the lifetimes that outlive one of them.
+def sig_outlives(bounds, wanted)
+  ok = wanted.dup
+  loop do
+    more = bounds.select { |a, b| ok.include?(b) && !ok.include?(a) }.map(&:first)
+    return ok if more.empty?
+    ok.concat(more)
+  end
+end
+
+# The references in a value of the type TEXT (as in a signature; TY in the dump): [WHERE, offset or nil, lifetimes], WHERE being
+# `at` for one in the value itself and `behind` for one in what the value refers to. Without an offset, any there.
+def sig_refs(text, ty, types)
+  if (m = text.match(/\A&'(\S+) (?:mut |move )?(.*)\z/m))
+    return [] unless ty.start_with?("&")
+    return (m[1].match?(/\A[MI]\d+\z/) ? [["at", 0, [m[1]]]] : []) +
+           sig_fields(m[2], ty.sub(/\A&(?:mut |move )?/, ""), types).map { |off, lts| ["behind", off, lts] }
+  end
+  sig_fields(text, ty, types).map { |off, lts| ["at", off, lts] }
+end
+
+def sig_fields(text, ty, types)
+  return [] if sig_lifetimes(text).empty?
+  if (m = text.match(/\A&'(\S+) /))
+    return m[1].match?(/\A[MI]\d+\z/) ? [[0, [m[1]]]] : []
+  end
+  all = [[nil, sig_lifetimes(text)]]
+  m = text.match(/\A::"bin#"::((?:\w+::)*)(\w+)(?:<(.*)>)?(?:\/\*\S\*\/)?\z/m)
+  rec = types[ty.strip]
+  return all unless m && $hir_src && rec && !rec[:tag]
+  given = sig_split(m[3].to_s).map { |a| a[/\A'(\S+)\z/, 1] }
+  return all if given.any?(&:nil?) # type parameters too
+  defs = $hir_src.scan(/^\s*struct #{m[2]}(?:<[^\n]*>)?\n(?:\s*where [^\n]*\n)?\s*\{\n(.*?)^\s*\}/m)
+  return all unless defs.size == 1
+  fields = defs[0][0].lines.map { |l| l[/\A\s*(?:pub(?:\([^)]*\))? )?\w+: (.*),\s*\z/, 1] }
+  return all unless fields.none?(&:nil?) && fields.size == rec[:fields].size
+  fields.each_with_index.flat_map do |t, i|
+    t = t.gsub(/'I(\d+)\b/) { "'" + (given[$1.to_i] || "none") }
+    sig_fields(t, rec[:fields][i][:type].strip, types).map { |off, lts| [off && off + rec[:fields][i][:off], lts] }
+  end
+end
+
+# --borrow: whether `SWITCH PLACE { TARGETS }` is mrustc's drop of what is left of a partly moved enum: from its targets on,
+# the blocks only drop parts of PLACE and switch on them, up to the one block (or return) where all paths go on. Its read of
+# the tag is then no use of the value, whose moved part may hold the tag's bytes.
+def drop_switch?(place, targets, blocks)
+  dropped = false
+  exits = []
+  seen = []
+  work = targets.map(&:to_i)
+  until work.empty?
+    t = work.pop
+    next if seen.include?(t)
+    seen << t
+    *drops, last = (blocks[t] || blocks[t.to_s] || "").lines.map(&:strip).reject(&:empty?)
+    onward = case last
+             when "RETURN" then []
+             when /\AGOTO (\d+)\z/ then [$1.to_i]
+             when /\ASWITCH (.+) \{ ([^}]*) \}\z/ then $1.start_with?("#{place}@") ? $2.split(",").map(&:strip).reject(&:empty?).map(&:to_i) : nil
+             end
+    if onward.nil? || !drops.all? { |l| l.start_with?("DROP #{place}@") }
+      exits << t
+      next
+    end
+    dropped = true unless drops.empty?
+    exits << "RETURN" if onward.empty?
+    work.concat(onward)
+  end
+  dropped && exits.uniq.size == 1
 end
 
 # --borrow: the MIR text of the place P (parse_place's reverse).
@@ -1921,7 +2041,7 @@ def reborrow_loan(expr, p, ty, types, stmts, regi, load_from = nil)
   return nil if !mutable && !ty.match?(/\A&(mut|move)\s/)
   kind = !mutable ? 'shared' : $borrow_dst && $two_phase[$borrow_dst] == expr ? 'two-phase' : 'exclusive'
   ty = ty.sub(/\A&(mut\s+|move\s+)?/, "").strip
-  return nil if fat_rest?(ty, types) || MonomirStd.box_scalar(ty, types)
+  return nil if fat_rest?(ty, types)
   base_pt = rust_type_to_pathb(ty, types)
   off = 0
   p[:ops].drop(1).each do |w|
@@ -1937,7 +2057,6 @@ def reborrow_loan(expr, p, ty, types, stmts, regi, load_from = nil)
     else
       return nil
     end
-    return nil if MonomirStd.box_scalar(ty, types)
   end
   sz, _ = type_size_align(ty, types)
   return nil if sz == 0 || base_pt == "void"
@@ -1954,6 +2073,43 @@ def reborrow_loan(expr, p, ty, types, stmts, regi, load_from = nil)
   stmts << "(let %#{r2} (ptr #{pt}) (reborrow (ptr #{pt}) \"#{next_loan_id}\" #{kind} #{names} #{src}))"
   $reborrow_sites << [stmts.last, parent, plain] if parent
   ["%#{r2}", regi]
+end
+
+# --borrow: `&(*P)` where P is a slice or str reference: its two words, with a loan of its own as reborrow_loan's. Returns
+# [the address of a temporary that holds them, the next register], or [nil, REGI] when P is not one.
+def wide_reborrow(expr, place, p, types, locals, params, param_reg, stmts, regi)
+  from = place.start_with?("(*") && place.end_with?(")") ? place[2...-1].strip : nil
+  ty = begin
+    from && place_type(from, types, locals, params)
+  rescue StandardError
+    nil
+  end
+  fe = ty && MonomirStd.fat_elem(ty, types)
+  return [nil, regi] unless fe
+  addr, regi = place_addr(from, types, locals, params, param_reg, stmts, regi)
+  slot = "fattmp#{$lit_slots.size}"
+  mutable = expr.start_with?("&mut ") || expr.start_with?("&move ")
+  $lit_slots << "(slot #{slot.inspect} (struct #{ty.strip.inspect}) 16 8)"
+  stmts << "(let %#{regi} (ptr #{fe}) (load (ptr #{fe}) #{addr}))"
+  value = "%#{regi}"
+  regi += 1
+  if mutable || ty.strip.match?(/\A&(mut|move)\s/)
+    root = p[:ops].size == 1 ? p[:root] : nil
+    parent = root && $reborrow_parents[root]
+    several = parent || root.nil? ? [] : reborrow_parent_set(root)
+    kind = !mutable ? "shared" : $borrow_dst && $two_phase[$borrow_dst] == expr ? "two-phase" : "exclusive"
+    names = parent ? parent.inspect : "(parents #{(several.map(&:inspect) + ["any"]).join(' ')})"
+    stmts << "(let %#{regi} (ptr #{fe}) (reborrow (ptr #{fe}) \"#{next_loan_id}\" #{kind} #{names} #{value}))"
+    $reborrow_sites << [stmts.last, parent, "(let %#{regi} (ptr #{fe}) #{value})"] if parent
+    value = "%#{regi}"
+    regi += 1
+  end
+  stmts << "(let %#{regi} (ptr unsigned_long) (offset #{addr} 8))"
+  stmts << "(let %#{regi + 1} unsigned_long (load unsigned_long %#{regi}))"
+  stmts << "(store (ptr #{fe}) $\"#{slot}\" #{value})"
+  stmts << "(let %#{regi + 2} (ptr unsigned_long) (offset $\"#{slot}\" 8))"
+  stmts << "(store unsigned_long %#{regi + 2} %#{regi + 1})"
+  ["$\"#{slot}\"", regi + 3]
 end
 
 # --borrow: the elements of a parenthesised list of Rust types as mrustc prints them, split at its
@@ -2314,7 +2470,7 @@ def drop_units(ty, types, id, base = 0)
     return [] unless t && t[:drop]
     return enum_drop_units(ty, t, types, id, base) if t[:tag]
     path = bin_type_path(ty)
-    if ty.start_with?("ZRTT") || (path && !($drop_impls || []).include?(path))
+    if ty.start_with?("ZRTT") || MonomirStd.model(ty, types)&.fetch(:kind) == :box || (path && !($drop_impls || []).include?(path))
       parts = t[:fields].each_with_index.map { |f, i| [f[:type], "#{id}.#{i}", base + f[:off]] }
     end
   end
@@ -2338,13 +2494,13 @@ end
 # --borrow: the drop units of an enum: those of each variant's fields, as [id, offset, type,
 # variants], the id of a field being ID@K.N and VARIANTS the [enum id, K] of each enum around it.
 # The units of different variants share bytes, and at most the built variant's hold values
-# (pathb-borrowck.md, "Enum variants"). An enum with an `impl Drop` is dropped as a whole, which
-# needs a layout it does not have: nil, as for one of another crate that is not Option or Result
-# (the HIR dump lists the program's impls only).
+# (pathb-borrowck.md, "Enum variants"). An enum with an `impl Drop` is one unit, dropped as a
+# whole. nil for one of another crate that is not Option or Result (the HIR dump lists the program's impls only).
 def enum_drop_units(ty, t, types, id, base)
   path = bin_type_path(ty)
   std = ty.match?(/\AZRG2cE9core0_0_0(?:6option6Option|6result6Result)\d/)
-  return nil unless std || (path && !($drop_impls || []).include?(path))
+  return nil unless std || path
+  return borrow_layout?(ty, types) ? [[id, base, ty]] : nil if path && ($drop_impls || []).include?(path)
   out = []
   enum_variants(t).each do |k|
     vf = t[:fields][k]
@@ -2401,6 +2557,70 @@ LAYOUT_PRIM = {"bool"=>1, "char"=>1, "signed_char"=>1, "unsigned_char"=>1, "shor
                "int"=>4, "unsigned_int"=>4, "long"=>8, "unsigned_long"=>8, "long_long"=>8,
                "unsigned_long_long"=>8, "float"=>4, "double"=>8}.freeze
 
+def opaque_layout(name, t)
+  "(borrow-layout (struct #{name.inspect}) #{t[:size]} #{t[:align]} (field \"<bytes>\" 0 (array #{t[:size]} unsigned_char)))"
+end
+
+# Whether a value of TY is an enum (but an Option<&T>) or has a field that is one, and so has no
+# record of its fields.
+def enum_inside?(ty, types)
+  t = types[ty.strip]
+  return false unless t && !MonomirStd.niche_ref(ty.strip, types)
+  return false if MonomirStd.layout(ty.strip, types)
+  return true if t[:tag]
+  t[:fields].any? { |f| enum_inside?(f[:type], types) }
+end
+
+# The bytes of a value of TY that no field covers, as [offset, size]. An enum has none here: its record is opaque, so its
+# bytes are all defined where it is built.
+def padding_bytes(ty, types, base = 0)
+  ty = ty.strip
+  if ty.start_with?("[") && ty.include?(";")
+    k = ty.rindex(";")
+    n = ty[k + 1...-1].to_i
+    es, _ = type_size_align(ty[1...k], types)
+    return n > 64 || es == 0 ? [] : n.times.flat_map { |i| padding_bytes(ty[1...k], types, base + i * es) }
+  end
+  t = types[ty]
+  return [] if t.nil? || t[:tag] || ty.start_with?("&", "*")
+  out = []
+  at = 0
+  t[:fields].sort_by { |f| f[:off] }.each do |f|
+    sz, _ = type_size_align(f[:type], types)
+    next if sz == 0
+    out << [base + at, f[:off] - at] if f[:off] > at
+    out.concat(padding_bytes(f[:type], types, base + f[:off]))
+    at = [at, f[:off] + sz].max
+  end
+  out << [base + at, t[:size] - at] if t[:size] > at
+  out
+end
+
+# The padding to define after RHS is assigned to PLACE, which is in a value with an opaque record: that record has no padding, so
+# the bytes that a copy of a struct leaves undefined would read as uninitialized. [] elsewhere.
+def opaque_padding(place, rhs, types, locals, params)
+  ty = begin
+    place_type(place, types, locals, params)
+  rescue StandardError
+    nil
+  end
+  return [] unless ty && types[ty.strip]
+  if (m = rhs.match(/\AENUM (\S+) (\d+)/))
+    v = types[m[1]] && types[m[1]][:fields][m[2].to_i]
+    return v && !MonomirStd.niche_ref(m[1], types) ? padding_bytes(v[:type], types, v[:off]) : []
+  end
+  cur = local_type(parse_place(place)[:root], locals, params).to_s.strip
+  # (An enum with a record, MonomirStd.layout, has no padding either.)
+  whole = ->(x) { enum_inside?(x, types) || (types[x] && types[x][:tag] && !MonomirStd.niche_ref(x, types)) }
+  inside = whole.call(cur)
+  parse_place(place)[:ops].each do |w|
+    break if inside
+    cur = w[:k] == :deref ? type_deref_once(cur, types)[0].to_s.strip : apply_wrapper_ty(cur, w, types).to_s
+    inside = whole.call(cur)
+  end
+  inside ? padding_bytes(ty, types) : []
+end
+
 def borrow_layout?(name, types)
   records = ($layout_records ||= MonomirStd::LAYOUTS.dup)
   return records[name] != false if records.key?(name)
@@ -2416,18 +2636,23 @@ def borrow_layout?(name, types)
   if t[:tag]
     # An enum is an opaque record: its size is known and its bytes are untyped, since its variants overlap and which
     # one holds a value is not followed. A variant's field is then a described value at its offset inside it, as in a
-    # root without a record, and a call that writes the enum defines every byte. Only the enum itself gets the
-    # record: a struct with an enum field stays without one (below), so its bytes are untyped as before.
-    records[name] = "(borrow-layout (struct #{name.inspect}) #{t[:size]} #{t[:align]} (field \"<bytes>\" 0 (array #{t[:size]} unsigned_char)))"
+    # root without a record, and a call that writes the enum defines every byte. A struct with an enum field gets such a
+    # record too (below).
+    records[name] = opaque_layout(name, t)
     return true
   end
+  field_ok = nil
   field_ok = lambda do |pt|
     return [LAYOUT_PRIM[pt], LAYOUT_PRIM[pt]] if LAYOUT_PRIM[pt]
     return [8, 8] if pt.start_with?("(ptr ")
+    if (m = pt.match(/^\(array (\d+) (.*)\)$/m))
+      sa = field_ok.call(m[2])
+      return sa && [sa[0] * m[1].to_i, sa[1]]
+    end
     m = pt.match(/^\(struct "(.*)"\)$/)
-    return nil unless m && !(types[m[1]] && types[m[1]][:tag] && !MonomirStd.niche_ref(m[1], types)) && borrow_layout?(m[1], types)
+    return nil unless m && !(types[m[1]] && enum_inside?(m[1], types)) && borrow_layout?(m[1], types)
     ft = types[m[1]]
-    [ft[:size], ft[:align]]
+    ft ? [ft[:size], ft[:align]] : [16, 8]
   end
   fields = []
   ranges = []
@@ -2435,6 +2660,10 @@ def borrow_layout?(name, types)
     fsz, _ = type_size_align(f[:type], types)
     next if fsz == 0
     pt = rust_type_to_pathb(f[:type], types)
+    if enum_inside?(f[:type], types)
+      records[name] = opaque_layout(name, t)
+      return true
+    end
     sa = field_ok.call(pt)
     return false unless sa && sa[0] == fsz && f[:off] % sa[1] == 0 && sa[1] <= t[:align] && f[:off] + fsz <= t[:size]
     return false if ranges.any? { |o, n| f[:off] < o + n && o < f[:off] + fsz }
@@ -2752,7 +2981,7 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
       nil
     end
     elem = dt && dt.strip[/\A&(?:mut )?\s*\[(.+)\]\z/, 1]
-    if $borrow && elem && !elem.include?(";") && !MonomirStd::SCALARS.include?(elem.strip)
+    if $borrow && elem && MonomirStd.borrowing?(elem, types)
       stmts << "(store unsigned_long #{addr} (const unsigned_long 0))"
     else
       stmts << "(store (ptr (const char)) #{addr} %#{r1})"
@@ -3269,7 +3498,7 @@ types.merge!(table)
 end
 
 def parse_type_record(body)
-  size = 0; align = 1; fields = []; drop = nil; tag = nil; copy = false
+  size = 0; align = 1; fields = []; drop = nil; tag = nil; copy = false; params = []
   # tag encoding block is multiline: @[FIELD, SUB] = { "BYTES" =IDX, ... * =IDX, ... }
   m = body.match(/@\[(\d+),\s*([^\]]*)\] = \{(.*?)\}/m)
   if m
@@ -3294,12 +3523,15 @@ def parse_type_record(body)
     if ln == "COPY;"
       copy = true; next
     end
+    if ln.start_with?("PARAM ")
+      params << ln[6..].chomp(";").strip; next
+    end
     m = ln.match(/^(\d+) = (.+);$/)
     if m
       fields << {off: m[1].to_i, type: m[2].strip}
     end
   end
-  {size: size, align: align, fields: fields, drop: drop, tag: tag, copy: copy}
+  {size: size, align: align, fields: fields, drop: drop, tag: tag, copy: copy, params: params}
 end
 
 def emit_layout_of_val(iname, iparams, arg_vals, dest_ty, store_dest, regi, stmts, types)
@@ -3636,6 +3868,11 @@ def emit_call_stmt(ln, blocks, bn, body, byte_scans, clear_regs, iterator_paths,
           at = at.sub(/^&\s*/, "&").strip
         end
       end
+    end
+    if $borrow && !quoted_callee && at && type_size_align(at, types)[0] == 0 && !program_item?(fexpr.to_s)
+      # A zero-sized value has no storage: a byte stands for it, as for a unit argument.
+      arg_vals << ["(const unsigned_char 0)", at]
+      next
     end
     v, regi = eval_rvalue_operand(a, types, locals, params, param_reg, stmts, regi, lines, at)
     apt = at ? rust_type_to_pathb(at, types) : nil
@@ -4739,14 +4976,6 @@ def emit_call_stmt(ln, blocks, bn, body, byte_scans, clear_regs, iterator_paths,
     low, regi = MonomirStd.lower(std_kind, dest_addr, arg_vals.map(&:first), regi)
     stmts.concat(low)
     stmts << "(goto #{retblk.inspect})"
-  elsif $borrow && MonomirStd.kept(pb_sym(fexpr))
-    # A standard library call whose result or argument keeps a pointer (scripts/monomir-std.rb,
-    # KEPT): the call, then the stores of the pointers kept.
-    sret = dest_agg ? "(sret #{rust_type_to_pathb(dest == "RETURN" ? ret : dest_ty, types)} #{dest_addr})" : nil
-    low, kept_ptr, regi = MonomirStd.lower_kept(pb_sym(fexpr), sret, arg_vals.map(&:first), ret_void || dest_agg ? nil : dest_pt, regi)
-    stmts.concat(low)
-    store_dest.call(kept_ptr) if kept_ptr && !ret_void
-    stmts << "(goto #{retblk.inspect})"
   elsif $extern_map && $extern_map[pb_sym(fexpr)].to_s.start_with?("llvm.")
     # An LLVM intrinsic core::arch declares as an extern (mrustc's C backend lowers each): spin-loop pause is a
     # no-op here; the others are listed as not translated.
@@ -4980,6 +5209,7 @@ end
 if (i = argv.index("--hir"))
   hir = File.read(argv[i + 1])
   argv.slice!(i, 2)
+  $hir_src = hir
   # The paths of the program's types with an `impl Copy`, whatever its bounds: an instance whose
   # impl does not apply then counts as Copy too, which only misses that instance's moves.
   $copy_impls = hir.scan(/^impl\b.*?::marker::Copy for ::"bin#"::((?:\w+::)*\w+)/).flatten.uniq
@@ -5006,6 +5236,15 @@ if $borrow && src.match?(/^SIG /)
   src.scan(/^SIG ([^\n]*)\nfn (\S+?)\(/) { |sig, fname| $sig_facts[fname] = sig }
   src = src.gsub(/^SIG [^\n]*\n/, "")
 end
+# A `CALLEE NAME(ARGS): RET /* PATH */;` line before the first call of a function: its path and the types it is called with,
+# for one that nothing in the dump declares (MonomirStd.scan). Taken out too.
+$callee_facts = []
+if $borrow && src.include?("CALLEE ")
+  src = src.gsub(/^[ \t]*CALLEE ([^\n]*?) \/\* ([^\n]*) \*\/;\n/) do
+    $callee_facts << [$1, $2]
+    ""
+  end
+end
 # A `TWOPHASE varN;` line before `ASSIGN varN = &mut PLACE;` says the borrow is an autoref (a method call's receiver, an
 # overloaded compound assignment's left side), which rustc makes two-phase: kept by function and local, and taken out.
 $two_phase_facts = Hash.new { |h, k| h[k] = {} }
@@ -5030,6 +5269,7 @@ require_relative "monomir-std"
 
 types = {}
 parse_type_records(src, types)
+MonomirStd.remodel(types) if $borrow
 
 statics = []
 memo_scan(src, MONOMIR_RE_STATIC).each do |name, ty, init|
@@ -5101,7 +5341,7 @@ memo_scan(src, MONOMIR_RE_FN_BODY).each do |header, body|
   end
   functions << {header: header.strip, body: body}
 end
-MonomirStd.scan(src) if $borrow
+MonomirStd.scan(src, $callee_facts) if $borrow
 $extern_map = {}
 memo_scan(src, MONOMIR_RE_FN_EXTERN).each do |header, linkage|
   functions << {header: header.strip, body: nil, linkage: linkage.strip}
@@ -5153,7 +5393,7 @@ end
 # variant through a pointer to the enum, which has no layout. It gets no body, so no summary: a drop
 # of an enum is refused at its call (enums get no drop obligation, see drop_units), and a program
 # that only moves its enums is checked.
-enum_glue = $borrow ? types.values.select { |t| t[:tag] && t[:drop] }.map { |t| t[:drop] } : []
+enum_glue = []
 
 # (The rewrites of the MIR see what an ASSIGN or a CALL writes, not what an asm! does: a function with one is not theirs.)
 plain = functions.reject { |fn| fn[:body] && fn[:body].include?("\t\tASM") }
@@ -5268,6 +5508,7 @@ lower_one = lambda do |fn|
     body = MonomirScalarize.scalarize_enums(body, types)
     body = MonomirScalarize.scalarize_pairs(body, types)
   end
+  body = MonomirStd.rewrite_boxes(body, types, body.scan(/^\tlet (.+?): (.+);$/).to_h { |n, t| [n.strip, t.strip] }, params) if $borrow
   $lit_slots = []
   $cur_ret = ret
   $agg_ret = agg_ret && !big_ret
@@ -5368,24 +5609,25 @@ lower_one = lambda do |fn|
       if vm && vm[1] == built[1] && !vm[2].include?("@")
         "(drop-live #{id.inspect})"
       elsif vm && vm[1] != built[1]
-        "(drop-vacant #{id.inspect})"
+        "(drop-vacant #{id.inspect} #{pid.inspect})"
       else
         "(drop-maybe #{id.inspect})"
       end
     end
   end
-  # The drops Rust runs where the storage of ROOT ends, for the values inside enum variants: mrustc
-  # leaves out the drop of a match scrutinee that an arm moved out of, and which variant holds a
-  # value is not followed, so what is left there is dropped where it is still owed.
-  scope_drops = lambda do |root|
-    (drops[root] || []).select { |u| u[3] }.map { |u| "(drop-state-if-live #{u[0].inspect})" }
+  # What the arm for variant K of a switch on the local place PLACE knows: (variant-is ENUM K), when obligations depend on it.
+  variant_is = lambda do |place, k|
+    p = parse_place(place)
+    next "" unless $borrow && drops[p[:root]] && p[:ops].all? { |w| w[:k] == :field || w[:k] == :downcast }
+    pid = drop_pid.call(p)
+    drops[p[:root]].any? { |u| (u[3] || []).any? { |g, _| g == pid } } ? "(variant-is #{pid.inspect} #{k}) " : ""
   end
   # Whether the local place PLACE is a proper part of one obligation's value.
   drop_inside = lambda do |place|
     p = parse_place(place.strip.sub(/\A=/, ""))
     next false unless drops[p[:root]] && !p[:ops].empty?
     pid = drop_pid.call(p)
-    unit = drops[p[:root]].find { |id, _, _| pid.start_with?(id + ".") }
+    unit = drops[p[:root]].find { |id, _, _| pid.start_with?(id + ".", id + "@") }
     # mir_move_copies has already excluded Copy fields. A user destructor
     # must receive the complete value, even when the field spans all its bytes.
     if unit && ($drop_impls || []).include?(bin_type_path(unit[2]))
@@ -5485,12 +5727,13 @@ lower_one = lambda do |fn|
   $param_reg = param_reg
   $reborrow_defs = {}
   $reference_defs = $borrow ? mir_reference_defs(blocks, params, locals, types) : {}
-  # --borrow: the drop flags the checker can follow, by number: stored only as constants and read only by `DROP x IF dfN`.
+  # --borrow: the drop flags the checker can follow, by number: stored only as constants or copies of other flags, and read
+  # only by `DROP x IF dfN` and such copies.
   simple_flags = {}
   if $borrow
     text = blocks.values.join("\n")
     text.scan(/\bdf(\d+)\b/).flatten.uniq.each do |d|
-      next if text.match?(/^\s*SETFLAG df#{d} = !?df/) || text.match?(/= !?df#{d}\b/) || text.match?(/^\s*LOADFLAG df#{d}\b/) ||
+      next if text.match?(/^\s*(?!SETFLAG)\w.*= !?df#{d}\b/) || text.match?(/^\s*LOADFLAG df#{d}\b/) ||
               text.match?(/^\s*(?:IF|SWITCH) df#{d}\b/)
       simple_flags[d] = true
     end
@@ -5517,6 +5760,7 @@ lower_one = lambda do |fn|
       stmts << "(store #{pt} $\"arg#{i}\" %#{r})"
     end
   end
+  borrow_text = $borrow ? blocks.values.compact.join("\n") : nil
   block_nums.each do |bn|
     content = blocks[bn] || ""
     stmts << "(label #{bn.inspect})"
@@ -5545,7 +5789,6 @@ lower_one = lambda do |fn|
         elsif root && !sure.include?(root) && !zst_locals[root] && ln.match?(/\A(?:ASSIGN|CALL) #{root} = /) &&
               (drops[root] || []).all? { |u| u[3] }
           # Ended on some path into here: this write of the whole local starts its storage again.
-          stmts.concat(scope_drops.call(root))
           stmts << "(decl $\"#{root}\" #{(locals[root] || "").start_with?("&") ? "ref" : "val"})"
         end
         sure << root if root && !sure.include?(root)
@@ -5559,7 +5802,6 @@ lower_one = lambda do |fn|
           if live && term_line =~ /\b#{v}\b/
             deferred << v
           else
-            stmts.concat(scope_drops.call(v))
             stmts << "(scope-end $\"#{v}\")"
           end
         end
@@ -5586,12 +5828,38 @@ lower_one = lambda do |fn|
                rescue
                  nil
                end, types)
+          if $borrow
+            regi = through_mut(place, borrow_text, types, locals, params, param_reg, stmts, regi)
+            regi = through_mut($1, borrow_text, types, locals, params, param_reg, stmts, regi) if rhs =~ /\A&mut (.+)\z/
+          end
           regi = store_rvalue(place, rhs, types, locals, params, param_reg, stmts, regi, lines, pathb_ret, clear_regs)
         end
         if $borrow
           mir_move_copies(stmts, from, mir_moved_operands(rhs), types, locals, params, drop_inside)
           # The value is complete: the obligations inside the place are owed from here.
+          pads = zst_locals[place] ? [] : opaque_padding(place, rhs, types, locals, params)
+          unless pads.empty?
+            addr, regi = place_addr(place, types, locals, params, param_reg, stmts, regi)
+            pads.each do |off, n|
+              stmts << "(let %#{regi} (ptr unsigned_char) (offset #{addr} #{off}))"
+              stmts << "(zero-fill #{n} %#{regi})"
+              regi += 1
+            end
+          end
+          # A variant without references: where another variant's are, this value has none.
+          if (built = rhs.match(/\AENUM (\S+) (\d+)/)) && (at = MonomirStd.other_variant_refs(built[1], built[2].to_i, types)).any?
+            addr, regi = place_addr(place, types, locals, params, param_reg, stmts, regi)
+            at.each do |off, t|
+              stmts << "(let %#{regi} (ptr #{t}) (offset #{addr} #{off}))"
+              stmts << "(store #{t} %#{regi} (null #{t}))"
+              regi += 1
+            end
+          end
           stmts.concat(drop_arm.call(place, drop_ids.call(place), rhs))
+          # What is written through a `&mut` to an enum may be another variant.
+          if (bm = rhs.match(/\A&mut (.+)\z/))
+            stmts.concat(drop_ids.call(bm[1]).select { |id| variant_unit[id] }.map { |id| "(drop-maybe #{id.inspect})" })
+          end
         end
       elsif ln.start_with?("SETFLAG")
         m = ln.match(/^SETFLAG df(\d+) = (!?)df?(\d*);?$/)
@@ -5600,6 +5868,12 @@ lower_one = lambda do |fn|
           if src.empty?
             val = neg.empty? ? "(const bool 1)" : "(const bool 0)"
             stmts << "(store bool $\"df#{idx}\" #{val})"
+          elsif $borrow
+            # A copy as constants, which the checker follows (its guard flags): each arm knows both flags.
+            r = regi; regi += 1
+            stmts << "(let %#{r} bool (load bool $\"df#{src}\"))"
+            one, zero = neg.empty? ? %w[1 0] : %w[0 1]
+            stmts << "(if %#{r} (then (store bool $\"df#{idx}\" (const bool #{one}))) (else (store bool $\"df#{idx}\" (const bool #{zero}))))"
           else
             r = regi; regi += 1
             stmts << "(let %#{r} bool (load bool $\"df#{src}\"))"
@@ -5654,7 +5928,7 @@ lower_one = lambda do |fn|
           stmts << "(if %#{r} (then (store unsigned_char %#{r5} %#{r7})) (else (store unsigned_char %#{r5} %#{r8})))"
         end
       elsif ln.start_with?("DROP")
-        m = ln.match(/^DROP (.+?)( SHALLOW)?( IF df(\d+))?;?$/)
+        m = ln.match(/^DROP (.+?)( SHALLOW(?: (?!IF )(\S+?))?)?(?: IF df(\d+))?;?$/)
         ids = m && $borrow ? drop_ids.call(m[1].strip) : []
         if !ids.empty?
           # The drop of a local's value is the consumption of its obligations. A drop flag's DROP
@@ -5668,14 +5942,14 @@ lower_one = lambda do |fn|
           if glue
             g = pb_sym(glue)
             kind = MonomirStd.guard_call(g)
-            if kind || MonomirStd.kept_entry(g)
+            if kind || MonomirStd.lets_go?(g, types)
               if m[4]
                 r = regi; regi += 1
                 stmts << "(let %#{r} bool (load bool $\"df#{m[4]}\"))"
               end
               before = stmts.size
               addr, regi = place_addr(m[1].strip, types, locals, params, param_reg, stmts, regi)
-              regi = MonomirStd.before_drop(g, addr, stmts, regi)
+              regi = MonomirStd.before_drop(g, addr, stmts, regi, types)
               low = kind && MonomirStd.lower_guard(kind, g, nil, [addr], regi, types)
               if low
                 regi = low[1]
@@ -5691,25 +5965,44 @@ lower_one = lambda do |fn|
                 next if id == m[1].strip || id.include?("@") || id.include?("[") || variant_unit[id]
                 part = place_type(id, types, locals, params)
                 part_glue = part && types.key?(part) ? types[part][:drop] : nil
-                next unless part_glue && MonomirStd.kept_entry(pb_sym(part_glue))
+                next unless part_glue && MonomirStd.lets_go?(pb_sym(part_glue), types)
                 addr, regi = place_addr(id, types, locals, params, param_reg, stmts, regi)
-                regi = MonomirStd.before_drop(pb_sym(part_glue), addr, stmts, regi)
+                regi = MonomirStd.before_drop(pb_sym(part_glue), addr, stmts, regi, types)
               end
             end
           end
-          if m[4] && simple_flags[m[4]] && ids.none? { |id| variant_unit[id] }
+          # A Vec<&T> inside an enum lets go of its references too, once the values of the other variants (whose drop may
+          # use a reference in the same bytes) are dropped.
+          release = {}
+          ids.each do |id|
+            next unless variant_unit[id] && id != m[1].strip && !id.include?("[")
+            part = place_type(id.gsub(/@(\d+)\./, '@\1 .'), types, locals, params)
+            part_glue = part && types.key?(part) ? types[part][:drop] : nil
+            next unless part_glue && MonomirStd.lets_go?(pb_sym(part_glue), types)
+            before = stmts.size
+            addr, regi = place_addr(id.gsub(/@(\d+)\./, '@\1 .'), types, locals, params, param_reg, stmts, regi)
+            regi = MonomirStd.before_drop(pb_sym(part_glue), addr, stmts, regi, types)
+            release[id] = stmts.pop(stmts.size - before).join(' ') + ' '
+          end
+          ids = ids.reject { |id| release[id] } + release.keys
+          if m[4] && simple_flags[m[4]]
             # A flag that only constants are stored to is one the checker follows (its guard flags): the drop is under
             # a test of it, so each obligation must be live wherever the flag is set, and consumed wherever it is not.
             unless r
               r = regi; regi += 1
               stmts << "(let %#{r} bool (load bool $\"df#{m[4]}\"))"
             end
-            stmts << "(if %#{r} (then #{ids.map { |id| "(drop-state #{id.inspect})" }.join(' ')}))"
+            stmts << "(if %#{r} (then #{ids.map { |id| "#{release[id]}(drop-state #{id.inspect})" }.join(' ')}))"
           else
-            ids.each { |id| stmts << "(#{m[4] || variant_unit[id] ? 'drop-state-if-live' : 'drop-state'} #{id.inspect})" }
+            ids.each { |id| stmts << "#{release[id]}(#{m[4] ? 'drop-state-if-live' : 'drop-state'} #{id.inspect})" }
           end
         elsif m
           slot = m[1].strip; flag = m[4]
+          # The contents of a Box were moved out: the function that frees it, not its glue, which drops them too.
+          shallow = m[3] unless $borrow
+          if m[2] && !m[3] && !$borrow
+            abort "monomir-to-pathb: `#{ln}` names no function: the dump is of an mrustc without scripts/mrustc-drops.patch"
+          end
           # A call of the drop glue, or for a RefCell guard (--borrow) the glue's effect on the flag.
           call_glue = lambda do |glue, addr|
             if !$borrow && drop_plans.key?(glue)
@@ -5729,10 +6022,10 @@ lower_one = lambda do |fn|
           end
           emit_drop = lambda do
             sty = place_type(slot, types, locals, params)
-            glue = sty && types.key?(sty) ? types[sty][:drop] : nil
+            glue = shallow || (sty && types.key?(sty) ? types[sty][:drop] : nil)
             if glue
               addr, regi2 = place_addr(slot, types, locals, params, param_reg, stmts, regi)
-              regi2 = MonomirStd.before_drop(pb_sym(glue), addr, stmts, regi2) if $borrow
+              regi2 = MonomirStd.before_drop(pb_sym(glue), addr, stmts, regi2, types) if $borrow
               regi = regi2
               stmts << call_glue.call(glue, addr)
             end
@@ -5740,12 +6033,12 @@ lower_one = lambda do |fn|
           if flag
             r = regi; regi += 1
             sty = place_type(slot, types, locals, params)
-            glue = sty && types.key?(sty) ? types[sty][:drop] : nil
+            glue = shallow || (sty && types.key?(sty) ? types[sty][:drop] : nil)
             if glue
               stmts << "(let %#{r} bool (load bool $\"df#{flag}\"))"
               before = stmts.size
               addr, regi = place_addr(slot, types, locals, params, param_reg, stmts, regi)
-              regi = MonomirStd.before_drop(pb_sym(glue), addr, stmts, regi) if $borrow
+              regi = MonomirStd.before_drop(pb_sym(glue), addr, stmts, regi, types) if $borrow
               stmts << call_glue.call(glue, addr)
               added = stmts.pop(stmts.size - before)   # (taken off, not assigned over a range: mrbbc's runtime has no such []=)
               stmts << "(if %#{r} (then #{added.join(' ')}))"
@@ -5759,7 +6052,6 @@ lower_one = lambda do |fn|
         call_name = ln[/^CALL .+? = (ZR[^\s(]+)\(/, 1]
         regi, call_moves, call_dest = emit_call_stmt(ln, blocks, bn, body, byte_scans, clear_regs, iterator_paths, lines, locals, native_scan, negative_offsets, param_reg, params, pathb_ret, ret, regi, stmts, types, call_moves, call_dest)
       elsif ln == "RETURN"
-        params.each_index { |i| stmts.concat(scope_drops.call("arg#{i}")) } if $borrow
         if $big_ret
           rsz, _ = type_size_align($cur_ret, types)
           stmts << "(copy #{rsz} %0 $\"retval\")"
@@ -5905,7 +6197,8 @@ lower_one = lambda do |fn|
             fpt = rust_type_to_pathb(fty, types)
             # Test a null pointer niche as a pointer in borrow IR. Reading
             # its bits as an integer would erase the reference's provenance.
-            pointer_tag = $borrow && nbytes == 8 && fpt.start_with?("(ptr ") &&
+            drop_switch = $borrow && drop_switch?(sval, targets, blocks)
+            pointer_tag = !drop_switch && $borrow && nbytes == 8 && fpt.start_with?("(ptr ") &&
                           tag[:arms].all? { |a| a[:val] == "*" || a[:val].to_s.match?(/\A"(?:\\0|\\x00){8}"\z/) }
             if pointer_tag
               fpt = "(ptr void)"
@@ -5914,7 +6207,9 @@ lower_one = lambda do |fn|
               fpt = nbytes == 1 ? "unsigned_char" : (nbytes == 2 ? "unsigned_short" : (nbytes == 4 ? "unsigned_int" : "unsigned_long"))
             end
             r = regi; regi += 1
-            if toff == 0
+            if drop_switch
+              stmts << "(let %#{r} #{fpt} (tag-of #{fpt} #{saddr}))"
+            elsif toff == 0
               stmts << "(let %#{r} #{fpt} (load #{fpt} #{saddr}))"
             else
               r0 = regi; regi += 1
@@ -5947,24 +6242,24 @@ lower_one = lambda do |fn|
                 if arm && arm[:val] && arm[:val] != "*"
                   av = decode_tag.call(arm[:val])
                 end
-                [t, av]
+                [t, av, variant_is.call(sval, i)]
               end
               niche_idx = cond_chain.index { |_, av| av.nil? }
               emit_sw = lambda do |idx|
                 idx += 1 while idx < cond_chain.size && cond_chain[idx][1].nil?
                 if idx >= cond_chain.size
                   if niche_idx
-                    "(goto #{cond_chain[niche_idx][0].inspect})"
+                    "#{cond_chain[niche_idx][2]}(goto #{cond_chain[niche_idx][0].inspect})"
                   else
                     "(unreachable)"
                   end
                 elsif idx >= cond_chain.size - 1 && niche_idx.nil?
-                  "(goto #{cond_chain[idx][0].inspect})"
+                  "#{cond_chain[idx][2]}(goto #{cond_chain[idx][0].inspect})"
                 else
                   cr = regi; regi += 1
                   constant = pointer_tag ? "(null #{fpt})" : "(const #{fpt} #{cond_chain[idx][1]})"
                   stmts << "(let %#{cr} bool (eq #{fpt} %#{r} #{constant}))"
-                  "(if %#{cr} (then (goto #{cond_chain[idx][0].inspect})) (else #{emit_sw.call(idx + 1)}))"
+                  "(if %#{cr} (then #{cond_chain[idx][2]}(goto #{cond_chain[idx][0].inspect})) (else #{emit_sw.call(idx + 1)}))"
                 end
               end
               stmts << emit_sw.call(0)
@@ -5994,8 +6289,16 @@ lower_one = lambda do |fn|
       # A call moves its arguments after reading them, before its goto. Its result is complete there,
       # and owes the drops of its obligations.
       if call_moves
-        regi = reborrow_result(stmts, term_start || from_call, call_dest, call_name, call_moves, types, locals, params, regi)
+        sig_before, sig_kept = call_name && program_item?(call_name) ? sig_call_effects(call_name, call_moves, call_dest, types, locals, params) : [[], []]
+        regi = reborrow_result(stmts, term_start || from_call, call_dest, call_name, call_moves, types, locals, params, regi, sig_kept)
         at = ((term_start || stmts.size)...stmts.size).find { |i| stmts[i].start_with?("(goto ") } || stmts.size
+        unless sig_before.empty?
+          called = ((term_start || from_call)...stmts.size).find { |i| stmts[i].include?("(call ") && stmts[i].include?("&\"#{call_name}\"") }
+          if called
+            stmts.insert(called, *sig_before)
+            at += sig_before.size
+          end
+        end
         stmts.insert(at, *(move_marks(call_moves, types, locals, params) +
                            drop_arm.call(call_dest, drop_ids.call(call_dest), nil)))
         call_moves = nil
@@ -6006,7 +6309,7 @@ lower_one = lambda do |fn|
         st = stmts[i]
         st =~ /^\((goto|return|unreachable)\b/ || (st.start_with?("(if ") && st.include?("(goto "))
       end || stmts.size
-      stmts.insert(at, *deferred.flat_map { |v| scope_drops.call(v) + ["(scope-end $\"#{v}\")"] })
+      stmts.insert(at, *deferred.flat_map { |v| ["(scope-end $\"#{v}\")"] })
     end
   end
 
@@ -6032,7 +6335,7 @@ lower_one = lambda do |fn|
   # A standard library type's drop here frees memory of scalars only (scripts/monomir-std.rb).
   drops.each do |n, units|
     units.each do |id, off, ty, variants|
-      deep = ($drop_impls || []).include?(bin_type_path(ty)) ? " deep" : ""
+      deep = MonomirStd.drops_program_code?(ty, types) ? " deep" : ""
       deep += (variants || []).map { |g, k| " (variant #{g.inspect} #{k})" }.join
       func_text << "  (drop-obligation #{id.inspect} #{rust_type_to_pathb(ty, types)} #{local_place_text(n, off)}#{deep})"
     end

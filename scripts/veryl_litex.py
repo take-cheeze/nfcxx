@@ -21,6 +21,15 @@ a memory port P, in registers that can only be written and are 0 after a reset:
 add_kernel(..., dma="sdram") has the same registers, and copies over a port of its own to LiteDRAM instead of the bus: a word
 a cycle, but the arrays have to be in main_ram (else status 3), whose data has to be 32 bits a cycle, and the SoC must have
 no L2 cache (add_sdram(l2_cache_size=0)), as the copies would go behind its back.
+With add_kernel(..., strided=("P",)) the copies of P can be of several blocks, which are one after the other in the RAM:
+    NAME_dma_P_more    how many blocks there are after the first; 0 for one block
+    NAME_dma_P_stride  the bytes from the start of a block to the next one's in the SoC's memory, a multiple of 4
+The bytes to load or store are then those of one block, a multiple of 4 if there are more.
+With add_kernel(..., window="P") the load of P, whose rows have to be of more than 32 bits, can also make a row of each pixel of an
+image, with the bytes of that pixel at the row's end and those before it in the line in front of them, a byte a cycle:
+    NAME_dma_P_window  the bytes of a pixel, 1 to 7, or 0 for a plain copy; + the byte around the image << 8; + its lines << 16
+    NAME_dma_P_line    the bytes to put before a line; + those and the line's << 10; + those and the ones to put behind it << 20
+P_base may then be any address, and P_load has the bytes of the image, whose lines have no gaps, + P_base % 4.
 A CPU with a data cache does not see what a store changed until it flushes that cache (`flush_cpu_dcache()`).
 """
 import os
@@ -28,7 +37,8 @@ import re
 import subprocess
 
 from migen.genlib.fsm import FSM, NextState, NextValue
-from migen import Cat, If, Instance, ClockSignal, ResetSignal, Memory, NO_CHANGE, Signal, Mux, Array, log2_int, Replicate
+from migen import (Cat, If, Instance, ClockSignal, ResetInserter, ResetSignal, Memory, NO_CHANGE, Signal, Mux, Array, log2_int,
+                   Replicate)
 from litex.build.yosys_wrapper import YosysWrapper
 from litex.gen import LiteXModule
 from litex.soc.interconnect import stream, wishbone
@@ -41,12 +51,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 class KernelRAM(LiteXModule):
     """The RAM of one memory port. The kernel has it while `running` is high, the copier (`dma_adr`, a word of 32 bits,
-    `dma_we` and `dma_dat_w`; what it reads is `bus.dat_r`) while `dma` is, and the bus otherwise. The port reads `width`
+    `dma_we` and `dma_dat_w`, or the whole row with `dma_row_we` and `dma_row`; what it reads is `bus.dat_r`) while `dma` is, and
+    the bus otherwise. The port reads `width`
     bits at one of `depth` addresses, the first `used` of which exist, and has a write enable for each of the `lanes` elements
     in them."""
 
     def __init__(self, depth, width, running, lanes=1, used=None):
-        if width not in (8, 16, 32, 64):
+        if width not in (8, 16, 32, 64, 128, 256):
             raise ValueError(f"veryl_litex: a memory port of {width} bits")
         row = max(width, 32)
         rows = max(((used or depth) * width + row - 1) // row, 1)
@@ -55,6 +66,7 @@ class KernelRAM(LiteXModule):
         self.addr, self.rdata = Signal(max=max(depth, 2)), Signal(width)
         self.we, self.wdata = Signal(lanes), Signal(width)
         self.dma, self.dma_adr, self.dma_we, self.dma_dat_w = Signal(), Signal(30), Signal(), Signal(32)
+        self.dma_row_we, self.dma_row = Signal(), Signal(row)
 
         # # #
 
@@ -81,6 +93,7 @@ class KernelRAM(LiteXModule):
                 address.eq(word_address[word_bits:]),
                 data.eq(Replicate(Mux(self.dma, self.dma_dat_w, bus.dat_w), words)),
                 enable.eq(Mux(self.dma, Replicate(self.dma_we, 4), Mux(access & bus.we, bus.sel, 0)) << (word * 4)),
+                If(self.dma_row_we, data.eq(self.dma_row), enable.eq(2**len(enable) - 1)),
             ),
             self.rdata.eq(Array(row_read[i * width:(i + 1) * width] for i in range(per_row))[column_read]),
             bus.dat_r.eq(Array(row_read[i * 32:(i + 1) * 32] for i in range(words))[word_read]),
@@ -113,7 +126,7 @@ class VerylKernel(LiteXModule):
     """The kernel in the file `veryl`, compiled to SystemVerilog in `build_dir`. With `dma`, `dma_bus` is the bus master
     of its copies; with `port`, a 32-bit LiteDRAMNativePort whose memory is `region` of the bus, they go there instead."""
 
-    def __init__(self, platform, veryl, build_dir, dma=False, port=None, region=None):
+    def __init__(self, platform, veryl, build_dir, dma=False, port=None, region=None, strided=(), window=None):
         with open(veryl) as f:
             text = f.read()
         module = re.search(r"^module (\w+) \(\n(.*?)^\) \{", text, re.M | re.S)
@@ -152,22 +165,32 @@ class VerylKernel(LiteXModule):
             setattr(self, csr.name, csr)
             wires[f"i_{scalar}"] = csr.storage
         self.rams = {}
-        bases, loads, stores = [], [], []
+        bases, loads, stores, mores, strides = [], [], [], [], []
         for m in memories:
             depth, lanes = 1 << ports[f"o_{m}_addr"][2], ports[f"o_{m}_we"][2]
             ram = KernelRAM(depth, ports[f"i_{m}_rdata"][2], running, lanes, elements.get(m, depth * lanes) // lanes)
             setattr(self, f"ram_{m}", ram)
             self.rams[m] = ram
             wires.update({f"o_o_{m}_addr": ram.addr, f"i_i_{m}_rdata": ram.rdata, f"o_o_{m}_we": ram.we, f"o_o_{m}_wdata": ram.wdata})
-            for what, values, bits in (("base", bases, 30), ("load", loads, ram.size.bit_length()), ("store", stores, ram.size.bit_length())):
+            for what, values, bits in (("base", bases, 30), ("load", loads, ram.size.bit_length()), ("store", stores, ram.size.bit_length()),
+                                       ("more", mores, 12), ("stride", strides, 30)):
                 if not dma:
                     break
+                if what in ("more", "stride") and m not in strided:
+                    values.append(0)
+                    continue
                 # Not CSRStorage: reading them back would cost as much as the copier.
                 csr = CSR(32, name=f"dma_{m}_{what}")
                 setattr(self, csr.name, csr)
                 value = Signal(bits)
-                self.sync += If(csr.re, value.eq(csr.r[2:] if what == "base" else csr.r))
+                self.sync += If(csr.re, value.eq(csr.r[2:] if what in ("base", "stride") else csr.r))
                 values.append(value)
+
+        if set(strided) - set(memories if dma else ()):
+            raise ValueError(f"veryl_litex: strided copies of {strided}, but {name} copies {memories if dma else 'nothing'}")
+
+        if window and (not dma or window not in memories or len(self.rams[window].dma_row) == 32):
+            raise ValueError(f"veryl_litex: no window for {window}, which is not a memory with copies and rows of 64 bits or more")
 
         # Copy in, run, copy out. `turn` is the memory port a copy is at, `word` the word of 32 bits in it, `address` that
         # word's in the SoC's memory and `left` the bytes still to go.
@@ -175,7 +198,10 @@ class VerylKernel(LiteXModule):
         size = max(ram.size for ram in self.rams.values()) if memories else 4
         turn, word, left = Signal(max=max(count + 1, 2)), Signal(max=size // 4 + 1), Signal(max=size + 1)
         base, load, store, address = Signal(30), Signal.like(left), Signal.like(left), Signal(30)
-        self.comb += [now.eq(Array(csrs + [0])[turn]) for now, csrs in ((base, bases), (load, loads), (store, stores))]
+        # `block` is where the block began that the copy is in, `blocks` how many there are after it.
+        more, stride, block, next_block, blocks = Signal(12), Signal(30), Signal(30), Signal(30), Signal(12)
+        self.comb += [now.eq(Array(csrs + [0])[turn]) for now, csrs in ((base, bases), (load, loads), (store, stores), (more, mores), (stride, strides))]
+        self.comb += next_block.eq(block + stride)
         last = Signal()
         self.fsm = fsm = FSM(reset_state="IDLE")
         copying, storing = Signal(), Signal()
@@ -189,13 +215,64 @@ class VerylKernel(LiteXModule):
             running.eq(fsm.ongoing("START") | fsm.ongoing("RUN")),
             start.eq(fsm.ongoing("START")),
         ]
-        for i, ram in enumerate(self.rams.values()):
+        # The words of an image go to `words` instead of the RAM. From there `rows` takes a byte a cycle, while the FSM may already be
+        # at the next copy. `room`: there is place for the words asked for and one more.
+        windowed, rows_busy, row_write, room = Signal(), Signal(), Signal(), Signal(reset=1)
+        if window:
+            registers = [CSR(32, name=f"dma_{window}_{what}") for what in ("window", "line")]
+            for csr in registers:
+                setattr(self, csr.name, csr)
+            pixel, fill, lines = Signal(3), Signal(8), Signal(12)
+            begin, end, total = Signal(10), Signal(10), Signal(10)
+            skip = Signal(2)
+            base_csr = getattr(self, f"dma_{window}_base")
+            self.words = words = ResetInserter()(stream.SyncFIFO([("data", 32)], 16))
+            row, at = Signal(len(self.rams[window].dma_row)), Signal(10) # the last bytes; the next one's place in the line
+            byte, of_pixel, line, index = Signal(2), Signal(3), Signal(12), Signal(30)
+            take, inner, row_index = Signal(), Signal(), Signal(30)
+            ram = self.rams[window]
+            here = turn == memories.index(window)
+            self.comb += [
+                windowed.eq(here & (pixel != 0)),
+                inner.eq((at >= begin) & (at < end)),
+                take.eq(rows_busy & (~inner | words.source.valid)),
+                words.source.ready.eq(take & inner & (byte == 3)),
+                words.reset.eq(fsm.ongoing("IDLE")),
+                words.sink.valid.eq(loaded & windowed), words.sink.data.eq(loaded_word),
+                ram.dma_row_we.eq(row_write), ram.dma_row.eq(row),
+            ]
+            self.sync += [
+                If(registers[0].re, Cat(pixel, Signal(5), fill, lines).eq(registers[0].r)),
+                If(registers[1].re, Cat(begin, end, total).eq(registers[1].r)),
+                If(base_csr.re, skip.eq(base_csr.r[:2])),
+                row_write.eq(0),
+                If(take,
+                    row.eq(Cat(row[8:], Mux(inner, Array(words.source.data[i * 8:i * 8 + 8] for i in range(4))[byte], fill))),
+                    If(inner, byte.eq(byte + 1)),
+                    of_pixel.eq(of_pixel + 1),
+                    If(of_pixel + 1 == pixel, of_pixel.eq(0), row_write.eq(1), row_index.eq(index), index.eq(index + 1)),
+                    at.eq(at + 1),
+                    If(at + 1 == total,
+                        at.eq(0), line.eq(line - 1),
+                        If(line == 1, rows_busy.eq(0)),
+                    ),
+                ),
+                If(fsm.ongoing("LOAD-NEXT") & windowed & (load != 0),
+                    rows_busy.eq(1), byte.eq(skip), of_pixel.eq(0), index.eq(0), at.eq(0), line.eq(lines),
+                ),
+                If(fsm.ongoing("IDLE"), rows_busy.eq(0), row_write.eq(0)),
+            ]
+            row_words = log2_int(len(row) // 32)
+        for i, (m, ram) in enumerate(self.rams.items()):
+            adr = Mux(stored, word + 1, word)
+            if m == window:
+                adr = Mux(row_write, row_index << row_words, adr)
             self.comb += [
                 ram.dma.eq(~fsm.ongoing("IDLE") & ~running),
                 # What a store sends next has to be read while this word goes.
-                ram.dma_adr.eq(Mux(stored, word + 1, word)),
+                ram.dma_adr.eq(adr),
                 ram.dma_dat_w.eq(loaded_word),
-                ram.dma_we.eq(loaded & (turn == i)),
+                ram.dma_we.eq(loaded & (turn == i) & ~windowed),
                 # The CPU's bus never waits for the kernel: an access while it has the RAM would, so that is an error.
                 ram.bus.err.eq(ram.bus.cyc & ram.bus.stb & (running | ram.dma)),
             ]
@@ -209,12 +286,14 @@ class VerylKernel(LiteXModule):
         )
         fsm.act("LOAD-NEXT",
             If(turn == count,
-                NextState("START"),
+                If(~rows_busy & ~row_write, NextState("START")),
             ).Elif(load == 0,
                 NextValue(turn, turn + 1),
             ).Else(
                 NextValue(word, 0),
                 NextValue(address, base),
+                NextValue(block, base),
+                NextValue(blocks, more),
                 NextValue(left, load),
                 NextState("LOAD"),
             ),
@@ -240,23 +319,40 @@ class VerylKernel(LiteXModule):
             ).Else(
                 NextValue(word, 0),
                 NextValue(address, base),
+                NextValue(block, base),
+                NextValue(blocks, more),
                 NextValue(left, store),
                 NextState("STORE-READ"),
             ),
         )
         fsm.act("STORE-READ", NextState("STORE"))
+
+        def advance():  # to the next word; `left` gets 0 after the last block's
+            return [
+                NextValue(address, address + 1),
+                NextValue(left, left - 4),
+                If(last,
+                    NextValue(left, 0),
+                    If(blocks != 0,
+                        NextValue(address, next_block), NextValue(block, next_block), NextValue(blocks, blocks - 1),
+                        NextValue(left, Mux(storing, store, load)),
+                    ),
+                ),
+            ]
         bus_error = [NextValue(self.status.status, 3), NextState("FINISH")]
         if port is None:
             self.comb += [
                 bus.adr.eq(address), bus.dat_w.eq(store_word), bus.sel.eq(Mux(storing, store_bytes, 15)), bus.we.eq(storing),
-                bus.cyc.eq(copying), bus.stb.eq(copying), loaded_word.eq(bus.dat_r),
+                bus.cyc.eq(copying & (room | storing)), bus.stb.eq(copying & (room | storing)), loaded_word.eq(bus.dat_r),
                 loaded.eq(copying & ~storing & bus.ack), stored.eq(storing & bus.ack),
             ]
+            if window:
+                self.comb += room.eq(~windowed | words.sink.ready)
 
             def step(following):
                 return If(bus.ack,
-                    NextValue(word, word + 1), NextValue(address, address + 1), NextValue(left, left - 4),
-                    If(last, NextValue(turn, turn + 1), NextState(following)),
+                    NextValue(word, word + 1), *advance(),
+                    If(last & (blocks == 0), NextValue(turn, turn + 1), NextState(following)),
                 ).Elif(bus.err, *bus_error)
         else:
             # A request a cycle. What it reads comes later, in order, and cannot be held up: the RAM always takes it. What
@@ -266,7 +362,7 @@ class VerylKernel(LiteXModule):
             size_bits = log2_int(region.size // 4)
             self.comb += [
                 inside.eq(address[size_bits:] == region.origin // 4 >> size_bits),
-                port.cmd.valid.eq(copying & inside & (left != 0) & (~storing | data.sink.ready)),
+                port.cmd.valid.eq(copying & inside & (left != 0) & Mux(storing, data.sink.ready, room)),
                 port.cmd.we.eq(storing), port.cmd.addr.eq(address), port.cmd.last.eq(last),
                 asked.eq(port.cmd.valid & port.cmd.ready),
                 stored.eq(storing & asked), loaded.eq(port.rdata.valid), loaded_word.eq(port.rdata.data),
@@ -276,10 +372,12 @@ class VerylKernel(LiteXModule):
                 data.source.ready.eq(port.wdata.ready),
             ]
             self.sync += waiting.eq(waiting + (asked & ~storing) - loaded)
+            if window: # a cycle late, by a word at most, which has a place as well
+                self.sync += room.eq(~windowed | (waiting + words.level < 14))
 
             def step(following):
                 return [
-                    If(asked, NextValue(address, address + 1), NextValue(left, Mux(last, 0, left - 4))),
+                    If(asked, *advance()),
                     If(stored | loaded, NextValue(word, word + 1)),
                     If((waiting == 0) & ~data.source.valid,
                         If(left == 0, NextValue(turn, turn + 1), NextState(following)).Elif(~inside, *bus_error),
@@ -301,10 +399,11 @@ class VerylKernel(LiteXModule):
         platform.add_source(os.path.join(project, "target", f"{name}.sv"))
 
 
-def add_kernel(soc, veryl, build_dir="build/kernels", dma=False):
+def add_kernel(soc, veryl, build_dir="build/kernels", dma=False, strided=(), window=None):
     """Put the kernel in the SoC: its CSRs under its name, each memory port as a bus region NAME_PORT, if the SoC has
     interrupts its event as the interrupt NAME, and with `dma` its copier as the bus master NAME_dma or, if that is "sdram", as
-    a port of soc.sdram."""
+    a port of soc.sdram. `strided` are the memory ports whose copies can be of several blocks,
+    `window` is the one that can be loaded with the rows of an image."""
     port = region = None
     if dma == "sdram":
         region = soc.bus.regions["main_ram"]
@@ -313,7 +412,7 @@ def add_kernel(soc, veryl, build_dir="build/kernels", dma=False):
         if soc.sdram.crossbar.controller.data_width != 32 or region.origin % region.size:
             raise ValueError('veryl_litex: dma="sdram" needs an SDRAM of 32 bits a cycle, at a multiple of its size')
         port = soc.sdram.crossbar.get_port()
-    kernel = VerylKernel(soc.platform, veryl, build_dir, dma, port, region)
+    kernel = VerylKernel(soc.platform, veryl, build_dir, dma, port, region, strided, window)
     soc.add_module(name=kernel.kernel, module=kernel)
     if dma and port is None:
         soc.bus.add_master(name=f"{kernel.kernel}_dma", master=kernel.dma_bus)
