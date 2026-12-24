@@ -433,6 +433,7 @@ void mrbbc_combination(MV *dst, const MV *recv, const MV *num, const MV *blk);
 void mrbbc_list_all_objects(void);
 /* the socket calls of closed_world_prelude.rb (a host runtime only: MRBBC_LIBUV) */
 void mrbbc_sock(MV *dst, MV *argv, long argc);
+void mrbbc_thread(MV *dst, MV *argv, long argc);
 void mrbbc_each_object(MV *dst, const MV *recv, const MV *mod, long argc, const MV *blk);
 /* the block value of `call(&obj)`, in place: an object with a to_proc of its own becomes the Proc it gives */
 void mrbbc_blk_pass(MV *blk);

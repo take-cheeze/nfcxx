@@ -648,6 +648,13 @@ int mrbbc_uv_tcp_connect(const char *ip, int port, double timeout) { (void)ip; (
 long mrbbc_uv_recv(int fd, char *data, long size) { (void)fd; (void)data; (void)size; return -ENOSYS; }
 long mrbbc_uv_send(int fd, const char *data, long size) { (void)fd; (void)data; (void)size; return -ENOSYS; }
 int mrbbc_uv_wait(int fd, int writing, double timeout) { (void)fd; (void)writing; (void)timeout; return -ENOSYS; }
+int mrbbc_uv_pipe(int fds[2]) { (void)fds; return -ENOSYS; }
+int mrbbc_uv_popen(char **argv, char **env, const int fds[3], int pgroup, const char *cwd) {
+  (void)argv; (void)env; (void)fds; (void)pgroup; (void)cwd;
+  return -ENOSYS;
+}
+int mrbbc_uv_kill(int pid, int sig) { (void)pid; (void)sig; return -ENOSYS; }
+int mrbbc_uv_waitpid(int pid, int *raw) { (void)pid; (void)raw; return -ENOSYS; }
 int mrbbc_uv_setsockopt(int fd, int level, int option, int value) {
   (void)fd; (void)level; (void)option; (void)value;
   return -ENOSYS;

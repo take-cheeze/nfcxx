@@ -1,1 +1,1 @@
-[nil, nil].max
+[nil, 1].max

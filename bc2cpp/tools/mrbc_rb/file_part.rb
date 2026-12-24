@@ -37,7 +37,7 @@ module MrbcRb
       source = without_data(absolute_requires(File.binread(file), File.dirname(file))).b
       source << "\n" unless source.end_with?("\n")
       first = Prism.parse(source).value.statements.body.first
-      return [source, file] unless first
+      return ["#{source}MRBBC_DEFERRED_FILES[#{file.b.dump}] = lambda { }\n", file] unless first # (nothing to run, but a file to require)
 
       source[first.location.start_offset - first.location.start_line_slice.bytesize, 0] = "MRBBC_DEFERRED_FILES[#{file.b.dump}] = lambda { "
       ["#{source}}\n", file]

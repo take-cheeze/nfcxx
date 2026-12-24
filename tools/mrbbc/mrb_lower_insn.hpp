@@ -1338,6 +1338,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           sdef_recv = 0;
         }
         const bool block_def = kind == Kind::Block && !singleton;
+        // (a block of no method: a self that is neither a class nor main came from an instance_exec, and the def is its own)
+        const bool outer_block = block_def && sh.block_method.count(&irep) == 0;
         if (kind != Kind::Main && kind != Kind::Class && !singleton && !block_def)
           refuse_method(name, "is defined in a method or a block (not lowered yet)");
         if (!plain_symbol(name) && !operator_symbol(name)) refuse_method(name, "has a name that is not plain (not lowered yet)");
@@ -1354,7 +1356,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         const bool sdef_run = in.op == mrb::OP_SDEF && idx > 0 && self_copy(insns[idx - 1], x[0]);
         if ((!singleton && in.op != mrb::OP_SDEF) || sdef_run) {
           // 4: `def self.name` (mrbbc_def_singleton on self, which the MOVE before each SDEF copies to R[a])
-          const int how = sdef_run ? 4 : block_def ? 3 : sh.sclass_bodies.count(&irep) != 0 ? 1 : kind == Kind::Class ? 0 : 2;
+          const int how = sdef_run ? 4 : block_def ? (outer_block ? 5 : 3) : sh.sclass_bodies.count(&irep) != 0 ? 1 : kind == Kind::Class ? 0 : 2;
           std::vector<DefRow> rows{{name, number_of(sh.method_ids, body, "method"), bp.req + bp.post,
                                     bp.rest != 0 ? -1L : bp.len(), flags}};
           const std::size_t j = in.op == mrb::OP_TDEF || sdef_run ? def_run(idx, rows) : idx + 1;
@@ -1374,8 +1376,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         if (singleton) {
           c.line("(eval (call void &\"mrbbc_def_singleton\" " + c.reg(sdef_recv) + " " + sym_cstr(sh, name) + " " + id + "))");
         } else if (class_block || block_def) {
-          c.line("(eval (call void &\"mrbbc_def_in_block\" " + c.reg(0) + " " + sym_cstr(sh, name) + " " + id +
-                 " $\"visibility\"))");
+          c.line("(eval (call void &\"mrbbc_def_in_block\" " + c.reg(0) + " " + sym_cstr(sh, name) + " " +
+                 (outer_block ? id.substr(0, id.rfind(' ')) + " " + num(flags | 4) + ")" : id) + " $\"visibility\"))");
         } else if (sh.sclass_bodies.count(&irep) != 0) {
           // a def in a `class << self` body: a singleton method of self (R0), public or private as the body's visibility says
           c.line("(eval (call void &\"mrbbc_def_singleton_mode\" " + c.reg(0) + " " + sym_cstr(sh, name) + " " + id +
@@ -1823,6 +1825,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // (format and sprintf look for self's own method themselves, an extension's of the name, PG::Coder#format, too)
         const bool native_format = (name == "format" || name == "sprintf") && sh.native_names.count(name) != 0;
         auto self_dispatch_open = [&](const std::string &blk, bool emit_blk_site) -> bool {
+          if (in.kernel) return false;  // (Kernel.raise is Kernel's, whatever self's class defines)
           if (sh.defined.count(name) == 0 && !(sh.native_names.count(name) != 0 && (kernel_fallback_name(name) || native_format))) return false;
           const CallArgs ca = emit_call_args(c, "sargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           const std::string id = c.fresh();
@@ -1854,13 +1857,17 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             if (!open) return;
             if (!held.empty()) sh.defined.insert(std::move(held));
             if (!shadowed) sh.shadow.erase(name);
-            if (std::uncaught_exceptions() == pending) c.line("))");
+            if (!builtin && std::uncaught_exceptions() == pending) c.line("))");
           }
+          bool builtin = false;  // a call of Kernel's own function: no lookup of self's method was opened
         } kernel_fallback{c, sh, name, {}};
         if (kernel_fallback_name(name) && (sh.defined.count(name) != 0 || sh.native_names.count(name) != 0)) {
           const bool fallback_blk = in.op == mrb::OP_SSENDB;
           kernel_fallback.shadowed = sh.shadow.count(name) != 0;
-          if (self_dispatch_open(fallback_blk ? c.reg(block_reg(x[0], n, k)) : nil_block(c, "kfnil" + std::to_string(in.pc)), fallback_blk)) {
+          if (in.kernel) {
+            kernel_fallback.open = kernel_fallback.builtin = true;
+            kernel_fallback.held = sh.defined.extract(name);
+          } else if (self_dispatch_open(fallback_blk ? c.reg(block_reg(x[0], n, k)) : nil_block(c, "kfnil" + std::to_string(in.pc)), fallback_blk)) {
             kernel_fallback.open = true;
             kernel_fallback.held = sh.defined.extract(name);
           }
@@ -1925,10 +1932,10 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           c.line("(eval (call void &\"mrbbc_global_variables\" " + c.reg(x[0]) + "))");
           break;
         }
-        // closed_world_prelude.rb's syscalls (mrbbc_sock), with self's vector
-        if (name == "__mrbbc_sock" && k == 0 && n != 15 && in.op != mrb::OP_SSENDB && sh.defined.count(name) == 0) {
+        // closed_world_prelude.rb's syscalls (mrbbc_sock) and thread switches (mrbbc_thread), with self's vector
+        if ((name == "__mrbbc_sock" || name == "__mrbbc_thread") && k == 0 && n != 15 && in.op != mrb::OP_SSENDB && sh.defined.count(name) == 0) {
           const CallArgs ca = emit_call_args(c, "sockargv" + std::to_string(in.pc), c.reg(0), x[0], n, 0);
-          c.line("(eval (call void &\"mrbbc_sock\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
+          c.line("(eval (call void &\"" + name.substr(2) + "\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
           emit_unwind_check(c);
           break;
         }
@@ -3260,7 +3267,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           if (idx + 1 < insns.size()) {
             c.line("(if " + isk + " (then");
             emit_unwind_check(c);
-            c.line("(goto " + lbl(insns[idx + 1].pc) + ")))");
+            // (past the call: the next instruction may be outside this rescue region, in another function)
+            if (opnd_done.empty()) opnd_done = done_label(c);
+            c.line("(goto " + opnd_done + ")))");
           }
         }
         // A blockless each_char is an Enumerator in CRuby; it is lowered only where the next call consumes it (all?, map or

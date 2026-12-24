@@ -2441,6 +2441,7 @@ std::vector<mrb::Insn> decode_lowered(const mrb::Irep &irep) {
     if (!is_kernel) continue;
     in.op = in.op == mrb::OP_SEND ? mrb::OP_SSEND : in.op == mrb::OP_SEND0 ? mrb::OP_SSEND0 : mrb::OP_SSENDB;
     in.name = mrb::op_name(in.op);
+    in.kernel = true;
   }
   return insns;
 }

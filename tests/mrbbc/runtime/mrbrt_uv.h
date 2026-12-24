@@ -79,6 +79,12 @@ long mrbbc_uv_recv(int fd, char *data, long size);
 long mrbbc_uv_send(int fd, const char *data, long size);
 int mrbbc_uv_wait(int fd, int writing, double timeout); /* 1 ready, 0 timed out */
 int mrbbc_uv_setsockopt(int fd, int level, int option, int value);
+/* Pipes and a child on them (IO.pipe and Open3.popen3 of closed_world_prelude.rb): recv and send above take a pipe too. The
+ * child gets fds[0..2] (-1: the parent's own), and is waited for by its pid: poll gives its raw wait status, or -EAGAIN. */
+int mrbbc_uv_pipe(int fds[2]);
+int mrbbc_uv_popen(char **argv, char **env, const int fds[3], int pgroup, const char *cwd);
+int mrbbc_uv_waitpid(int pid, int *raw);
+int mrbbc_uv_kill(int pid, int sig);
 const char *mrbbc_uv_error_name(int code);
 int mrbbc_uv_errno_known(const char *name);
 #endif

@@ -1,1 +1,1 @@
-Array#max comparison of these values is not lowered yet (NotImplementedError)
+comparison of NilClass with 1 failed (ArgumentError)

@@ -4,6 +4,7 @@
 #include "mrbrt_internal.h"
 #if defined(__unix__) || defined(__APPLE__)
 #include <signal.h>
+#include <poll.h>
 #include <unistd.h>
 #endif
 
@@ -412,6 +413,15 @@ static MV signal_handlers_v = MRBBC_NIL_INIT;
 static MV load_path_v = MRBBC_NIL_INIT, loaded_features_v = MRBBC_NIL_INIT;
 static MV host_env = MRBBC_NIL_INIT; /* ENV: the environment as a frozen Hash, made at its first read (host_constant) */
 static MV thread_current_v = MRBBC_NIL_INIT, thread_locals_v = MRBBC_NIL_INIT; /* Thread.current and its fiber-local variables (sys_send0) */
+/* The threads of closed_world_prelude.rb (mrbbc_thread): its scheduler's Proc (nil until the program makes a thread, and then
+ * nothing below waits for another) and the main thread */
+static MV thread_hook_v = MRBBC_NIL_INIT, thread_main_v = MRBBC_NIL_INIT;
+static int thread_park(const double *secs, int fd, int write, const MV *on);
+static void thread_wake(const MV *on);
+static int thread_wait_on(const MV *on);
+static int64_t lock_count(const MV *v);
+static void lock_set(const MV *v, int64_t n);
+static void lock_enter(const MV *v);
 static MV child_status_v = MRBBC_NIL_INIT; /* $?: the Process::Status of the last child waited for (nil before any); see "Child processes" */
 static int status_obj(const MV *v);
 static void status_text(Buf *b, const MV *v, int inspect);
@@ -421,8 +431,8 @@ static int sys_name(const char *name);
 static MClass *sys_class(const char *name);
 static int sys_const(MV *dst, const MClass *c, const char *name);
 static int thread_obj(const MV *v);
-static void thread_aref(MV *dst, const MV *key);
-static void thread_aset(const MV *key, const MV *v);
+static void thread_aref(MV *dst, const MV *thread, const MV *key);
+static void thread_aset(const MV *thread, const MV *key, const MV *v);
 static void sys_send0(MV *dst, const MV *recv, int m);
 static void sys_clock_gettime(MV *dst, const MV *recv, const MV *id);
 static void slice_bang1(MV *dst, const MV *recv, const MV *arg);
@@ -2967,6 +2977,10 @@ static int enumerable_builtin(const MClass *c, const char *name) {
                                     "inspect", "length", "members", "size", "to_a", "to_h", "to_s", "values", "values_at"};
   size_t i;
   if (name == NULL) return 0;
+  /* (those the runtime's Enumerator has not, or not with a block) */
+  if (c == bcls[BC_ENUMERATOR] && (strcmp(name, "min") == 0 || strcmp(name, "max") == 0 || strcmp(name, "cycle") == 0 ||
+                                   strcmp(name, "one?") == 0 || strcmp(name, "compact") == 0))
+    return 0;
   if (c == bcls[BC_SET] || c == bcls[BC_ENUMERATOR]) return builtin_name(name);
   if (c == bcls[BC_ARRAY] || c == bcls[BC_HASH] || c == bcls[BC_RANGE]) {
     /* the class's core method (its __super__ one in closed_world_prelude.rb): what an alias or a super of a subclass is */
@@ -3415,6 +3429,10 @@ static void singleton_public(MDef **list, const char *const *names, const unsign
   }
 }
 
+/* A def in a block of no method (how 5; flag 4 of mrbbc_def_in_block): a method of the class self is, of Object when self is main,
+ * and of any other object, which an instance_exec made self, alone */
+static int block_def_how(const MV *self) { return tag_of(self) != MRBBC_OBJ || scl_owner(self, NULL) ? 3 : is_main_object(self) ? 2 : 1; }
+
 void mrbbc_def_table_slice(const MV *cls, const char *const *names, const unsigned char *info, long start, long n,
                            const MV *mode, int how) {
   MDef **list = NULL;
@@ -3428,6 +3446,7 @@ void mrbbc_def_table_slice(const MV *cls, const char *const *names, const unsign
     cls = &attached;
     how = 1;
   }
+  if (how == 5) how = block_def_how(cls);
   if (def_hook != NULL && !def_hook_held && def_rows_hooked(cls, names, info, start, n, mode, how)) return;
   if (names != NULL) names += start;
   info += rb * (size_t)start;
@@ -3516,6 +3535,7 @@ static int def_rows_seen(const MDef *d, const MDef *end, const MRun *rows) {
  * defines the rows twice) takes the table call, as any other list does. */
 static void def_rom_part(const MV *cls, const void *node, const MV *mode, int how, long off, long n, int vis);
 void mrbbc_def_rom(const MV *cls, const void *node, const MV *mode, int how, long off, long n, int vis) {
+  if (how == 5) how = block_def_how(cls);
   const MRunRom *rr = (const MRunRom *)(const void *)((const char *)node + MRBBC_ROM_HDR);
   const MRun *r = &rr->r;
   MDef **list = NULL, **at;
@@ -13091,6 +13111,16 @@ static void sym_op(int op, MV *dst, const MV *a, const MV *b) {
   no_method(op_method(op), a);
 }
 
+/* rb_cmperr's text: the operand's inspect for nil, true, false, an Integer, a Float and a Symbol, else its class name */
+static void cmp_fail_text(char *msg, size_t size, const MV *x, const MV *y) {
+  Buf nb = {0};
+  const int t = tag_of(y);
+  if (t == MRBBC_NIL || t == MRBBC_TRUE || t == MRBBC_FALSE || t == MRBBC_INT || t == MRBBC_FLT || t == MRBBC_SYM) inspect_value(&nb, y);
+  else buf_str(&nb, class_name(y));
+  snprintf(msg, size, "comparison of %s with %.*s failed", class_name(x), (int)nb.n, nb.p);
+  buf_release(&nb);
+}
+
 /* An operator on an instance: the program's method of the operator's name (its result is the operator's, as mruby's
  * dispatch gives it). Without one, == and != are identity (and != negates a == the program defines), and the rest is a
  * NoMethodError. */
@@ -13130,16 +13160,8 @@ static int comparable_op(int op, MV *dst, const MV *a, const MV *b) {
       return 1;
     }
     {
-      /* rb_cmperr: the operand's inspect for nil, true, false, an Integer, a Float and a Symbol, else its class name */
       char msg[512];
-      Buf nb = {0};
-      const int special = tag_of(&roots[1]) == MRBBC_NIL || tag_of(&roots[1]) == MRBBC_TRUE || tag_of(&roots[1]) == MRBBC_FALSE ||
-                          tag_of(&roots[1]) == MRBBC_INT || tag_of(&roots[1]) == MRBBC_FLT || tag_of(&roots[1]) == MRBBC_SYM;
-      if (special) inspect_value(&nb, &roots[1]);
-      snprintf(msg, sizeof msg, "comparison of %s with %.*s failed", class_name(&roots[0]),
-               special ? (int)nb.n : 0, special ? nb.p : "");
-      if (!special) snprintf(msg, sizeof msg, "comparison of %s with %s failed", class_name(&roots[0]), class_name(&roots[1]));
-      buf_release(&nb);
+      cmp_fail_text(msg, sizeof msg, &roots[0], &roots[1]);
       mrbbc_gc_leave(&frame);
       mrbbc_raise("ArgumentError", msg);
       return 1;
@@ -13188,6 +13210,10 @@ static void obj_op(int op, MV *dst, const MV *a, const MV *b) {
     args[0] = *a;
     args[1] = *b;
     mrbbc_pathname_send(dst, args, 1, "join");
+    return;
+  }
+  if (op == MRBBC_OP_CMP) { /* Object#<=> */
+    rc_fput(dst, value_eq(a, b) ? int_value(0) : nil_value());
     return;
   }
   no_method(op_method(op), a);
@@ -13551,9 +13577,12 @@ __attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, c
     return;
   }
   if (op == MRBBC_OP_CMP) {
-    /* Integer <=> Integer is -1, 0 or 1; against another operand it is nil (mruby's Integer#<=>). Other receivers are not
-     * lowered for <=> yet. */
-    if (tag_of(a) != MRBBC_INT) no_method(op_method(op), a);
+    /* Integer <=> Integer is -1, 0 or 1; against another operand it is nil (mruby's Integer#<=>). Any other receiver here
+     * has Object#<=>: 0 for an equal value, else nil. */
+    if (tag_of(a) != MRBBC_INT) {
+      rc_fput(dst, value_eq(a, b) ? int_value(0) : nil_value());
+      return;
+    }
     if (tag_of(b) == MRBBC_INT) rc_fput(dst, int_value(int_of(a) < int_of(b) ? -1 : int_of(a) > int_of(b)));
     else if (tag_of(b) == MRBBC_FLT) {
       /* as Float <=> Integer: nil against NaN */
@@ -14905,7 +14934,7 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
     return;
   }
   if (thread_obj(recv)) {
-    thread_aref(dst, idx);
+    thread_aref(dst, recv, idx);
     return;
   }
   /* a program's own [] on an object (the receiver's class, or a superclass of it) */
@@ -15121,7 +15150,7 @@ void mrbbc_setidx(const MV *recv, const MV *idx, const MV *v) {
     }
   }
   if (thread_obj(recv)) {
-    thread_aset(idx, v);
+    thread_aset(recv, idx, v);
     return;
   }
   if (fiber_storage_aset(recv, idx, v)) return;  /* Fiber[key] = v */
@@ -15450,15 +15479,19 @@ static void queue_push(MV *dst, const MV *q, const MV *val) {
   if (tag_of(&closed) == MRBBC_TRUE) mrbbc_raise("ThreadError", "queue closed");
   mrbbc_getiv(&items, q, "queue_items");
   mrbbc_ary_push(&items, val);
+  thread_wake(q);
   rc_fput(dst, *q);
 }
 
 static void queue_pop(MV *dst, const MV *q, int non_block) {
   MV items, closed;
   MAry *a;
-  (void)non_block;
   mrbbc_getiv(&items, q, "queue_items");
   a = ary_of(&items);
+  while (a->len == 0 && !non_block) {
+    mrbbc_getiv(&closed, q, "queue_closed");
+    if (tag_of(&closed) == MRBBC_TRUE || !thread_wait_on(q)) break;
+  }
   if (a->len == 0) {
     mrbbc_getiv(&closed, q, "queue_closed");
     if (tag_of(&closed) == MRBBC_TRUE) {
@@ -15804,7 +15837,13 @@ static int sort_obj_gt(const MV *prev, const MV *key, int *gt) {
     *gt = int_of(&order) > 0;
     return 1;
   }
-  if (tag_of(prev) != MRBBC_CLS && (tag_of(prev) != MRBBC_OBJ || (id = user_method(prev, "<=>", 1)) < 0)) return 0;
+  if (tag_of(prev) != MRBBC_CLS && (tag_of(prev) != MRBBC_OBJ || (id = user_method(prev, "<=>", 1)) < 0)) {
+    if (tag_of(prev) != tag_of(key) || !(tag_of(prev) == MRBBC_OBJ || tag_of(prev) == MRBBC_NIL || tag_of(prev) == MRBBC_TRUE ||
+                                         tag_of(prev) == MRBBC_FALSE) || !value_eq(prev, key))
+      return 0;
+    *gt = 0; /* (Object#<=>) */
+    return 1;
+  }
   mrbbc_gc_enter(&frame, roots, 3);
   rc_fput(&roots[0], *prev);
   rc_fput(&roots[1], *key);
@@ -15815,7 +15854,7 @@ static int sort_obj_gt(const MV *prev, const MV *key, int *gt) {
   }
   if (tag_of(&roots[2]) == MRBBC_NIL) {
     char message[160];
-    snprintf(message, sizeof message, "comparison of %s with %s failed", class_name(&roots[0]), class_name(&roots[1]));
+    cmp_fail_text(message, sizeof message, &roots[0], &roots[1]);
     mrbbc_gc_leave(&frame);
     mrbbc_raise("ArgumentError", message);
     return 2;
@@ -15851,16 +15890,18 @@ static MV vals_minmax(const MV *items, long n, int max) {
     else if (tag_of(item) == MRBBC_ARY && tag_of(&r) == MRBBC_ARY) {
       c = ary_spaceship(item, &r);
       if (c == 2) mrbbc_raise("ArgumentError", "comparison of Array with Array failed");
-    } else if ((tag_of(item) == MRBBC_OBJ && tag_of(&r) == MRBBC_OBJ) || (tag_of(item) == MRBBC_CLS && tag_of(&r) == MRBBC_CLS)) {
+    } else {
       /* objects with a <=> (the program's, or a native extension's: Date): the one that is greater (max) or smaller (min) */
       int g = 0, oc = max ? sort_obj_gt(item, &r, &g) : sort_obj_gt(&r, item, &g);
       if (oc == 2) return nil_value();
-      if (oc == 0) mrbbc_raise("NotImplementedError", max ? "Array#max comparison of these values is not lowered yet"
-                                                          : "Array#min comparison of these values is not lowered yet");
+      if (oc == 0) {
+        char msg[160];
+        cmp_fail_text(msg, sizeof msg, &r, item);
+        mrbbc_raise("ArgumentError", msg);
+      }
       if (g) r = *item;
       continue;
-    } else mrbbc_raise("NotImplementedError", max ? "Array#max comparison of these values is not lowered yet"
-                                                  : "Array#min comparison of these values is not lowered yet");
+    }
     if (max ? c > 0 : c < 0) r = *item;
   }
   return r;
@@ -16776,7 +16817,7 @@ static void send0_full(MV *dst, const MV *recv, int m) {
             if (oc == 2) { gc_unprotect(omark); r = nil_value(); goto sort_done; }
             if (oc == 0) {
               char message[160];
-              snprintf(message, sizeof message, "comparison of %s with %s failed", class_name(&prev), class_name(&key));
+              cmp_fail_text(message, sizeof message, &prev, &key);
               mrbbc_raise("ArgumentError", message);
               gt = 0;
             }
@@ -18016,13 +18057,17 @@ static const char mrbbc_core_methods_cut[] = MRBBC_CORE_METHODS_CUT;
 static int core_class_listed(const char *lists, const MClass *c);
 static int core_public_method(const char *lists, MClass *c, const char *name, int own_only);
 static int core_object_method(const char *lists, const char *name);
+/* set for a name past the first of a const_defined? path: Object's constants are not the class's then */
+static int const_defined_from;
 void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *second, int which) {
   MDef buf;
   const char *name;
   char held[256];
   MClass *c = NULL;
   MV owner;
+  const int from = const_defined_from;
   const int sing = scl_owner(recv, &owner);
+  const_defined_from = 0;
   if (tag_of(recv) != MRBBC_CLS && !sing) {
     static const char *const names[] = {"method_defined?", "const_defined?", "private_method_defined?",
                                         "protected_method_defined?", "public_method_defined?"};
@@ -18063,12 +18108,41 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
     if (d != NULL) vis = d->id < 0 ? -1 : (int)d->visibility; /* (an undef_method entry is no method) */
     else if (name != NULL && core_public_method(mrbbc_core_methods, c, name, own_only)) vis = 0;
     /* (Kernel itself has them, with or without its ancestors) */
-    /* (object_method_name has the operators of every core class, for a lookup that must not pass one over: Object has only the comparisons) */
+    /* (object_method_name has the operators of every core class, and each, for a lookup that must not pass one over: Object has only
+     * the comparisons) */
     else if ((c == kernel_mod || (!own_only && !c->is_module)) && name != NULL && object_method_name(name) &&
-             (kernel_function_name(name) || name[0] == '_' || isalpha((unsigned char)name[0]) || core_object_method(mrbbc_core_methods, name)))
+             (kernel_function_name(name) || name[0] == '_' || (isalpha((unsigned char)name[0]) && strcmp(name, "each") != 0) ||
+              core_object_method(mrbbc_core_methods, name)))
       vis = kernel_function_name(name) ? 1 : 0;
     if (which == MRBBC_S_METHOD_DEFINED) rc_fput(dst, bool_value(vis == 0 || vis == 2));
     else rc_fput(dst, bool_value(vis == (which == MRBBC_S_PRIVATE_METHOD_DEFINED ? 1 : which == MRBBC_S_PROTECTED_METHOD_DEFINED ? 2 : 0)));
+    return;
+  }
+  if (tag_of(arg) == MRBBC_STR && strstr(name, "::") != NULL) {
+    /* a path, whose names but the last must be classes or modules: A::B::C, or ::A::B from Object */
+    MV roots[3];
+    MrbbcGCFrame frame;
+    const char *seg = name, *end;
+    if (strncmp(seg, "::", 2) == 0) seg += 2;
+    mrbbc_gc_enter(&frame, roots, 3);
+    if (seg != name) rc_fput(&roots[0], ptr_value(MRBBC_CLS, object_cls()));
+    else rc_fput(&roots[0], *recv);
+    for (;; seg = end + 2) {
+      end = strstr(seg, "::");
+      mrbbc_str_new(&roots[1], seg, end != NULL ? (long)(end - seg) : (long)strlen(seg));
+      mrbbc_mod_query(&roots[2], &roots[0], &roots[1], n, second, MRBBC_S_CONST_DEFINED);
+      if (end == NULL || !mrbbc_truthy_ptr(&roots[2])) break;
+      mrbbc_const_get(&roots[0], &roots[0], &roots[1]);
+      if (tag_of(&roots[0]) != MRBBC_CLS) {
+        char message[300];
+        snprintf(message, sizeof message, "%.200s does not refer to class/module", name);
+        mrbbc_gc_leave(&frame);
+        mrbbc_raise("TypeError", message);
+      }
+      const_defined_from = 1;
+    }
+    rc_fput(dst, roots[2]);
+    mrbbc_gc_leave(&frame);
     return;
   }
   if (!(name[0] >= 'A' && name[0] <= 'Z')) {
@@ -18090,6 +18164,7 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
     MClass *at;
     for (at = c; at != NULL; at = super_cls(at)) {
       MConst *e;
+      if (from && at == object_cls() && c != at) break;
       for (e = at->consts; e != NULL; e = e->next) {
         if (strcmp(SYM_NAME(const_sym(e)), name) == 0) {
           rc_fput(dst, bool_value(1));
@@ -18110,7 +18185,8 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
       }
       if (!inherit) break;
     }
-    rc_fput(dst, bool_value(0));
+    /* (a module's lookup goes on to Object's) */
+    rc_fput(dst, bool_value(inherit && !from && c->is_module && mrbbc_const_defined(name)));
     return;
   }
 }
@@ -20858,7 +20934,7 @@ static int world_image_write(const char *path, int id, const MV *argv, const MV 
 #endif
   if (random_default_used()) wi_refuse(&w, "the boot drew from the default random generator (Kernel#rand, srand, shuffle)");
   if (world_in_fiber()) wi_refuse(&w, "the entry is called in a fiber");
-  if (tag_of(&thread_current_v) != MRBBC_NIL || tag_of(&thread_locals_v) != MRBBC_NIL)
+  if (tag_of(&thread_current_v) != MRBBC_NIL || tag_of(&thread_locals_v) != MRBBC_NIL || tag_of(&thread_hook_v) != MRBBC_NIL)
     wi_refuse(&w, "the boot used Thread.current or a fiber-local variable");
   if (tag_of(&child_status_v) != MRBBC_NIL) wi_refuse(&w, "the boot ran a child process ($?)");
   {
@@ -23756,7 +23832,7 @@ static int enum_keyed_cmp(const MV *x, const MV *y) {
   if (mrbbc_unwinding()) return 0;
   if (tag_of(&c) == MRBBC_NIL) {
     char msg[200];
-    snprintf(msg, sizeof msg, "comparison of %s with %s failed", class_name(x), class_name(y));
+    cmp_fail_text(msg, sizeof msg, x, y);
     mrbbc_raise("ArgumentError", msg);
     return 0;
   }
@@ -27866,6 +27942,18 @@ void mrbbc_def_in_block(const MV *self, const char *name, int id, long min, long
     mrbbc_def_singleton_mode(&owner, name, id, min, max, flags, mode);
     return;
   }
+  if ((flags & 4) != 0) {
+    const int how = block_def_how(self);
+    flags &= ~4;
+    if (how == 2) {
+      mrbbc_def_mode(name, id, min, max, flags, mode);
+      return;
+    }
+    if (how == 1) {
+      mrbbc_def_singleton(self, name, id, min, max, flags);
+      return;
+    }
+  }
   if (tag_of(self) != MRBBC_CLS) mrbbc_raise("NotImplementedError", "a def in a block run with a self that is not a class is not lowered yet");
   mrbbc_def_in_mode(self, name, id, min, max, flags, mode);
 }
@@ -28517,13 +28605,14 @@ static int ary_spaceship(const MV *a, const MV *b) {
 /* whether a sort_by, min_by or max_by compares the two keys with <=> (ary_spaceship): Arrays, objects and classes that have one */
 static int key_by_spaceship(const MV *a, const MV *b) {
   const int t = tag_of(a);
+  if (t == MRBBC_NIL || t == MRBBC_TRUE || t == MRBBC_FALSE) return 1;
   return (t == MRBBC_ARY && tag_of(b) == MRBBC_ARY) || t == MRBBC_CLS || (t == MRBBC_OBJ && mrbbc_find_send(a, "<=>", 1, 0) >= 0);
 }
 static int key_order(const MV *a, const MV *b) {
   const int c = ary_spaceship(a, b);
   if (c == 2 && !mrbbc_unwinding()) {
     char msg[160];
-    snprintf(msg, sizeof msg, "comparison of %s with %s failed", class_name(a), class_name(b));
+    cmp_fail_text(msg, sizeof msg, a, b);
     mrbbc_raise("ArgumentError", msg);
   }
   return c;
@@ -30172,10 +30261,48 @@ static void host_error(int code) {
   mrbbc_raise(cls, host_errno_text(code));
 }
 
-/* __mrbbc_sock(op, ...) of closed_world_prelude.rb (argv[1] is op): 0 resolve(host) -> the addresses, nil when unknown;
+static const char *host_string(const MV *v, int path);
+static int parse_signal_num(const MV *v);
+static void status_new(MV *dst, int pid, int raw);
+/* the Strings of an Array as a NULL terminated vector of copies */
+static char **sock_strings(const MV *ary) {
+  const long n = tag_of(ary) == MRBBC_ARY ? ary_of(ary)->len : 0;
+  char **v;
+  long i;
+  for (i = 0; i < n; i++) (void)host_string(&ary_of(ary)->items[i], 1); /* (it raises before anything is allocated) */
+  v = calloc((size_t)n + 1, sizeof *v);
+  if (v == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  for (i = 0; i < n; i++) {
+    const char *text = host_string(&ary_of(ary)->items[i], 1);
+    if ((v[i] = malloc(strlen(text) + 1)) != NULL) strcpy(v[i], text);
+  }
+  return v;
+}
+static void sock_strings_free(char **v) {
+  long i;
+  for (i = 0; v[i] != NULL; i++) free(v[i]);
+  free(v);
+}
+static void sock_popen(MV *dst, MV *argv) {
+  int fds[3], i;
+  long r;
+  char **args, **env;
+  const char *cwd = tag_of(&argv[6]) == MRBBC_STR ? host_string(&argv[6], 1) : NULL;
+  if (tag_of(&argv[2]) != MRBBC_ARY || ary_of(&argv[2])->len == 0) mrbbc_raise("ArgumentError", "wrong number of arguments (given 0, expected 1+)");
+  for (i = 0; i < 3; i++) fds[i] = tag_of(&argv[4]) == MRBBC_ARY && ary_of(&argv[4])->len == 3 ? (int)int_of(&ary_of(&argv[4])->items[i]) : -1;
+  args = sock_strings(&argv[2]);
+  env = sock_strings(&argv[3]);
+  r = mrbbc_uv_popen(args, env, fds, tag_of(&argv[5]) == MRBBC_TRUE, cwd);
+  sock_strings_free(args);
+  sock_strings_free(env);
+  if (r < 0) host_error((int)r);
+  rc_fput(dst, int_value(r));
+}
+/* __mrbbc_sock(op, ...) of closed_world_prelude.rb (argv[1] is op): 7 pipe() -> [read end, write end]; 8 popen(argv, env, the three
+ * streams or -1, a process group of its own?, directory or nil) -> pid; 9 waitpid(pid) -> its status, nil while it runs; 10 kill(pid, signal);
+ * 0 resolve(host) -> the addresses, nil when unknown;
  * 1 connect(ip, port, timeout) -> fd; 2 recv(fd, n) -> String, nil at the end, :wait; 3 send(fd, string) -> count or :wait;
  * 4 close(fd); 5 wait(fd, writing, timeout) -> true or false; 6 setsockopt(fd, level, option, value). */
-static const char *host_string(const MV *v, int path);
 static double sock_timeout(const MV *v) {
   return tag_of(v) == MRBBC_INT ? (double)int_of(v) : tag_of(v) == MRBBC_FLT ? flt_of(v) : -1.0;
 }
@@ -30185,8 +30312,39 @@ static long sock_int(const MV *v) {
 }
 void mrbbc_sock(MV *dst, MV *argv, long argc) {
   long op = argc > 0 ? sock_int(&argv[1]) : -1, r = 0;
-  const long want = op == 0 || op == 4 ? 2 : op == 6 ? 5 : op == 2 || op == 3 ? 3 : 4;
-  if (argc != want || op < 0 || op > 6) mrbbc_raise("ArgumentError", "bad socket operation");
+  const long want = op == 0 || op == 4 || op == 9 ? 2 : op == 6 ? 5 : op == 2 || op == 3 ? 3 : op == 7 ? 1 : op == 8 ? 6 : op == 10 ? 3 : 4;
+  if (argc != want || op < 0 || op > 10) mrbbc_raise("ArgumentError", "bad socket operation");
+  if (op == 7) {
+    int fds[2];
+    MV fd;
+    r = mrbbc_uv_pipe(fds);
+    if (r < 0) host_error((int)r);
+    mrbbc_ary_new(dst, 2);
+    fd = int_value(fds[0]);
+    mrbbc_ary_push(dst, &fd);
+    fd = int_value(fds[1]);
+    mrbbc_ary_push(dst, &fd);
+    return;
+  }
+  if (op == 8) {
+    sock_popen(dst, argv);
+    return;
+  }
+  if (op == 10) {
+    r = mrbbc_uv_kill((int)sock_int(&argv[2]), parse_signal_num(&argv[3]));
+    if (r < 0) host_error((int)r);
+    rc_fput(dst, int_value(1));
+    return;
+  }
+  if (op == 9) {
+    int raw = 0;
+    const int pid = (int)sock_int(&argv[2]);
+    r = mrbbc_uv_waitpid(pid, &raw);
+    if (r == -EAGAIN) rc_fput(dst, nil_value());
+    else if (r < 0) host_error((int)r);
+    else status_new(dst, pid, raw);
+    return;
+  }
   if (op == 0) {
     char ips[MRBBC_UV_ADDRS][MRBBC_UV_ADDR];
     const int n = mrbbc_uv_resolve(host_string(&argv[2], 1), ips);
@@ -30234,7 +30392,14 @@ void mrbbc_sock(MV *dst, MV *argv, long argc) {
       r = mrbbc_uv_close(fd);
       if (r >= 0) rc_fput(dst, nil_value());
     } else if (op == 5) {
-      r = mrbbc_uv_wait(fd, tag_of(&argv[3]) == MRBBC_TRUE, sock_timeout(&argv[4]));
+      if (tag_of(&thread_hook_v) == MRBBC_BLK) { /* (the other threads run meanwhile) */
+        const double secs = tag_of(&argv[4]) == MRBBC_INT ? (double)int_of(&argv[4]) : tag_of(&argv[4]) == MRBBC_FLT ? flt_of(&argv[4]) : 0;
+        const int wr = tag_of(&argv[3]) == MRBBC_TRUE;
+        thread_park(tag_of(&argv[4]) == MRBBC_NIL ? NULL : &secs, fd, wr, NULL);
+        r = mrbbc_uv_wait(fd, wr, 0);
+      } else {
+        r = mrbbc_uv_wait(fd, tag_of(&argv[3]) == MRBBC_TRUE, sock_timeout(&argv[4]));
+      }
       if (r >= 0) rc_fput(dst, bool_value(r != 0));
     } else {
       r = mrbbc_uv_setsockopt(fd, (int)sock_int(&argv[3]), (int)sock_int(&argv[4]), (int)sock_int(&argv[5]));
@@ -32514,6 +32679,7 @@ void mrbbc_host_send(MV *dst, MV *argv, long argc, const char *name) {
     if (argc == 0 && strcmp(name, "close") == 0) {
       MV cl = bool_value(1);
       mrbbc_setiv(&argv[0], "queue_closed", &cl);
+      thread_wake(&argv[0]);
       rc_fput(dst, argv[0]);
       return;
     }
@@ -34675,6 +34841,8 @@ static void mark_root_set(void) {
   for (i = 0; i < 3; i++) mark_value(&host_streams[i]);
   mark_value(&thread_current_v);
   mark_value(&thread_locals_v);
+  mark_value(&thread_hook_v);
+  mark_value(&thread_main_v);
   mark_value(&child_status_v);
   mark_value(&signal_handlers_v);
   mark_value(&load_path_v);
@@ -37372,6 +37540,127 @@ void mrbbc_fiber_yield(MV *dst, MV *argv, long argc) {
   self->resumer = NULL;
   fiber_switch_to(self, to, 0);
   fiber_arrive(dst);
+}
+
+/* ---- Threads: the switches and waits of closed_world_prelude.rb's Thread, whose threads are fibers of one OS thread ---- */
+/* The scheduler (thread_hook_v) is called with what the running thread waits for: seconds (or nil), a file descriptor (or nil),
+ * whether to write to it, and an object that wakes it (a lock or a queue, or nil). It runs the others and returns whether the
+ * wait ended before its time. No thread was made: 0, and the caller waits as a program of one thread does. */
+static int thread_park(const double *secs, int fd, int write, const MV *on) {
+  MV r[6];
+  MrbbcGCFrame frame;
+  if (tag_of(&thread_hook_v) != MRBBC_BLK) return 0;
+  mrbbc_gc_enter(&frame, r, 6);
+  rc_fput(&r[0], thread_hook_v);
+  if (secs != NULL) rc_fput(&r[1], flt_value(*secs));
+  if (fd >= 0) rc_fput(&r[2], int_value(fd));
+  rc_fput(&r[3], bool_value(write));
+  if (on != NULL) rc_fput(&r[4], *on);
+  mrbbc_blk_call(&r[5], r, 4);
+  write = tag_of(&r[5]) != MRBBC_NIL && tag_of(&r[5]) != MRBBC_FALSE;
+  mrbbc_gc_leave(&frame);
+  return write;
+}
+
+/* the threads that wait for the object may go on (the scheduler called with false for the seconds) */
+static long thread_waits;
+static void thread_wake(const MV *on) {
+  MV r[6];
+  MrbbcGCFrame frame;
+  if (thread_waits == 0 || tag_of(&thread_hook_v) != MRBBC_BLK) return;
+  mrbbc_gc_enter(&frame, r, 6);
+  rc_fput(&r[0], thread_hook_v);
+  rc_fput(&r[1], bool_value(0));
+  rc_fput(&r[4], *on);
+  mrbbc_blk_call(&r[5], r, 4);
+  mrbbc_gc_leave(&frame);
+}
+
+/* the running thread waits for the object; 0 when the program made no thread */
+static int thread_wait_on(const MV *on) {
+  if (tag_of(&thread_hook_v) != MRBBC_BLK) return 0;
+  thread_waits++; /* (a raise out of the wait leaves it counted: a wake then only looks for nobody) */
+  thread_park(NULL, -1, 0, on);
+  thread_waits--;
+  return 1;
+}
+
+/* __mrbbc_thread(op, ...) of closed_world_prelude.rb (argv[1] is op): 0 switch(thread, fiber, ends), 1 hook(proc), 2 free(lock)
+ * -> its count, 3 relock(lock, count), 4 poll(fds, writes, seconds or nil) -> an Array of whether each is ready */
+void mrbbc_thread(MV *dst, MV *argv, long argc) {
+  const long op = argc > 0 && tag_of(&argv[1]) == MRBBC_INT ? (long)int_of(&argv[1]) : -1;
+  if (op == 0 && argc == 4) {
+    Fiber *f = fiber_of(&argv[3], "transfer");
+    ExecCtx *c = fiber_ctx(f), *self = cur_ctx;
+    fiber_stack_check();
+    if (c == self) {
+      rc_fput(dst, nil_value());
+      return;
+    }
+    mrbbc_setiv(&thread_current_v, "tlocals", &thread_locals_v);
+    rc_fput(&thread_current_v, argv[2]);
+    mrbbc_getiv(&thread_locals_v, &argv[2], "tlocals");
+    if (c->state == FIBER_CREATED) {
+      argv[0] = argv[3];
+      fiber_start(f, argv, 0);
+    }
+    if (tag_of(&argv[4]) == MRBBC_TRUE) { /* the thread's block returns next: fiber_main enters c and its stack is freed */
+      self->resumer = c;
+      rc_fput(dst, nil_value());
+      return;
+    }
+    /* (unlike a transfer it keeps who resumed c: a thread may wait inside an Enumerator's fiber) */
+    self->state = FIBER_TRANSFERRED;
+    fiber_switch_to(self, c, 0);
+    fiber_arrive(dst);
+    rc_fput(dst, nil_value());
+  } else if (op == 1 && argc == 2) {
+    rc_fput(&thread_hook_v, argv[2]);
+    rc_fput(&thread_main_v, thread_current_v);
+    rc_fput(dst, nil_value());
+  } else if (op == 2 && argc == 2) {
+    const int64_t n = lock_count(&argv[2]);
+    lock_set(&argv[2], 0);
+    thread_wake(&argv[2]);
+    rc_fput(dst, int_value(n));
+  } else if (op == 3 && argc == 3) {
+    lock_enter(&argv[2]);
+    lock_set(&argv[2], int_of(&argv[3]));
+    rc_fput(dst, nil_value());
+  } else if (op == 4 && argc == 4 && tag_of(&argv[2]) == MRBBC_ARY && tag_of(&argv[3]) == MRBBC_ARY) {
+#if defined(__unix__) || defined(__APPLE__)
+    const MAry *fds = ary_of(&argv[2]), *writes = ary_of(&argv[3]);
+    const long n = fds->len;
+    struct pollfd *p = calloc((size_t)n + 1, sizeof *p);
+    int ms = -1;
+    long i;
+    MV r[2];
+    MrbbcGCFrame frame;
+    if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    for (i = 0; i < n; i++) {
+      p[i].fd = (int)int_of(&fds->items[i]);
+      p[i].events = tag_of(&writes->items[i]) == MRBBC_TRUE ? POLLOUT : POLLIN;
+    }
+    if (tag_of(&argv[4]) == MRBBC_FLT || tag_of(&argv[4]) == MRBBC_INT) {
+      const double t = tag_of(&argv[4]) == MRBBC_INT ? (double)int_of(&argv[4]) : flt_of(&argv[4]);
+      ms = t <= 0 ? 0 : t > 1e6 ? 1000000000 : (int)(t * 1000) + 1;
+    }
+    if (poll(p, (nfds_t)n, ms) < 0) for (i = 0; i < n; i++) p[i].revents = 0;
+    mrbbc_gc_enter(&frame, r, 2);
+    mrbbc_ary_new(&r[0], n);
+    for (i = 0; i < n; i++) {
+      r[1] = bool_value(p[i].revents != 0);
+      mrbbc_ary_push(&r[0], &r[1]);
+    }
+    free(p);
+    rc_fput(dst, r[0]);
+    mrbbc_gc_leave(&frame);
+#else
+    mrbbc_raise("NotImplementedError", "waiting for a file descriptor needs a hosted target");
+#endif
+  } else {
+    mrbbc_raise("ArgumentError", "bad thread operation");
+  }
 }
 
 void mrbbc_fiber_alive(MV *dst, const MV *recv) {
@@ -41456,7 +41745,7 @@ static int blk_compare(MV *roots, const MV *x, const MV *y, int *stop) {
   if (tag_of(&roots[3]) == MRBBC_INT) return int_of(&roots[3]) < 0 ? -1 : int_of(&roots[3]) > 0;
   if (tag_of(&roots[3]) == MRBBC_FLT) return flt_of(&roots[3]) < 0 ? -1 : flt_of(&roots[3]) > 0;
   if (tag_of(&roots[3]) == MRBBC_BIG) return num_double(&roots[3]) < 0 ? -1 : 1;
-  snprintf(msg, sizeof msg, "comparison of %s with %s failed", class_name(x), class_name(y));
+  cmp_fail_text(msg, sizeof msg, x, y);
   mrbbc_raise("ArgumentError", msg);
   return 0;
 }
@@ -42558,7 +42847,9 @@ RT_SHARED int sys_is(const MV *recv, const char *name) {
 }
 
 static int thread_obj(const MV *v) {
-  return tag_of(v) == MRBBC_OBJ && tag_of(&thread_current_v) == MRBBC_OBJ && same_value(v, &thread_current_v);
+  if (tag_of(v) != MRBBC_OBJ || tag_of(&thread_current_v) != MRBBC_OBJ) return 0;
+  return same_value(v, &thread_current_v) ||
+         (tag_of(&thread_main_v) == MRBBC_OBJ && has_ancestor(obj_of(v)->cls, obj_of(&thread_main_v)->cls));
 }
 
 static void thread_key(MV *dst, const MV *key) {
@@ -42574,23 +42865,34 @@ static void thread_key(MV *dst, const MV *key) {
   mrbbc_raise("TypeError", msg);
 }
 
-static void thread_aref(MV *dst, const MV *key) {
-  MV k;
+/* the variables of a thread: thread_locals_v for the current one, the thread's own ivar for another (mrbbc_thread moves them) */
+static void thread_aref(MV *dst, const MV *thread, const MV *key) {
+  MV k, locals = thread_locals_v;
   long i;
   thread_key(&k, key);
-  if (tag_of(&thread_locals_v) != MRBBC_HASH) { rc_fput(dst, nil_value()); return; }
-  i = hash_index(hash_of(&thread_locals_v), &k);
-  rc_fput(dst, i >= 0 ? hash_of(&thread_locals_v)->vals[i] : nil_value());
+  if (!same_value(thread, &thread_current_v)) mrbbc_getiv(&locals, thread, "tlocals");
+  if (tag_of(&locals) != MRBBC_HASH) { rc_fput(dst, nil_value()); return; }
+  i = hash_index(hash_of(&locals), &k);
+  rc_fput(dst, i >= 0 ? hash_of(&locals)->vals[i] : nil_value());
 }
 
-static void thread_aset(const MV *key, const MV *v) {
-  MV k;
-  int mark;
-  thread_key(&k, key);
-  mark = gc_protect(&k);
-  if (tag_of(&thread_locals_v) != MRBBC_HASH) mrbbc_hash_new(&thread_locals_v, 4);
-  mrbbc_hash_set(&thread_locals_v, &k, v);
-  gc_unprotect(mark);
+static void thread_aset(const MV *thread, const MV *key, const MV *v) {
+  MV r[2];
+  MrbbcGCFrame frame;
+  mrbbc_gc_enter(&frame, r, 2);
+  thread_key(&r[0], key);
+  if (same_value(thread, &thread_current_v)) {
+    if (tag_of(&thread_locals_v) != MRBBC_HASH) mrbbc_hash_new(&thread_locals_v, 4);
+    mrbbc_hash_set(&thread_locals_v, &r[0], v);
+  } else {
+    mrbbc_getiv(&r[1], thread, "tlocals");
+    if (tag_of(&r[1]) != MRBBC_HASH) {
+      mrbbc_hash_new(&r[1], 4);
+      mrbbc_setiv(thread, "tlocals", &r[1]);
+    }
+    mrbbc_hash_set(&r[1], &r[0], v);
+  }
+  mrbbc_gc_leave(&frame);
 }
 
 #if !MRBBC_SEPARATE_GEMS
@@ -42895,7 +43197,7 @@ static int parse_signal_num(const MV *v) {
   }
   {
     char msg[200];
-    snprintf(msg, sizeof msg, "unsupported signal `SIG%.*s'", (int)(len > 64 ? 64 : len), s);
+    snprintf(msg, sizeof msg, "unsupported signal 'SIG%.*s'", (int)(len > 64 ? 64 : len), s);
     mrbbc_raise("ArgumentError", msg);
   }
 }
@@ -42983,8 +43285,16 @@ void mrbbc_kernel_sleep(MV *dst, MV *argv, long argc) {
   const MV *v;
   double secs;
   char msg[160];
-  if (argc == 0) {
+  if (argc == 0 || (argc == 1 && tag_of(&argv[1]) == MRBBC_NIL)) {
 #if MRBBC_HAS_CLOCK_GETTIME
+    struct timespec begin, end;
+    clock_gettime(CLOCK_MONOTONIC, &begin);
+    if (tag_of(&thread_hook_v) == MRBBC_BLK) {
+      thread_park(NULL, -1, 0, NULL);
+      clock_gettime(CLOCK_MONOTONIC, &end);
+      rc_fput(dst, int_value((int64_t)(end.tv_sec - begin.tv_sec)));
+      return;
+    }
     for (;;) {
       struct timespec ts = {3600, 0};
       nanosleep(&ts, NULL);
@@ -43008,7 +43318,8 @@ void mrbbc_kernel_sleep(MV *dst, MV *argv, long argc) {
     clock_gettime(CLOCK_MONOTONIC, &begin);
     ts.tv_sec = (time_t)secs;
     ts.tv_nsec = (long)((secs - (double)ts.tv_sec) * 1e9);
-    while (nanosleep(&ts, &ts) != 0) {}
+    if (tag_of(&thread_hook_v) == MRBBC_BLK) thread_park(&secs, -1, 0, NULL);
+    else while (nanosleep(&ts, &ts) != 0) {}
     clock_gettime(CLOCK_MONOTONIC, &end);
     rc_fput(dst, int_value((int64_t)(end.tv_sec - begin.tv_sec - (end.tv_nsec < begin.tv_nsec ? 1 : 0))));
   }
@@ -45939,18 +46250,38 @@ static void lock_set(const MV *v, int64_t n) {
   if (value_frozen(v)) mrbbc_raise("NotImplementedError", "locking a frozen Mutex or Monitor is not lowered yet");
   mrbbc_setiv(v, "mon_count", &c);
 }
+/* whether the running thread holds the lock (which is held): the owner is recorded once the program has threads, so a lock with
+ * none was taken before by the main thread */
+static int lock_mine(const MV *v) {
+  MV *owner;
+  if (tag_of(&thread_hook_v) != MRBBC_BLK) return 1;
+  owner = ivar_ref(v, "mon_owner");
+  return same_value(owner != NULL && tag_of(owner) != MRBBC_NIL ? owner : &thread_main_v, &thread_current_v);
+}
+static void lock_own(const MV *v) {
+  MV *owner;
+  if (tag_of(&thread_hook_v) != MRBBC_BLK) return;
+  owner = ivar_ref(v, "mon_owner");
+  if (owner != NULL) rc_fput(owner, thread_current_v);
+  else if (!value_frozen(v)) mrbbc_setiv(v, "mon_owner", &thread_current_v);
+}
 static void lock_enter(const MV *v) {
   int64_t n = lock_count(v);
+  while (n > 0 && !lock_mine(v) && thread_wait_on(v)) n = lock_count(v);
   if (mutex_obj(v) && n > 0) mrbbc_raise("ThreadError", "deadlock; recursive locking");
   lock_set(v, n + 1);
+  if (n == 0) lock_own(v);
 }
 static void lock_exit(const MV *v) {
   int64_t n = lock_count(v);
+  if (n > 0 && !lock_mine(v))
+    mrbbc_raise("ThreadError", mutex_obj(v) ? "Attempt to unlock a mutex which is locked by another thread/fiber" : "current thread not owner");
   if (n <= 0) {
     if (mutex_obj(v)) mrbbc_raise("ThreadError", "Attempt to unlock a mutex which is not locked");
     mrbbc_raise("ThreadError", "current thread not owner");
   }
   lock_set(v, n - 1);
+  if (n == 1) thread_wake(v);
 }
 
 typedef struct SyncCall {
@@ -46101,11 +46432,12 @@ void mrbbc_set_send(MV *dst, MV *argv, long argc, const MV *blk, const char *nam
       if (free_now) lock_enter(recv);
       rc_fput(dst, bool_value(free_now));
     } else if (strcmp(name, "try_enter") == 0 || strcmp(name, "mon_try_enter") == 0) {
-      lock_enter(recv);
-      rc_fput(dst, bool_value(1));
+      const int mine = lock_count(recv) == 0 || lock_mine(recv);
+      if (mine) lock_enter(recv);
+      rc_fput(dst, bool_value(mine));
     } else {
-      /* locked?, owned? (the one thread owns any lock that is held), mon_locked? and mon_owned? */
-      rc_fput(dst, bool_value(lock_count(recv) > 0));
+      /* locked?, owned?, mon_locked? and mon_owned? */
+      rc_fput(dst, bool_value(lock_count(recv) > 0 && (strstr(name, "owned") == NULL || lock_mine(recv))));
     }
     return;
   }

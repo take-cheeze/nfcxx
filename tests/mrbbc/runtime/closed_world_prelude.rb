@@ -81,6 +81,9 @@ module Kernel
 end
 
 class Module
+  # (where a constant was set is not kept: [], as for one that C code set)
+  def const_source_location(name, inherit = true) = const_defined?(name, inherit) ? [] : nil
+
   def public_class_method(*names)
     names.flatten.each { |name| singleton_class.send(:public, name) }
     nil
@@ -409,6 +412,16 @@ module Enumerable
 
   def chunk_while(&block) = to_a.chunk_while(&block)
 
+  def slice_before(*pattern, &block)
+    test = pattern.empty? ? block : ->(value) { pattern[0] === value }
+    to_a.slice_when { |_, value| test.call(value) }
+  end
+
+  def slice_after(*pattern, &block)
+    test = pattern.empty? ? block : ->(value) { pattern[0] === value }
+    to_a.slice_when { |value, _| test.call(value) }
+  end
+
   def slice_when(&block) = to_a.slice_when(&block)
 
   def lazy = to_a.lazy
@@ -516,9 +529,9 @@ class Hash
     nil
   end
 
-  def sort_by(&block) = to_a.sort_by(&block)
+  def sort_by(&block) = block ? to_a.sort_by(&block) : to_enum(:sort_by)
 
-  def group_by(&block) = to_a.group_by(&block)
+  def group_by(&block) = block ? to_a.group_by(&block) : to_enum(:group_by)
 
   def filter_map(&block) = to_a.filter_map(&block)
 
@@ -618,6 +631,24 @@ class Range
 
   def collect_concat(&block) = to_a.flat_map(&block)
 
+  def partition(&block) = block ? to_a.partition(&block) : to_enum(:partition)
+
+  def group_by(&block) = block ? to_a.group_by(&block) : to_enum(:group_by)
+
+  def sort_by(&block) = block ? to_a.sort_by(&block) : to_enum(:sort_by)
+
+  def min_by(count = nil, &block)
+    return to_enum(:min_by) unless block
+
+    count ? to_a.min_by(count, &block) : to_a.min_by(&block)
+  end
+
+  def max_by(count = nil, &block)
+    return to_enum(:max_by) unless block
+
+    count ? to_a.max_by(count, &block) : to_a.max_by(&block)
+  end
+
   def minmax_by(&block) = to_a.minmax_by(&block)
 
   def each_entry(&block)
@@ -681,19 +712,13 @@ class Range
     to_a.reverse_each(&block)
     self
   end
-
-  def partition(&block) = to_a.partition(&block)
-
-  def group_by(&block) = to_a.group_by(&block)
-
-  def sort_by(&block) = to_a.sort_by(&block)
-
-  def min_by(&block) = to_a.min_by(&block)
-
-  def max_by(&block) = to_a.max_by(&block)
 end
 
 class Set
+  def inject(*args, &block) = to_a.inject(*args, &block)
+
+  def reduce(*args, &block) = to_a.inject(*args, &block)
+
   def collect_concat(&block) = to_a.flat_map(&block)
 
   def minmax_by(&block) = to_a.minmax_by(&block)
@@ -728,6 +753,45 @@ class Set
   end
 end
 
+class Symbol
+  def match(pattern, position = 0)
+    pattern = Regexp.new(pattern) if pattern.is_a?(String)
+    pattern.match(name, position)
+  end
+
+  def match?(pattern, position = 0)
+    pattern = Regexp.new(pattern) if pattern.is_a?(String)
+    pattern.match?(name, position)
+  end
+end
+
+class Rational
+  def coerce(other)
+    case other
+    when Integer then [Rational(other, 1), self]
+    when Float then [other, to_f]
+    when Rational then [other, self]
+    else raise TypeError, "#{other.class} can't be coerced into Rational"
+    end
+  end
+end
+
+class Dir
+  def self.foreach(path, &block)
+    return Dir.entries(path).each unless block
+
+    Dir.entries(path).each(&block)
+    nil
+  end
+
+  def self.each_child(path, &block)
+    return Dir.children(path).each unless block
+
+    Dir.children(path).each(&block)
+    nil
+  end
+end
+
 class Regexp
   # The global limit of a match's time: kept and answered, but no match is stopped by it
   def self.__super__timeout = @__timeout
@@ -748,6 +812,10 @@ end
 
 class MatchData
   def to_a = [self[0], *captures]
+
+  def length = to_a.length
+
+  def size = to_a.length
 
   def deconstruct = captures
 
@@ -1214,9 +1282,239 @@ def Thread.each_caller_location
   nil
 end
 
-# Thread variables (i18n and concurrent-ruby keep their state in them): one table a thread, which a closed program has one of,
-# shared by its fibers, apart from Thread#[]
+# Thread: green threads. The program is one OS thread, and each thread is a fiber (the runtime's mrbbc_thread) that runs until it
+# waits: join, value, sleep, Thread.pass, a lock or an empty queue another thread has to give, a ConditionVariable, or a socket
+# (Thread.__park, which the runtime calls too once a thread was made). So a thread that never waits is never interrupted, and a
+# blocking call into C (a database query) blocks them all. Threads left when the program ends just stop, as CRuby's do.
+#
+# Thread variables (i18n and concurrent-ruby keep their state in them) are one table a thread, shared by its fibers, apart from
+# Thread#[]
 class Thread
+  # (what kill raises in the thread, so that its ensures run)
+  class Killed__ < Exception; end
+
+  attr_accessor :name, :priority, :report_on_exception, :abort_on_exception, :__state, :__until, :__fd, :__write, :__on, :__seq,
+                :__pending, :__fiber, :__timed_out, :__limit
+
+  def self.report_on_exception = @report != false
+  def self.report_on_exception=(value)
+    @report = value ? true : false
+  end
+  def self.abort_on_exception = @abort ? true : false
+  def self.abort_on_exception=(value)
+    @abort = value ? true : false
+  end
+  def self.main = @main || current
+  def self.list = @main ? @threads.dup : [current]
+  def self.start(*args, **opts, &block) = new(*args, **opts, &block)
+  def self.fork(*args, **opts, &block) = new(*args, **opts, &block)
+  def self.exit = current.kill
+  def self.kill(thread) = thread.kill
+  def self.handle_interrupt(_mask) = yield
+  def self.pending_interrupt?(_error = nil) = false
+  def self.pass
+    __park(0, nil, false, nil) if @main
+    nil
+  end
+  def self.stop
+    sleep
+    nil
+  end
+
+  def self.__register(thread)
+    unless @main
+      @main = current
+      @main.__state = :ready
+      @threads = [@main]
+      @seq = 0
+      __mrbbc_thread(1, proc { |secs, fd, write, on| secs == false ? Thread.__wake(on, true) : Thread.__park(secs, fd, write, on) })
+    end
+    @threads << thread
+  end
+
+  def self.__now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+  # The running thread waits for the time, the file descriptor or the object (all nil: for a wakeup); true when it did not end by
+  # the time. What another thread left for it (Thread#raise, kill) is raised here, and the limit of a Timeout.timeout around it.
+  def self.__park(secs, fd, write, on)
+    me = current
+    limit = me.__limit
+    stop = secs && __now + secs
+    stop = limit if limit && (!stop || limit < stop)
+    me.__until = stop
+    me.__fd = fd
+    me.__write = write
+    me.__on = on
+    me.__seq = (@seq += 1)
+    me.__timed_out = false
+    me.__state = :parked
+    __switch(me, false)
+    if (error = me.__pending)
+      me.__pending = nil
+      raise error
+    end
+    raise Timeout::ExitException if limit && me.__timed_out && __now >= limit
+    !me.__timed_out
+  end
+
+  # one thread that waits for the object, the first that came, or all of them, may go on
+  def self.__wake(on, all)
+    waiting = @threads.select { |t| t.__state == :parked && t.__on.equal?(on) }
+    waiting = [waiting.min_by { |t| t.__seq }] unless all || waiting.empty?
+    waiting.each { |t| t.__state = :ready }
+    nil
+  end
+
+  # runs the next thread that can: the ones after me in the list first, me last
+  def self.__switch(me, ends)
+    at = @threads.index { |t| t.equal?(me) } || 0
+    order = @threads.rotate(at + 1)
+    @threads.delete_at(at) if ends
+    order.pop if ends
+    nxt = nil
+    until (nxt = __ready(order))
+      # nothing can ever go on: CRuby ends the program with this error in the main thread
+      @main.__pending = ThreadError.new("No live threads left. Deadlock?")
+    end
+    nxt.__state = :ready
+    nxt.__until = nxt.__fd = nxt.__on = nil
+    return if nxt.equal?(me)
+    me.__fiber = Fiber.current unless ends # (the fiber that waits, which may be an Enumerator's in the thread)
+    __mrbbc_thread(0, nxt, nxt.__fiber, ends)
+  end
+
+  def self.__ready(order)
+    loop do
+      go = order.any? { |t| t.__state == :ready || t.__pending }
+      timers = order.select { |t| t.__until && t.__state == :parked }
+      files = order.select { |t| t.__fd && t.__state == :parked }
+      return nil if !go && timers.empty? && files.empty?
+      unless timers.empty? && files.empty?
+        first = timers.map(&:__until).min
+        wait = go ? 0 : first && [first - __now, 0].max
+        if !files.empty? || wait != 0
+          ready = __mrbbc_thread(4, files.map(&:__fd), files.map { |t| t.__write ? true : false }, wait)
+          files.each_with_index { |t, i| t.__state = :ready if ready[i] }
+        end
+        now = __now
+        timers.each do |t|
+          next unless t.__state == :parked && t.__until <= now
+          t.__timed_out = true
+          t.__state = :ready
+        end
+      end
+      found = order.find { |t| t.__state == :ready || t.__pending }
+      return found if found
+    end
+  end
+
+  def initialize(*args, **opts, &block)
+    ::Kernel.raise(ThreadError, "must be called with a block") unless block
+    @report_on_exception = Thread.report_on_exception
+    @abort_on_exception = false
+    @priority = 0
+    @__state = :ready
+    Thread.__register(self)
+    @__fiber = Fiber.new { __run(block, args, opts) }
+  end
+
+  def __run(block, args, opts)
+    begin
+      if (error = @__pending)
+        @__pending = nil
+        ::Kernel.raise(error)
+      end
+      @value = opts.empty? ? block.call(*args) : block.call(*args, **opts)
+    rescue Killed__
+      nil
+    rescue SystemExit => e
+      Thread.main.__pending = e
+    rescue Exception => e
+      @exception = e
+      if @report_on_exception
+        $stderr.write("#{inspect} terminated with exception (report_on_exception is true):\n#{e.full_message(highlight: false)}")
+      end
+      Thread.main.__pending = e if @abort_on_exception || Thread.abort_on_exception
+    end
+    @__state = :dead
+    @__fiber = nil
+    Thread.__wake(self, true)
+    Thread.__switch(self, true)
+  end
+
+  def alive? = @__state != :dead
+  def stop? = @__state == :dead || (@__state == :parked && !equal?(Thread.current))
+
+  def status
+    return @exception ? nil : false if @__state == :dead
+    @__state == :parked ? "sleep" : "run"
+  end
+
+  def join(limit = nil)
+    ::Kernel.raise(ThreadError, "Target thread must not be current thread") if equal?(Thread.current)
+    ::Kernel.raise(ThreadError, "Target thread must not be main thread") if equal?(Thread.main)
+    stop = limit && Thread.__now + limit
+    while alive?
+      left = stop && stop - Thread.__now
+      return nil if left && left < 0
+      Thread.__park(left, nil, false, self)
+    end
+    ::Kernel.raise(@exception) if @exception
+    self
+  end
+
+  def value
+    join
+    @value
+  end
+
+  def wakeup
+    ::Kernel.raise(ThreadError, "killed thread") unless alive?
+    @__state = :ready
+    self
+  end
+
+  def run
+    wakeup
+    Thread.pass
+    self
+  end
+
+  def raise(*args)
+    return ::Kernel.raise(*args) if equal?(Thread.current)
+    return nil unless alive?
+    error = args.empty? ? RuntimeError.new("unhandled exception") : args[0]
+    @__pending = error.is_a?(String) ? RuntimeError.new(error) : args.size > 1 ? error.exception(args[1]) : error.exception
+    nil
+  end
+
+  def kill
+    return self unless alive?
+    ::Kernel.raise(SystemExit) if equal?(Thread.main) && equal?(Thread.current)
+    ::Kernel.raise(Killed__) if equal?(Thread.current)
+    @__pending = Killed__.new
+    self
+  end
+  alias terminate kill
+  alias exit kill
+
+  def group = nil
+  def native_thread_id = Process.pid
+  def pending_interrupt?(_error = nil) = !@__pending.nil?
+  def backtrace(*) = alive? ? [] : nil
+  def key?(name) = !self[name].nil?
+
+  def fetch(name, *default)
+    value = self[name]
+    return value unless value.nil?
+    return yield(name) if block_given?
+    ::Kernel.raise(KeyError, "key not found: #{name.to_sym.inspect}") if default.empty?
+    default[0]
+  end
+
+  def inspect = "#<Thread:0x#{(object_id * 8).to_s(16).rjust(16, "0")}#{"@#{@name}" if @name} #{status || "dead"}>"
+  def to_s = inspect
+
   def thread_variable_get(name)
     @thread_variables && @thread_variables[thread_variable_name(name)]
   end
@@ -1237,7 +1535,7 @@ class Thread
 
   def thread_variable_name(name)
     return name if name.is_a?(Symbol)
-    raise TypeError, "#{name.inspect} is not a symbol nor a string" unless name.is_a?(String)
+    ::Kernel.raise(TypeError, "#{name.inspect} is not a symbol nor a string") unless name.is_a?(String)
 
     name.to_sym
   end
@@ -1572,6 +1870,122 @@ class BasicSocket
     __check
     raise Errno::EISCONN, "Socket is already connected" if exception
     0
+  end
+end
+
+# an end of a pipe (IO.pipe, Open3.popen3): a socket's buffer over a pipe's descriptor, whose text is of the default encoding
+class IO::Pipe__ < BasicSocket
+  attr_accessor :close_on_exec
+
+  def close_on_exec? = true
+  def tty? = false
+  def isatty = false
+  def set_encoding(*) = self
+
+  def read(size = nil, buffer = nil)
+    data = super
+    size.nil? ? data.force_encoding(Encoding.default_external) : data
+  end
+
+  def gets(separator = "\n", limit = nil, chomp: false)
+    return read.then { |rest| rest.empty? ? nil : rest } if separator.nil?
+    super&.force_encoding(Encoding.default_external)
+  end
+
+  def each_line(chomp: false)
+    return to_enum(:each_line, chomp: chomp) unless block_given?
+    while (line = gets(chomp: chomp))
+      yield line
+    end
+    self
+  end
+
+  def readlines(chomp: false) = each_line(chomp: chomp).to_a
+
+  def puts(*lines)
+    lines = [""] if lines.empty?
+    lines.flatten.each { |line| write(line.to_s.end_with?("\n") ? line.to_s : "#{line}\n") }
+    nil
+  end
+
+  def print(*texts)
+    texts.each { |text| write(text) }
+    nil
+  end
+end
+
+class IO
+  def self.pipe(*_encodings, **_options)
+    ends = __mrbbc_sock(7).map { |fd| IO::Pipe__.__open(fd) }
+    return ends unless block_given?
+    begin
+      yield(*ends)
+    ensure
+      ends.each { |io| io.close unless io.closed? }
+    end
+  end
+end
+
+# the thread that waits for a child (Process.detach, Open3): its value is the child's Process::Status
+class Process::Waiter < Thread
+  attr_reader :pid
+
+  def initialize(pid)
+    @pid = pid
+    super() do
+      pause = 0.001
+      until (status = __mrbbc_sock(9, pid))
+        sleep pause
+        pause = [pause * 2, 0.02].min
+      end
+      status
+    end
+  end
+end
+
+module Process
+  def self.detach(pid) = Process::Waiter.new(pid)
+
+  # (a negative signal, or a name after "-", goes to the process group)
+  def self.kill(signal, *pids)
+    raise ArgumentError, "wrong number of arguments (given 1, expected 2+)" if pids.empty?
+    group = signal.is_a?(Integer) ? signal < 0 : signal.to_s.start_with?("-")
+    signal = signal.is_a?(Integer) ? -signal : signal.to_s.delete_prefix("-") if group
+    pids.each { |pid| __mrbbc_sock(10, group ? -pid : pid, signal) }
+    pids.size
+  end
+end
+
+module Open3
+  def self.popen3(*cmd, **options, &block) = __popen(cmd, options, [true, true, true], block)
+  def self.popen2(*cmd, **options, &block) = __popen(cmd, options, [true, true, false], block)
+  def self.popen2e(*cmd, **options, &block) = __popen(cmd, options, [true, true, :out], block)
+
+  def self.__popen(cmd, options, streams, block)
+    env = cmd.first.is_a?(Hash) ? cmd.shift.map { |k, v| v.nil? ? k.to_s : "#{k}=#{v}" } : []
+    options.each_key do |key|
+      raise NotImplementedError, "Open3's option #{key.inspect} is not supported" unless %i[pgroup chdir new_pgroup close_others].include?(key)
+    end
+    argv = cmd.size == 1 && cmd[0].is_a?(String) ? ["/bin/sh", "-c", cmd[0]] : cmd.map { |c| c.is_a?(Array) ? c[0] : c }
+    pipes = streams.map { |s| s == true ? __mrbbc_sock(7) : nil }
+    child = [pipes[0][0], pipes[1][1], pipes[2] ? pipes[2][1] : streams[2] == :out ? pipes[1][1] : -1]
+    mine = [pipes[0][1], pipes[1][0], pipes[2] && pipes[2][0]].compact.map { |fd| IO::Pipe__.__open(fd) }
+    begin
+      pid = __mrbbc_sock(8, argv, env, child, options[:pgroup] ? true : false, options[:chdir]&.to_s)
+    rescue SystemCallError
+      mine.each(&:close)
+      raise
+    ensure
+      child.uniq.each { |fd| __mrbbc_sock(4, fd) if fd >= 0 }
+    end
+    waiter = Process.detach(pid)
+    return [*mine, waiter] unless block
+    begin
+      block.call(*mine, waiter)
+    ensure
+      mine.each { |io| io.close unless io.closed? }
+      waiter.join
+    end
   end
 end
 
@@ -1940,8 +2354,9 @@ class StringIO
   end
 end
 
-# Timeout (timeout.rb is left out of the sources: it needs a watcher Thread, a Mutex and a ConditionVariable). A closed program
-# is one thread, so the block runs to its end: the limit is not enforced.
+# Timeout (timeout.rb is left out of the sources: it needs a watcher Thread, a Mutex and a ConditionVariable). No thread is
+# interrupted while it runs, so the limit is enforced only where the block waits once the program has made a thread
+# (Thread.__park); otherwise the block runs to its end.
 module Timeout
   VERSION = "0.6.1"
 
@@ -1954,7 +2369,18 @@ module Timeout
   def self.timeout(sec, klass = nil, message = nil, &block)
     return yield(sec) if sec.nil? || sec == 0
     raise ArgumentError, "Timeout sec must be a non-negative number" if sec.is_a?(Numeric) && sec < 0
-    yield(sec)
+    thread = Thread.current
+    outer = thread.__limit
+    mine = Thread.__now + sec
+    return yield(sec) if outer && outer <= mine
+    begin
+      thread.__limit = mine
+      yield(sec)
+    rescue ExitException
+      raise(klass || Error, message || "execution expired")
+    ensure
+      thread.__limit = outer
+    end
   end
 
   def timeout(*args, &block) = Timeout.timeout(*args, &block)
@@ -1998,12 +2424,29 @@ class Thread::Backtrace; end
 # (a closed program has no source to parse at run time: nothing raises it, but ActiveSupport's SyntaxErrorProxy delegates to one)
 class SyntaxError < ScriptError; end
 
-# ConditionVariable: a closed program is one thread, so a wait has nothing to wait for (it returns at once) and signal and
-# broadcast wake nobody (concurrent-ruby's lockable objects create one)
+# ConditionVariable: wait gives the lock back while the other threads run (Thread.__park). When no thread can signal it, a wait
+# returns at once (concurrent-ruby's lockable objects create one)
 class ConditionVariable
-  def wait(mutex, timeout = nil) = self
-  def signal = self
-  def broadcast = self
+  def wait(mutex, timeout = nil)
+    return self if Thread.list.size < 2
+    count = __mrbbc_thread(2, mutex)
+    begin
+      Thread.__park(timeout, nil, false, self) ? self : nil
+    ensure
+      __mrbbc_thread(3, mutex, count)
+    end
+  end
+
+  def signal
+    Thread.__wake(self, false) if Thread.list.size > 1
+    self
+  end
+
+  def broadcast
+    Thread.__wake(self, true) if Thread.list.size > 1
+    self
+  end
+
   def marshal_dump = raise(TypeError, "can't dump #{self.class}")
 end
 
@@ -2016,17 +2459,24 @@ class MonitorMixin::ConditionVariable
 
   def wait(timeout = nil)
     __check
-    @cond.wait(@monitor, timeout)
-    timeout.nil? # (a wait with a timeout ends by it)
+    alone = Thread.list.size < 2
+    woken = @cond.wait(@monitor, timeout)
+    alone ? timeout.nil? : !woken.nil? # (a wait with a timeout that no other thread can end ends by it)
   end
 
   # (no other thread can change what the block sees, so a wait that has to wait once waits for ever, which CRuby reports as this)
   def wait_while
-    __deadlock if yield
+    while yield
+      __deadlock if Thread.list.size < 2
+      wait
+    end
   end
 
   def wait_until
-    __deadlock unless yield
+    until yield
+      __deadlock if Thread.list.size < 2
+      wait
+    end
   end
 
   def signal
@@ -2064,6 +2514,9 @@ module Gem
   def self.loaded_specs = (@loaded_specs ||= {})
   def self.path = (@path ||= [])
   def self.default_dir = ""
+  # (the gems the program was built from; "" when it has none)
+  def self.dir = (@dir ||= ENV["GEM_HOME"] || @loaded_specs&.each_value&.first&.full_gem_path.to_s.sub(%r{/(?:bundler/)?gems/[^/]*\z}, ""))
+  def self.discover_gems_on_require = false
   def self.find_files(_glob, _check_load_path = true) = []
 
   class Specification
@@ -2240,6 +2693,12 @@ class Hash
 end
 
 class Array
+  # what a comparison's block gives, as a number
+  def self.__sign(order)
+    raise ArgumentError, "comparison of the two values failed" if order.nil?
+    order
+  end
+
   def __super__op_aref(index, *rest); me = self; rest.empty? ? me.__core__op_aref(index) : me.__core__op_aref(index, rest[0]); end
   def __super__slice(index, *rest); me = self; rest.empty? ? me.__core__op_aref(index) : me.__core__op_aref(index, rest[0]); end
   def __super__op_aset(index, value, *rest); me = self; rest.empty? ? me.__core__op_aset(index, value) : me.__core__op_aset(index, value, rest[0]); end
@@ -2304,11 +2763,19 @@ class Array
   def __super__sum(&block); me = self; block ? me.__core__sum(&block) : me.__core__sum; end
   def __super__any?(&block); me = self; block ? me.__core__any?(&block) : me.__core__any?; end
   def __super__all?(&block); me = self; block ? me.__core__all?(&block) : me.__core__all?; end
-  def __super__min(&block); me = self; block ? me.__core__min(&block) : me.__core__min; end
-  def __super__max(&block); me = self; block ? me.__core__max(&block) : me.__core__max; end
+  def __super__min(count = nil, &block); me = self
+    return count ? me.__core__min(count) : me.__core__min unless block
+    return me.sort(&block).first(count) if count
+    me.inject { |a, b| Array.__sign(block.call(b, a)) < 0 ? b : a }
+  end
+  def __super__max(count = nil, &block); me = self
+    return count ? me.__core__max(count) : me.__core__max unless block
+    return me.sort(&block).reverse.first(count) if count
+    me.inject { |a, b| Array.__sign(block.call(b, a)) > 0 ? b : a }
+  end
   def __super__to_h(&block); me = self; block ? me.__core__to_h(&block) : me.__core__to_h; end
-  def __super__index(*args, &block); me = self; block ? me.__core__index(&block) : me.__core__index(args[0]); end
-  def __super__find_index(*args, &block); me = self; block ? me.__core__index(&block) : me.__core__index(args[0]); end
+  def __super__index(*args, &block); me = self; return Enumerator::Producer.new { |run| me.__core__index(&run) }.to_enum(:each) unless block || !args.empty?; block ? me.__core__index(&block) : me.__core__index(args[0]); end
+  def __super__find_index(*args, &block); me = self; return Enumerator::Producer.new { |run| me.__core__index(&run) }.to_enum(:each) unless block || !args.empty?; block ? me.__core__index(&block) : me.__core__index(args[0]); end
   def __super__count(*args, &block); me = self; return me.__core__count(&block) if block; args.empty? ? me.__core__size : me.__core__count(args[0]); end
   def __super__dig(index, *rest); me = self; found = me.__core__op_aref(index); rest.empty? || found.nil? ? found : found.dig(*rest); end
   def __super__fetch(index, *rest, &block); me = self
@@ -2336,6 +2803,13 @@ class Array
   def __super__filter_map(&block); me = self; return me.to_enum(:filter_map) unless block; me.__core__filter_map(&block); end
   def __super__sort_by(&block); me = self; return me.to_enum(:sort_by) unless block; me.__core__sort_by(&block); end
   def __super__sort_by!(&block); me = self; return Enumerator::Producer.new { |run| me.__core__sort_by!(&run) }.to_enum(:each) unless block; me.__core__sort_by!(&block); end
+  def __super__tally; me = self; me.__core__tally; end
+  def __super__grep(pattern, &block); me = self; block ? me.__core__grep(pattern, &block) : me.__core__grep(pattern); end
+  def __super__grep_v(pattern, &block); me = self; block ? me.__core__grep_v(pattern, &block) : me.__core__grep_v(pattern); end
+  def __super__drop_while(&block); me = self; return me.to_enum(:drop_while) unless block; me.__core__drop_while(&block); end
+  def __super__chunk(&block); me = self; return me.to_enum(:chunk) unless block; me.__core__chunk(&block); end
+  def __super__slice_when(&block); me = self; me.__core__slice_when(&block); end
+  def __super__lazy; me = self; me.__core__lazy; end
   def __super__group_by(&block); me = self; return me.to_enum(:group_by) unless block; me.__core__group_by(&block); end
   def __super__partition(&block); me = self; return me.to_enum(:partition) unless block; me.__core__partition(&block); end
   def __super__find(&block); me = self; return me.to_enum(:find) unless block; me.__core__find(&block); end
