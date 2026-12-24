@@ -29018,6 +29018,12 @@ static const char *host_string(const MV *v, int path) {
   return str_of(v)->p;
 }
 
+/* host_string of an argument that is read again from its own slot: only a String is there (a to_str's value is not) */
+static void host_own_string(const MV *v, int path) {
+  host_string(v, path);
+  if (tag_of(v) != MRBBC_STR) mrbbc_raise("NotImplementedError", "to_str of an argument of this host call is not lowered yet");
+}
+
 /* Bytes to a standard stream through libuv (stream_put). */
 static void host_put_bytes(int fd, const char *p, long len) {
   long sent = 0;
@@ -29323,9 +29329,12 @@ static void fd_file_send(MV *dst, MV *argv, long argc, const char *name) {
       rc_fput(dst, nil_value());
       return;
     }
-    for (i = 1; i <= argc; i++) host_string(&argv[i], 0);
     for (i = 1; i <= argc; i++) {
-      host_write(&v, fd, &argv[i], 0);
+      MV text = nil_value();
+      int mark = gc_protect(&text);
+      rc_fput(&text, to_s_string(&argv[i]));
+      host_write(&v, fd, &text, 0);
+      gc_unprotect(mark);
       total += (long)int_of(&v);
     }
     rc_fput(dst, name[0] == 'w' ? int_value(total) : nil_value());
@@ -29861,11 +29870,11 @@ static void host_error_at(int code, const char *func, const char *path) {
 static long host_path_list(const MV *v, const MV **items) {
   if (tag_of(v) == MRBBC_ARY) {
     long i;
-    for (i = 0; i < ary_of(v)->len; i++) host_string(&ary_of(v)->items[i], 1);
+    for (i = 0; i < ary_of(v)->len; i++) host_own_string(&ary_of(v)->items[i], 1);
     *items = ary_of(v)->items;
     return ary_of(v)->len;
   }
-  host_string(v, 1);
+  host_own_string(v, 1);
   *items = v;
   return 1;
 }
@@ -30777,14 +30786,14 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
         /* File.utime(atime, mtime, *paths): the count of paths */
         double at = time_arg_seconds(&args[0]), mt = time_arg_seconds(&args[1]);
         for (i = 2; i < argc; i++) host_path_arg(&args[i]);
-        for (i = 2; i < argc; i++) host_string(&args[i], 1);
+        for (i = 2; i < argc; i++) host_own_string(&args[i], 1);
         for (i = 2; i < argc; i++) {
           r = mrbbc_uv_utime(str_of(&args[i])->p, at, mt);
           if (r < 0) host_error_at(r, "apply2files", str_of(&args[i])->p);
         }
         rc_fput(dst, int_value(argc - 2));
       } else if (strcmp(name, "delete") == 0 || strcmp(name, "unlink") == 0) {
-        for (i = 0; i < argc; i++) host_string(&args[i], 1);
+        for (i = 0; i < argc; i++) host_own_string(&args[i], 1);
         for (i = 0; i < argc; i++) {
           r = mrbbc_uv_unlink(str_of(&args[i])->p);
           if (r < 0) host_error_at(r, "apply2files", str_of(&args[i])->p);
@@ -30823,7 +30832,7 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
         rc_fput(dst, int_value(0));
       } else if (strcmp(name, "chmod") == 0) {
         int64_t mode = host_int_arg(&args[0]);
-        for (i = 1; i < argc; i++) host_string(&args[i], 1);
+        for (i = 1; i < argc; i++) host_own_string(&args[i], 1);
         for (i = 1; i < argc; i++) {
           r = mrbbc_uv_chmod(str_of(&args[i])->p, (int)mode);
           if (r < 0) host_error_at(r, "apply2files", str_of(&args[i])->p);
@@ -31206,7 +31215,7 @@ void mrbbc_host_send(MV *dst, MV *argv, long argc, const char *name) {
       host_read(dst, fd, 1);
       if (bin) str_of(dst)->enc = MRBBC_ENC_BINARY; /* binread's String is ASCII-8BIT */
     } else if (is_file && (strcmp(name, "write") == 0 || strcmp(name, "binwrite") == 0) && argc == 2) {
-      host_string(&roots[2], 0); /* validate before opening/truncating the destination */
+      rc_fput(&roots[2], to_s_string(&roots[2])); /* (before the destination is opened, which truncates it) */
       fd = mrbbc_uv_open(path, 1);
       if (fd < 0) host_open_error(fd, path);
       host_write(dst, fd, &roots[2], 1);
@@ -31341,6 +31350,11 @@ static const char *child_string(const MV *v) {
   return str_of(v)->p;
 }
 
+static void child_own_string(const MV *v) {
+  child_string(v);
+  if (tag_of(v) != MRBBC_STR) mrbbc_raise("NotImplementedError", "to_str of an argument of a command is not lowered yet");
+}
+
 /* Errno of a child that could not be started: "No such file or directory - nosuchcmd" */
 static void child_error(int code, const char *name) {
   char cls[96], message[4096];
@@ -31375,7 +31389,7 @@ static int child_cmd(ChildCmd *cc, const MV *args, long n, const MV *kwh, int op
       else if (open3 && strcmp(kn, "stdin_data") == 0) {
         cc->has_stdin = 1;
         cc->stdin_data = val;
-        if (tag_of(val) != MRBBC_NIL) child_string(val);
+        if (tag_of(val) != MRBBC_NIL) child_own_string(val);
       } else if (open3 && strcmp(kn, "binmode") == 0) cc->binmode = child_truthy(val);
       else if (!open3 && (strcmp(kn, "out") == 0 || strcmp(kn, "err") == 0) && child_redirect_fd(val) > 0) {
         /* spawn / system (..., out: $stderr, err: :out): the child's stdout / stderr is the host's stdout or stderr */
@@ -31401,8 +31415,8 @@ static int child_cmd(ChildCmd *cc, const MV *args, long n, const MV *kwh, int op
   if (n > 0 && tag_of(&args[0]) == MRBBC_HASH) {
     const MHash *h = hash_of(&args[0]);
     for (i = 0; i < h->len; i++) {
-      child_string(&h->keys[i]);
-      if (tag_of(&h->vals[i]) != MRBBC_NIL) child_string(&h->vals[i]);
+      child_own_string(&h->keys[i]);
+      if (tag_of(&h->vals[i]) != MRBBC_NIL) child_own_string(&h->vals[i]);
     }
     nenv = h->len;
     first = 1;
@@ -31414,10 +31428,10 @@ static int child_cmd(ChildCmd *cc, const MV *args, long n, const MV *kwh, int op
   if (tag_of(&args[first]) == MRBBC_ARY) {
     const MAry *a = ary_of(&args[first]);
     if (a->len != 2) mrbbc_raise("ArgumentError", "wrong first argument");
-    child_string(&a->items[0]);
-    child_string(&a->items[1]);
-  } else child_string(&args[first]);
-  for (i = first + 1; i < n; i++) child_string(&args[i]);
+    child_own_string(&a->items[0]);
+    child_own_string(&a->items[1]);
+  } else child_own_string(&args[first]);
+  for (i = first + 1; i < n; i++) child_own_string(&args[i]);
   /* the redirections' files, opened as the child would open them (a file that cannot be opened is the Errno of its path,
    * raised by system too) */
   for (k = 0; k < 2; k++) {
@@ -31606,7 +31620,7 @@ static void kernel_child(MV *dst, const MV *args, long n, const MV *kwh, const c
     snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1)", n);
     mrbbc_raise("ArgumentError", msg);
   }
-  if (which == 0) child_string(&args[0]);
+  if (which == 0) child_own_string(&args[0]);
   err = child_cmd(&cc, args, n, kwh, 0, which == 2 ? "spawn" : which == 3 ? "exec" : "system");
   if (which == 3) {
     child_exec(&cc, err);
@@ -37948,10 +37962,10 @@ void mrbbc_pathname_send(MV *dst, MV *argv, long argc, const char *name) {
       host_read(dst, fd, 1);
     } else if (strcmp(name, "write") == 0 && argc == 1) {
       int fd;
-      host_string(&argv[1], 0);
+      rc_fput(&roots[2], to_s_string(&argv[1]));
       fd = mrbbc_uv_open(path, 1);
       if (fd < 0) host_open_error(fd, path);
-      host_write(dst, fd, &argv[1], 1);
+      host_write(dst, fd, &roots[2], 1);
     } else if ((strcmp(name, "delete") == 0 || strcmp(name, "unlink") == 0) && argc == 0) {
       int r = mrbbc_uv_unlink(path);
       if (r == -EISDIR || r == -EPERM) {
