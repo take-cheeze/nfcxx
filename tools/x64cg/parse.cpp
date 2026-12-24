@@ -482,7 +482,18 @@ struct Parser {
       case "alloc16"_k: return alloc(to, 16);
       case "call"_k: return call(c, type, to);
       case "vaarg"_k: throw Refuse{"vaarg"};
-      case "ehptr"_k: case "ehsel"_k: throw Refuse{"exception tables"};
+      case "ehptr"_k: case "ehsel"_k: {
+        // (once in a pad: the registers are read at its start)
+        uint8_t op = w == "ehptr" ? Ehptr : Ehsel;
+        for (const Ins &i : f.blk[cur].ins)
+          if (i.op == op) {
+            Ref a = i.to;
+            add(Copy, L, to).a = a;
+            return;
+          }
+        add(op, L, to);
+        return;
+      }
     }
     if (w[0] == 'c' && w.size() >= 3) return compare(w, to);
     throw Refuse{"instruction " + std::string(w)};
@@ -584,8 +595,135 @@ struct Parser {
       }
       case "vastart"_k: throw Refuse{"variadic"};
     }
-    if (w.substr(0, 2) == "eh") throw Refuse{"exception tables"};
+    if (w.substr(0, 2) == "eh") return tables(w);
     throw Refuse{"instruction " + std::string(w)};
+  }
+
+  // The directives of the exception tables (3rd/qbe/parse.c describes them).
+  std::vector<int32_t> nothrow;                       // callees that throw nothing
+  std::vector<std::pair<uint8_t, int32_t>> unwind;    // by block: where the exceptions of its calls go, and the pad
+  std::pair<uint8_t, int32_t> &mode(int32_t b) {
+    if ((int32_t)unwind.size() <= b) unwind.resize(b + 1, {EhThrough, -1});
+    return unwind[b];
+  }
+  Pad &pad(int32_t b) {
+    if (f.blk[b].pad < 0) {
+      f.blk[b].pad = (int32_t)f.pads.size();
+      f.pads.emplace_back();
+    }
+    return f.pads[f.blk[b].pad];
+  }
+  bool digit() { return (lx.peek() >= '0' && lx.peek() <= '9') || lx.peek() == '-'; }
+  int32_t id() {
+    int64_t n = lx.number();
+    if (n == 0 || n < -10000 || n > 1000000) lx.fail("a type id expected");
+    return (int32_t)n;
+  }
+  void tables(std::string_view w) {
+    if (w == "ehnothrow") {
+      while (lx.peek() == '$') {
+        lx.p++;
+        nothrow.push_back(m.sym(lx.name()));
+      }
+      return;
+    }
+    f.ehtab = true;
+    if (w == "ehtype") {
+      int32_t i = id();
+      if (i < 1) lx.fail("a type id expected");
+      if ((int32_t)f.ehty.size() <= i) f.ehty.resize(i + 1);
+      if (lx.peek() == '$') {
+        lx.p++;
+        f.ehty[i] = lx.name();
+        if (f.ehty[i][0] == '"') throw Refuse{"a quoted typeinfo"};
+      } else
+        lx.number();
+    } else if (w == "ehspec") {
+      while (digit()) f.ehspec.push_back(id());
+    } else if (w == "ehspecpad") {
+      int32_t b = block(), k = id();
+      auto &s = pad(b).specs;
+      if (k < 1) lx.fail("the number of a list expected");
+      if ((int32_t)s.size() < k) s.resize(k);
+      while (digit()) s[k - 1].push_back(id());
+    } else if (w == "ehnoexcept") {
+      f.ehnoexc = true;
+    } else if (w == "ehpad") {
+      if (cur == 0) lx.fail("the entry block is no landing pad");
+      Pad &p = pad(cur);
+      p.on = true;
+      p.clean = lx.number() != 0;
+      while (digit()) p.act.push_back(id());
+      mode(cur) = {EhTerm, -1};
+    } else if (w == "ehunwind") {
+      if (lx.peek() == '@') {
+        int32_t b = block();
+        mode(cur) = {EhPad, b};
+      } else {
+        lx.number();
+        mode(cur) = {EhTerm, -1};
+      }
+    } else
+      throw Refuse{"instruction " + std::string(w)};
+  }
+  // A call that a landing pad may follow ends its block, which has an edge to the pad: what the pad reads is then
+  // live at the end of the call, and a value that is made behind the call is not one that the pad can have.
+  void split_calls() {
+    if (!f.ehtab) return;
+    size_t n = f.blk.size();
+    mode((int32_t)n - 1);
+    std::vector<int32_t> last(n);
+    bool any = false;
+    for (size_t b = 0; b < n; b++) {
+      last[b] = (int32_t)b;
+      if (f.blk[b].pad >= 0 && !f.blk[b].phi.empty()) throw Refuse{"a phi in a landing pad"};
+      f.blk[b].succs([&](int32_t s) { if (f.blk[s].pad >= 0) throw Refuse{"a jump to a landing pad"}; });
+      for (size_t k = 0; k < f.blk[b].ins.size(); k++) {
+        const Ins &i = f.blk[b].ins[k];
+        if ((i.op == Ehptr || i.op == Ehsel) && f.blk[b].pad < 0) throw Error{"ehptr outside of a landing pad"};
+        if (i.op != Call) continue;
+        CallInfo &c = f.calls[i.aux];
+        c.eh = unwind[b].first == EhThrough && f.ehnoexc ? (uint8_t)EhTerm : unwind[b].first;
+        if (i.a < 0 && f.con[~i.a].sym >= 0 && f.con[~i.a].v == 0)
+          for (int32_t s : nothrow)
+            if (s == f.con[~i.a].sym) c.eh = EhNever;
+        any = any || c.eh == EhPad;
+      }
+    }
+    if (!any) return;
+    for (size_t b = 0; b < n; b++) {
+      int32_t to = unwind[b].second;
+      if (unwind[b].first != EhPad) continue;
+      if (f.blk[to].pad < 0 || !f.pads[f.blk[to].pad].on) throw Error{"an unwind to a block that is no landing pad"};
+      std::vector<Ins> v = std::move(f.blk[b].ins);
+      int32_t q = (int32_t)b;
+      f.blk[q].ins.clear();
+      for (size_t k = 0; k < v.size(); k++) {
+        f.blk[q].ins.push_back(v[k]);
+        if (v[k].op == Ehptr || v[k].op == Ehsel) {
+          if (q != (int32_t)b) throw Refuse{"ehptr behind a call"};
+        }
+        if (v[k].op != Call || f.calls[v[k].aux].eh != EhPad) continue;
+        if (k + 1 == v.size() && f.blk[q].jt == Jhlt) {   // (it does not return)
+          f.blk[q].eh = to;
+          break;
+        }
+        int32_t x = (int32_t)f.blk.size();
+        f.blk.emplace_back();
+        Blk &p = f.blk[q], &r = f.blk[x];
+        r.jt = p.jt, r.jarg = p.jarg, r.loc = p.loc, r.s1 = p.s1, r.s2 = p.s2, r.tab = std::move(p.tab);
+        p.jt = Jjmp, p.jarg = 0, p.loc = v[k].loc, p.s1 = x, p.s2 = -1, p.tab.clear();
+        p.eh = to;
+        q = x;
+      }
+      last[b] = q;
+    }
+    for (Blk &b : f.blk)
+      for (Phi &p : b.phi)
+        for (int32_t &x : p.blk) x = last[x];
+    for (size_t b = 0; b < f.blk.size(); b++)
+      for (size_t k = 0; k < f.blk[b].ins.size(); k++)
+        if (Ref r = f.blk[b].ins[k].to) f.tmp[r].blk = (int32_t)b, f.tmp[r].ins = (int32_t)k;
   }
 
   void body() {
@@ -620,6 +758,7 @@ struct Parser {
     seen.resize(f.blk.size());
     for (size_t i = 0; i < f.blk.size(); i++)
       if (!seen[i] || f.blk[i].jt == Jnone) throw Error{"a block without a definition or an end in " + f.name};
+    split_calls();
   }
 };
 

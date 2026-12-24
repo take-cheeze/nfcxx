@@ -139,6 +139,11 @@ void build_cfg(Fn &f) {
     Blk &b = f.blk[f.order[i]];
     b.cold = b.jt == Jhlt || (b.jt == Jjmp && f.blk[b.s1].cold);
   }
+  for (int32_t b : f.order) {   // and those that only an exception leads to
+    bool c = b != 0;
+    for (int32_t p : f.blk[b].pred) c = c && f.blk[p].cold;
+    if (c || f.blk[b].pad >= 0) f.blk[b].cold = true;
+  }
   walk(true);
 }
 
@@ -649,7 +654,7 @@ struct Opt {
   bool changed = false;
   static bool pure(uint8_t op) {
     switch (op) {
-      case Nop: case Load: case Store: case Call: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: return false;
+      case Nop: case Load: case Store: case Call: case Ehptr: case Ehsel: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: return false;
     }
     return true;
   }

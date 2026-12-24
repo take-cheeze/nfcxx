@@ -36,7 +36,7 @@ cat "$work"/ssa.* > "$work/ssa"; result "QBE's tests and cases/" "$work/ssa"
 fuzz() {
   local p=$work/f$1
   ruby tests/pathb-x64cg/fuzz.rb "$1" 8 "$p" && build/qbe/qbe -o "$p.q.s" "$p.il" && "$work/x64cg" -o "$p.x.s" "$p.il" &&
-    cc -w -no-pie -o "$p.q" "$p.c" "$p.q.s" && cc -w -no-pie -o "$p.x" "$p.c" "$p.x.s" || { echo "FAIL seed $1"; return; }
+    cc -w -no-pie -o "$p.q" "$p.c" "$p.q.s" -lstdc++ && cc -w -no-pie -o "$p.x" "$p.c" "$p.x.s" -lstdc++ || { echo "FAIL seed $1"; return; }
   timeout 20 "$p.q" > "$p.qo"; echo "status $?" >> "$p.qo"
   timeout 20 "$p.x" > "$p.xo"; echo "status $?" >> "$p.xo"
   if cmp -s "$p.qo" "$p.xo"; then echo "ok seed $1"; else echo "FAIL seed $1"; diff "$p.qo" "$p.xo" | head -6; fi

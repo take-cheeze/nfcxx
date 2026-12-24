@@ -141,15 +141,16 @@ class Fuzz
   end
 
   # Structured statements. The lines go on in the block at its end, and env has what is defined there.
-  def body(env, depth)
+  def body(env, depth, top = false)
     @r.rand(1..4).times do
       @r.rand(1..8).times { instruction(env) }
       next if depth <= 0
 
       case @r.rand
-      when 0...0.4 then branch(env, depth)
-      when 0.4...0.75 then loop_(env, depth)
-      when 0.75...0.85 then switch(env)
+      when 0...0.35 then branch(env, depth)
+      when 0.35...0.65 then loop_(env, depth)
+      when 0.65...0.75 then switch(env)
+      when 0.75...0.95 then try(env, top)
       end
     end
   end
@@ -205,6 +206,57 @@ class Fuzz
     env.replace(e)
   end
 
+  # Calls that may throw an int or a long ($thr does, by its argument, and so do the functions that call it) in a few
+  # blocks with a landing pad: it catches one or both, or cleans up and resumes. QBE knows no way from the calls to the
+  # pad, so that the pad, and what follows both, can only have the entry block's values and what is in memory: the ways
+  # meet again only outside of other statements.
+  def try(env, top)
+    pad, join = label, label
+    inside = env.dup
+    @r.rand(1..3).times do
+      l = label
+      put("jmp #{l}")
+      @lines << l << "  ehunwind #{pad}"
+      @r.rand(1..5).times do
+        instruction(inside)
+        put("call $thr(w #{val(inside, "w")})") if @r.rand < 0.5
+      end
+    end
+    cls = pick(%w[w l d])
+    from = ["#{block} #{val(inside, cls)}"]
+    put("jmp #{join}")
+    clauses = pick([[1], [2], [1, 2], [2, 1], []])
+    @lines << pad << "  ehpad #{clauses.empty? ? 1 : @r.rand(2)} #{clauses.join(" ")}"
+    e = @entry.dup
+    exception, selector = let("l", "ehptr"), let("l", "ehsel")
+    @r.rand(4).times { instruction(e) }
+    resume = label
+    at_resume = e.dup
+    if clauses.empty?
+      put("jmp #{resume}")
+    else   # (the selector is that of a clause, or 0 for the cleanup)
+      caught = label
+      put("jnz #{let("w", "copy #{selector}")}, #{caught}, #{resume}")
+      @lines << caught
+      e << [let("l", "loadsw #{let("l", "call $__cxa_begin_catch(l #{exception})")}"), "l"] << [selector, "l"]
+      put("call $__cxa_end_catch()")
+      @r.rand(4).times { instruction(e) }
+      if top
+        from << "#{block} #{val(e, cls)}"
+        put("jmp #{join}")
+        env.replace(@entry)
+      else
+        put("ret #{val(e, "l")}")
+      end
+    end
+    @lines << resume
+    store(at_resume)
+    put("call $_Unwind_Resume(l #{exception})")
+    put("hlt")
+    @lines << join
+    env << [let(cls, "phi #{from.join(", ")}"), cls]
+  end
+
   def switch(env)
     to = Array.new(@r.rand(2..6)) { label }
     join = label
@@ -221,11 +273,17 @@ class Fuzz
   end
 
   def function
-    @lines = ["@s", "  %fr =l alloc16 256", "  %dep1 =w sub %dep, 1", "  %over =w cslew %dep, 0", "  jnz %over, @no, @go",
-              "@no", "  ret %b", "@go"]
+    @lines = ["@s", "  ehtype 1 $_ZTIi", "  ehtype 2 $_ZTIl", "  ehnothrow $__cxa_begin_catch $__cxa_end_catch",
+              "  %fr =l alloc16 256", "  %dep1 =w sub %dep, 1", "  %over =w cslew %dep, 0"]
+    @entry = PARAMS.map(&:dup)
+    8.times do
+      cls = pick(%w[w l l d])
+      @entry << [let(cls, "#{pick(%w[add sub mul])} #{val(@entry, cls)}, #{val(@entry, cls)}"), cls]
+    end
+    @lines.push("  jnz %over, @no, @go", "@no", "  ret %b", "@go")
     (0...256).step(8) { |o| put("storel #{o * 7919}, #{let("l", "add %fr, #{o}", "%z#{o}")}") }
-    env = PARAMS.map(&:dup)
-    body(env, pick([0, 1, 2, 2, 3]))
+    env = @entry.dup
+    body(env, pick([0, 1, 2, 2, 3]), true)
     hash = "0"
     (env.last(14) + env.first(6)).each do |v, cls|
       v = let("w", "cast #{v}") if cls == "s"
@@ -233,8 +291,52 @@ class Fuzz
       hash = let("l", "xor #{let("l", "mul #{hash}, 31")}, #{v}")
     end
     put("ret #{hash}")
-    "export function l $f#{@n}(w %a, l %b, d %c, s %d, w %e, l %g, l %pm, w %dep) {\n#{@lines.join("\n")}\n}\n"
+    name = "(w %a, l %b, d %c, s %d, w %e, l %g, l %pm, w %dep)"
+    <<~IL
+      function l $f#{@n}#{name} {
+      #{@lines.join("\n")}
+      }
+      export function l $catch#{@n}#{name} {
+      @s
+        ehtype 1 0
+        jmp @try
+      @try
+        ehunwind @pad
+        %r =l call $f#{@n}#{name}
+        ret %r
+      @pad
+        ehpad 0 1
+        %p =l ehptr
+        %q =l call $__cxa_begin_catch(l %p)
+        %v =l loadsw %q
+        call $__cxa_end_catch()
+        ret %v
+      }
+    IL
   end
+
+  THROW = <<~IL
+    function $thr(w %x) {
+    @s
+      %k =w and %x, 3
+      %no =w cnew %k, 1
+      jnz %no, @no, @yes
+    @no
+      ret
+    @yes
+      %e =l call $__cxa_allocate_exception(l 8)
+      %l =l extsw %x
+      storel %l, %e
+      %b =w and %x, 4
+      jnz %b, @long, @int
+    @int
+      call $__cxa_throw(l %e, l $_ZTIi, l 0)
+      hlt
+    @long
+      call $__cxa_throw(l %e, l $_ZTIl, l 0)
+      hlt
+    }
+  IL
 
   def self.driver(count)
     <<~C
@@ -243,8 +345,8 @@ class Fuzz
       #include <string.h>
       #define N #{count}
       typedef long fn(int, long, double, float, int, long, char *, int);
-      extern fn #{Array.new(count) { |i| "f#{i}" }.join(", ")};
-      static fn *const f[N] = {#{Array.new(count) { |i| "f#{i}" }.join(", ")}};
+      extern fn #{Array.new(count) { |i| "catch#{i}" }.join(", ")};
+      static fn *const f[N] = {#{Array.new(count) { |i| "catch#{i}" }.join(", ")}};
       char mem[512] __attribute__((aligned(16)));
       static unsigned long h;
       static int calls;
@@ -284,6 +386,6 @@ if $PROGRAM_NAME == __FILE__
   seed, count, prefix = ARGV
   random = Random.new(seed.to_i)
   count = count.to_i
-  File.write("#{prefix}.il", Array.new(count) { |i| Fuzz.new(random, i).function }.join)
+  File.write("#{prefix}.il", Fuzz::THROW + Array.new(count) { |i| Fuzz.new(random, i).function }.join)
   File.write("#{prefix}.c", Fuzz.driver(count))
 end

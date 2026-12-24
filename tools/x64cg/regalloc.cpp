@@ -79,6 +79,7 @@ struct Alloc_ {
     if (b.s1 >= 0) fn(b.s1);
     if (b.s2 >= 0 && b.s2 != b.s1) fn(b.s2);
     for (int32_t t : b.tab) fn(t);
+    if (b.eh >= 0) fn(b.eh);
   }
   static size_t predix(const MBlk &s, int32_t p) { return (size_t)(std::find(s.pred.begin(), s.pred.end(), p) - s.pred.begin()); }
 
@@ -98,7 +99,7 @@ struct Alloc_ {
         touched.clear();
         int32_t len = (int32_t)b.ins.size() + 1;
         succs(b, [&](int32_t s) {
-          int32_t far = f.blk[s].depth < b.depth ? LoopExit : 0;
+          int32_t far = f.blk[s].depth < b.depth || s == b.eh ? LoopExit : 0;
           for (const Live &l : bi[s].in) low(l.v, std::min(l.dist + len + far, Inf - 1));
           size_t pi = predix(f.blk[s], (int32_t)k);
           for (const MPhi &p : f.blk[s].phi)
@@ -175,6 +176,11 @@ struct Alloc_ {
     for (int c = 0; c < 2; c++) {
       for (int32_t v : inr[c]) inW[v] = 0;
       inr[c].clear();
+    }
+    if (b.pad >= 0) {   // the unwinder brings nothing but the exception: all else is in memory, stored where it was made
+      for (const MPhi &p : b.phi) spill(p.d);
+      for (const Live &l : bi[k].in) spill(l.v);
+      return;
     }
     bool header = b.loop == k;
     struct Cand {
@@ -305,7 +311,7 @@ struct Alloc_ {
         if (d < nu[v]) nu[v] = d;
       };
       succs(b, [&](int32_t s) {
-        int32_t far = f.blk[s].depth < b.depth ? LoopExit : 0;
+        int32_t far = f.blk[s].depth < b.depth || s == b.eh ? LoopExit : 0;
         for (const Live &l : bi[s].in) low(l.v, std::min(l.dist + n + 1 + far, Inf - 1));
         size_t pi = predix(f.blk[s], k);
         for (const MPhi &p : f.blk[s].phi)
@@ -348,6 +354,12 @@ struct Alloc_ {
         int32_t dn = Inf, dn2 = Inf;
         if (x.d) dn = next.back(), next.pop_back();
         if (x.d2) dn2 = next.back(), next.pop_back();
+        // an address or a number that is not read here, or only behind a call: made where it is
+        if (x.d && remat[x.d] && !x.fp && (x.op == MImm || x.op == MLea) && !x.tied && !soon(b, i, dn)) {
+          x.op = MGone;
+          nu[x.d] = dn;
+          continue;
+        }
         U.clear();
         clock++;
         // stamp: read by it; fixed: only in registers of its own
@@ -451,6 +463,12 @@ struct Alloc_ {
       });
   }
   std::vector<int32_t> gone;
+  static bool soon(const MBlk &b, int32_t i, int32_t next) {
+    if (next >= (int32_t)b.ins.size()) return false;
+    for (int32_t k = i + 1; k < next; k++)
+      if (b.ins[k].op == MCall) return false;
+    return true;
+  }
   // the value stays where the instruction reads it: in a register of the instruction's that it does not change
   bool stays(const MIns &x, int32_t v) const {
     bool r = false;
@@ -469,7 +487,7 @@ struct Alloc_ {
     int32_t d = Inf, len = (int32_t)b.ins.size() + 1;
     if (b.jreg == v) return len - 1;
     succs(b, [&](int32_t s) {
-      int32_t far = f.blk[s].depth < b.depth ? LoopExit : 0;
+      int32_t far = f.blk[s].depth < b.depth || s == b.eh ? LoopExit : 0;
       auto it = std::lower_bound(bi[s].in.begin(), bi[s].in.end(), v, [](const Live &l, int32_t x) { return l.v < x; });
       if (it != bi[s].in.end() && it->v == v) d = std::min(d, std::min(it->dist + len + far, Inf - 1));
       size_t pi = predix(f.blk[s], k);
@@ -960,6 +978,7 @@ struct Alloc_ {
       size_t e = 0;
       for (int32_t i = 0; i < (int32_t)b.ins.size(); i++) {
         MIns x = b.ins[i];
+        if (x.op == MGone) continue;
         uint32_t F = fixedregs(f, x);
         bool fixed = F || x.op == MCall || x.op == MRet;
         dying.clear();
@@ -1015,7 +1034,8 @@ struct Alloc_ {
       succs(f.blk[k], [&](int32_t s) {
         if (std::find(ss.begin(), ss.end(), s) == ss.end()) ss.push_back(s);
       });
-      if (ss.size() == 1) {   // (all of a table's or a condition's targets are the same)
+      bool one = ss.size() == 1 && f.blk[k].eh < 0;
+      if (one) {   // (all of a table's or a condition's targets are the same)
         f.blk[k].jt = Jjmp;
         f.blk[k].s1 = ss[0];
         f.blk[k].s2 = -1;
@@ -1059,7 +1079,7 @@ struct Alloc_ {
         out = &o;
         parallel(mv);
         if (o.empty()) continue;
-        if (ss.size() == 1) {
+        if (one) {
           auto &v = f.blk[k].ins;
           v.insert(v.end(), o.begin(), o.end());
         } else if (t.pred.size() == 1) {
@@ -1070,6 +1090,7 @@ struct Alloc_ {
           x.split = true;
           x.jt = Jjmp;
           x.s1 = s;
+          x.pad = t.pad;   // (a landing pad of its own, with the same entry in the tables)
           x.depth = std::min(f.blk[k].depth, t.depth);
           x.cold = t.cold;
           x.loop = f.blk[k].loop == t.loop || t.depth > f.blk[k].depth ? f.blk[k].loop : t.loop;
@@ -1079,6 +1100,7 @@ struct Alloc_ {
           MBlk &b = f.blk[k];
           if (b.s1 == s) b.s1 = id;
           if (b.s2 == s) b.s2 = id;
+          if (b.eh == s) b.eh = id;
           for (int32_t &e : b.tab)
             if (e == s) e = id;
           behind[k].push_back(id);

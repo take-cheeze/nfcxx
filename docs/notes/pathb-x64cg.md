@@ -13,7 +13,6 @@ says. QBE is not run when nothing is left for it. The text between it and the as
 
 ## What goes to QBE
 
-- functions with exception tables (`ehpad`, `ehunwind`, ...): in exception-heavy C++, about half of them;
 - variadic definitions, `vaarg`;
 - conversions between floats and unsigned 64-bit integers;
 - `alloc` outside of the entry block or of a size that is not constant;
@@ -47,9 +46,25 @@ it is used as a long is extended with zeros (`find` with a class).
 `%r11` and `%xmm15` are never allocated. A cycle of moves holds one value in one of them; moves between two slots of the same cycle
 go through the other.
 
+## Exceptions
+
+The directives are QBE's (`ehpad`, `ehunwind`, ...; `3rd/qbe/parse.c` describes them), and so is the form of the tables
+(`emit.cpp`, `tables`). What is different is that the exception's way is an edge of the control flow graph here. `split_calls`
+(`parse.cpp`) ends a block behind each call that a landing pad may follow, with an edge to the pad next to the one to the rest of
+the block. Dominators, liveness and the slots then need no rules of their own: what a pad reads is live at the end of the call.
+
+- A pad starts with nothing in registers but the exception and the selector (`MEh`: `%rax`, `%rdx`). All else that it reads has a
+  slot, stored where the value was made, or is made anew (`entry` in `regalloc.cpp`).
+- Moves for a pad's phis cannot go behind the call. They get a landing pad of their own, which jumps to the shared one. (They
+  come from temporaries that hand-written IL defines more than once; a phi that the IL has in a pad itself is refused.)
+- What only an exception leads to counts as cold: it goes to the end of the function, and does not keep values in registers.
+- A call of a function that throws nothing (`ehnothrow`) has no edge and no call site. One that has to end in `std::terminate` has
+  no call site either, which is how the personality routine knows.
+- `DW.ref.NAME`, the pointers to the typeinfos, are defined once in a file: by QBE if its part has them, else here.
+
 ## Checks
 
-`tests/pathb-x64cg/run.sh` runs QBE's own tests and `cases/` through it, and random functions (`fuzz.rb`) through both code generators,
+`tests/pathb-x64cg/run.sh` runs QBE's own tests and `cases/` through it, and random functions (`fuzz.rb`; they throw and catch as well) through both code generators,
 whose programs have to print the same. `X64CG_FUZZ=3000 X64CG_SEED=5000` runs others. A NaN's sign may differ, since the order of
 the operands decides it; the random functions have no NaN but the default one.
 
@@ -67,5 +82,10 @@ The random functions found as many faults in QBE as in it. The fixes are in the 
 |---|---|---|---|
 | code generation (CPU) | 0.89 s | 0.51 s | |
 | functions compiled | all | 1,667 of 1,690 | |
-| `.text` | 1,419,056 | 1,416,252 | 1,033,834 |
-| a benchmark of queries | 2.36 s | 2.28 s | 1.45 s |
+| `.text` | 1,419,056 | 1,356,112 | 1,033,834 |
+| a benchmark of queries | 2.45 s | 2.21 s | 1.50 s |
+
+19 C++ programs of `tests/pathb-qbe/cases` that throw a lot or use the standard library's containers (854 functions, all compiled):
+`.text` 198,418 with QBE and 196,476 with x64cg.
+
+What QBE does and this does not: it reads a value that was just stored from its register.

@@ -38,6 +38,7 @@ enum Op : uint8_t {
   Ext,                   // size, sign: a
   Exts, Truncd, Ftosi, Ftoui, Sitof, Uitof,   // acls: the argument's class
   Cast, Copy, Alloc, Call, Blit, Xadd, Cmpxchg0, Cmpxchg1, Mulh,
+  Ehptr, Ehsel,          // the exception and the selector that a landing pad is entered with
   Select,                // aux: Fn::sels: the comparison; a when it holds, else b
 };
 
@@ -61,7 +62,20 @@ struct Arg {
   int32_t type;          // an aggregate (Module::types), or -1; r is then its address
   Ref r;
 };
+// Where an exception goes that leaves a call: on through the function, to a landing pad (Blk::eh), nowhere (std::terminate: the call is
+// in no call site), or it is known to throw none.
+enum Eh : uint8_t { EhThrough, EhPad, EhTerm, EhNever };
+
+// A landing pad's entry in the tables.
+struct Pad {
+  bool on = false;                         // its ehpad directive was there
+  bool clean = false;                      // it runs cleanups as well
+  std::vector<int32_t> act;                // type ids of its clauses, or -K for the K-th of specs
+  std::vector<std::vector<int32_t>> specs; // exception specifications (types that may pass)
+};
+
 struct CallInfo {
+  uint8_t eh = EhThrough;
   std::vector<Arg> args;
   Ref env = 0;
   bool variadic = false;
@@ -84,6 +98,8 @@ struct Blk {
   Ref jarg = 0;
   int32_t loc = 0;               // the jump's
   int32_t s1 = -1, s2 = -1;
+  int32_t eh = -1;               // the landing pad of the call that ends the block (split_calls)
+  int32_t pad = -1;              // a landing pad: Fn::pads
   std::vector<int32_t> tab, pred;
   int32_t idom = -1, rpo = -1, depth = 0, loop = -1;
   int32_t dpre = 0, dpost = 0;   // the dominator tree's walk
@@ -92,6 +108,7 @@ struct Blk {
     if (s1 >= 0) f(s1);
     if (s2 >= 0 && s2 != s1) f(s2);
     for (int32_t t : tab) f(t);
+    if (eh >= 0) f(eh);          // (no jump goes to a landing pad)
   }
 };
 
@@ -134,6 +151,11 @@ struct Fn {
   // -g: the lines of its dbgloc directives and their columns. A line is an attribute of the instructions after it, so that
   // it changes no code. locs[0] is none.
   std::vector<std::pair<int32_t, int32_t>> locs{{0, 0}};
+  // exception tables: the typeinfo of each type id (from 1; empty: a catch-all), the function's exception specification
+  bool ehtab = false, ehnoexc = false;
+  std::vector<Pad> pads;
+  std::vector<std::string> ehty;
+  std::vector<int32_t> ehspec;
   int file = 0;                  // the number of its source file
   bool leaf = true;
   std::vector<Ref> again;        // temporaries with more than one definition (until make_ssa)
@@ -223,6 +245,8 @@ enum MOp : uint8_t {
   MCall, MXadd, MCmpxchg,
   MCopyBig,    // rep movsq
   MTls,        // d = the address of a thread-local symbol
+  MEh,         // d, d2 = the exception and the selector, at the start of a landing pad
+  MGone,       // (one whose value is made where it is read)
   MRet,        // reads the registers of the result (calls)
 };
 
@@ -264,6 +288,7 @@ struct MCallInfo {
   int64_t off = 0;
   bool plt = false, variadic = false, tail = false;
   int nfp = 0;
+  uint8_t eh = EhThrough;
 };
 
 struct MPhiArg {
@@ -283,6 +308,7 @@ struct MBlk {
   uint8_t jt = Jnone, cc = 0;    // Jnz: to s1 when cc holds, else to s2
   int32_t s1 = -1, s2 = -1, jreg = 0;
   bool tail = false;
+  int32_t eh = -1, pad = -1;     // as in Blk
   std::vector<int32_t> tab, pred;
   int32_t depth = 0, loop = -1;
   bool cold = false, split = false;   // split: made for the moves of an edge
@@ -319,7 +345,9 @@ struct Pool {                    // float constants of the module: bits and size
 
 MFn select(Module &m, Fn &f, Pool &pool);     // isel.cpp
 void allocate(MFn &f);                        // regalloc.cpp
-void emit(const Module &m, MFn &f, std::string &out, int &labels);   // emit.cpp
+// refs: the symbols that the exception tables reach through DW.ref.NAME
+void emit(const Module &m, MFn &f, std::string &out, int &labels, std::vector<std::string> &refs);   // emit.cpp
 void emit_pool(const Pool &pool, std::string &out);
+void emit_ref(const std::string &name, std::string &out);
 
 }  // namespace x64cg

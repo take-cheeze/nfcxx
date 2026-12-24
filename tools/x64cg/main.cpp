@@ -160,6 +160,7 @@ int main(int argc, char **argv) {
   }
 
   std::string rest, code;
+  std::vector<std::string> refs;
   long done = 0, refused = 0, nth = 0;
   bool need = false;
   Files src;
@@ -185,7 +186,7 @@ int main(int argc, char **argv) {
           optimize(f);
           MFn mf = select(m, f, pool);
           allocate(mf);
-          emit(m, mf, code, labels);
+          emit(m, mf, code, labels, refs);
           done++;
           continue;
         } catch (const Refuse &r) {
@@ -213,7 +214,11 @@ int main(int argc, char **argv) {
     for (size_t k = 0; k < src.name.size(); k++) out += ".file " + std::to_string(k + 1) + " " + src.name[k] + "\n";
     out += ".section .note.GNU-stack,\"\",@progbits\n";
   }
-  if (!whole) out += code;
+  if (!whole) {
+    for (const std::string &r : refs)   // (one definition of each in the file)
+      if (out.find("\nDW.ref." + r + ":\n") == out.npos) emit_ref(r, code);
+    out += code;
+  }
   int fd = outfile == "-" ? 1 : open(outfile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
   if (fd < 0 || !writeall(fd, out)) return fprintf(stderr, "x64cg: cannot write '%s'\n", outfile.c_str()), 1;
   return 0;

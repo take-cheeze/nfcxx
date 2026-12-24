@@ -709,6 +709,7 @@ struct Sel {
     }
     if (c.env) ci.uses.emplace_back(use(c.env, L), R10);
     ci.variadic = c.variadic;
+    ci.eh = c.eh;
     ci.nfp = nfp;
     if (stack > mf.outsize) mf.outsize = stack;
     if (i.a < 0 && f.con[~i.a].sym >= 0 && f.con[~i.a].v == 0 && !f.con[~i.a].thread) {
@@ -728,7 +729,7 @@ struct Sel {
 
   void instruction(const Ins &i, int32_t p, bool tail) {
     switch (i.op) {
-      case Nop: case Cmpxchg0: return;
+      case Nop: case Cmpxchg0: case Ehptr: case Ehsel: return;
       case Store: return store(i, p);
       case Blit: return blit(i);
       case Call: return call(i, tail);
@@ -862,7 +863,7 @@ struct Sel {
   }
 
   bool tailcall(const Blk &b) {
-    if (b.jt != Jret || allocs || b.ins.empty() || f.rettype >= 0) return false;
+    if (b.jt != Jret || f.ehtab || allocs || b.ins.empty() || f.rettype >= 0) return false;
     size_t n = b.ins.size();
     while (n && b.ins[n - 1].op == Nop) n--;
     if (!n || b.ins[n - 1].op != Call) return false;
@@ -952,6 +953,8 @@ struct Sel {
       q.jt = b.jt;
       if (b.s1 >= 0) q.s1 = pos[b.s1];
       if (b.s2 >= 0) q.s2 = pos[b.s2];
+      if (b.eh >= 0) q.eh = pos[b.eh];
+      q.pad = b.pad;
       for (int32_t t : b.tab) q.tab.push_back(pos[t]);
       for (int32_t t : b.pred) q.pred.push_back(pos[t]);
       q.depth = b.depth;
@@ -1024,6 +1027,15 @@ struct Sel {
       for (int32_t p = end; p-- > 0;) {
         loc = b.ins[p].loc;
         instruction(b.ins[p], p, tail && last(b) == p);
+      }
+      if (b.pad >= 0) {
+        MIns o = make(MEh, L);
+        for (const Ins &i : b.ins) {
+          if (i.op == Ehptr && need[i.to]) o.d = i.to, o.fd = RAX;
+          if (i.op == Ehsel && need[i.to]) o.d2 = i.to, o.fd2 = RDX;
+        }
+        if (!o.d) o.d = o.d2, o.fd = o.fd2, o.d2 = 0, o.fd2 = NoReg;
+        if (o.d) push(o);
       }
       if (k == 0) {
         loc = 0;
