@@ -6,6 +6,11 @@
 #include <sstream>
 #include <string>
 
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <fcntl.h>
+#include <unistd.h>
+
 #include "nfcast_js.hpp"
 
 static bool read_file(const std::string& path, std::string& out) {
@@ -17,30 +22,12 @@ static bool read_file(const std::string& path, std::string& out) {
   return true;
 }
 
-// FILE.js [--as NAME] [--module PATH]: runs FILE.js as a script under NAME (what its import() calls are relative to),
-// then PATH as a module. A module specifier is a path relative to the importing file.
-int main(int argc, char** argv) {
-  if (argc < 2) {
-    fprintf(stderr, "usage: %s FILE.js [--as NAME] [--module PATH]\n", argv[0]);
-    return 2;
-  }
-  std::string as = argv[1], module;
-  for (int i = 2; i + 1 < argc; i += 2) {
-    if (std::string(argv[i]) == "--as") as = argv[i + 1];
-    else if (std::string(argv[i]) == "--module") module = argv[i + 1];
-  }
-  std::ifstream in(argv[1], std::ios::binary);
-  if (!in) {
-    fprintf(stderr, "%s: cannot read %s\n", argv[0], argv[1]);
-    return 2;
-  }
-  std::stringstream ss;
-  ss << in.rdbuf();
-  nfcast::js::State S;
+using nfcast::js::CallArgs;
+using nfcast::js::NRes;
+using nfcast::js::State;
+
+static void set_up(State& S) {
   // What test262's harness expects of its host ($262), as far as one State can give it: no other realms or agents.
-  using nfcast::js::CallArgs;
-  using nfcast::js::NRes;
-  using nfcast::js::State;
   nfcast::js::Value host = S.object();
   S.set_global("$262", host);
   S.set(host, "global", S.global());
@@ -68,7 +55,15 @@ int main(int argc, char** argv) {
     free(real);
     return read_file(name, source);
   };
-  nfcast::js::Result r = S.exec(ss.str(), as);
+}
+
+static int run_file(State& S, const std::string& file, const std::string& as, const std::string& module) {
+  std::string src;
+  if (!read_file(file, src)) {
+    fprintf(stderr, "driver: cannot read %s\n", file.c_str());
+    return 2;
+  }
+  nfcast::js::Result r = S.exec(src, as);
   if (r.status != nfcast::js::Result::Error && !module.empty()) r = S.exec_module(module);
   fflush(stdout);
   if (r.status == nfcast::js::Result::Error) {
@@ -76,4 +71,58 @@ int main(int argc, char** argv) {
     return 1;
   }
   return 0;
+}
+
+// --serve OUT ERR SECONDS (test262.py): each line of stdin, FILE<tab>AS<tab>MODULE, is run in a fork of this process, whose
+// State is set up and has run nothing; its output goes to the files OUT and ERR and its wait status to stdout.
+static int serve(const char* out, const char* err, unsigned seconds) {
+  State S;
+  set_up(S);
+  std::string line;
+  for (int c; (c = getchar()) != EOF;) {
+    if (c != '\n') {
+      line.push_back(static_cast<char>(c));
+      continue;
+    }
+    std::size_t a = line.find('\t'), b = line.find('\t', a + 1);
+    if (a == std::string::npos || b == std::string::npos) return 2;
+    pid_t pid = fork();
+    if (pid < 0) return 2;
+    if (pid == 0) {
+      rlimit lim = {rlim_t(2) << 30, rlim_t(2) << 30};  // a test that allocates without end fails, not the machine
+      setrlimit(RLIMIT_AS, &lim);
+      alarm(seconds);
+      int fo = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0600), fe = open(err, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+      if (fo < 0 || fe < 0) _exit(2);
+      dup2(fo, 1);
+      dup2(fe, 2);
+      int code = run_file(S, line.substr(0, a), line.substr(a + 1, b - a - 1), line.substr(b + 1));
+      fflush(stderr);
+      _exit(code);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) return 2;
+    printf("%d\n", WIFSIGNALED(status) ? -WTERMSIG(status) : WEXITSTATUS(status));
+    fflush(stdout);
+    line.clear();
+  }
+  return 0;
+}
+
+// FILE.js [--as NAME] [--module PATH]: runs FILE.js as a script under NAME (what its import() calls are relative to),
+// then PATH as a module. A module specifier is a path relative to the importing file.
+int main(int argc, char** argv) {
+  if (argc < 2) {
+    fprintf(stderr, "usage: %s FILE.js [--as NAME] [--module PATH] | --serve OUT ERR SECONDS\n", argv[0]);
+    return 2;
+  }
+  if (argc == 5 && std::string(argv[1]) == "--serve") return serve(argv[2], argv[3], static_cast<unsigned>(atoi(argv[4])));
+  std::string as = argv[1], module;
+  for (int i = 2; i + 1 < argc; i += 2) {
+    if (std::string(argv[i]) == "--as") as = argv[i + 1];
+    else if (std::string(argv[i]) == "--module") module = argv[i + 1];
+  }
+  State S;
+  set_up(S);
+  return run_file(S, argv[1], as, module);
 }

@@ -27,3 +27,5 @@ show(/(?i:a)b/.test('Ab'), /(?i:a)b/.test('AB'), /a(?-i:b)/i.test('AB'), /a(?-i:
 ['(?ii:a)', '(?i-i:a)', '(?-:a)', '(?x:a)'].forEach(function (p) { try { new RegExp(p); show('accepted'); } catch (x) { show(x.constructor.name); } });
 var conversions = 0, onceKey = { toString: function () { conversions++; return 'p'; } }, holder = { p: 1 };
 holder[onceKey] += 1; holder[onceKey]++; show(holder.p, conversions);
+var dup = /(?:(?<y>\d{4})-(?<m>\d\d)|(?<m>\d\d)\/(?<y>\d{4}))/; show(JSON.stringify(dup.exec('12/2026').groups), JSON.stringify(dup.exec('2026-12').groups), /(?:(?<x>a)|(?<x>b))\k<x>/.test('bb'), '2026-12'.replace(dup, '$<m>.$<y>'));
+try { new RegExp('(?<x>a)(?<x>b)'); show('ok'); } catch (x) { show(x.constructor.name); }

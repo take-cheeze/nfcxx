@@ -21,7 +21,7 @@ nfcast::js::Result r = S.exec("[1, 2, 3].map(x => add(x, 10)).join()", "main.js"
 ```
 
 **Not a QuickJS replacement yet**: see "What is missing" and "The way to mruby-mvjs" below. On test262 (revision
-`2d7b22ad5277`, each file in sloppy and strict mode) it passes 43,437 of 54,110 files (80.3%, with naraku's tables built in), where the quickjs-ng that
+`2d7b22ad5277`, each file in sloppy and strict mode) it passes 44,144 of 54,110 files (81.6%, with naraku's tables built in), where the quickjs-ng that
 rpg-maker-clone pins passes 83.2%; `tests/nfcast-js/test262.py` measures it.
 
 ## Layout
@@ -145,7 +145,8 @@ the flag getters are native; `test`, `flags`, `toString` and the `Symbol.match` 
 `split` methods are the specification's algorithms in the prelude, and the String methods dispatch to them.
 
 `\p{...}` takes its code points from **naraku** (`3rd/naraku`, Unicode 18): `-DNFCAST_JS_NARAKU -I 3rd/naraku` compiles
-naraku's generated range tables into `nfcast_js_unicode.cpp`, and without the define a property escape is a
+naraku's generated tables into `nfcast_js_unicode.cpp` (with them come the strings of `\p{RGI_Emoji}` and the like, the case
+mapping and folding of every script and the normalization forms), and without the define a property escape is a
 `SyntaxError` saying so (rpg-maker-clone checks nfcxx out without naraku). Only the tables are used, not naraku's
 matcher, whose syntax is Ruby's. A class's ranges are sorted and merged when the expression is compiled, so membership
 is a binary search.
@@ -185,16 +186,21 @@ general path behind it (`tests/nfcast-js/cases/fast_paths.js` runs the programs 
   `GLOBAL_CACHE`: the same for a global. The position is used only when the key there is still the name and the property a
   data property (writable, for a store): a deleted, moved or redefined property is simply not found there. A store to an
   array's hole or just past its end is made in place while no prototype has an indexed property (`PLAIN_PROTOS`).
+- `THREADED`: with GCC and Clang the hot instructions jump straight to the next one's code. `PLAIN_CALL`: a call of a
+  function with nothing to set up but its frame is made in the loop.
+- `EVAL_CACHE`: each place a direct `eval` is written keeps the code of the last sources it ran, compiled; a damage
+  formula evaluated again is only run.
 - `REGEX_CACHE`: one compiled program per pattern and flags, so a literal in a loop is compiled once; `FIRST_SET`: a
   search skips the positions where the pattern cannot start; `PRISTINE`: for a RegExp object nobody has changed,
   `match` and `replace` collect their matches in one native call.
 
 On 18 micro-benchmarks (calls, loops, properties, arrays, strings, JSON, regular expressions, typed arrays, `eval`) it is
-about 1.4 times slower than the quickjs-ng that rpg-maker-clone pins, as a geometric mean: level on method calls and
-float math, ahead on JSON, Map and Set, about 2 times behind on array callbacks, string methods, closures and generators,
-about 3 times on regular expressions and `eval`. (Measured before the fused pairs and the remembered positions.)
-Start-up (compiling the built-ins written in JavaScript) costs about 20 ms. Not there: inline caches keyed on an object's
-shape (objects have no shapes), and a collection inside a nested run.
+1.1 times slower than the quickjs-ng that rpg-maker-clone pins as a geometric mean, and 1.25 times leaving out the repeated
+`eval`, which the cache makes about eight times faster than QuickJS's: level on method calls and float math, ahead on JSON, Map
+and Set, 1.4 to 1.8 times behind on calls, loops, properties and closures, about 2 times on array callbacks, string methods
+and generators, 3 times on regular expressions. (Measured before
+the fused pairs and the remembered positions.) Start-up (compiling the built-ins written in JavaScript) costs about 15 ms.
+Not there: inline caches keyed on an object's shape (objects have no shapes), and a collection inside a nested run.
 
 `tests/nfcast-js/bench/run.sh` times three programs, each in one style of JavaScript, against Node.js and any other
 engine named (`NFCAST_JS_BENCH_ENGINES="quickjs-ng=/path/to/qjs"`); every engine must print the same lines. The styles
@@ -263,20 +269,17 @@ built. What makes it fit this engine and its consumer:
 
 Each of these is a `SyntaxError` naming it, or an absent global, not a silent difference:
 
-- In modules: import attributes are read and ignored (no JSON, text or bytes modules), and there is no `import defer`
-  or `import source` declaration. The calls parse: `import.defer(x)` loads as `import(x)` does, and `import.source(x)`
-  rejects (a JavaScript module has no source object).
-- Temporal, Intl, `Atomics.waitAsync`, `String.prototype.normalize`.
-- In regular expressions: the `v` flag, duplicate group names. Unicode property escapes (`\p{...}`)
-  are there only in a build with naraku's tables (below); `Bidi_Mirrored` and `Changes_When_NFKC_Casefolded` never.
+- In modules: import attributes are read and ignored (no JSON, text or bytes modules), and there is no `import source`
+  declaration; `import.source(x)` rejects (a JavaScript module has no source object).
+- Temporal, Intl, `Atomics.waitAsync`.
+- Without naraku's tables (below): Unicode property escapes (`\p{...}`), the properties of strings of the `v` flag and
+  `String.prototype.normalize`. `Bidi_Mirrored` and `Changes_When_NFKC_Casefolded` are never there.
 - Some early errors: the common ones are checked (redeclarations, strict-mode names and literals, parameter lists,
   class member rules, labels, misplaced `super` / `new.target` / `yield` / `await`), the rarer ones are not, so some
   code the specification rejects at parse time is accepted.
 
 And these differ from the specification on purpose or for now:
 
-- At the top of a script `let`, `const` and `class` declare properties of the global object like `var` (no dead zone, and
-  `const` is assignable there). Inside any block or function they are exact.
 - `Function.prototype.toString` gives the source text of a function, except one written inside a template literal's
   substitution, which reads as native code.
 - `using` in a `switch` case is rejected, and an `await using` block always awaits once when it is left.
@@ -284,10 +287,11 @@ And these differ from the specification on purpose or for now:
   stays local to the evaluated code (in global code it becomes a global, as specified).
 - An arrow function closes over the value `this` has when it is made: one made before `super()` returns does not see the
   object, and `super()` cannot be called from an arrow.
-- Array species (`Symbol.species`) is consulted by `map`, `filter` and `concat` only (not by `slice`, `splice`, `flat`); a
-  non-writable array `length` is approximated by freezing the array.
-- `toUpperCase` / `toLowerCase` and case-insensitive matching cover ASCII, Latin-1, Latin Extended-A, basic Greek and
-  Cyrillic and the fullwidth forms only; `localeCompare` compares code units.
+- Array species (`Symbol.species`) is not consulted by `flat` and `flatMap`. An array holds at most 2^26 elements (an index
+  or length past that is a RangeError; there are no sparse arrays) and a string 2^28 units.
+- An `arguments` object is not mapped to the parameters: in sloppy code a write to one does not show in the other.
+- Without naraku's tables `toUpperCase` / `toLowerCase` and case-insensitive matching cover ASCII, Latin-1, Latin
+  Extended-A, basic Greek and Cyrillic and the fullwidth forms only. `localeCompare` compares code units.
 - `JSON.stringify` with a replacer writes integer-like keys first, whatever order the replacer array gives.
 - `Math.random` is a fixed-seed xorshift: the host seeds `StateImpl::rng` when it wants another sequence.
 - `console.log` renders objects in its own compact form, not Node's.
@@ -325,8 +329,7 @@ and direct `eval` over the caller's scope (damage formulas read locals such as `
 1. rpg-maker-clone builds `mruby-mvjs` against nfcast-js behind a switch (`RPGMAKER_MVJS_ENGINE=nfcast`) and its gem
    tests pass there; a game's core scripts compared frame by frame with the QuickJS build have not been run yet.
 
-For test262 what remains is a long tail (the `v` flag, `Atomics.wait` with agents, the import
-declarations with a phase, other realms, typed-array corners); the 14% of the suite that is Temporal and Intl is out of
+For test262 what remains is a long tail (other realms, agents, ShadowRealm, immutable buffers, typed-array corners); the 14% of the suite that is Temporal and Intl is out of
 scope (QuickJS does not pass it either).
 
 ## Tests
@@ -342,14 +345,14 @@ scope (QuickJS does not pass it either).
   safe point;
 - runs `tests/nfcast-js/modules/main.mjs` as a module (a cycle, re-exports, a namespace, top-level `await`, `import()`),
   `tests/nfcast-js/newer/after_reference.js` (built-ins that Node.js 22 does not have: its output was checked by hand)
-  and, when naraku's tables are built in, `tests/nfcast-js/unicode/property_escapes.js`;
+  and, when naraku's tables are built in, `tests/nfcast-js/unicode/*.js`;
 - runs `deep.py`: operator chains of 100,000 terms, and nesting and recursion from C 5000 deep, on a 256 KiB C stack:
   each answers or is refused with an error, none ends the process;
 - runs `host.cpp`: natives and their errors, values both ways, the host calling JavaScript and a native calling back, native
   superclasses, host objects, pinned values, promise jobs, buffers shared with the host, the limits.
 
 `tests/nfcast-js/test262.py DRIVER TEST262_DIR` scores the driver on a test262 checkout (not vendored, so not part of
-`run.sh`): every file in sloppy and strict mode (a module once, as a module), a summary per directory and each file's verdict.
+`run.sh`; about 2.5 minutes on 4 cores, each test in a fork of one set-up State): every file in sloppy and strict mode (a module once, as a module), a summary per directory and each file's verdict.
 
 `NFCAST_JS_SANITIZE=1` builds with ASan and UBSan; `NFCAST_JS_FLAGS=-m32` checks 32-bit pointers, and
 `NFCAST_JS_FLAGS="-fno-exceptions -fno-rtti"` the embedded targets' flags (`.github/workflows/nfcast-js.yml` runs all four, and once more with naraku checked out).
