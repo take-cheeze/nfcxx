@@ -26,6 +26,11 @@
 #undef __shared__
 #undef __constant__
 #undef __managed__
+#undef __grid_constant__
+#define __grid_constant__
+// Empty: a header after this one may write __attribute__((__noinline__)), which the toolkit's definition would break.
+#undef __noinline__
+#define __noinline__
 #define __global__
 #define __device__
 #define __host__
@@ -60,6 +65,7 @@ inline int __float2int_rn(float f) { return (int)f; }
 inline float __frcp_rn(float x) { return 1.0f / x; }
 inline unsigned long __cvta_generic_to_shared(const void *p) { (void)p; return 0; }
 inline unsigned int __hgt2_mask(unsigned int a, unsigned int b) { (void)a; (void)b; return 0u; }
+inline long long clock64(void) { return 0; }
 // The trap and the warp votes, for the host copy (never run).
 inline void __trap(void) {}
 inline unsigned int __ballot_sync(unsigned int mask, int pred) { (void)mask; (void)pred; return 0u; }
@@ -185,6 +191,20 @@ inline std::vector<std::pair<const void *, cudaKernel_t>> &__nfcxx_registry() {
   return registry;
 }
 
+// The loaded libraries, and the symbol of each __constant__ or __device__ variable by its host address (the host copy of a
+// unit registers them, runtime_variable in tools/cuda-rewrite).
+inline std::vector<cudaLibrary_t> &__nfcxx_libraries() {
+  static std::vector<cudaLibrary_t> libraries;
+  return libraries;
+}
+inline std::unordered_map<const void *, const char *> &__nfcxx_variables() {
+  static std::unordered_map<const void *, const char *> variables;
+  return variables;
+}
+struct __nfcxx_var_init {
+  __nfcxx_var_init(const void *host, const char *symbol) { __nfcxx_variables()[host] = symbol; }
+};
+
 inline void __nfcxx_cuda_register_module(const unsigned char *image, const __nfcxx_kernel_entry *table,
                                          std::size_t count) {
   cudaLibrary_t lib;
@@ -192,6 +212,7 @@ inline void __nfcxx_cuda_register_module(const unsigned char *image, const __nfc
     std::fprintf(stderr, "nfcxx: cannot load the device image of this file\n");
     std::abort();
   }
+  __nfcxx_libraries().push_back(lib);
   for (std::size_t i = 0; i < count; i++) {
     cudaKernel_t kernel;
     if (cudaLibraryGetKernel(&kernel, lib, table[i].entry) != cudaSuccess) {
@@ -354,6 +375,88 @@ inline cudaError_t __nfcxx_cuda_func_get_attributes(cudaFuncAttributes *attr, F 
 #define cudaOccupancyMaxActiveBlocksPerMultiprocessor(...) __nfcxx_cuda_occupancy(__VA_ARGS__)
 #define cudaFuncGetAttributes(...) __nfcxx_cuda_func_get_attributes(__VA_ARGS__)
 
+// The device copies of a variable: one per image that uses it (a unit's kernels can be split over several images, each with
+// its own copy of a __constant__ variable). A variable that no device code names has none, and its host copy stands in.
+inline cudaError_t __nfcxx_find_variable(const void *host, std::vector<std::pair<void *, std::size_t>> &out) {
+  auto it = __nfcxx_variables().find(host);
+  if (it == __nfcxx_variables().end()) return cudaErrorInvalidSymbol;
+  for (cudaLibrary_t lib : __nfcxx_libraries()) {
+    void *address = nullptr;
+    std::size_t size = 0;
+    const cudaError_t err = cudaLibraryGetGlobal(&address, &size, lib, it->second);
+    if (err == cudaSuccess) out.push_back({address, size});
+    else if (err != cudaErrorSymbolNotFound) return err;
+  }
+  return cudaSuccess;
+}
+
+template <typename T>
+inline cudaError_t __nfcxx_memcpy_to_symbol(const T &symbol, const void *src, std::size_t count, std::size_t offset = 0,
+                                            cudaMemcpyKind kind = cudaMemcpyHostToDevice) {
+  std::vector<std::pair<void *, std::size_t>> copies;
+  cudaError_t err = __nfcxx_find_variable(&symbol, copies);
+  if (err == cudaSuccess && (offset > sizeof(T) || count > sizeof(T) - offset)) err = cudaErrorInvalidValue;
+  for (const auto &c : copies)
+    if (err == cudaSuccess) err = cudaMemcpy(static_cast<char *>(c.first) + offset, src, count, kind);
+  return err;
+}
+
+template <typename T>
+inline cudaError_t __nfcxx_get_symbol_address(void **address, const T &symbol) {
+  std::vector<std::pair<void *, std::size_t>> copies;
+  const cudaError_t err = __nfcxx_find_variable(&symbol, copies);
+  if (err != cudaSuccess) return err;
+  if (copies.size() != 1) return cudaErrorInvalidSymbol;  // none, or a __constant__ variable of several images
+  *address = copies[0].first;
+  return cudaSuccess;
+}
+
+template <typename T>
+inline cudaError_t __nfcxx_memcpy_from_symbol(void *dst, const T &symbol, std::size_t count, std::size_t offset = 0,
+                                              cudaMemcpyKind kind = cudaMemcpyDeviceToHost) {
+  std::vector<std::pair<void *, std::size_t>> copies;
+  const cudaError_t err = __nfcxx_find_variable(&symbol, copies);
+  if (err != cudaSuccess) return err;
+  if (copies.empty()) return cudaErrorInvalidSymbol;
+  if (offset > sizeof(T) || count > sizeof(T) - offset) return cudaErrorInvalidValue;
+  return cudaMemcpy(dst, static_cast<const char *>(copies[0].first) + offset, count, kind);
+}
+#define cudaMemcpyToSymbol(...) __nfcxx_memcpy_to_symbol(__VA_ARGS__)
+#define cudaMemcpyFromSymbol(...) __nfcxx_memcpy_from_symbol(__VA_ARGS__)
+#define cudaGetSymbolAddress(...) __nfcxx_get_symbol_address(__VA_ARGS__)
+
+// Kernel nodes of a graph name their kernel by its host address: the node gets the loaded kernel. An unknown one is an
+// error, as in a launch.
+inline cudaError_t __nfcxx_graph_params(const cudaKernelNodeParams *in, cudaKernelNodeParams *out) {
+  if (in == nullptr) return cudaErrorInvalidValue;
+  *out = *in;
+  cudaKernel_t kernel = __nfcxx_find_kernel(in->func);
+  if (kernel == nullptr) return __nfcxx_missing_kernel(in->func);
+  out->func = reinterpret_cast<void *>(kernel);
+  return cudaSuccess;
+}
+inline cudaError_t __nfcxx_graph_add_kernel_node(cudaGraphNode_t *node, cudaGraph_t graph,
+                                                 const cudaGraphNode_t *dependencies, std::size_t count,
+                                                 const cudaKernelNodeParams *params) {
+  cudaKernelNodeParams p;
+  const cudaError_t err = __nfcxx_graph_params(params, &p);
+  return err != cudaSuccess ? err : (cudaGraphAddKernelNode)(node, graph, dependencies, count, &p);
+}
+inline cudaError_t __nfcxx_graph_node_set_params(cudaGraphNode_t node, const cudaKernelNodeParams *params) {
+  cudaKernelNodeParams p;
+  const cudaError_t err = __nfcxx_graph_params(params, &p);
+  return err != cudaSuccess ? err : (cudaGraphKernelNodeSetParams)(node, &p);
+}
+inline cudaError_t __nfcxx_graph_exec_node_set_params(cudaGraphExec_t exec, cudaGraphNode_t node,
+                                                      const cudaKernelNodeParams *params) {
+  cudaKernelNodeParams p;
+  const cudaError_t err = __nfcxx_graph_params(params, &p);
+  return err != cudaSuccess ? err : (cudaGraphExecKernelNodeSetParams)(exec, node, &p);
+}
+#define cudaGraphAddKernelNode(...) __nfcxx_graph_add_kernel_node(__VA_ARGS__)
+#define cudaGraphKernelNodeSetParams(...) __nfcxx_graph_node_set_params(__VA_ARGS__)
+#define cudaGraphExecKernelNodeSetParams(...) __nfcxx_graph_exec_node_set_params(__VA_ARGS__)
+
 // A cooperative launch: the driver checks that every block is resident (cudaErrorCooperativeLaunchTooLarge otherwise),
 // which the grid barrier of grid_group::sync (scripts/cuda-rewrite.rb's GRID_DEF in the device unit) relies on.
 template <typename F>
@@ -383,9 +486,15 @@ inline cudaError_t __nfcxx_cuda_launch_cooperative(F func, dim3 grid, dim3 block
 #define _COOPERATIVE_GROUPS_H_
 #define _COOPERATIVE_GROUPS_REDUCE_H
 namespace cooperative_groups {
-typedef unsigned int thread_block;
-inline thread_block this_thread_block(void) { return 0u; }
-inline void sync(thread_block) {}
+struct thread_block {
+  void sync(void) const {}
+  unsigned thread_rank(void) const { return 0u; }
+  unsigned size(void) const { return 1u; }
+  uint3 group_index(void) const { return uint3{0u, 0u, 0u}; }
+  uint3 thread_index(void) const { return uint3{0u, 0u, 0u}; }
+};
+inline thread_block this_thread_block(void) { return thread_block(); }
+inline void sync(const thread_block &) {}
 template <unsigned N> struct thread_block_tile {
   unsigned size(void) const { return N; }
   unsigned thread_rank(void) const { return 0u; }
@@ -398,7 +507,8 @@ template <unsigned N> struct thread_block_tile {
 template <unsigned N> thread_block_tile<N> tiled_partition(const thread_block &) { return thread_block_tile<N>(); }
 struct grid_group {
   void sync(void) const {}
-  unsigned thread_rank(void) const { return 0u; }
+  unsigned long long thread_rank(void) const { return 0u; }
+  unsigned long long size(void) const { return 1u; }
 };
 inline grid_group this_grid(void) { return grid_group(); }
 template <typename T> struct plus { T operator()(T a, T b) const { return a + b; } };
