@@ -1805,7 +1805,7 @@ static RegexObj* pristine(StateImpl& I, Value v) {
   if (v.t != T_OBJ || as_obj(v)->cls != C_REGEXP || as_obj(v)->is_proxy) return nullptr;
   RegexObj* r = static_cast<RegexObj*>(as_obj(v));
   if (r->proto != I.regexp_proto || r->props.size() != 1 || !(r->props[0].flags & P_WRITABLE) || I.rx_orig.empty()) return nullptr;
-  std::vector<Prop>& have = I.regexp_proto->props;
+  PropList& have = I.regexp_proto->props;
   for (auto& w : I.rx_orig) {
     if (w.at >= have.size() || have[w.at].key != w.key) return nullptr;
     const Prop& p = have[w.at];

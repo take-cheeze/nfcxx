@@ -575,15 +575,15 @@ if [ -f "$work/wide_blob.ir" ] && ! grep -q '&"mrbbc_symtab_init_blob" .*(const 
 fi
 
 # --recv-guards-in: RECV_GUARD's class tests only in the listed methods and their blocks (a trailing /bK is ignored);
-# the class words are one table (mrbbc_clsw)
+# the class words are one table (mrbbc_clsw), which the two CLASS instructions store and each guard reads
 printf 'class H\n  def name = "h"\nend\nclass U\n  def self.s(l) = l.each { |x| x.name }\n  def a(l) = l.each { |x| x.name }\n  def b(l) = l.each { |x| x.name }\nend\nl = [H.new, 1]\nU.new.a(l); U.new.b(l); U.s(l)\n' > "$work/guards_in.rb"
 printf '# hot\nU#a/b0\nU.s\n' > "$work/guards_in.txt"
-guards() { "$work/lower" --value="$VALUE" --pointer="$POINTER" "$@" "$work/guards_in.rite" 2> /dev/null | grep -c '&"mrbbc_obj_cls_word"'; }
+guards() { "$work/lower" --value="$VALUE" --pointer="$POINTER" "$@" "$work/guards_in.rite" 2> /dev/null | grep -c '(offset @"mrbbc_clsw"'; }
 if "$MRBC" -o "$work/guards_in.rite" "$work/guards_in.rb" > /dev/null 2>&1; then
   all=$(guards) some=$(guards "--recv-guards-in=$work/guards_in.txt") none=$(guards --no-recv-guards)
-  if [ "$all $some $none" != "3 2 0" ] ||
+  if [ "$all $some $none" != "5 4 2" ] ||
     "$work/lower" --value="$VALUE" --pointer="$POINTER" "$work/guards_in.rite" 2> /dev/null | grep -q '"mrbbc_clsw[0-9]'; then
-    echo "FAIL recv guards in: guarded sites [$all $some $none], expected 3 2 0 from one table of class words"
+    echo "FAIL recv guards in: guarded sites [$all $some $none], expected 5 4 2 uses of one table of class words"
     fail=1
   fi
 else
@@ -921,6 +921,40 @@ for form in "rngix:2" "rngix_other:2" "rngix_def:0" "rngix_alias:0" "rngix --mod
   # shellcheck disable=SC2086
   if ! aryinc_ir ${form%%:*} > "$work/rngix.ir" || [ "$(grep -c '&"mrbbc_slice_at" ' "$work/rngix.ir")" != "${form#*:}" ]; then
     echo "FAIL range index: ${form%%:*} tries $(grep -c '&"mrbbc_slice_at" ' "$work/rngix.ir"), expected ${form#*:}"
+    fail=1
+  fi
+done
+
+# PIECE: a literal or an Integer#chr that is only appended or added is tried without its String. A def or alias of the operator
+# (or of chr) in a core class and --module keep the String; the literal of an interpolation calls no method, so nothing does.
+printf 'def l(o) = o << "lit"\ndef c(o, i) = o << i.chr\ndef a(o) = o + "lit"\ndef s(x) = "a#{x}lit"\nl("".dup) + c("".dup, 65) + a("q") + s(1)\n' > "$work/piece.rb"
+{ printf 'class Bag\n  def <<(o) = o\n  def +(o) = o\n  def chr = 1\nend\n'; cat "$work/piece.rb"; } > "$work/piece_other.rb"
+{ printf 'class String\n  def <<(o) = o\nend\n'; cat "$work/piece.rb"; } > "$work/piece_app.rb"
+{ printf 'class Integer\n  alias chr to_s\nend\n'; cat "$work/piece.rb"; } > "$work/piece_chr.rb"
+{ printf 'class String\n  define_method(:+) { |o| o }\nend\n'; cat "$work/piece.rb"; } > "$work/piece_add.rb"
+for form in "piece:1 1 1 1" "piece_other:1 1 1 1" "piece_app:0 0 1 1" "piece_chr:1 0 1 1" "piece_add:1 1 0 1" "piece --module=100,100:0 0 0 1"; do
+  # shellcheck disable=SC2086
+  aryinc_ir ${form%%:*} > "$work/piece.ir" || fail=1
+  got=
+  for f in append_lit append_chr add_lit strcat_lit; do got="$got $(grep -c "&\"mrbbc_$f\" " "$work/piece.ir")"; done
+  if [ "$got" != " ${form#*:}" ]; then
+    echo "FAIL piece: ${form%%:*} has$got, expected ${form#*:}"
+    fail=1
+  fi
+done
+
+# OWN_SUM: the sums of a literal append to it. Not the first sum of another value, not across a jump, and not when a core class
+# may have a + of the program's, nor with --module.
+printf 'def par(x) = "(" + x + ")"\ndef three(x) = "#{x}:" + x + "," + x\ndef first(x, y) = x + y + x\ndef jump(x) = "[" + (x ? x : "n") + "]"\npar("a") + three("b") + first("c", "d") + jump("e")\n' > "$work/own_sum.rb"
+{ printf 'class Bag\n  def +(o) = o\nend\n'; cat "$work/own_sum.rb"; } > "$work/own_sum_other.rb"
+{ printf 'class String\n  alias plus +\n  def +(o) = plus(o)\nend\n'; cat "$work/own_sum.rb"; } > "$work/own_sum_own.rb"
+for form in "own_sum:3 2 1" "own_sum_other:3 2 1" "own_sum_own:0 0 0" "own_sum --module=100,100:0 0 0"; do
+  # shellcheck disable=SC2086
+  aryinc_ir ${form%%:*} > "$work/own_sum.ir" || fail=1
+  got=
+  for f in append_own append_lit add_lit; do got="$got $(grep -c "&\"mrbbc_$f\" " "$work/own_sum.ir")"; done
+  if [ "$got" != " ${form#*:}" ]; then
+    echo "FAIL own_sum: ${form%%:*} has$got, expected ${form#*:}"
     fail=1
   fi
 done

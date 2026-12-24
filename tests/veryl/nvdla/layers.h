@@ -22,26 +22,39 @@ static const Named named[] = {
     {"1x1, 64 to 64", {28, 28, 64, 64, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 9, true}},    // by both
     {"5x3, 13 to 11, stride 2 1", {40, 33, 13, 11, 5, 3, 2, 1, 2, 1, 0, 2, -5, 1, 3, 9, false}},
     {"1x1, 512 to 10", {1, 1, 512, 10, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 4, 12, false}},  // fully connected
+    {"3x3, image of 1 to 16, stride 2", {28, 28, 1, 16, 3, 3, 2, 2, 1, 1, 1, 1, -128, 0, 2, 9, true, true}},
+    {"3x3, image of 3 to 16", {32, 32, 3, 16, 3, 3, 1, 1, 1, 1, 1, 1, -128, 0, 2, 10, true, true}}, // split by lines
+    {"3x3 depthwise, 64 channels", {16, 16, 64, 64, 3, 3, 1, 1, 1, 1, 1, 1, 0, 0, 0, 9, true, false, true}},
+    {"2x2 maximum, 32 channels", {28, 28, 32, 32, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 5, false, false, true, true}},
+    {"sum, 32 channels", {28, 28, 32, 32, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 10, true, false, true, false, true}},
+    {"5x5, image of 1 to 32", {27, 30, 1, 32, 5, 5, 1, 1, 2, 2, 2, 2, 7, 0, 2, 9, false, true}},    // its lines at any address
 };
 static const int NAMED = sizeof named / sizeof *named;
 
+// Layer i, whose data fill() makes next: neither depends on the layers before.
 static Layer layer(int i) {
+    random_state = 1 + i * 0x9e3779b9u;
     if (i < NAMED) return named[i].l;
     for (;;) {
-        Layer l{pick(1, 40), pick(1, 40), pick(1, 40), pick(1, 40), pick(1, 5), pick(1, 5), pick(1, 3), pick(1, 3)};
+        const bool image = pick(0, 1), depthwise = !image && pick(0, 1);
+        Layer l{pick(1, 40), pick(1, 40), pick(1, image ? 4 : 40), pick(1, 40), pick(1, 5), pick(1, 5), pick(1, 3), pick(1, 3)};
         l.left = pick(0, l.kw - 1), l.right = pick(0, l.kw - 1), l.top = pick(0, l.kh - 1), l.bottom = pick(0, l.kh - 1);
-        l.pad = pick(-128, 127), l.clip = pick(0, 3), l.bias_shift = pick(0, 5), l.shift = pick(5, 12), l.relu = pick(0, 1);
+        l.pad = pick(-128, 127), l.clip = pick(0, 3), l.bias_shift = pick(0, 5), l.shift = pick(5, 12), l.relu = pick(0, 1), l.image = image;
+        if (depthwise) l.depthwise = true, l.k = l.c, l.max = pick(0, 1);
+        if (depthwise && pick(0, 2) == 0) l.sum = true, l.max = false, l.kw = l.kh = l.sx = l.sy = 1, l.left = l.right = l.top = l.bottom = 0;
         if (l.left + l.w + l.right >= l.kw && l.top + l.h + l.bottom >= l.kh && l.macs() < 1000000 && plan(l).kernels) return l;
     }
 }
 
+static int inputs(const Layer &l) { return l.in_bytes() * (l.sum ? 2 : 1); } // the second tensor of a sum is behind the first
 static void fill(const Layer &l, int8_t *feature, int8_t *weight, int16_t *operand) {
-    for (int i = 0; i < l.in_bytes(); i++) feature[i] = random_bits() >> 8;
+    for (int i = 0; i < inputs(l); i++) feature[i] = random_bits() >> 8;
+    int column, channel;
     for (int group = 0; group < l.kernels(); group += 8)
         for (int a = 0; a < l.atoms(); a++)
-            for (int rs = 0; rs < l.kh * l.kw; rs++)
+            for (int rs = 0; rs < l.rows() * l.columns(); rs++)
                 for (int k = group; k < group + 8 && k < l.kernels(); k++)
-                    for (int c = a * 8; c < a * 8 + 8; c++) *weight++ = k < l.k && c < l.c ? random_bits() >> 8 : 0;
+                    for (int b = 0; b < 8; b++) *weight++ = k < l.k && l.weight_at(k, a, rs, b, column, channel) ? random_bits() >> 8 : 0;
     for (int k = 0; k < l.kernels(); k++) operand[2 * k] = pick(-300, 300), operand[2 * k + 1] = pick(1, 20);
 }
 
@@ -51,16 +64,37 @@ static int64_t divide(int64_t v, int n) { // by 2**n to nearest, halves away fro
 }
 
 // One layer the usual way, on the same layouts.
-static void plain(const Layer &l, const int8_t *feature, const int8_t *weight, const int16_t *operand, int8_t *out) {
+static void plain(const Layer &l, const int8_t *feature, const int8_t *weight, const int16_t *operand, int8_t *out,
+                  const int8_t *other = nullptr) {
     const int ow = l.ow(), oh = l.oh();
     for (int k = 0; k < l.k; k++) {
         const int group = k & ~7, in_group = l.kernels() - group < 8 ? l.kernels() - group : 8;
         const int8_t *w0 = weight + group * l.kernel_bytes() + (k - group) * 8;
+        // An image's weight of row r, column s and channel c: the row's last is at the end of its atom.
+        auto image_sum = [&](int r, int s, const int8_t *pixel) {
+            const int back = l.kw - 1 - s, a = back / l.pixels(), end = 8 - back % l.pixels() * l.c;
+            const int8_t *w = w0 + (a * l.kh + r) * in_group * 8 + end - l.c;
+            int32_t sum = 0;
+            for (int c = 0; c < l.c; c++) sum += (pixel ? pixel[c] : l.pad) * w[c];
+            return sum;
+        };
         for (int oy = 0; oy < oh; oy++)
             for (int ox = 0; ox < ow; ox++) {
-                int32_t sum = 0;
-                const int8_t *w = w0;
-                for (int c = 0; c < l.c; c += 8) {
+                int32_t sum = l.max ? INT32_MIN : 0;
+                const int8_t *w = w0 + k % 8;
+                for (int r = 0; l.depthwise && r < l.rows(); r++)
+                    for (int s = 0; s < l.kw; s++, w += in_group * 8) {
+                        const int y = oy * l.sy - l.top + (l.sum ? 0 : r), x = ox * l.sx - l.left + s;
+                        const int in = y < 0 || y >= l.h || x < 0 || x >= l.w ? l.pad : (l.sum && r ? other : feature)[((k / 8 * l.h + y) * l.w + x) * 8 + k % 8];
+                        sum = !l.max ? sum + in * *w : in * *w > sum ? in * *w : sum;
+                    }
+                w = w0;
+                for (int r = 0; l.image && r < l.kh; r++)
+                    for (int s = 0; s < l.kw; s++) {
+                        const int y = oy * l.sy - l.top + r, x = ox * l.sx - l.left + s;
+                        sum += image_sum(r, s, y < 0 || y >= l.h || x < 0 || x >= l.w ? nullptr : feature + (y * l.w + x) * l.c);
+                    }
+                for (int c = 0; !l.image && !l.depthwise && c < l.c; c += 8) {
                     const int some = l.c - c < 8 ? l.c - c : 8;
                     for (int r = 0; r < l.kh; r++)
                         for (int s = 0; s < l.kw; s++, w += in_group * 8) {
@@ -81,17 +115,17 @@ static void plain(const Layer &l, const int8_t *feature, const int8_t *weight, c
     }
 }
 
-#ifdef EXPECTED
+#if defined EXPECTED && !defined NET
 #include <cstdio>
 #include <vector>
 int main() {
     for (int i = 0; i < LAYERS; i++) {
         const Layer l = layer(i);
         if (!plan(l).kernels) return std::fprintf(stderr, "layer %d does not fit\n", i), 1;
-        std::vector<int8_t> feature(l.in_bytes()), weight(l.kernels() * l.kernel_bytes()), out(l.out_bytes());
+        std::vector<int8_t> feature(inputs(l)), weight(l.kernels() * l.kernel_bytes()), out(l.out_bytes());
         std::vector<int16_t> operand(l.kernels() * 2);
         fill(l, feature.data(), weight.data(), operand.data());
-        plain(l, feature.data(), weight.data(), operand.data(), out.data());
+        plain(l, feature.data(), weight.data(), operand.data(), out.data(), feature.data() + l.in_bytes());
         std::fwrite(out.data(), 1, out.size(), stdout);
     }
 }
