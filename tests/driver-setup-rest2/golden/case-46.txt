@@ -35,6 +35,8 @@ eccp:
   -fkeep-static-functions
   --c_to_obj_option
   -fgnu89-inline
+  --c_to_obj_option
+  -fno-omit-frame-pointer
   -c
   b.cpp
   -o
