@@ -1,0 +1,117 @@
+== 0
+take 0
+drop 0
+end
+drop 1
+drop 50
+drop 51
+50
+take 100
+drop 100
+drop 101
+1
+take 301
+drop 301
+cond
+drop 300
+le 400
+drop 400
+drop 401
+== 1
+take 12
+drop 12
+end
+drop 10
+drop 11
+drop 60
+drop 61
+drop 62
+3
+drop 110
+drop 111
+drop 112
+3
+cond
+drop 310
+drop 311
+drop 312
+no
+drop 410
+drop 411
+drop 412
+== 2
+y
+end
+3
+3
+cond
+no
+== 3
+take 30
+drop 30
+end
+drop 31
+drop 81
+drop 80
+81
+drop 130
+drop 131
+3
+cond
+drop 330
+drop 331
+no
+drop 430
+drop 431
+== 4
+y
+end
+3
+3
+cond
+no
+drop 901
+drop 900
+900
+e 902
+drop 902
+v 201
+drop 201
+drop 200
+v 210
+drop 210
+drop 211
+drop 212
+skip
+v 231
+drop 231
+drop 230
+skip
+v 251
+drop 251
+drop 250
+drop 260
+drop 261
+drop 262
+w 1
+drop 2
+drop 1
+w 3
+drop 4
+drop 3
+w 5
+drop 6
+drop 5
+take 50
+drop 50
+re
+drop 51
+re2
+drop 60
+drop 61
+drop 62
+drop 911
+910
+drop 910
+drop 912
+drop 913

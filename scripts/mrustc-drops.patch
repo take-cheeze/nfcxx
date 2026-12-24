@@ -1,0 +1,167 @@
+diff --git a/src/mir/from_hir.hpp b/src/mir/from_hir.hpp
+index a841b6ef..44bd5e70 100644
+--- a/src/mir/from_hir.hpp
++++ b/src/mir/from_hir.hpp
+@@ -50,2 +50,3 @@ enum class InvalidType {
+     Descoped,
++    OtherVariant,   // A variant that the enum does not hold on this path
+ };
+@@ -453,2 +454,3 @@ private:
+ 
++    bool state_needs_drop(const Span& sp, const VarState& vs, const ::MIR::LValue& lv) const;
+     void drop_value_from_state(const Span& sp, const VarState& vs, ::MIR::LValue lv);
+diff --git a/src/mir/mir_builder.cpp b/src/mir/mir_builder.cpp
+index 639a9b60..825e9ab3 100644
+--- a/src/mir/mir_builder.cpp
++++ b/src/mir/mir_builder.cpp
+@@ -400,2 +400,15 @@ void MirBuilder::push_stmt_assign(const Span& sp, ::MIR::LValue dst, ::MIR::RVal
+ 
++    // `r = &mut *r`, `r = &mut (*r).next`: the new value is borrowed through the old one, so the old one has to be
++    // valid until then. It is a reference, with nothing to drop: count it as moved into the new value.
++    if( update_dest_state && val.is_Borrow() )
++    {
++        const auto& src = val.as_Borrow().val;
++        if( src.m_root == dst.m_root && src.m_wrappers.size() > dst.m_wrappers.size()
++         && std::equal(dst.m_wrappers.begin(), dst.m_wrappers.end(), src.m_wrappers.begin())
++         && src.m_wrappers[dst.m_wrappers.size()].is_Deref() )
++        {
++            this->moved_lvalue(sp, dst);
++        }
++    }
++
+     // Drop target if populated
+@@ -1116,2 +1129,14 @@ namespace
+         TRACE_FUNCTION_FR(lv << " : " << old_state << " <= " << new_state, lv << " : " << old_state);
++        // On the path that NEW_STATE is from, the enum holds another variant: this one's state there says nothing.
++        if( new_state.is_Invalid() && new_state.as_Invalid() == InvalidType::OtherVariant ) {
++            return ;
++        }
++        if( old_state.is_Invalid() && old_state.as_Invalid() == InvalidType::OtherVariant ) {
++            if( new_state.is_Invalid() || new_state.is_Valid() ) {
++                old_state = new_state.clone();
++                return ;
++            }
++            // Otherwise it has drop flags, which are made (unset on the other path) as for any invalid value.
++        }
++
+         switch(old_state.tag())
+@@ -2242,2 +2267,3 @@ VarState* MirBuilder::get_val_state_mut_p(const Span& sp, const ::MIR::LValue& l
+                 size_t var_count = 0;
++                bool is_enum = false;
+                 with_val_type(sp, lv, [&](const auto& ty){
+@@ -2252,2 +2278,3 @@ VarState* MirBuilder::get_val_state_mut_p(const Span& sp, const ::MIR::LValue& l
+                         var_count = enm.num_variants();
++                        is_enum = true;
+                     }
+@@ -2267,3 +2294,3 @@ VarState* MirBuilder::get_val_state_mut_p(const Span& sp, const ::MIR::LValue& l
+                 {
+-                    inner.push_back( VarState::make_Invalid(InvalidType::Uninit) );
++                    inner.push_back( VarState::make_Invalid(is_enum ? InvalidType::OtherVariant : InvalidType::Uninit) );
+                 }
+@@ -2280,2 +2307,55 @@ VarState* MirBuilder::get_val_state_mut_p(const Span& sp, const ::MIR::LValue& l
+ }
++namespace {
++    /// Some part of the value is valid whatever the path: the value was set on all of them.
++    bool state_is_set(const VarState& vs)
++    {
++        TU_MATCH_HDRA( (vs), {)
++        TU_ARMA(Invalid, e)  return false;
++        TU_ARMA(Valid, e)    return true;
++        TU_ARMA(Optional, e) return false;
++        TU_ARMA(MovedOut, e) return e.outer_flag == ~0u;
++        TU_ARMA(Partial, e) {
++            for(const auto& s : e.inner_states)
++                if( state_is_set(s) )
++                    return true;
++            return false;
++            }
++        }
++        throw "";
++    }
++}
++/// `drop_value_from_state` would have something to do
++bool MirBuilder::state_needs_drop(const Span& sp, const VarState& vs, const ::MIR::LValue& lv) const
++{
++    TU_MATCH_HDRA( (vs), {)
++    TU_ARMA(Invalid, e)
++        return false;
++    TU_ARMA(MovedOut, e)
++        return true;
++    TU_ARMA(Partial, e) {
++        bool is_enum = false;
++        bool is_union = false;
++        with_val_type(sp, lv, [&](const auto& ty){
++            is_enum = ty.data().is_Path() && ty.data().as_Path().binding.is_Enum();
++            is_union = ty.data().is_Path() && ty.data().as_Path().binding.is_Union();
++            });
++        if( is_union )
++            return false;
++        for(size_t i = 0; i < e.inner_states.size(); i ++)
++        {
++            auto idx = static_cast<unsigned int>(i);
++            if( state_needs_drop(sp, e.inner_states[i], is_enum ? ::MIR::LValue::new_Downcast(lv.clone(), idx) : ::MIR::LValue::new_Field(lv.clone(), idx)) )
++                return true;
++        }
++        return false;
++        }
++    TU_ARMA(Valid, e) {}
++    TU_ARMA(Optional, e) {}
++    }
++    bool rv = false;
++    with_val_type(sp, lv, [&](const auto& ty){
++        rv = m_resolve.type_needs_drop_glue(sp, ty);
++        });
++    return rv;
++}
+ void MirBuilder::drop_value_from_state(const Span& sp, const VarState& vs, ::MIR::LValue lv)
+@@ -2313,7 +2393,31 @@ void MirBuilder::drop_value_from_state(const Span& sp, const VarState& vs, ::MIR
+         {
+-            DEBUG("TODO: Switch based on enum value");
+-            //for(size_t i = 0; i < vse.inner_states.size(); i ++)
+-            //{
+-            //    drop_value_from_state(sp, vse.inner_states[i], ::MIR::LValue::new_Downcast(lv.clone(), static_cast<unsigned int>(i)));
+-            //}
++            // Drop what is left of the variant that the enum holds. Reading the variant needs a value there: if every
++            // part may be moved or unset, the enum itself may never have been set, and what may be left is leaked.
++            ::std::vector<bool> owes;
++            bool any = false;
++            for(size_t i = 0; i < vse.inner_states.size(); i ++)
++            {
++                owes.push_back( this->state_needs_drop(sp, vse.inner_states[i], ::MIR::LValue::new_Downcast(lv.clone(), static_cast<unsigned int>(i))) );
++                any |= owes.back();
++            }
++            if( any && state_is_set(vs) )
++            {
++                auto bb_next = this->new_bb_unlinked();
++                ::std::vector< ::MIR::BasicBlockId> targets;
++                for(size_t i = 0; i < owes.size(); i ++)
++                {
++                    targets.push_back( owes[i] ? this->new_bb_unlinked() : bb_next );
++                }
++                auto arms = targets;
++                this->end_block( ::MIR::Terminator::make_Switch({ lv.clone(), mv$(arms) }) );
++                for(size_t i = 0; i < owes.size(); i ++)
++                {
++                    if( !owes[i] )
++                        continue;
++                    this->set_cur_block( targets[i] );
++                    drop_value_from_state(sp, vse.inner_states[i], ::MIR::LValue::new_Downcast(lv.clone(), static_cast<unsigned int>(i)));
++                    this->end_block( ::MIR::Terminator::make_Goto(bb_next) );
++                }
++                this->set_cur_block( bb_next );
++            }
+         }
+@@ -2496,2 +2600,3 @@ bool VarState::operator==(const VarState& x) const
+         case InvalidType::Descoped: os << "Descoped";   break;
++        case InvalidType::OtherVariant: os << "OtherVariant";   break;
+         }
+diff --git a/src/mir/optimise.cpp b/src/mir/optimise.cpp
+index fd764601..ce33c34b 100644
+--- a/src/mir/optimise.cpp
++++ b/src/mir/optimise.cpp
+@@ -4612,3 +4612,4 @@ bool MIR_Optimise_SplitAggregates(::MIR::TypeResolve& state, ::MIR::Function& fc
+                     // - For enums, this is an error (but here we don't know for sure). For unions it's valid behaviour
+-                    if( lv.m_wrappers.front().as_Downcast() != it->second.variant_idx )
++                    // - A use of the variant as a whole (a drop of it) names no field either.
++                    if( lv.m_wrappers.front().as_Downcast() != it->second.variant_idx || lv.m_wrappers.size() < 2 || !lv.m_wrappers[1].is_Field() )
+                     {

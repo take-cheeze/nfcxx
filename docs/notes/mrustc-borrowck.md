@@ -97,33 +97,27 @@ The pipeline is:
      registered (`drop-live`) after the ASSIGN or CALL that writes it whole, and a by-value
      parameter at entry. mrustc elaborates drops itself: a moved value has no DROP, and one moved on
      some paths is dropped under a drop flag (`DROP var0 IF df0`). `DROP` of a place holding
-     obligations becomes `drop-state` for each. Under a flag that is only ever assigned constants it
+     obligations becomes `drop-state` for each. Under a flag it
      is `(if %R (then (drop-state ID)))` with `%R` the flag's value: the checker follows such a flag
      (pathb-borrowck.md, "Drop flags"), so the value must be live wherever mrustc left the flag set
-     and gone wherever it cleared it. A flag copied from another (`SETFLAG df1 = !df0`) is not
-     followed, and its drop is `drop-state-if-live`, which consumes the paths where the value is
-     still live and trusts the flag. The checker then rejects a use after the drop, a drop after a move,
+     and gone wherever it cleared it. A flag copied from another (`SETFLAG df1 = !df0`) becomes a test of `df0` that
+     stores a constant to `df1` in each arm, which the checker follows too. The checker then rejects a use after the drop, a drop after a move,
      a drop with a live loan of the value, and a return or storage end that leaves one owed. Before lowering a field
      move to a byte copy, the translator reports E0509 if the enclosing obligation has a user
      destructor. Reading a Copy field remains valid.
    - An enum owes the drops of the values inside its variants: one obligation for each field with
      drop glue of each variant, `varN@K.I`, marked `(variant "varN" K)` (pathb-borrowck.md, "Enum
-     variants"). The obligations of different variants share bytes. Which variant an enum holds is
-     not followed, so the translator says what the MIR shows: `ASSIGN e = ENUM T K {...}` makes
-     variant K's obligations live and the others vacant, and any other write of the whole enum (a
-     move, a call's result, a by-value parameter) leaves each of them possibly live. A `DROP` of the
-     enum drops each where it is still owed. So does the end of the enum's storage (and a return, for
-     a by-value parameter), which is where Rust drops what is left: mrustc's drop elaboration does
-     not drop a match scrutinee that one arm moves out of, on any arm (`match o { Some(v) if c =>
-     take(v), _ => 0 }` leaks `v` when `c` is false), and that is a code generation defect, not a
-     borrow error. What this checks is the drop against loans: a reference into an enum's payload
-     that outlives the enum (E0597), or is live when the enum is moved into a call (E0505). A missing
-     or doubled drop of a payload is not reported. This covers the program's enums without an `impl
-     Drop`, and `Option` and `Result`. An enum with an `impl Drop`, or of another crate, gets no
-     obligation: its DROP stays a call of its drop glue, which has no summary, so it is refused. A
-     struct with an enum field has no layout and gets none either.
+     variants"). The obligations of different variants share bytes. `ASSIGN e = ENUM T K {...}` makes
+     variant K's obligations live and says that the others are of another variant, and any other write of the whole enum (a
+     move, a call's result, a by-value parameter, a `&mut` borrow of it) leaves each of them possibly live. Each arm of a
+     `SWITCH` on a local enum says which variant it is (`variant-is`), so a payload dropped twice or not at all is an error, as for
+     a struct's field. A `DROP` of the enum drops the values of whichever variant it holds. What a match arm leaves of an enum it
+     moved a payload out of is dropped by code that `scripts/mrustc-drops.patch` adds (below), a `SWITCH` whose arms only drop parts
+     of the enum: its read of the tag is a `tag-of`, not a use of the value (`drop_switch?`). An enum with an `impl Drop` is one
+     deep obligation, and moving a payload out of it is E0509. An enum of another crate but `Option` and `Result` gets no obligation. The
+     drop glue of an enum is checked like a function of the program.
    - An enum has an opaque layout record: its size, and untyped bytes. A function that returns one
-     (through a result buffer) or takes one by value therefore gets a summary, where it had none.
+     (through a result buffer) or takes one by value therefore gets a summary, where it had none. A struct with an enum field has the same kind of record.
      Building a variant defines every byte of the enum in the checker's input (a `zero-fill` before
      the variant's stores), since a unit-like variant writes only its tag.
    - A `&T` parameter gets `(readonly %N)`, which keeps summary inference to read-only modes. The
@@ -135,6 +129,10 @@ The pipeline is:
      result and reports a body that returns a borrow of any other parameter (pathb-borrowck.md,
      "Declared result sources"). A generic signature has no `SIG`, and a result whose lifetime the
      signature does not bind gets no fact; such a function's summary is inferred from its body alone.
+   - The same `SIG` says what a call may leave borrowed beyond that (`sig_call_effects`), with the struct definitions of the HIR
+     dump to tell which fields have which lifetime. For `fn pick<'a>(w: &R<'a>, o: &'a i32) -> &'a i32`, the result keeps what `w.r`
+     refers to. For `fn put<'a>(w: &mut R<'a>, t: &'a i32)`, `w` may hold `t` from the call on, stored or not. These are
+     `keeps` sources and `may-hold` statements at the call (pathb-borrowck.md, "Members a callee may set").
    - `(borrow-layout ...)` records for the structs the functions use come from the dump's `type`
      records. Enums (overlapping variants) get none. Each `UnsafeCell<T>` with a record also gets
      `(interior-mutable (struct ...))` (below, "Interior mutability").
@@ -162,8 +160,12 @@ the text before parsing, so the rest of it reads a dump with them as one without
 
 Still erased: lifetimes inside the body (a local's type has none), the lifetimes of generic
 functions (checked as their instances), and the lifetime parameters of types (`W<'a>` in a
-signature is read for the names it mentions, but a reference stored in a returned struct is still an
-inferred `into` effect, not a declared one).
+signature is matched with the fields by the struct's definition in the HIR dump).
+
+A second patch, `scripts/mrustc-drops.patch`, changes the code mrustc generates. What is left of an enum after a `match` arm
+moved part of it was never dropped (a leak); it is now, by a switch on the variant at the end of the enum's scope. If
+the enum may never have been set at all, nothing is dropped, as before. The patch also accepts `r = &mut *r`, which mrustc's MIR
+validation rejected as a use of a moved value. `tests/mrustc/partial_enum_drop.rs` compares the drops with rustc's.
 
 ## Standard library calls
 
@@ -283,7 +285,7 @@ mrustc also rejects some programs itself, and the driver reports those as errors
 ## Results
 
 `tests/mrustc-borrow/cases` has one program per rule, each with rustc 1.99's verdict. The suite
-checks this pipeline's verdict, and compares rustc's when one is installed. All 212 cases agree with rustc.
+checks this pipeline's verdict, and compares rustc's when one is installed. All 242 cases agree with rustc.
 
 | Verdict | Cases |
 | --- | --- |
@@ -333,14 +335,5 @@ As of October 2026:
 
 ## Next steps
 
-- Enums: following which variant a place holds (a switch on the tag refines it), so that a missing
-  or doubled drop of a payload is an error as it is for a struct; enums with an `impl Drop`; and a
-  fix in mrustc for the missing drop of a partly moved match scrutinee.
-- A result whose lifetime is one *inside* an argument's type (`fn pick<'a>(w: &R<'a>, o: &'a i32) -> &'a i32 { o }`)
-  keeps borrowed only what the body returns, not what `w` holds, where rustc keeps both.
-- mrustc's MIR validation rejects `r = &mut *r` in a loop as a use of a moved value; rustc accepts it.
-- Drop flags copied from other flags are still trusted (`drop-state-if-live`).
-- Declared `into` effects: a reference stored in a returned struct (`W<'a>`) or pushed into an
-  argument (`&mut Vec<&'a T>`), from the signature's lifetimes, as `result-sources` does for results.
 - More standard library entries: subslices, `vec![]`, mutable iterators, containers of `&mut T` and of
   structs, and `impl Display` (`Formatter::write_fmt` and the `Try` impls of `?`).
