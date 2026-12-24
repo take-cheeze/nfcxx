@@ -730,6 +730,19 @@ struct Alloc_ {
       }
       if (any) continue;
       // a cycle: the first one's source aside
+      if (f.nofp && mem && !isfp(m[0].cls)) {   // (R11 may be taken, XMM15 is not to be used)
+        Loc d = m[0].d, s = m[0].s;
+        MIns i;
+        i.op = MXchg;
+        i.sz = 8;
+        i.d = code(d);
+        i.a = code(s);
+        out->push_back(i);
+        m.erase(m.begin());
+        for (Move &y : m) y.s = y.s == d ? s : y.s == s ? d : y.s;
+        m.erase(std::remove_if(m.begin(), m.end(), [](const Move &z) { return z.d == z.s; }), m.end());
+        continue;
+      }
       Move &x = m[0];
       int t = !mem && x.s.n < 16 ? (int)R11 : (int)XMM15;
       Loc s = x.s;
@@ -741,6 +754,7 @@ struct Alloc_ {
     }
     held = NoReg;
   }
+  static int32_t code(const Loc &l) { return l.k == Loc::R ? l.n + 1 : -(l.n + 1); }
   int held = NoReg;   // what holds the value that was put aside: what is left then is cycles of registers and slots
   void one(const Move &x) {
     if (x.d.k == Loc::R) {

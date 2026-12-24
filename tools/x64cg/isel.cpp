@@ -42,8 +42,7 @@ struct Sel {
     return (int32_t)mf.cls.size() - 1;
   }
   int32_t newobj(uint32_t size, uint32_t align) {
-    if (align > 16) throw Refuse{"an object aligned on more than 16"};
-    mf.objs.push_back({size, align});
+    mf.objs.push_back({size, align > 16 ? 16 : align});   // (QBE's, as the frame is)
     return (int32_t)mf.objs.size() - 1;
   }
   // (an object of whole eightbytes takes them from registers whatever its size is)
@@ -138,7 +137,7 @@ struct Sel {
         a.disp = v;
         return true;
       }
-      if (scale != 1 || a.sym >= 0 || a.base || a.index || a.slot >= 0 || c.thread || c.ext || !near(a.disp + c.v)) return false;
+      if (scale != 1 || a.sym >= 0 || a.base || a.index || a.slot >= 0 || c.thread || (c.ext && !m.opt.abs) || !near(a.disp + c.v)) return false;
       a.sym = c.sym;
       a.disp += c.v;
       return true;
@@ -306,6 +305,37 @@ struct Sel {
     }
     out(i);
     return cc;
+  }
+
+  // Emits what tells whether R is 0; returns the condition for not.
+  uint8_t condition(Ref r, int32_t p) {
+    Ins *d = def(r);
+    if (d && d->op == Cmp && (f.tmp[r].blk == cb || f.tmp[r].nuse == 1)) return compare(*d, p);
+    MIns o = make(MTest, W);
+    o.a = o.b = use(r, W);
+    out(o);
+    return CcNE;
+  }
+  // The conditional moves that end at P and have one condition; returns the first one's place.
+  int32_t selects(const Blk &b, int32_t p) {
+    size_t from = cur->ins.size();
+    int32_t c = b.ins[p].aux;
+    for (;; p--) {
+      const Ins &i = b.ins[p];
+      if (need[i.to]) {
+        MIns o = make(MCmov, i.cls, i.to);
+        o.tied = o.bmem = true;
+        o.a = use(i.b, i.cls);
+        o.b = use(i.a, i.cls);
+        push(o);
+      }
+      if (!p || b.ins[p - 1].op != Select || b.ins[p - 1].aux != c) break;
+    }
+    size_t to = cur->ins.size();
+    if (from == to) return p;
+    uint8_t cc = condition(c, p);
+    for (size_t k = from; k < to; k++) cur->ins[k].cc = cc;
+    return p;
   }
 
   // ---- instructions
@@ -504,6 +534,7 @@ struct Sel {
     out(o);
     return true;
   }
+  bool fits(uint8_t z) const { return z < 16 || !mf.nofp; }   // a copy in parts of so many bytes
   void blit(const Ins &i) {
     int32_t n = i.aux;
     if (n <= 0) return;
@@ -524,7 +555,7 @@ struct Sel {
     std::vector<Part> parts;
     int32_t o = 0;
     for (uint8_t z : {16, 8, 4, 2, 1})
-      while (n - o >= z) {
+      while (n - o >= z && fits(z)) {
         parts.push_back({o, z});
         o += z;
       }
@@ -640,8 +671,12 @@ struct Sel {
     std::vector<MIns> made, stores;   // (in the order of the reversed code)
     // the result
     if (rt) {
-      int32_t slot = i.to ? obj[i.to] : newobj(whole(rt->size), rt->align);
-      if (i.to && need[i.to]) {
+      // (aligned on more than the frame is: the object is within a larger one, and its address is the one that comes back)
+      bool wide = hidden && rt->align > 16;
+      int32_t slot = wide ? newobj(whole(rt->size) + rt->align, 16) : i.to ? obj[i.to] : newobj(whole(rt->size), rt->align);
+      if (wide) {
+        if (i.to && need[i.to]) o.d = i.to, o.fd = RAX;
+      } else if (i.to && need[i.to]) {
         MIns la = make(MLea, L, i.to);
         la.mem.on = true;
         la.mem.slot = slot;
@@ -670,6 +705,15 @@ struct Sel {
         MIns la = make(MLea, L, v);
         la.mem.on = true;
         la.mem.slot = slot;
+        if (wide) {
+          MIns n = make(MAlu, L, v);
+          n.alu = AluAnd;
+          n.tied = n.hasimm = true;
+          n.imm = -(int64_t)rt->align;
+          n.a = la.d = newv(L);
+          la.mem.disp = rt->align - 1;
+          made.push_back(n);
+        }
         made.push_back(la);
         ci.uses.emplace_back(v, RDI);
       }
@@ -722,7 +766,7 @@ struct Sel {
         }
         uint32_t off = 0;
         for (uint8_t z : {16, 8, 4, 2, 1})
-          while (t.size - off >= z) {
+          while (t.size - off >= z && fits(z)) {
             uint8_t k2 = z == 16 ? X : z == 8 ? L : W;
             int32_t v = newv(k2);
             MIns st = make(MStore, k2), ld = make(MLoad, k2, v);
@@ -939,7 +983,7 @@ struct Sel {
   }
 
   bool tailcall(const Blk &b) {
-    if (b.jt != Jret || f.ehtab || allocs || b.ins.empty() || f.rettype >= 0) return false;
+    if (b.jt != Jret || f.ehtab || allocs || mf.guard || b.ins.empty() || f.rettype >= 0) return false;
     size_t n = b.ins.size();
     while (n && b.ins[n - 1].op == Nop) n--;
     if (!n || b.ins[n - 1].op != Call) return false;
@@ -985,7 +1029,7 @@ struct Sel {
             mf.twice = mf.twice || returnstwice(i.a);
             if (int32_t t = f.calls[i.aux].rettype; t >= 0 && i.to) {
               allocs = true;
-              obj[i.to] = newobj(whole(m.types[t].size), m.types[t].align);
+              if (!m.types[t].inmem || m.types[t].align <= 16) obj[i.to] = newobj(whole(m.types[t].size), m.types[t].align);
             }
             break;
           case Alloc:
@@ -1011,6 +1055,13 @@ struct Sel {
       if (p.env) env = p.r;
       else ps.push_back(p);
     std::vector<Place> pl = places(ps, rt && rt->inmem, &nfp, &stack);
+    mf.nofp = m.opt.nofp;
+    mf.guard = m.opt.guard == 2 || (m.opt.guard && allocs);
+    if (m.opt.guard) {
+      for (const Param &p : f.params) mf.guard = mf.guard || (p.type >= 0 && !m.types[p.type].inmem);
+      for (const CallInfo &c : f.calls) mf.guard = mf.guard || c.rettype >= 0;
+    }
+    if (mf.guard || mf.nofp) f.leaf = false;   // (an exchange of slots uses the stack: they are relative to rbp)
     if (f.variadic && !f.leaf) {
       mf.vafp = nfp;
       mf.vaint = rt && rt->inmem;
@@ -1113,21 +1164,18 @@ struct Sel {
           hidden_blit(c);
         }
       } else if (b.jt == Jnz) {
-        Ins *d = def(b.jarg);
-        if (d && d->op == Cmp && (f.tmp[b.jarg].blk == cb || f.tmp[b.jarg].nuse == 1)) {
-          cur->cc = compare(*d, end);
-        } else {
-          MIns o = make(MTest, W);
-          o.a = o.b = use(b.jarg, W);
-          out(o);
-          cur->cc = CcNE;
-        }
+        uint8_t cc = condition(b.jarg, end);
+        cur->cc = cc;
       } else if (b.jt == Jtab) {
         cur->jreg = newv(L);
         extend(cur->jreg, b.jarg, L, 4, false);
       }
       for (int32_t p = end; p-- > 0;) {
         loc = b.ins[p].loc;
+        if (b.ins[p].op == Select) {
+          p = selects(b, p);
+          continue;
+        }
         instruction(b.ins[p], p, tail && last(b) == p);
       }
       if (b.pad >= 0) {
@@ -1211,7 +1259,7 @@ struct Sel {
     std::vector<std::pair<int32_t, uint8_t>> parts;
     int32_t o = 0;
     for (uint8_t z : {16, 8, 4, 2, 1})
-      while (c.aux - o >= z) parts.emplace_back(o, z), o += z;
+      while (c.aux - o >= z && fits(z)) parts.emplace_back(o, z), o += z;
     for (size_t k = parts.size(); k-- > 0;) {
       uint8_t q = parts[k].second == 16 ? X : parts[k].second == 8 ? L : W;
       int32_t v = newv(q);
@@ -1235,6 +1283,7 @@ struct Sel {
 MFn select(Module &m, Fn &f, Pool &pool) {
   Sel s(m, f, pool);
   s.run();
+  s.mf.locals = s.mf.objs.size();
   return std::move(s.mf);
 }
 

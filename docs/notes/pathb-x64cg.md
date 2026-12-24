@@ -5,17 +5,19 @@ builds it into `build/x64cg` with the host's C++ compiler, at the first compile 
 
 It reads QBE's IL and writes assembly text, as QBE does, so nothing around it changes: the emitter with its lowerings, the driver's
 work on the text, `tools/qbe-as`. That also makes the fallback simple. A function it does not compile is left in the IL that it
-gives to QBE (`--qbe=PATH`), together with the data, and its own text goes behind QBE's; the two parts call each other as the ABI
-says. QBE is not run when nothing is left for it. The text between it and the assembler costs a few milliseconds a part; feeding
+gives to QBE (`--qbe=PATH`), and its own text goes behind QBE's; the two parts call each other as the ABI
+says. QBE is not run when nothing is left for it, and the driver does not ask for its binary then. The data is written here, as the same text as QBE's. The text between it and the assembler costs a few milliseconds a part; feeding
 `qbe-as`'s encoder directly is possible later.
 
 `pathb-ssa-build` uses it for the target `amd64_sysv` when `NFCXX_ASM_CACHE` is empty. The variable is part of the compile cache's key.
 
 ## What goes to QBE
 
-- objects aligned on more than 16, or larger than 2 GB;
+- objects larger than 2 GB;
 - a few forms that only hand-written IL has, such as a phi in a landing pad or a remainder of floats;
-- everything, for another target than `amd64_sysv` and for an option of QBE's that it does not know (`-G`, `-n`, ...).
+- everything, for another target than `amd64_sysv` and for an option of QBE's that it does not know (`-m16`, `-d`).
+
+The loop vectorizer is QBE's (`-V`, `-F`, `-Y`): x64cg accepts the options and compiles the loops as they are.
 
 `NFCXX_X64CG=stats` prints them, with the reason, on the standard error output of the tool (which the driver shows only when it
 fails). `NFCXX_X64CG=strict` makes a failure that is not such a refusal an error; without it, QBE gets that function as well.
@@ -73,6 +75,18 @@ the block. Dominators, liveness and the slots then need no rules of their own: w
 - In a function that calls `setjmp` or another one that returns twice, no two values or objects share a slot: the second return
   reads what the code behind the first one has no more use for.
 
+## Memory
+
+The value numbering (`opt.cpp`) also knows what memory holds: a load of what was just stored or loaded takes the value. It follows
+blocks and joins, not loops. Two symbols may be names of one object (an alias). A volatile access is a call in the IL, so it is not concerned. Stores to an object that nothing reads go.
+
+## Options
+
+- `-G strong|all`: the guard word is below the saved registers. The objects are below it, the largest next to it, and the spilled
+  values at the bottom.
+- `-n`: values move between slots without `%xmm15`; a cycle of them is resolved with pushes and pops.
+- `-A`: the address of a symbol is an immediate.
+
 ## Checks
 
 `tests/pathb-x64cg/run.sh` runs QBE's own tests and `cases/` through it, and random functions (`fuzz.rb`; they throw and catch as well) through both code generators,
@@ -82,6 +96,8 @@ the operands decides it; the random functions have no NaN but the default one.
 
 Any suite can be run with it: `NFCXX_PATHB_CODEGEN=x64 NFCXX_X64CG=strict NFCXX_PATHB_FALLBACK=error` (without the last, a failed
 compile may silently be the C++ compiler's).
+`tests/pathb-qbe` and `tests/pathb-eh-tables` run `$QBE` themselves: there, `QBE` has to be a script that runs `x64cg --qbe=/bin/false "$@"`,
+which also shows that QBE has no part in it.
 
 The random functions found as many faults in QBE as in it. The fixes are in the fork (`test/shift-flags.ssa`, `ext-and-phi.ssa`,
 `swap-slots.ssa`, `isel7.ssa`).
@@ -94,10 +110,10 @@ The random functions found as many faults in QBE as in it. The fixes are in the 
 |---|---|---|---|
 | code generation (CPU) | 0.89 s | 0.51 s | |
 | functions compiled | all | all (1,690) | |
-| `.text` | 1,419,056 | 1,344,028 | 1,033,834 |
-| a benchmark of queries | 2.48 s | 2.21 s | 1.50 s |
+| `.text` | 1,419,056 | 1,338,420 | 1,033,834 |
+| a benchmark of queries | 2.39 s | 2.21 s | 1.50 s |
 
 19 C++ programs of `tests/pathb-qbe/cases` that throw a lot or use the standard library's containers (854 functions, all compiled):
 `.text` 198,418 with QBE and 196,476 with x64cg.
 
-What QBE does and this does not: it reads a value that was just stored from its register.
+What QBE does and this does not: it vectorizes loops.

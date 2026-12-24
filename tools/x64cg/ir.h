@@ -40,7 +40,7 @@ enum Op : uint8_t {
   Cast, Copy, Alloc, Call, Blit, Xadd, Cmpxchg0, Cmpxchg1, Mulh,
   Vastart,               // a: the va_list
   Ehptr, Ehsel,          // the exception and the selector that a landing pad is entered with
-  Select,                // aux: Fn::sels: the comparison; a when it holds, else b
+  Select,                // aux (a Ref): the condition; a when it is not 0, else b
 };
 
 // Conditions: the codes of the machine's (E = 4 ...), with two for floats that need two flags.
@@ -183,6 +183,9 @@ struct Fn {
 
 struct Options {
   bool unwind = true, pic = false;
+  bool nofp = false;             // -n: no SSE register where the function has no float
+  bool abs = false;              // -A: the address of a symbol is an immediate (gcc's kernel model)
+  int guard = 0;                 // -G: a guard word above the objects of 1 the functions with one, 2 all
 };
 
 struct Module {
@@ -205,6 +208,7 @@ struct Piece {
 };
 std::vector<Piece> split(std::string_view text);
 void parse_type(Module &m, std::string_view text);
+void emit_data(std::string_view text, std::string &out);   // the text of the data definitions
 Fn parse_function(Module &m, std::string_view text);
 
 // opt.cpp
@@ -248,6 +252,7 @@ enum MOp : uint8_t {
   MTls,        // d = the address of a thread-local symbol
   MEh,         // d, d2 = the exception and the selector, at the start of a landing pad
   MAlloca,     // rsp -= a or imm; d = the memory that is then free above the outgoing arguments
+  MXchg,      // the places d and a (registers, or slots) exchange 8 bytes
   MGone,       // (one whose value is made where it is read)
   MRet,        // reads the registers of the result (calls)
 };
@@ -337,6 +342,8 @@ struct MFn {
   bool twice = false;            // it calls a function that returns twice
   int32_t vaobj = -1;            // where the registers of the variadic arguments are kept, from these on
   int vaint = 0, vafp = 0;
+  bool nofp = false, guard = false;
+  size_t locals = 0;             // the objects before the allocator's slots
 };
 
 struct Pool {                    // float constants of the module: bits and size

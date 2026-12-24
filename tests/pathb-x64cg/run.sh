@@ -35,8 +35,9 @@ ls "$repo"/3rd/qbe/test/[!_]*.ssa "$repo"/tests/pathb-x64cg/cases/*.ssa |
 cat "$work"/ssa.* > "$work/ssa"; result "QBE's tests and cases/" "$work/ssa"
 
 fuzz() {
-  local p=$work/f$1
-  ruby tests/pathb-x64cg/fuzz.rb "$1" 8 "$p" && build/qbe/qbe -o "$p.q.s" "$p.il" && "$work/x64cg" -o "$p.x.s" "$p.il" &&
+  local p=$work/f$1 opt   # (every other one with an option that changes frames, addresses or registers)
+  case $(($1 % 8)) in 1) opt="-G strong" ;; 3) opt="-G all" ;; 5) opt=-n ;; 7) opt=-A ;; *) opt= ;; esac
+  ruby tests/pathb-x64cg/fuzz.rb "$1" 8 "$p" && build/qbe/qbe -o "$p.q.s" "$p.il" && "$work/x64cg" $opt -o "$p.x.s" "$p.il" &&
     cc -w -no-pie -o "$p.q" "$p.c" "$p.q.s" -lstdc++ && cc -w -no-pie -o "$p.x" "$p.c" "$p.x.s" -lstdc++ || { echo "FAIL seed $1"; return; }
   timeout 20 "$p.q" > "$p.qo"; echo "status $?" >> "$p.qo"
   timeout 20 "$p.x" > "$p.xo"; echo "status $?" >> "$p.xo"
@@ -63,6 +64,73 @@ abi() {
 export -f abi
 seq "$from" $((from + ${X64CG_FUZZ:-200} / 5 - 1)) | xargs -P "$jobs" -I{} bash -c 'abi "$1" > "$work/abi.$1" 2>&1' _ {}
 cat "$work"/abi.* > "$work/abi"; result "random signatures" "$work/abi"
+
+# the options: -G stops a function whose array overflows, -n leaves the SSE registers alone, -A has no rip-relative address
+cat > "$work/opt.il" <<'EOF'
+type :big = { l 9 }
+export function w $smash(l %n) {
+@start
+	%a =l alloc8 24
+	jmp @loop
+@loop
+	%i =l phi @start 0, @loop %j
+	%p =l add %a, %i
+	storeb 65, %p
+	%j =l add %i, 1
+	%c =w cultl %j, %n
+	jnz %c, @loop, @done
+@done
+	%r =w loadub %a
+	ret %r
+}
+export function :big $copy(:big %x) {
+@start
+	%a =l alloc16 72
+	blit %x, %a, 72
+	call $see(l %a, l $there, l extern $far)
+	ret %a
+}
+data $there = { w 1 }
+EOF
+printf '#include <stdlib.h>\nint far; struct big { long x[9]; } copy(struct big); int smash(long);\nvoid see(long *p, int *t, int *f) { p[8] += *t + (f == &far); }\nint main(int c, char **v) { struct big b = {{1,2,3,4,5,6,7,8,9}}; b = copy(b); return b.x[0] != 1 || b.x[8] != 11 || smash(atoi(v[1])) != 65; }\n' > "$work/opt.c"
+options() {
+  local o out=
+  for o in "" "-G strong" "-G all" -n -A; do
+    "$work/x64cg" $o -o "$work/opt.s" "$work/opt.il" && cc -no-pie -w -o "$work/opt" "$work/opt.c" "$work/opt.s" && "$work/opt" 24 || { echo "FAIL $o"; continue; }
+    case $o in
+      -G*) out=$( ("$work/opt" 28) 2>&1); [ $? = 134 ] && grep -q smashing <<<"$out" ;;
+      -n) ! grep -q xmm "$work/opt.s" ;;
+      -A) grep -q 'movq \$there, ' "$work/opt.s" && grep -q 'movq \$far, ' "$work/opt.s" && ! grep -q GOTPCREL "$work/opt.s" ;;
+    esac && echo "ok $o" || echo "FAIL $o: ${out-}"
+  done
+  # (values in slots that change places)
+  ruby -e 'n = 24; puts "export function w $main() {\n@s"; n.times { |i| puts "  %a#{i} =l call $id(l #{i})" }
+    puts "@l"; n.times { |i| puts "  %x#{i} =l phi @s %a#{i}, @l %x#{i ^ 1}" }
+    puts "  %i =l phi @s 0, @l %j\n  %j =l add %i, 1\n  %c =w cultl %j, 6\n  jnz %c, @l, @e\n@e\n  %s0 =l copy 0"
+    n.times { |i| puts "  %t#{i} =l mul %s#{i}, 3\n  %s#{i + 1} =l add %t#{i}, %x#{i}" }
+    want = (0...n).reduce(0) { |s, i| (s * 3 + (i ^ 1)) % 2**64 }
+    puts "  %w =w cnel %s#{n}, #{want}\n  ret %w\n}\nexport function l $id(l %x) {\n@s\n  ret %x\n}"' > "$work/opt2.il"
+  "$work/x64cg" -n -o "$work/opt.s" "$work/opt2.il" && ! grep -q xmm "$work/opt.s" && grep -q 'popq [-0-9]' "$work/opt.s" &&
+    cc -no-pie -o "$work/opt" "$work/opt.s" && "$work/opt" && echo "ok -n: spilled values" || echo "FAIL -n: spilled values"
+}
+options > "$work/options" 2>&1; result "options" "$work/options"
+
+# QBE is not run when nothing is refused; the data is written as it writes it
+data() {
+  local f
+  printf '#!/bin/sh\nexit 9\n' > "$work/noqbe"; chmod +x "$work/noqbe"
+  cat > "$work/data.il" <<'EOF'
+data $a = { w 1 -2 s_1.5, d d_-2.25, b "x\"y\n" 0 255, h -1 }
+export thread data $t = align 32 { z 100 }
+section "my.sec" "aw" data $s = { l $a+8 $"q u", z 3, z 5, b -1, z 2 }
+common data $c = align 4 { z 12 }
+thread data $u = { l -9223372036854775808 }
+EOF
+  build/qbe/qbe "$work/data.il" | grep -v GNU-stack > "$work/data.q"
+  NFCXX_X64CG=strict "$cg" "--qbe=$work/noqbe" "$work/data.il" | grep -v GNU-stack > "$work/data.x"
+  cmp "$work/data.q" "$work/data.x" && echo "ok data" || { echo "FAIL data"; diff "$work/data.q" "$work/data.x"; }
+}
+data > "$work/data" 2>&1; result "data" "$work/data"
 
 # a function that is refused is QBE's, its neighbours are ours, and they call each other
 cat > "$work/part.il" <<'EOF'
@@ -100,7 +168,7 @@ int main(void) {
   return 0;
 }
 EOF
-  export NFCXX_PATHB_CODEGEN=x64 NFCXX_X64CG=strict NFCXX_PATHB_FALLBACK=error
+  export NFCXX_PATHB_CODEGEN=x64 NFCXX_X64CG=strict NFCXX_PATHB_FALLBACK=error QBE=$work/noqbe
   if ./nfcc -O2 -c "$work/d.c" -o "$work/d.o" 2> "$work/d.err" && ./nfcc -O2 -g -c "$work/d.c" -o "$work/dg.o" 2>> "$work/d.err" &&
      cc -o "$work/d" "$work/d.o" && [ "$("$work/d")" = 6789.5 ] && ./nfcc -O2 -S "$work/d.c" -o "$work/d.s" &&
      grep -q '\.Lxbb' "$work/d.s"; then   # (its own labels)

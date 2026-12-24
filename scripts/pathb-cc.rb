@@ -365,10 +365,11 @@ def ssa_build_status(timeout_s, args, err, size)
 end
 
 qbe = ENV["QBE"].to_s.empty? ? File.join(ROOT, "build", "qbe", "qbe") : ENV["QBE"]
-die("pathb-cc: no QBE at #{qbe}; run scripts/setup-qbe.sh") unless File.executable?(qbe)
 # NFCXX_PATHB_CODEGEN=x64: x86-64 Linux code from tools/x64cg, which scripts/pathb-ssa-build runs in QBE's place (qbe: the default)
 codegen = ENV["NFCXX_PATHB_CODEGEN"].to_s
 die("pathb-cc: NFCXX_PATHB_CODEGEN=#{codegen}: qbe or x64") unless ["", "qbe", "x64"].include?(codegen)
+# (x64cg runs QBE for what it refuses only)
+die("pathb-cc: no QBE at #{qbe}; run scripts/setup-qbe.sh") unless codegen == "x64" || File.executable?(qbe)
 die("pathb-cc: tools/x64cg cannot be built (scripts/x64cg.rb)") if codegen == "x64" && !built_tool("x64cg", X64CG_SOURCES)
 qbe_target_env = ENV["PATHB_QBE_TARGET"].to_s
 qbe_t = qbe_target_env.empty? ? [] : ["-t", qbe_target_env]

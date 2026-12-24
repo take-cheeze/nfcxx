@@ -138,8 +138,16 @@ struct Emit {
 
   // (the saved registers are next to the frame's base, where pushes put them; pops are shorter from two on)
   bool pops() const { return !leaf && !f.dynamic && saves.size() > 1; }
+  int guards = 0;
+  int32_t guard = 0;   // where the guard word is
   void epilogue(bool state) {
     bool cfi = m.opt.unwind && !leaf;
+    if (f.guard) {   // (r11 has no part of a result)
+      std::string l = ".Lxsg" + std::to_string(label) + "_" + std::to_string(guards++);
+      t("\tmovq "), n(guard), t("(%rbp), %r11\n\tsubq %fs:40, %r11\n\tje "), o += l;
+      t("\n\tandq $-16, %rsp\n\tcallq __stack_chk_fail"), t(m.opt.pic ? "@plt\n\tud2\n" : "\n\tud2\n");
+      o += l, t(":\n");
+    }
     if (cfi && state) t("\t.cfi_remember_state\n");
     if (pops()) {
       if (int32_t k = frame - 8 * (int32_t)saves.size()) t("\taddq $"), n(k), t(", %rsp\n");
@@ -196,7 +204,7 @@ struct Emit {
           r(i.d, 16);
           return nl();
         }
-        if (i.imm == 0) {
+        if (i.imm == 0 && !keep) {
           t("\txorl ");
           r(i.d, 4);
           comma();
@@ -217,6 +225,15 @@ struct Emit {
         return nl();
       case MLea: {
         const Mem &a = i.mem;
+        if (a.sym >= 0 && m.opt.abs) {
+          t("\tmovq $");
+          o += m.syms[a.sym];
+          if (a.disp > 0) o += '+';
+          if (a.disp) n(a.disp);
+          comma();
+          r(i.d, 8);
+          return nl();
+        }
         if (a.sym >= 0 && a.thread) {
           t("\tmovq ");
           o += m.syms[a.sym];
@@ -433,6 +450,12 @@ struct Emit {
         if (i.memfirst) mem(i.mem);
         else rm(i.a, i.sz);
         return nl();
+      case MCmov:
+        t("\tcmov"), t(Cond[i.cc]), o += ' ';
+        src(i, i.b, i.sz);
+        comma();
+        r(i.d, i.sz);
+        return nl();
       case MSet: {
         uint8_t cc = i.cc;
         if (cc >= CcFE) {
@@ -497,6 +520,13 @@ struct Emit {
         if (c.tail) restore(!last);
         return;
       }
+      case MXchg:   // (without a register: rare)
+        for (int k = 0; k < 4; k++) {
+          t(k < 2 ? "\tpushq " : "\tpopq ");
+          rm(k & 1 ? i.a : i.d, 8);
+          nl();
+        }
+        return;
       case MRet: case MEh: return;
       case MXadd:
         t("\tlock xadd");
@@ -525,8 +555,24 @@ struct Emit {
     }
     throw Error{"an instruction without a text"};
   }
+  bool keep = false;   // the flags are of use behind the instruction (the allocator puts moves and constants between)
+  void flags(const MBlk &b, size_t k) {
+    keep = false;
+    uint8_t op = b.ins[k].op;
+    if (op != MImm && op != MLea && op != MTls) return;
+    for (k++; k < b.ins.size(); k++) {
+      op = b.ins[k].op;
+      if (op == MCmov || op == MSet) keep = true;
+      if (op != MMov && op != MFmov && op != MImm && op != MLea && op != MTls && op != MLoad && op != MStore && op != MXchg) return;
+    }
+    keep = b.jt == Jnz;
+  }
   void addimm(int d, int64_t v, int size) {
     if (!v) return;
+    if (keep) {
+      op("lea", size), n(v), o += '(', r(d, 8), t("), "), r(d, size);
+      return nl();
+    }
     if (v == 128) {
       op("sub", size);
       t("$-128");
@@ -727,6 +773,13 @@ struct Emit {
       if (f.used & CalleeSaved & bit(g)) cs.push_back(g);
     if (!leaf) {
       for (int g : cs) saves.emplace_back(g, -(int32_t)(at += 8));
+      if (f.guard) {   // below it the objects, the largest first, and then the values: what overflows meets the guard first
+        guard = -(int32_t)(at += 8);
+        std::stable_sort(ord.begin(), ord.end(), [&](int32_t a, int32_t b) {
+          bool la = (size_t)a < f.locals, lb = (size_t)b < f.locals;
+          return la != lb ? la : la && f.objs[a].size > f.objs[b].size;
+        });
+      }
       for (int32_t k : ord) {
         FrameObj &x = f.objs[k];
         at = (at + x.size + x.align - 1) & ~(x.align - 1);
@@ -804,11 +857,12 @@ struct Emit {
       }
     }
     if (!leaf) down(frame - 8 * (int32_t)saves.size());
+    if (f.guard) t("\tmovq %fs:40, %r11\n\tmovq %r11, "), n(guard), t("(%rbp)\n");
     if (f.vaobj >= 0) {   // (%al: whether there are any in the SSE registers)
       static const int8_t Int[6] = {RDI, RSI, RDX, RCX, R8, R9};
       int32_t at = f.objs[f.vaobj].off;
       for (int k = f.vaint; k < 6; k++) t("\tmovq "), r(Int[k] + 1, 8), comma(), n(at + 8 * k), t("(%rbp)\n");
-      if (f.vafp < 8) {
+      if (f.vafp < 8 && !m.opt.nofp) {
         t("\ttestb %al, %al\n\tje .Lxva"), n(label), nl();
         for (int k = f.vafp; k < 8; k++) t("\tmovaps "), r(XMM0 + k + 1, 16), comma(), n(at + 48 + 16 * k), t("(%rbp)\n");
         t(".Lxva"), n(label), t(":\n");
@@ -858,10 +912,12 @@ struct Emit {
       if (b.pad >= 0) mark("p", k), t(":\n");
       pad = b.eh;
       bool last = next < 0;
-      for (const MIns &i : b.ins) {
-        line(i.loc);
-        ins(i, last);
+      for (size_t z = 0; z < b.ins.size(); z++) {
+        line(b.ins[z].loc);
+        flags(b, z);
+        ins(b.ins[z], last);
       }
+      keep = false;
       line(b.loc);
       switch (b.jt) {
         case Jjmp:

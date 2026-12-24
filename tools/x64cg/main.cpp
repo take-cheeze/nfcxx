@@ -1,5 +1,5 @@
 // x64cg: takes the place of the qbe command for x86-64 Linux (docs/notes/pathb-x64cg.md). It reads the same IL and writes the same kind of
-// assembly text. The functions that it does not compile, and the data, go to QBE, whose text comes first.
+// assembly text. The functions that it does not compile go to QBE, whose text comes first.
 //
 //   x64cg --qbe=PATH [QBE's options] [-o FILE] {FILE, -}
 //
@@ -101,19 +101,19 @@ struct Files {
   }
 };
 
-bool blank(std::string_view s) {   // nothing but types, source files and comments
-  size_t i = 0;
-  while (i < s.size()) {
+// The types and source files of S, which the functions behind them name, without the data.
+void types(std::string_view s, std::string &out) {
+  for (size_t i = 0; i < s.size();) {
     size_t e = s.find('\n', i);
     if (e == s.npos) e = s.size();
-    std::string_view l = s.substr(i, e - i);
-    size_t c = l.find_first_not_of(" \t");
-    if (c != l.npos && l[c] != '#') {
-      if (l.substr(0, 8) != "dbgfile " && (l.substr(0, 5) != "type " || l.back() != '}')) return false;
+    if (s.substr(i, 5) == "type ") {
+      int depth = 0;
+      for (e = i; e < s.size() && !(s[e] == '}' && --depth == 0);) depth += s[e++] == '{';
+      while (e < s.size() && s[e] != '\n') e++;
     }
+    if (s.substr(i, 5) == "type " || s.substr(i, 8) == "dbgfile ") out.append(s.substr(i, e - i)), out += '\n';
     i = e + 1;
   }
-  return true;
 }
 
 }  // namespace
@@ -141,9 +141,13 @@ int main(int argc, char **argv) {
     } else if (a == "-" || a[0] != '-')
       files.push_back(a);
     else {
-      whole = true;
       args.push_back(a);
-      if (a == "-G" && i + 1 < argc) args.push_back(argv[++i]);
+      if (a == "-n") m.opt.nofp = true;
+      else if (a == "-A") m.opt.abs = true;
+      else if (a == "-G" && i + 1 < argc) {
+        args.push_back(argv[++i]);
+        m.opt.guard = args.back() == "all" ? 2 : 1;
+      } else whole = true;
     }
   }
   std::string env = getenv("NFCXX_X64CG") ? getenv("NFCXX_X64CG") : "";
@@ -159,7 +163,7 @@ int main(int argc, char **argv) {
     if (fd) close(fd);
   }
 
-  std::string rest, code;
+  std::string rest, pre, code, data;   // rest: QBE's functions, behind the types; pre: what is not a function
   std::vector<std::string> refs;
   long done = 0, refused = 0, nth = 0;
   bool need = false;
@@ -172,8 +176,8 @@ int main(int argc, char **argv) {
         if (!p.fn) {
           parse_type(m, p.text);
           src.read(p.text);
-          rest.append(p.text);
-          need = need || !blank(p.text);
+          pre.append(p.text);
+          emit_data(p.text, data);
           continue;
         }
         size_t mark = code.size();
@@ -198,6 +202,8 @@ int main(int argc, char **argv) {
         code.resize(mark);
         refused++;
         need = true;
+        types(pre, rest);
+        pre.clear();
         rest.append(p.text);
       }
     } catch (const Error &e) {
@@ -217,6 +223,7 @@ int main(int argc, char **argv) {
   if (!whole) {
     for (const std::string &r : refs)   // (one definition of each in the file)
       if (out.find("\nDW.ref." + r + ":\n") == out.npos) emit_ref(r, code);
+    out += data;
     out += code;
   }
   int fd = outfile == "-" ? 1 : open(outfile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);

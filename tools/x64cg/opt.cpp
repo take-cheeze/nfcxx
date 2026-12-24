@@ -574,10 +574,175 @@ struct Opt {
   std::vector<Ent> ents;
   std::vector<int32_t> table;
 
+  // What memory holds: SIZE bytes at ROOT + off are the low ones of a value, which a store or a load of them left. The root is
+  // a temporary, or a symbol (negative). A volatile access is a call.
+  struct Held {
+    int64_t off;
+    Ref root, val;
+    uint8_t size, cls;
+    bool operator==(const Held &o) const { return off == o.off && root == o.root && val == o.val && size == o.size && cls == o.cls; }
+  };
+  std::vector<std::vector<Held>> held;   // at the end of each block
+  std::vector<Held> now;
+  // of an alloc: its address is used for more than loads and stores; the memory is read
+  std::vector<char> escaped, isread;
+
+  bool where(Ref r, Ref *root, int64_t *off) {
+    *off = 0;
+    for (r = find(r); r > 0; r = find(r)) {
+      Ins *d = def(r);
+      if (!d || d->op != Add || d->cls != L || !f.isnum(find(d->b))) break;
+      *off += f.num(find(d->b));
+      r = d->a;
+    }
+    if (r < 0) {
+      const Con &c = f.con[~r];
+      if (c.sym < 0) return false;
+      *off += c.v;
+      r = -(Ref)c.sym - 1;
+    }
+    *root = r;
+    return r != 0;
+  }
+  bool local(Ref r) {
+    Ins *d = def(r);
+    return d && d->op == Alloc;
+  }
+  bool apart(Ref a, Ref b) {   // two roots whose memory differs
+    if (a == b) return false;
+    if (a < 0 && b < 0) return false;   // (one may be an alias of the other, here or in another file)
+    bool x = local(a), y = local(b);
+    if (x && y) return true;
+    return (x && (b < 0 || !escaped[a])) || (y && (a < 0 || !escaped[b]));
+  }
+  void clobber(Ref at, int64_t size) {
+    Ref root;
+    int64_t off;
+    if (!where(at, &root, &off)) return now.clear();
+    now.erase(std::remove_if(now.begin(), now.end(), [&](const Held &h) {
+      if (h.root == root) return h.off < off + size && off < h.off + h.size;
+      return !apart(h.root, root);
+    }), now.end());
+  }
+  void barrier() {   // what others may write
+    now.erase(std::remove_if(now.begin(), now.end(), [&](const Held &h) { return !local(h.root) || escaped[h.root]; }), now.end());
+  }
+  void hold(Ref at, uint8_t size, uint8_t cls, Ref val) {
+    Held h{0, 0, val, size, cls};
+    if (!val || !where(at, &h.root, &h.off)) return;
+    if (now.size() >= 48) now.erase(now.begin());
+    now.push_back(h);
+  }
+  // The load I becomes its value (which is returned), or an operation on it (I is then that), or stays (0).
+  Ref forward(Ins &i) {
+    Ref root;
+    int64_t off;
+    if (!where(i.a, &root, &off)) return 0;
+    for (size_t k = now.size(); k-- > 0;) {
+      const Held &h = now[k];
+      if (h.root != root || h.off != off || h.size != i.size) continue;
+      if (isfp(h.cls) != isfp(i.cls)) {
+        if (i.size < 4 || (i.size == 4 && i.cls == L)) return 0;
+        i.op = Cast;
+        i.acls = h.cls;
+      } else if (i.size == 8 || isfp(i.cls)) {
+        if (h.val < 0) return find(h.val, i.cls);
+        return f.tmp[h.val].cls == i.cls ? h.val : 0;
+      } else if (i.size == 4 && i.cls == W) {
+        return h.val < 0 ? f.isnum(h.val) ? f.number((int32_t)f.num(h.val)) : 0 : f.tmp[h.val].cls == W ? h.val : 0;
+      } else {
+        i.op = Ext;
+        i.acls = W;
+      }
+      i.a = h.val;
+      i.b = 0;
+      return 0;
+    }
+    return 0;
+  }
+  void enter(int32_t bi) {   // what all predecessors leave
+    now.clear();
+    const Blk &b = f.blk[bi];
+    if (b.pad >= 0 || b.pred.empty()) return;
+    for (int32_t p : b.pred)
+      if (f.blk[p].rpo >= b.rpo || f.blk[p].rpo < 0) return;
+    now = held[b.pred[0]];
+    for (size_t k = 1; k < b.pred.size() && !now.empty(); k++) {
+      const std::vector<Held> &o = held[b.pred[k]];
+      now.erase(std::remove_if(now.begin(), now.end(), [&](const Held &h) { return std::find(o.begin(), o.end(), h) == o.end(); }), now.end());
+    }
+  }
+  void memory(Ins &i) {   // the effect of I, whose operands are the new ones
+    switch (i.op) {
+      case Store:
+        clobber(i.b, i.size);
+        return hold(i.b, i.size, i.cls, i.a);
+      case Load: return hold(i.a, i.size, i.cls, i.to);
+      case Blit: return clobber(i.b, i.aux);
+      case Xadd: case Cmpxchg0: case Cmpxchg1:
+        barrier();
+        return clobber(i.op == Cmpxchg1 ? 0 : i.a, 8);
+      case Call: case Vastart: return barrier();
+    }
+  }
+  void locals() {
+    size_t n = f.tmp.size();
+    std::vector<Ref> root(n, 0);
+    escaped.assign(n, 0);
+    isread.assign(n, 0);
+    auto esc = [&](Ref r) {
+      if (r > 0 && root[r]) escaped[root[r]] = 1;
+    };
+    auto rd = [&](Ref r) {
+      if (r > 0 && root[r]) isread[root[r]] = 1;
+    };
+    for (int32_t bi : f.order)
+      for (Ins &i : f.blk[bi].ins) {
+        switch (i.op) {
+          case Nop: continue;
+          case Alloc: root[i.to] = i.to; esc(i.a); continue;
+          case Copy: if (i.a > 0) root[i.to] = root[i.a]; continue;
+          case Add:
+            if (f.isnum(i.b) && i.a > 0) root[i.to] = root[i.a];
+            else esc(i.a), esc(i.b);
+            continue;
+          case Load: rd(i.a); continue;
+          case Store: esc(i.a); continue;
+          case Blit: rd(i.a); continue;
+          case Call: {
+            const CallInfo &c = f.calls[i.aux];
+            for (const Arg &a : c.args) a.type >= 0 ? rd(a.r) : esc(a.r);
+            esc(c.env);
+          }
+        }
+        esc(i.a);
+        esc(i.b);
+      }
+    for (int32_t bi : f.order) {
+      const Blk &b = f.blk[bi];
+      esc(b.jarg);
+      for (const Phi &p : b.phi)
+        for (Ref r : p.arg) esc(r);
+    }
+  }
+  // Stores to memory that nothing reads.
+  void unread() {
+    locals();
+    for (int32_t bi : f.order)
+      for (Ins &i : f.blk[bi].ins) {
+        Ref root;
+        int64_t off;
+        if ((i.op == Store || i.op == Blit) && where(i.b, &root, &off) && root > 0 && local(root) && !escaped[root] && !isread[root]) i.op = Nop;
+      }
+  }
+
   void gvn() {
     table.assign(1024, -1);
+    held.assign(f.blk.size(), {});
+    locals();
     for (int32_t bi : f.order) {
       Blk &b = f.blk[bi];
+      enter(bi);
       for (Phi &p : b.phi) {
         Ref one = 0;
         bool same = true;
@@ -599,8 +764,16 @@ struct Opt {
           CallInfo &c = f.calls[i.aux];
           c.env = find(c.env);
           for (Arg &a : c.args) a.r = find(a.r, a.type >= 0 ? (uint8_t)L : a.cls);
+          barrier();
           continue;
         }
+        if (i.op == Load)
+          if (Ref r = forward(i)) {
+            rep[i.to] = r;
+            i.op = Nop;
+            continue;
+          }
+        memory(i);
         if (!pure(i.op)) continue;
         if (Ref r = simplify(i)) {
           rep[i.to] = r;
@@ -627,6 +800,7 @@ struct Opt {
         ents.push_back({key, i.a, i.b, i.to, -1});
         link((int32_t)ents.size() - 1);
       }
+      held[bi] = now;
       if (b.jarg) {
         b.jarg = find(b.jarg, b.jt == Jret && f.rettype < 0 ? f.ret : (uint8_t)W);
         if (b.jt == Jnz) {
@@ -824,6 +998,97 @@ void repair(Fn &f) {
   build_cfg(f);
 }
 
+// Where the temporaries are made.
+void place(Fn &f) {
+  for (int32_t bi : f.order) {
+    Blk &b = f.blk[bi];
+    for (const Phi &p : b.phi) f.tmp[p.to].blk = bi, f.tmp[p.to].ins = -1;
+    for (size_t k = 0; k < b.ins.size(); k++)
+      if (Ref r = b.ins[k].to; r > 0 && b.ins[k].op != Nop) f.tmp[r].blk = bi, f.tmp[r].ins = (int32_t)k;
+  }
+}
+
+// Small branches that only choose values: both sides are computed, and conditional moves choose. As in QBE's ifopt.c, two
+// instructions a side and two values at most. Returns whether there was one.
+bool ifconvert(Fn &f) {
+  auto side = [&](int32_t from, int32_t x, int32_t join) {   // does X do no more than that on its way to JOIN?
+    if (x == join) return true;
+    const Blk &b = f.blk[x];
+    if (b.pred.size() != 1 || b.pred[0] != from || b.jt != Jjmp || b.s1 != join || !b.phi.empty() || b.pad >= 0 || b.eh >= 0) return false;
+    int n = 0;
+    for (const Ins &i : b.ins) switch (i.op) {
+        case Nop: break;
+        case Add: case Sub: case Neg: case Mul: case And: case Or: case Xor: case Sar: case Shr: case Shl: case Cmp: case Ext: case Exts:
+        case Truncd: case Ftosi: case Ftoui: case Sitof: case Uitof: case Cast: case Copy: case Mulh:
+          if (++n <= 2) break;
+          return false;
+        default: return false;
+      }
+    return true;
+  };
+  bool any = false;
+  for (int32_t bi : f.order)
+    for (;;) {
+      Blk &b = f.blk[bi];
+      if (b.rpo < 0 || b.jt != Jnz || b.s1 == b.s2 || b.eh >= 0 || b.jarg <= 0) break;
+      int32_t x = b.s1, y = b.s2;
+      int32_t j = f.blk[x].jt == Jjmp && f.blk[x].s1 == y ? y : f.blk[y].jt == Jjmp && f.blk[y].s1 == x ? x : f.blk[x].jt == Jjmp ? f.blk[x].s1 : -1;
+      if (j < 0 || j == bi || j == 0 || f.blk[j].pred.size() != 2 || !side(bi, x, j) || !side(bi, y, j)) break;
+      Blk &to = f.blk[j];
+      bool ok = to.phi.size() <= 2;
+      for (const Phi &p : to.phi) ok = ok && !isfp(p.cls);
+      const Tmp &t = f.tmp[b.jarg];
+      const Ins *d = t.ins >= 0 ? &f.blk[t.blk].ins[t.ins] : nullptr;
+      if (d && (d->op != Cmp || d->to != b.jarg)) d = nullptr;
+      if (d && d->cc >= CcFE) ok = false;   // (two flags)
+      if (!ok) break;
+      Ins cond;
+      if (d) cond = *d;
+      for (int32_t s : {x, y})
+        if (s != j) b.ins.insert(b.ins.end(), f.blk[s].ins.begin(), f.blk[s].ins.end()), f.blk[s].ins.clear(), f.blk[s].rpo = -1;
+      int32_t px = x == j ? bi : x;
+      for (const Phi &p : to.phi) {
+        size_t k = p.blk[0] == px ? 0 : 1;
+        Ins i;
+        i.op = Select;
+        i.cls = p.cls;
+        i.to = p.to;
+        i.a = p.arg[k];
+        i.b = p.arg[1 - k];
+        i.aux = b.jarg;
+        i.loc = b.loc;
+        if (f.isnum(i.a) && f.isnum(i.b) && (f.num(i.a) | f.num(i.b)) == 1 && (f.num(i.a) & f.num(i.b)) == 0 && !(d && isfp(cond.acls))) {
+          bool no = f.num(i.a) == 0;   // 1 or 0: the condition itself
+          i.op = Cmp;
+          i.a = d ? cond.a : b.jarg;
+          i.acls = d ? cond.acls : (uint8_t)W;
+          i.cc = d ? cond.cc : (uint8_t)CcNE;
+          i.b = d ? cond.b : f.number(0);
+          i.aux = 0;
+          if (no) i.cc = invert(i.cc);
+        }
+        b.ins.push_back(i);
+      }
+      // the join is the rest of the block
+      std::vector<Ins> rest = std::move(to.ins);
+      b.ins.insert(b.ins.end(), rest.begin(), rest.end());
+      b.jt = to.jt, b.jarg = to.jarg, b.loc = to.loc, b.s1 = to.s1, b.s2 = to.s2, b.eh = to.eh;
+      b.tab = std::move(to.tab);
+      to = Blk();
+      b.succs([&](int32_t s) {
+        for (int32_t &q : f.blk[s].pred)
+          if (q == j) q = bi;
+        for (Phi &p : f.blk[s].phi)
+          for (int32_t &q : p.blk)
+            if (q == j) q = bi;
+      });
+      for (size_t k = 0; k < b.ins.size(); k++)
+        if (Ref r = b.ins[k].to; r > 0 && b.ins[k].op != Nop) f.tmp[r].blk = bi, f.tmp[r].ins = (int32_t)k;
+      any = true;
+    }
+  return any;
+}
+
 void prune_edges(Fn &f) {
   for (size_t bi = 0; bi < f.blk.size(); bi++) {
     Blk &b = f.blk[bi];
@@ -859,10 +1124,15 @@ void optimize(Fn &f) {
     o.divisions();
     o.rep.resize(f.tmp.size(), 0);
     o.gvn();
+    o.unread();
     if (o.changed) {
       prune_edges(f);
       repair(f);
     }
+  }
+  if (ifconvert(f)) {
+    repair(f);
+    place(f);
   }
   count_uses(f);
 }

@@ -1,5 +1,6 @@
 // The IL's text: its split into functions and the rest, the aggregate types, and a function in SSA form.
 #include <cstdlib>
+#include <cstring>
 
 #include "ir.h"
 
@@ -899,6 +900,138 @@ void fields(Module &m, Lexer &lx, Type &t, uint32_t &size, uint32_t &align) {
 }  // namespace
 
 // The "type" definitions of a piece of text that is not a function (the rest of it is QBE's).
+// The data, as QBE writes it (emit.c emitdat).
+void emit_data(std::string_view text, std::string &o) {
+  Lexer lx(text);
+  auto num = [&](int64_t v) { o += std::to_string(v); };
+  for (;;) {
+    lx.lines();
+    if (lx.p >= lx.e) return;
+    bool exported = false, thread = false, common = false;
+    std::string_view sec, flags, w;
+    for (;; lx.lines()) {
+      w = lx.word();
+      if (w == "export") exported = true;
+      else if (w == "thread") thread = true;
+      else if (w == "common") common = true;
+      else if (w == "section") {
+        sec = lx.quoted();
+        if (lx.peek() == '"') flags = lx.quoted();
+      } else break;
+    }
+    if (w == "dbgfile") {
+      lx.quoted();
+      continue;
+    }
+    if (w == "type") {   // (parse_type has read it)
+      while (lx.p < lx.e && *lx.p != '{') lx.p++;
+      for (int depth = 0; lx.p < lx.e;) {
+        char c = *lx.p++;
+        if (c == '{') depth++;
+        if (c == '}' && --depth == 0) break;
+      }
+      continue;
+    }
+    if (w != "data") lx.fail("data, type or function expected");
+    lx.lines();
+    lx.need('$');
+    std::string_view name = lx.name();
+    lx.lines();
+    lx.need('=');
+    lx.lines();
+    int64_t align = 8;
+    if (lx.peek() == 'a') {
+      if (lx.word() != "align") lx.fail("align expected");
+      lx.lines();
+      align = lx.number();
+      if (align <= 0 || align > 1 << 29 || (align & (align - 1))) lx.fail("invalid alignment");
+      lx.lines();
+    }
+    lx.need('{');
+    int64_t zero = 0;   // so many zeros so far and nothing else, or -1
+    auto head = [&](bool bss) {
+      if (!sec.empty()) {
+        o += ".section ";
+        o += sec;
+        if (!flags.empty()) o += ',', o += flags;
+      } else
+        o += thread ? bss ? ".section .tbss,\"awT\"" : ".section .tdata,\"awT\"" : bss ? ".bss" : ".data";
+      o += "\n.balign ";
+      num(align);
+      o += '\n';
+      if (exported) o += ".globl ", o += name, o += '\n';
+      o += name;
+      o += ":\n";
+    };
+    auto fill = [&](int64_t n) { o += "\t.fill ", num(n), o += ",1,0\n"; };
+    for (lx.lines(); !lx.eat('}'); lx.lines()) {
+      std::string_view k = lx.word();
+      if (k.size() != 1 || !strchr("lwhbsdz", k[0])) lx.fail("invalid size specifier");
+      char c = k[0] == 's' ? 'w' : k[0] == 'd' ? 'l' : k[0];
+      for (lx.lines(); lx.peek() != ',' && lx.peek() != '}'; lx.lines()) {
+        if (c == 'z') {
+          int64_t n = lx.number();
+          if (zero != -1) zero += n;
+          else fill(n);
+          continue;
+        }
+        if (zero != -1) {
+          head(false);
+          if (zero > 0) fill(zero);
+          zero = -1;
+        }
+        char q = lx.peek();
+        if (q == '"') {
+          if (c != 'b') lx.fail("strings only supported for 'b'");
+          o += "\t.ascii ", o += lx.quoted(), o += '\n';
+          continue;
+        }
+        o += c == 'b' ? "\t.byte " : c == 'h' ? "\t.short " : c == 'w' ? "\t.int " : "\t.quad ";
+        if (q == '$') {
+          lx.p++;
+          o += lx.name();
+          int64_t off = lx.eat('+') ? lx.number() : 0;
+          if (off >= 0) o += '+';
+          num(off);
+        } else {
+          int64_t v = 0;
+          if (q == 's' || q == 'd') {
+            lx.p++;
+            if (lx.p >= lx.e || *lx.p++ != '_') lx.fail("a number expected");
+            std::string t;
+            while (lx.p < lx.e && !strchr(" \t\n,}#", *lx.p)) t += *lx.p++;
+            if (q == 's') {
+              float x = strtof(t.c_str(), nullptr);
+              memcpy(&v, &x, 4);
+            } else {
+              double x = strtod(t.c_str(), nullptr);
+              memcpy(&v, &x, 8);
+            }
+          } else
+            v = lx.number();
+          num(c == 'b' ? v & 0xff : c == 'h' ? v & 0xffff : c == 'w' ? v & 0xffffffff : v);
+        }
+        o += '\n';
+      }
+      if (!lx.eat(',')) {
+        lx.need('}');
+        break;
+      }
+    }
+    if (common) {
+      if (zero == -1) lx.fail("invalid common data definition");
+      o += ".comm ", o += name, o += ',', num(zero), o += ',', num(align), o += '\n';
+    } else {
+      if (zero != -1) head(true), fill(zero);
+      o += ".type ", o += name, o += ", @object\n.size ", o += name, o += ", ";
+      if (zero != -1) num(zero);
+      else o += ".-", o += name;
+      o += '\n';
+    }
+    o += "/* end data */\n\n";
+  }
+}
+
 void parse_type(Module &m, std::string_view text) {
   size_t i = 0;
   while (i < text.size()) {
