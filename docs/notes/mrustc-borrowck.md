@@ -333,8 +333,9 @@ Standard library calls outside the tables above are refused for lack of summarie
 One known difference: rustc takes the drop of an enum as a use of the references in every variant, whichever it holds. The
 checker follows the variant, so it accepts a write to what a variant that cannot be there would have borrowed.
 
-The time grows faster than the size of a function: its state has an entry for every byte of every local. A `main` of a few dozen
-statements that build containers takes a second or so, and one of several hundred can take minutes.
+The time grows about as fast as the size of a function: states share the entries of the locals that did not change (see "The
+representation of a state" in `pathb-borrowck.md`). A `main` of 24 statements that build containers, structs and enums takes about
+1.2 s of CPU in the native checker, one of 96 about 6 s and one of 400 about 33 s.
 
 ## How this compares with other implementations
 
@@ -360,4 +361,3 @@ As of October 2026:
 - Closures given to library functions (`map`, `sort_by`) and `collect`: the callee calls program code with what it holds.
 - `Rc` and `Arc`: clones share one value, which the element model cannot say of a value that can be written through them.
 - Several variants with references: a record for each, chosen by the tag.
-- The checker's speed on large functions: states that share the bytes of the locals that did not change.

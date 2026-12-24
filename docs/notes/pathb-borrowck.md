@@ -4350,6 +4350,21 @@ unchanged (`tests/pathb-borrow`, `tests/borrowck`; and on this file the whole st
 byte-identical). The file's check takes 14 minutes of CPU on a quiet machine (the old checker: 32 minutes); a single lambda of `cl_matmul` still takes about 3 minutes. The rest is the number of `solve` rounds times the
 size of the state (`join_states`), which only a change of representation (a persistent state) would cut.
 
+**The representation of a state.** That change is made. A state (`BorrowState`) is a map from keys (`byte:3:0`, `loan:l1`) to lists
+of values, kept in buckets: one for each slot and kind (`byte:3:`), one for the guard entries of a flag, one for all `linger:`
+entries, and buckets of 16 for the rest (`BorrowKeys`). A copy of a state shares all buckets, and a write copies only the bucket it
+is in. The work that follows from it:
+
+- A join looks at the buckets that are not the same object in both states, and gives back a bucket of the old state when the join
+  adds nothing to it. The join of the same two buckets is made once per solve (`join_buckets`).
+- `guard_index` is gone: a node or a join updates only the guard shadows that its changed buckets concern (`guard_flags_of`).
+- `invalidate_pointers`, `expire_owned` and `holders` ask an index which buckets ever held a pointer of an origin
+  (`buckets_holding`), and `expire_dead_loans` looks at the loans that an edge ends or that were set since.
+- There is no `each` or `keys` of a whole state. Code that needs the entries of a slot or a kind uses `each_in("pointer:3:")`,
+  `keys_in`, `each_of("value")` or `keys_of`.
+
+`tests/pathb-borrow/scaling.rb` checks that twice the locals run about twice the lines of Ruby (it counts lines, not time).
+
 ### Objects with uninitialized members
 
 `lib/ast/nfcast_tier.cpp` `make_meta` reported `uninitialized` for `MProto mp;` (a struct of scalars set one by one and
