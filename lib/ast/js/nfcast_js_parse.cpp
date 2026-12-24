@@ -838,20 +838,21 @@ struct Parser {
 
   // ---- modules ----
 
-  int request(const std::u16string& specifier, bool defer) {
+  int request(const std::u16string& specifier, bool defer, const std::u16string& type) {
     for (std::size_t i = 0; i < ast.requests.size(); i++)
-      if (ast.requests[i] == specifier && ast.deferred[i] == defer) return static_cast<int>(i);
+      if (ast.requests[i] == specifier && ast.deferred[i] == defer && ast.types[i] == type) return static_cast<int>(i);
     ast.requests.push_back(specifier);
+    ast.types.push_back(type);
     ast.deferred.push_back(defer);
     return static_cast<int>(ast.requests.size()) - 1;
   }
-  // After `from`: the module specifier, and import attributes, which are read and not used.
+  // After `from`: the module specifier, and import attributes, of which `type` is used.
   int from_clause(bool defer = false) {
     if (tok().t != TK_STR) {
       unexpected();
       return 0;
     }
-    int r = request(tok().str, defer);
+    std::u16string specifier = tok().str, type;
     next();
     if (is_kw("with") && peek_is("{")) {
       next();
@@ -866,12 +867,13 @@ struct Parser {
         next();
         expect(":");
         if (tok().t != TK_STR) unexpected();
+        if (key == u"type") type = tok().str;
         next();
         if (!eat(",")) break;
       }
       expect("}");
     }
-    return r;
+    return request(specifier, defer, type);
   }
   // An exported or imported name: an identifier (any word) or a string.
   bool module_name(std::u16string& out, bool& was_string) {
@@ -1080,7 +1082,11 @@ struct Parser {
       else if (module && tok().t == TK_ID && !tok().escaped && same(tok().text, "export")) b->k.push_back(export_decl());
       else b->k.push_back(statement());
     }
-    if (using_kind && !failed()) fail("Using declarations are not allowed at the top level of a script");
+    if (using_kind && !module && !failed()) fail("Using declarations are not allowed at the top level of a script");
+    if (using_kind && !failed()) {
+      wrap_using(b, using_kind);
+      b->flags = b->k[1]->a->flags = 1;
+    }
     ast.strict = strict;
     return b;
   }
@@ -2298,7 +2304,7 @@ struct Parser {
           std::vector<Node*> args;
           args.push_back(assign());
           if (eat(",") && !is(")")) {
-            args.push_back(assign());  // the options: evaluated, not used
+            args.push_back(assign());
             eat(",");
           }
           no_in = save;

@@ -214,7 +214,17 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
   }
   Value args_obj, rest;
   if (p->args_slot >= 0) {
-    Array* a = new_array(0);
+    std::size_t shared = p->mapped_params.empty() ? 0 : static_cast<std::size_t>(nargs < p->nparams ? nargs : p->nparams);
+    Array* a;
+    if (shared) {
+      MapArgs* m = pooled<MapArgs>();
+      link(m, G_OBJ);
+      m->mapped = m->sparse = true;
+      m->map.assign(shared, nullptr);
+      a = m;
+    } else {
+      a = new_array(0);
+    }
     a->cls = C_ARGUMENTS;
     a->proto = object_proto;
     a->elems.assign(argv, argv + nargs);
@@ -241,6 +251,11 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
     link(c, G_CELL);
     c->v = argv[s];
     argv[s] = mk(T_CELL, c);
+  }
+  if (!p->mapped_params.empty() && as_obj(args_obj) && static_cast<Array*>(as_obj(args_obj))->mapped) {
+    std::vector<Cell*>& map = static_cast<MapArgs*>(as_obj(args_obj))->map;
+    for (int i : p->mapped_params)
+      if (i < static_cast<int>(map.size())) map[i] = static_cast<Cell*>(argv[i].p);
   }
   Frame* f = ++fp;
   f->fn = fn;
@@ -2029,7 +2044,7 @@ reload:
         Value it = sp[-2], x;
         bool done;
         if (as_obj(it)->cls == C_ITER) {
-          iter_step(static_cast<IterObj*>(as_obj(it)), x, done);
+          CHECK(iter_step(static_cast<IterObj*>(as_obj(it)), x, done));
         } else {
           f->gen->raw = true;
           Value next, r, d;
@@ -2515,7 +2530,7 @@ reload:
       CASE(OP_FOR_IN_NEXT) {
         Value v;
         bool done;
-        iter_step(static_cast<IterObj*>(as_obj(sp[-1])), v, done);
+        CHECK(iter_step(static_cast<IterObj*>(as_obj(sp[-1])), v, done));
         if (done) pc = code->code.data() + in.a;
         else *sp++ = v;
         break;
@@ -2554,27 +2569,33 @@ reload:
           goto do_throw;
         }
         sp[-1] = it;
+        if (in.b && as_obj(it)->cls != C_ITER) {  // b: a loop, which reads `next` once
+          Value next;
+          CHECK(get(it, a_next, next));
+          IterObj* rec = new_iter(IT_USER, IW_VALUES, it);
+          rec->keys.push_back(next);
+          sp[-1] = ov(rec);
+        }
         break;
       }
       CASE(OP_FOR_OF_NEXT) {
-        Value it = sp[-1];
-        if (as_obj(it)->cls == C_ITER) {
+        IterObj* it = static_cast<IterObj*>(as_obj(sp[-1]));
+        if (it->mode != IT_USER) {
           Value v;
           bool done;
-          iter_step(static_cast<IterObj*>(as_obj(it)), v, done);
+          CHECK(iter_step(it, v, done));
           if (done) pc = code->code.data() + in.a;
           else *sp++ = v;
           break;
         }
-        Value next;
-        if (as_obj(it)->cls == C_GENERATOR && !static_cast<GenObj*>(as_obj(it))->is_async && get_named(as_obj(it), a_next, const_cast<Ins*>(ip), next) && next.t == T_OBJ &&
-            as_obj(next)->cls == C_FUNCTION && static_cast<Function*>(as_obj(next))->native == gen_resume && !static_cast<Function*>(as_obj(next))->data) {
-          CHECK(resume_gen(static_cast<GenObj*>(as_obj(it)), 0, Value(), R_FOROF, in.a));
+        Value next = it->keys[0], target = it->target;
+        if (as_obj(target)->cls == C_GENERATOR && !static_cast<GenObj*>(as_obj(target))->is_async && next.t == T_OBJ && as_obj(next)->cls == C_FUNCTION &&
+            static_cast<Function*>(as_obj(next))->native == gen_resume && !static_cast<Function*>(as_obj(next))->data) {
+          CHECK(resume_gen(static_cast<GenObj*>(as_obj(target)), 0, Value(), R_FOROF, in.a));
           goto reload;
         }
-        CHECK(get(it, a_next, next));
         *sp++ = next;
-        *sp++ = it;
+        *sp++ = target;
         CHECK(do_call(0, R_FOROF, false, Value(), in.a));
         goto reload;
       }

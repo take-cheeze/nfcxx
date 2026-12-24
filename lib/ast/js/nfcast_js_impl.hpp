@@ -190,7 +190,16 @@ struct Array : Object {
   bool frozen = false;  // Object.freeze: the elements and the length are read-only
   bool fixed_len = false;  // the length is read-only: no element past it can be added
   bool sealed = false;  // Object.seal: the elements cannot be deleted
+  bool mapped = false;  // MapArgs
 };
+
+struct Cell;
+// MAPPED_ARGS: an arguments object whose first elements are the function's parameters. It is `sparse`, so that nothing but
+// the property operations touches the elements; those bring them up to date with sync_args and write through.
+struct MapArgs : Array {
+  std::vector<Cell*> map;  // by index, null once cut off
+};
+void sync_args(Array* a);
 
 // A BigInt value (nfcast_js_bigint.cpp): the magnitude in 32-bit limbs, least significant first.
 struct BigIntObj : GcObj {
@@ -285,6 +294,7 @@ struct FuncProto : GcObj {
   int length = 0;             // the function's `length`
   int nlocals = 0;
   int max_stack = 0;
+  std::vector<int> mapped_params;  // MAPPED_ARGS: the parameters the arguments object shares
   int rest_slot = -1, args_slot = -1, self_slot = -1, this_slot = -1;  // this_slot: DERIVED_THIS
   std::uint8_t fkind = F_NORMAL;
   bool strict = false;
@@ -728,7 +738,7 @@ struct StateImpl {
   // through their Symbol.iterator protocol.
   bool iterate(Value v, std::vector<Value>& out);
   // One step of a built-in iterator: DONE, or OUT.
-  void iter_step(IterObj* it, Value& out, bool& done);
+  bool iter_step(IterObj* it, Value& out, bool& done);
   // An iterator record for what V iterates as (destructuring): built-in ones are walked without calls.
   bool iter_open(Value v, IterObj*& out);
   // One step of a record, calling the program's next() for IT_USER (false when it threw).

@@ -68,6 +68,9 @@ struct FS {
   std::unordered_set<std::u16string> own;  // an eval's code: the names that are variables of the calling function itself
   std::u16string evars;      // EVAL_VARS: where a sloppy eval's code puts its variables
   std::vector<std::pair<std::size_t, int>> fin_results;  // per `finally` being compiled: its depth in ctl, the outer result slot
+  // MAPPED_ARGS: a sloppy function's plain parameters and arguments[i] are the same variables. Only made so when it can be
+  // seen: a parameter is assigned, or `arguments` is used for more than reading it.
+  bool simple = false, args_escape = false, param_written = false;
   bool derived = false, super_prop = false, no_arguments = false;  // an eval's environment: what the calling code may use
   std::vector<std::u16string> params;  // the parameters' names: a top-level let / const / class may not repeat one
   int result_slot = -1;
@@ -775,8 +778,31 @@ struct Compiler {
     p->max_stack = deepest + 2;
   }
 
+  static void written(FS* f, int upval) {
+    for (; f && f->parent; f = f->parent) {
+      UpvalDesc u = f->p->upvals[upval];
+      if (u.from_local) {
+        f->parent->param_written |= u.index < f->parent->p->nparams;
+        return;
+      }
+      upval = u.index;
+    }
+  }
+
   void finish(FS& f) {
     FuncProto* p = f.p;
+    for (Ins& in : p->code) {
+      if (in.op == OP_SET_UPVAL) written(&f, in.a);
+      else if ((in.op == OP_SET_LOCAL || in.op == OP_INC_LOCAL || in.op == OP_INIT_LOCAL) && in.a < p->nparams) f.param_written = true;
+    }
+    if (p->args_slot >= 0 && f.simple && !p->strict && (f.param_written || f.args_escape)) {
+      for (int i = 0; i < p->nparams; i++) {
+        auto v = f.fscope->vars.find(f.params[i]);
+        if (v == f.fscope->vars.end() || v->second.slot != i) continue;  // a later parameter has the same name
+        f.captured[i] = 1;
+        p->mapped_params.push_back(i);
+      }
+    }
     for (Ins& in : p->code) {
       switch (in.op) {
         case OP_GET_LOCAL: if (f.captured[in.a]) in.op = OP_GET_CELL; break;
@@ -944,6 +970,9 @@ struct Compiler {
     // made by the parameters do not see; a variable named like a parameter starts with its value.
     bool expressions = false;
     for (Node* pm : fn->k) expressions |= pm->b || has_expression(pm->a);
+    f.simple = !expressions && p->rest_slot < 0 && p->args_slot < 0;
+    for (Node* pm : fn->k) f.simple = f.simple && pm->a->t == N_IDENT;
+    f.args_escape = (fn->flags & FF_EVAL_BODY) != 0;
     eval_vars(FF_EVAL_PARAMS);
     if (!expressions) {
       eval_vars(FF_EVAL_BODY);
@@ -1141,6 +1170,11 @@ struct Compiler {
   // A module: ENV holds one slot per module-level variable (imports included); the two functions reach them as
   // upvalues, which the linker fills with the module's cells.
   bool module(Node* root, const Ast& ast, ModuleCode& out) {
+    std::vector<Node*> top = root->k;
+    if (root->flags & 1) {  // { const %u; try { the module's statements } ... }: the names are the module's all the same
+      top = root->k[1]->a->k;
+      top.insert(top.begin(), root->k[0]);
+    }
     FS env;
     env.p = new_proto(u"");
     env.is_arrow = true;
@@ -1161,8 +1195,8 @@ struct Compiler {
       imported.push_back(m.local);
     }
     std::vector<std::u16string> vars;
-    for (Node* s : root->k) collect_vars(s, vars);
-    for (Node* s : root->k)  // a function is a lexical declaration at a module's top level
+    for (Node* s : top) collect_vars(s, vars);
+    for (Node* s : top)  // a function is a lexical declaration at a module's top level
       if (s->t == N_FUNCDECL) {
         for (auto& v : vars)
           if (v == s->a->s) fail("Identifier '" + utf16_to_utf8(v) + "' has already been declared", s->line);
@@ -1173,7 +1207,7 @@ struct Compiler {
         if (i == name) fail("Identifier '" + utf16_to_utf8(name) + "' has already been declared", root->line);
       add(name, V_VAR, 0);
     }
-    for (Node* s : root->k) {
+    for (Node* s : top) {
       std::vector<std::u16string> names;
       if (s->t == N_VAR && s->op != 'v') {
         for (Node* d : s->k) pattern_names(d->a, names);
@@ -1195,7 +1229,7 @@ struct Compiler {
     fs = &init;
     push_scope();
     init.fscope = init.scope;
-    for (Node* s : root->k)
+    for (Node* s : top)
       if (s->t == N_FUNCDECL) {
         line = s->line;
         emit(OP_CLOSURE, function(s->a, nullptr, false));
@@ -1215,8 +1249,8 @@ struct Compiler {
     fs = &f;
     push_scope();
     f.fscope = f.scope;
-    hoist_vars(root->k);
-    block_decls(root->k, &imported);
+    hoist_vars(top);
+    block_decls(top, &imported);
     for (Node* s : root->k) statement(s);
     emit(OP_RETURN_UNDEF);
     finish(f);
@@ -1417,7 +1451,13 @@ struct Compiler {
         class_(n->a, nullptr);
         init_ident(n->a->s, 'l');
         break;
-      case N_BLOCK: block(n); break;
+      case N_BLOCK:
+        if (n->flags & 1) {  // a module's top level inside the try its `using` declarations make
+          for (Node* s : n->k) statement(s);
+          break;
+        }
+        block(n);
+        break;
       case N_IF: {
         expr(n->a);
         empty_result();
@@ -1555,7 +1595,7 @@ struct Compiler {
         }
         for (int slot : slots) emit(OP_INIT_SLOT, slot);  // the object's expression sees them uninitialized
         expr(n->b);
-        emit(of ? OP_FOR_OF_INIT : OP_FOR_IN_INIT);
+        emit(of ? OP_FOR_OF_INIT : OP_FOR_IN_INIT, 0, of);
         int close_slot = -1;
         if (of) {
           close_slot = new_slot(fs, true);
@@ -2143,6 +2183,12 @@ struct Compiler {
 
   const std::u16string* label = nullptr;  // o.LABEL = the expression about to be compiled: what a stack trace calls a function
 
+  // MAPPED_ARGS: marks a use of `arguments` that only reads it.
+  enum { ARGS_READ = 64 };
+  static void args_read(Node* n) {
+    if (n->t == N_IDENT && n->s == u"arguments") n->flags |= ARGS_READ;
+  }
+
   void expr(Node* n, const std::u16string* hint = nullptr) {
     if (!err.empty()) return;
     const std::u16string* called = label;
@@ -2173,7 +2219,15 @@ struct Compiler {
           }
         }
         break;
-      case N_IDENT: load_ident(n->s); break;
+      case N_IDENT:
+        if (n->s == u"arguments" && !(n->flags & ARGS_READ))
+          for (FS* f = fs; f; f = f->parent)
+            if (!f->is_arrow) {
+              f->args_escape = true;
+              break;
+            }
+        load_ident(n->s);
+        break;
       case N_THIS: load_this(); break;
       case N_NULL: emit(OP_PUSH_NULL); break;
       case N_TRUE: emit(OP_PUSH_TRUE); break;
@@ -2432,6 +2486,10 @@ struct Compiler {
       case N_CALL: {
         Node* c = n->a;
         int text = callee_text(c);
+        if (c->t == N_MEMBER && c->s == u"apply" && n->k.size() == 2) args_read(n->k[1]);
+        if (c->t == N_MEMBER && c->s == u"call" && c->a->t == N_MEMBER && !n->k.empty())
+          for (const char16_t* reads : {u"slice", u"map", u"forEach", u"join", u"concat", u"indexOf"})
+            if (c->a->s == reads) args_read(n->k[0]);
         if (c->t == N_SUPER) {
           if (!in_derived()) return fail("'super' keyword unexpected here", n->line);
           bool spread = arguments(n->k);
@@ -2536,6 +2594,7 @@ struct Compiler {
           emit(OP_GET_SUPER, konst(n->s));
           break;
         }
+        if (n->s == u"length") args_read(n->a);
         expr(n->a);
         if (n->flags & 1) opt_jump(0);
         line = n->line;
@@ -2548,6 +2607,7 @@ struct Compiler {
           emit(OP_GET_SUPER_ELEM);
           break;
         }
+        args_read(n->a);
         expr(n->a);
         if (n->flags & 1) opt_jump(0);
         expr(n->b);

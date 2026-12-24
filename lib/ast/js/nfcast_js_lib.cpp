@@ -886,7 +886,7 @@ FN(iter_next_fn) {
   if (a.this_val.t != T_OBJ || as_obj(a.this_val)->cls != C_ITER) return S.error("TypeError", "next called on a value that is not a built-in iterator");
   Value v;
   bool done;
-  I.iter_step(static_cast<IterObj*>(as_obj(a.this_val)), v, done);
+  TRY(I.iter_step(static_cast<IterObj*>(as_obj(a.this_val)), v, done));
   Object* r = I.new_object();
   I.add_prop(r, I.a_value, v, P_ALL);
   I.add_prop(r, I.a_done, Value::boolean(done), P_ALL);
@@ -3374,11 +3374,34 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     G.modEvaluate(G.modLoad(spec, referrer)).then(undefined, function (e) { st.failed = true; st.error = e; });
     return st;
   };
-  G.dynImport = function (spec, referrer) {
-    var cap = G.promiseCap();
-    try { spec = String(spec); } catch (e) { cap[2](e); return cap[0]; }
+  // The `type` of an import()'s options, undefined when it has none.
+  function importType(options) {
+    if (options === undefined) return undefined;
+    if (!isObj(options)) throw new TypeError('The second argument of import() must be an object');
+    var attrs = options.with, seen = [], type;
+    if (attrs === undefined) return undefined;
+    if (!isObj(attrs)) throw new TypeError("The 'with' option of import() must be an object");
+    Object.keys(attrs).forEach(function (k) { seen.push([k, attrs[k]]); });
+    seen.forEach(function (e) {
+      if (typeof e[1] !== 'string') throw new TypeError('Import attribute value must be a string');
+      if (e[0] === 'type') type = e[1];
+    });
+    seen.forEach(function (e) { if (e[0] !== 'type') throw new TypeError("Import attribute '" + e[0] + "' is not supported"); });
+    return type;
+  }
+  // The default export of a module that is not JavaScript, from its text (its bytes, one a character, for 'bytes').
+  G.importData = function (type, text) {
+    if (type === 'text') return text;
+    if (type === 'json') return JSON.parse(text);
+    var bytes = new Uint8Array(text.length);
+    for (var i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+    return new Uint8Array(bytes.buffer.transferToImmutable());
+  };
+  G.dynImport = function (spec, referrer, options) {
+    var cap = G.promiseCap(), type;
+    try { spec = String(spec); type = importType(options); } catch (e) { cap[2](e); return cap[0]; }
     Promise.resolve().then(function () {
-      var m = G.modLoad(spec, referrer);
+      var m = G.modLoad(spec, referrer, type);
       return G.modEvaluate(m).then(function () { return m.ns(); });
     }).then(cap[1], cap[2]);
     return cap[0];

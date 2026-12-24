@@ -290,7 +290,10 @@ void StateImpl::free_obj(GcObj* o) {
       delete b->index;
       switch (b->cls) {
         case C_ARRAY:
-        case C_ARGUMENTS: release(static_cast<Array*>(b)); break;
+        case C_ARGUMENTS:
+          if (static_cast<Array*>(b)->mapped) release(static_cast<MapArgs*>(b));
+          else release(static_cast<Array*>(b));
+          break;
         case C_PROXY:
         case C_FUNCTION: release(static_cast<Function*>(b)); break;
         case C_BOOLEAN:
@@ -393,6 +396,9 @@ void StateImpl::collect() {
           case C_ARRAY:
           case C_ARGUMENTS:
             for (Value& v : static_cast<Array*>(b)->elems) mark_value(v);
+            if (static_cast<Array*>(b)->mapped)
+              for (Cell* c : static_cast<MapArgs*>(b)->map)
+                if (c) mark_obj(c);
             break;
           case C_PROXY:
           case C_FUNCTION: {
@@ -707,7 +713,34 @@ Value StateImpl::key_value(const Key& k) {
 
 // ---- property operations ----
 
-static inline bool has_elems(Object* o) { return o->cls == C_ARRAY || o->cls == C_ARGUMENTS; }
+void sync_args(Array* a) {
+  MapArgs* m = static_cast<MapArgs*>(a);
+  for (std::size_t i = 0; i < m->map.size(); i++) {
+    if (!m->map[i]) continue;
+    if (!m->elems[i].is_uninit()) {
+      m->elems[i] = m->map[i]->v;
+    } else {  // redefined with other attributes
+      std::u16string name = utf8_to_utf16(std::to_string(i));
+      for (Prop& p : m->props)
+        if (p.key->gk == G_STR && static_cast<Str*>(p.key)->s == name) p.v = m->map[i]->v;
+    }
+  }
+}
+// Whether O has dense elements, which are then up to date.
+static inline bool has_elems(Object* o) {
+  if (o->cls == C_ARRAY) return true;
+  if (o->cls != C_ARGUMENTS) return false;
+  if (static_cast<Array*>(o)->mapped) sync_args(static_cast<Array*>(o));
+  return true;
+}
+// Element K of an arguments object was given V: its parameter gets it too, for the last time if CUT.
+static inline void write_through(Array* a, std::uint32_t i, const Value* v, bool cut) {
+  if (!a->mapped) return;
+  std::vector<Cell*>& map = static_cast<MapArgs*>(a)->map;
+  if (i >= map.size() || !map[i]) return;
+  if (v) map[i]->v = *v;
+  if (cut) map[i] = nullptr;
+}
 
 int StateImpl::get_own(Object* o, const Key& k, Value& out, std::uint8_t* flags) {
   if (o->is_proxy) return px_get_own(o, k, out, flags);
@@ -955,6 +988,7 @@ int StateImpl::put_prop(Value base, const Key& k, Value v, Value* setter) {
     if (p == o) {
       if (k.is_index && has_elems(o)) {
         Array* a = static_cast<Array*>(o);
+        write_through(a, k.index, &v, false);
         if (k.index < a->elems.size() && !a->elems[k.index].is_uninit()) {
           a->elems[k.index] = v;
           return 1;
@@ -1014,6 +1048,7 @@ bool StateImpl::delete_prop(Object* o, const Key& k, bool& ok) {
         ok = false;
         return true;
       }
+      write_through(a, k.index, nullptr, true);
       a->elems[k.index] = Value::uninit();
       return true;
     }
@@ -1037,6 +1072,7 @@ bool StateImpl::delete_prop(Object* o, const Key& k, bool& ok) {
     ok = false;
     return true;
   }
+  if (k.is_index && o->cls == C_ARGUMENTS) write_through(static_cast<Array*>(o), k.index, nullptr, true);
   remove_prop(o, atom);
   return true;
 }
@@ -1066,6 +1102,7 @@ bool StateImpl::define_own(Object* o, const Key& k, Value v, std::uint8_t flags)
   if (k.is_index && has_elems(o)) {
     Array* a = static_cast<Array*>(o);
     if (flags == P_ALL && !a->sparse) return store_elem(*this, a, k.index, v);
+    write_through(a, k.index, flags & P_ACCESSOR ? nullptr : &v, (flags & P_ACCESSOR) || !(flags & P_WRITABLE));
     // An element with attributes, or an accessor: kept as a property, with a hole in its place among the elements.
     if (k.index >= a->elems.size()) {
       if (!store_elem(*this, a, k.index, Value::uninit())) return false;
@@ -1526,14 +1563,21 @@ std::string StateImpl::inspect(Value v, int depth) {
 
 // ---- iteration ----
 
-void StateImpl::iter_step(IterObj* it, Value& out, bool& done) {
+static bool get_prop_at(StateImpl& I, Value o, std::size_t i, Value& v) {
+  v = Value();
+  return I.get_prop(o, I.key_index(static_cast<std::uint32_t>(i)), v) >= 0;
+}
+
+bool StateImpl::iter_step(IterObj* it, Value& out, bool& done) {
   done = false;
   switch (it->mode) {
     case IT_ARRAY: {
       Array* a = static_cast<Array*>(as_obj(it->target));
       if (it->pos >= a->elems.size()) break;
       std::size_t i = it->pos++;
-      Value v = a->elems[i].is_uninit() ? Value() : a->elems[i];
+      if (a->mapped) sync_args(a);
+      Value v = a->elems[i];
+      if (v.is_uninit() && it->what != IW_KEYS && !get_prop_at(*this, it->target, i, v)) return false;
       if (it->what == IW_KEYS) {
         out = Value::number(static_cast<double>(i));
       } else if (it->what == IW_VALUES) {
@@ -1544,7 +1588,7 @@ void StateImpl::iter_step(IterObj* it, Value& out, bool& done) {
         pair->elems[1] = v;
         out = ov(pair);
       }
-      return;
+      return true;
     }
     case IT_STRING: {
       const std::u16string& s = as_str(it->target)->s;
@@ -1554,7 +1598,7 @@ void StateImpl::iter_step(IterObj* it, Value& out, bool& done) {
       if (c >= 0xd800 && c < 0xdc00 && it->pos + 1 < s.size() && s[it->pos + 1] >= 0xdc00 && s[it->pos + 1] < 0xe000) n = 2;
       out = sv(new_str(s.substr(it->pos, n)));
       it->pos += n;
-      return;
+      return true;
     }
     case IT_MAP: {
       MapObj* m = static_cast<MapObj*>(as_obj(it->target));
@@ -1571,7 +1615,7 @@ void StateImpl::iter_step(IterObj* it, Value& out, bool& done) {
         pair->elems[1] = m->cls == C_SET ? e.k : e.v;
         out = ov(pair);
       }
-      return;
+      return true;
     }
     case IT_USER: break;  // stepped by iter_next
     case IT_TYPED: {
@@ -1590,7 +1634,7 @@ void StateImpl::iter_step(IterObj* it, Value& out, bool& done) {
         pair->elems[1] = v;
         out = ov(pair);
       }
-      return;
+      return true;
     }
     case IT_KEYS: {
       Object* o = as_obj(it->target);
@@ -1598,7 +1642,7 @@ void StateImpl::iter_step(IterObj* it, Value& out, bool& done) {
         Value k = it->keys[it->pos++];
         if (has_prop(o, key_of(as_str(k)))) {  // a key deleted during the loop is skipped
           out = k;
-          return;
+          return true;
         }
       }
       break;
@@ -1606,6 +1650,7 @@ void StateImpl::iter_step(IterObj* it, Value& out, bool& done) {
   }
   done = true;
   out = Value();
+  return true;
 }
 
 bool StateImpl::iter_open(Value v, IterObj*& out) {
@@ -1645,8 +1690,7 @@ bool StateImpl::iter_open(Value v, IterObj*& out) {
 
 bool StateImpl::iter_next(IterObj* it, Value& out, bool& done) {
   if (it->mode != IT_USER) {
-    iter_step(it, out, done);
-    return true;
+    return iter_step(it, out, done);
   }
   out = Value();
   done = true;
@@ -1694,7 +1738,7 @@ bool StateImpl::iterate(Value v, std::vector<Value>& out) {
     for (;;) {
       Value x;
       bool done;
-      iter_step(&tmp, x, done);
+      if (!iter_step(&tmp, x, done)) return false;
       if (done) return true;
       out.push_back(x);
     }
@@ -1714,7 +1758,7 @@ bool StateImpl::iterate(Value v, std::vector<Value>& out) {
       for (;;) {
         Value x;
         bool done;
-        iter_step(static_cast<IterObj*>(o), x, done);
+        if (!iter_step(static_cast<IterObj*>(o), x, done)) return false;
         if (done) return true;
         out.push_back(x);
       }
@@ -1795,6 +1839,11 @@ bool StateImpl::throw_type(const char* fmt, ...) {
   return throw_error("TypeError", "%s", buf);
 }
 
+static void* object_ctor_of(StateImpl& I) {
+  Prop* p = I.find_own(I.object_proto, I.intern_ascii("constructor"));
+  return p ? p->v.p : nullptr;
+}
+
 Result StateImpl::error_result() {
   Result r;
   if (!has_exc) return r;
@@ -1807,6 +1856,8 @@ Result StateImpl::error_result() {
     Value name, msg, st;
     Str* s;
     if (get(e, a_name, name) && name.t == T_STR) r.exc_type = utf16_to_utf8(as_str(name)->s);
+    else if (!has_exc && name.is_undefined() && get(e, intern_ascii("constructor"), name) && name.t == T_OBJ && name.p != object_ctor_of(*this) && get(name, a_name, name) && name.t == T_STR)
+      r.exc_type = utf16_to_utf8(as_str(name)->s);
     if (get(e, a_message, msg) && !msg.is_undefined() && to_str(msg, s)) r.message = utf16_to_utf8(s->s);
     else if (!has_exc && as_obj(e)->cls != C_ERROR) r.message = inspect(e, 1);
     if (get(e, a_stack, st) && st.t == T_STR) {
