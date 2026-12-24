@@ -977,9 +977,26 @@ been rebuilt since.
 - **`delegate` of a computed list** (`AssociationReflection.public_instance_methods - public_instance_methods`) builds one string of
   methods in an order that CRuby's method table gives. Each `def ... end` of such a string is a unit of its own
   (`ConstantScope.method_parts`), so the order need not match; a string with one unknown method defines none of them.
+- **Extensions beside the program.** The names of a linked extension's methods (`token`, `format`) are looked up at run time in every
+  call, so they must not be treated as names the program never defines: `Kernel#format` is the fallback of such a call.
+- **Struct factories.** `mark_struct_factories` finds the constants that name a class written `class X < Struct`, by lexical scope and
+  full name; their `new` is lowered as `Struct.new`, and `mrbbc_struct_new` checks the receiver when it runs. A class that is also
+  assigned, is a module elsewhere, or defines `new` is left out.
+- **Strings that read the caller's locals.** `class_eval <<~RUBY` sees the locals of the method that calls it, and a unit does not. In the
+  recorded boot only Faraday's `Options.memoized` does it, and `mrbbc-eval-units.rb` rewrites that one idiom.
+- **Finding the next stop.** A build of the prelude, the standard library's parts and one gem's parts takes about two minutes, against ten
+  for the 2400-part sample, and several gems can be tried at once.
+- **Plugins.** `Plugin::Instance#activate!` evaluates `plugin.rb` as a string, and that string requires the plugin's files in the middle of
+  its own classes. `--defer-evaluated` lists such files as `FILE#D`: each becomes a lambda in `MRBBC_DEFERRED_FILES` that the `require` runs
+  once. `plugin.rb` itself is an eval unit of kind `instance`; a class it writes without a scope gets a name of its own
+  (`MRBBC_OWN_<digest>_NAME`), as CRuby puts it in the instance's singleton class.
+- **Refinements** are not scoped: `refine` adds the methods to the class for all files, so one that replaces an existing method is refused.
+- **Keep-going probes.** Wrapping each part in a `begin`/`rescue` that prints the failure shows many blockers in one build. Most lines of
+  such a log follow from a few causes, so fix the first of each kind and build again.
 - **How far it goes.** A build of the first 2400 of 9398 parts loads Active Model, the whole of `ActiveRecord::Base`, net/protocol and the
   mail gem, and stops in the ffi gem (part 1108), whose extension was not linked then.
 
 Open: `lambda { }` in a program that defines a `lambda` method makes a plain block; `exit` and `abort` cannot be rescued as SystemExit;
 `Kernel#open`, `select`, `pp` and `printf` as functions; `undef_method` of `dup`/`hash` on an object with `method_missing` runs the builtin; `NoMethodError#name`; reopening Fiber or
-Method; UTF-8 in `String#inspect`; the extensions that are not linked (psych, prism, nokogiri, mini_racer, protobuf and others).
+Method; UTF-8 in `String#inspect`; `String#size` and `length` count bytes, not characters; an `OpenStruct` loads but `OpenStruct.new` with
+members stops at its alias of `define_singleton_method`; the extensions that are not linked (psych, prism, socket and others).

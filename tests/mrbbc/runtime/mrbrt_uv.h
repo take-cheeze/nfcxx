@@ -57,6 +57,7 @@ int mrbbc_uv_child_spawn(const MrbbcUvChildOpts *opts, int *pid);
 int mrbbc_uv_child_wait(int pid, int nohang, int *done_pid, int *status);
 int mrbbc_uv_getpid(void);
 int mrbbc_uv_symlink(const char *from, const char *to);
+int mrbbc_uv_link(const char *from, const char *to);
 int mrbbc_uv_writable_dir(const char *path);   /* 1: a directory files can be made in */
 int mrbbc_uv_mkdtemp(char *tmpl);              /* mkdtemp(3): the XXXXXX of tmpl is filled in */
 /* this process becomes the command (cwd, out_fd, err_fd, env, file and args of OPTS); returns the error when it cannot */

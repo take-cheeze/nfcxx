@@ -16,6 +16,7 @@
 #define _GNU_SOURCE 1
 #endif
 
+#include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <math.h>
@@ -345,6 +346,7 @@ int rb_big_sign(VALUE x);
 #define RBIGNUM_NEGATIVE_P(b) (rb_big_sign(b) == 0)
 #define BIGNUM_SIGN(b) rb_big_sign(b)
 size_t rb_absint_size(VALUE val, int *nlz_bits_ret);
+size_t rb_absint_numwords(VALUE val, size_t word_numbits, size_t *nlz_bits_ret);
 int rb_absint_singlebit_p(VALUE val);
 VALUE rb_big_cmp(VALUE x, VALUE y);
 VALUE rb_big_plus(VALUE x, VALUE y);
@@ -376,6 +378,7 @@ VALUE rb_complex_imag(VALUE cmp);
 #define RB_WARN_CATEGORY_EXPERIMENTAL 2
 #define RB_WARN_CATEGORY_PERFORMANCE 3
 void rb_category_warn(int category, const char *fmt, ...);
+void rb_category_warning(int category, const char *fmt, ...);
 /* CRuby's config.h: a function whose result depends only on its arguments (GCC's attribute) */
 #define PUREFUNC(x) __attribute__ ((__pure__)) x
 VALUE rb_Rational(VALUE num, VALUE den);
@@ -452,6 +455,8 @@ VALUE rb_define_module_under(VALUE outer, const char *name);
 VALUE rb_define_module_id_under(VALUE outer, ID id);
 VALUE rb_class_new(VALUE super);
 VALUE rb_module_new(void);
+VALUE rb_define_class_id(ID id, VALUE super);
+VALUE rb_define_module_id(ID id);
 void rb_include_module(VALUE klass, VALUE module);
 void rb_extend_object(VALUE obj, VALUE module);
 void rb_prepend_module(VALUE klass, VALUE module);
@@ -918,6 +923,7 @@ VALUE rb_time_num_new(VALUE timev, VALUE off);
 struct timeval rb_time_interval(VALUE num);
 struct timeval rb_time_timeval(VALUE time);
 struct timespec rb_time_timespec(VALUE time);
+struct timeval rb_time_timeval(VALUE time);
 VALUE rb_time_timespec_new(const struct timespec *ts, int offset);
 VALUE rb_rational_new(VALUE num, VALUE den);
 VALUE rb_complex_new(VALUE real, VALUE imag);

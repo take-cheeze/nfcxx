@@ -93,6 +93,7 @@ const SendRow kSendRows[] = {
     {"owner", 0, 0, 0, "mrbbc_method_query", "rrc", 1, ' '},
     {"receiver", 0, 0, 0, "mrbbc_method_query", "rrc", 2, ' '},
     {"to_proc", 0, 0, 0, "mrbbc_method_query", "rrc", 3, ' '},
+    {"source_location", 0, 0, 0, "mrbbc_method_query", "rrc", 4, ' '},
     // [] of no argument or of three or more: no Array, Hash or String builtin takes these, a Proc or a Method does
     {"[]", 0, 0, 0, "mrbbc_aref_any", "rvC", 0, 'u', "a"},
     {"[]", 0, 3, 14, "mrbbc_aref_any", "rvC", 0, 'u', "a"},
@@ -226,6 +227,7 @@ const SendRow kSendRows[] = {
     {"instance_variable_set", 0, 2, 2, "mrbbc_ivar_dyn", "rr12c", kIvarSet, ' '},
     {"instance_variable_defined?", 0, 1, 1, "mrbbc_ivar_dyn", "rr11c", kIvarDefined, ' '},
     {"const_get", 0, 1, 1, "mrbbc_const_get", "rr1", 0, ' '},
+    {"const_get", 0, 2, 2, "mrbbc_const_get2", "rr12", 0, ' '},
     {"round", 0, 0, 1, "mrbbc_round", "rrno", 0, ' '},
 };
 
@@ -642,6 +644,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // Class.new(superclass) { ... } and Struct.new(:a, ...) { ... } (class_exec_site): the new class, then its block run with
   // the class as self and its argument (mrbbc_class_new_blk, mrbbc_class_exec); a break out of the block is the call's value
   auto struct_kwinit = [&] {
+    // the class's name (struct_names): R[a+1]
+    if (sh.struct_sites.at({&c.irep, in.pc}).size() < n) c.line("(eval (call void &\"mrbbc_struct_named\" " + c.reg(a) + " " + c.reg(a + 1) + "))");
     if (k == 1) c.line("(eval (call void &\"mrbbc_struct_kwinit\" " + c.reg(a) + " " + c.reg(a + n + 2) + "))");
   };
   // Struct.new of member names known at run time (struct_dyn_site)
@@ -658,8 +662,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (name == "new" && has_blk && (k == 0 || sh.struct_sites.count({&c.irep, in.pc}) != 0) && sh.class_exec_sites.count({&c.irep, in.pc}) != 0) {
     const unsigned breg = block_reg(a, n, k);
     const auto site = sh.struct_sites.find({&c.irep, in.pc});
-    if (site != sh.struct_sites.end() && site->second.size() == n) {
-      c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + "))");
+    if (site != sh.struct_sites.end()) {
+      c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + " " + c.reg(a) + "))");
       for (const auto &m : site->second) {
         c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " " + sym_cstr(sh, std::get<0>(m)) + " " +
                sym_cstr(sh, std::get<0>(m) + "=") + " " + sym_cstr(sh, "@" + std::get<0>(m)) + " (const long " +
@@ -677,7 +681,21 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // Data.define(:a, ...) of literal members (Shared::data_sites): the class (mrbbc_data_define, which checks the receiver is
   // the builtin Data), each member's reader, then the literal block run as a class block (mrbbc_class_exec)
   if (name == "define" && k == 0 && sh.data_sites.count({&c.irep, in.pc}) != 0) {
-    const auto &members = sh.data_sites.at({&c.irep, in.pc});
+    const auto members = sh.data_sites.at({&c.irep, in.pc});
+    // a program with a `define` of its own (zendesk_api's Data): the receiver decides, and another one's is an ordinary call
+    std::string own;
+    if (sh.defined.count(name) != 0) {
+      own = done_label(c);
+      const std::string other = c.fresh();
+      const std::string core = c.fresh();
+      c.line("(let " + core + " int (call int &\"mrbbc_core_data_p\" " + c.reg(a) + "))");
+      c.line("(let " + other + " bool (eq int " + core + " (const int 0)))");
+      c.line("(if " + other + " (then");
+      sh.data_sites.erase({&c.irep, in.pc});
+      lower_send(c, sh, in, name, a, n, k, has_blk, mode, sfx + "own", closed_blk);
+      sh.data_sites[{&c.irep, in.pc}] = members;
+      c.line("(goto " + own + ")))");
+    }
     c.line("(eval (call void &\"mrbbc_data_define\" " + c.reg(a) + " " + c.reg(a) + "))");
     for (const auto &m : members) {
       c.line("(eval (call void &\"mrbbc_data_member\" " + c.reg(a) + " @\"" + symbol_data(sh, m.first) + "\" (const long " +
@@ -687,6 +705,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.line("(eval (call void &\"mrbbc_class_exec\" " + c.reg(a) + " " + c.reg(block_reg(a, n, 0)) + "))");
       emit_block_site(c, c.reg(a), in.pc + in.len);
     }
+    if (!own.empty()) c.line("(label " + own + ")");
     return;
   }
   // Module#ruby2_keywords(names...) (a `class << self` body's call is an explicit one on the singleton class), nil, and
@@ -754,7 +773,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // recv.call(args, **kw) of a block value or a Method (Proc#call with keyword arguments): mrbbc_call_kw runs a block (its
   // keyword parameters take them), or gives the number of the program method of a Method, called here with the keyword flag
   // (recv[args, **kw] too, when it has an argument: a Proc's or a Method's [] is its call)
-  if ((name == "call" || (name == "[]" && n >= 1)) && k != 0 && !has_blk && !dispatch) {
+  const auto proc_call_kw = [&] {
     const CallArgs ca = emit_call_args(c, "ckargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, k);
     const std::string id = c.fresh(), go = c.fresh();
     sh.param_shapes = true;
@@ -766,6 +785,36 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(if " + go + " (then) (else (eval (call void &\"mrbbc_user_call_kw\" " + id + " " + c.reg(a) + " " + ca.argv + " " +
            nb + " " + ca.argc + " " + ca.kw + "))))");
     emit_unwind_check(c);
+  };
+  if ((name == "call" || (name == "[]" && n >= 1)) && k != 0 && !has_blk && !dispatch) {
+    proc_call_kw();
+    return;
+  }
+  // The same, and recv.call(*args) with or without a block, in a program with a `call` (or `[]`) of its own: a Proc or a Method answers
+  // before the program's methods are looked up (mrbbc_proc_p: one that the program gives Proc itself goes the way of the others)
+  static const std::string kNotProc = "np";
+  if (dispatch && mode == SendMode::kDirect && ((name == "call" && (k != 0 || n == 15)) || (name == "[]" && n >= 1 && k != 0)) &&
+      !(has_blk && k != 0) && sfx.find(kNotProc) == std::string::npos) {
+    const std::string proc_done = done_label(c);
+    const std::string blk = c.fresh(), is_blk = c.fresh();
+    c.line("(let " + blk + " int (call int &\"mrbbc_proc_p\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\"))");
+    c.line("(let " + is_blk + " bool (ne int " + blk + " (const int 0)))");
+    c.line("(if " + is_blk + " (then");
+    if (k != 0) {
+      proc_call_kw();
+    } else {
+      const CallArgs ca = emit_call_args(c, "pcargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
+      if (has_blk) {
+        c.line("(eval (call void &\"mrbbc_blk_call_blk\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " + c.reg(block_reg(a, n, 0)) + "))");
+        emit_block_site(c, c.reg(a), in.pc + in.len);
+      } else {
+        c.line("(eval (call void &\"mrbbc_blk_call\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");
+        emit_unwind_check(c);
+      }
+    }
+    c.line("(goto " + proc_done + ")))");
+    lower_send(c, sh, in, name, a, n, k, has_blk, mode, sfx + kNotProc, closed_blk);
+    c.line("(label " + proc_done + ")");
     return;
   }
   int code = 0, op = 0;
@@ -1022,8 +1071,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?" || name == "readable?")) ||
        name == "puts" || name == "print" || (name == "flush" && n == 0) || (name == "binmode" && n == 0) ||
        (name == "sync=" && n == 1) || (n == 0 && (name == "close" || name == "closed?" || name == "rewind")) ||
-       // an open File's flock(op), fsync, fileno, stat, lstat and chmod(mode), and readline of a File.open's IO (not Kernel#readline)
-       (name == "flock" && n == 1) || (n == 0 && (name == "fsync" || name == "fileno" || name == "stat" || name == "lstat")) || (name == "chmod" && n == 1) ||
+       // an open File's flock(op), fsync, fileno, tty?, stat, lstat and chmod(mode), and readline of a File.open's IO (not Kernel#readline)
+       (name == "flock" && n == 1) || (n == 0 && (name == "fsync" || name == "fileno" || name == "tty?" || name == "isatty" || name == "stat" || name == "lstat")) || (name == "chmod" && n == 1) ||
        (name == "reopen" && (n == 1 || n == 2) && mode != SendMode::kSelf) ||
        (name == "readline" && n == 0 && mode != SendMode::kSelf));
   // a builtin of one class at a count outside its arity (String's bytesize, Array's pop, ...): mrbbc_arity_fail raises the
@@ -1060,7 +1109,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
              // (a NoMethodError) instead of refused, and the next round has the methods
              std::getenv("MRBBC_LOWER_UNKNOWN_SENDS") == nullptr &&
              // a __core__ call of a form no builtin entry has (min(n) { }): the runtime's by name, or its NoMethodError
-             !g_in_core_call && name.rfind("__super__", 0) != 0)
+             // (nor of a core method that only the prelude has: its __super__ method, found at run time)
+             !g_in_core_call && name.rfind("__super__", 0) != 0 && core_super_name(sh, name).empty())
       refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
     dispatch = true;
   }
@@ -1109,7 +1159,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.line("  " + sret_ask(c, om, name) + method_call(sh, om, ca.argv, c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw));
       c.line(") (else");
     }
-    c.line("  (eval (call void &\"mrbbc_no_method\" " + ca.argv + " @\"" + symbol_data(sh, name) + "\"))");
+    if (method_missing_forwards(sh, n)) method_missing_line(c, sh, name, c.reg(a), ca, blk, k);  // (NoMethodError without one)
+    else c.line("  (eval (call void &\"mrbbc_no_method\" " + ca.argv + " @\"" + symbol_data(sh, name) + "\"))");
     for (std::size_t i = 0; i < owner_arms.size(); ++i) c.line("))");
     emit_unwind_check(c);
     return;
@@ -1232,9 +1283,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (is_new && !(new_blk_args && array_new_blk)) {
     if (is_compile) c.line("(eval (call void &\"mrbbc_regexp_compile_check\" " + c.reg(a) + "))");
     const auto site = sh.struct_sites.find({&c.irep, in.pc});
-    if (site != sh.struct_sites.end() && !has_blk && site->second.size() == n) {
+    if (site != sh.struct_sites.end() && !has_blk) {
       // Struct.new of the literal members: the class, then each member's reader and writer (mrbbc_struct_member)
-      c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + "))");
+      c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + " " + c.reg(a) + "))");
       for (const auto &m : site->second) {
         c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " " + sym_cstr(sh, std::get<0>(m)) + " " +
                sym_cstr(sh, std::get<0>(m) + "=") + " " + sym_cstr(sh, "@" + std::get<0>(m)) + " (const long " +
@@ -1496,11 +1547,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (compact) {
     compact_miss = mode == SendMode::kDirect || mode == SendMode::kSelf ? 2 : 3;
   } else if ((mode == SendMode::kDirect || mode == SendMode::kSelf) &&
-             (name == "new" || !core_super_name(sh, name).empty() || (!has_blk && k == 0 && n >= 1 && module_op_name(name)) ||
+             (name == "new" || !core_super_name(sh, name).empty() || core_module_method(sh, name) || (!has_blk && k == 0 && n >= 1 && module_op_name(name)) ||
               (n == 15 && k == 0 && (name == "class_eval" || name == "module_eval" || name == "class_exec" || name == "module_exec")) ||
               (!has_blk && k == 0 && (host_class_method("File", name, n, k) || host_class_method("Dir", name, n, k) ||
                                       host_class_method("FileUtils", name, n, k))))) {
-    // a core method called in a form no builtin call takes ({}.merge(a, b)): its __super__ method, NoMethodError without one
+    // a core method called in a form no builtin call takes ({}.merge(a, b)): its __super__ method, or the one that the program gives
+    // to Enumerable (a splat's inject(*args)), NoMethodError without one
     // (or a class method of File, Dir or FileUtils on a constant that may be the program's, see host_class_call; or a Module method
     // of a class in a program that has a method of the name elsewhere, see module_op_call)
     const CallArgs ca = emit_call_args(c, "csargv" + pc, c.reg(a), a, n, k);
@@ -1905,8 +1957,8 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
     c.line("(let " + id + " int (call int &\"mrbbc_find_dyn\" " + c.reg(a) + " $\"" + slot + "\" " + ca.argc + " " + ca.kw +
            " (const int " + pub + ")))");
     c.line("(let " + missing + " bool (lt.s int " + id + " (const int 0)))");
-    c.line("(if " + missing + " (then (eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot +
-           "\" (const int " + pub + ")))))");
+    c.line("(if " + missing + " (then (eval (call void &\"mrbbc_send_core_dyn\" " + c.reg(a) + " " + ca.argv + " " +
+           c.reg(block_reg(a, n - 1, 0)) + " " + ca.argc + " " + ca.kw + " $\"" + slot + "\" (const int " + pub + ")))))");
     c.line("(eval (call void &\"mrbbc_user_call\" " + id + " " + c.reg(a) + " " + ca.argv + " " +
            c.reg(block_reg(a, n - 1, 0)) + " " + ca.argc + "))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
@@ -1960,6 +2012,9 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
            ca.argv + " " + nil_block(c, "dynnil" + c.uniq()) + " " + ca.argc + " " + ca.kw + "))");
     c.line(") (else");
   }
+  // no table has the name: a core method's __super__ method (Hash#merge of `reduce(:merge)`), else the error
+  const std::string core = "(eval (call void &\"mrbbc_send_core_dyn\" " + c.reg(a) + " " + pa.argv + " " + pnil + " " + pa.argc + " " +
+                           pa.kw + " $\"" + slot + "\" (const int " + num(mode == SendMode::kPublic ? 1 : 0) + ")))";
   if ((n == 1 || n == 2) && !has_blk) {
     // a name none of the above is: the runtime's by-name tables of the builtins of no argument and of one answer
     // (mrbbc_send_zero_dyn, mrbbc_send1_dyn: `mod.send(method, module)` with method known only at run time)
@@ -1968,14 +2023,13 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
            c.reg(a) + " $\"" + slot + "\"" + (n == 2 ? " " + c.reg(a + 2) : std::string()) + "))");
     emit_unwind_check(c);
     c.line("(let " + no + " bool (eq int " + ok + " (const int 0)))");
-    c.line("(if " + no + " (then (eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot + "\" (const int " +
-           num(mode == SendMode::kPublic ? 1 : 0) + ")))))");
+    c.line("(if " + no + " (then " + core + "))");
   } else {
-    c.line("(eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot + "\" (const int " +
-           num(mode == SendMode::kPublic ? 1 : 0) + ")))");
+    c.line(core);
   }
   if (dyn) c.line("))");
   for (std::size_t i = 0; i < open; ++i) c.line("))");
+  emit_unwind_check(c);
   c.line(") (else");
   c.line("(eval (call void &\"mrbbc_user_call\" " + pid + " " + c.reg(a) + " " + pa.argv + " " + pnil + " " + pa.argc + "))");
   emit_unwind_check(c);

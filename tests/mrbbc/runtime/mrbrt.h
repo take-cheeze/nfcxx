@@ -354,6 +354,7 @@ int mrbbc_find_init(const MV *obj, long argc, long kw);
  * the one the TDEF gave). home identifies the defining invocation, also for a SUPER in its block; an alias uses that
  * invocation's installing class. It returns -1 for the builtin initialize, which mrbbc_super_builtin answers with nil. */
 int mrbbc_find_super(const MV *self, int method, const char *name, long argc, long kw, const MV *home);
+int mrbbc_find_super_of(const MV *self, const MV *target, int singleton, const char *name, long argc, long kw);
 void mrbbc_no_super(void) __attribute__((noreturn));
 
 /* A call of the program's method number id from the runtime (the operators, to_s and inspect of an instance of a program
@@ -433,7 +434,11 @@ void mrbbc_list_all_objects(void);
 /* the socket calls of closed_world_prelude.rb (a host runtime only: MRBBC_LIBUV) */
 void mrbbc_sock(MV *dst, MV *argv, long argc);
 void mrbbc_each_object(MV *dst, const MV *recv, const MV *mod, long argc, const MV *blk);
+/* the block value of `call(&obj)`, in place: an object with a to_proc of its own becomes the Proc it gives */
+void mrbbc_blk_pass(MV *blk);
 void mrbbc_to_enum(MV *ret, MV *argv, long argc);
+/* the answer of an alias of block_given? for the calling frame */
+void mrbbc_note_block(const MV *self, const char *name, const MV *given);
 void mrbbc_to_enum_kw(MV *ret, MV *argv, long argc);
 void mrbbc_to_enum_kw_size(MV *ret, MV *argv, long argc, const MV *blk);
 /* to_enum(:m, args) { size }: the enumerator keeps the block, which Enumerator#size calls */
@@ -454,7 +459,7 @@ int mrbbc_send1_dyn(MV *dst, const MV *recv, const MV *name, const MV *arg);
 int mrbbc_enum_named(MV *ret, const MV *recv, const MV *name, const MV *blk);
 int mrbbc_is_nil_value(const MV *v);
 /* Method#arity, owner and receiver, and to_proc (a Method or a Proc itself). */
-enum mrbbc_method_query { MRBBC_MQ_ARITY, MRBBC_MQ_OWNER, MRBBC_MQ_RECEIVER, MRBBC_MQ_TO_PROC };
+enum mrbbc_method_query { MRBBC_MQ_ARITY, MRBBC_MQ_OWNER, MRBBC_MQ_RECEIVER, MRBBC_MQ_TO_PROC, MRBBC_MQ_SOURCE_LOCATION };
 void mrbbc_method_query(MV *dst, const MV *recv, int which);
 /* Proc#arity (which 0), parameters (1) and lambda? (2), and Method#arity and parameters, from the lowered module's parameter
  * lists (bshapes: mrbbc_blk_shapes, a line per block; mshapes: mrbbc_meth_shapes, a line per method; mrb_lower.cpp's
@@ -1155,6 +1160,7 @@ void mrbbc_attr_dyn(MV *dst, const MV *self, const MV *argv, long argc, int kind
 void mrbbc_dyn_attr_call(MV *ret, MV *argv, int writer);
 int mrbbc_dyn_attr_find(const MV *recv, const MV *name, long argc, int pub);
 void mrbbc_const_get(MV *dst, const MV *mod, const MV *name);
+void mrbbc_const_get2(MV *dst, const MV *mod, const MV *name, const MV *inherit);
 /* dst = recv.round(digits) for an Integer or a Float (n is 0 for round with no argument, and digits is then unused; else 1).
  * dst may alias recv. */
 void mrbbc_round(MV *dst, const MV *recv, long n, const MV *digits);
@@ -1481,7 +1487,9 @@ void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass);
 void mrbbc_between(MV *dst, const MV *recv, const MV *lo, const MV *hi);
 void mrbbc_ary_each_with_index(MV *dst, const MV *recv);
 /* Struct.new of literal members: the class (mrbbc_struct_new), then each member's reader and writer (mrbbc_struct_member). */
-void mrbbc_struct_new(MV *dst);
+void mrbbc_struct_new(MV *dst, const MV *recv);
+/* Struct.new("Name", ...): cls is the constant Struct::Name */
+void mrbbc_struct_named(const MV *cls, const MV *name);
 void mrbbc_struct_member(const MV *cls, const char *name, const char *setter, const char *ivar, long get_id, long set_id);
 /* File.open of a path (and mode) with a block: the block gets an IO of the file's content (mrbbc_file_open). Without a block
  * (blk nil; a reading mode only) the value is that IO, open. */
@@ -1521,6 +1529,9 @@ void mrbbc_eval_blk_val(MV *dst, MV *argv, long argc, const MV *blk, int kind, c
 /* Data.define(:a, ...): the class (mrbbc_data_define, recv the builtin Data), then each member's reader (mrbbc_data_member);
  * members of a Data or Struct class or instance, Data#with(**kw) (argv: the receiver, then argc arguments and the keyword
  * hash when kw is 1), and the value of a SUPER whose lookup found no program method (nil, or a Data's or Struct's builtin) */
+int mrbbc_proc_p(const MV *recv, const char *name); /* whether recv is a Proc or a Method whose core method of the name no class
+                                                      * of the program replaces, in a program with methods of the name */
+int mrbbc_core_data_p(const MV *recv); /* whether recv is the builtin Data, in a program with a `define` of its own */
 void mrbbc_data_define(MV *dst, const MV *recv);
 void mrbbc_data_member(const MV *cls, const char *name, long get_id);
 void mrbbc_data_members(MV *dst, const MV *recv);

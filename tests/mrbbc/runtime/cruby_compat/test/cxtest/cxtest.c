@@ -309,6 +309,19 @@ static VALUE cx_gc_words(VALUE self) {
   return r;
 }
 
+/* rb_call_super: into a program's method (a module prepended to a program's class), another C method, and a singleton's */
+static VALUE loud_greet(int argc, VALUE *argv, VALUE self) {
+  return rb_str_append(rb_str_dup(rb_call_super(argc, argv)), rb_str_new_cstr("!"));
+}
+static VALUE counter3_init(VALUE self) {
+  VALUE three = INT2FIX(3);
+  return rb_call_super(1, &three);
+}
+static VALUE counter4_s_make(VALUE self, VALUE n) {
+  n = INT2FIX(FIX2INT(n) * 2);
+  return rb_call_super(1, &n);
+}
+
 void Init_cxtest(void) {
   id_call = rb_intern("call");
   id_to_s = rb_intern("to_s");
@@ -369,4 +382,13 @@ void Init_cxtest(void) {
   rb_define_attr(cPoint, "x", 1, 0);
   rb_define_attr(cPoint, "y", 1, 1);
   rb_define_method(cPoint, "norm1", point_norm1, 0);
+  rb_define_method(cPoint, "format", point_norm1, 0);
+
+  VALUE mLoud = rb_define_module_under(mCx, "Loud");
+  rb_define_method(mLoud, "greet", loud_greet, -1);
+  rb_define_method(mLoud, "missing_super", loud_greet, -1);
+  VALUE cCounter3 = rb_define_class_under(mCx, "Counter3", cCounter);
+  rb_define_method(cCounter3, "initialize", counter3_init, 0);
+  VALUE cCounter4 = rb_define_class_under(mCx, "Counter4", cCounter);
+  rb_define_singleton_method(cCounter4, "make", counter4_s_make, 1);
 }

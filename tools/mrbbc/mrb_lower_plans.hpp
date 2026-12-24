@@ -328,18 +328,40 @@ bool core_self_method(const Shared &sh, const mrb::Irep *method) {
   const auto cls = sh.method_class.find(method);
   if (cls == sh.method_class.end()) return false;
   const std::string owner = sclass_base(body_cref(sh, cls->second));
-  std::vector<std::string> chain;
   if (kCore.count(owner) != 0) return true;
+  // (the walk reads every class of the program for each step: kept by class, for as long as no class is recorded)
+  const std::array<std::size_t, 3> classes = {sh.class_super.size(), sh.mixin_bodies.size(), sh.lexical.size()};
+  if (sh.core_owner_classes != classes) {
+    sh.core_owner_classes = classes;
+    sh.core_owner.clear();
+  }
+  const auto known = sh.core_owner.find(owner);
+  if (known != sh.core_owner.end()) return known->second;
+  std::vector<std::string> chain;
   class_chain(sh, owner, chain);
-  return std::any_of(chain.begin(), chain.end(), [&](const std::string &c) { return c != "Object" && c != "Kernel" && kCore.count(c) != 0; });
+  const bool core = std::any_of(chain.begin(), chain.end(), [&](const std::string &c) { return c != "Object" && c != "Kernel" && kCore.count(c) != 0; });
+  sh.core_owner.emplace(owner, core);
+  return core;
+}
+
+// whether a class body of the program is Enumerable's or Comparable's: the modules whose methods a core value's lookup passes
+// over for its class's builtin of the name
+bool core_module_body(const Shared &sh, const mrb::Irep *body) {
+  const std::string owner = body_cref(sh, body);
+  return owner == "Enumerable" || owner == "Comparable";
+}
+// whether one of them defines a builtin's name (mrbbc_send_core runs it for a form that no builtin call takes)
+bool core_module_method(const Shared &sh, const std::string &name) {
+  if (sh.defined.count(name) == 0 || !mruby_builtin_name(name)) return false;
+  return std::any_of(sh.class_defined.begin(), sh.class_defined.end(),
+                     [&](const auto &body) { return body.second.count(name) != 0 && core_module_body(sh, body.first); });
 }
 
 bool self_builtin(const std::string &name, unsigned n, bool has_blk = false) {
   SendMode mode = SendMode::kDirect;
   if (send_family(name, mode)) return n >= 1;
-  if (name == "instance_variable_get" || name == "instance_variable_defined?" || name == "const_get" ||
-      name == "remove_const")
-    return n == 1;
+  if (name == "instance_variable_get" || name == "instance_variable_defined?" || name == "remove_const") return n == 1;
+  if (name == "const_get") return n == 1 || n == 2;
   if (name == "instance_variable_set") return n == 2;
   // Exception#message of self, in a program's exception class (JsonApiKit's Tuple::InvalidResult#convert_names); a self
   // that is not an exception raises the NoMethodError at run time
@@ -728,18 +750,19 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     // the module's file names, NUL-separated, and the function's line register (mrbrt.h, MrbbcGCFrame's pos_file and
     // pos_line), for mrbbc_source_positions; a region's record keeps them NULL, as the runtime set them. A call's store
     // says which file (the SEND case).
-    std::string file;
-    if (c.sh.dbg_filenames != nullptr)
-      for (const std::string &f : *c.sh.dbg_filenames) file += f + std::string(1, '\0');
-    if (!file.empty()) {
-      // an empty name ends the files; the frame labels follow (Shared::bt_labels)
-      file += std::string(1, '\0');
-      for (const std::string &l : c.sh.bt_labels) file += l + std::string(1, '\0');
-    }
-    if (!file.empty() && mrb::dbg_line(c.irep, 0, nullptr) >= 0) {
+    const bool files = c.sh.dbg_filenames != nullptr && !c.sh.dbg_filenames->empty();
+    if (files && mrb::dbg_line(c.irep, 0, nullptr) >= 0) {
+      if (c.sh.position_names.empty()) {  // (one string for every function, long in a large program)
+        std::string file;
+        for (const std::string &f : *c.sh.dbg_filenames) file += f + std::string(1, '\0');
+        // an empty name ends the files; the frame labels follow (Shared::bt_labels)
+        file += std::string(1, '\0');
+        for (const std::string &l : c.sh.bt_labels) file += l + std::string(1, '\0');
+        c.sh.position_names = symbol_data(c.sh, file);
+      }
       const std::string pf = c.fresh(), pl = c.fresh(), lr = c.fresh();
       out << "  (let " << pf << " (ptr (ptr unsigned_char)) (offset $\"gcf\" " << 9 * g_pointer_bytes << "))\n";
-      out << "  (store (ptr unsigned_char) " << pf << " @\"" << symbol_data(c.sh, file) << "\")\n";
+      out << "  (store (ptr unsigned_char) " << pf << " @\"" << c.sh.position_names << "\")\n";
       out << "  (let " << lr << " (ptr unsigned_char) (offset " << base << " " << kV() * (frame_regs - 1) << "))\n";
       out << "  (let " << pl << " (ptr (ptr unsigned_char)) (offset $\"gcf\" " << 10 * g_pointer_bytes << "))\n";
       out << "  (store (ptr unsigned_char) " << pl << " " << lr << ")\n";

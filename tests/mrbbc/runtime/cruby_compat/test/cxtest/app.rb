@@ -104,3 +104,20 @@ show('proc as block') { [1, 2].map(&pr) }
 show('catch') { [Cx.catch_it(nil), Cx.catch_it(42)] }
 show('throw from C') { catch(:tag) { Cx.throw_it(:tag, 'thrown'); :no } }
 show('gc words') { Cx.gc_words }
+
+class Greeter
+  prepend Cx::Loud
+  def greet(name, mark = nil) = "hi #{name}#{mark}#{yield if block_given?}"
+end
+show('super into Ruby') { [Greeter.new.greet('a'), Greeter.new.greet('b', '?') { ' ok' }] }
+show('super without one') { Greeter.new.missing_super rescue $!.message.sub(/ for .*/, '') }
+show('super into C') { Cx::Counter3.new.incr.count }
+show('super of a singleton') { Cx::Counter4.make(4).count }
+show('Kernel#format beside an extension\'s') { (1..2).map { |x| format('%02d', x) } }
+
+# an accessor made at run time of a name an extension defines (norm1), read by a self call
+KEYS = %i[norm1 other].freeze
+Pair = Struct.new(*KEYS) do
+  def both = [norm1, other]
+end
+show('run-time accessor beside an extension\'s name') { [Pair.new(1, 2).both, Pair.new(3).norm1] }

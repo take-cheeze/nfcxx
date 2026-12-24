@@ -3705,7 +3705,7 @@ module MrbcRb
         else
           raise Unsupported, 'multibyte character literal' if node.opening == '?' && !node.content.ascii_only? # the fork's lexer reads one byte
 
-          emit(@frozen_strings ? :FSTRING : :STRING, dst, pool_index([:str, node.unescaped.b]))
+          long_literal?(node.unescaped) ? long_literal_into(node.unescaped, dst) : emit(@frozen_strings ? :FSTRING : :STRING, dst, pool_index([:str, node.unescaped.b]))
         end
       when Prism::SymbolNode then emit(:LOADSYM, dst, sym_index(node.unescaped.to_sym))
       when Prism::ConstantReadNode then emit(:GETCONST, dst, sym_index(node.name))
@@ -4138,11 +4138,12 @@ module MrbcRb
       @line_moved = true if heredoc && @line != line
       @line = @zero_nodes&.key?(node) ? 0 : line
       if @frozen_strings && parts.all? { |kind, _| kind == :lit }
-        return emit(:FSTRING, dst, pool_index([:str, parts.map(&:last).join.b]))
+        text = parts.map(&:last).join
+        return long_literal?(text) ? long_literal_into(text, dst) : emit(:FSTRING, dst, pool_index([:str, text.b]))
       end
 
       # A single literal is a plain string load, folded into a local like any other (gen_move).
-      return emit(:STRING, dst, pool_index([:str, parts[0][1]])) if parts.size == 1
+      return emit(:STRING, dst, pool_index([:str, parts[0][1]])) if parts.size == 1 && !long_literal?(parts[0][1])
 
       saved = @in_heredoc
       @in_heredoc = heredoc
@@ -4153,7 +4154,18 @@ module MrbcRb
       end
     end
 
+    # A literal that a pool entry's 16-bit length cannot hold (mrbc refuses the program): the --mruby41 mode builds it from
+    # pieces, so it is not frozen under `# frozen_string_literal: true`.
+    POOL_STRING_MAX = 0xffff
+
+    def long_literal?(text) = MrbcRb.options[:mruby41] && text.bytesize > POOL_STRING_MAX
+
+    def long_literal_into(text, dst)
+      built_into(dst) { |base| dstr_at([[:lit, text]], base) }
+    end
+
     def dstr_at(parts, base)
+      parts = parts.flat_map { |kind, v| kind == :lit && long_literal?(v) ? v.b.scan(/.{1,#{POOL_STRING_MAX}}/mn).map { |piece| [:lit, piece] } : [[kind, v]] }
       parts.each_with_index do |(kind, v), i|
         reg = i.zero? ? base : base + 1
         if kind == :lit
@@ -6136,6 +6148,8 @@ module MrbcRb
         when :float
           [5].pack('C') + value # IREP_TT_FLOAT: the double, little endian
         when :str
+          raise Unsupported, "string literal of #{value.bytesize} bytes" if value.bytesize > POOL_STRING_MAX
+
           # A string: tag 0, its length, its bytes and a NUL (dump.c's default case).
           [0].pack('C') + [value.bytesize].pack('n') + value + "\0".b
         else raise Error, "unknown pool entry: #{entry.inspect}"

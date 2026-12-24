@@ -3,7 +3,7 @@
 
 # The closed-world SOURCE LIST of the Discourse production boot: the app, its plugins and every Gemfile dependency the boot loads.
 #
-#   ruby scripts/discourse-world-sources.rb [--manifest FILE] [--native-requires DIR] [--missing-features FILE] [--split-requires] [-o sources.txt]
+#   ruby scripts/discourse-world-sources.rb [--manifest FILE] [--native-requires DIR] [--missing-features FILE] [--gem-specs FILE] [--split-requires] [--defer-evaluated] [-o sources.txt]
 #
 # Reads the manifest scripts/discourse-discover.sh writes (default build/discourse-discovery/manifest.json) and prints the Ruby
 # files of its loaded features in load order, one absolute path a line, after the closed-world prelude. The exclusions are
@@ -121,12 +121,124 @@ module DiscourseWorldSources
     files.each_with_index.flat_map { |file, at| [*parts.fetch(at, []).sort_by.with_index { |(start, _), i| [start, i] }.map(&:last), whole.fetch(at, file)] }
   end
 
+  # The modules that Zeitwerk makes for a directory without a file of its own (lib/second_factor/ => SecondFactor), as {name => the
+  # index of the first file that needs it}: a file of the directory opens a constant in it (class SecondFactor::AuthManager), and no
+  # file before it opens the module. One that some file opens as a class, or assigns, is that file's.
+  def self.implicit_namespaces(files)
+    require 'prism'
+    opened = {} # name => the index and line of the first `module NAME`
+    other = {}
+    needs = []
+    parsed = Hash.new { |all, path| all[path] = Prism.parse_file(path).value.statements }
+    files.each_with_index do |entry, at|
+      path, lines = entry.delete_suffix('#D').split('#L')
+      first, last = lines ? lines.split('-').map(&:to_i) : [1, Float::INFINITY]
+      directory = "/#{File.dirname(path).delete('_').downcase}/"
+      walk = lambda do |node, nesting|
+        next if node.nil? || node.location.start_line > last || node.location.end_line < first
+
+        case node
+        when Prism::ModuleNode, Prism::ClassNode
+          written = node.constant_path.slice
+          next unless written.match?(/\A[\w:]+\z/) # (class << self, class self::Name)
+
+          outer = written.start_with?('::') ? [] : nesting
+          names = written.delete_prefix('::').split('::')
+          full = [*outer, *names]
+          1.upto(names.size - 1) do |n|
+            # (Policy::CanManage in module Workflows is Workflows::Policy's when that is the directory)
+            levels = outer.size.downto(0).map { |k| [*outer.first(k), *names.first(n)].join('::') }
+            depth = levels.index { |name| directory.include?("/#{name.gsub('::', '/').downcase}/") } or next
+            needs << [levels[0..depth], [at, node.location.start_line]]
+          end
+          node.is_a?(Prism::ModuleNode) ? opened[full.join('::')] ||= [at, node.location.start_line] : other[full.join('::')] = true
+          walk.(node.body, full)
+        when Prism::ConstantWriteNode then other[[*nesting, node.name].join('::')] = true
+        when Prism::DefNode then nil
+        else node.compact_child_nodes.each { |child| walk.(child, nesting) }
+        end
+      end
+      walk.(parsed[path], [])
+    end
+    needs.each_with_object({}) do |(names, at), found|
+      next if names.any? { |name| other[name] || found[name] || (opened.fetch(name, at) <=> at) < 0 }
+
+      # (the file itself may open the outer modules, but this one's source stands before the file)
+      outer = names.last.split('::')
+      outer.each_index.map { |i| outer[0..i].join('::') }.each do |name|
+        found[name] ||= at.first unless other[name] || opened.fetch(name, at).first < at.first
+      end
+    end
+  end
+
+  # files with a one-line source in directory before the first file that needs each of implicit_namespaces
+  def self.with_namespaces(files, directory)
+    stubs = Hash.new { |h, k| h[k] = [] }
+    implicit_namespaces(files).each do |name, at|
+      stub = File.join(directory, "namespace_#{name.gsub('::', '__')}.rb")
+      File.write(stub, "# frozen_string_literal: true\nmodule #{name}; end\n")
+      stubs[at] << stub
+    end
+    files.each_with_index.flat_map { |file, at| [*stubs.fetch(at, []), file] }
+  end
+
+  # The files that an evaluated string of an instance loads (a plugin.rb, Plugin::Instance#activate!), and those they load in turn: they
+  # run when the string's unit requires them (FILE#D, mrbc_rb's file_part.rb), since they read what the string defined before.
+  def self.deferred_paths(data)
+    rows = data.fetch('compilations', [])
+    loaders = rows.filter_map { |c| c['path'] if c['kind'] == 'eval' && c['receiver_kind'] == 'instance' }.to_h { |path| [path, true] }
+    rows.each_with_object({}) do |c, found|
+      # (a file's load is recorded after its loader's)
+      found[c['path']] = loaders[c['path']] = true if c['kind'] == 'file' && loaders.key?(c['caller'])
+    end
+  end
+
   # [files, dropped {reason => count}]. missing_features: a file to write missing_source to, which stands after the prelude.
+  # A stub whose next file requires the extension by its name is left out: nothing stands between them, and that file starts the
+  # extension where CRuby does, in the middle of its own code (racc/parser.rb requires racc/cparse, whose Init names Racc::Parser, in
+  # the body of that class).
+  def self.drop_own_requires(files, native_requires)
+    stubs = files.each_cons(2).filter_map do |stub, file|
+      next unless File.dirname(stub) == native_requires
+      name = File.read(stub)[/^require "(.*)"$/, 1]
+      stub if name && File.read(file, encoding: Encoding::UTF_8).match?(/^\s*require\s*\(?\s*(['"])#{Regexp.escape(name)}(\.so)?\1/)
+    end
+    files.reject! { |f| stubs.include?(f) }
+  end
+
+  # Kernel#gem of a program whose gems are the bundle's: true for one of them that meets the requirements (pg's `gem "pg", "~> 1.1"`)
+  GEM_FUNCTION = <<~RUBY
+    module Kernel
+      def gem(name, *requirements)
+        Gem::Specification.find_by_name(name, *requirements)
+        true
+      end
+      private :gem
+    end
+  RUBY
+
+  # The source that gives the program's Gem.loaded_specs the gems of the bundle (closed_world_prelude.rb's Gem::Specification): the name,
+  # version, directory and require paths of each gemspec under gemroot. A gem asks for its own at load (mini_racer.rb finds its
+  # extension with it, anonymous_loader.rb the files it evaluates).
+  def self.specs_source(gemroot)
+    files = [*Dir["#{gemroot}/specifications/*.gemspec"], *Dir["#{gemroot}/bundler/gems/*/*.gemspec"]].sort
+    rows = files.filter_map do |file|
+      spec = Gem::Specification.load(file) or next
+      # (a gem of a git repository is where its gemspec is)
+      dir = file.include?('/bundler/gems/') ? File.dirname(file) : spec.full_gem_path
+      paths = spec.require_paths.map { |path| path.sub('/bundler/gems/extensions/', '/bundler/extensions/') }
+      "Gem::Specification.closed(#{spec.name.dump}, #{spec.version.to_s.dump}, #{dir.dump}, #{paths.inspect})\n"
+    end
+    "# frozen_string_literal: true\n#{rows.join}#{GEM_FUNCTION}"
+  end
+
   # native_requires: a directory for one-line sources, `require "FEATURE"`, that stand where
   # the boot loaded each native extension. The boot runs an extension's Init in the middle of the file that requires it
   # (openssl.rb: openssl.so, then openssl/pkey.rb, which names constants the extension defines), and a closed program runs a
   # required file before its requirer, so without them the extension would start after the files that need it.
-  def self.list(manifest = MANIFEST, native_requires: nil, missing_features: nil, split: false)
+  # namespaces: a directory for the sources of with_namespaces.
+  # gem_specs: a file to write specs_source to, which stands after Gem::Version's.
+  def self.list(manifest = MANIFEST, native_requires: nil, missing_features: nil, gem_specs: nil, namespaces: nil, split: false, defer: false)
     data = JSON.parse(File.read(manifest, encoding: Encoding::UTF_8))
     booted = data.fetch('ruby').fetch('version')
     abort "the boot ran Ruby #{booted}, this is #{RUBY_VERSION}: run with the Ruby that booted" unless booted == RUBY_VERSION
@@ -146,6 +258,10 @@ module DiscourseWorldSources
       files << missing_features
     end
     files.concat(MrbbcGemSources.rubygems_version_files([config['rubylibdir']], MrbbcGemSources::RUBYGEMS_PLAIN))
+    if gem_specs
+      File.write(gem_specs, specs_source(gemroot))
+      files << gem_specs
+    end
     dropped = Hash.new(0)
     # The recorder's own libraries (json, digest, fileutils) were loaded before the boot asked for them, so its features lack them:
     # they come first. The rest of what the recorder had is the host Ruby's (rubygems, did_you_mean, its core .so files).
@@ -183,10 +299,15 @@ module DiscourseWorldSources
         abort "#{manifest}: no file for #{path} (#{full})"
       end
     end
+    drop_own_requires(files, native_requires) if native_requires
+    deferred = defer ? names.values_at(*deferred_paths(data).keys).compact.to_h { |file| [file, true] } : {}
     if split
       within = names.filter_map { |path, full| [full, [names[sites[path]['path']], sites[path]['lines']]] if sites[path] && names[sites[path]['path']] }.to_h
+      deferred.each_key { |file| within.delete(file) }
       files = split_requires(files, started, within)
     end
+    files.map! { |file| deferred.include?(file) ? "#{file}#D" : file }
+    files = with_namespaces(files, namespaces) if namespaces
     [files, dropped]
   end
 end
@@ -194,16 +315,19 @@ end
 if $PROGRAM_NAME == __FILE__
   manifest = DiscourseWorldSources::MANIFEST
   out = nil
-  native = missing = nil
-  split = false
+  native = missing = specs = namespaces = nil
+  split = defer = false
   OptionParser.new do |o|
     o.on('--manifest FILE') { |v| manifest = File.expand_path(v) }
     o.on('--native-requires DIR', 'start each native extension where the boot loaded it') { |v| native = File.expand_path(v) }
     o.on('--missing-features FILE', 'the features the boot could not load, for the program\'s require') { |v| missing = File.expand_path(v) }
+    o.on('--gem-specs FILE', 'the names, versions and directories of the gems, for the program\'s Gem.loaded_specs') { |v| specs = File.expand_path(v) }
+    o.on('--namespaces DIR', 'write the modules Zeitwerk makes for a directory without a file of its own') { |v| namespaces = File.expand_path(v) }
     o.on('--split-requires', 'write a file that loads another one after code of its own as parts, FILE#L1-20, for mrbc_rb --mruby41') { split = true }
+    o.on('--defer-evaluated', 'write a file that an evaluated string loads as FILE#D, which runs when that string requires it') { defer = true }
     o.on('-o FILE') { |v| out = v }
   end.parse!
-  files, dropped = DiscourseWorldSources.list(manifest, native_requires: native, missing_features: missing, split: split)
+  files, dropped = DiscourseWorldSources.list(manifest, native_requires: native, missing_features: missing, gem_specs: specs, namespaces: namespaces, split: split, defer: defer)
   text = files.join("\n") + "\n"
   out ? File.write(out, text) : print(text)
   warn "discourse-world-sources: #{files.size} files; left out #{dropped.map { |k, v| "#{k} #{v}" }.join(', ')}"

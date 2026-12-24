@@ -40,3 +40,36 @@ show('copied by C') { copy.get_bytes(0, 20).unpack('l<*') }
 
 show('null?') { FFI::Pointer::NULL.null? }
 show('pointer size') { text.type_size }
+
+# super of a prepended module's method into the extension's (lib/ffi/function.rb's RegisterAttach), and the methods attach defines
+module Registered
+  def attach(mod, name)
+    (@@names ||= []) << name
+    super
+  end
+
+  def self.names = @@names
+end
+FFI::Function.prepend(Registered)
+
+module LibC
+end
+show('attach') { abs.attach(LibC, 'abs').equal?(abs) }
+show('attached') { [LibC.abs(-3), Registered.names] }
+
+# the extension asks a module whether it responds to its own singleton method, and to one it gets from a module it extends
+module Converter
+  def native_type(type = nil) = type ? @native_type = type : @native_type
+  def to_native(value, _ctx) = value
+end
+module Doubled
+  extend Converter
+  native_type FFI::Type::INT32
+  def self.from_native(value, _ctx) = value * 2
+end
+module NoConverter
+end
+mapped = FFI::Type::Mapped.new(Doubled)
+show('mapped type') { mapped.native_type == FFI::Type::INT32 }
+show('mapped result') { FFI::Function.new(mapped, [FFI::Type::INT32], libc.find_function('abs')).call(-21) }
+show('no converter') { FFI::Type::Mapped.new(NoConverter) }

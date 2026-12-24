@@ -34,8 +34,8 @@ module MrbbcCxExt
   # FEATURES: the `require` names (without .so) that load an Init function: [feature, init]. INLINE: the gem's own Ruby files
   # (relative to its root) that go into the program in this order, whose requires of the features above load the extension.
   # NATIVES: names the lowering must take as dynamic sends (a gem's Ruby part calls them in a branch of another Ruby).
-  # FLAGS: compile flags besides the row's.
-  Ext = Struct.new(:name, :row, :features, :inline, :natives, :note, :flags, keyword_init: true)
+  # FLAGS: compile flags besides the row's. LAYER: sources of the CRuby layer (cruby_compat) that stand for a part of the gem.
+  Ext = Struct.new(:name, :row, :features, :inline, :natives, :note, :flags, :layer, keyword_init: true)
 
   EXTENSIONS = [
     Ext.new(name: 'date', row: 'date', features: [['date_core', 'date_core']], inline: ['lib/date.rb'], natives: [],
@@ -84,7 +84,14 @@ module MrbbcCxExt
                         float32 float64 float double pointer].flat_map { |type|
               %w[put get write read put_array_of get_array_of write_array_of read_array_of].map { |op| "#{op}_#{type}" }
             },
-            note: 'ffi 1.17.4 against the system libffi: the C half')
+            note: 'ffi 1.17.4 against the system libffi: the C half'),
+    Ext.new(name: 'nokogiri', row: 'nokogiri', features: [['nokogiri/nokogiri', 'nokogiri'], ['nokogiri/4.0/nokogiri', 'nokogiri']], inline: [],
+            natives: [], note: 'nokogiri 1.19.7 against the system libxml2 and libxslt, with its Gumbo: the C half'),
+    Ext.new(name: 'protobuf', row: 'protobuf', features: [['google/protobuf_c', 'protobuf_c'], ['google/4.0/protobuf_c', 'protobuf_c']],
+            inline: [], natives: [], note: 'google-protobuf 4.36.2 with its upb: the C half'),
+    Ext.new(name: 'mini_racer', row: 'mini_racer', inline: [], natives: [], layer: %w[mini_racer_loader.c],
+            features: [%w[mini_racer_extension mini_racer_extension], %w[mini_racer_loader mini_racer_loader]],
+            note: 'mini_racer 0.22.1 with V8 (the libv8-node gem beside it): the C half; the layer loads it')
   ].freeze
 
   # What a closed program's native feature is when no extension above provides it (the .so files of the AR boot, as
@@ -188,16 +195,27 @@ module MrbbcCxExt
   end
 
   # The copy of the gem installed under DIR (a bundle's gems directory), whatever its version: a program that has that
-  # gem's Ruby files needs the C half of the same release. nil when DIR has none.
+  # gem's Ruby files needs the C half of the same release. nil when DIR has none, or only a precompiled gem without all of its
+  # sources (nokogiri's has no Gumbo): the pinned release is then used, which must be the same one.
   def installed_dir(r, dir)
     Dir[File.join(dir, "#{r.gem}-*")].sort.reverse.find do |g|
-      File.basename(g).match?(/\A#{Regexp.escape(r.gem)}-\d/) && File.directory?(File.join(g, r.dir))
+      next unless File.basename(g).match?(/\A#{Regexp.escape(r.gem)}-\d/)
+      next true if File.directory?(File.join(g, r.dir)) && complete?(r, g)
+
+      File.basename(g).start_with?("#{r.gem}-#{r.version}") || raise("#{g} lacks sources of its extension, and #{GEMS_TXT} pins #{r.version}")
+      false
     end
+  end
+
+  # Whether a gem's directory has every source that its row names (a glob: at least one file)
+  def complete?(r, gdir)
+    ext = File.join(gdir, r.dir)
+    r.srcs == '-' || r.srcs.split(',').all? { |s| Dir[File.join(ext, s)].any? }
   end
 
   def sources(r, gdir)
     ext = File.join(gdir, r.dir)
-    r.srcs == '-' ? Dir[File.join(ext, '*.c')].sort : r.srcs.split(',').map { |s| File.join(ext, s) }
+    (r.srcs == '-' ? ['*.c'] : r.srcs.split(',')).flat_map { |s| s.include?('*') ? Dir[File.join(ext, s)].sort : [File.join(ext, s)] }
   end
 
   # `-lz` and `-Wl,` flags are link flags; the rest compile flags (a quoted string value is written \"..\" for mkmf)
@@ -227,9 +245,9 @@ module MrbbcCxExt
       r = row(e.row)
       g = (installed && installed_dir(r, installed)) || gem_dir(r)
       gems[e.name] = g
-      srcs = sources(r, g)
+      srcs = sources(r, g) + (e.layer || []).map { |f| File.join(CX, f) }
       files.concat(srcs)
-      compile, link = split_flags(r.flags + (e.flags || []))
+      compile, link = split_flags(r.flags.map { |f| f.gsub('@GEM@', g) } + (e.flags || []))
       libs.concat(link)
       natives.concat(e.natives)
       # a directory of its own: extconf.h (mkmf's create_header, from the -DNAME[=VALUE] flags) and object names are per extension

@@ -8,7 +8,9 @@
 # around the class_eval call, or in the class's ancestors becomes its full name (`FROZEN_EMPTY_ARRAY` to
 # `::ActiveRecord::QueryMethods::FROZEN_EMPTY_ARRAY`), and `@@x` becomes class_variable_get or class_variable_set of the class. A
 # name found in none of them is left as it is: the unit's scope finds a top-level constant, and raises NameError for the rest.
+require 'digest'
 require 'prism'
+require_relative '../bc2cpp/tools/mrbc_rb/file_part'
 
 class ConstantScope
   # a string that a unit cannot run as its class would (it defines a constant or a class): the reason
@@ -40,6 +42,39 @@ class ConstantScope
     found.call(Prism.parse(code).value)
   end
 
+  # The names of the modules, classes and constants a string defines when it does nothing else but require files and call methods of constants, or nil
+  def self.definitions_only(code)
+    body = Prism.parse(code).value.statements.body
+    return if body.empty?
+
+    names = body.filter_map do |node|
+      case node
+      when Prism::CallNode # require "x", or a call on a constant (Sanitizer::Version.class_eval do ... end)
+        next if node.receiver.nil? ? node.name == :require : (node.receiver.is_a?(Prism::ConstantPathNode) || node.receiver.is_a?(Prism::ConstantReadNode))
+
+        return
+      when Prism::ModuleNode, Prism::ClassNode then node.constant_path.is_a?(Prism::ConstantReadNode) ? node.constant_path.name : (return)
+      when Prism::ConstantWriteNode then node.name
+      else return
+      end
+    end
+    names.map(&:to_s).uniq
+  end
+
+  # The string with its __FILE__ and __dir__ spelled out
+  def self.with_file(code, file)
+    edits = []
+    find = lambda do |node|
+      edits << [node.location, file] if node.is_a?(Prism::SourceFileNode)
+      edits << [node.location, File.dirname(file)] if node.is_a?(Prism::CallNode) && node.name == :__dir__ && node.receiver.nil?
+      node.compact_child_nodes.each(&find)
+    end
+    find.call(Prism.parse(code).value)
+    out = code.b
+    edits.sort_by { |loc, _| -loc.start_offset }.each { |loc, text| out[loc.start_offset...loc.end_offset] = text.b.dump }
+    out.force_encoding(code.encoding)
+  end
+
   # files: the world's sources; ancestors: {class name => [ancestor names]}, of the boot
   def initialize(files, ancestors)
     @ancestors = ancestors
@@ -61,7 +96,49 @@ class ConstantScope
     apply(code, edits)
   end
 
+  # The string that instance_eval runs with an instance of the class name, as the body of a block that instance_eval runs. The scopes
+  # around the call are those of its constants and of the classes it opens. Those are named from the top (`module ::Chat`): a bare one is
+  # a constant of the instance's singleton class, which has a top-level name of its own here, one that no other source reads
+  # (MRBBC_OWN_<digest>_NAME). path: the file that the string says it is.
+  def rewrite_instance(code, name, file, line, path)
+    edits = []
+    root = Prism.parse(code).value
+    @own = {}
+    walk(root) { |n| @own[n.constant_path.name] = "MRBBC_OWN_#{Digest::SHA256.hexdigest(code)[0, 8].upcase}_#{n.constant_path.name}" if n.is_a?(Prism::ClassNode) && n.constant_path.is_a?(Prism::ConstantReadNode) }
+    instance_visit(root, [], [name, *nesting(file, line)].uniq, edits)
+    body = ConstantScope.with_file(apply(code, edits), path)
+    MrbcRb::FilePart.absolute_requires(body, File.dirname(path))
+  end
+
   private
+
+  def instance_visit(node, own, around, edits)
+    case node
+    when Prism::SourceLineNode then raise Unsupported, 'reads its line'
+    when Prism::ClassNode, Prism::ModuleNode
+      path = full_path(node.constant_path) or raise Unsupported, 'defines a class of a computed scope'
+      if own.empty? && !path.include?('::')
+        raise Unsupported, 'defines a module in a singleton class' unless node.is_a?(Prism::ClassNode)
+
+        path = "::#{@own.fetch(node.name)}"
+        edits << [node.constant_path.location.start_offset, node.constant_path.location.end_offset, path]
+      end
+      instance_visit(node.superclass, own, around, edits) if node.is_a?(Prism::ClassNode) && node.superclass
+      instance_visit(node.constant_path.parent, own, around, edits) if node.constant_path.is_a?(Prism::ConstantPathNode) && node.constant_path.parent
+      instance_visit(node.body, [absolute(path, own), *own], around, edits) if node.body
+      return
+    when Prism::ConstantWriteNode, Prism::ConstantOrWriteNode, Prism::ConstantTargetNode
+      raise Unsupported, 'assigns a constant of a singleton class' if own.empty?
+    when Prism::ClassVariableReadNode, Prism::ClassVariableWriteNode, Prism::ClassVariableOrWriteNode
+      raise Unsupported, 'a class variable of an instance' if own.empty?
+    when Prism::ConstantReadNode
+      unless own.any? { |s| @constants.key?("#{s}::#{node.name}") }
+        full = @own.key?(node.name) ? "::#{@own[node.name]}" : resolve(node.name, around)
+      end
+      edits << [node.location.start_offset, node.location.end_offset, full] if full
+    end
+    node.compact_child_nodes.each { |c| instance_visit(c, own, around, edits) }
+  end
 
   def apply(code, edits)
     out = code.b

@@ -115,4 +115,39 @@ Dir.mktmpdir('mrbbc-eval-parts') do |dir|
     checks += 1
   end
 end
+
+# A string of whole modules evaluated in anonymous ones: a copy for each receiver of the recorded boot, and no more
+{ 'module A; end' => %w[A], "require 'x'\nmodule A; end\nclass B; end\nC = 1\nA::D.class_eval { }" => %w[A B C],
+  "module A; end\nputs 1" => nil, 'module A::B; end' => nil, 'def a = 1' => nil, '' => nil }.each do |code, want|
+  got = ConstantScope.definitions_only(code)
+  raise "definitions of #{code}: #{got.inspect}, want #{want.inspect}" unless got == want
+end
+Dir.mktmpdir('mrbbc-eval-anonymous') do |dir|
+  program = File.join(root, 'tests/mrbbc/eval_scope/anonymous.rb')
+  code = File.read(program)[/<<~RUBY\n(.*?)^RUBY$/m, 1].gsub(/^  /, '')
+  unit = { 'kind' => 'class_eval', 'class' => nil, 'anon' => nil, 'code' => code, 'body' => ConstantScope.with_file(code, '/srv/tool.rb'),
+           'homes' => [1, 2], 'names' => ConstantScope.definitions_only(code) }
+  # (Faraday's Options.memoized: the source reads the caller's local, the name it defines)
+  local = "  remove_method(key) if method_defined?(key, false)\n  def user() 1; end\n"
+  File.write(File.join(dir, 'units.json'), JSON.generate([unit, { 'kind' => 'class_eval', 'class' => 'Object', 'anon' => 0, 'code' => local }]))
+  unit_rb = File.join(dir, 'units.rb')
+  _, err, st = Open3.capture3(RbConfig.ruby, tool, 'generate', File.join(dir, 'units.json'), '-o', unit_rb)
+  raise "generate: #{err}" unless st.success?
+  raise "the caller's local is not spelled out" unless File.read(unit_rb).include?('remove_method(:user) if method_defined?(:user, false)')
+  expected, err, st = Open3.capture3(RbConfig.ruby, program)
+  raise "reference: #{err}" unless st.success?
+
+  %w[8 4].each do |value|
+    exe = ScriptWorldMrbbcBuild.build(sources: [unit_rb, program], output: File.join(dir, "anonymous-#{value}"), value: value)
+    [nil, '1'].each do |threshold|
+      out, err, st = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold }, exe)
+      raise "anonymous layout=#{value} GC=#{threshold.inspect}:\n#{out}#{err}\nwant:\n#{expected}" unless
+        st.success? && err.empty? && out == expected
+      checks += 1
+    end
+    out, err, st = Open3.capture3(exe, 'third')
+    raise "a third copy: #{out}#{err}" unless st.success? && out == "#{expected}NotImplementedError\n"
+    checks += 1
+  end
+end
 puts "eval unit scope: #{checks} checks passed (2 layouts, default/stress GC)"

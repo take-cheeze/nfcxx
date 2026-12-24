@@ -39,6 +39,7 @@
 #include "../common/pathb_text.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
@@ -323,6 +324,22 @@ struct SpecState {
   std::size_t insns = 0;                                  // the instructions of the entries made so far
 };
 
+// Every FROM in the text as TO, in one pass: a replace in place moves the rest of the text, the whole program's functions, each time.
+void replace_all(std::string &text, const std::string &from, const std::string &to) {
+  std::size_t at = text.find(from);
+  if (at == std::string::npos) return;
+  std::string out;
+  out.reserve(text.size());
+  std::size_t done = 0;
+  for (; at != std::string::npos; at = text.find(from, done)) {
+    out.append(text, done, at - done);
+    out += to;
+    done = at + from.size();
+  }
+  out.append(text, done, std::string::npos);
+  text = std::move(out);
+}
+
 // The state shared by the functions of a module: the data items (string literals and symbol names), the methods (the
 // child ireps that a TDEF defines) and the blocks (the child ireps that a BLOCK makes), numbered in the order they are
 // found, the names the program defines, and the function definitions written so far.
@@ -354,6 +371,9 @@ struct Shared {
   // label's index (from 1) goes above the file index in a frame's line register, the labels after the file names in the
   // frame's name blob (mrbbc_source_positions)
   std::vector<std::string> bt_labels;
+  std::string position_names;  // the data item of the file names and labels (root_frame), once it is written
+  mutable std::map<std::string, bool> core_owner;  // core_self_method's answer by class, while the counts of core_owner_classes hold
+  mutable std::array<std::size_t, 3> core_owner_classes{};
   std::map<std::string, int> bt_index;
   std::vector<std::string> def_names;            // parallel tables for mrbbc_def_table_slice
   std::map<std::string, std::size_t> symtab_at;  // --sym-ids: a name item's index in mrbbc_symtab (number_sym_ids)
@@ -431,6 +451,7 @@ struct Shared {
   // its methods and blocks are defined in. An unqualified constant reads the scopes innermost first (mrbbc_getconst_lex).
   std::map<const mrb::Irep *, std::string> lexical;
   std::vector<std::pair<std::string, std::string>> aliases;  // alias name -> original name (ALIAS)
+  std::set<std::string> block_given_names;  // the names an alias of Kernel#block_given? has (OpenStruct's block_given!)
   std::map<std::string, std::vector<int>> methods_named;  // a name -> the numbers of the method bodies its TDEFs give
   // direct_static_prepare: what could subclass a class, or bind a name other than its one definition
   bool static_mixins = false;                    // LowerOptions::static_mixins
@@ -500,6 +521,7 @@ struct Shared {
   std::set<const mrb::Irep *> module_bodies;  // the module bodies (a module is in no superclass chain: may_inherit)
   // whether the program defines a hook that the definition of a method runs
   bool def_hooks() const { return defined.count("method_added") != 0 || defined.count("singleton_method_added") != 0; }
+  std::set<std::string> struct_factories, not_factories;  // of type_paths: `class X < Struct`, and those that may be something else
   std::set<std::string> type_paths;  // the same with SETCONSTs of any value, by full name (collect_type_paths)
   std::set<std::string> type_names;  // the classes and modules the program makes (CLASS, MODULE, and constants of the above)
   // obj.singleton_class.alias_method(new, old) and singleton_class.alias_method(new, old) (singleton_alias_site): the
@@ -530,6 +552,7 @@ struct Shared {
   // an attr_* of an explicit receiver (a singleton class value's, `singleton_class.attr_accessor :x`, or a class's) defines a
   // run-time accessor on a class the lowering cannot name: any scope may have one
   bool dyn_any_scope = false;
+  bool dyn_attr_send = false;  // a computed send may name attr_reader, attr_writer or attr_accessor (attr_send_site)
   std::set<std::string> shadow;
   std::map<const mrb::Irep *, int> block_ids;    // a block body -> its number (the function mrb_b<number>)
   // the blocks that may run with self set by the caller rather than by the frame that created them: a literal block of a
@@ -670,6 +693,8 @@ struct Shared {
   // a define_method or an alias_method of a name the lowering does not see: a send of a literal name the program does not
   // define looks it up at run time, as a name value (lower_send_family)
   bool dyn_names = false;
+  // the methods that a block defines (class_eval, Class.new, refine): their class may be a core one
+  std::set<const mrb::Irep *> block_defs;
   // the run-time accessor sites (dyn_attr_site) of a class body, for hint_const_attr_names
   std::vector<std::pair<const mrb::Irep *, std::size_t>> dyn_attr_calls;
   // --trace-reflection (LowerOptions::trace_reflection, trace_reflection_sites): the reflective call sites of the method
@@ -3492,6 +3517,7 @@ bool attr_ident(const std::string &s) {
 
 // The method names of mruby's builtin classes (the runtime's list, sorted in strcmp order).
 #include "../../tests/mrbbc/runtime/mrbbc_builtin_names.inc"
+#include "../../tests/mrbbc/runtime/mrbbc_core_shapes.inc"
 #include "../../tests/mrbbc/runtime/mrbbc_object_names.inc"
 
 // The Kernel methods CRuby defines on every object (its public and private module functions). A self call of one of these
@@ -3517,7 +3543,10 @@ bool kernel_fallback_name(const std::string &name) {
   static const std::set<std::string> names = {
       "Array", "Complex", "Float", "Hash", "Integer", "Rational", "abort", "at_exit", "block_given?", "catch",
       "exit", "exit!", "lambda", "loop", "putc", "rand", "sleep", "srand", "throw", "trap",
-      "instance_variable_get", "instance_variable_set", "instance_variable_defined?", "instance_variables", "itself", "tap", "then"};
+      "instance_variable_get", "instance_variable_set", "instance_variable_defined?", "instance_variables", "itself", "tap", "then",
+      // Module's, in a class method
+      "const_get", "const_defined?", "const_set", "constants", "ancestors", "superclass", "method_defined?", "instance_method",
+      "instance_methods", "class_variable_get", "class_variable_set", "class_variable_defined?", "remove_const"};
   return names.count(name) != 0;
 }
 
@@ -3541,6 +3570,18 @@ bool basic_object_method_name(const std::string &name) {
 bool mruby_builtin_name(const std::string &name) {
   return std::binary_search(std::begin(mrbbc_builtin_names), std::end(mrbbc_builtin_names), name.c_str(),
                             [](const char *x, const char *y) { return std::strcmp(x, y) < 0; });
+}
+
+// Whether a core class of CRuby has a public instance method of the name, one that mruby lacks included (Regexp#source)
+bool core_method_name(const std::string &name) {
+  static const std::set<std::string> names = [] {
+    std::set<std::string> all;
+    for (const auto &cls : core_shapes) {
+      for (const char *const *p = cls.shapes; *p != nullptr; p += 2) all.insert(p[0]);
+    }
+    return all;
+  }();
+  return mruby_builtin_name(name) || names.count(name) != 0;
 }
 
 // Whether a run-time accessor (Shared::dyn_reader, dyn_writer) may answer a call of name with n arguments, k keyword pairs and
@@ -3568,7 +3609,8 @@ bool method_missing_call(const Shared &sh, unsigned k, bool has_blk) {
 }
 
 // The same for an explicit send with a block or keywords, which lower_send forwards to it (mrbbc_method_missing_kw).
-bool method_missing_forwards(const Shared &sh, unsigned n) { return n != 15 && sh.defined.count("method_missing") != 0; }
+// A splat's too (`config.name(...)`), whose arguments the call has as a vector.
+bool method_missing_forwards(const Shared &sh, unsigned) { return sh.defined.count("method_missing") != 0; }
 
 // A global variable the runtime keeps for the program ($name, with a plain identifier after the $): not one of the special
 // globals of mruby ($_, $DEBUG, $VERBOSE, ...) or the host's ($stdin, $stdout, $stderr, $0, $PROGRAM_NAME).
@@ -4236,8 +4278,15 @@ bool wide_sdef(const std::vector<mrb::Insn> &insns, std::size_t i) {
 
 // The member names of a Struct.new(:a, :b) call at insns[i] (SEND R[a] :new n): R[a] is the constant Struct, loaded just before
 // the symbols, and each argument R[a+1..a+n] is a Symbol literal loaded right before the call, in order. Empty otherwise.
-// A literal `keyword_init: true` (false, nil) may follow the names: its value is in the register after its key's.
+// A literal `keyword_init: true` (false, nil) may follow the names: its value is in the register after its key's. A String literal
+// may come before them, the class's name (`Struct.new("Point", :x, :y)`): the names are then one fewer than the arguments.
 unsigned block_reg(unsigned a, unsigned n, unsigned k);
+// The GETCONSTs of a class whose `new` makes Struct classes as Struct.new does: `class Options < Struct` with no members of its own
+// (mark_struct_factories; mrbbc_struct_new checks the receiver again)
+std::set<std::pair<const mrb::Irep *, std::size_t>> g_struct_factory_sites;
+bool struct_factory(const mrb::Irep &irep, const mrb::Insn &in) {
+  return (in.op == mrb::OP_GETCONST && sym_at(irep, in.args[1], in.pc) == "Struct") || g_struct_factory_sites.count({&irep, in.pc}) != 0;
+}
 std::vector<std::string> struct_names(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
   const mrb::Insn &in = insns[i];
   if ((in.op != mrb::OP_SEND && in.op != mrb::OP_SENDB) || sym_at(irep, in.args[1], in.pc) != "new") return {};
@@ -4265,6 +4314,10 @@ std::vector<std::string> struct_names(const mrb::Irep &irep, const std::vector<m
     if (j > 0 && ext_prefix(insns[j - 1])) --j;  // a LOADSYM(EXT2) of a symbol past 255, or the call's own prefix
     if (j == 0) return {};
     const mrb::Insn &ld = insns[--j];
+    if (k == 1 && n > 1 && (ld.op == mrb::OP_STRING || ld.op == mrb::OP_FSTRING) && ld.args[0] == in.args[0] + 1) {
+      names.erase(names.begin());
+      break;
+    }
     if ((ld.op != mrb::OP_LOADSYM && ld.op != mrb::OP_SYMBOL) || ld.args[0] != in.args[0] + k) return {};
     if (ld.op == mrb::OP_SYMBOL) {
       const mrb::Pool &pool = pool_at(irep, ld.args[1], ld.pc);
@@ -4278,7 +4331,7 @@ std::vector<std::string> struct_names(const mrb::Irep &irep, const std::vector<m
   if (j > 0 && ext_prefix(insns[j - 1])) --j;
   if (j == 0) return {};
   const mrb::Insn &recv = insns[--j];
-  if (recv.op != mrb::OP_GETCONST || recv.args[0] != in.args[0] || sym_at(irep, recv.args[1], recv.pc) != "Struct") return {};
+  if (recv.args.empty() || recv.args[0] != in.args[0] || !struct_factory(irep, recv)) return {};
   return names;
 }
 
@@ -4292,7 +4345,7 @@ bool struct_dyn_site(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
     const mrb::Insn &p = insns[j];
     if (is_jump_op(p.op) || p.op == mrb::OP_RETURN) return false;
     if (p.args.empty() || p.args[0] != in.args[0]) continue;
-    return p.op == mrb::OP_GETCONST && sym_at(irep, p.args[1], p.pc) == "Struct";
+    return struct_factory(irep, p);
   }
   return false;
 }
@@ -4746,13 +4799,51 @@ const mrb::Irep *sclass_home(const Shared &sh, const mrb::Irep &irep, Kind kind)
 // class when it runs in a class body or a class method (mrbbc_attr_dyn raises NoMethodError for any other self), or in a method
 // (a class method, or the initialize of a subclass of Module). Such a
 // call defines run-time accessors (Shared::dyn_reader, dyn_writer).
+const char *const kAttrCalls[] = {"attr", "attr_reader", "attr_writer", "attr_accessor"};
+// A program that defines an attr_reader, attr_writer or attr_accessor itself (stripe, net-imap): a literal accessor of a class may
+// be that method's instead, so no call is bound to one.
+bool own_attr_call(const Shared &sh) {
+  return std::any_of(std::begin(kAttrCalls), std::end(kAttrCalls), [&](const char *s) { return sh.defined.count(s) != 0; });
+}
+// Its super is Module's own attr_*, which defines the run-time accessors.
+void own_attr_prepare(Shared &sh) {
+  if (!own_attr_call(sh)) return;
+  sh.acc_owners.clear();
+  sh.dyn_any_scope = true;
+  for (int *id : {&sh.dyn_reader, &sh.dyn_writer}) {
+    if (*id >= 0) continue;
+    *id = next_method_id(sh);
+    sh.methods.push_back(nullptr);
+  }
+}
+// What the collected names ask for before the plans.
+void after_collect(Shared &sh) {
+  // (an extension's method_missing answers calls as the program's does: google-protobuf's messages)
+  if (sh.native_names.count("method_missing") != 0) sh.defined.insert("method_missing");
+  own_attr_prepare(sh);
+}
 bool dyn_attr_site(const Shared &, const mrb::Irep &irep, Kind kind, const std::vector<mrb::Insn> &insns, std::size_t i) {
   const mrb::Insn &in = insns[i];
   if (in.op != mrb::OP_SSEND || (in.args[2] >> 4) != 0) return false;
   const std::string &name = sym_at(irep, in.args[1], in.pc);
-  if (name != "attr_reader" && name != "attr_writer" && name != "attr_accessor") return false;
+  if (std::none_of(std::begin(kAttrCalls), std::end(kAttrCalls), [&](const char *s) { return name == s; })) return false;
+  if (name == "attr") return kind == Kind::Class && (in.args[2] & 0x0f) != 0;  // (attr_reader's old name: always the run-time reader)
   if (kind == Kind::Block || kind == Kind::Method) return true;
   return kind == Kind::Class && attr_names(irep, insns, i).empty();  // (a `class <<` body's: its singleton class)
+}
+
+// A send, __send__ or public_send of a computed name in a function that has a String of "attr_...": its name may be attr_reader,
+// attr_writer or attr_accessor (Shared::dyn_attr_send).
+bool attr_send_site(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
+  const mrb::Insn &in = insns[i];
+  if (!is_send(in.op)) return false;
+  const std::string &name = sym_at(irep, in.args[1], in.pc);
+  if (name != "send" && name != "__send__" && name != "public_send") return false;
+  std::string literal;
+  if (literal_name(irep, insns, i, in.args[0] + 1, literal)) return false;
+  for (const mrb::Pool &p : irep.pool)
+    if (p.kind == mrb::Pool::Kind::Str && p.s.rfind("attr_", 0) == 0) return true;
+  return false;
 }
 
 // alias_method with two literal names (a Symbol or a String on the same lines as the call, as attr_names reads them):
@@ -5192,6 +5283,7 @@ void hint_const_attr_names(Shared &sh) {
 
 // The rest of the lowering, in the order it is defined: one translation unit, so a part sees everything above it.
 #include "mrb_lower_passes.hpp"
+bool core_module_method(const Shared &sh, const std::string &name);  // (mrb_lower_plans.hpp)
 #include "mrb_lower_send.hpp"
 #include "mrb_lower_plans.hpp"
 #include "mrb_lower_insn.hpp"
@@ -5215,7 +5307,7 @@ const std::set<std::string> &implicit_call_names() {
   static const std::set<std::string> names = {
       "initialize", "initialize_copy", "initialize_clone", "initialize_dup", "to_s", "inspect", "==", "!=", "!", "equal?",
       "hash", "eql?", "<=>", "===", "=~", "each", "each_pair", "call", "coerce", "method_missing", "respond_to_missing?",
-      "respond_to?", "inherited", "included", "extended", "prepended", "append_features", "prepend_features", "method_added",
+      "respond_to?", "inherited", "included", "extended", "prepended", "append_features", "prepend_features", "extend_object", "method_added",
       "singleton_method_added", "const_missing", "to_str", "to_ary", "to_a", "to_proc", "to_hash", "to_h", "to_int", "to_i", "to_f", "to_r", "to_c",
       "to_sym", "succ", "size", "length", "begin", "end", "first", "last", "exclude_end?", "exception", "message",
       "backtrace", "full_message", "detailed_message", "cause", "new", "allocate", "dup", "clone", "freeze", "frozen?",
@@ -5686,6 +5778,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
   collect(sh, module.root, Kind::Main, true, true, nullptr);
+  after_collect(sh);
   core_super_aliases(sh);
   collect_define_methods(sh);
   hint_const_attr_names(sh);
@@ -5796,6 +5889,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
   collect(sh, module.root, Kind::Main, true, true, nullptr);
+  after_collect(sh);
   core_super_aliases(sh);
   collect_define_methods(sh);
   hint_const_attr_names(sh);
@@ -5885,6 +5979,17 @@ void list_all_objects(Shared &sh) {
   body = text.find('\n', body) + 1;
   while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
   text.insert(body, "  (eval (call void &\"mrbbc_list_all_objects\"))\n");
+}
+
+// A program that computes the name of an attr_* call (attr_send_site): the runtime gets the numbers of the run-time accessor bodies.
+void dyn_attr_ids(Shared &sh) {
+  std::string &text = sh.functions;
+  std::size_t body = text.find("(function \"mrb_irep_0\" ");
+  if (body == std::string::npos) return;
+  body = text.find('\n', body) + 1;
+  while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
+  text.insert(body, "  (eval (call void &\"mrbbc_dyn_attr_ids\" (const int " + std::to_string(sh.dyn_reader) + ") (const int " +
+                        std::to_string(sh.dyn_writer) + ") @\"mrbbc_dyn_shadow\"))\n");
 }
 
 // A program that defines method_added, singleton_method_added or inherited: the runtime runs the hook after each definition, from the
@@ -6623,6 +6728,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
   collect(sh, root, Kind::Main, true, true, nullptr);
+  after_collect(sh);
   core_super_aliases(sh);
   collect_define_methods(sh);
   hint_const_attr_names(sh);
@@ -6951,6 +7057,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     for (const std::string &s : sh.shadow) names += s + "\n";
     add_data(sh, "mrbbc_dyn_shadow", names);
   }
+  // (a class of the program with an attr_accessor of its own makes every call of that name a lookup, whose miss is the runtime's)
+  if (sh.dyn_attr_send || own_attr_call(sh)) dyn_attr_ids(sh);
   if (sh.param_shapes) param_shapes_data(sh);
   if (sh.sinit_used && g_no_sym_names) {
     for (const auto &e : sh.sinits) {
@@ -7030,7 +7138,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (def_idx) {
     const std::string op = "@\"mrbbc_defn\"";
     std::string &t = sh.functions;
-    for (std::size_t at = t.find(op); at != std::string::npos; at = t.find(op, at)) t.replace(at, op.size(), "(const long 0)");
+    replace_all(t, op, "(const long 0)");
     add_data(sh, "mrbbc_defi", info);
     if (rows3) {
       add_data(sh, "mrbbc_defp", pal);

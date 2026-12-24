@@ -55,7 +55,9 @@ the program (`test/NAME/app.rb`) under CRuby and lowered, and the two outputs mu
   select on), strscan and racc (its `cparse`; the program is a racc-generated parser run through the C core, with the Ruby
   side of `Racc::Parser` as a stub in the program), and ffi (its `ffi_c`, against the system libffi: the program calls libc's
   functions through `FFI::Function`, a real libffi call), and raindrops (its core `Raindrops` class only: the Linux-only Init,
-  which is inet_diag and tcp_info, needs `Socket` and real sockets, so `-U__linux__` leaves it out). `test/gems.txt` pins each gem's version and the SHA-256 of its `.gem`;
+  which is inet_diag and tcp_info, needs `Socket` and real sockets, so `-U__linux__` leaves it out), and nokogiri (against the system libxml2 and libxslt, with the gem's own Gumbo parser), and google-protobuf
+  (its single `protobuf.c` with the bundled upb and utf8_range), and mini_racer (with the static V8 of the libv8-node gem; its test runs only
+  where that gem lies beside it; `mini_racer_loader.c` stands for the gem's loader, which opens a shared library). `test/gems.txt` pins each gem's version and the SHA-256 of its `.gem`;
   `run.sh` fetches it from rubygems.org once (into `build/cruby_compat/gems`, or `CRUBY_COMPAT_GEMS`). Neither side runs
   the gem's `extconf.rb`: CRuby's build is a generated `create_makefile`, and the configuration results are `gems.txt`'s
   flags. A flag `-DNAME[=VALUE]` also goes into an `extconf.h` the extension includes (mkmf's `create_header`), and a
@@ -120,7 +122,7 @@ an error there, not a wrong call at run time. `MRBBC_GC_THRESHOLD=1` collects at
 table's entries are malloc'd: they are not collector roots, and the struct is opaque (`num_entries` is not exposed).
 
 These raise `NotImplementedError` or do not link:
-- `rb_call_super` (raindrops' `InetDiagSocket.new` needs it, with a Socket);
+- `rb_call_super_kw` passes no keywords (`rb_call_super` calls the next method after the class that has the C method, with its block);
 - a Regexp's struct `RRegexp` (`RREGEXP(re)->usecnt`): an extension uses the `rb_reg_onig_match` path (strscan's
   HAVE_RB_REG_ONIG_MATCH) instead. A match's registers are Onigmo's `struct re_registers`, and a Regexp's pattern is
   compiled by the layer from its source (`RREGEXP_PTR`, cached);

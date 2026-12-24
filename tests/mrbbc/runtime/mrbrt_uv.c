@@ -705,6 +705,13 @@ int mrbbc_uv_symlink(const char *from, const char *to) {
   return result;
 }
 
+int mrbbc_uv_link(const char *from, const char *to) {
+  uv_fs_t req;
+  int result = uv_fs_link(NULL, &req, from, to, NULL);
+  uv_fs_req_cleanup(&req);
+  return result;
+}
+
 int mrbbc_uv_writable_dir(const char *path) {
   uv_fs_t req;
   int result = uv_fs_stat(NULL, &req, path, NULL), dir = result == 0 && S_ISDIR(req.statbuf.st_mode);

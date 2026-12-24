@@ -492,6 +492,49 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     const std::streamoff vmark = c.body.tellp();  // where a fused call's fallback goes (emit_vargs_fallback)
     bool vtaken = false;
     pblk_enter(c, in.pc);  // a literal block given to a program method (pblk_sites)
+    // block_given? of this frame into dst: the block of the method, or of the method a block is in
+    auto emit_block_given = [&](const std::string &dst, const std::string &name) {
+      if (kind == Kind::Main || kind == Kind::Class) {
+        store_tag(c, dst, kTagFalse);
+      } else if (kind == Kind::Method) {
+        c.line("(eval (call void &\"mrbbc_blk_given\" " + dst + " %2))");
+      } else {
+        // in a block: the block of the method its chain of blocks starts in (vm.c reads the method's env), which the
+        // method's ENTER copied to its block slot in its frame, the block's home (%4); none for a block of the main
+        // program or a class body. A strict lambda's is refused (it keeps no frame of its creator); a define_method
+        // body is not one for this test, so its block_given? is its home method's, as CRuby's is.
+        auto it = sh.block_method.find(&irep);
+        for (const mrb::Irep *b = &irep; b != nullptr;) {
+          if (sh.lambda_bodies.count(b) != 0 && sh.dm_bodies.count(b) == 0 && lambda_is_strict(*b)) refuse_method(name, "in a lambda is not lowered yet");
+          auto cr = sh.creator.find(b);
+          b = cr == sh.creator.end() || sh.block_ids.count(cr->second) == 0 ? nullptr : cr->second;
+        }
+        if (it == sh.block_method.end()) {
+          store_tag(c, dst, kTagFalse);
+        } else {
+          const std::string p = c.fresh();
+          c.line("(let " + p + " (ptr unsigned_char) (offset %4 " + num(kV() * params_of(*it->second).block_slot()) + "))");
+          c.line("(eval (call void &\"mrbbc_blk_given\" " + dst + " " + p + "))");
+        }
+      }
+    };
+    // A call of a name that an alias of block_given? has (OpenStruct's block_given!): it is the program's as any other, and the alias,
+    // when the lookup finds it, reads the answer that is made here from this frame's block (mrbbc_note_block)
+    if ((in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SEND0) && !sh.block_given_names.empty()) {
+      const std::string name = method_name(x[1]);
+      if (sh.block_given_names.count(name) != 0) {
+        const std::string slot = "given" + std::to_string(in.pc);
+        c.add_slot(slot, kV());
+        emit_block_given("$\"" + slot + "\"", name);
+        c.line("(eval (call void &\"mrbbc_note_block\" " + c.reg(in.op == mrb::OP_SSEND0 ? 0 : x[0]) + " @\"" + symbol_data(sh, name) +
+               "\" $\"" + slot + "\"))");
+      }
+    }
+    // `call(&obj)` in a program that defines a to_proc: the Proc that an object's own to_proc gives (mrbbc_blk_pass)
+    if ((in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB) && sh.defined.count("to_proc") != 0) {
+      const unsigned breg = block_reg(x[0], x[2] & 0x0f, x[2] >> 4);
+      if (!own_block_value(irep, insns, idx, breg)) c.line("(eval (call void &\"mrbbc_blk_pass\" " + c.reg(breg) + "))");
+    }
     if (!lit_skip && !fold_skip && !case_skip) switch (in.op) {
       case mrb::OP_NOP: break;
       case mrb::OP_ENTER:
@@ -1483,8 +1526,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                num(number_of(sh.method_ids, *home, "method")) + ") " + sym_cstr(sh, name) + " " + ca.argc + " " + ca.kw +
                " " + (kind == Kind::Block ? std::string("%4") : std::string("$\"frame\"")) + "))");
         emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, c.reg(blk), ca.argc, ca.kw);
-        // a module: the superclass's method may be another module's (or a native one), which the runtime's dispatch runs
-        if (g_module_mode) emit_native_call(c, id, c.reg(x[0]), ca.argv, c.reg(blk), ca.argc, ca.kw, k);
+        // the superclass's method may be a native one (a C extension's, or an alias of a builtin) or, for a module, another
+        // module's: the runtime's dispatch runs it
+        if (g_module_mode || sh.native_names.count(name) != 0) emit_native_call(c, id, c.reg(x[0]), ca.argv, c.reg(blk), ca.argc, ca.kw, k);
         const std::string neg = c.fresh();
         c.line("(let " + neg + " bool (lt.s int " + id + " (const int 0)))");
         // -1: the builtin initialize (nil), or a builtin of a Data or Struct the lookup chose (mrbbc_super_builtin runs it)
@@ -1506,6 +1550,16 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         std::string name = method_name(x[1]);
         if (kind == Kind::Class && sh.attr_sites.count({&irep, in.pc}) != 0) name = attr_call_name(irep, insns, idx);
         emit_gem_guard(c, c.reg(0), name);
+        // private_constant(names...) and deprecate_constant in a `class << self` body: of the singleton class's constants (pg's
+        // connection.rb)
+        if ((name == "private_constant" || name == "deprecate_constant") && kind == Kind::Class && sh.sclass_bodies.count(&irep) != 0 &&
+            sh.defined.count(name) == 0 && k == 0 && n != 15 && in.op != mrb::OP_SSENDB) {
+          const CallArgs ca = emit_call_args(c, "pconstargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+          c.line("(eval (call void &\"mrbbc_singleton_class\" " + c.reg(x[0]) + " " + c.reg(0) + "))");
+          c.line("(eval (call void &\"" + std::string(name == "private_constant" ? "mrbbc_private_constant" : "mrbbc_deprecate_constant") + "\" " +
+                 c.reg(x[0]) + " " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
+          break;
+        }
         // a call in a `class << obj` body that sclass_call does not take: a call on the singleton class of self
         if ((kind == Kind::Class && sclass_singleton_call(sh, irep, insns, idx)) || sclass_block_eval(sh, irep, kind, in)) {
           c.line("(eval (call void &\"mrbbc_singleton_class\" " + c.reg(x[0]) + " " + c.reg(0) + "))");
@@ -1536,8 +1590,10 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           }
           return false;
         };
+        // (format and sprintf look for self's own method themselves, an extension's of the name, PG::Coder#format, too)
+        const bool native_format = (name == "format" || name == "sprintf") && sh.native_names.count(name) != 0;
         auto self_dispatch_open = [&](const std::string &blk, bool emit_blk_site) -> bool {
-          if (sh.defined.count(name) == 0 && !(sh.native_names.count(name) != 0 && kernel_fallback_name(name))) return false;
+          if (sh.defined.count(name) == 0 && !(sh.native_names.count(name) != 0 && (kernel_fallback_name(name) || native_format))) return false;
           const CallArgs ca = emit_call_args(c, "sargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           const std::string id = c.fresh();
           if (g_no_ic) {
@@ -1618,8 +1674,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // Native module functions are also called without an explicit receiver from Ruby methods of the module. A native
         // print or puts (Serial.print of the Arduino binding) is reached with a receiver only: a self call of the name stays
         // Kernel#print or puts (below) unless the program defines it.
-        if (sh.native_names.count(name) != 0 && !kernel_fallback.open &&
+        if (sh.native_names.count(name) != 0 && !kernel_fallback.open && !native_format &&
             !((name == "puts" || name == "print" || name == "warn") && sh.defined.count(name) == 0)) {
+          shadow_name.on = false;  // (the lookup finds an accessor of the name made at run time too; lower_send notes a call without one)
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, in.op == mrb::OP_SSENDB, SendMode::kSelf);
           break;
@@ -1652,29 +1709,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           break;
         }
         if (name == "block_given?" && n == 0 && in.op != mrb::OP_SSENDB && sh.defined.count(name) == 0) {
-          if (kind == Kind::Main || kind == Kind::Class) {
-            store_tag(c, c.reg(x[0]), kTagFalse);
-          } else if (kind == Kind::Method) {
-            c.line("(eval (call void &\"mrbbc_blk_given\" " + c.reg(x[0]) + " %2))");
-          } else {
-            // in a block: the block of the method its chain of blocks starts in (vm.c reads the method's env), which the
-            // method's ENTER copied to its block slot in its frame, the block's home (%4); none for a block of the main
-            // program or a class body. A strict lambda's is refused (it keeps no frame of its creator); a define_method
-            // body is not one for this test, so its block_given? is its home method's, as CRuby's is.
-            auto it = sh.block_method.find(&irep);
-            for (const mrb::Irep *b = &irep; b != nullptr;) {
-              if (sh.lambda_bodies.count(b) != 0 && sh.dm_bodies.count(b) == 0 && lambda_is_strict(*b)) refuse_method(name, "in a lambda is not lowered yet");
-              auto cr = sh.creator.find(b);
-              b = cr == sh.creator.end() || sh.block_ids.count(cr->second) == 0 ? nullptr : cr->second;
-            }
-            if (it == sh.block_method.end()) {
-              store_tag(c, c.reg(x[0]), kTagFalse);
-            } else {
-              const std::string p = c.fresh();
-              c.line("(let " + p + " (ptr unsigned_char) (offset %4 " + num(kV() * params_of(*it->second).block_slot()) + "))");
-              c.line("(eval (call void &\"mrbbc_blk_given\" " + c.reg(x[0]) + " " + p + "))");
-            }
-          }
+          emit_block_given(c.reg(x[0]), name);
           break;
         }
         // define_method(name) { ... } and define_singleton_method on self (a program that defines neither; lower_define_method).
@@ -1888,6 +1923,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // In a `class << obj` body they are singleton accessors of self, with the body's visibility (see sclass_call).
         auto attr = kind == Kind::Class ? sh.attr_sites.find({&irep, in.pc}) : sh.attr_sites.end();
         if (attr != sh.attr_sites.end()) {
+          // (a class whose own attr_accessor answers it, net-imap's Config or rack-mini-profiler's, gets that call: no accessor)
+          const bool own = self_dispatch_open(nil_block(c, "attrnil" + std::to_string(in.pc)), false);
           const bool singleton = sh.sclass_bodies.count(&irep) != 0;
           // the accessors in one table call (def_table), as a run of defs
           std::vector<DefRow> rows;
@@ -1897,9 +1934,25 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           }
           bool fits = !rows.empty();
           for (const DefRow &r : rows) fits = fits && def_row_fits(r);
+          // (nil, as mruby's, unless it is the argument of the next call: `private attr_reader :a, :b` takes CRuby's Array of names)
+          const auto value = [&] {
+            const bool used = idx + 1 < insns.size() && insns[idx + 1].op == mrb::OP_SSEND && insns[idx + 1].args[0] + 1u == x[0];
+            if (!used) {
+              store_tag(c, c.reg(x[0]), kTagNil);
+              return;
+            }
+            const std::string slot = "attrsym" + std::to_string(in.pc);
+            c.add_slot(slot, kV());
+            c.line("(eval (call void &\"mrbbc_ary_new\" " + c.reg(x[0]) + " (const long " + num(static_cast<long>(attr->second.size())) + ")))");
+            for (const auto &m : attr->second) {
+              c.line("(eval (call void &\"mrbbc_sym\" $\"" + slot + "\" @\"" + symbol_data(sh, std::get<0>(m)) + "\"))");
+              c.line("(eval (call void &\"mrbbc_ary_push\" " + c.reg(x[0]) + " $\"" + slot + "\"))");
+            }
+          };
           if (fits) {
             c.line(def_rows_call(c, sh, singleton ? 1 : 0, rows, "$\"visibility\""));
-            store_tag(c, c.reg(x[0]), kTagNil);
+            value();
+            if (own) c.line("))");
             break;
           }
           for (const auto &m : attr->second) {
@@ -1913,14 +1966,17 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             c.line("(eval (call void &\"" + sym_str_fn("mrbbc_def_in_mode") + "\" " + c.reg(0) + " " + sym_str_arg(sh, std::get<0>(m)) + " (const int " +
                    num(std::get<1>(m)) + ") (const long " + arity + ") (const long " + arity + ") (const int 2) $\"visibility\"))");
           }
-          store_tag(c, c.reg(x[0]), kTagNil);
+          value();
+          if (own) c.line("))");
           break;
         }
         // attr_reader, attr_writer and attr_accessor of names known at run time (dyn_attr_site): mrbbc_attr_dyn defines each
         // accessor on self with the run-time reader's or writer's number, in a class body with the body's visibility (public
         // in a block). The call's value is nil.
-        if (sh.defined.count(name) == 0 && dyn_attr_site(sh, irep, kind, insns, idx)) {
-          const int which = name == "attr_reader" ? 0 : name == "attr_writer" ? 1 : 2;
+        // In a program that defines a method of the name itself (stripe's RequestParams.attr_accessor), that one is looked up first.
+        if (dyn_attr_site(sh, irep, kind, insns, idx)) {
+          const bool sd = self_dispatch_open(nil_block(c, "attrnil" + std::to_string(in.pc)), false);
+          const int which = name == "attr_reader" || name == "attr" ? 0 : name == "attr_writer" ? 1 : 2;
           if ((which != 1 && sh.dyn_reader < 0) || (which != 0 && sh.dyn_writer < 0))
             throw std::runtime_error("malformed: a run-time accessor without its body (pc " + std::to_string(in.pc) + ")");
           const CallArgs ca = emit_call_args(c, "attrargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
@@ -1935,6 +1991,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           c.line("(eval (call void &\"mrbbc_attr_dyn\" " + c.reg(x[0]) + " " + on + " " + ca.argv + " " + ca.argc +
                  " (const int " + num(which) + ") (const int " + num(sh.dyn_reader) + ") (const int " + num(sh.dyn_writer) +
                  ") " + mode + " @\"mrbbc_dyn_shadow\"))");
+          if (sd) c.line("))");
           shadow_name.on = false;
           break;
         }
@@ -2125,6 +2182,10 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           const CallArgs ca = emit_call_args(c, "metaargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           c.line("(eval (call void &\"mrbbc_metadef\" " + c.reg(x[0]) + " " + c.reg(0) + " " + ca.argv + " " + ca.argc +
                  " (const int " + num(meta_which) + ")))");
+          // (the new name, as CRuby's, where it is the argument of the next call: `public alias_method :reset, :initialize`)
+          if (name == "alias_method" && n == 2 && idx + 1 < insns.size() && insns[idx + 1].op == mrb::OP_SSEND &&
+              insns[idx + 1].args[0] + 1u == x[0])
+            c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + ")");
           // a bare module_function in a module body: the defs after it are module functions too (CRuby's mode; the
           // pinned mruby leaves the mode unimplemented), until a private or public with no names changes the mode
           if (name == "module_function" && n == 0 && ((kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0) || cblock))
@@ -2200,7 +2261,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // Kernel#format and sprintf(fmt, *args) of a program that defines neither (or when owner_chain_clear lifts it, or runtime fallback)
         // keywords are the last argument, as Kernel's own format takes them (a `**h` splat stays refused: an empty one is none)
         if ((name == "format" || name == "sprintf") && (k == 0 || (k != 15 && n != 15)) && in.op != mrb::OP_SSENDB) {
-          const bool sd = !owner_chain_clear(sh, home, name) &&
+          const bool sd = (native_format || !owner_chain_clear(sh, home, name)) &&
                           self_dispatch_open(nil_block(c, "sdnil" + std::to_string(in.pc)), false);
           const CallArgs ca = emit_call_args(c, "fargv" + std::to_string(in.pc), c.reg(x[0]), x[0], n, k);
           c.line("(eval (call void &\"mrbbc_format_argv\" " + c.reg(x[0]) + " " + ca.argv + " " +
@@ -2515,6 +2576,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         if ((name == "require" || name == "require_relative") && k == 0 && n == 1 && in.op != mrb::OP_SSENDB) {
           const bool sd = self_dispatch_open(nil_block(c, "sdnil" + std::to_string(in.pc)), false);
           c.line("(eval (call void &\"mrbbc_require\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
+          emit_unwind_check(c);  // (a file that waits for its require runs: MRBBC_DEFERRED_FILES)
           if (sd) c.line("))");
           break;
         }
@@ -2585,7 +2647,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // a name the program defines nowhere, in a program with a method_missing: self's lookup (send's), and
         // method_missing(:name, *args) when nothing answers (lower_send's self call)
         if (sh.defined.count(name) == 0 && method_missing_call(sh, k, in.op == mrb::OP_SSENDB) &&
-            !dyn_attr_call(sh, name, n, k, false) && !object_method(name) && !mruby_builtin_name(name)) {
+            !object_method(name) && !mruby_builtin_name(name)) {
           shadow_name.on = false;  // (looked up at run time: a computed define_method may give the name)
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, false, SendMode::kSelf);
@@ -2596,7 +2658,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // The same for a core class's public method (superclass, ancestors, wday, sysread ...) that the program does not define:
         // the core method of self or, when self's class has none, the NoMethodError of the explicit call on self. (A private
         // method of Kernel stays refused: the builtin is no method of a receiver.)
-        if ((g_module_mode || (mruby_builtin_name(name) && !kernel_method_name(name))) &&
+        // (One that mruby lacks, as Regexp#source, only in a method that a core class may have: a module's, a block's or its own.)
+        const bool maybe_core = home != nullptr && core_method_name(name) &&
+                                (core_self_method(sh, home) || sh.block_defs.count(home) != 0 ||
+                                 (sh.method_class.count(home) != 0 && sh.module_bodies.count(sh.method_class.at(home)) != 0));
+        if ((g_module_mode || ((mruby_builtin_name(name) || maybe_core) && !kernel_method_name(name))) &&
             sh.defined.count(name) == 0 && !object_method(name)) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, self_blk, SendMode::kSelf);
@@ -2655,7 +2721,12 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // NoMethodError (`def go = size` in a class whose method_missing forwards, another class defining `size`)
         // The same in a method of a core class the program reopens (or of a subclass of one): a name another class defines is the
         // builtin of an Array, a String, ... (`class Array; def second_half = drop(size / 2)` beside a class that defines drop).
-        const bool core_self = !own_class_def && home != nullptr && core_self_method(sh, home);
+        // A name that Enumerable or Comparable itself defines is the builtin of an Array too (`def inject(*args) = to_a...`).
+        const bool core_module = own_class_def && core_module_body(sh, sh.method_class.at(home));
+        // and in a method that a block defines (Regexp.class_eval { def x = source }), or of a module of the program, whose self may be such a value (`class Array; include M; end`, ARGV.extend(M))
+        const bool module_self = !own_class_def && home != nullptr && k == 0 && n != 15 && core_method_name(name) &&
+                                 (sh.block_defs.count(home) != 0 || (sh.method_class.count(home) != 0 && sh.module_bodies.count(sh.method_class.at(home)) != 0));
+        const bool core_self = ((!own_class_def || core_module) && home != nullptr && core_self_method(sh, home)) || module_self;
         if (direct_m < 0 && (sh.defined.count("method_missing") != 0 || sh.basic_object || core_self) && sh.defined.count(name) != 0 &&
             name != "method_missing" && name != "respond_to_missing?" && name != "initialize" && name != "new" && (k == 0 || (core_self && in.op != mrb::OP_SSENDB)) &&
             (n != 15 || core_self) && !g_module_mode && sh.native_names.count(name) == 0 && vsites.calls.count(idx) == 0) {

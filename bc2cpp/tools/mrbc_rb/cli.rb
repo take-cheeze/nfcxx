@@ -33,7 +33,8 @@
 #                                the fork reads the characters), and mruby 4.1's codegen fixes (MrbcRb.options[:mruby41]: a bare
 #                                `nil?` condition tests self, a splatted array literal has no static length in a pattern, string
 #                                literal patterns). No fallback either: the fork's mrbc compiles the 4.0 language
-#                                An input may then be a part of a file, FILE#L<first>-<last> (file_part.rb).
+#                                An input may then be a part of a file, FILE#L<first>-<last>, or a file that runs
+#                                when the program requires it, FILE#D (file_part.rb).
 #   -v, --verbose                not implemented here (only the exits that need no compile print what mrbc prints first: the version
 #                                line of -v with no input, an unreadable input or a usage error): mrbc prints the C parser's AST dump (parser_dump of the fork's own node types,
 #                                with the line numbers its lexer reached) and then the disassembly with `irep 0x<address of the irep
@@ -348,7 +349,9 @@ module MrbcRb
       fallback('verbose mode (-v, --verbose)') if @verbose
       fallback('an input is not readable') unless inputs.each_with_index.all? { |f, i| (i.zero? && stdin_first) || readable_input?(f) }
 
-      sources = inputs.each_with_index.map { |f, i| i.zero? && stdin_first ? [read_stdin, f] : input_source(f) }
+      sources = if @mruby41 && !stdin_first then FilePart.read_all(inputs)
+                else inputs.each_with_index.map { |f, i| i.zero? && stdin_first ? [read_stdin, f] : input_source(f) }
+                end
       compiled = begin
         MrbcRb.with_options(no_ext_ops: @no_ext_ops, no_optimize: @no_optimize, it_param: @it_param, embedded_vars: @embedded_vars, mruby41: @mruby41) { MrbcRb.compile_files_result(sources) }
       rescue MrbcRb::Error => e

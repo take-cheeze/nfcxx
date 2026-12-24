@@ -1020,8 +1020,8 @@ jobs:
               MRBBC_BC2CPP_FLAGS="--mrbbc-no-ic --mrbbc-shared-dispatch" tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
               tests/mrbbc/runtime/mruby_compat/test/run_native_gem.sh
               # CRuby C extensions, unmodified, against the CRuby layer: each output must equal CRuby's (this job's Ruby)
-              # (pg and openssl build against the system libpq and libssl)
-              sudo apt-get install -y -qq libpq-dev libssl-dev
+              # (pg, openssl and nokogiri build against the system libpq, libssl, libxml2 and libxslt)
+              sudo apt-get install -y -qq libpq-dev libssl-dev libxml2-dev libxslt1-dev
               tests/mrbbc/runtime/cruby_compat/test/run.sh
               MRBBC_GC_THRESHOLD=1 tests/mrbbc/runtime/cruby_compat/test/run.sh
           # value 4 runs the suite with the runtime's gem parts compiled apart (docs/notes/mrbbc-pathb.md, "The runtime's gem
@@ -1306,6 +1306,8 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_eval_scope.rb
           bundle exec ruby tests/bc2cpp/mrbbc_forwardable.rb
           bundle exec ruby tests/bc2cpp/mrbbc_split_requires.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_implicit_namespaces.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_deferred_files.rb
           bundle exec ruby tests/bc2cpp/mrbbc_prelude.rb
           bundle exec ruby tests/bc2cpp/mrbbc_eval_bake.rb
           bundle exec ruby tests/bc2cpp/mrbbc_rescue.rb

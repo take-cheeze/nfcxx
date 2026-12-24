@@ -35,7 +35,7 @@ within = began.to_h { |e| [e['path'], e['within']&.values_at('path', 'lines')] }
 parts = DiscourseWorldSources.split_requires(ended, began.each_with_index.to_h { |e, i| [e['path'], i] }, within)
 names = parts.map { |f| f.delete_prefix("#{dir}/") }
 want = %w[main.rb#L1-4 errors.rb#L1-8 errors_more.rb errors.rb#L9-10 parser.rb#L1-11 parser_default.rb parser.rb#L12-24 independent.rb shared_locals.rb
-          visibility.rb#L1-3 independent_too.rb visibility.rb#L4-8 autoloads.rb#L1-13 autoloads_late.rb autoloads.rb#L14-16 main.rb#L5-18]
+          visibility.rb#L1-3 independent_too.rb visibility.rb#L4-8 autoloads.rb#L1-13 autoloads_late.rb autoloads.rb#L14-16 leaves_early.rb stays.rb main.rb#L5-21]
 raise "parts: #{names}, want #{want}" unless names == want
 
 checks = 1

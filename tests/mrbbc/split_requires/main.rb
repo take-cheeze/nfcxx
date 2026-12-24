@@ -7,6 +7,8 @@ require_relative 'parser'
 require_relative 'shared_locals'
 require_relative 'visibility'
 require_relative 'autoloads'
+require_relative 'leaves_early'
+require_relative 'stays'
 p ORDER, AssociationError.new.message, Parser::Default.new("a").run, Parser::KEYS, Parser::Default.name
 p ORDER.frozen?, "lit".frozen?, Parser::AFTER.frozen?
 begin
@@ -16,3 +18,4 @@ rescue RuntimeError => e
 end
 p Hidden.new.respond_to?(:secret), Hidden.new.shown
 p Autoloads.tracker, Autoloads::LAST
+p EARLY, Early.found, STAYS

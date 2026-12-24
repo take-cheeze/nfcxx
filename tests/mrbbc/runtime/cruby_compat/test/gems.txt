@@ -2,7 +2,8 @@
 # versions, checked against the .gem's SHA-256, unpacked under build/cruby_compat/gems (CRUBY_COMPAT_GEMS overrides).
 # Neither side runs a gem's extconf.rb: CRuby's build is a generated `create_makefile(INIT)`, so a gem's configuration
 # results are given here as CFLAGS.
-# columns: TEST GEM VERSION SHA256 EXT_DIR INIT SOURCES(comma-separated, or - for all *.c) CFLAGS...
+# columns: TEST GEM VERSION SHA256 EXT_DIR INIT SOURCES(comma-separated, globs allowed, or - for all *.c) CFLAGS...
+# (@GEM@ in a flag is the gem's directory)
 unf_ext     unf_ext    0.0.9.1 926114a858934126c6bbfd3254347dadb5dae354711869368c0f75e3765fc6e9 ext/unf_ext unf_ext unf.cc -DHAVE_RUBY_ENCODING_H=1
 fast_blank  fast_blank 1.0.1 269fc30414fed4e6403bc4a49081e1ea539f8b9226e59276ed1efaefabaa17ea ext/fast_blank fast_blank -
 cgi_escape  cgi        0.5.2 61ca30298171190fd4fa0d8018e57ada456eae9b7a2b78526debf7f0a0e6f8bb ext/cgi/escape escape -
@@ -34,3 +35,9 @@ rinku       rinku          2.0.6  8b60670e3143f3db2b37efa262971ce3619ec230920454
 smarter_json smarter_json  1.2.6  6638a2d23954e26d268212b4c8f5b9871d31b72f3d169371cca1082c1a722b45 ext/smarter_json smarter_json -
 ed25519     ed25519        1.4.0  16e97f5198689a154247169f3453ef4cfd3f7a47481fde0ae33206cdfdcac506 ext/ed25519_ref10 ed25519_ref10 -
 erb_escape  erb        6.0.7  c5ca6dc25b0ef974a44dc8f59fe847577122483b1968a38dec305c60bf91ee92 ext/erb/escape escape -
+# nokogiri: against the system's libxml2 and libxslt, and the gem's own Gumbo parser
+nokogiri    nokogiri       1.19.7 abe94507c54cb18f872777b16bdca4aad32b1abdc4c52fe843f1c80fbdf992b8 ext/nokogiri nokogiri *.c,../../gumbo-parser/src/*.c -I@GEM@/gumbo-parser/src -I/usr/include/libxml2 -DHAVE_RB_CATEGORY_WARNING -DNOKOGIRI_OTHER_LIBRARY_VERSIONS=\"\" -lexslt -lxslt -lxml2
+# google-protobuf: its C half with the bundled upb and utf8_range
+protobuf    google-protobuf 4.36.2 2f8daff50ae14aad36ab0ccdcf284065fa71d726c444efe114e6db82ffe62494 ext/google/protobuf_c protobuf_c protobuf.c,convert.c,defs.c,message.c,repeated_field.c,map.c,ruby-upb.c,shared_convert.c,shared_message.c,third_party/utf8_range/utf8_range.c -DNDEBUG -D_GNU_SOURCE -I@GEM@/ext/google/protobuf_c/third_party/utf8_range
+# mini_racer: V8 is the static library of the libv8-node gem, which has to be beside it (the test is left out where it is not)
+mini_racer  mini_racer      0.22.1 c0a7baa4035fe57488bf9856bdafb657c99997cbe0441b1838cfd886fe21518a ext/mini_racer_extension mini_racer_extension mini_racer_extension.c,mini_racer_v8.cc -std=c++20 -fno-rtti -fno-exceptions -fno-strict-aliasing -I@GEM@/../libv8-node-24.12.0.1-x86_64-linux/vendor/v8/include -Wl,@GEM@/../libv8-node-24.12.0.1-x86_64-linux/vendor/v8/x86_64-linux/libv8/obj/libv8_monolith.a -lpthread

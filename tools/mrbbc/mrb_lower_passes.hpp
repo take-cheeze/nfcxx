@@ -28,22 +28,80 @@ void collect_type_paths(Shared &sh, const mrb::Irep &irep, const std::string &sc
   for (std::size_t i = 0; i < insns.size(); ++i) {
     const mrb::Insn &in = insns[i];
     if (in.op == mrb::OP_SETCONST) {
-      sh.type_paths.insert((scope.empty() ? "" : scope + "::") + sym_at(irep, in.args[1], in.pc));
+      const std::string path = (scope.empty() ? "" : scope + "::") + sym_at(irep, in.args[1], in.pc);
+      sh.type_paths.insert(path);
+      sh.not_factories.insert(path);
     } else if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) {
       std::string path = scope.empty() ? "" : scope + "::";
       for (const std::string &part : class_base_chain(irep, insns, i)) path += part + "::";
       pending[in.args[0]] = path + sym_at(irep, in.args[1], in.pc);
       sh.type_paths.insert(pending[in.args[0]]);
+      const std::size_t sup = before(insns, i);
+      const bool has_sup = in.op == mrb::OP_CLASS && sup < insns.size() && insns[sup].args.size() > 0 && insns[sup].args[0] == in.args[0] + 1;
+      if (has_sup && insns[sup].op == mrb::OP_GETCONST && sym_at(irep, insns[sup].args[1], insns[sup].pc) == "Struct")
+        sh.struct_factories.insert(pending[in.args[0]]);
+      else if (!has_sup || insns[sup].op != mrb::OP_LOADNIL)
+        sh.not_factories.insert(pending[in.args[0]]);
+    } else if (in.op == mrb::OP_SDEF) {
+      if (sym_at(irep, in.args[1], in.pc) == "new") sh.not_factories.insert(scope);
     } else if (in.op == mrb::OP_SCLASS) {
       pending.erase(in.args[0]);
+      for (const mrb::Irep &body : irep.reps)  // (a `class << self` that defines new)
+        for (const mrb::Insn &d : decode_lowered(body))
+          if (d.op == mrb::OP_TDEF && sym_at(body, d.args[1], d.pc) == "new") sh.not_factories.insert(scope);
     } else if (in.op == mrb::OP_EXEC && pending.count(in.args[0]) != 0) {
       collect_type_paths(sh, child_at(irep, in.args[1], in.pc), pending[in.args[0]]);
     }
   }
 }
 
+// g_struct_factory_sites: each constant read whose lexical scopes find, innermost first, a class of Struct with no members
+void mark_struct_factories(const Shared &sh, const mrb::Irep &irep, const std::string &scope) {
+  const std::vector<mrb::Insn> insns = decode_lowered(irep);
+  std::map<std::uint32_t, std::string> pending;
+  std::map<std::size_t, std::string> inner;  // child -> the scope its class body opens
+  std::map<std::size_t, std::string> path_at;  // a constant read -> the full name of what it reads (A, then A::B of the GETMCNST after it)
+  const auto factory = [&](std::size_t i, const std::string &path) {
+    path_at[i] = path;
+    if (sh.struct_factories.count(path) != 0 && sh.not_factories.count(path) == 0) g_struct_factory_sites.insert({&irep, insns[i].pc});
+  };
+  for (std::size_t i = 0; i < insns.size(); ++i) {
+    const mrb::Insn &in = insns[i];
+    if (in.op == mrb::OP_GETCONST) {
+      const std::string name = sym_at(irep, in.args[1], in.pc);
+      for (std::string at = scope;;) {
+        const std::string path = at.empty() ? name : at + "::" + name;
+        if (sh.type_paths.count(path) != 0) {
+          factory(i, path);
+          break;
+        }
+        if (at.empty()) break;
+        const std::size_t cut = at.rfind("::");
+        at = cut == std::string::npos ? std::string() : at.substr(0, cut);
+      }
+    } else if (in.op == mrb::OP_GETMCNST) {
+      const std::size_t base = before(insns, i);
+      if (base < insns.size() && path_at.count(base) != 0 && insns[base].args[0] == in.args[0])
+        factory(i, path_at[base] + "::" + sym_at(irep, in.args[1], in.pc));
+    } else if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) {
+      std::string path = scope.empty() ? "" : scope + "::";
+      for (const std::string &part : class_base_chain(irep, insns, i)) path += part + "::";
+      pending[in.args[0]] = path + sym_at(irep, in.args[1], in.pc);
+    } else if (in.op == mrb::OP_SCLASS) {
+      pending.erase(in.args[0]);
+    } else if (in.op == mrb::OP_EXEC && pending.count(in.args[0]) != 0) {
+      inner[in.args[1]] = pending[in.args[0]];
+    }
+  }
+  for (std::size_t r = 0; r < irep.reps.size(); ++r) mark_struct_factories(sh, irep.reps[r], inner.count(r) != 0 ? inner[r] : scope);
+}
+
 void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool home_prog, const mrb::Irep *method) {
-  if (kind == Kind::Main && sh.type_paths.empty()) collect_type_paths(sh, irep, std::string());
+  if (kind == Kind::Main && sh.type_paths.empty()) {
+    collect_type_paths(sh, irep, std::string());
+    g_struct_factory_sites.clear();
+    if (!g_module_mode && !sh.struct_factories.empty()) mark_struct_factories(sh, irep, std::string());
+  }
   // what each child is: a method body (TDEF), a block body (BLOCK) or a class body (EXEC), and for a block whether its home
   // is not a method (the block is made by the main program, a class body, or a block of one of those)
   const bool child_home_main = kind == Kind::Main || kind == Kind::Class || (kind == Kind::Block && home_main);
@@ -72,6 +130,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     sh.method_names[body] = name;
     if (singleton) sh.singleton_bodies.insert(body);
     if (kind == Kind::Class) sh.method_class[body] = &irep;
+    if (kind == Kind::Block && !singleton) sh.block_defs.insert(body);
     if (!singleton && kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0) {
       sh.instance_defs.insert(body);
       sh.class_defined[&irep].insert(name);
@@ -246,7 +305,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
         sh.dyn_reader = next_method_id(sh);
         sh.methods.push_back(nullptr);
       }
-      if (call != "attr_reader" && sh.dyn_writer < 0) {
+      if (call != "attr_reader" && call != "attr" && sh.dyn_writer < 0) {
         sh.dyn_writer = next_method_id(sh);
         sh.methods.push_back(nullptr);
       }
@@ -267,12 +326,33 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
         }
       }
     }
+    // a computed send in code that has a String of "attr_..." (`public_send("attr_#{type}", name)`: ActiveSupport's attr_internal)
+    if (attr_send_site(irep, insns, i)) {
+      sh.dyn_any_scope = sh.dyn_attr_send = true;
+      for (int *id : {&sh.dyn_reader, &sh.dyn_writer}) {
+        if (*id >= 0) continue;
+        *id = next_method_id(sh);
+        sh.methods.push_back(nullptr);
+      }
+    }
     // an alias_method of two names on a receiver that is not a pattern (mrbbc_mod_op: a singleton class value's): the new name is
     // known at run time, so a call of a name no def has is looked up at run time (as singleton_alias_dyn's are)
     // (two literal names on self are in sh.aliases, above)
     if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND) && in.args[2] == 2 && sym_at(irep, in.args[1], in.pc) == "alias_method") {
       std::string fresh, old;
       if (!alias_method_names(irep, insns, i, fresh, old)) sh.singleton_alias_dyn = sh.dyn_names = true;
+    }
+    // the ffi extension's Function#attach(mod, name), and FFI::Library's attach_function(name, ...) that calls it, define a native
+    // method: calls of a literal name are looked up at run time also where the name is a builtin's (abs, close); with a computed
+    // name, those of a name no def has are, as above
+    if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND) && sh.native_names.count("attach") != 0) {
+      const std::string &call = sym_at(irep, in.args[1], in.pc);
+      const unsigned given = in.args[2] & 0x0f;
+      if ((call == "attach" && given == 2) || (call == "attach_function" && given >= 3)) {
+        std::string fresh;
+        if (given != 15 && literal_name(irep, insns, i, in.args[0] + (call == "attach" ? 2 : 1), fresh)) sh.native_names.insert(fresh);
+        else sh.dyn_names = true;
+      }
     }
     // Struct.new of literal member names: each member is a reader and a writer, accessors of method numbers fixed here
     // (the call defines them, see lower_send)
@@ -1177,6 +1257,24 @@ unsigned block_reg(unsigned a, unsigned n, unsigned k) {
   return a + (n == 15 ? 1 : n) + (k == 15 ? 1 : 2 * k) + 1;
 }
 
+// Whether the block register breg of the call at insns[i] holds a block, a Symbol or nil for sure: a literal block, `&:name`, or the
+// method's own &block parameter, which nothing else writes
+bool own_block_value(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i, unsigned breg) {
+  const std::size_t at = before(insns, i);
+  if (at == insns.size() || insns[at].args.empty() || insns[at].args[0] != breg) return false;
+  switch (insns[at].op) {
+    case mrb::OP_BLOCK: case mrb::OP_BLKPUSH: case mrb::OP_LOADSYM: case mrb::OP_LOADNIL: return true;
+    case mrb::OP_MOVE: {
+      if (insns[0].op != mrb::OP_ENTER || (insns[0].args[0] & 1) == 0) return false;
+      const unsigned src = insns[at].args[1], slot = static_cast<unsigned>(params_of(irep).block_slot());
+      return src == slot && std::none_of(insns.begin() + 1, insns.end(), [&](const mrb::Insn &p) {
+               return p.op == mrb::OP_MOVE && p.args[0] == slot;
+             });
+    }
+    default: return false;
+  }
+}
+
 // CONST_ROM: whether the program leaves the Strings of the constant name as they are, so a frozen Array or Hash literal of
 // it may hold static Strings that are not frozen (a write would fault). A taint over the closed world, by register and
 // regardless of order: the constant's reads (GETCONST, GETMCNST of the name) are its container (C); the elements it gives
@@ -1805,6 +1903,8 @@ void core_super_aliases(Shared &sh) {
     const std::string target = core_super_name(sh, named->second);
     if (!target.empty() && added.count({named->second, target}) == 0 && has_super(*body)) added.insert({named->second, target});
   }
+  for (const auto &al : aliases)
+    if (al.second == "block_given?") sh.block_given_names.insert(al.first);
   for (const auto &al : added)
     if (!al.second.empty()) sh.aliases.push_back(al);
 }
@@ -2709,7 +2809,7 @@ bool host_class_method(const std::string &cls, const std::string &name, unsigned
              name == "mtime" ||
              name == "atime") && n == 1) ||
            (name == "utime" && n >= 2) ||
-           ((name == "delete" || name == "unlink") && n != 0) || ((name == "rename" || name == "symlink") && n == 2) || (name == "chmod" && any && n != 1);
+           ((name == "delete" || name == "unlink") && n != 0) || ((name == "rename" || name == "symlink" || name == "link") && n == 2) || (name == "chmod" && any && n != 1);
   }
   if (cls == "Dir") {
     return ((name == "entries" || name == "children" || name == "rmdir" || name == "delete" || name == "unlink" ||
@@ -4217,11 +4317,11 @@ void ivar_layout_tables(Shared &sh) {
   if (!idx) return;
   const std::string op = "&\"mrbbc_ivl_static\"", k = "&\"mrbbc_ivl_static_k\"";
   std::string &t = sh.functions;
-  for (std::size_t at = t.find(op); at != std::string::npos; at = t.find(op, at + k.size())) t.replace(at, op.size(), k);
+  replace_all(t, op, k);
   // IVAR_DIRECT: sites that name a variable by its symbol table index name the layout's key
   if (g_no_sym_names) {
     const std::string f = "&\"mrbbc_ivl_family\"", fk = "&\"mrbbc_ivl_family_k\"";
-    for (std::size_t at = t.find(f); at != std::string::npos; at = t.find(f, at + fk.size())) t.replace(at, f.size(), fk);
+    replace_all(t, f, fk);
   }
 }
 

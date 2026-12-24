@@ -23,4 +23,6 @@ static inline void *rb_nogvl(void *(*func)(void *), void *data1, rb_unblock_func
   (void)flags;
   return rb_thread_call_without_gvl(func, data1, ubf, data2);
 }
+/* the runtime's threads are fibers of one native thread, so the caller always keeps it */
+static inline int rb_thread_lock_native_thread(void) { return 1; }
 #endif

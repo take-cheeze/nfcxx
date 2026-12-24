@@ -612,6 +612,7 @@ int mrbbc_uv_errno_known(const char *name) {
 }
 
 int mrbbc_uv_symlink(const char *from, const char *to) { return symlink(from, to) == 0 ? 0 : FAIL(); }
+int mrbbc_uv_link(const char *from, const char *to) { return link(from, to) == 0 ? 0 : FAIL(); }
 int mrbbc_uv_writable_dir(const char *path) {
   struct stat st;
   return stat(path, &st) == 0 && S_ISDIR(st.st_mode) && access(path, W_OK) == 0;
