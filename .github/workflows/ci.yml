@@ -575,6 +575,7 @@ jobs:
             - "scripts/mrbbc-world-dump.rb"
             - "scripts/mrbbc-world-image.rb"
             - "scripts/mrbbc-used-builtins.rb"
+            - "scripts/mrbbc-runtime-names.rb"
             - "tests/bc2cpp/fetch.sh"
             - "bc2cpp/tools/script_world/mrbbc_build.rb"
             - "bc2cpp/tools/script_world/mrbbc_runtime_cache.rb"
