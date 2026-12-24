@@ -139,5 +139,6 @@ alias_builtin_zero and rterr/visibility_type, visibility_type_nil, visibility_ty
 kernel_lambda_strict is CRuby's run.
 enum_kept_collection is CRuby's run (the program defines StopIteration itself).
 hash_select_block_args, hash_reject_bang and stop_iteration_builtin are CRuby's run (mruby gives a one-parameter block of Hash#select the pair).
+hash_enumerable, range_enumerable, struct_index and singleton_computed_name are CRuby's run.
 core_method_lists is CRuby's run.
 sym_name_builtins is CRuby's run.

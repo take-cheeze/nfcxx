@@ -1205,7 +1205,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !unbind_call && !bind_call1 && !bind_call_n && !allocate_call && proc_query < 0 && send_more < 0 &&
       !weakref_getobj && !weakref_alive && !include_call && wi_kind < 0 && !with_index_enum && !with_object && !time_send && !stat_send && !proc_send && !uri && !set_send && !pathname_send)
   {
-    if (sh.unknown_const_recv == in.pc && !g_module_mode) {
+    // (a name that a define_singleton_method may have made on such an object is looked up instead)
+    if (sh.unknown_const_recv == in.pc && !g_module_mode && !dyn_dm_call(sh, name, n, k, has_blk)) {
       // the receiver's GETCONST raised NameError already, unless the runtime has the constant: then it refuses at run time
       c.line("(eval (call void &\"mrbbc_send_unknown_const\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\"))");
       if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
