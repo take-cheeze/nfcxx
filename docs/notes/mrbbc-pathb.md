@@ -1976,6 +1976,13 @@ an interpolation, so each `ADD` of the chain is one that may append: `mrbbc_appe
 (`x + "a" + y`) is left out: a program's `+` may give a String that it keeps. The closed-world condition is that `+` is the
 core's (`ary_operand_core`). As with PIECE, neither the sum nor its operands are kept as unboxed Floats (`ary_rhs`).
 
+**Bytes of a String in place** (`emit_str_getbyte`, `emit_ary_size`). `s.getbyte(i)` and `s.bytesize` test the kind of the
+object and load the byte or the length, as `Array#[]` and `size` do: an `MStr` has its length and its bytes' address where an
+`MAry` has its length and its items' (`mrbrt.c` checks it). An index out of range and any other receiver or argument take the
+runtime call, whose own first test this repeats, so there is no closed-world condition: where the program has a method of the
+name, this is the branch in which the lookup did not find it. The byte is widened with `iconv`, which the C emitter takes for an
+unsigned char only.
+
 **Multiple values returned without an array** (`multi_ret`). Some method bodies give a new literal array of the same n
 values (2 to 16) at every return, for example `def pair(a, b) = [a + b, a - b]`. The conditions are:
 
