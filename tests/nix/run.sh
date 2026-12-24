@@ -119,6 +119,28 @@ F
 for i in 1 2; do $N build -f c.nix --no-link --print-out-paths > same.$i 2> same.err$i & done; wait
 eq "concurrent builds of one derivation" "$(cat same.1) 1" "$(cat same.2) $(cat same.err? | grep -c '^building')"
 
+# --- repl --------------------------------------------------------------------------------------------------------------
+mkdir $tmp/repl; cd $tmp/repl
+echo '{ x ? 2 }: { inherit x; f = { v }: v; }' > repl.nix
+echo '{ outputs = { self }: { v = 4; t = derivation { name = "t"; system = builtins.currentSystem or "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo hi > $out" ]; }; }; }' > flake.nix
+eq "repl" "$(cat $t/repl.expected)" "$($N repl < $t/repl.in 2>&1 | tail -n +3)"
+if command -v nix >/dev/null; then
+  eq "repl prints what stock Nix does" "$(nix --extra-experimental-features 'nix-command flakes' repl < $t/repl.in 2>&1 | tail -n +3 | sed 's/\x1b\[[0-9;]*m//g')" \
+     "$(cat $t/repl.expected)"
+fi
+o=$(printf '%s\n' 'y' ':nothing' ')' ':b derivation { name = "t"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "echo hi > $out" ]; }' ':b 1' \
+    ':doc { a, b ? 1 }: a' '1 +' | $N repl 2>&1)
+has "repl: undefined" "undefined variable 'y'" "$o"; has "repl: unknown command" "unknown command ':nothing'" "$o"
+has "repl: syntax" "unexpected ')'" "$o"; has "repl: build" "  out -> /nix/store/" "$o"; has "repl: no derivation" "so I can't build it" "$o"
+has "repl: doc" "b (optional)" "$o"; has "repl: an open end" "ends in the middle" "$o"
+has "repl of a flake" $'v, t' "$($N repl . <<< 'v' 2>&1 | sed 's/t, v/v, t/')"
+has "repl of a file, --argstr" '"7"' "$($N repl -f repl.nix --argstr x 7 <<< 'x' 2>&1)"
+if command -v python3 >/dev/null; then
+  eq "repl on a terminal" $'2\n"a-b"\n2\n"éx本"\n7\n"a-b"\nerror: interrupted by the user\n0' \
+     "$(LC_ALL=C.UTF-8 python3 $t/repl-tty.py $N 2>&1 | sed '/^$/d')"
+fi
+cd $tmp
+
 # --- flakes, offline ---------------------------------------------------------------------------------------------------
 mkdir -p $tmp/lib $tmp/f/sub $tmp/f/pkg
 cat > lib/flake.nix <<'F'

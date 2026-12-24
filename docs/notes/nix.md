@@ -53,6 +53,14 @@ Lines `#! nix-shell` may be anywhere and are quoted as for a shell; `FILE` is fr
 current one. Lines `#! nix` follow the first line, with only comments between, and quote with double backquotes; relative flakes and files are
 from the script's folder. The program runs in the current folder.
 
+### `repl`
+
+`nfcxx nix repl [REF#ATTR]...`, `-f FILE`, `--expr E`: stock Nix's commands (`:?` lists them) and layout of values. Input that is not finished
+goes on in the next line; `a = 1; b = 2` gives several names. The line editor is the tool's own (`tools/nix/lineedit.cpp`): Emacs keys, completion
+with Tab (names, attributes, commands, files), search with Control-R, history in `~/.local/share/nix/repl-history`, which stock Nix uses too.
+Control-C stops an evaluation. `:u`, `:sh` and `:i` are the commands `shell`, `develop` and `profile add`, `:doc` of a built-in links to the manual.
+A list or set whose only element fails is shown with the error in it; stock Nix stops there. There is no debugger.
+
 ## How it works
 
 - **The store** is a directory of the user: `$NFCXX_NIX_STORE`, `--store DIR` or `~/.local/share/nfcxx/nix`, with `nix/store` and
@@ -193,7 +201,7 @@ secrets in curl's arguments, the messages, the lock file and the store.
 - **User namespaces must be allowed.** Ubuntu 23.10 and later restrict them
   (`kernel.apparmor_restrict_unprivileged_userns`), as do some containers' seccomp profiles; root with `CAP_SYS_ADMIN` needs
   none. Inside, `sudo` and other setuid programs do not work, and files of other users appear as nobody's.
-- **Not implemented** (each is an error): `repl`, `bundle`, the daemon and its protocol, remote builders, the old commands (`nix-build`,
+- **Not implemented** (each is an error): `bundle`, the daemon and its protocol, remote builders, the old commands (`nix-build`,
   `nix-env`, `nix-store`), `nix-shell` with a URL; content-addressed and impure
   derivations, dynamic derivations, `builtins.fetchMercurial`, `fetchClosure`; dates in TOML; caches other than http(s) and file (`s3://`,
   `ssh://`); `copy` with both `--from` and `--to`, to a cache on the web or with the host's own `/nix`; `store copy-log`, `copy-sigs`,

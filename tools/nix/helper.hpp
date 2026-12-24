@@ -12,3 +12,4 @@ using HelperOp = std::function<Json(const Json &)>;
 extern std::map<Str, HelperOp> helperOps;
 // Ends the helper, if there is one: before this process becomes another program or exits
 void helperEnd();
+extern bool helperApart;   // before its start: in a process group of its own

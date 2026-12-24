@@ -1,6 +1,7 @@
 // The evaluator of the Nix language (docs/notes/nix.md, "Evaluator"): a lazy tree walker over resolved variables.
 // Values are 16 bytes and never freed: an evaluation is one short process.
 #pragma once
+#include <csignal>
 #include <cstring>
 
 #include "store.hpp"
@@ -295,10 +296,14 @@ bool isDerivation(Value &v);
 Str typeName(Value &v, bool article = true);
 void evalFile(const Str &path, Value &out);
 void evalText(const Str &text, const Str &baseDir, Value &out);
+Expr *parseLine(const Str &text, const Str &dir, StaticEnv *senv, bool &binds);   // for "nix repl"
+void forgetFiles();   // evalFile() reads them again
+extern volatile sig_atomic_t interrupted;   // set by "nix repl" when the user presses Control-C
 void parseDrvCtx(const Str &e, Str &drv, Str &output, char &kind);   // kind: 'p' path, 'd' deep, 'b' built output
 void realiseCtx(const CtxSet &ctx);   // builds what the strings refer to (import from derivation)
 void checkAccess(const Str &path);    // pure evaluation reads the store only
 Str printValue(Value &v, int depth = 1000, bool drvAsPath = true);
+Str printName(const Str &s);   // an attribute name, quoted if it has to be
 Json toJson(Value &v, CtxSet &ctx, Pos p, bool copy = true);
 void jsonToValue(const Json &j, Value &v);
 void tomlToValue(const Str &text, Value &v);

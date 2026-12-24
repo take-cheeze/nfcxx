@@ -193,6 +193,10 @@ Str hostRun(const Strs &argv, const RunOpts &o) {
                             (r.err.empty() ? "" : ":\n" + trim(r.err)));
   return r.out;
 }
+int hostTerminal(const Strs &argv) {
+  fflush(stdout);
+  return readStatus(startHost(argv, {}, 0, 1, 2));
+}
 HostPipe::HostPipe(const Strs &argv, int stdinFd) {
   int p[2];
   if (pipe2(p, O_CLOEXEC) < 0) sysErr("creating a pipe");

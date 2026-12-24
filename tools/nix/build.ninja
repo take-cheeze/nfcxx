@@ -38,8 +38,10 @@ build $builddir/shell.o: cxx shell.cpp
 build $builddir/storecmd.o: cxx storecmd.cpp
 build $builddir/copy.o: cxx copy.cpp || $zstd/zstd.h
 build $builddir/search.o: cxx search.cpp
+build $builddir/repl.o: cxx repl.cpp
+build $builddir/lineedit.o: cxx lineedit.cpp
 build $builddir/main.o: cxx main.cpp
 build $root/build/nfcnix: link $builddir/util.o $builddir/host.o $builddir/store.o $builddir/parser.o $builddir/eval.o $builddir/builtins.o $builddir/toml.o $
   $builddir/fetch.o $builddir/flake.o $builddir/download.o $builddir/registry.o $builddir/build.o $builddir/helper.o $builddir/shell.o $
-  $builddir/storecmd.o $builddir/copy.o $builddir/search.o $builddir/main.o $sqlite/libsqlite3.a $zstd/libzstd.a
+  $builddir/storecmd.o $builddir/copy.o $builddir/search.o $builddir/repl.o $builddir/lineedit.o $builddir/main.o $sqlite/libsqlite3.a $zstd/libzstd.a
 default $root/build/nfcnix

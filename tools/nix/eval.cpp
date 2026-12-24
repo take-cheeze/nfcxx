@@ -497,8 +497,10 @@ void ExprCall::eval(Env *env, Value &o) {
 
 // --- calls ---
 static int callDepth = 0;
+volatile sig_atomic_t interrupted = 0;
 struct DepthGuard {
   explicit DepthGuard(Pos p) {
+    if (interrupted) [[unlikely]] throw EvalError("interrupted by the user");
     if (++callDepth > 10000) {
       callDepth--;
       throw EvalError("stack overflow; max-call-depth exceeded", p);
@@ -836,8 +838,10 @@ Str locateFile(const Str &path) {
   }
   return p;
 }
+static std::unordered_map<Str, Value *> fileCache;
+void forgetFiles() { fileCache.clear(); }
 void evalFile(const Str &path, Value &out) {
-  static std::unordered_map<Str, Value *> cache;
+  auto &cache = fileCache;
   checkAccess(path);
   Str p = locateFile(path);
   auto it = cache.find(p);

@@ -14,6 +14,7 @@
 #include "build.hpp"
 #include "flake.hpp"
 #include "helper.hpp"
+#include "repl.hpp"
 #include "shell.hpp"
 #include "storecmd.hpp"
 
@@ -32,6 +33,7 @@ const char *usage = R"(usage: nfcxx nix [OPTIONS] COMMAND ...
   eval [REF#ATTR]                   print a value (--json, --raw, --apply F, --expr E, -f FILE)
   profile add REF#ATTR...           install packages; their commands go to STORE/bin, for your PATH
   profile remove|upgrade|list|history|rollback|wipe-history
+  repl [REF#ATTR]...                evaluate expressions as they are typed (-f FILE, --expr E)
   fmt [ARGS...]                     run the flake's formatter
   print-dev-env [REF#ATTR]          what develop would source (--json)
   flake show|metadata|lock|update|check|init|new|archive|prefetch|prefetch-inputs|clone
@@ -109,9 +111,9 @@ struct Item {   // one installable
   Str storePath;             // instead of a value
   std::shared_ptr<LockedFlake> flake;
 };
+std::map<Str, std::pair<std::shared_ptr<LockedFlake>, Value *>> openFlakes;
 std::shared_ptr<LockedFlake> openFlake(const Str &ref, Value *&v) {
-  static std::map<Str, std::pair<std::shared_ptr<LockedFlake>, Value *>> cache;
-  auto &e = cache[ref];
+  auto &e = openFlakes[ref];
   if (!e.first) {
     e.first = std::make_shared<LockedFlake>(lockFlake(parseRef(ref, absPath("."), true), A.lock));
     callFlake(*e.first, *(e.second = newValue()));
@@ -120,6 +122,24 @@ std::shared_ptr<LockedFlake> openFlake(const Str &ref, Value *&v) {
   return e.first;
 }
 // PREFIXES: where a flake keeps this kind of thing, "packages.@." with @ for the system; DEFAULTS: tried when no attribute is given
+Value *autoCall(Value *v) {
+  if (v->tag() == tLambda && v->lambda()->hasFormals) {   // called with the --arg values that it takes
+    AttrsBuilder b;
+    for (auto &[n, e] : A.autoArgs) evalText(e, absPath("."), b.add(n));
+    Value a, o;
+    b.into(a);
+    Attrs *all = a.at;
+    if (!v->lambda()->ellipsis) {
+      AttrsBuilder c;
+      for (auto &f : v->lambda()->formals)
+        if (auto *x = all->find(f.name)) c.add(f.name, x->v);
+      c.into(a);
+    }
+    callFn(*v, *new Value(a), o);
+    v = new Value(o);
+  }
+  return v;
+}
 Item resolve(const Str &arg, const Strs &prefixes, const Strs &defaults) {
   Item r;
   r.text = arg;
@@ -135,21 +155,7 @@ Item resolve(const Str &arg, const Strs &prefixes, const Strs &defaults) {
     if (A.expr) evalText(*A.expr, absPath("."), *v);
     else evalFile(*A.file == "-" ? "/dev/stdin" : absPath(*A.file), *v);
     force(*v);
-    if (v->tag() == tLambda && v->lambda()->hasFormals) {   // called with the --arg values that it takes
-      AttrsBuilder b;
-      for (auto &[n, e] : A.autoArgs) evalText(e, absPath("."), b.add(n));
-      Value a, o;
-      b.into(a);
-      Attrs *all = a.at;
-      if (!v->lambda()->ellipsis) {
-        AttrsBuilder c;
-        for (auto &f : v->lambda()->formals)
-          if (auto *x = all->find(f.name)) c.add(f.name, x->v);
-        c.into(a);
-      }
-      callFn(*v, *new Value(a), o);
-      v = new Value(o);
-    }
+    v = autoCall(v);
     r.attr = s;
     r.v = findPath(v, attrPathOf(s));
     if (!r.v) throw Error("attribute '" + s + "' in selection path not found");
@@ -524,6 +530,20 @@ int cmdNixShell() {
   Strs cmd;
   for (auto &a : r.get("command")->a) cmd.push_back(a.s);
   execInStore(cmd, env);
+}
+int cmdRepl() {
+  helperApart = true;   // Control-C is for the evaluation
+  ReplHooks h;
+  h.installable = [](const Str &s) { return resolve(s, pkgPrefixes, {"outputs"}).v; };
+  h.autoCall = [](Value &v) { v = *autoCall(new Value(v)); };
+  h.flake = [](const Str &s) {
+    Value *v = nullptr;
+    openFlake(s, v);
+    return v;
+  };
+  h.drvPath = drvPathOf;
+  h.forget = [] { openFlakes.clear(); };
+  return repl(A.pos, A.expr || A.file, h);
 }
 int cmdPrintDevEnv() { return developCall("print-dev-env"), 0; }
 int cmdEnter() {
@@ -1253,6 +1273,7 @@ int dispatch() {
   if (!conf.pure || A.file || A.expr) {
     if (A.file) conf.pure = false;   // as in Nix, --file reads the file system
   }
+  if (command == "repl") conf.pure = false;
   if (command == "nix-shell") prepareNixShell();
   makeBuiltins();
   registerFetchOps();
@@ -1261,11 +1282,11 @@ int dispatch() {
   if (auto r = storeCommand(command, A.pos, lock)) return *r;
   flock(lock, LOCK_SH);
   if (command == "registry") return registryCommand(A.pos, A.registryFile), 0;
-  static const std::map<Str, int (*)()> cmds{{"build", cmdBuild}, {"develop", cmdDevelop}, {"run", cmdRun}, {"shell", cmdShell}, {"nix-shell", cmdNixShell}, {"eval", cmdEval}, {"fmt", cmdFmt},
+  static const std::map<Str, int (*)()> cmds{{"build", cmdBuild}, {"develop", cmdDevelop}, {"run", cmdRun}, {"shell", cmdShell}, {"nix-shell", cmdNixShell}, {"eval", cmdEval}, {"repl", cmdRepl}, {"fmt", cmdFmt},
                                              {"formatter", cmdFmt}, {"print-dev-env", cmdPrintDevEnv}, {"flake", cmdFlake}, {"derivation", cmdDerivation},
                                              {"log", cmdLog}, {"hash", cmdHash}, {"enter", cmdEnter}, {"profile", cmdProfile}};
   auto it = cmds.find(command);
-  static const StrSet known{"upgrade-nix", "daemon", "repl", "bundle", "nar", "realisation", "edit", "config", "doctor", "channel"};
+  static const StrSet known{"upgrade-nix", "daemon", "bundle", "nar", "realisation", "edit", "config", "doctor", "channel"};
   if (known.count(command)) throw Error("'nix " + command + "' is not implemented in nfcxx nix (docs/notes/nix.md)");
   if (it == cmds.end()) throw Error("'" + command + "' is not a recognised command. See 'nfcxx nix --help'");
   return it->second();

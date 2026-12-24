@@ -14,6 +14,7 @@
 #include "eval.hpp"
 
 Str toolPath;
+bool helperApart = false;
 std::map<Str, HelperOp> helperOps;
 
 namespace {
@@ -34,6 +35,7 @@ struct HelperProcess {
     if (!pid) {
       fcntl(a[0], F_SETFD, 0), fcntl(q[1], F_SETFD, 0);
       signal(SIGPIPE, SIG_DFL);
+      if (helperApart) setpgid(0, 0);
       showHostStore();
       execl(path.c_str(), path.c_str(), r.c_str(), w.c_str(), nullptr);
       logMsg("error: cannot run '" + path + "': " + strerror(errno));

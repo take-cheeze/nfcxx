@@ -833,6 +833,43 @@ Expr *parseNix(const Str &text, const Str &file, const Str &dir, StaticEnv *senv
   return e;
 }
 
+// a line of "nix repl": an expression, or bindings "a = 1; b = 2", with or without the last semicolon, as a set (BINDS). Nothing when TEXT is
+// the beginning of one.
+Expr *parseLine(const Str &text, const Str &dir, StaticEnv *senv, bool &binds) {
+  sources().push_back({"", text, nextBase});
+  uint32_t base = nextBase;
+  nextBase += (uint32_t)text.size() + 2;
+  std::optional<EvalError> first;
+  for (int kind = 0; kind < 3; kind++) {
+    const Str t = kind == 1 ? text + "\n;" : text;
+    Parser p{t, "", dir, base, 0, {}, {}};
+    Expr *e = nullptr;
+    try {
+      p.next();
+      if (!kind && p.tok.t == tkEof) kind = 1;   // a comment
+      if (!kind) {
+        e = p.expr();
+        if (p.tok.t != tkEof) p.unexpected("end of file");
+      } else {
+        auto *a = new ExprAttrs;
+        a->pos = base;
+        p.binds(a, tkEof);
+        e = a;
+      }
+    } catch (EvalError &x) {
+      Str m = x.what();
+      if (kind != 1 && (startsWith(m, "syntax error, unexpected end of file") || startsWith(m, "unterminated"))) return nullptr;
+      // the message about the kind that went further
+      if (!first || (x.pos > first->pos && x.pos <= base + text.size())) first = x;
+      continue;
+    }
+    binds = kind;
+    e->bind(senv);
+    return e;
+  }
+  throw *first;
+}
+
 PosInfo posInfo(Pos p) {
   auto &v = sources();
   auto it = std::upper_bound(v.begin(), v.end(), p, [](Pos x, const SrcText &s) { return x < s.base; });
