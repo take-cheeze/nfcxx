@@ -844,6 +844,9 @@ module MrbcRb
       @sym_at = {}
       @syms = []
       @children = [] # child ireps of class and module bodies, in the order EXEC refers to them
+      @open_jumps = {} # operand position => opcode of the forward jumps not patched yet (--mruby41)
+      @relay_from = 0 # the start of the protected region that is emitted: a jump from before it cannot land in it
+      @relays = {} # operand position => that of the jump it goes through (#relay_jumps)
       @labels = [] # pcs that a jump lands on: the peepholes do not work across them (no_peephole in codegen.c)
       @last = nil # [name, operands, start] of the last instruction, for the RETURN peephole
       @loops = [] # the enclosing while/until loops of this scope, innermost last
@@ -1409,6 +1412,7 @@ module MrbcRb
 
     def statement(node, last:)
       node = unparen(node)
+      relay_jumps
       if node.location.start_line != node.location.end_line && !MULTILINE_OK.include?(node.class) && !block_statement?(node)
         raise Unsupported, "multi-line statement #{node.class.name.split('::').last}" unless MULTILINE_STATEMENTS.include?(node.class)
 
@@ -2305,12 +2309,42 @@ module MrbcRb
       position = @code.size
       short(0)
       record_lines(@code.size - start)
+      @open_jumps[position] = name if extended?
       position
+    end
+
+    # Code between a jump and its target of more than a jump's 16 bits (aws-sdk-s3's endpoint rules, one method of nested ifs) is a
+    # jump that mrbc refuses. With --mruby41 the open jumps that are far behind go on through a jump placed here, before a statement: a
+    # JMP over them, then one jump for each, which gets the target when the first one is patched.
+    RELAY_AT = 20_000
+    def relay_jumps(limit = RELAY_AT)
+      @open_jumps.reject! { |position, _| position >= @code.size } if @open_jumps.any? # (code that was taken back)
+      return if @open_jumps.none? { |position, _| position >= @relay_from && @code.size - position >= limit }
+
+      far = @open_jumps.select { |position, _| position >= @relay_from && @code.size - position >= RELAY_AT / 4 }
+      over = emit_jump(:JMP)
+      far.each do |position, name|
+        patch_jump(position, @code.size)
+        @relays[position] = emit_jump(name == :JMPUW ? :JMPUW : :JMP)
+      end
+      patch_jump(over, @code.size)
+    end
+
+    # The code of a protected region: the jumps from before it are relayed at its start, if they are not near
+    def protected_code
+      relay_jumps(RELAY_AT / 4)
+      before = @relay_from
+      @relay_from = @code.size
+      yield
+    ensure
+      @relay_from = before
     end
 
     # The operand is a signed 16-bit offset from the end of the jump (the pc after its last byte), as mrbc stores it;
     # `mrbc -v` prints the absolute target instead.
     def patch_jump(position, target)
+      position = @relays.delete(position) while @relays.key?(position)
+      @open_jumps.delete(position)
       offset = target - (position + 2)
       raise Unsupported, 'jump beyond 16 bits' unless offset.between?(-0x8000, 0x7fff)
 
@@ -5778,9 +5812,12 @@ module MrbcRb
     # The handler covers the body and its target is the end of the body.
     def ensure_region(r, val, ensure_stmts)
       entry = new_catch
-      from = @code.size
-      yield
-      to = @code.size
+      from = to = nil
+      protected_code do
+        from = @code.size
+        yield
+        to = @code.size
+      end
       @sp = val ? r + 1 : r
       push_sp
       idx = @sp
@@ -5797,15 +5834,19 @@ module MrbcRb
     # r, then each clause tests its classes with RESCUE and JMPIF (StandardError when there are none), assigns the
     # exception to its variable and runs its body; no clause matching re-raises with RAISEIF.
     def rescue_region(r, stmts, clauses, else_stmts, else_line, val)
-      region = Region.new(:begin, @code.size, @loops.size)
-      @labels << region.pc0
-      @regions << region
+      region = nil
       entry = new_catch
-      from = @code.size
-      @sp = r
-      branch(stmts, r, need: true)
-      region.type = :rescue
-      to = @code.size
+      from = to = nil
+      protected_code do
+        region = Region.new(:begin, @code.size, @loops.size)
+        @labels << region.pc0
+        @regions << region
+        from = @code.size
+        @sp = r
+        branch(stmts, r, need: true)
+        region.type = :rescue
+        to = @code.size
+      end
       noexc = emit_jump(:JMP)
       @catches[entry] = [0, from, to, @code.size]
       exend = []

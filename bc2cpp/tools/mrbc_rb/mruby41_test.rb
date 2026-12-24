@@ -168,13 +168,12 @@ check.call(alias_ok.call("alias $a $b\n"), 'top-level global alias')
   check.call(!alias_ok.call(src), "global alias not at the top: #{src.inspect}")
 end
 
-# `def f = xs.each { |x| yield x }` gets the block slot of `def f()` (the fork writes over the block); a body that yields first does not
-["def f = [1].each { |x| yield x }", "def f = [yield(1), yield(2)]", "def f = 1 + super", "def f = g && block_given?"].each do |src|
+# `def f = xs.each { |x| yield x }` gets the block slot of `def f()` (the fork writes over the block); so does one that yields first
+["def f = [1].each { |x| yield x }", "def f = [yield(1), yield(2)]", "def f = 1 + super", "def f = g && block_given?", "def f = yield 1"].each do |src|
   check.call(on.call("#{src}\n") == on.call("#{src.sub(' =', '() =')}\n"), "endless def layout: #{src}")
   check.call(off.call("#{src}\n") != off.call("#{src.sub(' =', '() =')}\n"), "endless def layout without mruby41: #{src}")
 end
 check.call(on.call("def f = (a = 4; a)\n") == on.call("def f() = (a = 4; a)\n"), 'endless def with a local')
-check.call(on.call("def f = yield 1\n") == off.call("def f = yield 1\n"), 'endless def that yields first')
 
 # (English.rb ends in an alias: a file that is not the last of several)
 two = [["alias $a $b\n", 'a.rb'], ["p 1\n", 'b.rb']]

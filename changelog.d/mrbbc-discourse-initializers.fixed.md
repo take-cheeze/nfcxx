@@ -40,3 +40,4 @@
   that has a `method_missing`, and RbConfig's library directories
 - `scripts/discourse-world-sources.rb --waiting`: a gem's file that the application requires only in a method (`require: false` in the Gemfile) is in
   the world, as a file that waits
+- `mrbc_rb --mruby41`: a forward jump over more code than its 16 bits hold (aws-sdk-s3's endpoint rules) goes on through a nearer jump
