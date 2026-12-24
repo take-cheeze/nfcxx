@@ -78,6 +78,7 @@ function d $nest(l %a, d %k, w %n) {
 
 # >>> driver
 # #include <stdio.h>
+# #pragma STDC FP_CONTRACT OFF
 # extern float two(int *, int *, float, float);
 # extern double nest(double *, double, int);
 # float plain(float a, float b) { return a - b; }
