@@ -1,0 +1,1 @@
+- mrbbc does not build a literal array that is only appended (`a + [x]`, `v += [x, y]`, `out.concat([x, y])`): the items are copied from where they are, and `+` of a literal array no longer keeps code for a Float result (ARY_OPERAND, a closed-world rule; docs/notes/mrbbc-pathb.md).

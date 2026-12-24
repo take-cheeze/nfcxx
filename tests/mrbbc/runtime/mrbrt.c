@@ -14584,6 +14584,28 @@ int mrbbc_strs_eq(MV *a, const char *tab, long n, int neg) {
   rc_fput(a, bool_value(eq != neg));
   return eq != neg;
 }
+/* *a + the array of the n values at src, for an Array: one new Array of both (ary_op's) */
+int mrbbc_vals_add(MV *a, const MV *src, long n) {
+  const MAry *x = plain_ary(a);
+  MV r;
+  MAry *z;
+  long k;
+  if (x == NULL || ary_cls(a) != NULL) return -1;
+  r = new_ary_value(x->len + n);
+  z = ary_of(&r);
+  for (k = 0; k < x->len; k++) rc_push_item(&z->items[z->len++], x->items[k]);
+  for (k = 0; k < n; k++) rc_push_item(&z->items[z->len++], src[k]);
+  rc_fput(a, r);
+  return 1;
+}
+/* (*a).concat(the array): the values pushed onto an Array that is not frozen, which stays in *a */
+int mrbbc_vals_concat(MV *a, const MV *src, long n) {
+  const MAry *x = plain_ary(a);
+  long k;
+  if (x == NULL || ary_cls(a) != NULL || HDR(x)->frozen) return -1;
+  for (k = 0; k < n; k++) mrbbc_ary_push(a, &src[k]);
+  return 1;
+}
 void mrbbc_strs_ary(MV *dst, const char *tab, long n, int frozen) {
   const unsigned char *t = (const unsigned char *)tab;
   MrbbcGCFrame frame;
